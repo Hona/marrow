@@ -83,6 +83,41 @@ public final class McntDefs {
     /** Byte offset of the {@code MITM} extension offset field inside {@code MCNT} ({@code 0x7C}). */
     public static final int MCNT_MITM_DIR_EXT_OFF =
         ItemDef88.MCNT_HEADER_BYTES + TBL_CHEMICAL * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
+    /** {@code MCNT} header flag indicating an optional trailing {@code MTTP} static item tooltip table. */
+    public static final int MCNT_FLAG_ITEM_TOOLTIPS = 1 << 10;
+    /** Little-endian {@code "MTTP"} magic word ({@code 0x5054544D}). */
+    public static final int MTTP_MAGIC = 0x5054544D;
+    /** {@code MTTP} format version ({@code 1}). */
+    public static final int MTTP_VERSION = 1;
+    /** Fixed {@code MTTP} header size in bytes ({@code 24}). */
+    public static final int MTTP_HEADER_BYTES = 24;
+    /** Fixed {@code MTTP} sparse item entry stride in bytes ({@code 8}). */
+    public static final int STRIDE_ITEM_TOOLTIP_ENTRY = 8;
+    /** Fixed {@code MTTP} tooltip line stride in bytes ({@code 16}). */
+    public static final int STRIDE_ITEM_TOOLTIP_LINE = 16;
+    /** Maximum static tooltip translation keys declared on one {@link ItemDef88} ({@code 16}). */
+    public static final int MAX_ITEM_TOOLTIP_LINES = 16;
+    /** Maximum UTF-8 byte length of one static tooltip translation key ({@code 256}). */
+    public static final int MAX_ITEM_TOOLTIP_KEY_BYTES = 256;
+    /** Maximum total static tooltip lines stored in one {@code MTTP} table ({@code 65535}). */
+    public static final int ITEM_TOOLTIP_MAX_TOTAL = 65535;
+    /** {@code MTTP} line style flag bit 0: italic. */
+    public static final int ITEM_TOOLTIP_FLAG_ITALIC = 1 << 0;
+    /** {@code MTTP} line style flag bit 1: bold. */
+    public static final int ITEM_TOOLTIP_FLAG_BOLD = 1 << 1;
+    /** {@code MTTP} line style flag bit 2: underlined. */
+    public static final int ITEM_TOOLTIP_FLAG_UNDERLINED = 1 << 2;
+    /** {@code MTTP} line style flag bit 3: strikethrough. */
+    public static final int ITEM_TOOLTIP_FLAG_STRIKETHROUGH = 1 << 3;
+    /** {@code MTTP} line style flag bit 4: explicit 24-bit RGB color (allows {@code 0x000000} black). */
+    public static final int ITEM_TOOLTIP_FLAG_HAS_COLOR = 1 << 4;
+    /** Bitmask of all defined {@code ITEM_TOOLTIP_FLAG_*} bits. */
+    public static final int ITEM_TOOLTIP_FLAG_MASK = 0x1F;
+    /** Maximum valid 24-bit RGB color value ({@code 0x00FFFFFF}). */
+    public static final int ITEM_TOOLTIP_COLOR_MAX = 0x00FF_FFFF;
+    /** Byte offset of the {@code MTTP} extension offset field inside {@code MCNT} ({@code 0xAC}, {@code TBL_EFFECT + 12}). */
+    public static final int MCNT_MTTP_DIR_EXT_OFF =
+        ItemDef88.MCNT_HEADER_BYTES + 6 * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
     /** {@code StatePropSpec.kind} values matching {@code packages/game/content/defs.blood}. */
     public static final int PROP_BOOL = 0;
     public static final int PROP_INT = 1;
@@ -445,6 +480,28 @@ public final class McntDefs {
         /** Returns {@code true} when no field is set. */
         public boolean isEmpty() {
             return repairIngredient.isEmpty() && equipAsset.isEmpty() && equipSound.isEmpty();
+        }
+    }
+
+    /** One static translatable tooltip line from the optional trailing {@code MTTP} v1 table. */
+    public record ItemTooltipLine(String key, int colorRgb, int flags) {
+        public ItemTooltipLine {
+            if (key == null || key.isEmpty()) {
+                throw new IllegalArgumentException("MTTP tooltip key must be non-empty");
+            }
+            if (HudBridgeCodec.hasIsoControl(key)) {
+                throw new IllegalArgumentException("MTTP tooltip key contains ISO control character");
+            }
+            int utf8Len = key.getBytes(StandardCharsets.UTF_8).length;
+            if (utf8Len > MAX_ITEM_TOOLTIP_KEY_BYTES) {
+                throw new IllegalArgumentException("MTTP tooltip key exceeds " + MAX_ITEM_TOOLTIP_KEY_BYTES + " bytes: " + utf8Len);
+            }
+            if ((colorRgb & ~ITEM_TOOLTIP_COLOR_MAX) != 0) {
+                throw new IllegalArgumentException("MTTP tooltip color_rgb out of 24-bit range: 0x" + Integer.toHexString(colorRgb));
+            }
+            if ((flags & ~ITEM_TOOLTIP_FLAG_MASK) != 0) {
+                throw new IllegalArgumentException("MTTP tooltip flags contain unknown bits: 0x" + Integer.toHexString(flags));
+            }
         }
     }
 
@@ -875,6 +932,126 @@ public final class McntDefs {
             return "";
         }
         return readUtf8Checked(raw, poolOff, poolLen, off, len);
+    }
+
+    /**
+     * Parses the optional trailing {@code MTTP} v1 static item tooltip CSR table from an
+     * {@code MCNT} v1 image, keyed by rebased item {@code defId = baseDefIndex + item_idx}.
+     *
+     * <p>Returns an empty map when {@link #MCNT_FLAG_ITEM_TOOLTIPS} is clear or when the table
+     * has zero entries. Throws {@link IllegalArgumentException} on any malformed, unaligned,
+     * unsorted, out-of-bounds, or invalid-UTF-8 record.
+     */
+    public static Map<Integer, List<ItemTooltipLine>> parseItemTooltips(byte[] mcnt, int itemCount, int baseDefIndex) {
+        if (baseDefIndex < 0) {
+            throw new IllegalArgumentException("MTTP negative baseDefIndex: " + baseDefIndex);
+        }
+        if (itemCount < 0) {
+            throw new IllegalArgumentException("MTTP negative itemCount: " + itemCount);
+        }
+        if (mcnt == null || mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
+            return Map.of();
+        }
+        if (Xxh64.le32(mcnt, 0) != ItemDef88.MCNT_MAGIC) {
+            throw new IllegalArgumentException("bad MCNT magic");
+        }
+        int hdrFlags = Xxh64.le32(mcnt, 8);
+        if ((hdrFlags & MCNT_FLAG_ITEM_TOOLTIPS) == 0) {
+            return Map.of();
+        }
+        long total = Xxh64.le64(mcnt, 16);
+        if (total < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || total > mcnt.length) {
+            throw new IllegalArgumentException("bad MCNT total length: " + total);
+        }
+        long poolOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, 24));
+        long poolLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, 28));
+        boolean poolOk = poolLen == 0L
+            ? (poolOff == 0L || (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total))
+            : (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total && poolLen <= total - poolOff);
+        if (!poolOk) {
+            throw new IllegalArgumentException("MCNT string pool out of bounds");
+        }
+        long maxEnd = computeMcntTablesEnd(mcnt, total, poolOff, poolLen);
+        long extOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, MCNT_MTTP_DIR_EXT_OFF));
+        if (extOff < maxEnd || (extOff & 7L) != 0L || extOff > total || MTTP_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("MTTP table offset out of bounds or unaligned: " + extOff);
+        }
+        int eo = (int) extOff;
+        if (Xxh64.le32(mcnt, eo) != MTTP_MAGIC) {
+            throw new IllegalArgumentException("bad MTTP magic");
+        }
+        long entryCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 4));
+        int entryStride = Xxh64.le32(mcnt, eo + 8);
+        int version = Xxh64.le32(mcnt, eo + 12);
+        long lineCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 16));
+        int lineStride = Xxh64.le32(mcnt, eo + 20);
+        if (entryStride != STRIDE_ITEM_TOOLTIP_ENTRY || lineStride != STRIDE_ITEM_TOOLTIP_LINE || version != MTTP_VERSION) {
+            throw new IllegalArgumentException("bad MTTP stride/version: " + entryStride + "/" + lineStride + "/v" + version);
+        }
+        long rem = total - extOff - MTTP_HEADER_BYTES;
+        if (entryCount > itemCount || lineCount > ITEM_TOOLTIP_MAX_TOTAL || entryCount > rem / STRIDE_ITEM_TOOLTIP_ENTRY) {
+            throw new IllegalArgumentException("MTTP entry/line count out of bounds: " + entryCount + "/" + lineCount);
+        }
+        long entriesBytes = entryCount * STRIDE_ITEM_TOOLTIP_ENTRY;
+        if (lineCount > (rem - entriesBytes) / STRIDE_ITEM_TOOLTIP_LINE) {
+            throw new IllegalArgumentException("MTTP line pool out of bounds: " + lineCount);
+        }
+        if (entryCount == 0L) {
+            if (lineCount != 0L) {
+                throw new IllegalArgumentException("MTTP trailing unused lines: " + lineCount);
+            }
+            return Map.of();
+        }
+        int entriesOff = eo + MTTP_HEADER_BYTES;
+        int linesOff = entriesOff + (int) entriesBytes;
+        int po = (int) poolOff;
+        int pl = (int) poolLen;
+        LinkedHashMap<Integer, List<ItemTooltipLine>> out = new LinkedHashMap<>((int) entryCount * 2 + 1);
+        int prev = -1;
+        long nextLine = 0L;
+        for (int i = 0; i < (int) entryCount; i++) {
+            int rec = entriesOff + i * STRIDE_ITEM_TOOLTIP_ENTRY;
+            long idxL = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec));
+            if (idxL >= itemCount || (int) idxL <= prev || idxL > (long) Integer.MAX_VALUE - baseDefIndex) {
+                throw new IllegalArgumentException("MTTP item_idx out of bounds or unsorted: " + idxL);
+            }
+            int lStart = (mcnt[rec + 4] & 0xFF) | ((mcnt[rec + 5] & 0xFF) << 8);
+            int lCnt = mcnt[rec + 6] & 0xFF;
+            int rsvd = mcnt[rec + 7] & 0xFF;
+            if (rsvd != 0) {
+                throw new IllegalArgumentException("MTTP entry reserved byte non-zero: " + rsvd);
+            }
+            if (lCnt == 0 || lCnt > MAX_ITEM_TOOLTIP_LINES) {
+                throw new IllegalArgumentException("MTTP line_count out of range: " + lCnt);
+            }
+            if (lStart != nextLine || lCnt > lineCount - nextLine) {
+                throw new IllegalArgumentException("MTTP line span not contiguous at entry " + i);
+            }
+            ItemTooltipLine[] arr = new ItemTooltipLine[lCnt];
+            for (int k = 0; k < lCnt; k++) {
+                int at = linesOff + (lStart + k) * STRIDE_ITEM_TOOLTIP_LINE;
+                int kOff = le32(mcnt, at);
+                int kLen = le32(mcnt, at + 4);
+                long kLenU = Integer.toUnsignedLong(kLen);
+                if (kLenU == 0L || kLenU > MAX_ITEM_TOOLTIP_KEY_BYTES) {
+                    throw new IllegalArgumentException("MTTP key_len out of range: " + kLenU);
+                }
+                String key = readUtf8Checked(mcnt, po, pl, kOff, kLen);
+                int colorRgb = Xxh64.le32(mcnt, at + 8);
+                int flags = mcnt[at + 12] & 0xFF;
+                if (mcnt[at + 13] != 0 || mcnt[at + 14] != 0 || mcnt[at + 15] != 0) {
+                    throw new IllegalArgumentException("MTTP line reserved padding non-zero");
+                }
+                arr[k] = new ItemTooltipLine(key, colorRgb, flags);
+            }
+            out.put(Integer.valueOf(baseDefIndex + (int) idxL), List.of(arr));
+            nextLine += lCnt;
+            prev = (int) idxL;
+        }
+        if (nextLine != lineCount) {
+            throw new IllegalArgumentException("MTTP trailing unused lines: expected " + nextLine + " got " + lineCount);
+        }
+        return Collections.unmodifiableMap(out);
     }
 
     /** Parses {@code TBL_KEYBIND} (table 13, stride 32) from an {@code MCNT} v1 image. */

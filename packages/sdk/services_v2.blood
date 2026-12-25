@@ -1062,6 +1062,36 @@ pub shareable service Ui {
     /// Returns `false` when `text` is empty, exceeds `CLIENT_MSG_MAX_BYTES` (`1024`), or the
     /// pending queue is full. Fails with `SVC_ERR_BAD_ARG` when `kind >= CLIENT_MSG_KIND_COUNT`.
     fn add_client_message(text: str, kind: u8) -> bool
+    /// Returns the item stack whose vanilla tooltip is currently displayed under the cursor (or
+    /// keyboard-focused slot) together with live modifier and tooltip flags (`TOOLTIP_CTX_*`), or
+    /// `.None` when no item tooltip is active, while disconnected, or on a dedicated server.
+    ///
+    /// Covers both mod-owned and vanilla items across container screens, creative tabs, merchant
+    /// offers, recipe books, and chat item hovers. Check `ns_hash` (against
+    /// `prim.id_hash_full("your_mod")`) or `item_hash` (against `prim.id_hash_full("ns:path")`) to
+    /// limit lines to your own items, or omit the filter to annotate every item. When `slot >= 0`,
+    /// call `Ui.menu_item_details`, `Ui.menu_item_enchantments`, or
+    /// `Ui.menu_item_text(slot.to_u32(), ITEM_TEXT_CUSTOM_DATA, 0u32, mut buf)` for full stack
+    /// metadata. Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn hovered_tooltip() -> Option<HoveredTooltip>
+    /// Appends one line to the active hovered item's vanilla tooltip for the current `HOOK_HUD_2D`
+    /// frame without modifying `minecraft:lore`.
+    ///
+    /// Lines are cleared every frame, accumulated across all mods in dispatch order, and injected
+    /// into `ItemStack.addDetailsToTooltip` just before advanced (`F3+H`) lines only while the
+    /// same stack (item, components, and count) stays hovered. Pass `TOOLTIP_LINE_TRANSLATABLE` in
+    /// `flags` to treat `text` as a non-empty translation key (`Component.translatable`); otherwise
+    /// `text` is rendered as a plain literal (`""` inserts a blank spacer line). `color_rgb` is a
+    /// 24-bit `0x00RRGGBB` value (`0` without `TOOLTIP_LINE_HAS_COLOR` uses vanilla gray; set
+    /// `TOOLTIP_LINE_HAS_COLOR` for explicit `0x000000` black).
+    ///
+    /// Returns `false` when no item tooltip is hovered, on a dedicated server, when `text` exceeds
+    /// `TOOLTIP_MAX_LINE_BYTES`, is empty with `TOOLTIP_LINE_TRANSLATABLE`, is invalid UTF-8, or
+    /// contains ISO control characters, when `color_rgb > TOOLTIP_COLOR_MAX` or `flags` sets
+    /// unknown bits, or when the frame limit (`TOOLTIP_MAX_LINES`, `TOOLTIP_MAX_LINES_PER_MOD` per
+    /// live mod slot, or `TOOLTIP_MAX_TOTAL_BYTES`) is reached. Denied on `.Server` hooks with
+    /// `SVC_ERR_DENIED`.
+    fn add_tooltip_line(text: str, color_rgb: u32, flags: u32) -> bool
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -1179,6 +1209,202 @@ pub const PLAYER_TAB_MAX_ENTRIES: u32 = 80u32
 pub const PLAYER_TAB_MAX_ENTRY_BYTES: u32 = 512u32
 /// Maximum plain UTF-8 bytes retained for the player tab header, and for the footer (clamped on a UTF-8 boundary).
 pub const PLAYER_TAB_MAX_TEXT_BYTES: u32 = 4096u32
+
+/// `HoveredTooltip.flags` bit 0: Shift is currently held (`Minecraft.hasShiftDown`).
+pub const TOOLTIP_CTX_SHIFT: u32 = 1u32 << 0u32
+/// `HoveredTooltip.flags` bit 1: Ctrl (or Command on macOS) is currently held (`Minecraft.hasControlDown`).
+pub const TOOLTIP_CTX_CTRL: u32 = 1u32 << 1u32
+/// `HoveredTooltip.flags` bit 2: Alt is currently held (`Minecraft.hasAltDown`).
+pub const TOOLTIP_CTX_ALT: u32 = 1u32 << 2u32
+/// `HoveredTooltip.flags` bit 3: advanced item tooltips (`F3+H`, `TooltipFlag.isAdvanced`) are enabled.
+pub const TOOLTIP_CTX_ADVANCED: u32 = 1u32 << 3u32
+/// `HoveredTooltip.flags` bit 4: creative tooltip flag (`TooltipFlag.isCreative`) is set.
+pub const TOOLTIP_CTX_CREATIVE: u32 = 1u32 << 4u32
+/// `HoveredTooltip.flags` bit 5: hovered stack carries `minecraft:custom_data`.
+pub const TOOLTIP_CTX_HAS_CUSTOM_DATA: u32 = 1u32 << 5u32
+/// Bitmask of all defined `TOOLTIP_CTX_*` bits.
+pub const TOOLTIP_CTX_FLAG_MASK: u32 = 0x3Fu32
+
+/// `Ui.add_tooltip_line` flag bit 0: render italic (matches `content.ITEM_TOOLTIP_FLAG_ITALIC`).
+pub const TOOLTIP_LINE_ITALIC: u32 = 1u32 << 0u32
+/// `Ui.add_tooltip_line` flag bit 1: render bold (matches `content.ITEM_TOOLTIP_FLAG_BOLD`).
+pub const TOOLTIP_LINE_BOLD: u32 = 1u32 << 1u32
+/// `Ui.add_tooltip_line` flag bit 2: render underlined (matches `content.ITEM_TOOLTIP_FLAG_UNDERLINED`).
+pub const TOOLTIP_LINE_UNDERLINED: u32 = 1u32 << 2u32
+/// `Ui.add_tooltip_line` flag bit 3: render strikethrough (matches `content.ITEM_TOOLTIP_FLAG_STRIKETHROUGH`).
+pub const TOOLTIP_LINE_STRIKETHROUGH: u32 = 1u32 << 3u32
+/// `Ui.add_tooltip_line` flag bit 4: treat `color_rgb` as an explicit 24-bit RGB color (allows `0x000000` black).
+pub const TOOLTIP_LINE_HAS_COLOR: u32 = 1u32 << 4u32
+/// `Ui.add_tooltip_line` flag bit 5: interpret `text` as a non-empty translation key (`Component.translatable`).
+pub const TOOLTIP_LINE_TRANSLATABLE: u32 = 1u32 << 5u32
+/// Bitmask of all defined `TOOLTIP_LINE_*` bits.
+pub const TOOLTIP_LINE_FLAG_MASK: u32 = 0x3Fu32
+/// Maximum valid 24-bit RGB color value for `Ui.add_tooltip_line` (`0x00FFFFFF`).
+pub const TOOLTIP_COLOR_MAX: u32 = 0x00FF_FFFFu32
+/// Maximum dynamic tooltip lines accepted across all mods in one frame (`32`).
+pub const TOOLTIP_MAX_LINES: u32 = 32u32
+/// Maximum dynamic tooltip lines accepted from a single live mod slot in one frame (`16`).
+pub const TOOLTIP_MAX_LINES_PER_MOD: u32 = 16u32
+/// Maximum UTF-8 byte length of one dynamic tooltip line or translation key (`256`).
+pub const TOOLTIP_MAX_LINE_BYTES: u32 = 256u32
+/// Maximum combined UTF-8 bytes of all dynamic tooltip lines in one frame (`4096`).
+pub const TOOLTIP_MAX_TOTAL_BYTES: u32 = 4096u32
+/// Fixed little-endian wire size of one encoded `HoveredTooltip` (`48` bytes).
+pub const HOVERED_TOOLTIP_WIRE_BYTES: u64 = 48u64
+/// Fixed little-endian request header size for `OP_UI_ADD_TOOLTIP_LINE` (`color_rgb: u32, flags: u32, text_len: u32`).
+pub const TOOLTIP_ADD_REQ_HDR_BYTES: u64 = 12u64
+
+/// Snapshot of the item stack whose vanilla tooltip is active on the client, returned by `Ui.hovered_tooltip`.
+@derive(Copy, Eq)
+pub struct HoveredTooltip {
+    /// Monotonic non-zero target generation incremented whenever the hovered stack, slot, or flags change.
+    pub seq: u64
+    /// `prim.id_hash_full("namespace:path")` (`xxh64`, seed `0`) of the hovered item's registry ID.
+    pub item_hash: u64
+    /// `prim.id_hash_full("namespace")` (`xxh64`, seed `0`) of the hovered item's namespace.
+    pub ns_hash: u64
+    /// Stack count (`>= 1` when active).
+    pub count: u32
+    /// Current damage value (`0` when undamaged or when `max_damage == 0`).
+    pub damage: u32
+    /// Maximum damage value (`0` when the item cannot be damaged).
+    pub max_damage: u32
+    /// Lazily interned `ComponentInternBridge` `meta_id` (`0` when unpatched or unavailable).
+    pub meta_id: u32
+    /// Open container menu slot index (`0..slot_count`), or `-1` when hovered outside a container menu slot.
+    pub slot: i32
+    /// Bitmask of `TOOLTIP_CTX_*` modifier and tooltip-flag bits.
+    pub flags: u32
+}
+
+/// Returns a zeroed `HoveredTooltip` with `slot = -1`.
+@budget(max_heap_allocs: 0)
+pub fn hovered_tooltip_empty() -> HoveredTooltip {
+    HoveredTooltip {
+        seq: 0u64
+        item_hash: 0u64
+        ns_hash: 0u64
+        count: 0u32
+        damage: 0u32
+        max_damage: 0u32
+        meta_id: 0u32
+        slot: -1i32
+        flags: 0u32
+    }
+}
+
+/// Encodes `t` into a 48-byte little-endian slice. Returns `false` when `out` is too small or `t` is invalid.
+@budget(max_heap_allocs: 0)
+pub fn encode_hovered_tooltip(mut out: [u8], t: HoveredTooltip) -> bool {
+    if out.len() < HOVERED_TOOLTIP_WIRE_BYTES
+        || t.seq == 0u64
+        || t.item_hash == 0u64
+        || t.count == 0u32
+        || t.slot < -1i32
+        || (t.flags & (~TOOLTIP_CTX_FLAG_MASK)) != 0u32
+    {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, t.seq)
+    wire.put_u64_le(mut out, 8u64, t.item_hash)
+    wire.put_u64_le(mut out, 16u64, t.ns_hash)
+    wire.put_u32_le(mut out, 24u64, t.count)
+    wire.put_u32_le(mut out, 28u64, t.damage)
+    wire.put_u32_le(mut out, 32u64, t.max_damage)
+    wire.put_u32_le(mut out, 36u64, t.meta_id)
+    wire.put_i32_le(mut out, 40u64, t.slot)
+    wire.put_u32_le(mut out, 44u64, t.flags)
+    true
+}
+
+/// Decodes a 48-byte little-endian `HoveredTooltip`, returning `.None` on short or invalid input.
+@budget(max_heap_allocs: 0)
+pub fn decode_hovered_tooltip(src: [u8]) -> Option<HoveredTooltip> {
+    if src.len() < HOVERED_TOOLTIP_WIRE_BYTES {
+        return .None
+    }
+    let seq: u64 = wire.get_u64_le(src, 0u64)
+    let item_hash: u64 = wire.get_u64_le(src, 8u64)
+    let ns_hash: u64 = wire.get_u64_le(src, 16u64)
+    let count: u32 = wire.get_u32_le(src, 24u64)
+    let damage: u32 = wire.get_u32_le(src, 28u64)
+    let max_damage: u32 = wire.get_u32_le(src, 32u64)
+    let meta_id: u32 = wire.get_u32_le(src, 36u64)
+    let slot: i32 = wire.get_i32_le(src, 40u64)
+    let flags: u32 = wire.get_u32_le(src, 44u64)
+    if seq == 0u64
+        || item_hash == 0u64
+        || count == 0u32
+        || slot < -1i32
+        || (flags & (~TOOLTIP_CTX_FLAG_MASK)) != 0u32
+    {
+        return .None
+    }
+    .Some(HoveredTooltip {
+        seq,
+        item_hash,
+        ns_hash,
+        count,
+        damage,
+        max_damage,
+        meta_id,
+        slot,
+        flags,
+    })
+}
+
+/// Returns `true` when `text`, `color_rgb`, and `flags` satisfy all `Ui.add_tooltip_line` rules.
+@budget(max_heap_allocs: 0)
+pub fn tooltip_line_valid(text: [u8], color_rgb: u32, flags: u32) -> bool {
+    if color_rgb > TOOLTIP_COLOR_MAX || (flags & (~TOOLTIP_LINE_FLAG_MASK)) != 0u32 {
+        return false
+    }
+    let n: u64 = text.len()
+    if n > TOOLTIP_MAX_LINE_BYTES.to_u64() {
+        return false
+    }
+    if n == 0u64 {
+        return (flags & TOOLTIP_LINE_TRANSLATABLE) == 0u32
+    }
+    if !std.bytes.is_valid_utf8(text) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+        if b == 0xC2u8 && i + 1u64 < n {
+            let b1: u8 = text[i + 1u64]
+            if b1 >= 0x80u8 && b1 <= 0x9Fu8 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Appends a default-gray literal line to the active hovered item's tooltip for this frame.
+pub fn tooltip_line(text: str) -> bool needs { Ui } {
+    Ui.add_tooltip_line(text, 0u32, 0u32)
+}
+
+/// Appends an explicitly colored (`0x00RRGGBB`) literal line to the active hovered item's tooltip for this frame.
+pub fn tooltip_line_colored(text: str, color_rgb: u32) -> bool needs { Ui } {
+    Ui.add_tooltip_line(text, color_rgb, TOOLTIP_LINE_HAS_COLOR)
+}
+
+/// Appends a default-gray translatable line (`Component.translatable(key)`) to the active hovered item's tooltip.
+pub fn tooltip_key(key: str) -> bool needs { Ui } {
+    Ui.add_tooltip_line(key, 0u32, TOOLTIP_LINE_TRANSLATABLE)
+}
+
+/// Appends an explicitly colored (`0x00RRGGBB`) translatable line to the active hovered item's tooltip.
+pub fn tooltip_key_colored(key: str, color_rgb: u32) -> bool needs { Ui } {
+    Ui.add_tooltip_line(key, color_rgb, TOOLTIP_LINE_TRANSLATABLE | TOOLTIP_LINE_HAS_COLOR)
+}
 /// Maximum UTF-8 bytes retained for the connected remote server address (`Ui.server_address`).
 pub const SERVER_ADDRESS_MAX_BYTES: u32 = 512u32
 /// Fixed little-endian wire size of one encoded `ClientMessage` header (`32` bytes).

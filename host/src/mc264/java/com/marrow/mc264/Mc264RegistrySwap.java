@@ -166,7 +166,8 @@ public final class Mc264RegistrySwap {
         McntDefs.CreativeTabDef[] creativeTabs,
         Msh2ShapeReader shapes,
         boolean hasMbsp,
-        Map<Integer, McntDefs.ItemMeta> itemMeta
+        Map<Integer, McntDefs.ItemMeta> itemMeta,
+        Map<Integer, List<McntDefs.ItemTooltipLine>> itemTooltips
     ) {
         /** Empty slot content with zero entries. */
         public static final SlotContent EMPTY = new SlotContent(
@@ -177,6 +178,7 @@ public final class Mc264RegistrySwap {
             new McntDefs.CreativeTabDef[0],
             null,
             false,
+            Map.of(),
             Map.of()
         );
 
@@ -187,6 +189,21 @@ public final class Mc264RegistrySwap {
             sounds = sounds == null ? new McntDefs.SoundDef[0] : sounds.clone();
             creativeTabs = creativeTabs == null ? new McntDefs.CreativeTabDef[0] : creativeTabs.clone();
             itemMeta = itemMeta == null ? Map.of() : Map.copyOf(itemMeta);
+            itemTooltips = itemTooltips == null ? Map.of() : Map.copyOf(itemTooltips);
+        }
+
+        /** Convenience constructor without {@code MTTP} static item tooltips. */
+        public SlotContent(
+            McntDefs.BlockDef[] blocks,
+            ItemDef88[] items,
+            McntDefs.EntityDef[] entities,
+            McntDefs.SoundDef[] sounds,
+            McntDefs.CreativeTabDef[] creativeTabs,
+            Msh2ShapeReader shapes,
+            boolean hasMbsp,
+            Map<Integer, McntDefs.ItemMeta> itemMeta
+        ) {
+            this(blocks, items, entities, sounds, creativeTabs, shapes, hasMbsp, itemMeta, Map.of());
         }
 
         /** Convenience constructor without {@code MITM} item metadata. */
@@ -663,8 +680,9 @@ public final class Mc264RegistrySwap {
         McntDefs.CreativeTabDef[] tabs = McntDefs.parseCreativeTabs(mcntRaw, 0);
         Msh2ShapeReader shapes = Msh2ShapeReader.parseAllFromMcnt(mcntRaw);
         Map<Integer, McntDefs.ItemMeta> itemMeta = McntDefs.parseItemMeta(mcntRaw, items.length, 0);
+        Map<Integer, List<McntDefs.ItemTooltipLine>> itemTooltips = McntDefs.parseItemTooltips(mcntRaw, items.length, 0);
         boolean hasMbsp = (flags & McntDefs.MCNT_FLAG_BLOCK_STATE_PROPS) != 0;
-        return new SlotContent(blocks, items, entities, sounds, tabs, shapes, hasMbsp, itemMeta);
+        return new SlotContent(blocks, items, entities, sounds, tabs, shapes, hasMbsp, itemMeta, itemTooltips);
     }
 
     /**
@@ -1359,7 +1377,8 @@ public final class Mc264RegistrySwap {
                     }
                     ItemDef88 rebased = rebaseItemDef(raw, pi.assignedDefId(), resolvedBlockDefId, raw.tabId);
                     McntDefs.ItemMeta meta = slot.itemMeta().get(Integer.valueOf(pi.localIdx()));
-                    Item regItem = adapter.registerItemDef(rebased, pi.id(), paired, meta);
+                    List<McntDefs.ItemTooltipLine> tips = slot.itemTooltips().getOrDefault(Integer.valueOf(pi.localIdx()), List.of());
+                    Item regItem = adapter.registerItemDef(rebased, pi.id(), paired, meta, tips);
                     itemsByLocalIdx.put(pi.localIdx(), regItem);
                     addedItems.add(regItem);
                     addedItemDefs.add(rebased);

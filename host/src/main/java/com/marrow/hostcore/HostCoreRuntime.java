@@ -1104,6 +1104,8 @@ public final class HostCoreRuntime {
     public static final long QUERY_CLOT_SLOT_SPANS = 32L;
     /** Exact byte length of one {@link #QUERY_CLOT_SLOT_SPANS} payload. */
     public static final int CLOT_SLOT_SPANS_BYTES = 96;
+    /** Additive {@code marrow_query} opcode returning the frame's packed {@code MTL1} dynamic item tooltip lines ({@code runtime.QUERY_TOOLTIP_LINES}). */
+    public static final long QUERY_TOOLTIP_LINES = 33L;
 
     /** Host-only control-key prefix dispatched via {@code marrow_set_config}. */
     public static final String CTL_PREFIX = "marrow.ctl.";
@@ -1448,6 +1450,7 @@ public final class HostCoreRuntime {
     private volatile McntDefs.CreativeTabDef[] creativeTabDefs = new McntDefs.CreativeTabDef[0];
     private volatile McntDefs.KeybindDef[] keybindDefs = new McntDefs.KeybindDef[0];
     private volatile Map<Integer, McntDefs.ItemMeta> itemMetaByDefId = Collections.emptyMap();
+    private volatile Map<Integer, List<McntDefs.ItemTooltipLine>> itemTooltipsByDefId = Collections.emptyMap();
     private volatile Map<Long, ItemDef88> itemDefsByHash = Collections.emptyMap();
 
     private volatile Path worldDir;
@@ -4265,6 +4268,7 @@ public final class HostCoreRuntime {
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
             this.itemMetaByDefId = Collections.emptyMap();
+            this.itemTooltipsByDefId = Collections.emptyMap();
             this.shapeReader = Msh2ShapeReader.empty();
         }
         int nextBase = baseDefIndex;
@@ -4318,6 +4322,17 @@ public final class HostCoreRuntime {
                 }
             } catch (IllegalArgumentException e) {
                 diagRing.warn("MCNT_ITEM_META_PARSE_FAIL", "Failed parsing MCNT MITM table: " + e.getMessage());
+            }
+            try {
+                Map<Integer, List<McntDefs.ItemTooltipLine>> parsedTips =
+                    McntDefs.parseItemTooltips(mcntRaw, decodedItems.length, baseDefIndex);
+                if (!parsedTips.isEmpty()) {
+                    HashMap<Integer, List<McntDefs.ItemTooltipLine>> mergedTips = new HashMap<>(this.itemTooltipsByDefId);
+                    mergedTips.putAll(parsedTips);
+                    this.itemTooltipsByDefId = Collections.unmodifiableMap(mergedTips);
+                }
+            } catch (IllegalArgumentException e) {
+                diagRing.warn("MCNT_ITEM_TOOLTIP_PARSE_FAIL", "Failed parsing MCNT MTTP table: " + e.getMessage());
             }
             nextBase = baseDefIndex + decodedItems.length;
         }
@@ -4466,6 +4481,7 @@ public final class HostCoreRuntime {
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
         this.itemMetaByDefId = Collections.emptyMap();
+        this.itemTooltipsByDefId = Collections.emptyMap();
         this.shapeReader = Msh2ShapeReader.empty();
         this.contentLoaded = false;
         this.hasContentDefs = false;
@@ -10713,6 +10729,8 @@ public final class HostCoreRuntime {
     public McntDefs.KeybindDef[] keybindDefs() { return keybindDefs.clone(); }
     /** Returns optional {@code MITM} metadata for {@code defId}, or {@code null} when absent. */
     public McntDefs.ItemMeta itemMeta(int defId) { return itemMetaByDefId.get(Integer.valueOf(defId)); }
+    /** Returns optional static {@code MTTP} tooltip lines for {@code defId}, or an empty list when absent. */
+    public List<McntDefs.ItemTooltipLine> itemTooltips(int defId) { return itemTooltipsByDefId.getOrDefault(Integer.valueOf(defId), List.of()); }
     public PortMirrorContainer.Store portStore() { return portStore; }
     public InputDpiNormalizer inputNormalizer() { return inputNormalizer; }
     public RenderFrameSync renderFrameSync() { return renderFrameSync; }

@@ -52,6 +52,7 @@ public final class McntExtensionsTest {
         testMapColorAndKeybindCategory();
         testEventAndItemFlags();
         testMbspMitmAndKeybinds();
+        testMttpAndTooltipWire();
         System.out.println("McntExtensionsTest: OK (" + checks + " checks)");
     }
 
@@ -243,5 +244,168 @@ public final class McntExtensionsTest {
         byte[] badMitm = raw.clone();
         ByteBuffer.wrap(badMitm).order(ByteOrder.LITTLE_ENDIAN).putInt(mitmOff + 20, 1);
         checkThrows(() -> McntDefs.parseItemMeta(badMitm, 2, 0), "MITM non-zero flags");
+    }
+
+    private static void testMttpAndTooltipWire() {
+        check(McntDefs.MCNT_MTTP_DIR_EXT_OFF == 0xAC, "MTTP dir ext offset is 0xAC (TBL_EFFECT + 12)");
+        check(McntDefs.MCNT_MTTP_DIR_EXT_OFF
+            == ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_EFFECT * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12,
+            "MTTP dir ext offset matches TBL_EFFECT");
+
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] k0 = addStr(pool, "tooltip.wand.desc");
+        int[] k1 = addStr(pool, "tooltip.wand.shift");
+        int[] k2 = addStr(pool, "tooltip.chisel.caf\u00e9");
+        int[] kCtrl = addStr(pool, "bad\nkey");
+        byte[] poolBytes = pool.toByteArray();
+
+        int poolOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int mttpOff = align8(poolOff + poolBytes.length);
+        int entriesOff = mttpOff + McntDefs.MTTP_HEADER_BYTES;
+        int linesOff = entriesOff + 2 * McntDefs.STRIDE_ITEM_TOOLTIP_ENTRY;
+        int total = linesOff + 3 * McntDefs.STRIDE_ITEM_TOOLTIP_LINE;
+
+        byte[] raw = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ItemDef88.MCNT_MAGIC);
+        bb.putInt(4, ItemDef88.MCNT_VERSION);
+        bb.putInt(8, 1 | McntDefs.MCNT_FLAG_ITEM_TOOLTIPS);
+        bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        bb.putLong(16, total);
+        bb.putInt(24, poolOff);
+        bb.putInt(28, poolBytes.length);
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+        putDir(bb, McntDefs.TBL_EFFECT, 0, 0, McntDefs.STRIDE_EFFECT, mttpOff);
+
+        // MTTP header: 2 entries, 3 lines.
+        bb.putInt(mttpOff, McntDefs.MTTP_MAGIC);
+        bb.putInt(mttpOff + 4, 2);
+        bb.putInt(mttpOff + 8, McntDefs.STRIDE_ITEM_TOOLTIP_ENTRY);
+        bb.putInt(mttpOff + 12, McntDefs.MTTP_VERSION);
+        bb.putInt(mttpOff + 16, 3);
+        bb.putInt(mttpOff + 20, McntDefs.STRIDE_ITEM_TOOLTIP_LINE);
+        // Entry 0: item_idx=0, start=0, count=2.
+        bb.putInt(entriesOff, 0);
+        bb.putShort(entriesOff + 4, (short) 0);
+        raw[entriesOff + 6] = 2;
+        raw[entriesOff + 7] = 0;
+        // Entry 1: item_idx=2, start=2, count=1.
+        bb.putInt(entriesOff + 8, 2);
+        bb.putShort(entriesOff + 12, (short) 2);
+        raw[entriesOff + 14] = 1;
+        raw[entriesOff + 15] = 0;
+        // Lines 0..2.
+        bb.putInt(linesOff, k0[0]);
+        bb.putInt(linesOff + 4, k0[1]);
+        bb.putInt(linesOff + 8, 0);
+        raw[linesOff + 12] = 0;
+        int l1 = linesOff + 16;
+        bb.putInt(l1, k1[0]);
+        bb.putInt(l1 + 4, k1[1]);
+        bb.putInt(l1 + 8, 0x55FFFF);
+        raw[l1 + 12] = (byte) (McntDefs.ITEM_TOOLTIP_FLAG_ITALIC | McntDefs.ITEM_TOOLTIP_FLAG_BOLD);
+        int l2 = linesOff + 32;
+        bb.putInt(l2, k2[0]);
+        bb.putInt(l2 + 4, k2[1]);
+        bb.putInt(l2 + 8, 0);
+        raw[l2 + 12] = (byte) McntDefs.ITEM_TOOLTIP_FLAG_HAS_COLOR;
+
+        Map<Integer, List<McntDefs.ItemTooltipLine>> parsed = McntDefs.parseItemTooltips(raw, 3, 20);
+        check(parsed.size() == 2 && parsed.containsKey(20) && parsed.containsKey(22), "MTTP rebased keys");
+        check(parsed.get(20).size() == 2, "MTTP item 20 has 2 lines");
+        check("tooltip.wand.desc".equals(parsed.get(20).get(0).key()) && parsed.get(20).get(0).colorRgb() == 0, "MTTP line 0");
+        check("tooltip.wand.shift".equals(parsed.get(20).get(1).key())
+            && parsed.get(20).get(1).colorRgb() == 0x55FFFF
+            && parsed.get(20).get(1).flags() == (McntDefs.ITEM_TOOLTIP_FLAG_ITALIC | McntDefs.ITEM_TOOLTIP_FLAG_BOLD),
+            "MTTP line 1 styled");
+        check("tooltip.chisel.caf\u00e9".equals(parsed.get(22).get(0).key())
+            && parsed.get(22).get(0).flags() == McntDefs.ITEM_TOOLTIP_FLAG_HAS_COLOR, "MTTP line 2 UTF-8 + black");
+
+        // Flag clear -> empty map (legacy .clot compatibility).
+        byte[] noFlag = raw.clone();
+        ByteBuffer.wrap(noFlag).order(ByteOrder.LITTLE_ENDIAN).putInt(8, 1);
+        check(McntDefs.parseItemTooltips(noFlag, 3, 0).isEmpty(), "MTTP absent when flag clear");
+
+        // Negative MTTP checks.
+        checkThrows(() -> McntDefs.parseItemTooltips(raw, 0, 0), "MTTP entry_count > itemCount=0");
+        checkThrows(() -> McntDefs.parseItemTooltips(raw, 3, -1), "MTTP negative baseDefIndex");
+        checkThrows(() -> McntDefs.parseItemTooltips(raw, 3, Integer.MAX_VALUE), "MTTP defId overflow");
+        byte[] badMagic = raw.clone();
+        ByteBuffer.wrap(badMagic).order(ByteOrder.LITTLE_ENDIAN).putInt(mttpOff, 0x12345678);
+        checkThrows(() -> McntDefs.parseItemTooltips(badMagic, 3, 0), "MTTP bad magic");
+        byte[] badVer = raw.clone();
+        ByteBuffer.wrap(badVer).order(ByteOrder.LITTLE_ENDIAN).putInt(mttpOff + 12, 2);
+        checkThrows(() -> McntDefs.parseItemTooltips(badVer, 3, 0), "MTTP bad version");
+        byte[] badUnsorted = raw.clone();
+        ByteBuffer.wrap(badUnsorted).order(ByteOrder.LITTLE_ENDIAN).putInt(entriesOff + 8, 0);
+        checkThrows(() -> McntDefs.parseItemTooltips(badUnsorted, 3, 0), "MTTP unsorted item_idx");
+        byte[] badRsvd = raw.clone();
+        badRsvd[entriesOff + 7] = 1;
+        checkThrows(() -> McntDefs.parseItemTooltips(badRsvd, 3, 0), "MTTP entry reserved byte");
+        byte[] badColor = raw.clone();
+        ByteBuffer.wrap(badColor).order(ByteOrder.LITTLE_ENDIAN).putInt(linesOff + 8, 0xFF000000);
+        checkThrows(() -> McntDefs.parseItemTooltips(badColor, 3, 0), "MTTP color > 24-bit");
+        byte[] badFlags = raw.clone();
+        badFlags[linesOff + 12] = 0x20;
+        checkThrows(() -> McntDefs.parseItemTooltips(badFlags, 3, 0), "MTTP unknown flag");
+        byte[] badPad = raw.clone();
+        badPad[linesOff + 15] = 1;
+        checkThrows(() -> McntDefs.parseItemTooltips(badPad, 3, 0), "MTTP line pad non-zero");
+        byte[] badCtrl = raw.clone();
+        ByteBuffer.wrap(badCtrl).order(ByteOrder.LITTLE_ENDIAN).putInt(linesOff, kCtrl[0]).putInt(linesOff + 4, kCtrl[1]);
+        checkThrows(() -> McntDefs.parseItemTooltips(badCtrl, 3, 0), "MTTP control char in key");
+        byte[] badUtf8 = raw.clone();
+        badUtf8[poolOff + k0[0]] = (byte) 0xFF;
+        checkThrows(() -> McntDefs.parseItemTooltips(badUtf8, 3, 0), "MTTP invalid UTF-8");
+        byte[] badGap = raw.clone();
+        badGap[entriesOff + 6] = 1;
+        checkThrows(() -> McntDefs.parseItemTooltips(badGap, 3, 0), "MTTP non-contiguous CSR");
+
+        // MHD1_OP_TOOLTIP_TARGET encode checks.
+        byte[] tb = new byte[HudBridgeCodec.MHD1_TOOLTIP_TARGET_BYTES];
+        check(HudBridgeCodec.encodeTooltipTarget(new byte[55], 0, 1L, 2L, 3L, 1, 0, 0, 0, -1, 0) == 0, "target short buf");
+        check(HudBridgeCodec.encodeTooltipTarget(tb, 0, 0L, 2L, 3L, 1, 0, 0, 0, -1, 0) == 0, "target seq=0 rejected");
+        check(HudBridgeCodec.encodeTooltipTarget(tb, 0, 1L, 2L, 3L, 1, 0, 0, 0, -2, 0) == 0, "target slot<-1 rejected");
+        check(HudBridgeCodec.encodeTooltipTarget(tb, 0, 1L, 2L, 3L, 1, 0, 0, 0, 0, 0x40) == 0, "target bad flag rejected");
+        int tw = HudBridgeCodec.encodeTooltipTarget(
+            tb, 0, 9L, 0x1122L, 0x3344L, 4, 5, 100, 7, 3,
+            HudBridgeCodec.TOOLTIP_CTX_SHIFT | HudBridgeCodec.TOOLTIP_CTX_ADVANCED);
+        check(tw == 56 && Xxh64.le32(tb, 4) == HudBridgeCodec.MHD1_OP_TOOLTIP_TARGET && Xxh64.le64(tb, 8) == 9L,
+            "target encoded");
+        check(HudBridgeCodec.encodeTooltipTargetClear(tb, 0) == 56
+            && Xxh64.le64(tb, 8) == 0L && Xxh64.le32(tb, 48) == -1, "target clear encoded");
+
+        // MTL1 decode checks (valid + strict rejections).
+        byte[] s0 = "Energy: 500 FE".getBytes(StandardCharsets.UTF_8);
+        byte[] s1 = "tooltip.demo.key".getBytes(StandardCharsets.UTF_8);
+        int mtlLen = HudBridgeCodec.MTL1_HEADER_BYTES + 3 * HudBridgeCodec.MTL1_LINE_HEADER_BYTES + s0.length + s1.length;
+        byte[] mtl = new byte[mtlLen];
+        ByteBuffer mb = ByteBuffer.wrap(mtl).order(ByteOrder.LITTLE_ENDIAN);
+        mb.putInt(HudBridgeCodec.MTL1_MAGIC).putInt(3).putLong(42L);
+        mb.putInt(0x55FF55).putInt(HudBridgeCodec.TOOLTIP_LINE_BOLD).putInt(s0.length).put(s0);
+        mb.putInt(0).putInt(0).putInt(0); // blank spacer line
+        mb.putInt(0).putInt(HudBridgeCodec.TOOLTIP_LINE_TRANSLATABLE).putInt(s1.length).put(s1);
+        HudBridgeCodec.TooltipLinesPacket pkt = HudBridgeCodec.decodeTooltipLines(mtl, 0, mtlLen);
+        check(pkt != null && pkt.targetSeq() == 42L && pkt.lines().size() == 3, "MTL1 decoded 3 lines");
+        check("Energy: 500 FE".equals(pkt.lines().get(0).text()) && !pkt.lines().get(0).isTranslatable(), "MTL1 line 0");
+        check("".equals(pkt.lines().get(1).text()), "MTL1 blank spacer");
+        check("tooltip.demo.key".equals(pkt.lines().get(2).text()) && pkt.lines().get(2).isTranslatable(), "MTL1 line 2");
+
+        check(HudBridgeCodec.decodeTooltipLines(mtl, 0, mtlLen - 1) == null, "MTL1 truncated rejected");
+        byte[] trailing = java.util.Arrays.copyOf(mtl, mtlLen + 1);
+        check(HudBridgeCodec.decodeTooltipLines(trailing, 0, trailing.length) == null, "MTL1 trailing byte rejected");
+        byte[] emptyKey = mtl.clone();
+        int spacerOff = HudBridgeCodec.MTL1_HEADER_BYTES + HudBridgeCodec.MTL1_LINE_HEADER_BYTES + s0.length;
+        ByteBuffer.wrap(emptyKey).order(ByteOrder.LITTLE_ENDIAN).putInt(spacerOff + 4, HudBridgeCodec.TOOLTIP_LINE_TRANSLATABLE);
+        check(HudBridgeCodec.decodeTooltipLines(emptyKey, 0, mtlLen) == null, "MTL1 empty translatable rejected");
+        byte[] badMtlUtf8 = mtl.clone();
+        badMtlUtf8[HudBridgeCodec.MTL1_HEADER_BYTES + HudBridgeCodec.MTL1_LINE_HEADER_BYTES] = (byte) 0x80;
+        check(HudBridgeCodec.decodeTooltipLines(badMtlUtf8, 0, mtlLen) == null, "MTL1 bad UTF-8 rejected");
+        byte[] badMtlCtrl = mtl.clone();
+        badMtlCtrl[HudBridgeCodec.MTL1_HEADER_BYTES + HudBridgeCodec.MTL1_LINE_HEADER_BYTES] = 0x0A;
+        check(HudBridgeCodec.decodeTooltipLines(badMtlCtrl, 0, mtlLen) == null, "MTL1 newline rejected");
+        byte[] badMtlSeq = mtl.clone();
+        ByteBuffer.wrap(badMtlSeq).order(ByteOrder.LITTLE_ENDIAN).putLong(8, 0L);
+        check(HudBridgeCodec.decodeTooltipLines(badMtlSeq, 0, mtlLen) == null, "MTL1 seq=0 rejected");
     }
 }

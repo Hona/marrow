@@ -176,6 +176,7 @@ public final class Mc264StackSerializerTest {
             testAdapterLifecycleMirrorDropsAndMaxStack();
             testRefusedMountIsNotUnhandled();
             testIssue489PlayerSlotChurnAndMirrorOwnership();
+            testItemTooltipsStaticAndDynamic();
             return checks;
         }
 
@@ -1569,6 +1570,148 @@ public final class Mc264StackSerializerTest {
                 } else {
                     check(res == null && tooLarge[0], "depth " + depth + " rejected as too large");
                 }
+            }
+        }
+
+        private static void testItemTooltipsStaticAndDynamic() throws Exception {
+            Mc264ItemTooltips.clearStaticTooltips();
+            Mc264ItemTooltips.reset();
+            try {
+                Item sword = net.minecraft.world.item.Items.IRON_SWORD;
+                Item apple = net.minecraft.world.item.Items.APPLE;
+                ItemStack stackA = new ItemStack(sword, 1);
+                ItemStack crafted = new ItemStack(sword, 1);
+                check(ItemStack.isSameItemSameComponents(stackA, crafted), "baseline stacks match");
+                check(!stackA.has(DataComponents.LORE) || stackA.get(DataComponents.LORE).lines().isEmpty(),
+                    "baseline stack has no lore");
+
+                // 1. Static MTTP lines: default gray, RGB + italic/bold, explicit black, no LORE mutation.
+                Mc264ItemTooltips.setStaticTooltips(sword, List.of(
+                    new com.marrow.hostcore.McntDefs.ItemTooltipLine("tooltip.demo.desc", 0, 0),
+                    new com.marrow.hostcore.McntDefs.ItemTooltipLine(
+                        "tooltip.demo.accent", 0x55FFFF,
+                        com.marrow.hostcore.McntDefs.ITEM_TOOLTIP_FLAG_ITALIC
+                            | com.marrow.hostcore.McntDefs.ITEM_TOOLTIP_FLAG_BOLD),
+                    new com.marrow.hostcore.McntDefs.ItemTooltipLine(
+                        "tooltip.demo.black", 0,
+                        com.marrow.hostcore.McntDefs.ITEM_TOOLTIP_FLAG_HAS_COLOR
+                            | com.marrow.hostcore.McntDefs.ITEM_TOOLTIP_FLAG_UNDERLINED
+                            | com.marrow.hostcore.McntDefs.ITEM_TOOLTIP_FLAG_STRIKETHROUGH)
+                ));
+                java.util.ArrayList<Component> out = new java.util.ArrayList<>();
+                net.minecraft.world.item.component.TooltipDisplay shown =
+                    net.minecraft.world.item.component.TooltipDisplay.DEFAULT;
+                Mc264ItemTooltips.onAfterAppendHoverText(
+                    stackA, shown, net.minecraft.world.item.TooltipFlag.NORMAL, out::add);
+                check(out.size() == 3, "static tooltip emitted 3 lines");
+                check(out.get(0).getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents tc0
+                    && "tooltip.demo.desc".equals(tc0.getKey()), "static line 0 is translatable");
+                check(out.get(0).getStyle().getColor() != null
+                    && out.get(0).getStyle().getColor().getValue() == 0xAAAAAA,
+                    "static line 0 defaults to vanilla GRAY");
+                check(!out.get(0).getStyle().isItalic(), "static line 0 is not forced italic");
+                check(out.get(1).getStyle().getColor().getValue() == 0x55FFFF
+                    && out.get(1).getStyle().isItalic() && out.get(1).getStyle().isBold(),
+                    "static line 1 RGB + italic + bold");
+                check(out.get(2).getStyle().getColor().getValue() == 0x000000
+                    && out.get(2).getStyle().isUnderlined() && out.get(2).getStyle().isStrikethrough(),
+                    "static line 2 explicit black + underlined + strikethrough");
+                check(ItemStack.isSameItemSameComponents(stackA, crafted),
+                    "static tooltip does not mutate DataComponents.LORE or break stacking");
+
+                // hideTooltip suppresses static and dynamic lines in normal mode, not in creative mode.
+                net.minecraft.world.item.component.TooltipDisplay hidden =
+                    new net.minecraft.world.item.component.TooltipDisplay(
+                        false, true, new java.util.LinkedHashSet<>());
+                out.clear();
+                Mc264ItemTooltips.onAfterAppendHoverText(
+                    stackA, hidden, net.minecraft.world.item.TooltipFlag.NORMAL, out::add);
+                check(out.isEmpty(), "hideTooltip suppresses static lines in NORMAL");
+                Mc264ItemTooltips.onAfterAppendHoverText(
+                    stackA, hidden, net.minecraft.world.item.TooltipFlag.NORMAL.asCreative(), out::add);
+                check(out.size() == 3, "creative flag still shows static lines");
+
+                // Snapshot / restore for registry append rollback.
+                Map<Item, Component[]> snap = Mc264ItemTooltips.snapshotStaticTooltips();
+                Mc264ItemTooltips.setStaticTooltips(apple, List.of(
+                    new com.marrow.hostcore.McntDefs.ItemTooltipLine("tooltip.demo.apple", 0, 0)));
+                Mc264ItemTooltips.restoreStaticTooltips(snap);
+                out.clear();
+                Mc264ItemTooltips.onAfterAppendHoverText(
+                    new ItemStack(apple, 1), shown, net.minecraft.world.item.TooltipFlag.NORMAL, out::add);
+                check(out.isEmpty(), "restoreStaticTooltips rolls back appended item");
+
+                // 2. Dynamic MTL1 lines: bound to exact (item, components, count), render thread only, inside Gui extract.
+                ItemStack apple2 = new ItemStack(apple, 2);
+                byte[] lit = "Nutrition: +4".getBytes(StandardCharsets.UTF_8);
+                byte[] key = "tooltip.demo.shift".getBytes(StandardCharsets.UTF_8);
+                int mtlLen = com.marrow.hostcore.HudBridgeCodec.MTL1_HEADER_BYTES
+                    + 3 * com.marrow.hostcore.HudBridgeCodec.MTL1_LINE_HEADER_BYTES + lit.length + key.length;
+                byte[] mtl = new byte[mtlLen];
+                ByteBuffer mb = ByteBuffer.wrap(mtl).order(ByteOrder.LITTLE_ENDIAN);
+                mb.putInt(com.marrow.hostcore.HudBridgeCodec.MTL1_MAGIC).putInt(3).putLong(77L);
+                mb.putInt(0xFFAA00).putInt(0).putInt(lit.length).put(lit);
+                mb.putInt(0).putInt(0).putInt(0);
+                mb.putInt(0).putInt(com.marrow.hostcore.HudBridgeCodec.TOOLTIP_LINE_TRANSLATABLE).putInt(key.length).put(key);
+                // Mismatched seq rejected.
+                check(!Mc264ItemTooltips.applyDecodedPacket(mtl, mtlLen, 1L, 78L, apple2.copy(), 2),
+                    "stale MTL1 seq rejected");
+                check(Mc264ItemTooltips.applyDecodedPacket(mtl, mtlLen, 1L, 77L, apple2.copy(), 2),
+                    "matching MTL1 applied");
+
+                // Outside Gui.extractRenderState -> not injected.
+                out.clear();
+                Mc264ItemTooltips.onBeforeAdvancedTooltip(
+                    apple2, shown, net.minecraft.world.item.TooltipFlag.NORMAL, out::add);
+                check(out.isEmpty(), "dynamic lines skipped outside Gui.extractRenderState");
+
+                // Inside Gui.extractRenderState on render thread -> injected for matching stack only.
+                Mc264ItemTooltips.onGuiExtractHead();
+                Mc264ItemTooltips.onBeforeAdvancedTooltip(
+                    apple2, shown, net.minecraft.world.item.TooltipFlag.NORMAL, out::add);
+                check(out.size() == 3, "dynamic lines injected for matching vanilla stack");
+                check("Nutrition: +4".equals(out.get(0).getString())
+                    && out.get(0).getStyle().getColor().getValue() == 0xFFAA00, "dynamic literal + color");
+                check(out.get(1).getString().isEmpty(), "dynamic empty spacer line");
+                check(out.get(2).getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents tc2
+                    && "tooltip.demo.shift".equals(tc2.getKey()), "dynamic translatable line");
+
+                // Different count, different item, or different custom_data must NOT receive apple2's lines.
+                out.clear();
+                Mc264ItemTooltips.onBeforeAdvancedTooltip(
+                    new ItemStack(apple, 3), shown, net.minecraft.world.item.TooltipFlag.NORMAL, out::add);
+                check(out.isEmpty(), "dynamic lines do not leak to different count");
+                Mc264ItemTooltips.onBeforeAdvancedTooltip(
+                    stackA, shown, net.minecraft.world.item.TooltipFlag.NORMAL, out::add);
+                check(out.isEmpty(), "dynamic lines do not leak to different item");
+                ItemStack appleTag = new ItemStack(apple, 2);
+                CompoundTag ct = new CompoundTag();
+                ct.putInt("energy", 500);
+                appleTag.set(DataComponents.CUSTOM_DATA, net.minecraft.world.item.component.CustomData.of(ct));
+                Mc264ItemTooltips.onBeforeAdvancedTooltip(
+                    appleTag, shown, net.minecraft.world.item.TooltipFlag.NORMAL, out::add);
+                check(out.isEmpty(), "dynamic lines do not leak to different custom_data");
+
+                // Background thread (e.g. SessionSearchTrees) gets static lines, never dynamic lines.
+                java.util.ArrayList<Component> bgStatic = new java.util.ArrayList<>();
+                java.util.ArrayList<Component> bgDyn = new java.util.ArrayList<>();
+                Thread bg = new Thread(() -> {
+                    Mc264ItemTooltips.onAfterAppendHoverText(
+                        stackA, shown, net.minecraft.world.item.TooltipFlag.NORMAL, bgStatic::add);
+                    Mc264ItemTooltips.onBeforeAdvancedTooltip(
+                        apple2, shown, net.minecraft.world.item.TooltipFlag.NORMAL, bgDyn::add);
+                }, "marrow-tooltip-bg-test");
+                bg.start();
+                bg.join(5000L);
+                check(bgStatic.size() == 3, "background thread receives static MTTP lines");
+                check(bgDyn.isEmpty(), "background thread never receives dynamic tooltip lines");
+
+                Mc264ItemTooltips.endGuiExtract();
+                check(ItemStack.isSameItemSameComponents(apple2, new ItemStack(apple, 2)),
+                    "dynamic tooltip does not mutate DataComponents.LORE");
+            } finally {
+                Mc264ItemTooltips.reset();
+                Mc264ItemTooltips.clearStaticTooltips();
             }
         }
 

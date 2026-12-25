@@ -36,6 +36,70 @@ public final class HudBridgeCodec {
     public static final int MHD1_OP_PLAYER_TAB = 6;
     /** {@code MHD1} opcode: replace the player tab header and footer ({@code 16 + header_len + footer_len B}). */
     public static final int MHD1_OP_PLAYER_TAB_TEXT = 7;
+    /** {@code MHD1} opcode: replace or clear the active hovered item tooltip target ({@code 56 B}; {@code seq == 0} clears). */
+    public static final int MHD1_OP_TOOLTIP_TARGET = 8;
+    /** Fixed wire size of one encoded {@code HoveredTooltip} payload ({@code 48 B}). */
+    public static final int HOVERED_TOOLTIP_WIRE_BYTES = 48;
+    /** Exact byte size of one {@link #MHD1_OP_TOOLTIP_TARGET} record ({@code 8 + 48 = 56 B}). */
+    public static final int MHD1_TOOLTIP_TARGET_BYTES = MHD1_HEADER_BYTES + HOVERED_TOOLTIP_WIRE_BYTES;
+    /** {@code HoveredTooltip.flags} bit 0: Shift is held. */
+    public static final int TOOLTIP_CTX_SHIFT = 1 << 0;
+    /** {@code HoveredTooltip.flags} bit 1: Ctrl (or Command on macOS) is held. */
+    public static final int TOOLTIP_CTX_CTRL = 1 << 1;
+    /** {@code HoveredTooltip.flags} bit 2: Alt is held. */
+    public static final int TOOLTIP_CTX_ALT = 1 << 2;
+    /** {@code HoveredTooltip.flags} bit 3: advanced item tooltips ({@code F3+H}) are active. */
+    public static final int TOOLTIP_CTX_ADVANCED = 1 << 3;
+    /** {@code HoveredTooltip.flags} bit 4: creative tooltip flag is active. */
+    public static final int TOOLTIP_CTX_CREATIVE = 1 << 4;
+    /** {@code HoveredTooltip.flags} bit 5: hovered stack carries {@code minecraft:custom_data}. */
+    public static final int TOOLTIP_CTX_HAS_CUSTOM_DATA = 1 << 5;
+    /** Bitmask of all defined {@code TOOLTIP_CTX_*} bits. */
+    public static final int TOOLTIP_CTX_FLAG_MASK = 0x3F;
+    /** Dynamic tooltip line flag bit 0: italic. */
+    public static final int TOOLTIP_LINE_ITALIC = 1 << 0;
+    /** Dynamic tooltip line flag bit 1: bold. */
+    public static final int TOOLTIP_LINE_BOLD = 1 << 1;
+    /** Dynamic tooltip line flag bit 2: underlined. */
+    public static final int TOOLTIP_LINE_UNDERLINED = 1 << 2;
+    /** Dynamic tooltip line flag bit 3: strikethrough. */
+    public static final int TOOLTIP_LINE_STRIKETHROUGH = 1 << 3;
+    /** Dynamic tooltip line flag bit 4: explicit 24-bit RGB color (allows {@code 0x000000} black). */
+    public static final int TOOLTIP_LINE_HAS_COLOR = 1 << 4;
+    /** Dynamic tooltip line flag bit 5: interpret {@code text} as a translation key. */
+    public static final int TOOLTIP_LINE_TRANSLATABLE = 1 << 5;
+    /** Bitmask of all defined {@code TOOLTIP_LINE_*} bits. */
+    public static final int TOOLTIP_LINE_FLAG_MASK = 0x3F;
+    /** Maximum valid 24-bit RGB color value ({@code 0x00FFFFFF}). */
+    public static final int TOOLTIP_COLOR_MAX = 0x00FF_FFFF;
+    /** Maximum dynamic tooltip lines accepted across all mods in one frame ({@code 32}). */
+    public static final int TOOLTIP_MAX_LINES = 32;
+    /** Maximum dynamic tooltip lines accepted from one mod slot in one frame ({@code 16}). */
+    public static final int TOOLTIP_MAX_LINES_PER_MOD = 16;
+    /** Maximum UTF-8 byte length of one dynamic tooltip line or translation key ({@code 256}). */
+    public static final int TOOLTIP_MAX_LINE_BYTES = 256;
+    /** Maximum combined UTF-8 bytes of all dynamic tooltip lines in one frame ({@code 4096}). */
+    public static final int TOOLTIP_MAX_TOTAL_BYTES = 4096;
+    /** Little-endian magic {@code "MTL1"} ({@code 0x314C544D}) for {@code QUERY_TOOLTIP_LINES} payloads. */
+    public static final int MTL1_MAGIC = 0x314C_544D;
+    /** Fixed header byte size of one {@code MTL1} payload ({@code magic: u32, line_count: u32, target_seq: u64}). */
+    public static final int MTL1_HEADER_BYTES = 16;
+    /** Fixed per-line header byte size inside {@code MTL1} ({@code color_rgb: u32, flags: u32, text_len: u32}). */
+    public static final int MTL1_LINE_HEADER_BYTES = 12;
+    /** Maximum byte size of one {@code MTL1} payload ({@code 16 + 32 * 12 + 4096 = 4496}). */
+    public static final int MTL1_MAX_BYTES =
+        MTL1_HEADER_BYTES + TOOLTIP_MAX_LINES * MTL1_LINE_HEADER_BYTES + TOOLTIP_MAX_TOTAL_BYTES;
+
+    /** One decoded dynamic tooltip line from an {@code MTL1} payload. */
+    public record TooltipLine(String text, int colorRgb, int flags) {
+        /** Returns {@code true} when {@link #text()} is a translation key rather than literal text. */
+        public boolean isTranslatable() {
+            return (flags & TOOLTIP_LINE_TRANSLATABLE) != 0;
+        }
+    }
+
+    /** Decoded {@code MTL1} payload returned by {@link HostCoreRuntime#QUERY_TOOLTIP_LINES}. */
+    public record TooltipLinesPacket(long targetSeq, List<TooltipLine> lines) {}
     /** Exact byte size of one {@link #MHD1_OP_SCREEN_EDITOR} record. */
     public static final int MHD1_SCREEN_EDITOR_BYTES = 32;
     /** {@link #MHD1_OP_SCREEN_EDITOR} kind: no vanilla sign or book editor screen is open. */
@@ -388,6 +452,139 @@ public final class HudBridgeCodec {
             System.arraycopy(foot, 0, dst, off + MHD1_PLAYER_TAB_TEXT_HEADER_BYTES + hlen, flen);
         }
         return total;
+    }
+
+    /**
+     * Encodes a 56-byte {@link #MHD1_OP_TOOLTIP_TARGET} clear sentinel ({@code seq = 0},
+     * {@code slot = -1}) into {@code dst} at {@code off}. Returns {@link #MHD1_TOOLTIP_TARGET_BYTES}
+     * or {@code 0} when {@code dst} is too small.
+     */
+    public static int encodeTooltipTargetClear(byte[] dst, int off) {
+        if (dst == null || off < 0 || dst.length - off < MHD1_TOOLTIP_TARGET_BYTES) {
+            return 0;
+        }
+        putLe32(dst, off, MHD1_MAGIC);
+        putLe32(dst, off + 4, MHD1_OP_TOOLTIP_TARGET);
+        putLe64(dst, off + 8, 0L);
+        putLe64(dst, off + 16, 0L);
+        putLe64(dst, off + 24, 0L);
+        putLe32(dst, off + 32, 0);
+        putLe32(dst, off + 36, 0);
+        putLe32(dst, off + 40, 0);
+        putLe32(dst, off + 44, 0);
+        putLe32(dst, off + 48, -1);
+        putLe32(dst, off + 52, 0);
+        return MHD1_TOOLTIP_TARGET_BYTES;
+    }
+
+    /**
+     * Encodes a 56-byte {@link #MHD1_OP_TOOLTIP_TARGET} snapshot into {@code dst} at {@code off}.
+     * Returns {@link #MHD1_TOOLTIP_TARGET_BYTES}, or {@code 0} when {@code dst} is too small or any
+     * field is invalid ({@code seq == 0}, {@code itemHash == 0}, {@code count <= 0}, {@code slot < -1},
+     * or unknown {@code flags}).
+     */
+    public static int encodeTooltipTarget(
+        byte[] dst,
+        int off,
+        long seq,
+        long itemHash,
+        long nsHash,
+        int count,
+        int damage,
+        int maxDamage,
+        int metaId,
+        int slot,
+        int flags
+    ) {
+        if (dst == null || off < 0 || dst.length - off < MHD1_TOOLTIP_TARGET_BYTES
+            || seq == 0L || itemHash == 0L || count <= 0 || slot < -1
+            || (flags & ~TOOLTIP_CTX_FLAG_MASK) != 0) {
+            return 0;
+        }
+        int safeMaxDmg = Math.max(0, maxDamage);
+        int safeDmg = safeMaxDmg > 0 ? Math.max(0, damage) : 0;
+        putLe32(dst, off, MHD1_MAGIC);
+        putLe32(dst, off + 4, MHD1_OP_TOOLTIP_TARGET);
+        putLe64(dst, off + 8, seq);
+        putLe64(dst, off + 16, itemHash);
+        putLe64(dst, off + 24, nsHash);
+        putLe32(dst, off + 32, count);
+        putLe32(dst, off + 36, safeDmg);
+        putLe32(dst, off + 40, safeMaxDmg);
+        putLe32(dst, off + 44, metaId);
+        putLe32(dst, off + 48, slot);
+        putLe32(dst, off + 52, flags);
+        return MHD1_TOOLTIP_TARGET_BYTES;
+    }
+
+    /**
+     * Strictly decodes one {@code MTL1} payload from {@code src[off..off+len)}.
+     * Returns {@code null} when malformed, truncated, over bounds, containing trailing bytes,
+     * invalid UTF-8, ISO control characters, an empty translation key, or unknown flags/colors.
+     */
+    public static TooltipLinesPacket decodeTooltipLines(byte[] src, int off, int len) {
+        if (src == null || off < 0 || len < MTL1_HEADER_BYTES || len > MTL1_MAX_BYTES || off > src.length - len) {
+            return null;
+        }
+        if (Xxh64.le32(src, off) != MTL1_MAGIC) {
+            return null;
+        }
+        long countU = Integer.toUnsignedLong(Xxh64.le32(src, off + 4));
+        long targetSeq = Xxh64.le64(src, off + 8);
+        if (countU == 0L || countU > TOOLTIP_MAX_LINES || targetSeq == 0L) {
+            return null;
+        }
+        int count = (int) countU;
+        int end = off + len;
+        int pos = off + MTL1_HEADER_BYTES;
+        int totalText = 0;
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        TooltipLine[] lines = new TooltipLine[count];
+        for (int i = 0; i < count; i++) {
+            if (end - pos < MTL1_LINE_HEADER_BYTES) {
+                return null;
+            }
+            int colorRgb = Xxh64.le32(src, pos);
+            int flags = Xxh64.le32(src, pos + 4);
+            long tlenU = Integer.toUnsignedLong(Xxh64.le32(src, pos + 8));
+            pos += MTL1_LINE_HEADER_BYTES;
+            if ((colorRgb & ~TOOLTIP_COLOR_MAX) != 0 || (flags & ~TOOLTIP_LINE_FLAG_MASK) != 0) {
+                return null;
+            }
+            if (tlenU > TOOLTIP_MAX_LINE_BYTES || tlenU > end - pos) {
+                return null;
+            }
+            int tlen = (int) tlenU;
+            if (tlen == 0 && (flags & TOOLTIP_LINE_TRANSLATABLE) != 0) {
+                return null;
+            }
+            if (tlen > TOOLTIP_MAX_TOTAL_BYTES - totalText) {
+                return null;
+            }
+            String text;
+            if (tlen == 0) {
+                text = "";
+            } else {
+                decoder.reset();
+                try {
+                    text = decoder.decode(ByteBuffer.wrap(src, pos, tlen)).toString();
+                } catch (CharacterCodingException e) {
+                    return null;
+                }
+                if (hasIsoControl(text)) {
+                    return null;
+                }
+            }
+            lines[i] = new TooltipLine(text, colorRgb, flags);
+            pos += tlen;
+            totalText += tlen;
+        }
+        if (pos != end) {
+            return null;
+        }
+        return new TooltipLinesPacket(targetSeq, List.of(lines));
     }
 
     /** Returns {@code true} when {@code s} contains any ISO control character ({@code U+0000..U+001F} or {@code U+007F..U+009F}). */

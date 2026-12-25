@@ -174,6 +174,60 @@ pub const MAX_ITEM_EXTRA_EFFECTS: u64 = 32u64
 
 /// Most total effect entries one `MITX` table can hold, because `effect_start` is a `u16`.
 pub const ITEM_EXTRA_EFFECT_MAX_TOTAL: u64 = 65535u64
+/// Header flag bit indicating an optional trailing `MTTP` static item tooltip table is present.
+///
+/// When set, the reserved `u32` at byte offset `0xAC` (`TBL_EFFECT` directory entry `+12`)
+/// holds the 8-byte-aligned byte offset of the `MTTP` CSR table within `total_bytes`.
+/// When clear, no `MTTP` bytes are emitted and existing `.clot` packs stay byte-identical.
+pub const CONTENT_FLAG_ITEM_TOOLTIPS: u32 = 1u32 << 10u32
+
+/// Little-endian 4-byte magic word (`"MTTP"`, `0x5054544D`) starting the optional static item tooltip table.
+pub const ITEM_TOOLTIP_MAGIC: u32 = 0x5054544Du32
+
+/// Binary format version of the optional trailing `MTTP` static item tooltip table (`1`).
+pub const ITEM_TOOLTIP_VERSION: u32 = 1u32
+
+/// Fixed header size in bytes of the optional trailing `MTTP` table (`24` bytes).
+pub const ITEM_TOOLTIP_HEADER_BYTES: u64 = 24u64
+
+/// Fixed byte stride of one sparse `MTTP` item entry (`8` bytes: `item_idx`, `line_start`, `line_count`, `reserved`).
+pub const STRIDE_ITEM_TOOLTIP_ENTRY: u32 = 8u32
+
+/// Fixed byte stride of one `MTTP` tooltip line (`16` bytes: `key_off`, `key_len`, `color_rgb`, `flags`, `pad[3]`).
+pub const STRIDE_ITEM_TOOLTIP_LINE: u32 = 16u32
+
+/// Maximum number of static tooltip translation keys one `ItemDef` may declare (`16`).
+pub const MAX_ITEM_TOOLTIP_LINES: u64 = 16u64
+
+/// Maximum UTF-8 byte length of one static tooltip translation key (`256`).
+pub const MAX_ITEM_TOOLTIP_KEY_BYTES: u64 = 256u64
+
+/// Most total static tooltip lines one `MTTP` table can hold, because `line_start` is a `u16`.
+pub const ITEM_TOOLTIP_MAX_TOTAL: u64 = 65535u64
+
+/// `MTTP` tooltip line style flag bit 0: render italic.
+pub const ITEM_TOOLTIP_FLAG_ITALIC: u8 = 1u8 << 0u8
+
+/// `MTTP` tooltip line style flag bit 1: render bold.
+pub const ITEM_TOOLTIP_FLAG_BOLD: u8 = 1u8 << 1u8
+
+/// `MTTP` tooltip line style flag bit 2: render underlined.
+pub const ITEM_TOOLTIP_FLAG_UNDERLINED: u8 = 1u8 << 2u8
+
+/// `MTTP` tooltip line style flag bit 3: render strikethrough.
+pub const ITEM_TOOLTIP_FLAG_STRIKETHROUGH: u8 = 1u8 << 3u8
+
+/// `MTTP` tooltip line style flag bit 4: treat `color_rgb` as an explicit 24-bit RGB color (allows `0x000000` black).
+///
+/// When clear and `color_rgb == 0`, the host renders the line in vanilla gray (`ChatFormatting.GRAY`).
+/// Any non-zero `color_rgb` in `0x000001..=0x00FFFFFF` also renders with that explicit RGB color.
+pub const ITEM_TOOLTIP_FLAG_HAS_COLOR: u8 = 1u8 << 4u8
+
+/// Bitmask of all defined `ITEM_TOOLTIP_FLAG_*` bits.
+pub const ITEM_TOOLTIP_FLAG_MASK: u8 = 0x1Fu8
+
+/// Maximum valid 24-bit RGB value for `ItemTooltipLine.color_rgb` (`0x00FFFFFF`).
+pub const ITEM_TOOLTIP_COLOR_MAX: u32 = 0x00FF_FFFFu32
 
 /// Header flag bit indicating an optional trailing `MITD` item-display table (custom fill bars,
 /// dynamic foil rules, and multi-tab creative-tab placements) is present.

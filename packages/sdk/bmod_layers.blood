@@ -3137,6 +3137,41 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         let req: Vec<u8> = w.into_vec()
         bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_ADD_CLIENT_MESSAGE, req.view_of())
     }
+    fn hovered_tooltip() -> Option<HoveredTooltip> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let req: [u8; 0] = []
+        let resp: [u8; 49] = [0u8; 49]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_HOVERED_TOOLTIP, req, mut resp) else {
+            return .None
+        }
+        if n < 1u64 || resp[0u64] != 1u8 || n != 1u64 + HOVERED_TOOLTIP_WIRE_BYTES {
+            return .None
+        }
+        decode_hovered_tooltip(resp[1u64..n])
+    }
+    fn add_tooltip_line(text: str, color_rgb: u32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        let raw: [u8] = text
+        if !tooltip_line_valid(raw, color_rgb, flags) {
+            return false
+        }
+        let n: u64 = raw.len()
+        let req: [u8; 268] = [0u8; 268]
+        wire.put_u32_le(mut req, 0u64, color_rgb)
+        wire.put_u32_le(mut req, 4u64, flags)
+        wire.put_u32_le(mut req, 8u64, n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            req[TOOLTIP_ADD_REQ_HDR_BYTES + i] = raw[i]
+            i += 1u64
+        }
+        let total: u64 = TOOLTIP_ADD_REQ_HDR_BYTES + n
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_ADD_TOOLTIP_LINE, req[0u64..total])
+    }
 }
 
 priv fn bmod_decode_player_tab_text(resp: [u8], mut text: [u8]) -> u32 {

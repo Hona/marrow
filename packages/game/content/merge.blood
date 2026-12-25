@@ -141,6 +141,16 @@ priv fn copy_record(
             stage_item_tab_placement(mut b, seq, tps[tpi].tab_id, tps[tpi].after_item_id, tps[tpi].flags)
             tpi += 1u64
         }
+        if view.item_tooltips(raw, idx) is .Some(ts) {
+            let ti: u8 = 0u8
+            while ti < ts.line_count {
+                if view.item_tooltip_at(raw, ts, ti) is .Some(ln) {
+                    let key: str = pool_text(view, raw, ln.key_off, ln.key_len)
+                    let _ok: bool = stage_item_tooltip_line(mut b, seq, key, ln.color_rgb, ln.flags)
+                }
+                ti += 1u8
+            }
+        }
     } else if table == TBL_FLUID {
         b.add_fluid(ns, path, decode_fluid(raw, at))
     } else if table == TBL_CHEMICAL {
