@@ -628,7 +628,8 @@ pub struct BlockEvent {
     pub hand: u8
     /// Acting player entity ID (`0` when absent).
     pub player_id: u32
-    /// Target block state or wire definition ID (`0` when absent).
+    /// Target block state or 1-based wire definition ID (`0` when absent); see
+    /// `EventContext.block_state_id`. Call `WorldRead.get_block` for the live global state ID.
     pub block_state_id: u32
     /// True when the acting player is sneaking.
     pub sneaking: bool

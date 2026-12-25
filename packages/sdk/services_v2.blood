@@ -290,7 +290,14 @@ pub struct EventContext {
     pub cz: i32
     /// Acting player entity identifier (lower 32 bits, or `0` when absent).
     pub player_id: u32
-    /// Target block state identifier (`0` when absent).
+    /// Target block state or wire definition identifier (`0` when absent). On block events
+    /// (`HOOK_BLOCK_PLACE`, `HOOK_BLOCK_BREAK`, `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`),
+    /// mod-registered blocks carry their 1-based wire definition ID (`def_id + 1`), not a global
+    /// `BlockState` ID, with the 12-bit `state_meta` in `flags` bits `8..=19` (`event_state_meta`).
+    /// Vanilla `HOOK_BLOCK_PLACE` carries the global `BlockState` ID; the other vanilla block
+    /// hooks do not stage one here. Call `WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)` for the
+    /// live global `BlockState` ID of both vanilla and mod blocks (flushed before block hooks
+    /// run), and match `block_hash` to identify the block.
     pub block_state_id: u32
     /// Interned component metadata identifier (`0` when absent). On block events, set alongside
     /// `EV_FLAG_ITEM_META` only when the held stack carries a valid non-zero component patch;

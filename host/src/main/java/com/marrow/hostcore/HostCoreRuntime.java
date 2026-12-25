@@ -969,6 +969,18 @@ public final class HostCoreRuntime {
         int resolveStackMetaId(Object stack);
     }
 
+    /**
+     * Synchronously flushes pending server chunk-mirror edits into {@code ChunkIngestRing} before a
+     * subscribed block event hook dispatches while {@link HostAbi#CAP_WORLD_READ} is active.
+     * Invoked outside {@code eventContextLock}, {@code chunkIngestConsumerLock}, host calls, and
+     * native dispatch.
+     */
+    @FunctionalInterface
+    public interface BlockEventMirrorFlusher {
+        /** Flushes dirty sections relevant to {@code (dimId, blockPos64)} before {@code eventKind} dispatches. */
+        void flushBeforeBlockEvent(int eventKind, int dimId, long blockPos64);
+    }
+
     /** Observer receiving validated inventory mutations and host-executed server commands. */
     public interface ServerCommandListener {
         /** Called when an inventory command on {@code serverCmd} passes player/meta_id validation. */
@@ -1844,6 +1856,17 @@ public final class HostCoreRuntime {
         | HostAbi.HOOK_SERVER_TICK
         | HostAbi.HOOK_WORLD_LOAD;
     /**
+     * Server hooks that synchronously drain the full {@code ChunkIngestRing} backlog when
+     * {@link HostAbi#CAP_WORLD_READ} is active, even while {@link HostAbi#HOOK_TERRAIN_DRAW} is
+     * enabled (kept in lockstep with {@code is_sync_world_read_ingest} in {@code runtime/lib.blood}).
+     */
+    private static final long SYNC_WORLD_READ_INGEST_HOOKS =
+        HostAbi.HOOK_CHUNK_GEN
+        | HostAbi.HOOK_BLOCK_PLACE
+        | HostAbi.HOOK_BLOCK_BREAK
+        | HostAbi.HOOK_BLOCK_INTERACT
+        | HostAbi.HOOK_BLOCK_ATTACK;
+    /**
      * Coordinates {@code ChunkIngestRing} consumers without serializing concurrent client and
      * server native hook dispatches against each other. Native draining hooks take the shared
      * read lock strictly around {@code backend.dispatch} (native's short leaf {@code g_mrt_lock}
@@ -2099,6 +2122,7 @@ public final class HostCoreRuntime {
     private volatile int lastOutFlags;
 
     private volatile WorldEventGate.DefIdResolver blockDefIdResolver;
+    private volatile BlockEventMirrorFlusher blockEventMirrorFlusher;
     private volatile HeldStackMetaResolver heldStackMetaResolver;
     private volatile ToLongFunction<Object> heldItemHashResolver;
     private volatile PlayerInvSync.ItemMaxStackResolver itemMaxStackResolverOverride;
@@ -2244,6 +2268,28 @@ public final class HostCoreRuntime {
                     || eventKind == HostAbi.EV_BLOCK_INTERACT
                     || eventKind == HostAbi.EV_BLOCK_ATTACK
                     || eventKind == HostAbi.EV_BLOCK_BREAK;
+                if (carryStackMeta
+                    && (activeHooksMask & hookBit) != 0L
+                    && isWorldReadActive()
+                    && !shutdownDone
+                    && !isInHostCall()
+                    && !Thread.holdsLock(eventContextLock)
+                    && !chunkIngestConsumerLock.isWriteLockedByCurrentThread()) {
+                    BlockEventMirrorFlusher flusher = blockEventMirrorFlusher;
+                    if (flusher != null) {
+                        try {
+                            flusher.flushBeforeBlockEvent(eventKind, dimId, blockPos64);
+                        } catch (Throwable t) {
+                            if (t instanceof VirtualMachineError vme) {
+                                throw vme;
+                            }
+                            diagRing.warn(
+                                "BLOCK_EVENT_MIRROR_FLUSH_FAIL",
+                                "Failed to flush chunk mirror before block event kind=" + eventKind + ": " + t
+                            );
+                        }
+                    }
+                }
                 int stackMetaId = carryStackMeta ? resolveHeldStackMeta(heldStack) : 0;
                 long heldItemHash = carryStackMeta ? resolveHeldItemHash(heldStack) : 0L;
                 int out;
@@ -2486,6 +2532,15 @@ public final class HostCoreRuntime {
 
     WorldEventGate.DefIdResolver blockDefIdResolver() {
         return this.blockDefIdResolver;
+    }
+
+    /** Sets the optional callback flushing dirty server chunk sections before subscribed block hooks. */
+    public void setBlockEventMirrorFlusher(BlockEventMirrorFlusher flusher) {
+        this.blockEventMirrorFlusher = flusher;
+    }
+
+    BlockEventMirrorFlusher blockEventMirrorFlusher() {
+        return this.blockEventMirrorFlusher;
     }
 
     /** Sets the optional held-stack 32-bit {@code meta_id} resolver used on block events. */
@@ -7953,13 +8008,13 @@ public final class HostCoreRuntime {
         }
     }
 
-    private boolean hookMayDrainChunkIngest(long hookBit) {
+    boolean hookMayDrainChunkIngest(long hookBit) {
         boolean isExt = (hookBit & EXT_HOOK_DISPATCH_TAG) != 0L;
         return (!isExt
                 && (hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L
                 && (chunkIngestRing != null || isTerrainIngestActive()))
             || ((activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L
-                && (!isTerrainDrawActive() || (!isExt && hookBit == HostAbi.HOOK_CHUNK_GEN))
+                && (!isTerrainDrawActive() || (!isExt && (hookBit & SYNC_WORLD_READ_INGEST_HOOKS) != 0L))
                 && chunkIngestRing != null
                 && (isExt || ((hookBit & RENDER_GL_HOOKS_MASK) == 0L
                     && hookBit != HostAbi.HOOK_FRAME_END

@@ -70,6 +70,13 @@ public final class ChunkIngestQueue {
     /** Maximum same-tick load+unload columns preserved or flushed per drain cycle when {@code CAP_WORLD_READ} is active. */
     public static final int DEFAULT_MAX_TRANSIENT_COLUMNS = 64;
 
+    /** Default cap on extra queued priority (block-edit) sections flushed alongside a block event's target section. */
+    public static final int DEFAULT_MAX_PRIORITY_FLUSH_PER_EVENT = 64;
+
+    private static final int[] ADJ_DX = { 0, 0, -1, 1, 0, 0 };
+    private static final int[] ADJ_DY = { 1, -1, 0, 0, 0, 0 };
+    private static final int[] ADJ_DZ = { 0, 0, 0, 0, -1, 1 };
+
     /** Section enqueue reason: initial column load or block-state edit (dominates light/biome). */
     public static final int REASON_BLOCKS = 1;
     /** Section enqueue reason: sky or block light update only. */
@@ -991,6 +998,19 @@ public final class ChunkIngestQueue {
         return n != null && n > 0;
     }
 
+    /** Returns {@code true} when column {@code (dim, cx, cz)} is currently tracked as loaded. */
+    public synchronized boolean isColumnLoaded(int dim, int cx, int cz) {
+        return loadedColumns.containsKey(new ColumnKey(dim, cx, cz));
+    }
+
+    /**
+     * Returns {@code true} when {@code (dim, sx, sy, sz)} is queued (priority or bulk load) or any
+     * priority (block-edit) section is currently queued.
+     */
+    public synchronized boolean hasPendingSectionOrPriority(int dim, int sx, int sy, int sz) {
+        return !pendingPriority.isEmpty() || pendingLoads.contains(new SectionKey(dim, sx, sy, sz));
+    }
+
     /**
      * Synchronously flushes any still-queued sections of an unloading column directly into
      * {@code ring} while the caller still holds the live chunk object, then writes (or queues)
@@ -1307,6 +1327,176 @@ public final class ChunkIngestQueue {
             }
             return true;
         }
+    }
+
+    /**
+     * Synchronously writes {@code (dim, sx, sy, sz)} (when queued in the priority or bulk-load
+     * queue) and up to {@code maxExtraPriority} additional queued priority (block-edit) sections
+     * directly into {@code ring} under {@code drainLock}.
+     *
+     * <p>Pending column unloads drain first so a stale {@code OP_UNLOAD_COLUMN} cannot overtake a
+     * freshly written section. The target section runs first, followed by any queued face-adjacent
+     * priority sections (covering companion halves and neighbor updates across section boundaries),
+     * then remaining priority sections in FIFO order, so a large same-tick edit burst cannot starve
+     * the active block event.
+     *
+     * <p>Deferred columns, transient unloading columns, and un-emitted columns that would exceed
+     * {@link #maxMirrorSections()} are left queued without premature deferral so the next tick's
+     * {@link #drainFlagged} can apply anchor-based eviction. On {@link WriteOutcome#RING_FULL}, the
+     * unwritten section is returned to the head of its queue and flushing stops immediately.
+     *
+     * @return number of section records written into {@code ring}.
+     */
+    public int flushSectionAndPriorityNow(
+        OffHeapRegion ring,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int maxExtraPriority,
+        FlaggedSectionWriter writer
+    ) {
+        Objects.requireNonNull(ring, "ring");
+        Objects.requireNonNull(writer, "writer");
+        int extraCap = Math.max(0, maxExtraPriority);
+        synchronized (drainLock) {
+            boolean needUnloadDrain;
+            synchronized (this) {
+                needUnloadDrain = !pendingUnloads.isEmpty();
+            }
+            if (needUnloadDrain) {
+                drainUnloadsLocked(ring, DEFAULT_MAX_UNLOADS_PER_DRAIN);
+            }
+            int written = 0;
+            WriteOutcome targetOut = writeQueuedSectionUnderDrainLock(
+                ring, new SectionKey(dim, sx, sy, sz), true, writer
+            );
+            if (targetOut == WriteOutcome.RING_FULL) {
+                return 0;
+            }
+            if (targetOut == WriteOutcome.WRITTEN) {
+                written++;
+            }
+            if (extraCap == 0) {
+                return written;
+            }
+            int extraWritten = 0;
+            for (int i = 0; i < ADJ_DX.length && extraWritten < extraCap; i++) {
+                int dx = ADJ_DX[i];
+                int dy = ADJ_DY[i];
+                int dz = ADJ_DZ[i];
+                if ((dx < 0 && sx == Integer.MIN_VALUE) || (dx > 0 && sx == Integer.MAX_VALUE)
+                    || (dy < 0 && sy == Integer.MIN_VALUE) || (dy > 0 && sy == Integer.MAX_VALUE)
+                    || (dz < 0 && sz == Integer.MIN_VALUE) || (dz > 0 && sz == Integer.MAX_VALUE)) {
+                    continue;
+                }
+                WriteOutcome adjOut = writeQueuedSectionUnderDrainLock(
+                    ring, new SectionKey(dim, sx + dx, sy + dy, sz + dz), false, writer
+                );
+                if (adjOut == WriteOutcome.RING_FULL) {
+                    return written;
+                }
+                if (adjOut == WriteOutcome.WRITTEN) {
+                    written++;
+                    extraWritten++;
+                }
+            }
+            while (extraWritten < extraCap) {
+                SectionKey next = pickEligiblePriorityKey(extraCap);
+                if (next == null) {
+                    break;
+                }
+                WriteOutcome out = writeQueuedSectionUnderDrainLock(ring, next, false, writer);
+                if (out == WriteOutcome.RING_FULL) {
+                    break;
+                }
+                if (out == WriteOutcome.WRITTEN) {
+                    written++;
+                    extraWritten++;
+                }
+            }
+            return written;
+        }
+    }
+
+    private boolean isEligibleForImmediateFlushLocked(ColumnKey col) {
+        if (pendingUnloads.contains(col) || deferredColumns.contains(col)) {
+            return false;
+        }
+        Long range = loadedColumns.get(col);
+        if (range == null) {
+            return false;
+        }
+        return emittedColumns.containsKey(col)
+            || (long) emittedSections + sectionCount(range) <= maxMirrorSections;
+    }
+
+    private synchronized SectionKey pickEligiblePriorityKey(int scanLimit) {
+        if (!pendingUnloads.isEmpty() || pendingPriority.isEmpty()) {
+            return null;
+        }
+        int scanned = 0;
+        for (SectionKey cand : pendingPriority) {
+            if (isEligibleForImmediateFlushLocked(new ColumnKey(cand.dim(), cand.sx(), cand.sz()))) {
+                return cand;
+            }
+            if (++scanned >= scanLimit) {
+                break;
+            }
+        }
+        return null;
+    }
+
+    private WriteOutcome writeQueuedSectionUnderDrainLock(
+        OffHeapRegion ring,
+        SectionKey key,
+        boolean allowBulkLoad,
+        FlaggedSectionWriter writer
+    ) {
+        ColumnKey col = new ColumnKey(key.dim(), key.sx(), key.sz());
+        boolean playerEdit;
+        int reason;
+        int extraFlags;
+        int gen;
+        long startEpoch;
+        synchronized (this) {
+            boolean isPri = pendingPriority.contains(key);
+            boolean isLoad = !isPri && allowBulkLoad && pendingLoads.contains(key);
+            if ((!isPri && !isLoad) || !isEligibleForImmediateFlushLocked(col)) {
+                return WriteOutcome.SKIP;
+            }
+            if (isPri) {
+                pendingPriority.remove(key);
+            } else {
+                pendingLoads.remove(key);
+            }
+            playerEdit = isPri;
+            Integer rObj = sectionReasons.remove(key);
+            reason = playerEdit ? REASON_BLOCKS : (rObj != null ? rObj : REASON_BLOCKS);
+            int remInCol = decPendingColLocked(col);
+            extraFlags = reasonToExtraFlags(reason, remInCol == 0);
+            gen = allocGenerationLocked();
+            startEpoch = this.epoch;
+        }
+        WriteOutcome outcome = writer.write(
+            ring, key.dim(), key.sx(), key.sy(), key.sz(), gen, playerEdit, extraFlags
+        );
+        synchronized (this) {
+            if (outcome == WriteOutcome.WRITTEN) {
+                Long curRange = this.epoch == startEpoch ? loadedColumns.get(col) : null;
+                if (curRange != null) {
+                    int curSecs = sectionCount(curRange);
+                    Integer prev = emittedColumns.put(col, curSecs);
+                    emittedSections += prev == null ? curSecs : (curSecs - prev);
+                    deferredColumns.remove(col);
+                } else {
+                    addPendingUnloadLocked(col);
+                }
+            } else if (outcome == WriteOutcome.RING_FULL) {
+                requeueHeadLocked(key, col, playerEdit, reason, startEpoch);
+            }
+        }
+        return outcome;
     }
 
     /** Drains up to {@code maxUnloads} pending {@code OP_UNLOAD_COLUMN} records into {@code ring}. */

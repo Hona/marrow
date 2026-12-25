@@ -14428,6 +14428,308 @@ test "chunk_gen_drains_full_ingest_backlog_even_with_terrain_draw_active" {
     }
 }
 
+priv struct I948ObservedRead {
+    pub hook_bit: u64
+    pub ev_state_id: u32
+    pub ev_flags: u32
+    pub got: u32
+    pub got_above: u32
+    pub row_n: u32
+    pub row: [u32; 3]
+    pub col_n: u32
+    pub col: [u32; 2]
+}
+
+priv struct I948MockBlockReadState {
+    pub slot: u32
+    pub cancel_next: bool
+    pub seen: Vec<I948ObservedRead>
+}
+
+priv layer I948MockBlockReadDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st0: I948MockBlockReadState = std.hot.box_take<I948MockBlockReadState>(sh)
+        let want_slot: u32 = st0.slot
+        let do_cancel: bool = st0.cancel_next
+        if slot == want_slot && do_cancel {
+            st0.cancel_next = false
+        }
+        std.hot.box_put<I948MockBlockReadState>(sh, move st0)
+        if slot != want_slot {
+            return 0i64
+        }
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let ev: marrow.EventContext = b.current_event
+        if do_cancel {
+            b.out_flags = b.out_flags | wire.OUT_CANCEL_EVENT
+        }
+        rt_slot_put<HostBridge>(bh, move b)
+
+        let row: [u32; 3] = [0u32; 3]
+        let col: [u32; 2] = [0u32; 2]
+        let (got, got_above, row_n, col_n): (u32, u32, u32, u32) = provide { RuntimeWorldRead(bh) } {
+            let g0: u32 = marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
+            let g1: u32 = marrow.WorldRead.get_block(ev.dim, ev.x, ev.y + 1i32, ev.z)
+            let rn: u32 = marrow.WorldRead.get_blocks(ev.dim, ev.x - 1i32, ev.y, ev.z, 3u32, 1u32, 1u32, mut row)
+            let cn: u32 = marrow.WorldRead.get_blocks(ev.dim, ev.x, ev.y, ev.z, 1u32, 2u32, 1u32, mut col)
+            (g0, g1, rn, cn)
+        }
+        let st1: I948MockBlockReadState = std.hot.box_take<I948MockBlockReadState>(sh)
+        st1.seen.push(I948ObservedRead {
+            hook_bit: a1,
+            ev_state_id: ev.block_state_id,
+            ev_flags: ev.flags,
+            got: got,
+            got_above: got_above,
+            row_n: row_n,
+            row: row,
+            col_n: col_n,
+            col: col,
+        })
+        std.hot.box_put<I948MockBlockReadState>(sh, move st1)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn i948_build_single_voxel_u32_rec(
+    dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    state_id: u32,
+    gen: u32,
+) -> Vec<u8> {
+    let l4: u16 = ing_bit_storage_longs(4u8)
+    let total: u64 = 32u64 + 8u64 + l4.to_u64() * 8u64
+    let rec: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let bv = rec.view_of_mut()
+    wire.put_u32_le(mut bv, 0u64, total.to_u32())
+    bv[4u64] = ING_OP_INDIRECT_U32
+    bv[5u64] = 4u8
+    wire.put_u16_le(mut bv, 6u64, ING_FLAG_PLAYER_EDIT | (15u16 << 4u16))
+    wire.put_i32_le(mut bv, 8u64, dim)
+    wire.put_i32_le(mut bv, 12u64, sx)
+    wire.put_i32_le(mut bv, 16u64, sy)
+    wire.put_i32_le(mut bv, 20u64, sz)
+    wire.put_u16_le(mut bv, 24u64, 2u16)
+    wire.put_u16_le(mut bv, 26u64, l4)
+    wire.put_u32_le(mut bv, 28u64, gen)
+    wire.put_u32_le(mut bv, 32u64, 0u32)
+    wire.put_u32_le(mut bv, 36u64, state_id)
+    let vidx: u64 = ((ly << 8u32) | (lz << 4u32) | lx).to_u64()
+    let long_off: u64 = 40u64 + (vidx / 16u64) * 8u64
+    let shift: u64 = (vidx % 16u64) * 4u64
+    wire.put_u64_le(mut bv, long_off, 1u64 << shift)
+    rec
+}
+
+test "issue_948_block_hooks_drain_ingest_before_mod_reads_get_block" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        {
+            let dir: str = test_temp_subdir("rt-i948-place-drain")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(dir)?
+
+            let cap: u64 = 131_072u64
+            let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+            let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ring_addr)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(f_addr)
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            let mask: u64 = wire.HOOK_BLOCK_PLACE
+                | wire.HOOK_BLOCK_BREAK
+                | wire.HOOK_BLOCK_INTERACT
+                | wire.HOOK_BLOCK_ATTACK
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            c0.loader.slots[slot.to_u64()].active = true
+            c0.loader.slots[slot.to_u64()].enabled = true
+            c0.loader.slots[slot.to_u64()].quarantined = false
+            c0.loader.slots[slot.to_u64()].dyn_slot = slot
+            c0.loader.slots[slot.to_u64()].hooks_mask = mask
+            c0.loader.active_hooks_mask = mask
+            b0.mods[slot.to_u64()].id = "i948_mod"
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+            c0.active_hooks_mask = mask | wire.HOOK_VESSEL_TERRAIN_DRAW
+            c0.active_caps_mask = wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE
+            write_active_masks(f_addr, c0.active_hooks_mask, c0.active_caps_mask)
+            // Pre-load target sections as air (0) so a missed drain would return 0.
+            assert world_mirror.load_section_empty(mut c0.world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+            assert world_mirror.load_section_empty(mut c0.world_mirror.chunks, -1i32, -1i32, 3i32, -1i32, 0u8)
+            assert world_mirror.load_section_empty(mut c0.world_mirror.chunks, -1i32, -1i32, 4i32, -1i32, 0u8)
+            rt_slot_put<HostBridge>(bh, move b0)
+            rt_slot_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new_shared<I948MockBlockReadState>(I948MockBlockReadState {
+                slot: slot,
+                cancel_next: false,
+                seen: Vec.new<I948ObservedRead>(),
+            })
+
+            // 1. Vanilla non-default block placement (18432) behind 550 backlog sections (> 512 batch)
+            //    while HOOK_VESSEL_TERRAIN_DRAW is active.
+            let bi: i32 = 0i32
+            while bi < 550i32 {
+                let bg: Vec<u8> = test_build_uniform_ingest_rec(0i32, 100i32 + bi, 0i32, 0i32, 1u16, 15u8, 0u8)
+                assert test_push_ingest_rec(ring_addr, bg.view_of())
+                bi += 1i32
+            }
+            let r_van: Vec<u8> = i948_build_single_voxel_u32_rec(0i32, 0i32, 4i32, 0i32, 3u32, 0u32, 5u32, 18432u32, 10u32)
+            assert test_push_ingest_rec(ring_addr, r_van.view_of())
+            w8_write_i32_le(f_addr + wire.HF_DIMENSION_ID, 0i32)
+            let (vx, vyz): (i32, i32) = w8_pack_pos64_pair(3i32, 64i32, 5i32)
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_POS64, w8_pack_pos64_u64(3i32, 64i32, 5i32))
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_TARGET, 0xABCD_1234u64)
+            raw_write_u32(f_addr + wire.HF_COMBAT_LOOT_DROPS + 8u64, 18432u32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16, a: vx, b: vyz, c: 0u32 })
+            provide { I948MockBlockReadDyn(sh) } {
+                let _of: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+            }
+            let (more1, _c1, _h1, _t1): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, 1u32)
+            assert !more1
+
+            // 2. MarrowBlock placement with non-default stateMeta=3 and stateId > 65535 (70001, #707)
+            //    at (-14, 63, -2) in dim -1 plus companion upper half (70002) across section boundary y=64.
+            //    Local coords of (-14, 63, -2) in (-1, 3, -1) are (2, 15, 14); (-14, 64, -2) is (2, 0, 14).
+            let r_lo: Vec<u8> = i948_build_single_voxel_u32_rec(-1i32, -1i32, 3i32, -1i32, 2u32, 15u32, 14u32, 70_001u32, 11u32)
+            let r_hi: Vec<u8> = i948_build_single_voxel_u32_rec(-1i32, -1i32, 4i32, -1i32, 2u32, 0u32, 14u32, 70_002u32, 12u32)
+            assert test_push_ingest_rec(ring_addr, r_lo.view_of())
+            assert test_push_ingest_rec(ring_addr, r_hi.view_of())
+            w8_write_i32_le(f_addr + wire.HF_DIMENSION_ID, -1i32)
+            let (mx, myz): (i32, i32) = w8_pack_pos64_pair(-14i32, 63i32, -2i32)
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_POS64, w8_pack_pos64_u64(-14i32, 63i32, -2i32))
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_TARGET, 0u64)
+            raw_write_u32(f_addr + wire.HF_COMBAT_LOOT_DROPS + 8u64, 0u32)
+            // Also request OUT_CANCEL_EVENT on this call: mirror stays aligned with the live
+            // post-setPlacedBy section until the host actually emits a reverted section.
+            let st_c: I948MockBlockReadState = std.hot.box_take<I948MockBlockReadState>(sh)
+            st_c.cancel_next = true
+            std.hot.box_put<I948MockBlockReadState>(sh, move st_c)
+            let m_pay: u32 = 7u32 | (3u32 << 20u32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 2u16, a: mx, b: myz, c: m_pay })
+            let out_cancel: u32 = provide { I948MockBlockReadDyn(sh) } {
+                rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+            }
+            assert (out_cancel & wire.OUT_CANCEL_EVENT) != 0u32
+            let cm_after: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert world_mirror.get_block(cm_after.world_mirror.chunks, -1i32, -14i32, 63i32, -2i32) == 70_001u32
+            rt_slot_put<RuntimeCore>(ch, move cm_after)
+
+            // 3. HOOK_BLOCK_INTERACT, HOOK_BLOCK_ATTACK, and HOOK_BLOCK_BREAK (pre-removal then committed
+            //    revert to air) also drain synchronously while HOOK_VESSEL_TERRAIN_DRAW is active.
+            w8_write_i32_le(f_addr + wire.HF_DIMENSION_ID, 0i32)
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_POS64, w8_pack_pos64_u64(3i32, 64i32, 5i32))
+            assert test_push_ingest_rec(ring_addr, i948_build_single_voxel_u32_rec(0i32, 0i32, 4i32, 0i32, 3u32, 0u32, 5u32, 70_003u32, 13u32).view_of())
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 1u16, a: vx, b: vyz, c: 0u32 })
+            provide { I948MockBlockReadDyn(sh) } {
+                let _oi: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_INTERACT)
+            }
+            assert test_push_ingest_rec(ring_addr, i948_build_single_voxel_u32_rec(0i32, 0i32, 4i32, 0i32, 3u32, 0u32, 5u32, 70_004u32, 14u32).view_of())
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_ATTACK, mods: 1u16, a: vx, b: vyz, c: 0u32 })
+            provide { I948MockBlockReadDyn(sh) } {
+                let _oa: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_ATTACK)
+            }
+            assert test_push_ingest_rec(ring_addr, i948_build_single_voxel_u32_rec(0i32, 0i32, 4i32, 0i32, 3u32, 0u32, 5u32, 70_005u32, 15u32).view_of())
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 1u16, a: vx, b: vyz, c: 0u32 })
+            provide { I948MockBlockReadDyn(sh) } {
+                let _ob: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
+            }
+            assert test_push_ingest_rec(ring_addr, test_build_uniform_ingest_rec(0i32, 0i32, 4i32, 0i32, 0u16, 15u8, 0u8).view_of())
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: RT_EV_MOD_COMMITTED, a: vx, b: vyz, c: 0u32 })
+            provide { I948MockBlockReadDyn(sh) } {
+                let _oc: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
+            }
+
+            // 4. Without HOOK_VESSEL_TERRAIN_DRAW (standard server/singleplayer) drains cleanly, and
+            //    without ABI_CAP_WORLD_READ stays zero-tax (does not drain).
+            let c_nt: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            c_nt.active_hooks_mask = mask
+            rt_slot_put<RuntimeCore>(ch, move c_nt)
+            assert test_push_ingest_rec(ring_addr, i948_build_single_voxel_u32_rec(0i32, 0i32, 4i32, 0i32, 3u32, 0u32, 5u32, 18433u32, 16u32).view_of())
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16, a: vx, b: vyz, c: 0u32 })
+            provide { I948MockBlockReadDyn(sh) } {
+                let _on: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+            }
+
+            let c_nr: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            c_nr.active_caps_mask = wire.ABI_CAP_WORLD_WRITE
+            rt_slot_put<RuntimeCore>(ch, move c_nr)
+            assert test_push_ingest_rec(ring_addr, test_build_uniform_ingest_rec(0i32, 0i32, 4i32, 0i32, 99u16, 15u8, 0u8).view_of())
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16, a: vx, b: vyz, c: 0u32 })
+            provide { I948MockBlockReadDyn(sh) } {
+                let _oz: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+            }
+            let (still_unconsumed, _c2, _h2, _t2): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, 1u32)
+            assert still_unconsumed
+
+            let st: I948MockBlockReadState = std.hot.box_take<I948MockBlockReadState>(sh)
+            assert st.seen.len() == 8u64
+            // 1. Vanilla place
+            assert st.seen[0u64].hook_bit == wire.HOOK_BLOCK_PLACE
+            assert st.seen[0u64].ev_state_id == 18432u32
+            assert st.seen[0u64].got == 18432u32 && st.seen[0u64].got_above == 0u32
+            assert st.seen[0u64].row_n == 3u32 && st.seen[0u64].row[0u64] == 0u32 && st.seen[0u64].row[1u64] == 18432u32 && st.seen[0u64].row[2u64] == 0u32
+            assert st.seen[0u64].col_n == 2u32 && st.seen[0u64].col[0u64] == 18432u32 && st.seen[0u64].col[1u64] == 0u32
+            // 2. MarrowBlock place (> 65535 + cross-section companion half + stateMeta=3)
+            assert st.seen[1u64].hook_bit == wire.HOOK_BLOCK_PLACE
+            assert st.seen[1u64].ev_state_id == 7u32
+            assert ((st.seen[1u64].ev_flags >> marrow.EV_STATE_META_SHIFT) & 0x0FFFu32) == 3u32
+            assert st.seen[1u64].got == 70_001u32 && st.seen[1u64].got_above == 70_002u32
+            assert st.seen[1u64].row_n == 3u32 && st.seen[1u64].row[0u64] == 0u32 && st.seen[1u64].row[1u64] == 70_001u32 && st.seen[1u64].row[2u64] == 0u32
+            assert st.seen[1u64].col_n == 2u32 && st.seen[1u64].col[0u64] == 70_001u32 && st.seen[1u64].col[1u64] == 70_002u32
+            // 3. Interact, attack, pre-removal break, committed break
+            assert st.seen[2u64].hook_bit == wire.HOOK_BLOCK_INTERACT && st.seen[2u64].got == 70_003u32 && st.seen[2u64].row[1u64] == 70_003u32
+            assert st.seen[3u64].hook_bit == wire.HOOK_BLOCK_ATTACK && st.seen[3u64].got == 70_004u32 && st.seen[3u64].row[1u64] == 70_004u32
+            assert st.seen[4u64].hook_bit == wire.HOOK_BLOCK_BREAK && st.seen[4u64].got == 70_005u32 && st.seen[4u64].row[1u64] == 70_005u32
+            assert st.seen[5u64].hook_bit == wire.HOOK_BLOCK_BREAK && st.seen[5u64].got == 0u32 && st.seen[5u64].row[1u64] == 0u32
+            // 4. Without terrain draw, then without WorldRead cap
+            assert st.seen[6u64].got == 18433u32 && st.seen[6u64].row[1u64] == 18433u32
+            assert st.seen[7u64].got == 18433u32
+        }
+    }
+}
+
 test "mc264_agent_host_synth_input_and_state_telemetry" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         {

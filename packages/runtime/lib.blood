@@ -11610,7 +11610,15 @@ priv fn rt_dispatch_pre_core(
         || hook_bit == wire.HOOK_ENTITY_CULL
         || hook_bit == wire.HOOK_STATE_DEDUP
         || hook_bit == wire.HOOK_FRAME_END
-    let is_chunk_gen_ingest: bool = hook_bit == wire.HOOK_CHUNK_GEN && world_read_on
+    // Keep in lockstep with HostCoreRuntime.SYNC_WORLD_READ_INGEST_HOOKS so block hooks and
+    // HOOK_CHUNK_GEN drain synchronously flushed sections (including past a > 512 backlog and
+    // while HOOK_VESSEL_TERRAIN_DRAW is active) under chunkIngestConsumerLock.readLock().
+    let is_sync_world_read_ingest: bool = world_read_on
+        && (hook_bit == wire.HOOK_CHUNK_GEN
+            || hook_bit == wire.HOOK_BLOCK_PLACE
+            || hook_bit == wire.HOOK_BLOCK_BREAK
+            || hook_bit == wire.HOOK_BLOCK_INTERACT
+            || hook_bit == wire.HOOK_BLOCK_ATTACK)
     let allow_non_tick_ingest: bool = !terrain_hook_on
         && world_read_on
         && !is_ingest_tick_hook
@@ -11621,7 +11629,7 @@ priv fn rt_dispatch_pre_core(
         && hook_bit != wire.HOOK_INIT
         && hook_bit != wire.HOOK_RESIZE
         && hook_bit != wire.HOOK_CHUNK_DECORATE
-    if is_ingest_tick_hook || is_chunk_gen_ingest || allow_non_tick_ingest {
+    if is_ingest_tick_hook || is_sync_world_read_ingest || allow_non_tick_ingest {
         let ingest_addr: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_MAIN_CHUNK_BUF_ADDR)
         let should_drain_ingest: bool = if ingest_addr == 0u64 {
             false
@@ -11641,7 +11649,7 @@ priv fn rt_dispatch_pre_core(
                 maybe_init_gl(mut core, false)
             }
             let unloaded_terrain: bool = false
-            let ingest_batch: u32 = if is_chunk_gen_ingest {
+            let ingest_batch: u32 = if is_sync_world_read_ingest {
                 RT_WORLD_READ_INGEST_MAX_BATCH
             } else if terrain_hook_on {
                 rt_terrain_ingest_batch_budget()
@@ -11662,7 +11670,7 @@ priv fn rt_dispatch_pre_core(
                     0u64
                 }
                 let warn_logs: Vec<str> = Vec.new<str>()
-                let max_iters: u32 = if is_chunk_gen_ingest { RT_CHUNK_GEN_INGEST_MAX_ITERS } else { 1u32 }
+                let max_iters: u32 = if is_sync_world_read_ingest { RT_CHUNK_GEN_INGEST_MAX_ITERS } else { 1u32 }
                 let drain_to_bridge: bool = core.world_borrowed_to_bridge && bh != 0u64
                 let iter: u32 = 0u32
                 while iter < max_iters {

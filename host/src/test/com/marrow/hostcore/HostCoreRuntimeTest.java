@@ -120,6 +120,7 @@ public final class HostCoreRuntimeTest {
             testIssue901AnvilEvalVetoAndPrecedence(tmp);
             testIssue903DeferredPostDispatchIterativeAndUnlocked(tmp);
             testIssue944WorldSaveAndServerStopDrainModLogs(tmp);
+            testIssue948BlockEventMirrorFlushAndIngestLock(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -15722,6 +15723,243 @@ public final class HostCoreRuntimeTest {
             }
         }
     }
+
+    /**
+     * Regression test for #948: {@link HostCoreRuntime.BlockEventMirrorFlusher} runs strictly before
+     * dispatching subscribed block hooks (vanilla and {@code MarrowBlock} {@code EV_BLOCK_PLACE},
+     * {@code EV_BLOCK_BREAK}, {@code EV_BLOCK_INTERACT}, {@code EV_BLOCK_ATTACK}) outside
+     * {@code eventContextLock} when {@link HostAbi#CAP_WORLD_READ} is active, stays zero-tax when
+     * inactive/unsubscribed/client-side/deduped/re-entrant, coalesces deferred {@code isInHostCall}
+     * bursts (#929) via {@link ChunkIngestQueue#flushSectionAndPriorityNow} (including
+     * {@code stateId > 65535}, #707), isolates flusher exceptions, and keeps
+     * {@code hookMayDrainChunkIngest} in lockstep with native when {@code HOOK_TERRAIN_DRAW} is on.
+     */
+    private static void testIssue948BlockEventMirrorFlushAndIngestLock(Path tmp) throws Exception {
+        Path gd = Files.createDirectories(tmp.resolve("i948-flush"));
+        MockBackend be = new MockBackend();
+        be.hooksMask = HostAbi.HOOK_BLOCK_PLACE
+            | HostAbi.HOOK_BLOCK_BREAK
+            | HostAbi.HOOK_BLOCK_INTERACT
+            | HostAbi.HOOK_BLOCK_ATTACK
+            | HostAbi.HOOK_SERVER_TICK
+            | HostCoreRuntime.EXT_HOOK_ACTIVE_BIT;
+        HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(rt.init(0L), "i948: init");
+            OffHeapRegion frame = rt.hostFrame();
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, be.hooksMask);
+            frame.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+            rt.syncHooksMask();
+            rt.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
+                @Override public int resolveDefId(Object obj) { return "vanilla".equals(obj) ? 0 : 7; }
+                @Override public int resolveStateMeta(Object obj) { return "vanilla".equals(obj) ? 0 : 3; }
+            });
+
+            // 1. Live ChunkIngestQueue-backed flusher: vanilla (non-default state 18432) and
+            //    MarrowBlock (u32 state 70001 > 65535) are written to ChunkIngestRing BEFORE
+            //    backend.dispatch(HOOK_BLOCK_PLACE) and before mailbox staging.
+            ChunkIngestQueue q = new ChunkIngestQueue(64, 16, 64);
+            ChunkIngestBridge.SectionEncoder enc = new ChunkIngestBridge.SectionEncoder();
+            int[] liveSection = new int[ChunkIngestBridge.SECTION_VOLUME];
+            OffHeapRegion ring = rt.initChunkIngestRing(65536L);
+            check(q.enqueueColumnLoad(0, 0, 0, 4, 4), "i948: load (0,4,0)");
+            ChunkIngestQueue.FlaggedSectionWriter writer = (r, d, sx, sy, sz, gen, pe, extra) ->
+                enc.encodeAndWriteIfFits(r, d, sx, sy, sz, gen, pe, liveSection, 15, 0, null, null, null, extra)
+                    ? ChunkIngestQueue.WriteOutcome.WRITTEN
+                    : ChunkIngestQueue.WriteOutcome.RING_FULL;
+            checkEq(1, q.drainFlagged(ring, 8, 8, List.of(), writer), "i948: initial air drain");
+            ChunkIngestBridge.SectionRecord rec = new ChunkIngestBridge.SectionRecord();
+            check(ChunkIngestBridge.readSection(ring, rec), "i948: consume initial air");
+
+            List<String> order = new ArrayList<>();
+            AtomicInteger flushCalls = new AtomicInteger();
+            AtomicInteger sectionWrites = new AtomicInteger();
+            AtomicBoolean sawPreMailbox = new AtomicBoolean(true);
+            AtomicBoolean sawUnlockedFlags = new AtomicBoolean(true);
+            AtomicInteger seenStateInDispatch = new AtomicInteger(-1);
+            AtomicInteger seenExplicitSid = new AtomicInteger(-1);
+            final long sentinelPos = 0x1234_5678_9ABCL;
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, sentinelPos);
+
+            rt.setBlockEventMirrorFlusher((kind, dim, pos64) -> {
+                flushCalls.incrementAndGet();
+                order.add("flush:" + kind);
+                if (frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64) != sentinelPos) {
+                    sawPreMailbox.set(false);
+                }
+                if (rt.isInNativeDispatch() || rt.isInHostCall()) {
+                    sawUnlockedFlags.set(false);
+                }
+                int sx = WorldEventGate.unpackX(pos64) >> 4;
+                int sy = WorldEventGate.unpackY(pos64) >> 4;
+                int sz = WorldEventGate.unpackZ(pos64) >> 4;
+                if (q.hasPendingSectionOrPriority(dim, sx, sy, sz)) {
+                    sectionWrites.addAndGet(q.flushSectionAndPriorityNow(
+                        ring, dim, sx, sy, sz, ChunkIngestQueue.DEFAULT_MAX_PRIORITY_FLUSH_PER_EVENT, writer
+                    ));
+                }
+            });
+            be.onDispatchHook = (fa, hb) -> {
+                order.add("dispatch:" + hb);
+                if (hb == HostAbi.HOOK_BLOCK_PLACE) {
+                    seenExplicitSid.set(frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS + 8L));
+                    if (ChunkIngestBridge.readSection(ring, rec)) {
+                        int maxPal = 0;
+                        for (int i = 0; i < rec.paletteLen; i++) {
+                            if (rec.paletteU32[i] > maxPal) {
+                                maxPal = rec.paletteU32[i];
+                            }
+                        }
+                        seenStateInDispatch.set(maxPal);
+                    }
+                }
+                return 0L;
+            };
+
+            // 1a. Vanilla non-default block placement at (3, 64, 5).
+            liveSection[(0 << 8) | (5 << 4) | 3] = 18432;
+            check(q.enqueueSection(0, 0, 4, 0, true), "i948: enqueue vanilla edit");
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 11L, 0, 3, 64, 5, 1,
+                "vanilla", 0, false, null, 0, Xxh64.hash("minecraft:oak_stairs"), 18432);
+            checkEq(List.of("flush:" + HostAbi.EV_BLOCK_PLACE, "dispatch:" + HostAbi.HOOK_BLOCK_PLACE).toString(),
+                order.toString(), "i948: vanilla flush strictly precedes dispatch");
+            checkEq(18432, seenStateInDispatch.get(), "i948: vanilla non-default state visible during dispatch");
+            checkEq(18432, seenExplicitSid.get(), "i948: vanilla explicit blockStateId preserved");
+            check(sawPreMailbox.get() && sawUnlockedFlags.get(), "i948: flush ran before mailbox and outside dispatch");
+
+            // 1b. MarrowBlock placement with non-default stateMeta=3 and stateId=70001 (> 65535) at (4, 64, 5).
+            order.clear();
+            seenStateInDispatch.set(-1);
+            liveSection[(0 << 8) | (5 << 4) | 4] = 70_001;
+            check(q.enqueueSection(0, 0, 4, 0, true), "i948: enqueue marrow edit");
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 11L, 0, 4, 64, 5, 2,
+                "marrow_blk", 0, false, null, 0);
+            checkEq(List.of("flush:" + HostAbi.EV_BLOCK_PLACE, "dispatch:" + HostAbi.HOOK_BLOCK_PLACE).toString(),
+                order.toString(), "i948: MarrowBlock flush strictly precedes dispatch");
+            checkEq(70_001, seenStateInDispatch.get(), "i948: MarrowBlock u32 state > 65535 visible during dispatch");
+            checkEq(0, seenExplicitSid.get(), "i948: MarrowBlock keeps DROPS+8 cleared");
+
+            // 2. EV_BLOCK_BREAK (pre-removal & committed), EV_BLOCK_INTERACT, EV_BLOCK_ATTACK also flush.
+            order.clear();
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_INTERACT, 11L, 0, 3, 64, 5, 1, "vanilla", 0, false, null, 0);
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_ATTACK, 11L, 0, 3, 64, 5, 1, "vanilla", 0, false, null, 0);
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 11L, 0, 3, 64, 5, 1, "vanilla", 0, false, null, 0);
+            rt.onBlockEvent(false, true, HostAbi.EV_BLOCK_BREAK, 0L, 0, 5, 64, 5, 0, "marrow_blk", 0, false, null,
+                WorldEventGate.EV_FLAG_COMMITTED);
+            checkEq(8, order.size(), "i948: interact/attack/break/committed-break each flush then dispatch");
+            checkEq("flush:" + HostAbi.EV_BLOCK_INTERACT, order.get(0), "i948: interact flush first");
+            checkEq("flush:" + HostAbi.EV_BLOCK_ATTACK, order.get(2), "i948: attack flush first");
+            checkEq("flush:" + HostAbi.EV_BLOCK_BREAK, order.get(4), "i948: break flush first");
+            checkEq("flush:" + HostAbi.EV_BLOCK_BREAK, order.get(6), "i948: committed break flush first");
+
+            // 3. Zero-tax: client-side, deduped, EV_NEIGHBOR_CHANGED, CAP_WORLD_READ off, unsubscribed hook, re-entrant.
+            int beforeZero = flushCalls.get();
+            rt.onBlockEvent(true, false, HostAbi.EV_BLOCK_PLACE, 11L, 0, 6, 64, 5, 1, "vanilla", 0, false, null, 0);
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 11L, 0, 4, 64, 5, 2, "marrow_blk", 0, false, null, 0);
+            rt.onBlockEvent(false, false, HostAbi.EV_NEIGHBOR_CHANGED, 0L, 0,
+                WorldEventGate.packBlockPos(6, 64, 5), 0, 7, 1, 0, false, null);
+            frame.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, 0);
+            rt.syncHooksMask();
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 11L, 0, 7, 64, 5, 1, "vanilla", 0, false, null, 0);
+            frame.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, be.hooksMask & ~HostAbi.HOOK_BLOCK_PLACE);
+            rt.syncHooksMask();
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 11L, 0, 8, 64, 5, 1, "vanilla", 0, false, null, 0);
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, be.hooksMask);
+            rt.syncHooksMask();
+            checkEq(beforeZero, flushCalls.get(), "i948: zero-tax skips client/dedup/neighbor/no-cap/unsubscribed");
+
+            // 4. Deferred EV_BLOCK_PLACE burst inside isInHostCall() (#929): zero flushes during the
+            //    host call, then one section encode shared across all 3 deferred placements in (0,4,0).
+            final long featureWord = HostCoreRuntime.EXT_HOOK_DISPATCH_TAG
+                | Integer.toUnsignedLong(HostCoreRuntime.EXT_HOOK_ID_FEATURE_PLACE);
+            int flushesBeforeBurst = flushCalls.get();
+            int writesBeforeBurst = sectionWrites.get();
+            AtomicInteger flushesDuringHostCall = new AtomicInteger();
+            AtomicInteger deferredDispatches = new AtomicInteger();
+            AtomicInteger burstIdx = new AtomicInteger();
+            rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                int i = burstIdx.getAndIncrement();
+                int bx = 10 + i;
+                liveSection[(0 << 8) | (5 << 4) | bx] = 80_000 + i;
+                q.enqueueSection(0, 0, 4, 0, true);
+                int f0 = flushCalls.get();
+                rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 0L, 0, bx, 64, 5, 1,
+                    "marrow_blk", 0, false, null, 0);
+                flushesDuringHostCall.addAndGet(flushCalls.get() - f0);
+                out[0] = 1;
+                return 1;
+            });
+            be.onDispatchHook = (fa, hb) -> {
+                if (hb == featureWord) {
+                    // Also confirm non-host-call re-entrant onBlockEvent does not flush.
+                    int f0 = flushCalls.get();
+                    rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 0L, 0, 15, 64, 5, 1,
+                        "marrow_blk", 0, false, null, 0);
+                    flushesDuringHostCall.addAndGet(flushCalls.get() - f0);
+                    byte[] req = new byte[20];
+                    byte[] resp = new byte[1];
+                    for (int i = 0; i < 3; i++) {
+                        be.boundSyncHandler.onHostSyncCall(
+                            HostCallCodec.HC_FEATURE_SET_BLOCK, req, req.length, resp, resp.length
+                        );
+                    }
+                } else if (hb == HostAbi.HOOK_BLOCK_PLACE) {
+                    int n = deferredDispatches.incrementAndGet();
+                    if (n == 1) {
+                        check(ChunkIngestBridge.readSection(ring, rec),
+                            "i948/929: first deferred PLACE sees flushed section");
+                        boolean sawLast = false;
+                        for (int i = 0; i < rec.paletteLen; i++) {
+                            if (rec.paletteU32[i] == 80_002) {
+                                sawLast = true;
+                            }
+                        }
+                        check(sawLast, "i948/929: coalesced section contains all 3 placed u32 states");
+                    }
+                }
+                return 0L;
+            };
+            rt.dispatchFeaturePlace(Xxh64.hash("test:i948"), 0, 0, 64, 0, 1L, -64, 319, 1, 0, 0L, null);
+            checkEq(0, flushesDuringHostCall.get(), "i948/929: zero flushes inside host call or re-entry");
+            checkEq(0, deferredDispatches.get(), "i948/929: deferred until unlocked dispatchIfActive");
+            rt.dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
+            checkEq(3, deferredDispatches.get(), "i948/929: all 3 deferred PLACE hooks ran");
+            checkEq(flushesBeforeBurst + 3, flushCalls.get(), "i948/929: flusher checked before each deferred PLACE");
+            checkEq(writesBeforeBurst + 1, sectionWrites.get(), "i948/929: shared section encoded once");
+
+            // 5. Flusher exception is logged and does not drop the block event dispatch.
+            AtomicInteger afterThrowDispatch = new AtomicInteger();
+            rt.setBlockEventMirrorFlusher((kind, dim, pos64) -> {
+                throw new IllegalStateException("boom");
+            });
+            be.onDispatchHook = (fa, hb) -> {
+                if (hb == HostAbi.HOOK_BLOCK_PLACE) {
+                    afterThrowDispatch.incrementAndGet();
+                }
+                return 0L;
+            };
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 11L, 0, 14, 64, 5, 1, "vanilla", 0, false, null, 0);
+            checkEq(1, afterThrowDispatch.get(), "i948: dispatch still runs after flusher throws");
+            checkEq(1L, countDiagCode(rt, "BLOCK_EVENT_MIRROR_FLUSH_FAIL"), "i948: flusher failure logged");
+
+            // 6. hookMayDrainChunkIngest matches native is_sync_world_read_ingest when HOOK_TERRAIN_DRAW is active.
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, be.hooksMask | HostAbi.HOOK_TERRAIN_DRAW);
+            frame.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+            rt.syncHooksMask();
+            check(rt.hookMayDrainChunkIngest(HostAbi.HOOK_CHUNK_GEN), "i948: CHUNK_GEN drains with terrain draw");
+            check(rt.hookMayDrainChunkIngest(HostAbi.HOOK_BLOCK_PLACE), "i948: BLOCK_PLACE drains with terrain draw");
+            check(rt.hookMayDrainChunkIngest(HostAbi.HOOK_BLOCK_BREAK), "i948: BLOCK_BREAK drains with terrain draw");
+            check(rt.hookMayDrainChunkIngest(HostAbi.HOOK_BLOCK_INTERACT), "i948: BLOCK_INTERACT drains with terrain draw");
+            check(rt.hookMayDrainChunkIngest(HostAbi.HOOK_BLOCK_ATTACK), "i948: BLOCK_ATTACK drains with terrain draw");
+            check(!rt.hookMayDrainChunkIngest(HostAbi.HOOK_COMMAND_EXEC), "i948: COMMAND_EXEC stays gated with terrain draw");
+            check(!rt.hookMayDrainChunkIngest(HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostAbi.HOOK_BLOCK_PLACE),
+                "i948: ext hook tag never aliases SYNC_WORLD_READ_INGEST_HOOKS");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
     private static void deleteRecursive(Path root) throws IOException {
         if (root == null || !Files.exists(root)) return;
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {

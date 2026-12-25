@@ -496,6 +496,8 @@ public final class MarrowBlockBases {
         if (runtime == null) {
             return;
         }
+        // LevelChunk.setBlockState invokes affectNeighborsAfterRemoval before markUnsaved.
+        Mc264Adapter.markServerSectionDirty(level, pos);
         runtime.onBlockEvent(
             false, true, HostAbi.EV_BLOCK_BREAK, 0L,
             Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ(),
