@@ -10573,7 +10573,7 @@ priv layer MockPerSlotDyn(h: u64): LoaderDyn needs { sys.SysC } {
         if op == wire.BMOD_OP_DISPATCH {
             assert (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64
             let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
-            let hook_bit: u64 = a1 & abi_vtable.VALID_HOOKS_MASK
+            let hook_bit: u64 = abi_vtable.decode_per_slot_dispatch_hook(a1)
             assert hook_bit == wire.HOOK_CLIENT_TICK
             if off < 4u32 {
                 st.dispatch_counts[off.to_u64()] += 1u32
