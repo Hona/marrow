@@ -1670,6 +1670,104 @@ pub const BMOD_SLOT_FEAT_HAS_JOBS: u64 = 4u64
 /// Per-slot feature bit (returned under `BMOD_SLOT_FEAT_TAG`) indicating `terrain_preview: true`.
 pub const BMOD_SLOT_FEAT_GEN_PREVIEW: u64 = 8u64
 
+/// Dispatch a typed extended hook with `a0 = payload_ptr` and `a1 = ext_arg`
+/// (`ext_hook_id` in bits `0..31`, optionally tagged with `BMOD_DISPATCH_SLOT_TAG | (slot_off << 48)`).
+/// Additive runtime-only opcode kept outside `AbiSchema.bmod_ops` to preserve `ABI_SCHEMA_HASH`
+/// and leave all canonical `HOOK_*` bits (`0..47`) and `BMOD_DISPATCH_SLOT_SHIFT` (`48`) untouched.
+pub const BMOD_OP_EXT_HOOK: u64 = 10u64
+
+/// Per-slot feature bit (returned under `BMOD_SLOT_FEAT_TAG`) indicating the slot subscribes to
+/// one or more extended hooks (`BMOD_OP_EXT_HOOK`) and answers `bmod_entry(BMOD_OP_ABI_VER, 5, arg)`.
+pub const BMOD_SLOT_FEAT_EXT_HOOKS: u64 = 16u64
+
+/// Upper-32-bit magic tag (`"BMH1"`) returned by `bmod_entry(BMOD_OP_ABI_VER, 5, (word << 16) | slot_off)`
+/// OR'd with the 32-bit extended hook subscription mask word for `slot_off` (`word == 0` covers bits `0..31`).
+pub const BMOD_EXT_HOOKS_TAG: u64 = 0x424D_4831_0000_0000u64
+
+/// Reserved `HF_ACTIVE_HOOKS_MASK` bit (`1 << 62`) set by the runtime whenever at least one active,
+/// enabled, non-quarantined mod slot subscribes to any extended hook. Never passed to `BMOD_OP_DISPATCH`.
+pub const EXT_HOOK_ACTIVE_BIT: u64 = 1u64 << 62u64
+
+/// Tag bit (`1 << 62`) in `marrow_dispatch(frame_addr, EXT_HOOK_DISPATCH_TAG | ext_hook_id)` selecting
+/// extended hook dispatch instead of a canonical `HOOK_*` bitmask.
+pub const EXT_HOOK_DISPATCH_TAG: u64 = 1u64 << 62u64
+
+/// Low 32-bit mask extracting the 1-based `ext_hook_id` from a tagged extended-hook dispatch word.
+pub const EXT_HOOK_ID_MASK: u64 = 0xFFFF_FFFFu64
+
+/// Number of assigned extended hooks dispatched through `BMOD_OP_EXT_HOOK`.
+pub const EXT_HOOK_COUNT: u64 = 2u64
+
+/// 1-based extended hook ID for server-side `.PlayerDeath` (`on_player_death`).
+pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
+
+/// 1-based extended hook ID for server-side `.PlayerRespawn` (`on_player_respawn`).
+pub const EXT_HOOK_ID_PLAYER_RESPAWN: u32 = 2u32
+
+/// Extended hook subscription bit (`0`) for server-side `.PlayerDeath` (`on_player_death`).
+pub const EXT_HOOK_PLAYER_DEATH: u64 = 1u64 << 0u64
+
+/// Extended hook subscription bit (`1`) for server-side `.PlayerRespawn` (`on_player_respawn`).
+pub const EXT_HOOK_PLAYER_RESPAWN: u64 = 1u64 << 1u64
+
+/// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
+pub const EXT_HOOK_VALID_MASK: u64 = (1u64 << EXT_HOOK_COUNT) - 1u64
+
+/// Base added to a 1-based `ext_hook_id` when populating `EventContext.hook_id` (disjoint from `0..63`).
+pub const EXT_HOOK_EVENT_ID_BASE: u16 = 1000u16
+
+/// Little-endian FourCC magic (`"MPL1"`) for player death and respawn mailbox payloads in `HF_COMBAT_LOOT_MAILBOX`.
+pub const PLAYER_LIFE_MAGIC: u32 = 0x314C_504Du32
+
+/// Wire format version for `MPL1` player death and respawn mailbox payloads.
+pub const PLAYER_LIFE_VERSION: u16 = 1u16
+
+/// Fixed little-endian byte size of one `MPL1` player death or respawn payload (`<= HF_COMBAT_LOOT_MAILBOX_BYTES`).
+pub const PLAYER_LIFE_BYTES: u64 = 72u64
+
+/// `MPL1` `kind` discriminant for `PlayerDeathEvent`.
+pub const PLAYER_LIFE_KIND_DEATH: u16 = 1u16
+
+/// `MPL1` `kind` discriminant for `PlayerRespawnEvent`.
+pub const PLAYER_LIFE_KIND_RESPAWN: u16 = 2u16
+
+/// `MPL1` `PlayerDeath` flag bit 0: `DamageSource.isDirect()` was `true`.
+pub const PLAYER_DEATH_FLAG_DIRECT: u32 = 1u32 << 0u32
+
+/// `MPL1` `PlayerDeath` flag bit 1: `DamageSource` is tagged `#minecraft:is_projectile`.
+pub const PLAYER_DEATH_FLAG_PROJECTILE: u32 = 1u32 << 1u32
+
+/// `MPL1` `PlayerDeath` flag bit 2: `keepInventory` game rule is enabled or the player is a spectator.
+pub const PLAYER_DEATH_FLAG_KEEP_INVENTORY: u32 = 1u32 << 2u32
+
+/// Bitmask of all valid `MPL1` `PlayerDeath` flag bits.
+pub const PLAYER_DEATH_FLAG_MASK: u32 = PLAYER_DEATH_FLAG_DIRECT | PLAYER_DEATH_FLAG_PROJECTILE | PLAYER_DEATH_FLAG_KEEP_INVENTORY
+
+/// `MPL1` `PlayerRespawn` flag bit 0: player respawned alive (`keepEverything`, such as returning from the End).
+pub const PLAYER_RESPAWN_FLAG_ALIVE: u32 = 1u32 << 0u32
+
+/// `MPL1` `PlayerRespawn` flag bit 1: inventory, XP, and score were kept across respawn.
+pub const PLAYER_RESPAWN_FLAG_KEEP_INVENTORY: u32 = 1u32 << 1u32
+
+/// Bitmask of all valid `MPL1` `PlayerRespawn` flag bits.
+pub const PLAYER_RESPAWN_FLAG_MASK: u32 = PLAYER_RESPAWN_FLAG_ALIVE | PLAYER_RESPAWN_FLAG_KEEP_INVENTORY
+
+/// Returns `true` when a `marrow_dispatch` `hook_arg` carries `EXT_HOOK_DISPATCH_TAG`.
+@budget(max_heap_allocs: 0)
+pub fn is_ext_hook_dispatch(hook_arg: u64) -> bool {
+    (hook_arg & EXT_HOOK_DISPATCH_TAG) != 0u64
+}
+
+/// Maps a 1-based `ext_hook_id` (`1..=EXT_HOOK_COUNT`) to its `EXT_HOOK_*` subscription bit, or `0` if unknown.
+@budget(max_heap_allocs: 0)
+pub fn ext_hook_bit_for_id(id: u32) -> u64 {
+    if id == 0u32 || id.to_u64() > EXT_HOOK_COUNT {
+        0u64
+    } else {
+        1u64 << (id - 1u32).to_u64()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // marrow_query kind constants (1..15)
 // ---------------------------------------------------------------------------

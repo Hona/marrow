@@ -489,7 +489,7 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
             other => return .Err("${manifest_path}: ${manifest.format_solve_error(other)}"),
         },
     }
-    if (m.hooks_mask == 0u64 && !m.has_jobs && !m.terrain_preview) || !fs_exists(pjoin(mod_dir, "package.blood")) {
+    if (m.hooks_mask == 0u64 && m.ext_hooks_mask == 0u64 && !m.has_jobs && !m.terrain_preview) || !fs_exists(pjoin(mod_dir, "package.blood")) {
         return .Ok(())
     }
     let sigs: Vec<HookFnSig> = scan_mod_hook_sigs(mod_dir)
@@ -533,6 +533,51 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
             }
         }
         bit += 1u32
+    }
+    let ebit: u32 = 0u32
+    while ebit < manifest.EXT_HOOK_COUNT {
+        let emask: u64 = 1u64 << ebit.to_u64()
+        if (m.ext_hooks_mask & emask) != 0u64 {
+            let hname: str = manifest.ext_hook_name(ebit)
+            let fname: str = manifest.ext_hook_fn_name(ebit)
+            let psig: str = manifest.ext_hook_param_sig(ebit)
+            let allowed_side: u64 = manifest.ext_hook_allowed_svc_mask(emask)
+            match mpf_find_hook_sig(sigs, fname) {
+                .None => {
+                    return .Err("${manifest_path}: mod '${m.id}' subscribes to '.${hname}' but defines no 'pub fn ${fname}(${psig})' in ${mod_dir}")
+                },
+                .Some(sidx) => {
+                    let file_ref: str = mpf_display_path(mod_dir, sigs[sidx].rel_path)
+                    let line: u64 = sigs[sidx].line
+                    if sigs[sidx].param_count != 1u32 {
+                        return .Err("${file_ref}:${line}: '${fname}' must take 1 argument: (${psig})")
+                    }
+                    let ni: u64 = 0u64
+                    while ni < sigs[sidx].needs_svcs.len() {
+                        let svc: str = sigs[sidx].needs_svcs[ni]
+                        if manifest.legacy_service_replacement_hint(svc) is .Some(hint) {
+                            return .Err("${file_ref}:${line}: '${fname}' uses legacy service '${svc}'; ${hint}")
+                        }
+                        match manifest.svc_bit_from_name(svc) {
+                            .Some(sbit) => {
+                                if (allowed_side & sbit) == 0u64 {
+                                    return .Err("${file_ref}:${line}: '${fname}' needs '${svc}', which is not available on server hook '.${hname}'")
+                                }
+                                if (granted & sbit) == 0u64 {
+                                    let cap_hint: str = manifest.svc_required_caps_hint(sbit)
+                                    return .Err("${file_ref}:${line}: '${fname}' uses '${svc}', but mod '${m.id}' does not grant it; add ${cap_hint} to caps in ${manifest_path}")
+                                }
+                            },
+                            .None => {
+                                return .Err("${file_ref}:${line}: '${fname}' needs '${svc}', which Marrow does not provide to mod hooks")
+                            },
+                        }
+                        ni += 1u64
+                    }
+                },
+            }
+        }
+        ebit += 1u32
     }
     if m.has_jobs {
         match mpf_find_hook_sig(sigs, "on_job") {
@@ -877,6 +922,41 @@ test "cli_mod_preflight_hook_caps_and_examples" {
         mpf_write_case(d_tp_pure, ".Gen", "", "namespace demo\npub fn on_terrain_preview(_r: marrow.TerrainPreviewReq, _c: [u8], _b: [u8]) -> Vec<u8> { [] }\n")
         assert fs_write_text(pjoin(d_tp_pure, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Gen]\n    terrain_preview: true\n}\n")
         assert check_mod_dir_manifest_hooks(d_tp_pure) is .Ok
+
+        // 9e. .PlayerDeath and .PlayerRespawn require .WorldRead, 1-arg signature, and server-allowed services.
+        let d_pd_nocap: str = pjoin(base, "pd-nocap")
+        mpf_write_case(d_pd_nocap, "", ".PlayerDeath", "namespace demo\npub fn on_player_death(_ev: marrow.PlayerDeathEvent) {}\n")
+        match check_mod_dir_manifest_hooks(d_pd_nocap) {
+            .Err { error } => assert error.contains(".PlayerDeath") && error.contains(".WorldRead"),
+            .Ok { .. } => assert false,
+        }
+        let d_pd_miss: str = pjoin(base, "pd-miss")
+        mpf_write_case(d_pd_miss, ".WorldRead", ".PlayerDeath", "namespace demo\n")
+        match check_mod_dir_manifest_hooks(d_pd_miss) {
+            .Err { error } => assert error.contains("on_player_death(ev: marrow.PlayerDeathEvent)"),
+            .Ok { .. } => assert false,
+        }
+        let d_pd_arity: str = pjoin(base, "pd-arity")
+        mpf_write_case(d_pd_arity, ".WorldRead", ".PlayerDeath", "namespace demo\npub fn on_player_death() {}\n")
+        match check_mod_dir_manifest_hooks(d_pd_arity) {
+            .Err { error } => assert error.contains("must take 1 argument"),
+            .Ok { .. } => assert false,
+        }
+        let d_pr_cli: str = pjoin(base, "pr-cli-svc")
+        mpf_write_case(d_pr_cli, ".WorldRead, .Hud", ".PlayerRespawn", "namespace demo\npub fn on_player_respawn(_ev: marrow.PlayerRespawnEvent) needs { marrow.Ui } {}\n")
+        match check_mod_dir_manifest_hooks(d_pr_cli) {
+            .Err { error } => assert error.contains("marrow.Ui") && error.contains("server hook"),
+            .Ok { .. } => assert false,
+        }
+        let d_pr_ungrant: str = pjoin(base, "pr-ungrant")
+        mpf_write_case(d_pr_ungrant, ".WorldRead", ".PlayerRespawn", "namespace demo\npub fn on_player_respawn(_ev: marrow.PlayerRespawnEvent) needs { marrow.WorldWrite } {}\n")
+        match check_mod_dir_manifest_hooks(d_pr_ungrant) {
+            .Err { error } => assert error.contains("marrow.WorldWrite") && error.contains(".WorldWrite"),
+            .Ok { .. } => assert false,
+        }
+        let d_pl_ok: str = pjoin(base, "pl-ok")
+        mpf_write_case(d_pl_ok, ".WorldRead, .WorldWrite", ".PlayerDeath, .PlayerRespawn", "namespace demo\npub fn on_player_death(_ev: marrow.PlayerDeathEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {}\npub fn on_player_respawn(_ev: marrow.PlayerRespawnEvent) needs { marrow.Core } {}\n")
+        assert check_mod_dir_manifest_hooks(d_pl_ok) is .Ok
 
         // 10. Multi-line needs with comments, trailing comma, generic return type, and decoy literals passes.
         let d_multi: str = pjoin(base, "multi-ok")

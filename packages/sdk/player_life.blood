@@ -1,0 +1,462 @@
+namespace marrow
+
+// Typed server-side player death and respawn events, `MPL1` 72-byte little-endian
+// mailbox codecs (carried in `wire.HF_COMBAT_LOOT_MAILBOX` for `wire.BMOD_OP_EXT_HOOK = 10`),
+// and deterministic `SimHost` helpers. Adds zero SDK vtable opcodes and zero `HOOK_*` bits.
+
+/// Fixed little-endian byte size of one `MPL1` player death or respawn payload (`72` bytes).
+pub const PLAYER_LIFE_BYTES: u64 = wire.PLAYER_LIFE_BYTES
+
+/// Typed server-side event passed to `pub fn on_player_death(ev: marrow.PlayerDeathEvent)`.
+///
+/// Fired at the head of `ServerPlayer.die(DamageSource)` after returning any carried
+/// `MarrowScreen` cursor item to the inventory and before `dropAllDeathLoot` runs.
+@derive(Copy)
+pub struct PlayerDeathEvent {
+    /// Dying player's entity ID (matches `WorldRead.player_*` and `EventContext.player_id`).
+    pub player_id: u32
+    /// Dimension ID where the player died (`0` Overworld, `-1` Nether, `1` End).
+    pub dim: i32
+    /// Exact world-space position of the player at death.
+    pub pos: Vec3d
+    /// `xxh64(id, 0)` of the `DamageType` registry key (for example `damage_type_hash("minecraft:fall")`), or `0` when unregistered.
+    pub damage_type_hash: u64
+    /// Causing attacker entity (`DamageSource.getEntity()`), or `ai.ENTITY_NULL` for environmental damage.
+    pub attacker: ai.EntityId
+    /// Direct source entity (`DamageSource.getDirectEntity()`, such as an arrow or fireball), or `ai.ENTITY_NULL` when absent.
+    pub direct: ai.EntityId
+    /// `true` when `DamageSource.isDirect()` was `true`.
+    pub is_direct: bool
+    /// `true` when the damage source is tagged `#minecraft:is_projectile`.
+    pub is_projectile: bool
+    /// `true` when `keepInventory` is enabled in the death dimension or the player is a spectator.
+    pub keep_inventory: bool
+}
+
+/// Typed server-side event passed to `pub fn on_player_respawn(ev: marrow.PlayerRespawnEvent)`.
+///
+/// Fired right before `PlayerList.respawn` returns, after the new `ServerPlayer` is placed
+/// into the target `ServerLevel`, registered in `PlayerList`, and restored from the old player.
+@derive(Copy)
+pub struct PlayerRespawnEvent {
+    /// Respawned player's entity ID (matches `WorldRead.player_*` and `EventContext.player_id`).
+    pub player_id: u32
+    /// Previous `ServerPlayer` entity ID (equal to `player_id` on vanilla Minecraft `26.4.1`).
+    pub old_player_id: u32
+    /// Target dimension ID where the player respawned.
+    pub dim: i32
+    /// Previous dimension ID before respawn.
+    pub from_dim: i32
+    /// Exact world-space spawn position of the respawned player.
+    pub pos: Vec3d
+    /// `true` when returning alive (`keepEverything`, such as exiting the End portal); `false` after death.
+    pub alive: bool
+    /// `true` when inventory, XP, and score were copied from the previous player (`alive`, `keepInventory`, or spectator).
+    pub keep_inventory: bool
+}
+
+/// Returns `true` when every field of `a` and `b` matches (using IEEE `==` on `pos` components).
+@budget(max_heap_allocs: 0)
+pub fn player_death_event_eq(a: PlayerDeathEvent, b: PlayerDeathEvent) -> bool {
+    a.player_id == b.player_id
+        && a.dim == b.dim
+        && a.pos.x == b.pos.x
+        && a.pos.y == b.pos.y
+        && a.pos.z == b.pos.z
+        && a.damage_type_hash == b.damage_type_hash
+        && a.attacker.bits == b.attacker.bits
+        && a.direct.bits == b.direct.bits
+        && a.is_direct == b.is_direct
+        && a.is_projectile == b.is_projectile
+        && a.keep_inventory == b.keep_inventory
+}
+
+/// Returns `true` when every field of `a` and `b` matches (using IEEE `==` on `pos` components).
+@budget(max_heap_allocs: 0)
+pub fn player_respawn_event_eq(a: PlayerRespawnEvent, b: PlayerRespawnEvent) -> bool {
+    a.player_id == b.player_id
+        && a.old_player_id == b.old_player_id
+        && a.dim == b.dim
+        && a.from_dim == b.from_dim
+        && a.pos.x == b.pos.x
+        && a.pos.y == b.pos.y
+        && a.pos.z == b.pos.z
+        && a.alive == b.alive
+        && a.keep_inventory == b.keep_inventory
+}
+
+/// Returns a zeroed `PlayerDeathEvent` with `ai.ENTITY_NULL` attacker and direct entities.
+@budget(max_heap_allocs: 0)
+pub fn player_death_event_empty() -> PlayerDeathEvent {
+    PlayerDeathEvent {
+        player_id: 0u32
+        dim: 0i32
+        pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        damage_type_hash: 0u64
+        attacker: ai.ENTITY_NULL
+        direct: ai.ENTITY_NULL
+        is_direct: false
+        is_projectile: false
+        keep_inventory: false
+    }
+}
+
+/// Returns a zeroed `PlayerRespawnEvent`.
+@budget(max_heap_allocs: 0)
+pub fn player_respawn_event_empty() -> PlayerRespawnEvent {
+    PlayerRespawnEvent {
+        player_id: 0u32
+        old_player_id: 0u32
+        dim: 0i32
+        from_dim: 0i32
+        pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        alive: false
+        keep_inventory: false
+    }
+}
+
+/// Hashes a namespaced Minecraft damage type key (for example `"minecraft:player_attack"`)
+/// with `xxh64` seed `0` to match `PlayerDeathEvent.damage_type_hash`.
+@budget(max_heap_allocs: 0)
+pub fn damage_type_hash(id: str) -> u64 {
+    std.hash.xxh64(id, 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pl_pos_is_finite(p: Vec3d) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pl_floor_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    let f: f64 = std.f64.floor(v)
+    if f <= -2147483648.0f64 {
+        -2147483647i32 - 1i32
+    } else if f >= 2147483647.0f64 {
+        2147483647i32
+    } else {
+        f.to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pl_floor_div16(v: i32) -> i32 {
+    if v >= 0i32 {
+        v / 16i32
+    } else {
+        (v + 1i32) / 16i32 - 1i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pl_death_flags(ev: PlayerDeathEvent) -> u32 {
+    let flags: u32 = 0u32
+    if ev.is_direct {
+        flags = flags | wire.PLAYER_DEATH_FLAG_DIRECT
+    }
+    if ev.is_projectile {
+        flags = flags | wire.PLAYER_DEATH_FLAG_PROJECTILE
+    }
+    if ev.keep_inventory {
+        flags = flags | wire.PLAYER_DEATH_FLAG_KEEP_INVENTORY
+    }
+    flags
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pl_respawn_flags(ev: PlayerRespawnEvent) -> u32 {
+    let flags: u32 = 0u32
+    if ev.alive {
+        flags = flags | wire.PLAYER_RESPAWN_FLAG_ALIVE
+    }
+    if ev.keep_inventory {
+        flags = flags | wire.PLAYER_RESPAWN_FLAG_KEEP_INVENTORY
+    }
+    flags
+}
+
+/// Encodes `ev` as a 72-byte little-endian `MPL1` death record into `out[0..72]`.
+///
+/// Returns `false` without writing when `out.len() < PLAYER_LIFE_BYTES` or `ev.pos` is non-finite.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_death_event(mut out: [u8], ev: PlayerDeathEvent) -> bool {
+    if out.len() < PLAYER_LIFE_BYTES || !pl_pos_is_finite(ev.pos) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, wire.PLAYER_LIFE_MAGIC)
+    wire.put_u16_le(mut out, 4u64, wire.PLAYER_LIFE_VERSION)
+    wire.put_u16_le(mut out, 6u64, wire.PLAYER_LIFE_KIND_DEATH)
+    wire.put_u32_le(mut out, 8u64, pl_death_flags(ev))
+    wire.put_i32_le(mut out, 12u64, ev.dim)
+    wire.put_u32_le(mut out, 16u64, ev.player_id)
+    wire.put_u32_le(mut out, 20u64, 0u32)
+    wire.put_f64_le(mut out, 24u64, ev.pos.x)
+    wire.put_f64_le(mut out, 32u64, ev.pos.y)
+    wire.put_f64_le(mut out, 40u64, ev.pos.z)
+    wire.put_u64_le(mut out, 48u64, ev.damage_type_hash)
+    wire.put_u64_le(mut out, 56u64, ev.attacker.bits)
+    wire.put_u64_le(mut out, 64u64, ev.direct.bits)
+    true
+}
+
+/// Decodes a 72-byte little-endian `MPL1` death record from `src[0..72]`.
+///
+/// Returns `.None` on short input, wrong magic/version/kind, unknown flag bits,
+/// non-zero reserved `old_player_id`, or non-finite coordinates.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_death_event(src: [u8]) -> Option<PlayerDeathEvent> {
+    if src.len() < PLAYER_LIFE_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(src, 0u64) != wire.PLAYER_LIFE_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.PLAYER_LIFE_VERSION
+        || wire.get_u16_le(src, 6u64) != wire.PLAYER_LIFE_KIND_DEATH
+    {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 8u64)
+    if (flags & (~wire.PLAYER_DEATH_FLAG_MASK)) != 0u32 {
+        return .None
+    }
+    if wire.get_u32_le(src, 20u64) != 0u32 {
+        return .None
+    }
+    let pos: Vec3d = Vec3d {
+        x: wire.get_f64_le(src, 24u64)
+        y: wire.get_f64_le(src, 32u64)
+        z: wire.get_f64_le(src, 40u64)
+    }
+    if !pl_pos_is_finite(pos) {
+        return .None
+    }
+    .Some(PlayerDeathEvent {
+        player_id: wire.get_u32_le(src, 16u64)
+        dim: wire.get_i32_le(src, 12u64)
+        pos: pos
+        damage_type_hash: wire.get_u64_le(src, 48u64)
+        attacker: ai.EntityId { bits: wire.get_u64_le(src, 56u64) }
+        direct: ai.EntityId { bits: wire.get_u64_le(src, 64u64) }
+        is_direct: (flags & wire.PLAYER_DEATH_FLAG_DIRECT) != 0u32
+        is_projectile: (flags & wire.PLAYER_DEATH_FLAG_PROJECTILE) != 0u32
+        keep_inventory: (flags & wire.PLAYER_DEATH_FLAG_KEEP_INVENTORY) != 0u32
+    })
+}
+
+/// Encodes `ev` as a 72-byte little-endian `MPL1` respawn record into `out[0..72]`.
+///
+/// Returns `false` without writing when `out.len() < PLAYER_LIFE_BYTES` or `ev.pos` is non-finite.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_respawn_event(mut out: [u8], ev: PlayerRespawnEvent) -> bool {
+    if out.len() < PLAYER_LIFE_BYTES || !pl_pos_is_finite(ev.pos) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, wire.PLAYER_LIFE_MAGIC)
+    wire.put_u16_le(mut out, 4u64, wire.PLAYER_LIFE_VERSION)
+    wire.put_u16_le(mut out, 6u64, wire.PLAYER_LIFE_KIND_RESPAWN)
+    wire.put_u32_le(mut out, 8u64, pl_respawn_flags(ev))
+    wire.put_i32_le(mut out, 12u64, ev.dim)
+    wire.put_u32_le(mut out, 16u64, ev.player_id)
+    wire.put_u32_le(mut out, 20u64, ev.old_player_id)
+    wire.put_f64_le(mut out, 24u64, ev.pos.x)
+    wire.put_f64_le(mut out, 32u64, ev.pos.y)
+    wire.put_f64_le(mut out, 40u64, ev.pos.z)
+    wire.put_i32_le(mut out, 48u64, ev.from_dim)
+    wire.put_u32_le(mut out, 52u64, 0u32)
+    wire.put_u64_le(mut out, 56u64, 0u64)
+    wire.put_u64_le(mut out, 64u64, 0u64)
+    true
+}
+
+/// Decodes a 72-byte little-endian `MPL1` respawn record from `src[0..72]`.
+///
+/// Returns `.None` on short input, wrong magic/version/kind, unknown flag bits,
+/// non-zero reserved tail bytes, or non-finite coordinates.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_respawn_event(src: [u8]) -> Option<PlayerRespawnEvent> {
+    if src.len() < PLAYER_LIFE_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(src, 0u64) != wire.PLAYER_LIFE_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.PLAYER_LIFE_VERSION
+        || wire.get_u16_le(src, 6u64) != wire.PLAYER_LIFE_KIND_RESPAWN
+    {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 8u64)
+    if (flags & (~wire.PLAYER_RESPAWN_FLAG_MASK)) != 0u32 {
+        return .None
+    }
+    if wire.get_u32_le(src, 52u64) != 0u32
+        || wire.get_u64_le(src, 56u64) != 0u64
+        || wire.get_u64_le(src, 64u64) != 0u64
+    {
+        return .None
+    }
+    let pos: Vec3d = Vec3d {
+        x: wire.get_f64_le(src, 24u64)
+        y: wire.get_f64_le(src, 32u64)
+        z: wire.get_f64_le(src, 40u64)
+    }
+    if !pl_pos_is_finite(pos) {
+        return .None
+    }
+    .Some(PlayerRespawnEvent {
+        player_id: wire.get_u32_le(src, 16u64)
+        old_player_id: wire.get_u32_le(src, 20u64)
+        dim: wire.get_i32_le(src, 12u64)
+        from_dim: wire.get_i32_le(src, 48u64)
+        pos: pos
+        alive: (flags & wire.PLAYER_RESPAWN_FLAG_ALIVE) != 0u32
+        keep_inventory: (flags & wire.PLAYER_RESPAWN_FLAG_KEEP_INVENTORY) != 0u32
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_player_death` runs.
+@budget(max_heap_allocs: 0)
+pub fn player_death_event_context(ev: PlayerDeathEvent) -> EventContext {
+    let bx: i32 = pl_floor_i32(ev.pos.x)
+    let by: i32 = pl_floor_i32(ev.pos.y)
+    let bz: i32 = pl_floor_i32(ev.pos.z)
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_PLAYER_DEATH.to_u16()
+    ctx.flags = pl_death_flags(ev)
+    ctx.dim = ev.dim
+    ctx.x = bx
+    ctx.y = by
+    ctx.z = bz
+    ctx.cx = pl_floor_div16(bx)
+    ctx.cz = pl_floor_div16(bz)
+    ctx.player_id = ev.player_id
+    ctx.block_hash = ev.damage_type_hash
+    ctx
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_player_respawn` runs.
+@budget(max_heap_allocs: 0)
+pub fn player_respawn_event_context(ev: PlayerRespawnEvent) -> EventContext {
+    let bx: i32 = pl_floor_i32(ev.pos.x)
+    let by: i32 = pl_floor_i32(ev.pos.y)
+    let bz: i32 = pl_floor_i32(ev.pos.z)
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_PLAYER_RESPAWN.to_u16()
+    ctx.flags = pl_respawn_flags(ev)
+    ctx.dim = ev.dim
+    ctx.x = bx
+    ctx.y = by
+    ctx.z = bz
+    ctx.cx = pl_floor_div16(bx)
+    ctx.cz = pl_floor_div16(bz)
+    ctx.player_id = ev.player_id
+    ctx
+}
+
+/// Marks simulated `player_id` dead (`hp = 0`, `PLAYER_FLAG_DEAD` set, inventory kept intact to
+/// match `ServerPlayer.die` before `dropAllDeathLoot`), sets `SimState.current_event`, and returns
+/// the `PlayerDeathEvent` ready to pass to `on_player_death(ev)`.
+pub fn sim_player_death(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    dmg_type_hash: u64,
+    attacker: ai.EntityId,
+    direct: ai.EntityId,
+    is_direct: bool,
+    is_projectile: bool,
+    keep_inventory: bool,
+) -> PlayerDeathEvent {
+    std.sync.Shared.with_mutex<SimState, PlayerDeathEvent>(s, |mut st: SimState| -> PlayerDeathEvent {
+        let dim: i32 = 0i32
+        let pos: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        if find_player_idx(st, player_id) is .Some(i) {
+            dim = st.players[i].dim
+            pos = st.players[i].pos
+            st.players[i].hp = 0.0f32
+        }
+        if spo_get_or_init_vitals(st, player_id) is .Some(v0) {
+            let v: PlayerVitals = v0
+            v.health = 0.0f32
+            v.flags = v.flags | PLAYER_FLAG_DEAD
+            spo_store_vitals(mut st, player_id, v)
+        }
+        let ev: PlayerDeathEvent = PlayerDeathEvent {
+            player_id: player_id
+            dim: dim
+            pos: pos
+            damage_type_hash: dmg_type_hash
+            attacker: attacker
+            direct: direct
+            is_direct: is_direct
+            is_projectile: is_projectile
+            keep_inventory: keep_inventory
+        }
+        st.current_event = player_death_event_context(ev)
+        ev
+    })
+}
+
+/// Respawns simulated `player_id` at `(dim, pos)`, clears `PLAYER_FLAG_DEAD`, restores health
+/// and clears effects when `!alive`, clears inventory/XP when `!alive && !keep_inventory`, sets
+/// `SimState.current_event`, and returns the `PlayerRespawnEvent` ready for `on_player_respawn(ev)`.
+///
+/// Passing `alive = true` (End portal return) always sets `ev.keep_inventory = true`, matching
+/// `ServerPlayer.restoreFrom` on Minecraft `26.4.1`.
+pub fn sim_player_respawn(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    dim: i32,
+    pos: Vec3d,
+    alive: bool,
+    keep_inventory: bool,
+) -> PlayerRespawnEvent {
+    let eff_keep: bool = alive || keep_inventory
+    std.sync.Shared.with_mutex<SimState, PlayerRespawnEvent>(s, |mut st: SimState| -> PlayerRespawnEvent {
+        let from_dim: i32 = dim
+        if find_player_idx(st, player_id) is .Some(i) {
+            from_dim = st.players[i].dim
+            st.players[i].dim = dim
+            st.players[i].pos = pos
+            if !alive {
+                let cap: f32 = if st.players[i].max_hp > 0.0f32 { st.players[i].max_hp } else { 20.0f32 }
+                st.players[i].hp = cap
+                st.players[i].active_effects.clear()
+                st.players[i].effects = combat.EffectMap.new()
+            }
+            if !eff_keep {
+                let si: u64 = 0u64
+                while si < st.players[i].inv.len() {
+                    st.players[i].inv[si] = stack_handle_empty()
+                    si += 1u64
+                }
+                st.players[i].cursor = stack_handle_empty()
+                st.players[i].xp_level = 0i32
+                st.players[i].xp_progress = 0.0f32
+                st.players[i].xp_total = 0i32
+            }
+        }
+        if !alive && player_id == LOCAL_PLAYER_ID {
+            st.local_player_effects.clear()
+        }
+        if spo_get_or_init_vitals(st, player_id) is .Some(v0) {
+            let v: PlayerVitals = v0
+            v.flags = v.flags & (~PLAYER_FLAG_DEAD)
+            if !alive {
+                let cap: f32 = if v.max_health > 0.0f32 { v.max_health } else { 20.0f32 }
+                v.health = cap
+            }
+            spo_store_vitals(mut st, player_id, v)
+        }
+        let ev: PlayerRespawnEvent = PlayerRespawnEvent {
+            player_id: player_id
+            old_player_id: player_id
+            dim: dim
+            from_dim: from_dim
+            pos: pos
+            alive: alive
+            keep_inventory: eff_keep
+        }
+        st.current_event = player_respawn_event_context(ev)
+        ev
+    })
+}

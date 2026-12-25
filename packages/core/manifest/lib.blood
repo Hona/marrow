@@ -49,6 +49,8 @@ pub struct ModManifest {
     pub caps_mask: u64
     /// Declared lifecycle/frame hook subscription bitmask.
     pub hooks_mask: u64
+    /// Declared extended hook subscription bitmask (`EXT_HOOK_*`, dispatched via `BMOD_OP_EXT_HOOK`).
+    pub ext_hooks_mask: u64 = 0u64
     /// Required mod dependencies in declaration order.
     pub deps: Vec<DepSpec>
     /// Package classification (defaults to `PkgKind.Mod` when omitted).
@@ -267,6 +269,7 @@ pub fn clone_manifest(m: ModManifest) -> ModManifest {
         mc: clone_str_vec(m.mc)
         caps_mask: m.caps_mask
         hooks_mask: m.hooks_mask
+        ext_hooks_mask: m.ext_hooks_mask
         deps: clone_dep_vec(m.deps)
         kind: m.kind
         provides: clone_str_vec(m.provides)

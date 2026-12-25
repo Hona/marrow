@@ -366,3 +366,16 @@ test "200-byte vtable stays append-only compatible with 16-service ABI v4 mods" 
     }
     assert wire.get_u64_le(buf, VTABLE_OFF_FN_CACHE_CALL) == 0u64
 }
+
+test "encode_per_slot_ext_hook_arg stays disjoint from BMOD_DISPATCH_SLOT_SHIFT=48" {
+    assert BMOD_DISPATCH_SLOT_SHIFT == 48u64
+    assert VALID_HOOKS_MASK == ((1u64 << 48u64) - 1u64)
+    let a: u64 = encode_per_slot_ext_hook_arg(0x23u32, wire.EXT_HOOK_ID_PLAYER_DEATH)
+    assert (a & BMOD_DISPATCH_SLOT_TAG) != 0u64
+    assert ((a >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 0x23u64
+    assert (a & wire.EXT_HOOK_ID_MASK) == 1u64
+    let hi: u64 = encode_per_slot_ext_hook_arg(0x1FFu32, 0xDEAD_BEEFu32)
+    assert ((hi >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 0xFFu64
+    assert (hi & wire.EXT_HOOK_ID_MASK) == 0xDEAD_BEEFu64
+    assert ((hi >> 32u64) & 0xFFFFu64) == 0u64
+}

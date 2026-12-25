@@ -508,7 +508,15 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/damagesource/DamageSource;)V",
                 ADAPTER, "onServerPlayerDie",
                 "(Lnet/minecraft/server/level/ServerPlayer;)V",
-                Arg.THIS)
+                Arg.THIS),
+            // Fire .PlayerDeath after returning any carried cursor stack and before dropAllDeathLoot
+            // so gravestone and death-tracking mods observe the complete pre-drop inventory.
+            Hook.head(
+                "die",
+                "(Lnet/minecraft/world/damagesource/DamageSource;)V",
+                ADAPTER, "onPlayerDeath",
+                "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/damagesource/DamageSource;)V",
+                Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_SERVER_PLAYER_GAME_MODE, List.of(
             // Fire EV_BLOCK_BREAK before playerWillDestroy/removeBlock so OUT_CANCEL_EVENT vetoes
@@ -666,7 +674,15 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/server/level/ServerPlayer;)V",
                 ADAPTER, "onPlayerLeave",
                 "(Lnet/minecraft/server/level/ServerPlayer;)V",
-                Arg.aload(1))
+                Arg.aload(1)),
+            // Fire .PlayerRespawn right before returning the newly spawned ServerPlayer (covers both
+            // death respawn with keepEverything=false and End portal return with keepEverything=true).
+            Hook.tailFilterReturn(
+                "respawn",
+                "(Lnet/minecraft/server/level/ServerPlayer;ZLnet/minecraft/world/entity/Entity$RemovalReason;)Lnet/minecraft/server/level/ServerPlayer;",
+                ADAPTER, "onPlayerRespawn",
+                "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/level/ServerPlayer;Z)Lnet/minecraft/server/level/ServerPlayer;",
+                Arg.aload(1), Arg.iload(2))
         )),
         Map.entry(CLS_CREATIVE_MODE_TAB, List.of(
             Hook.tail(

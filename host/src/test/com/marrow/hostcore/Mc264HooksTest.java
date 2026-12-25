@@ -3654,6 +3654,7 @@ public final class Mc264HooksTest {
             ClassDesc cdEt = ClassDesc.ofInternalName(Mc264Hooks.CLS_ENTITY_TYPE);
             ClassDesc cdEnt = ClassDesc.ofInternalName(Mc264Hooks.CLS_ENTITY);
             ClassDesc cdSp = ClassDesc.ofInternalName(Mc264Hooks.CLS_SERVER_PLAYER);
+            ClassDesc cdDs = ClassDesc.ofInternalName("net/minecraft/world/damagesource/DamageSource");
             ClassDesc cdTag = ClassDesc.ofInternalName("net/minecraft/nbt/Tag");
             ClassDesc cdCmp = ClassDesc.ofInternalName("net/minecraft/nbt/CompoundTag");
             ClassDesc cdCe = ClassDesc.ofInternalName("net/minecraft/world/level/entity/ChunkEntities");
@@ -3671,12 +3672,37 @@ public final class Mc264HooksTest {
                         c.getstatic(cdAd, "allowRide", ConstantDescs.CD_boolean).ireturn();
                     });
                 cb.withField("lastDiedPlayer", cdSp, pubStatic);
+                cb.withField("lastDeathPlayer", cdSp, pubStatic);
+                cb.withField("lastDeathSource", cdDs, pubStatic);
+                cb.withField("deathSawPriorDie", ConstantDescs.CD_boolean, pubStatic);
+                cb.withField("lastRespawnNew", cdSp, pubStatic);
+                cb.withField("lastRespawnOld", cdSp, pubStatic);
+                cb.withField("lastRespawnKeep", ConstantDescs.CD_boolean, pubStatic);
                 cb.withMethodBody("shouldSkipSaveParentVehicle",
                     MethodTypeDesc.of(ConstantDescs.CD_boolean, cdSp), pubStatic, c ->
                         c.getstatic(cdAd, "skipSave", ConstantDescs.CD_boolean).ireturn());
                 cb.withMethodBody("onServerPlayerDie",
                     MethodTypeDesc.of(ConstantDescs.CD_void, cdSp), pubStatic, c ->
                         c.aload(0).putstatic(cdAd, "lastDiedPlayer", cdSp).return_());
+                cb.withMethodBody("onPlayerDeath",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, cdSp, cdDs), pubStatic, c -> {
+                        var noPrior = c.newLabel();
+                        var done = c.newLabel();
+                        c.getstatic(cdAd, "lastDiedPlayer", cdSp).ifnull(noPrior);
+                        c.iconst_1().goto_(done);
+                        c.labelBinding(noPrior).iconst_0();
+                        c.labelBinding(done).putstatic(cdAd, "deathSawPriorDie", ConstantDescs.CD_boolean);
+                        c.aload(0).putstatic(cdAd, "lastDeathPlayer", cdSp);
+                        c.aload(1).putstatic(cdAd, "lastDeathSource", cdDs);
+                        c.return_();
+                    });
+                cb.withMethodBody("onPlayerRespawn",
+                    MethodTypeDesc.of(cdSp, cdSp, cdSp, ConstantDescs.CD_boolean), pubStatic, c -> {
+                        c.aload(0).putstatic(cdAd, "lastRespawnNew", cdSp);
+                        c.aload(1).putstatic(cdAd, "lastRespawnOld", cdSp);
+                        c.iload(2).putstatic(cdAd, "lastRespawnKeep", ConstantDescs.CD_boolean);
+                        c.aload(0).areturn();
+                    });
                 cb.withMethodBody("onStoreChunkEntities",
                     MethodTypeDesc.of(cdTag, cdCmp, ConstantDescs.CD_String, cdTag, cdCe), pubStatic, c -> {
                         c.aload(3).putstatic(cdAd, "lastChunkEntities", cdCe);
@@ -3726,9 +3752,56 @@ public final class Mc264HooksTest {
                 "synthetic saveParentVehicle runs when shouldSkipSaveParentVehicle returns false");
 
             Class<?> dsCls = cl.loadClass("net.minecraft.world.damagesource.DamageSource");
-            spCls.getMethod("die", dsCls).invoke(rider, new Object[] { null });
+            Object dsInst = dsCls.getConstructor().newInstance();
+            spCls.getMethod("die", dsCls).invoke(rider, dsInst);
             check(adCls.getField("lastDiedPlayer").get(null) == rider,
                 "synthetic ServerPlayer.die invokes onServerPlayerDie");
+            check(adCls.getField("deathSawPriorDie").getBoolean(null)
+                    && adCls.getField("lastDeathPlayer").get(null) == rider
+                    && adCls.getField("lastDeathSource").get(null) == dsInst,
+                "synthetic ServerPlayer.die invokes onPlayerDeath(player, source) after onServerPlayerDie");
+
+            // Synthetic PlayerList.respawn verifies tailFilterReturn passes (newPlayer, oldPlayer, keepEverything).
+            ClassDesc cdRr = ClassDesc.ofInternalName("net/minecraft/world/entity/Entity$RemovalReason");
+            ClassDesc cdConn = ClassDesc.ofInternalName("net/minecraft/network/Connection");
+            ClassDesc cdCookie = ClassDesc.ofInternalName("net/minecraft/server/network/CommonListenerCookie");
+            ClassDesc cdPl = ClassDesc.ofInternalName(Mc264Hooks.CLS_PLAYER_LIST);
+            map.put("net.minecraft.world.entity.Entity$RemovalReason",
+                ClassFile.of().build(cdRr, cb -> cb.withFlags(ClassFile.ACC_PUBLIC)));
+            map.put("net.minecraft.network.Connection",
+                ClassFile.of().build(cdConn, cb -> cb.withFlags(ClassFile.ACC_PUBLIC)));
+            map.put("net.minecraft.server.network.CommonListenerCookie",
+                ClassFile.of().build(cdCookie, cb -> cb.withFlags(ClassFile.ACC_PUBLIC)));
+            byte[] plRaw = ClassFile.of().build(cdPl, cb -> {
+                cb.withFlags(ClassFile.ACC_PUBLIC);
+                cb.withField("nextPlayer", cdSp, ClassFile.ACC_PUBLIC);
+                cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), ClassFile.ACC_PUBLIC, c ->
+                    c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V")).return_());
+                cb.withMethodBody("placeNewPlayer",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, cdConn, cdSp, cdCookie), ClassFile.ACC_PUBLIC, c -> c.return_());
+                cb.withMethodBody("remove",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, cdSp), ClassFile.ACC_PUBLIC, c -> c.return_());
+                cb.withMethodBody("respawn",
+                    MethodTypeDesc.of(cdSp, cdSp, ConstantDescs.CD_boolean, cdRr), ClassFile.ACC_PUBLIC, c ->
+                        c.aload(0).getfield(cdPl, "nextPlayer", cdSp).areturn());
+            });
+            ClassHierarchyResolver plResolver = resolverForByteMap(map);
+            byte[] plPatched = Mc264Hooks.patchClass(Mc264Hooks.CLS_PLAYER_LIST, plRaw, true, plResolver);
+            check(plPatched != null && plPatched.length > 0, "patched synthetic PlayerList");
+            List<VerifyError> plErrs = ClassFileHooker.verify(plPatched, plResolver);
+            check(plErrs.isEmpty(), "verified synthetic PlayerList: " + plErrs);
+            map.put("net.minecraft.server.players.PlayerList", plPatched);
+            Class<?> rrCls = cl.loadClass("net.minecraft.world.entity.Entity$RemovalReason");
+            Class<?> plCls = cl.loadClass("net.minecraft.server.players.PlayerList");
+            Object plInst = plCls.getConstructor().newInstance();
+            Object newSp = spCls.getConstructor(etCls, lvlCls).newInstance(noSaveType, srvLevel);
+            plCls.getField("nextPlayer").set(plInst, newSp);
+            Object retSp = plCls.getMethod("respawn", spCls, boolean.class, rrCls).invoke(plInst, rider, true, null);
+            check(retSp == newSp
+                    && adCls.getField("lastRespawnNew").get(null) == newSp
+                    && adCls.getField("lastRespawnOld").get(null) == rider
+                    && adCls.getField("lastRespawnKeep").getBoolean(null),
+                "synthetic PlayerList.respawn invokes onPlayerRespawn(new, old, keep) and returns newPlayer");
 
             Object storage = esCls.getConstructor().newInstance();
             Object listTag = ltCls.getConstructor().newInstance();
@@ -6427,6 +6500,16 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.HEAD
                 && hook.targetName().equals("onServerPlayerDie")),
             "server hooks ServerPlayer.die head");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER, true).stream().anyMatch(hook ->
+            hook.methodName().equals("die")
+                && hook.point() == ClassFileHooker.Point.HEAD
+                && hook.targetName().equals("onPlayerDeath")),
+            "server hooks ServerPlayer.die head with onPlayerDeath");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_PLAYER_LIST, true).stream().anyMatch(hook ->
+            hook.methodName().equals("respawn")
+                && hook.point() == ClassFileHooker.Point.TAIL_FILTER_RETURN
+                && hook.targetName().equals("onPlayerRespawn")),
+            "server hooks PlayerList.respawn tailFilterReturn with onPlayerRespawn");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER, true).stream().anyMatch(hook ->
             hook.methodName().equals("stopServer")
                 && hook.point() == ClassFileHooker.Point.HEAD
@@ -6815,6 +6898,10 @@ public final class Mc264HooksTest {
                         check(inv.contains(Mc264Hooks.BULK_NET + ".onPlaceNewPlayer")
                                 && inv.contains(Mc264Hooks.ADAPTER + ".onPlayerJoin"),
                             "patched 26.4.1 PlayerList.placeNewPlayer calls Mc264BulkNet.onPlaceNewPlayer and onPlayerJoin");
+                        Set<String> respInv = methodInvokes(patched, "respawn",
+                            "(Lnet/minecraft/server/level/ServerPlayer;ZLnet/minecraft/world/entity/Entity$RemovalReason;)Lnet/minecraft/server/level/ServerPlayer;");
+                        check(respInv.contains(Mc264Hooks.ADAPTER + ".onPlayerRespawn"),
+                            "patched 26.4.1 PlayerList.respawn calls onPlayerRespawn");
                     } else if (Mc264Hooks.CLS_ORE_FEATURE.equals(internal)) {
                         check(methodInvokes(patched, "place",
                                 "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z")
@@ -6855,8 +6942,9 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 ServerPlayer.saveParentVehicle calls shouldSkipSaveParentVehicle");
                         Set<String> dieInv = methodInvokes(patched, "die",
                             "(Lnet/minecraft/world/damagesource/DamageSource;)V");
-                        check(dieInv.contains(Mc264Hooks.ADAPTER + ".onServerPlayerDie"),
-                            "patched 26.4.1 ServerPlayer.die calls onServerPlayerDie");
+                        check(dieInv.contains(Mc264Hooks.ADAPTER + ".onServerPlayerDie")
+                                && dieInv.contains(Mc264Hooks.ADAPTER + ".onPlayerDeath"),
+                            "patched 26.4.1 ServerPlayer.die calls onServerPlayerDie and onPlayerDeath");
                     } else if (Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "destroyBlock", "(Lnet/minecraft/core/BlockPos;)Z");
                         check(inv.contains(Mc264Hooks.ADAPTER + ".onBeforeDestroyBlock")

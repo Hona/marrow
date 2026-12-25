@@ -72,6 +72,15 @@ pub fn encode_per_slot_dispatch_arg(slot_offset: u32, hook_bit: u64) -> u64 {
         | (hook_bit & VALID_HOOKS_MASK)
 }
 
+/// Packs a tagged `BMOD_OP_EXT_HOOK` `a1` argument restricting execution to `slot_offset`
+/// (`0..255`) for the 1-based 32-bit `ext_hook_id` without colliding with `BMOD_DISPATCH_SLOT_SHIFT` (`48`).
+@budget(max_heap_allocs: 0)
+pub fn encode_per_slot_ext_hook_arg(slot_offset: u32, ext_hook_id: u32) -> u64 {
+    BMOD_DISPATCH_SLOT_TAG
+        | ((slot_offset.to_u64() & 0xFFu64) << BMOD_DISPATCH_SLOT_SHIFT)
+        | ext_hook_id.to_u64()
+}
+
 // ---------------------------------------------------------------------------
 // Service group IDs (0..16) matching the capability-split SDK
 // ---------------------------------------------------------------------------

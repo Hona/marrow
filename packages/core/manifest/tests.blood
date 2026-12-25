@@ -2729,3 +2729,97 @@ test "archive strict allowlists and ratio and overlap checks" {
     ])
     assert (try validate_assets_archive(z_big35.view_of())).is_err()
 }
+
+test "PlayerDeath and PlayerRespawn parse, round-trip, gate .WorldRead, and wire BMOD_OP_EXT_HOOK" {
+    assert HOOK_COUNT == 48u32
+    assert EXT_HOOK_COUNT.to_u64() == wire.EXT_HOOK_COUNT
+    assert hook_from_name("PlayerDeath") is .None
+    assert hook_from_name("PlayerRespawn") is .None
+    assert ext_hook_from_name("PlayerDeath") == .Some(EXT_HOOK_PLAYER_DEATH)
+    assert ext_hook_from_name(".PlayerRespawn") == .Some(EXT_HOOK_PLAYER_RESPAWN)
+    assert ext_hook_from_name("Nope") is .None
+    assert !has_unknown_ext_hooks(EXT_HOOK_VALID_MASK)
+    assert has_unknown_ext_hooks(1u64 << 2u64)
+    assert has_unknown_hooks(1u64 << 48u64)
+
+    let graves: ModManifest = parse_manifest(
+        "Mod { id: \"graves\", version: \"1.0.0\", caps: [.WorldRead, .WorldWrite, .Hud, .Input], hooks: [.PlayerDeath, .PlayerRespawn] }",
+    )?
+    assert graves.hooks_mask == 0u64
+    assert graves.ext_hooks_mask == (EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN)
+    assert clone_manifest(graves).ext_hooks_mask == graves.ext_hooks_mask
+    let rt_graves: ModManifest = parse_manifest(format_manifest(graves))?
+    assert rt_graves.hooks_mask == 0u64
+    assert rt_graves.ext_hooks_mask == graves.ext_hooks_mask
+    assert format_hooks_all(HOOK_PLAYER_JOIN, EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN) == "[.PlayerJoin, .PlayerDeath, .PlayerRespawn]"
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", hooks: [.Bogus] }").contains(".PlayerDeath")
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", hooks: [.Bogus] }").contains(".PlayerRespawn")
+
+    // Wired on 26.4.1, unwired on archived releases.
+    assert unwired_host_ext_hooks(EXT_HOOK_VALID_MASK, wire.MC_26_4_1) == 0u64
+    assert unwired_host_ext_hooks(EXT_HOOK_VALID_MASK, wire.MC_1_21_1) == EXT_HOOK_VALID_MASK
+    assert unwired_host_ext_hooks(EXT_HOOK_VALID_MASK, wire.MC_26_1_2) == EXT_HOOK_VALID_MASK
+
+    // Capability gate requires .WorldRead in check_hook_caps and codegen.
+    let nocap: ModManifest = parse_manifest(
+        "Mod { id: \"nocap\", version: \"1.0.0\", hooks: [.PlayerDeath] }",
+    )?
+    match check_hook_caps(nocap) {
+        .Err { error } => match error {
+            SolveError.MissingHookCap { hook_name, required_cap, .. } => {
+                assert hook_name == "PlayerDeath" && required_cap == "WorldRead"
+            },
+            _ => assert false,
+        },
+        .Ok { .. } => assert false,
+    }
+    assert check_hook_caps(graves) is .Ok
+    assert emit_fused_bmod_shim_checked("fp", "fp", [nocap], [0u32], ["nocap"]) is .Err
+
+    // Unknown ext_hooks_mask rejected by solve_pack.
+    let bad_ext: ModManifest = clone_manifest(graves)
+    bad_ext.ext_hooks_mask = 1u64 << 5u64
+    assert (try solve_topo_with_allow_caps([bad_ext], 0u64)).is_err()
+
+    // Namespace collision catches ext-hook-only mods.
+    let g2: ModManifest = parse_manifest(
+        "Mod { id: \"graves_2\", version: \"1.0.0\", caps: [.WorldRead], hooks: [.PlayerRespawn] }",
+    )?
+    assert emit_fused_bmod_shim_checked("fp", "fp", [clone_manifest(graves), clone_manifest(g2)], [0u32, 1u32], ["same", "same"]) is .Err
+
+    // Fused shim with a quiet slot 0 and ext-hook-only slot 1 emits invoker, BMF1, BMH1, and op 10,
+    // scopes services strictly to Common + Server (no Ui/Input), and omits BmodJobCtxLayer.
+    let quiet: ModManifest = parse_manifest("Mod { id: \"quiet\", version: \"1.0.0\" }")?
+    let fused: str = emit_fused_bmod_shim("fused_pack", "fused_pack", [clone_manifest(quiet), clone_manifest(graves)], [0u32, 1u32], ["quiet", "graves"])
+    assert fused.contains("pub const BMOD_OP_EXT_HOOK: u64 = 10u64")
+    assert fused.contains("pub const BMOD_SLOT_FEAT_EXT_HOOKS: u64 = 16u64")
+    assert fused.contains("pub const BMOD_EXT_HOOKS_TAG: u64 = 0x424D_4831_0000_0000u64")
+    assert fused.contains("priv layer BmodCInvoker:")
+    assert !fused.contains("BmodJobCtxLayer")
+    assert fused.contains("else if a0 == 4u64 { (BMOD_SLOT_FEAT_TAG | bmod_slot_features(a1)).to_i64() } else if a0 == 5u64 { (BMOD_EXT_HOOKS_TAG | bmod_slot_ext_hooks(a1)).to_i64() }")
+    assert fused.contains("1u64 => BMOD_SLOT_FEAT_EXT_HOOKS,")
+    assert !fused.contains("0u64 => BMOD_SLOT_FEAT_EXT_HOOKS,")
+    assert fused.contains("1u64 => 0x0000000000000003u64,")
+    assert fused.contains("10u64 => provide { BmodC } { bmod_dispatch_ext_hook(a1, a0) },")
+    assert fused.contains("marrow.decode_player_death_event(raw)")
+    assert fused.contains("marrow.decode_player_respawn_event(raw)")
+    assert fused.contains("graves.on_player_death(ev)")
+    assert fused.contains("graves.on_player_respawn(ev)")
+    assert fused.contains("marrow.BmodWorldWriteLayer(ctx)")
+    assert !fused.contains("marrow.BmodUiLayer(ctx)")
+    assert !fused.contains("marrow.BmodInputLayer(ctx)")
+
+    // Combined has_jobs + terrain_preview + ext hooks in one slot.
+    let combo: ModManifest = parse_manifest(
+        "Mod { id: \"combo\", version: \"1.0.0\", caps: [.Gen, .WorldRead], hooks: [.PlayerDeath], has_jobs: true, terrain_preview: true }",
+    )?
+    let fc: str = emit_fused_bmod_shim("fp", "fp", [combo], [0u32], ["combo"])
+    assert fc.contains("0u64 => BMOD_SLOT_FEAT_HAS_JOBS | BMOD_SLOT_FEAT_GEN_PREVIEW | BMOD_SLOT_FEAT_EXT_HOOKS,")
+    assert fc.contains("0u64 => 0x0000000000000001u64,")
+    assert !fc.contains("decode_player_respawn_event")
+
+    // Plain mod omits op 10 and BMH1 query branch.
+    let plain_fused: str = emit_fused_bmod_shim("fp", "fp", [quiet], [0u32], ["quiet"])
+    assert !plain_fused.contains("bmod_dispatch_ext_hook")
+    assert !plain_fused.contains("bmod_slot_ext_hooks")
+}

@@ -145,6 +145,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageType;
+import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.tags.DamageTypeTags;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
@@ -12117,6 +12118,117 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ad.forceRepublishServerPlayerInventory(player, liveEntityId(player.getId()));
         }
+    }
+
+    /**
+     * Head hook on {@code ServerPlayer.die(DamageSource)} running immediately after
+     * {@link #onServerPlayerDie(ServerPlayer)} and before {@code dropAllDeathLoot}. Dispatches the
+     * {@code .PlayerDeath} extended hook when any mod subscribes to extended hooks.
+     */
+    public static void onPlayerDeath(ServerPlayer player, DamageSource source) {
+        Mc264Adapter ad = active;
+        if (ad == null || player == null) {
+            return;
+        }
+        if (ad.runtime.isDedicatedServer()) {
+            ad.runtime.ensureServerInitialized();
+        }
+        if (!ad.runtime.hasActiveExtHooks()) {
+            return;
+        }
+        ServerLevel level = player.level();
+        int dim = level != null ? dimensionId(level) : 0;
+        long damageTypeHash = 0L;
+        Entity attacker = null;
+        Entity direct = null;
+        int flags = 0;
+        if (source != null) {
+            attacker = source.getEntity();
+            direct = source.getDirectEntity();
+            Optional<ResourceKey<DamageType>> dtKey = source.typeHolder().unwrapKey();
+            if (dtKey.isPresent()) {
+                damageTypeHash = Xxh64.hash(dtKey.get().identifier().toString());
+            }
+            if (source.isDirect()) {
+                flags |= HostCoreRuntime.PLAYER_DEATH_FLAG_DIRECT;
+            }
+            if (source.is(DamageTypeTags.IS_PROJECTILE)) {
+                flags |= HostCoreRuntime.PLAYER_DEATH_FLAG_PROJECTILE;
+            }
+        }
+        if ((level != null && Boolean.TRUE.equals(level.getGameRules().get(GameRules.KEEP_INVENTORY)))
+            || player.isSpectator()) {
+            flags |= HostCoreRuntime.PLAYER_DEATH_FLAG_KEEP_INVENTORY;
+        }
+        if (ad.runtime.isEntityMirrorActive()) {
+            ad.streamJoinedPlayer(player);
+        }
+        ad.runtime.dispatchPlayerDeath(
+            liveEntityId(player.getId()),
+            dim,
+            player.getX(),
+            player.getY(),
+            player.getZ(),
+            damageTypeHash,
+            attacker != null ? liveEntityId(attacker.getId()) : 0L,
+            direct != null ? liveEntityId(direct.getId()) : 0L,
+            flags
+        );
+    }
+
+    /**
+     * Tail hook on {@code PlayerList.respawn(ServerPlayer, boolean, Entity.RemovalReason)}.
+     * Dispatches the {@code .PlayerRespawn} extended hook after the replacement player has been
+     * restored and added to the target level, and always returns {@code newPlayer}.
+     */
+    public static ServerPlayer onPlayerRespawn(
+        ServerPlayer newPlayer,
+        ServerPlayer oldPlayer,
+        boolean keepEverything
+    ) {
+        Mc264Adapter ad = active;
+        if (ad == null || newPlayer == null) {
+            return newPlayer;
+        }
+        if (ad.runtime.isDedicatedServer()) {
+            ad.runtime.ensureServerInitialized();
+        }
+        long newEid = liveEntityId(newPlayer.getId());
+        long oldEid = oldPlayer != null ? liveEntityId(oldPlayer.getId()) : newEid;
+        if (oldEid != newEid) {
+            ad.runtime.playerInvSync().registerPlayer(newEid);
+        }
+        if (!ad.runtime.hasActiveExtHooks()) {
+            return newPlayer;
+        }
+        ServerLevel newLevel = newPlayer.level();
+        ServerLevel oldLevel = oldPlayer != null ? oldPlayer.level() : null;
+        int dim = newLevel != null ? dimensionId(newLevel) : 0;
+        int fromDim = oldLevel != null ? dimensionId(oldLevel) : dim;
+        boolean keepInv = keepEverything
+            || (newLevel != null && Boolean.TRUE.equals(newLevel.getGameRules().get(GameRules.KEEP_INVENTORY)))
+            || (oldPlayer != null && oldPlayer.isSpectator());
+        int flags = 0;
+        if (keepEverything) {
+            flags |= HostCoreRuntime.PLAYER_RESPAWN_FLAG_ALIVE;
+        }
+        if (keepInv) {
+            flags |= HostCoreRuntime.PLAYER_RESPAWN_FLAG_KEEP_INVENTORY;
+        }
+        if (ad.runtime.isEntityMirrorActive()) {
+            ad.streamJoinedPlayer(newPlayer);
+        }
+        ad.runtime.dispatchPlayerRespawn(
+            newEid,
+            oldEid,
+            dim,
+            fromDim,
+            newPlayer.getX(),
+            newPlayer.getY(),
+            newPlayer.getZ(),
+            flags
+        );
+        return newPlayer;
     }
 
     private static boolean returnCarriedInventoryMenuItem(ServerPlayer player, boolean sendPacket) {
