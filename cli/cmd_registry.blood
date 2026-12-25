@@ -1453,16 +1453,12 @@ priv fn verify_layer_bytes(layer: RegLayer, data: [u8]) -> Result<(), str> {
         return .Err("blake3 mismatch for ${layer.kind} layer (expected ${layer.blake3})")
     }
     if layer.kind == "code" {
-        let _m: manifest.ModManifest = try {
-            manifest.validate_marrow_archive(data)?
-        } catch {
-            _ => return .Err("code layer failed source-only archive validation"),
+        if manifest.validate_marrow_archive_detailed(data) is .Err { error } {
+            return .Err("code layer failed source-only archive validation: ${manifest.format_archive_error(error)}")
         }
     } else if layer.kind == "assets" {
-        let _n: u64 = try {
-            manifest.validate_assets_archive(data)?
-        } catch {
-            _ => return .Err("assets layer failed strict archive validation"),
+        if manifest.validate_assets_archive_detailed(data) is .Err { error } {
+            return .Err("assets layer failed strict archive validation: ${manifest.format_archive_error(error)}")
         }
     } else if is_clot_layer_kind(layer.kind) {
         if pack.verify_header(data) is .Err { .. } {
@@ -2222,6 +2218,276 @@ priv fn package_blood_policy_error(src: str) -> Option<str> {
     .None
 }
 
+priv const PACK_ASSET_MAX_DEPTH: u32 = 64u32
+priv const PACK_ASSET_WARN_CAP: u64 = 16u64
+
+priv struct PackAssetScan {
+    priv file_issues: Vec<manifest.ArchiveError>
+    priv limit_issues: Vec<manifest.ArchiveError>
+    priv file_count: u64
+    priv total_bytes: u64
+    priv overflowed: bool
+    priv saw_over: bool
+    priv over_path: str
+    priv over_size: u64
+    priv seen: Set<str>
+}
+
+priv fn walk_pack_asset_dir(
+    mod_dir: str,
+    root_name: str,
+    sub_prefix: str,
+    depth: u32,
+    excluded_rels: Vec<str>,
+    ci: bool,
+    max_bytes: u64,
+    mut scan: PackAssetScan,
+) needs { std.sys.Fs } {
+    let rel_dir: str = if sub_prefix.len() == 0u64 {
+        root_name.clone()
+    } else {
+        "${root_name}/${sub_prefix}"
+    }
+    let cur: str = pjoin(mod_dir, rel_dir)
+    let names: Vec<str> = fs_list_sorted_names(cur)
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nm: str = names[i].clone()
+        i += 1u64
+        if nm.len() == 0u64 || nm.byte(0u64) == '.' {
+            continue
+        }
+        let sub_rel: str = if sub_prefix.len() == 0u64 {
+            nm.clone()
+        } else {
+            "${sub_prefix}/${nm}"
+        }
+        if fuse_rel_is_excluded(excluded_rels, sub_rel, ci) {
+            continue
+        }
+        let rel: str = "${root_name}/${sub_rel}"
+        let full: str = pjoin(mod_dir, rel)
+        match parity_lstat_res(full) {
+            .Err(_) => {
+                scan.file_issues.push(manifest.ArchiveError {
+                    path: move rel
+                    reason: "cannot inspect file metadata"
+                })
+            },
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    scan.file_issues.push(manifest.ArchiveError {
+                        path: move rel
+                        reason: "symlinks and reparse points are not allowed"
+                    })
+                } else if st.kind == std.sys.FileKind.Dir {
+                    if depth >= PACK_ASSET_MAX_DEPTH {
+                        scan.file_issues.push(manifest.ArchiveError {
+                            path: move rel
+                            reason: "directory nesting exceeds maximum depth of ${PACK_ASSET_MAX_DEPTH}"
+                        })
+                    } else {
+                        walk_pack_asset_dir(mod_dir, root_name, sub_rel, depth + 1u32, excluded_rels, ci, max_bytes, mut scan)
+                    }
+                } else if st.kind == std.sys.FileKind.File {
+                    scan.file_count += 1u64
+                    if manifest.asset_entry_path_error(rel) is .Some(reason) {
+                        scan.file_issues.push(manifest.ArchiveError {
+                            path: rel.clone()
+                            reason: move reason
+                        })
+                    }
+                    let key: str = prim.ascii_to_lower(rel)
+                    if scan.seen.contains(key) {
+                        scan.file_issues.push(manifest.ArchiveError {
+                            path: rel.clone()
+                            reason: "duplicate entry path (case-insensitive collision)"
+                        })
+                    } else {
+                        let _ = scan.seen.insert(move key)
+                    }
+                    if st.len > std.u64.MAX - scan.total_bytes {
+                        scan.overflowed = true
+                        scan.total_bytes = std.u64.MAX
+                    } else {
+                        scan.total_bytes += st.len
+                    }
+                    if !scan.saw_over && (scan.overflowed || scan.total_bytes > max_bytes) {
+                        scan.saw_over = true
+                        scan.over_path = rel.clone()
+                        scan.over_size = st.len
+                    }
+                } else {
+                    scan.file_issues.push(manifest.ArchiveError {
+                        path: move rel
+                        reason: "non-regular special file is not allowed"
+                    })
+                }
+            },
+        }
+    }
+}
+
+priv fn scan_mod_pack_assets_with_limits(
+    mod_dir: str,
+    excluded_keys: Vec<str>,
+    max_bytes: u64,
+    max_entries: u64,
+) -> PackAssetScan needs { std.sys.Fs } {
+    let scan: PackAssetScan = PackAssetScan {
+        file_issues: Vec.new<manifest.ArchiveError>()
+        limit_issues: Vec.new<manifest.ArchiveError>()
+        file_count: 0u64
+        total_bytes: 0u64
+        overflowed: false
+        saw_over: false
+        over_path: ""
+        over_size: 0u64
+        seen: Set.new<str>()
+    }
+    let ci: bool = cli_is_case_insensitive_fs()
+    let roots: [str; 3] = ["assets", "data", "resourcepacks"]
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let root_name: str = roots[ri]
+        let root_dir: str = pjoin(mod_dir, root_name)
+        match parity_lstat_res(root_dir) {
+            .Err(ek) => {
+                if ek != std.sys.IoKind.NotFound {
+                    scan.file_issues.push(manifest.ArchiveError {
+                        path: root_name.clone()
+                        reason: "cannot inspect directory metadata"
+                    })
+                }
+            },
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    scan.file_issues.push(manifest.ArchiveError {
+                        path: root_name.clone()
+                        reason: "symlinks and reparse points are not allowed"
+                    })
+                } else if st.kind == std.sys.FileKind.Dir {
+                    let excluded_rels: Vec<str> = if excluded_keys.is_empty() {
+                        Vec.new<str>()
+                    } else {
+                        fuse_collect_excluded_rels(root_dir, excluded_keys, ci)
+                    }
+                    walk_pack_asset_dir(mod_dir, root_name, "", 1u32, excluded_rels, ci, max_bytes, mut scan)
+                }
+            },
+        }
+        ri += 1u64
+    }
+    if scan.file_count > max_entries {
+        scan.limit_issues.push(manifest.ArchiveError {
+            path: ""
+            reason: "assets layer has ${scan.file_count} files, exceeding the ${max_entries}-entry limit"
+        })
+    }
+    if scan.saw_over {
+        scan.limit_issues.push(manifest.ArchiveError {
+            path: scan.over_path.clone()
+            reason: manifest.format_unpacked_size_limit_reason(scan.total_bytes, max_bytes, scan.over_size, scan.overflowed)
+        })
+    }
+    scan
+}
+
+priv fn scan_mod_pack_assets(mod_dir: str, excluded_keys: Vec<str>) -> PackAssetScan needs { std.sys.Fs } {
+    scan_mod_pack_assets_with_limits(
+        mod_dir,
+        excluded_keys,
+        manifest.MAX_ASSETS_ARCHIVE_BYTES,
+        manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64(),
+    )
+}
+
+priv fn format_pack_asset_scan_error(scan: PackAssetScan) -> str {
+    let total: u64 = scan.file_issues.len() + scan.limit_issues.len()
+    let head: str = if !scan.file_issues.is_empty() {
+        let first: manifest.ArchiveError = manifest.ArchiveError {
+            path: scan.file_issues[0u64].path.clone()
+            reason: scan.file_issues[0u64].reason.clone()
+        }
+        if first.path.len() > 0u64 {
+            "refusing asset ${manifest.format_archive_error(first)}"
+        } else {
+            "refusing assets layer: ${first.reason}"
+        }
+    } else {
+        let first: manifest.ArchiveError = manifest.ArchiveError {
+            path: scan.limit_issues[0u64].path.clone()
+            reason: scan.limit_issues[0u64].reason.clone()
+        }
+        if first.path.len() > 0u64 {
+            "refusing asset ${manifest.format_archive_error(first)}"
+        } else {
+            "refusing assets layer: ${first.reason}"
+        }
+    }
+    if total > 1u64 {
+        "${head} (and ${total - 1u64} more asset issue(s))"
+    } else {
+        head
+    }
+}
+
+priv fn collect_mod_pack_asset_warnings_with_limits(
+    mod_id: str,
+    mod_dir: str,
+    excluded_keys: Vec<str>,
+    max_bytes: u64,
+    max_entries: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let scan: PackAssetScan = scan_mod_pack_assets_with_limits(mod_dir, excluded_keys, max_bytes, max_entries)
+    let show_n: u64 = if scan.file_issues.len() < PACK_ASSET_WARN_CAP {
+        scan.file_issues.len()
+    } else {
+        PACK_ASSET_WARN_CAP
+    }
+    let i: u64 = 0u64
+    while i < show_n {
+        let msg: str = manifest.format_archive_error(scan.file_issues[i])
+        out.push("mod '${mod_id}': marrow pack will refuse ${msg}")
+        i += 1u64
+    }
+    if scan.file_issues.len() > show_n {
+        out.push("mod '${mod_id}': marrow pack will refuse ${scan.file_issues.len() - show_n} more asset file(s)")
+    }
+    let li: u64 = 0u64
+    while li < scan.limit_issues.len() {
+        if scan.limit_issues[li].path.len() == 0u64 {
+            out.push("mod '${mod_id}': marrow pack will refuse assets layer: ${scan.limit_issues[li].reason}")
+        } else {
+            let msg: str = manifest.format_archive_error(scan.limit_issues[li])
+            out.push("mod '${mod_id}': marrow pack will refuse ${msg}")
+        }
+        li += 1u64
+    }
+}
+
+priv fn collect_mod_pack_asset_warnings(
+    mod_id: str,
+    mod_dir: str,
+    excluded_keys: Vec<str>,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    collect_mod_pack_asset_warnings_with_limits(
+        mod_id,
+        mod_dir,
+        excluded_keys,
+        manifest.MAX_ASSETS_ARCHIVE_BYTES,
+        manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64(),
+        mut out,
+    )
+}
+
+priv fn check_collect_pack_asset_warnings(mod_dir: str, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    let mod_id: str = resolve_mod_id_from_dir(mod_dir)
+    collect_mod_pack_asset_warnings(mod_id, mod_dir, Vec.new<str>(), mut warnings)
+}
+
 priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
     let w: zip.ZipWriter = zip.ZipWriter.new()
     let i: u64 = 0u64
@@ -2231,6 +2497,17 @@ priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs
             return .Err("refusing forbidden binary file '${rel}' (source-only policy)")
         }
         let full: str = pjoin(mod_dir, rel)
+        match parity_lstat_res(full) {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return .Err("refusing '${rel}': symlinks and reparse points are not allowed")
+                }
+                if st.kind != std.sys.FileKind.File {
+                    return .Err("refusing '${rel}': non-regular special file is not allowed")
+                }
+            },
+            .Err(_) => return .Err("could not inspect '${full}'"),
+        }
         let .Some(data) = fs_read_bytes(full) else {
             return .Err("could not read '${full}'")
         }
@@ -2246,6 +2523,9 @@ priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs
 
 /// Packs a mod directory into deterministic `code` (`.marrow`) and optional
 /// content-hashed `assets` (`.zip`) layers.
+///
+/// Builds and validates both layers in memory before creating `out_dir` or writing
+/// any output file, so a failed pack never leaves a partial `.marrow` behind.
 pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, str> needs { std.sys.Fs } {
     let man_path: str = pjoin(mod_dir, "marrow.blood")
     let .Some(man_src) = fs_read_text(man_path) else {
@@ -2259,6 +2539,11 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
     if !is_safe_registry_id(man.id) {
         return .Err("mod id '${man.id}' must match [a-z][a-z0-9-]{1,62}")
     }
+    let asset_scan: PackAssetScan = scan_mod_pack_assets(mod_dir, Vec.new<str>())
+    if !asset_scan.file_issues.is_empty() || !asset_scan.limit_issues.is_empty() {
+        return .Err(format_pack_asset_scan_error(asset_scan))
+    }
+
     let all: Vec<str> = Vec.new<str>()
     collect_files_rec(mod_dir, "", mut all)
     all.sort()
@@ -2276,10 +2561,10 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
             return .Err("refusing forbidden binary file '${rel}' (source-only policy)")
         }
         if is_pack_asset_file(rel) {
+            if manifest.asset_entry_path_error(rel) is .Some(reason) {
+                return .Err("refusing asset '${rel}': ${reason}")
+            }
             if rel.starts_with("resourcepacks/") {
-                if !manifest.is_allowed_builtin_resourcepack_path(rel) {
-                    return .Err("refusing disallowed built-in resource pack file '${rel}' (expected resourcepacks/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...})")
-                }
                 let inner: str = rel[14u64..rel.len()].clone()
                 if is_builtin_pack_root_mcmeta(inner) {
                     let meta_full: str = pjoin(mod_dir, rel)
@@ -2311,22 +2596,69 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
     }
-    let _checked: manifest.ModManifest = try {
-        manifest.validate_marrow_archive(code_bytes.view_of())?
-    } catch {
-        _ => return .Err("packed code layer failed validate_marrow_archive"),
+    if manifest.validate_marrow_archive_detailed(code_bytes.view_of()) is .Err { error } {
+        return .Err("packed code layer failed validation: ${manifest.format_archive_error(error)}")
+    }
+
+    let asset_bytes_opt: Option<Vec<u8>> = if !asset_files.is_empty() {
+        let asset_bytes: Vec<u8> = match write_zip_layer(mod_dir, asset_files.view_of()) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(error),
+        }
+        if manifest.validate_assets_archive_detailed(asset_bytes.view_of()) is .Err { error } {
+            return .Err("packed assets layer failed validation: ${manifest.format_archive_error(error)}")
+        }
+        .Some(move asset_bytes)
+    } else {
+        .None
     }
 
     if !fs_mkdir_all(out_dir) {
         return .Err("could not create output directory '${out_dir}'")
     }
-    let out: Vec<PackedLayer> = Vec.new<PackedLayer>()
+
+    let asset_layer_opt: Option<PackedLayer> = .None
+    let wrote_new_asset_path: str = ""
+    if asset_bytes_opt is .Some(asset_bytes) {
+        let asset_b3: str = fmt_hex_bytes(std.hash.blake3(asset_bytes.view_of()))
+        let short_b3: str = asset_b3[0u64..8u64].clone()
+        let asset_name: str = "${man.id}-assets-${short_b3}.zip"
+        let asset_path: str = pjoin_os(out_dir, asset_name)
+        let asset_existed: bool = fs_exists(asset_path)
+        if !fs_write_bytes(asset_path, asset_bytes.view_of()) {
+            if !asset_existed {
+                fs_remove_quiet(asset_path)
+            }
+            return .Err("could not write '${asset_path}'")
+        }
+        if !asset_existed {
+            wrote_new_asset_path = asset_path.clone()
+        }
+        asset_layer_opt = .Some(PackedLayer {
+            kind: "assets"
+            file: move asset_name
+            path: move asset_path
+            blake3: move asset_b3
+            size: asset_bytes.len()
+            entries: asset_files.len()
+        })
+    }
+
     let code_b3: str = fmt_hex_bytes(std.hash.blake3(code_bytes.view_of()))
     let code_name: str = "${man.id}-${man.version}.marrow"
     let code_path: str = pjoin_os(out_dir, code_name)
+    let code_existed: bool = fs_exists(code_path)
     if !fs_write_bytes(code_path, code_bytes.view_of()) {
+        if !code_existed {
+            fs_remove_quiet(code_path)
+        }
+        if wrote_new_asset_path.len() > 0u64 {
+            fs_remove_quiet(wrote_new_asset_path)
+        }
         return .Err("could not write '${code_path}'")
     }
+
+    let out: Vec<PackedLayer> = Vec.new<PackedLayer>()
     out.push(PackedLayer {
         kind: "code"
         file: move code_name
@@ -2335,32 +2667,8 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
         size: code_bytes.len()
         entries: code_files.len()
     })
-
-    if !asset_files.is_empty() {
-        let asset_bytes: Vec<u8> = match write_zip_layer(mod_dir, asset_files.view_of()) {
-            .Ok { value } => move value,
-            .Err { error } => return .Err(error),
-        }
-        let _checked_assets: u64 = try {
-            manifest.validate_assets_archive(asset_bytes.view_of())?
-        } catch {
-            _ => return .Err("packed assets layer failed validate_assets_archive"),
-        }
-        let asset_b3: str = fmt_hex_bytes(std.hash.blake3(asset_bytes.view_of()))
-        let short_b3: str = asset_b3[0u64..8u64].clone()
-        let asset_name: str = "${man.id}-assets-${short_b3}.zip"
-        let asset_path: str = pjoin_os(out_dir, asset_name)
-        if !fs_write_bytes(asset_path, asset_bytes.view_of()) {
-            return .Err("could not write '${asset_path}'")
-        }
-        out.push(PackedLayer {
-            kind: "assets"
-            file: move asset_name
-            path: move asset_path
-            blake3: move asset_b3
-            size: asset_bytes.len()
-            entries: asset_files.len()
-        })
+    if asset_layer_opt is .Some(asset_layer) {
+        out.push(move asset_layer)
     }
     .Ok(move out)
 }

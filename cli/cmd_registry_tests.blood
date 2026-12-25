@@ -293,6 +293,228 @@ test "pack ships the notice and copying files of a mod" {
     }
 }
 
+test "pack reports exact asset errors, leaves no partial marrow, and check and fuse warn" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-pack-i729") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+
+        let src: str = pjoin_os(root, "src")
+        let man_txt: str = "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    mc: [\"26.4.1\"]\n    caps: [.Assets]\n    hooks: []\n    deps: []\n}\n"
+        assert fs_write_text(pjoin_os(src, "marrow.blood"), man_txt)
+        assert fs_write_text(pjoin_os(src, "package.blood"), "Package {\n    name: \"demo\"\n    caps: []\n}\n")
+        assert fs_write_text(pjoin_os(src, "lib.blood"), "namespace demo\n")
+
+        // 1. Plain data files under assets/<ns>/data/ and .mcfunction under data/<ns>/function/ pack cleanly.
+        assert fs_write_bytes(pjoin_os(src, "assets/demo/data/table.bin"), [0x00u8, 0x4Du8, 0x5Au8, 0xFFu8, 0x10u8])
+        assert fs_write_text(pjoin_os(src, "assets/demo/data/lut.dat"), "01234567")
+        assert fs_write_text(pjoin_os(src, "assets/demo/data/rows.csv"), "k,v\na,1\n")
+        assert fs_write_text(pjoin_os(src, "assets/demo/data/table.tsv"), "k\tv\na\t1\n")
+        assert fs_write_text(pjoin_os(src, "assets/demo/data/note.txt"), "hello\n")
+        assert fs_write_text(pjoin_os(src, "data/demo/function/init.mcfunction"), "say init\n")
+        assert fs_write_text(pjoin_os(src, "data/demo/function/sub/tick.mcfunction"), "say tick\n")
+
+        let ok_out: str = pjoin_os(root, "ok-out")
+        let packed: Vec<PackedLayer> = match pack_mod_layers(src, ok_out) {
+            .Ok { value } => move value,
+            .Err { error } => { assert error == ""; Vec.new<PackedLayer>() },
+        }
+        assert packed.len() == 2u64
+        assert packed[0u64].kind == "code" && packed[0u64].file == "demo-0.1.0.marrow"
+        assert packed[1u64].kind == "assets" && packed[1u64].entries == 7u64
+        let ok_az: Vec<u8> = fs_read_bytes(packed[1u64].path) ?? Vec.new<u8>()
+        assert verify_source_assets_bytes(ok_az.view_of(), packed[1u64].blake3) == .Ok(7u64)
+
+        // Clean mod produces zero warnings in check and fuse.
+        assert cmd_check(["check", src.clone(), "--json"]) == 0u8
+        let clean_cj: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert is_valid_json_text(clean_cj.trim()) && clean_cj.contains("\"ok\":true") && !clean_cj.contains("marrow pack will refuse")
+        let clean_fuse: FuseRunResult = fuse_mods_from_dir_with_opts(src, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert clean_fuse.summary.err.len() == 0u64
+        assert clean_fuse.warnings.len() == 0u64
+
+        // 2. Disallowed files in assets/ and data/ report exact path + reason and leave no .marrow behind.
+        let bad_rels: [str; 9] = [
+            "assets/demo/data/evil.dll",
+            "assets/demo/data/evil.exe",
+            "assets/demo/data/run.sh",
+            "assets/demo/data/run.ps1",
+            "assets/demo/data/run.bat",
+            "assets/demo/data/mod.wasm",
+            "assets/demo/data/nested.zip",
+            "assets/demo/stray.bin",
+            "data/demo/functions/old.mcfunction",
+        ]
+        let bad_out: str = pjoin_os(root, "bad-out")
+        let bi: u64 = 0u64
+        while bi < bad_rels.len() {
+            let rel: str = bad_rels[bi].clone()
+            let fp: str = pjoin_os(src, rel)
+            assert fs_write_text(fp, "payload")
+            assert cmd_pack(["pack", src.clone(), "-o", bad_out.clone()]) == 1u8
+            let _ = install_capture_take(out_cap)
+            let pe: str = install_capture_take(err_cap)
+            assert pe.contains(rel)
+            assert !pe.contains("failed validate_assets_archive")
+            assert !fs_exists(pjoin_os(bad_out, "demo-0.1.0.marrow"))
+            assert !fs_exists(bad_out)
+            fs_remove_quiet(fp)
+            bi += 1u64
+        }
+
+        // JSON error output and pre-existing empty out_dir stays empty.
+        let empty_out: str = pjoin_os(root, "empty-out")
+        assert fs_mkdir_all(empty_out)
+        let sh_fp: str = pjoin_os(src, "assets/demo/data/run.sh")
+        assert fs_write_text(sh_fp, "echo no\n")
+        assert cmd_pack(["pack", src.clone(), "-o", empty_out.clone(), "--json"]) == 1u8
+        let pj: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert is_valid_json_text(pj.trim()) && pj.contains("\"ok\":false")
+        assert pj.contains("assets/demo/data/run.sh") && pj.contains(".sh")
+        assert fs_list_sorted_names(empty_out).is_empty()
+
+        // 3. marrow check and marrow fuse warn (non-fatal) on unpackable asset files.
+        let stray_fp: str = pjoin_os(src, "assets/demo/stray.bin")
+        let oldfn_fp: str = pjoin_os(src, "data/demo/functions/old.mcfunction")
+        assert fs_write_text(stray_fp, "bin")
+        assert fs_write_text(oldfn_fp, "say old\n")
+
+        assert cmd_check(["check", src.clone()]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let ce: str = install_capture_take(err_cap)
+        assert ce.contains("warning: mod 'demo': marrow pack will refuse 'assets/demo/data/run.sh'")
+        assert ce.contains("assets/demo/stray.bin") && ce.contains("assets/<ns>/data/")
+        assert ce.contains("data/demo/functions/old.mcfunction") && ce.contains("data/<ns>/function/")
+
+        assert cmd_check(["check", src.clone(), "--json"]) == 0u8
+        let cj: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert is_valid_json_text(cj.trim()) && cj.contains("\"ok\":true")
+        assert cj.contains("assets/demo/data/run.sh") && cj.contains("assets/demo/stray.bin") && cj.contains("data/demo/functions/old.mcfunction")
+
+        let warn_fuse: FuseRunResult = fuse_mods_from_dir_with_opts(src, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert warn_fuse.summary.err.len() == 0u64
+        assert warn_fuse.warnings.len() == 3u64
+        let joined_fw: str = std.text.join(warn_fuse.warnings, "\n")
+        assert joined_fw.contains("assets/demo/data/run.sh")
+        assert joined_fw.contains("assets/demo/stray.bin")
+        assert joined_fw.contains("data/demo/functions/old.mcfunction")
+
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x00u8, 0x01u8]
+        match assemble_compiled_clot_with_opts(src, "26.4.1", "", false, false, fake_bmod, fuse_extra_opts_empty()) {
+            .Ok { value } => {
+                assert value.warnings.len() == 3u64
+                let joined_cw: str = std.text.join(value.warnings, "\n")
+                assert joined_cw.contains("marrow pack will refuse 'assets/demo/data/run.sh'")
+                assert joined_cw.contains("assets/demo/stray.bin")
+                assert joined_cw.contains("data/demo/functions/old.mcfunction")
+            },
+            .Err { error } => { assert error == "" },
+        }
+
+        fs_remove_quiet(sh_fp)
+        fs_remove_quiet(stray_fp)
+        fs_remove_quiet(oldfn_fp)
+
+        // 4. Failure inside validate_assets_archive_detailed (DEFLATE ratio) also writes no .marrow
+        //    and preserves any previously written .marrow file.
+        let zeros_fp: str = pjoin_os(src, "assets/demo/data/zeros.bin")
+        let zeros: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+        assert fs_write_bytes(zeros_fp, zeros.view_of())
+        let ratio_out: str = pjoin_os(root, "ratio-out")
+        match pack_mod_layers(src, ratio_out) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("assets/demo/data/zeros.bin")
+                assert error.contains("compression ratio")
+                assert error.contains("50:1")
+            },
+        }
+        assert !fs_exists(pjoin_os(ratio_out, "demo-0.1.0.marrow"))
+        assert !fs_exists(ratio_out)
+
+        let prev_out: str = pjoin_os(root, "prev-out")
+        let prev_marrow: str = pjoin_os(prev_out, "demo-0.1.0.marrow")
+        assert fs_write_text(prev_marrow, "PREV")
+        assert pack_mod_layers(src, prev_out) is .Err
+        assert (fs_read_text(prev_marrow) ?? "") == "PREV"
+        fs_remove_quiet(zeros_fp)
+
+        // 5. Real > 64 MiB unpacked asset fails pack with exact file + total size and no .marrow,
+        //    and triggers check and fuse warnings.
+        let big_src: str = pjoin_os(root, "big-src")
+        assert fs_write_text(pjoin_os(big_src, "marrow.blood"), man_txt)
+        assert fs_write_text(pjoin_os(big_src, "package.blood"), "Package {\n    name: \"demo\"\n    caps: []\n}\n")
+        assert fs_write_text(pjoin_os(big_src, "lib.blood"), "namespace demo\n")
+        let big_dir: str = pjoin_os(big_src, "assets/demo/data")
+        assert fs_mkdir_all(big_dir)
+        let big_len: u64 = manifest.MAX_ASSETS_ARCHIVE_BYTES + 1u64
+        let big_buf: Vec<u8> = Vec.filled<u8>(big_len, 0u8)
+        std.sys.Fs.write(pjoin_os(big_dir, "big.bin"), big_buf)?
+        let big_out: str = pjoin_os(root, "big-out")
+        match pack_mod_layers(big_src, big_out) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("assets/demo/data/big.bin")
+                assert error.contains("67108865 bytes")
+                assert error.contains("64 MiB")
+                assert error.contains("67108864 bytes")
+            },
+        }
+        assert !fs_exists(pjoin_os(big_out, "demo-0.1.0.marrow"))
+        assert !fs_exists(big_out)
+
+        assert cmd_check(["check", big_src.clone(), "--json"]) == 0u8
+        let big_cj: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert big_cj.contains("\"ok\":true")
+        assert big_cj.contains("assets/demo/data/big.bin")
+        assert big_cj.contains("67108865 bytes") && big_cj.contains("64 MiB")
+
+        let big_man: manifest.ModManifest = manifest.parse_manifest(man_txt)?
+        let big_fw: Vec<str> = fuse_detect_unpackable_asset_warnings([move big_man], [big_src.clone()], [0u32], Vec.new<str>())
+        assert big_fw.len() == 1u64
+        assert big_fw[0u64].contains("assets/demo/data/big.bin")
+        assert big_fw[0u64].contains("67108865 bytes") && big_fw[0u64].contains("64 MiB")
+
+        // 6. Entry-count limit and per-file warning cap.
+        let lim_w: Vec<str> = Vec.new<str>()
+        collect_mod_pack_asset_warnings_with_limits("demo", src, Vec.new<str>(), 10u64, 2u64, mut lim_w)
+        let joined_lw: str = std.text.join(lim_w, "\n")
+        assert joined_lw.contains("7 files, exceeding the 2-entry limit")
+        assert joined_lw.contains("exceeding the 10 bytes limit")
+
+        let many_src: str = pjoin_os(root, "many-src")
+        let mi: u64 = 0u64
+        while mi < 20u64 {
+            assert fs_write_text(pjoin_os(many_src, "assets/demo/bad_${mi}.tmp"), "x")
+            mi += 1u64
+        }
+        let many_w: Vec<str> = Vec.new<str>()
+        collect_mod_pack_asset_warnings("demo", many_src, Vec.new<str>(), mut many_w)
+        assert many_w.len() == PACK_ASSET_WARN_CAP + 1u64
+        assert many_w[PACK_ASSET_WARN_CAP].contains("4 more asset file(s)")
+    }
+}
+
 test "registry_clot_url_schema_and_selection" {
     assert is_clot_layer_kind("clot-windows-x86_64")
     assert is_clot_layer_kind("clot-linux-x86_64")

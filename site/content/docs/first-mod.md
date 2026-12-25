@@ -184,7 +184,7 @@ marrow inspect pack.clot --json
 
 ## 5. Ship data files with your mod {#data-files}
 
-Put non-code files under `assets/<mod_id>/` in the mod folder. `marrow fuse --compile` packs them into the `.clot` `ASSET_VFS`, and the mod reads them by path hash with `marrow.Assets.read_asset` without a filesystem capability. In `marrow.blood`, add `.Assets` to `caps` and `.Init` to `hooks`. Without `.Init`, `on_init` is never called. Keep `Dep { name: "marrow", caps: [] }` in `package.blood`.
+Put non-code files under `assets/<mod_id>/` in the mod folder. `marrow fuse --compile` packs them into the `.clot` `ASSET_VFS`, and the mod reads them by path hash with `marrow.Assets.read_asset` without a filesystem capability. For release archives, `marrow pack` allows plain data files (`.bin`, `.dat`, `.csv`, `.tsv`, plus `.txt` and `.json`) under `assets/<ns>/data/` (up to 64 MiB total unpacked assets per mod); `marrow check` and `marrow fuse` warn on files or sizes that `marrow pack` will refuse. In `marrow.blood`, add `.Assets` to `caps` and `.Init` to `hooks`. Without `.Init`, `on_init` is never called. Keep `Dep { name: "marrow", caps: [] }` in `package.blood`.
 
 ```text title=sample/
 sample/

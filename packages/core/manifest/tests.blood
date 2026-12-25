@@ -2912,6 +2912,359 @@ test "archive strict allowlists and ratio and overlap checks" {
     assert (try validate_assets_archive(z_big35.view_of())).is_err()
 }
 
+priv fn patch_u32_le_at(mut buf: Vec<u8>, off: u64, v: u32) {
+    write_bytes_at(mut buf, off, [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ])
+}
+
+test "archive asset data and mcfunction allowlist and detailed errors" {
+    // Zero-allocation allowlist probes for new scoped rules.
+    assert zero_alloc_allowlist_probe(
+        "src/lib.blood",
+        "assets/demo/data/table.bin",
+        "assets/demo/data/table.bin",
+        "assets/demo/table.bin",
+    ) == 15u64
+    assert zero_alloc_allowlist_probe(
+        "src/lib.blood",
+        "data/demo/function/tick.mcfunction",
+        "data/demo/function/tick.mcfunction",
+        "data/demo/functions/tick.mcfunction",
+    ) == 15u64
+
+    // Allowed plain data files strictly under assets/<ns>/data/ (lowercase [a-z0-9_.-]+ ns).
+    let ok_data: [str; 8] = [
+        "assets/demo/data/table.bin",
+        "assets/demo/data/sub/weights.bin",
+        "assets/my-mod_1.0/data/lut.dat",
+        "assets/demo/data/rows.csv",
+        "assets/demo/data/table.tsv",
+        "assets/demo/data/notes.txt",
+        "assets/demo/data/meta.json",
+        "assets/demo/data/TABLE.BIN",
+    ]
+    let i: u64 = 0u64
+    while i < ok_data.len() {
+        assert is_allowed_asset_entry_path(ok_data[i])
+        assert asset_entry_path_error(ok_data[i]) is .None
+        i += 1u64
+    }
+
+    // Rejected plain data files outside assets/<ns>/data/ or with bad namespace/casing.
+    let bad_data_loc: [str; 19] = [
+        "table.bin",
+        "assets/table.bin",
+        "assets/data/table.bin",
+        "assets//data/table.bin",
+        "assets/demo/table.bin",
+        "assets/demo/data2/table.bin",
+        "assets/demo/other/data/table.bin",
+        "data/demo/data/table.bin",
+        "data/demo/table.dat",
+        "assets/demo/rows.csv",
+        "assets/demo/table.tsv",
+        "Assets/demo/data/table.bin",
+        "assets/BadNs/data/table.bin",
+        "assets/demo/Data/table.bin",
+        "assets/a..b/data/table.bin",
+        "resourcepacks/compat/assets/demo/data/table.bin",
+        "marrow_packs/demo/compat/assets/demo/data/table.bin",
+        "assets/demo/data/.bin",
+        "assets/demo/data/.hidden.bin",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_data_loc.len() {
+        assert !is_allowed_asset_entry_path(bad_data_loc[bi])
+        assert asset_entry_path_error(bad_data_loc[bi]).is_some()
+        bi += 1u64
+    }
+
+    // Executables, native libs, scripts, archives, and source files stay blocked even in assets/<ns>/data/.
+    let bad_data_ext: [str; 25] = [
+        "assets/demo/data/evil.dll",
+        "assets/demo/data/libevil.so",
+        "assets/demo/data/libevil.so.1",
+        "assets/demo/data/libevil.dylib",
+        "assets/demo/data/evil.exe",
+        "assets/demo/data/evil.jar",
+        "assets/demo/data/Evil.class",
+        "assets/demo/data/evil.wasm",
+        "assets/demo/data/run.sh",
+        "assets/demo/data/run.ps1",
+        "assets/demo/data/run.bat",
+        "assets/demo/data/run.cmd",
+        "assets/demo/data/run.py",
+        "assets/demo/data/run.js",
+        "assets/demo/data/nested.zip",
+        "assets/demo/data/nested.tar",
+        "assets/demo/data/nested.gz",
+        "assets/demo/data/nested.7z",
+        "assets/demo/data/pack.clot",
+        "assets/demo/data/mod.bmod",
+        "assets/demo/data/mod.marrow",
+        "assets/demo/data/lib.blood",
+        "assets/demo/data/shim.c",
+        "assets/demo/data/shim.o",
+        "assets/demo/data/noext",
+    ]
+    let ei: u64 = 0u64
+    while ei < bad_data_ext.len() {
+        assert !is_allowed_asset_entry_path(bad_data_ext[ei])
+        assert asset_entry_path_error(bad_data_ext[ei]).is_some()
+        ei += 1u64
+    }
+
+    // Allowed .mcfunction files strictly under data/<ns>/function/.
+    let ok_fn: [str; 3] = [
+        "data/demo/function/init.mcfunction",
+        "data/demo/function/sub/loop.mcfunction",
+        "data/my-mod_1.0/function/tick.mcfunction",
+    ]
+    let fi: u64 = 0u64
+    while fi < ok_fn.len() {
+        assert is_allowed_asset_entry_path(ok_fn[fi])
+        assert asset_entry_path_error(ok_fn[fi]) is .None
+        fi += 1u64
+    }
+
+    // Rejected .mcfunction files everywhere else.
+    let bad_fn: [str; 13] = [
+        "tick.mcfunction",
+        "data/function/tick.mcfunction",
+        "data//function/tick.mcfunction",
+        "data/demo/tick.mcfunction",
+        "data/demo/functions/tick.mcfunction",
+        "data/demo/other/function/tick.mcfunction",
+        "assets/demo/function/tick.mcfunction",
+        "assets/demo/data/tick.mcfunction",
+        "Data/demo/function/tick.mcfunction",
+        "data/BadNs/function/tick.mcfunction",
+        "data/demo/Function/tick.mcfunction",
+        "data/demo/function/.mcfunction",
+        "resourcepacks/compat/data/demo/function/tick.mcfunction",
+    ]
+    let bfi: u64 = 0u64
+    while bfi < bad_fn.len() {
+        assert !is_allowed_asset_entry_path(bad_fn[bfi])
+        assert asset_entry_path_error(bad_fn[bfi]).is_some()
+        bfi += 1u64
+    }
+
+    // Valid assets archive carrying plain data and .mcfunction entries.
+    let w_ok: zip.ZipWriter = zip.ZipWriter.new()
+    w_ok.add_file("assets/demo/data/table.bin", [0x00u8, 0x4Du8, 0x5Au8, 0xFFu8], false)?
+    w_ok.add_file("assets/demo/data/lut.dat", "dat", false)?
+    w_ok.add_file("assets/demo/data/rows.csv", "a,b\n1,2\n", false)?
+    w_ok.add_file("assets/demo/data/table.tsv", "a\tb\n1\t2\n", false)?
+    w_ok.add_file("assets/demo/data/note.txt", "ok\n", false)?
+    w_ok.add_file("data/demo/function/sub/tick.mcfunction", "say hi\n", false)?
+    let z_ok: Vec<u8> = w_ok.finish()
+    assert validate_assets_archive_detailed(z_ok.view_of()) == .Ok(6u64)
+    assert validate_assets_archive(z_ok.view_of())? == 6u64
+
+    // Exact path and reason: disallowed script extension, forbidden binary, misplaced .bin and .mcfunction.
+    let w_sh: zip.ZipWriter = zip.ZipWriter.new()
+    w_sh.add_file("assets/demo/data/run.sh", "echo hi\n", false)?
+    match validate_assets_archive_detailed(w_sh.finish().view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/data/run.sh"
+            assert error.reason.contains("disallowed file extension '.sh'")
+            assert format_archive_error(error).starts_with("'assets/demo/data/run.sh': ")
+        },
+    }
+
+    let w_dll: zip.ZipWriter = zip.ZipWriter.new()
+    w_dll.add_file("assets/demo/data/evil.dll", "MZ", false)?
+    match validate_assets_archive_detailed(w_dll.finish().view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/data/evil.dll"
+            assert error.reason.contains("forbidden precompiled binary")
+        },
+    }
+
+    let w_stray_bin: zip.ZipWriter = zip.ZipWriter.new()
+    w_stray_bin.add_file("assets/demo/table.bin", "abc", false)?
+    match validate_assets_archive_detailed(w_stray_bin.finish().view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/table.bin"
+            assert error.reason.contains("assets/<ns>/data/")
+        },
+    }
+
+    let w_stray_fn: zip.ZipWriter = zip.ZipWriter.new()
+    w_stray_fn.add_file("data/demo/functions/tick.mcfunction", "say hi", false)?
+    match validate_assets_archive_detailed(w_stray_fn.finish().view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "data/demo/functions/tick.mcfunction"
+            assert error.reason.contains("data/<ns>/function/")
+        },
+    }
+
+    // Exact path and reason: traversal, absolute, backslash, control-byte sanitization.
+    let w_trav: zip.ZipWriter = zip.ZipWriter.new()
+    w_trav.add_file("xx/evil.png", "PNG", false)?
+    let z_trav: Vec<u8> = w_trav.finish()
+    assert patch_all_bytes(mut z_trav, "xx/evil.png", "../evil.png") == 2u64
+    match validate_assets_archive_detailed(z_trav.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "../evil.png"
+            assert error.reason.contains("traversal")
+        },
+    }
+
+    let w_abs: zip.ZipWriter = zip.ZipWriter.new()
+    w_abs.add_file("xa/evil.png", "PNG", false)?
+    let z_abs: Vec<u8> = w_abs.finish()
+    assert patch_all_bytes(mut z_abs, "xa/evil.png", "/a/evil.png") == 2u64
+    match validate_assets_archive_detailed(z_abs.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "/a/evil.png"
+            assert error.reason.contains("absolute")
+        },
+    }
+
+    let w_bs: zip.ZipWriter = zip.ZipWriter.new()
+    w_bs.add_file("a/evil.png", "PNG", false)?
+    let z_bs: Vec<u8> = w_bs.finish()
+    assert patch_all_bytes(mut z_bs, "a/evil.png", "a\\evil.png") == 2u64
+    match validate_assets_archive_detailed(z_bs.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "a\\evil.png"
+            assert error.reason.contains("backslash")
+        },
+    }
+
+    let w_ctl: zip.ZipWriter = zip.ZipWriter.new()
+    w_ctl.add_file("assets/demo/a_b.png", "PNG", false)?
+    let z_ctl: Vec<u8> = w_ctl.finish()
+    assert patch_all_bytes(mut z_ctl, "a_b.png", "a\nb.png") == 2u64
+    match validate_assets_archive_detailed(z_ctl.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/a\\x0ab.png"
+            assert !error.path.contains("\n")
+            assert error.reason.contains("control character")
+        },
+    }
+
+    // Exact path and reason: symlink, hidden segment, case-insensitive duplicate, compression ratio.
+    let w_sym: zip.ZipWriter = zip.ZipWriter.new()
+    w_sym.add_file("assets/demo/link.json", "{}", false)?
+    let z_sym: Vec<u8> = w_sym.finish()
+    assert patch_all_bytes(mut z_sym, [0x00u8, 0x00u8, 0xA4u8, 0x81u8], [0x00u8, 0x00u8, 0xFFu8, 0xA1u8]) >= 1u64
+    match validate_assets_archive_detailed(z_sym.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/link.json"
+            assert error.reason.contains("symlink")
+        },
+    }
+
+    let w_dot: zip.ZipWriter = zip.ZipWriter.new()
+    w_dot.add_file("assets/demo/.DS_Store", "x", false)?
+    match validate_assets_archive_detailed(w_dot.finish().view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/.DS_Store"
+            assert error.reason.contains("dot-prefixed")
+        },
+    }
+
+    let w_dup: zip.ZipWriter = zip.ZipWriter.new()
+    w_dup.add_file("assets/demo/a.png", "1", false)?
+    w_dup.add_file("assets/demo/A.png", "2", false)?
+    match validate_assets_archive_detailed(w_dup.finish().view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/A.png" || error.path == "assets/demo/a.png"
+            assert error.reason.contains("duplicate")
+        },
+    }
+
+    let w_ratio: zip.ZipWriter = zip.ZipWriter.new()
+    w_ratio.add_file("data/demo/bomb.json", Vec.filled<u8>(65536u64, 'a').view_of(), true)?
+    match validate_assets_archive_detailed(w_ratio.finish().view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "data/demo/bomb.json"
+            assert error.reason.contains("compression ratio")
+            assert error.reason.contains("50:1")
+            assert error.reason.contains("65536")
+        },
+    }
+
+    // Exact path and actual total size when unpacked size exceeds 64 MiB (67,108,864 bytes).
+    let w_over2: zip.ZipWriter = zip.ZipWriter.new()
+    w_over2.add_file("assets/demo/data/a.bin", "aaaa", true)?
+    w_over2.add_file("assets/demo/data/b.bin", "bbbb", true)?
+    let z_over2: Vec<u8> = w_over2.finish()
+    let la: u64 = find_first_bytes(z_over2, "assets/demo/data/a.bin")? - 30u64
+    let ca: u64 = find_second_bytes(z_over2, "assets/demo/data/a.bin")? - 46u64
+    let lb: u64 = find_first_bytes(z_over2, "assets/demo/data/b.bin")? - 30u64
+    let cb: u64 = find_second_bytes(z_over2, "assets/demo/data/b.bin")? - 46u64
+    patch_u32_le_at(mut z_over2, la + 22u64, 40_000_000u32)
+    patch_u32_le_at(mut z_over2, ca + 24u64, 40_000_000u32)
+    patch_u32_le_at(mut z_over2, lb + 22u64, 30_000_000u32)
+    patch_u32_le_at(mut z_over2, cb + 24u64, 30_000_000u32)
+    match validate_assets_archive_detailed(z_over2.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/data/b.bin"
+            assert error.reason.contains("70000000 bytes")
+            assert error.reason.contains("64 MiB")
+            assert error.reason.contains("67108864 bytes")
+            assert error.reason.contains("30000000 bytes")
+        },
+    }
+    assert (try validate_assets_archive(z_over2.view_of())) == .Err(ManifestError.Syntax { line: 0u32 })
+
+    let w_over1: zip.ZipWriter = zip.ZipWriter.new()
+    w_over1.add_file("assets/demo/data/big.bin", "xxxx", true)?
+    let z_over1: Vec<u8> = w_over1.finish()
+    let l1: u64 = find_first_bytes(z_over1, "assets/demo/data/big.bin")? - 30u64
+    let c1: u64 = find_second_bytes(z_over1, "assets/demo/data/big.bin")? - 46u64
+    patch_u32_le_at(mut z_over1, l1 + 22u64, 67_108_865u32)
+    patch_u32_le_at(mut z_over1, c1 + 24u64, 67_108_865u32)
+    match validate_assets_archive_detailed(z_over1.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/data/big.bin"
+            assert error.reason.contains("67108865 bytes")
+            assert error.reason.contains("67108864 bytes")
+        },
+    }
+
+    // validate_marrow_archive_detailed also names offending file and reason.
+    let z_bad_code: Vec<u8> = build_zip_with_extra("Mod { id: \"ok\", version: \"1.0.0\" }\n", "run.sh", "x", false)?
+    match validate_marrow_archive_detailed(z_bad_code.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "run.sh"
+            assert error.reason.contains("disallowed file extension '.sh'")
+        },
+    }
+    let w_noman: zip.ZipWriter = zip.ZipWriter.new()
+    w_noman.add_file("lib.blood", "namespace ok\n", false)?
+    match validate_marrow_archive_detailed(w_noman.finish().view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "marrow.blood"
+            assert error.reason.contains("missing")
+        },
+    }
+}
+
 test "PlayerDeath and PlayerRespawn parse, round-trip, gate .WorldRead, and wire BMOD_OP_EXT_HOOK" {
     assert HOOK_COUNT == 56u32
     assert EXT_HOOK_COUNT.to_u64() == wire.EXT_HOOK_COUNT

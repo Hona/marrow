@@ -109,6 +109,39 @@ priv fn is_data_ns_structure_dir(dir_prefix: [u8]) -> bool {
     starts_with_ci(dir_prefix[i..n], "/structure/")
 }
 
+priv fn is_strict_ns_subdir(dir_prefix: [u8], root_prefix: [u8], sub_prefix: [u8]) -> bool {
+    let n: u64 = dir_prefix.len()
+    let rlen: u64 = root_prefix.len()
+    let slen: u64 = sub_prefix.len()
+    if n <= rlen + slen || !std.bytes.eq(dir_prefix[0u64..rlen], root_prefix) {
+        return false
+    }
+    let i: u64 = rlen
+    while i < n && dir_prefix[i] != '/' {
+        i += 1u64
+    }
+    // Require a safe lowercase `<ns>` segment (`[a-z0-9_.-]+`) immediately followed by `sub_prefix`.
+    if i == rlen || n - i < slen || !is_safe_builtin_pack_id(dir_prefix[rlen..i]) {
+        return false
+    }
+    std.bytes.eq(dir_prefix[i..i + slen], sub_prefix)
+}
+
+priv fn is_asset_ns_data_dir(dir_prefix: [u8]) -> bool {
+    is_strict_ns_subdir(dir_prefix, "assets/", "/data/")
+}
+
+priv fn is_data_ns_function_dir(dir_prefix: [u8]) -> bool {
+    is_strict_ns_subdir(dir_prefix, "data/", "/function/")
+}
+
+priv fn is_plain_asset_data_ext(base: [u8]) -> bool {
+    has_nonempty_ext_ci(base, ".bin")
+        || has_nonempty_ext_ci(base, ".dat")
+        || has_nonempty_ext_ci(base, ".csv")
+        || has_nonempty_ext_ci(base, ".tsv")
+}
+
 priv fn basename_start(name: [u8]) -> u64 {
     let n: u64 = name.len()
     let base: u64 = 0u64
@@ -391,34 +424,200 @@ pub fn is_allowed_marrow_pack_vfs_path(name: [u8]) -> bool {
     is_valid_marrow_pack_vfs_layout(name) && is_allowed_asset_entry_path(name)
 }
 
-/// Returns `true` if `name` is permitted as a regular file inside a Marrow
-/// `assets` `.zip` archive or `SECT_ASSET_VFS`.
-///
-/// Permits `.png`, `.mcmeta`, `.json`, `.ogg`, `.md`, `.txt`, `.lang`, `.fsh`,
-/// `.vsh`, and `.glsl` files, Wavefront `.obj`/`.mtl` 3D models strictly under
-/// `assets/<ns>/models/`, vanilla structure `.nbt` templates strictly under
-/// `data/<ns>/structure/`, and extensionless or `.md`/`.txt` license/notice files
-/// (`LICENSE*`, `NOTICE*`, `THIRD_PARTY*`, `ATTRIBUTION*`, `COPYING*`). Entries under
-/// `resourcepacks/` or `marrow_packs/` are additionally restricted to safe lowercase
-/// IDs (`[a-z0-9_.-]+`) and `{pack.mcmeta, pack.png, assets/<ns>/...}` (no `data/`).
-/// Rejects unsafe paths, dot-prefixed segments, `.blood` sources, scripts, and binaries.
-pub fn is_allowed_asset_entry_path(name: [u8]) -> bool {
-    if !is_safe_archive_path(name) || has_forbidden_binary_ext(name) {
-        return false
+/// Detailed failure returned when validating a `.marrow` or `assets` `.zip` archive.
+@derive(Eq)
+pub struct ArchiveError {
+    /// Offending archive entry path (sanitized for single-line display), or `""` for archive-wide errors.
+    pub path: str
+    /// Plain-language explanation of the violated rule, including actual and maximum sizes when applicable.
+    pub reason: str
+}
+
+/// Formats an `ArchiveError` as a single-line message naming `path` when present.
+pub fn format_archive_error(err: ArchiveError) -> str {
+    if err.path.len() == 0u64 {
+        err.reason.clone()
+    } else {
+        "'${err.path}': ${err.reason}"
+    }
+}
+
+priv const MAX_DISPLAY_PATH_BYTES: u64 = 512u64
+
+priv fn push_escaped_hex_byte(mut b: std.bytes.Bytes, c: u8) {
+    let digits: [u8] = "0123456789abcdef"
+    b.push_byte('\\')
+    b.push_byte('x')
+    b.push_byte(digits[((c >> 4u8) & 0x0Fu8).to_u64()])
+    b.push_byte(digits[(c & 0x0Fu8).to_u64()])
+}
+
+priv fn sanitize_archive_path(raw: [u8]) -> str {
+    let n: u64 = raw.len()
+    let valid_utf8: bool = std.bytes.is_valid_utf8(raw)
+    let limit: u64 = if n > MAX_DISPLAY_PATH_BYTES { MAX_DISPLAY_PATH_BYTES } else { n }
+    if valid_utf8 && limit < n {
+        while limit > 0u64 && (raw[limit] & 0xC0u8) == 0x80u8 {
+            limit -= 1u64
+        }
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit + 8u64)
+    let i: u64 = 0u64
+    while i < limit {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            push_escaped_hex_byte(mut b, c)
+        } else if c < 0x80u8 || valid_utf8 {
+            b.push_byte(c)
+        } else {
+            push_escaped_hex_byte(mut b, c)
+        }
+        i += 1u64
+    }
+    if limit < n {
+        b.push_str("...")
+    }
+    finish_utf8(b)
+}
+
+@derive(Copy, Eq)
+priv enum UnsafePathKind {
+    Empty,
+    Absolute,
+    InvalidUtf8,
+    Backslash,
+    ControlOrColon,
+    EmptySegment,
+    Traversal,
+    TrailingDotOrSpace,
+    Other,
+}
+
+priv fn classify_unsafe_archive_path(name: [u8]) -> Option<UnsafePathKind> {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return .Some(.Empty)
+    }
+    if name[0u64] == '/' || name[0u64] == '\\' {
+        return .Some(.Absolute)
+    }
+    if !std.bytes.is_valid_utf8(name) {
+        return .Some(.InvalidUtf8)
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = name[i]
+        if c == '\\' {
+            return .Some(.Backslash)
+        }
+        if c < 0x20u8 || c == 0x7Fu8 || c == ':' {
+            return .Some(.ControlOrColon)
+        }
+        if c == '/' {
+            let slen: u64 = i - seg_start
+            if slen == 0u64 {
+                return .Some(.EmptySegment)
+            }
+            if (slen == 1u64 && name[seg_start] == '.')
+                || (slen == 2u64 && name[seg_start] == '.' && name[seg_start + 1u64] == '.')
+            {
+                return .Some(.Traversal)
+            }
+            let last: u8 = name[i - 1u64]
+            if last == '.' || last == ' ' {
+                return .Some(.TrailingDotOrSpace)
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        let slen: u64 = n - seg_start
+        if (slen == 1u64 && name[seg_start] == '.')
+            || (slen == 2u64 && name[seg_start] == '.' && name[seg_start + 1u64] == '.')
+        {
+            return .Some(.Traversal)
+        }
+        let tail_last: u8 = name[n - 1u64]
+        if tail_last == '.' || tail_last == ' ' {
+            return .Some(.TrailingDotOrSpace)
+        }
+    }
+    if !is_safe_archive_path(name) {
+        return .Some(.Other)
+    }
+    .None
+}
+
+priv fn format_unsafe_path_reason(kind: UnsafePathKind) -> str {
+    match kind {
+        .Empty => "entry path is empty",
+        .Absolute => "absolute path is not allowed",
+        .InvalidUtf8 => "entry path is not valid UTF-8",
+        .Backslash => "backslash separator is not allowed (use '/')",
+        .ControlOrColon => "path contains a forbidden control character or ':'",
+        .EmptySegment => "path contains an empty segment ('//')",
+        .Traversal => "path traversal segment ('.' or '..') is not allowed",
+        .TrailingDotOrSpace => "path segment ends with a trailing '.' or space",
+        .Other => "unsafe path (for example a Windows reserved device name)",
+    }
+}
+
+priv fn extract_display_ext(base: [u8]) -> Option<str> {
+    let n: u64 = base.len()
+    let i: u64 = n
+    while i > 1u64 {
+        i -= 1u64
+        if base[i] == '.' {
+            if n - i > 1u64 && n - i <= 24u64 {
+                return .Some(sanitize_archive_path(base[i..n]))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum AssetPathReject {
+    Unsafe { kind: UnsafePathKind },
+    ForbiddenBinary,
+    HiddenSegment,
+    BadResourcePackLayout,
+    BadMarrowPackLayout,
+    EmptyBasename,
+    ModelOutsideModelsDir,
+    NbtOutsideStructureDir,
+    McfunctionOutsideFunctionDir,
+    PlainDataOutsideDataDir,
+    DisallowedExtension,
+}
+
+priv fn classify_asset_entry_path(name: [u8]) -> Option<AssetPathReject> {
+    if !is_safe_archive_path(name) {
+        let kind: UnsafePathKind = match classify_unsafe_archive_path(name) {
+            .Some(k) => k,
+            .None => .Other,
+        }
+        return .Some(.Unsafe { kind })
+    }
+    if has_forbidden_binary_ext(name) {
+        return .Some(.ForbiddenBinary)
     }
     if has_dot_or_excluded_segment(name, false) {
-        return false
+        return .Some(.HiddenSegment)
     }
     if starts_with_ci(name, "resourcepacks/") && !is_valid_builtin_resourcepack_layout(name) {
-        return false
+        return .Some(.BadResourcePackLayout)
     }
     if starts_with_ci(name, "marrow_packs/") && !is_valid_marrow_pack_vfs_layout(name) {
-        return false
+        return .Some(.BadMarrowPackLayout)
     }
     let bstart: u64 = basename_start(name)
     let base: [u8] = name[bstart..name.len()]
     if base.len() == 0u64 {
-        return false
+        return .Some(.EmptyBasename)
     }
     if has_nonempty_ext_ci(base, ".png")
         || has_nonempty_ext_ci(base, ".mcmeta")
@@ -431,18 +630,125 @@ pub fn is_allowed_asset_entry_path(name: [u8]) -> bool {
         || has_nonempty_ext_ci(base, ".vsh")
         || has_nonempty_ext_ci(base, ".glsl")
     {
-        return true
+        return .None
     }
+    let dir_prefix: [u8] = name[0u64..bstart]
     if has_nonempty_ext_ci(base, ".obj") || has_nonempty_ext_ci(base, ".mtl") {
         // Restrict Wavefront models strictly to assets/<non-empty-ns>/models/...
         // so stray root, data, or nested non-model COFF .obj files cannot pass.
-        return is_asset_ns_models_dir(name[0u64..bstart])
+        if is_asset_ns_models_dir(dir_prefix) {
+            return .None
+        }
+        return .Some(.ModelOutsideModelsDir)
     }
     if has_nonempty_ext_ci(base, ".nbt") {
         // Restrict binary NBT strictly to vanilla structure templates under data/<ns>/structure/.
-        return is_data_ns_structure_dir(name[0u64..bstart])
+        if is_data_ns_structure_dir(dir_prefix) {
+            return .None
+        }
+        return .Some(.NbtOutsideStructureDir)
     }
-    is_allowed_notice_basename(base)
+    if has_nonempty_ext_ci(base, ".mcfunction") {
+        // Restrict datapack functions strictly to data/<ns>/function/ (lowercase namespace).
+        if is_data_ns_function_dir(dir_prefix) {
+            return .None
+        }
+        return .Some(.McfunctionOutsideFunctionDir)
+    }
+    if is_plain_asset_data_ext(base) {
+        // Restrict raw/tabular read_asset data files strictly to assets/<ns>/data/.
+        if is_asset_ns_data_dir(dir_prefix) {
+            return .None
+        }
+        return .Some(.PlainDataOutsideDataDir)
+    }
+    if is_allowed_notice_basename(base) {
+        return .None
+    }
+    .Some(.DisallowedExtension)
+}
+
+/// Returns a plain-language reason why `name` is rejected by `is_allowed_asset_entry_path`,
+/// or `.None` when `name` is allowed.
+pub fn asset_entry_path_error(name: [u8]) -> Option<str> {
+    let .Some(reject) = classify_asset_entry_path(name) else {
+        return .None
+    }
+    let allowed_hint: str = "allowed: .png, .mcmeta, .json, .ogg, .md, .txt, .lang, .fsh, .vsh, .glsl, license/notice files, .obj/.mtl under assets/<ns>/models/, .bin/.dat/.csv/.tsv under assets/<ns>/data/, .nbt under data/<ns>/structure/, .mcfunction under data/<ns>/function/"
+    let msg: str = match reject {
+        .Unsafe { kind } => format_unsafe_path_reason(kind),
+        .ForbiddenBinary => "forbidden precompiled binary extension (source-only policy: .dll, .so, .dylib, .exe, .class, .jar, .wasm)",
+        .HiddenSegment => "hidden dot-prefixed path segment is not allowed",
+        .BadResourcePackLayout => "invalid built-in resource pack path (expected resourcepacks/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...} with lowercase [a-z0-9_.-]+ IDs)",
+        .BadMarrowPackLayout => "invalid built-in pack VFS path (expected marrow_packs/<mod_id>/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...} with lowercase [a-z0-9_.-]+ IDs)",
+        .EmptyBasename => "directory path is not a regular file",
+        .ModelOutsideModelsDir => ".obj and .mtl files are only allowed under assets/<ns>/models/",
+        .NbtOutsideStructureDir => ".nbt files are only allowed under data/<ns>/structure/",
+        .McfunctionOutsideFunctionDir => ".mcfunction files are only allowed under data/<ns>/function/ (lowercase namespace [a-z0-9_.-]+)",
+        .PlainDataOutsideDataDir => ".bin, .dat, .csv, and .tsv files are only allowed under assets/<ns>/data/ (lowercase namespace [a-z0-9_.-]+)",
+        .DisallowedExtension => {
+            let bstart: u64 = basename_start(name)
+            let base: [u8] = name[bstart..name.len()]
+            match extract_display_ext(base) {
+                .Some(ext) => "disallowed file extension '${ext}' (${allowed_hint})",
+                .None => "disallowed file type with no allowed extension (${allowed_hint})",
+            }
+        },
+    }
+    .Some(move msg)
+}
+
+priv fn marrow_entry_path_error(name: [u8]) -> str {
+    if !is_safe_archive_path(name) {
+        let kind: UnsafePathKind = match classify_unsafe_archive_path(name) {
+            .Some(k) => k,
+            .None => .Other,
+        }
+        return format_unsafe_path_reason(kind)
+    }
+    if has_forbidden_binary_ext(name) {
+        return "forbidden precompiled binary extension (source-only policy: .dll, .so, .dylib, .exe, .class, .jar, .wasm)"
+    }
+    if starts_with_ci(name, "build/") || starts_with_ci(name, "dist/") || starts_with_ci(name, "target/") {
+        return "build output directories (build/, dist/, target/) are not allowed in .marrow archives"
+    }
+    if has_dot_or_excluded_segment(name, true) {
+        return "hidden dot-prefixed path segment is not allowed"
+    }
+    let bstart: u64 = basename_start(name)
+    let base: [u8] = name[bstart..name.len()]
+    if base.len() == 0u64 {
+        return "directory path is not a regular file"
+    }
+    if prim.ascii_eq_ignore_case(base, "workspace.blood") || prim.ascii_eq_ignore_case(base, "build.blood") {
+        return "workspace.blood and build.blood are not allowed in .marrow archives"
+    }
+    if prim.ascii_eq_ignore_case(base, "import.bcfg") {
+        return "import.bcfg is only allowed at the archive root"
+    }
+    let hint: str = "allowed in .marrow: .blood, root import.bcfg, .md, .txt, and license/notice files"
+    match extract_display_ext(base) {
+        .Some(ext) => "disallowed file extension '${ext}' (${hint})",
+        .None => "disallowed file type with no allowed extension (${hint})",
+    }
+}
+
+/// Returns `true` if `name` is permitted as a regular file inside a Marrow
+/// `assets` `.zip` archive or `SECT_ASSET_VFS`.
+///
+/// Permits `.png`, `.mcmeta`, `.json`, `.ogg`, `.md`, `.txt`, `.lang`, `.fsh`,
+/// `.vsh`, and `.glsl` files, Wavefront `.obj`/`.mtl` 3D models strictly under
+/// `assets/<ns>/models/`, plain data files (`.bin`, `.dat`, `.csv`, `.tsv`) strictly
+/// under `assets/<ns>/data/` (lowercase namespace `[a-z0-9_.-]+`), vanilla structure
+/// `.nbt` templates strictly under `data/<ns>/structure/`, datapack `.mcfunction`
+/// files strictly under `data/<ns>/function/` (lowercase namespace `[a-z0-9_.-]+`),
+/// and extensionless or `.md`/`.txt` license/notice files (`LICENSE*`, `NOTICE*`,
+/// `THIRD_PARTY*`, `ATTRIBUTION*`, `COPYING*`). Entries under `resourcepacks/` or
+/// `marrow_packs/` are additionally restricted to safe lowercase IDs (`[a-z0-9_.-]+`)
+/// and `{pack.mcmeta, pack.png, assets/<ns>/...}` (no `data/`). Rejects unsafe paths,
+/// dot-prefixed segments, `.blood` sources, scripts, archives, and binaries.
+pub fn is_allowed_asset_entry_path(name: [u8]) -> bool {
+    classify_asset_entry_path(name) is .None
 }
 
 priv fn is_safe_archive_path(name: [u8]) -> bool {
@@ -504,41 +810,133 @@ priv fn ratio_exceeds(comp: u64, uncomp: u64, max_ratio: u32) -> bool {
     comp <= U64_MAX_VAL / ratio && uncomp > comp * ratio
 }
 
+priv fn archive_entry_err(name: [u8], move reason: str) -> ArchiveError {
+    ArchiveError { path: sanitize_archive_path(name), reason: move reason }
+}
+
+priv fn archive_global_err(move reason: str) -> ArchiveError {
+    ArchiveError { path: "", reason: move reason }
+}
+
+/// Formats the standard reason string when an archive's total unpacked size exceeds `max_bytes`.
+pub fn format_unpacked_size_limit_reason(
+    total_bytes: u64,
+    max_bytes: u64,
+    entry_bytes: u64,
+    overflowed: bool,
+) -> str {
+    let limit_label: str = if max_bytes >= 1_048_576u64 && max_bytes % 1_048_576u64 == 0u64 {
+        "${max_bytes / 1_048_576u64} MiB (${max_bytes} bytes)"
+    } else {
+        "${max_bytes} bytes"
+    }
+    if overflowed {
+        "total unpacked size overflows u64 and exceeds the ${limit_label} limit (entry is ${entry_bytes} bytes)"
+    } else {
+        "total unpacked size is ${total_bytes} bytes, exceeding the ${limit_label} limit (entry is ${entry_bytes} bytes)"
+    }
+}
+
+priv fn zip_error_reason(err: zip.ZipError, max_entries: u32) -> str {
+    match err {
+        .Truncated => "archive is truncated",
+        .BadEocd => "missing, malformed, or multi-disk ZIP end-of-central-directory record",
+        .BadCentralDir => "malformed ZIP central directory",
+        .BadLocalHeader => "malformed or overlapping ZIP local file header",
+        .UnsupportedMethod => "encrypted entry or unsupported compression method (only stored and deflate are allowed)",
+        .Zip64Unsupported => "ZIP64 archives are not supported",
+        .ZipBomb => "archive exceeds the unpacked size or compression ratio limit",
+        .UnsafePath => "archive contains an unsafe entry path",
+        .SymlinkRejected => "symlinks and reparse points are not allowed",
+        .BadCrc => "CRC-32 checksum mismatch",
+        .TooManyEntries => "archive exceeds the maximum of ${max_entries} entries",
+        .DuplicateEntry => "archive contains a duplicate entry path",
+        .BadName => "archive contains an invalid entry name",
+        .CompressFailed => "archive compression error",
+    }
+}
+
+priv fn describe_zip_size_error(raw: [u8], max_entries: u32, max_bytes: u64) -> ArchiveError {
+    // Re-read only the bounded Central Directory index (no payload decompression and
+    // allocations bounded strictly by `max_entries`) to report the actual total size
+    // and the first entry that pushes the archive over `max_bytes`.
+    let probe: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, max_entries, U64_MAX_VAL)
+    let .Ok { value: arch } = probe else {
+        let limit_mib: u64 = max_bytes / 1_048_576u64
+        return archive_global_err("total unpacked size exceeds the ${limit_mib} MiB (${max_bytes} bytes) limit")
+    }
+    let total: u64 = 0u64
+    let overflowed: bool = false
+    let saw_over: bool = false
+    let over_path: str = ""
+    let over_size: u64 = 0u64
+    let i: u64 = 0u64
+    while i < arch.entries.len() {
+        let e: zip.ZipEntry = arch.entries[i]
+        if e.uncomp_size > U64_MAX_VAL - total {
+            overflowed = true
+            total = U64_MAX_VAL
+        } else {
+            total += e.uncomp_size
+        }
+        if !saw_over && (overflowed || total > max_bytes) {
+            saw_over = true
+            over_path = sanitize_archive_path(zip.entry_name(raw, e))
+            over_size = e.uncomp_size
+        }
+        i += 1u64
+    }
+    if saw_over {
+        return ArchiveError {
+            path: move over_path
+            reason: format_unpacked_size_limit_reason(total, max_bytes, over_size, overflowed)
+        }
+    }
+    let limit_mib: u64 = max_bytes / 1_048_576u64
+    archive_global_err("archive size overflows or exceeds the ${limit_mib} MiB (${max_bytes} bytes) limit")
+}
+
 priv fn validate_entry_limits_and_lfh(
     raw: [u8],
     e: zip.ZipEntry,
     cd_name: [u8],
     min_cd_off: u64,
     is_assets: bool,
-) -> u64 fails { ManifestError } {
-    if e.is_symlink || (e.flags & ZIP_FLAG_UNSUPPORTED_MASK) != 0u16 {
-        fail ManifestError.Syntax { line: 0u32 }
+) -> Result<u64, ArchiveError> {
+    if e.is_symlink {
+        return .Err(archive_entry_err(cd_name, "symlinks and reparse points are not allowed"))
+    }
+    if (e.flags & (ZIP_FLAG_ENCRYPTED | ZIP_FLAG_STRONG_ENC)) != 0u16 {
+        return .Err(archive_entry_err(cd_name, "encrypted ZIP entries are not allowed"))
+    }
+    if (e.flags & ZIP_FLAG_UNSUPPORTED_MASK) != 0u16 {
+        return .Err(archive_entry_err(cd_name, "unsupported ZIP entry flags (${e.flags})"))
     }
     if e.method != ZIP_METHOD_STORED && e.method != ZIP_METHOD_DEFLATE {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "unsupported compression method ${e.method} (only stored and deflate are allowed)"))
     }
     let unix_mode: u32 = (e.ext_attrs >> 16u32) & UNIX_MODE_MASK
     if unix_mode != 0u32 {
         if e.is_dir {
             if unix_mode != UNIX_MODE_DIR {
-                fail ManifestError.Syntax { line: 0u32 }
+                return .Err(archive_entry_err(cd_name, "directory entry has a non-directory Unix file mode"))
             }
         } else if unix_mode != UNIX_MODE_REG {
-            fail ManifestError.Syntax { line: 0u32 }
+            return .Err(archive_entry_err(cd_name, "non-regular special file mode is not allowed"))
         }
     }
     if e.is_dir {
         if e.comp_size != 0u64 || e.uncomp_size != 0u64 {
-            fail ManifestError.Syntax { line: 0u32 }
+            return .Err(archive_entry_err(cd_name, "directory entry must have zero compressed and unpacked size"))
         }
     } else if e.method == ZIP_METHOD_STORED {
         if e.comp_size != e.uncomp_size {
-            fail ManifestError.Syntax { line: 0u32 }
+            return .Err(archive_entry_err(cd_name, "stored entry compressed size (${e.comp_size} bytes) does not match unpacked size (${e.uncomp_size} bytes)"))
         }
     }
     if e.uncomp_size > 0u64 {
         if e.comp_size == 0u64 {
-            fail ManifestError.Syntax { line: 0u32 }
+            return .Err(archive_entry_err(cd_name, "non-empty entry (${e.uncomp_size} bytes unpacked) has zero compressed size"))
         }
         if e.uncomp_size > ARCHIVE_RATIO_FLOOR_BYTES {
             let entry_cap: u32 = if is_assets && e.uncomp_size <= ASSETS_RATIO_FLOOR_BYTES {
@@ -547,17 +945,17 @@ priv fn validate_entry_limits_and_lfh(
                 MAX_ARCHIVE_RATIO
             }
             if ratio_exceeds(e.comp_size, e.uncomp_size, entry_cap) {
-                fail ManifestError.Syntax { line: 0u32 }
+                return .Err(archive_entry_err(cd_name, "compression ratio exceeds ${entry_cap}:1 limit (${e.uncomp_size} bytes unpacked from ${e.comp_size} bytes compressed)"))
             }
         }
     }
 
     let loff: u64 = e.local_hdr_off
     if loff > min_cd_off || min_cd_off - loff < ZIP_LOCAL_HDR_LEN {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "local file header offset is out of bounds"))
     }
     if wire.get_u32_le(raw, loff) != ZIP_SIG_LOCAL {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "invalid local file header signature"))
     }
     let l_flags: u16 = wire.get_u16_le(raw, loff + 6u64)
     let l_method: u16 = wire.get_u16_le(raw, loff + 8u64)
@@ -568,54 +966,46 @@ priv fn validate_entry_limits_and_lfh(
     let l_extra_len: u64 = wire.get_u16_le(raw, loff + 28u64).to_u64()
 
     if (l_flags & ZIP_FLAG_UNSUPPORTED_MASK) != 0u16 {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "local file header has unsupported ZIP flags (${l_flags})"))
     }
     if l_flags != e.flags {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "local file header flags do not match central directory"))
     }
     if l_method != e.method {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "local file header compression method does not match central directory"))
     }
     if l_comp32 == ZIP64_SENTINEL_U32 || l_uncomp32 == ZIP64_SENTINEL_U32 {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "ZIP64 local file header entries are not supported"))
     }
     let l_matches_cd: bool = l_crc == e.crc32
         && l_comp32.to_u64() == e.comp_size
         && l_uncomp32.to_u64() == e.uncomp_size
     if (e.flags & ZIP_FLAG_DATA_DESC) == 0u16 {
         if !l_matches_cd {
-            fail ManifestError.Syntax { line: 0u32 }
+            return .Err(archive_entry_err(cd_name, "local file header CRC or sizes do not match central directory"))
         }
     } else {
         let l_zeroed: bool = l_crc == 0u32 && l_comp32 == 0u32 && l_uncomp32 == 0u32
         if !l_zeroed && !l_matches_cd {
-            fail ManifestError.Syntax { line: 0u32 }
+            return .Err(archive_entry_err(cd_name, "local file header data-descriptor CRC or sizes do not match central directory"))
         }
     }
     let var_len: u64 = l_name_len + l_extra_len
     if var_len > min_cd_off - loff - ZIP_LOCAL_HDR_LEN {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "local file header extends past central directory"))
     }
     if l_name_len != cd_name.len() {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "local file header name length does not match central directory"))
     }
     let l_name: [u8] = raw[loff + ZIP_LOCAL_HDR_LEN..loff + ZIP_LOCAL_HDR_LEN + l_name_len]
     if !bytes_eq(l_name, cd_name) {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "local file header name does not match central directory"))
     }
     let data_off: u64 = loff + ZIP_LOCAL_HDR_LEN + var_len
     if e.comp_size > min_cd_off - data_off {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_entry_err(cd_name, "entry payload extends past central directory"))
     }
-    data_off + e.comp_size
-}
-
-priv fn bytes_to_utf8_or_err(raw: [u8]) -> str fails { ManifestError } {
-    try {
-        std.bytes.to_str(raw)?
-    } catch {
-        std.Malformed { .. } => fail ManifestError.Syntax { line: 0u32 },
-    }
+    .Ok(data_off + e.comp_size)
 }
 
 priv struct ValidatedZip {
@@ -629,27 +1019,32 @@ priv fn validate_zip_archive_common(
     max_entries: u32,
     max_bytes: u64,
     is_assets: bool,
-) -> ValidatedZip fails { ManifestError } {
-    let arch: zip.ZipArchive = try {
-        zip.open_zip(raw, max_entries, max_bytes)?
-    } catch {
-        _ => fail ManifestError.Syntax { line: 0u32 },
+) -> Result<ValidatedZip, ArchiveError> {
+    let open_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, max_entries, max_bytes)
+    let arch: zip.ZipArchive = match open_res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            if error == zip.ZipError.ZipBomb {
+                return .Err(describe_zip_size_error(raw, max_entries, max_bytes))
+            }
+            return .Err(archive_global_err(zip_error_reason(error, max_entries)))
+        },
     }
 
     let n: u64 = arch.entries.len()
     if n > 0xFFFFu64 {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_global_err("archive has ${n} entries, exceeding the 65535-entry ZIP limit"))
     }
     if n == 0u64 {
         // Reject prepended or trailing polyglot bytes around an empty EOCD record.
         if raw.len() < 22u64 || wire.get_u32_le(raw, 0u64) != ZIP_SIG_EOCD {
-            fail ManifestError.Syntax { line: 0u32 }
+            return .Err(archive_global_err("empty archive contains unexpected leading bytes before EOCD"))
         }
         let comment_len: u64 = wire.get_u16_le(raw, 20u64).to_u64()
         if 22u64 + comment_len != raw.len() {
-            fail ManifestError.Syntax { line: 0u32 }
+            return .Err(archive_global_err("empty archive contains unexpected trailing bytes after EOCD"))
         }
-        return ValidatedZip { arch: move arch, manifest_idx: .None, file_count: 0u64 }
+        return .Ok(ValidatedZip { arch: move arch, manifest_idx: .None, file_count: 0u64 })
     }
 
     let min_cd_off: u64 = raw.len()
@@ -657,7 +1052,7 @@ priv fn validate_zip_archive_common(
     while mi < n {
         let e: zip.ZipEntry = arch.entries[mi]
         if e.name_off < ZIP_CD_HDR_LEN {
-            fail ManifestError.Syntax { line: 0u32 }
+            return .Err(archive_global_err("malformed ZIP central directory entry offset"))
         }
         let cd_rec_off: u64 = e.name_off - ZIP_CD_HDR_LEN
         if cd_rec_off < min_cd_off {
@@ -678,38 +1073,59 @@ priv fn validate_zip_archive_common(
     while i < n {
         let e: zip.ZipEntry = arch.entries[i]
         let name: [u8] = zip.entry_name(raw, e)
-        let data_end: u64 = validate_entry_limits_and_lfh(raw, e, name, min_cd_off, is_assets)?
-        if e.local_hdr_off > MAX_SPAN_OFFSET {
-            fail ManifestError.Syntax { line: 0u32 }
+        let data_end: u64 = match validate_entry_limits_and_lfh(raw, e, name, min_cd_off, is_assets) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(move error),
         }
-        if e.comp_size > U64_MAX_VAL - total_comp || e.uncomp_size > max_bytes - total_uncomp {
-            fail ManifestError.Syntax { line: 0u32 }
+        if e.local_hdr_off > MAX_SPAN_OFFSET {
+            return .Err(archive_entry_err(name, "local file header offset exceeds supported span limit"))
+        }
+        if e.comp_size > U64_MAX_VAL - total_comp {
+            return .Err(archive_entry_err(name, "total compressed size overflows u64"))
+        }
+        if e.uncomp_size > max_bytes - total_uncomp {
+            let ov: bool = e.uncomp_size > U64_MAX_VAL - total_uncomp
+            let actual: u64 = if ov { U64_MAX_VAL } else { total_uncomp + e.uncomp_size }
+            return .Err(archive_entry_err(name, format_unpacked_size_limit_reason(actual, max_bytes, e.uncomp_size, ov)))
         }
         total_comp += e.comp_size
         total_uncomp += e.uncomp_size
         span_keys.push((e.local_hdr_off << 16u32) | i)
         span_ends.push(data_end)
         if !is_safe_archive_path(name) {
-            fail ManifestError.Syntax { line: 0u32 }
+            let kind: UnsafePathKind = match classify_unsafe_archive_path(name) {
+                .Some(k) => k,
+                .None => .Other,
+            }
+            return .Err(archive_entry_err(name, format_unsafe_path_reason(kind)))
         }
         if e.is_dir {
             if has_dot_or_excluded_segment(name, !is_assets) {
-                fail ManifestError.Syntax { line: 0u32 }
+                let dmsg: str = if !is_assets
+                    && (starts_with_ci(name, "build/") || starts_with_ci(name, "dist/") || starts_with_ci(name, "target/"))
+                {
+                    "build output directories (build/, dist/, target/) are not allowed in .marrow archives"
+                } else {
+                    "hidden dot-prefixed directory segment is not allowed"
+                }
+                return .Err(archive_entry_err(name, move dmsg))
             }
-        } else {
-            let allowed: bool = if is_assets {
-                is_allowed_asset_entry_path(name)
-            } else {
-                is_allowed_marrow_entry_path(name)
+        } else if is_assets {
+            if asset_entry_path_error(name) is .Some(reason) {
+                return .Err(archive_entry_err(name, move reason))
             }
-            if !allowed {
-                fail ManifestError.Syntax { line: 0u32 }
-            }
+        } else if !is_allowed_marrow_entry_path(name) {
+            return .Err(archive_entry_err(name, marrow_entry_path_error(name)))
         }
-        let _valid_utf8: str = bytes_to_utf8_or_err(name)?
+        if !std.bytes.is_valid_utf8(name) {
+            return .Err(archive_entry_err(name, "entry path is not valid UTF-8"))
+        }
         let norm: str = normalize_archive_key(name, e.is_dir)
-        if norm.len() == 0u64 || seen_entries.contains(norm) {
-            fail ManifestError.Syntax { line: 0u32 }
+        if norm.len() == 0u64 {
+            return .Err(archive_entry_err(name, "entry path is empty"))
+        }
+        if seen_entries.contains(norm) {
+            return .Err(archive_entry_err(name, "duplicate entry path (case-insensitive collision)"))
         }
         let _ins_e: bool = seen_entries.insert(norm.clone())
         let scan: u64 = 0u64
@@ -734,14 +1150,17 @@ priv fn validate_zip_archive_common(
     if total_uncomp > ARCHIVE_RATIO_FLOOR_BYTES
         && ratio_exceeds(total_comp, total_uncomp, MAX_ARCHIVE_RATIO)
     {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_global_err("whole-archive compression ratio exceeds ${MAX_ARCHIVE_RATIO}:1 limit (${total_uncomp} bytes unpacked from ${total_comp} bytes compressed)"))
     }
 
     let file_count: u64 = file_keys.len()
     let fi: u64 = 0u64
     while fi < file_count {
         if seen_parents.contains(file_keys[fi]) {
-            fail ManifestError.Syntax { line: 0u32 }
+            return .Err(ArchiveError {
+                path: file_keys[fi].clone()
+                reason: "file path collides with a directory of the same name"
+            })
         }
         fi += 1u64
     }
@@ -750,20 +1169,116 @@ priv fn validate_zip_archive_common(
     prim.sort_u64(mut span_slice)
     let first_start: u64 = span_keys[0u64] >> 16u32
     if first_start != 0u64 {
-        fail ManifestError.Syntax { line: 0u32 }
+        return .Err(archive_global_err("archive has unexpected leading bytes before the first ZIP entry (offset ${first_start})"))
     }
     let prev_end: u64 = span_ends[span_keys[0u64] & 0xFFFFu64]
     let si: u64 = 1u64
     while si < n {
         let cur_start: u64 = span_keys[si] >> 16u32
         if cur_start < prev_end {
-            fail ManifestError.Syntax { line: 0u32 }
+            let ov_idx: u64 = span_keys[si] & 0xFFFFu64
+            let ov_name: [u8] = zip.entry_name(raw, arch.entries[ov_idx])
+            return .Err(archive_entry_err(ov_name, "entry payload overlaps an earlier ZIP entry"))
         }
         prev_end = span_ends[span_keys[si] & 0xFFFFu64]
         si += 1u64
     }
 
-    ValidatedZip { arch: move arch, manifest_idx, file_count }
+    .Ok(ValidatedZip { arch: move arch, manifest_idx, file_count })
+}
+
+priv fn format_manifest_error_brief(err: ManifestError) -> str {
+    match err {
+        .Syntax { line } => if line > 0u32 {
+            "invalid manifest syntax at line ${line}"
+        } else {
+            "invalid manifest syntax or version/dependency requirement"
+        },
+        .UnknownCap { line } => if line > 0u32 {
+            "unknown capability at line ${line}"
+        } else {
+            "unknown capability"
+        },
+        .MissingField { line } => if line > 0u32 {
+            "missing required field at line ${line}"
+        } else {
+            "missing required field"
+        },
+        .MissingDep { .. } => "missing dependency",
+        .DuplicateId { .. } => "duplicate mod id",
+        .Cycle { .. } => "dependency cycle",
+        .HostCapDenied { .. } => "host capability denied",
+    }
+}
+
+priv fn validate_marrow_archive_inner(raw: [u8]) -> Result<ModManifest, (ManifestError, ArchiveError)> {
+    let checked: ValidatedZip = match validate_zip_archive_common(
+        raw,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_ARCHIVE_BYTES,
+        false,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err((ManifestError.Syntax { line: 0u32 }, move error)),
+    }
+    let idx: u64 = match checked.manifest_idx {
+        .Some(v) => v,
+        .None => return .Err((
+            ManifestError.MissingField { line: 0u32 },
+            ArchiveError { path: "marrow.blood", reason: "archive is missing required root marrow.blood" },
+        )),
+    }
+    let man_entry: zip.ZipEntry = checked.arch.entries[idx]
+    let read_ratio: u32 = if man_entry.uncomp_size <= ARCHIVE_RATIO_FLOOR_BYTES {
+        SMALL_MANIFEST_READ_RATIO
+    } else {
+        MAX_ARCHIVE_RATIO
+    }
+    let read_res: Result<Vec<u8>, zip.ZipError> = try zip.read_entry(raw, man_entry, MAX_MANIFEST_BYTES, read_ratio)
+    let manifest_bytes: Vec<u8> = match read_res {
+        .Ok { value } => move value,
+        .Err { error } => return .Err((
+            ManifestError.Syntax { line: 0u32 },
+            ArchiveError {
+                path: "marrow.blood"
+                reason: "could not read manifest: ${zip_error_reason(error, MAX_ARCHIVE_ENTRIES)}"
+            },
+        )),
+    }
+    let src_res: Result<str, std.Malformed> = try std.bytes.to_str(manifest_bytes.view_of())
+    let manifest_src: str = match src_res {
+        .Ok { value } => move value,
+        .Err { .. } => return .Err((
+            ManifestError.Syntax { line: 0u32 },
+            ArchiveError { path: "marrow.blood", reason: "manifest is not valid UTF-8" },
+        )),
+    }
+    let parse_res: Result<ModManifest, ManifestError> = try parse_manifest(manifest_src)
+    let parsed: ModManifest = match parse_res {
+        .Ok { value } => move value,
+        .Err { error } => return .Err((
+            error,
+            ArchiveError { path: "marrow.blood", reason: format_manifest_error_brief(error) },
+        )),
+    }
+    let dep_res: Result<(), ManifestError> = try validate_dep_reqs(parsed)
+    if dep_res is .Err { error } {
+        return .Err((
+            error,
+            ArchiveError { path: "marrow.blood", reason: format_manifest_error_brief(error) },
+        ))
+    }
+    .Ok(move parsed)
+}
+
+/// Validates a source-only `MRWPKG01` `.marrow` ZIP archive and returns its parsed
+/// root `marrow.blood` manifest, or an `ArchiveError` naming the offending entry
+/// and violated rule.
+pub fn validate_marrow_archive_detailed(raw: [u8]) -> Result<ModManifest, ArchiveError> {
+    match validate_marrow_archive_inner(raw) {
+        .Ok { value } => .Ok(move value),
+        .Err { error } => .Err(error.1),
+    }
 }
 
 /// Validates a source-only `MRWPKG01` `.marrow` ZIP archive and returns its parsed
@@ -782,37 +1297,17 @@ priv fn validate_zip_archive_common(
 ///
 /// Fails with `ManifestError.MissingField { line: 0 }` when `marrow.blood` is absent,
 /// `ManifestError.Syntax { line: 0 }` for malformed/disallowed archives, or the exact
-/// `ManifestError` returned by `parse_manifest` / `validate_dep_reqs`.
+/// `ManifestError` returned by `parse_manifest` / `validate_dep_reqs`. Call
+/// `validate_marrow_archive_detailed` when the offending entry path and reason are needed.
 pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError } {
-    let checked: ValidatedZip = validate_zip_archive_common(
-        raw,
-        MAX_ARCHIVE_ENTRIES,
-        MAX_ARCHIVE_BYTES,
-        false,
-    )?
-    let idx: u64 = match checked.manifest_idx {
-        .Some(v) => v,
-        .None => fail ManifestError.MissingField { line: 0u32 },
+    match validate_marrow_archive_inner(raw) {
+        .Ok { value } => move value,
+        .Err { error } => fail error.0,
     }
-    let man_entry: zip.ZipEntry = checked.arch.entries[idx]
-    let read_ratio: u32 = if man_entry.uncomp_size <= ARCHIVE_RATIO_FLOOR_BYTES {
-        SMALL_MANIFEST_READ_RATIO
-    } else {
-        MAX_ARCHIVE_RATIO
-    }
-    let manifest_bytes: Vec<u8> = try {
-        zip.read_entry(raw, man_entry, MAX_MANIFEST_BYTES, read_ratio)?
-    } catch {
-        _ => fail ManifestError.Syntax { line: 0u32 },
-    }
-    let manifest_src: str = bytes_to_utf8_or_err(manifest_bytes.view_of())?
-    let parsed: ModManifest = parse_manifest(manifest_src)?
-    validate_dep_reqs(parsed)?
-    parsed
 }
 
 /// Validates a Marrow `assets` `.zip` archive and returns the number of regular file
-/// entries it contains.
+/// entries it contains, or an `ArchiveError` naming the offending entry and violated rule.
 ///
 /// Applies the same structural checks as `validate_marrow_archive` (bounded entry
 /// count `MAX_ASSETS_ARCHIVE_ENTRIES` and total size `MAX_ASSETS_ARCHIVE_BYTES`,
@@ -823,12 +1318,27 @@ pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError }
 /// `<= MAX_ARCHIVE_RATIO` above `ARCHIVE_RATIO_FLOOR_BYTES`), enforcing
 /// `is_allowed_asset_entry_path` on every file entry and allowing per-entry ratios
 /// up to `MAX_ASSETS_SMALL_ENTRY_RATIO` only for entries `<= ASSETS_RATIO_FLOOR_BYTES`.
-pub fn validate_assets_archive(raw: [u8]) -> u64 fails { ManifestError } {
-    let checked: ValidatedZip = validate_zip_archive_common(
+pub fn validate_assets_archive_detailed(raw: [u8]) -> Result<u64, ArchiveError> {
+    match validate_zip_archive_common(
         raw,
         MAX_ASSETS_ARCHIVE_ENTRIES,
         MAX_ASSETS_ARCHIVE_BYTES,
         true,
-    )?
-    checked.file_count
+    ) {
+        .Ok { value } => .Ok(value.file_count),
+        .Err { error } => .Err(move error),
+    }
+}
+
+/// Validates a Marrow `assets` `.zip` archive and returns the number of regular file
+/// entries it contains.
+///
+/// Delegates to `validate_assets_archive_detailed` and fails with
+/// `ManifestError.Syntax { line: 0 }` on any validation error. Call
+/// `validate_assets_archive_detailed` when the offending entry path and reason are needed.
+pub fn validate_assets_archive(raw: [u8]) -> u64 fails { ManifestError } {
+    match validate_assets_archive_detailed(raw) {
+        .Ok { value } => value,
+        .Err { .. } => fail ManifestError.Syntax { line: 0u32 },
+    }
 }
