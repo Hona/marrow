@@ -1411,6 +1411,8 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_ATTR_MOD_SET
         || op == SYNC_OP_ATTR_MOD_REMOVE
         || op == SYNC_OP_ENTITY_TRAITS_SET
+        || op == SYNC_OP_ENTITY_TRAIT_SCALAR_SET
+        || op == SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS_SNBT
         || op == SYNC_OP_ENTITY_EQUIP_SET
         || op == SYNC_OP_TRIGGER_CRITERION
         || op == SYNC_OP_ATTRS_CLEAR_SLOT

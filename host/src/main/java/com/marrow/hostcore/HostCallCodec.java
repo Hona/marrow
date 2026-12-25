@@ -24,9 +24,9 @@ public final class HostCallCodec {
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
     //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter; 130..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
-    //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..313 attrs/traits/equip/trigger/dispense; 314..399 reserved)
+    //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr; 414..499 reserved)
-    //   500..599 CombatEntityCodec  (500 match_cooking; 501..599 reserved for entity/combat/projectile/brewing ops)
+    //   500..599 CombatEntityCodec  (500 match_cooking, 501 item_set_default_components_snbt; 502..599 reserved for entity/combat/projectile/brewing ops)
     //   600+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
     public static final int HC_BLOCK_OPS_END = 199;

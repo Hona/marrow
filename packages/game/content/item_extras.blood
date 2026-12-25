@@ -72,8 +72,14 @@ pub const MITX_FLAG_EQUIP_UNSWAPPABLE: u32 = 1u32 << 9u32
 pub const MITX_FLAG_HAS_ATTACK_KNOCKBACK: u32 = 1u32 << 10u32
 /// `ItemExtras.flags` bit 11: suppress the first-person held-item re-equip bob when components update on the same item.
 pub const MITX_FLAG_NO_REEQUIP_ANIM: u32 = 1u32 << 11u32
+/// `ItemExtras.flags` bit 12: skip the extra non-`ShieldItem` first-person `ItemUseAnimation.BLOCK` transform.
+pub const MITX_FLAG_NO_BLOCK_TRANSFORM: u32 = 1u32 << 12u32
+/// `ItemExtras.flags` bit 13: keep the arm at an upright rest angle in `SpearAnimations.thirdPersonHandUse`.
+pub const MITX_FLAG_UPRIGHT_SPEAR_HOLD: u32 = 1u32 << 13u32
+/// `ItemExtras.flags` bit 14: clamp `ItemStack.processDurabilityChange` to leave `1` durability remaining (like Elytra).
+pub const MITX_FLAG_INDESTRUCTIBLE_AT_ONE: u32 = 1u32 << 14u32
 /// Bitmask of all defined `MITX_FLAG_*` bits.
-pub const MITX_FLAGS_MASK: u32 = (1u32 << 12u32) - 1u32
+pub const MITX_FLAGS_MASK: u32 = (1u32 << 15u32) - 1u32
 
 /// `ItemExtraEffect.flags` bit 0: ambient mob effect particles (beacon-style).
 pub const MITX_EFF_AMBIENT: u8 = 1u8 << 0u8

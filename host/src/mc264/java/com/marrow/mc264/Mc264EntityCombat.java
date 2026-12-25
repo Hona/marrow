@@ -85,6 +85,9 @@ final class Mc264EntityCombat {
         if (op == CombatEntityCodec.SYNC_OP_MATCH_COOKING) {
             return syncMatchCooking(srv, adapter, in, inLen, out, outCap);
         }
+        if (op == CombatEntityCodec.SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS_SNBT) {
+            return Mc264WorldOps.syncItemSetDefaultComponentsSnbt(srv, adapter, in, inLen, out, outCap);
+        }
         return -3;
     }
 

@@ -230,6 +230,12 @@ pub struct SimEntityCombatState {
     pub entity_pick_items: Vec<SimEntityPickItem>
     /// Active/recorded `entity_effect_ex` entries keyed by `(entity_id, effect_hash)`.
     pub entity_effects_ex: Vec<SimEntityEffectEx>
+    /// Active `HOOK_COMBAT_DAMAGE` extra fields (`damage_type_hash`, `direct_entity`).
+    pub combat_extra: Option<CombatDamageExtra>
+    /// Active per-entity trait scalars.
+    pub trait_scalars: Vec<SimTraitScalar>
+    /// Active per-item default-component SNBT overrides.
+    pub item_default_snbt: Vec<SimItemDefaultSnbt>
 }
 
 /// Creates an empty `SimEntityCombatState`.
@@ -242,6 +248,9 @@ pub fn SimEntityCombatState.new() -> SimEntityCombatState {
         entity_aabbs: Vec.new<SimEntityAabb>()
         entity_pick_items: Vec.new<SimEntityPickItem>()
         entity_effects_ex: Vec.new<SimEntityEffectEx>()
+        combat_extra: .None
+        trait_scalars: Vec.new<SimTraitScalar>()
+        item_default_snbt: Vec.new<SimItemDefaultSnbt>()
     }
 }
 
@@ -441,6 +450,243 @@ pub fn sim_entity_set_pick_item_locked(
     }
     if item_hash != 0u64 {
         st.entity_combat.entity_pick_items.push(SimEntityPickItem { entity_id, item_hash, meta_id })
+    }
+    true
+}
+
+/// Fixed little-endian byte size of one `MLD1` `.LivingDamaged` mailbox payload (`72` bytes).
+pub const LIVING_DAMAGED_EVENT_BYTES: u64 = wire.LIVING_DAMAGED_BYTES
+/// Exact wire byte size of a `CombatDamageExtra` payload (`16` bytes).
+pub const COMBAT_DAMAGE_EXTRA_WIRE_BYTES: u64 = 16u64
+
+/// Extra fields for the active `HOOK_COMBAT_DAMAGE` dispatch (keeps 32-byte `CombatEventInfo` unchanged).
+@derive(Copy, Eq)
+pub struct CombatDamageExtra {
+    /// `xxh64("ns:path", 0)` of `DamageSource.typeHolder()`, preserved even when a weapon item is present.
+    pub damage_type_hash: u64
+    /// `DamageSource.getDirectEntity()` (for example the arrow or projectile; `ai.ENTITY_NULL` when absent).
+    pub direct_entity: ai.EntityId
+}
+
+/// Typed server-side event passed to `pub fn on_living_damaged(ev: marrow.LivingDamagedEvent)`.
+///
+/// Fired right before `setHealth` inside `LivingEntity.actuallyHurt` and `Player.actuallyHurt`
+/// (after invulnerability frames, shield blocking, armor, magic/resistance, and absorption).
+/// Non-cancellable; does not double-fire existing `HOOK_COMBAT_DAMAGE` subscribers.
+@derive(Copy, Eq)
+pub struct LivingDamagedEvent {
+    /// Bitmask of `COMBAT_FLAG_*` flags.
+    pub flags: u32
+    /// Dimension ID of the victim.
+    pub dim: i32
+    /// Damaged `LivingEntity` ID.
+    pub victim: ai.EntityId
+    /// Causing entity (`DamageSource.getEntity()`), or `ai.ENTITY_NULL`.
+    pub attacker: ai.EntityId
+    /// Direct entity (`DamageSource.getDirectEntity()`), or `ai.ENTITY_NULL`.
+    pub direct_entity: ai.EntityId
+    /// `xxh64("ns:path", 0)` of the `DamageType`.
+    pub damage_type_hash: u64
+    /// `xxh64("ns:path", 0)` of `DamageSource.getWeaponItem()`, or `0` when empty.
+    pub weapon_hash: u64
+    /// Actual health lost (`health_before - max(0.0, health_before - post_mitigation)`).
+    pub damage: f32
+    /// Post-armor, post-magic, post-absorption damage before clamping to remaining health.
+    pub post_mitigation: f32
+    /// Victim health immediately before `setHealth`.
+    pub health_before: f32
+}
+
+/// Encodes a `LivingDamagedEvent` into a 72-byte little-endian `MLD1` v1 payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_living_damaged_event(mut dst: [u8], ev: LivingDamagedEvent) -> bool {
+    if dst.len() < wire.LIVING_DAMAGED_BYTES
+        || !std.f32.is_finite(ev.damage) || !std.f32.is_finite(ev.post_mitigation) || !std.f32.is_finite(ev.health_before)
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < wire.LIVING_DAMAGED_BYTES { dst[i] = 0u8; i += 1u64 }
+    wire.put_u32_le(mut dst, 0u64, wire.LIVING_DAMAGED_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.LIVING_DAMAGED_VERSION)
+    wire.put_u16_le(mut dst, 6u64, 0u16)
+    wire.put_u32_le(mut dst, 8u64, ev.flags)
+    wire.put_i32_le(mut dst, 12u64, ev.dim)
+    wire.put_u64_le(mut dst, 16u64, ev.victim.bits)
+    wire.put_u64_le(mut dst, 24u64, ev.attacker.bits)
+    wire.put_u64_le(mut dst, 32u64, ev.direct_entity.bits)
+    wire.put_u64_le(mut dst, 40u64, ev.damage_type_hash)
+    wire.put_u64_le(mut dst, 48u64, ev.weapon_hash)
+    wire.put_u32_le(mut dst, 56u64, ev.damage.to_bits())
+    wire.put_u32_le(mut dst, 60u64, ev.post_mitigation.to_bits())
+    wire.put_u32_le(mut dst, 64u64, ev.health_before.to_bits())
+    true
+}
+
+/// Decodes and validates a 72-byte little-endian `MLD1` v1 `LivingDamagedEvent`.
+@budget(max_heap_allocs: 0)
+pub fn decode_living_damaged_event(src: [u8]) -> Option<LivingDamagedEvent> {
+    if src.len() < wire.LIVING_DAMAGED_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(src, 0u64) != wire.LIVING_DAMAGED_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.LIVING_DAMAGED_VERSION
+        || wire.get_u16_le(src, 6u64) != 0u16
+        || wire.get_u32_le(src, 68u64) != 0u32
+    {
+        return .None
+    }
+    let dmg: f32 = f32.from_bits(wire.get_u32_le(src, 56u64))
+    let pm: f32 = f32.from_bits(wire.get_u32_le(src, 60u64))
+    let hb: f32 = f32.from_bits(wire.get_u32_le(src, 64u64))
+    if !std.f32.is_finite(dmg) || !std.f32.is_finite(pm) || !std.f32.is_finite(hb) {
+        return .None
+    }
+    .Some(LivingDamagedEvent {
+        flags: wire.get_u32_le(src, 8u64)
+        dim: wire.get_i32_le(src, 12u64)
+        victim: ai.EntityId { bits: wire.get_u64_le(src, 16u64) }
+        attacker: ai.EntityId { bits: wire.get_u64_le(src, 24u64) }
+        direct_entity: ai.EntityId { bits: wire.get_u64_le(src, 32u64) }
+        damage_type_hash: wire.get_u64_le(src, 40u64)
+        weapon_hash: wire.get_u64_le(src, 48u64)
+        damage: dmg
+        post_mitigation: pm
+        health_before: hb
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_living_damaged` runs.
+@budget(max_heap_allocs: 0)
+pub fn living_damaged_event_context(ev: LivingDamagedEvent) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_LIVING_DAMAGED.to_u16()
+    ctx.dim = ev.dim
+    ctx.flags = ev.flags
+    ctx.player_id = (ev.attacker.bits & 0xFFFF_FFFFu64).to_u32()
+    ctx.block_hash = ev.damage_type_hash
+    ctx.item_hash = ev.weapon_hash
+    ctx.damage = ev.damage
+    ctx
+}
+
+/// Returns the neutral default value for `TRAIT_STAT_*` (`1.0` for multiplicative stats, `0.0` otherwise).
+@budget(max_heap_allocs: 0)
+pub fn trait_stat_default(stat: u16) -> f32 {
+    if stat == TRAIT_STAT_SWIM_SPEED_MULT
+        || stat == TRAIT_STAT_EATING_SPEED_MULT
+        || stat == TRAIT_STAT_DRINKING_SPEED_MULT
+        || stat == TRAIT_STAT_XP_DROP_MULT
+    {
+        1.0f32
+    } else {
+        0.0f32
+    }
+}
+
+/// Validates arguments for `WorldWrite.entity_set_trait_scalar`.
+@budget(max_heap_allocs: 0)
+pub fn trait_scalar_args_ok(entity: ai.EntityId, stat: u16, value: f32) -> bool {
+    entity.bits != 0u64 && stat >= 1u16 && stat <= TRAIT_STAT_MAX && std.f32.is_finite(value)
+}
+
+/// Simulated per-entity trait scalar stored in `SimEntityCombatState`.
+@derive(Copy, Eq)
+pub struct SimTraitScalar {
+    /// Target entity ID bits.
+    pub entity_id: u64
+    /// `TRAIT_STAT_*` identifier.
+    pub stat: u16
+    /// Assigned scalar value.
+    pub value: f32
+}
+
+/// Simulated `WorldWrite.item_set_default_components_snbt` entry.
+pub struct SimItemDefaultSnbt {
+    /// Target item `xxh64("ns:path", 0)`.
+    pub item_hash: u64
+    /// Applied SNBT `DataComponentPatch` string.
+    pub snbt: str
+}
+
+/// Sets or clears the simulated `CombatDamageExtra` returned by `WorldRead.combat_damage_extra`.
+pub fn sim_set_combat_damage_extra(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    extra: Option<CombatDamageExtra>,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.entity_combat.combat_extra = extra
+    })
+}
+
+/// Locked `SimHost` handler for `WorldWrite.entity_set_trait_scalar`.
+pub fn sim_entity_set_trait_scalar_locked(
+    mut st: SimState,
+    entity: ai.EntityId,
+    stat: u16,
+    value: f32,
+) -> bool {
+    if !trait_scalar_args_ok(entity, stat, value) {
+        return false
+    }
+    let is_def: bool = value == trait_stat_default(stat)
+    let i: u64 = 0u64
+    while i < st.entity_combat.trait_scalars.len() {
+        let cur: SimTraitScalar = st.entity_combat.trait_scalars[i]
+        if cur.entity_id == entity.bits && cur.stat == stat {
+            if is_def {
+                let last: u64 = st.entity_combat.trait_scalars.len() - 1u64
+                if i != last {
+                    st.entity_combat.trait_scalars[i] = st.entity_combat.trait_scalars[last]
+                }
+                let _: Option<SimTraitScalar> = try { .Some(st.entity_combat.trait_scalars.pop()?) } catch { std.NotFound { .. } => .None }
+            } else {
+                st.entity_combat.trait_scalars[i] = SimTraitScalar { entity_id: entity.bits, stat, value }
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if !is_def {
+        st.entity_combat.trait_scalars.push(SimTraitScalar { entity_id: entity.bits, stat, value })
+    }
+    true
+}
+
+/// Locked `SimHost` handler for `WorldWrite.item_set_default_components_snbt`.
+pub fn sim_item_set_default_components_snbt_locked(
+    mut st: SimState,
+    item_hash: u64,
+    snbt: str,
+) -> bool {
+    if item_hash == 0u64 {
+        return false
+    }
+    if snbt.len() > 0u64 && !snbt_lexical_bounds_ok(snbt) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.entity_combat.item_default_snbt.len() {
+        if st.entity_combat.item_default_snbt[i].item_hash == item_hash {
+            if snbt.len() == 0u64 {
+                let last: u64 = st.entity_combat.item_default_snbt.len() - 1u64
+                if i != last {
+                    let moved: SimItemDefaultSnbt = SimItemDefaultSnbt {
+                        item_hash: st.entity_combat.item_default_snbt[last].item_hash
+                        snbt: st.entity_combat.item_default_snbt[last].snbt.clone()
+                    }
+                    st.entity_combat.item_default_snbt[i] = moved
+                }
+                let _: Option<SimItemDefaultSnbt> = try { .Some(st.entity_combat.item_default_snbt.pop()?) } catch { std.NotFound { .. } => .None }
+            } else {
+                st.entity_combat.item_default_snbt[i] = SimItemDefaultSnbt { item_hash, snbt: snbt.clone() }
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if snbt.len() > 0u64 {
+        st.entity_combat.item_default_snbt.push(SimItemDefaultSnbt { item_hash, snbt: snbt.clone() })
     }
     true
 }

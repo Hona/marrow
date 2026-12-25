@@ -206,6 +206,10 @@ public final class Mc264ItemProps {
                     ? new DoubleHighMarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, bar)
                     : new MarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, bar);
                 mbi.setNoReequipAnim(ex.hasFlag(ItemExtras.FLAG_NO_REEQUIP_ANIM));
+                mbi.setExtraRenderAndDurabilityFlags(
+                    ex.hasFlag(ItemExtras.FLAG_NO_BLOCK_TRANSFORM),
+                    ex.hasFlag(ItemExtras.FLAG_UPRIGHT_SPEAR_HOLD),
+                    ex.hasFlag(ItemExtras.FLAG_INDESTRUCTIBLE_AT_ONE));
                 bi = mbi;
             }
             net.minecraft.world.item.BlockItem reg = net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, bi);
@@ -242,6 +246,10 @@ public final class Mc264ItemProps {
             ? new MarrowProjectileItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, bar)
             : new MarrowItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, bar);
         item.setNoReequipAnim(ex.hasFlag(ItemExtras.FLAG_NO_REEQUIP_ANIM));
+        item.setExtraRenderAndDurabilityFlags(
+            ex.hasFlag(ItemExtras.FLAG_NO_BLOCK_TRANSFORM),
+            ex.hasFlag(ItemExtras.FLAG_UPRIGHT_SPEAR_HOLD),
+            ex.hasFlag(ItemExtras.FLAG_INDESTRUCTIBLE_AT_ONE));
         return net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, item);
     }
 

@@ -163,6 +163,13 @@ public final class Mc264Attributes {
         transientBySlot.clear();
         TRAITS.clear();
         activeTraitCount = 0;
+        Mc264EntityTraits.resetServer();
+    }
+
+    static int traitMaskOfId(int entityId) {
+        if (activeTraitCount == 0) return 0;
+        EntityTraitState st = TRAITS.get(Integer.valueOf(entityId));
+        return st != null ? st.merged.mask : 0;
     }
 
     static int activeTraitCount() {
@@ -227,7 +234,8 @@ public final class Mc264Attributes {
         return switch (op) {
             case WearablesCodec.SYNC_OP_ATTR_MOD_SET -> opAttrModSet(srv, adapter, in, inLen, out, outCap);
             case WearablesCodec.SYNC_OP_ATTR_MOD_REMOVE -> opAttrModRemove(srv, adapter, in, inLen, out, outCap);
-            case WearablesCodec.SYNC_OP_ENTITY_TRAITS_SET -> opEntityTraitsSet(in, inLen, out, outCap);
+            case WearablesCodec.SYNC_OP_ENTITY_TRAITS_SET -> opEntityTraitsSet(srv, adapter, in, inLen, out, outCap);
+            case WearablesCodec.SYNC_OP_ENTITY_TRAIT_SCALAR_SET -> opEntityTraitScalarSet(srv, adapter, in, inLen, out, outCap);
             case WearablesCodec.SYNC_OP_ENTITY_EQUIP_SET -> opEntityEquipSet(srv, adapter, in, inLen, out, outCap);
             case WearablesCodec.SYNC_OP_TRIGGER_CRITERION -> opTriggerCriterion(srv, adapter, in, inLen, out, outCap);
             case WearablesCodec.SYNC_OP_ATTRS_CLEAR_SLOT -> {
@@ -375,7 +383,7 @@ public final class Mc264Attributes {
         activeTraitCount = 0;
     }
 
-    private int opEntityTraitsSet(byte[] in, int inLen, byte[] out, int outCap) {
+    private int opEntityTraitsSet(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
         if (inLen != 24) return -1;
         int modSlot = WearablesCodec.le32(in, 0);
         long entityBits = WearablesCodec.le64(in, 4);
@@ -384,7 +392,28 @@ public final class Mc264Attributes {
         int fortune = WearablesCodec.le16s(in, 20);
         int looting = WearablesCodec.le16s(in, 22);
         if (entityBits == 0L) return replyBool(out, outCap, false);
-        return replyBool(out, outCap, setTraitsForTest(modSlot, (int) entityBits, setMask, clearMask, fortune, looting));
+        int eid = (int) entityBits;
+        boolean ok = setTraitsForTest(modSlot, eid, setMask, clearMask, fortune, looting);
+        if (ok) {
+            Mc264EntityTraits.syncEntityToTrackers(srv, adapter, eid);
+        }
+        return replyBool(out, outCap, ok);
+    }
+
+    private int opEntityTraitScalarSet(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 20) return -1;
+        int modSlot = WearablesCodec.le32(in, 0);
+        long entityBits = WearablesCodec.le64(in, 4);
+        int stat = WearablesCodec.le16u(in, 12);
+        int pad = WearablesCodec.le16u(in, 14);
+        float value = Float.intBitsToFloat(WearablesCodec.le32(in, 16));
+        if (entityBits == 0L || pad != 0) return replyBool(out, outCap, false);
+        int eid = (int) entityBits;
+        boolean ok = Mc264EntityTraits.setScalar(modSlot, eid, stat, value);
+        if (ok) {
+            Mc264EntityTraits.syncEntityToTrackers(srv, adapter, eid);
+        }
+        return replyBool(out, outCap, ok);
     }
 
     private int opEntityEquipMask(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
@@ -497,22 +526,30 @@ public final class Mc264Attributes {
                 }
             }
         }
-        clearTraitsForSlot(modSlot);
+        java.util.HashSet<Integer> touched = new java.util.HashSet<>(clearTraitsForSlot(modSlot));
+        touched.addAll(Mc264EntityTraits.clearScalarsForSlot(modSlot));
+        for (Integer eid : touched) {
+            Mc264EntityTraits.syncEntityToTrackers(srv, adapter, eid.intValue());
+        }
+        Mc264WorldOps.clearDefaultComponentOverridesForSlot(modSlot);
     }
 
-    static void clearTraitsForSlot(int modSlot) {
-        if (activeTraitCount == 0) return;
+    static java.util.List<Integer> clearTraitsForSlot(int modSlot) {
+        if (activeTraitCount == 0) return java.util.List.of();
         Integer mKey = Integer.valueOf(modSlot);
+        java.util.ArrayList<Integer> touched = new java.util.ArrayList<>();
         for (Map.Entry<Integer, EntityTraitState> e : TRAITS.entrySet()) {
             EntityTraitState st = e.getValue();
             synchronized (st) {
                 if (st.byMod.remove(mKey) != null) {
                     st.rebuild();
+                    touched.add(e.getKey());
                     if (st.byMod.isEmpty()) TRAITS.remove(e.getKey(), st);
                 }
             }
         }
         activeTraitCount = TRAITS.size();
+        return touched;
     }
 
     // -----------------------------------------------------------------------
@@ -526,6 +563,7 @@ public final class Mc264Attributes {
         if (activeTraitCount != 0 && TRAITS.remove(Integer.valueOf(eid)) != null) {
             activeTraitCount = TRAITS.size();
         }
+        Mc264EntityTraits.removeEntity(eid);
         Mc264Adapter ad = boundAdapter;
         if (ad != null && ad.attributes() != null && !ad.attributes().transientBySlot.isEmpty()) {
             for (Set<ModKey> set : ad.attributes().transientBySlot.values()) {
@@ -535,9 +573,16 @@ public final class Mc264Attributes {
     }
 
     private static MergedTraits traitsOf(Entity entity) {
-        if (activeTraitCount == 0 || entity == null) return null;
-        EntityTraitState st = TRAITS.get(Integer.valueOf(entity.getId()));
-        return st != null ? st.merged : null;
+        if (entity == null) return null;
+        if (activeTraitCount != 0) {
+            EntityTraitState st = TRAITS.get(Integer.valueOf(entity.getId()));
+            if (st != null) return st.merged;
+        }
+        if (Mc264EntityTraits.activeRemoteCount() != 0 && entity.level() != null && entity.level().isClientSide()) {
+            int rm = Mc264EntityTraits.remoteTraitMaskOf(entity.getId());
+            if (rm != 0) return new MergedTraits(rm, 0, 0);
+        }
+        return null;
     }
 
     /** {@code PiglinAi.isWearingSafeArmor} tailFilterReturn. */
@@ -569,7 +614,7 @@ public final class Mc264Attributes {
 
     /** {@code LivingEntity.canGlide} tailFilterReturn. */
     public static boolean filterCanGlide(boolean orig, LivingEntity entity) {
-        if (orig || activeTraitCount == 0 || entity == null) return orig;
+        if (orig || (activeTraitCount == 0 && Mc264EntityTraits.activeRemoteCount() == 0) || entity == null) return orig;
         MergedTraits t = traitsOf(entity);
         if (t == null || (t.mask & WearablesCodec.TRAIT_CAN_GLIDE) == 0) return false;
         return !entity.onGround() && !entity.isPassenger() && !entity.hasEffect(MobEffects.LEVITATION);
@@ -577,7 +622,7 @@ public final class Mc264Attributes {
 
     /** {@code LivingEntity.isLookingAtMe} tailFilterReturn (checks {@code TRAIT_GAZE_DISGUISED} on the viewer). */
     public static boolean filterIsLookingAtMe(boolean orig, LivingEntity viewer) {
-        if (!orig || activeTraitCount == 0) return orig;
+        if (!orig || (activeTraitCount == 0 && Mc264EntityTraits.activeRemoteCount() == 0)) return orig;
         MergedTraits t = traitsOf(viewer);
         return t == null || (t.mask & WearablesCodec.TRAIT_GAZE_DISGUISED) == 0;
     }

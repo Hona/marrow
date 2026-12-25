@@ -35,7 +35,19 @@ public final class WearablesCodec {
     public static final int SYNC_OP_TRIGGER_CRITERION = 311;
     public static final int SYNC_OP_ATTRS_CLEAR_SLOT = 312;
     public static final int SYNC_OP_DISPENSE_SET_RESULT = 313;
-    public static final int SYNC_OP_ATTR_END = 313;
+    public static final int SYNC_OP_ENTITY_TRAIT_SCALAR_SET = 314;
+    public static final int SYNC_OP_ATTR_END = 314;
+
+    /** Reserved S2C-only host channel replicating merged entity traits and movement/use scalars to remote clients. */
+    public static final String CHANNEL_TRAITS = "marrow:traits";
+    /** {@code xxh64("marrow:traits", 0)} used to block spoofed mod frames. */
+    public static final long CHANNEL_TRAITS_HASH = Xxh64.hash(CHANNEL_TRAITS);
+    /** Little-endian {@code "MTR1"} magic for {@link #CHANNEL_TRAITS} S2C packets. */
+    public static final int MTR1_MAGIC = 0x3152_544D;
+    public static final int MTR1_VERSION = 1;
+    public static final int MTR1_FLAG_CLEAR = 1;
+    public static final int MTR1_CLEAR_BYTES = 12;
+    public static final int MTR1_SET_BYTES = 40;
 
     public static boolean isClientSyncOp(int op) {
         return op >= SYNC_OP_CLIENT_BASE && op <= SYNC_OP_CLIENT_END;
@@ -106,7 +118,55 @@ public final class WearablesCodec {
     public static final int TRAIT_FORCE_FREEZE = 1 << 5;
     public static final int TRAIT_GAZE_DISGUISED = 1 << 6;
     public static final int TRAIT_CAN_GLIDE = 1 << 7;
-    public static final int TRAIT_MASK = 0xFF;
+    public static final int TRAIT_WALK_ON_WATER = 1 << 8;
+    public static final int TRAIT_WALK_ON_LAVA = 1 << 9;
+    public static final int TRAIT_WALK_ON_ALL_FLUIDS = 1 << 10;
+    public static final int TRAIT_SWIM_IN_AIR = 1 << 11;
+    public static final int TRAIT_SINK_IN_WATER = 1 << 12;
+    public static final int TRAIT_NO_RAIN = 1 << 13;
+    public static final int TRAIT_ALLOW_FLOATING = 1 << 14;
+    public static final int TRAIT_HIDE_EFFECT_PARTICLES = 1 << 15;
+    public static final int TRAIT_REPEL_CREEPERS = 1 << 16;
+    public static final int TRAIT_REPEL_PHANTOMS = 1 << 17;
+    public static final int TRAIT_NO_WATER_MINE_PENALTY = 1 << 18;
+    public static final int TRAIT_FLUID_WALK_MASK =
+        TRAIT_WALK_ON_WATER | TRAIT_WALK_ON_LAVA | TRAIT_WALK_ON_ALL_FLUIDS;
+    public static final int TRAIT_MASK = (1 << 19) - 1;
+
+    // --- Retained per-entity wearable stat scalars (WorldWrite.entity_set_trait_scalar) ---
+    public static final int TRAIT_STAT_SWIM_SPEED_MULT = 1;
+    public static final int TRAIT_STAT_ICE_SLIP_RESISTANCE = 2;
+    public static final int TRAIT_STAT_EATING_SPEED_MULT = 3;
+    public static final int TRAIT_STAT_DRINKING_SPEED_MULT = 4;
+    public static final int TRAIT_STAT_BONUS_INVULN_TICKS = 5;
+    public static final int TRAIT_STAT_VILLAGER_REPUTATION = 6;
+    public static final int TRAIT_STAT_FISHING_LUCK = 7;
+    public static final int TRAIT_STAT_FISHING_LURE = 8;
+    public static final int TRAIT_STAT_XP_DROP_MULT = 9;
+    public static final int TRAIT_STAT_BASE_HARVEST_TIER = 10;
+    public static final int TRAIT_STAT_NIGHT_VISION_SCALE = 11;
+    public static final int TRAIT_STAT_MAX = 11;
+
+    /** Returns the neutral default value for {@code stat} ({@code 1.0f} for multiplicative stats, {@code 0.0f} otherwise). */
+    public static float traitStatDefault(int stat) {
+        return switch (stat) {
+            case TRAIT_STAT_SWIM_SPEED_MULT,
+                 TRAIT_STAT_EATING_SPEED_MULT,
+                 TRAIT_STAT_DRINKING_SPEED_MULT,
+                 TRAIT_STAT_XP_DROP_MULT -> 1.0f;
+            default -> 0.0f;
+        };
+    }
+
+    /** Returns {@code true} when {@code channel} is the reserved {@link #CHANNEL_TRAITS} channel. */
+    public static boolean isReservedChannel(String channel) {
+        return CHANNEL_TRAITS.equals(channel);
+    }
+
+    /** Returns {@code true} when {@code chanHash} matches {@link #CHANNEL_TRAITS_HASH}. */
+    public static boolean isReservedChannelHash(long chanHash) {
+        return chanHash == CHANNEL_TRAITS_HASH;
+    }
 
     public static int le16u(byte[] b, int off) {
         return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);

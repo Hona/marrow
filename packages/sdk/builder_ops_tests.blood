@@ -48,7 +48,7 @@ priv fn builder_ops_zero_alloc_validators() {
     assert ITEM_RT_ALLOW_CONTAINER_NEST == 4u8
     assert ITEM_RT_DENY_CONTAINER_NEST == 8u8
     assert ITEM_RT_RESET_CONTAINER_NEST == 16u8
-    assert ITEM_RT_MASK == 31u8
+    assert ITEM_RT_MASK == 127u8
     assert item_runtime_props_args_ok(1u64, ITEM_RT_ALLOW_CONTAINER_NEST, 0i32)
     assert item_runtime_props_args_ok(1u64, ITEM_RT_DENY_CONTAINER_NEST | ITEM_RT_ENABLED, 0i32)
     assert item_runtime_props_args_ok(1u64, ITEM_RT_RESET_CONTAINER_NEST, 0i32)

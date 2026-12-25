@@ -646,6 +646,11 @@ public final class HostCoreRuntime {
 
     /** 1-based extended hook ID for server-side {@code .RedstoneWire} ({@code on_redstone_wire}) and host {@code RWE1} bridge. */
     public static final int EXT_HOOK_ID_REDSTONE_WIRE = 10;
+    /** 1-based extended hook ID for server-side post-mitigation {@code .LivingDamaged} ({@code on_living_damaged}). */
+    public static final int EXT_HOOK_ID_LIVING_DAMAGED = 11;
+    /** Little-endian {@code "MLD1"} magic for {@code .LivingDamaged} mailbox payloads. */
+    public static final int LIVING_DAMAGED_MAGIC = 0x3144_4C4D;
+    public static final int LIVING_DAMAGED_VERSION = 1;
 
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
@@ -7629,7 +7634,8 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_CRAFT_EVAL
             || id == EXT_HOOK_ID_BLOCK_EVENT
             || id == EXT_HOOK_ID_DISPENSE
-            || id == EXT_HOOK_ID_REDSTONE_WIRE;
+            || id == EXT_HOOK_ID_REDSTONE_WIRE
+            || id == EXT_HOOK_ID_LIVING_DAMAGED;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -8662,6 +8668,24 @@ public final class HostCoreRuntime {
         float amount,
         int flags
     ) {
+        return dispatchCombatDamageAmount(attackerId, victimId, weaponHash, weaponHash, 0L, amount, flags);
+    }
+
+    /**
+     * Dispatches {@link HostAbi#HOOK_COMBAT_DAMAGE} preserving a separate {@code damageTypeHash}
+     * (exposed via {@code EventContext.block_hash} and {@code WorldRead.combat_damage_extra}) and
+     * {@code directEntityId} in {@code HF_COMBAT_LOOT_DROPS[0..16]} without altering the 32-byte
+     * {@code CombatEventInfo} layout.
+     */
+    public float dispatchCombatDamageAmount(
+        long attackerId,
+        long victimId,
+        long weaponHash,
+        long damageTypeHash,
+        long directEntityId,
+        float amount,
+        int flags
+    ) {
         float safeAmount = Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
         if (shutdownDone || skipIfInNativeDispatch("HOOK_COMBAT_DAMAGE", HostAbi.HOOK_COMBAT_DAMAGE)) {
             return safeAmount;
@@ -8679,6 +8703,9 @@ public final class HostCoreRuntime {
             if (frame == null) {
                 return safeAmount;
             }
+            byte prevCnt = frame.getByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT);
+            long prevD0 = frame.getLong(HostAbi.HF_COMBAT_LOOT_DROPS);
+            long prevD1 = frame.getLong(HostAbi.HF_COMBAT_LOOT_DROPS + 8L);
             try {
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, attackerId);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, victimId);
@@ -8687,6 +8714,9 @@ public final class HostCoreRuntime {
                 frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, safeAmount);
                 frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) (flags & 0xFF));
                 frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) ((flags >>> 8) & 0xFFFF));
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, (byte) 2);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS, damageTypeHash);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS + 8L, directEntityId);
                 out = dispatchIfActive(HostAbi.HOOK_COMBAT_DAMAGE);
                 if (out >= 0) {
                     float rawOut = frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT);
@@ -8697,6 +8727,9 @@ public final class HostCoreRuntime {
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0L);
                 frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 0);
                 frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) 0);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, prevCnt);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS, prevD0);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS + 8L, prevD1);
             }
         }
         drainServerCommandsForActor(attackerId);
@@ -9282,6 +9315,74 @@ public final class HostCoreRuntime {
                 frame.putLong(base + 64L, s8);
             }
         }
+    }
+
+    /**
+     * Dispatches the non-cancellable server-side {@code .LivingDamaged} extended hook
+     * ({@link #EXT_HOOK_ID_LIVING_DAMAGED}) right before {@code setHealth} in {@code actuallyHurt}.
+     */
+    public void dispatchLivingDamaged(
+        int dim,
+        long victimId,
+        long attackerId,
+        long directEntityId,
+        long damageTypeHash,
+        long weaponHash,
+        float damage,
+        float postMitigation,
+        float healthBefore,
+        int flags
+    ) {
+        if (shutdownDone || !initialized || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_LIVING_DAMAGED", EXT_HOOK_ACTIVE_BIT)) {
+            return;
+        }
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return;
+            }
+            long s0 = frame.getLong(base);
+            long s1 = frame.getLong(base + 8L);
+            long s2 = frame.getLong(base + 16L);
+            long s3 = frame.getLong(base + 24L);
+            long s4 = frame.getLong(base + 32L);
+            long s5 = frame.getLong(base + 40L);
+            long s6 = frame.getLong(base + 48L);
+            long s7 = frame.getLong(base + 56L);
+            long s8 = frame.getLong(base + 64L);
+            try {
+                frame.putInt(base, LIVING_DAMAGED_MAGIC);
+                frame.putShort(base + 4L, (short) LIVING_DAMAGED_VERSION);
+                frame.putShort(base + 6L, (short) 0);
+                frame.putInt(base + 8L, flags);
+                frame.putInt(base + 12L, dim);
+                frame.putLong(base + 16L, victimId);
+                frame.putLong(base + 24L, attackerId);
+                frame.putLong(base + 32L, directEntityId);
+                frame.putLong(base + 40L, damageTypeHash);
+                frame.putLong(base + 48L, weaponHash);
+                frame.putFloat(base + 56L, Float.isFinite(damage) ? damage : 0.0f);
+                frame.putFloat(base + 60L, Float.isFinite(postMitigation) ? postMitigation : 0.0f);
+                frame.putFloat(base + 64L, Float.isFinite(healthBefore) ? healthBefore : 0.0f);
+                frame.putInt(base + 68L, 0);
+                dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_LIVING_DAMAGED));
+            } finally {
+                frame.putLong(base, s0);
+                frame.putLong(base + 8L, s1);
+                frame.putLong(base + 16L, s2);
+                frame.putLong(base + 24L, s3);
+                frame.putLong(base + 32L, s4);
+                frame.putLong(base + 40L, s5);
+                frame.putLong(base + 48L, s6);
+                frame.putLong(base + 56L, s7);
+                frame.putLong(base + 64L, s8);
+            }
+        }
+        drainServerCommandsForActor(attackerId);
     }
 
     /**
@@ -19406,7 +19507,7 @@ public final class HostCoreRuntime {
         if (shutdownDone || channel == null || channel.isEmpty() || payload == null) {
             return false;
         }
-        if (WorldIdentity.isReservedChannel(channel) || PackSyncCodec.isReservedChannel(channel)) {
+        if (WorldIdentity.isReservedChannel(channel) || PackSyncCodec.isReservedChannel(channel) || WearablesCodec.isReservedChannel(channel)) {
             diagRing.warn("NET_RESERVED_CHANNEL", "Rejected mod S2C send on reserved channel='" + channel + "'");
             return false;
         }
@@ -19540,7 +19641,7 @@ public final class HostCoreRuntime {
             drained++;
             target = (int) meta[0];
             long chanHash = meta[2];
-            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash)) {
+            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash) || WearablesCodec.isReservedChannelHash(chanHash)) {
                 diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod S2C packet targeting reserved host channel");
                 allOk = false;
                 if (target == NET_TARGET_TRACKING) { sentTracking = true; break; }
@@ -19711,7 +19812,7 @@ public final class HostCoreRuntime {
             drained++;
             int senderId = (int) meta[0];
             long chanHash = meta[2];
-            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash)) {
+            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash) || WearablesCodec.isReservedChannelHash(chanHash)) {
                 diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod C2S packet targeting reserved host channel");
                 allOk = false;
                 continue;
@@ -19923,7 +20024,7 @@ public final class HostCoreRuntime {
     public boolean registerNetChannel(String channelId) {
         if (shutdownDone || !McntDefs.isValidChannelId(channelId)
                 || WorldIdentity.isReservedChannel(channelId)
-                || PackSyncCodec.isReservedChannel(channelId)
+                || PackSyncCodec.isReservedChannel(channelId) || WearablesCodec.isReservedChannel(channelId)
                 || BulkNetScheduler.CHANNEL.equals(channelId)
                 || LossyNetTransport.CHANNEL.equals(channelId)) {
             return false;
@@ -19952,7 +20053,7 @@ public final class HostCoreRuntime {
     public boolean isNetChannelAllowed(String channelId) {
         if (channelId == null || !McntDefs.isValidChannelId(channelId)
                 || WorldIdentity.isReservedChannel(channelId)
-                || PackSyncCodec.isReservedChannel(channelId)
+                || PackSyncCodec.isReservedChannel(channelId) || WearablesCodec.isReservedChannel(channelId)
                 || BulkNetScheduler.CHANNEL.equals(channelId)
                 || LossyNetTransport.CHANNEL.equals(channelId)) {
             return false;
@@ -19984,7 +20085,7 @@ public final class HostCoreRuntime {
         if ((serverToClient && dedicatedServer)
                 || BulkNetScheduler.CHANNEL.equals(channel)
                 || LossyNetTransport.CHANNEL.equals(channel)
-                || PackSyncCodec.isReservedChannel(channel)) {
+                || PackSyncCodec.isReservedChannel(channel) || WearablesCodec.isReservedChannel(channel)) {
             return false;
         }
         final long chanHash;
@@ -19998,7 +20099,7 @@ public final class HostCoreRuntime {
                 return false;
             }
             chanHash = Xxh64.le64(wireData, 0);
-            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash)) {
+            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash) || WearablesCodec.isReservedChannelHash(chanHash)) {
                 diagRing.warn("NET_RESERVED_CHANNEL", "Rejected inbound marrow:raw frame for reserved host channel");
                 return false;
             }

@@ -6731,6 +6731,18 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if n < 25u64 || resp[0u64] == 0u8 { return .None }
         decode_cooking_match(resp[1u64..25u64])
     }
+    fn combat_damage_extra() -> Option<CombatDamageExtra> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let resp: [u8; 17] = [0u8; 17]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_COMBAT_DAMAGE_EXTRA, "", mut resp) else {
+            return .None
+        }
+        if n < 17u64 || resp[0u64] == 0u8 { return .None }
+        .Some(CombatDamageExtra {
+            damage_type_hash: wire.get_u64_le(resp, 1u64)
+            direct_entity: ai.EntityId { bits: wire.get_u64_le(resp, 9u64) }
+        })
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return false }
         let req: [u8; 20] = [0u8; 20]
@@ -9884,6 +9896,32 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         }
         let rlen: u64 = 16u64 + denied_enchant_hashes.len() * 8u64
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_SET_ENCHANT_FILTER, req[0u64..rlen])
+    }
+    fn entity_set_trait_scalar(entity: ai.EntityId, stat: u16, value: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !trait_scalar_args_ok(entity, stat, value) {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u16_le(mut req, 8u64, stat)
+        wire.put_u32_le(mut req, 12u64, value.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_TRAIT_SCALAR, req)
+    }
+    fn item_set_default_components_snbt(item_hash: u64, snbt: str) -> bool {
+        let sb: [u8] = snbt
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || item_hash == 0u64
+            || (sb.len() > 0u64 && !snbt_lexical_bounds_ok(snbt))
+        {
+            return false
+        }
+        let req: Vec<u8> = Vec.filled<u8>(12u64 + sb.len(), 0u8)
+        let rm: [u8] = req.view_of_mut()
+        wire.put_u64_le(mut rm, 0u64, item_hash)
+        wire.put_u32_le(mut rm, 8u64, sb.len().to_u32())
+        let i: u64 = 0u64
+        while i < sb.len() { rm[12u64 + i] = sb[i]; i += 1u64 }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_SET_DEFAULT_COMPONENTS_SNBT, req.view_of())
     }
 }
 

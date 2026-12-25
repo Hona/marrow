@@ -14,6 +14,8 @@ public final class CombatEntityCodec {
 
     /** Server-side single-item cooking recipe lookup ({@code WorldRead.match_cooking}). */
     public static final int SYNC_OP_MATCH_COOKING = 500;
+    /** Merge or restore a bounded SNBT {@code DataComponentPatch} on an item's default components. */
+    public static final int SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS_SNBT = 501;
 
     /** Returns {@code true} when {@code op} belongs to {@link CombatEntityCodec}'s server/common range. */
     public static boolean isCombatEntitySyncOp(int op) {

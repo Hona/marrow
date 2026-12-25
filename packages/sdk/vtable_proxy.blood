@@ -6673,6 +6673,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_match_cooking_locked(st, kind, item_hash)
         })
     }
+    fn combat_damage_extra() -> Option<CombatDamageExtra> {
+        std.sync.Shared.with_mutex<SimState, Option<CombatDamageExtra>>(s, |mut st: SimState| -> Option<CombatDamageExtra> {
+            st.entity_combat.combat_extra
+        })
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -9365,6 +9370,16 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn item_set_enchant_filter(item_hash: u64, denied_enchant_hashes: [u64], flags: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_item_set_enchant_filter_locked(mut st.builder_ops, item_hash, denied_enchant_hashes, flags)
+        })
+    }
+    fn entity_set_trait_scalar(entity: ai.EntityId, stat: u16, value: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_set_trait_scalar_locked(mut st, entity, stat, value)
+        })
+    }
+    fn item_set_default_components_snbt(item_hash: u64, snbt: str) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_item_set_default_components_snbt_locked(mut st, item_hash, snbt)
         })
     }
 

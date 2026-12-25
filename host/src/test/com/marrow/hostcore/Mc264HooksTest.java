@@ -3552,6 +3552,7 @@ public final class Mc264HooksTest {
                 c.aload(0).getfield(cdEntity, "removed", ConstantDescs.CD_boolean).ireturn());
             cb.withMethodBody("isShiftKeyDown", MethodTypeDesc.ofDescriptor("()Z"), pub, c ->
                 c.aload(0).getfield(cdEntity, "sneaking", ConstantDescs.CD_boolean).ireturn());
+            cb.withMethodBody("isInRain", MethodTypeDesc.ofDescriptor("()Z"), pub, c -> c.iconst_0().ireturn());
             cb.withMethodBody("level", MethodTypeDesc.of(cdLevel), pub, c ->
                 c.aload(0).getfield(cdEntity, "level", cdLevel).areturn());
             cb.withMethodBody("registryAccess", MethodTypeDesc.of(cdRegAccess), pub, c -> c.aconst_null().areturn());
@@ -7451,14 +7452,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 80, "expected 80 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 158,
-            "expected 158 base client target classes when agent=false, got "
+        check(serverTargets.size() == 88, "expected 88 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 166,
+            "expected 166 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 159,
-            "expected 159 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 167,
+            "expected 167 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 160, "expected 160 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 168, "expected 168 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENCHANTMENT, true), "server targets Enchantment");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ENCHANTMENT, true).size() == 3, "Enchantment has 3 common hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true), "server targets RedstoneWireBlock");
@@ -7484,8 +7485,11 @@ public final class Mc264HooksTest {
         testTerrainMaterialHooksSynthetic();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
-        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
-            "dedicated server skips ItemStack");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
+            "dedicated server targets ItemStack for common use-duration and durability hooks");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ITEM_STACK, true).stream().noneMatch(h ->
+            h.targetOwner().equals(Mc264Hooks.TOOLTIP_BRIDGE) || h.targetOwner().equals(Mc264Hooks.ITEM_TOOLTIPS)),
+            "dedicated server ItemStack hooks omit client tooltip hooks");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ITEM_STACK, false, false, false).stream().anyMatch(h ->
             h.methodName().equals("addDetailsToTooltip")
                 && h.point() == ClassFileHooker.Point.AFTER_INVOKE
@@ -7784,6 +7788,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target TerrainMaterialClassifier: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.TERRAIN_SUBDIV.equals(h.targetOwner()),
                     "dedicated server hook must not target TerrainStrandSubdivider: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.ENTITY_TRAITS_CLIENT.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264EntityTraitsClient: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
                 check(!"clampToastRightX".equals(h.targetName()),
@@ -8455,6 +8461,14 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/damagesource/DamageSource;)Z")
                                 .contains(Mc264Hooks.ENTITY_INSPECT + ".onCheckTotemDeathProtection"),
                             "patched 26.4.1 LivingEntity.checkTotemDeathProtection calls onCheckTotemDeathProtection");
+                        check(methodInvokes(patched, "getLiquidCollisionShape",
+                                "()Lnet/minecraft/world/phys/shapes/VoxelShape;")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".filterLiquidCollisionShape"),
+                            "patched 26.4.1 LivingEntity.getLiquidCollisionShape calls filterLiquidCollisionShape");
+                        check(methodInvokes(patched, "actuallyHurt",
+                                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)V")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".onLivingActuallyHurt"),
+                            "patched 26.4.1 LivingEntity.actuallyHurt calls onLivingActuallyHurt");
                         check(methodInvokes(patched, "die",
                                 "(Lnet/minecraft/world/damagesource/DamageSource;)V")
                                 .contains(Mc264Hooks.ENTITY_INSPECT + ".onLivingDie"),
@@ -9348,8 +9362,19 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 ItemStack.addDetailsToTooltip calls onAfterAppendHoverText");
                         check(invs.contains(Mc264Hooks.ITEM_TOOLTIPS + ".onBeforeAdvancedTooltip"),
                             "patched 26.4.1 ItemStack.addDetailsToTooltip calls onBeforeAdvancedTooltip");
-                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
-                            "dedicated server skips patching 26.4.1 ItemStack");
+                        byte[] srvStack = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvStack != null, "dedicated server patches 26.4.1 ItemStack common hooks");
+                        check(methodInvokes(srvStack, "getUseDuration", "(Lnet/minecraft/world/entity/LivingEntity;)I")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".filterUseDuration"),
+                            "server ItemStack.getUseDuration calls filterUseDuration");
+                        check(methodInvokes(srvStack, "processDurabilityChange",
+                                "(ILnet/minecraft/server/level/ServerLevel;Lnet/minecraft/server/level/ServerPlayer;)I")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".filterDurabilityChange"),
+                            "server ItemStack.processDurabilityChange calls filterDurabilityChange");
+                        check(!methodInvokes(srvStack, "getTooltipLines",
+                                "(Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;)Ljava/util/List;")
+                                .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onGetTooltipLines"),
+                            "server ItemStack omits client tooltip hook");
                     }
                     List<String[]> containerSigs = CONTAINER_MIRROR_HOOKS.get(internal);
                     if (containerSigs != null) {

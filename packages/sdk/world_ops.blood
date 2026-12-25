@@ -55,8 +55,12 @@ pub const ITEM_RT_DENY_CONTAINER_NEST: u8 = 1u8 << 3u8
 pub const ITEM_RT_RESET_CONTAINER_NEST: u8 = 1u8 << 4u8
 /// Bitmask of the 3 mutually exclusive runtime container-nesting bits.
 pub const ITEM_RT_CONTAINER_NEST_MASK: u8 = ITEM_RT_ALLOW_CONTAINER_NEST | ITEM_RT_DENY_CONTAINER_NEST | ITEM_RT_RESET_CONTAINER_NEST
+/// `WorldWrite.item_set_runtime_props` mask bit 5: enable indestructible-at-1-durability clamping at runtime.
+pub const ITEM_RT_INDESTRUCTIBLE_ON: u8 = 1u8 << 5u8
+/// `WorldWrite.item_set_runtime_props` mask bit 6: disable runtime indestructible-at-1-durability clamping.
+pub const ITEM_RT_INDESTRUCTIBLE_OFF: u8 = 1u8 << 6u8
 /// Bitmask of all valid `ITEM_RT_*` bits (`0` resets all runtime overrides on the item).
-pub const ITEM_RT_MASK: u8 = ITEM_RT_USE_DURATION | ITEM_RT_ENABLED | ITEM_RT_CONTAINER_NEST_MASK
+pub const ITEM_RT_MASK: u8 = ITEM_RT_USE_DURATION | ITEM_RT_ENABLED | ITEM_RT_CONTAINER_NEST_MASK | ITEM_RT_INDESTRUCTIBLE_ON | ITEM_RT_INDESTRUCTIBLE_OFF
 
 /// `WorldWrite.item_set_default_components` mask bit 0: override default `minecraft:max_stack_size` (`1..=99`).
 pub const ITEM_DEFAULT_MAX_STACK: u8 = 1u8
@@ -308,7 +312,9 @@ pub fn snbt_lexical_bounds_ok(snbt: str) -> bool {
 /// Validates arguments for `WorldWrite.item_set_runtime_props`.
 @budget(max_heap_allocs: 0)
 pub fn item_runtime_props_args_ok(item_hash: u64, mask: u8, use_duration_ticks: i32) -> bool {
-    if item_hash == 0u64 || (mask & (~ITEM_RT_MASK)) != 0u8 {
+    if item_hash == 0u64 || (mask & (~ITEM_RT_MASK)) != 0u8
+        || (mask & (ITEM_RT_INDESTRUCTIBLE_ON | ITEM_RT_INDESTRUCTIBLE_OFF)) == (ITEM_RT_INDESTRUCTIBLE_ON | ITEM_RT_INDESTRUCTIBLE_OFF)
+    {
         return false
     }
     let nest: u8 = mask & ITEM_RT_CONTAINER_NEST_MASK

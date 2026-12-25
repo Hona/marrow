@@ -13862,17 +13862,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return safeAmount;
         }
         Entity attacker = source != null ? source.getEntity() : null;
+        Entity direct = source != null ? source.getDirectEntity() : null;
         long weaponHash = 0L;
+        long dtHash = damageTypeHash(source);
         int flags = 0;
         if (source != null) {
             ItemStack weapon = source.getWeaponItem();
             if (weapon != null && !weapon.isEmpty()) {
                 weaponHash = ad.itemHash(weapon.getItem());
             } else {
-                Optional<ResourceKey<DamageType>> dtKey = source.typeHolder().unwrapKey();
-                if (dtKey.isPresent()) {
-                    weaponHash = Xxh64.hash(dtKey.get().identifier().toString());
-                }
+                weaponHash = dtHash;
             }
             flags = combatFlagsFor(source, attacker);
         }
@@ -13880,6 +13879,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             attacker != null ? liveEntityId(attacker.getId()) : 0L,
             liveEntityId(victim.getId()),
             weaponHash,
+            dtHash,
+            direct != null ? liveEntityId(direct.getId()) : 0L,
             safeAmount,
             flags
         );
@@ -13935,7 +13936,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         String channel = mp.type().id().toString();
         byte[] data = mp.data();
         ServerPlayer player = listener instanceof ServerGamePacketListenerImpl game ? game.player : null;
-        if (WorldIdentity.isReservedChannel(channel) || PackSyncCodec.CHANNEL_CFG_SYNC.equals(channel)) {
+        if (WorldIdentity.isReservedChannel(channel)
+            || PackSyncCodec.CHANNEL_CFG_SYNC.equals(channel)
+            || com.marrow.hostcore.WearablesCodec.CHANNEL_TRAITS.equals(channel)) {
             // S2C-only host channels; drop any C2S attempt without exposing it to mods.
             return true;
         }
@@ -14456,6 +14459,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return true;
         }
+        if (com.marrow.hostcore.WearablesCodec.CHANNEL_TRAITS.equals(channel)) {
+            if (ad.server == null) {
+                Mc264EntityTraits.onClientTraitsPayload(data);
+            }
+            return true;
+        }
         if (PackSyncCodec.CHANNEL_CFG_SYNC.equals(channel)) {
             if (ad.packSyncClient != null) {
                 ad.packSyncClient.onClientCfgSyncPayload(listener, data);
@@ -14959,6 +14968,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     /** Tail hook on {@code ServerEntity.addPairing(ServerPlayer)}. */
     public static void onEntityTrackStart(ServerLevel level, Entity entity, ServerPlayer watcher) {
+        Mc264EntityTraits.syncEntityToWatcher(active, entity, watcher);
         dispatchEntityTrack(true, level, entity, watcher);
     }
 
