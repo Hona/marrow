@@ -152,10 +152,12 @@ public final class DebugScreenCodec {
     public static final int OPT_BIOME_BLEND_RADIUS = 4;
     /** Read-only {@code Options.hideLightningFlash()} ({@code 0} = off, {@code 1} = on). */
     public static final int OPT_HIDE_LIGHTNING_FLASHES = 5;
+    /** Read-only {@code Options.weatherRadius()} ({@code 3..=10}, default {@code 10}). */
+    public static final int OPT_WEATHER_RADIUS = 6;
 
     /** Returns {@code true} when {@code optId} is a supported {@code OPT_*} client integer option. */
     public static boolean isKnownClientOption(int optId) {
-        return optId >= OPT_RENDER_DISTANCE && optId <= OPT_HIDE_LIGHTNING_FLASHES;
+        return optId >= OPT_RENDER_DISTANCE && optId <= OPT_WEATHER_RADIUS;
     }
 
     /**

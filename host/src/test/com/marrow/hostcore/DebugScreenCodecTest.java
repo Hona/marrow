@@ -52,11 +52,12 @@ public final class DebugScreenCodecTest {
         checkEq(3, DebugScreenCodec.OPT_PARTICLES, "OPT_PARTICLES");
         checkEq(4, DebugScreenCodec.OPT_BIOME_BLEND_RADIUS, "OPT_BIOME_BLEND_RADIUS");
         checkEq(5, DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, "OPT_HIDE_LIGHTNING_FLASHES");
-        for (int id = 1; id <= 5; id++) {
+        checkEq(6, DebugScreenCodec.OPT_WEATHER_RADIUS, "OPT_WEATHER_RADIUS");
+        for (int id = 1; id <= 6; id++) {
             check(DebugScreenCodec.isKnownClientOption(id), "known client opt " + id);
         }
         check(!DebugScreenCodec.isKnownClientOption(0), "opt 0 unknown");
-        check(!DebugScreenCodec.isKnownClientOption(6), "opt 6 unknown");
+        check(!DebugScreenCodec.isKnownClientOption(7), "opt 7 unknown");
         check(!DebugScreenCodec.isKnownClientOption(-1), "opt -1 unknown");
         check(!DebugScreenCodec.isKnownClientOption(99), "opt 99 unknown");
         for (int id = 1; id <= 4; id++) {

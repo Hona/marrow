@@ -4859,6 +4859,37 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         wire.put_u32_le(mut req, 0u64, brightness.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_LIGHTMAP_BRIGHTNESS, req)
     }
+    fn set_weather_suppress(mask: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || (mask & (~WEATHER_SUPPRESS_VALID_MASK)) != 0u32 {
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, mask)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_WEATHER_SUPPRESS, req)
+    }
+    fn set_particle_tint_rule(particle_hash: u64, mode: u8, rgb: u32, mix: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !particle_tint_rule_valid(particle_hash, mode, mix) {
+            return false
+        }
+        let req: [u8; 20] = [0u8; 20]
+        req[0u64] = mode
+        wire.put_u64_le(mut req, 4u64, particle_hash)
+        wire.put_u32_le(mut req, 12u64, rgb & 0x00FF_FFFFu32)
+        let safe_mix: f32 = if mode == PARTICLE_TINT_CLEAR { 0.0f32 } else { mix }
+        wire.put_u32_le(mut req, 16u64, safe_mix.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_PARTICLE_TINT_RULE, req)
+    }
+    fn set_client_particle_wind(ax: f32, ay: f32, az: f32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !particle_wind_valid(ax, ay, az, flags) {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut req, 0u64, flags)
+        wire.put_u32_le(mut req, 4u64, ax.to_bits())
+        wire.put_u32_le(mut req, 8u64, ay.to_bits())
+        wire.put_u32_le(mut req, 12u64, az.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_CLIENT_PARTICLE_WIND, req)
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }
         let req: [u8; 1] = [mode]

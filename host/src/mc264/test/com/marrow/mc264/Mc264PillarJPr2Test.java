@@ -68,7 +68,8 @@ public final class Mc264PillarJPr2Test {
             ClientVfxCodec.PARTICLE_FLAG_ITEM | ClientVfxCodec.PARTICLE_FLAG_BLOCK), "item+block rejected");
         check(!ClientVfxCodec.isValidClientParticleFlags(
             ClientVfxCodec.PARTICLE_FLAG_BLOCK | ClientVfxCodec.PARTICLE_FLAG_TINT), "block+tint rejected");
-        check(!ClientVfxCodec.isValidClientParticleFlags(1 << 5), "unknown flag rejected");
+        check(ClientVfxCodec.isValidClientParticleFlags(ClientVfxCodec.PARTICLE_FLAG_WIND_COUPLED), "wind-coupled flag valid");
+        check(!ClientVfxCodec.isValidClientParticleFlags(1 << 6), "unknown flag rejected");
         checkEq(0xFF70922DL, Integer.toUnsignedLong(ClientVfxCodec.rgbaToArgb(0x70922DFF)), "rgbaToArgb");
         checkEq(0x70922DFFL, Integer.toUnsignedLong(ClientVfxCodec.argbToRgba(0xFF70922D)), "argbToRgba");
 

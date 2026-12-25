@@ -565,6 +565,12 @@ pub const OP_GPU_CAMERA_MATRICES: u32 = 0x063Fu32
 pub const OP_GPU_SET_DETACHED_CAMERA: u32 = 0x0640u32
 /// Generated SDK vtable opcode for `OP_GPU_SET_LIGHTMAP_BRIGHTNESS`.
 pub const OP_GPU_SET_LIGHTMAP_BRIGHTNESS: u32 = 0x0641u32
+/// Generated SDK vtable opcode for `OP_GPU_SET_WEATHER_SUPPRESS`.
+pub const OP_GPU_SET_WEATHER_SUPPRESS: u32 = 0x0642u32
+/// Generated SDK vtable opcode for `OP_GPU_SET_PARTICLE_TINT_RULE`.
+pub const OP_GPU_SET_PARTICLE_TINT_RULE: u32 = 0x0643u32
+/// Generated SDK vtable opcode for `OP_GPU_SET_CLIENT_PARTICLE_WIND`.
+pub const OP_GPU_SET_CLIENT_PARTICLE_WIND: u32 = 0x0644u32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -1193,17 +1199,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 591u32
+pub const SDK_OP_COUNT: u32 = 594u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x5DA1D58D981A7FFFu64
+pub const SDK_SCHEMA_HASH: u64 = 0x2CEA475E2679A569u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,19,4,122,65,133,114,5,14,14,9,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,19,4,122,68,133,114,5,14,14,9,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x2CEA475E2679A569u64 => true,
         0x5DA1D58D981A7FFFu64 => true,
         0x0E4611153AE9B44Au64 => true,
         0x32DE21984CBE9946u64 => true,
@@ -1302,7 +1309,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         3u32 => 19u32,
         4u32 => 4u32,
         5u32 => 122u32,
-        6u32 => 65u32,
+        6u32 => 68u32,
         7u32 => 133u32,
         8u32 => 114u32,
         9u32 => 5u32,

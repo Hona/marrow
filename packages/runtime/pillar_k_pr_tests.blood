@@ -1,0 +1,67 @@
+namespace runtime
+
+test "pillar_k_pr_weather_tint_wind_dispatch_denial_and_slot_clear" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let b: HostBridge = HostBridge.new()
+        b.client_vfx.active_weather[0u64] = 1u64 << 5u64
+        // Clearing slot 5 via rt_lod_clear_slot MUST schedule SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT!
+        let _d: u32 = rt_lod_clear_slot(mut b, 5u32)
+        assert b.client_vfx.active_weather[0u64] == 0u64
+        assert (b.client_vfx.pending_clear_filters[0u64] & (1u64 << 5u64)) != 0u64
+
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        // Capability denial.
+        let wreq: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut wreq, 0u64, marrow.WEATHER_SUPPRESS_VALID_MASK)
+        sys.SysC.msys_mem_write(in_addr, wreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 1u32, marrow.OP_GPU_SET_WEATHER_SUPPRESS, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 1u32, marrow.OP_GPU_SET_PARTICLE_TINT_RULE, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 1u32, marrow.OP_GPU_SET_CLIENT_PARTICLE_WIND, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Valid offline dispatch + bad-arg rejection.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_WEATHER_SUPPRESS, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == 1i32
+        wire.put_u32_le(mut wreq, 0u64, 0x10u32)
+        sys.SysC.msys_mem_write(in_addr, wreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_WEATHER_SUPPRESS, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let treq: [u8; 20] = [0u8; 20]
+        treq[0u64] = marrow.PARTICLE_TINT_FIXED_RGB
+        wire.put_u64_le(mut treq, 4u64, 0xABCDu64)
+        wire.put_u32_le(mut treq, 12u64, 0x00FF_0000u32)
+        wire.put_f32_le(mut treq, 16u64, 0.5f32)
+        sys.SysC.msys_mem_write(in_addr, treq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_PARTICLE_TINT_RULE, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == 1i32
+
+        let areq: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut areq, 0u64, marrow.PARTICLE_WIND_FLAG_CLEAR_TRACKED)
+        wire.put_f32_le(mut areq, 4u64, 0.1f32)
+        wire.put_f32_le(mut areq, 8u64, 0.0f32)
+        wire.put_f32_le(mut areq, 12u64, -0.1f32)
+        sys.SysC.msys_mem_write(in_addr, areq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_CLIENT_PARTICLE_WIND, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == 1i32
+
+        // Server-hook denial.
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        sl[0u64].is_server_hook = true
+        sl[0u64].frame_addr = 0x1000u64
+        rt_box_put<HostBridge>(bh, move bx)
+        wire.put_u32_le(mut wreq, 0u64, 1u32)
+        sys.SysC.msys_mem_write(in_addr, wreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_WEATHER_SUPPRESS, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, treq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_PARTICLE_TINT_RULE, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, areq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_CLIENT_PARTICLE_WIND, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}

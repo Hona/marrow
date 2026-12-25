@@ -25,7 +25,7 @@ public final class HostCallCodec {
     //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire; 123..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options; 211..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..313 attrs/traits/equip/trigger/dispense; 314..399 reserved)
-    //   400..499 ClientVfxCodec     (400..406 client particles/filter/tint/events, 410..413 heightmap/climate/visual/item-attr; 414..499 reserved)
+    //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr; 414..499 reserved)
     //   500..599 CombatEntityCodec  (500 match_cooking; 501..599 reserved for entity/combat/projectile/brewing ops)
     //   600+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
@@ -386,8 +386,21 @@ public final class HostCallCodec {
         long cloneItemHash,
         int hostStateId,
         String className,
-        int metaFlags
-    ) {}
+        int metaFlags,
+        int mapColorId
+    ) {
+        /** Convenience constructor defaulting {@code mapColorId} to {@code 0} ({@code MapColor.NONE}). */
+        public MbxBlockEntry(
+            long blockHash,
+            long blockItemHash,
+            long cloneItemHash,
+            int hostStateId,
+            String className,
+            int metaFlags
+        ) {
+            this(blockHash, blockItemHash, cloneItemHash, hostStateId, className, metaFlags, 0);
+        }
+    }
 
     /** Per-state compact entry for {@link #encodeMbx1}. */
     public record MbxStateEntry(int blockId, int lightEmission, int stateFlags, int fluidIndex1Based) {}
@@ -493,7 +506,7 @@ public final class HostCallCodec {
             putLe32(out, p, host); p += 4;
             putLe32(out, p, blockClassOff[i]); p += 4;
             putLe32(out, p, blockClassLen[i]); p += 4;
-            putLe32(out, p, b.metaFlags() & 0x07); p += 4;
+            putLe32(out, p, (b.metaFlags() & 0x07) | ((b.mapColorId() & 0x3F) << 8)); p += 4;
         }
         for (int i = 0; i < sc; i++) {
             MbxStateEntry s = states.get(i);

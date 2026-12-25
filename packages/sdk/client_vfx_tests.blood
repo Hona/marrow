@@ -6,7 +6,7 @@ priv fn cv_check_zero_alloc_codecs() {
     assert client_particle_flags_valid(PARTICLE_FLAG_TINT | PARTICLE_FLAG_OVERRIDE_LIMITER | PARTICLE_FLAG_ALWAYS_SHOW)
     assert !client_particle_flags_valid(PARTICLE_FLAG_ITEM | PARTICLE_FLAG_BLOCK)
     assert !client_particle_flags_valid(PARTICLE_FLAG_BLOCK | PARTICLE_FLAG_TINT)
-    assert !client_particle_flags_valid(1u32 << 5u32)
+    assert !client_particle_flags_valid(1u32 << 6u32)
     assert argb_to_rgba(0xFF70922Du32) == 0x70922DFFu32
     assert rgba_to_argb(0x70922DFFu32) == 0xFF70922Du32
 

@@ -282,6 +282,8 @@ pub struct BlockMeta {
     pub light_emission: u8
     /// Bitmask of `BLOCK_META_*` flags.
     pub flags: u8
+    /// Vanilla `Block.defaultMapColor().id` (`0..=61`, `0` = `NONE`); convert with `marrow.map_color_rgb` / `map_color_argb`.
+    pub map_color_id: u8 = 0u8
 }
 
 /// Encodes `m` into a 48-byte little-endian buffer.
@@ -295,7 +297,8 @@ pub fn encode_block_meta(mut dst: [u8], m: BlockMeta) -> bool {
     wire.put_u32_le(mut dst, 40u64, m.host_state_id)
     dst[44u64] = m.light_emission
     dst[45u64] = m.flags
-    wire.put_u16_le(mut dst, 46u64, 0u16)
+    dst[46u64] = m.map_color_id & 0x3Fu8
+    dst[47u64] = 0u8
     true
 }
 
@@ -311,6 +314,7 @@ pub fn decode_block_meta(src: [u8]) -> Option<BlockMeta> {
         host_state_id: wire.get_u32_le(src, 40u64),
         light_emission: src[44u64],
         flags: src[45u64],
+        map_color_id: src[46u64] & 0x3Fu8,
     })
 }
 

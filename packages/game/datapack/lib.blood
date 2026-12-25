@@ -115,7 +115,7 @@ pub fn id_hash(id: str) -> u64 {
 /// Compiles a Minecraft data/resource pack ZIP archive into binary `.clot` sections
 /// `10..=13` (`mtag`, `mrcp`, `mmdl`, `mloc`).
 ///
-/// Seeds the 314 verified conventional `c:*` tags before overlaying archive entries,
+/// Seeds the 320 verified conventional `c:*` tags before overlaying archive entries,
 /// derives `1.7.10` `OreDictionary` aliases for `c:*` tags, evaluates `neoforge:conditions`
 /// strictly against `loaded_mods`, and normalizes `1.21.1` and `26.1.2` ingredients.
 /// On an unreadable or corrupt ZIP archive, returns empty byte vectors with a diagnostic
@@ -131,7 +131,7 @@ pub fn compile_pack_zip(
 /// Options controlling optional compilation stages in `compile_pack_zip_with_options`.
 @derive(Copy, Eq)
 pub struct CompileOptions {
-    /// Seed the 314 verified conventional `c:*` tags before overlaying archive tags.
+    /// Seed the 320 verified conventional `c:*` tags before overlaying archive tags.
     pub seed_conventional: bool,
     /// Derive `1.7.10` `OreDictionary` alias tags for `c:*` block and item tags.
     pub derive_oredict: bool,

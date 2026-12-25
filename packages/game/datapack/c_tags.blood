@@ -34,16 +34,16 @@ priv const CTG_PREFIX_WORLDGEN_BIOME: str = "data/c/tags/worldgen/biome/"
 priv const CTG_SUFFIX_JSON: str = ".json"
 
 priv const CTG_SHARED_COUNT: u64 = 93u64
-priv const CTG_BLOCK_ONLY_COUNT: u64 = 3u64
+priv const CTG_BLOCK_ONLY_COUNT: u64 = 4u64
 priv const CTG_ENTITY_TYPE_COUNT: u64 = 5u64
 priv const CTG_FLUID_COUNT: u64 = 1u64
 priv const CTG_ITEM_ONLY_COUNT: u64 = 118u64
-priv const CTG_WORLDGEN_BIOME_COUNT: u64 = 1u64
+priv const CTG_WORLDGEN_BIOME_COUNT: u64 = 6u64
 
 /// Total number of conventional `c:*` tag entries emitted by `build_conventional_c_tags`
-/// (96 block, 5 entity_type, 1 fluid, 211 item, and 1 worldgen/biome tags, sorted
+/// (97 block, 5 entity_type, 1 fluid, 211 item, and 6 worldgen/biome tags, sorted
 /// lexicographically by path).
-pub const C_TAG_COUNT: u64 = 314u64
+pub const C_TAG_COUNT: u64 = 320u64
 
 /// One generated conventional tag data-pack entry with its canonical path and JSON payload.
 pub struct CTagEntry {
@@ -488,8 +488,9 @@ priv fn ctg_shared_json(idx: u64) -> str {
 priv fn ctg_block_only_name(idx: u64) -> str {
     match idx {
         0u64 => "concrete_powders",
-        1u64 => "shulker_boxes",
-        2u64 => "villager_job_sites",
+        1u64 => "sandstone_blocks",
+        2u64 => "shulker_boxes",
+        3u64 => "villager_job_sites",
         _ => "",
     }
 }
@@ -497,8 +498,9 @@ priv fn ctg_block_only_name(idx: u64) -> str {
 priv fn ctg_block_only_json(idx: u64) -> str {
     match idx {
         0u64 => "{\"replace\":false,\"values\":[\"#minecraft:concrete_powders\"]}",
-        1u64 => "{\"replace\":false,\"values\":[\"#minecraft:shulker_boxes\"]}",
-        2u64 => "{\"replace\":false,\"values\":[\"minecraft:barrel\",\"minecraft:blast_furnace\",\"minecraft:brewing_stand\",\"minecraft:cartography_table\",\"minecraft:cauldron\",\"minecraft:composter\",\"minecraft:fletching_table\",\"minecraft:grindstone\",\"minecraft:lectern\",\"minecraft:loom\",\"minecraft:smithing_table\",\"minecraft:smoker\",\"minecraft:stonecutter\",\"minecraft:lava_cauldron\",\"minecraft:powder_snow_cauldron\",\"minecraft:water_cauldron\"]}",
+        1u64 => "{\"replace\":false,\"values\":[\"#c:sandstone/blocks\"]}",
+        2u64 => "{\"replace\":false,\"values\":[\"#minecraft:shulker_boxes\"]}",
+        3u64 => "{\"replace\":false,\"values\":[\"minecraft:barrel\",\"minecraft:blast_furnace\",\"minecraft:brewing_stand\",\"minecraft:cartography_table\",\"minecraft:cauldron\",\"minecraft:composter\",\"minecraft:fletching_table\",\"minecraft:grindstone\",\"minecraft:lectern\",\"minecraft:loom\",\"minecraft:smithing_table\",\"minecraft:smoker\",\"minecraft:stonecutter\",\"minecraft:lava_cauldron\",\"minecraft:powder_snow_cauldron\",\"minecraft:water_cauldron\"]}",
         _ => "",
     }
 }
@@ -805,14 +807,24 @@ priv fn ctg_fluid_json(idx: u64) -> str {
 
 priv fn ctg_worldgen_biome_name(idx: u64) -> str {
     match idx {
-        0u64 => "is_overworld",
+        0u64 => "climate_wet",
+        1u64 => "in_overworld",
+        2u64 => "is_overworld",
+        3u64 => "is_spooky",
+        4u64 => "is_wet",
+        5u64 => "is_windswept",
         _ => "",
     }
 }
 
 priv fn ctg_worldgen_biome_json(idx: u64) -> str {
     match idx {
-        0u64 => "{\"replace\":false,\"values\":[\"#minecraft:is_overworld\"]}",
+        0u64 => "{\"replace\":false,\"values\":[\"minecraft:swamp\",\"minecraft:mangrove_swamp\",\"minecraft:jungle\",\"minecraft:bamboo_jungle\",\"minecraft:sparse_jungle\",\"minecraft:lush_caves\"]}",
+        1u64 => "{\"replace\":false,\"values\":[\"#minecraft:is_overworld\"]}",
+        2u64 => "{\"replace\":false,\"values\":[\"#minecraft:is_overworld\"]}",
+        3u64 => "{\"replace\":false,\"values\":[\"minecraft:dark_forest\",\"minecraft:deep_dark\",\"minecraft:pale_garden\"]}",
+        4u64 => "{\"replace\":false,\"values\":[\"minecraft:swamp\",\"minecraft:mangrove_swamp\",\"minecraft:jungle\",\"minecraft:bamboo_jungle\",\"minecraft:sparse_jungle\",\"minecraft:lush_caves\",\"minecraft:mushroom_fields\"]}",
+        5u64 => "{\"replace\":false,\"values\":[\"minecraft:windswept_hills\",\"minecraft:windswept_gravelly_hills\",\"minecraft:windswept_forest\",\"minecraft:windswept_savanna\"]}",
         _ => "",
     }
 }

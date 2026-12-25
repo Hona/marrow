@@ -141,6 +141,11 @@ public final class Mc264Hooks {
     public static final String WORLD_OPS = "com/marrow/mc264/Mc264WorldOps";
     public static final String BIOME_CLIMATE = "com/marrow/mc264/Mc264BiomeClimate";
     public static final String CLIENT_PARTICLES = "com/marrow/mc264/Mc264ClientParticles";
+    public static final String WEATHER_CTRL = "com/marrow/mc264/Mc264WeatherControl";
+    public static final String CLS_WEATHER_EFFECT_RENDERER =
+        "net/minecraft/client/renderer/WeatherEffectRenderer";
+    public static final String CLS_PARTICLE_ENGINE =
+        "net/minecraft/client/particle/ParticleEngine";
     public static final String CLS_LEAVES_BLOCK = "net/minecraft/world/level/block/LeavesBlock";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
     public static final String CLS_SERVER_MAIN = "net/minecraft/server/Main";
@@ -1516,7 +1521,45 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)V",
                 Arg.aload(1), Arg.aload(2), Arg.aload(3))
         )),
+        Map.entry(CLS_WEATHER_EFFECT_RENDERER, List.of(
+            // Per-mod-slot vanilla rain/snow column suppression (Gpu.set_weather_suppress).
+            Hook.headVeto(
+                "extractRenderState",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;FLnet/minecraft/world/phys/Vec3;Lnet/minecraft/client/renderer/state/level/WeatherRenderState;)V",
+                WEATHER_CTRL, "onWeatherExtractHead",
+                "(Lnet/minecraft/client/renderer/state/level/WeatherRenderState;)Z",
+                Arg.aload(4)),
+            Hook.tail(
+                "extractRenderState",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;FLnet/minecraft/world/phys/Vec3;Lnet/minecraft/client/renderer/state/level/WeatherRenderState;)V",
+                WEATHER_CTRL, "onWeatherExtractTail",
+                "(Lnet/minecraft/client/renderer/state/level/WeatherRenderState;)V",
+                Arg.aload(4))
+        )),
+        Map.entry(CLS_PARTICLE_ENGINE, List.of(
+            // Per-mod-slot SingleQuadParticle tint rules & wind-coupled spawn tracking.
+            Hook.tailFilterReturn(
+                "createParticle",
+                "(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)Lnet/minecraft/client/particle/Particle;",
+                WEATHER_CTRL, "onParticleCreated",
+                "(Lnet/minecraft/client/particle/Particle;Lnet/minecraft/core/particles/ParticleOptions;DDD)Lnet/minecraft/client/particle/Particle;",
+                Arg.aload(1), Arg.dload(2), Arg.dload(4), Arg.dload(6))
+        )),
         Map.entry(CLS_CLIENT_LEVEL, List.of(
+            // Per-mod-slot vanilla weather splash/smoke particle and rain-sound suppression.
+            Hook.headVeto("tickWeatherEffects", "()V", WEATHER_CTRL, "onTickWeatherEffectsHead", "()Z"),
+            Hook.redirectInvoke(
+                "tickWeatherEffects", "()V",
+                InvokeMatch.all(CLS_CLIENT_LEVEL, "addParticle",
+                    "(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V"),
+                WEATHER_CTRL, "onWeatherAddParticle",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V"),
+            Hook.redirectInvoke(
+                "tickWeatherEffects", "()V",
+                InvokeMatch.all(CLS_CLIENT_LEVEL, "playLocalSound",
+                    "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FFZ)V"),
+                WEATHER_CTRL, "onWeatherPlayLocalSound",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FFZ)V"),
             // Zero-tax per-mod client particle filter & animateTick/entityTick source tracking.
             Hook.headVeto(
                 "doAddParticle",

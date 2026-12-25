@@ -1,0 +1,84 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn pr_t_zero_alloc_map_color_and_meta() -> bool {
+    // GRASS (1) = 8368696 = 0x7FB238; SAND (2) = 16247203 = 0xF7E9A3; PLANT (7) = 31744 = 0x007C00; GLOW_LICHEN (61) = 8365974 = 0x7FA796.
+    if map_color_argb(0u8, MAP_COLOR_BRIGHTNESS_NORMAL) != 0u32 { return false }
+    if map_color_argb(62u8, MAP_COLOR_BRIGHTNESS_NORMAL) != 0u32 { return false }
+    if map_color_base_rgb(1u8) != 0x7F_B238u32 { return false }
+    if map_color_base_rgb(2u8) != 0xF7_E9A3u32 { return false }
+    if map_color_base_rgb(7u8) != 0x00_7C00u32 { return false }
+    if map_color_base_rgb(61u8) != 0x7F_A796u32 { return false }
+    // SAND NORMAL: (0xF7*220/255)=213=0xD5, (0xE9*220/255)=201=0xC9, (0xA3*220/255)=140=0x8C.
+    if map_color_argb(2u8, MAP_COLOR_BRIGHTNESS_NORMAL) != 0xFFD5_C98Cu32 { return false }
+    if map_color_rgb(2u8, MAP_COLOR_BRIGHTNESS_HIGH) != 0xF7_E9A3u32 { return false }
+    let m: BlockMeta = BlockMeta {
+        block_hash: 1u64, block_item_hash: 2u64, clone_item_hash: 2u64,
+        fluid_hash: 0u64, fluid_bucket_hash: 0u64, host_state_id: 5u32,
+        light_emission: 0u8, flags: 0u8, map_color_id: 2u8,
+    }
+    let buf: [u8; 48] = [0u8; 48]
+    if !encode_block_meta(mut buf, m) { return false }
+    let .Some(dm) = decode_block_meta(buf) else { return false }
+    dm.map_color_id == 2u8 && buf[46u64] == 2u8 && buf[47u64] == 0u8
+}
+
+test "pillar_k_pr_weather_tint_wind_block_state_map_color_and_opt" {
+    assert pr_t_zero_alloc_map_color_and_meta()
+    assert client_particle_flags_valid(PARTICLE_FLAG_WIND_COUPLED)
+    assert client_particle_flags_valid(PARTICLE_FLAG_TINT | PARTICLE_FLAG_WIND_COUPLED)
+    assert !client_particle_flags_valid(1u32 << 6u32)
+
+    // WORLD_ITEM_FLAG_BLOCK_STATE allows item_hash == 0 when meta_id (state_id) != 0.
+    let wi: WorldItemInstance = WorldItemInstance {
+        item_hash: 0u64, meta_id: 42u32, display_ctx: 0u8, space: WORLD_ITEM_SPACE_WORLD,
+        block_light: 0u8, sky_light: 15u8,
+        pos: [0.5f64, 64.5f64, 0.5f64],
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        flags: WORLD_ITEM_FLAG_BLOCK_STATE | WORLD_ITEM_FLAG_BLOCK_CORNER_ORIGIN,
+        pad: 0u16,
+    }
+    assert world_item_valid(wi)
+    let wi_bad: WorldItemInstance = wi
+    wi_bad.meta_id = 0u32
+    assert !world_item_valid(wi_bad)
+
+    let s = sim_new()
+    defer sim_close(move s)
+    assert client_option_int_bounds(CLIENT_OPT_WEATHER_RADIUS) == .Some((3i32, 10i32))
+    assert !client_option_int_is_writable(CLIENT_OPT_WEATHER_RADIUS)
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+    provide { SimHost(s) } {
+        assert Ui.client_option_int_get(CLIENT_OPT_WEATHER_RADIUS) == .Some(10i32)
+        assert !Ui.client_option_int_set(CLIENT_OPT_WEATHER_RADIUS, 5i32)
+        assert Gpu.set_weather_suppress(WEATHER_SUPPRESS_RAIN_RENDER | WEATHER_SUPPRESS_RAIN_SOUND)
+        assert !Gpu.set_weather_suppress(1u32 << 8u32)
+        assert Gpu.set_particle_tint_rule(0x1234u64, PARTICLE_TINT_BIOME_WATER_LERP, 0x00B9_D3FBu32, 0.5f32)
+        assert !Gpu.set_particle_tint_rule(0u64, PARTICLE_TINT_FIXED_RGB, 0xFFFFFFu32, 0.0f32)
+        assert !Gpu.set_particle_tint_rule(0x1234u64, PARTICLE_TINT_FIXED_RGB, 0xFFFFFFu32, 1.5f32)
+        assert Gpu.set_client_particle_wind(0.05f32, 0.0f32, -0.02f32, PARTICLE_WIND_FLAG_CLEAR_TRACKED)
+        assert !Gpu.set_client_particle_wind(99.0f32, 0.0f32, 0.0f32, 0u32)
+    }
+    sim_set_client_opt_weather_radius(s, 6i32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
+    provide { SimHost(s) } {
+        assert Ui.client_option_int_get(CLIENT_OPT_WEATHER_RADIUS) == .Some(6i32)
+        assert Gpu.set_weather_suppress(WEATHER_SUPPRESS_SNOW_RENDER)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.client_vfx.weather_suppress_mask == (WEATHER_SUPPRESS_RAIN_RENDER | WEATHER_SUPPRESS_SNOW_RENDER | WEATHER_SUPPRESS_RAIN_SOUND)
+        assert st.client_vfx.tint_rules.len() == 1u64
+        assert st.client_vfx.wind_clear_count == 1u32
+    })
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+    provide { SimHost(s) } {
+        assert Gpu.set_weather_suppress(0u32)
+        assert Gpu.set_particle_tint_rule(0u64, PARTICLE_TINT_CLEAR, 0u32, 0.0f32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.client_vfx.weather_suppress_mask == WEATHER_SUPPRESS_SNOW_RENDER
+        assert st.client_vfx.tint_rules.len() == 0u64
+    })
+}

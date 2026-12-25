@@ -927,7 +927,9 @@ public final class Mc264BlockOps {
             if (clsName.isEmpty()) {
                 clsName = b.getClass().getName();
             }
-            blocks.add(new MbxBlockEntry(blockHash, blockItemHash, cloneItemHash, hostSid, clsName, metaFlags));
+            net.minecraft.world.level.material.MapColor mc = b.defaultMapColor();
+            int mapColorId = mc != null ? (mc.id & 0x3F) : 0;
+            blocks.add(new MbxBlockEntry(blockHash, blockItemHash, cloneItemHash, hostSid, clsName, metaFlags, mapColorId));
         }
 
         IdentityHashMap<Fluid, Integer> fluidIdxMap = new IdentityHashMap<>();

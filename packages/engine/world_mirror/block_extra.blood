@@ -106,6 +106,8 @@ pub struct MirroredBlockMeta {
     pub light_emission: u8
     /// Bitmask of `BLOCK_META_*` flags.
     pub flags: u8
+    /// Vanilla `Block.defaultMapColor().id` (`0..=61`, `0` = `NONE`).
+    pub map_color_id: u8 = 0u8
 }
 
 /// Crop/plant facts for one mirrored block state.
@@ -359,7 +361,9 @@ pub fn get_block_meta(facts: BlockFactsTable, extra: BlockExtraTable, state: u32
     let clone_item_hash: u64 = wire.get_u64_le(v, bo + 16u64)
     let host_raw: u32 = wire.get_u32_le(v, bo + 24u64)
     let host_state_id: u32 = if host_raw == MBX1_HOST_SELF { sid } else { host_raw }
-    let mfl: u8 = (wire.get_u32_le(v, bo + 36u64) & 0x07u32).to_u8()
+    let meta_word: u32 = wire.get_u32_le(v, bo + 36u64)
+    let mfl: u8 = (meta_word & 0x07u32).to_u8()
+    let map_color_id: u8 = ((meta_word >> 8u32) & 0x3Fu32).to_u8()
     let fl: u8 = mfl
         | (if (sfl & MBX1_STATE_HAS_FLUID) != 0u8 { BLOCK_META_HAS_FLUID } else { 0u8 })
         | (if (sfl & MBX1_STATE_FLUID_SOURCE) != 0u8 { BLOCK_META_FLUID_SOURCE } else { 0u8 })
@@ -378,6 +382,7 @@ pub fn get_block_meta(facts: BlockFactsTable, extra: BlockExtraTable, state: u32
         host_state_id,
         light_emission: light,
         flags: fl,
+        map_color_id,
     })
 }
 

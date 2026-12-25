@@ -858,6 +858,8 @@ pub const CLIENT_OPT_PARTICLES: u32 = 3u32
 pub const CLIENT_OPT_BIOME_BLEND_RADIUS: u32 = 4u32
 /// `Options.hideLightningFlash()` (`0` = off, `1` = on; strictly read-only, refused by `Ui.client_option_int_set`).
 pub const CLIENT_OPT_HIDE_LIGHTNING_FLASHES: u32 = 5u32
+/// `Options.weatherRadius()` (`3..=10`, default `10`; read-only, refused by `Ui.client_option_int_set`).
+pub const CLIENT_OPT_WEATHER_RADIUS: u32 = 6u32
 
 /// `CLIENT_OPT_PARTICLES` value matching `ParticleStatus.ALL`.
 pub const PARTICLE_STATUS_ALL: i32 = 0i32
@@ -878,6 +880,8 @@ pub fn client_option_int_bounds(opt_id: u32) -> Option<(i32, i32)> {
         .Some((0i32, 7i32))
     } else if opt_id == CLIENT_OPT_HIDE_LIGHTNING_FLASHES {
         .Some((0i32, 1i32))
+    } else if opt_id == CLIENT_OPT_WEATHER_RADIUS {
+        .Some((3i32, 10i32))
     } else {
         .None
     }

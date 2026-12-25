@@ -1,0 +1,258 @@
+namespace marrow
+
+// Vanilla weather suppression (`Gpu.set_weather_suppress`), per-particle tint rules
+// (`Gpu.set_particle_tint_rule`), wind-coupled client particles (`Gpu.set_client_particle_wind`),
+// and the exact Minecraft 26.4.1 `MapColor` palette for `BlockMeta.map_color_id`.
+
+// ---------------------------------------------------------------------------
+// `Gpu.set_weather_suppress`
+// ---------------------------------------------------------------------------
+
+/// `Gpu.set_weather_suppress` bit 0: suppress vanilla rain column rendering (`WeatherRenderState.rainColumns`).
+pub const WEATHER_SUPPRESS_RAIN_RENDER: u32 = 1u32 << 0u32
+/// `Gpu.set_weather_suppress` bit 1: suppress vanilla snow column rendering (`WeatherRenderState.snowColumns`).
+pub const WEATHER_SUPPRESS_SNOW_RENDER: u32 = 1u32 << 1u32
+/// `Gpu.set_weather_suppress` bit 2: suppress vanilla rain splash/smoke particles in `ClientLevel.tickWeatherEffects`.
+pub const WEATHER_SUPPRESS_SPLASH_PARTICLES: u32 = 1u32 << 2u32
+/// `Gpu.set_weather_suppress` bit 3: suppress vanilla `WEATHER_RAIN` / `WEATHER_RAIN_ABOVE` sounds in `ClientLevel.tickWeatherEffects`.
+pub const WEATHER_SUPPRESS_RAIN_SOUND: u32 = 1u32 << 3u32
+/// Bitmask of all valid `Gpu.set_weather_suppress` bits.
+pub const WEATHER_SUPPRESS_VALID_MASK: u32 =
+    WEATHER_SUPPRESS_RAIN_RENDER
+    | WEATHER_SUPPRESS_SNOW_RENDER
+    | WEATHER_SUPPRESS_SPLASH_PARTICLES
+    | WEATHER_SUPPRESS_RAIN_SOUND
+
+// ---------------------------------------------------------------------------
+// `Gpu.set_particle_tint_rule`
+// ---------------------------------------------------------------------------
+
+/// `Gpu.set_particle_tint_rule` mode: clear the rule for `particle_hash` (or all of this mod's rules when `particle_hash == 0`).
+pub const PARTICLE_TINT_CLEAR: u8 = 0u8
+/// `Gpu.set_particle_tint_rule` mode: tint matching `SingleQuadParticle` instances with fixed `0x00RRGGBB` `rgb`.
+pub const PARTICLE_TINT_FIXED_RGB: u8 = 1u8
+/// `Gpu.set_particle_tint_rule` mode: tint matching `SingleQuadParticle` instances with `lerp(mix, rgb, biome_water_rgb)`.
+pub const PARTICLE_TINT_BIOME_WATER_LERP: u8 = 2u8
+/// Maximum active particle tint rules stored per mod slot.
+pub const PARTICLE_TINT_MAX_RULES_PER_SLOT: u32 = 64u32
+/// Fixed wire byte length of an `OP_GPU_SET_PARTICLE_TINT_RULE` request (`20` bytes).
+pub const PARTICLE_TINT_RULE_REQ_WIRE_BYTES: u64 = 20u64
+
+/// Returns `true` when `(particle_hash, mode, mix)` is a valid `Gpu.set_particle_tint_rule` request.
+@budget(max_heap_allocs: 0)
+pub fn particle_tint_rule_valid(particle_hash: u64, mode: u8, mix: f32) -> bool {
+    if mode == PARTICLE_TINT_CLEAR {
+        return true
+    }
+    if particle_hash == 0u64 || mode > PARTICLE_TINT_BIOME_WATER_LERP {
+        return false
+    }
+    std.f32.is_finite(mix) && mix >= 0.0f32 && mix <= 1.0f32
+}
+
+// ---------------------------------------------------------------------------
+// `Gpu.set_client_particle_wind`
+// ---------------------------------------------------------------------------
+
+/// `Gpu.set_client_particle_wind` flag bit 0: remove and drop all wind-coupled particles tracked for the calling mod slot.
+pub const PARTICLE_WIND_FLAG_CLEAR_TRACKED: u32 = 1u32 << 0u32
+/// `Gpu.set_client_particle_wind` flag bit 1: invoke `ParticleEngine.clearParticles()` and drop all tracked particles.
+pub const PARTICLE_WIND_FLAG_CLEAR_ALL: u32 = 1u32 << 1u32
+/// Bitmask of all valid `Gpu.set_client_particle_wind` flags.
+pub const PARTICLE_WIND_FLAG_MASK: u32 = PARTICLE_WIND_FLAG_CLEAR_TRACKED | PARTICLE_WIND_FLAG_CLEAR_ALL
+/// Maximum wind-coupled particles tracked per mod slot.
+pub const PARTICLE_WIND_MAX_TRACKED_PER_SLOT: u32 = 1024u32
+/// Maximum lifetime (client ticks) a wind-coupled particle stays tracked.
+pub const PARTICLE_WIND_MAX_AGE_TICKS: u32 = 6000u32
+/// Maximum absolute per-tick wind acceleration component (blocks/tick^2).
+pub const PARTICLE_WIND_MAX_ACCEL: f32 = 16.0f32
+/// Fixed wire byte length of an `OP_GPU_SET_CLIENT_PARTICLE_WIND` request (`16` bytes).
+pub const PARTICLE_WIND_REQ_WIRE_BYTES: u64 = 16u64
+
+/// Returns `true` when `(ax, ay, az, flags)` is a valid `Gpu.set_client_particle_wind` request.
+@budget(max_heap_allocs: 0)
+pub fn particle_wind_valid(ax: f32, ay: f32, az: f32, flags: u32) -> bool {
+    (flags & (~PARTICLE_WIND_FLAG_MASK)) == 0u32
+        && std.f32.is_finite(ax) && std.f32.abs(ax) <= PARTICLE_WIND_MAX_ACCEL
+        && std.f32.is_finite(ay) && std.f32.abs(ay) <= PARTICLE_WIND_MAX_ACCEL
+        && std.f32.is_finite(az) && std.f32.abs(az) <= PARTICLE_WIND_MAX_ACCEL
+}
+
+/// One simulated particle tint rule recorded in `SimClientVfxState`.
+@derive(Copy, Eq)
+pub struct SimParticleTintRule {
+    /// Owning mod slot.
+    pub slot: u32
+    /// `xxh64("ns:particle", 0)`.
+    pub particle_hash: u64
+    /// `PARTICLE_TINT_FIXED_RGB` or `PARTICLE_TINT_BIOME_WATER_LERP`.
+    pub mode: u8
+    /// `0x00RRGGBB` base tint color.
+    pub rgb: u32
+    /// Biome-water blend factor in `0.0..=1.0`.
+    pub mix: f32
+}
+
+/// Applies `Gpu.set_weather_suppress` on a locked `SimState` (per-slot OR composition).
+pub fn sim_set_weather_suppress_locked(mut st: SimState, slot: u32, mask: u32) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || (mask & (~WEATHER_SUPPRESS_VALID_MASK)) != 0u32 {
+        return false
+    }
+    if mask == 0u32 {
+        let _ = st.client_vfx.weather_suppress_by_slot.remove(slot)
+    } else {
+        let _ = st.client_vfx.weather_suppress_by_slot.insert(slot, mask)
+    }
+    let acc: u32 = 0u32
+    let keys: [u32] = st.client_vfx.weather_suppress_by_slot.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if st.client_vfx.weather_suppress_by_slot.lookup(keys[i]) is .Some(m) {
+            acc = acc | m
+        }
+        i += 1u64
+    }
+    st.client_vfx.weather_suppress_mask = acc
+    true
+}
+
+/// Applies `Gpu.set_particle_tint_rule` on a locked `SimState`.
+pub fn sim_set_particle_tint_rule_locked(
+    mut st: SimState,
+    slot: u32,
+    particle_hash: u64,
+    mode: u8,
+    rgb: u32,
+    mix: f32,
+) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !particle_tint_rule_valid(particle_hash, mode, mix) {
+        return false
+    }
+    let i: u64 = st.client_vfx.tint_rules.len()
+    while i > 0u64 {
+        i -= 1u64
+        let r: SimParticleTintRule = st.client_vfx.tint_rules[i]
+        if r.slot == slot && (particle_hash == 0u64 || r.particle_hash == particle_hash) {
+            let _: Option<SimParticleTintRule> = try { .Some(st.client_vfx.tint_rules.remove(i)?) } catch { NotFound { .. } => .None }
+        }
+    }
+    if mode == PARTICLE_TINT_CLEAR {
+        return true
+    }
+    let slot_cnt: u32 = 0u32
+    let k: u64 = 0u64
+    while k < st.client_vfx.tint_rules.len() {
+        if st.client_vfx.tint_rules[k].slot == slot {
+            slot_cnt += 1u32
+        }
+        k += 1u64
+    }
+    if slot_cnt >= PARTICLE_TINT_MAX_RULES_PER_SLOT {
+        return false
+    }
+    st.client_vfx.tint_rules.push(SimParticleTintRule {
+        slot,
+        particle_hash,
+        mode,
+        rgb: rgb & 0x00FF_FFFFu32,
+        mix,
+    })
+    true
+}
+
+/// Applies `Gpu.set_client_particle_wind` on a locked `SimState`.
+pub fn sim_set_client_particle_wind_locked(
+    mut st: SimState,
+    slot: u32,
+    ax: f32,
+    ay: f32,
+    az: f32,
+    flags: u32,
+) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !particle_wind_valid(ax, ay, az, flags) {
+        return false
+    }
+    if ax == 0.0f32 && ay == 0.0f32 && az == 0.0f32 {
+        let _ = st.client_vfx.wind_by_slot.remove(slot)
+    } else {
+        let _ = st.client_vfx.wind_by_slot.insert(slot, (ax, ay, az))
+    }
+    if (flags & (PARTICLE_WIND_FLAG_CLEAR_TRACKED | PARTICLE_WIND_FLAG_CLEAR_ALL)) != 0u32 {
+        st.client_vfx.wind_clear_count += 1u32
+    }
+    true
+}
+
+/// Sets the simulated read-only `Options.weatherRadius()` value (`3..=10`, clamped) on `SimHost`.
+pub fn sim_set_client_opt_weather_radius(s: std.sync.Shared<std.sync.Mutex<SimState>>, radius: i32) {
+    let clamped: i32 = if radius < 3i32 { 3i32 } else if radius > 10i32 { 10i32 } else { radius }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.client_opt_weather_radius = clamped
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla Minecraft 26.4.1 `MapColor` palette (`BlockMeta.map_color_id`)
+// ---------------------------------------------------------------------------
+
+/// Number of defined vanilla `MapColor` IDs in Minecraft `26.4.1` (`0..=61`, `0` = `NONE`).
+pub const MAP_COLOR_COUNT: u8 = 62u8
+/// `MapColor.Brightness.LOW` (modifier `180 / 255`).
+pub const MAP_COLOR_BRIGHTNESS_LOW: u8 = 0u8
+/// `MapColor.Brightness.NORMAL` (modifier `220 / 255`).
+pub const MAP_COLOR_BRIGHTNESS_NORMAL: u8 = 1u8
+/// `MapColor.Brightness.HIGH` (modifier `255 / 255`, unscaled base color).
+pub const MAP_COLOR_BRIGHTNESS_HIGH: u8 = 2u8
+/// `MapColor.Brightness.LOWEST` (modifier `135 / 255`).
+pub const MAP_COLOR_BRIGHTNESS_LOWEST: u8 = 3u8
+
+priv const MAP_COLOR_PALETTE: [u32; 62] = [
+    0u32,        8368696u32,  16247203u32, 13092807u32, 16711680u32, 10526975u32, 10987431u32, 31744u32,
+    16777215u32, 10791096u32, 9923917u32,  7368816u32,  4210943u32,  9402184u32,  16776437u32, 14188339u32,
+    11685080u32, 6724056u32,  15066419u32, 8375321u32,  15892389u32, 5000268u32,  10066329u32, 5013401u32,
+    8339378u32,  3361970u32,  6704179u32,  6717235u32,  10040115u32, 1644825u32,  16445005u32, 6085589u32,
+    4882687u32,  55610u32,    8476209u32,  7340544u32,  13742497u32, 10441252u32, 9787244u32,  7367818u32,
+    12223780u32, 6780213u32,  10505550u32, 3746083u32,  8874850u32,  5725276u32,  8014168u32,  4996700u32,
+    4993571u32,  5001770u32,  9321518u32,  2430480u32,  12398641u32, 9715553u32,  6035741u32,  1474182u32,
+    3837580u32,  5647422u32,  1356933u32,  6579300u32,  14200723u32, 8365974u32,
+]
+
+/// Returns the unscaled `0x00RRGGBB` `MapColor.col` for `id` (`0..=61`), or `0` for `NONE` / out of range.
+@budget(max_heap_allocs: 0)
+pub fn map_color_base_rgb(id: u8) -> u32 {
+    if id == 0u8 || id >= MAP_COLOR_COUNT {
+        return 0u32
+    }
+    MAP_COLOR_PALETTE[id.to_u64()]
+}
+
+/// Returns `0x00RRGGBB` matching `MapColor.byId(id).calculateARGBColor(brightness) & 0x00FFFFFF`
+/// (exact `ARGB.scaleRGB` integer math), or `0` for `NONE` (`id == 0`) or out-of-range inputs.
+@budget(max_heap_allocs: 0)
+pub fn map_color_rgb(id: u8, brightness: u8) -> u32 {
+    let base: u32 = map_color_base_rgb(id)
+    if base == 0u32 {
+        return 0u32
+    }
+    let m: u32 = match brightness {
+        0u8 => 180u32,
+        1u8 => 220u32,
+        2u8 => 255u32,
+        3u8 => 135u32,
+        _ => return 0u32,
+    }
+    let r: u32 = (((base >> 16u32) & 0xFFu32) * m) / 255u32
+    let g: u32 = (((base >> 8u32) & 0xFFu32) * m) / 255u32
+    let b: u32 = ((base & 0xFFu32) * m) / 255u32
+    (r << 16u32) | (g << 8u32) | b
+}
+
+/// Returns `0xAARRGGBB` bit-exact with `MapColor.byId(id).calculateARGBColor(brightness)`
+/// (`0` for `NONE` or out-of-range inputs, opaque `0xFFRRGGBB` otherwise).
+@budget(max_heap_allocs: 0)
+pub fn map_color_argb(id: u8, brightness: u8) -> u32 {
+    if id == 0u8 || id >= MAP_COLOR_COUNT || brightness > MAP_COLOR_BRIGHTNESS_LOWEST {
+        return 0u32
+    }
+    0xFF00_0000u32 | map_color_rgb(id, brightness)
+}

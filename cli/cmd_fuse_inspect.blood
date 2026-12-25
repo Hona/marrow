@@ -8516,7 +8516,7 @@ test "cli_fuse_include_and_only_c_tags" {
     let expected_plus_one: u64 = 1u64 + expected_count
     let count_str: str = fmt_u64(expected_count)
     let plus_one_str: str = fmt_u64(expected_plus_one)
-    assert expected_count == 314u64
+    assert expected_count == 320u64
     assert expected_tags.len() == expected_count
 
     provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
