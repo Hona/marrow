@@ -7439,14 +7439,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 78, "expected 78 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 153,
-            "expected 153 base client target classes when agent=false, got "
+        check(serverTargets.size() == 79, "expected 79 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 155,
+            "expected 155 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 154,
-            "expected 154 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 156,
+            "expected 156 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 155, "expected 155 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 157, "expected 157 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true), "server targets RedstoneWireBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, false), "client targets RedstoneWireBlock");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true).size() == 4,
@@ -7919,6 +7919,17 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.FINALLY
                 && hook.targetName().equals("onServerStop")),
             "server hooks MinecraftServer.stopServer exit (FINALLY) with onServerStop");
+        check(HostCoreAgent.Boot.class.getName().replace('.', '/').equals(Mc264Hooks.AGENT_BOOT),
+            "AGENT_BOOT names HostCoreAgent.Boot");
+        for (boolean dedicated : new boolean[] { true, false }) {
+            String mainClass = dedicated ? Mc264Hooks.CLS_SERVER_MAIN : Mc264Hooks.CLS_CLIENT_MAIN;
+            check(Mc264Hooks.hooksFor(mainClass, dedicated).stream().anyMatch(hook ->
+                hook.methodName().equals("main")
+                    && hook.point() == ClassFileHooker.Point.REDIRECT_INVOKE
+                    && hook.targetOwner().equals(Mc264Hooks.AGENT_BOOT)
+                    && hook.targetName().equals("addGameShutdownHook")),
+                mainClass + ".main registers its shutdown hook through addGameShutdownHook");
+        }
         testFinallyHookRunsOnReturnAndThrowNotVeto();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_CHUNK_CACHE, true), "server targets ServerChunkCache");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHUNK_MAP, true), "server targets ChunkMap");
@@ -8470,6 +8481,11 @@ public final class Mc264HooksTest {
                         check(placeInv.contains(Mc264Hooks.ADAPTER + ".onBlockItemSetPlacedBy")
                                 && !placeInv.contains("net/minecraft/world/level/block/Block.setPlacedBy"),
                             "patched 26.4.1 BlockItem.place redirects Block.setPlacedBy to onBlockItemSetPlacedBy");
+                    } else if (Mc264Hooks.CLS_SERVER_MAIN.equals(internal) || Mc264Hooks.CLS_CLIENT_MAIN.equals(internal)) {
+                        Set<String> mainInv = methodInvokes(patched, "main", "([Ljava/lang/String;)V");
+                        check(mainInv.contains(Mc264Hooks.AGENT_BOOT + ".addGameShutdownHook")
+                                && !mainInv.contains("java/lang/Runtime.addShutdownHook"),
+                            "patched 26.4.1 " + internal + ".main registers its shutdown hook through HostCoreAgent.Boot");
                     } else if (Mc264Hooks.CLS_SERVER.equals(internal)) {
                         ClassModel sm = ClassFile.of().parse(patched);
                         int iBefore = -1, iSave = -1, iStop = -1, stopCalls = 0;

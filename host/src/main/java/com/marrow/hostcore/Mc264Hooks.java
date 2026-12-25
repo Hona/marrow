@@ -51,6 +51,7 @@ public final class Mc264Hooks {
     public static final String TERRAIN_MATERIAL = "com/marrow/mc264/TerrainMaterialClassifier";
     public static final String TERRAIN_SUBDIV = "com/marrow/mc264/TerrainStrandSubdivider";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
+    public static final String AGENT_BOOT = "com/marrow/hostcore/HostCoreAgent$Boot";
     public static final String ENTITY_MOVES = "com/marrow/mc264/EntityMoves";
     public static final String BULK_NET = "com/marrow/mc264/Mc264BulkNet";
     public static final String WORLD_QUERY = "com/marrow/mc264/Mc264WorldQuery";
@@ -142,6 +143,8 @@ public final class Mc264Hooks {
     public static final String CLIENT_PARTICLES = "com/marrow/mc264/Mc264ClientParticles";
     public static final String CLS_LEAVES_BLOCK = "net/minecraft/world/level/block/LeavesBlock";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
+    public static final String CLS_SERVER_MAIN = "net/minecraft/server/Main";
+    public static final String CLS_CLIENT_MAIN = "net/minecraft/client/main/Main";
     public static final String CLS_DEDICATED_SERVER = "net/minecraft/server/dedicated/DedicatedServer";
     public static final String CLS_END_PLATFORM_FEATURE = "net/minecraft/world/level/levelgen/feature/EndPlatformFeature";
     public static final String CLS_SERVER_PLACE_RECIPE = "net/minecraft/recipebook/ServerPlaceRecipe";
@@ -359,6 +362,11 @@ public final class Mc264Hooks {
     public static final String DESC_TRUNCATE_LIST = "(Ljava/util/List;I)V";
     public static final String DESC_COPY_IDENTITY_KEY_SET = "(Ljava/util/Map;)Ljava/util/Set;";
     public static final String DESC_PRUNE_STAT_TYPE_MAP = "(Lnet/minecraft/core/Registry;Ljava/util/Map;)I";
+
+    private static final Hook GAME_SHUTDOWN_HOOK = Hook.redirectInvoke(
+        "main", "([Ljava/lang/String;)V",
+        InvokeMatch.first("java/lang/Runtime", "addShutdownHook", "(Ljava/lang/Thread;)V"),
+        AGENT_BOOT, "addGameShutdownHook", "(Ljava/lang/Runtime;Ljava/lang/Thread;)V");
 
     private static Hook containerDirtyTail(String methodName, String methodDesc) {
         return Hook.tail(methodName, methodDesc, ADAPTER, "onContainerBlockEntityChanged",
@@ -1062,6 +1070,7 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/context/BlockPlaceContext;)V",
                 Arg.aload(1))
         )),
+        Map.entry(CLS_SERVER_MAIN, List.of(GAME_SHUTDOWN_HOOK)),
         Map.entry(CLS_DEDICATED_SERVER, List.of(
             // Allow MarrowBlock definitions carrying BLK_BYPASS_SPAWN_PROTECTION to bypass spawn protection.
             Hook.headVeto(
@@ -1374,6 +1383,7 @@ public final class Mc264Hooks {
     );
 
     private static final Map<String, List<Hook>> CLIENT_HOOKS = Map.ofEntries(
+        Map.entry(CLS_CLIENT_MAIN, List.of(GAME_SHUTDOWN_HOOK)),
         Map.entry(CLS_OPTIONS, List.of(
             // Append TBL_KEYBIND KeyMapping instances to Options.keyMappings (second Stream.toArray;
             // ordinal 0 builds debugKeys) before Options.load() reads options.txt.

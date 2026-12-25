@@ -1714,7 +1714,7 @@ public final class HostCoreAgent {
         private static volatile com.marrow.bridge.MarrowBridge.KeybindHook activePreviousKeybindHook;
         private static volatile Object activeAdapter;
         private static volatile Runnable activeShutdownTask;
-        private static volatile Thread activeShutdownHook;
+        private static volatile ExitHook activeShutdownHook;
         private static volatile Instrumentation activeInstrumentation;
 
         private Boot() {}
@@ -2071,13 +2071,13 @@ public final class HostCoreAgent {
             activeShutdownTask = shutdownTask;
             activeInstrumentation = inst;
 
-            Thread shutdownHook = new Thread(new Runnable() {
+            ExitHook shutdownHook = new ExitHook(new Runnable() {
                 @Override
                 public void run() {
                     shutdownTask.run();
                     clearActiveIfMatching(rtRef);
                 }
-            }, "marrow-hostcore-shutdown");
+            });
             try {
                 Runtime.getRuntime().addShutdownHook(shutdownHook);
                 activeShutdownHook = shutdownHook;
@@ -2250,10 +2250,55 @@ public final class HostCoreAgent {
             }
         }
 
+        /**
+         * Runs the shutdown hook of Minecraft on the thread of Marrow's own hook, before Marrow cleans up.
+         *
+         * <p>The JVM starts all shutdown hooks at once and waits for each of them. The one of Minecraft stops and
+         * saves the server, so mods must stay installed until it returns.
+         */
+        public static synchronized void addGameShutdownHook(Runtime jvm, Thread gameHook) {
+            ExitHook ownHook = activeShutdownHook;
+            if (ownHook == null || !ownHook.runFirst(gameHook)) {
+                jvm.addShutdownHook(gameHook);
+            }
+        }
+
+        private static final class ExitHook extends Thread {
+            private static final Thread STARTED = new Thread();
+            private final AtomicReference<Thread> gameHook = new AtomicReference<>();
+            private final Runnable cleanup;
+
+            ExitHook(Runnable cleanup) {
+                super("marrow-hostcore-shutdown");
+                this.cleanup = cleanup;
+            }
+
+            boolean runFirst(Thread hook) {
+                if (!gameHook.compareAndSet(null, hook)) {
+                    return false;
+                }
+                setName(hook.getName());
+                setUncaughtExceptionHandler(hook.getUncaughtExceptionHandler());
+                return true;
+            }
+
+            @Override
+            public void run() {
+                Thread hook = gameHook.getAndSet(STARTED);
+                try {
+                    if (hook != null) {
+                        hook.run();
+                    }
+                } finally {
+                    cleanup.run();
+                }
+            }
+        }
+
         /** Shuts down the active runtime, uninstalls the active adapter, and clears static state (idempotent). */
         public static synchronized void shutdown() {
             Runnable task = activeShutdownTask;
-            Thread hook = activeShutdownHook;
+            ExitHook hook = activeShutdownHook;
             Instrumentation inst = activeInstrumentation;
             ClassFileTransformer adapterTx = activeAdapterTransformer;
             CoreClassTransformer coreTx = activeTransformer;
@@ -2286,6 +2331,10 @@ public final class HostCoreAgent {
             activeInstrumentation = null;
             if (hook != null) {
                 try {
+                    Thread gameHook = hook.gameHook.get();
+                    if (gameHook != null) {
+                        Runtime.getRuntime().addShutdownHook(gameHook);
+                    }
                     Runtime.getRuntime().removeShutdownHook(hook);
                 } catch (IllegalStateException shutdownInProgress) {
                     System.err.println("[Marrow] Shutdown in progress while removing hook: " + shutdownInProgress);
