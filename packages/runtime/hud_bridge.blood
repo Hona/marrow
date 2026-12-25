@@ -1,7 +1,7 @@
 namespace runtime
 
 // Off-heap client HUD mirror (`MHD1`, Java -> Blood) for `Ui.client_message_next`,
-// `Ui.boss_bar`, and `Ui.sidebar_line`, plus the off-heap block-change mirror (`MBC1`,
+// `Ui.boss_bar`, `Ui.sidebar_line`, and `Ui.player_tab_entry`, plus the off-heap block-change mirror (`MBC1`,
 // Java -> Blood) for `WorldRead.block_changes`. Both travel over `DualSpscRing`
 // sideband channels published via config keys so `ABI_SCHEMA_HASH` stays unchanged.
 
@@ -9,7 +9,7 @@ namespace runtime
 pub const MHD1_MAGIC: u32 = 0x3144_484Du32
 /// Fixed byte size of the common `MHD1` record header (`magic: u32`, `op: u32`).
 pub const MHD1_HEADER_BYTES: u64 = 8u64
-/// `MHD1` opcode: clear mirrored client messages, boss bars, and sidebar lines (`8 B`).
+/// `MHD1` opcode: clear mirrored client messages, boss bars, sidebar lines, and the player tab (`8 B`).
 pub const MHD1_OP_CLEAR: u32 = 0u32
 /// `MHD1` opcode: append one displayed client message (`40 + text_len B`).
 pub const MHD1_OP_MESSAGE: u32 = 1u32
@@ -21,6 +21,10 @@ pub const MHD1_OP_SIDEBAR: u32 = 3u32
 pub const MHD1_OP_SERVER_ADDRESS: u32 = 4u32
 /// `MHD1` opcode: replace the active vanilla sign/book editor screen state (`32 B`).
 pub const MHD1_OP_SCREEN_EDITOR: u32 = 5u32
+/// `MHD1` opcode: replace the player tab list snapshot (`12 + sum(24 + text_len) B`).
+pub const MHD1_OP_PLAYER_TAB: u32 = 6u32
+/// `MHD1` opcode: replace the player tab header and footer (`16 + header_len + footer_len B`).
+pub const MHD1_OP_PLAYER_TAB_TEXT: u32 = 7u32
 /// Exact byte size of one `MHD1_OP_SCREEN_EDITOR` record.
 pub const MHD1_SCREEN_EDITOR_BYTES: u64 = 32u64
 /// `ScreenEditorState.kind`: no vanilla sign or book editor screen is open.
@@ -49,8 +53,12 @@ pub const MHD1_MSG_HEADER_BYTES: u64 = 40u64
 pub const MHD1_LIST_HEADER_BYTES: u64 = 12u64
 /// Fixed per-entry header byte size inside `MHD1_OP_BOSS_BARS` and `MHD1_OP_SIDEBAR`.
 pub const MHD1_ENTRY_HEADER_BYTES: u64 = 8u64
-/// Maximum byte size of a single `MHD1` record (`12 + 32 * (8 + 512)` = `16652`).
-pub const MHD1_MAX_RECORD_BYTES: u64 = 16652u64
+/// Fixed per-entry header byte size inside `MHD1_OP_PLAYER_TAB` (`uuid_hi: u64`, `uuid_lo: u64`, `ping: i32`, `text_len: u32`).
+pub const MHD1_PLAYER_TAB_ENTRY_HEADER_BYTES: u64 = 24u64
+/// Fixed header byte size of one `MHD1_OP_PLAYER_TAB_TEXT` record.
+pub const MHD1_PLAYER_TAB_TEXT_HEADER_BYTES: u64 = 16u64
+/// Maximum byte size of a single `MHD1` record (`12 + 80 * (24 + 512)` = `42892`).
+pub const MHD1_MAX_RECORD_BYTES: u64 = 42892u64
 
 /// Four-byte little-endian magic `"MBC1"` (`0x3143424D`) for mirrored block-change records.
 pub const MBC1_MAGIC: u32 = 0x3143_424Du32
@@ -90,6 +98,21 @@ pub struct HudSidebarEntry {
     pub text: Vec<u8>
     /// Score value (`0` for title index `0`).
     pub score: i32
+}
+
+/// One mirrored player tab list entry inside `HudMirrorState`.
+@derive(Copy, Eq)
+pub struct HudPlayerTabEntry {
+    /// Most-significant 64 bits of the entry's UUID.
+    pub uuid_hi: u64
+    /// Least-significant 64 bits of the entry's UUID.
+    pub uuid_lo: u64
+    /// Latency in milliseconds as the server reports it (negative when unknown).
+    pub ping: i32
+    /// Byte offset into `HudMirrorState.player_tab_bytes`.
+    pub text_off: u32
+    /// Valid plain UTF-8 byte length (at most `marrow.PLAYER_TAB_MAX_ENTRY_BYTES`).
+    pub text_len: u32
 }
 
 /// Mirrored active vanilla sign or book editor screen state (`MHD1_OP_SCREEN_EDITOR`).
@@ -153,6 +176,14 @@ pub struct HudMirrorState {
     pub boss_bars: Vec<HudBossBarEntry>
     /// Active scoreboard sidebar lines (`0` is title, `1..` are sorted entries; capped at `marrow.SIDEBAR_MAX_LINES`).
     pub sidebar: Vec<HudSidebarEntry>
+    /// Player tab list entries in display order (capped at `marrow.PLAYER_TAB_MAX_ENTRIES`).
+    pub player_tab: Vec<HudPlayerTabEntry>
+    /// Backing `MHD1_OP_PLAYER_TAB` record bytes referenced by `player_tab` (capacity reused across updates).
+    pub player_tab_bytes: Vec<u8>
+    /// Player tab header UTF-8 bytes (empty when unset; capped at `marrow.PLAYER_TAB_MAX_TEXT_BYTES`).
+    pub player_tab_header: Vec<u8>
+    /// Player tab footer UTF-8 bytes (empty when unset; capped at `marrow.PLAYER_TAB_MAX_TEXT_BYTES`).
+    pub player_tab_footer: Vec<u8>
     /// Connected remote server address UTF-8 bytes (empty in singleplayer/disconnected; capped at `marrow.SERVER_ADDRESS_MAX_BYTES`).
     pub server_address: Vec<u8>
     /// Currently open vanilla sign or book editor screen state (`MHD1_OP_SCREEN_EDITOR`).
@@ -183,6 +214,10 @@ pub fn rt_hud_state_new() -> HudMirrorState {
         msg_len: 0u64,
         boss_bars: Vec.new<HudBossBarEntry>(),
         sidebar: Vec.new<HudSidebarEntry>(),
+        player_tab: Vec.new<HudPlayerTabEntry>(),
+        player_tab_bytes: Vec.new<u8>(),
+        player_tab_header: Vec.new<u8>(),
+        player_tab_footer: Vec.new<u8>(),
         server_address: Vec.new<u8>(),
         editor: rt_screen_editor_none(),
         pending_text: Vec.new<PendingScreenText>(),
@@ -200,16 +235,25 @@ pub fn rt_block_change_state_new() -> BlockChangeRingState {
     }
 }
 
-/// Clears all mirrored client messages, boss bars, and sidebar lines on `b`.
+/// Clears all mirrored client messages, boss bars, sidebar lines, and the player tab on `b`.
 pub fn rt_hud_clear_local(mut b: HostBridge) {
     b.hud.messages.clear()
     b.hud.msg_head = 0u64
     b.hud.msg_len = 0u64
     b.hud.boss_bars.clear()
     b.hud.sidebar.clear()
+    rt_hud_clear_player_tab(mut b.hud)
     b.hud.server_address.clear()
     b.hud.editor = rt_screen_editor_none()
     rt_hud_clear_pending_text(mut b.hud)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_hud_clear_player_tab(mut st: HudMirrorState) {
+    st.player_tab.clear()
+    st.player_tab_bytes.clear()
+    st.player_tab_header.clear()
+    st.player_tab_footer.clear()
 }
 
 @budget(max_heap_allocs: 0)
@@ -578,6 +622,16 @@ pub fn rt_block_changes_clear_local(mut b: HostBridge) {
     b.block_changes.len = 0u64
 }
 
+// Replaces the contents of `dst` with `src`, reusing its capacity.
+priv fn rt_hud_copy_into(mut dst: Vec<u8>, src: [u8]) {
+    dst.clear()
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
 priv fn rt_hud_copy_vec(src: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
     let i: u64 = 0u64
@@ -701,6 +755,7 @@ pub fn rt_hud_apply_record(mut st: HudMirrorState, src: [u8]) -> bool {
         st.msg_len = 0u64
         st.boss_bars.clear()
         st.sidebar.clear()
+        rt_hud_clear_player_tab(mut st)
         st.server_address.clear()
         st.editor = rt_screen_editor_none()
         rt_hud_clear_pending_text(mut st)
@@ -862,6 +917,73 @@ pub fn rt_hud_apply_record(mut st: HudMirrorState, src: [u8]) -> bool {
             pos = ts + tlen
             j += 1u32
         }
+        return true
+    }
+    if op == MHD1_OP_PLAYER_TAB {
+        if src.len() < MHD1_LIST_HEADER_BYTES {
+            return false
+        }
+        let count: u32 = wire.get_u32_le(src, 8u64)
+        if count > marrow.PLAYER_TAB_MAX_ENTRIES {
+            return false
+        }
+        let cur: u64 = MHD1_LIST_HEADER_BYTES
+        let i: u32 = 0u32
+        while i < count {
+            if src.len() - cur < MHD1_PLAYER_TAB_ENTRY_HEADER_BYTES {
+                return false
+            }
+            let tlen: u64 = wire.get_u32_le(src, cur + 20u64).to_u64()
+            let ts: u64 = cur + MHD1_PLAYER_TAB_ENTRY_HEADER_BYTES
+            if tlen > marrow.PLAYER_TAB_MAX_ENTRY_BYTES.to_u64() || src.len() - ts < tlen {
+                return false
+            }
+            if tlen > 0u64 && !std.bytes.is_valid_utf8(src[ts..(ts + tlen)]) {
+                return false
+            }
+            cur = ts + tlen
+            i += 1u32
+        }
+        if cur != src.len() {
+            return false
+        }
+        st.player_tab.clear()
+        rt_hud_copy_into(mut st.player_tab_bytes, src)
+        let pos: u64 = MHD1_LIST_HEADER_BYTES
+        let j: u32 = 0u32
+        while j < count {
+            let tlen: u32 = wire.get_u32_le(src, pos + 20u64)
+            let ts: u64 = pos + MHD1_PLAYER_TAB_ENTRY_HEADER_BYTES
+            st.player_tab.push(HudPlayerTabEntry {
+                uuid_hi: wire.get_u64_le(src, pos),
+                uuid_lo: wire.get_u64_le(src, pos + 8u64),
+                ping: wire.get_i32_le(src, pos + 16u64),
+                text_off: ts.to_u32(),
+                text_len: tlen,
+            })
+            pos = ts + tlen.to_u64()
+            j += 1u32
+        }
+        return true
+    }
+    if op == MHD1_OP_PLAYER_TAB_TEXT {
+        if src.len() < MHD1_PLAYER_TAB_TEXT_HEADER_BYTES {
+            return false
+        }
+        let hard: u64 = marrow.PLAYER_TAB_MAX_TEXT_BYTES.to_u64()
+        let hlen: u64 = wire.get_u32_le(src, 8u64).to_u64()
+        let flen: u64 = wire.get_u32_le(src, 12u64).to_u64()
+        if hlen > hard || flen > hard || src.len() != MHD1_PLAYER_TAB_TEXT_HEADER_BYTES + hlen + flen {
+            return false
+        }
+        let mid: u64 = MHD1_PLAYER_TAB_TEXT_HEADER_BYTES + hlen
+        let header: [u8] = src[MHD1_PLAYER_TAB_TEXT_HEADER_BYTES..mid]
+        let footer: [u8] = src[mid..src.len()]
+        if (hlen > 0u64 && !std.bytes.is_valid_utf8(header)) || (flen > 0u64 && !std.bytes.is_valid_utf8(footer)) {
+            return false
+        }
+        rt_hud_copy_into(mut st.player_tab_header, header)
+        rt_hud_copy_into(mut st.player_tab_footer, footer)
         return true
     }
     if op == MHD1_OP_SERVER_ADDRESS {

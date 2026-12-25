@@ -251,6 +251,9 @@ public final class HostCoreRuntime {
     /** Circular data byte capacity of the off-heap client HUD mirror ring ({@code 128 KiB}). */
     public static final long HUD_MIRROR_RING_CAPACITY = 128L * 1024L;
 
+    /** Free bytes that a player tab snapshot leaves in the HUD mirror ring for messages and other records. */
+    public static final long HUD_MIRROR_PLAYER_TAB_RESERVE_BYTES = 64L * 1024L;
+
     /**
      * Native config key publishing the off-heap mirrored block-change ({@code MBC1})
      * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
@@ -11149,6 +11152,21 @@ public final class HostCoreRuntime {
         }
         synchronized (hudMsgSeqLock) {
             return hudMirror.push(buf, off, len);
+        }
+    }
+
+    /**
+     * Pushes one {@link HudBridgeCodec#MHD1_OP_PLAYER_TAB} or {@link HudBridgeCodec#MHD1_OP_PLAYER_TAB_TEXT}
+     * record into {@value #CFG_HUD_MIRROR_RING}. Servers can update the list on every tick, so it is only pushed
+     * while {@link #HUD_MIRROR_PLAYER_TAB_RESERVE_BYTES} stay free for chat and other records. Returns
+     * {@code false} when deferred, on a dedicated server, or when no active mod holds {@link HostAbi#CAP_HUD}.
+     */
+    public boolean publishPlayerTabRecord(byte[] buf, int off, int len) {
+        if (shutdownDone || !isHudMirrorActive()) {
+            return false;
+        }
+        synchronized (hudMsgSeqLock) {
+            return hudMirror.tryPush(buf, off, len, HUD_MIRROR_PLAYER_TAB_RESERVE_BYTES);
         }
     }
 

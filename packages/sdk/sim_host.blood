@@ -2143,6 +2143,18 @@ pub struct SimSidebarLine {
     pub score: i32
 }
 
+/// One simulated player tab list entry stored in `SimHudState`.
+pub struct SimPlayerTabEntry {
+    /// Plain UTF-8 entry bytes (at most `PLAYER_TAB_MAX_ENTRY_BYTES`).
+    pub text: Vec<u8>
+    /// Latency in milliseconds (negative when unknown).
+    pub ping: i32
+    /// Most-significant 64 bits of the entry's UUID.
+    pub uuid_hi: u64
+    /// Least-significant 64 bits of the entry's UUID.
+    pub uuid_lo: u64
+}
+
 /// Simulated client HUD read state for `SimHost` (`Ui.client_message_next`, `Ui.boss_bar`, `Ui.sidebar_line`).
 pub struct SimHudState {
     /// Circular buffer of retained client messages (capped at `CLIENT_MESSAGE_RING_CAP`).
@@ -2157,6 +2169,12 @@ pub struct SimHudState {
     pub boss_bars: Vec<SimBossBar>
     /// Simulated sidebar line slots indexed by `0..SIDEBAR_MAX_LINES` (`0` is title).
     pub sidebar: Vec<SimSidebarLine>
+    /// Simulated player tab list entries in display order (at most `PLAYER_TAB_MAX_ENTRIES`).
+    pub player_tab: Vec<SimPlayerTabEntry>
+    /// Simulated player tab header UTF-8 bytes (empty when unset).
+    pub player_tab_header: Vec<u8>
+    /// Simulated player tab footer UTF-8 bytes (empty when unset).
+    pub player_tab_footer: Vec<u8>
     /// Simulated connected remote server address UTF-8 bytes (empty in singleplayer/disconnected).
     pub server_address: Vec<u8>
     /// Currently open simulated vanilla sign editor `(x, y, z, front)` (`.None` when closed).
@@ -2184,6 +2202,9 @@ pub fn SimHudState.new() -> SimHudState {
         next_msg_seq: 1u64
         boss_bars: Vec.new<SimBossBar>()
         sidebar: Vec.new<SimSidebarLine>()
+        player_tab: Vec.new<SimPlayerTabEntry>()
+        player_tab_header: Vec.new<u8>()
+        player_tab_footer: Vec.new<u8>()
         server_address: Vec.new<u8>()
         sign_editor: .None
         sign_editor_lines: Vec.new<str>()

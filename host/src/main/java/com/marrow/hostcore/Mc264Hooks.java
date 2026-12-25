@@ -26,6 +26,7 @@ public final class Mc264Hooks {
     public static final String CONTAINER_SCREEN = "com/marrow/mc264/Mc264ContainerScreen";
     public static final String CONTAINER_SCREEN_ACCESS = "com/marrow/hostcore/ContainerScreenAccess";
     public static final String CREATIVE_SCREEN_ACCESS = "com/marrow/hostcore/CreativeScreenAccess";
+    public static final String PLAYER_TAB_ACCESS = "com/marrow/hostcore/PlayerTabAccess";
     public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
     public static final String BLOCK_APPEARANCE = "com/marrow/mc264/Mc264BlockAppearance";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
@@ -69,6 +70,7 @@ public final class Mc264Hooks {
     public static final String CLS_CHAT_COMPONENT = "net/minecraft/client/gui/components/ChatComponent";
     public static final String CLS_CHAT_LISTENER = "net/minecraft/client/multiplayer/chat/ChatListener";
     public static final String CLS_BOSS_HEALTH_OVERLAY = "net/minecraft/client/gui/components/BossHealthOverlay";
+    public static final String CLS_PLAYER_TAB_OVERLAY = "net/minecraft/client/gui/components/PlayerTabOverlay";
     public static final String CLS_KEYBOARD = "net/minecraft/client/KeyboardHandler";
     public static final String CLS_MOUSE = "net/minecraft/client/MouseHandler";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
@@ -928,6 +930,24 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/network/protocol/common/ClientboundUpdateTagsPacket;)V",
                 ADAPTER, "onClientTagsUpdated", "()V"),
             Hook.tail(
+                "handlePlayerInfoUpdate",
+                "(Lnet/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket;)V",
+                ADAPTER, "onPlayerTabChanged", "()V"),
+            Hook.tail(
+                "handlePlayerInfoRemove",
+                "(Lnet/minecraft/network/protocol/game/ClientboundPlayerInfoRemovePacket;)V",
+                ADAPTER, "onPlayerTabChanged", "()V"),
+            Hook.tail(
+                "handleSetPlayerTeamPacket",
+                "(Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket;)V",
+                ADAPTER, "onPlayerTabChanged", "()V"),
+            Hook.tail(
+                "handleTabListCustomisation",
+                "(Lnet/minecraft/network/protocol/game/ClientboundTabListPacket;)V",
+                ADAPTER, "onPlayerTabText",
+                "(Lnet/minecraft/network/protocol/game/ClientboundTabListPacket;)V",
+                Arg.aload(1)),
+            Hook.tail(
                 "handleLogin",
                 "(Lnet/minecraft/network/protocol/game/ClientboundLoginPacket;)V",
                 WORLD_IDENTITY_CLIENT, "onClientLogin",
@@ -1149,6 +1169,7 @@ public final class Mc264Hooks {
         java.util.Set<String> cli = new java.util.LinkedHashSet<>(srv);
         cli.addAll(CLIENT_HOOKS.keySet());
         cli.add(CLS_ABSTRACT_CONTAINER_SCREEN);
+        cli.add(CLS_PLAYER_TAB_OVERLAY);
         CLIENT_BASE_TARGETS = Set.copyOf(cli);
 
         java.util.Set<String> cliAgent = new java.util.LinkedHashSet<>(cli);
@@ -1293,6 +1314,9 @@ public final class Mc264Hooks {
         }
         if (!dedicatedServer && CLS_ABSTRACT_CONTAINER_SCREEN.equals(internalName)) {
             return patchAbstractContainerScreenAccess(classBytes, resolver);
+        }
+        if (!dedicatedServer && CLS_PLAYER_TAB_OVERLAY.equals(internalName)) {
+            return patchPlayerTabAccess(classBytes, resolver);
         }
         List<Hook> hooks = hooksFor(internalName, dedicatedServer, agentEnabled, headless);
         if (hooks.isEmpty()) {
@@ -1677,6 +1701,46 @@ public final class Mc264Hooks {
                     java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Object;"),
                     pubSynth,
                     c -> c.aload(0).getfield(cdSelf, "destroyItemSlot", cdSlot).areturn());
+            }
+        });
+    }
+
+    /** Implements {@link PlayerTabAccess} on {@code PlayerTabOverlay} with zero reflection. */
+    static byte[] patchPlayerTabAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, PLAYER_TAB_ACCESS)) {
+            return null;
+        }
+        if (!hasMethod(model, "getPlayerInfos", "()Ljava/util/List;")) {
+            throw new IllegalArgumentException(
+                "Required PlayerTabOverlay.getPlayerInfos method missing for PlayerTabAccess");
+        }
+        java.lang.constant.ClassDesc cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_PLAYER_TAB_OVERLAY);
+        java.lang.constant.ClassDesc cdAccess = java.lang.constant.ClassDesc.ofInternalName(PLAYER_TAB_ACCESS);
+        java.lang.constant.MethodTypeDesc mtdList = java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/util/List;");
+        int pubSynth = java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        java.util.List<java.lang.constant.ClassDesc> ifaces = new java.util.ArrayList<>();
+        for (java.lang.classfile.constantpool.ClassEntry ie : model.interfaces()) {
+            ifaces.add(ie.asSymbol());
+        }
+        ifaces.add(cdAccess);
+        return cf.transformClass(model, new java.lang.classfile.ClassTransform() {
+            @Override
+            public void accept(java.lang.classfile.ClassBuilder cb, java.lang.classfile.ClassElement ce) {
+                if (ce instanceof java.lang.classfile.Interfaces) {
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(java.lang.classfile.ClassBuilder cb) {
+                cb.withInterfaceSymbols(ifaces);
+                cb.withMethodBody("marrow$playerInfos", mtdList, pubSynth,
+                    c -> c.aload(0).invokevirtual(cdSelf, "getPlayerInfos", mtdList).areturn());
             }
         });
     }

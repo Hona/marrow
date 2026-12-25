@@ -3050,6 +3050,61 @@ test "issue_244_sim_host_client_hud_and_block_changes_and_codecs" {
     sim_close(move s)
 }
 
+test "player_tab_sim_host" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    assert !sim_set_player_tab_entry(s, 1u32, "gap", 0i32, 0u64, 0u64)
+    assert sim_set_player_tab_entry(s, 0u32, "[Red] Alex", 42i32, 0xAAAu64, 0xBBBu64)
+    assert sim_set_player_tab_entry(s, 1u32, "Party: 2/5", -1i32, 1u64, 2u64)
+    assert sim_set_player_tab_entry(s, 1u32, "Party: 3/5", 0i32, 1u64, 2u64)
+    assert !sim_set_player_tab_entry(s, PLAYER_TAB_MAX_ENTRIES, "OOB", 0i32, 0u64, 0u64)
+    assert sim_set_player_tab_text(s, PLAYER_TAB_HEADER, "Lobby 3\nline two")
+    assert sim_set_player_tab_text(s, PLAYER_TAB_FOOTER, "TPS 20")
+    assert !sim_set_player_tab_text(s, 2u8, "bad")
+    provide { SimHost(s) } {
+        let buf: [u8; 32] = [0u8; 32]
+        let empty: [u8; 0] = []
+        let .Some((ne, pe, he, le)) = Ui.player_tab_entry(0u32, mut empty) else { assert false; return }
+        assert ne == 10u32 && pe == 42i32 && he == 0xAAAu64 && le == 0xBBBu64
+        assert Ui.player_tab_text(PLAYER_TAB_HEADER, mut empty) == 16u32
+        let .Some((n0, p0, h0, l0)) = Ui.player_tab_entry(0u32, mut buf) else { assert false; return }
+        assert n0 == 10u32 && p0 == 42i32 && h0 == 0xAAAu64 && l0 == 0xBBBu64
+        assert std.bytes.eq(buf[0u64..10u64], "[Red] Alex")
+        let tiny: [u8; 5] = [0u8; 5]
+        let .Some((n1, p1, _, _)) = Ui.player_tab_entry(1u32, mut tiny) else { assert false; return }
+        assert n1 == 10u32 && p1 == 0i32 && std.bytes.eq(tiny, "Party")
+        assert Ui.player_tab_entry(2u32, mut buf) is .None
+        assert Ui.player_tab_text(PLAYER_TAB_HEADER, mut buf) == 16u32 && std.bytes.eq(buf[0u64..16u64], "Lobby 3\nline two")
+        assert Ui.player_tab_text(PLAYER_TAB_FOOTER, mut tiny) == 6u32 && std.bytes.eq(tiny, "TPS 2")
+        assert Ui.player_tab_text(2u8, mut buf) == 0u32
+    }
+    // A dedicated server (without `SVC_BIT_UI`) exposes no tab list.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_UI)
+    })
+    provide { SimHost(s) } {
+        let buf: [u8; 32] = [0u8; 32]
+        assert Ui.player_tab_entry(0u32, mut buf) is .None
+        assert Ui.player_tab_text(PLAYER_TAB_HEADER, mut buf) == 0u32
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+    sim_clear_player_tab(s)
+    provide { SimHost(s) } {
+        let buf: [u8; 32] = [0u8; 32]
+        assert Ui.player_tab_entry(0u32, mut buf) is .None
+        assert Ui.player_tab_text(PLAYER_TAB_FOOTER, mut buf) == 0u32
+    }
+    // Disconnect clears the list like the other HUD reads.
+    assert sim_set_player_tab_entry(s, 0u32, "Dev", 0i32, 0u64, 1u64)
+    sim_clear_client_hud(s)
+    provide { SimHost(s) } {
+        let buf: [u8; 32] = [0u8; 32]
+        assert Ui.player_tab_entry(0u32, mut buf) is .None
+    }
+    sim_close(move s)
+}
+
 test "issue_255_item_details_codecs_and_sim_host" {
     let d: ItemDetails = ItemDetails {
         max_stack: 1u32
@@ -4113,7 +4168,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 298u32
+    assert SDK_OP_COUNT == 300u32
+    assert is_compatible_sdk_schema_hash(0xBFABA0E1EF51CD97u64)
     assert is_compatible_sdk_schema_hash(0x42900D432C123407u64)
     assert is_compatible_sdk_schema_hash(0x5FFF3E4893EE68DAu64)
     assert is_compatible_sdk_schema_hash(0x657578531C4C576Au64)
