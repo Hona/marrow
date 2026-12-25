@@ -204,6 +204,10 @@ priv fn rt_audio_queue_close(mut st: AudioBridgeState, id: u32) {
 
 /// Opens a new playback stream owned by `mod_slot`, returning its non-zero handle or `0` when full.
 pub fn rt_audio_stream_open(mut b: HostBridge, mod_slot: u32) -> u32 {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return 0u32
+    }
     if mod_slot >= MAX_MOD_SLOTS {
         return 0u32
     }
@@ -265,6 +269,10 @@ pub fn rt_audio_stream_write_le(
     pcm_le: [u8],
     sample_count: u64,
 ) -> u32 {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return 0u32
+    }
     if sample_count == 0u64 || pcm_le.len() < sample_count * 2u64 {
         return 0u32
     }
@@ -322,6 +330,10 @@ pub fn rt_audio_stream_place(
     {
         return .Err(abi_vtable.SVC_ERR_BAD_ARG)
     }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return .Ok(true)
+    }
     let .Some(idx) = rt_audio_find_stream(b.audio, stream) else {
         return .Ok(false)
     }
@@ -349,6 +361,10 @@ pub fn rt_audio_stream_spread(mut b: HostBridge, mod_slot: u32, stream: u32, deg
     if !std.f32.is_finite(degrees) {
         return .Err(abi_vtable.SVC_ERR_BAD_ARG)
     }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return .Ok(true)
+    }
     let .Some(idx) = rt_audio_find_stream(b.audio, stream) else {
         return .Ok(false)
     }
@@ -371,6 +387,10 @@ pub fn rt_audio_stream_spread(mut b: HostBridge, mod_slot: u32, stream: u32, deg
 
 /// Stops and frees `stream` if and only if it is owned by `mod_slot`.
 pub fn rt_audio_stream_close(mut b: HostBridge, mod_slot: u32, stream: u32) -> bool {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
     let .Some(idx) = rt_audio_find_stream(b.audio, stream) else {
         return false
     }
@@ -798,6 +818,9 @@ priv fn rt_audio_has_pending(st: AudioBridgeState) -> bool {
 /// Retains unsent commands and PCM samples when the ring is unbound or full.
 /// Returns the number of `MAU1` records pushed.
 pub fn rt_flush_pending_audio(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u64
+    }
     if !rt_audio_has_pending(b.audio) {
         return 0u64
     }

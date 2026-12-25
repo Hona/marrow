@@ -1091,6 +1091,9 @@ priv fn bn_refresh_cfg_in(mut st: BulkNetState, key: str, val: str) {
 
 /// Drains `marrow.bulk_net_rx_ring` when allocated and bound (zero-alloc when unused).
 pub fn rt_drain_bulk_net_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u32
+    }
     let .Some(bx) = std.mem.take<Option<std.Box<BulkNetState>>>(mut b.bulk_net) else {
         return 0u32
     }
@@ -1107,6 +1110,9 @@ pub fn rt_drain_bulk_net_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
 
 /// Flushes queued `MBN1` control records into `marrow.bulk_net_tx_ring` (zero-alloc when unused).
 pub fn rt_flush_pending_bulk_net(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u64
+    }
     let .Some(bx) = std.mem.take<Option<std.Box<BulkNetState>>>(mut b.bulk_net) else {
         return 0u64
     }
@@ -1665,9 +1671,21 @@ priv fn bn_dispatch_on_bridge(
             return abi_vtable.SVC_ERR_DENIED
         }
     }
-    // Zero-alloc fast path for read/cancel/send ops when bulk net has never been initialized.
-    if b.bulk_net is .None && op != marrow.OP_NET_BULK_SUBSCRIBE {
-        if op == marrow.OP_NET_PEER_HAS_CHANNEL
+    // Fail closed without touching tx/rx rings or mutating BulkNetState during Coalesce/Forecast,
+    // and keep the zero-alloc fast path for read/cancel/send ops when uninitialized.
+    let in_sim: bool = b.sim_cmd_mode != SIM_CMD_LIVE
+    if in_sim {
+        if op == marrow.OP_NET_BULK_SUBSCRIBE
+            || op == marrow.OP_NET_BULK_SEND_PLAYER
+            || op == marrow.OP_NET_BULK_SEND_SERVER
+            || op == marrow.OP_NET_BULK_CANCEL
+        {
+            rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        }
+    }
+    if in_sim || (b.bulk_net is .None && op != marrow.OP_NET_BULK_SUBSCRIBE) {
+        if op == marrow.OP_NET_BULK_SUBSCRIBE
+            || op == marrow.OP_NET_PEER_HAS_CHANNEL
             || op == marrow.OP_NET_BULK_CANCEL
             || op == marrow.OP_NET_SHARE_ALLOWED
         {
@@ -1690,6 +1708,9 @@ priv fn bn_dispatch_on_bridge(
             let out_buf: [u8; 32] = [0u8; 32]
             let _ok: bool = marrow.encode_bulk_policy(mut out_buf, marrow.bulk_policy_default())
             return svc_reply_bytes(out_ptr, out_cap, out_buf)
+        }
+        if in_sim {
+            return abi_vtable.SVC_ERR_DENIED
         }
     }
     let mod_hash: u64 = bn_resolve_mod_hash(b, mod_slot)

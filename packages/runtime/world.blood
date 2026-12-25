@@ -612,8 +612,17 @@ priv fn rtw_is_loaded(b: HostBridge, dim: i32, cx: i32, cz: i32) -> bool {
 
 priv fn rtw_set_block(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, state_id: u32) needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
+        let mode: u8 = b.sim_cmd_mode
+        let old_state: u32 = if mode != SIM_CMD_LIVE {
+            world_mirror.get_block(b.world_mirror.chunks, dim, x, y, z)
+        } else {
+            0u32
+        }
         world_mirror.ensure_spare_pages(mut b.world_mirror.chunks, 1u64)
-        let _ok: bool = world_mirror.set_block(mut b.world_mirror.chunks, dim, x, y, z, state_id)
+        let ok: bool = world_mirror.set_block(mut b.world_mirror.chunks, dim, x, y, z, state_id)
+        if mode != SIM_CMD_LIVE && ok {
+            rt_sim_sink_record_block_before(b.sim_sink_handle, mode, dim, x, y, z, old_state, state_id)
+        }
     } else {
         let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
         b.sim.dims[idx].blocks.insert(marrow.pack_block_pos(x, y, z), state_id)
@@ -678,8 +687,17 @@ priv fn rtw_fill_box(
                 let yi: i32 = yy.to_i32()
                 let zi: i32 = zz.to_i32()
                 if live {
+                    let mode: u8 = b.sim_cmd_mode
+                    let old_state: u32 = if mode != SIM_CMD_LIVE {
+                        world_mirror.get_block(b.world_mirror.chunks, dim, xi, yi, zi)
+                    } else {
+                        0u32
+                    }
                     world_mirror.ensure_spare_pages(mut b.world_mirror.chunks, 1u64)
-                    let _ok: bool = world_mirror.set_block(mut b.world_mirror.chunks, dim, xi, yi, zi, state_id)
+                    let ok: bool = world_mirror.set_block(mut b.world_mirror.chunks, dim, xi, yi, zi, state_id)
+                    if mode != SIM_CMD_LIVE && ok {
+                        rt_sim_sink_record_block_before(b.sim_sink_handle, mode, dim, xi, yi, zi, old_state, state_id)
+                    }
                 } else {
                     let pos: u64 = marrow.pack_block_pos(xi, yi, zi)
                     b.sim.dims[sim_idx].blocks.insert(pos, state_id)
@@ -789,6 +807,9 @@ pub fn rt_stage_pending_redstone_action(
     op: u8,
     power: u8,
 ) -> bool {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return rt_sim_sink_stage_redstone(b.sim_sink_handle, b.sim_cmd_mode, dim, x, y, z, op, power)
+    }
     let clamped: u8 = if power > 15u8 { 15u8 } else { power }
     let i: u64 = 0u64
     while i < b.pending_redstone_actions.len() {
@@ -809,6 +830,9 @@ pub fn rt_stage_pending_redstone_action(
 /// Flushes queued `MRS1` redstone actions in FIFO order into `CFG_REDSTONE_ACTION_RING`
 /// (`"marrow.redstone_action_ring"`), retaining any unsent suffix when unbound or full.
 pub fn rt_flush_pending_redstone_actions(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u64
+    }
     if b.pending_redstone_actions.len() == 0u64 {
         return 0u64
     }
@@ -932,7 +956,12 @@ pub fn rt_sync_redstone_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys
 
 priv fn rtw_redstone_get(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> u8 needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
-        let _synced: u32 = rt_sync_redstone_mirror_from_bridge(mut b)
+        if b.sim_cmd_mode == SIM_CMD_FORECAST {
+            return world_mirror.redstone_override_get(b.world_mirror.redstone_overrides, dim, x, y, z) ?? 0u8
+        }
+        if b.sim_cmd_mode == SIM_CMD_LIVE {
+            let _synced: u32 = rt_sync_redstone_mirror_from_bridge(mut b)
+        }
         if world_mirror.redstone_override_get(b.redstone_watched, dim, x, y, z).is_none() {
             if b.redstone_watch_order.len() >= RT_REDSTONE_MAX_WATCHED {
                 let ev_idx: u64 = b.redstone_watch_head % RT_REDSTONE_MAX_WATCHED
@@ -1082,6 +1111,9 @@ priv fn rtw_entity_query_box(
 }
 
 priv fn rtw_player_list(b: HostBridge, mut out: [u32]) -> u32 {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u32
+    }
     if rt_bridge_uses_live_world(b) {
         let raw_ids: [u64; 256] = [0u64; 256]
         let got: u32 = world_mirror.list_player_ids(b.world_mirror.players, mut raw_ids)
@@ -1312,7 +1344,7 @@ pub fn rt_drain_port_mirror_ring(
 /// `CFG_PORT_MIRROR_RING` is removed or set to an empty string. Returns the number of port
 /// snapshots applied in this call.
 pub fn rt_sync_port_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
-    if !rt_bridge_uses_live_world(b) {
+    if b.sim_cmd_mode != SIM_CMD_LIVE || !rt_bridge_uses_live_world(b) {
         return 0u32
     }
     let (addr, len): (u64, u64) = rt_refresh_port_mirror_ring_cfg(mut b)
@@ -2282,6 +2314,9 @@ priv fn rtw_storage_transfer(
                             let room: i64 = eff_cap - desc.amount
                             let take: i64 = if left < room { left } else { room }
                             if !simulate && take > 0i64 {
+                                if b.sim_cmd_mode == SIM_CMD_FORECAST {
+                                    rt_sim_sink_record_port_slot_undo(b.sim_sink_handle, dim, x, y, z, eff_face, su16, desc)
+                                }
                                 let next_d: world_mirror.PortSlotDesc = desc
                                 next_d.kind = pkind
                                 next_d.resource_hash = slot_hash
@@ -2310,6 +2345,9 @@ priv fn rtw_storage_transfer(
                         let left: i64 = want_abs - moved_abs
                         let take: i64 = if left < desc.amount { left } else { desc.amount }
                         if !simulate && take > 0i64 {
+                            if b.sim_cmd_mode == SIM_CMD_FORECAST {
+                                rt_sim_sink_record_port_slot_undo(b.sim_sink_handle, dim, x, y, z, eff_face, su16, desc)
+                            }
                             let next_d: world_mirror.PortSlotDesc = desc
                             next_d.amount = desc.amount - take
                             if next_d.amount == 0i64 {
@@ -2325,7 +2363,12 @@ priv fn rtw_storage_transfer(
             }
         }
         let signed_moved: i64 = if signed_delta > 0i64 { moved_abs } else { -moved_abs }
-        if !simulate && signed_moved != 0i64 && rt_bridge_has_cmd_ring(b) {
+        if !simulate && signed_moved != 0i64 && b.sim_cmd_mode != SIM_CMD_LIVE {
+            if b.sim_cmd_mode == SIM_CMD_FORECAST || !rt_bridge_has_cmd_ring(b) {
+                rt_sim_sink_note_storage_mutation(b.sim_sink_handle, b.sim_cmd_mode == SIM_CMD_FORECAST)
+            }
+        }
+        if !simulate && signed_moved != 0i64 && b.sim_cmd_mode != SIM_CMD_FORECAST && rt_bridge_has_cmd_ring(b) {
             let resolved_name: str = rtw_resolve_storage_id_name(mut b, key, kind, is_raw_hash) ?? ""
             let id_raw: [u8] = resolved_name
             let max_id_len: u64 = wire.CMD_MAX_PAYLOAD_BYTES - 40u64
@@ -2615,6 +2658,10 @@ priv fn rtw_set_player_slot(
     slot: u16,
     stack: marrow.StackHandle,
 ) -> bool needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
     let su: u64 = slot.to_u64()
     if su >= world_mirror.PLAYER_INV_SLOTS {
         return false
@@ -2731,6 +2778,10 @@ priv fn rtw_set_carried(
     player_id: u32,
     stack: marrow.StackHandle,
 ) -> bool needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
     if rt_bridge_uses_live_world(b) {
         if b.player_item_details_ring_addr != 0u64 && rt_inv_gen_matches_host(b) {
             let _pid: u32 = rt_sync_player_item_details_from_bridge(mut b)
@@ -2851,6 +2902,10 @@ priv fn rtw_spawn_entity(
     height: f32,
     max_hp: f32,
 ) -> ai.EntityId needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return ai.ENTITY_NULL
+    }
     let eid: ai.EntityId = if rt_bridge_uses_live_world(b) {
         rt_next_transient_entity_id(mut b)
     } else {
@@ -2909,7 +2964,7 @@ priv fn rtw_drop_item(
     if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_DROP_ITEM) {
         return ai.ENTITY_NULL
     }
-    if rt_bridge_has_cmd_ring(b) {
+    if rt_bridge_has_cmd_ring(b) || b.sim_cmd_mode == SIM_CMD_FORECAST {
         let payload: [u8; 32] = [0u8; 32]
         wire.put_u16_le(mut payload, 0u64, (dim & 0xFFFFi32).to_u16())
         wire.put_u16_le(mut payload, 2u64, 1u16)
@@ -3122,6 +3177,10 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         let b_sl7: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx7)
         if rt_bridge_uses_live_world(b_sl7[0u64]) {
             let clamped: u8 = if power > 15u8 { 15u8 } else { power }
+            if b_sl7[0u64].sim_cmd_mode == SIM_CMD_FORECAST {
+                let prev: Option<u8> = world_mirror.redstone_override_get(b_sl7[0u64].world_mirror.redstone_overrides, dim, x, y, z)
+                rt_sim_sink_record_redstone_undo(b_sl7[0u64].sim_sink_handle, dim, x, y, z, prev)
+            }
             let _ok: bool = world_mirror.redstone_override_set(mut b_sl7[0u64].world_mirror.redstone_overrides, dim, x, y, z, clamped)
             if rt_stage_pending_redstone_action(mut b_sl7[0u64], dim, x, y, z, RT_REDSTONE_OP_SET, clamped) {
                 let _fl: u64 = rt_flush_pending_redstone_actions(mut b_sl7[0u64])
@@ -3872,6 +3931,10 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         let b_bx35: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx35)
         let b_sl35: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx35)
+        if b_sl35[0u64].sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(b_sl35[0u64].sim_sink_handle)
+            return false
+        }
         let ok: bool = if rt_bridge_uses_live_world(b_sl35[0u64]) {
             let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b_sl35[0u64])
             let removed: bool = world_mirror.remove_entity(mut b_sl35[0u64].world_mirror.entities, id.bits)
@@ -4251,6 +4314,14 @@ pub fn rtw_port_sync_state_for(
     if clamped > 0i64 && resource_hash == 0u64 {
         return false
     }
+    // Match PortBus.register_port empty-slot normalization and skip no-op re-registration
+    // so idle mods do not bump PortBus.generation() or reset the catch-up quiet window.
+    let keep_identity: bool = clamped > 0i64 || (cur.flags & world_mirror.PORT_SLOT_FILTERED) != 0u32
+    let clean_hash: u64 = if keep_identity { resource_hash } else { 0u64 }
+    let clean_meta: u32 = if keep_identity { meta_id } else { 0u32 }
+    if cur.amount == clamped && cur.resource_hash == clean_hash && cur.meta_id == clean_meta {
+        return true
+    }
     let ok: bool = world_mirror.PortBus.register_port(
         mut b.port_bus,
         key,
@@ -4552,6 +4623,10 @@ priv fn rtw_player_effect(
     let live: bool = rt_bridge_uses_live_world(b)
     if live && resolved_eff_id == 0u16 {
         return false
+    }
+    if b.sim_cmd_mode == SIM_CMD_FORECAST {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return true
     }
     let cmd_entity_id: u32 = (player_entity_id & 0xFFFF_FFFFu64).to_u32()
     let combat_changed: bool = false
