@@ -30,8 +30,9 @@ Under the hood, `marrow/bot` queues structured jobs onto a `BotController` and e
 |---|---|
 | state | Reads live game, camera, clock, and loaded mod state, plus the newest host warning or error of each kind as `host_diag` (`GET /state`). |
 | tree | Reads the live semantic `UiNode` tree emitted by Marrow mods (`GET /tree`). |
-| act \<json\|shorthand> | Posts any `POST /act` JSON payload (or shorthand: `key`, `click`, `slider`, `toggle`, `cmd`, `reload`). `ok` means queued: a `click`, `slider`, or `text` that no widget takes on the next frame is a warning in `logs`. |
-| cmd \<text> | Submits a slash command or chat message via `POST /act` (`"type":"cmd"`). |
+| act \<json\|shorthand> | Posts any `POST /act` JSON payload (or shorthand: `key`, `click`, `slider`, `toggle`, `cmd`, `chat`, `local-msg`, `reload`). `ok` means queued: a `click`, `slider`, or `text` that no widget takes on the next frame is a warning in `logs`. |
+| cmd \<text> | Submits a slash command via `POST /act` (`"type":"cmd"`). |
+| local-msg \[--kind \<system\|debug\|actionbar>\] \<text> | Shows a strictly local client-only message (1 to 1024 UTF-8 bytes, default `system`) via `POST /act` (`"type":"local_msg"`). Never sent to the server, even when starting with `/`; returns HTTP `409` on dedicated servers. |
 | goto \<x> \<y> \<z> | Pathfinds to an integer block coordinate using `ai.AStar3D` with stuck detection. |
 | look \<yaw> \<pitch> | Turns the camera to the given yaw and pitch angles in degrees (or pass `{"type":"look","at":[x,y,z]}` to `act`). |
 | place \<x> \<y> \<z> | Places the held block onto the target integer coordinate (use `cmd "/setblock <x> <y> <z> <id>"` for a specific block). |

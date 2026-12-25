@@ -794,6 +794,11 @@ pub fn rt_ui_play_client_sound(
     rt_bridge_cmd_push_domain(b, CMD_DOMAIN_CLIENT, wire.CMD_SOUND, flags, payload)
 }
 
+/// Encodes the `CMD_CHAT` flag word for a strictly local client-only message (`CHAT_FLAG_LOCAL | kind`).
+priv fn rt_local_msg_chat_flags(kind: u8) -> u16 {
+    wire.CHAT_FLAG_LOCAL | (kind.to_u16() & wire.CHAT_LOCAL_KIND_MASK)
+}
+
 /// Drains queued local-only client messages into the client `CMD_CHAT` ring with `wire.CHAT_FLAG_LOCAL | kind`.
 pub fn rt_flush_pending_local_msgs(mut b: HostBridge) -> u64 needs { sys.SysC } {
     if b.hud_phase.pending_local_msgs.len() == 0u64 {
@@ -813,7 +818,7 @@ pub fn rt_flush_pending_local_msgs(mut b: HostBridge) -> u64 needs { sys.SysC } 
     let i: u64 = 0u64
     while i < msgs.len() {
         let raw: [u8] = msgs[i].text
-        let fl: u16 = wire.CHAT_FLAG_LOCAL | (msgs[i].kind.to_u16() & wire.CHAT_LOCAL_KIND_MASK)
+        let fl: u16 = rt_local_msg_chat_flags(msgs[i].kind)
         if !rt_bridge_cmd_push_domain(b, CMD_DOMAIN_CLIENT, wire.CMD_CHAT, fl, raw) {
             break
         }
