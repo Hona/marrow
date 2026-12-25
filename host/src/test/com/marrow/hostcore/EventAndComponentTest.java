@@ -63,6 +63,7 @@ public final class EventAndComponentTest {
         testWorldEventGateReleasedSlotReuseAndFifo();
         testWorldEventGatePassiveDestroyAndHelpers();
         testWorldEventGatePassiveFollowUpSuppressedByPlayer();
+        testWorldEventGateSamePositionInOtherDimensions();
         testWorldEventGateEventFlagsAndCreative();
 
         testXxh64Vectors();
@@ -1789,6 +1790,40 @@ public final class EventAndComponentTest {
         eq(reSink.count, 1, "only reentrant authoritative event dispatched");
         eq(reSink.lastPlayer, 7L, "dispatched event belongs to player 7");
         eq(reGate.droppedDedupCount(), 1L, "outer passive suppression counted once");
+    }
+
+    private static void testWorldEventGateSamePositionInOtherDimensions() {
+        int[] kinds = {WorldEventGate.EV_BLOCK_PLACE, WorldEventGate.EV_BLOCK_BREAK, WorldEventGate.EV_NEIGHBOR_CHANGED};
+        long pos = WorldEventGate.packBlockPos(0, 64, 0);
+        for (int kind : kinds) {
+            for (boolean passive : new boolean[] {false, true}) {
+                WorldEventGate gate = new WorldEventGate();
+                RecordingSink sink = new RecordingSink();
+                for (int dim : new int[] {0, -1, 1}) {
+                    gate.fireWithDefId(sink, false, passive, 100L, kind, 0L, dim, pos, 0, 42, 0, 0, false, null);
+                    gate.fireWithDefId(sink, false, passive, 100L, kind, 0L, dim, pos, 0, 42, 0, 0, false, null);
+                }
+                eq(sink.count, 3, "one event per dimension kind=" + kind + " passive=" + passive);
+                eq(gate.droppedDedupCount(), 3L, "repeat in one dimension deduped kind=" + kind + " passive=" + passive);
+
+                WorldEventGate fireGate = new WorldEventGate();
+                RecordingSink fireSink = new RecordingSink();
+                DefIdResolver resolver = obj -> 42;
+                for (int dim : new int[] {0, -1, 1}) {
+                    fireGate.fire(fireSink, resolver, false, passive, 100L, kind, 0L, dim, pos, 0, "blk", 0, false, null);
+                    fireGate.fire(fireSink, resolver, false, passive, 100L, kind, 0L, dim, pos, 0, "blk", 0, false, null);
+                }
+                eq(fireSink.count, 3, "fire one event per dimension kind=" + kind + " passive=" + passive);
+                eq(fireGate.droppedDedupCount(), 3L, "fire repeat in one dimension deduped kind=" + kind + " passive=" + passive);
+            }
+        }
+        WorldEventGate passiveGate = new WorldEventGate();
+        RecordingSink passiveSink = new RecordingSink();
+        passiveGate.fireWithDefId(passiveSink, false, false, 100L, WorldEventGate.EV_BLOCK_BREAK, 7L, 0, pos, 0, 42, 0, 0, false, null);
+        passiveGate.fireWithDefId(passiveSink, false, true, 100L, WorldEventGate.EV_BLOCK_BREAK, 0L, 0, pos, 0, 42, 0, 0, false, null);
+        passiveGate.fireWithDefId(passiveSink, false, true, 100L, WorldEventGate.EV_BLOCK_BREAK, 0L, -1, pos, 0, 42, 0, 0, false, null);
+        eq(passiveSink.count, 2, "passive follow-up suppressed only in same dimension");
+        eq(passiveGate.droppedDedupCount(), 1L, "only same-dimension passive follow-up deduped");
     }
 
     private static void testWorldEventGateEventFlagsAndCreative() {
