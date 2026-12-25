@@ -111,7 +111,7 @@ public final class Mc264PillarHPr3Test {
         check(McntDefs.ENT_NON_LIVING == (1 << 7) && McntDefs.ENT_NO_PHYSICS == (1 << 8) && McntDefs.ENT_INVULNERABLE == (1 << 9),
             "ENT_* bits 7..9");
         check(McntDefs.MBLX_FLAGS_MASK == 0xFFFF_FFFF, "MBLX_FLAGS_MASK 32 bits");
-        check(McntDefs.MBLX_FLAGS_HI_MASK == 0, "MBLX_FLAGS_HI_MASK 0 bits assigned");
+        check(McntDefs.MBLX_FLAGS_HI_MASK == McntDefs.MBLX_HI_CREAKING_HEART, "MBLX_FLAGS_HI_MASK matches assigned high bits");
         check(McntDefs.MBLX_VERSION == 1 && McntDefs.STRIDE_BLOCK_EXTRAS == 48, "MBLX v1 48B");
         check(McntDefs.MBLX_VERSION_V2 == 2 && McntDefs.STRIDE_BLOCK_EXTRAS_V2 == 56, "MBLX v2 56B");
         check(BlockFactsCodec.BLOCK_STURDY_DOWN == (1 << 15) && BlockFactsCodec.BLOCK_CONNECT_EXCEPTION == (1 << 23),

@@ -5429,6 +5429,27 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_GPU, OP_GPU_WORLD_ENTITY_DRAW, bv[0u64..(n * WORLD_ENTITY_INSTANCE_BYTES)], mut out)
         if rc == 4i32 { wire.get_u32_le(out, 0u64) } else { 0u32 }
     }
+    fn set_block_tint_layer_batch(dim: i32, tint_index: u8, tint_rgba: u32, coords: [i32]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || (coords.len() % 3u64) != 0u64 { return 0u32 }
+        if tint_index > BLOCK_TINT_LAYER_MAX && tint_index != BLOCK_TINT_LAYER_ALL { return 0u32 }
+        let count: u64 = coords.len() / 3u64
+        if count > BLOCK_TINT_BATCH_MAX { return 0u32 }
+        if count == 0u64 && tint_rgba != 0u32 { return 0u32 }
+        let buf: Vec<u8> = Vec.filled<u8>(16u64 + count * 12u64, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_i32_le(mut bm, 0u64, dim)
+        wire.put_u32_le(mut bm, 4u64, tint_rgba)
+        wire.put_u32_le(mut bm, 8u64, count.to_u32())
+        bm[12u64] = tint_index
+        let i: u64 = 0u64
+        while i < coords.len() {
+            wire.put_i32_le(mut bm, 16u64 + i * 4u64, coords[i])
+            i += 1u64
+        }
+        let out: [u8; 4] = [0u8; 4]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_BLOCK_TINT_LAYER_BATCH, buf.view_of(), mut out)
+        if rc < 4i32 { 0u32 } else { wire.get_u32_le(out, 0u64) }
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }
         let req: [u8; 1] = [mode]
@@ -11259,6 +11280,17 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             return false
         }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_CARRIER, req)
+    }
+    fn entity_bind_home(entity: ai.EntityId, dim: i32, x: i32, y: i32, z: i32, bind: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || entity.is_null() { return false }
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_i32_le(mut req, 8u64, dim)
+        wire.put_i32_le(mut req, 12u64, x)
+        wire.put_i32_le(mut req, 16u64, y)
+        wire.put_i32_le(mut req, 20u64, z)
+        req[24u64] = if bind { 1u8 } else { 0u8 }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_BIND_HOME, req)
     }
 }
 

@@ -1,0 +1,11 @@
+namespace runtime
+
+test "pillar_r_pr3_sync_op_classification_and_predicates" {
+    assert HC_ENTITY_BIND_HOME == 170u32
+    assert rt_host_sync_op_is_mutating(HC_ENTITY_BIND_HOME)
+    assert !rt_host_sync_op_is_read_only(HC_ENTITY_BIND_HOME)
+    assert rt_is_ww_block_policy_op(marrow.OP_WW_ENTITY_BIND_HOME)
+    assert rt_is_gpu_block_tint_op(marrow.OP_GPU_SET_BLOCK_TINT_BATCH)
+    assert rt_is_gpu_block_tint_op(marrow.OP_GPU_SET_BLOCK_TINT_LAYER_BATCH)
+    assert !rt_is_gpu_block_tint_op(marrow.OP_GPU_WORLD_ENTITY_DRAW)
+}

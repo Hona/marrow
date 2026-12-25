@@ -46,8 +46,16 @@ pub const BLOCK_TINT_HSB_LINEAR: u8 = 6u8
 /// `BlockTintProcDef.tint_kind`: sine-wave position-based HSB tint in `MBTP` v1
 /// (`hue = sin(x/sx + sin((x+z)/sz)*amp_in) * amp_out + hue_offset`).
 pub const BLOCK_TINT_HSB_SINE: u8 = 7u8
+/// `BlockTintDef.tint_kind`: vanilla `BlockTintSources.grassBlock()` (biome grass, untinted terrain particles) in `MBTN` v1.
+pub const BLOCK_TINT_GRASS_BLOCK: u8 = 8u8
 /// Highest valid `BLOCK_TINT_*` kind across `MBTN` v1 and `MBTP` v1.
-pub const BLOCK_TINT_MAX: u8 = 7u8
+pub const BLOCK_TINT_MAX: u8 = 8u8
+
+/// Returns `true` when `kind` is a valid static `MBTN` v1 tint kind (`1..=5` or `BLOCK_TINT_GRASS_BLOCK`).
+@budget(max_heap_allocs: 0)
+pub fn is_static_block_tint_kind(kind: u8) -> bool {
+    (kind >= BLOCK_TINT_GRASS && kind <= BLOCK_TINT_STATIC_MAX) || kind == BLOCK_TINT_GRASS_BLOCK
+}
 /// Highest valid `tint_index` layer in `MBTN` v1 and `MBTP` v1 (`0..=7`).
 pub const BLOCK_TINT_MAX_INDEX: u8 = 7u8
 
@@ -320,8 +328,7 @@ priv fn append_mbtn_subtable(
         let d: BlockTintDef = b.block_tints[i].def
         if d.block_hash == 0u64
             || d.tint_index > BLOCK_TINT_MAX_INDEX
-            || d.tint_kind == BLOCK_TINT_NONE
-            || d.tint_kind > BLOCK_TINT_STATIC_MAX
+            || !is_static_block_tint_kind(d.tint_kind)
         {
             return .Err(.MalformedPacket)
         }
@@ -499,8 +506,7 @@ priv fn validate_mext_block_body(raw: [u8], spans: MextSpans) -> Result<(), Cont
             let argb: u32 = wire.get_u32_le(raw, at + 12u64)
             if h == 0u64
                 || idx > BLOCK_TINT_MAX_INDEX
-                || kind == BLOCK_TINT_NONE
-                || kind > BLOCK_TINT_STATIC_MAX
+                || !is_static_block_tint_kind(kind)
                 || rsv != 0u16
                 || (kind != BLOCK_TINT_CONSTANT && argb != 0u32)
             {

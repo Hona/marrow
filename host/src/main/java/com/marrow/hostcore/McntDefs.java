@@ -241,8 +241,10 @@ public final class McntDefs {
     public static final int MBLX_CLIMBABLE_PLAYER_DRY = 1 << 30;
     public static final int MBLX_DYNAMIC_SHAPE = 1 << 31;
     public static final int MBLX_FLAGS_MASK = 0xFFFF_FFFF;
+    /** High {@code MBLX} flag ({@code flags_hi} bit 0): block can host a bound vanilla {@code Creaking} via {@code WorldWrite.entity_bind_home} and receives {@code BEV_CREAKING_HURT}. */
+    public static final int MBLX_HI_CREAKING_HEART = 1 << 0;
     /** Bitmask of all defined high {@code MBLX} flags stored in {@code flags_hi} at record offset {@code +28}. */
-    public static final int MBLX_FLAGS_HI_MASK = 0;
+    public static final int MBLX_FLAGS_HI_MASK = MBLX_HI_CREAKING_HEART;
     public static final int PUSH_DEFAULT = 0;
     public static final int PUSH_PULL = 1;
     public static final int PUSH_POPPED = 2;

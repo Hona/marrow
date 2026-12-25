@@ -253,6 +253,7 @@ public final class Mc264BlockAppearance {
     public static void onResourceLoadFinished(Minecraft mc) {
         TerrainStrandSubdivider.clearCache();
         Mc264ConnectedModels.onResourceLoadFinished(mc);
+        Mc264ConnectedRadiusModel.onResourceLoadFinished(mc);
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
         if (ad == null || mc == null) {
             synchronized (LOCK) {

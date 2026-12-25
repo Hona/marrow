@@ -2896,6 +2896,16 @@ pub shareable service Gpu {
     /// slice clears). Auto-cleared on disable, quarantine, trap, unload, world swap, disconnect, and
     /// shutdown. Client-only.
     fn set_entity_glow_overrides(entities: [ai.EntityId]) -> bool
+    /// Sets or clears client-side per-position `0xRRGGBBAA` block-tint overrides on a single model
+    /// quad `tint_index` (`0..=BLOCK_TINT_LAYER_MAX`, replacing that layer's default `MBTN`/`MBTP`
+    /// color while leaving other layers untouched), or across all quads when
+    /// `tint_index == BLOCK_TINT_LAYER_ALL` (`0xFF`, multiplying like `set_block_tint_batch`).
+    /// `coords` holds packed `(x, y, z)` triples (up to `BLOCK_TINT_BATCH_MAX = 4096`).
+    /// `tint_rgba == 0` clears matching entries owned by the calling slot (or all entries on that
+    /// layer, or every layer for `0xFF`, when `coords` is empty). Shares the `65,536`-entry cap
+    /// with `set_block_tint_batch` and auto-clears on disable, reload, quarantine, unload, world
+    /// change, disconnect, and shutdown. Client-only.
+    fn set_block_tint_layer_batch(dim: i32, tint_index: u8, tint_rgba: u32, coords: [i32]) -> u32
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -5453,6 +5463,14 @@ pub shareable service WorldWrite {
     /// `Vec3.atBottomCenterOf(pos)` in the same dimension without mutating global respawn data). Rejects non-finite
     /// `yaw`/`pitch` and out-of-bounds positions. Server-only.
     fn set_world_spawn(dim: i32, x: i32, y: i32, z: i32, yaw: f32, pitch: f32) -> bool
+    /// Binds (`bind = true`) or unbinds (`bind = false`) a live vanilla `Creaking` entity to a
+    /// loaded `MarrowBlock` carrying `content.MBLX_HI_CREAKING_HEART` at `(dim, x, y, z)`.
+    /// While bound, the `Creaking` stays heart-bound (calling `setTransient`), plays its hurt
+    /// sound, emits `TrailParticleOption` particles on player hits, and fires `BEV_CREAKING_HURT`
+    /// on `.BlockEvent`. Unbinding calls `tearDown()` on a live matching `Creaking`. Bounded to
+    /// `ENTITY_HOME_BIND_MAX_ENTRIES = 4096` and auto-cleared on disable, quarantine, trap,
+    /// unload, and server stop. Server-only.
+    fn entity_bind_home(entity: ai.EntityId, dim: i32, x: i32, y: i32, z: i32, bind: bool) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

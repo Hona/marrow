@@ -153,7 +153,7 @@ public final class Mc264PillarSPr1Test {
         checkEq(5, McntExtDir.BLOCK_TINT_STATIC_MAX, "BLOCK_TINT_STATIC_MAX");
         checkEq(6, McntExtDir.BLOCK_TINT_HSB_LINEAR, "BLOCK_TINT_HSB_LINEAR");
         checkEq(7, McntExtDir.BLOCK_TINT_HSB_SINE, "BLOCK_TINT_HSB_SINE");
-        checkEq(7, McntExtDir.BLOCK_TINT_MAX, "BLOCK_TINT_MAX");
+        checkEq(8, McntExtDir.BLOCK_TINT_MAX, "BLOCK_TINT_MAX");
 
         int hdrEnd = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
         int mbtpOff = (hdrEnd + 7) & ~7;

@@ -137,15 +137,41 @@ public final class Mc264BlockTintsClient {
         ArrayList<BlockTintSource> out = new ArrayList<>(maxIdx + 1);
         for (int i = 0; i <= maxIdx; i++) {
             BlockTintSource src = layers[i];
-            out.add(src != null ? src : BlockTintSources.constant(-1));
+            BlockTintSource base = src != null ? src : BlockTintSources.constant(-1);
+            out.add(new LayerOverrideTintSource(i, base));
         }
         return List.copyOf(out);
+    }
+
+    /** Wraps a static/procedural {@link BlockTintSource} with per-position layer overrides from {@link Mc264MimicModels}. */
+    private record LayerOverrideTintSource(int layer, BlockTintSource base) implements BlockTintSource {
+        @Override
+        public int color(BlockState state) {
+            return base.color(state);
+        }
+
+        @Override
+        public int colorInWorld(BlockState state, BlockAndTintGetter getter, BlockPos pos) {
+            if (Mc264MimicModels.hasAnyLayerTints && pos != null) {
+                Mc264MimicModels.TintEntry ov = Mc264MimicModels.layerTintAtActive(pos, layer);
+                if (ov != null) {
+                    return ov.argb();
+                }
+            }
+            return base.colorInWorld(state, getter, pos);
+        }
+
+        @Override
+        public int colorAsTerrainParticle(BlockState state, BlockAndTintGetter getter, BlockPos pos) {
+            return base.colorAsTerrainParticle(state, getter, pos);
+        }
     }
 
     /** Maps an {@code MBTN} {@code tintKind} and {@code tintArgb} to a vanilla {@link BlockTintSource}. */
     static BlockTintSource toTintSource(int tintKind, int tintArgb) {
         return switch (tintKind) {
             case McntExtDir.BLOCK_TINT_GRASS -> BlockTintSources.grass();
+            case McntExtDir.BLOCK_TINT_GRASS_BLOCK -> BlockTintSources.grassBlock();
             case McntExtDir.BLOCK_TINT_FOLIAGE -> BlockTintSources.foliage();
             case McntExtDir.BLOCK_TINT_DRY_FOLIAGE -> BlockTintSources.dryFoliage();
             case McntExtDir.BLOCK_TINT_WATER -> BlockTintSources.water();

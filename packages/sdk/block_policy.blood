@@ -57,6 +57,12 @@ pub const BLAST_RESISTANCE_MAX_ENTRIES: u64 = 65_536u64
 pub const BLOCK_TINT_BATCH_MAX: u64 = 4096u64
 /// Maximum total active client-side per-position block-tint overrides (`65536`).
 pub const BLOCK_TINT_MAX_ENTRIES: u64 = 65_536u64
+/// Highest valid per-layer `tint_index` for `Gpu.set_block_tint_layer_batch` (`7`).
+pub const BLOCK_TINT_LAYER_MAX: u8 = 7u8
+/// Sentinel `tint_index` for `Gpu.set_block_tint_layer_batch` meaning multiply all quads (same as `set_block_tint_batch`).
+pub const BLOCK_TINT_LAYER_ALL: u8 = 0xFFu8
+/// Maximum total active `WorldWrite.entity_bind_home` bindings across all mod slots (`4096`).
+pub const ENTITY_HOME_BIND_MAX_ENTRIES: u64 = 4096u64
 
 /// `WorldWrite.set_block_flag_override` flag bit matching `content.MBLX_CLIMBABLE_PLAYER_DRY` (`1 << 30`).
 pub const BLOCK_FLAG_OVERRIDE_CLIMBABLE_PLAYER_DRY: u32 = 1u32 << 30u32
@@ -242,6 +248,46 @@ pub struct SimBlockPolicyState {
     pub flag_overrides: Vec<SimBlockFlagOverride>
     /// Active per-position dynamic multi-AABB block shapes (`WorldWrite.set_block_shape`).
     pub shapes: Vec<SimBlockShape>
+    /// Active client-side per-position, per-layer (`0..=7`) block-tint overrides.
+    pub layer_tints: Vec<SimBlockLayerTint>
+    /// Active server-side `WorldWrite.entity_bind_home` bindings.
+    pub home_bindings: Vec<SimEntityHomeBinding>
+}
+
+/// Recorded client-side per-position, per-layer block-tint override in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBlockLayerTint {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Model quad `tintindex` (`0..=BLOCK_TINT_LAYER_MAX`).
+    pub tint_index: u8
+    /// Canonical `0xRRGGBBAA` tint (`!= 0`).
+    pub tint_rgba: u32
+}
+
+/// Recorded server-side `WorldWrite.entity_bind_home` binding in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimEntityHomeBinding {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Bound entity ID bits.
+    pub entity_bits: u64
+    /// Home block dimension ID.
+    pub dim: i32
+    /// Home block X.
+    pub x: i32
+    /// Home block Y.
+    pub y: i32
+    /// Home block Z.
+    pub z: i32
 }
 
 /// `WorldWrite.set_block_shape` channel bit 0: outline shape (`BlockBehaviour.getShape`).
@@ -491,6 +537,8 @@ pub fn sim_block_policy_state_new() -> SimBlockPolicyState {
         tints: Vec.new<SimBlockTint>(),
         flag_overrides: Vec.new<SimBlockFlagOverride>(),
         shapes: Vec.new<SimBlockShape>(),
+        layer_tints: Vec.new<SimBlockLayerTint>(),
+        home_bindings: Vec.new<SimEntityHomeBinding>(),
     }
 }
 
@@ -683,7 +731,7 @@ pub fn sim_set_block_tint_batch_locked(
         } else if found is .Some(idx) {
             st.tints[idx] = SimBlockTint { owner_slot: slot, dim, x, y, z, tint_rgba }
             applied += 1u32
-        } else if st.tints.len() < BLOCK_TINT_MAX_ENTRIES {
+        } else if st.tints.len() + st.layer_tints.len() < BLOCK_TINT_MAX_ENTRIES {
             st.tints.push(SimBlockTint { owner_slot: slot, dim, x, y, z, tint_rgba })
             applied += 1u32
         }
@@ -786,16 +834,169 @@ pub fn sim_block_policy_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32
             i += 1u64
         }
     }
+    i = 0u64
+    while i < st.home_bindings.len() {
+        if st.home_bindings[i].owner_slot == slot {
+            let _rm = st.home_bindings.swap_remove(i) ?? SimEntityHomeBinding { owner_slot: 0u32, entity_bits: 0u64, dim: 0i32, x: 0i32, y: 0i32, z: 0i32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
     removed
 }
 
-/// Clears all client-side per-position block tints owned by `slot`.
+/// Applies `Gpu.set_block_tint_layer_batch` against `SimBlockPolicyState`.
+pub fn sim_set_block_tint_layer_batch_locked(
+    mut st: SimBlockPolicyState,
+    slot: u32,
+    dim: i32,
+    tint_index: u8,
+    tint_rgba: u32,
+    coords: [i32],
+) -> u32 {
+    if tint_index == BLOCK_TINT_LAYER_ALL {
+        return sim_set_block_tint_batch_locked(mut st, slot, dim, tint_rgba, coords)
+    }
+    if tint_index > BLOCK_TINT_LAYER_MAX { return 0u32 }
+    if (coords.len() % 3u64) != 0u64 { return 0u32 }
+    let count: u64 = coords.len() / 3u64
+    if count > BLOCK_TINT_BATCH_MAX { return 0u32 }
+    if count == 0u64 {
+        if tint_rgba == 0u32 {
+            return sim_block_tint_layer_clear_slot_locked(mut st, slot, tint_index)
+        }
+        return 0u32
+    }
+    let applied: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let x: i32 = coords[i * 3u64]
+        let y: i32 = coords[i * 3u64 + 1u64]
+        let z: i32 = coords[i * 3u64 + 2u64]
+        let found: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < st.layer_tints.len() {
+            let t: SimBlockLayerTint = st.layer_tints[j]
+            if t.dim == dim && t.x == x && t.y == y && t.z == z && t.tint_index == tint_index {
+                found = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        if tint_rgba == 0u32 {
+            if found is .Some(idx) {
+                if st.layer_tints[idx].owner_slot == slot {
+                    let _rm = st.layer_tints.swap_remove(idx) ?? SimBlockLayerTint { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, tint_index: 0u8, tint_rgba: 0u32 }
+                    applied += 1u32
+                }
+            }
+        } else if found is .Some(idx) {
+            st.layer_tints[idx] = SimBlockLayerTint { owner_slot: slot, dim, x, y, z, tint_index, tint_rgba }
+            applied += 1u32
+        } else if st.tints.len() + st.layer_tints.len() < BLOCK_TINT_MAX_ENTRIES {
+            st.layer_tints.push(SimBlockLayerTint { owner_slot: slot, dim, x, y, z, tint_index, tint_rgba })
+            applied += 1u32
+        }
+        i += 1u64
+    }
+    applied
+}
+
+/// Clears client-side per-position block tints on `tint_index` owned by `slot`.
+pub fn sim_block_tint_layer_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32, tint_index: u8) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.layer_tints.len() {
+        if st.layer_tints[i].owner_slot == slot && st.layer_tints[i].tint_index == tint_index {
+            let _rm = st.layer_tints.swap_remove(i) ?? SimBlockLayerTint { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, tint_index: 0u8, tint_rgba: 0u32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Returns the simulated per-layer `0xRRGGBBAA` tint override at `(dim, x, y, z, tint_index)`, if any.
+pub fn sim_block_tint_layer_at(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32, tint_index: u8) -> Option<u32> {
+    std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+        let i: u64 = 0u64
+        while i < st.block_policy.layer_tints.len() {
+            let t: SimBlockLayerTint = st.block_policy.layer_tints[i]
+            if t.dim == dim && t.x == x && t.y == y && t.z == z && t.tint_index == tint_index {
+                return .Some(t.tint_rgba)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+/// Applies `WorldWrite.entity_bind_home` against `SimBlockPolicyState`.
+pub fn sim_entity_bind_home_locked(
+    mut st: SimBlockPolicyState,
+    slot: u32,
+    entity_bits: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    bind: bool,
+) -> bool {
+    if entity_bits == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < st.home_bindings.len() {
+        let b: SimEntityHomeBinding = st.home_bindings[i]
+        if b.entity_bits == entity_bits {
+            if b.owner_slot != slot { return false }
+            if !bind {
+                if b.dim != dim || b.x != x || b.y != y || b.z != z { return false }
+                let _rm = st.home_bindings.swap_remove(i) ?? SimEntityHomeBinding { owner_slot: 0u32, entity_bits: 0u64, dim: 0i32, x: 0i32, y: 0i32, z: 0i32 }
+                return true
+            }
+            st.home_bindings[i] = SimEntityHomeBinding { owner_slot: slot, entity_bits, dim, x, y, z }
+            return true
+        }
+        i += 1u64
+    }
+    if !bind { return false }
+    if st.home_bindings.len() >= ENTITY_HOME_BIND_MAX_ENTRIES { return false }
+    st.home_bindings.push(SimEntityHomeBinding { owner_slot: slot, entity_bits, dim, x, y, z })
+    true
+}
+
+/// Returns the simulated home-block binding `(dim, x, y, z)` for `entity`, if any.
+pub fn sim_entity_home_of(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> Option<(i32, i32, i32, i32)> {
+    std.sync.Shared.with_mutex<SimState, Option<(i32, i32, i32, i32)>>(s, |mut st: SimState| -> Option<(i32, i32, i32, i32)> {
+        let i: u64 = 0u64
+        while i < st.block_policy.home_bindings.len() {
+            let b: SimEntityHomeBinding = st.block_policy.home_bindings[i]
+            if b.entity_bits == entity.bits {
+                return .Some((b.dim, b.x, b.y, b.z))
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+/// Clears all client-side per-position block tints (all-quad and per-layer) owned by `slot`.
 pub fn sim_block_tint_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32) -> u32 {
     let removed: u32 = 0u32
     let i: u64 = 0u64
     while i < st.tints.len() {
         if st.tints[i].owner_slot == slot {
             let _rm = st.tints.swap_remove(i) ?? SimBlockTint { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, tint_rgba: 0u32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    i = 0u64
+    while i < st.layer_tints.len() {
+        if st.layer_tints[i].owner_slot == slot {
+            let _rm = st.layer_tints.swap_remove(i) ?? SimBlockLayerTint { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, tint_index: 0u8, tint_rgba: 0u32 }
             removed += 1u32
         } else {
             i += 1u64

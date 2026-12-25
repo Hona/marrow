@@ -513,6 +513,9 @@ public final class Mc264BiomeModifiers {
 
     /** {@code TAIL_FILTER_RETURN} hook for {@link BiomeGenerationSettings#hasFeature(PlacedFeature)}. */
     public static boolean filterHasFeature(boolean original, BiomeGenerationSettings self, PlacedFeature feature) {
+        if (Mc264WorldgenRemovals.isCancelledForSettings(self, feature)) {
+            return false;
+        }
         Snapshot snap = activeSnapshot;
         if (snap == null || self == null || feature == null || snap.featureSets.isEmpty()) {
             return original;

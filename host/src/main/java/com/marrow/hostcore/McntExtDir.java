@@ -177,8 +177,15 @@ public final class McntExtDir {
     public static final int BLOCK_TINT_HSB_LINEAR = 6;
     /** Procedural position-based sine-wave HSB tint stored in {@code MBTP} v1. */
     public static final int BLOCK_TINT_HSB_SINE = 7;
+    /** Static {@code MBTN} v1 tint: vanilla {@code BlockTintSources.grassBlock()} (biome grass, untinted terrain particles). */
+    public static final int BLOCK_TINT_GRASS_BLOCK = 8;
     /** Highest valid {@code BLOCK_TINT_*} kind across {@code MBTN} and {@code MBTP}. */
-    public static final int BLOCK_TINT_MAX = 7;
+    public static final int BLOCK_TINT_MAX = 8;
+
+    /** Returns {@code true} when {@code kind} is a valid static {@code MBTN} v1 tint kind. */
+    public static boolean isStaticBlockTintKind(int kind) {
+        return (kind >= BLOCK_TINT_GRASS && kind <= BLOCK_TINT_STATIC_MAX) || kind == BLOCK_TINT_GRASS_BLOCK;
+    }
     public static final int BLOCK_TINT_MAX_INDEX = 7;
 
     /** Little-endian {@code "MBAP"} magic word ({@code 0x5041424D}) for declarative {@code animateTick} particles. */
@@ -979,7 +986,7 @@ public final class McntExtDir {
             int kind = mcnt[at + 9] & 0xFF;
             int rsv = le16u(mcnt, at + 10);
             int argb = Xxh64.le32(mcnt, at + 12);
-            if (h == 0L || idx > BLOCK_TINT_MAX_INDEX || kind == BLOCK_TINT_NONE || kind > BLOCK_TINT_STATIC_MAX
+            if (h == 0L || idx > BLOCK_TINT_MAX_INDEX || !isStaticBlockTintKind(kind)
                 || rsv != 0 || (kind != BLOCK_TINT_CONSTANT && argb != 0)) {
                 throw new IllegalArgumentException("MBTN invalid record at " + i);
             }

@@ -1103,7 +1103,8 @@ final class Mc264BlockScene {
                 if (st.getRenderShape() == RenderShape.MODEL) {
                     BlockStateModel model = modelSet.get(st);
                     if (model != null) {
-                        mbr.tesselateBlock(Mc264ConnectedModels.wrapOutput(blockOut, getter, mpos, st), bx, by, bz, getter, mpos, st, model, st.getSeed(mpos));
+                        BlockStateModel radiusModel = Mc264ConnectedRadiusModel.resolveModel(getter, mpos, st, model);
+                        mbr.tesselateBlock(Mc264ConnectedModels.wrapOutput(blockOut, getter, mpos, st), bx, by, bz, getter, mpos, st, radiusModel, st.getSeed(mpos));
                     }
                 }
             }

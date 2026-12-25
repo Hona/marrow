@@ -2043,6 +2043,7 @@ public final class VirtualPackV2 {
             || relLower.startsWith("particles/")
             || relLower.startsWith("equipment/")
             || relLower.startsWith("marrow_ctm/")
+            || relLower.startsWith("marrow_models/")
             || relLower.startsWith("post_effect/");
     }
 
@@ -4730,15 +4731,14 @@ public final class VirtualPackV2 {
             byte[] mergedBlocksAtlas = null;
             if (mcVersion >= HostAbi.MC_26_1_2 && !clientMap.isEmpty()) {
                 TreeSet<String> blockAtlasItems = collectBlockAtlasItemAliases(pub, mcVersion, clientMap);
-                if (!blockAtlasItems.isEmpty()) {
-                    byte[] existingAtlas = lookupCanonicalAcrossSlots(
-                        snap,
-                        mounted,
-                        PFX_ASSETS + NS_MINECRAFT + "/",
-                        NS_MINECRAFT + ":",
-                        PATH_ATLAS_BLOCKS
-                    );
-                    mergedBlocksAtlas = mergeBlocksAtlasSources(existingAtlas, blockAtlasItems);
+                List<byte[]> slotAtlases = collectCanonicalAcrossSlots(
+                    snap,
+                    mounted,
+                    PFX_ASSETS + NS_MINECRAFT + "/",
+                    PATH_ATLAS_BLOCKS
+                );
+                if (!blockAtlasItems.isEmpty() || slotAtlases.size() > 1) {
+                    mergedBlocksAtlas = mergeBlocksAtlasSources(slotAtlases, blockAtlasItems);
                     clientNs.add(NS_MINECRAFT);
                     addPath(clientMap, NS_MINECRAFT, PATH_ATLAS_BLOCKS);
                 }
@@ -15525,19 +15525,63 @@ public final class VirtualPackV2 {
         return aliases;
     }
 
-    private static byte[] mergeBlocksAtlasSources(byte[] existingAtlas, TreeSet<String> blockAtlasItems) {
+    private static List<byte[]> collectCanonicalAcrossSlots(
+        Slot[] snap,
+        int[] mounted,
+        String dirPrefix,
+        String rel
+    ) {
+        int limit = mounted != null ? mounted.length : MAX_SLOTS;
+        if (limit == 0) {
+            return Collections.emptyList();
+        }
+        byte[] dirBuf = utf8(dirPrefix + rel);
+        long dirHash = Xxh64.hash(dirBuf, 0, dirBuf.length, 0L);
+        List<byte[]> out = null;
+        for (int mi = 0; mi < limit; mi++) {
+            Slot s = snap[mounted != null ? mounted[mi] : mi];
+            if (s == null || s.count == 0) {
+                continue;
+            }
+            byte[] hit = s.lookup(dirBuf, dirBuf.length, dirHash);
+            if (hit != null && hit.length > 0) {
+                if (out == null) {
+                    out = new ArrayList<byte[]>(2);
+                }
+                out.add(hit);
+            }
+        }
+        return out != null ? out : Collections.emptyList();
+    }
+
+    private static byte[] mergeBlocksAtlasSources(List<byte[]> slotAtlases, TreeSet<String> blockAtlasItems) {
         JsonObj root = null;
         JsonArr sources = null;
-        if (existingAtlas != null && existingAtlas.length > 0) {
-            String text = decodeStrictUtf8(existingAtlas);
-            if (text != null) {
+        if (slotAtlases != null) {
+            for (int si = 0; si < slotAtlases.size(); si++) {
+                byte[] existingAtlas = slotAtlases.get(si);
+                if (existingAtlas == null || existingAtlas.length == 0) {
+                    continue;
+                }
+                String text = decodeStrictUtf8(existingAtlas);
+                if (text == null) {
+                    continue;
+                }
                 JsonVal parsed = new StrictJsonParser(text, MAX_MODEL_JSON_DEPTH).parse();
-                if (parsed instanceof JsonObj) {
-                    JsonObj obj = (JsonObj) parsed;
-                    JsonArr existingSources = obj.getArray("sources");
-                    if (existingSources != null) {
-                        root = obj;
-                        sources = existingSources;
+                if (!(parsed instanceof JsonObj)) {
+                    continue;
+                }
+                JsonObj obj = (JsonObj) parsed;
+                JsonArr existingSources = obj.getArray("sources");
+                if (existingSources == null) {
+                    continue;
+                }
+                if (root == null) {
+                    root = obj;
+                    sources = existingSources;
+                } else {
+                    for (int ei = 0; ei < existingSources.items.size(); ei++) {
+                        sources.add(existingSources.items.get(ei));
                     }
                 }
             }
