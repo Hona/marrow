@@ -5,6 +5,7 @@ import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.PlayerOpsCodec;
+import com.marrow.hostcore.WorldMetaCodec;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.serialization.DataResult;
@@ -47,6 +48,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.tags.DamageTypeTags;
+import net.minecraft.world.Difficulty;
 import net.minecraft.world.SimpleMenuProvider;
 import net.minecraft.world.clock.ClockTimeMarker;
 import net.minecraft.world.clock.ClockTimeMarkers;
@@ -78,6 +80,7 @@ import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
+import net.minecraft.world.level.storage.WorldData;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
@@ -1230,6 +1233,66 @@ public final class Mc264WorldOps {
         ServerClockManager.MoveResult res = mgr.moveToTimeMarker(clock, markerKey);
         return res == ServerClockManager.MoveResult.NOT_MOVED
             || res == ServerClockManager.MoveResult.MOVED;
+    }
+
+    /**
+     * Parses a canonical {@code [/]difficulty <peaceful|easy|normal|hard>} command into its
+     * vanilla {@link Difficulty#getId()} ({@code 0..3}, matching {@link WorldMetaCodec}).
+     * Mirrors {@code Commands.trimOptionalPrefix} (strips at most one leading {@code '/'} without
+     * trimming whitespace) and returns {@code -1} for bare {@code /difficulty} queries, unknown or
+     * uppercase literals, extra whitespace, or trailing tokens so vanilla {@code DifficultyCommand}
+     * handles them and reports any real syntax error.
+     */
+    static int parseDifficultySetId(String cmd) {
+        if (cmd == null) {
+            return -1;
+        }
+        String bare = cmd.startsWith("/") ? cmd.substring(1) : cmd;
+        if (!bare.startsWith("difficulty ")) {
+            return -1;
+        }
+        String arg = bare.substring("difficulty ".length());
+        return switch (arg) {
+            case "peaceful" -> WorldMetaCodec.DIFFICULTY_PEACEFUL;
+            case "easy" -> WorldMetaCodec.DIFFICULTY_EASY;
+            case "normal" -> WorldMetaCodec.DIFFICULTY_NORMAL;
+            case "hard" -> WorldMetaCodec.DIFFICULTY_HARD;
+            default -> -1;
+        };
+    }
+
+    /**
+     * Returns {@code true} when {@code cmd} is a canonical {@code /difficulty <level>} command
+     * whose target ID matches {@code currentId} ({@code 0..3}).
+     */
+    static boolean isIdempotentDifficulty(int currentId, String cmd) {
+        int targetId = parseDifficultySetId(cmd);
+        return targetId >= 0 && targetId == currentId;
+    }
+
+    /**
+     * Makes {@code CMD_EXEC} {@code /difficulty <peaceful|easy|normal|hard>} idempotent on
+     * Minecraft {@code 26.4.1}, where {@code DifficultyCommand.setDifficulty} throws
+     * {@code ERROR_ALREADY_SAME_DIFFICULTY} (result {@code 0}) when the world is already at the
+     * requested difficulty (for example {@code world.difficulty: normal} on a staged world, an
+     * existing {@code --world} save, or a repeated scenario in a shared JVM). Returns {@code true}
+     * only when the current world difficulty already matches; returns {@code false} so vanilla
+     * {@code DifficultyCommand} executes and reports any real change, query, or error.
+     */
+    static boolean tryHandleIdempotentDifficulty(MinecraftServer srv, String cmd) {
+        if (srv == null || cmd == null) {
+            return false;
+        }
+        int targetId = parseDifficultySetId(cmd);
+        if (targetId < 0) {
+            return false;
+        }
+        WorldData data = srv.getWorldData();
+        if (data == null) {
+            return false;
+        }
+        Difficulty current = data.getDifficulty();
+        return current != null && current.getId() == targetId;
     }
 
     private static int syncBlockSetShapeOverride(byte[] in, int inLen, byte[] out, int outCap) {

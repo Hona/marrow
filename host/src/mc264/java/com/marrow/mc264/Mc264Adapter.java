@@ -3438,7 +3438,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         yield true;
                     }
                 }
-                if (Mc264WorldOps.tryHandleIdempotentTimeSet(srv, cmd)) {
+                if (Mc264WorldOps.tryHandleIdempotentTimeSet(srv, cmd)
+                    || Mc264WorldOps.tryHandleIdempotentDifficulty(srv, cmd)) {
                     yield true;
                 }
                 CommandSourceStack src = srv.createCommandSourceStack().withCallback((ok, result) -> {

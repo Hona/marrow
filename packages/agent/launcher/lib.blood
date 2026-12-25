@@ -18,7 +18,7 @@ namespace launcher
 // - `options.blood`: silent `ALSOFT_DRIVERS` (`null` / `wave`) env helpers and
 //   deterministic `options.txt` rendering backed by `bcfg.OptionsDoc`
 //   (`render_options_txt`, `render_options_txt_1_7_10`).
-// - `flatworld.blood`: `ArenaConfig`, `ArenaWorldPreset`, `ArenaFile`, `ArenaRuleOptions`,
+// - `flatworld.blood`: `ArenaConfig`, `ArenaWorldPreset`, `ArenaDifficulty`, `ArenaFile`, `ArenaRuleOptions`,
 //   `build_arena_level_dat`, `build_arena_level_dat_1_7_10`, and
 //   `build_arena_world_files` (via `marrow/nbt`).
 // - `provision.blood`: standalone Mojang `version_manifest_v2.json` parser,

@@ -53,7 +53,6 @@ pub const DEEP_FLAT_SPAWN_Y: i32 = 71i32
 
 priv const DEFAULT_ARENA_NAME: str = "marrow_arena"
 priv const DEFAULT_FLAT_BIOME: str = "minecraft:plains"
-priv const DEFAULT_DIFFICULTY: i8 = 2i8
 priv const GAME_TYPE_CREATIVE: i32 = 1i32
 priv const SPAWN_X_DEFAULT: i32 = 0i32
 priv const SPAWN_Y_DEFAULT: i32 = -60i32
@@ -123,6 +122,60 @@ pub fn ArenaWorldPreset.default_generate_structures(preset: ArenaWorldPreset) ->
         .Default => true,
         .Superflat => false,
         .DeepFlat => false,
+    }
+}
+
+/// Difficulty setting for deterministic staged modern Minecraft worlds.
+@derive(Copy, Eq)
+pub enum ArenaDifficulty {
+    /// Peaceful (`Data.Difficulty = 0`, `difficulty_settings.difficulty = "peaceful"`).
+    Peaceful,
+    /// Easy (`Data.Difficulty = 1`, `difficulty_settings.difficulty = "easy"`).
+    Easy,
+    /// Normal (`Data.Difficulty = 2`, `difficulty_settings.difficulty = "normal"`).
+    Normal,
+    /// Hard (`Data.Difficulty = 3`, `difficulty_settings.difficulty = "hard"`).
+    Hard,
+}
+
+/// Parses a lowercase vanilla difficulty name (`"peaceful"`, `"easy"`, `"normal"`, or `"hard"`).
+///
+/// Allocates zero heap memory.
+pub fn ArenaDifficulty.parse(name: str) -> Option<ArenaDifficulty> {
+    if bytes_eq(name, "peaceful") {
+        .Some(.Peaceful)
+    } else if bytes_eq(name, "easy") {
+        .Some(.Easy)
+    } else if bytes_eq(name, "normal") {
+        .Some(.Normal)
+    } else if bytes_eq(name, "hard") {
+        .Some(.Hard)
+    } else {
+        .None
+    }
+}
+
+/// Returns the canonical lowercase serialized name written to `Data.difficulty_settings.difficulty`.
+///
+/// Allocates zero heap memory.
+pub fn ArenaDifficulty.as_str(difficulty: ArenaDifficulty) -> str {
+    match difficulty {
+        .Peaceful => "peaceful",
+        .Easy => "easy",
+        .Normal => "normal",
+        .Hard => "hard",
+    }
+}
+
+/// Returns the vanilla numeric `Difficulty.getId()` byte (`0..=3`) written to `Data.Difficulty`.
+///
+/// Allocates zero heap memory.
+pub fn ArenaDifficulty.id(difficulty: ArenaDifficulty) -> i8 {
+    match difficulty {
+        .Peaceful => 0i8,
+        .Easy => 1i8,
+        .Normal => 2i8,
+        .Hard => 3i8,
     }
 }
 
@@ -558,7 +611,7 @@ pub fn build_arena_level_dat(cfg: ArenaConfig) -> Vec<u8> {
 /// Builds a deterministic RFC 1952 gzip-compressed Minecraft `level.dat` for `cfg`
 /// with optional `extra` game-rule overrides appended to `Data.GameRules`.
 pub fn build_arena_level_dat_with_rules(cfg: ArenaConfig, extra: ArenaRuleOptions) -> Vec<u8> {
-    build_level_dat_with_mode(cfg, extra, .Superflat, false)
+    build_level_dat_with_mode(cfg, extra, .Superflat, false, .Normal)
 }
 
 priv fn build_level_dat_with_mode(
@@ -566,6 +619,7 @@ priv fn build_level_dat_with_mode(
     extra: ArenaRuleOptions,
     preset: ArenaWorldPreset,
     generate_structures: bool,
+    difficulty: ArenaDifficulty,
 ) -> Vec<u8> {
     if is_mc_1_7_10(cfg.mc_version) {
         return build_arena_level_dat_1_7_10_with_rules(cfg, extra)
@@ -577,7 +631,7 @@ priv fn build_level_dat_with_mode(
     put_i(mut doc, data, "version", LEVEL_NBT_VERSION)
     put_s(mut doc, data, "LevelName", cfg.name)
     put_i(mut doc, data, "GameType", cfg.game_type)
-    put_b(mut doc, data, "Difficulty", DEFAULT_DIFFICULTY)
+    put_b(mut doc, data, "Difficulty", ArenaDifficulty.id(difficulty))
     put_b(mut doc, data, "DifficultyLocked", 0i8)
     put_b(mut doc, data, "hardcore", 0i8)
     put_b(mut doc, data, "allowCommands", if cfg.allow_commands { 1i8 } else { 0i8 })
@@ -609,7 +663,7 @@ priv fn build_level_dat_with_mode(
         put_f(mut doc, spawn, "pitch", 0.0f32)
 
         let diff: u32 = new_compound_in(mut doc, data, "difficulty_settings")
-        put_s(mut doc, diff, "difficulty", "normal")
+        put_s(mut doc, diff, "difficulty", ArenaDifficulty.as_str(difficulty))
         put_b(mut doc, diff, "hardcore", 0i8)
         put_b(mut doc, diff, "locked", 0i8)
     } else {
@@ -673,10 +727,20 @@ pub fn build_preset_world_files_with_rules(
     generate_structures: bool,
     extra: ArenaRuleOptions,
 ) -> Vec<ArenaFile> {
+    build_preset_world_files_inner(cfg, preset, generate_structures, .Normal, extra)
+}
+
+priv fn build_preset_world_files_inner(
+    cfg: ArenaConfig,
+    preset: ArenaWorldPreset,
+    generate_structures: bool,
+    difficulty: ArenaDifficulty,
+    extra: ArenaRuleOptions,
+) -> Vec<ArenaFile> {
     let files: Vec<ArenaFile> = Vec.new<ArenaFile>()
     files.push(ArenaFile {
         rel_path: "level.dat",
-        bytes: build_level_dat_with_mode(cfg, extra, preset, generate_structures),
+        bytes: build_level_dat_with_mode(cfg, extra, preset, generate_structures, difficulty),
     })
     if !is_mc_1_7_10(cfg.mc_version) && uses_split_saved_data(cfg.data_version) {
         files.push(ArenaFile {
@@ -707,6 +771,22 @@ pub fn build_quiet_preset_world_files(
     generate_structures: bool,
 ) -> Vec<ArenaFile> {
     build_preset_world_files_with_rules(cfg, preset, generate_structures, ArenaRuleOptions.quiet_capture())
+}
+
+/// Builds a deterministic world file set for `cfg`, `preset`, `generate_structures`, and
+/// `difficulty` with `send_command_feedback` and `show_advancement_messages` disabled for
+/// headless E2E capture.
+///
+/// Writes `difficulty` to both `Data.Difficulty` (`0..=3`) and, when `data_version >= 4772`,
+/// `Data.difficulty_settings.difficulty`. Passing `.Normal` matches
+/// `build_quiet_preset_world_files` byte-for-byte.
+pub fn build_quiet_preset_world_files_with_difficulty(
+    cfg: ArenaConfig,
+    preset: ArenaWorldPreset,
+    generate_structures: bool,
+    difficulty: ArenaDifficulty,
+) -> Vec<ArenaFile> {
+    build_preset_world_files_inner(cfg, preset, generate_structures, difficulty, ArenaRuleOptions.quiet_capture())
 }
 
 /// Builds the complete set of gzip-compressed NBT files for a default `normal` (noise-generated

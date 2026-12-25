@@ -835,6 +835,10 @@ pub fn mc_driver_render_options_txt_with_overrides(
 /// Returns the ordered Minecraft slash commands that apply `world.time`,
 /// `world.weather`, and `world.difficulty` after entering a world.
 pub fn mc_driver_world_setup_commands(extra: McDriverScenarioExtra) -> Vec<str> {
+    md_world_setup_commands_for_entry(extra, "")
+}
+
+priv fn md_world_setup_commands_for_entry(extra: McDriverScenarioExtra, known_difficulty: str) -> Vec<str> {
     let cmds: Vec<str> = Vec.with_capacity<str>(3u64)
     if extra.world_time.len() > 0u64 {
         cmds.push("/time set ${extra.world_time}")
@@ -842,13 +846,37 @@ pub fn mc_driver_world_setup_commands(extra: McDriverScenarioExtra) -> Vec<str> 
     if extra.world_weather.len() > 0u64 {
         cmds.push("/weather ${extra.world_weather}")
     }
-    if extra.world_difficulty.len() > 0u64 {
+    // Skip `/difficulty` when the freshly auto-staged save already holds the target value;
+    // vanilla 26.4.1 `DifficultyCommand` fails with `ERROR_ALREADY_SAME_DIFFICULTY` (result 0).
+    if extra.world_difficulty.len() > 0u64
+        && (known_difficulty.len() == 0u64 || extra.world_difficulty != known_difficulty)
+    {
         cmds.push("/difficulty ${extra.world_difficulty}")
     }
     cmds
 }
 
+priv fn md_initial_staged_difficulty(world_dir: str, world_name: str, first_difficulty: str) -> str {
+    if world_dir.len() > 0u64 || world_name.len() == 0u64 {
+        return ""
+    }
+    if first_difficulty.len() > 0u64 {
+        first_difficulty.clone()
+    } else {
+        "normal"
+    }
+}
+
+priv fn md_entry_known_difficulty(staged_difficulty: str, scenario_index: u64) -> str {
+    if scenario_index == 0u64 {
+        staged_difficulty.clone()
+    } else {
+        ""
+    }
+}
+
 priv const MC_DRIVER_VALID_WORLD_PRESETS: str = "superflat, default, normal, deep_flat"
+priv const MC_DRIVER_VALID_WORLD_DIFFICULTIES: str = "peaceful, easy, normal, hard"
 
 priv struct MdWorldStageSpec {
     priv name: str
@@ -857,6 +885,7 @@ priv struct MdWorldStageSpec {
     priv generate_structures: Option<bool>
     priv mode: str
     priv cheats: Option<bool>
+    priv difficulty: str
 }
 
 priv fn md_parse_world_preset(raw: str) -> Result<launcher.ArenaWorldPreset, str> {
@@ -864,6 +893,13 @@ priv fn md_parse_world_preset(raw: str) -> Result<launcher.ArenaWorldPreset, str
     match launcher.ArenaWorldPreset.parse(lower) {
         .Some(preset) => .Ok(preset),
         .None => .Err("world.preset: unsupported value '${raw}' (expected one of: ${MC_DRIVER_VALID_WORLD_PRESETS})"),
+    }
+}
+
+priv fn md_parse_world_difficulty(raw: str) -> Result<launcher.ArenaDifficulty, str> {
+    match launcher.ArenaDifficulty.parse(raw) {
+        .Some(diff) => .Ok(diff),
+        .None => .Err("world.difficulty: unsupported value '${raw}' (expected one of: ${MC_DRIVER_VALID_WORLD_DIFFICULTIES})"),
     }
 }
 
@@ -1671,7 +1707,7 @@ pub fn mc_driver_parse_scenario_lifecycle(
                         if md_has_ascii_control(d) {
                             return .Err("world.difficulty: value contains a forbidden control byte")
                         }
-                        if d != "peaceful" && d != "easy" && d != "normal" && d != "hard" {
+                        if launcher.ArenaDifficulty.parse(d) is .None {
                             return .Err("world.difficulty: unsupported value '${d}' (expected one of: peaceful, easy, normal, hard)")
                         }
                         world_difficulty = move d
@@ -2718,18 +2754,21 @@ priv fn md_apply_world_setup_with_http(
     timeout_ms: u32,
     extra: McDriverScenarioExtra,
     has_world: bool,
+    known_difficulty: str,
     scenario_id: str,
     mut warnings_out: Vec<str>,
 ) -> Result<(), str> needs { E2eRawHttp } {
-    let cmds: Vec<str> = mc_driver_world_setup_commands(extra)
-    if cmds.len() == 0u64 {
+    if !has_world {
+        if mc_driver_world_setup_commands(extra).len() > 0u64 {
+            let wmsg: str = "${scenario_id}: ignoring world time/weather/difficulty because no world.name or --world was configured"
+            if !str_vec_contains(warnings_out, wmsg) {
+                warnings_out.push(move wmsg)
+            }
+        }
         return .Ok(())
     }
-    if !has_world {
-        let wmsg: str = "${scenario_id}: ignoring world time/weather/difficulty because no world.name or --world was configured"
-        if !str_vec_contains(warnings_out, wmsg) {
-            warnings_out.push(move wmsg)
-        }
+    let cmds: Vec<str> = md_world_setup_commands_for_entry(extra, known_difficulty)
+    if cmds.len() == 0u64 {
         return .Ok(())
     }
     let i: u64 = 0u64
@@ -2772,11 +2811,12 @@ priv fn md_apply_world_setup(
     timeout_ms: u32,
     extra: McDriverScenarioExtra,
     has_world: bool,
+    known_difficulty: str,
     scenario_id: str,
     mut warnings_out: Vec<str>,
 ) -> Result<(), str> needs { sys.SysC } {
     provide { E2eSysRawHttp } {
-        md_apply_world_setup_with_http(ctrl, timeout_ms, extra, has_world, scenario_id, mut warnings_out)
+        md_apply_world_setup_with_http(ctrl, timeout_ms, extra, has_world, known_difficulty, scenario_id, mut warnings_out)
     }
 }
 
@@ -2789,6 +2829,11 @@ priv fn md_stage_preset_world(
         .Superflat
     } else {
         md_parse_world_preset(world.preset)?
+    }
+    let difficulty: launcher.ArenaDifficulty = if world.difficulty.len() == 0u64 {
+        .Normal
+    } else {
+        md_parse_world_difficulty(world.difficulty)?
     }
     let wdir: str = pjoin(pjoin(game_dir, "saves"), world.name)
     if fs_exists(pjoin(wdir, "level.dat")) {
@@ -2809,7 +2854,7 @@ priv fn md_stage_preset_world(
         cfg.allow_commands = allow
     }
     let gen_structures: bool = world.generate_structures ?? launcher.ArenaWorldPreset.default_generate_structures(preset)
-    let files: Vec<launcher.ArenaFile> = launcher.build_quiet_preset_world_files(cfg, preset, gen_structures)
+    let files: Vec<launcher.ArenaFile> = launcher.build_quiet_preset_world_files_with_difficulty(cfg, preset, gen_structures, difficulty)
     let i: u64 = 0u64
     while i < files.len() {
         let dst: str = pjoin(wdir, files[i].rel_path)
@@ -2851,6 +2896,7 @@ priv fn md_stage_gamedir_with_seed(
         generate_structures: .None
         mode: world_mode.clone()
         cheats: world_cheats
+        difficulty: ""
     }, mut warnings)
 }
 
@@ -2862,6 +2908,9 @@ priv fn md_stage_gamedir_with_world(
 ) -> Result<(), str> needs { std.sys.Fs } {
     if opts.world_dir.len() == 0u64 && world.preset.len() > 0u64 {
         let _preset: launcher.ArenaWorldPreset = md_parse_world_preset(world.preset)?
+    }
+    if opts.world_dir.len() == 0u64 && world.difficulty.len() > 0u64 {
+        let _diff: launcher.ArenaDifficulty = md_parse_world_difficulty(world.difficulty)?
     }
     fs_remove_tree_quiet(plan.game_dir)
     if !fs_mkdir_all(plan.natives_dir) {
@@ -4034,6 +4083,7 @@ priv fn md_run_scenarios_live(
     plan: McDriverLaunchSpec,
     opts: McDriverOptions,
     items: [McDriverLoadedScenario],
+    staged_difficulty: str,
     mut warnings_out: Vec<str>,
 ) -> Vec<McDriverRow> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let rows: Vec<McDriverRow> = Vec.new<McDriverRow>()
@@ -4105,7 +4155,7 @@ priv fn md_run_scenarios_live(
         if use_simple {
             let ws_timeout0: u32 = e2e_effective_timeout_ms(0u64, sc0.timeout_ms, timeout_ms)
             let ws_t0: u64 = std.sys.Clock.now()
-            if md_apply_world_setup(ctrl1, ws_timeout0, ex0, has_world, sc0.id, mut warnings_out) is .Err(wmsg) {
+            if md_apply_world_setup(ctrl1, ws_timeout0, ex0, has_world, md_entry_known_difficulty(staged_difficulty, 0u64), sc0.id, mut warnings_out) is .Err(wmsg) {
                 let ws_el: u64 = e2e_elapsed_ms(ws_t0, std.sys.Clock.now())
                 md_send_quit_quiet(ctrl1)
                 let _w0: (Option<i64>, u64) = md_wait_or_kill_child(move child1, self_pid, MC_DRIVER_QUIT_WAIT_MS)
@@ -4225,7 +4275,7 @@ priv fn md_run_scenarios_live(
         e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes)
         md_preregister_probes(ctrl1, ptimeout, probes.view_of(), mut st)
         let ws_tn: u64 = std.sys.Clock.now()
-        if md_apply_world_setup(ctrl1, ptimeout, extra, has_world, sc.id, mut warnings_out) is .Err(wmsg) {
+        if md_apply_world_setup(ctrl1, ptimeout, extra, has_world, md_entry_known_difficulty(staged_difficulty, si), sc.id, mut warnings_out) is .Err(wmsg) {
             failures.push("#${idx} world_setup: ${wmsg}")
             results.push(E2eStepResult { index: idx, kind: "world_setup", label: "world_setup", ok: false, status: 0u32, elapsed_ms: e2e_elapsed_ms(ws_tn, std.sys.Clock.now()), detail: move wmsg })
             idx += 1u64
@@ -4314,7 +4364,7 @@ priv fn md_run_scenarios_live(
     e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes1)
     md_preregister_probes(ctrl1, ptimeout1, probes1.view_of(), mut st)
     let ws_tl: u64 = std.sys.Clock.now()
-    if md_apply_world_setup(ctrl1, ptimeout1, extra, has_world, sc.id, mut warnings_out) is .Err(wmsg) {
+    if md_apply_world_setup(ctrl1, ptimeout1, extra, has_world, md_entry_known_difficulty(staged_difficulty, last_idx), sc.id, mut warnings_out) is .Err(wmsg) {
         failures.push("#${idx} world_setup: ${wmsg}")
         results.push(E2eStepResult { index: idx, kind: "world_setup", label: "world_setup", ok: false, status: 0u32, elapsed_ms: e2e_elapsed_ms(ws_tl, std.sys.Clock.now()), detail: move wmsg })
         idx += 1u64
@@ -4804,6 +4854,7 @@ priv fn md_run_single_version(
     }
 
     let stage_warnings: Vec<str> = Vec.new<str>()
+    let world_difficulty: str = if items.len() > 0u64 { items[0u64].extra.world_difficulty.clone() } else { "" }
     let world_spec: MdWorldStageSpec = MdWorldStageSpec {
         name: world_name.clone()
         preset: world_preset.clone()
@@ -4811,14 +4862,16 @@ priv fn md_run_single_version(
         generate_structures: world_generate_structures
         mode: world_mode.clone()
         cheats: world_cheats
+        difficulty: world_difficulty.clone()
     }
     match md_stage_gamedir_with_world(plan, opts, world_spec, mut stage_warnings) {
         .Ok(()) => (),
         .Err(msg) => return .Ok([md_row(version, "live_e2e", "fail", 0u64, msg)]),
     }
+    let staged_difficulty: str = md_initial_staged_difficulty(opts.world_dir, world_name, world_difficulty)
 
     let rows: Vec<McDriverRow> = if items.len() > 0u64 {
-        md_run_scenarios_live(plan, opts, items, mut warnings_out)
+        md_run_scenarios_live(plan, opts, items, staged_difficulty, mut warnings_out)
     } else {
         md_run_builtin_smoke(plan, repo_root, opts)
     }
