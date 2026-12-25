@@ -500,16 +500,19 @@ pub fn sim_wearables_state_new() -> SimWearablesState {
 
 /// Sets a simulated base attribute value for `(entity, attr_hash)` on `SimHost`.
 pub fn sim_set_entity_attr_base(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, attr_hash: u64, base: f64) {
+    if entity.bits == 0u64 { return }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+        if bits == 0u64 { return }
         let i: u64 = 0u64
         while i < st.wearables.attr_bases.len() {
-            if st.wearables.attr_bases[i].0 == entity.bits && st.wearables.attr_bases[i].1 == attr_hash {
-                st.wearables.attr_bases[i] = (entity.bits, attr_hash, base)
+            if st.wearables.attr_bases[i].0 == bits && st.wearables.attr_bases[i].1 == attr_hash {
+                st.wearables.attr_bases[i] = (bits, attr_hash, base)
                 return
             }
             i += 1u64
         }
-        st.wearables.attr_bases.push((entity.bits, attr_hash, base))
+        st.wearables.attr_bases.push((bits, attr_hash, base))
     })
 }
 
@@ -522,10 +525,13 @@ pub fn sim_set_menu_mount_entity(s: std.sync.Shared<std.sync.Mutex<SimState>>, m
 
 /// Computes the simulated effective attribute value matching vanilla `AttributeInstance.calculateValue`.
 pub fn sim_entity_attr_value_locked(st: SimState, entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
+    if entity.bits == 0u64 { return .None }
+    let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+    if bits == 0u64 { return .None }
     let base_opt: Option<f64> = .None
     let i: u64 = 0u64
     while i < st.wearables.attr_bases.len() {
-        if st.wearables.attr_bases[i].0 == entity.bits && st.wearables.attr_bases[i].1 == attr_hash {
+        if st.wearables.attr_bases[i].0 == bits && st.wearables.attr_bases[i].1 == attr_hash {
             base_opt = .Some(st.wearables.attr_bases[i].2)
             break
         }
@@ -535,7 +541,7 @@ pub fn sim_entity_attr_value_locked(st: SimState, entity: ai.EntityId, attr_hash
     let x: f64 = base
     let j: u64 = 0u64
     while j < st.wearables.attr_mods.len() {
-        if st.wearables.attr_mods[j].entity_bits == entity.bits && st.wearables.attr_mods[j].attr_hash == attr_hash
+        if st.wearables.attr_mods[j].entity_bits == bits && st.wearables.attr_mods[j].attr_hash == attr_hash
             && st.wearables.attr_mods[j].op == ATTR_OP_ADD_VALUE
         {
             x += st.wearables.attr_mods[j].amount
@@ -545,7 +551,7 @@ pub fn sim_entity_attr_value_locked(st: SimState, entity: ai.EntityId, attr_hash
     let y: f64 = x
     j = 0u64
     while j < st.wearables.attr_mods.len() {
-        if st.wearables.attr_mods[j].entity_bits == entity.bits && st.wearables.attr_mods[j].attr_hash == attr_hash
+        if st.wearables.attr_mods[j].entity_bits == bits && st.wearables.attr_mods[j].attr_hash == attr_hash
             && st.wearables.attr_mods[j].op == ATTR_OP_ADD_MULTIPLIED_BASE
         {
             y += x * st.wearables.attr_mods[j].amount
@@ -554,7 +560,7 @@ pub fn sim_entity_attr_value_locked(st: SimState, entity: ai.EntityId, attr_hash
     }
     j = 0u64
     while j < st.wearables.attr_mods.len() {
-        if st.wearables.attr_mods[j].entity_bits == entity.bits && st.wearables.attr_mods[j].attr_hash == attr_hash
+        if st.wearables.attr_mods[j].entity_bits == bits && st.wearables.attr_mods[j].attr_hash == attr_hash
             && st.wearables.attr_mods[j].op == ATTR_OP_ADD_MULTIPLIED_TOTAL
         {
             y *= 1.0f64 + st.wearables.attr_mods[j].amount

@@ -351,7 +351,8 @@ pub fn sim_entity_pose_offset(
     part: u32,
 ) -> Option<EntityPoseOffset> {
     std.sync.Shared.with_mutex<SimState, Option<EntityPoseOffset>>(s, |mut st: SimState| -> Option<EntityPoseOffset> {
-        sim_entity_pose_table_get(st.entity_pose_offsets, entity, part)
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        sim_entity_pose_table_get(st.entity_pose_offsets, resolved, part)
     })
 }
 

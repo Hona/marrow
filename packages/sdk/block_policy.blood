@@ -1083,11 +1083,14 @@ pub fn sim_entity_bind_home_locked(
 
 /// Returns the simulated home-block binding `(dim, x, y, z)` for `entity`, if any.
 pub fn sim_entity_home_of(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> Option<(i32, i32, i32, i32)> {
+    if entity.bits == 0u64 { return .None }
     std.sync.Shared.with_mutex<SimState, Option<(i32, i32, i32, i32)>>(s, |mut st: SimState| -> Option<(i32, i32, i32, i32)> {
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+        if bits == 0u64 { return .None }
         let i: u64 = 0u64
         while i < st.block_policy.home_bindings.len() {
             let b: SimEntityHomeBinding = st.block_policy.home_bindings[i]
-            if b.entity_bits == entity.bits {
+            if b.entity_bits == bits {
                 return .Some((b.dim, b.x, b.y, b.z))
             }
             i += 1u64

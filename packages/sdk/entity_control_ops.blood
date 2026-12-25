@@ -161,10 +161,12 @@ pub fn sim_set_entity_nbt(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: 
     if entity.bits == 0u64 { return }
     let copy: str = snbt.clone()
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+        if bits == 0u64 { return }
         if copy.len() == 0u64 {
-            let _ = st.world_ops.entity_ctrl.entity_nbt.remove(entity.bits)
+            let _ = st.world_ops.entity_ctrl.entity_nbt.remove(bits)
         } else {
-            let _ = st.world_ops.entity_ctrl.entity_nbt.insert(entity.bits, copy.clone())
+            let _ = st.world_ops.entity_ctrl.entity_nbt.insert(bits, copy.clone())
         }
     })
 }
@@ -174,7 +176,9 @@ pub fn sim_entity_save_nbt_locked(st: SimState, entity: ai.EntityId, flags: u32,
     if !entity_save_nbt_args_ok(entity, flags) {
         return -1i64
     }
-    let .Some(s) = st.world_ops.entity_ctrl.entity_nbt.lookup(entity.bits) else {
+    let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+    if bits == 0u64 { return -1i64 }
+    let .Some(s) = st.world_ops.entity_ctrl.entity_nbt.lookup(bits) else {
         return -1i64
     }
     let raw: [u8] = s
@@ -223,8 +227,11 @@ priv fn sim_ec_merged_flags(ec: SimEntityControlState, eid: u64) -> u32 {
 
 /// Returns the merged simulated `ENT_CTRL_*` mask across all mod slots for `entity`.
 pub fn sim_entity_ctrl_flags(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> u32 {
+    if entity.bits == 0u64 { return 0u32 }
     std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
-        sim_ec_merged_flags(st.world_ops.entity_ctrl, entity.bits)
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+        if bits == 0u64 { return 0u32 }
+        sim_ec_merged_flags(st.world_ops.entity_ctrl, bits)
     })
 }
 
@@ -239,11 +246,13 @@ pub fn sim_entity_set_flags_locked(
     if !entity_set_flags_args_ok(entity, set_mask, clear_mask) {
         return false
     }
+    let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+    if bits == 0u64 { return false }
     let found: Option<u64> = .None
     let i: u64 = 0u64
     while i < st.world_ops.entity_ctrl.flags.len() {
         let f: SimEntityCtrlFlags = st.world_ops.entity_ctrl.flags[i]
-        if f.owner_slot == slot && f.entity_id == entity.bits {
+        if f.owner_slot == slot && f.entity_id == bits {
             found = .Some(i)
             break
         }
@@ -258,13 +267,13 @@ pub fn sim_entity_set_flags_locked(
             st.world_ops.entity_ctrl.flags[idx].mask = next
         }
     } else if next != 0u32 {
-        st.world_ops.entity_ctrl.flags.push(SimEntityCtrlFlags { owner_slot: slot, entity_id: entity.bits, mask: next })
+        st.world_ops.entity_ctrl.flags.push(SimEntityCtrlFlags { owner_slot: slot, entity_id: bits, mask: next })
     }
-    let merged: u32 = sim_ec_merged_flags(st.world_ops.entity_ctrl, entity.bits)
+    let merged: u32 = sim_ec_merged_flags(st.world_ops.entity_ctrl, bits)
     if (merged & ENT_CTRL_NO_AI) != 0u32 {
-        let _ = st.ei.no_ai.insert(entity.bits)
+        let _ = st.ei.no_ai.insert(bits)
     } else if (clear_mask & ENT_CTRL_NO_AI) != 0u32 {
-        let _ = st.ei.no_ai.remove(entity.bits)
+        let _ = st.ei.no_ai.remove(bits)
     }
     true
 }
@@ -278,16 +287,22 @@ pub fn sim_entity_set_target_locked(
     ignore_entity: ai.EntityId,
     ignore_ticks: u32,
 ) -> bool {
-    if entity.bits == 0u64 || (target.bits != 0u64 && target.bits == entity.bits) {
+    if entity.bits == 0u64 {
         return false
     }
-    let _ = st.world_ops.entity_ctrl.targets.insert(entity.bits, target.bits)
+    let ebits: u64 = sim_resolve_entity_locked(st, entity).bits
+    let tbits: u64 = sim_resolve_entity_locked(st, target).bits
+    let ibits: u64 = sim_resolve_entity_locked(st, ignore_entity).bits
+    if ebits == 0u64 || (tbits != 0u64 && tbits == ebits) {
+        return false
+    }
+    let _ = st.world_ops.entity_ctrl.targets.insert(ebits, tbits)
     let clamped: u32 = if ignore_ticks > ENTITY_TARGET_IGNORE_MAX_TICKS { ENTITY_TARGET_IGNORE_MAX_TICKS } else { ignore_ticks }
-    if clamped > 0u32 || ignore_entity.bits != 0u64 {
+    if clamped > 0u32 || ibits != 0u64 {
         let i: u64 = 0u64
         while i < st.world_ops.entity_ctrl.target_ignores.len() {
             let r: SimEntityTargetIgnore = st.world_ops.entity_ctrl.target_ignores[i]
-            if r.owner_slot == slot && r.mob_id == entity.bits && r.ignored_id == ignore_entity.bits {
+            if r.owner_slot == slot && r.mob_id == ebits && r.ignored_id == ibits {
                 let _ = st.world_ops.entity_ctrl.target_ignores.swap_remove(i) ?? SimEntityTargetIgnore { owner_slot: 0u32, mob_id: 0u64, ignored_id: 0u64, ignore_ticks: 0u32 }
             } else {
                 i += 1u64
@@ -296,8 +311,8 @@ pub fn sim_entity_set_target_locked(
         if clamped > 0u32 {
             st.world_ops.entity_ctrl.target_ignores.push(SimEntityTargetIgnore {
                 owner_slot: slot,
-                mob_id: entity.bits,
-                ignored_id: ignore_entity.bits,
+                mob_id: ebits,
+                ignored_id: ibits,
                 ignore_ticks: clamped,
             })
         }
@@ -308,8 +323,10 @@ pub fn sim_entity_set_target_locked(
 /// Locked `SimHost` implementation of `WorldWrite.entity_set_air_supply` (clamped to `[0, 300]`).
 pub fn sim_entity_set_air_supply_locked(mut st: SimState, entity: ai.EntityId, air_ticks: i32) -> bool {
     if entity.bits == 0u64 { return false }
+    let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+    if bits == 0u64 { return false }
     let c: i32 = if air_ticks < 0i32 { 0i32 } else if air_ticks > 300i32 { 300i32 } else { air_ticks }
-    let _ = st.world_ops.entity_ctrl.air_supply.insert(entity.bits, c)
+    let _ = st.world_ops.entity_ctrl.air_supply.insert(bits, c)
     true
 }
 
@@ -325,11 +342,13 @@ pub fn sim_player_set_break_speed_mult_locked(
     mult: f32,
 ) -> bool {
     if !break_speed_mult_args_ok(player, mult) { return false }
+    let pbits: u64 = sim_resolve_entity_locked(st, player).bits
+    if pbits == 0u64 { return false }
     let c: f32 = if mult > BREAK_SPEED_MULT_MAX { BREAK_SPEED_MULT_MAX } else { mult }
     let i: u64 = 0u64
     while i < st.world_ops.entity_ctrl.break_speeds.len() {
         let e: SimBreakSpeedOverride = st.world_ops.entity_ctrl.break_speeds[i]
-        if e.owner_slot == slot && e.player_id == player.bits {
+        if e.owner_slot == slot && e.player_id == pbits {
             let _ = st.world_ops.entity_ctrl.break_speeds.swap_remove(i) ?? SimBreakSpeedOverride { owner_slot: 0u32, player_id: 0u64, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, mult: 1.0f32 }
         } else {
             i += 1u64
@@ -337,7 +356,7 @@ pub fn sim_player_set_break_speed_mult_locked(
     }
     if c != 1.0f32 {
         st.world_ops.entity_ctrl.break_speeds.push(SimBreakSpeedOverride {
-            owner_slot: slot, player_id: player.bits, dim, x, y, z, mult: c,
+            owner_slot: slot, player_id: pbits, dim, x, y, z, mult: c,
         })
     }
     true

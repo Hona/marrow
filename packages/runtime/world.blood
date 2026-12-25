@@ -4759,10 +4759,11 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             }
             removed || is_transient || is_active_xp_orb
         } else {
-            let rm: bool = ai.EntityWorld.despawn(mut b_sl35[0u64].sim.entities, id)
+            let resolved: ai.EntityId = marrow.sim_resolve_entity_locked(b_sl35[0u64].sim, id)
+            let rm: bool = ai.EntityWorld.despawn(mut b_sl35[0u64].sim.entities, resolved)
             if rm {
-                marrow.sim_remove_ride_links_for_locked(mut b_sl35[0u64].sim, id)
-                marrow.sim_remove_entity_extras_locked(mut b_sl35[0u64].sim, id)
+                marrow.sim_remove_ride_links_for_locked(mut b_sl35[0u64].sim, resolved)
+                marrow.sim_remove_entity_extras_locked(mut b_sl35[0u64].sim, resolved)
             }
             rm
         }
@@ -5621,10 +5622,11 @@ priv fn rtw_player_effect_flags(
     let cmd_entity_id: u32 = (eff_target_id & 0xFFFF_FFFFu64).to_u32()
     let combat_changed: bool = false
     if !live {
+        let resolved_peid: u64 = marrow.sim_resolve_entity_locked(b.sim, ai.EntityId { bits: player_entity_id }).bits
         let found_pi: Option<u64> = .None
         let pi: u64 = 0u64
         while pi < b.sim.players.len() {
-            if b.sim.players[pi].entity_id.bits == player_entity_id {
+            if resolved_peid != 0u64 && b.sim.players[pi].entity_id.bits == resolved_peid {
                 found_pi = .Some(pi)
                 break
             }
@@ -7538,7 +7540,8 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
                 cancelled: false
             }
         }
-        if ai.EntityWorld.index_of(b_sl60[0u64].sim.entities, target).is_none() || safe_in <= 0.0f32 {
+        let hit: ai.EntityId = marrow.sim_resolve_entity_locked(b_sl60[0u64].sim, target)
+        if ai.EntityWorld.index_of(b_sl60[0u64].sim.entities, hit).is_none() || safe_in <= 0.0f32 {
             return marrow.DamageEvent {
                 target: ai.ENTITY_NULL
                 attacker
@@ -7549,7 +7552,7 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
                 cancelled: true
             }
         }
-        let dealt: f32 = ai.EntityWorld.damage(mut b_sl60[0u64].sim.entities, target, safe_in)
+        let dealt: f32 = ai.EntityWorld.damage(mut b_sl60[0u64].sim.entities, hit, safe_in)
         if rt_bridge_has_cmd_ring(b_sl60[0u64]) && dealt > 0.0f32 {
             let payload: [u8; 24] = [0u8; 24]
             wire.put_u32_le(mut payload, 0u64, (target.bits & 0xFFFF_FFFFu64).to_u32())

@@ -47,7 +47,7 @@ priv fn rtw_entity_sounds(b: HostBridge, entity: ai.EntityId) -> Option<(u64, u6
         if rc < 17i32 || resp[0u64] != 1u8 { return .None }
         return .Some((wire.get_u64_le(resp, 1u64), wire.get_u64_le(resp, 9u64)))
     }
-    b.sim.world_telemetry.entity_sounds.lookup(entity.bits)
+    marrow.sim_entity_sounds_locked(b.sim, entity)
 }
 
 priv fn rtw_entity_container_slots(b: HostBridge, entity: ai.EntityId, start: u32, mut out: [marrow.StackHandle]) -> i32 needs { sys.SysC } {
@@ -75,7 +75,8 @@ priv fn rtw_entity_container_slots(b: HostBridge, entity: ai.EntityId, start: u3
         }
         return total
     }
-    let (total, cp): (i32, Vec<marrow.StackHandle>) = marrow.sim_entity_container_slots_locked(b.sim.world_telemetry, entity, start, want)
+    let resolved: ai.EntityId = marrow.sim_resolve_entity_locked(b.sim, entity)
+    let (total, cp): (i32, Vec<marrow.StackHandle>) = marrow.sim_entity_container_slots_locked(b.sim.world_telemetry, resolved, start, want)
     let i: u64 = 0u64
     while i < cp.len() && i < out.len() {
         out[i] = cp[i]

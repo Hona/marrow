@@ -358,26 +358,41 @@ pub fn SimWorldTelemetryState.new() -> SimWorldTelemetryState {
 
 /// Seeds `(hurt_sound_hash, death_sound_hash)` for `entity` in `SimHost`.
 pub fn sim_set_entity_sounds(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, hurt: u64, death: u64) {
+    if ai.EntityId.is_null(entity) { return }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        let _ = st.world_telemetry.entity_sounds.insert(entity.bits, (hurt, death))
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        let _ = st.world_telemetry.entity_sounds.insert(resolved.bits, (hurt, death))
     })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.entity_sounds`.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_sounds_locked(st: SimState, entity: ai.EntityId) -> Option<(u64, u64)> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    st.world_telemetry.entity_sounds.lookup(resolved.bits)
 }
 
 /// Seeds non-player container slots for `entity` in `SimHost`.
 pub fn sim_set_entity_container(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, slots: [StackHandle]) {
+    if ai.EntityId.is_null(entity) { return }
     let cp: Vec<StackHandle> = Vec.with_capacity<StackHandle>(slots.len())
     let i: u64 = 0u64
     while i < slots.len() { cp.push(slots[i]); i += 1u64 }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
         let j: u64 = 0u64
         while j < st.world_telemetry.entity_containers.len() {
-            if st.world_telemetry.entity_containers[j].entity_bits == entity.bits {
+            if st.world_telemetry.entity_containers[j].entity_bits == resolved.bits {
                 st.world_telemetry.entity_containers[j].slots = cp.clone()
                 return
             }
             j += 1u64
         }
-        st.world_telemetry.entity_containers.push(SimEntityContainer { entity_bits: entity.bits, slots: cp.clone() })
+        st.world_telemetry.entity_containers.push(SimEntityContainer { entity_bits: resolved.bits, slots: cp.clone() })
     })
 }
 

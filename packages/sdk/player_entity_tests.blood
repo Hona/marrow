@@ -664,3 +664,329 @@ test "issue_865_sim_host_player_teleport_moves_backing_entity" {
         assert hits[0u64] == p0_back
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pe972_reads_zero_alloc(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    eid: ai.EntityId,
+    attr_hash: u64,
+    mut effs: [EntityEffect],
+    mut name_buf: [u8],
+) -> bool {
+    provide { SimHost(s) } {
+        let .Some(d) = WorldRead.entity_details(eid) else { return false }
+        let ec: u32 = WorldRead.entity_effects(eid, mut effs)
+        let nl: i64 = WorldRead.entity_display_name(eid, mut name_buf)
+        let snd: Option<(u64, u64)> = WorldRead.entity_sounds(eid)
+        let vm: Option<EntityVisualMeta> = WorldRead.entity_visual_meta(eid)
+        let av: Option<f64> = WorldRead.entity_attr_value(eid, attr_hash)
+        let em: Option<u8> = WorldRead.entity_equip_mask(eid)
+        let xp: i32 = WorldRead.entity_xp_reward(eid, true)
+        let ri: RiderInput = WorldRead.rider_input(eid)
+        (d.flags & ED_FLAG_IS_PLAYER) != 0u32
+            && d.health == 10.0f32
+            && ec == 1u32
+            && nl == 4i64
+            && snd == .Some((0xAAu64, 0xBBu64))
+            && vm.is_some()
+            && av == .Some(3.0f64)
+            && em == .Some(0x3Fu8)
+            && xp == 7i32
+            && ri.forward == 1i8
+    }
+}
+
+test "issue_972_sim_host_entity_details_and_siblings_resolve_player_entity" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let pos: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let p1_back: ai.EntityId = sim_add_player(s, 1u32, 0i32, pos)
+    let p1_live: ai.EntityId = player_entity(1u32)
+    // Slot 1 comes from spawn_entity_nbt: it must skip generation 1 so it never shadows player_entity(1).
+    let sheep_h: u64 = std.hash.xxh64("minecraft:sheep", 0u64)
+    let nbt_mob: ai.EntityId = provide { SimHost(s) } {
+        WorldWrite.spawn_entity_nbt(0i32, pos, sheep_h, "{Color:14b}")
+    }
+    assert ai.EntityId.index(nbt_mob) == 1u32 && ai.EntityId.gen(nbt_mob) >= 2u32
+    assert nbt_mob != p1_live && entity_network_id(nbt_mob) is .None
+
+    let p2_back: ai.EntityId = sim_add_player(s, 2u32, 0i32, pos)
+    let p2_live: ai.EntityId = player_entity(2u32)
+    let mob: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+    let boat: ai.EntityId = sim_add_entity(s, "minecraft:oak_boat", 0i32, Vec3d { x: 50.0f64, y: 64.0f64, z: 0.0f64 }, 0.6f32, 0.5f32, 1.0f32)
+    let bare_mob: ai.EntityId = ai.EntityId.from_parts(55u32, 1u32)
+    let unknown: ai.EntityId = player_entity(999u32)
+
+    // Player without a backing entity must never store under key 0 or wipe other entities.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.players.push(SimPlayer.new(50u32, 0i32, pos, ai.ENTITY_NULL))
+    })
+    let p_null: ai.EntityId = player_entity(50u32)
+
+    // Seed entity_details in both directions (backing -> live and live -> backing), plus mobs.
+    let d1: EntityDetails = entity_details_empty()
+    d1.flags = ED_FLAG_LIVING | ED_FLAG_IS_PLAYER
+    d1.health = 10.0f32
+    d1.max_health = 20.0f32
+    let d2: EntityDetails = entity_details_empty()
+    d2.flags = ED_FLAG_LIVING | ED_FLAG_IS_PLAYER
+    d2.health = 18.0f32
+    d2.max_health = 20.0f32
+    let dm: EntityDetails = entity_details_empty()
+    dm.flags = ED_FLAG_LIVING | ED_FLAG_MOB
+    dm.health = 12.0f32
+    dm.max_health = 20.0f32
+    let dbare: EntityDetails = entity_details_empty()
+    dbare.flags = ED_FLAG_LIVING | ED_FLAG_TAMED
+    dbare.health = 8.0f32
+    dbare.max_health = 20.0f32
+
+    sim_set_entity_details(s, p1_back, .Some(d1))
+    sim_set_entity_details(s, p2_live, .Some(d2))
+    sim_set_entity_details(s, mob, .Some(dm))
+    sim_set_entity_details(s, bare_mob, .Some(dbare))
+    sim_set_entity_details(s, p_null, .Some(d1))
+    sim_set_entity_details(s, ai.ENTITY_NULL, .Some(d1))
+
+    // Seed sibling entity state using mixed backing and live handles.
+    let eff1: EntityEffect = EntityEffect { effect_hash: 0xEEu64, amplifier: 1i32, duration_ticks: 200i32, flags: ENTITY_EFFECT_FLAG_BENEFICIAL }
+    let eff2: EntityEffect = EntityEffect { effect_hash: 0xFFu64, amplifier: 0i32, duration_ticks: 100i32, flags: 0u32 }
+    sim_set_entity_effects(s, p1_back, [eff1])
+    sim_set_entity_effects(s, p2_live, [eff2])
+    sim_set_entity_display_name(s, p1_back, "Alex")
+    sim_set_entity_display_name(s, p2_live, "Steve")
+    sim_set_entity_sounds(s, p1_back, 0xAAu64, 0xBBu64)
+    sim_set_entity_sounds(s, p2_live, 0xCCu64, 0xDDu64)
+    let apple: StackHandle = StackHandle { key: resource.key_from_bits(0x777u64), amount: 3i64, aux_val: 0u64 }
+    sim_set_entity_container(s, p1_back, [apple])
+    let vm1: EntityVisualMeta = EntityVisualMeta { variant_hash: 0u64, size: 0i32, flags: ENTITY_FLAG_LIVING | ENTITY_FLAG_PLAYER }
+    sim_set_entity_visual_meta(s, p1_back, vm1)
+    let reach: u64 = std.hash.xxh64("minecraft:entity_interaction_range", 0u64)
+    let elytra: u64 = std.hash.xxh64("minecraft:elytra", 0u64)
+    let wheat: u64 = std.hash.xxh64("minecraft:wheat", 0u64)
+    sim_set_entity_attr_base(s, p1_back, reach, 3.0f64)
+    let ri1: RiderInput = RiderInput { forward: 1i8, strafe: 0i8, jump: true, sneak: false, sprint: false }
+    sim_set_rider_input(s, p1_back, ri1)
+    sim_set_entity_data_mod_id(s, "demo")
+    assert sim_set_entity_data(s, p1_back, "demo", [1u8, 2u8, 3u8])
+    sim_set_entity_nbt(s, p1_back, "{Tag:1b}")
+    sim_set_animal_breedable(s, p1_back, wheat, true)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.wearables.equip_masks.insert(p1_back.bits, 0x3Fu8)
+        let _ = st.world_ops.industry.xp_rewards.insert(p1_back.bits, 7i32)
+        assert st.ei.details.lookup(0u64) is .None
+    })
+
+    // Zero-alloc check across resolved reads.
+    let eff_buf: [EntityEffect; 4] = [entity_effect_empty(); 4]
+    let name_buf: [u8; 16] = [0u8; 16]
+    assert pe972_reads_zero_alloc(s, p1_live, reach, mut eff_buf, mut name_buf)
+    assert std.bytes.eq(name_buf[0u64..4u64], "Alex")
+
+    provide { SimHost(s) } {
+        // Exact #972 flow: entity_query_box -> entity_details finds both players and the mob.
+        let hits: [ai.EntityId; 8] = [ai.ENTITY_NULL; 8]
+        let n: u32 = WorldRead.entity_query_box(
+            0i32,
+            Vec3d { x: -2.0f64, y: 62.0f64, z: -2.0f64 },
+            Vec3d { x: 2.0f64, y: 68.0f64, z: 2.0f64 },
+            mut hits,
+        )
+        assert n == 4u32
+        let saw_p1: bool = false
+        let saw_p2: bool = false
+        let saw_mob: bool = false
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            let h: ai.EntityId = hits[i]
+            if h == p1_live {
+                let .Some(gd) = WorldRead.entity_details(h) else { assert false; return }
+                assert (gd.flags & ED_FLAG_IS_PLAYER) != 0u32 && gd.health == 10.0f32
+                saw_p1 = true
+            } else if h == p2_live {
+                let .Some(gd) = WorldRead.entity_details(h) else { assert false; return }
+                assert (gd.flags & ED_FLAG_IS_PLAYER) != 0u32 && gd.health == 18.0f32
+                saw_p2 = true
+            } else if h == mob {
+                let .Some(gd) = WorldRead.entity_details(h) else { assert false; return }
+                assert (gd.flags & ED_FLAG_MOB) != 0u32 && (gd.flags & ED_FLAG_IS_PLAYER) == 0u32
+                saw_mob = true
+            }
+            i += 1u64
+        }
+        assert saw_p1 && saw_p2 && saw_mob
+
+        // Reverse direction, bare gen-1 mob, unknown, null, and backing-less player.
+        assert WorldRead.entity_details(p2_back).is_some()
+        assert WorldRead.entity_details(bare_mob).is_some()
+        assert WorldRead.entity_details(unknown) is .None
+        assert WorldRead.entity_details(ai.ENTITY_NULL) is .None
+        assert WorldRead.entity_details(p_null) is .None
+
+        // entity_heal, entity_set_fire, entity_knockback, entity_set_size share the resolved key.
+        assert WorldWrite.entity_heal(p1_live, 6.0f32)
+        let .Some(healed) = WorldRead.entity_details(p1_back) else { assert false; return }
+        assert healed.health == 16.0f32
+        assert WorldWrite.entity_set_size(p1_live, 3i32, false)
+        let .Some(sized) = WorldRead.entity_details(p1_back) else { assert false; return }
+        assert sized.cube_size == 3u8
+        assert WorldWrite.entity_set_fire(p1_live, 80i32)
+        assert WorldWrite.entity_set_fire(p1_back, 0i32)
+        assert WorldWrite.entity_knockback(p1_live, 0.5f32, 1.0f64, 0.0f64)
+        assert !WorldWrite.entity_heal(p_null, 1.0f32)
+
+        // entity_effects and entity_display_name (reverse direction + unknown).
+        assert WorldRead.entity_effects(p2_back, mut eff_buf) == 1u32 && eff_buf[0u64].effect_hash == 0xFFu64
+        assert WorldRead.entity_effects(unknown, mut eff_buf) == 0u32
+        assert WorldRead.entity_display_name(p2_back, mut name_buf) == 5i64
+        assert std.bytes.eq(name_buf[0u64..5u64], "Steve")
+        assert WorldRead.entity_display_name(unknown, mut name_buf) == -1i64
+
+        // entity_sounds, entity_container_slots, entity_visual_meta.
+        assert WorldRead.entity_sounds(p2_back) == .Some((0xCCu64, 0xDDu64))
+        assert WorldRead.entity_sounds(unknown) is .None
+        let cslots: [StackHandle; 4] = [stack_handle_empty(); 4]
+        assert WorldRead.entity_container_slots(p1_live, 0u32, mut cslots) == 1i32
+        assert cslots[0u64] == apple
+        assert WorldRead.entity_visual_meta(unknown) is .None
+
+        // entity_data_get / entity_data_set across handles.
+        let dbuf: [u8; 8] = [0u8; 8]
+        assert WorldRead.entity_data_get(p1_live, mut dbuf) == 3i64 && dbuf[2u64] == 3u8
+        assert WorldRead.entity_data_get(unknown, mut dbuf) == -1i64
+        assert WorldWrite.entity_data_set(p1_live, [9u8, 8u8])
+        assert WorldRead.entity_data_get(p1_back, mut dbuf) == 2i64 && dbuf[0u64] == 9u8
+        let empty_b: [u8; 0] = []
+        assert WorldWrite.entity_data_set(p1_live, empty_b)
+
+        // Attributes, traits, equip mask/set, attachments/overrides.
+        assert WorldWrite.entity_attr_modifier_set(p1_live, reach, "demo:ring", 2.0f64, ATTR_OP_ADD_VALUE, false)
+        assert WorldRead.entity_attr_value(p1_back, reach) == .Some(5.0f64)
+        assert WorldWrite.entity_attr_modifier_remove(p1_back, reach, "demo:ring")
+        assert WorldRead.entity_attr_value(p1_live, reach) == .Some(3.0f64)
+        assert WorldRead.entity_attr_value(unknown, reach) is .None
+        assert WorldWrite.entity_set_traits(p1_back, TRAIT_PIGLIN_SAFE, 0u32, 1i16, 0i16)
+        assert WorldWrite.entity_set_traits(p1_live, TRAIT_CAN_GLIDE, TRAIT_PIGLIN_SAFE, 2i16, 0i16)
+        assert !WorldWrite.entity_equip_set(p1_live, 6u8, elytra, 0u32, 1u32)
+        assert WorldWrite.entity_equip_set(p1_live, 4u8, elytra, 0u32, 1u32)
+        let att: EntityAttachment = entity_attachment_default()
+        att.kind = ATTACH_KIND_WINGS
+        att.item_hash = elytra
+        assert Gpu.entity_attachments_set(p1_back, [att])
+        assert Gpu.entity_attachments_set(p2_back, [att])
+        assert Gpu.entity_equip_override(p1_back, 4u8, EQUIP_OVERRIDE_HIDE, 0u64, 0u32)
+        assert Gpu.entity_equip_override(p1_live, 4u8, EQUIP_OVERRIDE_CLEAR, 0u64, 0u32)
+        assert Gpu.entity_attachments_clear(p_null)
+        assert Gpu.entity_attachments_clear(p1_live)
+
+        // Pose offset and entity_set_pose.
+        assert Gpu.entity_pose_offset(p1_live, POSE_PART_HEAD, [0.1f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        assert Gpu.entity_pose_offset(p1_back, POSE_PART_HEAD, [0.2f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        assert WorldWrite.entity_set_pose(p1_live, 1.0f64, 65.0f64, 2.0f64, 30.0f32, -5.0f32)
+
+        // Riding and rider_input across handles.
+        assert !WorldWrite.entity_mount(p1_back, p1_live, 0u32)
+        assert WorldWrite.entity_mount(p1_back, boat, 0u32)
+        assert !WorldWrite.entity_mount(p2_live, boat, 0u32)
+        assert WorldWrite.entity_mount(p1_live, boat, 0u32)
+        let pax: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+        assert WorldRead.entity_passengers(boat, mut pax) == 1u32 && pax[0u64] == p1_live
+        assert WorldWrite.entity_dismount(p1_back)
+        assert WorldRead.entity_passengers(boat, mut pax) == 0u32
+        assert WorldWrite.entity_mount(mob, p1_back, 0u32)
+        assert WorldRead.entity_passengers(p1_live, mut pax) == 1u32 && pax[0u64] == mob
+        assert WorldWrite.entity_dismount(mob)
+
+        // entity_control_ops: NBT, flags, target/ignore, air supply, break speed.
+        let nbt_buf: [u8; 32] = [0u8; 32]
+        assert WorldRead.entity_save_nbt(p1_live, 0u32, mut nbt_buf) == 8i64
+        assert std.bytes.eq(nbt_buf[0u64..8u64], "{Tag:1b}")
+        assert WorldRead.entity_save_nbt(nbt_mob, 0u32, mut nbt_buf) == 11i64
+        assert WorldWrite.entity_set_flags(p1_live, ENT_CTRL_NO_GRAVITY, 0u32)
+        assert !WorldWrite.entity_set_target(p1_back, p1_live, ai.ENTITY_NULL, 0u32)
+        assert WorldWrite.entity_set_target(mob, p2_live, p1_live, 40u32)
+        assert WorldWrite.entity_set_target(mob, ai.ENTITY_NULL, p1_back, 0u32)
+        assert WorldWrite.entity_set_air_supply(p1_live, 200i32)
+        assert WorldWrite.player_set_break_speed_mult(p1_live, 0i32, 0i32, 64i32, 0i32, 2.0f32)
+        assert WorldWrite.player_set_break_speed_mult(p1_back, 0i32, 0i32, 64i32, 0i32, 1.0f32)
+
+        // entity_combat_ops: effect_ex, aabb, pick_item, trait_scalar.
+        assert WorldWrite.entity_effect_ex(p1_live.bits, 0x123u64, 100i32, 0u8, EFFECT_APPLY_SHOW_ICON)
+        assert WorldWrite.entity_effect_ex(p1_back.bits, 0x123u64, 0i32, 0u8, 0u8)
+        assert WorldWrite.entity_set_aabb(p1_live.bits, -0.5f64, 0.0f64, -0.5f64, 0.5f64, 2.0f64, 0.5f64)
+        assert WorldWrite.entity_set_aabb(p1_back.bits, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        assert WorldWrite.entity_set_pick_item(p1_live.bits, elytra, 0u32)
+        assert WorldWrite.entity_set_pick_item(p1_back.bits, 0u64, 0u32)
+        assert WorldWrite.entity_set_trait_scalar(p1_live, TRAIT_STAT_BREAK_SPEED_MULT, 0.5f32)
+        assert WorldWrite.entity_set_trait_scalar(p1_back, TRAIT_STAT_BREAK_SPEED_MULT, trait_stat_default(TRAIT_STAT_BREAK_SPEED_MULT))
+
+        // block_policy home binding and animal breeding.
+        assert WorldWrite.entity_bind_home(p1_live, 0i32, 1i32, 2i32, 3i32, true)
+        assert WorldRead.animal_can_breed_with(p1_live, wheat, 0u32)
+        assert WorldWrite.animal_set_in_love(p1_live, 2u32, 300i32)
+        assert !WorldRead.animal_can_breed_with(p1_back, wheat, 0u32)
+    }
+
+    // Verify getters and single-entry canonical storage under p1_back.bits.
+    assert sim_get_entity_data(s, p1_back, "demo") is .None
+    assert sim_entity_ctrl_flags(s, p1_back) == ENT_CTRL_NO_GRAVITY
+    assert sim_entity_home_of(s, p1_back) == .Some((0i32, 1i32, 2i32, 3i32))
+    let .Some(po) = sim_entity_pose_offset(s, p1_live, POSE_PART_HEAD) else { assert false; return }
+    assert po.rot_rad[0u64] > 0.29f32 && po.rot_rad[0u64] < 0.31f32
+    let .Some((sp, sy, spi)) = sim_entity_pose(s, p1_live) else { assert false; return }
+    assert sp.x == 1.0f64 && sy == 30.0f32 && spi == -5.0f32
+
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_bind_home(p1_back, 0i32, 1i32, 2i32, 3i32, false)
+        assert WorldWrite.entity_set_flags(p1_back, 0u32, ENT_CTRL_NO_GRAVITY)
+    }
+    assert sim_entity_home_of(s, p1_live) is .None
+    assert sim_entity_ctrl_flags(s, p1_live) == 0u32
+
+    // Clearing entity_details via p1_live removes p1_back's entry.
+    sim_set_entity_details(s, p1_live, .None)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_details(p1_back) is .None
+        assert WorldRead.entity_details(p1_live) is .None
+    }
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.ei.heals.len() == 1u64 && st.ei.heals[0u64].0 == p1_back.bits
+        assert st.ei.fire_ticks.len() == 1u64 && st.ei.fire_ticks.lookup(p1_back.bits) == .Some(0i32)
+        assert st.ei.knockbacks.len() == 1u64 && st.ei.knockbacks[0u64].0 == p1_back.bits
+        assert st.wearables.traits.len() == 1u64 && st.wearables.traits[0u64].mask == TRAIT_CAN_GLIDE
+        assert st.wearables.equip_writes.len() == 1u64 && st.wearables.equip_writes[0u64].entity_bits == p1_back.bits
+        assert st.wearables.attachments.len() == 1u64 && st.wearables.attachments.contains(p2_back.bits)
+        assert st.wearables.equip_overrides.len() == 0u64
+        assert st.world_ops.entity_ctrl.target_ignores.len() == 0u64
+        assert st.world_ops.entity_ctrl.air_supply.lookup(p1_back.bits) == .Some(200i32)
+        assert st.world_ops.entity_ctrl.break_speeds.len() == 0u64
+        assert st.entity_combat.entity_effects_ex.len() == 0u64
+        assert st.entity_combat.entity_aabbs.len() == 0u64
+        assert st.entity_combat.entity_pick_items.len() == 0u64
+        assert st.entity_combat.trait_scalars.len() == 0u64
+        assert sim_entity_pose_table_len(st.entity_pose_offsets) == 1u32
+    })
+
+    // SPAWN_KIND_FINALIZE also resolves entity_details to the finalizing mob.
+    let ev: EntitySpawnEvent = EntitySpawnEvent {
+        kind: SPAWN_KIND_FINALIZE
+        reason: SPAWN_REASON_NATURAL
+        category: MOB_CAT_MONSTER
+        flags: 0u8
+        dim: 0i32
+        player_id: ai.EntityId.index(mob)
+        pad: 0u32
+        entity_type_hash: prim.id_hash_full("minecraft:zombie")
+        x: 0.0f64
+        y: 64.0f64
+        z: 0.0f64
+    }
+    sim_set_entity_spawn_event(s, .Some(ev))
+    provide { SimHost(s) } {
+        let .Some(fd) = WorldRead.entity_details(spawn_event_entity_id(ev)) else { assert false; return }
+        assert (fd.flags & ED_FLAG_MOB) != 0u32 && fd.health == 12.0f32
+    }
+    sim_set_entity_spawn_event(s, .None)
+}

@@ -4274,14 +4274,17 @@ priv fn sim_find_live_non_player_slot_locked(st: SimState, slot: u32) -> ai.Enti
     live
 }
 
-// Resolves a live-shaped (`LIVE_ENTITY_GEN = 1`) handle to its backing handle in `st.entities`
-// when `entity` is not itself a live `st.entities` slot handle. While `st.spawn.current_event` is
-// `SPAWN_KIND_FINALIZE`, `spawn_event_entity_id(ev)` resolves to the pinned non-player entity (or
-// the live non-player entity at slot `ev.player_id` when `current_event` was assigned directly),
-// matching `Mc264SpawnHooks.findActiveFinalizingMob`. Otherwise `player_entity(player_id)` maps to
-// the matching `SimPlayer`'s backing handle.
+/// Resolves a live-shaped (generation `1`) handle to its backing handle in `st.entities` when
+/// `entity` is not itself a live `st.entities` slot handle.
+///
+/// While `st.spawn.current_event` is `SPAWN_KIND_FINALIZE`, `spawn_event_entity_id(ev)` resolves
+/// to the pinned non-player entity (or the live non-player entity at slot `ev.player_id` when
+/// `current_event` was assigned directly), matching `Mc264SpawnHooks.findActiveFinalizingMob`.
+/// Otherwise `player_entity(player_id)` maps to the matching `SimPlayer`'s backing handle (or
+/// `ai.ENTITY_NULL` if that player has no backing entity), and unmatched handles are returned
+/// unchanged.
 @budget(max_heap_allocs: 0)
-priv fn sim_resolve_entity_locked(st: SimState, entity: ai.EntityId) -> ai.EntityId {
+pub fn sim_resolve_entity_locked(st: SimState, entity: ai.EntityId) -> ai.EntityId {
     if entity.bits == 0u64 || ai.EntityWorld.index_of(st.entities, entity) is .Some(_) {
         return entity
     }
@@ -4308,10 +4311,12 @@ priv fn sim_resolve_entity_locked(st: SimState, entity: ai.EntityId) -> ai.Entit
 /// Adds a simulated player with a backing entity in `SimState.entities` and returns that backing
 /// entity handle (generation `>= 2`, so it never collides with `player_entity(id)`).
 ///
-/// For non-zero `player_id`, `SimHost` entity reads (`entity_get`, `entity_uuid`,
-/// `entity_custom_name`, `entity_item`, `entity_item_details`), `sim_set_entity_*`,
-/// `entity_set_pose`, `entity_set_velocity`, `entity_despawn`, `apply_damage`, `player_effect`, and
-/// `player_selected_slot` accept both the returned backing handle and `player_entity(player_id)`,
+/// For non-zero `player_id`, `SimHost` entity reads and writes (including `entity_get`,
+/// `entity_details`, `entity_effects`, `entity_display_name`, `entity_uuid`, `entity_custom_name`,
+/// `entity_item`, `entity_item_details`, `entity_data_*`, `entity_attr_*`, `entity_sounds`,
+/// `entity_visual_meta`, riding/pose/control ops, `apply_damage`, `player_effect`, and
+/// `player_selected_slot`) and `sim_set_entity_*` / `sim_entity_*` helpers accept both the returned
+/// backing handle and `player_entity(player_id)`,
 /// and `WorldRead.entity_query_box` reports `player_entity(player_id)` to match the live host.
 /// `WorldRead.entity_get` always sets `ENTITY_FLAG_PLAYER` on the player's `EntityInfo.flags`.
 pub fn sim_add_player(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32, dim: i32, pos: Vec3d) -> ai.EntityId {
@@ -5748,13 +5753,18 @@ pub fn sim_entity_passengers_locked(st: SimState, vehicle: ai.EntityId, mut out:
     if vehicle.bits == 0u64 || out.len() == 0u64 {
         return 0u32
     }
+    let rv: ai.EntityId = sim_resolve_entity_locked(st, vehicle)
+    if rv.bits == 0u64 {
+        return 0u32
+    }
     let written: u64 = 0u64
     let seat: u32 = 0u32
     while seat < MAX_ENTITY_SEATS && written < out.len() {
         let i: u64 = 0u64
         while i < st.ride_links.len() {
             let lk: SimRideLink = st.ride_links[i]
-            if lk.vehicle.bits == vehicle.bits && lk.seat == seat {
+            let lk_v: ai.EntityId = sim_resolve_entity_locked(st, lk.vehicle)
+            if lk_v.bits == rv.bits && lk.seat == seat {
                 out[written] = lk.rider
                 written += 1u64
                 break
@@ -5771,9 +5781,13 @@ pub fn sim_rider_input_locked(st: SimState, rider: ai.EntityId) -> RiderInput {
     if rider.bits == 0u64 {
         return rider_input_empty()
     }
+    let rr: ai.EntityId = sim_resolve_entity_locked(st, rider)
+    if rr.bits == 0u64 {
+        return rider_input_empty()
+    }
     let i: u64 = 0u64
     while i < st.rider_inputs.len() {
-        if st.rider_inputs[i].rider.bits == rider.bits {
+        if st.rider_inputs[i].rider.bits == rr.bits {
             return st.rider_inputs[i].input
         }
         i += 1u64
@@ -5784,19 +5798,26 @@ pub fn sim_rider_input_locked(st: SimState, rider: ai.EntityId) -> RiderInput {
 /// Mounts `rider` onto `vehicle` at `seat` inside `st`, rejecting null IDs, self-mounts,
 /// `seat >= MAX_ENTITY_SEATS`, and seats occupied by a different rider.
 pub fn sim_entity_mount_locked(mut st: SimState, rider: ai.EntityId, vehicle: ai.EntityId, seat: u32) -> bool {
-    if rider.bits == 0u64 || vehicle.bits == 0u64 || rider.bits == vehicle.bits || seat >= MAX_ENTITY_SEATS {
+    if rider.bits == 0u64 || vehicle.bits == 0u64 || seat >= MAX_ENTITY_SEATS {
+        return false
+    }
+    let rr: ai.EntityId = sim_resolve_entity_locked(st, rider)
+    let rv: ai.EntityId = sim_resolve_entity_locked(st, vehicle)
+    if rr.bits == 0u64 || rv.bits == 0u64 || rr.bits == rv.bits {
         return false
     }
     let i: u64 = 0u64
     while i < st.ride_links.len() {
         let lk: SimRideLink = st.ride_links[i]
-        if lk.vehicle.bits == vehicle.bits && lk.seat == seat && lk.rider.bits != rider.bits {
+        let lk_v: ai.EntityId = sim_resolve_entity_locked(st, lk.vehicle)
+        let lk_r: ai.EntityId = sim_resolve_entity_locked(st, lk.rider)
+        if lk_v.bits == rv.bits && lk.seat == seat && lk_r.bits != rr.bits {
             return false
         }
         i += 1u64
     }
     let _rm: bool = sim_entity_dismount_locked(mut st, rider)
-    st.ride_links.push(SimRideLink { vehicle: vehicle, rider: rider, seat: seat })
+    st.ride_links.push(SimRideLink { vehicle: rv, rider: rider, seat: seat })
     true
 }
 
@@ -5805,13 +5826,15 @@ pub fn sim_entity_dismount_locked(mut st: SimState, rider: ai.EntityId) -> bool 
     if rider.bits == 0u64 {
         return false
     }
+    let rr: ai.EntityId = sim_resolve_entity_locked(st, rider)
     let dst: u64 = 0u64
     let i: u64 = 0u64
     let n: u64 = st.ride_links.len()
     let removed: bool = false
     while i < n {
         let lk: SimRideLink = st.ride_links[i]
-        if lk.rider.bits == rider.bits {
+        let lk_r: ai.EntityId = sim_resolve_entity_locked(st, lk.rider)
+        if lk.rider.bits == rider.bits || (rr.bits != 0u64 && lk_r.bits == rr.bits) {
             removed = true
         } else {
             if dst != i {
@@ -5829,12 +5852,20 @@ pub fn sim_entity_dismount_locked(mut st: SimState, rider: ai.EntityId) -> bool 
 
 /// Removes all simulated riding links involving `entity` as either vehicle or rider.
 pub fn sim_remove_ride_links_for_locked(mut st: SimState, entity: ai.EntityId) {
+    if entity.bits == 0u64 {
+        return
+    }
+    let re: ai.EntityId = sim_resolve_entity_locked(st, entity)
     let dst: u64 = 0u64
     let i: u64 = 0u64
     let n: u64 = st.ride_links.len()
     while i < n {
         let lk: SimRideLink = st.ride_links[i]
-        if lk.vehicle.bits != entity.bits && lk.rider.bits != entity.bits {
+        let lk_v: ai.EntityId = sim_resolve_entity_locked(st, lk.vehicle)
+        let lk_r: ai.EntityId = sim_resolve_entity_locked(st, lk.rider)
+        let hit_v: bool = lk.vehicle.bits == entity.bits || (re.bits != 0u64 && lk_v.bits == re.bits)
+        let hit_r: bool = lk.rider.bits == entity.bits || (re.bits != 0u64 && lk_r.bits == re.bits)
+        if !hit_v && !hit_r {
             if dst != i {
                 st.ride_links[dst] = lk
             }
@@ -5850,7 +5881,10 @@ pub fn sim_remove_ride_links_for_locked(mut st: SimState, entity: ai.EntityId) {
 /// Removes any simulated entity extras stored for `entity` in `st`.
 pub fn sim_remove_entity_extras_locked(mut st: SimState, entity: ai.EntityId) {
     if entity.bits != 0u64 {
-        let _prev: Option<SimEntityExtras> = st.entity_extras.remove(entity.bits)
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if resolved.bits != 0u64 {
+            let _prev: Option<SimEntityExtras> = st.entity_extras.remove(resolved.bits)
+        }
     }
 }
 
@@ -6340,25 +6374,33 @@ pub fn sim_set_rider_input(s: std.sync.Shared<std.sync.Mutex<SimState>>, rider: 
         return
     }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, rider)
+        if resolved.bits == 0u64 {
+            return
+        }
         let i: u64 = 0u64
         while i < st.rider_inputs.len() {
-            if st.rider_inputs[i].rider.bits == rider.bits {
+            if st.rider_inputs[i].rider.bits == resolved.bits {
                 st.rider_inputs[i].input = input
                 return
             }
             i += 1u64
         }
-        st.rider_inputs.push(SimRiderInputEntry { rider: rider, input: input })
+        st.rider_inputs.push(SimRiderInputEntry { rider: resolved, input: input })
     })
 }
 
 /// Returns the last pose recorded for `entity` by `WorldWrite.entity_set_pose`, or `.None`.
 pub fn sim_entity_pose(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> Option<(Vec3d, f32, f32)> {
     std.sync.Shared.with_mutex<SimState, Option<(Vec3d, f32, f32)>>(s, |mut st: SimState| -> Option<(Vec3d, f32, f32)> {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if resolved.bits == 0u64 {
+            return .None
+        }
         let i: u64 = 0u64
         while i < st.entity_poses.len() {
             let p: SimEntityPose = st.entity_poses[i]
-            if p.entity.bits == entity.bits {
+            if p.entity.bits == resolved.bits {
                 return .Some((Vec3d { x: p.x, y: p.y, z: p.z }, p.yaw, p.pitch))
             }
             i += 1u64

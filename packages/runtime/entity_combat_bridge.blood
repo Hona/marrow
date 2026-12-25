@@ -703,10 +703,11 @@ pub fn rtw_entity_set_size(mut b: HostBridge, entity: ai.EntityId, size: i32, re
         return rc == 1i32 && resp[0u64] == 1u8
     }
     b.sim.entity_combat.last_entity_size = .Some(marrow.SimEntitySize { entity, size, reset_health })
-    if b.sim.ei.details.lookup(entity.bits) is .Some(d) {
+    let resolved: ai.EntityId = marrow.sim_resolve_entity_locked(b.sim, entity)
+    if !ai.EntityId.is_null(resolved) && b.sim.ei.details.lookup(resolved.bits) is .Some(d) {
         let nd: marrow.EntityDetails = d
         nd.cube_size = size.to_u8()
-        b.sim.ei.details.insert(entity.bits, nd)
+        b.sim.ei.details.insert(resolved.bits, nd)
     }
     true
 }
