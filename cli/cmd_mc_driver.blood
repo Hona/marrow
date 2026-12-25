@@ -159,19 +159,23 @@ pub struct McDriverScenarioExtra {
     pub reload_steps: Vec<E2eStep>
     /// Optional world folder name declared under `world.name`.
     pub world_name: str
-    /// Optional world preset declared under `world.preset` (`superflat` or `normal`).
+    /// Optional validated world preset from `world.preset` (`superflat`, `default`, `normal`, or `deep_flat`; empty when omitted).
     pub world_preset: str
     /// Optional deterministic 64-bit seed declared under `world.seed` for staged worlds.
     pub world_seed: Option<i64>
+    /// Optional 64-bit unsigned world seed from top-level `seed_u64` for staged worlds (`world.seed` takes precedence).
+    pub seed_u64: Option<u64>
+    /// Optional `world.generate_structures` override for staged worlds (defaults to `true` for `default`/`normal`, `false` for flat presets).
+    pub world_generate_structures: Option<bool>
     /// Optional validated `/time set` argument from `world.time` (empty when omitted).
     pub world_time: str
     /// Optional validated `/weather` argument from `world.weather` (empty when omitted).
     pub world_weather: str
     /// Optional validated `/difficulty` argument from `world.difficulty` (empty when omitted).
     pub world_difficulty: str
-    /// Optional validated game mode from `world.mode` for staged superflat worlds (empty when omitted).
+    /// Optional validated game mode from `world.mode` for staged worlds (empty when omitted).
     pub world_mode: str
-    /// Optional `world.cheats` override (`Data.allowCommands`) for staged superflat worlds.
+    /// Optional `world.cheats` override (`Data.allowCommands`) for staged worlds.
     pub world_cheats: Option<bool>
     /// Validated `options.txt` overrides parsed from the scenario `options` object.
     pub options: Vec<McDriverOptionEntry>
@@ -832,6 +836,35 @@ pub fn mc_driver_world_setup_commands(extra: McDriverScenarioExtra) -> Vec<str> 
     cmds
 }
 
+priv const MC_DRIVER_VALID_WORLD_PRESETS: str = "superflat, default, normal, deep_flat"
+
+priv struct MdWorldStageSpec {
+    priv name: str
+    priv preset: str
+    priv seed: Option<i64>
+    priv generate_structures: Option<bool>
+    priv mode: str
+    priv cheats: Option<bool>
+}
+
+priv fn md_parse_world_preset(raw: str) -> Result<launcher.ArenaWorldPreset, str> {
+    let lower: str = ascii_lower_str(raw)
+    match launcher.ArenaWorldPreset.parse(lower) {
+        .Some(preset) => .Ok(preset),
+        .None => .Err("world.preset: unsupported value '${raw}' (expected one of: ${MC_DRIVER_VALID_WORLD_PRESETS})"),
+    }
+}
+
+priv fn md_effective_world_seed(extra: McDriverScenarioExtra) -> Option<i64> {
+    if extra.world_seed is .Some(ws) {
+        .Some(ws)
+    } else if extra.seed_u64 is .Some(s64) {
+        .Some(arena_u64_to_i64(s64))
+    } else {
+        .None
+    }
+}
+
 priv fn md_world_mode_to_game_type(mode: str) -> Option<i32> {
     if mode == "survival" {
         .Some(0i32)
@@ -1407,10 +1440,37 @@ priv fn md_parse_world_time(cur: std.json.Cursor) -> Result<str, str> {
     .Err("world.time: expected non-negative integer tick (0..=${MC_DRIVER_MAX_WORLD_TIME_TICKS}) or one of: day, noon, night, midnight, sunrise, sunset")
 }
 
-/// Parses optional `preamble`, `relaunch`, `reload_steps`, `options`, `env`, and `world`
-/// metadata from a single scenario JSON document. Rejects unsafe `.msav` traversal
-/// paths, invalid `options` or `env` entries (including CR/LF/NUL, `:` in option keys,
-/// or `=` in env keys), and invalid `world.{time,weather,difficulty,mode,cheats}` values,
+priv fn md_parse_seed_u64(cur: std.json.Cursor) -> Result<Option<u64>, str> {
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("seed_u64: malformed JSON value"),
+    }
+    if kind == .Null {
+        return .Ok(.None)
+    }
+    if kind == .Number {
+        let raw_num: str = slice_to_str_lossy(try {
+            cur.raw()?
+        } catch {
+            std.json.Bad { .. } => return .Err("seed_u64: malformed number"),
+        }).trim()
+        if !is_all_digits(raw_num) {
+            return .Err("seed_u64: expected unsigned 64-bit integer (0..=18446744073709551615); got '${raw_num}'")
+        }
+        let .Some(seed) = parse_u64_opt(raw_num) else {
+            return .Err("seed_u64: value '${raw_num}' exceeds 18446744073709551615")
+        }
+        return .Ok(.Some(seed))
+    }
+    .Err("seed_u64: expected unsigned 64-bit integer (0..=18446744073709551615)")
+}
+
+/// Parses optional `preamble`, `relaunch`, `reload_steps`, `seed_u64`, `options`, `env`,
+/// and `world` metadata from a single scenario JSON document. Rejects unsafe `.msav`
+/// traversal paths, invalid `seed_u64`, `options`, or `env` entries (including CR/LF/NUL,
+/// `:` in option keys, or `=` in env keys), and invalid
+/// `world.{preset,seed,generate_structures,time,weather,difficulty,mode,cheats}` values,
 /// and records a warning for any unrecognized `world.*` field.
 pub fn mc_driver_parse_scenario_lifecycle(
     raw_json: str,
@@ -1498,9 +1558,20 @@ pub fn mc_driver_parse_scenario_lifecycle(
     let env: Vec<launcher.EnvVar> = md_parse_scenario_env(root)?
     let warnings: Vec<str> = Vec.new<str>()
 
+    let seed_u64: Option<u64> = .None
+    let so: Option<std.json.Cursor> = try {
+        root.opt_field("seed_u64")?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON reading 'seed_u64'"),
+    }
+    if so is .Some(sc) {
+        seed_u64 = md_parse_seed_u64(sc)?
+    }
+
     let world_name: str = ""
     let world_preset: str = ""
     let world_seed: Option<i64> = .None
+    let world_generate_structures: Option<bool> = .None
     let world_time: str = ""
     let world_weather: str = ""
     let world_difficulty: str = ""
@@ -1555,9 +1626,17 @@ pub fn mc_driver_parse_scenario_lifecycle(
                         if md_has_ascii_control(p) {
                             return .Err("world.preset: value contains a forbidden control byte")
                         }
-                        world_preset = move p
+                        let _parsed_preset: launcher.ArenaWorldPreset = md_parse_world_preset(p)?
+                        world_preset = ascii_lower_str(p)
                     } else if fvk != .Null {
-                        return .Err("world.preset: expected string")
+                        return .Err("world.preset: expected one of: ${MC_DRIVER_VALID_WORLD_PRESETS}")
+                    }
+                } else if fk == "generate_structures" {
+                    if fvk == .Bool {
+                        let b: bool = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .Err("world.generate_structures: malformed boolean") }
+                        world_generate_structures = .Some(b)
+                    } else if fvk != .Null {
+                        return .Err("world.generate_structures: expected boolean")
                     }
                 } else if fk == "time" {
                     world_time = md_parse_world_time(f.value)?
@@ -1627,6 +1706,14 @@ pub fn mc_driver_parse_scenario_lifecycle(
         }
     }
 
+    if world_seed is .Some(ws) {
+        if seed_u64 is .Some(s64) {
+            if arena_u64_to_i64(s64) != ws {
+                warnings.push("world.seed (${ws}) overrides differing top-level seed_u64 (${s64})")
+            }
+        }
+    }
+
     .Ok(McDriverScenarioExtra {
         preamble: move preamble
         relaunch: move relaunch
@@ -1634,6 +1721,8 @@ pub fn mc_driver_parse_scenario_lifecycle(
         world_name: move world_name
         world_preset: move world_preset
         world_seed: world_seed
+        seed_u64: seed_u64
+        world_generate_structures: world_generate_structures
         world_time: move world_time
         world_weather: move world_weather
         world_difficulty: move world_difficulty
@@ -2617,37 +2706,33 @@ priv fn md_apply_world_setup(
 priv fn md_stage_preset_world(
     game_dir: str,
     version: str,
-    world_name: str,
-    normal_overworld: bool,
-    world_seed: Option<i64>,
-    world_mode: str,
-    world_cheats: Option<bool>,
+    world: MdWorldStageSpec,
 ) -> Result<(), str> needs { std.sys.Fs } {
-    let wdir: str = pjoin(pjoin(game_dir, "saves"), world_name)
+    let preset: launcher.ArenaWorldPreset = if world.preset.len() == 0u64 {
+        .Superflat
+    } else {
+        md_parse_world_preset(world.preset)?
+    }
+    let wdir: str = pjoin(pjoin(game_dir, "saves"), world.name)
     if fs_exists(pjoin(wdir, "level.dat")) {
         return .Ok(())
     }
     let cfg: launcher.ArenaConfig = md_arena_config_for_version(version)?
-    cfg.name = world_name.clone()
-    if normal_overworld {
-        cfg.spawn_y = 64i32
-    }
-    if world_seed is .Some(sd) {
+    cfg.name = world.name.clone()
+    cfg.spawn_y = launcher.ArenaWorldPreset.default_spawn_y(preset)
+    if world.seed is .Some(sd) {
         cfg.seed = sd
     }
-    if world_mode.len() > 0u64 {
-        if md_world_mode_to_game_type(world_mode) is .Some(gt) {
+    if world.mode.len() > 0u64 {
+        if md_world_mode_to_game_type(world.mode) is .Some(gt) {
             cfg.game_type = gt
         }
     }
-    if world_cheats is .Some(allow) {
+    if world.cheats is .Some(allow) {
         cfg.allow_commands = allow
     }
-    let files: Vec<launcher.ArenaFile> = if normal_overworld {
-        launcher.build_quiet_normal_world_files(cfg)
-    } else {
-        launcher.build_quiet_arena_world_files(cfg)
-    }
+    let gen_structures: bool = world.generate_structures ?? launcher.ArenaWorldPreset.default_generate_structures(preset)
+    let files: Vec<launcher.ArenaFile> = launcher.build_quiet_preset_world_files(cfg, preset, gen_structures)
     let i: u64 = 0u64
     while i < files.len() {
         let dst: str = pjoin(wdir, files[i].rel_path)
@@ -2682,6 +2767,25 @@ priv fn md_stage_gamedir_with_seed(
     world_cheats: Option<bool>,
     mut warnings: Vec<str>,
 ) -> Result<(), str> needs { std.sys.Fs } {
+    md_stage_gamedir_with_world(plan, opts, MdWorldStageSpec {
+        name: world_name.clone()
+        preset: world_preset.clone()
+        seed: world_seed
+        generate_structures: .None
+        mode: world_mode.clone()
+        cheats: world_cheats
+    }, mut warnings)
+}
+
+priv fn md_stage_gamedir_with_world(
+    plan: McDriverLaunchSpec,
+    opts: McDriverOptions,
+    world: MdWorldStageSpec,
+    mut warnings: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if opts.world_dir.len() == 0u64 && world.preset.len() > 0u64 {
+        let _preset: launcher.ArenaWorldPreset = md_parse_world_preset(world.preset)?
+    }
     fs_remove_tree_quiet(plan.game_dir)
     if !fs_mkdir_all(plan.natives_dir) {
         return .Err("failed to create natives directory: ${plan.natives_dir}")
@@ -2699,15 +2803,10 @@ priv fn md_stage_gamedir_with_seed(
         if !fs_is_dir(opts.world_dir) {
             return .Err("world directory not found: ${opts.world_dir}")
         }
-        let target_name: str = if world_name.len() > 0u64 { world_name.clone() } else { pbase(opts.world_dir) }
+        let target_name: str = if world.name.len() > 0u64 { world.name.clone() } else { pbase(opts.world_dir) }
         bab_copy_world_read_only(opts.world_dir, pjoin(pjoin(plan.game_dir, "saves"), target_name))?
-    } else if world_name.len() > 0u64 {
-        let preset_lc: str = ascii_lower_str(world_preset)
-        if preset_lc.len() == 0u64 || preset_lc == "superflat" {
-            md_stage_preset_world(plan.game_dir, plan.version, world_name, false, world_seed, world_mode, world_cheats)?
-        } else if preset_lc == "normal" {
-            md_stage_preset_world(plan.game_dir, plan.version, world_name, true, world_seed, world_mode, world_cheats)?
-        }
+    } else if world.name.len() > 0u64 {
+        md_stage_preset_world(plan.game_dir, plan.version, world)?
     }
     if opts.shaderpacks_dir.len() > 0u64 {
         if !fs_is_dir(opts.shaderpacks_dir) {
@@ -4081,7 +4180,11 @@ priv fn md_run_single_version(
 
     let world_name: str = ""
     let world_preset: str = ""
+    let world_preset_kind: Option<launcher.ArenaWorldPreset> = .None
     let world_seed: Option<i64> = .None
+    let has_world_seed_field: bool = false
+    let has_seed_u64_field: bool = false
+    let world_generate_structures: Option<bool> = .None
     let world_mode: str = ""
     let world_cheats: Option<bool> = .None
     let merged_options: Vec<McDriverOptionEntry> = Vec.new<McDriverOptionEntry>()
@@ -4092,12 +4195,44 @@ priv fn md_run_single_version(
         if world_name.len() == 0u64 && items[wi].extra.world_name.len() > 0u64 {
             world_name = items[wi].extra.world_name.clone()
         }
-        if world_preset.len() == 0u64 && items[wi].extra.world_preset.len() > 0u64 {
-            world_preset = items[wi].extra.world_preset.clone()
+        if items[wi].extra.world_preset.len() > 0u64 {
+            let cur_kind: launcher.ArenaWorldPreset = md_parse_world_preset(items[wi].extra.world_preset)?
+            match world_preset_kind {
+                .None => {
+                    world_preset = items[wi].extra.world_preset.clone()
+                    world_preset_kind = .Some(cur_kind)
+                },
+                .Some(prev_kind) => {
+                    if prev_kind != cur_kind {
+                        scenario_warnings.push("${items[wi].source}: world.preset '${items[wi].extra.world_preset}' differs from earlier scenario value '${world_preset}' in shared JVM run; keeping '${world_preset}'")
+                    }
+                },
+            }
         }
-        if world_seed is .None {
-            if items[wi].extra.world_seed is .Some(sd) {
-                world_seed = .Some(sd)
+        if items[wi].extra.world_seed is .Some(_) {
+            has_world_seed_field = true
+        }
+        if items[wi].extra.seed_u64 is .Some(_) {
+            has_seed_u64_field = true
+        }
+        if md_effective_world_seed(items[wi].extra) is .Some(sd) {
+            match world_seed {
+                .None => { world_seed = .Some(sd) },
+                .Some(prev_sd) => {
+                    if prev_sd != sd {
+                        scenario_warnings.push("${items[wi].source}: world seed '${sd}' differs from earlier scenario value '${prev_sd}' in shared JVM run; keeping '${prev_sd}'")
+                    }
+                },
+            }
+        }
+        if items[wi].extra.world_generate_structures is .Some(gs) {
+            match world_generate_structures {
+                .None => { world_generate_structures = .Some(gs) },
+                .Some(prev_gs) => {
+                    if prev_gs != gs {
+                        scenario_warnings.push("${items[wi].source}: world.generate_structures '${gs}' differs from earlier scenario value '${prev_gs}' in shared JVM run; keeping '${prev_gs}'")
+                    }
+                },
             }
         }
         if world_mode.len() == 0u64 && items[wi].extra.world_mode.len() > 0u64 {
@@ -4147,20 +4282,26 @@ priv fn md_run_single_version(
         world_name = pbase(opts.world_dir)
     }
     if opts.world_dir.len() > 0u64 {
+        if world_preset.len() > 0u64 {
+            scenario_warnings.push("ignoring scenario field 'world.preset=${world_preset}' because --world supplies an existing save")
+        }
+        if world_generate_structures is .Some(_) {
+            scenario_warnings.push("ignoring scenario field 'world.generate_structures' because --world supplies an existing save")
+        }
         if world_mode.len() > 0u64 {
             scenario_warnings.push("ignoring scenario field 'world.mode=${world_mode}' because --world supplies an existing save")
         }
         if world_cheats is .Some(_) {
             scenario_warnings.push("ignoring scenario field 'world.cheats' because --world supplies an existing save")
         }
-        if world_seed is .Some(_) {
+        if has_world_seed_field {
             scenario_warnings.push("ignoring scenario field 'world.seed' because --world supplies an existing save")
         }
-    } else if world_name.len() > 0u64 && world_preset.len() > 0u64 {
-        let plc: str = ascii_lower_str(world_preset)
-        if plc != "superflat" && plc != "normal" {
-            scenario_warnings.push("unsupported scenario field 'world.preset=${world_preset}' (only 'superflat' and 'normal' are auto-staged; pass --world for custom saves)")
+        if has_seed_u64_field {
+            scenario_warnings.push("ignoring scenario field 'seed_u64' because --world supplies an existing save")
         }
+    } else if world_preset.len() > 0u64 {
+        let _validated_preset: launcher.ArenaWorldPreset = md_parse_world_preset(world_preset)?
     }
     if world_name.len() == 0u64 {
         let nwi: u64 = 0u64
@@ -4261,7 +4402,15 @@ priv fn md_run_single_version(
     }
 
     let stage_warnings: Vec<str> = Vec.new<str>()
-    match md_stage_gamedir_with_seed(plan, opts, world_name, world_preset, world_seed, world_mode, world_cheats, mut stage_warnings) {
+    let world_spec: MdWorldStageSpec = MdWorldStageSpec {
+        name: world_name.clone()
+        preset: world_preset.clone()
+        seed: world_seed
+        generate_structures: world_generate_structures
+        mode: world_mode.clone()
+        cheats: world_cheats
+    }
+    match md_stage_gamedir_with_world(plan, opts, world_spec, mut stage_warnings) {
         .Ok(()) => (),
         .Err(msg) => return .Ok([md_row(version, "live_e2e", "fail", 0u64, msg)]),
     }

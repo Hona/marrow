@@ -1693,6 +1693,7 @@ test "cli_mc_driver_parses_all_repo_scenarios" {
             }
             assert ex.options.len() > 0u64
             assert ex.warnings.len() == 0u64
+            assert ex.seed_u64 == .Some(120265299357559u64)
             let warns: Vec<str> = Vec.new<str>()
             let rendered: str = match mc_driver_render_options_txt_with_overrides("26.4.1", false, 1280u32, 720u32, ex.options.view_of(), mut warns) {
                 .Ok(v) => move v,
@@ -2309,5 +2310,325 @@ test "mc_driver_step_list_exits_early_on_dead_child" {
         md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl, dir, 5000u64, mut st, mut idx, mut passed, mut failures, mut results)
         assert results.len() == 1u64
         assert failures.len() == 1u64
+    }
+}
+
+priv fn md_test_assert_staged_world_matches(wdir: str, expected: [launcher.ArenaFile]) needs { std.sys.Fs, std.r#test.Asserts } {
+    assert expected.len() == 5u64
+    let i: u64 = 0u64
+    while i < expected.len() {
+        let p: str = pjoin(wdir, expected[i].rel_path)
+        let .Some(actual) = fs_read_bytes(p) else {
+            std.r#test.assert_msg(false, "missing staged world file: ${p}")
+            return
+        }
+        assert prop_verify_deterministic_gzip_nbt(actual.view_of()) is .None
+        assert std.bytes.eq(actual.view_of(), expected[i].bytes.view_of())
+        i += 1u64
+    }
+}
+
+test "cli_mc_driver_world_presets_and_staging" {
+    // Valid world.preset values (including ASCII case normalization, `normal` alias, omitted, and null).
+    let preset_cases: [(str, str); 8] = [
+        ("superflat", "superflat"),
+        ("default", "default"),
+        ("normal", "normal"),
+        ("deep_flat", "deep_flat"),
+        ("SUPERFLAT", "superflat"),
+        ("Default", "default"),
+        ("NORMAL", "normal"),
+        ("DEEP_FLAT", "deep_flat"),
+    ]
+    let pi: u64 = 0u64
+    while pi < preset_cases.len() {
+        let (inp, want) = preset_cases[pi]
+        match mc_driver_parse_scenario_lifecycle("{\"world\":{\"preset\":\"${inp}\"}}", "", 0.015f64, 0.015f64) {
+            .Ok(ex) => {
+                assert ex.world_preset == want
+                assert ex.warnings.len() == 0u64
+            },
+            .Err(msg) => std.r#test.assert_msg(false, msg),
+        }
+        pi += 1u64
+    }
+    match mc_driver_parse_scenario_lifecycle("{\"world\":{\"preset\":null,\"generate_structures\":null,\"seed\":null},\"seed_u64\":null}", "", 0.015f64, 0.015f64) {
+        .Ok(ex) => {
+            assert ex.world_preset == ""
+            assert ex.world_generate_structures is .None
+            assert ex.world_seed is .None
+            assert ex.seed_u64 is .None
+            assert ex.warnings.len() == 0u64
+        },
+        .Err(msg) => std.r#test.assert_msg(false, msg),
+    }
+
+    // Unknown world.preset values fail closed and name all valid presets.
+    for bad_p in ["\"\"", "\"amplified\"", "\"flat\"", "\"large_biomes\"", "\"minecraft:noise\"", "42", "[]"] {
+        match mc_driver_parse_scenario_lifecycle("{\"world\":{\"preset\":${bad_p}}}", "", 0.015f64, 0.015f64) {
+            .Err(msg) => {
+                assert msg.contains("world.preset")
+                assert msg.contains("superflat")
+                assert msg.contains("default")
+                assert msg.contains("normal")
+                assert msg.contains("deep_flat")
+            },
+            .Ok(_) => std.r#test.assert_msg(false, "expected error for world.preset=${bad_p}"),
+        }
+    }
+    assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"preset\":\"default\\n\"}}", "", 0.015f64, 0.015f64) is .Err(_)
+
+    // Valid and invalid world.generate_structures, top-level seed_u64, and world.seed precedence.
+    match mc_driver_parse_scenario_lifecycle("{\"seed_u64\":18446744073709551615,\"world\":{\"preset\":\"default\",\"generate_structures\":false}}", "", 0.015f64, 0.015f64) {
+        .Ok(ex) => {
+            assert ex.seed_u64 == .Some(0xFFFF_FFFF_FFFF_FFFFu64)
+            assert md_effective_world_seed(ex) == .Some(-1i64)
+            assert ex.world_generate_structures == .Some(false)
+            assert ex.warnings.len() == 0u64
+        },
+        .Err(msg) => std.r#test.assert_msg(false, msg),
+    }
+    match mc_driver_parse_scenario_lifecycle("{\"seed_u64\":9223372036854775808,\"world\":{\"preset\":\"deep_flat\",\"generate_structures\":true}}", "", 0.015f64, 0.015f64) {
+        .Ok(ex) => {
+            assert ex.seed_u64 == .Some(0x8000_0000_0000_0000u64)
+            assert md_effective_world_seed(ex) == .Some(-9223372036854775807i64 - 1i64)
+            assert ex.world_generate_structures == .Some(true)
+        },
+        .Err(msg) => std.r#test.assert_msg(false, msg),
+    }
+    match mc_driver_parse_scenario_lifecycle("{\"seed_u64\":18446744073709551615,\"world\":{\"seed\":-1}}", "", 0.015f64, 0.015f64) {
+        .Ok(ex) => {
+            assert md_effective_world_seed(ex) == .Some(-1i64)
+            assert ex.warnings.len() == 0u64
+        },
+        .Err(msg) => std.r#test.assert_msg(false, msg),
+    }
+    match mc_driver_parse_scenario_lifecycle("{\"seed_u64\":100,\"world\":{\"seed\":200}}", "", 0.015f64, 0.015f64) {
+        .Ok(ex) => {
+            assert md_effective_world_seed(ex) == .Some(200i64)
+            assert ex.warnings.len() == 1u64
+            assert ex.warnings[0u64].contains("world.seed") && ex.warnings[0u64].contains("seed_u64")
+        },
+        .Err(msg) => std.r#test.assert_msg(false, msg),
+    }
+    for bad_gs in ["\"true\"", "1", "0", "[]", "{}"] {
+        assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"generate_structures\":${bad_gs}}}", "", 0.015f64, 0.015f64) is .Err(_)
+    }
+    for bad_seed in ["-1", "1.5", "1e5", "18446744073709551616", "\"123\"", "true", "[]"] {
+        assert mc_driver_parse_scenario_lifecycle("{\"seed_u64\":${bad_seed}}", "", 0.015f64, 0.015f64) is .Err(_)
+    }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        let tmp: str = pjoin(std.sys.temp_dir(), "marrow-md-presets-${std.sys.Clock.now()}")
+        let tmp_cleanup: str = tmp.clone()
+        defer fs_remove_tree_quiet(tmp_cleanup)
+        assert fs_mkdir_all(tmp)
+        let fake_prism: str = pjoin(tmp, "prism")
+
+        let sc_def: str = pjoin(tmp, "default.json")
+        let sc_norm: str = pjoin(tmp, "normal.json")
+        let sc_deep: str = pjoin(tmp, "deep_flat.json")
+        let sc_bad: str = pjoin(tmp, "bad_preset.json")
+        assert fs_write_text(
+            sc_def,
+            "{\"id\":\"s_def\",\"mc_versions\":[\"26.4.1\"],\"seed_u64\":18446744073709551615,\"world\":{\"name\":\"w_def\",\"preset\":\"default\",\"generate_structures\":true,\"mode\":\"survival\",\"cheats\":false},\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}],\"assertions\":[]}",
+        )
+        assert fs_write_text(
+            sc_norm,
+            "{\"id\":\"s_norm\",\"mc_versions\":[\"26.4.1\"],\"world\":{\"name\":\"w_def\",\"preset\":\"normal\",\"seed\":-1,\"generate_structures\":true},\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}],\"assertions\":[]}",
+        )
+        assert fs_write_text(
+            sc_deep,
+            "{\"id\":\"s_deep\",\"mc_versions\":[\"26.4.1\"],\"seed_u64\":9223372036854775808,\"world\":{\"name\":\"w_deep\",\"preset\":\"deep_flat\",\"generate_structures\":false},\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}],\"assertions\":[]}",
+        )
+        assert fs_write_text(
+            sc_bad,
+            "{\"id\":\"s_bad\",\"mc_versions\":[\"26.4.1\"],\"world\":{\"name\":\"w_bad\",\"preset\":\"amplified\"},\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}],\"assertions\":[]}",
+        )
+
+        // Dry-run planning accepts `default` + `normal` together with zero conflict warnings.
+        let o: McDriverOptions = mc_driver_default_options()
+        o.prism_dir = fake_prism.clone()
+        o.dry_run = true
+        o.scenario_paths = [sc_def.clone(), sc_norm.clone()]
+        let def_warns: Vec<str> = Vec.new<str>()
+        let base_plans: Vec<McDriverLaunchSpec> = match md_run_mc_driver_with_warnings(o, ".", mut def_warns) {
+            .Ok((_rows, plans)) => {
+                assert plans.len() == 1u64
+                assert def_warns.len() == 0u64
+                move plans
+            },
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        let base_plan: McDriverLaunchSpec = base_plans[0u64]
+
+        // Stage omitted preset and explicit superflat: both match default_26_4_1() byte-for-byte.
+        let gd_omit: str = pjoin(tmp, "gd_omit")
+        let p_omit: McDriverLaunchSpec = base_plan
+        p_omit.game_dir = gd_omit.clone()
+        p_omit.natives_dir = pjoin(gd_omit, "natives")
+        let st_w: Vec<str> = Vec.new<str>()
+        assert md_stage_gamedir_with_world(p_omit, o, MdWorldStageSpec {
+            name: "w_sf"
+            preset: ""
+            seed: .None
+            generate_structures: .None
+            mode: ""
+            cheats: .None
+        }, mut st_w) is .Ok(_)
+        let exp_sf_cfg: launcher.ArenaConfig = launcher.ArenaConfig.default_26_4_1()
+        exp_sf_cfg.name = "w_sf"
+        let exp_sf_files: Vec<launcher.ArenaFile> = launcher.build_quiet_arena_world_files(exp_sf_cfg)
+        md_test_assert_staged_world_matches(pjoin(pjoin(gd_omit, "saves"), "w_sf"), exp_sf_files.view_of())
+
+        // Stage `default` and `normal`: default generate_structures = true, byte-for-byte identical to build_quiet_normal_world_files.
+        let gd_def: str = pjoin(tmp, "gd_def")
+        let p_def: McDriverLaunchSpec = base_plan
+        p_def.game_dir = gd_def.clone()
+        p_def.natives_dir = pjoin(gd_def, "natives")
+        assert md_stage_gamedir_with_world(p_def, o, MdWorldStageSpec {
+            name: "w_def"
+            preset: "default"
+            seed: .Some(-1i64)
+            generate_structures: .None
+            mode: "survival"
+            cheats: .Some(false)
+        }, mut st_w) is .Ok(_)
+        let exp_def_cfg: launcher.ArenaConfig = launcher.ArenaConfig.default_26_4_1()
+        exp_def_cfg.name = "w_def"
+        exp_def_cfg.spawn_y = launcher.DEFAULT_NOISE_SPAWN_Y
+        exp_def_cfg.seed = -1i64
+        exp_def_cfg.game_type = 0i32
+        exp_def_cfg.allow_commands = false
+        let exp_def_files: Vec<launcher.ArenaFile> = launcher.build_quiet_normal_world_files(exp_def_cfg)
+        md_test_assert_staged_world_matches(pjoin(pjoin(gd_def, "saves"), "w_def"), exp_def_files.view_of())
+
+        // Stage `default` with explicit generate_structures = false.
+        let gd_def_ns: str = pjoin(tmp, "gd_def_ns")
+        let p_def_ns: McDriverLaunchSpec = base_plan
+        p_def_ns.game_dir = gd_def_ns.clone()
+        p_def_ns.natives_dir = pjoin(gd_def_ns, "natives")
+        assert md_stage_gamedir_with_world(p_def_ns, o, MdWorldStageSpec {
+            name: "w_def"
+            preset: "default"
+            seed: .Some(-1i64)
+            generate_structures: .Some(false)
+            mode: "survival"
+            cheats: .Some(false)
+        }, mut st_w) is .Ok(_)
+        let exp_def_ns: Vec<launcher.ArenaFile> = launcher.build_quiet_preset_world_files(exp_def_cfg, .Default, false)
+        md_test_assert_staged_world_matches(pjoin(pjoin(gd_def_ns, "saves"), "w_def"), exp_def_ns.view_of())
+        assert !std.bytes.eq(exp_def_ns[1u64].bytes.view_of(), exp_def_files[1u64].bytes.view_of())
+
+        // Stage `deep_flat` preset with i64::MIN seed and default generate_structures = false (plus explicit true).
+        let gd_deep: str = pjoin(tmp, "gd_deep")
+        let p_deep: McDriverLaunchSpec = base_plan
+        p_deep.game_dir = gd_deep.clone()
+        p_deep.natives_dir = pjoin(gd_deep, "natives")
+        let min_seed: i64 = -9223372036854775807i64 - 1i64
+        assert md_stage_gamedir_with_world(p_deep, o, MdWorldStageSpec {
+            name: "w_deep"
+            preset: "deep_flat"
+            seed: .Some(min_seed)
+            generate_structures: .None
+            mode: ""
+            cheats: .None
+        }, mut st_w) is .Ok(_)
+        let exp_deep_cfg: launcher.ArenaConfig = launcher.ArenaConfig.default_26_4_1()
+        exp_deep_cfg.name = "w_deep"
+        exp_deep_cfg.spawn_y = launcher.DEEP_FLAT_SPAWN_Y
+        exp_deep_cfg.seed = min_seed
+        let exp_deep_files: Vec<launcher.ArenaFile> = launcher.build_quiet_preset_world_files(exp_deep_cfg, .DeepFlat, false)
+        md_test_assert_staged_world_matches(pjoin(pjoin(gd_deep, "saves"), "w_deep"), exp_deep_files.view_of())
+        assert !std.bytes.eq(exp_deep_files[1u64].bytes.view_of(), exp_sf_files[1u64].bytes.view_of())
+        assert !std.bytes.eq(exp_deep_files[1u64].bytes.view_of(), exp_def_files[1u64].bytes.view_of())
+
+        let gd_deep_s: str = pjoin(tmp, "gd_deep_s")
+        let p_deep_s: McDriverLaunchSpec = base_plan
+        p_deep_s.game_dir = gd_deep_s.clone()
+        p_deep_s.natives_dir = pjoin(gd_deep_s, "natives")
+        assert md_stage_gamedir_with_world(p_deep_s, o, MdWorldStageSpec {
+            name: "w_deep"
+            preset: "deep_flat"
+            seed: .Some(min_seed)
+            generate_structures: .Some(true)
+            mode: ""
+            cheats: .None
+        }, mut st_w) is .Ok(_)
+        let exp_deep_s: Vec<launcher.ArenaFile> = launcher.build_quiet_preset_world_files(exp_deep_cfg, .DeepFlat, true)
+        md_test_assert_staged_world_matches(pjoin(pjoin(gd_deep_s, "saves"), "w_deep"), exp_deep_s.view_of())
+
+        // Direct md_stage_gamedir_with_world fails closed on unknown preset (with or without world.name).
+        let gd_bad: str = pjoin(tmp, "gd_bad")
+        let p_bad: McDriverLaunchSpec = base_plan
+        p_bad.game_dir = gd_bad.clone()
+        p_bad.natives_dir = pjoin(gd_bad, "natives")
+        for wn in ["w_bad", ""] {
+            match md_stage_gamedir_with_world(p_bad, o, MdWorldStageSpec {
+                name: wn.clone()
+                preset: "amplified"
+                seed: .None
+                generate_structures: .None
+                mode: ""
+                cheats: .None
+            }, mut st_w) {
+                .Err(msg) => assert msg.contains("superflat, default, normal, deep_flat"),
+                .Ok(_) => assert false,
+            }
+        }
+        assert !fs_exists(gd_bad)
+
+        // Multi-scenario conflict and --world override warnings.
+        let o_multi: McDriverOptions = mc_driver_default_options()
+        o_multi.prism_dir = fake_prism.clone()
+        o_multi.dry_run = true
+        o_multi.scenario_paths = [sc_def.clone(), sc_deep.clone()]
+        let multi_warns: Vec<str> = Vec.new<str>()
+        assert md_run_mc_driver_with_warnings(o_multi, ".", mut multi_warns) is .Ok(_)
+        let multi_joined: str = bab_join_str(multi_warns, "\n")
+        assert multi_joined.contains("world.preset 'deep_flat'")
+        assert multi_joined.contains("world.generate_structures 'false'")
+        assert multi_joined.contains("world seed '${min_seed}'")
+
+        let existing_world: str = pjoin(tmp, "existing_save")
+        assert fs_mkdir_all(existing_world)
+        let o_world: McDriverOptions = mc_driver_default_options()
+        o_world.prism_dir = fake_prism.clone()
+        o_world.dry_run = true
+        o_world.world_dir = existing_world
+        o_world.scenario_paths = [sc_def.clone(), sc_norm.clone()]
+        let world_warns: Vec<str> = Vec.new<str>()
+        assert md_run_mc_driver_with_warnings(o_world, ".", mut world_warns) is .Ok(_)
+        let world_joined: str = bab_join_str(world_warns, "\n")
+        assert world_joined.contains("world.preset=default")
+        assert world_joined.contains("world.generate_structures")
+        assert world_joined.contains("world.seed")
+        assert world_joined.contains("seed_u64")
+
+        // CLI exit codes: 0 for `deep_flat`, 2 for unknown `amplified` (plain and --json).
+        let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move out_cap) }
+        defer { std.sync.Shared.release_mutex(move err_cap) }
+        provide { MdCaptureOutErrStdio(out_cap, err_cap) } {
+            assert cmd_mc_driver(["mc-driver", "--mc", "26.4.1", "--prism", fake_prism.clone(), "--scenario", sc_deep, "--dry-run", "--json"]) == 0i32
+            let ok_out: str = tt_take_buf(out_cap)
+            let ok_err: str = tt_take_buf(err_cap)
+            assert eb_json_is_object(ok_out.trim())
+            assert ok_err.len() == 0u64
+
+            assert cmd_mc_driver(["mc-driver", "--mc", "26.4.1", "--prism", fake_prism.clone(), "--scenario", sc_bad.clone(), "--dry-run"]) == 2i32
+            let _bad_out: str = tt_take_buf(out_cap)
+            let bad_err: str = tt_take_buf(err_cap)
+            assert bad_err.contains("amplified")
+            assert bad_err.contains("superflat, default, normal, deep_flat")
+
+            assert cmd_mc_driver(["mc-driver", "--mc", "26.4.1", "--prism", fake_prism, "--scenario", sc_bad, "--dry-run", "--json"]) == 2i32
+            let bad_jout: str = tt_take_buf(out_cap)
+            let bad_jerr: str = tt_take_buf(err_cap)
+            let combined: str = "${bad_jout}${bad_jerr}"
+            assert combined.contains("amplified")
+            assert combined.contains("superflat, default, normal, deep_flat")
+        }
     }
 }
