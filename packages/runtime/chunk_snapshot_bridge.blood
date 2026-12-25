@@ -802,6 +802,61 @@ priv fn rt_drain_chunk_ingest_for_dispatch(
     )
 }
 
+priv fn rt_drain_chunk_ingest_into_bridge_inner(
+    mut b: HostBridge,
+    ring_addr: u64,
+    max_records: u32,
+    forward_terrain: bool,
+    mut unloaded_terrain: bool,
+    anchors: [world_mirror.SectionKey],
+    diag_ring_addr: u64,
+    mut warn_logs: Vec<str>,
+) -> u32 needs { sys.SysC, RtC } {
+    rt_chunk_events_sync_world_meta(mut b)
+    drain_chunk_ingest_ring_tracked(
+        mut b.world_mirror.chunks,
+        mut b.chunk_events,
+        true,
+        ring_addr,
+        max_records,
+        forward_terrain,
+        mut unloaded_terrain,
+        anchors,
+        diag_ring_addr,
+        mut warn_logs,
+    )
+}
+
+priv fn rt_drain_chunk_ingest_into_bridge_boxed(
+    bh: u64,
+    ring_addr: u64,
+    max_records: u32,
+    forward_terrain: bool,
+    mut unloaded_terrain: bool,
+    anchors: [world_mirror.SectionKey],
+    diag_ring_addr: u64,
+    mut warn_logs: Vec<str>,
+) -> u32 needs { sys.SysC, RtC } {
+    let (ok, _c, _h, _t): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, max_records)
+    if !ok || bh == 0u64 {
+        unloaded_terrain = false
+        return 0u32
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    rt_drain_chunk_ingest_into_bridge_inner(
+        mut b_sl[0u64],
+        ring_addr,
+        max_records,
+        forward_terrain,
+        mut unloaded_terrain,
+        anchors,
+        diag_ring_addr,
+        mut warn_logs,
+    )
+}
+
 priv fn rt_chunk_events_sync_world_meta(mut b: HostBridge) needs { sys.SysC } {
     if b.world_meta_ring_addr != 0u64 {
         let _drained: u32 = rt_drain_world_meta_if_bound(mut b)

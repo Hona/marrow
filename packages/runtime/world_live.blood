@@ -678,7 +678,7 @@ pub fn rt_borrow_live_world(mut core: RuntimeCore, mut b: HostBridge) {
 /// Returns borrowed `world_mirror`, `save_blobs`, and `dirty_saves` from `b` back into
 /// `core` in O(1) with zero heap allocation. Safe no-op when not currently borrowed.
 pub fn rt_return_live_world(mut core: RuntimeCore, mut b: HostBridge) {
-    if !core.world_borrowed_to_bridge || !b.world_borrowed {
+    if !core.world_borrowed_to_bridge || !b.world_borrowed || core.world_borrow_mask != 0u8 {
         return
     }
     std.mem.swap<world_mirror.WorldMirror>(mut core.world_mirror, mut b.world_mirror)
@@ -1368,6 +1368,9 @@ pub fn rt_maybe_autosave_world_blobs(
     mut core: RuntimeCore,
     now_ns: u64,
 ) -> u32 needs { sys.SysC, std.sys.Fs, RtC } {
+    if core.world_borrow_mask != 0u8 {
+        return 0u32
+    }
     if core.world_borrowed_to_bridge {
         commit_bridge_live_world(mut core)
     }

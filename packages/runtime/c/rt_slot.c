@@ -112,7 +112,8 @@ static _Thread_local uint64_t g_mrt_scratch[MRT_SCRATCH_CAP / 8u];
 static uint64_t g_mrt_vtables[MRT_MOD_SLOTS][MRT_VTABLE_WORDS];
 static mrt_atomic_u64 g_mrt_slot_caps[MRT_MOD_SLOTS];
 static mrt_atomic_u32 g_mrt_slot_flags[MRT_MOD_SLOTS];
-static _Thread_local int32_t g_mrt_entered = 0;
+static MRT_THREAD_LOCAL int32_t g_mrt_entered = 0;
+static MRT_THREAD_LOCAL int32_t g_mrt_state_entered = 0;
 static MRT_THREAD_LOCAL int32_t g_mrt_in_job_worker = 0;
 static mrt_atomic_u64 g_mrt_job_purge_fn;
 static mrt_atomic_u64 g_mrt_cache_drop_fn;
@@ -175,35 +176,104 @@ void mrt_cache_drop_all_slots(void) {
     }
 }
 
-void mrt_lock(void) {
+/* Strict total lock order (never invert):
+ *   1. g_mrt_domain_locks[0]    (client/render domain: hooks, resize, poll)
+ *   2. g_mrt_domain_locks[1]    (server/worldgen domain: hooks)
+ *   3. g_mrt_slot_locks[0..255] (per-logical-slot hook lock for dual-domain mods;
+ *                                at most one held per thread, acquired only while
+ *                                g_mrt_lock is NOT held by this thread)
+ *   4. g_mrt_lock               (short leaf state mutex guarding SLOT_CORE,
+ *                                SLOT_BRIDGE, SLOT_UI, SLOT_RUNTIME_FLAGS,
+ *                                SLOT_GL_AUX, SLOT_CACHE_STORE, chunk-ingest
+ *                                drain, and mrt_svc_dispatch; NEVER held across
+ *                                domain-dispatched bmod_entry calls)
+ *
+ * Exclusive lifecycle callers (mrt_lock / mrt_try_enter) acquire 1 -> 2 -> 4.
+ * Because g_mrt_slot_locks[s] is only acquired while holding domain 0 or 1,
+ * holding both domains excludes every in-flight slot lock automatically. */
+#define MRT_DOMAIN_COUNT 2u
+#define MRT_DOMAIN_NONE 255u
+
 #ifdef _WIN32
-    AcquireSRWLockExclusive(&g_mrt_lock);
+static SRWLOCK g_mrt_domain_locks[MRT_DOMAIN_COUNT] = { SRWLOCK_INIT, SRWLOCK_INIT };
+#define MRT_SLOT_MTX_4   SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT
+#define MRT_SLOT_MTX_16  MRT_SLOT_MTX_4, MRT_SLOT_MTX_4, MRT_SLOT_MTX_4, MRT_SLOT_MTX_4
+#define MRT_SLOT_MTX_64  MRT_SLOT_MTX_16, MRT_SLOT_MTX_16, MRT_SLOT_MTX_16, MRT_SLOT_MTX_16
+static SRWLOCK g_mrt_slot_locks[MRT_MOD_SLOTS] = {
+    MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64
+};
+#undef MRT_SLOT_MTX_64
+#undef MRT_SLOT_MTX_16
+#undef MRT_SLOT_MTX_4
+static void mrt_raw_lock(SRWLOCK *lk) { AcquireSRWLockExclusive(lk); }
+static void mrt_raw_unlock(SRWLOCK *lk) { ReleaseSRWLockExclusive(lk); }
 #else
-    pthread_mutex_lock(&g_mrt_lock);
+static pthread_mutex_t g_mrt_domain_locks[MRT_DOMAIN_COUNT] = {
+    PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER
+};
+#define MRT_SLOT_MTX_4   PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, \
+                         PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER
+#define MRT_SLOT_MTX_16  MRT_SLOT_MTX_4, MRT_SLOT_MTX_4, MRT_SLOT_MTX_4, MRT_SLOT_MTX_4
+#define MRT_SLOT_MTX_64  MRT_SLOT_MTX_16, MRT_SLOT_MTX_16, MRT_SLOT_MTX_16, MRT_SLOT_MTX_16
+static pthread_mutex_t g_mrt_slot_locks[MRT_MOD_SLOTS] = {
+    MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64
+};
+#undef MRT_SLOT_MTX_64
+#undef MRT_SLOT_MTX_16
+#undef MRT_SLOT_MTX_4
+static void mrt_raw_lock(pthread_mutex_t *lk) { (void)pthread_mutex_lock(lk); }
+static void mrt_raw_unlock(pthread_mutex_t *lk) { (void)pthread_mutex_unlock(lk); }
 #endif
+
+static MRT_THREAD_LOCAL int32_t g_mrt_domain_entered[MRT_DOMAIN_COUNT] = { 0, 0 };
+static MRT_THREAD_LOCAL uint32_t g_mrt_active_domain = MRT_DOMAIN_NONE;
+static MRT_THREAD_LOCAL int32_t g_mrt_slot_lock_held = 0;
+static MRT_THREAD_LOCAL uint32_t g_mrt_slot_lock_idx = MRT_MOD_SLOTS;
+static mrt_atomic_u32 g_mrt_mounted_domain;
+
+static int32_t mrt_any_guard_held(void) {
+    return (g_mrt_entered != 0
+        || g_mrt_state_entered != 0
+        || g_mrt_domain_entered[0] != 0
+        || g_mrt_domain_entered[1] != 0
+        || g_mrt_slot_lock_held != 0) ? 1 : 0;
+}
+
+void mrt_lock(void) {
+    mrt_raw_lock(&g_mrt_domain_locks[0]);
+    g_mrt_domain_entered[0] = 1;
+    mrt_raw_lock(&g_mrt_domain_locks[1]);
+    g_mrt_domain_entered[1] = 1;
+    mrt_raw_lock(&g_mrt_lock);
+    g_mrt_state_entered = 1;
     g_mrt_entered = 1;
+    g_mrt_active_domain = MRT_DOMAIN_NONE;
 }
 
 void mrt_unlock(void) {
     g_mrt_entered = 0;
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(&g_mrt_lock);
-#else
-    pthread_mutex_unlock(&g_mrt_lock);
-#endif
+    g_mrt_active_domain = MRT_DOMAIN_NONE;
+    g_mrt_state_entered = 0;
+    mrt_raw_unlock(&g_mrt_lock);
+    g_mrt_domain_entered[1] = 0;
+    mrt_raw_unlock(&g_mrt_domain_locks[1]);
+    g_mrt_domain_entered[0] = 0;
+    mrt_raw_unlock(&g_mrt_domain_locks[0]);
 }
 
-/* Fails fast with 0 on same-thread re-entry without deadlocking on g_mrt_lock.
- * Returns 1 after acquiring g_mrt_lock and marking this thread entered. */
+/* Fails fast with 0 on same-thread re-entry (including from either domain lock
+ * or the leaf state lock) without deadlocking. Returns 1 after acquiring
+ * domain 0 -> domain 1 -> g_mrt_lock in strict total order. */
 int32_t mrt_try_enter(void) {
-    if (g_mrt_entered != 0) {
+    if (mrt_any_guard_held() != 0) {
         return 0;
     }
     mrt_lock();
     return 1;
 }
 
-/* Releases g_mrt_lock and clears the per-thread entry guard when entered. */
+/* Releases the exclusive runtime locks and clears the per-thread entry guard. */
 void mrt_leave(void) {
     if (g_mrt_entered == 0) {
         return;
@@ -211,47 +281,33 @@ void mrt_leave(void) {
     mrt_unlock();
 }
 
-/* Returns 1 when the current thread currently holds the runtime entry guard. */
+/* Returns 1 when the current thread holds the exclusive runtime entry guard. */
 int32_t mrt_is_entered(void) {
     return g_mrt_entered;
 }
 
-/* Independent per-side runtime domain locks (0 = client, 1 = server) so client
- * rendering and integrated-server ticks can execute without sharing g_mrt_lock. */
-#define MRT_DOMAIN_COUNT 2u
-#ifdef _WIN32
-static SRWLOCK g_mrt_domain_locks[MRT_DOMAIN_COUNT] = { SRWLOCK_INIT, SRWLOCK_INIT };
-#else
-static pthread_mutex_t g_mrt_domain_locks[MRT_DOMAIN_COUNT] = {
-    PTHREAD_MUTEX_INITIALIZER,
-    PTHREAD_MUTEX_INITIALIZER
-};
-#endif
-static _Thread_local int32_t g_mrt_domain_entered[MRT_DOMAIN_COUNT] = { 0, 0 };
-
+/* Acquires one per-side domain lock (0 = client, 1 = server). Fails fast with 0
+ * on invalid domain or any same-thread runtime re-entry (including cross-domain
+ * re-entry, which would otherwise invert domain 0 -> domain 1). */
 int32_t mrt_domain_try_enter(uint32_t domain) {
-    if (domain >= MRT_DOMAIN_COUNT || g_mrt_domain_entered[domain] != 0) {
+    if (domain >= MRT_DOMAIN_COUNT || mrt_any_guard_held() != 0) {
         return 0;
     }
-#ifdef _WIN32
-    AcquireSRWLockExclusive(&g_mrt_domain_locks[domain]);
-#else
-    pthread_mutex_lock(&g_mrt_domain_locks[domain]);
-#endif
+    mrt_raw_lock(&g_mrt_domain_locks[domain]);
     g_mrt_domain_entered[domain] = 1;
+    g_mrt_active_domain = domain;
     return 1;
 }
 
 void mrt_domain_leave(uint32_t domain) {
-    if (domain >= MRT_DOMAIN_COUNT || g_mrt_domain_entered[domain] == 0) {
+    if (domain >= MRT_DOMAIN_COUNT || g_mrt_entered != 0 || g_mrt_domain_entered[domain] == 0) {
         return;
     }
     g_mrt_domain_entered[domain] = 0;
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(&g_mrt_domain_locks[domain]);
-#else
-    pthread_mutex_unlock(&g_mrt_domain_locks[domain]);
-#endif
+    if (g_mrt_active_domain == domain) {
+        g_mrt_active_domain = MRT_DOMAIN_NONE;
+    }
+    mrt_raw_unlock(&g_mrt_domain_locks[domain]);
 }
 
 int32_t mrt_domain_is_entered(uint32_t domain) {
@@ -259,6 +315,110 @@ int32_t mrt_domain_is_entered(uint32_t domain) {
         return 0;
     }
     return g_mrt_domain_entered[domain];
+}
+
+/* Upgrades a client-domain holder (domain 0) to also hold domain 1 for rare
+ * exclusive agent reload/config-reload operations. Caller must NOT hold
+ * g_mrt_lock or any slot lock (preserves domain 0 -> domain 1 order). */
+int32_t mrt_domain_upgrade_server(void) {
+    if (g_mrt_entered != 0
+        || g_mrt_domain_entered[0] == 0
+        || g_mrt_domain_entered[1] != 0
+        || g_mrt_active_domain != 0u
+        || g_mrt_state_entered != 0
+        || g_mrt_slot_lock_held != 0) {
+        return 0;
+    }
+    mrt_raw_lock(&g_mrt_domain_locks[1]);
+    g_mrt_domain_entered[1] = 1;
+    return 1;
+}
+
+/* Releases domain 1 after a prior mrt_domain_upgrade_server on the client thread. */
+void mrt_domain_downgrade_server(void) {
+    if (g_mrt_entered != 0 || g_mrt_domain_entered[1] == 0 || g_mrt_active_domain != 0u) {
+        return;
+    }
+    g_mrt_domain_entered[1] = 0;
+    mrt_raw_unlock(&g_mrt_domain_locks[1]);
+}
+
+/* Returns the calling thread's active dispatch domain (0 client, 1 server, 255 none). */
+uint32_t mrt_active_domain(void) {
+    return g_mrt_active_domain;
+}
+
+/* Acquires the short leaf state lock (g_mrt_lock). No-op if already held by this thread. */
+void mrt_state_lock(void) {
+    if (g_mrt_state_entered != 0) {
+        return;
+    }
+    mrt_raw_lock(&g_mrt_lock);
+    g_mrt_state_entered = 1;
+}
+
+/* Releases the short leaf state lock when held outside an exclusive mrt_try_enter. */
+void mrt_state_unlock(void) {
+    if (g_mrt_state_entered == 0 || g_mrt_entered != 0) {
+        return;
+    }
+    g_mrt_state_entered = 0;
+    mrt_raw_unlock(&g_mrt_lock);
+}
+
+/* Acquires g_mrt_lock only when not already held by this thread (for mrt_svc_dispatch).
+ * Returns 1 when newly acquired (caller must call mrt_state_unlock), or 0 when already held. */
+int32_t mrt_state_lock_if_needed(void) {
+    if (g_mrt_state_entered != 0) {
+        return 0;
+    }
+    mrt_raw_lock(&g_mrt_lock);
+    g_mrt_state_entered = 1;
+    return 1;
+}
+
+/* Top-level leaf entry for rt_query / rt_set_config: fails fast with 0 on any
+ * same-thread runtime re-entry, else acquires only g_mrt_lock without waiting
+ * on an in-flight bmod_entry in either domain. */
+int32_t mrt_state_try_enter(void) {
+    if (mrt_any_guard_held() != 0) {
+        return 0;
+    }
+    mrt_raw_lock(&g_mrt_lock);
+    g_mrt_state_entered = 1;
+    return 1;
+}
+
+/* Acquires the per-logical-slot hook mutex for a dual-domain mod slot.
+ * Caller must NOT hold g_mrt_lock or another slot lock. Returns 1 when locked. */
+int32_t mrt_slot_lock(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS || g_mrt_state_entered != 0 || g_mrt_slot_lock_held != 0) {
+        return 0;
+    }
+    mrt_raw_lock(&g_mrt_slot_locks[slot]);
+    g_mrt_slot_lock_held = 1;
+    g_mrt_slot_lock_idx = slot;
+    return 1;
+}
+
+/* Releases the per-logical-slot hook mutex acquired by mrt_slot_lock. */
+void mrt_slot_unlock(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS || g_mrt_slot_lock_held == 0 || g_mrt_slot_lock_idx != slot) {
+        return;
+    }
+    g_mrt_slot_lock_held = 0;
+    g_mrt_slot_lock_idx = MRT_MOD_SLOTS;
+    mrt_raw_unlock(&g_mrt_slot_locks[slot]);
+}
+
+/* Tracks which domain's per-call context is currently mounted in HostBridge
+ * (written only under g_mrt_lock) so mrt_svc_dispatch skips redundant box_take. */
+uint32_t mrt_mounted_domain_get(void) {
+    return mrt_load_u32_acq(&g_mrt_mounted_domain);
+}
+
+void mrt_mounted_domain_set(uint32_t domain) {
+    mrt_store_u32_rel(&g_mrt_mounted_domain, domain);
 }
 
 uint64_t mrt_slot_get(uint32_t idx) {

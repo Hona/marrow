@@ -98,6 +98,7 @@ public final class HostCoreRuntimeTest {
             testHostSpineCompatFfmMountCliAndControls(tmp);
             testIssue410ZeroCopyClotMountAndShutdownOrder(tmp);
             testIssue477PlayerMirrorCapAndDiagWiring(tmp);
+            testIssue411ConcurrentServerTickAndChunkGenDoNotStallClient(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -381,6 +382,7 @@ public final class HostCoreRuntimeTest {
         volatile String rejectConfigKey;
         volatile int rejectConfigRc = -2;
         volatile Runnable onDispatch;
+        volatile java.util.function.LongBinaryOperator onDispatchHook;
         volatile Runnable onInit;
         volatile Runnable onMmapClot;
         volatile Runnable onPollControl;
@@ -427,8 +429,16 @@ public final class HostCoreRuntimeTest {
             java.util.function.IntFunction<ClotSlotView> fn = clotViewSupplier;
             return fn != null ? fn.apply(slot) : null;
         }
+        synchronized HeapRegion regionAt(long addr) {
+            return regions.get(Long.valueOf(addr));
+        }
         @Override public int dispatch(long frameAddr, long hookBit) {
             dispatchedHooks.add(Long.valueOf(hookBit));
+            java.util.function.LongBinaryOperator hcb = onDispatchHook;
+            int hookRc = 0;
+            if (hcb != null) {
+                hookRc = (int) hcb.applyAsLong(frameAddr, hookBit);
+            }
             Runnable cb = onDispatch;
             if (cb != null) {
                 cb.run();
@@ -437,7 +447,7 @@ public final class HostCoreRuntimeTest {
             if (ex != null) {
                 throw ex;
             }
-            return nextDispatchRc;
+            return hcb != null ? hookRc : nextDispatchRc;
         }
         @Override public int pollControl(long frameAddr) {
             pollControlCalls.incrementAndGet();
@@ -10187,6 +10197,225 @@ public final class HostCoreRuntimeTest {
             check(rtReal.getVirtualPack().getResource(false, "zc", "models/block/widget.json") == null,
                 "i410-real: getResource null after shutdown");
             System.out.println("[HostCoreRuntimeTest] i410 real native FFM smoke PASS");
+        }
+    }
+
+    private static void testIssue411ConcurrentServerTickAndChunkGenDoNotStallClient(Path tmp) throws Exception {
+        Path dir = tmp.resolve("i411");
+        Files.createDirectories(dir);
+
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_SERVER_TICK
+            | HostAbi.HOOK_CHUNK_GEN
+            | HostAbi.HOOK_FRAME_BEGIN
+            | HostAbi.HOOK_HUD_2D
+            | HostAbi.HOOK_CLIENT_TICK;
+        HostCoreRuntime rt = new HostCoreRuntime(b, dir.resolve("sp"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            check(rt.init(0L), "i411: init");
+            // Allocate ChunkIngestRing and advertise CAP_WORLD_READ so dispatchCore exercises
+            // the shared chunk-ingest consumer lock on both server and client hooks.
+            OffHeapRegion ring = rt.initChunkIngestRing(65_536L);
+            check(ring != null && ring.address() != 0L, "i411: chunkIngestRing allocated");
+            rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+            rt.syncHooksMask();
+            rt.setClientDimension(0);
+
+            // 1. Slow HOOK_SERVER_TICK must NOT stall onFrameBegin, onHud2d, or onClientTick,
+            //    while exclusive Java-side resetChunkIngestRing (write lock) MUST wait.
+            final CountDownLatch srvEntered = new CountDownLatch(1);
+            final CountDownLatch releaseSrv = new CountDownLatch(1);
+            final AtomicBoolean srvDone = new AtomicBoolean(false);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            b.onDispatchHook = (frameAddr, hookBit) -> {
+                if (hookBit == HostAbi.HOOK_SERVER_TICK) {
+                    srvEntered.countDown();
+                    try {
+                        if (!releaseSrv.await(10, TimeUnit.SECONDS)) {
+                            err.compareAndSet(null, new AssertionError("i411: timed out waiting to release server tick"));
+                        }
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        err.compareAndSet(null, ie);
+                    }
+                }
+                return 0L;
+            };
+
+            Thread srvThread = new Thread(() -> {
+                try {
+                    rt.onServerTick();
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                } finally {
+                    srvDone.set(true);
+                }
+            }, "i411-srv-tick");
+            srvThread.start();
+            check(srvEntered.await(5, TimeUnit.SECONDS), "i411: server entered HOOK_SERVER_TICK");
+
+            final CountDownLatch cliDone = new CountDownLatch(1);
+            final AtomicBoolean cliFinishedWhileSrvActive = new AtomicBoolean(false);
+            Thread cliThread = new Thread(() -> {
+                try {
+                    rt.onFrameBegin();
+                    rt.onHud2d(0.5f);
+                    rt.onClientTick();
+                    cliFinishedWhileSrvActive.set(!srvDone.get() && releaseSrv.getCount() == 1L);
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                } finally {
+                    cliDone.countDown();
+                }
+            }, "i411-cli-frame");
+            cliThread.start();
+            boolean cliOk = cliDone.await(5, TimeUnit.SECONDS);
+            check(cliOk, "i411: client frame+hud+tick completed without waiting for HOOK_SERVER_TICK");
+            check(cliFinishedWhileSrvActive.get(), "i411: client finished while HOOK_SERVER_TICK was still active");
+
+            // Exclusive Java-side consumer (resetChunkIngestRing) must block until HOOK_SERVER_TICK exits.
+            final AtomicBoolean resetRanEarly = new AtomicBoolean(false);
+            final CountDownLatch resetDone = new CountDownLatch(1);
+            Thread resetThread = new Thread(() -> {
+                try {
+                    rt.resetChunkIngestRing();
+                    resetRanEarly.set(releaseSrv.getCount() == 1L);
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                } finally {
+                    resetDone.countDown();
+                }
+            }, "i411-ingest-reset");
+            resetThread.start();
+            long waitDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250);
+            while (resetThread.getState() != Thread.State.WAITING && System.nanoTime() < waitDeadline) {
+                Thread.yield();
+            }
+            check(resetDone.getCount() == 1L, "i411: resetChunkIngestRing blocked during active HOOK_SERVER_TICK");
+            releaseSrv.countDown();
+            srvThread.join(5000L);
+            check(resetDone.await(5, TimeUnit.SECONDS), "i411: resetChunkIngestRing finished after server tick");
+            check(!resetRanEarly.get(), "i411: resetChunkIngestRing waited for HOOK_SERVER_TICK exit");
+            check(err.get() == null, "i411: phase 1 no errors: " + err.get());
+
+            // 2. Slow integrated-SP dispatchChunkGen uses a dedicated snapshot HostFrame so it does NOT
+            //    hold eventContextLock or clobber client HF_DIMENSION_ID / HF_COMBAT_LOOT_POS64.
+            final CountDownLatch cgEntered = new CountDownLatch(1);
+            final CountDownLatch releaseCg = new CountDownLatch(1);
+            final AtomicInteger cgSeenDim = new AtomicInteger(999);
+            final long[] cgSeenPos = new long[1];
+            final AtomicBoolean cgUsedSnapshot = new AtomicBoolean(false);
+            final AtomicInteger cliFbDim = new AtomicInteger(999);
+            final AtomicInteger cliHudDim = new AtomicInteger(999);
+            final long primaryAddr = rt.hostFrame().address();
+            rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_POS64, 0x1234_5678_9ABC_DEF0L);
+            b.onDispatchHook = (frameAddr, hookBit) -> {
+                HeapRegion r = b.regionAt(frameAddr);
+                if (hookBit == HostAbi.HOOK_CHUNK_GEN) {
+                    cgUsedSnapshot.set(frameAddr != primaryAddr);
+                    cgSeenDim.set(r.getInt(HostAbi.HF_DIMENSION_ID));
+                    cgSeenPos[0] = r.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                    cgEntered.countDown();
+                    try {
+                        if (!releaseCg.await(10, TimeUnit.SECONDS)) {
+                            err.compareAndSet(null, new AssertionError("i411: timed out waiting to release chunkgen"));
+                        }
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        err.compareAndSet(null, ie);
+                    }
+                } else if (hookBit == HostAbi.HOOK_FRAME_BEGIN) {
+                    cliFbDim.set(r.getInt(HostAbi.HF_DIMENSION_ID));
+                } else if (hookBit == HostAbi.HOOK_HUD_2D) {
+                    cliHudDim.set(r.getInt(HostAbi.HF_DIMENSION_ID));
+                }
+                return 0L;
+            };
+            Thread cgThread = new Thread(() -> {
+                try {
+                    rt.dispatchChunkGen(-1, -3, 7);
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                }
+            }, "i411-chunk-gen");
+            cgThread.start();
+            check(cgEntered.await(5, TimeUnit.SECONDS), "i411: server entered HOOK_CHUNK_GEN");
+
+            final CountDownLatch cliCgDone = new CountDownLatch(1);
+            Thread cliCgThread = new Thread(() -> {
+                try {
+                    rt.onFrameBegin();
+                    rt.onHud2d(0.25f);
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                } finally {
+                    cliCgDone.countDown();
+                }
+            }, "i411-cli-during-cg");
+            cliCgThread.start();
+            boolean cliCgOk = cliCgDone.await(5, TimeUnit.SECONDS);
+            releaseCg.countDown();
+            cgThread.join(5000L);
+            check(cliCgOk, "i411: client frame+hud completed while HOOK_CHUNK_GEN was active");
+            check(cgUsedSnapshot.get(), "i411: integrated-SP dispatchChunkGen used snapshot HostFrame");
+            checkEq(-1, cgSeenDim.get(), "i411: HOOK_CHUNK_GEN saw dim -1");
+            long wantPos = (-3 & 0xFFFF_FFFFL) | ((7 & 0xFFFF_FFFFL) << 32);
+            checkEq(wantPos, cgSeenPos[0], "i411: HOOK_CHUNK_GEN saw packed (-3, 7)");
+            checkEq(0, cliFbDim.get(), "i411: HOOK_FRAME_BEGIN saw client dim 0");
+            checkEq(0, cliHudDim.get(), "i411: HOOK_HUD_2D saw client dim 0");
+            checkEq(0x1234_5678_9ABC_DEF0L, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_POS64),
+                "i411: primary HF_COMBAT_LOOT_POS64 untouched by snapshot dispatchChunkGen");
+            check(err.get() == null, "i411: phase 2 no errors: " + err.get());
+
+            // 3. 120-iteration concurrent stress of server tick + chunk gen vs client frame + hud + tick.
+            final AtomicInteger dimBleeds = new AtomicInteger(0);
+            b.onDispatchHook = (frameAddr, hookBit) -> {
+                HeapRegion r = b.regionAt(frameAddr);
+                if (hookBit == HostAbi.HOOK_CHUNK_GEN && r.getInt(HostAbi.HF_DIMENSION_ID) != -1) {
+                    dimBleeds.incrementAndGet();
+                } else if ((hookBit == HostAbi.HOOK_FRAME_BEGIN || hookBit == HostAbi.HOOK_HUD_2D)
+                        && r.getInt(HostAbi.HF_DIMENSION_ID) != 0) {
+                    dimBleeds.incrementAndGet();
+                }
+                return 0L;
+            };
+            final CountDownLatch stressStart = new CountDownLatch(1);
+            final CountDownLatch stressDone = new CountDownLatch(2);
+            Thread sStress = new Thread(() -> {
+                try {
+                    stressStart.await();
+                    for (int i = 0; i < 120; i++) {
+                        rt.onServerTick();
+                        rt.dispatchChunkGen(-1, i, -i);
+                    }
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                } finally {
+                    stressDone.countDown();
+                }
+            }, "i411-stress-srv");
+            Thread cStress = new Thread(() -> {
+                try {
+                    stressStart.await();
+                    for (int i = 0; i < 120; i++) {
+                        rt.onFrameBegin();
+                        rt.onHud2d(0.1f);
+                        rt.onClientTick();
+                    }
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                } finally {
+                    stressDone.countDown();
+                }
+            }, "i411-stress-cli");
+            sStress.start();
+            cStress.start();
+            stressStart.countDown();
+            check(stressDone.await(15, TimeUnit.SECONDS), "i411: 120-iter stress completed without deadlock");
+            checkEq(0, dimBleeds.get(), "i411: zero HF_DIMENSION_ID bleed across 120 concurrent iterations");
+            check(err.get() == null, "i411: phase 3 no errors: " + err.get());
+        } finally {
+            rt.shutdown();
         }
     }
 

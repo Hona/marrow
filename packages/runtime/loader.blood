@@ -10401,8 +10401,11 @@ pub fn svc_dispatch_checked(
 /// Exported C-ABI service dispatch hub invoked by the 17 per-service vtable trampolines.
 ///
 /// Re-checks `abi_vtable.op_is_allowed(svc_id, slot.granted_caps)` against the
-/// runtime C-side capability table (avoiding re-entrant acquisition of `RtC.mrt_lock`
-/// while inside `rt_dispatch` or `BMOD_OP_INIT`).
+/// runtime C-side capability table. Acquires the short leaf state lock `g_mrt_lock`
+/// only when not already held by this thread (so concurrent client/server `bmod_entry`
+/// callbacks serialize cleanly without double-taking `SLOT_BRIDGE`, while exclusive
+/// `BMOD_OP_INIT` and `mrt_try_enter` callers never self-deadlock) and mounts the
+/// calling thread's per-domain `HostBridge` context before dispatching.
 @export("mrt_svc_dispatch")
 pub fn mrt_svc_dispatch(
     svc_id: u32,
@@ -10415,43 +10418,67 @@ pub fn mrt_svc_dispatch(
     out_cap: u32,
 ) -> i32 {
     provide { sys.SysC, RtC } {
-        if RtC.mrt_is_in_job_worker() != 0i32 {
-            return abi_vtable.SVC_ERR_DENIED
-        }
-        let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
-        let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
-        let ah: u64 = if svc_id == abi_vtable.SVC_UI && (op == marrow.OP_UI_SPRITE || op == marrow.OP_UI_SPRITE_EX) {
-            rt_gl_aux_ensure_slot()
-        } else if (svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op))
-            || (svc_id == abi_vtable.SVC_WORLD_READ
-                && (op == marrow.OP_WR_WORLD_QUERY_CANCEL || op == marrow.OP_WR_WORLD_QUERY_POLL))
-        {
-            job_pool_handle()
-        } else if svc_id == abi_vtable.SVC_CACHE
-            && (granted & abi_vtable.SVC_BIT_CACHE) != 0u64
-            && (flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32
-            && (flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32
-        {
-            rt_cache_ensure_store()
-        } else {
-            0u64
-        }
-        svc_dispatch_with_handles_aux(
-            svc_id,
-            granted,
-            flags,
-            host_ctx,
-            mod_slot,
-            op,
-            in_ptr,
-            in_len,
-            out_ptr,
-            out_cap,
-            ui_handle(),
-            bridge_handle(),
-            ah,
-        )
+        mrt_svc_dispatch_inner(svc_id, host_ctx, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
+}
+
+priv fn mrt_svc_dispatch_inner(
+    svc_id: u32,
+    host_ctx: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC, RtC } {
+    if RtC.mrt_is_in_job_worker() != 0i32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let locked_here: bool = RtC.mrt_state_lock_if_needed() != 0i32
+    defer {
+        if locked_here {
+            RtC.mrt_state_unlock()
+        }
+    }
+    let bh: u64 = bridge_handle()
+    let dom: u32 = RtC.mrt_active_domain()
+    if bh != 0u64 && dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+        rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+    }
+    let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
+    let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
+    let ah: u64 = if svc_id == abi_vtable.SVC_UI && (op == marrow.OP_UI_SPRITE || op == marrow.OP_UI_SPRITE_EX) {
+        rt_gl_aux_ensure_slot()
+    } else if (svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op))
+        || (svc_id == abi_vtable.SVC_WORLD_READ
+            && (op == marrow.OP_WR_WORLD_QUERY_CANCEL || op == marrow.OP_WR_WORLD_QUERY_POLL))
+    {
+        job_pool_handle()
+    } else if svc_id == abi_vtable.SVC_CACHE
+        && (granted & abi_vtable.SVC_BIT_CACHE) != 0u64
+        && (flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32
+        && (flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32
+    {
+        rt_cache_ensure_store()
+    } else {
+        0u64
+    }
+    svc_dispatch_with_handles_aux(
+        svc_id,
+        granted,
+        flags,
+        host_ctx,
+        mod_slot,
+        op,
+        in_ptr,
+        in_len,
+        out_ptr,
+        out_cap,
+        ui_handle(),
+        bh,
+        ah,
+    )
 }
 
 test "op_ui_drag_axis_applies_an_injected_slider_value_once" {

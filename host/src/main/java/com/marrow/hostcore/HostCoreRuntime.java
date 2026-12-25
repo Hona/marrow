@@ -44,6 +44,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
@@ -1328,11 +1330,21 @@ public final class HostCoreRuntime {
         | HostAbi.HOOK_SERVER_TICK
         | HostAbi.HOOK_WORLD_LOAD;
     /**
-     * Serializes all {@code ChunkIngestRing} consumers (native draining hooks,
-     * {@link #readChunkSection}, {@link #discardPendingChunkIngestRecords}, and shutdown cleanup).
-     * Lock order: {@code eventContextLock} / {@code this} -> {@code chunkIngestConsumerLock} -> {@code chunkIngestLock}.
+     * Coordinates {@code ChunkIngestRing} consumers without serializing concurrent client and
+     * server native hook dispatches against each other. Native draining hooks take the shared
+     * read lock strictly around {@code backend.dispatch} (native's short leaf {@code g_mrt_lock}
+     * serializes the actual ring drain and is released before {@code bmod_entry}); exclusive
+     * Java-side consumers and lifecycle transitions ({@link #readChunkSection},
+     * {@link #resetChunkIngestRing}, {@link #discardPendingChunkIngestRecords},
+     * {@link #onWorldLoad}, and {@link #shutdown}) take the write lock.
+     * Lock order: {@code serverChunkGenLock} -> {@code eventContextLock} / {@code this}
+     * -> {@code chunkIngestConsumerLock} (read or write) -> {@code chunkIngestLock}
+     * -> native {@code domain 0 -> domain 1 -> slot_lock -> g_mrt_lock}.
      */
-    private final Object chunkIngestConsumerLock = new Object();
+    private final ReentrantReadWriteLock chunkIngestConsumerLock = new ReentrantReadWriteLock();
+    private final Object serverChunkGenLock = new Object();
+    private volatile OffHeapRegion serverChunkGenFrame;
+    private byte[] serverChunkGenScratch;
     private final Object chunkIngestLock = new Object();
     private volatile OffHeapRegion chunkIngestRing;
     private volatile boolean pendingWorldLoadChunkIngest;
@@ -4680,7 +4692,7 @@ public final class HostCoreRuntime {
         }
         flushPendingOldLightingChunkRebuild(mc);
         clientTickCount++;
-        hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
+        hostFrame.storeLongRelease(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_CLIENT_TICK);
         syncClientOutputs(out);
         if (initialized && agentEnabled && shouldPollControlOnClientTick()) {
@@ -4716,9 +4728,9 @@ public final class HostCoreRuntime {
         resetPlayerDestroyScopesOnTick();
         long tick = serverTickCount + 1L;
         serverTickCount = tick;
-        hostFrame.putLong(HostAbi.HF_SERVER_TICK, tick);
+        hostFrame.storeLongRelease(HostAbi.HF_SERVER_TICK, tick);
         if (hostFrame.getInt(HostAbi.HF_CLOCK_MODE) != HostAbi.CLOCK_MODE_STEP) {
-            hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
+            hostFrame.storeLongRelease(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
         }
         syncS2cReadLimitForServer();
         int out = dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
@@ -4790,8 +4802,8 @@ public final class HostCoreRuntime {
             : 0.0f;
         long frameIdx = frameCount + 1L;
         frameCount = frameIdx;
-        hostFrame.putLong(HostAbi.HF_FRAME_INDEX, frameIdx);
-        hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, nowFrameNs - startNs);
+        hostFrame.storeLongRelease(HostAbi.HF_FRAME_INDEX, frameIdx);
+        hostFrame.storeLongRelease(HostAbi.HF_WALL_TIME_NS, nowFrameNs - startNs);
         hostFrame.putFloat(HostAbi.HF_DT_SEC, dtSec);
         boolean renderActive = isRenderFrameActive() || agentEnabled;
         if (renderActive || (activeHooksMask & HostAbi.HOOK_INPUT) != 0L) {
@@ -5157,7 +5169,9 @@ public final class HostCoreRuntime {
         // hide HF_MAIN_CHUNK_BUF_ADDR across HOOK_WORLD_LOAD so native completion handling does
         // not discard those spawn chunks either.
         int out;
-        synchronized (chunkIngestConsumerLock) {
+        Lock wlLock = chunkIngestConsumerLock.writeLock();
+        wlLock.lock();
+        try {
             OffHeapRegion frame = this.hostFrame;
             OffHeapRegion ring;
             long addr = 0L;
@@ -5184,6 +5198,8 @@ public final class HostCoreRuntime {
                     }
                 }
             }
+        } finally {
+            wlLock.unlock();
         }
         drainServerCommands();
         return out;
@@ -5489,7 +5505,9 @@ public final class HostCoreRuntime {
         hostSpritesRegion.clearOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
         clearShaderMsfuRegionOnShutdown();
-        synchronized (chunkIngestConsumerLock) {
+        Lock shutIngestLock = chunkIngestConsumerLock.writeLock();
+        shutIngestLock.lock();
+        try {
             synchronized (chunkIngestLock) {
                 this.pendingWorldLoadChunkIngest = false;
                 hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
@@ -5498,7 +5516,10 @@ public final class HostCoreRuntime {
                     chunkIngestRing = null;
                 }
             }
+        } finally {
+            shutIngestLock.unlock();
         }
+        serverChunkGenFrame = null;
         if (initialized) {
             try {
                 dispatchIfActive(HostAbi.HOOK_SHUTDOWN);
@@ -5627,9 +5648,9 @@ public final class HostCoreRuntime {
         return (activeHooksMask & EXT_HOOK_ACTIVE_BIT) != 0L;
     }
 
-    private int dispatchCore(long hookBit) {
+    private boolean hookMayDrainChunkIngest(long hookBit) {
         boolean isExt = (hookBit & EXT_HOOK_DISPATCH_TAG) != 0L;
-        boolean serializeIngest = (!isExt
+        return (!isExt
                 && (hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L
                 && (chunkIngestRing != null || isTerrainIngestActive()))
             || ((activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L
@@ -5641,15 +5662,13 @@ public final class HostCoreRuntime {
                     && hookBit != HostAbi.HOOK_INIT
                     && hookBit != HostAbi.HOOK_RESIZE
                     && hookBit != HostAbi.HOOK_WORLD_SAVE)));
-        if (serializeIngest) {
-            synchronized (chunkIngestConsumerLock) {
-                return dispatchCoreLocked(hookBit);
-            }
-        }
-        return dispatchCoreLocked(hookBit);
     }
 
-    private int dispatchCoreLocked(long hookBit) {
+    private int dispatchCore(long hookBit) {
+        return dispatchCoreWithFrame(hookBit, null);
+    }
+
+    private int dispatchCoreWithFrame(long hookBit, OffHeapRegion frameOverride) {
         if (!initialized) {
             return 0;
         }
@@ -5724,7 +5743,36 @@ public final class HostCoreRuntime {
         if (preGl != null && !isExt && (hookBit & RENDER_GL_HOOKS_MASK) != 0L) {
             preGl.run();
         }
-        int out = backend.dispatch(hostFrame.address(), hookBit);
+        OffHeapRegion primaryFrame = this.hostFrame;
+        OffHeapRegion targetFrame = frameOverride != null ? frameOverride : primaryFrame;
+        if (targetFrame == null) {
+            return 0;
+        }
+        int out;
+        if (hookMayDrainChunkIngest(hookBit)) {
+            Lock ingestLock = hookBit == HostAbi.HOOK_WORLD_LOAD
+                ? chunkIngestConsumerLock.writeLock()
+                : chunkIngestConsumerLock.readLock();
+            ingestLock.lock();
+            try {
+                if (!initialized) {
+                    return 0;
+                }
+                if (targetFrame != primaryFrame && primaryFrame != null) {
+                    // Refresh after acquiring the shared consumer lock so a concurrent
+                    // world-boundary unpublish or shutdown clear is always observed.
+                    targetFrame.storeLongRelease(
+                        HostAbi.HF_MAIN_CHUNK_BUF_ADDR,
+                        primaryFrame.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR)
+                    );
+                }
+                out = backend.dispatch(targetFrame.address(), hookBit);
+            } finally {
+                ingestLock.unlock();
+            }
+        } else {
+            out = backend.dispatch(targetFrame.address(), hookBit);
+        }
         if (out < 0) {
             int trap = backend.lastTrap();
             if (trap != 0) {
@@ -6749,6 +6797,60 @@ public final class HostCoreRuntime {
         }
         long packedChunkPos = (cx & 0xFFFF_FFFFL) | ((cz & 0xFFFF_FFFFL) << 32);
         int out;
+        if (!dedicatedServer) {
+            // Snapshot HostFrame into a dedicated server-side region under a brief
+            // eventContextLock so heavy HOOK_CHUNK_GEN mod work does not block client
+            // onFrameBegin/onHud2d or clobber hostFrame's HF_DIMENSION_ID.
+            synchronized (serverChunkGenLock) {
+                OffHeapRegion snap;
+                synchronized (eventContextLock) {
+                    OffHeapRegion frame = this.hostFrame;
+                    if (frame == null || shutdownDone || !initialized
+                            || (activeHooksMask & HostAbi.HOOK_CHUNK_GEN) == 0L) {
+                        return 0;
+                    }
+                    snap = ensureServerChunkGenFrame(frame);
+                    if (snap != null) {
+                        byte[] scratch = this.serverChunkGenScratch;
+                        frame.getBytes(0L, scratch, 0, scratch.length);
+                        snap.putBytes(0L, scratch, 0, scratch.length);
+                        snap.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                        snap.putLong(HostAbi.HF_COMBAT_LOOT_POS64, packedChunkPos);
+                        serverDimensionId = dimId;
+                    }
+                }
+                if (snap != null) {
+                    out = dispatchCoreWithFrame(HostAbi.HOOK_CHUNK_GEN, snap);
+                } else {
+                    out = dispatchChunkGenOnPrimaryFrame(dimId, packedChunkPos);
+                }
+            }
+        } else {
+            out = dispatchChunkGenOnPrimaryFrame(dimId, packedChunkPos);
+        }
+        drainServerCommands();
+        return out;
+    }
+
+    private OffHeapRegion ensureServerChunkGenFrame(OffHeapRegion primary) {
+        if (primary.address() == 0L) {
+            return null;
+        }
+        OffHeapRegion snap = this.serverChunkGenFrame;
+        if (snap == null || snap.address() == 0L) {
+            snap = backend.allocAligned(HostAbi.HOST_FRAME_BYTES, HostAbi.ALIGNMENT);
+            if (snap == null || snap.address() == 0L) {
+                return null;
+            }
+            this.serverChunkGenFrame = snap;
+        }
+        if (this.serverChunkGenScratch == null) {
+            this.serverChunkGenScratch = new byte[(int) HostAbi.HOST_FRAME_BYTES];
+        }
+        return snap;
+    }
+
+    private int dispatchChunkGenOnPrimaryFrame(int dimId, long packedChunkPos) {
         synchronized (eventContextLock) {
             OffHeapRegion frame = this.hostFrame;
             if (frame == null || shutdownDone) {
@@ -6762,15 +6864,13 @@ public final class HostCoreRuntime {
             try {
                 frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, packedChunkPos);
-                out = dispatchIfActive(HostAbi.HOOK_CHUNK_GEN);
+                return dispatchIfActive(HostAbi.HOOK_CHUNK_GEN);
             } finally {
                 serverDimensionDispatchActive = prevActive;
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos64);
                 frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
             }
         }
-        drainServerCommands();
-        return out;
     }
 
     /**
@@ -8079,7 +8179,7 @@ public final class HostCoreRuntime {
 
     /** Synchronizes {@code activeHooksMask} and {@code activeCapsMask} from {@code hostFrame} into this runtime and {@code MarrowBridge}. */
     public void syncHooksMask() {
-        long mask = hostFrame.getLong(HostAbi.HF_ACTIVE_HOOKS_MASK);
+        long mask = hostFrame.loadLongAcquire(HostAbi.HF_ACTIVE_HOOKS_MASK);
         long caps = Integer.toUnsignedLong(hostFrame.getInt(HF_ACTIVE_CAPS_MASK));
         this.activeHooksMask = mask;
         this.activeCapsMask = caps;
@@ -15072,11 +15172,15 @@ public final class HostCoreRuntime {
 
     /** Resets the {@code ChunkIngestRing} cursors when allocated. */
     public void resetChunkIngestRing() {
-        synchronized (chunkIngestConsumerLock) {
+        Lock wl = chunkIngestConsumerLock.writeLock();
+        wl.lock();
+        try {
             OffHeapRegion ring = chunkIngestRing;
             if (ring != null) {
                 ChunkIngestBridge.resetRing(ring);
             }
+        } finally {
+            wl.unlock();
         }
     }
 
@@ -15084,11 +15188,13 @@ public final class HostCoreRuntime {
      * Discards unread {@code ChunkIngestRing} records at a world boundary by temporarily
      * unpublishing {@code HF_MAIN_CHUNK_BUF_ADDR} and advancing {@code TAIL} to the published
      * {@code HEAD} without modifying producer-owned {@code HEAD} or {@code DROPPED}. Serialized
-     * with all chunk-ingest consumers via {@link #chunkIngestConsumerLock} so an in-flight drain
-     * cannot overwrite the advanced {@code TAIL} with an earlier per-record cursor.
+     * with all chunk-ingest consumers via {@link #chunkIngestConsumerLock}'s write lock so an
+     * in-flight drain cannot overwrite the advanced {@code TAIL} with an earlier per-record cursor.
      */
     private void discardPendingChunkIngestRecords(boolean markPendingWorldLoad) {
-        synchronized (chunkIngestConsumerLock) {
+        Lock wl = chunkIngestConsumerLock.writeLock();
+        wl.lock();
+        try {
             synchronized (chunkIngestLock) {
                 OffHeapRegion ring = this.chunkIngestRing;
                 if (ring != null) {
@@ -15119,14 +15225,20 @@ public final class HostCoreRuntime {
                 }
                 this.pendingWorldLoadChunkIngest = markPendingWorldLoad && !shutdownDone;
             }
+        } finally {
+            wl.unlock();
         }
     }
 
     /** Reads the next {@link ChunkIngestBridge.SectionRecord} if the ring is allocated and non-empty. */
     public boolean readChunkSection(ChunkIngestBridge.SectionRecord out) {
-        synchronized (chunkIngestConsumerLock) {
+        Lock wl = chunkIngestConsumerLock.writeLock();
+        wl.lock();
+        try {
             OffHeapRegion ring = chunkIngestRing;
             return ring != null && ChunkIngestBridge.readSection(ring, out);
+        } finally {
+            wl.unlock();
         }
     }
 
