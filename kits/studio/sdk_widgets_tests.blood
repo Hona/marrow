@@ -99,7 +99,8 @@ test "sdk_studio_search_well_badge_sparkline_and_controls" {
 
     provide { marrow.SimHost(s) } {
         let res: marrow.InputResult = search_field_ex_sdk(dark, "srch.main", "", "Filter...", layout.rect(10.0f32, 10.0f32, 140.0f32, 20.0f32))
-        assert res.value == "laser" && res.changed && res.submitted && res.focused
+        // Enter gives up the focus, as in the game.
+        assert res.value == "laser" && res.changed && res.submitted && !res.focused
         assert search_field_sdk(dark, "srch.empty", "keep", "Hint", layout.rect_zero()) == "keep"
 
         inset_well_sdk(dark, layout.rect(10.0f32, 40.0f32, 100.0f32, 30.0f32))
