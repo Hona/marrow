@@ -420,6 +420,82 @@ public final class RenderpearlWorldBridgeTest {
         check(java.util.Arrays.equals(snap, buf.array()), "sanitizeJoinFlags is idempotent on buffer bytes");
     }
 
+    private static float lightPower(ByteBuffer buf, int index) {
+        return buf.getFloat(index * LightPass.LIGHT_BYTES + 76);
+    }
+
+    /** A plain light, a run of two that starts with a plain light, a plain light, a calm light, a lens. */
+    private static ByteBuffer mixedLights() {
+        ByteBuffer buf = ByteBuffer.allocate(6 * LightPass.LIGHT_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int at = 0; at < buf.capacity(); at += 4) {
+            buf.putFloat(at, 1.0f + at);
+        }
+        int[] tags = {1, 1, 1 | LightPass.FLAG_JOIN, 0, LightPass.FLAG_CALM, LightPass.LENS};
+        for (int i = 0; i < tags.length; i++) {
+            putLightTag(buf, i, tags[i] | LightPass.FLAG_PIXEL);
+        }
+        return buf;
+    }
+
+    /** Only the lights with options, and the start of a joined run, are left out: they lose their power, nothing else changes. */
+    private static void checkOnlyExtendedLeftOut(Passes ext, String when) {
+        ByteBuffer before = mixedLights();
+        ByteBuffer buf = mixedLights();
+        check(LightPass.drawableBatches(buf, 6, ext) == LightPass.BATCH_FAST, when + ": lights without options are drawn");
+        for (int i : new int[] {1, 2, 4}) {
+            check(lightPower(buf, i) == 0.0f, when + ": light " + i + " is left out");
+            before.putFloat(i * LightPass.LIGHT_BYTES + 76, 0.0f);
+        }
+        check(java.util.Arrays.equals(before.array(), buf.array()), when + ": all other numbers stay the same");
+    }
+
+    /** #561: a light with options must not take the others away while its shader compiles, nor if it never does. */
+    private static void testLightsWithoutOptionsDoNotWait() throws IOException {
+        int both = LightPass.BATCH_FAST | LightPass.BATCH_EXT;
+        CompiledRenderPipeline pipe = fakeLightPipeline(new boolean[] {false}, false);
+        CompletableFuture<CompiledRenderPipeline.Pending> pending = new CompletableFuture<>();
+        Passes ext = new Passes("light", "LightUbo");
+        ext.addPending("draw_ext", pending);
+        checkOnlyExtendedLeftOut(ext, "still compiling");
+        checkOnlyExtendedLeftOut(ext, "still compiling, next frame");
+        ByteBuffer only = ByteBuffer.allocate(LightPass.LIGHT_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        putLightTag(only, 0, LightPass.FLAG_CALM);
+        check(LightPass.drawableBatches(only, 1, ext) == 0, "only a light with options: nothing to draw yet");
+        pending.complete(() -> pipe);
+        ByteBuffer buf = mixedLights();
+        check(LightPass.drawableBatches(buf, 6, ext) == both, "compiled: all lights are drawn");
+        check(java.util.Arrays.equals(mixedLights().array(), buf.array()), "compiled: no light is changed");
+        ext.close();
+
+        java.io.PrintStream err = System.err;
+        java.io.ByteArrayOutputStream log = new java.io.ByteArrayOutputStream();
+        int[] finished = {0};
+        try {
+            System.setErr(new java.io.PrintStream(log, true, StandardCharsets.UTF_8));
+            CompletableFuture<CompiledRenderPipeline.Pending> noPipeline = CompletableFuture.completedFuture(() -> {
+                finished[0]++;
+                return null;
+            });
+            CompletableFuture<CompiledRenderPipeline.Pending> threw =
+                CompletableFuture.failedFuture(new IllegalStateException("simulated compile failure"));
+            for (var bad : List.of(noPipeline, threw)) {
+                log.reset();
+                Passes broken = new Passes("light", "LightUbo");
+                broken.addPending("draw_ext", bad);
+                putLightTag(only, 0, 0);
+                check(LightPass.drawableBatches(only, 1, broken) == LightPass.BATCH_FAST, "no option in the frame");
+                check(log.size() == 0, "a failure that nobody needs is not logged");
+                for (int frame = 0; frame < 3; frame++) {
+                    checkOnlyExtendedLeftOut(broken, "does not compile, frame " + frame);
+                }
+                check(countOccurrences(log.toString(StandardCharsets.UTF_8), "LIGHT_OPTIONS_OFF") == 1, "the failure is logged once");
+            }
+        } finally {
+            System.setErr(err);
+        }
+        check(finished[0] == 1, "a failed pipeline is not finished again in each frame");
+    }
+
     private static CompiledRenderPipeline fakeLightPipeline(boolean[] closed, boolean throwOnClose) {
         return new CompiledRenderPipeline() {
             @Override
@@ -583,11 +659,15 @@ public final class RenderpearlWorldBridgeTest {
         check(fastClosed2[0], "fast draw pipeline still closed when draw_ext close throws");
         check(base.size() == 0 && ext.size() == 0, "both Passes groups cleared after error close");
 
+        testLightsWithoutOptionsDoNotWait();
+
         // Verify LightPass wires closePipelines in both constructor teardown and close().
         String lpSrc = Files.readString(
             Path.of("host/src/mc264/java/com/marrow/mc264/LightPass.java"), StandardCharsets.UTF_8);
         check(countOccurrences(lpSrc, "closePipelines(passes, extPasses);") == 2,
             "LightPass calls closePipelines(passes, extPasses) in constructor catch and close()");
+        check(lpSrc.contains("drawableBatches(lightData, count, extPasses)"),
+            "LightPass draws what drawableBatches says");
         check(lpSrc.contains("extPasses.compile(\"draw_ext\""),
             "LightPass compiles draw_ext in extPasses");
     }
