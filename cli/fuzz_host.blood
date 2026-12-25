@@ -32,14 +32,14 @@ pub const FUZZ_TEARDOWN_TICKS: u64 = 8u64
 /// Additive `marrow_query` opcode `31` (`QUERY_PORT_BUS_JSON`).
 pub const FUZZ_QUERY_PORT_BUS_JSON: u64 = 31u64
 
-/// Maximum `ItemEntity` stacks allowed in one `CMD_DROP_ITEMS` batch (matches `Mc264Adapter`).
+/// Maximum `ItemEntity` stacks allowed in one `CMD_DROP_ITEMS` or `PLAYER_OP_DROP_ITEM_EX` record (matches `Mc264Adapter`).
 pub const FUZZ_MAX_ENTITIES_PER_DROP: i64 = 256i64
 
 /// Tier B fault bit 0: fail `WorldWrite.set_player_slot`.
 pub const FUZZ_CTL_FAULT_SET_PLAYER_SLOT: u8 = 1u8 << 0u8
 /// Tier B fault bit 1: fail `WorldWrite.set_carried`.
 pub const FUZZ_CTL_FAULT_SET_CARRIED: u8 = 1u8 << 1u8
-/// Tier B fault bit 2: fail `WorldWrite.drop_item`.
+/// Tier B fault bit 2: fail `WorldWrite.drop_item` and `WorldWrite.drop_item_ex`.
 pub const FUZZ_CTL_FAULT_DROP_ITEM: u8 = 1u8 << 2u8
 /// Tier B fault bit 3: fail `WorldWrite.component_intern`.
 pub const FUZZ_CTL_FAULT_COMPONENT_INTERN: u8 = 1u8 << 3u8
@@ -1458,7 +1458,7 @@ pub struct FuzzValidator {
     priv poison_all_meta: bool
     /// Starting canary multiset keyed by canonical `MCP1` content ID (disjoint from `self_block_hashes`).
     pub start_canaries: storage.MassLedger
-    /// Dropped canary items (from `CMD_DROP_ITEMS`, `CMD_DROP_ITEM`, and overflow).
+    /// Dropped canary items (from `CMD_DROP_ITEMS`, `PLAYER_OP_DROP_ITEM_EX`, `CMD_DROP_ITEM`, and overflow).
     pub dropped_canaries: storage.MassLedger
     /// External mirrored neighbor-container item balances (from `PortBusOp` / `CMD_STORAGE_TRANSFER`).
     pub external_ports: storage.MassLedger
@@ -2312,6 +2312,71 @@ priv fn fh_validate_inv_stack(
     .Some(FuzzSlot { item_hash, count: amount, max_stack: ms, meta_id })
 }
 
+priv fn fh_apply_drop_item_ex(mut v: FuzzValidator, flags: u16, payload: [u8]) -> bool {
+    if payload.len() != wire.PLAYER_OP_DROP_ITEM_EX_BYTES {
+        fh_record_rejection(mut v, "DROP_ITEM_EX_BAD_LEN")
+        return false
+    }
+    let sub_flags: u16 = wire.get_u16_le(payload, 2u64)
+    if flags != 0u16 || sub_flags != 0u16 {
+        fh_record_rejection(mut v, "DROP_ITEM_EX_BAD_FLAGS")
+        return false
+    }
+    let x: f64 = wire.get_f64_le(payload, 16u64)
+    let y: f64 = wire.get_f64_le(payload, 24u64)
+    let z: f64 = wire.get_f64_le(payload, 32u64)
+    let vx: f64 = wire.get_f64_le(payload, 40u64)
+    let vy: f64 = wire.get_f64_le(payload, 48u64)
+    let vz: f64 = wire.get_f64_le(payload, 56u64)
+    let key_bits: u64 = wire.get_u64_le(payload, 64u64)
+    let amount: i64 = wire.get_i64_le(payload, 72u64)
+    let aux_val: u64 = wire.get_u64_le(payload, 80u64)
+    if key_bits == 0u64
+        || amount <= 0i64
+        || amount > 0x7FFF_FFFFi64
+        || !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z)
+        || !std.f64.is_finite(vx) || !std.f64.is_finite(vy) || !std.f64.is_finite(vz)
+    {
+        fh_record_rejection(mut v, "DROP_ITEM_EX_INVALID")
+        return false
+    }
+    if aux_val > 0xFFFF_FFFFu64 || aux_val == storage.META_ID_INVALID.to_u64() {
+        fh_record_rejection(mut v, "DROP_ITEM_EX_META_ID_INVALID")
+        return false
+    }
+    // Exact 64-bit hash lookup runs before id28 fallback, so colliding hashes keep distinct (item_hash, meta_id).
+    let ci: storage.CanonicalItem = storage.Id28Canonicalizer.resolve(v.canon, key_bits, aux_val.to_u32())
+    if ci.meta_id == storage.META_ID_INVALID {
+        fh_record_rejection(mut v, "DROP_ITEM_EX_META_ID_INVALID")
+        return false
+    }
+    if ci.status == .Empty || ci.status == .Invalid || ci.status == .FoldedUnknown || ci.status == .RawUnknown {
+        fh_record_rejection(mut v, "DROP_ITEM_EX_UNKNOWN_ITEM")
+        return false
+    }
+    if !fh_meta_is_valid(v, ci.meta_id) {
+        fh_record_rejection(mut v, "DROP_ITEM_EX_UNKNOWN_META")
+        return false
+    }
+    let max_stack: i64 = if ci.ambiguous {
+        fh_record_rejection(mut v, "DROP_ITEM_EX_AMBIGUOUS_ID28")
+        64i64
+    } else {
+        let .Some(ms) = FuzzValidator.item_max_stack(v, ci.item_hash) else {
+            fh_record_rejection(mut v, "DROP_ITEM_EX_UNKNOWN_ITEM")
+            return false
+        }
+        if ms > 0i32 { ms.to_i64() } else { 1i64 }
+    }
+    let needed: i64 = (amount + max_stack - 1i64) / max_stack
+    if needed > FUZZ_MAX_ENTITIES_PER_DROP {
+        fh_record_rejection(mut v, "DROP_ITEM_EX_TOO_MANY")
+        return false
+    }
+    fh_add_drop(mut v, ci.item_hash, ci.meta_id, amount)
+    true
+}
+
 priv fn fh_is_server_only_cmd(opcode: u16) -> bool {
     opcode == wire.CMD_SET_PLAYER_SLOT
         || opcode == wire.CMD_SET_CARRIED
@@ -2323,6 +2388,7 @@ priv fn fh_is_server_only_cmd(opcode: u16) -> bool {
         || opcode == wire.CMD_ACT
         || opcode == wire.CMD_PLAYER_XP
         || opcode == wire.CMD_SERVER_SOUND
+        || opcode == wire.CMD_PLAYER_OP
         || opcode == wire.CMD_SET_BLOCK
         || opcode == wire.CMD_BLOCK_BATCH
         || opcode == wire.CMD_STORAGE_TRANSFER
@@ -2542,6 +2608,18 @@ pub fn FuzzValidator.apply_cmd(mut v: FuzzValidator, is_server: bool, opcode: u1
             fh_add_drop(mut v, ci.item_hash, ci.meta_id, amount)
         }
         return all_ok
+    }
+
+    if opcode == wire.CMD_PLAYER_OP {
+        if payload.len() < wire.CMD_PLAYER_OP_MIN_BYTES {
+            fh_record_rejection(mut v, "CMD_PLAYER_OP_BAD_LEN")
+            return false
+        }
+        let sub_op: u16 = wire.get_u16_le(payload, 0u64)
+        if sub_op == wire.PLAYER_OP_DROP_ITEM_EX {
+            return fh_apply_drop_item_ex(mut v, flags, payload)
+        }
+        return true
     }
 
     if opcode == wire.CMD_CONSUME_HELD {

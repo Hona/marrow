@@ -10539,6 +10539,31 @@ public final class HostCoreRuntime {
                     }
                     forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
                     break;
+                case HostAbi.CMD_PLAYER_OP:
+                    if (payloadLen >= HostAbi.CMD_PLAYER_OP_MIN_BYTES
+                        && readU16Le(buf, payloadOff) == PlayerOpsCodec.SUB_DROP_ITEM_EX) {
+                        if (flags != 0) {
+                            diagRing.warn(
+                                "DROP_ITEM_EX_BAD_FLAGS",
+                                "Rejected DROP_ITEM_EX unknown flags=0x" + Integer.toHexString(flags)
+                            );
+                            break;
+                        }
+                        if (hasBatchMetaPoison()
+                            && payloadLen == PlayerOpsCodec.DROP_ITEM_EX_CMD_BYTES) {
+                            long auxVal = Xxh64.le64(buf, payloadOff + 80);
+                            if (PlayerOpsCodec.isValidDropItemExMeta(auxVal)
+                                && isMetaIdPoisonedInBatch((int) auxVal)) {
+                                diagRing.warn(
+                                    "DROP_ITEM_EX_POISONED_META",
+                                    "Rejected DROP_ITEM_EX metaId=0x" + Integer.toHexString((int) auxVal)
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
+                    break;
                 case HostAbi.CMD_NET_SEND:
                     handleServerNetSendCommand(flags, buf, payloadOff, payloadLen);
                     break;

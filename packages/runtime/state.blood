@@ -216,7 +216,7 @@ pub const SIM_CMD_FORECAST: u8 = 2u8
 pub const FUZZ_FAULT_SET_PLAYER_SLOT: u8 = 1u8 << 0u8
 /// `HostBridge.fuzz_fault_mask` bit 1: fail `WorldWrite.set_carried`.
 pub const FUZZ_FAULT_SET_CARRIED: u8 = 1u8 << 1u8
-/// `HostBridge.fuzz_fault_mask` bit 2: fail `WorldWrite.drop_item`.
+/// `HostBridge.fuzz_fault_mask` bit 2: fail `WorldWrite.drop_item` and `WorldWrite.drop_item_ex`.
 pub const FUZZ_FAULT_DROP_ITEM: u8 = 1u8 << 2u8
 /// `HostBridge.fuzz_fault_mask` bit 3: fail `WorldWrite.component_intern`.
 pub const FUZZ_FAULT_COMPONENT_INTERN: u8 = 1u8 << 3u8

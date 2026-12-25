@@ -2927,3 +2927,201 @@ test "timeline_note_sim_activity_quiet_window_and_caps" {
         }
     }
 }
+
+priv fn tlt_mk_stack(h: u64, amt: i64, aux: u64) -> marrow.StackHandle {
+    marrow.StackHandle { key: resource.key_from_bits(h), amount: amt, aux_val: aux }
+}
+
+test "timeline_sim_sink_drop_item_ex_coalesce_forecast_and_bounds" {
+    provide { sys.SysC, RtC } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let sc: u64 = rt_alloc_dual_ring(65536u64)
+        let cc: u64 = rt_alloc_dual_ring(65536u64)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(cc)
+
+        let b: HostBridge = HostBridge.new()
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.ring_routes.client_cmd = cc
+        b.is_server_hook = true
+        b.world_borrowed = true
+
+        let hash_a: u64 = 0xA123_4567_89AB_CDEFu64
+        let hash_b: u64 = 0xB123_4567_89AB_CDEFu64
+        let pos: marrow.Vec3d = marrow.Vec3d { x: 1.5f64, y: 64.25f64, z: -2.75f64 }
+        let vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.25f64, z: 0.0f64 }
+        let vel_neg0: marrow.Vec3d = marrow.Vec3d { x: std.f64.from_bits(0x8000_0000_0000_0000u64), y: 0.25f64, z: 0.0f64 }
+        let nan64: f64 = std.f64.from_bits(0x7FF8_0000_0000_0001u64)
+        let inf64: f64 = std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+        let buf: [u8; 256] = [0u8; 256]
+
+        // 1. Live validation and exact 88 B wire layout.
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(0u64, 1i64, 0u64), -1i32)
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 0i64, 0u64), -1i32)
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, -3i64, 0u64), -1i32)
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, RT_I32_MAX_I64 + 1i64, 0u64), -1i32)
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 1i64, 0xFFFF_FFFFu64), -1i32)
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 1i64, 0x1_0000_0000u64), -1i32)
+        assert !rtw_drop_item_ex(mut b, 0i32, marrow.Vec3d { x: nan64, y: 0.0f64, z: 0.0f64 }, vel, tlt_mk_stack(hash_a, 1i64, 0u64), 0i32)
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, marrow.Vec3d { x: 0.0f64, y: inf64, z: 0.0f64 }, tlt_mk_stack(hash_a, 1i64, 0u64), 0i32)
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+
+        assert rtw_drop_item_ex(mut b, -1i32, pos, vel, tlt_mk_stack(hash_a, 7i64, 0xFFFF_FFFEu64), 15i32)
+        let .Some((lop, lfl, llen)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert lop == wire.CMD_PLAYER_OP && lfl == 0u16 && llen == 88u32
+        assert wire.get_u16_le(buf, 0u64) == wire.PLAYER_OP_DROP_ITEM_EX
+        assert wire.get_u16_le(buf, 2u64) == 0u16
+        assert wire.get_i32_le(buf, 8u64) == -1i32 && wire.get_i32_le(buf, 12u64) == 15i32
+        assert wire.get_u64_le(buf, 64u64) == hash_a
+        assert wire.get_i64_le(buf, 72u64) == 7i64
+        assert wire.get_u64_le(buf, 80u64) == 0xFFFF_FFFEu64
+
+        // 2. Coalesce: reverse-order push, -0.0 and negative pickup_delay normalization,
+        //    chunking 600 + 400 -> 256/256/256/232, distinct meta_id and colliding id28 stay separate,
+        //    other CMD_PLAYER_OP sub-ops remain blocked.
+        rt_sim_sink_enter(mut b, SIM_CMD_COALESCE)
+        rt_sim_sink_begin()
+        assert !rt_bridge_cmd_has_space(b, wire.CMD_PLAYER_OP, 12u64)
+        let heal_buf: [u8; 12] = [0u8; 12]
+        rtp_put_hdr(mut heal_buf, wire.PLAYER_OP_HEAL, 0u16, 1u32)
+        assert !rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_PLAYER_OP, 0u16, heal_buf)
+        let bad_ex: [u8; 88] = [0u8; 88]
+        rtp_put_hdr(mut bad_ex, wire.PLAYER_OP_DROP_ITEM_EX, 1u16, 0u32)
+        wire.put_u64_le(mut bad_ex, 64u64, hash_a)
+        wire.put_i64_le(mut bad_ex, 72u64, 1i64)
+        assert !rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_PLAYER_OP, 0u16, bad_ex)
+        rtp_put_hdr(mut bad_ex, wire.PLAYER_OP_DROP_ITEM_EX, 0u16, 0u32)
+        assert !rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_PLAYER_OP, 1u16, bad_ex)
+        wire.put_u64_le(mut bad_ex, 80u64, 0xFFFF_FFFFu64)
+        assert !rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_PLAYER_OP, 0u16, bad_ex)
+        assert !rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_PLAYER_OP, 0u16, bad_ex[0u64..80u64])
+
+        assert rt_push_chunk_force(b, 0i32, 1i32, 1i32, true)
+        assert rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 600i64, 0x8000_0042u64), -5i32)
+        assert rtw_drop_item_ex(mut b, 0i32, pos, vel_neg0, tlt_mk_stack(hash_a, 400i64, 0x8000_0042u64), -1i32)
+        assert rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_b, 5i64, 0x8000_0042u64), -1i32)
+        assert rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 3i64, 0x8000_0043u64), -1i32)
+        assert !ai.EntityId.is_null(rtw_drop_item(
+            mut b, 0i32, pos, resource.ResourceStack { key: resource.key_from_bits(hash_a), amount: 2i64 },
+        ))
+        assert rt_push_component_intern(b, 0x8000_0042u32, "mcp1-a")
+        assert rt_push_component_intern(b, 0x8000_0043u32, "mcp1-b")
+        // 2 interns + 1 CMD_DROP_ITEMS + 4 (hash_a, 42) + 1 (hash_b, 42) + 1 (hash_a, 43) + 1 chunk_force = 10
+        assert rt_sim_sink_pending_count() == 10u64
+
+        rt_sim_sink_leave(mut b)
+        assert rt_sim_sink_flush_step(mut b) == 10i32
+        assert rt_sim_sink_pending_count() == 0u64
+
+        let .Some((o0, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        let .Some((o1, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        let .Some((o2, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert o0 == wire.CMD_COMPONENT_INTERN && o1 == wire.CMD_COMPONENT_INTERN && o2 == wire.CMD_DROP_ITEMS
+
+        let exp: [i64; 4] = [256i64, 256i64, 256i64, 232i64]
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            let .Some((od, fd, ld)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+            assert od == wire.CMD_PLAYER_OP && fd == 0u16 && ld == 88u32
+            assert wire.get_u16_le(buf, 0u64) == wire.PLAYER_OP_DROP_ITEM_EX
+            assert wire.get_i32_le(buf, 12u64) == -1i32
+            assert wire.get_u64_le(buf, 40u64) == 0u64
+            assert wire.get_u64_le(buf, 64u64) == hash_a
+            assert wire.get_i64_le(buf, 72u64) == exp[ci]
+            assert wire.get_u64_le(buf, 80u64) == 0x8000_0042u64
+            ci += 1u64
+        }
+        let .Some((ob, _, lb)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert ob == wire.CMD_PLAYER_OP && lb == 88u32
+        assert wire.get_u64_le(buf, 64u64) == hash_b && wire.get_i64_le(buf, 72u64) == 5i64 && wire.get_u64_le(buf, 80u64) == 0x8000_0042u64
+        let .Some((oc, _, lc)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert oc == wire.CMD_PLAYER_OP && lc == 88u32
+        assert wire.get_u64_le(buf, 64u64) == hash_a && wire.get_i64_le(buf, 72u64) == 3i64 && wire.get_u64_le(buf, 80u64) == 0x8000_0043u64
+        let .Some((of, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert of == wire.CMD_CHUNK_FORCE
+        assert dual_ring_cmd_pop(sc, mut buf).is_none()
+
+        // 3. Shared 256-distinct-stack cap, 16,384 per-stack cap, ring-size errors, and compaction.
+        rt_sim_sink_enter(mut b, SIM_CMD_COALESCE)
+        rt_sim_sink_begin()
+        let si: u64 = 0u64
+        while si < SIM_DROP_MAX_DISTINCT - 1u64 {
+            assert rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 1i64, si + 1u64), 0i32)
+            si += 1u64
+        }
+        // 256th slot taken by legacy drop_item; 257th of either kind returns false/ENTITY_NULL.
+        assert !ai.EntityId.is_null(rtw_drop_item(
+            mut b, 0i32, pos, resource.ResourceStack { key: resource.key_from_bits(hash_b), amount: 1i64 },
+        ))
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 1i64, 9999u64), 0i32)
+        assert ai.EntityId.is_null(rtw_drop_item(
+            mut b, 0i32, pos, resource.ResourceStack { key: resource.key_from_bits(0xC000_0000_0000_0001u64), amount: 1i64 },
+        ))
+        // Existing drop_item_ex key accepts up to SIM_DROP_MAX_PER_STACK, then rejects overflow.
+        assert rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, (SIM_DROP_MAX_PER_STACK - 1u64).to_i64(), 1u64), 0i32)
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 1i64, 1u64), 0i32)
+        // Unbound server_cmd in dual Coalesce fails closed without stranding.
+        b.ring_routes.server_cmd = 0u64
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 1i64, 2u64), 0i32)
+        b.ring_routes.server_cmd = sc
+        rt_sim_sink_leave(mut b)
+
+        // Fresh 2-entry queue to verify SIM_ERR_TOO_LARGE (64 B < 100 B), RING_FULL (128 B fits 1), and compaction.
+        rt_sim_sink_enter(mut b, SIM_CMD_COALESCE)
+        rt_sim_sink_begin()
+        assert rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 4i64, 1u64), 0i32)
+        assert rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_b, 6i64, 2u64), 0i32)
+        rt_sim_sink_leave(mut b)
+
+        let tiny: u64 = rt_alloc_dual_ring(64u64)
+        let small: u64 = rt_alloc_dual_ring(128u64)
+        defer RtC.mrt_free(tiny)
+        defer RtC.mrt_free(small)
+        b.ring_routes.server_cmd = tiny
+        assert rt_sim_sink_flush_step(mut b) == SIM_ERR_TOO_LARGE
+        assert dual_ring_dropped(tiny) == 0u64
+        b.ring_routes.server_cmd = small
+        assert rt_sim_sink_flush_step(mut b) == 1i32
+        assert rt_sim_sink_flush_step(mut b) == SIM_FLUSH_ERR_RING_FULL
+        assert dual_ring_dropped(small) == 0u64
+        // Re-enter Coalesce with drop_ex_cursor == 1; compact and merge into remaining hash_b entry.
+        b.ring_routes.server_cmd = sc
+        rt_sim_sink_enter(mut b, SIM_CMD_COALESCE)
+        assert rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_b, 4i64, 2u64), 0i32)
+        rt_sim_sink_leave(mut b)
+        assert rt_sim_sink_flush_step(mut b) == 1i32
+        let .Some((om, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert om == wire.CMD_PLAYER_OP && wire.get_u64_le(buf, 64u64) == hash_b && wire.get_i64_le(buf, 72u64) == 10i64
+        assert rt_sim_sink_pending_count() == 0u64
+
+        // 4. Forecast suppresses drop_item_ex (live and ringless offline) and tracks stats.
+        rt_sim_sink_enter(mut b, SIM_CMD_FORECAST)
+        rt_sim_sink_begin()
+        assert rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 12i64, 0x8000_0042u64), -1i32)
+        assert !rtw_drop_item_ex(mut b, 0i32, pos, vel, tlt_mk_stack(hash_a, 1i64, 0xFFFF_FFFFu64), -1i32)
+        let st: SimSinkStats = rt_sim_sink_stats()
+        assert st.pending_records == 0u64 && st.dropped_items == 12u64 && st.suppressed == 1u64 && st.mutation_seq == 1u64
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+        rt_sim_sink_leave(mut b)
+
+        let b_off: HostBridge = HostBridge.new()
+        rt_sim_sink_begin()
+        rt_sim_sink_enter(mut b_off, SIM_CMD_FORECAST)
+        assert rtw_drop_item_ex(mut b_off, 0i32, pos, vel, tlt_mk_stack(hash_a, 3i64, 5u64), -1i32)
+        assert rt_sim_sink_pending_count() == 0u64
+        assert b_off.sim.ei.drops.len() == 0u64
+        rt_sim_sink_leave(mut b_off)
+
+        // 5. Ringless offline Coalesce does not strand pending_flush_cmds > 0.
+        rt_sim_sink_begin()
+        rt_sim_sink_enter(mut b_off, SIM_CMD_COALESCE)
+        assert rtw_drop_item_ex(mut b_off, 0i32, pos, vel, tlt_mk_stack(hash_a, 3i64, 5u64), -1i32)
+        assert rt_sim_sink_pending_count() == 0u64
+        assert b_off.sim.ei.drops.len() == 1u64
+        rt_sim_sink_leave(mut b_off)
+        b.world_borrowed = false
+    }
+}

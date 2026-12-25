@@ -153,6 +153,55 @@ public final class EntityInspectTest {
             }
         }
 
+        // 8. SUB_DROP_ITEM_EX validation and 256-entity fail-closed split cap (#676).
+        check(PlayerOpsCodec.DROP_ITEM_EX_CMD_BYTES == 88, "drop_item_ex bytes == 88");
+        check(PlayerOpsCodec.DROP_ITEM_EX_MAX_ENTITIES == 256, "drop_item_ex max entities == 256");
+        check(PlayerOpsCodec.isValidDropItemExMeta(0L), "meta 0 valid");
+        check(PlayerOpsCodec.isValidDropItemExMeta(1L), "meta 1 valid");
+        check(PlayerOpsCodec.isValidDropItemExMeta(0x8000_0001L), "blood meta valid");
+        check(PlayerOpsCodec.isValidDropItemExMeta(0xFFFF_FFFEL), "meta 0xFFFFFFFE valid");
+        check(!PlayerOpsCodec.isValidDropItemExMeta(0xFFFF_FFFFL), "META_ID_INVALID rejected");
+        check(!PlayerOpsCodec.isValidDropItemExMeta(0x1_0000_0000L), "aux > u32::MAX rejected");
+        check(!PlayerOpsCodec.isValidDropItemExMeta(-1L), "aux -1 rejected");
+
+        check(PlayerOpsCodec.dropItemExEntityCount(0L, 64) == -1, "count 0 rejected");
+        check(PlayerOpsCodec.dropItemExEntityCount(-1L, 64) == -1, "count -1 rejected");
+        check(PlayerOpsCodec.dropItemExEntityCount((long) Integer.MAX_VALUE + 1L, 64) == -1, "count > i32 rejected");
+        check(PlayerOpsCodec.dropItemExEntityCount(1L, 0) == 1, "maxStack 0 clamped to 1");
+        check(PlayerOpsCodec.dropItemExEntityCount(256L, 1) == 256, "256 unstackable allowed");
+        check(PlayerOpsCodec.dropItemExEntityCount(257L, 1) == -1, "257 unstackable rejected");
+        check(PlayerOpsCodec.dropItemExEntityCount(20L, 16) == 2, "20 pearls -> 2 entities");
+        check(PlayerOpsCodec.dropItemExEntityCount(256L * 64L, 64) == 256, "16384 stackable allowed");
+        check(PlayerOpsCodec.dropItemExEntityCount(256L * 64L + 1L, 64) == -1, "16385 stackable rejected");
+        check(PlayerOpsCodec.dropItemExEntityCount(Integer.MAX_VALUE, 64) == -1, "i32 max rejected");
+
+        byte[] dex = new byte[PlayerOpsCodec.DROP_ITEM_EX_CMD_BYTES];
+        PlayerOpsCodec.putLe16(dex, 0, PlayerOpsCodec.SUB_DROP_ITEM_EX);
+        PlayerOpsCodec.putLe32(dex, 12, -1);
+        PlayerOpsCodec.putLe64(dex, 16, Double.doubleToRawLongBits(1.5));
+        PlayerOpsCodec.putLe64(dex, 24, Double.doubleToRawLongBits(64.0));
+        PlayerOpsCodec.putLe64(dex, 32, Double.doubleToRawLongBits(-2.5));
+        PlayerOpsCodec.putLe64(dex, 64, 0xA123_4567_89AB_CDEFL);
+        PlayerOpsCodec.putLe64(dex, 72, 256L);
+        PlayerOpsCodec.putLe64(dex, 80, 0x8000_0042L);
+        check(PlayerOpsCodec.isValidDropItemExPayload(dex, 0, 88), "valid drop_item_ex payload");
+        check(!PlayerOpsCodec.isValidDropItemExPayload(null, 0, 88), "null payload rejected");
+        check(!PlayerOpsCodec.isValidDropItemExPayload(dex, 0, 87), "short payload rejected");
+        check(!PlayerOpsCodec.isValidDropItemExPayload(dex, 1, 88), "oob offset rejected");
+        PlayerOpsCodec.putLe16(dex, 2, 1);
+        check(!PlayerOpsCodec.isValidDropItemExPayload(dex, 0, 88), "non-zero subFlags rejected");
+        PlayerOpsCodec.putLe16(dex, 2, 0);
+        PlayerOpsCodec.putLe64(dex, 80, 0xFFFF_FFFFL);
+        check(!PlayerOpsCodec.isValidDropItemExPayload(dex, 0, 88), "payload META_ID_INVALID rejected");
+        PlayerOpsCodec.putLe64(dex, 80, 0x1_0000_0000L);
+        check(!PlayerOpsCodec.isValidDropItemExPayload(dex, 0, 88), "payload aux > u32 rejected");
+        PlayerOpsCodec.putLe64(dex, 80, 0L);
+        PlayerOpsCodec.putLe64(dex, 40, Double.doubleToRawLongBits(Double.NaN));
+        check(!PlayerOpsCodec.isValidDropItemExPayload(dex, 0, 88), "payload NaN vx rejected");
+        PlayerOpsCodec.putLe64(dex, 40, 0L);
+        PlayerOpsCodec.putLe64(dex, 64, 0L);
+        check(!PlayerOpsCodec.isValidDropItemExPayload(dex, 0, 88), "payload zero key rejected");
+
         System.out.println("EntityInspectTest: OK");
     }
 }

@@ -14,6 +14,7 @@ import com.marrow.hostcore.JavaNbtMutf8;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.PlayerInvSync;
+import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.serialization.DataResult;
 import java.io.IOException;
@@ -1147,6 +1148,57 @@ public final class Mc264StackSerializerTest {
                 checkEq(cubeMetaId, adapter.internItemStackMeta(drops.get(1)), "drop 1 keeps exact Blood metaId");
                 check(drops.get(2).is(Items.ENDER_PEARL) && drops.get(2).getCount() == 16, "drop 2 pearl x16");
                 check(drops.get(3).is(Items.ENDER_PEARL) && drops.get(3).getCount() == 4, "drop 3 pearl x4");
+
+                // SUB_DROP_ITEM_EX (#676): full 64-bit XXH64 + meta_id != 0, invalid auxVal, folded fallback, 256 cap.
+                Mc264EntityInspect ei = adapter.entityInspect();
+                long cubeMetaU64 = Integer.toUnsignedLong(cubeMetaId);
+                List<ItemStack> exChest = ei.resolveDropItemExStacks(adapter, chestHash, 1L, cubeMetaU64);
+                checkEq(1, exChest.size(), "drop_item_ex raw 64-bit chest + metaId resolves");
+                check(exChest.get(0).is(Items.CHEST) && exChest.get(0).getCount() == 1, "drop_item_ex chest x1");
+                checkEq(cubeMetaId, adapter.internItemStackMeta(exChest.get(0)), "drop_item_ex keeps exact Blood metaId");
+
+                check(ei.resolveDropItemExStacks(adapter, chestHash, 1L, 0xFFFF_FFFFL).isEmpty(),
+                    "drop_item_ex rejects META_ID_INVALID");
+                check(ei.resolveDropItemExStacks(adapter, chestHash, 1L, 0x1_0000_0000L).isEmpty(),
+                    "drop_item_ex rejects auxVal > u32::MAX");
+                check(ei.resolveDropItemExStacks(adapter, chestHash, 1L, -1L).isEmpty(),
+                    "drop_item_ex rejects negative/high-bit auxVal");
+                check(ei.resolveDropItemExStacks(adapter, chestHash, 1L, 0x8000_9999L).isEmpty(),
+                    "drop_item_ex rejects unknown metaId");
+
+                long foldedChestPlain = (long) chestId28 << 32;
+                List<ItemStack> exFolded = ei.resolveDropItemExStacks(adapter, foldedChestPlain, 1L, cubeMetaU64);
+                checkEq(1, exFolded.size(), "drop_item_ex folded key with meta=0 keeps explicit auxVal");
+                checkEq(cubeMetaId, adapter.internItemStackMeta(exFolded.get(0)), "drop_item_ex folded keeps explicit metaId");
+                check(adapter.resolveStackTemplateForDrop(foldedChestPlain, ComponentInternBridge.META_ID_INVALID, "DROP_ITEM_EX_META").isEmpty(),
+                    "resolveStackTemplateForDrop rejects explicit META_ID_INVALID even on folded key");
+
+                long exPickHash = hashOf(Items.DIAMOND_PICKAXE);
+                List<ItemStack> ex256 = ei.resolveDropItemExStacks(adapter, exPickHash, 256L, 0L);
+                checkEq(256, ex256.size(), "drop_item_ex allows 256 unstackable entities (no 64 truncation)");
+                check(ei.resolveDropItemExStacks(adapter, exPickHash, 257L, 0L).isEmpty(),
+                    "drop_item_ex fails closed on 257 unstackable entities");
+                List<ItemStack> exPearls = ei.resolveDropItemExStacks(adapter, pearlHash, 20L, 0L);
+                checkEq(2, exPearls.size(), "drop_item_ex splits 20 pearls into 2 stacks");
+                check(exPearls.get(0).getCount() == 16 && exPearls.get(1).getCount() == 4, "drop_item_ex pearls 16+4");
+
+                byte[] dexPayload = new byte[PlayerOpsCodec.DROP_ITEM_EX_CMD_BYTES];
+                PlayerOpsCodec.putLe16(dexPayload, 0, PlayerOpsCodec.SUB_DROP_ITEM_EX);
+                PlayerOpsCodec.putLe64(dexPayload, 64, chestHash);
+                PlayerOpsCodec.putLe64(dexPayload, 72, 1L);
+                PlayerOpsCodec.putLe64(dexPayload, 80, 0x1_0000_0000L);
+                check(!ei.handleDropItemEx(adapter, dexPayload, 0, dexPayload.length),
+                    "handleDropItemEx rejects auxVal > u32::MAX");
+                PlayerOpsCodec.putLe64(dexPayload, 80, 0xFFFF_FFFFL);
+                check(!ei.handleDropItemEx(adapter, dexPayload, 0, dexPayload.length),
+                    "handleDropItemEx rejects META_ID_INVALID");
+                PlayerOpsCodec.putLe64(dexPayload, 80, 0L);
+                PlayerOpsCodec.putLe16(dexPayload, 2, 1);
+                check(!ei.handleDropItemEx(adapter, dexPayload, 0, dexPayload.length),
+                    "handleDropItemEx rejects non-zero subFlags");
+                PlayerOpsCodec.putLe16(dexPayload, 2, 0);
+                check(!ei.handleDropItemEx(adapter, dexPayload, 0, 87),
+                    "handleDropItemEx rejects short length");
 
                 // Epoch reset (onDisconnect) invalidates patch cache and re-interns cleanly.
                 long epochBefore = rt.componentBridgeEpoch();

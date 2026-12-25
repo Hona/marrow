@@ -4563,6 +4563,24 @@ test "drop_item_returns_null_without_recording_when_cmd_ring_full" {
         assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
         assert dual_ring_dropped(sc) == 0u64
 
+        // OP_WW_DROP_ITEM_EX: undersized out_cap (0) fails before queuing, and raw invalid aux_val returns false.
+        let req_ex: [u8; 80] = [0u8; 80]
+        let ex_sh: marrow.StackHandle = marrow.StackHandle { key: stack.key, amount: 2i64, aux_val: 0x8000_0001u64 }
+        wire.put_i32_le(mut req_ex, 4u64, -1i32)
+        wire.put_u64_le(mut req_ex, 8u64, pos.x.to_bits())
+        wire.put_u64_le(mut req_ex, 16u64, pos.y.to_bits())
+        wire.put_u64_le(mut req_ex, 24u64, pos.z.to_bits())
+        assert marrow.encode_stack_handle(mut req_ex[56u64..80u64], ex_sh)
+        let empty_out: [u8; 0] = []
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_DROP_ITEM_EX, req_ex, mut empty_out) == abi_vtable.SVC_ERR_TOO_SMALL
+        let bool_out: [u8; 1] = [1u8]
+        assert marrow.encode_stack_handle(mut req_ex[56u64..80u64], marrow.StackHandle { key: stack.key, amount: 2i64, aux_val: 0xFFFF_FFFFu64 })
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_DROP_ITEM_EX, req_ex, mut bool_out) == 1i32 && bool_out[0u64] == 0u8
+        assert marrow.encode_stack_handle(mut req_ex[56u64..80u64], marrow.StackHandle { key: stack.key, amount: 2i64, aux_val: 0x1_0000_0000u64 })
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_DROP_ITEM_EX, req_ex, mut bool_out) == 1i32 && bool_out[0u64] == 0u8
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+        assert dual_ring_dropped(sc) == 0u64
+
         // First drop succeeds and advances next_pending_entity_id.
         let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
         defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)

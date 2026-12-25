@@ -237,13 +237,22 @@ pub fn rtw_drop_item_ex(
     pickup_delay: i32,
 ) -> bool needs { sys.SysC } {
     if marrow.stack_handle_is_empty(stack)
-        || stack.amount > 2147483647i64
+        || stack.amount > RT_I32_MAX_I64
+        || stack.aux_val > 0xFFFF_FFFFu64
+        || stack.aux_val.to_u32() == RT_META_ID_INVALID
         || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
         || !std.f64.is_finite(vel.x) || !std.f64.is_finite(vel.y) || !std.f64.is_finite(vel.z)
     {
         return false
     }
-    if rt_bridge_uses_live_world(b) {
+    if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_DROP_ITEM) {
+        return false
+    }
+    let live: bool = rt_bridge_uses_live_world(b)
+    if rt_bridge_has_cmd_ring(b) || b.sim_cmd_mode == SIM_CMD_FORECAST {
+        if b.sim_cmd_mode == SIM_CMD_COALESCE && !rt_bridge_has_server_cmd_ring(b) {
+            return false
+        }
         let buf: [u8; 88] = [0u8; 88]
         rtp_put_hdr(mut buf, wire.PLAYER_OP_DROP_ITEM_EX, 0u16, 0u32)
         wire.put_i32_le(mut buf, 8u64, dim)
@@ -257,9 +266,17 @@ pub fn rtw_drop_item_ex(
         wire.put_u64_le(mut buf, 64u64, stack.key.bits)
         wire.put_i64_le(mut buf, 72u64, stack.amount)
         wire.put_u64_le(mut buf, 80u64, stack.aux_val)
-        return rtp_push_player_op(b, buf)
+        if !rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_PLAYER_OP, 0u16, buf) {
+            return false
+        }
+    } else if live {
+        return false
     }
-    marrow.sim_drop_item_ex_locked(mut b.sim, dim, pos, vel, stack, pickup_delay)
+    if live || b.sim_cmd_mode == SIM_CMD_FORECAST {
+        true
+    } else {
+        marrow.sim_drop_item_ex_locked(mut b.sim, dim, pos, vel, stack, pickup_delay)
+    }
 }
 
 /// Runtime implementation of `WorldWrite.entity_item_take`.
@@ -768,6 +785,7 @@ priv fn svc_ww_entity_inspect(
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_DROP_ITEM_EX {
         if in_bytes.len() != 80u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
         let delay: i32 = wire.get_i32_le(in_bytes, 4u64)
         let pos: marrow.Vec3d = marrow.Vec3d {

@@ -21,6 +21,7 @@ import com.marrow.hostcore.Msh2ShapeReader;
 import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.PackSyncCodec;
 import com.marrow.hostcore.PlayerInvSync;
+import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.PortMirrorContainer;
 import com.marrow.hostcore.PublishedSlotTable;
 import com.marrow.hostcore.RenderFrameSync;
@@ -393,7 +394,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int CMD_BLOCK_BATCH_ENTRY_BYTES = 16;
     private static final int CMD_DROP_ITEMS_HEADER_BYTES = 16;
     private static final int CMD_DROP_ITEMS_ENTRY_BYTES = 16;
-    private static final int MAX_ENTITIES_PER_DROP = 256;
+    private static final int MAX_ENTITIES_PER_DROP = PlayerOpsCodec.DROP_ITEM_EX_MAX_ENTITIES;
     private static final int CMD_PARTICLE_BATCH_HEADER_BYTES = 8;
     private static final int CMD_PARTICLE_BATCH_ENTRY_BYTES = 16;
     private static final int MAX_PARTICLES_PER_BATCH = 4096;
@@ -4074,10 +4075,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     /**
-     * Resolves and splits the {@code count} entries of a validated {@code CMD_DROP_ITEMS} payload,
-     * skipping and logging individual invalid entries instead of aborting the remaining batch.
+     * Resolves a single-count {@link ItemStack} template for {@code SUB_DROP_ITEM_EX} from either
+     * a full 64-bit {@code XXH64} item hash (paired with {@code explicitMetaId}, no {@code id28}
+     * folding) or a legacy folded {@code ResourceKey} (matching {@code Id28Canonicalizer.resolve}).
      */
     ItemStack resolveStackTemplateForDrop(long keyBits, int explicitMetaId, String diagCode) {
+        if (explicitMetaId == ComponentInternBridge.META_ID_INVALID) {
+            runtime.diagnostics().error(diagCode, "Rejected invalid metaId=0xffffffff");
+            return ItemStack.EMPTY;
+        }
         ensureItemIndex();
         Map<Long, Item> byHash = this.itemByHash;
         Map<Integer, Item> byId28 = this.itemById28;
@@ -4092,9 +4098,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             int id28 = (int) ((keyBits >>> 32) & 0x0FFF_FFFFL);
             int foldedMeta = (int) keyBits;
             if (rawKind != RESOURCE_KIND_ITEM || id28 == 0 || foldedMeta == ComponentInternBridge.META_ID_INVALID) {
+                runtime.diagnostics().error(
+                    "DROP_ITEM_EX_UNKNOWN_ITEM",
+                    "DROP_ITEM_EX unresolved key=0x" + Long.toHexString(keyBits)
+                );
                 return ItemStack.EMPTY;
             }
-            metaId = foldedMeta;
+            metaId = foldedMeta != ComponentInternBridge.META_ID_EMPTY ? foldedMeta : explicitMetaId;
             item = byId28.get(id28);
             if (item == null) {
                 item = registeredItemsByDefId.get(id28);
@@ -4103,13 +4113,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 itemHash = itemHash(item);
             }
         }
-        if (item == null || item == Items.AIR || metaId == ComponentInternBridge.META_ID_INVALID) {
+        if (item == null || item == Items.AIR) {
+            runtime.diagnostics().error(
+                "DROP_ITEM_EX_UNKNOWN_ITEM",
+                "DROP_ITEM_EX unknown item for key=0x" + Long.toHexString(keyBits)
+            );
             return ItemStack.EMPTY;
         }
         ItemStack st = buildItemStack(item, itemHash, 1, metaId, diagCode);
         return st != null ? st : ItemStack.EMPTY;
     }
 
+    /**
+     * Resolves and splits the {@code count} entries of a validated {@code CMD_DROP_ITEMS} payload,
+     * skipping and logging individual invalid entries instead of aborting the remaining batch.
+     */
     List<ItemStack> resolveDropItemsBatch(byte[] payload, int offset, int count) {
         ensureItemIndex();
         Map<Long, Item> byHash = this.itemByHash;

@@ -4317,6 +4317,10 @@ pub shareable service WorldWrite {
     /// spawned stack when `stack.amount` exceeds the item's max stack size) once the host drains the
     /// command and mirrors it, so subsequent reads and writes accept it until removal or world reset.
     /// Drops queued during timeline coalesce or forecast mode are aggregated without a per-call alias.
+    /// Because `stack.key` is 64 bits total, it holds either a full 64-bit `XXH64` item hash (when
+    /// `meta_id == 0`) or a folded 28-bit `id28` plus 32-bit `meta_id`. For stateful stacks
+    /// (`meta_id != 0`) that do not need a returned `EntityId`, prefer `WorldWrite.drop_item_ex`
+    /// to preserve both the full 64-bit item hash and `meta_id` without `id28` folding.
     fn drop_item(dim: i32, pos: Vec3d, stack: resource.ResourceStack) -> ai.EntityId
     /// Inserts (`signed_delta > 0`) or extracts (`signed_delta < 0`) `key` through `face` at `(dim, x, y, z)`.
     /// A vanilla container with sided access (a furnace, brewing stand, or shulker box) needs a real
@@ -4613,9 +4617,17 @@ pub shareable service WorldWrite {
     /// `PARTICLE_FLAG_ITEM` is set with `extra = item_hash`). When `count == 0`, vanilla sends
     /// 1 particle with velocity `delta * speed`. Max `PARTICLE_MAX_COUNT` (`1024`).
     fn spawn_particle(dim: i32, particle_hash: u64, pos: Vec3d, delta: Vec3d, speed: f32, count: u32, extra: u64, flags: u32) -> bool
-    /// Spawns one or more `ItemEntity` stacks (split at `maxStackSize`, capped at 64 entities) at
-    /// exact `pos` with exact initial velocity `vel` (no random scatter) and `pickup_delay` ticks
-    /// (`< 0` uses vanilla's default pickup delay).
+    /// Canonical lossless world-position drop for stateful stacks. Spawns one or more `ItemEntity`
+    /// stacks (split at `maxStackSize`, up to 256 entities per call; fails closed without spawning
+    /// when splitting exceeds 256) at exact `pos` with exact initial velocity `vel` (no random
+    /// scatter) and `pickup_delay` ticks (`< 0` uses vanilla's default pickup delay).
+    /// Pass the full 64-bit `XXH64` item hash in `stack.key.bits` and the interned `meta_id` in
+    /// `stack.aux_val` (`0..=0xFFFF_FFFE`; `0` for plain items) to avoid 28-bit `id28` folding.
+    /// Returns `false` for empty stacks, `amount > i32::MAX`, `aux_val == 0xFFFF_FFFF`
+    /// (`META_ID_INVALID`) or `aux_val > 0xFFFF_FFFF`, non-finite `pos`/`vel`, full command rings,
+    /// `SIM_FAULT_DROP_ITEM` / `marrow.ctl.fuzz_fault` `drop_item` faults, or timeline coalesce
+    /// overflow (shares the 256-distinct-stack and 16,384-per-stack caps with `drop_item`, chunked
+    /// to `<= 256` items per record after `CMD_COMPONENT_INTERN`; suppressed in forecast mode).
     fn drop_item_ex(dim: i32, pos: Vec3d, vel: Vec3d, stack: StackHandle, pickup_delay: i32) -> bool
     /// Atomically splits up to `max_count` items from a live `ItemEntity` on the server thread,
     /// discarding the entity when emptied and returning the exact taken `StackHandle` (with interned `meta_id`).
