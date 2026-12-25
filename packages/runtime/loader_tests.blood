@@ -5198,7 +5198,7 @@ test "v38_core_command_cancel_and_damage_out_dispatch" {
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_SET_DAMAGE_OUT, bad_in1, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_CHUNK_FORCE, empty_in, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_COMPONENT_INTERN, empty_in, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
-        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, 0x083Eu32, empty_in, mut empty_out) == abi_vtable.SVC_ERR_UNKNOWN_OP
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, 0x0840u32, empty_in, mut empty_out) == abi_vtable.SVC_ERR_UNKNOWN_OP
         raw_write_u32(frame_addr + wire.HF_STATUS_LEN, live_cmd.len().to_u32())
         sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, live_cmd)
         assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_COMMAND_TEXT, empty_in, mut tiny_out) == abi_vtable.SVC_ERR_TOO_SMALL
