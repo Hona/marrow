@@ -637,6 +637,90 @@ public final class McntDefs {
         }
     }
 
+    private static final Set<String> FACING_4_VALUES = Set.of("north", "south", "west", "east");
+    private static final Set<String> FACING_6_VALUES = Set.of("down", "up", "north", "south", "west", "east");
+    private static final Set<String> AXIS_VALUES = Set.of("x", "y", "z");
+
+    /**
+     * Returns the {@code BlockDef.stateBits} constant name (such as {@code "STATE_FACING"} or
+     * {@code "STATE_ACTIVE"}) that already supplies the Minecraft block-state property
+     * {@code propName} for {@code stateBits}, or {@code null} when {@code stateBits} does not
+     * define {@code propName}. {@link #STATE_FACING_6} takes precedence over {@link #STATE_FACING}.
+     */
+    public static String stateBitNameForProperty(int stateBits, String propName) {
+        if (stateBits == 0 || propName == null) {
+            return null;
+        }
+        return switch (propName) {
+            case "facing" -> {
+                if ((stateBits & STATE_FACING_6) != 0) yield "STATE_FACING_6";
+                if ((stateBits & STATE_FACING) != 0) yield "STATE_FACING";
+                yield null;
+            }
+            case "lit" -> (stateBits & STATE_LIT) != 0 ? "STATE_LIT" : null;
+            case "tier" -> (stateBits & STATE_TIER) != 0 ? "STATE_TIER" : null;
+            case "axis" -> (stateBits & STATE_AXIS) != 0 ? "STATE_AXIS" : null;
+            case "open" -> (stateBits & STATE_OPEN) != 0 ? "STATE_OPEN" : null;
+            case "powered" -> (stateBits & STATE_POWERED) != 0 ? "STATE_POWERED" : null;
+            case "waterlogged" -> (stateBits & STATE_WATERLOGGED) != 0 ? "STATE_WATERLOGGED" : null;
+            case "active" -> (stateBits & STATE_ACTIVE) != 0 ? "STATE_ACTIVE" : null;
+            case "half" -> (stateBits & STATE_DOUBLE_HALF) != 0 ? "STATE_DOUBLE_HALF" : null;
+            default -> null;
+        };
+    }
+
+    /**
+     * Returns {@code true} when {@code sp} redundantly describes the same property already created
+     * by {@code stateBits} (matching kind, value domain, and fixed default where encoded in
+     * {@link StatePropDef}), so the host can skip it without emitting a duplicate warning.
+     *
+     * <p>Returns {@code false} when {@code stateBits} does not own {@code sp.propName()}, or when
+     * {@code sp} conflicts with the built-in property (for example a {@link #PROP_ENUM}
+     * {@code tier} against {@link #STATE_TIER}'s integer {@code 0..3}, a 6-way {@link #PROP_DIR}
+     * against 4-way {@link #STATE_FACING}, a {@link #PROP_BOOL} with non-zero default against a
+     * default-{@code false} flag, or {@code half=bottom|top} against {@link #STATE_DOUBLE_HALF}).
+     */
+    public static boolean matchesStateBitProperty(int stateBits, StatePropDef sp) {
+        if (stateBits == 0 || sp == null) {
+            return false;
+        }
+        return switch (sp.propName()) {
+            case "facing" -> {
+                if ((stateBits & STATE_FACING_6) != 0) {
+                    yield (sp.kind() == PROP_DIR && sp.valueCount() == 6)
+                        || (sp.kind() == PROP_ENUM && hasExactValues(sp.enumValues(), FACING_6_VALUES));
+                }
+                if ((stateBits & STATE_FACING) != 0) {
+                    yield (sp.kind() == PROP_DIR && sp.valueCount() == 4)
+                        || (sp.kind() == PROP_ENUM && hasExactValues(sp.enumValues(), FACING_4_VALUES));
+                }
+                yield false;
+            }
+            case "lit" -> (stateBits & STATE_LIT) != 0 && sp.kind() == PROP_BOOL && sp.defaultVal() == 0;
+            case "open" -> (stateBits & STATE_OPEN) != 0 && sp.kind() == PROP_BOOL && sp.defaultVal() == 0;
+            case "powered" -> (stateBits & STATE_POWERED) != 0 && sp.kind() == PROP_BOOL && sp.defaultVal() == 0;
+            case "waterlogged" -> (stateBits & STATE_WATERLOGGED) != 0 && sp.kind() == PROP_BOOL && sp.defaultVal() == 0;
+            case "active" -> (stateBits & STATE_ACTIVE) != 0 && sp.kind() == PROP_BOOL && sp.defaultVal() == 0;
+            case "tier" -> (stateBits & STATE_TIER) != 0
+                && sp.kind() == PROP_INT && sp.minVal() == 0 && sp.valueCount() == 4 && sp.defaultVal() == 0;
+            case "axis" -> (stateBits & STATE_AXIS) != 0
+                && ((sp.kind() == PROP_AXIS && sp.valueCount() == 3)
+                    || (sp.kind() == PROP_ENUM && hasExactValues(sp.enumValues(), AXIS_VALUES)));
+            case "half" -> {
+                if ((stateBits & STATE_DOUBLE_HALF) == 0 || !sp.isDoubleBlockHalf()) {
+                    yield false;
+                }
+                boolean lowerFirst = "lower".equals(sp.enumValues().getFirst());
+                yield lowerFirst ? sp.defaultVal() == 0 : sp.defaultVal() != 0;
+            }
+            default -> false;
+        };
+    }
+
+    private static boolean hasExactValues(List<String> actual, Set<String> expected) {
+        return actual.size() == expected.size() && actual.containsAll(expected);
+    }
+
     /**
      * Extracts 24-bit {@code 0xRRGGBB} from a {@code BlockDef.mapColor} word, accepting canonical
      * {@code 0xAARRGGBB} (and {@code 0x00RRGGBB}) as well as opaque {@code 0xRRGGBBFF}. Returns

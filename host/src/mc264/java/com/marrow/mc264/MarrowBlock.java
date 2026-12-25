@@ -391,23 +391,29 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         }
         McntDefs.validateDistinctStatePropNames(null, defs);
         Set<String> used = new HashSet<>();
-        if ((stateBits & (McntDefs.STATE_FACING_6 | McntDefs.STATE_FACING)) != 0) used.add("facing");
-        if ((stateBits & McntDefs.STATE_LIT) != 0) used.add("lit");
-        if ((stateBits & McntDefs.STATE_TIER) != 0) used.add("tier");
-        if ((stateBits & McntDefs.STATE_AXIS) != 0) used.add("axis");
-        if ((stateBits & McntDefs.STATE_OPEN) != 0) used.add("open");
-        if ((stateBits & McntDefs.STATE_POWERED) != 0) used.add("powered");
-        if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) used.add("waterlogged");
-        if ((stateBits & McntDefs.STATE_ACTIVE) != 0) used.add("active");
-        if ((stateBits & McntDefs.STATE_DOUBLE_HALF) != 0) used.add("half");
-
         ArrayList<BoundProp> out = new ArrayList<>(defs.size());
         for (McntDefs.StatePropDef sp : defs) {
             if (sp == null) {
                 continue;
             }
             String name = sp.propName();
-            if (!McntDefs.isValidPropertyToken(name) || !used.add(name)) {
+            if (!McntDefs.isValidPropertyToken(name)) {
+                if (runtime != null) {
+                    runtime.diagnostics().warn("MCNT_STATE_PROP_SKIP",
+                        "Skipped invalid or duplicate state property '" + sp.id() + "'");
+                }
+                continue;
+            }
+            String builtIn = McntDefs.stateBitNameForProperty(stateBits, name);
+            if (builtIn != null) {
+                if (!McntDefs.matchesStateBitProperty(stateBits, sp) && runtime != null) {
+                    runtime.diagnostics().warn("MCNT_STATE_PROP_SKIP",
+                        "Skipped state property '" + sp.id()
+                            + "' conflicting with built-in " + builtIn + " ('" + name + "')");
+                }
+                continue;
+            }
+            if (!used.add(name)) {
                 if (runtime != null) {
                     runtime.diagnostics().warn("MCNT_STATE_PROP_SKIP",
                         "Skipped invalid or duplicate state property '" + sp.id() + "'");
