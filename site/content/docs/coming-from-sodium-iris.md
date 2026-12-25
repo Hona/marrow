@@ -12,7 +12,7 @@ A typical Java performance setup chains several separate Mixin mods across misma
 
 ## 1. Performance stack to Vessel {#si-map}
 
-Marrow bundles no performance mods. They live in [MarrowMC/vessel](https://github.com/MarrowMC/vessel), a normal mods folder: build it with `marrow fuse --compile <vessel>/mods --mc 26.4.1 --sdk <marrow> -o perf.clot`.
+Marrow bundles no performance mods. They live in [MarrowMC/vessel](https://github.com/MarrowMC/vessel), an 11-module performance suite for Minecraft `26.4.1` on Vulkan and native Metal 3 (see [Section 6](coming-from-sodium-iris.md#si-vessel-bench) for four-device `26.4.1` results): build it with `marrow fuse --compile <vessel>/mods --mc 26.4.1 --sdk <marrow> -o perf.clot`.
 
 ## 2. Iris shaderpacks to Bloodstream {#si-iris}
 
@@ -74,6 +74,8 @@ layout(location = 0) out vec4 outColor;
 :::
 
 ## 5. Measured 26.4.1 Vulkan results {#si-bench}
+
+For the four-device unshaded Vessel `26.4.1` receipts (`d3f39e78`, Vulkan, native Metal 3, and Linux software rendering), jump to [Section 6](coming-from-sodium-iris.md#si-vessel-bench).
 
 All numbers below come directly from five `marrow.mc264_receipt/1` JSON receipts in `tests/bench/receipts/` (`mc264_adais_*.json`). Hardware: NVIDIA GeForce RTX 5070 Ti (driver `617.42`), AMD Ryzen 9 9950X3D, Windows 11, JDK `25.0.1`, ZGC `4 GiB`. Protocol: Minecraft `26.4.1` Vulkan, world `scenic264` (seed `2641`), strictly interleaved snake order, strict idle gate (any trial with `concurrent_javaw_detected` excluded), VSync off, commit `ef6011b6` (binaries built from `af2c591b`, zero Windows/Vulkan diff). Values are the median of valid trials; VRAM is Windows PDH per-process dedicated GPU memory peak. Live macOS Metal 3 shader benchmarks are pending.
 
@@ -173,3 +175,127 @@ Iris pack defaults come from `feature_parity_iris` inside `mc264_adais_1080p_blo
 | photon `v1.4` (`high`) | `2048` / `128 m` (colored) | Off | Spec / emissive / SSS | On | Emissive | GTAO | On (+ FXAA + CAS) | Volumetric multi-layer |
 
 **`BSZP` v1 `.zip` runner caveats:** The `26.4.1` `.zip` runner does not yet render entity shadows or enqueue behind-camera uncompiled shadow sections (unlike Bloodstream's native HDR engine on `Artery+`). Complementary Reimagined and Unbound skip the 5-MRT `gbuffers_entities_translucent` pass and fall back to `gbuffers_entities` (`28/29` passes at `Renderpearl`'s 4-MRT limit). Mellow `3.5.1`, Bliss `2.1.2`, and photon `v1.4` fail closed to vanilla as noted in Section 2.
+
+## 6. Four-device unshaded 26.4.1 Vessel results {#si-vessel-bench}
+
+All numbers below come directly from five `marrow.mc264_receipt/2` JSON receipts in `tests/bench/receipts/`: four pinned to `MarrowMC/marrow` `d3f39e78` (`marrow 0.3.6` plus `#355`) and `MarrowMC/vessel` `2a18606` (11 modules), plus the complete prior RTX 5070 Ti receipt at `df001cf7`. Commit `d3f39e78` (`#355`, Hi-Z software occlusion, z-buffer reuse, and motion-budget gate) landed on `main` after `v0.3.6` and ships in the next patch release.
+
+### Protocol and fairness
+
+- **Target and world:** Unmodified Minecraft `26.4.1` (`client.jar` SHA-1 `c51ee711a01fe08367403248f57ab6be85b372ac`), world `bench264` (seed `2641`), JDK 25, G1GC (`4 GiB` fixed on RTX 5070 Ti, RTX 3080 Ti Laptop, and Apple M4; `512` to `1,536 MiB` on the 2-vCPU VPS), VSync off, `ALSOFT_DRIVERS=null`.
+- **Sampling and gating:** Unified `bench-probe.jar` (`present_hook_kind=4`), `10 s` sample after `300` warmup frames (`60` on the VPS), `waitChunks=true` and `chunks_settled=true`, interleaved trial order, locked `options.txt` audit, and strict idle/concurrency guards. Every value is the **median of strictly clean trials** (`median_of_n`); zero dirty trials are mixed into any clean aggregate.
+- **Stock settings and black-box comparators:** Zero `-Dmarrow.accel.*` overrides on any timed run. Fabric comparators run unmodified as black boxes on Fabric Loader `0.20.1`: `sodium_vk` / `sodium_gl` = Sodium `0.9.4+mc26.4`; `sodium_stack_vk` adds Lithium `0.27.1+mc26.4`, FerriteCore `9.0.0`, ImmediatelyFast `1.18.0+26.4`, EntityCulling `1.12.3`, and Fabric API `0.170.1+26.4.1`.
+- **Memory units:** `BenchProbeAgent` divides bytes by `1,048,576` (`MiB`). Apple M4 reports peak memory footprint from `/usr/bin/time -l` (`peak_footprint_mib_time_l`).
+
+### RTX 3080 Ti Laptop (`blade`, Vulkan, `1920x1080`, `99/99` timed, complete)
+
+Receipt: `mc264_blade_1080p.json` (`d3f39e78`, `99` timed / `110` kept runs). Razer Blade 15 (2022), i7-12800H (14C/20T), RTX 3080 Ti Laptop (16 GiB, NVIDIA `621.47`, Vulkan `1.4.357`), 31.69 GiB RAM, Windows 11 Pro, OpenJDK `25.0.1`. **11/11 sweep** vs `sodium_vk` on avg FPS, median FPS, P1 low, and peak private memory.
+
+| Suite | n | `vanilla_vk` (avg / P1) | `sodium_vk` (avg / P1) | `marrow_vessel_vk` (avg / P1) | Avg vs Sod | Med vs Sod | P1 vs Sod | P0.1 vs Sod | Priv MiB vs Sod |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| S1 RD 12 default VK | 3x | 644.3 / 371.5 | 637.9 / 360.9 | 807.6 / 460.6 | +26.6% | +23.2% | +27.6% | +54.2% | -548.3 |
+| S2 RD 12 DXGI flip | 3x | 1,597.3 / 539.9 | 1,664.3 / 671.9 | 2,302.3 / 702.0 | +38.3% | +41.0% | +4.5% | -20.0% | -530.5 |
+| S3 RD 12 offscreen (`if=2`) | 3x | 3,095.6 / 1,040.5 | 3,296.1 / 1,272.8 | 5,772.7 / 2,411.4 | +75.1% | +81.0% | +89.5% | +14.1% | -557.3 |
+| S4 flight DXGI (16 b/s) | 3x | 1,429.2 / 464.8 | 1,290.4 / 430.7 | 1,929.3 / 575.9 | +49.5% | +49.1% | +33.7% | +18.9% | -707.5 |
+| S4 360° pan DXGI (36°/s) | 3x | 1,352.0 / 475.4 | 1,371.2 / 565.0 | 1,907.8 / 587.5 | +39.1% | +41.6% | +4.0% | -19.2% | -666.1 |
+| S4 360° pan VK (36°/s) | 2x | 583.7 / 326.2 | 576.3 / 335.0 | 712.1 / 355.8 | +23.6% | +28.9% | +6.2% | +54.4% | -689.6 |
+| S4 HUD + clouds VK | 2x | 582.6 / 338.0 | 577.9 / 337.4 | 766.3 / 454.0 | +32.6% | +29.6% | +34.6% | +41.7% | -664.6 |
+| S4 HUD + clouds DXGI | 2x | 1,431.6 / 521.0 | 1,451.2 / 613.7 | 2,026.8 / 661.6 | +39.7% | +42.1% | +7.8% | -23.6% | -665.9 |
+| S4 RD 24 default VK | 2x | 547.0 / 342.9 | 607.0 / 390.4 | 762.1 / 437.4 | +25.6% | +26.0% | +12.0% | +4.5% | -753.5 |
+| S4 RD 24 DXGI flip | 2x | 1,173.0 / 499.0 | 1,402.0 / 607.2 | 2,061.5 / 801.3 | +47.0% | +39.4% | +32.0% | +27.3% | -734.5 |
+| S4 RD 24 offscreen (`if=2`) | 2x | 1,897.0 / 690.4 | 2,466.0 / 880.6 | 3,990.4 / 1,441.5 | +61.8% | +67.7% | +63.7% | +12.3% | -755.3 |
+
+- **Additional arms:** `S1` `sodium_stack_vk` (3x) `637.4` avg / `370.1` P1 (Vessel `+26.7%` avg, `+24.5%` P1), `marrow_bare_vk` (3x) `642.5` (`-0.3%` vs vanilla), `sodium_gl` (1x) `561.2` avg / `330.9` P1 (Vessel `+43.9%` avg). `S2` `sodium_stack_vk` (3x) `1,690.5` / `710.2` (Vessel `+36.2%` avg, `-1.2%` P1), `marrow_bare_vk` (3x) `1,559.7` (`-2.4%`). `S3` `marrow_bare_vk` (3x) `2,861.6` (`-7.6%`). `S4_hud_dxgi` `sodium_stack_vk` (2x) `1,505.3` / `673.9` (Vessel `+34.6%` avg, `-1.8%` P1).
+- **App VRAM above idle** (separate 12 s `nvidia-smi` runs): `S1` (idle `249 MiB`) Vessel `275 MiB` (`524` total) vs `sodium_vk` `595 MiB` (`844`) and `vanilla_vk` `563 MiB` (`812`); `S2` (idle `249` to `258 MiB`) Vessel `275 MiB` (`533`) vs `sodium_vk` `467 MiB` (`725`) and `vanilla_vk` `572 MiB` (`821`).
+
+### Apple M4 (`air`, native Metal 3 vs MoltenVK, `71/71` timed, complete)
+
+Receipt: `mc264_air_720p.json` (`d3f39e78`, `71` timed / `78` kept runs; replaces the earlier skewed `inFlight=3` file). Fanless MacBook Air, Apple M4 (10-core CPU, 10-core GPU, 24 GiB unified RAM), macOS `27.0.1`, OpenJDK `25.0.5.1`. `vanilla_vk` and `sodium_vk` run on MoltenVK `1.4.2`; `marrow_vessel_metal` runs on Marrow's native Metal 3 backend. **27/27 sweep** across all 9 suites vs `sodium_vk` (8/8 uncapped won on avg, med, and P1; `S4e` tied/edged at the 120 Hz OS cap) and lowest peak memory footprint in 9/9 suites.
+
+| Suite | n | `vanilla_vk` (avg / P1) | `sodium_vk` (avg / P1) | `marrow_vessel_metal` (avg / P1) | Avg vs Sod | Med vs Sod | P1 vs Sod | P0.1 vs Sod | Peak FP MiB vs Sod |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| S1 720p RD 12 (`if=2`) | 3x | 1,207.7 / 660.1 | 1,592.8 / 805.1 | 2,653.5 / 1,138.3 | +66.6% | +55.3% | +41.4% | +30.6% | -620.7 |
+| S2 1080p RD 12 (`if=2`) | 3x | 985.6 / 367.1 | 1,272.0 / 642.3 | 2,138.0 / 871.8 | +68.1% | +44.6% | +35.7% | +16.9% | -584.0 |
+| S3 720p RD 20 (`if=2`) | 3x | 650.6 / 450.1 | 1,110.6 / 654.3 | 1,268.5 / 697.5 | +14.2% | +9.4% | +6.6% | -6.7% | -705.5 |
+| S4a 720p HUD + clouds (`if=2`) | 2x | 1,005.2 / 332.9 | 1,186.6 / 529.4 | 2,006.0 / 850.3 | +69.0% | +57.3% | +60.6% | +22.8% | -612.7 |
+| S4b 720p 360° pan (`if=2`) | 2x | 978.8 / 336.1 | 1,210.0 / 503.1 | 2,126.8 / 859.0 | +75.8% | +79.3% | +70.8% | +13.4% | -693.0 |
+| S4c 720p RD 12 (`if=1`) | 2x | 291.1 / 114.5 | 364.6 / 133.9 | 521.1 / 154.9 | +42.9% | +41.9% | +15.7% | -2.6% | -589.7 |
+| S4d 720p RD 12 (`if=3`) | 1x | not run | 1,584.4 / 808.3 | 2,602.7 / 1,090.3 | +64.3% | +58.8% | +34.9% | +13.4% | -650.4 |
+| S4e 720p `CAMetalLayer` (120 Hz cap) | 1x | 120.0 / 102.8 | 120.1 / 102.9 | 120.1 / 103.7 | +0.0% | +0.5% | +0.8% | +0.7% | -645.0 |
+| S4f 720p flight (`if=2`, 16 b/s) | 2x | 987.2 / 483.2 | 1,282.2 / 551.4 | 1,647.0 / 734.6 | +28.5% | +22.6% | +33.2% | +41.6% | -579.5 |
+
+- **Additional arms:** `S1` `marrow_vessel_vk` (MoltenVK, 2x) `2,505.4` avg / `1,102.7` P1, `sodium_stack_vk` (3x) `1,625.4` / `819.0`, `marrow_bare_metal` (3x) `1,470.7` / `751.0`, `sodium_gl` (1x) `410.2` / `312.9`. `S2` `marrow_bare_metal` (3x) `1,230.0` / `555.6`. `S3` `marrow_vessel_vk` (1x) `1,260.1` / `680.0`. `S4c` `sodium_gl` (2x) `375.9` / `178.8` (P0.1 `128.8`).
+
+### 2-vCPU Linux VPS (`vps`, software rendering only, `52/52` timed, complete)
+
+**Software rendering notice:** `vps` has **no hardware GPU**. Every trial ran under `Xvfb` on Mesa `25.0.7-2+deb13u1` (LLVM `19.1.7`, 256-bit): Lavapipe (Vulkan `1.4.305`) and `llvmpipe` (OpenGL `4.5`). Do not compare these FPS figures directly with hardware-GPU machines.
+
+Receipt: `mc264_vps_360p.json` (`d3f39e78`, `52` timed / `54` kept runs). 2 vCPU (1C/2T) AMD EPYC-Rome (AVX2), 3.82 GiB RAM, Debian 13, Temurin OpenJDK `25.0.5.1`. **5/5 sweep** over both `sodium_vk` and `sodium_gl` on avg FPS, median FPS, P1 low, and `cold_startup_ms`.
+
+| Suite (software rendering) | n (V/SV/SG/M) | `vanilla_vk` (avg / P1) | `sodium_vk` (avg / P1) | `sodium_gl` (avg / P1) | `marrow_vessel_vk` (avg / P1) | Avg vs Sod VK | Avg vs Sod GL | RSS MiB vs VK / GL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| S1 640x360 RD 6 static | 3/3/3/3 | 24.9 / 16.0 | 36.5 / 23.9 | 37.3 / 25.0 | 46.8 / 30.4 | +28.2% | +25.5% | -64.7 / -9.1 |
+| S2 640x360 RD 6 HUD + clouds | 2/3/3/3 | 20.4 / 15.6 | 26.0 / 17.7 | 28.5 / 20.5 | 34.4 / 23.7 | +32.3% | +20.6% | -85.4 / -11.6 |
+| S3 640x360 RD 8 / SD 8 static | 2/3/3/3 | 20.1 / 14.3 | 25.8 / 17.4 | 28.5 / 20.7 | 31.4 / 22.6 | +21.9% | +10.3% | -121.3 / -89.4 |
+| S4 854x480 RD 6 static | 1/2/2/2 | 21.3 / 15.7 | 27.7 / 17.8 | 29.3 / 19.2 | 36.6 / 22.9 | +32.0% | +24.8% | -39.7 / +23.5 |
+| S5 640x360 RD 6 360° pan | 1/2/2/2 | 22.8 / 15.2 | 31.6 / 20.0 | 35.1 / 20.0 | 43.6 / 26.0 | +37.8% | +24.4% | -73.7 / -49.3 |
+
+- **Additional `S1` arms:** `vanilla_gl` (1x) `29.7` avg / `22.5` P1; `marrow_bare_vk` (3x) `24.9` / `15.7`.
+
+### RTX 5070 Ti (`adais`, Vulkan, `d3f39e78` partial `29/94` + `df001cf7` complete `97/97`)
+
+Hardware: AMD Ryzen 9 9950X3D (16C/32T), RTX 5070 Ti (16,303 MiB, NVIDIA `617.42`, Vulkan `1.4.351`), 96 GiB DDR5-5600, Windows 11 Pro, OpenJDK `25.0.1`.
+
+**Current `d3f39e78` receipt (`mc264_adais_1080p.json`, `status: "partial_host_contention"`, `29/94` clean):** `S1` is `13/15`, `S2` is `14/15`, and `S3` offscreen is `2/12` (`vanilla_vk` `1/3` `4,363.7` avg, `marrow_bare_vk` `1/3` `4,585.7` avg; `sodium_vk` and `marrow_vessel_vk` `0/3`). The remaining 11 suites (`0/52`) and ablation (`0/1`) await an idle window. VRAM is per-process WDDM dedicated GPU memory on `S1` `t1`.
+
+| Suite | Arm | Clean n | Avg FPS | Med FPS | P1 low | P0.1 low | RSS pk / Priv (MiB) | WDDM VRAM | MAE /255 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| S1 Default VK (13/15) | `marrow_vessel_vk` | 3/3 | 2,117.8 | 2,339.2 | 787.0 | 571.9 | 4,193.7 / 5,974.8 | 265.2 MiB | 0.1147 |
+| S1 Default VK (13/15) | `sodium_stack_vk` | 3/3 | 1,563.5 | 1,713.2 | 728.9 | 514.6 | 4,056.0 / 6,465.6 | - | 1.8784 |
+| S1 Default VK (13/15) | `sodium_vk` | 3/3 | 1,538.9 | 1,676.2 | 677.7 | 525.8 | 4,040.2 / 6,331.3 | 457.2 MiB | 1.8787 |
+| S1 Default VK (13/15) | `vanilla_vk` | 2/3 | 1,495.0 | 1,613.5 | 613.9 | 468.0 | 3,947.9 / 6,161.6 | 553.2 MiB | 0.1340 (self) |
+| S1 Default VK (13/15) | `marrow_bare_vk` | 2/3 | 1,435.0 | 1,557.0 | 572.5 | 430.3 | 4,104.7 / 6,288.6 | - | 0.1100 |
+| S2 DXGI flip (14/15) | `marrow_vessel_vk` | 2/3 | 3,451.6 | 3,977.2 | 873.2 | 435.3 | 4,132.2 / 6,020.1 | - | 0.4126 |
+| S2 DXGI flip (14/15) | `sodium_stack_vk` | 3/3 | 2,518.0 | 2,842.5 | 902.9 | 398.3 | 4,145.2 / 6,556.3 | - | 1.9890 |
+| S2 DXGI flip (14/15) | `sodium_vk` | 3/3 | 2,418.9 | 2,711.5 | 813.6 | 399.8 | 4,101.0 / 6,521.8 | - | 2.0266 |
+| S2 DXGI flip (14/15) | `vanilla_vk` | 3/3 | 2,367.7 | 2,646.2 | 745.9 | 409.0 | 4,010.3 / 6,234.7 | - | 0.3329 (self) |
+| S2 DXGI flip (14/15) | `marrow_bare_vk` | 3/3 | 2,300.8 | 2,506.9 | 717.5 | 404.8 | 4,214.7 / 6,315.9 | - | 0.2580 |
+
+On `d3f39e78`, `marrow_vessel_vk` leads `sodium_vk` by `+37.6%` avg / `+16.1%` P1 on `S1` (`+35.5%` avg / `+8.0%` P1 vs `sodium_stack_vk`) and by `+42.7%` avg / `+7.3%` P1 on `S2` (`+37.1%` avg / `-3.3%` P1 vs `sodium_stack_vk`, `2/3` clean with `t3` pending).
+
+**Complete prior `df001cf7` receipt (`mc264_adais_1080p_df001cf7.json`, `status: "complete"`, `97/97` clean across 14 suites + `1/1` ablation, pre-`#355`):** Stock `marrow_vessel_vk` won **12/13** Vulkan suites on avg, med, and P1 low (kept separate and never mixed into `d3f39e78`).
+
+| Suite (`df001cf7`) | n | `vanilla_vk` (avg / P1) | `sodium_vk` (avg / P1) | `marrow_vessel_vk` (avg / P1) | Avg vs Sod | Med vs Sod | P1 vs Sod |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| S1 1080p RD 12 VK | 3/3 | 1,477.9 / 598.5 | 1,510.5 / 661.5 | 2,051.1 / 787.0 | +35.8% | +38.2% | +19.0% |
+| S2 1080p RD 12 DXGI | 3/3 | 2,480.3 / 785.2 | 2,536.0 / 932.1 | 3,636.2 / 1,089.7 | +43.4% | +44.8% | +16.9% |
+| S3 1080p RD 12 offscreen (`if=2`) | 3/3 | 4,940.3 / 1,972.8 | 5,121.0 / 1,972.0 | 10,210.9 / 2,867.0 | +99.4% | +96.7% | +45.4% |
+| 3440x1440 RD 12 VK | 2/2 | 960.1 / 461.0 | 998.0 / 511.8 | 1,249.4 / 558.9 | +25.2% | +26.9% | +9.2% |
+| 3440x1440 RD 12 DXGI | 2/2 | 2,272.4 / 756.7 | 2,281.7 / 841.8 | 3,418.3 / 1,055.1 | +49.8% | +56.7% | +25.3% |
+| 1080p RD 24 VK | 2/2 | 1,175.3 / 549.3 | 1,433.9 / 680.2 | 1,916.4 / 733.1 | +33.6% | +35.7% | +7.8% |
+| 1080p RD 24 DXGI | 2/2 | 1,995.2 / 688.1 | 2,389.9 / 877.7 | 3,665.3 / 1,140.8 | +53.4% | +60.4% | +30.0% |
+| 1080p RD 24 offscreen (`if=2`) | 1/1 | 3,434.0 / 1,346.6 | 4,206.0 / 1,748.9 | 9,299.4 / 2,801.1 | +121.1% | +142.5% | +60.2% |
+| 1080p RD 12 HUD + clouds VK | 2/2 | 1,321.4 / 554.1 | 1,394.7 / 669.5 | 1,868.9 / 719.1 | +34.0% | +35.4% | +7.4% |
+| 1080p RD 12 HUD + clouds DXGI | 1/1 | 2,229.7 / 681.8 | 2,204.9 / 809.2 | 3,125.4 / 934.8 | +41.7% | +46.7% | +15.5% |
+| 1080p RD 12 360° pan VK | 2/2 | 1,353.2 / 571.9 | 1,420.1 / 635.9 | 1,762.1 / 661.2 | +24.1% | +34.0% | +4.0% |
+| 1080p RD 12 360° pan DXGI | 2/2 | 2,288.7 / 716.1 | 2,347.3 / 818.1 | 3,027.0 / 867.6 | +29.0% | +43.2% | +6.0% |
+| 1080p RD 12 flight DXGI (pre-#355) | 2/2 | 2,505.4 / 772.9 | 2,593.7 / 852.3 | 1,986.3 / 670.0 | -23.4% | -23.5% | -21.4% |
+
+- **14th suite (`s1_1080p_rd12_gl`, 1/1):** `sodium_gl` scored `1,253.8` avg / `1,360.4` med / `601.3` P1 (stock `S1` `marrow_vessel_vk` is `+63.6%` avg). `sodium_stack_vk` (3/3): `S1` `1,542.9` / `723.1` (Vessel `+32.9%` avg), `S2` `2,614.3` / `977.3` (Vessel `+39.1%` avg). `S1` WDDM dedicated VRAM: `265.2 MiB` (Vessel) vs `585.5 MiB` (`sodium_vk`) and `553.2 MiB` (`vanilla_vk`).
+- **Opt-in ablation (not a default row, 1/1):** `S1` default VK with `-Dmarrow.accel.async_present=true` reached `2,612.8` avg / `3,005.7` med / `1,221.8` P1 / `609.9` P0.1 (`+27.4%` avg vs stock Vessel, `+73.0%` avg vs `sodium_vk`, MAE `0.1221/255`).
+
+### Visual parity vs Vanilla
+
+Marrow + Vessel matches unmodified vanilla pixels within the ambient-entity (rabbit/animation) noise floor on static suites, while Sodium `0.9.4` defaults `pixel_filtering_mode: "NEAREST"` (Marrow preserves vanilla sub-texel anti-aliasing):
+
+- **`blade` `S1` (`1920x1080`):** `marrow_vessel_vk` MAE `0.0209/255` full (`0.0001/255` upper half), below vanilla's own `t2`/`t3` vs `t1` self-diff (`0.0355` to `0.0654/255` full, `0.0321` to `0.0404/255` upper). `sodium_vk` is `1.7661/255` full (`0.7672/255` upper); `sodium_gl` is `2.0552/255`.
+- **`air` (all 9 suites):** `marrow_vessel_metal` full-frame MAE `0.0100` to `0.2191/255` (upper half `0.0004` to `0.0537/255`; vanilla self-diff `0.1418/255` full, `0.0315/255` upper) vs `sodium_vk` `1.6697` to `2.4388/255`.
+- **`vps` (static `S1`-`S4`):** `marrow_vessel_vk` `0.1074` to `0.4973/255` full (`0.0042` to `0.1099/255` upper; `S1` vanilla self-diff `0.3517/255`) vs `sodium_vk` `1.7003` to `1.9077/255` and `sodium_gl` `1.7141` to `2.6658/255`.
+- **`adais` `d3f39e78` `S1` / `S2`:** `marrow_vessel_vk` `0.1147` / `0.4126/255` full (`0.0185` / `0.0146/255` upper; vanilla self-diff `0.1340` / `0.3329/255`) vs `sodium_vk` `1.8787` / `2.0266/255`.
+
+### Honest caveats and trailing metrics
+
+- **`blade` (RTX 3080 Ti Laptop):** `marrow_vessel_vk` trails on P0.1 low in 3 of 11 suites (all RD 12 DXGI): `S2` (`290.7` vs `363.2` `sodium_vk`, `-20.0%`; `-21.9%` vs `sodium_stack_vk` `372.1`), `S4_pan_dxgi` (`326.3` vs `403.6`, `-19.2%`), and `S4_hud_dxgi` (`292.9` vs `383.6`, `-23.6%`; `-27.8%` vs stack `405.6`); it wins P0.1 on the other 8/11 suites. Against `sodium_stack_vk`, P1 is `-1.2%` on `S2` (`702.0` vs `710.2`) and `-1.8%` on `S4_hud_dxgi` (`661.6` vs `673.9`). `cold_startup_ms` is `+4.0%` to `+9.6%` slower than `sodium_vk` (roughly matching `vanilla_vk`), while beating `sodium_stack_vk` by `-6.8%` to `-10.4%`. Peak RSS is lower than `sodium_vk` in 10/11 suites and `+0.1%` (`+3.3 MiB`) on `S3`.
+- **`air` (Apple M4):** On macOS `27.0.1`, `WindowServer` caps `CAMetalLayer.nextDrawable` at `120 Hz` (hidden/unfocused) even with `enableVsync:false` and `displaySyncEnabled=NO`, so `S4e` is capped for all three arms (Vessel still saves `645.0 MiB` peak footprint vs `sodium_vk`). `sodium_vk` edges `marrow_vessel_metal` on P0.1 in `S3` (`608.4` vs `567.5`, `-6.7%`) and `S4c` (`119.8` vs `116.6`, `-2.6%`); Vessel wins P0.1 in the other 7/9 suites. In `S4c` (`inFlight=1`), `sodium_gl` has higher P1 (`178.8` vs `154.9`) at lower avg FPS (`375.9` vs `521.1`). During `S2`, `S4a`, `S4b`, and `S4c`, the display was awake and `WindowServer` sat at `~5-10%` CPU symmetrically across all interleaved arms, lowering P0.1 across every arm. In `S4f`, `sodium_vk` `t1` reported `650` loaded chunks (13 extra in-flight streaming chunks) vs `637` on all other `S4f` runs.
+- **`vps` (2-vCPU Linux VPS):** Software rendering only (Mesa `25.0.7` Lavapipe/llvmpipe, no hardware GPU). On `S4` (`854x480`), `marrow_vessel_vk` peak RSS is `+23.5 MiB` above `sodium_gl` (`1,464.2` vs `1,440.7 MiB`, still `-39.7 MiB` below `sodium_vk`), and P0.1 is `15.6` vs `17.0` (`sodium_vk`) and `15.8` (`sodium_gl`).
+- **`adais` (RTX 5070 Ti):** The `d3f39e78` receipt is partial (`29/94` clean) because sustained unrelated host builds blocked the strict idle gate; remaining suites are pending an idle window. On `S2`, `marrow_vessel_vk` P1 is `-3.3%` vs `sodium_stack_vk` (`873.2` vs `902.9`) with `t3` pending (`2/3` clean). Peak RSS on `S1`/`S2` is slightly above `sodium_vk` (`4,193.7` vs `4,040.2` and `4,132.2` vs `4,101.0 MiB`), while steady private memory is lower (`5,974.8` vs `6,331.3` and `6,020.1` vs `6,521.8 MiB`). On the complete prior `df001cf7` receipt, `fly_dxgi` trailed `sodium_vk` (`1,986.3` vs `2,593.7` avg, `-23.4%`; P1 `-21.4%`) before `#355` addressed synchronous per-frame `TerrainSwOccluder` rebuilds (and `pan_vk` P0.1 was `453.8` vs `456.7`, `-0.6%`); post-`#355` `fly_dxgi` on `adais` is pending the idle re-run, while `blade` (`+49.5%`) and `air` (`+28.5%`) are verified on `d3f39e78`.

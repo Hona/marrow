@@ -183,7 +183,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Under the hood and current numbers</h2>
             <p className="sec-sub">
-              How Marrow packs and isolates mods, plus our latest measurements on Windows x64 and Apple M4.
+              How Marrow packs and isolates mods, plus our latest measurements on Windows x64, Apple M4, and Linux x64.
             </p>
           </div>
 
@@ -225,13 +225,13 @@ export function HomePage() {
               Frame rate on Minecraft 26.4.1
             </h3>
             <p className="sec-sub">
-              Measured on an RTX 5070 Ti over Vulkan with strictly interleaved 3-trial runs across unshaded baselines, identical .zip shaderpacks against Iris 1.12.5, and native Bloodstream v2 HDR. Earlier 1.21.1 OpenGL runs remain under Unshaded for reference.
+              Measured on unmodified Minecraft 26.4.1 across four machines (RTX 5070 Ti and RTX 3080 Ti Laptop on Vulkan, Apple M4 on native Metal 3, and a 2-vCPU Linux VPS on Mesa software rendering), plus RTX 5070 Ti Vulkan shader runs comparing identical .zip packs against Iris 1.12.5 and native Bloodstream v2 HDR.
             </p>
           </div>
           <LiveBenchBeat />
 
           <div className="home-stats-note">
-            <span>Full 26.4.1 Vulkan receipts (including RD 24, multi-scene, and swap times) live in tests/bench/receipts/. macOS Metal 3 shader benchmarks are pending.</span>
+            <span>Full 26.4.1 receipts (Vulkan, native Metal 3, Linux software rendering, RD 24, multi-scene, and swap times) live in tests/bench/receipts/. macOS Metal 3 shader benchmarks are pending.</span>
             <Link href="/docs/coming-from-sodium-iris/#si-bench" className="text-link">
               <span>Full results &amp; parity</span>
               <PxArrowRight size={10} />

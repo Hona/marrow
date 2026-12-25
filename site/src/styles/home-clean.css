@@ -581,6 +581,16 @@
   margin-right: -8px;
 }
 
+.bench-compare-bar + .bench-compare-bar {
+  margin-top: -4px;
+}
+
+@media (min-width: 721px) {
+  .bench-row.is-unshaded {
+    grid-template-columns: minmax(210px, 404px) minmax(0, 1fr) minmax(148px, auto);
+  }
+}
+
 /* Mods gallery single-line caption */
 .home-mod-cap {
   display: flex;
