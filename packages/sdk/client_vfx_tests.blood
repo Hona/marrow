@@ -88,6 +88,11 @@ priv fn cv_check_zero_alloc_codecs() {
     let beb: [u8; 32] = [0u8; 32]
     assert encode_client_block_event(be, mut beb)
     assert decode_client_block_event(beb) == .Some(be)
+    be.kind = CLIENT_BLK_EV_PLACE_LOCAL
+    be.state_id = 0x8000_0123u32
+    assert encode_client_block_event(be, mut beb)
+    assert beb[28u64] == 4u8
+    assert decode_client_block_event(beb) == .Some(be)
 }
 
 test "client_vfx zero-alloc codecs, flags, and SimHost round-trips" {
@@ -120,7 +125,11 @@ test "client_vfx zero-alloc codecs, flags, and SimHost round-trips" {
     let d1: u64 = sim_push_client_damage_event(sim, client_damage_event_empty())
     let d2: u64 = sim_push_client_damage_event(sim, client_damage_event_empty())
     let b1: u64 = sim_push_client_block_event(sim, client_block_event_empty())
-    assert d2 == d1 + 1u64 && b1 == 1u64
+    let placed: ClientBlockEvent = client_block_event_empty()
+    placed.kind = CLIENT_BLK_EV_PLACE_LOCAL
+    placed.state_id = 77u32
+    let b2: u64 = sim_push_client_block_event(sim, placed)
+    assert d2 == d1 + 1u64 && b1 == 1u64 && b2 == 2u64
 
     provide { SimHost(sim) } {
         let p: Vec3d = Vec3d { x: 1.0f64, y: 65.0f64, z: 2.0f64 }
@@ -176,8 +185,10 @@ test "client_vfx zero-alloc codecs, flags, and SimHost round-trips" {
         assert WorldRead.client_damage_events(d1, mut dout) == 1u32
         assert dout[0u64].seq == d2
         let bout: [ClientBlockEvent; 4] = [client_block_event_empty(); 4]
-        assert WorldRead.client_block_events(0u64, mut bout) == 1u32
+        assert WorldRead.client_block_events(0u64, mut bout) == 2u32
         assert bout[0u64].seq == b1
+        assert WorldRead.client_block_events(b1, mut bout) == 1u32
+        assert bout[0u64].kind == CLIENT_BLK_EV_PLACE_LOCAL && bout[0u64].state_id == 77u32
     }
     let parts_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(sim, |mut st: SimState| -> bool {
         st.particle_draws.len() == 6u64

@@ -16199,6 +16199,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      * {@code ItemStack.consume}, keeping {@code defId == 0} in {@link WorldEventGate} while
      * passing the explicit {@code blockHash} and numeric {@code Block.getId(state)}. When a hook
      * sets {@link HostAbi#OUT_CANCEL_EVENT}, restores captured block states and resyncs the client.
+     * On the client, records the predicted placement for {@code WorldRead.client_block_events}.
      */
     public static void onBlockItemSetPlacedBy(
         Block block,
@@ -16209,6 +16210,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ItemStack stack,
         BlockPlaceContext ctx
     ) {
+        if (level != null && level.isClientSide()) {
+            block.setPlacedBy(level, pos, state, placer, stack);
+            Mc264BlockOpsClient.onClientBlockPlaced(level, pos, placer);
+            return;
+        }
         if (block instanceof MarrowBlockBases.MarrowBlockRef) {
             block.setPlacedBy(level, pos, state, placer, stack);
             if (level instanceof ServerLevel sl && pos != null) {

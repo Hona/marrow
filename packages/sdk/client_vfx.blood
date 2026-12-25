@@ -525,6 +525,13 @@ pub const CLIENT_BLK_EV_ATTACK_START: u8 = 1u8
 pub const CLIENT_BLK_EV_LEAF_DECAY: u8 = 2u8
 /// `ClientBlockEvent.kind`: non-deferred `MultiPlayerGameMode.destroyBlock` HEAD.
 pub const CLIENT_BLK_EV_DESTROY_LOCAL: u8 = 3u8
+/// `ClientBlockEvent.kind`: the local player's `BlockItem.place` prediction placed a block in the client's
+/// world, before the server saw it. `state_id` is the state after placing (merged slab, waterlogged).
+///
+/// One event per placed item, at the position the item was placed (`lower` door half, `foot` of a bed).
+/// The server can still refuse or change the block: read `sent` from `WorldRead.block_acks` on the next
+/// client tick, and once `confirmed` reaches it, compare `WorldRead.get_block` with `state_id`.
+pub const CLIENT_BLK_EV_PLACE_LOCAL: u8 = 4u8
 
 /// `ClientBlockEvent.flags` bit 0: acting local player has `instabuild` (Creative).
 pub const CLIENT_BLK_FLAG_CREATIVE: u16 = 1u16 << 0u16
@@ -538,7 +545,8 @@ pub const CLIENT_BLK_POLL_MAX: u64 = 128u64
 /// Fixed little-endian wire size of one `ClientBlockEvent` (`32` bytes).
 pub const CLIENT_BLK_EVENT_WIRE_BYTES: u64 = 32u64
 
-/// Client-side block attack, local destroy, or leaf-decay event carrying the pre-removal `state_id`.
+/// Client-side block attack, local destroy, leaf-decay, or local place event.
+/// Skip unknown `kind` values: later versions can add more.
 @derive(Copy, Eq)
 pub struct ClientBlockEvent {
     /// Strictly monotonic sequence number (pass the last seen `seq` as `after_seq`).
@@ -551,7 +559,8 @@ pub struct ClientBlockEvent {
     pub y: i32
     /// Block Z coordinate.
     pub z: i32
-    /// Numeric `BlockState` ID immediately before break or removal.
+    /// Numeric `BlockState` ID immediately before break or removal, or after placing for
+    /// `CLIENT_BLK_EV_PLACE_LOCAL`.
     pub state_id: u32
     /// `CLIENT_BLK_EV_*` discriminant.
     pub kind: u8

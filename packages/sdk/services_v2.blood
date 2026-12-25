@@ -3549,8 +3549,8 @@ pub shareable service WorldRead {
     /// Copies up to `min(out.len(), CLIENT_DMG_POLL_MAX)` client-side entity hurt/damage events with
     /// `seq > after_seq` from the bounded 128-entry ring (cleared on world swap/disconnect). Client-only.
     fn client_damage_events(after_seq: u64, mut out: [ClientDamageEvent]) -> u32
-    /// Copies up to `min(out.len(), CLIENT_BLK_POLL_MAX)` client-side block attack, local destroy, and
-    /// integrated-server leaf-decay events with `seq > after_seq` from the bounded 256-entry ring. Client-only.
+    /// Copies up to `min(out.len(), CLIENT_BLK_POLL_MAX)` client-side block attack, local destroy, local
+    /// place, and integrated-server leaf-decay events with `seq > after_seq` from the bounded 256-entry ring. Client-only.
     fn client_block_events(after_seq: u64, mut out: [ClientBlockEvent]) -> u32
     /// Queries the vanilla scoreboard `PlayerTeam` for an online player UUID on either `.Server` or
     /// `.Client` (including remote online players outside entity-tracking range). Writes the

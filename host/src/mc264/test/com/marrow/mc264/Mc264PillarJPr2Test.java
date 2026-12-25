@@ -217,6 +217,13 @@ public final class Mc264PillarJPr2Test {
         checkEq(0, PlayerOpsCodec.le32(blkOut, 0), "blk cleared");
         long b3 = Mc264BiomeClimate.pushBlockEvent(0, 0, 0, 0, 1, ClientVfxCodec.CLIENT_BLK_EV_DESTROY_LOCAL, 255, 0);
         check(b3 > b2, "blk seq stays monotonic across clearRings");
+        long b4 = Mc264BiomeClimate.pushBlockEvent(0, 5, 64, 6, 99, ClientVfxCodec.CLIENT_BLK_EV_PLACE_LOCAL, 255, ClientVfxCodec.CLIENT_BLK_FLAG_SNEAKING);
+        Mc264BiomeClimate.readBlockEvents(b3, 4, blkOut, blkOut.length);
+        checkEq(1, PlayerOpsCodec.le32(blkOut, 0), "blk cursor after b3 returns the placement");
+        checkEq(b4, PlayerOpsCodec.le64(blkOut, 4), "blk seq == b4");
+        checkEq(99, PlayerOpsCodec.le32(blkOut, 4 + 24), "blk placed state_id == 99");
+        checkEq(4, blkOut[4 + 28] & 0xFF, "blk kind place local");
+        checkClientPlaceBytecodeContract();
         Mc264BiomeClimate.clearRings();
 
         // 6. Issue #923: compile-only contract & invalid-input checks for heightmap_y / biome_climate_at.
@@ -291,6 +298,42 @@ public final class Mc264PillarJPr2Test {
             }
         }
         check(streamJoinedSkipsSynth, "Mc264Adapter.streamJoinedPlayer skips synthetic players");
+    }
+
+    /** {@code BlockItem.place} on the client records the placement after {@code Block.setPlacedBy}. */
+    private static void checkClientPlaceBytecodeContract() {
+        boolean checksSide = false;
+        boolean placedBy = false;
+        boolean records = false;
+        for (MethodModel mm : readClassModel("com/marrow/mc264/Mc264Adapter.class").methods()) {
+            if (!"onBlockItemSetPlacedBy".equals(mm.methodName().stringValue()) || mm.code().isEmpty()) {
+                continue;
+            }
+            for (CodeElement ce : mm.code().get()) {
+                if (!(ce instanceof InvokeInstruction inv)) {
+                    continue;
+                }
+                String name = inv.name().stringValue();
+                if ("isClientSide".equals(name)) {
+                    checksSide = true;
+                } else if ("setPlacedBy".equals(name) && checksSide) {
+                    placedBy = true;
+                } else if ("onClientBlockPlaced".equals(name)) {
+                    records = placedBy;
+                    break;
+                }
+            }
+        }
+        check(records, "onBlockItemSetPlacedBy records client placements after setPlacedBy");
+        boolean readsLevel = false;
+        for (MethodModel mm : readClassModel("com/marrow/mc264/Mc264BlockOpsClient.class").methods()) {
+            if ("onClientBlockPlaced".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    readsLevel |= ce instanceof InvokeInstruction inv && "getBlockState".equals(inv.name().stringValue());
+                }
+            }
+        }
+        check(readsLevel, "onClientBlockPlaced reads the placed state back from the level");
     }
 
     private static byte[] heightmapReq(int dim, int x, int z, int kind) {
