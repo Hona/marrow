@@ -2773,7 +2773,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
 
     // --- 3: Net ---
     fn send_server(channel: u64, payload: [u8]) -> bool {
-        if is_reserved_bulk_channel_hash(channel) {
+        if is_reserved_bulk_channel_hash(channel) || payload.len() > wire.NET_C2S_MAX_PAYLOAD_BYTES {
             return false
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
