@@ -1635,6 +1635,11 @@ pub shareable service Ui {
     /// mod slot and auto-cleared on disable, quarantine, unload, world swap, disconnect, and shutdown.
     /// Client-only; denied on `.Server` hooks.
     fn set_potion_color_override(potion_id_hash: u64, argb: u32) -> bool
+    /// Speaks a short plain-text string (`1..=NARRATE_MAX_BYTES` UTF-8 bytes, no control characters)
+    /// through vanilla `GameNarrator` (`saySystemNow` when `interrupt` is `true`, else `saySystemQueued`).
+    /// Client-only; host-enforced rate limit of 1 call/sec. Strictly returns `false` (no-op) in headless
+    /// mode, when the user's narrator setting disables system narration, or when `GameNarrator.isActive()` is `false`.
+    fn narrate(text: str, interrupt: bool) -> bool
     /// Reads an ordered snapshot of a client `CreativeModeTab`'s display stacks (`tab_hash == 0`
     /// selects `CreativeModeTabs.searchTab()`, including modded `Ui.creative_tab_set_stacks`
     /// variants). Writes up to `min(out.len() / 20, CREATIVE_TAB_STACKS_MAX_PAGE)` packed 20-byte
@@ -3549,6 +3554,34 @@ pub shareable service WorldRead {
     /// Returns the 8-bit `LivingEntity.canUseSlot` mask for `entity` (bit `i` corresponds to
     /// `ENTITY_HAND_MAIN..=ENTITY_SADDLE`, `0..=7`), or `.None` if not a live `LivingEntity`.
     fn entity_equip_mask(entity: ai.EntityId) -> Option<u8>
+    /// Returns `(hurt_sound_hash, death_sound_hash)` (`xxh64("ns:path", 0)`, `0` when a sound is null)
+    /// for a live `LivingEntity` using `damageSources().generic()`. Server-only; returns `.None` if missing or non-living.
+    fn entity_sounds(entity: ai.EntityId) -> Option<(u64, u64)>
+    /// Reads up to `min(out.len(), ENTITY_CONTAINER_MAX_PAGE)` slots starting at `start` from a non-player
+    /// container entity (`Container` / `ContainerEntity`, `InventoryCarrier`, or `AbstractHorse`) without
+    /// unpacking unopened loot tables. Returns total slot count (`0` for non-container entities), or `-1` if missing/off-server.
+    fn entity_container_slots(entity: ai.EntityId, start: u32, mut out: [StackHandle]) -> i32
+    /// Reads weather countdowns, rolling average server tick duration (ns), and the UTF-8 level name
+    /// (capped at `WORLD_TELEMETRY_NAME_MAX_BYTES`, copied into `name_out`) for `dim`. Server-only.
+    fn world_telemetry(dim: i32, mut name_out: [u8]) -> Option<WorldTelemetry>
+    /// Returns `Rarity`, `isEnchantable()`, and `DataComponents.REPAIR_COST` for `(item_hash, meta_id)`. Common.
+    fn item_meta_ex(item_hash: u64, meta_id: u32) -> Option<ItemMetaEx>
+    /// Returns `ItemStack.getDestroySpeed(BlockState)` for `(item_hash, meta_id)` against `state_id`
+    /// (`item_hash == 0` checks an empty hand; returns `0.0` on invalid inputs). Common.
+    fn item_destroy_speed(item_hash: u64, meta_id: u32, state_id: u32) -> f32
+    /// Encodes `(item_hash, meta_id)`'s `DataComponentPatch` (`include_defaults == false`) or full
+    /// non-transient `DataComponentMap` (`include_defaults == true`) as SNBT (redacting `container_loot.seed`),
+    /// capped at `ITEM_COMPONENTS_SNBT_MAX_BYTES` (`64 KiB`). Returns total UTF-8 length (empty `out` probes),
+    /// `-1` if unavailable, or `-2` if oversized. Server-only.
+    fn item_components_snbt(item_hash: u64, meta_id: u32, include_defaults: bool, mut out: [u8]) -> i64
+    /// Returns newline-separated plain-text `ItemStack.getTooltipLines` for `(item_hash, meta_id)` on the server
+    /// (optional `player_id`, `0` for null player), capped at `ITEM_TOOLTIP_SERVER_MAX_BYTES` (`4 KiB`).
+    /// Returns total UTF-8 length (empty `out` probes), or `-1` if unavailable. Server-only.
+    fn item_tooltip_lines_server(item_hash: u64, meta_id: u32, player_id: u32, advanced: bool, mut out: [u8]) -> i64
+    /// Writes `"name=v1,v2,...\n"` lines for every `Property<?>` in `state_id`'s `Block.getStateDefinition()`,
+    /// capped at `BLOCK_POSSIBLE_PROPS_MAX_BYTES` (`8 KiB`). Returns total UTF-8 length (`0` for stateless blocks),
+    /// `-1` if `state_id` is unknown, or `-2` if oversized. Common.
+    fn block_possible_props(state_id: u32, mut out: [u8]) -> i64
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -5448,6 +5481,9 @@ pub shareable service Data {
     fn entity_type_categories(mut out: [u8]) -> i64
     /// Returns the 24-bit `0x00RRGGBB` tint color for `fluid_hash` from mounted `MCNT` `TBL_FLUID` or vanilla water (`0x3F76E4`) / lava (`0xFFFFFF`).
     fn fluid_tint(fluid_hash: u64) -> Option<u32>
+    /// Returns `FluidInfo` (source block state, bucket, fill/empty/vaporize sounds, density, viscosity,
+    /// temperature in mK, luminosity, `is_gas`, and rarity) for any registered vanilla or `TBL_FLUID` modded fluid. Common.
+    fn fluid_info(fluid_hash: u64) -> Option<FluidInfo>
     /// Returns the monotonic server datapack revision counter (`0` before first load, incremented
     /// on initial server load and on every `/reload`).
     fn data_revision() -> u64

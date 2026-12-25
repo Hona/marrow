@@ -9132,6 +9132,8 @@ priv fn svc_dispatch_data(
         svc_data_tag_entries(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_DATA_ENTITY_TYPE_CATEGORIES || op == marrow.OP_DATA_FLUID_TINT {
         svc_data_entity_spawn(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_DATA_FLUID_INFO {
+        svc_data_fluid_info(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_DATA_REVISION {
         if in_bytes.len() != 0u64 {
             return abi_vtable.SVC_ERR_BAD_ARG
@@ -11734,6 +11736,9 @@ priv fn svc_dispatch_with_handles_aux_raw(
     }
     if svc_id == abi_vtable.SVC_WORLD_READ && rt_is_wr_automation_op(op) {
         return rt_dispatch_wr_automation_raw(bh, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_WORLD_READ && rt_is_wr_telemetry_op(op) {
+        return rt_dispatch_wr_telemetry_raw(bh, op, in_ptr, in_len, out_ptr, out_cap)
     }
     if svc_id == abi_vtable.SVC_WORLD_WRITE && rt_is_ww_automation_op(op) {
         return rt_dispatch_ww_automation_raw(bh, op, in_ptr, in_len, out_ptr, out_cap)

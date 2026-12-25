@@ -126,8 +126,8 @@ public final class Mc264PillarOPr3Test {
             "bonemeal_ex null adapter");
         checkEq(0, out[0], "bonemeal_ex null false");
         checkEq(HostCallCodec.HC_ERR_UNKNOWN_OP,
-            Mc264CropQueryOps.handleHostCall(null, 151, new byte[0], 0, out, 64),
-            "unknown op 151");
+            Mc264CropQueryOps.handleHostCall(null, 199, new byte[0], 0, out, 64),
+            "unknown op 199");
 
         // 4. Null-safe hook fast paths.
         check(Mc264ItemProps.filterCraftingRemainder(null, null) == null, "filterCraftingRemainder null");

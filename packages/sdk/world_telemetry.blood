@@ -1,0 +1,627 @@
+namespace marrow
+
+// Types, wire codecs, and deterministic `SimHost` state for:
+//   - `WorldRead.entity_sounds` (`OP_WR_ENTITY_SOUNDS`)
+//   - `WorldRead.entity_container_slots` (`OP_WR_ENTITY_CONTAINER_SLOTS`)
+//   - `WorldRead.world_telemetry` (`OP_WR_WORLD_TELEMETRY`)
+//   - `WorldRead.item_meta_ex` (`OP_WR_ITEM_META_EX`)
+//   - `WorldRead.item_destroy_speed` (`OP_WR_ITEM_DESTROY_SPEED`)
+//   - `WorldRead.item_components_snbt` (`OP_WR_ITEM_COMPONENTS_SNBT`)
+//   - `WorldRead.item_tooltip_lines_server` (`OP_WR_ITEM_TOOLTIP_LINES_SERVER`)
+//   - `WorldRead.block_possible_props` (`OP_WR_BLOCK_POSSIBLE_PROPS`)
+//   - `Ui.narrate` (`OP_UI_NARRATE`)
+//   - `Data.fluid_info` (`OP_DATA_FLUID_INFO`)
+
+/// Maximum slots returned per `WorldRead.entity_container_slots` call (`64`).
+pub const ENTITY_CONTAINER_MAX_PAGE: u64 = 64u64
+/// Maximum UTF-8 bytes copied for `WorldTelemetry` level name (`256`).
+pub const WORLD_TELEMETRY_NAME_MAX_BYTES: u64 = 256u64
+/// Fixed wire header size of a `WorldRead.world_telemetry` reply (`28` bytes, followed by UTF-8 name bytes).
+pub const WORLD_TELEMETRY_HDR_BYTES: u64 = 28u64
+/// Maximum UTF-8 bytes returned by `WorldRead.item_components_snbt` (`64 KiB`).
+pub const ITEM_COMPONENTS_SNBT_MAX_BYTES: u64 = 65_536u64
+/// Maximum UTF-8 bytes returned by `WorldRead.item_tooltip_lines_server` (`4 KiB`).
+pub const ITEM_TOOLTIP_SERVER_MAX_BYTES: u64 = 4_096u64
+/// Maximum UTF-8 bytes returned by `WorldRead.block_possible_props` (`8 KiB`).
+pub const BLOCK_POSSIBLE_PROPS_MAX_BYTES: u64 = 8_192u64
+/// Maximum UTF-8 bytes accepted by `Ui.narrate` (`256`).
+pub const NARRATE_MAX_BYTES: u64 = 256u64
+/// Fixed wire size of an encoded `FluidInfo` payload (`56` bytes, excluding 1-byte presence tag).
+pub const FLUID_INFO_WIRE_BYTES: u64 = 56u64
+/// Fixed wire size of an encoded `ItemMetaEx` reply (`8` bytes, including 1-byte presence tag).
+pub const ITEM_META_EX_RESP_BYTES: u64 = 8u64
+
+/// Error return from bounded text queries (`item_components_snbt`, `item_tooltip_lines_server`, `block_possible_props`): missing, invalid, or unavailable.
+pub const TELEMETRY_ERR_UNAVAILABLE: i64 = -1i64
+/// Error return from bounded text queries: serialized UTF-8 output exceeded the fixed byte cap.
+pub const TELEMETRY_ERR_TOO_LARGE: i64 = -2i64
+
+/// `ItemMetaEx.rarity` / `FluidInfo.rarity`: vanilla `Rarity.COMMON` (`0`).
+pub const ITEM_RARITY_COMMON: u8 = 0u8
+/// `ItemMetaEx.rarity` / `FluidInfo.rarity`: vanilla `Rarity.UNCOMMON` (`1`).
+pub const ITEM_RARITY_UNCOMMON: u8 = 1u8
+/// `ItemMetaEx.rarity` / `FluidInfo.rarity`: vanilla `Rarity.RARE` (`2`).
+pub const ITEM_RARITY_RARE: u8 = 2u8
+/// `ItemMetaEx.rarity` / `FluidInfo.rarity`: vanilla `Rarity.EPIC` (`3`).
+pub const ITEM_RARITY_EPIC: u8 = 3u8
+
+/// Server-side weather countdowns, average tick duration, and level-name length returned by `WorldRead.world_telemetry`.
+@derive(Copy, Eq)
+pub struct WorldTelemetry {
+    /// Remaining ticks until rain toggles (`WeatherData.getRainTime()`).
+    pub rain_time: i32
+    /// Remaining ticks until thunder toggles (`WeatherData.getThunderTime()`).
+    pub thunder_time: i32
+    /// Remaining forced clear-weather ticks (`WeatherData.getClearWeatherTime()`).
+    pub clear_weather_time: i32
+    /// Rolling average server tick duration in nanoseconds (`MinecraftServer.getAverageTickTimeNanos()`).
+    pub avg_tick_time_ns: i64
+    /// Full UTF-8 byte length of the world's level name (capped at `WORLD_TELEMETRY_NAME_MAX_BYTES`).
+    pub name_len: u32
+}
+
+/// Extended `ItemStack` metadata returned by `WorldRead.item_meta_ex`.
+@derive(Copy, Eq)
+pub struct ItemMetaEx {
+    /// Vanilla `Rarity` ordinal (`ITEM_RARITY_COMMON..=ITEM_RARITY_EPIC`).
+    pub rarity: u8
+    /// `true` when `ItemStack.isEnchantable()` returns `true`.
+    pub enchantable: bool
+    /// `DataComponents.REPAIR_COST` value (`0` when absent).
+    pub repair_cost: i32
+}
+
+/// Metadata for a vanilla or `TBL_FLUID` modded fluid returned by `Data.fluid_info`.
+@derive(Copy, Eq)
+pub struct FluidInfo {
+    /// Source `Block.getId(createLegacyBlock())`, or `0` when the fluid has no block (`MFLX_NO_BLOCK` / air).
+    pub block_state_id: u32
+    /// Fluid density in kg/m^3 (water `1000`, lava `3000`, modded `TBL_FLUID.density`).
+    pub density: i32
+    /// Fluid viscosity (water `1000`, lava `6000`, modded `TBL_FLUID.viscosity`).
+    pub viscosity: u32
+    /// Fluid temperature in millikelvin (water `300_000`, lava `1_300_000`, modded `TBL_FLUID.temp_mk`).
+    pub temp_mk: u32
+    /// Bucket item `xxh64("ns:path", 0)`, or `0` when none.
+    pub bucket_item_hash: u64
+    /// Bucket-fill / pickup `SoundEvent` `xxh64("ns:path", 0)`, or `0` when none.
+    pub pickup_sound_hash: u64
+    /// Bucket-empty `SoundEvent` `xxh64("ns:path", 0)`, or `0` when none.
+    pub empty_sound_hash: u64
+    /// Vaporize `SoundEvent` `xxh64("ns:path", 0)` (`minecraft:block.fire.extinguish` for non-lava, `0` for lava).
+    pub vaporize_sound_hash: u64
+    /// Block light emission (`0..=15`).
+    pub luminosity: u8
+    /// `true` when the fluid is gaseous / lighter than air (`TBL_FLUID.is_gas`).
+    pub is_gas: bool
+    /// Vanilla `Rarity` ordinal (`ITEM_RARITY_*`, derived from the bucket item when present, else `0`).
+    pub rarity: u8
+}
+
+/// Encodes a `FluidInfo` into `56` little-endian bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_fluid_info(mut out: [u8], info: FluidInfo) -> bool {
+    if out.len() < FLUID_INFO_WIRE_BYTES { return false }
+    wire.put_u32_le(mut out, 0u64, info.block_state_id)
+    wire.put_i32_le(mut out, 4u64, info.density)
+    wire.put_u32_le(mut out, 8u64, info.viscosity)
+    wire.put_u32_le(mut out, 12u64, info.temp_mk)
+    wire.put_u64_le(mut out, 16u64, info.bucket_item_hash)
+    wire.put_u64_le(mut out, 24u64, info.pickup_sound_hash)
+    wire.put_u64_le(mut out, 32u64, info.empty_sound_hash)
+    wire.put_u64_le(mut out, 40u64, info.vaporize_sound_hash)
+    out[48u64] = if info.luminosity > 15u8 { 15u8 } else { info.luminosity }
+    out[49u64] = if info.is_gas { 1u8 } else { 0u8 }
+    out[50u64] = if info.rarity > ITEM_RARITY_EPIC { ITEM_RARITY_COMMON } else { info.rarity }
+    out[51u64] = 0u8
+    wire.put_u32_le(mut out, 52u64, 0u32)
+    true
+}
+
+/// Decodes a `56`-byte little-endian `FluidInfo` payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_fluid_info(src: [u8]) -> Option<FluidInfo> {
+    if src.len() < FLUID_INFO_WIRE_BYTES { return .None }
+    let lum: u8 = src[48u64]
+    let gas_b: u8 = src[49u64]
+    let rar: u8 = src[50u64]
+    if lum > 15u8 || gas_b > 1u8 || rar > ITEM_RARITY_EPIC { return .None }
+    .Some(FluidInfo {
+        block_state_id: wire.get_u32_le(src, 0u64),
+        density: wire.get_i32_le(src, 4u64),
+        viscosity: wire.get_u32_le(src, 8u64),
+        temp_mk: wire.get_u32_le(src, 12u64),
+        bucket_item_hash: wire.get_u64_le(src, 16u64),
+        pickup_sound_hash: wire.get_u64_le(src, 24u64),
+        empty_sound_hash: wire.get_u64_le(src, 32u64),
+        vaporize_sound_hash: wire.get_u64_le(src, 40u64),
+        luminosity: lum,
+        is_gas: gas_b == 1u8,
+        rarity: rar,
+    })
+}
+
+/// Encodes a `WorldTelemetry` 28-byte reply header (`ok=1, pad=0, copy_len:u16, rain:i32, thunder:i32, clear:i32, avg_ns:i64, name_len:u32`).
+@budget(max_heap_allocs: 0)
+pub fn encode_world_telemetry_hdr(mut out: [u8], t: WorldTelemetry, copy_len: u16) -> bool {
+    if out.len() < WORLD_TELEMETRY_HDR_BYTES { return false }
+    out[0u64] = 1u8
+    out[1u64] = 0u8
+    wire.put_u16_le(mut out, 2u64, copy_len)
+    wire.put_i32_le(mut out, 4u64, t.rain_time)
+    wire.put_i32_le(mut out, 8u64, t.thunder_time)
+    wire.put_i32_le(mut out, 12u64, t.clear_weather_time)
+    wire.put_i64_le(mut out, 16u64, t.avg_tick_time_ns)
+    wire.put_u32_le(mut out, 24u64, t.name_len)
+    true
+}
+
+/// Decodes a `WorldTelemetry` 28-byte reply header, returning `(telemetry, copy_len)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_world_telemetry_hdr(src: [u8]) -> Option<(WorldTelemetry, u16)> {
+    if src.len() < WORLD_TELEMETRY_HDR_BYTES || src[0u64] != 1u8 { return .None }
+    let copy_len: u16 = wire.get_u16_le(src, 2u64)
+    let name_len: u32 = wire.get_u32_le(src, 24u64)
+    if copy_len.to_u64() > WORLD_TELEMETRY_NAME_MAX_BYTES || name_len.to_u64() > WORLD_TELEMETRY_NAME_MAX_BYTES {
+        return .None
+    }
+    if WORLD_TELEMETRY_HDR_BYTES + copy_len.to_u64() > src.len() { return .None }
+    .Some((WorldTelemetry {
+        rain_time: wire.get_i32_le(src, 4u64),
+        thunder_time: wire.get_i32_le(src, 8u64),
+        clear_weather_time: wire.get_i32_le(src, 12u64),
+        avg_tick_time_ns: wire.get_i64_le(src, 16u64),
+        name_len: name_len,
+    }, copy_len))
+}
+
+/// Decodes an 8-byte `ItemMetaEx` reply (`ok:u8, rarity:u8, enchantable:u8, pad:u8, repair_cost:i32`).
+@budget(max_heap_allocs: 0)
+pub fn decode_item_meta_ex(src: [u8]) -> Option<ItemMetaEx> {
+    if src.len() < ITEM_META_EX_RESP_BYTES || src[0u64] != 1u8 { return .None }
+    let rar: u8 = src[1u64]
+    let ench: u8 = src[2u64]
+    if rar > ITEM_RARITY_EPIC || ench > 1u8 { return .None }
+    .Some(ItemMetaEx {
+        rarity: rar,
+        enchantable: ench == 1u8,
+        repair_cost: wire.get_i32_le(src, 4u64),
+    })
+}
+
+/// Returns `true` when `raw` is a non-empty, `<= NARRATE_MAX_BYTES`, control-character-free UTF-8 string.
+@budget(max_heap_allocs: 0)
+pub fn narrate_text_bytes_valid(raw: [u8]) -> bool {
+    if raw.len() == 0u64 || raw.len() > NARRATE_MAX_BYTES { return false }
+    let utf8_ok: bool = try { std.bytes.validate_utf8(raw)?; true } catch { std.Malformed { .. } => false }
+    if !utf8_ok { return false }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Default `FluidInfo` for vanilla `minecraft:water` and `minecraft:lava` (used by `SimHost`).
+pub fn vanilla_fluid_info(fluid_hash: u64) -> Option<FluidInfo> {
+    if fluid_hash == channel_hash("minecraft:water") || fluid_hash == channel_hash("minecraft:flowing_water") {
+        .Some(FluidInfo {
+            block_state_id: 0u32,
+            density: 1000i32,
+            viscosity: 1000u32,
+            temp_mk: 300_000u32,
+            bucket_item_hash: channel_hash("minecraft:water_bucket"),
+            pickup_sound_hash: channel_hash("minecraft:item.bucket.fill"),
+            empty_sound_hash: channel_hash("minecraft:item.bucket.empty"),
+            vaporize_sound_hash: channel_hash("minecraft:block.fire.extinguish"),
+            luminosity: 0u8,
+            is_gas: false,
+            rarity: ITEM_RARITY_COMMON,
+        })
+    } else if fluid_hash == channel_hash("minecraft:lava") || fluid_hash == channel_hash("minecraft:flowing_lava") {
+        .Some(FluidInfo {
+            block_state_id: 0u32,
+            density: 3000i32,
+            viscosity: 6000u32,
+            temp_mk: 1_300_000u32,
+            bucket_item_hash: channel_hash("minecraft:lava_bucket"),
+            pickup_sound_hash: channel_hash("minecraft:item.bucket.fill_lava"),
+            empty_sound_hash: channel_hash("minecraft:item.bucket.empty_lava"),
+            vaporize_sound_hash: 0u64,
+            luminosity: 15u8,
+            is_gas: false,
+            rarity: ITEM_RARITY_COMMON,
+        })
+    } else {
+        .None
+    }
+}
+
+/// Simulated `Ui.narrate` call recorded by `SimHost`.
+pub struct SimNarration {
+    /// Spoken text.
+    pub text: str
+    /// Whether `interrupt` was requested.
+    pub interrupt: bool
+}
+
+/// Simulated per-entity container slot list in `SimHost`.
+pub struct SimEntityContainer {
+    /// Entity ID bits.
+    pub entity_bits: u64
+    /// Ordered container slots.
+    pub slots: Vec<StackHandle>
+}
+
+/// Simulated `WorldTelemetry` entry in `SimHost`.
+pub struct SimWorldTelemetryEntry {
+    /// Dimension ID.
+    pub dim: i32
+    /// Telemetry values (with `name_len` derived from `name`).
+    pub info: WorldTelemetry
+    /// UTF-8 level name.
+    pub name: str
+}
+
+/// Simulated `ItemMetaEx` entry in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimItemMetaEntry {
+    /// Item ID hash.
+    pub item_hash: u64
+    /// Interned component `meta_id`.
+    pub meta_id: u32
+    /// Metadata.
+    pub meta: ItemMetaEx
+}
+
+/// Simulated `item_destroy_speed` entry in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimItemDestroySpeedEntry {
+    /// Item ID hash.
+    pub item_hash: u64
+    /// Interned component `meta_id`.
+    pub meta_id: u32
+    /// Block state ID.
+    pub state_id: u32
+    /// Destroy speed multiplier.
+    pub speed: f32
+}
+
+/// Simulated `item_components_snbt` entry in `SimHost`.
+pub struct SimItemCompSnbtEntry {
+    /// Item ID hash.
+    pub item_hash: u64
+    /// Interned component `meta_id`.
+    pub meta_id: u32
+    /// `true` for full map, `false` for patch only.
+    pub include_defaults: bool
+    /// SNBT string.
+    pub snbt: str
+}
+
+/// Simulated `item_tooltip_lines_server` entry in `SimHost`.
+pub struct SimItemTooltipEntry {
+    /// Item ID hash.
+    pub item_hash: u64
+    /// Interned component `meta_id`.
+    pub meta_id: u32
+    /// Advanced tooltip flag.
+    pub advanced: bool
+    /// Newline-separated plain text.
+    pub text: str
+}
+
+/// Deterministic `SimHost` state for PR 2 telemetry, entity sounds/containers, item meta, narrator, and fluid info.
+pub struct SimWorldTelemetryState {
+    /// `entity.bits -> (hurt_hash, death_hash)`.
+    pub entity_sounds: Map<u64, (u64, u64)>
+    /// Simulated non-player entity containers.
+    pub entity_containers: Vec<SimEntityContainer>
+    /// Simulated per-dimension telemetry.
+    pub telemetry: Vec<SimWorldTelemetryEntry>
+    /// Simulated `ItemMetaEx` entries.
+    pub item_meta: Vec<SimItemMetaEntry>
+    /// Simulated `item_destroy_speed` entries.
+    pub destroy_speeds: Vec<SimItemDestroySpeedEntry>
+    /// Simulated `item_components_snbt` entries.
+    pub item_snbt: Vec<SimItemCompSnbtEntry>
+    /// Simulated `item_tooltip_lines_server` entries.
+    pub item_tooltips: Vec<SimItemTooltipEntry>
+    /// `state_id -> "name=v1,v2,...\n"`.
+    pub block_props: Map<u32, str>
+    /// `fluid_hash -> FluidInfo` overrides.
+    pub fluid_infos: Map<u64, FluidInfo>
+    /// Whether `SimHost` treats the client narrator as active (defaults to `false`, matching headless).
+    pub narrator_active: bool
+    /// Recorded accepted `Ui.narrate` calls.
+    pub narrations: Vec<SimNarration>
+}
+
+/// Returns an empty `SimWorldTelemetryState`.
+pub fn SimWorldTelemetryState.new() -> SimWorldTelemetryState {
+    SimWorldTelemetryState {
+        entity_sounds: Map.new<u64, (u64, u64)>(),
+        entity_containers: Vec.new<SimEntityContainer>(),
+        telemetry: Vec.new<SimWorldTelemetryEntry>(),
+        item_meta: Vec.new<SimItemMetaEntry>(),
+        destroy_speeds: Vec.new<SimItemDestroySpeedEntry>(),
+        item_snbt: Vec.new<SimItemCompSnbtEntry>(),
+        item_tooltips: Vec.new<SimItemTooltipEntry>(),
+        block_props: Map.new<u32, str>(),
+        fluid_infos: Map.new<u64, FluidInfo>(),
+        narrator_active: false,
+        narrations: Vec.new<SimNarration>(),
+    }
+}
+
+/// Seeds `(hurt_sound_hash, death_sound_hash)` for `entity` in `SimHost`.
+pub fn sim_set_entity_sounds(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, hurt: u64, death: u64) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let _ = st.world_telemetry.entity_sounds.insert(entity.bits, (hurt, death))
+    })
+}
+
+/// Seeds non-player container slots for `entity` in `SimHost`.
+pub fn sim_set_entity_container(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, slots: [StackHandle]) {
+    let cp: Vec<StackHandle> = Vec.with_capacity<StackHandle>(slots.len())
+    let i: u64 = 0u64
+    while i < slots.len() { cp.push(slots[i]); i += 1u64 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let j: u64 = 0u64
+        while j < st.world_telemetry.entity_containers.len() {
+            if st.world_telemetry.entity_containers[j].entity_bits == entity.bits {
+                st.world_telemetry.entity_containers[j].slots = cp.clone()
+                return
+            }
+            j += 1u64
+        }
+        st.world_telemetry.entity_containers.push(SimEntityContainer { entity_bits: entity.bits, slots: cp.clone() })
+    })
+}
+
+/// Seeds `WorldTelemetry` and level `name` for `dim` in `SimHost`.
+pub fn sim_set_world_telemetry(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, rain: i32, thunder: i32, clear: i32, avg_ns: i64, name: str) {
+    let n: str = if name.len() > WORLD_TELEMETRY_NAME_MAX_BYTES {
+        let cut: u64 = name.floor_char_boundary(WORLD_TELEMETRY_NAME_MAX_BYTES)
+        let nb: Vec<u8> = std.bytes.of_str(name)
+        std.text.from_utf8_slice(nb.view_of()[0u64..cut]) ?? ""
+    } else {
+        name.clone()
+    }
+    let info: WorldTelemetry = WorldTelemetry {
+        rain_time: rain,
+        thunder_time: thunder,
+        clear_weather_time: clear,
+        avg_tick_time_ns: avg_ns,
+        name_len: n.len().to_u32(),
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.world_telemetry.telemetry.len() {
+            if st.world_telemetry.telemetry[i].dim == dim {
+                st.world_telemetry.telemetry[i].info = info
+                st.world_telemetry.telemetry[i].name = n.clone()
+                return
+            }
+            i += 1u64
+        }
+        st.world_telemetry.telemetry.push(SimWorldTelemetryEntry { dim, info, name: n.clone() })
+    })
+}
+
+/// Seeds `ItemMetaEx` for `(item_hash, meta_id)` in `SimHost`.
+pub fn sim_set_item_meta_ex(s: std.sync.Shared<std.sync.Mutex<SimState>>, item_hash: u64, meta_id: u32, meta: ItemMetaEx) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.world_telemetry.item_meta.len() {
+            if st.world_telemetry.item_meta[i].item_hash == item_hash && st.world_telemetry.item_meta[i].meta_id == meta_id {
+                st.world_telemetry.item_meta[i].meta = meta
+                return
+            }
+            i += 1u64
+        }
+        st.world_telemetry.item_meta.push(SimItemMetaEntry { item_hash, meta_id, meta })
+    })
+}
+
+/// Seeds `item_destroy_speed` for `(item_hash, meta_id, state_id)` in `SimHost`.
+pub fn sim_set_item_destroy_speed(s: std.sync.Shared<std.sync.Mutex<SimState>>, item_hash: u64, meta_id: u32, state_id: u32, speed: f32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.world_telemetry.destroy_speeds.len() {
+            let e: SimItemDestroySpeedEntry = st.world_telemetry.destroy_speeds[i]
+            if e.item_hash == item_hash && e.meta_id == meta_id && e.state_id == state_id {
+                st.world_telemetry.destroy_speeds[i].speed = speed
+                return
+            }
+            i += 1u64
+        }
+        st.world_telemetry.destroy_speeds.push(SimItemDestroySpeedEntry { item_hash, meta_id, state_id, speed })
+    })
+}
+
+/// Seeds `item_components_snbt` for `(item_hash, meta_id, include_defaults)` in `SimHost`.
+pub fn sim_set_item_components_snbt(s: std.sync.Shared<std.sync.Mutex<SimState>>, item_hash: u64, meta_id: u32, include_defaults: bool, snbt: str) {
+    let cp: str = snbt.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.world_telemetry.item_snbt.len() {
+            if st.world_telemetry.item_snbt[i].item_hash == item_hash
+                && st.world_telemetry.item_snbt[i].meta_id == meta_id
+                && st.world_telemetry.item_snbt[i].include_defaults == include_defaults
+            {
+                st.world_telemetry.item_snbt[i].snbt = cp.clone()
+                return
+            }
+            i += 1u64
+        }
+        st.world_telemetry.item_snbt.push(SimItemCompSnbtEntry { item_hash, meta_id, include_defaults, snbt: cp.clone() })
+    })
+}
+
+/// Seeds `item_tooltip_lines_server` for `(item_hash, meta_id, advanced)` in `SimHost`.
+pub fn sim_set_item_tooltip_lines_server(s: std.sync.Shared<std.sync.Mutex<SimState>>, item_hash: u64, meta_id: u32, advanced: bool, text: str) {
+    let cp: str = text.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.world_telemetry.item_tooltips.len() {
+            if st.world_telemetry.item_tooltips[i].item_hash == item_hash
+                && st.world_telemetry.item_tooltips[i].meta_id == meta_id
+                && st.world_telemetry.item_tooltips[i].advanced == advanced
+            {
+                st.world_telemetry.item_tooltips[i].text = cp.clone()
+                return
+            }
+            i += 1u64
+        }
+        st.world_telemetry.item_tooltips.push(SimItemTooltipEntry { item_hash, meta_id, advanced, text: cp.clone() })
+    })
+}
+
+/// Seeds `block_possible_props` text (`"name=v1,v2,...\n"`) for `state_id` in `SimHost`.
+pub fn sim_set_block_possible_props(s: std.sync.Shared<std.sync.Mutex<SimState>>, state_id: u32, props_text: str) {
+    let cp: str = props_text.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let _ = st.world_telemetry.block_props.insert(state_id, cp.clone())
+    })
+}
+
+/// Seeds `FluidInfo` for `fluid_hash` in `SimHost`.
+pub fn sim_set_fluid_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, fluid_hash: u64, info: FluidInfo) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let _ = st.world_telemetry.fluid_infos.insert(fluid_hash, info)
+    })
+}
+
+/// Enables or disables the simulated client narrator in `SimHost`.
+pub fn sim_set_narrator_active(s: std.sync.Shared<std.sync.Mutex<SimState>>, active: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.world_telemetry.narrator_active = active
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.entity_container_slots` (returns `(total, copied)`).
+pub fn sim_entity_container_slots_locked(st: SimWorldTelemetryState, entity: ai.EntityId, start: u32, cap: u64) -> (i32, Vec<StackHandle>) {
+    if ai.EntityId.is_null(entity) { return (-1i32, Vec.new<StackHandle>()) }
+    let i: u64 = 0u64
+    while i < st.entity_containers.len() {
+        if st.entity_containers[i].entity_bits == entity.bits {
+            let total: u64 = st.entity_containers[i].slots.len()
+            let s0: u64 = start.to_u64()
+            let lim: u64 = if cap > ENTITY_CONTAINER_MAX_PAGE { ENTITY_CONTAINER_MAX_PAGE } else { cap }
+            let out: Vec<StackHandle> = Vec.new<StackHandle>()
+            let k: u64 = 0u64
+            while k < lim && s0 + k < total {
+                out.push(st.entity_containers[i].slots[s0 + k])
+                k += 1u64
+            }
+            return (total.to_i32(), move out)
+        }
+        i += 1u64
+    }
+    (0i32, Vec.new<StackHandle>())
+}
+
+/// Locked `SimHost` implementation of `WorldRead.world_telemetry`.
+pub fn sim_world_telemetry_locked(st: SimWorldTelemetryState, dim: i32) -> Option<(WorldTelemetry, str)> {
+    let i: u64 = 0u64
+    while i < st.telemetry.len() {
+        if st.telemetry[i].dim == dim {
+            return .Some((st.telemetry[i].info, st.telemetry[i].name.clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Locked `SimHost` implementation of `WorldRead.item_meta_ex`.
+pub fn sim_item_meta_ex_locked(st: SimWorldTelemetryState, item_hash: u64, meta_id: u32) -> Option<ItemMetaEx> {
+    if item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+    let i: u64 = 0u64
+    while i < st.item_meta.len() {
+        if st.item_meta[i].item_hash == item_hash && st.item_meta[i].meta_id == meta_id {
+            return .Some(st.item_meta[i].meta)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Locked `SimHost` implementation of `WorldRead.item_destroy_speed`.
+pub fn sim_item_destroy_speed_locked(st: SimWorldTelemetryState, item_hash: u64, meta_id: u32, state_id: u32) -> f32 {
+    if meta_id == META_ID_INVALID { return 0.0f32 }
+    let i: u64 = 0u64
+    while i < st.destroy_speeds.len() {
+        let e: SimItemDestroySpeedEntry = st.destroy_speeds[i]
+        if e.item_hash == item_hash && e.meta_id == meta_id && e.state_id == state_id {
+            return e.speed
+        }
+        i += 1u64
+    }
+    1.0f32
+}
+
+/// Locked `SimHost` lookup for `WorldRead.item_components_snbt`.
+pub fn sim_item_components_snbt_locked(st: SimWorldTelemetryState, item_hash: u64, meta_id: u32, include_defaults: bool) -> Option<str> {
+    if item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+    let i: u64 = 0u64
+    while i < st.item_snbt.len() {
+        if st.item_snbt[i].item_hash == item_hash
+            && st.item_snbt[i].meta_id == meta_id
+            && st.item_snbt[i].include_defaults == include_defaults
+        {
+            return .Some(st.item_snbt[i].snbt.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Locked `SimHost` lookup for `WorldRead.item_tooltip_lines_server`.
+pub fn sim_item_tooltip_lines_server_locked(st: SimWorldTelemetryState, item_hash: u64, meta_id: u32, advanced: bool) -> Option<str> {
+    if item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+    let i: u64 = 0u64
+    while i < st.item_tooltips.len() {
+        if st.item_tooltips[i].item_hash == item_hash
+            && st.item_tooltips[i].meta_id == meta_id
+            && st.item_tooltips[i].advanced == advanced
+        {
+            return .Some(st.item_tooltips[i].text.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Locked `SimHost` implementation of `Data.fluid_info`.
+pub fn sim_fluid_info_locked(st: SimWorldTelemetryState, fluid_hash: u64) -> Option<FluidInfo> {
+    if fluid_hash == 0u64 { return .None }
+    if st.fluid_infos.lookup(fluid_hash) is .Some(info) {
+        return .Some(info)
+    }
+    vanilla_fluid_info(fluid_hash)
+}
+
+/// Locked `SimHost` implementation of `Ui.narrate`.
+pub fn sim_narrate_locked(mut st: SimWorldTelemetryState, text: str, interrupt: bool) -> bool {
+    if !st.narrator_active || !narrate_text_bytes_valid(std.bytes.of_str(text).view_of()) {
+        return false
+    }
+    st.narrations.push(SimNarration { text: text.clone(), interrupt })
+    true
+}
+
+/// Copies up to `out.len()` bytes of `src` and returns `src.len().to_i64()`, or `TELEMETRY_ERR_TOO_LARGE` when `src.len() > max_bytes`.
+@budget(max_heap_allocs: 0)
+pub fn copy_bounded_text_i64(src: [u8], max_bytes: u64, mut out: [u8]) -> i64 {
+    if src.len() > max_bytes { return TELEMETRY_ERR_TOO_LARGE }
+    let n: u64 = if src.len() < out.len() { src.len() } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = src[i]
+        i += 1u64
+    }
+    src.len().to_i64()
+}

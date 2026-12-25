@@ -607,12 +607,15 @@ public final class ClassFileHooker {
             }
         }
 
-        for (MethodInvoker inv : invokers) {
+        boolean[] invPrivate = new boolean[invokers.size()];
+        for (int ii = 0; ii < invokers.size(); ii++) {
+            MethodInvoker inv = invokers.get(ii);
             boolean found = false;
             for (MethodModel mm : model.methods()) {
                 if (mm.methodName().stringValue().equals(inv.targetName())
                     && mm.methodType().stringValue().equals(inv.methodDesc())
                     && !mm.flags().has(AccessFlag.STATIC)) {
+                    invPrivate[ii] = mm.flags().has(AccessFlag.PRIVATE);
                     found = true;
                     break;
                 }
@@ -698,7 +701,9 @@ public final class ClassFileHooker {
                         }
                     }
                 }
-                for (MethodInvoker inv : invokers) {
+                for (int ii = 0; ii < invokers.size(); ii++) {
+                    MethodInvoker inv = invokers.get(ii);
+                    final boolean isPriv = invPrivate[ii];
                     if (existingMethods.add(inv.bridgeName() + inv.methodDesc())) {
                         MethodTypeDesc mtd = MethodTypeDesc.ofDescriptor(inv.methodDesc());
                         cb.withMethodBody(inv.bridgeName(), mtd, ClassFile.ACC_PUBLIC, code -> {
@@ -709,7 +714,11 @@ public final class ClassFileHooker {
                                 code.loadLocal(ptk, slot);
                                 slot += ptk.slotSize();
                             }
-                            code.invokespecial(ownerDesc, inv.targetName(), mtd);
+                            if (isPriv) {
+                                code.invokespecial(ownerDesc, inv.targetName(), mtd);
+                            } else {
+                                code.invokevirtual(ownerDesc, inv.targetName(), mtd);
+                            }
                             code.return_(TypeKind.from(mtd.returnType()));
                         });
                     }

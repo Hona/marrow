@@ -26,6 +26,8 @@ pub const SYNC_OP_SET_HELD_CANVAS: u32 = 607u32
 pub const SYNC_OP_SET_ITEM_FRAME_CANVAS: u32 = 608u32
 /// Host sync opcode: set or clear one mod slot's base `PotionContents` ARGB color override.
 pub const SYNC_OP_SET_POTION_COLOR_OVERRIDE: u32 = 609u32
+/// Host sync opcode: speak a bounded, rate-limited string via vanilla client `GameNarrator`.
+pub const SYNC_OP_NARRATE: u32 = 610u32
 /// Host sync opcode: read a vanilla lectern's placed book, `meta_id`, page, page count, and signal.
 pub const SYNC_OP_LECTERN_GET: u32 = 650u32
 /// Host sync opcode: set page, take book, place from hand, or update book `meta_id` on a vanilla lectern.
@@ -306,6 +308,7 @@ pub fn is_ui_client_media_op(op: u32) -> bool {
     op == marrow.OP_UI_CREATIVE_TAB_SET_STACKS
         || op == marrow.OP_UI_PLAY_CLIENT_SOUND_VOICE
         || op == marrow.OP_UI_SET_POTION_COLOR_OVERRIDE
+        || op == marrow.OP_UI_NARRATE
 }
 
 /// Dispatches `OP_UI_CREATIVE_TAB_SET_STACKS` and `OP_UI_PLAY_CLIENT_SOUND_VOICE`.
@@ -367,6 +370,25 @@ pub fn svc_dispatch_ui_client_media(
         }
         if ok && argb != 0u32 {
             cm_mark_slot_active(mut b_sl[0u64].client_media, mod_slot)
+        }
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_NARRATE {
+        if in_bytes.len() < 5u64 || in_bytes.len() > 4u64 + marrow.NARRATE_MAX_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let intr_b: u8 = in_bytes[0u64]
+        let tlen: u64 = wire.get_u16_le(in_bytes, 2u64).to_u64()
+        if intr_b > 1u8 || in_bytes[1u64] != 0u8 || 4u64 + tlen != in_bytes.len() { return abi_vtable.SVC_ERR_BAD_ARG }
+        let txt_bytes: [u8] = in_bytes[4u64..in_bytes.len()]
+        if !marrow.narrate_text_bytes_valid(txt_bytes) { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ok: bool = if b_sl[0u64].frame_addr == 0u64 && b_sl[0u64].host_sync_call_fn == 0u64 {
+            let s: str = std.text.from_utf8_slice(txt_bytes) ?? ""
+            marrow.sim_narrate_locked(mut b_sl[0u64].sim.world_telemetry, s, intr_b == 1u8)
+        } else if b_sl[0u64].host_sync_call_fn == 0u64 {
+            false
+        } else {
+            let out: [u8; 1] = [0u8; 1]
+            let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_NARRATE, in_bytes, mut out)
+            rc == 1i32 && out[0u64] == 1u8
         }
         svc_reply_bool(out_ptr, out_cap, ok)
     } else {

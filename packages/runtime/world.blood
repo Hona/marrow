@@ -6018,6 +6018,54 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_comparator_signal(b_sl[0u64], dim, x, y, z, face)
     }
+    fn entity_sounds(entity: ai.EntityId) -> Option<(u64, u64)> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_sounds(b_sl[0u64], entity)
+    }
+    fn entity_container_slots(entity: ai.EntityId, start: u32, mut out: [marrow.StackHandle]) -> i32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_container_slots(b_sl[0u64], entity, start, mut out)
+    }
+    fn world_telemetry(dim: i32, mut name_out: [u8]) -> Option<marrow.WorldTelemetry> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_world_telemetry(b_sl[0u64], dim, mut name_out)
+    }
+    fn item_meta_ex(item_hash: u64, meta_id: u32) -> Option<marrow.ItemMetaEx> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_meta_ex(b_sl[0u64], item_hash, meta_id)
+    }
+    fn item_destroy_speed(item_hash: u64, meta_id: u32, state_id: u32) -> f32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_destroy_speed(b_sl[0u64], item_hash, meta_id, state_id)
+    }
+    fn item_components_snbt(item_hash: u64, meta_id: u32, include_defaults: bool, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_components_snbt(b_sl[0u64], item_hash, meta_id, include_defaults, mut out)
+    }
+    fn item_tooltip_lines_server(item_hash: u64, meta_id: u32, player_id: u32, advanced: bool, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_tooltip_lines_server(b_sl[0u64], item_hash, meta_id, player_id, advanced, mut out)
+    }
+    fn block_possible_props(state_id: u32, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_possible_props(b_sl[0u64], state_id, mut out)
+    }
     fn port_slots_query(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, start: u32, mut out: [marrow.PortSlotView]) -> u32 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)

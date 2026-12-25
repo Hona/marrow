@@ -103,7 +103,7 @@ public final class Mc264CropQueryOps {
             case HostCallCodec.HC_MATCH_STONECUTTING -> hcMatchStonecutting(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_RANDOM_TICK_BLOCK -> hcRandomTickBlock(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_APPLY_BONEMEAL_EX -> hcApplyBonemealEx(ad, in, inLen, out, outCap);
-            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+            default -> Mc264WorldTelemetry.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
 

@@ -161,6 +161,8 @@ final class Mc264ClientVoices {
                 Mc264HeldCanvas.handleSyncSetItemFrameCanvas(in, inLen, out, outCap);
             case ClientMediaCodec.SYNC_OP_SET_POTION_COLOR_OVERRIDE ->
                 Mc264ItemDisplay.handleSyncSetPotionColorOverride(in, inLen, out, outCap);
+            case ClientMediaCodec.SYNC_OP_NARRATE ->
+                syncNarrate(ad, ad.clientInstance(), in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -507,7 +509,74 @@ final class Mc264ClientVoices {
     }
 
     /** Stops all active client voices across all slots (world swap, disconnect, or shutdown). */
+    private static final java.util.concurrent.atomic.AtomicLong LAST_NARRATE_NS = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
+
+    static void resetNarrateRateLimit() {
+        LAST_NARRATE_NS.set(Long.MIN_VALUE);
+    }
+
+    static boolean tryAcquireNarrateSlot(long nowNs) {
+        while (true) {
+            long prev = LAST_NARRATE_NS.get();
+            if (prev != Long.MIN_VALUE && nowNs - prev < ClientMediaCodec.NARRATE_MIN_INTERVAL_NS) {
+                return false;
+            }
+            if (LAST_NARRATE_NS.compareAndSet(prev, nowNs)) {
+                return true;
+            }
+        }
+    }
+
+    static boolean isValidNarrateText(byte[] buf, int off, int len) {
+        if (buf == null || off < 0 || len <= 0 || len > ClientMediaCodec.NARRATE_MAX_BYTES || off > buf.length - len) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            int b = buf[off + i] & 0xFF;
+            if (b < 0x20 || b == 0x7F) return false;
+        }
+        try {
+            java.nio.charset.CharsetDecoder dec = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+            dec.decode(java.nio.ByteBuffer.wrap(buf, off, len));
+            return true;
+        } catch (java.nio.charset.CharacterCodingException e) {
+            return false;
+        }
+    }
+
+    private static int syncNarrate(Mc264Adapter ad, Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen < 5 || inLen > 4 + ClientMediaCodec.NARRATE_MAX_BYTES || out == null || outCap < 1) {
+            return -1;
+        }
+        int intr = in[0] & 0xFF;
+        int tlen = (in[2] & 0xFF) | ((in[3] & 0xFF) << 8);
+        if (intr > 1 || in[1] != 0 || 4 + tlen != inLen || !isValidNarrateText(in, 4, tlen)) {
+            return -1;
+        }
+        out[0] = 0;
+        if (ad.hostRuntime().isHeadless() || Boolean.getBoolean("marrow.headless") || mc == null || !mc.isSameThread()) {
+            return 1;
+        }
+        if (mc.options == null || mc.options.narrator() == null) return 1;
+        net.minecraft.client.NarratorStatus status = mc.options.narrator().get();
+        if (status == null || !status.shouldNarrateSystem()) return 1;
+        net.minecraft.client.GameNarrator narrator = mc.getNarrator();
+        if (narrator == null || !narrator.isActive()) return 1;
+        if (!tryAcquireNarrateSlot(System.nanoTime())) return 1;
+        String msg = new String(in, 4, tlen, java.nio.charset.StandardCharsets.UTF_8);
+        if (intr == 1) {
+            narrator.saySystemNow(msg);
+        } else {
+            narrator.saySystemQueued(net.minecraft.network.chat.Component.literal(msg));
+        }
+        out[0] = 1;
+        return 1;
+    }
+
     static void reset() {
+        resetNarrateRateLimit();
         Mc264FrameReadback.reset();
         Mc264HeldCanvas.reset();
         Mc264ItemDisplay.resetPotionColors();
