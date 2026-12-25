@@ -231,11 +231,17 @@ priv fn ctl_handle_session_state(mut core: RuntimeCore, payload: [u8]) -> i32 ne
         return CTL_ERR_INVALID
     }
     core.local_singleplayer = local_sp
+    if remote {
+        world_mirror.clear_entity_aliases_all(mut core.world_mirror.entities)
+    }
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         b_sl[0u64].mod_cfg.remote_session = remote
+        if remote {
+            world_mirror.clear_entity_aliases_all(mut b_sl[0u64].world_mirror.entities)
+        }
         rt_box_put<HostBridge>(bh, move b_bx)
     }
     rt_pt_sync_bridge_flag(core.xray_enabled)

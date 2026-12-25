@@ -4410,7 +4410,7 @@ test "drop_item_returns_null_without_recording_when_cmd_ring_full" {
             rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
-        // 64 B holds exactly one CMD_DROP_ITEMS record (4 B prefix + 8 B header + 32 B payload = 44 B).
+        // 64 B holds exactly one live CMD_DROP_ITEMS record (4 B prefix + 8 B header + 40 B payload = 52 B).
         let sc: u64 = lt_alloc_ring(64u64)
         let dg: u64 = lt_alloc_ring(1024u64)
         defer RtC.mrt_free(sc)
@@ -4476,7 +4476,8 @@ test "drop_item_returns_null_without_recording_when_cmd_ring_full" {
         // Draining the single queued command lets a retry succeed.
         let popped: [u8; 64] = [0u8; 64]
         let .Some((op, fl, plen)) = dual_ring_cmd_pop(sc, mut popped) else { assert false; return }
-        assert op == wire.CMD_DROP_ITEMS && fl == 0u16 && plen == 32u32
+        assert op == wire.CMD_DROP_ITEMS && fl == RT_DROP_FLAG_HAS_TRANSIENT_ID && plen == 40u32
+        assert wire.get_u64_le(popped, 32u64) == ai.EntityId.from_parts(start_next_id, RT_TRANSIENT_ENTITY_GEN).bits
         assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
         provide { RuntimeWorldWrite(bh) } {
             let retried: ai.EntityId = marrow.WorldWrite.drop_item(0i32, pos, stack)
@@ -9942,12 +9943,12 @@ test "f1_drop_item_accepts_canonical_xxh64_and_known_zero_id_hash" {
             assert !ai.EntityId.is_null(marrow.WorldWrite.drop_item(0i32, pos, resource.ResourceStack { key: resource.key_from_bits(h_known_zero_id), amount: 1i64 }))
         }
         let out: [u8; 64] = [0u8; 64]
-        let .Some((op0, _f0, l0)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
-        assert op0 == wire.CMD_DROP_ITEMS && l0 == 32u32 && wire.get_u64_le(out, 16u64) == h_hi
-        let .Some((op1, _f1, l1)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
-        assert op1 == wire.CMD_DROP_ITEMS && l1 == 32u32 && wire.get_u64_le(out, 16u64) == h_real
-        let .Some((op2, _f2, l2)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
-        assert op2 == wire.CMD_DROP_ITEMS && l2 == 32u32 && wire.get_u64_le(out, 16u64) == h_known_zero_id
+        let .Some((op0, f0, l0)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op0 == wire.CMD_DROP_ITEMS && f0 == RT_DROP_FLAG_HAS_TRANSIENT_ID && l0 == 40u32 && wire.get_u64_le(out, 16u64) == h_hi
+        let .Some((op1, f1, l1)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_DROP_ITEMS && f1 == RT_DROP_FLAG_HAS_TRANSIENT_ID && l1 == 40u32 && wire.get_u64_le(out, 16u64) == h_real
+        let .Some((op2, f2, l2)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op2 == wire.CMD_DROP_ITEMS && f2 == RT_DROP_FLAG_HAS_TRANSIENT_ID && l2 == 40u32 && wire.get_u64_le(out, 16u64) == h_known_zero_id
         let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
     }
 }

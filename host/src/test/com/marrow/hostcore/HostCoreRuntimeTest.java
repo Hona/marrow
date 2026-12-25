@@ -71,6 +71,7 @@ public final class HostCoreRuntimeTest {
             testIssue338BlockFactsOutlineShapes();
             testIssue255ItemDetailsCodecAndRings(tmp);
             testIssue329EntityExtrasCodecAndSummary(tmp);
+            testIssue534EntityAliasCodecAndTracker(tmp);
             testIssue286ClientRecipesCodecAndRegion(tmp);
             testIssue306RegistryIdsCodecAndRegions(tmp);
             testIssue314WorldMetaAndServerAddress(tmp);
@@ -2649,6 +2650,156 @@ public final class HostCoreRuntimeTest {
             rt.shutdown();
         }
         checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i329: ABI_SCHEMA_HASH preserved");
+    }
+    private static void testIssue534EntityAliasCodecAndTracker(Path tmp) throws Exception {
+        // 1. Header and record encoding + validation.
+        long t1 = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 1L;
+        long t2 = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 2L;
+        long t3 = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 3L;
+        long t4 = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 4L;
+        long tZero = EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32;
+        long l1 = EntityAliasCodec.liveEntityId(0x13E);
+        long l2 = EntityAliasCodec.liveEntityId(0x13F);
+        check(EntityAliasCodec.isTransientId(t1), "i534: t1 transient");
+        check(!EntityAliasCodec.isTransientId(0L) && !EntityAliasCodec.isTransientId(tZero)
+            && !EntityAliasCodec.isTransientId(l1), "i534: non-transient rejected");
+        check(EntityAliasCodec.isValidLiveId(l1), "i534: l1 valid live");
+        check(!EntityAliasCodec.isValidLiveId(0L) && !EntityAliasCodec.isValidLiveId(1L << 32)
+            && !EntityAliasCodec.isValidLiveId(t1), "i534: invalid live rejected");
+
+        byte[] hdr = new byte[EntityAliasCodec.BATCH_HEADER_BYTES];
+        checkEq(0, EntityAliasCodec.encodeBatchHeader(new byte[19], 0, 0, 0, 1), "i534: short header");
+        checkEq(0, EntityAliasCodec.encodeBatchHeader(hdr, 0, 2, 0, 1), "i534: unknown flag");
+        checkEq(0, EntityAliasCodec.encodeBatchHeader(hdr, 0, 0, EntityAliasCodec.MAX_RECORDS_PER_BATCH + 1, 1),
+            "i534: over-cap count");
+        checkEq(20, EntityAliasCodec.encodeBatchHeader(hdr, 0, EntityAliasCodec.FLAG_CLEAR_ALL, 2, 42),
+            "i534: valid header");
+        ByteBuffer hb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
+        checkEq(EntityAliasCodec.MEM1_MAGIC, hb.getInt(0), "i534: MEM1 magic");
+        checkEq(EntityAliasCodec.MEM1_FLAG_HAS_ENTITY_ALIASES, hb.getShort(4) & 0xFFFF, "i534: bit 11 flag");
+        checkEq(0, hb.getShort(6) & 0xFFFF, "i534: player_count 0");
+        checkEq(0, hb.getInt(8), "i534: entity_count 0");
+        checkEq(42, hb.getInt(12), "i534: tick");
+        checkEq(2, hb.getShort(16) & 0xFFFF, "i534: alias count");
+        checkEq(EntityAliasCodec.FLAG_CLEAR_ALL, hb.getShort(18) & 0xFFFF, "i534: alias flags");
+
+        byte[] rec = new byte[EntityAliasCodec.RECORD_BYTES];
+        checkEq(0, EntityAliasCodec.encodeRecord(new byte[15], 0, t1, l1), "i534: short record");
+        checkEq(0, EntityAliasCodec.encodeRecord(rec, 0, l1, l2), "i534: non-transient key");
+        checkEq(0, EntityAliasCodec.encodeRecord(rec, 0, t1, t2), "i534: transient target");
+        checkEq(0, EntityAliasCodec.encodeRecord(rec, 0, t1, 1L << 32), "i534: zero low32 target");
+        checkEq(16, EntityAliasCodec.encodeRecord(rec, 0, t1, 0L), "i534: removal record");
+        checkEq(16, EntityAliasCodec.encodeRecord(rec, 0, t1, l1), "i534: bind record");
+
+        // 2. Tracker: validation, unpublished bind+unbind cancellation, cap/overflow, 1:1 rebind.
+        EntityAliasCodec.Tracker tr = new EntityAliasCodec.Tracker(3);
+        check(!tr.bind(tZero, 10) && !tr.bind(l1, 10) && !tr.bind(t1, 0), "i534: invalid binds rejected");
+        check(tr.bind(t1, 10), "i534: bind t1");
+        check(tr.unbind(t1), "i534: unbind unpublished t1");
+        checkEq(0, tr.pendingCount(), "i534: unpublished unbind cancels pending delta");
+        check(!tr.hasPending(), "i534: nothing pending after cancel");
+
+        check(tr.bind(t1, 0x13E), "i534: bind t1->0x13E");
+        check(tr.bind(t2, 0x13F), "i534: bind t2->0x13F");
+        check(tr.bind(t3, 0x140), "i534: bind t3->0x140");
+        check(!tr.bind(t4, 0x141), "i534: 4th bind rejected at cap 3");
+        checkEq(0x13E, tr.getMcId(t1), "i534: getMcId t1");
+        checkEq(0, tr.getMcId(t4), "i534: getMcId t4 absent");
+        check(!tr.unbindIfMatches(t1, 999), "i534: unbindIfMatches mismatch");
+
+        // 3. Ring-full retry and partial multi-batch flush (buffer fits 2 records = 52 B).
+        byte[] smallBuf = new byte[EntityAliasCodec.BATCH_HEADER_BYTES + 2 * EntityAliasCodec.RECORD_BYTES];
+        java.util.ArrayList<byte[]> sent = new java.util.ArrayList<>();
+        checkEq(0, tr.flush((b, o, l) -> false, smallBuf, 1), "i534: full ring sends 0");
+        checkEq(3, tr.pendingCount(), "i534: all 3 retained on ring-full");
+        checkEq(0, tr.publishedCount(), "i534: none marked published on ring-full");
+
+        // Accept first batch (2 records), reject second batch (1 record).
+        int[] calls = new int[1];
+        checkEq(1, tr.flush((b, o, l) -> {
+            if (calls[0]++ == 0) {
+                sent.add(Arrays.copyOfRange(b, o, o + l));
+                return true;
+            }
+            return false;
+        }, smallBuf, 2), "i534: partial flush sends 1 batch");
+        checkEq(2, tr.publishedCount(), "i534: 2 published");
+        checkEq(1, tr.pendingCount(), "i534: 1 retained for retry");
+        checkEq(1, tr.flush((b, o, l) -> {
+            sent.add(Arrays.copyOfRange(b, o, o + l));
+            return true;
+        }, smallBuf, 3), "i534: retry flushes remainder");
+        checkEq(3, tr.publishedCount(), "i534: all 3 published");
+        check(!tr.hasPending(), "i534: drained");
+
+        // 4. Prune removes dead entries and queues removal BEFORE subsequent bind in FIFO order.
+        checkEq(1, tr.prune(id -> id != 0x13F), "i534: prune removes 0x13F");
+        checkEq(0, tr.getMcId(t2), "i534: t2 removed");
+        check(tr.bind(t4, 0x141), "i534: t4 fits after prune");
+        sent.clear();
+        byte[] buf = new byte[256];
+        checkEq(1, tr.flush((b, o, l) -> {
+            sent.add(Arrays.copyOfRange(b, o, o + l));
+            return true;
+        }, buf, 4), "i534: flush removal + bind");
+        ByteBuffer fb = ByteBuffer.wrap(sent.get(0)).order(ByteOrder.LITTLE_ENDIAN);
+        checkEq(2, fb.getShort(16) & 0xFFFF, "i534: 2 records");
+        checkEq(t2, fb.getLong(20), "i534: removal emitted first");
+        checkEq(0L, fb.getLong(28), "i534: removal liveId is 0");
+        checkEq(t4, fb.getLong(36), "i534: bind emitted second");
+        checkEq(EntityAliasCodec.liveEntityId(0x141), fb.getLong(44), "i534: bind liveId");
+
+        // 1:1 rebind of an existing mcId unbinds the old transient ID and stays at cap.
+        check(tr.bind(t2, 0x13E), "i534: rebind mcId 0x13E to t2");
+        checkEq(0, tr.getMcId(t1), "i534: old t1 evicted on mcId rebind");
+        checkEq(0x13E, tr.getMcId(t2), "i534: t2 owns 0x13E");
+        check(tr.unbindByMcId(0x140), "i534: unbindByMcId t3");
+        checkEq(0, tr.getMcId(t3), "i534: t3 gone");
+
+        // 5. onInactive emits CLEAR_ALL (retrying on ring-full) and republishes live entries later.
+        check(!tr.onInactive((b, o, l) -> false, buf, 5), "i534: onInactive ring-full");
+        check(tr.isPendingClearAll(), "i534: clear-all stays pending");
+        sent.clear();
+        check(tr.onInactive((b, o, l) -> {
+            sent.add(Arrays.copyOfRange(b, o, o + l));
+            return true;
+        }, buf, 6), "i534: onInactive clear-all sent");
+        checkEq(EntityAliasCodec.BATCH_HEADER_BYTES, sent.get(0).length, "i534: 20B clear-all");
+        check(!tr.onInactive((b, o, l) -> { throw new AssertionError("unexpected"); }, buf, 7),
+            "i534: repeated onInactive is idle");
+        checkEq(2, tr.pendingCount(), "i534: 2 live bindings queued for reactivation");
+        checkEq(1, tr.flush((b, o, l) -> true, buf, 8), "i534: republish on reactivation");
+        checkEq(2, tr.publishedCount(), "i534: 2 republished");
+
+        // 6. clear(true) queues CLEAR_ALL; clear(false) clears silently; HostCoreRuntime ring publish.
+        tr.clear(true);
+        check(tr.isEmpty() && tr.isPendingClearAll(), "i534: clear(true) queues CLEAR_ALL");
+        MockBackend be = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(be, tmp.resolve("i534-srv"), HostAbi.MC_26_4_1, true, false, true);
+        check(rt.init(0L), "i534: init");
+        try {
+            check(tr.bind(t1, 0x13E), "i534: bind new world t1");
+            checkEq(1, tr.flush(rt::publishEntityMirrorBatch, buf, 9), "i534: publish to entity_mirror_ring");
+            OffHeapRegion reg = rt.entityMirrorRing();
+            check(reg != null, "i534: ring allocated");
+            DualSpscRing ring = DualSpscRing.attach(reg);
+            byte[] popped = new byte[64];
+            int got = ring.tryPop(popped);
+            checkEq(36, got, "i534: popped 36B MEM1 alias batch");
+            ByteBuffer pb = ByteBuffer.wrap(popped, 0, got).order(ByteOrder.LITTLE_ENDIAN);
+            checkEq(EntityAliasCodec.FLAG_CLEAR_ALL, pb.getShort(18) & 0xFFFF, "i534: CLEAR_ALL carried");
+            checkEq(t1, pb.getLong(20), "i534: popped tid");
+            checkEq(l1, pb.getLong(28), "i534: popped lid");
+            check(tr.bind(t2, 0x13F), "i534: bind t2 before disconnect");
+            checkEq(1, tr.flush(rt::publishEntityMirrorBatch, buf, 10), "i534: publish t2");
+            rt.onDisconnect();
+            tr.clear(false);
+            check(!tr.hasPending() && tr.isEmpty(), "i534: clear(false) silent");
+            checkEq(-1, ring.tryPop(popped), "i534: disconnect clears ring");
+        } finally {
+            rt.shutdown();
+        }
+        checkEq(HostCoreRuntime.COMPILED_ABI_SCHEMA_HASH, HostAbi.ABI_SCHEMA_HASH, "i534: ABI_SCHEMA_HASH preserved");
     }
     private static void testIssue306RegistryIdsCodecAndRegions(Path tmp) throws Exception {
         checkEq("marrow.registry_ids_static_region", HostCoreRuntime.CFG_REGISTRY_IDS_STATIC_REGION,

@@ -180,7 +180,12 @@ pub fn rt_pose_add(
     if mod_slot >= MAX_MOD_SLOTS || !marrow.entity_pose_args_valid(entity, part, rot_rad, pos_off) {
         return false
     }
-    let mc_id: u32 = (entity.bits & 0xFFFF_FFFFu64).to_u32()
+    let live: bool = rt_bridge_uses_live_world(b)
+    let resolved_bits: u64 = if live { rtw_resolve_entity_id(b, entity.bits) } else { entity.bits }
+    if live && (resolved_bits >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN {
+        return false
+    }
+    let mc_id: u32 = (resolved_bits & 0xFFFF_FFFFu64).to_u32()
     if mc_id == 0u32 {
         return false
     }

@@ -1,0 +1,328 @@
+namespace world_mirror
+
+// Lazily allocated, bounded, 1:1 open-addressed table mapping host-issued transient
+// `spawn_entity` / `drop_item` handles (`0x8000_0000_*`) to canonical live entity IDs,
+// plus the `MEM1_FLAG_HAS_ENTITY_ALIASES` trailing section constants and encoders.
+
+/// High 32-bit generation tag assigned to transient `WorldWrite.spawn_entity` and
+/// `WorldWrite.drop_item` handles before the host drains the spawn command (`0x8000_0000`).
+pub const TRANSIENT_ENTITY_GEN: u32 = 0x8000_0000u32
+
+/// Hard upper bound on active transient-to-live entity alias bindings inside one `EntityMirror`.
+pub const MAX_ENTITY_ALIASES: u64 = 16384u64
+
+/// `MEM1` header flag bit 11: a 4-byte section header (`count: u16, alias_flags: u16`) plus
+/// `count` 16-byte `(transient_id: u64, live_id: u64)` records follow earlier sections.
+/// A `live_id` of `0` removes the alias for `transient_id`.
+pub const MEM1_FLAG_HAS_ENTITY_ALIASES: u16 = 1u16 << 11u16
+
+/// Byte size of the `MEM1` entity-alias section header (`count: u16, alias_flags: u16`).
+pub const MEM1_ENTITY_ALIAS_HEADER_BYTES: u64 = 4u64
+
+/// Byte size of one `MEM1` entity-alias record (`transient_id: u64, live_id: u64`).
+pub const MEM1_ENTITY_ALIAS_RECORD_BYTES: u64 = 16u64
+
+/// `MEM1` entity-alias section flag bit 0: clear all stored aliases before applying records.
+pub const MEM1_ENTITY_ALIAS_FLAG_CLEAR_ALL: u16 = 1u16 << 0u16
+
+/// Bitmask of all defined `MEM1_ENTITY_ALIAS_FLAG_*` bits.
+pub const MEM1_ENTITY_ALIAS_FLAG_MASK: u16 = MEM1_ENTITY_ALIAS_FLAG_CLEAR_ALL
+
+/// Maximum alias records accepted in a single `MEM1` batch (`(65536 - 16 - 4) / 16 = 4094`).
+pub const MEM1_MAX_ENTITY_ALIASES_PER_BATCH: u64 = 4094u64
+
+priv const TRANSIENT_ENTITY_GEN_U64: u64 = 0x8000_0000u64
+priv const ENTITY_ALIAS_INIT_CAP: u64 = 16u64
+
+@derive(Copy, Eq)
+priv struct EntityAliasSlot {
+    /// Slot key (`0` marks an empty slot).
+    pub key: u64
+    /// Mapped value (`live_id` in `fwd`, `transient_id` in `rev`).
+    pub val: u64
+}
+
+priv fn empty_entity_alias_slot() -> EntityAliasSlot {
+    EntityAliasSlot { key: 0u64, val: 0u64 }
+}
+
+/// Lazily allocated, bounded, 1:1 open-addressed alias map with tombstone-free backward-shift
+/// deletion and load factor at or below `0.5`.
+priv struct EntityAliasTable {
+    /// Forward slots (`transient_id -> live_id`; empty until the first insert).
+    priv fwd: Vec<EntityAliasSlot>
+    /// Reverse slots (`live_id -> transient_id`; same length as `fwd`).
+    priv rev: Vec<EntityAliasSlot>
+    /// Bitmask `fwd.len() - 1` (valid whenever `fwd.len() > 0`).
+    priv mask: u64
+    /// Number of active 1:1 bindings.
+    priv count: u64
+    /// Hard cap on active bindings (`1..=MAX_ENTITY_ALIASES`).
+    priv max_entries: u64
+}
+
+priv fn entity_alias_table_new(max_entries: u64) -> EntityAliasTable {
+    EntityAliasTable {
+        fwd: Vec.new<EntityAliasSlot>(),
+        rev: Vec.new<EntityAliasSlot>(),
+        mask: 0u64,
+        count: 0u64,
+        max_entries: wm_clamp_u64(max_entries, 1u64, MAX_ENTITY_ALIASES),
+    }
+}
+
+/// Returns `true` when `entity_id` carries `TRANSIENT_ENTITY_GEN` (`0x8000_0000`) in its high
+/// 32 bits and a non-zero index in its low 32 bits.
+@budget(max_heap_allocs: 0)
+pub fn is_transient_entity_id(entity_id: u64) -> bool {
+    (entity_id >> 32u64) == TRANSIENT_ENTITY_GEN_U64 && (entity_id & 0xFFFF_FFFFu64) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_valid_live_alias_target(live_id: u64) -> bool {
+    (live_id >> 32u64) != TRANSIENT_ENTITY_GEN_U64 && (live_id & 0xFFFF_FFFFu64) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn alias_slot_find(slots: Vec<EntityAliasSlot>, mask: u64, key: u64) -> Option<u64> {
+    let cap: u64 = slots.len()
+    if key == 0u64 || cap == 0u64 {
+        return .None
+    }
+    let idx: u64 = wm_hash_u64(key) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let s: EntityAliasSlot = slots[idx]
+        if s.key == 0u64 {
+            return .None
+        }
+        if s.key == key {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn alias_slot_insert(mut slots: Vec<EntityAliasSlot>, mask: u64, key: u64, val: u64) {
+    let idx: u64 = wm_hash_u64(key) & mask
+    while slots[idx].key != 0u64 {
+        idx = (idx + 1u64) & mask
+    }
+    slots[idx] = EntityAliasSlot { key: key, val: val }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn alias_slot_remove_at(mut slots: Vec<EntityAliasSlot>, mask: u64, hole: u64) {
+    let cap: u64 = slots.len()
+    let cur: u64 = hole
+    let next: u64 = (cur + 1u64) & mask
+    while slots[next].key != 0u64 {
+        let s: EntityAliasSlot = slots[next]
+        let home: u64 = wm_hash_u64(s.key) & mask
+        if wm_cyclic_dist(cur, home, cap, mask) < wm_cyclic_dist(next, home, cap, mask) {
+            slots[cur] = s
+            cur = next
+        }
+        next = (next + 1u64) & mask
+    }
+    slots[cur] = empty_entity_alias_slot()
+}
+
+priv fn alias_table_rehash(mut t: EntityAliasTable, new_cap: u64) {
+    let new_mask: u64 = new_cap - 1u64
+    let next_fwd: Vec<EntityAliasSlot> = Vec.filled<EntityAliasSlot>(new_cap, empty_entity_alias_slot())
+    let next_rev: Vec<EntityAliasSlot> = Vec.filled<EntityAliasSlot>(new_cap, empty_entity_alias_slot())
+    let old_cap: u64 = t.fwd.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        let s: EntityAliasSlot = t.fwd[i]
+        if s.key != 0u64 {
+            alias_slot_insert(mut next_fwd, new_mask, s.key, s.val)
+            alias_slot_insert(mut next_rev, new_mask, s.val, s.key)
+        }
+        i += 1u64
+    }
+    t.fwd = move next_fwd
+    t.rev = move next_rev
+    t.mask = new_mask
+}
+
+@budget(max_heap_allocs: 0)
+priv fn entity_alias_remove(mut t: EntityAliasTable, transient_id: u64) -> bool {
+    if t.count == 0u64 || !is_transient_entity_id(transient_id) {
+        return false
+    }
+    let .Some(fi) = alias_slot_find(t.fwd, t.mask, transient_id) else {
+        return false
+    }
+    let live_id: u64 = t.fwd[fi].val
+    alias_slot_remove_at(mut t.fwd, t.mask, fi)
+    if alias_slot_find(t.rev, t.mask, live_id) is .Some(ri) {
+        alias_slot_remove_at(mut t.rev, t.mask, ri)
+    }
+    t.count -= 1u64
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn entity_alias_remove_by_live(mut t: EntityAliasTable, live_id: u64) -> bool {
+    if t.count == 0u64 || live_id == 0u64 {
+        return false
+    }
+    let .Some(ri) = alias_slot_find(t.rev, t.mask, live_id) else {
+        return false
+    }
+    let transient_id: u64 = t.rev[ri].val
+    alias_slot_remove_at(mut t.rev, t.mask, ri)
+    if alias_slot_find(t.fwd, t.mask, transient_id) is .Some(fi) {
+        alias_slot_remove_at(mut t.fwd, t.mask, fi)
+    }
+    t.count -= 1u64
+    true
+}
+
+priv fn entity_alias_set(mut t: EntityAliasTable, transient_id: u64, live_id: u64) -> bool {
+    if !is_transient_entity_id(transient_id) || !is_valid_live_alias_target(live_id) {
+        return false
+    }
+    let has_t: bool = false
+    if alias_slot_find(t.fwd, t.mask, transient_id) is .Some(fi) {
+        if t.fwd[fi].val == live_id {
+            return true
+        }
+        has_t = true
+    }
+    let has_l: bool = alias_slot_find(t.rev, t.mask, live_id).is_some()
+    if !has_t && !has_l && t.count >= t.max_entries {
+        return false
+    }
+    if has_t {
+        let _rt: bool = entity_alias_remove(mut t, transient_id)
+    }
+    if has_l {
+        let _rl: bool = entity_alias_remove_by_live(mut t, live_id)
+    }
+    let cur_cap: u64 = t.fwd.len()
+    if cur_cap == 0u64 || (t.count + 1u64) * 2u64 > cur_cap {
+        let want: u64 = if cur_cap == 0u64 { ENTITY_ALIAS_INIT_CAP } else { cur_cap * 2u64 }
+        let max_cap: u64 = wm_next_pow2(t.max_entries * 2u64, ENTITY_ALIAS_INIT_CAP, MAX_ENTITY_ALIASES * 2u64)
+        let new_cap: u64 = wm_next_pow2(want, ENTITY_ALIAS_INIT_CAP, max_cap)
+        alias_table_rehash(mut t, new_cap)
+    }
+    alias_slot_insert(mut t.fwd, t.mask, transient_id, live_id)
+    alias_slot_insert(mut t.rev, t.mask, live_id, transient_id)
+    t.count += 1u64
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn entity_alias_resolve(t: EntityAliasTable, entity_id: u64) -> u64 {
+    if (entity_id >> 32u64) != TRANSIENT_ENTITY_GEN_U64 || t.count == 0u64 {
+        return entity_id
+    }
+    if alias_slot_find(t.fwd, t.mask, entity_id) is .Some(idx) {
+        t.fwd[idx].val
+    } else {
+        entity_id
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn entity_alias_clear_all(mut t: EntityAliasTable) {
+    if t.count == 0u64 {
+        return
+    }
+    let empty: EntityAliasSlot = empty_entity_alias_slot()
+    let cap: u64 = t.fwd.len()
+    let i: u64 = 0u64
+    while i < cap {
+        t.fwd[i] = empty
+        t.rev[i] = empty
+        i += 1u64
+    }
+    t.count = 0u64
+}
+
+/// Resolves a transient `spawn_entity` / `drop_item` handle (`0x8000_0000_*`) to its canonical
+/// mirrored live entity ID when bound, or returns `entity_id` unchanged.
+///
+/// Takes a zero-allocation fast path (single shift and compare) for all non-transient IDs.
+@budget(max_heap_allocs: 0)
+pub fn resolve_entity_id(em: EntityMirror, entity_id: u64) -> u64 {
+    if (entity_id >> 32u64) != TRANSIENT_ENTITY_GEN_U64 {
+        return entity_id
+    }
+    entity_alias_resolve(em.aliases, entity_id)
+}
+
+/// Binds transient handle `transient_id` to canonical live entity ID `live_id` (strictly 1:1).
+///
+/// Replaces any prior binding for `transient_id` or `live_id` so a reused live ID cannot stay
+/// aliased to a stale handle. Returns `false` for invalid IDs or when full (`MAX_ENTITY_ALIASES`).
+pub fn set_entity_alias(mut em: EntityMirror, transient_id: u64, live_id: u64) -> bool {
+    entity_alias_set(mut em.aliases, transient_id, live_id)
+}
+
+/// Removes the alias binding for `transient_id`. Returns `true` if a binding existed.
+@budget(max_heap_allocs: 0)
+pub fn remove_entity_alias(mut em: EntityMirror, transient_id: u64) -> bool {
+    entity_alias_remove(mut em.aliases, transient_id)
+}
+
+/// Returns the number of active transient-to-live entity alias bindings in `em`.
+@budget(max_heap_allocs: 0)
+pub fn entity_alias_count(em: EntityMirror) -> u64 {
+    em.aliases.count
+}
+
+/// Clears all transient-to-live entity alias bindings in `em` while retaining allocated storage.
+@budget(max_heap_allocs: 0)
+pub fn clear_entity_aliases_all(mut em: EntityMirror) {
+    entity_alias_clear_all(mut em.aliases)
+}
+
+/// Writes the 4-byte `MEM1` entity-alias section header (`count: u16, alias_flags: u16`) at `off`.
+/// Returns `false` when `dst` is too short, `count` exceeds `MEM1_MAX_ENTITY_ALIASES_PER_BATCH`,
+/// or `alias_flags` contains unknown bits.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_alias_header(
+    mut dst: [u8],
+    off: u64,
+    count: u16,
+    alias_flags: u16,
+) -> bool {
+    if off > dst.len()
+        || dst.len() - off < MEM1_ENTITY_ALIAS_HEADER_BYTES
+        || count.to_u64() > MEM1_MAX_ENTITY_ALIASES_PER_BATCH
+        || (alias_flags & (0xFFFFu16 ^ MEM1_ENTITY_ALIAS_FLAG_MASK)) != 0u16
+    {
+        return false
+    }
+    wire.put_u16_le(mut dst, off, count)
+    wire.put_u16_le(mut dst, off + 2u64, alias_flags)
+    true
+}
+
+/// Writes one 16-byte `MEM1` entity-alias record (`transient_id: u64, live_id: u64`) at `off`.
+/// Pass `live_id = 0` to encode a removal. Returns `false` when `dst` is too short or IDs are invalid.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_alias(
+    mut dst: [u8],
+    off: u64,
+    transient_id: u64,
+    live_id: u64,
+) -> bool {
+    if off > dst.len()
+        || dst.len() - off < MEM1_ENTITY_ALIAS_RECORD_BYTES
+        || !is_transient_entity_id(transient_id)
+        || (live_id != 0u64 && !is_valid_live_alias_target(live_id))
+    {
+        return false
+    }
+    wire.put_u64_le(mut dst, off, transient_id)
+    wire.put_u64_le(mut dst, off + 8u64, live_id)
+    true
+}

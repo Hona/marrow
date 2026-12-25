@@ -2302,7 +2302,8 @@ pub shareable service WorldRead {
     /// Returns `(xp_level, xp_progress, xp_total)` for `player_id` (zeros when absent).
     fn player_xp(_player_id: u32) -> (i32, f32, i32)
     /// Copies up to `out.len()` passenger entity IDs currently riding `vehicle` in seat order
-    /// and returns the number of IDs written.
+    /// and returns the number of IDs written. Accepts a transient handle returned by
+    /// `WorldWrite.spawn_entity` once the host drains the spawn command and mirrors the entity.
     fn entity_passengers(vehicle: ai.EntityId, mut out: [ai.EntityId]) -> u32
     /// Returns the latest server-sampled movement input for `rider` (`ServerPlayer.getLastClientInput()`),
     /// or `rider_input_empty()` when `rider` is absent or not a player.
@@ -2320,8 +2321,11 @@ pub shareable service WorldRead {
     fn player_effects(player_id: u32, mut out: [ActiveEffect]) -> u32
     /// Returns the latest mirrored state of `entity` (players included), or `.None` when it is null,
     /// unknown, or not mirrored: on a client, outside what the client has loaded. Ids come from
-    /// `entity_query_box`, `player_entity`, `PlayerVitals.target_entity` and the like. An entity spawned by
-    /// `WorldWrite.spawn_entity` is not known under its returned id until the host mirrors it.
+    /// `entity_query_box`, `player_entity`, `PlayerVitals.target_entity`, `WorldWrite.spawn_entity`,
+    /// or `WorldWrite.drop_item`. On the server or integrated host that spawned it, a transient
+    /// `spawn_entity` or `drop_item` handle returns `.None` during the brief same-tick window before
+    /// the host drains the spawn command, then resolves to the mirrored entity until it is removed
+    /// or the world resets.
     fn entity_get(entity: ai.EntityId) -> Option<EntityInfo>
     /// Returns how the `WorldWrite.act` deeds of `player_id` went and what the sky above is like (see
     /// `Senses`), or `.None` when absent or not yet known. Pass `LOCAL_PLAYER_ID` (`0`) for the
@@ -3723,6 +3727,13 @@ pub shareable service WorldWrite {
     /// `BlockState` ID, `marrow.mod_block_state(def_idx)` = 0-based `MCNT` mod block definition index).
     fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32)
     /// Spawns an entity of archetype `def_id` at `pos` in `dim` with bounds `(half_w, height)` and `max_hp`.
+    /// On a live host, returns a transient handle (generation `0x8000_0000`) immediately. Queued
+    /// writes (`entity_mount`, `entity_set_pose`, `entity_set_velocity`, `entity_despawn`) accept it
+    /// right away. Once the host drains the spawn command and mirrors the entity (next server tick),
+    /// the same handle also works for mirror-backed reads (`entity_get`, `entity_passengers`,
+    /// `entity_uuid`, `entity_custom_name`, `entity_target`, `entity_item`, `entity_item_details`),
+    /// `entity_dismount`, and `apply_damage` on the server or integrated host that spawned it, until
+    /// the entity is removed or the world resets.
     fn spawn_entity(def_id: u32, dim: i32, pos: Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId
     /// Applies `amount` damage of `damage_type` from `attacker` to `target` and returns the resolved `DamageEvent`.
     /// In live sessions without entity mirroring, targeting a
@@ -3736,6 +3747,10 @@ pub shareable service WorldWrite {
     /// Sets the cursor-held carried stack of `player_id` to `stack`; returns `true` when the player exists.
     fn set_carried(player_id: u32, stack: StackHandle) -> bool
     /// Spawns a dropped item entity carrying `stack` at `(dim, pos)` and returns its entity handle.
+    /// On a live host, the returned transient handle binds to the spawned item entity (or the first
+    /// spawned stack when `stack.amount` exceeds the item's max stack size) once the host drains the
+    /// command and mirrors it, so subsequent reads and writes accept it until removal or world reset.
+    /// Drops queued during timeline coalesce or forecast mode are aggregated without a per-call alias.
     fn drop_item(dim: i32, pos: Vec3d, stack: resource.ResourceStack) -> ai.EntityId
     /// Inserts (`signed_delta > 0`) or extracts (`signed_delta < 0`) `key` through `face` at `(dim, x, y, z)`.
     /// A vanilla container with sided access (a furnace, brewing stand, or shulker box) needs a real

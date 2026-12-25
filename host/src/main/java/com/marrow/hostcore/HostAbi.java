@@ -920,7 +920,7 @@ public final class HostAbi {
     public static final int CMD_BLOCK_BATCH = 8;
     /** 16 B header + count * 24 B entries: target:u8, dim_or_player:u8, count:u16, pad:u32, pos64:u64. */
     public static final int CMD_INVENTORY_DELTA = 9;
-    /** 16 B header + count * 16 B ResourceStack: dim:i16, count:u16, vel_packed:u32, pos64:u64. */
+    /** 16 B header + count * 16 B ResourceStack: dim:i16, count:u16, vel_packed:u32, pos64:u64. Flags: bit 0 appends a trailing 8 B transient entity_id:u64 bound to the first spawned ItemEntity when count == 1. */
     public static final int CMD_DROP_ITEMS = 10;
     /** 16 B: player:u16, screen:u16, dim:i32, pos64:u64. Flags: bit 0 open, bit 1 also close the vanilla container screen; without bit 0, bit 2 presses Respawn, bit 3 presses Leave Bed, and bit 4 carries a 16+N B sign/book editor action (op:u16, index:u16, text_len:u32, screen_gen:u64, utf8[N]) without changing screen state. */
     public static final int CMD_OPEN_SCREEN = 11;
