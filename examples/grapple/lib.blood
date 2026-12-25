@@ -1,0 +1,714 @@
+namespace grapple
+
+// Sandbox-clean grappling hook example mod (`grapple:grappling_hook`).
+//
+// Right-clicking raycasts forward via `WorldRead.raycast_shapes`, latches onto
+// a solid block collision shape, pulls the player via `WorldWrite.player_set_move`
+// (never `entity_set_velocity`, which rejects players), and draws a taut
+// camera-relative 3D rope via `Gpu.beam_draw`.
+
+/// Canonical mod namespace (`grapple`).
+pub const MOD_ID: str = "grapple"
+
+/// Registry path for `grapple:grappling_hook`.
+pub const ITEM_GRAPPLING_HOOK: str = "grappling_hook"
+
+/// Maximum raycast reach in blocks.
+pub const MAX_RANGE: f32 = 32.0f32
+
+/// Target pull speed in blocks per server tick.
+pub const PULL_SPEED: f64 = 1.35f64
+
+/// Hard upper bound on total pull velocity magnitude in blocks per tick.
+pub const MAX_SPEED: f64 = 1.85f64
+
+/// Small upward velocity lift (blocks per tick) to counter gravity and clear ledges.
+pub const UPWARD_LIFT: f64 = 0.22f64
+
+/// Distance from the anchor (in blocks) at which the hook automatically releases.
+pub const ARRIVE_DIST: f64 = 2.0f64
+
+/// Maximum tether distance (in blocks) before releasing after a teleport or knockback.
+pub const MAX_TETHER_DIST: f64 = 48.0f64
+
+/// Maximum active latch duration in server ticks (4 seconds at 20 TPS).
+pub const MAX_LATCH_TICKS: u32 = 80u32
+
+/// Maximum number of concurrent latched players tracked without heap allocation.
+pub const MAX_LATCHES: u64 = 16u64
+
+/// Taut 3D rope width in world blocks (`marrow.BEAM_WORLD_WIDTH`).
+pub const ROPE_WIDTH_BLOCKS: f32 = 0.08f32
+
+/// Canonical `0xRRGGBBAA` rope color at the player hand endpoint (warm hemp rope).
+pub const ROPE_RGBA_START: u32 = 0xC8A26BFFu32
+
+/// Canonical `0xRRGGBBAA` rope color at the anchored iron hook endpoint.
+pub const ROPE_RGBA_END: u32 = 0x8F9BA8FFu32
+
+priv const HOOK_ID_ITEM_ACTION: u16 = 35u16
+priv const DEFAULT_EYE_HEIGHT: f64 = 1.62f64
+priv const DEG_TO_RAD: f64 = 0.017453292519943295f64
+priv const MIN_PULL_SPEED: f64 = 0.55f64
+priv const PULL_TAPER: f64 = 0.45f64
+priv const FIRST_PERSON_EYE_DIST_SQ: f64 = 2.25f64
+
+/// One active grappling hook tether anchored in a world dimension.
+@derive(Copy, Eq)
+pub struct GrappleLatch {
+    /// `true` while this slot holds an active tether.
+    pub active: bool
+    /// Latched player entity ID (`0` for the local-player sentinel).
+    pub player_id: u32
+    /// Dimension identifier where the anchor block lives.
+    pub dim: i32
+    /// Hand ordinal used to fire the hook (`0` main hand, `1` offhand).
+    pub hand: u8
+    /// Remaining server ticks before automatic timeout release.
+    pub ticks_left: u32
+    /// Anchor world-space X coordinate.
+    pub anchor_x: f64
+    /// Anchor world-space Y coordinate.
+    pub anchor_y: f64
+    /// Anchor world-space Z coordinate.
+    pub anchor_z: f64
+}
+
+/// Fixed-capacity resident state anchored via `marrow.state_claim`.
+@derive(Copy)
+pub struct GrappleState {
+    /// Fixed slot table of active player latches.
+    pub latches: [GrappleLatch; 16]
+}
+
+/// Returns an inactive, zeroed `GrappleLatch`.
+@budget(max_heap_allocs: 0)
+pub fn empty_latch() -> GrappleLatch {
+    GrappleLatch {
+        active: false,
+        player_id: 0u32,
+        dim: 0i32,
+        hand: 0u8,
+        ticks_left: 0u32,
+        anchor_x: 0.0f64,
+        anchor_y: 0.0f64,
+        anchor_z: 0.0f64,
+    }
+}
+
+/// Returns an empty `GrappleState` with all 16 latch slots inactive.
+@budget(max_heap_allocs: 0)
+pub fn GrappleState.new() -> GrappleState {
+    GrappleState {
+        latches: [empty_latch(); 16],
+    }
+}
+
+/// Returns the canonical `XXH64` content hash for `grapple:grappling_hook`.
+pub fn grappling_hook_id() -> u64 {
+    content.id_hash(MOD_ID, ITEM_GRAPPLING_HOOK)
+}
+
+/// Builds the declarative `ItemDef` for `grapple:grappling_hook` (`max_stack = 1`).
+pub fn grappling_hook_item_def() -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        max_stack: 1u16,
+        durability: 0u32,
+        rarity: content.RARITY_UNCOMMON,
+        category: content.ITEM_TOOL,
+        attack_dmg: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 1.0f32,
+        harvest_tier: 0u8,
+        enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE,
+        armor_pts: 0.0f32,
+        toughness: 0.0f32,
+        knockback_res: 0.0f32,
+        energy_cap: 0u64,
+        nutrition: 0u16,
+        saturation: 0.0f32,
+        flags: content.ITEM_CONSUME_USE_CLIENT | content.ITEM_CONSUME_USE_ON_CLIENT,
+        block_id: 0u32,
+        model_id: 1u32,
+        tab_id: 1u32,
+    }
+}
+
+/// Registers `grapple:grappling_hook` into `builder` for automatic `MCNT` export during `marrow fuse --compile`.
+pub fn register_content(mut builder: content.ContentPackBuilder) {
+    content.ContentPackBuilder.add_item(mut builder, MOD_ID, ITEM_GRAPPLING_HOOK, grappling_hook_item_def())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vec3_is_finite(v: marrow.Vec3d) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sanitize_eye_height(raw: Option<f32>) -> f64 {
+    match raw {
+        .Some(h) => {
+            if std.f32.is_finite(h) {
+                clamp_f64(h.to_f64(), 0.2f64, 3.0f64)
+            } else {
+                DEFAULT_EYE_HEIGHT
+            }
+        },
+        .None => DEFAULT_EYE_HEIGHT,
+    }
+}
+
+/// Converts Minecraft yaw and pitch angles (degrees) into a unit forward direction vector.
+///
+/// Returns `.None` when either angle is `NaN` or infinite.
+@budget(max_heap_allocs: 0)
+pub fn look_dir_from_angles(yaw_deg: f32, pitch_deg: f32) -> Option<marrow.Vec3d> {
+    if !std.f32.is_finite(yaw_deg) || !std.f32.is_finite(pitch_deg) {
+        return .None
+    }
+    let pitch_clamped: f64 = clamp_f64(pitch_deg.to_f64(), -90.0f64, 90.0f64)
+    let yaw_rad: f64 = yaw_deg.to_f64() * DEG_TO_RAD
+    let pitch_rad: f64 = pitch_clamped * DEG_TO_RAD
+    if !std.f64.is_finite(yaw_rad) || !std.f64.is_finite(pitch_rad) {
+        return .None
+    }
+    let cp: f64 = std.f64.cos(pitch_rad)
+    let sp: f64 = std.f64.sin(pitch_rad)
+    let sy: f64 = std.f64.sin(yaw_rad)
+    let cy: f64 = std.f64.cos(yaw_rad)
+    let dx: f64 = -sy * cp
+    let dy: f64 = -sp
+    let dz: f64 = cy * cp
+    let len_sq: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(len_sq) || !(len_sq > 1.0e-12f64) {
+        return .None
+    }
+    let inv: f64 = 1.0f64 / std.f64.sqrt(len_sq)
+    let out: marrow.Vec3d = marrow.Vec3d { x: dx * inv, y: dy * inv, z: dz * inv }
+    if !vec3_is_finite(out) {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Computes a clamped, `NaN`-safe pull velocity `(vx, vy, vz)` in blocks per tick.
+///
+/// Returns `.None` when inputs are non-finite, the player has arrived (`dist <= ARRIVE_DIST`),
+/// or the player is past `MAX_TETHER_DIST`.
+@budget(max_heap_allocs: 0)
+pub fn compute_pull_velocity(
+    from: marrow.Vec3d,
+    anchor: marrow.Vec3d,
+    pull_speed: f64,
+    upward_lift: f64,
+    max_speed: f64,
+) -> Option<(f32, f32, f32)> {
+    if !vec3_is_finite(from) || !vec3_is_finite(anchor) {
+        return .None
+    }
+    if !std.f64.is_finite(pull_speed) || !std.f64.is_finite(upward_lift) || !std.f64.is_finite(max_speed) {
+        return .None
+    }
+    if !(pull_speed > 0.0f64) || !(max_speed > 0.0f64) {
+        return .None
+    }
+    let dx: f64 = anchor.x - from.x
+    let dy: f64 = anchor.y - from.y
+    let dz: f64 = anchor.z - from.z
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || !std.f64.is_finite(dz) {
+        return .None
+    }
+    if std.f64.abs(dx) > MAX_TETHER_DIST || std.f64.abs(dy) > MAX_TETHER_DIST || std.f64.abs(dz) > MAX_TETHER_DIST {
+        return .None
+    }
+    let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(dist_sq) {
+        return .None
+    }
+    if dist_sq <= ARRIVE_DIST * ARRIVE_DIST || dist_sq > MAX_TETHER_DIST * MAX_TETHER_DIST {
+        return .None
+    }
+    let dist: f64 = std.f64.sqrt(dist_sq)
+    if !std.f64.is_finite(dist) || !(dist > 0.0f64) {
+        return .None
+    }
+    let tapered: f64 = clamp_f64(dist * PULL_TAPER, MIN_PULL_SPEED, pull_speed)
+    let inv: f64 = tapered / dist
+    let vx: f64 = dx * inv
+    let vy: f64 = dy * inv + upward_lift
+    let vz: f64 = dz * inv
+    let spd_sq: f64 = vx * vx + vy * vy + vz * vz
+    if !std.f64.is_finite(spd_sq) {
+        return .None
+    }
+    let cap_sq: f64 = max_speed * max_speed
+    if spd_sq > cap_sq {
+        let scale: f64 = max_speed / std.f64.sqrt(spd_sq)
+        vx = vx * scale
+        vy = vy * scale
+        vz = vz * scale
+    }
+    let fx: f32 = clamp_f64(vx, -max_speed, max_speed).to_f32()
+    let fy: f32 = clamp_f64(vy, -max_speed, max_speed).to_f32()
+    let fz: f32 = clamp_f64(vz, -max_speed, max_speed).to_f32()
+    if !std.f32.is_finite(fx) || !std.f32.is_finite(fy) || !std.f32.is_finite(fz) {
+        return .None
+    }
+    .Some((fx, fy, fz))
+}
+
+/// Builds a camera-relative `BeamSegment` for a taut rope using `f64` subtraction before narrowing to `f32`.
+///
+/// Returns `.None` when any coordinate is non-finite or the segment is degenerate.
+@budget(max_heap_allocs: 0)
+pub fn build_rope_segment(
+    cam: marrow.CameraPose,
+    start_world: marrow.Vec3d,
+    anchor_world: marrow.Vec3d,
+    rgba_start: u32,
+    rgba_end: u32,
+) -> Option<marrow.BeamSegment> {
+    if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
+        return .None
+    }
+    if !vec3_is_finite(start_world) || !vec3_is_finite(anchor_world) {
+        return .None
+    }
+    let sx: f32 = (start_world.x - cam.x).to_f32()
+    let sy: f32 = (start_world.y - cam.y).to_f32()
+    let sz: f32 = (start_world.z - cam.z).to_f32()
+    let ex: f32 = (anchor_world.x - cam.x).to_f32()
+    let ey: f32 = (anchor_world.y - cam.y).to_f32()
+    let ez: f32 = (anchor_world.z - cam.z).to_f32()
+    if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) || !std.f32.is_finite(sz)
+        || !std.f32.is_finite(ex) || !std.f32.is_finite(ey) || !std.f32.is_finite(ez)
+    {
+        return .None
+    }
+    let dx: f64 = (ex - sx).to_f64()
+    let dy: f64 = (ey - sy).to_f64()
+    let dz: f64 = (ez - sz).to_f64()
+    let len_sq: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(len_sq) || !(len_sq > 1.0e-6f64) {
+        return .None
+    }
+    .Some(marrow.BeamSegment {
+        rel_start: [sx, sy, sz],
+        width: ROPE_WIDTH_BLOCKS,
+        rel_end: [ex, ey, ez],
+        glow_or_dash: 0.0f32,
+        rgba_start: marrow.pack_rgba_le(rgba_start),
+        rgba_end: marrow.pack_rgba_le(rgba_end),
+        uv_flags: [marrow.BEAM_WORLD_WIDTH, 0u16, 0u16, 0u16],
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rope_start_world(
+    cam: marrow.CameraPose,
+    player_pose: Option<(marrow.Vec3d, f32, f32)>,
+    hand: u8,
+) -> marrow.Vec3d {
+    let side_sign: f64 = if hand == 1u8 { -1.0f64 } else { 1.0f64 }
+    let use_first_person: bool = match player_pose {
+        .None => true,
+        .Some((pos, _yaw, _pitch)) => {
+            if !vec3_is_finite(pos) {
+                true
+            } else {
+                let dx: f64 = cam.x - pos.x
+                let dy: f64 = cam.y - (pos.y + DEFAULT_EYE_HEIGHT)
+                let dz: f64 = cam.z - pos.z
+                let d2: f64 = dx * dx + dy * dy + dz * dz
+                std.f64.is_finite(d2) && d2 < FIRST_PERSON_EYE_DIST_SQ
+            }
+        },
+    }
+    if use_first_person {
+        let yaw_rad: f64 = if std.f32.is_finite(cam.yaw) { cam.yaw.to_f64() * DEG_TO_RAD } else { 0.0f64 }
+        let sy: f64 = std.f64.sin(yaw_rad)
+        let cy: f64 = std.f64.cos(yaw_rad)
+        // Right vector in Minecraft XZ plane: forward = (-sin, cos), right = (-cos, -sin).
+        let rx: f64 = -cy * side_sign
+        let rz: f64 = -sy * side_sign
+        let fx: f64 = -sy
+        let fz: f64 = cy
+        return marrow.Vec3d {
+            x: cam.x + fx * 0.45f64 + rx * 0.30f64,
+            y: cam.y - 0.28f64,
+            z: cam.z + fz * 0.45f64 + rz * 0.30f64,
+        }
+    }
+    let .Some((pos, yaw, _pitch)) = player_pose else {
+        return marrow.Vec3d { x: cam.x, y: cam.y - 0.28f64, z: cam.z }
+    }
+    let yaw_rad: f64 = if std.f32.is_finite(yaw) { yaw.to_f64() * DEG_TO_RAD } else { 0.0f64 }
+    let rx: f64 = -std.f64.cos(yaw_rad) * side_sign
+    let rz: f64 = -std.f64.sin(yaw_rad) * side_sign
+    marrow.Vec3d {
+        x: pos.x + rx * 0.32f64,
+        y: pos.y + 1.15f64,
+        z: pos.z + rz * 0.32f64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_latch_idx(st: GrappleState, player_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < MAX_LATCHES {
+        if st.latches[i].active && st.latches[i].player_id == player_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn store_latch(mut st: GrappleState, latch: GrappleLatch) -> bool {
+    if find_latch_idx(st, latch.player_id) is .Some(idx) {
+        st.latches[idx] = latch
+        return true
+    }
+    let i: u64 = 0u64
+    while i < MAX_LATCHES {
+        if !st.latches[i].active {
+            st.latches[i] = latch
+            return true
+        }
+        i += 1u64
+    }
+    // Evict the oldest latch (fewest remaining ticks) when all 16 slots are full.
+    let best: u64 = 0u64
+    let j: u64 = 1u64
+    while j < MAX_LATCHES {
+        if st.latches[j].ticks_left < st.latches[best].ticks_left {
+            best = j
+        }
+        j += 1u64
+    }
+    st.latches[best] = latch
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn release_latch_for(mut st: GrappleState, player_id: u32) -> bool {
+    if find_latch_idx(st, player_id) is .Some(idx) {
+        st.latches[idx] = empty_latch()
+        return true
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ignored_item_action(flags: u32) -> bool {
+    let ignore_mask: u32 = marrow.EV_FLAG_ENTITY_INTERACT
+        | marrow.EV_FLAG_ITEM_FINISH_USE
+        | marrow.EV_FLAG_ITEM_USE_TICK
+        | marrow.EV_FLAG_ITEM_RELEASE_USE
+        | marrow.EV_FLAG_ITEM_STACK_ON_ME
+        | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
+    (flags & ignore_mask) != 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_player_releasing_vitals(v: marrow.PlayerVitals) -> bool {
+    let stop_mask: u32 = marrow.PLAYER_FLAG_SNEAKING
+        | marrow.PLAYER_FLAG_DEAD
+        | marrow.PLAYER_FLAG_SLEEPING
+    (v.flags & stop_mask) != 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_beam_segment() -> marrow.BeamSegment {
+    marrow.BeamSegment {
+        rel_start: [0.0f32, 0.0f32, 0.0f32],
+        width: 0.0f32,
+        rel_end: [0.0f32, 0.0f32, 0.0f32],
+        glow_or_dash: 0.0f32,
+        rgba_start: 0u32,
+        rgba_end: 0u32,
+        uv_flags: [0u16, 0u16, 0u16, 0u16],
+    }
+}
+
+/// Returns the active `GrappleLatch` for `player_id`, or `.None` when not latched.
+pub fn active_latch_for(player_id: u32) -> Option<GrappleLatch> needs { marrow.Core } {
+    if marrow.Core.state_handle_get() == 0u64 {
+        return .None
+    }
+    match marrow.state_try_claim<GrappleState>() {
+        .Ready { lease } => {
+            let found: Option<GrappleLatch> = match find_latch_idx(lease.value, player_id) {
+                .Some(idx) => .Some(lease.value.latches[idx]),
+                .None => .None,
+            }
+            marrow.state_release<GrappleState>(move lease)
+            found
+        },
+        .Busy | .Missing => .None,
+    }
+}
+
+/// Initializes the grapple mod with zero idle allocations.
+pub fn on_init() needs { marrow.Core } {
+    let _ = marrow.Core.state_handle_get()
+}
+
+/// Drops resident grapple state before shutdown or hot reload.
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop<GrappleState>()
+}
+
+/// Releases all active grappling hook latches when a world loads.
+pub fn on_world_load() needs { marrow.Core } {
+    if marrow.Core.state_handle_get() == 0u64 {
+        return
+    }
+    match marrow.state_try_claim<GrappleState>() {
+        .Ready { lease } => {
+            let l: marrow.StateLease<GrappleState> = move lease
+            l.value = GrappleState.new()
+            marrow.state_release<GrappleState>(move l)
+        },
+        .Busy | .Missing => {},
+    }
+}
+
+/// Releases the departing player's active grappling hook latch.
+pub fn on_player_leave() -> bool needs { marrow.Core } {
+    if marrow.Core.state_handle_get() == 0u64 {
+        return false
+    }
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    match marrow.state_try_claim<GrappleState>() {
+        .Ready { lease } => {
+            let l: marrow.StateLease<GrappleState> = move lease
+            let released: bool = release_latch_for(mut l.value, ev.player_id)
+            marrow.state_release<GrappleState>(move l)
+            released
+        },
+        .Busy | .Missing => false,
+    }
+}
+
+/// Handles right-click use of `grapple:grappling_hook`: toggles off an existing latch,
+/// or raycasts forward up to `MAX_RANGE` blocks and latches onto a solid block hit.
+pub fn on_item_action() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.item_hash != grappling_hook_id() {
+        return false
+    }
+    if ev.hook_id != 0u16 && ev.hook_id != HOOK_ID_ITEM_ACTION {
+        return false
+    }
+    if is_ignored_item_action(ev.flags) {
+        return false
+    }
+    let .Some(lease) = marrow.state_claim<GrappleState>() { GrappleState.new() } else {
+        return false
+    }
+    let l: marrow.StateLease<GrappleState> = move lease
+    // Re-clicking while latched releases cleanly.
+    if release_latch_for(mut l.value, ev.player_id) {
+        marrow.state_release<GrappleState>(move l)
+        marrow.Core.cancel_event()
+        return true
+    }
+    // Sneaking suppresses firing a new latch.
+    if (ev.flags & 1u32) != 0u32 {
+        marrow.state_release<GrappleState>(move l)
+        return false
+    }
+    if marrow.WorldRead.player_vitals(ev.player_id) is .Some(v) {
+        if is_player_releasing_vitals(v) {
+            marrow.state_release<GrappleState>(move l)
+            return false
+        }
+    }
+    let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(ev.player_id) else {
+        marrow.state_release<GrappleState>(move l)
+        return false
+    }
+    if !vec3_is_finite(pos) {
+        marrow.state_release<GrappleState>(move l)
+        return false
+    }
+    let .Some(dir) = look_dir_from_angles(yaw, pitch) else {
+        marrow.state_release<GrappleState>(move l)
+        return false
+    }
+    let eye_h: f64 = sanitize_eye_height(marrow.WorldRead.player_eye_height(ev.player_id))
+    let origin: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + eye_h, z: pos.z }
+    if !vec3_is_finite(origin) {
+        marrow.state_release<GrappleState>(move l)
+        return false
+    }
+    let .Some(hit) = marrow.WorldRead.raycast_shapes(ev.dim, origin, dir, MAX_RANGE, marrow.RAYCAST_COLLISION) else {
+        marrow.state_release<GrappleState>(move l)
+        return false
+    }
+    if hit.block_id == 0u32 || !vec3_is_finite(hit.hit_pos) || !std.f32.is_finite(hit.dist) {
+        marrow.state_release<GrappleState>(move l)
+        return false
+    }
+    if !(hit.dist > 0.0f32) || hit.dist > MAX_RANGE + 0.01f32 {
+        marrow.state_release<GrappleState>(move l)
+        return false
+    }
+    let chest: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + eye_h * 0.65f64, z: pos.z }
+    let .Some((vx, vy, vz)) = compute_pull_velocity(chest, hit.hit_pos, PULL_SPEED, UPWARD_LIFT, MAX_SPEED) else {
+        marrow.state_release<GrappleState>(move l)
+        return false
+    }
+    let latch: GrappleLatch = GrappleLatch {
+        active: true,
+        player_id: ev.player_id,
+        dim: ev.dim,
+        hand: if ev.hand == 1u8 { 1u8 } else { 0u8 },
+        ticks_left: MAX_LATCH_TICKS,
+        anchor_x: hit.hit_pos.x,
+        anchor_y: hit.hit_pos.y,
+        anchor_z: hit.hit_pos.z,
+    }
+    let _stored: bool = store_latch(mut l.value, latch)
+    marrow.state_release<GrappleState>(move l)
+    let move_flags: u32 = marrow.MOVE_SET_THRUST | marrow.MOVE_NO_FALL_DAMAGE
+    let _moved: bool = marrow.WorldWrite.player_set_move(
+        ev.player_id,
+        move_flags,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        vx,
+        vy,
+        vz,
+    )
+    marrow.Core.cancel_event()
+    true
+}
+
+/// Advances all active grappling hook latches, applying clamped pull velocity and
+/// releasing on arrival, sneak, death, dimension change, missing player, or timeout.
+pub fn on_server_tick() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if marrow.Core.state_handle_get() == 0u64 {
+        return 0u32
+    }
+    let l: marrow.StateLease<GrappleState> = match marrow.state_try_claim<GrappleState>() {
+        .Ready { lease } => move lease,
+        .Busy | .Missing => return 0u32,
+    }
+    let pulled: u32 = 0u32
+    let move_flags: u32 = marrow.MOVE_SET_THRUST | marrow.MOVE_NO_FALL_DAMAGE
+    let i: u64 = 0u64
+    while i < MAX_LATCHES {
+        let cur: GrappleLatch = l.value.latches[i]
+        if cur.active {
+            if cur.ticks_left == 0u32 {
+                l.value.latches[i] = empty_latch()
+                i += 1u64
+                continue
+            }
+            let next_ticks: u32 = cur.ticks_left - 1u32
+            if next_ticks == 0u32 {
+                l.value.latches[i] = empty_latch()
+                i += 1u64
+                continue
+            }
+            if marrow.WorldRead.player_dim(cur.player_id) != cur.dim {
+                l.value.latches[i] = empty_latch()
+                i += 1u64
+                continue
+            }
+            if marrow.WorldRead.player_vitals(cur.player_id) is .Some(v) {
+                if is_player_releasing_vitals(v) {
+                    l.value.latches[i] = empty_latch()
+                    i += 1u64
+                    continue
+                }
+            }
+            let .Some((pos, _yaw, _pitch)) = marrow.WorldRead.player_pose(cur.player_id) else {
+                l.value.latches[i] = empty_latch()
+                i += 1u64
+                continue
+            }
+            let eye_h: f64 = sanitize_eye_height(marrow.WorldRead.player_eye_height(cur.player_id))
+            let chest: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + eye_h * 0.65f64, z: pos.z }
+            let anchor: marrow.Vec3d = marrow.Vec3d { x: cur.anchor_x, y: cur.anchor_y, z: cur.anchor_z }
+            let .Some((vx, vy, vz)) = compute_pull_velocity(chest, anchor, PULL_SPEED, UPWARD_LIFT, MAX_SPEED) else {
+                l.value.latches[i] = empty_latch()
+                i += 1u64
+                continue
+            }
+            l.value.latches[i].ticks_left = next_ticks
+            let _moved: bool = marrow.WorldWrite.player_set_move(
+                cur.player_id,
+                move_flags,
+                0.0f32,
+                0.0f32,
+                0.0f32,
+                vx,
+                vy,
+                vz,
+            )
+            pulled += 1u32
+        }
+        i += 1u64
+    }
+    marrow.state_release<GrappleState>(move l)
+    pulled
+}
+
+/// Renders a taut 3D rope segment for every active latch in the camera's dimension.
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
+    if marrow.Core.state_handle_get() == 0u64 {
+        return 0u32
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
+        return 0u32
+    }
+    let snap: GrappleState = match marrow.state_try_claim<GrappleState>() {
+        .Ready { lease } => {
+            let copy: GrappleState = lease.value
+            marrow.state_release<GrappleState>(move lease)
+            copy
+        },
+        .Busy | .Missing => return 0u32,
+    }
+    let segs: [marrow.BeamSegment; 16] = [zero_beam_segment(); 16]
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < MAX_LATCHES {
+        let cur: GrappleLatch = snap.latches[i]
+        if cur.active && cur.dim == cam.dim {
+            let pose: Option<(marrow.Vec3d, f32, f32)> = marrow.WorldRead.player_pose(cur.player_id)
+            let start_w: marrow.Vec3d = rope_start_world(cam, pose, cur.hand)
+            let anchor_w: marrow.Vec3d = marrow.Vec3d { x: cur.anchor_x, y: cur.anchor_y, z: cur.anchor_z }
+            if build_rope_segment(cam, start_w, anchor_w, ROPE_RGBA_START, ROPE_RGBA_END) is .Some(seg) {
+                segs[count] = seg
+                count += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if count > 0u64 {
+        marrow.Gpu.beam_draw(segs[0u64..count], false)
+    }
+    count.to_u32()
+}

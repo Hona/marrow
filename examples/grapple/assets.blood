@@ -1,0 +1,80 @@
+namespace grapple
+
+// Pure-Blood 16x16 pixel-art texture and auto-exported companion `.clot` builder
+// for `grapple:grappling_hook`.
+//
+// Repository CI forbids tracked `.png` files outside `tests/e2e/snapshots/`,
+// `assets/brand/`, and `site/public/` web icons, so `examples/grapple` follows
+// `examples/ember` and encodes its 16x16 RGBA8 PNG directly into the companion
+// `.clot` harvested automatically by `marrow fuse --compile` (while
+// `marrow dev --mock-agent-run grapple` writes the identical PNG to disk under
+// `.marrow/dev/grapple/assets/grapple/textures/item/grappling_hook.png`).
+
+/// VFS path for the `grapple:grappling_hook` 16x16 item texture.
+pub const TEX_GRAPPLING_HOOK_PATH: str = "assets/grapple/textures/item/grappling_hook.png"
+
+priv fn hook_pixel(ch: u8) -> (u8, u8, u8, u8) {
+    if ch == 'K' { (0x26u8, 0x29u8, 0x2Eu8, 0xFFu8) }
+    else if ch == 'D' { (0x4Cu8, 0x52u8, 0x5Cu8, 0xFFu8) }
+    else if ch == 'M' { (0x82u8, 0x8Bu8, 0x96u8, 0xFFu8) }
+    else if ch == 'L' { (0xC0u8, 0xC8u8, 0xD2u8, 0xFFu8) }
+    else if ch == 'H' { (0xECu8, 0xF2u8, 0xF8u8, 0xFFu8) }
+    else if ch == 'B' { (0x3Bu8, 0x27u8, 0x13u8, 0xFFu8) }
+    else if ch == 'r' { (0x70u8, 0x4Bu8, 0x24u8, 0xFFu8) }
+    else if ch == 'R' { (0xA8u8, 0x77u8, 0x3Eu8, 0xFFu8) }
+    else if ch == 'T' { (0xD1u8, 0x9Fu8, 0x5Du8, 0xFFu8) }
+    else if ch == 'C' { (0xEBu8, 0xC8u8, 0x8Cu8, 0xFFu8) }
+    else { (0u8, 0u8, 0u8, 0u8) }
+}
+
+/// Encodes the crisp 16x16 RGBA8 iron grappling hook and coiled hemp rope texture as a PNG.
+pub fn grappling_hook_png() -> Vec<u8> {
+    let rows: Vec<str> = [
+        ".......KKKK.KKK.",
+        "......KHLLLKHLK.",
+        ".....KHLDMLHLHK.",
+        ".....KDK.KHLMDK.",
+        "......K.KHLKMDK.",
+        ".......KHLK.KLMK",
+        "......KHLK...KMK",
+        ".....KMLK...KHLK",
+        "....KDLK...KLMK.",
+        "...BKRB....KDK..",
+        "..BTRB.BB...K...",
+        ".BCRB.BTRB......",
+        ".BTRBBRCRB......",
+        ".BRrBTRrB.......",
+        "..BTRrBB........",
+        "...BBB..........",
+    ]
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let row: str = rows[y]
+        let x: u64 = 0u64
+        while x < 16u64 {
+            let (r, g, b, a) = hook_pixel(row.byte(x))
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(a)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    image.encode_png_rgba8_compressed(16u32, 16u32, rgba.view_of(), false)
+}
+
+/// Builds the auto-exported companion `.clot` holding `grapple`'s `MCNT` item
+/// definition (`grapple:grappling_hook`) and 16x16 PNG item texture.
+pub fn build_grapple_companion_clot() -> Vec<u8> {
+    let cb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut cb)
+    let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move cb)
+
+    let clot: pack.ClotBuilder = pack.ClotBuilder.new()
+    let png: Vec<u8> = grappling_hook_png()
+    clot.add_asset(TEX_GRAPPLING_HOOK_PATH, png.view_of())
+    clot.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mcnt.view_of())
+    pack.ClotBuilder.finish(move clot)
+}

@@ -1805,6 +1805,7 @@ pub fn doc_package_summary(pkg: str) -> str {
     else if pkg == "optic" { "Smooth scroll-adjustable zoom and detached freecam mod." }
     else if pkg == "probe" { "Live mod inspector, capability firewall auditor, trap log, and hot-reload drawer." }
     else if pkg == "siphon" { "Showcase factory simulation, logistics, and custom worldgen mod." }
+    else if pkg == "grapple" { "Sandbox-clean grappling hook example mod with shape raycasting, player pull, and 3D rope beam." }
     else if pkg == "prim" { "Zero-dependency Tier 0 shared helpers for bytes, math, text, JSON, paths, RNG, sorting, and voxels." }
     else if pkg == "abi_vtable" { "C ABI header and service vtable contract for dynamically loaded .bmod modules." }
     else if pkg == "glsl" { "Shaderpack parser, GLSL #include preprocessor, properties reader, pass graph compiler, and core-profile upgrader." }
@@ -3698,7 +3699,7 @@ test "docs_all_workspace_packages_have_summaries" {
             .None => { assert false; return },
         }
         let members: Vec<str> = doc_parse_workspace_members(ws_src)
-        assert members.len() == 67u64
+        assert members.len() == 68u64
         let i: u64 = 0u64
         while i < members.len() {
             let m: str = members[i].clone()
