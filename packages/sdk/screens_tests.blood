@@ -162,3 +162,166 @@ test "SimHost covers mod metadata, screen lifecycle, screen stack, host actions,
     }
     sim_close(move s)
 }
+
+test "SimHost scopes gui_screen_id and close_screen by owning mod slot (#937)" {
+    let s = sim_new()
+    let _p1: ai.EntityId = sim_add_player(s, 11u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    sim_set_mod_slot_id(s, 1u16, "extendeddrawers")
+    sim_set_mod_slot_id(s, 2u16, "emi")
+    // Split slot sharing the same mod_id matches via owner_mod_hash.
+    sim_set_mod_slot_id(s, 5u16, "extendeddrawers")
+
+    // 1. Two mods both using screen_id = 1 via open_local_screen.
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert Ui.open_local_screen(1u16)
+        assert Ui.gui_screen_open() && Ui.gui_screen_id() == 1u32
+    }
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert Ui.gui_screen_open()
+        assert Ui.gui_screen_id() == 0u32
+        assert !Ui.open_local_screen(1u16)
+        assert !Ui.close_local_screen()
+        assert !WorldWrite.close_screen(LOCAL_PLAYER_ID)
+        assert !Ui.confirm_open_url("https://marrowmc.com")
+    }
+    sim_set_active_mod_slot(s, 5u16)
+    provide { SimHost(s) } {
+        assert Ui.gui_screen_id() == 1u32
+    }
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert Ui.gui_screen_id() == 1u32
+        assert Ui.close_local_screen()
+        assert !Ui.gui_screen_open() && Ui.gui_screen_id() == 0u32
+    }
+
+    // 2. OPEN_CONFIG stack push/pop with colliding screen_id = 0x4501.
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert Ui.open_local_screen_ex(0x4501u16, SCREEN_FLAG_PAUSE)
+        assert Ui.gui_screen_id() == 0x4501u32
+    }
+    sim_set_screen_event(s, .Some(ScreenLifecycleEvent {
+        kind: SCREEN_EVENT_OPEN_CONFIG,
+        screen_kind: SCREEN_KIND_MARROW,
+        flags: 0u32,
+        width: 0u16,
+        height: 0u16,
+        class_hash: 0u64,
+        parent_class_hash: 0u64,
+        target_mod_hash: prim.id_hash_full("emi"),
+    }))
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert Ui.open_local_screen(0x4501u16)
+        assert Ui.gui_screen_id() == 0x4501u32
+        assert !Ui.is_screen_suspended()
+    }
+    sim_set_screen_event(s, .None)
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert Ui.gui_screen_id() == 0u32
+        assert Ui.is_screen_suspended()
+        assert !Ui.close_local_screen()
+    }
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert Ui.close_local_screen()
+        assert Ui.gui_screen_open() && Ui.gui_screen_id() == 0u32
+    }
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert Ui.gui_screen_id() == 0x4501u32
+        assert !Ui.is_screen_suspended()
+        assert Ui.close_local_screen()
+    }
+
+    // 3. WorldWrite.open_screen rejects 0xFF00+, scopes ownership (including screen_id = 0),
+    //    and isolates WorldWrite.close_screen for both named and unnamed slots.
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert !WorldWrite.open_screen(11u32, 0xFF00u16, 0i32, 0i32, 64i32, 0i32)
+        assert !WorldWrite.open_screen(11u32, 0xFF01u16, 0i32, 0i32, 64i32, 0i32)
+        assert WorldWrite.open_screen(11u32, 1u16, 0i32, 1i32, 64i32, 2i32)
+        assert Ui.gui_screen_id() == 1u32
+    }
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert Ui.gui_screen_id() == 0u32
+        assert !WorldWrite.close_screen(11u32)
+        assert !WorldWrite.close_screen(LOCAL_PLAYER_ID)
+    }
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert WorldWrite.close_screen(11u32)
+        assert !Ui.gui_screen_open()
+    }
+    // Unnamed slots 3 and 4 stay isolated on screen_id = 0 and 1.
+    sim_set_active_mod_slot(s, 3u16)
+    provide { SimHost(s) } {
+        assert WorldWrite.open_screen(11u32, 0u16, 0i32, 0i32, 64i32, 0i32)
+        assert Ui.gui_screen_open() && Ui.gui_screen_id() == 0u32
+    }
+    sim_set_active_mod_slot(s, 4u16)
+    provide { SimHost(s) } {
+        assert !Ui.close_local_screen()
+        assert !WorldWrite.close_screen(11u32)
+    }
+    sim_set_active_mod_slot(s, 3u16)
+    provide { SimHost(s) } {
+        assert WorldWrite.close_screen(11u32)
+    }
+
+    // 4. replace_opening_screen records the winning owner.
+    sim_set_screen_event(s, .Some(ScreenLifecycleEvent {
+        kind: SCREEN_EVENT_OPEN_PRE,
+        screen_kind: SCREEN_KIND_KEY_BINDS,
+        flags: 0u32,
+        width: 0u16,
+        height: 0u16,
+        class_hash: 1u64,
+        parent_class_hash: 0u64,
+        target_mod_hash: 0u64,
+    }))
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert Ui.replace_opening_screen(1u16, 0u32)
+        assert Ui.gui_screen_id() == 1u32
+    }
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert Ui.gui_screen_id() == 0u32
+        assert !Ui.close_local_screen()
+    }
+    sim_set_screen_event(s, .None)
+
+    // 5. Reserved built-in screens (0xFF01, 0xFF02) stay visible to all mods and cannot be closed by mods.
+    for bid in [0xFF01u32, 0xFF02u32] {
+        sim_set_gui_screen(s, true, bid)
+        for slot in [1u16, 2u16] {
+            sim_set_active_mod_slot(s, slot)
+            provide { SimHost(s) } {
+                assert Ui.gui_screen_open() && Ui.gui_screen_id() == bid
+                assert !Ui.close_local_screen()
+                assert !WorldWrite.close_screen(LOCAL_PLAYER_ID)
+                assert !Ui.confirm_open_url("https://marrowmc.com")
+            }
+        }
+    }
+
+    // 6. Unowned vanilla container (open = true, id = 0) and unowned sim_set_gui_screen remain accessible.
+    sim_set_gui_screen(s, true, 0u32)
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert Ui.close_local_screen()
+    }
+    sim_set_gui_screen(s, true, 19u32)
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert Ui.gui_screen_id() == 19u32
+        assert Ui.close_local_screen()
+    }
+    sim_close(move s)
+}

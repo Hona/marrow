@@ -199,30 +199,64 @@ public final class Mc264PillarKPwTest {
         check(ops.encodeTrackedOpenMenu(20, true, 4, 0, false, out, out.length) == 28, "p20 after third close len");
         check(PlayerOpsCodec.le32(out, 8) == 3, "token preserved after read-only preview");
 
-        ScreenFrame open = new ScreenFrame(true, second, 0xFEFF, -1, 0x1234_5678_9ABCL);
-        check(open.equals(ScreenFrame.decode(open.encode())), "MSC1 open round-trips");
-        ScreenFrame openZero = new ScreenFrame(true, second, 0, 0, 0L);
-        check(openZero.equals(ScreenFrame.decode(openZero.encode())), "MSC1 open screenId 0 round-trips");
-        ScreenFrame closed = new ScreenFrame(false, second, 0, 0, 0L);
-        check(closed.equals(ScreenFrame.decode(closed.encode())), "MSC1 close round-trips");
-        ScreenFrame hello = new ScreenFrame(false, 0, 0, 0, 0L);
-        check(hello.equals(ScreenFrame.decode(hello.encode())), "MSC1 hello round-trips");
-        check(ScreenFrame.decode(null) == null && ScreenFrame.decode(new byte[28]) == null, "MSC1 needs its magic");
-        check(ScreenFrame.decode(java.util.Arrays.copyOf(open.encode(), 27)) == null, "MSC1 short frame rejected");
-        check(ScreenFrame.decode(java.util.Arrays.copyOf(open.encode(), 29)) == null, "MSC1 long frame rejected");
-        check(ScreenFrame.decode(new ScreenFrame(true, 0, 5, 0, 0L).encode()) == null, "MSC1 open needs a token");
+        long ownerHash = Xxh64.hash("extendeddrawers");
+        ScreenFrame open = new ScreenFrame(true, second, 0xFEFF, -1, 0x1234_5678_9ABCL, ownerHash);
+        byte[] openBytes = open.encode();
+        check(openBytes.length == 36 && open.equals(ScreenFrame.decode(openBytes)), "MSC1 v2 open round-trips");
+        ScreenFrame openZero = new ScreenFrame(true, second, 0, 0, 0L, 0L);
+        check(openZero.equals(ScreenFrame.decode(openZero.encode())), "MSC1 v2 open screenId 0 round-trips");
+        ScreenFrame closed = new ScreenFrame(false, second, 0, 0, 0L, 0L);
+        check(closed.equals(ScreenFrame.decode(closed.encode())), "MSC1 v2 close round-trips");
+        ScreenFrame hello = new ScreenFrame(false, 0, 0, 0, 0L, 0L);
+        check(hello.equals(ScreenFrame.decode(hello.encode())), "MSC1 v2 hello round-trips");
+        check(ScreenFrame.decode(null) == null && ScreenFrame.decode(new byte[36]) == null, "MSC1 needs its magic");
+        byte[] legacyV1 = java.util.Arrays.copyOf(openBytes, 28);
+        legacyV1[4] = 1;
+        check(ScreenFrame.decode(legacyV1) == null, "MSC1 legacy 28B v1 frame rejected");
+        check(ScreenFrame.decode(java.util.Arrays.copyOf(openBytes, 35)) == null, "MSC1 short frame rejected");
+        check(ScreenFrame.decode(java.util.Arrays.copyOf(openBytes, 37)) == null, "MSC1 long frame rejected");
+        check(ScreenFrame.decode(new ScreenFrame(true, 0, 5, 0, 0L, ownerHash).encode()) == null, "MSC1 open needs a token");
         for (int reserved : new int[] {0xFF00, 0xFF01, 0xFF02, 0xFFFF}) {
-            check(ScreenFrame.decode(new ScreenFrame(true, second, reserved, 0, 0L).encode()) == null,
+            check(ScreenFrame.decode(new ScreenFrame(true, second, reserved, 0, 0L, ownerHash).encode()) == null,
                 "MSC1 reserved screenId " + reserved + " rejected");
         }
-        check(ScreenFrame.decode(new ScreenFrame(false, second, 1, 0, 0L).encode()) == null, "MSC1 close screenId rejected");
-        check(ScreenFrame.decode(new ScreenFrame(false, second, 0, 1, 0L).encode()) == null, "MSC1 close dim rejected");
-        check(ScreenFrame.decode(new ScreenFrame(false, second, 0, 0, 1L).encode()) == null, "MSC1 close pos rejected");
-        for (int at : new int[] {4, 6, 14, 15}) {
+        check(ScreenFrame.decode(new ScreenFrame(false, second, 1, 0, 0L, 0L).encode()) == null, "MSC1 close screenId rejected");
+        check(ScreenFrame.decode(new ScreenFrame(false, second, 0, 1, 0L, 0L).encode()) == null, "MSC1 close dim rejected");
+        check(ScreenFrame.decode(new ScreenFrame(false, second, 0, 0, 1L, 0L).encode()) == null, "MSC1 close pos rejected");
+        check(ScreenFrame.decode(new ScreenFrame(false, second, 0, 0, 0L, ownerHash).encode()) == null, "MSC1 close ownerModHash rejected");
+        for (int at : new int[] {4, 5, 6, 14, 15}) {
             byte[] bad = open.encode();
-            bad[at] = 2;
+            bad[at] = 3;
             check(ScreenFrame.decode(bad) == null, "MSC1 bad byte " + at + " rejected");
         }
+        byte[] badV1 = open.encode();
+        badV1[4] = 1;
+        check(ScreenFrame.decode(badV1) == null, "MSC1 36B v1 version rejected");
+
+        // SUB_SCREEN 32-byte command decoding and validation (including owner_mod_hash).
+        byte[] subCmd = new byte[PlayerOpsCodec.SCREEN_CMD_BYTES];
+        PlayerOpsCodec.putLe16(subCmd, 0, PlayerOpsCodec.SUB_SCREEN);
+        PlayerOpsCodec.putLe16(subCmd, 2, 1);
+        PlayerOpsCodec.putLe32(subCmd, 4, 70_008);
+        PlayerOpsCodec.putLe16(subCmd, 8, 0x4501);
+        PlayerOpsCodec.putLe32(subCmd, 12, -1);
+        PlayerOpsCodec.putLe64(subCmd, 16, 0x1234_5678_9ABCL);
+        PlayerOpsCodec.putLe64(subCmd, 24, ownerHash);
+        check(new ScreenFrame(true, second, 0x4501, -1, 0x1234_5678_9ABCL, ownerHash)
+            .equals(Mc264PlayerOps.decodeScreenCommand(1, subCmd, 0, subCmd.length, second)), "SUB_SCREEN open decodes ownerModHash");
+        check(Mc264PlayerOps.decodeScreenCommand(1, subCmd, 0, 24, second) == null, "SUB_SCREEN 24B rejected");
+        check(Mc264PlayerOps.decodeScreenCommand(1, subCmd, 1, subCmd.length, second) == null, "SUB_SCREEN oob offset rejected");
+        check(Mc264PlayerOps.decodeScreenCommand(2, subCmd, 0, subCmd.length, second) == null, "SUB_SCREEN bad flags rejected");
+        PlayerOpsCodec.putLe16(subCmd, 10, 1);
+        check(Mc264PlayerOps.decodeScreenCommand(1, subCmd, 0, subCmd.length, second) == null, "SUB_SCREEN non-zero pad rejected");
+        PlayerOpsCodec.putLe16(subCmd, 10, 0);
+        PlayerOpsCodec.putLe16(subCmd, 8, 0xFF01);
+        check(Mc264PlayerOps.decodeScreenCommand(1, subCmd, 0, subCmd.length, second) == null, "SUB_SCREEN 0xFF01 rejected");
+        byte[] subClose = new byte[PlayerOpsCodec.SCREEN_CMD_BYTES];
+        check(new ScreenFrame(false, 0, 0, 0, 0L, 0L)
+            .equals(Mc264PlayerOps.decodeScreenCommand(0, subClose, 0, subClose.length, second)), "SUB_SCREEN close decodes");
+        PlayerOpsCodec.putLe64(subClose, 24, ownerHash);
+        check(Mc264PlayerOps.decodeScreenCommand(0, subClose, 0, subClose.length, 0) == null, "SUB_SCREEN close ownerModHash rejected");
         // Bytecode contract (avoids Mc264ScreenHooks.<clinit> on compile-only MARROW_MC264_CP).
         check(methodReferences("com/marrow/mc264/Mc264ScreenHooks.class", "isBlockedForServerScreen",
             "com/marrow/mc264/MarrowPackConsentScreen",

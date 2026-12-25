@@ -3331,6 +3331,7 @@ priv fn rt_reset_live_world_mirror(mut core: RuntimeCore, bh: u64) needs { RtC }
         rt_clear_bridge_terrain_state(mut b_sl17[0u64])
         b_sl17[0u64].sim.gui_screen_open = false
         b_sl17[0u64].sim.gui_screen_id = 0u32
+        marrow.sim_reset_screen_owner_locked(mut b_sl17[0u64].sim)
         b_sl17[0u64].known_item_max_stack.clear()
     }
     core.builtin_screen = 0u16
@@ -3364,6 +3365,7 @@ priv fn rt_sync_bridge_screen_from_frame(mut b: HostBridge, shown: u32, is_clien
                 }
                 b.sim.gui_screen_open = false
                 b.sim.gui_screen_id = 0u32
+                marrow.sim_reset_screen_owner_locked(mut b.sim)
                 rt_screen_stack_reset(mut b.screen_meta)
                 rt_virt_menu_clear(mut b.menu.virt)
             }
@@ -10703,6 +10705,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         b_init_sl57[0u64].marrow_screen_open = false
         b_init_sl57[0u64].marrow_screen_host_acked = false
         b_init_sl57[0u64].active_screen_id = 0u32
+        rt_screen_stack_reset(mut b_init_sl57[0u64].screen_meta)
         b_init_sl57[0u64].port_telem_enabled = false
         b_init_sl57[0u64].port_telem_handle = 0u64
         if (core_sl56[0u64].host_flags & wire.HOST_FLAG_HEADLESS) == 0u32 {

@@ -8689,7 +8689,10 @@ priv fn svc_dispatch_world_write(
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let .Some(pid) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
-        let ok: bool = provide { RuntimeWorldWrite(bh) } { marrow.WorldWrite.close_screen(pid) }
+        let b_bx_cs: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl_cs: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_cs)
+        let ok: bool = rtw_close_screen_for(mut b_sl_cs[0u64], mod_slot, pid)
+        rt_box_put<HostBridge>(bh, move b_bx_cs)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_CHUNK_FORCE {
         if in_bytes.len() != marrow.CHUNK_FORCE_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -9377,7 +9380,7 @@ priv fn svc_dispatch_decoded(
                 let b_sl79: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx79)
                 let stack_before: u64 = b_sl79[0u64].screen_meta.stack.len()
                 let is_srv: bool = b_sl79[0u64].is_server_hook
-                let ok: bool = rtw_close_local_screen(mut b_sl79[0u64])
+                let ok: bool = rtw_close_local_screen_for(mut b_sl79[0u64], mod_slot)
                 let clear_ui: bool = ok
                     && !is_srv
                     && (b_sl79[0u64].screen_meta.clear_focus_pending
@@ -9404,7 +9407,7 @@ priv fn svc_dispatch_decoded(
                 if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
                 let b_bx81: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let b_sl81: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx81)
-                let sid: u32 = b_sl81[0u64].active_screen_id
+                let sid: u32 = rt_gui_screen_id_for(b_sl81[0u64], mod_slot)
                 rt_box_put<HostBridge>(bh, move b_bx81)
                 svc_reply_u32(out_ptr, out_cap, sid)
             } else if op == marrow.OP_UI_SET_CLIPBOARD {

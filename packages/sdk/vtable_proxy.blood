@@ -2606,7 +2606,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn gui_screen_id() -> u32 {
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
-            st.gui_screen_id
+            sim_gui_screen_id_locked(st)
         })
     }
     fn camera_pose() -> CameraPose {
@@ -7466,6 +7466,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        if screen_id >= 0xFF00u16 {
+            return false
+        }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             let .Some(idx) = find_player_idx(st, player_id) else {
                 return false
@@ -7474,6 +7477,15 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let _rec: bool = sim_record_open_menu_locked(mut st, player_id, owner_hash, screen_id, false, true, dim, x, y, z)
             let _keep_idx: u64 = idx
             st.screens.push(ScreenEvent { player_id, screen_id, dim, x, y, z, opened: true })
+            sim_reset_screen_owner_locked(mut st)
+            st.screen_meta.active_screen_owner = st.active_mod_slot.to_u32()
+            st.screen_meta.active_screen_owner_hash = owner_hash
+            st.screen_meta.has_parent_screen = false
+            st.screen_meta.suspended_for_vanilla_child = false
+            st.screen_meta.accept_mod_drop = false
+            st.screen_meta.screen_flags = 0u32
+            st.screen_menu_flags = 0u32
+            st.screen_menu_carried = item_view_empty()
             st.gui_screen_open = true
             st.gui_screen_id = screen_id.to_u32()
             st.cursor_grabbed = false
@@ -7669,6 +7681,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 let prev_flags: u32 = st.screen_meta.screen_flags
                 st.screen_meta.screen_stack.push(st.gui_screen_id)
                 st.screen_meta.screen_stack_flags.push(prev_flags)
+                st.screen_meta.screen_stack_owners.push(st.screen_meta.active_screen_owner)
+                st.screen_meta.screen_stack_owner_hashes.push(st.screen_meta.active_screen_owner_hash)
                 next_flags = (prev_flags & (SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG)) | SCREEN_FLAG_NO_OVERLAYS
                 st.focused_id = ""
                 st.ui_focused_id = 0u64
@@ -7676,6 +7690,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             } else if st.gui_screen_open || st.gui_screen_id != 0u32 {
                 return false
             }
+            st.screen_meta.active_screen_owner = st.active_mod_slot.to_u32()
+            st.screen_meta.active_screen_owner_hash = sim_active_mod_hash_locked(st)
+            st.screen_meta.active_screen_orphaned = false
             st.gui_screen_open = true
             st.gui_screen_id = screen_id.to_u32()
             st.screen_meta.screen_flags = next_flags
@@ -7687,7 +7704,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn close_local_screen() -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            if !sim_screen_open(st) {
+            if !sim_screen_open(st) || st.gui_screen_id >= 0xFF00u32 {
+                return false
+            }
+            if sim_has_mod_screen_locked(st)
+                && !sim_screen_owner_matches_locked(st, st.active_mod_slot.to_u32())
+            {
                 return false
             }
             if st.screen_meta.screen_stack.len() > 0u64 {
@@ -7702,6 +7724,24 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 } else {
                     0u32
                 }
+                let top_owner: u32 = if st.screen_meta.screen_stack_owners.len() >= n {
+                    let ov: u32 = st.screen_meta.screen_stack_owners[n - 1u64]
+                    st.screen_meta.screen_stack_owners.truncate(n - 1u64)
+                    ov
+                } else {
+                    SIM_NO_SCREEN_OWNER
+                }
+                let top_hash: u64 = if st.screen_meta.screen_stack_owner_hashes.len() >= n {
+                    let hv: u64 = st.screen_meta.screen_stack_owner_hashes[n - 1u64]
+                    st.screen_meta.screen_stack_owner_hashes.truncate(n - 1u64)
+                    hv
+                } else {
+                    0u64
+                }
+                st.screen_meta.active_screen_owner = top_owner
+                st.screen_meta.active_screen_owner_hash = top_hash
+                st.screen_meta.active_screen_orphaned = false
+                st.screen_meta.accept_mod_drop = false
                 st.gui_screen_id = top
                 st.gui_screen_open = true
                 st.screen_meta.screen_flags = top_flags
@@ -7714,6 +7754,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 return true
             }
             let restore_parent: bool = st.screen_meta.has_parent_screen
+            sim_reset_screen_owner_locked(mut st)
             st.screen_meta.has_parent_screen = false
             st.screen_meta.suspended_for_vanilla_child = false
             st.screen_meta.accept_mod_drop = false
@@ -9126,6 +9167,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 let prev_flags: u32 = st.screen_meta.screen_flags
                 st.screen_meta.screen_stack.push(st.gui_screen_id)
                 st.screen_meta.screen_stack_flags.push(prev_flags)
+                st.screen_meta.screen_stack_owners.push(st.screen_meta.active_screen_owner)
+                st.screen_meta.screen_stack_owner_hashes.push(st.screen_meta.active_screen_owner_hash)
                 let inherited: u32 = prev_flags & (SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG)
                 stored_flags = flags | inherited | SCREEN_FLAG_NO_OVERLAYS
                 st.focused_id = ""
@@ -9144,6 +9187,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             } else if in_open_cfg {
                 stored_flags = stored_flags | SCREEN_FLAG_NO_OVERLAYS
             }
+            st.screen_meta.active_screen_owner = st.active_mod_slot.to_u32()
+            st.screen_meta.active_screen_owner_hash = sim_active_mod_hash_locked(st)
+            st.screen_meta.active_screen_orphaned = false
             st.gui_screen_open = true
             st.gui_screen_id = screen_id.to_u32()
             st.screen_meta.screen_flags = stored_flags
@@ -9174,6 +9220,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.screen_meta.screen_flags = flags
             st.screen_meta.has_parent_screen = (flags & SCREEN_REPLACE_RETURN_TO_PARENT) != 0u32
                 && (ev.flags & SCREEN_EV_HAS_PARENT) != 0u32
+            st.screen_meta.active_screen_owner = st.active_mod_slot.to_u32()
+            st.screen_meta.active_screen_owner_hash = sim_active_mod_hash_locked(st)
+            st.screen_meta.active_screen_orphaned = false
             st.gui_screen_open = true
             st.gui_screen_id = screen_id.to_u32()
             st.screen_menu_flags = 0u32
@@ -9197,7 +9246,10 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             st.screen_meta.config_open_requests.push(key.clone())
             if key == "minecraft" {
-                if !st.gui_screen_open || st.gui_screen_id == 0u32 {
+                if !st.gui_screen_open
+                    || st.gui_screen_id == 0u32
+                    || !sim_screen_owner_matches_locked(st, st.active_mod_slot.to_u32())
+                {
                     st.screen_meta.last_config_open_status = CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
                     return CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
                 }
@@ -9223,7 +9275,18 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn is_screen_suspended() -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
-            st.screen_meta.suspended_for_vanilla_child || st.screen_meta.screen_stack.len() > 0u64
+            if st.screen_meta.suspended_for_vanilla_child { return true }
+            let n: u64 = st.screen_meta.screen_stack.len()
+            if n == 0u64 { return false }
+            if st.screen_meta.screen_stack_owners.len() < n { return true }
+            let caller: u32 = st.active_mod_slot.to_u32()
+            let i: u64 = 0u64
+            while i < n {
+                let ov: u32 = st.screen_meta.screen_stack_owners[i]
+                if ov == caller || ov == SIM_NO_SCREEN_OWNER { return true }
+                i += 1u64
+            }
+            false
         })
     }
     fn set_menu_button(spec: MenuButtonSpec) -> bool {
@@ -9292,7 +9355,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         let copy: str = url.clone()
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
-            if !st.gui_screen_open || st.gui_screen_id == 0u32 { return false }
+            if !st.gui_screen_open || st.gui_screen_id == 0u32
+                || !sim_screen_owner_matches_locked(st, st.active_mod_slot.to_u32()) { return false }
             st.screen_meta.confirmed_urls.push(move copy)
             true
         })
@@ -9303,7 +9367,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
-            if !st.gui_screen_open || st.gui_screen_id == 0u32 { return false }
+            if !st.gui_screen_open || st.gui_screen_id == 0u32
+                || !sim_screen_owner_matches_locked(st, st.active_mod_slot.to_u32()) { return false }
             st.screen_meta.opened_folders.push(kind)
             true
         })
@@ -9316,10 +9381,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
             let is_inv: bool = kind == VANILLA_SCREEN_INVENTORY || kind == VANILLA_SCREEN_CREATIVE_OR_INVENTORY
             let is_replace: bool = is_inv || kind == VANILLA_SCREEN_RETURN_PARENT
-            if !is_inv && (!st.gui_screen_open || st.gui_screen_id == 0u32) { return false }
+            let owns: bool = st.gui_screen_open && st.gui_screen_id != 0u32
+                && sim_screen_owner_matches_locked(st, st.active_mod_slot.to_u32())
+            if !owns && !(is_inv && !sim_has_mod_screen_locked(st)) { return false }
             st.screen_meta.opened_vanilla_screens.push(kind)
             st.wearables.last_vanilla_screen = .Some(kind)
             if is_replace {
+                sim_reset_screen_owner_locked(mut st)
                 st.gui_screen_open = false
                 st.gui_screen_id = 0u32
             } else {
@@ -9331,7 +9399,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn set_accept_mod_drop(enabled: bool) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
-            if !st.gui_screen_open || st.gui_screen_id == 0u32 { return false }
+            if !st.gui_screen_open || st.gui_screen_id == 0u32
+                || !sim_screen_owner_matches_locked(st, st.active_mod_slot.to_u32()) { return false }
             st.screen_meta.accept_mod_drop = enabled
             true
         })
@@ -9347,7 +9416,34 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn close_screen(player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if st.gui_screen_id >= 0xFF00u32 {
+                return false
+            }
+            let caller: u32 = st.active_mod_slot.to_u32()
+            let checked_player: bool = false
+            if player_id != LOCAL_PLAYER_ID {
+                if find_player_idx(st, player_id) is .Some(pidx) {
+                    if st.players[pidx].open_menu is .Some(om) {
+                        if !om.is_vanilla_container && om.owner_mod_hash != 0u64 {
+                            if sim_active_mod_hash_locked(st) != om.owner_mod_hash {
+                                return false
+                            }
+                            checked_player = true
+                        }
+                    }
+                }
+            }
+            if !checked_player
+                && sim_has_mod_screen_locked(st)
+                && !sim_screen_owner_matches_locked(st, caller)
+            {
+                return false
+            }
             sim_clear_open_menu_locked(mut st, player_id)
+            sim_reset_screen_owner_locked(mut st)
+            st.screen_meta.screen_flags = 0u32
+            st.screen_menu_flags = 0u32
+            st.screen_menu_carried = item_view_empty()
             st.gui_screen_open = false
             st.gui_screen_id = 0u32
             st.cursor_grabbed = true
@@ -13319,6 +13415,7 @@ pub fn sim_set_event_context(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: E
 /// When `open` is `false`, the stored `gui_screen_id` is cleared to `0`.
 pub fn sim_set_gui_screen(s: std.sync.Shared<std.sync.Mutex<SimState>>, open: bool, screen_id: u32) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_reset_screen_owner_locked(mut st)
         st.gui_screen_open = open
         st.gui_screen_id = if open { screen_id } else { 0u32 }
     })

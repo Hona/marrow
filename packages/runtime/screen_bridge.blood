@@ -66,7 +66,7 @@ pub const MSN1_CLICK_BYTES: u64 = 20u64
 /// `MSN1` record kind: the server opens (flag `1`) or closes (flag `0`) a mod screen in this game.
 pub const MSN1_SERVER_SCREEN: u16 = 2u16
 /// Fixed byte size of an `MSN1_SERVER_SCREEN` record.
-pub const MSN1_SCREEN_BYTES: u64 = 24u64
+pub const MSN1_SCREEN_BYTES: u64 = 32u64
 
 /// Little-endian `"MUP1"` magic (`0x3150554D`).
 pub const MUP1_MAGIC: u32 = 0x3150_554Du32
@@ -101,10 +101,14 @@ priv const HOST_ACTION_MAX_PER_WINDOW: u32 = 4u32
 pub struct ScreenStackEntry {
     /// Owning mod slot (`NO_ACTIVE_MOD_SLOT` when unknown).
     pub owner_slot: u32
+    /// `xxh64(mod_id, 0)` of the owning mod (`0` when unnamed/unknown).
+    pub owner_mod_hash: u64
     /// Saved `screen_id`.
     pub screen_id: u16
     /// Saved `SCREEN_FLAG_*` bits.
     pub flags: u16
+    /// `true` when this saved screen was opened by `WorldWrite.open_screen` or `MSN1_SERVER_SCREEN`.
+    pub from_server: bool
 }
 
 /// Deferred `Ui.open_mod_config` dispatch queued for the end of the active client hook.
@@ -172,8 +176,14 @@ pub struct ScreenMetaState {
     pub pending_open_config: Option<PendingOpenConfig>
     /// Most recent `CONFIG_OPEN_*` status returned by `Ui.last_config_open_status()`.
     pub last_config_open_status: i32
-    /// Owning mod slot of the currently active local `MarrowScreen` (`NO_ACTIVE_MOD_SLOT` if none/legacy).
+    /// Owning mod slot of the currently active `MarrowScreen` (`NO_ACTIVE_MOD_SLOT` if none/built-in/unresolved).
     pub active_screen_owner: u32
+    /// `xxh64(mod_id, 0)` of the mod owning the currently active `MarrowScreen` (`0` when unowned/unnamed/built-in).
+    pub active_screen_owner_hash: u64
+    /// `true` when the active `MarrowScreen` came from `WorldWrite.open_screen` or remote `MSN1_SERVER_SCREEN`.
+    pub active_screen_from_server: bool
+    /// `true` when the active `MarrowScreen`'s owning slot was unloaded, disabled, reloaded, or quarantined.
+    pub active_screen_orphaned: bool
     /// Active `SCREEN_FLAG_*` bits of the top local screen.
     pub active_screen_flags: u16
     /// `true` when the top local screen has a vanilla parent screen to return to.
@@ -242,6 +252,9 @@ pub fn rt_screen_meta_state_new() -> ScreenMetaState {
         pending_open_config: .None,
         last_config_open_status: marrow.CONFIG_OPEN_NONE,
         active_screen_owner: NO_ACTIVE_MOD_SLOT,
+        active_screen_owner_hash: 0u64,
+        active_screen_from_server: false,
+        active_screen_orphaned: false,
         active_screen_flags: 0u16,
         has_vanilla_parent: false,
         suspended_for_vanilla_child: false,
@@ -272,6 +285,9 @@ pub fn rt_screen_meta_state_new() -> ScreenMetaState {
 pub fn rt_screen_stack_reset(mut st: ScreenMetaState) {
     st.stack.clear()
     st.active_screen_owner = NO_ACTIVE_MOD_SLOT
+    st.active_screen_owner_hash = 0u64
+    st.active_screen_from_server = false
+    st.active_screen_orphaned = false
     st.active_screen_flags = 0u16
     st.has_vanilla_parent = false
     st.suspended_for_vanilla_child = false
@@ -341,8 +357,14 @@ priv fn rt_msa_encode_str(kind: u16, owner_slot: u32, s: str) -> Vec<u8> {
     w.into_vec()
 }
 
-/// Clears all retained menu buttons, title suffix, and queued clicks owned by `slot`.
+/// Clears all retained menu buttons, title suffix, queued clicks, and screen ownership for `slot`.
+/// If `slot` owns the active non-built-in `MarrowScreen`, restores the nearest surviving parent on
+/// `stack` or marks the screen orphaned so `rt_flush_pending_screen_actions` closes it on the client.
 pub fn rt_screen_meta_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot == NO_ACTIVE_MOD_SLOT {
+        return
+    }
+    let slot_hash: u64 = rt_open_menu_resolve_mod_hash(b, slot)
     let had: bool = false
     let i: u64 = 0u64
     while i < b.screen_meta.menu_buttons.len() {
@@ -370,6 +392,48 @@ pub fn rt_screen_meta_clear_slot(mut b: HostBridge, slot: u32) {
         if p.provider_slot == slot || p.caller_slot == slot {
             b.screen_meta.pending_open_config = .None
             b.screen_meta.last_config_open_status = marrow.CONFIG_OPEN_DISABLED_OR_QUARANTINED
+        }
+    }
+    if b.screen_meta.replace_owner_slot == slot {
+        b.screen_meta.replace_screen_id = 0u16
+        b.screen_meta.replace_flags = 0u32
+        b.screen_meta.replace_owner_slot = NO_ACTIVE_MOD_SLOT
+    }
+    let si: u64 = 0u64
+    while si < b.screen_meta.stack.len() {
+        let se: ScreenStackEntry = b.screen_meta.stack[si]
+        let drop_entry: bool = se.owner_slot == slot
+            || (se.owner_slot == NO_ACTIVE_MOD_SLOT && slot_hash != 0u64 && se.owner_mod_hash == slot_hash)
+        if drop_entry {
+            try { let _ = b.screen_meta.stack.remove(si)? } catch { std.NotFound { .. } => () }
+        } else {
+            si += 1u64
+        }
+    }
+    let owns_active: bool = b.screen_meta.active_screen_owner == slot
+        || (b.screen_meta.active_screen_owner == NO_ACTIVE_MOD_SLOT
+            && slot_hash != 0u64
+            && b.screen_meta.active_screen_owner_hash == slot_hash)
+    if owns_active {
+        let is_mod_screen: bool = rt_bridge_has_marrow_screen(b)
+            && b.active_screen_id < BUILTIN_SCREEN_MIN.to_u32()
+        if !(is_mod_screen && rtw_pop_local_screen_stack(mut b)) {
+            b.screen_meta.active_screen_owner = NO_ACTIVE_MOD_SLOT
+            b.screen_meta.active_screen_owner_hash = 0u64
+            b.screen_meta.active_screen_flags = 0u16
+            b.screen_meta.pop_suspend_pending = false
+            b.screen_meta.accept_mod_drop = false
+            b.screen_meta.requested_cursor = marrow.CURSOR_DEFAULT
+            if is_mod_screen {
+                b.screen_meta.active_screen_orphaned = true
+                b.screen_meta.clear_focus_pending = true
+                rt_virt_menu_clear(mut b.menu.virt)
+                if !rt_bridge_uses_live_world(b) {
+                    b.sim.screen_meta.active_screen_owner = marrow.SIM_NO_SCREEN_OWNER
+                    b.sim.screen_meta.active_screen_owner_hash = 0u64
+                    b.sim.screen_meta.active_screen_orphaned = true
+                }
+            }
         }
     }
     if had {
@@ -788,7 +852,11 @@ pub fn rt_end_screen_lifecycle() -> bool needs { sys.SysC, RtC } {
         b_sl[0u64].marrow_screen_open = true
         b_sl[0u64].marrow_screen_host_acked = false
         b_sl[0u64].screen_open = true
+        let rowner_hash: u64 = rt_open_menu_resolve_mod_hash(b_sl[0u64], rowner)
         b_sl[0u64].screen_meta.active_screen_owner = rowner
+        b_sl[0u64].screen_meta.active_screen_owner_hash = rowner_hash
+        b_sl[0u64].screen_meta.active_screen_from_server = false
+        b_sl[0u64].screen_meta.active_screen_orphaned = false
         b_sl[0u64].screen_meta.active_screen_flags = (rfl & marrow.SCREEN_REPLACE_VALID_MASK).to_u16()
         b_sl[0u64].screen_meta.has_vanilla_parent = has_parent && (rfl & marrow.SCREEN_REPLACE_RETURN_TO_PARENT) != 0u32
         b_sl[0u64].screen_meta.suspended_for_vanilla_child = false
@@ -844,8 +912,12 @@ pub fn rt_drain_screen_notifies_if_bound(mut b: HostBridge) -> u32 needs { sys.S
                 b.marrow_screen_open = true
                 b.marrow_screen_host_acked = true
                 b.screen_open = true
+                let click_owner_hash: u64 = rt_open_menu_resolve_mod_hash(b, owner_slot)
                 b.screen_meta.stack.clear()
                 b.screen_meta.active_screen_owner = owner_slot
+                b.screen_meta.active_screen_owner_hash = click_owner_hash
+                b.screen_meta.active_screen_from_server = false
+                b.screen_meta.active_screen_orphaned = false
                 b.screen_meta.active_screen_flags = flags & marrow.SCREEN_FLAG_VALID_MASK.to_u16()
                 b.screen_meta.has_vanilla_parent = true
                 b.screen_meta.suspended_for_vanilla_child = false
@@ -872,6 +944,7 @@ pub fn rt_drain_screen_notifies_if_bound(mut b: HostBridge) -> u32 needs { sys.S
                     wire.get_u16_le(buf, 10u64),
                     wire.get_i32_le(buf, 12u64),
                     wire.get_u64_le(buf, 16u64),
+                    wire.get_u64_le(buf, 24u64),
                 )
             }
         }
@@ -882,31 +955,60 @@ pub fn rt_drain_screen_notifies_if_bound(mut b: HostBridge) -> u32 needs { sys.S
 
 /// Returns `true` when `b` holds a built-in runtime screen (`0xFF00+`) or a locally owned
 /// menu or config screen (`open_local_screen_ex`, `OPEN_CONFIG`, menu button, or `OPEN_PRE`).
+@budget(max_heap_allocs: 0)
 priv fn rt_has_protected_local_screen(b: HostBridge) -> bool {
     rt_bridge_has_marrow_screen(b)
         && (b.active_screen_id >= BUILTIN_SCREEN_MIN.to_u32()
-            || b.screen_meta.active_screen_owner != NO_ACTIVE_MOD_SLOT
+            || (!b.screen_meta.active_screen_from_server
+                && (b.screen_meta.active_screen_owner != NO_ACTIVE_MOD_SLOT
+                    || b.screen_meta.active_screen_owner_hash != 0u64))
             || b.screen_meta.has_vanilla_parent
             || b.screen_meta.stack.len() > 0u64)
 }
 
 /// Opens or closes a mod screen in this game because the server asked for it. Built-in runtime screens
 /// (`0xFF00+`) and locally owned menu or config screens are never opened, replaced, or closed this way.
-priv fn rt_apply_server_screen(mut b: HostBridge, open: bool, screen_id: u16, dim: i32, pos64: u64) needs { sys.SysC } {
+priv fn rt_apply_server_screen(
+    mut b: HostBridge,
+    open: bool,
+    screen_id: u16,
+    dim: i32,
+    pos64: u64,
+    owner_mod_hash: u64,
+) needs { sys.SysC } {
     if rt_has_protected_local_screen(b) {
         return
     }
     if open {
         if !is_reserved_builtin_screen_id(screen_id) {
-            let _shown: bool = rtw_show_screen_here(mut b, marrow.LOCAL_PLAYER_ID, screen_id, dim, pos64)
+            let owner_slot: u32 = rt_find_mod_slot_by_hash(b, owner_mod_hash)
+            let _shown: bool = rtw_show_screen_here_for(
+                mut b,
+                owner_slot,
+                owner_mod_hash,
+                true,
+                marrow.LOCAL_PLAYER_ID,
+                screen_id,
+                dim,
+                pos64,
+            )
         }
-    } else if rt_bridge_has_marrow_screen(b) {
+    } else if owner_mod_hash == 0u64 && rt_bridge_has_marrow_screen(b) {
         let _closed: bool = rtw_close_screen(mut b)
     }
 }
 
-/// Flushes queued `MSA1` records (and cursor changes) into `marrow.screen_action_ring`.
+/// Flushes queued `MSA1` records (and cursor changes) into `marrow.screen_action_ring`, and closes
+/// any non-built-in `MarrowScreen` orphaned by slot unload, disable, reload, or quarantine.
 pub fn rt_flush_pending_screen_actions(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.screen_meta.active_screen_orphaned
+        && !b.is_server_hook
+        && (b.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+        && rt_bridge_has_marrow_screen(b)
+        && b.active_screen_id < BUILTIN_SCREEN_MIN.to_u32()
+    {
+        let _closed: bool = rtw_close_screen(mut b)
+    }
     if b.screen_meta.requested_cursor != b.screen_meta.last_sent_cursor {
         let c: u8 = b.screen_meta.requested_cursor
         if rt_msa_enqueue(mut b.screen_meta, rt_msa_encode_u8(MSA1_REQUEST_CURSOR, 0u32, c)) {
@@ -971,10 +1073,13 @@ pub fn rtw_open_local_screen_ex(
         if b.screen_meta.stack.len() >= marrow.MAX_SCREEN_STACK_DEPTH {
             return false
         }
+        let owner_hash: u64 = rt_open_menu_resolve_mod_hash(b, owner_slot)
         b.screen_meta.stack.push(ScreenStackEntry {
             owner_slot: b.screen_meta.active_screen_owner,
+            owner_mod_hash: b.screen_meta.active_screen_owner_hash,
             screen_id: b.active_screen_id.to_u16(),
             flags: b.screen_meta.active_screen_flags,
+            from_server: b.screen_meta.active_screen_from_server,
         })
         // Keep the live host MarrowScreen's pause/menu-background bits on the pushed config child,
         // and mark it non-container even when the provider called plain Ui.open_local_screen.
@@ -982,6 +1087,9 @@ pub fn rtw_open_local_screen_ex(
             & (marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG)
         b.active_screen_id = screen_id.to_u32()
         b.screen_meta.active_screen_owner = owner_slot
+        b.screen_meta.active_screen_owner_hash = owner_hash
+        b.screen_meta.active_screen_from_server = false
+        b.screen_meta.active_screen_orphaned = false
         b.screen_meta.active_screen_flags = (flags | inherited | marrow.SCREEN_FLAG_NO_OVERLAYS).to_u16()
         b.screen_meta.open_config_opened = true
         b.screen_meta.open_config_pushed = true
@@ -992,6 +1100,9 @@ pub fn rtw_open_local_screen_ex(
         if !rt_bridge_uses_live_world(b) {
             b.sim.gui_screen_open = true
             b.sim.gui_screen_id = screen_id.to_u32()
+            b.sim.screen_meta.active_screen_owner = owner_slot
+            b.sim.screen_meta.active_screen_owner_hash = owner_hash
+            b.sim.screen_meta.active_screen_orphaned = false
         }
         b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
         return true
@@ -1033,9 +1144,13 @@ pub fn rtw_open_local_screen_ex(
             return false
         }
     }
+    let owner_hash: u64 = rt_open_menu_resolve_mod_hash(b, owner_slot)
     if !rt_bridge_uses_live_world(b) {
         b.sim.gui_screen_open = true
         b.sim.gui_screen_id = screen_id.to_u32()
+        b.sim.screen_meta.active_screen_owner = owner_slot
+        b.sim.screen_meta.active_screen_owner_hash = owner_hash
+        b.sim.screen_meta.active_screen_orphaned = false
     }
     b.active_screen_id = screen_id.to_u32()
     b.marrow_screen_open = true
@@ -1048,6 +1163,9 @@ pub fn rtw_open_local_screen_ex(
         stored_flags = stored_flags | marrow.SCREEN_FLAG_NO_OVERLAYS
     }
     b.screen_meta.active_screen_owner = owner_slot
+    b.screen_meta.active_screen_owner_hash = owner_hash
+    b.screen_meta.active_screen_from_server = false
+    b.screen_meta.active_screen_orphaned = false
     b.screen_meta.active_screen_flags = stored_flags.to_u16()
     b.screen_meta.has_vanilla_parent = over_vanilla_menu
     b.screen_meta.suspended_for_vanilla_child = false
@@ -1075,6 +1193,9 @@ pub fn rtw_pop_local_screen_stack(mut b: HostBridge) -> bool {
     b.marrow_screen_open = true
     b.screen_open = true
     b.screen_meta.active_screen_owner = top.owner_slot
+    b.screen_meta.active_screen_owner_hash = top.owner_mod_hash
+    b.screen_meta.active_screen_from_server = top.from_server
+    b.screen_meta.active_screen_orphaned = false
     b.screen_meta.active_screen_flags = top.flags
     b.screen_meta.accept_mod_drop = false
     b.screen_meta.clear_focus_pending = true
@@ -1086,6 +1207,9 @@ pub fn rtw_pop_local_screen_stack(mut b: HostBridge) -> bool {
     if !rt_bridge_uses_live_world(b) {
         b.sim.gui_screen_open = true
         b.sim.gui_screen_id = top.screen_id.to_u32()
+        b.sim.screen_meta.active_screen_owner = top.owner_slot
+        b.sim.screen_meta.active_screen_owner_hash = top.owner_mod_hash
+        b.sim.screen_meta.active_screen_orphaned = false
     }
     b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
     true
@@ -1144,12 +1268,66 @@ priv fn rt_clear_ui_handle_on_screen_transition(uh: u64) {
     rt_box_put<ui.UiContext>(uh, move ctx_bx)
 }
 
+/// Returns `xxh64(mod_id, 0)` of the mod owning the active `MarrowScreen`, or `0` when unowned,
+/// unnamed, orphaned, or a reserved built-in `0xFF00+` screen.
+@budget(max_heap_allocs: 0)
+pub fn rt_active_screen_owner_hash(b: HostBridge) -> u64 {
+    if b.active_screen_id >= BUILTIN_SCREEN_MIN.to_u32() || b.screen_meta.active_screen_orphaned {
+        return 0u64
+    }
+    if b.screen_meta.active_screen_owner_hash != 0u64 {
+        return b.screen_meta.active_screen_owner_hash
+    }
+    rt_open_menu_resolve_mod_hash(b, b.screen_meta.active_screen_owner)
+}
+
+/// Returns `true` when `mod_slot` owns the active non-built-in `MarrowScreen`.
+/// Remote/server-opened screens without an owner slot or `mod_id` hash fail closed; direct local
+/// unowned state remains readable unless orphaned.
+@budget(max_heap_allocs: 0)
+pub fn rt_screen_owner_matches(b: HostBridge, mod_slot: u32) -> bool {
+    if b.active_screen_id >= BUILTIN_SCREEN_MIN.to_u32() || b.screen_meta.active_screen_orphaned {
+        return false
+    }
+    let owner: u32 = b.screen_meta.active_screen_owner
+    let owner_hash: u64 = b.screen_meta.active_screen_owner_hash
+    if owner != NO_ACTIVE_MOD_SLOT {
+        if owner == mod_slot {
+            return true
+        }
+        if owner_hash != 0u64 && mod_slot != NO_ACTIVE_MOD_SLOT {
+            return rt_open_menu_resolve_mod_hash(b, mod_slot) == owner_hash
+        }
+        return false
+    }
+    if owner_hash != 0u64 {
+        return mod_slot != NO_ACTIVE_MOD_SLOT
+            && rt_open_menu_resolve_mod_hash(b, mod_slot) == owner_hash
+    }
+    !b.screen_meta.active_screen_from_server
+}
+
+/// Returns the active `MarrowScreen` ID visible to `mod_slot` (`0` when closed or owned by another
+/// mod; reserved built-in `0xFF00..=0xFFFF` IDs stay visible to all mods).
+@budget(max_heap_allocs: 0)
+pub fn rt_gui_screen_id_for(b: HostBridge, mod_slot: u32) -> u32 {
+    let sid: u32 = b.active_screen_id
+    if sid == 0u32 || sid >= BUILTIN_SCREEN_MIN.to_u32() {
+        return sid
+    }
+    if rt_screen_owner_matches(b, mod_slot) {
+        sid
+    } else {
+        0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
 priv fn rt_caller_owns_active_screen(b: HostBridge, mod_slot: u32) -> bool {
     if !rt_bridge_has_marrow_screen(b) || b.screen_meta.suspended_for_vanilla_child {
         return false
     }
-    let owner: u32 = b.screen_meta.active_screen_owner
-    owner == mod_slot || owner == NO_ACTIVE_MOD_SLOT
+    rt_screen_owner_matches(b, mod_slot)
 }
 
 priv fn rt_allow_host_action(mut b: HostBridge) -> bool needs { sys.SysC } {

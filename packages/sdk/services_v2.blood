@@ -1195,7 +1195,9 @@ pub shareable service Ui {
     fn set_focus(_id: u64)
     /// Returns `true` when a Minecraft GUI screen or active Marrow mod screen is currently open.
     fn gui_screen_open() -> bool
-    /// Returns the active GUI screen identifier (`0` when closed or unspecified).
+    /// Returns the active GUI screen identifier scoped to the calling mod (`0` when closed, unspecified,
+    /// or owned by another mod). Reserved built-in runtime screens (`0xFF00..=0xFFFF`) remain visible to
+    /// all mods so overlays can hide behind them.
     fn gui_screen_id() -> u32
     /// Copies `text` (up to `CLIPBOARD_MAX_BYTES` valid UTF-8 bytes) to the system clipboard.
     fn set_clipboard(_text: str) -> bool
@@ -1214,7 +1216,8 @@ pub shareable service Ui {
     /// Returns `false` for a line `chat_sendable` rejects or when `CHAT_MAX_PENDING` lines are waiting. `true` means
     /// queued: the line is dropped with a diagnostic if the client has no server connection by then.
     fn send_chat(_text: str) -> bool
-    /// Closes the Marrow screen the local client has open, or its vanilla container screen (inventory,
+    /// Closes the calling mod's open Marrow screen on the local client (returning `false` when another
+    /// mod or a built-in `0xFF00..=0xFFFF` screen owns it), or its vanilla container screen (inventory,
     /// chest, furnace, villager, lectern and the like) as the Escape key does, so that the server is told.
     /// Other vanilla screens (pause, chat, death, sleeping, sign or book editing) are left alone: this never
     /// respawns, leaves a bed or disconnects. Returns `true` when such a screen was open and the close was
@@ -1240,7 +1243,7 @@ pub shareable service Ui {
     fn menu_offers(mut out: [MenuOffer]) -> u32
     /// Opens a mod screen on this client only, without a server or `.WorldWrite`: the cursor is freed
     /// and world input stops until the player presses Escape or a mod calls `close_local_screen`.
-    /// `gui_screen_id` then returns `screen_id`; draw the screen from `.Hud2d` while it does.
+    /// `gui_screen_id` then returns `screen_id` to the calling mod (and `0` to other mods); draw the screen from `.Hud2d` while it does.
     /// Returns `false` when `screen_id` is `0` or any screen is already open.
     fn open_local_screen(screen_id: u16) -> bool
     /// Reads the oldest retained displayed client message with `seq > after_seq`, or `.None` when
@@ -2316,7 +2319,8 @@ pub fn decode_sign_editor(src: [u8]) -> Option<(i32, i32, i32, bool)> {
 @derive(Copy, Eq)
 pub struct MenuInfo {
     /// Canonical `xxh64("ns:path", 0)` hash of the registered menu type (for example `"minecraft:generic_9x3"`),
-    /// or `0` for the player inventory and other unregistered menus.
+    /// `xxh64(owner_mod_id, 0)` for a virtual `MarrowScreen` menu (`container_id <= MARROW_SCREEN_CONTAINER_ID_BASE`),
+    /// or `0` for the player inventory, other unregistered menus, and unowned screens.
     pub menu_type_hash: u64
     /// Minecraft `AbstractContainerMenu.containerId` identifying this open menu instance.
     pub container_id: i32
@@ -4954,7 +4958,8 @@ pub shareable service WorldWrite {
         meta_id: u32,
         amount: i64,
     ) -> bool
-    /// Closes the active Marrow UI screen of `player_id`, in that player's own game like `open_screen`.
+    /// Closes the calling mod's active Marrow UI screen for `player_id`, in that player's own game like `open_screen`.
+    /// Returns `false` when another mod or a built-in `0xFF00..=0xFFFF` screen owns it.
     /// For the player on this machine it clears screen state, re-grabs the cursor, and emits
     /// `wire.CMD_OPEN_SCREEN` with `flags = 0`. A vanilla screen stays open; `Ui.close_local_screen`
     /// closes the local player's container screen. Returns `true` when accepted or `false` when the

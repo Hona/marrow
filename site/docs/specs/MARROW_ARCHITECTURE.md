@@ -82,7 +82,7 @@ External `MarrowMC/*` mod repositories live outside this repo: `bloodstream`, `v
   - `marrow:pack_sync` (`MPS1`, magic `0x3153_504D`, `proto_ver = 1`): `CONFIGURATION`-phase server pack offer, consent/progress/ready/decline, and bounded `data_only` `.clot` chunk transfer (`512 KiB` chunk, `32 MiB` per entry, `64 MiB` total).
   - `marrow:cfg_sync` (`MCS1`, magic `0x3153_434D`, `proto_ver = 1`; Blood constants prefixed `MCS1_CFG_*` to avoid colliding with `mcs1.blood` chunk snapshots): server config-overlay `SNAPSHOT` (`<= 1 MiB`) and live `DELTA` (`<= 256 KiB`, `FIRE_RELOAD` flag).
   - `marrow:xray` (`MXR1`, magic `0x3152_584D`, `proto_ver = 1`): op-gated 4 Hz (every 5 server ticks) `SUBSCRIBE` / `SNAPSHOT` (up to `512` ports and `512` edges, `32,792 B` max, server radius clamped to `8..48`) / `DENIED` telemetry frames.
-  - `marrow:screen` (`MSC1`, magic `0x3143_534D`, `proto_ver = 1`): one fixed `28 B` frame. The server opens or closes a mod screen in the game of one player (`WorldWrite.open_screen` / `close_screen`). The client answers with the token of a screen it closed, and with token `0` after a join to say that it can show mod screens.
+  - `marrow:screen` (`MSC1`, magic `0x3143_534D`, `proto_ver = 2`): one fixed `36 B` frame carrying `owner_mod_hash: u64` (`xxh64(mod_id, 0)` on open, `0` on close/hello) so screen ownership stays scoped to the owning mod even when server and client slot indices differ. The server opens or closes a mod screen in the game of one player (`WorldWrite.open_screen` / `close_screen`). The client answers with the token of a screen it closed, and with token `0` after a join to say that it can show mod screens.
 
 ---
 

@@ -340,6 +340,7 @@ Voice chat and streaming audio mods can add `.AudioTick` to `hooks: [...]` in `m
 - `Net` messages sent before `open_screen` arrive first, so send the data and then open the screen.
 - `open_screen` returns `false` when the player is gone or plays without Marrow. In the first seconds after a join, before the player's game has answered, it returns `true`.
 - Once the player closes the screen, `marrow.WorldRead.player_open_menu(player_id)` returns `.None` again.
+- `screen_id` is scoped to the owning mod: `Ui.gui_screen_id()` returns `screen_id` only to the mod that opened it (and `0` to other mods), and only the owner can close it via `Ui.close_local_screen` or `WorldWrite.close_screen`. Reserved built-in screens (`0xFF00..=0xFFFF`) stay visible to all mods, and `marrow:screen` carries `xxh64(mod_id, 0)` so server and client slot indices do not need to match.
 
 ## Player mirror limit {#player-mirror-limit}
 
