@@ -100,6 +100,8 @@ public final class Mc264Hooks {
     public static final String GUI_GRAPHICS_BLIT_ACCESS = "com/marrow/mc264/GuiGraphicsBlitAccess";
     public static final String LECTERN = "com/marrow/mc264/Mc264Lectern";
     public static final String LECTERN_ACCESS = "com/marrow/mc264/LecternAccess";
+    public static final String LIVING_ENTITY_SOUND_ACCESS = "com/marrow/mc264/LivingEntitySoundAccess";
+    public static final String HORSE_INVENTORY_ACCESS = "com/marrow/mc264/HorseInventoryAccess";
     public static final String HELD_CANVAS = "com/marrow/mc264/Mc264HeldCanvas";
     public static final String ANVIL_SCREEN_ACCESS = "com/marrow/mc264/AnvilScreenAccess";
     public static final String ENTITY_INSPECT = "com/marrow/mc264/Mc264EntityInspect";
@@ -299,6 +301,7 @@ public final class Mc264Hooks {
         "net/minecraft/world/level/storage/loot/functions/EnchantedCountIncreaseFunction";
     public static final String CLS_PLAYER = "net/minecraft/world/entity/player/Player";
     public static final String CLS_FOOD_DATA = "net/minecraft/world/food/FoodData";
+    public static final String CLS_ABSTRACT_HORSE = "net/minecraft/world/entity/animal/equine/AbstractHorse";
     public static final String CLS_EXPERIENCE_ORB = "net/minecraft/world/entity/ExperienceOrb";
     public static final String CLS_SIMPLE_CONTAINER = "net/minecraft/world/SimpleContainer";
     public static final String CLS_ANVIL_MENU = "net/minecraft/world/inventory/AnvilMenu";
@@ -3622,6 +3625,7 @@ public final class Mc264Hooks {
         srv.add(CLS_STAT_TYPE);
         srv.add(CLS_CREATIVE_MODE_TABS);
         srv.add(CLS_FOOD_DATA);
+        srv.add(CLS_ABSTRACT_HORSE);
         srv.add(CLS_ANVIL_MENU);
         srv.add(CLS_VILLAGE_SIEGE);
         SERVER_TARGETS = Set.copyOf(srv);
@@ -3849,6 +3853,15 @@ public final class Mc264Hooks {
                 resolver
             );
         }
+        if (CLS_ABSTRACT_HORSE.equals(internalName)) {
+            return ClassFileHooker.implementFieldAccessors(
+                classBytes,
+                HORSE_INVENTORY_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor(
+                    "inventory", "Lnet/minecraft/world/SimpleContainer;", "marrow$getInventory", null)),
+                resolver
+            );
+        }
         List<Hook> hooks = hooksFor(internalName, dedicatedServer, agentEnabled, headless);
         if (hooks.isEmpty()) {
             return null;
@@ -3862,6 +3875,22 @@ public final class Mc264Hooks {
         if (!dedicatedServer && CLS_MULTI_PLAYER_GAME_MODE.equals(internalName)) {
             byte[] base = patched != null ? patched : classBytes;
             byte[] next = patchCreativeInstabuild(base, resolver, true);
+            return next != null ? next : patched;
+        }
+        if (CLS_LIVING_ENTITY.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = ClassFileHooker.implementFieldAccessors(
+                base,
+                LIVING_ENTITY_SOUND_ACCESS,
+                List.of(),
+                List.of(
+                    new ClassFileHooker.MethodInvoker(
+                        "getHurtSound", "(Lnet/minecraft/world/damagesource/DamageSource;)Lnet/minecraft/sounds/SoundEvent;", "marrow$getHurtSound"),
+                    new ClassFileHooker.MethodInvoker(
+                        "getDeathSound", "()Lnet/minecraft/sounds/SoundEvent;", "marrow$getDeathSound")
+                ),
+                resolver
+            );
             return next != null ? next : patched;
         }
         if (CLS_LECTERN_BLOCK_ENTITY.equals(internalName)) {

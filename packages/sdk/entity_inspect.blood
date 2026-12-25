@@ -94,6 +94,16 @@ pub const ED_FLAG_PICKUP_DELAY: u32 = 1u32 << 12u32
 pub const ED_FLAG_IS_PASSENGER: u32 = 1u32 << 13u32
 /// `EntityDetails.flags` bit 14: `entity.getPistonPushReaction() == PushReaction.IGNORE_ENTITY`.
 pub const ED_FLAG_PISTON_IGNORE: u32 = 1u32 << 14u32
+/// `EntityDetails.flags` bit 15: `LivingEntity.isUsingItem() && getUseItemRemainingTicks() > 0`.
+pub const ED_FLAG_USING_ITEM: u32 = 1u32 << 15u32
+/// `EntityDetails.flags` bit 16: `Entity.isInWaterOrRain() == true`.
+pub const ED_FLAG_IN_WATER_OR_RAIN: u32 = 1u32 << 16u32
+/// `EntityDetails.flags` bit 17: `entity instanceof Shearable && readyForShearing()`.
+pub const ED_FLAG_SHEARABLE: u32 = 1u32 << 17u32
+/// `EntityDetails.flags` bit 18: `entity instanceof Animal`.
+pub const ED_FLAG_IS_ANIMAL: u32 = 1u32 << 18u32
+/// `EntityDetails.flags` bit 19: `entity instanceof AbstractMinecart`.
+pub const ED_FLAG_IS_MINECART: u32 = 1u32 << 19u32
 /// Sentinel value (`0xFF`) for absent `EntityDetails.collar_color` or `item_rotation`.
 pub const ED_NONE_U8: u8 = 0xFFu8
 /// Fixed little-endian wire size of one `EntityDetails` (`72` bytes).

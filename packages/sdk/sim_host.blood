@@ -2164,6 +2164,8 @@ pub struct SimState {
     pub frame_capture: SimFrameCaptureState
     /// Simulated exports, held/item-frame canvases, potion color overrides, and lecterns.
     pub media_extras: SimMediaExtrasState
+    /// Simulated world telemetry, entity sounds/containers, item meta, narrator, and fluid info.
+    pub world_telemetry: SimWorldTelemetryState
     /// Last opt-out flags passed to `Ui.set_screen_menu_meta`.
     pub screen_menu_flags: u32
     /// Last carried `ItemView` passed to `Ui.set_screen_menu_meta`.
@@ -2888,6 +2890,7 @@ pub fn SimState.new() -> SimState {
         client_media: SimClientMediaState.new()
         frame_capture: SimFrameCaptureState.new()
         media_extras: SimMediaExtrasState.new()
+        world_telemetry: SimWorldTelemetryState.new()
         screen_menu_flags: 0u32
         screen_menu_carried: item_view_empty()
         ride_links: Vec.new<SimRideLink>()

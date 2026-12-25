@@ -1,0 +1,420 @@
+namespace runtime
+
+// Runtime bridge for Pillar R PR 2 (`HostCallCodec` 145..153, all read-only):
+//   - `WorldRead.entity_sounds` (`HC_ENTITY_SOUNDS = 145`)
+//   - `WorldRead.entity_container_slots` (`HC_ENTITY_CONTAINER_SLOTS = 146`)
+//   - `WorldRead.world_telemetry` (`HC_WORLD_TELEMETRY = 147`)
+//   - `WorldRead.item_meta_ex` (`HC_ITEM_META_EX = 148`)
+//   - `WorldRead.item_destroy_speed` (`HC_ITEM_DESTROY_SPEED = 149`)
+//   - `WorldRead.item_components_snbt` (`HC_ITEM_COMPONENTS_SNBT = 150`)
+//   - `WorldRead.item_tooltip_lines_server` (`HC_ITEM_TOOLTIP_LINES_SERVER = 151`)
+//   - `WorldRead.block_possible_props` (`HC_BLOCK_POSSIBLE_PROPS = 152`)
+//   - `Data.fluid_info` (`HC_FLUID_INFO = 153`)
+
+/// Host sync opcode: `WorldRead.entity_sounds`.
+pub const HC_ENTITY_SOUNDS: u32 = 155u32
+/// Host sync opcode: `WorldRead.entity_container_slots`.
+pub const HC_ENTITY_CONTAINER_SLOTS: u32 = 156u32
+/// Host sync opcode: `WorldRead.world_telemetry`.
+pub const HC_WORLD_TELEMETRY: u32 = 157u32
+/// Host sync opcode: `WorldRead.item_meta_ex`.
+pub const HC_ITEM_META_EX: u32 = 158u32
+/// Host sync opcode: `WorldRead.item_destroy_speed`.
+pub const HC_ITEM_DESTROY_SPEED: u32 = 159u32
+/// Host sync opcode: `WorldRead.item_components_snbt`.
+pub const HC_ITEM_COMPONENTS_SNBT: u32 = 160u32
+/// Host sync opcode: `WorldRead.item_tooltip_lines_server`.
+pub const HC_ITEM_TOOLTIP_LINES_SERVER: u32 = 161u32
+/// Host sync opcode: `WorldRead.block_possible_props`.
+pub const HC_BLOCK_POSSIBLE_PROPS: u32 = 162u32
+/// Host sync opcode: `Data.fluid_info`.
+pub const HC_FLUID_INFO: u32 = 163u32
+
+/// Returns `true` when `op` is a `WorldRead` telemetry/entity/item-meta opcode handled by `rt_dispatch_wr_telemetry_raw`.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_wr_telemetry_op(op: u32) -> bool {
+    op >= marrow.OP_WR_ENTITY_SOUNDS && op <= marrow.OP_WR_BLOCK_POSSIBLE_PROPS
+}
+
+priv fn rtw_entity_sounds(b: HostBridge, entity: ai.EntityId) -> Option<(u64, u64)> needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 17] = [0u8; 17]
+        let rc: i32 = rt_host_sync_call_read(b, HC_ENTITY_SOUNDS, req, mut resp)
+        if rc < 17i32 || resp[0u64] != 1u8 { return .None }
+        return .Some((wire.get_u64_le(resp, 1u64), wire.get_u64_le(resp, 9u64)))
+    }
+    b.sim.world_telemetry.entity_sounds.lookup(entity.bits)
+}
+
+priv fn rtw_entity_container_slots(b: HostBridge, entity: ai.EntityId, start: u32, mut out: [marrow.StackHandle]) -> i32 needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) { return -1i32 }
+    let want: u64 = if out.len() > marrow.ENTITY_CONTAINER_MAX_PAGE { marrow.ENTITY_CONTAINER_MAX_PAGE } else { out.len() }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return -1i32 }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u32_le(mut req, 8u64, start)
+        wire.put_u32_le(mut req, 12u64, want.to_u32())
+        let resp: [u8; 1032] = [0u8; 1032]
+        let rcap: u64 = 8u64 + want * 16u64
+        let rc: i32 = rt_host_sync_call_read(b, HC_ENTITY_CONTAINER_SLOTS, req, mut resp[0u64..rcap])
+        if rc < 8i32 { return -1i32 }
+        let total: i32 = wire.get_i32_le(resp, 0u64)
+        let cnt: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+        let avail: u64 = (rc.to_u64() - 8u64) / 16u64
+        let n: u64 = if cnt < want { if cnt < avail { cnt } else { avail } } else { if want < avail { want } else { avail } }
+        let i: u64 = 0u64
+        while i < n {
+            let at: u64 = 8u64 + i * 16u64
+            out[i] = marrow.decode_craft_stack(resp[at..(at + 16u64)])
+            i += 1u64
+        }
+        return total
+    }
+    let (total, cp): (i32, Vec<marrow.StackHandle>) = marrow.sim_entity_container_slots_locked(b.sim.world_telemetry, entity, start, want)
+    let i: u64 = 0u64
+    while i < cp.len() && i < out.len() {
+        out[i] = cp[i]
+        i += 1u64
+    }
+    total
+}
+
+priv fn rtw_world_telemetry(b: HostBridge, dim: i32, mut name_out: [u8]) -> Option<marrow.WorldTelemetry> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut req, 0u64, dim)
+        let resp: [u8; 284] = [0u8; 284]
+        let rc: i32 = rt_host_sync_call_read(b, HC_WORLD_TELEMETRY, req, mut resp)
+        if rc < marrow.WORLD_TELEMETRY_HDR_BYTES.to_i32() { return .None }
+        let .Some((t, clen)) = marrow.decode_world_telemetry_hdr(resp[0u64..rc.to_u64()]) else { return .None }
+        let n: u64 = if clen.to_u64() < name_out.len() { clen.to_u64() } else { name_out.len() }
+        let i: u64 = 0u64
+        while i < n {
+            name_out[i] = resp[marrow.WORLD_TELEMETRY_HDR_BYTES + i]
+            i += 1u64
+        }
+        return .Some(t)
+    }
+    let .Some((t, nm)) = marrow.sim_world_telemetry_locked(b.sim.world_telemetry, dim) else { return .None }
+    let nb: Vec<u8> = std.bytes.of_str(nm)
+    let _ = marrow.copy_bounded_text_i64(nb.view_of(), marrow.WORLD_TELEMETRY_NAME_MAX_BYTES, mut name_out)
+    .Some(t)
+}
+
+priv fn rtw_item_meta_ex(b: HostBridge, item_hash: u64, meta_id: u32) -> Option<marrow.ItemMetaEx> needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        let resp: [u8; 8] = [0u8; 8]
+        let rc: i32 = rt_host_sync_call_read(b, HC_ITEM_META_EX, req, mut resp)
+        if rc < 8i32 { return .None }
+        return marrow.decode_item_meta_ex(resp)
+    }
+    marrow.sim_item_meta_ex_locked(b.sim.world_telemetry, item_hash, meta_id)
+}
+
+priv fn rtw_item_destroy_speed(b: HostBridge, item_hash: u64, meta_id: u32, state_id: u32) -> f32 needs { sys.SysC } {
+    if meta_id == marrow.META_ID_INVALID { return 0.0f32 }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return 0.0f32 }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        wire.put_u32_le(mut req, 12u64, state_id)
+        let resp: [u8; 4] = [0u8; 4]
+        let rc: i32 = rt_host_sync_call_read(b, HC_ITEM_DESTROY_SPEED, req, mut resp)
+        if rc < 4i32 { return 0.0f32 }
+        let v: f32 = f32.from_bits(wire.get_u32_le(resp, 0u64))
+        return if v.is_finite() && v >= 0.0f32 { v } else { 0.0f32 }
+    }
+    marrow.sim_item_destroy_speed_locked(b.sim.world_telemetry, item_hash, meta_id, state_id)
+}
+
+// Host text reply layout: status_or_total:i64 (0..8), copy_len:u32 (8..12), utf8[copy_len] (12..).
+priv fn wt_unpack_text_reply(resp: [u8], rc: i32, mut out: [u8]) -> i64 {
+    if rc < 12i32 { return marrow.TELEMETRY_ERR_UNAVAILABLE }
+    let total: i64 = wire.get_i64_le(resp, 0u64)
+    if total < 0i64 { return total }
+    let clen: u64 = wire.get_u32_le(resp, 8u64).to_u64()
+    let avail: u64 = rc.to_u64() - 12u64
+    let n0: u64 = if clen < avail { clen } else { avail }
+    let n: u64 = if n0 < out.len() { n0 } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = resp[12u64 + i]
+        i += 1u64
+    }
+    total
+}
+
+priv fn rtw_item_components_snbt(b: HostBridge, item_hash: u64, meta_id: u32, include_defaults: bool, mut out: [u8]) -> i64 needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return marrow.TELEMETRY_ERR_UNAVAILABLE }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return marrow.TELEMETRY_ERR_UNAVAILABLE }
+        let want: u64 = if out.len() > marrow.ITEM_COMPONENTS_SNBT_MAX_BYTES { marrow.ITEM_COMPONENTS_SNBT_MAX_BYTES } else { out.len() }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        req[12u64] = if include_defaults { 1u8 } else { 0u8 }
+        wire.put_u32_le(mut req, 16u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(12u64 + want, 0u8)
+        let rc: i32 = rt_host_sync_call_read(b, HC_ITEM_COMPONENTS_SNBT, req, mut resp.view_of_mut())
+        return wt_unpack_text_reply(resp.view_of(), rc, mut out)
+    }
+    let .Some(s) = marrow.sim_item_components_snbt_locked(b.sim.world_telemetry, item_hash, meta_id, include_defaults) else {
+        return marrow.TELEMETRY_ERR_UNAVAILABLE
+    }
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    marrow.copy_bounded_text_i64(raw.view_of(), marrow.ITEM_COMPONENTS_SNBT_MAX_BYTES, mut out)
+}
+
+priv fn rtw_item_tooltip_lines_server(b: HostBridge, item_hash: u64, meta_id: u32, player_id: u32, advanced: bool, mut out: [u8]) -> i64 needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return marrow.TELEMETRY_ERR_UNAVAILABLE }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return marrow.TELEMETRY_ERR_UNAVAILABLE }
+        let want: u64 = if out.len() > marrow.ITEM_TOOLTIP_SERVER_MAX_BYTES { marrow.ITEM_TOOLTIP_SERVER_MAX_BYTES } else { out.len() }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        wire.put_u32_le(mut req, 12u64, player_id)
+        req[16u64] = if advanced { 1u8 } else { 0u8 }
+        wire.put_u32_le(mut req, 20u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(12u64 + want, 0u8)
+        let rc: i32 = rt_host_sync_call_read(b, HC_ITEM_TOOLTIP_LINES_SERVER, req, mut resp.view_of_mut())
+        return wt_unpack_text_reply(resp.view_of(), rc, mut out)
+    }
+    let .Some(s) = marrow.sim_item_tooltip_lines_server_locked(b.sim.world_telemetry, item_hash, meta_id, advanced) else {
+        return marrow.TELEMETRY_ERR_UNAVAILABLE
+    }
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    marrow.copy_bounded_text_i64(raw.view_of(), marrow.ITEM_TOOLTIP_SERVER_MAX_BYTES, mut out)
+}
+
+priv fn rtw_block_possible_props(b: HostBridge, state_id: u32, mut out: [u8]) -> i64 needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return marrow.TELEMETRY_ERR_UNAVAILABLE }
+        let want: u64 = if out.len() > marrow.BLOCK_POSSIBLE_PROPS_MAX_BYTES { marrow.BLOCK_POSSIBLE_PROPS_MAX_BYTES } else { out.len() }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, state_id)
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(12u64 + want, 0u8)
+        let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_POSSIBLE_PROPS, req, mut resp.view_of_mut())
+        return wt_unpack_text_reply(resp.view_of(), rc, mut out)
+    }
+    let .Some(s) = b.sim.world_telemetry.block_props.lookup(state_id) else {
+        return marrow.TELEMETRY_ERR_UNAVAILABLE
+    }
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    marrow.copy_bounded_text_i64(raw.view_of(), marrow.BLOCK_POSSIBLE_PROPS_MAX_BYTES, mut out)
+}
+
+priv fn wt_reply_text(out_ptr: u64, out_cap: u32, total: i64, data: [u8]) -> i32 needs { sys.SysC } {
+    if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let hdr: [u8; 12] = [0u8; 12]
+    wire.put_i64_le(mut hdr, 0u64, total)
+    let clen: u64 = if total > 0i64 {
+        let t: u64 = total.to_u64()
+        let d: u64 = if t < data.len() { t } else { data.len() }
+        let room: u64 = out_cap.to_u64() - 12u64
+        if d < room { d } else { room }
+    } else {
+        0u64
+    }
+    wire.put_u32_le(mut hdr, 8u64, clen.to_u32())
+    if clen == 0u64 {
+        return svc_reply_bytes(out_ptr, out_cap, hdr)
+    }
+    svc_reply_hdr_payload(out_ptr, out_cap, hdr, data[0u64..clen])
+}
+
+/// Raw-pointer dispatcher for `OP_WR_ENTITY_SOUNDS..=OP_WR_BLOCK_POSSIBLE_PROPS`.
+pub fn rt_dispatch_wr_telemetry_raw(
+    bh: u64,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let il: u64 = in_len.to_u64()
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+
+    if op == marrow.OP_WR_ENTITY_SOUNDS {
+        if il != 8u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 17u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(req, 0u64) }
+        let out: [u8; 17] = [0u8; 17]
+        if rtw_entity_sounds(b_sl[0u64], eid) is .Some((h, d)) {
+            out[0u64] = 1u8
+            wire.put_u64_le(mut out, 1u64, h)
+            wire.put_u64_le(mut out, 9u64, d)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if op == marrow.OP_WR_ENTITY_CONTAINER_SLOTS {
+        if il != 16u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(req, 0u64) }
+        let start: u32 = wire.get_u32_le(req, 8u64)
+        let req_max: u64 = wire.get_u32_le(req, 12u64).to_u64()
+        let room: u64 = (out_cap.to_u64() - 8u64) / 16u64
+        let w0: u64 = if req_max < marrow.ENTITY_CONTAINER_MAX_PAGE { req_max } else { marrow.ENTITY_CONTAINER_MAX_PAGE }
+        let want: u64 = if w0 < room { w0 } else { room }
+        let slots: [marrow.StackHandle; 64] = [marrow.stack_handle_empty(); 64]
+        let total: i32 = rtw_entity_container_slots(b_sl[0u64], eid, start, mut slots[0u64..want])
+        let cnt: u64 = if total > 0i32 && start.to_u64() < total.to_u64() {
+            let rem: u64 = total.to_u64() - start.to_u64()
+            if rem < want { rem } else { want }
+        } else {
+            0u64
+        }
+        let resp: [u8; 1032] = [0u8; 1032]
+        wire.put_i32_le(mut resp, 0u64, total)
+        wire.put_u32_le(mut resp, 4u64, cnt.to_u32())
+        let i: u64 = 0u64
+        while i < cnt {
+            let at: u64 = 8u64 + i * 16u64
+            let _e: bool = marrow.encode_craft_stack(mut resp[at..(at + 16u64)], slots[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..(8u64 + cnt * 16u64)])
+    }
+    if op == marrow.OP_WR_WORLD_TELEMETRY {
+        if il != 4u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.WORLD_TELEMETRY_HDR_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let dim: i32 = wire.get_i32_le(req, 0u64)
+        let room: u64 = out_cap.to_u64() - marrow.WORLD_TELEMETRY_HDR_BYTES
+        let want: u64 = if room < marrow.WORLD_TELEMETRY_NAME_MAX_BYTES { room } else { marrow.WORLD_TELEMETRY_NAME_MAX_BYTES }
+        let nbuf: [u8; 256] = [0u8; 256]
+        let hdr: [u8; 28] = [0u8; 28]
+        let .Some(t) = rtw_world_telemetry(b_sl[0u64], dim, mut nbuf[0u64..want]) else {
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        let clen: u64 = if t.name_len.to_u64() < want { t.name_len.to_u64() } else { want }
+        let _e: bool = marrow.encode_world_telemetry_hdr(mut hdr, t, clen.to_u16())
+        if clen == 0u64 { return svc_reply_bytes(out_ptr, out_cap, hdr) }
+        return svc_reply_hdr_payload(out_ptr, out_cap, hdr, nbuf[0u64..clen])
+    }
+    if op == marrow.OP_WR_ITEM_META_EX {
+        if il != 12u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let out: [u8; 8] = [0u8; 8]
+        if rtw_item_meta_ex(b_sl[0u64], wire.get_u64_le(req, 0u64), wire.get_u32_le(req, 8u64)) is .Some(m) {
+            out[0u64] = 1u8
+            out[1u64] = m.rarity
+            out[2u64] = if m.enchantable { 1u8 } else { 0u8 }
+            wire.put_i32_le(mut out, 4u64, m.repair_cost)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if op == marrow.OP_WR_ITEM_DESTROY_SPEED {
+        if il != 16u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let spd: f32 = rtw_item_destroy_speed(
+            b_sl[0u64], wire.get_u64_le(req, 0u64), wire.get_u32_le(req, 8u64), wire.get_u32_le(req, 12u64),
+        )
+        let out: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut out, 0u64, spd.to_bits())
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if op == marrow.OP_WR_ITEM_COMPONENTS_SNBT {
+        if il != 20u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 20] = [0u8; 20]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let inc_b: u8 = req[12u64]
+        if inc_b > 1u8 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req_max: u64 = wire.get_u32_le(req, 16u64).to_u64()
+        let room: u64 = out_cap.to_u64() - 12u64
+        let w0: u64 = if req_max < marrow.ITEM_COMPONENTS_SNBT_MAX_BYTES { req_max } else { marrow.ITEM_COMPONENTS_SNBT_MAX_BYTES }
+        let want: u64 = if w0 < room { w0 } else { room }
+        let buf: Vec<u8> = Vec.filled<u8>(want, 0u8)
+        let total: i64 = rtw_item_components_snbt(
+            b_sl[0u64], wire.get_u64_le(req, 0u64), wire.get_u32_le(req, 8u64), inc_b == 1u8, mut buf.view_of_mut(),
+        )
+        return wt_reply_text(out_ptr, out_cap, total, buf.view_of())
+    }
+    if op == marrow.OP_WR_ITEM_TOOLTIP_LINES_SERVER {
+        if il != 24u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 24] = [0u8; 24]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let adv_b: u8 = req[16u64]
+        if adv_b > 1u8 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req_max: u64 = wire.get_u32_le(req, 20u64).to_u64()
+        let room: u64 = out_cap.to_u64() - 12u64
+        let w0: u64 = if req_max < marrow.ITEM_TOOLTIP_SERVER_MAX_BYTES { req_max } else { marrow.ITEM_TOOLTIP_SERVER_MAX_BYTES }
+        let want: u64 = if w0 < room { w0 } else { room }
+        let buf: Vec<u8> = Vec.filled<u8>(want, 0u8)
+        let total: i64 = rtw_item_tooltip_lines_server(
+            b_sl[0u64], wire.get_u64_le(req, 0u64), wire.get_u32_le(req, 8u64),
+            wire.get_u32_le(req, 12u64), adv_b == 1u8, mut buf.view_of_mut(),
+        )
+        return wt_reply_text(out_ptr, out_cap, total, buf.view_of())
+    }
+    if op == marrow.OP_WR_BLOCK_POSSIBLE_PROPS {
+        if il != 8u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let state_id: u32 = wire.get_u32_le(req, 0u64)
+        let req_max: u64 = wire.get_u32_le(req, 4u64).to_u64()
+        let room: u64 = out_cap.to_u64() - 12u64
+        let w0: u64 = if req_max < marrow.BLOCK_POSSIBLE_PROPS_MAX_BYTES { req_max } else { marrow.BLOCK_POSSIBLE_PROPS_MAX_BYTES }
+        let want: u64 = if w0 < room { w0 } else { room }
+        let buf: Vec<u8> = Vec.filled<u8>(want, 0u8)
+        let total: i64 = rtw_block_possible_props(b_sl[0u64], state_id, mut buf.view_of_mut())
+        return wt_reply_text(out_ptr, out_cap, total, buf.view_of())
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+/// Dispatches `OP_DATA_FLUID_INFO` (`in: fluid_hash:u64`, `out: ok:u8 + FluidInfo[56]`).
+pub fn svc_data_fluid_info(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 57u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let fh: u64 = wire.get_u64_le(in_bytes, 0u64)
+    let out: [u8; 57] = [0u8; 57]
+    if fh == 0u64 {
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) {
+        if b_sl[0u64].host_sync_call_fn != 0u64 {
+            let rc: i32 = rt_host_sync_call_read(b_sl[0u64], HC_FLUID_INFO, in_bytes, mut out)
+            if rc < 57i32 || out[0u64] != 1u8 {
+                out[0u64] = 0u8
+            }
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if marrow.sim_fluid_info_locked(b_sl[0u64].sim.world_telemetry, fh) is .Some(info) {
+        out[0u64] = 1u8
+        let _e: bool = marrow.encode_fluid_info(mut out[1u64..57u64], info)
+    }
+    svc_reply_bytes(out_ptr, out_cap, out)
+}

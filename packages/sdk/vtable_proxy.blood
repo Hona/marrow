@@ -6823,6 +6823,64 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_comparator_signal_locked(st, dim, x, y, z, face)
         })
     }
+    fn entity_sounds(entity: ai.EntityId) -> Option<(u64, u64)> {
+        std.sync.Shared.with_mutex<SimState, Option<(u64, u64)>>(s, |mut st: SimState| -> Option<(u64, u64)> {
+            st.world_telemetry.entity_sounds.lookup(entity.bits)
+        })
+    }
+    fn entity_container_slots(entity: ai.EntityId, start: u32, mut out: [StackHandle]) -> i32 {
+        let cap: u64 = out.len()
+        let (total, cp): (i32, Vec<StackHandle>) = std.sync.Shared.with_mutex<SimState, (i32, Vec<StackHandle>)>(s, |mut st: SimState| -> (i32, Vec<StackHandle>) {
+            sim_entity_container_slots_locked(st.world_telemetry, entity, start, cap)
+        })
+        let i: u64 = 0u64
+        while i < cp.len() && i < out.len() { out[i] = cp[i]; i += 1u64 }
+        total
+    }
+    fn world_telemetry(dim: i32, mut name_out: [u8]) -> Option<WorldTelemetry> {
+        let res: Option<(WorldTelemetry, str)> = std.sync.Shared.with_mutex<SimState, Option<(WorldTelemetry, str)>>(s, |mut st: SimState| -> Option<(WorldTelemetry, str)> {
+            sim_world_telemetry_locked(st.world_telemetry, dim)
+        })
+        let .Some((t, nm)) = res else { return .None }
+        let nb: Vec<u8> = std.bytes.of_str(nm)
+        let _ = copy_bounded_text_i64(nb.view_of(), WORLD_TELEMETRY_NAME_MAX_BYTES, mut name_out)
+        .Some(t)
+    }
+    fn item_meta_ex(item_hash: u64, meta_id: u32) -> Option<ItemMetaEx> {
+        std.sync.Shared.with_mutex<SimState, Option<ItemMetaEx>>(s, |mut st: SimState| -> Option<ItemMetaEx> {
+            sim_item_meta_ex_locked(st.world_telemetry, item_hash, meta_id)
+        })
+    }
+    fn item_destroy_speed(item_hash: u64, meta_id: u32, state_id: u32) -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+            sim_item_destroy_speed_locked(st.world_telemetry, item_hash, meta_id, state_id)
+        })
+    }
+    fn item_components_snbt(item_hash: u64, meta_id: u32, include_defaults: bool, mut out: [u8]) -> i64 {
+        let res: Option<str> = std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+            sim_item_components_snbt_locked(st.world_telemetry, item_hash, meta_id, include_defaults)
+        })
+        let .Some(txt) = res else { return TELEMETRY_ERR_UNAVAILABLE }
+        let raw: Vec<u8> = std.bytes.of_str(txt)
+        copy_bounded_text_i64(raw.view_of(), ITEM_COMPONENTS_SNBT_MAX_BYTES, mut out)
+    }
+    fn item_tooltip_lines_server(item_hash: u64, meta_id: u32, player_id: u32, advanced: bool, mut out: [u8]) -> i64 {
+        let _p: u32 = player_id
+        let res: Option<str> = std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+            sim_item_tooltip_lines_server_locked(st.world_telemetry, item_hash, meta_id, advanced)
+        })
+        let .Some(txt) = res else { return TELEMETRY_ERR_UNAVAILABLE }
+        let raw: Vec<u8> = std.bytes.of_str(txt)
+        copy_bounded_text_i64(raw.view_of(), ITEM_TOOLTIP_SERVER_MAX_BYTES, mut out)
+    }
+    fn block_possible_props(state_id: u32, mut out: [u8]) -> i64 {
+        let res: Option<str> = std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+            st.world_telemetry.block_props.lookup(state_id)
+        })
+        let .Some(txt) = res else { return TELEMETRY_ERR_UNAVAILABLE }
+        let raw: Vec<u8> = std.bytes.of_str(txt)
+        copy_bounded_text_i64(raw.view_of(), BLOCK_POSSIBLE_PROPS_MAX_BYTES, mut out)
+    }
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
         std.sync.Shared.with_mutex<SimState, Option<f64>>(s, |mut st: SimState| -> Option<f64> {
             sim_entity_attr_value_locked(st, entity, attr_hash)
@@ -8758,6 +8816,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_potion_color_override_locked(mut st.media_extras, slot, potion_id_hash, argb)
         })
     }
+    fn narrate(text: str, interrupt: bool) -> bool {
+        let cp: str = text.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            sim_narrate_locked(mut st.world_telemetry, cp, interrupt)
+        })
+    }
     fn creative_tab_stacks(tab_hash: u64, offset: u32, mut out: [u8]) -> i64 {
         let fit0: u64 = out.len() / CREATIVE_TAB_ENTRY_WIRE_BYTES
         let cap: u64 = if fit0 < CREATIVE_TAB_STACKS_MAX_PAGE { fit0 } else { CREATIVE_TAB_STACKS_MAX_PAGE }
@@ -10272,6 +10337,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn fluid_tint(fluid_hash: u64) -> Option<u32> {
         std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> { sim_fluid_tint_locked(st, fluid_hash) })
+    }
+    fn fluid_info(fluid_hash: u64) -> Option<FluidInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<FluidInfo>>(s, |mut st: SimState| -> Option<FluidInfo> { sim_fluid_info_locked(st.world_telemetry, fluid_hash) })
     }
 
     // --- 11: InputWrite ---

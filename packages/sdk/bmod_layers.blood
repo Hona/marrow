@@ -4386,6 +4386,17 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         wire.put_u64_le(mut req, 4u64, potion_id_hash)
         bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_SET_POTION_COLOR_OVERRIDE, req)
     }
+    fn narrate(text: str, interrupt: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+        let tb: Vec<u8> = std.bytes.of_str(text)
+        if !narrate_text_bytes_valid(tb.view_of()) { return false }
+        let req: [u8; 260] = [0u8; 260]
+        req[0u64] = if interrupt { 1u8 } else { 0u8 }
+        wire.put_u16_le(mut req, 2u64, tb.len().to_u16())
+        let i: u64 = 0u64
+        while i < tb.len() { req[4u64 + i] = tb[i]; i += 1u64 }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_NARRATE, req[0u64..(4u64 + tb.len())])
+    }
     fn creative_tab_stacks(tab_hash: u64, offset: u32, mut out: [u8]) -> i64 {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
             return -1i64
@@ -7077,6 +7088,135 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_COMPARATOR_SIGNAL, req, mut out) else { return 0u8 }
         if n < 1u64 { return 0u8 }
         if out[0u64] > 15u8 { 15u8 } else { out[0u64] }
+    }
+    fn entity_sounds(entity: ai.EntityId) -> Option<(u64, u64)> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 17] = [0u8; 17]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_SOUNDS, req, mut resp) else { return .None }
+        if n < 17u64 || resp[0u64] != 1u8 { return .None }
+        .Some((wire.get_u64_le(resp, 1u64), wire.get_u64_le(resp, 9u64)))
+    }
+    fn entity_container_slots(entity: ai.EntityId, start: u32, mut out: [StackHandle]) -> i32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return -1i32 }
+        let want: u64 = if out.len() > ENTITY_CONTAINER_MAX_PAGE { ENTITY_CONTAINER_MAX_PAGE } else { out.len() }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u32_le(mut req, 8u64, start)
+        wire.put_u32_le(mut req, 12u64, want.to_u32())
+        let resp: [u8; 1032] = [0u8; 1032]
+        let rcap: u64 = 8u64 + want * 16u64
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_CONTAINER_SLOTS, req, mut resp[0u64..rcap]) else { return -1i32 }
+        if n < 8u64 { return -1i32 }
+        let total: i32 = wire.get_i32_le(resp, 0u64)
+        let cnt: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+        let avail: u64 = (n - 8u64) / 16u64
+        let k0: u64 = if cnt < want { cnt } else { want }
+        let k: u64 = if k0 < avail { k0 } else { avail }
+        let i: u64 = 0u64
+        while i < k {
+            let at: u64 = 8u64 + i * 16u64
+            out[i] = decode_craft_stack(resp[at..(at + 16u64)])
+            i += 1u64
+        }
+        total
+    }
+    fn world_telemetry(dim: i32, mut name_out: [u8]) -> Option<WorldTelemetry> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut req, 0u64, dim)
+        let resp: [u8; 284] = [0u8; 284]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_WORLD_TELEMETRY, req, mut resp) else { return .None }
+        let .Some((t, clen)) = decode_world_telemetry_hdr(resp[0u64..n]) else { return .None }
+        let k: u64 = if clen.to_u64() < name_out.len() { clen.to_u64() } else { name_out.len() }
+        let i: u64 = 0u64
+        while i < k { name_out[i] = resp[WORLD_TELEMETRY_HDR_BYTES + i]; i += 1u64 }
+        .Some(t)
+    }
+    fn item_meta_ex(item_hash: u64, meta_id: u32) -> Option<ItemMetaEx> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        let resp: [u8; 8] = [0u8; 8]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_META_EX, req, mut resp) else { return .None }
+        if n < 8u64 { return .None }
+        decode_item_meta_ex(resp)
+    }
+    fn item_destroy_speed(item_hash: u64, meta_id: u32, state_id: u32) -> f32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || meta_id == META_ID_INVALID { return 0.0f32 }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        wire.put_u32_le(mut req, 12u64, state_id)
+        let resp: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_DESTROY_SPEED, req, mut resp) else { return 0.0f32 }
+        if n < 4u64 { return 0.0f32 }
+        let v: f32 = f32.from_bits(wire.get_u32_le(resp, 0u64))
+        if v.is_finite() && v >= 0.0f32 { v } else { 0.0f32 }
+    }
+    fn item_components_snbt(item_hash: u64, meta_id: u32, include_defaults: bool, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID { return TELEMETRY_ERR_UNAVAILABLE }
+        let want: u64 = if out.len() > ITEM_COMPONENTS_SNBT_MAX_BYTES { ITEM_COMPONENTS_SNBT_MAX_BYTES } else { out.len() }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        req[12u64] = if include_defaults { 1u8 } else { 0u8 }
+        wire.put_u32_le(mut req, 16u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(12u64 + want, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_COMPONENTS_SNBT, req, mut resp.view_of_mut()) else { return TELEMETRY_ERR_UNAVAILABLE }
+        if n < 12u64 { return TELEMETRY_ERR_UNAVAILABLE }
+        let rv: [u8] = resp.view_of()
+        let total: i64 = wire.get_i64_le(rv, 0u64)
+        if total < 0i64 { return total }
+        let clen: u64 = wire.get_u32_le(rv, 8u64).to_u64()
+        let k0: u64 = if clen < n - 12u64 { clen } else { n - 12u64 }
+        let k: u64 = if k0 < out.len() { k0 } else { out.len() }
+        let i: u64 = 0u64
+        while i < k { out[i] = rv[12u64 + i]; i += 1u64 }
+        total
+    }
+    fn item_tooltip_lines_server(item_hash: u64, meta_id: u32, player_id: u32, advanced: bool, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID { return TELEMETRY_ERR_UNAVAILABLE }
+        let want: u64 = if out.len() > ITEM_TOOLTIP_SERVER_MAX_BYTES { ITEM_TOOLTIP_SERVER_MAX_BYTES } else { out.len() }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        wire.put_u32_le(mut req, 12u64, player_id)
+        req[16u64] = if advanced { 1u8 } else { 0u8 }
+        wire.put_u32_le(mut req, 20u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(12u64 + want, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_TOOLTIP_LINES_SERVER, req, mut resp.view_of_mut()) else { return TELEMETRY_ERR_UNAVAILABLE }
+        if n < 12u64 { return TELEMETRY_ERR_UNAVAILABLE }
+        let rv: [u8] = resp.view_of()
+        let total: i64 = wire.get_i64_le(rv, 0u64)
+        if total < 0i64 { return total }
+        let clen: u64 = wire.get_u32_le(rv, 8u64).to_u64()
+        let k0: u64 = if clen < n - 12u64 { clen } else { n - 12u64 }
+        let k: u64 = if k0 < out.len() { k0 } else { out.len() }
+        let i: u64 = 0u64
+        while i < k { out[i] = rv[12u64 + i]; i += 1u64 }
+        total
+    }
+    fn block_possible_props(state_id: u32, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return TELEMETRY_ERR_UNAVAILABLE }
+        let want: u64 = if out.len() > BLOCK_POSSIBLE_PROPS_MAX_BYTES { BLOCK_POSSIBLE_PROPS_MAX_BYTES } else { out.len() }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, state_id)
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(12u64 + want, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_POSSIBLE_PROPS, req, mut resp.view_of_mut()) else { return TELEMETRY_ERR_UNAVAILABLE }
+        if n < 12u64 { return TELEMETRY_ERR_UNAVAILABLE }
+        let rv: [u8] = resp.view_of()
+        let total: i64 = wire.get_i64_le(rv, 0u64)
+        if total < 0i64 { return total }
+        let clen: u64 = wire.get_u32_le(rv, 8u64).to_u64()
+        let k0: u64 = if clen < n - 12u64 { clen } else { n - 12u64 }
+        let k: u64 = if k0 < out.len() { k0 } else { out.len() }
+        let i: u64 = 0u64
+        while i < k { out[i] = rv[12u64 + i]; i += 1u64 }
+        total
     }
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) || attr_hash == 0u64 { return .None }
@@ -10989,6 +11129,15 @@ pub layer BmodDataLayer(ctx: VtableCallCtx): Data needs { VtableInvoker } {
         let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_FLUID_TINT, req, mut out) else { return .None }
         if n < 5u64 || out[0u64] != 1u8 { return .None }
         decode_u32_resp(out[1u64..5u64])
+    }
+    fn fluid_info(fluid_hash: u64) -> Option<FluidInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_DATA) || fluid_hash == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, fluid_hash)
+        let out: [u8; 57] = [0u8; 57]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_FLUID_INFO, req, mut out) else { return .None }
+        if n < 57u64 || out[0u64] != 1u8 { return .None }
+        decode_fluid_info(out[1u64..57u64])
     }
     fn data_revision() -> u64 {
         if !bmod_can_call(ctx, abi_vtable.SVC_DATA) {

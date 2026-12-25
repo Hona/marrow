@@ -688,7 +688,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 675u32
+        assert total_ops == 685u32
 
         // Contiguous Core opcodes through OP_CORE_NOTE_SIM_ACTIVITY (0x0029) and bounds check at 0x002A.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -724,7 +724,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_DATA, marrow.OP_DATA_ENTITY_TYPE_CATEGORIES) == data_bit
         assert required_cap_for_op(abi_vtable.SVC_DATA, marrow.OP_DATA_FLUID_TINT) == data_bit
         assert required_cap_for_op(abi_vtable.SVC_DATA, marrow.OP_DATA_TAG_ENTRIES) == data_bit
-        assert required_cap_for_op(abi_vtable.SVC_DATA, 0x0A10u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_DATA, marrow.OP_DATA_FLUID_INFO) == data_bit
+        assert required_cap_for_op(abi_vtable.SVC_DATA, 0x0A11u32) == 0u64
 
         // Contiguous InputWrite opcodes through OP_INPUT_WRITE_KEYBIND_SAVE (0x0B0D) and bounds check at 0x0B0E.
         let iw_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_INPUT_WRITE)
@@ -852,7 +853,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CREATIVE_TAB_STACKS) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_COMPONENT_INTERN_SNBT_CLIENT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_SELECTABLE_RECIPES) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0585u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_NARRATE) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0586u32) == 0u64
         assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_PEEK) == abi_vtable.SVC_BIT_NET
         assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_PEEK_AT) == abi_vtable.SVC_BIT_NET
         assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_RECV_SEQ) == abi_vtable.SVC_BIT_NET
@@ -1010,7 +1012,15 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENCHANTMENT_CHECK) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ITEM_CRAFT_PROPS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_MATCH_STONECUTTING) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0798u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_SOUNDS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_CONTAINER_SLOTS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_WORLD_TELEMETRY) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ITEM_META_EX) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ITEM_DESTROY_SPEED) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ITEM_COMPONENTS_SNBT) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ITEM_TOOLTIP_LINES_SERVER) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_POSSIBLE_PROPS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x07A0u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_LOOT_EDIT (0x0839) and bounds check at 0x083A.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)

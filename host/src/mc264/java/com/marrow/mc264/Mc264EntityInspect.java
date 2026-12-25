@@ -792,7 +792,22 @@ public final class Mc264EntityInspect {
         if (e.getPistonPushReaction() == net.minecraft.world.level.material.PushReaction.IGNORE_ENTITY) {
             flags |= ServerEventCodec.ED_FLAG_PISTON_IGNORE;
         }
+        if (e.isInWaterOrRain()) {
+            flags |= ServerEventCodec.ED_FLAG_IN_WATER_OR_RAIN;
+        }
+        if (e instanceof net.minecraft.world.entity.Shearable sh && sh.readyForShearing()) {
+            flags |= ServerEventCodec.ED_FLAG_SHEARABLE;
+        }
+        if (e instanceof net.minecraft.world.entity.animal.Animal) {
+            flags |= ServerEventCodec.ED_FLAG_IS_ANIMAL;
+        }
+        if (e instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart) {
+            flags |= ServerEventCodec.ED_FLAG_IS_MINECART;
+        }
         if (e instanceof LivingEntity le) {
+            if (le.isUsingItem() && le.getUseItemRemainingTicks() > 0) {
+                flags |= ServerEventCodec.ED_FLAG_USING_ITEM;
+            }
             flags |= ServerEventCodec.ED_FLAG_LIVING;
             health = safeF32(le.getHealth());
             maxHealth = safeF32(le.getMaxHealth());

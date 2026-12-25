@@ -1325,6 +1325,15 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == HC_REDSTONE_SIGNAL
         || op == HC_COMPARATOR_SIGNAL
         || op == HC_FEATURE_GET_BLOCK
+        || op == HC_ENTITY_SOUNDS
+        || op == HC_ENTITY_CONTAINER_SLOTS
+        || op == HC_WORLD_TELEMETRY
+        || op == HC_ITEM_META_EX
+        || op == HC_ITEM_DESTROY_SPEED
+        || op == HC_ITEM_COMPONENTS_SNBT
+        || op == HC_ITEM_TOOLTIP_LINES_SERVER
+        || op == HC_BLOCK_POSSIBLE_PROPS
+        || op == HC_FLUID_INFO
         || op == HC_MATCH_CRAFTING
         || op == HC_REDSTONE_WIRE_PROBE_BOX
         || op == HC_REDSTONE_WIRE_PROBE_BATCH
@@ -1481,6 +1490,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_SET_HELD_CANVAS
         || op == SYNC_OP_SET_ITEM_FRAME_CANVAS
         || op == SYNC_OP_SET_POTION_COLOR_OVERRIDE
+        || op == SYNC_OP_NARRATE
         || op == SYNC_OP_LECTERN_SET
 }
 

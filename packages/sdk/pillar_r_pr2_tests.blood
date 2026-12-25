@@ -1,0 +1,115 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn pr2_codecs_zero_alloc() -> bool {
+    let fi: FluidInfo = FluidInfo {
+        block_state_id: 77u32,
+        density: -100i32,
+        viscosity: 500u32,
+        temp_mk: 450_000u32,
+        bucket_item_hash: 0x11u64,
+        pickup_sound_hash: 0x22u64,
+        empty_sound_hash: 0x33u64,
+        vaporize_sound_hash: 0x44u64,
+        luminosity: 12u8,
+        is_gas: true,
+        rarity: ITEM_RARITY_RARE,
+    }
+    let fbuf: [u8; 56] = [0u8; 56]
+    if !encode_fluid_info(mut fbuf, fi) { return false }
+    let .Some(dfi) = decode_fluid_info(fbuf) else { return false }
+    if dfi != fi { return false }
+
+    let wt: WorldTelemetry = WorldTelemetry {
+        rain_time: 1200i32,
+        thunder_time: 3400i32,
+        clear_weather_time: 0i32,
+        avg_tick_time_ns: 4_500_000i64,
+        name_len: 5u32,
+    }
+    let wbuf: [u8; 33] = [0u8; 33]
+    if !encode_world_telemetry_hdr(mut wbuf, wt, 5u16) { return false }
+    let .Some((dwt, clen)) = decode_world_telemetry_hdr(wbuf) else { return false }
+    if dwt != wt || clen != 5u16 { return false }
+
+    let mbuf: [u8; 8] = [1u8, ITEM_RARITY_EPIC, 1u8, 0u8, 7u8, 0u8, 0u8, 0u8]
+    let .Some(dm) = decode_item_meta_ex(mbuf) else { return false }
+    if dm.rarity != ITEM_RARITY_EPIC || !dm.enchantable || dm.repair_cost != 7i32 { return false }
+
+    let ok_txt: [u8; 5] = [104u8, 101u8, 108u8, 108u8, 111u8]
+    let bad_ctrl: [u8; 2] = [104u8, 10u8]
+    let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+    let empty: [u8; 0] = []
+    narrate_text_bytes_valid(ok_txt)
+        && !narrate_text_bytes_valid(bad_ctrl)
+        && !narrate_text_bytes_valid(bad_utf8)
+        && !narrate_text_bytes_valid(empty)
+}
+
+test "pillar_r_pr2_ed_flags_codecs_and_sim_host" {
+    assert ED_FLAG_USING_ITEM == (1u32 << 15u32)
+    assert ED_FLAG_IN_WATER_OR_RAIN == (1u32 << 16u32)
+    assert ED_FLAG_SHEARABLE == (1u32 << 17u32)
+    assert ED_FLAG_IS_ANIMAL == (1u32 << 18u32)
+    assert ED_FLAG_IS_MINECART == (1u32 << 19u32)
+    assert pr2_codecs_zero_alloc()
+
+    let s = sim_new()
+    let eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
+    let pick: u64 = channel_hash("minecraft:diamond_pickaxe")
+    sim_set_entity_sounds(s, eid, 0xAAu64, 0xBBu64)
+    let st0: StackHandle = StackHandle { key: resource.key_from_bits(pick), amount: 1i64, aux_val: 0u64 }
+    let st1: StackHandle = StackHandle { key: resource.key_from_bits(channel_hash("minecraft:apple")), amount: 12i64, aux_val: 0u64 }
+    sim_set_entity_container(s, eid, [st0, st1])
+    sim_set_world_telemetry(s, 0i32, 600i32, 1200i32, 0i32, 2_000_000i64, "TestWorld")
+    sim_set_item_meta_ex(s, pick, 0u32, ItemMetaEx { rarity: ITEM_RARITY_COMMON, enchantable: true, repair_cost: 3i32 })
+    sim_set_item_destroy_speed(s, pick, 0u32, 1u32, 8.0f32)
+    sim_set_item_components_snbt(s, pick, 0u32, false, "{\"minecraft:repair_cost\":3}")
+    sim_set_item_tooltip_lines_server(s, pick, 0u32, true, "Diamond Pickaxe\nminecraft:diamond_pickaxe")
+    sim_set_block_possible_props(s, 99u32, "lit=true,false\n")
+
+    provide { SimHost(s) } {
+        assert WorldRead.entity_sounds(eid) == .Some((0xAAu64, 0xBBu64))
+        assert WorldRead.entity_sounds(ai.EntityId { bits: (1u64 << 32u64) | 999u64 }).is_none()
+
+        let page: [StackHandle; 1] = [stack_handle_empty(); 1]
+        assert WorldRead.entity_container_slots(eid, 1u32, mut page) == 2i32
+        assert page[0u64].amount == 12i64
+        assert WorldRead.entity_container_slots(ai.EntityId { bits: (1u64 << 32u64) | 999u64 }, 0u32, mut page) == 0i32
+
+        let nbuf: [u8; 32] = [0u8; 32]
+        let .Some(wt) = WorldRead.world_telemetry(0i32, mut nbuf) else { assert false; return }
+        assert wt.rain_time == 600i32 && wt.avg_tick_time_ns == 2_000_000i64 && wt.name_len == 9u32
+        assert (std.text.from_utf8_slice(nbuf[0u64..9u64]) ?? "") == "TestWorld"
+
+        let .Some(im) = WorldRead.item_meta_ex(pick, 0u32) else { assert false; return }
+        assert im.enchantable && im.repair_cost == 3i32 && im.rarity == ITEM_RARITY_COMMON
+        assert WorldRead.item_destroy_speed(pick, 0u32, 1u32) == 8.0f32
+
+        let tbuf: [u8; 64] = [0u8; 64]
+        let slen: i64 = WorldRead.item_components_snbt(pick, 0u32, false, mut tbuf)
+        assert slen == 27i64
+        assert WorldRead.item_components_snbt(pick, 0u32, true, mut tbuf) == TELEMETRY_ERR_UNAVAILABLE
+        let ttlen: i64 = WorldRead.item_tooltip_lines_server(pick, 0u32, 0u32, true, mut tbuf)
+        assert ttlen == 41i64
+        let plen: i64 = WorldRead.block_possible_props(99u32, mut tbuf)
+        assert plen == 15i64
+
+        let .Some(wf) = Data.fluid_info(channel_hash("minecraft:water")) else { assert false; return }
+        assert wf.density == 1000i32 && wf.temp_mk == 300_000u32 && !wf.is_gas && wf.luminosity == 0u8
+        let .Some(lf) = Data.fluid_info(channel_hash("minecraft:lava")) else { assert false; return }
+        assert lf.density == 3000i32 && lf.luminosity == 15u8 && lf.vaporize_sound_hash == 0u64
+        assert Data.fluid_info(channel_hash("minecraft:empty")).is_none()
+
+        // Narrator defaults to inactive (headless-safe).
+        assert !Ui.narrate("hello", true)
+    }
+
+    sim_set_narrator_active(s, true)
+    provide { SimHost(s) } {
+        assert Ui.narrate("hello world", true)
+        assert !Ui.narrate("", false)
+        assert !Ui.narrate("bad\nline", false)
+    }
+    sim_close(move s)
+}

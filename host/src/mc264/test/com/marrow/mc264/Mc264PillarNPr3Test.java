@@ -120,7 +120,7 @@ public final class Mc264PillarNPr3Test {
         check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_SET_HELD_CANVAS), "607 client");
         check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_SET_ITEM_FRAME_CANVAS), "608 client");
         check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_SET_POTION_COLOR_OVERRIDE), "609 client");
-        check(!ClientMediaCodec.isClientSyncOp(610), "610 not client");
+        check(!ClientMediaCodec.isClientSyncOp(611), "611 not client");
         check(!ClientMediaCodec.isClientSyncOp(650), "650 not client");
         check(ClientMediaCodec.isCommonSyncOp(ClientMediaCodec.SYNC_OP_LECTERN_GET), "650 common");
         check(ClientMediaCodec.isCommonSyncOp(ClientMediaCodec.SYNC_OP_LECTERN_SET), "651 common");

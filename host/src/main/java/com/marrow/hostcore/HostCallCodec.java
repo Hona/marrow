@@ -27,7 +27,7 @@ public final class HostCallCodec {
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
     //   500..599 CombatEntityCodec  (500..510 cooking/default-snbt/explode/projectiles/attack-strength/start-use/anvil/use-state/potions; 511..599 reserved for entity/combat/projectile/brewing ops)
-    //   600..699 ClientMediaCodec   (600..609 client media/capture/canvas/potion tint; 650..651 lectern get/set; rest reserved)
+    //   600..699 ClientMediaCodec   (600..610 client media/capture/canvas/potion tint/narrate; 650..651 lectern get/set; rest reserved)
     //   700+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
     public static final int HC_BLOCK_OPS_END = 199;
@@ -111,6 +111,20 @@ public final class HostCallCodec {
     public static final int RANDOM_TICK_MAX_PER_SLOT = 512;
     public static final int RANDOM_TICK_MAX_PER_TICK = 2048;
     public static final int DEFERRED_CROP_OP_MAX = 1024;
+    public static final int HC_ENTITY_SOUNDS = 155;
+    public static final int HC_ENTITY_CONTAINER_SLOTS = 156;
+    public static final int HC_WORLD_TELEMETRY = 157;
+    public static final int HC_ITEM_META_EX = 158;
+    public static final int HC_ITEM_DESTROY_SPEED = 159;
+    public static final int HC_ITEM_COMPONENTS_SNBT = 160;
+    public static final int HC_ITEM_TOOLTIP_LINES_SERVER = 161;
+    public static final int HC_BLOCK_POSSIBLE_PROPS = 162;
+    public static final int HC_FLUID_INFO = 163;
+    public static final int ENTITY_CONTAINER_MAX_PAGE = 64;
+    public static final int WORLD_TELEMETRY_NAME_MAX_BYTES = 256;
+    public static final int ITEM_COMPONENTS_SNBT_MAX_BYTES = 65_536;
+    public static final int ITEM_TOOLTIP_SERVER_MAX_BYTES = 4_096;
+    public static final int BLOCK_POSSIBLE_PROPS_MAX_BYTES = 8_192;
 
     // --- Server automation & fluid world-op constants ---
     public static final int SYNTH_ACT_USE_ON_BLOCK = 1;

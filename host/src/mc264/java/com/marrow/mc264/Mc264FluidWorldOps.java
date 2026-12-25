@@ -78,7 +78,7 @@ public final class Mc264FluidWorldOps {
         return map.get(Long.valueOf(fluidHash));
     }
 
-    private static long bucketHashFor(Fluid fluid) {
+    static long bucketHashFor(Fluid fluid) {
         if (fluid == null || fluid == Fluids.EMPTY) return 0L;
         ResourceKey<Item> key = fluid.getBucket();
         if (key == null || key.identifier() == null) return 0L;
