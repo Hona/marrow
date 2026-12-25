@@ -1,4 +1,9 @@
-import { RECEIPT_SUMMARY } from "../generated/receipts";
+import {
+  RECEIPT_SUMMARY,
+  type ReceiptMc264Arm,
+  type ReceiptMc264Machine,
+  type ReceiptMc264MachineId,
+} from "../generated/receipts";
 
 function numOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -124,201 +129,405 @@ export function formatPctDelta(value: number, base: number): string {
 
 export const RECEIPTS_REPO_URL = "https://github.com/MarrowMC/marrow/tree/main/tests/bench/receipts";
 
-export type BenchMachineId = "adais" | "blade" | "air";
+export type BenchMachineId = ReceiptMc264MachineId;
+
+export type UnshadedScenarioKind =
+  | "default"
+  | "dxgi"
+  | "offscreen"
+  | "res-up"
+  | "high-rd"
+  | "pan"
+  | "fly"
+  | "hud"
+  | "swapchain";
 
 export interface UnshadedBenchRow {
   readonly id: string;
   readonly label: string;
+  readonly avgFps: number;
   readonly medianFps: number;
-  readonly avgFps?: number;
   readonly p1LowFps: number;
-  readonly rssPeakMb: number | null;
+  /** Peak RSS (MiB) on Windows/Linux, or peak memory footprint (MiB, /usr/bin/time -l) on macOS. */
+  readonly memPeakMib: number | null;
+  /** Per-process WDDM dedicated VRAM (adais) or app VRAM delta above idle (blade), in MiB. */
   readonly vramPeakMib?: number;
-  readonly fpsPerWatt?: number;
-  readonly draws?: number;
+  readonly validTrials: number;
+  readonly totalTrials: number;
   readonly deltaVsSodium?: string;
+  readonly sodiumDeltaLabel?: string;
   readonly deltaVsVanilla?: string;
   readonly maeVsVanilla?: number;
   readonly highlight?: boolean;
 }
 
-export interface MachineBenchSuite {
-  readonly id: BenchMachineId;
+export interface UnshadedScenario {
+  readonly id: string;
+  readonly kind: UnshadedScenarioKind;
   readonly chipLabel: string;
+  readonly chipTitle?: string;
   readonly metaLine: string;
-  readonly archived?: boolean;
+  readonly capped?: boolean;
+  readonly cleanTrials: number;
+  readonly targetTrials: number;
+  readonly maxArmTarget: number;
   readonly vanillaFps: number;
   readonly vesselFps: number;
-  readonly caption: string;
   readonly rows: readonly UnshadedBenchRow[];
 }
 
-export const M4_BENCH_META = {
-  machine: "MacBook Air (Apple M4)",
-  api: "OpenGL 4.1 (Metal)",
-  mcVersion: "1.21.1",
-  resolution: "1280x720",
-  renderDistance: 12,
-  java: "Java 21",
-  lwjgl: "3.3.3",
-  trials: 1,
-  warmupFrames: 500,
-  durationMs: 10_000,
-} as const;
+export interface MachineBenchSuite {
+  readonly id: BenchMachineId;
+  readonly chipLabel: string;
+  readonly receiptFile: string;
+  readonly extraReceiptFile?: string;
+  readonly caption: string;
+  readonly scenarios: readonly UnshadedScenario[];
+}
 
-export const M4_UNSHADED_BENCH: readonly UnshadedBenchRow[] = [
-  {
-    id: "sodium-stack",
-    label: "Sodium stack",
-    medianFps: 724.0,
-    p1LowFps: 287.1,
-    rssPeakMb: 3100,
-    deltaVsVanilla: "+44.2%",
-    highlight: true,
-  },
-  {
-    id: "marrow-mdi",
-    label: "Marrow + Vessel (GL 4.1)",
-    medianFps: 552.0,
-    p1LowFps: 176.2,
-    rssPeakMb: 5200,
-    deltaVsSodium: "-23.8%",
-    deltaVsVanilla: "+9.9%",
-  },
-  {
-    id: "vanilla",
-    label: "Vanilla",
-    medianFps: 502.2,
-    p1LowFps: 216.0,
-    rssPeakMb: null,
-  },
-  {
-    id: "marrow-bare",
-    label: "Marrow (bare)",
-    medianFps: 454.3,
-    p1LowFps: 206.1,
-    rssPeakMb: null,
-    deltaVsVanilla: "-9.5%",
-  },
-];
+interface ScenarioSpec {
+  readonly id: string;
+  readonly kind: UnshadedScenarioKind;
+  readonly chipLabel: string;
+  readonly chipTitle?: string;
+  readonly metaLine: string;
+  readonly capped?: boolean;
+  readonly vesselArm: string;
+}
 
-// adais: exact median-of-3 values from tests/bench/receipts/mc264_adais_1080p_bloodstream_v2.json
-// (MC 26.4.1 Vulkan, 3/3 strictly interleaved snake, 10 s sample, strict idle gate, commit ef6011b6).
-// blade and air: archived preliminary MC 1.21.1 OpenGL 10 s unified bench-probe.jar runs.
+const ARM_LABELS: Readonly<Record<BenchMachineId, Readonly<Record<string, string>>>> = {
+  adais: {
+    marrow_vessel_vk: "Marrow + Vessel",
+    sodium_stack_vk: "Fabric + Sodium stack",
+    sodium_vk: "Fabric + Sodium 0.9.4",
+    sodium_gl: "Fabric + Sodium 0.9.4 (GL)",
+    vanilla_vk: "Vanilla 26.4.1",
+    marrow_bare_vk: "Marrow (bare)",
+  },
+  blade: {
+    marrow_vessel_vk: "Marrow + Vessel",
+    sodium_stack_vk: "Fabric + Sodium stack",
+    sodium_vk: "Fabric + Sodium 0.9.4",
+    sodium_gl: "Fabric + Sodium 0.9.4 (GL)",
+    vanilla_vk: "Vanilla 26.4.1",
+    marrow_bare_vk: "Marrow (bare)",
+  },
+  air: {
+    marrow_vessel_metal: "Marrow + Vessel (Metal 3)",
+    marrow_vessel_vk: "Marrow + Vessel (MoltenVK)",
+    sodium_stack_vk: "Sodium stack (MoltenVK)",
+    sodium_vk: "Sodium 0.9.4 (MoltenVK)",
+    sodium_gl: "Sodium 0.9.4 (OpenGL)",
+    marrow_bare_metal: "Marrow bare (Metal 3)",
+    vanilla_vk: "Vanilla 26.4.1 (MoltenVK)",
+  },
+  vps: {
+    marrow_vessel_vk: "Marrow + Vessel (Lavapipe)",
+    sodium_gl: "Sodium 0.9.4 (llvmpipe GL)",
+    sodium_vk: "Sodium 0.9.4 (Lavapipe)",
+    vanilla_gl: "Vanilla 26.4.1 (llvmpipe GL)",
+    marrow_bare_vk: "Marrow bare (Lavapipe)",
+    vanilla_vk: "Vanilla 26.4.1 (Lavapipe)",
+  },
+};
+
+function hasMeasuredFps(
+  arm: ReceiptMc264Arm | undefined
+): arm is ReceiptMc264Arm & { avgFps: number; medFps: number; p1LowFps: number } {
+  return (
+    arm !== undefined &&
+    arm.nClean > 0 &&
+    arm.avgFps !== null &&
+    arm.medFps !== null &&
+    arm.p1LowFps !== null
+  );
+}
+
+function buildScenario(
+  machineId: BenchMachineId,
+  machine: ReceiptMc264Machine | null,
+  spec: ScenarioSpec
+): UnshadedScenario | null {
+  const suite = machine?.suites[spec.id];
+  if (!suite) return null;
+  const labels = ARM_LABELS[machineId];
+  const vanillaArm = suite.arms.vanilla_vk;
+  const sodiumVkArm = suite.arms.sodium_vk;
+  const vesselArm = suite.arms[spec.vesselArm];
+  if (!hasMeasuredFps(vanillaArm) || !hasMeasuredFps(vesselArm)) return null;
+
+  const hasSodiumGl = hasMeasuredFps(suite.arms.sodium_gl);
+  const sodiumLabel = hasSodiumGl ? "Sodium VK" : "Sodium";
+  const measuredEntries = Object.entries(suite.arms).filter(
+    (entry): entry is [string, ReceiptMc264Arm & { avgFps: number; medFps: number; p1LowFps: number }] =>
+      hasMeasuredFps(entry[1])
+  );
+  const maxAvg = Math.max(...measuredEntries.map(([, a]) => a.avgFps));
+  const maxArmTarget = Math.max(...measuredEntries.map(([, a]) => a.nTarget));
+
+  const rows: UnshadedBenchRow[] = measuredEntries
+    .map(([armId, arm]) => {
+      const isVessel = armId.startsWith("marrow_vessel_");
+      const isVanillaBase = armId === "vanilla_vk";
+      const memPeakMib =
+        (machineId === "air" ? arm.footprintPeakMib : arm.rssPeakMib) ?? null;
+      return {
+        id: armId,
+        label: labels[armId] ?? armId,
+        avgFps: arm.avgFps,
+        medianFps: arm.medFps,
+        p1LowFps: arm.p1LowFps,
+        memPeakMib,
+        vramPeakMib: arm.vramAppMib,
+        validTrials: arm.nClean,
+        totalTrials: arm.nTarget,
+        deltaVsVanilla: isVanillaBase ? undefined : formatPctDelta(arm.avgFps, vanillaArm.avgFps),
+        deltaVsSodium:
+          isVessel && hasMeasuredFps(sodiumVkArm)
+            ? formatPctDelta(arm.avgFps, sodiumVkArm.avgFps)
+            : undefined,
+        sodiumDeltaLabel: isVessel && hasMeasuredFps(sodiumVkArm) ? sodiumLabel : undefined,
+        maeVsVanilla: !isVanillaBase ? arm.maeFull255 : undefined,
+        highlight: !spec.capped && arm.avgFps === maxAvg,
+      };
+    })
+    .sort((a, b) => b.avgFps - a.avgFps || b.p1LowFps - a.p1LowFps);
+
+  return {
+    id: spec.id,
+    kind: spec.kind,
+    chipLabel: spec.chipLabel,
+    chipTitle: spec.chipTitle,
+    metaLine: spec.metaLine,
+    capped: spec.capped,
+    cleanTrials: suite.cleanTrials,
+    targetTrials: suite.targetTrials,
+    maxArmTarget,
+    vanillaFps: vanillaArm.avgFps,
+    vesselFps: vesselArm.avgFps,
+    rows,
+  };
+}
+
+function buildMachineSuite(
+  id: BenchMachineId,
+  chipLabel: string,
+  fallbackFile: string,
+  caption: string,
+  specs: readonly ScenarioSpec[],
+  extraReceiptFile?: string
+): MachineBenchSuite {
+  const machine = RECEIPT_SUMMARY.mc264Unshaded[id];
+  const scenarios = specs
+    .map((spec) => buildScenario(id, machine, spec))
+    .filter((s): s is UnshadedScenario => s !== null);
+  return {
+    id,
+    chipLabel,
+    receiptFile: machine?.file ?? fallbackFile,
+    extraReceiptFile,
+    caption,
+    scenarios,
+  };
+}
+
+// Built directly from RECEIPT_SUMMARY.mc264Unshaded (marrow.mc264_receipt/2, commit d3f39e78,
+// vessel 2a18606, MC 26.4.1, world bench264 seed 2641). Zero hand-typed FPS values.
 export const UNSHADED_MACHINE_SUITES: readonly MachineBenchSuite[] = [
-  {
-    id: "adais",
-    chipLabel: "RTX 5070 Ti",
-    metaLine: "MC 26.4.1 Vulkan · 1920x1080 · RD 12 · 3/3 interleaved",
-    vanillaFps: 1429.39,
-    vesselFps: 2657.45,
-    caption:
-      "RTX 5070 Ti (NVIDIA 617.42) · Ryzen 9 9950X3D · MC 26.4.1 Vulkan · S1_water (seed 2641) · 1920x1080 · RD 12 · 10 s sample · 3-trial interleaved snake · strict idle gate · ZGC 4 GiB · commit ef6011b6 (built from af2c591b). Headline shows median FPS (matching archived rows); avg FPS and PDH peak VRAM appear below each label. Scene shown: Vanilla 26.4.1 S1_water (Marrow + Vessel MAE 0.22/255 vs Vanilla).",
-    rows: [
+  buildMachineSuite(
+    "adais",
+    "RTX 5070 Ti",
+    "mc264_adais_1080p.json",
+    "RTX 5070 Ti (NVIDIA 617.42, Vulkan 1.4.351) · Ryzen 9 9950X3D · MC 26.4.1 Vulkan · bench264 (seed 2641) · 10 s sample · G1GC 4 GiB · marrow d3f39e78 (0.3.6 + #355) · vessel 2a18606. Partial receipt: 29/94 clean trials (S1 13/15, S2 14/15, S3 2/12; zero dirty runs mixed in; remaining suites pending an idle window). VRAM is per-process WDDM dedicated GPU memory on S1 (265 vs 457 vs 553 MiB); GiB is peak RSS. Complete 97/97 prior receipt at df001cf7 (mc264_adais_1080p_df001cf7.json): 10,210.9 avg FPS offscreen, 9,299.4 RD 24 offscreen, 3,418.3 at 3440x1440 DXGI; only fly_dxgi trailed (pre-#355). Separate S1_water baseline lives in mc264_adais_1080p_bloodstream_v2.json.",
+    [
       {
-        "id": "marrow-vessel",
-        "label": "Marrow + Vessel",
-        "medianFps": 2657.45,
-        "avgFps": 2350.89,
-        "p1LowFps": 1200.77,
-        "rssPeakMb": null,
-        "vramPeakMib": 312.3,
-        "fpsPerWatt": 19.812,
-        "deltaVsSodium": "+65.5%",
-        "deltaVsVanilla": "+85.9%",
-        "highlight": true
+        id: "s1_1080p_rd12_vk",
+        kind: "default",
+        chipLabel: "Default VK",
+        metaLine: "MC 26.4.1 Vulkan · 1920x1080 · RD 12 · 13/15 clean (partial)",
+        vesselArm: "marrow_vessel_vk",
       },
       {
-        "id": "fabric-sodium",
-        "label": "Fabric + Sodium 0.9.4",
-        "medianFps": 1605.39,
-        "avgFps": 1502.67,
-        "p1LowFps": 717.41,
-        "rssPeakMb": null,
-        "vramPeakMib": 489.2,
-        "fpsPerWatt": 14.961,
-        "deltaVsVanilla": "+12.3%"
-      },
-      {
-        "id": "vanilla",
-        "label": "Vanilla 26.4.1",
-        "medianFps": 1429.39,
-        "avgFps": 1338.88,
-        "p1LowFps": 608.05,
-        "rssPeakMb": null,
-        "vramPeakMib": 489.2,
-        "fpsPerWatt": 12.484
-      },
-      {
-        "id": "marrow-bare",
-        "label": "Marrow (bare)",
-        "medianFps": 1375.71,
-        "avgFps": 1278.2,
-        "p1LowFps": 563.32,
-        "rssPeakMb": null,
-        "vramPeakMib": 489.2,
-        "fpsPerWatt": 12.219,
-        "deltaVsVanilla": "-3.8%"
-      }
-    ],
-  },
-  {
-    id: "blade",
-    chipLabel: "RTX 3080 Ti (1.21.1)",
-    metaLine: "Archived MC 1.21.1 OpenGL 4.6 · 1920x1080 · RD 12",
-    archived: true,
-    vanillaFps: 368.1,
-    vesselFps: 482.8,
-    caption:
-      "Archived MC 1.21.1 OpenGL 4.6 run · RTX 3080 Ti Laptop · 1920x1080 · RD 12 · Java 21 · LWJGL 3.3.3 · single 10 s unified bench-probe run (waitChunks=true) · Sodium stack = Sodium + ImmediatelyFast + FerriteCore + ModernFix.",
-    rows: [
-      {
-        id: "sodium-stack",
-        label: "Sodium stack",
-        medianFps: 1672.5,
-        p1LowFps: 523.5,
-        rssPeakMb: null,
-        deltaVsVanilla: "+354.4%",
-        highlight: true,
-      },
-      {
-        id: "marrow-mdi",
-        label: "Marrow + Vessel MDI",
-        medianFps: 482.8,
-        p1LowFps: 264.8,
-        rssPeakMb: null,
-        deltaVsSodium: "-71.1%",
-        deltaVsVanilla: "+31.2%",
-      },
-      {
-        id: "vanilla",
-        label: "Vanilla",
-        medianFps: 368.1,
-        p1LowFps: 267.8,
-        rssPeakMb: null,
-      },
-      {
-        id: "marrow-bare",
-        label: "Marrow (bare)",
-        medianFps: 364.1,
-        p1LowFps: 263.8,
-        rssPeakMb: null,
-        deltaVsVanilla: "-1.1%",
+        id: "s2_1080p_rd12_dxgi",
+        kind: "dxgi",
+        chipLabel: "DXGI flip",
+        metaLine: "MC 26.4.1 Vulkan (DXGI flip) · 1920x1080 · RD 12 · 14/15 clean (partial)",
+        vesselArm: "marrow_vessel_vk",
       },
     ],
-  },
-  {
-    id: "air",
-    chipLabel: "Apple M4 (1.21.1)",
-    metaLine: "Archived MC 1.21.1 OpenGL 4.1 · 1280x720 · RD 12",
-    archived: true,
-    vanillaFps: 502.2,
-    vesselFps: 552.0,
-    caption:
-      "Archived MC 1.21.1 OpenGL 4.1 Core over Metal run · MacBook Air (Apple M4, fanless) · 1280x720 · RD 12 · Java 21 · LWJGL 3.3.3 · single 10 s unified bench-probe run (waitChunks=true).",
-    rows: M4_UNSHADED_BENCH,
-  },
+    "mc264_adais_1080p_df001cf7.json"
+  ),
+  buildMachineSuite(
+    "blade",
+    "RTX 3080 Ti",
+    "mc264_blade_1080p.json",
+    "RTX 3080 Ti Laptop (NVIDIA 621.47, Vulkan 1.4.357) · i7-12800H · MC 26.4.1 Vulkan · bench264 (seed 2641) · 10 s sample · G1GC 4 GiB · 99/99 clean timed trials across 11 suites (11/11 sweep vs Sodium 0.9.4 on avg, med, P1, and private memory) · marrow d3f39e78 · vessel 2a18606. VRAM is app VRAM above idle from separate 12 s nvidia-smi runs (S1: 275 vs 595 vs 563 MiB, idle 249; S2: 275 vs 467 vs 572 MiB, idle 249-258); GiB is peak RSS. Sodium stack adds Lithium 0.27.1, FerriteCore 9.0.0, ImmediatelyFast 1.18.0, EntityCulling 1.12.3, and Fabric API 0.170.1.",
+    [
+      {
+        id: "S1_rd12_vk",
+        kind: "default",
+        chipLabel: "Default VK",
+        metaLine: "MC 26.4.1 Vulkan · 1920x1080 · RD 12 · 3x interleaved (GL\u00A01x)",
+        vesselArm: "marrow_vessel_vk",
+      },
+      {
+        id: "S2_rd12_dxgi",
+        kind: "dxgi",
+        chipLabel: "DXGI flip",
+        metaLine: "MC 26.4.1 Vulkan (DXGI flip) · 1920x1080 · RD 12 · 3x interleaved",
+        vesselArm: "marrow_vessel_vk",
+      },
+      {
+        id: "S3_rd12_off2",
+        kind: "offscreen",
+        chipLabel: "Offscreen",
+        metaLine: "MC 26.4.1 Vulkan · 1920x1080 · RD 12 · offscreen (inFlight=2) · 3x",
+        vesselArm: "marrow_vessel_vk",
+      },
+      {
+        id: "S4_rd24_dxgi",
+        kind: "high-rd",
+        chipLabel: "RD 24",
+        metaLine: "MC 26.4.1 Vulkan (DXGI flip) · 1920x1080 · RD 24 · 2x interleaved",
+        vesselArm: "marrow_vessel_vk",
+      },
+      {
+        id: "S4_pan_dxgi",
+        kind: "pan",
+        chipLabel: "360° pan",
+        metaLine: "MC 26.4.1 Vulkan (DXGI flip) · 1920x1080 · RD 12 · 36°/s pan · 3x",
+        vesselArm: "marrow_vessel_vk",
+      },
+      {
+        id: "S4_fly_dxgi",
+        kind: "fly",
+        chipLabel: "Flight",
+        metaLine: "MC 26.4.1 Vulkan (DXGI flip) · 1920x1080 · RD 12 · 16 b/s flight · 3x",
+        vesselArm: "marrow_vessel_vk",
+      },
+      {
+        id: "S4_hud_dxgi",
+        kind: "hud",
+        chipLabel: "HUD + clouds",
+        metaLine: "MC 26.4.1 Vulkan (DXGI flip) · 1920x1080 · RD 12 · HUD + clouds · 2x",
+        vesselArm: "marrow_vessel_vk",
+      },
+    ]
+  ),
+  buildMachineSuite(
+    "air",
+    "Apple M4",
+    "mc264_air_720p.json",
+    "MacBook Air (Apple M4, 10-core GPU, 24 GiB unified, fanless) · macOS 27.0.1 · MC 26.4.1 · bench264 (seed 2641) · 10 s sample · G1GC 4 GiB · 71/71 clean timed trials across 9 suites · marrow d3f39e78 · vessel 2a18606. Uncapped suites run offscreen (inFlight=2); Swapchain uses CAMetalLayer, capped at 120 Hz by macOS 27.0.1 WindowServer for all arms even with VSync off. GiB is peak memory footprint (/usr/bin/time -l; -620.7 MiB vs Sodium on 720p RD 12).",
+    [
+      {
+        id: "s1_720p_rd12_if2",
+        kind: "default",
+        chipLabel: "720p RD 12",
+        metaLine: "MC 26.4.1 Metal 3 vs MoltenVK · 1280x720 · RD 12 · offscreen (inFlight=2)",
+        vesselArm: "marrow_vessel_metal",
+      },
+      {
+        id: "s2_1080p_rd12_if2",
+        kind: "res-up",
+        chipLabel: "1080p RD 12",
+        metaLine: "MC 26.4.1 Metal 3 vs MoltenVK · 1920x1080 · RD 12 · offscreen · 3x",
+        vesselArm: "marrow_vessel_metal",
+      },
+      {
+        id: "s3_720p_rd20_if2",
+        kind: "high-rd",
+        chipLabel: "RD 20",
+        metaLine: "MC 26.4.1 Metal 3 vs MoltenVK · 1280x720 · RD 20 · offscreen (inFlight=2)",
+        vesselArm: "marrow_vessel_metal",
+      },
+      {
+        id: "s4b_720p_rd12_pan360_if2",
+        kind: "pan",
+        chipLabel: "360° pan",
+        metaLine: "MC 26.4.1 Metal 3 vs MoltenVK · 1280x720 · RD 12 · 36°/s pan · 2x",
+        vesselArm: "marrow_vessel_metal",
+      },
+      {
+        id: "s4f_720p_rd12_fly_if2",
+        kind: "fly",
+        chipLabel: "Flight",
+        metaLine: "MC 26.4.1 Metal 3 vs MoltenVK · 1280x720 · RD 12 · 16 b/s flight · 2x",
+        vesselArm: "marrow_vessel_metal",
+      },
+      {
+        id: "s4a_720p_rd12_hud_clouds_if2",
+        kind: "hud",
+        chipLabel: "HUD + clouds",
+        metaLine: "MC 26.4.1 Metal 3 vs MoltenVK · 1280x720 · RD 12 · HUD + clouds · 2x",
+        vesselArm: "marrow_vessel_metal",
+      },
+      {
+        id: "s4e_720p_rd12_cametallayer_swapchain",
+        kind: "swapchain",
+        chipLabel: "Swapchain",
+        chipTitle: "CAMetalLayer swapchain (120 Hz OS cap)",
+        metaLine: "MC 26.4.1 Metal 3 · 1280x720 · RD 12 · CAMetalLayer · 120 Hz OS cap · 1x",
+        capped: true,
+        vesselArm: "marrow_vessel_metal",
+      },
+    ]
+  ),
+  buildMachineSuite(
+    "vps",
+    "2 vCPU · SW",
+    "mc264_vps_360p.json",
+    "Software rendering (Mesa 25.0.7 Lavapipe / llvmpipe, no hardware GPU) · 2 vCPU AMD EPYC-Rome (1C/2T, 3.82 GiB RAM) · Debian 13 · Xvfb · LLVM 19.1.7 (Vulkan 1.4.305 / OpenGL 4.5) · MC 26.4.1 · bench264 (seed 2641) · 10 s sample · G1GC 512-1536 MiB · 52/52 clean timed trials across 5 suites (5/5 sweep over both Sodium Vulkan and OpenGL) · marrow d3f39e78 · vessel 2a18606. GiB is peak RSS. Do not compare directly with hardware-GPU machines.",
+    [
+      {
+        id: "s1_360p_rd6_static",
+        kind: "default",
+        chipLabel: "RD 6",
+        metaLine: "Software rendering (Mesa 25.0.7 Lavapipe / llvmpipe, no hardware GPU) · 640x360 · RD 6",
+        vesselArm: "marrow_vessel_vk",
+      },
+      {
+        id: "s3_360p_rd8_sd8_static",
+        kind: "high-rd",
+        chipLabel: "RD 8",
+        metaLine: "Software rendering (Mesa 25.0.7 Lavapipe / llvmpipe, no hardware GPU) · 640x360 · RD 8",
+        vesselArm: "marrow_vessel_vk",
+      },
+      {
+        id: "s4_480p_rd6_static",
+        kind: "res-up",
+        chipLabel: "854x480",
+        metaLine: "Software rendering (Mesa 25.0.7 Lavapipe / llvmpipe, no hardware GPU) · 854x480 · RD 6",
+        vesselArm: "marrow_vessel_vk",
+      },
+      {
+        id: "s5_360p_rd6_pan360",
+        kind: "pan",
+        chipLabel: "360° pan",
+        metaLine: "Software rendering (Mesa 25.0.7 Lavapipe / llvmpipe, no hardware GPU) · 640x360 · 36°/s pan",
+        vesselArm: "marrow_vessel_vk",
+      },
+      {
+        id: "s2_360p_rd6_hud_clouds",
+        kind: "hud",
+        chipLabel: "HUD + clouds",
+        metaLine: "Software rendering (Mesa 25.0.7 Lavapipe / llvmpipe, no hardware GPU) · 640x360 · HUD + clouds",
+        vesselArm: "marrow_vessel_vk",
+      },
+    ]
+  ),
 ];
+
+export const UNSHADED_REF_CAPTURE = {
+  machineId: "blade" as BenchMachineId,
+  scenarioId: "S1_rd12_vk",
+  maeFull255:
+    RECEIPT_SUMMARY.mc264Unshaded.blade?.suites.S1_rd12_vk?.arms.marrow_vessel_vk?.maeFull255 ??
+    0.0209,
+  maeUpper255:
+    RECEIPT_SUMMARY.mc264Unshaded.blade?.suites.S1_rd12_vk?.arms.marrow_vessel_vk?.maeUpper255 ??
+    0.0001,
+} as const;
 
 export type ShaderBenchResId = "1080p" | "1440p-uw";
 export type ShaderZipPackId = "compr" | "compu" | "bsl" | "makeup";

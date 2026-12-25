@@ -803,6 +803,111 @@ async function main() {
   const toolchain = m200?.toolchain_baselines as Record<string, any> | undefined;
   const vpArms = Array.isArray(vp?.arms) ? (vp.arms as Record<string, any>[]) : [];
 
+  const parseMc264Unshaded = (file: string) => {
+    const doc = byFile.get(file);
+    if (!doc || doc.schema_version !== "marrow.mc264_receipt/2") return null;
+    const rawSuites =
+      doc.suites && typeof doc.suites === "object" && !Array.isArray(doc.suites)
+        ? (doc.suites as Record<string, any>)
+        : {};
+    const suites: Record<string, any> = {};
+    let machineClean = 0;
+    let machineTarget = 0;
+    let armCount = 0;
+    let measuredArmCount = 0;
+    for (const [suiteId, rawSuite] of Object.entries(rawSuites)) {
+      if (!rawSuite || typeof rawSuite !== "object") continue;
+      const rawArms =
+        rawSuite.arms && typeof rawSuite.arms === "object" && !Array.isArray(rawSuite.arms)
+          ? (rawSuite.arms as Record<string, any>)
+          : {};
+      const arms: Record<string, any> = {};
+      let sumClean = 0;
+      let sumTarget = 0;
+      for (const [armId, rawArm] of Object.entries(rawArms)) {
+        if (!rawArm || typeof rawArm !== "object") continue;
+        // blade uses `n`; adais, air, and vps use `n_clean` / `n_target`.
+        const nClean = numOrNull(rawArm.n_clean) ?? numOrNull(rawArm.n) ?? 0;
+        const nTarget = numOrNull(rawArm.n_target) ?? numOrNull(rawArm.n) ?? 0;
+        sumClean += nClean;
+        sumTarget += nTarget;
+        armCount += 1;
+        const med =
+          nClean > 0 && rawArm.median_of_n && typeof rawArm.median_of_n === "object"
+            ? (rawArm.median_of_n as Record<string, any>)
+            : null;
+        const avgFps = numOrNull(med?.avg_fps);
+        if (nClean > 0 && avgFps !== null) measuredArmCount += 1;
+        let vramAppMib: number | null = null;
+        if (nClean > 0 && typeof rawArm.vram_mib === "number") {
+          vramAppMib = numOrNull(rawArm.gpu_telemetry?.app_vram_delta_mib);
+        } else if (nClean > 0 && rawArm.vram_mib && typeof rawArm.vram_mib === "object") {
+          vramAppMib = numOrNull(rawArm.vram_mib.wddm_dedicated_mib);
+        }
+        const rawMae =
+          rawArm.mae_vs_vanilla && typeof rawArm.mae_vs_vanilla === "object"
+            ? (rawArm.mae_vs_vanilla as Record<string, any>)
+            : null;
+        const maeFull255 =
+          numOrNull(rawMae?.full_mae_255) ?? numOrNull(rawMae?.full?.mae_255);
+        const maeUpper255 =
+          numOrNull(rawMae?.upper_mae_255) ?? numOrNull(rawMae?.upper_half?.mae_255);
+        const rssPeakMib = numOrNull(med?.rss_mb_peak);
+        const footprintPeakMib =
+          numOrNull(med?.peak_footprint_mib_time_l) ?? numOrNull(med?.footprint_mb_peak);
+        const entry: Record<string, number | null> = {
+          nClean,
+          nTarget,
+          avgFps,
+          medFps: numOrNull(med?.med_fps),
+          p1LowFps: numOrNull(med?.p1_low_fps),
+        };
+        if (rssPeakMib !== null) entry.rssPeakMib = rssPeakMib;
+        if (footprintPeakMib !== null) entry.footprintPeakMib = footprintPeakMib;
+        if (vramAppMib !== null) entry.vramAppMib = vramAppMib;
+        if (maeFull255 !== null) entry.maeFull255 = maeFull255;
+        if (maeUpper255 !== null) entry.maeUpper255 = maeUpper255;
+        arms[armId] = entry;
+      }
+      const cleanTrials = numOrNull(rawSuite.clean_trials_completed) ?? sumClean;
+      const targetTrials = numOrNull(rawSuite.target_trials_total) ?? sumTarget;
+      machineClean += cleanTrials;
+      machineTarget += targetTrials;
+      // Skip 0-clean pending suites in the emitted bundle (counts remain in machine totals).
+      if (cleanTrials === 0) continue;
+      const status =
+        strOrNull(rawSuite.status) ??
+        (targetTrials > 0 && cleanTrials >= targetTrials ? "complete" : "partial");
+      suites[suiteId] = { status, cleanTrials, targetTrials, arms };
+    }
+    return {
+      file,
+      status: strOrNull(doc.status) ?? "pending",
+      repoHead: strOrNull(doc.repo_head)?.slice(0, 8) ?? null,
+      vesselHead: strOrNull(doc.vessel_head)?.slice(0, 7) ?? null,
+      cleanTrials: machineClean,
+      targetTrials: machineTarget,
+      armCount,
+      measuredArmCount,
+      suites,
+    };
+  };
+
+  const mc264Unshaded = {
+    adais: parseMc264Unshaded("mc264_adais_1080p.json"),
+    blade: parseMc264Unshaded("mc264_blade_1080p.json"),
+    air: parseMc264Unshaded("mc264_air_720p.json"),
+    vps: parseMc264Unshaded("mc264_vps_360p.json"),
+  };
+
+  const mc264Machines = Object.values(mc264Unshaded).filter(
+    (m): m is NonNullable<typeof m> => m !== null
+  );
+  const mc264ArmCount = mc264Machines.reduce((acc, m) => acc + m.armCount, 0);
+  const mc264MeasuredArmCount = mc264Machines.reduce((acc, m) => acc + m.measuredArmCount, 0);
+  const mc264AllComplete =
+    mc264Machines.length === 4 && mc264Machines.every((m) => m.status === "complete");
+
   const receiptSummary = {
     count: receiptIndex.length,
     packageCount,
@@ -894,19 +999,32 @@ async function main() {
           allDigestsOk: boolOrNull(ai.totals.all_digests_ok),
         }
       : null,
-    vesselParity: vp
-      ? {
-          status: strOrNull(vp.status) ?? "pending",
-          armCount: vpArms.length,
-          measuredArmCount: vpArms.filter((a) => a?.status === "measured").length,
-          pendingArmCount: vpArms.filter((a) => a?.status !== "measured").length,
-        }
-      : {
-          status: "pending",
-          armCount: 0,
-          measuredArmCount: 0,
-          pendingArmCount: 0,
-        },
+    vesselParity:
+      mc264Machines.length > 0
+        ? {
+            status: mc264AllComplete
+              ? "complete"
+              : mc264MeasuredArmCount > 0
+                ? "partial"
+                : "pending",
+            armCount: mc264ArmCount,
+            measuredArmCount: mc264MeasuredArmCount,
+            pendingArmCount: mc264ArmCount - mc264MeasuredArmCount,
+          }
+        : vp
+          ? {
+              status: strOrNull(vp.status) ?? "pending",
+              armCount: vpArms.length,
+              measuredArmCount: vpArms.filter((a) => a?.status === "measured").length,
+              pendingArmCount: vpArms.filter((a) => a?.status !== "measured").length,
+            }
+          : {
+              status: "pending",
+              armCount: 0,
+              measuredArmCount: 0,
+              pendingArmCount: 0,
+            },
+    mc264Unshaded,
   };
 
   const generatedAt = new Date().toISOString();
@@ -1103,6 +1221,40 @@ export interface ReceiptVesselParity {
   readonly pendingArmCount: number;
 }
 
+export type ReceiptMc264MachineId = "adais" | "blade" | "air" | "vps";
+
+export interface ReceiptMc264Arm {
+  readonly nClean: number;
+  readonly nTarget: number;
+  readonly avgFps: number | null;
+  readonly medFps: number | null;
+  readonly p1LowFps: number | null;
+  readonly rssPeakMib?: number;
+  readonly footprintPeakMib?: number;
+  readonly vramAppMib?: number;
+  readonly maeFull255?: number;
+  readonly maeUpper255?: number;
+}
+
+export interface ReceiptMc264Suite {
+  readonly status: string;
+  readonly cleanTrials: number;
+  readonly targetTrials: number;
+  readonly arms: Readonly<Record<string, ReceiptMc264Arm>>;
+}
+
+export interface ReceiptMc264Machine {
+  readonly file: string;
+  readonly status: string;
+  readonly repoHead: string | null;
+  readonly vesselHead: string | null;
+  readonly cleanTrials: number;
+  readonly targetTrials: number;
+  readonly armCount: number;
+  readonly measuredArmCount: number;
+  readonly suites: Readonly<Record<string, ReceiptMc264Suite>>;
+}
+
 export interface ReceiptSummary {
   readonly count: number;
   readonly packageCount: number;
@@ -1116,9 +1268,10 @@ export interface ReceiptSummary {
   readonly siphon10k: ReceiptSiphon10k | null;
   readonly assetImport: ReceiptAssetImport | null;
   readonly vesselParity: ReceiptVesselParity;
+  readonly mc264Unshaded: Readonly<Record<ReceiptMc264MachineId, ReceiptMc264Machine | null>>;
 }
 
-export const RECEIPT_SUMMARY: ReceiptSummary = ${JSON.stringify(receiptSummary, null, 2)};
+export const RECEIPT_SUMMARY: ReceiptSummary = JSON.parse(${JSON.stringify(JSON.stringify(receiptSummary))});
 `;
 
   await mkdir(OUT_DIR, { recursive: true });

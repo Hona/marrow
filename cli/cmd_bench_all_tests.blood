@@ -179,6 +179,15 @@ test "cli_bench_all_receipt_validation_and_honesty" {
         .Ok(info) => assert info.receipt_type == "ab_parity",
         .Err(_) => assert false,
     }
+
+    // Valid and incomplete mc264_receipt/2 documents.
+    let good_mc2: str = "{\"schema_version\":\"marrow.mc264_receipt/2\",\"generated_at\":\"2026-12-25T00:00:00Z\",\"status\":\"complete\",\"minecraft_version\":\"26.4.1\",\"client_jar_sha1\":\"c51ee711a01fe08367403248f57ab6be85b372ac\",\"machine\":{},\"protocol\":{},\"suites\":{}}"
+    match validate_bench_receipt_json("mc264_v2.json", good_mc2) {
+        .Ok(info) => assert info.receipt_type == "mc264_receipt",
+        .Err(_) => assert false,
+    }
+    let bad_mc2: str = "{\"schema_version\":\"marrow.mc264_receipt/2\",\"generated_at\":\"2026-12-25T00:00:00Z\",\"minecraft_version\":\"26.4.1\",\"client_jar_sha1\":\"c51ee711a01fe08367403248f57ab6be85b372ac\",\"machine\":{},\"protocol\":{}}"
+    assert validate_bench_receipt_json("mc264_v2_bad.json", bad_mc2) is .Err(_)
 }
 
 test "cli_bench_all_help_dry_run_and_exit_codes" {

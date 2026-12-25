@@ -5,10 +5,12 @@ import {
   MC264_SHADER_SUITES,
   RECEIPTS_REPO_URL,
   UNSHADED_MACHINE_SUITES,
+  UNSHADED_REF_CAPTURE,
   type BenchMachineId,
   type ShaderArmMetrics,
   type ShaderBenchResId,
   type ShaderZipPackId,
+  type UnshadedBenchRow,
 } from "../data/benchmarks";
 import { mediaSrcSet, mediaThumb } from "../data/catalogSeed";
 import { SplitCompare, type SplitMedia } from "./SplitCompare";
@@ -33,14 +35,14 @@ function pane(src: string, alt: string): SplitMedia {
   return { src: mediaThumb(src), srcSet: mediaSrcSet(src), sizes: STAGE_SIZES, alt };
 }
 
-const LEGACY_VANILLA_PANE = pane(
+const UNSHADED_VANILLA_PANE = pane(
   "/media/bench-vanilla.webp",
-  "Archived unmodified vanilla Minecraft 1.21.1 forest and ocean benchmark scene (blood_bench, RD 12)"
+  "Unmodified vanilla Minecraft 26.4.1 bench264 benchmark scene (seed 2641, 1080p RD 12, Vulkan, RTX 3080 Ti Laptop)"
 );
 
-const LEGACY_MARROW_MDI_PANE = pane(
+const UNSHADED_VESSEL_PANE = pane(
   "/media/bench-marrow-mdi.webp",
-  "Archived standalone Marrow with Vessel MDI on unmodified vanilla Minecraft 1.21.1 (blood_bench, RD 12)"
+  "Standalone Marrow with Vessel on unmodified vanilla Minecraft 26.4.1 bench264 scene (seed 2641, 1080p RD 12, Vulkan, RTX 3080 Ti Laptop, MAE 0.0209/255)"
 );
 
 const MC264_VANILLA_SRC = "/media/bs-v2-van-s1-day.webp";
@@ -59,8 +61,27 @@ const MC264_COMPU_IRIS_PANE = pane(
   "Complementary Unbound r5.10.1 on Iris 1.12.5 and Sodium 0.9.4 in Minecraft 26.4.1 S1_water (Vulkan)"
 );
 
-function formatGb(mb: number): string {
-  return `${(mb / 1000).toFixed(1)} GB`;
+function formatGiB(mib: number): string {
+  return `${(mib / 1024).toFixed(2)}\u00A0GiB`;
+}
+
+function formatP1(fps: number): string {
+  return fps < 100 ? fps.toFixed(1) : Math.round(fps).toLocaleString("en-US");
+}
+
+function formatUnshadedMeta(row: UnshadedBenchRow, maxArmTarget: number): string {
+  const parts = [`P1\u00A0${formatP1(row.p1LowFps)}`, `med\u00A0${formatFps(row.medianFps)}`];
+  if (row.vramPeakMib !== undefined) parts.push(`${Math.round(row.vramPeakMib)}\u00A0MiB\u00A0VRAM`);
+  if (row.memPeakMib !== null) parts.push(formatGiB(row.memPeakMib));
+  if (row.deltaVsSodium) {
+    const target = (row.sodiumDeltaLabel ?? "Sodium").replaceAll(" ", "\u00A0");
+    parts.push(`${row.deltaVsSodium}\u00A0vs\u00A0${target}`);
+  }
+  if (row.validTrials < row.totalTrials || row.totalTrials < maxArmTarget) {
+    const noun = row.totalTrials === 1 ? "trial" : "trials";
+    parts.push(`${row.validTrials}/${row.totalTrials}\u00A0${noun}`);
+  }
+  return parts.join("\u00A0· ");
 }
 
 function formatFps(fps: number): string {
@@ -89,6 +110,9 @@ export function LiveBenchBeat() {
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [tab, setTab] = useState<BenchTab>("unshaded");
   const [machineId, setMachineId] = useState<BenchMachineId>("adais");
+  const [scenarioId, setScenarioId] = useState<string>(
+    UNSHADED_MACHINE_SUITES[0]?.scenarios[0]?.id ?? ""
+  );
   const [shaderView, setShaderView] = useState<ShaderView>("zip");
   const [shaderRes, setShaderRes] = useState<ShaderBenchResId>("1080p");
   const [shaderPack, setShaderPack] = useState<ShaderZipPackId>("compr");
@@ -98,7 +122,26 @@ export function LiveBenchBeat() {
   const isZipView = shaderView === "zip";
   const activeMachine =
     UNSHADED_MACHINE_SUITES.find((m) => m.id === machineId) ?? UNSHADED_MACHINE_SUITES[0];
-  const unshadedMaxFps = Math.max(...activeMachine.rows.map((r) => r.medianFps));
+  const activeScenario =
+    activeMachine.scenarios.find((s) => s.id === scenarioId) ?? activeMachine.scenarios[0];
+  const unshadedMaxFps = activeScenario
+    ? Math.max(...activeScenario.rows.map((r) => r.avgFps))
+    : 1;
+  const isRefCapture =
+    activeMachine.id === UNSHADED_REF_CAPTURE.machineId &&
+    activeScenario?.id === UNSHADED_REF_CAPTURE.scenarioId;
+  const receiptBlobBase = RECEIPTS_REPO_URL.replace("/tree/", "/blob/");
+
+  const onSelectMachine = (nextId: BenchMachineId) => {
+    const nextMachine =
+      UNSHADED_MACHINE_SUITES.find((m) => m.id === nextId) ?? UNSHADED_MACHINE_SUITES[0];
+    const currentKind = activeScenario?.kind;
+    const matched = currentKind
+      ? nextMachine.scenarios.find((s) => s.kind === currentKind)
+      : undefined;
+    setMachineId(nextId);
+    setScenarioId((matched ?? nextMachine.scenarios[0])?.id ?? "");
+  };
 
   const suite = MC264_SHADER_SUITES[shaderRes];
   const zipMaxFps = Math.max(...suite.zipPairs.map((p) => Math.max(p.iris.avgFps, p.marrow.avgFps)));
@@ -151,7 +194,7 @@ export function LiveBenchBeat() {
         </div>
         <span className="stage-meta-quiet">
           {isUnshaded
-            ? "Higher is better · median FPS · delta vs Vanilla"
+            ? "Higher is better · avg FPS (median of valid trials) · delta vs Vanilla"
             : isZipView
               ? "Higher is better · avg FPS (median of valid trials) · delta vs Iris"
               : "Higher is better · avg FPS (median of valid trials) · bright = Bloodstream"}
@@ -175,83 +218,113 @@ export function LiveBenchBeat() {
                   className="whisper"
                   aria-pressed={active}
                   data-active={active}
-                  onClick={() => setMachineId(s.id)}
+                  onClick={() => onSelectMachine(s.id)}
                 >
                   {s.chipLabel}
                 </button>
               );
             })}
           </div>
-          <span className="stage-meta-quiet">{activeMachine.metaLine}</span>
+          {activeScenario && (
+            <span className="stage-meta-quiet">{activeScenario.metaLine}</span>
+          )}
         </div>
 
-        <div className="bench-rows">
-          {activeMachine.rows.map((row) => {
-            const peak = Boolean(row.highlight);
-            const delta = row.deltaVsVanilla ?? "base";
-            return (
-              <div key={row.id} className={`bench-row${peak ? " is-peak" : ""}`}>
-                <div className="bench-row-head">
-                  <span className="bench-row-label">{row.label}</span>
-                  <span className="bench-row-meta">
-                    P1 {Math.round(row.p1LowFps).toLocaleString("en-US")}
-                    {row.avgFps !== undefined ? ` · avg ${formatFps(row.avgFps)}` : ""}
-                    {row.vramPeakMib !== undefined ? ` · ${Math.round(row.vramPeakMib)} MiB` : ""}
-                    {row.rssPeakMb !== null ? ` · ${formatGb(row.rssPeakMb)}` : ""}
-                    {row.deltaVsSodium ? ` · ${row.deltaVsSodium} vs Sodium` : ""}
-                  </span>
-                </div>
-                <div className="bench-track" aria-hidden="true">
-                  <span
-                    className={`bench-fill${peak ? " is-peak" : ""}`}
-                    style={{ width: pctWidth(row.medianFps, unshadedMaxFps) }}
-                  />
-                </div>
-                <div className="bench-row-val">
-                  <span className="bench-fps">{formatFps(row.medianFps)} FPS</span>
-                  <span className="bench-delta">{delta}</span>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {activeMachine.archived ? (
-          <SplitCompare
-            framed
-            active={isUnshaded}
-            left={LEGACY_VANILLA_PANE}
-            right={LEGACY_MARROW_MDI_PANE}
-            leftLabel={`Vanilla 1.21.1 · ${formatFps(activeMachine.vanillaFps)} FPS`}
-            rightLabel={`Marrow + Vessel · ${formatFps(activeMachine.vesselFps)} FPS`}
-            ariaLabel={`Compare archived Vanilla Minecraft 1.21.1 at ${formatFps(activeMachine.vanillaFps)} FPS and Marrow with Vessel at ${formatFps(activeMachine.vesselFps)} FPS on ${activeMachine.chipLabel}. Drag or press arrow keys.`}
-          />
-        ) : (
-          <div className="stage-frame">
-            <img
-              className="stage-media"
-              src={mediaThumb(MC264_VANILLA_SRC)}
-              srcSet={mediaSrcSet(MC264_VANILLA_SRC)}
-              sizes={STAGE_SIZES}
-              alt={MC264_VANILLA_PANE.alt}
-              width={1280}
-              height={720}
-              loading="lazy"
-              decoding="async"
-              draggable={false}
-            />
+        {activeMachine.scenarios.length > 1 && activeScenario && (
+          <div className="bench-compare-bar">
+            <div className="whispers" role="group" aria-label="Benchmark scenario">
+              {activeMachine.scenarios.map((sc) => {
+                const active = activeScenario.id === sc.id;
+                return (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    className="whisper"
+                    title={sc.chipTitle}
+                    aria-pressed={active}
+                    data-active={active}
+                    onClick={() => setScenarioId(sc.id)}
+                  >
+                    {sc.chipLabel}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
+        {activeScenario && (
+          <>
+            <div className="bench-rows">
+              {activeScenario.rows.map((row) => {
+                const peak = Boolean(row.highlight);
+                const delta = row.deltaVsVanilla ?? "base";
+                return (
+                  <div key={row.id} className={`bench-row is-unshaded${peak ? " is-peak" : ""}`}>
+                    <div className="bench-row-head">
+                      <span className="bench-row-label">{row.label}</span>
+                      <span className="bench-row-meta">
+                        {formatUnshadedMeta(row, activeScenario.maxArmTarget)}
+                      </span>
+                    </div>
+                    <div className="bench-track" aria-hidden="true">
+                      <span
+                        className={`bench-fill${peak ? " is-peak" : ""}`}
+                        style={{ width: pctWidth(row.avgFps, unshadedMaxFps) }}
+                      />
+                    </div>
+                    <div className="bench-row-val">
+                      <span className="bench-fps">{formatFps(row.avgFps)} FPS</span>
+                      <span className="bench-delta">{delta}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="bench-compare-bar">
+              <span className="stage-meta-quiet">
+                bench264 (seed 2641) · MAE {UNSHADED_REF_CAPTURE.maeFull255.toFixed(4)}/255 vs
+                Vanilla (upper {UNSHADED_REF_CAPTURE.maeUpper255.toFixed(4)}/255)
+              </span>
+              <span className="stage-meta-quiet">
+                {isRefCapture
+                  ? "1080p RD 12 Default VK capture · RTX 3080 Ti"
+                  : "1080p RD 12 reference capture · RTX 3080 Ti"}
+              </span>
+            </div>
+
+            <SplitCompare
+              framed
+              active={isUnshaded}
+              left={UNSHADED_VANILLA_PANE}
+              right={UNSHADED_VESSEL_PANE}
+              leftLabel={`Vanilla · ${formatFps(activeScenario.vanillaFps)} FPS`}
+              rightLabel={`Vessel · ${formatFps(activeScenario.vesselFps)} FPS`}
+              ariaLabel={`Compare Vanilla Minecraft 26.4.1 (${formatFps(activeScenario.vanillaFps)} avg FPS) and Marrow with Vessel (${formatFps(activeScenario.vesselFps)} avg FPS) for ${activeMachine.chipLabel} ${activeScenario.chipLabel}${isRefCapture ? "" : ", shown with the 1080p RD 12 RTX 3080 Ti reference capture"}. Drag or press arrow keys.`}
+            />
+          </>
+        )}
+
         <p className="hero-caption">
-          {activeMachine.caption}
-          {!activeMachine.archived && (
+          {activeMachine.caption}{" "}
+          <a
+            href={`${receiptBlobBase}/${activeMachine.receiptFile}`}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            tests/bench/receipts/{activeMachine.receiptFile}
+          </a>
+          {activeMachine.extraReceiptFile && (
             <>
-              {" "}
-              <a href={RECEIPTS_REPO_URL} target="_blank" rel="noopener noreferrer">
-                Receipt JSON
+              {"\u00A0· "}
+              <a
+                href={`${receiptBlobBase}/${activeMachine.extraReceiptFile}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {activeMachine.extraReceiptFile}
               </a>
-              .
             </>
           )}
         </p>
