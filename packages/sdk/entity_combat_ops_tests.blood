@@ -440,3 +440,122 @@ test "EffectApplyEvent MEF1 round-trip, EntityDetails v1/v2, and TRAIT_STAT 12..
     let .Some(d1) = decode_entity_details(b104[0u64..72u64]) else { assert false; return }
     assert d1.cube_size == 4u8 && d1.type_hash == 0u64 && d1.pos.y == 0.0f64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn anvil_veto_zero_alloc_probe() -> bool {
+    let empty: StackHandle = stack_handle_empty()
+    if !anvil_result_is_veto(empty, 0i32, 0i32) { return false }
+    if !anvil_result_args_valid(empty, 0i32, 0i32) { return false }
+    if !sim_anvil_result_is_veto(SimAnvilResult { result: empty, xp_cost: 0i32, material_cost: 0i32 }) { return false }
+    if anvil_result_is_veto(empty, 1i32, 0i32) || anvil_result_args_valid(empty, 1i32, 0i32) { return false }
+    if anvil_result_is_veto(empty, 0i32, 1i32) || anvil_result_args_valid(empty, 0i32, 1i32) { return false }
+    if anvil_result_args_valid(empty, -1i32, 0i32) || anvil_result_args_valid(empty, 0i32, -1i32) { return false }
+
+    let bad_cnt: StackHandle = stack_handle_empty()
+    bad_cnt.amount = 1i64
+    if anvil_result_is_veto(bad_cnt, 0i32, 0i32) || anvil_result_args_valid(bad_cnt, 0i32, 0i32) { return false }
+    bad_cnt.amount = -1i64
+    if anvil_result_args_valid(bad_cnt, 0i32, 0i32) { return false }
+
+    let bad_key: StackHandle = stack_handle_empty()
+    bad_key.key.bits = 0x99u64
+    if anvil_result_is_veto(bad_key, 0i32, 0i32) || anvil_result_args_valid(bad_key, 0i32, 0i32) { return false }
+
+    let bad_meta: StackHandle = stack_handle_empty()
+    bad_meta.aux_val = 5u64
+    if anvil_result_is_veto(bad_meta, 0i32, 0i32) || anvil_result_args_valid(bad_meta, 0i32, 0i32) { return false }
+    bad_meta.aux_val = META_ID_INVALID.to_u64()
+    if anvil_result_args_valid(bad_meta, 0i32, 0i32) { return false }
+
+    let good: StackHandle = stack_handle_empty()
+    good.key.bits = 0x99u64
+    good.amount = 1i64
+    if anvil_result_is_veto(good, 0i32, 0i32) || !anvil_result_args_valid(good, 0i32, 0i32) { return false }
+    if !anvil_result_args_valid(good, 3i32, 2i32) { return false }
+    good.aux_val = META_ID_INVALID.to_u64()
+    !anvil_result_args_valid(good, 1i32, 0i32)
+}
+
+test "issue_901_anvil_eval_veto_validation_and_sim_host_parity" {
+    assert anvil_veto_zero_alloc_probe()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let sword: StackHandle = stack_handle_empty()
+    sword.key.bits = 0x1111u64
+    sword.amount = 1i64
+    let axe: StackHandle = stack_handle_empty()
+    axe.key.bits = 0x2222u64
+    axe.amount = 1i64
+    let empty: StackHandle = stack_handle_empty()
+
+    // 1. Pass/unchanged (no call).
+    assert sim_last_anvil_result(s).is_none()
+
+    // 2. Malformed empty tuples are rejected and leave the dispatch as pass.
+    provide { SimHost(s) } {
+        assert !WorldWrite.anvil_set_result(empty, 1i32, 0i32)
+        assert !WorldWrite.anvil_set_result(empty, 0i32, 1i32)
+        assert !WorldWrite.anvil_set_result(empty, -1i32, 0i32)
+        assert !WorldWrite.anvil_set_result(empty, 0i32, -1i32)
+        let bad: StackHandle = stack_handle_empty()
+        bad.amount = 1i64
+        assert !WorldWrite.anvil_set_result(bad, 0i32, 0i32)
+        bad.amount = 0i64; bad.key.bits = 0x1111u64
+        assert !WorldWrite.anvil_set_result(bad, 0i32, 0i32)
+        bad.key.bits = 0u64; bad.aux_val = 7u64
+        assert !WorldWrite.anvil_set_result(bad, 0i32, 0i32)
+        bad.aux_val = META_ID_INVALID.to_u64()
+        assert !WorldWrite.anvil_set_result(bad, 0i32, 0i32)
+    }
+    assert sim_last_anvil_result(s).is_none()
+
+    // 3. Custom overrides (including zero-cost non-empty output and last-writer-wins).
+    provide { SimHost(s) } {
+        assert WorldWrite.anvil_set_result(sword, 0i32, 0i32)
+        assert WorldWrite.anvil_set_result(axe, 4i32, 2i32)
+    }
+    let .Some(ov) = sim_last_anvil_result(s) else { assert false; return }
+    assert !sim_anvil_result_is_veto(ov) && ov.result.key.bits == 0x2222u64 && ov.xp_cost == 4i32 && ov.material_cost == 2i32
+
+    // 4. Override followed by explicit empty veto -> veto wins; later override cannot clear veto.
+    provide { SimHost(s) } {
+        assert WorldWrite.anvil_set_result(empty, 0i32, 0i32)
+        assert WorldWrite.anvil_set_result(sword, 3i32, 1i32)
+    }
+    let .Some(v1) = sim_last_anvil_result(s) else { assert false; return }
+    assert sim_anvil_result_is_veto(v1) && v1.xp_cost == 0i32 && v1.material_cost == 0i32
+
+    // 5. Reset between dispatches (rename-only pass).
+    sim_clear_anvil_result(s)
+    assert sim_last_anvil_result(s).is_none() && !sim_event_cancelled(s)
+
+    // 6. Core.cancel_event() alone, after override, and before override -> veto wins.
+    provide { SimHost(s) } {
+        Core.cancel_event()
+    }
+    let .Some(v2) = sim_last_anvil_result(s) else { assert false; return }
+    assert sim_anvil_result_is_veto(v2)
+    provide { SimHost(s) } {
+        assert WorldWrite.anvil_set_result(sword, 5i32, 1i32)
+    }
+    let .Some(v3) = sim_last_anvil_result(s) else { assert false; return }
+    assert sim_anvil_result_is_veto(v3)
+
+    sim_clear_anvil_result(s)
+    provide { SimHost(s) } {
+        assert WorldWrite.anvil_set_result(sword, 5i32, 1i32)
+        Core.cancel_event()
+    }
+    let .Some(v4) = sim_last_anvil_result(s) else { assert false; return }
+    assert sim_anvil_result_is_veto(v4)
+
+    // 7. Reset clears event_cancelled so a following override works cleanly.
+    sim_clear_anvil_result(s)
+    provide { SimHost(s) } {
+        assert WorldWrite.anvil_set_result(sword, 0i32, 1i32)
+    }
+    let .Some(ov2) = sim_last_anvil_result(s) else { assert false; return }
+    assert !sim_anvil_result_is_veto(ov2) && ov2.result.key.bits == 0x1111u64 && ov2.xp_cost == 0i32 && ov2.material_cost == 1i32
+
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

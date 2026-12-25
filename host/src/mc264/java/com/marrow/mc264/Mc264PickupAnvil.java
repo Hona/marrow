@@ -153,8 +153,9 @@ public final class Mc264PickupAnvil {
 
     /**
      * Dispatches {@code .AnvilEval} at the head of {@code AnvilMenu.createResult()} (after
-     * {@code Mc264ItemDisplay.shouldVetoAnvil}). Returns {@code -1} to pass to vanilla, or a
-     * non-negative {@code repairItemCountCost} after populating {@code resultSlots} and {@code cost}.
+     * {@code Mc264ItemDisplay.shouldVetoAnvil}). Returns {@code -1} to pass to vanilla, {@code 0}
+     * after clearing {@code resultSlots[0]} and {@code cost} when vetoed, or a non-negative
+     * {@code repairItemCountCost} after populating {@code resultSlots} and {@code cost}.
      */
     public static int onAnvilCreateResult(
         Player player, Container inputSlots, ResultContainer resultSlots, DataSlot cost, String itemName
@@ -197,7 +198,29 @@ public final class Mc264PickupAnvil {
             rh, rm, rc,
             itemName
         );
-        if (res == null || res.itemHash() == 0L || res.count() <= 0) {
+        return applyAnvilEvalResult(ad, res, resultSlots, cost);
+    }
+
+    /**
+     * Applies a {@link HostCoreRuntime.AnvilEvalResult} to {@code resultSlots} and {@code cost}.
+     * Returns {@code -1} to pass to vanilla, {@code 0} after clearing the output on veto, or a
+     * non-negative {@code repairItemCountCost} for a custom output.
+     */
+    static int applyAnvilEvalResult(
+        Mc264Adapter ad, HostCoreRuntime.AnvilEvalResult res, ResultContainer resultSlots, DataSlot cost
+    ) {
+        if (cost != null) {
+            ZERO_COST_ANVILS.remove(cost);
+        }
+        if (res == null || resultSlots == null || cost == null) {
+            return -1;
+        }
+        if (res.isVeto()) {
+            resultSlots.setItem(0, ItemStack.EMPTY);
+            cost.set(0);
+            return 0;
+        }
+        if (ad == null || res.itemHash() == 0L || res.count() <= 0) {
             return -1;
         }
         ItemStack built = MarrowCustomRecipe.buildCraftStack(
@@ -214,6 +237,10 @@ public final class Mc264PickupAnvil {
         return Math.max(0, res.materialCost());
     }
 
+    static boolean isZeroCostAnvil(DataSlot cost) {
+        return cost != null && ZERO_COST_ANVILS.contains(cost);
+    }
+
     /** Handles {@link CombatEntityCodec#SYNC_OP_ANVIL_SET_RESULT} (24 B -> 1 B bool). */
     static int syncAnvilSetResult(byte[] in, int inLen, byte[] out, int outCap) {
         if (in == null || out == null || inLen != CombatEntityCodec.ANVIL_SET_RESULT_REQ_BYTES
@@ -225,13 +252,17 @@ public final class Mc264PickupAnvil {
         int count = le32(in, 12);
         int xpCost = le32(in, 16);
         int matCost = le32(in, 20);
-        if (ih == 0L || meta == ComponentInternBridge.META_ID_INVALID
-            || count <= 0 || count > 99 || xpCost < 0 || matCost < 0) {
+        boolean isVeto = ih == 0L && meta == ComponentInternBridge.META_ID_EMPTY
+            && count == 0 && xpCost == 0 && matCost == 0;
+        if (!isVeto && (ih == 0L || meta == ComponentInternBridge.META_ID_INVALID
+            || count <= 0 || count > 99 || xpCost < 0 || matCost < 0)) {
             out[0] = 0;
             return 1;
         }
         boolean ok = HostCoreRuntime.setActiveAnvilResult(
-            new HostCoreRuntime.AnvilEvalResult(ih, meta, count, xpCost, matCost));
+            isVeto
+                ? HostCoreRuntime.AnvilEvalResult.VETO
+                : new HostCoreRuntime.AnvilEvalResult(ih, meta, count, xpCost, matCost));
         out[0] = ok ? (byte) 1 : (byte) 0;
         return 1;
     }

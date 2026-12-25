@@ -24,7 +24,7 @@ pub const SYNC_OP_PROJECTILE_SET_STATE: u32 = 504u32
 pub const SYNC_OP_PLAYER_ATTACK_STRENGTH: u32 = 505u32
 /// Synchronous host upcall opcode: call `Player.startUsingItem(hand)` or `stopUsingItem()`.
 pub const SYNC_OP_PLAYER_START_USING_ITEM: u32 = 506u32
-/// Synchronous host upcall opcode: set the custom output for the active `.AnvilEval` dispatch.
+/// Synchronous host upcall opcode: set the custom output (or empty veto) for the active `.AnvilEval` dispatch.
 pub const SYNC_OP_ANVIL_SET_RESULT: u32 = 507u32
 /// Synchronous host upcall opcode: read the local client player's interpolated item-use state.
 pub const SYNC_OP_LOCAL_PLAYER_USE_STATE: u32 = 508u32
@@ -748,12 +748,10 @@ pub fn rtw_effect_apply_set_result(mut b: HostBridge, cancel: bool, duration_tic
 pub fn rtw_anvil_set_result(
     mut b: HostBridge, result: marrow.StackHandle, xp_cost: i32, material_cost: i32,
 ) -> bool needs { sys.SysC } {
-    let meta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
-    if result.key.bits == 0u64 || result.amount <= 0i64 || meta == marrow.META_ID_INVALID
-        || xp_cost < 0i32 || material_cost < 0i32
-    {
+    if !marrow.anvil_result_args_valid(result, xp_cost, material_cost) {
         return false
     }
+    let meta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
     if rt_bridge_uses_live_world(b) {
         if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE { return false }
         let req: [u8; 24] = [0u8; 24]
@@ -766,8 +764,7 @@ pub fn rtw_anvil_set_result(
         let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ANVIL_SET_RESULT, req, mut resp)
         return rc == 1i32 && resp[0u64] == 1u8
     }
-    b.sim.entity_combat.last_anvil_result = .Some(marrow.SimAnvilResult { result, xp_cost, material_cost })
-    true
+    marrow.sim_anvil_set_result_locked(mut b.sim, result, xp_cost, material_cost)
 }
 
 priv fn rt_is_wr_entity_combat_op(op: u32) -> bool {
@@ -1399,7 +1396,7 @@ priv fn rt_dispatch_ww_entity_combat(
         sh.amount = wire.get_u32_le(in_bytes, 12u64).to_i64()
         let xp: i32 = wire.get_i32_le(in_bytes, 16u64)
         let mat: i32 = wire.get_i32_le(in_bytes, 20u64)
-        if sh.key.bits == 0u64 || sh.amount <= 0i64 || meta == marrow.META_ID_INVALID || xp < 0i32 || mat < 0i32 {
+        if !marrow.anvil_result_args_valid(sh, xp, mat) {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

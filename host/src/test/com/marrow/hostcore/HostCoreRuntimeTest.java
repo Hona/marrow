@@ -117,6 +117,7 @@ public final class HostCoreRuntimeTest {
             testIssue676DropItemExBatchMetaPoisonAndFlags(tmp);
             testIssue733ServerDrainActionsOrderingCapAndReset(tmp);
             testIssue855DeferRingPublishDuringDispatchAndHostCall(tmp);
+            testIssue901AnvilEvalVetoAndPrecedence(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -14854,6 +14855,169 @@ public final class HostCoreRuntimeTest {
         }
         checkEq(HostCoreRuntime.COMPILED_ABI_SCHEMA_HASH, HostAbi.ABI_SCHEMA_HASH,
             "i855: ABI_SCHEMA_HASH preserved");
+    }
+
+    private static void testIssue901AnvilEvalVetoAndPrecedence(Path tmp) throws Exception {
+        // 1. Canonical VETO sentinel vs malformed non-veto records.
+        check(HostCoreRuntime.AnvilEvalResult.VETO.isVeto(), "i901: VETO.isVeto()");
+        check(new HostCoreRuntime.AnvilEvalResult(0L, 0, 0, 0, 0).isVeto(), "i901: all-zero isVeto()");
+        check(!new HostCoreRuntime.AnvilEvalResult(0L, 0, 1, 0, 0).isVeto(), "i901: count=1 not veto");
+        check(!new HostCoreRuntime.AnvilEvalResult(1L, 0, 0, 0, 0).isVeto(), "i901: itemHash=1 not veto");
+        check(!new HostCoreRuntime.AnvilEvalResult(0L, 1, 0, 0, 0).isVeto(), "i901: metaId=1 not veto");
+        check(!new HostCoreRuntime.AnvilEvalResult(0L, 0, 0, 1, 0).isVeto(), "i901: xpCost=1 not veto");
+        check(!new HostCoreRuntime.AnvilEvalResult(0L, 0, 0, 0, 1).isVeto(), "i901: materialCost=1 not veto");
+
+        // Outside an active dispatch, setActiveAnvilResult fails closed.
+        HostCoreRuntime.AnvilEvalResult sword = new HostCoreRuntime.AnvilEvalResult(0x1111L, 3, 1, 2, 1);
+        HostCoreRuntime.AnvilEvalResult axe = new HostCoreRuntime.AnvilEvalResult(0x2222L, 0, 1, 5, 2);
+        check(!HostCoreRuntime.setActiveAnvilResult(sword), "i901: override rejected outside dispatch");
+        check(!HostCoreRuntime.setActiveAnvilResult(HostCoreRuntime.AnvilEvalResult.VETO),
+            "i901: veto rejected outside dispatch");
+
+        final long wantWord = HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_ANVIL_EVAL;
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        final long drillHash = 0xAAAA_BBBB_CCCC_DDDDL;
+        final long bookHash = 0x1234_5678_9ABC_DEF0L;
+
+        MockBackend be = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(
+            be, tmp.resolve("i901-srv"), HostAbi.MC_26_4_1, true, false, true
+        );
+        try {
+            check(rt.init(0L), "i901: dedicated init");
+            int before = be.dispatchedHooks.size();
+            check(rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 1, bookHash, 2, 1, "Drill") == null,
+                "i901: unsubscribed passes to vanilla");
+            checkEq(before, be.dispatchedHooks.size(), "i901: unsubscribed does not dispatch");
+
+            OffHeapRegion frame = rt.hostFrame();
+            be.hooksMask = HostCoreRuntime.EXT_HOOK_ACTIVE_BIT;
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT);
+            rt.syncHooksMask();
+            check(rt.hasActiveExtHooks(), "i901: ext hooks active");
+
+            // Empty left slot skips dispatch.
+            before = be.dispatchedHooks.size();
+            check(rt.dispatchAnvilEval(7, 7L, 0, 0L, 0, 1, bookHash, 0, 1, "") == null,
+                "i901: zero leftHash skipped");
+            check(rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 0, bookHash, 0, 1, "") == null,
+                "i901: zero leftCount skipped");
+            checkEq(before, be.dispatchedHooks.size(), "i901: empty left does not dispatch");
+
+            // Seed all 23 longs (184 B) of the mailbox to verify save/restore.
+            for (int i = 0; i < 23; i++) {
+                frame.putLong(base + (long) i * 8L, 0x5500_0000_0000_0000L | i);
+            }
+
+            // 2. Pass / rename-only (right empty, no call, rc = 0) -> null, MAV1 encoded, mailbox restored.
+            be.onDispatchHook = (fa, hb) -> {
+                checkEq(wantWord, hb, "i901: MAV1 dispatch word");
+                checkEq(HostCoreRuntime.ANVIL_EVAL_MAGIC, frame.getInt(base), "i901: MAV1 magic");
+                checkEq(HostCoreRuntime.ANVIL_EVAL_VERSION, frame.getShort(base + 4L) & 0xFFFF, "i901: MAV1 ver");
+                checkEq(2, frame.getShort(base + 6L) & 0xFFFF, "i901: rename len");
+                checkEq(7, frame.getInt(base + 8L), "i901: playerId");
+                checkEq(-1, frame.getInt(base + 12L), "i901: dim");
+                checkEq(drillHash, frame.getLong(base + 16L), "i901: leftHash");
+                checkEq(4, frame.getInt(base + 24L), "i901: leftMeta");
+                checkEq(1, frame.getInt(base + 28L), "i901: leftCount");
+                checkEq(0L, frame.getLong(base + 32L), "i901: rightHash empty");
+                checkEq(0, frame.getInt(base + 44L), "i901: rightCount empty");
+                checkEq((int) 'H', frame.getByte(base + 56L) & 0xFF, "i901: rename[0]");
+                checkEq((int) 'i', frame.getByte(base + 57L) & 0xFF, "i901: rename[1]");
+                return 0;
+            };
+            check(rt.dispatchAnvilEval(7, 7L, -1, drillHash, 4, 1, 0L, 0, 0, "Hi") == null,
+                "i901: pass returns null");
+            for (int i = 0; i < 23; i++) {
+                checkEq(0x5500_0000_0000_0000L | i, frame.getLong(base + (long) i * 8L),
+                    "i901: mailbox restored[" + i + "]");
+            }
+
+            // 3. Custom override and override-then-override (last non-veto wins).
+            be.onDispatchHook = (fa, hb) -> {
+                check(HostCoreRuntime.setActiveAnvilResult(sword), "i901: set sword");
+                return 0;
+            };
+            checkEq(sword, rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 1, bookHash, 2, 1, null),
+                "i901: custom override returned");
+
+            be.onDispatchHook = (fa, hb) -> {
+                check(HostCoreRuntime.setActiveAnvilResult(sword), "i901: mod A sword");
+                check(HostCoreRuntime.setActiveAnvilResult(axe), "i901: mod B axe");
+                return 0;
+            };
+            checkEq(axe, rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 1, bookHash, 2, 1, null),
+                "i901: later non-veto override wins");
+
+            // 4. Core.cancel_event() (OUT_CANCEL_EVENT) alone -> VETO.
+            be.onDispatchHook = (fa, hb) -> HostAbi.OUT_CANCEL_EVENT;
+            HostCoreRuntime.AnvilEvalResult cancelOnly =
+                rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 1, bookHash, 2, 1, null);
+            check(cancelOnly != null && cancelOnly.isVeto(), "i901: OUT_CANCEL_EVENT returns VETO");
+            checkEq(HostCoreRuntime.AnvilEvalResult.VETO, cancelOnly, "i901: canonical VETO instance");
+
+            // 5. Explicit empty veto via setActiveAnvilResult -> VETO.
+            be.onDispatchHook = (fa, hb) -> {
+                check(HostCoreRuntime.setActiveAnvilResult(new HostCoreRuntime.AnvilEvalResult(0L, 0, 0, 0, 0)),
+                    "i901: set empty veto");
+                return 0;
+            };
+            HostCoreRuntime.AnvilEvalResult emptyVeto =
+                rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 1, bookHash, 2, 1, null);
+            check(emptyVeto != null && emptyVeto.isVeto(), "i901: explicit empty returns VETO");
+
+            // 6. Multi-mod precedence: veto beats override in either order and via either mechanism.
+            be.onDispatchHook = (fa, hb) -> {
+                check(HostCoreRuntime.setActiveAnvilResult(sword), "i901: override before veto");
+                check(HostCoreRuntime.setActiveAnvilResult(HostCoreRuntime.AnvilEvalResult.VETO),
+                    "i901: veto after override");
+                return 0;
+            };
+            checkEq(HostCoreRuntime.AnvilEvalResult.VETO,
+                rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 1, bookHash, 2, 1, null),
+                "i901: override then veto -> VETO");
+
+            be.onDispatchHook = (fa, hb) -> {
+                check(HostCoreRuntime.setActiveAnvilResult(HostCoreRuntime.AnvilEvalResult.VETO),
+                    "i901: veto before override");
+                check(HostCoreRuntime.setActiveAnvilResult(sword), "i901: override after veto accepted");
+                return 0;
+            };
+            checkEq(HostCoreRuntime.AnvilEvalResult.VETO,
+                rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 1, bookHash, 2, 1, null),
+                "i901: veto then override -> VETO (sticky)");
+
+            be.onDispatchHook = (fa, hb) -> {
+                check(HostCoreRuntime.setActiveAnvilResult(sword), "i901: override with OUT_CANCEL_EVENT");
+                return HostAbi.OUT_CANCEL_EVENT;
+            };
+            checkEq(HostCoreRuntime.AnvilEvalResult.VETO,
+                rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 1, bookHash, 2, 1, null),
+                "i901: OUT_CANCEL_EVENT beats override");
+
+            // 7. Veto does not leak into subsequent dispatches; null arg rejected; ThreadLocal cleared.
+            be.onDispatchHook = (fa, hb) -> {
+                check(!HostCoreRuntime.setActiveAnvilResult(null), "i901: null res rejected");
+                return 0;
+            };
+            check(rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 1, 0L, 0, 0, "Renamed") == null,
+                "i901: subsequent rename-only pass is null");
+            check(!HostCoreRuntime.setActiveAnvilResult(HostCoreRuntime.AnvilEvalResult.VETO),
+                "i901: ThreadLocal cleared after dispatch");
+
+            // 8. Negative native dispatch rc fails safe to null (even if veto or override was staged).
+            be.onDispatchHook = (fa, hb) -> {
+                check(HostCoreRuntime.setActiveAnvilResult(HostCoreRuntime.AnvilEvalResult.VETO),
+                    "i901: staged veto before error rc");
+                return -1;
+            };
+            check(rt.dispatchAnvilEval(7, 7L, 0, drillHash, 0, 1, bookHash, 2, 1, null) == null,
+                "i901: negative rc returns null");
+        } finally {
+            rt.shutdown();
+        }
+        checkEq(HostCoreRuntime.COMPILED_ABI_SCHEMA_HASH, HostAbi.ABI_SCHEMA_HASH,
+            "i901: ABI_SCHEMA_HASH preserved");
     }
 
     private static void deleteRecursive(Path root) throws IOException {
