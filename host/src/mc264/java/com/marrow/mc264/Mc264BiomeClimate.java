@@ -39,10 +39,12 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.ItemAttributeModifiers;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 /**
@@ -255,8 +257,52 @@ public final class Mc264BiomeClimate {
         if (lvl == null) {
             return false;
         }
-        net.minecraft.world.level.chunk.LevelChunk chunk = lvl.getChunkSource().getChunkNow(cx, cz);
+        LevelChunk chunk = lvl.getChunkSource().getChunkNow(cx, cz);
         return chunk != null && !chunk.isEmpty();
+    }
+
+    /**
+     * Resolves an already-loaded, non-empty {@link LevelChunk} on the owning thread without
+     * triggering synchronous chunk loading or generation. On the server thread during
+     * {@code HOOK_CHUNK_GEN}, returns {@link Mc264Adapter#activeChunkGenTarget()} when
+     * {@code (lvl, cx, cz)} matches it (before {@code ChunkStatusTasks.full} publishes it to
+     * {@code getChunkNow}).
+     */
+    static LevelChunk resolveLoadedChunkForRead(Mc264Adapter ad, Level lvl, boolean isClient, int cx, int cz) {
+        if (lvl == null) {
+            return null;
+        }
+        if (!isClient && ad != null && lvl instanceof ServerLevel) {
+            LevelChunk target = ad.activeChunkGenTarget();
+            if (target != null && !target.isEmpty() && target.getLevel() == lvl) {
+                ChunkPos tp = target.getPos();
+                if (tp.x() == cx && tp.z() == cz) {
+                    return target;
+                }
+            }
+        }
+        LevelChunk chunk = lvl.getChunkSource().getChunkNow(cx, cz);
+        return (chunk != null && !chunk.isEmpty()) ? chunk : null;
+    }
+
+    /**
+     * Matches {@link Level#getHeight(Heightmap.Types, int, int)} for an already-resolved
+     * {@link LevelChunk} without calling {@code hasChunk} or {@code getChunk} (which deadlocks on
+     * an in-flight {@code ChunkStatusTasks.full} chunk). {@code ChunkAccess.getHeight} returns
+     * {@code getFirstAvailable - 1}, so add {@code 1} to match {@code Level.getHeight}.
+     */
+    private static int readChunkHeight(
+        Level lvl, LevelChunk chunk, boolean isActiveChunkGen, Heightmap.Types type, int x, int z
+    ) {
+        if (x < -Level.MAX_LEVEL_SIZE || z < -Level.MAX_LEVEL_SIZE
+            || x >= Level.MAX_LEVEL_SIZE || z >= Level.MAX_LEVEL_SIZE) {
+            return lvl.getSeaLevel() + 1;
+        }
+        if (isActiveChunkGen && lvl instanceof ServerLevel sl) {
+            // Flush any deferred heightmap priming queued by write_chunk_section in this HOOK_CHUNK_GEN.
+            Mc264StagedChunkGen.finishFullChunkGen(sl, chunk);
+        }
+        return chunk.getHeight(type, x & 15, z & 15) + 1;
     }
 
     private static Level resolveLevelForCaller(MinecraftServer srv, Mc264Adapter ad, int dim, boolean[] isClientOut) {
@@ -301,12 +347,14 @@ public final class Mc264BiomeClimate {
         }
         boolean[] isClient = new boolean[1];
         Level lvl = resolveLevelForCaller(srv, ad, dim, isClient);
-        if (!isChunkLoaded(lvl, x >> 4, z >> 4)) {
+        LevelChunk chunk = resolveLoadedChunkForRead(ad, lvl, isClient[0], x >> 4, z >> 4);
+        if (chunk == null) {
             out[0] = 0;
             PlayerOpsCodec.putLe32(out, 1, 0);
             return 5;
         }
-        int y = lvl.getHeight(type, x, z);
+        boolean isActiveTarget = !isClient[0] && ad != null && chunk == ad.activeChunkGenTarget();
+        int y = readChunkHeight(lvl, chunk, isActiveTarget, type, x, z);
         out[0] = 1;
         PlayerOpsCodec.putLe32(out, 1, y);
         return 5;
@@ -324,12 +372,16 @@ public final class Mc264BiomeClimate {
         int z = PlayerOpsCodec.le32(in, 12);
         boolean[] isClient = new boolean[1];
         Level lvl = resolveLevelForCaller(srv, ad, dim, isClient);
-        if (!isChunkLoaded(lvl, x >> 4, z >> 4)) {
+        LevelChunk chunk = resolveLoadedChunkForRead(ad, lvl, isClient[0], x >> 4, z >> 4);
+        if (chunk == null) {
             out[0] = 0;
             return 1;
         }
         BlockPos pos = new BlockPos(x, y, z);
-        Holder<Biome> holder = lvl.getBiome(pos);
+        // In 26.4.1, LevelReader.getBiome delegates straight to ChunkAccess.getBiome(x, y, z)
+        // (per-block section palette, no neighbor reads). Read chunk directly so HOOK_CHUNK_GEN
+        // never routes through Level.getChunk.
+        Holder<Biome> holder = chunk.getBiome(x, y, z);
         if (holder == null || !holder.isBound()) {
             out[0] = 0;
             return 1;
@@ -349,7 +401,13 @@ public final class Mc264BiomeClimate {
         if (biome.hasPrecipitation()) {
             flags |= ClientVfxCodec.CLIMATE_FLAG_HAS_PRECIPITATION;
         }
-        if (lvl.isRainingAt(pos)) {
+        // Matches Level.isRainingAt(pos) (precipitationAt == RAIN) without calling
+        // Level.getHeightmapPos or Level.getBiome, which would deadlock on a promoting chunk.
+        boolean isActiveTarget = !isClient[0] && ad != null && chunk == ad.activeChunkGenTarget();
+        if (p == Biome.Precipitation.RAIN
+            && lvl.isRaining()
+            && lvl.canSeeSky(pos)
+            && readChunkHeight(lvl, chunk, isActiveTarget, Heightmap.Types.MOTION_BLOCKING, x, z) <= y) {
             flags |= ClientVfxCodec.CLIMATE_FLAG_IS_RAINING_AT;
         }
         if (lvl.canHaveWeather()) {
