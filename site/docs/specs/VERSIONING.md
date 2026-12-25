@@ -15,7 +15,7 @@ Marrow therefore separates three things that change at different speeds:
 | **MC Host Adapter** | `com.marrow.mc<ver>` (`~2,800` LOC typed Java 25, `java.lang.classfile`) | `<mc>+<rev>` (for example `26.4.1+1`, `27.1+1`) | Mojang releases or host-hook fixes |
 | **Instance / Modpack** | `marrow.lock.json` and `<world>/.marrow/pack.lock.json` | Exact pinned tuple (`mc`, `marrow`, `host`, `blood`, mod BLAKE3 digests) | Only an explicit user or pack-author update |
 
-**Rule:** Never fork the 67-package Blood engine per Minecraft drop, and never silently upgrade an existing instance's Minecraft version or Marrow major/minor version.
+**Rule:** Never fork the 68-package Blood engine per Minecraft drop, and never silently upgrade an existing instance's Minecraft version or Marrow major/minor version.
 
 ## 2. Version Numbers and Immutability
 
@@ -51,7 +51,7 @@ Mojang ships multiple game drops per year. Marrow does not maintain a branch for
   - `loader.blood` queries `bmod_entry(BMOD_OP_ABI_VER, 1, 0)` for the 63-bit hash. On exact match it accepts immediately.
   - Otherwise it queries `a0 = 2` (tagged `0x5344_4B31_0000_0000 | SDK_SERVICE_COUNT`) and `a0 = 3, a1 = svc_id` (`op_count_for_service(svc_id)`), checks `mod_svcs <= host_svcs` and `mod_ops[s] <= host_ops[s]`, and verifies `wire.sdk_schema_hash_prefix(host_schema, mod_ops)` matches the module's 63-bit hash. Additive opcodes and new services keep older `.bmod`s loading cleanly; newer modules and any renamed, removed, reordered, or side-changed opcode fail closed. Bump `wire.SDK_WIRE_EPOCH` (or `ABI_VTABLE_VERSION`) whenever changing an existing opcode's payload encoding.
   - Registry `clot-*` selection (`cli/cmd_registry.blood`) also accepts verified historical ABI v4 snapshots via `marrow.is_compatible_sdk_schema_hash`, recomputed from `canonical_sdk_schema()` prefixes so mutating an older opcode invalidates its snapshot automatically.
-- **Network Handshake ABI:** `NET_ABI_VERSION = 1` on channel `marrow:handshake`.
+- **Network Handshake & Sync ABIs:** `NET_ABI_VERSION = 1` on `marrow:handshake` (`MHS1`), plus `proto_ver = 1` on `marrow:pack_sync` (`MPS1`, `0x3153_504D`), `marrow:cfg_sync` (`MCS1` / `MCS1_CFG_*`, `0x3153_434D`), and `marrow:xray` (`MXR1`, `0x3152_584D`).
 - **Blood Toolchain Pin:** Every Marrow release pins one exact Blood compiler version in `release.json` and `MarrowMC/registry/runtime.json` (currently `0.0.22`, with official `linux-x86_64`, `macos-arm64`, and `windows-x86_64` archives). Players running prebuilt releases never need Blood, Clang, or Git installed.
 
 ## 3. Mod Manifests (`marrow.blood`)
@@ -131,7 +131,8 @@ Every fused `.clot` writes a canonical `MMET` subtable inside `SECT_BIN_TABLES` 
 
 ## 6. World Saves, Worldgen, and Downgrade Protection
 
-- **No numeric IDs in saves:** `MCNT` assigns `defId = baseDefIndex + i`, which shifts when mods are added or removed. Mods and core MUST persist `xxh64("ns:path")` and `save.SchemaPlan` versions, never raw `defId`, `mod_slot`, or numeric `BlockState` IDs.
+- **No numeric IDs in saves:** `MCNT` assigns `defId = baseDefIndex + i`, which shifts when mods are added or removed. Mid-world `APPEND_ONLY` loads (used by live `/mod` and `POST /pack/load`) preserve existing in-memory `defId`s via `AppendDefTable` for the current session, but mods and core MUST still persist `xxh64("ns:path")` and `save.SchemaPlan` versions, never raw `defId`, `mod_slot`, or numeric `BlockState` IDs.
+- **Singleplayer timeline metadata (`<world>/data/marrow/timeline.bcfg`):** Written atomically (schema `1`) on singleplayer saves only, recording `last_saved_unix_ms`, `last_server_tick`, `last_world_time`, `pack_hash`, `catchup_mode`, and `max_ticks`. A changed `pack_hash` warns on load instead of silently auto-simulating.
 - **Worldgen stability:** Patch releases (`x.y.Z`) of Marrow or a modpack MUST NOT alter noise, biome, or structure output for an existing seed. Breaking worldgen changes require a minor/major bump and must stay opt-in for existing worlds.
 - **World lock snapshot (`<world>/.marrow/pack.lock.json`):** Written atomically (temp file + replace) on `HostCoreRuntime.onWorldSave`:
   ```json
@@ -169,6 +170,7 @@ Players must be able to keep their own `.Client`-only mods (HUDs, shaders, zoom,
   - If the server's `required_pack_hash == 0` (server-only mods), any client on the same `mc_code` and `net_abi` is allowed.
   - Otherwise, the server verifies `mc_code`, `net_abi`, and `required_pack_hash` and disconnects on mismatch with the exact message from Section 8.
   - While a player's `MHS1` reply is pending (when `required_pack_hash != 0`), the server drops any other incoming Marrow C2S custom payload from that player and disconnects the player with `NET_HANDSHAKE_TIMEOUT` if no valid reply arrives within `200` server ticks (10 s at 20 TPS; configurable via `-Dmarrow.handshakeTimeoutTicks`, clamped to `>= 20`). This cleanly rejects vanilla clients without Marrow.
+- **`CONFIGURATION`-phase pack & config sync (`MPS1` / `MCS1`):** Before `PLAY`, `marrow:pack_sync` (`MPS1`, `proto_ver = 1`) lets a Marrow client match the server's pack without restarting the JVM. Registry-attested `.clot` entries (Path A) are planned and fetched through `marrow sync --server-manifest ... --strict-remote` (never from server-supplied URLs), verifying BLAKE3-256, `MMET` (`mc_code`, `bmod_abi`, `is_compatible_sdk_schema_hash`), capability policy, and zero `SECT_CLASS_PATCHES`. Data-only `.clot` entries (Path A.5) stream in bounded chunks and are verified with `marrow sync --verify-data-clot` (zero native `BMOD`/`BWIN`/`BMAC`/`BLNX` payloads and zero `SECT_CLASS_PATCHES`). After `READY`, `marrow:cfg_sync` (`MCS1`, `MCS1_CFG_*`) sends a firewalled config-overlay `SNAPSHOT` (and live `DELTA` frames on `/marrow config reload`) without modifying local `config/<mod>.bcfg`. Disconnecting restores the client's baseline pack.
 
 ## 8. Canonical Rejection Codes and Messages
 

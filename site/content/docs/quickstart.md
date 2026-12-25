@@ -46,7 +46,7 @@ marrow install --prism /path/to/instance --mc 26.4.1 --build-pack ./mods --asset
 
 ### On a dedicated server {#dedicated-server}
 
-Add the agent to the usual command. The server jar stays as Mojang ships it, and every player needs the same pack. Use `marrow.dll` on Windows or `libmarrow.dylib` on macOS for `-Dmarrow.dll`.
+Add the agent to the usual command. The server jar stays as Mojang ships it. Joining Marrow clients can sync registry-attested and data-only `.clot` packs automatically during login without restarting (see [Server pack sync](server-sync.md)). Use `marrow.dll` on Windows or `libmarrow.dylib` on macOS for `-Dmarrow.dll`.
 
 ```sh title=Terminal
 java -Xss8m --enable-native-access=ALL-UNNAMED -javaagent:marrow-agent-core.jar \
@@ -87,7 +87,7 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | Command | What it does |
 |---|---|
 | marrow new \<mod-id> | Scaffolds a starter Blood mod (`--dir`, `--ui`, `--gpu`, `--world` or `--sim`, `--json`). |
-| marrow check \[root\] | Verifies the strict `Tier 0..7` DAG and optional `--blood`, `--strict-wiring`, `--json` checks. |
+| marrow check \[root\] | Verifies the strict `Tier 0..7` DAG and optional `--blood`, `--strict-wiring`, `--sandbox`, `--allow-input-write`, `--json` checks. |
 | marrow test \[dir\] | Runs `blood test` with an isolated `--db` and auto-stages the SDK (`--sdk` / `MARROW_SDK`). |
 | marrow prop | Runs all 9 deterministic property-based test suites (`900/900` checks across `pack`, `manifest`, `image`, `video`, `launcher`, `zip`, `wire`, `text`, `storage`; `--seed`, `--cases`, `--json`). |
 | marrow fuzz | Black-box `.clot` item conservation and dupe fuzzer over a headless in-process host with fault injection, 3-pass `ddmin` shrinking, and cold-worker replay (`--clot`, `--dll`, `--seed`, `--runs`, `--steps`, `--fault-rate`, `--blocks`, `--oracle`, `--no-shrink`, `--replay`, `--out-repro`, `--max-episodes-per-proc`, `--timeout-ms`, `--self-test`, `--json`). |
@@ -97,12 +97,12 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | marrow fuse \<dir> | Packs or `--compile`s a single mod or parent mods folder into `.clot` plus `marrow.lock` v2 and `generated_dispatch.blood`. A pack is for one Minecraft version: `--mc`, or the newest one every mod lists in `mc:` when you leave it out (printed as `mc:`, and `mc` in `--json`). Defaults to `--release`, auto-harvests `MCNT` (`--no-export-content` to skip), merges overlapping `data/<ns>/tags/**/*.json` files, auto-embeds the built-in `c:*` tags when `import.bcfg` or staged `data/` uses them, and accepts `--assets-dir`, `--assets-from`, `--merge-clot`, `--mc`, `--sdk`, `--dev\|--release`, `--opt=0\|2`, `--allow-host-caps`, `--include-c-tags`, `--timings`, `--json`. Unchanged compile/export phases are reused from the cache; set `MARROW_CACHE_DIR` to choose its folder, `MARROW_FUSE_CACHE=0` to disable it, or `MARROW_FUSE_CACHE_MAX_BYTES` to change the 1 GiB LRU cap. |
 | marrow inspect \<file> | Maps a `.clot` file, verifies BLAKE3-256, and prints `MMET` metadata (`mc`, `marrow_version`, `bmod_abi`, `sdk_schema_hash`, `required_pack_hash`), sections, `bin_tables`, and mods (`--json`). |
 | marrow import-assets \<mod-dir> \<zip> | Imports what the mod's `import.bcfg` allows into `.clot` (`-o`, `--policy <import.bcfg>` instead of the folder, repeatable `--extra-jar`, `--compile-sections` / `--no-compile-sections` for `MTAG`/`MRC2`/`MMDL`/`MLOC2`, `--mc`, `--inspect`, `--json`). |
-| marrow dev \<dir> | Watches files via native OS events (25 ms debounce; `--poll` for polling fallback), rebuilds on save, and reloads the mod in the running game (`--game-dir`, `--sdk`, `--db`, `--once`, `--poll`, `--poll-ms`, `--slot`, `--json`). |
+| marrow dev \<dir> | Watches files via native OS events (25 ms debounce; `--poll` for polling fallback), rebuilds on save, and reloads the mod in the running game (`--game-dir`, `--sdk`, `--db`, `--once`, `--poll`, `--poll-ms`, `--slot`, `--json`), or runs the live `/mod` Workbench companion with `--workbench` (`--agent`, `--agent-arg`, `--max-retries`, `--agent-timeout-sec`, `--verify-ticks`, `--verify-shot`, `--allow-input-write`, `--mock-agent`, `--mock-agent-run`, `--max-jobs`). |
 | marrow install --prism \<dir\|ver> | Writes a standalone single-`-javaagent:` (`marrow-agent-core.jar`, `-Xss8m`) PrismLauncher patch (`--mc 26.4.1`, `--metal-dylib`, `--build-pack`, `--assets-from`, `--merge-clot`, `--shaderpacks`, `--sdk`, `--dry-run`). |
 | marrow drive \<verb> | Controls a running `--agent` instance over loopback HTTP (`state`, `tree`, `act`, `wait`, `shot`, `bench` \[`GET /bench` emits `frame_min_us` and `frame_max_us` alongside percentiles\], `logs`, `cmd`, `look`, `goto`, `place`, `interact`). |
 | marrow mcp | Starts the stdio JSON-RPC 2.0 MCP server (7 tools) for coding agents (`--game-dir`). |
 | marrow skill | Prints the self-contained `SKILL.md` guide for agents. |
-| marrow bench | Runs native fuse, mmap, SoA, trigram, and optional runtime dispatch benchmarks, or `--watch` save-to-detect watcher latency (`--mods`, `--nodes`, `--ticks`, `--warmup`, `--seed`, `--pack-dir`, `--runtime`, `--dispatch-iters`, `--watch`, `--watch-iters`, `--out`, `--json`). |
+| marrow bench | Runs native fuse, mmap, SoA, trigram, and optional runtime dispatch benchmarks (`--mods`, `--nodes`, `--ticks`, `--warmup`, `--seed`, `--pack-dir`, `--runtime`, `--dispatch-iters`), `--watch` save-to-detect watcher latency (`--watch-iters`), or `--sim` offline headless `.clot` simulation (`--clot`, `--dll`, `--world`, `--ticks`, `--max-ms`, `--slice-ms`, `--exact`, `--forecast\|--commit`), with `--out` and `--json`. |
 | marrow bench-ab | Runs the 3-machine A/B performance parity suite (`--list-arms`, `--dry-run`, `--check-idle`, `--summarize`, `--init-receipt`, `--run`, `--arms`, `--machine`, `--runs`, `--out`, `--json`). |
 | marrow bench-all | Runs the full cross-platform benchmark harness (`--dry-run`, `--skip-java`, `--skip-fps`, `--skip-gen`, `--skip-marrow`, `--all-prism`, `--mods`, `--runs`, `--machine`, `--out-dir`, `--json`). |
 | marrow audit-legacy \<dir> | Pure-Blood ZIP Central Directory scan of a legacy `mods/` folder (`--json`, `--verbose`). |
@@ -129,11 +129,11 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | marrow pack \[mod-dir\] | Packs a mod into a source `.marrow` layer (including root `LICENSE`, `NOTICE`, and `COPYING` files) and an assets `.zip` layer (`-o`, `--json`). |
 | marrow add \<id> | Plans or installs mods, such as `id` or `id@version`, into the shared store. Unpinned installs pick the newest non-yanked release with a compatible `clot-<target>` layer for this host and Marrow, and report any skipped newer release; fails before writing `marrow.lock.json` when no compatible layer exists (source-only mods stay installable). When `--instance` is a PrismLauncher instance made by `marrow install`, also stages `<id>.clot` files and adds them to its launch settings; `sync` and `update --apply` do the same (`--instance`, `--plan`). |
 | marrow play \<pack> | Plans or installs a pack's compatible prebuilt `.clot` layers into the shared store, stages `<id>.clot` files, and with `--prism` creates or updates a PrismLauncher `26.4.1` instance (`--instance`, `--prism`, `--prism-dir`, `--name`, `--agent-jar`, `--bridge-jar`, `--dll`, `--metal-dylib`, `--plan`). |
-| marrow sync | Fetches missing layers pinned in `marrow.lock.json` (`--instance`, `--plan`, `--json`). |
+| marrow sync | Fetches missing layers pinned in `marrow.lock.json`, plans/applies a server pack offer with `--server-manifest <file> --strict-remote` (`--plan\|--apply`, `--registry`, `--local-clot`, `--offline`), or verifies a data-only `.clot` with `--verify-data-clot <file> --blake3 <64-hex>` (`--store`, `--home`, `--json`). |
 | marrow update \[id\] | Checks for newer compatible mod updates (skipping and reporting newer releases without a compatible `clot-<target>` layer, never downgrading) and installs them only with `--apply` (`--instance`). |
 | marrow gc | Lists unused layers in the shared store, or removes them with `--apply` (`--instance`, `--json`). |
 | marrow cache \<list\|clear> | Lists or clears rebuildable per-world `MCH1` mod caches strictly inside `<gameDir>/.marrow/mod-cache`, refusing symlinks and traversal (`--game-dir`, `--mod`, `--world`, `--json`). |
 | marrow tree \[dir\] | Prints the resolved mod dependency tree (`--json`). |
 | marrow logo | Generates a deterministic mod logo PNG or SVG (`--name`, `--seed`, `--symbol`, `--palette`, `--shape`, `--bg`, `--size`, `--format`, `--sheet`, `--cols`, `--list-traits`, `--json`, `-o`). |
 
-Continue with [Your first mod](first-mod.md) for the full SDK v3 walkthrough, [Live reload on save](hot-reload.md) for `marrow dev`, [Architecture](architecture.md) for runtime internals, or browse the [API reference](/api).
+Continue with [Your first mod](first-mod.md) for the full SDK v3 walkthrough, [Live reload on save](hot-reload.md) for `marrow dev` and `/mod`, [Server pack sync](server-sync.md), [Factory X-Ray & timeline](xray-and-timeline.md), [Conservation fuzzing](fuzzing.md), [Architecture](architecture.md) for runtime internals, or browse the [API reference](/api).

@@ -1,11 +1,11 @@
 ---
 title: Multi-tier packages (Tier 0 to 7)
-description: How Marrow's 67-package strict DAG (258 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.
+description: How Marrow's 68-package strict DAG (270 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.
 ---
 
-Marrow organizes all **67** workspace members declared in `workspace.blood` (**258** dependency edges, **0** cycles, **0** upward deps, **0** strict-wiring violations) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.
+Marrow organizes all **68** workspace members declared in `workspace.blood` (**270** dependency edges, **0** cycles, **0** upward deps, **0** strict-wiring violations) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.
 
-## 1. The 67-package tier map (Tier 0 to 7) {#tiers-map}
+## 1. The 68-package tier map (Tier 0 to 7) {#tiers-map}
 
 | Tier | Count | Role | Packages |
 |---|---|---|---|
@@ -15,7 +15,7 @@ Marrow organizes all **67** workspace members declared in `workspace.blood` (**2
 | Tier 3 | `9` | Mod SDK, storage, GPU renderer, and world runtime | `marrow` (17-service capability-split mod SDK v3, 555 schema-generated opcodes across `Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`, with open `u64` `PortBus` domains, fail-loud `SdkError`, `state_claim`/`state_release`/`state_drop`, pure-`Common` `Core`, `Ui.gui_screen_open/id`/`set_clipboard`/`send_chat`, `Gpu.camera_pose`, and explicit `player_id` on `player_pos`/`player_dim`/`close_screen`), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool` |
 | Tier 4 | `1` | Immediate-mode 2D pixel UI toolkit | `ui` |
 | Tier 5 | `4` | Kits, headless test agent, and native CLI | `agent`, `kit_studio`, `kit_vanilla`, `cli` (49 CLI commands) |
-| Tier 6 | `6` | Examples (`6`), plus all external mods | Examples `vitals`, `optic`, `probe`, `siphon`, `ember`, `showcase` |
+| Tier 6 | `7` | Examples (`7`), plus all external mods | Examples `vitals`, `optic`, `probe`, `siphon`, `ember`, `showcase`, `grapple` |
 | Tier 7 | `1` | Fused native `--cdylib` entrypoint | `runtime` |
 
 ## 2. Strict DAG rules and the Tier 6 mod rule {#tiers-dag-rules}
@@ -44,7 +44,7 @@ marrow check --strict-wiring --json
 
 | Area | Summary |
 |---|---|
-| Workspace DAG | `67` packages (`Tier 0..7`), `258` edges, `0` cycles, `0` upward deps |
+| Workspace DAG | `68` packages (`Tier 0..7`), `270` edges, `0` cycles, `0` upward deps |
 | Single native CLI | `49` CLI commands covering scaffolding, tests, fusion, registry, driving, MCP, logos, and benchmarks |
 | Rendering & shaders | `MRHI` v1 over `Renderpearl` (Vulkan and native Metal 3) plus `glsl` shaderpack compiler |
 | Bytecode hooks | Direct-compiled `com.marrow.mc264` and JDK 25 `java.lang.classfile` (`ClassFileHooker`) on unobfuscated `26.4.1` |

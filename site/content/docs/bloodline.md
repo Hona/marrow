@@ -76,11 +76,14 @@ css: /docs/marrow.css
 - [Advancements & quests](first-advancement.md)
 - [Saved world data](first-save-data.md)
 - [Multiplayer sync](first-multiplayer-sync.md)
+- [Server pack sync](server-sync.md)
+- [Factory X-Ray & timeline](xray-and-timeline.md)
 - [Multi-tier packages](multi-tier-packages.md)
 
 ## Test & ship
 
 - [Resources & units](resources-and-units.md)
 - [Scripting, video & MCP](agents.md)
+- [Conservation fuzzing](fuzzing.md)
 - [Bundling & kits](sharing-and-kits.md)
 - [Architecture](architecture.md)

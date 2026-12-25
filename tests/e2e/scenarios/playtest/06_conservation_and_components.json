@@ -1,0 +1,4122 @@
+{
+  "version": 1,
+  "id": "06_conservation_and_components",
+  "title": "Survival Item Conservation, Stack Caps, Components, and Relaunch",
+  "description": "Exercises Survival-mode item conservation and MCP1 component preservation with real GUI-space slot-transfer clicks across enderio:alloy_smelter (eio.alloy.slot_33/34/1), mekanism:metallurgic_infuser (mgs.inv.28 -> mgs.mach.power sem.power slot, then break), enderio:farming_station (eio.farm.inv_41 -> eio.farm.tool_0, then break), refinedstorage:disk_drive (inv_27 -> drive_disk_0, persisted across second-JVM relaunch and recovered on break) and refinedstorage:crafting_grid (inv_27 8 iron_ingot -> craft_in_0 leaves 7 in player inventory/carried and stores 1 in the connected RS2 1k_storage_disk, 7 + 1 = 8 conserved, then break), and laserio:card_holder (shift-click inv_28 and click inv_29 -> laserio.holder.slot_1, close, reopen, and shift-click slot_0/slot_1 back out; card_item max stack is 1). Also covers 2x unstackable diamond_pickaxe, 2x10 ender_pearl (max stack 16), a damaged/enchanted/named diamond_pickaxe with rapid (< 250 ms) double-click, 36/36 full-inventory Escape refund overflow into dropped_items, and break-while-open refund. Honest host gap: Mc264ServerState.appendStack currently emits only id and count (and publishWorldProbe emits only blocks), so the meta_id_preserved steps (and any item_total_eq meta_id filter) intentionally fail closed on a live JVM until /state publishes meta_id, damage, and enchantments; custom_name is likewise not yet checked by meta_id_preserved.",
+  "mods": [
+    "bloodstream",
+    "enderio",
+    "jei",
+    "laserio",
+    "mekanism",
+    "refinedstorage"
+  ],
+  "mc_versions": [
+    "26.4.1"
+  ],
+  "strict_input": true,
+  "strict_logs": true,
+  "forbidden_log_patterns": [
+    "OVER_MAX_STACK",
+    "CMD_DROP_ITEMS_"
+  ],
+  "allow_log_patterns": [
+    "Failed to fetch user properties",
+    "Failed to fetch Realms feature flags",
+    "loader_get_json: Failed to open JSON file",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=ErrorResponse[path=/player/attributes",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=null]",
+    "Command failed (result=0): /gamerule send_command_feedback false",
+    "Command failed (result=0): /gamerule command_block_output false",
+    "Command failed (result=0): /gamerule show_advancement_messages false",
+    "Command failed (result=0): /gamerule advance_time false",
+    "Command failed (result=0): /gamerule advance_weather false",
+    "Command failed (result=0): /gamerule spawn_mobs false",
+    "Command failed (result=0): /gamerule spawn_phantoms false",
+    "Command failed (result=0): /gamerule spawn_wandering_traders false",
+    "Command failed (result=0): /gamerule spawn_patrols false",
+    "Command failed (result=0): /gamerule immediate_respawn true",
+    "Command failed (result=0): /gamerule block_drops true",
+    "Command failed (result=0): /time set 6000",
+    "Command failed (result=0): /difficulty peaceful",
+    "Command failed (result=0): /clear @p",
+    "Command failed (result=0): /kill @e[type=!minecraft:player]",
+    "Command failed (result=0): /kill @e[type=minecraft:item]",
+    "Command failed (result=0): fill -16 63 -16 16 63 16 minecraft:smooth_stone",
+    "Command failed (result=0): fill -16 64 -16 16 76 16 minecraft:air",
+    "Command failed (result=0): setblock 0 64 2 minecraft:air",
+    "Command failed (result=0): /setblock 0 64 2 minecraft:air destroy",
+    "Command failed (result=0): /setblock -2 64 2 minecraft:air destroy",
+    "Command failed (result=0): /setblock 2 64 2 minecraft:air destroy",
+    "Command failed (result=0): /setblock 5 64 2 minecraft:air destroy",
+    "Command failed (result=0): /setblock 6 64 2 minecraft:air destroy"
+  ],
+  "seed": "0x6D6172726F77",
+  "seed_u64": 120265299357559,
+  "viewport": [
+    1280,
+    720
+  ],
+  "gui_scale": 2,
+  "env": {
+    "ALSOFT_DRIVERS": "null"
+  },
+  "options": {
+    "tutorialStep": "none",
+    "narrator": 0,
+    "soundCategory_master": 0,
+    "guiScale": 2,
+    "overrideWidth": 1280,
+    "overrideHeight": 720,
+    "renderClouds": "false",
+    "graphicsMode": 1,
+    "bobView": false,
+    "fov": 70,
+    "gamma": 0.5,
+    "pauseOnLostFocus": false
+  },
+  "world": {
+    "name": "marrow_playtest",
+    "preset": "superflat",
+    "mode": "creative",
+    "cheats": true,
+    "time": 6000,
+    "weather": "clear"
+  },
+  "relaunch": {
+    "reuse_game_dir": true,
+    "world": "marrow_playtest",
+    "expected_msav_files": [
+      "saves/marrow_playtest/data/marrow/enderio.msav",
+      "saves/marrow_playtest/data/marrow/mekanism.msav",
+      "saves/marrow_playtest/data/marrow/refinedstorage.msav",
+      "saves/marrow_playtest/data/marrow/laserio.msav"
+    ]
+  },
+  "preamble": [
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule send_command_feedback false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule command_block_output false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule show_advancement_messages false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule advance_time false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule advance_weather false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_mobs false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_phantoms false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_wandering_traders false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_patrols false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule immediate_respawn true"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule block_drops true"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/time set 6000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/weather clear 1000000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/difficulty peaceful"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamemode creative @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=!minecraft:player]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -16,
+          63,
+          -16
+        ],
+        "max": [
+          16,
+          63,
+          16
+        ],
+        "id": "minecraft:smooth_stone"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -16,
+          64,
+          -16
+        ],
+        "max": [
+          16,
+          76,
+          16
+        ],
+        "id": "minecraft:air"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          0.5
+        ],
+        "yaw": 0,
+        "pitch": 15,
+        "dim": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    }
+  ],
+  "steps": [
+    {
+      "type": "wait_state",
+      "field": "client.ready",
+      "value": true,
+      "timeout_ms": 15000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "give",
+        "id": "enderio:alloy_smelter",
+        "count": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 28.4,
+        "dim": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        2
+      ],
+      "block": "enderio:alloy_smelter"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "give",
+        "id": "enderio:farming_station",
+        "count": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          2.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 28.4,
+        "dim": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        2,
+        64,
+        2
+      ],
+      "block": "enderio:farming_station"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "give",
+        "id": "mekanism:metallurgic_infuser",
+        "count": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -1.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 28.4,
+        "dim": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -2,
+        64,
+        2
+      ],
+      "block": "mekanism:metallurgic_infuser"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "give",
+        "id": "refinedstorage:creative_controller",
+        "count": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          4.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 28.4,
+        "dim": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        4,
+        64,
+        2
+      ],
+      "block": "refinedstorage:creative_controller"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "give",
+        "id": "refinedstorage:disk_drive",
+        "count": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          5.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 28.4,
+        "dim": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        5,
+        64,
+        2
+      ],
+      "block": "refinedstorage:disk_drive"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "give",
+        "id": "refinedstorage:crafting_grid",
+        "count": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          6.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 28.4,
+        "dim": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        6,
+        64,
+        2
+      ],
+      "block": "refinedstorage:crafting_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "give",
+        "id": "laserio:laser_node",
+        "count": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -3.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 28.4,
+        "dim": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -4,
+        64,
+        2
+      ],
+      "block": "laserio:laser_node"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamemode survival @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "wait_state",
+      "field": "server.player.game_mode",
+      "value": "survival",
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:diamond_pickaxe 1"
+      },
+      "phase": "unstackable"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.2 with minecraft:diamond_pickaxe 1"
+      },
+      "phase": "unstackable"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "unstackable"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:diamond_pickaxe",
+      "expected": 2
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "unstackable"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "unstackable"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "unstackable"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "unstackable"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "unstackable",
+      "note": "Open alloy_smelter with 2x plain diamond_pickaxe."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "unstackable"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "unstackable"
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:enderio/eio.alloy.panel",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_33",
+      "button": "left",
+      "phase": "unstackable"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "unstackable"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "unstackable"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_34",
+      "button": "left",
+      "phase": "unstackable"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "unstackable"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "unstackable"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "unstackable",
+      "note": "Close and refund carried diamond_pickaxe."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "unstackable"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "unstackable"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:diamond_pickaxe",
+      "expected": 2
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:ender_pearl 10"
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.2 with minecraft:ender_pearl 10"
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "stack16"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:ender_pearl",
+      "expected": 20
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "stack16",
+      "note": "Open alloy_smelter with 2x10 ender_pearl."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "stack16"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_33",
+      "button": "left",
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "stack16"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "stack16"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_34",
+      "button": "left",
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "stack16"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "stack16",
+      "note": "Close and refund remainder 4 ender_pearl."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "stack16"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "stack16"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:ender_pearl",
+      "expected": 20
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:diamond_pickaxe[minecraft:damage=120,minecraft:enchantments={\"minecraft:efficiency\":5,\"minecraft:unbreaking\":3},minecraft:custom_name=\"Canary Pick\"] 1"
+      },
+      "phase": "components",
+      "note": "Give damaged, enchanted, custom-named diamond_pickaxe."
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.2 with minecraft:diamond_pickaxe 1"
+      },
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "components",
+      "note": "Open alloy_smelter for component round-trip and < 250 ms double-click."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "components"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "components"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_33",
+      "button": "left",
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "components"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "components"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_1",
+      "button": "left",
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "components"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      },
+      "phase": "components"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_1",
+      "button": "left",
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 1
+      },
+      "phase": "components"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_1",
+      "button": "left",
+      "phase": "components"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "components"
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "06_conservation_components.png",
+      "phase": "components",
+      "note": "Alloy smelter after stateful pickaxe move and rapid (< 250 ms) double-click."
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "06_conservation_components.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "components",
+      "note": "Refund stateful pickaxe on Escape."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "components"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "components"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:diamond_pickaxe",
+      "expected": 2
+    },
+    {
+      "type": "meta_id_preserved",
+      "item": "minecraft:diamond_pickaxe",
+      "require_nonzero_meta": true,
+      "damage": 120,
+      "enchantments": {
+        "minecraft:efficiency": 5,
+        "minecraft:unbreaking": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with mekanism:energy_tablet 1"
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -1.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "mek_power",
+      "note": "Open metallurgic_infuser and insert energy_tablet into sem.power."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "mek_power"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:mekanism/mgs.inv.28",
+      "button": "left",
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "mek_power"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "mek_power"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:mekanism/mgs.mach.power",
+      "button": "left",
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "mek_power"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "mek_power"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "mekanism:energy_tablet",
+      "expected": 0
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "06_mekanism_power_slot.png",
+      "phase": "mek_power",
+      "note": "energy_tablet placed in Mekanism mgs.mach.power (sem.power) slot."
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "06_mekanism_power_slot.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "mek_power",
+      "note": "Close metallurgic_infuser with energy_tablet stored in sem.power."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "mek_power"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -2 64 2 minecraft:air destroy"
+      },
+      "phase": "mek_power",
+      "note": "Break infuser to flush stored sem.power item."
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      },
+      "phase": "mek_power"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "mekanism:energy_tablet",
+      "expected": 1
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:diamond_hoe[minecraft:damage=40,minecraft:enchantments={\"minecraft:unbreaking\":3}] 1"
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          2.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "eio_farming",
+      "note": "Open enderio:farming_station and insert enchanted diamond_hoe into tool_0."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "eio_farming"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.farm.inv_41",
+      "button": "left",
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.farm.tool_0",
+      "button": "left",
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:diamond_hoe",
+      "expected": 0
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "06_enderio_farming_station.png",
+      "phase": "eio_farming",
+      "note": "Enchanted diamond_hoe placed in eio.farm.tool_0."
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "06_enderio_farming_station.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 2 64 2 minecraft:air destroy"
+      },
+      "phase": "eio_farming",
+      "note": "Break farming_station and verify tool drops with components intact."
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      },
+      "phase": "eio_farming"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:diamond_hoe",
+      "expected": 1
+    },
+    {
+      "type": "meta_id_preserved",
+      "item": "minecraft:diamond_hoe",
+      "require_nonzero_meta": true,
+      "damage": 40,
+      "enchantments": {
+        "minecraft:unbreaking": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with refinedstorage:1k_storage_disk 1"
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          5.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "rs_grid",
+      "note": "Insert 1k_storage_disk into disk_drive (persisted across relaunch)."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "rs_grid"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:refinedstorage/inv_27",
+      "button": "left",
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:refinedstorage/drive_disk_0",
+      "button": "left",
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "refinedstorage:1k_storage_disk",
+      "expected": 0
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with minecraft:iron_ingot 8"
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          6.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "rs_grid",
+      "note": "Open refinedstorage:crafting_grid and click inv_27 (8 iron_ingot) -> craft_in_0."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "rs_grid"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:refinedstorage/inv_27",
+      "button": "left",
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:refinedstorage/craft_in_0",
+      "button": "left",
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:iron_ingot",
+      "expected": 7,
+      "note": "Clicking inv_27 (8 iron_ingot) -> craft_in_0 leaves 7 in player inventory/carried and stores 1 in the connected RS2 1k_storage_disk (7 + 1 = 8 conserved)."
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "06_rs_crafting_grid.png",
+      "phase": "rs_grid",
+      "note": "crafting_grid after clicking inv_27 (8 iron_ingot) -> craft_in_0 (7 in player inventory/carried, 1 stored in RS2 disk)."
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "06_rs_crafting_grid.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "rs_grid",
+      "note": "Close crafting_grid after craft_in_0 transfer."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 6 64 2 minecraft:air destroy"
+      },
+      "phase": "rs_grid",
+      "note": "Break crafting_grid and verify 7 iron_ingot remain outside the RS2 disk (1 remains stored in 1k_storage_disk, 7 + 1 = 8 conserved)."
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      },
+      "phase": "rs_grid"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:iron_ingot",
+      "expected": 7,
+      "note": "7 iron_ingot in player inventory/dropped_items plus 1 stored in the RS2 1k_storage_disk at [5,64,2] (7 + 1 = 8 conserved; disk contents are not summed by /state until withdrawn)."
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with laserio:card_holder 1"
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with laserio:card_item 1"
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.2 with laserio:card_item 1"
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -3.5,
+          64,
+          -2.5
+        ],
+        "yaw": 180,
+        "pitch": 0,
+        "dim": 0
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "laserio_holder",
+      "note": "Open held laserio:card_holder."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:laserio/laserio.holder.panel",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:laserio/inv_28",
+      "button": "left",
+      "mods": [
+        "shift"
+      ],
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:laserio/inv_29",
+      "button": "left",
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:laserio/laserio.holder.slot_1",
+      "button": "left",
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "laserio:card_item",
+      "expected": 0
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "06_laserio_card_holder.png",
+      "phase": "laserio_holder",
+      "note": "Two card_item stacks stored inside laserio:card_holder."
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "06_laserio_card_holder.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "laserio_holder",
+      "note": "Close card_holder with 2 card_item stored inside."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "laserio_holder",
+      "note": "Reopen held laserio:card_holder to drain stored cards."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:laserio/laserio.holder.slot_0",
+      "button": "left",
+      "mods": [
+        "shift"
+      ],
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:laserio/laserio.holder.slot_1",
+      "button": "left",
+      "mods": [
+        "shift"
+      ],
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "laserio_holder"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "laserio:card_holder",
+      "expected": 1
+    },
+    {
+      "type": "item_total_eq",
+      "item": "laserio:card_item",
+      "expected": 2
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:iron_ingot 16"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "full_inv_refund",
+      "note": "Pick up 16 iron_ingot onto cursor, then fill all 36 slots."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "full_inv_refund"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_33",
+      "button": "left",
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.2 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.3 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.4 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.5 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.6 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.7 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.8 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.0 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.1 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.2 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.3 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.4 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.5 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.6 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.7 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.8 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.9 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.10 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.11 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.12 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.13 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.14 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.15 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.16 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.17 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.18 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.19 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.20 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.21 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.22 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.23 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.24 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.25 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p inventory.26 with minecraft:cobblestone 64"
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "full_inv_refund",
+      "note": "Escape with 36/36 full inventory must drop carried stack."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "full_inv_refund"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:iron_ingot",
+      "expected": 16
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:iron_ingot",
+      "expected": 16,
+      "include_inventory": false,
+      "include_carried": false,
+      "include_dropped": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:gold_ingot 8"
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "break_while_open",
+      "note": "Move gold_ingot into alloy_smelter and break while open."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "break_while_open"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_33",
+      "button": "left",
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_1",
+      "button": "right",
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 64 2 minecraft:air destroy"
+      },
+      "phase": "break_while_open",
+      "note": "Break alloy_smelter while its MarrowScreen is open."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      },
+      "phase": "break_while_open"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:gold_ingot",
+      "expected": 8
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "save_quit"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "save_quit"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:diamond_pickaxe[minecraft:damage=120,minecraft:enchantments={\"minecraft:efficiency\":5,\"minecraft:unbreaking\":3},minecraft:custom_name=\"Canary Pick\"] 1"
+      },
+      "phase": "save_quit"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.2 with minecraft:ender_pearl 16"
+      },
+      "phase": "save_quit"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.3 with minecraft:ender_pearl 4"
+      },
+      "phase": "save_quit"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.4 with laserio:card_holder 1"
+      },
+      "phase": "save_quit"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "save_quit"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "refinedstorage:1k_storage_disk",
+      "expected": 0
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "save_world"
+      },
+      "phase": "save_quit"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      },
+      "phase": "save_quit"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "quit"
+      },
+      "phase": "save_quit",
+      "expect_exit_code": 0,
+      "max_exit_ms": 15000
+    }
+  ],
+  "reload_steps": [
+    {
+      "type": "wait_state",
+      "field": "client.ready",
+      "value": true,
+      "timeout_ms": 15000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "server.player_count",
+      "value": 1,
+      "timeout_ms": 15000,
+      "poll_ms": 50,
+      "op": ">="
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      },
+      "phase": "reload_verify"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      },
+      "phase": "reload_verify"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        4,
+        64,
+        2
+      ],
+      "block": "refinedstorage:creative_controller"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        5,
+        64,
+        2
+      ],
+      "block": "refinedstorage:disk_drive"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -4,
+        64,
+        2
+      ],
+      "block": "laserio:laser_node"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:diamond_pickaxe",
+      "expected": 1
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:ender_pearl",
+      "expected": 20
+    },
+    {
+      "type": "item_total_eq",
+      "item": "laserio:card_holder",
+      "expected": 1
+    },
+    {
+      "type": "item_total_eq",
+      "item": "refinedstorage:1k_storage_disk",
+      "expected": 0
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 5 64 2 minecraft:air destroy"
+      },
+      "phase": "reload_verify",
+      "note": "Break disk_drive after 2nd-JVM relaunch to verify persisted 1k_storage_disk drops."
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      },
+      "phase": "reload_verify"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "refinedstorage:1k_storage_disk",
+      "expected": 1
+    },
+    {
+      "type": "meta_id_preserved",
+      "item": "minecraft:diamond_pickaxe",
+      "require_nonzero_meta": true,
+      "damage": 120,
+      "enchantments": {
+        "minecraft:efficiency": 5,
+        "minecraft:unbreaking": 3
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "06_after_reload.png",
+      "phase": "reload_verify"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "06_after_reload.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "quit"
+      },
+      "phase": "reload_verify",
+      "expect_exit_code": 0,
+      "max_exit_ms": 15000
+    }
+  ],
+  "assertions": [
+    {
+      "type": "msav_exists",
+      "path": "saves/marrow_playtest/data/marrow/enderio.msav",
+      "non_empty": true
+    },
+    {
+      "type": "msav_exists",
+      "path": "saves/marrow_playtest/data/marrow/mekanism.msav",
+      "non_empty": true
+    },
+    {
+      "type": "msav_exists",
+      "path": "saves/marrow_playtest/data/marrow/refinedstorage.msav",
+      "non_empty": true
+    },
+    {
+      "type": "msav_exists",
+      "path": "saves/marrow_playtest/data/marrow/laserio.msav",
+      "non_empty": true
+    },
+    {
+      "type": "state_eq",
+      "field": "trap_count",
+      "value": 0
+    },
+    {
+      "type": "state_eq",
+      "field": "quarantined_count",
+      "value": 0
+    }
+  ]
+}

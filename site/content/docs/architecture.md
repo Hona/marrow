@@ -60,8 +60,20 @@ Live `16x16x16` chunk sections stream through `ChunkIngestQueue` into `world_mir
 
 ## Strict Tier 0..7 DAG & zero Java ticking {#dag}
 
-- All **67** workspace packages (**258** edges, **0** cycles, **0** upward deps, **0** strict-wiring violations) obey `Tier(dep) < Tier(pkg)` across Tiers `0..7` (verified by `marrow check`, with zero-dependency `prim` at Tier `0`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies. See [Multi-tier packages](multi-tier-packages.md).
+- All **68** workspace packages (**270** edges, **0** cycles, **0** upward deps, **0** strict-wiring violations) obey `Tier(dep) < Tier(pkg)` across Tiers `0..7` (verified by `marrow check`, with zero-dependency `prim` at Tier `0`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies. See [Multi-tier packages](multi-tier-packages.md).
 - Custom machines, cables, and chests use `BLK_TICKLESS`, so zero Java `BlockEntity` objects tick on the JVM heap. Simulation runs in flat SoA and CSR arrays inside Blood.
 - The **17-service capability-split mod SDK v3** exposes **555 opcodes** across `Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, and `Cache`, paired with **49 CLI commands**.
-- Graphics and assets run through the zero-allocation `MRHI` v1 command stream over `Renderpearl` (Vulkan on Windows/Linux, native Metal 3 `libmarrow_metal.dylib` on macOS), `VirtualPackV2` (`MarrowPackResources`) resource and datapack serving, and Minecraft's native fonts.
+- Graphics and assets run through the zero-allocation `MRHI` v1 command stream over `Renderpearl` (Vulkan on Windows/Linux, native Metal 3 `libmarrow_metal.dylib` on macOS), including the reserved `PIPE_VFX_XRAY` (`0x4000_000B`) through-wall overlay pipeline, `VirtualPackV2` (`MarrowPackResources`) resource and datapack serving, and Minecraft's native fonts.
 - On Windows x64, a 10,000-node flat-array tick ran in **35.56 µs** (`0 B` allocated, 7,500 edges, **5.10x** faster than OpenJDK 25 `HashMap<Long, BlockEntity>` at **181.44 µs** / `180.0 KB/tick`, and **2.25x** faster than cached direct-ref OOP at **80.03 µs**), all with the same 7,500-edge topology and bit-exact checksum `62670352`.
+
+## Pack swap, telemetry & built-in screens {#runtime-subsystems}
+
+The runtime keeps its 17-function C ABI fixed and holds optional subsystems in **16** lazily boxed handle slots (`MRT_SLOT_COUNT = 16`), so unused features allocate nothing and stack frames stay small. The host drives them through additive `marrow_query` opcodes (`22..34`) and host-only `marrow.ctl.*` keys on `marrow_set_config`.
+
+| Subsystem | Wire / ID | Role |
+|---|---|---|
+| Pack swap & config overlay | `marrow:pack_sync` (`MPS1`), `marrow:cfg_sync` (`MCS1`) | Full-pack and single-mod swaps, 8-revision rollback ring, `APPEND_ONLY` `MCNT` IDs, and firewalled server config overlays. See [Server pack sync](server-sync.md). |
+| Factory X-Ray | `marrow:xray` (`MXR1`), `PIPE_VFX_XRAY` | Through-wall `PortBus` overlay (`F8`) and 4 Hz op-gated multiplayer snapshots. See [Factory X-Ray & timeline](xray-and-timeline.md). |
+| `SimCmdSink` & Timeline | Screen `0xFF02` | Coalesced fast-forward/catch-up (`512` records / `48 KiB` per flush step), dry-run forecasts, and up to `32` in-memory snapshots. |
+| Mod Workbench | Screen `0xFF01` | Client-only `/mod` screen paired with the external `marrow dev --workbench` companion so process spawning stays out of the runtime. See [Live reload on save](hot-reload.md#workbench). |
+| Headless fuzzer & sim | `marrow fuzz`, `marrow bench --sim` | Loads the compiled runtime in recycled CLI worker processes to fuzz conservation and run offline ticks. See [Conservation fuzzing](fuzzing.md). |
