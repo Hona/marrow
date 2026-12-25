@@ -102,6 +102,7 @@ public final class Mc264Hooks {
     public static final String LECTERN_ACCESS = "com/marrow/mc264/LecternAccess";
     public static final String LIVING_ENTITY_SOUND_ACCESS = "com/marrow/mc264/LivingEntitySoundAccess";
     public static final String HORSE_INVENTORY_ACCESS = "com/marrow/mc264/HorseInventoryAccess";
+    public static final String SERVER_GAME_NET_ACCESS = "com/marrow/mc264/ServerGameNetAccess";
     public static final String HELD_CANVAS = "com/marrow/mc264/Mc264HeldCanvas";
     public static final String ANVIL_SCREEN_ACCESS = "com/marrow/mc264/AnvilScreenAccess";
     public static final String ENTITY_INSPECT = "com/marrow/mc264/Mc264EntityInspect";
@@ -3889,6 +3890,21 @@ public final class Mc264Hooks {
                     new ClassFileHooker.MethodInvoker(
                         "getDeathSound", "()Lnet/minecraft/sounds/SoundEvent;", "marrow$getDeathSound")
                 ),
+                resolver
+            );
+            return next != null ? next : patched;
+        }
+        if (CLS_SERVER_GAME_NET.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = ClassFileHooker.implementFieldAccessors(
+                base,
+                SERVER_GAME_NET_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor(
+                    "awaitingPositionFromClient",
+                    "Lnet/minecraft/world/phys/Vec3;",
+                    "marrow$getAwaitingPositionFromClient",
+                    null)),
+                List.of(),
                 resolver
             );
             return next != null ? next : patched;

@@ -17,12 +17,14 @@ import net.minecraft.client.MouseHandler;
 import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.events.ContainerEventHandler;
 import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.screens.LevelLoadingScreen;
 import net.minecraft.client.gui.screens.Overlay;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -54,6 +56,8 @@ final class Mc264AgentDriver {
     private static final int MAX_INACTIVE_TEXT_WARNINGS = 8;
     private static final int MAX_QUEUE_FULL_WARNINGS = 8;
     private static final int MAX_HOLD_TICKS = 1_000_000;
+    /** Upper bound for holding a queued world mouse press while awaiting join/teleport readiness (5 s). */
+    static final long WORLD_CLICK_WAIT_TIMEOUT_NS = 5_000_000_000L;
 
     private static final int SDL_SCANCODE_LCTRL = 224;
     private static final int SDL_SCANCODE_LSHIFT = 225;
@@ -81,6 +85,8 @@ final class Mc264AgentDriver {
     private static int heldSdlMods;
     private static int waitTicksRemaining;
     private static long droppedTextInputChars;
+    private static long droppedWorldClicks;
+    private static long worldClickBlockedSinceNs;
     private static int inactiveTextWarnings;
     private static int queueFullWarnings;
     private static boolean relMovePrimed;
@@ -219,6 +225,7 @@ final class Mc264AgentDriver {
         heldSdlMods = 0;
         transientGlfwMods = 0;
         waitTicksRemaining = 0;
+        worldClickBlockedSinceNs = 0L;
         relMovePrimed = false;
         inactiveTextWarnings = 0;
         queueFullWarnings = 0;
@@ -227,14 +234,89 @@ final class Mc264AgentDriver {
             simFocusAllowed = false;
             textInputActive = false;
             droppedTextInputChars = 0L;
+            droppedWorldClicks = 0L;
+        }
+    }
+
+    /**
+     * Pure predicate deciding whether a queued mouse event is an in-world button press that must
+     * wait for client/server load and teleport confirmation so the server does not silently drop it.
+     * Interactive screens (including {@code DeathScreen}, {@code PauseScreen}, and Marrow screens)
+     * and button releases are never deferred.
+     */
+    static boolean shouldDeferWorldMousePress(
+        int action,
+        boolean inWorld,
+        boolean hasOverlay,
+        boolean marrowScreenOpen,
+        boolean hasInteractiveScreen,
+        boolean loadingScreen,
+        boolean clientLoaded,
+        boolean hasSingleplayerServer,
+        boolean serverPlayerReady
+    ) {
+        if (action != HostAbi.SYNTH_MOUSE_ACTION_DOWN
+            || !inWorld
+            || hasOverlay
+            || marrowScreenOpen
+            || hasInteractiveScreen) {
+            return false;
+        }
+        return loadingScreen || !clientLoaded || (hasSingleplayerServer && !serverPlayerReady);
+    }
+
+    /** Pure predicate computing {@code client.ready} in {@code agent.client_state_json}. */
+    static boolean isClientWorldReady(
+        boolean hasLevel,
+        boolean hasPlayer,
+        boolean hasGui,
+        boolean hasOverlay,
+        boolean gameLoadFinished,
+        boolean clientLoaded,
+        boolean hasSingleplayerServer,
+        boolean serverPlayerReady
+    ) {
+        return hasLevel
+            && hasPlayer
+            && hasGui
+            && !hasOverlay
+            && gameLoadFinished
+            && clientLoaded
+            && (!hasSingleplayerServer || serverPlayerReady);
+    }
+
+    /** Pure check for whether a deferred world mouse press exceeded {@code timeoutNs}. */
+    static boolean isWorldClickWaitExpired(long blockedSinceNs, long nowNs, long timeoutNs) {
+        return blockedSinceNs != 0L && (nowNs - blockedSinceNs) >= timeoutNs;
+    }
+
+    private static void dropTrailingTapRelease(int button) {
+        SynthEvent next = QUEUE.peekFirst();
+        if (next instanceof MouseEv up
+            && up.action() == HostAbi.SYNTH_MOUSE_ACTION_UP
+            && up.button() == button) {
+            QUEUE.pollFirst();
+            return;
+        }
+        if (next instanceof WaitEv) {
+            SynthEvent wait = QUEUE.pollFirst();
+            SynthEvent after = QUEUE.peekFirst();
+            if (after instanceof MouseEv up
+                && up.action() == HostAbi.SYNTH_MOUSE_ACTION_UP
+                && up.button() == button) {
+                QUEUE.pollFirst();
+            } else {
+                QUEUE.addFirst(wait);
+            }
         }
     }
 
     /**
      * Drains queued synthetic events for one client tick, pausing when a {@code hold_ticks} or
-     * {@code WAIT_TICKS} barrier is encountered so presses span real ticks and rendered frames.
+     * {@code WAIT_TICKS} barrier is encountered so presses span real ticks and rendered frames,
+     * and deferring in-world mouse presses while join load or teleport confirmation is pending.
      */
-    static void flush(Minecraft mc, HostCoreRuntime runtime) {
+    static void flush(Minecraft mc, HostCoreRuntime runtime, boolean marrowScreenOpen) {
         if (flushing || mc == null || runtime == null) {
             return;
         }
@@ -245,6 +327,7 @@ final class Mc264AgentDriver {
             }
         }
         if (QUEUE.isEmpty()) {
+            worldClickBlockedSinceNs = 0L;
             return;
         }
         Window win = mc.getWindow();
@@ -257,6 +340,51 @@ final class Mc264AgentDriver {
         try {
             int budget = MAX_QUEUE_LEN;
             while (resetGen == gen && !QUEUE.isEmpty() && budget-- > 0) {
+                SynthEvent head = QUEUE.peekFirst();
+                if (head instanceof MouseEv m && m.action() == HostAbi.SYNTH_MOUSE_ACTION_DOWN) {
+                    Screen screen = mc.gui != null ? mc.gui.screen() : null;
+                    Overlay overlay = mc.gui != null ? mc.gui.overlay() : null;
+                    boolean loadingScreen = screen instanceof LevelLoadingScreen;
+                    boolean hasInteractiveScreen = screen != null && !loadingScreen;
+                    ClientPacketListener conn = mc.getConnection();
+                    boolean clientLoaded = conn != null && conn.hasClientLoaded();
+                    boolean hasSp = mc.hasSingleplayerServer();
+                    boolean serverReady = !hasSp || Mc264ServerState.isPrimaryPlayerReadyForInput();
+                    if (shouldDeferWorldMousePress(
+                        m.action(),
+                        mc.level != null && mc.player != null && mc.gui != null,
+                        overlay != null,
+                        marrowScreenOpen,
+                        hasInteractiveScreen,
+                        loadingScreen,
+                        clientLoaded,
+                        hasSp,
+                        serverReady
+                    )) {
+                        long nowNs = System.nanoTime();
+                        if (worldClickBlockedSinceNs == 0L) {
+                            worldClickBlockedSinceNs = nowNs == 0L ? 1L : nowNs;
+                            return;
+                        }
+                        if (!isWorldClickWaitExpired(worldClickBlockedSinceNs, nowNs, WORLD_CLICK_WAIT_TIMEOUT_NS)) {
+                            return;
+                        }
+                        QUEUE.pollFirst();
+                        dropTrailingTapRelease(m.button());
+                        worldClickBlockedSinceNs = 0L;
+                        droppedWorldClicks++;
+                        runtime.diagnostics().warn(
+                            "SYNTH_CLICK_DROPPED",
+                            "Dropped synthetic world mouse press (button=" + m.button()
+                                + ") after waiting " + (WORLD_CLICK_WAIT_TIMEOUT_NS / 1_000_000L)
+                                + " ms for player readiness (client_loaded=" + clientLoaded
+                                + ", loading_screen=" + loadingScreen
+                                + ", server_readiness=" + Mc264ServerState.primaryReadinessBits() + ")"
+                        );
+                        continue;
+                    }
+                }
+                worldClickBlockedSinceNs = 0L;
                 SynthEvent ev = QUEUE.pollFirst();
                 switch (ev) {
                     case WaitEv(int ticks) -> {
@@ -614,11 +742,20 @@ final class Mc264AgentDriver {
         MouseHandler mh = mc.mouseHandler;
         Screen screen = mc.gui != null ? mc.gui.screen() : null;
         Overlay overlay = mc.gui != null ? mc.gui.overlay() : null;
-        boolean ready = mc.level != null
-            && mc.player != null
-            && mc.gui != null
-            && overlay == null
-            && mc.isGameLoadFinished();
+        ClientPacketListener conn = mc.getConnection();
+        boolean clientLoaded = conn != null && conn.hasClientLoaded();
+        boolean hasSp = mc.hasSingleplayerServer();
+        boolean serverReady = !hasSp || Mc264ServerState.isPrimaryPlayerReadyForInput();
+        boolean ready = isClientWorldReady(
+            mc.level != null,
+            mc.player != null,
+            mc.gui != null,
+            overlay != null,
+            mc.isGameLoadFinished(),
+            clientLoaded,
+            hasSp,
+            serverReady
+        );
         boolean sdlTextActive = wh != 0L && SDLKeyboard.SDL_TextInputActive(wh);
         boolean keyAttack = mc.options != null && mc.options.keyAttack != null && mc.options.keyAttack.isDown();
         boolean keyUse = mc.options != null && mc.options.keyUse != null && mc.options.keyUse.isDown();
@@ -636,6 +773,7 @@ final class Mc264AgentDriver {
 
         StringBuilder sb = new StringBuilder(512);
         sb.append("{\"ready\":").append(ready);
+        sb.append(",\"client_loaded\":").append(clientLoaded);
         sb.append(",\"screen_class\":");
         if (screen != null) {
             HostCoreRuntime.appendJsonString(sb, screen.getClass().getName());
@@ -665,6 +803,7 @@ final class Mc264AgentDriver {
         sb.append("],\"gui_size\":[").append(guiW).append(',').append(guiH);
         sb.append("],\"gui_scale\":").append(guiScale);
         sb.append(",\"dropped_text_input_chars\":").append(droppedTextInputChars);
+        sb.append(",\"dropped_world_clicks\":").append(droppedWorldClicks);
         sb.append(",\"synth_queue_len\":").append(queueLen);
         net.minecraft.client.Camera mainCam = mc.gameRenderer != null ? mc.gameRenderer.mainCamera() : null;
         sb.append(",\"smooth_camera\":").append(mc.options != null && mc.options.smoothCamera);

@@ -18,6 +18,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
@@ -54,7 +55,160 @@ final class Mc264ServerState {
     private static final int OPEN_MENU_TOTAL_BUDGET = 48_000;
     private static final int OPEN_MENU_MAX_SLOTS = 512;
 
+    static final int READY_HAS_PLAYER = 1;
+    static final int READY_CLIENT_LOADED = 1 << 1;
+    static final int READY_TELEPORT_PENDING = 1 << 2;
+    static final int MAX_FAILED_TELEPORT_TAGS = 8;
+
+    private static final Object TELEPORT_LOCK = new Object();
+    private static final int[] FAILED_TELEPORT_TAGS = new int[MAX_FAILED_TELEPORT_TAGS];
+    private static int failedTeleportCount;
+    private static int lastAgentTeleportTag;
+
+    /**
+     * Packed server-thread snapshot of the primary player's input readiness
+     * ({@link #READY_HAS_PLAYER}, {@link #READY_CLIENT_LOADED}, {@link #READY_TELEPORT_PENDING}).
+     * Read atomically by the client thread in singleplayer without touching non-volatile
+     * {@link ServerGamePacketListenerImpl} fields across threads.
+     */
+    private static volatile int primaryReadiness;
+
     private Mc264ServerState() {}
+
+    /** Resets cached primary-player readiness and agent teleport ack state on world load/stop. */
+    static void reset() {
+        primaryReadiness = 0;
+        synchronized (TELEPORT_LOCK) {
+            lastAgentTeleportTag = 0;
+            failedTeleportCount = 0;
+            for (int i = 0; i < MAX_FAILED_TELEPORT_TAGS; i++) {
+                FAILED_TELEPORT_TAGS[i] = 0;
+            }
+        }
+    }
+
+    /** Packs primary-player readiness bits for atomic publication. */
+    static int packReadiness(boolean hasPlayer, boolean clientLoaded, boolean teleportPending) {
+        if (!hasPlayer) {
+            return 0;
+        }
+        int bits = READY_HAS_PLAYER;
+        if (clientLoaded) {
+            bits |= READY_CLIENT_LOADED;
+        }
+        if (teleportPending) {
+            bits |= READY_TELEPORT_PENDING;
+        }
+        return bits;
+    }
+
+    /** Returns {@code true} when the primary server player is present, loaded, and has no unconfirmed teleport. */
+    static boolean isPrimaryPlayerReadyForInput() {
+        return primaryReadiness == (READY_HAS_PLAYER | READY_CLIENT_LOADED);
+    }
+
+    /** Returns the latest packed primary-player readiness bits. */
+    static int primaryReadinessBits() {
+        return primaryReadiness;
+    }
+
+    /** Package-private hook for pure unit tests to set packed readiness without a live server. */
+    static void setPrimaryReadinessForTest(boolean hasPlayer, boolean clientLoaded, boolean teleportPending) {
+        primaryReadiness = packReadiness(hasPlayer, clientLoaded, teleportPending);
+    }
+
+    /** Returns {@code true} when {@code conn} is awaiting a client teleport confirmation packet. */
+    static boolean isTeleportPending(Object conn) {
+        return conn instanceof ServerGameNetAccess acc && acc.marrow$getAwaitingPositionFromClient() != null;
+    }
+
+    /** Refreshes the atomic primary-player readiness snapshot from the server thread. */
+    static void refreshPrimaryReadiness(MinecraftServer srv) {
+        if (srv == null || srv.getPlayerList() == null) {
+            primaryReadiness = 0;
+            return;
+        }
+        List<ServerPlayer> players = srv.getPlayerList().getPlayers();
+        updatePrimaryReadiness(players.isEmpty() ? null : players.get(0));
+    }
+
+    /** Updates the atomic primary-player readiness snapshot right before {@code leaving} is removed. */
+    static void onPlayerLeaving(MinecraftServer srv, ServerPlayer leaving) {
+        if (srv == null || srv.getPlayerList() == null) {
+            primaryReadiness = 0;
+            return;
+        }
+        List<ServerPlayer> players = srv.getPlayerList().getPlayers();
+        if (players.isEmpty() || players.get(0) != leaving) {
+            return;
+        }
+        updatePrimaryReadiness(players.size() > 1 ? players.get(1) : null);
+    }
+
+    private static void updatePrimaryReadiness(ServerPlayer player) {
+        if (player == null) {
+            primaryReadiness = 0;
+            return;
+        }
+        ServerGamePacketListenerImpl conn = player.connection;
+        boolean loaded = conn != null && conn.hasClientLoaded();
+        boolean tpPending = isTeleportPending(conn);
+        primaryReadiness = packReadiness(true, loaded, tpPending);
+    }
+
+    /**
+     * Records the server-thread outcome of an agent-tagged {@code CMD_TELEPORT} ({@code tag} in {@code 1..65535}).
+     * Tags of {@code 0} (mod-originated teleports) are ignored.
+     */
+    static void recordAgentTeleport(int rawTag, boolean ok) {
+        int tag = rawTag & 0xFFFF;
+        if (tag == 0) {
+            return;
+        }
+        synchronized (TELEPORT_LOCK) {
+            lastAgentTeleportTag = tag;
+            // Remove any prior failure entry for this tag so a wrapped, succeeding tag never looks failed.
+            for (int i = 0; i < failedTeleportCount; i++) {
+                if (FAILED_TELEPORT_TAGS[i] == tag) {
+                    int rem = failedTeleportCount - i - 1;
+                    if (rem > 0) {
+                        System.arraycopy(FAILED_TELEPORT_TAGS, i + 1, FAILED_TELEPORT_TAGS, i, rem);
+                    }
+                    failedTeleportCount--;
+                    FAILED_TELEPORT_TAGS[failedTeleportCount] = 0;
+                    break;
+                }
+            }
+            if (!ok) {
+                if (failedTeleportCount == MAX_FAILED_TELEPORT_TAGS) {
+                    System.arraycopy(FAILED_TELEPORT_TAGS, 1, FAILED_TELEPORT_TAGS, 0, MAX_FAILED_TELEPORT_TAGS - 1);
+                    failedTeleportCount--;
+                }
+                FAILED_TELEPORT_TAGS[failedTeleportCount++] = tag;
+            }
+        }
+    }
+
+    static void appendTeleportAckFields(StringBuilder sb) {
+        synchronized (TELEPORT_LOCK) {
+            sb.append(",\"teleport_ack\":").append(lastAgentTeleportTag);
+            if (failedTeleportCount > 0) {
+                sb.append(",\"teleport_failed\":[");
+                for (int i = 0; i < failedTeleportCount; i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(FAILED_TELEPORT_TAGS[i]);
+                }
+                sb.append(']');
+            }
+        }
+    }
+
+    static void appendPlayerReadinessFields(StringBuilder sb, boolean clientLoaded, boolean teleportPending) {
+        sb.append(",\"client_loaded\":").append(clientLoaded);
+        sb.append(",\"teleport_pending\":").append(teleportPending);
+    }
 
     static void publish(MinecraftServer srv, HostCoreRuntime runtime, ToLongFunction<ItemStack> metaLookup) {
         if (srv == null || runtime == null || !runtime.isAgentEnabled() || !runtime.isInitialized()) {
@@ -68,17 +222,26 @@ final class Mc264ServerState {
         List<ServerPlayer> players = srv.getPlayerList() != null ? srv.getPlayerList().getPlayers() : List.of();
         int playerCount = players.size();
         ServerPlayer player = playerCount > 0 ? players.get(0) : null;
+        boolean clientLoaded = false;
+        boolean teleportPending = false;
+        if (player != null) {
+            ServerGamePacketListenerImpl conn = player.connection;
+            clientLoaded = conn != null && conn.hasClientLoaded();
+            teleportPending = isTeleportPending(conn);
+        }
+        primaryReadiness = packReadiness(player != null, clientLoaded, teleportPending);
 
         StringBuilder sb = new StringBuilder(512);
         sb.append("{\"level_id\":");
         HostCoreRuntime.appendJsonString(sb, levelId);
         sb.append(",\"tick\":").append(srv.getTickCount());
         sb.append(",\"player_count\":").append(playerCount);
+        appendTeleportAckFields(sb);
         sb.append(",\"player\":");
         if (player == null) {
             sb.append("null");
         } else {
-            appendPlayer(sb, player, metaLookup);
+            appendPlayer(sb, player, clientLoaded, teleportPending, metaLookup);
         }
         sb.append(",\"dropped_items\":[");
         if (player != null) {
@@ -116,7 +279,13 @@ final class Mc264ServerState {
         return raw.substring(0, end);
     }
 
-    private static void appendPlayer(StringBuilder sb, ServerPlayer p, ToLongFunction<ItemStack> metaLookup) {
+    private static void appendPlayer(
+        StringBuilder sb,
+        ServerPlayer p,
+        boolean clientLoaded,
+        boolean teleportPending,
+        ToLongFunction<ItemStack> metaLookup
+    ) {
         Inventory inv = p.getInventory();
         GameType mode = p.gameMode();
         String modeName = mode != null ? mode.getName().toLowerCase(Locale.ROOT) : "survival";
@@ -138,6 +307,7 @@ final class Mc264ServerState {
         appendFinite(sb, p.getHealth());
         sb.append(",\"food\":").append(p.getFoodData() != null ? p.getFoodData().getFoodLevel() : 0);
         sb.append(",\"flying\":").append(p.getAbilities() != null && p.getAbilities().flying);
+        appendPlayerReadinessFields(sb, clientLoaded, teleportPending);
         sb.append(",\"selected_slot\":").append(inv != null ? inv.getSelectedSlot() : 0);
         sb.append(",\"carried\":");
         appendStack(sb, carried, metaLookup);

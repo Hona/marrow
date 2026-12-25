@@ -715,19 +715,27 @@ priv fn dispatch_fill_blocks_act(mut srv: AgentServer, c: std.json.Cursor) -> st
     })
 }
 
+priv fn dispatch_teleport_act(
+    mut srv: AgentServer,
+    c: std.json.Cursor,
+    client_id: i32,
+    now_ns: u64,
+) -> Option<std.bytes.Bytes> fails { std.json.Bad } {
+    let (x, y, z) = parse_pos_f64(c)?
+    let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
+    let yaw: f32 = finite_f32_or(c, "yaw", 0.0f64)?
+    let pitch: f32 = finite_f32_or(c, "pitch", 0.0f64)?
+    let wait: bool = c.bool_or("wait", true)?
+    let timeout_ms: u64 = c.u64_or("timeout_ms", DEFAULT_WAIT_TIMEOUT_MS)?
+    enqueue_or_park_teleport(mut srv, x, y, z, yaw, pitch, dim, wait, timeout_ms, client_id, now_ns)
+}
+
 priv fn dispatch_world_act(
     mut srv: AgentServer,
     mut ui_ctx: ui.UiContext,
     c: std.json.Cursor,
     kind: str,
 ) -> std.bytes.Bytes fails { std.json.Bad } {
-    if kind == "teleport" {
-        let (x, y, z) = parse_pos_f64(c)?
-        let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
-        let yaw: f32 = finite_f32_or(c, "yaw", 0.0f64)?
-        let pitch: f32 = finite_f32_or(c, "pitch", 0.0f64)?
-        return push_world_action(mut srv, .Teleport { x: x, y: y, z: z, yaw: yaw, pitch: pitch, dim: dim })
-    }
     if kind == "give" {
         let item_id: str = parse_nonempty_str_pair(c, "id", "item")?
         if item_id.len() > MAX_ACT_ID_BYTES || has_ctrl_or_space(item_id) { fail bad_json(c.offset()) }
@@ -914,30 +922,33 @@ priv fn handle_bot_media_action(
     mut srv: AgentServer,
     frame: wire.HostFrame,
     mut ui_ctx: ui.UiContext,
+    client_id: i32,
+    now_ns: u64,
     body: [u8],
-) -> std.bytes.Bytes {
+) -> Option<std.bytes.Bytes> {
     if !json_object_is_complete(body) {
-        return bad_action_resp()
+        return .Some(bad_action_resp())
     }
     let c: std.json.Cursor = std.json.Cursor.new(body)
     try {
         let kind: str = c.field("type")?.as_str()?
-        if kind == "move" { return dispatch_move_act(mut srv, c)? }
-        if kind == "look" { return dispatch_look_act(mut srv, frame, c)? }
-        if kind == "goto" { return dispatch_goto_act(mut srv, c)? }
-        if kind == "stop" { return dispatch_stop_act(mut srv, c)? }
-        if kind == "dig" { return dispatch_dig_act(mut srv, c)? }
-        if kind == "place" { return dispatch_place_act(mut srv, c)? }
-        if kind == "interact" { return dispatch_interact_act(mut srv, c)? }
+        if kind == "teleport" { return dispatch_teleport_act(mut srv, c, client_id, now_ns)? }
+        if kind == "move" { return .Some(dispatch_move_act(mut srv, c)?) }
+        if kind == "look" { return .Some(dispatch_look_act(mut srv, frame, c)?) }
+        if kind == "goto" { return .Some(dispatch_goto_act(mut srv, c)?) }
+        if kind == "stop" { return .Some(dispatch_stop_act(mut srv, c)?) }
+        if kind == "dig" { return .Some(dispatch_dig_act(mut srv, c)?) }
+        if kind == "place" { return .Some(dispatch_place_act(mut srv, c)?) }
+        if kind == "interact" { return .Some(dispatch_interact_act(mut srv, c)?) }
         if kind == "use_item" {
             let hold: u32 = parse_hold_ticks(c, 1u32)?
             let timeout: u32 = parse_timeout_ticks(c, DEFAULT_USE_TIMEOUT_TICKS)?
-            return job_enqueued_resp(bot.enqueue_use_with_timeout(mut srv.bot_ctrl, hold, timeout))
+            return .Some(job_enqueued_resp(bot.enqueue_use_with_timeout(mut srv.bot_ctrl, hold, timeout)))
         }
-        if kind == "attack" { return dispatch_attack_act(mut srv, c)? }
-        dispatch_world_act(mut srv, mut ui_ctx, c, kind)?
+        if kind == "attack" { return .Some(dispatch_attack_act(mut srv, c)?) }
+        .Some(dispatch_world_act(mut srv, mut ui_ctx, c, kind)?)
     } catch {
-        std.json.Bad { .. } => bad_action_resp(),
+        std.json.Bad { .. } => .Some(bad_action_resp()),
     }
 }
 

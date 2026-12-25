@@ -1173,9 +1173,35 @@ public final class InputDpiSyncTest {
             "com/marrow/mc264/CreativeTabPages.currentPage",
             "com/marrow/mc264/CreativeTabPages.pageCount",
             "com/marrow/mc264/CreativeTabPages.prevButtonBounds",
-            "com/marrow/mc264/CreativeTabPages.nextButtonBounds"
+            "com/marrow/mc264/CreativeTabPages.nextButtonBounds",
+            "net/minecraft/client/multiplayer/ClientPacketListener.hasClientLoaded",
+            "com/marrow/mc264/Mc264ServerState.isPrimaryPlayerReadyForInput"
         )) {
             eq(driverCalls.contains(needed) ? 1 : 0, 1, "Mc264AgentDriver calls " + needed);
+        }
+        Path srvStateClass = mc264Dir.resolve("Mc264ServerState.class");
+        if (Files.isRegularFile(srvStateClass)) {
+            Set<String> srvCalls = new HashSet<>();
+            boolean srvUsesReflect = false;
+            ClassModel srvModel = ClassFile.of().parse(Files.readAllBytes(srvStateClass));
+            for (MethodModel method : srvModel.methods()) {
+                if (method.code().isPresent()) {
+                    for (CodeElement el : method.code().get()) {
+                        if (el instanceof InvokeInstruction call) {
+                            String owner = call.owner().asInternalName();
+                            if (owner.startsWith("java/lang/reflect/")) {
+                                srvUsesReflect = true;
+                            }
+                            srvCalls.add(owner + "." + call.name().stringValue());
+                        }
+                    }
+                }
+            }
+            eq(srvUsesReflect ? 1 : 0, 0, "Mc264ServerState uses zero reflection");
+            eq(srvCalls.contains("net/minecraft/server/network/ServerGamePacketListenerImpl.hasClientLoaded") ? 1 : 0, 1,
+                "Mc264ServerState calls ServerGamePacketListenerImpl.hasClientLoaded");
+            eq(srvCalls.contains("com/marrow/mc264/ServerGameNetAccess.marrow$getAwaitingPositionFromClient") ? 1 : 0, 1,
+                "Mc264ServerState calls ServerGameNetAccess.marrow$getAwaitingPositionFromClient");
         }
 
         Set<String> volatileFields = new HashSet<>();

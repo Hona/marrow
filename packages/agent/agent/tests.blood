@@ -3903,3 +3903,310 @@ test "POST /record/start fails closed on unsupported codecs, missing 26.4.1 read
     assert ds3 == 409u16 && dsb3.contains("\"dedicated_server\"")
     assert srv.rec.state == video.RecordState.Idle
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_tp_tag_and_resolve(handled: u64, last_pushed: u64, seq: u64) -> (u16, u64) {
+    let tag: u16 = teleport_tag_for_seq(seq)
+    (tag, resolve_teleport_ack_seq(handled, last_pushed, tag))
+}
+
+test "issue_843_teleport_ack_idle_and_state_fields" {
+    let port: u32 = 41843u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // 1. Tag mapping and O(1) wrap-around resolution (zero-alloc).
+    assert teleport_tag_for_seq(0u64) == 0u16
+    assert teleport_tag_for_seq(1u64) == 1u16
+    assert teleport_tag_for_seq(65535u64) == 65535u16
+    assert teleport_tag_for_seq(65536u64) == 1u16
+    assert hot_tp_tag_and_resolve(65534u64, 65536u64, 65535u64) == (65535u16, 65535u64)
+    assert hot_tp_tag_and_resolve(65534u64, 65536u64, 65536u64) == (1u16, 65536u64)
+    assert hot_tp_tag_and_resolve(65534u64, 65536u64, 65534u64) == (65534u16, 65534u64)
+    assert resolve_teleport_ack_seq(0u64, 1u64, 0u16) == 0u64
+    assert resolve_teleport_ack_seq(0u64, 1u64, 99u16) == 0u64
+
+    // 2. Reserved keys and initial GET /state fields.
+    assert !set_extra_state_json(mut srv, "{\"teleport_pending\":false}")
+    assert !set_extra_state_json(mut srv, "{\"client_loaded\":true}")
+    let (s0_code, s0_body) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 0u64, "")
+    assert s0_code == 200u16
+    assert s0_body.contains("\"teleport_pending\":false")
+    assert s0_body.contains("\"client_loaded\":false")
+    assert is_server_idle(srv, ui_ctx)
+
+    // 3. Attach live-style client and server telemetry (loaded, no pending teleport).
+    let cli_ready: str = "{\"ready\":true,\"client_loaded\":true,\"screen_class\":null,\"overlay_class\":null,\"marrow_screen_open\":false,\"synth_queue_len\":0,\"player\":{\"pos\":[0.5,-60.0,1.5],\"eye_height\":1.62,\"yaw\":0.0,\"pitch\":20.0}}"
+    let srv_ready_0: str = "{\"level_id\":\"flat\",\"tick\":10,\"player_count\":1,\"teleport_ack\":0,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":false},\"dropped_items\":[]}"
+    assert set_client_state_json(mut srv, cli_ready)
+    assert set_server_state_json(mut srv, srv_ready_0)
+    assert is_client_loaded(srv)
+    assert !is_teleport_pending(srv)
+    assert is_server_idle(srv, ui_ctx)
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 10u64, "{\"state_eq\":{\"client_loaded\":true},\"timeout_ms\":0}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 10u64, "{\"state_eq\":{\"teleport_pending\":false},\"timeout_ms\":0}").0 == 200u16
+
+    // 4. Same-spot teleport parks and stays pending across the entire CmdRing + server-ack window.
+    let tp_body: str = "{\"type\":\"teleport\",\"pos\":[0.5,-60.0,1.5],\"yaw\":0,\"pitch\":20}"
+    let req1: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", tp_body)
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 101i32, 1_000u64, req1.view_of()) is .None
+    assert has_pending_ready_acts(srv)
+    assert is_teleport_pending(srv)
+    assert !is_server_idle(srv, ui_ctx)
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1_000u64, "{\"state_eq\":{\"teleport_pending\":true},\"timeout_ms\":0}").0 == 200u16
+
+    // Drain into CmdRing (pending_world_actions is now empty, server has NOT executed it yet).
+    assert take_pending_world_actions(mut srv).len() == 1u64
+    let seq1: u64 = take_next_teleport_dispatch_seq(mut srv)
+    assert seq1 == 1u64
+    mark_teleport_dispatched(mut srv, seq1)
+    assert is_teleport_pending(srv)
+    assert !is_server_idle(srv, ui_ctx)
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 2_000u64, "{\"idle\":true,\"timeout_ms\":0}").0 == 408u16
+    assert drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 2_000u64) is .None
+
+    // Stale server tick before CMD_TELEPORT runs (still teleport_ack: 0, teleport_pending: false).
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":11,\"player_count\":1,\"teleport_ack\":0,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":false}}")
+    assert is_teleport_pending(srv)
+    assert drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 3_000u64) is .None
+
+    // Server executes CMD_TELEPORT (teleport_ack: 1), awaitingPositionFromClient is now non-null.
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":12,\"player_count\":1,\"teleport_ack\":1,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":true}}")
+    assert is_teleport_pending(srv)
+    assert !is_server_idle(srv, ui_ctx)
+    assert drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 4_000u64) is .None
+
+    // Server processes ServerboundAcceptTeleportationPacket (teleport_pending: false).
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":13,\"player_count\":1,\"teleport_ack\":1,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":false}}")
+    assert !is_teleport_pending(srv)
+    let .Some((cid1, resp1)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 5_000u64) else { assert false; return }
+    assert cid1 == 101i32
+    let (st1, _h1, b1) = split_resp(resp1.view_of())
+    assert st1 == 200u16 && b1 == "{\"ok\":true}"
+    assert !has_pending_ready_acts(srv)
+    assert is_server_idle(srv, ui_ctx)
+
+    // 5. wait: false replies 200 immediately while still holding teleport_pending and idle until confirmed.
+    let (st_nw, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 10_000u64, "{\"type\":\"teleport\",\"pos\":[0.5,-60.0,1.5],\"wait\":false}")
+    assert st_nw == 200u16
+    assert !has_pending_ready_acts(srv)
+    assert is_teleport_pending(srv)
+    assert !is_server_idle(srv, ui_ctx)
+    assert take_pending_world_actions(mut srv).len() == 1u64
+    let seq2: u64 = take_next_teleport_dispatch_seq(mut srv)
+    assert seq2 == 2u64
+    mark_teleport_dispatched(mut srv, seq2)
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":14,\"player_count\":1,\"teleport_ack\":2,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":false}}")
+    assert !is_teleport_pending(srv)
+    assert is_server_idle(srv, ui_ctx)
+
+    // 6. timeout_ms: 0 fails immediately with 408 without queueing a teleport.
+    let (st_t0, b_t0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 20_000u64, "{\"type\":\"teleport\",\"pos\":[0,0,0],\"timeout_ms\":0}")
+    assert st_t0 == 408u16 && b_t0.contains("\"teleport_timeout\"") && b_t0.contains("\"ok\":false")
+    assert srv.pending_world_actions.is_empty()
+
+    // 7. Same-tick fail (seq 3) then succeed (seq 4).
+    let req3: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", "{\"type\":\"teleport\",\"pos\":[0,64,0],\"dim\":99}")
+    let req4: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", tp_body)
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 103i32, 30_000u64, req3.view_of()) is .None
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 104i32, 30_000u64, req4.view_of()) is .None
+    assert take_pending_world_actions(mut srv).len() == 2u64
+    assert take_next_teleport_dispatch_seq(mut srv) == 3u64
+    mark_teleport_dispatched(mut srv, 3u64)
+    assert take_next_teleport_dispatch_seq(mut srv) == 4u64
+    mark_teleport_dispatched(mut srv, 4u64)
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":15,\"player_count\":1,\"teleport_ack\":4,\"teleport_failed\":[3],\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":true}}")
+    let .Some((cid3, resp3)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 31_000u64) else { assert false; return }
+    assert cid3 == 103i32
+    let (st3, _h3, b3) = split_resp(resp3.view_of())
+    assert st3 == 409u16 && b3.contains("\"teleport_failed\"")
+    assert drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 31_000u64) is .None
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":16,\"player_count\":1,\"teleport_ack\":4,\"teleport_failed\":[3],\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":false}}")
+    let .Some((cid4, resp4)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 32_000u64) else { assert false; return }
+    assert cid4 == 104i32 && split_resp(resp4.view_of()).0 == 200u16
+
+    // 8. Ring-full drop on seq 6 while seq 5 is in flight does not wedge teleport_pending.
+    let req5: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", tp_body)
+    let req6: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", tp_body)
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 105i32, 40_000u64, req5.view_of()) is .None
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 106i32, 40_000u64, req6.view_of()) is .None
+    assert take_pending_world_actions(mut srv).len() == 2u64
+    assert take_next_teleport_dispatch_seq(mut srv) == 5u64
+    mark_teleport_dispatched(mut srv, 5u64)
+    assert take_next_teleport_dispatch_seq(mut srv) == 6u64
+    mark_teleport_dispatch_failed(mut srv, 6u64, TELEPORT_FAIL_RING_FULL)
+    let .Some((cid6, resp6)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 41_000u64) else { assert false; return }
+    assert cid6 == 106i32 && split_resp(resp6.view_of()).0 == 503u16
+    assert split_resp(resp6.view_of()).2.contains("\"cmd_ring_full\"")
+    assert is_teleport_pending(srv)
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":17,\"player_count\":1,\"teleport_ack\":5,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":false}}")
+    let .Some((cid5, resp5)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 42_000u64) else { assert false; return }
+    assert cid5 == 105i32 && split_resp(resp5.view_of()).0 == 200u16
+    assert !is_teleport_pending(srv)
+    assert is_server_idle(srv, ui_ctx)
+
+    // 9. Bounded timeout on parked teleport returns 408 teleport_timeout.
+    let req7: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", "{\"type\":\"teleport\",\"pos\":[0,64,0],\"timeout_ms\":50}")
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 107i32, 100_000u64, req7.view_of()) is .None
+    assert drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 100_000u64 + 49_999_999u64) is .None
+    let .Some((cid7, resp7)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 100_000u64 + 50_000_000u64) else { assert false; return }
+    assert cid7 == 107i32
+    let (st7, _h7, b7) = split_resp(resp7.view_of())
+    assert st7 == 408u16 && b7.contains("\"teleport_timeout\"") && b7.contains("\"teleport_pending\":true")
+
+    // 10. Server stop fails parked teleport (503 server_stopped) and skips stale queued .Teleport entries.
+    let req8: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", tp_body)
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 108i32, 200_000u64, req8.view_of()) is .None
+    assert set_server_state_json(mut srv, "")
+    assert !is_teleport_pending(srv)
+    let .Some((cid8, resp8)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 201_000u64) else { assert false; return }
+    assert cid8 == 108i32 && split_resp(resp8.view_of()).0 == 503u16
+    assert split_resp(resp8.view_of()).2.contains("\"server_stopped\"")
+    // New world attaches while the 2 stale teleports (7 and 8) are still in pending_world_actions.
+    assert set_server_state_json(mut srv, srv_ready_0)
+    let req9: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", tp_body)
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 109i32, 300_000u64, req9.view_of()) is .None
+    assert take_pending_world_actions(mut srv).len() == 3u64
+    assert take_next_teleport_dispatch_seq(mut srv) == 0u64
+    assert take_next_teleport_dispatch_seq(mut srv) == 0u64
+    assert take_next_teleport_dispatch_seq(mut srv) == 9u64
+    mark_teleport_dispatched(mut srv, 9u64)
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":1,\"player_count\":1,\"teleport_ack\":9,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":false}}")
+    let .Some((cid9, resp9)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 301_000u64) else { assert false; return }
+    assert cid9 == 109i32 && split_resp(resp9.view_of()).0 == 200u16
+
+    // 11. MAX_WAITS cap returns 503 wait_queue_full without pushing to pending_world_actions.
+    let wi: u64 = 0u64
+    while wi < MAX_WAITS {
+        let rw: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", tp_body)
+        assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, (200u64 + wi).to_i32(), 400_000u64, rw.view_of()) is .None
+        wi += 1u64
+    }
+    let (st_full, b_full) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 400_000u64, tp_body)
+    assert st_full == 503u16 && b_full == "{\"error\":\"wait_queue_full\"}"
+    assert srv.pending_world_actions.len() == MAX_WAITS
+}
+
+test "issue_843_world_click_gating_and_join_readiness" {
+    let port: u32 = 41844u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    srv.host_synth_input = true
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    let rclick: str = "{\"type\":\"click\",\"x\":320,\"y\":180,\"button\":1}"
+
+    // 1. Title screen (no player): idle is true and clicks dispatch immediately.
+    assert set_client_state_json(mut srv, "{\"ready\":false,\"client_loaded\":false,\"screen_class\":\"net.minecraft.client.gui.screens.TitleScreen\",\"player\":null}")
+    assert is_server_idle(srv, ui_ctx)
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 1_000u64, rclick).0 == 200u16
+    assert take_pending_input(mut srv).len() == 3u64
+
+    // 2. Joining world (LevelLoadingScreen, client_loaded=false, server client_loaded=false):
+    //    world clicks park in FIFO order instead of being silently dropped.
+    assert set_client_state_json(mut srv, "{\"ready\":false,\"client_loaded\":false,\"screen_class\":\"net.minecraft.client.gui.screens.LevelLoadingScreen\",\"marrow_screen_open\":false,\"synth_queue_len\":0,\"player\":{\"pos\":[0.5,-60.0,1.5]}}")
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":1,\"player_count\":1,\"teleport_ack\":0,\"player\":{\"health\":20.0,\"client_loaded\":false,\"teleport_pending\":true}}")
+    assert !is_client_loaded(srv)
+    assert is_teleport_pending(srv)
+    assert !is_server_idle(srv, ui_ctx)
+
+    // Invalid timeout_ms -> 400; timeout_ms: 0 -> 408 without enqueueing.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 2_000u64, "{\"type\":\"click\",\"x\":10,\"y\":10,\"button\":1,\"timeout_ms\":\"bad\"}").0 == 400u16
+    let (st0, b0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 2_000u64, "{\"type\":\"click\",\"x\":10,\"y\":10,\"button\":1,\"timeout_ms\":0}")
+    assert st0 == 408u16 && b0.contains("\"world_input_not_ready\"") && b0.contains("\"client_loaded\":false")
+    assert srv.pending_input.is_empty()
+
+    // Button release (up) is never gated.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 2_000u64, "{\"type\":\"click\",\"x\":10,\"y\":10,\"button\":1,\"action\":\"up\"}").0 == 200u16
+    assert take_pending_input(mut srv).len() == 1u64
+
+    // Park two world clicks in FIFO order.
+    let c1: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", "{\"type\":\"click\",\"x\":100,\"y\":100,\"button\":1}")
+    let c2: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", "{\"type\":\"click\",\"x\":200,\"y\":200,\"button\":0}")
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 11i32, 3_000u64, c1.view_of()) is .None
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 12i32, 3_000u64, c2.view_of()) is .None
+    assert srv.pending_input.is_empty()
+
+    // Client finishes loading, server still has client_loaded=false -> still parked.
+    let cli_in_world: str = "{\"ready\":true,\"client_loaded\":true,\"screen_class\":null,\"overlay_class\":null,\"marrow_screen_open\":false,\"synth_queue_len\":0,\"player\":{\"pos\":[0.5,-60.0,1.5]}}"
+    assert set_client_state_json(mut srv, cli_in_world)
+    assert !is_client_loaded(srv)
+    assert drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 4_000u64) is .None
+
+    // Server marks client_loaded=true, initial spawn teleport still pending -> still parked.
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":2,\"player_count\":1,\"teleport_ack\":0,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":true}}")
+    assert is_client_loaded(srv)
+    assert is_teleport_pending(srv)
+    assert drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 5_000u64) is .None
+    assert srv.pending_input.is_empty()
+
+    // Spawn teleport confirmed -> both clicks drain in FIFO order into pending_input.
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":3,\"player_count\":1,\"teleport_ack\":0,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":false}}")
+    let .Some((cc1, cr1)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 6_000u64) else { assert false; return }
+    let .Some((cc2, cr2)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 6_000u64) else { assert false; return }
+    assert cc1 == 11i32 && split_resp(cr1.view_of()).0 == 200u16
+    assert cc2 == 12i32 && split_resp(cr2.view_of()).0 == 200u16
+    let inp: Vec<PendingInput> = take_pending_input(mut srv)
+    assert inp.len() == 6u64
+    let first_is_right: bool = match inp[0u64] {
+        .Mouse { x, button, action, .. } => x == 100.0f32 && button == 1u8 && action == MOUSE_ACTION_DOWN,
+        _ => false,
+    }
+    let second_is_left: bool = match inp[3u64] {
+        .Mouse { x, button, action, .. } => x == 200.0f32 && button == 0u8 && action == MOUSE_ACTION_DOWN,
+        _ => false,
+    }
+    assert first_is_right && second_is_left
+
+    // 3. synth_queue_len > 0 keeps idle false until host drains it.
+    assert set_client_state_json(mut srv, "{\"ready\":true,\"client_loaded\":true,\"screen_class\":null,\"synth_queue_len\":2,\"player\":{\"pos\":[0.5,-60.0,1.5]}}")
+    assert !is_server_idle(srv, ui_ctx)
+    assert set_client_state_json(mut srv, cli_in_world)
+    assert is_server_idle(srv, ui_ctx)
+
+    // 4. Parked world click timeout returns 408 and does not enqueue.
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":4,\"player_count\":1,\"teleport_ack\":0,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":true}}")
+    let ct: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", "{\"type\":\"click\",\"x\":320,\"y\":180,\"button\":1,\"timeout_ms\":25}")
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 13i32, 10_000u64, ct.view_of()) is .None
+    let .Some((cct, crt)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 10_000u64 + 25_000_000u64) else { assert false; return }
+    assert cct == 13i32
+    let (stt, _ht, bt) = split_resp(crt.view_of())
+    assert stt == 408u16 && bt.contains("\"world_input_not_ready\"") && bt.contains("\"teleport_pending\":true")
+    assert srv.pending_input.is_empty()
+
+    // 5. Screen opening while parked returns 409 screen_opened without clicking the new screen.
+    let cs: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", rclick)
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 14i32, 20_000u64, cs.view_of()) is .None
+    assert set_client_state_json(mut srv, "{\"ready\":false,\"client_loaded\":true,\"screen_class\":\"net.minecraft.client.gui.screens.DeathScreen\",\"player\":{\"pos\":[0.5,-60.0,1.5]}}")
+    let .Some((ccs, crs)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 21_000u64) else { assert false; return }
+    assert ccs == 14i32 && split_resp(crs.view_of()).0 == 409u16
+    assert split_resp(crs.view_of()).2.contains("\"screen_opened\"")
+    assert srv.pending_input.is_empty()
+
+    // 6. On DeathScreen (health == 0, client_loaded == false): Respawn click is NOT gated and idle does not hang.
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":5,\"player_count\":1,\"teleport_ack\":0,\"player\":{\"health\":0.0,\"client_loaded\":false,\"teleport_pending\":false}}")
+    assert !is_client_loaded(srv)
+    assert is_server_idle(srv, ui_ctx)
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 22_000u64, rclick).0 == 200u16
+    assert take_pending_input(mut srv).len() == 3u64
+
+    // 7. Leaving the world while a world click is parked returns 409 not_in_world.
+    assert set_client_state_json(mut srv, cli_in_world)
+    assert set_server_state_json(mut srv, "{\"level_id\":\"flat\",\"tick\":6,\"player_count\":1,\"teleport_ack\":0,\"player\":{\"health\":20.0,\"client_loaded\":false,\"teleport_pending\":false}}")
+    let cd: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "", rclick)
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 15i32, 30_000u64, cd.view_of()) is .None
+    assert set_client_state_json(mut srv, "")
+    let .Some((ccd, crd)) = drain_next_ready_act(mut srv, mut frame, mut ui_ctx, 31_000u64) else { assert false; return }
+    assert ccd == 15i32 && split_resp(crd.view_of()).0 == 409u16
+    assert split_resp(crd.view_of()).2.contains("\"not_in_world\"")
+    assert srv.pending_input.is_empty()
+
+    // 8. clear_extra_state resets cached readiness.
+    clear_extra_state(mut srv)
+    assert !is_client_loaded(srv)
+    assert !is_teleport_pending(srv)
+    assert is_server_idle(srv, ui_ctx)
+}

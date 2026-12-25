@@ -328,6 +328,42 @@ pub struct PendingScreenshot {
     pub deadline_ns: u64,
 }
 
+/// Failure code for `mark_teleport_dispatch_failed`: server command ring was full.
+pub const TELEPORT_FAIL_RING_FULL: u8 = 2u8
+
+/// Failure code for `mark_teleport_dispatch_failed`: no server command ring is attached.
+pub const TELEPORT_FAIL_NO_RING: u8 = 3u8
+
+/// Failure code for `mark_teleport_dispatch_failed`: teleport payload failed validation.
+pub const TELEPORT_FAIL_BAD_ACTION: u8 = 4u8
+
+priv const TP_FAIL_NONE: u8 = 0u8
+priv const TP_FAIL_SERVER: u8 = 1u8
+priv const TP_FAIL_SERVER_STOPPED: u8 = 5u8
+priv const TELEPORT_TAG_MOD: u64 = 65535u64
+priv const MAX_PARSED_FAILED_TP_TAGS: u64 = 16u64
+priv const LEVEL_LOADING_SCREEN_CLASS: str = "net.minecraft.client.gui.screens.LevelLoadingScreen"
+
+@derive(Copy)
+priv enum PendingReadyAct {
+    Teleport {
+        client_id: i32,
+        seq: u64,
+        deadline_ns: u64,
+        fail_code: u8,
+    },
+    WorldClick {
+        client_id: i32,
+        x: f32,
+        y: f32,
+        button: u8,
+        act_code: u8,
+        flags: u32,
+        hold_ticks: u32,
+        deadline_ns: u64,
+    },
+}
+
 /// Asynchronous `POST /wait` request parked without blocking the render loop.
 pub struct PendingWait {
     /// Native IPC client slot ID awaiting a response from `msys_ipc_send_resp`.
@@ -552,6 +588,42 @@ pub struct AgentServer {
     priv client_player_pose: Option<bot.BotPose>
     /// Validated JSON object emitted under `"server"` in `GET /state` (empty when unset).
     priv server_state_json: str
+    /// `true` when `client_state_json` reports a non-null `player` object.
+    priv client_has_player: bool
+    /// `true` when `client_state_json` explicitly includes boolean `client_loaded`.
+    priv has_client_loaded: bool
+    /// Cached `client.client_loaded` (`ClientPacketListener.hasClientLoaded()`).
+    priv client_loaded: bool
+    /// `true` when an interactive screen, Marrow screen, or overlay is open on the client.
+    priv client_screen_open: bool
+    /// `true` when `client.screen_class` is `LevelLoadingScreen`.
+    priv client_loading_screen: bool
+    /// Cached `client.synth_queue_len` (`0` when absent).
+    priv client_synth_queue_len: u64
+    /// `true` when `server_state_json` includes `teleport_ack` (host tracks agent `CMD_TELEPORT` tags).
+    priv has_server_tp_ack: bool
+    /// `true` when `server_state_json` reports a non-null `player` object.
+    priv server_has_player: bool
+    /// `true` when the primary server player is alive (`health > 0`, or `health` omitted).
+    priv server_player_alive: bool
+    /// `true` when `server.player` explicitly includes boolean `client_loaded`.
+    priv has_server_client_loaded: bool
+    /// Cached `server.player.client_loaded` (`ServerGamePacketListenerImpl.hasClientLoaded()`).
+    priv server_client_loaded: bool
+    /// Cached `server.player.teleport_pending` (`awaitingPositionFromClient != null`).
+    priv server_teleport_pending: bool
+    /// Highest 1-based sequence number assigned to a tracked `POST /act` `teleport`.
+    priv tp_issued_seq: u64
+    /// Highest tracked teleport sequence number popped while draining `pending_world_actions`.
+    priv tp_dispatched_seq: u64
+    /// Highest tracked teleport sequence number actually pushed onto the server command ring.
+    priv tp_last_pushed_seq: u64
+    /// Highest tracked teleport sequence number reported handled by the server (or cleared on stop).
+    priv tp_handled_seq: u64
+    /// Count of leading untracked `.Teleport` entries in `pending_world_actions` to leave untagged.
+    priv tp_skip_untagged: u64
+    /// Parked `POST /act` `teleport` and in-world `click` requests awaiting readiness (capped at `MAX_WAITS`).
+    priv pending_ready_acts: Vec<PendingReadyAct>
     /// Validated inner JSON object members for world-probe fields merged into `GET /state`.
     priv world_probe_body: str
     /// Deduplicated `(dim, x, y, z)` block positions requested via `POST /probe` (capped at `MAX_PROBE_BLOCKS`).
@@ -1565,6 +1637,24 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         client_state_json: "",
         client_player_pose: .None,
         server_state_json: "",
+        client_has_player: false,
+        has_client_loaded: false,
+        client_loaded: false,
+        client_screen_open: false,
+        client_loading_screen: false,
+        client_synth_queue_len: 0u64,
+        has_server_tp_ack: false,
+        server_has_player: false,
+        server_player_alive: false,
+        has_server_client_loaded: false,
+        server_client_loaded: false,
+        server_teleport_pending: false,
+        tp_issued_seq: 0u64,
+        tp_dispatched_seq: 0u64,
+        tp_last_pushed_seq: 0u64,
+        tp_handled_seq: 0u64,
+        tp_skip_untagged: 0u64,
+        pending_ready_acts: Vec.new<PendingReadyAct>(),
         host_screenshot_enabled: false,
         host_record_mode: RECORD_MODE_UNSUPPORTED,
         host_synth_input: false,
@@ -1660,6 +1750,7 @@ priv fn reset_server_stopped(mut srv: AgentServer) needs { std.sys.Fs } {
     srv.port = 0u32
     srv.waits.clear()
     srv.active_wait_count = 0u32
+    srv.pending_ready_acts.clear()
     srv.pending_asset_reloads.clear()
     srv.pending_local_msgs.clear()
     reset_mod_ext_on_stop(mut srv)
@@ -1933,6 +2024,8 @@ priv fn is_reserved_state_key(key: str) -> bool {
         || key == "recording"
         || key == "tracing"
         || key == "in_world"
+        || key == "teleport_pending"
+        || key == "client_loaded"
         || key == "abi_schema_hash"
         || key == "dropped_commands"
         || key == "host_diag"
@@ -2035,6 +2128,7 @@ pub fn set_client_state_json(mut srv: AgentServer, json_obj: str) -> bool {
     if raw.len() == 0u64 {
         srv.client_state_json = ""
         srv.client_player_pose = .None
+        clear_client_readiness(mut srv)
         return true
     }
     if raw.len() > MAX_EXTRA_STATE_BYTES || !json_object_is_complete(raw) {
@@ -2042,6 +2136,7 @@ pub fn set_client_state_json(mut srv: AgentServer, json_obj: str) -> bool {
     }
     srv.client_state_json = copy_slice_to_str(raw)
     srv.client_player_pose = parse_client_player_pose(srv.client_state_json)
+    update_client_readiness(mut srv, raw)
     true
 }
 
@@ -2090,13 +2185,517 @@ pub fn set_server_state_json(mut srv: AgentServer, json_obj: str) -> bool {
     let raw: [u8] = trim_json_ws_slice(json_obj)
     if raw.len() == 0u64 {
         srv.server_state_json = ""
+        clear_server_readiness(mut srv)
         return true
     }
     if raw.len() > MAX_EXTRA_STATE_BYTES || !json_object_is_complete(raw) {
         return false
     }
     srv.server_state_json = copy_slice_to_str(raw)
+    update_server_readiness(mut srv, raw)
     true
+}
+
+/// Maps a 1-based agent teleport sequence number to its non-zero `u16` `CMD_TELEPORT` header tag (`0` when `seq == 0`).
+@budget(max_heap_allocs: 0)
+pub fn teleport_tag_for_seq(seq: u64) -> u16 {
+    if seq == 0u64 {
+        return 0u16
+    }
+    (((seq - 1u64) % TELEPORT_TAG_MOD) + 1u64).to_u16()
+}
+
+/// Claims the next tracked agent teleport sequence number while draining `pending_world_actions` in FIFO order,
+/// or returns `0` for an untracked teleport.
+@budget(max_heap_allocs: 0)
+pub fn take_next_teleport_dispatch_seq(mut srv: AgentServer) -> u64 {
+    if srv.tp_skip_untagged > 0u64 {
+        srv.tp_skip_untagged -= 1u64
+        return 0u64
+    }
+    if srv.tp_dispatched_seq < srv.tp_issued_seq {
+        srv.tp_dispatched_seq += 1u64
+        return srv.tp_dispatched_seq
+    }
+    0u64
+}
+
+/// Records that tracked agent teleport `seq` was pushed onto the server command ring.
+@budget(max_heap_allocs: 0)
+pub fn mark_teleport_dispatched(mut srv: AgentServer, seq: u64) {
+    if seq > srv.tp_last_pushed_seq {
+        srv.tp_last_pushed_seq = seq
+    }
+}
+
+/// Records that tracked agent teleport `seq` could not be pushed onto the server command ring.
+@budget(max_heap_allocs: 0)
+pub fn mark_teleport_dispatch_failed(mut srv: AgentServer, seq: u64, fail_code: u8) {
+    if seq == 0u64 {
+        return
+    }
+    let code: u8 = if fail_code == TP_FAIL_NONE { TELEPORT_FAIL_RING_FULL } else { fail_code }
+    let i: u64 = 0u64
+    while i < srv.pending_ready_acts.len() {
+        if srv.pending_ready_acts[i] is .Teleport { client_id, seq: wseq, deadline_ns, fail_code: cur } {
+            if wseq == seq && cur == TP_FAIL_NONE {
+                srv.pending_ready_acts[i] = .Teleport {
+                    client_id: client_id,
+                    seq: wseq,
+                    deadline_ns: deadline_ns,
+                    fail_code: code,
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` when at least one `POST /act` teleport or world click is parked awaiting readiness.
+@budget(max_heap_allocs: 0)
+pub fn has_pending_ready_acts(srv: AgentServer) -> bool {
+    !srv.pending_ready_acts.is_empty()
+}
+
+/// Returns `true` when an agent teleport is queued, in flight on the command ring, or awaiting
+/// client confirmation (`awaitingPositionFromClient != null`) on the server.
+@budget(max_heap_allocs: 0)
+pub fn is_teleport_pending(srv: AgentServer) -> bool {
+    srv.tp_dispatched_seq < srv.tp_issued_seq
+        || srv.tp_handled_seq < srv.tp_last_pushed_seq
+        || srv.server_teleport_pending
+}
+
+/// Returns `true` when reported host telemetry confirms the client has finished loading into the world.
+@budget(max_heap_allocs: 0)
+pub fn is_client_loaded(srv: AgentServer) -> bool {
+    if srv.has_server_client_loaded && !srv.server_client_loaded {
+        return false
+    }
+    if srv.has_client_loaded && !srv.client_loaded {
+        return false
+    }
+    if srv.has_server_tp_ack && !srv.server_has_player {
+        return false
+    }
+    srv.has_server_client_loaded || srv.has_client_loaded
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_client_load_pending(srv: AgentServer) -> bool {
+    if srv.server_has_player && srv.server_player_alive && srv.has_server_client_loaded && !srv.server_client_loaded {
+        return true
+    }
+    if srv.client_has_player && srv.has_client_loaded && !srv.client_loaded {
+        return true
+    }
+    if srv.has_server_tp_ack && srv.client_has_player && !srv.server_has_player {
+        return true
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_world_click_ready(srv: AgentServer) -> bool {
+    if is_teleport_pending(srv) || srv.client_loading_screen {
+        return false
+    }
+    if srv.has_client_loaded && !srv.client_loaded {
+        return false
+    }
+    if srv.has_server_tp_ack && !srv.server_has_player {
+        return false
+    }
+    if srv.server_has_player && srv.has_server_client_loaded && !srv.server_client_loaded {
+        return false
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn should_gate_world_click(srv: AgentServer, act_code: u8) -> bool {
+    srv.host_synth_input
+        && (act_code == INPUT_ACTION_TAP || act_code == KEY_ACTION_DOWN)
+        && srv.client_has_player
+        && !srv.client_screen_open
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_parked_world_click(srv: AgentServer) -> bool {
+    let i: u64 = 0u64
+    while i < srv.pending_ready_acts.len() {
+        if srv.pending_ready_acts[i] is .WorldClick { .. } {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_teleport_ack_seq(handled: u64, last_pushed: u64, tag: u16) -> u64 {
+    if tag == 0u16 || last_pushed <= handled {
+        return handled
+    }
+    let last_tag: u64 = ((last_pushed - 1u64) % TELEPORT_TAG_MOD) + 1u64
+    let t: u64 = tag.to_u64()
+    let dist: u64 = if last_tag >= t { last_tag - t } else { last_tag + TELEPORT_TAG_MOD - t }
+    if dist < last_pushed - handled {
+        last_pushed - dist
+    } else {
+        handled
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_pending_teleports(srv: AgentServer) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < srv.pending_world_actions.len() {
+        if srv.pending_world_actions[i] is .Teleport { .. } {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clear_client_readiness(mut srv: AgentServer) {
+    srv.client_has_player = false
+    srv.has_client_loaded = false
+    srv.client_loaded = false
+    srv.client_screen_open = false
+    srv.client_loading_screen = false
+    srv.client_synth_queue_len = 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clear_server_readiness(mut srv: AgentServer) {
+    srv.has_server_tp_ack = false
+    srv.server_has_player = false
+    srv.server_player_alive = false
+    srv.has_server_client_loaded = false
+    srv.server_client_loaded = false
+    srv.server_teleport_pending = false
+    let undisp: u64 = if srv.tp_issued_seq > srv.tp_dispatched_seq {
+        srv.tp_issued_seq - srv.tp_dispatched_seq
+    } else {
+        0u64
+    }
+    if undisp > 0u64 {
+        let queued_tps: u64 = count_pending_teleports(srv)
+        let rem_cap: u64 = if queued_tps > srv.tp_skip_untagged { queued_tps - srv.tp_skip_untagged } else { 0u64 }
+        let add: u64 = if undisp < rem_cap { undisp } else { rem_cap }
+        srv.tp_skip_untagged += add
+    }
+    srv.tp_dispatched_seq = srv.tp_issued_seq
+    srv.tp_last_pushed_seq = srv.tp_issued_seq
+    srv.tp_handled_seq = srv.tp_issued_seq
+    let i: u64 = 0u64
+    while i < srv.pending_ready_acts.len() {
+        if srv.pending_ready_acts[i] is .Teleport { client_id, seq, deadline_ns, fail_code } {
+            if fail_code == TP_FAIL_NONE {
+                srv.pending_ready_acts[i] = .Teleport {
+                    client_id: client_id,
+                    seq: seq,
+                    deadline_ns: deadline_ns,
+                    fail_code: TP_FAIL_SERVER_STOPPED,
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn update_client_readiness(mut srv: AgentServer, raw: [u8]) {
+    clear_client_readiness(mut srv)
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let has_player: bool = try {
+        match c.opt_field("player")? {
+            .Some(pc) => pc.kind()? == .Object,
+            .None => false,
+        }
+    } catch { std.json.Bad { .. } => false }
+    srv.client_has_player = has_player
+    let loaded_opt: Option<bool> = try {
+        match c.opt_field("client_loaded")? {
+            .Some(lc) => .Some(lc.as_bool()?),
+            .None => .None,
+        }
+    } catch { std.json.Bad { .. } => .None }
+    if loaded_opt is .Some(lv) {
+        srv.has_client_loaded = true
+        srv.client_loaded = lv
+    }
+    let (has_screen, is_loading): (bool, bool) = try {
+        match c.opt_field("screen_class")? {
+            .Some(sc) => {
+                if sc.kind()? == .Str {
+                    let s: str = sc.as_str()?
+                    if s == LEVEL_LOADING_SCREEN_CLASS { (false, true) } else { (s.len() > 0u64, false) }
+                } else {
+                    (false, false)
+                }
+            },
+            .None => (false, false),
+        }
+    } catch { std.json.Bad { .. } => (false, false) }
+    let has_overlay: bool = try {
+        match c.opt_field("overlay_class")? {
+            .Some(oc) => oc.kind()? == .Str && oc.as_str()?.len() > 0u64,
+            .None => false,
+        }
+    } catch { std.json.Bad { .. } => false }
+    let marrow_open: bool = try {
+        match c.opt_field("marrow_screen_open")? {
+            .Some(mc) => mc.as_bool()?,
+            .None => false,
+        }
+    } catch { std.json.Bad { .. } => false }
+    srv.client_loading_screen = is_loading
+    srv.client_screen_open = has_screen || has_overlay || marrow_open
+    srv.client_synth_queue_len = try {
+        match c.opt_field("synth_queue_len")? {
+            .Some(qc) => qc.as_u64()?,
+            .None => 0u64,
+        }
+    } catch { std.json.Bad { .. } => 0u64 }
+}
+
+priv fn update_server_readiness(mut srv: AgentServer, raw: [u8]) {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let ack_opt: Option<u16> = try {
+        match c.opt_field("teleport_ack")? {
+            .Some(ac) => {
+                let av: u64 = ac.as_u64()?
+                if av <= TELEPORT_TAG_MOD { .Some(av.to_u16()) } else { .None }
+            },
+            .None => .None,
+        }
+    } catch { std.json.Bad { .. } => .None }
+    match ack_opt {
+        .Some(tag) => {
+            srv.has_server_tp_ack = true
+            srv.tp_handled_seq = resolve_teleport_ack_seq(srv.tp_handled_seq, srv.tp_last_pushed_seq, tag)
+        },
+        .None => {
+            srv.has_server_tp_ack = false
+        },
+    }
+
+    srv.server_has_player = false
+    srv.server_player_alive = false
+    srv.has_server_client_loaded = false
+    srv.server_client_loaded = false
+    srv.server_teleport_pending = false
+    let p_opt: Option<std.json.Cursor> = try { c.opt_field("player")? } catch { std.json.Bad { .. } => .None }
+    if p_opt is .Some(pc) {
+        let is_obj: bool = try { pc.kind()? == .Object } catch { std.json.Bad { .. } => false }
+        if is_obj {
+            srv.server_has_player = true
+            srv.server_player_alive = try {
+                match pc.opt_field("health")? {
+                    .Some(hc) => {
+                        let hv: f64 = hc.as_f64()?
+                        std.f64.is_finite(hv) && hv > 0.0f64
+                    },
+                    .None => true,
+                }
+            } catch { std.json.Bad { .. } => true }
+            let cl_opt: Option<bool> = try {
+                match pc.opt_field("client_loaded")? {
+                    .Some(lc) => .Some(lc.as_bool()?),
+                    .None => .None,
+                }
+            } catch { std.json.Bad { .. } => .None }
+            if cl_opt is .Some(lv) {
+                srv.has_server_client_loaded = true
+                srv.server_client_loaded = lv
+            }
+            srv.server_teleport_pending = try {
+                match pc.opt_field("teleport_pending")? {
+                    .Some(tc) => tc.as_bool()?,
+                    .None => false,
+                }
+            } catch { std.json.Bad { .. } => false }
+        }
+    }
+
+    if srv.has_server_tp_ack && !srv.pending_ready_acts.is_empty() {
+        let f_opt: Option<std.json.Cursor> = try { c.opt_field("teleport_failed")? } catch { std.json.Bad { .. } => .None }
+        if f_opt is .Some(fc) {
+            let is_arr: bool = try { fc.kind()? == .Array } catch { std.json.Bad { .. } => false }
+            if is_arr {
+                let it: std.json.Cursor = fc
+                let seen: u64 = 0u64
+                while seen < MAX_PARSED_FAILED_TP_TAGS {
+                    let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(el) = eo else { break }
+                    seen += 1u64
+                    let tv: u64 = try { el.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+                    if tv >= 1u64 && tv <= TELEPORT_TAG_MOD {
+                        mark_handled_teleport_tag_failed(mut srv, tv.to_u16())
+                    }
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mark_handled_teleport_tag_failed(mut srv: AgentServer, tag: u16) {
+    let i: u64 = 0u64
+    while i < srv.pending_ready_acts.len() {
+        if srv.pending_ready_acts[i] is .Teleport { client_id, seq, deadline_ns, fail_code } {
+            if fail_code == TP_FAIL_NONE && seq <= srv.tp_handled_seq && teleport_tag_for_seq(seq) == tag {
+                srv.pending_ready_acts[i] = .Teleport {
+                    client_id: client_id,
+                    seq: seq,
+                    deadline_ns: deadline_ns,
+                    fail_code: TP_FAIL_SERVER,
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compute_deadline_ns(now_ns: u64, timeout_ms: u64) -> u64 {
+    let clamped: u64 = if timeout_ms > MAX_WAIT_TIMEOUT_MS { MAX_WAIT_TIMEOUT_MS } else { timeout_ms }
+    let delta_ns: u64 = clamped * 1000000u64
+    if now_ns > 18446744073709551615u64 - delta_ns {
+        18446744073709551615u64
+    } else {
+        now_ns + delta_ns
+    }
+}
+
+priv fn encode_not_ready_timeout_json(srv: AgentServer, err_code: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"ok\":false,\"timeout\":true,\"error\":\"")
+    out.push_str(err_code)
+    out.push_str("\",\"teleport_pending\":")
+    out.push_str(if is_teleport_pending(srv) { "true" } else { "false" })
+    out.push_str(",\"client_loaded\":")
+    out.push_str(if is_client_loaded(srv) { "true" } else { "false" })
+    out.push_byte('}')
+    finish_utf8(out)
+}
+
+priv fn build_teleport_fail_response(fail_code: u8) -> std.bytes.Bytes {
+    if fail_code == TELEPORT_FAIL_RING_FULL {
+        return build_json_response(503u16, "{\"ok\":false,\"error\":\"cmd_ring_full\",\"message\":\"server command ring was full; teleport was dropped\"}")
+    }
+    if fail_code == TELEPORT_FAIL_NO_RING {
+        return build_json_response(503u16, "{\"ok\":false,\"error\":\"no_cmd_ring\",\"message\":\"no server command ring is attached\"}")
+    }
+    if fail_code == TELEPORT_FAIL_BAD_ACTION {
+        return build_json_response(400u16, "{\"ok\":false,\"error\":\"bad_action\",\"message\":\"teleport coordinates or angles were not finite\"}")
+    }
+    if fail_code == TP_FAIL_SERVER_STOPPED {
+        return build_json_response(503u16, "{\"ok\":false,\"error\":\"server_stopped\",\"message\":\"server stopped before the teleport was confirmed\"}")
+    }
+    build_json_response(409u16, "{\"ok\":false,\"error\":\"teleport_failed\",\"message\":\"server rejected or could not execute the teleport\"}")
+}
+
+priv fn enqueue_or_park_teleport(
+    mut srv: AgentServer,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    dim: i32,
+    wait: bool,
+    timeout_ms: u64,
+    client_id: i32,
+    now_ns: u64,
+) -> Option<std.bytes.Bytes> {
+    if srv.pending_world_actions.len() >= MAX_PENDING_WORLD_ACTIONS {
+        return .Some(build_json_response(503u16, "{\"error\":\"queue_full\"}"))
+    }
+    if srv.pending_world_actions.is_empty() {
+        srv.tp_skip_untagged = 0u64
+    }
+    let track: bool = srv.has_server_tp_ack
+    let deadline_ns: u64 = compute_deadline_ns(now_ns, timeout_ms)
+    if track && wait {
+        if deadline_ns <= now_ns {
+            return .Some(build_json_response(408u16, encode_not_ready_timeout_json(srv, "teleport_timeout")))
+        }
+        if srv.pending_ready_acts.len() >= MAX_WAITS {
+            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+        }
+    }
+    srv.pending_world_actions.push(.Teleport { x: x, y: y, z: z, yaw: yaw, pitch: pitch, dim: dim })
+    if !track {
+        srv.tp_skip_untagged += 1u64
+        return .Some(build_json_response(200u16, "{\"ok\":true}"))
+    }
+    srv.tp_issued_seq += 1u64
+    let seq: u64 = srv.tp_issued_seq
+    if !wait {
+        return .Some(build_json_response(200u16, "{\"ok\":true}"))
+    }
+    srv.pending_ready_acts.push(.Teleport {
+        client_id: client_id,
+        seq: seq,
+        deadline_ns: deadline_ns,
+        fail_code: TP_FAIL_NONE,
+    })
+    .None
+}
+
+priv fn handle_click_pos_action(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    client_id: i32,
+    now_ns: u64,
+    body: [u8],
+    x: f32,
+    y: f32,
+    button: u8,
+    act_code: u8,
+    flags: u32,
+    hold_ticks: u32,
+) -> Option<std.bytes.Bytes> {
+    let timeout_opt: Option<u64> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        match c.opt_field("timeout_ms")? {
+            .Some(tc) => .Some(tc.as_u64()?),
+            .None => .Some(DEFAULT_WAIT_TIMEOUT_MS),
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(timeout_ms) = timeout_opt else {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_action\"}"))
+    }
+    if should_gate_world_click(srv, act_code) && (!is_world_click_ready(srv) || has_parked_world_click(srv)) {
+        let deadline_ns: u64 = compute_deadline_ns(now_ns, timeout_ms)
+        if deadline_ns <= now_ns {
+            return .Some(build_json_response(408u16, encode_not_ready_timeout_json(srv, "world_input_not_ready")))
+        }
+        if srv.pending_ready_acts.len() >= MAX_WAITS {
+            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+        }
+        srv.pending_ready_acts.push(.WorldClick {
+            client_id: client_id,
+            x: x,
+            y: y,
+            button: button,
+            act_code: act_code,
+            flags: flags,
+            hold_ticks: hold_ticks,
+            deadline_ns: deadline_ns,
+        })
+        return .None
+    }
+    apply_action(mut srv, mut frame, mut ui_ctx, .ClickPos(x, y, button, act_code, flags, hold_ticks))
+    .Some(build_json_response(200u16, "{\"ok\":true}"))
 }
 
 /// Sets optional world-probe snapshot fields (`blocks`, `inventories`, `conduits`,
@@ -2221,7 +2820,9 @@ pub fn clear_extra_state(mut srv: AgentServer) {
     srv.host_diag_json = ""
     srv.client_state_json = ""
     srv.client_player_pose = .None
+    clear_client_readiness(mut srv)
     srv.server_state_json = ""
+    clear_server_readiness(mut srv)
     srv.world_probe_body = ""
     srv.extra_state_mask = 0u16
 }
@@ -3676,6 +4277,10 @@ priv fn encode_state_json(
     out.push_str(if srv.trace_active { "true" } else { "false" })
     out.push_str(",\"in_world\":")
     out.push_str(if effective_in_world(frame) { "true" } else { "false" })
+    out.push_str(",\"teleport_pending\":")
+    out.push_str(if is_teleport_pending(srv) { "true" } else { "false" })
+    out.push_str(",\"client_loaded\":")
+    out.push_str(if is_client_loaded(srv) { "true" } else { "false" })
     out.push_str(",\"abi_schema_hash\":\"")
     out.push_str(wire.format_abi_hash_hex(wire.ABI_SCHEMA_HASH))
     out.push_byte('"')
@@ -4062,6 +4667,14 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
         let cur: str = if effective_in_world(frame) { "true" } else { "false" }
         return cur == expected
     }
+    if field == "teleport_pending" {
+        let cur: str = if is_teleport_pending(srv) { "true" } else { "false" }
+        return cur == expected
+    }
+    if field == "client_loaded" {
+        let cur: str = if is_client_loaded(srv) { "true" } else { "false" }
+        return cur == expected
+    }
     if field == "abi_schema_hash" {
         return wire.format_abi_hash_hex(wire.ABI_SCHEMA_HASH) == expected
     }
@@ -4133,6 +4746,10 @@ priv fn is_server_idle(srv: AgentServer, ui_ctx: ui.UiContext) -> bool {
         && srv.pending_pack < 0i32
         && !ui.has_pending_input(ui_ctx)
         && bot.is_idle(srv.bot_ctrl)
+        && srv.pending_ready_acts.is_empty()
+        && !is_teleport_pending(srv)
+        && !is_client_load_pending(srv)
+        && srv.client_synth_queue_len == 0u64
 }
 
 priv fn wait_is_satisfied(
@@ -4194,6 +4811,72 @@ priv fn drain_next_wait(
         i += 1u64
     }
     .None
+}
+
+priv fn drain_next_ready_act(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    now_ns: u64,
+) -> Option<(i32, std.bytes.Bytes)> {
+    let i: u64 = 0u64
+    while i < srv.pending_ready_acts.len() {
+        let entry: PendingReadyAct = srv.pending_ready_acts[i]
+        let done: Option<(i32, std.bytes.Bytes)> = match entry {
+            .Teleport { client_id, seq, deadline_ns, fail_code } => {
+                if fail_code != TP_FAIL_NONE {
+                    .Some((client_id, build_teleport_fail_response(fail_code)))
+                } else if srv.tp_handled_seq >= seq
+                    && !srv.server_teleport_pending
+                    && srv.server_has_player
+                    && (!srv.has_server_client_loaded || srv.server_client_loaded)
+                    && (!srv.has_client_loaded || srv.client_loaded)
+                {
+                    .Some((client_id, build_json_response(200u16, "{\"ok\":true}")))
+                } else if now_ns >= deadline_ns {
+                    .Some((client_id, build_json_response(408u16, encode_not_ready_timeout_json(srv, "teleport_timeout"))))
+                } else {
+                    .None
+                }
+            },
+            .WorldClick { client_id, x, y, button, act_code, flags, hold_ticks, deadline_ns } => {
+                if !srv.client_has_player {
+                    .Some((client_id, build_json_response(409u16, "{\"ok\":false,\"error\":\"not_in_world\",\"message\":\"client left the world before the click could be delivered\"}")))
+                } else if srv.client_screen_open {
+                    .Some((client_id, build_json_response(409u16, "{\"ok\":false,\"error\":\"screen_opened\",\"message\":\"a screen opened before the world click could be delivered\"}")))
+                } else if is_world_click_ready(srv) {
+                    apply_action(mut srv, mut frame, mut ui_ctx, .ClickPos(x, y, button, act_code, flags, hold_ticks))
+                    .Some((client_id, build_json_response(200u16, "{\"ok\":true}")))
+                } else if now_ns >= deadline_ns {
+                    .Some((client_id, build_json_response(408u16, encode_not_ready_timeout_json(srv, "world_input_not_ready"))))
+                } else {
+                    .None
+                }
+            },
+        }
+        if done is .Some(pair) {
+            try { let _ = srv.pending_ready_acts.remove(i)? } catch { _ => () }
+            return .Some(move pair)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn drain_ready_acts(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    now_ns: u64,
+) needs { sys.SysC } {
+    loop {
+        match drain_next_ready_act(mut srv, mut frame, mut ui_ctx, now_ns) {
+            .Some((cid, resp)) => {
+                let _sent: i32 = sys.SysC.msys_ipc_send_resp(cid, resp.view_of())
+            },
+            .None => break,
+        }
+    }
 }
 
 priv fn drain_waits(
@@ -4865,6 +5548,15 @@ priv fn dispatch_http_core(
                     apply_action(mut srv, mut frame, mut ui_ctx, .LocalMsg(move text, dest))
                     return .Reply(build_json_response(200u16, "{\"ok\":true}"))
                 },
+                .ClickPos(x, y, button, act_code, flags, hold_ticks) => {
+                    match handle_click_pos_action(
+                        mut srv, mut frame, mut ui_ctx, client_id, now_ns, body,
+                        x, y, button, act_code, flags, hold_ticks,
+                    ) {
+                        .Some(b) => return .Reply(move b),
+                        .None => return .Parked,
+                    }
+                },
                 other => {
                     apply_action(mut srv, mut frame, mut ui_ctx, move other)
                     return .Reply(build_json_response(200u16, "{\"ok\":true}"))
@@ -4892,7 +5584,10 @@ priv fn dispatch_http_core(
                 out.push_byte('}')
                 return .Reply(build_json_response(400u16, finish_utf8(out)))
             },
-            .NotCore => return .Reply(handle_bot_media_action(mut srv, frame, mut ui_ctx, body)),
+            .NotCore => match handle_bot_media_action(mut srv, frame, mut ui_ctx, client_id, now_ns, body) {
+                .Some(b) => return .Reply(move b),
+                .None => return .Parked,
+            },
         }
     }
     if eq_str_bytes("/wait", path) {
@@ -5135,8 +5830,11 @@ pub fn poll_once(
     if !prepare_poll_tick(mut srv, mut frame, mut ui_ctx) {
         return 0u32
     }
-    if srv.active_wait_count > 0u32 || srv.active_stream_count > 0u32 {
+    if !srv.pending_ready_acts.is_empty() || srv.active_wait_count > 0u32 || srv.active_stream_count > 0u32 {
         let now_ns: u64 = std.sys.Clock.now()
+        if !srv.pending_ready_acts.is_empty() {
+            drain_ready_acts(mut srv, mut frame, mut ui_ctx, now_ns)
+        }
         if srv.active_wait_count > 0u32 {
             drain_waits(mut srv, frame, ui_ctx, now_ns)
         }

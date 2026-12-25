@@ -3370,10 +3370,50 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.clientBlockAcks.markUnpublished();
     }
 
+    private boolean executeTeleportCommand(MinecraftServer srv, byte[] payload, int offset, int length) {
+        if (length < 40) {
+            return false;
+        }
+        double x = Double.longBitsToDouble(le64(payload, offset));
+        double y = Double.longBitsToDouble(le64(payload, offset + 8));
+        double z = Double.longBitsToDouble(le64(payload, offset + 16));
+        int dim = le32(payload, offset + 24);
+        float yaw = Float.intBitsToFloat(le32(payload, offset + 28));
+        float pitch = Float.intBitsToFloat(le32(payload, offset + 32));
+        int playerId = le32(payload, offset + 36);
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+            || !Float.isFinite(yaw) || !Float.isFinite(pitch)) {
+            return false;
+        }
+        ServerLevel dst = levelForDim(dim);
+        if (dst == null) {
+            return false;
+        }
+        for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
+            if (playerId == 0 || sp.getId() == playerId) {
+                if (sp.isPassenger()) {
+                    sp.stopRiding();
+                }
+                boolean ok = sp.teleportTo(dst, x, y, z, java.util.Set.of(), yaw, pitch, false);
+                if (ok) {
+                    sp.resetFallDistance();
+                    if (runtime.isEntityMirrorActive()) {
+                        streamJoinedPlayer(sp);
+                    }
+                }
+                return ok;
+            }
+        }
+        return false;
+    }
+
     @Override
     public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
         MinecraftServer srv = this.server;
         if (srv == null || payload == null || offset < 0 || length < 0 || offset > payload.length - length) {
+            if (opcode == HostAbi.CMD_TELEPORT && (flags & 0xFFFF) != 0) {
+                Mc264ServerState.recordAgentTeleport(flags, false);
+            }
             return false;
         }
         return switch (opcode) {
@@ -3407,6 +3447,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     }
                 });
                 srv.getCommands().performPrefixedCommand(src, cmd);
+                if (runtime.isAgentEnabled()) {
+                    Mc264ServerState.refreshPrimaryReadiness(srv);
+                }
                 yield true;
             }
             case HostAbi.CMD_CHAT -> {
@@ -3720,40 +3763,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 yield true;
             }
             case HostAbi.CMD_TELEPORT -> {
-                if (length < 40) {
-                    yield false;
+                boolean ok = executeTeleportCommand(srv, payload, offset, length);
+                if ((flags & 0xFFFF) != 0) {
+                    Mc264ServerState.recordAgentTeleport(flags, ok);
                 }
-                double x = Double.longBitsToDouble(le64(payload, offset));
-                double y = Double.longBitsToDouble(le64(payload, offset + 8));
-                double z = Double.longBitsToDouble(le64(payload, offset + 16));
-                int dim = le32(payload, offset + 24);
-                float yaw = Float.intBitsToFloat(le32(payload, offset + 28));
-                float pitch = Float.intBitsToFloat(le32(payload, offset + 32));
-                int playerId = le32(payload, offset + 36);
-                if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
-                    || !Float.isFinite(yaw) || !Float.isFinite(pitch)) {
-                    yield false;
+                if (ok && runtime.isAgentEnabled()) {
+                    Mc264ServerState.refreshPrimaryReadiness(srv);
                 }
-                ServerLevel dst = levelForDim(dim);
-                if (dst == null) {
-                    yield false;
-                }
-                for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
-                    if (playerId == 0 || sp.getId() == playerId) {
-                        if (sp.isPassenger()) {
-                            sp.stopRiding();
-                        }
-                        boolean ok = sp.teleportTo(dst, x, y, z, java.util.Set.of(), yaw, pitch, false);
-                        if (ok) {
-                            sp.resetFallDistance();
-                            if (runtime.isEntityMirrorActive()) {
-                                streamJoinedPlayer(sp);
-                            }
-                        }
-                        yield ok;
-                    }
-                }
-                yield false;
+                yield ok;
             }
             case HostAbi.CMD_ENTITY_DESPAWN -> {
                 if (length < 8) {
@@ -8442,7 +8459,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264ClientCommands.drainClientNotices(mc, ad.runtime);
         }
         if (ad.runtime.isAgentEnabled()) {
-            Mc264AgentDriver.flush(mc, ad.runtime);
+            Mc264AgentDriver.flush(mc, ad.runtime, ad.marrowScreenOpen);
             if (ad.runtime.isInitialized()) {
                 Mc264AgentDriver.publishClientState(mc, ad.runtime, ad.marrowScreenOpen, ad::lookupItemStackMeta);
             }
@@ -11016,6 +11033,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverStopping = false;
         ad.serverSavedDuringStop = false;
         ad.serverStopped = false;
+        Mc264ServerState.reset();
         ad.transientAliases.clear(true);
         ad.transientAliasFullWarned = false;
         ad.acts.stop(srv);
@@ -13599,6 +13617,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean flushSave = !alreadyStopped && !alreadySaved && (wasLoaded || ad.runtime.worldDir() != null);
         Path targetDir = (!alreadyStopped && srv != null) ? srv.getWorldPath(LevelResource.ROOT) : null;
         try {
+            Mc264ServerState.reset();
             if (ad.runtime.isAgentEnabled() && ad.runtime.isInitialized()) {
                 ad.runtime.publishServerStateJson("");
             }
@@ -14891,6 +14910,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264CollisionPolicy.syncAllToPlayer(ad, player);
         ad.pushPlayerEvent(HostAbi.EV_PLAYER_JOIN, player);
         ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_JOIN);
+        if (ad.runtime.isAgentEnabled() && ad.runtime.isInitialized()) {
+            MinecraftServer joinSrv = ad.server != null ? ad.server : player.level().getServer();
+            Mc264ServerState.publish(joinSrv, ad.runtime, ad::lookupItemStackMeta);
+        }
     }
 
     static void resendInteractState(ServerPlayer player, ServerLevel level, BlockPos pos, Direction face) {
@@ -15541,6 +15564,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.xraySync.onPlayerLeave(player.getUUID(), ad.runtime);
             ad.packSync.onPlayerLeave(player);
             ad.playerOps.onPlayerLeave(player);
+            if (ad.runtime.isAgentEnabled()) {
+                Mc264ServerState.onPlayerLeaving(
+                    ad.server != null ? ad.server : player.level().getServer(), player);
+            }
         }
         // Dismount before PlayerList.remove saves playerdata or applies UNLOADED_WITH_PLAYER so a
         // non-saveable MarrowEntity (even nested under a saveable root vehicle) is never written
