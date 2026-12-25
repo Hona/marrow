@@ -203,3 +203,247 @@ test "svc_files enforces caps, client-only side, isolation, chunked 1 MiB read, 
         assert !std.sys.Fs.exists("${gdir}/config/gamma")?
     }
 }
+
+test "svc_files export list/read enforces caps, remote policy, side, isolation, offline round-trip, and 4 MiB/1024 bounds" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
+        // Remote-base and workbench masks exclude SVC_BIT_FILES; audio-tick denies both ops.
+        assert (RT_SVC_REMOTE_BASE_MASK & abi_vtable.SVC_BIT_FILES) == 0u64
+        assert (RT_SVC_WORKBENCH_MAX_MASK & abi_vtable.SVC_BIT_FILES) == 0u64
+        assert (RT_SVC_REMOTE_SENSITIVE_MASK & abi_vtable.SVC_BIT_FILES) != 0u64
+        assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_FILES, marrow.OP_FILES_LIST_EXPORTS)
+        assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_FILES, marrow.OP_FILES_READ_EXPORT)
+        assert ps_check_mod_caps_policy(PS_POLICY_REMOTE, RT_SVC_REMOTE_BASE_MASK, manifest.CAP_FILES, "rmod") is .Err
+        assert ps_check_mod_caps_policy(PS_POLICY_WORKBENCH, RT_SVC_WORKBENCH_MAX_MASK, manifest.CAP_FILES, "wmod") is .Err
+
+        let tramps: [u64; 17] = [0u64; 17]
+        let si: u32 = 0u32
+        while si < abi_vtable.SVC_COUNT {
+            tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
+            si += 1u32
+        }
+        let files_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_FILES
+        let .Some((vt_rem, _er)) = build_slot_vtable(1u32, files_caps, 0u64, RT_SVC_REMOTE_BASE_MASK, wire.MC_26_4_1, tramps, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert vt_rem.fn_files_call == 0u64
+
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rt-exports")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let gdir: str = tmp.path().clone()
+        std.sys.Fs.make_dir_all("${gdir}/config/alpha")?
+        std.sys.Fs.write("${gdir}/config/alpha/cfg.txt", std.bytes.of_str("cfg-only"))?
+        std.sys.Fs.make_dir_all("${gdir}/exports/alpha/many")?
+        std.sys.Fs.make_dir_all("${gdir}/exports/alpha/empty_dir")?
+        std.sys.Fs.make_dir_all("${gdir}/exports/alpha/dir.txt")?
+        std.sys.Fs.make_dir_all("${gdir}/exports/alpha/notes")?
+        std.sys.Fs.make_dir_all("${gdir}/exports/beta")?
+        std.sys.Fs.write("${gdir}/exports/alpha/notes/a.txt", std.bytes.of_str("alpha-export"))?
+        std.sys.Fs.write("${gdir}/exports/alpha/notes/b.nc", std.bytes.of_str("hidden"))?
+        std.sys.Fs.write("${gdir}/exports/alpha/notes/.marrow-tmp-9.part", std.bytes.of_str("part"))?
+        std.sys.Fs.write("${gdir}/exports/beta/secret.txt", std.bytes.of_str("beta-secret"))?
+
+        // Exact 4 MiB and 4 MiB + 1 export files.
+        let four_mib: Vec<u8> = Vec.with_capacity<u8>(marrow.FILES_MAX_EXPORT_BYTES)
+        let bi: u64 = 0u64
+        while bi < marrow.FILES_MAX_EXPORT_BYTES {
+            four_mib.push(((bi * 19u64 + 5u64) & 0xFFu64).to_u8())
+            bi += 1u64
+        }
+        std.sys.Fs.write("${gdir}/exports/alpha/big.txt", four_mib.clone())?
+        let over_mib: Vec<u8> = Vec.filled<u8>(marrow.FILES_MAX_EXPORT_BYTES + 1u64, 0x66u8)
+        std.sys.Fs.write("${gdir}/exports/alpha/over.txt", over_mib)?
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let slot_a: u32 = 21u32
+        let slot_b: u32 = 22u32
+        let slot_g: u32 = 23u32
+        let slot_remote: u32 = 24u32
+        let slot_bad: u32 = 25u32
+        let slot_anon: u32 = 26u32
+        let slot_quar: u32 = 27u32
+        rt_slot_mod_id_set(mut b0, slot_a, "alpha")
+        rt_slot_mod_id_set(mut b0, slot_b, "beta")
+        rt_slot_mod_id_set(mut b0, slot_g, "gamma")
+        rt_slot_mod_id_set(mut b0, slot_remote, "alpha")
+        rt_slot_mod_id_set(mut b0, slot_bad, "marrow")
+        rt_slot_mod_id_set(mut b0, slot_quar, "alpha")
+        b0.active_mod_id = "alpha"
+        b0.active_mod_slot = slot_a
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        RtC.mrt_slot_caps_set(slot_a, files_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, files_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_g, files_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_remote, RT_SVC_REMOTE_BASE_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_bad, files_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_anon, files_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_quar, files_caps, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_g, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_remote, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_bad, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_anon, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_quar, 0u64, 0u32)
+        }
+
+        let req_root: Vec<u8> = rft_encode_req(0u32, 0u32, "")
+        let req_a: Vec<u8> = rft_encode_req(0u32, 64u32, "notes/a.txt")
+        let hdr_out: [u8; 20] = [0u8; 20]
+        let tiny_out: [u8; 19] = [0u8; 19]
+        let short_req: [u8; 8] = [0u8; 8]
+
+        // Remote-base (no .Files), quarantined, and malformed framing.
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_remote, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_remote, marrow.OP_FILES_READ_EXPORT, req_a.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_quar, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_quar, marrow.OP_FILES_READ_EXPORT, req_a.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, short_req, mut hdr_out) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_READ_EXPORT, req_a.view_of(), mut tiny_out) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Unset game_dir cannot be spoofed via b.config["game_dir"].
+        let b_spoof: HostBridge = rt_slot_take<HostBridge>(bh)
+        rtw_save_cfg_set(mut b_spoof, "", "game_dir", gdir)
+        rt_slot_put<HostBridge>(bh, move b_spoof)
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) == 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) == marrow.FILES_ERR_NOT_FOUND
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let ctx_a: marrow.VtableCallCtx = lt_mock_vctx(slot_a, files_caps)
+        let ctx_b: marrow.VtableCallCtx = lt_mock_vctx(slot_b, files_caps)
+        let ctx_g: marrow.VtableCallCtx = lt_mock_vctx(slot_g, files_caps)
+        let empty: [u8; 0] = []
+
+        // Offline write_export -> list_exports -> read_export round-trip (including > 64 KiB chunked read).
+        let off_big: Vec<u8> = Vec.filled<u8>(80_000u64, 0x5Au8)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Files = marrow.BmodFilesLayer(ctx_a) } {
+                assert marrow.Files.write_export("sim/big.txt", off_big.view_of()) == marrow.FILES_EXPORT_OK
+                let lbuf: [u8; 64] = [0u8; 64]
+                let ln: i64 = marrow.Files.list_exports("sim", mut lbuf)
+                assert ln == 18i64
+                assert std.bytes.eq(lbuf[0u64..18u64], "f\t80000\t0\tbig.txt\n")
+                let got_off: Vec<u8> = Vec.filled<u8>(80_000u64, 0u8)
+                assert marrow.Files.read_export("sim/big.txt", mut got_off.view_of_mut()) == 80_000i64
+                assert std.bytes.eq(got_off.view_of(), off_big.view_of())
+            }
+            provide { marrow.Files = marrow.BmodFilesLayer(ctx_b) } {
+                assert marrow.Files.list_exports("", mut empty) == marrow.FILES_ERR_NOT_FOUND
+                assert marrow.Files.read_export("sim/big.txt", mut empty) == marrow.FILES_ERR_NOT_FOUND
+            }
+        }
+
+        // Non-offline with empty game_dir returns NOT_FOUND (never leaks offline sim exports).
+        let b_live_nogdir: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_live_nogdir.frame_addr = 0x1000u64
+        rt_slot_put<HostBridge>(bh, move b_live_nogdir)
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) == 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) == marrow.FILES_ERR_NOT_FOUND
+
+        // Configure host-owned game_dir and verify .Server hook + dedicated server denial.
+        let b_set: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_set.frame_addr = 0u64
+        b_set.game_dir = gdir.clone()
+        b_set.has_game_dir = true
+        b_set.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b_set)
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_READ_EXPORT, req_a.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+
+        let b_ded: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_ded.is_server_hook = false
+        b_ded.host_flags = wire.HOST_FLAG_SERVER
+        rt_slot_put<HostBridge>(bh, move b_ded)
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_READ_EXPORT, req_a.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+
+        let b_cli: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_cli.host_flags = 0u32
+        rt_slot_put<HostBridge>(bh, move b_cli)
+
+        // Raw traversal, bad UTF-8, disallowed ext, forbidden char, reserved mod_id, and anon slot.
+        let req_trav: Vec<u8> = rft_encode_req(0u32, 64u32, "../beta/secret.txt")
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_READ_EXPORT, req_trav.view_of(), mut hdr_out) == 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) == marrow.FILES_ERR_BAD_PATH
+        let req_ext: Vec<u8> = rft_encode_req(0u32, 64u32, "notes/b.nc")
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_READ_EXPORT, req_ext.view_of(), mut hdr_out) == 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) == marrow.FILES_ERR_BAD_EXT
+        let req_star: Vec<u8> = rft_encode_req(0u32, 64u32, "notes/*")
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, req_star.view_of(), mut hdr_out) == 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) == marrow.FILES_ERR_BAD_PATH
+        let bad_utf8: [u8; 6] = [0xC0u8, 0xAFu8, '.', 't', 'x', 't']
+        let req_u8: Vec<u8> = rft_encode_req(0u32, 64u32, bad_utf8)
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_READ_EXPORT, req_u8.view_of(), mut hdr_out) == 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) == marrow.FILES_ERR_BAD_PATH
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_bad, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) == 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) == marrow.FILES_ERR_BAD_PATH
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_anon, marrow.OP_FILES_READ_EXPORT, req_a.view_of(), mut hdr_out) == 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) == marrow.FILES_ERR_BAD_PATH
+
+        // Real-disk BmodFilesLayer calls through mrt_svc_dispatch -> msys_files_*_export*.
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Files = marrow.BmodFilesLayer(ctx_a) } {
+                let sbuf: [u8; 128] = [0u8; 128]
+                assert marrow.Files.read_export("notes/a.txt", mut sbuf) == 12i64
+                assert std.bytes.eq(sbuf[0u64..12u64], "alpha-export")
+                assert marrow.Files.read_export("cfg.txt", mut sbuf) == marrow.FILES_ERR_NOT_FOUND
+                assert marrow.Files.read_export("secret.txt", mut sbuf) == marrow.FILES_ERR_NOT_FOUND
+                assert marrow.Files.read_export("sim/big.txt", mut sbuf) == marrow.FILES_ERR_NOT_FOUND
+                assert marrow.Files.read_export("dir.txt", mut sbuf) == marrow.FILES_ERR_NOT_FILE
+                assert marrow.Files.list_exports("notes/a.txt", mut sbuf) == marrow.FILES_ERR_NOT_DIR
+                assert marrow.Files.list_exports("empty_dir", mut empty) == 0i64
+                assert marrow.Files.read_export("over.txt", mut empty) == marrow.FILES_ERR_TOO_LARGE
+
+                let nn: i64 = marrow.Files.list_exports("notes", mut sbuf)
+                assert nn > 0i64 && nn <= 128i64
+                let ntxt: str = try { std.text.from_utf8_slice(sbuf[0u64..nn.to_u64()])? } catch { std.Malformed { .. } => "" }
+                assert ntxt.starts_with("f\t12\t") && ntxt.ends_with("\ta.txt\n")
+                assert !ntxt.contains("b.nc") && !ntxt.contains(".part")
+
+                // Full 4 MiB chunked read_export.
+                let got: Vec<u8> = Vec.filled<u8>(marrow.FILES_MAX_EXPORT_BYTES, 0u8)
+                assert marrow.Files.read_export("big.txt", mut got.view_of_mut()) == marrow.FILES_MAX_EXPORT_BYTES.to_i64()
+                assert std.bytes.eq(got.view_of(), four_mib.view_of())
+
+                // 1,024 entries (> 64 KiB formatted listing) succeed across chunks; 1,025th fails.
+                let fi: u32 = 0u32
+                while fi < marrow.FILES_MAX_LIST_ENTRIES {
+                    std.sys.Fs.write("${gdir}/exports/alpha/many/export_padding_name_for_chunked_listing_verification_00000_${fi}.txt", Vec.new<u8>())?
+                    fi += 1u32
+                }
+                let ltot: i64 = marrow.Files.list_exports("many", mut empty)
+                assert ltot > 65_536i64
+                let lbuf: Vec<u8> = Vec.filled<u8>(ltot.to_u64(), 0u8)
+                assert marrow.Files.list_exports("many", mut lbuf.view_of_mut()) == ltot
+                let nl_count: u32 = 0u32
+                let li: u64 = 0u64
+                while li < lbuf.len() {
+                    if lbuf[li] == '\n' { nl_count += 1u32 }
+                    li += 1u64
+                }
+                assert nl_count == marrow.FILES_MAX_LIST_ENTRIES
+                std.sys.Fs.write("${gdir}/exports/alpha/many/overflow.txt", Vec.new<u8>())?
+                assert marrow.Files.list_exports("many", mut empty) == marrow.FILES_ERR_TOO_LARGE
+            }
+            provide { marrow.Files = marrow.BmodFilesLayer(ctx_b) } {
+                let sbuf: [u8; 32] = [0u8; 32]
+                assert marrow.Files.read_export("secret.txt", mut sbuf) == 11i64
+                assert std.bytes.eq(sbuf[0u64..11u64], "beta-secret")
+                assert marrow.Files.read_export("notes/a.txt", mut sbuf) == marrow.FILES_ERR_NOT_FOUND
+            }
+            provide { marrow.Files = marrow.BmodFilesLayer(ctx_g) } {
+                assert marrow.Files.list_exports("", mut empty) == marrow.FILES_ERR_NOT_FOUND
+            }
+        }
+        assert !std.sys.Fs.exists("${gdir}/exports/gamma")?
+    }
+}

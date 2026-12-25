@@ -236,3 +236,250 @@ test "msys_files refuses symlinks and junctions and skips them in listings" {
         assert !txt.contains("jfile")
     }
 }
+
+priv fn frt_nested_path(segments: u32, leaf: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i + 1u32 < segments {
+        b.push_str("d/")
+        i += 1u32
+    }
+    b.push_str(leaf)
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+test "msys_files_exports lists and reads strictly inside exports/<mod_id> with allowlist and limits" {
+    provide { SysC, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-exports-ro")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let gdir: str = tmp.path().clone()
+        let empty: [u8; 0] = []
+        let stamp: u64 = 0u64
+
+        // Empty game_dir and missing exports/ return -1 and never create directories.
+        assert SysC.msys_files_list_exports("", "alpha", "", 1024u32, 0u64, mut empty, mut stamp) == -1i64
+        assert SysC.msys_files_read_export("", "alpha", "a.txt", 1024u64, 0u64, mut empty, mut stamp) == -1i64
+        assert SysC.msys_files_list_exports(gdir, "alpha", "", 1024u32, 0u64, mut empty, mut stamp) == -1i64
+        assert SysC.msys_files_read_export(gdir, "alpha", "a.txt", 1024u64, 0u64, mut empty, mut stamp) == -1i64
+        assert !std.sys.Fs.exists("${gdir}/exports")?
+
+        // Stage config/alpha, exports/alpha, and exports/beta.
+        std.sys.Fs.make_dir_all("${gdir}/config/alpha")?
+        std.sys.Fs.write("${gdir}/config/alpha/cfg.txt", std.bytes.of_str("cfg-only"))?
+        std.sys.Fs.make_dir_all("${gdir}/exports/alpha/empty_dir")?
+        std.sys.Fs.make_dir_all("${gdir}/exports/alpha/dir.txt")?
+        std.sys.Fs.make_dir_all("${gdir}/exports/alpha/notes")?
+        std.sys.Fs.make_dir_all("${gdir}/exports/beta")?
+        std.sys.Fs.write("${gdir}/exports/filemod", std.bytes.of_str("not-a-dir"))?
+        std.sys.Fs.write("${gdir}/exports/alpha/z.csv", std.bytes.of_str("1,2"))?
+        std.sys.Fs.write("${gdir}/exports/alpha/A.TXT", std.bytes.of_str("hello world"))?
+        std.sys.Fs.write("${gdir}/exports/alpha/p.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("${gdir}/exports/alpha/img.png", std.bytes.of_str("pngbytes"))?
+        std.sys.Fs.write("${gdir}/exports/alpha/zero.txt", Vec.new<u8>())?
+        std.sys.Fs.write("${gdir}/exports/alpha/notes/inner.txt", std.bytes.of_str("deep"))?
+        // Non-allowlisted and uncommitted temp files must be hidden and unreadable.
+        std.sys.Fs.write("${gdir}/exports/alpha/.marrow-tmp-1.part", std.bytes.of_str("tmp"))?
+        std.sys.Fs.write("${gdir}/exports/alpha/prog.nc", std.bytes.of_str("G0"))?
+        std.sys.Fs.write("${gdir}/exports/alpha/run.exe", std.bytes.of_str("MZ"))?
+        std.sys.Fs.write("${gdir}/exports/alpha/.png", std.bytes.of_str("dot"))?
+        std.sys.Fs.write("${gdir}/exports/beta/secret.txt", std.bytes.of_str("beta-secret"))?
+
+        // Empty directory returns 0; missing mod folder returns -1 without creating it.
+        assert SysC.msys_files_list_exports(gdir, "alpha", "empty_dir", 1024u32, 0u64, mut empty, mut stamp) == 0i64
+        assert SysC.msys_files_list_exports(gdir, "gamma", "", 1024u32, 0u64, mut empty, mut stamp) == -1i64
+        assert !std.sys.Fs.exists("${gdir}/exports/gamma")?
+
+        // Deterministic UTF-8 byte order; 8 visible entries (5 files + 3 dirs), 4 hidden skipped.
+        let s0: u64 = 0u64
+        let total: i64 = SysC.msys_files_list_exports(gdir, "alpha", "", 1024u32, 0u64, mut empty, mut s0)
+        assert total > 0i64
+        let lbuf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+        let s1: u64 = 0u64
+        assert SysC.msys_files_list_exports(gdir, "alpha", "", 1024u32, 0u64, mut lbuf.view_of_mut(), mut s1) == total
+        assert s0 == s1
+        let ltxt: str = frt_str_of(lbuf.view_of())
+        let lines: Vec<str> = ltxt.trim().lines()
+        assert lines.len() == 8u64
+        let want_names: [str; 8] = ["A.TXT", "dir.txt", "empty_dir", "img.png", "notes", "p.json", "z.csv", "zero.txt"]
+        let want_kinds: [str; 8] = ["f\t11\t", "d\t0\t", "d\t0\t", "f\t8\t", "d\t0\t", "f\t2\t", "f\t3\t", "f\t0\t"]
+        let li: u64 = 0u64
+        while li < 8u64 {
+            assert lines[li].starts_with(want_kinds[li])
+            assert lines[li].ends_with("\t${want_names[li]}")
+            li += 1u64
+        }
+        assert !ltxt.contains(".part") && !ltxt.contains("prog.nc") && !ltxt.contains("run.exe") && !ltxt.contains("\t.png\n")
+
+        // Offset slicing and max_entries cap (hidden files do not count against max_entries).
+        let part: [u8; 6] = [0u8; 6]
+        let s2: u64 = 0u64
+        assert SysC.msys_files_list_exports(gdir, "alpha", "", 1024u32, 4u64, mut part, mut s2) == total
+        assert s2 == s0
+        assert std.bytes.eq(part, lbuf.view_of()[4u64..10u64])
+        assert SysC.msys_files_list_exports(gdir, "alpha", "", 8u32, 0u64, mut empty, mut stamp) == total
+        assert SysC.msys_files_list_exports(gdir, "alpha", "", 7u32, 0u64, mut empty, mut stamp) == -3i64
+
+        // Read, offset, zero-length, max_bytes, and config/cross-mod isolation.
+        let rbuf: [u8; 5] = [0u8; 5]
+        let rs0: u64 = 0u64
+        let rs1: u64 = 0u64
+        assert SysC.msys_files_read_export(gdir, "alpha", "zero.txt", 1024u64, 0u64, mut empty, mut stamp) == 0i64
+        assert SysC.msys_files_read_export(gdir, "alpha", "A.TXT", 1024u64, 0u64, mut rbuf, mut rs0) == 11i64
+        assert std.bytes.eq(rbuf, "hello")
+        assert SysC.msys_files_read_export(gdir, "alpha", "A.TXT", 1024u64, 6u64, mut rbuf, mut rs1) == 11i64
+        assert rs0 == rs1 && std.bytes.eq(rbuf, "world")
+        assert SysC.msys_files_read_export(gdir, "alpha", "A.TXT", 11u64, 0u64, mut empty, mut stamp) == 11i64
+        assert SysC.msys_files_read_export(gdir, "alpha", "A.TXT", 10u64, 0u64, mut empty, mut stamp) == -3i64
+        assert SysC.msys_files_read_export(gdir, "alpha", "A.TXT", 1024u64, 99u64, mut rbuf, mut stamp) == 11i64
+        let ibuf: [u8; 4] = [0u8; 4]
+        assert SysC.msys_files_read_export(gdir, "alpha", "notes/inner.txt", 1024u64, 0u64, mut ibuf, mut stamp) == 4i64
+        assert std.bytes.eq(ibuf, "deep")
+        assert SysC.msys_files_read_export(gdir, "alpha", "cfg.txt", 1024u64, 0u64, mut empty, mut stamp) == -1i64
+        assert SysC.msys_files_read_export(gdir, "alpha", "secret.txt", 1024u64, 0u64, mut empty, mut stamp) == -1i64
+        assert SysC.msys_files_read(gdir, "alpha", "A.TXT", 1024u64, 0u64, mut empty, mut stamp) == -1i64
+
+        // Non-dir / non-file / disallowed extension.
+        assert SysC.msys_files_list_exports(gdir, "alpha", "A.TXT", 1024u32, 0u64, mut empty, mut stamp) == -6i64
+        assert SysC.msys_files_read_export(gdir, "alpha", "A.TXT/c.txt", 1024u64, 0u64, mut empty, mut stamp) == -6i64
+        assert SysC.msys_files_list_exports(gdir, "filemod", "", 1024u32, 0u64, mut empty, mut stamp) == -6i64
+        assert SysC.msys_files_read_export(gdir, "alpha", "dir.txt", 1024u64, 0u64, mut empty, mut stamp) == -7i64
+        let bad_exts: [str; 5] = ["prog.nc", "run.exe", ".marrow-tmp-1.part", ".png", "notes"]
+        let ei: u64 = 0u64
+        while ei < bad_exts.len() {
+            assert SysC.msys_files_read_export(gdir, "alpha", bad_exts[ei], 1024u64, 0u64, mut empty, mut stamp) == -8i64
+            ei += 1u64
+        }
+
+        // Bad mod IDs, traversal, forbidden chars, reserved names, trailing dot/space, control bytes, depth.
+        let bad_ids: [str; 6] = ["", "marrow", "-bad", "../beta", "Alpha", "con"]
+        let bi: u64 = 0u64
+        while bi < bad_ids.len() {
+            assert SysC.msys_files_list_exports(gdir, bad_ids[bi], "", 1024u32, 0u64, mut empty, mut stamp) == -2i64
+            assert SysC.msys_files_read_export(gdir, bad_ids[bi], "a.txt", 1024u64, 0u64, mut empty, mut stamp) == -2i64
+            bi += 1u64
+        }
+        let bad_paths: [str; 18] = [
+            "../beta/secret.txt", "/a.txt", "a.txt/", "a//b.txt", ".", "..",
+            "a\\b.txt", "a.txt:ads", "a<b.txt", "a>b.txt", "a\"b.txt", "a|b.txt",
+            "a?b.txt", "a*b.txt", "a.txt.", "a.txt ", "CON.txt", "lpt9.json",
+        ]
+        let pi: u64 = 0u64
+        while pi < bad_paths.len() {
+            assert SysC.msys_files_list_exports(gdir, "alpha", bad_paths[pi], 1024u32, 0u64, mut empty, mut stamp) == -2i64
+            assert SysC.msys_files_read_export(gdir, "alpha", bad_paths[pi], 1024u64, 0u64, mut empty, mut stamp) == -2i64
+            pi += 1u64
+        }
+        assert SysC.msys_files_read_export(gdir, "alpha", "", 1024u64, 0u64, mut empty, mut stamp) == -2i64
+        let nul_p: [u8; 6] = ['a', 0u8, '.', 't', 'x', 't']
+        let del_p: [u8; 6] = ['a', 0x7Fu8, '.', 't', 'x', 't']
+        let bad_u8: [u8; 6] = [0xC0u8, 0xAFu8, '.', 't', 'x', 't']
+        assert SysC.msys_files_read_export(gdir, "alpha", nul_p, 1024u64, 0u64, mut empty, mut stamp) == -2i64
+        assert SysC.msys_files_read_export(gdir, "alpha", del_p, 1024u64, 0u64, mut empty, mut stamp) == -2i64
+        assert SysC.msys_files_read_export(gdir, "alpha", bad_u8, 1024u64, 0u64, mut empty, mut stamp) == -2i64
+
+        let d32: str = frt_nested_path(32u32, "a.txt")
+        let d33: str = frt_nested_path(33u32, "a.txt")
+        assert SysC.msys_files_read_export(gdir, "alpha", d32, 1024u64, 0u64, mut empty, mut stamp) == -1i64
+        assert SysC.msys_files_read_export(gdir, "alpha", d33, 1024u64, 0u64, mut empty, mut stamp) == -2i64
+        assert SysC.msys_files_list_exports(gdir, "alpha", d33, 1024u32, 0u64, mut empty, mut stamp) == -2i64
+    }
+}
+
+test "msys_files_exports refuses symlinks and junctions on exports, mod_id, subdirs, and leaf" {
+    provide { SysC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-exports-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path().clone()
+        let outside: str = "${root}/outside"
+        let gdir1: str = "${root}/g1"
+        let gdir2: str = "${root}/g2"
+        std.sys.Fs.make_dir_all("${outside}/alpha")?
+        std.sys.Fs.write("${outside}/secret.txt", std.bytes.of_str("top-secret"))?
+        std.sys.Fs.write("${outside}/alpha/secret.txt", std.bytes.of_str("top-secret"))?
+        std.sys.Fs.make_dir_all("${gdir1}/exports/alpha")?
+        std.sys.Fs.write("${gdir1}/exports/alpha/real.txt", std.bytes.of_str("ok"))?
+        std.sys.Fs.make_dir_all(gdir2)?
+
+        let is_win: bool = frt_is_windows()
+        let jexp: str = "${gdir2}/exports"
+        let jmod: str = "${gdir1}/exports/jmod"
+        let jdir: str = "${gdir1}/exports/alpha/jdir"
+        let jleaf: str = "${gdir1}/exports/alpha/jleaf.txt"
+        let jfile: str = "${gdir1}/exports/alpha/jfile.txt"
+        let fifo: str = "${gdir1}/exports/alpha/pipe.txt"
+
+        let c_jexp: bool = if is_win {
+            frt_run_cmd("cmd", ["/c", "mklink", "/J", frt_to_win_path(jexp), frt_to_win_path(outside)])
+        } else {
+            frt_run_cmd("ln", ["-s", outside.clone(), jexp.clone()])
+        }
+        let c_jmod: bool = if is_win {
+            frt_run_cmd("cmd", ["/c", "mklink", "/J", frt_to_win_path(jmod), frt_to_win_path(outside)])
+        } else {
+            frt_run_cmd("ln", ["-s", outside.clone(), jmod.clone()])
+        }
+        let c_jdir: bool = if is_win {
+            frt_run_cmd("cmd", ["/c", "mklink", "/J", frt_to_win_path(jdir), frt_to_win_path(outside)])
+        } else {
+            frt_run_cmd("ln", ["-s", outside.clone(), jdir.clone()])
+        }
+        let c_jleaf: bool = if is_win {
+            frt_run_cmd("cmd", ["/c", "mklink", "/J", frt_to_win_path(jleaf), frt_to_win_path(outside)])
+        } else {
+            frt_run_cmd("ln", ["-s", outside.clone(), jleaf.clone()])
+        }
+        let c_jfile: bool = if is_win {
+            false
+        } else {
+            frt_run_cmd("ln", ["-s", "${outside}/secret.txt", jfile.clone()])
+        }
+        let c_fifo: bool = if is_win {
+            false
+        } else {
+            frt_run_cmd("mkfifo", [fifo.clone()])
+        }
+        defer {
+            if is_win {
+                if c_jleaf { let _ = frt_run_cmd("cmd", ["/c", "rmdir", frt_to_win_path(jleaf)]) }
+                if c_jdir { let _ = frt_run_cmd("cmd", ["/c", "rmdir", frt_to_win_path(jdir)]) }
+                if c_jmod { let _ = frt_run_cmd("cmd", ["/c", "rmdir", frt_to_win_path(jmod)]) }
+                if c_jexp { let _ = frt_run_cmd("cmd", ["/c", "rmdir", frt_to_win_path(jexp)]) }
+            } else {
+                if c_fifo { let _ = frt_run_cmd("rm", ["-f", fifo.clone()]) }
+                if c_jfile { let _ = frt_run_cmd("rm", ["-f", jfile.clone()]) }
+                if c_jleaf { let _ = frt_run_cmd("rm", ["-f", jleaf.clone()]) }
+                if c_jdir { let _ = frt_run_cmd("rm", ["-f", jdir.clone()]) }
+                if c_jmod { let _ = frt_run_cmd("rm", ["-f", jmod.clone()]) }
+                if c_jexp { let _ = frt_run_cmd("rm", ["-f", jexp.clone()]) }
+            }
+        }
+
+        assert c_jexp && c_jmod && c_jdir && c_jleaf
+        let buf: [u8; 256] = [0u8; 256]
+        let stamp: u64 = 0u64
+
+        // exports/ itself being a symlink/junction is refused with -4.
+        assert SysC.msys_files_list_exports(gdir2, "alpha", "", 1024u32, 0u64, mut buf, mut stamp) == -4i64
+        assert SysC.msys_files_read_export(gdir2, "alpha", "secret.txt", 1024u64, 0u64, mut buf, mut stamp) == -4i64
+
+        // exports/<mod_id>, intermediate dir, and leaf link/junction are refused with -4.
+        assert SysC.msys_files_list_exports(gdir1, "jmod", "", 1024u32, 0u64, mut buf, mut stamp) == -4i64
+        assert SysC.msys_files_read_export(gdir1, "jmod", "secret.txt", 1024u64, 0u64, mut buf, mut stamp) == -4i64
+        assert SysC.msys_files_list_exports(gdir1, "alpha", "jdir", 1024u32, 0u64, mut buf, mut stamp) == -4i64
+        assert SysC.msys_files_read_export(gdir1, "alpha", "jdir/secret.txt", 1024u64, 0u64, mut buf, mut stamp) == -4i64
+        assert SysC.msys_files_read_export(gdir1, "alpha", "jleaf.txt", 1024u64, 0u64, mut buf, mut stamp) == -4i64
+        if c_jfile {
+            assert SysC.msys_files_read_export(gdir1, "alpha", "jfile.txt", 1024u64, 0u64, mut buf, mut stamp) == -4i64
+        }
+        if c_fifo {
+            assert SysC.msys_files_read_export(gdir1, "alpha", "pipe.txt", 1024u64, 0u64, mut buf, mut stamp) == -7i64
+        }
+
+        // Listing skips links/junctions and FIFOs.
+        let n: i64 = SysC.msys_files_list_exports(gdir1, "alpha", "", 1024u32, 0u64, mut buf, mut stamp)
+        assert n > 0i64 && n <= 256i64
+        let txt: str = frt_str_of(buf[0u64..n.to_u64()])
+        assert txt.contains("\treal.txt\n")
+        assert !txt.contains("jdir") && !txt.contains("jleaf") && !txt.contains("jfile") && !txt.contains("pipe.txt")
+    }
+}

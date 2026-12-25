@@ -1,6 +1,8 @@
 // Stateless, symlink-refusing, read-only per-mod folder access for marrow.Files.
-// Confines every list and read to <game_dir>/config/<mod_id>/ without following
-// symlinks, junctions, or reparse points on <mod_id> or any child component.
+// Confines every list and read to <game_dir>/config/<mod_id>/ or
+// <game_dir>/exports/<mod_id>/ without following symlinks, junctions, or
+// reparse points on <mod_id> or any child component (and, for exports, on
+// the exports/ directory itself).
 
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
@@ -39,10 +41,12 @@
 #define MSYS_FILES_ERR_IO        (-5)
 #define MSYS_FILES_ERR_NOT_DIR   (-6)
 #define MSYS_FILES_ERR_NOT_FILE  (-7)
+#define MSYS_FILES_ERR_BAD_EXT   (-8)
 
-#define MSYS_FILES_MAX_GAME_DIR  3072u
-#define MSYS_FILES_MAX_MOD_ID    64u
-#define MSYS_FILES_MAX_REL_PATH  1024u
+#define MSYS_FILES_MAX_GAME_DIR     3072u
+#define MSYS_FILES_MAX_MOD_ID       64u
+#define MSYS_FILES_MAX_REL_PATH     1024u
+#define MSYS_FILES_MAX_EXPORT_DEPTH 32u
 #define MSYS_FILES_MAX_RAW_SCAN  65536u
 #define MSYS_FILES_WPATH_CAP     4352u
 #define MSYS_FILES_DIR_BUF_BYTES 65536u
@@ -189,6 +193,57 @@ static int msys_valid_rel_path(const uint8_t *rel, size_t n, int allow_empty) {
         }
     }
     return msys_valid_segment(rel + start, n - start);
+}
+
+static int msys_is_export_forbidden_char(uint8_t c) {
+    return c == (uint8_t)'<' || c == (uint8_t)'>' || c == (uint8_t)'"'
+        || c == (uint8_t)'|' || c == (uint8_t)'?' || c == (uint8_t)'*'
+        || c == (uint8_t)':' || c == (uint8_t)'\\';
+}
+
+static int msys_has_export_ext(const uint8_t *leaf, size_t n) {
+    if (n > 4u) {
+        const uint8_t *e4 = leaf + (n - 4u);
+        if (msys_eq_ci(e4, 4u, ".png", 4u)
+            || msys_eq_ci(e4, 4u, ".txt", 4u)
+            || msys_eq_ci(e4, 4u, ".csv", 4u)) {
+            return 1;
+        }
+    }
+    if (n > 5u && msys_eq_ci(leaf + (n - 5u), 5u, ".json", 5u)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int msys_validate_export_rel_path(const uint8_t *rel, size_t n, int allow_empty, int require_ext) {
+    if (!msys_valid_rel_path(rel, n, allow_empty)) return MSYS_FILES_ERR_BAD_PATH;
+    if (n == 0u) return require_ext ? MSYS_FILES_ERR_BAD_PATH : 0;
+    size_t leaf_start = 0u;
+    size_t depth = 1u;
+    for (size_t i = 0u; i < n; i++) {
+        uint8_t c = rel[i];
+        if (msys_is_export_forbidden_char(c)) return MSYS_FILES_ERR_BAD_PATH;
+        if (c == (uint8_t)'/') {
+            leaf_start = i + 1u;
+            depth += 1u;
+            if (depth > MSYS_FILES_MAX_EXPORT_DEPTH) return MSYS_FILES_ERR_BAD_PATH;
+        }
+    }
+    if (require_ext && !msys_has_export_ext(rel + leaf_start, n - leaf_start)) {
+        return MSYS_FILES_ERR_BAD_EXT;
+    }
+    return 0;
+}
+
+static int msys_valid_export_entry(const uint8_t *name, size_t n, char kind) {
+    if (n == 0u || n > MSYS_FILES_MAX_REL_PATH) return 0;
+    for (size_t i = 0u; i < n; i++) {
+        if (name[i] == (uint8_t)'/' || msys_is_export_forbidden_char(name[i])) return 0;
+    }
+    if (!msys_valid_segment(name, n)) return 0;
+    if (kind == 'f' && !msys_has_export_ext(name, n)) return 0;
+    return 1;
 }
 
 static int msys_valid_game_dir(const uint8_t *gdir, size_t n) {
@@ -507,26 +562,70 @@ static int msys_win_within_root(HANDLE h, const wchar_t *root_final, size_t root
     return cur_len == root_len || scratch[root_len] == L'\\';
 }
 
-// Opens <game_dir>\config\<mod_id> (nofollow) and populates wpath and root_final.
+static int msys_win_strict_child(
+    HANDLE h,
+    const wchar_t *parent_final,
+    size_t parent_len,
+    wchar_t *out_final,
+    size_t cap,
+    size_t *out_len
+) {
+    size_t cur_len = 0u;
+    if (!msys_win_get_final(h, out_final, cap, &cur_len)) return 0;
+    if (cur_len <= parent_len) return 0;
+    if (memcmp(out_final, parent_final, parent_len * sizeof(wchar_t)) != 0) return 0;
+    if (out_final[parent_len] != L'\\') return 0;
+    *out_len = cur_len;
+    return 1;
+}
+
+// Opens <game_dir>\config\<mod_id> or <game_dir>\exports\<mod_id> (nofollow) and
+// populates wpath and root_final. For exports, exports\ itself is also opened
+// nofollow and each opened handle is verified strictly inside its parent's final path.
 static int msys_win_open_mod_root(
     const uint8_t *gdir, size_t gdir_len,
     const uint8_t *mod_id, size_t mod_id_len,
+    int is_exports,
     DWORD root_access,
     wchar_t *wpath, size_t *wlen,
     wchar_t *root_final, size_t *root_final_len,
+    wchar_t *scratch,
     HANDLE *out_root
 ) {
     *out_root = INVALID_HANDLE_VALUE;
     if (!msys_win_init_gdir(wpath, MSYS_FILES_WPATH_CAP, wlen, gdir, gdir_len)) {
         return MSYS_FILES_ERR_BAD_PATH;
     }
-    if (!msys_win_append_utf8(wpath, MSYS_FILES_WPATH_CAP, wlen, (const uint8_t *)"config", 6u)) {
-        return MSYS_FILES_ERR_BAD_PATH;
+    int rc = 0;
+    size_t sub_final_len = 0u;
+    if (is_exports) {
+        HANDLE h_base = INVALID_HANDLE_VALUE;
+        rc = msys_win_open_dir(wpath, FILE_READ_ATTRIBUTES, 0, &h_base);
+        if (rc != 0) return rc;
+        size_t base_final_len = 0u;
+        int got_base = msys_win_get_final(h_base, root_final, MSYS_FILES_WPATH_CAP, &base_final_len);
+        (void)CloseHandle(h_base);
+        if (!got_base) return MSYS_FILES_ERR_IO;
+
+        if (!msys_win_append_utf8(wpath, MSYS_FILES_WPATH_CAP, wlen, (const uint8_t *)"exports", 7u)) {
+            return MSYS_FILES_ERR_BAD_PATH;
+        }
+        HANDLE h_exp = INVALID_HANDLE_VALUE;
+        rc = msys_win_open_dir(wpath, FILE_READ_ATTRIBUTES, 1, &h_exp);
+        if (rc != 0) return rc;
+        int inside_base = msys_win_strict_child(h_exp, root_final, base_final_len, scratch, MSYS_FILES_WPATH_CAP, &sub_final_len);
+        (void)CloseHandle(h_exp);
+        if (!inside_base) return MSYS_FILES_ERR_SYMLINK;
+        memcpy(root_final, scratch, (sub_final_len + 1u) * sizeof(wchar_t));
+    } else {
+        if (!msys_win_append_utf8(wpath, MSYS_FILES_WPATH_CAP, wlen, (const uint8_t *)"config", 6u)) {
+            return MSYS_FILES_ERR_BAD_PATH;
+        }
+        HANDLE h_cfg = INVALID_HANDLE_VALUE;
+        rc = msys_win_open_dir(wpath, FILE_READ_ATTRIBUTES, 0, &h_cfg);
+        if (rc != 0) return rc;
+        (void)CloseHandle(h_cfg);
     }
-    HANDLE h_cfg = INVALID_HANDLE_VALUE;
-    int rc = msys_win_open_dir(wpath, FILE_READ_ATTRIBUTES, 0, &h_cfg);
-    if (rc != 0) return rc;
-    (void)CloseHandle(h_cfg);
 
     if (!msys_win_append_utf8(wpath, MSYS_FILES_WPATH_CAP, wlen, mod_id, mod_id_len)) {
         return MSYS_FILES_ERR_BAD_PATH;
@@ -534,7 +633,15 @@ static int msys_win_open_mod_root(
     HANDLE h_root = INVALID_HANDLE_VALUE;
     rc = msys_win_open_dir(wpath, root_access, 1, &h_root);
     if (rc != 0) return rc;
-    if (!msys_win_get_final(h_root, root_final, MSYS_FILES_WPATH_CAP, root_final_len)) {
+    if (is_exports) {
+        size_t mod_final_len = 0u;
+        if (!msys_win_strict_child(h_root, root_final, sub_final_len, scratch, MSYS_FILES_WPATH_CAP, &mod_final_len)) {
+            (void)CloseHandle(h_root);
+            return MSYS_FILES_ERR_SYMLINK;
+        }
+        memcpy(root_final, scratch, (mod_final_len + 1u) * sizeof(wchar_t));
+        *root_final_len = mod_final_len;
+    } else if (!msys_win_get_final(h_root, root_final, MSYS_FILES_WPATH_CAP, root_final_len)) {
         (void)CloseHandle(h_root);
         return MSYS_FILES_ERR_IO;
     }
@@ -542,18 +649,24 @@ static int msys_win_open_mod_root(
     return 0;
 }
 
-int64_t msys_files_list(
+static int64_t msys_files_list_impl(
     const uint8_t *game_dir, size_t game_dir_len,
     const uint8_t *mod_id, size_t mod_id_len,
     const uint8_t *rel_dir, size_t rel_dir_len,
     uint32_t max_entries,
     uint64_t offset,
     uint8_t *out, size_t out_len,
-    uint64_t *stamp_out
+    uint64_t *stamp_out,
+    int is_exports
 ) {
     if (stamp_out) *stamp_out = 0u;
     if (out_len > 0u && !out) return MSYS_FILES_ERR_BAD_PATH;
-    if (!msys_valid_rel_path(rel_dir, rel_dir_len, 1)) return MSYS_FILES_ERR_BAD_PATH;
+    if (is_exports) {
+        int prc = msys_validate_export_rel_path(rel_dir, rel_dir_len, 1, 0);
+        if (prc != 0) return prc;
+    } else if (!msys_valid_rel_path(rel_dir, rel_dir_len, 1)) {
+        return MSYS_FILES_ERR_BAD_PATH;
+    }
     if (!msys_valid_mod_id(mod_id, mod_id_len)) return MSYS_FILES_ERR_BAD_PATH;
     int grc = msys_valid_game_dir(game_dir, game_dir_len);
     if (grc != 0) return grc;
@@ -569,9 +682,9 @@ int64_t msys_files_list(
     const DWORD list_access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     HANDLE h_root = INVALID_HANDLE_VALUE;
     int rc = msys_win_open_mod_root(
-        game_dir, game_dir_len, mod_id, mod_id_len,
+        game_dir, game_dir_len, mod_id, mod_id_len, is_exports,
         rel_dir_len == 0u ? list_access : FILE_READ_ATTRIBUTES,
-        wpath, &wlen, root_final, &root_final_len, &h_root
+        wpath, &wlen, root_final, &root_final_len, scratch, &h_root
     );
     if (rc != 0) {
         free(wbufs);
@@ -662,17 +775,19 @@ int64_t msys_files_list(
                     );
                     if (ulen > 0 && !msys_has_ctrl((const uint8_t *)name_utf8, (size_t)ulen)) {
                         char kind = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u ? 'd' : 'f';
-                        uint64_t sz = (kind == 'f' && fi->EndOfFile.QuadPart > 0)
-                            ? (uint64_t)fi->EndOfFile.QuadPart
-                            : 0u;
-                        uint64_t ft = fi->LastWriteTime.QuadPart > 0
-                            ? (uint64_t)fi->LastWriteTime.QuadPart
-                            : 0u;
-                        uint64_t mtime_ms = msys_win_ft_to_unix_ms(ft);
-                        int prc = msys_entries_push(&entries, max_entries, kind, sz, mtime_ms, name_utf8, (size_t)ulen);
-                        if (prc != 0) {
-                            result = prc;
-                            break;
+                        if (!is_exports || msys_valid_export_entry((const uint8_t *)name_utf8, (size_t)ulen, kind)) {
+                            uint64_t sz = (kind == 'f' && fi->EndOfFile.QuadPart > 0)
+                                ? (uint64_t)fi->EndOfFile.QuadPart
+                                : 0u;
+                            uint64_t ft = fi->LastWriteTime.QuadPart > 0
+                                ? (uint64_t)fi->LastWriteTime.QuadPart
+                                : 0u;
+                            uint64_t mtime_ms = msys_win_ft_to_unix_ms(ft);
+                            int prc = msys_entries_push(&entries, max_entries, kind, sz, mtime_ms, name_utf8, (size_t)ulen);
+                            if (prc != 0) {
+                                result = prc;
+                                break;
+                            }
                         }
                     }
                 }
@@ -699,18 +814,24 @@ int64_t msys_files_list(
     return result;
 }
 
-int64_t msys_files_read(
+static int64_t msys_files_read_impl(
     const uint8_t *game_dir, size_t game_dir_len,
     const uint8_t *mod_id, size_t mod_id_len,
     const uint8_t *rel_path, size_t rel_path_len,
     uint64_t max_bytes,
     uint64_t offset,
     uint8_t *out, size_t out_len,
-    uint64_t *stamp_out
+    uint64_t *stamp_out,
+    int is_exports
 ) {
     if (stamp_out) *stamp_out = 0u;
     if (out_len > 0u && !out) return MSYS_FILES_ERR_BAD_PATH;
-    if (!msys_valid_rel_path(rel_path, rel_path_len, 0)) return MSYS_FILES_ERR_BAD_PATH;
+    if (is_exports) {
+        int prc = msys_validate_export_rel_path(rel_path, rel_path_len, 0, 1);
+        if (prc != 0) return prc;
+    } else if (!msys_valid_rel_path(rel_path, rel_path_len, 0)) {
+        return MSYS_FILES_ERR_BAD_PATH;
+    }
     if (!msys_valid_mod_id(mod_id, mod_id_len)) return MSYS_FILES_ERR_BAD_PATH;
     int grc = msys_valid_game_dir(game_dir, game_dir_len);
     if (grc != 0) return grc;
@@ -726,9 +847,9 @@ int64_t msys_files_read(
 
     HANDLE h_root = INVALID_HANDLE_VALUE;
     int rc = msys_win_open_mod_root(
-        game_dir, game_dir_len, mod_id, mod_id_len,
+        game_dir, game_dir_len, mod_id, mod_id_len, is_exports,
         FILE_READ_ATTRIBUTES,
-        wpath, &wlen, root_final, &root_final_len, &h_root
+        wpath, &wlen, root_final, &root_final_len, scratch, &h_root
     );
     if (rc != 0) {
         free(wbufs);
@@ -993,6 +1114,7 @@ static int msys_posix_open_dir_nofollow(int parent_fd, const char *seg, int *out
 static int msys_posix_open_mod_root(
     const uint8_t *gdir, size_t gdir_len,
     const uint8_t *mod_id, size_t mod_id_len,
+    int is_exports,
     int *out_fd
 ) {
     *out_fd = -1;
@@ -1003,10 +1125,17 @@ static int msys_posix_open_mod_root(
     int gfd = open(gdir_c, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (gfd < 0) return msys_posix_map_err(errno);
 
-    int cfd = openat(gfd, "config", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    int cerr = errno;
-    (void)close(gfd);
-    if (cfd < 0) return msys_posix_map_err(cerr);
+    int cfd = -1;
+    if (is_exports) {
+        int src = msys_posix_open_dir_nofollow(gfd, "exports", &cfd);
+        (void)close(gfd);
+        if (src != 0) return src;
+    } else {
+        cfd = openat(gfd, "config", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int cerr = errno;
+        (void)close(gfd);
+        if (cfd < 0) return msys_posix_map_err(cerr);
+    }
 
     char mod_c[MSYS_FILES_MAX_MOD_ID + 1u];
     memcpy(mod_c, mod_id, mod_id_len);
@@ -1028,24 +1157,30 @@ static ssize_t msys_posix_read_retry(int fd, uint8_t *buf, size_t n) {
     }
 }
 
-int64_t msys_files_list(
+static int64_t msys_files_list_impl(
     const uint8_t *game_dir, size_t game_dir_len,
     const uint8_t *mod_id, size_t mod_id_len,
     const uint8_t *rel_dir, size_t rel_dir_len,
     uint32_t max_entries,
     uint64_t offset,
     uint8_t *out, size_t out_len,
-    uint64_t *stamp_out
+    uint64_t *stamp_out,
+    int is_exports
 ) {
     if (stamp_out) *stamp_out = 0u;
     if (out_len > 0u && !out) return MSYS_FILES_ERR_BAD_PATH;
-    if (!msys_valid_rel_path(rel_dir, rel_dir_len, 1)) return MSYS_FILES_ERR_BAD_PATH;
+    if (is_exports) {
+        int prc = msys_validate_export_rel_path(rel_dir, rel_dir_len, 1, 0);
+        if (prc != 0) return prc;
+    } else if (!msys_valid_rel_path(rel_dir, rel_dir_len, 1)) {
+        return MSYS_FILES_ERR_BAD_PATH;
+    }
     if (!msys_valid_mod_id(mod_id, mod_id_len)) return MSYS_FILES_ERR_BAD_PATH;
     int grc = msys_valid_game_dir(game_dir, game_dir_len);
     if (grc != 0) return grc;
 
     int cur_fd = -1;
-    int rc = msys_posix_open_mod_root(game_dir, game_dir_len, mod_id, mod_id_len, &cur_fd);
+    int rc = msys_posix_open_mod_root(game_dir, game_dir_len, mod_id, mod_id_len, is_exports, &cur_fd);
     if (rc != 0) return rc;
 
     char seg[MSYS_FILES_MAX_REL_PATH + 1u];
@@ -1117,6 +1252,9 @@ int64_t msys_files_list(
         } else {
             continue;
         }
+        if (is_exports && !msys_valid_export_entry((const uint8_t *)name, nlen, kind)) {
+            continue;
+        }
         uint64_t mtime_ms = msys_posix_mtime_ms(&st);
         int prc = msys_entries_push(&entries, max_entries, kind, sz, mtime_ms, name, nlen);
         if (prc != 0) {
@@ -1133,25 +1271,31 @@ int64_t msys_files_list(
     return result;
 }
 
-int64_t msys_files_read(
+static int64_t msys_files_read_impl(
     const uint8_t *game_dir, size_t game_dir_len,
     const uint8_t *mod_id, size_t mod_id_len,
     const uint8_t *rel_path, size_t rel_path_len,
     uint64_t max_bytes,
     uint64_t offset,
     uint8_t *out, size_t out_len,
-    uint64_t *stamp_out
+    uint64_t *stamp_out,
+    int is_exports
 ) {
     if (stamp_out) *stamp_out = 0u;
     if (out_len > 0u && !out) return MSYS_FILES_ERR_BAD_PATH;
-    if (!msys_valid_rel_path(rel_path, rel_path_len, 0)) return MSYS_FILES_ERR_BAD_PATH;
+    if (is_exports) {
+        int prc = msys_validate_export_rel_path(rel_path, rel_path_len, 0, 1);
+        if (prc != 0) return prc;
+    } else if (!msys_valid_rel_path(rel_path, rel_path_len, 0)) {
+        return MSYS_FILES_ERR_BAD_PATH;
+    }
     if (!msys_valid_mod_id(mod_id, mod_id_len)) return MSYS_FILES_ERR_BAD_PATH;
     int grc = msys_valid_game_dir(game_dir, game_dir_len);
     if (grc != 0) return grc;
     if (max_bytes > (uint64_t)INT64_MAX) max_bytes = (uint64_t)INT64_MAX;
 
     int cur_fd = -1;
-    int rc = msys_posix_open_mod_root(game_dir, game_dir_len, mod_id, mod_id_len, &cur_fd);
+    int rc = msys_posix_open_mod_root(game_dir, game_dir_len, mod_id, mod_id_len, is_exports, &cur_fd);
     if (rc != 0) return rc;
 
     char seg[MSYS_FILES_MAX_REL_PATH + 1u];
@@ -1297,3 +1441,63 @@ done:
 }
 
 #endif
+
+int64_t msys_files_list(
+    const uint8_t *game_dir, size_t game_dir_len,
+    const uint8_t *mod_id, size_t mod_id_len,
+    const uint8_t *rel_dir, size_t rel_dir_len,
+    uint32_t max_entries,
+    uint64_t offset,
+    uint8_t *out, size_t out_len,
+    uint64_t *stamp_out
+) {
+    return msys_files_list_impl(
+        game_dir, game_dir_len, mod_id, mod_id_len, rel_dir, rel_dir_len,
+        max_entries, offset, out, out_len, stamp_out, 0
+    );
+}
+
+int64_t msys_files_read(
+    const uint8_t *game_dir, size_t game_dir_len,
+    const uint8_t *mod_id, size_t mod_id_len,
+    const uint8_t *rel_path, size_t rel_path_len,
+    uint64_t max_bytes,
+    uint64_t offset,
+    uint8_t *out, size_t out_len,
+    uint64_t *stamp_out
+) {
+    return msys_files_read_impl(
+        game_dir, game_dir_len, mod_id, mod_id_len, rel_path, rel_path_len,
+        max_bytes, offset, out, out_len, stamp_out, 0
+    );
+}
+
+int64_t msys_files_list_exports(
+    const uint8_t *game_dir, size_t game_dir_len,
+    const uint8_t *mod_id, size_t mod_id_len,
+    const uint8_t *rel_dir, size_t rel_dir_len,
+    uint32_t max_entries,
+    uint64_t offset,
+    uint8_t *out, size_t out_len,
+    uint64_t *stamp_out
+) {
+    return msys_files_list_impl(
+        game_dir, game_dir_len, mod_id, mod_id_len, rel_dir, rel_dir_len,
+        max_entries, offset, out, out_len, stamp_out, 1
+    );
+}
+
+int64_t msys_files_read_export(
+    const uint8_t *game_dir, size_t game_dir_len,
+    const uint8_t *mod_id, size_t mod_id_len,
+    const uint8_t *rel_path, size_t rel_path_len,
+    uint64_t max_bytes,
+    uint64_t offset,
+    uint8_t *out, size_t out_len,
+    uint64_t *stamp_out
+) {
+    return msys_files_read_impl(
+        game_dir, game_dir_len, mod_id, mod_id_len, rel_path, rel_path_len,
+        max_bytes, offset, out, out_len, stamp_out, 1
+    );
+}

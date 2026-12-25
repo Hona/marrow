@@ -75,7 +75,52 @@ pub fn files_has_png_magic(bytes: [u8]) -> bool {
         && bytes[7u64] == 0x0Au8
 }
 
-/// Validates a `Files.write_export` relative path and allowlisted extension (`.png`, `.json`, `.txt`, `.csv`).
+@budget(max_heap_allocs: 0)
+priv fn me_export_leaf_start(raw: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .Some(0u64)
+    }
+    let leaf_start: u64 = 0u64
+    let depth: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' || c == ':' || c == '\\' {
+            return .None
+        }
+        if c == '/' {
+            leaf_start = i + 1u64
+            depth += 1u64
+            if depth > 32u64 {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    .Some(leaf_start)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn me_has_export_ext(leaf: [u8]) -> bool {
+    (leaf.len() > 4u64 && (me_ends_with_ascii_ci(leaf, ".png") || me_ends_with_ascii_ci(leaf, ".txt") || me_ends_with_ascii_ci(leaf, ".csv")))
+        || (leaf.len() > 5u64 && me_ends_with_ascii_ci(leaf, ".json"))
+}
+
+/// Returns `true` when `dir` is a safe relative directory path for `Files.list_exports`
+/// (`""` selects `<gameDir>/exports/<mod_id>/`). Enforces `files_is_valid_rel_path`,
+/// rejects `<>:"|?*\`, and caps segment depth at `32`.
+@budget(max_heap_allocs: 0)
+pub fn files_is_valid_export_dir(dir: str) -> bool {
+    if !files_is_valid_rel_path(dir, true) {
+        return false
+    }
+    let raw: [u8] = dir
+    me_export_leaf_start(raw).is_some()
+}
+
+/// Validates a `Files.write_export` or `Files.read_export` relative path and allowlisted
+/// extension (`.png`, `.json`, `.txt`, `.csv`).
 /// Returns `FILES_EXPORT_OK`, `FILES_EXPORT_ERR_BAD_PATH`, or `FILES_EXPORT_ERR_BAD_EXT`.
 @budget(max_heap_allocs: 0)
 pub fn files_validate_export_path(rel_path: str) -> i32 {
@@ -83,28 +128,10 @@ pub fn files_validate_export_path(rel_path: str) -> i32 {
         return FILES_EXPORT_ERR_BAD_PATH
     }
     let raw: [u8] = rel_path
-    let n: u64 = raw.len()
-    let leaf_start: u64 = 0u64
-    let depth: u64 = 1u64
-    let i: u64 = 0u64
-    while i < n {
-        let c: u8 = raw[i]
-        if c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' || c == ':' || c == '\\' {
-            return FILES_EXPORT_ERR_BAD_PATH
-        }
-        if c == '/' {
-            leaf_start = i + 1u64
-            depth += 1u64
-            if depth > 32u64 {
-                return FILES_EXPORT_ERR_BAD_PATH
-            }
-        }
-        i += 1u64
+    let .Some(leaf_start) = me_export_leaf_start(raw) else {
+        return FILES_EXPORT_ERR_BAD_PATH
     }
-    let leaf: [u8] = raw[leaf_start..n]
-    let ok_ext: bool = (leaf.len() > 4u64 && (me_ends_with_ascii_ci(leaf, ".png") || me_ends_with_ascii_ci(leaf, ".txt") || me_ends_with_ascii_ci(leaf, ".csv")))
-        || (leaf.len() > 5u64 && me_ends_with_ascii_ci(leaf, ".json"))
-    if !ok_ext {
+    if !me_has_export_ext(raw[leaf_start..raw.len()]) {
         return FILES_EXPORT_ERR_BAD_EXT
     }
     FILES_EXPORT_OK
@@ -509,6 +536,12 @@ pub fn sim_files_write_export_locked(mut me: SimMediaExtrasState, slot: u32, rel
     let i: u64 = 0u64
     while i < me.exports.len() {
         if me.exports[i].owner_slot == slot {
+            if me_is_strict_ancestor(me.exports[i].rel_path, rel_path) {
+                return FILES_EXPORT_ERR_NOT_DIR
+            }
+            if me_is_strict_ancestor(rel_path, me.exports[i].rel_path) {
+                return FILES_EXPORT_ERR_NOT_FILE
+            }
             cur_files += 1u32
             cur_bytes += me.exports[i].bytes.len()
             if me.exports[i].rel_path == rel_path {
@@ -535,6 +568,153 @@ pub fn sim_files_write_export_locked(mut me: SimMediaExtrasState, slot: u32, rel
         me.exports.push(SimExportFile { owner_slot: slot, rel_path: rel_path.clone(), bytes: move copy })
     }
     FILES_EXPORT_OK
+}
+
+@budget(max_heap_allocs: 0)
+priv fn me_is_strict_ancestor(anc: str, path: str) -> bool {
+    anc.len() > 0u64
+        && path.len() > anc.len()
+        && path.starts_with(anc)
+        && path.byte(anc.len()) == '/'
+}
+
+/// Lists direct allowlisted export files and subdirectories under `dir` (`""` is the mod's
+/// export root) in `me` for `slot`, sorted by UTF-8 byte order as
+/// `<kind>\t<size>\t0\t<name>\n`. Returns a negative `FILES_ERR_*` code on failure.
+pub fn sim_files_list_exports_locked(me: SimMediaExtrasState, slot: u32, dir: str) -> Result<Vec<u8>, i64> {
+    if !files_is_valid_export_dir(dir) {
+        return .Err(FILES_ERR_BAD_PATH)
+    }
+    let names: Vec<str> = Vec.new<str>()
+    let is_dirs: Vec<bool> = Vec.new<bool>()
+    let sizes: Vec<u64> = Vec.new<u64>()
+    let dir_exists: bool = false
+    let rest_start: u64 = if dir.len() == 0u64 { 0u64 } else { dir.len() + 1u64 }
+    let i: u64 = 0u64
+    while i < me.exports.len() {
+        if me.exports[i].owner_slot == slot {
+            let in_dir: bool = if dir.len() == 0u64 {
+                true
+            } else if me.exports[i].rel_path == dir || me_is_strict_ancestor(me.exports[i].rel_path, dir) {
+                return .Err(FILES_ERR_NOT_DIR)
+            } else {
+                me_is_strict_ancestor(dir, me.exports[i].rel_path)
+            }
+            if in_dir {
+                dir_exists = true
+                let ep_len: u64 = me.exports[i].rel_path.len()
+                let slash: u64 = rest_start
+                while slash < ep_len && me.exports[i].rel_path.byte(slash) != '/' {
+                    slash += 1u64
+                }
+                let child_is_dir: bool = slash < ep_len
+                let child: str = me.exports[i].rel_path[rest_start..slash].clone()
+                let valid_entry: bool = if child_is_dir {
+                    child.len() > 0u64 && files_is_valid_export_dir(child)
+                } else {
+                    files_validate_export_path(child) == FILES_EXPORT_OK
+                }
+                if valid_entry && !names.contains(child) {
+                    if names.len() >= FILES_MAX_LIST_ENTRIES.to_u64() {
+                        return .Err(FILES_ERR_TOO_LARGE)
+                    }
+                    let sz: u64 = if child_is_dir { 0u64 } else { me.exports[i].bytes.len() }
+                    names.push(move child)
+                    is_dirs.push(child_is_dir)
+                    sizes.push(sz)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !dir_exists {
+        return .Err(FILES_ERR_NOT_FOUND)
+    }
+    // Insertion sort over at most 1,024 entries in deterministic UTF-8 byte order.
+    let order: Vec<u64> = Vec.with_capacity<u64>(names.len())
+    let oi: u64 = 0u64
+    while oi < names.len() {
+        order.push(oi)
+        let j: u64 = oi
+        while j > 0u64 && sim_files_str_cmp(names[order[j]], names[order[j - 1u64]]) == .Less {
+            let tmp: u64 = order[j - 1u64]
+            order[j - 1u64] = order[j]
+            order[j] = tmp
+            j -= 1u64
+        }
+        oi += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < order.len() {
+        let ei: u64 = order[k]
+        b.push_byte(if is_dirs[ei] { 'd' } else { 'f' })
+        b.push_byte('\t')
+        b.push_u64(sizes[ei])
+        b.push_byte('\t')
+        b.push_u64(0u64)
+        b.push_byte('\t')
+        b.push_str(names[ei])
+        b.push_byte('\n')
+        k += 1u64
+    }
+    .Ok(std.bytes.Bytes.into_vec(move b))
+}
+
+/// Reads `[offset..min(total, offset + out_cap))` of an exported file in `me` for `slot`,
+/// returning `(total_bytes, fnv1a_stamp, chunk)` or a negative `FILES_ERR_*` code.
+pub fn sim_files_read_export_locked(
+    me: SimMediaExtrasState,
+    slot: u32,
+    path: str,
+    offset: u64,
+    out_cap: u64,
+) -> Result<(u64, u64, Vec<u8>), i64> {
+    let prc: i32 = files_validate_export_path(path)
+    if prc != FILES_EXPORT_OK {
+        return .Err(prc.to_i64())
+    }
+    let found: Option<u64> = .None
+    let is_dir: bool = false
+    let i: u64 = 0u64
+    while i < me.exports.len() {
+        if me.exports[i].owner_slot == slot {
+            if me_is_strict_ancestor(me.exports[i].rel_path, path) {
+                return .Err(FILES_ERR_NOT_DIR)
+            }
+            if me_is_strict_ancestor(path, me.exports[i].rel_path) {
+                is_dir = true
+            } else if me.exports[i].rel_path == path {
+                found = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    if is_dir {
+        return .Err(FILES_ERR_NOT_FILE)
+    }
+    let .Some(idx) = found else {
+        return .Err(FILES_ERR_NOT_FOUND)
+    }
+    let total: u64 = me.exports[idx].bytes.len()
+    if total > FILES_MAX_EXPORT_BYTES {
+        return .Err(FILES_ERR_TOO_LARGE)
+    }
+    let stamp: u64 = prim.fnv1a_u64(me.exports[idx].bytes.view_of())
+    let clen: u64 = if offset >= total {
+        0u64
+    } else if total - offset < out_cap {
+        total - offset
+    } else {
+        out_cap
+    }
+    let chunk: Vec<u8> = Vec.with_capacity<u8>(clen)
+    let ci: u64 = 0u64
+    while ci < clen {
+        chunk.push(me.exports[idx].bytes[offset + ci])
+        ci += 1u64
+    }
+    .Ok((total, stamp, move chunk))
 }
 
 /// Applies `Gpu.set_held_canvas` into `me` for `slot` (caller verifies `sim_gpu_can_bind`).

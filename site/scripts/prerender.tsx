@@ -348,7 +348,7 @@ function buildLlmsTxt(): string {
 - Runtime metadata & release list: ${ORIGIN}/registry/v1/runtime.json
 
 ## Public SDK v3 (\`packages/sdk\`, package \`marrow\`)
-17-service capability-split, side-scoped mod SDK v3 (707 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
+17-service capability-split, side-scoped mod SDK v3 (709 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
 1. \`marrow.Core\`: timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.
 2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, active modifier keys, and typed open-screen mouse events (\`screen_mouse_event\`).
 3. \`marrow.Assets\`: read-only pack assets, localization lookup, and asset existence probes.
@@ -364,7 +364,7 @@ function buildLlmsTxt(): string {
 13. \`marrow.MenuWrite\` (client-only): queued open-menu slot clicks, buttons, recipe placement, merchant trade selection, anvil item renaming, quick-craft drag cancel, same-event continuation, and bundle item selection.
 14. \`marrow.Audio\` (client-only): streamed 48 kHz mono i16 PCM playback scaled by vanilla Master and each stream's selected category slider (Voice/Speech by default).
 15. \`marrow.Mic\` (client-only): 48 kHz mono i16 PCM microphone capture with per-mod holds and independent read cursors.
-16. \`marrow.Files\` (client-only): stateless read-only listing and reading of player-edited files under \`<gameDir>/config/<mod_id>/\` (1 MiB file cap, 1,024-entry cap, no symlinks or junctions).
+16. \`marrow.Files\` (client-only): stateless read-only listing and reading of player-edited files under \`<gameDir>/config/<mod_id>/\` (1 MiB file cap, 1,024-entry cap) plus sandboxed \`.png\`/\`.json\`/\`.txt\`/\`.csv\` export write, list, and read-back under \`<gameDir>/exports/<mod_id>/\` (4 MiB file cap, 1,024-entry list cap, no symlinks or junctions).
 17. \`marrow.Cache\`: async, rebuildable, CRC-32-checked 256-shard \`MCH1\` per-world disk cache under \`<gameDir>/.marrow/mod-cache/<mod_id>/<world_key>/\` (4 MiB entry cap, 1 GiB per mod/world and 4 GiB total defaults, 2 GiB free-disk floor, no symlinks or junctions).
 18. \`marrow.SimHost\`: deterministic in-memory test layer providing all 17 SDK v3 services without a JVM.
 

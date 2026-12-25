@@ -299,6 +299,47 @@ pub shareable extern service SysC {
         mut stamp_out: u64,
     ) -> i64 = "msys_files_read"
 
+    /// Lists direct allowlisted regular files (`.png`, `.json`, `.txt`, `.csv`) and
+    /// subdirectories of `<game_dir>/exports/<mod_id>/<rel_dir>` (`rel_dir == ""` selects
+    /// `<game_dir>/exports/<mod_id>`), sorted by UTF-8 byte order as
+    /// `<kind>\t<size>\t<mtime_ms>\t<name>\n` (`f` or `d`). Refuses symlinks, junctions,
+    /// and reparse points on `exports`, `<mod_id>`, and every segment of `rel_dir`, and
+    /// skips links, special files, unsafe/reserved names, and non-allowlisted files
+    /// (including uncommitted `.part` temp files). Enforces `rel_dir` depth `<= 32` and
+    /// rejects `<>:"|?*\`. Copies `[offset..min(total, offset + out.len()))` into `out`,
+    /// writes the 64-bit FNV-1a listing stamp to `stamp_out`, and returns `total` (`>= 0`)
+    /// or a negative code (`-1` not found, `-2` bad path or `mod_id`, `-3` more than
+    /// `max_entries`, `-4` symlink/reparse point, `-5` I/O, `-6` not a dir).
+    fn msys_files_list_exports(
+        game_dir: [u8],
+        mod_id: [u8],
+        rel_dir: [u8],
+        max_entries: u32,
+        offset: u64,
+        mut out: [u8],
+        mut stamp_out: u64,
+    ) -> i64 = "msys_files_list_exports"
+
+    /// Reads an allowlisted regular file (`.png`, `.json`, `.txt`, `.csv`, non-empty stem)
+    /// at `<game_dir>/exports/<mod_id>/<rel_path>` without following symlinks, junctions,
+    /// or reparse points on `exports`, `<mod_id>`, or any intermediate or leaf component.
+    /// Enforces depth `<= 32`, rejects `<>:"|?*\`, refuses files larger than `max_bytes`
+    /// (checked via stat, actual read, EOF probe, and post-read stat), and refuses
+    /// non-regular files. Copies `[offset..min(total, offset + out.len()))` into `out`,
+    /// writes the 64-bit file identity/size/mtime stamp to `stamp_out`, and returns `total`
+    /// (`>= 0`) or a negative code (`-1` not found, `-2` bad path or `mod_id`, `-3` too
+    /// large, `-4` symlink/reparse point, `-5` I/O or concurrent change, `-6` intermediate
+    /// not a dir, `-7` leaf not a regular file, `-8` disallowed extension).
+    fn msys_files_read_export(
+        game_dir: [u8],
+        mod_id: [u8],
+        rel_path: [u8],
+        max_bytes: u64,
+        offset: u64,
+        mut out: [u8],
+        mut stamp_out: u64,
+    ) -> i64 = "msys_files_read_export"
+
     // -----------------------------------------------------------------------
     // Async, symlink-refusing, CRC-32-checked per-world mod cache (msys_cache_*)
     // -----------------------------------------------------------------------

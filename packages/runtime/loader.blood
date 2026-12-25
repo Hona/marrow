@@ -11047,6 +11047,73 @@ priv fn svc_resolve_files_mod_id(b: HostBridge, mod_slot: u32) -> str {
     ""
 }
 
+priv fn svc_files_sys_call(
+    is_exports: bool,
+    is_list: bool,
+    game_dir: str,
+    mod_id: str,
+    rel: str,
+    offset: u64,
+    mut buf: [u8],
+    mut stamp: u64,
+) -> i64 needs { sys.SysC } {
+    if is_exports {
+        if is_list {
+            sys.SysC.msys_files_list_exports(game_dir, mod_id, rel, marrow.FILES_MAX_LIST_ENTRIES, offset, mut buf, mut stamp)
+        } else {
+            sys.SysC.msys_files_read_export(game_dir, mod_id, rel, marrow.FILES_MAX_EXPORT_BYTES, offset, mut buf, mut stamp)
+        }
+    } else if is_list {
+        sys.SysC.msys_files_list(game_dir, mod_id, rel, marrow.FILES_MAX_LIST_ENTRIES, offset, mut buf, mut stamp)
+    } else {
+        sys.SysC.msys_files_read(game_dir, mod_id, rel, marrow.FILES_MAX_FILE_BYTES, offset, mut buf, mut stamp)
+    }
+}
+
+priv fn svc_dispatch_files_export_offline(
+    bh: u64,
+    mod_slot: u32,
+    is_list: bool,
+    rel: str,
+    offset: u64,
+    want: u64,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    let empty: [u8; 0] = []
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if is_list {
+        let res: Result<Vec<u8>, i64> = marrow.sim_files_list_exports_locked(b_sl[0u64].sim.media_extras, mod_slot, rel)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match res {
+            .Err { error } => svc_reply_files_chunk(out_ptr, out_cap, error, 0u64, empty),
+            .Ok { value } => {
+                let total_u: u64 = value.len()
+                let stamp: u64 = prim.fnv1a_u64(value.view_of())
+                let clen: u64 = if offset >= total_u {
+                    0u64
+                } else if total_u - offset < want {
+                    total_u - offset
+                } else {
+                    want
+                }
+                if clen == 0u64 {
+                    svc_reply_files_chunk(out_ptr, out_cap, total_u.to_i64(), stamp, empty)
+                } else {
+                    svc_reply_files_chunk(out_ptr, out_cap, total_u.to_i64(), stamp, value.view_of()[offset..(offset + clen)])
+                }
+            },
+        }
+    }
+    let res: Result<(u64, u64, Vec<u8>), i64> = marrow.sim_files_read_export_locked(b_sl[0u64].sim.media_extras, mod_slot, rel, offset, want)
+    rt_box_put<HostBridge>(bh, move b_bx)
+    match res {
+        .Err { error } => svc_reply_files_chunk(out_ptr, out_cap, error, 0u64, empty),
+        .Ok { value } => svc_reply_files_chunk(out_ptr, out_cap, value.0.to_i64(), value.1, value.2.view_of()),
+    }
+}
+
 priv fn svc_dispatch_files(
     bh: u64,
     mod_slot: u32,
@@ -11061,10 +11128,14 @@ priv fn svc_dispatch_files(
     if op == marrow.OP_FILES_WRITE_EXPORT {
         return svc_dispatch_files_write_export(bh, mod_slot, in_bytes, out_ptr, out_cap)
     }
-    let is_list: bool = if op == marrow.OP_FILES_LIST {
-        true
+    let (is_list, is_exports): (bool, bool) = if op == marrow.OP_FILES_LIST {
+        (true, false)
     } else if op == marrow.OP_FILES_READ {
-        false
+        (false, false)
+    } else if op == marrow.OP_FILES_LIST_EXPORTS {
+        (true, true)
+    } else if op == marrow.OP_FILES_READ_EXPORT {
+        (false, true)
     } else {
         return abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -11090,12 +11161,13 @@ priv fn svc_dispatch_files(
         rt_box_put<HostBridge>(bh, move b_bx)
         return abi_vtable.SVC_ERR_DENIED
     }
+    let offline: bool = b_sl[0u64].frame_addr == 0u64 && b_sl[0u64].host_sync_call_fn == 0u64
     let game_dir: str = b_sl[0u64].game_dir.clone()
     let mod_id: str = svc_resolve_files_mod_id(b_sl[0u64], mod_slot)
     rt_box_put<HostBridge>(bh, move b_bx)
 
     let empty: [u8; 0] = []
-    if plen > marrow.FILES_MAX_PATH_BYTES {
+    if plen > marrow.FILES_MAX_PATH_BYTES || !marrow.files_is_valid_mod_id(mod_id) {
         return svc_reply_files_chunk(out_ptr, out_cap, marrow.FILES_ERR_BAD_PATH, 0u64, empty)
     }
     let rel_opt: Option<str> = try {
@@ -11106,24 +11178,35 @@ priv fn svc_dispatch_files(
     let .Some(rel) = rel_opt else {
         return svc_reply_files_chunk(out_ptr, out_cap, marrow.FILES_ERR_BAD_PATH, 0u64, empty)
     }
-    if !marrow.files_is_valid_rel_path(rel, is_list) || !marrow.files_is_valid_mod_id(mod_id) {
+    if is_exports {
+        if is_list {
+            if !marrow.files_is_valid_export_dir(rel) {
+                return svc_reply_files_chunk(out_ptr, out_cap, marrow.FILES_ERR_BAD_PATH, 0u64, empty)
+            }
+        } else {
+            let prc: i32 = marrow.files_validate_export_path(rel)
+            if prc != marrow.FILES_EXPORT_OK {
+                return svc_reply_files_chunk(out_ptr, out_cap, prc.to_i64(), 0u64, empty)
+            }
+        }
+    } else if !marrow.files_is_valid_rel_path(rel, is_list) {
         return svc_reply_files_chunk(out_ptr, out_cap, marrow.FILES_ERR_BAD_PATH, 0u64, empty)
-    }
-    if game_dir.len() == 0u64 {
-        return svc_reply_files_chunk(out_ptr, out_cap, marrow.FILES_ERR_NOT_FOUND, 0u64, empty)
     }
 
     let fit: u64 = out_cap.to_u64() - marrow.FILES_WIRE_RESP_HDR_BYTES
     let want0: u64 = if req_max < fit { req_max } else { fit }
     let want: u64 = if want0 < marrow.FILES_WIRE_MAX_CHUNK_BYTES { want0 } else { marrow.FILES_WIRE_MAX_CHUNK_BYTES }
+    if game_dir.len() == 0u64 {
+        if is_exports && offline {
+            return svc_dispatch_files_export_offline(bh, mod_slot, is_list, rel, offset, want, out_ptr, out_cap)
+        }
+        return svc_reply_files_chunk(out_ptr, out_cap, marrow.FILES_ERR_NOT_FOUND, 0u64, empty)
+    }
+
     let stamp: u64 = 0u64
     if want <= 4096u64 {
         let stack_buf: [u8; 4096] = [0u8; 4096]
-        let rc: i64 = if is_list {
-            sys.SysC.msys_files_list(game_dir, mod_id, rel, marrow.FILES_MAX_LIST_ENTRIES, offset, mut stack_buf[0u64..want], mut stamp)
-        } else {
-            sys.SysC.msys_files_read(game_dir, mod_id, rel, marrow.FILES_MAX_FILE_BYTES, offset, mut stack_buf[0u64..want], mut stamp)
-        }
+        let rc: i64 = svc_files_sys_call(is_exports, is_list, game_dir, mod_id, rel, offset, mut stack_buf[0u64..want], mut stamp)
         if rc < 0i64 {
             return svc_reply_files_chunk(out_ptr, out_cap, rc, 0u64, empty)
         }
@@ -11138,11 +11221,7 @@ priv fn svc_dispatch_files(
         return svc_reply_files_chunk(out_ptr, out_cap, rc, stamp, stack_buf[0u64..clen])
     }
     let heap_buf: Vec<u8> = Vec.filled<u8>(want, 0u8)
-    let rc: i64 = if is_list {
-        sys.SysC.msys_files_list(game_dir, mod_id, rel, marrow.FILES_MAX_LIST_ENTRIES, offset, mut heap_buf.view_of_mut(), mut stamp)
-    } else {
-        sys.SysC.msys_files_read(game_dir, mod_id, rel, marrow.FILES_MAX_FILE_BYTES, offset, mut heap_buf.view_of_mut(), mut stamp)
-    }
+    let rc: i64 = svc_files_sys_call(is_exports, is_list, game_dir, mod_id, rel, offset, mut heap_buf.view_of_mut(), mut stamp)
     if rc < 0i64 {
         return svc_reply_files_chunk(out_ptr, out_cap, rc, 0u64, empty)
     }

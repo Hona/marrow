@@ -1309,6 +1309,8 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         let out: [u8; 8] = [0u8; 8]
                         assert Files.list("", mut out) == FILES_ERR_IO
                         assert Files.read("a.txt", mut out) == FILES_ERR_IO
+                        assert Files.list_exports("", mut out) == FILES_ERR_IO
+                        assert Files.read_export("a.txt", mut out) == FILES_ERR_IO
                     },
                     16u32 => {
                         let out: [u8; 8] = [0u8; 8]
