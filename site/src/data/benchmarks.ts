@@ -529,15 +529,19 @@ export const UNSHADED_REF_CAPTURE = {
     0.0001,
 } as const;
 
-export type ShaderBenchResId = "1080p" | "1440p-uw";
+export type ShaderBenchResId = "1080p" | "1440p-uw" | "m4-1080p";
 export type ShaderZipPackId = "compr" | "compu" | "bsl" | "makeup";
 
 export interface ShaderArmMetrics {
   readonly avgFps: number;
   readonly medFps: number;
   readonly p1LowFps: number;
-  readonly vramPeakMib: number;
-  readonly fpsPerWatt: number;
+  readonly vramPeakMib: number | null;
+  readonly fpsPerWatt: number | null;
+  /** macOS /usr/bin/time -l per-process peak memory footprint (incl. JVM heap + unified GPU memory). */
+  readonly footprintPeakMib?: number;
+  /** Median world join time in milliseconds (warm Metal shader cache on Apple M4). */
+  readonly joinMs?: number;
   readonly validTrials: number;
   readonly totalTrials: number;
 }
@@ -566,18 +570,38 @@ export interface ShaderBenchSuite {
   readonly label: string;
   readonly receiptFile: string;
   readonly validSummary: string;
+  readonly irisRowLabel: string;
+  readonly marrowRowLabel: string;
+  readonly irisBackendLabel: string;
+  readonly marrowBackendLabel: string;
+  readonly solsticeSrc: string;
+  readonly compuIrisSrc: string;
+  /** True when the vanilla baseline still in Native HDR is the S1_water Vulkan reference capture. */
+  readonly vanillaIsRef?: boolean;
+  readonly captureNote: string;
+  readonly caption: string;
   readonly zipPairs: readonly ShaderZipBenchPair[];
   readonly nativeRows: readonly NativeShaderBenchRow[];
 }
 
-// Exact median-of-valid-trials values from tests/bench/receipts/mc264_adais_{1080p,1440p_uw}_bloodstream_v2.json.
-// VRAM is Windows PDH per-process dedicated GPU memory peak (pdh_vram_peak_mib).
+// Exact median-of-valid-trials values from tests/bench/receipts/mc264_adais_{1080p,1440p_uw}_bloodstream_v2.json
+// and tests/bench/receipts/mc264_air_1080p_bloodstream_v2.json.
+// Windows VRAM is PDH per-process dedicated GPU memory peak (pdh_vram_peak_mib);
+// macOS footprint is /usr/bin/time -l peak memory footprint (footprint_peak_mib).
 export const MC264_SHADER_SUITES: Record<ShaderBenchResId, ShaderBenchSuite> = {
   "1080p": {
     "id": "1080p",
-    "label": "1920x1080",
+    "label": "5070 Ti · 1080p",
     "receiptFile": "mc264_adais_1080p_bloodstream_v2.json",
     "validSummary": "66/66 valid (3/3 per arm)",
+    "irisRowLabel": "Iris 1.12.5 + Sodium 0.9.4",
+    "marrowRowLabel": "Marrow + Vessel + Bloodstream",
+    "irisBackendLabel": "Vulkan",
+    "marrowBackendLabel": "Vulkan",
+    "solsticeSrc": "/media/bs-v2-solstice.webp",
+    "compuIrisSrc": "/media/bs-264-compu-iris.webp",
+    "captureNote": "",
+    "caption": "RTX 5070 Ti (NVIDIA 617.42) · Ryzen 9 9950X3D · MC 26.4.1 Vulkan · S1_water (seed 2641) · 1920x1080 · RD 12 · 10 s sample · 3-trial interleaved snake (66/66 valid (3/3 per arm)) · strict idle gate · ZGC 4 GiB · PDH peak VRAM · commit ef6011b6 (built from af2c591b). All 7 Iris packs default colored blocklight OFF; Mellow defaults shadows/SSAO/TAA/god rays OFF; BSZP v1 .zip runner omits entity shadows and behind-camera shadow compilation (Complementary skips 5-MRT gbuffers_entities_translucent).",
     "zipPairs": [
       {
         "id": "compr",
@@ -861,9 +885,17 @@ export const MC264_SHADER_SUITES: Record<ShaderBenchResId, ShaderBenchSuite> = {
   },
   "1440p-uw": {
     "id": "1440p-uw",
-    "label": "3440x1440",
+    "label": "5070 Ti · 3440x1440",
     "receiptFile": "mc264_adais_1440p_uw_bloodstream_v2.json",
     "validSummary": "42/42 valid (3/3 per arm)",
+    "irisRowLabel": "Iris 1.12.5 + Sodium 0.9.4",
+    "marrowRowLabel": "Marrow + Vessel + Bloodstream",
+    "irisBackendLabel": "Vulkan",
+    "marrowBackendLabel": "Vulkan",
+    "solsticeSrc": "/media/bs-v2-solstice.webp",
+    "compuIrisSrc": "/media/bs-264-compu-iris.webp",
+    "captureNote": " · 1080p capture",
+    "caption": "RTX 5070 Ti (NVIDIA 617.42) · Ryzen 9 9950X3D · MC 26.4.1 Vulkan · S1_water (seed 2641) · 3440x1440 · RD 12 · 10 s sample · 3-trial interleaved snake (42/42 valid (3/3 per arm)) · strict idle gate · ZGC 4 GiB · PDH peak VRAM · commit ef6011b6 (built from af2c591b). All 7 Iris packs default colored blocklight OFF; Mellow defaults shadows/SSAO/TAA/god rays OFF; BSZP v1 .zip runner omits entity shadows and behind-camera shadow compilation (Complementary skips 5-MRT gbuffers_entities_translucent).",
     "zipPairs": [
       {
         "id": "compr",
@@ -1084,7 +1116,234 @@ export const MC264_SHADER_SUITES: Record<ShaderBenchResId, ShaderBenchSuite> = {
         "totalTrials": 3
       }
     ]
+  },
+  "m4-1080p": {
+    "id": "m4-1080p",
+    "label": "Apple M4 · 1080p",
+    "receiptFile": "mc264_air_1080p_bloodstream_v2.json",
+    "validSummary": "30/30 valid (3/3 per arm)",
+    "irisRowLabel": "Iris 1.12.5 + Sodium 0.9.4 (MoltenVK)",
+    "marrowRowLabel": "Marrow + Vessel + Bloodstream (Metal 3)",
+    "irisBackendLabel": "MoltenVK 1.4.2",
+    "marrowBackendLabel": "native Metal 3",
+    "solsticeSrc": "/media/bs-m4-solstice.webp",
+    "compuIrisSrc": "/media/bs-m4-compu-iris.webp",
+    "vanillaIsRef": true,
+    "captureNote": "",
+    "caption": "Apple M4 (10-core GPU, fanless MacBook Air, 24 GiB) · macOS 27.0.1 · AC power · MC 26.4.1 native Metal 3 vs Iris MoltenVK 1.4.2 · S1_water (seed 2641) · 1920x1080 physical (960x540 logical) · RD 12 · 10 s sample · offscreen fence ring (inFlight=2, bypasses 120 Hz CAMetalLayer cap on both) · 3-trial interleaved snake (30/30 valid, 3/3 per arm) · 0:nominal start (all reached 1:fair) · G1GC 4 GiB · peak process footprint (incl. 4 GiB heap + unified GPU memory) · warm Metal shader cache joins · bloodstream 0.0.3 + vessel 0.0.2 · commit 89f8c2e3 (built from 1a62a848). All 4 Iris packs default colored blocklight OFF; BSZP v1 .zip runner omits entity shadows and behind-camera shadow compilation (Complementary skips 5-MRT gbuffers_entities_translucent).",
+    "zipPairs": [
+      {
+        "id": "compr",
+        "pack": "Complementary Reimagined r5.10.1",
+        "short": "Comp. Reimagined",
+        "irisSrc": "/media/bs-m4-compr-iris.webp",
+        "marrowSrc": "/media/bs-m4-compr-marrow.webp",
+        "maeVsIris": 0.0058,
+        "parityNote": "28/29 passes (4-MRT) · MAE 0.0058 · PSNR 39.48 dB · SSIM 0.9597",
+        "iris": {
+          "avgFps": 48.32,
+          "medFps": 48.36,
+          "p1LowFps": 43.28,
+          "vramPeakMib": null,
+          "fpsPerWatt": null,
+          "footprintPeakMib": 5791.7,
+          "joinMs": 6869.1,
+          "validTrials": 3,
+          "totalTrials": 3
+        },
+        "marrow": {
+          "avgFps": 62.73,
+          "medFps": 63.01,
+          "p1LowFps": 51.94,
+          "vramPeakMib": null,
+          "fpsPerWatt": null,
+          "footprintPeakMib": 4333.3,
+          "joinMs": 2307,
+          "validTrials": 3,
+          "totalTrials": 3
+        }
+      },
+      {
+        "id": "compu",
+        "pack": "Complementary Unbound r5.10.1",
+        "short": "Comp. Unbound",
+        "irisSrc": "/media/bs-m4-compu-iris.webp",
+        "marrowSrc": "/media/bs-m4-compu-marrow.webp",
+        "maeVsIris": 0.04,
+        "parityNote": "28/29 passes (4-MRT) · MAE 0.0400 · PSNR 24.17 dB · SSIM 0.8880",
+        "iris": {
+          "avgFps": 44.54,
+          "medFps": 45.16,
+          "p1LowFps": 40.27,
+          "vramPeakMib": null,
+          "fpsPerWatt": null,
+          "footprintPeakMib": 5830.2,
+          "joinMs": 6749.7,
+          "validTrials": 3,
+          "totalTrials": 3
+        },
+        "marrow": {
+          "avgFps": 64.77,
+          "medFps": 65.5,
+          "p1LowFps": 52.84,
+          "vramPeakMib": null,
+          "fpsPerWatt": null,
+          "footprintPeakMib": 4325.8,
+          "joinMs": 2224.8,
+          "validTrials": 3,
+          "totalTrials": 3
+        }
+      },
+      {
+        "id": "bsl",
+        "pack": "BSL v10.1.10",
+        "short": "BSL 10.1.10",
+        "irisSrc": "/media/bs-m4-bsl-iris.webp",
+        "marrowSrc": "/media/bs-m4-bsl-marrow.webp",
+        "maeVsIris": 0.0426,
+        "parityNote": "28/28 passes · MAE 0.0426 · PSNR 24.77 dB · SSIM 0.9207",
+        "iris": {
+          "avgFps": 59.29,
+          "medFps": 60.69,
+          "p1LowFps": 48.95,
+          "vramPeakMib": null,
+          "fpsPerWatt": null,
+          "footprintPeakMib": 5533.1,
+          "joinMs": 3191.1,
+          "validTrials": 3,
+          "totalTrials": 3
+        },
+        "marrow": {
+          "avgFps": 59.95,
+          "medFps": 60.7,
+          "p1LowFps": 46.12,
+          "vramPeakMib": null,
+          "fpsPerWatt": null,
+          "footprintPeakMib": 4194.7,
+          "joinMs": 1313.3,
+          "validTrials": 3,
+          "totalTrials": 3
+        }
+      },
+      {
+        "id": "makeup",
+        "pack": "MakeUp-UltraFast 9.6b",
+        "short": "MakeUp 9.6b",
+        "irisSrc": "/media/bs-m4-makeup-iris.webp",
+        "marrowSrc": "/media/bs-m4-makeup-marrow.webp",
+        "maeVsIris": 0.034,
+        "parityNote": "25/25 passes · MAE 0.0340 · PSNR 25.94 dB · SSIM 0.7802",
+        "iris": {
+          "avgFps": 82.3,
+          "medFps": 83.28,
+          "p1LowFps": 70.78,
+          "vramPeakMib": null,
+          "fpsPerWatt": null,
+          "footprintPeakMib": 5419.6,
+          "joinMs": 3643.3,
+          "validTrials": 3,
+          "totalTrials": 3
+        },
+        "marrow": {
+          "avgFps": 118.59,
+          "medFps": 121.4,
+          "p1LowFps": 94.42,
+          "vramPeakMib": null,
+          "fpsPerWatt": null,
+          "footprintPeakMib": 4158.6,
+          "joinMs": 1235,
+          "validTrials": 3,
+          "totalTrials": 3
+        }
+      }
+    ],
+    "nativeRows": [
+      {
+        "id": "bs-flashline",
+        "label": "Flashline Flash",
+        "stack": "bloodstream",
+        "avgFps": 129.5,
+        "medFps": 131.51,
+        "p1LowFps": 91.98,
+        "vramPeakMib": null,
+        "fpsPerWatt": null,
+        "footprintPeakMib": 4143.3,
+        "joinMs": 970.3,
+        "validTrials": 3,
+        "totalTrials": 3
+      },
+      {
+        "id": "iris-makeup",
+        "label": "MakeUp 9.6b",
+        "stack": "iris",
+        "avgFps": 82.3,
+        "medFps": 83.28,
+        "p1LowFps": 70.78,
+        "vramPeakMib": null,
+        "fpsPerWatt": null,
+        "footprintPeakMib": 5419.6,
+        "joinMs": 3643.3,
+        "validTrials": 3,
+        "totalTrials": 3
+      },
+      {
+        "id": "bs-solstice-crimson",
+        "label": "Solstice Crimson",
+        "stack": "bloodstream",
+        "avgFps": 68.37,
+        "medFps": 68.65,
+        "p1LowFps": 56.67,
+        "vramPeakMib": null,
+        "fpsPerWatt": null,
+        "footprintPeakMib": 4237.8,
+        "joinMs": 1103.1,
+        "validTrials": 3,
+        "totalTrials": 3
+      },
+      {
+        "id": "iris-bsl",
+        "label": "BSL 10.1.10",
+        "stack": "iris",
+        "avgFps": 59.29,
+        "medFps": 60.69,
+        "p1LowFps": 48.95,
+        "vramPeakMib": null,
+        "fpsPerWatt": null,
+        "footprintPeakMib": 5533.1,
+        "joinMs": 3191.1,
+        "validTrials": 3,
+        "totalTrials": 3
+      },
+      {
+        "id": "iris-compr",
+        "label": "Comp. Reimagined r5.10.1",
+        "stack": "iris",
+        "avgFps": 48.32,
+        "medFps": 48.36,
+        "p1LowFps": 43.28,
+        "vramPeakMib": null,
+        "fpsPerWatt": null,
+        "footprintPeakMib": 5791.7,
+        "joinMs": 6869.1,
+        "validTrials": 3,
+        "totalTrials": 3
+      },
+      {
+        "id": "iris-compu",
+        "label": "Comp. Unbound r5.10.1",
+        "stack": "iris",
+        "avgFps": 44.54,
+        "medFps": 45.16,
+        "p1LowFps": 40.27,
+        "vramPeakMib": null,
+        "fpsPerWatt": null,
+        "footprintPeakMib": 5830.2,
+        "joinMs": 6749.7,
+        "validTrials": 3,
+        "totalTrials": 3
+      }
+    ]
   }
 };
 
-export const MC264_SHADER_RES_ORDER: readonly ShaderBenchResId[] = ["1080p", "1440p-uw"];
+export const MC264_SHADER_RES_ORDER: readonly ShaderBenchResId[] = ["1080p", "1440p-uw", "m4-1080p"];

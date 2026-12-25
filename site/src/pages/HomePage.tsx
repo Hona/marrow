@@ -106,7 +106,7 @@ export function HomePage() {
               </Link>
             </div>
             <p className="sec-sub">
-              Bloodstream runs a native Renderpearl HDR engine on Minecraft 26.4.1 with 14 original Signature Shaders, 30 classic presets, and live GLSL shaderpack .zip support on Vulkan. Drag the slider to compare against vanilla or Iris 1.12.5.
+              Bloodstream runs a native Renderpearl HDR engine on Minecraft 26.4.1 with 14 original Signature Shaders, 30 classic presets, and live GLSL shaderpack .zip support on Vulkan and native Metal 3. Drag the slider to compare against vanilla or Iris 1.12.5.
             </p>
           </div>
           <ShaderWipeBeat />
@@ -225,13 +225,13 @@ export function HomePage() {
               Frame rate on Minecraft 26.4.1
             </h3>
             <p className="sec-sub">
-              Measured on unmodified Minecraft 26.4.1 across four machines (RTX 5070 Ti and RTX 3080 Ti Laptop on Vulkan, Apple M4 on native Metal 3, and a 2-vCPU Linux VPS on Mesa software rendering), plus RTX 5070 Ti Vulkan shader runs comparing identical .zip packs against Iris 1.12.5 and native Bloodstream v2 HDR.
+              Measured on unmodified Minecraft 26.4.1 across four machines (RTX 5070 Ti and RTX 3080 Ti Laptop on Vulkan, Apple M4 on native Metal 3, and a 2-vCPU Linux VPS on Mesa software rendering), plus RTX 5070 Ti Vulkan and Apple M4 native Metal 3 shader runs comparing identical .zip packs against Iris 1.12.5 and native Bloodstream v2 HDR.
             </p>
           </div>
           <LiveBenchBeat />
 
           <div className="home-stats-note">
-            <span>Full 26.4.1 receipts (Vulkan, native Metal 3, Linux software rendering, RD 24, multi-scene, and swap times) live in tests/bench/receipts/. macOS Metal 3 shader benchmarks are pending.</span>
+            <span>Full 26.4.1 receipts (Vulkan and native Metal 3 unshaded and shader runs, Linux software rendering, RD 24, multi-scene, and swap times) live in tests/bench/receipts/.</span>
             <Link href="/docs/coming-from-sodium-iris/#si-bench" className="text-link">
               <span>Full results &amp; parity</span>
               <PxArrowRight size={10} />

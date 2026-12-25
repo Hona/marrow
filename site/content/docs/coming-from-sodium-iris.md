@@ -8,7 +8,7 @@ description: Where the Sodium, ImmediatelyFast, FerriteCore, ModernFix, Lithium,
 A typical Java performance setup chains several separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (performance mods, in [their own repository](https://github.com/MarrowMC/vessel)) and **Bloodstream** (a native `Renderpearl` HDR shader engine with `Off`, `14` original Signature Shaders, and `30` classic presets, paired with the `packages/core/glsl` Vulkan GLSL 450 compiler for external `.zip` packs).
 
 > [!IMPORTANT] Status
-> Marrow targets Minecraft `26.4.1` on `Renderpearl` / `MRHI` (Vulkan on Windows/Linux, native Metal 3 on macOS). Bloodstream's native HDR engine (44 built-in shaders) and its `BSZP` v1 external `.zip` shaderpack runner (4 verified packs, fail-closed to vanilla on unsupported packs) run live on `26.4.1` Vulkan. On macOS, Metal 3 `UNORM16` and `SNORM` pixel formats are supported via `#317`; live macOS Bloodstream capture is pending.
+> Marrow targets Minecraft `26.4.1` on `Renderpearl` / `MRHI` (Vulkan on Windows/Linux, native Metal 3 on macOS). Bloodstream's native HDR engine (44 built-in shaders) and its `BSZP` v1 external `.zip` shaderpack runner (4 verified packs, fail-closed to vanilla on unsupported packs) run live on `26.4.1` Vulkan and Apple M4 native Metal 3 (see [Section 5](coming-from-sodium-iris.md#si-bench) for both receipts).
 
 ## 1. Performance stack to Vessel {#si-map}
 
@@ -26,7 +26,7 @@ All 44 run on one precompiled `Renderpearl` SPIR-V HDR pipeline across five qual
 | Graphics backend | Vulkan (Iris 1.12+) and OpenGL on Minecraft `26.4.1`. | Native `Renderpearl` SPIR-V on Minecraft `26.4.1` (Vulkan on Windows/Linux, native Metal 3 via SPIRV-Cross on macOS). |
 | Live controls | Paused shader options screen; most toggles trigger a reload. | Unpaused `B` drawer (`Packs`, `Tune`, `FX`, `Photo`, `Perf`), `V` live split-screen wipe, `\` hold-to-peek vanilla, `[`/`]` quick-cycle, and live per-pass GPU timestamp bars. |
 | Colored blocklight | Off by default in most packs; requires high-tier compute/voxel options. | Built-in `64x32x64` wall-occluded colored voxel blocklight, handheld light, and mod dynamic lights on both Vulkan and Metal 3. |
-| External `.zip` shaderpacks | Loads OptiFine/Iris `.zip` packs directly. | Live on `26.4.1` Vulkan via `BSZP` v1 (4 verified packs: Complementary Reimagined `r5.10.1`, Complementary Unbound `r5.10.1`, BSL `v10.1.10`, MakeUp-UltraFast `9.6b`). Pick packs in the `B` drawer `Zip` filter or set `bloodstream.zip_pack`. Unsupported packs fail closed cleanly to vanilla with an exact diagnostic. |
+| External `.zip` shaderpacks | Loads OptiFine/Iris `.zip` packs directly. | Live on `26.4.1` Vulkan and Apple M4 native Metal 3 via `BSZP` v1 (4 verified packs: Complementary Reimagined `r5.10.1`, Complementary Unbound `r5.10.1`, BSL `v10.1.10`, MakeUp-UltraFast `9.6b`). Pick packs in the `B` drawer `Zip` filter or set `bloodstream.zip_pack`. Unsupported packs fail closed cleanly to vanilla with an exact diagnostic. |
 
 Four external `.zip` shaderpacks are verified live on `26.4.1` Vulkan against Iris `1.12.5` + Sodium `0.9.4` on the same camera: **Complementary Reimagined `r5.10.1`** (`28/29` passes at 4-MRT, MAE `0.0111`, PSNR `33.1 dB`), **Complementary Unbound `r5.10.1`** (`28/29` passes at 4-MRT, MAE `0.0405`), **BSL `v10.1.10`** (`28/28` passes, SSIM `0.923`, MAE `0.0408`), and **MakeUp-UltraFast `9.6b`** (`25/25` passes, MAE `0.0344`, PSNR `25.0 dB`). Packs with unsupported features or failing core passes fail closed to unmodified vanilla with an exact error in `bloodstream.zip_error`: **Mellow `3.5.1`** (`sampler3D`), **Bliss `2.1.2`** (`highp` builtin overload), and **photon `v1.4`** (struct varyings).
 
@@ -73,11 +73,11 @@ layout(location = 0) out vec4 outColor;
    Press `V` for a live split-screen wipe against vanilla, hold `\` to peek unmodified vanilla, or press `[` and `]` to cycle Signature Shaders.
 :::
 
-## 5. Measured 26.4.1 Vulkan results {#si-bench}
+## 5. Measured 26.4.1 Vulkan and Metal 3 shader results {#si-bench}
 
 For the four-device unshaded Vessel `26.4.1` receipts (`d3f39e78`, Vulkan, native Metal 3, and Linux software rendering), jump to [Section 6](coming-from-sodium-iris.md#si-vessel-bench).
 
-All numbers below come directly from five `marrow.mc264_receipt/1` JSON receipts in `tests/bench/receipts/` (`mc264_adais_*.json`). Hardware: NVIDIA GeForce RTX 5070 Ti (driver `617.42`), AMD Ryzen 9 9950X3D, Windows 11, JDK `25.0.1`, ZGC `4 GiB`. Protocol: Minecraft `26.4.1` Vulkan, world `scenic264` (seed `2641`), strictly interleaved snake order, strict idle gate (any trial with `concurrent_javaw_detected` excluded), VSync off, commit `ef6011b6` (binaries built from `af2c591b`, zero Windows/Vulkan diff). Values are the median of valid trials; VRAM is Windows PDH per-process dedicated GPU memory peak. Live macOS Metal 3 shader benchmarks are pending.
+The RTX 5070 Ti Vulkan tables below come directly from five `marrow.mc264_receipt/1` JSON receipts in `tests/bench/receipts/` (`mc264_adais_*.json`); the [Apple M4 native Metal 3 subsection](coming-from-sodium-iris.md#si-bench-m4) below comes from `mc264_air_1080p_bloodstream_v2.json` (`30/30` valid). Hardware: NVIDIA GeForce RTX 5070 Ti (driver `617.42`), AMD Ryzen 9 9950X3D, Windows 11, JDK `25.0.1`, ZGC `4 GiB`. Protocol: Minecraft `26.4.1` Vulkan, world `scenic264` (seed `2641`), strictly interleaved snake order, strict idle gate (any trial with `concurrent_javaw_detected` excluded), VSync off, commit `ef6011b6` (binaries built from `af2c591b`, zero Windows/Vulkan diff). Values are the median of valid trials; VRAM is Windows PDH per-process dedicated GPU memory peak.
 
 ### Unshaded baseline (`S1_water`, `1920x1080`, RD 12, 10 s, 3/3)
 
@@ -150,6 +150,30 @@ Each cell shows median `avg_fps` and exact `valid/total` trials (`S2_forest` `27
 | Bloodstream: Flashline Flash | 812.0 (3/3) | 879.0 (2/3) | 653.5 (3/3) |
 
 **`S3_village` dusk and variance disclosures:** At `time=12500`, an off-screen western ridge shadows the village in Iris (Complementary Unbound mean luma `36.3`), whereas `BloodstreamZipRunner` does not yet enqueue behind-camera uncompiled shadow sections (mean luma `72.3`). `S4_rain_night` matches closely (Complementary Unbound `29.4` vs `29.2`, BSL `26.6` vs `26.4`). In `S2_forest`, Iris MakeUp `9.6b` had wide trial-to-trial spread (`260.8` to `390.6` avg FPS, median `303.2`) compared with Marrow MakeUp (`533.0` to `559.5`, median `554.3`).
+
+### Apple M4 native Metal 3 (`S1_water`, `1920x1080` physical, RD 12, 10 s, 30/30 valid) {#si-bench-m4}
+
+Receipt: `tests/bench/receipts/mc264_air_1080p_bloodstream_v2.json` (`30/30` valid, `3/3` per arm across all 10 arms). Hardware: fanless MacBook Air, Apple M4 (10-core CPU, 10-core GPU, `24 GiB` unified memory), macOS `27.0.1` (`26A434`), AC power, OpenJDK `25.0.5.1`, G1GC `4 GiB`. Protocol: `1920x1080` physical (`960x540` logical), strictly interleaved snake order, `settle_ms=10000`, `60` warmup frames / `3.5 s`, `10 s` sample, commit `89f8c2e3` (built from `1a62a848`, PR `#464`; `#438` landed in between on native `BloodstreamEngine` only), paired with official registry `bloodstream@0.0.3` and `vessel@0.0.2` `macos-arm64` `.clot` layers. Iris is `1.12.5` + Sodium `0.9.4` (Fabric Loader `0.20.1`) on Vulkan `1.2.350` / MoltenVK `1.4.2`. Peak footprint is `/usr/bin/time -l` per-process peak memory footprint (includes the `4 GiB` JVM heap plus unified-memory GPU allocations); `IOAccelerator` GPU delta is system-wide `In use system memory` peak minus pre-trial baseline (noisier than footprint).
+
+| Pack | Iris MoltenVK (avg / P1) | Marrow Metal 3 (avg / P1) | Delta | Peak footprint (Iris vs Marrow) | GPU delta (Iris vs Marrow) | Warm join (Iris vs Marrow) | MAE / PSNR / SSIM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Complementary Reimagined r5.10.1 | 48.3 / 43.3 | 62.7 / 51.9 | +29.8% | 5.66 vs 4.23 GiB | 1791 vs 809 MiB | 6.9 vs 2.3 s | 0.0058 / 39.48 dB / 0.9597 |
+| Complementary Unbound r5.10.1 | 44.5 / 40.3 | 64.8 / 52.8 | +45.4% | 5.69 vs 4.22 GiB | 1987 vs 825 MiB | 6.7 vs 2.2 s | 0.0400 / 24.17 dB / 0.8880 |
+| BSL v10.1.10 | 59.3 / 49.0 | 60.0 / 46.1 | +1.1% | 5.40 vs 4.10 GiB | 1625 vs 713 MiB | 3.2 vs 1.3 s | 0.0426 / 24.77 dB / 0.9207 |
+| MakeUp-UltraFast 9.6b | 82.3 / 70.8 | 118.6 / 94.4 | +44.1% | 5.29 vs 4.06 GiB | 1536 vs 739 MiB | 3.6 vs 1.2 s | 0.0340 / 25.94 dB / 0.7802 |
+
+| Native HDR shader (Metal 3) | Avg / P1 FPS | Peak footprint | GPU delta | Warm join |
+|---|---:|---:|---:|---:|
+| Flashline Flash | 129.5 / 92.0 | 4.05 GiB (4143 MiB) | 737 MiB | 1.0 s |
+| Solstice Crimson | 68.4 / 56.7 | 4.14 GiB (4238 MiB) | 841 MiB | 1.1 s |
+
+**Protocol, thermal, and parity disclosures:**
+
+- **Offscreen fence ring:** Both Iris (MoltenVK `1.4.2`) and Marrow (native Metal 3) ran identically under `host/probe/OffscreenSurfaceAgent.java` (`-Dbench.offscreen.inFlight=2`) to bypass macOS `27.0.1` WindowServer's `120 Hz` `CAMetalLayer.nextDrawable` cap while keeping full GPU rendering and fence-awaited completion.
+- **Fanless thermal drift and trial spread:** Every trial started at `NSProcessInfo` thermal state `0:nominal` and reached `1:fair` during the `10 s` 100%-GPU run. Background `steam_osx` used roughly `1` of `10` CPU cores throughout. Intermittent non-compiler background load widened trial spread on `FSI_vk:MakeUp` (`74.31`, `82.30`, `96.23` avg FPS) and `MBS_mtl:flashline` (`140.56`, `110.98`, `129.50`). Earlier cold single-trial runs on the same scene measured MakeUp `106.47` vs `126.12` (`+18.5%`), BSL `62.76` vs `67.89` (`+8.2%`), Comp. Reimagined `55.56` vs `74.48` (`+34.0%`), and Comp. Unbound `51.72` vs `70.53` (`+36.4%`).
+- **Outer-ring chunk settle:** Comp. Reimagined (`837` vs `837`) and Comp. Unbound (`835` to `837` vs `837`) matched loaded chunks. Faster-joining Marrow BSL (`759` to `772`), MakeUp (`733` to `759`), Solstice (`708` to `739`), and Flashline (`685` to `707`) had fewer outer-ring loaded chunks than Iris (`837`) after `minChunks=auto` + `settle_ms=10000`, while rendered sections matched (`394` to `396` on `.zip`, `398` to `408` on native, vs `408` on Iris).
+- **Warm vs cold joins:** Table join times reflect a warm macOS Metal shader cache. Earlier cold single-trial `v0.3.6` joins were `5.3 s` Comp. Reimagined, `5.4 s` Comp. Unbound, and `3.3 s` BSL on Marrow Metal 3 vs `9.9 s`, `11.4 s`, and `7.9 s` on Iris MoltenVK.
+- **Mod releases and `#464` TBDR optimizations:** `vessel@0.0.2` removed `0.0.1`'s 20 Hz client-tick stall by dropping `WorldRead`, `WorldWrite`, and per-frame dispatch hooks; `bloodstream@0.0.3` likewise dropped its unused `WorldRead` capability. PR `#464` (`89f8c2e3`) added hardware Metal mipmaps (`msys_mtl_generate_mipmaps` with lazy `ctScratchTex`), lazy on-tile `LoadOp.CLEAR` folding, merged `SOLID`+`CUTOUT` (and `skybasic`/`skytextured`) render passes, unused `depthtex1`/`shadowtex1` copy skipping, and `meshUploadEpoch`-keyed shadow batch caching. The same `BSZP` v1 caveats below apply (no entity shadows, no behind-camera uncompiled shadow sections, Complementary skips 5-MRT `gbuffers_entities_translucent`, and all 4 Iris packs default colored blocklight to **Off**).
 
 ### Live shaderpack swap and load times
 
