@@ -328,6 +328,14 @@ public final class Mc264PillarNPr1Test {
             "publishVanillaCatalogAndRecipesIfNeeded calls buildServerVcat");
         check(pubInv.contains("com/marrow/mc264/Mc264Adapter.publishServerVcat"),
             "publishVanillaCatalogAndRecipesIfNeeded calls publishServerVcat");
+        check(pubInv.contains("com/marrow/mc264/Mc264Adapter.publishVanillaRecipesForManager"),
+            "publishVanillaCatalogAndRecipesIfNeeded delegates MRC2 publish to publishVanillaRecipesForManager");
+        check(pubInv.contains("com/marrow/hostcore/HostCoreRuntime.isInNativeDispatch"),
+            "publishVanillaCatalogAndRecipesIfNeeded skips re-entrant native dispatch");
+        check(pubInv.contains("com/marrow/hostcore/HostCoreRuntime.isInHostCall"),
+            "publishVanillaCatalogAndRecipesIfNeeded skips re-entrant host call");
+        check(!pubInv.contains("com/marrow/hostcore/HostCoreRuntime.publishVanillaRecipesMrc2"),
+            "publishVanillaCatalogAndRecipesIfNeeded does not call boolean publishVanillaRecipesMrc2 directly");
         check(!pubInv.contains("com/marrow/mc264/Mc264VanillaCatalog.buildVcat"),
             "publishVanillaCatalogAndRecipesIfNeeded does not call buildVcat directly");
         check(!pubInv.contains("com/marrow/mc264/Mc264VanillaCatalog.buildVcatWithSnapshot"),
@@ -447,7 +455,166 @@ public final class Mc264PillarNPr1Test {
             check(done.await(15, TimeUnit.SECONDS), "concurrent publishVcatOrdered finished in time");
             check(raceErr.get() == null, "concurrent publishVcatOrdered never regressed: " + raceErr.get());
             checkEq(rounds - 1, maxSeenSeq.get(), "highest seq won concurrent publishVcatOrdered");
+
+            // Issue #998: latch permanent MRC2 rejections once per RecipeManager generation while
+            // retrying transient RETRY (e.g. RT_ERR_REENTRANT / unbound) and null builds.
+            java.util.function.ToLongFunction<String> diagCount = code -> {
+                long total = 0L;
+                for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                    if (code.equals(e.code())) {
+                        total += 1L + e.suppressed();
+                    }
+                }
+                return total;
+            };
+
+            // 1. Oversized MRC2 (> MAX_VANILLA_RECIPES_MRC2_BYTES) is rejected once and latched.
+            Object rmOversized = new Object();
+            AtomicInteger builds = new AtomicInteger();
+            byte[] oversized = new byte[HostCoreRuntime.MAX_VANILLA_RECIPES_MRC2_BYTES + 1];
+            long tooLargeBefore = diagCount.applyAsLong("VANILLA_RECIPES_TOO_LARGE");
+            long skippedBefore = diagCount.applyAsLong("VANILLA_RECIPES_SKIPPED");
+            checkEq(
+                HostCoreRuntime.Mrc2PublishResult.REJECTED,
+                ad.publishVanillaRecipesForManager(rmOversized, 128, () -> {
+                    builds.incrementAndGet();
+                    return oversized;
+                }, rt::publishVanillaRecipesMrc2Status),
+                "i998: oversized MRC2 returns REJECTED"
+            );
+            checkEq(
+                null,
+                ad.publishVanillaRecipesForManager(rmOversized, 128, () -> {
+                    builds.incrementAndGet();
+                    return oversized;
+                }, rt::publishVanillaRecipesMrc2Status),
+                "i998: second tick with same oversized RecipeManager is skipped"
+            );
+            checkEq(1, builds.get(), "i998: oversized MRC2 built only once");
+            checkEq(tooLargeBefore + 1L, diagCount.applyAsLong("VANILLA_RECIPES_TOO_LARGE"),
+                "i998: VANILLA_RECIPES_TOO_LARGE emitted once");
+            checkEq(skippedBefore + 1L, diagCount.applyAsLong("VANILLA_RECIPES_SKIPPED"),
+                "i998: VANILLA_RECIPES_SKIPPED emitted once");
+
+            // 2. Empty byte[0] sentinel (encodeCompactMrcp2 > 64 MiB) is rejected once and latched.
+            Object rmEmpty = new Object();
+            builds.set(0);
+            checkEq(
+                HostCoreRuntime.Mrc2PublishResult.REJECTED,
+                ad.publishVanillaRecipesForManager(rmEmpty, 128, () -> {
+                    builds.incrementAndGet();
+                    return new byte[0];
+                }, rt::publishVanillaRecipesMrc2Status),
+                "i998: empty encoder-cap sentinel returns REJECTED"
+            );
+            checkEq(
+                null,
+                ad.publishVanillaRecipesForManager(rmEmpty, 128, () -> {
+                    builds.incrementAndGet();
+                    return new byte[0];
+                }, rt::publishVanillaRecipesMrc2Status),
+                "i998: empty sentinel stays latched for same RecipeManager"
+            );
+            checkEq(1, builds.get(), "i998: empty sentinel built only once");
+
+            // 3. Non-reentrant native rejection is latched once for that RecipeManager.
+            Object rmRefused = new Object();
+            builds.set(0);
+            AtomicInteger pubCalls = new AtomicInteger();
+            checkEq(
+                HostCoreRuntime.Mrc2PublishResult.REJECTED,
+                ad.publishVanillaRecipesForManager(rmRefused, 128, () -> {
+                    builds.incrementAndGet();
+                    return new byte[72];
+                }, b -> {
+                    pubCalls.incrementAndGet();
+                    return HostCoreRuntime.Mrc2PublishResult.REJECTED;
+                }),
+                "i998: native REJECTED propagated"
+            );
+            checkEq(
+                null,
+                ad.publishVanillaRecipesForManager(rmRefused, 128, () -> {
+                    builds.incrementAndGet();
+                    return new byte[72];
+                }, b -> {
+                    pubCalls.incrementAndGet();
+                    return HostCoreRuntime.Mrc2PublishResult.PUBLISHED;
+                }),
+                "i998: native REJECTED stays latched until reload"
+            );
+            checkEq(1, builds.get(), "i998: refused RecipeManager built once");
+            checkEq(1, pubCalls.get(), "i998: refused RecipeManager published once");
+
+            // 4. Reload (new RecipeManager) after REJECTED retries; null build and transient RETRY
+            //    (e.g. RT_ERR_REENTRANT) stay unlatched until PUBLISHED.
+            Object rmReloaded = new Object();
+            builds.set(0);
+            pubCalls.set(0);
+            long okBefore = diagCount.applyAsLong("VANILLA_CATALOG_OK");
+            checkEq(
+                HostCoreRuntime.Mrc2PublishResult.RETRY,
+                ad.publishVanillaRecipesForManager(rmReloaded, 256, () -> {
+                    builds.incrementAndGet();
+                    return null;
+                }, b -> {
+                    pubCalls.incrementAndGet();
+                    return HostCoreRuntime.Mrc2PublishResult.PUBLISHED;
+                }),
+                "i998: null build returns RETRY without latching"
+            );
+            checkEq(0, pubCalls.get(), "i998: null build does not invoke publisher");
+            checkEq(
+                HostCoreRuntime.Mrc2PublishResult.RETRY,
+                ad.publishVanillaRecipesForManager(rmReloaded, 256, () -> {
+                    builds.incrementAndGet();
+                    return new byte[72];
+                }, b -> {
+                    pubCalls.incrementAndGet();
+                    return HostCoreRuntime.Mrc2PublishResult.RETRY;
+                }),
+                "i998: transient RETRY does not latch"
+            );
+            checkEq(
+                HostCoreRuntime.Mrc2PublishResult.PUBLISHED,
+                ad.publishVanillaRecipesForManager(rmReloaded, 256, () -> {
+                    builds.incrementAndGet();
+                    return new byte[72];
+                }, b -> {
+                    pubCalls.incrementAndGet();
+                    return HostCoreRuntime.Mrc2PublishResult.PUBLISHED;
+                }),
+                "i998: subsequent tick succeeds after RETRY"
+            );
+            checkEq(
+                null,
+                ad.publishVanillaRecipesForManager(rmReloaded, 256, () -> {
+                    builds.incrementAndGet();
+                    return new byte[72];
+                }, b -> {
+                    pubCalls.incrementAndGet();
+                    return HostCoreRuntime.Mrc2PublishResult.PUBLISHED;
+                }),
+                "i998: PUBLISHED stays latched for same RecipeManager"
+            );
+            checkEq(3, builds.get(), "i998: built on null, RETRY, and PUBLISHED only");
+            checkEq(2, pubCalls.get(), "i998: publisher invoked on RETRY and PUBLISHED only");
+            checkEq(okBefore + 1L, diagCount.applyAsLong("VANILLA_CATALOG_OK"),
+                "i998: VANILLA_CATALOG_OK emitted once");
+
+            // 5. resetRecipesPublishState clears latch (e.g. /reload with same reference or stop).
+            ad.resetRecipesPublishState();
+            checkEq(
+                HostCoreRuntime.Mrc2PublishResult.PUBLISHED,
+                ad.publishVanillaRecipesForManager(rmReloaded, 256, () -> {
+                    builds.incrementAndGet();
+                    return new byte[72];
+                }, b -> HostCoreRuntime.Mrc2PublishResult.PUBLISHED),
+                "i998: resetRecipesPublishState allows republish"
+            );
+            checkEq(4, builds.get(), "i998: rebuilt once after resetRecipesPublishState");
         } finally {
+            ad.resetRecipesPublishState();
             ad.resetVcatPublishState();
             rt.shutdown();
             Files.deleteIfExists(tmp);

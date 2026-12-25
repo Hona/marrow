@@ -400,6 +400,30 @@ public final class HostCoreRuntime {
     /** Maximum raw byte length accepted for {@link #CFG_VANILLA_TAGS_MTAG_HEX} before hex encoding. */
     public static final int MAX_VANILLA_TAGS_MTAG_BYTES = 5_242_880 / 2;
 
+    /**
+     * Maximum raw byte length accepted for {@link #CFG_VANILLA_RECIPES_MRC2_HEX} before hex encoding
+     * ({@code 16 MiB}, matching {@link RecipeBookCodec#MRB1_MAX_BYTES} and half of native
+     * {@code MAX_VANILLA_RECIPES_CFG_VAL_BYTES}).
+     */
+    public static final int MAX_VANILLA_RECIPES_MRC2_BYTES = 16 * 1024 * 1024;
+
+    /** Outcome of {@link #publishVanillaRecipesMrc2Status(byte[])}. */
+    public enum Mrc2PublishResult {
+        /** Payload was accepted by the native backend. */
+        PUBLISHED,
+        /**
+         * Transient failure (backend not yet bound, called during native dispatch or a host call,
+         * or {@code setConfig} returned {@code RT_ERR_REENTRANT}); caller should retry later.
+         */
+        RETRY,
+        /**
+         * Permanent failure for this payload (runtime shut down, {@code null}, truncated,
+         * oversized, or rejected by a non-reentrant native error); caller should not retry the
+         * same {@code RecipeManager} generation.
+         */
+        REJECTED
+    }
+
     /** Immutable dimension-scoped block coordinate key for live redstone state. */
     public record RedstonePos(int dim, int x, int y, int z) {}
 
@@ -4919,13 +4943,13 @@ public final class HostCoreRuntime {
     }
 
     private static String toLowerHex(byte[] bytes) {
-        char[] out = new char[bytes.length * 2];
+        byte[] out = new byte[bytes.length * 2];
         for (int i = 0; i < bytes.length; i++) {
             int v = bytes[i] & 0xFF;
-            out[i * 2] = HEX_LOWER[v >>> 4];
-            out[i * 2 + 1] = HEX_LOWER[v & 0x0F];
+            out[i * 2] = (byte) HEX_LOWER[v >>> 4];
+            out[i * 2 + 1] = (byte) HEX_LOWER[v & 0x0F];
         }
-        return new String(out);
+        return new String(out, StandardCharsets.ISO_8859_1);
     }
 
     private static void rethrowIfVmError(Throwable t) {
@@ -18728,20 +18752,53 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Publishes a compact {@code MRC2} v2 vanilla recipe graph to
+     * {@value #CFG_VANILLA_RECIPES_MRC2_HEX}, distinguishing transient failures (such as
+     * {@code RT_ERR_REENTRANT}) from permanent rejections so callers can latch refusals once per
+     * {@code RecipeManager} generation.
+     */
+    public Mrc2PublishResult publishVanillaRecipesMrc2Status(byte[] mrc2) {
+        if (shutdownDone) {
+            return Mrc2PublishResult.REJECTED;
+        }
+        if (mrc2 == null || mrc2.length < MRCP2_COMPACT_MIN) {
+            if (mrc2 != null && mrc2.length == 0) {
+                diagRing.warn(
+                    "VANILLA_RECIPES_TOO_LARGE",
+                    "Skipped MRC2 publish: encoded graph exceeded encoder limit (max="
+                        + MAX_VANILLA_RECIPES_MRC2_BYTES + ")"
+                );
+            } else {
+                diagRing.warn(
+                    "VANILLA_RECIPES_INVALID",
+                    "Skipped MRC2 publish bytes=" + (mrc2 == null ? -1 : mrc2.length)
+                        + " min=" + MRCP2_COMPACT_MIN
+                );
+            }
+            return Mrc2PublishResult.REJECTED;
+        }
+        if (mrc2.length > MAX_VANILLA_RECIPES_MRC2_BYTES) {
+            diagRing.warn(
+                "VANILLA_RECIPES_TOO_LARGE",
+                "Skipped MRC2 publish bytes=" + mrc2.length + " max=" + MAX_VANILLA_RECIPES_MRC2_BYTES
+            );
+            return Mrc2PublishResult.REJECTED;
+        }
+        if (!backend.isBound() || isInNativeDispatch() || isInHostCall()) {
+            return Mrc2PublishResult.RETRY;
+        }
+        int rc = setConfig(0L, CFG_VANILLA_RECIPES_MRC2_HEX, toLowerHex(mrc2));
+        if (rc == 0) {
+            return Mrc2PublishResult.PUBLISHED;
+        }
+        return rc == RT_ERR_REENTRANT ? Mrc2PublishResult.RETRY : Mrc2PublishResult.REJECTED;
+    }
+
+    /**
      * Publishes a compact {@code MRC2} v2 vanilla recipe graph to {@value #CFG_VANILLA_RECIPES_MRC2_HEX}.
      */
     public boolean publishVanillaRecipesMrc2(byte[] mrc2) {
-        if (shutdownDone || mrc2 == null || mrc2.length < MRCP2_COMPACT_MIN) {
-            return false;
-        }
-        if (mrc2.length > MAX_VANILLA_TAGS_MTAG_BYTES) {
-            diagRing.warn("VANILLA_RECIPES_TOO_LARGE", "Skipped MRC2 publish bytes=" + mrc2.length);
-            return false;
-        }
-        if (!backend.isBound()) {
-            return false;
-        }
-        return setConfig(0L, CFG_VANILLA_RECIPES_MRC2_HEX, toLowerHex(mrc2)) == 0;
+        return publishVanillaRecipesMrc2Status(mrc2) == Mrc2PublishResult.PUBLISHED;
     }
 
     /**

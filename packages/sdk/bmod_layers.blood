@@ -23,6 +23,10 @@ pub const BMOD_MAX_RESP_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 /// Hard upper bound in bytes for `Data.read_clot_section` vtable responses (`32 MiB` payload + `12` B header).
 pub const BMOD_MAX_CLOT_SECTION_RESP_BYTES: u64 = (32u64 * 1024u64 * 1024u64) + 12u64
 
+// Hard upper bound for `Core.cfg_get_str` vtable responses (`32 MiB` hex payload + `5` B tag/len header),
+// matching `MAX_VANILLA_RECIPES_CFG_VAL_BYTES` in `packages/runtime/lib.blood` (`16 MiB` raw `MRC2`).
+priv const BMOD_MAX_CORE_CFG_RESP_BYTES: u64 = (32u64 * 1024u64 * 1024u64) + 5u64
+
 /// Initial response buffer capacity hint in bytes for variable-length vtable calls (`256` bytes).
 pub const BMOD_DYN_INIT_BYTES: u64 = 256u64
 
@@ -756,26 +760,27 @@ priv fn bmod_call_void(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8])
     let _rc: i32 = bmod_invoke(ctx, svc_id, op, in_bytes, mut scratch[0u64..0u64])
 }
 
-priv fn bmod_call_dyn(
+priv fn bmod_call_dyn_capped(
     ctx: VtableCallCtx,
     svc_id: u32,
     op: u32,
     in_bytes: [u8],
     init_cap: u64,
+    max_cap: u64,
 ) -> Option<Vec<u8>> needs { VtableInvoker } {
     let cap: u64 = if init_cap < 16u64 { 16u64 } else { init_cap }
-    if cap > BMOD_MAX_RESP_BYTES {
-        cap = BMOD_MAX_RESP_BYTES
+    if cap > max_cap {
+        cap = max_cap
     }
     while true {
         let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
         let rc: i32 = bmod_invoke(ctx, svc_id, op, in_bytes, mut buf.view_of_mut())
         if rc == abi_vtable.SVC_ERR_TOO_SMALL {
-            if cap >= BMOD_MAX_RESP_BYTES {
+            if cap >= max_cap {
                 return .None
             }
-            let next: u64 = if cap > BMOD_MAX_RESP_BYTES / 2u64 {
-                BMOD_MAX_RESP_BYTES
+            let next: u64 = if cap > max_cap / 2u64 {
+                max_cap
             } else {
                 cap * 2u64
             }
@@ -794,6 +799,16 @@ priv fn bmod_call_dyn(
         }
     }
     .None
+}
+
+priv fn bmod_call_dyn(
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    in_bytes: [u8],
+    init_cap: u64,
+) -> Option<Vec<u8>> needs { VtableInvoker } {
+    bmod_call_dyn_capped(ctx, svc_id, op, in_bytes, init_cap, BMOD_MAX_RESP_BYTES)
 }
 
 priv fn bmod_call_u32(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8]) -> u32 needs { VtableInvoker } {
@@ -892,7 +907,7 @@ priv fn bmod_decode_opt_str_or_fallback(src: [u8], fallback: str) -> str {
     utf8_from_slice(raw) ?? fallback.clone()
 }
 
-priv fn bmod_call_opt_str_with_buf(
+priv fn bmod_call_opt_str_with_buf_capped(
     ctx: VtableCallCtx,
     svc_id: u32,
     op: u32,
@@ -900,10 +915,11 @@ priv fn bmod_call_opt_str_with_buf(
     fallback: str,
     mut stack_out: [u8],
     retry_cap: u64,
+    max_cap: u64,
 ) -> str needs { VtableInvoker } {
     let rc: i32 = bmod_invoke(ctx, svc_id, op, req_bytes, mut stack_out)
     if rc == abi_vtable.SVC_ERR_TOO_SMALL {
-        let .Some(resp) = bmod_call_dyn(ctx, svc_id, op, req_bytes, retry_cap) else {
+        let .Some(resp) = bmod_call_dyn_capped(ctx, svc_id, op, req_bytes, retry_cap, max_cap) else {
             return fallback.clone()
         }
         return bmod_decode_opt_str_or_fallback(resp.view_of(), fallback)
@@ -918,6 +934,18 @@ priv fn bmod_call_opt_str_with_buf(
     bmod_decode_opt_str_or_fallback(stack_out[0u64..used], fallback)
 }
 
+priv fn bmod_call_opt_str_with_buf(
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    req_bytes: [u8],
+    fallback: str,
+    mut stack_out: [u8],
+    retry_cap: u64,
+) -> str needs { VtableInvoker } {
+    bmod_call_opt_str_with_buf_capped(ctx, svc_id, op, req_bytes, fallback, mut stack_out, retry_cap, BMOD_MAX_RESP_BYTES)
+}
+
 priv fn bmod_call_cfg_str(
     ctx: VtableCallCtx,
     svc_id: u32,
@@ -928,12 +956,17 @@ priv fn bmod_call_cfg_str(
     if !bmod_can_call(ctx, svc_id) {
         return fallback.clone()
     }
+    let max_cap: u64 = if op == OP_CORE_CFG_GET_STR {
+        BMOD_MAX_CORE_CFG_RESP_BYTES
+    } else {
+        BMOD_MAX_RESP_BYTES
+    }
     // Fits two 4-byte length headers plus 256 request bytes on the stack (264 B total).
     let stack_req: [u8; 264] = [0u8; 264]
     // Fits 1-byte tag + 4-byte length + 512 value bytes on the stack (517 B total).
     let stack_out: [u8; 517] = [0u8; 517]
     match bmod_encode_str_pair_into(mut stack_req, key, fallback) {
-        .Some(req_len) => bmod_call_opt_str_with_buf(
+        .Some(req_len) => bmod_call_opt_str_with_buf_capped(
             ctx,
             svc_id,
             op,
@@ -941,10 +974,11 @@ priv fn bmod_call_cfg_str(
             fallback,
             mut stack_out,
             1024u64,
+            max_cap,
         ),
         .None => {
             let req: Vec<u8> = encode_str_pair_req(key, fallback)
-            bmod_call_opt_str_with_buf(
+            bmod_call_opt_str_with_buf_capped(
                 ctx,
                 svc_id,
                 op,
@@ -952,6 +986,7 @@ priv fn bmod_call_cfg_str(
                 fallback,
                 mut stack_out,
                 1024u64,
+                max_cap,
             )
         },
     }

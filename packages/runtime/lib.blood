@@ -8363,6 +8363,8 @@ priv fn clear_clot_path(mut core: RuntimeCore, slot: u32) {
 priv const MAX_MC_FONT_PNG_BYTES: u64 = 2_097_152u64
 priv const MAX_MC_FONT_JSON_BYTES: u64 = 2_097_152u64
 priv const MAX_MC_FONT_CFG_VAL_BYTES: u64 = 5_242_880u64
+// 16 MiB raw MRC2 encoded as lowercase ASCII hex (mirrors HostCoreRuntime.MAX_VANILLA_RECIPES_MRC2_BYTES * 2).
+priv const MAX_VANILLA_RECIPES_CFG_VAL_BYTES: u64 = 33_554_432u64
 
 priv fn read_abi_bytes_capped(ptr: u64, len: u64, cap: u64) -> Vec<u8> needs { sys.SysC } {
     if ptr == 0u64 || len == 0u64 || cap == 0u64 {
@@ -15740,14 +15742,15 @@ priv fn rt_set_config_apply_locked(
     if key.len() == 0u64 || has_nul_byte(key) {
         return (-1i32, false)
     }
-    let max_val_bytes: u64 = if key == "ui.mc_font_ascii_hex"
+    let max_val_bytes: u64 = if key == "ui.vanilla_recipes_mrc2_hex" {
+        MAX_VANILLA_RECIPES_CFG_VAL_BYTES
+    } else if key == "ui.mc_font_ascii_hex"
         || key == "ui.mc_font_nonlatin_hex"
         || key == "ui.mc_font_accented_hex"
         || key == "ui.mc_font_include_default_json_hex"
         || key == "ui.mc_font_default_json_hex"
         || key == "ui.mc_font_default_json"
         || key == "ui.vanilla_catalog_vcat_hex"
-        || key == "ui.vanilla_recipes_mrc2_hex"
         || key == "ui.vanilla_tags_mtag_hex"
     {
         MAX_MC_FONT_CFG_VAL_BYTES
