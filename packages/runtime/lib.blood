@@ -1885,6 +1885,7 @@ priv fn rt_flush_pending_dev_events_from_bridge(mut core: RuntimeCore, mut b: Ho
 
 priv fn flush_pending_logs_from_bridge(mut core: RuntimeCore, mut b: HostBridge) needs { sys.SysC, RtC } {
     queue_denial_logs(mut b)
+    rt_log_lost_blocks(mut b)
     if b.pending_logs.len() == 0u64 {
         if core.mod_log_has_suppressed {
             let diag_addr: u64 = rt_resolve_diag_ring_addr(core, b.diag_ring_addr)
@@ -12345,7 +12346,7 @@ priv fn rt_dispatch_post_core(
         // subscribes to HOOK_SERVER_TICK (for example after an on_init or event burst).
         let b_log_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_log_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_log_bx)
-        if b_log_sl[0u64].pending_logs.len() > 0u64 || core.mod_log_has_suppressed {
+        if b_log_sl[0u64].pending_logs.len() > 0u64 || b_log_sl[0u64].lost_blocks.len() > 0u64 || core.mod_log_has_suppressed {
             flush_pending_logs_from_bridge(mut core, mut b_log_sl[0u64])
         }
         rt_flush_pending_dev_events_from_bridge(mut core, mut b_log_sl[0u64])

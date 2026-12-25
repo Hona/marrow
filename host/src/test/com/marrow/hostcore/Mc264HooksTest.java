@@ -3092,16 +3092,21 @@ public final class Mc264HooksTest {
             "Mc264Adapter.runChunkGen waits while server commands are applied, so its writes go straight into the new chunk");
         int idxFlushDrain = flushCalls.indexOf("drainServerCommands");
         int idxFlushWaiting = flushCalls.indexOf("hasPendingServerCommands");
-        check(idxFlushDrain >= 0 && idxFlushWaiting > idxFlushDrain && flushCalls.indexOf("runChunkGen") > idxFlushWaiting,
-            "Mc264Adapter.flushPendingChunkGen applies all older commands before each chunk-gen hook");
+        int idxFlushApplied = flushCalls.indexOf("appliedServerCommands");
+        int idxFlushRun = flushCalls.indexOf("runChunkGen");
+        check(idxFlushDrain >= 0 && idxFlushWaiting > idxFlushDrain
+                && idxFlushApplied > idxFlushWaiting && idxFlushRun > idxFlushApplied,
+            "Mc264Adapter.flushPendingChunkGen applies older commands and checks the stop budget before each chunk-gen hook");
         int idxFinishDrain = finishCalls.indexOf("drainServerCommands");
         check(finishCalls.contains("hasPendingServerCommands") && idxFinishDrain >= 0
                 && finishCalls.lastIndexOf("flushPendingChunkGen") > idxFinishDrain,
             "Mc264Adapter.finishServerCommands applies waiting commands and then runs the chunk-gen hooks they caused");
         int idxSaveHook = saveCalls.indexOf("onWorldSave");
         int idxSaveNested = saveCalls.indexOf("isDrainingServerCommands");
-        check(idxSaveNested >= 0 && idxSaveHook > idxSaveNested && saveCalls.indexOf("finishServerCommands") > idxSaveHook,
-            "Mc264Adapter.onServerSave finishes the commands of the last save hook, and a waiting /save-all does not count as that save");
+        int idxSaveFinish = saveCalls.indexOf("finishServerCommands");
+        check(idxSaveNested >= 0 && idxSaveHook > idxSaveNested && idxSaveFinish > idxSaveHook
+                && saveCalls.indexOf("drainDeferredChunkGenWrites") > idxSaveFinish,
+            "Mc264Adapter.onServerSave finishes the commands and deferred chunk-gen writes of the last save hook, and a waiting /save-all does not count as that save");
 
         // Verify #283 chunk-gen flush runs in onBeforeServerStop (pre-save) while drop warnings/reset run in onServerStop,
         // onBeforeDestroyBlock discards the shared suppress latch (no nested-break poisoning), and onServerPlayerDie syncs.

@@ -10746,11 +10746,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void flushPendingChunkGen(MinecraftServer srv, ArrayList<LevelChunk> queue, boolean notifyClients) {
-        flushPendingChunkGen(srv, queue, notifyClients, true);
+        flushPendingChunkGen(srv, queue, notifyClients, true, Long.MAX_VALUE);
     }
 
     private void flushPendingChunkGen(
-        MinecraftServer srv, ArrayList<LevelChunk> queue, boolean notifyClients, boolean waitForCommands
+        MinecraftServer srv,
+        ArrayList<LevelChunk> queue,
+        boolean notifyClients,
+        boolean waitForCommands,
+        long stopAtApplied
     ) {
         if (queue.isEmpty()) {
             return;
@@ -10770,8 +10774,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (sl.getServer() != srv) {
                 continue;
             }
-            runtime.drainServerCommands();
-            if ((waitForCommands && runtime.hasPendingServerCommands()) || !runChunkGen(sl, chunk, notifyClients)) {
+            if (waitForCommands) {
+                runtime.drainServerCommands();
+            }
+            if ((waitForCommands && runtime.hasPendingServerCommands())
+                || (!waitForCommands && runtime.appliedServerCommands() >= stopAtApplied)
+                || !runChunkGen(sl, chunk, notifyClients)) {
                 enqueuePendingChunkGen(this.deferredChunkGen, chunk);
                 for (int j = i + 1; j < batch.size(); j++) {
                     enqueuePendingChunkGen(this.deferredChunkGen, batch.get(j));
@@ -10793,7 +10801,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             before = applied;
         }
-        flushPendingChunkGen(srv, this.deferredChunkGen, false, false);
+        flushPendingChunkGen(
+            srv, this.deferredChunkGen, false, false, runtime.appliedServerCommands() + MAX_STOP_COMMANDS
+        );
     }
 
     /** Tail hook on {@code LevelChunk(ServerLevel, ProtoChunk, PostLoadProcessor)}. */
@@ -12810,8 +12820,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.onWorldSave(srv.getWorldPath(LevelResource.ROOT));
         ad.timelineSidecar.onServerSave(srv, ad.runtime);
         if (ad.serverStopping) {
-            ad.finishServerCommands(srv);
             ad.serverSavedDuringStop = true;
+            ad.finishServerCommands(srv);
+            if (ad.deferredChunkGenWriteCount > 0) {
+                ad.drainDeferredChunkGenWrites(false);
+            }
         }
     }
 

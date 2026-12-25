@@ -6078,6 +6078,7 @@ public final class HostCoreRuntime {
         if (!shutdownDone
             && componentBridge != null
             && serverCmdDrainDepth == 0
+            && (this.pendingClearServerCmdAux || deferredServerCmds.isEmpty())
             && rings != null
             && rings.serverCmd.peekLength() < 0) {
             componentBridge.advanceDrainEpoch();
@@ -8318,6 +8319,10 @@ public final class HostCoreRuntime {
         entityEventCmdRing = null;
         entityEventCmdHead = 0;
         entityEventCmdCount = 0;
+        if (entityEventCmdStarts.length > 1024) {
+            entityEventCmdStarts = new long[8];
+            entityEventCmdEnds = new long[8];
+        }
     }
 
     private void pruneEntityEventCmdRanges(DualSpscRing ring, long tail) {
@@ -8361,6 +8366,9 @@ public final class HostCoreRuntime {
                 end = entityEventCmdEnds[last];
             }
             entityEventCmdCount--;
+        }
+        if (entityEventCmdCount == cap) {
+            pruneEntityEventCmdRanges(ring, ring.tail());
         }
         if (entityEventCmdCount == cap) {
             int newCap = cap << 1;
@@ -9577,9 +9585,10 @@ public final class HostCoreRuntime {
             }
         }
         boolean drainedToEmpty = false;
-        long issuedUntil = rings.serverCmd.head();
         int issuedMeanwhile = 0;
         try {
+            DualSpscRing issuedRing = rings.serverCmd;
+            long issuedUntil = issuedRing.head();
             while (issuedMeanwhile < MAX_DRAIN_PER_CALL) {
                 DualSpscRing cmdRing = rings.serverCmd;
                 if (batchMetaPoisonCarryOver && batchMetaPoisonRing != cmdRing) {
@@ -9619,7 +9628,7 @@ public final class HostCoreRuntime {
                     }
                     fromEntityEvent = consumeEntityEventCmdRange(cmdRing, recTail);
                 }
-                if (recTail - issuedUntil >= 0L) {
+                if (cmdRing != issuedRing || recTail - issuedUntil >= 0L) {
                     issuedMeanwhile++;
                 }
                 processed++;
@@ -9688,10 +9697,11 @@ public final class HostCoreRuntime {
         this.pendingClearServerCmdAux = false;
         deferredServerCmds.clear();
         pendingSlotSnapshots.clear();
-        while (ring.peekLength() >= 0 && ring.tryPop() != null) {
+        while (ring.tryPop(null, 0, 0) >= 0) {
             dropped++;
         }
         clearEntityEventCmdRanges();
+        this.pendingClearBatchMetaPoison = false;
         clearBatchMetaPoison();
         if (dropped > 0) {
             diagRing.warn("SERVER_CMDS_DROPPED",
