@@ -1247,6 +1247,7 @@ html[data-api-pending="1"] .footer {
 
 .notfound-actions {
   display: flex;
+  justify-content: center;
   gap: 10px;
   margin-top: 12px;
 }

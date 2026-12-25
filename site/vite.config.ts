@@ -3,6 +3,7 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
 const APP_ABS = resolve(import.meta.dirname, "src", "App.tsx").replace(/\\/g, "/");
+const CHUNK_RECOVERY_ABS = resolve(import.meta.dirname, "src", "lib", "chunkRecovery.ts").replace(/\\/g, "/");
 
 interface LazyPageSpec {
   source: string;
@@ -51,6 +52,7 @@ function clientLazyPagesPlugin(isSsrBuild: boolean): Plugin {
       if (!spec) return null;
       return [
         'import { createElement, lazy, useState } from "react";',
+        `import { recoverLazyImport } from ${JSON.stringify(CHUNK_RECOVERY_ABS)};`,
         "let Resolved = null;",
         "let pending = null;",
         "function load() {",
@@ -66,7 +68,7 @@ function clientLazyPagesPlugin(isSsrBuild: boolean): Plugin {
         "  }",
         "  return pending;",
         "}",
-        "const Lazy = lazy(load);",
+        "const Lazy = lazy(() => recoverLazyImport(load));",
         `export function ${spec.preloadName}() {`,
         "  if (!Resolved) load().catch(() => {});",
         "}",

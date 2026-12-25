@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { clearChunkReloadGuard, tryReloadForStaleChunk } from "./lib/chunkRecovery";
 import { Footer } from "./components/Footer";
 import { TopNav } from "./components/TopNav";
 import { MOD_BY_ID, PACK_BY_ID, SHADER_BY_ID, SIGNATURE_SHADER_BY_ID } from "./data/catalogData";
@@ -54,8 +55,64 @@ function PageFallback({ title }: { title: string }) {
   );
 }
 
+class PaletteErrorBoundary extends Component<
+  { open: boolean; preserveForm: boolean; onClose: () => void; children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: unknown): void {
+    if (!this.props.preserveForm) {
+      tryReloadForStaleChunk(error);
+    }
+  }
+
+  render() {
+    if (this.state.failed) {
+      if (!this.props.open) return null;
+      return (
+        <div className="mc-modal-backdrop" role="presentation" onClick={this.props.onClose}>
+          <div
+            className="mc-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Search needs reload"
+            style={{ maxWidth: 400, padding: 20, display: "grid", gap: 12 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <p style={{ margin: 0 }}>
+              Marrow was just updated. Reload the page to open search.
+            </p>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+              <button type="button" className="mc-btn mc-btn-sm" onClick={this.props.onClose}>
+                Close
+              </button>
+              <button
+                type="button"
+                className="mc-btn mc-btn-sm mc-btn-primary"
+                onClick={() => {
+                  clearChunkReloadGuard();
+                  window.location.reload();
+                }}
+              >
+                Reload
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function PaletteHost() {
-  const { paletteOpen } = useStore();
+  const { paletteOpen, setPaletteOpen } = useStore();
+  const { path } = useRoute();
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
@@ -63,10 +120,18 @@ function PaletteHost() {
   }, [paletteOpen]);
 
   if (!mounted && !paletteOpen) return null;
+  const cleanPath = path.split("?", 1)[0];
+  const preserveForm = cleanPath === "/submit" || cleanPath === "/playground";
   return (
-    <Suspense fallback={null}>
-      <LazyCommandPalette />
-    </Suspense>
+    <PaletteErrorBoundary
+      open={paletteOpen}
+      preserveForm={preserveForm}
+      onClose={() => setPaletteOpen(false)}
+    >
+      <Suspense fallback={null}>
+        <LazyCommandPalette />
+      </Suspense>
+    </PaletteErrorBoundary>
   );
 }
 
