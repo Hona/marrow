@@ -570,6 +570,8 @@ priv struct FuseExtraOptions {
     pub sandbox: bool = false
     /// When true (`--allow-input-write`, requires `--sandbox`), allows `.InputWrite` and `.MenuWrite`.
     pub allow_input_write: bool = false
+    /// When true (`--allow-files`, requires `--sandbox`), allows the engine-sandboxed `.Files` capability.
+    pub allow_files: bool = false
 }
 
 priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
@@ -582,6 +584,7 @@ priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
         no_vessel_patches: false
         sandbox: false
         allow_input_write: false
+        allow_files: false
     }
 }
 
@@ -600,9 +603,8 @@ priv fn fuse_is_own_sdk_kit_dir(mdir: str, sdk_root: str) -> bool needs { std.sy
 priv fn fuse_run_sandbox_gate(
     mod_dirs: Vec<str>,
     sdk_root: str,
-    allow_input_write: bool,
+    opts: SandboxOptions,
 ) -> Result<(), str> needs { std.sys.Fs } {
-    let opts: SandboxOptions = SandboxOptions { allow_input_write: allow_input_write }
     let all_v: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
     let i: u64 = 0u64
     while i < mod_dirs.len() {
@@ -1252,7 +1254,7 @@ priv fn fuse_mods_from_dir_with_outputs(
         if allow_host_caps {
             return empty_fuse_run_err("--sandbox cannot be combined with --allow-host-caps")
         }
-        match fuse_run_sandbox_gate(mod_dirs, sdk_root, extra.allow_input_write) {
+        match fuse_run_sandbox_gate(mod_dirs, sdk_root, SandboxOptions { allow_input_write: extra.allow_input_write, allow_files: extra.allow_files }) {
             .Ok { .. } => (),
             .Err { error } => return empty_fuse_run_err(error),
         }
@@ -7343,7 +7345,7 @@ priv fn compile_mods_to_bmod_with_db(
     export_dir: str,
     db_dir: str,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    compile_mods_to_bmod_with_opts(mods_dir, mc_ver, sdk_dir, allow_host_caps, release, export_dir, db_dir, false, false)
+    compile_mods_to_bmod_with_opts(mods_dir, mc_ver, sdk_dir, allow_host_caps, release, export_dir, db_dir, false, sandbox_options_default())
 }
 
 priv fn compile_mods_to_bmod_with_opts(
@@ -7355,7 +7357,7 @@ priv fn compile_mods_to_bmod_with_opts(
     export_dir: str,
     db_dir: str,
     sandbox: bool,
-    allow_input_write: bool,
+    sb_opts: SandboxOptions,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if sandbox && allow_host_caps {
         return .Err("--sandbox cannot be combined with --allow-host-caps")
@@ -7383,7 +7385,7 @@ priv fn compile_mods_to_bmod_with_opts(
         .Err { error } => return .Err(move error),
     }
     if sandbox {
-        match fuse_run_sandbox_gate(mod_dirs, sdk_root, allow_input_write) {
+        match fuse_run_sandbox_gate(mod_dirs, sdk_root, sb_opts) {
             .Ok { .. } => (),
             .Err { error } => return .Err(move error),
         }
@@ -7527,7 +7529,7 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         export_dir,
         db_dir,
         extra.sandbox,
-        extra.allow_input_write,
+        SandboxOptions { allow_input_write: extra.allow_input_write, allow_files: extra.allow_files },
     ) {
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
@@ -7548,6 +7550,7 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         no_vessel_patches: extra.no_vessel_patches
         sandbox: extra.sandbox
         allow_input_write: extra.allow_input_write
+        allow_files: extra.allow_files
     }
     let default_sdk: str = find_sdk_workspace_ancestor(mods_dir) ?? ""
     let use_default_assemble: bool = sdk_dir.len() == 0u64
@@ -7820,7 +7823,7 @@ priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str,
     .Ok(move v)
 }
 
-priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--sandbox] [--allow-input-write] [--allow-host-caps] [--include-c-tags] [--timings] [--json]"
+priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--sandbox] [--allow-input-write] [--allow-files] [--allow-host-caps] [--include-c-tags] [--timings] [--json]"
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let as_json: bool = has_flag(args, "--json")
@@ -7963,6 +7966,8 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             extra.sandbox = true
         } else if a == "--allow-input-write" {
             extra.allow_input_write = true
+        } else if a == "--allow-files" {
+            extra.allow_files = true
         } else if a == "--allow-host-caps" {
             allow_host = true
         } else if a == "--include-c-tags" {
@@ -7983,6 +7988,10 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     }
     if extra.allow_input_write && !extra.sandbox {
         cli_err_out(as_json, "--allow-input-write requires --sandbox")
+        return 2u8
+    }
+    if extra.allow_files && !extra.sandbox {
+        cli_err_out(as_json, "--allow-files requires --sandbox")
         return 2u8
     }
     if extra.sandbox && allow_host {

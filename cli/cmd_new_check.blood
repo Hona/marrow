@@ -1596,7 +1596,7 @@ priv fn check_load_from_workspace(
     1i32
 }
 
-priv const CHECK_USAGE: str = "usage: marrow check [root] [--blood] [--strict-wiring] [--sandbox] [--allow-input-write] [--json]"
+priv const CHECK_USAGE: str = "usage: marrow check [root] [--blood] [--strict-wiring] [--sandbox] [--allow-input-write] [--allow-files] [--json]"
 
 priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let root: str = "."
@@ -1604,6 +1604,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let strict_wiring: bool = false
     let sandbox: bool = false
     let allow_input_write: bool = false
+    let allow_files: bool = false
     let as_json: bool = has_flag(args, "--json")
     let i: u64 = 1u64
     while i < args.len() {
@@ -1619,6 +1620,8 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
             sandbox = true
         } else if a == "--allow-input-write" {
             allow_input_write = true
+        } else if a == "--allow-files" {
+            allow_files = true
         } else if a == "--json" {
             as_json = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' {
@@ -1633,8 +1636,12 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         cli_err_out(as_json, "--allow-input-write requires --sandbox")
         return 2u8
     }
+    if allow_files && !sandbox {
+        cli_err_out(as_json, "--allow-files requires --sandbox")
+        return 2u8
+    }
 
-    let sb_opts: SandboxOptions = SandboxOptions { allow_input_write: allow_input_write }
+    let sb_opts: SandboxOptions = SandboxOptions { allow_input_write: allow_input_write, allow_files: allow_files }
     let sb_checked_root: bool = false
     if sandbox {
         let root_raw: [u8] = root
@@ -2492,7 +2499,7 @@ pub fn skill_markdown() -> str {
     b.push_str("- **Shape raycast:** `WorldRead.raycast_shapes(dim, origin, dir, max_dist, flags) -> Option<BlockHit>` with `RAYCAST_COLLISION` (`0`), `RAYCAST_OUTLINE` (`1`), and `RAYCAST_HIT_FLUIDS` (`2`).\n")
     b.push_str("- **3D beams:** `Gpu.beam_draw(segments: [BeamSegment], additive: bool)` inside `.WorldRenderInstanced` (`on_world_render_instanced`), using camera-relative `rel_start`/`rel_end`, `width`, `glow_or_dash`, `rgba_start`, `rgba_end`, and `uv_flags`.\n")
     b.push_str("- **Live reload & `std.hot`:** each `--cdylib` owns a private `std.hot` table and reload resets the slot's state handle; never pass raw `std.hot` handles or pointers across reloads. Anchor resident state with `marrow.state_claim<T>` / `state_release` / `state_drop` (always release before returning; drop in `on_shutdown`). To keep state across reloads, set `keeps_state: true` in `marrow.blood` and implement `pub fn on_state_save() -> Vec<u8>` and `pub fn on_state_load(raw: [u8])` with a versioned byte format.\n")
-    b.push_str("- **Sandbox cap allowlist (`--sandbox`):** allowed by default (`CAP_WORKBENCH_DEFAULT_MASK`): `.Render`, `.WorldRead`, `.WorldWrite`, `.Input`, `.Hud`, `.Assets`, `.Net`, `.Gen`, `.Machine`, `.Save`, `.Audio`, `.Cache`. Opt-in via `--allow-input-write`: `.InputWrite`, `.MenuWrite`. Always denied: `.Host` (`marrow.Admin`), `.Mic`, `.Files`, and OS host caps `.Fs`, `.NetRaw`, `.Process`.\n")
+    b.push_str("- **Sandbox cap allowlist (`--sandbox`):** allowed by default (`CAP_WORKBENCH_DEFAULT_MASK`): `.Render`, `.WorldRead`, `.WorldWrite`, `.Input`, `.Hud`, `.Assets`, `.Net`, `.Gen`, `.Machine`, `.Save`, `.Audio`, `.Cache`. Opt-in via `--allow-input-write`: `.InputWrite`, `.MenuWrite`. Opt-in via `--allow-files` (`marrow check` / `marrow fuse` only): `.Files`. Always denied: `.Host` (`marrow.Admin`), `.Mic`, and OS host caps `.Fs`, `.NetRaw`, `.Process` (`.Files` also stays denied in `marrow dev --workbench` and `marrow sync --compile-source`).\n")
     b.push_str("- **Sandbox source rules:** `package.blood` permits only `name`, `caps: []`, optional `test_caps: []`, `unloaded`, and pure SDK `Dep { name, caps: [] }` (no `.Git`/`.Path`, `toolchain`, `ffi`, `c_sources`, `allow_ffi`, `link_libs`, `grants`, `trust`, `src`, or raw strings). `.blood` files forbid `union`, `extern`, `@export`, `@c_fn`, `@intrinsic`, `std.Unsafe`, `std.rt`, `std.ffi`, `std.os`, `std.sys`, and `std.test.TrapChild`.\n")
     b.push_str("\n")
     b.push_str("## 5. Fast Dev & Verification Loop\n")
@@ -2664,6 +2671,7 @@ test "cli_skill_markdown_no_em_dash_and_sdk_v2" {
     assert sk.contains("on_state_save")
     assert sk.contains("CAP_WORKBENCH_DEFAULT_MASK")
     assert sk.contains("--sandbox")
+    assert sk.contains("--allow-files")
     assert sk.contains("--empty")
     assert sk.contains("marrow logo --name ping -o assets/ping/icon.png")
     assert sk.contains("--list-traits --json")

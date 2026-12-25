@@ -6,7 +6,7 @@ namespace cli
 // pre-alpha Blood 0.0.22):
 //   1. Strict allowlist parser and clean synthesizer for `package.blood`.
 //   2. Capability policy check on `marrow.blood` (`CAP_REMOTE_DENY_MASK`,
-//      `CAP_WORKBENCH_DEFAULT_MASK`, and opt-in `--allow-input-write`).
+//      `CAP_WORKBENCH_DEFAULT_MASK`, and opt-in `--allow-input-write` / `--allow-files`).
 //   3. Symlink, path, and extension-allowlist walk for mod dirs and archives.
 //   4. Token-level forbidden-syntax scanner for `.blood` files (skipping `//`
 //      comments and string/char/raw-string literals while scanning `${...}`
@@ -49,8 +49,10 @@ pub struct SandboxViolation {
 /// Policy options controlling `check_mod_dir_sandbox` and `check_archive_file_sandbox`.
 @derive(Copy, Eq)
 pub struct SandboxOptions {
-    /// Permits `.InputWrite` and `.MenuWrite` (`.Host`, `.Mic`, `.Files`, and OS host caps stay denied).
+    /// Permits `.InputWrite` and `.MenuWrite` (`.Host`, `.Mic`, and OS host caps stay denied).
     pub allow_input_write: bool = false
+    /// Permits the engine-sandboxed `.Files` capability (`.Host`, `.Mic`, and OS host caps such as `.Fs` stay denied).
+    pub allow_files: bool = false
 }
 
 /// Validated, allowlisted subset of a sandboxed mod's `package.blood`.
@@ -75,9 +77,9 @@ pub struct TimedCmdResult {
     pub truncated: bool
 }
 
-/// Returns default strict `SandboxOptions` (`allow_input_write: false`).
+/// Returns default strict `SandboxOptions` (`allow_input_write: false`, `allow_files: false`).
 pub fn sandbox_options_default() -> SandboxOptions {
-    SandboxOptions { allow_input_write: false }
+    SandboxOptions { allow_input_write: false, allow_files: false }
 }
 
 priv fn sb_push(mut out: Vec<SandboxViolation>, rule: str, path: str, line: u64, message: str) {
@@ -1284,9 +1286,15 @@ pub fn check_sandbox_manifest_caps(
     if remote_denied != 0u64 {
         sb_push(mut out, "forbidden_cap", path, 0u64, "capability ${manifest.format_caps(remote_denied)} is always denied in sandbox mode")
     }
-    let always_denied_sens: u64 = m.caps_mask & (manifest.CAP_MIC | manifest.CAP_FILES)
+    let always_denied_sens: u64 = m.caps_mask & manifest.CAP_MIC
     if always_denied_sens != 0u64 {
         sb_push(mut out, "forbidden_cap", path, 0u64, "sensitive capability ${manifest.format_caps(always_denied_sens)} is always denied in sandbox mode")
+    }
+    if !opts.allow_files {
+        let files_denied: u64 = m.caps_mask & manifest.CAP_FILES
+        if files_denied != 0u64 {
+            sb_push(mut out, "sensitive_cap", path, 0u64, "sensitive capability ${manifest.format_caps(files_denied)} is denied in sandbox mode (pass --allow-files to permit)")
+        }
     }
     let input_write_mask: u64 = manifest.CAP_INPUT_WRITE | manifest.CAP_MENU_WRITE
     if !opts.allow_input_write {

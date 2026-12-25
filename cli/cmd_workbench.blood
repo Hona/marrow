@@ -3498,7 +3498,7 @@ priv fn wb_is_forbidden_policy_rule(rule: str) -> bool {
 }
 
 priv fn wb_check_mod_dir(mod_dir: str, expected_mod_id: str, allow_input_write: bool) -> WbCheckResult needs { std.sys.Fs } {
-    let sb_opts: SandboxOptions = SandboxOptions { allow_input_write: allow_input_write }
+    let sb_opts: SandboxOptions = SandboxOptions { allow_input_write: allow_input_write, allow_files: false }
     let vs: Vec<SandboxViolation> = check_mod_dir_sandbox(mod_dir, sb_opts)
     if vs.len() > 0u64 {
         let forbidden: bool = false
