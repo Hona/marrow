@@ -53,7 +53,8 @@ public final class BlockBaseAssets {
         "tags/block/all_hanging_signs.json",
         "tags/item/signs.json",
         "tags/item/hanging_signs.json",
-        "tags/item/skulls.json"
+        "tags/item/skulls.json",
+        "tags/block/flower_pots.json"
     );
 
     private static final String[] CARDINALS = { "north", "east", "south", "west" };
@@ -148,6 +149,9 @@ public final class BlockBaseAssets {
                 }
                 case McntDefs.BLOCK_BASE_SKULL -> {
                     if (hasItem) addTag(buckets, "tags/item/skulls.json", id);
+                }
+                case McntDefs.BLOCK_BASE_FLOWER_POT -> {
+                    addTag(buckets, "tags/block/flower_pots.json", id);
                 }
                 default -> {
                     // Pane and Pillar have no standard vanilla block/item tag in 26.4.1.
@@ -382,6 +386,11 @@ public final class BlockBaseAssets {
             }
             case McntDefs.BLOCK_BASE_WALL_SKULL -> {
                 out.put("blockstates/" + p + ".json", "{\"variants\":{\"\":{\"model\":\"minecraft:block/skull\"}}}");
+            }
+            case McntDefs.BLOCK_BASE_FLOWER_POT -> {
+                out.put("blockstates/" + p + ".json", "{\"variants\":{\"\":{\"model\":\"" + m + "\"}}}");
+                out.put("models/block/" + p + ".json",
+                    "{\"parent\":\"minecraft:block/flower_pot_cross\",\"textures\":{\"plant\":\"" + tex + "\"}}");
             }
             default -> {
                 return Collections.emptyMap();

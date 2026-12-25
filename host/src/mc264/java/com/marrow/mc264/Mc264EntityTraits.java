@@ -85,10 +85,19 @@ public final class Mc264EntityTraits {
         int baseHarvestTier,
         float nightVisionScale,
         float mobDetectRangeMult,
-        float breakSpeedMult
+        float breakSpeedMult,
+        float useItemSpeedMult,
+        float bouncy,
+        int jumpCount,
+        float protectionCapBonus,
+        float criticalDamageMult,
+        float knockbackMult,
+        float goodEffectDurationMult,
+        float badEffectDurationMult
     ) {
         static final MergedScalars DEFAULT = new MergedScalars(
-            1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0, 0.0f, 1.0f, 1.0f);
+            1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0, 0.0f, 1.0f, 1.0f,
+            1.0f, 0.0f, 0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
 
         boolean isDefault() {
             return swimSpeedMult == 1.0f
@@ -103,7 +112,15 @@ public final class Mc264EntityTraits {
                 && baseHarvestTier == 0
                 && nightVisionScale == 0.0f
                 && mobDetectRangeMult == 1.0f
-                && breakSpeedMult == 1.0f;
+                && breakSpeedMult == 1.0f
+                && useItemSpeedMult == 1.0f
+                && bouncy == 0.0f
+                && jumpCount == 0
+                && protectionCapBonus == 0.0f
+                && criticalDamageMult == 1.0f
+                && knockbackMult == 1.0f
+                && goodEffectDurationMult == 1.0f
+                && badEffectDurationMult == 1.0f;
         }
     }
 
@@ -129,6 +146,14 @@ public final class Mc264EntityTraits {
             float nv = 0.0f;
             float detect = 1.0f;
             float brk = 1.0f;
+            float useSpd = 1.0f;
+            float bouncy = 0.0f;
+            float jumps = 0.0f;
+            float protCap = 0.0f;
+            float crit = 1.0f;
+            float kb = 1.0f;
+            float goodEff = 1.0f;
+            float badEff = 1.0f;
             for (float[] arr : byMod.values()) {
                 if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_SWIM_SPEED_MULT])) {
                     swim *= arr[WearablesCodec.TRAIT_STAT_SWIM_SPEED_MULT];
@@ -171,6 +196,31 @@ public final class Mc264EntityTraits {
                 if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_BREAK_SPEED_MULT])) {
                     brk *= arr[WearablesCodec.TRAIT_STAT_BREAK_SPEED_MULT];
                 }
+                if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_USE_ITEM_SPEED_MULT])) {
+                    useSpd *= arr[WearablesCodec.TRAIT_STAT_USE_ITEM_SPEED_MULT];
+                }
+                if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_BOUNCY])) {
+                    float v = arr[WearablesCodec.TRAIT_STAT_BOUNCY];
+                    if (v > bouncy) bouncy = v;
+                }
+                if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_JUMP_COUNT])) {
+                    jumps += arr[WearablesCodec.TRAIT_STAT_JUMP_COUNT];
+                }
+                if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_PROTECTION_CAP])) {
+                    protCap += arr[WearablesCodec.TRAIT_STAT_PROTECTION_CAP];
+                }
+                if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_CRITICAL_DAMAGE_MULT])) {
+                    crit *= arr[WearablesCodec.TRAIT_STAT_CRITICAL_DAMAGE_MULT];
+                }
+                if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_KNOCKBACK_MULT])) {
+                    kb *= arr[WearablesCodec.TRAIT_STAT_KNOCKBACK_MULT];
+                }
+                if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_GOOD_EFFECT_DURATION_MULT])) {
+                    goodEff *= arr[WearablesCodec.TRAIT_STAT_GOOD_EFFECT_DURATION_MULT];
+                }
+                if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_BAD_EFFECT_DURATION_MULT])) {
+                    badEff *= arr[WearablesCodec.TRAIT_STAT_BAD_EFFECT_DURATION_MULT];
+                }
             }
             this.merged = new MergedScalars(
                 clampFinite(swim, 0.0f, 16.0f, 1.0f),
@@ -185,7 +235,15 @@ public final class Mc264EntityTraits {
                 tier,
                 clampFinite(nv, 0.0f, 1.0f, 0.0f),
                 clampFinite(detect, 0.0f, 1.0f, 1.0f),
-                clampFinite(brk, 0.0f, com.marrow.hostcore.CombatEntityCodec.BREAK_SPEED_MULT_MAX, 1.0f)
+                clampFinite(brk, 0.0f, com.marrow.hostcore.CombatEntityCodec.BREAK_SPEED_MULT_MAX, 1.0f),
+                clampFinite(useSpd, 0.0f, 5.0f, 1.0f),
+                clampFinite(bouncy, 0.0f, 2.0f, 0.0f),
+                Math.clamp(Math.round(clampFinite(jumps, 0.0f, 16.0f, 0.0f)), 0, 16),
+                clampFinite(protCap, -20.0f, 4.75f, 0.0f),
+                clampFinite(crit, 0.0f, 16.0f, 1.0f),
+                clampFinite(kb, 0.0f, 16.0f, 1.0f),
+                clampFinite(goodEff, 0.0f, 16.0f, 1.0f),
+                clampFinite(badEff, 0.0f, 16.0f, 1.0f)
             );
         }
 
@@ -291,6 +349,14 @@ public final class Mc264EntityTraits {
             case WearablesCodec.TRAIT_STAT_MOB_DETECT_RANGE_MULT -> Math.clamp(value, 0.0f, 1.0f);
             case WearablesCodec.TRAIT_STAT_BREAK_SPEED_MULT ->
                 Math.clamp(value, 0.0f, com.marrow.hostcore.CombatEntityCodec.BREAK_SPEED_MULT_MAX);
+            case WearablesCodec.TRAIT_STAT_USE_ITEM_SPEED_MULT -> Math.clamp(value, 0.0f, 5.0f);
+            case WearablesCodec.TRAIT_STAT_BOUNCY -> Math.clamp(value, 0.0f, 2.0f);
+            case WearablesCodec.TRAIT_STAT_JUMP_COUNT -> Math.clamp(Math.round(value), 0, 16);
+            case WearablesCodec.TRAIT_STAT_PROTECTION_CAP -> Math.clamp(value, -20.0f, 4.75f);
+            case WearablesCodec.TRAIT_STAT_CRITICAL_DAMAGE_MULT,
+                 WearablesCodec.TRAIT_STAT_KNOCKBACK_MULT,
+                 WearablesCodec.TRAIT_STAT_GOOD_EFFECT_DURATION_MULT,
+                 WearablesCodec.TRAIT_STAT_BAD_EFFECT_DURATION_MULT -> Math.clamp(value, 0.0f, 16.0f);
             default -> value;
         };
         boolean isDefault = clamped == WearablesCodec.traitStatDefault(stat);
@@ -440,6 +506,9 @@ public final class Mc264EntityTraits {
         WearablesCodec.putLe32(b, 32, Float.floatToRawIntBits(s.nightVisionScale()));
         WearablesCodec.putLe32(b, 36, Float.floatToRawIntBits(s.baseHarvestTier()));
         WearablesCodec.putLe32(b, 40, Float.floatToRawIntBits(s.breakSpeedMult()));
+        WearablesCodec.putLe32(b, 44, Float.floatToRawIntBits(s.useItemSpeedMult()));
+        WearablesCodec.putLe32(b, 48, Float.floatToRawIntBits(s.bouncy()));
+        WearablesCodec.putLe32(b, 52, Float.floatToRawIntBits(s.jumpCount()));
         return b;
     }
 
@@ -466,7 +535,9 @@ public final class Mc264EntityTraits {
             recountRemote();
             return true;
         }
-        if (flags != 0 || (data.length != WearablesCodec.MTR1_SET_BYTES && data.length != WearablesCodec.MTR1_SET_BYTES_V1)) {
+        if (flags != 0 || (data.length != WearablesCodec.MTR1_SET_BYTES
+            && data.length != WearablesCodec.MTR1_SET_BYTES_V2
+            && data.length != WearablesCodec.MTR1_SET_BYTES_V1)) {
             return false;
         }
         int mask = WearablesCodec.le32(data, 12) & WearablesCodec.TRAIT_MASK;
@@ -476,11 +547,19 @@ public final class Mc264EntityTraits {
         float drink = clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 28)), 0.05f, 64.0f, 1.0f);
         float nv = clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 32)), 0.0f, 1.0f, 0.0f);
         int tier = Math.clamp(Math.round(clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 36)), 0.0f, 5.0f, 0.0f)), 0, 5);
-        float brk = data.length >= WearablesCodec.MTR1_SET_BYTES
+        float brk = data.length >= WearablesCodec.MTR1_SET_BYTES_V2
             ? clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 40)), 0.0f,
                 com.marrow.hostcore.CombatEntityCodec.BREAK_SPEED_MULT_MAX, 1.0f)
             : 1.0f;
-        MergedScalars sc = new MergedScalars(swim, ice, eat, drink, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, tier, nv, 1.0f, brk);
+        float useSpd = data.length >= WearablesCodec.MTR1_SET_BYTES
+            ? clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 44)), 0.0f, 5.0f, 1.0f) : 1.0f;
+        float bouncy = data.length >= WearablesCodec.MTR1_SET_BYTES
+            ? clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 48)), 0.0f, 2.0f, 0.0f) : 0.0f;
+        int jumps = data.length >= WearablesCodec.MTR1_SET_BYTES
+            ? Math.clamp(Math.round(clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 52)), 0.0f, 16.0f, 0.0f)), 0, 16) : 0;
+        MergedScalars sc = new MergedScalars(
+            swim, ice, eat, drink, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, tier, nv, 1.0f, brk,
+            useSpd, bouncy, jumps, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
         if (mask == 0 && sc.isDefault()) {
             REMOTE_CLIENT.remove(Integer.valueOf(entityId));
         } else {
@@ -905,13 +984,130 @@ public final class Mc264EntityTraits {
 
     /** {@code ServerGamePacketListenerImpl.handleMovePlayer} tail hook clearing {@code clientIsFloating}. */
     public static void onAfterHandleMovePlayer(ServerGamePacketListenerImpl listener) {
-        if (Mc264Attributes.activeTraitCount() == 0 || listener == null || CLIENT_IS_FLOATING == null) return;
+        if ((Mc264Attributes.activeTraitCount() == 0 && activeScalarCount == 0)
+            || listener == null || CLIENT_IS_FLOATING == null) return;
         ServerPlayer sp = listener.player;
         if (sp == null) return;
         int m = Mc264Attributes.traitMaskOfId(sp.getId());
         if ((m & (WearablesCodec.TRAIT_ALLOW_FLOATING | WearablesCodec.TRAIT_SWIM_IN_AIR)) != 0) {
             CLIENT_IS_FLOATING.set(listener, Boolean.FALSE);
+            return;
         }
+        MergedScalars sc = serverScalarsOf(sp.getId());
+        if (sc != null && (sc.jumpCount() > 0 || sc.bouncy() > 0.0f)) {
+            CLIENT_IS_FLOATING.set(listener, Boolean.FALSE);
+        }
+    }
+
+    /** {@code LivingEntity.getEntityBounciness()} tailFilterReturn ({@code TRAIT_STAT_BOUNCY}). */
+    public static double filterEntityBounciness(double orig, LivingEntity entity) {
+        if (activeScalarCount == 0 && activeRemoteCount == 0) return orig;
+        MergedScalars sc = scalarsOf(entity);
+        return (sc != null && sc.bouncy() > orig) ? sc.bouncy() : orig;
+    }
+
+    /** {@code LivingEntity.causeFallDamage} headVeto suppressing fall damage when bouncy and not sneaking. */
+    public static boolean shouldCancelBouncyFallDamage(LivingEntity entity) {
+        if ((activeScalarCount == 0 && activeRemoteCount == 0) || entity == null || entity.isSuppressingBounce()) {
+            return false;
+        }
+        MergedScalars sc = scalarsOf(entity);
+        return sc != null && sc.bouncy() > 0.0f;
+    }
+
+    /** Replaces {@code CombatRules.getDamageAfterMagicAbsorb(FF)F} in {@code LivingEntity.getDamageAfterMagicAbsorb}. */
+    public static float applyMagicAbsorb(float damage, float epf, LivingEntity entity) {
+        float cap = 20.0f;
+        if (activeScalarCount != 0 && entity != null) {
+            MergedScalars sc = scalarsOf(entity);
+            if (sc != null && sc.protectionCapBonus() != 0.0f) {
+                cap = Math.clamp(20.0f + sc.protectionCapBonus(), 0.0f, 24.75f);
+            }
+        }
+        float clamped = Math.clamp(epf, 0.0f, cap);
+        return damage * (1.0f - clamped / 25.0f);
+    }
+
+    /** Scales vanilla's {@code 1.5f} critical-hit multiplier in {@code Player.attack} ({@code TRAIT_STAT_CRITICAL_DAMAGE_MULT}). */
+    public static float scaleCriticalFactor(float baseFactor, Player player) {
+        if (activeScalarCount == 0 || player == null) return baseFactor;
+        MergedScalars sc = scalarsOf(player);
+        return sc != null ? baseFactor * sc.criticalDamageMult() : baseFactor;
+    }
+
+    /** Scales incoming knockback strength in {@code LivingEntity.knockback} ({@code TRAIT_STAT_KNOCKBACK_MULT}). */
+    public static double scaleKnockback(double strength, LivingEntity entity) {
+        if (activeScalarCount == 0 || entity == null) return strength;
+        MergedScalars sc = scalarsOf(entity);
+        return sc != null ? strength * sc.knockbackMult() : strength;
+    }
+
+    /**
+     * Head filter on {@code LivingEntity.addEffect(MobEffectInstance, Entity)}.
+     * Applies {@code TRAIT_STAT_GOOD_EFFECT_DURATION_MULT} / {@code BAD_EFFECT_DURATION_MULT} and
+     * dispatches {@code .EffectApply} ({@code EXT_HOOK_ID_EFFECT_APPLY = 18}) on the server.
+     * Returns {@code null} to cancel applying the effect.
+     */
+    public static net.minecraft.world.effect.MobEffectInstance filterAddEffect(
+        LivingEntity entity, net.minecraft.world.effect.MobEffectInstance inst, Entity source
+    ) {
+        if (entity == null || inst == null || entity.level().isClientSide()) {
+            return inst;
+        }
+        net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect> holder = inst.getEffect();
+        net.minecraft.world.effect.MobEffect eff = holder != null ? holder.value() : null;
+        if (eff == null) return inst;
+        net.minecraft.world.effect.MobEffectCategory cat = eff.getCategory();
+        net.minecraft.world.effect.MobEffectInstance cur = inst;
+
+        if (activeScalarCount != 0 && !cur.isInfiniteDuration() && !eff.isInstantaneous()) {
+            MergedScalars sc = scalarsOf(entity);
+            if (sc != null) {
+                float mult = cat == net.minecraft.world.effect.MobEffectCategory.BENEFICIAL
+                    ? sc.goodEffectDurationMult()
+                    : (cat == net.minecraft.world.effect.MobEffectCategory.HARMFUL ? sc.badEffectDurationMult() : 1.0f);
+                if (mult != 1.0f) {
+                    int scaled = Math.round(cur.getDuration() * mult);
+                    if (scaled <= 0) return null;
+                    cur = new net.minecraft.world.effect.MobEffectInstance(
+                        holder, scaled, cur.getAmplifier(), cur.isAmbient(), cur.isVisible(), cur.showIcon());
+                }
+            }
+        }
+
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        com.marrow.hostcore.HostCoreRuntime rt = ad != null ? ad.runtime() : null;
+        if (rt == null || !rt.hasActiveExtHooks()) {
+            return cur;
+        }
+        net.minecraft.resources.Identifier effKey = holder.unwrapKey()
+            .map(net.minecraft.resources.ResourceKey::identifier)
+            .orElseGet(() -> net.minecraft.core.registries.BuiltInRegistries.MOB_EFFECT.getKey(eff));
+        if (effKey == null) return cur;
+        int catCode = switch (cat) {
+            case BENEFICIAL -> 0;
+            case HARMFUL -> 1;
+            case NEUTRAL -> 2;
+        };
+        int flags = (cur.isAmbient() ? 1 : 0)
+            | (cur.isVisible() ? 2 : 0)
+            | (cur.showIcon() ? 4 : 0)
+            | (entity instanceof ServerPlayer ? 8 : 0);
+        int pid = entity instanceof ServerPlayer sp ? sp.getId() : 0;
+        long srcId = source != null ? Mc264Adapter.liveEntityId(source.getId()) : 0L;
+        int dim = Mc264Adapter.dimensionId(entity.level());
+        var outcome = rt.dispatchEffectApply(
+            catCode, flags, dim, pid, Mc264Adapter.liveEntityId(entity.getId()), srcId,
+            com.marrow.hostcore.Xxh64.hash(effKey.toString()), cur.getDuration(), cur.getAmplifier()
+        );
+        if (outcome.cancel()) return null;
+        if (outcome.modified()) {
+            if (outcome.durationTicks() == 0 && !eff.isInstantaneous()) return null;
+            return new net.minecraft.world.effect.MobEffectInstance(
+                holder, outcome.durationTicks(), outcome.amplifier(),
+                cur.isAmbient(), cur.isVisible(), cur.showIcon());
+        }
+        return cur;
     }
 
     /** Predicate for {@code TRAIT_REPEL_CREEPERS}. */

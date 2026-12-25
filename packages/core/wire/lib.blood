@@ -1804,7 +1804,7 @@ pub const EXT_HOOK_DISPATCH_TAG: u64 = 1u64 << 62u64
 pub const EXT_HOOK_ID_MASK: u64 = 0xFFFF_FFFFu64
 
 /// Number of assigned extended hooks dispatched through `BMOD_OP_EXT_HOOK`.
-pub const EXT_HOOK_COUNT: u64 = 17u64
+pub const EXT_HOOK_COUNT: u64 = 18u64
 
 /// 1-based extended hook ID for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
@@ -1857,6 +1857,9 @@ pub const EXT_HOOK_ID_EXPLOSION_DETONATE: u32 = 16u32
 /// 1-based extended hook ID for server-side `.WorldSpawn` (`on_world_spawn`).
 pub const EXT_HOOK_ID_WORLD_SPAWN: u32 = 17u32
 
+/// 1-based extended hook ID for server-side `.EffectApply` (`on_effect_apply`).
+pub const EXT_HOOK_ID_EFFECT_APPLY: u32 = 18u32
+
 /// Extended hook subscription bit (`0`) for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = 1u64 << 0u64
 
@@ -1907,6 +1910,9 @@ pub const EXT_HOOK_EXPLOSION_DETONATE: u64 = 1u64 << 15u64
 
 /// Extended hook subscription bit (`16`) for server-side `.WorldSpawn` (`on_world_spawn`).
 pub const EXT_HOOK_WORLD_SPAWN: u64 = 1u64 << 16u64
+
+/// Extended hook subscription bit (`17`) for server-side `.EffectApply` (`on_effect_apply`).
+pub const EXT_HOOK_EFFECT_APPLY: u64 = 1u64 << 17u64
 
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = (1u64 << EXT_HOOK_COUNT) - 1u64
@@ -2037,6 +2043,13 @@ pub const WORLD_SPAWN_MAGIC: u32 = 0x3153_574Du32
 pub const WORLD_SPAWN_VERSION: u16 = 1u16
 /// Fixed little-endian byte size of one `MWS1` payload (`<= HF_COMBAT_LOOT_MAILBOX_BYTES`).
 pub const WORLD_SPAWN_BYTES: u64 = 40u64
+
+/// Little-endian FourCC magic (`"MEF1"`) for `.EffectApply` mailbox payloads.
+pub const EFFECT_APPLY_MAGIC: u32 = 0x3146_454Du32
+/// Wire format version for `MEF1` `.EffectApply` mailbox payloads.
+pub const EFFECT_APPLY_VERSION: u16 = 1u16
+/// Fixed little-endian byte size of one `MEF1` payload (`<= HF_COMBAT_LOOT_MAILBOX_BYTES`).
+pub const EFFECT_APPLY_BYTES: u64 = 64u64
 
 /// Wire format version for `MCB1` client block-break prediction mailbox payloads.
 pub const CLIENT_BLOCK_BREAK_VERSION: u16 = 1u16

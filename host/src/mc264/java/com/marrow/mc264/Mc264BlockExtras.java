@@ -98,7 +98,9 @@ public final class Mc264BlockExtras {
     private static final Object REMOTE_IMITATE_LOCK = new Object();
     private static final ThreadLocal<Boolean> IN_IMITATE = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static volatile int burningCount;
+    private static final java.util.concurrent.ConcurrentHashMap<Block, Integer> STICKY_BLOCKS = new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile int extinguishCount;
+    private static volatile int stickyCount;
     private static volatile int imitateCount;
     private static volatile int remoteImitateCount;
     private static volatile int largeImitateCount;
@@ -264,6 +266,78 @@ public final class Mc264BlockExtras {
         burningCount = BURNING_PATH_BLOCKS.size();
         extinguishCount = WATER_EXTINGUISH_BLOCKS.size();
         Mc264BlockLifecycle.registerBlockFlags(blk, ex);
+    }
+
+    /** Registers or clears a block's {@code MEXT}/{@code MBX2} piston stickiness mode ({@code STICKY_*}). */
+    static void registerBlockSticky(Block blk, int stickyMode) {
+        if (blk == null) return;
+        if (stickyMode > com.marrow.hostcore.McntExtDir.STICKY_NONE
+            && stickyMode <= com.marrow.hostcore.McntExtDir.STICKY_MODE_MAX) {
+            STICKY_BLOCKS.put(blk, Integer.valueOf(stickyMode));
+        } else {
+            STICKY_BLOCKS.remove(blk);
+        }
+        stickyCount = STICKY_BLOCKS.size();
+    }
+
+    /** {@code PistonStructureResolver.isSticky(BlockState)} tailFilterReturn for {@code MBX2 STICKY_*}. */
+    public static boolean filterPistonIsSticky(boolean orig, BlockState state) {
+        if (orig || stickyCount == 0 || state == null) return orig;
+        return STICKY_BLOCKS.containsKey(state.getBlock());
+    }
+
+    /** {@code PistonStructureResolver.canStickToEachOther(BlockState, BlockState)} tailFilterReturn. */
+    public static boolean filterPistonCanStick(boolean orig, BlockState a, BlockState b) {
+        if (stickyCount == 0 || a == null || b == null) return orig;
+        Block ba = a.getBlock();
+        Block bb = b.getBlock();
+        Integer maObj = STICKY_BLOCKS.get(ba);
+        Integer mbObj = STICKY_BLOCKS.get(bb);
+        if (maObj == null && mbObj == null) return orig;
+        int ma = maObj != null ? maObj.intValue() : com.marrow.hostcore.McntExtDir.STICKY_NONE;
+        int mb = mbObj != null ? mbObj.intValue() : com.marrow.hostcore.McntExtDir.STICKY_NONE;
+        return canStickModes(
+            ma, mb, ba == bb,
+            a.is(net.minecraft.world.level.block.Blocks.SLIME_BLOCK),
+            a.is(net.minecraft.world.level.block.Blocks.HONEY_BLOCK),
+            b.is(net.minecraft.world.level.block.Blocks.SLIME_BLOCK),
+            b.is(net.minecraft.world.level.block.Blocks.HONEY_BLOCK)
+        );
+    }
+
+    /** Symmetric pure-Java stickiness evaluation for {@code MBX2 STICKY_*} and vanilla slime/honey. */
+    public static boolean canStickModes(
+        int modeA, int modeB, boolean sameBlock,
+        boolean aSlime, boolean aHoney, boolean bSlime, boolean bHoney
+    ) {
+        boolean aSticky = modeA != 0 || aSlime || aHoney;
+        boolean bSticky = modeB != 0 || bSlime || bHoney;
+        if (!aSticky && !bSticky) return false;
+        return acceptsStick(modeA, aSlime, aHoney, modeB, bSticky, bSlime, bHoney, sameBlock)
+            && acceptsStick(modeB, bSlime, bHoney, modeA, aSticky, aSlime, aHoney, sameBlock);
+    }
+
+    private static boolean acceptsStick(
+        int selfMode, boolean selfSlime, boolean selfHoney,
+        int otherMode, boolean otherSticky, boolean otherSlime, boolean otherHoney,
+        boolean sameBlock
+    ) {
+        if (selfMode == com.marrow.hostcore.McntExtDir.STICKY_NONE) {
+            if (selfSlime) return !otherHoney;
+            if (selfHoney) return !otherSlime;
+            return true;
+        }
+        return switch (selfMode) {
+            case com.marrow.hostcore.McntExtDir.STICKY_ALL -> true;
+            case com.marrow.hostcore.McntExtDir.STICKY_SELF_ONLY -> sameBlock;
+            case com.marrow.hostcore.McntExtDir.STICKY_NOT_SELF -> !sameBlock;
+            case com.marrow.hostcore.McntExtDir.STICKY_GROUP_A,
+                 com.marrow.hostcore.McntExtDir.STICKY_GROUP_B,
+                 com.marrow.hostcore.McntExtDir.STICKY_GROUP_C,
+                 com.marrow.hostcore.McntExtDir.STICKY_GROUP_D ->
+                !otherSticky || otherMode == selfMode || otherMode == com.marrow.hostcore.McntExtDir.STICKY_ALL;
+            default -> false;
+        };
     }
 
     static int handleHostCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {

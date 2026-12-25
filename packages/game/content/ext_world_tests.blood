@@ -11,7 +11,7 @@ priv fn dummy_entity_def() -> EntityDef {
 }
 
 test "menb_boats_zombie_mspn_mzmb_mbx2_and_part_colored_roundtrip" {
-    assert ENT_BASE_BOAT == 5u8 && ENT_BASE_CHEST_BOAT == 6u8 && ENT_BASE_ZOMBIE == 7u8 && ENT_BASE_MAX == 7u8
+    assert ENT_BASE_BOAT == 5u8 && ENT_BASE_CHEST_BOAT == 6u8 && ENT_BASE_ZOMBIE == 7u8 && ENT_BASE_MAX == 10u8
     assert PART_FLAG_COLORED == (1u32 << 11u32)
     assert SPAWN_PLACEMENT_MAGIC == 0x4E50_534Du32 && STRIDE_SPAWN_PLACEMENT == 16u32
     assert ZOMBIE_DEF_MAGIC == 0x424D_5A4Du32 && STRIDE_ZOMBIE_DEF == 32u32

@@ -77,10 +77,10 @@ pub fn rtw_entity_details(b: HostBridge, entity: ai.EntityId) -> Option<marrow.E
         if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return .None }
         let req: [u8; 8] = [0u8; 8]
         wire.put_u64_le(mut req, 0u64, entity.bits)
-        let resp: [u8; 73] = [0u8; 73]
+        let resp: [u8; 105] = [0u8; 105]
         let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_DETAILS, req, mut resp)
-        if rc != 73i32 || resp[0u64] != 1u8 { return .None }
-        return marrow.decode_entity_details(resp[1u64..73u64])
+        if (rc != 73i32 && rc != 105i32) || resp[0u64] != 1u8 { return .None }
+        return marrow.decode_entity_details(resp[1u64..rc.to_u64()])
     }
     b.sim.ei.details.lookup(entity.bits)
 }
@@ -555,11 +555,12 @@ priv fn svc_wr_entity_inspect(
         }
         let d: Option<marrow.EntityDetails> = rtw_entity_details(b_sl[0u64], eid)
         rt_box_put<HostBridge>(bh, move b_bx)
-        let buf: [u8; 73] = [0u8; 73]
+        let buf: [u8; 105] = [0u8; 105]
         if d is .Some(v) {
-            if marrow.encode_entity_details(v, mut buf[1u64..73u64]) {
+            if marrow.encode_entity_details(v, mut buf[1u64..105u64]) {
                 buf[0u64] = 1u8
-                return svc_reply_bytes(out_ptr, out_cap, buf)
+                let n_out: u64 = if out_cap >= 105u32 { 105u64 } else { 73u64 }
+                return svc_reply_bytes(out_ptr, out_cap, buf[0u64..n_out])
             }
         }
         svc_reply_bytes(out_ptr, out_cap, buf[0u64..1u64])

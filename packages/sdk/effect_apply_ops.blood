@@ -1,0 +1,152 @@
+namespace marrow
+
+// Server-side `.EffectApply` extended hook (`MEF1`, `EXT_HOOK_ID_EFFECT_APPLY = 18`, 64 B)
+// and `AbstractCubeMob` size constants for `WorldWrite.entity_set_size`.
+
+/// Highest valid `EFFECT_CAT_*` value (reuses `EFFECT_CAT_BENEFICIAL=0`, `HARMFUL=1`, `NEUTRAL=2`).
+pub const EFFECT_CAT_MAX: u8 = 2u8
+
+/// `EffectApplyEvent.flags` bit 0: `MobEffectInstance.isAmbient()`.
+pub const EFFECT_APPLY_EV_AMBIENT: u8 = 1u8 << 0u8
+/// `EffectApplyEvent.flags` bit 1: `MobEffectInstance.isVisible()` (particles shown).
+pub const EFFECT_APPLY_EV_VISIBLE: u8 = 1u8 << 1u8
+/// `EffectApplyEvent.flags` bit 2: `MobEffectInstance.showIcon()`.
+pub const EFFECT_APPLY_EV_SHOW_ICON: u8 = 1u8 << 2u8
+/// `EffectApplyEvent.flags` bit 3: target entity is a `ServerPlayer` (`player_id != 0`).
+pub const EFFECT_APPLY_EV_IS_PLAYER: u8 = 1u8 << 3u8
+/// Bitmask of all defined `EFFECT_APPLY_EV_*` bits.
+pub const EFFECT_APPLY_EV_FLAGS_MASK: u8 = 0x0Fu8
+
+/// `MEF1` mailbox `out_flags` bit 0: cancel/block applying the effect.
+pub const EFFECT_APPLY_OUT_CANCEL: u32 = 1u32 << 0u32
+/// `MEF1` mailbox `out_flags` bit 1: replace duration and amplifier with `out_duration`/`out_amplifier`.
+pub const EFFECT_APPLY_OUT_MODIFY: u32 = 1u32 << 1u32
+
+/// Minimum valid `AbstractCubeMob` size for `WorldWrite.entity_set_size` (`1`).
+pub const CUBE_MOB_MIN_SIZE: i32 = 1i32
+/// Maximum valid `AbstractCubeMob` size for `WorldWrite.entity_set_size` (`127`).
+pub const CUBE_MOB_MAX_SIZE: i32 = 127i32
+
+/// Typed server-side event passed to `pub fn on_effect_apply(ev: marrow.EffectApplyEvent)`.
+///
+/// Fired at the head of `LivingEntity.addEffect(MobEffectInstance, Entity)` on the server, after
+/// `TRAIT_STAT_GOOD_EFFECT_DURATION_MULT` / `TRAIT_STAT_BAD_EFFECT_DURATION_MULT` scaling.
+/// Call `Core.cancel_event()` or `WorldWrite.effect_apply_set_result(true, 0, 0)` to block the
+/// effect (immunity), or `WorldWrite.effect_apply_set_result(false, new_duration, new_amplifier)`
+/// to adjust its duration (`-1` = infinite) and amplifier (`0..=255`).
+@derive(Copy, Eq)
+pub struct EffectApplyEvent {
+    /// `EFFECT_CAT_*` (`0` beneficial, `1` harmful, `2` neutral).
+    pub category: u8
+    /// Bitmask of `EFFECT_APPLY_EV_*` bits.
+    pub flags: u8
+    /// Dimension ID of the target entity.
+    pub dim: i32
+    /// Target `player_id` when `EFFECT_APPLY_EV_IS_PLAYER` is set, else `0`.
+    pub player_id: u32
+    /// Target `LivingEntity` handle.
+    pub entity: ai.EntityId
+    /// Optional source `Entity` handle (`0` when `null`).
+    pub source: ai.EntityId
+    /// `xxh64("ns:path", 0)` of the `MobEffect` registry key.
+    pub effect_hash: u64
+    /// Incoming duration in ticks (`-1` = infinite, already scaled by trait duration multipliers).
+    pub duration_ticks: i32
+    /// Incoming zero-based amplifier (`0..=255`).
+    pub amplifier: i32
+}
+
+/// Last simulated `WorldWrite.effect_apply_set_result` recorded by `SimHost`.
+@derive(Copy, Eq)
+pub struct SimEffectApplyResult {
+    /// Whether the effect application was cancelled.
+    pub cancel: bool
+    /// Replacement duration in ticks (`-1` = infinite).
+    pub duration_ticks: i32
+    /// Replacement zero-based amplifier (`0..=255`).
+    pub amplifier: i32
+}
+
+/// Last simulated `WorldWrite.entity_set_size` call recorded by `SimHost`.
+@derive(Copy, Eq)
+pub struct SimEntitySize {
+    /// Target entity handle.
+    pub entity: ai.EntityId
+    /// Requested `AbstractCubeMob` size (`1..=127`).
+    pub size: i32
+    /// Whether health was reset to the new size's max health.
+    pub reset_health: bool
+}
+
+/// Encodes `ev` into a 64-byte little-endian `MEF1` mailbox payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_effect_apply_event(ev: EffectApplyEvent, mut dst: [u8]) -> bool {
+    if dst.len() < wire.EFFECT_APPLY_BYTES
+        || ev.category > EFFECT_CAT_MAX
+        || (ev.flags & (~EFFECT_APPLY_EV_FLAGS_MASK)) != 0u8
+        || ev.effect_hash == 0u64
+        || ev.duration_ticks < -1i32
+        || ev.amplifier < 0i32 || ev.amplifier > 255i32
+    {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, wire.EFFECT_APPLY_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.EFFECT_APPLY_VERSION)
+    dst[6u64] = ev.category
+    dst[7u64] = ev.flags
+    wire.put_i32_le(mut dst, 8u64, ev.dim)
+    wire.put_u32_le(mut dst, 12u64, ev.player_id)
+    wire.put_u64_le(mut dst, 16u64, ev.entity.bits)
+    wire.put_u64_le(mut dst, 24u64, ev.source.bits)
+    wire.put_u64_le(mut dst, 32u64, ev.effect_hash)
+    wire.put_i32_le(mut dst, 40u64, ev.duration_ticks)
+    wire.put_i32_le(mut dst, 44u64, ev.amplifier)
+    wire.put_i32_le(mut dst, 48u64, ev.duration_ticks)
+    wire.put_i32_le(mut dst, 52u64, ev.amplifier)
+    wire.put_u32_le(mut dst, 56u64, 0u32)
+    wire.put_u32_le(mut dst, 60u64, 0u32)
+    true
+}
+
+/// Decodes one 64-byte little-endian `MEF1` `.EffectApply` mailbox payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_effect_apply_event(src: [u8]) -> Option<EffectApplyEvent> {
+    if src.len() < wire.EFFECT_APPLY_BYTES
+        || wire.get_u32_le(src, 0u64) != wire.EFFECT_APPLY_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.EFFECT_APPLY_VERSION
+        || src[6u64] > EFFECT_CAT_MAX
+        || (src[7u64] & (~EFFECT_APPLY_EV_FLAGS_MASK)) != 0u8
+    {
+        return .None
+    }
+    let eh: u64 = wire.get_u64_le(src, 32u64)
+    let dur: i32 = wire.get_i32_le(src, 40u64)
+    let amp: i32 = wire.get_i32_le(src, 44u64)
+    if eh == 0u64 || dur < -1i32 || amp < 0i32 || amp > 255i32 {
+        return .None
+    }
+    .Some(EffectApplyEvent {
+        category: src[6u64]
+        flags: src[7u64]
+        dim: wire.get_i32_le(src, 8u64)
+        player_id: wire.get_u32_le(src, 12u64)
+        entity: ai.EntityId { bits: wire.get_u64_le(src, 16u64) }
+        source: ai.EntityId { bits: wire.get_u64_le(src, 24u64) }
+        effect_hash: eh
+        duration_ticks: dur
+        amplifier: amp
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_effect_apply` runs.
+@budget(max_heap_allocs: 0)
+pub fn effect_apply_event_context(ev: EffectApplyEvent) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_EFFECT_APPLY.to_u16()
+    ctx.dim = ev.dim
+    ctx.player_id = ev.player_id
+    ctx.flags = ev.flags.to_u32()
+    ctx.item_hash = ev.effect_hash
+    ctx.block_hash = ev.entity.bits
+    ctx
+}

@@ -121,6 +121,48 @@ public final class McntExtDir {
     /** Little-endian {@code "MBTN"} magic word ({@code 0x4E54424D}) for static block-tint bindings. */
     public static final int MBTN_MAGIC = 0x4E54_424D;
     public static final int MBTN_VERSION = 1;
+
+    public static final int STICKY_NONE = 0;
+    public static final int STICKY_ALL = 1;
+    public static final int STICKY_SELF_ONLY = 2;
+    public static final int STICKY_NOT_SELF = 3;
+    public static final int STICKY_GROUP_A = 4;
+    public static final int STICKY_GROUP_B = 5;
+    public static final int STICKY_GROUP_C = 6;
+    public static final int STICKY_GROUP_D = 7;
+    public static final int STICKY_MODE_MAX = 7;
+
+    /** Little-endian {@code "MPOT"} magic word ({@code 0x544F504D}) for custom {@code Potion} entries. */
+    public static final int MPOT_MAGIC = 0x544F_504D;
+    public static final int MPOT_VERSION = 1;
+    public static final int STRIDE_POTION_DEF = 32;
+    public static final int STRIDE_POTION_EFF = 16;
+    public static final int POTION_DEF_MAX_COUNT = 4096;
+    public static final int POTION_MAX_EFFECTS = 16;
+    public static final int POTION_EFF_AMBIENT = 1 << 0;
+    public static final int POTION_EFF_HIDE_PARTICLES = 1 << 1;
+    public static final int POTION_EFF_HIDE_ICON = 1 << 2;
+    public static final int POTION_EFF_FLAGS_MASK = 7;
+
+    /** Little-endian {@code "MENX"} magic word ({@code 0x584E454D}) for extended entity-base descriptors. */
+    public static final int MENX_MAGIC = 0x584E_454D;
+    public static final int MENX_VERSION = 1;
+    public static final int STRIDE_ENTITY_EXT = 40;
+    public static final int ENTITY_EXT_MAX_COUNT = 4096;
+    public static final int MENX_MAX_CUBE_SIZE = 127;
+    public static final int MENX_FLAG_NO_OUTER_LAYER = 1 << 0;
+    public static final int MENX_FLAG_SMALL = 1 << 1;
+    public static final int MENX_FLAG_SHOW_ARMS = 1 << 2;
+    public static final int MENX_FLAG_NO_BASE_PLATE = 1 << 3;
+    public static final int MENX_FLAG_HIDE_WHEN_OCCUPIED = 1 << 4;
+    public static final int MENX_FLAG_FULL_BRIGHT = 1 << 5;
+    public static final int MENX_FLAG_ROTATIONS_16 = 1 << 6;
+    public static final int MENX_FLAG_REVERSE_ROTATION = 1 << 7;
+    public static final int MENX_FLAG_NO_SPLIT = 1 << 8;
+    public static final int MENX_FLAG_PASSIVE = 1 << 9;
+    public static final int MENX_FLAG_EXPLOSION_IMMUNE = 1 << 10;
+    public static final int MENX_FLAG_SHOW_NAME_ALWAYS = 1 << 11;
+    public static final int MENX_FLAGS_MASK = (1 << 12) - 1;
     public static final int STRIDE_BLOCK_TINT = 16;
     public static final int BLOCK_TINT_MAX_COUNT = 8192;
     public static final int BLOCK_TINT_NONE = 0;
@@ -203,7 +245,14 @@ public final class McntExtDir {
     public static final int BLOCK_EXT2_MAX_COUNT = 8192;
     public static final int MBX2_BEACON_BEAM_RAINBOW = 1 << 0;
     public static final int MBX2_BEACON_BEAM_COLOR = 1 << 1;
-    public static final int MBX2_FLAGS_MASK = MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR;
+    /** {@code MBX2} flag bit 2: always return {@code 15} from {@code getLightDampening} and {@code false} from {@code propagatesSkylightDown}. */
+    public static final int MBX2_LIGHT_DAMPEN_FULL = 1 << 2;
+    /** {@code MBX2} bit shift for the 3-bit piston stickiness mode ({@code STICKY_*}, bits {@code 3..5}). */
+    public static final int MBX2_STICKY_SHIFT = 3;
+    /** {@code MBX2} bitmask for the 3-bit piston stickiness mode ({@code STICKY_*}, bits {@code 3..5}). */
+    public static final int MBX2_STICKY_MASK = 7 << MBX2_STICKY_SHIFT;
+    public static final int MBX2_FLAGS_MASK =
+        MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR | MBX2_LIGHT_DAMPEN_FULL | MBX2_STICKY_MASK;
 
     /** Little-endian {@code "MPOI"} magic word ({@code 0x494F504D}) for declarative {@code PoiType} registration. */
     public static final int MPOI_MAGIC = 0x494F_504D;
@@ -353,6 +402,37 @@ public final class McntExtDir {
     ) {
         public boolean beaconBeamRainbow() { return (flags & MBX2_BEACON_BEAM_RAINBOW) != 0; }
         public boolean isBeaconBeam() { return (flags & (MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR)) != 0; }
+        public boolean lightDampenFull() { return (flags & MBX2_LIGHT_DAMPEN_FULL) != 0; }
+        public int stickyMode() { return (flags & MBX2_STICKY_MASK) >>> MBX2_STICKY_SHIFT; }
+    }
+
+    /** Decoded 16-byte {@code MPOT} effect entry. */
+    public record PotionEffectDef(String effectId, int durationTicks, int amplifier, int flags) {
+        public boolean ambient() { return (flags & POTION_EFF_AMBIENT) != 0; }
+        public boolean visible() { return (flags & POTION_EFF_HIDE_PARTICLES) == 0; }
+        public boolean showIcon() { return (flags & POTION_EFF_HIDE_ICON) == 0; }
+    }
+
+    /** Decoded 32-byte {@code MPOT} custom {@code Potion} definition. */
+    public record PotionDef(String id, long idHash, String baseName, PotionEffectDef[] effects) {}
+
+    /** Decoded 40-byte {@code MENX} entity-base extras descriptor keyed by {@code entityHash}. */
+    public record EntityExtDef(
+        long entityHash, String texture, String auxId, int extraFlags,
+        int tintArgb, int defaultSize, int minSize, int maxSize, float modelScale
+    ) {
+        public boolean noOuterLayer() { return (extraFlags & MENX_FLAG_NO_OUTER_LAYER) != 0; }
+        public boolean small() { return (extraFlags & MENX_FLAG_SMALL) != 0; }
+        public boolean showArms() { return (extraFlags & MENX_FLAG_SHOW_ARMS) != 0; }
+        public boolean noBasePlate() { return (extraFlags & MENX_FLAG_NO_BASE_PLATE) != 0; }
+        public boolean hideWhenOccupied() { return (extraFlags & MENX_FLAG_HIDE_WHEN_OCCUPIED) != 0; }
+        public boolean fullBright() { return (extraFlags & MENX_FLAG_FULL_BRIGHT) != 0; }
+        public boolean rotations16() { return (extraFlags & MENX_FLAG_ROTATIONS_16) != 0; }
+        public boolean reverseRotation() { return (extraFlags & MENX_FLAG_REVERSE_ROTATION) != 0; }
+        public boolean noSplit() { return (extraFlags & MENX_FLAG_NO_SPLIT) != 0; }
+        public boolean passive() { return (extraFlags & MENX_FLAG_PASSIVE) != 0; }
+        public boolean explosionImmune() { return (extraFlags & MENX_FLAG_EXPLOSION_IMMUNE) != 0; }
+        public boolean showNameAlways() { return (extraFlags & MENX_FLAG_SHOW_NAME_ALWAYS) != 0; }
     }
 
     /** Decoded 32-byte {@code MPOI} declarative {@code PoiType} record. */
@@ -380,7 +460,9 @@ public final class McntExtDir {
         ZombieDef[] zombies,
         BlockExt2Def[] blockExt2,
         PoiTypeDef[] poiTypes,
-        VillagerProfDef[] villagerProfs
+        VillagerProfDef[] villagerProfs,
+        PotionDef[] potions,
+        EntityExtDef[] entityExts
     ) {
         public static final Parsed EMPTY = new Parsed(
             Map.of(), new GameEventDef[0], new SpawnEggDef[0],
@@ -388,7 +470,8 @@ public final class McntExtDir {
             new SkullDef[0], new SmithingTemplateDef[0], new BlockTintDef[0],
             new BlockAnimParticleDef[0], new BlockTintProcDef[0],
             new SpawnPlacementDef[0], new ZombieDef[0], new BlockExt2Def[0],
-            new PoiTypeDef[0], new VillagerProfDef[0]);
+            new PoiTypeDef[0], new VillagerProfDef[0],
+            new PotionDef[0], new EntityExtDef[0]);
     }
 
     private record Range(long start, long end) {}
@@ -548,9 +631,17 @@ public final class McntExtDir {
         PoiTypeDef[] poiTypes = mpoi != null ? parsePoiTypes(mcnt, mpoi, (int) poolOff, (int) poolLen) : new PoiTypeDef[0];
         DirEntry mvpr = entries.get(Integer.valueOf(MVPR_MAGIC));
         VillagerProfDef[] villagerProfs = mvpr != null ? parseVillagerProfs(mcnt, mvpr, (int) poolOff, (int) poolLen) : new VillagerProfDef[0];
+        DirEntry mpot = entries.get(Integer.valueOf(MPOT_MAGIC));
+        PotionDef[] potions = mpot != null
+            ? parsePotions(mcnt, mpot, (int) poolOff, (int) poolLen)
+            : new PotionDef[0];
+        DirEntry menx = entries.get(Integer.valueOf(MENX_MAGIC));
+        EntityExtDef[] entityExts = menx != null
+            ? parseEntityExts(mcnt, menx, (int) poolOff, (int) poolLen)
+            : new EntityExtDef[0];
         return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs,
             projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates, blockTints, blockAnimParticles, blockTintProcs,
-            spawnPlacements, zombies, blockExt2, poiTypes, villagerProfs);
+            spawnPlacements, zombies, blockExt2, poiTypes, villagerProfs, potions, entityExts);
     }
 
     private static boolean isKnownTag(int tag) {
@@ -558,7 +649,8 @@ public final class McntExtDir {
             || tag == MIT2_MAGIC || tag == MIAM_MAGIC || tag == MSKL_MAGIC || tag == MSMT_MAGIC
             || tag == MBTN_MAGIC || tag == MBAP_MAGIC || tag == MBTP_MAGIC
             || tag == MSPN_MAGIC || tag == MZMB_MAGIC || tag == MBX2_MAGIC
-            || tag == MPOI_MAGIC || tag == MVPR_MAGIC;
+            || tag == MPOI_MAGIC || tag == MVPR_MAGIC
+            || tag == MPOT_MAGIC || tag == MENX_MAGIC;
     }
 
     private static SpawnPlacementDef[] parseSpawnPlacements(byte[] mcnt, DirEntry e) {
@@ -748,6 +840,125 @@ public final class McntExtDir {
             }
             out[i] = new BlockAnimParticleDef(bh, ph, chance, flags);
             prevHash = bh;
+        }
+        return out;
+    }
+
+    private static PotionDef[] parsePotions(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MPOT_VERSION) {
+            throw new IllegalArgumentException("unsupported MPOT version: " + e.version());
+        }
+        int off = e.offset();
+        int len = e.length();
+        if (len < 16 || off < 0 || len > mcnt.length - off) {
+            throw new IllegalArgumentException("MPOT header out of bounds");
+        }
+        if (Xxh64.le32(mcnt, off) != MPOT_MAGIC) {
+            throw new IllegalArgumentException("bad MPOT magic");
+        }
+        long cntL = Integer.toUnsignedLong(Xxh64.le32(mcnt, off + 4));
+        int stride = Xxh64.le32(mcnt, off + 8);
+        int ver = Xxh64.le32(mcnt, off + 12);
+        if (ver != MPOT_VERSION || stride != STRIDE_POTION_DEF) {
+            throw new IllegalArgumentException("bad MPOT version/stride");
+        }
+        int rem = len - 16;
+        if (cntL > POTION_DEF_MAX_COUNT || cntL > rem / STRIDE_POTION_DEF) {
+            throw new IllegalArgumentException("MPOT count out of bounds: " + cntL);
+        }
+        int cnt = (int) cntL;
+        int hdrBytes = cnt * STRIDE_POTION_DEF;
+        int effBytes = rem - hdrBytes;
+        if ((effBytes % STRIDE_POTION_EFF) != 0) {
+            throw new IllegalArgumentException("MPOT trailing effect bytes unaligned");
+        }
+        int effTotal = effBytes / STRIDE_POTION_EFF;
+        if (effTotal > cnt * POTION_MAX_EFFECTS) {
+            throw new IllegalArgumentException("MPOT effect count exceeds cap");
+        }
+        int hdrBase = off + 16;
+        int effBase = hdrBase + hdrBytes;
+        PotionDef[] out = new PotionDef[cnt];
+        long prevHash = 0L;
+        int expectedStart = 0;
+        for (int i = 0; i < cnt; i++) {
+            int at = hdrBase + i * STRIDE_POTION_DEF;
+            long h = le64(mcnt, at);
+            if (h == 0L || (i > 0 && Long.compareUnsigned(h, prevHash) <= 0)) {
+                throw new IllegalArgumentException("MPOT id_hash unsorted or duplicate at " + i);
+            }
+            int nOff = Xxh64.le32(mcnt, at + 8);
+            int nLen = Xxh64.le32(mcnt, at + 12);
+            int bOff = Xxh64.le32(mcnt, at + 16);
+            int bLen = Xxh64.le32(mcnt, at + 20);
+            int eStart = Xxh64.le32(mcnt, at + 24);
+            int eCount = le16u(mcnt, at + 28);
+            int flags = le16u(mcnt, at + 30);
+            if (nLen <= 0 || flags != 0 || eCount > POTION_MAX_EFFECTS
+                || eStart != expectedStart || eCount > effTotal - eStart) {
+                throw new IllegalArgumentException("MPOT invalid record at " + i);
+            }
+            String id = readUtf8(mcnt, poolOff, poolLen, nOff, nLen);
+            String baseName = bLen > 0 ? readUtf8(mcnt, poolOff, poolLen, bOff, bLen) : "";
+            PotionEffectDef[] effs = new PotionEffectDef[eCount];
+            for (int k = 0; k < eCount; k++) {
+                int ea = effBase + (eStart + k) * STRIDE_POTION_EFF;
+                int efOff = Xxh64.le32(mcnt, ea);
+                int efLen = Xxh64.le32(mcnt, ea + 4);
+                int dur = Xxh64.le32(mcnt, ea + 8);
+                int amp = mcnt[ea + 12] & 0xFF;
+                int efl = mcnt[ea + 13] & 0xFF;
+                int rsv = le16u(mcnt, ea + 14);
+                if (efLen <= 0 || dur < -1 || (efl & ~POTION_EFF_FLAGS_MASK) != 0 || rsv != 0) {
+                    throw new IllegalArgumentException("MPOT invalid effect at " + i + ":" + k);
+                }
+                effs[k] = new PotionEffectDef(readUtf8(mcnt, poolOff, poolLen, efOff, efLen), dur, amp, efl);
+            }
+            out[i] = new PotionDef(id, h, baseName, effs);
+            expectedStart = eStart + eCount;
+            prevHash = h;
+        }
+        if (expectedStart != effTotal) {
+            throw new IllegalArgumentException("MPOT trailing orphan effects");
+        }
+        return out;
+    }
+
+    private static EntityExtDef[] parseEntityExts(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MENX_VERSION) {
+            throw new IllegalArgumentException("unsupported MENX version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MENX_MAGIC, STRIDE_ENTITY_EXT, MENX_VERSION, ENTITY_EXT_MAX_COUNT, "MENX");
+        EntityExtDef[] out = new EntityExtDef[cnt];
+        long prevHash = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_ENTITY_EXT;
+            long h = le64(mcnt, at);
+            if (h == 0L || (i > 0 && Long.compareUnsigned(h, prevHash) <= 0)) {
+                throw new IllegalArgumentException("MENX entity_hash unsorted or duplicate at " + i);
+            }
+            int tOff = Xxh64.le32(mcnt, at + 8);
+            int tLen = Xxh64.le32(mcnt, at + 12);
+            int aOff = Xxh64.le32(mcnt, at + 16);
+            int aLen = Xxh64.le32(mcnt, at + 20);
+            int fl = Xxh64.le32(mcnt, at + 24);
+            int tint = Xxh64.le32(mcnt, at + 28);
+            int ds = mcnt[at + 32] & 0xFF;
+            int mn = mcnt[at + 33] & 0xFF;
+            int mx = mcnt[at + 34] & 0xFF;
+            int rsv = mcnt[at + 35] & 0xFF;
+            float sc = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 36));
+            if (rsv != 0 || (fl & ~MENX_FLAGS_MASK) != 0
+                || ds > MENX_MAX_CUBE_SIZE || mn > MENX_MAX_CUBE_SIZE || mx > MENX_MAX_CUBE_SIZE
+                || (mn > 0 && mx > 0 && mn > mx)
+                || !Float.isFinite(sc) || sc < 0.0f || sc > 16.0f) {
+                throw new IllegalArgumentException("MENX invalid record at " + i);
+            }
+            String tex = tLen > 0 ? readUtf8(mcnt, poolOff, poolLen, tOff, tLen) : "";
+            String aux = aLen > 0 ? readUtf8(mcnt, poolOff, poolLen, aOff, aLen) : "";
+            out[i] = new EntityExtDef(h, tex, aux, fl, tint, ds, mn, mx, sc);
+            prevHash = h;
         }
         return out;
     }

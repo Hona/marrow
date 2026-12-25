@@ -397,3 +397,46 @@ test "pillar_m_pr4_pickup_anvil_use_state_potions_and_may_interact" {
     }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+test "EffectApplyEvent MEF1 round-trip, EntityDetails v1/v2, and TRAIT_STAT 12..19 defaults" {
+    assert TRAIT_NO_AIR_MINE_PENALTY == (1u32 << 20u32)
+    assert TRAIT_STAT_MAX == 21u16
+    assert trait_stat_default(TRAIT_STAT_USE_ITEM_SPEED_MULT) == 1.0f32
+    assert trait_stat_default(TRAIT_STAT_BOUNCY) == 0.0f32
+    assert trait_stat_default(TRAIT_STAT_JUMP_COUNT) == 0.0f32
+    assert trait_stat_default(TRAIT_STAT_PROTECTION_CAP) == 0.0f32
+    assert trait_stat_default(TRAIT_STAT_CRITICAL_DAMAGE_MULT) == 1.0f32
+    assert trait_stat_default(TRAIT_STAT_KNOCKBACK_MULT) == 1.0f32
+    assert trait_stat_default(TRAIT_STAT_GOOD_EFFECT_DURATION_MULT) == 1.0f32
+    assert trait_stat_default(TRAIT_STAT_BAD_EFFECT_DURATION_MULT) == 1.0f32
+
+    let ev: EffectApplyEvent = EffectApplyEvent {
+        category: EFFECT_CAT_HARMFUL
+        flags: EFFECT_APPLY_EV_VISIBLE | EFFECT_APPLY_EV_SHOW_ICON | EFFECT_APPLY_EV_IS_PLAYER
+        dim: -1i32
+        player_id: 7u32
+        entity: ai.EntityId { bits: 0x1_0000_0007u64 }
+        source: ai.EntityId { bits: 0x1_0000_0099u64 }
+        effect_hash: 0xCAFE_BABE_1234_5678u64
+        duration_ticks: 240i32
+        amplifier: 2i32
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    assert encode_effect_apply_event(ev, mut buf)
+    assert decode_effect_apply_event(buf) == .Some(ev)
+    let ctx: EventContext = effect_apply_event_context(ev)
+    assert ctx.player_id == 7u32 && ctx.item_hash == ev.effect_hash
+
+    // EntityDetails v2 (104 B) preserves type_hash, pos, and cube_size; v1 (72 B) stays compatible.
+    let d: EntityDetails = entity_details_empty()
+    d.health = 12.5f32
+    d.cube_size = 4u8
+    d.type_hash = 0x1122_3344_5566_7788u64
+    d.pos = Vec3d { x: 1.5f64, y: 64.25f64, z: -3.75f64 }
+    let b104: [u8; 104] = [0u8; 104]
+    assert encode_entity_details(d, mut b104)
+    let .Some(d2) = decode_entity_details(b104) else { assert false; return }
+    assert d2.cube_size == 4u8 && d2.type_hash == d.type_hash && d2.pos.y == 64.25f64
+    let .Some(d1) = decode_entity_details(b104[0u64..72u64]) else { assert false; return }
+    assert d1.cube_size == 4u8 && d1.type_hash == 0u64 && d1.pos.y == 0.0f64
+}

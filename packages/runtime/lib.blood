@@ -8199,6 +8199,11 @@ priv fn rt_dispatch_ext_hook_with_core(
             .Some(ev) => .Some(marrow.world_spawn_event_context(ev)),
             .None => .None,
         }
+    } else if ext_id == wire.EXT_HOOK_ID_EFFECT_APPLY {
+        match marrow.decode_effect_apply_event(mbox) {
+            .Some(ev) => .Some(marrow.effect_apply_event_context(ev)),
+            .None => .None,
+        }
     } else {
         .None
     }

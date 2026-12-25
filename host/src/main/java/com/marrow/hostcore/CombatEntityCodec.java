@@ -46,6 +46,8 @@ public final class CombatEntityCodec {
     public static final int SYNC_OP_ENTITY_SET_AIR_SUPPLY = 515;
     /** Server-only: set/clear a per-player, per-position break-speed multiplier (32 B -> 1 B bool). */
     public static final int SYNC_OP_PLAYER_SET_BREAK_SPEED_MULT = 516;
+    /** Mutating server-only sync op: {@code WorldWrite.entity_set_size} ({@code 16 B -> 1 B}). */
+    public static final int SYNC_OP_ENTITY_SET_SIZE = 517;
 
     // --- WorldRead.entity_save_nbt flags & bounds ---
     public static final int ENTITY_SAVE_STRIP_UUID = 1 << 0;

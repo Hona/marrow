@@ -102,6 +102,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     private volatile boolean protectFromEndPlatform;
     private volatile boolean cropFlag;
     private volatile boolean explosionImmune;
+    private volatile boolean lightDampenFull;
     /** Optional runtime shape override indexed by {@code Direction.get2DDataValue()} (0=S, 1=W, 2=N, 3=E). */
     private volatile VoxelShape[] shapeOverride;
     private final VoxelShape outlineShape;
@@ -1194,6 +1195,11 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         this.explosionImmune = (flags & McntDefs.BLK_EXPLOSION_IMMUNE) != 0;
     }
 
+    /** Marks this block as {@code MBX2_LIGHT_DAMPEN_FULL} (blocks all sky/block light like tinted glass). */
+    void setLightDampenFull(boolean full) {
+        this.lightDampenFull = full;
+    }
+
     /** Returns {@code true} when declared with {@link McntDefs#BLK_CROP}. */
     boolean isCropFlag() {
         return cropFlag;
@@ -1330,6 +1336,9 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     @Override
     protected int getLightDampening(BlockState state) {
+        if (this.lightDampenFull) {
+            return 15;
+        }
         McntDefs.BlockExtras ex = this.extras;
         if (ex != null && ex.hasFlag(McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE)) {
             return isActiveOrOpaque(state) ? 15 : 0;
@@ -1353,6 +1362,9 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         // Check active/opaque directly rather than calling getLightDampening(state):
         // BlockStateBase.initCache() caches propagatesSkylightDown before lightDampening, and
         // BlockBehaviour.getLightDampening reads the cached state.propagatesSkylightDown() field.
+        if (this.lightDampenFull) {
+            return false;
+        }
         if (ex != null && ex.hasFlag(McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE) && isActiveOrOpaque(state)) {
             return false;
         }

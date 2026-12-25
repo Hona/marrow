@@ -151,7 +151,7 @@ public final class Mc264Projectiles {
         if ((flags & McntDefs.ENT_SAVEABLE) == 0) b.noSave();
     }
 
-    private static <T extends Entity> EntityType<T> buildNoDfu(EntityType.Builder<T> b, ResourceKey<EntityType<?>> key) {
+    static <T extends Entity> EntityType<T> buildNoDfu(EntityType.Builder<T> b, ResourceKey<EntityType<?>> key) {
         boolean prev = SharedConstants.CHECK_DATA_FIXER_SCHEMA;
         SharedConstants.CHECK_DATA_FIXER_SCHEMA = false;
         try {

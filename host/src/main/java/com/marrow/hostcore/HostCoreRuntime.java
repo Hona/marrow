@@ -675,6 +675,18 @@ public final class HostCoreRuntime {
     public static final int FEATURE_PLACE_MAGIC = 0x3150_464D;
     public static final int FEATURE_PLACE_VERSION = 1;
     public static final int FEATURE_PLACE_PARAMS_MAX_BYTES = 128;
+    /** 1-based extended hook ID for server-side {@code .EffectApply} ({@code on_effect_apply}). */
+    public static final int EXT_HOOK_ID_EFFECT_APPLY = 18;
+    /** Little-endian {@code "MEF1"} magic for {@code .EffectApply} mailbox payloads (64 B). */
+    public static final int EFFECT_APPLY_MAGIC = 0x3146_454D;
+    public static final int EFFECT_APPLY_VERSION = 1;
+    public static final int EFFECT_APPLY_OUT_CANCEL = 1;
+    public static final int EFFECT_APPLY_OUT_MODIFY = 2;
+    /** Result returned by {@link #dispatchEffectApply}. */
+    public record EffectApplyOutcome(boolean cancel, boolean modified, int durationTicks, int amplifier) {
+        public static final EffectApplyOutcome UNCHANGED = new EffectApplyOutcome(false, false, 0, 0);
+        public static final EffectApplyOutcome CANCELLED = new EffectApplyOutcome(true, false, 0, 0);
+    }
     /** Custom output returned by {@link #dispatchAnvilEval} when a mod calls {@code WorldWrite.anvil_set_result}. */
     public record AnvilEvalResult(long itemHash, int metaId, int count, int xpCost, int materialCost) {}
     private static final ThreadLocal<AnvilEvalResult[]> ACTIVE_ANVIL_RESULT = new ThreadLocal<>();
@@ -1944,6 +1956,8 @@ public final class HostCoreRuntime {
     private volatile McntExtDir.BlockTintProcDef[] blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
     private volatile McntExtDir.SpawnPlacementDef[] spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
     private volatile Map<Long, McntExtDir.ZombieDef> zombiesByEntityHash = Collections.emptyMap();
+    private volatile McntExtDir.PotionDef[] potionDefs = new McntExtDir.PotionDef[0];
+    private volatile Map<Long, McntExtDir.EntityExtDef> entityExtsByHash = Collections.emptyMap();
     private volatile Map<Long, McntExtDir.BlockExt2Def> blockExt2ByHash = Collections.emptyMap();
     private volatile McntExtDir.PoiTypeDef[] poiTypeDefs = new McntExtDir.PoiTypeDef[0];
     private volatile McntExtDir.VillagerProfDef[] villagerProfDefs = new McntExtDir.VillagerProfDef[0];
@@ -5969,6 +5983,8 @@ public final class HostCoreRuntime {
         this.blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
         this.spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
         this.zombiesByEntityHash = Collections.emptyMap();
+        this.potionDefs = new McntExtDir.PotionDef[0];
+        this.entityExtsByHash = Collections.emptyMap();
         this.blockExt2ByHash = Collections.emptyMap();
         this.poiTypeDefs = new McntExtDir.PoiTypeDef[0];
         this.villagerProfDefs = new McntExtDir.VillagerProfDef[0];
@@ -6172,6 +6188,7 @@ public final class HostCoreRuntime {
             }
             mergeExtCombatDefs(ext);
             mergeExtBlockDefs(ext);
+            mergeExtPotionEntityDefs(ext);
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_MEXT_INVALID", "Ignoring malformed MEXT extension directory: " + e.getMessage());
         }
@@ -6266,6 +6283,8 @@ public final class HostCoreRuntime {
         this.blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
         this.spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
         this.zombiesByEntityHash = Collections.emptyMap();
+        this.potionDefs = new McntExtDir.PotionDef[0];
+        this.entityExtsByHash = Collections.emptyMap();
         this.blockExt2ByHash = Collections.emptyMap();
         this.poiTypeDefs = new McntExtDir.PoiTypeDef[0];
         this.villagerProfDefs = new McntExtDir.VillagerProfDef[0];
@@ -7756,7 +7775,8 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_ANVIL_EVAL
             || id == EXT_HOOK_ID_FEATURE_PLACE
             || id == EXT_HOOK_ID_EXPLOSION_DETONATE
-            || id == EXT_HOOK_ID_WORLD_SPAWN;
+            || id == EXT_HOOK_ID_WORLD_SPAWN
+            || id == EXT_HOOK_ID_EFFECT_APPLY;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -9583,6 +9603,65 @@ public final class HostCoreRuntime {
         drainServerCommandsForActor(ownerId);
         boolean cancelled = out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0;
         return new ProjectileEventResult(cancelled, outDmg);
+    }
+
+    /**
+     * Dispatches the server-side {@code .EffectApply} extended hook
+     * ({@link #EXT_HOOK_ID_EFFECT_APPLY}, {@code MEF1}, 64 B).
+     */
+    public EffectApplyOutcome dispatchEffectApply(
+        int category, int flags, int dim, int playerId, long entityId, long sourceEntityId,
+        long effectHash, int durationTicks, int amplifier
+    ) {
+        if (effectHash == 0L || shutdownDone || !initialized
+            || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return EffectApplyOutcome.UNCHANGED;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_EFFECT_APPLY", EXT_HOOK_ACTIVE_BIT)) {
+            return EffectApplyOutcome.UNCHANGED;
+        }
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        EffectApplyOutcome outcome = EffectApplyOutcome.UNCHANGED;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return EffectApplyOutcome.UNCHANGED;
+            }
+            long[] saved = new long[8];
+            for (int i = 0; i < 8; i++) saved[i] = frame.getLong(base + (long) i * 8L);
+            try {
+                frame.putInt(base, EFFECT_APPLY_MAGIC);
+                frame.putShort(base + 4L, (short) EFFECT_APPLY_VERSION);
+                frame.putByte(base + 6L, (byte) category);
+                frame.putByte(base + 7L, (byte) (flags & 0x0F));
+                frame.putInt(base + 8L, dim);
+                frame.putInt(base + 12L, playerId);
+                frame.putLong(base + 16L, entityId);
+                frame.putLong(base + 24L, sourceEntityId);
+                frame.putLong(base + 32L, effectHash);
+                frame.putInt(base + 40L, durationTicks);
+                frame.putInt(base + 44L, amplifier);
+                frame.putInt(base + 48L, durationTicks);
+                frame.putInt(base + 52L, amplifier);
+                frame.putInt(base + 56L, 0);
+                frame.putInt(base + 60L, 0);
+                int out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_EFFECT_APPLY));
+                if (out >= 0) {
+                    int outFlags = frame.getInt(base + 56L);
+                    if ((out & HostAbi.OUT_CANCEL_EVENT) != 0 || (outFlags & EFFECT_APPLY_OUT_CANCEL) != 0) {
+                        outcome = EffectApplyOutcome.CANCELLED;
+                    } else if ((outFlags & EFFECT_APPLY_OUT_MODIFY) != 0) {
+                        int nd = frame.getInt(base + 48L);
+                        int na = Math.clamp(frame.getInt(base + 52L), 0, 255);
+                        if (nd < -1) nd = 0;
+                        outcome = new EffectApplyOutcome(false, true, nd, na);
+                    }
+                }
+            } finally {
+                for (int i = 0; i < 8; i++) frame.putLong(base + (long) i * 8L, saved[i]);
+            }
+        }
+        return outcome;
     }
 
     /**
@@ -15368,6 +15447,33 @@ public final class HostCoreRuntime {
     public boolean hasBlockAnimParticles() { return !blockAnimParticlesByHash.isEmpty(); }
     /** Returns the {@code MEXT}/{@code MBAP} {@code animateTick} particle binding for {@code blockHash}, or {@code null}. */
     public McntExtDir.BlockAnimParticleDef blockAnimParticle(long blockHash) { return blockAnimParticlesByHash.get(Long.valueOf(blockHash)); }
+    /** Returns a defensive copy of loaded {@code MEXT}/{@code MPOT} custom potion definitions. */
+    public McntExtDir.PotionDef[] potionDefs() { return potionDefs.clone(); }
+    /** Returns the {@code MEXT}/{@code MENX} entity-base extras for {@code entityHash}, or {@code null}. */
+    public McntExtDir.EntityExtDef entityExt(long entityHash) { return entityExtsByHash.get(Long.valueOf(entityHash)); }
+    /** Merges {@code MPOT} and {@code MENX} sub-tables from a parsed {@code MEXT} bundle. */
+    public void mergeExtPotionEntityDefs(McntExtDir.Parsed ext) {
+        if (ext == null) return;
+        McntExtDir.PotionDef[] addP = ext.potions();
+        if (addP.length > 0) {
+            McntExtDir.PotionDef[] prev = this.potionDefs;
+            if (prev.length == 0) {
+                this.potionDefs = addP.clone();
+            } else {
+                McntExtDir.PotionDef[] merged = java.util.Arrays.copyOf(prev, prev.length + addP.length);
+                System.arraycopy(addP, 0, merged, prev.length, addP.length);
+                this.potionDefs = merged;
+            }
+        }
+        McntExtDir.EntityExtDef[] addE = ext.entityExts();
+        if (addE.length > 0) {
+            HashMap<Long, McntExtDir.EntityExtDef> merged = new HashMap<>(this.entityExtsByHash);
+            for (McntExtDir.EntityExtDef ed : addE) {
+                merged.putIfAbsent(Long.valueOf(ed.entityHash()), ed);
+            }
+            this.entityExtsByHash = Collections.unmodifiableMap(merged);
+        }
+    }
     /** Merges {@code MBTN}, {@code MBAP}, and {@code MBTP} block definitions from a parsed {@code MEXT} bundle. */
     public void mergeExtBlockDefs(McntExtDir.Parsed ext) {
         if (ext == null) return;

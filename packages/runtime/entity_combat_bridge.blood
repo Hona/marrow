@@ -44,6 +44,8 @@ pub const SYNC_OP_ENTITY_SET_TARGET: u32 = 514u32
 pub const SYNC_OP_ENTITY_SET_AIR_SUPPLY: u32 = 515u32
 /// Synchronous host upcall opcode: set/clear a per-player, per-position break-speed multiplier (server-only).
 pub const SYNC_OP_PLAYER_SET_BREAK_SPEED_MULT: u32 = 516u32
+/// Host sync opcode: set `AbstractCubeMob` size (`WorldWrite.entity_set_size`, mutating, server-only).
+pub const SYNC_OP_ENTITY_SET_SIZE: u32 = 517u32
 
 /// Runtime implementation of `WorldRead.entity_save_nbt`.
 pub fn rtw_entity_save_nbt(b: HostBridge, entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64 needs { sys.SysC } {
@@ -685,6 +687,63 @@ pub fn rtw_item_pickup_set_consumed(mut b: HostBridge, count: u32) -> bool needs
     true
 }
 
+/// Runtime implementation of `WorldWrite.entity_set_size` (`SYNC_OP_ENTITY_SET_SIZE = 517`).
+pub fn rtw_entity_set_size(mut b: HostBridge, entity: ai.EntityId, size: i32, reset_health: bool) -> bool needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) || size < marrow.CUBE_MOB_MIN_SIZE || size > marrow.CUBE_MOB_MAX_SIZE {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return false }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_i32_le(mut req, 8u64, size)
+        wire.put_u32_le(mut req, 12u64, if reset_health { 1u32 } else { 0u32 })
+        let resp: [u8; 1] = [0u8; 1]
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENTITY_SET_SIZE, req, mut resp)
+        return rc == 1i32 && resp[0u64] == 1u8
+    }
+    b.sim.entity_combat.last_entity_size = .Some(marrow.SimEntitySize { entity, size, reset_health })
+    if b.sim.ei.details.lookup(entity.bits) is .Some(d) {
+        let nd: marrow.EntityDetails = d
+        nd.cube_size = size.to_u8()
+        b.sim.ei.details.insert(entity.bits, nd)
+    }
+    true
+}
+
+/// Runtime implementation of `WorldWrite.effect_apply_set_result` (writes `MEF1 + 48..60`).
+pub fn rtw_effect_apply_set_result(mut b: HostBridge, cancel: bool, duration_ticks: i32, amplifier: i32) -> bool needs { sys.SysC } {
+    if !cancel && (duration_ticks < -1i32 || amplifier < 0i32 || amplifier > 255i32) {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.frame_addr == 0u64 { return false }
+        let base: u64 = b.frame_addr + wire.HF_COMBAT_LOOT_MAILBOX
+        let mag: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(base, mut mag)
+        if wire.get_u32_le(mag, 0u64) != wire.EFFECT_APPLY_MAGIC { return false }
+        if cancel {
+            raw_write_u32(base + 56u64, marrow.EFFECT_APPLY_OUT_CANCEL)
+        } else {
+            let prev_b: [u8; 4] = [0u8; 4]
+            sys.SysC.msys_mem_copy(base + 56u64, mut prev_b)
+            let prev: u32 = wire.get_u32_le(prev_b, 0u64)
+            if (prev & marrow.EFFECT_APPLY_OUT_CANCEL) == 0u32 {
+                raw_write_u32(base + 48u64, duration_ticks.to_u32())
+                raw_write_u32(base + 52u64, amplifier.to_u32())
+                raw_write_u32(base + 56u64, marrow.EFFECT_APPLY_OUT_MODIFY)
+            }
+        }
+        return true
+    }
+    b.sim.entity_combat.last_effect_apply_result = .Some(marrow.SimEffectApplyResult {
+        cancel,
+        duration_ticks: if cancel { 0i32 } else { duration_ticks },
+        amplifier: if cancel { 0i32 } else { amplifier },
+    })
+    true
+}
+
 /// Runtime implementation of `WorldWrite.anvil_set_result`.
 pub fn rtw_anvil_set_result(
     mut b: HostBridge, result: marrow.StackHandle, xp_cost: i32, material_cost: i32,
@@ -889,6 +948,8 @@ priv fn rt_is_ww_entity_combat_op(op: u32) -> bool {
         || op == marrow.OP_WW_EXPLODE
         || (op >= marrow.OP_WW_SPAWN_PROJECTILE_EX && op <= marrow.OP_WW_ANVIL_SET_RESULT)
         || (op >= marrow.OP_WW_TICK_BLOCK_ENTITY && op <= marrow.OP_WW_PLAYER_SET_BREAK_SPEED_MULT)
+        || op == marrow.OP_WW_ENTITY_SET_SIZE
+        || op == marrow.OP_WW_EFFECT_APPLY_SET_RESULT
 }
 
 priv fn rt_dispatch_ww_entity_combat(
@@ -1265,6 +1326,44 @@ priv fn rt_dispatch_ww_entity_combat(
             return abi_vtable.SVC_ERR_DENIED
         }
         let ok: bool = rtw_player_start_using_item(mut b_sl[0u64], pid, hand)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_ENTITY_SET_SIZE {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let sz: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let rh_raw: u32 = wire.get_u32_le(in_bytes, 12u64)
+        if ai.EntityId.is_null(eid) || sz < marrow.CUBE_MOB_MIN_SIZE || sz > marrow.CUBE_MOB_MAX_SIZE || rh_raw > 1u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_entity_set_size(mut b_sl[0u64], eid, sz, rh_raw != 0u32)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_EFFECT_APPLY_SET_RESULT {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let c_raw: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let dur: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let amp: i32 = wire.get_i32_le(in_bytes, 8u64)
+        if c_raw > 1u32 || (c_raw == 0u32 && (dur < -1i32 || amp < 0i32 || amp > 255i32)) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_effect_apply_set_result(mut b_sl[0u64], c_raw != 0u32, dur, amp)
         rt_box_put<HostBridge>(bh, move b_bx)
         return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
     }

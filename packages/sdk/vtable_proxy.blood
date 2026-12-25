@@ -10029,6 +10029,33 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn entity_set_size(entity: ai.EntityId, size: i32, reset_health: bool) -> bool {
+        if ai.EntityId.is_null(entity) || size < CUBE_MOB_MIN_SIZE || size > CUBE_MOB_MAX_SIZE {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.entity_combat.last_entity_size = .Some(SimEntitySize { entity, size, reset_health })
+            if st.ei.details.lookup(entity.bits) is .Some(d) {
+                let nd: EntityDetails = d
+                nd.cube_size = size.to_u8()
+                st.ei.details.insert(entity.bits, nd)
+            }
+            true
+        })
+    }
+    fn effect_apply_set_result(cancel: bool, duration_ticks: i32, amplifier: i32) -> bool {
+        if !cancel && (duration_ticks < -1i32 || amplifier < 0i32 || amplifier > 255i32) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.entity_combat.last_effect_apply_result = .Some(SimEffectApplyResult {
+                cancel,
+                duration_ticks: if cancel { 0i32 } else { duration_ticks },
+                amplifier: if cancel { 0i32 } else { amplifier },
+            })
+            true
+        })
+    }
     fn set_collision_policy(policy_id: u32, flags: u32, rules: [CollisionRule]) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }

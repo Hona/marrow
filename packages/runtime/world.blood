@@ -8007,6 +8007,18 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_anvil_set_result(mut b_sl[0u64], result, xp_cost, material_cost)
     }
+    fn entity_set_size(entity: ai.EntityId, size: i32, reset_health: bool) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_set_size(mut b_sl[0u64], entity, size, reset_health)
+    }
+    fn effect_apply_set_result(cancel: bool, duration_ticks: i32, amplifier: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_effect_apply_set_result(mut b_sl[0u64], cancel, duration_ticks, amplifier)
+    }
     fn set_collision_policy(policy_id: u32, flags: u32, rules: [marrow.CollisionRule]) -> bool {
         if h == 0u64 { return false }
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

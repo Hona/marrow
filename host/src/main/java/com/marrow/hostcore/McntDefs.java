@@ -192,7 +192,8 @@ public final class McntDefs {
     public static final int BLOCK_BASE_WALL_HANGING_SIGN = 15;
     public static final int BLOCK_BASE_SKULL = 16;
     public static final int BLOCK_BASE_WALL_SKULL = 17;
-    public static final int BLOCK_BASE_MAX = 17;
+    public static final int BLOCK_BASE_FLOWER_POT = 18;
+    public static final int BLOCK_BASE_MAX = 18;
     /** {@code MBLB} {@code param} byte bit indicating an explicit {@code DyeColor} ID ({@code 0..15}) in bits {@code 0..3}. */
     public static final int BLOCK_BASE_SIGN_COLOR_SET = 0x80;
 
@@ -272,7 +273,8 @@ public final class McntDefs {
             || kind == BLOCK_BASE_WALL_SIGN
             || kind == BLOCK_BASE_CEILING_HANGING_SIGN
             || kind == BLOCK_BASE_WALL_HANGING_SIGN
-            || kind == BLOCK_BASE_WALL_SKULL;
+            || kind == BLOCK_BASE_WALL_SKULL
+            || kind == BLOCK_BASE_FLOWER_POT;
     }
 
     /** Returns {@code true} when {@code MBLB} {@code kind} references another block ID (registered in pass 2). */
@@ -280,7 +282,8 @@ public final class McntDefs {
         return kind == BLOCK_BASE_STAIRS
             || kind == BLOCK_BASE_WALL_SIGN
             || kind == BLOCK_BASE_WALL_HANGING_SIGN
-            || kind == BLOCK_BASE_WALL_SKULL;
+            || kind == BLOCK_BASE_WALL_SKULL
+            || kind == BLOCK_BASE_FLOWER_POT;
     }
 
     /** Returns {@code true} when {@code MBLB} {@code (param, rsvHi)} is valid for {@code kind}. */
@@ -1507,6 +1510,9 @@ public final class McntDefs {
                         if (bk == BLOCK_BASE_WALL_SKULL && tk != BLOCK_BASE_SKULL) {
                             throw new IllegalArgumentException("MBLB wall skull '" + bd.id() + "' must reference a standing skull, got '" + of + "'");
                         }
+                        if (bk == BLOCK_BASE_FLOWER_POT && tk == BLOCK_BASE_FLOWER_POT) {
+                            throw new IllegalArgumentException("MBLB flower pot '" + bd.id() + "' cannot reference another flower pot '" + of + "'");
+                        }
                     }
                 }
             }
@@ -2042,7 +2048,8 @@ public final class McntDefs {
     public static final int MFLX_NO_BLOCK = 1 << 8;
     public static final int MFLX_TRANSLUCENT = 1 << 9;
     public static final int MFLX_PATHFINDABLE = 1 << 10;
-    public static final int MFLX_FLAGS_MASK = (1 << 11) - 1;
+    public static final int MFLX_INVERTED_FLOW = 1 << 11;
+    public static final int MFLX_FLAGS_MASK = (1 << 12) - 1;
 
     /** Decoded 80-byte {@code MFLX} v1 fluid-extras record. */
     public record FluidExtras(

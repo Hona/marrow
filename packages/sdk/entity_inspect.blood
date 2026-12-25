@@ -114,6 +114,8 @@ pub const ED_FLAG_SILENT: u32 = 1u32 << 22u32
 pub const ED_NONE_U8: u8 = 0xFFu8
 /// Fixed little-endian wire size of one `EntityDetails` (`72` bytes).
 pub const ENTITY_DETAILS_WIRE_BYTES: u64 = 72u64
+/// Extended little-endian wire size of one `EntityDetails` v2 (`104` bytes: v1 `72` B + `type_hash` `8` B + `pos` `24` B).
+pub const ENTITY_DETAILS_V2_WIRE_BYTES: u64 = 104u64
 
 /// `EntityEffect.flags` bit 0: `MobEffect.isBeneficial()`.
 pub const ENTITY_EFFECT_FLAG_BENEFICIAL: u32 = 1u32 << 0u32
@@ -270,8 +272,14 @@ pub struct EntityDetails {
     pub owner_uuid_lo: u64
     /// Tamed wolf/cat `DyeColor` ordinal (`0..=15`), or `ED_NONE_U8` (`0xFF`).
     pub collar_color: u8
-    /// `ItemFrame` rotation (`0..=7`), or `ED_NONE_U8` (`0xFF`).
+    /// `ItemFrame` rotation (`0..=7`, or `0..=15` for 16-step `ENT_BASE_ITEM_FRAME`), or `ED_NONE_U8` (`0xFF`).
     pub item_rotation: u8
+    /// `AbstractCubeMob.getSize()` (`1..=127`), or `0` for non-cube entities.
+    pub cube_size: u8
+    /// `xxh64("ns:path", 0)` of the entity's `EntityType` registry key (`0` on legacy 72-byte v1 payloads).
+    pub type_hash: u64
+    /// Live server-side feet-center position (`(0, 0, 0)` on legacy 72-byte v1 payloads).
+    pub pos: Vec3d
 }
 
 /// Returns a zeroed `EntityDetails` with `collar_color` and `item_rotation` set to `ED_NONE_U8`.
@@ -293,6 +301,9 @@ pub fn entity_details_empty() -> EntityDetails {
         owner_uuid_lo: 0u64,
         collar_color: ED_NONE_U8,
         item_rotation: ED_NONE_U8,
+        cube_size: 0u8,
+        type_hash: 0u64,
+        pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
     }
 }
 
@@ -467,8 +478,15 @@ pub fn encode_entity_details(d: EntityDetails, mut dst: [u8]) -> bool {
     wire.put_u64_le(mut dst, 56u64, d.owner_uuid_lo)
     dst[64u64] = d.collar_color
     dst[65u64] = d.item_rotation
-    wire.put_u16_le(mut dst, 66u64, 0u16)
+    dst[66u64] = d.cube_size
+    dst[67u64] = 0u8
     wire.put_u32_le(mut dst, 68u64, ei_safe_f32(d.health).to_bits())
+    if dst.len() >= ENTITY_DETAILS_V2_WIRE_BYTES {
+        wire.put_u64_le(mut dst, 72u64, d.type_hash)
+        wire.put_u64_le(mut dst, 80u64, ei_safe_f64(d.pos.x).to_bits())
+        wire.put_u64_le(mut dst, 88u64, ei_safe_f64(d.pos.y).to_bits())
+        wire.put_u64_le(mut dst, 96u64, ei_safe_f64(d.pos.z).to_bits())
+    }
     true
 }
 
@@ -491,7 +509,18 @@ pub fn decode_entity_details(src: [u8]) -> Option<EntityDetails> {
         owner_uuid_lo: wire.get_u64_le(src, 56u64),
         collar_color: src[64u64],
         item_rotation: src[65u64],
+        cube_size: src[66u64],
         health: ei_safe_f32(wire.get_f32_le(src, 68u64)),
+        type_hash: if src.len() >= 80u64 { wire.get_u64_le(src, 72u64) } else { 0u64 },
+        pos: if src.len() >= ENTITY_DETAILS_V2_WIRE_BYTES {
+            Vec3d {
+                x: ei_safe_f64(wire.get_f64_le(src, 80u64)),
+                y: ei_safe_f64(wire.get_f64_le(src, 88u64)),
+                z: ei_safe_f64(wire.get_f64_le(src, 96u64)),
+            }
+        } else {
+            Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        },
     })
 }
 

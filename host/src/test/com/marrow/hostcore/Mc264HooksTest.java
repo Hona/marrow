@@ -2851,7 +2851,8 @@ public final class Mc264HooksTest {
         for (String[] pair : new String[][] {
             { "Mc264FluidsClient.class", "registerPlainEntityRenderers" },
             { "Mc264MobRenderer.class", "registerProvider" },
-            { "Mc264ProjectilesClient.class", "registerAll" }
+            { "Mc264ProjectilesClient.class", "registerAll" },
+            { "Mc264EntityBasesClient.class", "registerAll" }
         }) {
             Path p = adapterClass.resolveSibling(pair[0]);
             if (Files.isRegularFile(p)) {
@@ -7575,17 +7576,17 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 136, "expected 136 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 138, "expected 138 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 225,
-            "expected 225 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 227,
+            "expected 227 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 226,
-            "expected 226 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 228,
+            "expected 228 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 227, "expected 227 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 229, "expected 229 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_HORSE, true), "server targets AbstractHorse");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, true), "server skips CreateBuffetWorldScreen$BiomeList");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, false), "client targets CreateBuffetWorldScreen$BiomeList");
@@ -7598,6 +7599,8 @@ public final class Mc264HooksTest {
             "BlockCollisions has 2 common hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MOB, true), "server targets Mob");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_HORSE, true), "server targets AbstractHorse");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PISTON_STRUCTURE_RESOLVER, true), "server targets PistonStructureResolver");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FLOWER_POT_BLOCK, true), "server targets FlowerPotBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, false), "client targets EffectsInInventory");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, true), "server skips EffectsInInventory");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_RECIPE_BOOK_COMPONENT, false), "client targets RecipeBookComponent");
@@ -8613,6 +8616,37 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "completeUsingItem", "()V")
                                 .contains(Mc264Hooks.ITEM_COMPONENTS + ".onFinishUsingItem"),
                             "patched 26.4.1 LivingEntity.completeUsingItem calls Mc264ItemComponents.onFinishUsingItem");
+                        check(methodInvokes(patched, "addEffect",
+                                "(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".filterAddEffect"),
+                            "patched 26.4.1 LivingEntity.addEffect calls filterAddEffect");
+                        check(methodInvokes(patched, "knockback",
+                                "(DDDLnet/minecraft/world/damagesource/DamageSource;FZ)V")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".scaleKnockback"),
+                            "patched 26.4.1 LivingEntity.knockback calls scaleKnockback");
+                        check(methodInvokes(patched, "getDamageAfterMagicAbsorb",
+                                "(Lnet/minecraft/world/damagesource/DamageSource;F)F")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".applyMagicAbsorb"),
+                            "patched 26.4.1 LivingEntity.getDamageAfterMagicAbsorb calls applyMagicAbsorb");
+                        check(methodInvokes(patched, "getEntityBounciness", "()D")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".filterEntityBounciness"),
+                            "patched 26.4.1 LivingEntity.getEntityBounciness calls filterEntityBounciness");
+                        check(methodInvokes(patched, "causeFallDamage",
+                                "(DFLnet/minecraft/world/damagesource/DamageSource;)Z")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".shouldCancelBouncyFallDamage"),
+                            "patched 26.4.1 LivingEntity.causeFallDamage calls shouldCancelBouncyFallDamage");
+                    } else if (Mc264Hooks.CLS_PISTON_STRUCTURE_RESOLVER.equals(internal)) {
+                        check(methodInvokes(patched, "isSticky", "(Lnet/minecraft/world/level/block/state/BlockState;)Z")
+                                .contains(Mc264Hooks.BLOCK_EXTRAS + ".filterPistonIsSticky"),
+                            "patched 26.4.1 PistonStructureResolver.isSticky calls filterPistonIsSticky");
+                        check(methodInvokes(patched, "canStickToEachOther",
+                                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)Z")
+                                .contains(Mc264Hooks.BLOCK_EXTRAS + ".filterPistonCanStick"),
+                            "patched 26.4.1 PistonStructureResolver.canStickToEachOther calls filterPistonCanStick");
+                    } else if (Mc264Hooks.CLS_FLOWER_POT_BLOCK.equals(internal)) {
+                        check(methodInvokes(patched, "<clinit>", "()V")
+                                .contains(Mc264Hooks.FLOWER_POTS + ".onFlowerPotClinit"),
+                            "patched 26.4.1 FlowerPotBlock.<clinit> calls onFlowerPotClinit");
                     } else if (Mc264Hooks.CLS_ANVIL_MENU.equals(internal)) {
                         check(methodInvokes(patched, "createResult", "()V")
                                 .contains(Mc264Hooks.ITEM_DISPLAY + ".shouldVetoAnvil"),
@@ -8818,6 +8852,12 @@ public final class Mc264HooksTest {
                         check(atkInv.contains(Mc264Hooks.ADAPTER + ".onPlayerAttackBegin")
                                 && atkInv.contains(Mc264Hooks.ADAPTER + ".onPlayerAttackEnd"),
                             "patched 26.4.1 Player.attack brackets attack strength capture");
+                        check(atkInv.contains(Mc264Hooks.ENTITY_TRAITS + ".scaleCriticalFactor"),
+                            "patched 26.4.1 Player.attack calls scaleCriticalFactor");
+                        check(methodInvokes(patched, "getDestroySpeed",
+                                "(Lnet/minecraft/world/level/block/state/BlockState;)F")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".filterDestroySpeedOnGround"),
+                            "patched 26.4.1 Player.getDestroySpeed calls filterDestroySpeedOnGround");
                         check(methodInvokes(patched, "interactOn",
                                 "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/InteractionResult;")
                                 .contains(Mc264Hooks.ENTITY_INSPECT + ".onPlayerInteractOn"),
@@ -9193,8 +9233,19 @@ public final class Mc264HooksTest {
                             "(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;");
                         check(scInv.contains(Mc264Hooks.MIMIC_MODELS + ".onTesselateBlock"),
                             "patched 26.4.1 SectionCompiler.compile redirects tesselateBlock -> onTesselateBlock: " + scInv);
+                        check(scInv.contains(Mc264Hooks.FLUIDS_CLIENT + ".onTesselateFluid"),
+                            "patched 26.4.1 SectionCompiler.compile redirects FluidRenderer.tesselate -> onTesselateFluid: " + scInv);
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 SectionCompiler");
+                    } else if (Mc264Hooks.CLS_LOCAL_PLAYER.equals(internal)) {
+                        check(methodInvokes(patched, "itemUseSpeedMultiplier", "()F")
+                                .contains(Mc264Hooks.ENTITY_TRAITS_CLIENT + ".filterItemUseSpeedMultiplier"),
+                            "patched 26.4.1 LocalPlayer.itemUseSpeedMultiplier calls filterItemUseSpeedMultiplier");
+                        check(methodInvokes(patched, "aiStep", "()V")
+                                .contains(Mc264Hooks.ENTITY_TRAITS_CLIENT + ".onLocalPlayerAiStep"),
+                            "patched 26.4.1 LocalPlayer.aiStep calls onLocalPlayerAiStep");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 LocalPlayer");
                     } else if (Mc264Hooks.CLS_EQUIPMENT_LAYER_RENDERER.equals(internal)) {
                         String renderDesc = "(Lnet/minecraft/client/resources/model/EquipmentClientInfo$LayerType;"
                             + "Lnet/minecraft/resources/ResourceKey;"
