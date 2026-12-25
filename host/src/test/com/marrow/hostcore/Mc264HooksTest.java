@@ -6745,17 +6745,464 @@ public final class Mc264HooksTest {
         }
     }
 
+    private static int countExceptionCatches(byte[] classBytes, String methodName, String methodDesc) {
+        var cm = java.lang.classfile.ClassFile.of().parse(classBytes);
+        for (var mm : cm.methods()) {
+            if (methodName.equals(mm.methodName().stringValue())
+                && methodDesc.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                return mm.code().get().exceptionHandlers().size();
+            }
+        }
+        return -1;
+    }
+
+    private static boolean lastExceptionCatchIsCatchAll(byte[] classBytes, String methodName, String methodDesc) {
+        var cm = java.lang.classfile.ClassFile.of().parse(classBytes);
+        for (var mm : cm.methods()) {
+            if (methodName.equals(mm.methodName().stringValue())
+                && methodDesc.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                var handlers = mm.code().get().exceptionHandlers();
+                return !handlers.isEmpty() && handlers.getLast().catchType().isEmpty();
+            }
+        }
+        return false;
+    }
+
+    private static void testTerrainMaterialClassifierClass(Path clsPath) throws Exception {
+        check(Files.isRegularFile(clsPath), "compiled TerrainMaterialClassifier.class exists: " + clsPath);
+        var cm = java.lang.classfile.ClassFile.of().parse(Files.readAllBytes(clsPath));
+        Set<String> pubStatic = new java.util.HashSet<>();
+        for (var mm : cm.methods()) {
+            int f = mm.flags().flagsMask();
+            if ((f & java.lang.classfile.ClassFile.ACC_PUBLIC) != 0
+                && (f & java.lang.classfile.ClassFile.ACC_STATIC) != 0) {
+                pubStatic.add(mm.methodName().stringValue() + mm.methodType().stringValue());
+            }
+        }
+        for (String req : List.of(
+            "beginBlock(Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
+                + "Lnet/minecraft/core/BlockPos;"
+                + "Lnet/minecraft/world/level/block/state/BlockState;)I",
+            "beginRigid()I",
+            "endBlock(I)V",
+            "stampFace(JLnet/minecraft/client/resources/model/geometry/BakedQuad;)V"
+        )) {
+            check(pubStatic.contains(req), "TerrainMaterialClassifier exports public static " + req);
+        }
+        for (var entry : cm.constantPool()) {
+            if (entry instanceof java.lang.classfile.constantpool.ClassEntry ce) {
+                String name = ce.asInternalName();
+                check(!name.startsWith("java/lang/reflect/"),
+                    "TerrainMaterialClassifier must not use reflection: " + name);
+            }
+        }
+    }
+
+    /**
+     * Executes {@link Mc264Hooks}-patched synthetic {@code ModelBlockRenderer} and
+     * {@code SectionBufferBuilder} bytecode (no Minecraft jar required) to verify thread-local
+     * scope cleanup on normal return, early return, exception (after inner {@code finally}),
+     * re-entrant nesting, {@code stampFace} pointer/quad forwarding, and {@code addFluidQuad}
+     * rigid scoping (including on exception).
+     */
+    private static void testTerrainMaterialHooksSynthetic() throws Exception {
+        var cf = java.lang.classfile.ClassFile.of();
+        int pub = java.lang.classfile.ClassFile.ACC_PUBLIC;
+        int pubStatic = pub | java.lang.classfile.ClassFile.ACC_STATIC;
+        var cdObj = java.lang.constant.ConstantDescs.CD_Object;
+        var mtdVoid = java.lang.constant.ConstantDescs.MTD_void;
+        var cdOut = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/client/renderer/block/BlockQuadOutput");
+        var cdGetter = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/client/renderer/block/BlockAndTintGetter");
+        var cdPos = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/core/BlockPos");
+        var cdState = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/level/block/state/BlockState");
+        var cdModel = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/client/renderer/block/dispatch/BlockStateModel");
+        var cdQuad = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/client/resources/model/geometry/BakedQuad");
+        var cdBuf = java.lang.constant.ClassDesc.ofInternalName("com/mojang/blaze3d/vertex/ByteBufferBuilder");
+        var cdMat = java.lang.constant.ClassDesc.ofInternalName(Mc264Hooks.TERRAIN_MATERIAL);
+        var cdMbr = java.lang.constant.ClassDesc.ofInternalName(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER);
+        var cdSbb = java.lang.constant.ClassDesc.ofInternalName(Mc264Hooks.CLS_SECTION_BUFFER_BUILDER);
+        var cdIse = java.lang.constant.ClassDesc.ofInternalName("java/lang/IllegalStateException");
+
+        Map<String, byte[]> map = new java.util.HashMap<>();
+        for (var cd : List.of(cdOut, cdGetter, cdPos, cdState, cdModel, cdQuad)) {
+            String bin = cd.packageName() + "." + cd.displayName();
+            map.put(bin, cf.build(cd, cb -> {
+                cb.withFlags(pub);
+                cb.withMethodBody("<init>", mtdVoid, pub, code -> {
+                    code.aload(0);
+                    code.invokespecial(cdObj, "<init>", mtdVoid);
+                    code.return_();
+                });
+            }));
+        }
+
+        // ByteBufferBuilder stub: reserve(int) returns nextPtr and advances by size (or throws if fail).
+        map.put("com.mojang.blaze3d.vertex.ByteBufferBuilder", cf.build(cdBuf, cb -> {
+            cb.withFlags(pub);
+            cb.withField("nextPtr", java.lang.constant.ConstantDescs.CD_long, pub);
+            cb.withField("fail", java.lang.constant.ConstantDescs.CD_boolean, pub);
+            cb.withMethodBody("<init>", mtdVoid, pub, code -> {
+                code.aload(0);
+                code.invokespecial(cdObj, "<init>", mtdVoid);
+                code.return_();
+            });
+            cb.withMethodBody("reserve", java.lang.constant.MethodTypeDesc.ofDescriptor("(I)J"), pub, code -> {
+                var ok = code.newLabel();
+                code.aload(0);
+                code.getfield(cdBuf, "fail", java.lang.constant.ConstantDescs.CD_boolean);
+                code.ifeq(ok);
+                code.new_(cdIse);
+                code.dup();
+                code.invokespecial(cdIse, "<init>", mtdVoid);
+                code.athrow();
+                code.labelBinding(ok);
+                code.aload(0);
+                code.getfield(cdBuf, "nextPtr", java.lang.constant.ConstantDescs.CD_long);
+                code.dup2();
+                code.iload(1);
+                code.i2l();
+                code.ladd();
+                code.aload(0);
+                code.dup_x2();
+                code.pop();
+                code.putfield(cdBuf, "nextPtr", java.lang.constant.ConstantDescs.CD_long);
+                code.lreturn();
+            });
+        }));
+
+        // TerrainMaterialClassifier stub tracking active tag and last stampFace arguments.
+        var beginDesc = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
+                + "Lnet/minecraft/core/BlockPos;"
+                + "Lnet/minecraft/world/level/block/state/BlockState;)I");
+        var stampDesc = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(JLnet/minecraft/client/resources/model/geometry/BakedQuad;)V");
+        map.put("com.marrow.mc264.TerrainMaterialClassifier", cf.build(cdMat, cb -> {
+            cb.withFlags(pub);
+            cb.withField("active", java.lang.constant.ConstantDescs.CD_int, pubStatic);
+            cb.withField("nextTag", java.lang.constant.ConstantDescs.CD_int, pubStatic);
+            cb.withField("beginCalls", java.lang.constant.ConstantDescs.CD_int, pubStatic);
+            cb.withField("endCalls", java.lang.constant.ConstantDescs.CD_int, pubStatic);
+            cb.withField("lastGetter", cdObj, pubStatic);
+            cb.withField("lastPos", cdObj, pubStatic);
+            cb.withField("lastState", cdObj, pubStatic);
+            cb.withField("lastPtr", java.lang.constant.ConstantDescs.CD_long, pubStatic);
+            cb.withField("lastQuad", cdObj, pubStatic);
+            cb.withField("lastStampedTag", java.lang.constant.ConstantDescs.CD_int, pubStatic);
+            cb.withMethodBody("beginBlock", beginDesc, pubStatic, code -> {
+                code.aload(0);
+                code.putstatic(cdMat, "lastGetter", cdObj);
+                code.aload(1);
+                code.putstatic(cdMat, "lastPos", cdObj);
+                code.aload(2);
+                code.putstatic(cdMat, "lastState", cdObj);
+                code.getstatic(cdMat, "beginCalls", java.lang.constant.ConstantDescs.CD_int);
+                code.iconst_1();
+                code.iadd();
+                code.putstatic(cdMat, "beginCalls", java.lang.constant.ConstantDescs.CD_int);
+                code.getstatic(cdMat, "active", java.lang.constant.ConstantDescs.CD_int);
+                code.getstatic(cdMat, "nextTag", java.lang.constant.ConstantDescs.CD_int);
+                code.dup();
+                code.iconst_1();
+                code.iadd();
+                code.putstatic(cdMat, "nextTag", java.lang.constant.ConstantDescs.CD_int);
+                code.putstatic(cdMat, "active", java.lang.constant.ConstantDescs.CD_int);
+                code.ireturn();
+            });
+            cb.withMethodBody("beginRigid", java.lang.constant.MethodTypeDesc.ofDescriptor("()I"), pubStatic, code -> {
+                code.getstatic(cdMat, "active", java.lang.constant.ConstantDescs.CD_int);
+                code.ldc(Integer.MIN_VALUE);
+                code.putstatic(cdMat, "active", java.lang.constant.ConstantDescs.CD_int);
+                code.ireturn();
+            });
+            cb.withMethodBody("endBlock", java.lang.constant.MethodTypeDesc.ofDescriptor("(I)V"), pubStatic, code -> {
+                code.iload(0);
+                code.putstatic(cdMat, "active", java.lang.constant.ConstantDescs.CD_int);
+                code.getstatic(cdMat, "endCalls", java.lang.constant.ConstantDescs.CD_int);
+                code.iconst_1();
+                code.iadd();
+                code.putstatic(cdMat, "endCalls", java.lang.constant.ConstantDescs.CD_int);
+                code.return_();
+            });
+            cb.withMethodBody("stampFace", stampDesc, pubStatic, code -> {
+                code.lload(0);
+                code.putstatic(cdMat, "lastPtr", java.lang.constant.ConstantDescs.CD_long);
+                code.aload(2);
+                code.putstatic(cdMat, "lastQuad", cdObj);
+                code.getstatic(cdMat, "active", java.lang.constant.ConstantDescs.CD_int);
+                code.putstatic(cdMat, "lastStampedTag", java.lang.constant.ConstantDescs.CD_int);
+                code.return_();
+            });
+        }));
+
+        // ModelBlockRenderer stub: seed 0=normal, 1=early return, 2=throw (with inner finally), 3=re-entrant.
+        String tessDesc = "(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFF"
+            + "Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
+            + "Lnet/minecraft/core/BlockPos;"
+            + "Lnet/minecraft/world/level/block/state/BlockState;"
+            + "Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V";
+        var mtdTess = java.lang.constant.MethodTypeDesc.ofDescriptor(tessDesc);
+        byte[] rawMbr = cf.build(cdMbr, cb -> {
+            cb.withFlags(pub);
+            cb.withField("seenActive", java.lang.constant.ConstantDescs.CD_int, pub);
+            cb.withField("seenAfterNested", java.lang.constant.ConstantDescs.CD_int, pub);
+            cb.withField("innerFinallyCalls", java.lang.constant.ConstantDescs.CD_int, pub);
+            cb.withField("activeInInnerFinally", java.lang.constant.ConstantDescs.CD_int, pub);
+            cb.withMethodBody("<init>", mtdVoid, pub, code -> {
+                code.aload(0);
+                code.invokespecial(cdObj, "<init>", mtdVoid);
+                code.return_();
+            });
+            cb.withMethodBody("tesselateBlock", mtdTess, pub, code -> {
+                var notEarly = code.newLabel();
+                var notThrow = code.newLabel();
+                var notNested = code.newLabel();
+                code.lload(9);
+                code.lconst_1();
+                code.lcmp();
+                code.ifne(notEarly);
+                code.return_();
+                code.labelBinding(notEarly);
+
+                var tryS = code.newBoundLabel();
+                code.aload(0);
+                code.getstatic(cdMat, "active", java.lang.constant.ConstantDescs.CD_int);
+                code.putfield(cdMbr, "seenActive", java.lang.constant.ConstantDescs.CD_int);
+                code.lload(9);
+                code.ldc(2L);
+                code.lcmp();
+                code.ifne(notThrow);
+                code.new_(cdIse);
+                code.dup();
+                code.invokespecial(cdIse, "<init>", mtdVoid);
+                code.athrow();
+                code.labelBinding(notThrow);
+                code.lload(9);
+                code.ldc(3L);
+                code.lcmp();
+                code.ifne(notNested);
+                code.aload(0);
+                code.aload(1);
+                code.fload(2);
+                code.fload(3);
+                code.fload(4);
+                code.aload(5);
+                code.aload(6);
+                code.aload(7);
+                code.aload(8);
+                code.lconst_0();
+                code.invokevirtual(cdMbr, "tesselateBlock", mtdTess);
+                code.aload(0);
+                code.getstatic(cdMat, "active", java.lang.constant.ConstantDescs.CD_int);
+                code.putfield(cdMbr, "seenAfterNested", java.lang.constant.ConstantDescs.CD_int);
+                code.labelBinding(notNested);
+                var tryE = code.newBoundLabel();
+                code.return_();
+
+                var h = code.newBoundLabel();
+                code.astore(11);
+                code.aload(0);
+                code.dup();
+                code.getfield(cdMbr, "innerFinallyCalls", java.lang.constant.ConstantDescs.CD_int);
+                code.iconst_1();
+                code.iadd();
+                code.putfield(cdMbr, "innerFinallyCalls", java.lang.constant.ConstantDescs.CD_int);
+                code.aload(0);
+                code.getstatic(cdMat, "active", java.lang.constant.ConstantDescs.CD_int);
+                code.putfield(cdMbr, "activeInInnerFinally", java.lang.constant.ConstantDescs.CD_int);
+                code.aload(11);
+                code.athrow();
+                code.exceptionCatchAll(tryS, tryE, h);
+            });
+        });
+
+        // SectionBufferBuilder stub with private addQuad(BakedQuad,FFFIIJ)V and public addFluidQuad.
+        String addQuadDesc = "(Lnet/minecraft/client/resources/model/geometry/BakedQuad;FFFIIJ)V";
+        String addFluidDesc = "(FFFLnet/minecraft/client/resources/model/geometry/BakedQuad;III)V";
+        var mtdAddQuad = java.lang.constant.MethodTypeDesc.ofDescriptor(addQuadDesc);
+        var mtdAddFluid = java.lang.constant.MethodTypeDesc.ofDescriptor(addFluidDesc);
+        byte[] rawSbb = cf.build(cdSbb, cb -> {
+            cb.withFlags(pub);
+            cb.withField("buffer", cdBuf, pub);
+            cb.withField("storedPtr", java.lang.constant.ConstantDescs.CD_long, pub);
+            cb.withMethodBody("<init>", mtdVoid, pub, code -> {
+                code.aload(0);
+                code.invokespecial(cdObj, "<init>", mtdVoid);
+                code.return_();
+            });
+            cb.withMethodBody("addQuad", mtdAddQuad, java.lang.classfile.ClassFile.ACC_PRIVATE, code -> {
+                code.aload(0);
+                code.getfield(cdSbb, "buffer", cdBuf);
+                code.bipush(32);
+                code.invokevirtual(cdBuf, "reserve", java.lang.constant.MethodTypeDesc.ofDescriptor("(I)J"));
+                code.lstore(9);
+                code.aload(0);
+                code.lload(9);
+                code.putfield(cdSbb, "storedPtr", java.lang.constant.ConstantDescs.CD_long);
+                code.return_();
+            });
+            cb.withMethodBody("emitBlockQuad",
+                java.lang.constant.MethodTypeDesc.ofDescriptor("(Lnet/minecraft/client/resources/model/geometry/BakedQuad;)V"),
+                pub, code -> {
+                    code.aload(0);
+                    code.aload(1);
+                    code.fconst_0();
+                    code.fconst_0();
+                    code.fconst_0();
+                    code.iconst_0();
+                    code.iconst_0();
+                    code.lconst_0();
+                    code.invokevirtual(cdSbb, "addQuad", mtdAddQuad);
+                    code.return_();
+                });
+            cb.withMethodBody("addFluidQuad", mtdAddFluid, pub, code -> {
+                code.aload(0);
+                code.aload(4);
+                code.fload(1);
+                code.fload(2);
+                code.fload(3);
+                code.iload(5);
+                code.iload(6);
+                code.iload(7);
+                code.i2l();
+                code.invokevirtual(cdSbb, "addQuad", mtdAddQuad);
+                code.return_();
+            });
+        });
+
+        var resolver = ClassFileHooker.offlineResolver(null);
+        byte[] patchedMbr = Mc264Hooks.patchClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER, rawMbr, false, resolver);
+        byte[] patchedSbb = Mc264Hooks.patchClass(Mc264Hooks.CLS_SECTION_BUFFER_BUILDER, rawSbb, false, resolver);
+        check(patchedMbr != null && ClassFileHooker.verify(patchedMbr, resolver).isEmpty(),
+            "synthetic ModelBlockRenderer patches and verifies cleanly");
+        check(patchedSbb != null && ClassFileHooker.verify(patchedSbb, resolver).isEmpty(),
+            "synthetic SectionBufferBuilder patches and verifies cleanly");
+        check(Mc264Hooks.patchClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER, rawMbr, true, resolver) == null,
+            "synthetic ModelBlockRenderer skipped on dedicated server");
+        check(Mc264Hooks.patchClass(Mc264Hooks.CLS_SECTION_BUFFER_BUILDER, rawSbb, true, resolver) == null,
+            "synthetic SectionBufferBuilder skipped on dedicated server");
+
+        map.put(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER.replace('/', '.'), patchedMbr);
+        map.put(Mc264Hooks.CLS_SECTION_BUFFER_BUILDER.replace('/', '.'), patchedSbb);
+
+        ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+        Class<?> matCls = cl.loadClass("com.marrow.mc264.TerrainMaterialClassifier");
+        Class<?> mbrCls = cl.loadClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER.replace('/', '.'));
+        Class<?> sbbCls = cl.loadClass(Mc264Hooks.CLS_SECTION_BUFFER_BUILDER.replace('/', '.'));
+        Class<?> bufCls = cl.loadClass("com.mojang.blaze3d.vertex.ByteBufferBuilder");
+        Class<?> outCls = cl.loadClass("net.minecraft.client.renderer.block.BlockQuadOutput");
+        Class<?> getterCls = cl.loadClass("net.minecraft.client.renderer.block.BlockAndTintGetter");
+        Class<?> posCls = cl.loadClass("net.minecraft.core.BlockPos");
+        Class<?> stateCls = cl.loadClass("net.minecraft.world.level.block.state.BlockState");
+        Class<?> modelCls = cl.loadClass("net.minecraft.client.renderer.block.dispatch.BlockStateModel");
+        Class<?> quadCls = cl.loadClass("net.minecraft.client.resources.model.geometry.BakedQuad");
+
+        Object getter = getterCls.getConstructor().newInstance();
+        Object pos = posCls.getConstructor().newInstance();
+        Object state = stateCls.getConstructor().newInstance();
+        Object mbr = mbrCls.getConstructor().newInstance();
+        var tess = mbrCls.getMethod("tesselateBlock",
+            outCls, float.class, float.class, float.class, getterCls, posCls, stateCls, modelCls, long.class);
+
+        matCls.getField("active").setInt(null, Integer.MIN_VALUE);
+        matCls.getField("nextTag").setInt(null, 100);
+
+        // Normal return.
+        tess.invoke(mbr, null, 0f, 0f, 0f, getter, pos, state, null, 0L);
+        check(matCls.getField("lastGetter").get(null) == getter
+                && matCls.getField("lastPos").get(null) == pos
+                && matCls.getField("lastState").get(null) == state,
+            "tesselateBlock passes (getter, pos, state) to beginBlock");
+        check(mbrCls.getField("seenActive").getInt(mbr) == 100
+                && matCls.getField("active").getInt(null) == Integer.MIN_VALUE,
+            "tesselateBlock normal return restores previous tag");
+
+        // Early return.
+        tess.invoke(mbr, null, 0f, 0f, 0f, getter, pos, state, null, 1L);
+        check(matCls.getField("active").getInt(null) == Integer.MIN_VALUE
+                && matCls.getField("beginCalls").getInt(null) == 2
+                && matCls.getField("endCalls").getInt(null) == 2,
+            "tesselateBlock early return calls endBlock");
+
+        // Exception path: inner finally runs BEFORE outer endBlock, then outer restores and rethrows.
+        boolean caught = false;
+        try {
+            tess.invoke(mbr, null, 0f, 0f, 0f, getter, pos, state, null, 2L);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            caught = ite.getCause() instanceof IllegalStateException;
+        }
+        check(caught, "tesselateBlock rethrows original IllegalStateException");
+        check(mbrCls.getField("innerFinallyCalls").getInt(mbr) == 1
+                && mbrCls.getField("activeInInnerFinally").getInt(mbr) == 102
+                && matCls.getField("active").getInt(null) == Integer.MIN_VALUE
+                && matCls.getField("endCalls").getInt(null) == 3,
+            "tesselateBlock runs inner finally before outer endBlock and clears tag on exception");
+
+        // Re-entrant call restores outer tag (103) after inner (104), then restores TAG_RIGID.
+        tess.invoke(mbr, null, 0f, 0f, 0f, getter, pos, state, null, 3L);
+        check(mbrCls.getField("seenActive").getInt(mbr) == 104
+                && mbrCls.getField("seenAfterNested").getInt(mbr) == 103
+                && matCls.getField("active").getInt(null) == Integer.MIN_VALUE,
+            "re-entrant tesselateBlock preserves and restores outer tag");
+
+        // SectionBufferBuilder.addQuad + addFluidQuad.
+        Object buf = bufCls.getConstructor().newInstance();
+        bufCls.getField("nextPtr").setLong(buf, 0x1000L);
+        Object sbb = sbbCls.getConstructor().newInstance();
+        sbbCls.getField("buffer").set(sbb, buf);
+        Object q1 = quadCls.getConstructor().newInstance();
+        Object q2 = quadCls.getConstructor().newInstance();
+
+        matCls.getField("active").setInt(null, 0x8000_0007);
+        sbbCls.getMethod("emitBlockQuad", quadCls).invoke(sbb, q1);
+        check(matCls.getField("lastPtr").getLong(null) == 0x1000L
+                && sbbCls.getField("storedPtr").getLong(sbb) == 0x1000L
+                && matCls.getField("lastQuad").get(null) == q1
+                && matCls.getField("lastStampedTag").getInt(null) == 0x8000_0007,
+            "addQuad passes exact reserved facePtr and quad to stampFace without disturbing facePtr");
+
+        var addFluid = sbbCls.getMethod("addFluidQuad",
+            float.class, float.class, float.class, quadCls, int.class, int.class, int.class);
+        addFluid.invoke(sbb, 0f, 0f, 0f, q2, 0, 0, 0);
+        check(matCls.getField("lastPtr").getLong(null) == 0x1020L
+                && matCls.getField("lastQuad").get(null) == q2
+                && matCls.getField("lastStampedTag").getInt(null) == Integer.MIN_VALUE
+                && matCls.getField("active").getInt(null) == 0x8000_0007,
+            "addFluidQuad stamps TAG_RIGID and restores outer active tag");
+
+        bufCls.getField("fail").setBoolean(buf, true);
+        boolean fluidCaught = false;
+        try {
+            addFluid.invoke(sbb, 0f, 0f, 0f, q2, 0, 0, 0);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            fluidCaught = ite.getCause() instanceof IllegalStateException;
+        }
+        check(fluidCaught && matCls.getField("active").getInt(null) == 0x8000_0007,
+            "addFluidQuad restores outer active tag when reserve throws");
+    }
+
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 74, "expected 74 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 139,
-            "expected 139 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 141,
+            "expected 141 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 140,
-            "expected 140 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 142,
+            "expected 142 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 141, "expected 141 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 143, "expected 143 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER, false, false, false),
+            "base client targets ModelBlockRenderer");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER, true),
+            "dedicated server skips ModelBlockRenderer");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SECTION_BUFFER_BUILDER, false, false, false),
+            "base client targets SectionBufferBuilder");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SECTION_BUFFER_BUILDER, true),
+            "dedicated server skips SectionBufferBuilder");
+        testTerrainMaterialHooksSynthetic();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -7042,6 +7489,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264Wearables: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.FLUIDS_CLIENT.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264FluidsClient: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.TERRAIN_MATERIAL.equals(h.targetOwner()),
+                    "dedicated server hook must not target TerrainMaterialClassifier: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
                 check(!"clampToastRightX".equals(h.targetName()),
@@ -8032,6 +8481,79 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 SectionCompiler.compile redirects tesselateBlock -> onTesselateBlock: " + scInv);
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 SectionCompiler");
+                    } else if (Mc264Hooks.CLS_MODEL_BLOCK_RENDERER.equals(internal)) {
+                        String tessDesc = "(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFF"
+                            + "Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
+                            + "Lnet/minecraft/core/BlockPos;"
+                            + "Lnet/minecraft/world/level/block/state/BlockState;"
+                            + "Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V";
+                        var mbrInv = methodInvokes(patched, "tesselateBlock", tessDesc);
+                        check(mbrInv.contains(Mc264Hooks.TERRAIN_MATERIAL + ".beginBlock"),
+                            "patched 26.4.1 ModelBlockRenderer.tesselateBlock calls beginBlock: " + mbrInv);
+                        check(mbrInv.contains(Mc264Hooks.TERRAIN_MATERIAL + ".endBlock"),
+                            "patched 26.4.1 ModelBlockRenderer.tesselateBlock calls endBlock: " + mbrInv);
+                        int rawCatches = countExceptionCatches(raw, "tesselateBlock", tessDesc);
+                        int patchedCatches = countExceptionCatches(patched, "tesselateBlock", tessDesc);
+                        check(patchedCatches == rawCatches + 1,
+                            "patched 26.4.1 ModelBlockRenderer.tesselateBlock appends outer catch-all ("
+                                + rawCatches + " -> " + patchedCatches + ")");
+                        check(lastExceptionCatchIsCatchAll(patched, "tesselateBlock", tessDesc),
+                            "patched 26.4.1 ModelBlockRenderer.tesselateBlock last exception handler is catch-all");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "ModelBlockRenderer material patch is idempotent");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ModelBlockRenderer");
+                        byte[] strippedMbr = stripMethod(raw, "tesselateBlock", tessDesc, resolver);
+                        boolean mbrThrew = false;
+                        try {
+                            Mc264Hooks.patchClass(internal, strippedMbr, false, resolver);
+                        } catch (IllegalStateException expected) {
+                            mbrThrew = true;
+                        }
+                        check(mbrThrew, "ModelBlockRenderer missing tesselateBlock fails closed");
+                    } else if (Mc264Hooks.CLS_SECTION_BUFFER_BUILDER.equals(internal)) {
+                        String addQuadDesc = "(Lnet/minecraft/client/resources/model/geometry/BakedQuad;FFFIIJ)V";
+                        String addFluidDesc = "(FFFLnet/minecraft/client/resources/model/geometry/BakedQuad;III)V";
+                        var aqInv = methodInvokes(patched, "addQuad", addQuadDesc);
+                        check(aqInv.contains(Mc264Hooks.TERRAIN_MATERIAL + ".stampFace"),
+                            "patched 26.4.1 SectionBufferBuilder.addQuad calls stampFace: " + aqInv);
+                        var afInv = methodInvokes(patched, "addFluidQuad", addFluidDesc);
+                        check(afInv.contains(Mc264Hooks.TERRAIN_MATERIAL + ".beginRigid")
+                                && afInv.contains(Mc264Hooks.TERRAIN_MATERIAL + ".endBlock"),
+                            "patched 26.4.1 SectionBufferBuilder.addFluidQuad scopes beginRigid/endBlock: " + afInv);
+                        check(lastExceptionCatchIsCatchAll(patched, "addFluidQuad", addFluidDesc),
+                            "patched 26.4.1 SectionBufferBuilder.addFluidQuad has catch-all cleanup");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "SectionBufferBuilder material patch is idempotent");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 SectionBufferBuilder");
+                        byte[] chained = Mc264TerrainHooks.patchClass(internal, patched, false, resolver);
+                        Set<String> sbbBaseline = new java.util.HashSet<>();
+                        for (VerifyError ve : ClassFileHooker.verify(raw, resolver)) {
+                            sbbBaseline.add(String.valueOf(ve.getMessage()).replaceAll(" @\\d+", " @*"));
+                        }
+                        List<VerifyError> sbbChainErrs = chained == null ? List.of()
+                            : ClassFileHooker.verify(chained, resolver).stream()
+                                .filter(ve -> !sbbBaseline.contains(String.valueOf(ve.getMessage()).replaceAll(" @\\d+", " @*")))
+                                .toList();
+                        check(chained != null && sbbChainErrs.isEmpty(),
+                            "SectionBufferBuilder chains cleanly with Mc264TerrainHooks: " + sbbChainErrs);
+                        check(methodInvokes(chained, "addQuad", addQuadDesc)
+                                .contains(Mc264Hooks.TERRAIN_MATERIAL + ".stampFace"),
+                            "chained SectionBufferBuilder retains stampFace");
+                        for (String[] missing : new String[][] {
+                            { "addQuad", addQuadDesc },
+                            { "addFluidQuad", addFluidDesc }
+                        }) {
+                            byte[] stripped = stripMethod(raw, missing[0], missing[1], resolver);
+                            boolean threw = false;
+                            try {
+                                Mc264Hooks.patchClass(internal, stripped, false, resolver);
+                            } catch (IllegalStateException expected) {
+                                threw = true;
+                            }
+                            check(threw, "SectionBufferBuilder missing " + missing[0] + " fails closed");
+                        }
                     } else if (Mc264Hooks.CLS_ITEM_MODELS.equals(internal)) {
                         var imInv = methodInvokes(patched, "bootstrap",
                             "(Lnet/minecraft/core/WritableRegistry;)V");
@@ -8693,6 +9215,7 @@ public final class Mc264HooksTest {
                 "Mc264Adapter startup checkpoints call verifyMc264Hooks: " + wiredCheckpoints);
             check(helperCallsBoot, "Mc264Adapter.verifyMc264Hooks delegates to Boot.requireMc264HooksHealthy");
             testRenderpearlWorldBridgeSamplers(adapterClass.resolveSibling("RenderpearlWorldBridge.class"));
+            testTerrainMaterialClassifierClass(adapterClass.resolveSibling("TerrainMaterialClassifier.class"));
             testMetalPrimitiveTopology(
                 adapterClass.resolveSibling("metal").resolve("MetalBackend$MetalDeviceBackend.class"));
         }

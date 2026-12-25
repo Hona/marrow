@@ -114,9 +114,10 @@ public final class Mc264HostSpineTest {
     }
 
     public static void main(String[] args) throws Exception {
+        TerrainMaterialPureChecks.runAll();
         if (!hasRuntimeResources(REQUIRED_NET_RESOURCES)) {
             System.out.println(
-                "[Mc264HostSpineTest] SKIPPED: compile-only MARROW_MC264_CP (set MARROW_MC264_RUNTIME_CP for netty-codec/logging)"
+                "[Mc264HostSpineTest] SKIPPED runtime checks (" + passed + " pure checks passed): compile-only MARROW_MC264_CP (set MARROW_MC264_RUNTIME_CP for netty-codec/logging)"
             );
             return;
         }
@@ -384,6 +385,7 @@ public final class Mc264HostSpineTest {
                 check(reloadRegs.lookupOrThrow(Registries.LOOT_TABLE)
                         .containsKey(Identifier.fromNamespaceAndPath("testgen", "chests/camp")),
                     "RegistryDataLoader froze testgen:chests/camp loot_table");
+                TerrainMaterialBootstrapChecks.runAll(staticTags, staticAccess);
             }
             Runner.testPublishedWorldlyContainerWithRealHopper();
         }
@@ -991,6 +993,1093 @@ public final class Mc264HostSpineTest {
                 }
             }
             return n;
+        }
+    }
+
+    /** Compile-only-safe checks for {@link TerrainMaterialClassifier} (no Netty/SLF4J/Bootstrap). */
+    private static final class TerrainMaterialPureChecks {
+        private TerrainMaterialPureChecks() {}
+
+        static void runAll() throws Exception {
+            check(TerrainMaterialClassifier.FORMAT_VERSION == 1, "FORMAT_VERSION == 1");
+            check(TerrainMaterialClassifier.FACE_META_OFFSET == 24L, "FACE_META_OFFSET == 24");
+            check(TerrainMaterialClassifier.FACE_AUX_OFFSET == 28L, "FACE_AUX_OFFSET == 28");
+            check(TerrainMaterialClassifier.FACE_RECORD_BYTES == 32, "FACE_RECORD_BYTES == 32");
+            check(TerrainMaterialClassifier.TAG_RIGID == 0x8000_0000, "TAG_RIGID == 0x8000_0000");
+            check(!TerrainMaterialClassifier.hasTag(0), "0 has no FLAG_HAS_TAG");
+            check(!TerrainMaterialClassifier.hasTag(0x7FFF_FFFF), "0x7FFFFFFF has no FLAG_HAS_TAG");
+            check(TerrainMaterialClassifier.hasTag(TerrainMaterialClassifier.TAG_RIGID), "TAG_RIGID has FLAG_HAS_TAG");
+
+            // Every field mask must be non-zero, pairwise disjoint, and cover all 32 bits.
+            int[] masks = {
+                TerrainMaterialClassifier.MAT_MASK,
+                TerrainMaterialClassifier.FLAG_WALKTHROUGH,
+                TerrainMaterialClassifier.FLAG_TOP_ANCHORED,
+                TerrainMaterialClassifier.FLAG_WALL_ATTACHED,
+                TerrainMaterialClassifier.COL_IDX_MASK,
+                TerrainMaterialClassifier.COL_HEIGHT_MASK,
+                TerrainMaterialClassifier.BASE_Y16_MASK,
+                TerrainMaterialClassifier.GROWTH_MASK,
+                TerrainMaterialClassifier.FLAG_WALL_NORTH,
+                TerrainMaterialClassifier.FLAG_WALL_SOUTH,
+                TerrainMaterialClassifier.FLAG_WALL_WEST,
+                TerrainMaterialClassifier.FLAG_WALL_EAST,
+                TerrainMaterialClassifier.FLAG_WALL_UP,
+                TerrainMaterialClassifier.FLAG_WATERLOGGED,
+                TerrainMaterialClassifier.FLAG_HAS_TAG
+            };
+            int union = 0;
+            int bitSum = 0;
+            for (int m : masks) {
+                check(m != 0, "field mask non-zero");
+                check((union & m) == 0, "field mask overlap for 0x" + Integer.toHexString(m));
+                union |= m;
+                bitSum += Integer.bitCount(m);
+            }
+            check(union == 0xFFFF_FFFF && bitSum == 32,
+                "field masks partition all 32 bits (union=0x" + Integer.toHexString(union) + ", bits=" + bitSum + ")");
+
+            // Round-trip every material class (0..31) and every flag bit independently.
+            for (int mat = 0; mat <= 31; mat++) {
+                int w = TerrainMaterialClassifier.pack(mat, 0, 0, 0, 0, 0);
+                check(TerrainMaterialClassifier.hasTag(w)
+                        && TerrainMaterialClassifier.unpackMaterial(w) == mat
+                        && TerrainMaterialClassifier.unpackFlags(w) == 0,
+                    "material round-trip " + mat);
+            }
+            int[] flagBits = {
+                TerrainMaterialClassifier.FLAG_WALKTHROUGH,
+                TerrainMaterialClassifier.FLAG_TOP_ANCHORED,
+                TerrainMaterialClassifier.FLAG_WALL_ATTACHED,
+                TerrainMaterialClassifier.FLAG_WALL_NORTH,
+                TerrainMaterialClassifier.FLAG_WALL_SOUTH,
+                TerrainMaterialClassifier.FLAG_WALL_WEST,
+                TerrainMaterialClassifier.FLAG_WALL_EAST,
+                TerrainMaterialClassifier.FLAG_WALL_UP,
+                TerrainMaterialClassifier.FLAG_WATERLOGGED
+            };
+            for (int fb : flagBits) {
+                int w = TerrainMaterialClassifier.pack(TerrainMaterialClassifier.MAT_HANGING, fb, 3, 9, 16, 12);
+                check(TerrainMaterialClassifier.unpackFlags(w) == fb
+                        && TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_HANGING
+                        && TerrainMaterialClassifier.unpackColIdx(w) == 3
+                        && TerrainMaterialClassifier.unpackColHeight(w) == 9
+                        && TerrainMaterialClassifier.unpackBaseY16(w) == 16
+                        && TerrainMaterialClassifier.unpackGrowthScale(w) == 12,
+                    "flag isolation 0x" + Integer.toHexString(fb));
+            }
+
+            // Full-range and clamping checks (including stray bits in flags).
+            int maxPacked = TerrainMaterialClassifier.pack(
+                TerrainMaterialClassifier.MAT_UNDERWATER,
+                TerrainMaterialClassifier.ALL_FLAGS_MASK,
+                15, 15, 16, 15);
+            check(TerrainMaterialClassifier.unpackMaterial(maxPacked) == TerrainMaterialClassifier.MAT_UNDERWATER
+                    && TerrainMaterialClassifier.unpackFlags(maxPacked) == TerrainMaterialClassifier.ALL_FLAGS_MASK
+                    && TerrainMaterialClassifier.unpackColIdx(maxPacked) == 15
+                    && TerrainMaterialClassifier.unpackColHeight(maxPacked) == 15
+                    && TerrainMaterialClassifier.unpackBaseY16(maxPacked) == 16
+                    && TerrainMaterialClassifier.unpackGrowthScale(maxPacked) == 15,
+                "max-value pack/unpack");
+
+            int clampedHi = TerrainMaterialClassifier.pack(
+                TerrainMaterialClassifier.MAT_CROP, 0xFFFF_FFFF, 99, 99, 99, 99);
+            check(TerrainMaterialClassifier.unpackMaterial(clampedHi) == TerrainMaterialClassifier.MAT_CROP
+                    && TerrainMaterialClassifier.unpackFlags(clampedHi) == TerrainMaterialClassifier.ALL_FLAGS_MASK
+                    && TerrainMaterialClassifier.unpackColIdx(clampedHi) == 15
+                    && TerrainMaterialClassifier.unpackColHeight(clampedHi) == 15
+                    && TerrainMaterialClassifier.unpackBaseY16(clampedHi) == 16
+                    && TerrainMaterialClassifier.unpackGrowthScale(clampedHi) == 15,
+                "high clamping and stray flag masking");
+
+            int clampedLo = TerrainMaterialClassifier.pack(
+                TerrainMaterialClassifier.MAT_FLOWER, 0, -5, -1, -3, -2);
+            check(TerrainMaterialClassifier.unpackColIdx(clampedLo) == 0
+                    && TerrainMaterialClassifier.unpackColHeight(clampedLo) == 0
+                    && TerrainMaterialClassifier.unpackBaseY16(clampedLo) == 0
+                    && TerrainMaterialClassifier.unpackGrowthScale(clampedLo) == 0,
+                "low clamping");
+
+            // normalizeGrowth endpoints, bounds, and monotonicity.
+            check(TerrainMaterialClassifier.normalizeGrowth(0, 0) == 15, "normalizeGrowth maxAge=0 -> 15");
+            for (int maxAge : new int[] { 1, 2, 3, 4, 5, 7, 15, 25 }) {
+                check(TerrainMaterialClassifier.normalizeGrowth(-1, maxAge) == 1, "growth clamp lo " + maxAge);
+                check(TerrainMaterialClassifier.normalizeGrowth(0, maxAge) == 1, "growth 0 -> 1 for " + maxAge);
+                check(TerrainMaterialClassifier.normalizeGrowth(maxAge, maxAge) == 15, "growth max -> 15 for " + maxAge);
+                check(TerrainMaterialClassifier.normalizeGrowth(maxAge + 5, maxAge) == 15, "growth clamp hi " + maxAge);
+                int prev = 0;
+                for (int a = 0; a <= maxAge; a++) {
+                    int g = TerrainMaterialClassifier.normalizeGrowth(a, maxAge);
+                    check(g >= 1 && g <= 15 && g >= prev, "growth monotonic " + a + "/" + maxAge + "=" + g);
+                    prev = g;
+                }
+            }
+            check(TerrainMaterialClassifier.normalizeGrowth(3, 7) == 7, "wheat age 3/7 -> 7");
+            check(TerrainMaterialClassifier.normalizeGrowth(1, 2) == 8, "cocoa age 1/2 -> 8");
+
+            // Flower pot sprite-name and geometry filtering.
+            check(TerrainMaterialClassifier.isPotOrDirtSprite("minecraft", "block/flower_pot"), "pot sprite");
+            check(TerrainMaterialClassifier.isPotOrDirtSprite("minecraft", "block/dirt"), "dirt sprite");
+            check(!TerrainMaterialClassifier.isPotOrDirtSprite("minecraft", "block/poppy"), "poppy sprite");
+            check(!TerrainMaterialClassifier.isPotOrDirtSprite("mymod", "block/flower_pot"), "modded namespace");
+
+            var potWall = makeYQuad(0.0f, 6.0f / 16.0f);
+            var potRim = makeYQuad(6.0f / 16.0f, 6.0f / 16.0f);
+            var potDirt = makeYQuad(4.0f / 16.0f, 4.0f / 16.0f);
+            var plantCross = makeYQuad(4.0f / 16.0f, 1.0f);
+            var bambooStalk = makeYQuad(0.0f, 1.0f);
+            var propaguleStem = makeYQuad(0.0f, 9.0f / 16.0f);
+            var azaleaTop = makeYQuad(15.9f / 16.0f, 1.0f);
+            check(!TerrainMaterialClassifier.isPottedPlantQuad(null), "null quad not potted plant");
+            check(!TerrainMaterialClassifier.isPottedPlantQuad(potWall), "pot wall rejected");
+            check(!TerrainMaterialClassifier.isPottedPlantQuad(potRim), "pot rim rejected");
+            check(!TerrainMaterialClassifier.isPottedPlantQuad(potDirt), "pot dirt rejected");
+            check(TerrainMaterialClassifier.isPottedPlantQuad(plantCross), "plant cross accepted");
+            check(TerrainMaterialClassifier.isPottedPlantQuad(bambooStalk), "potted bamboo stalk accepted");
+            check(TerrainMaterialClassifier.isPottedPlantQuad(propaguleStem), "potted propagule stem accepted");
+            check(TerrainMaterialClassifier.isPottedPlantQuad(azaleaTop), "potted azalea top accepted");
+
+            // Thread-local scope, resolveQuadTag, and cross-thread isolation.
+            TerrainMaterialClassifier.clear();
+            check(TerrainMaterialClassifier.currentTag() == TerrainMaterialClassifier.TAG_RIGID, "default TAG_RIGID");
+            int pottedTag = TerrainMaterialClassifier.pack(
+                TerrainMaterialClassifier.MAT_POTTED_PLANT, 0, 0, 1, TerrainMaterialClassifier.POT_RIM_Y16, 15);
+            TerrainMaterialClassifier.endBlock(pottedTag);
+            try {
+                check(TerrainMaterialClassifier.resolveQuadTag(potWall) == TerrainMaterialClassifier.TAG_RIGID,
+                    "resolveQuadTag downgrades pot wall to TAG_RIGID");
+                check(TerrainMaterialClassifier.resolveQuadTag(potDirt) == TerrainMaterialClassifier.TAG_RIGID,
+                    "resolveQuadTag downgrades pot dirt to TAG_RIGID");
+                check(TerrainMaterialClassifier.resolveQuadTag(plantCross) == pottedTag,
+                    "resolveQuadTag preserves potted plant tag");
+
+                int prev = TerrainMaterialClassifier.beginRigid();
+                check(prev == pottedTag
+                        && TerrainMaterialClassifier.resolveQuadTag(plantCross) == TerrainMaterialClassifier.TAG_RIGID,
+                    "beginRigid forces TAG_RIGID");
+                TerrainMaterialClassifier.endBlock(prev);
+                check(TerrainMaterialClassifier.currentTag() == pottedTag, "endBlock restores pottedTag");
+
+                AtomicBoolean otherClean = new AtomicBoolean(false);
+                Thread other = new Thread(() ->
+                    otherClean.set(TerrainMaterialClassifier.currentTag() == TerrainMaterialClassifier.TAG_RIGID));
+                other.start();
+                other.join();
+                check(otherClean.get(), "thread-local tag isolated across threads");
+            } finally {
+                TerrainMaterialClassifier.clear();
+            }
+            check(TerrainMaterialClassifier.currentTag() == TerrainMaterialClassifier.TAG_RIGID, "clear resets TAG_RIGID");
+        }
+
+        private static net.minecraft.client.resources.model.geometry.BakedQuad makeYQuad(float y0, float y1) {
+            return new net.minecraft.client.resources.model.geometry.BakedQuad(
+                new org.joml.Vector3f(0.25f, y0, 0.25f),
+                new org.joml.Vector3f(0.75f, y0, 0.25f),
+                new org.joml.Vector3f(0.75f, y1, 0.75f),
+                new org.joml.Vector3f(0.25f, y1, 0.75f),
+                0L, 0L, 0L, 0L, null, null);
+        }
+    }
+
+    /** Full bootstrapped Minecraft {@code 26.4.1} checks for {@link TerrainMaterialClassifier} and {@link RenderpearlTerrainAccel}. */
+    private static final class TerrainMaterialBootstrapChecks {
+        private TerrainMaterialBootstrapChecks() {}
+
+        private static final class MapBlockGetter implements net.minecraft.client.renderer.block.BlockAndTintGetter {
+            private final java.util.Map<Long, net.minecraft.world.level.block.state.BlockState> blocks =
+                new java.util.HashMap<>();
+            private final int minY;
+            private final int height;
+
+            MapBlockGetter(int minY, int height) {
+                this.minY = minY;
+                this.height = height;
+            }
+
+            void put(int x, int y, int z, net.minecraft.world.level.block.state.BlockState state) {
+                blocks.put(net.minecraft.core.BlockPos.asLong(x, y, z), state);
+            }
+
+            @Override
+            public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(net.minecraft.core.BlockPos pos) {
+                return null;
+            }
+
+            @Override
+            public net.minecraft.world.level.block.state.BlockState getBlockState(net.minecraft.core.BlockPos pos) {
+                return blocks.getOrDefault(pos.asLong(),
+                    net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+            }
+
+            @Override
+            public net.minecraft.world.level.material.FluidState getFluidState(net.minecraft.core.BlockPos pos) {
+                return getBlockState(pos).getFluidState();
+            }
+
+            @Override
+            public int getHeight() {
+                return height;
+            }
+
+            @Override
+            public int getMinY() {
+                return minY;
+            }
+
+            @Override
+            public net.minecraft.world.level.lighting.LevelLightEngine getLightEngine() {
+                return null;
+            }
+
+            @Override
+            public net.minecraft.world.level.CardinalLighting cardinalLighting() {
+                return null;
+            }
+
+            @Override
+            public int getBlockTint(net.minecraft.core.BlockPos pos, net.minecraft.world.level.ColorResolver resolver) {
+                return -1;
+            }
+        }
+
+        private static final class MetaSectionBufferBuilder
+            extends com.mojang.blaze3d.vertex.SectionBufferBuilder
+            implements com.marrow.hostcore.Mc264TerrainHooks.MetaHolder {
+            private Object meta;
+
+            MetaSectionBufferBuilder(
+                com.mojang.blaze3d.vertex.ByteBufferBuilder buf,
+                com.mojang.renderpearl.api.pipeline.PrimitiveTopology topo,
+                net.minecraft.client.renderer.chunk.ChunkSectionLayer layer
+            ) {
+                super(buf, topo, layer);
+            }
+
+            @Override
+            public Object marrow$getMeta() {
+                return meta;
+            }
+
+            @Override
+            public void marrow$setMeta(Object meta) {
+                this.meta = meta;
+            }
+        }
+
+        static void runAll(
+            List<Registry.PendingTags<?>> vanillaTags,
+            RegistryAccess.Frozen staticAccess
+        ) throws Exception {
+            for (var layer : net.minecraft.client.renderer.chunk.ChunkSectionLayer.values()) {
+                check(layer.vertexBufferFaceSize() == TerrainMaterialClassifier.FACE_RECORD_BYTES,
+                    layer + " vertexBufferFaceSize == 32 (got " + layer.vertexBufferFaceSize() + ")");
+            }
+
+            // 1. Verify classifications BEFORE BlockTags are bound (class-driven, never throws).
+            verifyVanillaClassifications("unbound");
+
+            // 2. Bind real 26.4.1 vanilla tags and re-verify (proves precedence over BlockTags.FLOWERS).
+            for (Registry.PendingTags<?> pt : vanillaTags) {
+                pt.apply();
+            }
+            var B = net.minecraft.world.level.block.Blocks.CHERRY_LEAVES.defaultBlockState();
+            check(B.is(net.minecraft.tags.BlockTags.LEAVES) && B.is(net.minecraft.tags.BlockTags.FLOWERS),
+                "vanilla 26.4.1 cherry_leaves is in both LEAVES and FLOWERS tags");
+            verifyVanillaClassifications("tagged");
+
+            // 3. Verify BlockTags fallback branches for modded/non-subclass blocks, then restore vanilla tags.
+            verifyCustomBlockTagFallbacks(vanillaTags, staticAccess);
+
+            // 4. Verify live MemoryUtil stamping, patched SectionBufferBuilder, and RenderpearlTerrainAccel preservation.
+            verifyDirectBufferAndAccelPreservation();
+        }
+
+        private static void verifyVanillaClassifications(String phase) {
+            var Blocks = net.minecraft.world.level.block.Blocks.class;
+            check(Blocks != null, phase + ": Blocks loaded");
+            var Props = net.minecraft.world.level.block.state.properties.BlockStateProperties.class;
+            check(Props != null, phase + ": BlockStateProperties loaded");
+
+            // Rigid blocks and null/air.
+            check(TerrainMaterialClassifier.classify(null, null, null) == TerrainMaterialClassifier.TAG_RIGID,
+                phase + ": null -> TAG_RIGID");
+            for (net.minecraft.world.level.block.Block b : List.of(
+                net.minecraft.world.level.block.Blocks.AIR,
+                net.minecraft.world.level.block.Blocks.STONE,
+                net.minecraft.world.level.block.Blocks.DIRT,
+                net.minecraft.world.level.block.Blocks.OAK_LOG,
+                net.minecraft.world.level.block.Blocks.TORCH,
+                net.minecraft.world.level.block.Blocks.WALL_TORCH,
+                net.minecraft.world.level.block.Blocks.LANTERN,
+                net.minecraft.world.level.block.Blocks.IRON_CHAIN,
+                net.minecraft.world.level.block.Blocks.GLASS,
+                net.minecraft.world.level.block.Blocks.IRON_BARS,
+                net.minecraft.world.level.block.Blocks.RAIL,
+                net.minecraft.world.level.block.Blocks.OAK_DOOR,
+                net.minecraft.world.level.block.Blocks.OAK_FENCE,
+                net.minecraft.world.level.block.Blocks.OAK_SIGN,
+                net.minecraft.world.level.block.Blocks.CACTUS,
+                net.minecraft.world.level.block.Blocks.CHORUS_FLOWER,
+                net.minecraft.world.level.block.Blocks.CHORUS_PLANT,
+                net.minecraft.world.level.block.Blocks.COBWEB,
+                net.minecraft.world.level.block.Blocks.TUBE_CORAL_BLOCK,
+                net.minecraft.world.level.block.Blocks.DEAD_TUBE_CORAL_FAN,
+                net.minecraft.world.level.block.Blocks.DEAD_TUBE_CORAL_WALL_FAN,
+                net.minecraft.world.level.block.Blocks.FLOWER_POT,
+                net.minecraft.world.level.block.Blocks.POTTED_CACTUS
+            )) {
+                int w = TerrainMaterialClassifier.classify(b.defaultBlockState(), null, null);
+                check(w == TerrainMaterialClassifier.TAG_RIGID,
+                    phase + ": " + b + " -> TAG_RIGID, got 0x" + Integer.toHexString(w));
+            }
+
+            // Tinted and untinted leaves + DISTANCE 1..7 + WATERLOGGED.
+            for (net.minecraft.world.level.block.Block leaf : List.of(
+                net.minecraft.world.level.block.Blocks.OAK_LEAVES,
+                net.minecraft.world.level.block.Blocks.CHERRY_LEAVES,
+                net.minecraft.world.level.block.Blocks.AZALEA_LEAVES,
+                net.minecraft.world.level.block.Blocks.FLOWERING_AZALEA_LEAVES,
+                net.minecraft.world.level.block.Blocks.PALE_OAK_LEAVES,
+                net.minecraft.world.level.block.Blocks.MANGROVE_LEAVES,
+                net.minecraft.world.level.block.Blocks.RED_POPLAR_LEAVES,
+                net.minecraft.world.level.block.Blocks.ORANGE_POPLAR_LEAVES,
+                net.minecraft.world.level.block.Blocks.YELLOW_POPLAR_LEAVES
+            )) {
+                int w = TerrainMaterialClassifier.classify(leaf.defaultBlockState(), null, null);
+                check(TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_LEAVES
+                        && (w & TerrainMaterialClassifier.FLAG_WALKTHROUGH) == 0
+                        && TerrainMaterialClassifier.unpackColHeight(w) == 7
+                        && TerrainMaterialClassifier.unpackGrowthScale(w) == 15,
+                    phase + ": leaf " + leaf + " -> MAT_LEAVES, got 0x" + Integer.toHexString(w));
+            }
+            for (int d = 1; d <= 7; d++) {
+                var st = net.minecraft.world.level.block.Blocks.CHERRY_LEAVES.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.LeavesBlock.DISTANCE, d)
+                    .setValue(net.minecraft.world.level.block.LeavesBlock.WATERLOGGED, d == 4);
+                int w = TerrainMaterialClassifier.classify(st, null, null);
+                check(TerrainMaterialClassifier.unpackColIdx(w) == d
+                        && TerrainMaterialClassifier.unpackColHeight(w) == 7
+                        && (((w & TerrainMaterialClassifier.FLAG_WATERLOGGED) != 0) == (d == 4)),
+                    phase + ": cherry_leaves distance=" + d);
+            }
+
+            // Flower pots (non-empty, non-cactus).
+            for (net.minecraft.world.level.block.Block pot : List.of(
+                net.minecraft.world.level.block.Blocks.POTTED_POPPY,
+                net.minecraft.world.level.block.Blocks.POTTED_FERN,
+                net.minecraft.world.level.block.Blocks.POTTED_BAMBOO,
+                net.minecraft.world.level.block.Blocks.POTTED_AZALEA,
+                net.minecraft.world.level.block.Blocks.POTTED_MANGROVE_PROPAGULE,
+                net.minecraft.world.level.block.Blocks.POTTED_OPEN_EYEBLOSSOM
+            )) {
+                int w = TerrainMaterialClassifier.classify(pot.defaultBlockState(), null, null);
+                check(TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_POTTED_PLANT
+                        && TerrainMaterialClassifier.unpackBaseY16(w) == 6
+                        && (w & TerrainMaterialClassifier.FLAG_WALKTHROUGH) == 0,
+                    phase + ": " + pot + " -> MAT_POTTED_PLANT baseY16=6");
+            }
+
+            // Grass / foliage.
+            for (net.minecraft.world.level.block.Block g : List.of(
+                net.minecraft.world.level.block.Blocks.SHORT_GRASS,
+                net.minecraft.world.level.block.Blocks.FERN,
+                net.minecraft.world.level.block.Blocks.DEAD_BUSH,
+                net.minecraft.world.level.block.Blocks.BUSH,
+                net.minecraft.world.level.block.Blocks.FIREFLY_BUSH,
+                net.minecraft.world.level.block.Blocks.SHORT_DRY_GRASS,
+                net.minecraft.world.level.block.Blocks.TALL_DRY_GRASS,
+                net.minecraft.world.level.block.Blocks.CRIMSON_ROOTS,
+                net.minecraft.world.level.block.Blocks.NETHER_SPROUTS,
+                net.minecraft.world.level.block.Blocks.RED_MUSHROOM,
+                net.minecraft.world.level.block.Blocks.CRIMSON_FUNGUS
+            )) {
+                int w = TerrainMaterialClassifier.classify(g.defaultBlockState(), null, null);
+                check(TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_GRASS_FOLIAGE
+                        && (w & TerrainMaterialClassifier.FLAG_WALKTHROUGH) != 0
+                        && TerrainMaterialClassifier.unpackColIdx(w) == 0
+                        && TerrainMaterialClassifier.unpackColHeight(w) == 1,
+                    phase + ": " + g + " -> MAT_GRASS_FOLIAGE");
+            }
+
+            // Flowers.
+            for (net.minecraft.world.level.block.Block f : List.of(
+                net.minecraft.world.level.block.Blocks.DANDELION,
+                net.minecraft.world.level.block.Blocks.GOLDEN_DANDELION,
+                net.minecraft.world.level.block.Blocks.POPPY,
+                net.minecraft.world.level.block.Blocks.OPEN_EYEBLOSSOM,
+                net.minecraft.world.level.block.Blocks.CLOSED_EYEBLOSSOM,
+                net.minecraft.world.level.block.Blocks.CACTUS_FLOWER
+            )) {
+                int w = TerrainMaterialClassifier.classify(f.defaultBlockState(), null, null);
+                check(TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_FLOWER
+                        && (w & TerrainMaterialClassifier.FLAG_WALKTHROUGH) != 0,
+                    phase + ": " + f + " -> MAT_FLOWER");
+            }
+
+            // Saplings (walkthrough vs solid azalea).
+            for (net.minecraft.world.level.block.Block s : List.of(
+                net.minecraft.world.level.block.Blocks.OAK_SAPLING,
+                net.minecraft.world.level.block.Blocks.CHERRY_SAPLING,
+                net.minecraft.world.level.block.Blocks.POPLAR_SAPLING,
+                net.minecraft.world.level.block.Blocks.BAMBOO_SAPLING,
+                net.minecraft.world.level.block.Blocks.MANGROVE_PROPAGULE
+            )) {
+                int w = TerrainMaterialClassifier.classify(s.defaultBlockState(), null, null);
+                check(TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_SAPLING
+                        && (w & TerrainMaterialClassifier.FLAG_WALKTHROUGH) != 0,
+                    phase + ": " + s + " -> MAT_SAPLING walkthrough");
+            }
+            for (net.minecraft.world.level.block.Block az : List.of(
+                net.minecraft.world.level.block.Blocks.AZALEA,
+                net.minecraft.world.level.block.Blocks.FLOWERING_AZALEA
+            )) {
+                int w = TerrainMaterialClassifier.classify(az.defaultBlockState(), null, null);
+                check(TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_SAPLING
+                        && (w & TerrainMaterialClassifier.FLAG_WALKTHROUGH) == 0,
+                    phase + ": " + az + " -> MAT_SAPLING solid");
+            }
+
+            // Ground cover + wall masks.
+            for (net.minecraft.world.level.block.Block gc : List.of(
+                net.minecraft.world.level.block.Blocks.PINK_PETALS,
+                net.minecraft.world.level.block.Blocks.WILDFLOWERS,
+                net.minecraft.world.level.block.Blocks.LEAF_LITTER,
+                net.minecraft.world.level.block.Blocks.LILY_PAD,
+                net.minecraft.world.level.block.Blocks.MOSS_CARPET,
+                net.minecraft.world.level.block.Blocks.SCULK_VEIN
+            )) {
+                int w = TerrainMaterialClassifier.classify(gc.defaultBlockState(), null, null);
+                check(TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_GROUND_COVER,
+                    phase + ": " + gc + " -> MAT_GROUND_COVER");
+            }
+            var paleCarpet = net.minecraft.world.level.block.Blocks.PALE_MOSS_CARPET.defaultBlockState()
+                .setValue(net.minecraft.world.level.block.MossyCarpetBlock.NORTH,
+                    net.minecraft.world.level.block.state.properties.WallSide.LOW)
+                .setValue(net.minecraft.world.level.block.MossyCarpetBlock.EAST,
+                    net.minecraft.world.level.block.state.properties.WallSide.TALL);
+            int pcw = TerrainMaterialClassifier.classify(paleCarpet, null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(pcw) == TerrainMaterialClassifier.MAT_GROUND_COVER
+                    && (pcw & (TerrainMaterialClassifier.FLAG_WALL_ATTACHED | TerrainMaterialClassifier.WALL_FACE_MASK))
+                        == (TerrainMaterialClassifier.FLAG_WALL_ATTACHED
+                            | TerrainMaterialClassifier.FLAG_WALL_NORTH
+                            | TerrainMaterialClassifier.FLAG_WALL_EAST),
+                phase + ": pale_moss_carpet wall mask N+E");
+
+            var ceilLichen = net.minecraft.world.level.block.Blocks.GLOW_LICHEN.defaultBlockState()
+                .setValue(net.minecraft.world.level.block.MultifaceBlock.getFaceProperty(net.minecraft.core.Direction.UP), true)
+                .setValue(net.minecraft.world.level.block.MultifaceBlock.WATERLOGGED, true);
+            int clw = TerrainMaterialClassifier.classify(ceilLichen, null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(clw) == TerrainMaterialClassifier.MAT_GROUND_COVER
+                    && (clw & TerrainMaterialClassifier.FLAG_TOP_ANCHORED) != 0
+                    && (clw & TerrainMaterialClassifier.FLAG_WALL_ATTACHED) != 0
+                    && (clw & TerrainMaterialClassifier.FLAG_WALL_UP) != 0
+                    && (clw & TerrainMaterialClassifier.FLAG_WATERLOGGED) != 0
+                    && TerrainMaterialClassifier.unpackBaseY16(clw) == 16,
+                phase + ": ceiling waterlogged glow_lichen");
+
+            // Crops & growthScale.
+            int wheat0 = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.WHEAT.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.CropBlock.AGE, 0), null, null);
+            int wheat7 = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.WHEAT.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.CropBlock.AGE, 7), null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(wheat0) == TerrainMaterialClassifier.MAT_CROP
+                    && TerrainMaterialClassifier.unpackGrowthScale(wheat0) == 1
+                    && TerrainMaterialClassifier.unpackGrowthScale(wheat7) == 15,
+                phase + ": wheat age 0->1, 7->15");
+
+            int beet3 = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.BEETROOTS.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.BeetrootBlock.AGE, 3), null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(beet3) == TerrainMaterialClassifier.MAT_CROP
+                    && TerrainMaterialClassifier.unpackGrowthScale(beet3) == 15,
+                phase + ": beetroots age 3->15");
+
+            int tf1 = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.TORCHFLOWER_CROP.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.TorchflowerCropBlock.AGE, 1), null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(tf1) == TerrainMaterialClassifier.MAT_CROP
+                    && TerrainMaterialClassifier.unpackGrowthScale(tf1) == 8,
+                phase + ": torchflower_crop age 1/2->8");
+
+            int pitch0 = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.PITCHER_CROP.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.PitcherCropBlock.AGE, 0), null, null);
+            int pitch4Lo = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.PITCHER_CROP.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.PitcherCropBlock.AGE, 4)
+                    .setValue(net.minecraft.world.level.block.PitcherCropBlock.HALF,
+                        net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER), null, null);
+            int pitch4Hi = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.PITCHER_CROP.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.PitcherCropBlock.AGE, 4)
+                    .setValue(net.minecraft.world.level.block.PitcherCropBlock.HALF,
+                        net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER), null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(pitch0) == TerrainMaterialClassifier.MAT_CROP
+                    && TerrainMaterialClassifier.unpackColHeight(pitch0) == 1
+                    && TerrainMaterialClassifier.unpackGrowthScale(pitch0) == 1
+                    && TerrainMaterialClassifier.unpackColIdx(pitch4Lo) == 0
+                    && TerrainMaterialClassifier.unpackColHeight(pitch4Lo) == 2
+                    && TerrainMaterialClassifier.unpackColIdx(pitch4Hi) == 1
+                    && TerrainMaterialClassifier.unpackColHeight(pitch4Hi) == 2
+                    && TerrainMaterialClassifier.unpackGrowthScale(pitch4Hi) == 15,
+                phase + ": pitcher_crop 1-tall vs 2-tall");
+
+            int cocoa = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.COCOA.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.CocoaBlock.FACING, net.minecraft.core.Direction.EAST)
+                    .setValue(net.minecraft.world.level.block.CocoaBlock.AGE, 1), null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(cocoa) == TerrainMaterialClassifier.MAT_CROP
+                    && (cocoa & (TerrainMaterialClassifier.FLAG_WALL_ATTACHED | TerrainMaterialClassifier.WALL_FACE_MASK))
+                        == (TerrainMaterialClassifier.FLAG_WALL_ATTACHED | TerrainMaterialClassifier.FLAG_WALL_EAST)
+                    && TerrainMaterialClassifier.unpackGrowthScale(cocoa) == 8,
+                phase + ": cocoa FACING=EAST attaches to EAST log");
+
+            for (net.minecraft.world.level.block.Block c : List.of(
+                net.minecraft.world.level.block.Blocks.MELON_STEM,
+                net.minecraft.world.level.block.Blocks.ATTACHED_MELON_STEM,
+                net.minecraft.world.level.block.Blocks.NETHER_WART,
+                net.minecraft.world.level.block.Blocks.SWEET_BERRY_BUSH
+            )) {
+                check(TerrainMaterialClassifier.unpackMaterial(
+                        TerrainMaterialClassifier.classify(c.defaultBlockState(), null, null))
+                        == TerrainMaterialClassifier.MAT_CROP,
+                    phase + ": " + c + " -> MAT_CROP");
+            }
+
+            // Double plants (tall grass, sunflower, rose bush, waterlogged small dripleaf).
+            for (net.minecraft.world.level.block.Block dp : List.of(
+                net.minecraft.world.level.block.Blocks.TALL_GRASS,
+                net.minecraft.world.level.block.Blocks.SUNFLOWER,
+                net.minecraft.world.level.block.Blocks.ROSE_BUSH
+            )) {
+                int lo = TerrainMaterialClassifier.classify(dp.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.DoublePlantBlock.HALF,
+                        net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER), null, null);
+                int hi = TerrainMaterialClassifier.classify(dp.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.DoublePlantBlock.HALF,
+                        net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER), null, null);
+                check(TerrainMaterialClassifier.unpackMaterial(lo) == TerrainMaterialClassifier.MAT_TALL_PLANT
+                        && TerrainMaterialClassifier.unpackColIdx(lo) == 0
+                        && TerrainMaterialClassifier.unpackColHeight(lo) == 2
+                        && TerrainMaterialClassifier.unpackColIdx(hi) == 1
+                        && TerrainMaterialClassifier.unpackColHeight(hi) == 2,
+                    phase + ": double plant " + dp);
+            }
+            int sd = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.SMALL_DRIPLEAF.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, true),
+                null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(sd) == TerrainMaterialClassifier.MAT_TALL_PLANT
+                    && (sd & TerrainMaterialClassifier.FLAG_WATERLOGGED) != 0,
+                phase + ": waterlogged small_dripleaf");
+
+            // Multi-block vertical chains in a synthetic BlockAndTintGetter.
+            MapBlockGetter world = new MapBlockGetter(0, 64);
+            // 4-block sugar cane at x=0, y=10..13.
+            for (int i = 0; i < 4; i++) {
+                world.put(0, 10 + i, 0, net.minecraft.world.level.block.Blocks.SUGAR_CANE.defaultBlockState());
+            }
+            for (int i = 0; i < 4; i++) {
+                var p = new net.minecraft.core.BlockPos(0, 10 + i, 0);
+                int w = TerrainMaterialClassifier.classify(world.getBlockState(p), world, p);
+                check(TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_TALL_PLANT
+                        && TerrainMaterialClassifier.unpackColIdx(w) == i
+                        && TerrainMaterialClassifier.unpackColHeight(w) == 4
+                        && (w & TerrainMaterialClassifier.FLAG_WALKTHROUGH) != 0,
+                    phase + ": sugar_cane[" + i + "]");
+            }
+
+            // 20-block bamboo at x=1, y=0..19 (clamped to height 15, colIdx < 15, solid).
+            for (int i = 0; i < 20; i++) {
+                world.put(1, i, 0, net.minecraft.world.level.block.Blocks.BAMBOO.defaultBlockState());
+            }
+            for (int i : new int[] { 0, 5, 14, 19 }) {
+                var p = new net.minecraft.core.BlockPos(1, i, 0);
+                int w = TerrainMaterialClassifier.classify(world.getBlockState(p), world, p);
+                check(TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_TALL_PLANT
+                        && TerrainMaterialClassifier.unpackColHeight(w) == 15
+                        && TerrainMaterialClassifier.unpackColIdx(w) == Math.min(i, 14)
+                        && (w & TerrainMaterialClassifier.FLAG_WALKTHROUGH) == 0,
+                    phase + ": bamboo[" + i + "] clamped");
+            }
+
+            // 3-block twisting vines (plant, plant, head) at x=2, y=10..12.
+            world.put(2, 10, 0, net.minecraft.world.level.block.Blocks.TWISTING_VINES_PLANT.defaultBlockState());
+            world.put(2, 11, 0, net.minecraft.world.level.block.Blocks.TWISTING_VINES_PLANT.defaultBlockState());
+            world.put(2, 12, 0, net.minecraft.world.level.block.Blocks.TWISTING_VINES.defaultBlockState());
+            int tvTop = TerrainMaterialClassifier.classify(
+                world.getBlockState(new net.minecraft.core.BlockPos(2, 12, 0)), world,
+                new net.minecraft.core.BlockPos(2, 12, 0));
+            check(TerrainMaterialClassifier.unpackMaterial(tvTop) == TerrainMaterialClassifier.MAT_TALL_PLANT
+                    && TerrainMaterialClassifier.unpackColIdx(tvTop) == 2
+                    && TerrainMaterialClassifier.unpackColHeight(tvTop) == 3,
+                phase + ": twisting_vines top 2/3");
+
+            // 3-block big dripleaf (stem, stem, head) at x=3, y=10..12.
+            world.put(3, 10, 0, net.minecraft.world.level.block.Blocks.BIG_DRIPLEAF_STEM.defaultBlockState());
+            world.put(3, 11, 0, net.minecraft.world.level.block.Blocks.BIG_DRIPLEAF_STEM.defaultBlockState());
+            world.put(3, 12, 0, net.minecraft.world.level.block.Blocks.BIG_DRIPLEAF.defaultBlockState());
+            int bdMid = TerrainMaterialClassifier.classify(
+                world.getBlockState(new net.minecraft.core.BlockPos(3, 11, 0)), world,
+                new net.minecraft.core.BlockPos(3, 11, 0));
+            check(TerrainMaterialClassifier.unpackMaterial(bdMid) == TerrainMaterialClassifier.MAT_TALL_PLANT
+                    && TerrainMaterialClassifier.unpackColIdx(bdMid) == 1
+                    && TerrainMaterialClassifier.unpackColHeight(bdMid) == 3,
+                phase + ": big_dripleaf mid 1/3");
+
+            // 3-block hanging cave vines, weeping vines, pale hanging moss (colIdx 0 at top!).
+            world.put(4, 20, 0, net.minecraft.world.level.block.Blocks.CAVE_VINES_PLANT.defaultBlockState());
+            world.put(4, 19, 0, net.minecraft.world.level.block.Blocks.CAVE_VINES_PLANT.defaultBlockState());
+            world.put(4, 18, 0, net.minecraft.world.level.block.Blocks.CAVE_VINES.defaultBlockState());
+            for (int i = 0; i < 3; i++) {
+                var p = new net.minecraft.core.BlockPos(4, 20 - i, 0);
+                int w = TerrainMaterialClassifier.classify(world.getBlockState(p), world, p);
+                check(TerrainMaterialClassifier.unpackMaterial(w) == TerrainMaterialClassifier.MAT_HANGING
+                        && (w & TerrainMaterialClassifier.FLAG_TOP_ANCHORED) != 0
+                        && TerrainMaterialClassifier.unpackBaseY16(w) == 16
+                        && TerrainMaterialClassifier.unpackColIdx(w) == i
+                        && TerrainMaterialClassifier.unpackColHeight(w) == 3,
+                    phase + ": cave_vines[" + i + "]");
+            }
+            world.put(5, 20, 0, net.minecraft.world.level.block.Blocks.WEEPING_VINES_PLANT.defaultBlockState());
+            world.put(5, 19, 0, net.minecraft.world.level.block.Blocks.WEEPING_VINES.defaultBlockState());
+            int wvTip = TerrainMaterialClassifier.classify(
+                world.getBlockState(new net.minecraft.core.BlockPos(5, 19, 0)), world,
+                new net.minecraft.core.BlockPos(5, 19, 0));
+            check(TerrainMaterialClassifier.unpackMaterial(wvTip) == TerrainMaterialClassifier.MAT_HANGING
+                    && TerrainMaterialClassifier.unpackColIdx(wvTip) == 1
+                    && TerrainMaterialClassifier.unpackColHeight(wvTip) == 2,
+                phase + ": weeping_vines tip 1/2");
+
+            world.put(6, 20, 0, net.minecraft.world.level.block.Blocks.PALE_HANGING_MOSS.defaultBlockState());
+            world.put(6, 19, 0, net.minecraft.world.level.block.Blocks.PALE_HANGING_MOSS.defaultBlockState());
+            world.put(6, 18, 0, net.minecraft.world.level.block.Blocks.PALE_HANGING_MOSS.defaultBlockState());
+            int hmTip = TerrainMaterialClassifier.classify(
+                world.getBlockState(new net.minecraft.core.BlockPos(6, 18, 0)), world,
+                new net.minecraft.core.BlockPos(6, 18, 0));
+            check(TerrainMaterialClassifier.unpackMaterial(hmTip) == TerrainMaterialClassifier.MAT_HANGING
+                    && TerrainMaterialClassifier.unpackColIdx(hmTip) == 2
+                    && TerrainMaterialClassifier.unpackColHeight(hmTip) == 3,
+                phase + ": pale_hanging_moss tip 2/3");
+
+            // Hanging mangrove propagule, hanging roots, spore blossom.
+            int hmp = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.MangrovePropaguleBlock.createNewHangingPropagule(2), null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(hmp) == TerrainMaterialClassifier.MAT_HANGING
+                    && (hmp & TerrainMaterialClassifier.FLAG_TOP_ANCHORED) != 0
+                    && TerrainMaterialClassifier.unpackBaseY16(hmp) == 16
+                    && TerrainMaterialClassifier.unpackGrowthScale(hmp) == 8,
+                phase + ": hanging mangrove_propagule age 2/4->8");
+            int hr = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.HANGING_ROOTS.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, true),
+                null, null);
+            int sb = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.SPORE_BLOSSOM.defaultBlockState(), null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(hr) == TerrainMaterialClassifier.MAT_HANGING
+                    && (hr & TerrainMaterialClassifier.FLAG_WATERLOGGED) != 0
+                    && TerrainMaterialClassifier.unpackMaterial(sb) == TerrainMaterialClassifier.MAT_HANGING
+                    && (sb & TerrainMaterialClassifier.FLAG_TOP_ANCHORED) != 0,
+                phase + ": hanging_roots & spore_blossom");
+
+            // VineBlock: top pinned to STONE (N) and JUNGLE_LEAVES (E) and STONE (UP); bottom dangling in AIR.
+            var vineState = net.minecraft.world.level.block.Blocks.VINE.defaultBlockState()
+                .setValue(net.minecraft.world.level.block.VineBlock.NORTH, true)
+                .setValue(net.minecraft.world.level.block.VineBlock.EAST, true)
+                .setValue(net.minecraft.world.level.block.VineBlock.UP, true);
+            var vineHang = net.minecraft.world.level.block.Blocks.VINE.defaultBlockState()
+                .setValue(net.minecraft.world.level.block.VineBlock.NORTH, true);
+            world.put(10, 30, 10, vineState);
+            world.put(10, 30, 9, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+            world.put(11, 30, 10, net.minecraft.world.level.block.Blocks.JUNGLE_LEAVES.defaultBlockState());
+            world.put(10, 31, 10, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+            world.put(10, 29, 10, vineHang);
+            int vTop = TerrainMaterialClassifier.classify(vineState, world, new net.minecraft.core.BlockPos(10, 30, 10));
+            int vBot = TerrainMaterialClassifier.classify(vineHang, world, new net.minecraft.core.BlockPos(10, 29, 10));
+            int wantVineMask = TerrainMaterialClassifier.FLAG_WALL_ATTACHED
+                | TerrainMaterialClassifier.FLAG_WALL_NORTH
+                | TerrainMaterialClassifier.FLAG_WALL_EAST
+                | TerrainMaterialClassifier.FLAG_WALL_UP;
+            check(TerrainMaterialClassifier.unpackMaterial(vTop) == TerrainMaterialClassifier.MAT_HANGING
+                    && (vTop & (TerrainMaterialClassifier.FLAG_WALL_ATTACHED | TerrainMaterialClassifier.WALL_FACE_MASK))
+                        == wantVineMask
+                    && TerrainMaterialClassifier.unpackColIdx(vTop) == 0
+                    && TerrainMaterialClassifier.unpackColHeight(vTop) == 2,
+                phase + ": pinned vine N+E+UP, got 0x" + Integer.toHexString(vTop));
+            check((vBot & TerrainMaterialClassifier.FLAG_WALL_ATTACHED) == 0
+                    && (vBot & TerrainMaterialClassifier.WALL_FACE_MASK) == 0
+                    && (vBot & TerrainMaterialClassifier.FLAG_TOP_ANCHORED) != 0
+                    && TerrainMaterialClassifier.unpackColIdx(vBot) == 1
+                    && TerrainMaterialClassifier.unpackColHeight(vBot) == 2,
+                phase + ": free-hanging vine has no WALL_ATTACHED");
+            int vNull = TerrainMaterialClassifier.classify(vineHang, null, null);
+            check((vNull & (TerrainMaterialClassifier.FLAG_WALL_ATTACHED | TerrainMaterialClassifier.FLAG_WALL_NORTH))
+                    == (TerrainMaterialClassifier.FLAG_WALL_ATTACHED | TerrainMaterialClassifier.FLAG_WALL_NORTH),
+                phase + ": vine with null getter uses state properties");
+
+            // Underwater: 5-block kelp, seagrass, tall seagrass, sea pickle, live corals.
+            for (int i = 0; i < 4; i++) {
+                world.put(7, 5 + i, 0, net.minecraft.world.level.block.Blocks.KELP_PLANT.defaultBlockState());
+            }
+            world.put(7, 9, 0, net.minecraft.world.level.block.Blocks.KELP.defaultBlockState());
+            int kelpTop = TerrainMaterialClassifier.classify(
+                world.getBlockState(new net.minecraft.core.BlockPos(7, 9, 0)), world,
+                new net.minecraft.core.BlockPos(7, 9, 0));
+            check(TerrainMaterialClassifier.unpackMaterial(kelpTop) == TerrainMaterialClassifier.MAT_UNDERWATER
+                    && (kelpTop & TerrainMaterialClassifier.FLAG_WATERLOGGED) != 0
+                    && TerrainMaterialClassifier.unpackColIdx(kelpTop) == 4
+                    && TerrainMaterialClassifier.unpackColHeight(kelpTop) == 5,
+                phase + ": kelp top 4/5 waterlogged");
+
+            int sg = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.SEAGRASS.defaultBlockState(), null, null);
+            int tsgHi = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.TALL_SEAGRASS.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.TallSeagrassBlock.HALF,
+                        net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER), null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(sg) == TerrainMaterialClassifier.MAT_UNDERWATER
+                    && (sg & TerrainMaterialClassifier.FLAG_WATERLOGGED) != 0
+                    && TerrainMaterialClassifier.unpackMaterial(tsgHi) == TerrainMaterialClassifier.MAT_UNDERWATER
+                    && TerrainMaterialClassifier.unpackColIdx(tsgHi) == 1
+                    && TerrainMaterialClassifier.unpackColHeight(tsgHi) == 2
+                    && (tsgHi & TerrainMaterialClassifier.FLAG_WATERLOGGED) != 0,
+                phase + ": seagrass & tall_seagrass");
+
+            int spWet = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.SEA_PICKLE.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.SeaPickleBlock.WATERLOGGED, true), null, null);
+            int spDry = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.SEA_PICKLE.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.SeaPickleBlock.WATERLOGGED, false), null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(spWet) == TerrainMaterialClassifier.MAT_UNDERWATER
+                    && (spWet & TerrainMaterialClassifier.FLAG_WATERLOGGED) != 0
+                    && (spDry & TerrainMaterialClassifier.FLAG_WATERLOGGED) == 0,
+                phase + ": sea_pickle waterlogged vs dry");
+
+            int tc = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.TUBE_CORAL.defaultBlockState(), null, null);
+            int tcf = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.TUBE_CORAL_FAN.defaultBlockState(), null, null);
+            int tcwf = TerrainMaterialClassifier.classify(
+                net.minecraft.world.level.block.Blocks.TUBE_CORAL_WALL_FAN.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.BaseCoralWallFanBlock.FACING,
+                        net.minecraft.core.Direction.NORTH), null, null);
+            check(TerrainMaterialClassifier.unpackMaterial(tc) == TerrainMaterialClassifier.MAT_UNDERWATER
+                    && TerrainMaterialClassifier.unpackMaterial(tcf) == TerrainMaterialClassifier.MAT_UNDERWATER
+                    && TerrainMaterialClassifier.unpackMaterial(tcwf) == TerrainMaterialClassifier.MAT_UNDERWATER
+                    && (tcwf & (TerrainMaterialClassifier.FLAG_WALL_ATTACHED | TerrainMaterialClassifier.WALL_FACE_MASK))
+                        == (TerrainMaterialClassifier.FLAG_WALL_ATTACHED | TerrainMaterialClassifier.FLAG_WALL_SOUTH),
+                phase + ": live corals and wall fan FACING=NORTH -> WALL_SOUTH");
+        }
+
+        private static void verifyCustomBlockTagFallbacks(
+            List<Registry.PendingTags<?>> vanillaTags,
+            RegistryAccess.Frozen staticAccess
+        ) {
+            VirtualPackV2 tagVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            Runner.mountEntries(tagVp, 0, List.of(
+                new String[] { "data/minecraft/tags/block/leaves.json", "{\"values\":[\"minecraft:glass\"]}" },
+                new String[] { "data/minecraft/tags/block/saplings.json", "{\"values\":[\"minecraft:rail\"]}" },
+                new String[] { "data/minecraft/tags/block/crops.json", "{\"values\":[\"minecraft:iron_bars\"]}" },
+                new String[] { "data/minecraft/tags/block/small_flowers.json", "{\"values\":[\"minecraft:torch\"]}" },
+                new String[] { "data/minecraft/tags/block/corals.json", "{\"values\":[\"minecraft:cobweb\"]}" },
+                new String[] { "data/minecraft/tags/block/wall_corals.json", "{\"values\":[\"minecraft:wall_torch\"]}" }
+            ));
+            PackLocationInfo loc = new PackLocationInfo(
+                "marrow_test_tags", Component.literal("Test Tags"), PackSource.BUILT_IN, Optional.empty());
+            try (MultiPackResourceManager rm = new MultiPackResourceManager(
+                PackType.SERVER_DATA,
+                List.of(ServerPacksSource.createVanillaPackSource().fullResources(), new MarrowPackResources(loc, tagVp))
+            )) {
+                for (Registry.PendingTags<?> pt : TagLoader.loadTagsForExistingRegistries(rm, staticAccess)) {
+                    pt.apply();
+                }
+                int taggedLeaf = TerrainMaterialClassifier.classify(
+                    net.minecraft.world.level.block.Blocks.GLASS.defaultBlockState(), null, null);
+                check(TerrainMaterialClassifier.unpackMaterial(taggedLeaf) == TerrainMaterialClassifier.MAT_LEAVES
+                        && TerrainMaterialClassifier.unpackColIdx(taggedLeaf) == 0
+                        && TerrainMaterialClassifier.unpackColHeight(taggedLeaf) == 0,
+                    "BlockTags.LEAVES fallback (no DISTANCE property)");
+                check(TerrainMaterialClassifier.unpackMaterial(TerrainMaterialClassifier.classify(
+                        net.minecraft.world.level.block.Blocks.RAIL.defaultBlockState(), null, null))
+                        == TerrainMaterialClassifier.MAT_SAPLING,
+                    "BlockTags.SAPLINGS fallback");
+                check(TerrainMaterialClassifier.unpackMaterial(TerrainMaterialClassifier.classify(
+                        net.minecraft.world.level.block.Blocks.IRON_BARS.defaultBlockState(), null, null))
+                        == TerrainMaterialClassifier.MAT_CROP,
+                    "BlockTags.CROPS fallback");
+                check(TerrainMaterialClassifier.unpackMaterial(TerrainMaterialClassifier.classify(
+                        net.minecraft.world.level.block.Blocks.TORCH.defaultBlockState(), null, null))
+                        == TerrainMaterialClassifier.MAT_FLOWER,
+                    "BlockTags.SMALL_FLOWERS fallback");
+                check(TerrainMaterialClassifier.unpackMaterial(TerrainMaterialClassifier.classify(
+                        net.minecraft.world.level.block.Blocks.COBWEB.defaultBlockState(), null, null))
+                        == TerrainMaterialClassifier.MAT_UNDERWATER,
+                    "BlockTags.CORALS fallback");
+                int taggedWallCoral = TerrainMaterialClassifier.classify(
+                    net.minecraft.world.level.block.Blocks.WALL_TORCH.defaultBlockState()
+                        .setValue(net.minecraft.world.level.block.WallTorchBlock.FACING,
+                            net.minecraft.core.Direction.EAST), null, null);
+                check(TerrainMaterialClassifier.unpackMaterial(taggedWallCoral) == TerrainMaterialClassifier.MAT_UNDERWATER
+                        && (taggedWallCoral & TerrainMaterialClassifier.FLAG_WALL_WEST) != 0,
+                    "BlockTags.WALL_CORALS fallback FACING=EAST -> WALL_WEST");
+            } finally {
+                for (Registry.PendingTags<?> pt : vanillaTags) {
+                    pt.apply();
+                }
+            }
+        }
+
+        private static void verifyDirectBufferAndAccelPreservation() throws Exception {
+            if (!hasRuntimeResources(new String[] { "com/mojang/jtracy/TracyClient.class" })) {
+                System.out.println("[Mc264HostSpineTest] SKIPPED direct-buffer terrain meta checks (no jtracy)");
+                return;
+            }
+            ByteBuffer probe = ByteBuffer.allocateDirect(32);
+            long probeAddr;
+            try {
+                probeAddr = org.lwjgl.system.MemoryUtil.memAddress(probe);
+            } catch (UnsatisfiedLinkError | NoClassDefFoundError e) {
+                System.out.println("[Mc264HostSpineTest] SKIPPED direct-buffer terrain meta checks (no LWJGL native: "
+                    + e.getMessage() + ")");
+                return;
+            }
+
+            // 4a. stampFace writes +24 and never touches +28 (packedData2.w).
+            var matInfo = new net.minecraft.client.resources.model.geometry.BakedQuad.MaterialInfo(
+                null, net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT, null, null, null, -1, null, 0);
+            var potWall = makeQuad(0.3f, 0.0f, 0.3f, 0.7f, 0.0f, 0.3f, 0.7f, 0.375f, 0.3f, 0.3f, 0.375f, 0.3f, matInfo);
+            var plantQuad = makeQuad(0.2f, 0.25f, 0.2f, 0.8f, 0.25f, 0.8f, 0.8f, 1.0f, 0.8f, 0.2f, 1.0f, 0.2f, matInfo);
+            org.lwjgl.system.MemoryUtil.memPutInt(probeAddr + 24L, 0xDEAD_BEEF);
+            org.lwjgl.system.MemoryUtil.memPutInt(probeAddr + 28L, 0xCAFE_BABE);
+            MapBlockGetter empty = new MapBlockGetter(0, 64);
+            int prev = TerrainMaterialClassifier.beginBlock(
+                empty, net.minecraft.core.BlockPos.ZERO,
+                net.minecraft.world.level.block.Blocks.POTTED_POPPY.defaultBlockState());
+            try {
+                int pottedTag = TerrainMaterialClassifier.currentTag();
+                TerrainMaterialClassifier.stampFace(probeAddr, potWall);
+                check(org.lwjgl.system.MemoryUtil.memGetInt(probeAddr + 24L) == TerrainMaterialClassifier.TAG_RIGID
+                        && org.lwjgl.system.MemoryUtil.memGetInt(probeAddr + 28L) == 0xCAFE_BABE,
+                    "stampFace writes TAG_RIGID for pot wall and preserves +28");
+                TerrainMaterialClassifier.stampFace(probeAddr, plantQuad);
+                check(org.lwjgl.system.MemoryUtil.memGetInt(probeAddr + 24L) == pottedTag
+                        && org.lwjgl.system.MemoryUtil.memGetInt(probeAddr + 28L) == 0xCAFE_BABE,
+                    "stampFace writes MAT_POTTED_PLANT for plant quad and preserves +28");
+                int fPrev = TerrainMaterialClassifier.beginRigid();
+                try {
+                    TerrainMaterialClassifier.stampFace(probeAddr, plantQuad);
+                    check(org.lwjgl.system.MemoryUtil.memGetInt(probeAddr + 24L) == TerrainMaterialClassifier.TAG_RIGID
+                            && org.lwjgl.system.MemoryUtil.memGetInt(probeAddr + 28L) == 0xCAFE_BABE,
+                        "stampFace under beginRigid overwrites +24 with TAG_RIGID and preserves +28");
+                } finally {
+                    TerrainMaterialClassifier.endBlock(fPrev);
+                }
+            } finally {
+                TerrainMaterialClassifier.endBlock(prev);
+            }
+
+            // 4b. Execute REAL 26.4.1 SectionBufferBuilder patched by Mc264Hooks.
+            byte[] rawSbb;
+            try (var in = Mc264HostSpineTest.class.getClassLoader()
+                    .getResourceAsStream(com.marrow.hostcore.Mc264Hooks.CLS_SECTION_BUFFER_BUILDER + ".class")) {
+                rawSbb = in.readAllBytes();
+            }
+            var resolver = com.marrow.hostcore.ClassFileHooker.offlineResolver(
+                com.marrow.hostcore.ClassFileHooker.resolverFor(Mc264HostSpineTest.class.getClassLoader()));
+            byte[] patchedSbb = com.marrow.hostcore.Mc264Hooks.patchClass(
+                com.marrow.hostcore.Mc264Hooks.CLS_SECTION_BUFFER_BUILDER, rawSbb, false, resolver);
+            ClassLoader sbbCl = new ClassLoader(Mc264HostSpineTest.class.getClassLoader()) {
+                @Override
+                protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    if ("com.mojang.blaze3d.vertex.SectionBufferBuilder".equals(name)) {
+                        Class<?> c = findLoadedClass(name);
+                        if (c == null) c = defineClass(name, patchedSbb, 0, patchedSbb.length);
+                        if (resolve) resolveClass(c);
+                        return c;
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            };
+            Class<?> sbbCls = sbbCl.loadClass("com.mojang.blaze3d.vertex.SectionBufferBuilder");
+            try (var bbb = new com.mojang.blaze3d.vertex.ByteBufferBuilder(4096)) {
+                long seed = bbb.reserve(96);
+                for (int i = 0; i < 3; i++) {
+                    org.lwjgl.system.MemoryUtil.memPutInt(seed + i * 32L + 24L, 0xDEAD_0000 | i);
+                    org.lwjgl.system.MemoryUtil.memPutInt(seed + i * 32L + 28L, 0xCAFE_0000 | i);
+                }
+                var seedResult = bbb.build();
+                check(seedResult != null, "seed ByteBufferBuilder.build non-null");
+                seedResult.close();
+                Object sbb = sbbCls.getConstructor(
+                    com.mojang.blaze3d.vertex.ByteBufferBuilder.class,
+                    com.mojang.renderpearl.api.pipeline.PrimitiveTopology.class,
+                    net.minecraft.client.renderer.chunk.ChunkSectionLayer.class
+                ).newInstance(
+                    bbb,
+                    com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS,
+                    net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT
+                );
+                var addQuad = sbbCls.getMethod("addQuad",
+                    float.class, float.class, float.class,
+                    net.minecraft.client.resources.model.geometry.BakedQuad.class,
+                    com.mojang.blaze3d.vertex.QuadInstance.class);
+                var addFluid = sbbCls.getMethod("addFluidQuad",
+                    float.class, float.class, float.class,
+                    net.minecraft.client.resources.model.geometry.BakedQuad.class,
+                    int.class, int.class, int.class);
+                var qi = new com.mojang.blaze3d.vertex.QuadInstance();
+                qi.setColor(0xFFFFFFFF);
+                qi.setBrightness((short) 255);
+                int grassTag;
+                int gp = TerrainMaterialClassifier.beginBlock(
+                    empty, net.minecraft.core.BlockPos.ZERO,
+                    net.minecraft.world.level.block.Blocks.SHORT_GRASS.defaultBlockState());
+                try {
+                    grassTag = TerrainMaterialClassifier.currentTag();
+                    addQuad.invoke(sbb, 1f, 2f, 3f, plantQuad, qi);
+                    // Fluid quad emitted even while SHORT_GRASS is active must be TAG_RIGID.
+                    addFluid.invoke(sbb, 1f, 2f, 3f, plantQuad, 0xFFFFFFFF, 255, 0);
+                } finally {
+                    TerrainMaterialClassifier.endBlock(gp);
+                }
+                // Direct non-block addQuad outside tesselateBlock must overwrite stale 0xDEAD_0002 with TAG_RIGID.
+                addQuad.invoke(sbb, 1f, 2f, 3f, plantQuad, qi);
+                try (var mesh = (com.mojang.blaze3d.vertex.MeshData) sbbCls.getMethod("build").invoke(sbb)) {
+                    long base = org.lwjgl.system.MemoryUtil.memAddress(mesh.vertexBuffer());
+                    check(base == seed, "ByteBufferBuilder reused seeded memory (base==seed)");
+                    check(org.lwjgl.system.MemoryUtil.memGetInt(base + 24L) == grassTag,
+                        "real patched SectionBufferBuilder.addQuad stamps grassTag");
+                    check(org.lwjgl.system.MemoryUtil.memGetInt(base + 32L + 24L) == TerrainMaterialClassifier.TAG_RIGID,
+                        "real patched SectionBufferBuilder.addFluidQuad stamps TAG_RIGID");
+                    check(org.lwjgl.system.MemoryUtil.memGetInt(base + 64L + 24L) == TerrainMaterialClassifier.TAG_RIGID,
+                        "real patched SectionBufferBuilder.addQuad outside scope clears stale +24 to TAG_RIGID");
+                    for (int i = 0; i < 3; i++) {
+                        check(org.lwjgl.system.MemoryUtil.memGetInt(base + i * 32L + 28L) == (0xCAFE_0000 | i),
+                            "real patched SectionBufferBuilder leaves packedData2.w untouched on face " + i);
+                    }
+                }
+            }
+
+            // 4c. RenderpearlTerrainAccel compact-quad stuffing & 7-bucket scatterFaces preserve +24 and +28.
+            boolean oldCompact = TerrainShaderAccel.compactQuadActive;
+            boolean oldRebuild = RenderpearlTerrainAccel.terrainRebuildEnabled;
+            boolean oldDraw = RenderpearlTerrainAccel.terrainDrawEnabled;
+            try {
+                // Quads ordered opposite to EMIT_ORDER: POS_Y, POS_X, UNASSIGNED, NEG_Y, NEG_X.
+                ArrayList<net.minecraft.client.resources.model.geometry.BakedQuad> quads = new ArrayList<>(List.of(
+                    makeQuad(0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, matInfo), // 0: POS_Y
+                    makeQuad(1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, matInfo), // 1: POS_X
+                    makeQuad(0, 0, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, matInfo), // 2: UNASSIGNED
+                    makeQuad(0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, matInfo), // 3: NEG_Y
+                    makeQuad(0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, matInfo)  // 4: NEG_X
+                ));
+                int[] wantZ = { 0x8000_0001, 0x8000_0002, 0x8000_0003, 0x8000_0007, 0x8000_000A };
+                int[] wantW = { 0x1111_AAAA, 0x2222_BBBB, 0x3333_CCCC, 0x4444_DDDD, 0x5555_EEEE };
+                var qi = new com.mojang.blaze3d.vertex.QuadInstance();
+                qi.setColor(0xFFFFFFFF);
+                qi.setBrightness((short) 255);
+
+                // Case A: compact-only (stuffCompactQuadIndices, no bucketing).
+                TerrainShaderAccel.compactQuadActive = true;
+                RenderpearlTerrainAccel.terrainRebuildEnabled = false;
+                RenderpearlTerrainAccel.terrainDrawEnabled = false;
+                try (var bbb = new com.mojang.blaze3d.vertex.ByteBufferBuilder(4096)) {
+                    var sbb = new MetaSectionBufferBuilder(
+                        bbb,
+                        com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS,
+                        net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT);
+                    for (int i = 0; i < quads.size(); i++) {
+                        sbb.addQuad(2f, 2f, 2f, quads.get(i), qi);
+                    }
+                    RenderpearlTerrainAccel.onSectionBufferBuildStart(sbb);
+                    try (var mesh = sbb.build()) {
+                        long base = org.lwjgl.system.MemoryUtil.memAddress(mesh.vertexBuffer());
+                        for (int i = 0; i < quads.size(); i++) {
+                            org.lwjgl.system.MemoryUtil.memPutInt(base + i * 32L + 24L, wantZ[i]);
+                            org.lwjgl.system.MemoryUtil.memPutInt(base + i * 32L + 28L, wantW[i]);
+                        }
+                        RenderpearlTerrainAccel.onSectionBufferBuilt(
+                            mesh, sbb,
+                            net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT,
+                            com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS,
+                            quads);
+                        for (int i = 0; i < quads.size(); i++) {
+                            long fp = base + i * 32L;
+                            int shortIdx = (org.lwjgl.system.MemoryUtil.memGetByte(fp + 3L) & 0xFF)
+                                | ((org.lwjgl.system.MemoryUtil.memGetByte(fp + 4L) & 0xFF) << 8);
+                            check(shortIdx == i
+                                    && org.lwjgl.system.MemoryUtil.memGetInt(fp + 24L) == wantZ[i]
+                                    && org.lwjgl.system.MemoryUtil.memGetInt(fp + 28L) == wantW[i],
+                                "compact-only preserves packedData2.z/w for face " + i);
+                        }
+                    }
+                }
+
+                // Case B: compact + 7-bucket scatterFaces (reorders faces 0..4 -> 4..0).
+                RenderpearlTerrainAccel.terrainRebuildEnabled = true;
+                RenderpearlTerrainAccel.terrainDrawEnabled = true;
+                RenderpearlTerrainAccel.onSectionCompileStart(net.minecraft.core.SectionPos.of(0, 4, 0));
+                try (var bbb = new com.mojang.blaze3d.vertex.ByteBufferBuilder(4096)) {
+                    var sbb = new MetaSectionBufferBuilder(
+                        bbb,
+                        com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS,
+                        net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT);
+                    for (int i = 0; i < quads.size(); i++) {
+                        sbb.addQuad(2f, 2f, 2f, quads.get(i), qi);
+                    }
+                    RenderpearlTerrainAccel.onSectionBufferBuildStart(sbb);
+                    try (var mesh = sbb.build()) {
+                        long base = org.lwjgl.system.MemoryUtil.memAddress(mesh.vertexBuffer());
+                        for (int i = 0; i < quads.size(); i++) {
+                            org.lwjgl.system.MemoryUtil.memPutInt(base + i * 32L + 24L, wantZ[i]);
+                            org.lwjgl.system.MemoryUtil.memPutInt(base + i * 32L + 28L, wantW[i]);
+                        }
+                        RenderpearlTerrainAccel.onSectionBufferBuilt(
+                            mesh, sbb,
+                            net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT,
+                            com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS,
+                            quads);
+                        boolean reordered = false;
+                        for (int i = 0; i < quads.size(); i++) {
+                            long fp = base + i * 32L;
+                            int bqIdx = org.lwjgl.system.MemoryUtil.memGetInt(fp + 20L);
+                            int shortIdx = (org.lwjgl.system.MemoryUtil.memGetByte(fp + 3L) & 0xFF)
+                                | ((org.lwjgl.system.MemoryUtil.memGetByte(fp + 4L) & 0xFF) << 8);
+                            if (bqIdx != i) reordered = true;
+                            check(shortIdx == bqIdx
+                                    && org.lwjgl.system.MemoryUtil.memGetInt(fp + 24L) == wantZ[bqIdx]
+                                    && org.lwjgl.system.MemoryUtil.memGetInt(fp + 28L) == wantW[bqIdx],
+                                "compact+bucket preserves packedData2.z/w for slot " + i + " (bq=" + bqIdx + ")");
+                        }
+                        check(reordered, "scatterFaces actually reordered faces across buckets");
+                    }
+                } finally {
+                    RenderpearlTerrainAccel.onSectionCompileEnd(null);
+                }
+            } finally {
+                TerrainShaderAccel.compactQuadActive = oldCompact;
+                RenderpearlTerrainAccel.terrainRebuildEnabled = oldRebuild;
+                RenderpearlTerrainAccel.terrainDrawEnabled = oldDraw;
+            }
+        }
+
+        private static net.minecraft.client.resources.model.geometry.BakedQuad makeQuad(
+            float x0, float y0, float z0,
+            float x1, float y1, float z1,
+            float x2, float y2, float z2,
+            float x3, float y3, float z3,
+            net.minecraft.client.resources.model.geometry.BakedQuad.MaterialInfo info
+        ) {
+            return new net.minecraft.client.resources.model.geometry.BakedQuad(
+                new org.joml.Vector3f(x0, y0, z0),
+                new org.joml.Vector3f(x1, y1, z1),
+                new org.joml.Vector3f(x2, y2, z2),
+                new org.joml.Vector3f(x3, y3, z3),
+                0L, 0L, 0L, 0L, net.minecraft.core.Direction.UP, info);
         }
     }
 }

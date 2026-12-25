@@ -3394,11 +3394,13 @@ public final class RenderpearlTerrainAccel {
             MemoryUtil.memPutLong(dp, MemoryUtil.memGetLong(sp));
             MemoryUtil.memPutLong(dp + 8L, MemoryUtil.memGetLong(sp + 8L));
             MemoryUtil.memPutLong(dp + 16L, MemoryUtil.memGetLong(sp + 16L));
+            // Preserve packedData2.z (+24, TerrainMaterialClassifier) and reserved packedData2.w (+28).
             MemoryUtil.memPutLong(dp + 24L, MemoryUtil.memGetLong(sp + 24L));
         }
         MemoryUtil.memCopy(scratch, base, totalBytes);
     }
 
+    /** Packs a 16-bit quad index into unused bytes +3/+4 of packedData1, leaving +24..+31 intact. */
     private static void stuffOneCompactIndex(long fp, int bqIdx) {
         int s = (bqIdx >= 0 && bqIdx < 0xFFFF) ? bqIdx : 0xFFFF;
         MemoryUtil.memPutByte(fp + 3L, (byte) s);

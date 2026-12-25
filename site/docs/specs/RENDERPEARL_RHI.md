@@ -79,6 +79,76 @@ To avoid one FFM upcall per draw into Java `Renderpearl`, `CmdWriter` records a 
 - **Zero-allocation and transactional:** Every `CmdWriter.*` method is `@budget(max_heap_allocs: 0)` and leaves the cursor and header unchanged on overflow.
 - **Fail-loud replay:** `replay_cmd_stream` checks header, alignment, count, payload lengths, and enum values, and propagates `RhiError` via `CmdStreamError.Dispatch`.
 
+## Terrain Per-Face Material Metadata (`packedData2.z`, v1)
+
+In vanilla Minecraft `26.4.1`, `TerrainRenderPipelineVariant` sets `vertexFaceSize = 32` bytes (two `RGBA32_UINT` texels in `TerrainVertexBuffer`, `PER_FACE_INCREMENT = 2`) and `vertexBakedFaceSize = 128` bytes for all three `ChunkSectionLayer` values (`SOLID`, `CUTOUT`, `TRANSLUCENT`). `SectionBufferBuilder.addQuad` only writes offsets `+0..+23`:
+
+| Byte offset | `core/terrain.vsh` | Owner / contents |
+|---|---|---|
+| `+0..+3` | `packedData1.x` | Packed block-local offset (bytes `0..2`); byte `3` holds low byte of 16-bit `bakedQuadIndex` when `TerrainShaderAccel.compactQuadActive` is set |
+| `+4..+7` | `packedData1.y` | Byte `4` holds high byte of 16-bit `bakedQuadIndex` when compact quads are active; bytes `5..7` hold ABGR tint RGB (`.yzw`) |
+| `+8..+11` | `packedData1.z` | Four per-corner `u8` brightness values |
+| `+12..+19` | `packedData1.w`, `packedData2.x` | Four per-corner `u16` lightmap coordinates |
+| `+20..+23` | `packedData2.y` | Full 32-bit `bakedQuadIndex` |
+| `+24..+27` | `packedData2.z` | Marrow per-face material metadata word (v1, unused by vanilla `26.4.1`) |
+| `+28..+31` | `packedData2.w` | Reserved, left untouched by `TerrainMaterialClassifier` (unused by vanilla `26.4.1` and Bloodstream; reserved for auxiliary metadata such as opt-in quad subdivision) |
+
+`Mc264Hooks` and `com.marrow.mc264.TerrainMaterialClassifier` stamp `packedData2.z` unconditionally on the client during chunk compilation (zero `ABI_SCHEMA_HASH`/`SDK_SCHEMA_HASH` change, zero new `HOOK_*` bits, zero per-quad heap allocations, and zero classes loaded on dedicated servers). Always-on stamping costs one `MemoryUtil.memPutInt` per quad and avoids chunk-rebuild races when a shader or mod toggles.
+
+- **Scoping:** `ModelBlockRenderer.tesselateBlock` is wrapped in a `try/finally` scope calling `beginBlock` and `endBlock(prev)` on a mutable thread-local slot (re-entrant safe, cleared on early return and exceptions). `SectionBufferBuilder.addQuad` stamps `facePtr + 24` right after `ByteBufferBuilder.reserve(int)`. `SectionBufferBuilder.addFluidQuad` scopes to `TAG_RIGID` (`FLAG_HAS_TAG | MAT_RIGID`, `0x80000000`), and any direct non-block `addQuad` call outside `tesselateBlock` also writes `TAG_RIGID` so stale buffer memory never leaks.
+- **Compact-quad and bucket compatibility:** `RenderpearlTerrainAccel` keeps the 32-byte per-face stride when `compactQuadActive` is set (only the `BakedQuad` table shrinks from 128 B to 64 B), writes compact quad indices only to bytes `+3` and `+4`, and copies all 32 bytes (including `+24..+31`) in `scatterFaces` during 7-bucket partitioning. Both `packedData2.z` and `packedData2.w` stay intact.
+- **Modded blocks:** Classification uses vanilla block classes, collision shape, and standard vanilla `BlockTags` (`LEAVES`, `SAPLINGS`, `CROPS`, `SMALL_FLOWERS`, `FLOWERS`, `CORALS`, `WALL_CORALS`) with zero reflection. `MCNT` `BlockDef` is unchanged; modded blocks gain automatic classification by declaring standard `BlockTags`.
+
+### `packedData2.z` Bit Layout (v1, `FORMAT_VERSION = 1`)
+
+| Bits | Width | Mask | Field | Meaning |
+|---|---:|---|---|---|
+| `0..4` | 5 | `0x0000001F` | `material` | Material class (`0..10` defined, `11..31` reserved) |
+| `5` | 1 | `0x00000020` | `FLAG_WALKTHROUGH` | `1` when the block's collision shape is empty |
+| `6` | 1 | `0x00000040` | `FLAG_TOP_ANCHORED` | `1` when anchored from above (hanging plants, vines, ceiling-only lichen/sculk vein) |
+| `7` | 1 | `0x00000080` | `FLAG_WALL_ATTACHED` | `1` when attached to at least one supporting face in bits `25..29` |
+| `8..11` | 4 | `0x00000F00` | `colIdx` | `0..14` index from anchor in a vertical chain (`0` at bottom for grounded, `0` at top for hanging); for `MAT_LEAVES`, `DISTANCE` (`1..7`, or `0` if absent) |
+| `12..15` | 4 | `0x0000F000` | `colHeight` | `1..15` contiguous chain length (clamped to `15`, always `colIdx < colHeight`); `0` for `MAT_RIGID`; `7` for `MAT_LEAVES` with `DISTANCE` (`0` if absent) |
+| `16..20` | 5 | `0x001F0000` | `baseY16` | Anchor Y in sixteenths of a block (`0..16`): `0` grounded/default, `6` for `MAT_POTTED_PLANT` (pot rim), `16` for `FLAG_TOP_ANCHORED` |
+| `21..24` | 4 | `0x01E00000` | `growthScale` | `0` for `MAT_RIGID`; `1..15` normalized growth (`1 + (age * 14 + maxAge / 2) / maxAge`, `15` for mature or non-aged plants) |
+| `25` | 1 | `0x02000000` | `FLAG_WALL_NORTH` | Attached to `-Z` supporting neighbor |
+| `26` | 1 | `0x04000000` | `FLAG_WALL_SOUTH` | Attached to `+Z` supporting neighbor |
+| `27` | 1 | `0x08000000` | `FLAG_WALL_WEST` | Attached to `-X` supporting neighbor |
+| `28` | 1 | `0x10000000` | `FLAG_WALL_EAST` | Attached to `+X` supporting neighbor |
+| `29` | 1 | `0x20000000` | `FLAG_WALL_UP` | Attached to `+Y` supporting neighbor |
+| `30` | 1 | `0x40000000` | `FLAG_WATERLOGGED` | `1` when `WATERLOGGED` is true or the block's fluid state is water |
+| `31` | 1 | `0x80000000` | `FLAG_HAS_TAG` | Sentinel (`1u << 31u`) marking a Marrow-tagged face |
+
+### Material Classes (`bits 0..4`)
+
+| Value | Constant | Covers |
+|---:|---|---|
+| `0` | `MAT_RIGID` | Solid/rigid blocks, torches, lanterns, chains, glass, iron bars, rails, doors, fences, signs, cactus, chorus flower/plant, dead corals, empty/cactus flower pots, pot walls/dirt, fluids |
+| `1` | `MAT_GRASS_FOLIAGE` | Short grass, fern, dead bush, bush, firefly bush, short/tall dry grass, nether roots/sprouts, mushrooms, nether fungi, other `VegetationBlock` |
+| `2` | `MAT_FLOWER` | Single-block flowers, eyeblossoms, cactus flower, `SMALL_FLOWERS`, single-block `FLOWERS` |
+| `3` | `MAT_TALL_PLANT` | Double plants (tall grass, large fern, tall flowers, small dripleaf), sugar cane, bamboo, twisting vines, big dripleaf (stem + head) |
+| `4` | `MAT_CROP` | `CropBlock`, pitcher crop (1-tall for age `0..2`, 2-tall for age `3..4`), stems, attached stems, nether wart, sweet berry bush, cocoa (wall-attached toward `FACING`), `CROPS` |
+| `5` | `MAT_SAPLING` | Saplings, bamboo sapling, grounded mangrove propagule, azalea, flowering azalea, `SAPLINGS` |
+| `6` | `MAT_POTTED_PLANT` | Plant quads inside a non-empty `FlowerPotBlock` (excluding cactus); quads using `minecraft:block/flower_pot` or `minecraft:block/dirt` or with `maxY <= 6/16` are stamped `TAG_RIGID` |
+| `7` | `MAT_LEAVES` | All `LeavesBlock` (including untinted cherry, azalea, flowering azalea, pale oak, and poplar) and `LEAVES` |
+| `8` | `MAT_HANGING` | Cave vines, weeping vines, pale hanging moss, hanging roots, spore blossom, hanging mangrove propagule, and `VineBlock` (wall bits set only for faces backed by a supporting neighbor via `VineBlock.isAcceptableNeighbour`) |
+| `9` | `MAT_GROUND_COVER` | Pink petals, wildflowers, leaf litter, lily pad, moss carpet, pale moss carpet (with side wall bits), glow lichen, sculk vein |
+| `10` | `MAT_UNDERWATER` | Kelp, seagrass, tall seagrass, sea pickle, live coral plants/fans, live coral wall fans (wall-attached on `FACING.getOpposite()`), `CORALS`, `WALL_CORALS` |
+| `11..31` | Reserved | Future material classes (for example emissives or fluids) |
+
+Vertical chain scans step at most 14 blocks from `pos`, staying inside `RenderSectionRegion`'s `3x3x3` section window and clamped to world height. Shaders reading `packedData2.z` should check `FLAG_HAS_TAG` first:
+
+```glsl
+uint meta = texelFetch(TerrainVertexBuffer, startOffset + 1).z;
+if ((meta & 0x80000000u) != 0u) {
+    uint mat = meta & 0x1Fu;
+    uint colIdx = (meta >> 8u) & 0xFu;
+    uint colHeight = (meta >> 12u) & 0xFu;
+    float baseY = float((meta >> 16u) & 0x1Fu) * (1.0 / 16.0);
+    float growth = float((meta >> 21u) & 0xFu) * (1.0 / 15.0);
+}
+```
+
 ## Cutover Sequence (Aligned with `plan.md`)
 
 1. **After M1.3 (`com.marrow.mc264`):** Wire a live `RenderpearlGpuDispatch` layer backed by `RenderSystem.getDevice()` for Vulkan (Windows/Linux) and add `FrontendGpuSurface.present()` timing to `BenchProbeAgent.java`.
