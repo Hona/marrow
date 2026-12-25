@@ -60,6 +60,7 @@ public final class Mc264PillarHPr1Test {
     public static void main(String[] args) throws Exception {
         testMgrlParse();
         testMtagCustomEnchantments();
+        testMtagCustomStructures();
         testVirtualPackDataLayers();
         testDataResourcesValidation();
         testItemDetailsFlagsConstants();
@@ -83,6 +84,7 @@ public final class Mc264PillarHPr1Test {
                 : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
                 p.apply();
             }
+            testStructureTagCollectionBootstrapped(worldLookup);
             testStackedResourceManagerAndQueries();
             testMcp1ReloadRoundTripAndItemFlags();
             System.out.println("[Mc264PillarHPr1Test] PASS (" + checks + " checks, including bootstrap)");
@@ -186,6 +188,137 @@ public final class Mc264PillarHPr1Test {
         check(bb.getInt(40) == 4, "MTAG_FLAG_CUSTOM set");
         check(bb.getInt(44) == 1, "MTAG customEnd=1");
         check(bb.getLong(48) == HostCoreRuntime.mtagCustomTagKey(reg, tag), "MTAG custom key matches");
+    }
+
+    private static void testMtagCustomStructures() {
+        check("minecraft:worldgen/structure".equals(Mc264BlockOps.MTAG_REG_STRUCTURE),
+            "MTAG_REG_STRUCTURE canonical id");
+        check("minecraft:enchantment".equals(Mc264BlockOps.MTAG_REG_ENCHANTMENT),
+            "MTAG_REG_ENCHANTMENT canonical id");
+        check(!Mc264BlockOps.hasBoundTags(null), "hasBoundTags(null) == false");
+        Map<Long, String> names = new java.util.HashMap<>();
+        Map<Long, long[]> nullReg = Mc264BlockOps.collectRegistryTags(null, names);
+        check(nullReg != null && nullReg.isEmpty() && names.isEmpty(), "collectRegistryTags(null) empty");
+        Map<Long, Map<Long, long[]>> nullAccess = Mc264BlockOps.collectCustomRegistryTags(null, names);
+        check(nullAccess != null && nullAccess.isEmpty() && names.isEmpty(), "collectCustomRegistryTags(null) empty");
+
+        // Shared tag name in minecraft:worldgen/structure and minecraft:enchantment encodes distinct keys,
+        // with the MTAG_FLAG_NAMES trailer attached only to the named structure tag.
+        long structReg = Xxh64.hash(Mc264BlockOps.MTAG_REG_STRUCTURE);
+        long enchReg = Xxh64.hash(Mc264BlockOps.MTAG_REG_ENCHANTMENT);
+        long sharedTag = Xxh64.hash("demo:shared");
+        long structCkey = HostCoreRuntime.mtagCustomTagKey(structReg, sharedTag);
+        long enchCkey = HostCoreRuntime.mtagCustomTagKey(enchReg, sharedTag);
+        check(structCkey != enchCkey, "structure and enchantment custom keys are distinct");
+        long plains = Xxh64.hash("minecraft:village_plains");
+        long desert = Xxh64.hash("minecraft:village_desert");
+        long mend = Xxh64.hash("minecraft:mending");
+        byte[] mtag = HostCoreRuntime.encodeMtagV1Named(
+            null, null, null, null, null,
+            Map.of(Long.valueOf(structCkey), "demo:shared"),
+            Map.of(
+                Long.valueOf(structReg), Map.of(Long.valueOf(sharedTag), new long[] { plains, desert, plains }),
+                Long.valueOf(enchReg), Map.of(Long.valueOf(sharedTag), new long[] { mend })
+            )
+        );
+        check(HostCoreRuntime.isValidMtagV1(mtag), "structure+enchantment named MTAG passes isValidMtagV1");
+        ByteBuffer bb = ByteBuffer.wrap(mtag).order(ByteOrder.LITTLE_ENDIAN);
+        check(bb.getInt(8) == 2 && bb.getInt(12) == 3, "tagN=2 memN=3");
+        check(bb.getInt(40) == ((1 << 2) | HostCoreRuntime.MTAG_FLAG_NAMES), "CUSTOM | NAMES flags");
+        int spansBase = 48 + 2 * 16 + 3 * 8;
+        int poolBase = spansBase + 2 * 8;
+        boolean sawStructName = false;
+        boolean sawEnchUnnamed = false;
+        for (int i = 0; i < 2; i++) {
+            long k = bb.getLong(48 + i * 16);
+            int noff = bb.getInt(spansBase + i * 8);
+            int nlen = bb.getInt(spansBase + i * 8 + 4);
+            if (k == structCkey) {
+                String nm = new String(mtag, poolBase + noff, nlen, StandardCharsets.UTF_8);
+                sawStructName = "demo:shared".equals(nm);
+            } else if (k == enchCkey) {
+                sawEnchUnnamed = (nlen == 0);
+            }
+        }
+        check(sawStructName && sawEnchUnnamed, "only structure custom tag carries name in trailer");
+    }
+
+    private static void testStructureTagCollectionBootstrapped(
+        net.minecraft.core.HolderLookup.Provider worldLookup
+    ) {
+        var structLookup = worldLookup.lookupOrThrow(net.minecraft.core.registries.Registries.STRUCTURE);
+        var plainsKey = net.minecraft.resources.ResourceKey.create(
+            net.minecraft.core.registries.Registries.STRUCTURE, Identifier.parse("minecraft:village_plains"));
+        var desertKey = net.minecraft.resources.ResourceKey.create(
+            net.minecraft.core.registries.Registries.STRUCTURE, Identifier.parse("minecraft:village_desert"));
+        var plainsVal = structLookup.getOrThrow(plainsKey).value();
+        var desertVal = structLookup.getOrThrow(desertKey).value();
+
+        // 1. Remote-client-shaped RegistryAccess (no Registries.STRUCTURE): non-null empty map.
+        var remoteAccess = new net.minecraft.core.RegistryAccess.ImmutableRegistryAccess(List.of());
+        Map<Long, String> remoteNames = new java.util.HashMap<>();
+        Map<Long, Map<Long, long[]>> remoteCustom = Mc264BlockOps.collectCustomRegistryTags(remoteAccess, remoteNames);
+        check(remoteCustom != null && remoteCustom.isEmpty() && remoteNames.isEmpty(),
+            "absent Registries.STRUCTURE skipped cleanly on remote-client RegistryAccess");
+
+        // 2. Unbound MappedRegistry<Structure> (before freeze()/bindTags()): fails closed with null so caller retries.
+        var structReg = new net.minecraft.core.MappedRegistry<>(
+            net.minecraft.core.registries.Registries.STRUCTURE, com.mojang.serialization.Lifecycle.stable());
+        var plainsHolder = structReg.register(plainsKey, plainsVal, net.minecraft.core.RegistrationInfo.BUILT_IN);
+        var desertHolder = structReg.register(desertKey, desertVal, net.minecraft.core.RegistrationInfo.BUILT_IN);
+        var serverAccess = new net.minecraft.core.RegistryAccess.ImmutableRegistryAccess(List.of(structReg));
+        Map<Long, String> unboundNames = new java.util.HashMap<>();
+        check(!Mc264BlockOps.hasBoundTags(structReg), "unbound structure registry hasBoundTags == false");
+        check(Mc264BlockOps.collectRegistryTags(structReg, unboundNames) == null && unboundNames.isEmpty(),
+            "unbound structure registry collectRegistryTags returns null without mutating names");
+        check(Mc264BlockOps.collectCustomRegistryTags(serverAccess, unboundNames) == null && unboundNames.isEmpty(),
+            "unbound structure registry collectCustomRegistryTags returns null to defer publish");
+
+        // 3. Frozen (empty TagSet) before PendingTags.apply(), then populated after apply():
+        //    exact Xxh64 hashes matching chunk_structure_refs + custom-keyed names.
+        structReg.freeze();
+        var villageTag = net.minecraft.tags.TagKey.create(
+            net.minecraft.core.registries.Registries.STRUCTURE, Identifier.parse("minecraft:village"));
+        var emptyTag = net.minecraft.tags.TagKey.create(
+            net.minecraft.core.registries.Registries.STRUCTURE, Identifier.parse("demo:empty_struct"));
+        var pending = structReg.prepareTagReload(new net.minecraft.tags.TagLoader.LoadResult<>(
+            net.minecraft.core.registries.Registries.STRUCTURE,
+            Map.of(villageTag, List.of(plainsHolder, desertHolder), emptyTag, List.of())
+        ));
+        check(!Mc264BlockOps.hasBoundTags(structReg), "frozen-empty structure registry hasBoundTags == false");
+        Map<Long, Map<Long, long[]>> preApply = Mc264BlockOps.collectCustomRegistryTags(serverAccess, unboundNames);
+        check(preApply != null && preApply.isEmpty() && unboundNames.isEmpty(),
+            "frozen-empty structure registry yields empty map before PendingTags.apply()");
+        pending.apply();
+
+        check(Mc264BlockOps.hasBoundTags(structReg), "bound structure registry hasBoundTags == true");
+        Map<Long, String> tagNames = new java.util.HashMap<>();
+        Map<Long, Map<Long, long[]>> custom = Mc264BlockOps.collectCustomRegistryTags(serverAccess, tagNames);
+        long structRegHash = Xxh64.hash(Mc264BlockOps.MTAG_REG_STRUCTURE);
+        long villageHash = Xxh64.hash("minecraft:village");
+        long emptyHash = Xxh64.hash("demo:empty_struct");
+        check(custom != null && custom.containsKey(Long.valueOf(structRegHash)),
+            "bound structure tags collected under minecraft:worldgen/structure");
+        Map<Long, long[]> smap = custom.get(Long.valueOf(structRegHash));
+        check(smap.containsKey(Long.valueOf(villageHash)) && smap.get(Long.valueOf(villageHash)).length == 2,
+            "minecraft:village has 2 members");
+        long[] vm = smap.get(Long.valueOf(villageHash)).clone();
+        Arrays.sort(vm);
+        long[] expected = new long[] {
+            Xxh64.hash(structReg.getKey(plainsVal).toString()),
+            Xxh64.hash(structReg.getKey(desertVal).toString())
+        };
+        Arrays.sort(expected);
+        check(Arrays.equals(vm, expected), "structure member hashes match reg.getKey Xxh64 (chunk_structure_refs)");
+        check(smap.containsKey(Long.valueOf(emptyHash)) && smap.get(Long.valueOf(emptyHash)).length == 0,
+            "empty structure tag preserved");
+        long villageCkey = HostCoreRuntime.mtagCustomTagKey(structRegHash, villageHash);
+        check("minecraft:village".equals(tagNames.get(Long.valueOf(villageCkey))),
+            "structure tag name keyed by mtagCustomTagKey");
+        check(!tagNames.containsKey(Long.valueOf(villageHash)),
+            "structure tag name does not pollute bare tagHash slot");
+        byte[] encoded = HostCoreRuntime.encodeMtagV1Named(null, null, null, null, null, tagNames, custom);
+        check(HostCoreRuntime.isValidMtagV1(encoded), "encoded bound structure MTAG passes isValidMtagV1");
     }
 
     private static VirtualPackV2 buildLayeredVpack() {

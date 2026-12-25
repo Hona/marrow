@@ -144,8 +144,15 @@ pub const TAG_KIND_FLUID: u8 = 2u8
 pub const TAG_KIND_ENTITY_TYPE: u8 = 3u8
 /// Standard tag registry kind for biome tags (`data/<ns>/tags/worldgen/biome/`).
 pub const TAG_KIND_BIOME: u8 = 4u8
-/// Number of standard tag registry kinds (`0..=4`).
-pub const TAG_KIND_COUNT: u8 = 5u8
+/// Tag registry kind for structure tags (`data/<ns>/tags/worldgen/structure/`,
+/// `minecraft:worldgen/structure`), matching `WorldRead.chunk_structure_refs` hashes.
+/// Stored in `MTAG` v1 under `MTAG_FLAG_CUSTOM` so the 48-byte `MTAG` v1 header stays unchanged.
+/// On live runs, `Registries.STRUCTURE` is published from the active server `RegistryAccess`
+/// (integrated and dedicated servers); vanilla does not sync `Registries.STRUCTURE` to remote
+/// clients, so remote clients see only mounted `.clot` `MTAG` structure tags.
+pub const TAG_KIND_STRUCTURE: u8 = 5u8
+/// Number of `TAG_KIND_*` tag registry kinds (`0..=5`).
+pub const TAG_KIND_COUNT: u8 = 6u8
 
 /// Exact normalized block-local hit coordinates (`[0.0, 1.0]`) for the active
 /// `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`, or block-targeted `HOOK_ITEM_ACTION`.
@@ -630,7 +637,7 @@ pub struct SimPlacedBlock {
 
 /// One simulated named tag entry in `SimBlockOpsState`.
 pub struct SimNamedTag {
-    /// Standard tag registry kind (`0..=4`).
+    /// Tag registry kind (`TAG_KIND_*`, `0..=5`).
     pub kind: u8
     /// `xxh64(name, 0)`.
     pub tag_hash: u64
@@ -966,7 +973,7 @@ pub fn sim_finish_loot_modify(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> V
     })
 }
 
-/// Registers a simulated named tag (`kind` in `0..=4`, `name` like `"minecraft:planks"`)
+/// Registers a simulated named tag (`kind` in `0..=5`, `name` like `"minecraft:planks"`)
 /// and also populates `Data.tag_has` for every member hash.
 pub fn sim_add_named_tag(s: std.sync.Shared<std.sync.Mutex<SimState>>, kind: u8, name: str, members: [u64]) {
     if kind >= TAG_KIND_COUNT || name.len() == 0u64 {

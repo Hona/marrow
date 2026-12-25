@@ -96,7 +96,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
-import net.minecraft.core.HolderSet;
 import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
@@ -9332,6 +9331,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clientRecipes.clear(ad.runtime);
         }
         if (ad.server == null) {
+            ad.lastTagsClientLevel = null;
+            ad.runtime.clearVanillaTagsMtag();
             ad.clearDynamicRegistryIds();
         }
     }
@@ -11084,6 +11085,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.chunkIngestTouched = false;
         ad.serverTerrainIngestWasActive = false;
         ad.resetDynamicRegistryIdsLocal();
+        ad.lastTagsServer = null;
         if (srv != null) {
             java.nio.file.Path wgCfgDir = ad.runtime.gameDir() != null ? ad.runtime.gameDir() : srv.getServerDirectory();
             Mc264WorldgenConfig wgCfg = Mc264WorldgenConfig.fromGameDir(wgCfgDir, ad.runtime.diagnostics());
@@ -11135,6 +11137,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.publishBlockFactsIfNeeded();
             ad.publishStaticRegistryIdsIfNeeded();
             ad.publishDynamicRegistryIdsIfNeeded(srv.registryAccess(), true);
+            ad.publishVanillaTagsIfNeeded(srv);
             ad.publishWorldSeedIfNeeded(srv.overworld());
             ad.syncServerWorldInfo(srv);
         }
@@ -11168,6 +11171,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.publishBlockFactsIfNeeded();
             ad.publishStaticRegistryIdsIfNeeded();
             ad.publishDynamicRegistryIdsIfNeeded(srv.registryAccess(), true);
+            ad.publishVanillaTagsIfNeeded(srv);
             ad.publishWorldSeedIfNeeded(srv.overworld());
             ad.flushPendingChunkGen(srv, ad.pendingSpawnChunkGen, false);
         } else {
@@ -11431,6 +11435,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         publishBlockFactsIfNeeded();
         publishStaticRegistryIdsIfNeeded();
         publishDynamicRegistryIdsIfNeeded(srv.registryAccess(), true);
+        publishVanillaTagsIfNeeded(srv);
         if (level != null) {
             publishWorldSeedIfNeeded(level);
         }
@@ -11519,6 +11524,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return false;
         }
         publishBlockFactsIfNeeded();
+        MinecraftServer cgSrv = sl.getServer();
+        if (cgSrv != null && cgSrv.isSameThread()) {
+            publishVanillaTagsIfNeeded(cgSrv);
+        }
         publishWorldSeedIfNeeded(sl);
         ChunkPos pos = chunk.getPos();
         int dim = dimensionId(sl);
@@ -12300,6 +12309,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.clientRecipes.clear(ad.runtime);
             }
             if (ad.server == null) {
+                ad.runtime.clearVanillaTagsMtag();
                 ad.clearDynamicRegistryIds();
             }
             ad.clientPlayerOverflow.reset();
@@ -13005,7 +13015,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final byte[] redstoneActionScratch = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
     private boolean warnedNonMarrowRedstoneSet;
     private boolean warnedNonMarrowComparatorSet;
-    private MinecraftServer lastTagsServer;
+    private volatile MinecraftServer lastTagsServer;
     private ClientLevel lastTagsClientLevel;
     private MinecraftServer lastToolsServer;
     private ClientLevel lastToolsClientLevel;
@@ -13027,60 +13037,40 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private Mc264BlockFacts.MiningScratch serverMiningScratch;
     private Mc264BlockFacts.MiningScratch clientMiningScratch;
 
-    private static <T> Map<Long, long[]> collectRegistryTags(Registry<T> reg) {
-        Map<Long, long[]> out = new HashMap<>();
-        if (reg == null) {
-            return out;
-        }
-        reg.getTags().forEach((HolderSet.Named<T> named) -> {
-            Identifier tagId = named.key().location();
-            long tagHash = Xxh64.hash(tagId.toString());
-            int sz = named.size();
-            long[] members = new long[sz];
-            int n = 0;
-            for (int i = 0; i < sz; i++) {
-                Holder<T> h = named.get(i);
-                Optional<ResourceKey<T>> rk = h.unwrapKey();
-                if (rk.isPresent()) {
-                    members[n++] = Xxh64.hash(rk.get().identifier().toString());
-                } else {
-                    Identifier key = reg.getKey(h.value());
-                    if (key != null) {
-                        members[n++] = Xxh64.hash(key.toString());
-                    }
-                }
-            }
-            if (n < members.length) {
-                members = java.util.Arrays.copyOf(members, n);
-            }
-            out.put(Long.valueOf(tagHash), members);
-        });
-        return out;
-    }
-
     private boolean publishVanillaTagsFrom(RegistryAccess access) {
         Map<Long, String> tagNames = new HashMap<>();
         Map<Long, long[]> blocks = Mc264BlockOps.collectRegistryTags(BuiltInRegistries.BLOCK, tagNames);
         Map<Long, long[]> items = Mc264BlockOps.collectRegistryTags(BuiltInRegistries.ITEM, tagNames);
         Map<Long, long[]> fluids = Mc264BlockOps.collectRegistryTags(BuiltInRegistries.FLUID, tagNames);
         Map<Long, long[]> entities = Mc264BlockOps.collectRegistryTags(BuiltInRegistries.ENTITY_TYPE, tagNames);
-        Map<Long, long[]> biomes = access != null
-            ? access.lookup(Registries.BIOME).map(r -> Mc264BlockOps.collectRegistryTags(r, tagNames)).orElse(null)
-            : null;
-        Map<Long, long[]> enchantments = access != null
-            ? access.lookup(Registries.ENCHANTMENT).map(Mc264Adapter::collectRegistryTags).orElse(null)
-            : null;
+        if (blocks == null || items == null || fluids == null || entities == null) {
+            return false;
+        }
+        Map<Long, long[]> biomes = null;
+        if (access != null) {
+            Registry<?> biomeReg = access.lookup(Registries.BIOME).orElse(null);
+            if (biomeReg != null) {
+                biomes = Mc264BlockOps.collectRegistryTags(biomeReg, tagNames);
+                if (biomes == null) {
+                    return false;
+                }
+            }
+        }
+        Map<Long, Map<Long, long[]>> custom = Mc264BlockOps.collectCustomRegistryTags(access, tagNames);
+        if (custom == null) {
+            return false;
+        }
         int total = blocks.size() + items.size() + fluids.size() + entities.size()
-            + (biomes != null ? biomes.size() : 0)
-            + (enchantments != null ? enchantments.size() : 0);
+            + (biomes != null ? biomes.size() : 0);
+        for (Map<Long, long[]> cmap : custom.values()) {
+            total += cmap.size();
+        }
         if (total == 0) {
             return false;
         }
         Mc264CollisionPolicy.onTagsUpdated();
-        Map<Long, Map<Long, long[]>> custom = (enchantments != null && !enchantments.isEmpty())
-            ? Map.of(Long.valueOf(Xxh64.hash("minecraft:enchantment")), enchantments)
-            : null;
-        byte[] mtag = HostCoreRuntime.encodeMtagV1Named(blocks, items, fluids, entities, biomes, tagNames, custom);
+        byte[] mtag = HostCoreRuntime.encodeMtagV1Named(
+            blocks, items, fluids, entities, biomes, tagNames, custom.isEmpty() ? null : custom);
         return runtime.publishVanillaTagsMtag(mtag);
     }
 
@@ -13097,7 +13087,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (level == null || this.server != null || level == lastTagsClientLevel || !runtime.isInitialized()) {
             return;
         }
-        if (BuiltInRegistries.BLOCK.getTags().findAny().isEmpty()) {
+        if (!Mc264BlockOps.hasBoundTags(BuiltInRegistries.BLOCK)) {
             return;
         }
         if (publishVanillaTagsFrom(level.registryAccess())) {
@@ -13820,6 +13810,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.lastToolsServer = null;
             ad.lastRecipesManager = null;
             ad.lastServerResourceManager = null;
+            ad.runtime.clearVanillaTagsMtag();
             ad.runtime.clearVanillaRecipesMrc2();
             ad.clearDynamicRegistryIds();
             ad.damageTypeByHash = null;

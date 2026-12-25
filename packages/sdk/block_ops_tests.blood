@@ -178,6 +178,9 @@ test "data_tag_entries_codec_and_sim_host" {
     let short: [u8; 23] = [0u8; 23]
     assert !encode_tag_entries_req(mut short, TAG_KIND_ITEM, 0u32, 0u32, sample_tag)
     assert decode_tag_entries_req(short).is_none()
+    assert TAG_KIND_STRUCTURE == 5u8 && TAG_KIND_COUNT == 6u8
+    assert encode_tag_entries_req(mut req, TAG_KIND_STRUCTURE, 0u32, 64u32, sample_tag)
+    assert decode_tag_entries_req(req) == .Some((TAG_KIND_STRUCTURE, 0u32, 64u32, sample_tag))
     assert TAG_ENTRIES_WIRE_MAX_CHUNK == 8189u64
     assert REGISTRY_IDS_WIRE_RESP_HDR_BYTES + TAG_ENTRIES_WIRE_MAX_CHUNK * 8u64 <= 65_536u64
 
@@ -199,6 +202,8 @@ test "data_tag_entries_codec_and_sim_host" {
     sim_add_named_tag(s, TAG_KIND_ITEM, "minecraft:planks", [h_hi])
     sim_add_named_tag(s, TAG_KIND_BLOCK, "minecraft:planks", [h_mid])
     sim_add_named_tag(s, TAG_KIND_ITEM, "c:dusts/coal", [])
+    let village_h: u64 = std.hash.xxh64("minecraft:village", 0u64)
+    sim_add_named_tag(s, TAG_KIND_STRUCTURE, "minecraft:village", [h_hi, h_lo, h_hi])
 
     // Kind-less sim_add_tag entries (plus 0u64 sentinel ignored).
     sim_add_tag(s, raw_iron_h, resource.key_from_bits(h_hi))
@@ -228,6 +233,8 @@ test "data_tag_entries_codec_and_sim_host" {
     assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_ITEM, empty_h, mut probe) == 0i64
     assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_ITEM, absent_h, mut probe) == 0i64
     assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_FLUID, planks_h, mut probe) == 0i64
+    assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_STRUCTURE, village_h, mut probe) == 2i64
+    assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_BIOME, village_h, mut probe) == 0i64
     let small: [u64; 5] = [0xDEADu64; 5]
     assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_ITEM, planks_h, mut small) == 3i64
     assert small[0u64] == h_lo && small[1u64] == h_hi && small[2u64] == h_top
@@ -258,8 +265,23 @@ test "data_tag_entries_codec_and_sim_host" {
         assert Data.tag_entries(TAG_KIND_BLOCK, mixed_h, mut mx) == 1i64
         assert mx[0u64] == h_lo
 
-        // Invalid kind and zero tag_hash return -1.
+        // TAG_KIND_STRUCTURE SimHost parity across tag_entries, tag_ids, tag_name, entry_tags, and tag_has.
+        let vil: [u64; 4] = [0u64; 4]
+        assert Data.tag_entries(TAG_KIND_STRUCTURE, village_h, mut vil) == 2i64
+        assert vil[0u64] == h_lo && vil[1u64] == h_hi
+        assert Data.tag_entries(TAG_KIND_STRUCTURE, planks_h, mut probe) == 0i64
+        assert Data.tag_has(village_h, resource.key_from_bits(h_hi))
+        let stb: [u8; 64] = [0u8; 64]
+        let stn: i64 = Data.tag_ids(TAG_KIND_STRUCTURE, mut stb)
+        assert stn > 0i64 && std.bytes.eq(stb[0u64..stn.to_u64()], "minecraft:village\n")
+        let snm: i64 = Data.tag_name(TAG_KIND_STRUCTURE, village_h, mut stb)
+        assert snm > 0i64 && std.bytes.eq(stb[0u64..snm.to_u64()], "minecraft:village")
+        let set: i64 = Data.entry_tags(TAG_KIND_STRUCTURE, h_lo, mut stb)
+        assert set > 0i64 && std.bytes.eq(stb[0u64..set.to_u64()], "minecraft:village\n")
+
+        // Invalid kind (6 and 255) and zero tag_hash return -1.
         assert Data.tag_entries(TAG_KIND_COUNT, planks_h, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
+        assert Data.tag_entries(6u8, planks_h, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
         assert Data.tag_entries(255u8, planks_h, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
         assert Data.tag_entries(TAG_KIND_ITEM, 0u64, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
 
@@ -313,7 +335,7 @@ priv layer TagEntriesMockInvoker(ms: std.sync.Shared<std.sync.Mutex<TagEntriesMo
         let .Some((kind, off_u32, max_u32, tag_hash)) = decode_tag_entries_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        assert kind == TAG_KIND_ITEM
+        assert kind == TAG_KIND_ITEM || kind == TAG_KIND_STRUCTURE
         assert tag_hash == 0xAABB_CCDD_EEFF_0011u64
         let out_len: u64 = out_buf.len()
         let (mode, cnum, total): (u32, u32, u64) = std.sync.Shared.with_mutex<TagEntriesMockState, (u32, u32, u64)>(
@@ -466,9 +488,15 @@ test "bmod_data_tag_entries_chunked_retry_and_validation" {
             bot_reset_mock(ms, 8u32, 3u64)
             assert Data.tag_entries(TAG_KIND_ITEM, th, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
 
+            // TAG_KIND_STRUCTURE (5) forwards through BmodDataLayer; TAG_KIND_COUNT (6) short-circuits.
+            bot_reset_mock(ms, 0u32, 3u64)
+            assert Data.tag_entries(TAG_KIND_STRUCTURE, th, mut probe) == 3i64
+            assert std.sync.Shared.with_mutex<TagEntriesMockState, u32>(ms, |mut st: TagEntriesMockState| -> u32 { st.calls }) == 1u32
+
             // Invalid kind / zero tag_hash short-circuit without invoking vtable.
             bot_reset_mock(ms, 0u32, 3u64)
             assert Data.tag_entries(TAG_KIND_COUNT, th, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
+            assert Data.tag_entries(6u8, th, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
             assert Data.tag_entries(TAG_KIND_ITEM, 0u64, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
             assert std.sync.Shared.with_mutex<TagEntriesMockState, u32>(ms, |mut st: TagEntriesMockState| -> u32 { st.calls }) == 0u32
         }
