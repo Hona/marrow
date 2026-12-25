@@ -6129,6 +6129,30 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_redstone_wire_probe_batch(mut b_sl[0u64], dim, packed_pos, mut out)
     }
+    fn block_entity_nbt(dim: i32, x: i32, y: i32, z: i32, flags: u32, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_entity_nbt(b_sl[0u64], dim, x, y, z, flags, mut out)
+    }
+    fn block_can_survive(dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_can_survive(b_sl[0u64], dim, x, y, z, state_id)
+    }
+    fn block_state_transform(state_id: u32, rotation: u8, mirror: u8) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_state_transform(b_sl[0u64], state_id, rotation, mirror)
+    }
+    fn block_update_shape(dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_update_shape(b_sl[0u64], dim, x, y, z, state_id)
+    }
     fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -7647,6 +7671,24 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_set_pick_item(mut b_sl[0u64], entity_id, item_hash, meta_id)
+    }
+    fn set_block_entity_nbt(dim: i32, x: i32, y: i32, z: i32, flags: u32, nbt_bytes: [u8]) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_set_block_entity_nbt(mut b_sl[0u64], dim, x, y, z, flags, nbt_bytes)
+    }
+    fn roll_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_item_hash: u64, tool_meta_id: u32, flags: u32, mut out: [marrow.LootStack]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_roll_block_loot(b_sl[0u64], dim, x, y, z, state_id, player_id, tool_item_hash, tool_meta_id, flags, mut out)
+    }
+    fn item_set_enchant_filter(item_hash: u64, denied_enchant_hashes: [u64], flags: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_set_enchant_filter(mut b_sl[0u64], item_hash, denied_enchant_hashes, flags)
     }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)

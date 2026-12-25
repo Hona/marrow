@@ -11,8 +11,12 @@ pub const SET_BLOCK_UPDATE_CLIENTS: u32 = 2u32
 pub const SET_BLOCK_KNOWN_SHAPE: u32 = 16u32
 /// `WorldWrite.set_block_flags` bit: suppress block drops (`Block.UPDATE_SUPPRESS_DROPS = 32`).
 pub const SET_BLOCK_SUPPRESS_DROPS: u32 = 32u32
+/// `WorldWrite.set_block_flags` bit: skip `BlockEntity.preRemoveSideEffects` so removed containers do not spill items (`Block.UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS = 256`).
+pub const SET_BLOCK_SKIP_BE_SIDEEFFECTS: u32 = 256u32
+/// `WorldWrite.set_block_flags` bit: skip `Block.onPlace` callback (`Block.UPDATE_SKIP_ON_PLACE = 512`).
+pub const SET_BLOCK_SKIP_ON_PLACE: u32 = 512u32
 /// Bitmask of all allowlisted `SET_BLOCK_*` flags.
-pub const SET_BLOCK_FLAGS_MASK: u32 = SET_BLOCK_UPDATE_NEIGHBORS | SET_BLOCK_UPDATE_CLIENTS | SET_BLOCK_KNOWN_SHAPE | SET_BLOCK_SUPPRESS_DROPS
+pub const SET_BLOCK_FLAGS_MASK: u32 = SET_BLOCK_UPDATE_NEIGHBORS | SET_BLOCK_UPDATE_CLIENTS | SET_BLOCK_KNOWN_SHAPE | SET_BLOCK_SUPPRESS_DROPS | SET_BLOCK_SKIP_BE_SIDEEFFECTS | SET_BLOCK_SKIP_ON_PLACE
 
 /// Vanilla `LevelEvent.SOUND_EXTINGUISH_FIRE` (`1009`).
 pub const LEVEL_EVENT_EXTINGUISH_FIRE: u32 = 1009u32

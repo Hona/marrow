@@ -3321,6 +3321,50 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         }
         bmod_call_bool_str(ctx, abi_vtable.SVC_UI, OP_UI_SET_CLIPBOARD, text)
     }
+    fn get_clipboard(offset: u32, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return CLIPBOARD_ERR_DENIED
+        }
+        let want: u64 = if out.len() < CLIPBOARD_LARGE_MAX_BYTES { out.len() } else { CLIPBOARD_LARGE_MAX_BYTES }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, offset)
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        if want <= 4096u64 {
+            let resp: [u8; 4104] = [0u8; 4104]
+            let rcap: u64 = 8u64 + want
+            let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_UI, OP_UI_GET_CLIPBOARD, req, mut resp[0u64..rcap])
+            if rc < 8i32 { return CLIPBOARD_ERR_DENIED }
+            let written: u64 = rc.to_u64()
+            let total: i64 = wire.get_i64_le(resp, 0u64)
+            if total < 0i64 { return total }
+            let avail: u64 = written - 8u64
+            let n: u64 = if avail < want { avail } else { want }
+            let i: u64 = 0u64
+            while i < n { out[i] = resp[8u64 + i]; i += 1u64 }
+            return total
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(8u64 + want, 0u8)
+        let rm: [u8] = resp.view_of_mut()
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_UI, OP_UI_GET_CLIPBOARD, req, mut rm)
+        if rc < 8i32 { return CLIPBOARD_ERR_DENIED }
+        let written: u64 = rc.to_u64()
+        let rv: [u8] = resp.view_of()
+        let total: i64 = wire.get_i64_le(rv, 0u64)
+        if total < 0i64 { return total }
+        let avail: u64 = written - 8u64
+        let n: u64 = if avail < want { avail } else { want }
+        let i: u64 = 0u64
+        while i < n { out[i] = rv[8u64 + i]; i += 1u64 }
+        total
+    }
+    fn set_clipboard_large(text: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+        let raw: [u8] = text
+        if raw.len() > CLIPBOARD_LARGE_MAX_BYTES || !std.bytes.is_valid_utf8(raw) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_SET_CLIPBOARD_LARGE, raw)
+    }
     fn send_chat(text: str) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
             return false
@@ -7218,6 +7262,76 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         total.to_i64()
     }
+    fn block_entity_nbt(dim: i32, x: i32, y: i32, z: i32, flags: u32, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !be_nbt_flags_valid(flags) {
+            return BE_NBT_ERR_UNAVAILABLE
+        }
+        let want: u64 = if out.len() < BE_NBT_MAX_BYTES { out.len() } else { BE_NBT_MAX_BYTES }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, flags)
+        wire.put_u32_le(mut req, 20u64, want.to_u32())
+        if want <= 4096u64 {
+            let resp: [u8; 4104] = [0u8; 4104]
+            let rcap: u64 = 8u64 + want
+            let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_ENTITY_NBT, req, mut resp[0u64..rcap])
+            if rc < 8i32 { return BE_NBT_ERR_UNAVAILABLE }
+            let written: u64 = rc.to_u64()
+            let total: i64 = wire.get_i64_le(resp, 0u64)
+            if total < 0i64 { return total }
+            let avail: u64 = written - 8u64
+            let n: u64 = if avail < want { avail } else { want }
+            let i: u64 = 0u64
+            while i < n { out[i] = resp[8u64 + i]; i += 1u64 }
+            return total
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(8u64 + want, 0u8)
+        let rm: [u8] = resp.view_of_mut()
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_ENTITY_NBT, req, mut rm)
+        if rc < 8i32 { return BE_NBT_ERR_UNAVAILABLE }
+        let written: u64 = rc.to_u64()
+        let rv: [u8] = resp.view_of()
+        let total: i64 = wire.get_i64_le(rv, 0u64)
+        if total < 0i64 { return total }
+        let avail: u64 = written - 8u64
+        let n: u64 = if avail < want { avail } else { want }
+        let i: u64 = 0u64
+        while i < n { out[i] = rv[8u64 + i]; i += 1u64 }
+        total
+    }
+    fn block_can_survive(dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0u32 }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, state_id)
+        bmod_call_u32(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_CAN_SURVIVE, req)
+    }
+    fn block_state_transform(state_id: u32, rotation: u8, mirror: u8) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !block_state_transform_args_ok(rotation, mirror) {
+            return 0u32
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, state_id)
+        req[4u64] = rotation
+        req[5u64] = mirror
+        bmod_call_u32(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_STATE_TRANSFORM, req)
+    }
+    fn block_update_shape(dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0u32 }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, state_id)
+        bmod_call_u32(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_UPDATE_SHAPE, req)
+    }
     fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 { return 0.0f32 }
         let req: [u8; 16] = [0u8; 16]
@@ -9710,6 +9824,66 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u64_le(mut req, 8u64, item_hash)
         wire.put_u32_le(mut req, 16u64, meta_id)
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_PICK_ITEM, req)
+    }
+    fn set_block_entity_nbt(dim: i32, x: i32, y: i32, z: i32, flags: u32, nbt_bytes: [u8]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || !be_nbt_flags_valid(flags)
+            || nbt_bytes.is_empty()
+            || nbt_bytes.len() > BE_NBT_MAX_BYTES
+        {
+            return false
+        }
+        let total: u64 = 20u64 + nbt_bytes.len()
+        let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let rm: [u8] = req.view_of_mut()
+        wire.put_i32_le(mut rm, 0u64, dim)
+        wire.put_i32_le(mut rm, 4u64, x)
+        wire.put_i32_le(mut rm, 8u64, y)
+        wire.put_i32_le(mut rm, 12u64, z)
+        wire.put_u32_le(mut rm, 16u64, flags)
+        let i: u64 = 0u64
+        while i < nbt_bytes.len() { rm[20u64 + i] = nbt_bytes[i]; i += 1u64 }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_ENTITY_NBT, req.view_of())
+    }
+    fn roll_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_item_hash: u64, tool_meta_id: u32, flags: u32, mut out: [LootStack]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || out.is_empty() || !roll_block_loot_args_ok(tool_meta_id, flags) {
+            return 0u32
+        }
+        let want: u64 = if out.len() < LOOT_MAX_STACKS { out.len() } else { LOOT_MAX_STACKS }
+        let req: [u8; 44] = [0u8; 44]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, state_id)
+        wire.put_u32_le(mut req, 20u64, player_id)
+        wire.put_u64_le(mut req, 24u64, tool_item_hash)
+        wire.put_u32_le(mut req, 32u64, tool_meta_id)
+        wire.put_u32_le(mut req, 36u64, flags)
+        wire.put_u32_le(mut req, 40u64, want.to_u32())
+        let resp: [u8; 4100] = [0u8; 4100]
+        let rcap: u64 = 4u64 + want * LOOT_STACK_WIRE_BYTES
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ROLL_BLOCK_LOOT, req, mut resp[0u64..rcap])
+        if rc < 4i32 { return 0u32 }
+        let n: u64 = rc.to_u64()
+        if n > rcap { return 0u32 }
+        bmod_decode_loot_stacks(resp[0u64..n], want, mut out)
+    }
+    fn item_set_enchant_filter(item_hash: u64, denied_enchant_hashes: [u64], flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !item_enchant_filter_args_ok(item_hash, denied_enchant_hashes, flags) {
+            return false
+        }
+        let req: [u8; 528] = [0u8; 528]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, flags)
+        wire.put_u32_le(mut req, 12u64, denied_enchant_hashes.len().to_u32())
+        let i: u64 = 0u64
+        while i < denied_enchant_hashes.len() {
+            wire.put_u64_le(mut req, 16u64 + i * 8u64, denied_enchant_hashes[i])
+            i += 1u64
+        }
+        let rlen: u64 = 16u64 + denied_enchant_hashes.len() * 8u64
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_SET_ENCHANT_FILTER, req[0u64..rlen])
     }
 }
 

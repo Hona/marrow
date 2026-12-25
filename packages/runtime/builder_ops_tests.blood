@@ -1,0 +1,79 @@
+namespace runtime
+
+test "builder_ops vtable capability, side, active-screen, and operator-BE gating" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let fresh: HostBridge = HostBridge.new()
+        fresh.sim.builder_ops.be_nbt.push(marrow.SimBeNbtEntry {
+            dim: 0i32,
+            pos64: marrow.rwe_pack_pos(1i32, 64i32, 1i32),
+            op_only: true,
+            bytes: [0x0Au8, 0u8, 0u8, 0u8],
+        })
+        rt_slot_put<HostBridge>(bh, move fresh)
+        let in_addr: u64 = sys.SysC.msys_mem_alloc_zero(1024u64)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(1024u64)
+        defer {
+            sys.SysC.msys_mem_free(in_addr)
+            sys.SysC.msys_mem_free(out_addr)
+            let _drop: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let ui_s: u32 = abi_vtable.SVC_UI
+        let wr_s: u32 = abi_vtable.SVC_WORLD_READ
+        let ww_s: u32 = abi_vtable.SVC_WORLD_WRITE
+
+        // 1. OP_UI_GET_CLIPBOARD requires both .Hud (SVC_BIT_UI) and .Input (SVC_BIT_INPUT).
+        let creq: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut creq, 4u64, 16u32)
+        sys.SysC.msys_mem_write(in_addr, creq)
+        assert svc_dispatch_with_handles(ui_s, abi_vtable.SVC_BIT_UI, fl, 0u64, 0u32, marrow.OP_UI_GET_CLIPBOARD, in_addr, 8u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ui_s, abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_INPUT, fl, 0u64, 0u32, marrow.OP_UI_GET_CLIPBOARD, in_addr, 8u32, out_addr, 64u32, 0u64, bh) == 8i32
+
+        // 2. BE_NBT_ALLOW_OPERATOR fails closed without SVC_BIT_ADMIN, succeeds with SVC_BIT_ADMIN.
+        let nreq: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut nreq, 4u64, 1i32)
+        wire.put_i32_le(mut nreq, 8u64, 64i32)
+        wire.put_i32_le(mut nreq, 12u64, 1i32)
+        wire.put_u32_le(mut nreq, 16u64, marrow.BE_NBT_ALLOW_OPERATOR)
+        wire.put_u32_le(mut nreq, 20u64, 16u32)
+        sys.SysC.msys_mem_write(in_addr, nreq)
+        let r8: [u8; 8] = [0u8; 8]
+        assert svc_dispatch_with_handles(wr_s, abi_vtable.SVC_BIT_WORLD_READ, fl, 0u64, 0u32, marrow.OP_WR_BLOCK_ENTITY_NBT, in_addr, 24u32, out_addr, 64u32, 0u64, bh) == 8i32
+        sys.SysC.msys_mem_copy(out_addr, mut r8)
+        assert wire.get_i64_le(r8, 0u64) == marrow.BE_NBT_ERR_UNAVAILABLE
+        assert svc_dispatch_with_handles(wr_s, abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_ADMIN, fl, 0u64, 0u32, marrow.OP_WR_BLOCK_ENTITY_NBT, in_addr, 24u32, out_addr, 64u32, 0u64, bh) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut r8)
+        assert wire.get_i64_le(r8, 0u64) == 4i64
+
+        // 3. Live client hook: BE NBT denied, clipboard read returns -1 when no MarrowScreen is open.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_headless_sim = false
+            sl[0u64].frame_addr = in_addr
+            sl[0u64].is_server_hook = false
+            sl[0u64].marrow_screen_open = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_dispatch_with_handles(wr_s, abi_vtable.SVC_BIT_WORLD_READ, fl, 0u64, 0u32, marrow.OP_WR_BLOCK_ENTITY_NBT, in_addr, 24u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ww_s, abi_vtable.SVC_BIT_WORLD_WRITE, fl, 0u64, 0u32, marrow.OP_WW_SET_BLOCK_ENTITY_NBT, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, creq)
+        assert svc_dispatch_with_handles(ui_s, abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_INPUT, fl, 0u64, 0u32, marrow.OP_UI_GET_CLIPBOARD, in_addr, 8u32, out_addr, 64u32, 0u64, bh) == 8i32
+        sys.SysC.msys_mem_copy(out_addr, mut r8)
+        assert wire.get_i64_le(r8, 0u64) == marrow.CLIPBOARD_ERR_DENIED
+
+        // 4. Live server hook: clipboard ops denied.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_dispatch_with_handles(ui_s, abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_INPUT, fl, 0u64, 0u32, marrow.OP_UI_GET_CLIPBOARD, in_addr, 8u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ui_s, abi_vtable.SVC_BIT_UI, fl, 0u64, 0u32, marrow.OP_UI_SET_CLIPBOARD_LARGE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}

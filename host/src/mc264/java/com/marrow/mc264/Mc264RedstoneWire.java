@@ -182,7 +182,7 @@ public final class Mc264RedstoneWire {
             case HostCallCodec.HC_REDSTONE_WIRE_PROBE_BOX -> hcProbeBox(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_REDSTONE_WIRE_PROBE_BATCH -> hcProbeBatch(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_REDSTONE_WIRE_SET_MODE -> hcSetMode(ad, in, inLen, out, outCap);
-            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+            default -> Mc264BlockEntityNbt.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
 

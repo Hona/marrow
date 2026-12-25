@@ -1,0 +1,668 @@
+namespace runtime
+
+// Runtime bridge for Pillar L PR 2 (Building Gadgets 2 server/clipboard/block ops):
+// - `HC_BLOCK_ENTITY_NBT_GET = 123` / `HC_BLOCK_ENTITY_NBT_SET = 124` (chunked <= 256 KiB, up to 2 MiB)
+// - `HC_BLOCK_CAN_SURVIVE = 125`, `HC_BLOCK_STATE_TRANSFORM = 126`, `HC_BLOCK_UPDATE_SHAPE = 127`
+// - `HC_ROLL_BLOCK_LOOT = 128`, `HC_ITEM_SET_ENCHANT_FILTER = 129`
+// - `SYNC_OP_CLIPBOARD_GET = 211`, `SYNC_OP_CLIPBOARD_SET = 212` (client-only, chunked <= 256 KiB, up to 2 MiB)
+
+/// Synchronous host-call opcode: `WorldRead.block_entity_nbt` (chunked, server-only).
+pub const HC_BLOCK_ENTITY_NBT_GET: u32 = 123u32
+/// Synchronous host-call opcode: `WorldWrite.set_block_entity_nbt` (chunked, server-only).
+pub const HC_BLOCK_ENTITY_NBT_SET: u32 = 124u32
+/// Synchronous host-call opcode: `WorldRead.block_can_survive` (common).
+pub const HC_BLOCK_CAN_SURVIVE: u32 = 125u32
+/// Synchronous host-call opcode: `WorldRead.block_state_transform` (common).
+pub const HC_BLOCK_STATE_TRANSFORM: u32 = 126u32
+/// Synchronous host-call opcode: `WorldRead.block_update_shape` (common).
+pub const HC_BLOCK_UPDATE_SHAPE: u32 = 127u32
+/// Synchronous host-call opcode: `WorldWrite.roll_block_loot` (server-only).
+pub const HC_ROLL_BLOCK_LOOT: u32 = 128u32
+/// Synchronous host-call opcode: `WorldWrite.item_set_enchant_filter` (server-only).
+pub const HC_ITEM_SET_ENCHANT_FILTER: u32 = 129u32
+
+/// Synchronous client-only host-call opcode: `Ui.get_clipboard` (chunked, active-`MarrowScreen` gated).
+pub const SYNC_OP_CLIPBOARD_GET: u32 = 211u32
+/// Synchronous client-only host-call opcode: `Ui.set_clipboard_large` (chunked, up to 2 MiB).
+pub const SYNC_OP_CLIPBOARD_SET: u32 = 212u32
+
+/// Per-upcall chunk size (`256 KiB`), strictly below `FfmNativeBackend.SYNC_MAX_BYTES` (`1 MiB`).
+priv const BUILDER_SYNC_CHUNK_BYTES: u64 = 262_144u64
+
+/// Returns `true` when `op` is a Pillar L PR 2 `Ui` clipboard opcode.
+pub fn rt_is_ui_builder_op(op: u32) -> bool {
+    op == marrow.OP_UI_GET_CLIPBOARD || op == marrow.OP_UI_SET_CLIPBOARD_LARGE
+}
+
+/// Returns `true` when `op` is a Pillar L PR 2 `WorldRead` opcode.
+pub fn rt_is_wr_builder_op(op: u32) -> bool {
+    op == marrow.OP_WR_BLOCK_ENTITY_NBT
+        || op == marrow.OP_WR_BLOCK_CAN_SURVIVE
+        || op == marrow.OP_WR_BLOCK_STATE_TRANSFORM
+        || op == marrow.OP_WR_BLOCK_UPDATE_SHAPE
+}
+
+/// Returns `true` when `op` is a Pillar L PR 2 `WorldWrite` opcode.
+pub fn rt_is_ww_builder_op(op: u32) -> bool {
+    op == marrow.OP_WW_SET_BLOCK_ENTITY_NBT
+        || op == marrow.OP_WW_ROLL_BLOCK_LOOT
+        || op == marrow.OP_WW_ITEM_SET_ENCHANT_FILTER
+}
+
+priv fn bo_reply_i64(out_ptr: u64, out_cap: u32, val: i64) -> i32 needs { sys.SysC } {
+    if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let buf: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut buf, 0u64, val)
+    sys.SysC.msys_mem_write(out_ptr, buf)
+    8i32
+}
+
+priv fn bo_reply_u32(out_ptr: u64, out_cap: u32, val: u32) -> i32 needs { sys.SysC } {
+    if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let buf: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut buf, 0u64, val)
+    sys.SysC.msys_mem_write(out_ptr, buf)
+    4i32
+}
+
+priv fn bo_be_nbt_get_live_to_addr(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    flags: u32,
+    dst_addr: u64,
+    want: u64,
+) -> (i64, u64) needs { sys.SysC } {
+    let req: [u8; 40] = [0u8; 40]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u32_le(mut req, 16u64, flags)
+    let first_want: u64 = if want < BUILDER_SYNC_CHUNK_BYTES { want } else { BUILDER_SYNC_CHUNK_BYTES }
+    wire.put_u32_le(mut req, 20u64, 0u32)
+    wire.put_u32_le(mut req, 24u64, first_want.to_u32())
+    wire.put_u32_le(mut req, 28u64, 0u32)
+    wire.put_u64_le(mut req, 32u64, 0u64)
+    let buf_cap: u64 = 16u64 + first_want
+    let resp: Vec<u8> = Vec.filled<u8>(buf_cap, 0u8)
+    let rm0: [u8] = resp.view_of_mut()
+    let rc0: i32 = rt_host_sync_call_read(b, HC_BLOCK_ENTITY_NBT_GET, req, mut rm0)
+    if rc0 < 16i32 { return (marrow.BE_NBT_ERR_UNAVAILABLE, 0u64) }
+    let total: i64 = wire.get_i64_le(resp.view_of(), 0u64)
+    let gen: u64 = wire.get_u64_le(resp.view_of(), 8u64)
+    if total < 0i64 { return (total, 0u64) }
+    let total_u: u64 = total.to_u64()
+    if total_u > marrow.BE_NBT_MAX_BYTES { return (marrow.BE_NBT_ERR_TOO_LARGE, 0u64) }
+    let target: u64 = if want < total_u { want } else { total_u }
+    let got0: u64 = rc0.to_u64() - 16u64
+    let n0: u64 = if got0 < target { got0 } else { target }
+    if n0 > 0u64 && dst_addr != 0u64 {
+        sys.SysC.msys_mem_write(dst_addr, resp.view_of()[16u64..(16u64 + n0)])
+    }
+    let copied: u64 = n0
+    while copied < target {
+        let rem: u64 = target - copied
+        let cw: u64 = if rem < BUILDER_SYNC_CHUNK_BYTES { rem } else { BUILDER_SYNC_CHUNK_BYTES }
+        wire.put_u32_le(mut req, 20u64, copied.to_u32())
+        wire.put_u32_le(mut req, 24u64, cw.to_u32())
+        wire.put_u64_le(mut req, 32u64, gen)
+        let rmk: [u8] = resp.view_of_mut()
+        let rck: i32 = rt_host_sync_call_read(b, HC_BLOCK_ENTITY_NBT_GET, req, mut rmk[0u64..(16u64 + cw)])
+        if rck < 16i32 { return (marrow.BE_NBT_ERR_UNAVAILABLE, 0u64) }
+        let tk: i64 = wire.get_i64_le(resp.view_of(), 0u64)
+        let gk: u64 = wire.get_u64_le(resp.view_of(), 8u64)
+        if tk < 0i64 { return (tk, 0u64) }
+        if tk != total || gk != gen { return (marrow.BE_NBT_ERR_CHANGED, 0u64) }
+        let gotk: u64 = rck.to_u64() - 16u64
+        if gotk == 0u64 { return (marrow.BE_NBT_ERR_CHANGED, 0u64) }
+        let nk: u64 = if gotk < rem { gotk } else { rem }
+        if dst_addr != 0u64 {
+            sys.SysC.msys_mem_write(dst_addr + copied, resp.view_of()[16u64..(16u64 + nk)])
+        }
+        copied += nk
+    }
+    (total, copied)
+}
+
+priv fn bo_be_nbt_set_live_from_addr(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    flags: u32,
+    src_addr: u64,
+    total: u64,
+) -> bool needs { sys.SysC } {
+    if total == 0u64 || total > marrow.BE_NBT_MAX_BYTES { return false }
+    let max_c: u64 = if total < BUILDER_SYNC_CHUNK_BYTES { total } else { BUILDER_SYNC_CHUNK_BYTES }
+    let req: Vec<u8> = Vec.filled<u8>(28u64 + max_c, 0u8)
+    let out: [u8; 1] = [0u8; 1]
+    let off: u64 = 0u64
+    while off < total {
+        let rem: u64 = total - off
+        let cw: u64 = if rem < BUILDER_SYNC_CHUNK_BYTES { rem } else { BUILDER_SYNC_CHUNK_BYTES }
+        let rm: [u8] = req.view_of_mut()
+        wire.put_i32_le(mut rm, 0u64, dim)
+        wire.put_i32_le(mut rm, 4u64, x)
+        wire.put_i32_le(mut rm, 8u64, y)
+        wire.put_i32_le(mut rm, 12u64, z)
+        wire.put_u32_le(mut rm, 16u64, flags)
+        wire.put_u32_le(mut rm, 20u64, off.to_u32())
+        wire.put_u32_le(mut rm, 24u64, total.to_u32())
+        sys.SysC.msys_mem_copy(src_addr + off, mut rm[28u64..(28u64 + cw)])
+        out[0u64] = 0u8
+        let rc: i32 = rt_host_sync_call_mut(b, HC_BLOCK_ENTITY_NBT_SET, req.view_of()[0u64..(28u64 + cw)], mut out)
+        if rc < 1i32 || out[0u64] == 0u8 { return false }
+        off += cw
+    }
+    true
+}
+
+priv fn rtw_block_entity_nbt(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, flags: u32, mut out: [u8]) -> i64 needs { sys.SysC } {
+    if !marrow.be_nbt_flags_valid(flags) { return marrow.BE_NBT_ERR_UNAVAILABLE }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return marrow.BE_NBT_ERR_UNAVAILABLE }
+        let (rc, cp): (i64, Vec<u8>) = marrow.sim_be_nbt_get_locked(b.sim.builder_ops, dim, x, y, z, flags, true, out.len())
+        let i: u64 = 0u64
+        while i < cp.len() && i < out.len() { out[i] = cp[i]; i += 1u64 }
+        return rc
+    }
+    if !b.is_server_hook { return marrow.BE_NBT_ERR_UNAVAILABLE }
+    let want: u64 = if out.len() < marrow.BE_NBT_MAX_BYTES { out.len() } else { marrow.BE_NBT_MAX_BYTES }
+    if want == 0u64 {
+        let (t, _c): (i64, u64) = bo_be_nbt_get_live_to_addr(b, dim, x, y, z, flags, 0u64, 0u64)
+        return t
+    }
+    let tmp: u64 = sys.SysC.msys_mem_alloc_zero(want)
+    if tmp == 0u64 { return marrow.BE_NBT_ERR_UNAVAILABLE }
+    defer sys.SysC.msys_mem_free(tmp)
+    let (t, c): (i64, u64) = bo_be_nbt_get_live_to_addr(b, dim, x, y, z, flags, tmp, want)
+    if t >= 0i64 && c > 0u64 {
+        sys.SysC.msys_mem_copy(tmp, mut out[0u64..c])
+    }
+    t
+}
+
+priv fn rtw_set_block_entity_nbt(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, flags: u32, nbt_bytes: [u8]) -> bool needs { sys.SysC } {
+    if !marrow.be_nbt_flags_valid(flags) || nbt_bytes.is_empty() || nbt_bytes.len() > marrow.BE_NBT_MAX_BYTES {
+        return false
+    }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_be_nbt_set_locked(mut b.sim.builder_ops, dim, x, y, z, flags, true, nbt_bytes)
+    }
+    if !b.is_server_hook || b.sim_cmd_mode != SIM_CMD_LIVE { return false }
+    let tmp: u64 = sys.SysC.msys_mem_alloc_zero(nbt_bytes.len())
+    if tmp == 0u64 { return false }
+    defer sys.SysC.msys_mem_free(tmp)
+    sys.SysC.msys_mem_write(tmp, nbt_bytes)
+    bo_be_nbt_set_live_from_addr(b, dim, x, y, z, flags, tmp, nbt_bytes.len())
+}
+
+priv fn rtw_block_can_survive(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32 needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        return marrow.sim_block_can_survive_locked(b.sim.builder_ops, dim, x, y, z, state_id)
+    }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u32_le(mut req, 16u64, state_id)
+    let out: [u8; 4] = [0u8; 4]
+    let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_CAN_SURVIVE, req, mut out)
+    if rc < 4i32 { return 0u32 }
+    wire.get_u32_le(out, 0u64) & marrow.BLOCK_CHECK_MASK
+}
+
+priv fn rtw_block_state_transform(b: HostBridge, state_id: u32, rotation: u8, mirror: u8) -> u32 needs { sys.SysC } {
+    if !marrow.block_state_transform_args_ok(rotation, mirror) { return 0u32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        return marrow.sim_block_state_transform_locked(b.sim.builder_ops, state_id, rotation, mirror)
+    }
+    let req: [u8; 8] = [0u8; 8]
+    wire.put_u32_le(mut req, 0u64, state_id)
+    req[4u64] = rotation
+    req[5u64] = mirror
+    let out: [u8; 4] = [0u8; 4]
+    let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_STATE_TRANSFORM, req, mut out)
+    if rc < 4i32 { return 0u32 }
+    wire.get_u32_le(out, 0u64)
+}
+
+priv fn rtw_block_update_shape(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32 needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        return b.sim.builder_ops.shape_updates.lookup(state_id) ?? state_id
+    }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u32_le(mut req, 16u64, state_id)
+    let out: [u8; 4] = [0u8; 4]
+    let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_UPDATE_SHAPE, req, mut out)
+    if rc < 4i32 { return 0u32 }
+    wire.get_u32_le(out, 0u64)
+}
+
+priv fn rtw_roll_block_loot(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    player_id: u32,
+    tool_item_hash: u64,
+    tool_meta_id: u32,
+    flags: u32,
+    mut out: [marrow.LootStack],
+) -> u32 needs { sys.SysC } {
+    if out.is_empty() || !marrow.roll_block_loot_args_ok(tool_meta_id, flags) { return 0u32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        let items: Vec<marrow.LootStack> = marrow.sim_roll_block_loot_locked(b.sim.builder_ops, state_id, tool_meta_id, flags, out.len())
+        let i: u64 = 0u64
+        while i < items.len() && i < out.len() { out[i] = items[i]; i += 1u64 }
+        return items.len().to_u32()
+    }
+    if !b.is_server_hook { return 0u32 }
+    let want: u64 = if out.len() < marrow.LOOT_MAX_STACKS { out.len() } else { marrow.LOOT_MAX_STACKS }
+    let req: [u8; 44] = [0u8; 44]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u32_le(mut req, 16u64, state_id)
+    wire.put_u32_le(mut req, 20u64, player_id)
+    wire.put_u64_le(mut req, 24u64, tool_item_hash)
+    wire.put_u32_le(mut req, 32u64, tool_meta_id)
+    wire.put_u32_le(mut req, 36u64, flags)
+    wire.put_u32_le(mut req, 40u64, want.to_u32())
+    let resp: [u8; 4100] = [0u8; 4100]
+    let rcap: u64 = 4u64 + want * marrow.LOOT_STACK_WIRE_BYTES
+    let rc: i32 = rt_host_sync_call_mut(b, HC_ROLL_BLOCK_LOOT, req, mut resp[0u64..rcap])
+    if rc < 4i32 { return 0u32 }
+    let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+    let avail: u64 = (rc.to_u64() - 4u64) / marrow.LOOT_STACK_WIRE_BYTES
+    let n0: u64 = if cnt < avail { cnt } else { avail }
+    let n: u64 = if n0 < want { n0 } else { want }
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = 4u64 + i * marrow.LOOT_STACK_WIRE_BYTES
+        out[i] = marrow.decode_loot_stack(resp[off..(off + marrow.LOOT_STACK_WIRE_BYTES)]) ?? marrow.loot_stack_empty()
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+priv fn rtw_item_set_enchant_filter(mut b: HostBridge, item_hash: u64, denied: [u64], flags: u32) -> bool needs { sys.SysC } {
+    if !marrow.item_enchant_filter_args_ok(item_hash, denied, flags) { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_item_set_enchant_filter_locked(mut b.sim.builder_ops, item_hash, denied, flags)
+    }
+    if !b.is_server_hook || b.sim_cmd_mode != SIM_CMD_LIVE { return false }
+    let req: [u8; 528] = [0u8; 528]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, flags)
+    wire.put_u32_le(mut req, 12u64, denied.len().to_u32())
+    let i: u64 = 0u64
+    while i < denied.len() {
+        wire.put_u64_le(mut req, 16u64 + i * 8u64, denied[i])
+        i += 1u64
+    }
+    let out: [u8; 1] = [0u8; 1]
+    let rlen: u64 = 16u64 + denied.len() * 8u64
+    let rc: i32 = rt_host_sync_call_mut(b, HC_ITEM_SET_ENCHANT_FILTER, req[0u64..rlen], mut out)
+    rc >= 1i32 && out[0u64] != 0u8
+}
+
+/// Raw vtable dispatcher for `Ui.get_clipboard` and `Ui.set_clipboard_large`.
+priv fn rt_dispatch_ui_builder_raw(
+    bh: u64,
+    granted_caps: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    if op == marrow.OP_UI_GET_CLIPBOARD && (granted_caps & abi_vtable.SVC_BIT_INPUT) == 0u64 {
+        note_denied_service(bh, mod_slot, abi_vtable.SVC_INPUT)
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+    if op == marrow.OP_UI_GET_CLIPBOARD {
+        if in_len != 8u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let offset: u64 = wire.get_u32_le(req, 0u64).to_u64()
+        let want_raw: u64 = wire.get_u32_le(req, 4u64).to_u64()
+        let cap_rem: u64 = out_cap.to_u64() - 8u64
+        let want0: u64 = if want_raw < marrow.CLIPBOARD_LARGE_MAX_BYTES { want_raw } else { marrow.CLIPBOARD_LARGE_MAX_BYTES }
+        let want: u64 = if want0 < cap_rem { want0 } else { cap_rem }
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !rt_bridge_has_marrow_screen(b_sl[0u64]) {
+            return bo_reply_i64(out_ptr, out_cap, marrow.CLIPBOARD_ERR_DENIED)
+        }
+        if fn_addr == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) || !b_sl[0u64].sim.builder_ops.allow_clipboard_read {
+                return bo_reply_i64(out_ptr, out_cap, marrow.CLIPBOARD_ERR_DENIED)
+            }
+            let raw: [u8] = b_sl[0u64].sim.clipboard
+            if raw.len() > marrow.CLIPBOARD_LARGE_MAX_BYTES {
+                return bo_reply_i64(out_ptr, out_cap, marrow.CLIPBOARD_ERR_TOO_LARGE)
+            }
+            let avail: u64 = if offset < raw.len() { raw.len() - offset } else { 0u64 }
+            let n: u64 = if want < avail { want } else { avail }
+            let _h: i32 = bo_reply_i64(out_ptr, out_cap, raw.len().to_i64())
+            if n > 0u64 {
+                sys.SysC.msys_mem_write(out_ptr + 8u64, raw[offset..(offset + n)])
+            }
+            return (8u64 + n).to_i32()
+        }
+        let first_w: u64 = if want < BUILDER_SYNC_CHUNK_BYTES { want } else { BUILDER_SYNC_CHUNK_BYTES }
+        let resp: Vec<u8> = Vec.filled<u8>(8u64 + first_w, 0u8)
+        let sreq: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut sreq, 0u64, offset.to_u32())
+        wire.put_u32_le(mut sreq, 4u64, first_w.to_u32())
+        let rm0: [u8] = resp.view_of_mut()
+        let rc0: i32 = rt_host_sync_call_read(b_sl[0u64], SYNC_OP_CLIPBOARD_GET, sreq, mut rm0)
+        if rc0 < 8i32 {
+            return bo_reply_i64(out_ptr, out_cap, marrow.CLIPBOARD_ERR_DENIED)
+        }
+        let total: i64 = wire.get_i64_le(resp.view_of(), 0u64)
+        if total < 0i64 {
+            return bo_reply_i64(out_ptr, out_cap, total)
+        }
+        let total_u: u64 = total.to_u64()
+        let avail: u64 = if offset < total_u { total_u - offset } else { 0u64 }
+        let target: u64 = if want < avail { want } else { avail }
+        let got0: u64 = rc0.to_u64() - 8u64
+        let n0: u64 = if got0 < target { got0 } else { target }
+        if n0 > 0u64 {
+            sys.SysC.msys_mem_write(out_ptr + 8u64, resp.view_of()[8u64..(8u64 + n0)])
+        }
+        let copied: u64 = n0
+        while copied < target {
+            let rem: u64 = target - copied
+            let cw: u64 = if rem < BUILDER_SYNC_CHUNK_BYTES { rem } else { BUILDER_SYNC_CHUNK_BYTES }
+            wire.put_u32_le(mut sreq, 0u64, (offset + copied).to_u32())
+            wire.put_u32_le(mut sreq, 4u64, cw.to_u32())
+            let rmk: [u8] = resp.view_of_mut()
+            let rck: i32 = rt_host_sync_call_read(b_sl[0u64], SYNC_OP_CLIPBOARD_GET, sreq, mut rmk[0u64..(8u64 + cw)])
+            if rck < 8i32 {
+                return bo_reply_i64(out_ptr, out_cap, marrow.CLIPBOARD_ERR_DENIED)
+            }
+            let tk: i64 = wire.get_i64_le(resp.view_of(), 0u64)
+            if tk < 0i64 {
+                return bo_reply_i64(out_ptr, out_cap, tk)
+            }
+            let gotk: u64 = rck.to_u64() - 8u64
+            if gotk == 0u64 { break }
+            let nk: u64 = if gotk < rem { gotk } else { rem }
+            sys.SysC.msys_mem_write(out_ptr + 8u64 + copied, resp.view_of()[8u64..(8u64 + nk)])
+            copied += nk
+        }
+        let _h: i32 = bo_reply_i64(out_ptr, out_cap, total)
+        return (8u64 + copied).to_i32()
+    }
+    if op == marrow.OP_UI_SET_CLIPBOARD_LARGE {
+        let total: u64 = in_len.to_u64()
+        if total > marrow.CLIPBOARD_LARGE_MAX_BYTES {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if fn_addr == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) {
+                return svc_reply_bool(out_ptr, out_cap, false)
+            }
+            let raw: Vec<u8> = Vec.filled<u8>(total, 0u8)
+            if total > 0u64 {
+                let rm: [u8] = raw.view_of_mut()
+                sys.SysC.msys_mem_copy(in_ptr, mut rm)
+            }
+            let s: str = try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => return svc_reply_bool(out_ptr, out_cap, false) }
+            b_sl[0u64].sim.clipboard = move s
+            return svc_reply_bool(out_ptr, out_cap, true)
+        }
+        let ack: [u8; 1] = [0u8; 1]
+        if total == 0u64 {
+            let hdr: [u8; 8] = [0u8; 8]
+            let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_CLIPBOARD_SET, hdr, mut ack)
+            return svc_reply_bool(out_ptr, out_cap, rc >= 1i32 && ack[0u64] != 0u8)
+        }
+        let max_c: u64 = if total < BUILDER_SYNC_CHUNK_BYTES { total } else { BUILDER_SYNC_CHUNK_BYTES }
+        let req: Vec<u8> = Vec.filled<u8>(8u64 + max_c, 0u8)
+        let off: u64 = 0u64
+        while off < total {
+            let rem: u64 = total - off
+            let cw: u64 = if rem < BUILDER_SYNC_CHUNK_BYTES { rem } else { BUILDER_SYNC_CHUNK_BYTES }
+            let rm: [u8] = req.view_of_mut()
+            wire.put_u32_le(mut rm, 0u64, off.to_u32())
+            wire.put_u32_le(mut rm, 4u64, total.to_u32())
+            sys.SysC.msys_mem_copy(in_ptr + off, mut rm[8u64..(8u64 + cw)])
+            ack[0u64] = 0u8
+            let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_CLIPBOARD_SET, req.view_of()[0u64..(8u64 + cw)], mut ack)
+            if rc < 1i32 || ack[0u64] == 0u8 {
+                return svc_reply_bool(out_ptr, out_cap, false)
+            }
+            off += cw
+        }
+        return svc_reply_bool(out_ptr, out_cap, true)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+/// Raw vtable dispatcher for Pillar L PR 2 `WorldRead` opcodes.
+priv fn rt_dispatch_wr_builder_raw(
+    bh: u64,
+    granted_caps: u64,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if op == marrow.OP_WR_BLOCK_ENTITY_NBT {
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if in_len != 24u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 24] = [0u8; 24]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let dim: i32 = wire.get_i32_le(req, 0u64)
+        let x: i32 = wire.get_i32_le(req, 4u64)
+        let y: i32 = wire.get_i32_le(req, 8u64)
+        let z: i32 = wire.get_i32_le(req, 12u64)
+        let flags: u32 = wire.get_u32_le(req, 16u64)
+        let want_raw: u64 = wire.get_u32_le(req, 20u64).to_u64()
+        if !marrow.be_nbt_flags_valid(flags) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let has_admin: bool = (granted_caps & abi_vtable.SVC_BIT_ADMIN) != 0u64
+        if (flags & marrow.BE_NBT_ALLOW_OPERATOR) != 0u32 && !has_admin {
+            return bo_reply_i64(out_ptr, out_cap, marrow.BE_NBT_ERR_UNAVAILABLE)
+        }
+        let cap_rem: u64 = out_cap.to_u64() - 8u64
+        let want0: u64 = if want_raw < marrow.BE_NBT_MAX_BYTES { want_raw } else { marrow.BE_NBT_MAX_BYTES }
+        let want: u64 = if want0 < cap_rem { want0 } else { cap_rem }
+        let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+        if fn_addr == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) {
+                return bo_reply_i64(out_ptr, out_cap, marrow.BE_NBT_ERR_UNAVAILABLE)
+            }
+            let (rc, cp): (i64, Vec<u8>) = marrow.sim_be_nbt_get_locked(b_sl[0u64].sim.builder_ops, dim, x, y, z, flags, has_admin, want)
+            let _h: i32 = bo_reply_i64(out_ptr, out_cap, rc)
+            if rc >= 0i64 && cp.len() > 0u64 {
+                sys.SysC.msys_mem_write(out_ptr + 8u64, cp.view_of())
+            }
+            return (8u64 + (if rc >= 0i64 { cp.len() } else { 0u64 })).to_i32()
+        }
+        let (total, copied): (i64, u64) = bo_be_nbt_get_live_to_addr(b_sl[0u64], dim, x, y, z, flags, out_ptr + 8u64, want)
+        let _h: i32 = bo_reply_i64(out_ptr, out_cap, total)
+        return (8u64 + (if total >= 0i64 { copied } else { 0u64 })).to_i32()
+    }
+    if op == marrow.OP_WR_BLOCK_CAN_SURVIVE || op == marrow.OP_WR_BLOCK_UPDATE_SHAPE {
+        if in_len != 20u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 20] = [0u8; 20]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let dim: i32 = wire.get_i32_le(req, 0u64)
+        let x: i32 = wire.get_i32_le(req, 4u64)
+        let y: i32 = wire.get_i32_le(req, 8u64)
+        let z: i32 = wire.get_i32_le(req, 12u64)
+        let sid: u32 = wire.get_u32_le(req, 16u64)
+        let v: u32 = if op == marrow.OP_WR_BLOCK_CAN_SURVIVE {
+            rtw_block_can_survive(b_sl[0u64], dim, x, y, z, sid)
+        } else {
+            rtw_block_update_shape(b_sl[0u64], dim, x, y, z, sid)
+        }
+        return bo_reply_u32(out_ptr, out_cap, v)
+    }
+    if op == marrow.OP_WR_BLOCK_STATE_TRANSFORM {
+        if in_len != 8u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let sid: u32 = wire.get_u32_le(req, 0u64)
+        let rot: u8 = req[4u64]
+        let mir: u8 = req[5u64]
+        if req[6u64] != 0u8 || req[7u64] != 0u8 || !marrow.block_state_transform_args_ok(rot, mir) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let v: u32 = rtw_block_state_transform(b_sl[0u64], sid, rot, mir)
+        return bo_reply_u32(out_ptr, out_cap, v)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+/// Raw vtable dispatcher for Pillar L PR 2 `WorldWrite` opcodes.
+priv fn rt_dispatch_ww_builder_raw(
+    bh: u64,
+    granted_caps: u64,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_WW_SET_BLOCK_ENTITY_NBT {
+        if in_len <= 20u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let nbt_len: u64 = (in_len - 20u32).to_u64()
+        if nbt_len > marrow.BE_NBT_MAX_BYTES { return svc_reply_bool(out_ptr, out_cap, false) }
+        let hdr: [u8; 20] = [0u8; 20]
+        sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+        let dim: i32 = wire.get_i32_le(hdr, 0u64)
+        let x: i32 = wire.get_i32_le(hdr, 4u64)
+        let y: i32 = wire.get_i32_le(hdr, 8u64)
+        let z: i32 = wire.get_i32_le(hdr, 12u64)
+        let flags: u32 = wire.get_u32_le(hdr, 16u64)
+        if !marrow.be_nbt_flags_valid(flags) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let has_admin: bool = (granted_caps & abi_vtable.SVC_BIT_ADMIN) != 0u64
+        if (flags & marrow.BE_NBT_ALLOW_OPERATOR) != 0u32 && !has_admin {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+        if fn_addr == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) { return svc_reply_bool(out_ptr, out_cap, false) }
+            let raw: Vec<u8> = Vec.filled<u8>(nbt_len, 0u8)
+            let rm: [u8] = raw.view_of_mut()
+            sys.SysC.msys_mem_copy(in_ptr + 20u64, mut rm)
+            let ok: bool = marrow.sim_be_nbt_set_locked(mut b_sl[0u64].sim.builder_ops, dim, x, y, z, flags, has_admin, raw.view_of())
+            return svc_reply_bool(out_ptr, out_cap, ok)
+        }
+        if b_sl[0u64].sim_cmd_mode != SIM_CMD_LIVE { return svc_reply_bool(out_ptr, out_cap, false) }
+        let ok: bool = bo_be_nbt_set_live_from_addr(b_sl[0u64], dim, x, y, z, flags, in_ptr + 20u64, nbt_len)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_ROLL_BLOCK_LOOT {
+        if in_len != 44u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 44] = [0u8; 44]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let state_id: u32 = wire.get_u32_le(req, 16u64)
+        let tool_meta: u32 = wire.get_u32_le(req, 32u64)
+        let flags: u32 = wire.get_u32_le(req, 36u64)
+        let want_raw: u64 = wire.get_u32_le(req, 40u64).to_u64()
+        if !marrow.roll_block_loot_args_ok(tool_meta, flags) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let cap_slots: u64 = (out_cap.to_u64() - 4u64) / marrow.LOOT_STACK_WIRE_BYTES
+        let want0: u64 = if want_raw < marrow.LOOT_MAX_STACKS { want_raw } else { marrow.LOOT_MAX_STACKS }
+        let want: u64 = if want0 < cap_slots { want0 } else { cap_slots }
+        if want == 0u64 { return bo_reply_u32(out_ptr, out_cap, 0u32) }
+        let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+        if fn_addr == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) { return bo_reply_u32(out_ptr, out_cap, 0u32) }
+            let items: Vec<marrow.LootStack> = marrow.sim_roll_block_loot_locked(b_sl[0u64].sim.builder_ops, state_id, tool_meta, flags, want)
+            let resp: [u8; 4100] = [0u8; 4100]
+            wire.put_u32_le(mut resp, 0u64, items.len().to_u32())
+            let i: u64 = 0u64
+            while i < items.len() {
+                let off: u64 = 4u64 + i * marrow.LOOT_STACK_WIRE_BYTES
+                let _e: bool = marrow.encode_loot_stack(mut resp[off..(off + marrow.LOOT_STACK_WIRE_BYTES)], items[i])
+                i += 1u64
+            }
+            let nbytes: u64 = 4u64 + items.len() * marrow.LOOT_STACK_WIRE_BYTES
+            sys.SysC.msys_mem_write(out_ptr, resp[0u64..nbytes])
+            return nbytes.to_i32()
+        }
+        wire.put_u32_le(mut req, 40u64, want.to_u32())
+        let resp: [u8; 4100] = [0u8; 4100]
+        let rcap: u64 = 4u64 + want * marrow.LOOT_STACK_WIRE_BYTES
+        let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], HC_ROLL_BLOCK_LOOT, req, mut resp[0u64..rcap])
+        if rc < 4i32 { return bo_reply_u32(out_ptr, out_cap, 0u32) }
+        let nbytes: u64 = rc.to_u64()
+        sys.SysC.msys_mem_write(out_ptr, resp[0u64..nbytes])
+        return rc
+    }
+    if op == marrow.OP_WW_ITEM_SET_ENCHANT_FILTER {
+        if in_len < 16u32 || in_len > 528u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let payload: u64 = (in_len - 16u32).to_u64()
+        if (payload % 8u64) != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 528] = [0u8; 528]
+        let ilen: u64 = in_len.to_u64()
+        sys.SysC.msys_mem_copy(in_ptr, mut req[0u64..ilen])
+        let item_hash: u64 = wire.get_u64_le(req, 0u64)
+        let flags: u32 = wire.get_u32_le(req, 8u64)
+        let count: u64 = wire.get_u32_le(req, 12u64).to_u64()
+        if count * 8u64 != payload || count > marrow.ENCH_FILTER_MAX_HASHES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let hashes: [u64; 64] = [0u64; 64]
+        let i: u64 = 0u64
+        while i < count {
+            hashes[i] = wire.get_u64_le(req, 16u64 + i * 8u64)
+            i += 1u64
+        }
+        if !marrow.item_enchant_filter_args_ok(item_hash, hashes[0u64..count], flags) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = rtw_item_set_enchant_filter(mut b_sl[0u64], item_hash, hashes[0u64..count], flags)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}

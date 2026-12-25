@@ -1,0 +1,124 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn builder_ops_zero_alloc_validators() {
+    assert SET_BLOCK_SKIP_BE_SIDEEFFECTS == 256u32
+    assert SET_BLOCK_SKIP_ON_PLACE == 512u32
+    assert (SET_BLOCK_FLAGS_MASK & (SET_BLOCK_SKIP_BE_SIDEEFFECTS | SET_BLOCK_SKIP_ON_PLACE))
+        == (SET_BLOCK_SKIP_BE_SIDEEFFECTS | SET_BLOCK_SKIP_ON_PLACE)
+    assert be_nbt_flags_valid(0u32)
+    assert be_nbt_flags_valid(BE_NBT_INCLUDE_COMPONENTS | BE_NBT_ALLOW_OPERATOR)
+    assert !be_nbt_flags_valid(4u32)
+    assert block_state_transform_args_ok(BLOCK_ROT_CCW_90, BLOCK_MIRROR_FRONT_BACK)
+    assert !block_state_transform_args_ok(4u8, 0u8)
+    assert !block_state_transform_args_ok(0u8, 3u8)
+    assert roll_block_loot_args_ok(0u32, ROLL_LOOT_FLAGS_MASK)
+    assert !roll_block_loot_args_ok(META_ID_INVALID, 0u32)
+    assert !roll_block_loot_args_ok(0u32, 8u32)
+    assert item_enchant_filter_args_ok(1u64, [2u64, 3u64], ENCH_DENY_PRIMARY | ENCH_DENY_SUPPORTED)
+    assert !item_enchant_filter_args_ok(0u64, [2u64], ENCH_DENY_PRIMARY)
+    assert !item_enchant_filter_args_ok(1u64, [0u64], ENCH_DENY_PRIMARY)
+    assert !item_enchant_filter_args_ok(1u64, [2u64], 4u32)
+
+    // GAP-ED-01: Creative mining flags & mutual-exclusion validation.
+    let ov: BlockMiningOverride = BlockMiningOverride {
+        kind: MINING_KIND_BLOCK,
+        flags: MINING_FLAG_CREATIVE_MINE_FRONT | MINING_FLAG_CREATIVE_NO_BREAK_SIDE | MINING_FLAG_KEEP_HARDNESS,
+        min_tool_tier: 0u8,
+        min_perm_level: 0u8,
+        value: 0.0f32,
+        block_hash: 42u64,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+    }
+    assert block_mining_override_valid(ov)
+    let bad_f: BlockMiningOverride = ov
+    bad_f.flags = MINING_FLAG_CREATIVE_MINE_FRONT | MINING_FLAG_CREATIVE_NO_BREAK_FRONT
+    assert !block_mining_override_valid(bad_f)
+    let bad_s: BlockMiningOverride = ov
+    bad_s.flags = MINING_FLAG_CREATIVE_MINE_SIDE | MINING_FLAG_CREATIVE_NO_BREAK_SIDE
+    assert !block_mining_override_valid(bad_s)
+    let bad_pos: BlockMiningOverride = ov
+    bad_pos.kind = MINING_KIND_POS
+    assert !block_mining_override_valid(bad_pos)
+
+    // GAP-ED-02: Runtime container-nesting flags & ITEM_FLAG_NO_CONTAINER_NEST.
+    assert ITEM_RT_ALLOW_CONTAINER_NEST == 4u8
+    assert ITEM_RT_DENY_CONTAINER_NEST == 8u8
+    assert ITEM_RT_RESET_CONTAINER_NEST == 16u8
+    assert ITEM_RT_MASK == 31u8
+    assert item_runtime_props_args_ok(1u64, ITEM_RT_ALLOW_CONTAINER_NEST, 0i32)
+    assert item_runtime_props_args_ok(1u64, ITEM_RT_DENY_CONTAINER_NEST | ITEM_RT_ENABLED, 0i32)
+    assert item_runtime_props_args_ok(1u64, ITEM_RT_RESET_CONTAINER_NEST, 0i32)
+    assert !item_runtime_props_args_ok(1u64, ITEM_RT_ALLOW_CONTAINER_NEST | ITEM_RT_DENY_CONTAINER_NEST, 0i32)
+    assert !item_runtime_props_args_ok(1u64, ITEM_RT_ALLOW_CONTAINER_NEST | ITEM_RT_RESET_CONTAINER_NEST, 0i32)
+    assert ITEM_FLAG_NO_CONTAINER_NEST == (1u32 << 21u32)
+    assert ITEM_FLAG_MASK == 0x003F_FFFFu32
+}
+
+test "builder_ops validators and SimHost round-trips (BG2 + ED)" {
+    builder_ops_zero_alloc_validators()
+    let s = sim_new()
+    defer sim_close(move s)
+
+    let sample_nbt: [u8; 4] = [0x0Au8, 0x00u8, 0x00u8, 0x00u8]
+    sim_set_block_entity_nbt(s, 0i32, 1i32, 64i32, 2i32, false, sample_nbt)
+    sim_set_block_entity_nbt(s, 0i32, 9i32, 64i32, 9i32, true, sample_nbt)
+    sim_set_block_state_transform(s, 100u32, BLOCK_ROT_CW_90, BLOCK_MIRROR_NONE, 101u32)
+    sim_set_block_update_shape(s, 200u32, 205u32)
+    sim_set_roll_block_loot(s, 300u32, false, [LootStack { item_hash: 11u64, count: 1u32, meta_id: 0u32 }])
+    sim_set_roll_block_loot(s, 300u32, true, [LootStack { item_hash: 22u64, count: 2u32, meta_id: 5u32 }])
+
+    let big: str = ""
+    let i: u64 = 0u64
+    while i < 2000u64 { big.push("0123456789"); i += 1u64 } // 20,000 B (> 16 KiB CLIPBOARD_MAX_BYTES)
+
+    provide { SimHost(s) } {
+        // BE NBT probe, read, write, and op-only refusal.
+        let empty: [u8; 0] = []
+        assert WorldRead.block_entity_nbt(0i32, 1i32, 64i32, 2i32, BE_NBT_INCLUDE_COMPONENTS, mut empty) == 4i64
+        let nbuf: [u8; 16] = [0u8; 16]
+        assert WorldRead.block_entity_nbt(0i32, 1i32, 64i32, 2i32, BE_NBT_INCLUDE_COMPONENTS, mut nbuf) == 4i64
+        assert nbuf[0u64] == 0x0Au8
+        assert WorldRead.block_entity_nbt(0i32, 9i32, 64i32, 9i32, 0u32, mut nbuf) == BE_NBT_ERR_UNAVAILABLE
+        assert !WorldWrite.set_block_entity_nbt(0i32, 9i32, 64i32, 9i32, 0u32, sample_nbt)
+        assert WorldWrite.set_block_entity_nbt(0i32, 2i32, 64i32, 2i32, BE_NBT_INCLUDE_COMPONENTS, sample_nbt)
+        assert WorldRead.block_entity_nbt(0i32, 2i32, 64i32, 2i32, 0u32, mut nbuf) == 4i64
+        assert WorldWrite.set_block_flags(0i32, 1i32, 64i32, 2i32, 0u32, SET_BLOCK_UPDATE_CLIENTS | SET_BLOCK_SKIP_BE_SIDEEFFECTS)
+
+        // Large clipboard set + chunked get + denial.
+        assert !Ui.set_clipboard(big)
+        assert Ui.set_clipboard_large(big)
+        let cbuf: [u8; 10] = [0u8; 10]
+        assert Ui.get_clipboard(19995u32, mut cbuf) == 20000i64
+        assert cbuf[0u64] == '5' && cbuf[4u64] == '9'
+
+        // Block queries & roll_block_loot.
+        let m_ow: u32 = WorldRead.block_can_survive(0i32, 0i32, 64i32, 0i32, 100u32)
+        assert block_check_can_survive(m_ow) && !block_check_water_evaporates(m_ow)
+        let m_ne: u32 = WorldRead.block_can_survive(-1i32, 0i32, 64i32, 0i32, 100u32)
+        assert block_check_water_evaporates(m_ne)
+        assert WorldRead.block_state_transform(100u32, BLOCK_ROT_CW_90, BLOCK_MIRROR_NONE) == 101u32
+        assert WorldRead.block_update_shape(0i32, 0i32, 64i32, 0i32, 200u32) == 205u32
+
+        let lout: [LootStack; 4] = [loot_stack_empty(); 4]
+        assert WorldWrite.roll_block_loot(0i32, 0i32, 64i32, 0i32, 300u32, 0u32, 0u64, 0u32, 0u32, mut lout) == 1u32
+        assert lout[0u64].item_hash == 11u64
+        assert WorldWrite.roll_block_loot(0i32, 0i32, 64i32, 0i32, 300u32, 0u32, 0u64, 0u32, ROLL_LOOT_FORCE_SILK_TOUCH, mut lout) == 1u32
+        assert lout[0u64].item_hash == 22u64 && lout[0u64].count == 2u32 && lout[0u64].meta_id == 5u32
+
+        // Enchant filter & runtime container nest.
+        assert WorldWrite.item_set_enchant_filter(77u64, [88u64], ENCH_DENY_PRIMARY)
+        assert WorldWrite.item_set_enchant_filter(77u64, [], 0u32)
+        assert WorldWrite.item_set_runtime_props(77u64, ITEM_RT_ALLOW_CONTAINER_NEST, 0i32, true)
+        assert !WorldWrite.item_set_runtime_props(77u64, ITEM_RT_ALLOW_CONTAINER_NEST | ITEM_RT_DENY_CONTAINER_NEST, 0i32, true)
+    }
+
+    sim_set_clipboard_read_allowed(s, false)
+    provide { SimHost(s) } {
+        let cbuf: [u8; 4] = [0u8; 4]
+        assert Ui.get_clipboard(0u32, mut cbuf) == CLIPBOARD_ERR_DENIED
+    }
+}

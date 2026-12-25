@@ -79,8 +79,20 @@ pub const MINING_FLAG_CLEAR: u8 = 1u8 << 0u8
 pub const MINING_FLAG_SET_TIER: u8 = 1u8 << 1u8
 /// `BlockMiningOverride.flags`: apply `min_perm_level` (`0..=4`); players below it get `0.0` destroy progress.
 pub const MINING_FLAG_SET_PERM: u8 = 1u8 << 2u8
+/// `BlockMiningOverride.flags` (`MINING_KIND_BLOCK`): front face uses survival-speed hold-to-mine in Creative mode.
+pub const MINING_FLAG_CREATIVE_MINE_FRONT: u8 = 1u8 << 3u8
+/// `BlockMiningOverride.flags` (`MINING_KIND_BLOCK`): non-front faces use survival-speed hold-to-mine in Creative mode.
+pub const MINING_FLAG_CREATIVE_MINE_SIDE: u8 = 1u8 << 4u8
+/// `BlockMiningOverride.flags` (`MINING_KIND_BLOCK`): front face suppresses Creative instant break and clamps progress to `0.0` (mutually exclusive with `MINING_FLAG_CREATIVE_MINE_FRONT`).
+pub const MINING_FLAG_CREATIVE_NO_BREAK_FRONT: u8 = 1u8 << 5u8
+/// `BlockMiningOverride.flags` (`MINING_KIND_BLOCK`): non-front faces suppress Creative instant break and clamp progress to `0.0` (mutually exclusive with `MINING_FLAG_CREATIVE_MINE_SIDE`).
+pub const MINING_FLAG_CREATIVE_NO_BREAK_SIDE: u8 = 1u8 << 6u8
+/// `BlockMiningOverride.flags` (`MINING_KIND_BLOCK`): preserve the block's default hardness instead of replacing it with `value`.
+pub const MINING_FLAG_KEEP_HARDNESS: u8 = 1u8 << 7u8
+/// Bitmask of `MINING_KIND_BLOCK`-only Creative mining and hardness-keep bits (`3..7`).
+pub const MINING_FLAG_BLOCK_ONLY_MASK: u8 = MINING_FLAG_CREATIVE_MINE_FRONT | MINING_FLAG_CREATIVE_MINE_SIDE | MINING_FLAG_CREATIVE_NO_BREAK_FRONT | MINING_FLAG_CREATIVE_NO_BREAK_SIDE | MINING_FLAG_KEEP_HARDNESS
 /// Bitmask of all valid `MINING_FLAG_*` bits.
-pub const MINING_FLAGS_MASK: u8 = MINING_FLAG_CLEAR | MINING_FLAG_SET_TIER | MINING_FLAG_SET_PERM
+pub const MINING_FLAGS_MASK: u8 = MINING_FLAG_CLEAR | MINING_FLAG_SET_TIER | MINING_FLAG_SET_PERM | MINING_FLAG_BLOCK_ONLY_MASK
 
 /// Server-side block lifecycle or dispenser-target event read via `WorldWrite.block_event()` inside `on_block_event()`.
 @derive(Copy, Eq)
@@ -277,6 +289,17 @@ pub fn block_mining_override_valid(ov: BlockMiningOverride) -> bool {
     if (ov.flags & (0xFFu8 ^ MINING_FLAGS_MASK)) != 0u8 { return false }
     if ov.min_tool_tier > 4u8 || ov.min_perm_level > 4u8 { return false }
     if ov.kind == MINING_KIND_BLOCK && ov.block_hash == 0u64 { return false }
+    if ov.kind == MINING_KIND_POS && (ov.flags & MINING_FLAG_BLOCK_ONLY_MASK) != 0u8 { return false }
+    if (ov.flags & (MINING_FLAG_CREATIVE_MINE_FRONT | MINING_FLAG_CREATIVE_NO_BREAK_FRONT))
+        == (MINING_FLAG_CREATIVE_MINE_FRONT | MINING_FLAG_CREATIVE_NO_BREAK_FRONT)
+    {
+        return false
+    }
+    if (ov.flags & (MINING_FLAG_CREATIVE_MINE_SIDE | MINING_FLAG_CREATIVE_NO_BREAK_SIDE))
+        == (MINING_FLAG_CREATIVE_MINE_SIDE | MINING_FLAG_CREATIVE_NO_BREAK_SIDE)
+    {
+        return false
+    }
     if (ov.flags & MINING_FLAG_CLEAR) == 0u8 {
         let bits: u32 = ov.value.to_bits()
         if (bits & 0x7F80_0000u32) == 0x7F80_0000u32 { return false }

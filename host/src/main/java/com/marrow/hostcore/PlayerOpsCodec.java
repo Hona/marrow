@@ -260,7 +260,12 @@ public final class PlayerOpsCodec {
     /** {@link #SYNC_OP_ITEM_SET_RUNTIME_PROPS} mask bit 1: update {@code isEnabled}. */
     public static final int ITEM_RT_ENABLED = 1 << 1;
     /** Valid mask bits for {@link #SYNC_OP_ITEM_SET_RUNTIME_PROPS}. */
-    public static final int ITEM_RT_MASK = ITEM_RT_USE_DURATION | ITEM_RT_ENABLED;
+    public static final int ITEM_RT_ALLOW_CONTAINER_NEST = 1 << 2;
+    public static final int ITEM_RT_DENY_CONTAINER_NEST = 1 << 3;
+    public static final int ITEM_RT_RESET_CONTAINER_NEST = 1 << 4;
+    public static final int ITEM_RT_CONTAINER_NEST_MASK =
+        ITEM_RT_ALLOW_CONTAINER_NEST | ITEM_RT_DENY_CONTAINER_NEST | ITEM_RT_RESET_CONTAINER_NEST;
+    public static final int ITEM_RT_MASK = ITEM_RT_USE_DURATION | ITEM_RT_ENABLED | ITEM_RT_CONTAINER_NEST_MASK;
     /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 0: override {@code MAX_STACK_SIZE}. */
     public static final int ITEM_DEFAULT_MAX_STACK = 1;
     /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 1: override {@code FOOD}. */

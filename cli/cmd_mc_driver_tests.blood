@@ -1830,3 +1830,14 @@ test "cli_mc_driver_find_java_follows_symlinks" {
         }
     }
 }
+test "mc_driver_log_file_tail and child_died formatting" {
+    assert mc_driver_log_file_tail("", 5u64) == ""
+    assert mc_driver_log_file_tail("  \n\n  ", 5u64) == ""
+    let sample: str = "line1\n\n  line2  \nline3\nline4\n"
+    assert mc_driver_log_file_tail(sample, 2u64) == "line3 | line4"
+    assert mc_driver_log_file_tail(sample, 10u64) == "line1 | line2 | line3 | line4"
+    let msg: str = mc_driver_format_child_died(1234u64, 7u64, "latest.log: boom")
+    assert msg.contains("pid=1234") && msg.contains("7 remaining") && msg.contains("latest.log: boom")
+    let msg_empty: str = mc_driver_format_child_died(9u64, 0u64, "")
+    assert !msg_empty.contains("log tail")
+}

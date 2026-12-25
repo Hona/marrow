@@ -288,6 +288,60 @@ public final class Mc264CraftBlockOps {
         return f;
     }
 
+    private record ActiveMineTarget(long pos64, Direction face) {}
+    private static final ThreadLocal<ActiveMineTarget> ACTIVE_MINE_TARGET = new ThreadLocal<>();
+
+    /** Records the last face queried during Creative block-break filtering on the current thread. */
+    static void setActiveMineFace(BlockPos pos, Direction dir) {
+        if (pos == null || dir == null) {
+            ACTIVE_MINE_TARGET.remove();
+        } else {
+            ACTIVE_MINE_TARGET.set(new ActiveMineTarget(pos.asLong(), dir));
+        }
+    }
+
+    /** Resolves the front face of a {@link BlockState} using {@code face}, {@code FACING}, or {@code HORIZONTAL_FACING}. */
+    static Direction resolveFrontFace(BlockState state) {
+        if (state == null) return null;
+        for (net.minecraft.world.level.block.state.properties.Property<?> prop : state.getProperties()) {
+            if ("face".equals(prop.getName())) {
+                Object val = state.getValue(prop);
+                String name = val instanceof net.minecraft.util.StringRepresentable sr
+                    ? sr.getSerializedName()
+                    : String.valueOf(val);
+                if ("floor".equalsIgnoreCase(name)) return Direction.UP;
+                if ("ceiling".equalsIgnoreCase(name)) return Direction.DOWN;
+                break;
+            }
+        }
+        if (state.hasProperty(BlockStateProperties.FACING)) {
+            return state.getValue(BlockStateProperties.FACING);
+        }
+        if (state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+            return state.getValue(BlockStateProperties.HORIZONTAL_FACING);
+        }
+        return null;
+    }
+
+    /** Returns {@code CREATIVE_BREAK} (0), {@code CREATIVE_MINE} (1), or {@code CREATIVE_NO_BREAK} (2) for {@code (state, dir)}. */
+    static int creativeBreakMode(HostCoreRuntime rt, BlockState state, Direction dir) {
+        if (rt == null || !rt.hasCreativeMiningOverrides() || state == null || dir == null) {
+            return HostCoreRuntime.CREATIVE_BREAK;
+        }
+        Block block = state.getBlock();
+        if (!(block instanceof MarrowBlockBases.MarrowBlockRef)) {
+            return HostCoreRuntime.CREATIVE_BREAK;
+        }
+        Identifier id = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block);
+        if (id == null) return HostCoreRuntime.CREATIVE_BREAK;
+        HostCoreRuntime.BlockMiningOverride bov = rt.getBlockMiningOverride(com.marrow.hostcore.Xxh64.hash(id.toString()));
+        if (bov == null || !bov.hasCreativeMode()) {
+            return HostCoreRuntime.CREATIVE_BREAK;
+        }
+        Direction front = resolveFrontFace(state);
+        return (front != null && front == dir) ? bov.creativeFrontMode() : bov.creativeSideMode();
+    }
+
     /** Evaluates runtime per-block and per-position overrides for {@link MarrowBlock#getDestroyProgress}. */
     static float computeDestroyProgress(
         HostCoreRuntime rt,
@@ -310,8 +364,18 @@ public final class Mc264CraftBlockOps {
             if (bov != null && bov.hasPerm() && perm < bov.minPermLevel()) return 0.0f;
             if (pov != null && pov.hasPerm() && perm < pov.minPermLevel()) return 0.0f;
         }
+        if (bov != null && bov.hasCreativeMode() && player.getAbilities().instabuild && pos != null) {
+            ActiveMineTarget amt = ACTIVE_MINE_TARGET.get();
+            if (amt != null && amt.pos64() == pos.asLong()) {
+                Direction front = resolveFrontFace(state);
+                int mode = (front != null && front == amt.face()) ? bov.creativeFrontMode() : bov.creativeSideMode();
+                if (mode == HostCoreRuntime.CREATIVE_NO_BREAK) {
+                    return 0.0f;
+                }
+            }
+        }
         float prog = defaultProgress;
-        if (bov != null) {
+        if (bov != null && !bov.keepHardness()) {
             float h = bov.hardness();
             if (h < 0.0f) return 0.0f;
             if (h == 0.0f) {
@@ -321,6 +385,15 @@ public final class Mc264CraftBlockOps {
                     ? meetsToolTier(player, state, bov.minToolTier())
                     : player.hasCorrectToolForDrops(state);
                 int div = correct ? 30 : 100;
+                prog = player.getDestroySpeed(state) / h / (float) div;
+            }
+        } else if (bov != null && bov.hasTier() && level != null && pos != null) {
+            float h = state.getDestroySpeed(level, pos);
+            if (h < 0.0f) return 0.0f;
+            if (h == 0.0f) {
+                prog = 1.0f;
+            } else {
+                int div = meetsToolTier(player, state, bov.minToolTier()) ? 30 : 100;
                 prog = player.getDestroySpeed(state) / h / (float) div;
             }
         }
@@ -511,12 +584,23 @@ public final class Mc264CraftBlockOps {
         boolean hasPerm = (flags & HostCallCodec.MINING_FLAG_SET_PERM) != 0;
         if (kind == HostCallCodec.MINING_KIND_BLOCK) {
             if (blockHash == 0L || (!clear && !Float.isFinite(val))) return HostCallCodec.HC_ERR_BAD_ARG;
+            boolean mineF = (flags & HostCallCodec.MINING_FLAG_CREATIVE_MINE_FRONT) != 0;
+            boolean noBrkF = (flags & HostCallCodec.MINING_FLAG_CREATIVE_NO_BREAK_FRONT) != 0;
+            boolean mineS = (flags & HostCallCodec.MINING_FLAG_CREATIVE_MINE_SIDE) != 0;
+            boolean noBrkS = (flags & HostCallCodec.MINING_FLAG_CREATIVE_NO_BREAK_SIDE) != 0;
+            if ((mineF && noBrkF) || (mineS && noBrkS)) return HostCallCodec.HC_ERR_BAD_ARG;
+            int frontMode = noBrkF ? HostCoreRuntime.CREATIVE_NO_BREAK
+                : (mineF ? HostCoreRuntime.CREATIVE_MINE : HostCoreRuntime.CREATIVE_BREAK);
+            int sideMode = noBrkS ? HostCoreRuntime.CREATIVE_NO_BREAK
+                : (mineS ? HostCoreRuntime.CREATIVE_MINE : HostCoreRuntime.CREATIVE_BREAK);
+            boolean keepHardness = (flags & HostCallCodec.MINING_FLAG_KEEP_HARDNESS) != 0;
             rt.setBlockMiningOverride(blockHash, clear ? null
-                : new HostCoreRuntime.BlockMiningOverride(val, tier, perm, hasTier, hasPerm));
+                : new HostCoreRuntime.BlockMiningOverride(val, tier, perm, hasTier, hasPerm, frontMode, sideMode, keepHardness));
             out[0] = 1;
             return 1;
         }
         if (kind == HostCallCodec.MINING_KIND_POS) {
+            if ((flags & HostCallCodec.MINING_FLAG_BLOCK_ONLY_MASK) != 0) return HostCallCodec.HC_ERR_BAD_ARG;
             if (!clear && (!Float.isFinite(val) || val < 0.0f)) return HostCallCodec.HC_ERR_BAD_ARG;
             rt.setPosMiningOverride(dim, x, y, z, clear ? null
                 : new HostCoreRuntime.PosMiningOverride(val, perm, hasPerm));

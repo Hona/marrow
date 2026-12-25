@@ -42,6 +42,8 @@ public class MarrowBlockItem extends BlockItem {
     private final ItemDisplay.BarDef barDef;
     private volatile int useDurationOverride = -1;
     private volatile boolean runtimeEnabled = true;
+    /** 0 = static default, 1 = force allow, 2 = force deny. */
+    private volatile byte containerNestOverride;
     private volatile boolean noReequipAnim;
     private long cachedItemHash;
 
@@ -126,7 +128,14 @@ public class MarrowBlockItem extends BlockItem {
 
     @Override
     public boolean canFitInsideContainerItems() {
+        byte ov = this.containerNestOverride;
+        if (ov == 1) return true;
+        if (ov == 2) return false;
         return canNestInContainers;
+    }
+
+    byte containerNestOverride() {
+        return this.containerNestOverride;
     }
 
     @Override
@@ -212,11 +221,19 @@ public class MarrowBlockItem extends BlockItem {
         if ((mask & com.marrow.hostcore.PlayerOpsCodec.ITEM_RT_ENABLED) != 0) {
             this.runtimeEnabled = enabled;
         }
+        if ((mask & com.marrow.hostcore.PlayerOpsCodec.ITEM_RT_ALLOW_CONTAINER_NEST) != 0) {
+            this.containerNestOverride = 1;
+        } else if ((mask & com.marrow.hostcore.PlayerOpsCodec.ITEM_RT_DENY_CONTAINER_NEST) != 0) {
+            this.containerNestOverride = 2;
+        } else if ((mask & com.marrow.hostcore.PlayerOpsCodec.ITEM_RT_RESET_CONTAINER_NEST) != 0) {
+            this.containerNestOverride = 0;
+        }
     }
 
     void resetRuntimeProps() {
         this.useDurationOverride = -1;
         this.runtimeEnabled = true;
+        this.containerNestOverride = 0;
     }
 
     @Override

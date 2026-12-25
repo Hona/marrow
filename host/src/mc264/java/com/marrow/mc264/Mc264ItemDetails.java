@@ -604,6 +604,9 @@ final class Mc264ItemDetails {
                 stack, net.minecraft.world.item.enchantment.EnchantmentEffectComponents.PREVENT_EQUIPMENT_DROP)) {
             flags |= ItemDetailsCodec.FLAG_PREVENT_EQUIPMENT_DROP;
         }
+        if (!stack.getItem().canFitInsideContainerItems() || Mc264ItemComponents.isBlockedFromContainer(stack)) {
+            flags |= ItemDetailsCodec.FLAG_NO_CONTAINER_NEST;
+        }
         Holder<BlockTransformer> transformer = stack.get(DataComponents.BLOCK_TRANSFORMER);
         if (transformer != null) {
             if (transformer.is(BlockTransformers.SHOVEL)) {

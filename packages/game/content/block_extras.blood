@@ -46,8 +46,10 @@ pub const MBLX_PROJECTILE_HIT_EVENT: u32 = 1u32 << 15u32
 pub const MBLX_NEIGHBOR_EVENT: u32 = 1u32 << 16u32
 /// `MBLX` flag: set `BlockBehaviour.Properties.instrument(NoteBlockInstrument.BASS)`.
 pub const MBLX_INSTRUMENT_BASS: u32 = 1u32 << 17u32
+/// `MBLX` flag: return `1.0f` from `MarrowBlock.getShadeBrightness` so the block casts no dark AO shadow underneath.
+pub const MBLX_FULL_SHADE_BRIGHTNESS: u32 = 1u32 << 18u32
 /// Bitmask of all defined `MBLX_*` flags.
-pub const MBLX_FLAGS_MASK: u32 = (1u32 << 18u32) - 1u32
+pub const MBLX_FLAGS_MASK: u32 = (1u32 << 19u32) - 1u32
 
 /// `BlockExtras.push_reaction`: keep the default `MarrowBlock` rule (`IMMOVEABLE` unless `BLK_TICKLESS`).
 pub const PUSH_DEFAULT: u8 = 0u8

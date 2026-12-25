@@ -1,0 +1,381 @@
+namespace marrow
+
+// Builder & block-entity SDK primitives (Pillar L PR 2):
+// - `WorldRead.block_entity_nbt` / `WorldWrite.set_block_entity_nbt` (server-only, up to 2 MiB)
+// - `Ui.get_clipboard` / `Ui.set_clipboard_large` (client-only, up to 2 MiB, active-screen gated)
+// - `WorldRead.block_can_survive` (with `EnvironmentAttributes.WATER_EVAPORATES`),
+//   `WorldRead.block_state_transform`, `WorldRead.block_update_shape`
+// - `WorldWrite.roll_block_loot` (synchronous, snapshotted tool, zero world mutation)
+// - `WorldWrite.item_set_enchant_filter` (per-item enchantment exclusion for Marrow items)
+
+/// Maximum uncompressed binary NBT payload size for `block_entity_nbt` / `set_block_entity_nbt` (`2 MiB`).
+pub const BE_NBT_MAX_BYTES: u64 = 2_097_152u64
+/// `block_entity_nbt` / `set_block_entity_nbt` flag: include `DataComponent`s (`saveWithoutMetadata` / `loadWithComponents`).
+pub const BE_NBT_INCLUDE_COMPONENTS: u32 = 1u32 << 0u32
+/// `block_entity_nbt` / `set_block_entity_nbt` flag: permit operator-only `BlockEntity` types (`onlyOpCanSetNbt()`); requires `.Host` (`Admin`).
+pub const BE_NBT_ALLOW_OPERATOR: u32 = 1u32 << 1u32
+/// Bitmask of all valid `BE_NBT_*` flags.
+pub const BE_NBT_FLAGS_MASK: u32 = BE_NBT_INCLUDE_COMPONENTS | BE_NBT_ALLOW_OPERATOR
+
+/// Return code from `block_entity_nbt` / `Ui.get_clipboard`: missing, unloaded, denied, or unavailable.
+pub const BE_NBT_ERR_UNAVAILABLE: i64 = -1i64
+/// Return code from `block_entity_nbt` / `Ui.get_clipboard`: payload exceeds the `2 MiB` cap.
+pub const BE_NBT_ERR_TOO_LARGE: i64 = -2i64
+/// Return code from `block_entity_nbt`: snapshot changed mid-chunk transfer.
+pub const BE_NBT_ERR_CHANGED: i64 = -3i64
+
+/// Maximum UTF-8 byte length for `Ui.get_clipboard` and `Ui.set_clipboard_large` (`2 MiB`).
+pub const CLIPBOARD_LARGE_MAX_BYTES: u64 = 2_097_152u64
+/// Return code from `Ui.get_clipboard`: denied (no active `MarrowScreen` or missing `.Input`) or unavailable.
+pub const CLIPBOARD_ERR_DENIED: i64 = -1i64
+/// Return code from `Ui.get_clipboard`: clipboard UTF-8 exceeds `CLIPBOARD_LARGE_MAX_BYTES`.
+pub const CLIPBOARD_ERR_TOO_LARGE: i64 = -2i64
+
+/// `WorldRead.block_can_survive` result bit: `(x, y, z)` is inside valid world bounds.
+pub const BLOCK_CHECK_IN_BOUNDS: u32 = 1u32 << 0u32
+/// `WorldRead.block_can_survive` result bit: owning chunk at `(x, z)` is loaded.
+pub const BLOCK_CHECK_LOADED: u32 = 1u32 << 1u32
+/// `WorldRead.block_can_survive` result bit: `state.canSurvive(level, pos)` returned `true`.
+pub const BLOCK_CHECK_CAN_SURVIVE: u32 = 1u32 << 2u32
+/// `WorldRead.block_can_survive` result bit: `EnvironmentAttributes.WATER_EVAPORATES` is `true` at `pos`.
+pub const BLOCK_CHECK_WATER_EVAPORATES: u32 = 1u32 << 3u32
+/// Bitmask of all valid `BLOCK_CHECK_*` result bits.
+pub const BLOCK_CHECK_MASK: u32 = BLOCK_CHECK_IN_BOUNDS | BLOCK_CHECK_LOADED | BLOCK_CHECK_CAN_SURVIVE | BLOCK_CHECK_WATER_EVAPORATES
+
+/// `WorldRead.block_state_transform` rotation: no rotation (`Rotation.NONE`).
+pub const BLOCK_ROT_NONE: u8 = 0u8
+/// `WorldRead.block_state_transform` rotation: 90 degrees clockwise (`Rotation.CLOCKWISE_90`).
+pub const BLOCK_ROT_CW_90: u8 = 1u8
+/// `WorldRead.block_state_transform` rotation: 180 degrees (`Rotation.CLOCKWISE_180`).
+pub const BLOCK_ROT_CW_180: u8 = 2u8
+/// `WorldRead.block_state_transform` rotation: 90 degrees counter-clockwise (`Rotation.COUNTERCLOCKWISE_90`).
+pub const BLOCK_ROT_CCW_90: u8 = 3u8
+
+/// `WorldRead.block_state_transform` mirror: no mirror (`Mirror.NONE`).
+pub const BLOCK_MIRROR_NONE: u8 = 0u8
+/// `WorldRead.block_state_transform` mirror: flip along Z (`Mirror.LEFT_RIGHT`).
+pub const BLOCK_MIRROR_LEFT_RIGHT: u8 = 1u8
+/// `WorldRead.block_state_transform` mirror: flip along X (`Mirror.FRONT_BACK`).
+pub const BLOCK_MIRROR_FRONT_BACK: u8 = 2u8
+
+/// `WorldWrite.roll_block_loot` flag: pass the live `BlockEntity` at `(x, y, z)` to `Block.getDrops`.
+pub const ROLL_LOOT_INCLUDE_BE: u32 = 1u32 << 0u32
+/// `WorldWrite.roll_block_loot` flag: enchant a copy of the tool with `minecraft:silk_touch` I (uses a synthetic netherite pickaxe when `tool_item_hash == 0`).
+pub const ROLL_LOOT_FORCE_SILK_TOUCH: u32 = 1u32 << 1u32
+/// `WorldWrite.roll_block_loot` flag: ignore `GameRules.BLOCK_DROPS` (for synthetic item-cost queries).
+pub const ROLL_LOOT_IGNORE_GAMERULE: u32 = 1u32 << 2u32
+/// Bitmask of all valid `ROLL_LOOT_*` flags.
+pub const ROLL_LOOT_FLAGS_MASK: u32 = ROLL_LOOT_INCLUDE_BE | ROLL_LOOT_FORCE_SILK_TOUCH | ROLL_LOOT_IGNORE_GAMERULE
+
+/// `WorldWrite.item_set_enchant_filter` flag: deny listed enchantments in `Enchantment.isPrimaryItem` (enchanting table).
+pub const ENCH_DENY_PRIMARY: u32 = 1u32 << 0u32
+/// `WorldWrite.item_set_enchant_filter` flag: deny listed enchantments in `Enchantment.isSupportedItem` and `canEnchant` (anvil / `/enchant`).
+pub const ENCH_DENY_SUPPORTED: u32 = 1u32 << 1u32
+/// Bitmask of all valid `ENCH_DENY_*` flags.
+pub const ENCH_DENY_FLAGS_MASK: u32 = ENCH_DENY_PRIMARY | ENCH_DENY_SUPPORTED
+/// Maximum denied enchantment hashes per `WorldWrite.item_set_enchant_filter` call.
+pub const ENCH_FILTER_MAX_HASHES: u64 = 64u64
+
+/// Returns `true` when `mask` returned by `WorldRead.block_can_survive` has `BLOCK_CHECK_CAN_SURVIVE` set.
+@budget(max_heap_allocs: 0)
+pub fn block_check_can_survive(mask: u32) -> bool {
+    (mask & BLOCK_CHECK_CAN_SURVIVE) != 0u32
+}
+
+/// Returns `true` when `mask` returned by `WorldRead.block_can_survive` has `BLOCK_CHECK_WATER_EVAPORATES` set.
+@budget(max_heap_allocs: 0)
+pub fn block_check_water_evaporates(mask: u32) -> bool {
+    (mask & BLOCK_CHECK_WATER_EVAPORATES) != 0u32
+}
+
+/// Returns `true` when `flags` contains only valid `BE_NBT_*` bits.
+@budget(max_heap_allocs: 0)
+pub fn be_nbt_flags_valid(flags: u32) -> bool {
+    (flags & (~BE_NBT_FLAGS_MASK)) == 0u32
+}
+
+/// Returns `true` when `(rotation, mirror)` are valid `BLOCK_ROT_*` / `BLOCK_MIRROR_*` values.
+@budget(max_heap_allocs: 0)
+pub fn block_state_transform_args_ok(rotation: u8, mirror: u8) -> bool {
+    rotation <= BLOCK_ROT_CCW_90 && mirror <= BLOCK_MIRROR_FRONT_BACK
+}
+
+/// Returns `true` when `flags` contains only valid `ROLL_LOOT_*` bits and `tool_meta_id != META_ID_INVALID`.
+@budget(max_heap_allocs: 0)
+pub fn roll_block_loot_args_ok(tool_meta_id: u32, flags: u32) -> bool {
+    tool_meta_id != META_ID_INVALID && (flags & (~ROLL_LOOT_FLAGS_MASK)) == 0u32
+}
+
+/// Returns `true` when arguments to `WorldWrite.item_set_enchant_filter` are valid.
+@budget(max_heap_allocs: 0)
+pub fn item_enchant_filter_args_ok(item_hash: u64, denied: [u64], flags: u32) -> bool {
+    if item_hash == 0u64 || (flags & (~ENCH_DENY_FLAGS_MASK)) != 0u32 || denied.len() > ENCH_FILTER_MAX_HASHES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < denied.len() {
+        if denied[i] == 0u64 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// One simulated `BlockEntity` NBT entry stored in `SimBuilderOpsState`.
+pub struct SimBeNbtEntry {
+    /// Dimension ID.
+    pub dim: i32
+    /// Packed `BlockPos.asLong()` key.
+    pub pos64: u64
+    /// `true` when this simulated BE is operator-only (`onlyOpCanSetNbt()`).
+    pub op_only: bool
+    /// Raw uncompressed binary NBT bytes.
+    pub bytes: Vec<u8>
+}
+
+/// One simulated `block_can_survive` result entry.
+@derive(Copy, Eq)
+pub struct SimBlockCheckEntry {
+    /// Dimension ID.
+    pub dim: i32
+    /// Packed `BlockPos.asLong()` key.
+    pub pos64: u64
+    /// Block state ID (`0` matches any state at this position).
+    pub state_id: u32
+    /// `BLOCK_CHECK_*` bitmask.
+    pub mask: u32
+}
+
+/// One simulated `block_state_transform` mapping entry.
+@derive(Copy, Eq)
+pub struct SimStateTransformEntry {
+    /// Input block state ID.
+    pub state_id: u32
+    /// `BLOCK_ROT_*`.
+    pub rotation: u8
+    /// `BLOCK_MIRROR_*`.
+    pub mirror: u8
+    /// Output block state ID.
+    pub out_state_id: u32
+}
+
+/// One simulated `roll_block_loot` entry keyed by `state_id`.
+pub struct SimRollLootEntry {
+    /// Block state ID.
+    pub state_id: u32
+    /// `true` when this entry applies only when `ROLL_LOOT_FORCE_SILK_TOUCH` is set.
+    pub silk_only: bool
+    /// Returned `LootStack` list.
+    pub stacks: Vec<LootStack>
+}
+
+/// One simulated per-item enchantment exclusion rule.
+pub struct SimEnchantFilter {
+    /// `ENCH_DENY_*` flags.
+    pub flags: u32
+    /// Denied enchantment ID hashes.
+    pub denied: Vec<u64>
+}
+
+/// Deterministic in-memory state backing Pillar L PR 2 `SimHost` operations.
+pub struct SimBuilderOpsState {
+    /// Simulated `BlockEntity` NBT blobs.
+    pub be_nbt: Vec<SimBeNbtEntry>
+    /// Simulated `block_can_survive` overrides.
+    pub block_checks: Vec<SimBlockCheckEntry>
+    /// Simulated `block_state_transform` overrides (default returns `state_id` unchanged).
+    pub transforms: Vec<SimStateTransformEntry>
+    /// Simulated `block_update_shape` overrides keyed by `state_id` (default returns `state_id`).
+    pub shape_updates: Map<u32, u32>
+    /// Simulated `roll_block_loot` tables.
+    pub loot_tables: Vec<SimRollLootEntry>
+    /// Simulated per-item enchantment exclusion filters keyed by `item_hash`.
+    pub enchant_filters: Map<u64, SimEnchantFilter>
+    /// When `true`, `SimHost` allows `Ui.get_clipboard` even without an open screen (default `true` for unit tests; set `false` to test denial).
+    pub allow_clipboard_read: bool
+}
+
+/// Creates a fresh `SimBuilderOpsState`.
+pub fn sim_builder_ops_state_new() -> SimBuilderOpsState {
+    SimBuilderOpsState {
+        be_nbt: Vec.new<SimBeNbtEntry>(),
+        block_checks: Vec.new<SimBlockCheckEntry>(),
+        transforms: Vec.new<SimStateTransformEntry>(),
+        shape_updates: Map.new<u32, u32>(),
+        loot_tables: Vec.new<SimRollLootEntry>(),
+        enchant_filters: Map.new<u64, SimEnchantFilter>(),
+        allow_clipboard_read: true,
+    }
+}
+
+/// Sets or replaces a simulated `BlockEntity` NBT blob at `(dim, x, y, z)`.
+pub fn sim_set_block_entity_nbt(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32, op_only: bool, bytes: [u8]) {
+    let key: u64 = rwe_pack_pos(x, y, z)
+    let cp: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() { cp.push(bytes[i]); i += 1u64 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        let k: u64 = 0u64
+        while k < st.builder_ops.be_nbt.len() {
+            if st.builder_ops.be_nbt[k].dim == dim && st.builder_ops.be_nbt[k].pos64 == key {
+                st.builder_ops.be_nbt[k].op_only = op_only
+                st.builder_ops.be_nbt[k].bytes = cp.clone()
+                return
+            }
+            k += 1u64
+        }
+        st.builder_ops.be_nbt.push(SimBeNbtEntry { dim, pos64: key, op_only, bytes: cp.clone() })
+    })
+}
+
+/// Sets a simulated `WorldRead.block_can_survive` bitmask at `(dim, x, y, z, state_id)`.
+pub fn sim_set_block_can_survive(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32, state_id: u32, mask: u32) {
+    let key: u64 = rwe_pack_pos(x, y, z)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.builder_ops.block_checks.push(SimBlockCheckEntry { dim, pos64: key, state_id, mask: mask & BLOCK_CHECK_MASK })
+    })
+}
+
+/// Sets a simulated `WorldRead.block_state_transform` mapping.
+pub fn sim_set_block_state_transform(s: std.sync.Shared<std.sync.Mutex<SimState>>, state_id: u32, rotation: u8, mirror: u8, out_state_id: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.builder_ops.transforms.push(SimStateTransformEntry { state_id, rotation, mirror, out_state_id })
+    })
+}
+
+/// Sets a simulated `WorldRead.block_update_shape` mapping from `state_id` to `out_state_id`.
+pub fn sim_set_block_update_shape(s: std.sync.Shared<std.sync.Mutex<SimState>>, state_id: u32, out_state_id: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.builder_ops.shape_updates.insert(state_id, out_state_id)
+    })
+}
+
+/// Sets a simulated `WorldWrite.roll_block_loot` drop list for `state_id`.
+pub fn sim_set_roll_block_loot(s: std.sync.Shared<std.sync.Mutex<SimState>>, state_id: u32, silk_only: bool, stacks: [LootStack]) {
+    let cp: Vec<LootStack> = Vec.with_capacity<LootStack>(stacks.len())
+    let i: u64 = 0u64
+    while i < stacks.len() { cp.push(stacks[i]); i += 1u64 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.builder_ops.loot_tables.push(SimRollLootEntry { state_id, silk_only, stacks: cp.clone() })
+    })
+}
+
+/// Configures whether `SimHost` allows `Ui.get_clipboard` (for testing active-screen denial).
+pub fn sim_set_clipboard_read_allowed(s: std.sync.Shared<std.sync.Mutex<SimState>>, allowed: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.builder_ops.allow_clipboard_read = allowed
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.block_entity_nbt`.
+pub fn sim_be_nbt_get_locked(st: SimBuilderOpsState, dim: i32, x: i32, y: i32, z: i32, flags: u32, allow_op: bool, cap: u64) -> (i64, Vec<u8>) {
+    if !be_nbt_flags_valid(flags) { return (BE_NBT_ERR_UNAVAILABLE, Vec.new<u8>()) }
+    let key: u64 = rwe_pack_pos(x, y, z)
+    let i: u64 = 0u64
+    while i < st.be_nbt.len() {
+        if st.be_nbt[i].dim == dim && st.be_nbt[i].pos64 == key {
+            if st.be_nbt[i].op_only && (!allow_op || (flags & BE_NBT_ALLOW_OPERATOR) == 0u32) {
+                return (BE_NBT_ERR_UNAVAILABLE, Vec.new<u8>())
+            }
+            let total: u64 = st.be_nbt[i].bytes.len()
+            if total > BE_NBT_MAX_BYTES {
+                return (BE_NBT_ERR_TOO_LARGE, Vec.new<u8>())
+            }
+            let n: u64 = if cap < total { cap } else { total }
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            let k: u64 = 0u64
+            while k < n { out.push(st.be_nbt[i].bytes[k]); k += 1u64 }
+            return (total.to_i64(), move out)
+        }
+        i += 1u64
+    }
+    (BE_NBT_ERR_UNAVAILABLE, Vec.new<u8>())
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.set_block_entity_nbt`.
+pub fn sim_be_nbt_set_locked(mut st: SimBuilderOpsState, dim: i32, x: i32, y: i32, z: i32, flags: u32, allow_op: bool, bytes: [u8]) -> bool {
+    if !be_nbt_flags_valid(flags) || bytes.is_empty() || bytes.len() > BE_NBT_MAX_BYTES {
+        return false
+    }
+    let key: u64 = rwe_pack_pos(x, y, z)
+    let i: u64 = 0u64
+    while i < st.be_nbt.len() {
+        if st.be_nbt[i].dim == dim && st.be_nbt[i].pos64 == key {
+            if st.be_nbt[i].op_only && (!allow_op || (flags & BE_NBT_ALLOW_OPERATOR) == 0u32) {
+                return false
+            }
+            st.be_nbt[i].bytes.clear()
+            let k: u64 = 0u64
+            while k < bytes.len() { st.be_nbt[i].bytes.push(bytes[k]); k += 1u64 }
+            return true
+        }
+        i += 1u64
+    }
+    let cp: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    let k: u64 = 0u64
+    while k < bytes.len() { cp.push(bytes[k]); k += 1u64 }
+    st.be_nbt.push(SimBeNbtEntry { dim, pos64: key, op_only: false, bytes: move cp })
+    true
+}
+
+/// Locked `SimHost` implementation of `WorldRead.block_can_survive`.
+pub fn sim_block_can_survive_locked(st: SimBuilderOpsState, dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32 {
+    if y < -64i32 || y > 319i32 { return 0u32 }
+    let key: u64 = rwe_pack_pos(x, y, z)
+    let i: u64 = st.block_checks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e: SimBlockCheckEntry = st.block_checks[i]
+        if e.dim == dim && e.pos64 == key && (e.state_id == state_id || e.state_id == 0u32) {
+            return e.mask
+        }
+    }
+    let evap: u32 = if dim == -1i32 { BLOCK_CHECK_WATER_EVAPORATES } else { 0u32 }
+    BLOCK_CHECK_IN_BOUNDS | BLOCK_CHECK_LOADED | BLOCK_CHECK_CAN_SURVIVE | evap
+}
+
+/// Locked `SimHost` implementation of `WorldRead.block_state_transform`.
+pub fn sim_block_state_transform_locked(st: SimBuilderOpsState, state_id: u32, rotation: u8, mirror: u8) -> u32 {
+    if !block_state_transform_args_ok(rotation, mirror) { return 0u32 }
+    let i: u64 = st.transforms.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e: SimStateTransformEntry = st.transforms[i]
+        if e.state_id == state_id && e.rotation == rotation && e.mirror == mirror {
+            return e.out_state_id
+        }
+    }
+    state_id
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.roll_block_loot`.
+pub fn sim_roll_block_loot_locked(st: SimBuilderOpsState, state_id: u32, tool_meta_id: u32, flags: u32, cap: u64) -> Vec<LootStack> {
+    let out: Vec<LootStack> = Vec.new<LootStack>()
+    if !roll_block_loot_args_ok(tool_meta_id, flags) || cap == 0u64 { return out }
+    let want_silk: bool = (flags & ROLL_LOOT_FORCE_SILK_TOUCH) != 0u32
+    let lim: u64 = if cap < LOOT_MAX_STACKS { cap } else { LOOT_MAX_STACKS }
+    let i: u64 = st.loot_tables.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.loot_tables[i].state_id == state_id && (!st.loot_tables[i].silk_only || want_silk) {
+            let n: u64 = if st.loot_tables[i].stacks.len() < lim { st.loot_tables[i].stacks.len() } else { lim }
+            let k: u64 = 0u64
+            while k < n { out.push(st.loot_tables[i].stacks[k]); k += 1u64 }
+            return out
+        }
+    }
+    out
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.item_set_enchant_filter`.
+pub fn sim_item_set_enchant_filter_locked(mut st: SimBuilderOpsState, item_hash: u64, denied: [u64], flags: u32) -> bool {
+    if !item_enchant_filter_args_ok(item_hash, denied, flags) { return false }
+    if flags == 0u32 || denied.is_empty() {
+        let _r: Option<SimEnchantFilter> = st.enchant_filters.remove(item_hash)
+        return true
+    }
+    let cp: Vec<u64> = Vec.with_capacity<u64>(denied.len())
+    let i: u64 = 0u64
+    while i < denied.len() { cp.push(denied[i]); i += 1u64 }
+    st.enchant_filters.insert(item_hash, SimEnchantFilter { flags, denied: move cp })
+    true
+}

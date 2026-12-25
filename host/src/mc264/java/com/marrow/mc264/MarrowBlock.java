@@ -1193,7 +1193,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     @Override
     protected float getShadeBrightness(BlockState state, BlockGetter level, BlockPos pos) {
-        return airLike ? 1.0f : super.getShadeBrightness(state, level, pos);
+        if (airLike || (this.extras != null && this.extras.hasFlag(McntDefs.MBLX_FULL_SHADE_BRIGHTNESS))) {
+            return 1.0f;
+        }
+        return super.getShadeBrightness(state, level, pos);
     }
 
     /** Marks this block type as a redstone signal source after a live {@code redstone_set} call. */

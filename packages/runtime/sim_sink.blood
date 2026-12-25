@@ -1328,12 +1328,17 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == HC_REDSTONE_WIRE_PROBE_BATCH
         // 500..599: CombatEntityCodec (1 read-only)
         || op == SYNC_OP_MATCH_COOKING
+        || op == HC_BLOCK_ENTITY_NBT_GET
+        || op == HC_BLOCK_CAN_SURVIVE
+        || op == HC_BLOCK_STATE_TRANSFORM
+        || op == HC_BLOCK_UPDATE_SHAPE
         // 200..299: DebugScreenCodec (5 read-only)
         || op == SYNC_OP_DEBUG_OVERLAY_STATE
         || op == SYNC_OP_DEBUG_ENTRIES_SNAPSHOT
         || op == SYNC_OP_DEBUG_TELEMETRY
         || op == SYNC_OP_DEBUG_TARGET
         || op == SYNC_OP_CLIENT_OPTION_INT_GET
+        || op == SYNC_OP_CLIPBOARD_GET
         // 300..399: WearablesCodec (3 read-only)
         || op == SYNC_OP_MENU_MOUNT_ENTITY
         || op == SYNC_OP_ATTR_VALUE
@@ -1387,6 +1392,9 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == HC_LEVEL_EVENT
         || op == HC_SET_BLOCK_IMITATE
         || op == HC_REDSTONE_WIRE_SET_MODE
+        || op == HC_BLOCK_ENTITY_NBT_SET
+        || op == HC_ROLL_BLOCK_LOOT
+        || op == HC_ITEM_SET_ENCHANT_FILTER
         // 200..299: DebugScreenCodec (6 mutating)
         || op == SYNC_OP_DEBUG_OVERLAY_CONTROL
         || op == SYNC_OP_DEBUG_REGISTER_ENTRY
@@ -1394,6 +1402,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_DEBUG_CLEAR_ENTRY
         || op == SYNC_OP_DEBUG_CLEAR_SLOT
         || op == SYNC_OP_CLIENT_OPTION_INT_SET
+        || op == SYNC_OP_CLIPBOARD_SET
         // 300..399: WearablesCodec (11 mutating)
         || op == SYNC_OP_ATTACHMENTS_SET
         || op == SYNC_OP_EQUIP_OVERRIDE

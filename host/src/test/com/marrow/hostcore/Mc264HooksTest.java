@@ -7451,14 +7451,16 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 79, "expected 79 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 157,
-            "expected 157 base client target classes when agent=false, got "
+        check(serverTargets.size() == 80, "expected 80 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 158,
+            "expected 158 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 158,
-            "expected 158 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 159,
+            "expected 159 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 159, "expected 159 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 160, "expected 160 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENCHANTMENT, true), "server targets Enchantment");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ENCHANTMENT, true).size() == 3, "Enchantment has 3 common hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true), "server targets RedstoneWireBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, false), "client targets RedstoneWireBlock");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true).size() == 4,
@@ -8498,7 +8500,18 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;Z)V")
                                 .contains(Mc264Hooks.WORLD_OPS + ".shouldSkipEndPlatformReplace"),
                             "patched 26.4.1 EndPlatformFeature.createEndPlatform calls shouldSkipEndPlatformReplace");
+                    } else if (Mc264Hooks.CLS_MULTI_PLAYER_GAME_MODE.equals(internal)) {
+                        check(methodInvokes(patched, "startDestroyBlock", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Z")
+                                .contains(Mc264Hooks.BLOCK_OPS_CLIENT + ".filterCreativeInstabuild"),
+                            "patched 26.4.1 MultiPlayerGameMode.startDestroyBlock filters instabuild");
+                        check(methodInvokes(patched, "continueDestroyBlock", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Z")
+                                .contains(Mc264Hooks.BLOCK_OPS_CLIENT + ".filterCreativeInstabuild"),
+                            "patched 26.4.1 MultiPlayerGameMode.continueDestroyBlock filters instabuild");
                     } else if (Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE.equals(internal)) {
+                        check(methodInvokes(patched, "handleBlockBreakAction",
+                                "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/network/protocol/game/ServerboundPlayerActionPacket$Action;Lnet/minecraft/core/Direction;II)V")
+                                .contains(Mc264Hooks.BLOCK_OPS + ".filterCreativeInstabuild"),
+                            "patched 26.4.1 ServerPlayerGameMode.handleBlockBreakAction filters instabuild");
                         Set<String> inv = methodInvokes(patched, "destroyBlock", "(Lnet/minecraft/core/BlockPos;)Z");
                         check(inv.contains(Mc264Hooks.ADAPTER + ".onBeforeDestroyBlock")
                                 && inv.contains(Mc264Hooks.ADAPTER + ".onAfterDestroyBlock"),
@@ -9223,6 +9236,16 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/client/renderer/state/gui/GuiItemRenderState;Lnet/minecraft/client/gui/render/GuiItemAtlas$SlotView;)V")
                                 .contains(Mc264Hooks.HUD_PHASES + ".onItemAtlasAddBlit"),
                             "patched 26.4.1 GuiRenderer.submitBlitFromItemAtlas redirects addBlitToCurrentLayer");
+                    } else if (Mc264Hooks.CLS_ENCHANTMENT.equals(internal)) {
+                        check(methodInvokes(patched, "isPrimaryItem", "(Lnet/minecraft/world/item/ItemStack;)Z")
+                                .contains(Mc264Hooks.BLOCK_ENTITY_NBT + ".shouldDenyPrimaryEnchant"),
+                            "patched 26.4.1 Enchantment.isPrimaryItem hooked");
+                        check(methodInvokes(patched, "isSupportedItem", "(Lnet/minecraft/world/item/ItemStack;)Z")
+                                .contains(Mc264Hooks.BLOCK_ENTITY_NBT + ".shouldDenySupportedEnchant"),
+                            "patched 26.4.1 Enchantment.isSupportedItem hooked");
+                        check(methodInvokes(patched, "canEnchant", "(Lnet/minecraft/world/item/ItemStack;)Z")
+                                .contains(Mc264Hooks.BLOCK_ENTITY_NBT + ".shouldDenySupportedEnchant"),
+                            "patched 26.4.1 Enchantment.canEnchant hooked");
                     } else if (Mc264Hooks.CLS_SHULKER_BOX_SLOT.equals(internal)) {
                         check(methodInvokes(patched, "mayPlace", "(Lnet/minecraft/world/item/ItemStack;)Z")
                                 .contains(Mc264Hooks.ITEM_COMPONENTS + ".isBlockedFromContainer"),

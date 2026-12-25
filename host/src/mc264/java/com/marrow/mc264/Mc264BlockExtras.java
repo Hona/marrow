@@ -60,7 +60,7 @@ public final class Mc264BlockExtras {
     private static final int MAX_IMITATE_ENTRIES = 65_536;
 
     /** Allowlisted {@code WorldWrite.set_block_flags} bits: UPDATE_NEIGHBORS(1), UPDATE_CLIENTS(2), UPDATE_KNOWN_SHAPE(16), UPDATE_SUPPRESS_DROPS(32). */
-    public static final int SET_BLOCK_FLAGS_MASK = 1 | 2 | 16 | 32;
+    public static final int SET_BLOCK_FLAGS_MASK = 1 | 2 | 16 | 32 | 256 | 512;
 
     /** {@code WorldWrite.set_block_imitate} flag bits. */
     public static final int IMITATE_CLONE_ITEM = 1 << 0;
