@@ -339,6 +339,9 @@ public final class Mc264MimicModels {
         if (modelManager != null) {
             cachedModelSet = modelManager.getBlockStateModelSet();
         }
+        Mc264LayeredItemModel.onModelsReloaded();
+        Mc264ArmorLayers.onModelsReloaded();
+        Mc264ConnectedModels.onModelsReloaded();
     }
 
     /** Clears all registered overrides and model caches on disconnect, world change, or shutdown. */
@@ -564,7 +567,8 @@ public final class Mc264MimicModels {
         BlockStateModel model,
         long seed
     ) {
-        if ((!hasAnyOverrides && !hasAnyTints) || state == null || !(state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef)) {
+        if ((!hasAnyOverrides && !hasAnyTints && !Mc264ConnectedModels.hasAnyRules)
+            || state == null || !(state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef)) {
             renderer.tesselateBlock(out, ox, oy, oz, getter, pos, state, model, seed);
             return;
         }
@@ -581,12 +585,14 @@ public final class Mc264MimicModels {
         }
         OverrideEntry entry = lookupActive(pos);
         if (entry == null) {
-            renderer.tesselateBlock(targetOut, ox, oy, oz, getter, pos, state, model, seed);
+            BlockQuadOutput ctmOut = Mc264ConnectedModels.wrapOutput(targetOut, getter, pos, state);
+            renderer.tesselateBlock(ctmOut, ox, oy, oz, getter, pos, state, model, seed);
             return;
         }
         BlockStateModelSet ms = modelSet();
         if (ms == null) {
-            renderer.tesselateBlock(targetOut, ox, oy, oz, getter, pos, state, model, seed);
+            BlockQuadOutput ctmOut = Mc264ConnectedModels.wrapOutput(targetOut, getter, pos, state);
+            renderer.tesselateBlock(ctmOut, ox, oy, oz, getter, pos, state, model, seed);
             return;
         }
         // Mode A: full BlockState mimic/facade.
@@ -914,6 +920,7 @@ public final class Mc264MimicModels {
         if (registry == null) return;
         Identifier id = Identifier.fromNamespaceAndPath("marrow", "retextured");
         Registry.register(registry, id, RetexturedItemModel.Unbaked.MAP_CODEC);
+        Mc264LayeredItemModel.register(registry);
     }
 
     /**

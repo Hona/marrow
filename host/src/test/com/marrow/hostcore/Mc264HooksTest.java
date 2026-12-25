@@ -7564,13 +7564,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 103, "expected 103 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 190,
-            "expected 190 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 191,
+            "expected 191 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 191,
-            "expected 191 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 192,
+            "expected 192 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 192, "expected 192 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 193, "expected 193 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, false), "client targets EffectsInInventory");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, true), "server skips EffectsInInventory");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_RECIPE_BOOK_COMPONENT, false), "client targets RecipeBookComponent");
@@ -9045,6 +9045,26 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 SectionCompiler.compile redirects tesselateBlock -> onTesselateBlock: " + scInv);
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 SectionCompiler");
+                    } else if (Mc264Hooks.CLS_EQUIPMENT_LAYER_RENDERER.equals(internal)) {
+                        String renderDesc = "(Lnet/minecraft/client/resources/model/EquipmentClientInfo$LayerType;"
+                            + "Lnet/minecraft/resources/ResourceKey;"
+                            + "Lnet/minecraft/client/model/Model;"
+                            + "Ljava/lang/Object;"
+                            + "Lnet/minecraft/world/item/ItemStack;"
+                            + "Lcom/mojang/blaze3d/vertex/PoseStack;"
+                            + "Lnet/minecraft/client/renderer/SubmitNodeCollector;"
+                            + "ILnet/minecraft/resources/Identifier;II)I";
+                        var elrInv = methodInvokes(patched, "renderLayers", renderDesc);
+                        check(elrInv.contains(Mc264Hooks.ARMOR_LAYERS + ".filterBaseLayers"),
+                            "patched 26.4.1 EquipmentLayerRenderer.renderLayers calls filterBaseLayers: " + elrInv);
+                        check(elrInv.contains(Mc264Hooks.ARMOR_LAYERS + ".isEmptyAfterCustom"),
+                            "patched 26.4.1 EquipmentLayerRenderer.renderLayers calls isEmptyAfterCustom: " + elrInv);
+                        check(elrInv.contains(Mc264Hooks.ARMOR_LAYERS + ".renderCustomLayers"),
+                            "patched 26.4.1 EquipmentLayerRenderer.renderLayers calls renderCustomLayers: " + elrInv);
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "EquipmentLayerRenderer patch is idempotent");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 EquipmentLayerRenderer");
                     } else if (Mc264Hooks.CLS_MODEL_BLOCK_RENDERER.equals(internal)) {
                         String tessDesc = "(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFF"
                             + "Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"

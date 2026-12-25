@@ -54,6 +54,7 @@ public final class Mc264Hooks {
     public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
     public static final String BLOCK_APPEARANCE = "com/marrow/mc264/Mc264BlockAppearance";
     public static final String MIMIC_MODELS = "com/marrow/mc264/Mc264MimicModels";
+    public static final String ARMOR_LAYERS = "com/marrow/mc264/Mc264ArmorLayers";
     public static final String TERRAIN_MATERIAL = "com/marrow/mc264/TerrainMaterialClassifier";
     public static final String TERRAIN_SUBDIV = "com/marrow/mc264/TerrainStrandSubdivider";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
@@ -144,6 +145,8 @@ public final class Mc264Hooks {
     public static final String CLS_MODEL_BLOCK_RENDERER = "net/minecraft/client/renderer/block/ModelBlockRenderer";
     public static final String CLS_SECTION_BUFFER_BUILDER = "com/mojang/blaze3d/vertex/SectionBufferBuilder";
     public static final String CLS_ITEM_MODELS = "net/minecraft/client/renderer/item/ItemModels";
+    public static final String CLS_EQUIPMENT_LAYER_RENDERER =
+        "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer";
     public static final String CLS_BLOCK_COLORS = "net/minecraft/client/color/block/BlockColors";
     public static final String CLS_EXPLOSION_DAMAGE_CALC = "net/minecraft/world/level/ExplosionDamageCalculator";
     public static final String CLS_WITHER_SKULL = "net/minecraft/world/entity/projectile/hurtingprojectile/WitherSkull";
@@ -3291,6 +3294,7 @@ public final class Mc264Hooks {
         cli.add(CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN);
         cli.add(CLS_MODEL_BLOCK_RENDERER);
         cli.add(CLS_SECTION_BUFFER_BUILDER);
+        cli.add(CLS_EQUIPMENT_LAYER_RENDERER);
         CLIENT_BASE_TARGETS = Set.copyOf(cli);
 
         java.util.Set<String> cliAgent = new java.util.LinkedHashSet<>(cli);
@@ -3484,6 +3488,9 @@ public final class Mc264Hooks {
         }
         if (!dedicatedServer && CLS_SECTION_BUFFER_BUILDER.equals(internalName)) {
             return patchSectionBufferBuilderMaterial(classBytes, resolver);
+        }
+        if (!dedicatedServer && CLS_EQUIPMENT_LAYER_RENDERER.equals(internalName)) {
+            return patchEquipmentLayerRenderer(classBytes, resolver);
         }
         if (CLS_ANVIL_MENU.equals(internalName)) {
             return patchAnvilMenu(classBytes, resolver);
@@ -5148,6 +5155,149 @@ public final class Mc264Hooks {
         return cf.transformClass(model, java.lang.classfile.ClassTransform.transformingMethodBodies(
             mm -> "<clinit>".equals(mm.methodName().stringValue()) && "()V".equals(mm.methodType().stringValue()),
             append));
+    }
+
+    /**
+     * Hooks {@code EquipmentLayerRenderer.renderLayers} (11-arg overload) so stacks carrying
+     * {@code marrow:armor_layers} in {@code custom_data} / {@code marrow:mcp1} can replace or
+     * overlay the static {@code equipment/*.json} layers per {@code LayerType} while keeping
+     * vanilla {@code DataComponents.TRIM} and enchantment glint on top.
+     */
+    private static byte[] patchEquipmentLayerRenderer(byte[] classBytes, ClassHierarchyResolver resolver) {
+        String renderDesc = "(Lnet/minecraft/client/resources/model/EquipmentClientInfo$LayerType;"
+            + "Lnet/minecraft/resources/ResourceKey;"
+            + "Lnet/minecraft/client/model/Model;"
+            + "Ljava/lang/Object;"
+            + "Lnet/minecraft/world/item/ItemStack;"
+            + "Lcom/mojang/blaze3d/vertex/PoseStack;"
+            + "Lnet/minecraft/client/renderer/SubmitNodeCollector;"
+            + "ILnet/minecraft/resources/Identifier;II)I";
+        if (methodCalls(classBytes, "renderLayers", renderDesc, ARMOR_LAYERS, "renderCustomLayers")) {
+            return null;
+        }
+        var cdArmor = java.lang.constant.ClassDesc.ofInternalName(ARMOR_LAYERS);
+        var filterDesc = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Ljava/util/List;Lnet/minecraft/client/resources/model/EquipmentClientInfo$LayerType;"
+                + "Lnet/minecraft/world/item/ItemStack;)Ljava/util/List;");
+        var emptyDesc = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(ZLnet/minecraft/client/resources/model/EquipmentClientInfo$LayerType;"
+                + "Lnet/minecraft/world/item/ItemStack;)Z");
+        var customDesc = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/client/resources/model/EquipmentClientInfo$LayerType;"
+                + "Lnet/minecraft/client/model/Model;"
+                + "Ljava/lang/Object;"
+                + "Lnet/minecraft/world/item/ItemStack;"
+                + "Lcom/mojang/blaze3d/vertex/PoseStack;"
+                + "Lnet/minecraft/client/renderer/SubmitNodeCollector;"
+                + "ILnet/minecraft/resources/Identifier;II)I");
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        var cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        var model = cf.parse(classBytes);
+        boolean[] matched = { false };
+        int[] hits = { 0, 0, 0 };
+        byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof java.lang.classfile.MethodModel mm && mm.code().isPresent()
+                && "renderLayers".equals(mm.methodName().stringValue())
+                && renderDesc.equals(mm.methodType().stringValue())) {
+                var elems = mm.code().get().elementList();
+                int orderSlot = -1;
+                boolean sawLoad11 = false;
+                boolean sawIterator = false;
+                boolean sawHasNext = false;
+                java.lang.classfile.Label loopExit = null;
+                for (var el : elems) {
+                    if (!(el instanceof java.lang.classfile.Instruction)) {
+                        continue;
+                    }
+                    if (!sawIterator) {
+                        if (el instanceof java.lang.classfile.instruction.LoadInstruction li
+                            && li.typeKind() == java.lang.classfile.TypeKind.INT && li.slot() == 11) {
+                            sawLoad11 = true;
+                            continue;
+                        }
+                        if (sawLoad11 && el instanceof java.lang.classfile.instruction.StoreInstruction si
+                            && si.typeKind() == java.lang.classfile.TypeKind.INT) {
+                            orderSlot = si.slot();
+                        }
+                        sawLoad11 = false;
+                        if (el instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                            && "java/util/List".equals(ii.owner().asInternalName())
+                            && "iterator".equals(ii.name().stringValue())
+                            && "()Ljava/util/Iterator;".equals(ii.type().stringValue())) {
+                            sawIterator = true;
+                        }
+                        continue;
+                    }
+                    if (loopExit == null) {
+                        if (el instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                            && "java/util/Iterator".equals(ii.owner().asInternalName())
+                            && "hasNext".equals(ii.name().stringValue())
+                            && "()Z".equals(ii.type().stringValue())) {
+                            sawHasNext = true;
+                            continue;
+                        }
+                        if (sawHasNext && el instanceof java.lang.classfile.instruction.BranchInstruction bi
+                            && bi.opcode() == java.lang.classfile.Opcode.IFEQ) {
+                            loopExit = bi.target();
+                        }
+                        sawHasNext = false;
+                    }
+                }
+                if (orderSlot < 0 || loopExit == null) {
+                    throw new IllegalStateException(
+                        "Mc264Hooks: missing order-slot/loop-exit anchor in " + CLS_EQUIPMENT_LAYER_RENDERER);
+                }
+                final int nextOrderSlot = orderSlot;
+                final java.lang.classfile.Label exitLabel = loopExit;
+                matched[0] = true;
+                cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode((code, elem) -> {
+                    code.with(elem);
+                    if (elem instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                        String owner = ii.owner().asInternalName();
+                        String name = ii.name().stringValue();
+                        String type = ii.type().stringValue();
+                        if ("net/minecraft/client/resources/model/EquipmentClientInfo".equals(owner)
+                            && "getLayers".equals(name)
+                            && "(Lnet/minecraft/client/resources/model/EquipmentClientInfo$LayerType;)Ljava/util/List;".equals(type)) {
+                            code.aload(1);
+                            code.aload(5);
+                            code.invokestatic(cdArmor, "filterBaseLayers", filterDesc);
+                            hits[0]++;
+                        } else if (hits[1] == 0 && "java/util/List".equals(owner)
+                            && "isEmpty".equals(name) && "()Z".equals(type)) {
+                            code.aload(1);
+                            code.aload(5);
+                            code.invokestatic(cdArmor, "isEmptyAfterCustom", emptyDesc);
+                            hits[1]++;
+                        }
+                    } else if (hits[2] == 0 && elem instanceof java.lang.classfile.instruction.LabelTarget lt
+                        && lt.label().equals(exitLabel)) {
+                        code.aload(1);
+                        code.aload(3);
+                        code.aload(4);
+                        code.aload(5);
+                        code.aload(6);
+                        code.aload(7);
+                        code.iload(8);
+                        code.aload(9);
+                        code.iload(10);
+                        code.iload(nextOrderSlot);
+                        code.invokestatic(cdArmor, "renderCustomLayers", customDesc);
+                        code.istore(nextOrderSlot);
+                        hits[2]++;
+                    }
+                }));
+                return;
+            }
+            cb.with(ce);
+        });
+        if (!matched[0] || hits[0] != 1 || hits[1] != 1 || hits[2] != 1) {
+            throw new IllegalStateException(
+                "Mc264Hooks: unexpected renderLayers anchor counts in " + CLS_EQUIPMENT_LAYER_RENDERER
+                    + " matched=" + matched[0] + " hits=" + hits[0] + "/" + hits[1] + "/" + hits[2]);
+        }
+        return out;
     }
 
     /**
