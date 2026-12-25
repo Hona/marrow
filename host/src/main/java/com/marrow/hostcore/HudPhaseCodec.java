@@ -127,9 +127,12 @@ public final class HudPhaseCodec {
     public static final int SUPPRESS_BOSSBAR = 1 << 2;
     public static final int SUPPRESS_SIDEBAR = 1 << 3;
     public static final int SUPPRESS_TEXTURE_OVERLAY = 1 << 4;
+    public static final int SUPPRESS_CROSSHAIR = 1 << 5;
+    public static final int SUPPRESS_HOTBAR = 1 << 6;
+    public static final int SUPPRESS_ALL_VANILLA = 1 << 7;
     public static final int SUPPRESS_VALID_MASK =
         SUPPRESS_DEBUG_TEXT | SUPPRESS_DEBUG_CROSSHAIR | SUPPRESS_BOSSBAR | SUPPRESS_SIDEBAR
-            | SUPPRESS_TEXTURE_OVERLAY;
+            | SUPPRESS_TEXTURE_OVERLAY | SUPPRESS_CROSSHAIR | SUPPRESS_HOTBAR | SUPPRESS_ALL_VANILLA;
 
     public static final int INSET_BOSSBAR_TOP = 0;
     public static final int INSET_EFFECTS_TOP = 1;
@@ -149,6 +152,7 @@ public final class HudPhaseCodec {
     public static final int CMD_PUSH_POSE = 8;
     public static final int CMD_POP_POSE = 9;
     public static final int CMD_ITEM_EX = 10;
+    public static final int CMD_GPU_TEX = 11;
 
     public static final int CMD_FILL_BYTES = 36;
     public static final int CMD_SPRITE_BYTES = 52;
@@ -160,6 +164,9 @@ public final class HudPhaseCodec {
     public static final int CMD_PUSH_POSE_BYTES = 28;
     public static final int CMD_POP_POSE_BYTES = 8;
     public static final int CMD_ITEM_EX_HDR_BYTES = 60;
+    public static final int CMD_GPU_TEX_BYTES = 48;
+    public static final int GPU_TEX_FLAG_LINEAR = 1;
+    public static final int GPU_TEX_FLAG_MASK = GPU_TEX_FLAG_LINEAR;
     /** Maximum nested {@link #CMD_PUSH_POSE} depth per mod slot. */
     public static final int MHP_MAX_POSE_DEPTH = 16;
 
@@ -432,6 +439,7 @@ public final class HudPhaseCodec {
                 case CMD_PLAYER_HEAD -> recLen == CMD_PLAYER_HEAD_BYTES && (flags & ~PLAYER_HEAD_FLAG_MASK) == 0;
                 case CMD_PUSH_POSE -> recLen == CMD_PUSH_POSE_BYTES && flags == 0;
                 case CMD_POP_POSE -> recLen == CMD_POP_POSE_BYTES && flags == 0;
+                case CMD_GPU_TEX -> recLen == CMD_GPU_TEX_BYTES && (flags & ~GPU_TEX_FLAG_MASK) == 0;
                 case CMD_ITEM_EX -> {
                     if (recLen < CMD_ITEM_EX_HDR_BYTES || (flags & ~ITEM_EX_FLAG_MASK) != 0) {
                         yield false;

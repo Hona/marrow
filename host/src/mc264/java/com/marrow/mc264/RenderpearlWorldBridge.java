@@ -1791,15 +1791,33 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     }
 
     /**
+     * Drains pending GPU resources and replays queued world {@code MRHI} streams in FIFO order,
+     * stopping before the first {@code copySceneColor} ({@code post_pass}) stream so
+     * {@code MRHI_RES_WORLD_ITEMS} and {@code MRHI_RES_WORLD_TEXT} can render before fullscreen
+     * post-processing filters. Shares the frame's ring slot with the following {@link #flushWorldPost}.
+     */
+    public int flushWorldPrePost(Minecraft mc, HostCoreRuntime runtime) {
+        return flushWorldPostInternal(mc, runtime, true);
+    }
+
+    /**
      * Replays all queued {@code MRHI} v1 streams against Minecraft's live {@code mainRenderTarget()}.
      * Performs zero GPU work when the queue is empty. Malformed streams are quarantined and logged
      * to {@code runtime.diagnostics()} without crashing the render loop.
      */
     public int flushWorldPost(Minecraft mc, HostCoreRuntime runtime) {
-        if (pendingStreams.isEmpty() && !sawLightsWriteThisFrame) {
+        return flushWorldPostInternal(mc, runtime, false);
+    }
+
+    private int flushWorldPostInternal(Minecraft mc, HostCoreRuntime runtime, boolean stopBeforeSceneCopy) {
+        if (!stopBeforeSceneCopy && pendingStreams.isEmpty() && !sawLightsWriteThisFrame) {
             modLightsCount = 0;
         }
         if ((pendingStreams.isEmpty() && pendingResources.isEmpty()) || mc == null) return 0;
+        if (stopBeforeSceneCopy && pendingResources.isEmpty()) {
+            QueuedStream head = pendingStreams.peek();
+            if (head != null && head.copySceneColor()) return 0;
+        }
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null) {
@@ -1816,7 +1834,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         syncWorldLightEnv(mc);
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
         // Defer encoder.submit() to Minecraft.renderFrame() so world-post does not stall the GPU pipeline.
-        return flushQueue(pendingStreams, device, color, rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, false, false, true);
+        return flushQueue(pendingStreams, device, color, rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, false, false, true, stopBeforeSceneCopy);
     }
 
     /**
@@ -1859,6 +1877,15 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         int width, int height, RenderFrameSync rfs, HostCoreRuntime runtime,
         boolean isUi, boolean submit, boolean reuseWorldRing
     ) {
+        return flushQueue(queue, device, color, depth, width, height, rfs, runtime, isUi, submit, reuseWorldRing, false);
+    }
+
+    private int flushQueue(
+        ConcurrentLinkedQueue<QueuedStream> queue,
+        GpuDevice device, GpuTextureView color, GpuTextureView depth,
+        int width, int height, RenderFrameSync rfs, HostCoreRuntime runtime,
+        boolean isUi, boolean submit, boolean reuseWorldRing, boolean stopBeforeSceneCopy
+    ) {
         if (queue.isEmpty() && pendingResources.isEmpty()) return 0;
         activeDevice = device;
         activeWidth = width;
@@ -1881,7 +1908,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (!pendingResources.isEmpty()) {
                 resEncoded = drainResourceCommands(device, encoder, runtime);
             }
-            if (queue.isEmpty()) {
+            if (queue.isEmpty() || (stopBeforeSceneCopy && queue.peek() != null && queue.peek().copySceneColor())) {
                 if (resEncoded && submit) encoder.submit();
                 return 0;
             }
@@ -1898,7 +1925,13 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             }
             boolean sawLightsWrite = !isUi && reuseWorldRing && sawLightsWriteThisFrame;
             QueuedStream qs;
-            while ((qs = queue.poll()) != null) {
+            while (true) {
+                if (stopBeforeSceneCopy) {
+                    QueuedStream head = queue.peek();
+                    if (head == null || head.copySceneColor()) break;
+                }
+                qs = queue.poll();
+                if (qs == null) break;
                 try {
                     if (!isUi && scanLightsUboWrite(qs.segment())) {
                         sawLightsWrite = true;
@@ -1930,7 +1963,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     markArenaConsumed(qs.segment());
                 }
             }
-            if (!isUi && !sawLightsWrite) {
+            if (!isUi && !stopBeforeSceneCopy && !sawLightsWrite) {
                 modLightsCount = 0;
             }
             if (submit) {
@@ -2218,6 +2251,66 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             return whiteTexView;
         }
         return v;
+    }
+
+    /**
+     * Blits a live mod-uploaded {@code MRHI_NS_TEXTURE} ({@code 0x3000_0000 | tex_id}) texture into
+     * a vanilla {@link net.minecraft.client.gui.GuiGraphicsExtractor} (used by {@code MHP1}
+     * {@code CMD_GPU_TEX} and {@code TOOLTIP_CMD_BLIT_GPU_TEX}). Never exposes reserved host
+     * render-target handles. Silently returns {@code false} if the texture was destroyed or is not
+     * yet uploaded.
+     */
+    public boolean blitGpuTex(
+        Minecraft mc,
+        HostCoreRuntime runtime,
+        net.minecraft.client.gui.GuiGraphicsExtractor gge,
+        long mrhiHandle,
+        int x0,
+        int y0,
+        int x1,
+        int y1,
+        float u0,
+        float v0,
+        float u1,
+        float v1,
+        int argb,
+        boolean linear
+    ) {
+        if (gge == null || x1 <= x0 || y1 <= y0 || (argb >>> 24) == 0) {
+            return false;
+        }
+        if ((mrhiHandle & 0xFFFF_FFFF_F000_0000L) != com.marrow.hostcore.HostQueryCodec.MRHI_NS_TEXTURE
+            || (mrhiHandle & com.marrow.hostcore.HostQueryCodec.GPU_STREAM_MAX_HANDLE) == 0L) {
+            return false;
+        }
+        if (!pendingResources.isEmpty() && mc != null) {
+            flushPendingResources(mc, runtime);
+        }
+        GpuTextureView view = views.get(mrhiHandle);
+        if (view == null) {
+            return false;
+        }
+        GpuDevice device = RenderSystem.tryGetDevice();
+        if (device == null) {
+            return false;
+        }
+        ensureBuiltinSamplers(device);
+        GpuSampler samp = linear ? linearSampler : nearestSampler;
+        if (samp == null) {
+            return false;
+        }
+        if (gge instanceof GuiGraphicsBlitAccess acc) {
+            acc.marrow$innerBlit(
+                net.minecraft.client.gui.GuiPipeline.TEXTURED, view, samp,
+                x0, y0, x1, y1, u0, u1, v0, v1, argb
+            );
+            return true;
+        }
+        if (argb == 0xFFFF_FFFF) {
+            gge.blit(view, samp, x0, y0, x1, y1, u0, u1, v0, v1);
+            return true;
+        }
+        return false;
     }
 
     @Override

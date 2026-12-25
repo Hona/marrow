@@ -85,6 +85,7 @@ public final class Mc264Hooks {
     public static final String BLOCK_OPS_CLIENT = "com/marrow/mc264/Mc264BlockOpsClient";
     public static final String TOOLTIP_BRIDGE = "com/marrow/mc264/Mc264TooltipBridge";
     public static final String GUI_GRAPHICS_TOOLTIP_ACCESS = "com/marrow/hostcore/GuiGraphicsTooltipAccess";
+    public static final String GUI_GRAPHICS_BLIT_ACCESS = "com/marrow/mc264/GuiGraphicsBlitAccess";
     public static final String ENTITY_INSPECT = "com/marrow/mc264/Mc264EntityInspect";
     public static final String CRAFT_BLOCK_OPS = "com/marrow/mc264/Mc264CraftBlockOps";
 
@@ -2326,6 +2327,8 @@ public final class Mc264Hooks {
                 Arg.aload(1)),
             Hook.tail("onDisconnected", "()V",
                 ADAPTER, "onHudDisconnected", "()V"),
+            Hook.headVeto("extractRenderState", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "shouldSuppressAllVanillaHud", "()Z"),
             Hook.head("extractRenderState", DESC_TOAST_EXTRACT,
                 HUD_PHASES, "onHudExtractHead",
                 "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
@@ -2402,6 +2405,10 @@ public final class Mc264Hooks {
             Hook.headVeto("extractTextureOverlay",
                 "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/resources/Identifier;F)V",
                 HUD_PHASES, "shouldSuppressTextureOverlay", "()Z"),
+            Hook.headVeto("extractCrosshair", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "shouldSuppressCrosshair", "()Z"),
+            Hook.headVeto("extractHotbarAndDecorations", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "shouldSuppressHotbar", "()Z"),
             Hook.head("extractEffects", DESC_TOAST_EXTRACT,
                 HUD_PHASES, "onEffectsExtractHead", DESC_TOAST_EXTRACT,
                 Arg.aload(1)),
@@ -3246,16 +3253,30 @@ public final class Mc264Hooks {
             return next != null ? next : patched;
         }
         if (!dedicatedServer && CLS_GUI_GRAPHICS_EXTRACTOR.equals(internalName)) {
-            byte[] base = patched != null ? patched : classBytes;
+            byte[] cur = patched != null ? patched : classBytes;
             byte[] next = ClassFileHooker.implementFieldAccessors(
-                base,
+                cur,
                 GUI_GRAPHICS_TOOLTIP_ACCESS,
                 List.of(new ClassFileHooker.FieldAccessor(
                     "deferredTooltip", "Ljava/lang/Runnable;",
                     "marrow$getDeferredTooltip", "marrow$setDeferredTooltip")),
                 resolver
             );
-            return next != null ? next : patched;
+            if (next != null) {
+                cur = next;
+                patched = next;
+            }
+            byte[] blit = ClassFileHooker.implementFieldAccessors(
+                cur,
+                GUI_GRAPHICS_BLIT_ACCESS,
+                List.of(),
+                List.of(new ClassFileHooker.MethodInvoker(
+                    "innerBlit",
+                    "(Lnet/minecraft/client/gui/GuiPipeline;Lcom/mojang/renderpearl/api/textures/GpuTextureView;Lcom/mojang/renderpearl/api/textures/GpuSampler;IIIIFFFFI)V",
+                    "marrow$innerBlit")),
+                resolver
+            );
+            return blit != null ? blit : patched;
         }
         if (!dedicatedServer && CLS_CREATIVE_SCREEN.equals(internalName)) {
             byte[] cur = patched != null ? patched : classBytes;

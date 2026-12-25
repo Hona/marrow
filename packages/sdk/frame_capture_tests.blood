@@ -1,0 +1,95 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn fc_codec_zero_alloc_check() -> bool {
+    let rbuf: [u8; 20] = [0u8; 20]
+    if !encode_capture_world_req(mut rbuf, CAPTURE_STAGE_WORLD_POST, CAPTURE_CROP_CENTER_SQUARE, 256u32, 256u32, CAPTURE_FLAG_HIDE_HAND | CAPTURE_FLAG_HIDE_OUTLINE) {
+        return false
+    }
+    let .Some((st, cm, mw, mh, fl)) = decode_capture_world_req(rbuf) else { return false }
+    if st != 0u32 || cm != 1u32 || mw != 256u32 || mh != 256u32 || fl != 3u32 {
+        return false
+    }
+    let dbuf: [u8; 44] = [0u8; 44]
+    let dst: Rect = Rect { x: 10.0f32, y: 20.0f32, w: 64.0f32, h: 64.0f32 }
+    if !encode_ui_draw_gpu_tex_req(mut dbuf, 7u32, dst, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 0xFFFF_FFFFu32, UI_GPU_TEX_FLAG_LINEAR) {
+        return false
+    }
+    let .Some((tid, dd, u0, v0, u1, v1, tint, dfl)) = decode_ui_draw_gpu_tex_req(dbuf) else { return false }
+    tid == 7u32 && dd.w == 64.0f32 && u0 == 0.0f32 && v0 == 0.0f32 && u1 == 1.0f32 && v1 == 0.5f32 && tint == 0xFFFF_FFFFu32 && dfl == UI_GPU_TEX_FLAG_LINEAR
+}
+
+test "frame_capture_codecs_tooltip_and_hud_suppress" {
+    assert fc_codec_zero_alloc_check()
+    assert HUD_SUPPRESS_CROSSHAIR == (1u32 << 5u32)
+    assert HUD_SUPPRESS_HOTBAR == (1u32 << 6u32)
+    assert HUD_SUPPRESS_ALL_VANILLA == (1u32 << 7u32)
+    assert (HUD_SUPPRESS_VALID_MASK & (HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA))
+        == (HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA)
+
+    assert !capture_world_req_valid(1u32, 0u32, 64u32, 64u32, 0u32)
+    assert !capture_world_req_valid(0u32, 2u32, 64u32, 64u32, 0u32)
+    assert !capture_world_req_valid(0u32, 0u32, 0u32, 64u32, 0u32)
+    assert !capture_world_req_valid(0u32, 0u32, 1025u32, 64u32, 0u32)
+    assert !look_sensitivity_valid(0.0f32)
+    assert !look_sensitivity_valid(4.1f32)
+    assert !look_sensitivity_valid(std.f32.NAN)
+    assert look_sensitivity_valid(0.01f32) && look_sensitivity_valid(4.0f32)
+
+    let tb: TooltipCmdBuilder = tooltip_cmd_builder_new()
+    assert tooltip_cmd_blit_gpu_tex(mut tb, 2i32, 4i32, 32u16, 32u16, 9u32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFF_FFFFu32, 0u8)
+    assert !tooltip_cmd_blit_gpu_tex(mut tb, 0i32, 0i32, 32u16, 32u16, 0u32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFF_FFFFu32, 0u8)
+    assert !tooltip_cmd_blit_gpu_tex(mut tb, 0i32, 0i32, 32u16, 32u16, 9u32, -0.1f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFF_FFFFu32, 0u8)
+    assert !tooltip_cmd_blit_gpu_tex(mut tb, 0i32, 0i32, 32u16, 32u16, 9u32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFF_FFFFu32, 2u8)
+    assert validate_tooltip_cmds(tb.buf.view_of())
+    let .Some((cv, next)) = decode_tooltip_cmd_at(tb.buf.view_of(), 0u64) else { assert false; return }
+    assert cv.op == TOOLTIP_CMD_BLIT_GPU_TEX && cv.item_hash == 9u64 && cv.w == 32u16 && next == TOOLTIP_CMD_BLIT_GPU_TEX_BYTES
+}
+
+test "frame_capture_sim_host_capture_draw_and_sensitivity" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let px: [u8; 4] = [255u8, 10u8, 20u8, 255u8]
+    let empty: [u8; 0] = []
+    let small: [u8; 4] = [0u8; 4]
+    let out: [u8; 16] = [0u8; 16]
+    let r: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 32.0f32, h: 32.0f32 }
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+    let rid: u64 = 0u64
+    let tid: u32 = 0u32
+    provide { SimHost(s) } {
+        rid = Gpu.capture_world_request(CAPTURE_STAGE_WORLD_POST, CAPTURE_CROP_FULL, 64u32, 64u32, 0u32)
+        assert rid != 0u64
+        assert Gpu.capture_world_poll(rid, mut empty) == 0i64
+        tid = Gpu.texture_upload_rgba8(1u32, 1u32, px, 0u32)
+        assert tid != 0u32
+        assert Ui.draw_gpu_tex(tid, r, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFF_FFFFu32, 0u32)
+        assert Gpu.set_look_sensitivity_scale(0.5f32)
+        assert !Gpu.set_look_sensitivity_scale(0.0f32)
+    }
+    assert sim_enqueue_capture_rgba8(s, 1u32, 1u32, px)
+
+    // Cross-slot denied for both poll and draw_gpu_tex.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
+    provide { SimHost(s) } {
+        assert Gpu.capture_world_poll(rid, mut empty) == CAPTURE_ERR_NOT_FOUND
+        assert !Ui.draw_gpu_tex(tid, r, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFF_FFFFu32, 0u32)
+        assert Gpu.set_look_sensitivity_scale(0.5f32)
+    }
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.frame_capture.look_sensitivity_scale == 0.25f32
+        st.active_mod_slot = 1u16
+    })
+    provide { SimHost(s) } {
+        assert Gpu.capture_world_poll(rid, mut empty) == 12i64
+        assert Gpu.capture_world_poll(rid, mut small) == CAPTURE_ERR_TOO_SMALL
+        assert Gpu.capture_world_poll(rid, mut out) == 12i64
+        assert decode_capture_header(out[0u64..12u64]) == .Some((1u32, 1u32))
+        assert out[8u64] == 255u8 && out[9u64] == 10u8
+        assert Gpu.capture_world_poll(rid, mut empty) == CAPTURE_ERR_NOT_FOUND
+        assert Gpu.tex_destroy(tid)
+        assert !Ui.draw_gpu_tex(tid, r, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFF_FFFFu32, 0u32)
+    }
+}

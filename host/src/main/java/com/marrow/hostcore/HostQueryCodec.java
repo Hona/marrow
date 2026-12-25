@@ -228,6 +228,18 @@ public final class HostQueryCodec {
     public static final int TT_CMD_BLIT_SPRITE = 3;
     public static final int TT_CMD_ITEM = 4;
     public static final int TT_CMD_TEXT = 5;
+    /** Embedded tooltip command: blit a mod-owned/shared {@code Gpu} RGBA8 texture (34 bytes). */
+    public static final int TT_CMD_BLIT_GPU_TEX = 6;
+    /** Fixed byte length of {@link #TT_CMD_BLIT_GPU_TEX}. */
+    public static final int TT_CMD_BLIT_GPU_TEX_BYTES = 34;
+    /** {@link #TT_CMD_BLIT_GPU_TEX} flag bit 0: use linear sampling instead of nearest-neighbor. */
+    public static final int TT_GPU_TEX_FLAG_LINEAR = 1 << 0;
+    /** Bitmask of valid {@link #TT_CMD_BLIT_GPU_TEX} flags. */
+    public static final int TT_GPU_TEX_FLAG_MASK = TT_GPU_TEX_FLAG_LINEAR;
+    /** {@code MRHI} texture handle namespace matching {@code rhi.MRHI_NS_TEXTURE}. */
+    public static final long MRHI_NS_TEXTURE = 0x3000_0000L;
+    /** Maximum 1-based {@code Gpu} streaming texture handle matching {@code GPU_STREAM_MAX_HANDLE}. */
+    public static final int GPU_STREAM_MAX_HANDLE = 0x0FFF_FFFF;
     public static final int TT_ITEM_DECORATIONS = 1 << 0;
     public static final int TT_ITEM_FLAG_MASK = 0x01;
     public static final int TT_TEXT_SHADOW = 1 << 0;

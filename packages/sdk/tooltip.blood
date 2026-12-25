@@ -118,6 +118,14 @@ pub const TOOLTIP_CMD_BLIT_SPRITE: u8 = 3u8
 pub const TOOLTIP_CMD_ITEM: u8 = 4u8
 /// Embedded tooltip replay command: scaled styled text (`16 + txt_len` bytes).
 pub const TOOLTIP_CMD_TEXT: u8 = 5u8
+/// Embedded tooltip replay command: blit a mod-owned/shared `Gpu` RGBA8 texture (`34` bytes).
+pub const TOOLTIP_CMD_BLIT_GPU_TEX: u8 = 6u8
+/// Fixed byte length of a `TOOLTIP_CMD_BLIT_GPU_TEX` record.
+pub const TOOLTIP_CMD_BLIT_GPU_TEX_BYTES: u64 = 34u64
+/// `TOOLTIP_CMD_BLIT_GPU_TEX` flag bit 0: use bilinear sampling instead of nearest-neighbor.
+pub const TOOLTIP_GPU_TEX_FLAG_LINEAR: u8 = 1u8 << 0u8
+/// Bitmask of all defined `TOOLTIP_CMD_BLIT_GPU_TEX` flags.
+pub const TOOLTIP_GPU_TEX_FLAG_MASK: u8 = TOOLTIP_GPU_TEX_FLAG_LINEAR
 
 /// `TOOLTIP_CMD_ITEM` flag bit 0: draw durability/custom bar and count (or override label).
 pub const TOOLTIP_ITEM_DECORATIONS: u8 = 1u8 << 0u8
@@ -814,6 +822,34 @@ pub fn decode_tooltip_cmd_at(cmds: [u8], off: u64) -> Option<(TooltipCmdView, u6
             str_off: soff, str_len: tlen,
         }, soff + tlen))
     }
+    if op == TOOLTIP_CMD_BLIT_GPU_TEX {
+        if rem < TOOLTIP_CMD_BLIT_GPU_TEX_BYTES { return .None }
+        let flags: u8 = cmds[off + 1u64]
+        if (flags & (~TOOLTIP_GPU_TEX_FLAG_MASK)) != 0u8 { return .None }
+        let x: i32 = tt_unpack_i16(cmds, off + 2u64)
+        let y: i32 = tt_unpack_i16(cmds, off + 4u64)
+        let w: u16 = wire.get_u16_le(cmds, off + 6u64)
+        let h: u16 = wire.get_u16_le(cmds, off + 8u64)
+        let tex_id: u32 = wire.get_u32_le(cmds, off + 10u64)
+        let u0: f32 = wire.get_f32_le(cmds, off + 14u64)
+        let v0: f32 = wire.get_f32_le(cmds, off + 18u64)
+        let u1: f32 = wire.get_f32_le(cmds, off + 22u64)
+        let v1: f32 = wire.get_f32_le(cmds, off + 26u64)
+        let rgba: u32 = wire.get_u32_le(cmds, off + 30u64)
+        if w > TOOLTIP_MAX_COMP_DIM || h > TOOLTIP_MAX_COMP_DIM
+            || tex_id == 0u32 || tex_id > GPU_STREAM_MAX_HANDLE
+            || !gpu_tex_uv_valid(u0, v0, u1, v1)
+        {
+            return .None
+        }
+        return .Some((TooltipCmdView {
+            op: op, flags: flags, x: x, y: y, w: w, h: h,
+            src_w: 0u16, src_h: 0u16, tex_w: 0u16, tex_h: 0u16,
+            u: u0, v: v0, scale: 1.0f32, rgba: rgba,
+            item_hash: tex_id.to_u64(), meta_id: u1.to_bits(), count: v1.to_bits(),
+            str_off: off, str_len: 0u64,
+        }, off + TOOLTIP_CMD_BLIT_GPU_TEX_BYTES))
+    }
     .None
 }
 
@@ -945,6 +981,53 @@ pub fn tooltip_cmd_blit_tex(
     rgba: u32,
 ) -> bool {
     tooltip_cmd_blit_tex_region(mut b, texture_id, x, y, w, h, u, v, w, h, tex_w, tex_h, rgba)
+}
+
+/// Appends a dynamic `Gpu` RGBA8 texture blit (`TOOLTIP_CMD_BLIT_GPU_TEX`, `rgba` tint `0xRRGGBBAA`,
+/// `flags`: `0` = nearest-neighbor, `TOOLTIP_GPU_TEX_FLAG_LINEAR` = bilinear). The calling mod slot
+/// must own `tex_id` (or have read-only access via `Gpu.resource_share`).
+pub fn tooltip_cmd_blit_gpu_tex(
+    mut b: TooltipCmdBuilder,
+    x: i32,
+    y: i32,
+    w: u16,
+    h: u16,
+    tex_id: u32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    rgba: u32,
+    flags: u8,
+) -> bool {
+    let .Some(px) = tt_pack_i16(x) else { return false }
+    let .Some(py) = tt_pack_i16(y) else { return false }
+    if (flags & (~TOOLTIP_GPU_TEX_FLAG_MASK)) != 0u8
+        || w > TOOLTIP_MAX_COMP_DIM || h > TOOLTIP_MAX_COMP_DIM
+        || tex_id == 0u32 || tex_id > GPU_STREAM_MAX_HANDLE
+        || !gpu_tex_uv_valid(u0, v0, u1, v1)
+    {
+        return false
+    }
+    if b.count >= TOOLTIP_MAX_COMP_CMDS || b.buf.len() + TOOLTIP_CMD_BLIT_GPU_TEX_BYTES > TOOLTIP_MAX_COMP_BYTES {
+        return false
+    }
+    let rec: [u8; 34] = [0u8; 34]
+    rec[0u64] = TOOLTIP_CMD_BLIT_GPU_TEX
+    rec[1u64] = flags
+    wire.put_u16_le(mut rec, 2u64, px)
+    wire.put_u16_le(mut rec, 4u64, py)
+    wire.put_u16_le(mut rec, 6u64, w)
+    wire.put_u16_le(mut rec, 8u64, h)
+    wire.put_u32_le(mut rec, 10u64, tex_id)
+    wire.put_f32_le(mut rec, 14u64, u0)
+    wire.put_f32_le(mut rec, 18u64, v0)
+    wire.put_f32_le(mut rec, 22u64, u1)
+    wire.put_f32_le(mut rec, 26u64, v1)
+    wire.put_u32_le(mut rec, 30u64, rgba)
+    tt_push_slice(mut b.buf, rec)
+    b.count += 1u32
+    true
 }
 
 /// Appends a GUI atlas sprite blit (for example `"minecraft:hud/food_full"`, `rgba` tint `0xRRGGBBAA`).

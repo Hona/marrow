@@ -2213,6 +2213,110 @@ pub fn compute_mrhi_ui_projection(fbw: i32, fbh: i32, ctx_w: i32, ctx_h: i32, gu
     (vw, vh, gs)
 }
 
+/// Encodes a batch of 48-byte `UiInstance48` records `[batch_start .. batch_start + inst_count)`
+/// while splitting draw calls around dynamic `Ui.draw_gpu_tex` spans (rebinding `u2` to each ready
+/// `MRHI_NS_TEXTURE` handle and skipping any handle not yet in `ready_textures`).
+pub fn build_mrhi_ui_stream_with_gpu_tex(
+    inst_bytes: [u8],
+    batch_start: u32,
+    inst_count: u32,
+    spans: [ui.UiGpuTexSpan],
+    ready_textures: Set<u32>,
+    fb_w: u32,
+    fb_h: u32,
+    logical_w: f32,
+    logical_h: f32,
+    gui_scale: f32,
+    unicode_tiled: bool,
+    mut out: [u8],
+) -> u64 {
+    let need: u64 = inst_count.to_u64() * 48u64
+    if inst_count == 0u32 || inst_bytes.len() < need || fb_w == 0u32 || fb_h == 0u32 { return 0u64 }
+    let .Some(w) = rhi.CmdWriter.begin(mut out) else { return 0u64 }
+    let vsl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_VBO, offset: 0u64, length: need }
+    if !rhi.CmdWriter.write_buffer(mut w, mut out, vsl, inst_bytes[0u64..need]) { return 0u64 }
+    let rpd: rhi.RenderPassDesc = rhi.RenderPassDesc {
+        x: 0u32, y: 0u32, width: fb_w, height: fb_h,
+        depth: rhi.DepthAttachmentDesc.none(),
+    }
+    let col: [rhi.ColorAttachmentDesc; 1] = [rhi.ColorAttachmentDesc {
+        view: rhi.MRHI_HANDLE_MAIN_COLOR,
+        load_op: .Load,
+        store_op: .Store,
+        clear_rgba: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }]
+    if !rhi.CmdWriter.begin_render_pass(mut w, mut out, rpd, col) { return 0u64 }
+    if !rhi.CmdWriter.set_pipeline(mut w, mut out, rhi.MRHI_HANDLE_PIPE_UI48) { return 0u64 }
+    if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, rhi.MRHI_HANDLE_TEX_UI_FONT.to_u64(), rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
+    if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 2u32, rhi.MRHI_HANDLE_TEX_UI_KIT.to_u64(), rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
+    if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 3u32, rhi.MRHI_HANDLE_TEX_UI_ITEM.to_u64(), rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
+    if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 4u32, rhi.MRHI_HANDLE_TEX_UI_SPRITE.to_u64(), rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
+    let pc: [u8; 16] = [0u8; 16]
+    wire.put_u32_le(mut pc, 0u64, logical_w.to_bits())
+    wire.put_u32_le(mut pc, 4u64, logical_h.to_bits())
+    wire.put_u32_le(mut pc, 8u64, gui_scale.to_bits())
+    let font_flag: f32 = if unicode_tiled { 1.0f32 } else { 0.0f32 }
+    wire.put_u32_le(mut pc, 12u64, font_flag.to_bits())
+    if !rhi.CmdWriter.push_constants(mut w, mut out, pc) { return 0u64 }
+    if !rhi.CmdWriter.set_vertex_buffer(mut w, mut out, 0u32, vsl) { return 0u64 }
+
+    let batch_end: u32 = batch_start + inst_count
+    let cur: u32 = batch_start
+    let bound_kit: bool = true
+    let bound_tex: u32 = 0u32
+    let bound_lin: bool = false
+    let si: u64 = 0u64
+    while si < spans.len() {
+        let sp: ui.UiGpuTexSpan = spans[si]
+        if sp.inst_idx < cur {
+            si += 1u64
+            continue
+        }
+        if sp.inst_idx >= batch_end {
+            break
+        }
+        if sp.inst_idx > cur {
+            if !bound_kit {
+                if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 2u32, rhi.MRHI_HANDLE_TEX_UI_KIT.to_u64(), rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
+                bound_kit = true
+                bound_tex = 0u32
+            }
+            if !rhi.CmdWriter.draw(mut w, mut out, 4u32, sp.inst_idx - cur, 0u32, cur - batch_start) { return 0u64 }
+            cur = sp.inst_idx
+        }
+        // Coalesce adjacent gpu_tex quads sharing the same (tex_handle, linear).
+        let run: u32 = 1u32
+        while si + run.to_u64() < spans.len() {
+            let nxt: ui.UiGpuTexSpan = spans[si + run.to_u64()]
+            if nxt.inst_idx == cur + run && nxt.inst_idx < batch_end && nxt.tex_handle == sp.tex_handle && nxt.linear == sp.linear {
+                run += 1u32
+            } else {
+                break
+            }
+        }
+        if ready_textures.contains(sp.tex_handle) {
+            if bound_kit || bound_tex != sp.tex_handle || bound_lin != sp.linear {
+                let samp: u64 = if sp.linear { rhi.MRHI_HANDLE_SAMPLER_LINEAR } else { rhi.MRHI_HANDLE_SAMPLER_NEAREST }
+                if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 2u32, sp.tex_handle.to_u64(), samp) { return 0u64 }
+                bound_kit = false
+                bound_tex = sp.tex_handle
+                bound_lin = sp.linear
+            }
+            if !rhi.CmdWriter.draw(mut w, mut out, 4u32, run, 0u32, cur - batch_start) { return 0u64 }
+        }
+        cur += run
+        si += run.to_u64()
+    }
+    if cur < batch_end {
+        if !bound_kit {
+            if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 2u32, rhi.MRHI_HANDLE_TEX_UI_KIT.to_u64(), rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
+        }
+        if !rhi.CmdWriter.draw(mut w, mut out, 4u32, batch_end - cur, 0u32, cur - batch_start) { return 0u64 }
+    }
+    if !rhi.CmdWriter.end_render_pass(mut w, mut out) { return 0u64 }
+    w.byte_len()
+}
+
 /// Encodes a batch of 48-byte `UiInstance48` records into a single-draw-call color-only `MRHI` v1 stream.
 /// Submit with `rhi.MRHI_SUBMIT_FLAG_POST_GUI`.
 pub fn build_mrhi_ui_stream(
@@ -2981,6 +3085,12 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
             si += 1u64
         }
     }
+    if b_sl5[0u64].pending_tex_deletes.len() > 0u64
+        || b_sl5[0u64].pending_tex_uploads.len() > 0u64
+        || b_sl5[0u64].gpu_stream.pending_tex_writes.len() > 0u64
+    {
+        mrhi_stage_and_drain_resources(mut b_sl5[0u64])
+    }
     mrhi_drain_uploads(mut b_sl5[0u64])
     mrhi_emit_missing_ui_icons(mut b_sl5[0u64], mut ctx_sl4[0u64])
 
@@ -2991,7 +3101,9 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
         )
         let use_arena_ui: bool = b_sl5[0u64].mrhi_arena_addr != 0u64
         let want_cap: u64 = if use_arena_ui { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
-        let max_batch: u32 = if use_arena_ui { MRHI_ARENA_UI_MAX_BATCH_INSTS } else { MRHI_UI_MAX_BATCH_INSTS }
+        let has_gpu_tex: bool = ctx_sl4[0u64].gpu_tex_spans.len() > 0u64
+        let raw_max_batch: u32 = if use_arena_ui { MRHI_ARENA_UI_MAX_BATCH_INSTS } else { MRHI_UI_MAX_BATCH_INSTS }
+        let max_batch: u32 = if has_gpu_tex && raw_max_batch > 512u32 { raw_max_batch - 512u32 } else if has_gpu_tex && raw_max_batch > 64u32 { 64u32 } else { raw_max_batch }
         let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut b_sl5[0u64].mrhi_scratch, Vec.new<u8>())
         if buf.len() < want_cap {
             buf = Vec.filled<u8>(want_cap, 0u8)
@@ -3002,7 +3114,15 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
             let take: u32 = if rem > max_batch { max_batch } else { rem }
             let bo: u64 = start.to_u64() * 48u64
             let be: u64 = bo + take.to_u64() * 48u64
-            let n: u64 = build_mrhi_ui_stream(ctx_sl4[0u64].inst_bytes_48.view_of()[bo..be], take, fbw.to_u32(), fbh.to_u32(), vw, vh, gs, uni_on, mut buf)
+            let n: u64 = if has_gpu_tex {
+                build_mrhi_ui_stream_with_gpu_tex(
+                    ctx_sl4[0u64].inst_bytes_48.view_of()[bo..be], start, take,
+                    ctx_sl4[0u64].gpu_tex_spans.view_of(), b_sl5[0u64].mrhi_ready_textures,
+                    fbw.to_u32(), fbh.to_u32(), vw, vh, gs, uni_on, mut buf,
+                )
+            } else {
+                build_mrhi_ui_stream(ctx_sl4[0u64].inst_bytes_48.view_of()[bo..be], take, fbw.to_u32(), fbh.to_u32(), vw, vh, gs, uni_on, mut buf)
+            }
             if n >= rhi.MRHI_HEADER_BYTES {
                 if mrhi_push_submit(mut b_sl5[0u64], rhi.MRHI_SUBMIT_FLAG_POST_GUI, buf[0u64..n]) {
                     drew = true

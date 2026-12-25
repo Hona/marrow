@@ -9429,6 +9429,9 @@ public final class Mc264HooksTest {
                         check(ClassFile.of().parse(patched).interfaces().stream()
                                 .anyMatch(ie -> Mc264Hooks.GUI_GRAPHICS_TOOLTIP_ACCESS.equals(ie.asInternalName())),
                             "patched 26.4.1 GuiGraphicsExtractor implements GuiGraphicsTooltipAccess");
+                        check(ClassFile.of().parse(patched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.GUI_GRAPHICS_BLIT_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 GuiGraphicsExtractor implements GuiGraphicsBlitAccess");
                         check(methodInvokes(patched, "setTooltipForNextFrameInternal",
                                 "(Lnet/minecraft/client/gui/Font;Ljava/util/List;IILnet/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipPositioner;Lnet/minecraft/resources/Identifier;ZI)V")
                                 .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onSetTooltipForNextFrameInternal"),

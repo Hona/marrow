@@ -10081,7 +10081,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static boolean shouldHideFirstPersonHand() {
         Mc264Adapter ad = active;
         Mc264CameraOps co = ad != null ? ad.cameraOps : null;
-        return co != null && co.isHandHidden() || Mc264DetachedCamera.shouldHideHand();
+        return co != null && co.isHandHidden() || Mc264DetachedCamera.shouldHideHand() || Mc264FrameReadback.shouldHideHand();
     }
 
     private Mc264WorldItemText ensureWorldItemText() {
@@ -10179,7 +10179,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static boolean shouldSuppressBlockOutline() {
         Mc264Adapter ad = active;
         Mc264CameraOps co = ad != null ? ad.cameraOps : null;
-        return co != null && co.isBlockOutlineHidden();
+        return (co != null && co.isBlockOutlineHidden()) || Mc264FrameReadback.shouldHideBlockOutline();
     }
 
     /** Redirects {@code Camera.update}'s {@code Math.max(rd * 64, cloudRange * 16)} for {@code Gpu.set_far_plane}. */
@@ -10326,11 +10326,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (!checkedLights && ad.lightPass != null) {
                 ad.lightPass.skip();
             }
-            ad.worldBridge.flushWorldPost(mc, ad.runtime);
+            // Flush 3D MRHI meshes first, then world items/text, then post_pass (copySceneColor)
+            // streams so mounted 3D world items are tinted by active post_pass filters and captured.
+            ad.worldBridge.flushWorldPrePost(mc, ad.runtime);
             Mc264WorldItemText wit = ad.worldItemText;
             if (wit != null) {
                 wit.flushWorldPost(mc, ad.runtime, camera, projection);
             }
+            ad.worldBridge.flushWorldPost(mc, ad.runtime);
+            Mc264FrameReadback.onWorldPost(mc, ad.runtime);
         }
     }
 
@@ -10352,7 +10356,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         runtime.drainClientCommands();
-        worldBridge.flushWorldPost(client, runtime);
+        worldBridge.flushWorldPrePost(client, runtime);
         try {
             if (lightPass == null) {
                 lightPass = new LightPass(lightBytes);

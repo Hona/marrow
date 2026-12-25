@@ -71,6 +71,8 @@ pub const MHP_CMD_PUSH_POSE: u8 = 8u8
 pub const MHP_CMD_POP_POSE: u8 = 9u8
 /// `MHP1` draw command: extended item stack with tint and size/decoration/pop flags (`60 + id_len B`).
 pub const MHP_CMD_ITEM_EX: u8 = 10u8
+/// `MHP1` draw command: dynamic `Gpu` RGBA8 texture blit (`48 B`).
+pub const MHP_CMD_GPU_TEX: u8 = 11u8
 
 /// `MHP_CMD_ITEM` flag bit 0: force enchantment glint overlay.
 pub const MHP_ITEM_FLAG_GLINT: u8 = 1u8 << 0u8
@@ -777,6 +779,43 @@ pub fn rt_hud_phase_emit_pop_clip(bh: u64) needs { sys.SysC } {
     defer rt_box_put<HostBridge>(bh, move b_bx)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
     hp_emit_pop_clip_in(mut b_sl[0u64].hud_phase)
+}
+
+/// Appends an `MHP_CMD_GPU_TEX` record for `Ui.draw_gpu_tex` during `HOOK_HUD_PHASE`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_phase_emit_gpu_tex_in(
+    mut st: HudPhaseState,
+    mrhi_handle: u32,
+    dst_rect: marrow.Rect,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    tint_rgba: u32,
+    linear: bool,
+) -> bool needs { sys.SysC } {
+    if (tint_rgba & 0xFFu32) == 0u32 {
+        return true
+    }
+    if !hp_rect_finite(dst_rect) || !(dst_rect.w > 0.0f32) || !(dst_rect.h > 0.0f32) {
+        return false
+    }
+    let .Some(dst) = hp_reserve(mut st, 48u64, 0u64) else { return false }
+    let buf: [u8; 48] = [0u8; 48]
+    let fl: u8 = if linear { 1u8 } else { 0u8 }
+    hp_write_hdr(mut buf, MHP_CMD_GPU_TEX, fl, 48u32)
+    wire.put_u32_le(mut buf, 8u64, mrhi_handle)
+    wire.put_u32_le(mut buf, 12u64, tint_rgba)
+    wire.put_u32_le(mut buf, 16u64, dst_rect.x.to_bits())
+    wire.put_u32_le(mut buf, 20u64, dst_rect.y.to_bits())
+    wire.put_u32_le(mut buf, 24u64, dst_rect.w.to_bits())
+    wire.put_u32_le(mut buf, 28u64, dst_rect.h.to_bits())
+    wire.put_u32_le(mut buf, 32u64, u0.to_bits())
+    wire.put_u32_le(mut buf, 36u64, v0.to_bits())
+    wire.put_u32_le(mut buf, 40u64, u1.to_bits())
+    wire.put_u32_le(mut buf, 44u64, v1.to_bits())
+    sys.SysC.msys_mem_write(dst, buf)
+    true
 }
 
 /// Appends an `MHP_CMD_ITEM_EX` record for `Ui.item_ex` during `HOOK_HUD_PHASE`.

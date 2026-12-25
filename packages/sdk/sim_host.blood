@@ -2150,6 +2150,8 @@ pub struct SimState {
     pub client_opt_weather_radius: i32
     /// Simulated creative-tab variant overrides, client `SoundEvent` voices, and predicted local velocity.
     pub client_media: SimClientMediaState
+    /// Simulated pre-HUD world framebuffer captures, `Ui.draw_gpu_tex` draws, and look sensitivity.
+    pub frame_capture: SimFrameCaptureState
     /// Last opt-out flags passed to `Ui.set_screen_menu_meta`.
     pub screen_menu_flags: u32
     /// Last carried `ItemView` passed to `Ui.set_screen_menu_meta`.
@@ -2867,6 +2869,7 @@ pub fn SimState.new() -> SimState {
         client_opt_hide_lightning_flashes: 0i32
         client_opt_weather_radius: 10i32
         client_media: SimClientMediaState.new()
+        frame_capture: SimFrameCaptureState.new()
         screen_menu_flags: 0u32
         screen_menu_carried: item_view_empty()
         ride_links: Vec.new<SimRideLink>()

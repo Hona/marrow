@@ -1436,11 +1436,14 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_BLOCK_SCENE_FREE
         || op == SYNC_OP_UI_BLOCK_SCENE
         || op == SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD
-        // 600..699: ClientMediaCodec (4 mutating)
+        // 600..699: ClientMediaCodec (7 mutating; capture_world_poll consumes completed captures)
         || op == SYNC_OP_CREATIVE_TAB_SET_STACKS
         || op == SYNC_OP_CLIENT_SOUND_VOICE
         || op == SYNC_OP_LOCAL_PLAYER_SET_VELOCITY
         || op == SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT
+        || op == SYNC_OP_CAPTURE_WORLD_REQUEST
+        || op == SYNC_OP_CAPTURE_WORLD_POLL
+        || op == SYNC_OP_SET_LOOK_SENSITIVITY
 }
 
 /// Returns `true` when `b` has a bound sync-call target and is in `SIM_CMD_LIVE`.
