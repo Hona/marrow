@@ -7329,6 +7329,8 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
             let eid: u64 = rt_resolve_player_entity_id(b_sl75[0u64], player_id)
             let ok: bool = if live && rt_player_is_elsewhere(b_sl75[0u64], eid) {
                 rt_close_screen_elsewhere(b_sl75[0u64], eid)
+            } else if rt_bridge_has_marrow_screen(b_sl75[0u64]) && b_sl75[0u64].active_screen_id >= BUILTIN_SCREEN_MIN.to_u32() {
+                return false
             } else {
                 rtw_push_close_screen_cmd(b_sl75[0u64], player_id, 0u16)
             }

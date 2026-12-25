@@ -13,6 +13,7 @@ import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.PackSyncCodec;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.PlayerOpsCodec;
+import com.marrow.hostcore.ScreenMetaCodec;
 import com.marrow.hostcore.ScreenMetaCodec.ScreenFrame;
 import com.marrow.hostcore.VersionPolicy;
 import com.marrow.hostcore.WorldMetaCodec;
@@ -572,6 +573,7 @@ public final class Mc264PlayerOps {
         e.x = 0;
         e.y = 0;
         e.z = 0;
+        e.screenToken = 0;
         e.menuSeq = nextMenuSeq(e.menuSeq);
     }
 
@@ -614,19 +616,28 @@ public final class Mc264PlayerOps {
     }
 
     private boolean handleScreen(ServerPlayer sp, int subFlags, byte[] payload, int offset, int length) {
-        if (length != PlayerOpsCodec.SCREEN_CMD_BYTES || (subFlags & ~1) != 0) {
+        if (length != PlayerOpsCodec.SCREEN_CMD_BYTES || (subFlags & ~1) != 0
+            || PlayerOpsCodec.le16(payload, offset + 10) != 0) {
+            return false;
+        }
+        boolean open = subFlags == 1;
+        int screenId = PlayerOpsCodec.le16(payload, offset + 8);
+        int dim = PlayerOpsCodec.le32(payload, offset + 12);
+        long pos64 = PlayerOpsCodec.le64(payload, offset + 16);
+        if (open ? screenId >= ScreenMetaCodec.BUILTIN_SCREEN_MIN : (screenId != 0 || dim != 0 || pos64 != 0L)) {
             return false;
         }
         if (sp.connection == null || !canShowScreens(sp)) {
             return true;
         }
-        boolean open = subFlags == 1;
         int token = open ? recordScreenOpened(sp.getId()) : 0;
         if (!open) {
-            getOrCreateOpenMenu(sp.getId()).screenToken = 0;
+            OpenMenuEntry e = openMenus.get(sp.getId());
+            if (e != null) {
+                e.screenToken = 0;
+            }
         }
-        ScreenFrame frame = new ScreenFrame(open, token, PlayerOpsCodec.le16(payload, offset + 8),
-            PlayerOpsCodec.le32(payload, offset + 12), PlayerOpsCodec.le64(payload, offset + 16));
+        ScreenFrame frame = new ScreenFrame(open, token, screenId, dim, pos64);
         sp.connection.send(new ClientboundCustomPayloadPacket(
             new MarrowPayload(MarrowPayload.typeFor(PackSyncCodec.CHANNEL_SCREEN), frame.encode())
         ));
@@ -674,11 +685,7 @@ public final class Mc264PlayerOps {
         int liveCid = liveVanilla ? (menu.containerId & 0xFFFF) : 0;
         int fallbackDim = (liveVanilla && sp.level() != null) ? Mc264Adapter.dimensionId(sp.level()) : 0;
         boolean screens = canShowScreens(sp);
-        OpenMenuEntry e = openMenus.get(sp.getId());
-        if (!screens && e != null) {
-            onScreenClosed(sp.getId(), e.screenToken);
-        }
-        int n = encodeTrackedOpenMenu(sp.getId(), liveVanilla, liveCid, fallbackDim, out, outCap);
+        int n = encodeTrackedOpenMenu(sp.getId(), liveVanilla, liveCid, fallbackDim, !screens, out, outCap);
         if (n > 0 && screens) {
             out[0] |= (byte) PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_SCREENS;
         }
@@ -694,8 +701,28 @@ public final class Mc264PlayerOps {
         byte[] out,
         int outCap
     ) {
+        return encodeTrackedOpenMenu(playerId, liveVanilla, liveContainerId, fallbackDim, false, out, outCap);
+    }
+
+    /**
+     * Package-private strictly read-only encoder. When {@code expireScreen} is {@code true} and a remote
+     * mod-screen token is still recorded, reports the next sequence without mutating {@link OpenMenuEntry}
+     * so {@link PlayerOpsCodec#SYNC_OP_PLAYER_OPEN_MENU} stays side-effect-free during Forecast/Coalesce.
+     */
+    int encodeTrackedOpenMenu(
+        int playerId,
+        boolean liveVanilla,
+        int liveContainerId,
+        int fallbackDim,
+        boolean expireScreen,
+        byte[] out,
+        int outCap
+    ) {
         OpenMenuEntry e = openMenus.get(playerId);
         int menuSeq = e != null ? e.menuSeq : 0;
+        if (expireScreen && e != null && e.screenToken != 0) {
+            menuSeq = nextMenuSeq(menuSeq);
+        }
         if (!liveVanilla) {
             return PlayerOpsCodec.encodePlayerOpenMenu(out, 0, outCap, 0, 0, 0, menuSeq, 0, 0, 0, 0);
         }

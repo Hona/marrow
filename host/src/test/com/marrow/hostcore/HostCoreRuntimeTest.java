@@ -12101,6 +12101,7 @@ public final class HostCoreRuntimeTest {
         check(McntDefs.DEFAULT_CHANNELS.contains("marrow:pack_sync"), "DEFAULT_CHANNELS has marrow:pack_sync");
         check(McntDefs.DEFAULT_CHANNELS.contains("marrow:cfg_sync"), "DEFAULT_CHANNELS has marrow:cfg_sync");
         check(McntDefs.DEFAULT_CHANNELS.contains("marrow:xray"), "DEFAULT_CHANNELS has marrow:xray");
+        check(McntDefs.DEFAULT_CHANNELS.contains("marrow:screen"), "DEFAULT_CHANNELS has marrow:screen");
         checkEq(McntDefs.DEFAULT_CHANNELS.size(), Set.copyOf(McntDefs.DEFAULT_CHANNELS).size(),
             "DEFAULT_CHANNELS has no duplicates");
         for (String ch : McntDefs.DEFAULT_CHANNELS) {
@@ -12891,7 +12892,7 @@ public final class HostCoreRuntimeTest {
             }
 
             // Reserved host channels blocked from mod registration/send/spoofing.
-            for (String ch : List.of(PackSyncCodec.CHANNEL_PACK_SYNC, PackSyncCodec.CHANNEL_CFG_SYNC, PackSyncCodec.CHANNEL_XRAY)) {
+            for (String ch : List.of(PackSyncCodec.CHANNEL_PACK_SYNC, PackSyncCodec.CHANNEL_CFG_SYNC, PackSyncCodec.CHANNEL_XRAY, PackSyncCodec.CHANNEL_SCREEN)) {
                 check(!rt.registerNetChannel(ch), "registerNetChannel blocks " + ch);
                 check(!rt.isNetChannelAllowed(ch), "isNetChannelAllowed blocks " + ch);
                 check(!rt.sendNetS2c(1L, ch, new byte[] { 1 }, 0, 1), "sendNetS2c blocks " + ch);

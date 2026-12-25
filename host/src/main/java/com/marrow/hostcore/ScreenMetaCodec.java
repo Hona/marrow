@@ -111,6 +111,8 @@ public final class ScreenMetaCodec {
     public static final int MSC1_MAGIC = 0x3143_534D; // "MSC1"
     public static final int MSC1_VERSION = 1;
     public static final int MSC1_FRAME_BYTES = 28;
+    /** First screen ID reserved for built-in runtime screens (never opened by a remote server). */
+    public static final int BUILTIN_SCREEN_MIN = 0xFF00;
 
     public static final int MUP1_MAGIC = 0x3150_554D; // "MUP1"
     public static final int MUP1_VERSION = 1;
@@ -269,10 +271,21 @@ public final class ScreenMetaCodec {
             int flags = bb.getShort() & 0xFFFF;
             int token = bb.getInt();
             int screenId = bb.getShort() & 0xFFFF;
-            if (bb.getShort() != 0 || flags > 1 || (flags == 1 && token == 0)) {
+            int pad = bb.getShort() & 0xFFFF;
+            int dim = bb.getInt();
+            long pos64 = bb.getLong();
+            if (pad != 0 || flags > 1) {
                 return null;
             }
-            return new ScreenFrame(flags == 1, token, screenId, bb.getInt(), bb.getLong());
+            if (flags == 1) {
+                // WorldWrite.open_screen accepts screenId == 0; 0xFF00+ are reserved built-in runtime screens.
+                if (token == 0 || screenId >= BUILTIN_SCREEN_MIN) {
+                    return null;
+                }
+            } else if (screenId != 0 || dim != 0 || pos64 != 0L) {
+                return null;
+            }
+            return new ScreenFrame(flags == 1, token, screenId, dim, pos64);
         }
     }
 
