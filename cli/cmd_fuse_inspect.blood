@@ -449,7 +449,7 @@ priv fn fuse_mcnt_total_records(raw: [u8]) -> u64 {
                 total += value.count(t).to_u64()
                 t += 1u64
             }
-            total + value.custom_stat_count().to_u64() + value.game_rule_count().to_u64() + value.criterion_trigger_count().to_u64()
+            total + value.custom_stat_count().to_u64() + value.game_rule_count().to_u64() + value.criterion_trigger_count().to_u64() + value.game_event_count().to_u64()
         },
         .Err { .. } => 0u64,
     }
@@ -5725,6 +5725,7 @@ priv fn gen_content_exporter_source(
         b.push_str("    }\n")
         b.push_str("    if content.ContentPackView.open_fast(mcnt.view_of()) is .Ok { value: mv } {\n")
         b.push_str("        total += mv.custom_stat_count()\n")
+        b.push_str("        total += mv.game_event_count()\n")
         b.push_str("    }\n")
         b.push_str("    let cb: pack.ClotBuilder = pack.ClotBuilder.new()\n")
         b.push_str("    let _: u32 = cb.add_mod(mod_id, \"0.1.0\", 2u8, 0u64, 0u64)\n")
@@ -10585,6 +10586,7 @@ test "cli_fuse_registrar_discovery_and_missing_mcnt_warning" {
     assert rpkg.contains("Dep { name: \"pack\", caps: [] }")
     let rsrc: str = gen_content_exporter_source(reg_specs, ["auto-mcnt-0-ember.clot"])
     assert rsrc.contains("priv fn wrap_registered_mcnt_clot(")
+    assert rsrc.contains("total += mv.game_event_count()")
     assert rsrc.contains("ember.register_content(mut reg_b_0)")
     assert rsrc.contains("wrap_registered_mcnt_clot(\"ember\", move reg_b_0)")
     let r_call_pos: u64 = rsrc.find("ember.register_content(mut reg_b_0)") ?? 999999u64
