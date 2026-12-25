@@ -2558,6 +2558,7 @@ public final class HostCoreRuntime {
         "marrow.gamedir",
         "marrow.handshakeTimeoutTicks",
         "marrow.home",
+        HostCoreAgent.PROP_HOOKS_STRICT,
         LodBridgeCodec.PROP_MAX_VRAM_MB,
         LodBridgeCodec.PROP_UPLOAD_BUDGET_MB,
         "marrow.mc",

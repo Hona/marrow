@@ -35,10 +35,16 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -56,6 +62,13 @@ import java.util.jar.JarFile;
 public final class HostCoreAgent {
     /** File name of the bootstrap bridge JAR paired with {@code marrow-agent-core.jar}. */
     public static final String BRIDGE_JAR_NAME = "marrow-bridge-core.jar";
+
+    /**
+     * System property controlling whether required Minecraft {@code 26.4.1} hook failures,
+     * missing target classes, or unpatched already-loaded target classes abort startup
+     * (defaults to {@code true}; set to {@code false} or {@code 0} to continue for debugging).
+     */
+    public static final String PROP_HOOKS_STRICT = "marrow.hooks.strict";
 
     private static final String EMBEDDED_BRIDGE_RESOURCE = "/META-INF/" + BRIDGE_JAR_NAME;
     private static final String BRIDGE_CLASS_NAME = "com.marrow.bridge.MarrowBridge";
@@ -880,6 +893,10 @@ public final class HostCoreAgent {
         return "true".equalsIgnoreCase(raw) || "1".equals(raw);
     }
 
+    static boolean boolOptionDefaultTrue(String raw) {
+        return raw == null || (!"false".equalsIgnoreCase(raw) && !"0".equals(raw));
+    }
+
     /**
      * Parses a Minecraft version string ({@code "1.7.10"}, {@code "1.21.1"}, {@code "26.1.2"},
      * generic {@code major.minor.patch}, or packed integer code) into its packed {@code HostAbi.MC_*} integer.
@@ -1138,6 +1155,548 @@ public final class HostCoreAgent {
         }
     }
     /**
+     * {@link ClassFileTransformer} for Minecraft {@code 26.4.1} that runs each hook patch set in
+     * isolation, echoes every distinct {@code (patchSet, className)} failure to {@code System.err}
+     * up to a fixed cap, and fails closed at startup when required {@link Mc264Hooks} targets fail,
+     * are missing from the game classpath, or were loaded before patching.
+     *
+     * <p>Kept strictly free of static references to {@code net.minecraft.*}, {@code com.mojang.*},
+     * and {@code com.marrow.bridge.*} so {@link Boot#install} can initialize it before registering
+     * the transformer.
+     */
+    public static final class Mc264ClassTransformer implements ClassFileTransformer {
+        /** Patch-set name for required core {@link Mc264Hooks}. */
+        public static final String PATCH_SET_CORE = "Mc264Hooks";
+        /** Patch-set name for optional {@link Mc264RenderAccelHooks}. */
+        public static final String PATCH_SET_RENDER_ACCEL = "Mc264RenderAccelHooks";
+        /** Patch-set name for optional {@link Mc264TerrainHooks}. */
+        public static final String PATCH_SET_TERRAIN = "Mc264TerrainHooks";
+        /** Patch-set name for optional {@link Mc264SceneHooks}. */
+        public static final String PATCH_SET_SCENE = "Mc264SceneHooks";
+
+        static final String DIAG_TRANSFORM_ERROR = "MC264_TRANSFORM_ERROR";
+        static final String DIAG_MISSING_TARGET = "MC264_MISSING_TARGET";
+        static final String DIAG_MISSING_OPTIONAL_TARGET = "MC264_MISSING_OPTIONAL_TARGET";
+        static final String DIAG_UNPATCHED_TARGET = "MC264_UNPATCHED_TARGET";
+        static final int MAX_RECORDED_FAILURES = 256;
+        static final int MAX_ECHOED_FAILURES = 256;
+        static final int MAX_LISTED_CLASSES = 20;
+
+        /** Immutable record of a single failed {@code (patchSet, className)} transform attempt. */
+        public record PatchFailure(String patchSet, String className, boolean required, String detail) {
+            /** Formats this failure as {@code [patchSet] className: detail}. */
+            public String format() {
+                return "[" + patchSet + "] " + className + ": " + detail;
+            }
+        }
+
+        @FunctionalInterface
+        interface PatchFn {
+            byte[] patch(String internalName, byte[] classBytes, ClassHierarchyResolver resolver);
+        }
+
+        record PatchSet(String name, boolean required, Set<String> targets, PatchFn fn) {
+            PatchSet {
+                Objects.requireNonNull(name, "name");
+                Objects.requireNonNull(targets, "targets");
+                Objects.requireNonNull(fn, "fn");
+                targets = Set.copyOf(targets);
+            }
+        }
+
+        private final boolean dedicatedServer;
+        private final boolean strict;
+        private final HostDiagRing diag;
+        private final List<PatchSet> patchSets;
+        private final Set<String> allTargets;
+        private final Set<String> requiredTargets;
+        private final int totalTargetEntries;
+        private final int maxEchoedFailures;
+
+        private final Map<ClassLoader, ClassHierarchyResolver> resolverCache =
+            Collections.synchronizedMap(new WeakHashMap<>());
+        private final Set<String> patchedRequiredClasses = ConcurrentHashMap.newKeySet();
+        private final Set<String> failedRequiredClasses = ConcurrentHashMap.newKeySet();
+        private final Set<String> failedPatchSets = ConcurrentHashMap.newKeySet();
+        private final Set<ClassLoader> verifiedCleanLoaders =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+        private final Set<ClassLoader> reportedMissingLoaders =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+        private final Set<ClassLoader> checkedOptionalLoaders =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+        private final Set<String> reportedUnpatchedClasses = ConcurrentHashMap.newKeySet();
+
+        private final Object failureLock = new Object();
+        private final Map<String, PatchFailure> failuresByKey = new LinkedHashMap<>();
+        private final Map<String, PatchFailure> requiredFailuresByKey = new LinkedHashMap<>();
+        private final Set<String> echoedFailureKeys = new HashSet<>();
+        private boolean echoCapNoticeEmitted;
+
+        private final AtomicReference<PatchFailure> firstFailure = new AtomicReference<>();
+        private final AtomicReference<PatchFailure> firstRequiredFailure = new AtomicReference<>();
+        private final AtomicLong failureCount = new AtomicLong();
+        private final AtomicLong requiredFailureCount = new AtomicLong();
+        private final AtomicLong transformedCount = new AtomicLong();
+
+        /**
+         * Creates the Minecraft {@code 26.4.1} transformer for the four standard patch sets,
+         * eagerly initializing each hook table before registration.
+         */
+        public Mc264ClassTransformer(
+            boolean dedicatedServer,
+            boolean agentEnabled,
+            boolean headless,
+            boolean strict,
+            HostDiagRing diag
+        ) {
+            this(
+                dedicatedServer,
+                strict,
+                diag,
+                defaultPatchSets(dedicatedServer, agentEnabled, headless),
+                MAX_ECHOED_FAILURES
+            );
+        }
+
+        Mc264ClassTransformer(
+            boolean dedicatedServer,
+            boolean strict,
+            HostDiagRing diag,
+            List<PatchSet> patchSets,
+            int maxEchoedFailures
+        ) {
+            if (maxEchoedFailures < 0) {
+                throw new IllegalArgumentException("maxEchoedFailures must be non-negative: " + maxEchoedFailures);
+            }
+            this.dedicatedServer = dedicatedServer;
+            this.strict = strict;
+            this.diag = Objects.requireNonNull(diag, "diag");
+            this.patchSets = List.copyOf(Objects.requireNonNull(patchSets, "patchSets"));
+            this.maxEchoedFailures = maxEchoedFailures;
+            Set<String> all = new LinkedHashSet<>();
+            Set<String> req = new LinkedHashSet<>();
+            int total = 0;
+            for (PatchSet ps : this.patchSets) {
+                all.addAll(ps.targets());
+                if (ps.required()) {
+                    req.addAll(ps.targets());
+                }
+                total += ps.targets().size();
+            }
+            this.allTargets = Set.copyOf(all);
+            this.requiredTargets = Set.copyOf(req);
+            this.totalTargetEntries = total;
+        }
+
+        private static List<PatchSet> defaultPatchSets(
+            boolean dedicatedServer,
+            boolean agentEnabled,
+            boolean headless
+        ) {
+            return List.of(
+                new PatchSet(
+                    PATCH_SET_CORE,
+                    true,
+                    Mc264Hooks.targetClasses(dedicatedServer, agentEnabled, headless),
+                    (cls, bytes, r) -> Mc264Hooks.patchClass(cls, bytes, dedicatedServer, agentEnabled, headless, r)
+                ),
+                new PatchSet(
+                    PATCH_SET_RENDER_ACCEL,
+                    false,
+                    Mc264RenderAccelHooks.targetClasses(dedicatedServer),
+                    (cls, bytes, r) -> Mc264RenderAccelHooks.patchClass(cls, bytes, dedicatedServer, r)
+                ),
+                new PatchSet(
+                    PATCH_SET_TERRAIN,
+                    false,
+                    Mc264TerrainHooks.targetClasses(dedicatedServer),
+                    (cls, bytes, r) -> Mc264TerrainHooks.patchClass(cls, bytes, dedicatedServer, r)
+                ),
+                new PatchSet(
+                    PATCH_SET_SCENE,
+                    false,
+                    Mc264SceneHooks.targetClasses(dedicatedServer),
+                    (cls, bytes, r) -> Mc264SceneHooks.patchClass(cls, bytes, dedicatedServer, r)
+                )
+            );
+        }
+
+        /** Eagerly caches the offline {@link ClassHierarchyResolver} for {@code loader}. */
+        void primeResolver(ClassLoader loader) {
+            resolverCache.put(loader, ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(loader)));
+        }
+
+        private ClassHierarchyResolver resolverFor(ClassLoader loader) {
+            return resolverCache.computeIfAbsent(
+                loader, cl -> ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(cl)));
+        }
+
+        /** Returns {@code true} when configured for a dedicated server. */
+        public boolean isDedicatedServer() {
+            return dedicatedServer;
+        }
+
+        /** Returns {@code true} when required hook failures abort startup. */
+        public boolean isStrict() {
+            return strict;
+        }
+
+        /** Returns the sum of target-class counts across all configured patch sets. */
+        public int totalTargetEntries() {
+            return totalTargetEntries;
+        }
+
+        /** Returns the number of classes returned with modified bytecode. */
+        public long transformedCount() {
+            return transformedCount.get();
+        }
+
+        /** Returns the total number of failed patch-set transform attempts (required and optional). */
+        public long failureCount() {
+            return failureCount.get();
+        }
+
+        /** Returns the total number of failed required patch-set transform attempts. */
+        public long requiredFailureCount() {
+            return requiredFailureCount.get();
+        }
+
+        /** Returns the first recorded failure across all patch sets, or {@code null} if none occurred. */
+        public PatchFailure firstFailure() {
+            return firstFailure.get();
+        }
+
+        /** Returns the first recorded required patch-set failure, or {@code null} if none occurred. */
+        public PatchFailure firstRequiredFailure() {
+            return firstRequiredFailure.get();
+        }
+
+        /** Returns {@code true} if {@code patchSet} recorded at least one transform failure. */
+        public boolean hasPatchSetFailure(String patchSet) {
+            return patchSet != null && failedPatchSets.contains(patchSet);
+        }
+
+        /** Returns an immutable snapshot of patch-set names that recorded at least one failure. */
+        public Set<String> failedPatchSets() {
+            return Set.copyOf(failedPatchSets);
+        }
+
+        /** Returns an immutable snapshot of distinct recorded failures (up to {@value #MAX_RECORDED_FAILURES}). */
+        public List<PatchFailure> failures() {
+            synchronized (failureLock) {
+                return List.copyOf(failuresByKey.values());
+            }
+        }
+
+        /**
+         * Returns an immutable snapshot of distinct recorded required failures
+         * (up to {@value #MAX_RECORDED_FAILURES}), tracked separately so optional failures cannot crowd them out.
+         */
+        public List<PatchFailure> requiredFailures() {
+            synchronized (failureLock) {
+                return List.copyOf(requiredFailuresByKey.values());
+            }
+        }
+
+        /** Returns an immutable snapshot of required target classes patched without error. */
+        public Set<String> patchedRequiredClasses() {
+            return Set.copyOf(patchedRequiredClasses);
+        }
+
+        @Override
+        public byte[] transform(
+            ClassLoader loader,
+            String className,
+            Class<?> classBeingRedefined,
+            ProtectionDomain pd,
+            byte[] classfileBuffer
+        ) {
+            if (className == null || classfileBuffer == null
+                || isExcludedClass(className) || !allTargets.contains(className)) {
+                return null;
+            }
+            ClassHierarchyResolver resolver;
+            try {
+                resolver = resolverFor(loader);
+            } catch (Throwable t) {
+                recordFailure("ClassHierarchyResolver", className, requiredTargets.contains(className), t);
+                if (t instanceof VirtualMachineError vme) {
+                    throw vme;
+                }
+                return null;
+            }
+            byte[] cur = classfileBuffer;
+            boolean changed = false;
+            boolean anyRequiredTargeted = false;
+            boolean anyRequiredFailed = false;
+            for (int i = 0; i < patchSets.size(); i++) {
+                PatchSet ps = patchSets.get(i);
+                if (!ps.targets().contains(className)) {
+                    continue;
+                }
+                if (ps.required()) {
+                    anyRequiredTargeted = true;
+                }
+                try {
+                    byte[] p = ps.fn().patch(className, cur, resolver);
+                    if (p != null) {
+                        cur = p;
+                        changed = true;
+                    }
+                } catch (Throwable t) {
+                    if (ps.required()) {
+                        anyRequiredFailed = true;
+                    }
+                    recordFailure(ps.name(), className, ps.required(), t);
+                    if (t instanceof VirtualMachineError vme) {
+                        throw vme;
+                    }
+                }
+            }
+            if (anyRequiredTargeted && !anyRequiredFailed) {
+                patchedRequiredClasses.add(className);
+            }
+            if (changed) {
+                transformedCount.incrementAndGet();
+                return cur;
+            }
+            return null;
+        }
+
+        private void recordFailure(String patchSet, String className, boolean required, Throwable cause) {
+            String detail = String.valueOf(cause);
+            PatchFailure failure = new PatchFailure(patchSet, className, required, detail);
+            failureCount.incrementAndGet();
+            firstFailure.compareAndSet(null, failure);
+            failedPatchSets.add(patchSet);
+            if (required) {
+                requiredFailureCount.incrementAndGet();
+                firstRequiredFailure.compareAndSet(null, failure);
+                failedRequiredClasses.add(className);
+            }
+            String key = patchSet + ":" + className;
+            boolean echo;
+            boolean emitCapNotice = false;
+            synchronized (failureLock) {
+                if (failuresByKey.size() < MAX_RECORDED_FAILURES) {
+                    failuresByKey.putIfAbsent(key, failure);
+                }
+                if (required && requiredFailuresByKey.size() < MAX_RECORDED_FAILURES) {
+                    requiredFailuresByKey.putIfAbsent(key, failure);
+                }
+                if (echoedFailureKeys.contains(key)) {
+                    echo = false;
+                } else if (echoedFailureKeys.size() < maxEchoedFailures) {
+                    echoedFailureKeys.add(key);
+                    echo = true;
+                } else {
+                    echo = false;
+                    if (!echoCapNoticeEmitted) {
+                        echoCapNoticeEmitted = true;
+                        emitCapNotice = true;
+                    }
+                }
+            }
+            // JVM TransformerManager swallows exceptions thrown from transform(), so record and echo
+            // each distinct (patchSet, className) failure immediately (bypassing per-code dedup up to the cap).
+            String msg = "[" + patchSet + "] Failed transforming " + className + ": " + detail;
+            if (echo) {
+                diag.record(HostDiagRing.Severity.ERROR, DIAG_TRANSFORM_ERROR, HostDiagRing.NO_MOD_SLOT, msg, true);
+            } else {
+                diag.recordWithoutEcho(HostDiagRing.Severity.ERROR, DIAG_TRANSFORM_ERROR, HostDiagRing.NO_MOD_SLOT, msg);
+            }
+            if (emitCapNotice) {
+                String capMsg = "Suppressing further " + DIAG_TRANSFORM_ERROR
+                    + " stderr lines after " + maxEchoedFailures + " distinct patch-set/class failures";
+                diag.record(HostDiagRing.Severity.ERROR, DIAG_TRANSFORM_ERROR, HostDiagRing.NO_MOD_SLOT, capMsg, true);
+            }
+        }
+
+        /**
+         * Returns the sorted list of required target classes whose {@code .class} resource is absent
+         * from {@code loader}, without loading or initializing any class.
+         */
+        public List<String> findMissingRequiredTargets(ClassLoader loader) {
+            if (loader == null || requiredTargets.isEmpty()) {
+                return List.of();
+            }
+            return findMissingResources(requiredTargets, loader);
+        }
+
+        /**
+         * Returns the sorted list of required target classes already loaded by {@code loader}
+         * (according to {@code inst.getAllLoadedClasses()}) that were neither patched by this
+         * transformer nor already recorded as a required transform failure.
+         */
+        public List<String> findUnpatchedLoadedRequiredTargets(ClassLoader loader, Instrumentation inst) {
+            if (inst == null || requiredTargets.isEmpty()) {
+                return List.of();
+            }
+            Class<?>[] loaded = inst.getAllLoadedClasses();
+            if (loaded == null || loaded.length == 0) {
+                return List.of();
+            }
+            List<String> unpatched = null;
+            for (Class<?> cls : loaded) {
+                if (cls == null || cls.isArray() || cls.isPrimitive()) {
+                    continue;
+                }
+                if (loader != null && cls.getClassLoader() != loader) {
+                    continue;
+                }
+                String internal = cls.getName().replace('.', '/');
+                if (!requiredTargets.contains(internal)) {
+                    continue;
+                }
+                if (patchedRequiredClasses.contains(internal) || failedRequiredClasses.contains(internal)) {
+                    continue;
+                }
+                if (unpatched == null) {
+                    unpatched = new ArrayList<>();
+                }
+                unpatched.add(internal);
+            }
+            if (unpatched == null) {
+                return List.of();
+            }
+            Collections.sort(unpatched);
+            return List.copyOf(unpatched);
+        }
+
+        /**
+         * Checks for required hook transform failures, missing/renamed required target classes in
+         * {@code loader} (without loading them), and required target classes already loaded without
+         * being patched. Optional patch-set missing classes are logged once as warnings.
+         *
+         * <p>Throws {@link IllegalStateException} when {@link #isStrict()} is {@code true} and any
+         * required problem is present. When {@code strict} is {@code false}, every problem is still
+         * recorded in {@link HostDiagRing} and echoed to {@code System.err} once without throwing.
+         */
+        public void verifyHooksHealthy(ClassLoader loader, Instrumentation inst) {
+            List<String> missingReq = List.of();
+            if (loader != null && !verifiedCleanLoaders.contains(loader)) {
+                missingReq = findMissingRequiredTargets(loader);
+                if (checkedOptionalLoaders.add(loader)) {
+                    for (int i = 0; i < patchSets.size(); i++) {
+                        PatchSet ps = patchSets.get(i);
+                        if (ps.required() || ps.targets().isEmpty()) {
+                            continue;
+                        }
+                        List<String> missingOpt = findMissingResources(ps.targets(), loader);
+                        if (!missingOpt.isEmpty()) {
+                            diag.warn(
+                                DIAG_MISSING_OPTIONAL_TARGET,
+                                "[" + ps.name() + "] " + missingOpt.size()
+                                    + " optional target class(es) not found in classpath: "
+                                    + formatClassList(missingOpt)
+                            );
+                        }
+                    }
+                }
+                if (missingReq.isEmpty()) {
+                    verifiedCleanLoaders.add(loader);
+                } else if (reportedMissingLoaders.add(loader)) {
+                    String msg = missingReq.size()
+                        + " required target class(es) not found in classpath (renamed or removed): "
+                        + formatClassList(missingReq);
+                    diag.record(
+                        HostDiagRing.Severity.ERROR, DIAG_MISSING_TARGET, HostDiagRing.NO_MOD_SLOT, msg, true);
+                }
+            }
+
+            List<String> unpatched = findUnpatchedLoadedRequiredTargets(loader, inst);
+            if (!unpatched.isEmpty()) {
+                boolean anyNew = false;
+                for (String cls : unpatched) {
+                    if (reportedUnpatchedClasses.add(cls)) {
+                        anyNew = true;
+                    }
+                }
+                if (anyNew) {
+                    String msg = unpatched.size()
+                        + " required target class(es) loaded without being patched: "
+                        + formatClassList(unpatched);
+                    diag.record(
+                        HostDiagRing.Severity.ERROR, DIAG_UNPATCHED_TARGET, HostDiagRing.NO_MOD_SLOT, msg, true);
+                }
+            }
+
+            PatchFailure firstReq = firstRequiredFailure.get();
+            if (firstReq == null && missingReq.isEmpty() && unpatched.isEmpty()) {
+                return;
+            }
+            if (!strict) {
+                return;
+            }
+
+            StringBuilder sb = new StringBuilder(
+                "[Marrow] Minecraft 26.4.1 startup aborted because required hooks are incomplete:");
+            if (firstReq != null) {
+                List<PatchFailure> reqFailures = requiredFailures();
+                int distinctCount = Math.max(reqFailures.size(), failedRequiredClasses.size());
+                sb.append(" transform failures (").append(distinctCount).append("): ");
+                if (reqFailures.isEmpty()) {
+                    sb.append(firstReq.format());
+                } else {
+                    int shown = Math.min(reqFailures.size(), MAX_LISTED_CLASSES);
+                    for (int i = 0; i < shown; i++) {
+                        if (i > 0) {
+                            sb.append("; ");
+                        }
+                        sb.append(reqFailures.get(i).format());
+                    }
+                    if (distinctCount > shown) {
+                        sb.append(" (+").append(distinctCount - shown).append(" more)");
+                    }
+                }
+                sb.append('.');
+            }
+            if (!missingReq.isEmpty()) {
+                sb.append(" missing target classes (").append(missingReq.size()).append("): ")
+                    .append(formatClassList(missingReq)).append('.');
+            }
+            if (!unpatched.isEmpty()) {
+                sb.append(" loaded without patching (").append(unpatched.size()).append("): ")
+                    .append(formatClassList(unpatched)).append('.');
+            }
+            sb.append(" Pass -D").append(PROP_HOOKS_STRICT).append("=false to continue for debugging.");
+            throw new IllegalStateException(sb.toString());
+        }
+
+        private static List<String> findMissingResources(Set<String> targets, ClassLoader loader) {
+            List<String> missing = null;
+            for (String internal : targets) {
+                if (loader.getResource(internal + ".class") == null) {
+                    if (missing == null) {
+                        missing = new ArrayList<>();
+                    }
+                    missing.add(internal);
+                }
+            }
+            if (missing == null) {
+                return List.of();
+            }
+            Collections.sort(missing);
+            return List.copyOf(missing);
+        }
+
+        private static String formatClassList(List<String> classes) {
+            int shown = Math.min(classes.size(), MAX_LISTED_CLASSES);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < shown; i++) {
+                if (i > 0) {
+                    sb.append(", ");
+                }
+                sb.append(classes.get(i));
+            }
+            if (classes.size() > shown) {
+                sb.append(" (+").append(classes.size() - shown).append(" more)");
+            }
+            return sb.toString();
+        }
+    }
+
+    /**
      * Post-bootstrap agent installer. Only loaded via reflection after {@code marrow-bridge-core.jar}
      * has been appended to the bootstrap classloader search path.
      */
@@ -1262,6 +1821,25 @@ public final class HostCoreAgent {
             return activeAdapterTransformer;
         }
 
+        /** Returns the active {@link Mc264ClassTransformer}, or {@code null} when none is installed. */
+        public static Mc264ClassTransformer activeMc264Transformer() {
+            ClassFileTransformer tx = activeAdapterTransformer;
+            return tx instanceof Mc264ClassTransformer m ? m : null;
+        }
+
+        /**
+         * Verifies that required Minecraft {@code 26.4.1} hooks have not failed, are present in
+         * {@code loader}, and have not been loaded unpatched. No-op when no
+         * {@link Mc264ClassTransformer} is installed (for example in standalone unit tests).
+         */
+        public static void requireMc264HooksHealthy(ClassLoader loader) {
+            Mc264ClassTransformer tx = activeMc264Transformer();
+            if (tx == null) {
+                return;
+            }
+            tx.verifyHooksHealthy(loader, activeInstrumentation);
+        }
+
         /** Returns the eager {@code DefaultAttributes} transformer, or {@code null} when none is active. */
         public static ClassFileTransformer activeDefaultAttributesTransformer() {
             return activeDefaultAttributesTransformer;
@@ -1308,9 +1886,9 @@ public final class HostCoreAgent {
             Runnable adapterCleanup = null;
             try {
             String strictProp = option("marrow.abi.strict", parsedArgs, "abi_strict");
-            boolean strictAbi = strictProp == null
-                || (!"false".equalsIgnoreCase(strictProp) && !"0".equals(strictProp));
+            boolean strictAbi = boolOptionDefaultTrue(strictProp);
             runtime.setStrictSchemaHash(strictAbi);
+            boolean strictHooks = boolOptionDefaultTrue(option(PROP_HOOKS_STRICT, parsedArgs, "hooks_strict"));
 
             Path agentDir = agentJar != null ? agentJar.getParent() : null;
             String dllProp = option("marrow.dll", parsedArgs, "dll");
@@ -1348,84 +1926,13 @@ public final class HostCoreAgent {
                 final boolean agent264 = agent;
                 final boolean headless264 = headless;
                 final HostDiagRing diag264 = runtime.diagnostics();
-                final Map<ClassLoader, ClassHierarchyResolver> resolverCache264 =
-                    java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
-                final ClassFileTransformer tx264 = new ClassFileTransformer() {
-                    @Override
-                    public byte[] transform(
-                        ClassLoader loader,
-                        String className,
-                        Class<?> classBeingRedefined,
-                        java.security.ProtectionDomain pd,
-                        byte[] classfileBuffer
-                    ) {
-                        if (className == null || classfileBuffer == null
-                            || className.startsWith("com/marrow/")
-                            || className.startsWith("java/")
-                            || className.startsWith("jdk/")
-                            || className.startsWith("sun/")) {
-                            return null;
-                        }
-                        boolean hitCore = Mc264Hooks.isTargetClass(className, ded, agent264, headless264);
-                        boolean hitAccel = Mc264RenderAccelHooks.isTargetClass(className, ded);
-                        boolean hitTerrain = Mc264TerrainHooks.isTargetClass(className, ded);
-                        boolean hitScene = Mc264SceneHooks.isTargetClass(className, ded);
-                        if (!hitCore && !hitAccel && !hitTerrain && !hitScene) {
-                            return null;
-                        }
-                        try {
-                            ClassHierarchyResolver resolver = resolverCache264.computeIfAbsent(
-                                loader, cl -> ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(cl)));
-                            byte[] cur = classfileBuffer;
-                            boolean changed = false;
-                            if (hitCore) {
-                                byte[] p = Mc264Hooks.patchClass(className, cur, ded, agent264, headless264, resolver);
-                                if (p != null) {
-                                    cur = p;
-                                    changed = true;
-                                }
-                            }
-                            if (hitAccel) {
-                                byte[] p = Mc264RenderAccelHooks.patchClass(className, cur, ded, resolver);
-                                if (p != null) {
-                                    cur = p;
-                                    changed = true;
-                                }
-                            }
-                            if (hitTerrain) {
-                                byte[] p = Mc264TerrainHooks.patchClass(className, cur, ded, resolver);
-                                if (p != null) {
-                                    cur = p;
-                                    changed = true;
-                                }
-                            }
-                            if (hitScene) {
-                                byte[] p = Mc264SceneHooks.patchClass(className, cur, ded, resolver);
-                                if (p != null) {
-                                    cur = p;
-                                    changed = true;
-                                }
-                            }
-                            return changed ? cur : null;
-                        } catch (Throwable t) {
-                            diag264.error("MC264_TRANSFORM_ERROR", "Failed transforming " + className + ": " + t);
-                            if (t instanceof VirtualMachineError vme) {
-                                throw vme;
-                            }
-                            return null;
-                        }
-                    }
-                };
-                // 1. Eagerly initialize Mc264Hooks, Mc264RenderAccelHooks, and ClassFileHooker (none references net.minecraft.*)
-                //    BEFORE registering tx264 to prevent re-entrant LinkageError inside transform().
-                int targetCount264 = Mc264Hooks.targetClasses(ded, agent264, headless264).size()
-                    + Mc264RenderAccelHooks.targetClasses(ded).size()
-                    + Mc264TerrainHooks.targetClasses(ded).size()
-                    + Mc264SceneHooks.targetClasses(ded).size();
+                // 1. Eagerly initialize all four 26.4.1 hook tables and ClassFileHooker (none references
+                //    net.minecraft.*) BEFORE registering tx264 to prevent re-entrant LinkageError inside transform().
+                final Mc264ClassTransformer tx264 =
+                    new Mc264ClassTransformer(ded, agent264, headless264, strictHooks, diag264);
+                int targetCount264 = tx264.totalTargetEntries();
                 Mc264RenderAccelHooks.setClotPaths(clotProp);
-                resolverCache264.put(
-                    HostCoreAgent.class.getClassLoader(),
-                    ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(HostCoreAgent.class.getClassLoader())));
+                tx264.primeResolver(HostCoreAgent.class.getClassLoader());
                 // 2. Register transformers BEFORE loading Mc264Adapter so JVM verification of Mc264Adapter
                 //    cannot load any net.minecraft.* target class (e.g. ClientboundCustomPayloadPacket) unpatched.
                 adapterTransformer = tx264;
@@ -1498,6 +2005,9 @@ public final class HostCoreAgent {
                     throw new IllegalStateException("Failed to initialize Mc264Adapter", e);
                 }
                 adapter = ad264;
+                // Fail closed before server/mod initialization if any required target class is missing,
+                // was loaded before tx264 registered, or failed to patch while linking Mc264Adapter.
+                tx264.verifyHooksHealthy(ad264.getClass().getClassLoader(), inst);
                 diag264.info(
                     "MC264_PLAN_READY",
                     "Registered 26.4.1 ClassFileHooker plan: classes="
