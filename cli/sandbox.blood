@@ -1469,7 +1469,7 @@ priv fn sb_walk_mod_dir(
                     if rel_prefix.len() == 0u64 && nm == ".gitignore" {
                         continue
                     }
-                    let is_asset: bool = rel.starts_with("assets/") || rel.starts_with("data/")
+                    let is_asset: bool = rel.starts_with("assets/") || rel.starts_with("data/") || rel.starts_with("resourcepacks/")
                     let rel_raw: [u8] = rel
                     if is_asset {
                         if !manifest.is_allowed_asset_entry_path(rel_raw) {

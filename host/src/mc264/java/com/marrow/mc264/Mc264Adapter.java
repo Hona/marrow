@@ -6396,6 +6396,65 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     /**
+     * Head hook on {@code Options.loadSelectedResourcePacks(PackRepository)}. Seeds unseen
+     * {@code default_enabled} and missing {@code always_enabled} built-in mod resource packs
+     * immediately after {@code marrow:virtual} (and before user packs), recording seen IDs in
+     * {@code <gameDir>/.marrow/seen-resourcepacks.txt} so disabling a pack survives restart.
+     */
+    public static void onBeforeLoadSelectedResourcePacks(
+        Options options,
+        net.minecraft.server.packs.repository.PackRepository repo
+    ) {
+        if (options == null || repo == null || options.resourcePacks == null) {
+            return;
+        }
+        Mc264Adapter ad = active;
+        HostCoreRuntime rt = ad != null ? ad.runtime : null;
+        if (rt == null || rt.isDedicatedServer()) {
+            return;
+        }
+        rt.ensureContentLoaded();
+        com.marrow.hostcore.VirtualPackV2 vp = rt.getVirtualPack();
+        if (vp == null) {
+            return;
+        }
+        List<com.marrow.hostcore.VirtualPackV2.BuiltinPack> builtins = vp.getBuiltinPacks();
+        if (builtins.isEmpty()) {
+            return;
+        }
+        java.io.File optFile = options instanceof com.marrow.hostcore.OptionsAccess oa
+            ? oa.marrow$optionsFile()
+            : null;
+        java.nio.file.Path gameDir = optFile != null && optFile.getParentFile() != null
+            ? optFile.getParentFile().toPath()
+            : rt.gameDir();
+        java.nio.file.Path seenFile = gameDir != null
+            ? gameDir.resolve(".marrow").resolve(MarrowPackResources.SEEN_RESOURCE_PACKS_FILE)
+            : null;
+        List<String> target = options.resourcePacks;
+        boolean replacedList = false;
+        if (!(target instanceof ArrayList<?>)) {
+            target = new ArrayList<>(target);
+            replacedList = true;
+        }
+        boolean changed = MarrowPackResources.applyBuiltinPackDefaults(
+            target,
+            builtins,
+            id -> {
+                net.minecraft.server.packs.repository.Pack p = repo.getPack(id);
+                return p != null && p.getCompatibility().isCompatible();
+            },
+            seenFile
+        );
+        if (changed) {
+            if (replacedList) {
+                options.resourcePacks = target;
+            }
+            options.save();
+        }
+    }
+
+    /**
      * Redirect hook on the second {@code Stream.toArray(IntFunction)} in {@code Options.<init>}
      * (building {@code Options.keyMappings} before {@code Options.load()}). Appends
      * {@code TBL_KEYBIND} entries so players can view, rebind, and persist them in

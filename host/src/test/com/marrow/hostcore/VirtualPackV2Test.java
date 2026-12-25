@@ -89,6 +89,7 @@ public final class VirtualPackV2Test {
             testIssue341DevAssetValidation();
             testMc264WorldgenAndDatapackSupport();
             testMc264ExtraDataLayerWorldgenFiltering();
+            testBuiltinResourcePacks();
             testIssue410ZeroCopyMountCompactSlotsAndCloseSafety();
 
             testChunkIngestHeaderAndLayout(backend);
@@ -9194,6 +9195,157 @@ public final class VirtualPackV2Test {
                 onClose.run();
             }
         });
+    }
+
+    private static void testBuiltinResourcePacks() {
+        check(VirtualPackV2.isSafeBuiltinPackId("supporteatinganimation"), "bp id: simple");
+        check(VirtualPackV2.isSafeBuiltinPackId("clientsort-dark-mode_1.0"), "bp id: dash/underscore/dot");
+        check(!VirtualPackV2.isSafeBuiltinPackId(""), "bp id: empty rejected");
+        check(!VirtualPackV2.isSafeBuiltinPackId("."), "bp id: dot rejected");
+        check(!VirtualPackV2.isSafeBuiltinPackId(".."), "bp id: dotdot rejected");
+        check(!VirtualPackV2.isSafeBuiltinPackId(".lead"), "bp id: leading dot rejected");
+        check(!VirtualPackV2.isSafeBuiltinPackId("trail."), "bp id: trailing dot rejected");
+        check(!VirtualPackV2.isSafeBuiltinPackId("a..b"), "bp id: double dot rejected");
+        check(!VirtualPackV2.isSafeBuiltinPackId("BadCase"), "bp id: uppercase rejected");
+        check(!VirtualPackV2.isSafeBuiltinPackId("a:b"), "bp id: colon rejected");
+
+        // Baseline digest without marrow_packs/.
+        VfsSection baseOnly = buildVfs(
+            entry("assets/eatinganimationid/textures/item/apple_0.png", "BASEPNG"),
+            entry("data/eatinganimation/tags/item/demo.json", "{\"values\":[\"minecraft:apple\"]}")
+        );
+        VirtualPackV2 vpBase = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpBase.mountSlot(0, baseOnly.vfs, baseOnly.arena);
+        String baseDigest = vpBase.serverDataDigestHex();
+
+        String eaMeta = "{\"pack\":{\"min_format\":104,\"max_format\":104,\"description\":\"\\u00a7c\\u00a7lEating Animation\"},"
+            + "\"marrow\":{\"title\":\"Eating Animation: Mod Support\",\"activation\":\"default_enabled\",\"only_loaded_namespaces\":true}}";
+        String csMeta = "{\"pack\":{\"min_format\":84,\"max_format\":999,\"description\":\"Dark-mode\"}}";
+        String reqMeta = "{\"pack\":{\"min_format\":104,\"max_format\":104,\"description\":\"Req\"},"
+            + "\"marrow\":{\"activation\":\"always_enabled\"}}";
+        String fooMeta = "{\"pack\":{\"min_format\":104,\"max_format\":104,\"description\":\"Foo\"}}";
+
+        VfsSection withPacks = buildVfs(
+            entry("assets/eatinganimationid/textures/item/apple_0.png", "BASEPNG"),
+            entry("data/eatinganimation/tags/item/demo.json", "{\"values\":[\"minecraft:apple\"]}"),
+            // Valid default_enabled + only_loaded_namespaces pack.
+            entry("marrow_packs/eatinganimation/supporteatinganimation/pack.mcmeta", eaMeta),
+            entry("marrow_packs/eatinganimation/supporteatinganimation/pack.png", "EAICON"),
+            entry("marrow_packs/eatinganimation/supporteatinganimation/assets/minecraft/items/apple.json", "{\"mc\":1}"),
+            entry("marrow_packs/eatinganimation/supporteatinganimation/assets/eatinganimation/items/own.json", "{\"own\":1}"),
+            entry("marrow_packs/eatinganimation/supporteatinganimation/assets/eatinganimationid/textures/item/x.png", "X"),
+            entry("marrow_packs/eatinganimation/supporteatinganimation/assets/farmersdelight/items/hamburger.json", "{\"fd\":1}"),
+            entry("marrow_packs/eatinganimation/supporteatinganimation/assets/farmersdelight/models/item/hamburger_eating_0.json", "{\"m\":0}"),
+            entry("marrow_packs/eatinganimation/supporteatinganimation/assets/adorn/items/mug.json", "{\"ad\":1}"),
+            entry("marrow_packs/eatinganimation/supporteatinganimation/assets/winterly/items/tea.json", "{\"wi\":1}"),
+            // Valid optional pack (no marrow section, no pack.png).
+            entry("marrow_packs/clientsort/clientsort-dark-mode/pack.mcmeta", csMeta),
+            entry("marrow_packs/clientsort/clientsort-dark-mode/assets/unloadedns/textures/gui/sprites/widget/sort.png", "DARK"),
+            // Valid always_enabled pack + (modId, packId) sort check: "foo" < "foo-bar" even though '-' < ':'.
+            entry("marrow_packs/foo-bar/a/pack.mcmeta", fooMeta),
+            entry("marrow_packs/foo/z/pack.mcmeta", reqMeta),
+            // Disallowed / malformed packs that must be skipped (fail-closed).
+            entry("marrow_packs/marrow/virtual/pack.mcmeta", fooMeta),
+            entry("marrow_packs/Bad/pack/pack.mcmeta", fooMeta),
+            entry("marrow_packs/eatinganimation/supporteatinganimation/data/farmersdelight/recipe/bad.json", "{}"),
+            entry("marrow_packs/eatinganimation/supporteatinganimation/stray.json", "{}"),
+            entry("marrow_packs/bad/nometa/assets/minecraft/items/x.json", "{}"),
+            entry("marrow_packs/bad/badjson/pack.mcmeta", "{not json"),
+            entry("marrow_packs/bad/badmarrow/pack.mcmeta", "{\"pack\":{},\"marrow\":\"nope\"}"),
+            entry("marrow_packs/bad/badact/pack.mcmeta", "{\"pack\":{},\"marrow\":{\"activation\":\"maybe\"}}"),
+            entry("marrow_packs/bad/badtitle/pack.mcmeta", "{\"pack\":{},\"marrow\":{\"title\":\"  \"}}"),
+            entry("marrow_packs/bad/ctrltitle/pack.mcmeta", "{\"pack\":{},\"marrow\":{\"title\":\"a\\nb\"}}"),
+            entry("marrow_packs/bad/badbool/pack.mcmeta", "{\"pack\":{},\"marrow\":{\"only_loaded_namespaces\":1}}"),
+            entry("marrow_packs/bad/unknown/pack.mcmeta", "{\"pack\":{},\"marrow\":{\"typo\":true}}")
+        );
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, withPacks.vfs, withPacks.arena);
+
+        // Complete isolation from marrow:virtual base namespaces, resources, root, and serverDataDigestHex.
+        check(vp.getNamespaces(false).equals(Set.of("eatinganimationid")),
+            "bp: base clientNamespaces isolated: " + vp.getNamespaces(false));
+        check(!vp.resourceExists(false, "farmersdelight", "items/hamburger.json"), "bp: base hides fd item");
+        check(!vp.resourceExists(false, "farmersdelight", "items/hamburger_eating_0.json"), "bp: no spurious item synth");
+        check(vp.getRootResource("marrow_packs", "eatinganimation", "supporteatinganimation", "pack.mcmeta") == null,
+            "bp: base getRootResource blocks marrow_packs");
+        check(baseDigest.equals(vp.serverDataDigestHex()), "bp: serverDataDigestHex unchanged");
+        check(vp.skippedInvalidEntryCount() >= 4, "bp: unsafe/data/reserved entries counted as skipped");
+
+        // Deterministic (modId, packId) order and malformed packs excluded.
+        List<VirtualPackV2.BuiltinPack> packs = vp.getBuiltinPacks();
+        List<String> ids = new ArrayList<>();
+        for (VirtualPackV2.BuiltinPack p : packs) {
+            ids.add(p.id());
+        }
+        check(ids.equals(List.of(
+            "clientsort:clientsort-dark-mode",
+            "eatinganimation:supporteatinganimation",
+            "foo:z",
+            "foo-bar:a"
+        )), "bp: sorted by (modId, packId), got " + ids);
+
+        VirtualPackV2.BuiltinPack cs = vp.getBuiltinPack("clientsort:clientsort-dark-mode");
+        check(cs != null && "clientsort-dark-mode".equals(cs.title()), "bp: default title is packId");
+        check(cs.activation() == VirtualPackV2.BuiltinPackActivation.OPTIONAL, "bp: default activation OPTIONAL");
+        check(!cs.onlyLoadedNamespaces() && !cs.hasIcon(), "bp: default onlyLoaded=false, hasIcon=false");
+        check(vp.getBuiltinPackNamespaces(cs.id()).equals(Set.of("unloadedns")), "bp: unfiltered exposes unloadedns");
+        check(vp.getBuiltinPackRootResource(cs.id(), "pack.png") == null, "bp: missing pack.png returns null");
+
+        VirtualPackV2.BuiltinPack fz = vp.getBuiltinPack("foo:z");
+        check(fz != null && fz.activation() == VirtualPackV2.BuiltinPackActivation.ALWAYS_ENABLED, "bp: ALWAYS_ENABLED");
+
+        String eaId = "eatinganimation:supporteatinganimation";
+        VirtualPackV2.BuiltinPack ea = vp.getBuiltinPack(eaId);
+        check(ea != null && "Eating Animation: Mod Support".equals(ea.title()), "bp: custom title");
+        check(ea.activation() == VirtualPackV2.BuiltinPackActivation.DEFAULT_ENABLED, "bp: DEFAULT_ENABLED");
+        check(ea.onlyLoadedNamespaces() && ea.hasIcon(), "bp: onlyLoaded=true, hasIcon=true");
+        check(Arrays.equals(eaMeta.getBytes(StandardCharsets.UTF_8), vp.getBuiltinPackRootResource(eaId, "pack.mcmeta")),
+            "bp: root pack.mcmeta");
+        check(Arrays.equals("EAICON".getBytes(StandardCharsets.UTF_8), vp.getBuiltinPackRootResource(eaId, "pack.png")),
+            "bp: root pack.png");
+        check(vp.getBuiltinPackRootResource(eaId, "stray.json") == null, "bp: root rejects stray");
+        check(vp.getBuiltinPackRootResource(eaId, "assets", "minecraft", "items", "apple.json") == null,
+            "bp: root rejects nested path");
+
+        // Standalone: only minecraft, owning modId, and base clientNamespaces (eatinganimationid) visible.
+        check(vp.getBuiltinPackNamespaces(eaId).equals(Set.of("eatinganimation", "eatinganimationid", "minecraft")),
+            "bp: standalone filtered namespaces: " + vp.getBuiltinPackNamespaces(eaId));
+        check(vp.getBuiltinPackResource(eaId, "farmersdelight", "items/hamburger.json") == null,
+            "bp: standalone hides farmersdelight resource");
+        check(vp.listBuiltinPackPaths(eaId, "farmersdelight", "items").isEmpty(),
+            "bp: standalone hides farmersdelight listing");
+        check(vp.getBuiltinPackResource(eaId, "minecraft", "items/apple.json") != null,
+            "bp: standalone exposes minecraft");
+
+        // Extra loaded namespace (e.g. BuiltInRegistries.ITEM) exposes adorn only.
+        check(vp.getBuiltinPackNamespaces(eaId, Set.of("adorn"))
+                .equals(Set.of("adorn", "eatinganimation", "eatinganimationid", "minecraft")),
+            "bp: extraLoaded exposes adorn");
+        check(vp.getBuiltinPackResource(eaId, "adorn", "items/mug.json", Set.of("adorn")) != null,
+            "bp: extraLoaded reads adorn");
+
+        // Mounting farmersdelight in slot 1 exposes farmersdelight while keeping winterly hidden.
+        VfsSection fdSec = buildVfs(entry("assets/farmersdelight/items/hamburger.json", "{\"base_fd\":true}"));
+        vp.mountSlot(1, fdSec.vfs, fdSec.arena);
+        check(vp.getBuiltinPackNamespaces(eaId)
+                .equals(Set.of("eatinganimation", "eatinganimationid", "farmersdelight", "minecraft")),
+            "bp: co-load exposes farmersdelight");
+        check(Arrays.equals("{\"fd\":1}".getBytes(StandardCharsets.UTF_8),
+                vp.getBuiltinPackResource(eaId, "farmersdelight", "items/hamburger.json")),
+            "bp: co-load reads fd override");
+        check(vp.listBuiltinPackPaths(eaId, "farmersdelight", "models/item")
+                .equals(List.of("models/item/hamburger_eating_0.json")),
+            "bp: co-load lists fd models/item");
+        check(vp.getBuiltinPackResource(eaId, "winterly", "items/tea.json") == null,
+            "bp: co-load still hides winterly");
+        check(Arrays.equals("{\"base_fd\":true}".getBytes(StandardCharsets.UTF_8),
+                vp.getResource(false, "farmersdelight", "items/hamburger.json")),
+            "bp: base marrow:virtual keeps fd original");
+
+        // clear() resets built-in packs.
+        vp.clear();
+        check(vp.getBuiltinPacks().isEmpty(), "bp: clear empties builtinPacks");
     }
 
     private static void expectIae(Runnable r, String msg) {

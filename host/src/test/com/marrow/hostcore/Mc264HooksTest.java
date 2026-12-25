@@ -8856,6 +8856,10 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 Options.load calls onOptionsLoadHead");
                         check(loadInv.contains(Mc264Hooks.KEYBINDS + ".onOptionsLoadTail"),
                             "patched 26.4.1 Options.load calls onOptionsLoadTail");
+                        Set<String> loadRpInv = methodInvokes(patched, "loadSelectedResourcePacks",
+                            "(Lnet/minecraft/server/packs/repository/PackRepository;)V");
+                        check(loadRpInv.contains(Mc264Hooks.ADAPTER + ".onBeforeLoadSelectedResourcePacks"),
+                            "patched 26.4.1 Options.loadSelectedResourcePacks calls onBeforeLoadSelectedResourcePacks");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 Options");
                     } else if (Mc264Hooks.CLS_KEY_MAPPING.equals(internal)) {

@@ -2080,7 +2080,7 @@ priv fn is_pack_code_file(rel: str) -> bool {
 }
 
 priv fn is_pack_asset_file(rel: str) -> bool {
-    rel.starts_with("assets/") || rel.starts_with("data/")
+    rel.starts_with("assets/") || rel.starts_with("data/") || rel.starts_with("resourcepacks/")
 }
 
 priv fn pkg_skip_single_line_str(src: str, mut pos: u64) -> Option<str> {
@@ -2276,6 +2276,21 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
             return .Err("refusing forbidden binary file '${rel}' (source-only policy)")
         }
         if is_pack_asset_file(rel) {
+            if rel.starts_with("resourcepacks/") {
+                if !manifest.is_allowed_builtin_resourcepack_path(rel) {
+                    return .Err("refusing disallowed built-in resource pack file '${rel}' (expected resourcepacks/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...})")
+                }
+                let inner: str = rel[14u64..rel.len()].clone()
+                if is_builtin_pack_root_mcmeta(inner) {
+                    let meta_full: str = pjoin(mod_dir, rel)
+                    let .Some(meta_bytes) = fs_read_bytes(meta_full) else {
+                        return .Err("could not read '${meta_full}'")
+                    }
+                    if validate_builtin_pack_mcmeta(rel, meta_bytes.view_of()) is .Err { error } {
+                        return .Err(move error)
+                    }
+                }
+            }
             asset_files.push(move rel)
         } else if is_pack_code_file(rel) {
             if prim.ascii_to_lower(pbase(rel)) == "package.blood" {

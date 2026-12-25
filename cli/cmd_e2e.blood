@@ -8447,6 +8447,7 @@ pub fn e2e_strict_log_patterns() -> Vec<str> {
         "SYNTH_TEXT_INPUT_INACTIVE",
         "Too many items",
         "Missing texture",
+        "Missing block model:",
         "larger than maximum",
         "Exception loading blockstate",
         "Unreachable entry",

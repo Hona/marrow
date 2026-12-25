@@ -2592,6 +2592,35 @@ test "archive strict allowlists and ratio and overlap checks" {
     assert !is_allowed_asset_entry_path("data/farmersdelight/other/house.nbt")
     assert !is_allowed_asset_entry_path("assets/farmersdelight/structure/house.nbt")
     assert is_allowed_asset_entry_path("data/farmersdelight/marrow_worldgen/pool_additions.json")
+    assert zero_alloc_allowlist_probe(
+        "src/lib.blood",
+        "resourcepacks/compat/pack.mcmeta",
+        "resourcepacks/support-eating_1.0/assets/farmersdelight/items/hamburger.json",
+        "resourcepacks/support-eating_1.0/data/farmersdelight/recipe/x.json",
+    ) == 15u64
+    assert is_allowed_builtin_resourcepack_path("resourcepacks/compat/pack.mcmeta")
+    assert is_allowed_builtin_resourcepack_path("resourcepacks/compat/pack.png")
+    assert is_allowed_builtin_resourcepack_path("resourcepacks/clientsort-dark-mode/assets/clientsort/textures/gui/sprites/widget/sort.png")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/pack.mcmeta")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/BadCase/pack.mcmeta")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/.hidden/pack.mcmeta")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/a..b/pack.mcmeta")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/../evil/pack.mcmeta")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/compat/data/minecraft/tags/item/x.json")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/compat/extra.json")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/compat/assets/loose.png")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/compat/assets/BadNs/a.png")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/compat/assets/ns/evil.sh")
+    assert !is_allowed_builtin_resourcepack_path("resourcepacks/compat/assets/ns/evil.blood")
+    assert !is_allowed_asset_entry_path("ResourcePacks/compat/pack.mcmeta")
+    assert !is_allowed_asset_entry_path("resourcepacks/compat/data/ns/recipe/x.json")
+    assert is_allowed_marrow_pack_vfs_path("marrow_packs/eatinganimation/supporteatinganimation/pack.mcmeta")
+    assert is_allowed_marrow_pack_vfs_path("marrow_packs/eatinganimation/supporteatinganimation/pack.png")
+    assert is_allowed_marrow_pack_vfs_path("marrow_packs/eatinganimation/supporteatinganimation/assets/farmersdelight/models/item/hamburger_eating_0.json")
+    assert !is_allowed_marrow_pack_vfs_path("marrow_packs/marrow/virtual/pack.mcmeta")
+    assert !is_allowed_marrow_pack_vfs_path("marrow_packs/eatinganimation/supporteatinganimation/data/ns/x.json")
+    assert !is_allowed_marrow_pack_vfs_path("marrow_packs/BadMod/compat/pack.mcmeta")
+    assert !is_allowed_asset_entry_path("Marrow_Packs/demo/compat/pack.mcmeta")
 
     let good_man: str = "Mod { id: \"ok\", version: \"1.0.0\" }\n"
 

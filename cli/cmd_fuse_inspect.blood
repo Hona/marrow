@@ -3321,8 +3321,10 @@ priv fn fuse_stage_emit_vfs_raw(mut st: FuseAssetStage, mut cb: pack.ClotBuilder
         return false
     }
     st.seen_assets.insert(h, true)
-    fuse_stage_track_client_asset(mut st, ns_path)
-    fuse_stage_track_block_png(mut st, ns_path, data)
+    if !ns_path.starts_with(FUSE_BUILTIN_PACK_PREFIX) {
+        fuse_stage_track_client_asset(mut st, ns_path)
+        fuse_stage_track_block_png(mut st, ns_path, data)
+    }
     fuse_record_vfs_folder_bytes(mut st.folder_bytes, ns_path, data.len())
     cb.add_asset(ns_path, data)
     st.asset_hashes.push(h)
@@ -3377,7 +3379,99 @@ priv fn fuse_stage_buffer_lang(mut st: FuseAssetStage, ns_path: str, data: [u8])
 }
 
 priv const FUSE_DATA_LAYER_PREFIX: str = "marrow_layers/"
+priv const FUSE_BUILTIN_PACK_PREFIX: str = "marrow_packs/"
+priv const FUSE_MAX_BUILTIN_PACK_TITLE_BYTES: u64 = 256u64
+priv const FUSE_MAX_BUILTIN_PACK_MCMETA_BYTES: u64 = 262_144u64
 priv const FUSE_MAX_EXTRA_DATA_LAYERS: u32 = 255u32
+
+/// Returns `true` when `rel_under_resourcepacks` is `<pack_id>/pack.mcmeta` (exact root metadata).
+priv fn is_builtin_pack_root_mcmeta(rel_under_resourcepacks: str) -> bool {
+    let raw: [u8] = rel_under_resourcepacks
+    let n: u64 = raw.len()
+    let sep: u64 = 0u64
+    while sep < n && raw[sep] != '/' {
+        sep += 1u64
+    }
+    sep > 0u64 && sep + 1u64 < n && std.bytes.eq(raw[(sep + 1u64)..n], "pack.mcmeta")
+}
+
+priv fn builtin_pack_id_of_rel(rel_under_resourcepacks: str) -> Option<str> {
+    let raw: [u8] = rel_under_resourcepacks
+    let n: u64 = raw.len()
+    let sep: u64 = 0u64
+    while sep < n && raw[sep] != '/' {
+        sep += 1u64
+    }
+    if sep == 0u64 || sep >= n {
+        return .None
+    }
+    .Some(rel_under_resourcepacks[0u64..sep].clone())
+}
+
+/// Validates a built-in resource pack `pack.mcmeta` and its optional `"marrow"` section
+/// (`title`, `activation`, `only_loaded_namespaces`), failing closed on malformed JSON,
+/// wrong types, invalid activation values, or unknown `"marrow"` keys.
+pub fn validate_builtin_pack_mcmeta(path: str, data: [u8]) -> Result<(), str> {
+    if data.len() > FUSE_MAX_BUILTIN_PACK_MCMETA_BYTES {
+        return .Err("${path}: pack.mcmeta exceeds ${FUSE_MAX_BUILTIN_PACK_MCMETA_BYTES} bytes")
+    }
+    if sync_verify_json_asset(data, path, true) is .Err { error } {
+        return .Err(move error)
+    }
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(data)
+        let it: std.json.Cursor = root
+        while true {
+            match it.next_field()? {
+                .None => break,
+                .Some(rf) => {
+                    let rk: str = rf.key_str()?
+                    if rk == "marrow" {
+                        if rf.value.kind()? != .Object {
+                            return .Err("${path}: 'marrow' must be a JSON object")
+                        }
+                        let mit: std.json.Cursor = rf.value
+                        while true {
+                            match mit.next_field()? {
+                                .None => break,
+                                .Some(mf) => {
+                                    let mk: str = mf.key_str()?
+                                    if mk == "title" {
+                                        if mf.value.kind()? != .Str {
+                                            return .Err("${path}: marrow.title must be a string")
+                                        }
+                                        let tv: str = mf.value.as_str()?
+                                        if tv.trim().is_empty() || tv.len() > FUSE_MAX_BUILTIN_PACK_TITLE_BYTES || fuse_has_control_chars(tv) {
+                                            return .Err("${path}: marrow.title must be non-empty, at most ${FUSE_MAX_BUILTIN_PACK_TITLE_BYTES} bytes, and free of control characters")
+                                        }
+                                    } else if mk == "activation" {
+                                        if mf.value.kind()? != .Str {
+                                            return .Err("${path}: marrow.activation must be a string")
+                                        }
+                                        let av: str = mf.value.as_str()?
+                                        if av != "optional" && av != "default_enabled" && av != "always_enabled" {
+                                            return .Err("${path}: marrow.activation must be 'optional', 'default_enabled', or 'always_enabled' (got '${av}')")
+                                        }
+                                    } else if mk == "only_loaded_namespaces" {
+                                        if mf.value.kind()? != .Bool {
+                                            return .Err("${path}: marrow.only_loaded_namespaces must be a boolean")
+                                        }
+                                        let _b: bool = mf.value.as_bool()?
+                                    } else {
+                                        return .Err("${path}: unknown field 'marrow.${mk}'")
+                                    }
+                                },
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        .Ok(())
+    } catch {
+        std.json.Bad { .. } => .Err("${path}: malformed JSON"),
+    }
+}
 
 priv fn fuse_parse_data_layer_index(ns_path: str) -> Option<u32> {
     let raw: [u8] = ns_path
@@ -3839,6 +3933,11 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
                         && fuse_is_bare_synthesized_client_item(p_str, d_bytes)
                     {
                         fuse_stage_defer_synth_vfs(mut st, p_str, d_bytes)
+                    } else if p_str.starts_with(FUSE_BUILTIN_PACK_PREFIX) {
+                        if !manifest.is_allowed_marrow_pack_vfs_path(p_bytes) {
+                            return .Err("${label}: disallowed built-in resource pack VFS path '${p_str}'")
+                        }
+                        let _added: bool = fuse_stage_add_vfs(mut st, mut cb, p_str, d_bytes)
                     } else if fuse_parse_data_layer_index(p_str) is .Some(lidx) {
                         deferred_layers.push((lidx, p_str.clone(), fuse_clone_slice(d_bytes)))
                     } else {
@@ -4073,6 +4172,62 @@ priv fn fuse_stage_ingest_mod_dir(
                 }
             }
             di += 1u64
+        }
+    }
+    let rdir: str = pjoin(mod_dir, "resourcepacks")
+    if fs_is_dir(rdir) {
+        if !manifest.is_safe_builtin_pack_id(mod_id) {
+            return .Err("mod '${mod_id}' cannot ship resourcepacks/: mod id must match [a-z0-9_.-]+")
+        }
+        let excluded_rels: Vec<str> = fuse_collect_excluded_rels(rdir, excluded_keys, ci)
+        let rrels: Vec<str> = Vec.new<str>()
+        collect_files_rec(rdir, "", mut rrels)
+        let seen_packs: Vec<str> = Vec.new<str>()
+        let seen_pack_set: Map<str, bool> = Map.new<str, bool>()
+        let seen_pack_meta: Map<str, bool> = Map.new<str, bool>()
+        let ri: u64 = 0u64
+        while ri < rrels.len() {
+            let rel: str = rrels[ri]
+            if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
+                let norm_rel: str = rel.replace("\\", "/")
+                let mod_rel: str = "resourcepacks/${norm_rel}"
+                if !manifest.is_allowed_builtin_resourcepack_path(mod_rel) {
+                    return .Err("mod '${mod_id}': disallowed built-in resource pack entry '${mod_rel}' (expected resourcepacks/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...})")
+                }
+                let .Some(pid) = builtin_pack_id_of_rel(norm_rel) else {
+                    return .Err("mod '${mod_id}': invalid built-in resource pack entry '${mod_rel}'")
+                }
+                if mod_id == "marrow" && pid == "virtual" {
+                    return .Err("mod '${mod_id}': built-in resource pack id 'marrow:virtual' is reserved")
+                }
+                if !seen_pack_set.contains(pid) {
+                    seen_pack_set.insert(pid.clone(), true)
+                    seen_packs.push(pid.clone())
+                }
+                let full: str = pjoin(rdir, rel)
+                match fs_read_bytes(full) {
+                    .Some(data) => {
+                        if is_builtin_pack_root_mcmeta(norm_rel) {
+                            if validate_builtin_pack_mcmeta(mod_rel, data.view_of()) is .Err { error } {
+                                return .Err("mod '${mod_id}': ${error}")
+                            }
+                            seen_pack_meta.insert(pid, true)
+                        }
+                        let pack_path: str = "${FUSE_BUILTIN_PACK_PREFIX}${mod_id}/${norm_rel}"
+                        let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
+                    },
+                    .None => return .Err("cannot read built-in resource pack file ${full}"),
+                }
+            }
+            ri += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < seen_packs.len() {
+            let pid: str = seen_packs[pi]
+            if !seen_pack_meta.contains(pid) {
+                return .Err("mod '${mod_id}': built-in resource pack 'resourcepacks/${pid}/' is missing pack.mcmeta")
+            }
+            pi += 1u64
         }
     }
     .Ok(())
@@ -12151,5 +12306,156 @@ test "cli_fuse_merges_colliding_lang_json_first_wins" {
             && std.bytes.eq(nst, nested1)
         assert pack.lookup_asset(raw, "assets/enderio/lang/deprecated.json") is .Some(dep)
             && std.bytes.eq(dep, dep1)
+    }
+}
+
+test "cli_builtin_resourcepacks_pack_sandbox_fuse_merge_and_strict_logs" {
+    // GAP-EA-02: --strict-logs catches 26.4.1 ModelDiscovery missing item/block models.
+    let strict_pats: Vec<str> = e2e_strict_log_patterns()
+    assert strict_pats.contains("Missing block model:")
+    assert e2e_first_strict_hit("[Worker-Main-24/WARN]: Missing block model: farmersdelight:item/pumpkin_slice", strict_pats.view_of()) is .Some(_)
+
+    // pack.mcmeta "marrow" metadata validation (fail-closed).
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{\"min_format\":104,\"max_format\":104,\"description\":\"§c§lCompat\"}}") is .Ok
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{\"min_format\":104,\"max_format\":104,\"description\":\"x\"},\"marrow\":{\"title\":\"Mod Support\",\"activation\":\"default_enabled\",\"only_loaded_namespaces\":true}}") is .Ok
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"activation\":\"optional\",\"only_loaded_namespaces\":false}}") is .Ok
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"activation\":\"always_enabled\"}}") is .Ok
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":[]}") is .Err
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"activation\":\"bogus\"}}") is .Err
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"activation\":1}}") is .Err
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"title\":\"   \"}}") is .Err
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"title\":42}}") is .Err
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"title\":\"bad\\nline\"}}") is .Err
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"only_loaded_namespaces\":\"true\"}}") is .Err
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"unknown_key\":true}}") is .Err
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "[]") is .Err
+    assert validate_builtin_pack_mcmeta("pack.mcmeta", "{} trailing") is .Err
+
+    // Folder bucket formatting includes marrow_packs/<mod>/<pack>.
+    assert fuse_vfs_folder_bucket("marrow_packs/eatanim/compat/assets/fd/items/x.json") == .Some("marrow_packs/eatanim/compat")
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-builtin-rp-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mod_dir: str = pjoin(base, "eatanim")
+        assert fs_mkdir_all(pjoin(mod_dir, "assets/eatanimid/textures/item"))
+        assert fs_mkdir_all(pjoin(mod_dir, "resourcepacks/compat/assets/farmersdelight/items"))
+        assert fs_mkdir_all(pjoin(mod_dir, "resourcepacks/compat/assets/farmersdelight/models/item"))
+        assert fs_mkdir_all(pjoin(mod_dir, "resourcepacks/compat/assets/farmersdelight/textures/item"))
+        assert fs_mkdir_all(pjoin(mod_dir, "resourcepacks/compat/assets/adorn/models/item"))
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"eatanim\"\n    name: \"EatAnim\"\n    version: \"0.0.1\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(mod_dir, "package.blood"),
+            "Package {\n    name: \"eatanim\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(mod_dir, "lib.blood"), "namespace eatanim\n")
+        assert fs_write_text(pjoin(mod_dir, "assets/eatanimid/textures/item/apple_0.png"), "PNG0")
+        let meta_json: str = "{\"pack\":{\"min_format\":104,\"max_format\":104,\"description\":\"Compat\"},\"marrow\":{\"title\":\"EatAnim Compat\",\"activation\":\"default_enabled\",\"only_loaded_namespaces\":true}}"
+        assert fs_write_text(pjoin(mod_dir, "resourcepacks/compat/pack.mcmeta"), meta_json)
+        assert fs_write_text(pjoin(mod_dir, "resourcepacks/compat/pack.png"), "ICON")
+        assert fs_write_text(pjoin(mod_dir, "resourcepacks/compat/assets/farmersdelight/items/hamburger.json"), "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"farmersdelight:item/hamburger\"}}")
+        assert fs_write_text(pjoin(mod_dir, "resourcepacks/compat/assets/farmersdelight/models/item/hamburger_eating_0.json"), "{\"parent\":\"minecraft:item/generated\"}")
+        assert fs_write_text(pjoin(mod_dir, "resourcepacks/compat/assets/farmersdelight/textures/item/hamburger_eating_0.png"), "PNG1")
+        assert fs_write_text(pjoin(mod_dir, "resourcepacks/compat/assets/adorn/models/item/mug_eating_0.json"), "{\"parent\":\"minecraft:item/generated\"}")
+
+        // 1. Sandbox accepts valid resourcepacks/<pack_id>/.
+        let sb_ok: Vec<SandboxViolation> = check_mod_dir_sandbox(mod_dir, sandbox_options_default())
+        assert sb_ok.is_empty()
+
+        // 2. marrow pack includes all 6 resourcepacks/ files + 1 base asset = 7 asset entries.
+        let pack_out: str = pjoin(base, "packed")
+        let .Ok { value: layers } = pack_mod_layers(mod_dir, pack_out) else {
+            assert false
+            return
+        }
+        assert layers.len() == 2u64
+        assert layers[1u64].kind == "assets"
+        assert layers[1u64].entries == 7u64
+
+        // 3. marrow fuse embeds marrow_packs/eatanim/compat/..., with zero spurious items/*.json,
+        //    zero MMDL ingestion, and zero MCAT namespace leak.
+        let run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert run.summary.err.len() == 0u64
+        let raw: [u8] = run.summary.image.view_of()
+        assert pack.asset_count(raw) == 7u32
+        assert pack.lookup_asset(raw, "marrow_packs/eatanim/compat/pack.mcmeta").is_some()
+        assert pack.lookup_asset(raw, "marrow_packs/eatanim/compat/pack.png").is_some()
+        assert pack.lookup_asset(raw, "marrow_packs/eatanim/compat/assets/farmersdelight/models/item/hamburger_eating_0.json").is_some()
+        assert pack.lookup_asset(raw, "assets/farmersdelight/items/hamburger_eating_0.json").is_none()
+        assert pack.lookup_asset(raw, "assets/adorn/items/mug_eating_0.json").is_none()
+        assert pack.lookup_asset(raw, "assets/farmersdelight/items/hamburger.json").is_none()
+        let s12: [u8] = pack.section_slice(raw, pack.SECT_MODELS_PACK)
+        assert datapack.mmdl_model_count(s12) == 0u32
+
+        let bin_sec: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+        let .Some((mcat_off, mcat_len)) = lookup_bin_subtable(bin_sec, FOURCC_MCAT) else {
+            assert false
+            return
+        }
+        let .Ok(mcat) = manifest.decode_mcat_v1(bin_sec[mcat_off..(mcat_off + mcat_len)]) else {
+            assert false
+            return
+        }
+        assert mcat.records.len() == 1u64
+        assert mcat.records[0u64].namespaces.contains("eatanimid")
+        assert !mcat.records[0u64].namespaces.contains("farmersdelight")
+        assert !mcat.records[0u64].namespaces.contains("adorn")
+
+        // 4. --merge-clot preserves marrow_packs/ without synthesizing items/*.json or leaking into MMDL.
+        let clot_a: str = pjoin(base, "eatanim.clot")
+        assert fs_write_bytes(clot_a, raw)
+        let host_mod: str = pjoin(base, "hostmod")
+        assert fs_mkdir_all(pjoin(host_mod, "assets/farmersdelight/items"))
+        assert fs_write_text(
+            pjoin(host_mod, "marrow.blood"),
+            "Mod {\n    id: \"farmersdelight\"\n    name: \"FD\"\n    version: \"0.0.1\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(host_mod, "assets/farmersdelight/items/hamburger.json"), "{\"base\":true}")
+        let extra: FuseExtraOptions = fuse_extra_opts_empty()
+        extra.merge_clots.push(clot_a)
+        let merged: FuseRunResult = fuse_mods_from_dir_with_opts(host_mod, "", "26.4.1", false, false, extra)
+        assert merged.summary.err.len() == 0u64
+        let mraw: [u8] = merged.summary.image.view_of()
+        assert pack.lookup_asset(mraw, "assets/farmersdelight/items/hamburger.json") is .Some(bv) && std.bytes.eq(bv, "{\"base\":true}")
+        assert pack.lookup_asset(mraw, "marrow_packs/eatanim/compat/assets/farmersdelight/items/hamburger.json").is_some()
+        assert pack.lookup_asset(mraw, "assets/farmersdelight/items/hamburger_eating_0.json").is_none()
+        assert datapack.mmdl_model_count(pack.section_slice(mraw, pack.SECT_MODELS_PACK)) == 0u32
+
+        // 5. --merge-clot rejects disallowed marrow_packs/.../data/ entries.
+        let bad_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        bad_cb.add_asset("marrow_packs/eatanim/compat/data/minecraft/tags/item/x.json", "{}")
+        let bad_clot_path: str = pjoin(base, "bad.clot")
+        let bad_img: Vec<u8> = pack.ClotBuilder.finish(move bad_cb)
+        assert fs_write_bytes(bad_clot_path, bad_img.view_of())
+        let bad_extra: FuseExtraOptions = fuse_extra_opts_empty()
+        bad_extra.merge_clots.push(bad_clot_path)
+        let bad_merge: FuseRunResult = fuse_mods_from_dir_with_opts(host_mod, "", "26.4.1", false, false, bad_extra)
+        assert bad_merge.summary.err.contains("disallowed built-in resource pack VFS path")
+
+        // 6. Disallowed resourcepacks/<id>/data/, missing pack.mcmeta, and bad marrow metadata fail closed.
+        let bad_data_file: str = pjoin(mod_dir, "resourcepacks/compat/data/minecraft/recipe/x.json")
+        assert fs_mkdir_all(pjoin(mod_dir, "resourcepacks/compat/data/minecraft/recipe"))
+        assert fs_write_text(bad_data_file, "{}")
+        assert !check_mod_dir_sandbox(mod_dir, sandbox_options_default()).is_empty()
+        assert pack_mod_layers(mod_dir, pjoin(base, "packed-bad")) is .Err
+        let bad_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert bad_run.summary.err.contains("disallowed built-in resource pack entry")
+        fs_remove_tree_quiet(pjoin(mod_dir, "resourcepacks/compat/data"))
+
+        assert fs_mkdir_all(pjoin(mod_dir, "resourcepacks/nometa/assets/fd"))
+        assert fs_write_text(pjoin(mod_dir, "resourcepacks/nometa/assets/fd/a.json"), "{}")
+        let nometa_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert nometa_run.summary.err.contains("missing pack.mcmeta")
+        fs_remove_tree_quiet(pjoin(mod_dir, "resourcepacks/nometa"))
+
+        assert fs_write_text(pjoin(mod_dir, "resourcepacks/compat/pack.mcmeta"), "{\"pack\":{},\"marrow\":{\"activation\":\"nope\"}}")
+        assert pack_mod_layers(mod_dir, pjoin(base, "packed-badmeta")) is .Err
+        let badmeta_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert badmeta_run.summary.err.contains("marrow.activation")
     }
 }

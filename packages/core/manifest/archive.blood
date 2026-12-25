@@ -275,20 +275,144 @@ pub fn is_allowed_marrow_entry_path(name: [u8]) -> bool {
     is_allowed_notice_basename(base)
 }
 
+/// Maximum byte length of a built-in resource pack ID, owning mod ID, or namespace segment.
+pub const MAX_BUILTIN_PACK_ID_BYTES: u64 = 128u64
+
+/// Returns `true` when `id` is a safe built-in resource pack ID or namespace segment
+/// matching `[a-z0-9_.-]+` (`1..=128` bytes), without leading/trailing `.` or `..`.
+pub fn is_safe_builtin_pack_id(id: [u8]) -> bool {
+    let n: u64 = id.len()
+    if n == 0u64 || n > MAX_BUILTIN_PACK_ID_BYTES {
+        return false
+    }
+    if id[0u64] == '.' || id[n - 1u64] == '.' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = id[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+        if !ok {
+            return false
+        }
+        if i > 0u64 && c == '.' && id[i - 1u64] == '.' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_valid_builtin_pack_inner(inner: [u8]) -> bool {
+    if std.bytes.eq(inner, "pack.mcmeta") || std.bytes.eq(inner, "pack.png") {
+        return true
+    }
+    let n: u64 = inner.len()
+    if n <= 8u64 || !std.bytes.eq(inner[0u64..7u64], "assets/") {
+        return false
+    }
+    let sep: u64 = 7u64
+    while sep < n && inner[sep] != '/' {
+        sep += 1u64
+    }
+    if sep == 7u64 || sep + 1u64 >= n {
+        return false
+    }
+    is_safe_builtin_pack_id(inner[7u64..sep])
+}
+
+priv fn is_valid_builtin_resourcepack_layout(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    if n <= 15u64 || !std.bytes.eq(name[0u64..14u64], "resourcepacks/") {
+        return false
+    }
+    let sep: u64 = 14u64
+    while sep < n && name[sep] != '/' {
+        sep += 1u64
+    }
+    if sep == 14u64 || sep + 1u64 >= n {
+        return false
+    }
+    if !is_safe_builtin_pack_id(name[14u64..sep]) {
+        return false
+    }
+    is_valid_builtin_pack_inner(name[(sep + 1u64)..n])
+}
+
+priv fn is_valid_marrow_pack_vfs_layout(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    if n <= 16u64 || !std.bytes.eq(name[0u64..13u64], "marrow_packs/") {
+        return false
+    }
+    let mod_sep: u64 = 13u64
+    while mod_sep < n && name[mod_sep] != '/' {
+        mod_sep += 1u64
+    }
+    if mod_sep == 13u64 || mod_sep + 1u64 >= n {
+        return false
+    }
+    let mod_id: [u8] = name[13u64..mod_sep]
+    if !is_safe_builtin_pack_id(mod_id) {
+        return false
+    }
+    let pack_start: u64 = mod_sep + 1u64
+    let pack_sep: u64 = pack_start
+    while pack_sep < n && name[pack_sep] != '/' {
+        pack_sep += 1u64
+    }
+    if pack_sep == pack_start || pack_sep + 1u64 >= n {
+        return false
+    }
+    let pack_id: [u8] = name[pack_start..pack_sep]
+    if !is_safe_builtin_pack_id(pack_id) {
+        return false
+    }
+    if std.bytes.eq(mod_id, "marrow") && std.bytes.eq(pack_id, "virtual") {
+        return false
+    }
+    is_valid_builtin_pack_inner(name[(pack_sep + 1u64)..n])
+}
+
+/// Returns `true` when `name` is an allowed mod-root built-in resource pack entry
+/// (`resourcepacks/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...}`) passing
+/// `is_allowed_asset_entry_path`.
+pub fn is_allowed_builtin_resourcepack_path(name: [u8]) -> bool {
+    is_valid_builtin_resourcepack_layout(name) && is_allowed_asset_entry_path(name)
+}
+
+/// Returns `true` when `name` is an allowed fused `SECT_ASSET_VFS` built-in resource
+/// pack entry (`marrow_packs/<mod_id>/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...}`)
+/// passing `is_allowed_asset_entry_path`.
+pub fn is_allowed_marrow_pack_vfs_path(name: [u8]) -> bool {
+    is_valid_marrow_pack_vfs_layout(name) && is_allowed_asset_entry_path(name)
+}
+
 /// Returns `true` if `name` is permitted as a regular file inside a Marrow
-/// `assets` `.zip` archive.
+/// `assets` `.zip` archive or `SECT_ASSET_VFS`.
 ///
 /// Permits `.png`, `.mcmeta`, `.json`, `.ogg`, `.md`, `.txt`, `.lang`, `.fsh`,
 /// `.vsh`, and `.glsl` files, Wavefront `.obj`/`.mtl` 3D models strictly under
 /// `assets/<ns>/models/`, vanilla structure `.nbt` templates strictly under
 /// `data/<ns>/structure/`, and extensionless or `.md`/`.txt` license/notice files
-/// (`LICENSE*`, `NOTICE*`, `THIRD_PARTY*`, `ATTRIBUTION*`, `COPYING*`). Rejects
-/// unsafe paths, dot-prefixed segments, `.blood` sources, scripts, and binaries.
+/// (`LICENSE*`, `NOTICE*`, `THIRD_PARTY*`, `ATTRIBUTION*`, `COPYING*`). Entries under
+/// `resourcepacks/` or `marrow_packs/` are additionally restricted to safe lowercase
+/// IDs (`[a-z0-9_.-]+`) and `{pack.mcmeta, pack.png, assets/<ns>/...}` (no `data/`).
+/// Rejects unsafe paths, dot-prefixed segments, `.blood` sources, scripts, and binaries.
 pub fn is_allowed_asset_entry_path(name: [u8]) -> bool {
     if !is_safe_archive_path(name) || has_forbidden_binary_ext(name) {
         return false
     }
     if has_dot_or_excluded_segment(name, false) {
+        return false
+    }
+    if starts_with_ci(name, "resourcepacks/") && !is_valid_builtin_resourcepack_layout(name) {
+        return false
+    }
+    if starts_with_ci(name, "marrow_packs/") && !is_valid_marrow_pack_vfs_layout(name) {
         return false
     }
     let bstart: u64 = basename_start(name)
