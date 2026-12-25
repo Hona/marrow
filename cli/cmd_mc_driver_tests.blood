@@ -249,6 +249,42 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
     assert !str_vec_contains(jvm26, "-Xbootclasspath/a:host/build/marrow-bridge-core.jar")
     assert str_vec_contains(jvm26, "-XX:ErrorFile=tmp/gd/hs_err_pid%p.log")
 
+    // Proven-fixed Windows JDK (Microsoft OpenJDK 25.0.5.1+) omits AlwaysPreTouchStacks;
+    // 1.7.10 also omits it even when jdk_fixed is false.
+    let jvm26_fixed: Vec<str> = mc_driver_build_jvm_args_for_jdk(McDriverJvmSpec {
+        version: "26.4.1"
+        os: .Windows
+        game_dir: "tmp/gd"
+        natives_dir: "tmp/gd/natives"
+        agent_jar: "host/build/marrow-agent-core.jar"
+        bridge_jar: "host/build/marrow-bridge-core.jar"
+        dll_path: "dist/marrow.dll"
+        clot_path: "tmp/pack.clot"
+        mvmap_path: ""
+        mcpt_path: ""
+        agent_port: .None
+        headless: true
+    }, true)
+    assert str_vec_contains(jvm26_fixed, "-Xss8m")
+    assert !str_vec_contains(jvm26_fixed, "-XX:+UnlockDiagnosticVMOptions")
+    assert !str_vec_contains(jvm26_fixed, "-XX:+AlwaysPreTouchStacks")
+    let jvm17_win: Vec<str> = mc_driver_build_jvm_args_for_jdk(McDriverJvmSpec {
+        version: "1.7.10"
+        os: .Windows
+        game_dir: "tmp/gd"
+        natives_dir: "tmp/gd/natives"
+        agent_jar: "host/build/marrow-agent-core.jar"
+        bridge_jar: "host/build/marrow-bridge-core.jar"
+        dll_path: ""
+        clot_path: ""
+        mvmap_path: ""
+        mcpt_path: ""
+        agent_port: .None
+        headless: true
+    }, false)
+    assert !str_vec_contains(jvm17_win, "-XX:+UnlockDiagnosticVMOptions")
+    assert !str_vec_contains(jvm17_win, "-XX:+AlwaysPreTouchStacks")
+
     // Non-sibling bridge JAR adds -Xbootclasspath/a:, and headless=false omits -Dmarrow.headless=true.
     let jvm_custom: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {
         version: "26.4.1"
@@ -462,6 +498,54 @@ test "cli_mc_driver_help_dry_run_defer_and_strict_wiring" {
                 .Ok(sp2) => assert sp2.asset_index == "36",
                 .Err(_) => assert false,
             }
+            // Explicit --java with Microsoft 25.0.5.1 release omits AlwaysPreTouchStacks on Windows;
+            // Temurin 25.0.5.1 and jlink-without-IMPLEMENTOR fail closed (keep AlwaysPreTouchStacks).
+            let syn_java: str = pjoin(syn_root, "java/java-runtime-epsilon/bin/${java_bin}")
+            let syn_rel: str = pjoin(syn_root, "java/java-runtime-epsilon/release")
+            let rel_opts: McDriverOptions = mc_driver_default_options()
+            rel_opts.prism_dir = syn_root.clone()
+            rel_opts.java_exe = syn_java.clone()
+            assert fs_write_text(syn_rel, "IMPLEMENTOR=\"Microsoft\"\r\nJAVA_VERSION=\"25.0.5.1\"\r\n")
+            match mc_driver_resolve_launch_plan(rel_opts, McDriverLaunchTarget {
+                version: "26.4.1"
+                repo_root: "."
+                game_dir: pjoin(syn_root, "gd_ms")
+                world_name: ""
+            }) {
+                .Ok(sp_ms) => {
+                    assert !str_vec_contains(sp_ms.jvm_args, "-XX:+AlwaysPreTouchStacks")
+                    assert !str_vec_contains(sp_ms.jvm_args, "-XX:+UnlockDiagnosticVMOptions")
+                },
+                .Err(_) => assert false,
+            }
+            assert fs_write_text(syn_rel, "IMPLEMENTOR=\"Eclipse Adoptium\"\r\nJAVA_VERSION=\"25.0.5.1\"\r\n")
+            match mc_driver_resolve_launch_plan(rel_opts, McDriverLaunchTarget {
+                version: "26.4.1"
+                repo_root: "."
+                game_dir: pjoin(syn_root, "gd_tem")
+                world_name: ""
+            }) {
+                .Ok(sp_tem) => {
+                    assert str_vec_contains(sp_tem.jvm_args, "-XX:+AlwaysPreTouchStacks") == is_win()
+                },
+                .Err(_) => assert false,
+            }
+            assert fs_write_text(syn_rel, "JAVA_VERSION=\"25.0.5.1\"\nMODULES=\"java.base\"\n")
+            match mc_driver_resolve_launch_plan(rel_opts, McDriverLaunchTarget {
+                version: "26.4.1"
+                repo_root: "."
+                game_dir: pjoin(syn_root, "gd_jlink")
+                world_name: ""
+            }) {
+                .Ok(sp_jl) => {
+                    assert str_vec_contains(sp_jl.jvm_args, "-XX:+AlwaysPreTouchStacks") == is_win()
+                },
+                .Err(_) => assert false,
+            }
+            // 0-byte dummy executable with jlink release fails closed without spawning.
+            assert !probe_java_has_8394484_fix(syn_java, .Windows)
+            assert !probe_java_has_8394484_fix(syn_java, .Linux)
+
             // Direct resolve call also refuses archived versions.
             assert mc_driver_resolve_launch_plan(syn_opts, McDriverLaunchTarget {
                 version: "26.1.2"

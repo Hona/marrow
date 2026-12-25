@@ -789,13 +789,91 @@ priv fn java_opts_enable_pretouch_stacks(java_opts: str, tool_opts: str, jdk_opt
     apply_pretouch_stacks_opt(enabled, java_opts)
 }
 
-/// Returns `true` on Windows when running JDK 25 without `-XX:+AlwaysPreTouchStacks`.
-/// Upstream JDK-8394484 (C2 stack bang skipping Windows PAGE_GUARD) is fixed in JDK 28
-/// and not yet backported to OpenJDK 25u; `marrow.dll` probes 256 KiB before every FFM
-/// upcall, while `-XX:+AlwaysPreTouchStacks` adds defense-in-depth for pure-Java threads.
-priv fn check_win_java_stack_guard(on_windows: bool, major: u32, pretouch_enabled: bool) -> Option<(str, str, str)> {
+priv const JAVA_RELEASE_MAX_BYTES: u64 = 262_144u64
+
+/// Reads `<java_home>/release` for a `<java_home>/bin/java[.exe|w.exe]` path.
+/// Returns `""` when `java_exe` is not inside a `bin` directory or the file is
+/// missing, a directory, unreadable, or larger than `256 KiB`.
+priv fn read_java_release_file(java_exe: str) -> str needs { std.sys.Fs } {
+    if java_exe.len() == 0u64 {
+        return ""
+    }
+    let bin_dir: str = pparent(java_exe)
+    if bin_dir.len() == 0u64 || prim.ascii_to_lower(pbase(bin_dir)) != "bin" {
+        return ""
+    }
+    let home: str = pparent(bin_dir)
+    if home.len() == 0u64 || home == bin_dir {
+        return ""
+    }
+    let rel_path: str = pjoin_os(home, "release")
+    if !fs_exists(rel_path) || fs_is_dir(rel_path) || fs_file_size(rel_path) > JAVA_RELEASE_MAX_BYTES {
+        return ""
+    }
+    fs_read_text(rel_path) ?? ""
+}
+
+/// Checks `<java_home>/release` alone (no subprocess spawn) for `JDK-8394484`.
+priv fn java_8394484_status_from_fs(java_exe: str) -> launcher.JdkStackGuardStatus needs { std.sys.Fs } {
+    launcher.jdk_8394484_status_from_release(read_java_release_file(java_exe))
+}
+
+/// Returns `true` only when `os` is Windows and `java_exe` is proven to include the
+/// `JDK-8394484` fix. Inspects `<java_home>/release` first and only runs `--version`
+/// (fallback `-version`, preferring sibling `javaw.exe` to avoid console windows)
+/// when `release` is `Unknown` (for example Mojang's `jlink` `java-runtime-epsilon`
+/// `25.0.5.1+`, which omits `IMPLEMENTOR`). Fails closed on any error or ambiguity.
+priv fn probe_java_has_8394484_fix(java_exe: str, os: launcher.OsKind) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !(os is .Windows) || java_exe.len() == 0u64 {
+        return false
+    }
+    let rel_text: str = read_java_release_file(java_exe)
+    let rel_st: launcher.JdkStackGuardStatus = launcher.jdk_8394484_status_from_release(rel_text)
+    if rel_st is .Fixed {
+        return true
+    }
+    if rel_st is .Affected {
+        return false
+    }
+    let probe_exe: str = md_prefer_javaw(java_exe, true)
+    let has_sep: bool = probe_exe.contains("/") || probe_exe.contains("\\")
+    if has_sep && (!fs_exists(probe_exe) || fs_is_dir(probe_exe) || fs_file_size(probe_exe) == 0u64) {
+        return false
+    }
+    let res: CmdResult = run_cmd_capture(probe_exe, ["--version"], "")
+    if res.code != 0u8 {
+        res = run_cmd_capture(probe_exe, ["-version"], "")
+    }
+    if res.code != 0u8 {
+        return false
+    }
+    let combined: str = "${res.stdout}\n${res.stderr}"
+    launcher.jdk_has_8394484_fix(rel_text, combined)
+}
+
+/// Returns the `java_stack_guard` diagnostic tuple `(status, detail, fix)` on Windows JDK 25,
+/// or `.None` on non-Windows or other Java majors.
+///
+/// Only Microsoft Build of OpenJDK `25.0.5.1+` (including updated Mojang `java-runtime-epsilon`
+/// `25.0.5.1+`) is verified to include the `JDK-8394484` `TEB.StackLimit` fix; upstream
+/// `openjdk/jdk25u` (including Temurin, Zulu, Liberica, and Corretto `25.0.5.1`) does not yet
+/// carry it. `marrow.dll` keeps its 256 KiB FFM upcall probe on all Windows JDKs.
+priv fn check_win_java_stack_guard(
+    on_windows: bool,
+    major: u32,
+    jdk_has_fix: bool,
+    pretouch_enabled: bool,
+) -> Option<(str, str, str)> {
     if !on_windows || major != 25u32 {
         return .None
+    }
+    if jdk_has_fix {
+        let det: str = if pretouch_enabled {
+            "JDK includes the JDK-8394484 Windows StackLimit fix (Microsoft OpenJDK 25.0.5.1+); -XX:+AlwaysPreTouchStacks is set in JVM options env and is optional on this build (marrow.dll keeps its 256 KiB FFM upcall probe)"
+        } else {
+            "JDK includes the JDK-8394484 Windows StackLimit fix (Microsoft OpenJDK 25.0.5.1+); -XX:+AlwaysPreTouchStacks is not needed (marrow.dll keeps its 256 KiB FFM upcall probe)"
+        }
+        return .Some(("ok", det, ""))
     }
     if pretouch_enabled {
         return .Some((
@@ -806,8 +884,8 @@ priv fn check_win_java_stack_guard(on_windows: bool, major: u32, pretouch_enable
     }
     .Some((
         "warn",
-        "Windows JDK 25 lacks the upstream JDK-8394484 stack-bang fix; marrow.dll probes 256 KiB before FFM upcalls, and marrow launcher/mc-driver pass -XX:+AlwaysPreTouchStacks",
-        "for third-party launchers, optionally add -XX:+UnlockDiagnosticVMOptions -XX:+AlwaysPreTouchStacks to protect pure-Java threads",
+        "Windows JDK 25 build is not verified to include the JDK-8394484 stack-bang fix; marrow.dll probes 256 KiB before FFM upcalls, and marrow launcher/mc-driver pass -XX:+AlwaysPreTouchStacks on affected or unknown builds",
+        "use Microsoft Build of OpenJDK 25.0.5.1+ (including updated Mojang java-runtime-epsilon 25.0.5.1+), or for third-party launchers add -XX:+UnlockDiagnosticVMOptions -XX:+AlwaysPreTouchStacks to protect pure-Java threads",
     ))
 }
 
@@ -1016,7 +1094,15 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
             let to: str = std.sys.Env.var("JAVA_TOOL_OPTIONS") ?? ""
             let jko: str = std.sys.Env.var("JDK_JAVA_OPTIONS") ?? ""
             let pt: bool = java_opts_enable_pretouch_stacks(jo, to, jko)
-            if check_win_java_stack_guard(is_win(), major, pt) is .Some((sg_status, sg_detail, sg_fix)) {
+            let on_win: bool = is_win()
+            let jfixed: bool = if on_win {
+                let jrel: str = read_java_release_file(java_exe)
+                let jfull: str = "${jres.stdout}\n${jres.stderr}"
+                launcher.jdk_has_8394484_fix(jrel, jfull)
+            } else {
+                false
+            }
+            if check_win_java_stack_guard(on_win, major, jfixed, pt) is .Some((sg_status, sg_detail, sg_fix)) {
                 push_doctor_check(mut checks, DoctorCheck { name: "java_stack_guard", status: sg_status, detail: sg_detail, fix: sg_fix })
             }
         } else {
@@ -1844,12 +1930,25 @@ test "cmd_doctor_java_version_and_jdk25_home" {
     assert !java_opts_enable_pretouch_stacks("-XX:-AlwaysPreTouchStacks", "-XX:+AlwaysPreTouchStacks", "")
     assert java_opts_enable_pretouch_stacks("-XX:+AlwaysPreTouchStacks", "", "-XX:-AlwaysPreTouchStacks")
     assert java_opts_enable_pretouch_stacks("-XX:-AlwaysPreTouchStacks -XX:+AlwaysPreTouchStacks", "", "")
-    assert check_win_java_stack_guard(false, 25u32, false).is_none()
-    assert check_win_java_stack_guard(true, 21u32, false).is_none()
-    let .Some((sg_w, _, sg_fix)) = check_win_java_stack_guard(true, 25u32, false) else { assert false; return }
-    assert sg_w == "warn" && sg_fix.contains("-XX:+AlwaysPreTouchStacks")
-    let .Some((sg_ok, _, _)) = check_win_java_stack_guard(true, 25u32, true) else { assert false; return }
+    assert check_win_java_stack_guard(false, 25u32, false, false).is_none()
+    assert check_win_java_stack_guard(false, 25u32, true, false).is_none()
+    assert check_win_java_stack_guard(true, 21u32, false, false).is_none()
+    let .Some((sg_w, _, sg_fix)) = check_win_java_stack_guard(true, 25u32, false, false) else { assert false; return }
+    assert sg_w == "warn" && sg_fix.contains("Microsoft Build of OpenJDK 25.0.5.1+") && sg_fix.contains("-XX:+AlwaysPreTouchStacks")
+    let .Some((sg_ok, _, _)) = check_win_java_stack_guard(true, 25u32, false, true) else { assert false; return }
     assert sg_ok == "ok"
+    let .Some((sg_ms, sg_ms_det, sg_ms_fix)) = check_win_java_stack_guard(true, 25u32, true, false) else { assert false; return }
+    assert sg_ms == "ok" && sg_ms_det.contains("not needed") && sg_ms_fix == ""
+    let .Some((sg_ms_pt, sg_ms_pt_det, sg_ms_pt_fix)) = check_win_java_stack_guard(true, 25u32, true, true) else { assert false; return }
+    assert sg_ms_pt == "ok" && sg_ms_pt_det.contains("optional") && sg_ms_pt_fix == ""
+
+    // End-to-end vendor/version pairing matching cmd_doctor.
+    let ms_25051_out: str = "openjdk 25.0.5.1 2026-11-17 LTS\nOpenJDK Runtime Environment Microsoft-13000000 (build 25.0.5.1+2-LTS)\n"
+    let tem_25051_out: str = "openjdk 25.0.5.1 2026-11-17 LTS\nOpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)\n"
+    let ms_2501_out: str = "openjdk 25.0.1 2025-10-21 LTS\nOpenJDK Runtime Environment Microsoft-12574223 (build 25.0.1+8-LTS)\n"
+    assert launcher.jdk_has_8394484_fix("JAVA_VERSION=\"25.0.5.1\"\n", ms_25051_out)
+    assert !launcher.jdk_has_8394484_fix("IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"25.0.5.1\"\n", tem_25051_out)
+    assert !launcher.jdk_has_8394484_fix("JAVA_VERSION=\"25.0.1\"\n", ms_2501_out)
 
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let base: str = temp_stage_dir("doctor-java", std.sys.Clock.now())
@@ -1864,6 +1963,26 @@ test "cmd_doctor_java_version_and_jdk25_home" {
         let exe21: str = pjoin_os(pjoin_os(h21, "bin"), bin_name)
         assert fs_write_text(exe25, "J25")
         assert fs_write_text(exe21, "J21")
+
+        // read_java_release_file + java_8394484_status_from_fs across Microsoft, Temurin, jlink, and missing release.
+        assert read_java_release_file("") == ""
+        assert read_java_release_file(bin_name) == ""
+        assert java_8394484_status_from_fs(exe25) == .Unknown
+        let rel25: str = pjoin_os(h25, "release")
+        assert fs_write_text(rel25, "IMPLEMENTOR=\"Microsoft\"\r\nJAVA_VERSION=\"25.0.5.1\"\r\n")
+        assert java_8394484_status_from_fs(exe25) == .Fixed
+        assert fs_write_text(rel25, "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.6\"\n")
+        assert java_8394484_status_from_fs(exe25) == .Fixed
+        assert fs_write_text(rel25, "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.5\"\n")
+        assert java_8394484_status_from_fs(exe25) == .Affected
+        assert fs_write_text(rel25, "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.1\"\n")
+        assert java_8394484_status_from_fs(exe25) == .Affected
+        assert fs_write_text(rel25, "IMPLEMENTOR=\"Eclipse Adoptium\"\r\nJAVA_VERSION=\"25.0.5.1\"\r\n")
+        assert java_8394484_status_from_fs(exe25) == .Affected
+        assert fs_write_text(rel25, "JAVA_VERSION=\"25.0.5.1\"\nMODULES=\"java.base\"\n")
+        assert java_8394484_status_from_fs(exe25) == .Unknown
+        let not_bin_exe: str = pjoin_os(pjoin_os(h25, "other"), bin_name)
+        assert read_java_release_file(not_bin_exe) == ""
 
         provide { DoctorJavaTestEnv(h25.clone(), h21.clone()) } {
             assert find_java_exe() == exe25
