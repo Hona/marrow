@@ -85,6 +85,12 @@ if (process.argv.includes("--self-test")) {
       license: "MIT",
       side: "both",
       repo: "https://github.com/MarrowMC/demo",
+      upstream: {
+        name: "Demo Upstream",
+        repo: "example/demo-upstream",
+        url: "https://github.com/example/demo-upstream",
+        license: "MIT",
+      },
       cover: null,
       needs_pc_access: false,
       versions: [
@@ -311,6 +317,15 @@ if (process.argv.includes("--self-test")) {
     ) {
       throw new Error(`index.json mod build summary mismatch: ${JSON.stringify(idxMod)}`);
     }
+    if (
+      !idxMod.upstream ||
+      typeof idxMod.upstream !== "object" ||
+      Array.isArray(idxMod.upstream) ||
+      JSON.stringify(idxMod.upstream) !== JSON.stringify(sampleMod.upstream) ||
+      JSON.stringify(idxMod.upstream) !== JSON.stringify(emittedMod.upstream)
+    ) {
+      throw new Error(`index.json port mod upstream mismatch: ${JSON.stringify(idxMod.upstream)}`);
+    }
     const emittedVoice = JSON.parse(readFileSync(join(out, "mods", "voice.json"), "utf8"));
     const idxVoice = emittedIdx.mods.find((m: any) => m.id === "voice");
     const wantVoicePerms = ["Use your microphone", "Play sound", "On-screen UI"];
@@ -321,6 +336,9 @@ if (process.argv.includes("--self-test")) {
       JSON.stringify(idxVoice?.caps) !== JSON.stringify(["Hud", "Audio", "Mic"])
     ) {
       throw new Error(`voice permissions not derived from caps: ${JSON.stringify({ emittedVoice, idxVoice })}`);
+    }
+    if (!idxVoice || "upstream" in idxVoice) {
+      throw new Error(`index.json non-port mod should omit upstream: ${JSON.stringify(idxVoice)}`);
     }
     const emittedLegacy = JSON.parse(readFileSync(join(out, "mods", "legacy.json"), "utf8"));
     if (
@@ -438,6 +456,24 @@ if (process.argv.includes("--self-test")) {
       )
     ) {
       throw new Error("offline seed mods missing normalized categories or mc_versions");
+    }
+    for (const seedMod of SEED_MODS) {
+      const idxSeedMod = seedIdx.mods.find((m: any) => m.id === seedMod.id);
+      if (!idxSeedMod) {
+        throw new Error(`offline seed index.json missing mod: ${seedMod.id}`);
+      }
+      if (seedMod.upstream) {
+        if (
+          !idxSeedMod.upstream ||
+          typeof idxSeedMod.upstream !== "object" ||
+          Array.isArray(idxSeedMod.upstream) ||
+          JSON.stringify(idxSeedMod.upstream) !== JSON.stringify(seedMod.upstream)
+        ) {
+          throw new Error(`offline seed index.json upstream mismatch for ${seedMod.id}: ${JSON.stringify(idxSeedMod.upstream)}`);
+        }
+      } else if ("upstream" in idxSeedMod) {
+        throw new Error(`offline seed index.json should omit upstream for ${seedMod.id}: ${JSON.stringify(idxSeedMod.upstream)}`);
+      }
     }
     console.log("gen_registry self-test ok");
     process.exit(0);
@@ -1158,6 +1194,7 @@ const index = {
       categories: m.categories,
       author: m.author,
       official: Boolean(m.official),
+      ...(m.upstream ? { upstream: m.upstream } : {}),
       side: m.side,
       license: m.license,
       cover: m.cover ?? null,
