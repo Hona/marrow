@@ -436,11 +436,9 @@ priv fn measure_rich_width_styled_ctx(ctx: UiContext, rich: str, scale: f32, bas
         } else if b == 13u8 {
             i += 1u64
         } else {
-            let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
-            let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
-            let extra: f32 = if slot != 0u32 && (base_bold || span_bold) { scale } else { 0.0f32 }
-            cur_w += adv + extra
-            i += if step > 0u64 { step } else { 1u64 }
+            let g: StyledGlyph = styled_glyph_at(ctx, raw, i, scale, false)
+            cur_w += g.advance + (if !g.blank && (base_bold || span_bold) { scale } else { 0.0f32 })
+            i += g.step
         }
     }
     if cur_w > max_w {
@@ -476,9 +474,6 @@ pub fn measure_text_styled_ctx(ctx: UiContext, s: str, scale: f32, flags: u8) ->
     if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
         return 0.0f32
     }
-    if ctx.use_unicode_atlas {
-        return measure_utf8(ctx.font_bridge, s, true).to_f32() * scale
-    }
     let raw: [u8] = s
     let max_w: f32 = 0.0f32
     let cur_w: f32 = 0.0f32
@@ -494,10 +489,9 @@ pub fn measure_text_styled_ctx(ctx: UiContext, s: str, scale: f32, flags: u8) ->
         } else if b == 13u8 {
             i += 1u64
         } else {
-            let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
-            let extra: f32 = if slot != 0u32 { 1.0f32 } else { 0.0f32 }
-            cur_w += glyph_advance_ctx(ctx, slot) + extra
-            i += if step > 0u64 { step } else { 1u64 }
+            let g: StyledGlyph = styled_glyph_at(ctx, raw, i, 1.0f32, false)
+            cur_w += g.advance + (if g.blank { 0.0f32 } else { 1.0f32 })
+            i += g.step
         }
     }
     if cur_w > max_w {
@@ -1560,31 +1554,119 @@ pub fn draw_shadow(mut ctx: UiContext, r: marrow.Rect, radius: u8, spread: f32, 
     )
 }
 
+@derive(Copy)
+priv struct StyledGlyph {
+    /// Scaled glyph quad width in logical pixels.
+    pub w: f32
+    /// Scaled glyph quad height in logical pixels.
+    pub h: f32
+    /// Vertical baseline offset from the line top in logical pixels.
+    pub dy: f32
+    /// Normalized atlas UV coordinates `(u0, v0, u1, v1)`.
+    pub uv: (u16, u16, u16, u16)
+    /// Texture array layer index for the glyph atlas page.
+    pub layer: u8
+    /// Scaled horizontal pen advance in logical pixels.
+    pub advance: f32
+    /// UTF-8 byte length consumed from the source slice.
+    pub step: u64
+    /// True when no visible quad should be emitted for this glyph.
+    pub blank: bool
+}
+
+priv fn obfuscated_unicode_glyph(ctx: UiContext, orig: GlyphUv, seed: u32) -> GlyphUv {
+    let k: u32 = 0u32
+    while k < 94u32 {
+        let cand_cp: u32 = FONT_FIRST_CHAR.to_u32() + 1u32 + ((seed % 94u32 + k) % 94u32)
+        if lookup_glyph_uv(ctx.font_bridge, cand_cp) is .Some(cand) {
+            if cand.w > 0u16 && cand.h > 0u16 && cand.advance == orig.advance {
+                return cand
+            }
+        }
+        k += 1u32
+    }
+    orig
+}
+
+priv fn styled_glyph_at(ctx: UiContext, raw: [u8], i: u64, scale: f32, obfuscated: bool) -> StyledGlyph {
+    if !ctx.use_unicode_atlas {
+        let (decoded, raw_step): (u32, u64) = decode_utf8_glyph(raw, i)
+        let slot: u32 = if obfuscated && decoded != 0u32 {
+            obfuscated_slot(ctx, decoded, raw[i].to_u32() * 37u32 + i.to_u32() * 17u32)
+        } else {
+            decoded
+        }
+        return StyledGlyph {
+            w: FONT_CELL_W.to_f32() * scale
+            h: FONT_CELL_H.to_f32() * scale
+            dy: 0.0f32
+            uv: active_glyph_uv(ctx, slot)
+            layer: 0u8
+            advance: glyph_advance_ctx(ctx, slot) * scale
+            step: if raw_step > 0u64 { raw_step } else { 1u64 }
+            blank: slot == 0u32
+        }
+    }
+    let (cp, raw_step): (u32, u64) = try {
+        let d: std.text.Decoded = std.bytes.decode_utf8_at(raw, i)?
+        let c: u32 = d.c
+        (c, d.len)
+    } catch {
+        std.Malformed { .. } => (font.TOFU_CODEPOINT, 1u64),
+    }
+    let step: u64 = if raw_step > 0u64 { raw_step } else { 1u64 }
+    let .Some(found) = lookup_glyph_uv_or_tofu(ctx.font_bridge, cp) else {
+        return StyledGlyph {
+            w: 0.0f32
+            h: 0.0f32
+            dy: 0.0f32
+            uv: (0u16, 0u16, 0u16, 0u16)
+            layer: 0u8
+            advance: font.TOFU_FALLBACK_ADVANCE.to_f32() * scale
+            step
+            blank: true
+        }
+    }
+    let blank: bool = found.w == 0u16 || found.h == 0u16
+    let g: GlyphUv = if obfuscated && !blank {
+        let seed: u32 = (cp % 94u32) * 37u32 + (i % 94u64).to_u32() * 17u32
+        obfuscated_unicode_glyph(ctx, found, seed)
+    } else {
+        found
+    }
+    let g_scale: f32 = if g.h > 8u16 { scale * (FONT_CELL_H.to_f32() / g.h.to_f32()) } else { scale }
+    StyledGlyph {
+        w: g.w.to_f32() * g_scale
+        h: g.h.to_f32() * g_scale
+        dy: (FONT_CAP_H - g.ascent.to_f32()) * scale
+        uv: (g.u0, g.v0, g.u1, g.v1)
+        layer: if g.page > 255u16 { 255u8 } else { g.page.to_u8() }
+        advance: g.advance.to_f32() * scale
+        step
+        blank
+    }
+}
+
 priv fn emit_glyph_styled(
     mut ctx: UiContext,
     x: f32,
     y: f32,
-    w: f32,
-    h: f32,
-    u0: u16,
-    v0: u16,
-    u1: u16,
-    v1: u16,
+    g: StyledGlyph,
     packed_rgba: u32,
     italic_shear_px: u8,
     scale: f32,
 ) {
-    emit_inst(
+    emit_inst_layer(
         mut ctx,
         UiInstance {
             x: snap_text_px(ctx, x, scale)
-            y: snap_text_px(ctx, y, scale)
-            w
-            h
-            u0
-            v0
-            u1
-            v1
+            y: snap_text_px(ctx, y + g.dy, scale)
+            w: g.w
+            h: g.h
+            u0: g.uv.0
+            v0: g.uv.1
+            u1: g.uv.2
+            v1: g.uv.3
             rgba: packed_rgba
             radius_px: 0u8
             border_px: 0u8
@@ -1594,8 +1676,9 @@ priv fn emit_glyph_styled(
             aux0: italic_shear_px
             aux1: 0u8
             aux2: 0u8
-            aux3: 0u8
+            aux3: g.layer
         },
+        g.layer,
     )
 }
 
@@ -1622,8 +1705,6 @@ priv fn draw_text_plain_styled(
     let sh_packed: u32 = pack_rgba_le(mc_shadow_color(rgba))
     let shear: u8 = if italic { clamp_border_u8(scale) } else { 0u8 }
     let line_h: f32 = FONT_LINE_H * scale
-    let cell_w: f32 = FONT_CELL_W.to_f32() * scale
-    let cell_h: f32 = FONT_CELL_H.to_f32() * scale
     let start_x: f32 = snap_text_px(ctx, x, scale)
     let pen_x: f32 = start_x
     let pen_y: f32 = snap_text_px(ctx, y, scale)
@@ -1639,25 +1720,23 @@ priv fn draw_text_plain_styled(
         } else if b == 13u8 {
             i += 1u64
         } else {
-            let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
-            let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
-            if slot != 0u32 {
-                let (u0, v0, u1, v1): (u16, u16, u16, u16) = active_glyph_uv(ctx, slot)
+            let g: StyledGlyph = styled_glyph_at(ctx, raw, i, scale, false)
+            if !g.blank {
                 if drop_shadow {
-                    emit_glyph_styled(mut ctx, pen_x + sh_off, pen_y + sh_off, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear, scale)
+                    emit_glyph_styled(mut ctx, pen_x + sh_off, pen_y + sh_off, g, sh_packed, shear, scale)
                     if bold {
-                        emit_glyph_styled(mut ctx, pen_x + sh_off + scale, pen_y + sh_off, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear, scale)
+                        emit_glyph_styled(mut ctx, pen_x + sh_off + scale, pen_y + sh_off, g, sh_packed, shear, scale)
                     }
                 }
-                emit_glyph_styled(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear, scale)
+                emit_glyph_styled(mut ctx, pen_x, pen_y, g, fg_packed, shear, scale)
                 if bold {
-                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear, scale)
+                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y, g, fg_packed, shear, scale)
                 }
-                pen_x += adv + (if bold { scale } else { 0.0f32 })
+                pen_x += g.advance + (if bold { scale } else { 0.0f32 })
             } else {
-                pen_x += adv
+                pen_x += g.advance
             }
-            i += if step > 0u64 { step } else { 1u64 }
+            i += g.step
         }
     }
 }
@@ -1767,10 +1846,9 @@ priv fn wrap_rich_text_rows(
             continue
         }
         ended_with_nl = false
-        let (slot, raw_step): (u32, u64) = decode_utf8_glyph(raw[0u64..sp_end], i)
-        let step: u64 = if raw_step > 0u64 { raw_step } else { 1u64 }
-        let next_i: u64 = if i + step <= sp_end { i + step } else { sp_end }
-        let adv: f32 = glyph_advance_ctx(ctx, slot) * scale + (if slot == 0u32 { 0.0f32 } else { extra })
+        let g: StyledGlyph = styled_glyph_at(ctx, raw[0u64..sp_end], i, scale, false)
+        let next_i: u64 = if i + g.step <= sp_end { i + g.step } else { sp_end }
+        let adv: f32 = g.advance + (if g.blank { 0.0f32 } else { extra })
         if limit_max > 0.0f32 && i > row_start && row_w + adv > limit_max {
             if b == 32u8 {
                 out.push(RichWrapRow { start: row_start, end: i, width: row_w })
@@ -1885,32 +1963,25 @@ priv fn draw_rich_text_span_slice(
             i += 1u64
             continue
         }
-        let (decoded_slot, step): (u32, u64) = decode_utf8_glyph(raw[0u64..seg_hi], i)
-        let slot: u32 = if obf && decoded_slot != 0u32 {
-            obfuscated_slot(ctx, decoded_slot, b.to_u32() * 37u32 + i.to_u32() * 17u32)
-        } else {
-            decoded_slot
-        }
-        let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
-        if slot == 0u32 {
-            pen_x += adv
+        let g: StyledGlyph = styled_glyph_at(ctx, raw[0u64..seg_hi], i, scale, obf)
+        if g.blank {
+            pen_x += g.advance
         } else {
             if visible_alpha {
-                let (u0, v0, u1, v1): (u16, u16, u16, u16) = active_glyph_uv(ctx, slot)
                 if drop_shadow {
-                    emit_glyph_styled(mut ctx, pen_x + sh_off, pen_y + sh_off, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear, scale)
+                    emit_glyph_styled(mut ctx, pen_x + sh_off, pen_y + sh_off, g, sh_packed, shear, scale)
                     if bold {
-                        emit_glyph_styled(mut ctx, pen_x + sh_off + scale, pen_y + sh_off, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear, scale)
+                        emit_glyph_styled(mut ctx, pen_x + sh_off + scale, pen_y + sh_off, g, sh_packed, shear, scale)
                     }
                 }
-                emit_glyph_styled(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear, scale)
+                emit_glyph_styled(mut ctx, pen_x, pen_y, g, fg_packed, shear, scale)
                 if bold {
-                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear, scale)
+                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y, g, fg_packed, shear, scale)
                 }
             }
-            pen_x += adv + (if bold { scale } else { 0.0f32 })
+            pen_x += g.advance + (if bold { scale } else { 0.0f32 })
         }
-        i += if step > 0u64 { step } else { 1u64 }
+        i += g.step
     }
     if visible_alpha && pen_x > start_x {
         let sw: f32 = pen_x - start_x
