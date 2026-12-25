@@ -1,7 +1,15 @@
 namespace runtime
 
 // Runtime bridge for `marrow.Gpu` streaming texture/UBO updates, `Gpu.post_pass_ex`,
-// and read-only cross-mod GPU resource sharing (opcodes `0x0632..=0x0638`, `.Render`, client-only).
+// read-only cross-mod GPU resource sharing, and `Gpu.terrain_set_bindings`
+// (opcodes `0x0632..=0x0638` and `0x063A`, `.Render`, client-only).
+
+/// `CMD_MRHI_RESOURCE` sub-op carrying a 48-byte per-mod (or clear-all) terrain-pass binding snapshot.
+pub const MRHI_RES_TERRAIN_BINDINGS: u32 = 14u32
+/// Exact byte length of one `MRHI_RES_TERRAIN_BINDINGS` packet (`16` B header + `4 * 8` B slots).
+pub const MRHI_RES_TERRAIN_BINDINGS_BYTES: u64 = 48u64
+/// `MRHI_RES_TERRAIN_BINDINGS` flag clearing all mods' terrain-pass bindings on the host.
+pub const MRHI_TERRAIN_BIND_FLAG_CLEAR_ALL: u32 = 1u32
 
 /// One queued `Gpu.ubo_write` payload waiting to be staged into `HostBridge.mrhi_uploads`.
 pub struct PendingUboWrite {
@@ -25,6 +33,10 @@ pub struct GpuStreamBridgeState {
     pub pending_ubo_deletes: Vec<u32>,
     /// `MRHI` UBO handles (`MRHI_NS_UBO | ubo_id`) whose `RES_CREATE_BUFFER` has been emitted.
     pub ready_ubos: Set<u32>,
+    /// Deduplicated `(owner_slot, mod_key)` pairs waiting to emit `MRHI_RES_TERRAIN_BINDINGS`.
+    pub pending_terrain_syncs: Vec<(u32, u64)>,
+    /// When `true`, emits a single `MRHI_TERRAIN_BIND_FLAG_CLEAR_ALL` packet on the next flush.
+    pub pending_terrain_clear_all: bool,
 }
 
 /// Creates an empty `GpuStreamBridgeState`.
@@ -35,13 +47,51 @@ pub fn rt_gpu_stream_state_new() -> GpuStreamBridgeState {
         pending_ubo_writes: Vec.new<PendingUboWrite>(),
         pending_ubo_deletes: Vec.new<u32>(),
         ready_ubos: Set.new<u32>(),
+        pending_terrain_syncs: Vec.new<(u32, u64)>(),
+        pending_terrain_clear_all: false,
     }
 }
 
-/// Returns `true` when `op` is one of the 7 streaming GPU / `post_pass_ex` / sharing opcodes.
+/// Returns `true` when `op` is one of the 8 streaming GPU / `post_pass_ex` / sharing / terrain-binding opcodes.
 @budget(max_heap_allocs: 0)
 pub fn rt_is_gpu_stream_op(op: u32) -> bool {
-    op >= marrow.OP_GPU_TEX_WRITE_RGBA8 && op <= marrow.OP_GPU_RESOURCE_LOOKUP
+    (op >= marrow.OP_GPU_TEX_WRITE_RGBA8 && op <= marrow.OP_GPU_RESOURCE_LOOKUP)
+        || op == marrow.OP_GPU_TERRAIN_SET_BINDINGS
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_gpu_stream_mod_key(b: HostBridge, slot: u32) -> u64 {
+    let su: u64 = slot.to_u64()
+    if su < b.mod_ids.len() && b.mod_ids[su].len() > 0u64 {
+        std.hash.xxh64(b.mod_ids[su], 0u64)
+    } else {
+        0u64
+    }
+}
+
+priv fn rt_gpu_stream_queue_terrain_sync(mut st: GpuStreamBridgeState, owner_slot: u32, mod_key: u64) {
+    if mod_key == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < st.pending_terrain_syncs.len() {
+        if st.pending_terrain_syncs[i].1 == mod_key {
+            st.pending_terrain_syncs[i] = (owner_slot, mod_key)
+            return
+        }
+        i += 1u64
+    }
+    st.pending_terrain_syncs.push((owner_slot, mod_key))
+}
+
+priv fn rt_gpu_stream_queue_terrain_affected(mut st: GpuStreamBridgeState, affected: [(u32, u64)], count: u32) {
+    let n: u64 = count.to_u64()
+    let lim: u64 = if n < affected.len() { n } else { affected.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        rt_gpu_stream_queue_terrain_sync(mut st, affected[i].0, affected[i].1)
+        i += 1u64
+    }
 }
 
 /// Converts a 1-based `ubo_id` into its disjoint `MRHI` buffer handle (`MRHI_NS_UBO | ubo_id`).
@@ -159,15 +209,22 @@ priv fn rt_gpu_stream_drop_ubo_pending(mut st: GpuStreamBridgeState, ubo_id: u32
     had_create
 }
 
-/// Cleans up ownership, shares, pending sub-rectangle writes, and queued post passes when `tex_id` is destroyed.
+/// Cleans up ownership, shares, pending sub-rectangle writes, terrain bindings, and queued post passes when `tex_id` is destroyed.
 pub fn rt_gpu_stream_on_tex_destroyed(mut b: HostBridge, tex_id: u32) {
     let _own: Option<u32> = b.sim.gpu_stream.tex_owners.remove(tex_id)
     let _us: u32 = marrow.SimGpuStreamState.unshare_handle(mut b.sim.gpu_stream, marrow.GPU_BIND_TEXTURE, tex_id)
     rt_gpu_stream_drop_tex_writes(mut b.gpu_stream, tex_id)
     marrow.SimGpuVfxState.drop_post_passes_for_resource(mut b.sim.vfx, marrow.GPU_BIND_TEXTURE, tex_id)
+    if b.sim.gpu_stream.terrain_bindings.len() > 0u64 {
+        let aff: [(u32, u64); 32] = [(0u32, 0u64); 32]
+        let n: u32 = marrow.SimGpuStreamState.drop_terrain_bindings_for_resource(mut b.sim.gpu_stream, marrow.GPU_BIND_TEXTURE, tex_id, mut aff)
+        if n > 0u32 {
+            rt_gpu_stream_queue_terrain_affected(mut b.gpu_stream, aff, n)
+        }
+    }
 }
 
-/// Cancels queued uploads for `ubo_id` and schedules `RES_DESTROY_BUFFER` if it may exist on the host.
+/// Cancels queued uploads for `ubo_id`, clears terrain bindings referencing it, and schedules `RES_DESTROY_BUFFER` if it may exist on the host.
 pub fn rt_gpu_stream_queue_ubo_delete(mut b: HostBridge, ubo_id: u32) {
     if ubo_id == 0u32 {
         return
@@ -177,6 +234,13 @@ pub fn rt_gpu_stream_queue_ubo_delete(mut b: HostBridge, ubo_id: u32) {
     let was_ready: bool = b.gpu_stream.ready_ubos.remove(uh)
     let (had_pending, had_live): (bool, bool) = mrhi_cancel_uploads(mut b, uh)
     marrow.SimGpuVfxState.drop_post_passes_for_resource(mut b.sim.vfx, marrow.GPU_BIND_UBO, ubo_id)
+    if b.sim.gpu_stream.terrain_bindings.len() > 0u64 {
+        let aff: [(u32, u64); 32] = [(0u32, 0u64); 32]
+        let n: u32 = marrow.SimGpuStreamState.drop_terrain_bindings_for_resource(mut b.sim.gpu_stream, marrow.GPU_BIND_UBO, ubo_id, mut aff)
+        if n > 0u32 {
+            rt_gpu_stream_queue_terrain_affected(mut b.gpu_stream, aff, n)
+        }
+    }
     if was_ready || had_live || (!had_create && !had_pending) {
         let i: u64 = 0u64
         while i < b.gpu_stream.pending_ubo_deletes.len() {
@@ -195,6 +259,10 @@ pub fn rt_gpu_stream_queue_ubo_delete(mut b: HostBridge, ubo_id: u32) {
 pub fn rt_gpu_stream_clear_slot(mut b: HostBridge, slot: u32) {
     if slot >= MAX_MOD_SLOTS {
         return
+    }
+    if marrow.SimGpuStreamState.clear_terrain_bindings_for_owner(mut b.sim.gpu_stream, slot) is .Some(mk) {
+        let eff_mk: u64 = if mk != 0u64 { mk } else { rt_gpu_stream_mod_key(b, slot) }
+        rt_gpu_stream_queue_terrain_sync(mut b.gpu_stream, slot, eff_mk)
     }
     let freed_ubos: Vec<u32> = marrow.SimGpuStreamState.take_ubos_for_owner(mut b.sim.gpu_stream, slot)
     let ui: u64 = 0u64
@@ -229,13 +297,23 @@ pub fn rt_gpu_stream_clear_slot(mut b: HostBridge, slot: u32) {
             ti += 1u64
         }
     }
+    if b.sim.gpu_stream.terrain_bindings.len() > 0u64 {
+        let aff: [(u32, u64); 32] = [(0u32, 0u64); 32]
+        let pn: u32 = marrow.sim_gpu_prune_all_invalid_terrain_bindings(mut b.sim, mut aff)
+        if pn > 0u32 {
+            rt_gpu_stream_queue_terrain_affected(mut b.gpu_stream, aff, pn)
+        }
+    }
     marrow.SimGpuVfxState.drop_post_passes_for_owner(mut b.sim.vfx, slot)
 }
 
 /// Clears all streaming GPU state across every mod slot. When `emit_host_deletes` is `true`,
-/// queues `RES_DESTROY_BUFFER` for every live UBO; pass `false` on init, shutdown, or full pack swap
-/// (where `RenderpearlWorldBridge.resetUserResources()` / `close()` frees host buffers directly).
+/// queues `RES_DESTROY_BUFFER` for every live UBO and a clear-all `MRHI_RES_TERRAIN_BINDINGS`
+/// packet when any terrain binding was active; pass `false` on init, shutdown, or full pack swap
+/// (where `RenderpearlWorldBridge.resetUserResources()` / `close()` frees host resources directly).
 pub fn rt_gpu_stream_clear_all(mut b: HostBridge, emit_host_deletes: bool) {
+    let had_terrain: bool = b.sim.gpu_stream.terrain_bindings.len() > 0u64
+        || b.gpu_stream.pending_terrain_syncs.len() > 0u64
     if emit_host_deletes && b.sim.gpu_stream.ubos.len() > 0u64 {
         let ids: Vec<u32> = Vec.with_capacity<u32>(b.sim.gpu_stream.ubos.len())
         let i: u64 = 0u64
@@ -253,10 +331,87 @@ pub fn rt_gpu_stream_clear_all(mut b: HostBridge, emit_host_deletes: bool) {
     b.gpu_stream.pending_ubo_creates.clear()
     b.gpu_stream.pending_ubo_writes.clear()
     b.gpu_stream.ready_ubos.clear()
-    if !emit_host_deletes {
+    b.gpu_stream.pending_terrain_syncs.clear()
+    if emit_host_deletes {
+        if had_terrain {
+            b.gpu_stream.pending_terrain_clear_all = true
+        }
+    } else {
         b.gpu_stream.pending_ubo_deletes.clear()
+        b.gpu_stream.pending_terrain_clear_all = false
     }
     marrow.SimGpuStreamState.clear(mut b.sim.gpu_stream)
+}
+
+/// Flushes queued `MRHI_RES_TERRAIN_BINDINGS` (48 B) packets onto `clientCmd` after resource
+/// creates/writes have been drained. Resumable when the ring is full; returns packets pushed.
+pub fn rt_flush_pending_terrain_bindings(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if !b.gpu_stream.pending_terrain_clear_all && b.gpu_stream.pending_terrain_syncs.len() == 0u64 {
+        return 0u64
+    }
+    if !mrhi_has_client_ring(b) {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    if b.gpu_stream.pending_terrain_clear_all {
+        let pkt: [u8; 48] = [0u8; 48]
+        wire.put_u32_le(mut pkt, 0u64, MRHI_RES_TERRAIN_BINDINGS)
+        wire.put_u32_le(mut pkt, 4u64, MRHI_TERRAIN_BIND_FLAG_CLEAR_ALL)
+        if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, pkt) {
+            return 0u64
+        }
+        b.gpu_stream.pending_terrain_clear_all = false
+        pushed += 1u64
+    }
+    let sent: u64 = 0u64
+    while sent < b.gpu_stream.pending_terrain_syncs.len() {
+        let (owner_slot, mod_key): (u32, u64) = b.gpu_stream.pending_terrain_syncs[sent]
+        let pkt: [u8; 48] = [0u8; 48]
+        wire.put_u32_le(mut pkt, 0u64, MRHI_RES_TERRAIN_BINDINGS)
+        wire.put_u32_le(mut pkt, 4u64, 0u32)
+        wire.put_u64_le(mut pkt, 8u64, mod_key)
+        if b.sim.gpu_stream.terrain_bindings_for_owner(owner_slot) is .Some(entry) {
+            if entry.mod_key == mod_key {
+                let si: u64 = 0u64
+                while si < 4u64 {
+                    let sb: marrow.GpuBinding = entry.slots[si]
+                    let off: u64 = 16u64 + si * 8u64
+                    if sb.kind == marrow.GPU_BIND_TEXTURE {
+                        let tf: u32 = (b.mrhi_tex_flags.lookup(sb.handle) ?? 0u32) & marrow.GPU_TEX_FLAG_MASK
+                        let th: u32 = rhi.MRHI_NS_TEXTURE | (sb.handle & marrow.GPU_STREAM_MAX_HANDLE)
+                        pkt[off] = marrow.GPU_BIND_TEXTURE
+                        pkt[off + 1u64] = tf.to_u8()
+                        wire.put_u32_le(mut pkt, off + 4u64, th)
+                    } else if sb.kind == marrow.GPU_BIND_UBO {
+                        let uh: u32 = rt_mrhi_ubo_handle(sb.handle)
+                        pkt[off] = marrow.GPU_BIND_UBO
+                        wire.put_u32_le(mut pkt, off + 4u64, uh)
+                    }
+                    si += 1u64
+                }
+            }
+        }
+        if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, pkt) {
+            break
+        }
+        sent += 1u64
+        pushed += 1u64
+    }
+    if sent > 0u64 {
+        if sent >= b.gpu_stream.pending_terrain_syncs.len() {
+            b.gpu_stream.pending_terrain_syncs.clear()
+        } else {
+            let old: Vec<(u32, u64)> = std.mem.replace<Vec<(u32, u64)>>(mut b.gpu_stream.pending_terrain_syncs, Vec.new<(u32, u64)>())
+            let rem: Vec<(u32, u64)> = Vec.with_capacity<(u32, u64)>(old.len() - sent)
+            let k: u64 = sent
+            while k < old.len() {
+                rem.push(old[k])
+                k += 1u64
+            }
+            b.gpu_stream.pending_terrain_syncs = move rem
+        }
+    }
+    pushed
 }
 
 /// Flushes queued `RES_DESTROY_BUFFER` records for freed UBOs when a client command ring is attached.
@@ -303,10 +458,12 @@ pub fn rt_gpu_stream_has_pending(st: GpuStreamBridgeState) -> bool {
         || st.pending_ubo_creates.len() > 0u64
         || st.pending_ubo_writes.len() > 0u64
         || st.pending_ubo_deletes.len() > 0u64
+        || st.pending_terrain_clear_all
+        || st.pending_terrain_syncs.len() > 0u64
 }
 
 /// Dispatches `Gpu` streaming texture/UBO, `post_pass_ex`, and cross-mod resource-sharing opcodes
-/// (`0x0632..=0x0638`) in a dedicated frame for `BLD-042`. Denies `.Server` hooks and `HOST_FLAG_SERVER`.
+/// (`0x0632..=0x0638` and `0x063A`) in a dedicated frame for `BLD-042`. Denies `.Server` hooks and `HOST_FLAG_SERVER`.
 pub fn rt_svc_dispatch_gpu_stream(
     bh: u64,
     mod_slot: u32,
@@ -445,7 +602,30 @@ pub fn rt_svc_dispatch_gpu_stream(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let snap: [(u32, u64, u8); 32] = [(0u32, 0u64, 0u8); 32]
+        let raw_n: u64 = b_sl[0u64].sim.gpu_stream.terrain_bindings.len()
+        let snap_n: u64 = if raw_n < 32u64 { raw_n } else { 32u64 }
+        let si: u64 = 0u64
+        while si < snap_n {
+            let te: marrow.SimTerrainBindingSet = b_sl[0u64].sim.gpu_stream.terrain_bindings[si]
+            snap[si] = (te.owner_slot, te.mod_key, te.layout)
+            si += 1u64
+        }
         let ok: bool = marrow.sim_gpu_resource_share(mut b_sl[0u64].sim, mod_slot, key, kind, handle)
+        if ok && snap_n > 0u64 {
+            let ci: u64 = 0u64
+            while ci < snap_n {
+                let (os, mk, old_layout): (u32, u64, u8) = snap[ci]
+                let new_layout: u8 = match b_sl[0u64].sim.gpu_stream.terrain_bindings_for_owner(os) {
+                    .Some(cur) => if cur.mod_key == mk { cur.layout } else { 0u8 },
+                    .None => 0u8,
+                }
+                if new_layout != old_layout {
+                    rt_gpu_stream_queue_terrain_sync(mut b_sl[0u64].gpu_stream, os, mk)
+                }
+                ci += 1u64
+            }
+        }
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_GPU_RESOURCE_LOOKUP {
         let .Some((key, kind)) = marrow.decode_gpu_resource_lookup_req(in_bytes) else {
@@ -454,6 +634,27 @@ pub fn rt_svc_dispatch_gpu_stream(
         if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let handle: u32 = marrow.sim_gpu_resource_lookup(b_sl[0u64].sim, key, kind)
         svc_reply_u32(out_ptr, out_cap, handle)
+    } else if op == marrow.OP_GPU_TERRAIN_SET_BINDINGS {
+        let .Some((count, raw_bindings)) = marrow.decode_terrain_bindings_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let prev_mk: u64 = match b_sl[0u64].sim.gpu_stream.terrain_bindings_for_owner(mod_slot) {
+            .Some(prev) => prev.mod_key,
+            .None => 0u64,
+        }
+        let mk: u64 = rt_gpu_stream_mod_key(b_sl[0u64], mod_slot)
+        let bslice: [marrow.GpuBinding] = raw_bindings[0u64..count.to_u64()]
+        let ok: bool = marrow.sim_gpu_terrain_set_bindings(mut b_sl[0u64].sim, mod_slot, mk, bslice)
+        if ok {
+            if prev_mk != 0u64 && prev_mk != mk {
+                rt_gpu_stream_queue_terrain_sync(mut b_sl[0u64].gpu_stream, mod_slot, prev_mk)
+            }
+            if count > 0u8 || prev_mk != 0u64 {
+                rt_gpu_stream_queue_terrain_sync(mut b_sl[0u64].gpu_stream, mod_slot, mk)
+            }
+        }
+        svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

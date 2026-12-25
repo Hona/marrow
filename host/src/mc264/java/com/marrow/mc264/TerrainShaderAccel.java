@@ -55,14 +55,17 @@ public final class TerrainShaderAccel {
     /** Diagnostic counter of {@code SOLID} fragment shader variants given {@code early_fragment_tests}. */
     public static volatile int earlyZInjectedCount;
 
-    private static final Identifier TERRAIN_VSH_LOC =
-        Identifier.withDefaultNamespace("shaders/core/terrain.vsh");
-    private static final Identifier TERRAIN_FSH_LOC =
-        Identifier.withDefaultNamespace("shaders/core/terrain.fsh");
-    private static final Identifier TERRAIN_SHADER_ID =
-        Identifier.withDefaultNamespace("core/terrain");
-    private static final Identifier TEXTURE_SAMPLING_ID =
-        Identifier.withDefaultNamespace("texture_sampling.glsl");
+    // Lazy holder so pure string-rewrite helpers work without initializing Identifier (netty-codec).
+    private static final class Ids {
+        static final Identifier TERRAIN_VSH_LOC =
+            Identifier.withDefaultNamespace("shaders/core/terrain.vsh");
+        static final Identifier TERRAIN_FSH_LOC =
+            Identifier.withDefaultNamespace("shaders/core/terrain.fsh");
+        static final Identifier TERRAIN_SHADER_ID =
+            Identifier.withDefaultNamespace("core/terrain");
+        static final Identifier TEXTURE_SAMPLING_ID =
+            Identifier.withDefaultNamespace("texture_sampling.glsl");
+    }
 
     private static final String VANILLA_DECODE_VERTEX = """
         VertexData decodeVertex(usamplerBuffer vertexBuffer, ivec2 vertexBufferOffsets, int vertexID) {
@@ -327,27 +330,27 @@ public final class TerrainShaderAccel {
 
     /** Hook called from {@code ShaderManager.loadShader} immediately after reading shader text. */
     public static String transformShaderSource(String source, Identifier location, ShaderType type) {
-        if (source == null || location == null || !shouldTransformShaders()) {
+        if (source == null || location == null) {
             return source;
         }
-        if (type == ShaderType.VERTEX && TERRAIN_VSH_LOC.equals(location)) {
-            boolean wantCompact = !RenderpearlTerrainAccel.DISABLE_COMPACT_QUAD;
-            boolean wantMvp = !RenderpearlTerrainAccel.DISABLE_TERRAIN_MVP;
-            String out = rewriteTerrainVertex(source, wantCompact, wantMvp);
-            vshPatched = !out.equals(source);
-            return out;
+        String out = source;
+        if (shouldTransformShaders()) {
+            if (type == ShaderType.VERTEX && Ids.TERRAIN_VSH_LOC.equals(location)) {
+                boolean wantCompact = !RenderpearlTerrainAccel.DISABLE_COMPACT_QUAD;
+                boolean wantMvp = !RenderpearlTerrainAccel.DISABLE_TERRAIN_MVP;
+                out = rewriteTerrainVertex(source, wantCompact, wantMvp);
+                vshPatched = !out.equals(source);
+            } else if (type == ShaderType.FRAGMENT && Ids.TERRAIN_FSH_LOC.equals(location)) {
+                out = rewriteTerrainFragment(source);
+                fshPatched = !out.equals(source);
+            }
         }
-        if (type == ShaderType.FRAGMENT && TERRAIN_FSH_LOC.equals(location)) {
-            String out = rewriteTerrainFragment(source);
-            fshPatched = !out.equals(source);
-            return out;
-        }
-        return source;
+        return TerrainShaderHooks.transformVanillaShader(out, location, type);
     }
 
     /** Hook replacing {@code CachedIncludeSource.create} inside {@code ShaderManager.loadInclude}. */
     public static ShaderSource.CachedIncludeSource createIncludeSource(Identifier id, String source) {
-        if (source != null && TEXTURE_SAMPLING_ID.equals(id) && shouldTransformShaders()) {
+        if (source != null && Ids.TEXTURE_SAMPLING_ID.equals(id) && shouldTransformShaders()) {
             String out = rewriteTextureSampling(source);
             samplingPatched = !out.equals(source);
             return ShaderSource.CachedIncludeSource.create(id, out);
@@ -364,7 +367,7 @@ public final class TerrainShaderAccel {
         boolean compact = false;
         boolean mvp = false;
         if (configs != null) {
-            String vsh = configs.getShader(TERRAIN_SHADER_ID, ShaderType.VERTEX);
+            String vsh = configs.getShader(Ids.TERRAIN_SHADER_ID, ShaderType.VERTEX);
             if (vsh != null) {
                 compact = vsh.contains(COMPACT_QUAD_MARKER);
                 mvp = vsh.contains(TERRAIN_MVP_MARKER);
@@ -372,6 +375,7 @@ public final class TerrainShaderAccel {
         }
         compactQuadActive = compact;
         terrainMvpActive = mvp;
+        TerrainShaderHooks.onShaderConfigsApplied(configs);
     }
 
     /**
@@ -391,7 +395,8 @@ public final class TerrainShaderAccel {
         if (!supportsEarlyFragmentTests(deviceInfo) || hasDiscardOrOitDefine(defines)) {
             return source;
         }
-        if (source.contains("early_fragment_tests") || !source.contains(EXT_SSO)) {
+        if (source.contains("early_fragment_tests") || source.contains(TerrainShaderHooks.NO_EARLY_Z_MARKER)
+            || !source.contains(EXT_SSO)) {
             return source;
         }
         earlyZInjectedCount++;

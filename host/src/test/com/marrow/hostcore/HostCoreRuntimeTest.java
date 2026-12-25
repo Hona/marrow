@@ -13560,6 +13560,42 @@ public final class HostCoreRuntimeTest {
             "data/grapple/recipe/hook.json", "{}".getBytes(StandardCharsets.UTF_8), null, null));
         HostCoreRuntime.ClotSlotProbe pData = HostCoreRuntime.probeClotFile(d1);
         check(pData.mounted() && !pData.hasAssets() && pData.hasData(), "probeClotFile detects data-only clot");
+        check(HostCoreRuntime.readClotModIds(null).isEmpty(), "readClotModIds null -> empty");
+        check(HostCoreRuntime.readClotModIds(revDir.resolve("missing.clot")).isEmpty(), "readClotModIds missing -> empty");
+        {
+            // Synthetic 3-mod CLOTIMG1 with non-alphabetical SECT_MOD_TABLE: gamma, alpha, beta.
+            byte[] arena = "gammaalphabeta".getBytes(StandardCharsets.UTF_8);
+            int mtOff = 320;
+            int mtLen = 3 * 32;
+            int arOff = 448; // 64-byte aligned after 320 + 96 = 416
+            int total = 512;
+            java.nio.ByteBuffer cb = java.nio.ByteBuffer.allocate(total).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            cb.put("CLOTIMG1".getBytes(StandardCharsets.US_ASCII));
+            cb.putInt(8, 1); // version
+            cb.putInt(12, 1); // flags
+            cb.putLong(16, total);
+            cb.putInt(24, 3); // mod_count
+            cb.putInt(28, 10); // section_count
+            // Section 0 (SECT_MOD_TABLE) dir entry at 64 + 0*16: offGranules(u32), elemCount(u32), byteLen(u64)
+            cb.putInt(64, mtOff >>> 6);
+            cb.putInt(68, 3);
+            cb.putLong(72, mtLen);
+            // Section 9 (SECT_DATA_ARENA) dir entry at 64 + 9*16 = 208
+            cb.putInt(208, arOff >>> 6);
+            cb.putInt(212, arena.length);
+            cb.putLong(216, arena.length);
+            int[][] spans = { {0, 5}, {5, 5}, {10, 4} };
+            for (int mi = 0; mi < 3; mi++) {
+                cb.putInt(mtOff + mi * 32, spans[mi][0]);
+                cb.putShort(mtOff + mi * 32 + 4, (short) spans[mi][1]);
+            }
+            cb.position(arOff);
+            cb.put(arena);
+            Path multi = revDir.resolve("multi_order.clot");
+            Files.write(multi, cb.array());
+            check(List.of("gamma", "alpha", "beta").equals(HostCoreRuntime.readClotModIds(multi)),
+                "readClotModIds preserves SECT_MOD_TABLE topological order");
+        }
 
         // 4. decodeClientNotice strict UTF-8 and severity byte.
         byte[] okMsg = new byte[] { (byte) HostCoreRuntime.CLIENT_NOTICE_OK, 'h', 'i' };

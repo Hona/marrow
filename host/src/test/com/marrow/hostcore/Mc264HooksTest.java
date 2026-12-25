@@ -2458,7 +2458,7 @@ public final class Mc264HooksTest {
                 continue;
             }
             String mname = mm.methodName().stringValue();
-            if ("ensureBuiltins".equals(mname)) {
+            if ("ensureBuiltins".equals(mname) || "ensureBuiltinSamplers".equals(mname)) {
                 List<String> enums = new ArrayList<>();
                 String pendingSpec = null;
                 for (java.lang.classfile.CodeElement ce : mm.code().get()) {

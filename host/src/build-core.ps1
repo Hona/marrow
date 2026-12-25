@@ -164,6 +164,12 @@ try {
         $Mc264Src = @(Get-ChildItem -Path (Join-Path $SrcDir "mc264\java") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
         & $Javac --release 25 -Xlint:all,-classfile -Werror -cp "$BridgeJar;$AgentClasses;$($env:MARROW_MC264_CP)" -d $AgentClasses @Mc264Src
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $BsShaderSrc = Join-Path $SrcDir "mc264\shaders\bs"
+        $BsShaderDst = Join-Path $AgentClasses "META-INF\marrow\shaders\bs"
+        New-Item -ItemType Directory -Force -Path $BsShaderDst | Out-Null
+        foreach ($sf in @("bs_common.glsl", "bs_terrain.glsl", "terrain_gbuf.vert", "terrain_gbuf_solid.frag", "terrain_gbuf_cutout.frag", "shadow_terrain.vert", "shadow_terrain_solid.vert")) {
+            Copy-Item -LiteralPath (Join-Path $BsShaderSrc $sf) -Destination (Join-Path $BsShaderDst $sf) -Force
+        }
         Write-Output "[build-core] compiled com.marrow.mc264 ($($Mc264Src.Count) files)"
     }
 

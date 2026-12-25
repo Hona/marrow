@@ -3955,6 +3955,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 let _own: Option<u32> = st.gpu_stream.tex_owners.remove(tex_id)
                 let _us: u32 = SimGpuStreamState.unshare_handle(mut st.gpu_stream, GPU_BIND_TEXTURE, tex_id)
                 SimGpuVfxState.drop_post_passes_for_resource(mut st.vfx, GPU_BIND_TEXTURE, tex_id)
+                let tb_sink: [(u32, u64); 0] = []
+                let _tb: u32 = SimGpuStreamState.drop_terrain_bindings_for_resource(mut st.gpu_stream, GPU_BIND_TEXTURE, tex_id, mut tb_sink)
                 sim_detach_all_for_texture(mut st, tex_id)
             }
             ok
@@ -4531,6 +4533,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let ok: bool = SimGpuStreamState.destroy_ubo(mut st.gpu_stream, owner, ubo_id)
             if ok {
                 SimGpuVfxState.drop_post_passes_for_resource(mut st.vfx, GPU_BIND_UBO, ubo_id)
+                let tb_sink: [(u32, u64); 0] = []
+                let _tb: u32 = SimGpuStreamState.drop_terrain_bindings_for_resource(mut st.gpu_stream, GPU_BIND_UBO, ubo_id, mut tb_sink)
             }
             ok
         })
@@ -4553,6 +4557,15 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn resource_lookup(key: u64, kind: u8) -> u32 {
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
             sim_gpu_resource_lookup(st, key, kind)
+        })
+    }
+    fn terrain_set_bindings(bindings: [GpuBinding]) -> bool {
+        if gpu_terrain_bindings_pack(bindings).is_none() {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            sim_gpu_terrain_set_bindings(mut st, owner, 0u64, bindings)
         })
     }
     fn clear_block_mimics() -> bool {

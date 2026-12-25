@@ -486,7 +486,8 @@ final class BloodstreamShadowPass {
         GpuTextureView blockAtlasView,
         GpuSampler atlasSampler,
         GpuTextureView whiteDummy,
-        FeatureRenderDispatcher.PreparedFrame preparedFrame
+        FeatureRenderDispatcher.PreparedFrame preparedFrame,
+        com.marrow.mc264.RenderpearlWorldBridge terrainBindingsBridge
     ) {
         if (!shadowsActive || cascadeCount <= 0) {
             return;
@@ -520,6 +521,9 @@ final class BloodstreamShadowPass {
                 pass.setUniform("u2", matLutView, targets.nearestClamp);
                 pass.setUniform("u3", blockAtlasView, atlasSampler);
                 pass.setUniform("Sampler0", whiteDummy, targets.nearestClamp);
+                if (terrainBindingsBridge != null) {
+                    terrainBindingsBridge.bindTerrainUniforms(pass, pipelines.activeTerrainHookPlan());
+                }
 
                 for (int c = 0; c < cascadeCount; c++) {
                     if (!cascadeDirty[c]) {

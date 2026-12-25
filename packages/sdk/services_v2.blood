@@ -2490,6 +2490,23 @@ pub shareable service Gpu {
     /// swap, and shutdown; persists across world and dimension changes. Fails closed (`false`) on
     /// servers, without `.Render`, or for invalid mask bits.
     fn set_terrain_subdivision(class_mask: u32) -> bool
+    /// Atomically replaces the calling mod's retained custom terrain-pass resource bindings (up to
+    /// `GPU_TERRAIN_MAX_BINDINGS` = `4` mod-local slots `0..=3`, matched to
+    /// `// @marrow bind <slot> ubo|sampler2D` directives in
+    /// `assets/<mod_id>/shaders/terrain_hook.{vsh,fsh}`).
+    ///
+    /// Pass an empty slice to clear all of the calling mod's terrain bindings. Each entry requires
+    /// `binding` in `0..=3` (no duplicates), `kind` of `GPU_BIND_TEXTURE` or `GPU_BIND_UBO`,
+    /// `flags == 0`, and a live `tex_id` or `ubo_id` owned by the calling mod or currently
+    /// published read-only via `Gpu.resource_share`. Updates emitted during `on_frame_begin` drain
+    /// before `LevelRenderer.render` on the same frame and apply to vanilla `core/terrain`
+    /// (including `TerrainShaderAccel`) and Bloodstream v2 G-buffer and shadow terrain passes, with
+    /// zero overhead when no active terrain hook declares bindings. Unbound, unready, or destroyed
+    /// slots bind a zeroed fallback (`1x1` RGBA8 zero texture or `64 KiB` zeroed UBO). Auto-cleared
+    /// on resource destroy or unshare, and on mod unload, reload, quarantine, pack swap, or
+    /// shutdown. Returns `false` and keeps prior bindings on invalid arguments, dead/unowned
+    /// handles, capacity exhaustion, or server/capability denial.
+    fn terrain_set_bindings(bindings: [GpuBinding]) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

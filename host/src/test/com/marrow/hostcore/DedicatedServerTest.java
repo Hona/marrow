@@ -96,6 +96,7 @@ public final class DedicatedServerTest {
         "RenderpearlWorldBridge",
         "TerrainMaterialClassifier",
         "TerrainShaderAccel",
+        "TerrainShaderHooks",
         "TerrainStrandSubdivider",
         "TerrainSwOccluder"
     );

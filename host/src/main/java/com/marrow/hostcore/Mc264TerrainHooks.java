@@ -73,6 +73,8 @@ public final class Mc264TerrainHooks {
     public static final String ACCEL = "com/marrow/mc264/RenderpearlTerrainAccel";
     /** Internal name of the runtime terrain shader accelerator. */
     public static final String SHADER_ACCEL = "com/marrow/mc264/TerrainShaderAccel";
+    /** Internal name of the composable terrain shader hook planner/composer. */
+    public static final String SHADER_HOOKS = "com/marrow/mc264/TerrainShaderHooks";
 
     /** Target class: {@code LevelRenderer}. */
     public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
@@ -107,6 +109,11 @@ public final class Mc264TerrainHooks {
     public static final String CLS_SHADER_MANAGER = "net/minecraft/client/renderer/ShaderManager";
     /** Target class: {@code GlslCompiler}. */
     public static final String CLS_GLSL_COMPILER = "com/mojang/blaze3d/pipeline/GlslCompiler";
+    /** Target class: {@code PipelineBuilder}. */
+    public static final String CLS_PIPELINE_BUILDER = "com/mojang/blaze3d/pipeline/PipelineBuilder";
+    /** Target class: {@code ChunkSectionsToRender}. */
+    public static final String CLS_CHUNK_SECTIONS_TO_RENDER =
+        "net/minecraft/client/renderer/chunk/ChunkSectionsToRender";
 
     private static final String FIELD_META = "marrow$meta";
     private static final String FIELD_DIRTY = "marrow$dirty";
@@ -114,6 +121,7 @@ public final class Mc264TerrainHooks {
 
     private static final ClassDesc CD_ACCEL = ClassDesc.ofInternalName(ACCEL);
     private static final ClassDesc CD_SHADER_ACCEL = ClassDesc.ofInternalName(SHADER_ACCEL);
+    private static final ClassDesc CD_SHADER_HOOKS = ClassDesc.ofInternalName(SHADER_HOOKS);
     private static final ClassDesc CD_META_HOLDER =
         ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$MetaHolder");
     private static final ClassDesc CD_UBER_TAG_HOLDER =
@@ -135,7 +143,9 @@ public final class Mc264TerrainHooks {
         CLS_DIRTY_STATE,
         CLS_LEVEL_EXTRACTOR,
         CLS_SHADER_MANAGER,
-        CLS_GLSL_COMPILER
+        CLS_GLSL_COMPILER,
+        CLS_PIPELINE_BUILDER,
+        CLS_CHUNK_SECTIONS_TO_RENDER
     );
 
     private Mc264TerrainHooks() {}
@@ -186,6 +196,8 @@ public final class Mc264TerrainHooks {
             case CLS_LEVEL_EXTRACTOR -> patchLevelExtractor(cf, model);
             case CLS_SHADER_MANAGER -> patchShaderManager(cf, model);
             case CLS_GLSL_COMPILER -> patchGlslCompiler(cf, model);
+            case CLS_PIPELINE_BUILDER -> patchPipelineBuilder(cf, model);
+            case CLS_CHUNK_SECTIONS_TO_RENDER -> patchChunkSectionsToRender(cf, model);
             default -> null;
         };
     }
@@ -1483,11 +1495,32 @@ public final class Mc264TerrainHooks {
         ClassDesc cdPending = ClassDesc.ofInternalName("net/minecraft/client/renderer/ShaderManager$PendingResults");
         ClassDesc cdConfigs = ClassDesc.ofInternalName("net/minecraft/client/renderer/ShaderManager$Configs");
 
-        boolean[] matched = new boolean[3];
+        String loadConfigsDesc = "(Lnet/minecraft/server/packs/resources/ResourceManager;)"
+            + "Lnet/minecraft/client/renderer/ShaderManager$Configs;";
+        MethodTypeDesc beginReloadDesc = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/server/packs/resources/ResourceManager;)V"
+        );
+        boolean[] matched = new boolean[4];
         byte[] out = cf.transformClass(model, (cb, ce) -> {
             if (ce instanceof MethodModel mm && mm.code().isPresent()) {
                 String name = mm.methodName().stringValue();
                 String desc = mm.methodType().stringValue();
+                if ("loadConfigs".equals(name) && loadConfigsDesc.equals(desc)) {
+                    matched[3] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            code.aload(0);
+                            code.invokestatic(CD_SHADER_HOOKS, "beginReload", beginReloadDesc);
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
                 if ("loadShader".equals(name) && loadShaderDesc.equals(desc)) {
                     cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
                         code.with(el);
@@ -1534,6 +1567,7 @@ public final class Mc264TerrainHooks {
         require(matched[0], CLS_SHADER_MANAGER, "loadShader readAllAsString");
         require(matched[1], CLS_SHADER_MANAGER, "loadInclude CachedIncludeSource.create");
         require(matched[2], CLS_SHADER_MANAGER, "apply setCurrentPipelineCache");
+        require(matched[3], CLS_SHADER_MANAGER, "loadConfigs");
         return out;
     }
 
@@ -1575,6 +1609,104 @@ public final class Mc264TerrainHooks {
             cb.with(ce);
         });
         require(matched[0], CLS_GLSL_COMPILER, "compileToSpv");
+        return out;
+    }
+
+    private static byte[] patchPipelineBuilder(ClassFile cf, ClassModel model) {
+        String genDesc = "(Lcom/mojang/blaze3d/pipeline/RenderPipeline;"
+            + "Lcom/mojang/renderpearl/api/pipeline/RenderPassLayout$Subpass;"
+            + "Lcom/mojang/blaze3d/pipeline/ShaderSource;)"
+            + "Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline$CreateInfo;";
+        String compileDesc = "(Lcom/mojang/blaze3d/pipeline/RenderPipeline;"
+            + "Lcom/mojang/renderpearl/api/pipeline/RenderPassLayout$Subpass;"
+            + "Lcom/mojang/blaze3d/pipeline/ShaderSource;)"
+            + "Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline$Pending;";
+        MethodTypeDesc extendDesc = MethodTypeDesc.ofDescriptor(
+            "(Ljava/util/List;Lcom/mojang/blaze3d/pipeline/RenderPipeline;"
+                + "Lcom/mojang/blaze3d/pipeline/ShaderSource;)Ljava/util/List;"
+        );
+        MethodTypeDesc retryDesc = MethodTypeDesc.ofDescriptor(
+            "(Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline$Pending;"
+                + "Lcom/mojang/blaze3d/pipeline/PipelineBuilder;"
+                + "Lcom/mojang/blaze3d/pipeline/RenderPipeline;"
+                + "Lcom/mojang/renderpearl/api/pipeline/RenderPassLayout$Subpass;"
+                + "Lcom/mojang/blaze3d/pipeline/ShaderSource;)"
+                + "Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline$Pending;"
+        );
+        boolean[] matched = new boolean[2];
+        byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                String name = mm.methodName().stringValue();
+                String desc = mm.methodType().stringValue();
+                if ("generateBackendCreateInfo".equals(name) && genDesc.equals(desc)) {
+                    cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                        code.with(el);
+                        if (isInvoke(el, "com/mojang/blaze3d/pipeline/RenderPipeline",
+                            "getBindGroupLayouts", "()Ljava/util/List;")) {
+                            matched[0] = true;
+                            code.aload(1);
+                            code.aload(3);
+                            code.invokestatic(CD_SHADER_HOOKS, "extendBindGroupLayouts", extendDesc);
+                        }
+                    }));
+                    return;
+                }
+                if ("compilePipeline".equals(name) && compileDesc.equals(desc)) {
+                    cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                        if (el instanceof ReturnInstruction ri && ri.typeKind() == TypeKind.REFERENCE) {
+                            matched[1] = true;
+                            code.aload(0);
+                            code.aload(1);
+                            code.aload(2);
+                            code.aload(3);
+                            code.invokestatic(CD_SHADER_HOOKS, "retryIfFailed", retryDesc);
+                        }
+                        code.with(el);
+                    }));
+                    return;
+                }
+            }
+            cb.with(ce);
+        });
+        require(matched[0], CLS_PIPELINE_BUILDER, "generateBackendCreateInfo getBindGroupLayouts");
+        require(matched[1], CLS_PIPELINE_BUILDER, "compilePipeline areturn");
+        return out;
+    }
+
+    private static byte[] patchChunkSectionsToRender(ClassFile cf, ClassModel model) {
+        String renderLayersDesc = "([Lnet/minecraft/client/renderer/chunk/ChunkSectionLayer;"
+            + "Lcom/mojang/renderpearl/api/textures/GpuSampler;"
+            + "Lcom/mojang/renderpearl/api/commands/RenderPass;"
+            + "Lcom/mojang/renderpearl/api/textures/GpuTextureView;"
+            + "Lcom/mojang/renderpearl/api/textures/GpuTextureView;"
+            + "Lnet/minecraft/client/renderer/chunk/ChunkSectionsToRender$ImprovedFogTextures;"
+            + "ZLnet/minecraft/client/renderer/oit/OitStage;Z)V";
+        MethodTypeDesc bindDesc = MethodTypeDesc.ofDescriptor(
+            "(Lcom/mojang/renderpearl/api/commands/RenderPass;)V"
+        );
+        boolean[] matched = { false };
+        byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof MethodModel mm && mm.code().isPresent()
+                && "renderLayers".equals(mm.methodName().stringValue())
+                && renderLayersDesc.equals(mm.methodType().stringValue())) {
+                matched[0] = true;
+                cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                    @Override
+                    public void atStart(CodeBuilder code) {
+                        code.aload(3);
+                        code.invokestatic(CD_SHADER_HOOKS, "bindForVanillaPass", bindDesc);
+                    }
+
+                    @Override
+                    public void accept(CodeBuilder code, CodeElement el) {
+                        code.with(el);
+                    }
+                }));
+                return;
+            }
+            cb.with(ce);
+        });
+        require(matched[0], CLS_CHUNK_SECTIONS_TO_RENDER, "renderLayers");
         return out;
     }
 }
