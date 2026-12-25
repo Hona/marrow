@@ -286,7 +286,10 @@ public final class Mc264PlayerOps {
                 if (shouldAllowAlwaysEat(p)) {
                     extFlags |= PlayerInvSync.PLAYER_EXT_FLAG_CAN_ALWAYS_EAT;
                 }
-                int w = PlayerInvSync.encodePlayerExtRecord(buf, pos, eid, exh, eye, perm, extFlags);
+                float fall = Double.isFinite(p.fallDistance) && p.fallDistance > 0.0
+                    ? (float) Math.min(p.fallDistance, Float.MAX_VALUE)
+                    : 0.0f;
+                int w = PlayerInvSync.encodePlayerExtRecord(buf, pos, eid, exh, eye, perm, extFlags, fall);
                 if (w > 0) {
                     pos += w;
                     written++;
@@ -555,6 +558,21 @@ public final class Mc264PlayerOps {
         }
         if (subOp == PlayerOpsCodec.SUB_SPAWN_XP_ORB) {
             return adapter.xpOrbBridge().handleSpawnXpOrb(adapter, payload, offset, length);
+        }
+        if (subOp == PlayerOpsCodec.SUB_SPAWN_PARTICLE) {
+            return adapter.entityInspect().handleSpawnParticle(adapter, payload, offset, length);
+        }
+        if (subOp == PlayerOpsCodec.SUB_DROP_ITEM_EX) {
+            return adapter.entityInspect().handleDropItemEx(adapter, payload, offset, length);
+        }
+        if (subOp == PlayerOpsCodec.SUB_ENTITY_HEAL) {
+            return adapter.entityInspect().handleEntityHeal(srv, adapter, payload, offset, length);
+        }
+        if (subOp == PlayerOpsCodec.SUB_ENTITY_SET_FIRE) {
+            return adapter.entityInspect().handleEntitySetFire(srv, adapter, payload, offset, length);
+        }
+        if (subOp == PlayerOpsCodec.SUB_ENTITY_KNOCKBACK) {
+            return adapter.entityInspect().handleEntityKnockback(srv, adapter, payload, offset, length);
         }
         ServerPlayer sp = findPlayerByMcId(srv, mcId);
         if (sp == null) {
@@ -898,6 +916,13 @@ public final class Mc264PlayerOps {
                  PlayerOpsCodec.SYNC_OP_ENTITY_DATA_GET,
                  PlayerOpsCodec.SYNC_OP_ENTITY_DATA_SET ->
                 adapter.xpOrbBridge().handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS,
+                 PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS,
+                 PlayerOpsCodec.SYNC_OP_ENTITY_DISPLAY_NAME,
+                 PlayerOpsCodec.SYNC_OP_USERNAME_FOR_UUID,
+                 PlayerOpsCodec.SYNC_OP_BLOCK_SOUNDS,
+                 PlayerOpsCodec.SYNC_OP_ENTITY_ITEM_TAKE ->
+                adapter.entityInspect().handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
             default -> -1;
         };
     }

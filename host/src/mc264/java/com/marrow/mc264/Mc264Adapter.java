@@ -449,6 +449,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final Mc264XpOrbBridge xpOrbBridge;
     /** Server-thread {@link WorldlyContainer} bridge for mod-published hopper/dropper slots. */
     private final Mc264PublishedContainers publishedContainers;
+    private final Mc264EntityInspect entityInspect;
     /** Server-safe {@code marrow:bulk} ({@code MBL1}) bridge with isolated server/client schedulers. */
     private final Mc264BulkNet bulkNet;
     /** Server-safe optional {@code marrow:udp} lossy datagram bridge with TCP fallback. */
@@ -711,6 +712,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile boolean closeContainerPending;
     /** Screen buttons mods asked to press ({@code OPEN_SCREEN_FLAG_*}); pressed on the next client tick. */
     private final AtomicInteger pendingScreenPresses = new AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicReference<long[]> pendingItemActivation =
+        new java.util.concurrent.atomic.AtomicReference<>();
     private int lastFbWidth;
     private int lastFbHeight;
     private final String[] cachedActionKeyNames = new String[HostAbi.ACTION_COUNT];
@@ -788,6 +791,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.playerOps = new Mc264PlayerOps(this.runtime);
         this.xpOrbBridge = new Mc264XpOrbBridge(this.runtime);
         this.publishedContainers = new Mc264PublishedContainers(this.runtime, this);
+        this.entityInspect = new Mc264EntityInspect(this.runtime);
         this.bulkNet = new Mc264BulkNet(this.runtime);
         this.lossyNet = new Mc264LossyNet(this.runtime, this.bulkNet);
         this.worldQuery = new Mc264WorldQuery(this.runtime);
@@ -828,6 +832,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     Mc264XpOrbBridge xpOrbBridge() {
         return this.xpOrbBridge;
+    }
+
+    Mc264EntityInspect entityInspect() {
+        return this.entityInspect;
+    }
+
+    void invalidateServerEntityExtras(long liveEid) {
+        serverEntityExtras.invalidate(liveEid);
     }
 
     public HostCoreRuntime runtime() {
@@ -1064,6 +1076,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         }
                         return true;
                     }
+                    if (HostCoreRuntime.isItemActivationCommand(flags)) {
+                        if (!runtime.isDedicatedServer() && length >= 16) {
+                            long ih = le64(payload, offset);
+                            long mid = Integer.toUnsignedLong(le32(payload, offset + 8));
+                            if (ih != 0L) {
+                                pendingItemActivation.set(new long[] { ih, mid });
+                            }
+                        }
+                        return true;
+                    }
                     int presses = HostCoreRuntime.pressedScreenButtons(flags);
                     if (presses != 0) {
                         pendingScreenPresses.accumulateAndGet(presses, (cur, add) -> cur | add);
@@ -1104,6 +1126,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setHostSyncCallHandler(null);
         playerOps.onDetach();
         xpOrbBridge.reset();
+        entityInspect.reset();
+        pendingItemActivation.set(null);
         runtime.setServerCommandListener(null);
         Mc264BlockOps.setClientLookup(null);
         Mc264BlockOps.clearCaches();
@@ -1479,6 +1503,27 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     /** Closes an open container screen as Escape does: `onClose` tells the server. */
+    private void flushItemActivation(Minecraft mc) {
+        long[] req = pendingItemActivation.getAndSet(null);
+        if (req == null || mc == null || mc.player == null) {
+            return;
+        }
+        long itemHash = req[0];
+        int metaId = (int) req[1];
+        Item item = resolveItemByHash(itemHash);
+        ItemStack stack = null;
+        if (item != null && item != Items.AIR) {
+            stack = metaId != 0
+                ? buildItemStack(item, itemHash, 1, metaId, "ITEM_ACTIVATION_META")
+                : new ItemStack(item);
+        } else {
+            stack = resolveItemStackForIcon(itemHash);
+        }
+        if (stack != null && !stack.isEmpty()) {
+            mc.player.displayItemActivation(stack);
+        }
+    }
+
     private void closeContainerScreen(Minecraft mc) {
         if (!closeContainerPending) {
             return;
@@ -2034,7 +2079,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private long entityTypeHash(EntityType<?> type) {
+    long entityTypeHash(EntityType<?> type) {
         if (type == null) {
             return 0L;
         }
@@ -2314,6 +2359,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             hp = le.getHealth();
             eFlags |= le.hurtTime > 0 ? (1 << 10) : 0;
         }
+        eFlags |= Mc264EntityInspect.extraEntityFlags(e);
         putLe64(buf, pos, liveEntityId(e.getId()));
         putLe64(buf, pos + 8, entityTypeHash(e.getType()));
         putLe32(buf, pos + 16, dimensionId(e.level()));
@@ -3689,6 +3735,39 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      * Resolves and splits the {@code count} entries of a validated {@code CMD_DROP_ITEMS} payload,
      * skipping and logging individual invalid entries instead of aborting the remaining batch.
      */
+    ItemStack resolveStackTemplateForDrop(long keyBits, int explicitMetaId, String diagCode) {
+        ensureItemIndex();
+        Map<Long, Item> byHash = this.itemByHash;
+        Map<Integer, Item> byId28 = this.itemById28;
+        if (byHash == null || byId28 == null || keyBits == 0L) {
+            return ItemStack.EMPTY;
+        }
+        Item item = byHash.get(keyBits);
+        long itemHash = keyBits;
+        int metaId = explicitMetaId;
+        if (item == null) {
+            int rawKind = (int) (keyBits >>> 60);
+            int id28 = (int) ((keyBits >>> 32) & 0x0FFF_FFFFL);
+            int foldedMeta = (int) keyBits;
+            if (rawKind != RESOURCE_KIND_ITEM || id28 == 0 || foldedMeta == ComponentInternBridge.META_ID_INVALID) {
+                return ItemStack.EMPTY;
+            }
+            metaId = foldedMeta;
+            item = byId28.get(id28);
+            if (item == null) {
+                item = registeredItemsByDefId.get(id28);
+            }
+            if (item != null) {
+                itemHash = itemHash(item);
+            }
+        }
+        if (item == null || item == Items.AIR || metaId == ComponentInternBridge.META_ID_INVALID) {
+            return ItemStack.EMPTY;
+        }
+        ItemStack st = buildItemStack(item, itemHash, 1, metaId, diagCode);
+        return st != null ? st : ItemStack.EMPTY;
+    }
+
     List<ItemStack> resolveDropItemsBatch(byte[] payload, int offset, int count) {
         ensureItemIndex();
         Map<Long, Item> byHash = this.itemByHash;
@@ -5333,7 +5412,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return particleByHash32.get(partId);
     }
 
-    private static ParticleOptions toParticleOptions(ParticleType<?> type, int rgba) {
+    static ParticleOptions toParticleOptions(ParticleType<?> type, int rgba) {
         if (type instanceof SimpleParticleType simple) {
             return simple;
         }
@@ -7123,6 +7202,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.closeContainerScreen(mc);
         ad.pressScreenButtons(mc);
+        ad.flushItemActivation(mc);
         ad.syncScreenOpenFlag(mc);
         ad.syncMenuMirror(mc);
         ad.syncHudMirror(mc);
@@ -12459,6 +12539,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (source.is(DamageTypeTags.IS_PROJECTILE)) {
             flags |= HostCoreRuntime.COMBAT_FLAG_PROJECTILE;
         }
+        flags |= Mc264EntityInspect.damageSourceCombatFlags(source);
         return flags;
     }
 
@@ -13421,6 +13502,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.runtime.isDedicatedServer()) {
             ad.runtime.ensureServerInitialized();
         }
+        Mc264EntityInspect.onServerPlayerDeath(ad, player, source);
         if (!ad.runtime.hasActiveExtHooks()) {
             return;
         }
@@ -13486,6 +13568,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (oldEid != newEid) {
             ad.runtime.playerInvSync().registerPlayer(newEid);
         }
+        Mc264EntityInspect.onPlayerRespawn(ad, newPlayer, oldPlayer, keepEverything);
         if (!ad.runtime.hasActiveExtHooks()) {
             return newPlayer;
         }

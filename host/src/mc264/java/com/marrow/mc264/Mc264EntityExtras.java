@@ -19,6 +19,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
@@ -348,6 +349,9 @@ final class Mc264EntityExtras {
             } else if (e instanceof ItemEntity ie) {
                 ItemStack dropped = ie.getItem();
                 stacks[0] = dropped != null ? dropped : ItemStack.EMPTY;
+            } else if (e instanceof ItemFrame frame) {
+                ItemStack framed = frame.getItem();
+                stacks[0] = framed != null ? framed : ItemStack.EMPTY;
             }
         }
 

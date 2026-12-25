@@ -5133,6 +5133,76 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         total
     }
 
+    fn living_death_event() -> Option<LivingDeathEvent> {
+        std.sync.Shared.with_mutex<SimState, Option<LivingDeathEvent>>(s, |mut st: SimState| -> Option<LivingDeathEvent> {
+            st.ei.current_death_event
+        })
+    }
+    fn entity_interact_event() -> Option<EntityInteractEvent> {
+        std.sync.Shared.with_mutex<SimState, Option<EntityInteractEvent>>(s, |mut st: SimState| -> Option<EntityInteractEvent> {
+            st.ei.current_interact_event
+        })
+    }
+    fn entity_details(entity: ai.EntityId) -> Option<EntityDetails> {
+        std.sync.Shared.with_mutex<SimState, Option<EntityDetails>>(s, |mut st: SimState| -> Option<EntityDetails> {
+            if ai.EntityId.is_null(entity) { .None } else { st.ei.details.lookup(entity.bits) }
+        })
+    }
+    fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32 {
+        let (cnt, buf): (u32, [EntityEffect; 64]) = std.sync.Shared.with_mutex<SimState, (u32, [EntityEffect; 64])>(
+            s,
+            |mut st: SimState| -> (u32, [EntityEffect; 64]) {
+                let tmp: [EntityEffect; 64] = [entity_effect_empty(); 64]
+                let n: u32 = sim_entity_effects_locked(st, entity, mut tmp)
+                (n, tmp)
+            },
+        )
+        let lim: u64 = if out.len() < cnt.to_u64() { out.len() } else { cnt.to_u64() }
+        let i: u64 = 0u64
+        while i < lim { out[i] = buf[i]; i += 1u64 }
+        lim.to_u32()
+    }
+    fn entity_display_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
+        let (total, buf): (i64, [u8; 512]) = std.sync.Shared.with_mutex<SimState, (i64, [u8; 512])>(
+            s,
+            |mut st: SimState| -> (i64, [u8; 512]) {
+                let tmp: [u8; 512] = [0u8; 512]
+                let n: i64 = sim_entity_display_name_locked(st, entity, mut tmp)
+                (n, tmp)
+            },
+        )
+        if total > 0i64 {
+            let n: u64 = if total.to_u64() < 512u64 { total.to_u64() } else { 512u64 }
+            let _w: u64 = copy_bytes_into(buf[0u64..n], mut out)
+        }
+        total
+    }
+    fn username_for_uuid(uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64 {
+        let (total, buf): (i64, [u8; 64]) = std.sync.Shared.with_mutex<SimState, (i64, [u8; 64])>(
+            s,
+            |mut st: SimState| -> (i64, [u8; 64]) {
+                let tmp: [u8; 64] = [0u8; 64]
+                let n: i64 = sim_username_for_uuid_locked(st, uuid_hi, uuid_lo, mut tmp)
+                (n, tmp)
+            },
+        )
+        if total > 0i64 {
+            let n: u64 = if total.to_u64() < 64u64 { total.to_u64() } else { 64u64 }
+            let _w: u64 = copy_bytes_into(buf[0u64..n], mut out)
+        }
+        total
+    }
+    fn player_fall_distance(player_id: u32) -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+            st.ei.fall_distances.lookup(player_id) ?? 0.0f32
+        })
+    }
+    fn block_sounds(state: u32) -> Option<BlockSounds> {
+        std.sync.Shared.with_mutex<SimState, Option<BlockSounds>>(s, |mut st: SimState| -> Option<BlockSounds> {
+            st.ei.block_sounds.lookup(state)
+        })
+    }
+
     fn saved_regions_req(dim: i32) -> u64 {
         std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
@@ -6839,6 +6909,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_tooltip_show_item_locked(mut st, item_hash, meta_id, count, x, y)
         })
     }
+    fn display_item_activation(item_hash: u64, meta_id: u32) -> bool {
+        if item_hash == 0u64 || meta_id == META_ID_INVALID { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            st.ei.activations.push(SimItemActivation { item_hash, meta_id })
+            true
+        })
+    }
     fn close_screen(_player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.gui_screen_open = false
@@ -7216,6 +7294,36 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_item_stack_click_set_result_locked(mut st, r)
+        })
+    }
+    fn spawn_particle(dim: i32, particle_hash: u64, pos: Vec3d, delta: Vec3d, speed: f32, count: u32, extra: u64, flags: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_spawn_particle_locked(mut st, dim, particle_hash, pos, delta, speed, count, extra, flags)
+        })
+    }
+    fn drop_item_ex(dim: i32, pos: Vec3d, vel: Vec3d, stack: StackHandle, pickup_delay: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_drop_item_ex_locked(mut st, dim, pos, vel, stack, pickup_delay)
+        })
+    }
+    fn entity_item_take(entity: ai.EntityId, max_count: u32) -> StackHandle {
+        std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
+            sim_entity_item_take_locked(mut st, entity, max_count)
+        })
+    }
+    fn entity_heal(entity: ai.EntityId, amount: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_heal_locked(mut st, entity, amount)
+        })
+    }
+    fn entity_set_fire(entity: ai.EntityId, ticks: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_set_fire_locked(mut st, entity, ticks)
+        })
+    }
+    fn entity_knockback(entity: ai.EntityId, strength: f32, x: f64, z: f64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_knockback_locked(mut st, entity, strength, x, z)
         })
     }
 

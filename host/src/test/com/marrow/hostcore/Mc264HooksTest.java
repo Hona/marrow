@@ -4574,7 +4574,7 @@ public final class Mc264HooksTest {
      * compiled {@code Mc264Adapter.onServerCommand} switch bytecode when present.
      */
     private static void testHostWiringMatchesSchema(Path adapterClass) throws Exception {
-        check(HostAbi.ABI_SCHEMA_HASH == 0xDB550342981E9415L, "ABI_SCHEMA_HASH preserved");
+        check(HostAbi.ABI_SCHEMA_HASH == 0xE88039713AC2C40FL, "ABI_SCHEMA_HASH preserved");
         check(HostAbi.MC_LATEST == HostAbi.MC_26_4_1, "MC_LATEST is MC_26_4_1");
         check(HostAbi.HOST_STATUS_MC_VERSION == HostAbi.MC_LATEST,
             "HOST_STATUS_MC_VERSION matches MC_LATEST (" + HostAbi.MC_LATEST + ")");
@@ -7326,11 +7326,23 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z")
                                 .contains(Mc264Hooks.ADAPTER + ".onLivingHurt"),
                             "patched 26.4.1 LivingEntity.hurtServer calls onLivingHurt");
+                        check(methodInvokes(patched, "checkTotemDeathProtection",
+                                "(Lnet/minecraft/world/damagesource/DamageSource;)Z")
+                                .contains(Mc264Hooks.ENTITY_INSPECT + ".onCheckTotemDeathProtection"),
+                            "patched 26.4.1 LivingEntity.checkTotemDeathProtection calls onCheckTotemDeathProtection");
+                        check(methodInvokes(patched, "die",
+                                "(Lnet/minecraft/world/damagesource/DamageSource;)V")
+                                .contains(Mc264Hooks.ENTITY_INSPECT + ".onLivingDie"),
+                            "patched 26.4.1 LivingEntity.die calls onLivingDie");
                     } else if (Mc264Hooks.CLS_PLAYER.equals(internal)) {
                         Set<String> atkInv = methodInvokes(patched, "attack", "(Lnet/minecraft/world/entity/Entity;)V");
                         check(atkInv.contains(Mc264Hooks.ADAPTER + ".onPlayerAttackBegin")
                                 && atkInv.contains(Mc264Hooks.ADAPTER + ".onPlayerAttackEnd"),
                             "patched 26.4.1 Player.attack brackets attack strength capture");
+                        check(methodInvokes(patched, "interactOn",
+                                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/InteractionResult;")
+                                .contains(Mc264Hooks.ENTITY_INSPECT + ".onPlayerInteractOn"),
+                            "patched 26.4.1 Player.interactOn calls onPlayerInteractOn");
                     } else if (Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "saveParentVehicle",
                             "(Lnet/minecraft/world/level/storage/ValueOutput;)V");

@@ -61,6 +61,7 @@ public final class Mc264Hooks {
     public static final String BLOCK_OPS_CLIENT = "com/marrow/mc264/Mc264BlockOpsClient";
     public static final String TOOLTIP_BRIDGE = "com/marrow/mc264/Mc264TooltipBridge";
     public static final String GUI_GRAPHICS_TOOLTIP_ACCESS = "com/marrow/hostcore/GuiGraphicsTooltipAccess";
+    public static final String ENTITY_INSPECT = "com/marrow/mc264/Mc264EntityInspect";
 
     public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
@@ -484,7 +485,20 @@ public final class Mc264Hooks {
                     "finishUsingItem",
                     "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/item/ItemStack;"),
                 ITEM_COMPONENTS, "onFinishUsingItem",
-                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/item/ItemStack;")
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/item/ItemStack;"),
+            Hook.headVeto(
+                "checkTotemDeathProtection",
+                "(Lnet/minecraft/world/damagesource/DamageSource;)Z",
+                ENTITY_INSPECT, "onCheckTotemDeathProtection",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/damagesource/DamageSource;)Z",
+                false, true,
+                Arg.THIS, Arg.aload(1)),
+            Hook.head(
+                "die",
+                "(Lnet/minecraft/world/damagesource/DamageSource;)V",
+                ENTITY_INSPECT, "onLivingDie",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/damagesource/DamageSource;)V",
+                Arg.THIS, Arg.aload(1))
         )),
         // Enforce ITEM_NO_CONTAINER_NEST (including hopper insertion) and ITEM_NO_CONTAINER_WHEN_META.
         Map.entry(CLS_SHULKER_BOX_SLOT, List.of(
@@ -724,7 +738,13 @@ public final class Mc264Hooks {
                 PLAYER_OPS, "shouldAllowAlwaysEat",
                 "(Lnet/minecraft/world/entity/player/Player;)Z",
                 false, true,
-                Arg.THIS)
+                Arg.THIS),
+            Hook.headOverrideRef(
+                "interactOn",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/InteractionResult;",
+                ENTITY_INSPECT, "onPlayerInteractOn",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/InteractionResult;",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.aload(3))
         )),
         Map.entry(CLS_SIMPLE_CONTAINER, List.of(
             Hook.tail(

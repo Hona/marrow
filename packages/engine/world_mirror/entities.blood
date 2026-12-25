@@ -1761,6 +1761,7 @@ pub fn decode_entity_mirror_batch(
                     eye_height: wire.get_f32_le(raw, ext_at + 12u64),
                     perm_level: raw[ext_at + 16u64],
                     flags: raw[ext_at + 17u64],
+                    fall_distance: wire.get_f32_le(raw, ext_at + 20u64),
                 },
             )
         }
@@ -2004,6 +2005,7 @@ pub fn decode_entity_mirror_batch(
                     eye_height: wire.get_f32_le(raw, cur + 12u64),
                     perm_level: raw[cur + 16u64],
                     flags: raw[cur + 17u64],
+                    fall_distance: wire.get_f32_le(raw, cur + 20u64),
                 })
             }
             cur += PLAYER_EXT_RECORD_BYTES

@@ -489,6 +489,16 @@ pub const COMBAT_FLAG_DIRECT: u32 = 1u32 << 0u32
 pub const COMBAT_FLAG_PROJECTILE: u32 = 1u32 << 1u32
 /// `CombatEventInfo.flags` bit: direct player attack had pre-reset attack strength scale `> 0.8`.
 pub const COMBAT_FLAG_FULL_STRENGTH: u32 = 1u32 << 2u32
+/// `CombatEventInfo.flags` bit: damage source is tagged `#minecraft:bypasses_invulnerability`.
+pub const COMBAT_FLAG_BYPASSES_INVULN: u32 = 1u32 << 3u32
+/// `CombatEventInfo.flags` bit: damage source is tagged `#minecraft:bypasses_armor`.
+pub const COMBAT_FLAG_BYPASSES_ARMOR: u32 = 1u32 << 4u32
+/// `CombatEventInfo.flags` bit: damage source is tagged `#minecraft:is_fire`.
+pub const COMBAT_FLAG_IS_FIRE: u32 = 1u32 << 5u32
+/// `CombatEventInfo.flags` bit: damage source is tagged `#minecraft:is_fall`.
+pub const COMBAT_FLAG_IS_FALL: u32 = 1u32 << 6u32
+/// `CombatEventInfo.flags` bit: damage source is tagged `#minecraft:is_explosion`.
+pub const COMBAT_FLAG_IS_EXPLOSION: u32 = 1u32 << 7u32
 
 /// Compact snapshot of the active `HOOK_COMBAT_DAMAGE` mailbox (`32` bytes, `@repr(C)`).
 @repr(C)
@@ -1279,6 +1289,9 @@ pub shareable service Ui {
     /// Queues a one-shot vanilla item tooltip (firing `HOOK_ITEM_TOOLTIP` and embedded components) at
     /// `(x, y)` on the next screen extraction pass when no slot lock or vanilla tooltip is active.
     fn tooltip_show_item(item_hash: u64, meta_id: u32, count: u32, x: i32, y: i32) -> bool
+    /// Plays vanilla's floating totem-style item activation animation (`LocalPlayer.displayItemActivation`)
+    /// for `(item_hash, meta_id)` on the next client tick. Client-only.
+    fn display_item_activation(item_hash: u64, meta_id: u32) -> bool
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -2638,6 +2651,27 @@ pub shareable service WorldRead {
     /// and `canSurvive` for placing `item_hash` at target `(dim, x, y, z)` with clicked `face`
     /// and block-local hit offset `(hit_x, hit_y, hit_z)`. Returns `.None` if rejected or non-`BlockItem`.
     fn block_placement_state(player_id: u32, dim: i32, x: i32, y: i32, z: i32, face: u8, hit_x: f32, hit_y: f32, hit_z: f32, item_hash: u64) -> Option<u32>
+    /// Returns the active `LivingDeathEvent` during `HOOK_LIVING_DEATH`, or `.None` otherwise.
+    fn living_death_event() -> Option<LivingDeathEvent>
+    /// Returns the active `EntityInteractEvent` during `HOOK_ENTITY_INTERACT`, or `.None` otherwise.
+    fn entity_interact_event() -> Option<EntityInteractEvent>
+    /// Reads extended server-side `EntityDetails` (health, max health, absorption, armor, age,
+    /// owner UUID, horse speed/jump, wolf/cat collar color, item frame rotation). Server-only on live hosts.
+    fn entity_details(entity: ai.EntityId) -> Option<EntityDetails>
+    /// Copies up to `min(out.len(), ENTITY_MAX_EFFECTS)` active status effects (with beneficial flag)
+    /// for `entity` and returns the count written. Server-only on live hosts.
+    fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32
+    /// Copies plain UTF-8 `Entity.getName()` (capped at `512` bytes) into `out`. Returns total
+    /// byte length (`>= 0`), `-1` when absent/unknown, or `-2` on error or live client hook.
+    fn entity_display_name(entity: ai.EntityId, mut out: [u8]) -> i64
+    /// Resolves a player's username for `(uuid_hi, uuid_lo)` from online players or the server's
+    /// `nameToIdCache`. Returns total byte length (`>= 0`), `-1` when unknown, or `-2` on error/client hook.
+    fn username_for_uuid(uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64
+    /// Returns `player_id`'s mirrored `Entity.fallDistance` in blocks (`0.0` when absent). Common.
+    fn player_fall_distance(player_id: u32) -> f32
+    /// Queries the `BlockSoundSet` (place/break/step/hit/fall hashes, volume, pitch) for block
+    /// `state`. Server-only on live hosts.
+    fn block_sounds(state: u32) -> Option<BlockSounds>
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -3407,6 +3441,16 @@ pub const ENTITY_FLAG_HOSTILE: u32 = 1u32 << 8u32
 pub const ENTITY_FLAG_TAMED: u32 = 1u32 << 9u32
 /// `EntityInfo.flags` bit 10: the entity was hurt a moment ago.
 pub const ENTITY_FLAG_HURT: u32 = 1u32 << 10u32
+/// `EntityInfo.flags` bit 11: the entity is a `LivingEntity`.
+pub const ENTITY_FLAG_LIVING: u32 = 1u32 << 11u32
+/// `EntityInfo.flags` bit 12: the entity is in spectator mode (`Entity.isSpectator()`).
+pub const ENTITY_FLAG_SPECTATOR: u32 = 1u32 << 12u32
+/// `EntityInfo.flags` bit 13: the entity is a `Mob`.
+pub const ENTITY_FLAG_MOB: u32 = 1u32 << 13u32
+/// `EntityInfo.flags` bit 14: the entity is a `TamableAnimal` or `AbstractHorse`.
+pub const ENTITY_FLAG_TAMABLE: u32 = 1u32 << 14u32
+/// `EntityInfo.flags` bit 15: the entity is an `AgeableMob`.
+pub const ENTITY_FLAG_AGEABLE: u32 = 1u32 << 15u32
 
 /// Hand selector for `WorldRead.entity_item` and `entity_item_details`: living entity main hand
 /// or item entity dropped stack (`0`).
@@ -3939,6 +3983,25 @@ pub shareable service WorldWrite {
     /// empty stack, and `WorldWrite.component_merge` when creating a new `meta_id` synchronously.
     /// Validated against `slot.allowModification(player)`, `slot.mayPlace`, `getMaxStackSize`, and live `meta_id`.
     fn item_stack_click_set_result(self_item_hash: u64, self_meta_id: u32, self_count: u32, other_item_hash: u64, other_meta_id: u32, other_count: u32) -> bool
+    /// Emits particles via `ServerLevel.sendParticles` (supports vanilla particles, `TBL_PARTICLE`,
+    /// colored particles via low 32 bits of `extra` as RGBA, and `ItemParticleOption` when
+    /// `PARTICLE_FLAG_ITEM` is set with `extra = item_hash`). When `count == 0`, vanilla sends
+    /// 1 particle with velocity `delta * speed`. Max `PARTICLE_MAX_COUNT` (`1024`).
+    fn spawn_particle(dim: i32, particle_hash: u64, pos: Vec3d, delta: Vec3d, speed: f32, count: u32, extra: u64, flags: u32) -> bool
+    /// Spawns one or more `ItemEntity` stacks (split at `maxStackSize`, capped at 64 entities) at
+    /// exact `pos` with exact initial velocity `vel` (no random scatter) and `pickup_delay` ticks
+    /// (`< 0` uses vanilla's default pickup delay).
+    fn drop_item_ex(dim: i32, pos: Vec3d, vel: Vec3d, stack: StackHandle, pickup_delay: i32) -> bool
+    /// Atomically splits up to `max_count` items from a live `ItemEntity` on the server thread,
+    /// discarding the entity when emptied and returning the exact taken `StackHandle` (with interned `meta_id`).
+    fn entity_item_take(entity: ai.EntityId, max_count: u32) -> StackHandle
+    /// Heals any live `LivingEntity` by `amount` (`>= 0`). When called at `0` HP (for example
+    /// inside `HOOK_LIVING_DEATH` `TOTEM_CHECK`), sets health to `min(amount, max_health)`.
+    fn entity_heal(entity: ai.EntityId, amount: f32) -> bool
+    /// Sets remaining fire ticks on `entity`, or calls `Entity.clearFire()` when `ticks <= 0`.
+    fn entity_set_fire(entity: ai.EntityId, ticks: i32) -> bool
+    /// Applies `LivingEntity.knockback` with `strength` (`>= 0`) and horizontal direction `(x, z)`.
+    fn entity_knockback(entity: ai.EntityId, strength: f32, x: f64, z: f64) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

@@ -5521,6 +5521,47 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let mid: str = rtx_resolve_direct_mod_id(b_sl[0u64])
         rtw_entity_data_get(b_sl[0u64], mid, entity, mut out)
     }
+    fn living_death_event() -> Option<marrow.LivingDeathEvent> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_living_death_event(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64])
+    }
+    fn entity_interact_event() -> Option<marrow.EntityInteractEvent> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_entity_interact_event(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64])
+    }
+    fn entity_details(entity: ai.EntityId) -> Option<marrow.EntityDetails> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_entity_details(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity)
+    }
+    fn entity_effects(entity: ai.EntityId, mut out: [marrow.EntityEffect]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_entity_effects(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity, mut out)
+    }
+    fn entity_display_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_entity_display_name(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity, mut out)
+    }
+    fn username_for_uuid(uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_username_for_uuid(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], uuid_hi, uuid_lo, mut out)
+    }
+    fn player_fall_distance(player_id: u32) -> f32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_fall_distance(mut b_sl[0u64], player_id)
+    }
+    fn block_sounds(state: u32) -> Option<marrow.BlockSounds> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_block_sounds(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], state)
+    }
 }
 
 priv fn rtw_block_acks(mut b: HostBridge) -> (u32, u32) needs { sys.SysC } {
@@ -6777,6 +6818,42 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
     }
     fn item_stack_click_set_result(self_item_hash: u64, self_meta_id: u32, self_count: u32, other_item_hash: u64, other_meta_id: u32, other_count: u32) -> bool {
         rtw_item_stack_click_set_result(h, self_item_hash, self_meta_id, self_count, other_item_hash, other_meta_id, other_count)
+    }
+    fn spawn_particle(dim: i32, particle_hash: u64, pos: marrow.Vec3d, delta: marrow.Vec3d, speed: f32, count: u32, extra: u64, flags: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_spawn_particle(mut b_sl[0u64], dim, particle_hash, pos, delta, speed, count, extra, flags)
+    }
+    fn drop_item_ex(dim: i32, pos: marrow.Vec3d, vel: marrow.Vec3d, stack: marrow.StackHandle, pickup_delay: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_drop_item_ex(mut b_sl[0u64], dim, pos, vel, stack, pickup_delay)
+    }
+    fn entity_item_take(entity: ai.EntityId, max_count: u32) -> marrow.StackHandle {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_item_take(mut b_sl[0u64], entity, max_count)
+    }
+    fn entity_heal(entity: ai.EntityId, amount: f32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_heal(mut b_sl[0u64], entity, amount)
+    }
+    fn entity_set_fire(entity: ai.EntityId, ticks: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_set_fire(mut b_sl[0u64], entity, ticks)
+    }
+    fn entity_knockback(entity: ai.EntityId, strength: f32, x: f64, z: f64) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_knockback(mut b_sl[0u64], entity, strength, x, z)
     }
 }
 

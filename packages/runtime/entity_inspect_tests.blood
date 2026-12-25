@@ -1,0 +1,84 @@
+namespace runtime
+
+test "entity_inspect MSE1 decode, fall_distance MEM1, and side gating" {
+    provide { sys.SysC, RtC } {
+        assert rt_is_server_hook(wire.HOOK_LIVING_DEATH)
+        assert rt_is_server_hook(wire.HOOK_ENTITY_INTERACT)
+        assert rt_is_frame_event_hook(wire.HOOK_LIVING_DEATH)
+        assert rt_is_frame_event_hook(wire.HOOK_ENTITY_INTERACT)
+
+        let mb_addr: u64 = sys.SysC.msys_mem_alloc_zero(SERVER_EVENT_MAILBOX_BYTES)
+        let f_addr: u64 = sys.SysC.msys_mem_alloc_zero(wire.HOST_FRAME_BYTES)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(128u64)
+        assert mb_addr != 0u64 && f_addr != 0u64 && out_addr != 0u64
+        defer {
+            sys.SysC.msys_mem_free(mb_addr)
+            sys.SysC.msys_mem_free(f_addr)
+            sys.SysC.msys_mem_free(out_addr)
+        }
+
+        let b0: HostBridge = HostBridge.new()
+        b0.world_borrowed = true
+        b0.is_headless_sim = false
+        b0.frame_addr = f_addr
+        b0.is_server_hook = false
+        b0.server_event_mailbox_addr = mb_addr
+        b0.server_event_mailbox_len = SERVER_EVENT_MAILBOX_BYTES
+        let eid7: u64 = (1u64 << 32u64) | 7u64
+        assert world_mirror.upsert_player_pose(mut b0.world_mirror.players, eid7, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        let ext_batch: [u8; 44] = [0u8; 44]
+        assert world_mirror.encode_entity_mirror_header(mut ext_batch, 0u64, world_mirror.MEM1_FLAG_HAS_PLAYER_EXT, 0u16, 0u32, 1u32)
+        wire.put_u16_le(mut ext_batch, 16u64, 1u16)
+        wire.put_u64_le(mut ext_batch, 20u64, eid7)
+        wire.put_u32_le(mut ext_batch, 40u64, (14.25f32).to_bits())
+        assert world_mirror.decode_entity_mirror_batch(mut b0.world_mirror.entities, mut b0.world_mirror.players, ext_batch).is_some()
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        // fall_distance readable on live client hook; server-only inspection ops return SVC_ERR_DENIED.
+        let req4: [u8; 4] = [7u8, 0u8, 0u8, 0u8]
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_PLAYER_FALL_DISTANCE, req4, out_addr, 16u32) == 4i32
+        let fbuf: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(out_addr, mut fbuf)
+        assert wire.get_f32_le(fbuf, 0u64) == 14.25f32
+
+        let req8: [u8; 8] = [7u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_ENTITY_DETAILS, req8, out_addr, 128u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BLOCK_SOUNDS, req4, out_addr, 128u32) == abi_vtable.SVC_ERR_DENIED
+
+        // Ui.display_item_activation denied on server hook.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let req12: [u8; 12] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert svc_ui_display_item_activation(bh, req12, out_addr, 8u32) == abi_vtable.SVC_ERR_DENIED
+
+        // MSE1 LivingDeathEvent & EntityInteractEvent decode.
+        let ld: marrow.LivingDeathEvent = marrow.LivingDeathEvent {
+            kind: marrow.LIVING_DEATH_EV_DEATH,
+            flags: marrow.LIVING_DEATH_FLAG_IS_PLAYER,
+            dim: 0i32, from_dim: 0i32, player_id: 7u32, old_player_id: 0u32,
+            entity_id: ai.EntityId { bits: eid7 },
+            attacker_id: ai.ENTITY_NULL, direct_id: ai.ENTITY_NULL,
+            damage_type_hash: 42u64, entity_type_hash: 99u64,
+            pos: marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
+        }
+        let raw: [u8; 104] = [0u8; 104]
+        wire.put_u32_le(mut raw, 0u64, MSE1_MAGIC)
+        wire.put_u32_le(mut raw, 4u64, MSE1_KIND_LIVING_DEATH)
+        wire.put_u32_le(mut raw, 8u64, 88u32)
+        assert marrow.encode_living_death_event(ld, mut raw[16u64..104u64])
+        sys.SysC.msys_mem_write(mb_addr, raw)
+        assert rt_decode_living_death_event().is_some()
+        assert rt_decode_entity_interact_event() is .None
+    }
+}

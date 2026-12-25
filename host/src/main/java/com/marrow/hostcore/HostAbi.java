@@ -7,7 +7,7 @@ public final class HostAbi {
     private HostAbi() {}
 
     /** Deterministic XXH64 fingerprint matching Blood wire.ABI_SCHEMA_HASH. */
-    public static final long ABI_SCHEMA_HASH = 0xDB550342981E9415L;
+    public static final long ABI_SCHEMA_HASH = 0xE88039713AC2C40FL;
     /** Declarative ABI schema version. */
     public static final int ABI_SCHEMA_VERSION = 2;
     /** Wire ABI version returned by marrow_abi_version. */
@@ -714,19 +714,19 @@ public final class HostAbi {
 
     // Hook mask bits (HF_ACTIVE_HOOKS_MASK)
     /** Number of active canonical HOOK_* bits. */
-    public static final int HOOK_ACTIVE_COUNT = 51;
+    public static final int HOOK_ACTIVE_COUNT = 53;
     /** Total number of hook dispatch slots. */
     public static final int HOOK_SLOT_COUNT = 64;
     /** Bitmask covering all assigned hook bits. */
-    public static final long HOOK_VALID_MASK = 0x0007FFFFFFFFFFFFL;
+    public static final long HOOK_VALID_MASK = 0x001FFFFFFFFFFFFFL;
     /** Bitmask of hooks dispatched on the Shared domain. */
     public static final long HOOK_DOMAIN_SHARED_MASK = 0x0000004000080003L;
     /** Bitmask of hooks dispatched on the Client domain. */
     public static final long HOOK_DOMAIN_CLIENT_MASK = 0x0004FF000807C3F4L;
     /** Bitmask of hooks dispatched on the Server domain. */
-    public static final long HOOK_DOMAIN_SERVER_MASK = 0x000300BFF7F03C08L;
+    public static final long HOOK_DOMAIN_SERVER_MASK = 0x001B00BFF7F03C08L;
     /** Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long HOOK_WIRED_MASK = 0x0007FFFE0FF07FFFL;
+    public static final long HOOK_WIRED_MASK = 0x001FFFFE0FF07FFFL;
     /** Lifecycle hook fired once after runtime initialization. */
     public static final long HOOK_INIT = 1L << 0;
     /** Lifecycle hook fired once before runtime shutdown. */
@@ -834,6 +834,10 @@ public final class HostAbi {
     public static final long HOOK_BLOCK_ATTACK = 1L << 49;
     /** Client hook fired when building a visible vanilla item tooltip or resolving a dynamic Marrow item name. */
     public static final long HOOK_ITEM_TOOLTIP = 1L << 50;
+    /** Server hook fired on LivingEntity totem death-protection check, death, and player respawn; set OUT_CANCEL_EVENT on totem check to save the entity. */
+    public static final long HOOK_LIVING_DEATH = 1L << 51;
+    /** Server hook fired on Player.interactOn and MarrowItem.interactLivingEntity; set OUT_CANCEL_EVENT to consume. */
+    public static final long HOOK_ENTITY_INTERACT = 1L << 52;
 
     // EventRecord.kind discriminants
     /** a = key_code:i32, b = action:i32 (0 up, 1 down, 2 repeat), c = scancode:u32, mods = key_mods_mask. */
@@ -1129,6 +1133,8 @@ public final class HostAbi {
             case 48: return CAP_WORLD_READ;
             case 49: return CAP_WORLD_READ;
             case 50: return CAP_HUD;
+            case 51: return CAP_WORLD_READ;
+            case 52: return CAP_WORLD_READ;
             default: return CAP_NONE;
         }
     }
@@ -1187,6 +1193,8 @@ public final class HostAbi {
             case 48: return "XpOrb";
             case 49: return "BlockAttack";
             case 50: return "ItemTooltip";
+            case 51: return "LivingDeath";
+            case 52: return "EntityInteract";
             default: return "";
         }
     }
@@ -1245,6 +1253,8 @@ public final class HostAbi {
             case 48: return DOMAIN_SERVER;
             case 49: return DOMAIN_SERVER;
             case 50: return DOMAIN_CLIENT;
+            case 51: return DOMAIN_SERVER;
+            case 52: return DOMAIN_SERVER;
             default: return DOMAIN_SHARED;
         }
     }

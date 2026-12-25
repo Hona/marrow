@@ -35,6 +35,16 @@ public final class PlayerOpsCodec {
     public static final int SUB_ABSORB_XP_BATCH = 13;
     /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code ExperienceOrb.award(ServerLevel, Vec3, int)} (40 B). */
     public static final int SUB_SPAWN_XP_ORB = 14;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code ServerLevel.sendParticles} (88 B). */
+    public static final int SUB_SPAWN_PARTICLE = 15;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: exact-velocity {@code ItemEntity} spawn (88 B). */
+    public static final int SUB_DROP_ITEM_EX = 16;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code LivingEntity.heal} (20 B). */
+    public static final int SUB_ENTITY_HEAL = 17;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code Entity.setRemainingFireTicks} / {@code clearFire} (20 B). */
+    public static final int SUB_ENTITY_SET_FIRE = 18;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code LivingEntity.knockback} (36 B). */
+    public static final int SUB_ENTITY_KNOCKBACK = 19;
 
     /** {@link #SUB_SET_FOOD} flag bit 0: update food level. */
     public static final int FOOD_MASK_FOOD = 1;
@@ -98,6 +108,18 @@ public final class PlayerOpsCodec {
     public static final int SYNC_OP_ENTITY_DATA_GET = 5;
     /** Synchronous host upcall opcode: write or delete mod-scoped entity {@code CUSTOM_DATA} byte array. */
     public static final int SYNC_OP_ENTITY_DATA_SET = 6;
+    /** Synchronous host upcall opcode: read extended {@code EntityDetails}. */
+    public static final int SYNC_OP_ENTITY_DETAILS = 7;
+    /** Synchronous host upcall opcode: read active {@code LivingEntity} status effects. */
+    public static final int SYNC_OP_ENTITY_EFFECTS = 8;
+    /** Synchronous host upcall opcode: read plain UTF-8 {@code Entity.getName()}. */
+    public static final int SYNC_OP_ENTITY_DISPLAY_NAME = 9;
+    /** Synchronous host upcall opcode: resolve last-known player username for a UUID. */
+    public static final int SYNC_OP_USERNAME_FOR_UUID = 10;
+    /** Synchronous host upcall opcode: query {@code BlockSoundSet} for a block state ID. */
+    public static final int SYNC_OP_BLOCK_SOUNDS = 11;
+    /** Synchronous host upcall opcode: atomically split/take items from a live {@code ItemEntity}. */
+    public static final int SYNC_OP_ENTITY_ITEM_TAKE = 12;
 
     /** Exact request byte size of {@link #SYNC_OP_DAMAGE_PLAYER_ITEM}. */
     public static final int SYNC_DAMAGE_REQ_BYTES = 12;

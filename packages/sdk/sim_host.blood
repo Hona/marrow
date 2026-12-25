@@ -2098,6 +2098,8 @@ pub struct SimState {
     pub xp: SimXpState
     /// Simulated comparator output signals and host-authoritative published container slots.
     pub containers: SimPublishedContainers
+    /// Simulated entity inspection, death/interact events, particles, drops, and item activations.
+    pub ei: SimEntityInspectState
 }
 
 /// Simulated UUID, custom name, held, dropped, or worn item state, and attack target for one entity in `SimState`.
@@ -2711,6 +2713,7 @@ pub fn SimState.new() -> SimState {
         player_ops: SimPlayerOpsState.new()
         xp: SimXpState.new()
         containers: SimPublishedContainers.new()
+        ei: SimEntityInspectState.new()
     }
 }
 

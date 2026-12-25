@@ -7266,6 +7266,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_xp_orb(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_BLOCK_PLANT_INFO && op <= marrow.OP_WR_BLOCK_PLACEMENT_STATE {
         svc_wr_block_ops(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WR_LIVING_DEATH_EVENT && op <= marrow.OP_WR_BLOCK_SOUNDS {
+        svc_wr_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8233,6 +8235,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_container_ops(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WW_ITEM_STACK_CLICK_CONTEXT || op == marrow.OP_WW_ITEM_STACK_CLICK_SET_RESULT {
         svc_ww_stack_click(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WW_SPAWN_PARTICLE && op <= marrow.OP_WW_ENTITY_KNOCKBACK {
+        svc_ww_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8759,6 +8763,9 @@ priv fn svc_dispatch_decoded(
         }
         if op == marrow.OP_UI_ENTITY {
             return rt_svc_dispatch_ui_entity(bh, uh, in_bytes, out_ptr, out_cap)
+        }
+        if op == marrow.OP_UI_DISPLAY_ITEM_ACTIVATION {
+            return svc_ui_display_item_activation(bh, in_bytes, out_ptr, out_cap)
         }
         if (op == marrow.OP_UI_SET_SCREEN_MENU_META || op == marrow.OP_UI_SPRITE_EX || op == marrow.OP_UI_TEXT_EDIT_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_SPANS) && bh != 0u64 {
             let b_chk_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

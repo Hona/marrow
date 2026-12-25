@@ -1,0 +1,930 @@
+package com.marrow.mc264;
+
+import com.marrow.hostcore.ComponentInternBridge;
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.PlayerOpsCodec;
+import com.marrow.hostcore.ServerEventCodec;
+import com.marrow.hostcore.Xxh64;
+import java.nio.charset.StandardCharsets;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import net.minecraft.core.Holder;
+import net.minecraft.core.particles.ItemParticleOption;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.core.particles.ParticleType;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.players.NameAndId;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.tags.DamageTypeTags;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.damagesource.DamageType;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.entity.AgeableMob;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityReference;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.OwnableEntity;
+import net.minecraft.world.entity.TamableAnimal;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.animal.equine.AbstractHorse;
+import net.minecraft.world.entity.animal.feline.Cat;
+import net.minecraft.world.entity.animal.wolf.Wolf;
+import net.minecraft.world.entity.decoration.ItemFrame;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.DyeColor;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.sounds.BlockSoundSet;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.phys.Vec3;
+
+/**
+ * Common (dedicated-server-safe) Minecraft {@code 26.4.1} bridge for {@code HOOK_LIVING_DEATH},
+ * {@code HOOK_ENTITY_INTERACT}, extended entity inspection, {@code BlockSoundSet} queries,
+ * {@code ServerLevel.sendParticles} (including {@link ItemParticleOption} and {@code TBL_PARTICLE}),
+ * exact-velocity {@link ItemEntity} drops, atomic {@link ItemEntity} partial takes, and
+ * entity heal/fire/knockback commands.
+ */
+public final class Mc264EntityInspect {
+    /** {@code MEM1} {@code EntityInfo.flags} bit 11: {@link LivingEntity}. */
+    public static final int ENTITY_FLAG_LIVING = 1 << 11;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 12: {@link Entity#isSpectator()}. */
+    public static final int ENTITY_FLAG_SPECTATOR = 1 << 12;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 13: {@link Mob}. */
+    public static final int ENTITY_FLAG_MOB = 1 << 13;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 14: {@link TamableAnimal} or {@link AbstractHorse}. */
+    public static final int ENTITY_FLAG_TAMABLE = 1 << 14;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 15: {@link AgeableMob}. */
+    public static final int ENTITY_FLAG_AGEABLE = 1 << 15;
+
+    private final HostCoreRuntime runtime;
+    private final byte[] deathScratch = new byte[ServerEventCodec.LIVING_DEATH_EVENT_BYTES];
+    private final byte[] interactScratch = new byte[ServerEventCodec.ENTITY_INTERACT_EVENT_BYTES];
+    private Map<Long, ParticleType<?>> particleByHash64;
+    private int particleRegistrySize = -1;
+
+    Mc264EntityInspect(HostCoreRuntime runtime) {
+        this.runtime = runtime;
+    }
+
+    void reset() {
+        this.particleByHash64 = null;
+        this.particleRegistrySize = -1;
+    }
+
+    /** Computes additive {@code MEM1} {@code ENTITY_FLAG_*} bits {@code 11..15} for {@code e}. */
+    static int extraEntityFlags(Entity e) {
+        int f = 0;
+        if (e instanceof LivingEntity) {
+            f |= ENTITY_FLAG_LIVING;
+        }
+        if (e.isSpectator()) {
+            f |= ENTITY_FLAG_SPECTATOR;
+        }
+        if (e instanceof Mob) {
+            f |= ENTITY_FLAG_MOB;
+        }
+        if (e instanceof TamableAnimal || e instanceof AbstractHorse) {
+            f |= ENTITY_FLAG_TAMABLE;
+        }
+        if (e instanceof AgeableMob) {
+            f |= ENTITY_FLAG_AGEABLE;
+        }
+        return f;
+    }
+
+    /** Computes additive {@code COMBAT_FLAG_*} bits {@code 3..7} from {@code source}'s damage-type tags. */
+    static int damageSourceCombatFlags(DamageSource source) {
+        if (source == null) {
+            return 0;
+        }
+        int f = 0;
+        if (source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) {
+            f |= HostCoreRuntime.COMBAT_FLAG_BYPASSES_INVULN;
+        }
+        if (source.is(DamageTypeTags.BYPASSES_ARMOR)) {
+            f |= HostCoreRuntime.COMBAT_FLAG_BYPASSES_ARMOR;
+        }
+        if (source.is(DamageTypeTags.IS_FIRE)) {
+            f |= HostCoreRuntime.COMBAT_FLAG_IS_FIRE;
+        }
+        if (source.is(DamageTypeTags.IS_FALL)) {
+            f |= HostCoreRuntime.COMBAT_FLAG_IS_FALL;
+        }
+        if (source.is(DamageTypeTags.IS_EXPLOSION)) {
+            f |= HostCoreRuntime.COMBAT_FLAG_IS_EXPLOSION;
+        }
+        return f;
+    }
+
+    private static long damageTypeHash(DamageSource source) {
+        if (source == null) {
+            return 0L;
+        }
+        Optional<ResourceKey<DamageType>> key = source.typeHolder().unwrapKey();
+        return key.isPresent() ? Xxh64.hash(key.get().identifier().toString()) : 0L;
+    }
+
+    private static int livingDeathSourceFlags(DamageSource source) {
+        if (source == null) {
+            return 0;
+        }
+        int f = 0;
+        if (source.isDirect()) {
+            f |= ServerEventCodec.LIVING_DEATH_FLAG_DIRECT;
+        }
+        if (source.is(DamageTypeTags.IS_PROJECTILE)) {
+            f |= ServerEventCodec.LIVING_DEATH_FLAG_PROJECTILE;
+        }
+        if (source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) {
+            f |= ServerEventCodec.LIVING_DEATH_FLAG_BYPASSES_INVULN;
+        }
+        if (source.is(DamageTypeTags.BYPASSES_ARMOR)) {
+            f |= ServerEventCodec.LIVING_DEATH_FLAG_BYPASSES_ARMOR;
+        }
+        if (source.is(DamageTypeTags.IS_FIRE)) {
+            f |= ServerEventCodec.LIVING_DEATH_FLAG_IS_FIRE;
+        }
+        if (source.is(DamageTypeTags.IS_FALL)) {
+            f |= ServerEventCodec.LIVING_DEATH_FLAG_IS_FALL;
+        }
+        if (source.is(DamageTypeTags.IS_EXPLOSION)) {
+            f |= ServerEventCodec.LIVING_DEATH_FLAG_IS_EXPLOSION;
+        }
+        return f;
+    }
+
+    private int dispatchDeathEvent(
+        Mc264Adapter ad,
+        int kind,
+        LivingEntity entity,
+        DamageSource source,
+        int extraFlags,
+        int fromDim,
+        int oldPlayerId
+    ) {
+        if (!(entity.level() instanceof ServerLevel lvl)) {
+            return 0;
+        }
+        int dim = Mc264Adapter.dimensionId(lvl);
+        int flags = extraFlags | livingDeathSourceFlags(source);
+        int playerId = 0;
+        if (entity instanceof ServerPlayer sp) {
+            flags |= ServerEventCodec.LIVING_DEATH_FLAG_IS_PLAYER;
+            playerId = sp.getId();
+            if (Boolean.TRUE.equals(lvl.getGameRules().get(GameRules.KEEP_INVENTORY)) || sp.isSpectator()) {
+                flags |= ServerEventCodec.LIVING_DEATH_FLAG_KEEP_INVENTORY;
+            }
+        }
+        Entity attacker = source != null ? source.getEntity() : null;
+        Entity direct = source != null ? source.getDirectEntity() : null;
+        long eid = Mc264Adapter.liveEntityId(entity.getId());
+        int len = ServerEventCodec.encodeLivingDeathEvent(
+            deathScratch, 0,
+            kind, flags, dim,
+            kind == ServerEventCodec.LIVING_DEATH_EV_RESPAWN ? fromDim : dim,
+            playerId, oldPlayerId,
+            eid,
+            attacker != null ? Mc264Adapter.liveEntityId(attacker.getId()) : 0L,
+            direct != null ? Mc264Adapter.liveEntityId(direct.getId()) : 0L,
+            damageTypeHash(source),
+            ad.entityTypeHash(entity.getType()),
+            entity.getX(), entity.getY(), entity.getZ()
+        );
+        if (len != ServerEventCodec.LIVING_DEATH_EVENT_BYTES) {
+            return 0;
+        }
+        int out = runtime.dispatchServerEvent(
+            HostAbi.HOOK_LIVING_DEATH, ServerEventCodec.KIND_LIVING_DEATH, deathScratch, len, dim,
+            entity.getBlockX(), entity.getBlockY(), entity.getBlockZ()
+        );
+        runtime.drainServerCommandsForActor(eid);
+        return out;
+    }
+
+    /**
+     * Head-veto (returns {@code true} on veto to save the entity) on
+     * {@code LivingEntity.checkTotemDeathProtection(DamageSource)}.
+     */
+    public static boolean onCheckTotemDeathProtection(LivingEntity entity, DamageSource source) {
+        if (entity == null || entity.level().isClientSide()) {
+            return false;
+        }
+        Mc264Adapter ad = Mc264Adapter.active();
+        if (ad == null || (ad.runtime().activeHooksMask() & HostAbi.HOOK_LIVING_DEATH) == 0L) {
+            return false;
+        }
+        int out = ad.entityInspect().dispatchDeathEvent(
+            ad, ServerEventCodec.LIVING_DEATH_EV_TOTEM_CHECK, entity, source, 0, 0, 0
+        );
+        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+    }
+
+    /** Head hook on {@code LivingEntity.die(DamageSource)} (skips {@link ServerPlayer}, handled by {@link #onServerPlayerDeath}). */
+    public static void onLivingDie(LivingEntity entity, DamageSource source) {
+        if (entity == null || entity instanceof ServerPlayer || entity.level().isClientSide()) {
+            return;
+        }
+        Mc264Adapter ad = Mc264Adapter.active();
+        if (ad == null || (ad.runtime().activeHooksMask() & HostAbi.HOOK_LIVING_DEATH) == 0L) {
+            return;
+        }
+        ad.entityInspect().dispatchDeathEvent(
+            ad, ServerEventCodec.LIVING_DEATH_EV_DEATH, entity, source, 0, 0, 0
+        );
+    }
+
+    /** Called from {@link Mc264Adapter#onPlayerDeath} before {@code dropAllDeathLoot}. */
+    static void onServerPlayerDeath(Mc264Adapter ad, ServerPlayer player, DamageSource source) {
+        if ((ad.runtime().activeHooksMask() & HostAbi.HOOK_LIVING_DEATH) == 0L) {
+            return;
+        }
+        ad.entityInspect().dispatchDeathEvent(
+            ad, ServerEventCodec.LIVING_DEATH_EV_DEATH, player, source, 0, 0, 0
+        );
+    }
+
+    /** Called from {@link Mc264Adapter#onPlayerRespawn} after {@code PlayerList.respawn}. */
+    static void onPlayerRespawn(Mc264Adapter ad, ServerPlayer newPlayer, ServerPlayer oldPlayer, boolean keepEverything) {
+        if ((ad.runtime().activeHooksMask() & HostAbi.HOOK_LIVING_DEATH) == 0L) {
+            return;
+        }
+        int fromDim = (oldPlayer != null && oldPlayer.level() != null)
+            ? Mc264Adapter.dimensionId(oldPlayer.level())
+            : Mc264Adapter.dimensionId(newPlayer.level());
+        int oldId = oldPlayer != null ? oldPlayer.getId() : newPlayer.getId();
+        int extra = keepEverything
+            ? (ServerEventCodec.LIVING_DEATH_FLAG_RESPAWN_ALIVE | ServerEventCodec.LIVING_DEATH_FLAG_KEEP_INVENTORY)
+            : 0;
+        ad.entityInspect().dispatchDeathEvent(
+            ad, ServerEventCodec.LIVING_DEATH_EV_RESPAWN, newPlayer, null, extra, fromDim, oldId
+        );
+    }
+
+    private static boolean isEntityTamed(Entity e) {
+        if (e instanceof TamableAnimal ta) {
+            return ta.isTame();
+        }
+        if (e instanceof AbstractHorse ah) {
+            return ah.isTamed();
+        }
+        return e instanceof OwnableEntity oe && oe.getOwnerReference() != null;
+    }
+
+    private boolean dispatchEntityInteract(
+        Mc264Adapter ad,
+        int kind,
+        ServerPlayer sp,
+        Entity target,
+        InteractionHand hand,
+        ItemStack stack,
+        Vec3 hitPos
+    ) {
+        InteractionHand useHand = hand != null ? hand : InteractionHand.MAIN_HAND;
+        ItemStack held = stack != null ? stack : sp.getItemInHand(useHand);
+        long itemHash = 0L;
+        int metaId = ComponentInternBridge.META_ID_EMPTY;
+        int count = 0;
+        if (held != null && !held.isEmpty()) {
+            itemHash = ad.itemHash(held.getItem());
+            metaId = ad.internItemStackMeta(held);
+            count = held.getCount();
+        }
+        int flags = 0;
+        if (sp.isShiftKeyDown()) {
+            flags |= ServerEventCodec.ENTITY_INTERACT_FLAG_SNEAKING;
+        }
+        if (sp.getAbilities().instabuild) {
+            flags |= ServerEventCodec.ENTITY_INTERACT_FLAG_CREATIVE;
+        }
+        if (target instanceof Player) {
+            flags |= ServerEventCodec.ENTITY_INTERACT_FLAG_TARGET_PLAYER;
+        }
+        if (target instanceof LivingEntity) {
+            flags |= ServerEventCodec.ENTITY_INTERACT_FLAG_TARGET_LIVING;
+        }
+        if (isEntityTamed(target)) {
+            flags |= ServerEventCodec.ENTITY_INTERACT_FLAG_TARGET_TAMED;
+        }
+        double hx = 0.0;
+        double hy = 0.0;
+        double hz = 0.0;
+        if (hitPos != null) {
+            flags |= ServerEventCodec.ENTITY_INTERACT_FLAG_HAS_HIT_POS;
+            hx = hitPos.x;
+            hy = hitPos.y;
+            hz = hitPos.z;
+        }
+        int dim = Mc264Adapter.dimensionId(sp.level());
+        int len = ServerEventCodec.encodeEntityInteractEvent(
+            interactScratch, 0,
+            kind, useHand == InteractionHand.OFF_HAND ? 1 : 0, flags,
+            dim, sp.getId(),
+            Mc264Adapter.liveEntityId(target.getId()),
+            ad.entityTypeHash(target.getType()),
+            itemHash, metaId, count,
+            hx, hy, hz
+        );
+        if (len != ServerEventCodec.ENTITY_INTERACT_EVENT_BYTES) {
+            return false;
+        }
+        int out = runtime.dispatchServerEvent(
+            HostAbi.HOOK_ENTITY_INTERACT, ServerEventCodec.KIND_ENTITY_INTERACT, interactScratch, len, dim,
+            target.getBlockX(), target.getBlockY(), target.getBlockZ()
+        );
+        runtime.drainServerCommandsForActor(Mc264Adapter.liveEntityId(sp.getId()));
+        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+    }
+
+    /**
+     * {@code HEAD_OVERRIDE_REF} hook on {@code Player.interactOn(Entity, InteractionHand, Vec3)}.
+     * Returns {@link InteractionResult#SUCCESS} when cancelled/handled, or {@code null} to run vanilla.
+     */
+    public static InteractionResult onPlayerInteractOn(
+        Player player,
+        Entity target,
+        InteractionHand hand,
+        Vec3 hitPos
+    ) {
+        if (!(player instanceof ServerPlayer sp) || target == null || sp.isSpectator()) {
+            return null;
+        }
+        Mc264Adapter ad = Mc264Adapter.active();
+        if (ad == null || (ad.runtime().activeHooksMask() & HostAbi.HOOK_ENTITY_INTERACT) == 0L) {
+            return null;
+        }
+        boolean handled = ad.entityInspect().dispatchEntityInteract(
+            ad, ServerEventCodec.ENTITY_INTERACT_EV_INTERACT_ON, sp, target, hand, null, hitPos
+        );
+        return handled ? InteractionResult.SUCCESS : null;
+    }
+
+    /** Called from {@link MarrowItem#interactLivingEntity}. Returns {@code true} when handled. */
+    static boolean onItemInteractLivingEntity(
+        ItemStack stack,
+        Player player,
+        LivingEntity target,
+        InteractionHand hand
+    ) {
+        if (!(player instanceof ServerPlayer sp) || target == null || sp.isSpectator()) {
+            return false;
+        }
+        Mc264Adapter ad = Mc264Adapter.active();
+        if (ad == null || (ad.runtime().activeHooksMask() & HostAbi.HOOK_ENTITY_INTERACT) == 0L) {
+            return false;
+        }
+        return ad.entityInspect().dispatchEntityInteract(
+            ad, ServerEventCodec.ENTITY_INTERACT_EV_ITEM_LIVING, sp, target, hand, stack, null
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Synchronous server-thread upcalls (SYNC_OP 7..12)
+    // -----------------------------------------------------------------------
+
+    int handleSyncCall(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        int op,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        return switch (op) {
+            case PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS -> syncEntityDetails(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS -> syncEntityEffects(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENTITY_DISPLAY_NAME -> syncEntityDisplayName(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_USERNAME_FOR_UUID -> syncUsernameForUuid(srv, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_BLOCK_SOUNDS -> syncBlockSounds(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENTITY_ITEM_TAKE -> syncEntityItemTake(srv, adapter, in, inLen, out, outCap);
+            default -> -1;
+        };
+    }
+
+    private static float safeF32(float v) {
+        return Float.isFinite(v) ? v : 0.0f;
+    }
+
+    private static double safeF64(double v) {
+        return Double.isFinite(v) ? v : 0.0;
+    }
+
+    private int syncEntityDetails(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 8 || outCap < 1 + ServerEventCodec.ENTITY_DETAILS_BYTES) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        Entity e = adapter.resolveTargetEntity(srv, rawId, (int) rawId);
+        if (e == null) {
+            out[0] = 0;
+            return 1;
+        }
+        int flags = 0;
+        float health = 0.0f;
+        float maxHealth = 0.0f;
+        float absorption = 0.0f;
+        int armor = 0;
+        int age = 0;
+        int noAction = 0;
+        int revenge = 0;
+        float moveSpeed = 0.0f;
+        double attrSpeed = 0.0;
+        double jumpStrength = 0.0;
+        long ownerHi = 0L;
+        long ownerLo = 0L;
+        int collar = 0xFF;
+        int itemRot = 0xFF;
+
+        if (e instanceof Player) {
+            flags |= ServerEventCodec.ED_FLAG_IS_PLAYER;
+        }
+        if (e.isSpectator()) {
+            flags |= ServerEventCodec.ED_FLAG_SPECTATOR;
+        }
+        if (e instanceof LivingEntity le) {
+            flags |= ServerEventCodec.ED_FLAG_LIVING;
+            health = safeF32(le.getHealth());
+            maxHealth = safeF32(le.getMaxHealth());
+            absorption = safeF32(le.getAbsorptionAmount());
+            armor = Math.max(0, le.getArmorValue());
+            noAction = le.getNoActionTime();
+            revenge = le.getLastHurtByMobTimestamp();
+            moveSpeed = safeF32(le.getSpeed());
+            if (le.isBaby()) {
+                flags |= ServerEventCodec.ED_FLAG_BABY;
+            }
+            AttributeInstance spd = le.getAttribute(Attributes.MOVEMENT_SPEED);
+            if (spd != null) {
+                attrSpeed = safeF64(spd.getValue());
+            }
+            AttributeInstance jmp = le.getAttribute(Attributes.JUMP_STRENGTH);
+            if (jmp != null) {
+                jumpStrength = safeF64(jmp.getValue());
+            }
+        }
+        if (e instanceof Mob) {
+            flags |= ServerEventCodec.ED_FLAG_MOB;
+        }
+        if (e instanceof AgeableMob am) {
+            flags |= ServerEventCodec.ED_FLAG_AGEABLE;
+            age = am.getAge();
+        }
+        if (e instanceof TamableAnimal || e instanceof AbstractHorse) {
+            flags |= ServerEventCodec.ED_FLAG_TAMABLE;
+        }
+        if (isEntityTamed(e)) {
+            flags |= ServerEventCodec.ED_FLAG_TAMED;
+        }
+        if (e instanceof AbstractHorse) {
+            flags |= ServerEventCodec.ED_FLAG_HAS_HORSE_STATS;
+        }
+        if (e instanceof OwnableEntity oe) {
+            EntityReference<LivingEntity> ref = oe.getOwnerReference();
+            if (ref != null) {
+                UUID u = ref.getUUID();
+                if (u != null) {
+                    flags |= ServerEventCodec.ED_FLAG_HAS_OWNER;
+                    ownerHi = u.getMostSignificantBits();
+                    ownerLo = u.getLeastSignificantBits();
+                }
+            }
+        }
+        if (e instanceof Wolf wolf && wolf.isTame()) {
+            DyeColor dc = wolf.getCollarColor();
+            if (dc != null) {
+                flags |= ServerEventCodec.ED_FLAG_HAS_COLLAR;
+                collar = dc.ordinal() & 0xFF;
+            }
+        } else if (e instanceof Cat cat && cat.isTame()) {
+            DyeColor dc = cat.getCollarColor();
+            if (dc != null) {
+                flags |= ServerEventCodec.ED_FLAG_HAS_COLLAR;
+                collar = dc.ordinal() & 0xFF;
+            }
+        }
+        if (e instanceof ItemFrame frame) {
+            flags |= ServerEventCodec.ED_FLAG_IS_ITEM_FRAME;
+            itemRot = frame.getRotation() & 0xFF;
+        }
+
+        out[0] = 1;
+        int o = 1;
+        PlayerOpsCodec.putLe32(out, o, flags);
+        PlayerOpsCodec.putLe32(out, o + 4, Float.floatToRawIntBits(maxHealth));
+        PlayerOpsCodec.putLe32(out, o + 8, Float.floatToRawIntBits(absorption));
+        PlayerOpsCodec.putLe32(out, o + 12, armor);
+        PlayerOpsCodec.putLe32(out, o + 16, age);
+        PlayerOpsCodec.putLe32(out, o + 20, noAction);
+        PlayerOpsCodec.putLe32(out, o + 24, revenge);
+        PlayerOpsCodec.putLe32(out, o + 28, Float.floatToRawIntBits(moveSpeed));
+        PlayerOpsCodec.putLe64(out, o + 32, Double.doubleToRawLongBits(attrSpeed));
+        PlayerOpsCodec.putLe64(out, o + 40, Double.doubleToRawLongBits(jumpStrength));
+        PlayerOpsCodec.putLe64(out, o + 48, ownerHi);
+        PlayerOpsCodec.putLe64(out, o + 56, ownerLo);
+        out[o + 64] = (byte) collar;
+        out[o + 65] = (byte) itemRot;
+        PlayerOpsCodec.putLe16(out, o + 66, 0);
+        PlayerOpsCodec.putLe32(out, o + 68, Float.floatToRawIntBits(health));
+        return 1 + ServerEventCodec.ENTITY_DETAILS_BYTES;
+    }
+
+    private int syncEntityEffects(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 12 || outCap < 4) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        int reqMax = PlayerOpsCodec.le32(in, 8);
+        Entity e = adapter.resolveTargetEntity(srv, rawId, (int) rawId);
+        if (!(e instanceof LivingEntity le) || reqMax <= 0) {
+            PlayerOpsCodec.putLe32(out, 0, 0);
+            return 4;
+        }
+        int cap = Math.min(Math.min(reqMax, ServerEventCodec.ENTITY_MAX_EFFECTS),
+            (outCap - 4) / ServerEventCodec.ENTITY_EFFECT_BYTES);
+        Collection<MobEffectInstance> active = le.getActiveEffects();
+        int written = 0;
+        for (MobEffectInstance inst : active) {
+            if (written >= cap) {
+                break;
+            }
+            if (inst == null) {
+                continue;
+            }
+            Holder<MobEffect> holder = inst.getEffect();
+            if (holder == null) {
+                continue;
+            }
+            Optional<ResourceKey<MobEffect>> key = holder.unwrapKey();
+            long hash = key.isPresent()
+                ? Xxh64.hash(key.get().identifier().toString())
+                : 0L;
+            if (hash == 0L) {
+                Identifier id = BuiltInRegistries.MOB_EFFECT.getKey(holder.value());
+                if (id != null) {
+                    hash = Xxh64.hash(id.toString());
+                }
+            }
+            int flags = 0;
+            if (holder.value().isBeneficial()) {
+                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_BENEFICIAL;
+            }
+            if (inst.isAmbient()) {
+                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_AMBIENT;
+            }
+            if (inst.isVisible()) {
+                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_VISIBLE;
+            }
+            if (inst.showIcon()) {
+                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_SHOW_ICON;
+            }
+            int at = 4 + written * ServerEventCodec.ENTITY_EFFECT_BYTES;
+            PlayerOpsCodec.putLe64(out, at, hash);
+            PlayerOpsCodec.putLe32(out, at + 8, inst.getAmplifier());
+            PlayerOpsCodec.putLe32(out, at + 12, inst.getDuration());
+            PlayerOpsCodec.putLe32(out, at + 16, flags);
+            written++;
+        }
+        PlayerOpsCodec.putLe32(out, 0, written);
+        return 4 + written * ServerEventCodec.ENTITY_EFFECT_BYTES;
+    }
+
+    private static int writeUtf8I64Reply(String text, int maxTotal, byte[] out, int outCap) {
+        byte[] raw = text.getBytes(StandardCharsets.UTF_8);
+        int total = Math.min(raw.length, maxTotal);
+        // Back off to a valid UTF-8 boundary if truncated at maxTotal.
+        while (total > 0 && total < raw.length && (raw[total] & 0xC0) == 0x80) {
+            total--;
+        }
+        int copied = Math.min(total, outCap - 12);
+        PlayerOpsCodec.putLe64(out, 0, total);
+        PlayerOpsCodec.putLe32(out, 8, copied);
+        if (copied > 0) {
+            System.arraycopy(raw, 0, out, 12, copied);
+        }
+        return 12 + copied;
+    }
+
+    private int syncEntityDisplayName(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 8 || outCap < 12) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        Entity e = adapter.resolveTargetEntity(srv, rawId, (int) rawId);
+        if (e == null) {
+            PlayerOpsCodec.putLe64(out, 0, -1L);
+            PlayerOpsCodec.putLe32(out, 8, 0);
+            return 12;
+        }
+        Component name = e.getName();
+        String s = name != null ? name.getString() : "";
+        return writeUtf8I64Reply(s, ServerEventCodec.ENTITY_DISPLAY_NAME_MAX_BYTES, out, outCap);
+    }
+
+    private int syncUsernameForUuid(MinecraftServer srv, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 16 || outCap < 12) {
+            return -1;
+        }
+        long hi = PlayerOpsCodec.le64(in, 0);
+        long lo = PlayerOpsCodec.le64(in, 8);
+        if (hi == 0L && lo == 0L) {
+            PlayerOpsCodec.putLe64(out, 0, -1L);
+            PlayerOpsCodec.putLe32(out, 8, 0);
+            return 12;
+        }
+        UUID uuid = new UUID(hi, lo);
+        String resolved = null;
+        ServerPlayer online = srv.getPlayerList().getPlayer(uuid);
+        if (online != null) {
+            resolved = online.getScoreboardName();
+        } else if (srv.services() != null && srv.services().nameToIdCache() != null) {
+            Optional<NameAndId> cached = srv.services().nameToIdCache().get(uuid);
+            if (cached.isPresent()) {
+                resolved = cached.get().name();
+            }
+        }
+        if (resolved == null || resolved.isEmpty()) {
+            PlayerOpsCodec.putLe64(out, 0, -1L);
+            PlayerOpsCodec.putLe32(out, 8, 0);
+            return 12;
+        }
+        return writeUtf8I64Reply(resolved, ServerEventCodec.USERNAME_MAX_BYTES, out, outCap);
+    }
+
+    private static long soundHolderHash(Optional<Holder<SoundEvent>> opt) {
+        if (opt == null || opt.isEmpty()) {
+            return 0L;
+        }
+        Holder<SoundEvent> h = opt.get();
+        Optional<ResourceKey<SoundEvent>> key = h.unwrapKey();
+        if (key.isPresent()) {
+            return Xxh64.hash(key.get().identifier().toString());
+        }
+        SoundEvent ev = h.value();
+        return (ev != null && ev.location() != null) ? Xxh64.hash(ev.location().toString()) : 0L;
+    }
+
+    private int syncBlockSounds(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 4 || outCap < 1 + ServerEventCodec.BLOCK_SOUNDS_BYTES) {
+            return -1;
+        }
+        int stateId = PlayerOpsCodec.le32(in, 0);
+        BlockState state = adapter.resolveBlockState(stateId, "SYNC_BLOCK_SOUNDS");
+        ServerLevel lvl = srv.overworld();
+        if (state == null || lvl == null) {
+            out[0] = 0;
+            return 1;
+        }
+        BlockSoundSet sounds = state.getSounds(lvl);
+        if (sounds == null) {
+            out[0] = 0;
+            return 1;
+        }
+        out[0] = 1;
+        PlayerOpsCodec.putLe64(out, 1, soundHolderHash(sounds.placeSound()));
+        PlayerOpsCodec.putLe64(out, 9, soundHolderHash(sounds.breakSound()));
+        PlayerOpsCodec.putLe64(out, 17, soundHolderHash(sounds.stepSound()));
+        PlayerOpsCodec.putLe64(out, 25, soundHolderHash(sounds.hitSound()));
+        PlayerOpsCodec.putLe64(out, 33, soundHolderHash(sounds.fallSound()));
+        PlayerOpsCodec.putLe32(out, 41, Float.floatToRawIntBits(safeF32(sounds.volume())));
+        PlayerOpsCodec.putLe32(out, 45, Float.floatToRawIntBits(safeF32(sounds.pitch())));
+        return 1 + ServerEventCodec.BLOCK_SOUNDS_BYTES;
+    }
+
+    private int syncEntityItemTake(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 12 || outCap < 24) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long maxU = Integer.toUnsignedLong(PlayerOpsCodec.le32(in, 8));
+        PlayerOpsCodec.putLe64(out, 0, 0L);
+        PlayerOpsCodec.putLe64(out, 8, 0L);
+        PlayerOpsCodec.putLe64(out, 16, 0L);
+        if (maxU == 0L) {
+            return 24;
+        }
+        Entity e = adapter.resolveTargetEntity(srv, rawId, (int) rawId);
+        if (!(e instanceof ItemEntity ie) || ie.isRemoved()) {
+            return 24;
+        }
+        ItemStack cur = ie.getItem();
+        if (cur == null || cur.isEmpty()) {
+            return 24;
+        }
+        int take = (int) Math.min(maxU, cur.getCount());
+        if (take <= 0) {
+            return 24;
+        }
+        ItemStack taken = cur.copyWithCount(take);
+        long itemHash = adapter.itemHash(taken.getItem());
+        int metaId = adapter.internItemStackMeta(taken);
+        int rem = cur.getCount() - take;
+        if (rem <= 0) {
+            ie.setItem(ItemStack.EMPTY);
+            ie.discard();
+        } else {
+            ie.setItem(cur.copyWithCount(rem));
+        }
+        adapter.invalidateServerEntityExtras(Mc264Adapter.liveEntityId(ie.getId()));
+        PlayerOpsCodec.putLe64(out, 0, itemHash);
+        PlayerOpsCodec.putLe64(out, 8, take);
+        PlayerOpsCodec.putLe64(out, 16, Integer.toUnsignedLong(metaId));
+        return 24;
+    }
+
+    // -----------------------------------------------------------------------
+    // Server-domain CMD_PLAYER_OP sub-ops (15..19)
+    // -----------------------------------------------------------------------
+
+    private ParticleType<?> resolveParticleByHash64(long hash) {
+        int size = BuiltInRegistries.PARTICLE_TYPE.size();
+        Map<Long, ParticleType<?>> map = this.particleByHash64;
+        if (map == null || this.particleRegistrySize != size) {
+            HashMap<Long, ParticleType<?>> built = new HashMap<>(size * 2);
+            for (ParticleType<?> pt : BuiltInRegistries.PARTICLE_TYPE) {
+                Identifier key = BuiltInRegistries.PARTICLE_TYPE.getKey(pt);
+                if (key != null) {
+                    built.put(Xxh64.hash(key.toString()), pt);
+                }
+            }
+            this.particleByHash64 = built;
+            this.particleRegistrySize = size;
+            map = built;
+        }
+        return map.get(hash);
+    }
+
+    boolean handleSpawnParticle(Mc264Adapter adapter, byte[] payload, int offset, int length) {
+        if (length != 88) {
+            return false;
+        }
+        int dim = PlayerOpsCodec.le32(payload, offset + 8);
+        long countU = Integer.toUnsignedLong(PlayerOpsCodec.le32(payload, offset + 12));
+        long partHash = PlayerOpsCodec.le64(payload, offset + 16);
+        double x = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 24));
+        double y = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 32));
+        double z = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 40));
+        double dx = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 48));
+        double dy = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 56));
+        double dz = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 64));
+        float speed = Float.intBitsToFloat(PlayerOpsCodec.le32(payload, offset + 72));
+        int flags = PlayerOpsCodec.le32(payload, offset + 76);
+        long extra = PlayerOpsCodec.le64(payload, offset + 80);
+        if (countU > ServerEventCodec.PARTICLE_MAX_COUNT
+            || (flags & ~ServerEventCodec.PARTICLE_FLAG_MASK) != 0
+            || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+            || !Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)
+            || !Float.isFinite(speed)) {
+            return false;
+        }
+        ServerLevel lvl = adapter.levelForDim(dim);
+        if (lvl == null) {
+            return true;
+        }
+        ParticleOptions opts;
+        boolean wantItem = (flags & ServerEventCodec.PARTICLE_FLAG_ITEM) != 0;
+        ParticleType<?> type = partHash != 0L ? resolveParticleByHash64(partHash) : null;
+        if (wantItem || type == ParticleTypes.ITEM) {
+            Item item = adapter.resolveItemByHash(extra);
+            if (item == null || item == Items.AIR) {
+                return true;
+            }
+            opts = new ItemParticleOption(ParticleTypes.ITEM, item);
+        } else {
+            if (type == null) {
+                return true;
+            }
+            opts = Mc264Adapter.toParticleOptions(type, (int) extra);
+            if (opts == null) {
+                return true;
+            }
+        }
+        boolean force = (flags & ServerEventCodec.PARTICLE_FLAG_FORCE) != 0;
+        lvl.sendParticles(opts, force, force, x, y, z, (int) countU, dx, dy, dz, speed);
+        return true;
+    }
+
+    boolean handleDropItemEx(Mc264Adapter adapter, byte[] payload, int offset, int length) {
+        if (length != 88) {
+            return false;
+        }
+        int dim = PlayerOpsCodec.le32(payload, offset + 8);
+        int pickupDelay = PlayerOpsCodec.le32(payload, offset + 12);
+        double x = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 16));
+        double y = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 24));
+        double z = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 32));
+        double vx = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 40));
+        double vy = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 48));
+        double vz = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 56));
+        long keyBits = PlayerOpsCodec.le64(payload, offset + 64);
+        long amount = PlayerOpsCodec.le64(payload, offset + 72);
+        long auxVal = PlayerOpsCodec.le64(payload, offset + 80);
+        if (keyBits == 0L || amount <= 0L || amount > Integer.MAX_VALUE
+            || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+            || !Double.isFinite(vx) || !Double.isFinite(vy) || !Double.isFinite(vz)) {
+            return false;
+        }
+        ServerLevel lvl = adapter.levelForDim(dim);
+        if (lvl == null) {
+            return true;
+        }
+        ItemStack template = adapter.resolveStackTemplateForDrop(keyBits, (int) auxVal, "DROP_ITEM_EX_META");
+        if (template == null || template.isEmpty()) {
+            return true;
+        }
+        int maxStack = Math.max(1, template.getMaxStackSize());
+        long rem = amount;
+        int spawned = 0;
+        while (rem > 0L && spawned < 64) {
+            int n = (int) Math.min(rem, maxStack);
+            ItemEntity ie = new ItemEntity(lvl, x, y, z, template.copyWithCount(n), vx, vy, vz);
+            if (pickupDelay < 0) {
+                ie.setDefaultPickUpDelay();
+            } else {
+                ie.setPickUpDelay(Math.min(pickupDelay, 32767));
+            }
+            lvl.addFreshEntity(ie);
+            rem -= n;
+            spawned++;
+        }
+        return true;
+    }
+
+    boolean handleEntityHeal(MinecraftServer srv, Mc264Adapter adapter, byte[] payload, int offset, int length) {
+        if (length != 20) {
+            return false;
+        }
+        long rawId = PlayerOpsCodec.le64(payload, offset + 8);
+        float amount = Float.intBitsToFloat(PlayerOpsCodec.le32(payload, offset + 16));
+        if (!Float.isFinite(amount) || amount < 0.0f) {
+            return false;
+        }
+        if (amount == 0.0f) {
+            return true;
+        }
+        Entity e = adapter.resolveTargetEntity(srv, rawId, (int) rawId);
+        if (e instanceof LivingEntity le && !le.isRemoved()) {
+            if (le.getHealth() <= 0.0f) {
+                // Allow non-player totem saves inside HOOK_LIVING_DEATH(TOTEM_CHECK) where vanilla heal() is a no-op at 0 HP.
+                le.setHealth(Math.min(amount, le.getMaxHealth()));
+            } else {
+                le.heal(amount);
+            }
+        }
+        return true;
+    }
+
+    boolean handleEntitySetFire(MinecraftServer srv, Mc264Adapter adapter, byte[] payload, int offset, int length) {
+        if (length != 20) {
+            return false;
+        }
+        long rawId = PlayerOpsCodec.le64(payload, offset + 8);
+        int ticks = PlayerOpsCodec.le32(payload, offset + 16);
+        Entity e = adapter.resolveTargetEntity(srv, rawId, (int) rawId);
+        if (e != null && !e.isRemoved()) {
+            if (ticks <= 0) {
+                e.clearFire();
+            } else {
+                e.setRemainingFireTicks(ticks);
+            }
+        }
+        return true;
+    }
+
+    boolean handleEntityKnockback(MinecraftServer srv, Mc264Adapter adapter, byte[] payload, int offset, int length) {
+        if (length != 36) {
+            return false;
+        }
+        long rawId = PlayerOpsCodec.le64(payload, offset + 8);
+        float strength = Float.intBitsToFloat(PlayerOpsCodec.le32(payload, offset + 16));
+        double x = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 20));
+        double z = Double.longBitsToDouble(PlayerOpsCodec.le64(payload, offset + 28));
+        if (!Float.isFinite(strength) || strength < 0.0f || !Double.isFinite(x) || !Double.isFinite(z)) {
+            return false;
+        }
+        Entity e = adapter.resolveTargetEntity(srv, rawId, (int) rawId);
+        if (e instanceof LivingEntity le && !le.isRemoved() && le.level() instanceof ServerLevel lvl) {
+            le.knockback(strength, x, z, lvl.damageSources().generic(), 0.0f);
+        }
+        return true;
+    }
+}

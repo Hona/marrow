@@ -323,6 +323,8 @@ pub const OP_UI_TOOLTIP_LOCK_SLOT: u32 = 0x0555u32
 pub const OP_UI_ITEM_TOOLTIP_LINES: u32 = 0x0556u32
 /// Generated SDK vtable opcode for `OP_UI_TOOLTIP_SHOW_ITEM`.
 pub const OP_UI_TOOLTIP_SHOW_ITEM: u32 = 0x0557u32
+/// Generated SDK vtable opcode for `OP_UI_DISPLAY_ITEM_ACTIVATION`.
+pub const OP_UI_DISPLAY_ITEM_ACTIVATION: u32 = 0x0558u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -593,6 +595,22 @@ pub const OP_WR_BLOCK_TOOL_CHECK: u32 = 0x0758u32
 pub const OP_WR_BREAK_PROGRESS: u32 = 0x0759u32
 /// Generated SDK vtable opcode for `OP_WR_BLOCK_PLACEMENT_STATE`.
 pub const OP_WR_BLOCK_PLACEMENT_STATE: u32 = 0x075Au32
+/// Generated SDK vtable opcode for `OP_WR_LIVING_DEATH_EVENT`.
+pub const OP_WR_LIVING_DEATH_EVENT: u32 = 0x075Bu32
+/// Generated SDK vtable opcode for `OP_WR_ENTITY_INTERACT_EVENT`.
+pub const OP_WR_ENTITY_INTERACT_EVENT: u32 = 0x075Cu32
+/// Generated SDK vtable opcode for `OP_WR_ENTITY_DETAILS`.
+pub const OP_WR_ENTITY_DETAILS: u32 = 0x075Du32
+/// Generated SDK vtable opcode for `OP_WR_ENTITY_EFFECTS`.
+pub const OP_WR_ENTITY_EFFECTS: u32 = 0x075Eu32
+/// Generated SDK vtable opcode for `OP_WR_ENTITY_DISPLAY_NAME`.
+pub const OP_WR_ENTITY_DISPLAY_NAME: u32 = 0x075Fu32
+/// Generated SDK vtable opcode for `OP_WR_USERNAME_FOR_UUID`.
+pub const OP_WR_USERNAME_FOR_UUID: u32 = 0x0760u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_FALL_DISTANCE`.
+pub const OP_WR_PLAYER_FALL_DISTANCE: u32 = 0x0761u32
+/// Generated SDK vtable opcode for `OP_WR_BLOCK_SOUNDS`.
+pub const OP_WR_BLOCK_SOUNDS: u32 = 0x0762u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -719,6 +737,18 @@ pub const OP_WW_CONTAINER_DRAIN_DELTAS: u32 = 0x083Du32
 pub const OP_WW_ITEM_STACK_CLICK_CONTEXT: u32 = 0x083Eu32
 /// Generated SDK vtable opcode for `OP_WW_ITEM_STACK_CLICK_SET_RESULT`.
 pub const OP_WW_ITEM_STACK_CLICK_SET_RESULT: u32 = 0x083Fu32
+/// Generated SDK vtable opcode for `OP_WW_SPAWN_PARTICLE`.
+pub const OP_WW_SPAWN_PARTICLE: u32 = 0x0840u32
+/// Generated SDK vtable opcode for `OP_WW_DROP_ITEM_EX`.
+pub const OP_WW_DROP_ITEM_EX: u32 = 0x0841u32
+/// Generated SDK vtable opcode for `OP_WW_ENTITY_ITEM_TAKE`.
+pub const OP_WW_ENTITY_ITEM_TAKE: u32 = 0x0842u32
+/// Generated SDK vtable opcode for `OP_WW_ENTITY_HEAL`.
+pub const OP_WW_ENTITY_HEAL: u32 = 0x0843u32
+/// Generated SDK vtable opcode for `OP_WW_ENTITY_SET_FIRE`.
+pub const OP_WW_ENTITY_SET_FIRE: u32 = 0x0844u32
+/// Generated SDK vtable opcode for `OP_WW_ENTITY_KNOCKBACK`.
+pub const OP_WW_ENTITY_KNOCKBACK: u32 = 0x0845u32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -839,17 +869,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 414u32
+pub const SDK_OP_COUNT: u32 = 429u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x0FDF12AB58B9DC26u64
+pub const SDK_SCHEMA_HASH: u64 = 0xE61D73AF460AEFEBu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[24,24,3,18,4,87,45,90,63,5,9,13,8,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[24,24,3,18,4,88,45,98,69,5,9,13,8,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0xE61D73AF460AEFEBu64 => true,
         0x0FDF12AB58B9DC26u64 => true,
         0xE0D7479F2DB8CE50u64 => true,
         0xF5C8AC2DDE86D312u64 => true,
@@ -922,10 +953,10 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 3u32,
         3u32 => 18u32,
         4u32 => 4u32,
-        5u32 => 87u32,
+        5u32 => 88u32,
         6u32 => 45u32,
-        7u32 => 90u32,
-        8u32 => 63u32,
+        7u32 => 98u32,
+        8u32 => 69u32,
         9u32 => 5u32,
         10u32 => 9u32,
         11u32 => 13u32,
