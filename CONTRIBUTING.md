@@ -2,6 +2,8 @@
 
 Thanks for helping build Marrow. **Filing a clear issue is the best way to contribute** (we triage and fix valid issues quickly). Pull requests are welcome too. This guide covers both humans using the GitHub web UI and coding agents using the `gh` CLI.
 
+Not sure which repository owns a bug, PR, or shared helper? Check the [MarrowMC ecosystem and repository boundaries guide](https://github.com/MarrowMC/.github/blob/main/profile/README.md) (also shown on [github.com/MarrowMC](https://github.com/MarrowMC)).
+
 ## Scope and rules
 
 - **Standalone vanilla only:** Marrow targets unmodified vanilla **Minecraft `26.4.1`** (JDK 25, FFM). Do not add hooks or shims for Forge, NeoForge, Fabric, Quilt, Sodium, Iris, Mixin, or ASM.
