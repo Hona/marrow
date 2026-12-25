@@ -635,3 +635,19 @@ test "unicode truncate_text_ctx and visible_input_tail use atlas advances and to
     assert truncate_text_ctx(ctx, "\u{9999}\u{9999}", 17.0f32, 1.0f32) == "\u{9999}..."
     assert visible_input_tail(ctx, "\u{9999}\u{9999}", 16.0f32, 1.0f32) == "\u{9999}"
 }
+
+priv fn rich_run_last_glyph_x(mut ctx: UiContext, content: str, y: f32) -> f32 {
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    glyph_run(mut ctx, "run", content, 8.0f32, y, 0u8, 1.0f32, 0xFFFFFFFFu32, marrow.GLYPH_FLAG_RICH)
+    assemble_layers_48(mut ctx)
+    let raw: [u8] = ctx.inst_bytes_48.view_of()
+    wire.get_f32_le(raw, (ctx.inst_count_48.to_u64() - 1u64) * UI_INSTANCE_48_BYTES)
+}
+
+test "obfuscated text takes the width it was measured at" {
+    let ctx: UiContext = UiContext.new()
+    let plain: f32 = rich_run_last_glyph_x(mut ctx, "\u{00A7}ciiiiiiii\u{00A7}rA", 8.0f32)
+    let obf: f32 = rich_run_last_glyph_x(mut ctx, "\u{00A7}kiiiiiiii\u{00A7}rA", 8.0f32)
+    assert measure_rich_text_ctx(ctx, "\u{00A7}kiiiiiiii", 1.0f32) == measure_rich_text_ctx(ctx, "\u{00A7}ciiiiiiii", 1.0f32)
+    assert obf == plain
+}
