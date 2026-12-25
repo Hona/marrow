@@ -429,7 +429,7 @@ test "recipes_mrcp2_shaped_normalization_kinds_custom_and_csr" {
         .Some(i) => match mrcp2_recipe_at(mv, i) { .Some(v) => v, .None => unreachable_rec() },
         .None => unreachable_rec(),
     }
-    assert r_cp.duration_ticks == 600u32
+    assert r_cp.duration_ticks == 100u32
 
     // Verify duplicate stonecutting override kept count=6.
     let r_cut: RecipeRecord = match mrcp2_find_recipe(mv, id_hash("demo:cut")) {

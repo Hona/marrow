@@ -1418,7 +1418,7 @@ priv fn rc_default_cook_ticks(k: RecipeKind) -> u32 {
         .Smelting => 200u32,
         .Blasting => 100u32,
         .Smoking => 100u32,
-        .CampfireCooking => 600u32,
+        .CampfireCooking => 100u32,
         _ => 0u32,
     }
 }
