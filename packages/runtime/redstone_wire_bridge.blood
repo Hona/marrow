@@ -298,10 +298,10 @@ priv fn rt_rwe_dispatch_owner_slot(
     if trapped {
         failed = true
         let mid: str = resolve_dynamic_mod_label(core, owner)
-        let msg: str = cbuf_to_str(trap_buf)
+        let msg: str = rt_attach_last_svc_error(owner, cbuf_to_str(trap_buf))
         core.last_error = msg.clone()
         let was_q: bool = core.loader.slots[li].quarantined
-        let newly_q: bool = !was_q && record_slot_trap(mut core.loader, owner, t1, msg.clone())
+        let newly_q: bool = !was_q && record_slot_trap_raw(mut core.loader, owner, t1, msg.clone())
         agent.note_loader_trap(mut core.agent, owner, mid, msg, newly_q)
         if newly_q {
             let _d: bool = rt_emit_diag(

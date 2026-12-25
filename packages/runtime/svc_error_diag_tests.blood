@@ -1,0 +1,527 @@
+namespace runtime
+
+// Regression tests for issue #765: recording and rate-limited logging of negative
+// `SVC_ERR_*` vtable returns (excluding `SVC_ERR_TOO_SMALL`) and attaching the last
+// failing `(svc_id, op, code, hook, domain)` to trap and quarantine diagnostics.
+
+@derive(Copy)
+priv struct SvcErrMockState {
+    pub slot: u32
+    // 0 = call denied OP_CORE_STATE_HANDLE_GET_DOMAIN(CLIENT) and trap
+    // 1 = call denied OP_CORE_STATE_HANDLE_GET_DOMAIN(CLIENT) and return ok (no trap)
+    // 2 = make no failing svc call and trap with "unrelated boom"
+    // 3 = call OP_CORE_RNG_SEED with too-small buffer and trap with "after too small"
+    pub mode: u32
+    pub last_rc: i32
+}
+
+priv layer SvcErrMockDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_dyn_slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 {
+            trap_out[0u64] = 0u8
+        }
+        if op != wire.BMOD_OP_DISPATCH && op != wire.BMOD_OP_INIT && op != wire.BMOD_OP_AUDIO_TICK {
+            return 0i64
+        }
+        let st: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+        let mode: u32 = st.mode
+        let slot: u32 = st.slot
+        std.hot.box_put<SvcErrMockState>(sh, move st)
+
+        let in_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let rc: i32 = 0i32
+        if mode == 0u32 || mode == 1u32 {
+            raw_write_u32(in_addr, marrow.STATE_DOMAIN_CLIENT)
+            rc = mrt_svc_dispatch_inner(
+                abi_vtable.SVC_CORE,
+                0u64,
+                slot,
+                marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN,
+                in_addr,
+                4u32,
+                out_addr,
+                8u32,
+            )
+            if mode == 0u32 {
+                mock_write_trap(mut trap_out, "trap: assertion_failed in VtableInvoker")
+            }
+        } else if mode == 2u32 {
+            mock_write_trap(mut trap_out, "unrelated boom")
+        } else if mode == 3u32 {
+            rc = mrt_svc_dispatch_inner(
+                abi_vtable.SVC_CORE,
+                0u64,
+                slot,
+                marrow.OP_CORE_RNG_SEED,
+                0u64,
+                0u32,
+                out_addr,
+                4u32,
+            )
+            mock_write_trap(mut trap_out, "after too small")
+        }
+
+        let st2: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+        st2.last_rc = rc
+        std.hot.box_put<SvcErrMockState>(sh, move st2)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sed_zero_alloc_fast_and_error_paths(
+    bh: u64,
+    slot: u32,
+    in_addr: u64,
+    out_addr: u64,
+) -> bool needs { sys.SysC } {
+    let caps: u64 = abi_vtable.SVC_BIT_CORE
+    let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+    let r_ok: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_CORE, caps, flags, 0u64, slot,
+        marrow.OP_CORE_NOTE_SIM_ACTIVITY, 0u64, 0u32, 0u64, 0u32, 0u64, bh,
+    )
+    let r_pos: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_CORE, caps, flags, 0u64, slot,
+        marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh,
+    )
+    let r_small: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_CORE, caps, flags, 0u64, slot,
+        marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 4u32, 0u64, bh,
+    )
+    let r_bad: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_CORE, caps, flags, 0u64, slot,
+        marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN, in_addr, 0u32, out_addr, 8u32, 0u64, bh,
+    )
+    let r_denied: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_UI, caps, flags, 0u64, slot,
+        marrow.OP_UI_VIEWPORT, 0u64, 0u32, out_addr, 8u32, 0u64, bh,
+    )
+    rt_svc_error_clear_last_boxed(bh, slot)
+    r_ok == abi_vtable.SVC_ERR_OK
+        && r_pos == 8i32
+        && r_small == abi_vtable.SVC_ERR_TOO_SMALL
+        && r_bad == abi_vtable.SVC_ERR_BAD_ARG
+        && r_denied == abi_vtable.SVC_ERR_DENIED
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sed_zero_alloc_idle_queue(mut b: HostBridge) {
+    queue_svc_error_logs_at(mut b, 1234u64)
+}
+
+test "issue_765_svc_error_records_and_ignores_ok_and_too_small" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        RtC.mrt_slot_caps_reset_all()
+        defer RtC.mrt_slot_caps_reset_all()
+
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let fresh: HostBridge = HostBridge.new()
+        let slot: u32 = 12u32
+        rt_slot_mod_id_set(mut fresh, slot, "emi")
+        fresh.active_hook_id = rt_hook_arg_to_diag_id(wire.HOOK_CLIENT_TICK)
+        rt_slot_put<HostBridge>(bh, move fresh)
+        defer {
+            let _mine: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let in_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let caps: u64 = abi_vtable.SVC_BIT_CORE
+        let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        // 1. SVC_ERR_OK, positive return, and SVC_ERR_TOO_SMALL are never recorded or logged.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_CORE, caps, flags, 0u64, slot,
+            marrow.OP_CORE_NOTE_SIM_ACTIVITY, 0u64, 0u32, 0u64, 0u32, 0u64, bh,
+        ) == abi_vtable.SVC_ERR_OK
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_CORE, caps, flags, 0u64, slot,
+            marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh,
+        ) == 8i32
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_CORE, caps, flags, 0u64, slot,
+            marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 4u32, 0u64, bh,
+        ) == abi_vtable.SVC_ERR_TOO_SMALL
+        // Out-of-range mod_slot fails with SVC_ERR_BAD_ARG without touching svc_errors.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_CORE, caps, flags, 0u64, MAX_MOD_SLOTS,
+            marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh,
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+
+        {
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert !b.has_unlogged_svc_errors
+            assert b.svc_errors[slot.to_u64()] == svc_error_record_empty()
+            sed_zero_alloc_idle_queue(mut b)
+            assert b.pending_logs.is_empty()
+            rt_slot_put<HostBridge>(bh, move b)
+        }
+
+        // 2. SVC_ERR_BAD_ARG records svc_id, op hex, code + name, hook, domain, and mod_id/slot.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_CORE, caps, flags, 0u64, slot,
+            marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN, in_addr, 0u32, out_addr, 8u32, 0u64, bh,
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+        // A subsequent SVC_ERR_TOO_SMALL or SVC_ERR_OK does not overwrite the recorded error.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_CORE, caps, flags, 0u64, slot,
+            marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 4u32, 0u64, bh,
+        ) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_CORE, caps, flags, 0u64, slot,
+            marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh,
+        ) == 8i32
+
+        {
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
+            let rec: SvcErrorRecord = b.svc_errors[slot.to_u64()]
+            assert rec.svc_id == abi_vtable.SVC_CORE
+            assert rec.op == marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN
+            assert rec.code == abi_vtable.SVC_ERR_BAD_ARG
+            assert rec.hook_id == 2u16
+            assert rec.domain == MRT_DOMAIN_CLIENT.to_u8()
+            queue_svc_error_logs_at(mut b, 100u64)
+            assert b.pending_logs.len() == 1u64
+            let line: str = b.pending_logs[0u64].msg.clone()
+            assert b.pending_logs[0u64].level == DIAG_SEV_WARN
+            assert b.pending_logs[0u64].mod_id == "emi"
+            assert line == "svc call failed: mod=emi slot=12 svc_id=0(core) op=0x0024 code=-3(SVC_ERR_BAD_ARG) hook=2(ClientTick) domain=client"
+            b.pending_logs.clear()
+
+            // Prepare exclusive HOOK_WORLD_LOAD with is_server_hook = true (issue #765 repro).
+            b.active_hook_id = rt_hook_arg_to_diag_id(wire.HOOK_WORLD_LOAD)
+            b.is_server_hook = true
+            rt_slot_put<HostBridge>(bh, move b)
+        }
+
+        // 3. Denied state_try_claim_client on exclusive WorldLoad records exclusive(server_hook).
+        RtC.mrt_slot_caps_set(slot, caps, flags)
+        raw_write_u32(in_addr, marrow.STATE_DOMAIN_CLIENT)
+        assert mrt_svc_dispatch_inner(
+            abi_vtable.SVC_CORE, 0u64, slot,
+            marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN, in_addr, 4u32, out_addr, 8u32,
+        ) == abi_vtable.SVC_ERR_DENIED
+
+        // 4. High 32-bit unknown opcode on an unnamed slot formats 8 hex digits and slot_<n>.
+        let anon_slot: u32 = 13u32
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_CORE, caps, flags, 0u64, anon_slot,
+            0x0012_34ABu32, 0u64, 0u32, 0u64, 0u32, 0u64, bh,
+        ) == abi_vtable.SVC_ERR_UNKNOWN_OP
+
+        {
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
+            queue_svc_error_logs_at(mut b, 200u64)
+            assert b.pending_logs.len() == 2u64
+            assert b.pending_logs[0u64].msg == "svc call failed: mod=emi slot=12 svc_id=0(core) op=0x0024 code=-1(SVC_ERR_DENIED) hook=25(WorldLoad) domain=exclusive(server_hook)"
+            assert b.pending_logs[1u64].msg == "svc call failed: mod=slot_13 slot=13 svc_id=0(core) op=0x001234AB code=-2(SVC_ERR_UNKNOWN_OP) hook=25(WorldLoad) domain=server"
+            rt_slot_put<HostBridge>(bh, move b)
+        }
+
+        // 5. Fast and error paths both preserve zero heap allocations.
+        assert sed_zero_alloc_fast_and_error_paths(bh, slot, in_addr, out_addr)
+
+        // 6. Extended hook and unset hook formatting.
+        assert rt_format_svc_error_hook(NO_ACTIVE_HOOK_ID) == "none"
+        assert rt_format_svc_error_hook(wire.AUDIO_TICK_EVENT_ID) == "1100(AudioTick)"
+        assert rt_format_svc_error_hook(wire.EXT_HOOK_EVENT_ID_BASE + 5u16) == "1005(ext:5)"
+        assert rt_format_op_hex(0x000Fu32) == "0x000F"
+        assert rt_format_op_hex(0xDEAD_BEEFu32) == "0xDEADBEEF"
+    }
+}
+
+test "issue_765_svc_error_rate_limit_and_coalescing" {
+    let b: HostBridge = HostBridge.new()
+    let s1: u32 = 5u32
+    let s2: u32 = 6u32
+    rt_slot_mod_id_set(mut b, s1, "noisy")
+    rt_slot_mod_id_set(mut b, s2, "quiet")
+
+    // Burst of 5 failures before one flush coalesces to 1 line with suppressed=4.
+    let i: u32 = 0u32
+    while i < 5u32 {
+        note_svc_error_in(mut b, s1, abi_vtable.SVC_CORE, 0x0024u32, abi_vtable.SVC_ERR_DENIED, 26u16, MRT_DOMAIN_EXCLUSIVE.to_u8(), true)
+        i += 1u32
+    }
+    let t0: u64 = 10_000_000_000u64
+    queue_svc_error_logs_at(mut b, t0)
+    assert b.pending_logs.len() == 1u64
+    assert b.pending_logs[0u64].msg.contains("hook=26(WorldSave)")
+    assert b.pending_logs[0u64].msg.contains("suppressed=4")
+    b.pending_logs.clear()
+
+    // Remaining calls inside the same 1s window stop at SVC_ERR_MAX_PER_WINDOW total (7 more).
+    let extra: u32 = 12u32
+    let total_more: u32 = (SVC_ERR_MAX_PER_WINDOW - 1u32) + extra
+    let k: u32 = 0u32
+    while k < total_more {
+        note_svc_error_in(mut b, s1, abi_vtable.SVC_UI, 0x0501u32, abi_vtable.SVC_ERR_DENIED, 2u16, MRT_DOMAIN_CLIENT.to_u8(), false)
+        queue_svc_error_logs_at(mut b, t0 + (k.to_u64() + 1u64) * 1_000_000u64)
+        k += 1u32
+    }
+    assert b.pending_logs.len() == (SVC_ERR_MAX_PER_WINDOW - 1u32).to_u64()
+    assert b.svc_errors[s1.to_u64()].suppressed == extra
+    b.pending_logs.clear()
+
+    // Another slot is unaffected by s1's exhausted window.
+    note_svc_error_in(mut b, s2, abi_vtable.SVC_SAVE, 0x0901u32, abi_vtable.SVC_ERR_BAD_ARG, 3u16, MRT_DOMAIN_SERVER.to_u8(), true)
+    queue_svc_error_logs_at(mut b, t0 + 50_000_000u64)
+    assert b.pending_logs.len() == 1u64
+    assert b.pending_logs[0u64].msg.contains("mod=quiet slot=6 svc_id=9(save) op=0x0901 code=-3(SVC_ERR_BAD_ARG)")
+    b.pending_logs.clear()
+
+    // Window rollover allows logging again and reports the suppressed count.
+    note_svc_error_in(mut b, s1, abi_vtable.SVC_UI, 0x0501u32, abi_vtable.SVC_ERR_DENIED, 2u16, MRT_DOMAIN_CLIENT.to_u8(), false)
+    queue_svc_error_logs_at(mut b, t0 + SVC_ERR_RATE_WINDOW_NS)
+    assert b.pending_logs.len() == 1u64
+    assert b.pending_logs[0u64].msg.ends_with("suppressed=12")
+    assert b.svc_errors[s1.to_u64()].suppressed == 0u32
+    assert b.svc_errors[s1.to_u64()].sent == 1u32
+}
+
+test "issue_765_trap_quarantine_and_no_stale_leak_across_calls" {
+    provide { sys.SysC, RtC, std.sys.Clock.Live } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        RtC.mrt_slot_caps_reset_all()
+        defer RtC.mrt_slot_caps_reset_all()
+
+        let dg_cap: u64 = 16384u64
+        let dg_addr: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(dg_cap))
+        assert dg_addr != 0u64
+        defer RtC.mrt_free(dg_addr)
+        assert dual_ring_init(dg_addr, dg_cap)
+
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let fresh: HostBridge = HostBridge.new()
+        let slot: u32 = 14u32
+        rt_slot_mod_id_set(mut fresh, slot, "emi")
+        fresh.is_server_hook = true
+        fresh.diag_ring_addr = dg_addr
+        rt_slot_put<HostBridge>(bh, move fresh)
+        defer {
+            let _mine: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.diag_ring_addr = dg_addr
+        let idx: u64 = slot.to_u64()
+        core.loader.slots[idx].active = true
+        core.loader.slots[idx].enabled = true
+        core.loader.slots[idx].dyn_slot = 7u32
+        core.loader.slots[idx].hooks_mask = wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE
+        core.loader.slots[idx].granted_caps = abi_vtable.SVC_BIT_CORE
+        loader_refresh_hooks(mut core.loader)
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+
+        let sh: u64 = std.hot.box_new<SvcErrMockState>(SvcErrMockState {
+            slot: slot,
+            mode: 1u32,
+            last_rc: 0i32,
+        })
+        let expected_suffix: str = "[last svc error: svc_id=0(core) op=0x0024 code=-1(SVC_ERR_DENIED) hook=25(WorldLoad) domain=exclusive(server_hook)]"
+
+        provide { SvcErrMockDyn(sh) } {
+            // 1. Call 1 triggers SVC_ERR_DENIED without trapping.
+            let _f1: u32 = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_WORLD_LOAD)
+            let s_after1: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+            assert s_after1.last_rc == abi_vtable.SVC_ERR_DENIED
+            // Call 2 (before log flush) traps without making any failing svc call.
+            s_after1.mode = 2u32
+            std.hot.box_put<SvcErrMockState>(sh, move s_after1)
+
+            let _f2: u32 = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_WORLD_SAVE)
+            assert core.last_error == "unrelated boom"
+            assert core.loader.slots[idx].last_trap_reason == "unrelated boom"
+            assert !core.loader.slots[idx].quarantined
+
+            // Call 1's pending diagnostic line is still flushed (and forwarded to diag ring).
+            {
+                let b_fl: HostBridge = rt_slot_take<HostBridge>(bh)
+                flush_pending_logs_from_bridge(mut core, mut b_fl)
+                rt_slot_put<HostBridge>(bh, move b_fl)
+            }
+            let saw_diag: bool = false
+            let li: u64 = 0u64
+            while li < core.agent.logs.len() {
+                if core.agent.logs[li].msg.contains("svc call failed: mod=emi slot=14 svc_id=0(core) op=0x0024 code=-1(SVC_ERR_DENIED) hook=25(WorldLoad) domain=exclusive(server_hook)") {
+                    saw_diag = true
+                }
+                li += 1u64
+            }
+            assert saw_diag
+
+            // 2. Call 3 hits SVC_ERR_TOO_SMALL and traps: no svc error suffix is attached.
+            let s3: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+            s3.mode = 3u32
+            std.hot.box_put<SvcErrMockState>(sh, move s3)
+            let _f3: u32 = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_WORLD_LOAD)
+            let s3_out: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+            assert s3_out.last_rc == abi_vtable.SVC_ERR_TOO_SMALL
+            assert core.last_error == "after too small"
+            assert !core.loader.slots[idx].quarantined
+
+            // 3. Call 4 (3rd trap in 60s) hits SVC_ERR_DENIED and traps -> quarantine includes detail once.
+            s3_out.mode = 0u32
+            std.hot.box_put<SvcErrMockState>(sh, move s3_out)
+            let _f4: u32 = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_WORLD_LOAD)
+            let want_msg: str = "trap: assertion_failed in VtableInvoker ${expected_suffix}"
+            assert core.last_error == want_msg
+            assert core.loader.slots[idx].last_trap_reason == want_msg
+            assert core.loader.slots[idx].quarantined
+            assert core.loader.last_error == "slot 14 quarantined after 3 traps in 60s: ${want_msg}"
+
+            // MOD_QUARANTINED and MOD_LOG records reached the diag ring with the failing call info.
+            let dbuf: [u8; 512] = [0u8; 512]
+            let saw_ring_mod_log: bool = false
+            let saw_ring_quarantine: bool = false
+            while true {
+                let dn: i64 = dual_ring_pop(dg_addr, mut dbuf)
+                if dn < 8i64 {
+                    break
+                }
+                let clen: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+                let mlen: u64 = wire.get_u16_le(dbuf, 6u64).to_u64()
+                let dcode: str = bytes_to_str(dbuf[8u64..8u64 + clen])
+                let dmsg: str = bytes_to_str(dbuf[8u64 + clen..8u64 + clen + mlen])
+                if dcode == DIAG_MOD_LOG && dmsg.contains("op=0x0024") && dmsg.contains("SVC_ERR_DENIED") {
+                    saw_ring_mod_log = true
+                }
+                if dcode == "MOD_QUARANTINED" && dmsg.contains(expected_suffix) {
+                    saw_ring_quarantine = true
+                }
+            }
+            assert saw_ring_mod_log
+            assert saw_ring_quarantine
+
+            // 4. Standalone dispatch_hook_with_dyn also clears stale errors and attaches fresh ones.
+            let ldr: BmodLoader = BmodLoader.new()
+            let s_ldr: u32 = 15u32
+            ldr.slots[s_ldr.to_u64()].active = true
+            ldr.slots[s_ldr.to_u64()].enabled = true
+            ldr.slots[s_ldr.to_u64()].dyn_slot = 8u32
+            ldr.slots[s_ldr.to_u64()].hooks_mask = wire.HOOK_WORLD_LOAD
+            ldr.slots[s_ldr.to_u64()].granted_caps = abi_vtable.SVC_BIT_CORE
+            loader_refresh_hooks(mut ldr)
+            RtC.mrt_slot_caps_set(s_ldr, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+
+            let sl: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+            sl.slot = s_ldr
+            sl.mode = 1u32
+            std.hot.box_put<SvcErrMockState>(sh, move sl)
+            let _d1: u32 = dispatch_hook_with_dyn(mut ldr, 0u64, wire.HOOK_WORLD_LOAD)
+
+            // Deferred record_slot_trap_raw does not steal or attach the slot's last svc error.
+            assert !record_slot_trap_raw(mut ldr, s_ldr, 1_000u64, "background job 1 trapped")
+            assert ldr.slots[s_ldr.to_u64()].last_trap_reason == "background job 1 trapped"
+
+            let sl2: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+            sl2.mode = 2u32
+            std.hot.box_put<SvcErrMockState>(sh, move sl2)
+            let _d2: u32 = dispatch_hook_with_dyn(mut ldr, 0u64, wire.HOOK_WORLD_LOAD)
+            assert ldr.slots[s_ldr.to_u64()].last_trap_reason == "unrelated boom"
+
+            let sl3: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+            sl3.mode = 0u32
+            std.hot.box_put<SvcErrMockState>(sh, move sl3)
+            let _d3: u32 = dispatch_hook_with_dyn(mut ldr, 0u64, wire.HOOK_WORLD_LOAD)
+            assert ldr.slots[s_ldr.to_u64()].last_trap_reason == want_msg
+            // Also verify active_hook_id was restored after dispatch_hook_with_dyn.
+            let b_end: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b_end.active_hook_id == NO_ACTIVE_HOOK_ID
+            rt_slot_put<HostBridge>(bh, move b_end)
+
+            // 5. start_module clears stale errors on init and attaches BMOD_OP_INIT svc errors.
+            let s_init: u32 = 16u32
+            RtC.mrt_slot_caps_set(s_init, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+            note_svc_error_explicit(bh, s_init, abi_vtable.SVC_UI, 0x0501u32, abi_vtable.SVC_ERR_DENIED, 2u16, MRT_DOMAIN_CLIENT.to_u8(), false)
+            let empty_state: [u8; 0] = []
+            let si_stale: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+            si_stale.slot = s_init
+            si_stale.mode = 2u32
+            std.hot.box_put<SvcErrMockState>(sh, move si_stale)
+            match start_module(s_init, 1u32, 9u32, 0u64, empty_state) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.msg == "unrelated boom",
+            }
+            let si: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+            si.slot = s_init
+            si.mode = 0u32
+            std.hot.box_put<SvcErrMockState>(sh, move si)
+            match start_module(s_init, 1u32, 9u32, 0u64, empty_state) {
+                .Ok { .. } => assert false,
+                .Err { error } => {
+                    assert error.msg.contains("svc_id=0(core) op=0x0024 code=-1(SVC_ERR_DENIED) hook=0(Init) domain=exclusive(server_hook)")
+                },
+            }
+        }
+        let _done: SvcErrMockState = std.hot.box_take<SvcErrMockState>(sh)
+    }
+}
+
+test "issue_765_audio_domain_reject_and_parked_hook_id_isolation" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        RtC.mrt_slot_caps_reset_all()
+        defer RtC.mrt_slot_caps_reset_all()
+
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let fresh: HostBridge = HostBridge.new()
+        let slot: u32 = 17u32
+        rt_slot_mod_id_set(mut fresh, slot, "voice")
+        rt_bridge_reset_domains(mut fresh)
+        fresh.active_hook_id = 6u16 // Hud2d on client domain 0
+        rt_bridge_mount_domain(mut fresh, MRT_DOMAIN_SERVER.to_u8())
+        assert fresh.active_hook_id == NO_ACTIVE_HOOK_ID
+        fresh.active_hook_id = 3u16 // ServerTick on server domain 1
+        rt_bridge_mount_domain(mut fresh, MRT_DOMAIN_CLIENT.to_u8())
+        assert fresh.active_hook_id == 6u16
+        rt_slot_put<HostBridge>(bh, move fresh)
+        defer {
+            let _mine: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            RtC.mrt_mounted_domain_set(0u32)
+        }
+
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        assert RtC.mrt_domain_try_enter_nonblock(MRT_DOMAIN_AUDIO) != 0i32
+        let rc: i32 = mrt_svc_dispatch_inner(
+            abi_vtable.SVC_WORLD_READ, 0u64, slot, 0x0701u32, 0u64, 0u32, 0u64, 0u32,
+        )
+        RtC.mrt_domain_leave(MRT_DOMAIN_AUDIO)
+        assert rc == abi_vtable.SVC_ERR_DENIED
+
+        let b_chk: HostBridge = rt_slot_take<HostBridge>(bh)
+        // Client domain's mounted active_hook_id was untouched by the audio early-reject.
+        assert b_chk.active_hook_id == 6u16
+        let rec: SvcErrorRecord = b_chk.svc_errors[slot.to_u64()]
+        assert rec.svc_id == abi_vtable.SVC_WORLD_READ
+        assert rec.op == 0x0701u32
+        assert rec.code == abi_vtable.SVC_ERR_DENIED
+        assert rec.hook_id == wire.AUDIO_TICK_EVENT_ID
+        assert rec.domain == MRT_DOMAIN_AUDIO.to_u8()
+        queue_svc_error_logs_at(mut b_chk, 500u64)
+        assert b_chk.pending_logs.len() == 1u64
+        assert b_chk.pending_logs[0u64].msg == "svc call failed: mod=voice slot=17 svc_id=7(world_read) op=0x0701 code=-1(SVC_ERR_DENIED) hook=1100(AudioTick) domain=audio"
+        rt_slot_put<HostBridge>(bh, move b_chk)
+    }
+}

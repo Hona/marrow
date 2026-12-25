@@ -896,7 +896,7 @@ pub fn rt_jobs_drain_traps(
         }
         let mid: str = resolve_dynamic_mod_label(core, slot_u)
         core.last_error = msg.clone()
-        let newly_q: bool = record_slot_trap(mut core.loader, slot_u, now_ns, msg.clone())
+        let newly_q: bool = record_slot_trap_raw(mut core.loader, slot_u, now_ns, msg.clone())
         agent.note_loader_trap(mut core.agent, slot_u, mid, msg, newly_q)
         let _dt: bool = rt_emit_diag(
             core,

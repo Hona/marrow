@@ -110,7 +110,8 @@ pub fn state_drop<T: std.Storable>() needs { Core } {
 /// Shared per-mod state-handle domain (`0`), aliasing `Core.state_handle_get` and `state_handle_set`.
 pub const STATE_DOMAIN_SHARED: u32 = 0u32
 /// Client-side per-mod state-handle domain (`1`), accessible on client, `.AudioTick`, and
-/// exclusive lifecycle hooks (denied on server hooks and dedicated servers).
+/// non-server exclusive lifecycle hooks (denied on server hooks, including `on_world_load`
+/// and `on_world_save`, and on dedicated servers).
 pub const STATE_DOMAIN_CLIENT: u32 = 1u32
 /// Server-side per-mod state-handle domain (`2`), accessible on server and exclusive lifecycle
 /// hooks (denied on client and `.AudioTick` hooks).
@@ -205,6 +206,10 @@ pub fn state_drop_domain<T: std.Storable>(domain: u32) needs { Core } {
 }
 
 /// Attempts to claim the calling mod's `STATE_DOMAIN_CLIENT` state box without allocating.
+///
+/// Returns `SVC_ERR_DENIED` from the runtime (trapping via `VtableInvoker.on_error` by default)
+/// inside `on_world_load` and `on_world_save`, where `is_server_hook` is true even though the
+/// lock domain is exclusive, as well as on other server hooks and dedicated servers.
 pub fn state_try_claim_client<T: std.Storable>() -> StateClaim<T> needs { Core } {
     state_try_claim_domain<T>(STATE_DOMAIN_CLIENT)
 }
