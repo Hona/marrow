@@ -5950,6 +5950,25 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         while i < cn { out[i] = tmp[i]; i += 1u64 }
         tot
     }
+    fn match_crafting(_dim: i32, width: u8, height: u8, grid: [StackHandle], mut remainders: [StackHandle]) -> StackHandle {
+        let ci: u64 = 0u64
+        while ci < remainders.len() { remainders[ci] = stack_handle_empty(); ci += 1u64 }
+        if width == 0u8 || height == 0u8 || width > CRAFT_GRID_MAX_DIM || height > CRAFT_GRID_MAX_DIM {
+            return stack_handle_empty()
+        }
+        let n: u64 = width.to_u64() * height.to_u64()
+        if grid.len() < n { return stack_handle_empty() }
+        let g: [StackHandle; 9] = [stack_handle_empty(); 9]
+        let i: u64 = 0u64
+        while i < n { g[i] = grid[i]; i += 1u64 }
+        let (res, rem): (StackHandle, [StackHandle; 9]) = std.sync.Shared.with_mutex<SimState, (StackHandle, [StackHandle; 9])>(s, |mut st: SimState| -> (StackHandle, [StackHandle; 9]) {
+            sim_match_crafting_locked(st, width, height, g)
+        })
+        let rn: u64 = if remainders.len() < n { remainders.len() } else { n }
+        let ri: u64 = 0u64
+        while ri < rn { remainders[ri] = rem[ri]; ri += 1u64 }
+        res
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -8274,6 +8293,39 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         while i < slots.len() { copy.push(slots[i]); i += 1u64 }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_port_io_reply_locked(mut st, amount_or_total, copy.view_of())
+        })
+    }
+    fn craft_input() -> Option<CraftInput> {
+        std.sync.Shared.with_mutex<SimState, Option<CraftInput>>(s, |mut st: SimState| -> Option<CraftInput> {
+            sim_craft_input_locked(st)
+        })
+    }
+    fn set_craft_output(result: StackHandle, remainders: [StackHandle]) -> bool {
+        let copy: Vec<StackHandle> = Vec.with_capacity<StackHandle>(remainders.len())
+        let i: u64 = 0u64
+        while i < remainders.len() { copy.push(remainders[i]); i += 1u64 }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_set_craft_output_locked(mut st, result, copy.view_of())
+        })
+    }
+    fn block_event() -> Option<BlockHookEvent> {
+        std.sync.Shared.with_mutex<SimState, Option<BlockHookEvent>>(s, |mut st: SimState| -> Option<BlockHookEvent> {
+            st.craft_block.block_ev
+        })
+    }
+    fn block_event_reply(flags: u32, damage: u32, shrink: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_block_event_reply_locked(mut st, flags, damage, shrink)
+        })
+    }
+    fn apply_bonemeal(dim: i32, x: i32, y: i32, z: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_apply_bonemeal_locked(mut st, dim, x, y, z)
+        })
+    }
+    fn set_block_mining(ov: BlockMiningOverride) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_set_block_mining_locked(mut st, ov)
         })
     }
 

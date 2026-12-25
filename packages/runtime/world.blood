@@ -5837,6 +5837,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_port_slots_query_static(b_sl[0u64], dim, x, y, z, face, domain, start, mut out).0
     }
+    fn match_crafting(dim: i32, width: u8, height: u8, grid: [marrow.StackHandle], mut remainders: [marrow.StackHandle]) -> marrow.StackHandle {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_match_crafting(b_sl[0u64], dim, width, height, grid, mut remainders)
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -7374,6 +7380,42 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_set_anger(mut b_sl[0u64], entity, target, ticks)
+    }
+    fn craft_input() -> Option<marrow.CraftInput> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_craft_input(b_sl[0u64])
+    }
+    fn set_craft_output(result: marrow.StackHandle, remainders: [marrow.StackHandle]) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_set_craft_output(mut b_sl[0u64], result, remainders)
+    }
+    fn block_event() -> Option<marrow.BlockHookEvent> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_event(b_sl[0u64])
+    }
+    fn block_event_reply(flags: u32, damage: u32, shrink: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_event_reply(mut b_sl[0u64], flags, damage, shrink)
+    }
+    fn apply_bonemeal(dim: i32, x: i32, y: i32, z: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_apply_bonemeal(b_sl[0u64], dim, x, y, z)
+    }
+    fn set_block_mining(ov: marrow.BlockMiningOverride) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_set_block_mining(b_sl[0u64], ov)
     }
 }
 

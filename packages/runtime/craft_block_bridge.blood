@@ -1,0 +1,792 @@
+namespace runtime
+
+// Runtime bridge for Pillar E PR 3:
+// - `.CraftEval` (`EXT_HOOK_ID_CRAFT_EVAL = 6`) over 512 B `CRF1` v1 off-heap mailbox
+// - `.BlockEvent` (`EXT_HOOK_ID_BLOCK_EVENT = 7`) over 256 B `BEV1` v1 off-heap mailbox
+// - `WorldRead.match_crafting` (`HC_MATCH_CRAFTING = 114`)
+// - `WorldWrite.apply_bonemeal` (`HC_APPLY_BONEMEAL = 115`)
+// - `WorldWrite.set_block_mining` (`HC_SET_BLOCK_MINING = 116`)
+
+/// Native config key carrying `"<addr>:<len>"` of the reusable 512 B `CRF1` v1 craft-eval mailbox.
+pub const CFG_CRAFT_EVAL_REGION: str = "marrow.craft_eval_region"
+/// Native config key carrying `"<addr>:<len>"` of the reusable 256 B `BEV1` v1 block-event mailbox.
+pub const CFG_BLOCK_EVENT_REGION: str = "marrow.block_event_region"
+
+/// Synchronous host-call opcode: `WorldRead.match_crafting`.
+pub const HC_MATCH_CRAFTING: u32 = 114u32
+/// Synchronous host-call opcode: `WorldWrite.apply_bonemeal`.
+pub const HC_APPLY_BONEMEAL: u32 = 115u32
+/// Synchronous host-call opcode: `WorldWrite.set_block_mining`.
+pub const HC_SET_BLOCK_MINING: u32 = 116u32
+
+priv const CRF1_MAGIC: u32 = 0x3146_5243u32
+priv const CRF1_VERSION: u32 = 1u32
+priv const CRF1_MAILBOX_BYTES: u64 = 512u64
+priv const CRF1_STATUS_NO_MATCH: u8 = 0u8
+priv const CRF1_STATUS_MATCHED: u8 = 1u8
+priv const CRF1_IN_SLOTS_OFF: u64 = 24u64
+priv const CRF1_OUT_RESULT_OFF: u64 = 168u64
+priv const CRF1_OUT_REM_OFF: u64 = 184u64
+
+priv const BEV1_MAGIC: u32 = 0x3156_4542u32
+priv const BEV1_VERSION: u32 = 1u32
+priv const BEV1_MAILBOX_BYTES: u64 = 256u64
+priv const BEV1_EVENT_OFF: u64 = 8u64
+priv const BEV1_REPLY_OFF: u64 = 104u64
+
+/// Cached `.CraftEval` dispatch target for one active mod slot.
+@derive(Copy, Eq)
+pub struct CraftEvalTarget {
+    /// Logical mod slot index (`0..MAX_MOD_SLOTS`).
+    pub mod_slot: u32
+    /// Dynamic library slot index.
+    pub dyn_slot: u32
+    /// Pre-encoded `BMOD_OP_EXT_HOOK` `a1` argument for `EXT_HOOK_ID_CRAFT_EVAL`.
+    pub ext_a1: u64
+    /// `true` when the slot also subscribes to any client-domain hook.
+    pub dual_domain: bool
+}
+
+/// Runtime state for active `.CraftEval` and `.BlockEvent` server-thread dispatches.
+pub struct CraftBlockRuntimeState {
+    /// Off-heap address of the 512 B `CRF1` v1 mailbox (`0` when unbound).
+    pub craft_mailbox_addr: u64
+    /// Off-heap address of the 256 B `BEV1` v1 mailbox (`0` when unbound).
+    pub block_event_mailbox_addr: u64
+    /// `true` while dispatching `.CraftEval`.
+    pub craft_active: bool
+    /// Active `CraftInput` recipe hash.
+    pub craft_recipe_hash: u64
+    /// Active `CraftInput` width (`1..=3`).
+    pub craft_width: u8
+    /// Active `CraftInput` height (`1..=3`).
+    pub craft_height: u8
+    /// Active `CraftInput` row-major slots.
+    pub craft_in_slots: [marrow.StackHandle; 9]
+    /// `true` once a subscriber called `WorldWrite.set_craft_output` with a non-empty result.
+    pub craft_matched: bool
+    /// `true` when explicit per-slot remainders were supplied.
+    pub craft_has_rem: bool
+    /// Matched output stack.
+    pub craft_result: marrow.StackHandle
+    /// Matched per-slot remainder stacks.
+    pub craft_rem: [marrow.StackHandle; 9]
+    /// `true` while dispatching `.BlockEvent`.
+    pub bev_active: bool
+    /// Active `BlockHookEvent`.
+    pub bev_cur: marrow.BlockHookEvent
+    /// `true` once a subscriber called `WorldWrite.block_event_reply`.
+    pub bev_replied: bool
+    /// Accumulated `BlockEventReply`.
+    pub bev_reply: marrow.BlockEventReply
+    /// Cached `.CraftEval` subscriber targets for in-process `match_crafting` fallback.
+    pub craft_targets: Vec<CraftEvalTarget>
+}
+
+/// Creates a zeroed `CraftBlockRuntimeState`.
+pub fn CraftBlockRuntimeState.new() -> CraftBlockRuntimeState {
+    CraftBlockRuntimeState {
+        craft_mailbox_addr: 0u64,
+        block_event_mailbox_addr: 0u64,
+        craft_active: false,
+        craft_recipe_hash: 0u64,
+        craft_width: 0u8,
+        craft_height: 0u8,
+        craft_in_slots: [marrow.stack_handle_empty(); 9],
+        craft_matched: false,
+        craft_has_rem: false,
+        craft_result: marrow.stack_handle_empty(),
+        craft_rem: [marrow.stack_handle_empty(); 9],
+        bev_active: false,
+        bev_cur: marrow.block_hook_event_empty(),
+        bev_replied: false,
+        bev_reply: marrow.BlockEventReply { flags: 0u32, damage: 0u32, shrink: 0u32 },
+        craft_targets: Vec.new<CraftEvalTarget>(),
+    }
+}
+
+priv fn rt_apply_craft_eval_region(val: str) -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if val.len() == 0u64 || val == "0" {
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].craft_block.craft_mailbox_addr = 0u64
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else { return false }
+    if addr == 0u64 || (addr & 7u64) != 0u64 || len != CRF1_MAILBOX_BYTES || bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].craft_block.craft_mailbox_addr = addr
+    true
+}
+
+priv fn rt_apply_block_event_region(val: str) -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if val.len() == 0u64 || val == "0" {
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].craft_block.block_event_mailbox_addr = 0u64
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else { return false }
+    if addr == 0u64 || (addr & 7u64) != 0u64 || len != BEV1_MAILBOX_BYTES || bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].craft_block.block_event_mailbox_addr = addr
+    true
+}
+
+priv fn rt_sync_craft_eval_targets(core: RuntimeCore, mut b: HostBridge) {
+    b.craft_block.craft_targets.clear()
+    if (core.loader.active_ext_hooks_mask & wire.EXT_HOOK_CRAFT_EVAL) == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    let n: u64 = core.loader.slots.len()
+    while i < n && i < MAX_MOD_SLOTS.to_u64() {
+        if core.loader.slots[i].active
+            && core.loader.slots[i].enabled
+            && !core.loader.slots[i].quarantined
+            && (core.loader.slots[i].ext_hooks_mask & wire.EXT_HOOK_CRAFT_EVAL) != 0u64
+        {
+            let (dslot, a1): (u32, u64) = loader_ext_dispatch_target(core.loader, i.to_u32(), wire.EXT_HOOK_ID_CRAFT_EVAL)
+            if dslot != NO_DYN_SLOT {
+                b.craft_block.craft_targets.push(CraftEvalTarget {
+                    mod_slot: i.to_u32(),
+                    dyn_slot: dslot,
+                    ext_a1: a1,
+                    dual_domain: (core.loader.slots[i].hooks_mask & RT_HOOK_DOMAIN_CLIENT_MASK) != 0u64,
+                })
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn rt_handle_host_craft_eval(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+) -> u32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return 0u32 }
+    let mbox_addr: u64 = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].craft_block.craft_mailbox_addr
+    }
+    if mbox_addr == 0u64 { return 0u32 }
+    let raw: [u8; 168] = [0u8; 168]
+    sys.SysC.msys_mem_copy(mbox_addr, mut raw)
+    if wire.get_u32_le(raw, 0u64) != CRF1_MAGIC || wire.get_u32_le(raw, 4u64) != CRF1_VERSION {
+        return 0u32
+    }
+    let w: u8 = raw[8u64]
+    let h: u8 = raw[9u64]
+    if w == 0u8 || h == 0u8 || w > marrow.CRAFT_GRID_MAX_DIM || h > marrow.CRAFT_GRID_MAX_DIM {
+        return 0u32
+    }
+    let rhash: u64 = wire.get_u64_le(raw, 16u64)
+    let slots: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    let n: u64 = w.to_u64() * h.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = CRF1_IN_SLOTS_OFF + i * 16u64
+        slots[i] = marrow.decode_craft_stack(raw[off..(off + 16u64)])
+        i += 1u64
+    }
+    sync_bridge_from_core(mut core, true, false, frame_addr)
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].craft_block.craft_active = true
+        b_sl[0u64].craft_block.craft_recipe_hash = rhash
+        b_sl[0u64].craft_block.craft_width = w
+        b_sl[0u64].craft_block.craft_height = h
+        b_sl[0u64].craft_block.craft_in_slots = slots
+        b_sl[0u64].craft_block.craft_matched = false
+        b_sl[0u64].craft_block.craft_has_rem = false
+        b_sl[0u64].craft_block.craft_result = marrow.stack_handle_empty()
+        b_sl[0u64].craft_block.craft_rem = [marrow.stack_handle_empty(); 9]
+    }
+    let out_flags: u32 = dispatch_dynamic_ext_mods_with(mut core, frame_addr, wire.EXT_HOOK_ID_CRAFT_EVAL, wire.EXT_HOOK_CRAFT_EVAL)
+    let (matched, has_rem, res, rem): (bool, bool, marrow.StackHandle, [marrow.StackHandle; 9]) = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let m: bool = b_sl[0u64].craft_block.craft_matched
+        let hr: bool = b_sl[0u64].craft_block.craft_has_rem
+        let r0: marrow.StackHandle = b_sl[0u64].craft_block.craft_result
+        let rm: [marrow.StackHandle; 9] = b_sl[0u64].craft_block.craft_rem
+        b_sl[0u64].craft_block.craft_active = false
+        b_sl[0u64].craft_block.craft_matched = false
+        b_sl[0u64].craft_block.craft_has_rem = false
+        (m, hr, r0, rm)
+    }
+    if matched && res.key.bits != 0u64 && res.amount > 0i64 {
+        let out_buf: [u8; 160] = [0u8; 160]
+        let _e0: bool = marrow.encode_craft_stack(mut out_buf[0u64..16u64], res)
+        if has_rem {
+            let ri: u64 = 0u64
+            while ri < n {
+                let off: u64 = 16u64 + ri * 16u64
+                let _er: bool = marrow.encode_craft_stack(mut out_buf[off..(off + 16u64)], rem[ri])
+                ri += 1u64
+            }
+        }
+        sys.SysC.msys_mem_write(mbox_addr + CRF1_OUT_RESULT_OFF, out_buf)
+        let st_bytes: [u8; 2] = [CRF1_STATUS_MATCHED, if has_rem { 1u8 } else { 0u8 }]
+        sys.SysC.msys_mem_write(mbox_addr + 10u64, st_bytes)
+    } else {
+        let st_bytes: [u8; 2] = [CRF1_STATUS_NO_MATCH, 0u8]
+        sys.SysC.msys_mem_write(mbox_addr + 10u64, st_bytes)
+    }
+    out_flags | flush_bridge_outputs(mut core, frame_addr)
+}
+
+priv fn rt_handle_host_block_event(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+) -> u32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return 0u32 }
+    let mbox_addr: u64 = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].craft_block.block_event_mailbox_addr
+    }
+    if mbox_addr == 0u64 { return 0u32 }
+    let raw: [u8; 104] = [0u8; 104]
+    sys.SysC.msys_mem_copy(mbox_addr, mut raw)
+    if wire.get_u32_le(raw, 0u64) != BEV1_MAGIC || wire.get_u32_le(raw, 4u64) != BEV1_VERSION {
+        return 0u32
+    }
+    let .Some(ev) = marrow.decode_block_hook_event(raw[BEV1_EVENT_OFF..104u64]) else {
+        return 0u32
+    }
+    sync_bridge_from_core(mut core, true, false, frame_addr)
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].craft_block.bev_active = true
+        b_sl[0u64].craft_block.bev_cur = ev
+        b_sl[0u64].craft_block.bev_replied = false
+        b_sl[0u64].craft_block.bev_reply = marrow.BlockEventReply { flags: 0u32, damage: 0u32, shrink: 0u32 }
+    }
+    let out_flags: u32 = dispatch_dynamic_ext_mods_with(mut core, frame_addr, wire.EXT_HOOK_ID_BLOCK_EVENT, wire.EXT_HOOK_BLOCK_EVENT)
+    let (replied, rep): (bool, marrow.BlockEventReply) = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let rp: bool = b_sl[0u64].craft_block.bev_replied
+        let rv: marrow.BlockEventReply = b_sl[0u64].craft_block.bev_reply
+        b_sl[0u64].craft_block.bev_active = false
+        b_sl[0u64].craft_block.bev_replied = false
+        (rp, rv)
+    }
+    let rbuf: [u8; 16] = [0u8; 16]
+    if replied {
+        wire.put_u32_le(mut rbuf, 0u64, rep.flags)
+        wire.put_u32_le(mut rbuf, 4u64, rep.damage)
+        wire.put_u32_le(mut rbuf, 8u64, rep.shrink)
+        wire.put_u32_le(mut rbuf, 12u64, 1u32)
+    }
+    sys.SysC.msys_mem_write(mbox_addr + BEV1_REPLY_OFF, rbuf)
+    out_flags | flush_bridge_outputs(mut core, frame_addr)
+}
+
+priv fn rtw_match_crafting(
+    b: HostBridge,
+    dim: i32,
+    width: u8,
+    height: u8,
+    grid: [marrow.StackHandle],
+    mut remainders: [marrow.StackHandle],
+) -> marrow.StackHandle needs { sys.SysC } {
+    let ci: u64 = 0u64
+    while ci < remainders.len() { remainders[ci] = marrow.stack_handle_empty(); ci += 1u64 }
+    if width == 0u8 || height == 0u8 || width > marrow.CRAFT_GRID_MAX_DIM || height > marrow.CRAFT_GRID_MAX_DIM {
+        return marrow.stack_handle_empty()
+    }
+    let n: u64 = width.to_u64() * height.to_u64()
+    if grid.len() < n || b.host_sync_call_fn == 0u64 || !b.is_server_hook {
+        return marrow.stack_handle_empty()
+    }
+    let req: [u8; 152] = [0u8; 152]
+    wire.put_i32_le(mut req, 0u64, dim)
+    req[4u64] = width
+    req[5u64] = height
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = 8u64 + i * 16u64
+        let _e: bool = marrow.encode_craft_stack(mut req[off..(off + 16u64)], grid[i])
+        i += 1u64
+    }
+    let resp: [u8; 264] = [0u8; 264]
+    let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_MATCH_CRAFTING, req, mut resp)
+    if rc < 168i32 || resp[0u64] != 1u8 {
+        return marrow.stack_handle_empty()
+    }
+    let res: marrow.StackHandle = marrow.decode_craft_stack(resp[8u64..24u64])
+    let rn: u64 = if remainders.len() < n { remainders.len() } else { n }
+    let ri: u64 = 0u64
+    while ri < rn {
+        let off: u64 = 24u64 + ri * 16u64
+        remainders[ri] = marrow.decode_craft_stack(resp[off..(off + 16u64)])
+        ri += 1u64
+    }
+    res
+}
+
+priv fn rtw_craft_input(b: HostBridge) -> Option<marrow.CraftInput> {
+    if !b.craft_block.craft_active { return .None }
+    let w: u8 = b.craft_block.craft_width
+    let h: u8 = b.craft_block.craft_height
+    let n: u64 = w.to_u64() * h.to_u64()
+    if n == 0u64 || n > 9u64 { return .None }
+    let slots: Vec<marrow.StackHandle> = Vec.with_capacity<marrow.StackHandle>(n)
+    let i: u64 = 0u64
+    while i < n { slots.push(b.craft_block.craft_in_slots[i]); i += 1u64 }
+    .Some(marrow.CraftInput {
+        recipe_hash: b.craft_block.craft_recipe_hash,
+        width: w,
+        height: h,
+        slots: move slots,
+    })
+}
+
+priv fn rtw_set_craft_output(mut b: HostBridge, result: marrow.StackHandle, remainders: [marrow.StackHandle]) -> bool {
+    if !b.craft_block.craft_active || b.craft_block.craft_matched { return false }
+    if result.key.bits == 0u64 || result.amount <= 0i64 { return false }
+    let rmeta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if rmeta == 0xFFFF_FFFFu32 { return false }
+    let expect: u64 = b.craft_block.craft_width.to_u64() * b.craft_block.craft_height.to_u64()
+    if remainders.len() != 0u64 && remainders.len() != expect { return false }
+    let rem: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    let i: u64 = 0u64
+    while i < remainders.len() {
+        let m: u32 = (remainders[i].aux_val & 0xFFFF_FFFFu64).to_u32()
+        if remainders[i].key.bits != 0u64 && remainders[i].amount > 0i64 && m == 0xFFFF_FFFFu32 {
+            return false
+        }
+        rem[i] = remainders[i]
+        i += 1u64
+    }
+    b.craft_block.craft_result = result
+    b.craft_block.craft_rem = rem
+    b.craft_block.craft_has_rem = remainders.len() > 0u64
+    b.craft_block.craft_matched = true
+    true
+}
+
+priv fn rtw_block_event(b: HostBridge) -> Option<marrow.BlockHookEvent> {
+    if !b.craft_block.bev_active { return .None }
+    .Some(b.craft_block.bev_cur)
+}
+
+priv fn rtw_block_event_reply(mut b: HostBridge, flags: u32, damage: u32, shrink: u32) -> bool {
+    if !b.craft_block.bev_active || (flags & (~marrow.BEV_REPLY_FLAGS_MASK)) != 0u32 {
+        return false
+    }
+    let prev: marrow.BlockEventReply = b.craft_block.bev_reply
+    b.craft_block.bev_reply = marrow.BlockEventReply {
+        flags: prev.flags | flags,
+        damage: if damage > prev.damage { damage } else { prev.damage },
+        shrink: if shrink > prev.shrink { shrink } else { prev.shrink },
+    }
+    b.craft_block.bev_replied = true
+    true
+}
+
+priv fn rtw_apply_bonemeal(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> bool needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 || !b.is_server_hook { return false }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    let resp: [u8; 1] = [0u8; 1]
+    let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_APPLY_BONEMEAL, req, mut resp)
+    rc >= 1i32 && resp[0u64] == 1u8
+}
+
+priv fn rtw_set_block_mining(b: HostBridge, ov: marrow.BlockMiningOverride) -> bool needs { sys.SysC } {
+    if !marrow.block_mining_override_valid(ov) || b.host_sync_call_fn == 0u64 || !b.is_server_hook {
+        return false
+    }
+    let req: [u8; 32] = [0u8; 32]
+    let _e: bool = marrow.encode_block_mining(mut req, ov)
+    let resp: [u8; 1] = [0u8; 1]
+    let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_SET_BLOCK_MINING, req, mut resp)
+    rc >= 1i32 && resp[0u64] == 1u8
+}
+
+priv fn svc_wr_craft_block_ops(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WR_MATCH_CRAFTING {
+        if in_bytes.len() != marrow.MATCH_CRAFTING_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.MATCH_CRAFTING_RESP_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let w: u8 = in_bytes[4u64]
+        let h: u8 = in_bytes[5u64]
+        if w == 0u8 || h == 0u8 || w > marrow.CRAFT_GRID_MAX_DIM || h > marrow.CRAFT_GRID_MAX_DIM {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let out: [u8; 168] = [0u8; 168]
+        if b_sl[0u64].host_sync_call_fn != 0u64 && b_sl[0u64].is_server_hook {
+            let resp: [u8; 264] = [0u8; 264]
+            let rc: i32 = sys.SysC.msys_host_sync_call(b_sl[0u64].host_sync_call_fn, HC_MATCH_CRAFTING, in_bytes, mut resp)
+            if rc >= 168i32 && resp[0u64] == 1u8 {
+                let i: u64 = 0u64
+                while i < 168u64 { out[i] = resp[i]; i += 1u64 }
+            }
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn svc_ww_craft_block_ops(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WW_CRAFT_INPUT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.CRAFT_INPUT_RESP_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if !b_sl[0u64].craft_block.craft_active {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        let out: [u8; 161] = [0u8; 161]
+        out[0u64] = 1u8
+        out[1u64] = b_sl[0u64].craft_block.craft_width
+        out[2u64] = b_sl[0u64].craft_block.craft_height
+        wire.put_u64_le(mut out, 9u64, b_sl[0u64].craft_block.craft_recipe_hash)
+        let i: u64 = 0u64
+        while i < 9u64 {
+            let off: u64 = 17u64 + i * 16u64
+            let _e: bool = marrow.encode_craft_stack(mut out[off..(off + 16u64)], b_sl[0u64].craft_block.craft_in_slots[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if op == marrow.OP_WW_SET_CRAFT_OUTPUT {
+        if in_bytes.len() < 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let cnt: u64 = wire.get_u32_le(in_bytes, 16u64).to_u64()
+        if cnt > 9u64 || 20u64 + cnt * 16u64 != in_bytes.len() { return abi_vtable.SVC_ERR_BAD_ARG }
+        let res: marrow.StackHandle = marrow.decode_craft_stack(in_bytes[0u64..16u64])
+        let rem: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 20u64 + i * 16u64
+            rem[i] = marrow.decode_craft_stack(in_bytes[off..(off + 16u64)])
+            i += 1u64
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_set_craft_output(mut b_sl[0u64], res, rem[0u64..cnt])
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_BLOCK_EVENT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 97u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if rtw_block_event(b_sl[0u64]) is .Some(ev) {
+            let out: [u8; 97] = [0u8; 97]
+            out[0u64] = 1u8
+            let _e: bool = marrow.encode_block_hook_event(mut out[1u64..97u64], ev)
+            return svc_reply_bytes(out_ptr, out_cap, out)
+        }
+        return svc_reply_u8(out_ptr, out_cap, 0u8)
+    }
+    if op == marrow.OP_WW_BLOCK_EVENT_REPLY {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let flags: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let dmg: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let shr: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_block_event_reply(mut b_sl[0u64], flags, dmg, shr)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_APPLY_BONEMEAL {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_apply_bonemeal(
+            b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+        )
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_SET_BLOCK_MINING {
+        if in_bytes.len() != marrow.BLOCK_MINING_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(ov) = marrow.decode_block_mining(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_set_block_mining(b_sl[0u64], ov)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+/// Intercepts `OP_WR_MATCH_CRAFTING` when `.CraftEval` subscribers exist so loaded
+/// `marrow:custom_crafting` recipes also match without JVM-to-Blood re-entrancy.
+priv fn rt_try_svc_match_crafting(
+    bh: u64,
+    svc_id: u32,
+    granted: u64,
+    flags: u32,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+    locked_here: bool,
+) -> Option<i32> needs { sys.SysC, RtC } {
+    if bh == 0u64 || svc_id != abi_vtable.SVC_WORLD_READ || op != marrow.OP_WR_MATCH_CRAFTING {
+        return .None
+    }
+    if (flags & BMOD_SLOT_FLAG_ACTIVE) == 0u32 || (flags & BMOD_SLOT_FLAG_QUARANTINED) != 0u32 {
+        return .None
+    }
+    if (granted & (1u64 << abi_vtable.SVC_WORLD_READ.to_u64())) == 0u64 {
+        return .None
+    }
+    if in_ptr == 0u64 || in_len != marrow.MATCH_CRAFTING_REQ_WIRE_BYTES.to_u32() || out_cap < 168u32 {
+        return .None
+    }
+    let (hc_fn, is_srv, in_craft, has_targets, payload_ptr, targets): (u64, bool, bool, bool, u64, Vec<CraftEvalTarget>) = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ht: bool = b_sl[0u64].craft_block.craft_targets.len() > 0u64
+        let tv: Vec<CraftEvalTarget> = Vec.new<CraftEvalTarget>()
+        if ht && !b_sl[0u64].craft_block.craft_active && b_sl[0u64].is_server_hook && b_sl[0u64].host_sync_call_fn != 0u64 {
+            let ti: u64 = 0u64
+            while ti < b_sl[0u64].craft_block.craft_targets.len() {
+                tv.push(b_sl[0u64].craft_block.craft_targets[ti])
+                ti += 1u64
+            }
+        }
+        let pp: u64 = if b_sl[0u64].frame_addr != 0u64 { b_sl[0u64].frame_addr + wire.HF_COMBAT_LOOT_MAILBOX } else { 1u64 }
+        (b_sl[0u64].host_sync_call_fn, b_sl[0u64].is_server_hook, b_sl[0u64].craft_block.craft_active, ht, pp, move tv)
+    }
+    if !has_targets || !is_srv || in_craft || hc_fn == 0u64 {
+        return .None
+    }
+    let req: [u8; 152] = [0u8; 152]
+    sys.SysC.msys_mem_copy(in_ptr, mut req)
+    let w: u8 = req[4u64]
+    let h: u8 = req[5u64]
+    if w == 0u8 || h == 0u8 || w > marrow.CRAFT_GRID_MAX_DIM || h > marrow.CRAFT_GRID_MAX_DIM {
+        return .Some(abi_vtable.SVC_ERR_BAD_ARG)
+    }
+    let resp: [u8; 264] = [0u8; 264]
+    let rc: i32 = sys.SysC.msys_host_sync_call(hc_fn, HC_MATCH_CRAFTING, req, mut resp)
+    let out: [u8; 168] = [0u8; 168]
+    if rc >= 168i32 && resp[0u64] == 1u8 {
+        let i: u64 = 0u64
+        while i < 168u64 { out[i] = resp[i]; i += 1u64 }
+        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
+    }
+    if rc < 8i32 || resp[1u64] == 0u8 {
+        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
+    }
+    let ccnt: u64 = if resp[1u64] > 32u8 { 32u64 } else { resp[1u64].to_u64() }
+    if rc.to_u64() < 8u64 + ccnt * 8u64 {
+        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
+    }
+    let left: u64 = resp[2u64].to_u64()
+    let top: u64 = resp[3u64].to_u64()
+    let tw: u8 = resp[4u64]
+    let th: u8 = resp[5u64]
+    if tw == 0u8 || th == 0u8 || left + tw.to_u64() > w.to_u64() || top + th.to_u64() > h.to_u64() {
+        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
+    }
+    let trimmed: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    let r: u64 = 0u64
+    while r < th.to_u64() {
+        let c: u64 = 0u64
+        while c < tw.to_u64() {
+            let src_idx: u64 = (top + r) * w.to_u64() + (left + c)
+            let soff: u64 = 8u64 + src_idx * 16u64
+            trimmed[r * tw.to_u64() + c] = marrow.decode_craft_stack(req[soff..(soff + 16u64)])
+            c += 1u64
+        }
+        r += 1u64
+    }
+    let allowed_svc: u64 = manifest.ext_hook_allowed_svc_mask(wire.EXT_HOOK_CRAFT_EVAL)
+    let ri: u64 = 0u64
+    while ri < ccnt {
+        let rhash: u64 = wire.get_u64_le(resp, 8u64 + ri * 8u64)
+        let prev_slot: u32 = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let ps: u32 = b_sl[0u64].active_mod_slot
+            b_sl[0u64].craft_block.craft_active = true
+            b_sl[0u64].craft_block.craft_recipe_hash = rhash
+            b_sl[0u64].craft_block.craft_width = tw
+            b_sl[0u64].craft_block.craft_height = th
+            b_sl[0u64].craft_block.craft_in_slots = trimmed
+            b_sl[0u64].craft_block.craft_matched = false
+            b_sl[0u64].craft_block.craft_has_rem = false
+            b_sl[0u64].craft_block.craft_result = marrow.stack_handle_empty()
+            b_sl[0u64].craft_block.craft_rem = [marrow.stack_handle_empty(); 9]
+            ps
+        }
+        let ti: u64 = 0u64
+        while ti < targets.len() {
+            let tg: CraftEvalTarget = targets[ti]
+            let oflags: u32 = RtC.mrt_slot_flags_get(tg.mod_slot)
+            if (oflags & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (oflags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32 {
+                {
+                    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                    defer rt_box_put<HostBridge>(bh, move b_bx)
+                    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                    b_sl[0u64].active_mod_slot = tg.mod_slot
+                }
+                let trap_buf: [u8; 256] = [0u8; 256]
+                let need_peer: bool = locked_here && tg.dual_domain && tg.mod_slot != mod_slot && RtC.mrt_is_entered() == 0i32
+                if need_peer {
+                    let dom: u32 = RtC.mrt_active_domain()
+                    RtC.mrt_state_unlock()
+                    if RtC.mrt_slot_lock_ipc(tg.mod_slot) != 0i32 {
+                        RtC.mrt_state_lock()
+                        if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+                            rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+                        }
+                        let pc: u64 = RtC.mrt_slot_caps_get(tg.mod_slot)
+                        let sc: u64 = pc & allowed_svc
+                        if sc != pc { RtC.mrt_slot_caps_set(tg.mod_slot, sc, RtC.mrt_slot_flags_get(tg.mod_slot)) }
+                        RtC.mrt_state_unlock()
+                        let _cr: i64 = provide { LoaderDyn = LiveLoaderDyn } {
+                            LoaderDyn.call(tg.dyn_slot, wire.BMOD_OP_EXT_HOOK, payload_ptr, tg.ext_a1, mut trap_buf)
+                        }
+                        RtC.mrt_state_lock()
+                        if sc != pc { RtC.mrt_slot_caps_set(tg.mod_slot, pc, RtC.mrt_slot_flags_get(tg.mod_slot)) }
+                        RtC.mrt_state_unlock()
+                        RtC.mrt_slot_unlock_ipc(tg.mod_slot)
+                    }
+                    RtC.mrt_state_lock()
+                    if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+                        rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+                    }
+                } else {
+                    let pc: u64 = RtC.mrt_slot_caps_get(tg.mod_slot)
+                    let sc: u64 = pc & allowed_svc
+                    if sc != pc { RtC.mrt_slot_caps_set(tg.mod_slot, sc, oflags) }
+                    let _cr: i64 = provide { LoaderDyn = LiveLoaderDyn } {
+                        LoaderDyn.call(tg.dyn_slot, wire.BMOD_OP_EXT_HOOK, payload_ptr, tg.ext_a1, mut trap_buf)
+                    }
+                    if sc != pc { RtC.mrt_slot_caps_set(tg.mod_slot, pc, RtC.mrt_slot_flags_get(tg.mod_slot)) }
+                }
+                let already: bool = {
+                    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                    defer rt_box_put<HostBridge>(bh, move b_bx)
+                    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                    if trap_buf[0u64] != 0u8 {
+                        b_sl[0u64].craft_block.craft_matched = false
+                    }
+                    b_sl[0u64].craft_block.craft_matched
+                }
+                if already { break }
+            }
+            ti += 1u64
+        }
+        let (matched, has_rem, res, rem): (bool, bool, marrow.StackHandle, [marrow.StackHandle; 9]) = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let m: bool = b_sl[0u64].craft_block.craft_matched
+            let hr: bool = b_sl[0u64].craft_block.craft_has_rem
+            let r0: marrow.StackHandle = b_sl[0u64].craft_block.craft_result
+            let rm: [marrow.StackHandle; 9] = b_sl[0u64].craft_block.craft_rem
+            b_sl[0u64].craft_block.craft_active = false
+            b_sl[0u64].craft_block.craft_matched = false
+            b_sl[0u64].craft_block.craft_has_rem = false
+            b_sl[0u64].active_mod_slot = prev_slot
+            (m, hr, r0, rm)
+        }
+        if matched && res.key.bits != 0u64 && res.amount > 0i64 {
+            out[0u64] = 1u8
+            let _e0: bool = marrow.encode_craft_stack(mut out[8u64..24u64], res)
+            if has_rem {
+                let rr: u64 = 0u64
+                while rr < th.to_u64() {
+                    let cc: u64 = 0u64
+                    while cc < tw.to_u64() {
+                        let dst_idx: u64 = (top + rr) * w.to_u64() + (left + cc)
+                        let doff: u64 = 24u64 + dst_idx * 16u64
+                        let _er: bool = marrow.encode_craft_stack(mut out[doff..(doff + 16u64)], rem[rr * tw.to_u64() + cc])
+                        cc += 1u64
+                    }
+                    rr += 1u64
+                }
+            }
+            return .Some(svc_reply_bytes(out_ptr, out_cap, out))
+        }
+        ri += 1u64
+    }
+    .Some(svc_reply_bytes(out_ptr, out_cap, out))
+}

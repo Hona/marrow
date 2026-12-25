@@ -69,6 +69,7 @@ public final class Mc264Hooks {
     public static final String TOOLTIP_BRIDGE = "com/marrow/mc264/Mc264TooltipBridge";
     public static final String GUI_GRAPHICS_TOOLTIP_ACCESS = "com/marrow/hostcore/GuiGraphicsTooltipAccess";
     public static final String ENTITY_INSPECT = "com/marrow/mc264/Mc264EntityInspect";
+    public static final String CRAFT_BLOCK_OPS = "com/marrow/mc264/Mc264CraftBlockOps";
 
     public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
@@ -129,6 +130,10 @@ public final class Mc264Hooks {
         "net/minecraft/world/level/block/entity/HopperBlockEntity";
     public static final String CLS_DISPENSER_BLOCK_ENTITY =
         "net/minecraft/world/level/block/entity/DispenserBlockEntity";
+    public static final String CLS_DISPENSER_BLOCK = "net/minecraft/world/level/block/DispenserBlock";
+    public static final String CLS_BLOCK_ENTITY_TYPE = "net/minecraft/world/level/block/entity/BlockEntityType";
+    public static final String CLS_FIRE_BLOCK = "net/minecraft/world/level/block/FireBlock";
+    public static final String CLS_CAMPFIRE_BLOCK = "net/minecraft/world/level/block/CampfireBlock";
     public static final String CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY =
         "net/minecraft/world/level/block/entity/ChiseledBookShelfBlockEntity";
     public static final String CLS_LIST_BACKED_CONTAINER =
@@ -1046,6 +1051,47 @@ public final class Mc264Hooks {
                 ADAPTER, "onPlayerRespawn",
                 "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/level/ServerPlayer;Z)Lnet/minecraft/server/level/ServerPlayer;",
                 Arg.aload(1), Arg.iload(2))
+        )),
+        Map.entry(CLS_DISPENSER_BLOCK, List.of(
+            Hook.redirectInvoke(
+                "dispenseFrom",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;)V",
+                InvokeMatch.first(
+                    "net/minecraft/core/dispenser/DispenseBehavior",
+                    "dispense",
+                    "(Ljava/lang/Iterable;Lnet/minecraft/core/dispenser/BlockSource;Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/item/ItemStack;"),
+                CRAFT_BLOCK_OPS, "onDispenseBehavior",
+                "(Ljava/lang/Iterable;Lnet/minecraft/core/dispenser/BlockSource;Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/item/ItemStack;")
+        )),
+        Map.entry(CLS_BLOCK_ENTITY_TYPE, List.of(
+            Hook.tailFilterReturn(
+                "isValid",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                CRAFT_BLOCK_OPS, "filterBlockEntityValid",
+                "(ZLnet/minecraft/world/level/block/entity/BlockEntityType;Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_FIRE_BLOCK, List.of(
+            Hook.tailFilterReturn(
+                "getIgniteOdds",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)I",
+                CRAFT_BLOCK_OPS, "filterFireIgniteOdds",
+                "(ILnet/minecraft/world/level/block/state/BlockState;)I",
+                Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "getBurnOdds",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)I",
+                CRAFT_BLOCK_OPS, "filterFireBurnOdds",
+                "(ILnet/minecraft/world/level/block/state/BlockState;)I",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_CAMPFIRE_BLOCK, List.of(
+            Hook.tailFilterReturn(
+                "isSmokeSource",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                CRAFT_BLOCK_OPS, "filterCampfireSmokeSource",
+                "(ZLnet/minecraft/world/level/block/state/BlockState;)Z",
+                Arg.aload(1))
         )),
         Map.entry(CLS_CREATIVE_MODE_TAB, List.of(
             Hook.tail(

@@ -297,6 +297,9 @@ priv fn fuse_validate_recipe_json(pack_path: str, raw: [u8], mc_code: u32) -> Ve
             return out
         },
     }
+    if rtype == "marrow:custom_crafting" && is_26 {
+        return out
+    }
     if fuse_is_non_minecraft_id(rtype) {
         fuse_push_diag(mut out, pack_path, "custom recipe type '${rtype}' will not be loaded as a vanilla recipe", false)
         return out

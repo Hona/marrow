@@ -4893,6 +4893,77 @@ public final class HostCoreRuntimeTest {
             checkEq(-3L, ContainerTransfer.applyDelta(kView, new int[] { 0, 1, 2 }, -10L, 1, false), "keepPerSlot commit leaves 1/slot");
             check(kCounts[0] == 1 && kCounts[1] == 1 && kCounts[2] == 1, "keepPerSlot left exactly 1 in each slot");
             checkEq(5, HostCoreRuntime.EXT_HOOK_ID_PORT_IO, "EXT_HOOK_ID_PORT_IO == 5");
+            // Pillar E PR 3: EXT_HOOK_IDs, BLK_* 13..17, CRF1/BEV1, mining overrides, sign BlockBaseAssets.
+            checkEq(6, HostCoreRuntime.EXT_HOOK_ID_CRAFT_EVAL, "EXT_HOOK_ID_CRAFT_EVAL == 6");
+            checkEq(7, HostCoreRuntime.EXT_HOOK_ID_BLOCK_EVENT, "EXT_HOOK_ID_BLOCK_EVENT == 7");
+            check(McntDefs.BLK_FACE_CLICKED_OUTWARD == (1 << 13)
+                && McntDefs.BLK_NO_SUFFOCATE == (1 << 14)
+                && McntDefs.BLK_NO_REDSTONE_CONDUCT == (1 << 15)
+                && McntDefs.BLK_ALWAYS_WATERLOGGED == (1 << 16)
+                && McntDefs.BLK_DISPENSER_TARGET == (1 << 17), "PR 3 BLK_* bits 13..17");
+            check(McntDefs.BLOCK_BASE_MAX == 15
+                && McntDefs.blockBaseUsesOf(McntDefs.BLOCK_BASE_STANDING_SIGN)
+                && !McntDefs.blockBaseRefsBlock(McntDefs.BLOCK_BASE_STANDING_SIGN)
+                && McntDefs.blockBaseRefsBlock(McntDefs.BLOCK_BASE_WALL_SIGN)
+                && McntDefs.blockBaseRefsBlock(McntDefs.BLOCK_BASE_WALL_HANGING_SIGN)
+                && McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_STANDING_SIGN, 0x80, 0)
+                && !McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_STANDING_SIGN, 0x90, 0)
+                && !McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_WALL_SIGN, 0x80, 0),
+                "MBLB sign helpers");
+            {
+                OffHeapRegion crf = new HeapRegion(0x1000L, HostCallCodec.CRAFT_EVAL_MAILBOX_BYTES);
+                HostCallCodec.writeCraftEvalRequest(crf, 0xCAFE1234L, 2, 1, new HostCallCodec.CraftStack[] {
+                    new HostCallCodec.CraftStack(11L, 1, 0),
+                    new HostCallCodec.CraftStack(22L, 1, 5),
+                });
+                check(!HostCallCodec.readCraftEvalResult(crf, 2).matched(), "CRF1 default NO_MATCH");
+                crf.putByte(10L, (byte) HostCallCodec.CRAFT_STATUS_MATCHED);
+                crf.putByte(11L, (byte) 1);
+                crf.putLongLE(HostCallCodec.CRAFT_OUT_RESULT_OFF, 33L);
+                crf.putIntLE(HostCallCodec.CRAFT_OUT_RESULT_OFF + 8L, 3);
+                crf.putIntLE(HostCallCodec.CRAFT_OUT_RESULT_OFF + 12L, 7);
+                crf.putLongLE(HostCallCodec.CRAFT_OUT_REM_OFF + 16L, 22L);
+                crf.putIntLE(HostCallCodec.CRAFT_OUT_REM_OFF + 24L, 1);
+                crf.putIntLE(HostCallCodec.CRAFT_OUT_REM_OFF + 28L, 5);
+                HostCallCodec.CraftEvalResult cr = HostCallCodec.readCraftEvalResult(crf, 2);
+                check(cr.matched() && cr.hasRemainders() && cr.result().itemHash() == 33L && cr.result().count() == 3
+                    && cr.remainders()[0].isEmpty() && cr.remainders()[1].itemHash() == 22L, "CRF1 round-trip");
+            }
+            {
+                OffHeapRegion bev = new HeapRegion(0x2000L, HostCallCodec.BLOCK_EVENT_MAILBOX_BYTES);
+                HostCallCodec.writeBlockEventRequest(bev, HostCallCodec.BEV_DISPENSE, 2, 4, 0, 0,
+                    0, 1, 64, 2, 1, 64, 3, 5, 99, 0x99L, 0L, 0x77L, 1, 0);
+                check(!HostCallCodec.readBlockEventReply(bev).cancelled(), "BEV1 default PASS");
+                bev.putIntLE(104L, HostCallCodec.BEV_REPLY_CANCEL | HostCallCodec.BEV_REPLY_SILENT);
+                bev.putIntLE(108L, 2);
+                bev.putIntLE(112L, 1);
+                bev.putIntLE(116L, 1);
+                HostCallCodec.BlockEventReply br = HostCallCodec.readBlockEventReply(bev);
+                check(br.cancelled() && br.silent() && br.damage() == 2 && br.shrink() == 1, "BEV1 round-trip");
+            }
+            McntDefs.BlockDef signBd = new McntDefs.BlockDef(
+                0, "mymod:canvas_sign", Xxh64.hash("mymod:canvas_sign"), 1.0f, 1.0f, 0, 0, 0,
+                McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_STANDING_SIGN, 0, "mymod:canvas", 0x80));
+            checkEq(0, signBd.base().defaultTextColorId(), "sign defaultTextColorId white=0");
+            java.util.Map<String, String> sa = BlockBaseAssets.synthesizeClientAssets(
+                signBd, java.util.Set.of("textures/block/canvas_sign.png", "textures/item/canvas_sign.png"));
+            check(sa.containsKey("blockstates/canvas_sign.json")
+                && sa.containsKey("models/block/canvas_sign_rot_0.json")
+                && sa.containsKey("models/block/canvas_sign_rot_3.json")
+                && sa.containsKey("items/canvas_sign.json"), "sign client assets synthesized");
+            java.util.Map<String, String> stags = BlockBaseAssets.synthesizeDefaultTags(
+                java.util.List.of(signBd), java.util.Set.of("mymod:canvas_sign"));
+            check(stags.containsKey("tags/block/standing_signs.json")
+                && stags.containsKey("tags/item/signs.json"), "sign default tags synthesized");
+            srvRt.setBlockMiningOverride(0xBEEFL, new HostCoreRuntime.BlockMiningOverride(-1.0f, 2, 1, true, true));
+            check(srvRt.getBlockMiningOverride(0xBEEFL).hardness() == -1.0f, "block mining override set");
+            srvRt.setPosMiningOverride(0, 3, 64, 4, new HostCoreRuntime.PosMiningOverride(0.0f, 2, true));
+            check(srvRt.getPosMiningOverride(0, 3, 64, 4).speedMult() == 0.0f, "pos mining override set");
+            srvRt.setPosMiningOverride(0, 3, 64, 4, null);
+            check(srvRt.getPosMiningOverride(0, 3, 64, 4) == null, "pos mining override cleared");
+            srvRt.setBlockMiningOverride(0xBEEFL, null);
+            check(srvRt.getBlockMiningOverride(0xBEEFL) == null, "block mining override cleared");
 
             OffHeapRegion mirrorReg = srvRt.redstoneMirrorRing();
             OffHeapRegion actionReg = srvRt.redstoneActionRing();

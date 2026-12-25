@@ -1,0 +1,530 @@
+namespace content
+
+// Optional trailing `MBLX` v1 sparse block-extras table inside `MCNT` v1.
+// Stored at the 8-byte-aligned offset written to `TBL_DAMAGE_TYPE` directory entry `+12` (`0x0BC`)
+// when `CONTENT_FLAG_BLOCK_EXTRAS` (`1 << 13`) is set. Keeps `STRIDE_BLOCK = 48` unchanged and
+// emits zero bytes when no block declares extras.
+
+/// Byte offset of the `MBLX` extension offset field inside `MCNT` (`TBL_DAMAGE_TYPE` dir `+12`, `0x0BC`).
+priv const MCNT_MBLX_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_DAMAGE_TYPE * MCNT_DIR_ENTRY_BYTES + 12u64
+
+/// `MBLX` flag: enable `Properties.randomTicks()` and dispatch `.BlockEvent` (`BEV_RANDOM_TICK`).
+pub const MBLX_RANDOM_TICKS: u32 = 1u32 << 0u32
+/// `MBLX` flag: implement vanilla `BonemealableBlock` and dispatch `.BlockEvent` (`BEV_BONEMEAL_CHECK` / `BEV_BONEMEAL_APPLY`).
+pub const MBLX_BONEMEALABLE: u32 = 1u32 << 1u32
+/// `MBLX` flag: dispatch `.BlockEvent` (`BEV_STEP_ON`) when an entity walks on this block on the server.
+pub const MBLX_STEP_ON_EVENT: u32 = 1u32 << 2u32
+/// `MBLX` flag: dispatch cancellable `.BlockEvent` (`BEV_PLACE_CHECK`) from server-side `getStateForPlacement`.
+pub const MBLX_PLACE_CHECK: u32 = 1u32 << 3u32
+/// `MBLX` flag: apply normal `1.0x` fall damage when the landing entity is suppressing bounce (sneaking), like `SlimeBlock`.
+pub const MBLX_BOUNCE_SUPPRESS_FALL: u32 = 1u32 << 4u32
+/// `MBLX` flag: treat this block as a campfire signal-smoke source (like `minecraft:hay_block`).
+pub const MBLX_CAMPFIRE_SIGNAL_SMOKE: u32 = 1u32 << 5u32
+/// Bitmask of all defined `MBLX_*` flags.
+pub const MBLX_FLAGS_MASK: u32 = (1u32 << 6u32) - 1u32
+
+/// `BlockExtras.push_reaction`: keep the default `MarrowBlock` rule (`IMMOVEABLE` unless `BLK_TICKLESS`).
+pub const PUSH_DEFAULT: u8 = 0u8
+/// `BlockExtras.push_reaction`: vanilla `PushReaction.PUSH_PULL` (normal piston push and pull).
+pub const PUSH_PULL: u8 = 1u8
+/// `BlockExtras.push_reaction`: vanilla `PushReaction.POPPED` (break and drop when pushed).
+pub const PUSH_POPPED: u8 = 2u8
+/// `BlockExtras.push_reaction`: vanilla `PushReaction.IMMOVEABLE` (cannot be pushed or pulled).
+pub const PUSH_IMMOVEABLE: u8 = 3u8
+/// `BlockExtras.push_reaction`: vanilla `PushReaction.IGNORE_ENTITY`.
+pub const PUSH_IGNORE_ENTITY: u8 = 4u8
+/// `BlockExtras.push_reaction`: vanilla `PushReaction.PUSH` (push-only, cannot be pulled).
+pub const PUSH_ONLY: u8 = 5u8
+/// Highest valid `PUSH_*` value.
+pub const PUSH_REACTION_MAX: u8 = 5u8
+
+/// `BlockExtras.offset_type`: no positional visual offset.
+pub const OFFSET_NONE: u8 = 0u8
+/// `BlockExtras.offset_type`: vanilla `OffsetType.XZ` (flowers, wild crops, shrubs).
+pub const OFFSET_XZ: u8 = 1u8
+/// `BlockExtras.offset_type`: vanilla `OffsetType.XYZ` (tall grass, ferns).
+pub const OFFSET_XYZ: u8 = 2u8
+/// Highest valid `OFFSET_*` value.
+pub const OFFSET_TYPE_MAX: u8 = 2u8
+
+/// `BlockExtras.support_rule`: no `canSurvive` support requirement.
+pub const SUPPORT_NONE: u8 = 0u8
+/// `BlockExtras.support_rule`: block below must satisfy `BlockState.isSolid()`.
+pub const SUPPORT_SOLID_BELOW: u8 = 1u8
+/// `BlockExtras.support_rule`: block below must match `support_tag` (`"ns:path"` block tag).
+pub const SUPPORT_TAG_BELOW: u8 = 2u8
+/// `BlockExtras.support_rule`: block above must be non-air (`!isAir()`).
+pub const SUPPORT_BLOCK_ABOVE: u8 = 3u8
+/// `BlockExtras.support_rule`: block above must match `support_tag` (`"ns:path"` block tag).
+pub const SUPPORT_TAG_ABOVE: u8 = 4u8
+/// `BlockExtras.support_rule`: block below must have a sturdy `UP` face (`isFaceSturdy(..., Direction.UP)`).
+pub const SUPPORT_STURDY_BELOW: u8 = 5u8
+/// Highest valid `SUPPORT_*` value.
+pub const SUPPORT_RULE_MAX: u8 = 5u8
+
+/// `BlockExtras.partner_rule`: single-block placement (no partner-cell check).
+pub const PARTNER_NONE: u8 = 0u8
+/// `BlockExtras.partner_rule`: require `pos.relative(facing.getCounterClockWise())` replaceable and inside world border.
+pub const PARTNER_CCW_HORIZONTAL: u8 = 1u8
+/// `BlockExtras.partner_rule`: require `pos.relative(facing.getClockWise())` replaceable and inside world border.
+pub const PARTNER_CW_HORIZONTAL: u8 = 2u8
+/// `BlockExtras.partner_rule`: require `pos.relative(facing)` replaceable and inside world border.
+pub const PARTNER_FORWARD_HORIZONTAL: u8 = 3u8
+/// `BlockExtras.partner_rule`: require `pos.relative(facing.getOpposite())` replaceable and inside world border.
+pub const PARTNER_BACK_HORIZONTAL: u8 = 4u8
+/// `BlockExtras.partner_rule`: require `pos.above()` replaceable and within build height.
+pub const PARTNER_ABOVE: u8 = 5u8
+/// Highest valid `PARTNER_*` value.
+pub const PARTNER_RULE_MAX: u8 = 5u8
+
+/// Maximum allowed `bounce_restitution` / `bounce_other` value (`4.0`).
+pub const MBLX_MAX_BOUNCE: f32 = 4.0f32
+
+/// Optional declarative physics, tick, support, flammability, and pick-block extras for a `BlockDef`.
+pub struct BlockExtras {
+    /// Bitmask of `MBLX_*` flags.
+    pub flags: u32
+    /// Piston push reaction (`PUSH_*`, `0` = default).
+    pub push_reaction: u8
+    /// Model offset type (`OFFSET_*`, `0` = none).
+    pub offset_type: u8
+    /// `canSurvive` support rule (`SUPPORT_*`, `0` = none).
+    pub support_rule: u8
+    /// Client- and server-predicted 2-block placement partner check (`PARTNER_*`, `0` = none).
+    pub partner_rule: u8
+    /// `FireBlock` ignite (encouragement) odds (`0` = not flammable).
+    pub fire_ignite: u16
+    /// `FireBlock` burn (flammability) odds (`0` = not flammable).
+    pub fire_burn: u16
+    /// Fall-damage multiplier passed to `Entity.causeFallDamage` (default `1.0`, `0.2` for hay, `0.0` for safety net).
+    pub fall_damage_mult: f32
+    /// Vanilla `26.4.1` `Properties.bounceRestitution` for living entities (`0.0` = no bounce, `1.0` = slime, `0.75` = bed).
+    pub bounce_living: f32
+    /// Optional non-living bounce restitution (`0.0` uses vanilla `26.4.1`'s `bounce_living * 0.8`).
+    pub bounce_other: f32
+    /// Pick-block (`getCloneItemStack`) item `xxh64("ns:path", 0)` (`0` = default block item).
+    pub clone_item_hash: u64
+    /// Block tag ID (`"ns:path"`) required when `support_rule` is `SUPPORT_TAG_BELOW` or `SUPPORT_TAG_ABOVE` (`""` otherwise).
+    pub support_tag: str
+}
+
+/// Returns a default `BlockExtras` matching standard `MarrowBlock` behaviour (not emitted to `MBLX`).
+pub fn block_extras_default() -> BlockExtras {
+    BlockExtras {
+        flags: 0u32,
+        push_reaction: PUSH_DEFAULT,
+        offset_type: OFFSET_NONE,
+        support_rule: SUPPORT_NONE,
+        partner_rule: PARTNER_NONE,
+        fire_ignite: 0u16,
+        fire_burn: 0u16,
+        fall_damage_mult: 1.0f32,
+        bounce_living: 0.0f32,
+        bounce_other: 0.0f32,
+        clone_item_hash: 0u64,
+        support_tag: "",
+    }
+}
+
+/// Decoded sparse `MBLX` v1 record (`48` bytes) pointing into an `MCNT` UTF-8 string pool.
+@derive(Copy, Eq)
+pub struct BlockExtrasEntry {
+    /// Bitmask of `MBLX_*` flags.
+    pub flags: u32
+    /// Piston push reaction (`PUSH_*`).
+    pub push_reaction: u8
+    /// Model offset type (`OFFSET_*`).
+    pub offset_type: u8
+    /// `canSurvive` support rule (`SUPPORT_*`).
+    pub support_rule: u8
+    /// Predicted 2-block placement partner check (`PARTNER_*`).
+    pub partner_rule: u8
+    /// `FireBlock` ignite odds (`0` = not flammable).
+    pub fire_ignite: u16
+    /// `FireBlock` burn odds (`0` = not flammable).
+    pub fire_burn: u16
+    /// Fall-damage multiplier (`f32` IEEE-754 bits stored LE in `MBLX`).
+    pub fall_damage_mult: f32
+    /// Living-entity bounce restitution (`0.0..=4.0`).
+    pub bounce_living: f32
+    /// Non-living-entity bounce restitution (`0.0..=4.0`).
+    pub bounce_other: f32
+    /// Pick-block item `xxh64("ns:path", 0)` (`0` = default).
+    pub clone_item_hash: u64
+    /// Byte offset of UTF-8 `support_tag` in the `MCNT` string pool (`0` when unused).
+    pub support_tag_off: u32
+    /// Byte length of UTF-8 `support_tag` in the `MCNT` string pool (`0` when unused).
+    pub support_tag_len: u32
+}
+
+@derive(Copy)
+priv struct BlockExtrasStaged {
+    pub block_seq: u64
+    pub flags: u32
+    pub push_reaction: u8
+    pub offset_type: u8
+    pub support_rule: u8
+    pub partner_rule: u8
+    pub fire_ignite: u16
+    pub fire_burn: u16
+    pub fall_damage_mult: f32
+    pub bounce_living: f32
+    pub bounce_other: f32
+    pub clone_item_hash: u64
+    pub support_tag_sid: u32
+}
+
+@derive(Copy)
+priv struct MblxBuildEntry {
+    pub block_idx: u32
+    pub entry: BlockExtrasEntry
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mblx_support_uses_tag(rule: u8) -> bool {
+    rule == SUPPORT_TAG_BELOW || rule == SUPPORT_TAG_ABOVE
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mblx_f32_finite(v: f32) -> bool {
+    let bits: u32 = v.to_bits()
+    (bits & 0x7F80_0000u32) != 0x7F80_0000u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mblx_fields_valid(
+    flags: u32,
+    push_reaction: u8,
+    offset_type: u8,
+    support_rule: u8,
+    partner_rule: u8,
+    fall_damage_mult: f32,
+    bounce_living: f32,
+    bounce_other: f32,
+) -> bool {
+    if (flags & (~MBLX_FLAGS_MASK)) != 0u32 { return false }
+    if push_reaction > PUSH_REACTION_MAX { return false }
+    if offset_type > OFFSET_TYPE_MAX { return false }
+    if support_rule > SUPPORT_RULE_MAX { return false }
+    if partner_rule > PARTNER_RULE_MAX { return false }
+    if !mblx_f32_finite(fall_damage_mult) || fall_damage_mult < 0.0f32 { return false }
+    if !mblx_f32_finite(bounce_living) || bounce_living < 0.0f32 || bounce_living > MBLX_MAX_BOUNCE { return false }
+    if !mblx_f32_finite(bounce_other) || bounce_other < 0.0f32 || bounce_other > MBLX_MAX_BOUNCE { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mblx_is_default(st: BlockExtrasStaged) -> bool {
+    st.flags == 0u32
+        && st.push_reaction == PUSH_DEFAULT
+        && st.offset_type == OFFSET_NONE
+        && st.support_rule == SUPPORT_NONE
+        && st.partner_rule == PARTNER_NONE
+        && st.fire_ignite == 0u16
+        && st.fire_burn == 0u16
+        && st.fall_damage_mult.to_bits() == 1.0f32.to_bits()
+        && st.bounce_living.to_bits() == 0.0f32.to_bits()
+        && st.bounce_other.to_bits() == 0.0f32.to_bits()
+        && st.clone_item_hash == 0u64
+        && st.support_tag_sid == EMPTY_STR_ID
+}
+
+priv fn stage_block_extras(mut b: ContentPackBuilder, seq: u64, ex: BlockExtras) {
+    let tag_sid: u32 = if ex.support_tag.len() > 0u64 {
+        intern_string(mut b.pool_strs, mut b.pool_map, ex.support_tag)
+    } else {
+        EMPTY_STR_ID
+    }
+    b.block_extras.push(BlockExtrasStaged {
+        block_seq: seq,
+        flags: ex.flags,
+        push_reaction: ex.push_reaction,
+        offset_type: ex.offset_type,
+        support_rule: ex.support_rule,
+        partner_rule: ex.partner_rule,
+        fire_ignite: ex.fire_ignite,
+        fire_burn: ex.fire_burn,
+        fall_damage_mult: ex.fall_damage_mult,
+        bounce_living: ex.bounce_living,
+        bounce_other: ex.bounce_other,
+        clone_item_hash: ex.clone_item_hash,
+        support_tag_sid: tag_sid,
+    })
+}
+
+/// Sets or replaces the optional `MBLX` `BlockExtras` on the most recently added block matching `ns:path`.
+///
+/// Returns `true` if a matching block was updated, or `false` if no such block exists.
+/// Invalid flags, enums, floats, or `support_tag` IDs fail `finish_checked` with `.MalformedPacket`.
+pub fn ContentPackBuilder.set_block_extras(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    extras: BlockExtras,
+) -> bool {
+    if find_latest_block_seq(b, ns, path) is .Some(seq) {
+        stage_block_extras(mut b, seq, extras)
+        return true
+    }
+    false
+}
+
+priv fn append_mblx_table(
+    b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    pool_view: [u8],
+    mut out: std.bytes.Bytes,
+) -> Result<u32, ContentError> {
+    let blk_len: u64 = b.blocks.len()
+    let ex_n: u64 = b.block_extras.len()
+    if blk_len == 0u64 || ex_n == 0u64 {
+        return .Ok(0u32)
+    }
+    let latest: Vec<u64> = Vec.filled<u64>(blk_len, 0u64)
+    let i: u64 = 0u64
+    while i < ex_n {
+        let sq: u64 = b.block_extras[i].block_seq
+        if sq < blk_len {
+            latest[sq] = i + 1u64
+        }
+        i += 1u64
+    }
+    let entries: Vec<MblxBuildEntry> = Vec.new<MblxBuildEntry>()
+    let bi: u64 = 0u64
+    while bi < blk_len {
+        let sq: u64 = b.blocks[bi].seq
+        let slot: u64 = latest[sq]
+        if slot > 0u64 {
+            let st: BlockExtrasStaged = b.block_extras[slot - 1u64]
+            if !mblx_fields_valid(
+                st.flags, st.push_reaction, st.offset_type, st.support_rule, st.partner_rule,
+                st.fall_damage_mult, st.bounce_living, st.bounce_other,
+            ) {
+                return .Err(.MalformedPacket)
+            }
+            let tag_sp: StrSpan = if st.support_tag_sid != EMPTY_STR_ID {
+                resolve_span(spans, st.support_tag_sid)
+            } else {
+                StrSpan { off: 0u32, len: 0u32 }
+            }
+            if mblx_support_uses_tag(st.support_rule) {
+                if tag_sp.len == 0u32 {
+                    return .Err(.MalformedPacket)
+                }
+                let ts: [u8] = pool_view[tag_sp.off.to_u64()..tag_sp.off.to_u64() + tag_sp.len.to_u64()]
+                if !is_valid_block_id(ts) {
+                    return .Err(.MalformedPacket)
+                }
+            } else if st.support_tag_sid != EMPTY_STR_ID {
+                return .Err(.MalformedPacket)
+            }
+            if !mblx_is_default(st) {
+                entries.push(MblxBuildEntry {
+                    block_idx: bi.to_u32(),
+                    entry: BlockExtrasEntry {
+                        flags: st.flags,
+                        push_reaction: st.push_reaction,
+                        offset_type: st.offset_type,
+                        support_rule: st.support_rule,
+                        partner_rule: st.partner_rule,
+                        fire_ignite: st.fire_ignite,
+                        fire_burn: st.fire_burn,
+                        fall_damage_mult: st.fall_damage_mult,
+                        bounce_living: st.bounce_living,
+                        bounce_other: st.bounce_other,
+                        clone_item_hash: st.clone_item_hash,
+                        support_tag_off: tag_sp.off,
+                        support_tag_len: tag_sp.len,
+                    },
+                })
+            }
+        }
+        bi += 1u64
+    }
+    if entries.len() == 0u64 {
+        return .Ok(0u32)
+    }
+    pad_8(mut out)
+    if out.len() > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let off: u32 = out.len().to_u32()
+    out.push_u32_le(BLOCK_EXTRAS_MAGIC)
+    out.push_u32_le(entries.len().to_u32())
+    out.push_u32_le(STRIDE_BLOCK_EXTRAS)
+    out.push_u32_le(BLOCK_EXTRAS_VERSION)
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let me: MblxBuildEntry = entries[ei]
+        let e: BlockExtrasEntry = me.entry
+        out.push_u32_le(me.block_idx)
+        out.push_u32_le(e.flags)
+        out.push_byte(e.push_reaction)
+        out.push_byte(e.offset_type)
+        out.push_byte(e.support_rule)
+        out.push_byte(e.partner_rule)
+        out.push_u16_le(e.fire_ignite)
+        out.push_u16_le(e.fire_burn)
+        out.push_u32_le(e.fall_damage_mult.to_bits())
+        out.push_u32_le(e.bounce_living.to_bits())
+        out.push_u32_le(e.bounce_other.to_bits())
+        out.push_u32_le(0u32)
+        out.push_u64_le(e.clone_item_hash)
+        out.push_u32_le(e.support_tag_off)
+        out.push_u32_le(e.support_tag_len)
+        ei += 1u64
+    }
+    .Ok(off)
+}
+
+priv fn validate_mblx_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, TableSpan), ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MBLX_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & MCNT_ALIGN_MASK) != 0u64
+        || ext_off > layout.total
+        || BLOCK_EXTRAS_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != BLOCK_EXTRAS_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let entry_count: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    let version: u32 = wire.get_u32_le(raw, ext_off + 12u64)
+    if stride != STRIDE_BLOCK_EXTRAS {
+        return .Err(.BadStride)
+    }
+    if version != BLOCK_EXTRAS_VERSION {
+        return .Err(.BadVersion)
+    }
+    let s64: u64 = STRIDE_BLOCK_EXTRAS.to_u64()
+    let rem: u64 = layout.total - ext_off - BLOCK_EXTRAS_HEADER_BYTES
+    if entry_count > layout.blk_count || entry_count > rem / s64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let entries_off: u64 = ext_off + BLOCK_EXTRAS_HEADER_BYTES
+    let end_off: u64 = entries_off + entry_count * s64
+    .Ok((ext_off, end_off, TableSpan { off: entries_off, count: entry_count, stride: s64 }))
+}
+
+priv fn validate_mblx_body(raw: [u8], layout: DirLayout, span: TableSpan) -> Result<(), ContentError> {
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let prev_blk: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.count {
+        let rec: u64 = span.off + i * span.stride
+        let cur_blk: u64 = wire.get_u32_le(raw, rec).to_u64()
+        if cur_blk >= layout.blk_count || (i > 0u64 && cur_blk <= prev_blk) {
+            return .Err(.TableOutOfBounds)
+        }
+        let flags: u32 = wire.get_u32_le(raw, rec + 4u64)
+        let push_r: u8 = raw[rec + 8u64]
+        let off_t: u8 = raw[rec + 9u64]
+        let sup_r: u8 = raw[rec + 10u64]
+        let part_r: u8 = raw[rec + 11u64]
+        let fall_m: f32 = f32.from_bits(wire.get_u32_le(raw, rec + 16u64))
+        let b_liv: f32 = f32.from_bits(wire.get_u32_le(raw, rec + 20u64))
+        let b_oth: f32 = f32.from_bits(wire.get_u32_le(raw, rec + 24u64))
+        let rsv: u32 = wire.get_u32_le(raw, rec + 28u64)
+        let tag_off: u64 = wire.get_u32_le(raw, rec + 40u64).to_u64()
+        let tag_len: u64 = wire.get_u32_le(raw, rec + 44u64).to_u64()
+        if rsv != 0u32 || !mblx_fields_valid(flags, push_r, off_t, sup_r, part_r, fall_m, b_liv, b_oth) {
+            return .Err(.MalformedPacket)
+        }
+        if mblx_support_uses_tag(sup_r) {
+            if tag_len == 0u64 {
+                return .Err(.MalformedPacket)
+            }
+            match check_pool_span(raw, po, pl, tag_off, tag_len) {
+                .Err { error } => return .Err(error),
+                .Ok { value } => { let _ = value },
+            }
+            if !is_valid_block_id(raw[po + tag_off..po + tag_off + tag_len]) {
+                return .Err(.MalformedPacket)
+            }
+        } else if tag_off != 0u64 || tag_len != 0u64 {
+            return .Err(.MalformedPacket)
+        }
+        prev_blk = cur_blk
+        i += 1u64
+    }
+    .Ok(())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup_mblx_entry(raw: [u8], span: TableSpan, block_idx: u32) -> Option<BlockExtrasEntry> {
+    let lo: u64 = 0u64
+    let hi: u64 = span.count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let rec: u64 = span.off + mid * span.stride
+        let cur: u32 = wire.get_u32_le(raw, rec)
+        if cur < block_idx {
+            lo = mid + 1u64
+        } else if cur > block_idx {
+            hi = mid
+        } else {
+            return .Some(BlockExtrasEntry {
+                flags: wire.get_u32_le(raw, rec + 4u64),
+                push_reaction: raw[rec + 8u64],
+                offset_type: raw[rec + 9u64],
+                support_rule: raw[rec + 10u64],
+                partner_rule: raw[rec + 11u64],
+                fire_ignite: wire.get_u16_le(raw, rec + 12u64),
+                fire_burn: wire.get_u16_le(raw, rec + 14u64),
+                fall_damage_mult: f32.from_bits(wire.get_u32_le(raw, rec + 16u64)),
+                bounce_living: f32.from_bits(wire.get_u32_le(raw, rec + 20u64)),
+                bounce_other: f32.from_bits(wire.get_u32_le(raw, rec + 24u64)),
+                clone_item_hash: wire.get_u64_le(raw, rec + 32u64),
+                support_tag_off: wire.get_u32_le(raw, rec + 40u64),
+                support_tag_len: wire.get_u32_le(raw, rec + 44u64),
+            })
+        }
+    }
+    .None
+}
+
+/// Returns the optional `MBLX` `BlockExtrasEntry` for sorted `TBL_BLOCK` index `block_idx` in `O(log N)`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.block_extras(v: ContentPackView, raw: [u8], block_idx: u32) -> Option<BlockExtrasEntry> {
+    if raw.len() < v.total_bytes {
+        return .None
+    }
+    lookup_mblx_entry(raw, v.block_extras, block_idx)
+}
+
+/// Returns the number of sparse `MBLX` block-extras entries stored in this pack.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.block_extras_count(v: ContentPackView) -> u32 {
+    v.block_extras.count.to_u32()
+}
+
+/// Returns the number of sparse `MBLX` block-extras entries in `raw`, or `0` when absent or invalid.
+pub fn block_extras_count(raw: [u8]) -> u32 {
+    match ContentPackView.open_fast(raw) {
+        .Ok { value } => value.block_extras_count(),
+        .Err { .. } => 0u32,
+    }
+}
+
+/// Looks up the optional `MBLX` `BlockExtrasEntry` for block `id_hash` in `raw`.
+pub fn find_block_extras_by_hash(raw: [u8], hash: u64) -> Option<BlockExtrasEntry> {
+    let v: ContentPackView = match ContentPackView.open_fast(raw) {
+        .Ok { value } => value,
+        .Err { .. } => return .None,
+    }
+    let sp: TableSpan = TableSpan {
+        off: v.tab_off[TBL_BLOCK].to_u64(),
+        count: v.tab_count[TBL_BLOCK].to_u64(),
+        stride: v.tab_stride[TBL_BLOCK].to_u64(),
+    }
+    if sp.count == 0u64 {
+        return .None
+    }
+    if lower_bound_hash(raw, sp, hash) is .Some(idx) {
+        return v.block_extras(raw, idx)
+    }
+    .None
+}

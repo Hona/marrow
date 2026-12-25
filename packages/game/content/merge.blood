@@ -64,7 +64,28 @@ priv fn copy_block(
         } else {
             ""
         }
-        stage_block_base(mut b, seq, be.kind, be.flags, of_id)
+        stage_block_base_param(mut b, seq, be.kind, be.flags, be.param, of_id)
+    }
+    if view.block_extras(raw, block_idx) is .Some(ex) {
+        let tag_id: str = if ex.support_tag_len > 0u32 {
+            pool_text(view, raw, ex.support_tag_off, ex.support_tag_len)
+        } else {
+            ""
+        }
+        stage_block_extras(mut b, seq, BlockExtras {
+            flags: ex.flags,
+            push_reaction: ex.push_reaction,
+            offset_type: ex.offset_type,
+            support_rule: ex.support_rule,
+            partner_rule: ex.partner_rule,
+            fire_ignite: ex.fire_ignite,
+            fire_burn: ex.fire_burn,
+            fall_damage_mult: ex.fall_damage_mult,
+            bounce_living: ex.bounce_living,
+            bounce_other: ex.bounce_other,
+            clone_item_hash: ex.clone_item_hash,
+            support_tag: tag_id,
+        })
     }
 }
 

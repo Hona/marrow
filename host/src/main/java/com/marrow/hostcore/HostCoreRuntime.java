@@ -420,6 +420,12 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the reusable 4 KiB {@code PIO1} v1 port-IO mailbox region. */
     public static final String CFG_PORT_IO_REGION = "marrow.port_io_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable 512 B {@code CRF1} v1 craft-eval mailbox. */
+    public static final String CFG_CRAFT_EVAL_REGION = "marrow.craft_eval_region";
+
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable 256 B {@code BEV1} v1 block-event mailbox. */
+    public static final String CFG_BLOCK_EVENT_REGION = "marrow.block_event_region";
+
     /** {@code MTAG} v1 header flag indicating a contiguous UTF-8 tag-name trailer after {@code members}. */
     public static final int MTAG_FLAG_NAMES = 1 << 3;
 
@@ -605,6 +611,12 @@ public final class HostCoreRuntime {
 
     /** 1-based extended hook ID for server-side {@code .PortIo} ({@code on_port_io}) and host {@code PIO1} bridge. */
     public static final int EXT_HOOK_ID_PORT_IO = 5;
+
+    /** 1-based extended hook ID for server-side {@code .CraftEval} ({@code on_craft_eval}) and host {@code CRF1} bridge. */
+    public static final int EXT_HOOK_ID_CRAFT_EVAL = 6;
+
+    /** 1-based extended hook ID for server-side {@code .BlockEvent} ({@code on_block_event}) and host {@code BEV1} bridge. */
+    public static final int EXT_HOOK_ID_BLOCK_EVENT = 7;
 
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
@@ -1181,6 +1193,12 @@ public final class HostCoreRuntime {
         new ConcurrentHashMap<RedstonePos, Long>();
     private final ConcurrentHashMap<RedstonePos, Integer> modItemPorts =
         new ConcurrentHashMap<RedstonePos, Integer>();
+    /** Runtime per-block-type {@code MarrowBlock.getDestroyProgress} override. */
+    public record BlockMiningOverride(float hardness, int minToolTier, int minPermLevel, boolean hasTier, boolean hasPerm) {}
+    /** Runtime per-position {@code MarrowBlock.getDestroyProgress} override. */
+    public record PosMiningOverride(float speedMult, int minPermLevel, boolean hasPerm) {}
+    private final ConcurrentHashMap<Long, BlockMiningOverride> blockMiningOverrides = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<RedstonePos, PosMiningOverride> posMiningOverrides = new ConcurrentHashMap<>();
     private record ComparatorEntry(int level, int defId) {}
     private final Object comparatorLock = new Object();
     private final java.util.HashMap<RedstonePos, ComparatorEntry> emittedComparator =
@@ -1201,6 +1219,8 @@ public final class HostCoreRuntime {
     private final RetainedRegion eventHitRegion = new RetainedRegion(CFG_EVENT_HIT_REGION, "EVENT_HIT");
     private final RetainedRegion lootMailboxRegion = new RetainedRegion(CFG_LOOT_MAILBOX_REGION, "LOOT_MAILBOX");
     private final RetainedRegion portIoRegion = new RetainedRegion(CFG_PORT_IO_REGION, "PORT_IO");
+    private final RetainedRegion craftEvalRegion = new RetainedRegion(CFG_CRAFT_EVAL_REGION, "CRAFT_EVAL");
+    private final RetainedRegion blockEventRegion = new RetainedRegion(CFG_BLOCK_EVENT_REGION, "BLOCK_EVENT");
     private final ThreadLocal<EventHitSnapshot> pendingEventHit = new ThreadLocal<>();
     private final ThreadLocal<Boolean> inHostCall = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private final ThreadLocal<java.util.ArrayDeque<Runnable>> deferredPostDispatch =
@@ -6726,6 +6746,7 @@ public final class HostCoreRuntime {
         publishedSlots.clearAll();
         modItemPorts.clear();
         this.pendingClearServerCmdAux = true;
+        posMiningOverrides.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
@@ -6834,12 +6855,16 @@ public final class HostCoreRuntime {
         clearEmittedComparator();
         publishedSlots.clearAll();
         modItemPorts.clear();
+        posMiningOverrides.clear();
+        blockMiningOverrides.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
         blockExtraRegion.clearOnShutdown();
         eventHitRegion.clearOnShutdown();
         lootMailboxRegion.clearOnShutdown();
         portIoRegion.clearOnShutdown();
+        craftEvalRegion.clearOnShutdown();
+        blockEventRegion.clearOnShutdown();
         blockAppearanceRegion.clearOnShutdown();
         biomeTintsRegion.clearOnShutdown();
         toolTableRegion.clearOnShutdown();
@@ -7009,7 +7034,9 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_PLAYER_RESPAWN
             || id == EXT_HOOK_ID_ENTITY_EVENT
             || id == EXT_HOOK_ID_ENTITY_TRACK
-            || id == EXT_HOOK_ID_PORT_IO;
+            || id == EXT_HOOK_ID_PORT_IO
+            || id == EXT_HOOK_ID_CRAFT_EVAL
+            || id == EXT_HOOK_ID_BLOCK_EVENT;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -7160,7 +7187,7 @@ public final class HostCoreRuntime {
         return dispatchCoreWithFrame(hookBit, null);
     }
 
-    boolean isInNativeDispatch() {
+    public boolean isInNativeDispatch() {
         return nativeDispatchDepth.get()[0] > 0;
     }
 
@@ -15115,6 +15142,7 @@ public final class HostCoreRuntime {
     public void clearEmittedRedstone() {
         emittedRedstone.clear();
         modItemPorts.clear();
+        posMiningOverrides.clear();
     }
 
     private OffHeapRegion ensurePortIoRegionLocked() {
@@ -15205,6 +15233,118 @@ public final class HostCoreRuntime {
                 reg.putIntLE(0L, 0);
             }
         }
+    }
+
+    private OffHeapRegion ensureCraftEvalRegionLocked() {
+        OffHeapRegion reg = craftEvalRegion.current();
+        if (reg == null) {
+            if (!craftEvalRegion.publish(
+                new byte[HostCallCodec.CRAFT_EVAL_MAILBOX_BYTES],
+                HostCallCodec.CRAFT_EVAL_MAILBOX_BYTES,
+                HostCallCodec.CRAFT_EVAL_MAILBOX_BYTES
+            )) {
+                return null;
+            }
+            reg = craftEvalRegion.current();
+        }
+        return reg;
+    }
+
+    private OffHeapRegion ensureBlockEventRegionLocked() {
+        OffHeapRegion reg = blockEventRegion.current();
+        if (reg == null) {
+            if (!blockEventRegion.publish(
+                new byte[HostCallCodec.BLOCK_EVENT_MAILBOX_BYTES],
+                HostCallCodec.BLOCK_EVENT_MAILBOX_BYTES,
+                HostCallCodec.BLOCK_EVENT_MAILBOX_BYTES
+            )) {
+                return null;
+            }
+            reg = blockEventRegion.current();
+        }
+        return reg;
+    }
+
+    /** Synchronously evaluates a {@code marrow:custom_crafting} recipe via {@code .CraftEval} ({@code CRF1}). */
+    public HostCallCodec.CraftEvalResult invokeCraftEval(
+        long recipeHash, int width, int height, HostCallCodec.CraftStack[] slots
+    ) {
+        if (shutdownDone || !initialized || !hasActiveExtHooks() || isInHostCall() || isInNativeDispatch()
+            || width <= 0 || height <= 0 || width > 3 || height > 3) {
+            return HostCallCodec.CraftEvalResult.NO_MATCH;
+        }
+        HostCallCodec.CraftEvalResult res;
+        synchronized (eventContextLock) {
+            OffHeapRegion reg = ensureCraftEvalRegionLocked();
+            if (reg == null) {
+                return HostCallCodec.CraftEvalResult.NO_MATCH;
+            }
+            HostCallCodec.writeCraftEvalRequest(reg, recipeHash, width, height, slots);
+            try {
+                dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_CRAFT_EVAL));
+                res = HostCallCodec.readCraftEvalResult(reg, width * height);
+            } finally {
+                reg.putIntLE(0L, 0);
+            }
+        }
+        // Drain any CMD_COMPONENT_INTERN queued during on_craft_eval before building output ItemStacks.
+        drainServerCommands();
+        return res;
+    }
+
+    /** Synchronously dispatches a server-side {@code .BlockEvent} ({@code BEV1}) and returns the merged reply. */
+    public HostCallCodec.BlockEventReply invokeBlockEvent(
+        int kind, int face, int slot, int aux, int flags,
+        int dim, int x, int y, int z, int srcX, int srcY, int srcZ,
+        int defId, int stateId, long blockHash, long entityId,
+        long itemHash, int itemCount, int itemMeta
+    ) {
+        if (shutdownDone || !initialized || !hasActiveExtHooks() || isInHostCall() || isInNativeDispatch()) {
+            return HostCallCodec.BlockEventReply.PASS;
+        }
+        HostCallCodec.BlockEventReply rep;
+        synchronized (eventContextLock) {
+            OffHeapRegion reg = ensureBlockEventRegionLocked();
+            if (reg == null) {
+                return HostCallCodec.BlockEventReply.PASS;
+            }
+            HostCallCodec.writeBlockEventRequest(
+                reg, kind, face, slot, aux, flags, dim, x, y, z, srcX, srcY, srcZ,
+                defId, stateId, blockHash, entityId, itemHash, itemCount, itemMeta
+            );
+            try {
+                dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_BLOCK_EVENT));
+                rep = HostCallCodec.readBlockEventReply(reg);
+            } finally {
+                reg.putIntLE(0L, 0);
+            }
+        }
+        drainServerCommands();
+        return rep;
+    }
+
+    /** Sets or clears ({@code ov == null}) a runtime per-block-type mining override. */
+    public void setBlockMiningOverride(long blockHash, BlockMiningOverride ov) {
+        if (blockHash == 0L) return;
+        if (ov == null) blockMiningOverrides.remove(blockHash);
+        else blockMiningOverrides.put(blockHash, ov);
+    }
+
+    /** Returns the runtime per-block-type mining override for {@code blockHash}, or {@code null}. */
+    public BlockMiningOverride getBlockMiningOverride(long blockHash) {
+        return blockMiningOverrides.isEmpty() ? null : blockMiningOverrides.get(blockHash);
+    }
+
+    /** Sets or clears ({@code ov == null}) a runtime per-position mining override. */
+    public void setPosMiningOverride(int dim, int x, int y, int z, PosMiningOverride ov) {
+        RedstonePos key = new RedstonePos(dim, x, y, z);
+        if (ov == null) posMiningOverrides.remove(key);
+        else posMiningOverrides.put(key, ov);
+    }
+
+    /** Returns the runtime per-position mining override at {@code (dim, x, y, z)}, or {@code null}. */
+    public PosMiningOverride getPosMiningOverride(int dim, int x, int y, int z) {
+        return posMiningOverrides.isEmpty() ? null : posMiningOverrides.get(new RedstonePos(dim, x, y, z));
     }
 
     /** Returns the host-authoritative table of mod-published hopper/dropper container slots. */

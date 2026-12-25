@@ -40,6 +40,16 @@ public final class McntDefs {
     public static final int BLK_ATTACK_INTERACT = 1 << 11;
     /** Block provides a redstone comparator (analog output) signal ({@code 0..15}) via {@code comparator_set}. */
     public static final int BLK_HAS_COMPARATOR = 1 << 12;
+    /** Orient {@code STATE_FACING_6} outward along {@code ctx.getClickedFace()}. */
+    public static final int BLK_FACE_CLICKED_OUTWARD = 1 << 13;
+    /** Disable entity suffocation inside this block ({@code isSuffocating = false}). */
+    public static final int BLK_NO_SUFFOCATE = 1 << 14;
+    /** Disable redstone conduction through this block ({@code isRedstoneConductor = false}). */
+    public static final int BLK_NO_REDSTONE_CONDUCT = 1 << 15;
+    /** Require a water source on placement and lock {@code STATE_WATERLOGGED} to {@code true}. */
+    public static final int BLK_ALWAYS_WATERLOGGED = 1 << 16;
+    /** Intercept a facing vanilla {@code DispenserBlock} via {@code .BlockEvent} ({@code BEV_DISPENSE}). */
+    public static final int BLK_DISPENSER_TARGET = 1 << 17;
     /** {@code BlockDef.stateBits} flags matching {@code packages/game/content/defs.blood}. */
     public static final int STATE_FACING = 1 << 0;
     public static final int STATE_LIT = 1 << 1;
@@ -160,7 +170,77 @@ public final class McntDefs {
     public static final int BLOCK_BASE_BUTTON = 9;
     public static final int BLOCK_BASE_PRESSURE_PLATE = 10;
     public static final int BLOCK_BASE_PILLAR = 11;
-    public static final int BLOCK_BASE_MAX = 11;
+    public static final int BLOCK_BASE_STANDING_SIGN = 12;
+    public static final int BLOCK_BASE_WALL_SIGN = 13;
+    public static final int BLOCK_BASE_CEILING_HANGING_SIGN = 14;
+    public static final int BLOCK_BASE_WALL_HANGING_SIGN = 15;
+    public static final int BLOCK_BASE_MAX = 15;
+    /** {@code MBLB} {@code param} byte bit indicating an explicit {@code DyeColor} ID ({@code 0..15}) in bits {@code 0..3}. */
+    public static final int BLOCK_BASE_SIGN_COLOR_SET = 0x80;
+
+    /** {@code MCNT} header flag indicating an optional trailing {@code MBLX} block-extras table. */
+    public static final int MCNT_FLAG_BLOCK_EXTRAS = 1 << 13;
+    public static final int MBLX_MAGIC = 0x584C424D;
+    public static final int MBLX_VERSION = 1;
+    public static final int MBLX_HEADER_BYTES = 16;
+    public static final int STRIDE_BLOCK_EXTRAS = 48;
+    /** Byte offset of the {@code MBLX} extension offset field inside {@code MCNT} ({@code TBL_DAMAGE_TYPE + 12}, {@code 0xBC}). */
+    public static final int MCNT_MBLX_DIR_EXT_OFF =
+        ItemDef88.MCNT_HEADER_BYTES + 7 * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
+    public static final int MBLX_RANDOM_TICKS = 1 << 0;
+    public static final int MBLX_BONEMEALABLE = 1 << 1;
+    public static final int MBLX_STEP_ON_EVENT = 1 << 2;
+    public static final int MBLX_PLACE_CHECK = 1 << 3;
+    public static final int MBLX_BOUNCE_SUPPRESS_FALL = 1 << 4;
+    public static final int MBLX_CAMPFIRE_SIGNAL_SMOKE = 1 << 5;
+    public static final int MBLX_FLAGS_MASK = (1 << 6) - 1;
+    public static final int PUSH_DEFAULT = 0;
+    public static final int PUSH_PULL = 1;
+    public static final int PUSH_POPPED = 2;
+    public static final int PUSH_IMMOVEABLE = 3;
+    public static final int PUSH_IGNORE_ENTITY = 4;
+    public static final int PUSH_ONLY = 5;
+    public static final int OFFSET_NONE = 0;
+    public static final int OFFSET_XZ = 1;
+    public static final int OFFSET_XYZ = 2;
+    public static final int SUPPORT_NONE = 0;
+    public static final int SUPPORT_SOLID_BELOW = 1;
+    public static final int SUPPORT_TAG_BELOW = 2;
+    public static final int SUPPORT_BLOCK_ABOVE = 3;
+    public static final int SUPPORT_TAG_ABOVE = 4;
+    public static final int SUPPORT_STURDY_BELOW = 5;
+    public static final int PARTNER_NONE = 0;
+    public static final int PARTNER_CCW_HORIZONTAL = 1;
+    public static final int PARTNER_CW_HORIZONTAL = 2;
+    public static final int PARTNER_FORWARD_HORIZONTAL = 3;
+    public static final int PARTNER_BACK_HORIZONTAL = 4;
+    public static final int PARTNER_ABOVE = 5;
+    public static final float MBLX_MAX_BOUNCE = 4.0f;
+
+    /** Returns {@code true} when {@code MBLB} {@code kind} carries an {@code of} / {@code wood_type} identifier. */
+    public static boolean blockBaseUsesOf(int kind) {
+        return kind == BLOCK_BASE_STAIRS
+            || kind == BLOCK_BASE_STANDING_SIGN
+            || kind == BLOCK_BASE_WALL_SIGN
+            || kind == BLOCK_BASE_CEILING_HANGING_SIGN
+            || kind == BLOCK_BASE_WALL_HANGING_SIGN;
+    }
+
+    /** Returns {@code true} when {@code MBLB} {@code kind} references another block ID (registered in pass 2). */
+    public static boolean blockBaseRefsBlock(int kind) {
+        return kind == BLOCK_BASE_STAIRS
+            || kind == BLOCK_BASE_WALL_SIGN
+            || kind == BLOCK_BASE_WALL_HANGING_SIGN;
+    }
+
+    /** Returns {@code true} when {@code MBLB} {@code (param, rsvHi)} is valid for {@code kind}. */
+    public static boolean blockBaseParamValid(int kind, int param, int rsvHi) {
+        if (rsvHi != 0) return false;
+        if (kind == BLOCK_BASE_STANDING_SIGN || kind == BLOCK_BASE_CEILING_HANGING_SIGN) {
+            return param == 0 || (param >= BLOCK_BASE_SIGN_COLOR_SET && param <= (BLOCK_BASE_SIGN_COLOR_SET | 0x0F));
+        }
+        return param == 0;
+    }
     /** {@code MBLB} flag omitting a block from synthesized default {@code minecraft:*} tags. */
     public static final int BLOCK_BASE_FLAG_NO_DEFAULT_TAGS = 1 << 0;
     /** Bitmask of all defined {@code MBLB} flags. */
@@ -317,13 +397,46 @@ public final class McntDefs {
 
     private static final int MAX_BLOCKS = 1_000_000;
 
+    /** Decoded optional {@code MBLX} v1 sparse block-extras record. */
+    public record BlockExtras(
+        int flags,
+        int pushReaction,
+        int offsetType,
+        int supportRule,
+        int partnerRule,
+        int fireIgnite,
+        int fireBurn,
+        float fallDamageMult,
+        float bounceLiving,
+        float bounceOther,
+        long cloneItemHash,
+        String supportTag
+    ) {
+        public static final BlockExtras NONE = new BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "");
+        public BlockExtras {
+            supportTag = supportTag == null ? "" : supportTag;
+        }
+        public boolean isNone() { return this.equals(NONE); }
+        public boolean hasFlag(int bit) { return (flags & bit) != 0; }
+    }
+
     /** Optional vanilla block behaviour attached to a {@link BlockDef} via trailing {@code MBLB}. */
-    public record BlockBase(int kind, int flags, String of) {
+    public record BlockBase(int kind, int flags, String of, int param) {
         /** Default standalone {@code MarrowBlock} (no {@code MBLB} entry). */
-        public static final BlockBase NONE = new BlockBase(BLOCK_BASE_NONE, 0, "");
+        public static final BlockBase NONE = new BlockBase(BLOCK_BASE_NONE, 0, "", 0);
+
+        public BlockBase(int kind, int flags, String of) {
+            this(kind, flags, of, 0);
+        }
 
         public BlockBase {
             of = of == null ? "" : of;
+            param = param & 0xFF;
+        }
+
+        /** Returns the explicit default sign text {@code DyeColor} ID ({@code 0..15}), or {@code -1} for default black. */
+        public int defaultTextColorId() {
+            return (param & BLOCK_BASE_SIGN_COLOR_SET) != 0 ? (param & 0x0F) : -1;
         }
 
         /** Returns {@code true} when this block uses the default standalone {@code MarrowBlock}. */
@@ -543,14 +656,26 @@ public final class McntDefs {
         int mapColor,
         BlockBase base,
         List<StatePropDef> stateProps,
-        int sound
+        int sound,
+        BlockExtras extras
     ) {
         public BlockDef {
             base = base == null ? BlockBase.NONE : base;
             stateProps = stateProps == null ? List.of() : List.copyOf(stateProps);
+            extras = extras == null ? BlockExtras.NONE : extras;
             if (!isValidBlockSound(sound)) {
                 throw new IllegalArgumentException("unknown TBL_BLOCK sound ID " + sound + " for block '" + id + "'");
             }
+        }
+
+        public BlockDef(
+            int defId, String id, long idHash, float hardness, float blastRes, int lightLevel,
+            int minToolTier, int renderLayer, int toolKindMask, int stateBits, int flags,
+            int modelId, int lootTableId, int mapColor, BlockBase base, List<StatePropDef> stateProps, int sound
+        ) {
+            this(defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
+                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
+                base, stateProps, sound, BlockExtras.NONE);
         }
 
         public BlockDef(
@@ -628,7 +753,7 @@ public final class McntDefs {
             return new BlockDef(
                 defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
                 renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
-                newBase, stateProps, sound
+                newBase, stateProps, sound, extras
             );
         }
 
@@ -636,7 +761,15 @@ public final class McntDefs {
             return new BlockDef(
                 defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
                 renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
-                base, newProps, sound
+                base, newProps, sound, extras
+            );
+        }
+
+        BlockDef withExtras(BlockExtras newExtras) {
+            return new BlockDef(
+                defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
+                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
+                base, stateProps, sound, newExtras
             );
         }
     }
@@ -684,6 +817,9 @@ public final class McntDefs {
             BlockDef[] empty = new BlockDef[0];
             if ((hdrFlags & MCNT_FLAG_BLOCK_BASES) != 0) {
                 applyBlockBases(mcnt, total, poolOff, poolLen, empty, decoder);
+            }
+            if ((hdrFlags & MCNT_FLAG_BLOCK_EXTRAS) != 0) {
+                applyBlockExtras(mcnt, total, poolOff, poolLen, empty, decoder);
             }
             return empty;
         }
@@ -737,6 +873,9 @@ public final class McntDefs {
         }
         if ((hdrFlags & MCNT_FLAG_BLOCK_BASES) != 0) {
             applyBlockBases(mcnt, total, poolOff, poolLen, out, decoder);
+        }
+        if ((hdrFlags & MCNT_FLAG_BLOCK_EXTRAS) != 0) {
+            applyBlockExtras(mcnt, total, poolOff, poolLen, out, decoder);
         }
         return out;
     }
@@ -1139,7 +1278,8 @@ public final class McntDefs {
             int blkIdx = (int) blkIdxL;
             int kind = mcnt[rec + 4] & 0xFF;
             int flags = mcnt[rec + 5] & 0xFF;
-            int reserved = (mcnt[rec + 6] & 0xFF) | ((mcnt[rec + 7] & 0xFF) << 8);
+            int param = mcnt[rec + 6] & 0xFF;
+            int rsvHi = mcnt[rec + 7] & 0xFF;
             long ofOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec + 8));
             long ofLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec + 12));
             if (kind < BLOCK_BASE_STAIRS || kind > BLOCK_BASE_MAX) {
@@ -1148,8 +1288,8 @@ public final class McntDefs {
             if ((flags & ~BLOCK_BASE_FLAGS_MASK) != 0) {
                 throw new IllegalArgumentException("unknown MBLB block base flags: 0x" + Integer.toHexString(flags));
             }
-            if (reserved != 0) {
-                throw new IllegalArgumentException("non-zero MBLB reserved field: " + reserved);
+            if (!blockBaseParamValid(kind, param, rsvHi)) {
+                throw new IllegalArgumentException("invalid MBLB param/reserved field: " + param + "/" + rsvHi);
             }
             BlockDef bd = blocks[blkIdx];
             if (bd.stateBits() != 0) {
@@ -1158,26 +1298,28 @@ public final class McntDefs {
                         + " with custom stateBits=0x" + Integer.toHexString(bd.stateBits()));
             }
             String of = "";
-            if (kind == BLOCK_BASE_STAIRS) {
+            if (blockBaseUsesOf(kind)) {
                 if (ofLen == 0L || ofOff > poolLen || ofLen > poolLen - ofOff) {
-                    throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' has missing or out-of-bounds 'of' block");
+                    throw new IllegalArgumentException("MBLB block '" + bd.id() + "' has missing or out-of-bounds 'of' ID");
                 }
                 try {
                     of = decoder.reset().decode(java.nio.ByteBuffer.wrap(mcnt, po + (int) ofOff, (int) ofLen)).toString();
                 } catch (java.nio.charset.CharacterCodingException e) {
-                    throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' has invalid UTF-8 'of' block", e);
+                    throw new IllegalArgumentException("MBLB block '" + bd.id() + "' has invalid UTF-8 'of' ID", e);
                 }
                 if (!isValidChannelId(of)) {
-                    throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' has invalid 'of' block ID: " + of);
+                    throw new IllegalArgumentException("MBLB block '" + bd.id() + "' has invalid 'of' ID: " + of);
                 }
-                if (of.equals(bd.id())) {
-                    throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' cannot reference itself");
+                if (blockBaseRefsBlock(kind)) {
+                    if (of.equals(bd.id())) {
+                        throw new IllegalArgumentException("MBLB block '" + bd.id() + "' cannot reference itself");
+                    }
+                    hasStairs = true;
                 }
-                hasStairs = true;
             } else if (ofOff != 0L || ofLen != 0L) {
-                throw new IllegalArgumentException("MBLB non-stairs block '" + bd.id() + "' must not specify 'of'");
+                throw new IllegalArgumentException("MBLB block '" + bd.id() + "' must not specify 'of'");
             }
-            blocks[blkIdx] = bd.withBase(new BlockBase(kind, flags, of));
+            blocks[blkIdx] = bd.withBase(new BlockBase(kind, flags, of, param));
             prevIdx = blkIdx;
         }
         if (hasStairs) {
@@ -1188,19 +1330,110 @@ public final class McntDefs {
                 }
             }
             for (BlockDef bd : blocks) {
-                if (bd.base().kind() == BLOCK_BASE_STAIRS) {
+                int bk = bd.base().kind();
+                if (blockBaseRefsBlock(bk)) {
                     String of = bd.base().of();
                     if (!of.startsWith("minecraft:")) {
                         BlockDef target = byId.get(of);
                         if (target == null) {
-                            throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' references missing block '" + of + "'");
+                            throw new IllegalArgumentException("MBLB block '" + bd.id() + "' references missing block '" + of + "'");
                         }
-                        if (target.base().kind() == BLOCK_BASE_STAIRS) {
+                        int tk = target.base().kind();
+                        if (bk == BLOCK_BASE_STAIRS && tk == BLOCK_BASE_STAIRS) {
                             throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' cannot reference stairs block '" + of + "'");
+                        }
+                        if (bk == BLOCK_BASE_WALL_SIGN && tk != BLOCK_BASE_STANDING_SIGN) {
+                            throw new IllegalArgumentException("MBLB wall sign '" + bd.id() + "' must reference a standing sign, got '" + of + "'");
+                        }
+                        if (bk == BLOCK_BASE_WALL_HANGING_SIGN && tk != BLOCK_BASE_CEILING_HANGING_SIGN) {
+                            throw new IllegalArgumentException("MBLB wall hanging sign '" + bd.id() + "' must reference a ceiling hanging sign, got '" + of + "'");
                         }
                     }
                 }
             }
+        }
+    }
+
+    private static void applyBlockExtras(
+        byte[] mcnt,
+        long total,
+        long poolOff,
+        long poolLen,
+        BlockDef[] blocks,
+        java.nio.charset.CharsetDecoder decoder
+    ) {
+        long maxEnd = computeMcntTablesEnd(mcnt, total, poolOff, poolLen);
+        long extOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, MCNT_MBLX_DIR_EXT_OFF));
+        if (extOff < maxEnd || (extOff & 7L) != 0L || extOff > total || MBLX_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("MBLX table offset out of bounds or unaligned: " + extOff);
+        }
+        int eo = (int) extOff;
+        if (Xxh64.le32(mcnt, eo) != MBLX_MAGIC) {
+            throw new IllegalArgumentException("bad MBLX magic");
+        }
+        long entryCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 4));
+        int stride = Xxh64.le32(mcnt, eo + 8);
+        int version = Xxh64.le32(mcnt, eo + 12);
+        if (stride != STRIDE_BLOCK_EXTRAS) {
+            throw new IllegalArgumentException("bad MBLX stride: " + stride);
+        }
+        if (version != MBLX_VERSION) {
+            throw new IllegalArgumentException("unsupported MBLX version: " + version);
+        }
+        long rem = total - extOff - MBLX_HEADER_BYTES;
+        if (entryCount > blocks.length || entryCount > rem / STRIDE_BLOCK_EXTRAS) {
+            throw new IllegalArgumentException("MBLX entry count out of bounds: " + entryCount);
+        }
+        int entriesOff = eo + MBLX_HEADER_BYTES;
+        int po = (int) poolOff;
+        int prevIdx = -1;
+        for (int i = 0; i < (int) entryCount; i++) {
+            int rec = entriesOff + i * STRIDE_BLOCK_EXTRAS;
+            long blkIdxL = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec));
+            if (blkIdxL >= blocks.length || (int) blkIdxL <= prevIdx) {
+                throw new IllegalArgumentException("MBLX block_idx out of bounds or unsorted: " + blkIdxL);
+            }
+            int blkIdx = (int) blkIdxL;
+            int flags = Xxh64.le32(mcnt, rec + 4);
+            int pushR = mcnt[rec + 8] & 0xFF;
+            int offT = mcnt[rec + 9] & 0xFF;
+            int supR = mcnt[rec + 10] & 0xFF;
+            int partR = mcnt[rec + 11] & 0xFF;
+            int fireIgn = le16u(mcnt, rec + 12);
+            int fireBurn = le16u(mcnt, rec + 14);
+            float fallM = Float.intBitsToFloat(Xxh64.le32(mcnt, rec + 16));
+            float bLiv = Float.intBitsToFloat(Xxh64.le32(mcnt, rec + 20));
+            float bOth = Float.intBitsToFloat(Xxh64.le32(mcnt, rec + 24));
+            int rsv = Xxh64.le32(mcnt, rec + 28);
+            long cloneHash = Xxh64.le64(mcnt, rec + 32);
+            long tagOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec + 40));
+            long tagLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec + 44));
+            if (rsv != 0 || (flags & ~MBLX_FLAGS_MASK) != 0
+                || pushR > PUSH_ONLY || offT > OFFSET_XYZ || supR > SUPPORT_STURDY_BELOW || partR > PARTNER_ABOVE
+                || !Float.isFinite(fallM) || fallM < 0.0f
+                || !Float.isFinite(bLiv) || bLiv < 0.0f || bLiv > MBLX_MAX_BOUNCE
+                || !Float.isFinite(bOth) || bOth < 0.0f || bOth > MBLX_MAX_BOUNCE) {
+                throw new IllegalArgumentException("invalid MBLX fields for block '" + blocks[blkIdx].id() + "'");
+            }
+            String tag = "";
+            if (supR == SUPPORT_TAG_BELOW || supR == SUPPORT_TAG_ABOVE) {
+                if (tagLen == 0L || tagOff > poolLen || tagLen > poolLen - tagOff) {
+                    throw new IllegalArgumentException("MBLX missing or out-of-bounds support_tag for '" + blocks[blkIdx].id() + "'");
+                }
+                try {
+                    tag = decoder.reset().decode(java.nio.ByteBuffer.wrap(mcnt, po + (int) tagOff, (int) tagLen)).toString();
+                } catch (java.nio.charset.CharacterCodingException e) {
+                    throw new IllegalArgumentException("MBLX invalid UTF-8 support_tag for '" + blocks[blkIdx].id() + "'", e);
+                }
+                if (!isValidChannelId(tag)) {
+                    throw new IllegalArgumentException("MBLX invalid support_tag ID: " + tag);
+                }
+            } else if (tagOff != 0L || tagLen != 0L) {
+                throw new IllegalArgumentException("MBLX unexpected support_tag for '" + blocks[blkIdx].id() + "'");
+            }
+            blocks[blkIdx] = blocks[blkIdx].withExtras(new BlockExtras(
+                flags, pushR, offT, supR, partR, fireIgn, fireBurn, fallM, bLiv, bOth, cloneHash, tag));
+            prevIdx = blkIdx;
         }
     }
     public static final String FIELD_DEF_ID = "marrowDefId";

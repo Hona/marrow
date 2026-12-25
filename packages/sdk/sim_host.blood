@@ -2144,6 +2144,8 @@ pub struct SimState {
     pub block_ops: SimBlockOpsState
     /// Simulated vanilla containers, block entities, comparators, sided redstone, and `.PortIo` state.
     pub port_be: SimPortBeState
+    /// Simulated `.CraftEval`, `match_crafting`, `.BlockEvent`, `apply_bonemeal`, and mining-override state.
+    pub craft_block: SimCraftBlockState
     /// Active deterministic fault-injection schedule for `SimHost` write operations.
     pub faults: SimFaultConfig
     /// Simulated player vitals extensions, game rules, protected boxes, Ender Chests, and write logs.
@@ -2784,6 +2786,7 @@ pub fn SimState.new() -> SimState {
         biome_tints: Map.new<u32, BiomeTint>()
         block_ops: SimBlockOpsState.new()
         port_be: SimPortBeState.new()
+        craft_block: SimCraftBlockState.new()
         faults: SimFaultConfig.none()
         player_ops: SimPlayerOpsState.new()
         xp: SimXpState.new()

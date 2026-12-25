@@ -1772,18 +1772,22 @@ test "BMOD_OP_EXT_HOOK and MPL1 constants preserve HOOK_ACTIVE_COUNT=48 and ABI_
     assert EXT_HOOK_ACTIVE_BIT == (1u64 << 62u64)
     assert EXT_HOOK_DISPATCH_TAG == (1u64 << 62u64)
     assert (EXT_HOOK_ACTIVE_BIT & ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)) == 0u64
-    assert EXT_HOOK_COUNT == 5u64
+    assert EXT_HOOK_COUNT == 7u64
     assert EXT_HOOK_ID_PLAYER_DEATH == 1u32 && EXT_HOOK_ID_PLAYER_RESPAWN == 2u32 && EXT_HOOK_ID_ENTITY_EVENT == 3u32 && EXT_HOOK_ID_ENTITY_TRACK == 4u32
     assert EXT_HOOK_PLAYER_DEATH == 1u64 && EXT_HOOK_PLAYER_RESPAWN == 2u64 && EXT_HOOK_ENTITY_EVENT == 4u64 && EXT_HOOK_ENTITY_TRACK == 8u64
     assert EXT_HOOK_ID_PORT_IO == 5u32 && EXT_HOOK_PORT_IO == 16u64
-    assert EXT_HOOK_VALID_MASK == (EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK | EXT_HOOK_PORT_IO)
+    assert EXT_HOOK_ID_CRAFT_EVAL == 6u32 && EXT_HOOK_CRAFT_EVAL == 32u64
+    assert EXT_HOOK_ID_BLOCK_EVENT == 7u32 && EXT_HOOK_BLOCK_EVENT == 64u64
+    assert EXT_HOOK_VALID_MASK == (EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK | EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT)
     assert ext_hook_bit_for_id(0u32) == 0u64
     assert ext_hook_bit_for_id(1u32) == EXT_HOOK_PLAYER_DEATH
     assert ext_hook_bit_for_id(2u32) == EXT_HOOK_PLAYER_RESPAWN
     assert ext_hook_bit_for_id(3u32) == EXT_HOOK_ENTITY_EVENT
     assert ext_hook_bit_for_id(4u32) == EXT_HOOK_ENTITY_TRACK
     assert ext_hook_bit_for_id(5u32) == EXT_HOOK_PORT_IO
-    assert ext_hook_bit_for_id(6u32) == 0u64
+    assert ext_hook_bit_for_id(6u32) == EXT_HOOK_CRAFT_EVAL
+    assert ext_hook_bit_for_id(7u32) == EXT_HOOK_BLOCK_EVENT
+    assert ext_hook_bit_for_id(8u32) == 0u64
     assert BMOD_OP_SERVICE_CALL == 12u64
     assert BMOD_SLOT_FEAT_HAS_SERVICES == 64u64
     assert (BMOD_SLOT_FEAT_HAS_SERVICES & (BMOD_SLOT_FEAT_HAS_JOBS | BMOD_SLOT_FEAT_GEN_PREVIEW | BMOD_SLOT_FEAT_EXT_HOOKS | BMOD_SLOT_FEAT_AUDIO_TICK)) == 0u64

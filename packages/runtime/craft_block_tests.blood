@@ -1,0 +1,46 @@
+namespace runtime
+
+test "craft_block_bridge host-only cfg keys, CraftEval first-match, and BlockEvent reply" {
+    assert rt_is_host_only_cfg_key(CFG_CRAFT_EVAL_REGION)
+    assert rt_is_host_only_cfg_key(CFG_BLOCK_EVENT_REGION)
+    let b: HostBridge = HostBridge.new()
+    assert rtw_craft_input(b).is_none()
+    assert rtw_block_event(b).is_none()
+    let st: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(0x1234u64),
+        amount: 2i64,
+        aux_val: 7u64,
+    }
+    assert !rtw_set_craft_output(mut b, st, [])
+    b.craft_block.craft_active = true
+    b.craft_block.craft_recipe_hash = 0xABCDu64
+    b.craft_block.craft_width = 2u8
+    b.craft_block.craft_height = 1u8
+    b.craft_block.craft_in_slots[0u64] = st
+    let .Some(ci) = rtw_craft_input(b) else { assert false; return }
+    assert ci.recipe_hash == 0xABCDu64 && ci.slots.len() == 2u64 && ci.slots[0u64] == st
+    // Reject META_ID_INVALID and wrong remainder length.
+    let bad: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(0x1234u64),
+        amount: 1i64,
+        aux_val: 0xFFFF_FFFFu64,
+    }
+    assert !rtw_set_craft_output(mut b, bad, [])
+    assert !rtw_set_craft_output(mut b, st, [st])
+    assert rtw_set_craft_output(mut b, st, [marrow.stack_handle_empty(), st])
+    assert !rtw_set_craft_output(mut b, st, [])
+    assert b.craft_block.craft_matched && b.craft_block.craft_has_rem
+
+    // BlockEvent reply merges flags and rejects unknown bits.
+    let ev: marrow.BlockHookEvent = marrow.block_hook_event_empty()
+    ev.kind = marrow.BEV_DISPENSE
+    ev.slot = 3u8
+    b.craft_block.bev_active = true
+    b.craft_block.bev_cur = ev
+    assert rtw_block_event(b) == .Some(ev)
+    assert !rtw_block_event_reply(mut b, 0x40u32, 0u32, 0u32)
+    assert rtw_block_event_reply(mut b, marrow.BEV_REPLY_CANCEL, 2u32, 0u32)
+    assert rtw_block_event_reply(mut b, marrow.BEV_REPLY_SILENT, 1u32, 1u32)
+    assert b.craft_block.bev_reply.flags == (marrow.BEV_REPLY_CANCEL | marrow.BEV_REPLY_SILENT)
+    assert b.craft_block.bev_reply.damage == 2u32 && b.craft_block.bev_reply.shrink == 1u32
+}

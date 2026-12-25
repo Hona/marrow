@@ -22,7 +22,7 @@ If you like Fabric because it stays small and explicit, Marrow will feel familia
 
 ## 1. The 17-service capability-split SDK v3 {#sdk-v2-services}
 
-Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 17-service capability-split SDK v3 (**512 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
+Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 17-service capability-split SDK v3 (**519 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
 
 - `marrow.Core` (39 ops): timing, Minecraft version, host capabilities, logging, mod metadata, RNG seed, `cfg_get_str`, `state_handle_get`/`set`, domain-scoped `state_handle_get_domain`/`set_domain`, `event_context`, background jobs (`job_submit`, `job_cancel`, `job_poll`, `job_take`, `job_stats`, `job_state_take`, `job_state_put`), cross-mod service IPC, and server-only `terrain_preview_config` (`terrain_preview: true`, `.Gen`).
 - `marrow.Input` (25 ops): keyboard, pointer, scroll, typed characters, active modifier keys, logical player action reads, local player view angles, and typed open-screen mouse events (`screen_mouse_event` during `.ScreenMouse`).

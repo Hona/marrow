@@ -4233,6 +4233,7 @@ priv fn sync_bridge_from_core(
     b_sl21[0u64].host_sync_call_fn = core.host_sync_call_fn
     if is_server {
         rt_sync_port_io_targets(core, mut b_sl21[0u64])
+        rt_sync_craft_eval_targets(core, mut b_sl21[0u64])
     }
     b_sl21[0u64].sim.rng_seed = core.world_seed
     if core.world_seed_explicit {
@@ -5833,6 +5834,8 @@ priv fn drain_agent_actions(
             && ck != CFG_EVENT_HIT_REGION
             && ck != CFG_LOOT_MAILBOX_REGION
             && ck != CFG_PORT_IO_REGION
+            && ck != CFG_CRAFT_EVAL_REGION
+            && ck != CFG_BLOCK_EVENT_REGION
             && ck != CFG_BLOCK_APPEARANCE_REGION
             && ck != CFG_BIOME_TINTS_REGION
             && ck != CFG_TOOL_TABLE_REGION
@@ -6680,6 +6683,8 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_EVENT_HIT_REGION
         || key == CFG_LOOT_MAILBOX_REGION
         || key == CFG_PORT_IO_REGION
+        || key == CFG_CRAFT_EVAL_REGION
+        || key == CFG_BLOCK_EVENT_REGION
     {
         return false
     }
@@ -7878,6 +7883,12 @@ priv fn rt_dispatch_ext_hook_with_core(
 ) -> u32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
     if ext_id == wire.EXT_HOOK_ID_PORT_IO {
         return rt_handle_host_port_io(mut core, frame_addr)
+    }
+    if ext_id == wire.EXT_HOOK_ID_CRAFT_EVAL {
+        return rt_handle_host_craft_eval(mut core, frame_addr)
+    }
+    if ext_id == wire.EXT_HOOK_ID_BLOCK_EVENT {
+        return rt_handle_host_block_event(mut core, frame_addr)
     }
     if (core.loader.active_ext_hooks_mask & ext_bit) == 0u64 {
         return 0u32
@@ -14382,6 +14393,10 @@ priv fn apply_config_inner(
         return if rt_apply_loot_mailbox_region(val) { 0i32 } else { -2i32 }
     } else if key == CFG_PORT_IO_REGION {
         return if rt_apply_port_io_region(val) { 0i32 } else { -2i32 }
+    } else if key == CFG_CRAFT_EVAL_REGION {
+        return if rt_apply_craft_eval_region(val) { 0i32 } else { -2i32 }
+    } else if key == CFG_BLOCK_EVENT_REGION {
+        return if rt_apply_block_event_region(val) { 0i32 } else { -2i32 }
     } else if key == CFG_BLOCK_APPEARANCE_REGION {
         return if rt_apply_block_appearance_region(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_BIOME_TINTS_REGION {
@@ -15062,6 +15077,8 @@ priv fn rt_set_config_apply_locked(
         && key != CFG_EVENT_HIT_REGION
         && key != CFG_LOOT_MAILBOX_REGION
         && key != CFG_PORT_IO_REGION
+        && key != CFG_CRAFT_EVAL_REGION
+        && key != CFG_BLOCK_EVENT_REGION
         && key != CFG_BLOCK_APPEARANCE_REGION
         && key != CFG_BIOME_TINTS_REGION
         && key != CFG_TOOL_TABLE_REGION

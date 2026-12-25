@@ -3683,6 +3683,7 @@ public final class VirtualPackV2 {
             Map<String, byte[]> synthesizedClientAssets = null;
             if (mcVersion >= HostAbi.MC_26_1_2 && baseBlocks != null) {
                 synthesizedClientAssets = synthesizeBlockBaseClientAssets(baseBlocks, clientMap, clientNs);
+                synthesizedClientAssets = aliasSignGuiTextures(snap, mounted, baseBlocks, clientMap, clientNs, synthesizedClientAssets);
             }
             if (mcVersion >= HostAbi.MC_26_1_2 && !clientMap.isEmpty()) {
                 Map<String, byte[]> itemDefs = synthesizeClientItemDefs(clientMap, clientNs, knownItemIds);
@@ -3849,6 +3850,44 @@ public final class VirtualPackV2 {
                     existing = clientMap.get(ns);
                     clientNs.add(ns);
                 }
+            }
+        }
+        return out;
+    }
+
+    private static Map<String, byte[]> aliasSignGuiTextures(
+        Slot[] snap,
+        int[] mounted,
+        List<McntDefs.BlockDef> baseBlocks,
+        Map<String, TreeSet<String>> clientMap,
+        TreeSet<String> clientNs,
+        Map<String, byte[]> out
+    ) {
+        for (McntDefs.BlockDef bd : baseBlocks) {
+            int k = bd.base().kind();
+            if (k != McntDefs.BLOCK_BASE_STANDING_SIGN && k != McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN) {
+                continue;
+            }
+            String wt = bd.base().of();
+            int colon = wt.indexOf(':');
+            if (colon <= 0 || colon >= wt.length() - 1) continue;
+            String wns = wt.substring(0, colon);
+            String wp = wt.substring(colon + 1);
+            if (NS_MINECRAFT.equals(wns) || !isSafeNamespace(wns)) continue;
+            String folder = k == McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN ? "hanging_signs" : "signs";
+            String srcRel = "textures/gui/" + folder + "/" + wp + ".png";
+            String dstRel = "textures/gui/" + folder + "/" + wns + "/" + wp + ".png";
+            if (!isSafePath(srcRel) || !isSafePath(dstRel)) continue;
+            TreeSet<String> mcExisting = clientMap.get(NS_MINECRAFT);
+            if (mcExisting != null && mcExisting.contains(dstRel)) continue;
+            byte[] png = lookupCanonicalAcrossSlots(snap, mounted, PFX_ASSETS + wns + "/", wns + ":", srcRel);
+            if (png == null) continue;
+            String fullKey = PFX_ASSETS + NS_MINECRAFT + "/" + dstRel;
+            if (fullKey.length() > MAX_PATH_BYTES) continue;
+            if (out == null) out = new HashMap<String, byte[]>();
+            if (out.putIfAbsent(fullKey, png) == null) {
+                addPath(clientMap, NS_MINECRAFT, dstRel);
+                clientNs.add(NS_MINECRAFT);
             }
         }
         return out;
@@ -5404,6 +5443,12 @@ public final class VirtualPackV2 {
             return condReason;
         }
         String recipeType = root.getString("type");
+        if ("marrow:custom_crafting".equals(recipeType) && mcVersion >= HostAbi.MC_26_4_1) {
+            String customId = root.getString("id");
+            return McntDefs.isValidChannelId(customId)
+                ? null
+                : "marrow:custom_crafting requires a valid 'id' (ns:path)";
+        }
         if (isNonMinecraftNamespaced(recipeType)) {
             return "unsupported recipe type '" + recipeType + "'";
         }
@@ -11037,6 +11082,9 @@ public final class VirtualPackV2 {
     private static final Set<String> PROP_WALL_SIDE = Set.of("none", "low", "tall");
     private static final Set<String> PROP_HINGE = Set.of("left", "right");
     private static final Set<String> PROP_ATTACH_FACE = Set.of("floor", "wall", "ceiling");
+    private static final Set<String> PROP_ROTATION_16 = Set.of(
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"
+    );
 
     private static final JsonObj WHEN_TRUE = new JsonObj();
     private static final JsonObj WHEN_FALSE = new JsonObj();
@@ -11147,6 +11195,20 @@ public final class VirtualPackV2 {
                     break;
                 case McntDefs.BLOCK_BASE_PILLAR:
                     out.put("axis", PROP_AXIS);
+                    break;
+                case McntDefs.BLOCK_BASE_STANDING_SIGN:
+                    out.put("rotation", PROP_ROTATION_16);
+                    out.put("waterlogged", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_WALL_SIGN:
+                case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN:
+                    out.put("facing", PROP_FACING_4);
+                    out.put("waterlogged", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN:
+                    out.put("rotation", PROP_ROTATION_16);
+                    out.put("attached", PROP_BOOL);
+                    out.put("waterlogged", PROP_BOOL);
                     break;
                 default:
                     break;

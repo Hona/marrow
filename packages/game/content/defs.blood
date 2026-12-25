@@ -95,6 +95,16 @@ pub const BLK_AIR: u32 = 1u32 << 10u32
 pub const BLK_ATTACK_INTERACT: u32 = 1u32 << 11u32
 /// Block flag: exposes a redstone comparator (analog output) signal (`0..=15`) driven by `WorldWrite.comparator_set`.
 pub const BLK_HAS_COMPARATOR: u32 = 1u32 << 12u32
+/// Block flag: orient `STATE_FACING_6` outward along `ctx.getClickedFace()` instead of its opposite.
+pub const BLK_FACE_CLICKED_OUTWARD: u32 = 1u32 << 13u32
+/// Block flag: disable entity suffocation inside this block (`Properties.isSuffocating = false`).
+pub const BLK_NO_SUFFOCATE: u32 = 1u32 << 14u32
+/// Block flag: disable redstone conduction through this block (`Properties.isRedstoneConductor = false`).
+pub const BLK_NO_REDSTONE_CONDUCT: u32 = 1u32 << 15u32
+/// Block flag: require a water source on placement and keep `STATE_WATERLOGGED` locked to `true` (cannot be scooped dry).
+pub const BLK_ALWAYS_WATERLOGGED: u32 = 1u32 << 16u32
+/// Block flag: intercept a facing vanilla `DispenserBlock` via `.BlockEvent` (`BEV_DISPENSE`).
+pub const BLK_DISPENSER_TARGET: u32 = 1u32 << 17u32
 
 /// `BlockDef.state_bits`: block carries a horizontal `facing` state property (`NORTH..EAST`).
 pub const STATE_FACING: u16 = 1u16 << 0u16
@@ -141,8 +151,20 @@ pub const BLOCK_BASE_BUTTON: u8 = 9u8
 pub const BLOCK_BASE_PRESSURE_PLATE: u8 = 10u8
 /// `MBLB` block-base kind: vanilla `RotatedPillarBlock`.
 pub const BLOCK_BASE_PILLAR: u8 = 11u8
+/// `MBLB` block-base kind: vanilla `StandingSignBlock` (`of` holds the `WoodType` `"ns:path"` key).
+pub const BLOCK_BASE_STANDING_SIGN: u8 = 12u8
+/// `MBLB` block-base kind: vanilla `WallSignBlock` (`of` holds the paired standing sign block ID).
+pub const BLOCK_BASE_WALL_SIGN: u8 = 13u8
+/// `MBLB` block-base kind: vanilla `CeilingHangingSignBlock` (`of` holds the `WoodType` `"ns:path"` key).
+pub const BLOCK_BASE_CEILING_HANGING_SIGN: u8 = 14u8
+/// `MBLB` block-base kind: vanilla `WallHangingSignBlock` (`of` holds the paired ceiling hanging sign block ID).
+pub const BLOCK_BASE_WALL_HANGING_SIGN: u8 = 15u8
 /// Highest valid `MBLB` block-base kind ID.
-pub const BLOCK_BASE_MAX: u8 = 11u8
+pub const BLOCK_BASE_MAX: u8 = 15u8
+/// Sentinel `default_text_color` keeping vanilla's default black sign text.
+pub const SIGN_COLOR_DEFAULT: u8 = 0xFFu8
+/// `MBLB` `param` byte (offset `+6`) bit indicating an explicit `DyeColor` ID (`0..=15`) in the low nibble.
+pub const BLOCK_BASE_SIGN_COLOR_SET: u8 = 0x80u8
 
 /// `MBLB` block-base flag: omit this block from synthesized default `minecraft:*` tags for its kind.
 pub const BLOCK_BASE_FLAG_NO_DEFAULT_TAGS: u8 = 1u8 << 0u8
@@ -581,11 +603,75 @@ pub enum BlockBase {
     PressurePlate
     /// Vanilla `RotatedPillarBlock` (three-axis `x`/`y`/`z` orientable pillar).
     Pillar
+    /// Vanilla `StandingSignBlock` (16-angle floor sign, 2-sided editing, dyes, glow ink, waxing, waterloggable).
+    ///
+    /// In Minecraft `26.4.1`, sign geometry uses `minecraft:block/template_sign_rot_0..3` with a 32x32
+    /// `textures/block/<name>.png` sprite, and `SignEditScreen` reads `textures/gui/signs/<wood_path>.png`
+    /// (aliased automatically from `assets/<ns>/textures/gui/signs/<path>.png`).
+    StandingSign {
+        /// Custom or vanilla `WoodType` identifier (`"ns:path"`, e.g. `"minecraft:oak"` or `"mymod:canvas"`).
+        wood_type: str
+        /// Initial front/back `DyeColor` ID (`0..=15`, `0` = white), or `SIGN_COLOR_DEFAULT` (`0xFF`) for black.
+        default_text_color: u8
+    }
+    /// Vanilla `WallSignBlock` paired with a `StandingSign` block ID (`of`).
+    ///
+    /// Inherits `WoodType` and `default_text_color` from `of`, and pairs the standing sign's item as
+    /// `StandingAndWallBlockItem`.
+    WallSign {
+        /// Paired standing sign block identifier (`"ns:path"`), in this pack or `minecraft:`.
+        of: str
+    }
+    /// Vanilla `CeilingHangingSignBlock` (16-angle hanging sign, `attached` chains, 2-sided editing, waterloggable).
+    CeilingHangingSign {
+        /// Custom or vanilla `WoodType` identifier (`"ns:path"`).
+        wood_type: str
+        /// Initial front/back `DyeColor` ID (`0..=15`, `0` = white), or `SIGN_COLOR_DEFAULT` (`0xFF`) for black.
+        default_text_color: u8
+    }
+    /// Vanilla `WallHangingSignBlock` paired with a `CeilingHangingSign` block ID (`of`).
+    ///
+    /// Inherits `WoodType` and `default_text_color` from `of`, and pairs the ceiling sign's item as
+    /// `HangingSignItem`.
+    WallHangingSign {
+        /// Paired ceiling hanging sign block identifier (`"ns:path"`), in this pack or `minecraft:`.
+        of: str
+    }
 }
 
 /// Constructs a `BlockBase.Stairs` referencing `of` (`"ns:path"`).
 pub fn BlockBase.stairs(of: str) -> BlockBase {
     .Stairs { of: of.clone() }
+}
+
+/// Constructs a `BlockBase.StandingSign` with default black text.
+pub fn BlockBase.standing_sign(wood_type: str) -> BlockBase {
+    .StandingSign { wood_type: wood_type.clone(), default_text_color: SIGN_COLOR_DEFAULT }
+}
+
+/// Constructs a `BlockBase.StandingSign` with an explicit default `DyeColor` ID (`0..=15`, `0` = white).
+pub fn BlockBase.standing_sign_colored(wood_type: str, dye_color: u8) -> BlockBase {
+    .StandingSign { wood_type: wood_type.clone(), default_text_color: dye_color }
+}
+
+/// Constructs a `BlockBase.WallSign` paired with standing sign block ID `of` (`"ns:path"`).
+pub fn BlockBase.wall_sign(of: str) -> BlockBase {
+    .WallSign { of: of.clone() }
+}
+
+/// Constructs a `BlockBase.CeilingHangingSign` with default black text.
+pub fn BlockBase.ceiling_hanging_sign(wood_type: str) -> BlockBase {
+    .CeilingHangingSign { wood_type: wood_type.clone(), default_text_color: SIGN_COLOR_DEFAULT }
+}
+
+/// Constructs a `BlockBase.CeilingHangingSign` with an explicit default `DyeColor` ID (`0..=15`, `0` = white).
+pub fn BlockBase.ceiling_hanging_sign_colored(wood_type: str, dye_color: u8) -> BlockBase {
+    .CeilingHangingSign { wood_type: wood_type.clone(), default_text_color: dye_color }
+}
+
+/// Constructs a `BlockBase.WallHangingSign` paired with ceiling hanging sign block ID `of` (`"ns:path"`).
+pub fn BlockBase.wall_hanging_sign(of: str) -> BlockBase {
+    .WallHangingSign { of: of.clone() }
 }
 
 /// Returns the canonical `MBLB` wire kind byte (`BLOCK_BASE_*`) for `base`.
@@ -603,15 +689,65 @@ pub fn BlockBase.kind(base: BlockBase) -> u8 {
         .Button => BLOCK_BASE_BUTTON,
         .PressurePlate => BLOCK_BASE_PRESSURE_PLATE,
         .Pillar => BLOCK_BASE_PILLAR,
+        .StandingSign { .. } => BLOCK_BASE_STANDING_SIGN,
+        .WallSign { .. } => BLOCK_BASE_WALL_SIGN,
+        .CeilingHangingSign { .. } => BLOCK_BASE_CEILING_HANGING_SIGN,
+        .WallHangingSign { .. } => BLOCK_BASE_WALL_HANGING_SIGN,
     }
 }
 
-/// Returns the `of` base block identifier for `BlockBase.Stairs`, or `""` for all other kinds.
+/// Returns the `of` / `wood_type` identifier for `Stairs` and sign bases, or `""` for all other kinds.
 pub fn BlockBase.of_id(base: BlockBase) -> str {
     match base {
         .Stairs { of } => of.clone(),
+        .StandingSign { wood_type, .. } => wood_type.clone(),
+        .WallSign { of } => of.clone(),
+        .CeilingHangingSign { wood_type, .. } => wood_type.clone(),
+        .WallHangingSign { of } => of.clone(),
         _ => "",
     }
+}
+
+/// Returns the encoded `MBLB` `param` byte (offset `+6`) for `base` (default sign text color, else `0`).
+pub fn BlockBase.param(base: BlockBase) -> u8 {
+    match base {
+        .StandingSign { default_text_color, .. } => {
+            if default_text_color == SIGN_COLOR_DEFAULT { 0u8 }
+            else if default_text_color <= 15u8 { BLOCK_BASE_SIGN_COLOR_SET | default_text_color }
+            else { 0xFFu8 }
+        },
+        .CeilingHangingSign { default_text_color, .. } => {
+            if default_text_color == SIGN_COLOR_DEFAULT { 0u8 }
+            else if default_text_color <= 15u8 { BLOCK_BASE_SIGN_COLOR_SET | default_text_color }
+            else { 0xFFu8 }
+        },
+        _ => 0u8,
+    }
+}
+
+/// Returns `true` when `MBLB` `kind` carries a non-empty `of` / `wood_type` string.
+pub fn block_base_uses_of(kind: u8) -> bool {
+    kind == BLOCK_BASE_STAIRS
+        || kind == BLOCK_BASE_STANDING_SIGN
+        || kind == BLOCK_BASE_WALL_SIGN
+        || kind == BLOCK_BASE_CEILING_HANGING_SIGN
+        || kind == BLOCK_BASE_WALL_HANGING_SIGN
+}
+
+/// Returns `true` when `MBLB` `kind` references another block ID in `of` (registered in pass 2).
+pub fn block_base_refs_block(kind: u8) -> bool {
+    kind == BLOCK_BASE_STAIRS
+        || kind == BLOCK_BASE_WALL_SIGN
+        || kind == BLOCK_BASE_WALL_HANGING_SIGN
+}
+
+/// Returns `true` when `param` is valid for `MBLB` `kind` (and `rsv_hi == 0`).
+pub fn block_base_param_valid(kind: u8, param: u8, rsv_hi: u8) -> bool {
+    if rsv_hi != 0u8 { return false }
+    if kind == BLOCK_BASE_STANDING_SIGN || kind == BLOCK_BASE_CEILING_HANGING_SIGN {
+        return param == 0u8 || (param >= BLOCK_BASE_SIGN_COLOR_SET && param <= (BLOCK_BASE_SIGN_COLOR_SET | 0x0Fu8))
+    }
+    param == 0u8
 }
 
 /// Pairs a `BlockDef` with an optional vanilla `BlockBase`, `BLOCK_BASE_FLAG_*` options, and `BlockSound`.
@@ -667,19 +803,30 @@ pub fn BlockWithBase.without_default_tags(move spec: BlockWithBase) -> BlockWith
 /// Decoded sparse `MBLB` block-base record pointing into an `MCNT` UTF-8 string pool.
 @derive(Copy, Eq)
 pub struct BlockBaseEntry {
-    /// Vanilla base kind (`BLOCK_BASE_STAIRS..=BLOCK_BASE_PILLAR`).
+    /// Vanilla base kind (`BLOCK_BASE_STAIRS..=BLOCK_BASE_MAX`).
     pub kind: u8
     /// Behaviour flags (`BLOCK_BASE_FLAG_*`).
     pub flags: u8
-    /// Byte offset of the `Stairs` `of` `"ns:path"` identifier in the string pool (`0` otherwise).
+    /// Kind-specific parameter byte (`0x80 | dye_id` for sign default text color, `0` otherwise).
+    pub param: u8
+    /// Byte offset of the `of` / `wood_type` `"ns:path"` identifier in the string pool (`0` otherwise).
     pub of_off: u32
-    /// Byte length of the `Stairs` `of` `"ns:path"` identifier in the string pool (`0` otherwise).
+    /// Byte length of the `of` / `wood_type` `"ns:path"` identifier in the string pool (`0` otherwise).
     pub of_len: u32
 }
 
 /// Returns `true` when `BLOCK_BASE_FLAG_NO_DEFAULT_TAGS` is set on `entry`.
 pub fn BlockBaseEntry.no_default_tags(entry: BlockBaseEntry) -> bool {
     (entry.flags & BLOCK_BASE_FLAG_NO_DEFAULT_TAGS) != 0u8
+}
+
+/// Returns the explicit default sign text `DyeColor` ID (`0..=15`), or `.None` for default black.
+pub fn BlockBaseEntry.default_text_color(entry: BlockBaseEntry) -> Option<u8> {
+    if (entry.param & BLOCK_BASE_SIGN_COLOR_SET) != 0u8 {
+        .Some(entry.param & 0x0Fu8)
+    } else {
+        .None
+    }
 }
 
 priv fn is_mc_ns_byte(c: u8) -> bool {
