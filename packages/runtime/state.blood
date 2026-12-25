@@ -1387,6 +1387,8 @@ pub struct HostBridge {
     pub client_media: ClientMediaBridgeState
     /// Exclusive owner slot and active dispatch state for `RWE1` batched redstone wire evaluation.
     pub redstone_wire: RedstoneWireRuntimeState
+    /// Per-slot ownership/cleanup bitmasks for collision policies, blast overrides, and block imitates.
+    pub block_policy: BlockPolicyBridgeState
     /// Latest server tick counter synced from `wire.HF_SERVER_TICK` (returned by `OP_CORE_TICK` on server hooks).
     pub server_tick: u64
     /// Cached `SLOT_SIM_SINK` (`12`) handle while `sim_cmd_mode != SIM_CMD_LIVE` (`0` in live mode),
@@ -2324,6 +2326,7 @@ pub fn HostBridge.new() -> HostBridge {
         client_vfx: client_vfx_bridge_state_new(),
         client_media: client_media_bridge_state_new(),
         redstone_wire: redstone_wire_runtime_state_new(),
+        block_policy: block_policy_bridge_state_new(),
         server_tick: 0u64,
         sim_sink_handle: 0u64,
         sim_cmd_mode: SIM_CMD_LIVE,

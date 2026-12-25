@@ -1,0 +1,407 @@
+namespace runtime
+
+// Runtime bridge for:
+//   - `WorldWrite.set_collision_policy` (`HC_SET_COLLISION_POLICY = 130`)
+//   - `WorldWrite.set_block_collision_policy` (`HC_SET_BLOCK_COLLISION_POLICY = 131`)
+//   - `WorldWrite.set_block_blast_resistance` (`HC_SET_BLOCK_BLAST_RESISTANCE = 132`)
+//   - Automatic per-slot cleanup (`HC_BLOCK_POLICY_CLEAR_SLOT = 133`, also clears `set_block_imitate`)
+//   - `Gpu.set_block_tint_batch` (`SYNC_OP_SET_BLOCK_TINT_BATCH = 421`, cleaned via `rt_client_vfx_clear_slot`)
+
+/// Host sync opcode: define, replace, or delete a mod-slot-scoped selective collision policy.
+pub const HC_SET_COLLISION_POLICY: u32 = 130u32
+/// Host sync opcode: bind or clear a selective collision policy across batched `(x, y, z)` positions.
+pub const HC_SET_BLOCK_COLLISION_POLICY: u32 = 131u32
+/// Host sync opcode: set or clear a per-position blast-resistance override.
+pub const HC_SET_BLOCK_BLAST_RESISTANCE: u32 = 132u32
+/// Host sync opcode: thread-safely clear one mod slot's collision policies, bindings, blast overrides, and imitates.
+pub const HC_BLOCK_POLICY_CLEAR_SLOT: u32 = 133u32
+/// Host sync opcode: set or clear batched client-side per-position `0xRRGGBBAA` block tints.
+pub const SYNC_OP_SET_BLOCK_TINT_BATCH: u32 = 421u32
+
+priv const BP_SLOT_WORDS: u64 = 16u64
+priv const BP_MAX_SLOTS: u32 = 1024u32
+
+/// Compact 1024-bit slot-ownership tracking for automatic server-side cleanup of collision policies,
+/// blast-resistance overrides, and `set_block_imitate` entries on disable/quarantine/trap/unload.
+@derive(Copy, Eq)
+pub struct BlockPolicyBridgeState {
+    /// 1024-bit mask of mod slots with active collision policies, blast overrides, or imitates.
+    pub active_slots: [u64; 16]
+    /// 1024-bit mask of mod slots awaiting `HC_BLOCK_POLICY_CLEAR_SLOT`.
+    pub pending_clear: [u64; 16]
+}
+
+/// Returns an empty `BlockPolicyBridgeState`.
+@budget(max_heap_allocs: 0)
+pub fn block_policy_bridge_state_new() -> BlockPolicyBridgeState {
+    BlockPolicyBridgeState {
+        active_slots: [0u64; 16],
+        pending_clear: [0u64; 16],
+    }
+}
+
+/// Marks `slot` as owning at least one server-side block-policy, blast-resistance, or imitate override.
+@budget(max_heap_allocs: 0)
+pub fn rt_block_policy_mark_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS || slot >= BP_MAX_SLOTS {
+        return
+    }
+    let w: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+    b.block_policy.active_slots[w] = b.block_policy.active_slots[w] | bit
+}
+
+/// Schedules host-side cleanup of `slot`'s collision policies, blast overrides, and imitates.
+pub fn rt_block_policy_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS || slot >= BP_MAX_SLOTS {
+        return
+    }
+    let w: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+    if (b.block_policy.active_slots[w] & bit) != 0u64 {
+        b.block_policy.active_slots[w] = b.block_policy.active_slots[w] & (~bit)
+        b.block_policy.pending_clear[w] = b.block_policy.pending_clear[w] | bit
+    }
+    let _removed: u32 = marrow.sim_block_policy_clear_slot_locked(mut b.sim.block_policy, slot)
+}
+
+/// Flushes pending `HC_BLOCK_POLICY_CLEAR_SLOT` notifications (the host handler is thread-safe and
+/// dispatches remote S2C clears onto the server thread when needed).
+@budget(max_heap_allocs: 0)
+pub fn rt_block_policy_flush_pending(mut b: HostBridge) needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        return
+    }
+    let req: [u8; 4] = [0u8; 4]
+    let out: [u8; 1] = [0u8; 1]
+    let w: u64 = 0u64
+    while w < BP_SLOT_WORDS {
+        let mask: u64 = b.block_policy.pending_clear[w]
+        if mask != 0u64 {
+            let k: u64 = 0u64
+            while k < 64u64 {
+                if (mask & (1u64 << k)) != 0u64 {
+                    wire.put_u32_le(mut req, 0u64, (w * 64u64 + k).to_u32())
+                    let _rc: i32 = rt_host_sync_call_mut(b, HC_BLOCK_POLICY_CLEAR_SLOT, req, mut out)
+                }
+                k += 1u64
+            }
+            b.block_policy.pending_clear[w] = 0u64
+        }
+        w += 1u64
+    }
+}
+
+/// Returns `true` when `op` is a `WorldWrite` block-policy or blast-resistance opcode.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_ww_block_policy_op(op: u32) -> bool {
+    op >= marrow.OP_WW_SET_COLLISION_POLICY && op <= marrow.OP_WW_SET_BLOCK_BLAST_RESISTANCE
+}
+
+/// Returns `true` when `op` is `OP_GPU_SET_BLOCK_TINT_BATCH`.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_gpu_block_tint_op(op: u32) -> bool {
+    op == marrow.OP_GPU_SET_BLOCK_TINT_BATCH
+}
+
+priv fn bp_reply_bool(out_ptr: u64, out_cap: u32, ok: bool) -> i32 needs { sys.SysC } {
+    if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let buf: [u8; 1] = [if ok { 1u8 } else { 0u8 }]
+    sys.SysC.msys_mem_write(out_ptr, buf)
+    1i32
+}
+
+priv fn bp_reply_u32(out_ptr: u64, out_cap: u32, val: u32) -> i32 needs { sys.SysC } {
+    if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let buf: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut buf, 0u64, val)
+    sys.SysC.msys_mem_write(out_ptr, buf)
+    4i32
+}
+
+priv fn rtw_set_collision_policy(
+    mut b: HostBridge,
+    slot: u32,
+    policy_id: u32,
+    flags: u32,
+    rules: [marrow.CollisionRule],
+) -> bool needs { sys.SysC } {
+    if policy_id == 0u32 || (flags & (~marrow.COLL_POLICY_FLAGS_MASK)) != 0u32 || rules.len() > marrow.COLL_POLICY_MAX_RULES {
+        return false
+    }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        let ok: bool = marrow.sim_set_collision_policy_locked(mut b.sim.block_policy, slot, policy_id, flags, rules)
+        if ok && rules.len() > 0u64 { rt_block_policy_mark_slot(mut b, slot) }
+        return ok
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 784] = [0u8; 784]
+    wire.put_u32_le(mut req, 0u64, slot)
+    wire.put_u32_le(mut req, 4u64, policy_id)
+    wire.put_u32_le(mut req, 8u64, flags)
+    wire.put_u32_le(mut req, 12u64, rules.len().to_u32())
+    let i: u64 = 0u64
+    while i < rules.len() {
+        if !marrow.encode_collision_rule(mut req, 16u64 + i * marrow.COLL_RULE_BYTES, rules[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    let total: u64 = 16u64 + rules.len() * marrow.COLL_RULE_BYTES
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, HC_SET_COLLISION_POLICY, req[0u64..total], mut out)
+    let ok: bool = rc == 1i32 && out[0u64] == 1u8
+    if ok && rules.len() > 0u64 { rt_block_policy_mark_slot(mut b, slot) }
+    ok
+}
+
+priv fn rtw_set_block_collision_policy(
+    mut b: HostBridge,
+    slot: u32,
+    dim: i32,
+    policy_id: u32,
+    coords: [i32],
+) -> u32 needs { sys.SysC } {
+    if coords.len() == 0u64 || (coords.len() % 3u64) != 0u64 { return 0u32 }
+    let count: u64 = coords.len() / 3u64
+    if count > marrow.COLL_POLICY_BATCH_MAX { return 0u32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        let n: u32 = marrow.sim_set_block_collision_policy_locked(mut b.sim.block_policy, slot, dim, policy_id, coords)
+        if n > 0u32 && policy_id != 0u32 { rt_block_policy_mark_slot(mut b, slot) }
+        return n
+    }
+    if !rt_host_sync_mut_allowed(b) { return 0u32 }
+    let buf: Vec<u8> = Vec.filled<u8>(16u64 + count * 12u64, 0u8)
+    let bm: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut bm, 0u64, slot)
+    wire.put_i32_le(mut bm, 4u64, dim)
+    wire.put_u32_le(mut bm, 8u64, policy_id)
+    wire.put_u32_le(mut bm, 12u64, count.to_u32())
+    let i: u64 = 0u64
+    while i < coords.len() {
+        wire.put_i32_le(mut bm, 16u64 + i * 4u64, coords[i])
+        i += 1u64
+    }
+    let out: [u8; 4] = [0u8; 4]
+    let rc: i32 = rt_host_sync_call_mut(b, HC_SET_BLOCK_COLLISION_POLICY, buf.view_of(), mut out)
+    if rc != 4i32 { return 0u32 }
+    let n: u32 = wire.get_u32_le(out, 0u64)
+    if n > 0u32 && policy_id != 0u32 { rt_block_policy_mark_slot(mut b, slot) }
+    n
+}
+
+priv fn rtw_set_block_blast_resistance(
+    mut b: HostBridge,
+    slot: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    resistance: f32,
+    flags: u32,
+) -> bool needs { sys.SysC } {
+    if !resistance.is_finite() || (flags & (~marrow.BLAST_FLAGS_MASK)) != 0u32 { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        let ok: bool = marrow.sim_set_block_blast_resistance_locked(mut b.sim.block_policy, slot, dim, x, y, z, resistance, flags)
+        if ok && resistance >= 0.0f32 { rt_block_policy_mark_slot(mut b, slot) }
+        return ok
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 28] = [0u8; 28]
+    wire.put_u32_le(mut req, 0u64, slot)
+    wire.put_i32_le(mut req, 4u64, dim)
+    wire.put_i32_le(mut req, 8u64, x)
+    wire.put_i32_le(mut req, 12u64, y)
+    wire.put_i32_le(mut req, 16u64, z)
+    wire.put_u32_le(mut req, 20u64, resistance.to_bits())
+    wire.put_u32_le(mut req, 24u64, flags)
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, HC_SET_BLOCK_BLAST_RESISTANCE, req, mut out)
+    let ok: bool = rc == 1i32 && out[0u64] == 1u8
+    if ok && resistance >= 0.0f32 { rt_block_policy_mark_slot(mut b, slot) }
+    ok
+}
+
+/// Raw-pointer dispatcher for `OP_WW_SET_COLLISION_POLICY`, `OP_WW_SET_BLOCK_COLLISION_POLICY`,
+/// and `OP_WW_SET_BLOCK_BLAST_RESISTANCE`.
+pub fn rt_dispatch_ww_block_policy_raw(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let il: u64 = in_len.to_u64()
+    if op == marrow.OP_WW_SET_COLLISION_POLICY {
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if il < 12u64 || il > 780u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let raw: [u8; 784] = [0u8; 784]
+        wire.put_u32_le(mut raw, 0u64, mod_slot)
+        sys.SysC.msys_mem_copy(in_ptr, mut raw[4u64..(4u64 + il)])
+        let policy_id: u32 = wire.get_u32_le(raw, 4u64)
+        let flags: u32 = wire.get_u32_le(raw, 8u64)
+        let rcnt: u64 = wire.get_u32_le(raw, 12u64).to_u64()
+        if policy_id == 0u32
+            || (flags & (~marrow.COLL_POLICY_FLAGS_MASK)) != 0u32
+            || rcnt > marrow.COLL_POLICY_MAX_RULES
+            || il != 12u64 + rcnt * marrow.COLL_RULE_BYTES
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let i: u64 = 0u64
+        while i < rcnt {
+            if marrow.decode_collision_rule(raw, 16u64 + i * marrow.COLL_RULE_BYTES) is .None {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            i += 1u64
+        }
+        if b_sl[0u64].host_sync_call_fn == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) { return bp_reply_bool(out_ptr, out_cap, false) }
+            let rules: Vec<marrow.CollisionRule> = Vec.with_capacity<marrow.CollisionRule>(rcnt)
+            let j: u64 = 0u64
+            while j < rcnt {
+                if marrow.decode_collision_rule(raw, 16u64 + j * marrow.COLL_RULE_BYTES) is .Some(r) {
+                    rules.push(r)
+                }
+                j += 1u64
+            }
+            let ok: bool = marrow.sim_set_collision_policy_locked(mut b_sl[0u64].sim.block_policy, mod_slot, policy_id, flags, rules.view_of())
+            if ok && rcnt > 0u64 { rt_block_policy_mark_slot(mut b_sl[0u64], mod_slot) }
+            return bp_reply_bool(out_ptr, out_cap, ok)
+        }
+        if !rt_host_sync_mut_allowed(b_sl[0u64]) { return bp_reply_bool(out_ptr, out_cap, false) }
+        let out: [u8; 1] = [0u8; 1]
+        let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], HC_SET_COLLISION_POLICY, raw[0u64..(4u64 + il)], mut out)
+        let ok: bool = rc == 1i32 && out[0u64] == 1u8
+        if ok && rcnt > 0u64 { rt_block_policy_mark_slot(mut b_sl[0u64], mod_slot) }
+        return bp_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_SET_BLOCK_COLLISION_POLICY {
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if il < 12u64 || il > 12u64 + marrow.COLL_POLICY_BATCH_MAX * 12u64 || in_ptr == 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let hdr: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+        let dim: i32 = wire.get_i32_le(hdr, 0u64)
+        let policy_id: u32 = wire.get_u32_le(hdr, 4u64)
+        let count: u64 = wire.get_u32_le(hdr, 8u64).to_u64()
+        if count == 0u64 || count > marrow.COLL_POLICY_BATCH_MAX || il != 12u64 + count * 12u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let buf: Vec<u8> = Vec.filled<u8>(4u64 + il, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bm, 0u64, mod_slot)
+        sys.SysC.msys_mem_copy(in_ptr, mut bm[4u64..(4u64 + il)])
+        if b_sl[0u64].host_sync_call_fn == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) { return bp_reply_u32(out_ptr, out_cap, 0u32) }
+            let bv: [u8] = buf.view_of()
+            let coords: Vec<i32> = Vec.with_capacity<i32>(count * 3u64)
+            let i: u64 = 0u64
+            while i < count * 3u64 {
+                coords.push(wire.get_i32_le(bv, 16u64 + i * 4u64))
+                i += 1u64
+            }
+            let n: u32 = marrow.sim_set_block_collision_policy_locked(mut b_sl[0u64].sim.block_policy, mod_slot, dim, policy_id, coords.view_of())
+            if n > 0u32 && policy_id != 0u32 { rt_block_policy_mark_slot(mut b_sl[0u64], mod_slot) }
+            return bp_reply_u32(out_ptr, out_cap, n)
+        }
+        if !rt_host_sync_mut_allowed(b_sl[0u64]) { return bp_reply_u32(out_ptr, out_cap, 0u32) }
+        let out: [u8; 4] = [0u8; 4]
+        let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], HC_SET_BLOCK_COLLISION_POLICY, buf.view_of(), mut out)
+        let n: u32 = if rc == 4i32 { wire.get_u32_le(out, 0u64) } else { 0u32 }
+        if n > 0u32 && policy_id != 0u32 { rt_block_policy_mark_slot(mut b_sl[0u64], mod_slot) }
+        return bp_reply_u32(out_ptr, out_cap, n)
+    }
+    // OP_WW_SET_BLOCK_BLAST_RESISTANCE
+    if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if il != 24u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let req: [u8; 24] = [0u8; 24]
+    sys.SysC.msys_mem_copy(in_ptr, mut req)
+    let dim: i32 = wire.get_i32_le(req, 0u64)
+    let x: i32 = wire.get_i32_le(req, 4u64)
+    let y: i32 = wire.get_i32_le(req, 8u64)
+    let z: i32 = wire.get_i32_le(req, 12u64)
+    let res: f32 = f32.from_bits(wire.get_u32_le(req, 16u64))
+    let flags: u32 = wire.get_u32_le(req, 20u64)
+    if !res.is_finite() || (flags & (~marrow.BLAST_FLAGS_MASK)) != 0u32 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let ok: bool = rtw_set_block_blast_resistance(mut b_sl[0u64], mod_slot, dim, x, y, z, res, flags)
+    bp_reply_bool(out_ptr, out_cap, ok)
+}
+
+/// Raw-pointer dispatcher for client-only `OP_GPU_SET_BLOCK_TINT_BATCH`.
+pub fn rt_dispatch_gpu_block_tint_raw(
+    bh: u64,
+    mod_slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let il: u64 = in_len.to_u64()
+    if il < 12u64 || il > 12u64 + marrow.BLOCK_TINT_BATCH_MAX * 12u64 || in_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr: [u8; 12] = [0u8; 12]
+    sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+    let dim: i32 = wire.get_i32_le(hdr, 0u64)
+    let tint_rgba: u32 = wire.get_u32_le(hdr, 4u64)
+    let count: u64 = wire.get_u32_le(hdr, 8u64).to_u64()
+    if count > marrow.BLOCK_TINT_BATCH_MAX || il != 12u64 + count * 12u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if count == 0u64 && tint_rgba != 0u32 {
+        return bp_reply_u32(out_ptr, out_cap, 0u32)
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(4u64 + il, 0u8)
+    let bm: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut bm, 0u64, mod_slot)
+    sys.SysC.msys_mem_copy(in_ptr, mut bm[4u64..(4u64 + il)])
+    if b_sl[0u64].host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b_sl[0u64]) { return bp_reply_u32(out_ptr, out_cap, 0u32) }
+        let bv: [u8] = buf.view_of()
+        let coords: Vec<i32> = Vec.with_capacity<i32>(count * 3u64)
+        let i: u64 = 0u64
+        while i < count * 3u64 {
+            coords.push(wire.get_i32_le(bv, 16u64 + i * 4u64))
+            i += 1u64
+        }
+        let n: u32 = marrow.sim_set_block_tint_batch_locked(mut b_sl[0u64].sim.block_policy, mod_slot, dim, tint_rgba, coords.view_of())
+        if n > 0u32 && tint_rgba != 0u32 && mod_slot < CVFX_MAX_SLOTS {
+            let w: u64 = (mod_slot / 64u32).to_u64()
+            b_sl[0u64].client_vfx.active_block_tints[w] = b_sl[0u64].client_vfx.active_block_tints[w] | (1u64 << (mod_slot % 64u32).to_u64())
+        }
+        return bp_reply_u32(out_ptr, out_cap, n)
+    }
+    if !rt_host_sync_mut_allowed(b_sl[0u64]) { return bp_reply_u32(out_ptr, out_cap, 0u32) }
+    let out: [u8; 4] = [0u8; 4]
+    let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_SET_BLOCK_TINT_BATCH, buf.view_of(), mut out)
+    let n: u32 = if rc == 4i32 { wire.get_u32_le(out, 0u64) } else { 0u32 }
+    if n > 0u32 && tint_rgba != 0u32 && mod_slot < CVFX_MAX_SLOTS {
+        let w: u64 = (mod_slot / 64u32).to_u64()
+        b_sl[0u64].client_vfx.active_block_tints[w] = b_sl[0u64].client_vfx.active_block_tints[w] | (1u64 << (mod_slot % 64u32).to_u64())
+    }
+    bp_reply_u32(out_ptr, out_cap, n)
+}

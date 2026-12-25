@@ -92,6 +92,8 @@ pub const ED_FLAG_SPECTATOR: u32 = 1u32 << 11u32
 pub const ED_FLAG_PICKUP_DELAY: u32 = 1u32 << 12u32
 /// `EntityDetails.flags` bit 13: entity is currently riding a vehicle (`Entity.isPassenger() == true`).
 pub const ED_FLAG_IS_PASSENGER: u32 = 1u32 << 13u32
+/// `EntityDetails.flags` bit 14: `entity.getPistonPushReaction() == PushReaction.IGNORE_ENTITY`.
+pub const ED_FLAG_PISTON_IGNORE: u32 = 1u32 << 14u32
 /// Sentinel value (`0xFF`) for absent `EntityDetails.collar_color` or `item_rotation`.
 pub const ED_NONE_U8: u8 = 0xFFu8
 /// Fixed little-endian wire size of one `EntityDetails` (`72` bytes).

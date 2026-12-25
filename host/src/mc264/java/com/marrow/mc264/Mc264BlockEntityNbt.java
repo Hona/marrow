@@ -203,7 +203,7 @@ public final class Mc264BlockEntityNbt {
             case HostCallCodec.HC_BLOCK_UPDATE_SHAPE -> hcBlockUpdateShape(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_ROLL_BLOCK_LOOT -> hcRollBlockLoot(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_ITEM_SET_ENCHANT_FILTER -> hcItemSetEnchantFilter(ad, in, inLen, out, outCap);
-            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+            default -> Mc264CollisionPolicy.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
 

@@ -1,0 +1,33 @@
+namespace runtime
+
+test "block_policy_and_tint_predicates_and_slot_clear" {
+    assert rt_is_ww_block_policy_op(marrow.OP_WW_SET_COLLISION_POLICY)
+    assert rt_is_ww_block_policy_op(marrow.OP_WW_SET_BLOCK_COLLISION_POLICY)
+    assert rt_is_ww_block_policy_op(marrow.OP_WW_SET_BLOCK_BLAST_RESISTANCE)
+    assert !rt_is_ww_block_policy_op(marrow.OP_WW_SET_BLOCK_IMITATE)
+    assert rt_is_gpu_block_tint_op(marrow.OP_GPU_SET_BLOCK_TINT_BATCH)
+    assert !rt_is_gpu_block_tint_op(marrow.OP_GPU_BLOCK_SCENE_FREE)
+
+    let b: HostBridge = HostBridge.new()
+    rt_block_policy_mark_slot(mut b, 67u32)
+    b.client_vfx.active_block_tints[1u64] = 1u64 << 3u64
+    let rules: [marrow.CollisionRule; 1] = [marrow.collision_rule(marrow.COLL_MATCH_HOSTILE, true)]
+    assert marrow.sim_set_collision_policy_locked(mut b.sim.block_policy, 67u32, 1u32, 0u32, rules)
+    let coords: [i32; 3] = [1i32, 64i32, 2i32]
+    assert marrow.sim_set_block_collision_policy_locked(mut b.sim.block_policy, 67u32, 0i32, 1u32, coords) == 1u32
+    assert marrow.sim_set_block_blast_resistance_locked(mut b.sim.block_policy, 67u32, 0i32, 1i32, 64i32, 2i32, 20000.0f32, 1u32)
+    assert marrow.sim_set_block_tint_batch_locked(mut b.sim.block_policy, 67u32, 0i32, 0x96FFC8FFu32, coords) == 1u32
+
+    let _ = rt_lod_clear_slot(mut b, 67u32)
+    assert (b.block_policy.active_slots[1u64] & (1u64 << 3u64)) == 0u64
+    assert (b.block_policy.pending_clear[1u64] & (1u64 << 3u64)) != 0u64
+    assert (b.client_vfx.active_block_tints[1u64] & (1u64 << 3u64)) == 0u64
+    assert (b.client_vfx.pending_clear_filters[1u64] & (1u64 << 3u64)) != 0u64
+    assert b.sim.block_policy.policies.len() == 0u64
+    assert b.sim.block_policy.bindings.len() == 0u64
+    assert b.sim.block_policy.blast_overrides.len() == 0u64
+    assert b.sim.block_policy.tints.len() == 0u64
+
+    // Out-of-range slot is a safe no-op.
+    rt_block_policy_clear_slot(mut b, 9999u32)
+}

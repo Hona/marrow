@@ -5221,6 +5221,25 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         wire.put_f32_le(mut req, 0u64, scale)
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_LOOK_SENSITIVITY_SCALE, req)
     }
+    fn set_block_tint_batch(dim: i32, tint_rgba: u32, coords: [i32]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || (coords.len() % 3u64) != 0u64 { return 0u32 }
+        let count: u64 = coords.len() / 3u64
+        if count > BLOCK_TINT_BATCH_MAX { return 0u32 }
+        if count == 0u64 && tint_rgba != 0u32 { return 0u32 }
+        let buf: Vec<u8> = Vec.filled<u8>(12u64 + count * 12u64, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_i32_le(mut bm, 0u64, dim)
+        wire.put_u32_le(mut bm, 4u64, tint_rgba)
+        wire.put_u32_le(mut bm, 8u64, count.to_u32())
+        let i: u64 = 0u64
+        while i < coords.len() {
+            wire.put_i32_le(mut bm, 12u64 + i * 4u64, coords[i])
+            i += 1u64
+        }
+        let out: [u8; 4] = [0u8; 4]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_BLOCK_TINT_BATCH, buf.view_of(), mut out)
+        if rc < 4i32 { 0u32 } else { wire.get_u32_le(out, 0u64) }
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }
         let req: [u8; 1] = [mode]
@@ -10312,6 +10331,64 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_i32_le(mut req, 16u64, xp_cost)
         wire.put_i32_le(mut req, 20u64, material_cost)
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ANVIL_SET_RESULT, req)
+    }
+    fn set_collision_policy(policy_id: u32, flags: u32, rules: [CollisionRule]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || policy_id == 0u32
+            || (flags & (~COLL_POLICY_FLAGS_MASK)) != 0u32
+            || rules.len() > COLL_POLICY_MAX_RULES
+        {
+            return false
+        }
+        let req: [u8; 780] = [0u8; 780]
+        wire.put_u32_le(mut req, 0u64, policy_id)
+        wire.put_u32_le(mut req, 4u64, flags)
+        wire.put_u32_le(mut req, 8u64, rules.len().to_u32())
+        let i: u64 = 0u64
+        while i < rules.len() {
+            if !encode_collision_rule(mut req, 12u64 + i * COLL_RULE_BYTES, rules[i]) {
+                return false
+            }
+            i += 1u64
+        }
+        let total: u64 = 12u64 + rules.len() * COLL_RULE_BYTES
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_COLLISION_POLICY, req[0u64..total])
+    }
+    fn set_block_collision_policy(dim: i32, policy_id: u32, coords: [i32]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || coords.len() == 0u64 || (coords.len() % 3u64) != 0u64 {
+            return 0u32
+        }
+        let count: u64 = coords.len() / 3u64
+        if count > COLL_POLICY_BATCH_MAX { return 0u32 }
+        let buf: Vec<u8> = Vec.filled<u8>(12u64 + count * 12u64, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_i32_le(mut bm, 0u64, dim)
+        wire.put_u32_le(mut bm, 4u64, policy_id)
+        wire.put_u32_le(mut bm, 8u64, count.to_u32())
+        let i: u64 = 0u64
+        while i < coords.len() {
+            wire.put_i32_le(mut bm, 12u64 + i * 4u64, coords[i])
+            i += 1u64
+        }
+        let out: [u8; 4] = [0u8; 4]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_COLLISION_POLICY, buf.view_of(), mut out)
+        if rc < 4i32 { 0u32 } else { wire.get_u32_le(out, 0u64) }
+    }
+    fn set_block_blast_resistance(dim: i32, x: i32, y: i32, z: i32, resistance: f32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || !resistance.is_finite()
+            || (flags & (~BLAST_FLAGS_MASK)) != 0u32
+        {
+            return false
+        }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, resistance.to_bits())
+        wire.put_u32_le(mut req, 20u64, flags)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_BLAST_RESISTANCE, req)
     }
 }
 

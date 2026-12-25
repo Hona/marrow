@@ -966,6 +966,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     rt_client_vfx_clear_slot(mut b, slot)
     rt_client_media_clear_slot(mut b, slot)
     rt_rwe_clear_slot(mut b, slot)
+    rt_block_policy_clear_slot(mut b, slot)
     rt_tp_clear_provider_cfg(mut b, slot)
     rt_hud_phase_clear_slot(mut b, slot)
     rt_screen_meta_clear_slot(mut b, slot)
@@ -8819,7 +8820,7 @@ priv fn svc_dispatch_world_write(
     } else if rt_is_ww_wearables_op(op) {
         rt_dispatch_ww_wearables(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if rt_is_ww_fluid_block_op(op) {
-        rt_dispatch_ww_fluid_block(bh, op, in_bytes, out_ptr, out_cap)
+        rt_dispatch_ww_fluid_block_for(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if rt_is_ww_entity_combat_op(op) {
         rt_dispatch_ww_entity_combat(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
@@ -11646,6 +11647,12 @@ priv fn svc_dispatch_with_handles_aux_raw(
     }
     if svc_id == abi_vtable.SVC_GPU && rt_is_gpu_block_scene_op(op) {
         return rt_dispatch_gpu_block_scene_raw(bh, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_GPU && rt_is_gpu_block_tint_op(op) {
+        return rt_dispatch_gpu_block_tint_raw(bh, mod_slot, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_WORLD_WRITE && rt_is_ww_block_policy_op(op) {
+        return rt_dispatch_ww_block_policy_raw(bh, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
     if svc_id == abi_vtable.SVC_UI && rt_is_ui_builder_op(op) {
         return rt_dispatch_ui_builder_raw(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)

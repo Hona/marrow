@@ -214,3 +214,46 @@ test "MEXT MSKL, MSMT, BLOCK_BASE_SKULL/WALL_SKULL, and EFF_FLAG_PREVENT_TELEPOR
     let .Ok(vm) = ContentPackView.open(rm.view_of()) else { assert false; return }
     assert vm.skull_count() == 2u32 && vm.smithing_template_count() == 1u32
 }
+
+test "mext_mbtn_block_tint_roundtrip_merge_and_mblx_flags" {
+    assert BLOCK_TINT_MAGIC == 0x4E54_424Du32
+    assert STRIDE_BLOCK_TINT == 16u32
+    assert MBLX_SKIP_SAME_NEIGHBOR == (1u32 << 19u32)
+    assert MBLX_EMPTY_OCCLUSION == (1u32 << 20u32)
+    assert MBLX_LIGHT_DAMPEN_WHEN_ACTIVE == (1u32 << 21u32)
+    assert MBLX_FORCE_SOLID_ON == (1u32 << 22u32)
+    assert MBLX_NO_LOOT_TABLE == (1u32 << 23u32)
+    assert MBLX_LIGHT_FROM_PROP == (1u32 << 24u32)
+    assert MBLX_SIGNAL_SOURCE_PROP == (1u32 << 25u32)
+    assert MBLX_NO_MOB_SPAWN == (1u32 << 26u32)
+    assert MBLX_FLAGS_MASK == ((1u32 << 27u32) - 1u32)
+
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.set_block_tint("ma", "inferium_farmland", BLOCK_TINT_CONSTANT, 0xFF111111u32)
+    // Duplicate (block_hash, tint_index) keeps the last write.
+    b1.set_block_tint("ma", "inferium_farmland", BLOCK_TINT_CONSTANT, 0xFF748E00u32)
+    b1.set_block_tint_layer("ma", "inferium_farmland", 1u8, BLOCK_TINT_GRASS, 0xDEAD_BEEFu32)
+    let .Ok(r1) = b1.finish_checked() else { assert false; return }
+    let .Ok(v1) = ContentPackView.open(r1.view_of()) else { assert false; return }
+    assert v1.block_tint_count() == 2u32
+    let .Some(t0) = v1.block_tint_at(r1.view_of(), 0u32) else { assert false; return }
+    let .Some(t1) = v1.block_tint_at(r1.view_of(), 1u32) else { assert false; return }
+    assert t0.block_hash == id_hash("ma", "inferium_farmland") && t0.tint_index == 0u8
+    assert t0.tint_kind == BLOCK_TINT_CONSTANT && t0.tint_argb == 0xFF748E00u32
+    assert t1.tint_index == 1u8 && t1.tint_kind == BLOCK_TINT_GRASS && t1.tint_argb == 0u32
+
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.set_block_tint("ma", "supremium_farmland", BLOCK_TINT_CONSTANT, 0xFFC40000u32)
+    let .Ok(r2) = b2.finish_checked() else { assert false; return }
+    let .Ok(rm) = merge_content_packs_strict([r1, r2]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(rm.view_of()) else { assert false; return }
+    assert vm.block_tint_count() == 3u32
+
+    let bad_kind: ContentPackBuilder = ContentPackBuilder.new()
+    bad_kind.set_block_tint("ma", "bad", BLOCK_TINT_NONE, 0u32)
+    assert bad_kind.finish_checked() is .Err(.MalformedPacket)
+
+    let bad_idx: ContentPackBuilder = ContentPackBuilder.new()
+    bad_idx.set_block_tint_layer("ma", "bad", 8u8, BLOCK_TINT_FOLIAGE, 0u32)
+    assert bad_idx.finish_checked() is .Err(.MalformedPacket)
+}

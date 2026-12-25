@@ -789,6 +789,9 @@ public final class Mc264EntityInspect {
         if (e.isPassenger()) {
             flags |= ServerEventCodec.ED_FLAG_IS_PASSENGER;
         }
+        if (e.getPistonPushReaction() == net.minecraft.world.level.material.PushReaction.IGNORE_ENTITY) {
+            flags |= ServerEventCodec.ED_FLAG_PISTON_IGNORE;
+        }
         if (e instanceof LivingEntity le) {
             flags |= ServerEventCodec.ED_FLAG_LIVING;
             health = safeF32(le.getHealth());

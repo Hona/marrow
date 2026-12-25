@@ -104,9 +104,15 @@ public final class Mc264MimicModels {
     private record ResolvedMat(BakedQuad.MaterialInfo info, BlockState state, int tintIndex, Material.Baked particle) {}
     private record RetexturedModel(BlockStateModel model, IdentityHashMap<BakedQuad, TintBinding> tints) {}
 
+    /** Stored client-side per-position block tint ({@code 0xAARRGGBB}). */
+    record TintEntry(int ownerSlot, int argb) {}
+
     private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, OverrideEntry>> BY_DIM = new ConcurrentHashMap<>();
     private static final AtomicInteger TOTAL_ENTRIES = new AtomicInteger();
     private static volatile boolean hasAnyOverrides;
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, TintEntry>> TINT_BY_DIM = new ConcurrentHashMap<>();
+    private static final AtomicInteger TOTAL_TINTS = new AtomicInteger();
+    private static volatile boolean hasAnyTints;
     private static volatile int activeDim;
     private static volatile IntFunction<BlockState> stateResolver;
     private static volatile BlockStateModelSet cachedModelSet;
@@ -129,6 +135,176 @@ public final class Mc264MimicModels {
     /** Returns {@code true} when at least one override is currently registered. */
     public static boolean hasAnyOverrides() {
         return hasAnyOverrides;
+    }
+
+    /** Returns the total number of registered per-position block tints across all dimensions (for tests). */
+    public static int totalTintCount() {
+        return TOTAL_TINTS.get();
+    }
+
+    /** Returns {@code true} when at least one per-position block tint is currently registered. */
+    public static boolean hasAnyTints() {
+        return hasAnyTints;
+    }
+
+    /** Converts canonical {@code 0xRRGGBBAA} to Minecraft {@code 0xAARRGGBB}. */
+    static int rgbaToArgb(int rgba) {
+        return ((rgba & 0xFF) << 24) | (rgba >>> 8);
+    }
+
+    /** Channel-wise multiplies two {@code 0xAARRGGBB} colors with rounding. */
+    static int multiplyArgb(int a, int b) {
+        if (a == -1) return b;
+        if (b == -1) return a;
+        int aa = (((a >>> 24) & 0xFF) * ((b >>> 24) & 0xFF) + 127) / 255;
+        int rr = (((a >>> 16) & 0xFF) * ((b >>> 16) & 0xFF) + 127) / 255;
+        int gg = (((a >>> 8) & 0xFF) * ((b >>> 8) & 0xFF) + 127) / 255;
+        int bb = ((a & 0xFF) * (b & 0xFF) + 127) / 255;
+        return (aa << 24) | (rr << 16) | (gg << 8) | bb;
+    }
+
+    /** Handles {@link com.marrow.hostcore.ClientVfxCodec#SYNC_OP_SET_BLOCK_TINT_BATCH}. */
+    static int syncSetBlockTintBatch(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen < 16 || out == null || outCap < 4) return -1;
+        int slot = com.marrow.hostcore.HostCallCodec.getLe32(in, 0);
+        int dim = com.marrow.hostcore.HostCallCodec.getLe32(in, 4);
+        int tintRgba = com.marrow.hostcore.HostCallCodec.getLe32(in, 8);
+        int count = com.marrow.hostcore.HostCallCodec.getLe32(in, 12);
+        if (slot < 0 || count < 0 || count > com.marrow.hostcore.ClientVfxCodec.BLOCK_TINT_BATCH_MAX
+            || inLen != 16 + count * 12) {
+            return -1;
+        }
+        if (mc != null && !mc.isSameThread()) {
+            com.marrow.hostcore.HostCallCodec.putLe32(out, 0, 0);
+            return 4;
+        }
+        if (mc != null && mc.level != null) {
+            activeDim = Mc264Adapter.dimensionId(mc.level);
+        }
+        if (count == 0) {
+            int cleared = tintRgba == 0 ? clearTintsBySlot(mc, slot) : 0;
+            com.marrow.hostcore.HostCallCodec.putLe32(out, 0, cleared);
+            return 4;
+        }
+        int argb = rgbaToArgb(tintRgba);
+        int applied = 0;
+        java.util.HashSet<Long> dirtySections = (mc != null && mc.level != null && Mc264Adapter.dimensionId(mc.level) == dim)
+            ? new java.util.HashSet<>() : null;
+        if (tintRgba == 0) {
+            ConcurrentHashMap<Long, TintEntry> map = TINT_BY_DIM.get(dim);
+            if (map != null) {
+                for (int i = 0; i < count; i++) {
+                    int at = 16 + i * 12;
+                    int x = com.marrow.hostcore.HostCallCodec.getLe32(in, at);
+                    int y = com.marrow.hostcore.HostCallCodec.getLe32(in, at + 4);
+                    int z = com.marrow.hostcore.HostCallCodec.getLe32(in, at + 8);
+                    long pk = packPos(x, y, z);
+                    TintEntry cur = map.get(pk);
+                    if (cur != null && cur.ownerSlot() == slot && map.remove(pk, cur)) {
+                        TOTAL_TINTS.decrementAndGet();
+                        applied++;
+                        if (dirtySections != null) dirtySections.add(packPos(x >> 4, y >> 4, z >> 4));
+                    }
+                }
+                if (TOTAL_TINTS.get() <= 0) {
+                    TOTAL_TINTS.set(0);
+                    hasAnyTints = false;
+                }
+            }
+        } else {
+            ConcurrentHashMap<Long, TintEntry> map = TINT_BY_DIM.computeIfAbsent(dim, _ -> new ConcurrentHashMap<>());
+            TintEntry entry = new TintEntry(slot, argb);
+            for (int i = 0; i < count; i++) {
+                int at = 16 + i * 12;
+                int x = com.marrow.hostcore.HostCallCodec.getLe32(in, at);
+                int y = com.marrow.hostcore.HostCallCodec.getLe32(in, at + 4);
+                int z = com.marrow.hostcore.HostCallCodec.getLe32(in, at + 8);
+                long pk = packPos(x, y, z);
+                TintEntry prev = map.get(pk);
+                if (entry.equals(prev)) {
+                    applied++;
+                    continue;
+                }
+                if (prev == null && TOTAL_TINTS.get() >= com.marrow.hostcore.ClientVfxCodec.BLOCK_TINT_MAX_ENTRIES) {
+                    continue;
+                }
+                TintEntry replaced = map.put(pk, entry);
+                if (replaced == null) TOTAL_TINTS.incrementAndGet();
+                applied++;
+                if (dirtySections != null) dirtySections.add(packPos(x >> 4, y >> 4, z >> 4));
+            }
+            hasAnyTints = TOTAL_TINTS.get() > 0;
+        }
+        if (dirtySections != null && !dirtySections.isEmpty()) {
+            markSectionsDirty(mc, dim, dirtySections);
+        }
+        com.marrow.hostcore.HostCallCodec.putLe32(out, 0, applied);
+        return 4;
+    }
+
+    /** Thread-safely clears all per-position block tints owned by {@code slot}. */
+    public static int clearTintsBySlot(int slot) {
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        Minecraft mc = (ad != null && ad.runtime() != null && !ad.runtime().isDedicatedServer()) ? ad.clientInstance() : null;
+        return clearTintsBySlot(mc, slot);
+    }
+
+    private static int clearTintsBySlot(Minecraft mc, int slot) {
+        if (!hasAnyTints) return 0;
+        int removed = 0;
+        java.util.HashMap<Integer, java.util.HashSet<Long>> dirtyByDim = mc != null ? new java.util.HashMap<>() : null;
+        for (Map.Entry<Integer, ConcurrentHashMap<Long, TintEntry>> de : TINT_BY_DIM.entrySet()) {
+            int dim = de.getKey();
+            ConcurrentHashMap<Long, TintEntry> map = de.getValue();
+            for (Map.Entry<Long, TintEntry> e : map.entrySet()) {
+                if (slot == MimicCodec.ALL_SLOTS || e.getValue().ownerSlot() == slot) {
+                    if (map.remove(e.getKey(), e.getValue())) {
+                        TOTAL_TINTS.decrementAndGet();
+                        removed++;
+                        if (dirtyByDim != null) {
+                            long pk = e.getKey();
+                            dirtyByDim.computeIfAbsent(dim, _ -> new java.util.HashSet<>())
+                                .add(packPos(unpackX(pk) >> 4, unpackY(pk) >> 4, unpackZ(pk) >> 4));
+                        }
+                    }
+                }
+            }
+        }
+        if (TOTAL_TINTS.get() <= 0) {
+            TOTAL_TINTS.set(0);
+            hasAnyTints = false;
+        }
+        if (dirtyByDim != null && !dirtyByDim.isEmpty()) {
+            if (mc.isSameThread()) {
+                for (Map.Entry<Integer, java.util.HashSet<Long>> de : dirtyByDim.entrySet()) {
+                    markSectionsDirty(mc, de.getKey(), de.getValue());
+                }
+            } else {
+                mc.execute(() -> {
+                    for (Map.Entry<Integer, java.util.HashSet<Long>> de : dirtyByDim.entrySet()) {
+                        markSectionsDirty(mc, de.getKey(), de.getValue());
+                    }
+                });
+            }
+        }
+        return removed;
+    }
+
+    private static void markSectionsDirty(Minecraft mc, int dim, java.util.Set<Long> sections) {
+        if (mc == null || mc.level == null || Mc264Adapter.dimensionId(mc.level) != dim) return;
+        for (Long sec : sections) {
+            long s = sec.longValue();
+            int sx = unpackX(s);
+            int sy = unpackY(s);
+            int sz = unpackZ(s);
+            mc.level.setSectionRangeDirty(sx, sy, sz, sx, sy, sz);
+        }
+    }
+
+    private static TintEntry lookupActiveTint(BlockPos pos) {
+        if (!hasAnyTints || pos == null) return null;
+        ConcurrentHashMap<Long, TintEntry> map = TINT_BY_DIM.get(activeDim);
+        return map != null ? map.get(packPos(pos.getX(), pos.getY(), pos.getZ())) : null;
     }
 
     /** Packs {@code (x, y, z)} using Minecraft's {@code BlockPos.asLong} layout (without triggering MC {@code <clinit>}). */
@@ -170,6 +346,9 @@ public final class Mc264MimicModels {
         BY_DIM.clear();
         TOTAL_ENTRIES.set(0);
         hasAnyOverrides = false;
+        TINT_BY_DIM.clear();
+        TOTAL_TINTS.set(0);
+        hasAnyTints = false;
         RETEXTURED_CACHE.clear();
         MAT_FACE_CACHE.clear();
         blockByHash = Collections.emptyMap();
@@ -250,6 +429,7 @@ public final class Mc264MimicModels {
     }
 
     private static void clearBySlot(Minecraft mc, int slot) {
+        clearTintsBySlot(mc, slot);
         if (!hasAnyOverrides) return;
         for (Map.Entry<Integer, ConcurrentHashMap<Long, OverrideEntry>> de : BY_DIM.entrySet()) {
             int dim = de.getKey();
@@ -384,18 +564,29 @@ public final class Mc264MimicModels {
         BlockStateModel model,
         long seed
     ) {
-        if (!hasAnyOverrides || state == null || !(state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef)) {
+        if ((!hasAnyOverrides && !hasAnyTints) || state == null || !(state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef)) {
             renderer.tesselateBlock(out, ox, oy, oz, getter, pos, state, model, seed);
             return;
         }
+        TintEntry posTint = lookupActiveTint(pos);
+        final BlockQuadOutput targetOut;
+        if (posTint != null) {
+            final int tintArgb = posTint.argb();
+            targetOut = (qx, qy, qz, quad, qi) -> {
+                qi.setColor(multiplyArgb(qi.getColor(), tintArgb));
+                out.put(qx, qy, qz, quad, qi);
+            };
+        } else {
+            targetOut = out;
+        }
         OverrideEntry entry = lookupActive(pos);
         if (entry == null) {
-            renderer.tesselateBlock(out, ox, oy, oz, getter, pos, state, model, seed);
+            renderer.tesselateBlock(targetOut, ox, oy, oz, getter, pos, state, model, seed);
             return;
         }
         BlockStateModelSet ms = modelSet();
         if (ms == null) {
-            renderer.tesselateBlock(out, ox, oy, oz, getter, pos, state, model, seed);
+            renderer.tesselateBlock(targetOut, ox, oy, oz, getter, pos, state, model, seed);
             return;
         }
         // Mode A: full BlockState mimic/facade.
@@ -404,25 +595,25 @@ public final class Mc264MimicModels {
             if (mimic != null && !mimic.isAir() && mimic.getBlock() != state.getBlock()
                 && mimic.getRenderShape() == RenderShape.MODEL) {
                 BlockStateModel mimicModel = ms.get(mimic);
-                renderer.tesselateBlock(out, ox, oy, oz, getter, pos, mimic, mimicModel, mimic.getSeed(pos));
+                renderer.tesselateBlock(targetOut, ox, oy, oz, getter, pos, mimic, mimicModel, mimic.getSeed(pos));
                 return;
             }
-            renderer.tesselateBlock(out, ox, oy, oz, getter, pos, state, model, seed);
+            renderer.tesselateBlock(targetOut, ox, oy, oz, getter, pos, state, model, seed);
             return;
         }
         // Mode B: multi-slot framed-block sprite retexturing.
         RetexturedModel rm = getOrBuildRetextured(ms, state, model, entry.flags(), entry.slots());
         if (rm == null) {
-            renderer.tesselateBlock(out, ox, oy, oz, getter, pos, state, model, seed);
+            renderer.tesselateBlock(targetOut, ox, oy, oz, getter, pos, state, model, seed);
             return;
         }
         if (rm.tints().isEmpty()) {
-            renderer.tesselateBlock(out, ox, oy, oz, getter, pos, state, rm.model(), seed);
+            renderer.tesselateBlock(targetOut, ox, oy, oz, getter, pos, state, rm.model(), seed);
             return;
         }
         BlockColors bc = blockColors();
         if (bc == null) {
-            renderer.tesselateBlock(out, ox, oy, oz, getter, pos, state, rm.model(), seed);
+            renderer.tesselateBlock(targetOut, ox, oy, oz, getter, pos, state, rm.model(), seed);
             return;
         }
         IdentityHashMap<BakedQuad, TintBinding> tintMap = rm.tints();
@@ -434,7 +625,7 @@ public final class Mc264MimicModels {
                     qi.setColor(src.colorInWorld(tb.state(), getter, pos));
                 }
             }
-            out.put(qx, qy, qz, quad, qi);
+            targetOut.put(qx, qy, qz, quad, qi);
         };
         renderer.tesselateBlock(tintedOut, ox, oy, oz, getter, pos, state, rm.model(), seed);
     }

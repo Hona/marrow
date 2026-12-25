@@ -26,6 +26,10 @@ priv fn rtw_hc_bool(ctx: HostSyncCtx, hc_op: u32, req: [u8]) -> bool needs { sys
 }
 
 priv fn rt_dispatch_ww_fluid_block(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    rt_dispatch_ww_fluid_block_for(bh, NO_ACTIVE_MOD_SLOT, op, in_bytes, out_ptr, out_cap)
+}
+
+priv fn rt_dispatch_ww_fluid_block_for(bh: u64, mod_slot: u32, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
     if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
     let ctx: HostSyncCtx = rt_host_sync_ctx_take(bh)
     if op == marrow.OP_WW_SET_BLOCK_FLAGS {
@@ -47,5 +51,16 @@ priv fn rt_dispatch_ww_fluid_block(bh: u64, op: u32, in_bytes: [u8], out_ptr: u6
     if !max_p.is_finite() || max_p < 0.0f32 || (flags & (~marrow.IMITATE_FLAGS_MASK)) != 0u32 {
         return abi_vtable.SVC_ERR_BAD_ARG
     }
-    svc_reply_bool(out_ptr, out_cap, rtw_hc_bool(ctx, HC_SET_BLOCK_IMITATE, in_bytes))
+    let req32: [u8; 32] = [0u8; 32]
+    let ci: u64 = 0u64
+    while ci < 28u64 { req32[ci] = in_bytes[ci]; ci += 1u64 }
+    wire.put_u32_le(mut req32, 28u64, mod_slot)
+    let ok: bool = rtw_hc_bool(ctx, HC_SET_BLOCK_IMITATE, req32)
+    if ok && flags != 0u32 && mod_slot < MAX_MOD_SLOTS {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rt_block_policy_mark_slot(mut b_sl[0u64], mod_slot)
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    svc_reply_bool(out_ptr, out_cap, ok)
 }

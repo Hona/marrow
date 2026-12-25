@@ -4613,6 +4613,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_look_sensitivity_locked(mut st.frame_capture, slot, scale)
         })
     }
+    fn set_block_tint_batch(dim: i32, tint_rgba: u32, coords: [i32]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return 0u32 }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_block_tint_batch_locked(mut st.block_policy, slot, dim, tint_rgba, coords)
+        })
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !smooth_camera_mode_valid(mode) {
             return false
@@ -9669,6 +9676,27 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.entity_combat.last_anvil_result = .Some(SimAnvilResult { result, xp_cost, material_cost })
             true
+        })
+    }
+    fn set_collision_policy(policy_id: u32, flags: u32, rules: [CollisionRule]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_collision_policy_locked(mut st.block_policy, slot, policy_id, flags, rules)
+        })
+    }
+    fn set_block_collision_policy(dim: i32, policy_id: u32, coords: [i32]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return 0u32 }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_block_collision_policy_locked(mut st.block_policy, slot, dim, policy_id, coords)
+        })
+    }
+    fn set_block_blast_resistance(dim: i32, x: i32, y: i32, z: i32, resistance: f32, flags: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_block_blast_resistance_locked(mut st.block_policy, slot, dim, x, y, z, resistance, flags)
         })
     }
 
