@@ -474,6 +474,37 @@ pub shareable extern service SysC {
         input: [u8],
     ) -> u64 = "msys_jp_submit"
 
+    /// Submits a runtime-owned internal job (for example `BMOD_OP_TERRAIN_PREVIEW = 9`) isolated
+    /// from mod-visible `msys_jp_poll`/`msys_jp_take`/`msys_jp_cancel`/`msys_jp_stats`.
+    fn msys_jp_submit_internal(
+        h: u64,
+        mod_slot: u32,
+        op: u64,
+        kind: u32,
+        priority: u32,
+        flags: u32,
+        input: [u8],
+    ) -> u64 = "msys_jp_submit_internal"
+
+    /// Cancels and discards runtime-owned internal job `id` for `mod_slot` (`id == 0` cancels all
+    /// internal jobs for `mod_slot`). Returns `1` if at least one job was affected, else `0`.
+    fn msys_jp_cancel_internal(h: u64, mod_slot: u32, id: u64) -> i32 = "msys_jp_cancel_internal"
+
+    /// Cancels and discards all runtime-owned internal jobs across all slots. Returns affected count.
+    fn msys_jp_cancel_all_internal(h: u64) -> u32 = "msys_jp_cancel_all_internal"
+
+    /// Pops completed runtime-owned internal 24-byte LE `JobDone` records into `out_buf`.
+    fn msys_jp_poll_internal(h: u64, mod_slot: u32, mut out_buf: [u8]) -> u32 = "msys_jp_poll_internal"
+
+    /// Copies and frees a completed runtime-owned internal job's payload into `out_buf`.
+    fn msys_jp_take_internal(h: u64, mod_slot: u32, id: u64, mut out_buf: [u8]) -> i64 = "msys_jp_take_internal"
+
+    /// Returns `1` when runtime-owned internal job `id` is still queued, running, done, or unclaimed.
+    fn msys_jp_has_internal_job(h: u64, mod_slot: u32, id: u64) -> i32 = "msys_jp_has_internal_job"
+
+    /// Returns `1` when `mod_slot` is currently bound to a live module and the pool is active.
+    fn msys_jp_is_slot_bound(h: u64, mod_slot: u32) -> i32 = "msys_jp_is_slot_bound"
+
     /// Cancels job `id` for `mod_slot` (`id == 0` cancels and purges all jobs for `mod_slot`).
     /// Returns `1` if at least one job was affected, else `0`.
     fn msys_jp_cancel(h: u64, mod_slot: u32, id: u64) -> i32 = "msys_jp_cancel"

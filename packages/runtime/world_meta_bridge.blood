@@ -1268,6 +1268,7 @@ pub fn rt_drain_world_meta_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC }
     if applied > 0u32 {
         let wid: marrow.WorldIdentity = b.world_meta.world_identity
         rt_chunk_events_observe_identity(mut b.chunk_events, wid.world_epoch, wid.dim_epoch, wid.dim)
+        rt_world_query_observe_world_epoch(mut b, wid.world_epoch)
     }
     if applied == 0u32
         && b.diag_ring_addr != 0u64

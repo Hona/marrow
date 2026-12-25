@@ -1,0 +1,697 @@
+namespace marrow
+
+// Server-side world-generator terrain preview contract (#365):
+// `Core.terrain_preview_config` (SVC 0, op 23, 0x0017),
+// `WorldRead.terrain_preview_info` (SVC 7, op 60, 0x073C),
+// `BMOD_OP_TERRAIN_PREVIEW = 9` worker envelope codecs, deterministic
+// provider `config_hash`, strict `MTS1`/`MCS1` output validation, and
+// deterministic `SimHost` helpers.
+
+/// `Core.terrain_preview_config` flag: skip the vanilla `ChunkGenerator` step for every
+/// dimension listed in `replace_dims` and invoke `on_terrain_preview` with an empty `base`.
+pub const PREVIEW_CFG_FLAG_REPLACE_DIM: u32 = 1u32
+
+/// Bitmask of all valid `Core.terrain_preview_config` flag bits (`0x1`).
+pub const PREVIEW_CFG_FLAG_VALID_MASK: u32 = PREVIEW_CFG_FLAG_REPLACE_DIM
+
+/// Maximum number of dimension IDs accepted in `Core.terrain_preview_config`'s `replace_dims` (`64`).
+pub const PREVIEW_CFG_MAX_REPLACE_DIMS: u64 = 64u64
+
+/// Maximum opaque configuration byte length accepted by `Core.terrain_preview_config` (`16 KiB`).
+pub const PREVIEW_CFG_MAX_BYTES: u64 = 16u64 * 1024u64
+
+/// Fixed little-endian header size of an `OP_CORE_TERRAIN_PREVIEW_CONFIG` request (`12` bytes).
+pub const PREVIEW_CFG_HDR_WIRE_BYTES: u64 = 12u64
+
+/// Maximum total wire byte length of an `OP_CORE_TERRAIN_PREVIEW_CONFIG` request (`16,652` bytes).
+pub const PREVIEW_CFG_MAX_WIRE_BYTES: u64 =
+    PREVIEW_CFG_HDR_WIRE_BYTES + PREVIEW_CFG_MAX_REPLACE_DIMS * 4u64 + PREVIEW_CFG_MAX_BYTES
+
+/// `TerrainPreviewInfo.flags` bit: an active provider replaces vanilla terrain generation for `dim`.
+pub const PREVIEW_INFO_FLAG_REPLACES_DIM: u32 = 1u32
+
+/// Bitmask of all valid `TerrainPreviewInfo.flags` bits (`0x1`).
+pub const PREVIEW_INFO_FLAG_VALID_MASK: u32 = PREVIEW_INFO_FLAG_REPLACES_DIM
+
+/// Fixed little-endian wire size of `TerrainPreviewReq` (`36` bytes).
+pub const TERRAIN_PREVIEW_REQ_WIRE_BYTES: u64 = 36u64
+
+/// Fixed little-endian header size of a `BMOD_OP_TERRAIN_PREVIEW` worker job input (`44` bytes:
+/// 36-byte `TerrainPreviewReq`, `cfg_len: u32`, `base_len: u32`).
+pub const TERRAIN_PREVIEW_JOB_HDR_BYTES: u64 = 44u64
+
+/// Fixed little-endian wire size of `TerrainPreviewInfo` (`24` bytes).
+pub const TERRAIN_PREVIEW_INFO_WIRE_BYTES: u64 = 24u64
+
+/// Maximum raw output byte length accepted from `on_terrain_preview` (`16 MiB`, matching `JOB_MAX_IO_BYTES`).
+pub const TERRAIN_PREVIEW_MAX_OUT_BYTES: u64 = JOB_MAX_IO_BYTES
+
+/// `MCS1` header flag bits disallowed on mod-authored `on_terrain_preview` outputs.
+priv const TP_MCS1_FORBIDDEN_FLAGS: u16 =
+    MCS1_FLAG_UNLOADING | MCS1_FLAG_UPGRADED_DFU | MCS1_FLAG_FROM_LOADED
+
+priv const TP_FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325u64
+priv const TP_FNV_PRIME: u64 = 0x0000_0100_0000_01B3u64
+
+/// Request passed to a `.Gen` mod's pure `on_terrain_preview(req, cfg, base)` worker entrypoint.
+///
+/// `seed` is strictly server-side-only and is never exposed in `WorldQueryDone`,
+/// `world_query_take`, or to clients.
+@derive(Copy, Eq)
+pub struct TerrainPreviewReq {
+    /// Server-side-only world seed.
+    pub seed: u64
+    /// `xxh64(canonical_dim_id, 0)` matching `WorldIdentity.dim_key_hash` (`0` if unknown).
+    pub dim_key_hash: u64
+    /// Target numeric dimension ID (`0` overworld, `-1` nether, `1` end, or custom ID).
+    pub dim: i32
+    /// Origin block X (`detail = 0`) or chunk X (`detail = 1`).
+    pub origin_x: i32
+    /// Origin block Z (`detail = 0`) or chunk Z (`detail = 1`).
+    pub origin_z: i32
+    /// Detail level (`TERRAIN_DETAIL_FAST_GRID = 0` or `TERRAIN_DETAIL_TERRAIN = 1`).
+    pub detail: u8
+    /// Horizontal sample stride in blocks (`1 | 2 | 4 | 8 | 16`, or `1` for `detail = 1`).
+    pub step: u8
+    /// Sample count along X (`1..=255`, or `16` for `detail = 1`).
+    pub count_x: u8
+    /// Sample count along Z (`1..=255`, or `16` for `detail = 1`).
+    pub count_z: u8
+    /// Dimension generator sea level in blocks.
+    pub sea_level: i16
+    /// Dimension minimum Y in blocks.
+    pub min_y: i16
+}
+
+/// Summary of active server-side terrain-preview providers returned by `WorldRead.terrain_preview_info`.
+@derive(Copy, Eq)
+pub struct TerrainPreviewInfo {
+    /// Deterministic 64-bit hash over active providers' `(mod_id, version, flags, replace_dims, cfg)`
+    /// in canonical `SECT_TOPO_ORDER` (`0` when `provider_count == 0`).
+    pub config_hash: u64
+    /// Count of active, enabled, non-quarantined `terrain_preview: true` providers.
+    pub provider_count: u32
+    /// Count of active, enabled, non-quarantined `.Gen` mods subscribing to `HOOK_CHUNK_GEN`
+    /// without `terrain_preview: true`.
+    pub unpreviewed_gen_count: u32
+    /// Bitmask of `PREVIEW_INFO_FLAG_*` bits for the queried dimension.
+    pub flags: u32
+    /// Reserved for future use (always `0`).
+    pub reserved: u32
+}
+
+/// Returns a zero-initialized `TerrainPreviewReq`.
+@budget(max_heap_allocs: 0)
+pub fn terrain_preview_req_empty() -> TerrainPreviewReq {
+    TerrainPreviewReq {
+        seed: 0u64
+        dim_key_hash: 0u64
+        dim: 0i32
+        origin_x: 0i32
+        origin_z: 0i32
+        detail: 0u8
+        step: 0u8
+        count_x: 0u8
+        count_z: 0u8
+        sea_level: 0i16
+        min_y: 0i16
+    }
+}
+
+/// Returns a zero-initialized `TerrainPreviewInfo`.
+@budget(max_heap_allocs: 0)
+pub fn terrain_preview_info_empty() -> TerrainPreviewInfo {
+    TerrainPreviewInfo {
+        config_hash: 0u64
+        provider_count: 0u32
+        unpreviewed_gen_count: 0u32
+        flags: 0u32
+        reserved: 0u32
+    }
+}
+
+/// Returns `true` when `Core.terrain_preview_config` arguments satisfy flag and size limits.
+@budget(max_heap_allocs: 0)
+pub fn terrain_preview_cfg_is_valid(flags: u32, replace_dims_len: u64, cfg_len: u64) -> bool {
+    (flags & (~PREVIEW_CFG_FLAG_VALID_MASK)) == 0u32
+        && replace_dims_len <= PREVIEW_CFG_MAX_REPLACE_DIMS
+        && cfg_len <= PREVIEW_CFG_MAX_BYTES
+}
+
+/// Encodes `req` as 36 little-endian bytes into `dst[0..36]`. Returns `false` if `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_terrain_preview_req(mut dst: [u8], req: TerrainPreviewReq) -> bool {
+    if dst.len() < TERRAIN_PREVIEW_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, req.seed)
+    wire.put_u64_le(mut dst, 8u64, req.dim_key_hash)
+    wire.put_i32_le(mut dst, 16u64, req.dim)
+    wire.put_i32_le(mut dst, 20u64, req.origin_x)
+    wire.put_i32_le(mut dst, 24u64, req.origin_z)
+    dst[28u64] = req.detail
+    dst[29u64] = req.step
+    dst[30u64] = req.count_x
+    dst[31u64] = req.count_z
+    wire.put_u16_le(mut dst, 32u64, wire.mcs1_i16_to_u16(req.sea_level))
+    wire.put_u16_le(mut dst, 34u64, wire.mcs1_i16_to_u16(req.min_y))
+    true
+}
+
+/// Decodes a 36-byte little-endian `TerrainPreviewReq` from `src`. Returns `.None` if `src.len() != 36`.
+@budget(max_heap_allocs: 0)
+pub fn decode_terrain_preview_req(src: [u8]) -> Option<TerrainPreviewReq> {
+    if src.len() != TERRAIN_PREVIEW_REQ_WIRE_BYTES {
+        return .None
+    }
+    .Some(TerrainPreviewReq {
+        seed: wire.get_u64_le(src, 0u64)
+        dim_key_hash: wire.get_u64_le(src, 8u64)
+        dim: wire.get_i32_le(src, 16u64)
+        origin_x: wire.get_i32_le(src, 20u64)
+        origin_z: wire.get_i32_le(src, 24u64)
+        detail: src[28u64]
+        step: src[29u64]
+        count_x: src[30u64]
+        count_z: src[31u64]
+        sea_level: wire.mcs1_u16_to_i16(wire.get_u16_le(src, 32u64))
+        min_y: wire.mcs1_u16_to_i16(wire.get_u16_le(src, 34u64))
+    })
+}
+
+/// Encodes the 44-byte `BMOD_OP_TERRAIN_PREVIEW` worker job input header into `dst[0..44]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_terrain_preview_job_hdr(
+    mut dst: [u8],
+    req: TerrainPreviewReq,
+    cfg_len: u32,
+    base_len: u32,
+) -> bool {
+    if dst.len() < TERRAIN_PREVIEW_JOB_HDR_BYTES || cfg_len.to_u64() > PREVIEW_CFG_MAX_BYTES {
+        return false
+    }
+    if !encode_terrain_preview_req(mut dst[0u64..TERRAIN_PREVIEW_REQ_WIRE_BYTES], req) {
+        return false
+    }
+    wire.put_u32_le(mut dst, 36u64, cfg_len)
+    wire.put_u32_le(mut dst, 40u64, base_len)
+    true
+}
+
+/// Decodes a 44-byte `BMOD_OP_TERRAIN_PREVIEW` worker job input header.
+/// Returns `.None` when `src.len() != 44` or `cfg_len > PREVIEW_CFG_MAX_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn decode_terrain_preview_job_hdr(src: [u8]) -> Option<(TerrainPreviewReq, u32, u32)> {
+    if src.len() != TERRAIN_PREVIEW_JOB_HDR_BYTES {
+        return .None
+    }
+    let .Some(req) = decode_terrain_preview_req(src[0u64..TERRAIN_PREVIEW_REQ_WIRE_BYTES]) else {
+        return .None
+    }
+    let cfg_len: u32 = wire.get_u32_le(src, 36u64)
+    let base_len: u32 = wire.get_u32_le(src, 40u64)
+    if cfg_len.to_u64() > PREVIEW_CFG_MAX_BYTES {
+        return .None
+    }
+    .Some((req, cfg_len, base_len))
+}
+
+/// Encodes `info` as 24 little-endian bytes into `dst[0..24]`. Returns `false` if `dst` is too small
+/// or `info.reserved != 0` or `info.flags` contains unknown bits.
+@budget(max_heap_allocs: 0)
+pub fn encode_terrain_preview_info(mut dst: [u8], info: TerrainPreviewInfo) -> bool {
+    if dst.len() < TERRAIN_PREVIEW_INFO_WIRE_BYTES
+        || info.reserved != 0u32
+        || (info.flags & (~PREVIEW_INFO_FLAG_VALID_MASK)) != 0u32
+    {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, info.config_hash)
+    wire.put_u32_le(mut dst, 8u64, info.provider_count)
+    wire.put_u32_le(mut dst, 12u64, info.unpreviewed_gen_count)
+    wire.put_u32_le(mut dst, 16u64, info.flags)
+    wire.put_u32_le(mut dst, 20u64, 0u32)
+    true
+}
+
+/// Decodes a 24-byte little-endian `TerrainPreviewInfo` from `src`. Rejects wrong length,
+/// unknown `flags`, and non-zero `reserved`.
+@budget(max_heap_allocs: 0)
+pub fn decode_terrain_preview_info(src: [u8]) -> Option<TerrainPreviewInfo> {
+    if src.len() != TERRAIN_PREVIEW_INFO_WIRE_BYTES {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 16u64)
+    let reserved: u32 = wire.get_u32_le(src, 20u64)
+    if reserved != 0u32 || (flags & (~PREVIEW_INFO_FLAG_VALID_MASK)) != 0u32 {
+        return .None
+    }
+    .Some(TerrainPreviewInfo {
+        config_hash: wire.get_u64_le(src, 0u64)
+        provider_count: wire.get_u32_le(src, 8u64)
+        unpreviewed_gen_count: wire.get_u32_le(src, 12u64)
+        flags: flags
+        reserved: 0u32
+    })
+}
+
+/// Encodes the 12-byte `OP_CORE_TERRAIN_PREVIEW_CONFIG` request header into `dst[0..12]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_terrain_preview_cfg_hdr(mut dst: [u8], flags: u32, dim_count: u32, cfg_len: u32) -> bool {
+    if dst.len() < PREVIEW_CFG_HDR_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, flags)
+    wire.put_u32_le(mut dst, 4u64, dim_count)
+    wire.put_u32_le(mut dst, 8u64, cfg_len)
+    true
+}
+
+/// Decodes the 12-byte `OP_CORE_TERRAIN_PREVIEW_CONFIG` request header `(flags, dim_count, cfg_len)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_terrain_preview_cfg_hdr(src: [u8]) -> Option<(u32, u32, u32)> {
+    if src.len() < PREVIEW_CFG_HDR_WIRE_BYTES {
+        return .None
+    }
+    .Some((
+        wire.get_u32_le(src, 0u64),
+        wire.get_u32_le(src, 4u64),
+        wire.get_u32_le(src, 8u64),
+    ))
+}
+
+/// Encodes a complete `OP_CORE_TERRAIN_PREVIEW_CONFIG` request into `dst` and returns the byte
+/// count written, or `0` when arguments exceed limits or `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_terrain_preview_cfg_into(
+    mut dst: [u8],
+    flags: u32,
+    replace_dims: [i32],
+    cfg: [u8],
+) -> u64 {
+    if !terrain_preview_cfg_is_valid(flags, replace_dims.len(), cfg.len()) {
+        return 0u64
+    }
+    let dims_bytes: u64 = replace_dims.len() * 4u64
+    let total: u64 = PREVIEW_CFG_HDR_WIRE_BYTES + dims_bytes + cfg.len()
+    if dst.len() < total {
+        return 0u64
+    }
+    let _ok: bool = encode_terrain_preview_cfg_hdr(
+        mut dst[0u64..PREVIEW_CFG_HDR_WIRE_BYTES],
+        flags,
+        replace_dims.len().to_u32(),
+        cfg.len().to_u32(),
+    )
+    let i: u64 = 0u64
+    while i < replace_dims.len() {
+        wire.put_i32_le(mut dst, PREVIEW_CFG_HDR_WIRE_BYTES + i * 4u64, replace_dims[i])
+        i += 1u64
+    }
+    let cfg_off: u64 = PREVIEW_CFG_HDR_WIRE_BYTES + dims_bytes
+    let k: u64 = 0u64
+    while k < cfg.len() {
+        dst[cfg_off + k] = cfg[k]
+        k += 1u64
+    }
+    total
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tp_fnv_bytes(h0: u64, data: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    while i < data.len() {
+        h = (h ^ data[i].to_u64()) * TP_FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tp_fnv_u32(h0: u64, v: u32) -> u64 {
+    let b: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut b, 0u64, v)
+    tp_fnv_bytes(h0, b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tp_fnv_i32(h0: u64, v: i32) -> u64 {
+    let b: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut b, 0u64, v)
+    tp_fnv_bytes(h0, b)
+}
+
+/// Returns the initial 64-bit FNV-1a accumulator for `TerrainPreviewInfo.config_hash`.
+@budget(max_heap_allocs: 0)
+pub fn terrain_preview_hash_init() -> u64 {
+    tp_fnv_bytes(TP_FNV_OFFSET, "MTP1")
+}
+
+/// Folds one active provider's `(mod_id, version, flags, replace_dims, cfg)` into a deterministic
+/// length-framed 64-bit FNV-1a `config_hash` accumulator.
+@budget(max_heap_allocs: 0)
+pub fn terrain_preview_hash_provider(
+    h0: u64,
+    mod_id: [u8],
+    version: [u8],
+    flags: u32,
+    replace_dims: [i32],
+    cfg: [u8],
+) -> u64 {
+    let h: u64 = tp_fnv_u32(h0, mod_id.len().to_u32())
+    h = tp_fnv_bytes(h, mod_id)
+    h = tp_fnv_u32(h, version.len().to_u32())
+    h = tp_fnv_bytes(h, version)
+    h = tp_fnv_u32(h, flags)
+    h = tp_fnv_u32(h, replace_dims.len().to_u32())
+    let i: u64 = 0u64
+    while i < replace_dims.len() {
+        h = tp_fnv_i32(h, replace_dims[i])
+        i += 1u64
+    }
+    h = tp_fnv_u32(h, cfg.len().to_u32())
+    tp_fnv_bytes(h, cfg)
+}
+
+/// Finalizes a `TerrainPreviewInfo.config_hash` (`0` when `provider_count == 0`, non-zero otherwise).
+@budget(max_heap_allocs: 0)
+pub fn terrain_preview_hash_finish(h: u64, provider_count: u32) -> u64 {
+    if provider_count == 0u32 {
+        return 0u64
+    }
+    let fin: u64 = tp_fnv_u32(h, provider_count)
+    if fin == 0u64 { 1u64 } else { fin }
+}
+
+/// Strictly validates a non-empty `on_terrain_preview` output payload against `req` with zero heap
+/// allocations.
+///
+/// For `TERRAIN_DETAIL_FAST_GRID` (`0`), requires a valid `MTS1` v1 payload (`Mts1Reader.open`)
+/// matching `dim`, `origin_x`, `origin_z`, `step`, `count_x`, and `count_z`.
+/// For `TERRAIN_DETAIL_TERRAIN` (`1`), requires a valid `MCS1` v1 payload (`Mcs1Reader.open`,
+/// `<= MCS1_MAX_SNAPSHOT_BYTES` and `<= TERRAIN_PREVIEW_MAX_OUT_BYTES`) matching `dim`,
+/// `cx == origin_x`, and `cz == origin_z`, without `UNLOADING`, `UPGRADED_DFU`, or `FROM_LOADED`.
+@budget(max_heap_allocs: 0)
+pub fn terrain_preview_validate_output(req: TerrainPreviewReq, buf: [u8]) -> bool {
+    if buf.is_empty() || buf.len() > TERRAIN_PREVIEW_MAX_OUT_BYTES {
+        return false
+    }
+    if req.detail == TERRAIN_DETAIL_FAST_GRID {
+        if buf.len() > MTS1_MAX_BYTES {
+            return false
+        }
+        let .Ok(r) = Mts1Reader.open(buf) else {
+            return false
+        }
+        return r.header.dim == req.dim
+            && r.header.origin_x == req.origin_x
+            && r.header.origin_z == req.origin_z
+            && r.header.step == req.step.to_u16()
+            && r.header.count_x == req.count_x.to_u16()
+            && r.header.count_z == req.count_z.to_u16()
+    }
+    if req.detail == TERRAIN_DETAIL_TERRAIN {
+        if req.step != 1u8 || req.count_x != 16u8 || req.count_z != 16u8 {
+            return false
+        }
+        if buf.len() > MCS1_MAX_SNAPSHOT_BYTES {
+            return false
+        }
+        let .Ok(r) = Mcs1Reader.open(buf) else {
+            return false
+        }
+        if (r.header.flags & TP_MCS1_FORBIDDEN_FLAGS) != 0u16 {
+            return false
+        }
+        return r.header.dim == req.dim
+            && r.header.cx == req.origin_x
+            && r.header.cz == req.origin_z
+    }
+    false
+}
+
+/// Returns a sorted, deduplicated copy of `dims`.
+pub fn terrain_preview_canonical_dims(dims: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity<i32>(dims.len())
+    let i: u64 = 0u64
+    while i < dims.len() {
+        out.push(dims[i])
+        i += 1u64
+    }
+    // Insertion sort (len <= 64).
+    let a: u64 = 1u64
+    while a < out.len() {
+        let key: i32 = out[a]
+        let b: u64 = a
+        while b > 0u64 && out[b - 1u64] > key {
+            out[b] = out[b - 1u64]
+            b -= 1u64
+        }
+        out[b] = key
+        a += 1u64
+    }
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    while r < out.len() {
+        if w == 0u64 || out[r] != out[w - 1u64] {
+            out[w] = out[r]
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while out.len() > w {
+        let _d: i32 = out.pop() ?? 0i32
+    }
+    out
+}
+
+/// One simulated active terrain-preview provider entry inside `SimTerrainPreviewState`.
+pub struct SimTerrainPreviewProvider {
+    /// Provider mod identifier.
+    pub mod_id: str
+    /// Provider mod version string.
+    pub version: str
+    /// Registered `PREVIEW_CFG_FLAG_*` bitmask.
+    pub flags: u32
+    /// Sorted, deduplicated replaced dimension IDs (`<= 64`).
+    pub replace_dims: Vec<i32>
+    /// Registered opaque configuration bytes (`<= 16 KiB`).
+    pub cfg: Vec<u8>
+}
+
+/// Deterministic in-memory terrain-preview state backing `SimHost`.
+pub struct SimTerrainPreviewState {
+    /// Simulates manifest `terrain_preview: true` for the calling mod (defaults to `true`).
+    pub enabled: bool
+    /// Calling mod identifier used when `Core.terrain_preview_config` registers a config.
+    pub self_mod_id: str
+    /// Calling mod version used when `Core.terrain_preview_config` registers a config.
+    pub self_version: str
+    /// `true` once the calling mod called `Core.terrain_preview_config` (or was registered explicitly).
+    pub self_configured: bool
+    /// Calling mod's latest `PREVIEW_CFG_FLAG_*` bitmask.
+    pub self_flags: u32
+    /// Calling mod's latest sorted, deduplicated `replace_dims`.
+    pub self_replace_dims: Vec<i32>
+    /// Calling mod's latest opaque `cfg` bytes.
+    pub self_cfg: Vec<u8>
+    /// Additional simulated providers in `SECT_TOPO_ORDER`.
+    pub providers: Vec<SimTerrainPreviewProvider>
+    /// Simulated count of active `.Gen` mods subscribing to `HOOK_CHUNK_GEN` without `terrain_preview: true`.
+    pub unpreviewed_gen_count: u32
+}
+
+/// Creates a default, empty `SimTerrainPreviewState`.
+pub fn sim_terrain_preview_state_new() -> SimTerrainPreviewState {
+    SimTerrainPreviewState {
+        enabled: true
+        self_mod_id: "sim_mod"
+        self_version: "0.1.0"
+        self_configured: false
+        self_flags: 0u32
+        self_replace_dims: Vec.new<i32>()
+        self_cfg: Vec.new<u8>()
+        providers: Vec.new<SimTerrainPreviewProvider>()
+        unpreviewed_gen_count: 0u32
+    }
+}
+
+priv fn tp_copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tp_dims_contains(dims: [i32], dim: i32) -> bool {
+    let i: u64 = 0u64
+    while i < dims.len() {
+        if dims[i] == dim {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Applies `Core.terrain_preview_config` directly to a locked `SimTerrainPreviewState`.
+pub fn sim_terrain_preview_config_in(
+    mut st: SimTerrainPreviewState,
+    flags: u32,
+    replace_dims: [i32],
+    cfg: [u8],
+) -> bool {
+    if !st.enabled || !terrain_preview_cfg_is_valid(flags, replace_dims.len(), cfg.len()) {
+        return false
+    }
+    st.self_configured = true
+    st.self_flags = flags
+    st.self_replace_dims = terrain_preview_canonical_dims(replace_dims)
+    st.self_cfg = tp_copy_bytes(cfg)
+    true
+}
+
+/// Computes `WorldRead.terrain_preview_info(dim)` from a locked `SimTerrainPreviewState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_terrain_preview_info_in(st: SimTerrainPreviewState, dim: i32) -> TerrainPreviewInfo {
+    let h: u64 = terrain_preview_hash_init()
+    let count: u32 = 0u32
+    let info_flags: u32 = 0u32
+    if st.enabled && st.self_configured {
+        h = terrain_preview_hash_provider(
+            h,
+            st.self_mod_id,
+            st.self_version,
+            st.self_flags,
+            st.self_replace_dims.view_of(),
+            st.self_cfg.view_of(),
+        )
+        if (st.self_flags & PREVIEW_CFG_FLAG_REPLACE_DIM) != 0u32
+            && tp_dims_contains(st.self_replace_dims.view_of(), dim)
+        {
+            info_flags = info_flags | PREVIEW_INFO_FLAG_REPLACES_DIM
+        }
+        count += 1u32
+    }
+    let i: u64 = 0u64
+    while i < st.providers.len() {
+        h = terrain_preview_hash_provider(
+            h,
+            st.providers[i].mod_id,
+            st.providers[i].version,
+            st.providers[i].flags,
+            st.providers[i].replace_dims.view_of(),
+            st.providers[i].cfg.view_of(),
+        )
+        if (st.providers[i].flags & PREVIEW_CFG_FLAG_REPLACE_DIM) != 0u32
+            && tp_dims_contains(st.providers[i].replace_dims.view_of(), dim)
+        {
+            info_flags = info_flags | PREVIEW_INFO_FLAG_REPLACES_DIM
+        }
+        count += 1u32
+        i += 1u64
+    }
+    TerrainPreviewInfo {
+        config_hash: terrain_preview_hash_finish(h, count)
+        provider_count: count
+        unpreviewed_gen_count: st.unpreviewed_gen_count
+        flags: info_flags
+        reserved: 0u32
+    }
+}
+
+/// Enables or disables simulated `terrain_preview: true` opt-in on `SimHost` (defaults to `true`).
+pub fn sim_set_terrain_preview_enabled(s: std.sync.Shared<std.sync.Mutex<SimState>>, enabled: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.terrain_preview.enabled = enabled
+    })
+}
+
+/// Sets the calling mod's `(mod_id, version)` used in `SimHost` terrain-preview `config_hash`.
+pub fn sim_set_terrain_preview_identity(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    mod_id: str,
+    version: str,
+) {
+    let id_c: str = mod_id.clone()
+    let ver_c: str = version.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.terrain_preview.self_mod_id = id_c.clone()
+        st.terrain_preview.self_version = ver_c.clone()
+    })
+}
+
+/// Sets the simulated count of active `.Gen` mods subscribing to `HOOK_CHUNK_GEN` without `terrain_preview: true`.
+pub fn sim_set_terrain_preview_unpreviewed_count(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    count: u32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.terrain_preview.unpreviewed_gen_count = count
+    })
+}
+
+/// Appends a simulated active terrain-preview provider in `SECT_TOPO_ORDER`. Returns `false` if invalid.
+pub fn sim_add_terrain_preview_provider(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    mod_id: str,
+    version: str,
+    flags: u32,
+    replace_dims: [i32],
+    cfg: [u8],
+) -> bool {
+    if !terrain_preview_cfg_is_valid(flags, replace_dims.len(), cfg.len()) {
+        return false
+    }
+    let id_c: str = mod_id.clone()
+    let ver_c: str = version.clone()
+    let dims_c: Vec<i32> = terrain_preview_canonical_dims(replace_dims)
+    let cfg_c: Vec<u8> = tp_copy_bytes(cfg)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.terrain_preview.providers.push(SimTerrainPreviewProvider {
+            mod_id: id_c.clone()
+            version: ver_c.clone()
+            flags: flags
+            replace_dims: terrain_preview_canonical_dims(dims_c.view_of())
+            cfg: tp_copy_bytes(cfg_c.view_of())
+        })
+    })
+    true
+}
+
+/// Clears all simulated terrain-preview providers and the calling mod's registered config.
+pub fn sim_clear_terrain_preview_providers(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.terrain_preview.self_configured = false
+        st.terrain_preview.self_flags = 0u32
+        st.terrain_preview.self_replace_dims.clear()
+        st.terrain_preview.self_cfg.clear()
+        st.terrain_preview.providers.clear()
+    })
+}
+
+/// Returns a copy of the calling mod's latest `Core.terrain_preview_config` `(flags, replace_dims, cfg)`,
+/// or `.None` if not yet configured.
+pub fn sim_terrain_preview_cfg(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+) -> Option<(u32, Vec<i32>, Vec<u8>)> {
+    std.sync.Shared.with_mutex<SimState, Option<(u32, Vec<i32>, Vec<u8>)>>(
+        s,
+        |mut st: SimState| -> Option<(u32, Vec<i32>, Vec<u8>)> {
+            if !st.terrain_preview.self_configured {
+                return .None
+            }
+            .Some((
+                st.terrain_preview.self_flags,
+                terrain_preview_canonical_dims(st.terrain_preview.self_replace_dims.view_of()),
+                tp_copy_bytes(st.terrain_preview.self_cfg.view_of()),
+            ))
+        },
+    )
+}

@@ -1598,6 +1598,8 @@ pub struct SimState {
     pub jobs: SimJobState
     /// Deterministic in-memory async world-query queue state for `WorldRead` saved-chunk and terrain-sample ops.
     pub world_queries: SimWorldQueryState
+    /// Deterministic in-memory terrain-preview provider state for `Core.terrain_preview_config` and `WorldRead.terrain_preview_info`.
+    pub terrain_preview: SimTerrainPreviewState
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
     pub world_time: i64
     /// Simulated local player or camera world-space position.
@@ -2351,6 +2353,7 @@ pub fn SimState.new() -> SimState {
         monotonic_step_ns: 0u64
         jobs: sim_job_state_new()
         world_queries: sim_world_query_state_new()
+        terrain_preview: sim_terrain_preview_state_new()
         world_time: 0i64
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         yaw: 0.0f32

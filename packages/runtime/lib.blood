@@ -989,13 +989,44 @@ pub fn sync_loader_mods_into_tables(mut core: RuntimeCore, mut b: HostBridge) {
         }
         j += 1u32
     }
+    rt_tp_sync_from_loader(core.loader, mut b)
     rt_rebuild_active_dyn_slots(mut core)
 }
 
 priv struct ClotModEntry {
     pub id: str
+    pub version: str
     pub caps_mask: u64
     pub hooks_mask: u64
+}
+
+priv fn read_clot_topo_order(
+    slot: u32,
+    addr: u64,
+    len: u64,
+    gen: u64,
+) -> Vec<u16> needs { sys.SysC } {
+    let out: Vec<u16> = Vec.new<u16>()
+    if addr == 0u64 || len < CLOT_HEADER_AND_DIR {
+        return out
+    }
+    let (sec_off, elem_count, byte_len) = match rt_gl_aux_slot_section_bounds(slot, addr, len, gen, pack.SECT_TOPO_ORDER) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    if elem_count == 0u64 || elem_count > MAX_MOD_SLOTS.to_u64() || elem_count * 2u64 != byte_len {
+        return out
+    }
+    let raw: [u8; 512] = [0u8; 512]
+    if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, sec_off, mut raw[0u64..byte_len]) {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < elem_count {
+        out.push(std.bytes.load_u16_le(raw, i * 2u64))
+        i += 1u64
+    }
+    out
 }
 
 priv fn read_clot_mod_table_entries(
@@ -1032,6 +1063,8 @@ priv fn read_clot_mod_table_entries(
         }
         let id_off: u64 = std.bytes.load_u32_le(rec, 0u64).to_u64()
         let id_len: u64 = std.bytes.load_u16_le(rec, 4u64).to_u64()
+        let ver_off: u64 = std.bytes.load_u32_le(rec, 8u64).to_u64()
+        let ver_len: u64 = std.bytes.load_u32_le(rec, 12u64).to_u64()
         let caps_mask: u64 = std.bytes.load_u64_le(rec, 16u64)
         let hooks_mask: u64 = std.bytes.load_u64_le(rec, 24u64)
         let id_str: str = if id_len > 0u64 && id_len <= 128u64 && id_off <= arena_len && id_len <= arena_len - id_off {
@@ -1046,8 +1079,18 @@ priv fn read_clot_mod_table_entries(
         if id_str.len() == 0u64 {
             id_str = "clot_${slot}_mod_${i}"
         }
+        let ver_str: str = if ver_len > 0u64 && ver_len <= 128u64 && ver_off <= arena_len && ver_len <= arena_len - ver_off {
+            if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, arena_off + ver_off, mut id_buf[0u64..ver_len]) {
+                out.clear()
+                return out
+            }
+            bytes_to_str(id_buf[0u64..ver_len])
+        } else {
+            ""
+        }
         out.push(ClotModEntry {
             id: move id_str,
+            version: move ver_str,
             caps_mask: caps_mask,
             hooks_mask: hooks_mask,
         })
@@ -1348,6 +1391,18 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
             }
             k += 1u64
         }
+        if has_bmod {
+            let topo: Vec<u16> = read_clot_topo_order(
+                cs,
+                core.clot_addrs[cidx],
+                core.clot_lens[cidx],
+                core.clot_gens[cidx],
+            )
+            if !topo.is_empty() {
+                let rlen: u32 = if sib_cnt > 0u64 { sib_cnt.to_u32() } else { 1u32 }
+                rt_tp_apply_loader_topo_order(mut core.loader, bmod_slot, rlen, topo.view_of())
+            }
+        }
         cs += 1u32
     }
 
@@ -1359,6 +1414,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
     core.mod_count = new_count
     agent.recompute_quarantined_count(mut core.agent.traps)
     sync_mod_tables(mut core, mut b)
+    rt_tp_sync_from_loader(core.loader, mut b)
     rt_rebuild_active_dyn_slots(mut core)
 }
 
@@ -5196,6 +5252,16 @@ priv fn drain_agent_actions(
         }
         ti += 1u64
     }
+    if !toggles.is_empty() {
+        let tpbh: u64 = bridge_handle()
+        if tpbh != 0u64 {
+            let tp_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(tpbh)
+            let tp_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut tp_bx)
+            rt_tp_sync_from_loader(core.loader, mut tp_sl[0u64])
+            rt_tp_flush_cancels(mut tp_sl[0u64], job_pool_handle())
+            rt_box_put<HostBridge>(tpbh, move tp_bx)
+        }
+    }
 
     let reloads: Vec<agent.PendingReload> = agent.take_pending_reloads(mut core.agent)
     let ri: u64 = 0u64
@@ -5448,6 +5514,7 @@ priv fn flush_bridge_outputs(
     let _bn_dr: u32 = rt_drain_bulk_net_if_bound(mut b_sl37[0u64])
     let _wq_fl: u64 = rt_flush_pending_world_query(mut b_sl37[0u64])
     let _wq_dr: u32 = rt_drain_world_query_if_bound(mut b_sl37[0u64])
+    let _tp_dr: u32 = rt_tp_pump(mut b_sl37[0u64], job_pool_handle())
     let _hud_n: u32 = rt_drain_hud_mirror_if_bound(mut b_sl37[0u64])
     let _st_n: u64 = rt_flush_pending_screen_text(mut b_sl37[0u64])
     let _bc_n: u32 = rt_drain_block_change_if_bound(mut b_sl37[0u64])
@@ -5532,6 +5599,13 @@ priv fn flush_bridge_outputs(
             }
         }
         ti += 1u64
+    }
+    if !toggles.is_empty() {
+        let tp_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let tp_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut tp_bx2)
+        rt_tp_sync_from_loader(core.loader, mut tp_sl2[0u64])
+        rt_tp_flush_cancels(mut tp_sl2[0u64], job_pool_handle())
+        rt_box_put<HostBridge>(bh, move tp_bx2)
     }
     let ri: u64 = 0u64
     while ri < reloads.len() {
@@ -9617,6 +9691,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let b_wq_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_wq_bx)
         let _wq_fl0: u64 = rt_flush_pending_world_query(mut b_wq_sl[0u64])
         let _wq_dr0: u32 = rt_drain_world_query_if_bound(mut b_wq_sl[0u64])
+        let _tp_dr0: u32 = rt_tp_pump(mut b_wq_sl[0u64], job_pool_handle())
         rt_box_put<HostBridge>(bh, move b_wq_bx)
     }
     if hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_FRAME_BEGIN {
@@ -10330,6 +10405,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             rt_world_meta_clear_local(mut b_wl_sl[0u64])
             rt_bulk_net_reset_world(mut b_wl_sl[0u64])
             rt_world_query_reset_world(mut b_wl_sl[0u64])
+            rt_tp_flush_cancels(mut b_wl_sl[0u64], job_pool_handle())
             let was_open_wl: bool = rt_clear_bs_transient_ui(mut core, mut b_wl_sl[0u64])
             if was_open_wl || had_prev_drawer || had_builtin_wl {
                 let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_wl_sl[0u64])
@@ -12034,6 +12110,7 @@ priv fn apply_config_inner(
             rt_bulk_net_reset_world(mut b_sl87[0u64])
             let _bn_wd: u64 = rt_flush_pending_bulk_net(mut b_sl87[0u64])
             rt_world_query_reset_world(mut b_sl87[0u64])
+            rt_tp_flush_cancels(mut b_sl87[0u64], job_pool_handle())
             let _wq_wd: u64 = rt_flush_pending_world_query(mut b_sl87[0u64])
             let had_prev_wd: bool = core.shader_prev_drawer_open
             core.shader_prev_drawer_open = false

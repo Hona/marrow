@@ -230,7 +230,7 @@ typedef struct MsysJpJob {
     uint8_t priority;
     uint8_t status;
     uint8_t discard;
-    uint8_t reserved;
+    uint8_t internal; /* 1 = runtime-owned (isolated from mod poll/take/cancel/stats) */
     uint32_t heap_idx;
     uint32_t elapsed_us;
     uint8_t *in_buf;
@@ -258,11 +258,18 @@ typedef struct MsysJpSlot {
     uint32_t running_count;
     uint32_t done_count;
     uint32_t unclaimed_count;
+    uint32_t int_queued_count;
+    uint32_t int_running_count;
+    uint32_t int_done_count;
+    uint32_t int_unclaimed_count;
     uint64_t bytes;
     MsysJpJob *run_head;
     MsysJpJob *done_head;
     MsysJpJob *done_tail;
     MsysJpJob *unclaimed_head;
+    MsysJpJob *int_done_head;
+    MsysJpJob *int_done_tail;
+    MsysJpJob *int_unclaimed_head;
 } MsysJpSlot;
 
 typedef struct MsysJpTrap {
@@ -627,6 +634,7 @@ static int msys_jp_heap_push(MsysJpSlot *s, MsysJpJob *j) {
     uint32_t idx = s->heap_len++;
     s->heap[idx] = j;
     j->heap_idx = idx;
+    if (j->internal) s->int_queued_count++;
     msys_jp_heap_sift_up(s, idx);
     return 1;
 }
@@ -635,6 +643,7 @@ static MsysJpJob *msys_jp_heap_remove_at(MsysJpSlot *s, uint32_t idx) {
     if (idx >= s->heap_len) return NULL;
     MsysJpJob *removed = s->heap[idx];
     s->heap_len--;
+    if (removed->internal && s->int_queued_count > 0u) s->int_queued_count--;
     if (idx < s->heap_len) {
         s->heap[idx] = s->heap[s->heap_len];
         s->heap[idx]->heap_idx = idx;
@@ -662,21 +671,39 @@ static void msys_jp_list_remove(MsysJpJob **head, MsysJpJob *j) {
 
 static void msys_jp_done_push_back(MsysJpSlot *s, MsysJpJob *j) {
     j->next = NULL;
-    j->prev = s->done_tail;
-    if (s->done_tail) s->done_tail->next = j;
-    else s->done_head = j;
-    s->done_tail = j;
-    s->done_count++;
+    if (j->internal) {
+        j->prev = s->int_done_tail;
+        if (s->int_done_tail) s->int_done_tail->next = j;
+        else s->int_done_head = j;
+        s->int_done_tail = j;
+        s->int_done_count++;
+    } else {
+        j->prev = s->done_tail;
+        if (s->done_tail) s->done_tail->next = j;
+        else s->done_head = j;
+        s->done_tail = j;
+        s->done_count++;
+    }
 }
 
 static void msys_jp_done_remove(MsysJpSlot *s, MsysJpJob *j) {
-    if (j->prev) j->prev->next = j->next;
-    else s->done_head = j->next;
-    if (j->next) j->next->prev = j->prev;
-    else s->done_tail = j->prev;
-    j->prev = NULL;
-    j->next = NULL;
-    if (s->done_count > 0u) s->done_count--;
+    if (j->internal) {
+        if (j->prev) j->prev->next = j->next;
+        else s->int_done_head = j->next;
+        if (j->next) j->next->prev = j->prev;
+        else s->int_done_tail = j->prev;
+        j->prev = NULL;
+        j->next = NULL;
+        if (s->int_done_count > 0u) s->int_done_count--;
+    } else {
+        if (j->prev) j->prev->next = j->next;
+        else s->done_head = j->next;
+        if (j->next) j->next->prev = j->prev;
+        else s->done_tail = j->prev;
+        j->prev = NULL;
+        j->next = NULL;
+        if (s->done_count > 0u) s->done_count--;
+    }
 }
 
 static void msys_jp_push_trap_locked(
@@ -736,7 +763,80 @@ static uint32_t msys_jp_purge_slot_locked(MsysJpPool *p, uint32_t mod_slot) {
         msys_jp_free_job_locked(p, s, j);
         affected++;
     }
+    while (s->int_done_head != NULL) {
+        MsysJpJob *j = s->int_done_head;
+        msys_jp_done_remove(s, j);
+        msys_jp_free_job_locked(p, s, j);
+        affected++;
+    }
+    while (s->int_unclaimed_head != NULL) {
+        MsysJpJob *j = s->int_unclaimed_head;
+        msys_jp_list_remove(&s->int_unclaimed_head, j);
+        if (s->int_unclaimed_count > 0u) s->int_unclaimed_count--;
+        msys_jp_free_job_locked(p, s, j);
+        affected++;
+    }
     if (s->running_count == 0u) {
+        s->deficit = 0;
+        if (affected > 0u) msys_jp_cv_wake_all(&p->cv_exit);
+    }
+    return affected;
+}
+
+/* Cancels and discards only mod-owned (internal_only == 0) or only runtime-owned
+ * internal (internal_only != 0) jobs for mod_slot without disturbing the other class. */
+static uint32_t msys_jp_purge_slot_kind_locked(MsysJpPool *p, uint32_t mod_slot, uint8_t internal_only) {
+    MsysJpSlot *s = &p->slots[mod_slot];
+    uint8_t want = internal_only ? 1u : 0u;
+    uint32_t affected = 0u;
+    if (s->heap_len > 0u) {
+        uint32_t keep = 0u;
+        uint32_t orig_len = s->heap_len;
+        for (uint32_t i = 0u; i < orig_len; i++) {
+            MsysJpJob *j = s->heap[i];
+            if (j->internal == want) {
+                if (p->total_queued > 0u) p->total_queued--;
+                if (j->internal && s->int_queued_count > 0u) s->int_queued_count--;
+                j->heap_idx = UINT32_MAX;
+                msys_jp_free_job_locked(p, s, j);
+                affected++;
+            } else {
+                s->heap[keep] = j;
+                j->heap_idx = keep;
+                keep++;
+            }
+        }
+        if (keep != orig_len) {
+            s->heap_len = keep;
+            for (uint32_t k = keep / 2u; k > 0u; k--) {
+                msys_jp_heap_sift_down(s, k - 1u);
+            }
+        }
+    }
+    for (MsysJpJob *j = s->run_head; j != NULL; j = j->next) {
+        if (j->internal == want) {
+            msys_jp_store_u32(&j->cancel_flag, 1u);
+            j->discard = 1u;
+            affected++;
+        }
+    }
+    MsysJpJob **dhead = want ? &s->int_done_head : &s->done_head;
+    while (*dhead != NULL) {
+        MsysJpJob *j = *dhead;
+        msys_jp_done_remove(s, j);
+        msys_jp_free_job_locked(p, s, j);
+        affected++;
+    }
+    MsysJpJob **uhead = want ? &s->int_unclaimed_head : &s->unclaimed_head;
+    uint32_t *ucnt = want ? &s->int_unclaimed_count : &s->unclaimed_count;
+    while (*uhead != NULL) {
+        MsysJpJob *j = *uhead;
+        msys_jp_list_remove(uhead, j);
+        if (*ucnt > 0u) (*ucnt)--;
+        msys_jp_free_job_locked(p, s, j);
+        affected++;
+    }
+    if (s->heap_len == 0u && s->running_count == 0u) {
         s->deficit = 0;
         if (affected > 0u) msys_jp_cv_wake_all(&p->cv_exit);
     }
@@ -833,6 +933,7 @@ static MsysJpJob *msys_jp_pick_next_locked(MsysJpPool *p) {
                 p->rr_cursor = (idx + 1u) & (MSYS_JP_MAX_SLOTS - 1u);
                 msys_jp_list_push_front(&s->run_head, j);
                 s->running_count++;
+                if (j->internal) s->int_running_count++;
                 return j;
             }
         }
@@ -925,6 +1026,7 @@ static void msys_jp_run_worker(MsysJpPool *p, uint32_t worker_idx) {
         MsysJpSlot *s = &p->slots[mod_slot];
         msys_jp_list_remove(&s->run_head, j);
         if (s->running_count > 0u) s->running_count--;
+        if (j->internal && s->int_running_count > 0u) s->int_running_count--;
 
         /* Attach TLS-tracked output allocation to j so accounting stays exact. */
         j->out_buf = alloc_ptr;
@@ -1228,7 +1330,7 @@ void msys_jp_set_slot_max_threads(uint64_t h, uint32_t mod_slot, uint32_t max_th
     msys_jp_unpin(p);
 }
 
-uint64_t msys_jp_submit_op_raw(
+static uint64_t msys_jp_submit_impl(
     uint64_t h,
     uint32_t mod_slot,
     uint64_t op,
@@ -1236,7 +1338,8 @@ uint64_t msys_jp_submit_op_raw(
     uint32_t priority,
     uint32_t flags,
     uint64_t in_addr,
-    uint32_t in_len
+    uint32_t in_len,
+    uint8_t internal
 ) {
     if (g_jp_tls_pool != NULL) return 0u;
     if (mod_slot >= MSYS_JP_MAX_SLOTS) return 0u;
@@ -1254,7 +1357,7 @@ uint64_t msys_jp_submit_op_raw(
         || s->dyn_slot == MSYS_JP_NO_DYN_SLOT
         || s->dyn_gen == 0u
         || s->heap_len >= MSYS_JP_MAX_QUEUED_PER_MOD
-        || (s->done_count + s->unclaimed_count) >= MSYS_JP_MAX_RETAINED_PER_MOD
+        || (internal ? (s->int_done_count + s->int_unclaimed_count) : (s->done_count + s->unclaimed_count)) >= MSYS_JP_MAX_RETAINED_PER_MOD
         || !msys_jp_try_charge_locked(p, s, (uint64_t)in_len)) {
         msys_jp_unlock(&p->lock);
         msys_jp_unpin(p);
@@ -1312,6 +1415,7 @@ uint64_t msys_jp_submit_op_raw(
     j->kind = kind;
     j->flags = flags;
     j->priority = (uint8_t)(priority & 0xFFu);
+    j->internal = internal ? 1u : 0u;
     j->in_buf = in_copy;
     j->in_len = in_len;
     j->charged_in = (uint64_t)in_len;
@@ -1336,6 +1440,19 @@ uint64_t msys_jp_submit_op_raw(
     return id;
 }
 
+uint64_t msys_jp_submit_op_raw(
+    uint64_t h,
+    uint32_t mod_slot,
+    uint64_t op,
+    uint32_t kind,
+    uint32_t priority,
+    uint32_t flags,
+    uint64_t in_addr,
+    uint32_t in_len
+) {
+    return msys_jp_submit_impl(h, mod_slot, op, kind, priority, flags, in_addr, in_len, 0u);
+}
+
 uint64_t msys_jp_submit(
     uint64_t h,
     uint32_t mod_slot,
@@ -1347,8 +1464,27 @@ uint64_t msys_jp_submit(
 ) {
     if (in_len > (size_t)MSYS_JP_MAX_IO_BYTES) return 0u;
     uint64_t addr = (in_len > 0u && in_ptr != NULL) ? (uint64_t)(uintptr_t)in_ptr : 0u;
-    return msys_jp_submit_op_raw(
-        h, mod_slot, MSYS_JP_BMOD_OP_JOB, kind, priority, flags, addr, (uint32_t)in_len
+    return msys_jp_submit_impl(
+        h, mod_slot, MSYS_JP_BMOD_OP_JOB, kind, priority, flags, addr, (uint32_t)in_len, 0u
+    );
+}
+
+/* Submits a runtime-owned internal job (for example BMOD_OP_TERRAIN_PREVIEW = 9)
+ * isolated from mod-visible poll/take/cancel/stats. Rejects op == 0. */
+uint64_t msys_jp_submit_internal(
+    uint64_t h,
+    uint32_t mod_slot,
+    uint64_t op,
+    uint32_t kind,
+    uint32_t priority,
+    uint32_t flags,
+    const uint8_t *in_ptr,
+    size_t in_len
+) {
+    if (op == 0u || in_len > (size_t)MSYS_JP_MAX_IO_BYTES) return 0u;
+    uint64_t addr = (in_len > 0u && in_ptr != NULL) ? (uint64_t)(uintptr_t)in_ptr : 0u;
+    return msys_jp_submit_impl(
+        h, mod_slot, op, kind, priority, flags, addr, (uint32_t)in_len, 1u
     );
 }
 
@@ -1359,14 +1495,14 @@ int32_t msys_jp_cancel(uint64_t h, uint32_t mod_slot, uint64_t id) {
     int32_t found = 0;
     msys_jp_lock(&p->lock);
     if (id == 0u) {
-        found = msys_jp_purge_slot_locked(p, mod_slot) > 0u ? 1 : 0;
+        found = msys_jp_purge_slot_kind_locked(p, mod_slot, 0u) > 0u ? 1 : 0;
         msys_jp_unlock(&p->lock);
         msys_jp_unpin(p);
         return found;
     }
     MsysJpSlot *s = &p->slots[mod_slot];
     for (uint32_t i = 0u; i < s->heap_len; i++) {
-        if (s->heap[i]->id == id) {
+        if (!s->heap[i]->internal && s->heap[i]->id == id) {
             MsysJpJob *j = msys_jp_heap_remove_at(s, i);
             if (p->total_queued > 0u) p->total_queued--;
             msys_jp_free_job_input_locked(p, s, j);
@@ -1383,7 +1519,7 @@ int32_t msys_jp_cancel(uint64_t h, uint32_t mod_slot, uint64_t id) {
     }
     if (!found) {
         for (MsysJpJob *j = s->run_head; j != NULL; j = j->next) {
-            if (j->id == id) {
+            if (!j->internal && j->id == id) {
                 msys_jp_store_u32(&j->cancel_flag, 1u);
                 found = 1;
                 break;
@@ -1416,6 +1552,83 @@ int32_t msys_jp_cancel(uint64_t h, uint32_t mod_slot, uint64_t id) {
     return found;
 }
 
+/* Cancels and discards a runtime-owned internal job (or all internal jobs on mod_slot when id == 0). */
+int32_t msys_jp_cancel_internal(uint64_t h, uint32_t mod_slot, uint64_t id) {
+    if (mod_slot >= MSYS_JP_MAX_SLOTS) return 0;
+    MsysJpPool *p = msys_jp_pin(h);
+    if (!p) return 0;
+    int32_t found = 0;
+    msys_jp_lock(&p->lock);
+    if (id == 0u) {
+        found = msys_jp_purge_slot_kind_locked(p, mod_slot, 1u) > 0u ? 1 : 0;
+        msys_jp_unlock(&p->lock);
+        msys_jp_unpin(p);
+        return found;
+    }
+    MsysJpSlot *s = &p->slots[mod_slot];
+    for (uint32_t i = 0u; i < s->heap_len; i++) {
+        if (s->heap[i]->internal && s->heap[i]->id == id) {
+            MsysJpJob *j = msys_jp_heap_remove_at(s, i);
+            if (p->total_queued > 0u) p->total_queued--;
+            msys_jp_free_job_locked(p, s, j);
+            if (s->heap_len == 0u && s->running_count == 0u) {
+                s->deficit = 0;
+                msys_jp_cv_wake_all(&p->cv_exit);
+            }
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        for (MsysJpJob *j = s->run_head; j != NULL; j = j->next) {
+            if (j->internal && j->id == id) {
+                msys_jp_store_u32(&j->cancel_flag, 1u);
+                j->discard = 1u;
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        for (MsysJpJob *j = s->int_done_head; j != NULL; j = j->next) {
+            if (j->id == id) {
+                msys_jp_done_remove(s, j);
+                msys_jp_free_job_locked(p, s, j);
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        for (MsysJpJob *j = s->int_unclaimed_head; j != NULL; j = j->next) {
+            if (j->id == id) {
+                msys_jp_list_remove(&s->int_unclaimed_head, j);
+                if (s->int_unclaimed_count > 0u) s->int_unclaimed_count--;
+                msys_jp_free_job_locked(p, s, j);
+                found = 1;
+                break;
+            }
+        }
+    }
+    msys_jp_unlock(&p->lock);
+    msys_jp_unpin(p);
+    return found;
+}
+
+/* Cancels and discards all runtime-owned internal jobs across all slots. */
+uint32_t msys_jp_cancel_all_internal(uint64_t h) {
+    MsysJpPool *p = msys_jp_pin(h);
+    if (!p) return 0u;
+    uint32_t total = 0u;
+    msys_jp_lock(&p->lock);
+    for (uint32_t si = 0u; si < MSYS_JP_MAX_SLOTS; si++) {
+        total += msys_jp_purge_slot_kind_locked(p, si, 1u);
+    }
+    msys_jp_unlock(&p->lock);
+    msys_jp_unpin(p);
+    return total;
+}
+
 void msys_jp_purge_slot(uint64_t h, uint32_t mod_slot) {
     if (mod_slot >= MSYS_JP_MAX_SLOTS) return;
     MsysJpPool *p = msys_jp_pin(h);
@@ -1445,6 +1658,7 @@ static uint32_t msys_jp_cancel_by_flags_locked(MsysJpPool *p, uint32_t flag_mask
                 MsysJpJob *j = s->heap[i];
                 if ((j->flags & flag_mask) != 0u) {
                     if (p->total_queued > 0u) p->total_queued--;
+                    if (j->internal && s->int_queued_count > 0u) s->int_queued_count--;
                     j->heap_idx = UINT32_MAX;
                     msys_jp_free_job_input_locked(p, s, j);
                     j->status = MSYS_JP_STATUS_CANCELLED;
@@ -1487,6 +1701,24 @@ static uint32_t msys_jp_cancel_by_flags_locked(MsysJpPool *p, uint32_t flag_mask
                 cancelled++;
             }
             u = next;
+        }
+        for (MsysJpJob *j = s->int_done_head; j != NULL; j = j->next) {
+            if ((j->flags & flag_mask) != 0u && j->status == MSYS_JP_STATUS_OK) {
+                msys_jp_free_job_output_locked(p, s, j);
+                j->status = MSYS_JP_STATUS_CANCELLED;
+                cancelled++;
+            }
+        }
+        MsysJpJob *iu = s->int_unclaimed_head;
+        while (iu != NULL) {
+            MsysJpJob *next = iu->next;
+            if ((iu->flags & flag_mask) != 0u) {
+                msys_jp_list_remove(&s->int_unclaimed_head, iu);
+                if (s->int_unclaimed_count > 0u) s->int_unclaimed_count--;
+                msys_jp_free_job_locked(p, s, iu);
+                cancelled++;
+            }
+            iu = next;
         }
         if (s->heap_len == 0u && s->running_count == 0u) {
             s->deficit = 0;
@@ -1537,9 +1769,7 @@ uint32_t msys_jp_on_world_change(uint64_t h) {
     return n;
 }
 
-/* Pops up to max_count JobDone records (24 B LE each) directly into out_addr.
- * Non-empty payloads (out_len > 0) stay in unclaimed until msys_jp_take_raw or cancel. */
-uint32_t msys_jp_poll_raw(uint64_t h, uint32_t mod_slot, uint64_t out_addr, uint32_t max_count) {
+static uint32_t msys_jp_poll_impl(uint64_t h, uint32_t mod_slot, uint64_t out_addr, uint32_t max_count, uint8_t internal) {
     if (mod_slot >= MSYS_JP_MAX_SLOTS || max_count == 0u || out_addr == 0u) return 0u;
     MsysJpPool *p = msys_jp_pin(h);
     if (!p) return 0u;
@@ -1547,8 +1777,11 @@ uint32_t msys_jp_poll_raw(uint64_t h, uint32_t mod_slot, uint64_t out_addr, uint
     uint32_t count = 0u;
     msys_jp_lock(&p->lock);
     MsysJpSlot *s = &p->slots[mod_slot];
-    while (count < max_count && s->done_head != NULL) {
-        MsysJpJob *j = s->done_head;
+    MsysJpJob **dhead = internal ? &s->int_done_head : &s->done_head;
+    MsysJpJob **uhead = internal ? &s->int_unclaimed_head : &s->unclaimed_head;
+    uint32_t *ucnt = internal ? &s->int_unclaimed_count : &s->unclaimed_count;
+    while (count < max_count && *dhead != NULL) {
+        MsysJpJob *j = *dhead;
         msys_jp_done_remove(s, j);
         uint8_t *rec = dst + (size_t)count * (size_t)MSYS_JP_DONE_WIRE_BYTES;
         msys_jp_put_u64_le(rec + 0u, j->id);
@@ -1559,8 +1792,8 @@ uint32_t msys_jp_poll_raw(uint64_t h, uint32_t mod_slot, uint64_t out_addr, uint
         msys_jp_put_u32_le(rec + 16u, j->out_len);
         msys_jp_put_u32_le(rec + 20u, j->elapsed_us);
         if (j->status == MSYS_JP_STATUS_OK && j->out_len > 0u && j->out_buf != NULL) {
-            msys_jp_list_push_front(&s->unclaimed_head, j);
-            s->unclaimed_count++;
+            msys_jp_list_push_front(uhead, j);
+            (*ucnt)++;
         } else {
             msys_jp_free_job_locked(p, s, j);
         }
@@ -1571,24 +1804,37 @@ uint32_t msys_jp_poll_raw(uint64_t h, uint32_t mod_slot, uint64_t out_addr, uint
     return count;
 }
 
+/* Pops up to max_count mod-owned JobDone records (24 B LE each) directly into out_addr.
+ * Non-empty payloads (out_len > 0) stay in unclaimed until msys_jp_take_raw or cancel.
+ * Runtime-owned internal jobs are never returned here. */
+uint32_t msys_jp_poll_raw(uint64_t h, uint32_t mod_slot, uint64_t out_addr, uint32_t max_count) {
+    return msys_jp_poll_impl(h, mod_slot, out_addr, max_count, 0u);
+}
+
 uint32_t msys_jp_poll(uint64_t h, uint32_t mod_slot, uint8_t *out_ptr, size_t out_len) {
     if (!out_ptr || out_len < MSYS_JP_DONE_WIRE_BYTES) return 0u;
     size_t max_c = out_len / MSYS_JP_DONE_WIRE_BYTES;
     if (max_c > (size_t)UINT32_MAX) max_c = (size_t)UINT32_MAX;
-    return msys_jp_poll_raw(h, mod_slot, (uint64_t)(uintptr_t)out_ptr, (uint32_t)max_c);
+    return msys_jp_poll_impl(h, mod_slot, (uint64_t)(uintptr_t)out_ptr, (uint32_t)max_c, 0u);
 }
 
-/* Copies and frees a completed job's payload.
- * Returns >= 0 (bytes copied), -1 (missing), or -4 (out_cap too small; NOT freed).
- * Writes the actual payload length into actual_len_out (4 B LE) when non-null and found. */
-int64_t msys_jp_take_raw(
+/* Pops completed runtime-owned internal JobDone records (24 B LE each) for mod_slot. */
+uint32_t msys_jp_poll_internal(uint64_t h, uint32_t mod_slot, uint8_t *out_ptr, size_t out_len) {
+    if (!out_ptr || out_len < MSYS_JP_DONE_WIRE_BYTES) return 0u;
+    size_t max_c = out_len / MSYS_JP_DONE_WIRE_BYTES;
+    if (max_c > (size_t)UINT32_MAX) max_c = (size_t)UINT32_MAX;
+    return msys_jp_poll_impl(h, mod_slot, (uint64_t)(uintptr_t)out_ptr, (uint32_t)max_c, 1u);
+}
+
+static int64_t msys_jp_take_impl(
     uint64_t h,
     uint32_t mod_slot,
     uint64_t id,
     uint64_t out_addr,
     uint32_t out_cap,
     uint8_t *actual_len_out,
-    size_t actual_len_cap
+    size_t actual_len_cap,
+    uint8_t internal
 ) {
     if (actual_len_out && actual_len_cap >= 4u) msys_jp_put_u32_le(actual_len_out, 0u);
     if (mod_slot >= MSYS_JP_MAX_SLOTS || id == 0u) return -1;
@@ -1598,9 +1844,12 @@ int64_t msys_jp_take_raw(
 
     msys_jp_lock(&p->lock);
     MsysJpSlot *s = &p->slots[mod_slot];
+    MsysJpJob **uhead = internal ? &s->int_unclaimed_head : &s->unclaimed_head;
+    uint32_t *ucnt = internal ? &s->int_unclaimed_count : &s->unclaimed_count;
+    MsysJpJob *dhead = internal ? s->int_done_head : s->done_head;
     MsysJpJob *found = NULL;
     int from_unclaimed = 0;
-    for (MsysJpJob *j = s->unclaimed_head; j != NULL; j = j->next) {
+    for (MsysJpJob *j = *uhead; j != NULL; j = j->next) {
         if (j->id == id) {
             found = j;
             from_unclaimed = 1;
@@ -1608,7 +1857,7 @@ int64_t msys_jp_take_raw(
         }
     }
     if (!found) {
-        for (MsysJpJob *j = s->done_head; j != NULL; j = j->next) {
+        for (MsysJpJob *j = dhead; j != NULL; j = j->next) {
             if (j->id == id && j->status == MSYS_JP_STATUS_OK && j->out_len > 0u) {
                 found = j;
                 break;
@@ -1635,8 +1884,8 @@ int64_t msys_jp_take_raw(
         found->charged_out = 0u;
     }
     if (from_unclaimed) {
-        msys_jp_list_remove(&s->unclaimed_head, found);
-        if (s->unclaimed_count > 0u) s->unclaimed_count--;
+        msys_jp_list_remove(uhead, found);
+        if (*ucnt > 0u) (*ucnt)--;
         msys_jp_free_job_locked(p, s, found);
     }
     msys_jp_unlock(&p->lock);
@@ -1649,13 +1898,93 @@ int64_t msys_jp_take_raw(
     return (int64_t)plen;
 }
 
+/* Copies and frees a completed mod-owned job's payload.
+ * Returns >= 0 (bytes copied), -1 (missing), or -4 (out_cap too small; NOT freed).
+ * Writes the actual payload length into actual_len_out (4 B LE) when non-null and found. */
+int64_t msys_jp_take_raw(
+    uint64_t h,
+    uint32_t mod_slot,
+    uint64_t id,
+    uint64_t out_addr,
+    uint32_t out_cap,
+    uint8_t *actual_len_out,
+    size_t actual_len_cap
+) {
+    return msys_jp_take_impl(h, mod_slot, id, out_addr, out_cap, actual_len_out, actual_len_cap, 0u);
+}
+
 int64_t msys_jp_take(uint64_t h, uint32_t mod_slot, uint64_t id, uint8_t *out_ptr, size_t out_len) {
     uint32_t cap = out_len > (size_t)UINT32_MAX ? UINT32_MAX : (uint32_t)out_len;
     uint64_t addr = (cap > 0u && out_ptr != NULL) ? (uint64_t)(uintptr_t)out_ptr : 0u;
-    return msys_jp_take_raw(h, mod_slot, id, addr, cap, NULL, 0u);
+    return msys_jp_take_impl(h, mod_slot, id, addr, cap, NULL, 0u, 0u);
 }
 
-/* Writes 32-byte LE JobStats into out_ptr. Returns 1 on success, 0 on invalid args. */
+/* Copies and frees a completed runtime-owned internal job's payload. */
+int64_t msys_jp_take_internal(uint64_t h, uint32_t mod_slot, uint64_t id, uint8_t *out_ptr, size_t out_len) {
+    uint32_t cap = out_len > (size_t)UINT32_MAX ? UINT32_MAX : (uint32_t)out_len;
+    uint64_t addr = (cap > 0u && out_ptr != NULL) ? (uint64_t)(uintptr_t)out_ptr : 0u;
+    return msys_jp_take_impl(h, mod_slot, id, addr, cap, NULL, 0u, 1u);
+}
+
+/* Returns 1 when runtime-owned internal job id is still queued, running (not discarded),
+ * done, or unclaimed on mod_slot; else 0. */
+int32_t msys_jp_has_internal_job(uint64_t h, uint32_t mod_slot, uint64_t id) {
+    if (mod_slot >= MSYS_JP_MAX_SLOTS || id == 0u) return 0;
+    MsysJpPool *p = msys_jp_pin(h);
+    if (!p) return 0;
+    int32_t found = 0;
+    msys_jp_lock(&p->lock);
+    const MsysJpSlot *s = &p->slots[mod_slot];
+    for (uint32_t i = 0u; i < s->heap_len; i++) {
+        if (s->heap[i]->internal && s->heap[i]->id == id) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        for (const MsysJpJob *j = s->run_head; j != NULL; j = j->next) {
+            if (j->internal && !j->discard && j->id == id) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        for (const MsysJpJob *j = s->int_done_head; j != NULL; j = j->next) {
+            if (j->id == id) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        for (const MsysJpJob *j = s->int_unclaimed_head; j != NULL; j = j->next) {
+            if (j->id == id) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    msys_jp_unlock(&p->lock);
+    msys_jp_unpin(p);
+    return found;
+}
+
+/* Returns 1 when mod_slot is currently bound to a live (dyn_slot, dyn_gen) and the pool is active. */
+int32_t msys_jp_is_slot_bound(uint64_t h, uint32_t mod_slot) {
+    if (mod_slot >= MSYS_JP_MAX_SLOTS) return 0;
+    MsysJpPool *p = msys_jp_pin(h);
+    if (!p) return 0;
+    msys_jp_lock(&p->lock);
+    const MsysJpSlot *s = &p->slots[mod_slot];
+    int32_t bound = (!p->stopping && s->dyn_slot != MSYS_JP_NO_DYN_SLOT && s->dyn_gen != 0u) ? 1 : 0;
+    msys_jp_unlock(&p->lock);
+    msys_jp_unpin(p);
+    return bound;
+}
+
+/* Writes 32-byte LE JobStats into out_ptr (excluding runtime-owned internal job counts).
+ * Returns 1 on success, 0 on invalid args. */
 int32_t msys_jp_stats(uint64_t h, uint32_t mod_slot, uint8_t *out_ptr, size_t out_len) {
     if (!out_ptr || out_len < MSYS_JP_STATS_WIRE_BYTES || mod_slot >= MSYS_JP_MAX_SLOTS) return 0;
     MsysJpPool *p = msys_jp_pin(h);
@@ -1663,9 +1992,11 @@ int32_t msys_jp_stats(uint64_t h, uint32_t mod_slot, uint8_t *out_ptr, size_t ou
     msys_jp_lock(&p->lock);
     const MsysJpSlot *s = &p->slots[mod_slot];
     uint32_t workers = p->started ? p->live_workers : p->target_workers;
+    uint32_t queued = s->heap_len >= s->int_queued_count ? (s->heap_len - s->int_queued_count) : 0u;
+    uint32_t running = s->running_count >= s->int_running_count ? (s->running_count - s->int_running_count) : 0u;
     msys_jp_put_u32_le(out_ptr + 0u, workers);
-    msys_jp_put_u32_le(out_ptr + 4u, s->heap_len);
-    msys_jp_put_u32_le(out_ptr + 8u, s->running_count);
+    msys_jp_put_u32_le(out_ptr + 4u, queued);
+    msys_jp_put_u32_le(out_ptr + 8u, running);
     msys_jp_put_u32_le(out_ptr + 12u, s->done_count);
     msys_jp_put_u64_le(out_ptr + 16u, s->bytes);
     msys_jp_put_u64_le(out_ptr + 24u, MSYS_JP_MOD_BUDGET_BYTES);
@@ -1674,7 +2005,7 @@ int32_t msys_jp_stats(uint64_t h, uint32_t mod_slot, uint8_t *out_ptr, size_t ou
     return 1;
 }
 
-/* Reads packed (done | (total << 32)) progress for a currently running job, or 0. */
+/* Reads packed (done | (total << 32)) progress for a currently running mod-owned job, or 0. */
 uint64_t msys_jp_progress(uint64_t h, uint32_t mod_slot, uint64_t id) {
     if (mod_slot >= MSYS_JP_MAX_SLOTS || id == 0u) return 0u;
     MsysJpPool *p = msys_jp_pin(h);
@@ -1682,7 +2013,7 @@ uint64_t msys_jp_progress(uint64_t h, uint32_t mod_slot, uint64_t id) {
     uint64_t val = 0u;
     msys_jp_lock(&p->lock);
     for (MsysJpJob *j = p->slots[mod_slot].run_head; j != NULL; j = j->next) {
-        if (j->id == id) {
+        if (!j->internal && j->id == id) {
             val = msys_jp_load_u64(&j->progress);
             break;
         }

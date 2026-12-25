@@ -97,6 +97,7 @@ priv layer SiphonDropHandleCore: marrow.Core {
     fn job_poll(mut _out: [marrow.JobDone]) -> u32 { 0u32 }
     fn job_take(_id: u64, mut _out: [u8]) -> i64 { -1i64 }
     fn job_stats() -> marrow.JobStats { marrow.job_stats_empty() }
+    fn terrain_preview_config(_flags: u32, _replace_dims: [i32], _cfg: [u8]) -> bool { false }
 }
 
 test "siphon_v2_hopper_transfers_with_chunk_and_redstone_guards" {

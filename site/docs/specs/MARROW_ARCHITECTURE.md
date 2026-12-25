@@ -111,18 +111,18 @@ Every mod crosses two capability firewalls:
 
 ## 4. SDK v3 & Append-Only `.bmod` Vtable ABI v4
 
-`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **17** capability-split, side-scoped services and **296** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0x42900D432C123407`):
+`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **17** capability-split, side-scoped services and **298** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0xBFABA0E1EF51CD97`):
 
 | ID | Service | Ops | Capability | Side |
 |---:|---|---:|---|---|
-| `0` | `Core` | 22 | Always granted | Common |
+| `0` | `Core` | 23 | Always granted | Common |
 | `1` | `Input` | 13 | `.Input` | Client |
 | `2` | `Assets` | 3 | `.Assets` | Common |
 | `3` | `Net` | 14 | `.Net` | Common |
 | `4` | `Admin` | 4 | `.Host` | Server |
 | `5` | `Ui` | 61 | `.Hud` | Client |
 | `6` | `Gpu` | 39 | `.Render` | Client |
-| `7` | `WorldRead` | 59 | `.WorldRead` | Common |
+| `7` | `WorldRead` | 60 | `.WorldRead` | Common |
 | `8` | `WorldWrite` | 32 | `.WorldWrite` | Server |
 | `9` | `Save` | 5 | `.Save` (or `.WorldWrite`) | Common |
 | `10` | `Data` | 6 | `.WorldRead`, `.Assets`, `.Gen`, or `.Machine` | Common |
@@ -136,6 +136,7 @@ Every mod crosses two capability firewalls:
 - **No silent defaults:** Service traits have no silent fallback bodies; denied or broken `.bmod` calls fail loudly via `VtableInvoker.on_error`.
 - **In-memory testing:** `marrow.SimHost` implements all 17 services with zero JVM or GPU.
 - **Background jobs (`Core` `18..22`, `has_jobs: true`):** Mods opt in with `has_jobs: true` in `marrow.blood` and define `pub fn on_job(kind: u32, input: [u8]) -> Vec<u8>` (optionally `needs { marrow.JobCtx }` for `cancelled()` and `set_progress(done, total)`). `packages/engine/sys/c/job_pool.c` (`SLOT_JOB_POOL = 2`, distinct from Vessel's `SLOT_WORKER_POOL = 7`) runs `BMOD_OP_JOB = 8` on lazily spawned 4 MiB-stack worker threads (`clamp(cpus / 2, 1, 8)` default; `marrow.jobs.threads` `0` or `1..=32`; `marrow.jobs.mod.<id>.max_threads`) at below-normal/utility OS priority using deficit round-robin across mod slots and per-slot priority (`0` highest to `255` lowest). All 17 host vtable services return `SVC_ERR_DENIED` on worker threads via `_Thread_local g_mrt_in_job_worker`. `dynload.c` splits `hook_refs` and `job_refs`, waiting up to `200 ms` on reload/retire (`1000 ms` on `rt_shutdown`) before detaching jobs that ignore cancellation while keeping the module mapped (`BLD-001`).
+- **Terrain-preview providers (`Core` `23`, `WorldRead` `60`, `terrain_preview: true`):** `.Gen` mods opt in with `terrain_preview: true` in `marrow.blood` (requires `.Gen` at parse, preflight, codegen, and load time; `BMF1` bit `8`, `MRT_SLOT_FLAG_GEN_PREVIEW = 8`) and define `pub fn on_terrain_preview(req: marrow.TerrainPreviewReq, cfg: [u8], base: [u8]) -> Vec<u8>` (optionally `needs { marrow.JobCtx }`). `Core.terrain_preview_config` (server-only, up to `64` `replace_dims`, `16 KiB` `cfg`) updates a deterministic `config_hash` queried via `WorldRead.terrain_preview_info(dim)` (server-only). Completed `WQ_KIND_TERRAIN_SAMPLE` responses pipe asynchronously through active providers in `.clot` `SECT_TOPO_ORDER` via `BMOD_OP_TERRAIN_PREVIEW = 9` on the `#366` worker pool using runtime-owned internal jobs (`msys_jp_*_internal`, invisible to `Core.job_*`). `PREVIEW_CFG_FLAG_REPLACE_DIM` sends internal `MWQ1_TERRAIN_FLAG_SKIP_VANILLA` (`0x8000_0000`) to skip vanilla `ChunkGenerator` and passes an empty `base`; `seed` stays strictly server-side and never reaches `WorldQueryDone`, `world_query_take`, or clients.
 - **State, events, and interop:** Typed `StateLease<T>`, `BlockEvent`, `CommandEvent`, `CombatEvent`, `EventOutcome`, `DamageOutcome`, and `CraftInput`/`CraftOutput` live in `packages/sdk/state.blood`. `PortBus` uses open namespaced `u64` domains (`marrow.port_domain_id`). Item metadata uses `packages/game/component` (`ComponentInternTable`, `MCP1`).
 - **`.bmod` vtable ABI v4 (`packages/core/abi_vtable`):** `ABI_VTABLE_MAGIC = 0x4D56_5431` (`"MVT1"`), `ABI_VTABLE_VERSION = 4`, `BmodHeader = 88 B`, `MarrowServiceVtable = 200 B`. `fn_log_call` (`48`) and `fn_alloc_scratch` (`56`) sit in the fixed 64-byte header; service trampolines append at `64 + 8 * svc_id`. `loader.blood` validates `SDK_SCHEMA_HASH` with append-only `SDK1` prefix compatibility (see `VERSIONING.md` Section 2.4).
 

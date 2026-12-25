@@ -1,0 +1,1263 @@
+namespace runtime
+
+// Server-side terrain-preview provider registry and async `SECT_TOPO_ORDER`
+// composition pipeline (#365), stored inside the lazily boxed `WorldQueryState`
+// (`HostBridge.world_query`) for BLD-042 stack hygiene and zero allocation when unused.
+//
+// `BMOD_OP_TERRAIN_PREVIEW = 9` runs on the #366 background job pool via
+// `msys_jp_submit_internal` (isolated from mod-visible `Core.job_*`).
+// `TerrainPreviewReq.seed` is strictly server-side-only and is never copied into
+// `WorldQueryDone`, `world_query_take`, diagnostics, or client-visible buffers.
+
+/// Sentinel `BmodSlot.topo_rank` meaning "use default `slot * 256` ordering".
+pub const TP_TOPO_RANK_DEFAULT: u32 = 0xFFFF_FFFFu32
+
+priv const TP_POLL_BATCH: u64 = 16u64
+priv const TP_POLL_BUF_BYTES: u64 = 384u64
+priv const TP_MAX_SUBMIT_RETRIES: u8 = 64u8
+priv const TP_MAX_ORPHAN_CANCELS: u64 = 1024u64
+
+/// One registered `terrain_preview: true` provider slot in `TerrainPreviewState`.
+pub struct TpProvider {
+    /// Owning runtime mod slot (`0..255`).
+    pub mod_slot: u32
+    /// Canonical `SECT_TOPO_ORDER` sort key (`base_slot * 256 + topo_pos`, or `slot * 256`).
+    pub topo_rank: u32
+    /// `true` when the slot is active, enabled, non-quarantined, and holds `gen_preview`.
+    pub active: bool
+    /// Monotonic generation bumped on deactivation, reload, quarantine, or re-registration.
+    pub generation: u64
+    /// Canonical mod identifier.
+    pub mod_id: str
+    /// Canonical mod version string (from `.clot` `SECT_MOD_TABLE`, or `""`).
+    pub version: str
+    /// Registered `marrow.PREVIEW_CFG_FLAG_*` bitmask.
+    pub flags: u32
+    /// Sorted, deduplicated replaced dimension IDs (`<= 64`).
+    pub replace_dims: Vec<i32>
+    /// Registered opaque configuration bytes (`<= 16 KiB`).
+    pub cfg: Vec<u8>
+}
+
+/// One staged asynchronous `WQ_KIND_TERRAIN_SAMPLE` preview composition pipeline.
+pub struct TpPending {
+    /// Originating world-query ID.
+    pub id: u64
+    /// Requesting mod slot.
+    pub mod_slot: u32
+    /// `WorldIdentity.world_epoch` observed when the query was staged.
+    pub world_epoch: u64
+    /// Local `TerrainPreviewState.reset_epoch` when the query was staged.
+    pub reset_epoch: u64
+    /// Server-only preview request (holds `seed`; never copied to `done` or `base`).
+    pub req: marrow.TerrainPreviewReq
+    /// Caller-visible completion metadata (contains no `seed`).
+    pub done: marrow.WorldQueryDone
+    /// Current `MTS1` or `MCS1` payload (empty when `replace_dim` skipped vanilla).
+    pub base: Vec<u8>
+    /// `true` when the vanilla `ChunkGenerator` step was skipped for `req.dim`.
+    pub replace_dim: bool
+    /// `true` once at least one provider returned a valid non-empty replacement.
+    pub has_mod_preview: bool
+    /// `true` when any provider returned invalid output, failed, trapped, or became unavailable.
+    pub partial: bool
+    /// `true` when an active `.Gen` mod subscribed to `HOOK_CHUNK_GEN` without `terrain_preview: true`.
+    pub unpreviewed_gen: bool
+    /// Snapshot of active provider mod slots in canonical `SECT_TOPO_ORDER`.
+    pub providers: Vec<u32>
+    /// Matching `TpProvider.generation` snapshot for each entry in `providers`.
+    pub provider_gens: Vec<u64>
+    /// Index of the currently running (or next to submit) provider in `providers`.
+    pub next_idx: u64
+    /// Active internal `job_pool.c` job ID (`0` when awaiting submission).
+    pub active_job_id: u64
+    /// Provider mod slot owning `active_job_id`.
+    pub active_provider_slot: u32
+    /// Worker scheduling priority (`0` highest to `255` lowest).
+    pub priority: u8
+    /// Consecutive transient submission failures (queue/budget full) for `next_idx`.
+    pub submit_retries: u8
+}
+
+/// Runtime terrain-preview provider registry and staged composition queue.
+pub struct TerrainPreviewState {
+    /// Known provider slots sorted by `(topo_rank ASC, mod_slot ASC)`.
+    pub providers: Vec<TpProvider>
+    /// Count of active, enabled, non-quarantined `.Gen` mods with `HOOK_CHUNK_GEN` and no `terrain_preview`.
+    pub unpreviewed_gen_count: u32
+    /// Cached deterministic 64-bit `config_hash` over active providers in `SECT_TOPO_ORDER`.
+    pub config_hash: u64
+    /// Monotonic local epoch bumped on world reset, `RESP_RESET`, or `world_epoch` change.
+    pub reset_epoch: u64
+    /// Last observed `WorldIdentity.world_epoch`.
+    pub last_world_epoch: u64
+    /// Monotonic counter issuing `TpProvider.generation` values.
+    pub next_gen: u64
+    /// Staged async preview pipelines awaiting worker execution or completion.
+    pub pending: Vec<TpPending>
+    /// Deferred `(provider_slot, job_id)` internal cancellations queued from non-`RtC` paths.
+    pub orphan_cancels: Vec<(u32, u64)>
+    /// `true` when all runtime-owned internal preview jobs should be cancelled on next pump.
+    pub cancel_all_pending: bool
+    /// Cumulative count of rejected/invalid `on_terrain_preview` outputs (`MOD_PREVIEW_INVALID`).
+    pub invalid_count: u64
+}
+
+/// Allocates a fresh, empty `TerrainPreviewState`.
+pub fn rt_terrain_preview_state_new() -> TerrainPreviewState {
+    TerrainPreviewState {
+        providers: Vec.new<TpProvider>()
+        unpreviewed_gen_count: 0u32
+        config_hash: 0u64
+        reset_epoch: 1u64
+        last_world_epoch: 0u64
+        next_gen: 1u64
+        pending: Vec.new<TpPending>()
+        orphan_cancels: Vec.new<(u32, u64)>()
+        cancel_all_pending: false
+        invalid_count: 0u64
+    }
+}
+
+priv fn tp_default_rank(slot: u32) -> u32 {
+    slot * 256u32
+}
+
+priv fn tp_provider_empty() -> TpProvider {
+    TpProvider {
+        mod_slot: 0u32
+        topo_rank: 0u32
+        active: false
+        generation: 0u64
+        mod_id: ""
+        version: ""
+        flags: 0u32
+        replace_dims: Vec.new<i32>()
+        cfg: Vec.new<u8>()
+    }
+}
+
+priv fn tp_pending_empty() -> TpPending {
+    TpPending {
+        id: 0u64
+        mod_slot: 0u32
+        world_epoch: 0u64
+        reset_epoch: 0u64
+        req: marrow.terrain_preview_req_empty()
+        done: marrow.world_query_done_empty()
+        base: Vec.new<u8>()
+        replace_dim: false
+        has_mod_preview: false
+        partial: false
+        unpreviewed_gen: false
+        providers: Vec.new<u32>()
+        provider_gens: Vec.new<u64>()
+        next_idx: 0u64
+        active_job_id: 0u64
+        active_provider_slot: 0u32
+        priority: 128u8
+        submit_retries: 0u8
+    }
+}
+
+priv fn tp_alloc_gen(mut tp: TerrainPreviewState) -> u64 {
+    let g: u64 = tp.next_gen
+    tp.next_gen = if g == std.u64.MAX { 1u64 } else { g + 1u64 }
+    g
+}
+
+priv fn tp_find_provider(tp: TerrainPreviewState, mod_slot: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tp.providers.len() {
+        if tp.providers[i].mod_slot == mod_slot {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tp_provider_less(a: TpProvider, b: TpProvider) -> bool {
+    if a.topo_rank != b.topo_rank {
+        return a.topo_rank < b.topo_rank
+    }
+    a.mod_slot < b.mod_slot
+}
+
+priv fn tp_sort_providers(mut tp: TerrainPreviewState) {
+    let n: u64 = tp.providers.len()
+    if n <= 1u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && tp_provider_less(tp.providers[j], tp.providers[j - 1u64]) {
+            let tmp_a: TpProvider = std.mem.replace<TpProvider>(mut tp.providers[j], tp_provider_empty())
+            let tmp_b: TpProvider = std.mem.replace<TpProvider>(mut tp.providers[j - 1u64], move tmp_a)
+            tp.providers[j] = move tmp_b
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Recomputes `tp.config_hash` deterministically from all active providers in `SECT_TOPO_ORDER`.
+@budget(max_heap_allocs: 0)
+priv fn tp_recompute_hash(mut tp: TerrainPreviewState) {
+    let h: u64 = marrow.terrain_preview_hash_init()
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < tp.providers.len() {
+        if tp.providers[i].active {
+            h = marrow.terrain_preview_hash_provider(
+                h,
+                tp.providers[i].mod_id,
+                tp.providers[i].version,
+                tp.providers[i].flags,
+                tp.providers[i].replace_dims.view_of(),
+                tp.providers[i].cfg.view_of(),
+            )
+            count += 1u32
+        }
+        i += 1u64
+    }
+    tp.config_hash = marrow.terrain_preview_hash_finish(h, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tp_replaces_dim(tp: TerrainPreviewState, dim: i32) -> bool {
+    let i: u64 = 0u64
+    while i < tp.providers.len() {
+        if tp.providers[i].active
+            && (tp.providers[i].flags & marrow.PREVIEW_CFG_FLAG_REPLACE_DIM) != 0u32
+        {
+            let k: u64 = 0u64
+            while k < tp.providers[i].replace_dims.len() {
+                if tp.providers[i].replace_dims[k] == dim {
+                    return true
+                }
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tp_active_provider_count(tp: TerrainPreviewState) -> u32 {
+    let c: u32 = 0u32
+    let i: u64 = 0u64
+    while i < tp.providers.len() {
+        if tp.providers[i].active {
+            c += 1u32
+        }
+        i += 1u64
+    }
+    c
+}
+
+/// Computes `marrow.TerrainPreviewInfo` for `dim` without allocating.
+@budget(max_heap_allocs: 0)
+priv fn tp_info_for_dim(tp: TerrainPreviewState, dim: i32) -> marrow.TerrainPreviewInfo {
+    let flags: u32 = if tp_replaces_dim(tp, dim) {
+        marrow.PREVIEW_INFO_FLAG_REPLACES_DIM
+    } else {
+        0u32
+    }
+    marrow.TerrainPreviewInfo {
+        config_hash: tp.config_hash
+        provider_count: tp_active_provider_count(tp)
+        unpreviewed_gen_count: tp.unpreviewed_gen_count
+        flags: flags
+        reserved: 0u32
+    }
+}
+
+priv fn tp_queue_orphan_cancel(mut tp: TerrainPreviewState, provider_slot: u32, job_id: u64) {
+    if job_id == 0u64 || tp.cancel_all_pending {
+        return
+    }
+    if tp.orphan_cancels.len() >= TP_MAX_ORPHAN_CANCELS {
+        tp.orphan_cancels.clear()
+        tp.cancel_all_pending = true
+        return
+    }
+    tp.orphan_cancels.push((provider_slot, job_id))
+}
+
+priv fn tp_remove_pending_ordered(mut v: Vec<TpPending>, idx: u64) -> Option<TpPending> {
+    if idx >= v.len() {
+        return .None
+    }
+    let taken: TpPending = std.mem.replace<TpPending>(mut v[idx], tp_pending_empty())
+    let i: u64 = idx
+    let last: u64 = v.len() - 1u64
+    while i < last {
+        let next: TpPending = std.mem.replace<TpPending>(mut v[i + 1u64], tp_pending_empty())
+        v[i] = move next
+        i += 1u64
+    }
+    let _p: TpPending = v.pop() ?? tp_pending_empty()
+    .Some(move taken)
+}
+
+priv fn tp_remove_provider_at(mut v: Vec<TpProvider>, idx: u64) {
+    if idx >= v.len() {
+        return
+    }
+    let i: u64 = idx
+    let last: u64 = v.len() - 1u64
+    while i < last {
+        let next: TpProvider = std.mem.replace<TpProvider>(mut v[i + 1u64], tp_provider_empty())
+        v[i] = move next
+        i += 1u64
+    }
+    let _p: TpProvider = v.pop() ?? tp_provider_empty()
+}
+
+priv fn tp_pending_count_for_mod(tp: TerrainPreviewState, mod_slot: u32) -> u32 {
+    let c: u32 = 0u32
+    let i: u64 = 0u64
+    while i < tp.pending.len() {
+        if tp.pending[i].mod_slot == mod_slot {
+            c += 1u32
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn tp_cancel_pending_id(mut tp: TerrainPreviewState, mod_slot: u32, id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < tp.pending.len() {
+        if tp.pending[i].id == id && tp.pending[i].mod_slot == mod_slot {
+            if tp_remove_pending_ordered(mut tp.pending, i) is .Some(p) {
+                if p.active_job_id != 0u64 {
+                    tp_queue_orphan_cancel(mut tp, p.active_provider_slot, p.active_job_id)
+                }
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tp_drop_pending_for_requester(mut tp: TerrainPreviewState, mod_slot: u32) -> bool {
+    let any: bool = false
+    let i: u64 = 0u64
+    while i < tp.pending.len() {
+        if tp.pending[i].mod_slot == mod_slot {
+            any = true
+            if tp_remove_pending_ordered(mut tp.pending, i) is .Some(p) {
+                if p.active_job_id != 0u64 {
+                    tp_queue_orphan_cancel(mut tp, p.active_provider_slot, p.active_job_id)
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    any
+}
+
+priv fn tp_drop_all_pending(mut tp: TerrainPreviewState) {
+    let had_job: bool = false
+    let i: u64 = 0u64
+    while i < tp.pending.len() {
+        if tp.pending[i].active_job_id != 0u64 {
+            had_job = true
+            break
+        }
+        i += 1u64
+    }
+    tp.pending.clear()
+    tp.reset_epoch = if tp.reset_epoch == std.u64.MAX { 1u64 } else { tp.reset_epoch + 1u64 }
+    if had_job || !tp.orphan_cancels.is_empty() {
+        tp.orphan_cancels.clear()
+        tp.cancel_all_pending = true
+    }
+}
+
+priv fn tp_on_provider_closed(mut tp: TerrainPreviewState, provider_slot: u32, clear_cfg: bool) {
+    if tp_find_provider(tp, provider_slot) is .Some(idx) {
+        let changed: bool = tp.providers[idx].active || clear_cfg
+        if clear_cfg {
+            tp_remove_provider_at(mut tp.providers, idx)
+        } else if tp.providers[idx].active {
+            tp.providers[idx].active = false
+            tp.providers[idx].generation = tp_alloc_gen(mut tp)
+        }
+        if changed {
+            tp_recompute_hash(mut tp)
+        }
+    }
+    let i: u64 = 0u64
+    while i < tp.pending.len() {
+        if tp.pending[i].active_job_id != 0u64 && tp.pending[i].active_provider_slot == provider_slot {
+            let jid: u64 = tp.pending[i].active_job_id
+            tp.pending[i].active_job_id = 0u64
+            tp.pending[i].submit_retries = 0u8
+            tp.pending[i].partial = true
+            tp.pending[i].next_idx += 1u64
+            tp_queue_orphan_cancel(mut tp, provider_slot, jid)
+        }
+        i += 1u64
+    }
+}
+
+priv fn tp_register_provider_in(
+    mut tp: TerrainPreviewState,
+    mod_slot: u32,
+    mod_id: str,
+    version: str,
+    topo_rank: u32,
+    active: bool,
+) {
+    let rank: u32 = if topo_rank == TP_TOPO_RANK_DEFAULT { tp_default_rank(mod_slot) } else { topo_rank }
+    if tp_find_provider(tp, mod_slot) is .Some(idx) {
+        let need_sort: bool = tp.providers[idx].topo_rank != rank
+        let was_active: bool = tp.providers[idx].active
+        tp.providers[idx].topo_rank = rank
+        tp.providers[idx].active = active
+        if !was_active && active {
+            tp.providers[idx].generation = tp_alloc_gen(mut tp)
+        }
+        if mod_id.len() > 0u64 {
+            tp.providers[idx].mod_id = mod_id.clone()
+        }
+        if version.len() > 0u64 || tp.providers[idx].version.len() == 0u64 {
+            tp.providers[idx].version = version.clone()
+        }
+        if need_sort {
+            tp_sort_providers(mut tp)
+        }
+        tp_recompute_hash(mut tp)
+        return
+    }
+    let g: u64 = tp_alloc_gen(mut tp)
+    let id_s: str = if mod_id.len() > 0u64 { mod_id.clone() } else { "mod_${mod_slot}" }
+    tp.providers.push(TpProvider {
+        mod_slot: mod_slot
+        topo_rank: rank
+        active: active
+        generation: g
+        mod_id: move id_s
+        version: version.clone()
+        flags: 0u32
+        replace_dims: Vec.new<i32>()
+        cfg: Vec.new<u8>()
+    })
+    tp_sort_providers(mut tp)
+    tp_recompute_hash(mut tp)
+}
+
+/// Removes a provider slot's stored configuration and entry on reload, unload, or quarantine.
+pub fn rt_tp_clear_provider_cfg(mut b: HostBridge, slot: u32) {
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return
+    }
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    tp_on_provider_closed(mut sl[0u64].preview, slot, true)
+    b.world_query = .Some(move bx)
+}
+
+/// Clears all provider entries and staged previews on full loader reset.
+pub fn rt_tp_clear_all_providers(mut b: HostBridge) {
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return
+    }
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    tp_drop_all_pending(mut sl[0u64].preview)
+    sl[0u64].preview.providers.clear()
+    sl[0u64].preview.unpreviewed_gen_count = 0u32
+    sl[0u64].preview.config_hash = 0u64
+    b.world_query = .Some(move bx)
+}
+
+/// Registers a newly bound `GEN_PREVIEW` slot in the active `HostBridge` before `BMOD_OP_INIT`
+/// so `Core.terrain_preview_config` called during init sees its `(mod_id, version)`.
+priv fn rt_tp_register_slot_in_bridge(
+    mod_slot: u32,
+    mod_id: str,
+    version: str,
+    topo_rank: u32,
+    active: bool,
+) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let bx: std.Box<WorldQueryState> = wq_ensure_box(mut b_sl[0u64])
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    tp_register_provider_in(mut sl[0u64].preview, mod_slot, mod_id, version, topo_rank, active)
+    b_sl[0u64].world_query = .Some(move bx)
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn tp_resolve_slot_mod_id(b: HostBridge, slot: u32) -> str {
+    let su: u64 = slot.to_u64()
+    if su < b.mod_ids.len() && b.mod_ids[su].len() > 0u64 {
+        return b.mod_ids[su].clone()
+    }
+    if su < b.mods.len() && b.mods[su].slot == slot && b.mods[su].id.len() > 0u64 {
+        return b.mods[su].id.clone()
+    }
+    "mod_${slot}"
+}
+
+/// Synchronizes active `terrain_preview: true` providers, `SECT_TOPO_ORDER` ranks, and
+/// `unpreviewed_gen_count` from `ldr` into `b.world_query`. Zero-allocation when unused.
+pub fn rt_tp_sync_from_loader(ldr: BmodLoader, mut b: HostBridge) {
+    let any_relevant: bool = false
+    let unprev: u32 = 0u32
+    let n: u64 = ldr.slots.len()
+    let lim: u64 = if n < MAX_MOD_SLOTS.to_u64() { n } else { MAX_MOD_SLOTS.to_u64() }
+    let i: u64 = 0u64
+    while i < lim {
+        let is_live: bool = ldr.slots[i].active && ldr.slots[i].enabled && !ldr.slots[i].quarantined
+        if ldr.slots[i].gen_preview && ldr.slots[i].active {
+            any_relevant = true
+        }
+        if is_live
+            && ldr.slots[i].has_cap_gen
+            && (ldr.slots[i].hooks_mask & wire.HOOK_CHUNK_GEN) != 0u64
+            && !ldr.slots[i].gen_preview
+        {
+            unprev += 1u32
+            any_relevant = true
+        }
+        i += 1u64
+    }
+    if !any_relevant && b.world_query is .None {
+        return
+    }
+    let bx: std.Box<WorldQueryState> = wq_ensure_box(mut b)
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    sl[0u64].preview.unpreviewed_gen_count = unprev
+
+    // Remove or deactivate providers whose loader slot is no longer a live GEN_PREVIEW slot.
+    let pi: u64 = 0u64
+    while pi < sl[0u64].preview.providers.len() {
+        let ps: u32 = sl[0u64].preview.providers[pi].mod_slot
+        let psu: u64 = ps.to_u64()
+        let keep_entry: bool = psu < lim
+            && ldr.slots[psu].active
+            && !ldr.slots[psu].quarantined
+            && ldr.slots[psu].gen_preview
+        if !keep_entry {
+            tp_on_provider_closed(mut sl[0u64].preview, ps, true)
+        } else {
+            let live: bool = ldr.slots[psu].enabled
+            if sl[0u64].preview.providers[pi].active && !live {
+                tp_on_provider_closed(mut sl[0u64].preview, ps, false)
+            }
+            pi += 1u64
+        }
+    }
+
+    // Upsert every active (or disabled-but-loaded) GEN_PREVIEW slot while preserving its cfg.
+    let s: u64 = 0u64
+    while s < lim {
+        if ldr.slots[s].active && !ldr.slots[s].quarantined && ldr.slots[s].gen_preview {
+            let slot_u: u32 = s.to_u32()
+            let mid: str = tp_resolve_slot_mod_id(b, slot_u)
+            let rank: u32 = if ldr.slots[s].topo_rank == TP_TOPO_RANK_DEFAULT {
+                tp_default_rank(slot_u)
+            } else {
+                ldr.slots[s].topo_rank
+            }
+            let live: bool = ldr.slots[s].enabled
+            if tp_find_provider(sl[0u64].preview, slot_u) is .Some(idx) {
+                let was_active: bool = sl[0u64].preview.providers[idx].active
+                sl[0u64].preview.providers[idx].topo_rank = rank
+                sl[0u64].preview.providers[idx].active = live
+                if !was_active && live {
+                    sl[0u64].preview.providers[idx].generation = tp_alloc_gen(mut sl[0u64].preview)
+                }
+                if mid.len() > 0u64 && mid != "mod_${slot_u}" {
+                    sl[0u64].preview.providers[idx].mod_id = move mid
+                }
+                if ldr.slots[s].version.len() > 0u64 {
+                    sl[0u64].preview.providers[idx].version = ldr.slots[s].version.clone()
+                }
+            } else {
+                let g: u64 = tp_alloc_gen(mut sl[0u64].preview)
+                sl[0u64].preview.providers.push(TpProvider {
+                    mod_slot: slot_u
+                    topo_rank: rank
+                    active: live
+                    generation: g
+                    mod_id: move mid
+                    version: ldr.slots[s].version.clone()
+                    flags: 0u32
+                    replace_dims: Vec.new<i32>()
+                    cfg: Vec.new<u8>()
+                })
+            }
+        }
+        s += 1u64
+    }
+    tp_sort_providers(mut sl[0u64].preview)
+    tp_recompute_hash(mut sl[0u64].preview)
+    b.world_query = .Some(move bx)
+}
+
+/// Applies a `.clot`'s `SECT_TOPO_ORDER` (`u16` mod-table indices) onto `ldr.slots[base_slot..base_slot+run_len]`.
+pub fn rt_tp_apply_loader_topo_order(mut ldr: BmodLoader, base_slot: u32, run_len: u32, topo: [u16]) {
+    if run_len == 0u32 || base_slot >= MAX_MOD_SLOTS || topo.is_empty() {
+        return
+    }
+    let seen: [bool; 256] = [false; 256]
+    let pos: u32 = 0u32
+    let i: u64 = 0u64
+    while i < topo.len() && pos < run_len {
+        let off: u32 = topo[i].to_u32()
+        if off < run_len && off < 256u32 && !seen[off.to_u64()] {
+            seen[off.to_u64()] = true
+            let su: u64 = (base_slot + off).to_u64()
+            if su < ldr.slots.len() && su < MAX_MOD_SLOTS.to_u64() {
+                ldr.slots[su].topo_rank = base_slot * 256u32 + pos
+            }
+            pos += 1u32
+        }
+        i += 1u64
+    }
+    let k: u32 = 0u32
+    while k < run_len && k < 256u32 {
+        if !seen[k.to_u64()] {
+            let su: u64 = (base_slot + k).to_u64()
+            if su < ldr.slots.len() && su < MAX_MOD_SLOTS.to_u64() {
+                ldr.slots[su].topo_rank = base_slot * 256u32 + pos
+            }
+            pos += 1u32
+        }
+        k += 1u32
+    }
+}
+
+/// Observes `WorldIdentity.world_epoch` and drops staged preview pipelines when it changes.
+pub fn rt_world_query_observe_world_epoch(mut b: HostBridge, world_epoch: u64) {
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return
+    }
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    if sl[0u64].preview.last_world_epoch != world_epoch {
+        sl[0u64].preview.last_world_epoch = world_epoch
+        tp_drop_all_pending(mut sl[0u64].preview)
+    }
+    b.world_query = .Some(move bx)
+}
+
+/// Resolves `xxh64(canonical_dim_id, 0)` for `dim` (matching `WorldIdentity.hashCanonicalId`).
+priv fn rt_tp_dim_key_hash(b: HostBridge, dim: i32) -> u64 {
+    let name_buf: [u8; 256] = [0u8; 256]
+    let use_live: bool = b.world_meta_ring_addr != 0u64 || b.world_meta.touched
+    let n: i64 = if use_live {
+        rt_world_meta_dimension_name(b.world_meta, dim, mut name_buf)
+    } else {
+        marrow.sim_dimension_name_locked(b.sim, dim, mut name_buf)
+    }
+    if n > 0i64 && n.to_u64() <= 256u64 {
+        return std.hash.xxh64(name_buf[0u64..n.to_u64()], 0u64)
+    }
+    let wid: marrow.WorldIdentity = if use_live {
+        b.world_meta.world_identity
+    } else {
+        marrow.sim_world_identity_locked(b.sim)
+    }
+    if wid.dim == dim && wid.dim_key_hash != 0u64 {
+        return wid.dim_key_hash
+    }
+    if dim == 0i32 {
+        std.hash.xxh64("minecraft:overworld", 0u64)
+    } else if dim == -1i32 {
+        std.hash.xxh64("minecraft:the_nether", 0u64)
+    } else if dim == 1i32 {
+        std.hash.xxh64("minecraft:the_end", 0u64)
+    } else {
+        0u64
+    }
+}
+
+priv fn rt_tp_current_world_epoch(b: HostBridge) -> u64 {
+    if b.world_meta_ring_addr != 0u64 || b.world_meta.touched {
+        b.world_meta.world_identity.world_epoch
+    } else {
+        marrow.sim_world_identity_locked(b.sim).world_epoch
+    }
+}
+
+/// ORs `add_flags` into an `MTS1` or `MCS1` payload's `flags: u16` field at byte offset `6`.
+/// Returns the resulting header flags (or `add_flags` if `payload` is not an `MTS1`/`MCS1` buffer).
+@budget(max_heap_allocs: 0)
+priv fn tp_patch_payload_flags(mut payload: [u8], add_flags: u16) -> u16 {
+    if payload.len() < 32u64 {
+        return add_flags
+    }
+    let magic: u32 = wire.get_u32_le(payload, 0u64)
+    if magic != wire.MTS1_MAGIC && magic != wire.MCS1_MAGIC {
+        return add_flags
+    }
+    let cur: u16 = wire.get_u16_le(payload, 6u64)
+    let next: u16 = cur | add_flags
+    wire.put_u16_le(mut payload, 6u64, next)
+    next
+}
+
+/// Stages a completed `WQ_KIND_TERRAIN_SAMPLE` response through active `GEN_PREVIEW` providers
+/// in `SECT_TOPO_ORDER`, or publishes synchronously when `provider_count == 0`.
+priv fn tp_stage_or_publish(
+    mut st: WorldQueryState,
+    meta: WqTerrainPreviewMeta,
+    done: marrow.WorldQueryDone,
+    move payload: Vec<u8>,
+) {
+    if meta.world_epoch != st.preview.last_world_epoch {
+        return
+    }
+    let has_unprev: bool = st.preview.unpreviewed_gen_count > 0u32
+    let pcount: u32 = tp_active_provider_count(st.preview)
+    if pcount == 0u32 {
+        let out_done: marrow.WorldQueryDone = done
+        let out_buf: Vec<u8> = move payload
+        if meta.replace_dim && out_buf.is_empty() {
+            let ef: u16 = wire.MCS1_FLAG_PREVIEW_ONLY
+                | wire.MCS1_FLAG_PREVIEW_PARTIAL
+                | (if has_unprev { wire.MCS1_FLAG_UNPREVIEWED_GEN_MOD } else { 0u16 })
+            out_done.status = marrow.WQ_STATUS_ERR
+            out_done.len = 0u32
+            out_done.flags = out_done.flags | ef.to_u32()
+            rt_world_query_publish_preview_result(mut st, meta.mod_slot, out_done, Vec.new<u8>())
+            return
+        }
+        if has_unprev {
+            let patched: u16 = tp_patch_payload_flags(mut out_buf.view_of_mut(), wire.MCS1_FLAG_UNPREVIEWED_GEN_MOD)
+            out_done.flags = out_done.flags | patched.to_u32() | wire.MCS1_FLAG_UNPREVIEWED_GEN_MOD.to_u32()
+        }
+        rt_world_query_publish_preview_result(mut st, meta.mod_slot, out_done, move out_buf)
+        return
+    }
+
+    let provs: Vec<u32> = Vec.with_capacity<u32>(pcount.to_u64())
+    let gens: Vec<u64> = Vec.with_capacity<u64>(pcount.to_u64())
+    let i: u64 = 0u64
+    while i < st.preview.providers.len() {
+        if st.preview.providers[i].active {
+            provs.push(st.preview.providers[i].mod_slot)
+            gens.push(st.preview.providers[i].generation)
+        }
+        i += 1u64
+    }
+    let req: marrow.TerrainPreviewReq = marrow.TerrainPreviewReq {
+        seed: meta.seed
+        dim_key_hash: meta.dim_key_hash
+        dim: meta.dim
+        origin_x: meta.origin_x
+        origin_z: meta.origin_z
+        detail: meta.detail
+        step: meta.step
+        count_x: meta.count_x
+        count_z: meta.count_z
+        sea_level: meta.sea_level
+        min_y: meta.min_y
+    }
+    st.preview.pending.push(TpPending {
+        id: meta.id
+        mod_slot: meta.mod_slot
+        world_epoch: st.preview.last_world_epoch
+        reset_epoch: st.preview.reset_epoch
+        req: req
+        done: done
+        base: move payload
+        replace_dim: meta.replace_dim
+        has_mod_preview: false
+        partial: false
+        unpreviewed_gen: has_unprev
+        providers: move provs
+        provider_gens: move gens
+        next_idx: 0u64
+        active_job_id: 0u64
+        active_provider_slot: 0u32
+        priority: meta.priority
+        submit_retries: 0u8
+    })
+}
+
+priv fn tp_emit_invalid_diag(
+    mut tp: TerrainPreviewState,
+    diag_ring_addr: u64,
+    provider_slot: u32,
+    query_id: u64,
+    detail: u8,
+    reason: str,
+) needs { sys.SysC } {
+    tp.invalid_count = std.u64.saturating_add(tp.invalid_count, 1u64)
+    if diag_ring_addr != 0u64 {
+        let _d: bool = dual_ring_diag_push(
+            diag_ring_addr,
+            DIAG_SEV_WARN,
+            provider_slot.to_i16(),
+            "MOD_PREVIEW_INVALID",
+            "slot ${provider_slot} terrain preview for query ${query_id} (detail ${detail}) rejected: ${reason}",
+        )
+    }
+}
+
+/// Flushes deferred internal job cancellations to `job_pool.c`.
+priv fn tp_flush_cancels_in(mut tp: TerrainPreviewState, jh: u64) needs { sys.SysC } {
+    if tp.cancel_all_pending {
+        tp.cancel_all_pending = false
+        tp.orphan_cancels.clear()
+        if jh != 0u64 {
+            let _n: u32 = sys.SysC.msys_jp_cancel_all_internal(jh)
+        }
+        return
+    }
+    if tp.orphan_cancels.is_empty() {
+        return
+    }
+    if jh != 0u64 {
+        let i: u64 = 0u64
+        while i < tp.orphan_cancels.len() {
+            let (ps, jid) = tp.orphan_cancels[i]
+            let _rc: i32 = sys.SysC.msys_jp_cancel_internal(jh, ps, jid)
+            i += 1u64
+        }
+    }
+    tp.orphan_cancels.clear()
+}
+
+/// Flushes deferred internal job cancellations on `b` (no-op when `b.world_query` is `None`).
+pub fn rt_tp_flush_cancels(mut b: HostBridge, jh: u64) needs { sys.SysC } {
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return
+    }
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    tp_flush_cancels_in(mut sl[0u64].preview, jh)
+    b.world_query = .Some(move bx)
+}
+
+priv fn tp_handle_job_done(
+    mut tp: TerrainPreviewState,
+    jh: u64,
+    diag_ring_addr: u64,
+    pslot: u32,
+    jd: marrow.JobDone,
+) needs { sys.SysC } {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < tp.pending.len() {
+        if tp.pending[i].active_job_id == jd.id && tp.pending[i].active_provider_slot == pslot {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(idx) = found else {
+        if jd.status == marrow.JOB_STATUS_OK && jd.out_len > 0u32 {
+            let _c: i32 = sys.SysC.msys_jp_cancel_internal(jh, pslot, jd.id)
+        }
+        return
+    }
+    tp.pending[idx].active_job_id = 0u64
+    tp.pending[idx].submit_retries = 0u8
+    let qid: u64 = tp.pending[idx].id
+    let req: marrow.TerrainPreviewReq = tp.pending[idx].req
+    let nidx: u64 = tp.pending[idx].next_idx
+    let want_gen: u64 = if nidx < tp.pending[idx].provider_gens.len() {
+        tp.pending[idx].provider_gens[nidx]
+    } else {
+        0u64
+    }
+    let prov_ok: bool = match tp_find_provider(tp, pslot) {
+        .Some(pi) => tp.providers[pi].active && tp.providers[pi].generation == want_gen,
+        .None => false,
+    }
+    let epoch_ok: bool = tp.pending[idx].reset_epoch == tp.reset_epoch
+        && tp.pending[idx].world_epoch == tp.last_world_epoch
+    if !epoch_ok || !prov_ok {
+        if jd.status == marrow.JOB_STATUS_OK && jd.out_len > 0u32 {
+            let _c: i32 = sys.SysC.msys_jp_cancel_internal(jh, pslot, jd.id)
+        }
+        tp.pending[idx].partial = true
+        tp.pending[idx].next_idx = nidx + 1u64
+        return
+    }
+    if jd.status == marrow.JOB_STATUS_OK {
+        if jd.out_len == 0u32 {
+            // Empty return: unchanged pass-through (keep `base`).
+        } else if jd.out_len.to_u64() > marrow.TERRAIN_PREVIEW_MAX_OUT_BYTES
+            || (req.detail == marrow.TERRAIN_DETAIL_FAST_GRID && jd.out_len.to_u64() > marrow.MTS1_MAX_BYTES)
+            || (req.detail == marrow.TERRAIN_DETAIL_TERRAIN && jd.out_len.to_u64() > marrow.MCS1_MAX_SNAPSHOT_BYTES)
+        {
+            let _c: i32 = sys.SysC.msys_jp_cancel_internal(jh, pslot, jd.id)
+            tp.pending[idx].partial = true
+            tp_emit_invalid_diag(mut tp, diag_ring_addr, pslot, qid, req.detail, "output exceeds size limit")
+        } else {
+            let out_vec: Vec<u8> = Vec.filled<u8>(jd.out_len.to_u64(), 0u8)
+            let rc: i64 = sys.SysC.msys_jp_take_internal(jh, pslot, jd.id, mut out_vec.view_of_mut())
+            if rc == jd.out_len.to_i64() && marrow.terrain_preview_validate_output(req, out_vec.view_of()) {
+                let pf: u16 = wire.MCS1_FLAG_PREVIEW_ONLY
+                    | wire.MCS1_FLAG_HAS_MOD_PREVIEW
+                    | (if tp.pending[idx].partial { wire.MCS1_FLAG_PREVIEW_PARTIAL } else { 0u16 })
+                    | (if tp.pending[idx].unpreviewed_gen { wire.MCS1_FLAG_UNPREVIEWED_GEN_MOD } else { 0u16 })
+                let _nf: u16 = tp_patch_payload_flags(mut out_vec.view_of_mut(), pf)
+                tp.pending[idx].base = move out_vec
+                tp.pending[idx].has_mod_preview = true
+            } else {
+                if rc < 0i64 {
+                    let _c: i32 = sys.SysC.msys_jp_cancel_internal(jh, pslot, jd.id)
+                }
+                tp.pending[idx].partial = true
+                tp_emit_invalid_diag(mut tp, diag_ring_addr, pslot, qid, req.detail, "malformed or mismatched payload")
+            }
+        }
+    } else if jd.status == marrow.JOB_STATUS_TRAPPED {
+        // `MOD_JOB_TRAP` and 3-in-60 quarantine are emitted by `rt_jobs_drain_traps`.
+        tp.pending[idx].partial = true
+    } else if jd.status == marrow.JOB_STATUS_TOO_LARGE {
+        tp.pending[idx].partial = true
+        tp_emit_invalid_diag(mut tp, diag_ring_addr, pslot, qid, req.detail, "output exceeded 16 MiB job limit")
+    } else if jd.status == marrow.JOB_STATUS_FAILED {
+        tp.pending[idx].partial = true
+        tp_emit_invalid_diag(mut tp, diag_ring_addr, pslot, qid, req.detail, "provider returned error")
+    } else {
+        tp.pending[idx].partial = true
+    }
+    tp.pending[idx].next_idx = nidx + 1u64
+}
+
+priv fn tp_finalize_pending(mut st: WorldQueryState, move p: TpPending) {
+    if p.reset_epoch != st.preview.reset_epoch || p.world_epoch != st.preview.last_world_epoch {
+        return
+    }
+    let has_unprev: bool = p.unpreviewed_gen || st.preview.unpreviewed_gen_count > 0u32
+    let extra: u16 = wire.MCS1_FLAG_PREVIEW_ONLY
+        | (if p.has_mod_preview { wire.MCS1_FLAG_HAS_MOD_PREVIEW } else { 0u16 })
+        | (if has_unprev { wire.MCS1_FLAG_UNPREVIEWED_GEN_MOD } else { 0u16 })
+        | (if p.partial { wire.MCS1_FLAG_PREVIEW_PARTIAL } else { 0u16 })
+    let req_slot: u32 = p.mod_slot
+    let out_done: marrow.WorldQueryDone = p.done
+    let out_buf: Vec<u8> = std.mem.take<Vec<u8>>(mut p.base)
+    if out_buf.is_empty() {
+        // `replace_dim` skipped vanilla and no provider produced a valid payload; never fabricate blocks.
+        let ef: u16 = extra | wire.MCS1_FLAG_PREVIEW_PARTIAL
+        out_done.status = marrow.WQ_STATUS_ERR
+        out_done.len = 0u32
+        out_done.flags = out_done.flags | ef.to_u32()
+        rt_world_query_publish_preview_result(mut st, req_slot, out_done, Vec.new<u8>())
+        return
+    }
+    let patched: u16 = tp_patch_payload_flags(mut out_buf.view_of_mut(), extra)
+    out_done.flags = out_done.flags | patched.to_u32() | extra.to_u32()
+    out_done.len = out_buf.len().to_u32()
+    rt_world_query_publish_preview_result(mut st, req_slot, out_done, move out_buf)
+}
+
+/// Non-blocking step that flushes deferred cancellations, drains completed internal
+/// `BMOD_OP_TERRAIN_PREVIEW` jobs, submits the next provider in `SECT_TOPO_ORDER`, and
+/// publishes finished pipelines via `rt_world_query_publish_preview_result`.
+pub fn rt_tp_pump_in(
+    mut st: WorldQueryState,
+    jh: u64,
+    diag_ring_addr: u64,
+    allow_no_pool_fail: bool,
+) -> u32 needs { sys.SysC } {
+    tp_flush_cancels_in(mut st.preview, jh)
+    if st.preview.pending.is_empty() {
+        return 0u32
+    }
+    if jh == 0u64 && !allow_no_pool_fail {
+        return 0u32
+    }
+
+    // 1. Poll completed internal jobs for every provider slot with an active preview job.
+    if jh != 0u64 {
+        let want_slot: [bool; 256] = [false; 256]
+        let any_active: bool = false
+        let si: u64 = 0u64
+        while si < st.preview.pending.len() {
+            if st.preview.pending[si].active_job_id != 0u64 {
+                let ps: u32 = st.preview.pending[si].active_provider_slot
+                if ps < MAX_MOD_SLOTS {
+                    want_slot[ps.to_u64()] = true
+                    any_active = true
+                }
+            }
+            si += 1u64
+        }
+        if any_active {
+            let done_buf: [u8; 384] = [0u8; 384]
+            let s: u32 = 0u32
+            while s < MAX_MOD_SLOTS {
+                if want_slot[s.to_u64()] {
+                    let rounds: u32 = 0u32
+                    while rounds < 64u32 {
+                        let cnt: u32 = sys.SysC.msys_jp_poll_internal(jh, s, mut done_buf)
+                        if cnt == 0u32 {
+                            break
+                        }
+                        let k: u64 = 0u64
+                        while k < cnt.to_u64() && k < TP_POLL_BATCH {
+                            let off: u64 = k * marrow.JOB_DONE_WIRE_BYTES
+                            if marrow.decode_job_done(done_buf[off..(off + marrow.JOB_DONE_WIRE_BYTES)]) is .Some(jd) {
+                                tp_handle_job_done(mut st.preview, jh, diag_ring_addr, s, jd)
+                            }
+                            k += 1u64
+                        }
+                        if cnt.to_u64() < TP_POLL_BATCH {
+                            break
+                        }
+                        rounds += 1u32
+                    }
+                }
+                s += 1u32
+            }
+        }
+    }
+
+    // 2. Detect jobs that disappeared due to slot purge (quarantine/reload/disable/stale gen).
+    let ci: u64 = 0u64
+    while ci < st.preview.pending.len() {
+        let jid: u64 = st.preview.pending[ci].active_job_id
+        if jid != 0u64 {
+            let ps: u32 = st.preview.pending[ci].active_provider_slot
+            let alive: bool = jh != 0u64 && sys.SysC.msys_jp_has_internal_job(jh, ps, jid) != 0i32
+            if !alive {
+                st.preview.pending[ci].active_job_id = 0u64
+                st.preview.pending[ci].submit_retries = 0u8
+                st.preview.pending[ci].partial = true
+                st.preview.pending[ci].next_idx += 1u64
+            }
+        }
+        ci += 1u64
+    }
+
+    // 3. Submit next provider step or finalize completed pipelines.
+    let published: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.preview.pending.len() {
+        if st.preview.pending[i].reset_epoch != st.preview.reset_epoch
+            || st.preview.pending[i].world_epoch != st.preview.last_world_epoch
+        {
+            if tp_remove_pending_ordered(mut st.preview.pending, i) is .Some(dead) {
+                if dead.active_job_id != 0u64 && jh != 0u64 {
+                    let _c: i32 = sys.SysC.msys_jp_cancel_internal(jh, dead.active_provider_slot, dead.active_job_id)
+                }
+            }
+            continue
+        }
+        if st.preview.pending[i].active_job_id != 0u64 {
+            i += 1u64
+            continue
+        }
+        while st.preview.pending[i].next_idx < st.preview.pending[i].providers.len() {
+            let nidx: u64 = st.preview.pending[i].next_idx
+            let pslot: u32 = st.preview.pending[i].providers[nidx]
+            let pgen: u64 = st.preview.pending[i].provider_gens[nidx]
+            let .Some(pi) = tp_find_provider(st.preview, pslot) else {
+                st.preview.pending[i].partial = true
+                st.preview.pending[i].next_idx = nidx + 1u64
+                continue
+            }
+            if !st.preview.providers[pi].active || st.preview.providers[pi].generation != pgen {
+                st.preview.pending[i].partial = true
+                st.preview.pending[i].next_idx = nidx + 1u64
+                continue
+            }
+            if jh == 0u64 || sys.SysC.msys_jp_is_slot_bound(jh, pslot) == 0i32 {
+                st.preview.pending[i].partial = true
+                st.preview.pending[i].next_idx = nidx + 1u64
+                continue
+            }
+            let cfg_len: u64 = st.preview.providers[pi].cfg.len()
+            let base_len: u64 = st.preview.pending[i].base.len()
+            let total: u64 = marrow.TERRAIN_PREVIEW_JOB_HDR_BYTES + cfg_len + base_len
+            let req: marrow.TerrainPreviewReq = st.preview.pending[i].req
+            let qid: u64 = st.preview.pending[i].id
+            if total > marrow.JOB_MAX_IO_BYTES {
+                st.preview.pending[i].partial = true
+                st.preview.pending[i].next_idx = nidx + 1u64
+                tp_emit_invalid_diag(mut st.preview, diag_ring_addr, pslot, qid, req.detail, "input exceeded 16 MiB job limit")
+                continue
+            }
+            let hdr: [u8; 44] = [0u8; 44]
+            if !marrow.encode_terrain_preview_job_hdr(mut hdr, req, cfg_len.to_u32(), base_len.to_u32()) {
+                st.preview.pending[i].partial = true
+                st.preview.pending[i].next_idx = nidx + 1u64
+                continue
+            }
+            let in_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+            in_b.push_bytes(hdr)
+            if cfg_len > 0u64 {
+                in_b.push_bytes(st.preview.providers[pi].cfg.view_of())
+            }
+            if base_len > 0u64 {
+                in_b.push_bytes(st.preview.pending[i].base.view_of())
+            }
+            let jid: u64 = sys.SysC.msys_jp_submit_internal(
+                jh,
+                pslot,
+                wire.BMOD_OP_TERRAIN_PREVIEW,
+                req.detail.to_u32(),
+                st.preview.pending[i].priority.to_u32(),
+                marrow.JOB_FLAG_CANCEL_ON_WORLD,
+                in_b.view_of(),
+            )
+            if jid != 0u64 {
+                st.preview.pending[i].active_job_id = jid
+                st.preview.pending[i].active_provider_slot = pslot
+                st.preview.pending[i].submit_retries = 0u8
+                break
+            }
+            let r: u8 = st.preview.pending[i].submit_retries
+            if r >= TP_MAX_SUBMIT_RETRIES {
+                st.preview.pending[i].submit_retries = 0u8
+                st.preview.pending[i].partial = true
+                st.preview.pending[i].next_idx = nidx + 1u64
+                tp_emit_invalid_diag(mut st.preview, diag_ring_addr, pslot, qid, req.detail, "worker queue full")
+                continue
+            }
+            st.preview.pending[i].submit_retries = r + 1u8
+            break
+        }
+        if st.preview.pending[i].active_job_id == 0u64
+            && st.preview.pending[i].next_idx >= st.preview.pending[i].providers.len()
+        {
+            if tp_remove_pending_ordered(mut st.preview.pending, i) is .Some(fin) {
+                tp_finalize_pending(mut st, move fin)
+                published += 1u32
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    published
+}
+
+/// Advances and drains staged terrain-preview pipelines on `b` (zero-alloc when unused).
+pub fn rt_tp_pump(mut b: HostBridge, jh: u64) -> u32 needs { sys.SysC } {
+    if b.world_query is .None {
+        return 0u32
+    }
+    let cur_ep: u64 = rt_tp_current_world_epoch(b)
+    let diag: u64 = b.diag_ring_addr
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return 0u32
+    }
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    if sl[0u64].preview.last_world_epoch != cur_ep {
+        sl[0u64].preview.last_world_epoch = cur_ep
+        tp_drop_all_pending(mut sl[0u64].preview)
+    }
+    let n: u32 = rt_tp_pump_in(mut sl[0u64], jh, diag, true)
+    b.world_query = .Some(move bx)
+    n
+}
+
+/// Direct `RuntimeWorldRead.terrain_preview_info` helper (server-only).
+priv fn rtw_wq_terrain_preview_info(mut b: HostBridge, dim: i32) -> marrow.TerrainPreviewInfo needs { sys.SysC } {
+    if !wq_is_server_allowed(b) {
+        return marrow.terrain_preview_info_empty()
+    }
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return marrow.terrain_preview_info_empty()
+    }
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let info: marrow.TerrainPreviewInfo = tp_info_for_dim(sl[0u64].preview, dim)
+    b.world_query = .Some(move bx)
+    info
+}
+
+/// Vtable dispatcher for `OP_CORE_TERRAIN_PREVIEW_CONFIG` (`SVC 0`, op `23`, `0x0017`).
+/// Validates framing before side and `BMOD_SLOT_FLAG_GEN_PREVIEW` gating, and checks limits
+/// before allocating.
+priv fn rt_tp_dispatch_core_cfg(
+    bh: u64,
+    slot_flags: u32,
+    mod_slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if in_len.to_u64() < marrow.PREVIEW_CFG_HDR_WIRE_BYTES || in_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 1u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr: [u8; 12] = [0u8; 12]
+    sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+    let .Some((flags, dim_count_u32, cfg_len_u32)) = marrow.decode_terrain_preview_cfg_hdr(hdr) else {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let dim_count: u64 = dim_count_u32.to_u64()
+    let cfg_len: u64 = cfg_len_u32.to_u64()
+    let rem: u64 = in_len.to_u64() - marrow.PREVIEW_CFG_HDR_WIRE_BYTES
+    if dim_count > rem / 4u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let dims_bytes: u64 = dim_count * 4u64
+    if cfg_len != rem - dims_bytes {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if !wq_is_server_allowed(b_sl[0u64]) {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if (slot_flags & BMOD_SLOT_FLAG_GEN_PREVIEW) == 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if !marrow.terrain_preview_cfg_is_valid(flags, dim_count, cfg_len) {
+        return svc_reply_bool(out_ptr, out_cap, false)
+    }
+
+    let raw_dims: [i32; 64] = [0i32; 64]
+    if dim_count > 0u64 {
+        let dbuf: [u8; 256] = [0u8; 256]
+        sys.SysC.msys_mem_copy(in_ptr + marrow.PREVIEW_CFG_HDR_WIRE_BYTES, mut dbuf[0u64..dims_bytes])
+        let i: u64 = 0u64
+        while i < dim_count {
+            raw_dims[i] = wire.get_i32_le(dbuf, i * 4u64)
+            i += 1u64
+        }
+    }
+    let canon_dims: Vec<i32> = marrow.terrain_preview_canonical_dims(raw_dims[0u64..dim_count])
+    let cfg_vec: Vec<u8> = if cfg_len > 0u64 {
+        let cv: Vec<u8> = Vec.filled<u8>(cfg_len, 0u8)
+        sys.SysC.msys_mem_copy(in_ptr + marrow.PREVIEW_CFG_HDR_WIRE_BYTES + dims_bytes, mut cv.view_of_mut())
+        cv
+    } else {
+        Vec.new<u8>()
+    }
+
+    let mid: str = tp_resolve_slot_mod_id(b_sl[0u64], mod_slot)
+    let bx: std.Box<WorldQueryState> = wq_ensure_box(mut b_sl[0u64])
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    if tp_find_provider(sl[0u64].preview, mod_slot) is .None {
+        tp_register_provider_in(mut sl[0u64].preview, mod_slot, mid, "", TP_TOPO_RANK_DEFAULT, true)
+    }
+    if tp_find_provider(sl[0u64].preview, mod_slot) is .Some(idx) {
+        sl[0u64].preview.providers[idx].flags = flags
+        sl[0u64].preview.providers[idx].replace_dims = move canon_dims
+        sl[0u64].preview.providers[idx].cfg = move cfg_vec
+        tp_recompute_hash(mut sl[0u64].preview)
+    }
+    b_sl[0u64].world_query = .Some(move bx)
+    svc_reply_bool(out_ptr, out_cap, true)
+}

@@ -51,11 +51,11 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 296 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 298 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(296u64)
-    svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 22u32 })
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(298u64)
+    svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 23u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 3u32, name: "OP_CORE_WALL_TIME_NS", wire_rev: 1u32 })
@@ -78,6 +78,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 20u32, name: "OP_CORE_JOB_POLL", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 21u32, name: "OP_CORE_JOB_TAKE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 22u32, name: "OP_CORE_JOB_STATS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 23u32, name: "OP_CORE_TERRAIN_PREVIEW_CONFIG", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 1u32, name: "Input", side: .Client, cap_bit: 1u64 << 1u64, op_count: 13u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 1u32, name: "OP_INPUT_KEY_DOWN", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 2u32, name: "OP_INPUT_MOUSE_POS", wire_rev: 1u32 })
@@ -218,7 +219,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 37u32, name: "OP_GPU_SET_SMOOTH_CAMERA", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 38u32, name: "OP_GPU_SET_HAND_HIDDEN", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 39u32, name: "OP_GPU_SET_BLOCK_OUTLINE_HIDDEN", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 59u32 })
+    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 60u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 3u32, name: "OP_WR_RAYCAST", wire_rev: 1u32 })
@@ -278,6 +279,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 57u32, name: "OP_WR_WORLD_QUERY_POLL", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 58u32, name: "OP_WR_WORLD_QUERY_TAKE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 59u32, name: "OP_WR_TERRAIN_SAMPLE_REQ", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 60u32, name: "OP_WR_TERRAIN_PREVIEW_INFO", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 32u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX", wire_rev: 1u32 })
@@ -553,6 +555,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 296-opcode ABI v4 snapshot (17 services, #441 camera/FOV, smooth camera, hand/outline hide, no-depth lines, world-lit v32).
+    let p296_counts: [u32; 17] = [22u32, 13u32, 3u32, 14u32, 4u32, 61u32, 39u32, 59u32, 32u32, 5u32, 6u32, 9u32, 8u32, 6u32, 5u32, 2u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p296_counts) is .Some(h296) {
+        if !out.contains(h296) {
+            out.push(h296)
+        }
     }
     // 292-opcode ABI v4 snapshot (17 services, #420 container screen introspection and slot interop).
     let p292_counts: [u32; 17] = [22u32, 13u32, 3u32, 14u32, 4u32, 61u32, 35u32, 59u32, 32u32, 5u32, 6u32, 9u32, 8u32, 6u32, 5u32, 2u32, 8u32]
@@ -890,7 +899,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(296u32)
+    assert validate_sdk_schema(schema) == .Ok(298u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -899,6 +908,7 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_CORE_JOB_POLL: u32 = 0x0014u32")
     assert emitted.contains("pub const OP_CORE_JOB_TAKE: u32 = 0x0015u32")
     assert emitted.contains("pub const OP_CORE_JOB_STATS: u32 = 0x0016u32")
+    assert emitted.contains("pub const OP_CORE_TERRAIN_PREVIEW_CONFIG: u32 = 0x0017u32")
     assert emitted.contains("pub const OP_INPUT_ACTION_DOWN: u32 = 0x0109u32")
     assert emitted.contains("pub const OP_INPUT_VIEW_ANGLES: u32 = 0x010Cu32")
     assert emitted.contains("pub const OP_INPUT_SCREEN_MOUSE_EVENT: u32 = 0x010Du32")
@@ -978,6 +988,7 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_WR_WORLD_QUERY_POLL: u32 = 0x0739u32")
     assert emitted.contains("pub const OP_WR_WORLD_QUERY_TAKE: u32 = 0x073Au32")
     assert emitted.contains("pub const OP_WR_TERRAIN_SAMPLE_REQ: u32 = 0x073Bu32")
+    assert emitted.contains("pub const OP_WR_TERRAIN_PREVIEW_INFO: u32 = 0x073Cu32")
     assert emitted.contains("pub const OP_WW_ACT: u32 = 0x081Fu32")
     assert emitted.contains("pub const OP_WW_ENTITY_MOUNT: u32 = 0x081Cu32")
     assert emitted.contains("pub const OP_WW_ENTITY_DISMOUNT: u32 = 0x081Du32")
@@ -1027,7 +1038,8 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_CACHE_STATS: u32 = 0x1006u32")
     assert emitted.contains("pub const OP_CACHE_CLEAR: u32 = 0x1007u32")
     assert emitted.contains("pub const OP_CACHE_FLUSH: u32 = 0x1008u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 296u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 298u32")
+    assert emitted.contains("0x42900D432C123407u64 => true,")
     assert emitted.contains("0x5FFF3E4893EE68DAu64 => true,")
     assert emitted.contains("0x657578531C4C576Au64 => true,")
     assert emitted.contains("0x3D717BA9B4839787u64 => true,")
@@ -1211,6 +1223,10 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p292) == .Some(0x5FFF_3E48_93EE_68DAu64)
     assert sdk_schema_is_compat_prefix_63(schema, p292, 0x5FFF_3E48_93EE_68DAu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p292, 0x5FFF_3E48_93EE_68DAu64)
+    let p296: [u32; 17] = [22u32, 13u32, 3u32, 14u32, 4u32, 61u32, 39u32, 59u32, 32u32, 5u32, 6u32, 9u32, 8u32, 6u32, 5u32, 2u32, 8u32]
+    assert sdk_schema_hash_prefix(schema, p296) == .Some(0x4290_0D43_2C12_3407u64)
+    assert sdk_schema_is_compat_prefix_63(schema, p296, 0x4290_0D43_2C12_3407u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p296, 0x4290_0D43_2C12_3407u64)
     assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p169, 0xADA5_1886_094E_9D5Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p174, 0xB0DC_C11B_2FC9_317Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)

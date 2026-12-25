@@ -539,11 +539,13 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
     let sdk = "";
     let allowCaps: MarrowCap[] = [];
     let keepsState = false;
+    let terrainPreview = false;
 
     const seen = new Set<string>();
     let idLine = startLine;
     let versionLine = startLine;
     let optDepsLine = startLine;
+    let terrainPreviewLine = startLine;
 
     while (true) {
       cur.skipTrivia();
@@ -658,6 +660,18 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
           }
           break;
         }
+        case "terrain_preview": {
+          const word = cur.readIdent();
+          if (word !== "true" && word !== "false") {
+            throw new ParseError(
+              `invalid terrain_preview value at line ${fieldLine} (expected true or false)`,
+              fieldLine
+            );
+          }
+          terrainPreview = word === "true";
+          terrainPreviewLine = fieldLine;
+          break;
+        }
         default:
           throw new ParseError(`unknown ${head} field '${key}' at line ${fieldLine}`, fieldLine);
       }
@@ -695,6 +709,12 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
           );
         }
       }
+    }
+    if (terrainPreview && !caps.includes("Gen")) {
+      throw new ParseError(
+        `terrain_preview: true requires .Gen in caps at line ${terrainPreviewLine}`,
+        terrainPreviewLine
+      );
     }
     if (!seen.has("name")) {
       name = id;

@@ -626,6 +626,25 @@ public final class Mc264WorldQuery {
                 WorldQueryCodec.STATUS_MISSING, 0, 0, 0, 0, req.dim());
             return;
         }
+        if ((req.flags() & WorldQueryCodec.TERRAIN_FLAG_SKIP_VANILLA) != 0) {
+            ChunkGenerator generator = level.getChunkSource().getGenerator();
+            short sea16 = WorldQueryCodec.clampI16(generator.getSeaLevel());
+            short minY16 = WorldQueryCodec.clampI16(level.getMinY());
+            boolean isTerrain = req.param0() == WorldQueryCodec.DETAIL_TERRAIN;
+            int statusIdx = isTerrain ? ChunkStatus.TERRAIN.getIndex() : 0;
+            int accuracy = isTerrain
+                ? ChunkSnapshotCodec.ACCURACY_TERRAIN_NO_FEATURES
+                : WorldQueryCodec.MTS1_ACCURACY_BASE_NOISE;
+            int flags = isTerrain
+                ? ChunkSnapshotCodec.FLAG_PREVIEW_ONLY
+                : WorldQueryCodec.MTS1_FLAG_PREVIEW_ONLY;
+            enqueueDone(
+                req.id(), req.modSlot(), ep, WorldQueryCodec.KIND_TERRAIN_SAMPLE,
+                WorldQueryCodec.STATUS_OK, statusIdx, accuracy,
+                0, flags, req.dim(), sea16, minY16, level.getSeed(), null
+            );
+            return;
+        }
         Registry<Biome> biomeReg = level.registryAccess().lookup(Registries.BIOME).orElse(null);
         WorkItem item = new WorkItem(req, ep, level, null, null, biomeReg, 0, null);
         offerOrError(item, WorldQueryCodec.KIND_TERRAIN_SAMPLE, req.priority());

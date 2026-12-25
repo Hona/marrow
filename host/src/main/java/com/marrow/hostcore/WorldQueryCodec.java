@@ -94,7 +94,13 @@ public final class WorldQueryCodec {
     // TerrainSampleReq.detail.
     public static final int DETAIL_FAST_GRID = 0;
     public static final int DETAIL_TERRAIN = 1;
-    public static final int TERRAIN_FLAG_VALID_MASK = 0;
+    /**
+     * Internal {@code MWQ1_REQ_TERRAIN_SAMPLE} flag (native runtime to JVM only; rejected on public
+     * {@code TerrainSampleReq.flags}): skip the vanilla {@code ChunkGenerator} step and return only
+     * {@code (dim, sea_level, min_y, seed)} with an empty payload for a {@code REPLACE_DIM} provider.
+     */
+    public static final int TERRAIN_FLAG_SKIP_VANILLA = 0x8000_0000;
+    public static final int TERRAIN_FLAG_VALID_MASK = TERRAIN_FLAG_SKIP_VANILLA;
     public static final int TERRAIN_MIN_CHUNK_COORD = -134_217_728;
     public static final int TERRAIN_MAX_CHUNK_COORD = 134_217_727;
 

@@ -450,6 +450,49 @@ test "job_pool_priority_drr_limits_cancel_and_8_worker_stress" {
         assert SysC.msys_jp_take(h1, 0u32, id_op9, mut out8) == 8i64
         assert std.bytes.load_u32_le(out8, 0u64) == 9u32
         assert std.bytes.load_u32_le(out8, 4u64) == 3u32
+
+        // Runtime-owned internal jobs are isolated from mod poll/take/cancel(id)/cancel(0)/stats.
+        assert SysC.msys_jp_is_slot_bound(h1, 0u32) == 1i32
+        assert SysC.msys_jp_is_slot_bound(h1, 99u32) == 0i32
+        assert SysC.msys_jp_submit_internal(h1, 0u32, 0u64, 8u32, 0u32, 0u32, "") == 0u64
+        let id_int: u64 = SysC.msys_jp_submit_internal(h1, 0u32, 9u64, 8u32, 0u32, 0u32, "")
+        let id_mod: u64 = SysC.msys_jp_submit(h1, 0u32, 1u32, 0u32, 0u32, "ok")
+        assert id_int != 0u64 && id_mod != 0u64
+        assert SysC.msys_jp_wait_slot_idle(h1, 0u32, 5000u32) == 1i32
+        assert SysC.msys_jp_has_internal_job(h1, 0u32, id_int) == 1i32
+        let st_iso: [u8; 32] = [0u8; 32]
+        assert SysC.msys_jp_stats(h1, 0u32, mut st_iso) == 1i32
+        assert std.bytes.load_u32_le(st_iso, 12u64) == 1u32
+        assert SysC.msys_jp_take(h1, 0u32, id_int, mut out8) == -1i64
+        assert SysC.msys_jp_cancel(h1, 0u32, id_int) == 0i32
+        assert SysC.msys_jp_poll(h1, 0u32, mut recs) == 1u32
+        assert std.bytes.load_u64_le(recs, 0u64) == id_mod
+        assert SysC.msys_jp_poll(h1, 0u32, mut recs) == 0u32
+        // Mod cancel(0) clears mod unclaimed payload but leaves internal job intact.
+        assert SysC.msys_jp_cancel(h1, 0u32, 0u64) == 1i32
+        assert SysC.msys_jp_has_internal_job(h1, 0u32, id_int) == 1i32
+        assert SysC.msys_jp_poll_internal(h1, 0u32, mut recs) == 1u32
+        assert std.bytes.load_u64_le(recs, 0u64) == id_int && recs[12u64] == 0u8
+        assert SysC.msys_jp_take(h1, 0u32, id_int, mut out8) == -1i64
+        let out_int: [u8; 8] = [0u8; 8]
+        assert SysC.msys_jp_take_internal(h1, 0u32, id_int, mut out_int) == 8i64
+        assert std.bytes.load_u32_le(out_int, 0u64) == 9u32
+        assert std.bytes.load_u32_le(out_int, 4u64) == 3u32
+        assert SysC.msys_jp_has_internal_job(h1, 0u32, id_int) == 0i32
+        // cancel_internal and purge_slot discard internal jobs cleanly.
+        let id_int2: u64 = SysC.msys_jp_submit_internal(h1, 0u32, 9u64, 8u32, 0u32, 0u32, "")
+        assert SysC.msys_jp_wait_slot_idle(h1, 0u32, 5000u32) == 1i32
+        assert SysC.msys_jp_cancel_internal(h1, 0u32, id_int2) == 1i32
+        assert SysC.msys_jp_has_internal_job(h1, 0u32, id_int2) == 0i32
+        let id_int3: u64 = SysC.msys_jp_submit_internal(h1, 0u32, 9u64, 8u32, 0u32, 0u32, "")
+        assert SysC.msys_jp_wait_slot_idle(h1, 0u32, 5000u32) == 1i32
+        assert SysC.msys_jp_cancel_all_internal(h1) == 1u32
+        assert SysC.msys_jp_has_internal_job(h1, 0u32, id_int3) == 0i32
+        let id_int4: u64 = SysC.msys_jp_submit_internal(h1, 0u32, 9u64, 8u32, 0u32, 0u32, "")
+        assert SysC.msys_jp_wait_slot_idle(h1, 0u32, 5000u32) == 1i32
+        SysC.msys_jp_purge_slot(h1, 0u32)
+        assert SysC.msys_jp_has_internal_job(h1, 0u32, id_int4) == 0i32
+
         SysC.msys_jp_bind_slot(h1, 0u32, JP_TEST_DYN_SLOT_A, gen_a, 0u32)
 
         // 128 MiB per-mod budget: 8 x 16 MiB outputs fit (128 MiB), 9th fails with TOO_LARGE (3).

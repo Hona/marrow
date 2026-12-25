@@ -73,6 +73,24 @@ pub struct WqInFlight {
     pub sent: bool
     /// Target dimension ID.
     pub dim: i32
+    /// Origin block X (`detail = 0`) or chunk X (`detail = 1`) for `WQ_KIND_TERRAIN_SAMPLE`.
+    pub origin_x: i32 = 0i32
+    /// Origin block Z (`detail = 0`) or chunk Z (`detail = 1`) for `WQ_KIND_TERRAIN_SAMPLE`.
+    pub origin_z: i32 = 0i32
+    /// Sample stride for `WQ_KIND_TERRAIN_SAMPLE`.
+    pub step: u8 = 0u8
+    /// Sample count X for `WQ_KIND_TERRAIN_SAMPLE`.
+    pub count_x: u8 = 0u8
+    /// Sample count Z for `WQ_KIND_TERRAIN_SAMPLE`.
+    pub count_z: u8 = 0u8
+    /// Clamped worker priority (`0..=255`) for `WQ_KIND_TERRAIN_SAMPLE`.
+    pub priority: u8 = 128u8
+    /// `true` when `MWQ1_TERRAIN_FLAG_SKIP_VANILLA` was sent for a `REPLACE_DIM` provider.
+    pub replace_dim: bool = false
+    /// `xxh64(canonical_dim_id, 0)` captured at submit time for `TerrainPreviewReq`.
+    pub dim_key_hash: u64 = 0u64
+    /// `WorldIdentity.world_epoch` observed at submit time.
+    pub world_epoch: u64 = 0u64
 }
 
 /// Server-only metadata attached to a completed `WQ_KIND_TERRAIN_SAMPLE` response
@@ -100,6 +118,24 @@ pub struct WqTerrainPreviewMeta {
     pub seed: u64
     /// Base payload header flags (for example `MCS1_FLAG_PREVIEW_ONLY`).
     pub flags: u32
+    /// Origin block X (`detail = 0`) or chunk X (`detail = 1`).
+    pub origin_x: i32 = 0i32
+    /// Origin block Z (`detail = 0`) or chunk Z (`detail = 1`).
+    pub origin_z: i32 = 0i32
+    /// Horizontal sample stride in blocks.
+    pub step: u8 = 0u8
+    /// Sample count along X.
+    pub count_x: u8 = 0u8
+    /// Sample count along Z.
+    pub count_z: u8 = 0u8
+    /// Clamped worker scheduling priority (`0..=255`).
+    pub priority: u8 = 128u8
+    /// `true` when the vanilla `ChunkGenerator` step was skipped.
+    pub replace_dim: bool = false
+    /// `xxh64(canonical_dim_id, 0)` for `TerrainPreviewReq`.
+    pub dim_key_hash: u64 = 0u64
+    /// `WorldIdentity.world_epoch` observed when submitted.
+    pub world_epoch: u64 = 0u64
 }
 
 /// One completed world query awaiting `world_query_poll` or `world_query_take`.
@@ -155,6 +191,8 @@ pub struct WorldQueryState {
     pub unclaimed: Vec<WqDoneEntry>
     /// Per-mod retained payload bytes across `done` and `unclaimed`.
     pub mod_bytes: Vec<WqModBytes>
+    /// Server-side terrain-preview provider registry and staged `#365` composition pipelines.
+    pub preview: TerrainPreviewState
 }
 
 /// Allocates a fresh, empty `WorldQueryState` with production limits.
@@ -176,6 +214,7 @@ pub fn rt_world_query_state_new() -> WorldQueryState {
         done: Vec.new<WqDoneEntry>()
         unclaimed: Vec.new<WqDoneEntry>()
         mod_bytes: Vec.new<WqModBytes>()
+        preview: rt_terrain_preview_state_new()
     }
 }
 
@@ -266,7 +305,7 @@ priv fn wq_mod_in_flight_count(st: WorldQueryState, mod_slot: u32) -> u32 {
         }
         i += 1u64
     }
-    c
+    c + tp_pending_count_for_mod(st.preview, mod_slot)
 }
 
 priv fn wq_mod_done_count(st: WorldQueryState, mod_slot: u32) -> u32 {
@@ -438,7 +477,7 @@ priv fn wq_flush_in(mut st: WorldQueryState) -> u64 needs { sys.SysC } {
 }
 
 priv fn wq_alloc_id(mut st: WorldQueryState, mod_slot: u32) -> u64 {
-    if st.in_flight.len() >= st.max_queued_global.to_u64() {
+    if st.in_flight.len() + st.preview.pending.len() >= st.max_queued_global.to_u64() {
         return 0u64
     }
     if wq_mod_in_flight_count(st, mod_slot) >= st.max_queued_per_mod {
@@ -551,14 +590,27 @@ priv fn wq_submit_terrain_sample_in(
     mut st: WorldQueryState,
     mod_slot: u32,
     req: marrow.TerrainSampleReq,
+    dim_key_hash: u64,
+    world_epoch: u64,
 ) -> u64 needs { sys.SysC } {
     if !marrow.terrain_sample_req_is_valid(req) {
         return 0u64
+    }
+    if st.preview.last_world_epoch != world_epoch {
+        st.preview.last_world_epoch = world_epoch
+        tp_drop_all_pending(mut st.preview)
     }
     let id: u64 = wq_alloc_id(mut st, mod_slot)
     if id == 0u64 {
         return 0u64
     }
+    let replace_dim: bool = tp_replaces_dim(st.preview, req.dim)
+    let wire_flags: u32 = if replace_dim {
+        req.flags | wire.MWQ1_TERRAIN_FLAG_SKIP_VANILLA
+    } else {
+        req.flags
+    }
+    let prio8: u8 = if req.priority > 255u32 { 255u8 } else { req.priority.to_u8() }
     let buf: [u8; 44] = [0u8; 44]
     wq_put_hdr(mut buf, wire.MWQ1_REQ_TERRAIN_SAMPLE)
     wire.put_u64_le(mut buf, 8u64, id)
@@ -570,9 +622,33 @@ priv fn wq_submit_terrain_sample_in(
     buf[33u64] = req.step
     buf[34u64] = req.count_x
     buf[35u64] = req.count_z
-    wire.put_u32_le(mut buf, 36u64, req.flags)
+    wire.put_u32_le(mut buf, 36u64, wire_flags)
     wire.put_u32_le(mut buf, 40u64, req.priority)
-    wq_submit_cmd(mut st, mod_slot, id, marrow.WQ_KIND_TERRAIN_SAMPLE, req.detail, req.dim, 44u8, buf)
+    st.in_flight.push(WqInFlight {
+        id: id
+        mod_slot: mod_slot
+        kind: marrow.WQ_KIND_TERRAIN_SAMPLE
+        detail: req.detail
+        sent: false
+        dim: req.dim
+        origin_x: req.origin_x
+        origin_z: req.origin_z
+        step: req.step
+        count_x: req.count_x
+        count_z: req.count_z
+        priority: prio8
+        replace_dim: replace_dim
+        dim_key_hash: dim_key_hash
+        world_epoch: world_epoch
+    })
+    st.pending_reqs.push(WqReqCmd {
+        id: id
+        mod_slot: mod_slot
+        len: 44u8
+        bytes: buf
+    })
+    let _fl: u64 = wq_flush_in(mut st)
+    id
 }
 
 priv fn wq_remove_done_ordered(mut v: Vec<WqDoneEntry>, idx: u64) -> Option<WqDoneEntry> {
@@ -651,6 +727,9 @@ priv fn wq_clear_slot_in(mut st: WorldQueryState, mod_slot: u32, notify_host: bo
         }
     }
 
+    if tp_drop_pending_for_requester(mut st.preview, mod_slot) {
+        any = true
+    }
     wq_mod_bytes_clear(mut st, mod_slot)
     if notify_host && any_sent {
         wq_queue_cancel(mut st, mod_slot, 0u64)
@@ -693,6 +772,23 @@ priv fn wq_cancel_in(mut st: WorldQueryState, mod_slot: u32, id: u64) -> bool {
             return true
         }
         i += 1u64
+    }
+    if tp_cancel_pending_id(mut st.preview, mod_slot, id) {
+        st.done.push(WqDoneEntry {
+            mod_slot: mod_slot
+            meta: marrow.WorldQueryDone {
+                id: id
+                kind: marrow.WQ_KIND_TERRAIN_SAMPLE
+                status: marrow.WQ_STATUS_CANCELLED
+                chunk_status: 0u8
+                accuracy: 0u8
+                len: 0u32
+                aux: 0u32
+                flags: 0u32
+            }
+            payload: Vec.new<u8>()
+        })
+        return true
     }
     let di: u64 = 0u64
     while di < st.done.len() {
@@ -771,11 +867,7 @@ priv fn wq_on_terrain_sample_ready(
     done: marrow.WorldQueryDone,
     move payload: Vec<u8>,
 ) {
-    let _dim: i32 = meta.dim
-    let _seed: u64 = meta.seed
-    let _sea: i16 = meta.sea_level
-    let _min_y: i16 = meta.min_y
-    wq_publish_completed(mut st, meta.mod_slot, done, move payload)
+    tp_stage_or_publish(mut st, meta, done, move payload)
 }
 
 priv fn wq_clear_all_local(mut st: WorldQueryState) {
@@ -784,6 +876,7 @@ priv fn wq_clear_all_local(mut st: WorldQueryState) {
     st.done.clear()
     st.unclaimed.clear()
     st.mod_bytes.clear()
+    tp_drop_all_pending(mut st.preview)
 }
 
 priv fn wq_copy_payload(src: [u8]) -> Vec<u8> {
@@ -909,6 +1002,15 @@ pub fn rt_world_query_apply_resp_record(mut st: WorldQueryState, src: [u8]) -> b
             min_y: min_y
             seed: seed
             flags: flags
+            origin_x: entry.origin_x
+            origin_z: entry.origin_z
+            step: entry.step
+            count_x: entry.count_x
+            count_z: entry.count_z
+            priority: entry.priority
+            replace_dim: entry.replace_dim
+            dim_key_hash: entry.dim_key_hash
+            world_epoch: entry.world_epoch
         }
         wq_on_terrain_sample_ready(mut st, meta, done, move payload)
     } else {
@@ -1163,7 +1265,12 @@ pub fn rt_drain_world_query_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC 
         return 0u32
     }
     let diag: u64 = b.diag_ring_addr
+    let cur_ep: u64 = rt_tp_current_world_epoch(b)
     let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    if sl[0u64].preview.last_world_epoch != cur_ep {
+        sl[0u64].preview.last_world_epoch = cur_ep
+        tp_drop_all_pending(mut sl[0u64].preview)
+    }
     let n: u32 = if sl[0u64].resp_ring_addr != 0u64 {
         wq_drain_resp_in(mut sl[0u64], diag)
     } else {
@@ -1191,6 +1298,7 @@ pub fn rt_world_query_close_slot(mut b: HostBridge, slot: u32) {
     }
     let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
     let _any: bool = wq_clear_slot_in(mut sl[0u64], slot, true)
+    tp_on_provider_closed(mut sl[0u64].preview, slot, false)
     b.world_query = .Some(move bx)
 }
 
@@ -1334,9 +1442,11 @@ priv fn rtw_wq_terrain_sample_req(mut b: HostBridge, req: marrow.TerrainSampleRe
         return 0u64
     }
     let slot: u32 = b.active_mod_slot
+    let dkh: u64 = rt_tp_dim_key_hash(b, req.dim)
+    let wep: u64 = rt_tp_current_world_epoch(b)
     let bx: std.Box<WorldQueryState> = wq_ensure_box(mut b)
     let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
-    let id: u64 = wq_submit_terrain_sample_in(mut sl[0u64], slot, req)
+    let id: u64 = wq_submit_terrain_sample_in(mut sl[0u64], slot, req, dkh, wep)
     b.world_query = .Some(move bx)
     id
 }
@@ -1387,11 +1497,18 @@ priv fn wq_validate_req(op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> 
         if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         return abi_vtable.SVC_ERR_OK
     }
+    if op == marrow.OP_WR_TERRAIN_PREVIEW_INFO {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.TERRAIN_PREVIEW_INFO_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        return abi_vtable.SVC_ERR_OK
+    }
     abi_vtable.SVC_ERR_UNKNOWN_OP
 }
 
 priv fn svc_wr_world_query(
     bh: u64,
+    jh: u64,
     mod_slot: u32,
     op: u32,
     in_bytes: [u8],
@@ -1409,6 +1526,23 @@ priv fn svc_wr_world_query(
         return abi_vtable.SVC_ERR_DENIED
     }
     let diag: u64 = b_sl[0u64].diag_ring_addr
+    let cur_ep: u64 = rt_tp_current_world_epoch(b_sl[0u64])
+    if op == marrow.OP_WR_TERRAIN_PREVIEW_INFO {
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let info: marrow.TerrainPreviewInfo = if std.mem.take<Option<std.Box<WorldQueryState>>>(mut b_sl[0u64].world_query) is .Some(bx) {
+            let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+            let v: marrow.TerrainPreviewInfo = tp_info_for_dim(sl[0u64].preview, dim)
+            b_sl[0u64].world_query = .Some(move bx)
+            v
+        } else {
+            marrow.terrain_preview_info_empty()
+        }
+        let out_b: [u8; 24] = [0u8; 24]
+        if !marrow.encode_terrain_preview_info(mut out_b, info) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out_b)
+    }
     if op == marrow.OP_WR_WORLD_QUERY_CANCEL {
         let id: u64 = wire.get_u64_le(in_bytes, 0u64)
         let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b_sl[0u64].world_query) else {
@@ -1418,6 +1552,9 @@ priv fn svc_wr_world_query(
         let ok: bool = wq_cancel_in(mut sl[0u64], mod_slot, id)
         if ok {
             let _fl: u64 = wq_flush_in(mut sl[0u64])
+            if jh != 0u64 {
+                tp_flush_cancels_in(mut sl[0u64].preview, jh)
+            }
         }
         b_sl[0u64].world_query = .Some(move bx)
         return svc_reply_bool(out_ptr, out_cap, ok)
@@ -1434,7 +1571,14 @@ priv fn svc_wr_world_query(
             return svc_reply_bytes(out_ptr, out_cap, hdr)
         }
         let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+        if sl[0u64].preview.last_world_epoch != cur_ep {
+            sl[0u64].preview.last_world_epoch = cur_ep
+            tp_drop_all_pending(mut sl[0u64].preview)
+        }
         let _dr: u32 = wq_drain_resp_in(mut sl[0u64], diag)
+        if jh != 0u64 {
+            let _tp: u32 = rt_tp_pump_in(mut sl[0u64], jh, diag, false)
+        }
         let rc: i32 = wq_poll_into(mut sl[0u64], mod_slot, max_n, out_ptr, out_cap)
         b_sl[0u64].world_query = .Some(move bx)
         return rc
@@ -1473,7 +1617,8 @@ priv fn svc_wr_world_query(
             b_sl[0u64].world_query = .Some(move bx)
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        wq_submit_terrain_sample_in(mut sl[0u64], mod_slot, req)
+        let dkh: u64 = rt_tp_dim_key_hash(b_sl[0u64], req.dim)
+        wq_submit_terrain_sample_in(mut sl[0u64], mod_slot, req, dkh, cur_ep)
     }
     b_sl[0u64].world_query = .Some(move bx)
     svc_reply_u64(out_ptr, out_cap, id)

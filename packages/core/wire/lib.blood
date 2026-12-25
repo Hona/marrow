@@ -1616,12 +1616,19 @@ pub const BMOD_OP_EXPORT_VTBL: u64 = 7u64
 /// Additive runtime-only opcode kept outside `AbiSchema.bmod_ops` to preserve `ABI_SCHEMA_HASH`.
 pub const BMOD_OP_JOB: u64 = 8u64
 
+/// Run a pure server-side terrain-preview step with `a0 = JobDesc*` (64 B) and `a1 = slot_off`.
+/// Additive runtime-only opcode kept outside `AbiSchema.bmod_ops` to preserve `ABI_SCHEMA_HASH`.
+pub const BMOD_OP_TERRAIN_PREVIEW: u64 = 9u64
+
 /// Upper-32-bit magic tag (`"BMF1"`) returned by `bmod_entry(BMOD_OP_ABI_VER, 4, slot_off)`
 /// to advertise per-slot optional entrypoints without changing `BmodHeader` or `ABI_SCHEMA_HASH`.
 pub const BMOD_SLOT_FEAT_TAG: u64 = 0x424D_4631_0000_0000u64
 
 /// Per-slot feature bit (returned under `BMOD_SLOT_FEAT_TAG`) indicating `has_jobs: true`.
 pub const BMOD_SLOT_FEAT_HAS_JOBS: u64 = 4u64
+
+/// Per-slot feature bit (returned under `BMOD_SLOT_FEAT_TAG`) indicating `terrain_preview: true`.
+pub const BMOD_SLOT_FEAT_GEN_PREVIEW: u64 = 8u64
 
 // ---------------------------------------------------------------------------
 // marrow_query kind constants (1..15)

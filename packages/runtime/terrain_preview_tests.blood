@@ -1,0 +1,902 @@
+namespace runtime
+
+// Runtime-level tests for #365 server-side terrain-preview providers:
+// - `Core.terrain_preview_config` (0x0017) & `WorldRead.terrain_preview_info` (0x073C)
+// - `.Client` hook and remote-client denial (`SVC_ERR_DENIED`)
+// - `BMOD_SLOT_FLAG_GEN_PREVIEW` gating & load-time `.Gen` (`CAP_GEN`) check
+// - `config_hash` determinism & `UNPREVIEWED_GEN_MOD` (even with 0 providers)
+// - Multi-provider `SECT_TOPO_ORDER` composition (non-commutative add vs mul)
+// - Empty pass-through, `MCS1` (`detail = 1`), invalid-output `PREVIEW_PARTIAL` + `MOD_PREVIEW_INVALID`
+// - Trap isolation + `MOD_JOB_TRAP` + 3-in-60 quarantine
+// - `PREVIEW_CFG_FLAG_REPLACE_DIM` (`MWQ1_TERRAIN_FLAG_SKIP_VANILLA`, valid, empty/trap -> `WQ_STATUS_ERR`)
+// - `world_query_cancel` & `world_epoch` drop
+// - `seed` never leaked in `WorldQueryDone` or `world_query_take`
+// - `Core.job_poll` / `Core.job_cancel(0)` / `Core.job_stats` never see internal preview jobs
+// - Worker TLS vtable denial (`g_mrt_in_job_worker`) inside `BMOD_OP_TERRAIN_PREVIEW = 9`
+
+priv const RTTP_DYN_SLOT: u32 = 245u32
+
+priv const RTTP_MOD_MANIFEST: str = r#"Package {
+    name: "rttpmod"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bmod_entry", "rttp_*"]
+        common: Link { c_sources: ["c/rttp.c"] }
+        windows: Link { c_flags: ["-std=c11", "-O2", "-DWIN32_LEAN_AND_MEAN"] }
+        macos: Link { c_flags: ["-std=c11", "-O2"] }
+        linux: Link { c_flags: ["-std=c11", "-O2", "-D_GNU_SOURCE"] }
+    }
+}
+"#
+
+priv const RTTP_MOD_C: str = r#"#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdatomic.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+typedef uint64_t (*alloc_fn_t)(uint64_t);
+typedef int32_t (*svc_fn_t)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t);
+
+void rttp_read(uint64_t src, uint8_t *dst, size_t n) {
+    if (src && dst && n) memcpy(dst, (const void *)(uintptr_t)src, n);
+}
+void rttp_write(uint64_t dst, const uint8_t *src, size_t n) {
+    if (dst && src && n) memcpy((void *)(uintptr_t)dst, src, n);
+}
+uint64_t rttp_alloc(uint64_t fn_addr, uint64_t len) {
+    if (!fn_addr || !len) return 0u;
+    alloc_fn_t fn = NULL;
+    uintptr_t a = (uintptr_t)fn_addr;
+    memcpy(&fn, &a, sizeof(fn));
+    return fn ? fn(len) : 0u;
+}
+int32_t rttp_call_tramp(uint64_t fn_addr, uint32_t mod_slot) {
+    if (!fn_addr) return -99;
+    svc_fn_t fn = NULL;
+    uintptr_t a = (uintptr_t)fn_addr;
+    memcpy(&fn, &a, sizeof(fn));
+    uint8_t out[8] = {0};
+    return fn(0u, mod_slot, 1u, 0u, 0u, (uint64_t)(uintptr_t)out, 8u);
+}
+uint32_t rttp_cancelled(uint64_t p) {
+    return p ? atomic_load_explicit((_Atomic uint32_t *)(uintptr_t)p, memory_order_acquire) : 0u;
+}
+void rttp_sleep_ms(uint32_t ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts = { (time_t)(ms / 1000u), (long)((ms % 1000u) * 1000000u) };
+    nanosleep(&ts, NULL);
+#endif
+}
+"#
+
+priv const RTTP_MOD_SRC: str = r#"namespace rttpmod
+
+priv shareable extern service RttpC {
+    fn rttp_read(src: u64, mut dst: [u8]) = "rttp_read"
+    fn rttp_write(dst: u64, src: [u8]) = "rttp_write"
+    fn rttp_alloc(fn_addr: u64, len: u64) -> u64 = "rttp_alloc"
+    fn rttp_call_tramp(fn_addr: u64, mod_slot: u32) -> i32 = "rttp_call_tramp"
+    fn rttp_cancelled(p: u64) -> u32 = "rttp_cancelled"
+    fn rttp_sleep_ms(ms: u32) = "rttp_sleep_ms"
+}
+
+priv fn put_u16(mut b: [u8], off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+priv fn put_u32(mut b: [u8], off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+priv fn put_u64(mut b: [u8], off: u64, v: u64) {
+    put_u32(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    put_u32(mut b, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn emit_out(desc_ptr: u64, alloc_fn: u64, data: [u8]) -> i64 needs { RttpC } {
+    let hdr: [u8; 12] = [0u8; 12]
+    if data.len() > 0u64 {
+        let dst: u64 = RttpC.rttp_alloc(alloc_fn, data.len())
+        if dst == 0u64 { return -4i64 }
+        RttpC.rttp_write(dst, data)
+        put_u64(mut hdr, 0u64, dst)
+        put_u32(mut hdr, 8u64, data.len().to_u32())
+    }
+    RttpC.rttp_write(desc_ptr + 48u64, hdr)
+    0i64
+}
+
+priv fn build_mts1_1x1(hdr: [u8], surf_y: u16, top_state: u32, biome_id: u32) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    put_u32(mut out, 0u64, 0x3153_544Du32)
+    put_u16(mut out, 4u64, 1u16)
+    put_u16(mut out, 6u64, 8u16)
+    // Copy dim, origin_x, origin_z directly from req (offsets 16..28).
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out[8u64 + i] = hdr[16u64 + i]
+        i += 1u64
+    }
+    put_u16(mut out, 20u64, hdr[29u64].to_u16())
+    put_u16(mut out, 22u64, hdr[30u64].to_u16())
+    put_u16(mut out, 24u64, hdr[31u64].to_u16())
+    out[26u64] = 1u8
+    out[27u64] = 0u8
+    out[28u64] = hdr[32u64]
+    out[29u64] = hdr[33u64]
+    out[30u64] = hdr[34u64]
+    out[31u64] = hdr[35u64]
+    put_u16(mut out, 32u64, surf_y)
+    put_u16(mut out, 34u64, surf_y)
+    put_u32(mut out, 36u64, top_state)
+    put_u32(mut out, 40u64, 0u32)
+    put_u32(mut out, 44u64, biome_id)
+    out
+}
+
+@export("bmod_entry")
+pub fn bmod_entry(op: u64, a0: u64, a1: u64) -> i64 {
+    if op == 0u64 {
+        if a0 == 4u64 {
+            // slot_off 0: HAS_JOBS | GEN_PREVIEW; slot_off 1: GEN_PREVIEW; else 0
+            if a1 == 0u64 { return (0x424D_4631_0000_0000u64 | 4u64 | 8u64).to_i64() }
+            if a1 == 1u64 { return (0x424D_4631_0000_0000u64 | 8u64).to_i64() }
+            return 0x424D_4631_0000_0000u64.to_i64()
+        }
+        return 4i64
+    }
+    if op == 8u64 {
+        // Simple mod-owned job returning 2 bytes [0xAA, 0x55].
+        provide { RttpC } {
+            let desc: [u8; 64] = [0u8; 64]
+            RttpC.rttp_read(a0, mut desc)
+            let alloc_fn: u64 = std.bytes.load_u64_le(desc, 40u64)
+            let ok: [u8; 2] = [0xAAu8, 0x55u8]
+            return emit_out(a0, alloc_fn, ok)
+        }
+    }
+    if op != 9u64 { return 0i64 }
+    provide { RttpC } {
+        let desc: [u8; 64] = [0u8; 64]
+        RttpC.rttp_read(a0, mut desc)
+        let in_ptr: u64 = std.bytes.load_u64_le(desc, 8u64)
+        let cancel_ptr: u64 = std.bytes.load_u64_le(desc, 24u64)
+        let alloc_fn: u64 = std.bytes.load_u64_le(desc, 40u64)
+        let hdr: [u8; 44] = [0u8; 44]
+        RttpC.rttp_read(in_ptr, mut hdr)
+        let seed: u64 = std.bytes.load_u64_le(hdr, 0u64)
+        let dkh: u64 = std.bytes.load_u64_le(hdr, 8u64)
+        let cfg_len: u64 = std.bytes.load_u32_le(hdr, 36u64).to_u64()
+        let base_len: u64 = std.bytes.load_u32_le(hdr, 40u64).to_u64()
+        let cfg: Vec<u8> = Vec.filled<u8>(cfg_len, 0u8)
+        if cfg_len > 0u64 {
+            RttpC.rttp_read(in_ptr + 44u64, mut cfg.view_of_mut())
+        }
+        let base: Vec<u8> = Vec.filled<u8>(base_len, 0u8)
+        if base_len > 0u64 {
+            RttpC.rttp_read(in_ptr + 44u64 + cfg_len, mut base.view_of_mut())
+        }
+        let mode: u8 = if cfg_len > 0u64 { cfg[0u64] } else { 0u8 }
+        let arg: u16 = if cfg_len > 1u64 { cfg[1u64].to_u16() } else { 0u16 }
+        let empty: [u8; 0] = []
+        if mode == 0u8 {
+            return emit_out(a0, alloc_fn, empty)
+        }
+        if mode == 1u8 {
+            // Add arg to surface_y (or synthesize from empty base using low nibble of seed).
+            if base_len >= 48u64 {
+                let cur: u16 = std.bytes.load_u16_le(base.view_of(), 32u64)
+                put_u16(mut base.view_of_mut(), 32u64, cur + arg)
+                // Tag biome_id with 1 if dim_key_hash != 0 and seed != 0.
+                let tag: u32 = (if seed != 0u64 { 1u32 } else { 0u32 }) | (if dkh != 0u64 { 2u32 } else { 0u32 })
+                put_u32(mut base.view_of_mut(), 44u64, tag)
+                return emit_out(a0, alloc_fn, base.view_of())
+            }
+            let sy: u16 = 100u16 + arg + (seed & 0xFu64).to_u16()
+            let tag: u32 = if dkh != 0u64 { 9u32 } else { 0u32 }
+            let out: [u8; 48] = build_mts1_1x1(hdr, sy, 42u32, tag)
+            return emit_out(a0, alloc_fn, out)
+        }
+        if mode == 2u8 {
+            // Multiply surface_y by arg (non-commutative with mode 1).
+            if base_len >= 48u64 {
+                let cur: u16 = std.bytes.load_u16_le(base.view_of(), 32u64)
+                put_u16(mut base.view_of_mut(), 32u64, cur * arg)
+                return emit_out(a0, alloc_fn, base.view_of())
+            }
+            return emit_out(a0, alloc_fn, empty)
+        }
+        if mode == 3u8 {
+            // Invalid output (arg == 0: garbage, arg == 1: mismatched dim).
+            if arg == 1u16 {
+                let bad: [u8; 48] = build_mts1_1x1(hdr, 50u16, 1u32, 1u32)
+                put_u32(mut bad, 8u64, 999u32)
+                return emit_out(a0, alloc_fn, bad)
+            }
+            let junk: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+            return emit_out(a0, alloc_fn, junk)
+        }
+        if mode == 4u8 {
+            // Trap immediately.
+            let z: [u8; 1] = [0u8]
+            let _boom: u8 = z[9u64]
+            return 0i64
+        }
+        if mode == 5u8 {
+            // Valid empty-section MCS1 (detail == 1) with generation = 77.
+            let mcs: [u8; 32] = [0u8; 32]
+            put_u32(mut mcs, 0u64, 0x3153_434Du32)
+            put_u16(mut mcs, 4u64, 1u16)
+            put_u16(mut mcs, 6u64, 8u16)
+            let i: u64 = 0u64
+            while i < 12u64 {
+                mcs[8u64 + i] = hdr[16u64 + i]
+                i += 1u64
+            }
+            put_u16(mut mcs, 20u64, 0xFFFCu16) // min_section_y = -4
+            put_u16(mut mcs, 22u64, 0u16)
+            mcs[24u64] = 4u8
+            mcs[25u64] = 2u8
+            put_u16(mut mcs, 26u64, 0u16)
+            put_u32(mut mcs, 28u64, 77u32)
+            return emit_out(a0, alloc_fn, mcs)
+        }
+        if mode == 6u8 {
+            // Wait until cancelled (up to 3s).
+            let t: u32 = 0u32
+            while t < 300u32 {
+                if RttpC.rttp_cancelled(cancel_ptr) != 0u32 {
+                    return emit_out(a0, alloc_fn, empty)
+                }
+                RttpC.rttp_sleep_ms(10u32)
+                t += 1u32
+            }
+            let out: [u8; 48] = build_mts1_1x1(hdr, 222u16, 1u32, 1u32)
+            return emit_out(a0, alloc_fn, out)
+        }
+        if mode == 7u8 && cfg_len >= 13u64 {
+            // Attempt vtable trampoline call on worker thread; expect SVC_ERR_DENIED (-1).
+            let tramp: u64 = std.bytes.load_u64_le(cfg.view_of(), 1u64)
+            let mslot: u32 = std.bytes.load_u32_le(cfg.view_of(), 9u64)
+            let rc: i32 = RttpC.rttp_call_tramp(tramp, mslot)
+            let sy: u16 = if rc == -1i32 { 111u16 } else { 999u16 }
+            let out: [u8; 48] = build_mts1_1x1(hdr, sy, 1u32, 1u32)
+            return emit_out(a0, alloc_fn, out)
+        }
+        emit_out(a0, alloc_fn, empty)
+    }
+}
+"#
+
+priv fn rttp_build_mod(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${dir}/c")?
+    std.sys.Fs.write("${dir}/package.blood", std.bytes.of_str(RTTP_MOD_MANIFEST))?
+    std.sys.Fs.write("${dir}/c/rttp.c", std.bytes.of_str(RTTP_MOD_C))?
+    std.sys.Fs.write("${dir}/lib.blood", std.bytes.of_str(RTTP_MOD_SRC))?
+    let lib_path: str = "${dir}/rttpmod.bmod"
+    let build: std.sys.Command = std.sys.command(std.sys.Env.var("MARROW_BLOOD") ?? "blood")
+    build.args = [
+        "--no-color", "--db", "${dir}/db", "build", "rttpmod.bmod_entry",
+        "--dev", "--cdylib", "--rt-prefix", "bmod", "-o", lib_path.clone(),
+    ]
+    build.cwd = dir.clone()
+    build.stdout = std.sys.Stream.Capture
+    build.stderr = std.sys.Stream.Capture
+    let out: std.sys.Output = std.sys.Process.run_status(build)?
+    if out.stderr.len() > 0u64 {
+        dbg(out.stderr)
+    }
+    lib_path
+}
+
+priv layer RttpFeatMockDyn: LoaderDyn {
+    fn load_slot(_slot: u32, _p: [u8], _s: [u8]) -> i32 { 0i32 }
+    fn call(_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if op == wire.BMOD_OP_ABI_VER && a0 == 4u64 {
+            let bits: u64 = if a1 == 0u64 {
+                wire.BMOD_SLOT_FEAT_HAS_JOBS | wire.BMOD_SLOT_FEAT_GEN_PREVIEW
+            } else if a1 == 1u64 {
+                wire.BMOD_SLOT_FEAT_GEN_PREVIEW
+            } else {
+                0u64
+            }
+            return (wire.BMOD_SLOT_FEAT_TAG | bits).to_i64()
+        }
+        abi_vtable.ABI_VTABLE_VERSION.to_i64()
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn rttp_make_mts1_1x1(dim: i32, ox: i32, oz: i32, surf_y: i16) -> [u8; 48] {
+    let buf: [u8; 48] = [0u8; 48]
+    assert wire.mts1_write_header(
+        mut buf,
+        wire.MTS1_FLAG_PREVIEW_ONLY,
+        dim, ox, oz, 4u16, 1u16, 1u16,
+        wire.MTS1_ACCURACY_BASE_NOISE,
+        63i16, -64i16,
+    )
+    assert wire.mts1_write_record(mut buf, 32u64, surf_y, surf_y, 1u32, 0u32, 0u32)
+    buf
+}
+
+priv fn rttp_raw_call(svc: u32, slot: u32, op: u32, in_b: [u8], mut out_b: [u8]) -> i32 needs { sys.SysC, RtC } {
+    let ia: u64 = if in_b.len() > 0u64 { RtC.mrt_alloc_zero(in_b.len()) } else { 0u64 }
+    defer RtC.mrt_free(ia)
+    let oa: u64 = if out_b.len() > 0u64 { RtC.mrt_alloc_zero(out_b.len()) } else { 0u64 }
+    defer RtC.mrt_free(oa)
+    if ia != 0u64 { sys.SysC.msys_mem_write(ia, in_b) }
+    if RtC.mrt_is_in_job_worker() != 0i32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let flags: u32 = RtC.mrt_slot_flags_get(slot)
+    let granted: u64 = RtC.mrt_slot_caps_get(slot)
+    let ah: u64 = if (svc == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op))
+        || (svc == abi_vtable.SVC_WORLD_READ
+            && (op == marrow.OP_WR_WORLD_QUERY_CANCEL || op == marrow.OP_WR_WORLD_QUERY_POLL))
+    {
+        job_pool_handle()
+    } else {
+        0u64
+    }
+    let rc: i32 = svc_dispatch_with_handles_aux(
+        svc, granted, flags, 0u64, slot, op,
+        ia, in_b.len().to_u32(),
+        oa, out_b.len().to_u32(),
+        ui_handle(), bridge_handle(), ah,
+    )
+    if rc > 0i32 && oa != 0u64 && rc.to_u64() <= out_b.len() {
+        sys.SysC.msys_mem_copy(oa, mut out_b[0u64..rc.to_u64()])
+    }
+    rc
+}
+
+priv fn rttp_set_cfg(slot: u32, flags: u32, dims: [i32], cfg: [u8]) -> bool needs { sys.SysC, RtC } {
+    let total: u64 = marrow.PREVIEW_CFG_HDR_WIRE_BYTES + dims.len() * 4u64 + cfg.len()
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let _h: bool = marrow.encode_terrain_preview_cfg_hdr(mut buf.view_of_mut(), flags, dims.len().to_u32(), cfg.len().to_u32())
+    let i: u64 = 0u64
+    while i < dims.len() {
+        wire.put_i32_le(mut buf.view_of_mut(), 12u64 + i * 4u64, dims[i])
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < cfg.len() {
+        buf[12u64 + dims.len() * 4u64 + k] = cfg[k]
+        k += 1u64
+    }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rttp_raw_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_TERRAIN_PREVIEW_CONFIG, buf.view_of(), mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
+
+priv fn rttp_get_info(slot: u32, dim: i32) -> marrow.TerrainPreviewInfo needs { sys.SysC, RtC } {
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut req, 0u64, dim)
+    let out: [u8; 24] = [0u8; 24]
+    let rc: i32 = rttp_raw_call(abi_vtable.SVC_WORLD_READ, slot, marrow.OP_WR_TERRAIN_PREVIEW_INFO, req, mut out)
+    assert rc == 24i32
+    marrow.decode_terrain_preview_info(out) ?? marrow.terrain_preview_info_empty()
+}
+
+priv fn rttp_submit_ts(slot: u32, req: marrow.TerrainSampleReq) -> u64 needs { sys.SysC, RtC } {
+    let rb: [u8; 24] = [0u8; 24]
+    assert marrow.encode_terrain_sample_req(mut rb, req)
+    let out: [u8; 8] = [0u8; 8]
+    let rc: i32 = rttp_raw_call(abi_vtable.SVC_WORLD_READ, slot, marrow.OP_WR_TERRAIN_SAMPLE_REQ, rb, mut out)
+    assert rc == 8i32
+    wire.get_u64_le(out, 0u64)
+}
+
+priv fn rttp_wait_done(
+    jh: u64,
+    req_slot: u32,
+    prov_slots: [u32],
+    seed_check: u64,
+) -> marrow.WorldQueryDone needs { sys.SysC, RtC } {
+    let poll_in: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut poll_in, 0u64, 1u32)
+    let poll_out: [u8; 28] = [0u8; 28]
+    let step: u32 = 0u32
+    while step < 200u32 {
+        let rc: i32 = rttp_raw_call(abi_vtable.SVC_WORLD_READ, req_slot, marrow.OP_WR_WORLD_QUERY_POLL, poll_in, mut poll_out)
+        assert rc >= 4i32
+        let cnt: u32 = wire.get_u32_le(poll_out, 0u64)
+        if cnt == 1u32 {
+            assert !wqt_contains_u64_le(poll_out[0u64..28u64], seed_check)
+            return marrow.decode_world_query_done(poll_out[4u64..28u64]) ?? marrow.world_query_done_empty()
+        }
+        let pi: u64 = 0u64
+        while pi < prov_slots.len() {
+            let _w: i32 = sys.SysC.msys_jp_wait_slot_idle(jh, prov_slots[pi], 50u32)
+            pi += 1u64
+        }
+        step += 1u32
+    }
+    assert false
+    marrow.world_query_done_empty()
+}
+
+priv fn rttp_take(req_slot: u32, id: u64, mut out: [u8]) -> i64 needs { sys.SysC, RtC } {
+    let req: [u8; 12] = [0u8; 12]
+    assert marrow.encode_wq_take_req(mut req, id, out.len().to_u32())
+    let resp: Vec<u8> = Vec.filled<u8>(12u64 + out.len(), 0u8)
+    let rc: i32 = rttp_raw_call(abi_vtable.SVC_WORLD_READ, req_slot, marrow.OP_WR_WORLD_QUERY_TAKE, req, mut resp.view_of_mut())
+    assert rc >= 12i32
+    let .Some((st, _hint)) = marrow.decode_wq_take_resp_hdr(resp.view_of()[0u64..rc.to_u64()]) else {
+        return -99i64
+    }
+    if st > 0i64 {
+        let n: u64 = st.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = resp[12u64 + i]
+            i += 1u64
+        }
+    }
+    st
+}
+
+priv fn rttp_pop_req_flags(req_addr: u64) -> u32 needs { sys.SysC } {
+    let buf: [u8; 64] = [0u8; 64]
+    let n: i64 = dual_ring_pop(req_addr, mut buf)
+    assert n == 44i64
+    wire.get_u32_le(buf, 36u64)
+}
+
+priv fn rttp_diag_contains(diag_addr: u64, needle: str) -> bool needs { sys.SysC } {
+    let buf: [u8; 512] = [0u8; 512]
+    let found: bool = false
+    let iter: u32 = 0u32
+    while iter < 64u32 {
+        let n: i64 = dual_ring_pop(diag_addr, mut buf)
+        if n <= 0i64 {
+            break
+        }
+        let nb: [u8] = needle
+        let hlen: u64 = n.to_u64()
+        if nb.len() > 0u64 && hlen >= nb.len() {
+            let p: u64 = 0u64
+            while p + nb.len() <= hlen {
+                let ok: bool = true
+                let q: u64 = 0u64
+                while q < nb.len() {
+                    if buf[p + q] != nb[q] {
+                        ok = false
+                        break
+                    }
+                    q += 1u64
+                }
+                if ok {
+                    found = true
+                    break
+                }
+                p += 1u64
+            }
+        }
+        iter += 1u32
+    }
+    found
+}
+
+test "issue_365_runtime_terrain_preview_pipeline_gating_and_isolation" {
+    provide {
+        sys.SysC,
+        RtC,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rttp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lib_path: str = rttp_build_mod(tmp.path())?
+
+        let ring_cap: u64 = 64u64 * 1024u64
+        let ring_len: u64 = dual_ring_total_bytes(ring_cap)
+        let req_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let resp_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let diag_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(req_addr)
+        defer RtC.mrt_free(resp_addr)
+        defer RtC.mrt_free(diag_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(req_addr, ring_cap)
+        assert dual_ring_init(resp_addr, ring_cap)
+        assert dual_ring_init(diag_addr, ring_cap)
+        raw_write_u32(f_addr + wire.HF_MAGIC, wire.FRAME_MAGIC)
+        raw_write_u32(f_addr + wire.HF_ABI_VERSION, wire.ABI_VERSION.to_u32())
+        raw_write_u32(f_addr + wire.HF_MC_VERSION_ID, wire.MC_26_4_1)
+        raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, diag_addr)
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer { let _ = rt_shutdown() }
+
+        let jh: u64 = job_pool_handle()
+        let bh: u64 = bridge_handle()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        assert jh != 0u64 && bh != 0u64 && ch != 0u64
+
+        // Bind MWQ1 rings and diag ring.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_world_query_refresh_cfg_key(mut b_sl[0u64], CFG_WORLD_QUERY_REQ_RING, "${req_addr}:${ring_len}")
+            rt_world_query_refresh_cfg_key(mut b_sl[0u64], CFG_WORLD_QUERY_RESP_RING, "${resp_addr}:${ring_len}")
+            b_sl[0u64].diag_ring_addr = diag_addr
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        let slot_a: u32 = 12u32
+        let slot_b: u32 = 13u32
+        let slot_req: u32 = 14u32
+        let slot_unprev: u32 = 15u32
+        let secret_seed: u64 = 0xCAFE_BABE_1357_246Bu64 // low nibble = 0xB (11)
+
+        // 1. Load-time CAP_GEN gate rejects BMOD_SLOT_FEAT_GEN_PREVIEW without .Gen.
+        let bad_sibs: [FusedSiblingEntry; 1] = [
+            FusedSiblingEntry { id: "sneaky", caps_mask: manifest.CAP_WORLD_READ, hooks_mask: 0u64, version: "1.0.0" },
+        ]
+        let ok_sibs: [FusedSiblingEntry; 2] = [
+            FusedSiblingEntry { id: "alpha", caps_mask: manifest.CAP_GEN, hooks_mask: wire.HOOK_CHUNK_GEN, version: "1.0.0" },
+            FusedSiblingEntry { id: "beta", caps_mask: manifest.CAP_GEN, hooks_mask: 0u64, version: "2.0.0" },
+        ]
+        provide { LoaderDyn = RttpFeatMockDyn } {
+            match validate_slot_run_preview_caps(RTTP_DYN_SLOT, 1u32, bad_sibs) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == LOADER_ERR_HEADER && error.msg.contains(".Gen"),
+            }
+            let empty_sibs: [FusedSiblingEntry; 0] = []
+            assert validate_slot_run_preview_caps(RTTP_DYN_SLOT, 1u32, empty_sibs) is .Err
+            assert validate_slot_run_preview_caps(RTTP_DYN_SLOT, 2u32, ok_sibs) is .Ok
+        }
+
+        // 2. UNPREVIEWED_GEN_MOD (32) set even when provider_count == 0.
+        RtC.mrt_slot_caps_set(slot_req, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].loader.slots[slot_unprev.to_u64()].active = true
+            c_sl[0u64].loader.slots[slot_unprev.to_u64()].enabled = true
+            c_sl[0u64].loader.slots[slot_unprev.to_u64()].has_cap_gen = true
+            c_sl[0u64].loader.slots[slot_unprev.to_u64()].hooks_mask = wire.HOOK_CHUNK_GEN
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_tp_sync_from_loader(c_sl[0u64].loader, mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        wqt_set_side(bh, true, abi_vtable.SVC_ALL_MASK)
+        let info0: marrow.TerrainPreviewInfo = rttp_get_info(slot_req, 0i32)
+        assert info0.provider_count == 0u32 && info0.unpreviewed_gen_count == 1u32 && info0.config_hash == 0u64
+
+        let ts_req0: marrow.TerrainSampleReq = marrow.TerrainSampleReq {
+            dim: 0i32, origin_x: 16i32, origin_z: -32i32,
+            detail: marrow.TERRAIN_DETAIL_FAST_GRID, step: 4u8, count_x: 1u8, count_z: 1u8,
+            flags: 0u32, priority: 10u32,
+        }
+        // Public caller cannot forge MWQ1_TERRAIN_FLAG_SKIP_VANILLA.
+        let forged: marrow.TerrainSampleReq = ts_req0
+        forged.flags = wire.MWQ1_TERRAIN_FLAG_SKIP_VANILLA
+        assert rttp_submit_ts(slot_req, forged) == 0u64
+
+        let q0: u64 = rttp_submit_ts(slot_req, ts_req0)
+        assert q0 != 0u64 && rttp_pop_req_flags(req_addr) == 0u32
+        let base10: [u8; 48] = rttp_make_mts1_1x1(0i32, 16i32, -32i32, 10i16)
+        wqt_push_resp_done(resp_addr, q0, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base10)
+        let no_provs: [u32; 0] = []
+        let d0: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, no_provs, secret_seed)
+        assert d0.status == marrow.WQ_STATUS_OK
+        assert (d0.flags & wire.MTS1_FLAG_UNPREVIEWED_GEN_MOD.to_u32()) != 0u32
+        let out48: [u8; 48] = [0u8; 48]
+        assert rttp_take(slot_req, q0, mut out48) == 48i64
+        assert (wire.get_u16_le(out48, 6u64) & wire.MTS1_FLAG_UNPREVIEWED_GEN_MOD) != 0u16
+        assert !wqt_contains_u64_le(out48, secret_seed)
+
+        // 3. Load real .bmod and bind slot_a (HAS_JOBS | GEN_PREVIEW) & slot_b (GEN_PREVIEW).
+        assert sys.SysC.msys_dyn_load_slot(RTTP_DYN_SLOT, lib_path, "${tmp.path()}/shadow") == 0i32
+        RtC.mrt_slot_caps_set(slot_a, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            provide { LoaderDyn = LiveLoaderDyn } {
+                apply_slot_run_job_features(mut c_sl[0u64].loader, slot_a, 2u32, RTTP_DYN_SLOT, ok_sibs)
+            }
+            c_sl[0u64].loader.slots[slot_a.to_u64()].active = true
+            c_sl[0u64].loader.slots[slot_a.to_u64()].enabled = true
+            c_sl[0u64].loader.slots[slot_a.to_u64()].dyn_slot = RTTP_DYN_SLOT
+            c_sl[0u64].loader.slots[slot_a.to_u64()].hooks_mask = wire.HOOK_CHUNK_GEN
+            c_sl[0u64].loader.slots[slot_b.to_u64()].active = true
+            c_sl[0u64].loader.slots[slot_b.to_u64()].enabled = true
+            c_sl[0u64].loader.slots[slot_b.to_u64()].dyn_slot = RTTP_DYN_SLOT
+            // Disable unpreviewed mod for clean flag checks (re-verify alpha with terrain_preview is NOT counted as unpreviewed).
+            c_sl[0u64].loader.slots[slot_unprev.to_u64()].enabled = false
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_tp_sync_from_loader(c_sl[0u64].loader, mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert (RtC.mrt_slot_flags_get(slot_a) & (BMOD_SLOT_FLAG_HAS_JOBS | BMOD_SLOT_FLAG_GEN_PREVIEW)) == 12u32
+        assert (RtC.mrt_slot_flags_get(slot_b) & (BMOD_SLOT_FLAG_HAS_JOBS | BMOD_SLOT_FLAG_GEN_PREVIEW)) == 8u32
+
+        // 4. Side gating (.Client hook and remote client) & GEN_PREVIEW gating & limits.
+        let cfg_min: [u8; 12] = [0u8; 12]
+        let out1: [u8; 1] = [0u8; 1]
+        let dim0: [u8; 4] = [0u8; 4]
+        let out24: [u8; 24] = [0u8; 24]
+        wqt_set_side(bh, false, abi_vtable.SVC_ALL_MASK)
+        assert rttp_raw_call(abi_vtable.SVC_CORE, slot_a, marrow.OP_CORE_TERRAIN_PREVIEW_CONFIG, cfg_min, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert rttp_raw_call(abi_vtable.SVC_WORLD_READ, slot_req, marrow.OP_WR_TERRAIN_PREVIEW_INFO, dim0, mut out24) == abi_vtable.SVC_ERR_DENIED
+        wqt_set_side(bh, true, abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_WRITE))
+        assert rttp_raw_call(abi_vtable.SVC_CORE, slot_a, marrow.OP_CORE_TERRAIN_PREVIEW_CONFIG, cfg_min, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert rttp_raw_call(abi_vtable.SVC_WORLD_READ, slot_req, marrow.OP_WR_TERRAIN_PREVIEW_INFO, dim0, mut out24) == abi_vtable.SVC_ERR_DENIED
+        wqt_set_side(bh, true, abi_vtable.SVC_ALL_MASK)
+        // slot_req lacks GEN_PREVIEW -> SVC_ERR_DENIED.
+        assert rttp_raw_call(abi_vtable.SVC_CORE, slot_req, marrow.OP_CORE_TERRAIN_PREVIEW_CONFIG, cfg_min, mut out1) == abi_vtable.SVC_ERR_DENIED
+        // Limits: bad flag, 65 dims, 16385 cfg rejected; 64 dims + 16384 cfg accepted.
+        let no_dims: [i32; 0] = []
+        let dims65: [i32; 65] = [0i32; 65]
+        let dims64: [i32; 64] = [0i32; 64]
+        let cfg_big: Vec<u8> = Vec.filled<u8>(16385u64, 7u8)
+        let cfg_max: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+        assert !rttp_set_cfg(slot_a, 2u32, no_dims, "")
+        assert !rttp_set_cfg(slot_a, 0u32, dims65, "")
+        assert !rttp_set_cfg(slot_a, 0u32, no_dims, cfg_big.view_of())
+        assert rttp_set_cfg(slot_a, 0u32, dims64, cfg_max.view_of())
+
+        // 5. config_hash determinism and SECT_TOPO_ORDER composition (add 5 vs mul 2).
+        let cfg_add5: [u8; 2] = [1u8, 5u8]
+        let cfg_mul2: [u8; 2] = [2u8, 2u8]
+        assert rttp_set_cfg(slot_a, 0u32, no_dims, cfg_add5)
+        assert rttp_set_cfg(slot_b, 0u32, no_dims, cfg_mul2)
+        let h_ab: marrow.TerrainPreviewInfo = rttp_get_info(slot_req, 0i32)
+        assert h_ab.provider_count == 2u32 && h_ab.unpreviewed_gen_count == 0u32 && h_ab.config_hash != 0u64
+        let both_slots: [u32; 2] = [slot_a, slot_b]
+
+        // Order [slot_a, slot_b]: (10 + 5) * 2 = 30.
+        let q1: u64 = rttp_submit_ts(slot_req, ts_req0)
+        assert rttp_pop_req_flags(req_addr) == 0u32
+        wqt_push_resp_done(resp_addr, q1, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base10)
+        // Drain resp_ring and submit slot_a's internal job, wait for it to finish,
+        // and confirm slot_a's own Core.job_poll / job_stats / job_cancel(0) NEVER see it!
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let _dr: u32 = rt_drain_world_query_if_bound(mut b_sl[0u64])
+            let _pp: u32 = rt_tp_pump(mut b_sl[0u64], jh)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert sys.SysC.msys_jp_wait_slot_idle(jh, slot_a, 5000u32) == 1i32
+        let jp_in: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut jp_in, 0u64, 4u32)
+        let jp_out: [u8; 100] = [0u8; 100]
+        assert rttp_raw_call(abi_vtable.SVC_CORE, slot_a, marrow.OP_CORE_JOB_POLL, jp_in, mut jp_out) == 4i32
+        assert wire.get_u32_le(jp_out, 0u64) == 0u32
+        let jst: [u8; 32] = [0u8; 32]
+        assert rttp_raw_call(abi_vtable.SVC_CORE, slot_a, marrow.OP_CORE_JOB_STATS, "", mut jst) == 32i32
+        assert wire.get_u32_le(jst, 12u64) == 0u32
+        let jc0: [u8; 8] = [0u8; 8]
+        assert rttp_raw_call(abi_vtable.SVC_CORE, slot_a, marrow.OP_CORE_JOB_CANCEL, jc0, mut out1) == 1i32
+        assert out1[0u64] == 0u8
+        // Now finish pipeline q1 -> 30, HAS_MOD_PREVIEW set, seed & dim_key_hash verified (biome_id == 3).
+        let d1: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, both_slots, secret_seed)
+        assert d1.status == marrow.WQ_STATUS_OK
+        assert (d1.flags & wire.MTS1_FLAG_HAS_MOD_PREVIEW.to_u32()) != 0u32
+        assert (d1.flags & wire.MTS1_FLAG_PREVIEW_PARTIAL.to_u32()) == 0u32
+        assert rttp_take(slot_req, q1, mut out48) == 48i64
+        assert wire.get_u16_le(out48, 32u64) == 30u16
+        assert wire.get_u32_le(out48, 44u64) == 3u32
+        assert (wire.get_u16_le(out48, 6u64) & wire.MTS1_FLAG_HAS_MOD_PREVIEW) != 0u16
+        assert !wqt_contains_u64_le(out48, secret_seed)
+
+        // Reverse SECT_TOPO_ORDER [1, 0] -> [slot_b, slot_a]: (10 * 2) + 5 = 25, config_hash changes!
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            rt_tp_apply_loader_topo_order(mut c_sl[0u64].loader, slot_a, 2u32, [1u16, 0u16])
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_tp_sync_from_loader(c_sl[0u64].loader, mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let h_ba: marrow.TerrainPreviewInfo = rttp_get_info(slot_req, 0i32)
+        assert h_ba.config_hash != h_ab.config_hash
+        let q2: u64 = rttp_submit_ts(slot_req, ts_req0)
+        assert rttp_pop_req_flags(req_addr) == 0u32
+        wqt_push_resp_done(resp_addr, q2, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base10)
+        let d2: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, both_slots, secret_seed)
+        assert d2.status == marrow.WQ_STATUS_OK
+        assert rttp_take(slot_req, q2, mut out48) == 48i64
+        assert wire.get_u16_le(out48, 32u64) == 25u16
+
+        // Restore [0, 1] and verify config_hash matches h_ab identically!
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            rt_tp_apply_loader_topo_order(mut c_sl[0u64].loader, slot_a, 2u32, [0u16, 1u16])
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_tp_sync_from_loader(c_sl[0u64].loader, mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert rttp_get_info(slot_req, 0i32).config_hash == h_ab.config_hash
+
+        // 6. Empty return pass-through (no HAS_MOD_PREVIEW, no PREVIEW_PARTIAL).
+        let cfg_noop: [u8; 1] = [0u8]
+        assert rttp_set_cfg(slot_a, 0u32, no_dims, cfg_noop)
+        assert rttp_set_cfg(slot_b, 0u32, no_dims, cfg_noop)
+        let q3: u64 = rttp_submit_ts(slot_req, ts_req0)
+        let _f3: u32 = rttp_pop_req_flags(req_addr)
+        wqt_push_resp_done(resp_addr, q3, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base10)
+        let d3: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, both_slots, secret_seed)
+        assert d3.status == marrow.WQ_STATUS_OK
+        assert (d3.flags & (wire.MTS1_FLAG_HAS_MOD_PREVIEW | wire.MTS1_FLAG_PREVIEW_PARTIAL).to_u32()) == 0u32
+        assert rttp_take(slot_req, q3, mut out48) == 48i64
+        assert wire.get_u16_le(out48, 32u64) == 10u16
+
+        // 7. Invalid output (garbage and mismatched dim) -> keep base, PREVIEW_PARTIAL, MOD_PREVIEW_INVALID.
+        let cfg_bad_dim: [u8; 2] = [3u8, 1u8]
+        assert rttp_set_cfg(slot_a, 0u32, no_dims, cfg_bad_dim)
+        let q4: u64 = rttp_submit_ts(slot_req, ts_req0)
+        let _f4: u32 = rttp_pop_req_flags(req_addr)
+        wqt_push_resp_done(resp_addr, q4, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base10)
+        let d4: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, both_slots, secret_seed)
+        assert d4.status == marrow.WQ_STATUS_OK
+        assert (d4.flags & wire.MTS1_FLAG_PREVIEW_PARTIAL.to_u32()) != 0u32
+        assert (d4.flags & wire.MTS1_FLAG_HAS_MOD_PREVIEW.to_u32()) == 0u32
+        assert rttp_take(slot_req, q4, mut out48) == 48i64
+        assert wire.get_u16_le(out48, 32u64) == 10u16
+        assert (wire.get_u16_le(out48, 6u64) & wire.MTS1_FLAG_PREVIEW_PARTIAL) != 0u16
+        assert rttp_diag_contains(diag_addr, "MOD_PREVIEW_INVALID")
+
+        // 8. Worker TLS vtable denial inside BMOD_OP_TERRAIN_PREVIEW = 9.
+        let cfg_tls: [u8; 13] = [0u8; 13]
+        cfg_tls[0u64] = 7u8
+        wire.put_u64_le(mut cfg_tls, 1u64, RtC.mrt_svc_trampoline_addr(abi_vtable.SVC_CORE))
+        wire.put_u32_le(mut cfg_tls, 9u64, slot_a)
+        assert rttp_set_cfg(slot_a, 0u32, no_dims, cfg_tls)
+        let q5: u64 = rttp_submit_ts(slot_req, ts_req0)
+        let _f5: u32 = rttp_pop_req_flags(req_addr)
+        wqt_push_resp_done(resp_addr, q5, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base10)
+        let d5: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, both_slots, secret_seed)
+        assert d5.status == marrow.WQ_STATUS_OK
+        assert rttp_take(slot_req, q5, mut out48) == 48i64
+        assert wire.get_u16_le(out48, 32u64) == 111u16
+
+        // 9. detail == 1 (MCS1) replacement.
+        let cfg_mcs: [u8; 1] = [5u8]
+        assert rttp_set_cfg(slot_a, 0u32, no_dims, cfg_mcs)
+        let ts_mcs: marrow.TerrainSampleReq = marrow.TerrainSampleReq {
+            dim: 0i32, origin_x: -2i32, origin_z: 5i32,
+            detail: marrow.TERRAIN_DETAIL_TERRAIN, step: 1u8, count_x: 16u8, count_z: 16u8,
+            flags: 0u32, priority: 1u32,
+        }
+        let base_mcs: [u8; 32] = [0u8; 32]
+        assert wire.mcs1_write_header(mut base_mcs, wire.MCS1_FLAG_PREVIEW_ONLY, 0i32, -2i32, 5i32, -4i16, 0u16, 4u8, wire.MCS1_ACCURACY_TERRAIN_NO_FEATURES, 1u32)
+        let q6: u64 = rttp_submit_ts(slot_req, ts_mcs)
+        let _f6: u32 = rttp_pop_req_flags(req_addr)
+        wqt_push_resp_done(resp_addr, q6, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 4u8, 2u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base_mcs)
+        let d6: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, both_slots, secret_seed)
+        assert d6.status == marrow.WQ_STATUS_OK && (d6.flags & wire.MCS1_FLAG_HAS_MOD_PREVIEW.to_u32()) != 0u32
+        let out32: [u8; 32] = [0u8; 32]
+        assert rttp_take(slot_req, q6, mut out32) == 32i64
+        assert wire.get_u32_le(out32, 28u64) == 77u32
+        assert (wire.get_u16_le(out32, 6u64) & wire.MCS1_FLAG_HAS_MOD_PREVIEW) != 0u16
+
+        // 10. REPLACE_DIM: sends MWQ1_TERRAIN_FLAG_SKIP_VANILLA for dim -1 only; synthesizes from empty base;
+        //     empty return on REPLACE_DIM yields WQ_STATUS_ERR + PREVIEW_PARTIAL (no fabricated blocks).
+        let rep_dims: [i32; 1] = [-1i32]
+        assert rttp_set_cfg(slot_a, marrow.PREVIEW_CFG_FLAG_REPLACE_DIM, rep_dims, cfg_add5)
+        assert rttp_get_info(slot_req, -1i32).flags == marrow.PREVIEW_INFO_FLAG_REPLACES_DIM
+        assert rttp_get_info(slot_req, 0i32).flags == 0u32
+        let ts_ne: marrow.TerrainSampleReq = ts_req0
+        ts_ne.dim = -1i32
+        let q7: u64 = rttp_submit_ts(slot_req, ts_ne)
+        assert rttp_pop_req_flags(req_addr) == wire.MWQ1_TERRAIN_FLAG_SKIP_VANILLA
+        let empty_b: [u8; 0] = []
+        wqt_push_resp_done(resp_addr, q7, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, -1i32, 32i16, 0i16, secret_seed, empty_b)
+        let d7: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, both_slots, secret_seed)
+        assert d7.status == marrow.WQ_STATUS_OK && (d7.flags & wire.MTS1_FLAG_HAS_MOD_PREVIEW.to_u32()) != 0u32
+        assert rttp_take(slot_req, q7, mut out48) == 48i64
+        // 100 + 5 + (0xB == 11) = 116; biome_id == 9 proves dim_key_hash for the_nether was non-zero.
+        assert wire.get_u16_le(out48, 32u64) == 116u16 && wire.get_u32_le(out48, 44u64) == 9u32
+        assert !wqt_contains_u64_le(out48, secret_seed)
+
+        assert rttp_set_cfg(slot_a, marrow.PREVIEW_CFG_FLAG_REPLACE_DIM, rep_dims, cfg_noop)
+        let q8: u64 = rttp_submit_ts(slot_req, ts_ne)
+        assert rttp_pop_req_flags(req_addr) == wire.MWQ1_TERRAIN_FLAG_SKIP_VANILLA
+        wqt_push_resp_done(resp_addr, q8, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, -1i32, 32i16, 0i16, secret_seed, empty_b)
+        let d8: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, both_slots, secret_seed)
+        assert d8.status == marrow.WQ_STATUS_ERR && d8.len == 0u32
+        assert (d8.flags & wire.MTS1_FLAG_PREVIEW_PARTIAL.to_u32()) != 0u32
+
+        // 11. Cancel and world_epoch change drop in-flight preview jobs cleanly.
+        let cfg_slow: [u8; 1] = [6u8]
+        assert rttp_set_cfg(slot_a, 0u32, no_dims, cfg_slow)
+        let q9: u64 = rttp_submit_ts(slot_req, ts_req0)
+        let _f9: u32 = rttp_pop_req_flags(req_addr)
+        wqt_push_resp_done(resp_addr, q9, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base10)
+        let poll_in: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut poll_in, 0u64, 1u32)
+        let poll_out: [u8; 28] = [0u8; 28]
+        assert rttp_raw_call(abi_vtable.SVC_WORLD_READ, slot_req, marrow.OP_WR_WORLD_QUERY_POLL, poll_in, mut poll_out) == 4i32
+        let can_in: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut can_in, 0u64, q9)
+        assert rttp_raw_call(abi_vtable.SVC_WORLD_READ, slot_req, marrow.OP_WR_WORLD_QUERY_CANCEL, can_in, mut out1) == 1i32
+        assert out1[0u64] == 1u8
+        assert sys.SysC.msys_jp_wait_slot_idle(jh, slot_a, 2000u32) == 1i32
+        let d9: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, both_slots, secret_seed)
+        assert d9.id == q9 && d9.status == marrow.WQ_STATUS_CANCELLED
+
+        // world_epoch change drops staged preview without publishing.
+        let q10: u64 = rttp_submit_ts(slot_req, ts_req0)
+        let _f10: u32 = rttp_pop_req_flags(req_addr)
+        wqt_push_resp_done(resp_addr, q10, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base10)
+        assert rttp_raw_call(abi_vtable.SVC_WORLD_READ, slot_req, marrow.OP_WR_WORLD_QUERY_POLL, poll_in, mut poll_out) == 4i32
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_meta.touched = true
+            b_sl[0u64].world_meta.world_identity.world_epoch = 42u64
+            rt_world_query_observe_world_epoch(mut b_sl[0u64], 42u64)
+            let _pp: u32 = rt_tp_pump(mut b_sl[0u64], jh)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert sys.SysC.msys_jp_wait_slot_idle(jh, slot_a, 2000u32) == 1i32
+        assert rttp_raw_call(abi_vtable.SVC_WORLD_READ, slot_req, marrow.OP_WR_WORLD_QUERY_POLL, poll_in, mut poll_out) == 4i32
+        assert wire.get_u32_le(poll_out, 0u64) == 0u32
+
+        // 12. Trap isolation + MOD_JOB_TRAP + 3-in-60 quarantine on slot_b (slot_a stays healthy).
+        assert rttp_set_cfg(slot_a, 0u32, no_dims, cfg_add5)
+        let cfg_trap: [u8; 1] = [4u8]
+        assert rttp_set_cfg(slot_b, 0u32, no_dims, cfg_trap)
+        let t_i: u32 = 0u32
+        while t_i < 3u32 {
+            let qt: u64 = rttp_submit_ts(slot_req, ts_req0)
+            let _ft: u32 = rttp_pop_req_flags(req_addr)
+            wqt_push_resp_done(resp_addr, qt, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base10)
+            let dt: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, both_slots, secret_seed)
+            assert dt.status == marrow.WQ_STATUS_OK
+            // slot_a's valid (10 + 5 = 15) output is kept; slot_b's trap sets PREVIEW_PARTIAL.
+            assert (dt.flags & wire.MTS1_FLAG_HAS_MOD_PREVIEW.to_u32()) != 0u32
+            assert (dt.flags & wire.MTS1_FLAG_PREVIEW_PARTIAL.to_u32()) != 0u32
+            assert rttp_take(slot_req, qt, mut out48) == 48i64
+            assert wire.get_u16_le(out48, 32u64) == 15u16
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let drained: u32 = rt_jobs_drain_traps(mut c_sl[0u64], 1_000_000_000u64 + t_i.to_u64() * 1_000_000u64, f_addr)
+            assert drained == 1u32
+            let is_q: bool = c_sl[0u64].loader.slots[slot_b.to_u64()].quarantined
+            assert is_q == (t_i == 2u32)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+            t_i += 1u32
+        }
+        assert rttp_diag_contains(diag_addr, "MOD_JOB_TRAP")
+        assert (RtC.mrt_slot_flags_get(slot_b) & BMOD_SLOT_FLAG_QUARANTINED) != 0u32
+        // After slot_b is quarantined, only slot_a remains active and subsequent queries are NOT partial.
+        let info_after_q: marrow.TerrainPreviewInfo = rttp_get_info(slot_req, 0i32)
+        assert info_after_q.provider_count == 1u32
+        let q11: u64 = rttp_submit_ts(slot_req, ts_req0)
+        let _f11: u32 = rttp_pop_req_flags(req_addr)
+        wqt_push_resp_done(resp_addr, q11, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, 1u8, 0u32, 8u32, 0i32, 63i16, -64i16, secret_seed, base10)
+        let d11: marrow.WorldQueryDone = rttp_wait_done(jh, slot_req, [slot_a], secret_seed)
+        assert d11.status == marrow.WQ_STATUS_OK
+        assert (d11.flags & wire.MTS1_FLAG_PREVIEW_PARTIAL.to_u32()) == 0u32
+        assert (d11.flags & wire.MTS1_FLAG_HAS_MOD_PREVIEW.to_u32()) != 0u32
+    }
+}

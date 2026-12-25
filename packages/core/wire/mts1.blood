@@ -83,6 +83,11 @@ pub const MWQ1_REQ_SAVED_CHUNK: u8 = 3u8
 /// `MWQ1` request op: sample ephemeral ungenerated terrain (`MTS1` or `MCS1`).
 pub const MWQ1_REQ_TERRAIN_SAMPLE: u8 = 4u8
 
+/// Internal `MWQ1_REQ_TERRAIN_SAMPLE` flag (native runtime to JVM only; rejected on public
+/// `TerrainSampleReq.flags`): skip the vanilla `ChunkGenerator` step and return only
+/// `(dim, sea_level, min_y, seed)` with an empty base payload for a `PREVIEW_CFG_FLAG_REPLACE_DIM` provider.
+pub const MWQ1_TERRAIN_FLAG_SKIP_VANILLA: u32 = 0x8000_0000u32
+
 /// `MWQ1` request op: cancel one query (`id != 0`) or all queries for `mod_slot` (`id == 0`).
 pub const MWQ1_REQ_CANCEL: u8 = 5u8
 

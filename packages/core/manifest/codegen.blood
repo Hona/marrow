@@ -364,7 +364,7 @@ priv fn resolve_slot_namespaces(
             mods[midx].id
         }
         let clean_ns: str = sanitize_ident_str(raw_ns)
-        if (mods[midx].hooks_mask & HOOK_VALID_MASK) != 0u64 || mods[midx].keeps_state || mods[midx].has_jobs {
+        if (mods[midx].hooks_mask & HOOK_VALID_MASK) != 0u64 || mods[midx].keeps_state || mods[midx].has_jobs || mods[midx].terrain_preview {
             match seen_ns.lookup(clean_ns) {
                 .Some(prev_s) => {
                     let prev_idx: u64 = valid_slots[prev_s].to_u64()
@@ -839,10 +839,14 @@ priv fn push_bmod_shim_prelude(
     b.push_str("pub const BMOD_OP_EXPORT_VTBL: u64 = 7u64\n")
     b.push_str("/// Opcode 8: execute background job (`wire.BMOD_OP_JOB`).\n")
     b.push_str("pub const BMOD_OP_JOB: u64 = 8u64\n")
+    b.push_str("/// Opcode 9: execute pure server-side terrain preview (`wire.BMOD_OP_TERRAIN_PREVIEW`).\n")
+    b.push_str("pub const BMOD_OP_TERRAIN_PREVIEW: u64 = 9u64\n")
     b.push_str("/// Upper-32-bit magic tag (`\"BMF1\"`) for `bmod_entry(0, 4, slot_off)` feature queries.\n")
     b.push_str("pub const BMOD_SLOT_FEAT_TAG: u64 = 0x424D_4631_0000_0000u64\n")
     b.push_str("/// Per-slot feature bit marking `has_jobs: true`.\n")
     b.push_str("pub const BMOD_SLOT_FEAT_HAS_JOBS: u64 = 4u64\n")
+    b.push_str("/// Per-slot feature bit marking `terrain_preview: true`.\n")
+    b.push_str("pub const BMOD_SLOT_FEAT_GEN_PREVIEW: u64 = 8u64\n")
     b.push_str("/// Status code: call succeeded (`abi_vtable.SVC_ERR_OK`).\n")
     b.push_str("pub const BMOD_ERR_OK: i32 = 0i32\n")
     b.push_str("/// Status code: unknown opcode (`abi_vtable.SVC_ERR_UNKNOWN_OP`).\n")
@@ -1071,10 +1075,17 @@ priv fn push_bmod_state_calls(
     }
 }
 
-// Emits `BmodJobCtxLayer`, `bmod_slot_features`, and `bmod_run_job` for mods that declare
-// `has_jobs: true`. Both the copied input `Vec<u8>` and returned output `Vec<u8>` are dropped
-// on the calling worker thread before `bmod_run_job` returns (and before `bmod_thread_leave()`).
-priv fn push_bmod_job_fns(mut b: std.bytes.Bytes, mods: Vec<ModManifest>, slots: Vec<u32>, slot_ns: Vec<str>) {
+// Emits `BmodJobCtxLayer`, `bmod_slot_features`, and (as opted in) `bmod_run_job` and
+// `bmod_run_terrain_preview`. Copied input `Vec<u8>` buffers and returned output `Vec<u8>`
+// buffers are dropped on the calling worker thread before returning (and before `bmod_thread_leave()`).
+priv fn push_bmod_job_fns(
+    mut b: std.bytes.Bytes,
+    mods: Vec<ModManifest>,
+    slots: Vec<u32>,
+    slot_ns: Vec<str>,
+    has_jobs: bool,
+    has_preview: bool,
+) {
     b.push_str("""
 priv layer BmodJobCtxLayer(cancel_ptr: u64, progress_ptr: u64): marrow.JobCtx needs { BmodC } {
     fn cancelled() -> bool {
@@ -1092,8 +1103,12 @@ priv fn bmod_slot_features(slot_off: u64) -> u64 {
     let s: u64 = 0u64
     while s < slots.len() && s < BMOD_MAX_MOD_SLOTS {
         let midx: u64 = slots[s].to_u64()
-        if mods[midx].has_jobs {
+        if mods[midx].has_jobs && mods[midx].terrain_preview {
+            b.push_str("        ${s}u64 => BMOD_SLOT_FEAT_HAS_JOBS | BMOD_SLOT_FEAT_GEN_PREVIEW,\n")
+        } else if mods[midx].has_jobs {
             b.push_str("        ${s}u64 => BMOD_SLOT_FEAT_HAS_JOBS,\n")
+        } else if mods[midx].terrain_preview {
+            b.push_str("        ${s}u64 => BMOD_SLOT_FEAT_GEN_PREVIEW,\n")
         }
         s += 1u64
     }
@@ -1101,7 +1116,10 @@ priv fn bmod_slot_features(slot_off: u64) -> u64 {
         _ => 0u64,
     }
 }
-
+""")
+    b.push_str("\n\n")
+    if has_jobs {
+        b.push_str("""
 priv fn bmod_run_job(desc_ptr: u64, slot_off: u64) -> i64 needs { BmodC } {
     if desc_ptr == 0u64 {
         return BMOD_ERR_BAD_ARG.to_i64()
@@ -1127,18 +1145,18 @@ priv fn bmod_run_job(desc_ptr: u64, slot_off: u64) -> i64 needs { BmodC } {
     }
     let out_vec: Vec<u8> = match slot_off {
 """)
-    b.push_byte('\n')
-    let js: u64 = 0u64
-    while js < slots.len() && js < BMOD_MAX_MOD_SLOTS {
-        let midx: u64 = slots[js].to_u64()
-        if mods[midx].has_jobs {
-            b.push_str("        ${js}u64 => provide { marrow.JobCtx = BmodJobCtxLayer(cancel_ptr, progress_ptr) } {\n")
-            b.push_str("            ${slot_ns[js]}.on_job(kind, in_vec.view_of())\n")
-            b.push_str("        },\n")
+        b.push_byte('\n')
+        let js: u64 = 0u64
+        while js < slots.len() && js < BMOD_MAX_MOD_SLOTS {
+            let midx: u64 = slots[js].to_u64()
+            if mods[midx].has_jobs {
+                b.push_str("        ${js}u64 => provide { marrow.JobCtx = BmodJobCtxLayer(cancel_ptr, progress_ptr) } {\n")
+                b.push_str("            ${slot_ns[js]}.on_job(kind, in_vec.view_of())\n")
+                b.push_str("        },\n")
+            }
+            js += 1u64
         }
-        js += 1u64
-    }
-    b.push_str("""
+        b.push_str("""
         _ => return BMOD_ERR_BAD_ARG.to_i64(),
     }
     let olen: u64 = out_vec.len()
@@ -1164,15 +1182,99 @@ priv fn bmod_run_job(desc_ptr: u64, slot_off: u64) -> i64 needs { BmodC } {
     BMOD_ERR_OK.to_i64()
 }
 """)
-    b.push_str("\n\n")
+        b.push_str("\n\n")
+    }
+    if has_preview {
+        b.push_str("""
+priv fn bmod_run_terrain_preview(desc_ptr: u64, slot_off: u64) -> i64 needs { BmodC } {
+    if desc_ptr == 0u64 {
+        return BMOD_ERR_BAD_ARG.to_i64()
+    }
+    let desc: [u8; 64] = [0u8; 64]
+    BmodC.mbmod_mem_read(desc_ptr, mut desc)
+    let in_ptr: u64 = std.bytes.load_u64_le(desc, 8u64)
+    let in_len: u64 = std.bytes.load_u64_le(desc, 16u64)
+    let cancel_ptr: u64 = std.bytes.load_u64_le(desc, 24u64)
+    let progress_ptr: u64 = std.bytes.load_u64_le(desc, 32u64)
+    let alloc_out_fn: u64 = std.bytes.load_u64_le(desc, 40u64)
+    let out_cap: u32 = std.bytes.load_u32_le(desc, 60u64)
+    if in_ptr == 0u64 || in_len < marrow.TERRAIN_PREVIEW_JOB_HDR_BYTES || in_len > marrow.JOB_MAX_IO_BYTES {
+        return BMOD_ERR_BAD_ARG.to_i64()
+    }
+    let hdr: [u8; 44] = [0u8; 44]
+    BmodC.mbmod_mem_read(in_ptr, mut hdr)
+    let .Some((req, cfg_len_u32, base_len_u32)) = marrow.decode_terrain_preview_job_hdr(hdr) else {
+        return BMOD_ERR_BAD_ARG.to_i64()
+    }
+    let cfg_len: u64 = cfg_len_u32.to_u64()
+    let base_len: u64 = base_len_u32.to_u64()
+    let rem: u64 = in_len - marrow.TERRAIN_PREVIEW_JOB_HDR_BYTES
+    if cfg_len > marrow.PREVIEW_CFG_MAX_BYTES || cfg_len > rem || base_len != rem - cfg_len {
+        return BMOD_ERR_BAD_ARG.to_i64()
+    }
+    let cfg_vec: Vec<u8> = if cfg_len > 0u64 {
+        let buf: Vec<u8> = Vec.filled<u8>(cfg_len, 0u8)
+        BmodC.mbmod_mem_read(in_ptr + marrow.TERRAIN_PREVIEW_JOB_HDR_BYTES, mut buf.view_of_mut())
+        buf
+    } else {
+        Vec.new<u8>()
+    }
+    let base_vec: Vec<u8> = if base_len > 0u64 {
+        let buf: Vec<u8> = Vec.filled<u8>(base_len, 0u8)
+        BmodC.mbmod_mem_read(in_ptr + marrow.TERRAIN_PREVIEW_JOB_HDR_BYTES + cfg_len, mut buf.view_of_mut())
+        buf
+    } else {
+        Vec.new<u8>()
+    }
+    let out_vec: Vec<u8> = match slot_off {
+""")
+        b.push_byte('\n')
+        let ps: u64 = 0u64
+        while ps < slots.len() && ps < BMOD_MAX_MOD_SLOTS {
+            let midx: u64 = slots[ps].to_u64()
+            if mods[midx].terrain_preview {
+                b.push_str("        ${ps}u64 => provide { marrow.JobCtx = BmodJobCtxLayer(cancel_ptr, progress_ptr) } {\n")
+                b.push_str("            ${slot_ns[ps]}.on_terrain_preview(req, cfg_vec.view_of(), base_vec.view_of())\n")
+                b.push_str("        },\n")
+            }
+            ps += 1u64
+        }
+        b.push_str("""
+        _ => return BMOD_ERR_BAD_ARG.to_i64(),
+    }
+    let olen: u64 = out_vec.len()
+    let max_out: u64 = if out_cap > 0u32 && out_cap.to_u64() < marrow.TERRAIN_PREVIEW_MAX_OUT_BYTES {
+        out_cap.to_u64()
+    } else {
+        marrow.TERRAIN_PREVIEW_MAX_OUT_BYTES
+    }
+    if olen > max_out {
+        return BMOD_ERR_TOO_SMALL.to_i64()
+    }
+    let out_hdr: [u8; 12] = [0u8; 12]
+    if olen > 0u64 {
+        let dst: u64 = BmodC.mbmod_job_alloc_out(alloc_out_fn, olen)
+        if dst == 0u64 {
+            return BMOD_ERR_TOO_SMALL.to_i64()
+        }
+        BmodC.mbmod_mem_write(dst, out_vec.view_of())
+        wire.put_u64_le(mut out_hdr, 0u64, dst)
+        wire.put_u32_le(mut out_hdr, 8u64, olen.to_u32())
+    }
+    BmodC.mbmod_mem_write(desc_ptr + 48u64, out_hdr)
+    BMOD_ERR_OK.to_i64()
+}
+""")
+        b.push_str("\n\n")
+    }
 }
 
-priv fn push_bmod_entry_fn(mut b: std.bytes.Bytes, clean_hooks: u64, keeps_state: bool, has_jobs: bool) {
+priv fn push_bmod_entry_fn(mut b: std.bytes.Bytes, clean_hooks: u64, keeps_state: bool, has_jobs: bool, has_preview: bool) {
     b.push_str("/// Dynamic `.bmod` C-ABI entrypoint resolved by `msys_dyn_load_slot` in `dynload.c`.\n")
     b.push_str("@export(\"bmod_entry\")\n")
     b.push_str("pub fn bmod_entry(op: u64, a0: u64, a1: u64) -> i64 {\n")
     b.push_str("    match op {\n")
-    if has_jobs {
+    if has_jobs || has_preview {
         b.push_str("        0u64 => if a0 == 1u64 { (marrow.SDK_SCHEMA_HASH & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64() } else if a0 == 2u64 { (marrow.SDK_SCHEMA_PREFIX_TAG | marrow.SDK_SERVICE_COUNT.to_u64()).to_i64() } else if a0 == 3u64 { if a1 <= 0xFFFF_FFFFu64 { marrow.op_count_for_service(a1.to_u32()).to_i64() } else { 0i64 } } else if a0 == 4u64 { (BMOD_SLOT_FEAT_TAG | bmod_slot_features(a1)).to_i64() } else { BMOD_ABI_VERSION.to_i64() },\n")
     } else {
         b.push_str("        0u64 => if a0 == 1u64 { (marrow.SDK_SCHEMA_HASH & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64() } else if a0 == 2u64 { (marrow.SDK_SCHEMA_PREFIX_TAG | marrow.SDK_SERVICE_COUNT.to_u64()).to_i64() } else if a0 == 3u64 { if a1 <= 0xFFFF_FFFFu64 { marrow.op_count_for_service(a1.to_u32()).to_i64() } else { 0i64 } } else { BMOD_ABI_VERSION.to_i64() },\n")
@@ -1238,6 +1340,9 @@ priv fn push_bmod_entry_fn(mut b: std.bytes.Bytes, clean_hooks: u64, keeps_state
     b.push_str("        },\n")
     if has_jobs {
         b.push_str("        8u64 => provide { BmodC } { bmod_run_job(a0, a1) },\n")
+    }
+    if has_preview {
+        b.push_str("        9u64 => provide { BmodC } { bmod_run_terrain_preview(a0, a1) },\n")
     }
     b.push_str("        _ => BMOD_ERR_UNKNOWN_OP.to_i64(),\n")
     b.push_str("    }\n")
@@ -1328,7 +1433,7 @@ pub fn emit_bmod_entry_shim(mod_id: str, hooks_mask: u64, caps_mask: u64, hook_f
         b.push_str("}\n\n")
     }
 
-    push_bmod_entry_fn(mut b, clean_hooks, false, false)
+    push_bmod_entry_fn(mut b, clean_hooks, false, false, false)
     finish_utf8(b)
 }
 
@@ -1379,13 +1484,18 @@ pub fn emit_fused_bmod_shim_checked(
     let union_caps: u64 = 0u64
     let keeps_state: bool = false
     let has_jobs: bool = false
+    let has_preview: bool = false
 
     let i: u64 = 0u64
     while i < order.len() {
         let idx: u64 = order[i].to_u64()
         if idx < n_mods && !seen[idx] {
+            if mods[idx].terrain_preview && (mods[idx].caps_mask & CAP_GEN) == 0u64 {
+                return .Err("mod '${mods[idx].id}' sets terrain_preview: true, which requires .Gen in caps")
+            }
             keeps_state = keeps_state || mods[idx].keeps_state
             has_jobs = has_jobs || mods[idx].has_jobs
+            has_preview = has_preview || mods[idx].terrain_preview
             seen[idx] = true
             valid_slots.push(order[i])
             union_hooks = union_hooks | (mods[idx].hooks_mask & HOOK_VALID_MASK)
@@ -1485,9 +1595,9 @@ pub fn emit_fused_bmod_shim_checked(
     if keeps_state {
         push_bmod_state_fns(mut b, mods, valid_slots, slot_ns)
     }
-    if has_jobs {
-        push_bmod_job_fns(mut b, mods, valid_slots, slot_ns)
+    if has_jobs || has_preview {
+        push_bmod_job_fns(mut b, mods, valid_slots, slot_ns, has_jobs, has_preview)
     }
-    push_bmod_entry_fn(mut b, union_hooks, keeps_state, has_jobs)
+    push_bmod_entry_fn(mut b, union_hooks, keeps_state, has_jobs, has_preview)
     .Ok(finish_utf8(b))
 }
