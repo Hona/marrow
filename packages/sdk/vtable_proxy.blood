@@ -5540,9 +5540,10 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 }
             }
             let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+            let hit: ai.EntityId = sim_resolve_entity_locked(st, target)
             let pi: u64 = 0u64
             while pi < st.players.len() {
-                if st.players[pi].entity_id.bits == target.bits {
+                if st.players[pi].entity_id.bits == hit.bits {
                     let res_lvl: u32 = combat.amp_to_level(combat.EffectMap.get_amp(st.players[pi].effects, combat.EFFECT_RESISTANCE))
                     let mit: combat.MitigationResult = combat.mitigate_damage(
                         safe_in,
@@ -5559,7 +5560,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                     )
                     let absorbed: f32 = if safe_in > mit.final_hp_dmg { safe_in - mit.final_hp_dmg } else { 0.0f32 }
                     st.players[pi].hp = std.num.clamp(st.players[pi].hp - mit.final_hp_dmg, 0.0f32, st.players[pi].max_hp)
-                    let _: f32 = ai.EntityWorld.damage(mut st.entities, target, mit.final_hp_dmg)
+                    let _: f32 = ai.EntityWorld.damage(mut st.entities, hit, mit.final_hp_dmg)
                     return DamageEvent {
                         target
                         attacker
@@ -5572,7 +5573,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 }
                 pi += 1u64
             }
-            if !ai.EntityWorld.is_alive(st.entities, target) {
+            if !ai.EntityWorld.is_alive(st.entities, hit) {
                 return DamageEvent {
                     target
                     attacker
@@ -5583,7 +5584,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                     cancelled: true
                 }
             }
-            let _: f32 = ai.EntityWorld.damage(mut st.entities, target, safe_in)
+            let _: f32 = ai.EntityWorld.damage(mut st.entities, hit, safe_in)
             DamageEvent {
                 target
                 attacker
@@ -5834,18 +5835,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             return false
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            let found_pi: Option<u64> = .None
-            let pi: u64 = 0u64
-            while pi < st.players.len() {
-                if st.players[pi].entity_id.bits == player_entity_id {
-                    found_pi = .Some(pi)
-                    break
-                }
-                pi += 1u64
-            }
-            let .Some(idx) = found_pi else {
+            let .Some(idx) = find_player_idx_u64(st, player_entity_id) else {
                 return false
             }
+            // One entry per player, whichever id the caller used.
+            let backing_id: u64 = st.players[idx].entity_id.bits
             let combat_changed: bool = false
             if st.def_ids.lookup(def_lookup_key(content.TBL_EFFECT.to_u8(), effect_hash)) is .Some(def_id) {
                 if def_id > 0u32 && def_id <= 0xFFFFu32 {
@@ -5866,7 +5860,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let ei: u64 = 0u64
             while ei < st.player_effects.len() {
                 let cur: SimPlayerEffect = st.player_effects[ei]
-                if cur.player_entity_id == player_entity_id && cur.effect_hash == effect_hash {
+                if cur.player_entity_id == backing_id && cur.effect_hash == effect_hash {
                     if duration_ticks <= 0i32 {
                         let last: u64 = st.player_effects.len() - 1u64
                         if ei != last {
@@ -5876,7 +5870,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                         return true
                     }
                     st.player_effects[ei] = SimPlayerEffect {
-                        player_entity_id
+                        player_entity_id: backing_id
                         effect_hash
                         duration_ticks
                         amplifier
@@ -5892,7 +5886,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 return combat_changed
             }
             st.player_effects.push(SimPlayerEffect {
-                player_entity_id
+                player_entity_id: backing_id
                 effect_hash
                 duration_ticks
                 amplifier
@@ -9628,17 +9622,22 @@ pub fn sim_port_register_full(
     })
 }
 
-/// Looks up an active `SimPlayerEffect` applied to `(player_entity_id, effect_hash)`.
+/// Looks up an active `SimPlayerEffect` applied to `(player_entity_id, effect_hash)`. Accepts every
+/// player id that `WorldWrite.player_effect` accepts.
 pub fn sim_player_effect_get(
     s: std.sync.Shared<std.sync.Mutex<SimState>>,
     player_entity_id: u64,
     effect_hash: u64,
 ) -> Option<SimPlayerEffect> {
     std.sync.Shared.with_mutex<SimState, Option<SimPlayerEffect>>(s, |mut st: SimState| -> Option<SimPlayerEffect> {
+        let .Some(idx) = find_player_idx_u64(st, player_entity_id) else {
+            return .None
+        }
+        let backing_id: u64 = st.players[idx].entity_id.bits
         let i: u64 = 0u64
         while i < st.player_effects.len() {
             let cur: SimPlayerEffect = st.player_effects[i]
-            if cur.player_entity_id == player_entity_id && cur.effect_hash == effect_hash {
+            if cur.player_entity_id == backing_id && cur.effect_hash == effect_hash {
                 return .Some(cur)
             }
             i += 1u64

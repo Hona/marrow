@@ -3931,7 +3931,8 @@ priv fn sim_resolve_entity_locked(st: SimState, entity: ai.EntityId) -> ai.Entit
 ///
 /// For non-zero `player_id`, `SimHost` entity reads (`entity_get`, `entity_uuid`,
 /// `entity_custom_name`, `entity_item`, `entity_item_details`), `sim_set_entity_*`,
-/// `entity_set_pose`, `entity_set_velocity`, `entity_despawn`, and `player_selected_slot` accept
+/// `entity_set_pose`, `entity_set_velocity`, `entity_despawn`, `apply_damage`, `player_effect`, and
+/// `player_selected_slot` accept
 /// both the returned backing handle and `player_entity(player_id)`.
 pub fn sim_add_player(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32, dim: i32, pos: Vec3d) -> ai.EntityId {
     std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
