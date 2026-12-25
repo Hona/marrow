@@ -3633,9 +3633,50 @@ priv fn mrhi_emit_missing_ui_icons(mut b: HostBridge, mut ctx: ui.UiContext) nee
     }
 }
 
+/// Records that a post-GUI 3D preview (`Ui.entity` or `Ui.block_scene`) was queued on `cur_layer`
+/// during the current frame so `rt_flush_mrhi_ui` defers elevated `ui48` layers past it.
+///
+/// Previews on `LAYER_BG` or `LAYER_BASE` split at `LAYER_POPOVER` so popovers, dragged stacks, and
+/// tooltips draw above the preview. Previews emitted on `LAYER_POPOVER` or higher split at
+/// `LAYER_DRAG` so the preview stays above its own popover panel while dragged stacks and tooltips
+/// always draw on top.
+@budget(max_heap_allocs: 0)
+pub fn rt_mrhi_mark_ui_preview(mut b: HostBridge, cur_layer: u8) {
+    let fi: u64 = b.frame_index
+    if b.mrhi_ui_preview_frame != fi {
+        b.mrhi_ui_preview_frame = fi
+        b.mrhi_ui_preview_split_layer = 0u8
+    }
+    let want: u8 = if cur_layer >= ui.LAYER_POPOVER { ui.LAYER_DRAG } else { ui.LAYER_POPOVER }
+    if want > b.mrhi_ui_preview_split_layer {
+        b.mrhi_ui_preview_split_layer = want
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_ui_preview_split_index(ctx: ui.UiContext, count: u32, split_layer: u8) -> u32 {
+    if split_layer == 0u8 || split_layer.to_u64() >= ui.LAYER_COUNT {
+        return count
+    }
+    let base: u64 = 0u64
+    let ly: u8 = 0u8
+    while ly < split_layer {
+        base += ui.layer_inst_count(ctx, ly).to_u64()
+        ly += 1u8
+    }
+    if base < count.to_u64() { base.to_u32() } else { count }
+}
+
 /// Flushes `ui.UiContext` (kit/font atlases + assembled `UiInstance48` quads) via `MRHI` on non-GL hosts.
 pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sys.SysC } {
-    if bh == 0u64 || uh == 0u64 || fbw <= 0i32 || fbh <= 0i32 { return false }
+    if bh == 0u64 { return false }
+    if uh == 0u64 || fbw <= 0i32 || fbh <= 0i32 {
+        let b_clr_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_clr_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_clr_bx)
+        b_clr_sl[0u64].mrhi_ui_preview_split_layer = 0u8
+        rt_box_put<HostBridge>(bh, move b_clr_bx)
+        return false
+    }
     let ctx_bx4: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
     let ctx_sl4: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx4)
     if ui.has_pending_draws(ctx_sl4[0u64]) {
@@ -3645,6 +3686,12 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
     let count: u32 = ctx_sl4[0u64].inst_count_48
     let b_bx5: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl5: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx5)
+    let split_layer: u8 = if b_sl5[0u64].mrhi_ui_preview_frame == b_sl5[0u64].frame_index {
+        b_sl5[0u64].mrhi_ui_preview_split_layer
+    } else {
+        0u8
+    }
+    b_sl5[0u64].mrhi_ui_preview_split_layer = 0u8
     if !b_sl5[0u64].mrhi_ui_kit_sent {
         let (kd, kp): (u32, Vec<u8>) = ui.kit_atlas_rgba8()
         let _ = mrhi_queue_tex(mut b_sl5[0u64], rhi.MRHI_HANDLE_TEX_UI_KIT, kd, kd, move kp)
@@ -3739,9 +3786,13 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
         if buf.len() < want_cap {
             buf = Vec.filled<u8>(want_cap, 0u8)
         }
+        // Split once at the first elevated layer only when a 3D UI preview was queued this frame.
+        let split_idx: u32 = mrhi_ui_preview_split_index(ctx_sl4[0u64], count, split_layer)
         let start: u32 = 0u32
         while start < count {
-            let rem: u32 = count - start
+            let is_overlay: bool = start >= split_idx
+            let seg_end: u32 = if is_overlay { count } else { split_idx }
+            let rem: u32 = seg_end - start
             let take: u32 = if rem > max_batch { max_batch } else { rem }
             let bo: u64 = start.to_u64() * 48u64
             let be: u64 = bo + take.to_u64() * 48u64
@@ -3755,7 +3806,12 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
                 build_mrhi_ui_stream(ctx_sl4[0u64].inst_bytes_48.view_of()[bo..be], take, fbw.to_u32(), fbh.to_u32(), vw, vh, gs, uni_on, mut buf)
             }
             if n >= rhi.MRHI_HEADER_BYTES {
-                if mrhi_push_submit(mut b_sl5[0u64], rhi.MRHI_SUBMIT_FLAG_POST_GUI, buf[0u64..n]) {
+                let submit_flags: u16 = if is_overlay {
+                    rhi.MRHI_SUBMIT_FLAG_POST_GUI | rhi.MRHI_SUBMIT_FLAG_POST_GUI_OVERLAY
+                } else {
+                    rhi.MRHI_SUBMIT_FLAG_POST_GUI
+                }
+                if mrhi_push_submit(mut b_sl5[0u64], submit_flags, buf[0u64..n]) {
                     drew = true
                 }
             }

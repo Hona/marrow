@@ -4025,7 +4025,220 @@ public final class RenderpearlWorldBridgeTest {
         }
     }
 
+    private static MemorySegment buildUiTestStream(long pipeHandle, int instCount, byte tag) {
+        byte[] payload = new byte[instCount * RenderpearlBuiltinPipelines.UI48_INSTANCE_STRIDE];
+        java.util.Arrays.fill(payload, tag);
+        return new MrhiBuilder()
+            .writeBuf(RenderpearlWorldBridge.HANDLE_DYN_VBO, payload)
+            .beginColorPass(64, 64, 0, 0f)
+            .setPipeline(pipeHandle)
+            .setVbo(0, RenderpearlWorldBridge.HANDLE_DYN_VBO, 0L, payload.length)
+            .draw(4, instCount)
+            .endPass()
+            .build();
+    }
+
+    @SuppressWarnings("restricted")
+    private static void testPostGuiOverlayOrderingAndVboRing() throws Exception {
+        check(RenderpearlWorldBridge.SUBMIT_FLAG_POST_GUI_OVERLAY == 8, "SUBMIT_FLAG_POST_GUI_OVERLAY == 8");
+        int priorFlags = RenderpearlWorldBridge.SUBMIT_FLAG_COPY_SCENE_COLOR
+            | RenderpearlWorldBridge.SUBMIT_FLAG_POST_GUI
+            | RenderpearlWorldBridge.SUBMIT_FLAG_ARENA;
+        check((RenderpearlWorldBridge.SUBMIT_FLAG_POST_GUI_OVERLAY & priorFlags) == 0,
+            "SUBMIT_FLAG_POST_GUI_OVERLAY is disjoint from existing submit flags");
+
+        ClassLoader cl = RenderpearlWorldBridgeTest.class.getClassLoader();
+        List<String> events = new ArrayList<>();
+        List<RecordingBuffer> baseBufs = new ArrayList<>();
+        List<RecordingBuffer> overlayBufs = new ArrayList<>();
+        List<GpuBuffer> baseWrites = new ArrayList<>();
+        List<GpuBuffer> overlayWrites = new ArrayList<>();
+        boolean[] inPass = {false};
+        boolean[] overlayPending = {false};
+
+        var passProxy = (com.mojang.renderpearl.api.commands.RenderPass) Proxy.newProxyInstance(
+            cl, new Class<?>[] {com.mojang.renderpearl.api.commands.RenderPass.class}, (p, m, a) -> {
+                String mn = m.getName();
+                if ("draw".equals(mn)) {
+                    events.add("draw:" + a[1]);
+                } else if ("close".equals(mn)) {
+                    inPass[0] = false;
+                    events.add("pass:end");
+                }
+                return null;
+            });
+        CommandEncoder enc = (CommandEncoder) Proxy.newProxyInstance(
+            cl, new Class<?>[] {CommandEncoder.class}, (p, m, a) -> {
+                String mn = m.getName();
+                if ("writeToBuffer".equals(mn)) {
+                    check(!inPass[0], "UI writeToBuffer must occur outside RenderPass");
+                    GpuBufferSlice sl = (GpuBufferSlice) a[0];
+                    ByteBuffer src = (ByteBuffer) a[1];
+                    int rem = src.remaining();
+                    if (sl.buffer() instanceof RecordingBuffer rb) {
+                        check(!rb.closed, "UI writeToBuffer targets live buffer " + rb.label);
+                        src.duplicate().get(rb.bytes, (int) sl.offset(), rem);
+                        rb.writeCount++;
+                        if (rb.label.startsWith("marrow_ui_overlay_dyn_vbo_")) {
+                            overlayWrites.add(rb);
+                            events.add("write:overlay:" + (rb.bytes[0] & 0xFF));
+                        } else if (rb.label.startsWith("marrow_ui_dyn_vbo_")) {
+                            baseWrites.add(rb);
+                            events.add("write:base:" + (rb.bytes[0] & 0xFF));
+                        }
+                    }
+                } else if ("createRenderPass".equals(mn)) {
+                    check(!inPass[0], "no nested UI RenderPass");
+                    inPass[0] = true;
+                    events.add("pass:begin");
+                    return passProxy;
+                }
+                return null;
+            });
+        var dev = (com.mojang.renderpearl.api.device.GpuDevice) Proxy.newProxyInstance(
+            cl, new Class<?>[] {com.mojang.renderpearl.api.device.GpuDevice.class}, (p, m, a) -> {
+                String mn = m.getName();
+                if ("createCommandEncoder".equals(mn)) return enc;
+                if ("createBuffer".equals(mn)) {
+                    String label = a[0] instanceof java.util.function.Supplier<?> sup ? String.valueOf(sup.get()) : String.valueOf(a[0]);
+                    RecordingBuffer rb = new RecordingBuffer(label, (Integer) a[1], ((Long) a[2]).intValue());
+                    if (label.startsWith("marrow_ui_overlay_dyn_vbo_")) {
+                        overlayBufs.add(rb);
+                    } else if (label.startsWith("marrow_ui_dyn_vbo_")) {
+                        baseBufs.add(rb);
+                    }
+                    return rb;
+                }
+                if ("createTexture".equals(mn)) {
+                    String label = a[0] instanceof java.util.function.Supplier<?> sup ? String.valueOf(sup.get()) : String.valueOf(a[0]);
+                    return new FakeTexture(label, (Integer) a[3], (Integer) a[4]);
+                }
+                if ("createTextureView".equals(mn)) return new FakeTextureView((GpuTexture) a[0]);
+                if ("createSampler".equals(mn)) return new FakeSampler();
+                return null;
+            });
+
+        FakeTextureView colorView = new FakeTextureView(new FakeTexture("main", 64, 64));
+        var rfs = new com.marrow.hostcore.RenderFrameSync();
+        long pipeH = 300L;
+        MemorySegment arena;
+        try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+            bridge.registerPipeline(pipeH, new FakePipeline());
+            bridge.setPostGuiOverlay(() -> overlayPending[0], (mc, rt) -> {
+                check(!inPass[0], "postGuiOverlay runs outside ui48 RenderPass");
+                if (overlayPending[0]) {
+                    events.add("pip:3d");
+                }
+            });
+
+            // 1. No preview / no overlay stream: single UI pass and zero overlay VBO allocation.
+            bridge.enqueueStream(buildUiTestStream(pipeH, 3, (byte) 0x11), false, true, false);
+            int c1 = bridge.flushPostGuiQueues(null, dev, colorView, null, 64, 64, rfs, null);
+            check(c1 == 6, "base-only UI frame executes 6 MRHI commands (got " + c1 + ")");
+            check(events.equals(List.of("write:base:17", "pass:begin", "draw:3", "pass:end")),
+                "base-only UI frame opens exactly one pass: " + events);
+            check(overlayBufs.isEmpty(), "base-only UI frame does not allocate uiOverlayDynVboRing");
+
+            // 2. 4 consecutive split frames: base -> 3D PiP preview -> overlay, disjoint 3-frame VBO rings.
+            overlayPending[0] = true;
+            baseWrites.clear();
+            overlayWrites.clear();
+            for (int f = 0; f < 4; f++) {
+                events.clear();
+                byte bTag = (byte) (0x20 + f);
+                byte oTag = (byte) (0x40 + f);
+                bridge.enqueueStream(buildUiTestStream(pipeH, 5, bTag), false, true, false);
+                bridge.enqueueStream(buildUiTestStream(pipeH, 2, oTag), false, true, true);
+                int cf = bridge.flushPostGuiQueues(null, dev, colorView, null, 64, 64, rfs, null);
+                check(cf == 12, "split UI frame " + f + " executes 12 MRHI commands (got " + cf + ")");
+                check(events.equals(List.of(
+                    "write:base:" + (bTag & 0xFF), "pass:begin", "draw:5", "pass:end",
+                    "pip:3d",
+                    "write:overlay:" + (oTag & 0xFF), "pass:begin", "draw:2", "pass:end"
+                )), "split UI frame " + f + " orders base -> pip -> overlay: " + events);
+                check(baseWrites.get(f) != overlayWrites.get(f),
+                    "split UI frame " + f + " writes base and overlay to disjoint VBOs (no WAR hazard)");
+            }
+            check(baseBufs.size() == 3, "uiDynVboRing keeps 3 slots (got " + baseBufs.size() + ")");
+            check(overlayBufs.size() == 3, "uiOverlayDynVboRing allocates 3 slots (got " + overlayBufs.size() + ")");
+            check(baseWrites.get(0) != baseWrites.get(1) && baseWrites.get(1) != baseWrites.get(2)
+                && baseWrites.get(0) != baseWrites.get(2) && baseWrites.get(0) == baseWrites.get(3),
+                "uiDynVboRing keeps full 3-frame depth across split frames");
+            check(overlayWrites.get(0) != overlayWrites.get(1) && overlayWrites.get(1) != overlayWrites.get(2)
+                && overlayWrites.get(0) != overlayWrites.get(2) && overlayWrites.get(0) == overlayWrites.get(3),
+                "uiOverlayDynVboRing keeps full 3-frame depth across split frames");
+            check(bridge.failedStreams() == 0L, "all split UI streams replayed cleanly");
+
+            // 3. Overlay-only frame (no base quads): 3D PiP preview runs first, then 1 overlay pass.
+            events.clear();
+            int baseWritesBefore = baseWrites.size();
+            bridge.enqueueStream(buildUiTestStream(pipeH, 1, (byte) 0x77), false, true, true);
+            bridge.flushPostGuiQueues(null, dev, colorView, null, 64, 64, rfs, null);
+            check(events.equals(List.of("pip:3d", "write:overlay:119", "pass:begin", "draw:1", "pass:end")),
+                "overlay-only UI frame renders after pip without base pass: " + events);
+            check(baseWrites.size() == baseWritesBefore, "overlay-only frame does not touch uiDynVboRing");
+
+            // 4. postGui=false ignores postGuiOverlay=true (routes to world queue, not UI overlay).
+            events.clear();
+            overlayPending[0] = false;
+            bridge.enqueueStream(buildUiTestStream(pipeH, 1, (byte) 0x55), false, false, true);
+            check(bridge.flushPostGuiQueues(null, dev, colorView, null, 64, 64, rfs, null) == 0,
+                "postGui=false stream is not flushed by flushPostGuiQueues");
+            check(bridge.flushQueued(dev, colorView, null, 64, 64, rfs, null, false) == 6,
+                "postGui=false stream routes to world pendingStreams");
+
+            // 5. resetUserResources discards arena-backed overlay streams (advancing watermark) and keeps ring buffers.
+            String cfg = bridge.ensureSharedArenaConfig();
+            int colon = cfg.indexOf(':');
+            arena = MemorySegment.ofAddress(Long.parseLong(cfg.substring(0, colon)))
+                .reinterpret(Long.parseLong(cfg.substring(colon + 1)));
+            MemorySegment ovSlice = bridge.resolveArenaSlice(arenaDesc(1, 0, 32), 0, 16, 16);
+            check(ovSlice != null, "overlay arena slice resolved");
+            bridge.enqueueStream(ovSlice, false, true, true);
+            bridge.resetUserResources();
+            check(arena.get(I64_LE, 8L) == 1L, "resetUserResources drains queued overlay UI arena slice");
+            for (RecordingBuffer rb : overlayBufs) {
+                check(!rb.closed, "resetUserResources preserves " + rb.label);
+            }
+
+            // 6. close() also drains any remaining queued overlay UI arena slice.
+            MemorySegment ovSlice2 = bridge.resolveArenaSlice(arenaDesc(1, 64, 32), 0, 16, 16);
+            check(ovSlice2 != null, "second overlay arena slice resolved");
+            bridge.enqueueStream(ovSlice2, false, true, true);
+        }
+        check(arena.get(I64_LE, 8L) == 2L, "close() drains queued overlay UI arena slice");
+        for (RecordingBuffer rb : overlayBufs) {
+            check(rb.closed && rb.closeCount == 1, "close() closes " + rb.label + " once");
+        }
+
+        // 7. Bytecode contract: Mc264Adapter's onClientCommand forwards 4-arg enqueueStream for arena + inline paths.
+        int fourArgCalls = 0;
+        int threeArgCalls = 0;
+        for (int i = 1; i <= 16; i++) {
+            try (var in = cl.getResourceAsStream("com/marrow/mc264/Mc264Adapter$" + i + ".class")) {
+                if (in == null) continue;
+                var cm = java.lang.classfile.ClassFile.of().parse(in.readAllBytes());
+                for (var mm : cm.methods()) {
+                    if (!"onClientCommand".equals(mm.methodName().stringValue()) || mm.code().isEmpty()) continue;
+                    for (var ce : mm.code().get()) {
+                        if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                            && "com/marrow/mc264/RenderpearlWorldBridge".equals(ii.owner().asInternalName())
+                            && "enqueueStream".equals(ii.name().stringValue())) {
+                            String desc = ii.typeSymbol().descriptorString();
+                            if ("(Ljava/lang/foreign/MemorySegment;ZZZ)V".equals(desc)) fourArgCalls++;
+                            if ("(Ljava/lang/foreign/MemorySegment;ZZ)V".equals(desc)) threeArgCalls++;
+                        }
+                    }
+                }
+            }
+        }
+        check(fourArgCalls == 2 && threeArgCalls == 0,
+            "Mc264Adapter.onClientCommand uses 4-arg enqueueStream for arena and inline (4-arg="
+                + fourArgCalls + ", 3-arg=" + threeArgCalls + ")");
+    }
+
     public static void main(String[] args) throws Exception {
+        testPostGuiOverlayOrderingAndVboRing();
         testV32InstancedPipelineAndRingedBuffer();
         testBufferWritesStayInsideTheBuffer();
         testRingedUboLifecycleAndPreRenderDrain();

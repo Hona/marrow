@@ -251,6 +251,8 @@ priv fn rt_clear_bridge_gpu_v2_queues(mut b: HostBridge) {
     b.mrhi_ui_font_sent = false
     b.mrhi_ui_font_is_unicode = false
     b.mrhi_ui_sprite_created = false
+    b.mrhi_ui_preview_split_layer = 0u8
+    b.mrhi_ui_preview_frame = 0u64
     b.mrhi_overflow_active = false
     b.mrhi_overflow_frames = 0u64
     b.mrhi_overflow_peak = 0u64
@@ -12184,6 +12186,7 @@ priv fn rt_dispatch_hud_pre(
         core.tooltip_lines_wire.clear()
         let b_tm_bx67: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_tm_sl67: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_tm_bx67)
+        b_tm_sl67[0u64].mrhi_ui_preview_split_layer = 0u8
         rt_hud_clear_tooltip_lines(mut b_tm_sl67[0u64].hud)
         let _synced_h1: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_tm_sl67[0u64], frame_addr, false)
         if core.shader_prev_drawer_open && !rt_shader_drawer_open(core) {

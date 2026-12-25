@@ -369,6 +369,7 @@ pub fn rt_svc_dispatch_ui_entity(
     let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
     let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
     let clip: marrow.Rect = ui.current_clip_rect(u_sl[0u64])
+    let cur_layer: u8 = ui.current_layer(u_sl[0u64])
     rt_box_put<ui.UiContext>(uh, move u_bx)
 
     // Intersect `r` with active clip rect; skip GPU emit cleanly when fully clipped away.
@@ -390,5 +391,6 @@ pub fn rt_svc_dispatch_ui_entity(
         return svc_reply_bool(out_ptr, out_cap, false)
     }
     b_sl[0u64].lod.wr_budget.ui_entities += 1u32
+    rt_mrhi_mark_ui_preview(mut b_sl[0u64], cur_layer)
     svc_reply_bool(out_ptr, out_cap, true)
 }

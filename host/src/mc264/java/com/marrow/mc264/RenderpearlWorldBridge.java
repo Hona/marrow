@@ -87,6 +87,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int SUBMIT_FLAG_POST_GUI = 2;
     /** {@code CMD_MRHI_SUBMIT} / {@code CMD_MRHI_RESOURCE} flag: 16-byte {@code (slot, offset, len, reserved=0)} arena descriptor. */
     public static final int SUBMIT_FLAG_ARENA = 4;
+    /** Matches {@code rhi.MRHI_SUBMIT_FLAG_POST_GUI_OVERLAY} (replay after 3D UI previews). */
+    public static final int SUBMIT_FLAG_POST_GUI_OVERLAY = 8;
     /** Byte size of an arena descriptor payload. */
     public static final int ARENA_DESC_BYTES = 16;
     /** Byte size of the shared-memory {@code MRHI} arena header (per-slab {@code u64 host_drained_count[3]} at offsets 0, 8, 16). */
@@ -306,6 +308,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
 
     private final ConcurrentLinkedQueue<QueuedStream> pendingStreams = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<QueuedStream> pendingUiStreams = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<QueuedStream> pendingUiOverlayStreams = new ConcurrentLinkedQueue<>();
     private volatile CameraOffset cameraOffset = CameraOffset.NEUTRAL;
     private final ConcurrentLinkedQueue<MemorySegment> pendingResources = new ConcurrentLinkedQueue<>();
     private final RenderpearlItemIconBaker iconBaker = new RenderpearlItemIconBaker();
@@ -327,6 +330,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final GpuBuffer[] dynVboRing = new GpuBuffer[RING_FRAMES];
     // Dedicated 3-frame VBO ring for post-GUI UI so 3D + UI in the same frame never halves ring depth to 1.5 frames.
     private final GpuBuffer[] uiDynVboRing = new GpuBuffer[RING_FRAMES];
+    // Lazily allocated 3-frame VBO ring for elevated post-preview UI layers (popovers, drag, tooltips)
+    // so split UI frames keep full 3-frame ring depth with zero same-frame WAR hazard on Vulkan or Metal 3.
+    private final GpuBuffer[] uiOverlayDynVboRing = new GpuBuffer[RING_FRAMES];
     // Dedicated 3-frame VBO ring for instanced Vertex32 slot-1 records (112 B each).
     private final GpuBuffer[] dynInstVboRing = new GpuBuffer[RING_FRAMES];
     private final GpuBuffer[] dynIboRing = new GpuBuffer[RING_FRAMES];
@@ -367,7 +373,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private boolean worldRingAdvancedThisFrame;
     private boolean sawLightsWriteThisFrame;
     private int uiRingSlot;
+    private int uiOverlayRingSlot;
     private boolean activeIsUi;
+    private boolean activeIsUiOverlay;
     private GpuSampler nearestSampler;
     private GpuSampler linearSampler;
     private GpuSampler nearestRepeatSampler;
@@ -487,7 +495,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         this.terrainSubdivSink = sink;
     }
 
-    /** Installs a callback invoked after {@code ui48} replay and before {@code /screenshot} readback. */
+    /**
+     * Installs a callback invoked after base {@code ui48} replay and before elevated {@code ui48}
+     * overlay streams ({@link #SUBMIT_FLAG_POST_GUI_OVERLAY}) and {@code /screenshot} readback.
+     */
     public void setPostGuiOverlay(
         java.util.function.BooleanSupplier pending,
         java.util.function.BiConsumer<Minecraft, HostCoreRuntime> renderer
@@ -826,8 +837,19 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
 
     /** Queues an {@code MRHI} v1 stream for either post-world (3D) or post-GUI (2D UI) replay. */
     public void enqueueStream(MemorySegment stream, boolean copySceneColor, boolean postGui) {
+        enqueueStream(stream, copySceneColor, postGui, false);
+    }
+
+    /**
+     * Queues an {@code MRHI} v1 stream for post-world (3D), base post-GUI (2D UI), or elevated
+     * post-preview 2D UI replay (when both {@code postGui} and {@code postGuiOverlay} are {@code true}).
+     */
+    public void enqueueStream(MemorySegment stream, boolean copySceneColor, boolean postGui, boolean postGuiOverlay) {
         Objects.requireNonNull(stream, "stream");
-        (postGui ? pendingUiStreams : pendingStreams).add(new QueuedStream(stream, copySceneColor));
+        ConcurrentLinkedQueue<QueuedStream> target = !postGui
+            ? pendingStreams
+            : (postGuiOverlay ? pendingUiOverlayStreams : pendingUiStreams);
+        target.add(new QueuedStream(stream, copySceneColor));
     }
 
     /** Replays queued post-GUI 2D UI {@code MRHI} streams and services {@code /screenshot} readbacks. */
@@ -839,11 +861,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         java.util.function.BooleanSupplier ovPending = this.postGuiOverlayPending;
         boolean hasOverlay = (ovPending != null && ovPending.getAsBoolean())
             || Mc264TooltipBridge.hasPendingPostGuiShowItem(mc);
-        if (pendingUiStreams.isEmpty() && pendingResources.isEmpty() && pendingScreenshots.isEmpty() && !iconBaker.hasPending() && !hasOverlay) return 0;
+        if (pendingUiStreams.isEmpty() && pendingUiOverlayStreams.isEmpty()
+            && pendingResources.isEmpty() && pendingScreenshots.isEmpty()
+            && !iconBaker.hasPending() && !hasOverlay) return 0;
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null || rt.getColorTextureView() == null) {
             discardStreams(pendingUiStreams);
+            discardStreams(pendingUiOverlayStreams);
             return 0;
         }
         GpuTextureView color = rt.getColorTextureView();
@@ -869,17 +894,33 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             iconBaker.drain(mc, device, this, runtime);
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
-        // Defer encoder.submit() to Minecraft.renderFrame() to avoid a mid-frame GPU drain on the singleton encoder.
-        int cmds = flushQueue(pendingUiStreams, device, color, depth, rt.width, rt.height, rfs, runtime, true, false, false);
-        java.util.function.BiConsumer<Minecraft, HostCoreRuntime> ov = this.postGuiOverlay;
-        if (ov != null) {
-            ov.accept(mc, runtime);
-        }
+        int cmds = flushPostGuiQueues(mc, device, color, depth, rt.width, rt.height, rfs, runtime);
         if (Mc264TooltipBridge.hasPendingPostGuiShowItem(mc)) {
             Mc264TooltipBridge.flushPostGuiShowItem(mc);
         }
         if (!pendingScreenshots.isEmpty() && runtime != null && runtime.gameDir() != null) {
             serviceScreenshots(device, rt.getColorTextureView().texture(), rt.width, rt.height, runtime);
+        }
+        return cmds;
+    }
+
+    /**
+     * Replays base post-GUI {@code ui48} streams, runs the 3D preview {@code postGuiOverlay}
+     * callback, and then replays any elevated {@code ui48} overlay streams (popovers, dragged
+     * stacks, tooltips) without opening an extra pass when no overlay stream is queued.
+     */
+    int flushPostGuiQueues(
+        Minecraft mc, GpuDevice device, GpuTextureView color, GpuTextureView depth,
+        int width, int height, RenderFrameSync rfs, HostCoreRuntime runtime
+    ) {
+        // Defer encoder.submit() to Minecraft.renderFrame() to avoid a mid-frame GPU drain on the singleton encoder.
+        int cmds = flushQueue(pendingUiStreams, device, color, depth, width, height, rfs, runtime, true, false, false, false, false);
+        java.util.function.BiConsumer<Minecraft, HostCoreRuntime> ov = this.postGuiOverlay;
+        if (ov != null) {
+            ov.accept(mc, runtime);
+        }
+        if (!pendingUiOverlayStreams.isEmpty()) {
+            cmds += flushQueue(pendingUiOverlayStreams, device, color, depth, width, height, rfs, runtime, true, true, false, false, false);
         }
         return cmds;
     }
@@ -1915,6 +1956,15 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         int width, int height, RenderFrameSync rfs, HostCoreRuntime runtime,
         boolean isUi, boolean submit, boolean reuseWorldRing, boolean stopBeforeSceneCopy
     ) {
+        return flushQueue(queue, device, color, depth, width, height, rfs, runtime, isUi, false, submit, reuseWorldRing, stopBeforeSceneCopy);
+    }
+
+    private int flushQueue(
+        ConcurrentLinkedQueue<QueuedStream> queue,
+        GpuDevice device, GpuTextureView color, GpuTextureView depth,
+        int width, int height, RenderFrameSync rfs, HostCoreRuntime runtime,
+        boolean isUi, boolean isUiOverlay, boolean submit, boolean reuseWorldRing, boolean stopBeforeSceneCopy
+    ) {
         if (queue.isEmpty() && pendingResources.isEmpty()) return 0;
         activeDevice = device;
         activeWidth = width;
@@ -1923,6 +1973,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         mainColorView = color;
         mainDepthView = depth;
         activeIsUi = isUi;
+        activeIsUiOverlay = isUi && isUiOverlay;
         int totalCmds = 0;
         try {
             ensurePipelineFormats(color, depth);
@@ -1942,7 +1993,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 return 0;
             }
             if (isUi) {
-                uiRingSlot = (uiRingSlot + 1) % RING_FRAMES;
+                if (isUiOverlay) {
+                    uiOverlayRingSlot = (uiOverlayRingSlot + 1) % RING_FRAMES;
+                } else {
+                    uiRingSlot = (uiRingSlot + 1) % RING_FRAMES;
+                }
                 ensureBuiltins(device, encoder);
             } else if (!reuseWorldRing || !worldRingAdvancedThisFrame) {
                 ringSlot = (ringSlot + 1) % RING_FRAMES;
@@ -2006,6 +2061,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             mainColorView = null;
             mainDepthView = null;
             activeIsUi = false;
+            activeIsUiOverlay = false;
         }
         return totalCmds;
     }
@@ -2234,6 +2290,17 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (handle == HANDLE_BONES_UBO) return bonesUbo;
         if (handle == HANDLE_DYN_VBO) {
             if (activeIsUi) {
+                if (activeIsUiOverlay) {
+                    int s = uiOverlayRingSlot;
+                    if (uiOverlayDynVboRing[s] == null && activeDevice != null) {
+                        uiOverlayDynVboRing[s] = activeDevice.createBuffer(
+                            () -> "marrow_ui_overlay_dyn_vbo_" + s,
+                            GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST,
+                            DYN_VBO_BYTES
+                        );
+                    }
+                    return uiOverlayDynVboRing[s];
+                }
                 int s = uiRingSlot;
                 if (uiDynVboRing[s] == null && activeDevice != null) {
                     uiDynVboRing[s] = activeDevice.createBuffer(
@@ -2500,6 +2567,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public void resetUserResources() {
         discardStreams(pendingStreams);
         discardStreams(pendingUiStreams);
+        discardStreams(pendingUiOverlayStreams);
         discardResources();
         for (CompiledRenderPipeline p : pipelines.values()) p.close();
         pipelines.clear();
@@ -2549,6 +2617,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public void close() {
         discardStreams(pendingStreams);
         discardStreams(pendingUiStreams);
+        discardStreams(pendingUiOverlayStreams);
         discardResources();
         pendingScreenshots.clear();
         iconBaker.close();
@@ -2577,6 +2646,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (frameUboRing[i] != null) { frameUboRing[i].close(); frameUboRing[i] = null; }
             if (dynVboRing[i] != null) { dynVboRing[i].close(); dynVboRing[i] = null; }
             if (uiDynVboRing[i] != null) { uiDynVboRing[i].close(); uiDynVboRing[i] = null; }
+            if (uiOverlayDynVboRing[i] != null) { uiOverlayDynVboRing[i].close(); uiOverlayDynVboRing[i] = null; }
             if (dynInstVboRing[i] != null) { dynInstVboRing[i].close(); dynInstVboRing[i] = null; }
             if (dynIboRing[i] != null) { dynIboRing[i].close(); dynIboRing[i] = null; }
             if (lightsUboRing[i] != null) { lightsUboRing[i].close(); lightsUboRing[i] = null; }
