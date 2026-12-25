@@ -491,11 +491,23 @@ public final class Mc264Hooks {
                     + "Lnet/minecraft/util/RandomSource;Ljava/util/List;)Ljava/util/List;",
                 Arg.field(CLS_JIGSAW_PLACER, "pieces", "Ljava/util/List;"))
         )),
+        Map.entry(CLS_ENTITY_TYPE, List.of(
+            // Tag MarrowEntity instances created with EntitySpawnReason.LOAD so ENTITY_EVENT_LOADED
+            // fires once after server tracking starts (never for /summon, /data merge, or portals).
+            Hook.tailFilterReturn(
+                "create",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/EntitySpawnRequest;)Lnet/minecraft/world/entity/Entity;",
+                ADAPTER, "onEntityTypeCreate",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/EntitySpawnRequest;)Lnet/minecraft/world/entity/Entity;",
+                Arg.aload(2))
+        )),
         Map.entry(CLS_SERVER_ENTITY_CALLBACKS, List.of(
             Hook.head("onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V",
                 ENTITY_MOVES, "onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
             Hook.head("onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V",
                 XP_ORB_BRIDGE, "onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
+            Hook.tail("onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V",
+                ADAPTER, "onServerEntityTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
             Hook.head("onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V",
                 ENTITY_MOVES, "onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
             Hook.head("onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V",

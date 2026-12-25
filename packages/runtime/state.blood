@@ -932,9 +932,9 @@ pub struct HostBridge {
     pub menu_continue_slots: [u64; 4]
     /// Off-heap `MHB1`/`MHC1` HUD bars & per-slot suppress/inset controls, `MHP1` phase draw stream, and queued local client messages.
     pub hud_phase: HudPhaseState
-    /// `true` strictly while dispatching a `HOOK_COMBAT_DAMAGE` hook.
+    /// `true` strictly while dispatching `HOOK_COMBAT_DAMAGE` or `.EntityEvent` (`HURT` / `DEATH`).
     pub in_combat_damage: bool
-    /// Active `HOOK_COMBAT_DAMAGE` mailbox snapshot (zeroed outside combat damage dispatch).
+    /// Active combat mailbox snapshot (zeroed outside `HOOK_COMBAT_DAMAGE` and `.EntityEvent` `HURT` / `DEATH`).
     pub current_combat_info: marrow.CombatEventInfo
     /// `true` when a Minecraft vanilla GUI screen or active Marrow mod screen is open.
     pub screen_open: bool

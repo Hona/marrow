@@ -537,10 +537,11 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
     let ebit: u32 = 0u32
     while ebit < manifest.EXT_HOOK_COUNT {
         let emask: u64 = 1u64 << ebit.to_u64()
-        if (m.ext_hooks_mask & emask) != 0u64 {
+        if (m.ext_hooks_mask & manifest.EXT_HOOK_VALID_MASK & emask) != 0u64 {
             let hname: str = manifest.ext_hook_name(ebit)
             let fname: str = manifest.ext_hook_fn_name(ebit)
             let psig: str = manifest.ext_hook_param_sig(ebit)
+            let want_params: u32 = if psig.len() == 0u64 { 0u32 } else { 1u32 }
             let allowed_side: u64 = manifest.ext_hook_allowed_svc_mask(emask)
             match mpf_find_hook_sig(sigs, fname) {
                 .None => {
@@ -549,7 +550,10 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
                 .Some(sidx) => {
                     let file_ref: str = mpf_display_path(mod_dir, sigs[sidx].rel_path)
                     let line: u64 = sigs[sidx].line
-                    if sigs[sidx].param_count != 1u32 {
+                    if sigs[sidx].param_count != want_params {
+                        if want_params == 0u32 {
+                            return .Err("${file_ref}:${line}: '${fname}' must take 0 arguments: ()")
+                        }
                         return .Err("${file_ref}:${line}: '${fname}' must take 1 argument: (${psig})")
                     }
                     let ni: u64 = 0u64
@@ -957,6 +961,35 @@ test "cli_mod_preflight_hook_caps_and_examples" {
         let d_pl_ok: str = pjoin(base, "pl-ok")
         mpf_write_case(d_pl_ok, ".WorldRead, .WorldWrite", ".PlayerDeath, .PlayerRespawn", "namespace demo\npub fn on_player_death(_ev: marrow.PlayerDeathEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {}\npub fn on_player_respawn(_ev: marrow.PlayerRespawnEvent) needs { marrow.Core } {}\n")
         assert check_mod_dir_manifest_hooks(d_pl_ok) is .Ok
+
+        // 9f. .EntityEvent requires .WorldWrite, 0-arg signature, and server-allowed services.
+        let d_ee_nocap: str = pjoin(base, "ee-nocap")
+        mpf_write_case(d_ee_nocap, "", ".EntityEvent", "namespace demo\npub fn on_entity_event() {}\n")
+        match check_mod_dir_manifest_hooks(d_ee_nocap) {
+            .Err { error } => assert error.contains(".EntityEvent") && error.contains(".WorldWrite"),
+            .Ok { .. } => assert false,
+        }
+        let d_ee_miss: str = pjoin(base, "ee-miss")
+        mpf_write_case(d_ee_miss, ".WorldWrite", ".EntityEvent", "namespace demo\n")
+        match check_mod_dir_manifest_hooks(d_ee_miss) {
+            .Err { error } => assert error.contains("on_entity_event()"),
+            .Ok { .. } => assert false,
+        }
+        let d_ee_arity: str = pjoin(base, "ee-arity")
+        mpf_write_case(d_ee_arity, ".WorldWrite", ".EntityEvent", "namespace demo\npub fn on_entity_event(_x: u32) {}\n")
+        match check_mod_dir_manifest_hooks(d_ee_arity) {
+            .Err { error } => assert error.contains("must take 0 arguments"),
+            .Ok { .. } => assert false,
+        }
+        let d_ee_cli: str = pjoin(base, "ee-cli-svc")
+        mpf_write_case(d_ee_cli, ".WorldWrite, .Hud", ".EntityEvent", "namespace demo\npub fn on_entity_event() needs { marrow.Ui } {}\n")
+        match check_mod_dir_manifest_hooks(d_ee_cli) {
+            .Err { error } => assert error.contains("marrow.Ui") && error.contains("server hook"),
+            .Ok { .. } => assert false,
+        }
+        let d_ee_ok: str = pjoin(base, "ee-ok")
+        mpf_write_case(d_ee_ok, ".WorldWrite", ".EntityEvent", "namespace demo\npub fn on_entity_event() needs { marrow.Core, marrow.WorldWrite } {}\n")
+        assert check_mod_dir_manifest_hooks(d_ee_ok) is .Ok
 
         // 10. Multi-line needs with comments, trailing comma, generic return type, and decoy literals passes.
         let d_multi: str = pjoin(base, "multi-ok")

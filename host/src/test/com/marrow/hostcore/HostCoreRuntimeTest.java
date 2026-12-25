@@ -85,6 +85,7 @@ public final class HostCoreRuntimeTest {
             testIssue363And364WorldQueryCodecMcaAndQueue(tmp);
             testIssue336ClientCommandHookAndIsolation(tmp);
             testScreenMouseHookAndMenuScreenCodec(tmp);
+            testIssue476EntityEventHookAndDamageLimit(tmp);
             testHudPhaseAndStateRegions(tmp);
             testIssue454PlayerDeathAndRespawnExtHooks(tmp);
             testServerEventMailboxAndXpOrbHook(tmp);
@@ -2514,6 +2515,274 @@ public final class HostCoreRuntimeTest {
             check(!rt.publishRegistryIdsDynamicRegion(dynMrg1), "i306: dynamic rejected after shutdown");
         }
         checkEq(0xFCFF118FD76C8DA1L, HostAbi.ABI_SCHEMA_HASH, "i306: ABI_SCHEMA_HASH preserved");
+    }
+
+    private static byte[] encodeApplyDamageCmd(int targetId, float amount, long damageTypeHash, long attackerBits) {
+        byte[] p = new byte[24];
+        ByteBuffer bb = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, targetId);
+        bb.putFloat(4, amount);
+        bb.putLong(8, damageTypeHash);
+        bb.putLong(16, attackerBits);
+        return HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_APPLY_DAMAGE, 0, p, 0, p.length);
+    }
+
+    private static long countDiagCode(HostCoreRuntime rt, String code) {
+        long n = 0L;
+        for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+            if (code.equals(e.code())) {
+                n += 1L + e.suppressed();
+            }
+        }
+        return n;
+    }
+
+    private static void testIssue476EntityEventHookAndDamageLimit(Path tmp) throws Exception {
+        checkEq(0L, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT & HostAbi.HOOK_VALID_MASK, "i476: EXT_HOOK_ACTIVE_BIT disjoint from HOOK_VALID_MASK");
+        checkEq(HostCoreRuntime.COMPILED_ABI_SCHEMA_HASH, HostAbi.ABI_SCHEMA_HASH, "i476: ABI_SCHEMA_HASH preserved");
+        checkEq(1L << 62, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT, "i476: EXT_HOOK_ACTIVE_BIT");
+        checkEq(1L << 62, HostCoreRuntime.EXT_HOOK_DISPATCH_TAG, "i476: EXT_HOOK_DISPATCH_TAG");
+        checkEq(3, HostCoreRuntime.EXT_HOOK_ID_ENTITY_EVENT, "i476: EXT_HOOK_ID_ENTITY_EVENT=3");
+        checkEq(24, HostCoreRuntime.ENTITY_EVENT_KIND_SHIFT, "i476: kind shift");
+        checkEq(0x0F000000, HostCoreRuntime.ENTITY_EVENT_KIND_MASK, "i476: kind mask");
+        checkEq(1, HostCoreRuntime.ENTITY_EVENT_HURT, "i476: HURT=1");
+        checkEq(2, HostCoreRuntime.ENTITY_EVENT_DEATH, "i476: DEATH=2");
+        checkEq(3, HostCoreRuntime.ENTITY_EVENT_REMOVED, "i476: REMOVED=3");
+        checkEq(4, HostCoreRuntime.ENTITY_EVENT_LOADED, "i476: LOADED=4");
+        checkEq(16, HostCoreRuntime.MAX_ENTITY_EVENT_DAMAGES_PER_DRAIN, "i476: damage cap 16");
+        checkEq("ENTITY_EVENT_DAMAGE_LIMIT", HostCoreRuntime.DIAG_ENTITY_EVENT_DAMAGE_LIMIT, "i476: diag code");
+        final long wantDispatchWord = HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_ENTITY_EVENT;
+
+        MockBackend be = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(
+            be, tmp.resolve("i476-srv"), HostAbi.MC_26_4_1, true, false, true
+        );
+        try {
+            check(rt.init(0L), "i476: dedicated init");
+            check(!rt.hasActiveExtHooks(), "i476: no ext hooks initially");
+            check(!rt.beginEntityEventHit(), "i476: beginEntityEventHit false when unsubscribed");
+            check(rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_HURT, 10L, 0, 0, 0L, 0L, 0, 0L, 5.0f, 0) == 5.0f,
+                "i476: unsubscribed HURT returns safe amount");
+
+            // Advertise EXT_HOOK_ACTIVE_BIT and refresh cached mask.
+            OffHeapRegion frame = rt.hostFrame();
+            be.hooksMask = HostCoreRuntime.EXT_HOOK_ACTIVE_BIT;
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT);
+            rt.dispatch(HostAbi.HOOK_SERVER_TICK);
+            check(rt.hasActiveExtHooks(), "i476: ext hooks active");
+            int before = be.dispatchedHooks.size();
+
+            // Invalid kinds are rejected without dispatching.
+            check(rt.dispatchEntityEvent(0, 10L, 0, 0, 0L, 0L, 0, 0L, 5.0f, 0) == 0.0f, "i476: kind 0 skipped");
+            check(rt.dispatchEntityEvent(5, 10L, 0, 0, 0L, 0L, 0, 0L, 5.0f, 0) == 0.0f, "i476: kind 5 skipped");
+            check(rt.dispatchEntityEvent(-1, 10L, 0, 0, 0L, 0L, 0, 0L, 5.0f, 0) == 0.0f, "i476: kind -1 skipped");
+            checkEq(before, be.dispatchedHooks.size(), "i476: invalid kinds do not dispatch");
+
+            // Seed sentinel frame values to confirm full save/restore in finally.
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0x1111L);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0x2222L);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0x3333L);
+            frame.putFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT, 41.0f);
+            frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, 42.0f);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, 0x4444L);
+            frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 0x5A);
+            frame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, 777);
+            frame.putInt(HostAbi.HF_DIMENSION_ID, 1);
+            frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, 888);
+            frame.putInt(HostAbi.HF_INTERACT_FLAGS, 0x03);
+
+            long eid = (1L << 32) | 404L;
+            long playerEid = (1L << 32) | 17L;
+            long mobEid = (1L << 32) | 88L;
+            long dtHash = 0xCAFEBABE12345678L;
+            long pos64 = WorldEventGate.packBlockPos(-12, 64, 30);
+
+            // 1. HURT populates mailbox, uses EXT_HOOK_DISPATCH_TAG | 3, honors rewrite, and restores all 11 fields.
+            be.onDispatch = () -> {
+                checkEq(wantDispatchWord, be.dispatchedHooks.get(be.dispatchedHooks.size() - 1).longValue(),
+                    "i476: dispatch word");
+                checkEq(playerEid, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "i476: HURT actor");
+                checkEq(eid, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "i476: HURT target");
+                checkEq(dtHash, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "i476: HURT damage type hash");
+                check(frame.getFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT) == 8.0f, "i476: HURT in_amt");
+                check(frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT) == 8.0f, "i476: HURT out_amt seeded");
+                checkEq(pos64, frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64), "i476: HURT pos64");
+                checkEq(5, frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) & 0xFF, "i476: HURT combat flags");
+                checkEq(17, frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS), "i476: HURT playerId");
+                checkEq(-1, frame.getInt(HostAbi.HF_DIMENSION_ID), "i476: HURT dim");
+                checkEq(3, frame.getInt(HostAbi.HF_TARGET_BLOCK_ID), "i476: HURT defId");
+                checkEq(1 << 24, frame.getInt(HostAbi.HF_INTERACT_FLAGS), "i476: HURT kind bits 24..27");
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, 2.5f);
+            };
+            float rewritten = rt.dispatchEntityEvent(
+                HostCoreRuntime.ENTITY_EVENT_HURT, eid, 3, -1, pos64, playerEid, 17, dtHash, 8.0f, 5
+            );
+            check(rewritten == 2.5f, "i476: HURT returns rewritten amount");
+            checkEq(0x1111L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "i476: restored actor");
+            checkEq(0x2222L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "i476: restored target");
+            checkEq(0x3333L, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "i476: restored hash");
+            check(frame.getFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT) == 41.0f, "i476: restored in_amt");
+            check(frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT) == 42.0f, "i476: restored out_amt");
+            checkEq(0x4444L, frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64), "i476: restored pos64");
+            checkEq(0x5A, frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) & 0xFF, "i476: restored flags");
+            checkEq(777, frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS), "i476: restored drops");
+            checkEq(1, frame.getInt(HostAbi.HF_DIMENSION_ID), "i476: restored dim");
+            checkEq(888, frame.getInt(HostAbi.HF_TARGET_BLOCK_ID), "i476: restored target block");
+            checkEq(0x03, frame.getInt(HostAbi.HF_INTERACT_FLAGS), "i476: restored interact flags");
+
+            // 2. Zero damage rewrite passes through as 0.0f (not -1.0f); NaN sanitizes to 0.0f; cancel returns -1.0f.
+            be.onDispatch = () -> frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, 0.0f);
+            check(rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_HURT, eid, 0, 0, 0L, mobEid, 0, dtHash, 6.0f, 0) == 0.0f,
+                "i476: HURT zero damage stays 0.0f");
+            be.onDispatch = () -> frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, Float.NaN);
+            check(rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_HURT, eid, 0, 0, 0L, mobEid, 0, dtHash, 6.0f, 0) == 0.0f,
+                "i476: HURT NaN out sanitizes to 0.0f");
+            be.onDispatch = () -> checkEq(0, frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS), "i476: mob attacker playerId=0");
+            be.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+            check(rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_HURT, eid, 0, 0, 0L, mobEid, 0, dtHash, 6.0f, 0) == -1.0f,
+                "i476: HURT cancel returns -1.0f");
+
+            // 3. DEATH carries attacker + damage type, 0.0f amount, ignores cancel and out_amt.
+            be.onDispatch = () -> {
+                checkEq(mobEid, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "i476: DEATH actor");
+                checkEq(dtHash, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "i476: DEATH hash");
+                check(frame.getFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT) == 0.0f, "i476: DEATH in_amt 0");
+                checkEq(2 << 24, frame.getInt(HostAbi.HF_INTERACT_FLAGS), "i476: DEATH kind");
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, 9.0f);
+            };
+            check(rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_DEATH, eid, 0, 0, pos64, mobEid, 0, dtHash, 9.0f, 2) == 0.0f,
+                "i476: DEATH ignores cancel/out_amt");
+
+            // 4. REMOVED and LOADED clear combat mailbox fields and playerId.
+            be.nextDispatchRc = 0;
+            for (int kind : new int[] { HostCoreRuntime.ENTITY_EVENT_REMOVED, HostCoreRuntime.ENTITY_EVENT_LOADED }) {
+                final int expectKind = kind;
+                be.onDispatch = () -> {
+                    checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "i476: non-combat actor 0");
+                    checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "i476: non-combat hash 0");
+                    checkEq(0, frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) & 0xFF, "i476: non-combat flags 0");
+                    checkEq(0, frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS), "i476: non-combat playerId 0");
+                    checkEq(expectKind << 24, frame.getInt(HostAbi.HF_INTERACT_FLAGS), "i476: kind " + expectKind);
+                };
+                check(rt.dispatchEntityEvent(kind, eid, 2, 0, pos64, playerEid, 17, dtHash, 5.0f, 7) == 0.0f,
+                    "i476: non-combat returns 0.0f");
+            }
+
+            // 5. Deferred drain until endEntityEventHit + burst cap of 16 with ENTITY_EVENT_DAMAGE_LIMIT.
+            final List<Integer> damagedTargets = new ArrayList<>();
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int op, int fl, byte[] p, int off, int len) {
+                    if (op == HostAbi.CMD_APPLY_DAMAGE) {
+                        damagedTargets.add(Xxh64.le32(p, off));
+                    }
+                    return true;
+                }
+            });
+            be.onDispatch = () -> {
+                for (int i = 1; i <= 20; i++) {
+                    byte[] rec = encodeApplyDamageCmd(1000 + i, 1.0f, dtHash, eid);
+                    check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "i476: push burst dmg " + i);
+                }
+            };
+            long diagBefore = countDiagCode(rt, HostCoreRuntime.DIAG_ENTITY_EVENT_DAMAGE_LIMIT);
+            check(rt.beginEntityEventHit(), "i476: enter hit scope");
+            rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_HURT, eid, 0, 0, pos64, playerEid, 17, dtHash, 4.0f, 1);
+            checkEq(0, damagedTargets.size(), "i476: queued damage deferred while hit is active");
+            checkEq(0, rt.drainServerCommands(), "i476: explicit drain deferred while hit is active");
+            rt.endEntityEventHit(playerEid);
+            checkEq(16, damagedTargets.size(), "i476: burst capped at 16 damages per drain");
+            checkEq(1001, damagedTargets.get(0).intValue(), "i476: FIFO first damage");
+            checkEq(1016, damagedTargets.get(15).intValue(), "i476: FIFO 16th damage");
+            checkEq(diagBefore + 4L, countDiagCode(rt, HostCoreRuntime.DIAG_ENTITY_EVENT_DAMAGE_LIMIT),
+                "i476: 4 excess burst damages logged ENTITY_EVENT_DAMAGE_LIMIT");
+
+            // 6. Recursive chain (HURT -> CMD_APPLY_DAMAGE -> HURT -> ...) stops at 16 in the enclosing drain.
+            damagedTargets.clear();
+            final int[] chainSeq = { 0 };
+            be.onDispatch = () -> {
+                int id = 2000 + (++chainSeq[0]);
+                byte[] rec = encodeApplyDamageCmd(id, 1.0f, dtHash, eid);
+                check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "i476: push chain dmg " + id);
+            };
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int op, int fl, byte[] p, int off, int len) {
+                    if (op == HostAbi.CMD_APPLY_DAMAGE) {
+                        damagedTargets.add(Xxh64.le32(p, off));
+                        if (rt.beginEntityEventHit()) {
+                            try {
+                                rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_HURT, eid, 0, 0, pos64, eid, 0, dtHash, 1.0f, 0);
+                            } finally {
+                                rt.endEntityEventHit(0L);
+                            }
+                        }
+                    }
+                    return true;
+                }
+            });
+            diagBefore = countDiagCode(rt, HostCoreRuntime.DIAG_ENTITY_EVENT_DAMAGE_LIMIT);
+            check(rt.beginEntityEventHit(), "i476: enter chain root hit");
+            rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_HURT, eid, 0, 0, pos64, playerEid, 17, dtHash, 1.0f, 1);
+            rt.endEntityEventHit(playerEid);
+            checkEq(16, damagedTargets.size(), "i476: recursive chain capped at 16");
+            checkEq(diagBefore + 1L, countDiagCode(rt, HostCoreRuntime.DIAG_ENTITY_EVENT_DAMAGE_LIMIT),
+                "i476: 17th recursive damage dropped with ENTITY_EVENT_DAMAGE_LIMIT");
+
+            // 7. Non-entity-event damages in the same drain are NOT counted against the 16-damage cap.
+            damagedTargets.clear();
+            final boolean[] triggered = { false };
+            be.onDispatch = () -> {
+                for (int i = 1; i <= 20; i++) {
+                    byte[] rec = encodeApplyDamageCmd(4000 + i, 1.0f, dtHash, eid);
+                    check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "i476: push mixed ee dmg " + i);
+                }
+            };
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int op, int fl, byte[] p, int off, int len) {
+                    if (op == HostAbi.CMD_APPLY_DAMAGE) {
+                        int tid = Xxh64.le32(p, off);
+                        damagedTargets.add(tid);
+                        if (tid == 3001 && !triggered[0]) {
+                            triggered[0] = true;
+                            if (rt.beginEntityEventHit()) {
+                                try {
+                                    rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_HURT, eid, 0, 0, pos64, playerEid, 17, dtHash, 2.0f, 1);
+                                } finally {
+                                    rt.endEntityEventHit(playerEid);
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+            });
+            for (int i = 1; i <= 25; i++) {
+                byte[] rec = encodeApplyDamageCmd(3000 + i, 2.0f, dtHash, playerEid);
+                check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "i476: push tick dmg " + i);
+            }
+            diagBefore = countDiagCode(rt, HostCoreRuntime.DIAG_ENTITY_EVENT_DAMAGE_LIMIT);
+            rt.drainServerCommands();
+            checkEq(25 + 16, damagedTargets.size(), "i476: all 25 tick damages + 16 entity-event damages executed");
+            checkEq(3025, damagedTargets.get(24).intValue(), "i476: 25th tick damage executed before queued ee damages");
+            checkEq(4001, damagedTargets.get(25).intValue(), "i476: first ee damage after tick batch");
+            checkEq(4016, damagedTargets.get(40).intValue(), "i476: 16th ee damage executed");
+            checkEq(diagBefore + 4L, countDiagCode(rt, HostCoreRuntime.DIAG_ENTITY_EVENT_DAMAGE_LIMIT),
+                "i476: only the 4 excess ee damages dropped");
+
+            // 8. Subsequent drain starts with a fresh budget of 16.
+            damagedTargets.clear();
+            be.onDispatch = () -> {
+                byte[] rec = encodeApplyDamageCmd(5001, 1.0f, dtHash, eid);
+                check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "i476: push fresh dmg");
+            };
+            rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_REMOVED, eid, 0, 0, pos64, 0L, 0, 0L, 0.0f, 0);
+            checkEq(1, damagedTargets.size(), "i476: fresh drain executes queued damage");
+            be.onDispatch = null;
+        } finally {
+            rt.shutdown();
+        }
     }
 
     private static void testScreenMouseHookAndMenuScreenCodec(Path tmp) throws Exception {

@@ -1,0 +1,355 @@
+namespace runtime
+
+@derive(Copy)
+priv struct EntityEventSeen {
+    pub op: u64
+    pub a0: u64
+    pub a1: u64
+    pub ev: marrow.EventContext
+    pub info: marrow.CombatEventInfo
+    pub bridge_active: bool
+    pub is_server_hook: bool
+    pub has_ui_cap: bool
+}
+
+priv struct EntityEventDynState {
+    pub slot: u32
+    pub set_out: bool
+    pub out_amt: f32
+    pub cancel: bool
+    pub trap: bool
+    pub bmh_mask: u64
+    pub bmh_valid: bool
+    pub seen: Vec<EntityEventSeen>
+}
+
+priv layer EntityEventDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op == wire.BMOD_OP_ABI_VER {
+            let st_q: EntityEventDynState = std.hot.box_take<EntityEventDynState>(sh)
+            let mask: u64 = st_q.bmh_mask
+            let valid: bool = st_q.bmh_valid
+            std.hot.box_put<EntityEventDynState>(sh, move st_q)
+            if a0 == 4u64 {
+                return (wire.BMOD_SLOT_FEAT_TAG | wire.BMOD_SLOT_FEAT_EXT_HOOKS).to_i64()
+            }
+            if a0 == 5u64 {
+                if !valid {
+                    return 0i64
+                }
+                return (wire.BMOD_EXT_HOOKS_TAG | (mask & 0xFFFF_FFFFu64)).to_i64()
+            }
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op != wire.BMOD_OP_EXT_HOOK {
+            return 0i64
+        }
+        let st_t: EntityEventDynState = std.hot.box_take<EntityEventDynState>(sh)
+        let do_trap: bool = st_t.trap
+        let target_slot: u32 = st_t.slot
+        let do_set: bool = st_t.set_out
+        let amt: f32 = st_t.out_amt
+        let do_cancel: bool = st_t.cancel
+        std.hot.box_put<EntityEventDynState>(sh, move st_t)
+        if do_trap {
+            mock_write_trap(mut trap_out, "boom in on_entity_event")
+            return -1i64
+        }
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+        let in_s: u64 = RtC.mrt_alloc_zero(16u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(128u64)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+        let (ev, info): (marrow.EventContext, marrow.CombatEventInfo) = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                (marrow.Core.event_context(), marrow.Core.combat_info())
+            }
+        }
+        let has_ui: bool = (RtC.mrt_slot_caps_get(slot) & abi_vtable.SVC_BIT_UI) != 0u64
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let active: bool = b.in_combat_damage
+        let is_srv: bool = b.is_server_hook
+        rt_slot_put<HostBridge>(bh, move b)
+
+        if slot == target_slot {
+            let st: EntityEventDynState = std.hot.box_take<EntityEventDynState>(sh)
+            st.seen.push(EntityEventSeen {
+                op: op,
+                a0: a0,
+                a1: a1,
+                ev: ev,
+                info: info,
+                bridge_active: active,
+                is_server_hook: is_srv,
+                has_ui_cap: has_ui,
+            })
+            std.hot.box_put<EntityEventDynState>(sh, move st)
+        }
+
+        if do_set {
+            provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+                provide { marrow.BmodWorldWriteLayer(vctx) } {
+                    marrow.WorldWrite.set_damage_out(amt)
+                }
+            }
+        }
+        if do_cancel {
+            provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+                provide { marrow.BmodCoreLayer(vctx) } {
+                    marrow.Core.cancel_event()
+                }
+            }
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn ee_pack_pos64(x: i32, y: i32, z: i32) -> u64 {
+    let ux: u64 = (if x < 0i32 { (x + 0x0400_0000i32).to_u64() } else { x.to_u64() }) & 0x03FF_FFFFu64
+    let uz: u64 = (if z < 0i32 { (z + 0x0400_0000i32).to_u64() } else { z.to_u64() }) & 0x03FF_FFFFu64
+    let uy: u64 = (if y < 0i32 { (y + 0x1000i32).to_u64() } else { y.to_u64() }) & 0x0FFFu64
+    (ux << 38u64) | (uz << 12u64) | uy
+}
+
+priv fn ee_write_i32(addr: u64, v: i32) needs { sys.SysC } {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+test "rt_entity_event_ext_hook_dispatch_validation_and_quarantine" {
+    assert marrow.HOOK_ID_ENTITY_EVENT == wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_ENTITY_EVENT.to_u16()
+    assert (wire.EXT_HOOK_ACTIVE_BIT & ((1u64 << wire.HOOK_ACTIVE_COUNT) - 1u64)) == 0u64
+    assert wire.ABI_SCHEMA_HASH == wire.compute_abi_schema_hash(wire.canonical_abi_schema())
+
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SERVER)
+
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let slot: u32 = BUILTIN_MOD_COUNT
+        let sh: u64 = std.hot.box_new<EntityEventDynState>(EntityEventDynState {
+            slot: slot,
+            set_out: true,
+            out_amt: 3.5f32,
+            cancel: false,
+            trap: false,
+            bmh_mask: wire.EXT_HOOK_ENTITY_EVENT,
+            bmh_valid: true,
+            seen: Vec.new<EntityEventSeen>(),
+        })
+
+        // 0. BMF1 + BMH1 load-time validation enforces valid tag, known bits, and .WorldWrite.
+        let ok_sib: [FusedSiblingEntry; 1] = [
+            FusedSiblingEntry { id: "mobs", caps_mask: manifest.CAP_WORLD_WRITE, hooks_mask: 0u64 },
+        ]
+        let bad_sib: [FusedSiblingEntry; 1] = [
+            FusedSiblingEntry { id: "mobs", caps_mask: manifest.CAP_WORLD_READ, hooks_mask: 0u64 },
+        ]
+        provide { EntityEventDyn(sh) } {
+            assert validate_slot_run_ext_hook_caps(slot, 1u32, ok_sib, abi_vtable.SVC_ALL_MASK) is .Ok
+            assert validate_slot_run_ext_hook_caps(slot, 1u32, bad_sib, abi_vtable.SVC_ALL_MASK) is .Err
+            assert validate_slot_run_ext_hook_caps(slot, 1u32, [], abi_vtable.SVC_BIT_CORE) is .Err
+            assert validate_slot_run_ext_hook_caps(slot, 1u32, [], manifest.caps_to_svc_mask(manifest.CAP_WORLD_WRITE)) is .Ok
+        }
+        let sv1: EntityEventDynState = std.hot.box_take<EntityEventDynState>(sh)
+        sv1.bmh_mask = 1u64 << 3u64
+        std.hot.box_put<EntityEventDynState>(sh, move sv1)
+        provide { EntityEventDyn(sh) } {
+            assert validate_slot_run_ext_hook_caps(slot, 1u32, ok_sib, abi_vtable.SVC_ALL_MASK) is .Err
+        }
+        let sv2: EntityEventDynState = std.hot.box_take<EntityEventDynState>(sh)
+        sv2.bmh_mask = wire.EXT_HOOK_ENTITY_EVENT
+        sv2.bmh_valid = false
+        std.hot.box_put<EntityEventDynState>(sh, move sv2)
+        provide { EntityEventDyn(sh) } {
+            assert validate_slot_run_ext_hook_caps(slot, 1u32, ok_sib, abi_vtable.SVC_ALL_MASK) is .Err
+        }
+        let sv3: EntityEventDynState = std.hot.box_take<EntityEventDynState>(sh)
+        sv3.bmh_valid = true
+        std.hot.box_put<EntityEventDynState>(sh, move sv3)
+
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+        c0.mod_count = slot + 1u32
+        // Mount with ZERO canonical HOOK_* bits; only .EntityEvent via BMF1/BMH1.
+        test_mount_module(mut c0, slot, 0u64)
+        provide { EntityEventDyn(sh) } {
+            apply_slot_run_job_features(mut c0.loader, slot, 1u32, slot, ok_sib)
+        }
+        loader_refresh_hooks(mut c0.loader)
+        c0.agent.mod_enabled[slot.to_u64()] = true
+        sync_mod_tables(mut c0, mut b0)
+        c0.active_hooks_mask = compute_active_hooks(c0, b0.mods)
+        assert c0.loader.active_ext_hooks_mask == wire.EXT_HOOK_ENTITY_EVENT
+        assert (c0.active_hooks_mask & wire.EXT_HOOK_ACTIVE_BIT) != 0u64
+        assert (c0.active_hooks_mask & wire.HOOK_HUD_PHASE) == 0u64
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        // Seed stale local player, player block pos, held item, clicked face, and status len that must NOT leak.
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, (1u64 << 32u64) | 999u64)
+        ee_write_i32(f_addr + wire.HF_PLAYER_BLOCK_POS, 500i32)
+        ee_write_i32(f_addr + wire.HF_PLAYER_BLOCK_POS + 4u64, 100i32)
+        ee_write_i32(f_addr + wire.HF_PLAYER_BLOCK_POS + 8u64, -500i32)
+        raw_write_u64(f_addr + wire.HF_HELD_ITEM_HASH, 0xDEAD_BEEFu64)
+        ee_write_i32(f_addr + wire.HF_CLICKED_FACE, 3i32)
+
+        let dispatch_word: u64 = wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_ENTITY_EVENT.to_u64()
+        let eid: u64 = (1u64 << 32u64) | 404u64
+        let player_eid: u64 = (1u64 << 32u64) | 17u64
+        let mob_eid: u64 = (1u64 << 32u64) | 88u64
+        let dt_hash: u64 = 0x0123_4567_89AB_CDEFu64
+
+        // 1. HURT with real player attacker, negative coords, damage rewrite.
+        ee_write_i32(f_addr + wire.HF_DIMENSION_ID, -1i32)
+        raw_write_u32(f_addr + wire.HF_TARGET_BLOCK_ID, 7u32)
+        raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, (marrow.ENTITY_EVENT_HURT << 24u32) | 0x03u32)
+        raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, player_eid)
+        raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_TARGET, eid)
+        raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_HASH, dt_hash)
+        raw_write_f32(f_addr + wire.HF_COMBAT_LOOT_IN_AMT, 9.0f32)
+        raw_write_f32(f_addr + wire.HF_COMBAT_LOOT_OUT_AMT, 9.0f32)
+        raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_POS64, ee_pack_pos64(-17i32, -8i32, 33i32))
+        raw_write_u8(f_addr + wire.HF_COMBAT_LOOT_FLAGS, 0x05u8)
+        raw_write_u32(f_addr + wire.HF_COMBAT_LOOT_DROPS, 17u32)
+        provide { EntityEventDyn(sh) } {
+            let rc: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+            assert (rc & wire.OUT_CANCEL_EVENT) == 0u32
+        }
+        assert loader_mem_f32(f_addr + wire.HF_COMBAT_LOOT_OUT_AMT).to_bits() == 3.5f32.to_bits()
+        // Side-scoped UI cap must be restored after dispatch.
+        assert (RtC.mrt_slot_caps_get(slot) & abi_vtable.SVC_BIT_UI) != 0u64
+
+        // 2. HURT with mob attacker (player_id = 0, no local-player fallback), origin (0,0,0), NaN damage, cancel.
+        let s1: EntityEventDynState = std.hot.box_take<EntityEventDynState>(sh)
+        s1.out_amt = 0.0f32
+        s1.cancel = true
+        std.hot.box_put<EntityEventDynState>(sh, move s1)
+        ee_write_i32(f_addr + wire.HF_DIMENSION_ID, 0i32)
+        raw_write_u32(f_addr + wire.HF_TARGET_BLOCK_ID, 0u32)
+        raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, mob_eid)
+        raw_write_u32(f_addr + wire.HF_COMBAT_LOOT_DROPS, 0u32)
+        raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_POS64, 0u64)
+        raw_write_f32(f_addr + wire.HF_COMBAT_LOOT_IN_AMT, std.f32.NAN)
+        provide { EntityEventDyn(sh) } {
+            let rc: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+            assert (rc & wire.OUT_CANCEL_EVENT) != 0u32
+        }
+        assert loader_mem_f32(f_addr + wire.HF_COMBAT_LOOT_OUT_AMT).to_bits() == 0.0f32.to_bits()
+
+        // 3. DEATH carries fatal attacker + damage type hash and 0.0 damage_in.
+        let s2: EntityEventDynState = std.hot.box_take<EntityEventDynState>(sh)
+        s2.set_out = false
+        s2.cancel = false
+        std.hot.box_put<EntityEventDynState>(sh, move s2)
+        raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, marrow.ENTITY_EVENT_DEATH << 24u32)
+        raw_write_f32(f_addr + wire.HF_COMBAT_LOOT_IN_AMT, 12.0f32)
+        raw_write_u8(f_addr + wire.HF_COMBAT_LOOT_FLAGS, 0x02u8)
+        provide { EntityEventDyn(sh) } {
+            let _rc: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+        }
+
+        // 4. REMOVED and LOADED clear combat_info even when mailbox bytes are non-zero.
+        raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, marrow.ENTITY_EVENT_REMOVED << 24u32)
+        provide { EntityEventDyn(sh) } {
+            let _rc: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+        }
+        raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, marrow.ENTITY_EVENT_LOADED << 24u32)
+        provide { EntityEventDyn(sh) } {
+            let _rc: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+        }
+
+        // 5. Malformed kind (0, 5), unknown ext_id, and stray high bits fail closed without calling mod.
+        raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 0u32)
+        provide { EntityEventDyn(sh) } {
+            assert rt_dispatch_inner(f_addr, dispatch_word) == 0u32
+        }
+        raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 5u32 << 24u32)
+        provide { EntityEventDyn(sh) } {
+            assert rt_dispatch_inner(f_addr, dispatch_word) == 0u32
+            assert rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | 99u64) == 0u32
+            assert rt_dispatch_inner(f_addr, dispatch_word | (1u64 << 40u64)) == 0u32
+        }
+
+        // 6. 3-in-60 trap isolation quarantines the slot and clears EXT_HOOK_ACTIVE_BIT.
+        raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, marrow.ENTITY_EVENT_LOADED << 24u32)
+        let s3: EntityEventDynState = std.hot.box_take<EntityEventDynState>(sh)
+        s3.trap = true
+        std.hot.box_put<EntityEventDynState>(sh, move s3)
+        provide { EntityEventDyn(sh) } {
+            let _t0: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+            let _t1: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+            let _t2: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+        }
+        let c_q: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        assert c_q.loader.slots[slot.to_u64()].quarantined
+        assert c_q.loader.active_ext_hooks_mask == 0u64
+        assert (c_q.active_hooks_mask & wire.EXT_HOOK_ACTIVE_BIT) == 0u64
+        rt_slot_put<RuntimeCore>(ch, move c_q)
+
+        let b_after: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert !b_after.in_combat_damage && b_after.current_combat_info == marrow.combat_event_info_empty()
+        assert b_after.current_event.hook_id == 0u16
+        rt_slot_put<HostBridge>(bh, move b_after)
+
+        let st: EntityEventDynState = std.hot.box_take<EntityEventDynState>(sh)
+        assert st.seen.len() == 5u64
+
+        let h0: EntityEventSeen = st.seen[0u64]
+        assert h0.op == wire.BMOD_OP_EXT_HOOK && h0.a0 == f_addr + wire.HF_COMBAT_LOOT_MAILBOX
+        assert (h0.a1 & wire.EXT_HOOK_ID_MASK) == wire.EXT_HOOK_ID_ENTITY_EVENT.to_u64()
+        assert h0.is_server_hook && h0.bridge_active && !h0.has_ui_cap
+        assert h0.ev.hook_id == 1003u16
+        assert marrow.entity_event_kind(h0.ev) == marrow.ENTITY_EVENT_HURT
+        assert marrow.entity_event_entity(h0.ev).bits == eid
+        assert marrow.entity_event_def_id(h0.ev) == 7u32
+        assert h0.ev.flags == (marrow.ENTITY_EVENT_HURT << 24u32)
+        assert h0.ev.face == 0u8 && h0.ev.hand == 0u8 && h0.ev.item_hash == 0u64
+        assert h0.ev.dim == -1i32 && h0.ev.x == -17i32 && h0.ev.y == -8i32 && h0.ev.z == 33i32
+        assert h0.ev.cx == -2i32 && h0.ev.cz == 2i32
+        assert h0.ev.player_id == 17u32 && h0.ev.damage.to_bits() == 9.0f32.to_bits()
+        assert h0.info.attacker_id == player_eid && h0.info.target_id == eid
+        assert h0.info.weapon_hash == dt_hash && h0.info.damage_in.to_bits() == 9.0f32.to_bits() && h0.info.flags == 0x05u32
+
+        let h1: EntityEventSeen = st.seen[1u64]
+        assert h1.ev.player_id == 0u32 && h1.info.attacker_id == mob_eid
+        assert h1.ev.dim == 0i32 && h1.ev.x == 0i32 && h1.ev.y == 0i32 && h1.ev.z == 0i32
+        assert h1.ev.block_state_id == 0u32 && h1.ev.damage.to_bits() == 0.0f32.to_bits()
+        assert h1.info.damage_in.to_bits() == 0.0f32.to_bits()
+
+        let h2: EntityEventSeen = st.seen[2u64]
+        assert marrow.entity_event_kind(h2.ev) == marrow.ENTITY_EVENT_DEATH && h2.bridge_active
+        assert h2.ev.player_id == 0u32 && h2.ev.damage.to_bits() == 0.0f32.to_bits()
+        assert h2.info.attacker_id == mob_eid && h2.info.weapon_hash == dt_hash
+        assert h2.info.damage_in.to_bits() == 0.0f32.to_bits() && h2.info.flags == 0x02u32
+
+        let h3: EntityEventSeen = st.seen[3u64]
+        assert marrow.entity_event_kind(h3.ev) == marrow.ENTITY_EVENT_REMOVED && !h3.bridge_active
+        assert h3.info == marrow.combat_event_info_empty()
+
+        let h4: EntityEventSeen = st.seen[4u64]
+        assert marrow.entity_event_kind(h4.ev) == marrow.ENTITY_EVENT_LOADED && !h4.bridge_active
+        assert h4.info == marrow.combat_event_info_empty()
+    }
+}
