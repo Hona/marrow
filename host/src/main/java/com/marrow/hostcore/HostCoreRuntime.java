@@ -1178,6 +1178,7 @@ public final class HostCoreRuntime {
     private final Object entityMirrorLock = new Object();
     private volatile DualSpscRing entityMirrorRing;
     private volatile boolean entityMirrorPublishPending;
+    private boolean entityMirrorDeferredPublishQueued;
     private long entityMirrorPublishedAddr;
     private long entityMirrorPublishedLen;
     private boolean entityMirrorFullWarned;
@@ -16177,8 +16178,37 @@ public final class HostCoreRuntime {
         }
     }
 
+    private void runDeferredEntityMirrorPublish() {
+        synchronized (entityMirrorLock) {
+            this.entityMirrorDeferredPublishQueued = false;
+        }
+        publishEntityMirrorRingIfNeeded();
+    }
+
     private void publishEntityMirrorRingIfNeeded() {
         if (shutdownDone || !initialized || !backend.isBound()) {
+            return;
+        }
+        if (isInHostCall() || isInNativeDispatch()) {
+            boolean enqueue;
+            synchronized (entityMirrorLock) {
+                DualSpscRing ring = this.entityMirrorRing;
+                if (shutdownDone || ring == null) {
+                    return;
+                }
+                long addr = ring.address();
+                long len = ring.region().byteSize();
+                if (addr != 0L && this.entityMirrorPublishedAddr == addr && this.entityMirrorPublishedLen == len) {
+                    this.entityMirrorPublishPending = false;
+                    return;
+                }
+                this.entityMirrorPublishPending = true;
+                enqueue = !this.entityMirrorDeferredPublishQueued;
+                this.entityMirrorDeferredPublishQueued = true;
+            }
+            if (enqueue) {
+                deferPostDispatch(this::runDeferredEntityMirrorPublish);
+            }
             return;
         }
         synchronized (entityMirrorPublishLock) {
@@ -16270,6 +16300,7 @@ public final class HostCoreRuntime {
                 wasPublished = (this.entityMirrorPublishedAddr != 0L);
                 this.entityMirrorRing = null;
                 this.entityMirrorPublishPending = false;
+                this.entityMirrorDeferredPublishQueued = false;
                 this.entityMirrorPublishedAddr = 0L;
                 this.entityMirrorPublishedLen = 0L;
                 this.entityMirrorFullWarned = false;
@@ -17895,6 +17926,7 @@ public final class HostCoreRuntime {
         private final Object lock = new Object();
         private volatile DualSpscRing ring;
         private volatile boolean publishPending;
+        private boolean deferredPublishQueued;
         private long publishedAddr;
         private long publishedLen;
         private boolean fullWarned;
@@ -18111,8 +18143,37 @@ public final class HostCoreRuntime {
             }
         }
 
+        private void runDeferredPublish() {
+            synchronized (lock) {
+                this.deferredPublishQueued = false;
+            }
+            publishIfNeeded();
+        }
+
         void publishIfNeeded() {
             if (shutdownDone || !initialized || !backend.isBound()) {
+                return;
+            }
+            if (isInHostCall() || isInNativeDispatch()) {
+                boolean enqueue;
+                synchronized (lock) {
+                    DualSpscRing r = this.ring;
+                    if (shutdownDone || r == null) {
+                        return;
+                    }
+                    long addr = r.address();
+                    long len = r.region().byteSize();
+                    if (addr != 0L && this.publishedAddr == addr && this.publishedLen == len) {
+                        this.publishPending = false;
+                        return;
+                    }
+                    this.publishPending = true;
+                    enqueue = !this.deferredPublishQueued;
+                    this.deferredPublishQueued = true;
+                }
+                if (enqueue) {
+                    deferPostDispatch(this::runDeferredPublish);
+                }
                 return;
             }
             synchronized (publishLock) {
@@ -18203,6 +18264,7 @@ public final class HostCoreRuntime {
                     wasPublished = (this.publishedAddr != 0L);
                     this.ring = null;
                     this.publishPending = false;
+                    this.deferredPublishQueued = false;
                     this.publishedAddr = 0L;
                     this.publishedLen = 0L;
                     this.fullWarned = false;

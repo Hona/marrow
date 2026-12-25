@@ -116,6 +116,7 @@ public final class HostCoreRuntimeTest {
             testServerCommandsOfOneHook(tmp);
             testIssue676DropItemExBatchMetaPoisonAndFlags(tmp);
             testIssue733ServerDrainActionsOrderingCapAndReset(tmp);
+            testIssue855DeferRingPublishDuringDispatchAndHostCall(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -14646,6 +14647,210 @@ public final class HostCoreRuntimeTest {
             rt.shutdown();
         }
         check(!rt.enqueueServerDrainAction(() -> {}), "i733: rejected after shutdown");
+    }
+
+    private static void testIssue855DeferRingPublishDuringDispatchAndHostCall(Path tmp) throws Exception {
+        byte[] mid1 = new byte[ItemDetailsCodec.MID1_HEADER_BYTES];
+        int mid1Len = ItemDetailsCodec.encodeControl(mid1, 0, ItemDetailsCodec.OP_CLEAR_SLOT, 42L, 0);
+        checkEq(ItemDetailsCodec.MID1_HEADER_BYTES, mid1Len, "i855: encode MID1 control");
+        byte[] mem1 = new byte[16];
+        mem1[0] = 'M';
+        mem1[1] = 'E';
+        mem1[2] = 'M';
+        mem1[3] = '1';
+
+        // 1. Lazy playerItemDetails and entityMirror ring pushes inside dispatchCommandExec + nested
+        //    host_call (matching synthetic_player_act from on_command_exec) defer setConfig until
+        //    after native dispatch exits, deduplicate repeated pushes, and preserve queued records.
+        {
+            Path gd = Files.createDirectories(tmp.resolve("i855-nested"));
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_COMMAND_EXEC | HostAbi.HOOK_ITEM_ACTION | HostAbi.HOOK_SERVER_TICK;
+            HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i855/nested: init");
+                AtomicBoolean sawInCall = new AtomicBoolean(false);
+                AtomicInteger reentrantSetConfig = new AtomicInteger();
+                rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                    check(rt.isInNativeDispatch() && rt.isInHostCall(), "i855/nested: in dispatch and host call");
+                    sawInCall.set(true);
+                    for (int slot = 0; slot < 3; slot++) {
+                        byte[] rec = new byte[ItemDetailsCodec.MID1_HEADER_BYTES];
+                        int n = ItemDetailsCodec.encodeControl(rec, 0, ItemDetailsCodec.OP_CLEAR_SLOT, 42L, slot);
+                        check(rt.publishPlayerItemDetails(rec, 0, n), "i855/nested: push MID1 slot " + slot);
+                    }
+                    check(rt.publishEntityMirrorBatch(mem1, 0, mem1.length), "i855/nested: push MEM1 #1");
+                    check(rt.publishEntityMirrorBatch(mem1, 0, mem1.length), "i855/nested: push MEM1 #2");
+                    check(rt.playerItemDetailsRingAddress() != 0L, "i855/nested: player ring allocated");
+                    check(rt.entityMirrorRingAddress() != 0L, "i855/nested: entity ring allocated");
+                    check(!be.configs.containsKey(HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING),
+                        "i855/nested: player ring not published mid-dispatch");
+                    check(!be.configs.containsKey(HostCoreRuntime.CFG_ENTITY_MIRROR_RING),
+                        "i855/nested: entity ring not published mid-dispatch");
+                    return 0;
+                });
+                check(be.boundSyncHandler != null, "i855/nested: sync handler bound");
+                be.onSetConfig = () -> {
+                    if (rt.isInNativeDispatch() || rt.isInHostCall()) {
+                        reentrantSetConfig.incrementAndGet();
+                    }
+                };
+                be.onDispatchHook = (fa, hb) -> {
+                    if (hb == HostAbi.HOOK_COMMAND_EXEC) {
+                        be.rejectConfigKey = HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING;
+                        be.rejectConfigRc = -8; // RT_ERR_REENTRANT
+                        try {
+                            checkEq(0, be.boundSyncHandler.onHostSyncCall(
+                                HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, new byte[0], 0, new byte[32], 32),
+                                "i855/nested: invoke host sync call");
+                        } finally {
+                            be.rejectConfigKey = null;
+                        }
+                    }
+                    return 0;
+                };
+
+                rt.dispatchCommandExec(1L, 4, "probe");
+                check(sawInCall.get(), "i855/nested: sync call ran");
+                check(!rt.isInNativeDispatch() && !rt.isInHostCall(), "i855/nested: exited dispatch and host call");
+                checkEq(0, reentrantSetConfig.get(), "i855/nested: zero setConfig during dispatch or host call");
+                checkEq(0L, countDiagCode(rt, "PLAYER_ITEM_DETAILS_PUBLISH_FAIL"),
+                    "i855/nested: zero PLAYER_ITEM_DETAILS_PUBLISH_FAIL");
+                checkEq(0L, countDiagCode(rt, "ENTITY_MIRROR_PUBLISH_FAIL"),
+                    "i855/nested: zero ENTITY_MIRROR_PUBLISH_FAIL");
+
+                OffHeapRegion pReg = rt.playerItemDetailsRingForTest();
+                check(pReg != null, "i855/nested: player ring region present");
+                String expectedPlayerCfg = Long.toUnsignedString(pReg.address()) + ":"
+                    + Long.toUnsignedString(pReg.byteSize());
+                checkEq(expectedPlayerCfg, be.configs.get(HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING),
+                    "i855/nested: player ring published post-dispatch");
+                String entityCfg = be.configs.get(HostCoreRuntime.CFG_ENTITY_MIRROR_RING);
+                check(entityCfg != null && entityCfg.startsWith(Long.toUnsignedString(rt.entityMirrorRingAddress()) + ":"),
+                    "i855/nested: entity ring published post-dispatch");
+                checkEq(1, Collections.frequency(be.configOrder, HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING),
+                    "i855/nested: player ring setConfig deduplicated to 1");
+                checkEq(1, Collections.frequency(be.configOrder, HostCoreRuntime.CFG_ENTITY_MIRROR_RING),
+                    "i855/nested: entity ring setConfig deduplicated to 1");
+
+                DualSpscRing pRing = DualSpscRing.attach(pReg);
+                byte[] popped = new byte[64];
+                for (int slot = 0; slot < 3; slot++) {
+                    checkEq(ItemDetailsCodec.MID1_HEADER_BYTES, pRing.tryPop(popped),
+                        "i855/nested: queued MID1 record " + slot + " retained");
+                }
+                checkEq(-1, pRing.tryPop(popped), "i855/nested: no extra MID1 records");
+
+                // Subsequent push inside dispatch once already published does not republish setConfig.
+                be.onDispatchHook = (fa, hb) -> {
+                    check(rt.publishPlayerItemDetails(mid1, 0, mid1Len), "i855/nested: subsequent push");
+                    check(rt.publishEntityMirrorBatch(mem1, 0, mem1.length), "i855/nested: subsequent MEM1 push");
+                    return 0;
+                };
+                rt.dispatchCommandExec(1L, 4, "probe2");
+                checkEq(1, Collections.frequency(be.configOrder, HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING),
+                    "i855/nested: already-published player ring not republished");
+                checkEq(1, Collections.frequency(be.configOrder, HostCoreRuntime.CFG_ENTITY_MIRROR_RING),
+                    "i855/nested: already-published entity ring not republished");
+                checkEq(0, reentrantSetConfig.get(), "i855/nested: still zero re-entrant setConfig");
+            } finally {
+                be.onSetConfig = null;
+                rt.shutdown();
+            }
+        }
+
+        // 2. Standalone host_call (without enclosing dispatchIfActive) keeps publishPending set so
+        //    the next dispatchCoreWithFrame publishes before entering native code, and the queued
+        //    deferred task does not issue a duplicate setConfig.
+        {
+            Path gd = Files.createDirectories(tmp.resolve("i855-standalone-hc"));
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_SERVER_TICK;
+            HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i855/hc: init");
+                rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                    check(rt.isInHostCall() && !rt.isInNativeDispatch(), "i855/hc: standalone host call");
+                    check(rt.publishPlayerItemDetails(mid1, 0, mid1Len), "i855/hc: push MID1");
+                    return 0;
+                });
+                be.rejectConfigKey = HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING;
+                be.rejectConfigRc = -8;
+                try {
+                    checkEq(0, be.boundSyncHandler.onHostSyncCall(
+                        HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, new byte[0], 0, new byte[32], 32),
+                        "i855/hc: run sync call");
+                } finally {
+                    be.rejectConfigKey = null;
+                }
+                check(!be.configs.containsKey(HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING),
+                    "i855/hc: deferred during standalone host call");
+                checkEq(0L, countDiagCode(rt, "PLAYER_ITEM_DETAILS_PUBLISH_FAIL"),
+                    "i855/hc: zero warning during standalone host call");
+
+                AtomicBoolean visibleInNextHook = new AtomicBoolean(false);
+                be.onDispatchHook = (fa, hb) -> {
+                    visibleInNextHook.set(be.configs.containsKey(HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING));
+                    return 0;
+                };
+                rt.dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
+                check(visibleInNextHook.get(), "i855/hc: published before next native dispatch");
+                checkEq(1, Collections.frequency(be.configOrder, HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING),
+                    "i855/hc: published exactly once after drain");
+            } finally {
+                rt.shutdown();
+            }
+        }
+
+        // 3. Genuine setConfig failures outside dispatch/host_call (and on deferred post-dispatch
+        //    flush) are still logged and never silently swallowed, including rc=-8.
+        for (int failRc : new int[] { -2, -8 }) {
+            Path gd = Files.createDirectories(tmp.resolve("i855-fail-" + (-failRc)));
+            MockBackend be = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i855/fail(" + failRc + "): init");
+                be.rejectConfigKey = HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING;
+                be.rejectConfigRc = failRc;
+                check(rt.publishPlayerItemDetails(mid1, 0, mid1Len), "i855/fail(" + failRc + "): ring push");
+                checkEq(1L, countDiagCode(rt, "PLAYER_ITEM_DETAILS_PUBLISH_FAIL"),
+                    "i855/fail(" + failRc + "): PLAYER_ITEM_DETAILS_PUBLISH_FAIL logged");
+                check(!be.configs.containsKey(HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING),
+                    "i855/fail(" + failRc + "): cfg not recorded");
+
+                be.rejectConfigKey = HostCoreRuntime.CFG_ENTITY_MIRROR_RING;
+                be.rejectConfigRc = failRc;
+                check(rt.publishEntityMirrorBatch(mem1, 0, mem1.length), "i855/fail(" + failRc + "): MEM1 push");
+                checkEq(1L, countDiagCode(rt, "ENTITY_MIRROR_PUBLISH_FAIL"),
+                    "i855/fail(" + failRc + "): ENTITY_MIRROR_PUBLISH_FAIL logged");
+            } finally {
+                rt.shutdown();
+            }
+        }
+        {
+            Path gd = Files.createDirectories(tmp.resolve("i855-deferred-fail"));
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_SERVER_TICK;
+            HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i855/deferred-fail: init");
+                be.rejectConfigKey = HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING;
+                be.rejectConfigRc = -2;
+                be.onDispatchHook = (fa, hb) -> {
+                    check(rt.publishPlayerItemDetails(mid1, 0, mid1Len), "i855/deferred-fail: push");
+                    checkEq(0L, countDiagCode(rt, "PLAYER_ITEM_DETAILS_PUBLISH_FAIL"),
+                        "i855/deferred-fail: not yet attempted mid-dispatch");
+                    return 0;
+                };
+                rt.dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
+                checkEq(1L, countDiagCode(rt, "PLAYER_ITEM_DETAILS_PUBLISH_FAIL"),
+                    "i855/deferred-fail: genuine post-dispatch failure logged");
+            } finally {
+                rt.shutdown();
+            }
+        }
+        checkEq(HostCoreRuntime.COMPILED_ABI_SCHEMA_HASH, HostAbi.ABI_SCHEMA_HASH,
+            "i855: ABI_SCHEMA_HASH preserved");
     }
 
     private static void deleteRecursive(Path root) throws IOException {
