@@ -984,6 +984,10 @@ public final class CrossLangWireTest {
         checkEq(meta[70] & 0xFF, PortMirrorContainer.PORT_FILTER_ALLOW_INSERT, "C2 PORT_FILTER_ALLOW_INSERT");
         checkEq(meta[71] & 0xFF, PortMirrorContainer.PORT_FILTER_ALLOW_MERGE, "C2 PORT_FILTER_ALLOW_MERGE");
         checkEq(meta[72] & 0xFF, PortMirrorContainer.PORT_FILTER_ALLOW_EXTRACT, "C2 PORT_FILTER_ALLOW_EXTRACT");
+        checkEq(le64(meta, 73), ChunkIngestQueue.DEFAULT_MAX_MIRROR_SECTIONS, "C2 MAX_SECTIONS");
+        checkEq(le64(meta, 81), ChunkIngestQueue.DEFAULT_SERVER_MAX_MIRROR_SECTIONS, "C2 DEFAULT_SERVER_MAX_SECTIONS");
+        checkEq(le64(meta, 89), ChunkIngestQueue.MIN_CONFIGURABLE_MIRROR_SECTIONS, "C2 MIN_CONFIGURABLE_SECTIONS");
+        checkEq(le64(meta, 97), ChunkIngestQueue.MAX_CONFIGURABLE_MIRROR_SECTIONS, "C2 MAX_CONFIGURABLE_SECTIONS");
         byte[] mpfBlood = Files.readAllBytes(ioDir.resolve("c2_mpf1_blood.bin"));
         byte[] mpfJava = new byte[PortMirrorContainer.PORT_FILTER_RECORD_BYTES * 3];
         check(PortMirrorContainer.encodeFilterRecord(new PortMirrorContainer.FilterRecord(
@@ -2213,6 +2217,10 @@ public final class CrossLangWireTest {
         s.append("    c2m.push(world_mirror.PORT_FILTER_ALLOW_INSERT)\n");
         s.append("    c2m.push(world_mirror.PORT_FILTER_ALLOW_MERGE)\n");
         s.append("    c2m.push(world_mirror.PORT_FILTER_ALLOW_EXTRACT)\n");
+        s.append("    prim.push_u64_le(mut c2m, world_mirror.MAX_SECTIONS)\n");
+        s.append("    prim.push_u64_le(mut c2m, world_mirror.DEFAULT_SERVER_MAX_SECTIONS)\n");
+        s.append("    prim.push_u64_le(mut c2m, world_mirror.MIN_CONFIGURABLE_SECTIONS)\n");
+        s.append("    prim.push_u64_le(mut c2m, world_mirror.MAX_CONFIGURABLE_SECTIONS)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c2_meta.bin\", c2m.view_of())?\n");
         s.append("    let mpf: Vec<u8> = Vec.filled<u8>(96u64, 0u8)\n");
         s.append("    let mpf_v = mpf.view_of_mut()\n");

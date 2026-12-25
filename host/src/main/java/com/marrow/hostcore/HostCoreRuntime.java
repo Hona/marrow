@@ -2154,6 +2154,7 @@ public final class HostCoreRuntime {
         this.headless = headless;
         this.agentEnabled = agentEnabled;
         this.dedicatedServer = dedicatedServer;
+        this.chunkMirrorMaxSections = ChunkIngestQueue.defaultMaxMirrorSections(dedicatedServer);
         this.devMode = parseBoolProperty(System.getProperty(PROP_DEV));
         this.devAutoConfirm = parseBoolProperty(System.getProperty(PROP_DEV_AUTO_CONFIRM));
         this.diagRing = Objects.requireNonNull(diagRing, "diagRing");
@@ -2981,6 +2982,16 @@ public final class HostCoreRuntime {
                 logLevelForwarded = true;
             }
         }
+        if (!chunkMirrorMaxSectionsChecked) {
+            String rawMaxSec = System.getProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS);
+            if (rawMaxSec != null) {
+                applyChunkMirrorMaxSectionsProperty(rawMaxSec);
+            }
+        }
+        if (!chunkMirrorMaxSectionsForwarded
+                && sendConfig(0L, CFG_CHUNK_MIRROR_MAX_SECTIONS, Integer.toString(this.chunkMirrorMaxSections))) {
+            chunkMirrorMaxSectionsForwarded = true;
+        }
 
         int rc = backend.init(hostFrame.address(), glLoaderAddr);
         if (rc != 0) {
@@ -3101,7 +3112,42 @@ public final class HostCoreRuntime {
 
     /** Native config key receiving the normalized {@value HostDiagRing#PROP_LOG_LEVEL} setting. */
     static final String CFG_LOG_LEVEL = "log.level";
+    /** Native config key receiving the validated {@value ChunkIngestQueue#PROP_MAX_MIRROR_SECTIONS} cap. */
+    public static final String CFG_CHUNK_MIRROR_MAX_SECTIONS = "chunk_mirror.max_sections";
     private boolean logLevelForwarded;
+    private volatile int chunkMirrorMaxSections;
+    private boolean chunkMirrorMaxSectionsChecked;
+    private boolean chunkMirrorMaxSectionsForwarded;
+
+    /**
+     * Returns the active resident chunk-mirror section budget shared by {@link ChunkIngestQueue}
+     * and native {@code world_mirror.ChunkMirror}.
+     */
+    public int chunkMirrorMaxSections() {
+        return chunkMirrorMaxSections;
+    }
+
+    private int applyChunkMirrorMaxSectionsProperty(String raw) {
+        this.chunkMirrorMaxSectionsChecked = true;
+        int parsed = ChunkIngestQueue.parseMaxMirrorSections(raw);
+        if (parsed < 0) {
+            String msg = "Invalid " + ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS + " '" + raw
+                + "': expected integer in " + ChunkIngestQueue.MIN_CONFIGURABLE_MIRROR_SECTIONS
+                + ".." + ChunkIngestQueue.MAX_CONFIGURABLE_MIRROR_SECTIONS
+                + " (keeping " + this.chunkMirrorMaxSections + ")";
+            diagRing.recordWithoutEcho(
+                HostDiagRing.Severity.ERROR,
+                "CONFIG_BAD_CHUNK_MIRROR_MAX_SECTIONS",
+                HostDiagRing.NO_MOD_SLOT,
+                msg
+            );
+            System.err.println("[Marrow] ERROR: CONFIG_BAD_CHUNK_MIRROR_MAX_SECTIONS: " + msg);
+            return -1;
+        }
+        this.chunkMirrorMaxSections = parsed;
+        this.chunkMirrorMaxSectionsForwarded = false;
+        return parsed;
+    }
 
     private static final Set<String> KNOWN_HOST_ONLY_PROPERTIES = Set.of(
         "marrow.abi.strict",
@@ -3137,7 +3183,8 @@ public final class HostCoreRuntime {
      * {@code marrow.bloodstream.*}, {@code marrow.vessel.*}, {@code marrow.cache.max_mb},
      * {@code marrow.cache.mod.<id>.max_mb}, {@code marrow.agent},
      * {@code marrow.agent.port} as {@code agent_port}, {@code marrow.headless},
-     * {@code marrow.log.level}, {@code marrow.world_dir}) to {@code backend.setConfig}.
+     * {@code marrow.log.level}, {@code marrow.chunk_mirror.max_sections},
+     * {@code marrow.world_dir}) to {@code backend.setConfig}.
      *
      * @return number of configuration entries forwarded to the backend.
      */
@@ -3197,6 +3244,11 @@ public final class HostCoreRuntime {
                 System.err.println("[Marrow] ERROR: CONFIG_BAD_AGENT_PORT: " + msg);
             }
         }
+        int validatedMaxMirrorSections = -1;
+        String rawMaxMirrorSections = props.getProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS);
+        if (rawMaxMirrorSections != null) {
+            validatedMaxMirrorSections = applyChunkMirrorMaxSectionsProperty(rawMaxMirrorSections);
+        }
         if (!backend.isBound()) {
             return 0;
         }
@@ -3227,12 +3279,20 @@ public final class HostCoreRuntime {
             } else if (HostDiagRing.PROP_LOG_LEVEL.equals(propName)) {
                 configKey = CFG_LOG_LEVEL;
                 configVal = HostDiagRing.canonicalLogLevelName(val);
+            } else if (ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS.equals(propName)) {
+                if (validatedMaxMirrorSections < 0) {
+                    continue;
+                }
+                configKey = CFG_CHUNK_MIRROR_MAX_SECTIONS;
+                configVal = Integer.toString(validatedMaxMirrorSections);
             } else {
                 configKey = propName.substring("marrow.".length());
             }
             if (sendConfig(0L, configKey, configVal)) {
                 if (CFG_LOG_LEVEL.equals(configKey)) {
                     this.logLevelForwarded = true;
+                } else if (CFG_CHUNK_MIRROR_MAX_SECTIONS.equals(configKey)) {
+                    this.chunkMirrorMaxSectionsForwarded = true;
                 }
                 sent++;
             }
@@ -3268,6 +3328,7 @@ public final class HostCoreRuntime {
             || "marrow.agent.port".equals(name)
             || "marrow.headless".equals(name)
             || HostDiagRing.PROP_LOG_LEVEL.equals(name)
+            || ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS.equals(name)
             || "marrow.world_dir".equals(name)
             || isCacheQuotaProperty(name)) {
             return true;
@@ -3337,6 +3398,7 @@ public final class HostCoreRuntime {
             || "world_dir".equals(ns)
             || "cache_dir".equals(ns)
             || "cache".equals(ns)
+            || "chunk_mirror".equals(ns)
             || "host".equals(ns)
             || "bridge".equals(ns)
             || "cli".equals(ns)

@@ -84,6 +84,7 @@ priv fn wm_clamp_sy_i16(sy: i32) -> i16 {
 }
 
 priv fn extend_i32(mut v: Vec<i32>, add: u64, fill: i32) {
+    v.reserve(add)
     let i: u64 = 0u64
     while i < add {
         v.push(fill)
@@ -92,6 +93,7 @@ priv fn extend_i32(mut v: Vec<i32>, add: u64, fill: i32) {
 }
 
 priv fn extend_col_entries(mut v: Vec<ColumnEntry>, add: u64) {
+    v.reserve(add)
     let empty: ColumnEntry = empty_column_entry()
     let i: u64 = 0u64
     while i < add {
@@ -616,20 +618,26 @@ priv fn wm_encode_section_mcs1(
         }
     }
 
-    let b_base: u64 = su * SECTION_BIOME_COUNT
+    let bmp: u32 = cm.biome_page[su]
+    let b_base: u64 = if bmp == WM_NONE_U32 { 0u64 } else { bmp.to_u64() * SECTION_BIOME_COUNT }
     let bio_uni: bool = false
     let bio_first: u32 = 0u32
     if !no_biomes {
         sec_flags = sec_flags | wire.MCS1_SEC_HAS_BIOMES
-        bio_first = cm.biomes[b_base]
-        bio_uni = true
-        let bi: u64 = 1u64
-        while bi < SECTION_BIOME_COUNT {
-            if cm.biomes[b_base + bi] != bio_first {
-                bio_uni = false
-                break
+        if bmp == WM_NONE_U32 {
+            bio_first = cm.uniform_biome[su]
+            bio_uni = true
+        } else {
+            bio_first = cm.biomes[b_base]
+            bio_uni = true
+            let bi: u64 = 1u64
+            while bi < SECTION_BIOME_COUNT {
+                if cm.biomes[b_base + bi] != bio_first {
+                    bio_uni = false
+                    break
+                }
+                bi += 1u64
             }
-            bi += 1u64
         }
         if bio_uni {
             sec_flags = sec_flags | wire.MCS1_SEC_UNIFORM_BIOME

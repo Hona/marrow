@@ -362,7 +362,7 @@ pub struct WorldMirror {
 }
 
 /// Constructs an empty `WorldMirror` with default initial chunk-section capacity
-/// (growing automatically up to `MAX_SECTIONS = 131,072` as sections load).
+/// (growing automatically up to `MAX_SECTIONS = 131,072` as sections load; adjustable via `set_max_sections`).
 pub fn WorldMirror.new() -> WorldMirror {
     WorldMirror {
         chunks: ChunkMirror.new(),

@@ -410,8 +410,6 @@ priv const ING_OUT_INVALID: u8 = 0u8
 priv const ING_OUT_APPLIED: u8 = 1u8
 priv const ING_OUT_EVICTED: u8 = 2u8
 priv const ING_OUT_DROPPED: u8 = 3u8
-priv const CHUNK_MIRROR_FULL_WARN_INTERVAL: u64 = 1024u64
-
 @derive(Copy, Eq)
 priv struct IngApplyResult {
     pub outcome: u8
@@ -430,17 +428,6 @@ priv fn ing_zero_key() -> world_mirror.SectionKey {
     world_mirror.SectionKey { dim: 0i32, sx: 0i32, sy: 0i32, sz: 0i32 }
 }
 
-priv fn ing_should_warn_full(evicted: u64, dropped: u64, was_evicted: bool) -> bool {
-    if was_evicted && evicted == 1u64 {
-        return true
-    }
-    if !was_evicted && dropped == 1u64 {
-        return true
-    }
-    let total: u64 = if evicted > std.u64.MAX - dropped { std.u64.MAX } else { evicted + dropped }
-    total > 0u64 && (total % CHUNK_MIRROR_FULL_WARN_INTERVAL) == 0u64
-}
-
 priv fn ing_format_full_warning(cm: world_mirror.ChunkMirror, res: IngApplyResult) -> str {
     let count: u64 = world_mirror.section_count(cm)
     let max_cap: u64 = world_mirror.section_max_capacity(cm)
@@ -448,9 +435,54 @@ priv fn ing_format_full_warning(cm: world_mirror.ChunkMirror, res: IngApplyResul
     let dropped: u64 = world_mirror.section_dropped_count(cm)
     if res.outcome == ING_OUT_EVICTED {
         let v: world_mirror.SectionKey = res.victim
-        "ChunkMirror is full (${count}/${max_cap} sections, MAX_SECTIONS=${world_mirror.MAX_SECTIONS}); evicted farthest section (${v.dim},${v.sx},${v.sy},${v.sz}) for (${res.dim},${res.sx},${res.sy},${res.sz}) (evicted=${evicted}, dropped=${dropped})"
+        "ChunkMirror is full (${count}/${max_cap} sections); evicted farthest section (${v.dim},${v.sx},${v.sy},${v.sz}) for (${res.dim},${res.sx},${res.sy},${res.sz}) (evicted=${evicted}, dropped=${dropped}); further events are suppressed until recovery (raise with -Dmarrow.chunk_mirror.max_sections=<N>)"
     } else {
-        "ChunkMirror is full (${count}/${max_cap} sections, MAX_SECTIONS=${world_mirror.MAX_SECTIONS}); dropped incoming section (${res.dim},${res.sx},${res.sy},${res.sz}) (evicted=${evicted}, dropped=${dropped})"
+        "ChunkMirror is full (${count}/${max_cap} sections); dropped incoming section (${res.dim},${res.sx},${res.sy},${res.sz}) (evicted=${evicted}, dropped=${dropped}); further events are suppressed until recovery (raise with -Dmarrow.chunk_mirror.max_sections=<N>)"
+    }
+}
+
+priv fn ing_format_full_recovery(cm: world_mirror.ChunkMirror, ep_evicted: u64, ep_dropped: u64) -> str {
+    let count: u64 = world_mirror.section_count(cm)
+    let max_cap: u64 = world_mirror.section_max_capacity(cm)
+    let evicted: u64 = world_mirror.section_evicted_count(cm)
+    let dropped: u64 = world_mirror.section_dropped_count(cm)
+    "ChunkMirror recovered (${count}/${max_cap} sections; episode_evicted=${ep_evicted}, episode_dropped=${ep_dropped}, evicted=${evicted}, dropped=${dropped})"
+}
+
+priv fn ing_emit_full_diag(diag_ring_addr: u64, mut warn_logs: Vec<str>, move msg: str) needs { sys.SysC } {
+    if diag_ring_addr != 0u64 {
+        let _d: bool = dual_ring_diag_push(
+            diag_ring_addr,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "CHUNK_MIRROR_FULL",
+            msg,
+        )
+    }
+    warn_logs.push(move msg)
+}
+
+priv fn ing_record_full_event(
+    mut cm: world_mirror.ChunkMirror,
+    res: IngApplyResult,
+    diag_ring_addr: u64,
+    mut warn_logs: Vec<str>,
+) needs { sys.SysC } {
+    let was_ev: bool = res.outcome == ING_OUT_EVICTED
+    if world_mirror.begin_overflow_episode(mut cm, was_ev) {
+        let msg: str = ing_format_full_warning(cm, res)
+        ing_emit_full_diag(diag_ring_addr, mut warn_logs, move msg)
+    }
+}
+
+priv fn ing_maybe_emit_full_recovery(
+    mut cm: world_mirror.ChunkMirror,
+    diag_ring_addr: u64,
+    mut warn_logs: Vec<str>,
+) needs { sys.SysC } {
+    if world_mirror.finish_overflow_episode(mut cm) is .Some((ep_ev, ep_dr)) {
+        let msg: str = ing_format_full_recovery(cm, ep_ev, ep_dr)
+        ing_emit_full_diag(diag_ring_addr, mut warn_logs, move msg)
     }
 }
 
@@ -608,6 +640,10 @@ priv fn ing_apply_record(
     if !world_mirror.is_section_loaded(cm, dim, sx, sy, sz)
         && world_mirror.section_count(cm) >= world_mirror.section_max_capacity(cm)
     {
+        if world_mirror.section_count(cm) > world_mirror.section_max_capacity(cm) {
+            world_mirror.record_section_dropped(mut cm)
+            return ing_result(ING_OUT_DROPPED, dim, sx, sy, sz, zk)
+        }
         let incoming: world_mirror.SectionKey = world_mirror.SectionKey { dim: dim, sx: sx, sy: sy, sz: sz }
         let skip_scan: bool = if last_dropped is .Some(prev_d) {
             world_mirror.section_is_at_least_as_far(incoming, prev_d, anchors)
@@ -850,6 +886,7 @@ priv fn drain_chunk_ingest_ring_inner(
     unloaded_terrain = false
     let (ok, cap, head, tail): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, max_records)
     if !ok {
+        ing_maybe_emit_full_recovery(mut cm, diag_ring_addr, mut warn_logs)
         return 0u32
     }
     let queue_terrain: bool = forward_terrain && rt_gl_aux_terrain_ingest_ready()
@@ -862,6 +899,7 @@ priv fn drain_chunk_ingest_ring_inner(
     let consumed: u32 = 0u32
     let applied: u32 = 0u32
     let wrapped: bool = false
+    let saw_overflow: bool = false
     let last_dropped: Option<world_mirror.SectionKey> = .None
     while consumed < max_records && tail < head {
         let rec_len: u64 = ing_ring_read_next_record(ring_addr, cap, head, mut tail, mut wrapped, mut rec_buf)
@@ -883,22 +921,8 @@ priv fn drain_chunk_ingest_ring_inner(
             break
         }
         if res.outcome == ING_OUT_EVICTED || res.outcome == ING_OUT_DROPPED {
-            let was_ev: bool = res.outcome == ING_OUT_EVICTED
-            let ev_cnt: u64 = world_mirror.section_evicted_count(cm)
-            let dr_cnt: u64 = world_mirror.section_dropped_count(cm)
-            if ing_should_warn_full(ev_cnt, dr_cnt, was_ev) {
-                let msg: str = ing_format_full_warning(cm, res)
-                if diag_ring_addr != 0u64 {
-                    let _d: bool = dual_ring_diag_push(
-                        diag_ring_addr,
-                        DIAG_SEV_WARN,
-                        DIAG_NO_MOD_SLOT,
-                        "CHUNK_MIRROR_FULL",
-                        msg,
-                    )
-                }
-                warn_logs.push(move msg)
-            }
+            saw_overflow = true
+            ing_record_full_event(mut cm, res, diag_ring_addr, mut warn_logs)
         }
         if res.outcome != ING_OUT_DROPPED {
             if queue_terrain {
@@ -909,6 +933,9 @@ priv fn drain_chunk_ingest_ring_inner(
         tail += rec_len
         sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
         consumed += 1u32
+    }
+    if !saw_overflow {
+        ing_maybe_emit_full_recovery(mut cm, diag_ring_addr, mut warn_logs)
     }
     applied
 }
@@ -6677,6 +6704,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_AGENT_HOST_SYNTH_INPUT
         || key == CFG_AGENT_WORLD_PROBE_JSON
         || key == CFG_LOG_LEVEL
+        || key == CFG_CHUNK_MIRROR_MAX_SECTIONS
         || key == CFG_BLOODSTREAM_GPU_STATS
         || key == CFG_BLOODSTREAM_LOOKS_LIST
         || key == CFG_BLOODSTREAM_ZIPS_LIST
@@ -10318,6 +10346,14 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     if !core_sl56[0u64].host_svc_caps_explicit {
         core_sl56[0u64].host_svc_caps_mask = rt_default_host_svc_caps(core_sl56[0u64].host_flags)
     }
+    if !core_sl56[0u64].chunk_mirror_max_explicit {
+        let def_cm_cap: u64 = if (core_sl56[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+            world_mirror.DEFAULT_SERVER_MAX_SECTIONS
+        } else {
+            world_mirror.MAX_SECTIONS
+        }
+        let _cm_ok: bool = world_mirror.set_max_sections(mut core_sl56[0u64].world_mirror.chunks, def_cm_cap)
+    }
     core_sl56[0u64].gl_loader = gl_loader
     core_sl56[0u64].gl_attempted = false
     core_sl56[0u64].gl_ready = false
@@ -10754,6 +10790,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].pending_server_events.clear()
     core_sl59[0u64].host_svc_caps_mask = abi_vtable.SVC_ALL_MASK
     core_sl59[0u64].host_svc_caps_explicit = false
+    core_sl59[0u64].chunk_mirror_max_explicit = false
     core_sl59[0u64].host_sync_call_fn = 0u64
     core_sl59[0u64].world_seed = prim.CANONICAL_SEED
     core_sl59[0u64].world_seed_explicit = false
@@ -10822,6 +10859,11 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     marrow.sim_container_clear_all_locked(mut b_sl62[0u64].sim)
     world_mirror.sense_clear(mut b_sl62[0u64].world_mirror.senses)
     world_mirror.sense_clear(mut core_sl59[0u64].world_mirror.senses)
+    if core_sl59[0u64].world_borrowed_to_bridge {
+        let _cm_rst: bool = world_mirror.set_max_sections(mut b_sl62[0u64].world_mirror.chunks, world_mirror.MAX_SECTIONS)
+    } else {
+        let _cm_rst: bool = world_mirror.set_max_sections(mut core_sl59[0u64].world_mirror.chunks, world_mirror.MAX_SECTIONS)
+    }
     b_sl62[0u64].host_sync_call_fn = 0u64
     b_sl62[0u64].frame_addr = 0u64
     b_sl62[0u64].is_headless_sim = true
@@ -13889,6 +13931,35 @@ priv fn rt_apply_shader_block_states_region(
     true
 }
 
+priv fn rt_apply_chunk_mirror_max_sections(
+    mut core: RuntimeCore,
+    val: str,
+) -> bool needs { RtC } {
+    let .Some(parsed) = parse_u32_strict(val.trim()) else {
+        return false
+    }
+    let cap: u64 = parsed.to_u64()
+    if cap < world_mirror.MIN_CONFIGURABLE_SECTIONS || cap > world_mirror.MAX_CONFIGURABLE_SECTIONS {
+        return false
+    }
+    if core.world_borrowed_to_bridge {
+        let bh: u64 = bridge_handle()
+        if bh == 0u64 {
+            return false
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if !world_mirror.set_max_sections(mut b_sl[0u64].world_mirror.chunks, cap) {
+            return false
+        }
+    } else if !world_mirror.set_max_sections(mut core.world_mirror.chunks, cap) {
+        return false
+    }
+    core.chunk_mirror_max_explicit = true
+    true
+}
+
 priv fn rt_apply_block_facts_region(
     mut core: RuntimeCore,
     val: str,
@@ -14503,6 +14574,8 @@ priv fn apply_config_inner(
     } else if key == CFG_LOG_LEVEL {
         core.mod_log_min_level = rt_parse_mod_log_level(val)
         return 0i32
+    } else if key == CFG_CHUNK_MIRROR_MAX_SECTIONS {
+        return if rt_apply_chunk_mirror_max_sections(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_AGENT_WORLD_PROBE_JSON {
         return if agent.set_world_probe_json(mut core.agent, val) { 0i32 } else { -2i32 }
     } else if key == CFG_AGENT_ASSET_RELOAD_RESULT {

@@ -330,3 +330,17 @@ Voice chat and streaming audio mods can add `.AudioTick` to `hooks: [...]` in `m
 Marrow mirrors up to **1,024** simultaneous players (`world_mirror.MAX_PLAYERS` in Blood and `PlayerInvSync.MAX_PLAYERS` in Java). Both tables start at `64` slots and double on demand up to `1,024`, so small servers pay no extra heap memory, and live `MEM1` snapshots split across multiple `64 KiB` frames on the `2 MiB` `marrow.entity_mirror_ring` when more than `435` players are online.
 
 If a server or client world has more than `1,024` players, extra players are omitted from the mirror: `WorldRead.player_list` leaves them out, `WorldRead.player_slot_get` returns an empty stack, and `WorldWrite.set_player_slot` and other mirrored player actions return `false`. Marrow emits an edge-triggered `PLAYER_MIRROR_FULL` `WARN` diagnostic when overflow starts, when a new peak count is reached, and once more with a summary when the count drops back to `1,024` or fewer (no per-tick log spam).
+
+## Chunk mirror limit {#chunk-mirror-limit}
+
+Marrow mirrors loaded `16x16x16` chunk sections across all dimensions in one grow-on-demand table (`world_mirror.ChunkMirror`, kept in sync with `ChunkIngestQueue`). It starts at `64` slots, so small servers pay no extra RAM.
+
+| Host mode | Default cap | Approx. Overworld coverage |
+|---|---|---|
+| Client / singleplayer | `131,072` sections | Full render distance 32 (`101,400` sections) plus headroom |
+| Dedicated server | `524,288` sections | About 49 spread-out players at view distance 10 (`10,584` sections each) |
+
+- **Operator override:** Pass `-Dmarrow.chunk_mirror.max_sections=<N>` with an integer in `1024..2097152` (up to about 198 spread-out Overworld players at view distance 10). Invalid or out-of-range values are rejected with `CONFIG_BAD_CHUNK_MIRROR_MAX_SECTIONS` and leave the default cap in place.
+- **Compact uniform sections:** Uniform block-state, block-light, sky-light, biome, and opacity planes use zero pooled pages (`134 B` total per slot at power-of-two capacity, including index and column tables). Real sky light (such as `0` in cave air vs `15` above terrain), block light, and 3D quart biomes are always preserved losslessly, and each section keeps a 1:1 slot so host and native accounting never drift when air is edited into blocks.
+- **Eviction and `WorldRead.is_loaded`:** When the mirror reaches its cap, the host evicts and defers the columns farthest from any player, **force-loaded columns last**, and re-sends them when room opens or a player returns. Held-back columns return `false` from `WorldRead.is_loaded` (and `0` from `WorldRead.get_block`) until re-admitted; telling "loaded but not mirrored" apart from "unloaded" is deferred to a separate additive SDK query.
+- **Diagnostics:** `CHUNK_MIRROR_FULL` is edge-triggered. Marrow logs one `WARN` when an eviction or deferral episode starts, stays quiet while pressure continues, and logs one recovery summary with episode totals once pressure clears.

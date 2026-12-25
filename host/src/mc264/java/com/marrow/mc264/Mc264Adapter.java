@@ -782,7 +782,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private float pendingTurnDpitch;
     private final java.util.concurrent.ConcurrentHashMap<java.util.UUID, Long> pendingHandshakes =
         new java.util.concurrent.ConcurrentHashMap<>();
-    private final ChunkIngestQueue chunkIngestQueue = new ChunkIngestQueue();
+    private final ChunkIngestQueue chunkIngestQueue;
+    private final ChunkIngestQueue.OverflowTracker chunkMirrorOverflow = new ChunkIngestQueue.OverflowTracker();
     // Lock-free fast-path guard: stays false until a chunk event is actually enqueued.
     private volatile boolean chunkIngestTouched;
     // Tracks server-side isTerrainIngestActive() to backfill loaded chunks on false -> true.
@@ -800,10 +801,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final byte[] chunkSkyScratch = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
     private final int[] chunkBiomesScratch = new int[ChunkIngestBridge.BIOME_COUNT];
     private volatile ClientLevel lastClientLevel;
-    private static final long CHUNK_MIRROR_WARN_COLUMN_INTERVAL = 64L;
     private volatile boolean warnedChunkStateOverflow;
     private volatile boolean warnedChunkQueueOverflow;
-    private volatile long lastWarnedMirrorBudgetEvents;
     private static final int MAX_PENDING_CHUNK_GEN = 8_192;
     private static final int MAX_DEFERRED_CHUNK_GEN_WRITES = 65_536;
     private static final int MAX_STOP_COMMANDS = 65_536;
@@ -829,6 +828,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public Mc264Adapter(HostCoreRuntime runtime) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
+        this.chunkIngestQueue = ChunkIngestQueue.forMirrorBudget(this.runtime.chunkMirrorMaxSections());
         this.audio = new MarrowOpenAlAudio(this.runtime);
         this.worldBridge = this.runtime.isDedicatedServer() ? null : new RenderpearlWorldBridge();
         this.clientRecipes = this.runtime.isDedicatedServer() ? null : new Mc264ClientRecipes();
@@ -6871,6 +6871,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             clientRecipes.clear(runtime);
         }
         chunkIngestQueue.reset();
+        chunkMirrorOverflow.reset();
         localCrosshair = CrosshairSnapshot.NONE;
         lastMenuInstance = null;
         if (!runtime.isDedicatedServer()) {
@@ -9385,9 +9386,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.drawerCursorOwned = false;
         ad.textInputScreen = null;
         ad.chunkIngestQueue.reset();
+        ad.chunkMirrorOverflow.reset();
         ad.chunkIngestTouched = false;
         ad.serverTerrainIngestWasActive = false;
-        ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.lastClientLevel = null;
         ad.clientSenses.clear();
         if (ad.playerTab != null) {
@@ -10345,9 +10346,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.resetChunkGenState();
         ad.serverLevelLoading = true;
         ad.chunkIngestQueue.reset();
+        ad.chunkMirrorOverflow.reset();
         ad.chunkIngestTouched = false;
         ad.serverTerrainIngestWasActive = false;
-        ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.resetDynamicRegistryIdsLocal();
         Mc264WorldgenAdditions.apply(srv, ad.runtime.getVirtualPack(), ad.runtime.diagnostics());
         ad.runtime.onBeforeWorldLoad();
@@ -10720,6 +10721,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 return true;
             }
             this.chunkIngestTouched = true;
+            syncChunkMirrorBudget();
             boolean ingested = chunkIngestQueue.writeColumnNowFlagged(
                 ring,
                 dim,
@@ -11481,6 +11483,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.lastMenuInstance = null;
                 ad.runtime.onDisconnect();
                 ad.chunkIngestQueue.unloadAllTracked();
+                ad.chunkMirrorOverflow.resetEpisode(ad.chunkIngestQueue);
                 ad.drainChunkUnloadsOnly();
             }
         } else if (newLevel != prev) {
@@ -11698,21 +11701,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return forcedColumnsFromSets(dims, sets, count);
     }
 
-    void warnIfChunkMirrorBudgetHit(ChunkIngestQueue queue) {
-        long evicted = queue.evictedColumns();
-        long deferred = queue.deferredEvents();
-        long total = evicted + deferred;
-        long prev = this.lastWarnedMirrorBudgetEvents;
-        if (total > 0L && (prev == 0L || total - prev >= CHUNK_MIRROR_WARN_COLUMN_INTERVAL)) {
-            this.lastWarnedMirrorBudgetEvents = total;
-            String msg = "Chunk mirror reached its "
-                + ChunkIngestQueue.DEFAULT_MAX_MIRROR_SECTIONS
-                + "-section budget (resident=" + queue.emittedSectionCount()
-                + ", evictedColumns=" + evicted
-                + ", deferredColumns=" + queue.deferredColumnCount()
-                + "); farthest columns are held and re-sent when room opens or a player returns";
-            runtime.diagnostics().warn("CHUNK_MIRROR_FULL", msg);
+    void syncChunkMirrorBudget() {
+        int want = runtime.chunkMirrorMaxSections();
+        if (chunkIngestQueue.maxMirrorSections() != want) {
+            chunkIngestQueue.setMaxMirrorSections(want);
         }
+    }
+
+    int chunkMirrorBudget() {
+        return chunkIngestQueue.maxMirrorSections();
+    }
+
+    void warnIfChunkMirrorBudgetHit(ChunkIngestQueue queue) {
+        chunkMirrorOverflow.observe(queue, runtime.diagnostics());
     }
 
     private void enqueueServerChunkForIngest(int dim, LevelChunk chunk) {
@@ -11759,17 +11760,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             if (runtime.chunkIngestRingIfAllocated() == null) {
                 chunkIngestQueue.reset();
+                chunkMirrorOverflow.reset();
                 chunkIngestTouched = false;
             } else {
                 drainChunkUnloadsOnly();
             }
             return;
         }
+        syncChunkMirrorBudget();
         if (!serverTerrainIngestWasActive && serverWorldLoaded) {
             serverTerrainIngestWasActive = true;
             scanLoadedServerChunksForIngest(srv);
         }
         if (chunkIngestQueue.isIdle() && chunkIngestQueue.deferredColumnCount() == 0) {
+            if (chunkMirrorOverflow.isOverflowing()) {
+                warnIfChunkMirrorBudgetHit(chunkIngestQueue);
+            }
             return;
         }
         OffHeapRegion ring = chunkIngestRingForDrain(true);
@@ -11819,13 +11825,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             if (runtime.chunkIngestRingIfAllocated() == null) {
                 chunkIngestQueue.reset();
+                chunkMirrorOverflow.reset();
                 chunkIngestTouched = false;
             } else {
                 drainChunkUnloadsOnly();
             }
             return;
         }
+        syncChunkMirrorBudget();
         if (chunkIngestQueue.isIdle() && chunkIngestQueue.deferredColumnCount() == 0) {
+            if (chunkMirrorOverflow.isOverflowing()) {
+                warnIfChunkMirrorBudgetHit(chunkIngestQueue);
+            }
             return;
         }
         OffHeapRegion ring = chunkIngestRingForDrain(true);
@@ -12908,6 +12919,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clearServerWorldMetaOnStop();
             ad.serverTerrainIngestWasActive = false;
             ad.chunkIngestQueue.unloadAllTracked();
+            ad.chunkMirrorOverflow.resetEpisode(ad.chunkIngestQueue);
             ad.pendingHandshakes.clear();
             ad.transientAliases.clear(false);
             ad.transientAliasFullWarned = false;

@@ -54,6 +54,8 @@ java -Xss8m --enable-native-access=ALL-UNNAMED -javaagent:marrow-agent-core.jar 
   -jar server.jar nogui
 ```
 
+Dedicated servers default to a grow-on-demand chunk mirror cap of `524,288` sections (about 49 spread-out Overworld players at view distance 10). Large servers can raise or lower it with `-Dmarrow.chunk_mirror.max_sections=<1024..2097152>`.
+
 ## 4. Scaffold, test, and fuse a mod {#scaffold}
 
 Create a starter mod with `marrow new`, test it directly in memory with `SimHost` and `@budget(max_heap_allocs: 0)` (no Minecraft launch required), and compile it into a BLAKE3-verified `.clot` image. Both `marrow test` and `marrow fuse --compile` work out-of-tree by passing `--sdk <dir>` or setting `MARROW_SDK` (they also check `$LOCALAPPDATA\marrow\sdk` on Windows, `$HOME/.local/share/marrow/sdk` on macOS/Linux, or an enclosing workspace checkout).
