@@ -1,7 +1,7 @@
 Package {
     name: "runtime"
     caps: [.Fs, .Clock, .Random]
-    test_caps: [.Env, .Process]
+    test_caps: [.Env, .Process, .Scheduler]
     ffi: Ffi {
         symbols: ["marrow_*", "msys_*", "mrt_*"]
         common: Link {

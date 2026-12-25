@@ -4421,7 +4421,7 @@ public final class Mc264HooksTest {
 
         // Native runtime self-dispatched hooks (excluding tests).
         java.util.regex.Pattern rtDirectDispatch = java.util.regex.Pattern.compile(
-            "\\bdispatch_dynamic_mods(?:_with)?\\s*\\([^)]*\\bwire\\.(HOOK_[A-Z0-9_]+)\\b"
+            "\\b(?:dispatch_dynamic_mods(?:_with)?|rt_dispatch_dyn_boxed)\\s*\\([^)]*\\bwire\\.(HOOK_[A-Z0-9_]+)\\b"
         );
         boolean rtCallsBmodInit = false;
         boolean rtDispatchesConfigReload = false;
