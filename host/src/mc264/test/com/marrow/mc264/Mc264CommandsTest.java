@@ -643,6 +643,32 @@ public final class Mc264CommandsTest {
             mcnt, Set.of("grapple:dash")::contains, Set.<String>of()::contains);
         check(newPart != null && newPart.contains("grapple:spark") && newPart.contains("TBL_PARTICLE"),
             "new TBL_PARTICLE rejected with restart message: " + newPart);
+
+        // Slot-10 MTAG v1 payloads are not MCNT; corrupt MTAG and unknown magic fail closed.
+        byte[] emptyMtag = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0, 0x4741544D).putInt(4, 1).array();
+        byte[] oneTagMtag = ByteBuffer.allocate(48 + 16 + 8).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0, 0x4741544D).putInt(4, 1).putInt(8, 1).putInt(12, 1)
+            .putInt(20, 1).putInt(24, 1).putInt(28, 1).putInt(32, 1).putInt(36, 1)
+            .putLong(48, 0x1234L).putInt(56, 0).putInt(60, 1).putLong(64, 0x5678L).array();
+        byte[] badMtag = java.util.Arrays.copyOf(emptyMtag, 48);
+        badMtag[4] = 2;
+        byte[] truncMtag = java.util.Arrays.copyOf(emptyMtag, 47);
+        check(!Mc264PackLoadHost.hasMcntPayload(null), "hasMcntPayload null=false");
+        check(!Mc264PackLoadHost.hasMcntPayload(new byte[0]), "hasMcntPayload empty=false");
+        check(!Mc264PackLoadHost.hasMcntPayload(emptyMtag), "hasMcntPayload empty MTAG=false");
+        check(!Mc264PackLoadHost.hasMcntPayload(oneTagMtag), "hasMcntPayload non-empty MTAG=false");
+        check(Mc264PackLoadHost.hasMcntPayload(mcnt), "hasMcntPayload MCNT=true");
+        check(Mc264PackLoadHost.hasMcntPayload(badMtag), "hasMcntPayload corrupt MTAG=true");
+        check(Mc264PackLoadHost.hasMcntPayload(truncMtag), "hasMcntPayload truncated MTAG=true");
+        check(Mc264PackLoadHost.hasMcntPayload(new byte[] { 'X', 'Y', 'Z', 'W' }),
+            "hasMcntPayload unknown magic=true");
+        check(Mc264PackLoadHost.findUnsupportedNewEffectOrParticle(
+            emptyMtag, Set.<String>of()::contains, Set.<String>of()::contains) == null,
+            "empty MTAG allowed by effect/particle guard");
+        check(Mc264PackLoadHost.findUnsupportedNewEffectOrParticle(
+            oneTagMtag, Set.<String>of()::contains, Set.<String>of()::contains) == null,
+            "non-empty MTAG allowed by effect/particle guard");
     }
 
     private static void testCommandTreeCodecAndBrigadier() {

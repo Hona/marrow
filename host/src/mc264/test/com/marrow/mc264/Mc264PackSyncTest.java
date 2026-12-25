@@ -269,9 +269,203 @@ public final class Mc264PackSyncTest {
         check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(mixed), Set.of()),
             "mixed .Client+.Both fused clot excluded");
 
+        // Slot 10 (SECT_CONTENT_DEFS) MTAG v1 handling: marrow fuse --compile writes a 48-byte
+        // 0-tag MTAG for zero-MCNT mods. Only valid 0-tag MTAG (or empty MCNT) is retainable.
+        byte[] emptyMtag = buildEmptyMtagV1();
+        byte[] oneTagMtag = buildOneItemTagMtagV1(null);
+        byte[] namedMtag = buildOneItemTagMtagV1("c:ingots/iron".getBytes(StandardCharsets.UTF_8));
+        byte[] customMtag = buildCustomTagMtagV1();
+        byte[] badVerMtag = Arrays.copyOf(emptyMtag, emptyMtag.length);
+        badVerMtag[4] = 2;
+        byte[] truncMtag = Arrays.copyOf(emptyMtag, 47);
+        byte[] trailingMtag = Arrays.copyOf(emptyMtag, 49);
+        byte[] badFlagMtag = Arrays.copyOf(emptyMtag, emptyMtag.length);
+        badFlagMtag[40] = 1 << 4;
+        byte[] emptyCustomFlag = Arrays.copyOf(emptyMtag, emptyMtag.length);
+        emptyCustomFlag[40] = 1 << 2;
+        byte[] badCustomEnd = Arrays.copyOf(emptyMtag, emptyMtag.length);
+        badCustomEnd[44] = 1;
+        byte[] badKindOff0 = Arrays.copyOf(emptyMtag, emptyMtag.length);
+        badKindOff0[16] = 1;
+        byte[] badTagCount = Arrays.copyOf(emptyMtag, emptyMtag.length);
+        badTagCount[8] = 1;
+        byte[] orphanMemberMtag = Arrays.copyOf(emptyMtag, 56);
+        orphanMemberMtag[12] = 1;
+        byte[] unsortedMembers = Arrays.copyOf(oneTagMtag, oneTagMtag.length);
+        ByteBuffer.wrap(unsortedMembers).order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(64, 0x8000_0000_0000_0001L)
+            .putLong(72, 0x10L);
+        byte[] overlappingMembers = buildOverlappingMembersMtagV1();
+        byte[] badUtf8Name = buildOneItemTagMtagV1(new byte[] { 'a', (byte) 0xFF });
+        byte[] newlineName = buildOneItemTagMtagV1("a\nb".getBytes(StandardCharsets.UTF_8));
+        byte[] badSpanName = Arrays.copyOf(namedMtag, namedMtag.length);
+        badSpanName[80] = 1; // name_off != 0
+
+        check(HostCoreRuntime.isValidMtagV1(emptyMtag) && HostCoreRuntime.isEmptyMtagV1(emptyMtag),
+            "48 B empty MTAG v1 valid and empty");
+        check(HostCoreRuntime.isValidMtagV1(oneTagMtag) && !HostCoreRuntime.isEmptyMtagV1(oneTagMtag),
+            "non-empty MTAG v1 (unsigned-sorted members) valid and non-empty");
+        check(HostCoreRuntime.isValidMtagV1(namedMtag) && !HostCoreRuntime.isEmptyMtagV1(namedMtag),
+            "named MTAG v1 valid and non-empty");
+        check(HostCoreRuntime.isValidMtagV1(customMtag) && !HostCoreRuntime.isEmptyMtagV1(customMtag),
+            "custom-registry MTAG v1 valid and non-empty");
+        check(!HostCoreRuntime.isEmptyMtagV1(orphanMemberMtag),
+            "0-tag MTAG with orphan member is not empty");
+        for (byte[] bad : List.of(
+            badVerMtag, truncMtag, trailingMtag, badFlagMtag, emptyCustomFlag,
+            badCustomEnd, badKindOff0, badTagCount, unsortedMembers,
+            overlappingMembers, badUtf8Name, newlineName, badSpanName,
+            new byte[] { 'J', 'U', 'N', 'K' }
+        )) {
+            check(!HostCoreRuntime.isValidMtagV1(bad) && !HostCoreRuntime.isEmptyMtagV1(bad),
+                "corrupt/unknown MTAG rejected (len=" + bad.length + ")");
+        }
+
+        Path bsEmptyMtag = writeClot(dir.resolve("bs-empty-mtag.clot"), 0L,
+            List.of(new ModSpec("bloodstream", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0x01L)),
+            VersionPolicy.FOURCC_BWIN, false, true, emptyMtag);
+        Path clientOneTag = writeClot(dir.resolve("client-one-tag.clot"), 0L,
+            List.of(new ModSpec("ctags", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0L)),
+            0, false, false, oneTagMtag);
+        Path clientOrphan = writeClot(dir.resolve("client-orphan-mtag.clot"), 0L,
+            List.of(new ModSpec("corphan", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0L)),
+            0, false, false, orphanMemberMtag);
+        Path clientBadMtag = writeClot(dir.resolve("client-bad-mtag.clot"), 0L,
+            List.of(new ModSpec("cbad", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0L)),
+            0, false, false, badVerMtag);
+        Path clientTruncMtag = writeClot(dir.resolve("client-trunc-mtag.clot"), 0L,
+            List.of(new ModSpec("ctrunc", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0L)),
+            0, false, false, truncMtag);
+
+        var bsMtagSum = Mc264PackSync.inspectClot(bsEmptyMtag);
+        check(bsMtagSum.hasContentDefs() && !bsMtagSum.hasNonEmptyMcnt(),
+            "48 B empty MTAG sets hasContentDefs=true, hasNonEmptyMcnt=false");
+        check(Mc264PackSync.isRetainableClientOnly(bsMtagSum, Set.of("laserio")),
+            "client-only mod with 48 B empty MTAG retained");
+        check(!HostCoreRuntime.probeClotFile(bsEmptyMtag).hasMcnt(),
+            "probeClotFile treats empty MTAG as hasMcnt=false");
+
+        var oneTagSum = Mc264PackSync.inspectClot(clientOneTag);
+        check(oneTagSum.hasNonEmptyMcnt() && !Mc264PackSync.isRetainableClientOnly(oneTagSum, Set.of()),
+            "client-only mod with non-empty MTAG excluded from retention");
+        check(!HostCoreRuntime.probeClotFile(clientOneTag).hasMcnt(),
+            "probeClotFile treats valid non-empty MTAG as hasMcnt=false");
+
+        check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(clientOrphan), Set.of()),
+            "client-only mod with orphan-member MTAG excluded from retention");
+        check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(clientBadMtag), Set.of()),
+            "client-only mod with corrupt MTAG excluded from retention");
+        check(HostCoreRuntime.probeClotFile(clientBadMtag).hasMcnt(),
+            "probeClotFile fails closed (hasMcnt=true) on corrupt MTAG");
+        check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(clientTruncMtag), Set.of()),
+            "client-only mod with truncated MTAG excluded from retention");
+        check(HostCoreRuntime.probeClotFile(clientTruncMtag).hasMcnt(),
+            "probeClotFile fails closed (hasMcnt=true) on truncated MTAG");
+        check(HostCoreRuntime.probeClotFile(clientWithMcnt).hasMcnt(),
+            "probeClotFile fails closed (hasMcnt=true) on unknown slot-10 magic");
+
+        // Mc264RegistrySwap.parseMcnt and computeCanonicalContentHash treat valid MTAG as empty MCNT.
+        check(Mc264RegistrySwap.parseMcnt(emptyMtag).isEmpty(), "parseMcnt accepts empty MTAG");
+        check(Mc264RegistrySwap.parseMcnt(oneTagMtag).isEmpty(), "parseMcnt accepts non-empty MTAG");
+        check(Mc264RegistrySwap.parseMcnt(namedMtag).isEmpty(), "parseMcnt accepts named MTAG");
+        checkThrows(IllegalArgumentException.class, () -> Mc264RegistrySwap.parseMcnt(badVerMtag),
+            "parseMcnt rejects bad-version MTAG");
+        checkThrows(IllegalArgumentException.class, () -> Mc264RegistrySwap.parseMcnt(truncMtag),
+            "parseMcnt rejects truncated MTAG");
+        checkThrows(IllegalArgumentException.class, () -> Mc264RegistrySwap.parseMcnt(unsortedMembers),
+            "parseMcnt rejects unsorted MTAG");
+        checkThrows(IllegalArgumentException.class, () -> Mc264RegistrySwap.parseMcnt(new byte[] { 1, 2, 3, 4 }),
+            "parseMcnt rejects unknown magic");
+
+        check(Mc264RegistrySwap.computeCanonicalContentHash(List.of(), emptyMtag) == 0L,
+            "canonical hash treats empty MTAG as empty MCNT");
+        check(Mc264RegistrySwap.computeCanonicalContentHash(List.of(), oneTagMtag) == 0L,
+            "canonical hash treats valid non-empty MTAG as empty MCNT");
+        var bothOne = List.of(new Mc264RegistrySwap.ModIdVersion("echo", "0.1.0"));
+        check(Mc264RegistrySwap.computeCanonicalContentHash(bothOne, emptyMtag)
+                == Mc264RegistrySwap.computeCanonicalContentHash(bothOne, new byte[0]),
+            "canonical hash matches between empty MTAG and absent MCNT");
+        check(Mc264RegistrySwap.computeCanonicalContentHash(List.of(), badVerMtag) != 0L,
+            "canonical hash still hashes corrupt MTAG");
+
         check("windows-x86_64".equals(Mc264PackSync.detectHostTarget("Windows 11", "amd64")), "target win x64");
         check("linux-x86_64".equals(Mc264PackSync.detectHostTarget("Linux", "x86_64")), "target linux x64");
         check("macos-arm64".equals(Mc264PackSync.detectHostTarget("Mac OS X", "aarch64")), "target macos arm64");
+    }
+
+    private static byte[] buildEmptyMtagV1() {
+        ByteBuffer bb = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 0x4741544D);
+        bb.putInt(4, 1);
+        return bb.array();
+    }
+
+    private static byte[] buildOneItemTagMtagV1(byte[] nameBytes) {
+        int trailer = nameBytes != null ? 8 + nameBytes.length : 0;
+        ByteBuffer bb = ByteBuffer.allocate(48 + 16 + 16 + trailer).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 0x4741544D);
+        bb.putInt(4, 1);
+        bb.putInt(8, 1); // tag_count
+        bb.putInt(12, 2); // member_count
+        // kind_offs: Block [0,0), Item [0,1), Fluid..Biome [1,1).
+        bb.putInt(16, 0);
+        bb.putInt(20, 0);
+        bb.putInt(24, 1);
+        bb.putInt(28, 1);
+        bb.putInt(32, 1);
+        bb.putInt(36, 1);
+        bb.putInt(40, nameBytes != null ? HostCoreRuntime.MTAG_FLAG_NAMES : 0);
+        bb.putInt(44, 0);
+        // TagDef 0: tag_hash, member_off=0, member_len=2.
+        bb.putLong(48, 0x1122_3344_5566_7788L);
+        bb.putInt(56, 0);
+        bb.putInt(60, 2);
+        // Members strictly ascending as unsigned u64 (second has MSB set).
+        bb.putLong(64, 0x10L);
+        bb.putLong(72, 0x8000_0000_0000_0001L);
+        if (nameBytes != null) {
+            bb.putInt(80, 0);
+            bb.putInt(84, nameBytes.length);
+            bb.position(88);
+            bb.put(nameBytes);
+        }
+        return bb.array();
+    }
+
+    private static byte[] buildCustomTagMtagV1() {
+        ByteBuffer bb = ByteBuffer.allocate(48 + 16 + 8).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 0x4741544D);
+        bb.putInt(4, 1);
+        bb.putInt(8, 1);
+        bb.putInt(12, 1);
+        bb.putInt(40, 1 << 2); // MTAG_FLAG_CUSTOM
+        bb.putInt(44, 1); // custom_end
+        bb.putLong(48, 0xAABB_CCDD_EEFF_0011L);
+        bb.putInt(56, 0);
+        bb.putInt(60, 1);
+        bb.putLong(64, 0x42L);
+        return bb.array();
+    }
+
+    private static byte[] buildOverlappingMembersMtagV1() {
+        ByteBuffer bb = ByteBuffer.allocate(48 + 32 + 8).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 0x4741544D);
+        bb.putInt(4, 1);
+        bb.putInt(8, 2);
+        bb.putInt(12, 1);
+        bb.putInt(20, 2);
+        bb.putInt(24, 2);
+        bb.putInt(28, 2);
+        bb.putInt(32, 2);
+        bb.putInt(36, 2);
+        bb.putLong(48, 1L);
+        bb.putInt(56, 0);
+        bb.putInt(60, 1);
+        bb.putLong(64, 2L);
+        bb.putInt(72, 0);
+        bb.putInt(76, 1);
+        bb.putLong(80, 0x99L);
+        return bb.array();
     }
 
     // -------------------------------------------------------------------------
@@ -1065,6 +1259,27 @@ public final class Mc264PackSyncTest {
             rt.getVirtualPack().clear();
             rt.remountVirtualPackViews();
             check(rt.requiredPackHash() == 0x200L, "remountVirtualPackViews preserves reqHash");
+
+            // Valid MTAG-only slots (empty and non-empty) swap cleanly without native MCNT merge.
+            Path remoteEmptyMtag = writeClot(dir.resolve("remote-empty-mtag.clot"), 0L,
+                List.of(new ModSpec("optic", "0.1.0", Mc264PackSync.SIDE_CLIENT, 1L, 0L)),
+                0, false, false, buildEmptyMtagV1());
+            Path remoteOneTagMtag = writeClot(dir.resolve("remote-one-tag.clot"), 0x250L,
+                List.of(new ModSpec("tagonly", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+                0, false, false, buildOneItemTagMtagV1(null));
+            byte[] mergedMtag = rt.syncMountedClotsAfterPackSwap(List.of(remoteEmptyMtag, remoteOneTagMtag));
+            check(mergedMtag.length == 0, "empty merged MCNT when slots hold only valid MTAG v1");
+            check(rt.requiredPackHash() == 0x250L, "swapped reqHash updated for MTAG-only pack");
+
+            // Corrupt MTAG in slot 10 still fails closed when native QUERY_CLOT_SECTION is unavailable.
+            byte[] badMtag = buildEmptyMtagV1();
+            badMtag[4] = 9;
+            Path remoteBadMtag = writeClot(dir.resolve("remote-bad-mtag.clot"), 0x260L,
+                List.of(new ModSpec("badtag", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+                0, false, false, badMtag);
+            checkThrows(IllegalStateException.class,
+                () -> rt.syncMountedClotsAfterPackSwap(List.of(remoteBadMtag)),
+                "syncMountedClotsAfterPackSwap fails closed on corrupt MTAG");
 
             // Fail closed when a slot has SECT_CONTENT_DEFS and native QUERY_CLOT_SECTION is unavailable.
             checkThrows(IllegalStateException.class,

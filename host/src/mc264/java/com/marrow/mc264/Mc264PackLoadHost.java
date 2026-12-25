@@ -298,7 +298,7 @@ public final class Mc264PackLoadHost {
                 return;
             }
 
-            boolean hasMcnt = mcntRaw != null && mcntRaw.length > 0;
+            boolean hasMcnt = hasMcntPayload(mcntRaw);
             if (hasMcnt) {
                 if (appendDefIdDesync) {
                     int toAbort = stagedSlot;
@@ -785,17 +785,23 @@ public final class Mc264PackLoadHost {
         });
     }
 
+    /** Returns {@code true} when raw slot-10 bytes are non-empty and not a valid {@code MTAG} v1 table. */
+    static boolean hasMcntPayload(byte[] raw) {
+        return raw != null && raw.length > 0 && !HostCoreRuntime.isValidMtagV1(raw);
+    }
+
     /**
      * Checks a raw {@code MCNT} section for brand-new {@code TBL_EFFECT} or {@code TBL_PARTICLE}
      * entries not yet present in the live registries. Returns {@code null} when safe for
-     * {@code APPEND_ONLY}, or a user-facing error message when a restart is required.
+     * {@code APPEND_ONLY} (including valid {@code MTAG} v1 payloads), or a user-facing error
+     * message when a restart is required.
      */
     public static String findUnsupportedNewEffectOrParticle(
         byte[] mcntRaw,
         Predicate<String> hasEffect,
         Predicate<String> hasParticle
     ) {
-        if (mcntRaw == null || mcntRaw.length == 0) {
+        if (!hasMcntPayload(mcntRaw)) {
             return null;
         }
         McntDefs.EffectDef[] effects = McntDefs.parseEffects(mcntRaw);

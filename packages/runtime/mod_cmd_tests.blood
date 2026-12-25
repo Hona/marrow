@@ -243,3 +243,55 @@ test "mod_cmd_local_dev_jobs_q29_q30_and_agent_result" {
         }
     }
 }
+
+priv fn mct_write_slot10_clot(dir: str, name: str, mod_id: str, s10: [u8]) -> str needs { std.sys.Fs } {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _i: u32 = pack.ClotBuilder.add_mod(mut cb, mod_id, "0.1.0", 0u8, 0u64, 0u64)
+    pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_CONTENT_DEFS, 1u32, s10)
+    let raw: Vec<u8> = pack.ClotBuilder.finish(move cb)
+    let p: str = path_join(dir, name)
+    pst_write_file(p, raw.view_of())
+    p
+}
+
+test "mod_cmd_probe_clot_header_hints_slot10_mtag" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-modcmd-mtag-")?
+        let dir: str = td.path().clone()
+        defer {
+            let _ = try { td.close()? } catch { std.sys.IoError { .. } => () }
+        }
+
+        let empty_mtag: Vec<u8> = pst_build_empty_mtag()
+        let one_mtag: Vec<u8> = pst_build_one_item_mtag("", false)
+        let bad_mtag: Vec<u8> = empty_mtag.clone()
+        bad_mtag[4u64] = 2u8
+        let cpb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        cpb.add_block("demo", "stone", test_make_block_def(1.0f32, 0u32))
+        let real_mcnt: Vec<u8> = cpb.finish()
+
+        let h_empty: agent.ClotHeaderHints = rt_probe_clot_header_hints(
+            mct_write_slot10_clot(dir, "empty.clot", "optic", empty_mtag.view_of()))
+        assert !h_empty.has_mcnt && h_empty.mod_id == "optic"
+
+        let h_one: agent.ClotHeaderHints = rt_probe_clot_header_hints(
+            mct_write_slot10_clot(dir, "one.clot", "tagonly", one_mtag.view_of()))
+        assert !h_one.has_mcnt && h_one.mod_id == "tagonly"
+
+        let h_bad: agent.ClotHeaderHints = rt_probe_clot_header_hints(
+            mct_write_slot10_clot(dir, "bad.clot", "badmtag", bad_mtag.view_of()))
+        assert h_bad.has_mcnt
+
+        let h_trunc: agent.ClotHeaderHints = rt_probe_clot_header_hints(
+            mct_write_slot10_clot(dir, "trunc.clot", "truncmtag", empty_mtag.view_of()[0u64..47u64]))
+        assert h_trunc.has_mcnt
+
+        let h_unk: agent.ClotHeaderHints = rt_probe_clot_header_hints(
+            mct_write_slot10_clot(dir, "unk.clot", "unkmagic", "JUNKDATA"))
+        assert h_unk.has_mcnt
+
+        let h_mcnt: agent.ClotHeaderHints = rt_probe_clot_header_hints(
+            mct_write_slot10_clot(dir, "mcnt.clot", "demo", real_mcnt.view_of()))
+        assert h_mcnt.has_mcnt && h_mcnt.mod_id == "demo"
+    }
+}

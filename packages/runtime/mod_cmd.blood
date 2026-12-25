@@ -752,11 +752,11 @@ priv fn mc_probe_clot_fd(fd: std.os.Fd, file_len: u64) -> agent.ClotHeaderHints 
     if !pack.verify_header_only(hdr, file_len) {
         return empty
     }
-    let has_mcnt: bool = clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_CONTENT_DEFS).is_some()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_mcnt: bool = ps_slot10_has_mcnt_fd(fd, hdr, file_len, mut scratch)
     let mod_id: str = ""
     let has_assets: bool = false
     let has_data: bool = false
-    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
 
     if clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_DATA_ARENA) is .Some((arena_off, _ae, arena_len)) {
         if clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_MOD_TABLE) is .Some((mt_off, mt_elems, mt_len)) {

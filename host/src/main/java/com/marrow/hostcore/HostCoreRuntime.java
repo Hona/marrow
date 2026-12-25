@@ -4865,7 +4865,7 @@ public final class HostCoreRuntime {
                 boolean[] flags = probeVfsViewFlags(view);
                 hasAssets = flags[0];
                 hasData = flags[1];
-                hasMcnt = view.contentDefs() != null && view.contentDefs().byteSize() > 0L;
+                hasMcnt = regionMayBeMcnt(view.contentDefs());
                 probed = true;
             } catch (RuntimeException e) {
                 view.close();
@@ -4964,7 +4964,7 @@ public final class HostCoreRuntime {
         }
         try (RandomAccessFile raf = new RandomAccessFile(clotPath.toFile(), "r")) {
             byte[] hdr = ClotReader.readAndVerifyHeader(raf, false);
-            boolean hasMcnt = ClotReader.sectionBound(hdr, SECT_CONTENT_DEFS) != null;
+            boolean hasMcnt = sectionMayBeMcnt(raf, ClotReader.sectionBound(hdr, SECT_CONTENT_DEFS));
             ClotReader.SectionBound arena = ClotReader.sectionBound(hdr, SECT_DATA_ARENA);
             String modId = "";
             boolean hasAssets = false;
@@ -16790,6 +16790,258 @@ public final class HostCoreRuntime {
     private static final int MTAG_V1_VERSION = 1;
     private static final int MTAG_V1_HEADER_BYTES = 48;
     private static final int MTAG_V1_DEF_BYTES = 16;
+    private static final int MTAG_V1_KIND_COUNT = 5;
+    private static final int MTAG_V1_KNOWN_FLAGS = (1 << 0) | (1 << 1) | (1 << 2) | MTAG_FLAG_NAMES;
+
+    /**
+     * Validates an entire {@code MTAG} v1 CSR buffer matching
+     * {@code packages/game/datapack/tags.blood}'s {@code verify_mtag}, rejecting unknown header
+     * flag bits and overlapping member-slice totals so validation stays strictly linear and
+     * allocation-free.
+     */
+    public static boolean isValidMtagV1(byte[] raw) {
+        if (raw == null || !isValidMtagV1Header(raw, raw.length)) {
+            return false;
+        }
+        int tagN = Xxh64.le32(raw, 8);
+        int memN = Xxh64.le32(raw, 12);
+        int memBase = MTAG_V1_HEADER_BYTES + tagN * MTAG_V1_DEF_BYTES;
+        int prevKo = 0;
+        int checkedMembers = 0;
+        for (int k = 0; k < MTAG_V1_KIND_COUNT; k++) {
+            int nextKo = Xxh64.le32(raw, 20 + k * 4);
+            checkedMembers = verifyMtagDefRange(raw, prevKo, nextKo, memN, memBase, checkedMembers);
+            if (checkedMembers < 0) {
+                return false;
+            }
+            prevKo = nextKo;
+        }
+        int flags = Xxh64.le32(raw, 40);
+        if ((flags & MTAG_V1_FLAG_CUSTOM) != 0) {
+            int customEnd = Xxh64.le32(raw, 44);
+            if (verifyMtagDefRange(raw, prevKo, customEnd, memN, memBase, checkedMembers) < 0) {
+                return false;
+            }
+        }
+        if ((flags & MTAG_FLAG_NAMES) != 0) {
+            int spansBase = memBase + memN * 8;
+            int poolBase = spansBase + tagN * 8;
+            int poolLen = raw.length - poolBase;
+            int cursor = 0;
+            for (int i = 0; i < tagN; i++) {
+                int so = spansBase + i * 8;
+                long noff = Integer.toUnsignedLong(Xxh64.le32(raw, so));
+                long nlen = Integer.toUnsignedLong(Xxh64.le32(raw, so + 4));
+                if (noff != cursor || nlen > (long) (poolLen - cursor)) {
+                    return false;
+                }
+                int len = (int) nlen;
+                if (len > 0 && !isValidMtagNameBytes(raw, poolBase + cursor, len)) {
+                    return false;
+                }
+                cursor += len;
+            }
+            if (cursor != poolLen) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Returns {@code true} iff {@code raw} is a valid 48-byte {@code MTAG} v1 buffer carrying zero
+     * tags and zero member hashes (such as the empty tag table emitted by
+     * {@code marrow fuse --compile} for zero-{@code MCNT} mods).
+     */
+    public static boolean isEmptyMtagV1(byte[] raw) {
+        return raw != null
+            && raw.length == MTAG_V1_HEADER_BYTES
+            && isValidMtagV1Header(raw, raw.length)
+            && Xxh64.le32(raw, 8) == 0
+            && Xxh64.le32(raw, 12) == 0;
+    }
+
+    private static boolean isValidMtagV1Header(byte[] hdr, long totalLen) {
+        if (hdr == null || hdr.length < MTAG_V1_HEADER_BYTES || totalLen < MTAG_V1_HEADER_BYTES) {
+            return false;
+        }
+        if (Xxh64.le32(hdr, 0) != MTAG_V1_MAGIC || Xxh64.le32(hdr, 4) != MTAG_V1_VERSION) {
+            return false;
+        }
+        int flags = Xxh64.le32(hdr, 40);
+        if ((flags & ~MTAG_V1_KNOWN_FLAGS) != 0) {
+            return false;
+        }
+        long tagN = Integer.toUnsignedLong(Xxh64.le32(hdr, 8));
+        long memN = Integer.toUnsignedLong(Xxh64.le32(hdr, 12));
+        long avail = totalLen - MTAG_V1_HEADER_BYTES;
+        if (tagN > avail / MTAG_V1_DEF_BYTES) {
+            return false;
+        }
+        long memBase = MTAG_V1_HEADER_BYTES + tagN * MTAG_V1_DEF_BYTES;
+        long rem = totalLen - memBase;
+        if (memN > rem / 8L) {
+            return false;
+        }
+        long memBytes = memN * 8L;
+        if ((flags & MTAG_FLAG_NAMES) == 0) {
+            if (memBytes != rem) {
+                return false;
+            }
+        } else {
+            long afterMem = rem - memBytes;
+            if (tagN > afterMem / 8L) {
+                return false;
+            }
+            if (tagN == 0L && afterMem != 0L) {
+                return false;
+            }
+        }
+        long prevKo = Integer.toUnsignedLong(Xxh64.le32(hdr, 16));
+        if (prevKo != 0L) {
+            return false;
+        }
+        for (int k = 0; k < MTAG_V1_KIND_COUNT; k++) {
+            long nextKo = Integer.toUnsignedLong(Xxh64.le32(hdr, 20 + k * 4));
+            if (nextKo < prevKo || nextKo > tagN) {
+                return false;
+            }
+            prevKo = nextKo;
+        }
+        long customEnd = Integer.toUnsignedLong(Xxh64.le32(hdr, 44));
+        if ((flags & MTAG_V1_FLAG_CUSTOM) == 0) {
+            return prevKo == tagN && customEnd == 0L;
+        }
+        return customEnd > prevKo && customEnd == tagN;
+    }
+
+    private static int verifyMtagDefRange(
+        byte[] raw, int start, int end, int memN, int memBase, int checkedMembers
+    ) {
+        long prevTh = 0L;
+        for (int i = start; i < end; i++) {
+            int off = MTAG_V1_HEADER_BYTES + i * MTAG_V1_DEF_BYTES;
+            long th = Xxh64.le64(raw, off);
+            if (i > start && Long.compareUnsigned(th, prevTh) <= 0) {
+                return -1;
+            }
+            prevTh = th;
+            long mOff = Integer.toUnsignedLong(Xxh64.le32(raw, off + 8));
+            long mLen = Integer.toUnsignedLong(Xxh64.le32(raw, off + 12));
+            if (mOff > memN || mLen > memN - mOff || mLen > memN - checkedMembers) {
+                return -1;
+            }
+            int len = (int) mLen;
+            checkedMembers += len;
+            long prevM = 0L;
+            int base = memBase + (int) mOff * 8;
+            for (int j = 0; j < len; j++) {
+                long mv = Xxh64.le64(raw, base + j * 8);
+                if (j > 0 && Long.compareUnsigned(mv, prevM) <= 0) {
+                    return -1;
+                }
+                prevM = mv;
+            }
+        }
+        return checkedMembers;
+    }
+
+    private static boolean isValidMtagNameBytes(byte[] raw, int off, int len) {
+        int end = off + len;
+        int i = off;
+        while (i < end) {
+            int b0 = raw[i] & 0xFF;
+            if (b0 < 0x80) {
+                if (b0 == 0 || b0 == 10 || b0 == 13) {
+                    return false;
+                }
+                i++;
+            } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+                if (end - i < 2 || (raw[i + 1] & 0xC0) != 0x80) {
+                    return false;
+                }
+                i += 2;
+            } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+                if (end - i < 3) {
+                    return false;
+                }
+                int b1 = raw[i + 1] & 0xFF;
+                int b2 = raw[i + 2] & 0xFF;
+                if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
+                    return false;
+                }
+                if ((b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0)) {
+                    return false;
+                }
+                i += 3;
+            } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+                if (end - i < 4) {
+                    return false;
+                }
+                int b1 = raw[i + 1] & 0xFF;
+                int b2 = raw[i + 2] & 0xFF;
+                int b3 = raw[i + 3] & 0xFF;
+                if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+                    return false;
+                }
+                if ((b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90)) {
+                    return false;
+                }
+                i += 4;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Returns {@code true} when {@code SECT_CONTENT_DEFS} is present and is not a valid
+     * {@code MTAG} v1 table. Fails closed ({@code true}) on {@code MCNT}, corrupt {@code MTAG},
+     * oversized sections, and unknown magic so downstream readers still validate or reject them.
+     */
+    private static boolean sectionMayBeMcnt(RandomAccessFile raf, ClotReader.SectionBound bound)
+        throws IOException {
+        if (bound == null || bound.byteLen <= 0L) {
+            return false;
+        }
+        if (bound.byteLen < MTAG_V1_HEADER_BYTES || bound.byteLen > MAX_QUERY_BYTES) {
+            return true;
+        }
+        byte[] hdr = ClotReader.readFullyAt(raf, bound.offset, MTAG_V1_HEADER_BYTES);
+        if (!isValidMtagV1Header(hdr, bound.byteLen)) {
+            return true;
+        }
+        if (bound.byteLen == MTAG_V1_HEADER_BYTES) {
+            return false;
+        }
+        byte[] raw = ClotReader.readFullyAt(raf, bound.offset, (int) bound.byteLen);
+        return !isValidMtagV1(raw);
+    }
+
+    private static boolean regionMayBeMcnt(OffHeapRegion region) {
+        if (region == null) {
+            return false;
+        }
+        long len = region.byteSize();
+        if (len <= 0L) {
+            return false;
+        }
+        if (len < MTAG_V1_HEADER_BYTES || len > MAX_QUERY_BYTES) {
+            return true;
+        }
+        byte[] hdr = new byte[MTAG_V1_HEADER_BYTES];
+        region.getBytes(0L, hdr, 0, MTAG_V1_HEADER_BYTES);
+        if (!isValidMtagV1Header(hdr, len)) {
+            return true;
+        }
+        if (len == MTAG_V1_HEADER_BYTES) {
+            return false;
+        }
+        byte[] raw = new byte[(int) len];
+        region.getBytes(0L, raw, 0, raw.length);
+        return !isValidMtagV1(raw);
+    }
 
     /**
      * Encodes {@code recipes} into the compact 64-byte-header {@code MRC2} v2 format matching
@@ -19516,7 +19768,7 @@ public final class HostCoreRuntime {
             try (RandomAccessFile raf = new RandomAccessFile(clotPath.toFile(), "r")) {
                 byte[] hdr = readAndVerifyHeader(raf, verifyDigest);
                 byte[] headerDigest = Arrays.copyOfRange(hdr, 32, 32 + Blake3.DIGEST_LEN);
-                boolean hasContentDefs = sectionBound(hdr, SECT_CONTENT_DEFS) != null;
+                boolean hasContentDefs = sectionMayBeMcnt(raf, sectionBound(hdr, SECT_CONTENT_DEFS));
                 SectionBound bound = sectionBound(hdr, SECT_BIN_TABLES);
                 if (bound == null) {
                     return new ClotCompatInfo(null, false, headerDigest, hasContentDefs);
