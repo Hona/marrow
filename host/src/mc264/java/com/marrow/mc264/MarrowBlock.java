@@ -61,6 +61,7 @@ import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.level.redstone.Orientation;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -1151,6 +1152,19 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         return protectFromEndPlatform;
     }
 
+    private VoxelShape applyOffset(BlockState state, BlockPos pos, VoxelShape shape) {
+        // Match vanilla SpeleothemBlock and BambooStalkBlock so colliding offset blocks keep
+        // outline and collision aligned with their shifted model; leave non-colliding foliage
+        // (such as tall grass and double plants) on their declared outline box.
+        if (this.hasCollision && state.hasOffsetFunction() && pos != null && !shape.isEmpty()) {
+            Vec3 off = state.getOffset(pos);
+            if (off.x != 0.0 || off.y != 0.0 || off.z != 0.0) {
+                return shape.move(off);
+            }
+        }
+        return shape;
+    }
+
     @Override
     protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext ctx) {
         if (Mc264BlockExtras.hasAnyImitates()) {
@@ -1158,7 +1172,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             if (im != null) return im;
         }
         VoxelShape ov = overrideShapeFor(state);
-        return ov != null ? ov : outlineFor(state);
+        return applyOffset(state, pos, ov != null ? ov : outlineFor(state));
     }
 
     @Override
@@ -1193,7 +1207,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                 if (!this.hasCollision) return Shapes.block();
                 VoxelShape ov = overrideShapeFor(state);
                 VoxelShape base = ov != null ? ov : collisionFor(state);
-                return base.isEmpty() ? Shapes.block() : base;
+                return base.isEmpty() ? Shapes.block() : applyOffset(state, pos, base);
             }
         }
         if (!this.hasCollision) {
@@ -1204,7 +1218,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             if (im != null) return im;
         }
         VoxelShape ov = overrideShapeFor(state);
-        return ov != null ? ov : collisionFor(state);
+        return applyOffset(state, pos, ov != null ? ov : collisionFor(state));
     }
 
     @Override

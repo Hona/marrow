@@ -68,8 +68,17 @@ public final class Mc264CraftBlockOps {
         };
     }
 
-    /** Applies {@code MBLX} properties (push reaction, offset, random ticks, bounce restitution, description override) to {@code props}. */
-    static void applyBlockExtrasProperties(McntDefs.BlockExtras ex, BlockBehaviour.Properties props) {
+    /**
+     * Applies {@code MBLX} properties (push reaction, offset, random ticks, bounce restitution,
+     * description override) to {@code props}. Marks {@link BlockBehaviour.Properties#dynamicShape()}
+     * when {@code offsetType} is {@code XZ} or {@code XYZ} and {@code canCollide} is {@code true},
+     * as required by Minecraft 26.4.1 {@code BlockStateBase.Cache} during {@code initCache()}.
+     */
+    static void applyBlockExtrasProperties(
+        McntDefs.BlockExtras ex,
+        BlockBehaviour.Properties props,
+        boolean canCollide
+    ) {
         if (ex == null || ex.isNone()) return;
         switch (ex.pushReaction()) {
             case McntDefs.PUSH_PULL -> props.pushReaction(PushReaction.PUSH_PULL);
@@ -80,8 +89,14 @@ public final class Mc264CraftBlockOps {
             default -> {}
         }
         switch (ex.offsetType()) {
-            case McntDefs.OFFSET_XZ -> props.offsetType(BlockBehaviour.OffsetType.XZ);
-            case McntDefs.OFFSET_XYZ -> props.offsetType(BlockBehaviour.OffsetType.XYZ);
+            case McntDefs.OFFSET_XZ -> {
+                props.offsetType(BlockBehaviour.OffsetType.XZ);
+                if (canCollide) props.dynamicShape();
+            }
+            case McntDefs.OFFSET_XYZ -> {
+                props.offsetType(BlockBehaviour.OffsetType.XYZ);
+                if (canCollide) props.dynamicShape();
+            }
             default -> {}
         }
         if (ex.hasFlag(McntDefs.MBLX_RANDOM_TICKS)) {
