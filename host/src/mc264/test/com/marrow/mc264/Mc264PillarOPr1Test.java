@@ -250,6 +250,177 @@ public final class Mc264PillarOPr1Test {
         }
     }
 
+    private static void testIssue910TagMatchersAndBlockTypePolicy() {
+        checkEq(9, HostCallCodec.COLL_MATCH_ENTITY_TAG, "COLL_MATCH_ENTITY_TAG");
+        checkEq(10, HostCallCodec.COLL_MATCH_ITEM_TAG, "COLL_MATCH_ITEM_TAG");
+        checkEq(10, HostCallCodec.COLL_MATCH_MAX, "COLL_MATCH_MAX");
+        checkEq(4096, HostCallCodec.COLL_POLICY_MAX_BLOCK_TYPES_PER_SLOT, "COLL_POLICY_MAX_BLOCK_TYPES_PER_SLOT");
+        checkEq(171, HostCallCodec.HC_SET_BLOCK_TYPE_COLLISION_POLICY, "HC_SET_BLOCK_TYPE_COLLISION_POLICY");
+        checkEq(9, HostCallCodec.MBS1_BLOCK_TYPE_POLICY_SET, "MBS1_BLOCK_TYPE_POLICY_SET");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_SET_BLOCK_TYPE_COLLISION_POLICY), "171 is host call op");
+
+        long entTag = Xxh64.hash("example:can_pass_leaves");
+        long itemTag = Xxh64.hash("example:seeds");
+        long leavesA = Xxh64.hash("example:oak_leaves");
+        long leavesB = Xxh64.hash("example:birch_leaves");
+
+        // decodeRules accepts COLL_MATCH_ENTITY_TAG (9) and COLL_MATCH_ITEM_TAG (10) with keyHi == 0,
+        // rejects keyHi != 0 and matchKind == 11.
+        byte[] raw = new byte[HostCallCodec.COLL_RULE_BYTES * 2];
+        raw[0] = (byte) HostCallCodec.COLL_MATCH_ENTITY_TAG;
+        raw[1] = 0;
+        HostCallCodec.putLe64(raw, 16, entTag);
+        raw[24] = (byte) HostCallCodec.COLL_MATCH_ITEM_TAG;
+        raw[25] = 0;
+        HostCallCodec.putLe64(raw, 40, itemTag);
+        Mc264CollisionPolicy.Rule[] dec = Mc264CollisionPolicy.decodeRules(raw, 0, 2);
+        check(dec != null && dec.length == 2, "decode tag rules");
+        checkEq(HostCallCodec.COLL_MATCH_ENTITY_TAG, dec[0].matchKind(), "dec[0] kind");
+        checkEq(entTag, dec[0].keyLo(), "dec[0] keyLo");
+        checkEq(HostCallCodec.COLL_MATCH_ITEM_TAG, dec[1].matchKind(), "dec[1] kind");
+        checkEq(itemTag, dec[1].keyLo(), "dec[1] keyLo");
+
+        HostCallCodec.putLe64(raw, 8, 1L);
+        check(Mc264CollisionPolicy.decodeRules(raw, 0, 2) == null, "reject entity tag keyHi != 0");
+        HostCallCodec.putLe64(raw, 8, 0L);
+        HostCallCodec.putLe64(raw, 32, 1L);
+        check(Mc264CollisionPolicy.decodeRules(raw, 0, 2) == null, "reject item tag keyHi != 0");
+        HostCallCodec.putLe64(raw, 32, 0L);
+        raw[0] = 11;
+        check(Mc264CollisionPolicy.decodeRules(raw, 0, 2) == null, "reject matchKind 11");
+
+        Mc264CollisionPolicy.reset();
+        try {
+            // Host-call validation without a live server.
+            byte[] hcIn = new byte[16];
+            byte[] hcOut = new byte[1];
+            checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+                Mc264CollisionPolicy.handleHostCall(null, HostCallCodec.HC_SET_BLOCK_TYPE_COLLISION_POLICY, hcIn, 15, hcOut, 1),
+                "HC 171 rejects short req");
+            checkEq(HostCallCodec.HC_ERR_TOO_SMALL,
+                Mc264CollisionPolicy.handleHostCall(null, HostCallCodec.HC_SET_BLOCK_TYPE_COLLISION_POLICY, hcIn, 16, hcOut, 0),
+                "HC 171 rejects small out");
+            checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+                Mc264CollisionPolicy.handleHostCall(null, HostCallCodec.HC_SET_BLOCK_TYPE_COLLISION_POLICY, hcIn, 16, hcOut, 1),
+                "HC 171 rejects zero blockHash");
+            HostCallCodec.putLe32(hcIn, 0, -1);
+            HostCallCodec.putLe64(hcIn, 4, leavesA);
+            checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+                Mc264CollisionPolicy.handleHostCall(null, HostCallCodec.HC_SET_BLOCK_TYPE_COLLISION_POLICY, hcIn, 16, hcOut, 1),
+                "HC 171 rejects neg slot");
+            HostCallCodec.putLe32(hcIn, 0, 1);
+            HostCallCodec.putLe32(hcIn, 12, 1);
+            checkEq(1,
+                Mc264CollisionPolicy.handleHostCall(null, HostCallCodec.HC_SET_BLOCK_TYPE_COLLISION_POLICY, hcIn, 16, hcOut, 1),
+                "HC 171 replies 1B without server");
+            checkEq(0, hcOut[0], "HC 171 returns false without server");
+
+            // setPolicyServer rejects invalid tag rules and accepts valid ones without touching MC <clinit>.
+            Mc264CollisionPolicy.Rule[] badTag = {
+                new Mc264CollisionPolicy.Rule(HostCallCodec.COLL_MATCH_ENTITY_TAG, false, 7L, entTag),
+            };
+            check(!Mc264CollisionPolicy.setPolicyServer(1, 1, 0, badTag), "setPolicyServer rejects keyHi != 0");
+            Mc264CollisionPolicy.Rule[] leafRules = {
+                new Mc264CollisionPolicy.Rule(HostCallCodec.COLL_MATCH_ENTITY_TAG, false, 0L, entTag),
+                new Mc264CollisionPolicy.Rule(HostCallCodec.COLL_MATCH_ITEM_TAG, false, 0L, itemTag),
+            };
+            Mc264CollisionPolicy.Rule[] solidRules = {
+                new Mc264CollisionPolicy.Rule(HostCallCodec.COLL_MATCH_ALL, true, 0L, 0L),
+            };
+            check(Mc264CollisionPolicy.setPolicyServer(1, 1, HostCallCodec.COLL_POLICY_DEFAULT_SOLID, leafRules), "set leaf policy");
+            check(Mc264CollisionPolicy.setPolicyServer(1, 2, HostCallCodec.COLL_POLICY_DEFAULT_SOLID, solidRules), "set solid policy");
+            check(Mc264CollisionPolicy.setPolicyServer(2, 1, HostCallCodec.COLL_POLICY_DEFAULT_SOLID, solidRules), "set slot 2 policy");
+
+            check(!Mc264CollisionPolicy.hasAnyBlockPolicies(), "inactive before binding");
+            check(!Mc264CollisionPolicy.setBlockTypePolicyServer(-1, leavesA, 1), "reject neg slot");
+            check(!Mc264CollisionPolicy.setBlockTypePolicyServer(1, 0L, 1), "reject zero hash");
+            check(!Mc264CollisionPolicy.setBlockTypePolicyServer(1, leavesA, 99), "reject unknown policy");
+            check(Mc264CollisionPolicy.setBlockTypePolicyServer(1, leavesA, 0), "idempotent clear when unbound");
+            check(Mc264CollisionPolicy.setBlockTypePolicyServer(1, leavesA, 1), "bind leavesA");
+            check(Mc264CollisionPolicy.hasAnyBlockPolicies(), "active after block-type binding");
+            checkEq(1, Mc264CollisionPolicy.serverBlockTypePolicyCount(), "1 block-type binding");
+
+            // Cross-slot isolation: slot 2 cannot overwrite or clear slot 1's block-type binding.
+            check(!Mc264CollisionPolicy.setBlockTypePolicyServer(2, leavesA, 1), "slot 2 cannot overwrite");
+            check(!Mc264CollisionPolicy.setBlockTypePolicyServer(2, leavesA, 0), "slot 2 cannot clear");
+            check(Mc264CollisionPolicy.setBlockTypePolicyServer(2, leavesB, 1), "slot 2 binds leavesB");
+
+            // Per-position takes precedence over per-block-type default.
+            long p1 = Mc264CollisionPolicy.packPos(3, 70, 3);
+            long p2 = Mc264CollisionPolicy.packPos(4, 70, 3);
+            Mc264CollisionPolicy.Policy lp = Mc264CollisionPolicy.lookupPolicy(false, true, 0, p1, leavesA);
+            check(lp != null && lp.policyId() == 1, "fallback to block-type policy 1");
+            checkEq(1, Mc264CollisionPolicy.setBlockPoliciesServer(1, 0, 2, new long[] { p1 }).length, "bind pos override");
+            lp = Mc264CollisionPolicy.lookupPolicy(false, true, 0, p1, leavesA);
+            check(lp != null && lp.policyId() == 2, "per-position policy 2 overrides block-type");
+            lp = Mc264CollisionPolicy.lookupPolicy(false, true, 0, p2, leavesA);
+            check(lp != null && lp.policyId() == 1, "other pos keeps block-type policy 1");
+            check(Mc264CollisionPolicy.lookupPolicy(false, false, 0, 0L, 0L) == null, "zero hash returns null");
+
+            // Deleting policy 1 clears its block-type binding without touching policy 2 or slot 2.
+            check(Mc264CollisionPolicy.setPolicyServer(1, 1, 0, new Mc264CollisionPolicy.Rule[0]), "delete policy 1");
+            check(Mc264CollisionPolicy.lookupPolicy(false, true, 0, p2, leavesA) == null, "leavesA cleared on policy delete");
+            checkEq(1, Mc264CollisionPolicy.serverBlockTypePolicyCount(), "slot 2 leavesB kept");
+
+            // Per-slot cap (4096), replace at cap, other slot independent, clearSlot releases cap.
+            check(Mc264CollisionPolicy.setPolicyServer(3, 1, 0, solidRules), "slot 3 policy 1");
+            check(Mc264CollisionPolicy.setPolicyServer(3, 2, HostCallCodec.COLL_POLICY_DEFAULT_SOLID, solidRules), "slot 3 policy 2");
+            for (int i = 0; i < HostCallCodec.COLL_POLICY_MAX_BLOCK_TYPES_PER_SLOT; i++) {
+                boolean ok = Mc264CollisionPolicy.setBlockTypePolicyServer(3, 1_000_000L + i, 1);
+                if (!ok) check(false, "slot 3 bind " + i + " failed before cap");
+            }
+            check(!Mc264CollisionPolicy.setBlockTypePolicyServer(3, 2_000_000L, 1), "slot 3 blocked at 4096 cap");
+            check(Mc264CollisionPolicy.setBlockTypePolicyServer(3, 1_000_000L, 2), "slot 3 replace at cap succeeds");
+            check(Mc264CollisionPolicy.setBlockTypePolicyServer(2, 2_000_000L, 1), "slot 2 unaffected by slot 3 cap");
+            // Deleting policy 2 frees 1 slot entry for slot 3.
+            check(Mc264CollisionPolicy.setPolicyServer(3, 2, 0, new Mc264CollisionPolicy.Rule[0]), "slot 3 delete policy 2");
+            check(Mc264CollisionPolicy.setBlockTypePolicyServer(3, 2_000_001L, 1), "slot 3 rebinds after delete freed cap");
+            Mc264CollisionPolicy.clearSlot(null, 3);
+            checkEq(2, Mc264CollisionPolicy.serverBlockTypePolicyCount(), "slot 3 cleared, slot 2's 2 kept");
+            Mc264CollisionPolicy.clearSlot(null, 1);
+            Mc264CollisionPolicy.clearSlot(null, 2);
+            checkEq(0, Mc264CollisionPolicy.serverBlockTypePolicyCount(), "all server type bindings cleared");
+            check(!Mc264CollisionPolicy.hasAnyBlockPolicies(), "inactive after all cleared");
+
+            // MBS1_BLOCK_TYPE_POLICY_SET round-trip + validation + remote cleanup.
+            byte[] pol1 = Mc264CollisionPolicy.encodePolicySet(1, 1, HostCallCodec.COLL_POLICY_DEFAULT_SOLID, leafRules);
+            byte[] pol2 = Mc264CollisionPolicy.encodePolicySet(1, 2, HostCallCodec.COLL_POLICY_DEFAULT_SOLID, solidRules);
+            byte[] bt1 = Mc264CollisionPolicy.encodeBlockTypePolicySet(1, leavesA, 1);
+            checkEq(24, bt1.length, "MBS1_BLOCK_TYPE_POLICY_SET is 24 bytes");
+            check(!Mc264CollisionPolicy.onClientPayload(null, java.util.Arrays.copyOf(bt1, 23)), "reject truncated bt frame");
+            check(!Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeBlockTypePolicySet(-1, leavesA, 1)), "reject neg slot bt frame");
+            check(!Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeBlockTypePolicySet(1, 0L, 1)), "reject zero hash bt frame");
+            check(Mc264CollisionPolicy.onClientPayload(null, pol1), "remote policy 1 with tag rules");
+            check(Mc264CollisionPolicy.onClientPayload(null, pol2), "remote policy 2");
+            check(Mc264CollisionPolicy.onClientPayload(null, bt1), "apply MBS1_BLOCK_TYPE_POLICY_SET");
+            check(Mc264CollisionPolicy.hasAnyBlockPolicies(), "active on remote block-type binding");
+            checkEq(1, Mc264CollisionPolicy.remoteBlockTypePolicyCount(), "1 remote type binding");
+            // Remote per-position overrides remote block-type.
+            check(Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeBlockPolicySet(1, 0, 2, new long[] { p1 }, 0, 1)), "remote pos override");
+            checkEq(2, Mc264CollisionPolicy.lookupPolicy(true, true, 0, p1, leavesA).policyId(), "remote pos precedence");
+            checkEq(1, Mc264CollisionPolicy.lookupPolicy(true, true, 0, p2, leavesA).policyId(), "remote type fallback");
+            // Wrong slot clear is ignored; owning slot clear removes it.
+            check(Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeBlockTypePolicySet(2, leavesA, 0)), "remote wrong-slot clear frame ok");
+            checkEq(1, Mc264CollisionPolicy.remoteBlockTypePolicyCount(), "remote wrong-slot clear ignored");
+            check(Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeBlockTypePolicySet(1, leavesA, 0)), "remote owner clear");
+            checkEq(0, Mc264CollisionPolicy.remoteBlockTypePolicyCount(), "remote type binding cleared");
+            // Empty-rules MBS1_POLICY_SET clears remote type binding too.
+            check(Mc264CollisionPolicy.onClientPayload(null, bt1), "re-apply remote bt1");
+            check(Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodePolicySet(1, 1, 0, new Mc264CollisionPolicy.Rule[0])), "remote delete policy 1");
+            checkEq(0, Mc264CollisionPolicy.remoteBlockTypePolicyCount(), "remote policy delete clears type binding");
+            // MBS1_CLEAR_SLOT and MBS1_RESET_ALL clear remote type bindings.
+            check(Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeBlockTypePolicySet(1, leavesA, 2)), "re-apply slot 1");
+            check(Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeBlockTypePolicySet(2, leavesB, 1)), "apply slot 2");
+            check(Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeClearSlot(1)), "remote clear slot 1");
+            checkEq(1, Mc264CollisionPolicy.remoteBlockTypePolicyCount(), "remote slot 2 kept");
+            check(Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeResetAll()), "remote reset all");
+            checkEq(0, Mc264CollisionPolicy.remoteBlockTypePolicyCount(), "remote reset clears all");
+            check(!Mc264CollisionPolicy.hasAnyBlockPolicies(), "inactive after remote reset");
+        } finally {
+            Mc264BlockExtras.reset();
+        }
+    }
+
     private static void testBlockTintBatch() {
         Mc264MimicModels.reset();
         try {
@@ -709,6 +880,156 @@ public final class Mc264PillarOPr1Test {
                 Mc264CollisionPolicy.resetRemoteClient();
                 checkEq(0, Mc264BlockExtras.remoteLargeImitateCount(), "remote large count 0 after disconnect");
                 check(!Mc264BlockExtras.hasAnyLargeImitates(), "no large imitates remaining");
+
+                // --- Issue #910: unbound-tag safety, PendingTags.apply(), tag reload, and block-type collision ---
+                Mc264CollisionPolicy.reset();
+                long facadeHash = Xxh64.hash("xnet_test:facade");
+                checkEq(facadeHash, facade.blockHash(), "registerBlock populates MarrowBlock.blockHash");
+                check(Mc264CollisionPolicy.isMarrowBlockHash(adapter, facadeHash), "MarrowBlock accepted");
+                check(!Mc264CollisionPolicy.isMarrowBlockHash(adapter, Xxh64.hash("minecraft:stone")), "vanilla stone rejected");
+                check(!Mc264CollisionPolicy.isMarrowBlockHash(adapter, Xxh64.hash("minecraft:oak_leaves")), "vanilla oak_leaves rejected");
+                check(!Mc264CollisionPolicy.isMarrowBlockHash(adapter, Xxh64.hash("example:nope")), "unknown block rejected");
+                check(!Mc264CollisionPolicy.isMarrowBlockHash(adapter, 0L), "zero block hash rejected");
+
+                ResourceKey<Block> paneKey = ResourceKey.create(
+                    net.minecraft.core.registries.Registries.BLOCK,
+                    net.minecraft.resources.Identifier.parse("example:grate_pane"));
+                MarrowBlockBases.MarrowPaneBlock gratePane = new MarrowBlockBases.MarrowPaneBlock(
+                    911, BlockBehaviour.Properties.of().setId(paneKey), rt);
+                net.minecraft.core.Registry.register(BuiltInRegistries.BLOCK, paneKey, gratePane);
+                long paneHash = Xxh64.hash("example:grate_pane");
+                check(Mc264CollisionPolicy.isMarrowBlockHash(adapter, paneHash), "MarrowPaneBlock accepted as MarrowBlockRef");
+
+                net.minecraft.tags.TagKey<net.minecraft.world.entity.EntityType<?>> passLeavesTag =
+                    net.minecraft.tags.TagKey.create(
+                        net.minecraft.core.registries.Registries.ENTITY_TYPE,
+                        net.minecraft.resources.Identifier.parse("example:can_pass_leaves"));
+                net.minecraft.tags.TagKey<net.minecraft.world.entity.EntityType<?>> reloadTag =
+                    net.minecraft.tags.TagKey.create(
+                        net.minecraft.core.registries.Registries.ENTITY_TYPE,
+                        net.minecraft.resources.Identifier.parse("example:reload_pass"));
+                net.minecraft.tags.TagKey<net.minecraft.world.item.Item> seedsTag =
+                    net.minecraft.tags.TagKey.create(
+                        net.minecraft.core.registries.Registries.ITEM,
+                        net.minecraft.resources.Identifier.parse("example:seeds"));
+                long passLeavesHash = Xxh64.hash("example:can_pass_leaves");
+                long reloadHash = Xxh64.hash("example:reload_pass");
+                long seedsHash = Xxh64.hash("example:seeds");
+
+                var beeHolder = BuiltInRegistries.ENTITY_TYPE.get(net.minecraft.resources.Identifier.parse("minecraft:bee")).orElseThrow();
+                var cowHolder = BuiltInRegistries.ENTITY_TYPE.get(net.minecraft.resources.Identifier.parse("minecraft:cow")).orElseThrow();
+                var seedHolder = BuiltInRegistries.ITEM.get(net.minecraft.resources.Identifier.parse("minecraft:wheat_seeds")).orElseThrow();
+                var stoneHolder = BuiltInRegistries.ITEM.get(net.minecraft.resources.Identifier.parse("minecraft:stone")).orElseThrow();
+
+                // Truly unbound MappedRegistry (TagSet.unbound() throws IllegalStateException) and unbound Holder.Reference.
+                MappedRegistry<net.minecraft.world.entity.EntityType<?>> unboundReg = new MappedRegistry<>(
+                    net.minecraft.core.registries.Registries.ENTITY_TYPE,
+                    com.mojang.serialization.Lifecycle.stable());
+                check(Mc264CollisionPolicy.buildTagIndex(unboundReg) == null,
+                    "buildTagIndex returns null on unbound MappedRegistry");
+                var unboundHolder = net.minecraft.core.Holder.Reference.createStandAlone(
+                    unboundReg,
+                    ResourceKey.create(net.minecraft.core.registries.Registries.ENTITY_TYPE,
+                        net.minecraft.resources.Identifier.parse("example:unbound_entity")));
+                check(!Mc264CollisionPolicy.safeHolderIs(unboundHolder, passLeavesTag),
+                    "safeHolderIs returns false on unbound Holder.Reference");
+
+                // Before PendingTags.apply(): bootstrapped all-empty registries must fail closed and not poison cache.
+                check(Mc264CollisionPolicy.buildTagIndex(BuiltInRegistries.ENTITY_TYPE) == null,
+                    "buildTagIndex returns null for all-empty bootstrapped ENTITY_TYPE");
+                check(!Mc264CollisionPolicy.matchesEntityTypeHolderTag(beeHolder, passLeavesHash),
+                    "unbound entity tag fails closed");
+                check(!Mc264CollisionPolicy.matchesItemHolderTag(seedHolder, seedsHash),
+                    "unbound item tag fails closed");
+
+                // Prepare and apply tags; ensure unbound probe did not poison the cache.
+                net.minecraft.core.Registry.PendingTags<net.minecraft.world.entity.EntityType<?>> pendingEnt =
+                    BuiltInRegistries.ENTITY_TYPE.prepareTagReload(
+                        new net.minecraft.tags.TagLoader.LoadResult<>(
+                            net.minecraft.core.registries.Registries.ENTITY_TYPE,
+                            Map.of(passLeavesTag, List.of(beeHolder))));
+                net.minecraft.core.Registry.PendingTags<net.minecraft.world.item.Item> pendingItem =
+                    BuiltInRegistries.ITEM.prepareTagReload(
+                        new net.minecraft.tags.TagLoader.LoadResult<>(
+                            net.minecraft.core.registries.Registries.ITEM,
+                            Map.of(seedsTag, List.of(seedHolder))));
+                // Still before apply(): must remain non-matching and not throw.
+                check(!Mc264CollisionPolicy.matchesEntityTypeHolderTag(beeHolder, passLeavesHash),
+                    "pending entity tag before apply fails closed");
+                check(!Mc264CollisionPolicy.matchesItemHolderTag(seedHolder, seedsHash),
+                    "pending item tag before apply fails closed");
+
+                pendingEnt.apply();
+                pendingItem.apply();
+                check(Mc264CollisionPolicy.matchesEntityTypeHolderTag(beeHolder, passLeavesHash),
+                    "bee matches example:can_pass_leaves after PendingTags.apply");
+                check(!Mc264CollisionPolicy.matchesEntityTypeHolderTag(cowHolder, passLeavesHash),
+                    "cow does not match example:can_pass_leaves");
+                check(!Mc264CollisionPolicy.matchesEntityTypeHolderTag(beeHolder, Xxh64.hash("example:unknown")),
+                    "unknown entity tag fails closed");
+                check(!Mc264CollisionPolicy.matchesEntityTypeHolderTag(beeHolder, 0L),
+                    "zero entity tag hash fails closed");
+                check(Mc264CollisionPolicy.matchesItemHolderTag(seedHolder, seedsHash),
+                    "wheat_seeds matches example:seeds after PendingTags.apply");
+                check(!Mc264CollisionPolicy.matchesItemHolderTag(stoneHolder, seedsHash),
+                    "stone does not match example:seeds");
+                check(!Mc264CollisionPolicy.matchesItemHolderTag(seedHolder, 0L),
+                    "zero item tag hash fails closed");
+
+                // Tag reload: swap membership and add a brand-new tag, then invalidate via onTagsUpdated().
+                BuiltInRegistries.ENTITY_TYPE.prepareTagReload(
+                    new net.minecraft.tags.TagLoader.LoadResult<>(
+                        net.minecraft.core.registries.Registries.ENTITY_TYPE,
+                        Map.of(passLeavesTag, List.of(), reloadTag, List.of(cowHolder)))).apply();
+                Mc264CollisionPolicy.onTagsUpdated();
+                check(!Mc264CollisionPolicy.matchesEntityTypeHolderTag(beeHolder, passLeavesHash),
+                    "bee no longer matches after tag reload");
+                check(Mc264CollisionPolicy.matchesEntityTypeHolderTag(cowHolder, reloadHash),
+                    "cow matches newly added tag after onTagsUpdated");
+
+                // Real MarrowBlock and MarrowPaneBlock getCollisionShape with block-type default + pos precedence.
+                Mc264CollisionPolicy.Rule[] passAll = {
+                    new Mc264CollisionPolicy.Rule(HostCallCodec.COLL_MATCH_ALL, false, 0L, 0L),
+                };
+                Mc264CollisionPolicy.Rule[] solidAll = {
+                    new Mc264CollisionPolicy.Rule(HostCallCodec.COLL_MATCH_ALL, true, 0L, 0L),
+                };
+                check(Mc264CollisionPolicy.setPolicyServer(1, 10, 0, passAll), "bootstrap pass policy");
+                check(Mc264CollisionPolicy.setPolicyServer(1, 11,
+                    HostCallCodec.COLL_POLICY_DEFAULT_SOLID | HostCallCodec.COLL_POLICY_INSET_CONTACT, solidAll),
+                    "bootstrap solid inset policy");
+                check(Mc264CollisionPolicy.setBlockTypePolicyServer(1, facadeHash, 10), "bind facade type default");
+                check(Mc264CollisionPolicy.setBlockTypePolicyServer(1, paneHash, 10), "bind pane type default");
+                check(facadeState.getCollisionShape(serverLevel, facadePos, CollisionContext.empty()).isEmpty(),
+                    "MarrowBlock uses block-type default PASS");
+                check(facadeState.getCollisionShape(serverLevel, otherFacadePos, CollisionContext.empty()).isEmpty(),
+                    "other MarrowBlock pos also uses block-type default PASS");
+                check(gratePane.defaultBlockState().getCollisionShape(serverLevel, facadePos, CollisionContext.empty()).isEmpty(),
+                    "MarrowPaneBlock uses block-type default PASS");
+                // Per-position binding overrides block-type default at facadePos only.
+                checkEq(1, Mc264CollisionPolicy.setBlockPoliciesServer(1, 0, 11, new long[] { facadePos.asLong() }).length,
+                    "bind facadePos override");
+                check(facadeState.getCollisionShape(serverLevel, facadePos, CollisionContext.empty())
+                    == Mc264CollisionPolicy.insetShape(), "per-position overrides block-type default");
+                check(facadeState.getCollisionShape(serverLevel, otherFacadePos, CollisionContext.empty()).isEmpty(),
+                    "otherFacadePos stays on block-type default");
+                // Removing facadePos clears only the per-position override, leaving the block-type default active.
+                Mc264CollisionPolicy.clearPos(serverLevel, 0, facadePos);
+                check(facadeState.getCollisionShape(serverLevel, facadePos, CollisionContext.empty()).isEmpty(),
+                    "clearPos preserves block-type default");
+                // Remote client level uses MBS1_BLOCK_TYPE_POLICY_SET.
+                Mc264CollisionPolicy.reset();
+                check(Mc264CollisionPolicy.onClientPayload(adapter,
+                    Mc264CollisionPolicy.encodePolicySet(1, 10, 0, passAll)), "remote pass policy");
+                check(Mc264CollisionPolicy.onClientPayload(adapter,
+                    Mc264CollisionPolicy.encodeBlockTypePolicySet(1, facadeHash, 10)), "remote facade type default");
+                check(facadeState.getCollisionShape(clientLevel, facadePos, CollisionContext.empty()).isEmpty(),
+                    "remote client MarrowBlock uses MBS1 block-type default PASS");
+                check(!facadeState.getCollisionShape(serverLevel, facadePos, CollisionContext.empty()).isEmpty(),
+                    "server level unaffected by remote-only block-type binding");
+                Mc264CollisionPolicy.resetRemoteClient();
+                check(!facadeState.getCollisionShape(clientLevel, facadePos, CollisionContext.empty()).isEmpty(),
+                    "remote client restored to solid after disconnect");
             } finally {
                 Mc264BlockExtras.reset();
                 rt.shutdown();
@@ -725,6 +1046,7 @@ public final class Mc264PillarOPr1Test {
         testConstantsAndChannel();
         testMbtnParse();
         testCollisionPolicyAndMbs1();
+        testIssue910TagMatchersAndBlockTypePolicy();
         testBlockTintBatch();
         if (hasBootstrapRuntimeDeps()) {
             BootstrapRunner.run();

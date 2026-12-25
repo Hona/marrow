@@ -10121,6 +10121,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_block_collision_policy_locked(mut st.block_policy, slot, dim, policy_id, coords)
         })
     }
+    fn set_block_type_collision_policy(block_hash: u64, policy_id: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_block_type_collision_policy_locked(mut st.block_policy, slot, block_hash, policy_id)
+        })
+    }
     fn set_block_blast_resistance(dim: i32, x: i32, y: i32, z: i32, resistance: f32, flags: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }

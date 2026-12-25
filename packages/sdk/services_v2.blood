@@ -5410,6 +5410,14 @@ pub shareable service WorldWrite {
     /// Auto-cleared when a `MarrowBlock` is removed, on mod disable/quarantine/unload, and on server stop.
     /// Returns the number of positions updated or cleared. Server-only.
     fn set_block_collision_policy(dim: i32, policy_id: u32, coords: [i32]) -> u32
+    /// Binds, replaces, or clears (`policy_id == 0`, idempotent when unbound) a default
+    /// mod-slot-scoped collision policy for a Marrow mod block type (`block_hash = xxh64("ns:path", 0)`,
+    /// `MarrowBlockRef` only, up to `COLL_POLICY_MAX_BLOCK_TYPES_PER_SLOT = 4096` per mod slot).
+    /// Per-position `set_block_collision_policy` bindings take precedence when both are present.
+    /// Another slot cannot overwrite or clear an active binding. Synced to remote clients and
+    /// auto-cleared on policy delete, mod disable/quarantine/unload, disconnect, and server stop.
+    /// Server-only.
+    fn set_block_type_collision_policy(block_hash: u64, policy_id: u32) -> bool
     /// Sets or clears (`resistance < 0.0`) a per-position explosion-resistance override (clamped to
     /// `BLAST_RESISTANCE_MAX = 3_600_000.0`) with optional `BLAST_FLAG_NO_ENTITY_DESTROY` (blocks
     /// Wither, Ender Dragon, and dangerous Wither skull destruction). Auto-cleared on block removal,

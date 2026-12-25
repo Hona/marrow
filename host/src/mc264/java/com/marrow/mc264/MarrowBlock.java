@@ -1272,7 +1272,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     @Override
     protected VoxelShape getCollisionShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext ctx) {
         if (Mc264CollisionPolicy.hasAnyBlockPolicies()) {
-            Mc264CollisionPolicy.Verdict v = Mc264CollisionPolicy.evaluate(level, pos, ctx);
+            Mc264CollisionPolicy.Verdict v = Mc264CollisionPolicy.evaluate(level, pos, this.blockHash, ctx);
             if (v == Mc264CollisionPolicy.Verdict.PASS) return Shapes.empty();
             if (v == Mc264CollisionPolicy.Verdict.SOLID_INSET) return Mc264CollisionPolicy.insetShape();
             if (v == Mc264CollisionPolicy.Verdict.SOLID) {

@@ -19,6 +19,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ButtonBlock;
@@ -48,6 +49,9 @@ import net.minecraft.world.level.block.state.properties.WoodType;
 import net.minecraft.world.level.material.PushReaction;
 import net.minecraft.world.level.redstone.Orientation;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
  * Minimal typed Minecraft {@code 26.4.1} subclasses of vanilla block classes backing {@code MBLB}
@@ -486,6 +490,9 @@ public final class MarrowBlockBases {
     }
 
     static void fireRemoved(HostCoreRuntime runtime, Block self, ServerLevel level, BlockPos pos) {
+        if (level != null && pos != null) {
+            Mc264CollisionPolicy.clearPos(level, Mc264Adapter.dimensionId(level), pos);
+        }
         if (runtime == null) {
             return;
         }
@@ -507,6 +514,20 @@ public final class MarrowBlockBases {
         );
     }
 
+    private static VoxelShape applyCollisionPolicy(
+        Block self, BlockGetter level, BlockPos pos, CollisionContext ctx, VoxelShape base
+    ) {
+        if (!Mc264CollisionPolicy.hasAnyBlockPolicies()) {
+            return base;
+        }
+        Mc264CollisionPolicy.Verdict v = Mc264CollisionPolicy.evaluate(
+            level, pos, Mc264CollisionPolicy.blockHashOf(self), ctx);
+        if (v == Mc264CollisionPolicy.Verdict.PASS) return Shapes.empty();
+        if (v == Mc264CollisionPolicy.Verdict.SOLID_INSET) return Mc264CollisionPolicy.insetShape();
+        if (v == Mc264CollisionPolicy.Verdict.SOLID) return base.isEmpty() ? Shapes.block() : base;
+        return base;
+    }
+
     static final class MarrowFlowerPotBlock extends net.minecraft.world.level.block.FlowerPotBlock implements MarrowBlockRef {
         private final int defId;
         private final HostCoreRuntime runtime;
@@ -515,6 +536,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -549,6 +573,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -583,6 +610,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -617,6 +647,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -651,6 +684,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -690,6 +726,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -724,6 +763,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -763,6 +805,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -802,6 +847,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -841,6 +889,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -880,6 +931,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -914,6 +968,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
             return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
@@ -950,6 +1007,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         Block pairedWallBlock() { return pairedWallBlock; }
         void setPairedWallBlock(Block wall) { this.pairedWallBlock = wall; }
         @Override protected void onPlace(BlockState s, Level l, BlockPos p, BlockState old, boolean m) {
@@ -976,6 +1036,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected void onPlace(BlockState s, Level l, BlockPos p, BlockState old, boolean m) {
             super.onPlace(s, l, p, old, m); applyDefaultSignColor(l, p, s, old, defaultTextColor);
         }
@@ -1001,6 +1064,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         Block pairedWallBlock() { return pairedWallBlock; }
         void setPairedWallBlock(Block wall) { this.pairedWallBlock = wall; }
         @Override protected void onPlace(BlockState s, Level l, BlockPos p, BlockState old, boolean m) {
@@ -1027,6 +1093,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         @Override protected void onPlace(BlockState s, Level l, BlockPos p, BlockState old, boolean m) {
             super.onPlace(s, l, p, old, m); applyDefaultSignColor(l, p, s, old, defaultTextColor);
         }
@@ -1059,6 +1128,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         net.minecraft.resources.Identifier noteBlockSound() { return noteBlockSound; }
         Block pairedWallBlock() { return pairedWallBlock; }
         void setPairedWallBlock(Block wall) { this.pairedWallBlock = wall; }
@@ -1089,6 +1161,9 @@ public final class MarrowBlockBases {
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
         net.minecraft.resources.Identifier noteBlockSound() { return noteBlockSound; }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
             super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);

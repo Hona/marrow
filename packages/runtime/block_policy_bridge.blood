@@ -3,6 +3,7 @@ namespace runtime
 // Runtime bridge for:
 //   - `WorldWrite.set_collision_policy` (`HC_SET_COLLISION_POLICY = 130`)
 //   - `WorldWrite.set_block_collision_policy` (`HC_SET_BLOCK_COLLISION_POLICY = 131`)
+//   - `WorldWrite.set_block_type_collision_policy` (`HC_SET_BLOCK_TYPE_COLLISION_POLICY = 171`)
 //   - `WorldWrite.set_block_blast_resistance` (`HC_SET_BLOCK_BLAST_RESISTANCE = 132`)
 //   - Automatic per-slot cleanup (`HC_BLOCK_POLICY_CLEAR_SLOT = 133`, also clears `set_block_imitate`)
 //   - `Gpu.set_block_tint_batch` (`SYNC_OP_SET_BLOCK_TINT_BATCH = 421`, cleaned via `rt_client_vfx_clear_slot`)
@@ -23,6 +24,8 @@ pub const HC_SET_BLOCK_SHAPE: u32 = 151u32
 pub const HC_ENTITY_SET_CARRIER: u32 = 164u32
 /// Host sync opcode: bind or unbind a vanilla `Creaking` to an `MBLX_HI_CREAKING_HEART` `MarrowBlock`.
 pub const HC_ENTITY_BIND_HOME: u32 = 170u32
+/// Host sync opcode: bind, replace, or clear a per-block-type default selective collision policy.
+pub const HC_SET_BLOCK_TYPE_COLLISION_POLICY: u32 = 171u32
 /// Host sync opcode: set or clear batched client-side per-position `0xRRGGBBAA` block tints.
 pub const SYNC_OP_SET_BLOCK_TINT_BATCH: u32 = 421u32
 
@@ -143,6 +146,7 @@ pub fn rt_is_ww_block_policy_op(op: u32) -> bool {
         || op == marrow.OP_WW_SET_BLOCK_SHAPE
         || op == marrow.OP_WW_ENTITY_SET_CARRIER
         || op == marrow.OP_WW_ENTITY_BIND_HOME
+        || op == marrow.OP_WW_SET_BLOCK_TYPE_COLLISION_POLICY
 }
 
 /// Returns `true` when `op` is `OP_GPU_SET_BLOCK_TINT_BATCH` or `OP_GPU_SET_BLOCK_TINT_LAYER_BATCH`.
@@ -183,6 +187,7 @@ priv fn rtw_set_collision_policy(
         return ok
     }
     if !rt_host_sync_mut_allowed(b) { return false }
+    rt_block_policy_flush_pending(mut b)
     let req: [u8; 784] = [0u8; 784]
     wire.put_u32_le(mut req, 0u64, slot)
     wire.put_u32_le(mut req, 4u64, policy_id)
@@ -237,6 +242,32 @@ priv fn rtw_set_block_collision_policy(
     let n: u32 = wire.get_u32_le(out, 0u64)
     if n > 0u32 && policy_id != 0u32 { rt_block_policy_mark_slot(mut b, slot) }
     n
+}
+
+priv fn rtw_set_block_type_collision_policy(
+    mut b: HostBridge,
+    slot: u32,
+    block_hash: u64,
+    policy_id: u32,
+) -> bool needs { sys.SysC } {
+    if block_hash == 0u64 { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        let ok: bool = marrow.sim_set_block_type_collision_policy_locked(mut b.sim.block_policy, slot, block_hash, policy_id)
+        if ok && policy_id != 0u32 { rt_block_policy_mark_slot(mut b, slot) }
+        return ok
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    rt_block_policy_flush_pending(mut b)
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u32_le(mut req, 0u64, slot)
+    wire.put_u64_le(mut req, 4u64, block_hash)
+    wire.put_u32_le(mut req, 12u64, policy_id)
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, HC_SET_BLOCK_TYPE_COLLISION_POLICY, req, mut out)
+    let ok: bool = rc == 1i32 && out[0u64] == 1u8
+    if ok && policy_id != 0u32 { rt_block_policy_mark_slot(mut b, slot) }
+    ok
 }
 
 priv fn rtw_set_block_blast_resistance(
@@ -372,7 +403,7 @@ priv fn rtw_entity_set_carrier(
 }
 
 /// Raw-pointer dispatcher for `OP_WW_SET_COLLISION_POLICY`, `OP_WW_SET_BLOCK_COLLISION_POLICY`,
-/// `OP_WW_SET_BLOCK_BLAST_RESISTANCE`, `OP_WW_SET_BLOCK_FLAG_OVERRIDE`, `OP_WW_SET_BLOCK_SHAPE`, and `OP_WW_ENTITY_SET_CARRIER`.
+/// `OP_WW_SET_BLOCK_TYPE_COLLISION_POLICY`, `OP_WW_SET_BLOCK_BLAST_RESISTANCE`, `OP_WW_SET_BLOCK_FLAG_OVERRIDE`, `OP_WW_SET_BLOCK_SHAPE`, `OP_WW_ENTITY_SET_CARRIER`, and `OP_WW_ENTITY_BIND_HOME`.
 pub fn rt_dispatch_ww_block_policy_raw(
     bh: u64,
     mod_slot: u32,
@@ -428,6 +459,7 @@ pub fn rt_dispatch_ww_block_policy_raw(
             return bp_reply_bool(out_ptr, out_cap, ok)
         }
         if !rt_host_sync_mut_allowed(b_sl[0u64]) { return bp_reply_bool(out_ptr, out_cap, false) }
+        rt_block_policy_flush_pending(mut b_sl[0u64])
         let out: [u8; 1] = [0u8; 1]
         let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], HC_SET_COLLISION_POLICY, raw[0u64..(4u64 + il)], mut out)
         let ok: bool = rc == 1i32 && out[0u64] == 1u8
@@ -470,6 +502,19 @@ pub fn rt_dispatch_ww_block_policy_raw(
         let n: u32 = if rc == 4i32 { wire.get_u32_le(out, 0u64) } else { 0u32 }
         if n > 0u32 && policy_id != 0u32 { rt_block_policy_mark_slot(mut b_sl[0u64], mod_slot) }
         return bp_reply_u32(out_ptr, out_cap, n)
+    }
+    if op == marrow.OP_WW_SET_BLOCK_TYPE_COLLISION_POLICY {
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if il != 12u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let block_hash: u64 = wire.get_u64_le(req, 0u64)
+        let policy_id: u32 = wire.get_u32_le(req, 8u64)
+        if block_hash == 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = rtw_set_block_type_collision_policy(mut b_sl[0u64], mod_slot, block_hash, policy_id)
+        return bp_reply_bool(out_ptr, out_cap, ok)
     }
     if op == marrow.OP_WW_SET_BLOCK_FLAG_OVERRIDE {
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }

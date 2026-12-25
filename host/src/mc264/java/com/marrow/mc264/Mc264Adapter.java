@@ -6640,6 +6640,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     ) {
         ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, Identifier.parse(id));
         MarrowBlock block = new MarrowBlock(defId, stateBits, props.setId(key), signalSource, outline, collision, runtime);
+        block.configureExtras(Xxh64.hash(key.identifier().toString()), 0, null);
         return registerBlockInstance(defId, key, block);
     }
 
@@ -9345,6 +9346,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     /** Tail hook on {@code ClientPacketListener.handleUpdateTags}; re-resolves tag-backed recipe ingredients. */
     public static void onClientTagsUpdated() {
+        Mc264CollisionPolicy.onTagsUpdated();
         Mc264Adapter ad = active;
         if (ad != null) {
             if (ad.clientRecipes != null) {
@@ -13074,6 +13076,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (total == 0) {
             return false;
         }
+        Mc264CollisionPolicy.onTagsUpdated();
         Map<Long, Map<Long, long[]>> custom = (enchantments != null && !enchantments.isEmpty())
             ? Map.of(Long.valueOf(Xxh64.hash("minecraft:enchantment")), enchantments)
             : null;
@@ -13568,6 +13571,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     if (ad.lastServerResourceManager != null) {
                         // Datapack /reload swapped ReloadableResources and rebound static registry tags.
                         ad.lastTagsServer = null;
+                        Mc264CollisionPolicy.onTagsUpdated();
                         ad.lastToolsServer = null;
                         ad.lastRecipesManager = null;
                         ad.portFilterClearPending = !ad.runtime.invalidatePortFilterCache();
