@@ -1123,6 +1123,8 @@ pub struct HostBridge {
     pub world_query: Option<std.Box<WorldQueryState>>
     /// Lazily boxed `MCD1` item data-component delta cache (`BLD-042` stack hygiene).
     pub item_comp: Option<std.Box<ItemCompBridgeState>>
+    /// Lazily boxed bounded cache of host-probed empty filtered container slot verdicts (`BLD-042` stack hygiene).
+    pub port_filter: Option<std.Box<PortFilterCache>>
     /// Latest server tick counter synced from `wire.HF_SERVER_TICK` (returned by `OP_CORE_TICK` on server hooks).
     pub server_tick: u64
     /// Cached `SLOT_SIM_SINK` (`12`) handle while `sim_cmd_mode != SIM_CMD_LIVE` (`0` in live mode),
@@ -1952,6 +1954,7 @@ pub fn HostBridge.new() -> HostBridge {
         lossy_net: .None,
         world_query: .None,
         item_comp: .None,
+        port_filter: .None,
         server_tick: 0u64,
         sim_sink_handle: 0u64,
         sim_cmd_mode: SIM_CMD_LIVE,

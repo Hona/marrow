@@ -971,6 +971,32 @@ public final class CrossLangWireTest {
         checkEq(le32(meta, 19), PortMirrorContainer.PORT_SLOT_LOCKED, "C2 PORT_SLOT_LOCKED");
         checkEq(le64(meta, 23), PlayerInvSync.MAX_PLAYERS, "C2 MAX_PLAYERS");
         checkEq(le64(meta, 31), PlayerInvSync.DEFAULT_PLAYER_CAP, "C2 DEFAULT_PLAYER_CAP");
+        checkEq(le32(meta, 39), PortMirrorContainer.PORT_SLOT_HOST_FILTERED, "C2 PORT_SLOT_HOST_FILTERED");
+        checkEq(le32(meta, 43), PortMirrorContainer.PORT_SLOT_RECHECK_INSERT, "C2 PORT_SLOT_RECHECK_INSERT");
+        checkEq(le32(meta, 47), PortMirrorContainer.PORT_SLOT_FILTER_KEY_SHIFT, "C2 PORT_SLOT_FILTER_KEY_SHIFT");
+        checkEqHex32(le32(meta, 51), PortMirrorContainer.PORT_SLOT_FILTER_KEY_MASK, "C2 PORT_SLOT_FILTER_KEY_MASK");
+        checkEqHex32(le32(meta, 55), PortMirrorContainer.PORT_FILTER_RECORD_MAGIC, "C2 PORT_FILTER_RECORD_MAGIC");
+        checkEq(le64(meta, 59), PortMirrorContainer.PORT_FILTER_RECORD_BYTES, "C2 PORT_FILTER_RECORD_BYTES");
+        checkEq(meta[67] & 0xFF, PortMirrorContainer.PORT_FILTER_OP_SET, "C2 PORT_FILTER_OP_SET");
+        checkEq(meta[68] & 0xFF, PortMirrorContainer.PORT_FILTER_OP_CLEAR_ALL, "C2 PORT_FILTER_OP_CLEAR_ALL");
+        checkEq(meta[69] & 0xFF, PortMirrorContainer.PORT_FILTER_OP_INVALIDATE, "C2 PORT_FILTER_OP_INVALIDATE");
+        checkEq(meta[70] & 0xFF, PortMirrorContainer.PORT_FILTER_ALLOW_INSERT, "C2 PORT_FILTER_ALLOW_INSERT");
+        checkEq(meta[71] & 0xFF, PortMirrorContainer.PORT_FILTER_ALLOW_MERGE, "C2 PORT_FILTER_ALLOW_MERGE");
+        checkEq(meta[72] & 0xFF, PortMirrorContainer.PORT_FILTER_ALLOW_EXTRACT, "C2 PORT_FILTER_ALLOW_EXTRACT");
+        byte[] mpfBlood = Files.readAllBytes(ioDir.resolve("c2_mpf1_blood.bin"));
+        byte[] mpfJava = new byte[PortMirrorContainer.PORT_FILTER_RECORD_BYTES * 3];
+        check(PortMirrorContainer.encodeFilterRecord(new PortMirrorContainer.FilterRecord(
+            PortMirrorContainer.PORT_FILTER_OP_SET, PortMirrorContainer.FACE_NORTH, 4, 3,
+            PortMirrorContainer.PORT_FILTER_ALLOW_INSERT | PortMirrorContainer.PORT_FILTER_ALLOW_MERGE
+                | PortMirrorContainer.PORT_FILTER_ALLOW_EXTRACT,
+            64, 0x0123_4567_89AB_CDEFL, 0x8000_0042, 7), mpfJava, 0), "C2 MPF1 SET java");
+        check(PortMirrorContainer.encodeFilterRecord(new PortMirrorContainer.FilterRecord(
+            PortMirrorContainer.PORT_FILTER_OP_INVALIDATE, PortMirrorContainer.FACE_NONE, 6,
+            PortMirrorContainer.PORT_FILTER_SLOT_ALL, 0, 0, 0xFEDC_BA98_7654_3210L, 5, 9), mpfJava, 32), "C2 MPF1 INV java");
+        check(PortMirrorContainer.encodeFilterRecord(new PortMirrorContainer.FilterRecord(
+            PortMirrorContainer.PORT_FILTER_OP_CLEAR_ALL, PortMirrorContainer.FACE_NONE, 0,
+            PortMirrorContainer.PORT_FILTER_SLOT_ALL, 0, 0, 0L, 0, 11), mpfJava, 64), "C2 MPF1 CLR java");
+        checkBytesEq("C2 3 x MPF1 (96 B) Blood vs Java encode", mpfBlood, mpfJava);
 
         byte[] bloodSlots = Files.readAllBytes(ioDir.resolve("c2_slots_blood.bin"));
         byte[] rtSlots = Files.readAllBytes(ioDir.resolve("c2_slots_rt.bin"));
@@ -2112,7 +2138,35 @@ public final class CrossLangWireTest {
         s.append("    prim.push_u32_le(mut c2m, world_mirror.PORT_SLOT_LOCKED)\n");
         s.append("    prim.push_u64_le(mut c2m, world_mirror.MAX_PLAYERS)\n");
         s.append("    prim.push_u64_le(mut c2m, world_mirror.DEFAULT_PLAYER_CAP)\n");
+        s.append("    prim.push_u32_le(mut c2m, world_mirror.PORT_SLOT_HOST_FILTERED)\n");
+        s.append("    prim.push_u32_le(mut c2m, world_mirror.PORT_SLOT_RECHECK_INSERT)\n");
+        s.append("    prim.push_u32_le(mut c2m, world_mirror.PORT_SLOT_FILTER_KEY_SHIFT)\n");
+        s.append("    prim.push_u32_le(mut c2m, world_mirror.PORT_SLOT_FILTER_KEY_MASK)\n");
+        s.append("    prim.push_u32_le(mut c2m, world_mirror.PORT_FILTER_RECORD_MAGIC)\n");
+        s.append("    prim.push_u64_le(mut c2m, world_mirror.PORT_FILTER_RECORD_BYTES)\n");
+        s.append("    c2m.push(world_mirror.PORT_FILTER_OP_SET)\n");
+        s.append("    c2m.push(world_mirror.PORT_FILTER_OP_CLEAR_ALL)\n");
+        s.append("    c2m.push(world_mirror.PORT_FILTER_OP_INVALIDATE)\n");
+        s.append("    c2m.push(world_mirror.PORT_FILTER_ALLOW_INSERT)\n");
+        s.append("    c2m.push(world_mirror.PORT_FILTER_ALLOW_MERGE)\n");
+        s.append("    c2m.push(world_mirror.PORT_FILTER_ALLOW_EXTRACT)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c2_meta.bin\", c2m.view_of())?\n");
+        s.append("    let mpf: Vec<u8> = Vec.filled<u8>(96u64, 0u8)\n");
+        s.append("    let mpf_v = mpf.view_of_mut()\n");
+        s.append("    let _: bool = world_mirror.encode_port_filter_record(world_mirror.PortFilterRecord {\n");
+        s.append("        op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 4u16, slot: 3u16,\n");
+        s.append("        verdict_flags: world_mirror.PORT_FILTER_ALLOW_INSERT | world_mirror.PORT_FILTER_ALLOW_MERGE | world_mirror.PORT_FILTER_ALLOW_EXTRACT,\n");
+        s.append("        max_stack: 64u16, item_hash: 0x0123_4567_89AB_CDEFu64, meta_id: 0x8000_0042u32, epoch: 7u32,\n");
+        s.append("    }, mut mpf_v[0u64..32u64])\n");
+        s.append("    let _: bool = world_mirror.encode_port_filter_record(world_mirror.PortFilterRecord {\n");
+        s.append("        op: world_mirror.PORT_FILTER_OP_INVALIDATE, face: world_mirror.FACE_NONE, filter_key: 6u16, slot: world_mirror.PORT_FILTER_SLOT_ALL,\n");
+        s.append("        verdict_flags: 0u8, max_stack: 0u16, item_hash: 0xFEDC_BA98_7654_3210u64, meta_id: 5u32, epoch: 9u32,\n");
+        s.append("    }, mut mpf_v[32u64..64u64])\n");
+        s.append("    let _: bool = world_mirror.encode_port_filter_record(world_mirror.PortFilterRecord {\n");
+        s.append("        op: world_mirror.PORT_FILTER_OP_CLEAR_ALL, face: world_mirror.FACE_NONE, filter_key: 0u16, slot: world_mirror.PORT_FILTER_SLOT_ALL,\n");
+        s.append("        verdict_flags: 0u8, max_stack: 0u16, item_hash: 0u64, meta_id: 0u32, epoch: 11u32,\n");
+        s.append("    }, mut mpf_v[64u64..96u64])\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c2_mpf1_blood.bin\", mpf.view_of())?\n");
 
         s.append("    let sb: Vec<u8> = Vec.filled<u8>(160u64, 0u8)\n");
         s.append("    let s0: world_mirror.PortSlotDesc = world_mirror.port_slot_empty()\n");

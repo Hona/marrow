@@ -59,6 +59,194 @@ public final class PortMirrorContainer {
     /** Slot flag: slot is locked against external insertion and extraction. */
     public static final int PORT_SLOT_LOCKED = 1 << 1;
 
+    /**
+     * Slot flag: when empty, insertion is gated by a host-side item or component filter.
+     * The runtime consults its bounded port-filter cache and probes the host on miss.
+     */
+    public static final int PORT_SLOT_HOST_FILTERED = 1 << 2;
+
+    /**
+     * Slot flag: after an optimistic insert into this slot, clear {@link #PORT_DIR_INSERT} on the
+     * mirrored copy until the host republishes it (for example, {@code CrafterBlockEntity}).
+     */
+    public static final int PORT_SLOT_RECHECK_INSERT = 1 << 3;
+
+    /** Bit shift of the 16-bit host filter-class key packed in the upper half of {@code Slot.flags}. */
+    public static final int PORT_SLOT_FILTER_KEY_SHIFT = 16;
+
+    /** Bitmask covering the 16-bit host filter-class key in {@code Slot.flags}. */
+    public static final int PORT_SLOT_FILTER_KEY_MASK = 0xFFFF_0000;
+
+    /** Sentinel host filter-class key meaning no filter class is assigned. */
+    public static final int PORT_FILTER_KEY_NONE = 0;
+
+    /** Sentinel host filter-class key for containers that must fail closed without sharing cache entries. */
+    public static final int PORT_FILTER_KEY_UNCACHEABLE = 0xFFFF;
+
+    /** Wildcard slot index in {@link #PORT_FILTER_OP_INVALIDATE} matching every slot on a face. */
+    public static final int PORT_FILTER_SLOT_ALL = 0xFFFF;
+
+    /** Little-endian magic tag ({@code "MPF1"}) for 32-byte host port-filter sideband records. */
+    public static final int PORT_FILTER_RECORD_MAGIC = 0x3146_504D;
+
+    /** Fixed byte length of one {@code MPF1} host port-filter record (32 bytes; disjoint from {@code 24 + 40 * k}). */
+    public static final int PORT_FILTER_RECORD_BYTES = 32;
+
+    /** {@code MPF1} operation storing a probed empty-slot verdict. */
+    public static final int PORT_FILTER_OP_SET = 1;
+
+    /** {@code MPF1} operation clearing the entire runtime port-filter cache and advancing its epoch. */
+    public static final int PORT_FILTER_OP_CLEAR_ALL = 2;
+
+    /** {@code MPF1} operation removing one cached entry (or all slots on a face for {@link #PORT_FILTER_SLOT_ALL}). */
+    public static final int PORT_FILTER_OP_INVALIDATE = 3;
+
+    /** {@code MPF1} verdict flag: the host allows inserting this item into the empty slot. */
+    public static final int PORT_FILTER_ALLOW_INSERT = 1 << 0;
+
+    /** {@code MPF1} verdict flag: subsequent same-tick inserts may merge into the newly filled slot. */
+    public static final int PORT_FILTER_ALLOW_MERGE = 1 << 1;
+
+    /** {@code MPF1} verdict flag: the host allows extracting this item through the same face once inserted. */
+    public static final int PORT_FILTER_ALLOW_EXTRACT = 1 << 2;
+
+    /** Mask of all defined {@code MPF1} verdict flag bits. */
+    public static final int PORT_FILTER_VERDICT_MASK =
+            PORT_FILTER_ALLOW_INSERT | PORT_FILTER_ALLOW_MERGE | PORT_FILTER_ALLOW_EXTRACT;
+
+    /** Extracts the 16-bit host filter-class key packed in the upper half of {@code flags}. */
+    public static int slotFilterKey(int flags) {
+        return (flags & PORT_SLOT_FILTER_KEY_MASK) >>> PORT_SLOT_FILTER_KEY_SHIFT;
+    }
+
+    /** Returns {@code flags} with {@link #PORT_SLOT_HOST_FILTERED} set and {@code filterKey} in bits 16..31. */
+    public static int withHostFilter(int flags, int filterKey) {
+        return (flags & ~PORT_SLOT_FILTER_KEY_MASK)
+                | PORT_SLOT_HOST_FILTERED
+                | ((filterKey & 0xFFFF) << PORT_SLOT_FILTER_KEY_SHIFT);
+    }
+
+    /** Returns {@code true} when {@code filterKey} identifies a cacheable host container filter class. */
+    public static boolean isCacheableFilterKey(int filterKey) {
+        int k = filterKey & 0xFFFF;
+        return k != PORT_FILTER_KEY_NONE && k != PORT_FILTER_KEY_UNCACHEABLE;
+    }
+
+    /**
+     * Decoded 32-byte {@code MPF1} host port-filter sideband record matching
+     * {@code world_mirror.PortFilterRecord}.
+     */
+    public record FilterRecord(
+            int op,
+            int face,
+            int filterKey,
+            int slot,
+            int verdictFlags,
+            int maxStack,
+            long itemHash,
+            int metaId,
+            int epoch
+    ) {
+        /** Encodes this record as a new 32-byte little-endian {@code MPF1} payload, or {@code null} if invalid. */
+        public byte[] encodeLe() {
+            byte[] out = new byte[PORT_FILTER_RECORD_BYTES];
+            return encodeFilterRecord(this, out, 0) ? out : null;
+        }
+    }
+
+    /**
+     * Encodes one 32-byte little-endian {@code MPF1} {@link FilterRecord} into {@code dst[offset..offset+32)}.
+     * Returns {@code false} without writing when {@code dst} is too short or {@code rec} is invalid.
+     */
+    public static boolean encodeFilterRecord(FilterRecord rec, byte[] dst, int offset) {
+        if (rec == null || dst == null || offset < 0 || dst.length - offset < PORT_FILTER_RECORD_BYTES) {
+            return false;
+        }
+        int op = rec.op();
+        int face = rec.face() & 0xFF;
+        int filterKey = rec.filterKey() & 0xFFFF;
+        int slot = rec.slot() & 0xFFFF;
+        if (op == PORT_FILTER_OP_SET) {
+            if (!isValidSide(rec.face()) || !isCacheableFilterKey(filterKey)
+                    || slot >= MAX_SLOTS_PER_PORT || rec.itemHash() == 0L) {
+                return false;
+            }
+        } else if (op == PORT_FILTER_OP_INVALIDATE) {
+            if (!isValidSide(rec.face()) || !isCacheableFilterKey(filterKey)
+                    || (slot != PORT_FILTER_SLOT_ALL && slot >= MAX_SLOTS_PER_PORT)
+                    || rec.itemHash() == 0L) {
+                return false;
+            }
+        } else if (op != PORT_FILTER_OP_CLEAR_ALL) {
+            return false;
+        }
+        int cleanFlags = op == PORT_FILTER_OP_SET ? (rec.verdictFlags() & PORT_FILTER_VERDICT_MASK) : 0;
+        int clampedMax = Math.max(0, Math.min(0xFFFF, rec.maxStack()));
+        int cleanMax = (cleanFlags & PORT_FILTER_ALLOW_INSERT) != 0 ? clampedMax : 0;
+        int finalFlags = cleanMax == 0 ? 0 : cleanFlags;
+        boolean clear = op == PORT_FILTER_OP_CLEAR_ALL;
+        putU32Le(dst, offset, PORT_FILTER_RECORD_MAGIC);
+        dst[offset + 4] = (byte) op;
+        dst[offset + 5] = (byte) (clear ? FACE_NONE : face);
+        putU16Le(dst, offset + 6, clear ? 0 : filterKey);
+        putU16Le(dst, offset + 8, clear ? PORT_FILTER_SLOT_ALL : slot);
+        dst[offset + 10] = (byte) finalFlags;
+        dst[offset + 11] = 0;
+        putU16Le(dst, offset + 12, cleanMax);
+        putU16Le(dst, offset + 14, 0);
+        putI64Le(dst, offset + 16, clear ? 0L : rec.itemHash());
+        putU32Le(dst, offset + 24, clear ? 0 : rec.metaId());
+        putU32Le(dst, offset + 28, rec.epoch());
+        return true;
+    }
+
+    /**
+     * Decodes one exact 32-byte little-endian {@code MPF1} {@link FilterRecord} from {@code src[offset..offset+length)},
+     * returning {@code null} when length, magic, opcode, reserved bytes, or key fields are invalid.
+     */
+    public static FilterRecord decodeFilterRecord(byte[] src, int offset, int length) {
+        if (src == null || offset < 0 || length != PORT_FILTER_RECORD_BYTES || src.length - offset < length) {
+            return null;
+        }
+        if (le32(src, offset) != PORT_FILTER_RECORD_MAGIC) {
+            return null;
+        }
+        if (src[offset + 11] != 0 || le16u(src, offset + 14) != 0) {
+            return null;
+        }
+        int op = src[offset + 4] & 0xFF;
+        int face = src[offset + 5] & 0xFF;
+        int filterKey = le16u(src, offset + 6);
+        int slot = le16u(src, offset + 8);
+        int rawFlags = src[offset + 10] & 0xFF;
+        int rawMax = le16u(src, offset + 12);
+        long itemHash = le64(src, offset + 16);
+        int metaId = le32(src, offset + 24);
+        int epoch = le32(src, offset + 28);
+        if (op == PORT_FILTER_OP_CLEAR_ALL) {
+            return new FilterRecord(op, FACE_NONE, 0, PORT_FILTER_SLOT_ALL, 0, 0, 0L, 0, epoch);
+        }
+        if (!isValidSide(face) || !isCacheableFilterKey(filterKey) || itemHash == 0L) {
+            return null;
+        }
+        if (op == PORT_FILTER_OP_SET) {
+            if (slot >= MAX_SLOTS_PER_PORT) {
+                return null;
+            }
+            int cleanFlags = rawFlags & PORT_FILTER_VERDICT_MASK;
+            int cleanMax = (cleanFlags & PORT_FILTER_ALLOW_INSERT) != 0 ? rawMax : 0;
+            int finalFlags = cleanMax == 0 ? 0 : cleanFlags;
+            return new FilterRecord(op, face, filterKey, slot, finalFlags, cleanMax, itemHash, metaId, epoch);
+        }
+        if (op == PORT_FILTER_OP_INVALIDATE) {
+            if (slot != PORT_FILTER_SLOT_ALL && slot >= MAX_SLOTS_PER_PORT) {
+                return null;
+            }
+            return new FilterRecord(op, face, filterKey, slot, 0, 0, itemHash, metaId, epoch);
+        }
+        return null;
+    }
+
     /** Port flag: port changed since the last synchronization. */
     public static final int PORT_FLAG_DIRTY = 1 << 0;
 
@@ -235,13 +423,23 @@ public final class PortMirrorContainer {
          */
         public static Slot item(int slotIndex, int access, long itemHash,
                 long amount, long capacity, int metaId) {
+            return itemWithFlags(slotIndex, access, 0, itemHash, amount, capacity, metaId);
+        }
+
+        /**
+         * Constructs an item-kind slot with explicit {@code flags} (such as
+         * {@link #PORT_SLOT_HOST_FILTERED} and its packed filter-class key).
+         * Clears {@code itemHash} and {@code metaId} to 0 when {@code amount <= 0}.
+         */
+        public static Slot itemWithFlags(int slotIndex, int access, int flags, long itemHash,
+                long amount, long capacity, int metaId) {
             long cleanAmt = amount < 0L ? 0L : amount;
             long cleanCap = capacity < 0L ? 0L : capacity;
             return new Slot(
                     slotIndex,
                     PORT_KIND_ITEM,
                     access,
-                    0,
+                    flags,
                     cleanAmt == 0L ? 0L : itemHash,
                     cleanAmt,
                     cleanCap,
@@ -274,6 +472,16 @@ public final class PortMirrorContainer {
         /** Returns true when {@link #PORT_SLOT_LOCKED} is set. */
         public boolean isLocked() {
             return (flags & PORT_SLOT_LOCKED) != 0;
+        }
+
+        /** Returns true when {@link #PORT_SLOT_HOST_FILTERED} is set. */
+        public boolean isHostFiltered() {
+            return (flags & PORT_SLOT_HOST_FILTERED) != 0;
+        }
+
+        /** Returns the 16-bit host filter-class key packed in {@link #flags}. */
+        public int filterKey() {
+            return slotFilterKey(flags);
         }
 
         /**
@@ -954,6 +1162,9 @@ public final class PortMirrorContainer {
             return false;
         }
         if (s.amount == 0L) {
+            if ((s.flags & PORT_SLOT_HOST_FILTERED) != 0) {
+                return false;
+            }
             if ((s.flags & PORT_SLOT_FILTERED) != 0 && s.resourceHash != 0L) {
                 return s.resourceHash == resourceHash && s.metaId == metaId;
             }

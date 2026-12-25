@@ -1,0 +1,570 @@
+namespace runtime
+
+// Bounded, heap-backed, zero-alloc-on-hit cache of host-probed empty filtered vanilla container
+// slot verdicts (`#549`).
+//
+// Stored on `HostBridge` as `Option<std.Box<PortFilterCache>>` with a lazily allocated
+// `Vec<PortFilterEntry>` (`512` sets x `8` ways = `4,096` entries) to avoid `BLD-042` stack bloat.
+// Probes travel on `wire.CMD_STORAGE_TRANSFER` with `STORAGE_FLAG_SIMULATE | STORAGE_FLAG_PROBE`
+// and `delta == 0`. Replies and invalidations arrive as 32-byte `MPF1` records on the existing
+// `marrow.port_mirror_ring`, keeping `ABI_SCHEMA_HASH` and `SDK_SCHEMA_HASH` unchanged.
+
+/// `wire.CMD_STORAGE_TRANSFER` `mode_flags` bit requesting dry-run simulation (matches `HostCoreRuntime.STORAGE_FLAG_SIMULATE`).
+pub const STORAGE_FLAG_SIMULATE: u8 = 1u8 << 0u8
+
+/// `wire.CMD_STORAGE_TRANSFER` `mode_flags` bit requesting a host empty-slot filter probe (matches `HostCoreRuntime.STORAGE_FLAG_PROBE`).
+pub const STORAGE_FLAG_PROBE: u8 = 1u8 << 2u8
+
+/// Config key publishing the monotonic host port-filter reload epoch when invalidating out of band.
+pub const CFG_PORT_FILTER_EPOCH: str = "marrow.port_filter_epoch"
+
+/// Number of sets in the 8-way set-associative `PortFilterCache` (`512`).
+pub const PORT_FILTER_CACHE_SETS: u64 = 512u64
+
+/// Associativity (ways per set) of `PortFilterCache` (`8`).
+pub const PORT_FILTER_CACHE_WAYS: u64 = 8u64
+
+/// Total bounded entry capacity of `PortFilterCache` (`4,096`).
+pub const PORT_FILTER_CACHE_CAP: u64 = 4096u64
+
+/// Server ticks before an unanswered in-flight probe may be re-sent.
+pub const PORT_FILTER_PROBE_RETRY_TICKS: u64 = 4u64
+
+/// Maximum number of `STORAGE_FLAG_PROBE` commands emitted per server tick.
+pub const PORT_FILTER_MAX_PROBES_PER_TICK: u32 = 128u32
+
+/// Maximum number of empty filtered slots covered by one face probe (matches `Mc264Adapter`).
+pub const PORT_FILTER_MAX_REPLIES_PER_PROBE: u32 = 64u32
+
+priv const PF_STATE_EMPTY: u8 = 0u8
+priv const PF_STATE_PENDING: u8 = 1u8
+priv const PF_STATE_RESOLVED: u8 = 2u8
+priv const PF_SET_MASK: u64 = 511u64
+
+/// Outcome of querying `PortFilterCache` for `(filter_key, face, slot, item_hash, meta_id)`.
+@derive(Copy, Eq)
+pub enum PortFilterLookup {
+    /// No active entry (or an earlier probe expired without a reply); caller should skip and probe.
+    Miss,
+    /// A probe for this key is already in flight within `PORT_FILTER_PROBE_RETRY_TICKS`.
+    Pending,
+    /// Host verdict is cached (`verdict_flags` uses `world_mirror.PORT_FILTER_ALLOW_*`).
+    Resolved {
+        /// Cached `world_mirror.PORT_FILTER_ALLOW_*` bitmask (`0` when refused).
+        verdict_flags: u8,
+        /// Effective per-slot max stack size (`0` when refused).
+        max_stack: u16,
+    },
+}
+
+/// One slot in the 8-way set-associative `PortFilterCache`.
+@derive(Copy, Eq)
+pub struct PortFilterEntry {
+    /// Canonical `xxh64("ns:path", 0)` item identifier hash.
+    pub item_hash: u64
+    /// Server tick when the in-flight probe was sent (valid while `state == PF_STATE_PENDING`).
+    pub pending_tick: u64
+    /// Monotonic LRU access stamp within the owning set.
+    pub stamp: u64
+    /// Interned component metadata ID (`0` when plain).
+    pub meta_id: u32
+    /// Host container filter-class key.
+    pub filter_key: u16
+    /// Mirrored local slot index on `face`.
+    pub slot: u16
+    /// Effective per-slot max stack size (`0` when refused or pending).
+    pub max_stack: u16
+    /// Exposed port face (`0..=5` or `FACE_NONE`).
+    pub face: u8
+    /// Entry occupancy state (`0` empty, `1` pending, `2` resolved).
+    pub state: u8
+    /// Cached `world_mirror.PORT_FILTER_ALLOW_*` flags.
+    pub verdict_flags: u8
+}
+
+/// Lazily boxed, bounded `4,096`-entry cache of host empty-slot filter verdicts.
+pub struct PortFilterCache {
+    /// Heap-backed flat `512 * 8` entry table (empty until the first insert or pending probe).
+    pub entries: Vec<PortFilterEntry>
+    /// Number of occupied (`PENDING` or `RESOLVED`) entries (`0..=4,096`).
+    pub count: u64
+    /// Total number of occupied entries evicted due to a full 8-way set.
+    pub evictions: u64
+    /// Monotonic LRU stamp counter.
+    pub clock: u64
+    /// Minimum accepted `MPF1` `epoch`; older `SET` records are ignored.
+    pub min_epoch: u32
+    /// Server tick associated with `probes_sent_this_tick`.
+    pub probe_budget_tick: u64
+    /// Number of probes pushed during `probe_budget_tick`.
+    pub probes_sent_this_tick: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pf_empty_entry() -> PortFilterEntry {
+    PortFilterEntry {
+        item_hash: 0u64,
+        pending_tick: 0u64,
+        stamp: 0u64,
+        meta_id: 0u32,
+        filter_key: 0u16,
+        slot: 0u16,
+        max_stack: 0u16,
+        face: 0u8,
+        state: PF_STATE_EMPTY,
+        verdict_flags: 0u8,
+    }
+}
+
+/// Constructs an empty `PortFilterCache` without allocating its 4,096-entry backing table yet.
+pub fn rt_port_filter_cache_new() -> PortFilterCache {
+    PortFilterCache {
+        entries: Vec.new<PortFilterEntry>(),
+        count: 0u64,
+        evictions: 0u64,
+        clock: 0u64,
+        min_epoch: 0u32,
+        probe_budget_tick: 0u64,
+        probes_sent_this_tick: 0u32,
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pf_mix64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E37_79B9_7F4A_7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pf_set_base(filter_key: u16, face: u8, slot: u16, item_hash: u64, meta_id: u32) -> u64 {
+    let packed: u64 = filter_key.to_u64()
+        | (slot.to_u64() << 16u64)
+        | (face.to_u64() << 32u64)
+    let h: u64 = pf_mix64(item_hash ^ pf_mix64(packed ^ (meta_id.to_u64() << 40u64) ^ pf_mix64(meta_id.to_u64())))
+    (h & PF_SET_MASK) * PORT_FILTER_CACHE_WAYS
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pf_key_eq(e: PortFilterEntry, filter_key: u16, face: u8, slot: u16, item_hash: u64, meta_id: u32) -> bool {
+    e.item_hash == item_hash
+        && e.meta_id == meta_id
+        && e.filter_key == filter_key
+        && e.slot == slot
+        && e.face == face
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pf_pending_expired(pending_tick: u64, now_tick: u64) -> bool {
+    now_tick > pending_tick && (now_tick - pending_tick) >= PORT_FILTER_PROBE_RETRY_TICKS
+}
+
+priv fn pf_ensure_entries(mut c: PortFilterCache) {
+    if c.entries.len() == 0u64 {
+        c.entries = Vec.filled<PortFilterEntry>(PORT_FILTER_CACHE_CAP, pf_empty_entry())
+    }
+}
+
+priv fn pf_ensure_box(mut opt: Option<std.Box<PortFilterCache>>) -> std.Box<PortFilterCache> {
+    match std.mem.take<Option<std.Box<PortFilterCache>>>(mut opt) {
+        .Some(bx) => move bx,
+        .None => std.Box.new<PortFilterCache>(rt_port_filter_cache_new()),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pf_clear_entries(mut c: PortFilterCache) {
+    if c.count > 0u64 && c.entries.len() == PORT_FILTER_CACHE_CAP {
+        let empty: PortFilterEntry = pf_empty_entry()
+        let i: u64 = 0u64
+        while i < PORT_FILTER_CACHE_CAP {
+            c.entries[i] = empty
+            i += 1u64
+        }
+    }
+    c.count = 0u64
+    c.clock = 0u64
+    c.probes_sent_this_tick = 0u32
+}
+
+/// Looks up `(filter_key, face, slot, item_hash, meta_id)` in `c` with zero heap allocations.
+/// Updates the LRU stamp on resolved hits and treats expired pending entries as `.Miss`.
+@budget(max_heap_allocs: 0)
+pub fn rt_port_filter_cache_lookup(
+    mut c: PortFilterCache,
+    filter_key: u16,
+    face: u8,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    now_tick: u64,
+) -> PortFilterLookup {
+    if c.count == 0u64 || c.entries.len() != PORT_FILTER_CACHE_CAP {
+        return .Miss
+    }
+    let base: u64 = pf_set_base(filter_key, face, slot, item_hash, meta_id)
+    let w: u64 = 0u64
+    while w < PORT_FILTER_CACHE_WAYS {
+        let idx: u64 = base + w
+        let e: PortFilterEntry = c.entries[idx]
+        if e.state != PF_STATE_EMPTY && pf_key_eq(e, filter_key, face, slot, item_hash, meta_id) {
+            if e.state == PF_STATE_RESOLVED {
+                c.clock = std.u64.saturating_add(c.clock, 1u64)
+                c.entries[idx].stamp = c.clock
+                return .Resolved { verdict_flags: e.verdict_flags, max_stack: e.max_stack }
+            }
+            if pf_pending_expired(e.pending_tick, now_tick) {
+                return .Miss
+            }
+            return .Pending
+        }
+        w += 1u64
+    }
+    .Miss
+}
+
+/// Looks up `(filter_key, face, slot, item_hash, meta_id)` on `b.port_filter` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn rt_port_filter_lookup(
+    mut b: HostBridge,
+    filter_key: u16,
+    face: u8,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    now_tick: u64,
+) -> PortFilterLookup {
+    if std.mem.take<Option<std.Box<PortFilterCache>>>(mut b.port_filter) is .Some(bx) {
+        let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+        let res: PortFilterLookup = rt_port_filter_cache_lookup(
+            mut sl[0u64], filter_key, face, slot, item_hash, meta_id, now_tick,
+        )
+        b.port_filter = .Some(move bx)
+        return res
+    }
+    .Miss
+}
+
+priv fn pf_upsert(
+    mut c: PortFilterCache,
+    filter_key: u16,
+    face: u8,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    state: u8,
+    verdict_flags: u8,
+    max_stack: u16,
+    now_tick: u64,
+    overwrite_resolved: bool,
+) {
+    pf_ensure_entries(mut c)
+    let base: u64 = pf_set_base(filter_key, face, slot, item_hash, meta_id)
+    let empty_idx: u64 = PORT_FILTER_CACHE_CAP
+    let expired_idx: u64 = PORT_FILTER_CACHE_CAP
+    let victim_idx: u64 = base
+    let victim_stamp: u64 = std.u64.MAX
+    let w: u64 = 0u64
+    while w < PORT_FILTER_CACHE_WAYS {
+        let idx: u64 = base + w
+        let e: PortFilterEntry = c.entries[idx]
+        if e.state == PF_STATE_EMPTY {
+            if empty_idx == PORT_FILTER_CACHE_CAP {
+                empty_idx = idx
+            }
+        } else {
+            if pf_key_eq(e, filter_key, face, slot, item_hash, meta_id) {
+                if e.state == PF_STATE_RESOLVED && !overwrite_resolved {
+                    return
+                }
+                c.clock = std.u64.saturating_add(c.clock, 1u64)
+                c.entries[idx] = PortFilterEntry {
+                    item_hash: item_hash,
+                    pending_tick: if state == PF_STATE_PENDING { now_tick } else { 0u64 },
+                    stamp: c.clock,
+                    meta_id: meta_id,
+                    filter_key: filter_key,
+                    slot: slot,
+                    max_stack: max_stack,
+                    face: face,
+                    state: state,
+                    verdict_flags: verdict_flags,
+                }
+                return
+            }
+            if e.state == PF_STATE_PENDING && expired_idx == PORT_FILTER_CACHE_CAP && pf_pending_expired(e.pending_tick, now_tick) {
+                expired_idx = idx
+            }
+            if e.stamp <= victim_stamp {
+                victim_stamp = e.stamp
+                victim_idx = idx
+            }
+        }
+        w += 1u64
+    }
+    let dst_idx: u64 = if empty_idx != PORT_FILTER_CACHE_CAP {
+        c.count += 1u64
+        empty_idx
+    } else if expired_idx != PORT_FILTER_CACHE_CAP {
+        c.evictions = std.u64.saturating_add(c.evictions, 1u64)
+        expired_idx
+    } else {
+        c.evictions = std.u64.saturating_add(c.evictions, 1u64)
+        victim_idx
+    }
+    c.clock = std.u64.saturating_add(c.clock, 1u64)
+    c.entries[dst_idx] = PortFilterEntry {
+        item_hash: item_hash,
+        pending_tick: if state == PF_STATE_PENDING { now_tick } else { 0u64 },
+        stamp: c.clock,
+        meta_id: meta_id,
+        filter_key: filter_key,
+        slot: slot,
+        max_stack: max_stack,
+        face: face,
+        state: state,
+        verdict_flags: verdict_flags,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pf_invalidate(mut c: PortFilterCache, filter_key: u16, face: u8, slot: u16, item_hash: u64, meta_id: u32) {
+    if c.count == 0u64 || c.entries.len() != PORT_FILTER_CACHE_CAP {
+        return
+    }
+    let empty: PortFilterEntry = pf_empty_entry()
+    if slot == world_mirror.PORT_FILTER_SLOT_ALL {
+        let i: u64 = 0u64
+        while i < PORT_FILTER_CACHE_CAP {
+            let e: PortFilterEntry = c.entries[i]
+            if e.state != PF_STATE_EMPTY
+                && e.item_hash == item_hash
+                && e.meta_id == meta_id
+                && e.filter_key == filter_key
+                && e.face == face
+            {
+                c.entries[i] = empty
+                if c.count > 0u64 {
+                    c.count -= 1u64
+                }
+            }
+            i += 1u64
+        }
+        return
+    }
+    let base: u64 = pf_set_base(filter_key, face, slot, item_hash, meta_id)
+    let w: u64 = 0u64
+    while w < PORT_FILTER_CACHE_WAYS {
+        let idx: u64 = base + w
+        let e: PortFilterEntry = c.entries[idx]
+        if e.state != PF_STATE_EMPTY && pf_key_eq(e, filter_key, face, slot, item_hash, meta_id) {
+            c.entries[idx] = empty
+            if c.count > 0u64 {
+                c.count -= 1u64
+            }
+            return
+        }
+        w += 1u64
+    }
+}
+
+/// Applies one decoded `MPF1` `PortFilterRecord` to `opt`, lazily boxing `PortFilterCache` only when needed.
+pub fn rt_port_filter_apply_record(
+    mut opt: Option<std.Box<PortFilterCache>>,
+    rec: world_mirror.PortFilterRecord,
+) -> bool {
+    if rec.op == world_mirror.PORT_FILTER_OP_CLEAR_ALL {
+        if opt is .None && rec.epoch == 0u32 {
+            return true
+        }
+        let bx: std.Box<PortFilterCache> = pf_ensure_box(mut opt)
+        let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+        if rec.epoch >= sl[0u64].min_epoch {
+            sl[0u64].min_epoch = rec.epoch
+            pf_clear_entries(mut sl[0u64])
+        }
+        opt = .Some(move bx)
+        return true
+    }
+    if rec.op == world_mirror.PORT_FILTER_OP_INVALIDATE {
+        if std.mem.take<Option<std.Box<PortFilterCache>>>(mut opt) is .Some(bx) {
+            let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+            if rec.epoch >= sl[0u64].min_epoch {
+                pf_invalidate(mut sl[0u64], rec.filter_key, rec.face, rec.slot, rec.item_hash, rec.meta_id)
+            }
+            opt = .Some(move bx)
+        }
+        return true
+    }
+    if rec.op == world_mirror.PORT_FILTER_OP_SET {
+        if !world_mirror.port_filter_key_is_cacheable(rec.filter_key)
+            || rec.slot.to_u64() >= world_mirror.MAX_SLOTS_PER_PORT
+            || rec.item_hash == 0u64
+        {
+            return false
+        }
+        let bx: std.Box<PortFilterCache> = pf_ensure_box(mut opt)
+        let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+        if rec.epoch >= sl[0u64].min_epoch {
+            let clean_flags: u8 = rec.verdict_flags & world_mirror.PORT_FILTER_VERDICT_MASK
+            let clean_max: u16 = if (clean_flags & world_mirror.PORT_FILTER_ALLOW_INSERT) != 0u8 {
+                rec.max_stack
+            } else {
+                0u16
+            }
+            let final_flags: u8 = if clean_max == 0u16 { 0u8 } else { clean_flags }
+            pf_upsert(
+                mut sl[0u64],
+                rec.filter_key,
+                rec.face,
+                rec.slot,
+                rec.item_hash,
+                rec.meta_id,
+                PF_STATE_RESOLVED,
+                final_flags,
+                clean_max,
+                0u64,
+                true,
+            )
+        }
+        opt = .Some(move bx)
+        return true
+    }
+    false
+}
+
+/// Returns `true` when another `STORAGE_FLAG_PROBE` may be emitted on `now_tick`.
+@budget(max_heap_allocs: 0)
+pub fn rt_port_filter_has_probe_budget(mut b: HostBridge, now_tick: u64) -> bool {
+    if std.mem.take<Option<std.Box<PortFilterCache>>>(mut b.port_filter) is .Some(bx) {
+        let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+        let ok: bool = sl[0u64].probe_budget_tick != now_tick
+            || sl[0u64].probes_sent_this_tick < PORT_FILTER_MAX_PROBES_PER_TICK
+        b.port_filter = .Some(move bx)
+        return ok
+    }
+    true
+}
+
+/// Records one successfully queued `STORAGE_FLAG_PROBE` against `now_tick`'s budget.
+pub fn rt_port_filter_note_probe_sent(mut b: HostBridge, now_tick: u64) {
+    let bx: std.Box<PortFilterCache> = pf_ensure_box(mut b.port_filter)
+    let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+    if sl[0u64].probe_budget_tick != now_tick {
+        sl[0u64].probe_budget_tick = now_tick
+        sl[0u64].probes_sent_this_tick = 1u32
+    } else if sl[0u64].probes_sent_this_tick < PORT_FILTER_MAX_PROBES_PER_TICK {
+        sl[0u64].probes_sent_this_tick += 1u32
+    }
+    b.port_filter = .Some(move bx)
+}
+
+/// Marks `(filter_key, face, slot, item_hash, meta_id)` as having an in-flight probe at `now_tick`
+/// without overwriting an already-resolved verdict.
+pub fn rt_port_filter_mark_pending(
+    mut b: HostBridge,
+    filter_key: u16,
+    face: u8,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    now_tick: u64,
+) {
+    if !world_mirror.port_filter_key_is_cacheable(filter_key)
+        || slot.to_u64() >= world_mirror.MAX_SLOTS_PER_PORT
+        || item_hash == 0u64
+    {
+        return
+    }
+    let bx: std.Box<PortFilterCache> = pf_ensure_box(mut b.port_filter)
+    let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+    pf_upsert(
+        mut sl[0u64],
+        filter_key,
+        face,
+        slot,
+        item_hash,
+        meta_id,
+        PF_STATE_PENDING,
+        0u8,
+        0u16,
+        now_tick,
+        false,
+    )
+    b.port_filter = .Some(move bx)
+}
+
+/// Clears cached port-filter verdicts on world reset or component-table reset while keeping `min_epoch`.
+@budget(max_heap_allocs: 0)
+pub fn rt_port_filter_reset_world(mut b: HostBridge) {
+    if std.mem.take<Option<std.Box<PortFilterCache>>>(mut b.port_filter) is .Some(bx) {
+        let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+        pf_clear_entries(mut sl[0u64])
+        b.port_filter = .Some(move bx)
+    }
+}
+
+/// Clears cached port-filter verdicts and resets `min_epoch` when `CFG_PORT_MIRROR_RING` is cleared or rebound.
+@budget(max_heap_allocs: 0)
+pub fn rt_port_filter_reset_ring(mut b: HostBridge) {
+    if std.mem.take<Option<std.Box<PortFilterCache>>>(mut b.port_filter) is .Some(bx) {
+        let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+        pf_clear_entries(mut sl[0u64])
+        sl[0u64].min_epoch = 0u32
+        b.port_filter = .Some(move bx)
+    }
+}
+
+/// Drops the lazily boxed `PortFilterCache` on `rt_shutdown`.
+pub fn rt_port_filter_reset_shutdown(mut b: HostBridge) {
+    b.port_filter = .None
+}
+
+/// Handles out-of-band `CFG_PORT_FILTER_EPOCH` updates (for example, datapack `/reload` when the ring is full).
+pub fn rt_port_filter_refresh_cfg_key(mut b: HostBridge, key: str, val: str) {
+    if key != CFG_PORT_FILTER_EPOCH {
+        return
+    }
+    if val.len() == 0u64 {
+        rt_port_filter_reset_world(mut b)
+        return
+    }
+    let raw: [u8] = val
+    let .Some(ep64) = rt_parse_u64_decimal(raw) else {
+        return
+    }
+    let ep: u32 = if ep64 > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { ep64.to_u32() }
+    let bx: std.Box<PortFilterCache> = pf_ensure_box(mut b.port_filter)
+    let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+    if ep >= sl[0u64].min_epoch {
+        sl[0u64].min_epoch = ep
+        pf_clear_entries(mut sl[0u64])
+    }
+    b.port_filter = .Some(move bx)
+}
+
+/// Returns the number of occupied entries currently stored in `b.port_filter`.
+@budget(max_heap_allocs: 0)
+pub fn rt_port_filter_count(mut b: HostBridge) -> u64 {
+    if std.mem.take<Option<std.Box<PortFilterCache>>>(mut b.port_filter) is .Some(bx) {
+        let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+        let n: u64 = sl[0u64].count
+        b.port_filter = .Some(move bx)
+        return n
+    }
+    0u64
+}
+
+/// Returns the cumulative eviction count of `b.port_filter`.
+@budget(max_heap_allocs: 0)
+pub fn rt_port_filter_evictions(mut b: HostBridge) -> u64 {
+    if std.mem.take<Option<std.Box<PortFilterCache>>>(mut b.port_filter) is .Some(bx) {
+        let sl: [PortFilterCache] = std.Box.view_of_mut<PortFilterCache>(mut bx)
+        let n: u64 = sl[0u64].evictions
+        b.port_filter = .Some(move bx)
+        return n
+    }
+    0u64
+}

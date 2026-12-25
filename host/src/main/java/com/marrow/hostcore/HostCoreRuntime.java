@@ -43,6 +43,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -147,6 +148,9 @@ public final class HostCoreRuntime {
      * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
      */
     public static final String CFG_PORT_MIRROR_RING = "marrow.port_mirror_ring";
+
+    /** Native config key publishing the monotonic port-filter cache invalidation epoch out of band. */
+    public static final String CFG_PORT_FILTER_EPOCH = "marrow.port_filter_epoch";
 
     /** Circular data byte capacity of the off-heap vanilla port mirror ring ({@code 256 KiB}). */
     public static final long PORT_MIRROR_RING_CAPACITY = 256L * 1024L;
@@ -589,6 +593,9 @@ public final class HostCoreRuntime {
     /** {@link HostAbi#CMD_STORAGE_TRANSFER} mode flag requiring strict {@code (itemId, metaId)} matching. */
     public static final int STORAGE_FLAG_EXACT_META = 1 << 1;
 
+    /** {@link HostAbi#CMD_STORAGE_TRANSFER} mode flag requesting a non-mutating empty-slot filter probe. */
+    public static final int STORAGE_FLAG_PROBE = 1 << 2;
+
     /**
      * Resolves a wire {@code stateId} (from {@code CMD_SET_BLOCK} or {@code CMD_BLOCK_BATCH})
      * without ever silently falling back to air on an unknown or out-of-range ID.
@@ -996,6 +1003,7 @@ public final class HostCoreRuntime {
     private volatile boolean portMirrorPublishPending;
     private long portMirrorPublishedAddr;
     private long portMirrorPublishedLen;
+    private final AtomicInteger portFilterEpoch = new AtomicInteger(1);
     private final Object entityMirrorPublishLock = new Object();
     private final Object entityMirrorLock = new Object();
     private volatile DualSpscRing entityMirrorRing;
@@ -6496,6 +6504,7 @@ public final class HostCoreRuntime {
     public void onWorldUnload() {
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
+        invalidatePortFilterCache();
     }
 
     /** Shuts down the runtime cleanly (idempotent). */
@@ -12514,6 +12523,94 @@ public final class HostCoreRuntime {
         }
         PortMirrorContainer.Slot[] effective = count == 0 ? new PortMirrorContainer.Slot[0] : slots;
         byte[] payload = encodePortMirrorSyncPayload(dim, face, kind, pos64, generation, effective);
+        return pushPortMirrorRecord(payload, warnOnFull);
+    }
+
+    /** Returns the current monotonic host port-filter cache epoch (unsigned 32-bit). */
+    public int portFilterEpoch() {
+        return portFilterEpoch.get();
+    }
+
+    /**
+     * Publishes one 32-byte {@code MPF1} empty-slot filter verdict into {@value #CFG_PORT_MIRROR_RING}.
+     * Returns {@code false} without logging when the ring is full or arguments are invalid.
+     */
+    public boolean publishPortFilterVerdict(
+        int filterKey, int face, int slot, long itemHash, int metaId, int verdictFlags, int maxStack
+    ) {
+        if (shutdownDone) {
+            return false;
+        }
+        byte[] payload = new PortMirrorContainer.FilterRecord(
+            PortMirrorContainer.PORT_FILTER_OP_SET,
+            face, filterKey, slot, verdictFlags, maxStack, itemHash, metaId, portFilterEpoch.get()
+        ).encodeLe();
+        if (payload == null) {
+            return false;
+        }
+        return pushPortMirrorRecord(payload, false);
+    }
+
+    /**
+     * Publishes one 32-byte {@code MPF1} invalidation record for {@code (filterKey, face, slot, itemHash, metaId)}
+     * (pass {@link PortMirrorContainer#PORT_FILTER_SLOT_ALL} to clear every slot on {@code face}).
+     */
+    public boolean publishPortFilterInvalidate(
+        int filterKey, int face, int slot, long itemHash, int metaId
+    ) {
+        if (shutdownDone) {
+            return false;
+        }
+        byte[] payload = new PortMirrorContainer.FilterRecord(
+            PortMirrorContainer.PORT_FILTER_OP_INVALIDATE,
+            face, filterKey, slot, 0, 0, itemHash, metaId, portFilterEpoch.get()
+        ).encodeLe();
+        if (payload == null) {
+            return false;
+        }
+        return pushPortMirrorRecord(payload, false);
+    }
+
+    /**
+     * Publishes a 32-byte {@code MPF1} {@code CLEAR_ALL} record carrying the current {@link #portFilterEpoch()}.
+     * Returns {@code true} immediately when no port-mirror ring has been allocated yet.
+     */
+    public boolean publishPortFilterClear() {
+        if (shutdownDone || this.portMirrorRing == null) {
+            return true;
+        }
+        byte[] payload = new PortMirrorContainer.FilterRecord(
+            PortMirrorContainer.PORT_FILTER_OP_CLEAR_ALL,
+            PortMirrorContainer.FACE_NONE, 0, PortMirrorContainer.PORT_FILTER_SLOT_ALL,
+            0, 0, 0L, 0, portFilterEpoch.get()
+        ).encodeLe();
+        return payload != null && pushPortMirrorRecord(payload, false);
+    }
+
+    /**
+     * Advances {@link #portFilterEpoch()} and clears the native runtime's port-filter cache
+     * (for example on datapack {@code /reload} or world unload). Also updates
+     * {@value #CFG_PORT_FILTER_EPOCH} out of band when safe so stale in-ring replies are dropped
+     * even if {@value #CFG_PORT_MIRROR_RING} is temporarily full.
+     */
+    public boolean invalidatePortFilterCache() {
+        int nextEpoch = portFilterEpoch.incrementAndGet();
+        if (shutdownDone || this.portMirrorRing == null) {
+            return true;
+        }
+        boolean pushed = publishPortFilterClear();
+        if (!pushed && initialized && backend.isBound() && !isInNativeDispatch()) {
+            try {
+                backend.setConfig(0L, CFG_PORT_FILTER_EPOCH, Long.toString(Integer.toUnsignedLong(nextEpoch)));
+            } catch (Throwable t) {
+                rethrowIfVmError(t);
+                diagRing.warn("PORT_FILTER_EPOCH_FAIL", "Failed publishing " + CFG_PORT_FILTER_EPOCH + ": " + t);
+            }
+        }
+        return pushed;
+    }
+
+    private boolean pushPortMirrorRecord(byte[] payload, boolean warnOnFull) {
         boolean pushed;
         if (!offHeapAddressesReady && !offHeapRebindFailed) {
             synchronized (ringRebindLock) {
@@ -12662,6 +12759,7 @@ public final class HostCoreRuntime {
     }
 
     private void clearPortMirrorRing() {
+        portFilterEpoch.incrementAndGet();
         synchronized (portMirrorLock) {
             DualSpscRing ring = this.portMirrorRing;
             if (ring == null) {

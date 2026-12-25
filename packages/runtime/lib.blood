@@ -3085,6 +3085,7 @@ priv fn rt_reset_live_world_mirror(mut core: RuntimeCore, bh: u64) needs { RtC }
         let b_sl17: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx17)
         rt_return_live_world(mut core, mut b_sl17[0u64])
         world_mirror.clear_all(mut b_sl17[0u64].world_mirror)
+        rt_port_filter_reset_world(mut b_sl17[0u64])
         world_mirror.item_details_clear_all(mut b_sl17[0u64].menu.item_details)
         b_sl17[0u64].local_player_entity_id = 0u64
         b_sl17[0u64].inv = RtInvState.new()
@@ -10732,6 +10733,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     let _wq_shut: u64 = rt_flush_pending_world_query(mut b_sl62[0u64])
     rt_world_query_reset_shutdown(mut b_sl62[0u64])
     rt_item_comp_reset_shutdown(mut b_sl62[0u64])
+    rt_port_filter_reset_shutdown(mut b_sl62[0u64])
     rt_cache_shutdown()
     rt_pending_component_interns_clear(mut b_sl62[0u64])
     rt_pending_chunk_forces_clear(mut b_sl62[0u64])
@@ -14457,6 +14459,7 @@ priv fn apply_config_inner(
             rt_world_query_reset_world(mut b_sl87[0u64])
             rt_tp_flush_cancels(mut b_sl87[0u64], job_pool_handle())
             rt_item_comp_reset_world(mut b_sl87[0u64])
+            rt_port_filter_reset_world(mut b_sl87[0u64])
             let _wq_wd: u64 = rt_flush_pending_world_query(mut b_sl87[0u64])
             let had_prev_wd: bool = core.shader_prev_drawer_open
             core.shader_prev_drawer_open = false
@@ -14482,6 +14485,7 @@ priv fn apply_config_inner(
     rt_lossy_net_refresh_cfg_key(mut b_sl87[0u64], key, val)
     rt_world_query_refresh_cfg_key(mut b_sl87[0u64], key, val)
     rt_item_comp_refresh_cfg_key(mut b_sl87[0u64], key, val)
+    rt_port_filter_refresh_cfg_key(mut b_sl87[0u64], key, val)
     b_sl87[0u64].config.insert(key, val)
     if clear_stale_look {
         b_sl87[0u64].config.insert("bloodstream.look", "")

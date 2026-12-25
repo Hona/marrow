@@ -1549,6 +1549,41 @@ public final class HostCoreRuntimeTest {
                     check(!ring.isEmpty(), "i266: ring non-empty before onServerStop");
                     rt.onServerStop();
                     check(ring.isEmpty(), "i266: onServerStop clears portMirrorRing");
+
+                    // #549: MPF1 verdict, invalidate, reload/world-unload epoch bump + CLEAR_ALL.
+                    checkEq(4, HostCoreRuntime.STORAGE_FLAG_PROBE, "i549: STORAGE_FLAG_PROBE");
+                    int ep0 = rt.portFilterEpoch();
+                    check(rt.publishPortFilterVerdict(
+                        1, PortMirrorContainer.FACE_NORTH, 0, diamondHash, 0,
+                        PortMirrorContainer.PORT_FILTER_ALLOW_INSERT | PortMirrorContainer.PORT_FILTER_ALLOW_MERGE, 64
+                    ), "i549: publish verdict");
+                    byte[] vRaw = ring.tryPop();
+                    PortMirrorContainer.FilterRecord vDec = PortMirrorContainer.decodeFilterRecord(vRaw, 0, vRaw.length);
+                    check(vDec != null && vDec.op() == PortMirrorContainer.PORT_FILTER_OP_SET && vDec.epoch() == ep0,
+                        "i549: decoded verdict matches epoch");
+                    check(rt.publishPortFilterInvalidate(
+                        1, PortMirrorContainer.FACE_NORTH, PortMirrorContainer.PORT_FILTER_SLOT_ALL, diamondHash, 0
+                    ), "i549: publish invalidate");
+                    byte[] iRaw = ring.tryPop();
+                    PortMirrorContainer.FilterRecord iDec = PortMirrorContainer.decodeFilterRecord(iRaw, 0, iRaw.length);
+                    check(iDec != null && iDec.op() == PortMirrorContainer.PORT_FILTER_OP_INVALIDATE
+                        && iDec.slot() == PortMirrorContainer.PORT_FILTER_SLOT_ALL, "i549: decoded wildcard invalidate");
+                    check(rt.invalidatePortFilterCache(), "i549: invalidatePortFilterCache");
+                    int ep1 = rt.portFilterEpoch();
+                    check(ep1 == ep0 + 1, "i549: epoch incremented on reload invalidate");
+                    byte[] cRaw = ring.tryPop();
+                    PortMirrorContainer.FilterRecord cDec = PortMirrorContainer.decodeFilterRecord(cRaw, 0, cRaw.length);
+                    check(cDec != null && cDec.op() == PortMirrorContainer.PORT_FILTER_OP_CLEAR_ALL && cDec.epoch() == ep1,
+                        "i549: CLEAR_ALL carries new epoch");
+                    rt.onWorldUnload();
+                    int ep2 = rt.portFilterEpoch();
+                    check(ep2 == ep1 + 1, "i549: onWorldUnload bumps epoch");
+                    byte[] uRaw = ring.tryPop();
+                    PortMirrorContainer.FilterRecord uDec = PortMirrorContainer.decodeFilterRecord(uRaw, 0, uRaw.length);
+                    check(uDec != null && uDec.op() == PortMirrorContainer.PORT_FILTER_OP_CLEAR_ALL && uDec.epoch() == ep2,
+                        "i549: onWorldUnload publishes CLEAR_ALL");
+                    rt.onBeforeWorldLoad();
+                    check(rt.portFilterEpoch() == ep2 + 1, "i549: onBeforeWorldLoad bumps epoch");
                 }
             } finally {
                 rt.shutdown();
