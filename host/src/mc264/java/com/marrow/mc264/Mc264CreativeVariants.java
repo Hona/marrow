@@ -15,6 +15,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.function.LongFunction;
+import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.flag.FeatureFlagSet;
@@ -32,8 +35,8 @@ import net.minecraft.world.item.Items;
  * {@link #hasAnyOverrides} stays {@code false} and every hook returns in one volatile read.
  *
  * <p>Each entry snapshots its decoded {@link ItemStack} (and raw canonical {@code MCP1} bytes when
- * registered before a {@code StackSerializer} is attached) so later LRU eviction of a transient
- * {@code meta_id} never invalidates a creative-tab entry or icon.
+ * registered before item holder components are bound or a {@code StackSerializer} is attached) so
+ * later LRU eviction of a transient {@code meta_id} never invalidates a creative-tab entry or icon.
  */
 public final class Mc264CreativeVariants {
     private static final String DIAG_CODE = "CREATIVE_TAB_META";
@@ -62,7 +65,7 @@ public final class Mc264CreativeVariants {
             if (cur != null) {
                 return cur;
             }
-            if (item == null || item == Items.AIR) {
+            if (!areItemComponentsBound(item)) {
                 return null;
             }
             if (mcp1Snapshot == null || mcp1Snapshot.length == 0) {
@@ -165,9 +168,14 @@ public final class Mc264CreativeVariants {
             return;
         }
         FeatureFlagSet features = params.enabledFeatures();
+        boolean skippedUnbound = false;
         for (int i = 0, n = ov.stacks.size(); i < n; i++) {
             StackEntry entry = ov.stacks.get(i);
             if (entry.item == null || entry.item == Items.AIR || !entry.item.isEnabled(features)) {
+                continue;
+            }
+            if (entry.cached == null && !areItemComponentsBound(entry.item)) {
+                skippedUnbound = true;
                 continue;
             }
             ItemStack resolved = entry.resolve(ad);
@@ -186,6 +194,9 @@ public final class Mc264CreativeVariants {
                 copy.setCount(1);
                 search.add(copy);
             }
+        }
+        if (skippedUnbound) {
+            MarrowCreativeReset.resetTabsCache();
         }
     }
 
@@ -224,6 +235,26 @@ public final class Mc264CreativeVariants {
 
     /** Handles {@link ClientMediaCodec#SYNC_OP_CREATIVE_TAB_SET_STACKS}. */
     static int handleSyncSetStacks(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        return handleSyncSetStacks(
+            ad, in, inLen, out, outCap,
+            ad != null ? ad::registeredTabByHash : null,
+            Mc264CreativeVariants::lookupTabKey
+        );
+    }
+
+    private static Identifier lookupTabKey(CreativeModeTab tab) {
+        return BuiltInRegistries.CREATIVE_MODE_TAB.getKey(tab);
+    }
+
+    static int handleSyncSetStacks(
+        Mc264Adapter ad,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap,
+        LongFunction<CreativeModeTab> tabLookup,
+        Function<CreativeModeTab, Identifier> tabKeyLookup
+    ) {
         if (in == null || inLen < ClientMediaCodec.CREATIVE_TAB_SYNC_HDR_BYTES || out == null || outCap < 1) {
             return -1;
         }
@@ -256,12 +287,12 @@ public final class Mc264CreativeVariants {
             out[0] = 0;
             return 1;
         }
-        CreativeModeTab tab = ad.registeredTabByHash(tabHash);
+        CreativeModeTab tab = tabLookup != null ? tabLookup.apply(tabHash) : null;
         if (tab == null) {
             out[0] = 0;
             return 1;
         }
-        Identifier tabKey = BuiltInRegistries.CREATIVE_MODE_TAB.getKey(tab);
+        Identifier tabKey = tabKeyLookup != null ? tabKeyLookup.apply(tab) : null;
         Set<String> allowedNs = parseNamespaces(in, ClientMediaCodec.CREATIVE_TAB_SYNC_HDR_BYTES, nsLen);
         if (tabKey == null || !isNamespaceAllowed(tabKey.getNamespace(), allowedNs)) {
             out[0] = 0;
@@ -339,13 +370,31 @@ public final class Mc264CreativeVariants {
         return true;
     }
 
-    private static StackEntry snapshotEntry(Mc264Adapter ad, long itemHash, int metaId, int flags) {
+    /**
+     * Returns {@code true} when {@code item}'s built-in registry holder is bound and has its
+     * {@code DataComponentMap} attached. In Minecraft 26.4.1, {@code new ItemStack(item, count)}
+     * calls {@code Holder.Reference.components()}, which throws
+     * {@code NullPointerException: Components not bound yet} until
+     * {@code DataComponentInitializers.PendingComponents.apply()} runs.
+     */
+    @SuppressWarnings("deprecation")
+    static boolean areItemComponentsBound(Item item) {
+        if (item == null || item == Items.AIR) {
+            return false;
+        }
+        Holder.Reference<Item> ref = item.builtInRegistryHolder();
+        return ref != null && ref.isBound() && ref.areComponentsBound();
+    }
+
+    static StackEntry snapshotEntry(Mc264Adapter ad, long itemHash, int metaId, int flags) {
         Item item = ad.resolveItemByHash(itemHash);
         if (item == null || item == Items.AIR) {
             return null;
         }
+        boolean componentsBound = areItemComponentsBound(item);
         if (metaId == ComponentInternBridge.META_ID_EMPTY) {
-            return new StackEntry(item, itemHash, metaId, null, flags, new ItemStack(item, 1));
+            return new StackEntry(item, itemHash, metaId, null, flags,
+                componentsBound ? new ItemStack(item, 1) : null);
         }
         HostCoreRuntime rt = ad.hostRuntime();
         if (rt == null) {
@@ -357,11 +406,12 @@ public final class Mc264CreativeVariants {
             return null;
         }
         if (Arrays.equals(raw, ComponentInternBridge.emptyPatchBytes())) {
-            return new StackEntry(item, itemHash, ComponentInternBridge.META_ID_EMPTY, null, flags, new ItemStack(item, 1));
+            return new StackEntry(item, itemHash, ComponentInternBridge.META_ID_EMPTY, null, flags,
+                componentsBound ? new ItemStack(item, 1) : null);
         }
         byte[] snap = raw.clone();
-        if (rt.componentSerializer() == null) {
-            // Early boot before a world registry serializer attaches: decode lazily on tab build.
+        if (!componentsBound || rt.componentSerializer() == null) {
+            // Early boot before item holder components bind or a serializer attaches: decode lazily on tab build.
             return new StackEntry(item, itemHash, metaId, snap, flags, null);
         }
         ItemStack built = ad.buildItemStack(item, itemHash, 1, metaId, DIAG_CODE);

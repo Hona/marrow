@@ -7,10 +7,18 @@ import com.marrow.hostcore.ClientMediaCodec;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.HostQueryCodec;
 import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.Xxh64;
 import com.mojang.serialization.JsonOps;
 import io.netty.buffer.Unpooled;
+import java.io.InputStream;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.CodeElement;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -91,6 +99,7 @@ public final class Mc264PillarNPr1Test {
     public static void main(String[] args) throws Exception {
         testCodecAndMoveFlags();
         testNamespaces();
+        testCreativeVariantsUnboundGuardBytecode();
         testSyncComponentInternBlood();
         if (hasBootstrapRuntimeDeps()) {
             BootstrapRunner.run();
@@ -138,6 +147,101 @@ public final class Mc264PillarNPr1Test {
         check(!Mc264CreativeVariants.isNamespaceAllowed("minecraft", parsed), "minecraft denied");
         check(!Mc264CreativeVariants.isNamespaceAllowed("marrow", parsed), "marrow denied");
         check(!Mc264CreativeVariants.isNamespaceAllowed("other", parsed), "other mod ns denied");
+    }
+
+    /** Runs on compile-only CP as well as full runtime CP to guard issue #791 wiring. */
+    private static void testCreativeVariantsUnboundGuardBytecode() throws Exception {
+        check(!Mc264CreativeVariants.areItemComponentsBound(null), "null item components not bound");
+        Set<String> guardInv = methodInvokes(
+            "com/marrow/mc264/Mc264CreativeVariants.class", "areItemComponentsBound");
+        check(guardInv.contains("net/minecraft/core/Holder$Reference.isBound"),
+            "areItemComponentsBound checks Holder.Reference.isBound");
+        check(guardInv.contains("net/minecraft/core/Holder$Reference.areComponentsBound"),
+            "areItemComponentsBound checks Holder.Reference.areComponentsBound");
+        Set<String> snapInv = methodInvokes(
+            "com/marrow/mc264/Mc264CreativeVariants.class", "snapshotEntry");
+        check(snapInv.contains("com/marrow/mc264/Mc264CreativeVariants.areItemComponentsBound"),
+            "snapshotEntry guards on areItemComponentsBound");
+        Set<String> resolveInv = methodInvokes(
+            "com/marrow/mc264/Mc264CreativeVariants$StackEntry.class", "resolve");
+        check(resolveInv.contains("com/marrow/mc264/Mc264CreativeVariants.areItemComponentsBound"),
+            "StackEntry.resolve guards on areItemComponentsBound");
+    }
+
+    private static Set<String> methodInvokes(String resource, String methodName) throws Exception {
+        byte[] bytes;
+        try (InputStream is = Mc264PillarNPr1Test.class.getClassLoader().getResourceAsStream(resource)) {
+            check(is != null, "class resource present: " + resource);
+            bytes = is.readAllBytes();
+        }
+        ClassModel cm = ClassFile.of().parse(bytes);
+        Set<String> out = new HashSet<>();
+        for (MethodModel mm : cm.methods()) {
+            if (!methodName.equals(mm.methodName().stringValue())) {
+                continue;
+            }
+            mm.code().ifPresent(code -> {
+                for (CodeElement el : code) {
+                    if (el instanceof InvokeInstruction inv) {
+                        out.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                    }
+                }
+            });
+        }
+        return out;
+    }
+
+    private static void internBloodPatch(HostCoreRuntime rt, int metaId, byte[] patch, String label) {
+        byte[] req = new byte[4 + patch.length];
+        ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN).putInt(0, metaId);
+        System.arraycopy(patch, 0, req, 4, patch.length);
+        byte[] out = new byte[1];
+        checkEq(1L, rt.handleComponentInternBloodQuery(req, out), label + " intern rc=1");
+        checkEq((byte) 1, out[0], label + " intern accepted");
+    }
+
+    private static byte[] encodeSetStacksSyncReq(
+        int modSlot,
+        long tabHash,
+        long iconItemHash,
+        int iconMetaId,
+        int flags,
+        String namespacesNul,
+        long[] itemHashes,
+        int[] metaIds,
+        int[] stackFlags
+    ) {
+        byte[] ns = namespacesNul.getBytes(StandardCharsets.UTF_8);
+        int count = itemHashes.length;
+        byte[] req = new byte[ClientMediaCodec.CREATIVE_TAB_SYNC_HDR_BYTES
+            + ns.length
+            + count * ClientMediaCodec.CREATIVE_TAB_STACK_BYTES];
+        ByteBuffer bb = ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(modSlot);
+        bb.putLong(tabHash);
+        bb.putLong(iconItemHash);
+        bb.putInt(iconMetaId);
+        bb.putInt(flags);
+        bb.putInt(count);
+        bb.putInt(ns.length);
+        bb.put(ns);
+        for (int i = 0; i < count; i++) {
+            bb.putLong(itemHashes[i]);
+            bb.putInt(metaIds[i]);
+            bb.putInt(stackFlags[i]);
+        }
+        return req;
+    }
+
+    private static void deleteTree(Path root) throws Exception {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        try (var walk = Files.walk(root)) {
+            for (Path p : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        }
     }
 
     private static void testShrinkPattern() {
@@ -270,15 +374,16 @@ public final class Mc264PillarNPr1Test {
     }
 
     private static final class BootstrapRunner {
-        static void run() {
+        static void run() throws Exception {
             SharedConstants.tryDetectVersion();
             Bootstrap.bootStrap();
-            HolderLookup.Provider worldLookup = net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
-            HolderLookup.Provider reloadable = net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(worldLookup);
-            for (net.minecraft.core.component.DataComponentInitializers.PendingComponents<?> p
-                : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
-                p.apply();
-            }
+
+            // 0. Issue #791: op=600 (Ui.creative_tab_set_stacks) on an early client tick before
+            // DataComponentInitializers binds Holder.Reference.components must defer lazily with
+            // zero NPE / HOST_SYNC_CALL_FAIL, survive the pre-world no-op disconnect in
+            // Minecraft.doWorldLoad / ConnectScreen, and resolve once components bind.
+            testEarlyCreativeTabBeforeAndAfterBind();
+
             RegistryAccess.Frozen regs = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
             HolderLookup.Provider lookup = regs;
             RegistryOps<JsonElement> jsonOps = RegistryOps.create(JsonOps.INSTANCE, lookup);
@@ -401,6 +506,240 @@ public final class Mc264PillarNPr1Test {
                     + "\"result\":{\"id\":\"minecraft:stick\"}}");
             check(MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, strictTag).isError(),
                 "missing tag still fails when require_non_empty_tags=false");
+        }
+
+        private static void testEarlyCreativeTabBeforeAndAfterBind() throws Exception {
+            check(!Mc264CreativeVariants.areItemComponentsBound(Items.AIR), "AIR unbound pre-apply");
+            check(!Mc264CreativeVariants.areItemComponentsBound(Items.STICK), "STICK unbound pre-apply");
+            check(!Mc264CreativeVariants.areItemComponentsBound(Items.LEATHER_CHESTPLATE),
+                "LEATHER_CHESTPLATE unbound pre-apply");
+
+            boolean sawUnboundNpe = false;
+            try {
+                new ItemStack(Items.LEATHER_CHESTPLATE, 1);
+            } catch (NullPointerException expected) {
+                sawUnboundNpe = "Components not bound yet".equals(expected.getMessage());
+            }
+            check(sawUnboundNpe, "pre-apply new ItemStack throws NPE 'Components not bound yet'");
+
+            Mc264CreativeVariants.reset();
+            Path tmp = Files.createTempDirectory("marrow-pn1-early-tab-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, false);
+            Mc264Adapter ad = new Mc264Adapter(rt);
+            ad.install();
+            try {
+                check(rt.componentSerializer() != null,
+                    "Mc264Adapter.install attaches componentSerializer before components bind");
+
+                long stickHash = Xxh64.hash("minecraft:stick");
+                long chestHash = Xxh64.hash("minecraft:leather_chestplate");
+                long airHash = Xxh64.hash("minecraft:air");
+
+                byte[] dyedPatch = ComponentInternBridge.encodePatchChecked(List.of(
+                    ComponentInternBridge.ComponentEntry.present(
+                        ComponentInternBridge.KEY_DYED_COLOR,
+                        ComponentInternBridge.encodeI32Payload(0x123456))
+                ));
+                byte[] iconPatch = ComponentInternBridge.encodePatchChecked(List.of(
+                    ComponentInternBridge.ComponentEntry.present(
+                        ComponentInternBridge.KEY_DYED_COLOR,
+                        ComponentInternBridge.encodeI32Payload(0xABCDEF))
+                ));
+                byte[] parentPatch = ComponentInternBridge.encodePatchChecked(List.of(
+                    ComponentInternBridge.ComponentEntry.present(
+                        ComponentInternBridge.KEY_DYED_COLOR,
+                        ComponentInternBridge.encodeI32Payload(0x224466))
+                ));
+                check(dyedPatch != null && iconPatch != null && parentPatch != null, "encoded dyed MCP1 patches");
+
+                int dyedMetaId = 0x8000_2001;
+                int iconMetaId = 0x8000_2002;
+                int parentMetaId = 0x8000_2003;
+                internBloodPatch(rt, dyedMetaId, dyedPatch, "dyed");
+                internBloodPatch(rt, iconMetaId, iconPatch, "icon");
+                internBloodPatch(rt, parentMetaId, parentPatch, "parent");
+
+                // Direct snapshotEntry checks while components are unbound.
+                var bareSnap = Mc264CreativeVariants.snapshotEntry(
+                    ad, stickHash, ComponentInternBridge.META_ID_EMPTY, 0);
+                check(bareSnap != null && bareSnap.cached == null && bareSnap.mcp1Snapshot == null,
+                    "bare snapshotEntry defers ItemStack while unbound");
+                check(bareSnap.resolve(ad) == null, "bare resolve returns null while unbound");
+
+                var dyedSnap = Mc264CreativeVariants.snapshotEntry(ad, chestHash, dyedMetaId, 0);
+                check(dyedSnap != null && dyedSnap.cached == null,
+                    "patched snapshotEntry defers ItemStack while unbound");
+                check(Arrays.equals(dyedPatch, dyedSnap.mcp1Snapshot),
+                    "patched snapshotEntry captures canonical MCP1 bytes");
+                check(dyedSnap.mcp1Snapshot != rt.componentBridge().lookupBytes(dyedMetaId),
+                    "patched snapshotEntry clones MCP1 bytes");
+                check(dyedSnap.resolve(ad) == null, "patched resolve returns null while unbound");
+
+                check(Mc264CreativeVariants.snapshotEntry(
+                    ad, airHash, ComponentInternBridge.META_ID_EMPTY, 0) == null, "AIR skipped");
+                check(Mc264CreativeVariants.snapshotEntry(
+                    ad, 0xDEAD_BEEFL, ComponentInternBridge.META_ID_EMPTY, 0) == null, "unknown item skipped");
+                check(Mc264CreativeVariants.snapshotEntry(
+                    ad, chestHash, 0x8000_9999, 0) == null, "unknown metaId skipped");
+
+                // Full op=600 wire-format call while components are unbound.
+                Identifier tabId = Identifier.fromNamespaceAndPath("integrateddynamics", "main");
+                long tabHash = Xxh64.hash(tabId.toString());
+                CreativeModeTab earlyTab = CreativeModeTab.builder(CreativeModeTab.Row.TOP, 8)
+                    .title(Component.literal("Early Tab"))
+                    .icon(() -> new ItemStack(Items.STICK))
+                    .build();
+
+                byte[] req = encodeSetStacksSyncReq(
+                    3, tabHash, chestHash, iconMetaId,
+                    ClientMediaCodec.CREATIVE_TAB_FLAG_REPLACE,
+                    "integrateddynamics\0",
+                    new long[] { stickHash, chestHash, chestHash },
+                    new int[] { ComponentInternBridge.META_ID_EMPTY, dyedMetaId, parentMetaId },
+                    new int[] { 0, 0, ClientMediaCodec.CREATIVE_TAB_STACK_PARENT_ONLY }
+                );
+                byte[] out = new byte[1];
+
+                // Unregistered tab via Mc264ClientVoices.handleSyncCall(op=600) returns false cleanly.
+                checkEq(1, Mc264ClientVoices.handleSyncCall(
+                    ad, ClientMediaCodec.SYNC_OP_CREATIVE_TAB_SET_STACKS, req, req.length, out, out.length),
+                    "op=600 unregistered tab rc=1");
+                checkEq((byte) 0, out[0], "op=600 unregistered tab out=0");
+
+                // Wrong namespace and META_ID_INVALID are still rejected while unbound.
+                byte[] wrongNsReq = encodeSetStacksSyncReq(
+                    3, tabHash, 0L, 0, 0, "othermod\0",
+                    new long[] { stickHash }, new int[] { 0 }, new int[] { 0 });
+                checkEq(1, Mc264CreativeVariants.handleSyncSetStacks(
+                    ad, wrongNsReq, wrongNsReq.length, out, out.length,
+                    h -> h == tabHash ? earlyTab : null, t -> tabId), "op=600 wrong ns rc=1");
+                checkEq((byte) 0, out[0], "op=600 wrong ns denied");
+
+                byte[] badMetaReq = encodeSetStacksSyncReq(
+                    3, tabHash, 0L, 0, 0, "integrateddynamics\0",
+                    new long[] { chestHash }, new int[] { ComponentInternBridge.META_ID_INVALID }, new int[] { 0 });
+                checkEq(-1, Mc264CreativeVariants.handleSyncSetStacks(
+                    ad, badMetaReq, badMetaReq.length, out, out.length,
+                    h -> h == tabHash ? earlyTab : null, t -> tabId), "op=600 META_ID_INVALID rejected");
+
+                // Valid early-tick op=600 stages lazily and returns true without throwing.
+                checkEq(1, Mc264CreativeVariants.handleSyncSetStacks(
+                    ad, req, req.length, out, out.length,
+                    h -> h == tabHash ? earlyTab : null, t -> tabId), "early op=600 rc=1");
+                checkEq((byte) 1, out[0], "early op=600 accepted");
+                check(Mc264CreativeVariants.hasOverride(earlyTab), "early override installed");
+
+                // Calling overrideIconItem / applyToTab before components bind must not throw.
+                check(Mc264CreativeVariants.overrideIconItem(earlyTab) == null,
+                    "overrideIconItem returns null while unbound");
+                RegistryAccess.Frozen earlyRegs = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+                var earlyParams = new CreativeModeTab.ItemDisplayParameters(
+                    FeatureFlags.DEFAULT_FLAGS, false, earlyRegs);
+                Set<ItemStack> earlyDisplay = ItemStackLinkedSet.createTypeAndComponentsSet();
+                Set<ItemStack> earlySearch = ItemStackLinkedSet.createTypeAndComponentsSet();
+                long epochBeforeEarlyApply = MarrowCreativeReset.tabsResetEpoch();
+                Mc264CreativeVariants.applyToTab(ad, earlyTab, earlyParams, earlyDisplay, earlySearch);
+                checkEq(0, earlyDisplay.size(), "early applyToTab skips unbound display entries");
+                checkEq(0, earlySearch.size(), "early applyToTab skips unbound search entries");
+                check(MarrowCreativeReset.tabsResetEpoch() > epochBeforeEarlyApply,
+                    "early applyToTab invalidates tab cache when skipping unbound entries");
+
+                for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                    check(e.severity() != HostDiagRing.Severity.ERROR,
+                        "no ERROR diagnostic on early op=600 (got " + e.code() + ": " + e.message() + ")");
+                    check(!"HOST_SYNC_CALL_FAIL".equals(e.code()), "no HOST_SYNC_CALL_FAIL on early op=600");
+                }
+
+                // Pre-world no-op disconnect (Minecraft.doWorldLoad / ConnectScreen) preserves staged override.
+                check(!ad.clientHadSession, "no client session before entering a world");
+                Mc264Adapter.onClientDisconnect(null);
+                check(Mc264CreativeVariants.hasOverride(earlyTab),
+                    "pre-world no-op disconnect keeps staged creative-tab override");
+
+                // Evict transient interned meta_ids before binding to verify MCP1 snapshot durability.
+                rt.componentBridge().clear();
+                check(rt.componentBridge().lookupBytes(dyedMetaId) == null, "dyed metaId evicted");
+                check(rt.componentBridge().lookupBytes(iconMetaId) == null, "icon metaId evicted");
+
+                // Bind 26.4.1 built-in registry holder components (matches world load / config phase).
+                HolderLookup.Provider worldLookup =
+                    net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+                HolderLookup.Provider reloadable =
+                    net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(worldLookup);
+                for (net.minecraft.core.component.DataComponentInitializers.PendingComponents<?> p
+                    : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
+                    p.apply();
+                }
+
+                check(!Mc264CreativeVariants.areItemComponentsBound(Items.AIR), "AIR still false post-apply");
+                check(Mc264CreativeVariants.areItemComponentsBound(Items.STICK), "STICK bound post-apply");
+                check(Mc264CreativeVariants.areItemComponentsBound(Items.LEATHER_CHESTPLATE),
+                    "LEATHER_CHESTPLATE bound post-apply");
+
+                // Lazy resolution now produces the exact icon and ordered variant stacks.
+                ItemStack resolvedIcon = Mc264CreativeVariants.overrideIconItem(earlyTab);
+                check(resolvedIcon != null && resolvedIcon.getItem() == Items.LEATHER_CHESTPLATE,
+                    "deferred icon resolves post-apply");
+                checkEq(0xABCDEF, resolvedIcon.get(DataComponents.DYED_COLOR).rgb(),
+                    "deferred icon preserves MCP1 dyed_color after eviction");
+
+                long epochBeforeBoundApply = MarrowCreativeReset.tabsResetEpoch();
+                Mc264CreativeVariants.applyToTab(ad, earlyTab, earlyParams, earlyDisplay, earlySearch);
+                checkEq(epochBeforeBoundApply, MarrowCreativeReset.tabsResetEpoch(),
+                    "post-apply applyToTab does not spuriously reset tab cache");
+                List<ItemStack> dList = new ArrayList<>(earlyDisplay);
+                List<ItemStack> sList = new ArrayList<>(earlySearch);
+                checkEq(3, dList.size(), "deferred display has 3 stacks");
+                checkEq(Items.STICK, dList.get(0).getItem(), "deferred display[0]=STICK");
+                checkEq(0x123456, dList.get(1).get(DataComponents.DYED_COLOR).rgb(),
+                    "deferred display[1] dyed_color");
+                checkEq(0x224466, dList.get(2).get(DataComponents.DYED_COLOR).rgb(),
+                    "deferred display[2] parent-only dyed_color");
+                checkEq(2, sList.size(), "deferred search omits parent-only stack");
+                checkEq(Items.STICK, sList.get(0).getItem(), "deferred search[0]=STICK");
+                checkEq(0x123456, sList.get(1).get(DataComponents.DYED_COLOR).rgb(),
+                    "deferred search[1] dyed_color");
+
+                // Post-bind snapshotEntry eagerly caches both bare and patched ItemStacks.
+                int postMetaId = 0x8000_2004;
+                internBloodPatch(rt, postMetaId, dyedPatch, "post-dyed");
+                var postBare = Mc264CreativeVariants.snapshotEntry(
+                    ad, stickHash, ComponentInternBridge.META_ID_EMPTY, 0);
+                check(postBare != null && postBare.cached != null && postBare.cached.getItem() == Items.STICK,
+                    "post-apply bare snapshotEntry caches eagerly");
+                var postDyed = Mc264CreativeVariants.snapshotEntry(ad, chestHash, postMetaId, 0);
+                check(postDyed != null && postDyed.cached != null
+                        && postDyed.cached.get(DataComponents.DYED_COLOR).rgb() == 0x123456,
+                    "post-apply patched snapshotEntry caches eagerly");
+
+                for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                    check(e.severity() != HostDiagRing.Severity.ERROR,
+                        "no ERROR diagnostic after lazy resolve (got " + e.code() + ": " + e.message() + ")");
+                }
+
+                // Real disconnect after an active client session still clears overrides.
+                ad.clientHadSession = true;
+                Mc264Adapter.onClientDisconnect(null);
+                check(!ad.clientHadSession, "real disconnect clears clientHadSession");
+                check(!Mc264CreativeVariants.hasOverride(earlyTab), "real disconnect clears override");
+                check(Mc264CreativeVariants.overrideIconItem(earlyTab) == null,
+                    "real disconnect clears dynamic icon");
+
+                // op=600 clear-all (tabHash=0) via Mc264ClientVoices.handleSyncCall succeeds.
+                byte[] clearAllReq = encodeSetStacksSyncReq(
+                    3, 0L, 0L, 0, ClientMediaCodec.CREATIVE_TAB_FLAG_CLEAR, "",
+                    new long[0], new int[0], new int[0]);
+                checkEq(1, Mc264ClientVoices.handleSyncCall(
+                    ad, ClientMediaCodec.SYNC_OP_CREATIVE_TAB_SET_STACKS,
+                    clearAllReq, clearAllReq.length, out, out.length), "op=600 clear-all rc=1");
+                checkEq((byte) 1, out[0], "op=600 clear-all out=1");
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+                Mc264CreativeVariants.reset();
+                deleteTree(tmp);
+            }
         }
     }
 }

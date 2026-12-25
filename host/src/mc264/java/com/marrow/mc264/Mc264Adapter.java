@@ -836,6 +836,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final byte[] chunkSkyScratch = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
     private final int[] chunkBiomesScratch = new int[ChunkIngestBridge.BIOME_COUNT];
     private volatile ClientLevel lastClientLevel;
+    volatile boolean clientHadSession;
     private volatile boolean warnedChunkQueueOverflow;
     private static final int MAX_PENDING_CHUNK_GEN = 8_192;
     private static final int MAX_DEFERRED_CHUNK_GEN_WRITES = 65_536;
@@ -1333,6 +1334,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264Clipboard.reset();
             Mc264ClientVoices.reset();
         }
+        clientHadSession = false;
         Mc264CreativeVariants.reset();
         Mc264RedstoneWire.reset();
         Mc264BlockEntityNbt.reset();
@@ -9764,7 +9766,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264Wearables.reset();
         Mc264ClientParticles.reset();
         Mc264ClientVoices.reset();
-        Mc264CreativeVariants.reset();
+        // Minecraft.doWorldLoad and ConnectScreen call disconnectWithProgressScreen() even from
+        // the title screen with no active world or connection. Keep overrides staged on early
+        // client ticks across that no-op disconnect; still clear on every real disconnect.
+        boolean hadClientSession = ad.clientHadSession
+            || ad.cachedClientConn != null
+            || ad.server != null
+            || ad.activeRemoteServerDir != null
+            || (ad.packSyncClient != null && ad.packSyncClient.isRemotePackActive());
+        ad.clientHadSession = false;
+        if (hadClientSession) {
+            Mc264CreativeVariants.reset();
+        }
         ad.stopActiveSoundVoices();
         Mc264MimicModels.reset();
         Mc264LodRenderer lod = ad.lodRenderer;
@@ -9886,6 +9899,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264Wearables.reset();
         Mc264ClientParticles.reset();
         Mc264ClientVoices.reset();
+        ad.clientHadSession = false;
         Mc264CreativeVariants.reset();
         ad.stopActiveSoundVoices();
         ad.closeWorldItemText();
@@ -11935,6 +11949,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.client = mc;
         ClientLevel prev = ad.lastClientLevel;
         ad.lastClientLevel = newLevel;
+        if (newLevel != null) {
+            ad.clientHadSession = true;
+        }
         if (newLevel != prev) {
             ad.hasSentActionState = false;
             if (ad.runtime.isAgentEnabled() && ad.runtime.isInitialized() && !ad.runtime.isShutdown()) {
