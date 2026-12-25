@@ -1020,6 +1020,25 @@ pub fn verify_lockfile_v2(lockfile_src: str, resolved: ResolvedPackV2) -> Result
 /// Produces a deterministic topological ordering and emits plus round-trip verifies
 /// a canonical `marrow.lock` v2 string.
 pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default: u64) -> Result<ResolvedPackV2, SolveError> {
+    solve_pack_v2_with_external_deps(mods, mc_code, allowed_caps_default, false)
+}
+
+/// Resolves `mods` like `solve_pack_v2`, optionally permitting missing external
+/// required dependencies when `allow_external_deps` is `true`.
+///
+/// Missing required dependencies are skipped only when they are absent from
+/// `mods` (neither a package ID nor a `provides` alias), are not the declaring
+/// package itself, and are not `marrow` or `marrow/*` SDK packages. Invalid
+/// SemVer requirements, self-dependencies, cycles, missing `marrow/*` SDK
+/// dependencies, and version conflicts against present packages or aliases
+/// still fail closed. Input manifests are not mutated, and declared dependency
+/// IDs remain in the emitted `marrow.lock` v2 entries.
+pub fn solve_pack_v2_with_external_deps(
+    mods: Vec<ModManifest>,
+    mc_code: str,
+    allowed_caps_default: u64,
+    allow_external_deps: bool,
+) -> Result<ResolvedPackV2, SolveError> {
     if !is_supported_mc_version(mc_code) {
         return .Err(SolveError.UnsupportedMcVersion { mc_code: mc_code.clone() })
     }
@@ -1196,7 +1215,18 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
                 .Ok { value } => move value,
                 .Err { error } => return .Err(error),
             }
-            let is_alias: bool = !compat_ids.contains(raw_target) && alias_to_idx.lookup(raw_target).is_some()
+            let is_present_id: bool = compat_ids.contains(raw_target)
+            let is_alias: bool = !is_present_id && alias_to_idx.lookup(raw_target).is_some()
+            if allow_external_deps
+                && !is_present_id
+                && !is_alias
+                && raw_target != m.id
+                && raw_target != "marrow"
+                && !raw_target.starts_with("marrow/")
+            {
+                di += 1u64
+                continue
+            }
             match resolve_dep_target(raw_target, compat_ids, alias_to_idx, alias_providers) {
                 .Ok { value } => {
                     let resolved_id: str = move value

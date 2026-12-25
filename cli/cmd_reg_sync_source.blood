@@ -1196,6 +1196,7 @@ priv fn run_sync_compile_source(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio, 
         sandbox: true
         allow_input_write: opts.allow_input_write
         allow_files: false
+        allow_external_deps: false
     }
     let sdk_arg: str = if opts.has_sdk_dir { opts.sdk_dir.clone() } else { "" }
     let fused: FuseRunResult = fuse_compile_mods_dir_with_outputs_and_db(

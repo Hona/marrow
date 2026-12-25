@@ -1429,6 +1429,7 @@ priv fn reg_test_ver(ver: str, mc: str, yanked: bool, sdk_hex: str, move layers:
         needs_pc_access: false
         caps: []
         caps_declared: false
+        deps: []
         sdk_schema_hash: sdk_hex.clone()
         layers: move layers
     }
@@ -1915,5 +1916,428 @@ test "add and update skip incompatible clot versions and fail closed when none f
         let upd_none_err: str = install_capture_take(err_cap)
         assert upd_none_err.contains("jei@0.0.6") && upd_none_err.contains(want_diag)
         assert (fs_read_text(pjoin_os(inst_jei, STORE_LOCK_FILENAME)) ?? "") == lock_v5
+    }
+}
+
+priv fn reg_test_mod_json_with_deps(id: str, deps_fragment: str) -> str {
+    let b3: str = "1111111111111111111111111111111111111111111111111111111111111111"
+    let layer: str = "{\"kind\":\"code\",\"blake3\":\"${b3}\",\"size\":16,\"urls\":[\"files/a.marrow\"]}"
+    "{\"schema\":1,\"id\":\"${id}\",\"name\":\"${id}\",\"versions\":[{\"version\":\"0.0.2\",\"mc\":\"26.4.1\",${deps_fragment}\"layers\":[${layer}]}]}"
+}
+
+test "registry_mod_version_deps_parsing_and_validation" {
+    // Omitted and empty deps parse cleanly.
+    let .Ok(omitted) = parse_registry_mod_json(reg_test_mod_json_with_deps("artifacts", "")) else {
+        assert false
+        return
+    }
+    assert omitted.versions[0u64].deps.is_empty()
+
+    let .Ok(empty) = parse_registry_mod_json(reg_test_mod_json_with_deps("artifacts", "\"deps\":[],")) else {
+        assert false
+        return
+    }
+    assert empty.versions[0u64].deps.is_empty()
+
+    // Valid external + marrow/* SDK deps parse and survive pick_mod_version (pinned and unpinned).
+    let valid_json: str = reg_test_mod_json_with_deps(
+        "artifacts",
+        "\"deps\":[{\"id\":\"accessories\",\"req\":\"^0.0.1\"},{\"id\":\"marrow/kits/vanilla\",\"req\":\"^0.3.0\"}],",
+    )
+    let .Ok(parsed) = parse_registry_mod_json(valid_json) else {
+        assert false
+        return
+    }
+    assert parsed.versions[0u64].deps.len() == 2u64
+    assert parsed.versions[0u64].deps[0u64].id == "accessories"
+    assert parsed.versions[0u64].deps[0u64].req == "^0.0.1"
+    assert parsed.versions[0u64].deps[1u64].id == "marrow/kits/vanilla"
+    assert parsed.versions[0u64].deps[1u64].req == "^0.3.0"
+    let .Ok(pinned) = pick_mod_version(parsed, "0.0.2") else { assert false; return }
+    assert pinned.deps.len() == 2u64 && pinned.deps[0u64].id == "accessories"
+    let .Ok(unpinned) = pick_mod_version(parsed, "") else { assert false; return }
+    assert unpinned.deps.len() == 2u64 && unpinned.deps[1u64].id == "marrow/kits/vanilla"
+
+    // Malformed shapes, extra/duplicate keys, unsafe IDs, self-deps, duplicates, and bad SemVer fail closed.
+    let bad_frags: Vec<str> = [
+        "\"deps\":null,",
+        "\"deps\":{},",
+        "\"deps\":\"accessories\",",
+        "\"deps\":[\"accessories\"],",
+        "\"deps\":[{\"id\":\"accessories\"}],",
+        "\"deps\":[{\"req\":\"^0.0.1\"}],",
+        "\"deps\":[{\"id\":123,\"req\":\"^0.0.1\"}],",
+        "\"deps\":[{\"id\":\"accessories\",\"req\":1}],",
+        "\"deps\":[{\"id\":\"accessories\",\"req\":\"^0.0.1\",\"url\":\"https://example.com\"}],",
+        "\"deps\":[{\"id\":\"accessories\",\"req\":\"^0.0.1\",\"path\":\"../x\"}],",
+        "\"deps\":[{\"id\":\"accessories\",\"id\":\"other\",\"req\":\"^0.0.1\"}],",
+        "\"deps\":[{\"id\":\"accessories\",\"req\":\"^0.0.1\",\"req\":\"*\"}],",
+        "\"deps\":[{\"id\":\"accessories\",\"req\":\"^0.0.1\"},{\"id\":\"accessories\",\"req\":\"^0.0.2\"}],",
+        "\"deps\":[{\"id\":\"artifacts\",\"req\":\"^0.0.2\"}],",
+        "\"deps\":[{\"id\":\"../evil\",\"req\":\"^0.0.1\"}],",
+        "\"deps\":[{\"id\":\"Bad_Id\",\"req\":\"^0.0.1\"}],",
+        "\"deps\":[{\"id\":\"a\",\"req\":\"^0.0.1\"}],",
+        "\"deps\":[{\"id\":\"con\",\"req\":\"^0.0.1\"}],",
+        "\"deps\":[{\"id\":\"marrow/\",\"req\":\"^0.3.0\"}],",
+        "\"deps\":[{\"id\":\"marrow/../evil\",\"req\":\"^0.3.0\"}],",
+        "\"deps\":[{\"id\":\"accessories\",\"req\":\"\"}],",
+        "\"deps\":[{\"id\":\"accessories\",\"req\":\"not-semver\"}],",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_frags.len() {
+        assert parse_registry_mod_json(reg_test_mod_json_with_deps("artifacts", bad_frags[bi])) is .Err { .. }
+        bi += 1u64
+    }
+
+    // Oversized req (> 128 bytes) rejected.
+    let long_req: std.bytes.Bytes = std.bytes.Bytes.new()
+    long_req.push_str(">=0.0.1")
+    while long_req.len() <= REG_MAX_DEP_REQ_BYTES {
+        long_req.push_str(", >=0.0.1")
+    }
+    let long_frag: str = "\"deps\":[{\"id\":\"accessories\",\"req\":\"${bytes_to_str_lossy(long_req)}\"}],"
+    assert parse_registry_mod_json(reg_test_mod_json_with_deps("artifacts", long_frag)) is .Err { .. }
+
+    // Exactly REG_MAX_DEPS (64) accepted; 65 rejected.
+    let b64: std.bytes.Bytes = std.bytes.Bytes.new()
+    b64.push_str("\"deps\":[")
+    let k: u64 = 0u64
+    while k < REG_MAX_DEPS {
+        if k > 0u64 { b64.push_byte(',') }
+        b64.push_str("{\"id\":\"dep-${k}\",\"req\":\"^0.1.0\"}")
+        k += 1u64
+    }
+    let b65: std.bytes.Bytes = std.bytes.Bytes.new()
+    b65.push_bytes(b64.view_of())
+    b65.push_str(",{\"id\":\"dep-64\",\"req\":\"^0.1.0\"}],")
+    b64.push_str("],")
+    assert parse_registry_mod_json(reg_test_mod_json_with_deps("artifacts", bytes_to_str_lossy(b64))) is .Ok { .. }
+    assert parse_registry_mod_json(reg_test_mod_json_with_deps("artifacts", bytes_to_str_lossy(b65))) is .Err { .. }
+}
+
+test "registry_topo_order_and_cycle_detection" {
+    let empty_ids: Vec<str> = []
+    let empty_edges: Vec<(u64, u64)> = []
+    let .Ok(eo) = reg_topo_order_deps(empty_ids.view_of(), empty_edges.view_of(), 32u64) else { assert false; return }
+    assert eo.is_empty()
+
+    // No edges: lexicographic order by id.
+    let lex_ids: Vec<str> = ["zeta", "alpha", "mid"]
+    let .Ok(lo) = reg_topo_order_deps(lex_ids.view_of(), empty_edges.view_of(), 32u64) else { assert false; return }
+    assert lo.len() == 3u64 && lex_ids[lo[0u64]] == "alpha" && lex_ids[lo[1u64]] == "mid" && lex_ids[lo[2u64]] == "zeta"
+
+    // alpha depends on zeta -> zeta comes before alpha.
+    let pair_ids: Vec<str> = ["alpha", "zeta"]
+    let pair_edges: Vec<(u64, u64)> = [(0u64, 1u64), (0u64, 1u64)]
+    let .Ok(po) = reg_topo_order_deps(pair_ids.view_of(), pair_edges.view_of(), 1u64) else { assert false; return }
+    assert po.len() == 2u64 && pair_ids[po[0u64]] == "zeta" && pair_ids[po[1u64]] == "alpha"
+
+    // Diamond: app -> (lib-b, lib-a), both -> core. Also catches longest-path depth > max_depth.
+    let d_ids: Vec<str> = ["app", "lib-b", "lib-a", "core"]
+    let d_edges: Vec<(u64, u64)> = [(0u64, 1u64), (0u64, 2u64), (0u64, 3u64), (1u64, 3u64), (2u64, 3u64)]
+    let .Ok(do_ok) = reg_topo_order_deps(d_ids.view_of(), d_edges.view_of(), 2u64) else { assert false; return }
+    assert d_ids[do_ok[0u64]] == "core"
+    assert d_ids[do_ok[1u64]] == "lib-a"
+    assert d_ids[do_ok[2u64]] == "lib-b"
+    assert d_ids[do_ok[3u64]] == "app"
+    match reg_topo_order_deps(d_ids.view_of(), d_edges.view_of(), 1u64) {
+        .Err { error } => assert error.contains("dependency depth exceeds limit of 1"),
+        .Ok { .. } => assert false,
+    }
+
+    // Self-cycle, 2-cycle, and 3-cycle all fail closed with readable paths.
+    let s_edges: Vec<(u64, u64)> = [(0u64, 0u64)]
+    match reg_topo_order_deps(pair_ids.view_of(), s_edges.view_of(), 32u64) {
+        .Err { error } => assert error.contains("dependency cycle detected") && error.contains("alpha -> alpha"),
+        .Ok { .. } => assert false,
+    }
+    let c2_edges: Vec<(u64, u64)> = [(0u64, 1u64), (1u64, 0u64)]
+    match reg_topo_order_deps(pair_ids.view_of(), c2_edges.view_of(), 32u64) {
+        .Err { error } => assert error.contains("dependency cycle detected"),
+        .Ok { .. } => assert false,
+    }
+    let c3_ids: Vec<str> = ["c1", "c2", "c3"]
+    let c3_edges: Vec<(u64, u64)> = [(0u64, 1u64), (1u64, 2u64), (2u64, 0u64)]
+    match reg_topo_order_deps(c3_ids.view_of(), c3_edges.view_of(), 32u64) {
+        .Err { error } => assert error.contains("dependency cycle detected") && error.contains("c1") && error.contains("c2") && error.contains("c3"),
+        .Ok { .. } => assert false,
+    }
+}
+
+test "registry_add_and_play_resolve_transitive_deps" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+
+    provide {
+        InstallCaptureStdio(out_cap, err_cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-reg-deps-106") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer fs_remove_tree_quiet(root)
+
+        let src_dir: str = pjoin_os(root, "src")
+        let reg: str = pjoin_os(root, "reg")
+        let mods_dir: str = pjoin_os(reg, "mods")
+        let packs_dir: str = pjoin_os(reg, "packs")
+        let files_dir: str = pjoin_os(reg, "files")
+        let home: str = pjoin_os(root, "home")
+        assert fs_mkdir_all(src_dir)
+        assert fs_mkdir_all(mods_dir)
+        assert fs_mkdir_all(packs_dir)
+        assert fs_mkdir_all(files_dir)
+
+        assert fs_write_text(pjoin_os(src_dir, "marrow.blood"), "Mod {\n    id: \"sample\"\n    name: \"Sample\"\n    version: \"0.0.1\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        let .Ok(packed) = pack_mod_layers(src_dir, files_dir) else { assert false; return }
+        assert packed.len() == 1u64
+        let code_layer: str = "{\"kind\":\"code\",\"blake3\":\"${packed[0u64].blake3}\",\"size\":${packed[0u64].size},\"urls\":[\"files/${packed[0u64].file}\"]}"
+
+        // artifacts@0.0.2 -> accessories ^0.0.1 + marrow/kits/vanilla ^0.3.0 (SDK dep skipped).
+        // accessories@0.0.1 -> zeta-base ^0.1.0; accessories@0.0.2 does not satisfy ^0.0.1.
+        // zeta-base@0.1.0 is live; zeta-base@0.1.1 is yanked.
+        assert fs_write_text(
+            pjoin_os(mods_dir, "zeta-base.json"),
+            "{\"schema\":1,\"id\":\"zeta-base\",\"name\":\"ZetaBase\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[${code_layer}]},{\"version\":\"0.1.1\",\"mc\":\"26.4.1\",\"yanked\":true,\"layers\":[${code_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(mods_dir, "accessories.json"),
+            "{\"schema\":1,\"id\":\"accessories\",\"name\":\"Accessories\",\"versions\":[{\"version\":\"0.0.1\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"zeta-base\",\"req\":\"^0.1.0\"}],\"layers\":[${code_layer}]},{\"version\":\"0.0.2\",\"mc\":\"26.4.1\",\"layers\":[${code_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(mods_dir, "artifacts.json"),
+            "{\"schema\":1,\"id\":\"artifacts\",\"name\":\"Artifacts\",\"versions\":[{\"version\":\"0.0.2\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"accessories\",\"req\":\"^0.0.1\"},{\"id\":\"marrow/kits/vanilla\",\"req\":\"^0.3.0\"}],\"layers\":[${code_layer}]}]}",
+        )
+
+        // 1. --plan shows all 3 resolved mods and writes no lockfile.
+        let inst_ok: str = pjoin_os(root, "inst-ok")
+        assert cmd_add(["add", "artifacts@0.0.2", "--plan", "--json", "--instance", inst_ok.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let plan_out: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        assert plan_out.contains("\"mods_total\":3")
+        assert !fs_exists(pjoin_os(inst_ok, STORE_LOCK_FILENAME))
+
+        // 2. Real add installs artifacts@0.0.2, accessories@0.0.1 (not 0.0.2), and zeta-base@0.1.0 (not yanked 0.1.1).
+        assert cmd_add(["add", "artifacts", "--json", "--instance", inst_ok.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let _add_out: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        let .Some(lock_raw) = fs_read_bytes(pjoin_os(inst_ok, STORE_LOCK_FILENAME)) else { assert false; return }
+        let .Ok(lock_ok) = parse_store_lock(lock_raw.view_of()) else { assert false; return }
+        assert lock_ok.mods.len() == 3u64
+        assert lock_ok.mods[0u64].id == "accessories" && lock_ok.mods[0u64].version == "0.0.1"
+        assert lock_ok.mods[1u64].id == "artifacts" && lock_ok.mods[1u64].version == "0.0.2"
+        assert lock_ok.mods[2u64].id == "zeta-base" && lock_ok.mods[2u64].version == "0.1.0"
+
+        // 3. Bounds: max_depth and max_mods fail closed on the 3-mod, 2-hop chain.
+        let empty_lock: Vec<LockedStoreMod> = []
+        let art_roots: Vec<(str, str)> = [("artifacts", "0.0.2")]
+        match resolve_mods_with_deps(home, reg, art_roots.view_of(), empty_lock.view_of(), false, false, 1u64, 16u64) {
+            .Err { error } => assert error.contains("dependency depth exceeds limit of 1"),
+            .Ok { .. } => assert false,
+        }
+        match resolve_mods_with_deps(home, reg, art_roots.view_of(), empty_lock.view_of(), false, false, 16u64, 2u64) {
+            .Err { error } => assert error.contains("resolved mod count exceeds limit of 2"),
+            .Ok { .. } => assert false,
+        }
+        let .Ok(ordered_specs) = resolve_mods_with_deps(home, reg, art_roots.view_of(), empty_lock.view_of(), false, false, 2u64, 3u64) else {
+            assert false
+            return
+        }
+        assert ordered_specs.len() == 3u64
+        assert ordered_specs[0u64].locked.id == "zeta-base"
+        assert ordered_specs[1u64].locked.id == "accessories"
+        assert ordered_specs[2u64].locked.id == "artifacts"
+
+        // 4. Existing compatible lock entry is kept without silently upgrading.
+        assert fs_write_text(
+            pjoin_os(mods_dir, "zeta-base.json"),
+            "{\"schema\":1,\"id\":\"zeta-base\",\"name\":\"ZetaBase\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[${code_layer}]},{\"version\":\"0.1.2\",\"mc\":\"26.4.1\",\"layers\":[${code_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(mods_dir, "zeta-user.json"),
+            "{\"schema\":1,\"id\":\"zeta-user\",\"name\":\"ZetaUser\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"zeta-base\",\"req\":\"^0.1.0\"}],\"layers\":[${code_layer}]}]}",
+        )
+        assert cmd_add(["add", "zeta-user", "--json", "--instance", inst_ok.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let zu_out: str = install_capture_take(out_cap)
+        assert zu_out.contains("\"mods_total\":1")
+        let .Some(lock_raw2) = fs_read_bytes(pjoin_os(inst_ok, STORE_LOCK_FILENAME)) else { assert false; return }
+        let .Ok(lock_ok2) = parse_store_lock(lock_raw2.view_of()) else { assert false; return }
+        assert lock_ok2.mods.len() == 4u64
+        assert lock_ok2.mods[2u64].id == "zeta-base" && lock_ok2.mods[2u64].version == "0.1.0"
+
+        // 5. Existing conflicting lock entry fails closed and leaves lock untouched.
+        let inst_conflict: str = pjoin_os(root, "inst-conflict")
+        assert cmd_add(["add", "accessories@0.0.2", "--json", "--instance", inst_conflict.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let _c_out: str = install_capture_take(out_cap)
+        let before_conflict: str = fs_read_text(pjoin_os(inst_conflict, STORE_LOCK_FILENAME)) ?? ""
+        assert cmd_add(["add", "artifacts@0.0.2", "--instance", inst_conflict.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("already locked")
+        assert (fs_read_text(pjoin_os(inst_conflict, STORE_LOCK_FILENAME)) ?? "") == before_conflict
+
+        // 6. Conflicting explicit roots fail closed.
+        let inst_fail: str = pjoin_os(root, "inst-fail")
+        assert cmd_add(["add", "artifacts@0.0.2", "accessories@0.0.2", "--instance", inst_fail.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("dependency conflict")
+        assert !fs_exists(pjoin_os(inst_fail, STORE_LOCK_FILENAME))
+
+        // 7. Transitive PC-access gate is enforced.
+        assert fs_write_text(
+            pjoin_os(mods_dir, "pc-dep.json"),
+            "{\"schema\":1,\"id\":\"pc-dep\",\"name\":\"PcDep\",\"needs_pc_access\":true,\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[${code_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(mods_dir, "safe-app.json"),
+            "{\"schema\":1,\"id\":\"safe-app\",\"name\":\"SafeApp\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"pc-dep\",\"req\":\"^0.1.0\"}],\"layers\":[${code_layer}]}]}",
+        )
+        let inst_pc: str = pjoin_os(root, "inst-pc")
+        assert cmd_add(["add", "safe-app", "--instance", inst_pc.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("--allow-pc-access")
+        assert !fs_exists(pjoin_os(inst_pc, STORE_LOCK_FILENAME))
+        assert cmd_add(["add", "safe-app", "--allow-pc-access", "--json", "--instance", inst_pc.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let _pc_out: str = install_capture_take(out_cap)
+        assert fs_exists(pjoin_os(inst_pc, STORE_LOCK_FILENAME))
+
+        // 8. All-yanked matching dependency fails closed.
+        assert fs_write_text(
+            pjoin_os(mods_dir, "only-yanked.json"),
+            "{\"schema\":1,\"id\":\"only-yanked\",\"name\":\"OnlyYanked\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"yanked\":true,\"layers\":[${code_layer}]},{\"version\":\"0.2.0\",\"mc\":\"26.4.1\",\"layers\":[${code_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(mods_dir, "needs-yanked.json"),
+            "{\"schema\":1,\"id\":\"needs-yanked\",\"name\":\"NeedsYanked\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"only-yanked\",\"req\":\"^0.1.0\"}],\"layers\":[${code_layer}]}]}",
+        )
+        assert cmd_add(["add", "needs-yanked", "--instance", inst_fail.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("yanked")
+        assert !fs_exists(pjoin_os(inst_fail, STORE_LOCK_FILENAME))
+
+        // 9. Cycle detection in cmd_add (2-cycle and 3-cycle, even with mismatched back-edge req).
+        assert fs_write_text(
+            pjoin_os(mods_dir, "cyc-a.json"),
+            "{\"schema\":1,\"id\":\"cyc-a\",\"name\":\"CycA\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"cyc-b\",\"req\":\"^0.1.0\"}],\"layers\":[${code_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(mods_dir, "cyc-b.json"),
+            "{\"schema\":1,\"id\":\"cyc-b\",\"name\":\"CycB\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"cyc-a\",\"req\":\"^9.0.0\"}],\"layers\":[${code_layer}]}]}",
+        )
+        assert cmd_add(["add", "cyc-a", "--instance", inst_fail.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        let cyc_err: str = install_capture_take(err_cap)
+        assert cyc_err.contains("dependency cycle detected") && cyc_err.contains("cyc-a -> cyc-b -> cyc-a")
+        assert !fs_exists(pjoin_os(inst_fail, STORE_LOCK_FILENAME))
+
+        // 10. cmd_play includes missing transitive .clot deps in dependency-first order and rejects conflicts/cycles/source-only deps.
+        let .Some(host_kind) = host_clot_layer_kind_for(host_os(), host_cpu()) else {
+            return
+        }
+        let want_hash: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH)
+        let abi_ver: u32 = abi_vtable.ABI_VTABLE_VERSION
+        let (zl1_bytes, zl1_b3) = reg_test_make_clot("zeta-lib", "0.1.0")
+        let (zl2_bytes, zl2_b3) = reg_test_make_clot("zeta-lib", "0.2.0")
+        let (aa_bytes, aa_b3) = reg_test_make_clot("alpha-app", "0.1.0")
+        assert fs_write_bytes(pjoin_os(files_dir, "zeta-lib-0.1.0.clot"), zl1_bytes.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "zeta-lib-0.2.0.clot"), zl2_bytes.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "alpha-app-0.1.0.clot"), aa_bytes.view_of())
+
+        let zl1_layer: str = "{\"kind\":\"${host_kind}\",\"blake3\":\"${zl1_b3}\",\"size\":${zl1_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/zeta-lib-0.1.0.clot\"]}"
+        let zl2_layer: str = "{\"kind\":\"${host_kind}\",\"blake3\":\"${zl2_b3}\",\"size\":${zl2_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/zeta-lib-0.2.0.clot\"]}"
+        let aa_layer: str = "{\"kind\":\"${host_kind}\",\"blake3\":\"${aa_b3}\",\"size\":${aa_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/alpha-app-0.1.0.clot\"]}"
+
+        assert fs_write_text(
+            pjoin_os(mods_dir, "zeta-lib.json"),
+            "{\"schema\":1,\"id\":\"zeta-lib\",\"name\":\"ZetaLib\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},${zl1_layer}]},{\"version\":\"0.2.0\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},${zl2_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(mods_dir, "alpha-app.json"),
+            "{\"schema\":1,\"id\":\"alpha-app\",\"name\":\"AlphaApp\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"zeta-lib\",\"req\":\"^0.1.0\"},{\"id\":\"marrow/kits/vanilla\",\"req\":\"^0.3.0\"}],\"layers\":[${code_layer},${aa_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(mods_dir, "needs-src.json"),
+            "{\"schema\":1,\"id\":\"needs-src\",\"name\":\"NeedsSrc\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"zeta-base\",\"req\":\"^0.1.0\"}],\"layers\":[${code_layer},${aa_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(packs_dir, "demo-ok.json"),
+            "{\"schema\":1,\"id\":\"demo-ok\",\"name\":\"DemoOk\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"1.0.0\",\"mc\":\"26.4.1\",\"mods\":[{\"id\":\"alpha-app\",\"version\":\"0.1.0\"}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(packs_dir, "demo-conflict.json"),
+            "{\"schema\":1,\"id\":\"demo-conflict\",\"name\":\"DemoConflict\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"1.0.0\",\"mc\":\"26.4.1\",\"mods\":[{\"id\":\"alpha-app\",\"version\":\"0.1.0\"},{\"id\":\"zeta-lib\",\"version\":\"0.2.0\"}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(packs_dir, "demo-srcdep.json"),
+            "{\"schema\":1,\"id\":\"demo-srcdep\",\"name\":\"DemoSrcDep\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"1.0.0\",\"mc\":\"26.4.1\",\"mods\":[{\"id\":\"needs-src\",\"version\":\"0.1.0\"}]}]}",
+        )
+
+        let play_inst: str = pjoin_os(root, "play-ok")
+        assert cmd_play(["play", "demo-ok", "--json", "--instance", play_inst.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let play_out: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        assert play_out.contains("\"mods_total\":2")
+        let clot_arg: str = try { std.json.Cursor.new(play_out).field("clot")?.as_str()? } catch { std.json.Bad { .. } => "" }
+        let z_pos: u64 = try { clot_arg.find("zeta-lib.clot")? } catch { NotFound { .. } => std.u64.MAX }
+        let a_pos: u64 = try { clot_arg.find("alpha-app.clot")? } catch { NotFound { .. } => std.u64.MAX }
+        assert z_pos < a_pos && a_pos < std.u64.MAX
+        assert fs_exists(pjoin_os(pjoin_os(play_inst, "mods"), "zeta-lib.clot"))
+        assert fs_exists(pjoin_os(pjoin_os(play_inst, "mods"), "alpha-app.clot"))
+        // Lockfile stays sorted by id even though -Dmarrow.clot is ordered dependencies-first.
+        let .Some(pl_raw) = fs_read_bytes(pjoin_os(play_inst, STORE_LOCK_FILENAME)) else { assert false; return }
+        let .Ok(pl) = parse_store_lock(pl_raw.view_of()) else { assert false; return }
+        assert pl.mods.len() == 2u64
+        assert pl.mods[0u64].id == "alpha-app" && pl.mods[0u64].version == "0.1.0"
+        assert pl.mods[1u64].id == "zeta-lib" && pl.mods[1u64].version == "0.1.0"
+
+        let play_fail: str = pjoin_os(root, "play-fail")
+        assert cmd_play(["play", "demo-conflict", "--instance", play_fail.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("dependency conflict")
+        assert !fs_exists(pjoin_os(play_fail, STORE_LOCK_FILENAME))
+
+        assert cmd_play(["play", "demo-srcdep", "--instance", play_fail.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("zeta-base")
+        assert !fs_exists(pjoin_os(play_fail, STORE_LOCK_FILENAME))
+
+        // Transitive cycle with .clot layers fails closed in cmd_play.
+        let (pa_bytes, pa_b3) = reg_test_make_clot("play-cyc-a", "0.1.0")
+        let (pb_bytes, pb_b3) = reg_test_make_clot("play-cyc-b", "0.1.0")
+        assert fs_write_bytes(pjoin_os(files_dir, "pca.clot"), pa_bytes.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "pcb.clot"), pb_bytes.view_of())
+        let pa_layer: str = "{\"kind\":\"${host_kind}\",\"blake3\":\"${pa_b3}\",\"size\":${pa_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/pca.clot\"]}"
+        let pb_layer: str = "{\"kind\":\"${host_kind}\",\"blake3\":\"${pb_b3}\",\"size\":${pb_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/pcb.clot\"]}"
+        assert fs_write_text(
+            pjoin_os(mods_dir, "play-cyc-a.json"),
+            "{\"schema\":1,\"id\":\"play-cyc-a\",\"name\":\"PCA\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"play-cyc-b\",\"req\":\"^0.1.0\"}],\"layers\":[${pa_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(mods_dir, "play-cyc-b.json"),
+            "{\"schema\":1,\"id\":\"play-cyc-b\",\"name\":\"PCB\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"play-cyc-a\",\"req\":\"^0.1.0\"}],\"layers\":[${pb_layer}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(packs_dir, "demo-cyc.json"),
+            "{\"schema\":1,\"id\":\"demo-cyc\",\"name\":\"DemoCyc\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"1.0.0\",\"mc\":\"26.4.1\",\"mods\":[{\"id\":\"play-cyc-a\",\"version\":\"0.1.0\"}]}]}",
+        )
+        assert cmd_play(["play", "demo-cyc", "--instance", play_fail.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("dependency cycle detected")
+        assert !fs_exists(pjoin_os(play_fail, STORE_LOCK_FILENAME))
+
+        // Transitive dep with untrusted HTTPS .clot URL fails closed in cmd_add.
+        assert fs_write_text(
+            pjoin_os(mods_dir, "evil-dep.json"),
+            "{\"schema\":1,\"id\":\"evil-dep\",\"name\":\"EvilDep\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[{\"kind\":\"${host_kind}\",\"blake3\":\"${zl1_b3}\",\"size\":${zl1_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"https://github.com/evil/repo/releases/download/v1/evil.clot\"]}]}]}",
+        )
+        assert fs_write_text(
+            pjoin_os(mods_dir, "uses-evil.json"),
+            "{\"schema\":1,\"id\":\"uses-evil\",\"name\":\"UsesEvil\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"evil-dep\",\"req\":\"^0.1.0\"}],\"layers\":[${aa_layer}]}]}",
+        )
+        let evil_home: str = pjoin_os(root, "evil-home")
+        assert cmd_add(["add", "uses-evil", "--instance", play_fail.clone(), "--home", evil_home, "--registry", reg.clone()]) == 1u8
+        let _evil_err: str = install_capture_take(err_cap)
+        assert !fs_exists(pjoin_os(play_fail, STORE_LOCK_FILENAME))
     }
 }
