@@ -3744,11 +3744,12 @@ priv fn rtw_open_screen_for(
         }
         0u64
     }
+    let owner_hash: u64 = rt_open_menu_resolve_mod_hash(b, mod_slot)
     let elsewhere: bool = live && rt_player_is_elsewhere(b, live_eid)
     let shown: bool = if elsewhere {
-        rt_open_screen_elsewhere(b, live_eid, screen_id, dim, x, y, z)
+        rt_open_screen_elsewhere(b, live_eid, screen_id, dim, x, y, z, owner_hash)
     } else {
-        rtw_show_screen_here(mut b, player_id, screen_id, dim, marrow.pack_block_pos(x, y, z))
+        rtw_show_screen_here_for(mut b, mod_slot, owner_hash, true, player_id, screen_id, dim, marrow.pack_block_pos(x, y, z))
     }
     if !shown {
         return false
@@ -3756,9 +3757,11 @@ priv fn rtw_open_screen_for(
     if live {
         rt_open_menu_record(mut b, mod_slot, live_eid, screen_id, dim, x, y, z)
     } else {
-        let owner_hash: u64 = rt_open_menu_resolve_mod_hash(b, mod_slot)
         let _rec: bool = marrow.sim_record_open_menu_locked(mut b.sim, player_id, owner_hash, screen_id, false, true, dim, x, y, z)
         b.sim.screens.push(marrow.ScreenEvent { player_id, screen_id, dim, x, y, z, opened: true })
+        marrow.sim_reset_screen_owner_locked(mut b.sim)
+        b.sim.screen_meta.active_screen_owner = mod_slot
+        b.sim.screen_meta.active_screen_owner_hash = owner_hash
         b.sim.gui_screen_open = true
         b.sim.gui_screen_id = screen_id.to_u32()
     }
@@ -3773,10 +3776,25 @@ priv fn rtw_open_screen_for(
     true
 }
 
-/// Shows mod screen `screen_id` in the game on this machine and frees the cursor. Returns `false` without
-/// changing anything when the command ring is full.
+/// Shows mod screen `screen_id` in the game on this machine without a mod owner and frees the cursor.
+/// Returns `false` without changing anything when the command ring is full.
 pub fn rtw_show_screen_here(
     mut b: HostBridge,
+    player_id: u32,
+    screen_id: u16,
+    dim: i32,
+    pos64: u64,
+) -> bool needs { sys.SysC } {
+    rtw_show_screen_here_for(mut b, NO_ACTIVE_MOD_SLOT, 0u64, false, player_id, screen_id, dim, pos64)
+}
+
+/// Shows mod screen `screen_id` owned by `(owner_slot, owner_mod_hash)` in the game on this machine
+/// and frees the cursor. Returns `false` without changing anything when the command ring is full.
+pub fn rtw_show_screen_here_for(
+    mut b: HostBridge,
+    owner_slot: u32,
+    owner_mod_hash: u64,
+    from_server: bool,
     player_id: u32,
     screen_id: u16,
     dim: i32,
@@ -3796,7 +3814,16 @@ pub fn rtw_show_screen_here(
     b.marrow_screen_open = true
     b.marrow_screen_host_acked = false
     b.screen_open = true
+    b.screen_meta.stack.clear()
+    b.screen_meta.active_screen_owner = owner_slot
+    b.screen_meta.active_screen_owner_hash = owner_mod_hash
+    b.screen_meta.active_screen_from_server = from_server
+    b.screen_meta.active_screen_orphaned = false
     b.screen_meta.active_screen_flags = 0u16
+    b.screen_meta.has_vanilla_parent = false
+    b.screen_meta.suspended_for_vanilla_child = false
+    b.screen_meta.pop_suspend_pending = false
+    b.screen_meta.accept_mod_drop = false
     rt_virt_menu_clear(mut b.menu.virt)
     b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
     true
@@ -4625,6 +4652,8 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             b_sl33[0u64].marrow_screen_open = false
             b_sl33[0u64].marrow_screen_host_acked = false
             b_sl33[0u64].screen_open = false
+            rt_screen_stack_reset(mut b_sl33[0u64].screen_meta)
+            rt_virt_menu_clear(mut b_sl33[0u64].menu.virt)
             return true
         }
         let .Some(idx) = rt_find_player_idx(b_sl33[0u64].sim, player_id) else {
@@ -4640,10 +4669,13 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             b_sl33[0u64].sim.screens.push(marrow.ScreenEvent { player_id, screen_id, dim, x, y, z, opened: false })
             b_sl33[0u64].sim.gui_screen_open = false
             b_sl33[0u64].sim.gui_screen_id = 0u32
+            marrow.sim_reset_screen_owner_locked(mut b_sl33[0u64].sim)
             b_sl33[0u64].active_screen_id = 0u32
             b_sl33[0u64].marrow_screen_open = false
             b_sl33[0u64].marrow_screen_host_acked = false
             b_sl33[0u64].screen_open = false
+            rt_screen_stack_reset(mut b_sl33[0u64].screen_meta)
+            rt_virt_menu_clear(mut b_sl33[0u64].menu.virt)
             true
         } else {
             false
@@ -4871,15 +4903,20 @@ pub fn rtw_open_local_screen(mut b: HostBridge, screen_id: u16) -> bool needs { 
     if screen_id == 0u16 || is_reserved_builtin_screen_id(screen_id) {
         return false
     }
+    let slot: u32 = b.active_mod_slot
     if b.screen_meta.in_open_config {
-        return rtw_open_local_screen_ex(mut b, b.active_mod_slot, screen_id, 0u32)
+        return rtw_open_local_screen_ex(mut b, slot, screen_id, 0u32)
     }
-    rtw_open_local_screen_unchecked(mut b, screen_id)
+    rtw_open_local_screen_unchecked_for(mut b, slot, screen_id)
 }
 
-/// Internal local-screen opener shared by `rtw_open_local_screen` and `builtin_ui.blood`
-/// (allows reserved `0xFF00+` built-in runtime screen IDs).
+/// Internal local-screen opener used by `builtin_ui.blood` (allows reserved `0xFF00+` built-in
+/// runtime screen IDs and leaves the screen unowned by any mod slot).
 priv fn rtw_open_local_screen_unchecked(mut b: HostBridge, screen_id: u16) -> bool needs { sys.SysC } {
+    rtw_open_local_screen_unchecked_for(mut b, NO_ACTIVE_MOD_SLOT, screen_id)
+}
+
+priv fn rtw_open_local_screen_unchecked_for(mut b: HostBridge, owner_slot: u32, screen_id: u16) -> bool needs { sys.SysC } {
     if screen_id == 0u16 || b.screen_open || rt_bridge_has_marrow_screen(b) {
         return false
     }
@@ -4893,15 +4930,29 @@ priv fn rtw_open_local_screen_unchecked(mut b: HostBridge, screen_id: u16) -> bo
             return false
         }
     }
+    let eff_owner: u32 = if is_reserved_builtin_screen_id(screen_id) { NO_ACTIVE_MOD_SLOT } else { owner_slot }
+    let owner_hash: u64 = rt_open_menu_resolve_mod_hash(b, eff_owner)
     if !rt_bridge_uses_live_world(b) {
+        marrow.sim_reset_screen_owner_locked(mut b.sim)
         b.sim.gui_screen_open = true
         b.sim.gui_screen_id = screen_id.to_u32()
+        b.sim.screen_meta.active_screen_owner = eff_owner
+        b.sim.screen_meta.active_screen_owner_hash = owner_hash
     }
     b.active_screen_id = screen_id.to_u32()
     b.marrow_screen_open = true
     b.marrow_screen_host_acked = false
     b.screen_open = true
+    b.screen_meta.stack.clear()
+    b.screen_meta.active_screen_owner = eff_owner
+    b.screen_meta.active_screen_owner_hash = owner_hash
+    b.screen_meta.active_screen_from_server = false
+    b.screen_meta.active_screen_orphaned = false
     b.screen_meta.active_screen_flags = 0u16
+    b.screen_meta.has_vanilla_parent = false
+    b.screen_meta.suspended_for_vanilla_child = false
+    b.screen_meta.pop_suspend_pending = false
+    b.screen_meta.accept_mod_drop = false
     rt_virt_menu_clear(mut b.menu.virt)
     b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
     true
@@ -4919,11 +4970,19 @@ pub fn rtw_close_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
     true
 }
 
-/// `Ui.close_local_screen`: closes a Marrow screen as `rtw_close_screen` does, and asks the host to
-/// close a vanilla container screen. Returns `false`, changing nothing, when neither is open or the
-/// command ring rejects the command.
+/// Closes a non-built-in Marrow screen (without per-mod owner filtering, for internal runtime callers)
+/// or asks the host to close a vanilla container screen.
 pub fn rtw_close_local_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
-    if rt_bridge_has_marrow_screen(b) && b.active_screen_id >= BUILTIN_SCREEN_MIN.to_u32() {
+    rtw_close_local_screen_for(mut b, NO_ACTIVE_MOD_SLOT)
+}
+
+/// `Ui.close_local_screen` scoped to `caller_slot` (`NO_ACTIVE_MOD_SLOT` for internal runtime callers).
+/// Closes a Marrow screen only when owned by `caller_slot` (and never a reserved `0xFF00+` built-in
+/// screen), or asks the host to close a vanilla container screen. Returns `false`, changing nothing,
+/// when neither is open, another mod owns the active Marrow screen, or the command ring rejects it.
+pub fn rtw_close_local_screen_for(mut b: HostBridge, caller_slot: u32) -> bool needs { sys.SysC } {
+    let has_marrow: bool = rt_bridge_has_marrow_screen(b)
+    if has_marrow && b.active_screen_id >= BUILTIN_SCREEN_MIN.to_u32() {
         return false
     }
     let shown: u32 = if b.frame_addr != 0u64 {
@@ -4932,8 +4991,11 @@ pub fn rtw_close_local_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
         0u32
     }
     let container: bool = (shown & RT_MC_SCREEN_CONTAINER) != 0u32
-    let own: bool = rt_bridge_has_marrow_screen(b) || b.sim.gui_screen_open || (shown & RT_MC_SCREEN_MARROW) != 0u32
+    let own: bool = has_marrow || b.sim.gui_screen_open || (shown & RT_MC_SCREEN_MARROW) != 0u32
     if !container && !own {
+        return false
+    }
+    if has_marrow && caller_slot != NO_ACTIVE_MOD_SLOT && !rt_screen_owner_matches(b, caller_slot) {
         return false
     }
     if !container && own && rtw_pop_local_screen_stack(mut b) {
@@ -4952,6 +5014,79 @@ pub fn rtw_close_local_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
     true
 }
 
+/// `WorldWrite.close_screen` scoped to `caller_slot` (`NO_ACTIVE_MOD_SLOT` for internal runtime callers).
+/// Rejects closing a reserved `0xFF00+` built-in screen or a Marrow screen owned by another mod.
+pub fn rtw_close_screen_for(mut b: HostBridge, caller_slot: u32, player_id: u32) -> bool needs { sys.SysC } {
+    if player_id == marrow.LOCAL_PLAYER_ID {
+        if rt_bridge_has_marrow_screen(b) {
+            if b.active_screen_id >= BUILTIN_SCREEN_MIN.to_u32() {
+                return false
+            }
+            if caller_slot != NO_ACTIVE_MOD_SLOT && !rt_screen_owner_matches(b, caller_slot) {
+                return false
+            }
+        }
+        let ok: bool = rtw_close_screen(mut b)
+        if ok && !rt_bridge_uses_live_world(b) {
+            marrow.sim_clear_open_menu_locked(mut b.sim, player_id)
+        }
+        return ok
+    }
+    let live: bool = rt_bridge_uses_live_world(b)
+    let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+    let elsewhere: bool = live && rt_player_is_elsewhere(b, eid)
+    let is_local_player: bool = if live && !elsewhere {
+        let me: u32 = rt_net_local_sender_id(b)
+        me != 0u32 && me == (eid & 0xFFFF_FFFFu64).to_u32()
+    } else {
+        false
+    }
+    if elsewhere {
+        if caller_slot != NO_ACTIVE_MOD_SLOT {
+            if rt_open_menu_find_idx(b.open_menus, eid) is .Some(idx) {
+                if !rt_open_menu_owner_matches(b, b.open_menus.entries[idx], caller_slot) {
+                    return false
+                }
+            }
+        }
+        let ok: bool = rt_close_screen_elsewhere(b, eid)
+        if ok && b.sim_cmd_mode == SIM_CMD_LIVE {
+            rt_open_menu_clear_player(mut b.open_menus, eid)
+        }
+        return ok
+    }
+    if rt_bridge_has_marrow_screen(b) && b.active_screen_id >= BUILTIN_SCREEN_MIN.to_u32() {
+        return false
+    }
+    if caller_slot != NO_ACTIVE_MOD_SLOT {
+        let found_om: Option<u64> = if live { rt_open_menu_find_idx(b.open_menus, eid) } else { .None }
+        if found_om is .Some(idx) {
+            if !rt_open_menu_owner_matches(b, b.open_menus.entries[idx], caller_slot) {
+                return false
+            }
+            if is_local_player && rt_bridge_has_marrow_screen(b) && !rt_screen_owner_matches(b, caller_slot) {
+                return false
+            }
+        } else if rt_bridge_has_marrow_screen(b) && !rt_screen_owner_matches(b, caller_slot) {
+            return false
+        }
+    }
+    let ok: bool = rtw_push_close_screen_cmd(b, player_id, 0u16)
+    if ok {
+        if live {
+            if is_local_player {
+                rtw_forget_screen(mut b)
+            }
+            if b.sim_cmd_mode == SIM_CMD_LIVE {
+                rt_open_menu_clear_player(mut b.open_menus, eid)
+            }
+        } else {
+            marrow.sim_clear_open_menu_locked(mut b.sim, player_id)
+        }
+    }
+    ok
+}
+
 priv fn rtw_forget_screen(mut b: HostBridge) {
     if b.sim_cmd_mode == SIM_CMD_LIVE
         && b.local_player_entity_id != 0u64
@@ -4967,6 +5102,7 @@ priv fn rtw_forget_screen(mut b: HostBridge) {
     b.screen_open = false
     b.sim.gui_screen_open = false
     b.sim.gui_screen_id = 0u32
+    marrow.sim_reset_screen_owner_locked(mut b.sim)
     rt_screen_stack_reset(mut b.screen_meta)
     rt_menu_close_local(mut b)
     if had_parent {
@@ -7579,36 +7715,8 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_bx75: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx75)
         let b_sl75: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx75)
-        if player_id == marrow.LOCAL_PLAYER_ID {
-            if rt_bridge_has_marrow_screen(b_sl75[0u64]) && b_sl75[0u64].active_screen_id >= BUILTIN_SCREEN_MIN.to_u32() {
-                return false
-            }
-            let ok: bool = rtw_close_screen(mut b_sl75[0u64])
-            if ok && !rt_bridge_uses_live_world(b_sl75[0u64]) {
-                marrow.sim_clear_open_menu_locked(mut b_sl75[0u64].sim, player_id)
-            }
-            ok
-        } else {
-            let live: bool = rt_bridge_uses_live_world(b_sl75[0u64])
-            let eid: u64 = rt_resolve_player_entity_id(b_sl75[0u64], player_id)
-            let ok: bool = if live && rt_player_is_elsewhere(b_sl75[0u64], eid) {
-                rt_close_screen_elsewhere(b_sl75[0u64], eid)
-            } else if rt_bridge_has_marrow_screen(b_sl75[0u64]) && b_sl75[0u64].active_screen_id >= BUILTIN_SCREEN_MIN.to_u32() {
-                return false
-            } else {
-                rtw_push_close_screen_cmd(b_sl75[0u64], player_id, 0u16)
-            }
-            if ok {
-                if live {
-                    if b_sl75[0u64].sim_cmd_mode == SIM_CMD_LIVE {
-                        rt_open_menu_clear_player(mut b_sl75[0u64].open_menus, eid)
-                    }
-                } else {
-                    marrow.sim_clear_open_menu_locked(mut b_sl75[0u64].sim, player_id)
-                }
-            }
-            ok
-        }
+        let slot: u32 = b_sl75[0u64].active_mod_slot
+        rtw_close_screen_for(mut b_sl75[0u64], slot, player_id)
     }
     fn set_damage_out(amount: f32) {
         let b_bx76: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

@@ -666,29 +666,43 @@ public final class Mc264PlayerOps {
         return until != null && !VersionPolicy.isHandshakeExpired(serverTick(player), until);
     }
 
-    private boolean handleScreen(ServerPlayer sp, int subFlags, byte[] payload, int offset, int length) {
-        if (length != PlayerOpsCodec.SCREEN_CMD_BYTES || (subFlags & ~1) != 0
+    /** Strictly decodes one 32-byte {@link PlayerOpsCodec#SUB_SCREEN} command payload, or {@code null}. */
+    static ScreenFrame decodeScreenCommand(int subFlags, byte[] payload, int offset, int length, int token) {
+        if (payload == null || offset < 0 || length != PlayerOpsCodec.SCREEN_CMD_BYTES
+            || offset > payload.length - length || (subFlags & ~1) != 0
             || PlayerOpsCodec.le16(payload, offset + 10) != 0) {
-            return false;
+            return null;
         }
         boolean open = subFlags == 1;
         int screenId = PlayerOpsCodec.le16(payload, offset + 8);
         int dim = PlayerOpsCodec.le32(payload, offset + 12);
         long pos64 = PlayerOpsCodec.le64(payload, offset + 16);
-        if (open ? screenId >= ScreenMetaCodec.BUILTIN_SCREEN_MIN : (screenId != 0 || dim != 0 || pos64 != 0L)) {
+        long ownerModHash = PlayerOpsCodec.le64(payload, offset + 24);
+        if (open ? screenId >= ScreenMetaCodec.BUILTIN_SCREEN_MIN
+            : (screenId != 0 || dim != 0 || pos64 != 0L || ownerModHash != 0L)) {
+            return null;
+        }
+        return new ScreenFrame(open, open ? token : 0, screenId, dim, pos64, ownerModHash);
+    }
+
+    private boolean handleScreen(ServerPlayer sp, int subFlags, byte[] payload, int offset, int length) {
+        ScreenFrame parsed = decodeScreenCommand(subFlags, payload, offset, length, 0);
+        if (parsed == null) {
             return false;
         }
         if (sp.connection == null || !canShowScreens(sp)) {
             return true;
         }
-        int token = open ? recordScreenOpened(sp.getId()) : 0;
-        if (!open) {
+        int token = parsed.open() ? recordScreenOpened(sp.getId()) : 0;
+        if (!parsed.open()) {
             OpenMenuEntry e = openMenus.get(sp.getId());
             if (e != null) {
                 e.screenToken = 0;
             }
         }
-        ScreenFrame frame = new ScreenFrame(open, token, screenId, dim, pos64);
+        ScreenFrame frame = parsed.open()
+            ? new ScreenFrame(true, token, parsed.screenId(), parsed.dim(), parsed.pos64(), parsed.ownerModHash())
+            : parsed;
         sp.connection.send(new ClientboundCustomPayloadPacket(
             new MarrowPayload(MarrowPayload.typeFor(PackSyncCodec.CHANNEL_SCREEN), frame.encode())
         ));

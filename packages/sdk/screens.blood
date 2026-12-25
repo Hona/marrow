@@ -573,6 +573,9 @@ pub fn decode_mod_update_info(raw: [u8]) -> Option<ModUpdateInfo> {
     })
 }
 
+/// Sentinel stored in `SimScreenMetaState.active_screen_owner` when no mod slot owns the active screen.
+pub const SIM_NO_SCREEN_OWNER: u32 = 0xFFFF_FFFFu32
+
 /// `SimHost` state backing PR 2 mod-metadata, screen-lifecycle, menu-button, and safe host-action ops.
 pub struct SimScreenMetaState {
     /// Simulated calling mod slot returned by `Core.self_mod_slot()`.
@@ -601,10 +604,20 @@ pub struct SimScreenMetaState {
     pub screen_flags: u32
     /// Active simulated vanilla menu screen kind (`0` none, `SCREEN_KIND_TITLE`/`PAUSE`/`OPTIONS`/`CONTROLS` allow `ALLOW_OVER_MENU`).
     pub vanilla_parent_screen: u32
+    /// Owning mod slot of the active simulated `MarrowScreen` (`SIM_NO_SCREEN_OWNER` when unowned/built-in).
+    pub active_screen_owner: u32
+    /// `xxh64(mod_id, 0)` of the mod owning the active simulated `MarrowScreen` (`0` when unowned/unnamed).
+    pub active_screen_owner_hash: u64
+    /// `true` when the active simulated `MarrowScreen`'s owner was cleared so no mod owns it.
+    pub active_screen_orphaned: bool
     /// Simulated nested local screen stack of `screen_id` values.
     pub screen_stack: Vec<u32>
     /// Saved `SCREEN_FLAG_*` bits aligned with `screen_stack` for restoring parent flags on pop.
     pub screen_stack_flags: Vec<u32>
+    /// Owning mod slots aligned with `screen_stack` (`SIM_NO_SCREEN_OWNER` when unowned).
+    pub screen_stack_owners: Vec<u32>
+    /// Owning `xxh64(mod_id, 0)` hashes aligned with `screen_stack` (`0` when unowned/unnamed).
+    pub screen_stack_owner_hashes: Vec<u64>
     /// `true` while suspended behind a simulated vanilla child screen.
     pub suspended_for_vanilla_child: bool
     /// Configured return codes for `Ui.open_mod_config(mod_id)`.
@@ -649,8 +662,13 @@ pub fn sim_screen_meta_state_new() -> SimScreenMetaState {
         has_parent_screen: false,
         screen_flags: 0u32,
         vanilla_parent_screen: 0u32,
+        active_screen_owner: SIM_NO_SCREEN_OWNER,
+        active_screen_owner_hash: 0u64,
+        active_screen_orphaned: false,
         screen_stack: Vec.new<u32>(),
         screen_stack_flags: Vec.new<u32>(),
+        screen_stack_owners: Vec.new<u32>(),
+        screen_stack_owner_hashes: Vec.new<u64>(),
         suspended_for_vanilla_child: false,
         config_open_results: Map.new<str, i32>(),
         config_open_requests: Vec.new<str>(),
@@ -664,6 +682,75 @@ pub fn sim_screen_meta_state_new() -> SimScreenMetaState {
         accept_mod_drop: false,
         requested_cursor: CURSOR_DEFAULT,
         owner_mod: "",
+    }
+}
+
+/// Clears active simulated screen ownership and saved stack ownership on a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_reset_screen_owner_locked(mut st: SimState) {
+    st.screen_meta.active_screen_owner = SIM_NO_SCREEN_OWNER
+    st.screen_meta.active_screen_owner_hash = 0u64
+    st.screen_meta.active_screen_orphaned = false
+    st.screen_meta.screen_stack.clear()
+    st.screen_meta.screen_stack_flags.clear()
+    st.screen_meta.screen_stack_owners.clear()
+    st.screen_meta.screen_stack_owner_hashes.clear()
+}
+
+/// Returns `true` when a locked `SimState` tracks an active mod or built-in `MarrowScreen`
+/// (as opposed to an unowned vanilla screen with `gui_screen_id == 0`).
+@budget(max_heap_allocs: 0)
+pub fn sim_has_mod_screen_locked(st: SimState) -> bool {
+    st.gui_screen_id != 0u32
+        || st.screen_meta.active_screen_owner != SIM_NO_SCREEN_OWNER
+        || st.screen_meta.active_screen_owner_hash != 0u64
+        || st.screen_meta.active_screen_orphaned
+}
+
+/// Returns `true` when `caller_slot` owns the active non-built-in simulated `MarrowScreen`
+/// (or when the screen was set directly without an owner and is not orphaned).
+@budget(max_heap_allocs: 0)
+pub fn sim_screen_owner_matches_locked(st: SimState, caller_slot: u32) -> bool {
+    if st.gui_screen_id >= 0xFF00u32 || st.screen_meta.active_screen_orphaned {
+        return false
+    }
+    let owner: u32 = st.screen_meta.active_screen_owner
+    let owner_hash: u64 = st.screen_meta.active_screen_owner_hash
+    if owner != SIM_NO_SCREEN_OWNER {
+        if owner == caller_slot {
+            return true
+        }
+        if owner_hash != 0u64 && caller_slot != SIM_NO_SCREEN_OWNER {
+            let idx: u64 = caller_slot.to_u64()
+            if idx < st.mod_ids.len() && st.mod_ids[idx].len() > 0u64 {
+                return std.hash.xxh64(st.mod_ids[idx], 0u64) == owner_hash
+            }
+        }
+        return false
+    }
+    if owner_hash != 0u64 {
+        if caller_slot == SIM_NO_SCREEN_OWNER {
+            return false
+        }
+        let idx: u64 = caller_slot.to_u64()
+        return idx < st.mod_ids.len()
+            && st.mod_ids[idx].len() > 0u64
+            && std.hash.xxh64(st.mod_ids[idx], 0u64) == owner_hash
+    }
+    true
+}
+
+/// Returns the active simulated `Ui.gui_screen_id()` visible to `st.active_mod_slot`.
+@budget(max_heap_allocs: 0)
+pub fn sim_gui_screen_id_locked(st: SimState) -> u32 {
+    let sid: u32 = st.gui_screen_id
+    if sid == 0u32 || sid >= 0xFF00u32 {
+        return sid
+    }
+    if sim_screen_owner_matches_locked(st, st.active_mod_slot.to_u32()) {
+        sid
+    } else {
+        0u32
     }
 }
 

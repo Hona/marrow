@@ -804,3 +804,311 @@ test "screen_bridge OP_UI_CLOSE_LOCAL_SCREEN clears UiContext edges on pop and s
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn sbt_zero_alloc_screen_scope_probe(b: HostBridge, slot_a: u32, slot_b: u32, h_a: u64) -> (u32, u32, u32) {
+    (
+        rt_gui_screen_id_for(b, slot_a),
+        rt_gui_screen_id_for(b, slot_b),
+        rt_find_mod_slot_by_hash(b, h_a),
+    )
+}
+
+priv fn sbt_call_gui_screen_id(bh: u64, slot: u32, out_addr: u64) -> u32 needs { sys.SysC, RtC } {
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_UI,
+        abi_vtable.SVC_BIT_UI,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_UI_GUI_SCREEN_ID,
+        0u64,
+        0u32,
+        out_addr,
+        4u32,
+        0u64,
+        bh,
+    )
+    assert rc == 4i32
+    raw_read_u32(out_addr)
+}
+
+priv fn sbt_call_close_local(bh: u64, uh: u64, slot: u32, out_addr: u64) -> bool needs { sys.SysC, RtC } {
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_UI,
+        abi_vtable.SVC_BIT_UI,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_UI_CLOSE_LOCAL_SCREEN,
+        0u64,
+        0u32,
+        out_addr,
+        4u32,
+        uh,
+        bh,
+    )
+    assert rc == 1i32
+    let b: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_copy(out_addr, mut b)
+    b[0u64] == 1u8
+}
+
+priv fn sbt_call_ww_close(bh: u64, slot: u32, pid: u32, in_addr: u64, out_addr: u64) -> bool needs { sys.SysC, RtC } {
+    raw_write_u32(in_addr, pid)
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_WORLD_WRITE,
+        abi_vtable.SVC_BIT_WORLD_WRITE,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_WW_CLOSE_SCREEN,
+        in_addr,
+        4u32,
+        out_addr,
+        4u32,
+        0u64,
+        bh,
+    )
+    assert rc == 1i32
+    let b: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_copy(out_addr, mut b)
+    b[0u64] == 1u8
+}
+
+test "screen_bridge scopes OP_UI_GUI_SCREEN_ID and close_screen across colliding mods and builtins (#937)" {
+    provide { sys.SysC, RtC } {
+        let bh: u64 = rt_slot_new_local<HostBridge>(HostBridge.new())
+        let uh: u64 = rt_slot_new_local<ui.UiContext>(ui.UiContext.new())
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let notify: u64 = lt_alloc_ring(1024u64)
+        let in_addr: u64 = RtC.mrt_alloc_zero(64u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(64u64)
+        defer {
+            let _du: bool = rt_slot_try_drop<ui.UiContext>(uh)
+            let _db: bool = rt_slot_try_drop<HostBridge>(bh)
+            RtC.mrt_free(f_addr)
+            RtC.mrt_free(cc)
+            RtC.mrt_free(notify)
+            RtC.mrt_free(in_addr)
+            RtC.mrt_free(out_addr)
+        }
+        let slot_a: u32 = BUILTIN_MOD_COUNT + 1u32
+        let slot_b: u32 = BUILTIN_MOD_COUNT + 2u32
+        let h_a: u64 = std.hash.xxh64("extendeddrawers", 0u64)
+        let buf: [u8; 64] = [0u8; 64]
+        if true {
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
+            b.is_headless_sim = false
+            b.world_borrowed = true
+            b.frame_addr = f_addr
+            b.local_player_entity_id = 7u64
+            b.ring_routes.is_dual = true
+            b.ring_routes.client_cmd = cc
+            b.config.insert(CFG_SCREEN_NOTIFY_RING.clone(), "${notify}:${dual_ring_total_bytes(1024u64)}")
+            rt_slot_mod_id_set(mut b, slot_a, "extendeddrawers")
+            rt_slot_mod_id_set(mut b, slot_b, "emi")
+            assert world_mirror.upsert_player(mut b.world_mirror.players, world_mirror.mirrored_player_new(7u64, 1u64, 7u64, "Host"))
+            rt_slot_put<HostBridge>(bh, move b)
+        }
+
+        // 1. Mod A opens screen_id = 1 via OP_UI_OPEN_LOCAL_SCREEN; mod B sees 0 and cannot close or wipe UI edges.
+        raw_write_u32(in_addr, 1u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot_a, marrow.OP_UI_OPEN_LOCAL_SCREEN, in_addr, 4u32, out_addr, 4u32, uh, bh) == 1i32
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+        assert sbt_call_gui_screen_id(bh, slot_a, out_addr) == 1u32
+        assert sbt_call_gui_screen_id(bh, slot_b, out_addr) == 0u32
+        if true {
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert sbt_zero_alloc_screen_scope_probe(b, slot_a, slot_b, h_a) == (1u32, 0u32, slot_a)
+            rt_slot_put<HostBridge>(bh, move b)
+            let ctx: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            ctx.mouse_clicked = true
+            ctx.focused_id = "ed/input"
+            rt_slot_put<ui.UiContext>(uh, move ctx)
+        }
+        assert !sbt_call_close_local(bh, uh, slot_b, out_addr)
+        assert !sbt_call_ww_close(bh, slot_b, marrow.LOCAL_PLAYER_ID, in_addr, out_addr)
+        assert !sbt_call_ww_close(bh, slot_b, 7u32, in_addr, out_addr)
+        assert dual_ring_cmd_pop(cc, mut buf) is .None
+        if true {
+            let ctx: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            assert ctx.mouse_clicked && ctx.focused_id == "ed/input"
+            rt_slot_put<ui.UiContext>(uh, move ctx)
+        }
+        // Mod A closes its own screen; then mod B can open its own screen_id = 1.
+        assert sbt_call_close_local(bh, uh, slot_a, out_addr)
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+        raw_write_u32(in_addr, 1u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot_b, marrow.OP_UI_OPEN_LOCAL_SCREEN, in_addr, 4u32, out_addr, 4u32, uh, bh) == 1i32
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+        assert sbt_call_gui_screen_id(bh, slot_b, out_addr) == 1u32
+        assert sbt_call_gui_screen_id(bh, slot_a, out_addr) == 0u32
+
+        // 2. OPEN_CONFIG pushes mod A's colliding screen_id = 1 over mod B's screen_id = 1.
+        if true {
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
+            b.screen_meta.in_open_config = true
+            b.screen_meta.open_config_opened = false
+            assert rtw_open_local_screen_ex(mut b, slot_a, 1u16, 0u32)
+            b.screen_meta.in_open_config = false
+            rt_slot_put<HostBridge>(bh, move b)
+        }
+        assert sbt_call_gui_screen_id(bh, slot_a, out_addr) == 1u32
+        assert sbt_call_gui_screen_id(bh, slot_b, out_addr) == 0u32
+        assert !sbt_call_close_local(bh, uh, slot_b, out_addr)
+        assert sbt_call_close_local(bh, uh, slot_a, out_addr)
+        assert sbt_call_gui_screen_id(bh, slot_b, out_addr) == 1u32
+        assert sbt_call_gui_screen_id(bh, slot_a, out_addr) == 0u32
+        assert sbt_call_close_local(bh, uh, slot_b, out_addr)
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+
+        // 3. Singleplayer OP_WW_OPEN_SCREEN records owner (including screen_id = 0) and isolates close_screen(7).
+        let os_req: [u8; 24] = [0u8; 24]
+        assert marrow.encode_open_screen_req(mut os_req, 7u32, 0x4501u16, 0i32, 1i32, 64i32, 2i32)
+        sys.SysC.msys_mem_write(in_addr, os_req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot_a, marrow.OP_WW_OPEN_SCREEN, in_addr, 24u32, out_addr, 4u32, 0u64, bh) == 1i32
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+        assert sbt_call_gui_screen_id(bh, slot_a, out_addr) == 0x4501u32
+        assert sbt_call_gui_screen_id(bh, slot_b, out_addr) == 0u32
+        assert !sbt_call_ww_close(bh, slot_b, 7u32, in_addr, out_addr)
+        assert sbt_call_ww_close(bh, slot_a, 7u32, in_addr, out_addr)
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+        assert sbt_call_gui_screen_id(bh, slot_a, out_addr) == 0u32
+
+        assert marrow.encode_open_screen_req(mut os_req, 7u32, 0u16, 0i32, 1i32, 64i32, 2i32)
+        sys.SysC.msys_mem_write(in_addr, os_req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot_a, marrow.OP_WW_OPEN_SCREEN, in_addr, 24u32, out_addr, 4u32, 0u64, bh) == 1i32
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+        assert !sbt_call_close_local(bh, uh, slot_b, out_addr)
+        assert sbt_call_close_local(bh, uh, slot_a, out_addr)
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+
+        // 4. MSN1_MENU_BUTTON_CLICK scopes open_screen_id to owner_slot.
+        let click: [u8; 20] = [0u8; 20]
+        wire.put_u32_le(mut click, 0u64, MSN1_MAGIC)
+        wire.put_u16_le(mut click, 4u64, MSN1_VERSION)
+        wire.put_u16_le(mut click, 6u64, MSN1_MENU_BUTTON_CLICK)
+        wire.put_u32_le(mut click, 8u64, slot_a)
+        wire.put_u32_le(mut click, 12u64, 0u32)
+        wire.put_u16_le(mut click, 16u64, 0x4501u16)
+        wire.put_u16_le(mut click, 18u64, 0u16)
+        assert dual_ring_push(notify, click)
+        if true {
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+            assert b.screen_meta.active_screen_owner_hash == h_a && !b.screen_meta.active_screen_from_server
+            rt_slot_put<HostBridge>(bh, move b)
+        }
+        assert sbt_call_gui_screen_id(bh, slot_a, out_addr) == 0x4501u32
+        assert sbt_call_gui_screen_id(bh, slot_b, out_addr) == 0u32
+        assert !sbt_call_close_local(bh, uh, slot_b, out_addr)
+        assert sbt_call_close_local(bh, uh, slot_a, out_addr)
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+
+        // 5. Reserved built-in screens (0xFF01, 0xFF02) stay visible to all mods and deny close/ownership.
+        for bid in [SCREEN_WORKBENCH, SCREEN_TIMELINE] {
+            if true {
+                let b: HostBridge = rt_slot_take<HostBridge>(bh)
+                assert rtw_open_local_screen_unchecked(mut b, bid)
+                assert !rt_caller_owns_active_screen(b, slot_a)
+                assert !rt_caller_owns_active_screen(b, slot_b)
+                rt_slot_put<HostBridge>(bh, move b)
+            }
+            assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+            assert sbt_call_gui_screen_id(bh, slot_a, out_addr) == bid.to_u32()
+            assert sbt_call_gui_screen_id(bh, slot_b, out_addr) == bid.to_u32()
+            assert !sbt_call_close_local(bh, uh, slot_a, out_addr)
+            assert !sbt_call_ww_close(bh, slot_a, marrow.LOCAL_PLAYER_ID, in_addr, out_addr)
+            assert !sbt_call_ww_close(bh, slot_b, 7u32, in_addr, out_addr)
+            if true {
+                let b: HostBridge = rt_slot_take<HostBridge>(bh)
+                assert rtw_close_screen(mut b)
+                rt_slot_put<HostBridge>(bh, move b)
+            }
+            assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+        }
+
+        // 6. Vanilla container screen (no MarrowScreen) remains closeable by any mod.
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_CONTAINER)
+        assert sbt_call_close_local(bh, uh, slot_b, out_addr)
+        let .Some((vop, vfl, _)) = dual_ring_cmd_pop(cc, mut buf) else { assert false; return }
+        assert vop == wire.CMD_OPEN_SCREEN && vfl == RT_SCREEN_CMD_CLOSE_CONTAINER
+    }
+}
+
+test "screen_bridge slot unload, reload, and quarantine orphan or pop owned screens (#937)" {
+    provide { sys.SysC, RtC } {
+        let cc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(cc)
+        let buf: [u8; 32] = [0u8; 32]
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = false
+        b.ring_routes.is_dual = true
+        b.ring_routes.client_cmd = cc
+        rt_slot_mod_id_set(mut b, 1u32, "alpha")
+        rt_slot_mod_id_set(mut b, 2u32, "beta")
+
+        // 1. Unloading slot 1 orphans its active screen so a new mod reusing slot 1 sees 0;
+        //    server-hook flush defers close, client-hook flush emits CMD_OPEN_SCREEN(0).
+        assert rtw_open_local_screen_ex(mut b, 1u32, 1u16, 0u32)
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+        reset_bridge_slot_in(mut b, 1u32)
+        rt_slot_mod_id_set(mut b, 1u32, "gamma")
+        assert b.screen_meta.active_screen_owner == NO_ACTIVE_MOD_SLOT
+        assert b.screen_meta.active_screen_owner_hash == 0u64
+        assert b.screen_meta.active_screen_orphaned
+        assert rt_gui_screen_id_for(b, 1u32) == 0u32
+        assert rt_gui_screen_id_for(b, 2u32) == 0u32
+        assert !rtw_close_local_screen_for(mut b, 1u32)
+        assert !rt_caller_owns_active_screen(b, 1u32)
+        b.is_server_hook = true
+        let _sf: u64 = rt_flush_pending_screen_actions(mut b)
+        assert b.marrow_screen_open && dual_ring_cmd_pop(cc, mut buf) is .None
+        b.is_server_hook = false
+        let _cf: u64 = rt_flush_pending_screen_actions(mut b)
+        assert !b.marrow_screen_open && b.active_screen_id == 0u32 && !b.screen_meta.active_screen_orphaned
+        let .Some((cop, cfl, _)) = dual_ring_cmd_pop(cc, mut buf) else { assert false; return }
+        assert cop == wire.CMD_OPEN_SCREEN && cfl == 0u16
+
+        // 2. Clearing the active child slot pops back to the surviving parent slot.
+        assert rtw_open_local_screen_ex(mut b, 1u32, 1u16, 0u32)
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+        b.screen_meta.in_open_config = true
+        b.screen_meta.open_config_opened = false
+        assert rtw_open_local_screen_ex(mut b, 2u32, 1u16, 0u32)
+        b.screen_meta.in_open_config = false
+        rt_screen_meta_clear_slot(mut b, 2u32)
+        assert b.marrow_screen_open && !b.screen_meta.active_screen_orphaned
+        assert b.screen_meta.active_screen_owner == 1u32
+        assert rt_gui_screen_id_for(b, 1u32) == 1u32
+        assert rt_gui_screen_id_for(b, 2u32) == 0u32
+
+        // 3. Clearing a suspended parent slot prunes the stack while keeping the active child intact.
+        b.screen_meta.in_open_config = true
+        b.screen_meta.open_config_opened = false
+        assert rtw_open_local_screen_ex(mut b, 2u32, 1u16, 0u32)
+        b.screen_meta.in_open_config = false
+        rt_screen_meta_clear_slot(mut b, 1u32)
+        assert b.screen_meta.stack.is_empty()
+        assert b.screen_meta.active_screen_owner == 2u32
+        assert rt_gui_screen_id_for(b, 2u32) == 1u32
+        assert rtw_close_local_screen_for(mut b, 2u32)
+        assert !b.marrow_screen_open
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+
+        // 4. Reload path (clear_bridge_input_write_range) also clears ownership via global bridge slot.
+        ensure_slots()
+        let gbh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(gbh)
+        assert rtw_open_local_screen_ex(mut b, 2u32, 9u16, 0u32)
+        assert dual_ring_cmd_pop(cc, mut buf) is .Some(_)
+        rt_slot_put<HostBridge>(gbh, move b)
+        clear_bridge_input_write_range(2u32, 1u32)
+        let b_after: HostBridge = rt_slot_take<HostBridge>(gbh)
+        rt_slot_put<HostBridge>(gbh, move prev_b)
+        assert b_after.screen_meta.active_screen_orphaned
+        assert rt_gui_screen_id_for(b_after, 2u32) == 0u32
+    }
+}

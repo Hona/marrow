@@ -3807,6 +3807,28 @@ public final class HostCoreRuntimeTest {
         );
         checkEq(0, cli.screenEventRegionForTest().getInt(0L), "sl: mailbox cleared");
         check(cli.publishModUpdates(mup1), "sl: publish mup1");
+        // MSC1 v2 (36 B), MSN1_SERVER_SCREEN (32 B), and SUB_SCREEN (32 B) carry ownerModHash (#937).
+        checkEq(32, PlayerOpsCodec.SCREEN_CMD_BYTES, "sub_screen: 32 B");
+        checkEq(32, ScreenMetaCodec.MSN1_SCREEN_BYTES, "msn1_screen: 32 B");
+        checkEq(2, ScreenMetaCodec.MSC1_VERSION, "msc1: v2");
+        checkEq(36, ScreenMetaCodec.MSC1_FRAME_BYTES, "msc1: 36 B");
+        long ownerHash = Xxh64.hash("extendeddrawers");
+        ScreenMetaCodec.ScreenFrame sfOpen = new ScreenMetaCodec.ScreenFrame(true, 9, 0x4501, -1, 0xCAFE_BABEL, ownerHash);
+        check(sfOpen.equals(ScreenMetaCodec.ScreenFrame.decode(sfOpen.encode())), "msc1: v2 open round-trip");
+        check(ScreenMetaCodec.ScreenFrame.decode(new ScreenMetaCodec.ScreenFrame(false, 9, 0, 0, 0L, ownerHash).encode()) == null,
+            "msc1: close rejects non-zero ownerModHash");
+        byte[] msnOpen = ScreenMetaCodec.encodeServerScreen(sfOpen);
+        checkEq(32, msnOpen.length, "msn1_screen: encoded len");
+        checkEq(ScreenMetaCodec.MSN1_MAGIC, Xxh64.le32(msnOpen, 0), "msn1_screen: magic");
+        checkEq(ScreenMetaCodec.MSN1_SERVER_SCREEN, PlayerOpsCodec.le16(msnOpen, 6), "msn1_screen: kind");
+        checkEq(1, PlayerOpsCodec.le16(msnOpen, 8), "msn1_screen: open flag");
+        checkEq(0x4501, PlayerOpsCodec.le16(msnOpen, 10), "msn1_screen: screenId");
+        checkEq(-1, Xxh64.le32(msnOpen, 12), "msn1_screen: dim");
+        checkEq(0xCAFE_BABEL, Xxh64.le64(msnOpen, 16), "msn1_screen: pos64");
+        checkEq(ownerHash, Xxh64.le64(msnOpen, 24), "msn1_screen: ownerModHash");
+        byte[] msnClose = ScreenMetaCodec.encodeServerScreen(new ScreenMetaCodec.ScreenFrame(false, 0, 0, 0, 0L, ownerHash));
+        checkEq(0L, Xxh64.le64(msnClose, 24), "msn1_screen: close zeroes ownerModHash");
+        check(cli.pushScreenNotify(msnOpen, 0, msnOpen.length), "msn1_screen: push 32 B");
         cli.shutdown();
     }
 

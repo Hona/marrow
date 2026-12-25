@@ -22,8 +22,8 @@ pub const RT_OPEN_MENU_FLAG_SCREENS: u16 = 4u16
 /// player who is not on this machine (`PlayerOpsCodec.SUB_SCREEN`).
 pub const RT_PLAYER_OP_SCREEN: u16 = 30u16
 /// Byte size of one `RT_PLAYER_OP_SCREEN` record: header, `screen_id: u16`, 2 zero bytes, `dim: i32`,
-/// packed block position `u64`.
-pub const RT_PLAYER_OP_SCREEN_BYTES: u64 = 24u64
+/// packed block position `u64`, and `owner_mod_hash: u64`.
+pub const RT_PLAYER_OP_SCREEN_BYTES: u64 = 32u64
 
 priv const RT_OPEN_MENU_GEN_MAX: u32 = 0x7FFF_FFFFu32
 
@@ -153,6 +153,54 @@ pub fn rt_open_menu_resolve_mod_hash(b: HostBridge, mod_slot: u32) -> u64 {
     0u64
 }
 
+/// Resolves the mod slot whose `xxh64(mod_id, 0)` equals `owner_mod_hash`,
+/// or `NO_ACTIVE_MOD_SLOT` when `owner_mod_hash == 0` or no loaded mod matches.
+@budget(max_heap_allocs: 0)
+pub fn rt_find_mod_slot_by_hash(b: HostBridge, owner_mod_hash: u64) -> u32 {
+    if owner_mod_hash == 0u64 {
+        return NO_ACTIVE_MOD_SLOT
+    }
+    let i: u64 = 0u64
+    let n: u64 = b.mod_ids.len()
+    while i < n {
+        if b.mod_ids[i].len() > 0u64 && std.hash.xxh64(b.mod_ids[i], 0u64) == owner_mod_hash {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    let mi: u64 = 0u64
+    let mn: u64 = b.mods.len()
+    while mi < mn {
+        if b.mods[mi].id.len() > 0u64 && std.hash.xxh64(b.mods[mi].id, 0u64) == owner_mod_hash {
+            return b.mods[mi].slot
+        }
+        mi += 1u64
+    }
+    NO_ACTIVE_MOD_SLOT
+}
+
+/// Returns `true` when `caller_slot` owns tracked server-side open-menu entry `e`
+/// (or when `caller_slot == NO_ACTIVE_MOD_SLOT`, or `e` has no recorded owner).
+@budget(max_heap_allocs: 0)
+pub fn rt_open_menu_owner_matches(b: HostBridge, e: RtPlayerOpenMenu, caller_slot: u32) -> bool {
+    if caller_slot == NO_ACTIVE_MOD_SLOT {
+        return true
+    }
+    if e.owner_slot != NO_ACTIVE_MOD_SLOT {
+        if e.owner_slot == caller_slot {
+            return true
+        }
+        if e.owner_mod_hash != 0u64 {
+            return rt_open_menu_resolve_mod_hash(b, caller_slot) == e.owner_mod_hash
+        }
+        return false
+    }
+    if e.owner_mod_hash != 0u64 {
+        return rt_open_menu_resolve_mod_hash(b, caller_slot) == e.owner_mod_hash
+    }
+    true
+}
+
 /// Issues the strictly read-only `SYNC_OP_PLAYER_OPEN_MENU` host upcall for `mc_id`.
 /// Returns `.None` on error or malformed reply, or `.Some(RtHostOpenMenu)` with `online = false`
 /// when the player is absent or removed on the JVM.
@@ -224,17 +272,20 @@ priv fn rt_push_player_screen(
     x: i32,
     y: i32,
     z: i32,
+    owner_mod_hash: u64,
 ) -> bool needs { sys.SysC } {
-    let buf: [u8; 24] = [0u8; 24]
+    let buf: [u8; 32] = [0u8; 32]
     rtp_put_hdr(mut buf, RT_PLAYER_OP_SCREEN, if open { 1u16 } else { 0u16 }, (player_eid & 0xFFFF_FFFFu64).to_u32())
     wire.put_u16_le(mut buf, 8u64, screen_id)
     wire.put_i32_le(mut buf, 12u64, dim)
     wire.put_u64_le(mut buf, 16u64, marrow.pack_block_pos(x, y, z))
+    wire.put_u64_le(mut buf, 24u64, if open { owner_mod_hash } else { 0u64 })
     rtp_push_player_op(b, buf)
 }
 
-/// Asks the host to open Marrow screen `screen_id` in the game of `player_eid`. Returns `false` outside
-/// server hooks, when the player is gone or plays without Marrow, or when the command ring is full.
+/// Asks the host to open Marrow screen `screen_id` (owned by `owner_mod_hash = xxh64(mod_id, 0)`) in
+/// the game of `player_eid`. Returns `false` outside server hooks, when the player is gone or plays
+/// without Marrow, or when the command ring is full.
 pub fn rt_open_screen_elsewhere(
     b: HostBridge,
     player_eid: u64,
@@ -243,6 +294,7 @@ pub fn rt_open_screen_elsewhere(
     x: i32,
     y: i32,
     z: i32,
+    owner_mod_hash: u64,
 ) -> bool needs { sys.SysC } {
     if !b.is_server_hook {
         return false
@@ -250,7 +302,7 @@ pub fn rt_open_screen_elsewhere(
     let .Some(hm) = rt_open_menu_query_host(b, (player_eid & 0xFFFF_FFFFu64).to_u32()) else {
         return false
     }
-    hm.online && hm.shows_screens && rt_push_player_screen(b, player_eid, true, screen_id, dim, x, y, z)
+    hm.online && hm.shows_screens && rt_push_player_screen(b, player_eid, true, screen_id, dim, x, y, z, owner_mod_hash)
 }
 
 /// Asks the host to close the Marrow screen in the game of `player_eid`. Returns `false` outside server
@@ -258,7 +310,7 @@ pub fn rt_open_screen_elsewhere(
 pub fn rt_close_screen_elsewhere(b: HostBridge, player_eid: u64) -> bool needs { sys.SysC } {
     b.is_server_hook
         && world_mirror.player_exists(b.world_mirror.players, player_eid)
-        && rt_push_player_screen(b, player_eid, false, 0u16, 0i32, 0i32, 0i32, 0i32)
+        && rt_push_player_screen(b, player_eid, false, 0u16, 0i32, 0i32, 0i32, 0i32, 0u64)
 }
 
 /// Records a Marrow mod screen opened for `player_eid` by `mod_slot` in live mode.

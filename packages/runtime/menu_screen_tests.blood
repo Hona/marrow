@@ -524,6 +524,45 @@ test "rt_virtual_marrow_screen_excludes_popover_and_non_owner_slots" {
     assert r2.action == marrow.SlotAction.QuickMove
 }
 
+test "rt_virtual_marrow_screen_same_id_owner_switch_bumps_gen_and_exposes_owner_hash" {
+    let b: HostBridge = HostBridge.new()
+    let ctx: ui.UiContext = ui.UiContext.new()
+    rt_slot_mod_id_set(mut b, 1u32, "tomsstorage")
+    rt_slot_mod_id_set(mut b, 2u32, "torchmaster")
+    let h_ts: u64 = std.hash.xxh64("tomsstorage", 0u64)
+    let h_tm: u64 = std.hash.xxh64("torchmaster", 0u64)
+
+    b.marrow_screen_open = true
+    b.active_screen_id = 0x5402u32
+    b.screen_meta.active_screen_owner = 1u32
+    b.screen_meta.active_screen_owner_hash = h_ts
+    rt_virt_menu_begin_hud(mut b, mut ctx)
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 12.0f32, 22.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "tomsstorage")
+    let _s0 = ui.slot_ex(mut ctx, "in", marrow.item_view_empty(), marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32), 0u8)
+    rt_virt_menu_end_hud(mut b, mut ctx)
+    let .Some(vi1) = b.menu.virt.info else { assert false; return }
+    let .Some(vsi1) = b.menu.virt.screen_info else { assert false; return }
+    assert vi1.menu_type_hash == h_ts
+    assert vi1.container_id == marrow.marrow_screen_container_id(0x5402u32)
+
+    // Queue a synthetic click for tomsstorage's 0x5402, then switch directly to torchmaster's 0x5402.
+    assert rt_menu_enqueue_click(mut b, 3u32, vi1.container_id, 0i32, 0i32, marrow.MENU_CLICK_QUICK_MOVE) == .Ok(true)
+    b.screen_meta.active_screen_owner = 2u32
+    b.screen_meta.active_screen_owner_hash = h_tm
+    rt_virt_menu_begin_hud(mut b, mut ctx)
+    assert b.menu.virt.pending.is_empty()
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 12.0f32, 22.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "torchmaster")
+    let s1 = ui.slot_ex(mut ctx, "in", marrow.item_view_empty(), marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32), 0u8)
+    rt_virt_menu_end_hud(mut b, mut ctx)
+    assert s1.action == marrow.SlotAction.None
+    let .Some(vi2) = b.menu.virt.info else { assert false; return }
+    let .Some(vsi2) = b.menu.virt.screen_info else { assert false; return }
+    assert vi2.menu_type_hash == h_tm
+    assert vsi2.screen_gen != vsi1.screen_gen
+}
+
 test "rt_world_load_clears_pending_component_interns" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)

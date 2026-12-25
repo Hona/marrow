@@ -631,10 +631,13 @@ test "open_screen and close_screen reach the player's own game" {
         let saved_slot: u64 = RtC.mrt_slot_get(OMT_SYNC_SPY_SLOT)
         RtC.mrt_slot_set(OMT_SYNC_SPY_SLOT, spy_mem)
         defer RtC.mrt_slot_set(OMT_SYNC_SPY_SLOT, saved_slot)
-        let buf: [u8; 32] = [0u8; 32]
+        let buf: [u8; 64] = [0u8; 64]
 
         let b: HostBridge = omt_screen_bridge(server, client, std.ffi.CFn.raw(OmtSyncSpySym.entry()))
         b.host_flags = wire.HOST_FLAG_SERVER
+        rt_slot_mod_id_set(mut b, 3u32, "extendeddrawers")
+        rt_slot_mod_id_set(mut b, 4u32, "emi")
+        let h_ed: u64 = std.hash.xxh64("extendeddrawers", 0u64)
 
         // A player without Marrow sees nothing, and nothing is recorded.
         omt_set_spy(spy_mem, 1u32, 0u16, 0u16, 0u32, 1u32, 0i32, 0i32, 0i32, 0i32)
@@ -650,19 +653,27 @@ test "open_screen and close_screen reach the player's own game" {
         assert wire.get_u16_le(buf, 0u64) == RT_PLAYER_OP_SCREEN && wire.get_u16_le(buf, 2u64) == 1u16
         assert wire.get_u32_le(buf, 4u64) == 70_008u32 && wire.get_u16_le(buf, 8u64) == 5u16
         assert wire.get_i32_le(buf, 12u64) == -1i32 && wire.get_u64_le(buf, 16u64) == marrow.pack_block_pos(1i32, 2i32, 3i32)
+        assert wire.get_u64_le(buf, 24u64) == h_ed
         assert dual_ring_cmd_pop(client, mut buf) is .None
         assert !b.marrow_screen_open && !b.screen_open && b.active_screen_id == 0u32
         assert b.out_flags == wire.OUT_GRAB_CURSOR | wire.OUT_CANCEL_INTERACT | wire.OUT_CANCEL_EVENT
         let .Some(m) = rtw_player_open_menu(mut b, 70_008u32) else { assert false; return }
-        assert m.screen_id == 5u16 && m.dim == -1i32 && !m.is_vanilla_container
+        assert m.screen_id == 5u16 && m.dim == -1i32 && !m.is_vanilla_container && m.owner_mod_hash == h_ed
+
+        // A different mod (slot 4) cannot remotely close slot 3's screen on a dedicated server.
+        assert !rtw_close_screen_for(mut b, 4u32, 70_008u32)
+        assert dual_ring_cmd_pop(server, mut buf) is .None
+        assert rtw_player_open_menu(mut b, 70_008u32) is .Some(_)
 
         // The host counts on when that game reports the screen closed.
         omt_set_spy(spy_mem, 1u32, RT_OPEN_MENU_FLAG_SCREENS, 0u16, 0u32, 2u32, 0i32, 0i32, 0i32, 0i32)
         assert rtw_player_open_menu(mut b, 70_008u32) is .None
 
         assert rt_close_screen_elsewhere(b, 70_008u64) && !rt_close_screen_elsewhere(b, 9u64)
-        let .Some((cop, _, _)) = dual_ring_cmd_pop(server, mut buf) else { assert false; return }
-        assert cop == wire.CMD_PLAYER_OP && wire.get_u16_le(buf, 2u64) == 0u16 && wire.get_u32_le(buf, 4u64) == 70_008u32
+        let .Some((cop, _, clen)) = dual_ring_cmd_pop(server, mut buf) else { assert false; return }
+        assert cop == wire.CMD_PLAYER_OP && clen.to_u64() == RT_PLAYER_OP_SCREEN_BYTES
+        assert wire.get_u16_le(buf, 2u64) == 0u16 && wire.get_u32_le(buf, 4u64) == 70_008u32
+        assert wire.get_u64_le(buf, 24u64) == 0u64
 
         // The host of a LAN world opens their own screen here and a guest's screen in the guest's game.
         b.host_flags = 0u32
@@ -695,8 +706,8 @@ test "open_screen and close_screen reach the player's own game" {
     }
 }
 
-priv fn omt_server_screen(open: bool, screen_id: u16) -> [u8; 24] {
-    let rec: [u8; 24] = [0u8; 24]
+priv fn omt_server_screen_owned(open: bool, screen_id: u16, owner_mod_hash: u64) -> [u8; 32] {
+    let rec: [u8; 32] = [0u8; 32]
     wire.put_u32_le(mut rec, 0u64, MSN1_MAGIC)
     wire.put_u16_le(mut rec, 4u64, MSN1_VERSION)
     wire.put_u16_le(mut rec, 6u64, MSN1_SERVER_SCREEN)
@@ -704,7 +715,12 @@ priv fn omt_server_screen(open: bool, screen_id: u16) -> [u8; 24] {
     wire.put_u16_le(mut rec, 10u64, screen_id)
     wire.put_i32_le(mut rec, 12u64, -1i32)
     wire.put_u64_le(mut rec, 16u64, marrow.pack_block_pos(1i32, 2i32, 3i32))
+    wire.put_u64_le(mut rec, 24u64, owner_mod_hash)
     rec
+}
+
+priv fn omt_server_screen(open: bool, screen_id: u16) -> [u8; 32] {
+    omt_server_screen_owned(open, screen_id, 0u64)
 }
 
 test "a screen from the server opens and closes in this game" {
@@ -741,7 +757,7 @@ test "a screen from the server opens and closes in this game" {
         assert dual_ring_push(notify, omt_server_screen(true, 5u16))
         assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
         assert dual_ring_cmd_pop(client, mut buf) is .Some(_)
-        let bad_fl: [u8; 24] = omt_server_screen(false, 0u16)
+        let bad_fl: [u8; 32] = omt_server_screen(false, 0u16)
         wire.put_u16_le(mut bad_fl, 8u64, 2u16)
         assert dual_ring_push(notify, bad_fl)
         assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
@@ -750,6 +766,7 @@ test "a screen from the server opens and closes in this game" {
         // The server does not replace or close a built-in screen the player opened.
         b.marrow_screen_open = true
         b.active_screen_id = BUILTIN_SCREEN_MIN.to_u32()
+        b.screen_meta.active_screen_from_server = false
         assert dual_ring_push(notify, omt_server_screen(true, 6u16))
         assert dual_ring_push(notify, omt_server_screen(false, 0u16))
         assert rt_drain_screen_notifies_if_bound(mut b) == 2u32
@@ -759,6 +776,7 @@ test "a screen from the server opens and closes in this game" {
         // The server does not replace or close a locally owned menu or config screen.
         b.active_screen_id = 12u32
         b.screen_meta.active_screen_owner = 2u32
+        b.screen_meta.active_screen_from_server = false
         assert dual_ring_push(notify, omt_server_screen(true, 6u16))
         assert dual_ring_push(notify, omt_server_screen(false, 0u16))
         assert rt_drain_screen_notifies_if_bound(mut b) == 2u32
@@ -771,5 +789,89 @@ test "a screen from the server opens and closes in this game" {
         assert rt_drain_screen_notifies_if_bound(mut b) == 2u32
         assert b.marrow_screen_open && b.active_screen_id == 12u32
         assert dual_ring_cmd_pop(client, mut buf) is .None
+    }
+}
+
+test "remote marrow:screen scopes ownership by mod_id hash across differing slot indices (#937)" {
+    provide { sys.SysC, RtC } {
+        let notify: u64 = lt_alloc_ring(1024u64)
+        let client: u64 = lt_alloc_ring(1024u64)
+        defer RtC.mrt_free(notify)
+        defer RtC.mrt_free(client)
+        let buf: [u8; 64] = [0u8; 64]
+        let b: HostBridge = omt_screen_bridge(0u64, client, 0u64)
+        b.is_server_hook = false
+        b.local_player_entity_id = 7u64
+        b.config.insert(CFG_SCREEN_NOTIFY_RING.clone(), "${notify}:${dual_ring_total_bytes(1024u64)}")
+
+        // Client loads emi at slot 3 (where extendeddrawers lived on the server) and extendeddrawers at slot 9.
+        rt_slot_mod_id_set(mut b, 3u32, "emi")
+        rt_slot_mod_id_set(mut b, 9u32, "extendeddrawers")
+        let h_ed: u64 = std.hash.xxh64("extendeddrawers", 0u64)
+        let h_emi: u64 = std.hash.xxh64("emi", 0u64)
+        let h_missing: u64 = std.hash.xxh64("not_installed", 0u64)
+
+        // Legacy 24-byte MSN1_SERVER_SCREEN record is ignored (exact 32 B required).
+        let short_rec: [u8; 24] = [0u8; 24]
+        wire.put_u32_le(mut short_rec, 0u64, MSN1_MAGIC)
+        wire.put_u16_le(mut short_rec, 4u64, MSN1_VERSION)
+        wire.put_u16_le(mut short_rec, 6u64, MSN1_SERVER_SCREEN)
+        wire.put_u16_le(mut short_rec, 8u64, 1u16)
+        wire.put_u16_le(mut short_rec, 10u64, 0x4501u16)
+        assert dual_ring_push(notify, short_rec)
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert !b.marrow_screen_open
+
+        // Server opens extendeddrawers screen 0x4501 -> resolves to client slot 9, hidden from slot 3 (emi).
+        assert dual_ring_push(notify, omt_server_screen_owned(true, 0x4501u16, h_ed))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert dual_ring_cmd_pop(client, mut buf) is .Some(_)
+        assert b.screen_meta.active_screen_owner == 9u32
+        assert b.screen_meta.active_screen_owner_hash == h_ed
+        assert b.screen_meta.active_screen_from_server
+        assert rt_gui_screen_id_for(b, 9u32) == 0x4501u32
+        assert rt_gui_screen_id_for(b, 3u32) == 0u32
+        assert !rtw_close_local_screen_for(mut b, 3u32)
+        assert dual_ring_cmd_pop(client, mut buf) is .None
+
+        // Close with non-zero owner_mod_hash is rejected.
+        assert dual_ring_push(notify, omt_server_screen_owned(false, 0u16, h_ed))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert b.marrow_screen_open && rt_gui_screen_id_for(b, 9u32) == 0x4501u32
+
+        // Server may replace its own owned screen with another mod's colliding screen_id = 0x4501.
+        assert dual_ring_push(notify, omt_server_screen_owned(true, 0x4501u16, h_emi))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert dual_ring_cmd_pop(client, mut buf) is .Some(_)
+        assert b.screen_meta.active_screen_owner == 3u32
+        assert rt_gui_screen_id_for(b, 3u32) == 0x4501u32
+        assert rt_gui_screen_id_for(b, 9u32) == 0u32
+
+        // Server may close its own owned screen (not blocked by rt_has_protected_local_screen).
+        assert dual_ring_push(notify, omt_server_screen_owned(false, 0u16, 0u64))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert !b.marrow_screen_open && b.active_screen_id == 0u32
+        assert b.screen_meta.active_screen_owner == NO_ACTIVE_MOD_SLOT
+        assert b.screen_meta.active_screen_owner_hash == 0u64
+        assert !b.screen_meta.active_screen_from_server
+        assert dual_ring_cmd_pop(client, mut buf) is .Some(_)
+
+        // Unknown owner_mod_hash and zero owner_mod_hash both fail closed for every client mod.
+        for uh in [h_missing, 0u64] {
+            assert dual_ring_push(notify, omt_server_screen_owned(true, 1u16, uh))
+            assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+            assert dual_ring_cmd_pop(client, mut buf) is .Some(_)
+            assert b.marrow_screen_open && b.screen_meta.active_screen_owner == NO_ACTIVE_MOD_SLOT
+            assert rt_gui_screen_id_for(b, 3u32) == 0u32
+            assert rt_gui_screen_id_for(b, 9u32) == 0u32
+            assert !rtw_close_local_screen_for(mut b, 3u32)
+            assert !rtw_close_local_screen_for(mut b, 9u32)
+        }
+        // Server closes the unowned screen, and a matching mod can close its own remote screen.
+        assert dual_ring_push(notify, omt_server_screen_owned(true, 1u16, h_ed))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert dual_ring_cmd_pop(client, mut buf) is .Some(_)
+        assert rtw_close_local_screen_for(mut b, 9u32)
+        assert !b.marrow_screen_open
     }
 }

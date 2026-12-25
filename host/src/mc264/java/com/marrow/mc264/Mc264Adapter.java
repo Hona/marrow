@@ -1572,7 +1572,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     marrowScreenOpen = false;
                     activeMarrowScreenId = 0;
                     runtime.pushScreenNotify(
-                        ScreenMetaCodec.encodeServerScreen(new ScreenMetaCodec.ScreenFrame(false, 0, 0, 0, 0L)),
+                        ScreenMetaCodec.encodeServerScreen(new ScreenMetaCodec.ScreenFrame(false, 0, 0, 0, 0L, 0L)),
                         0, ScreenMetaCodec.MSN1_SCREEN_BYTES);
                     sendScreenClosed(mc.getConnection(), rejectedToken);
                     syncScreenOpenFlag(mc);
@@ -1806,7 +1806,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (conn != null) {
             conn.send(new ServerboundCustomPayloadPacket(new MarrowPayload(
                 MarrowPayload.typeFor(PackSyncCodec.CHANNEL_SCREEN),
-                new ScreenMetaCodec.ScreenFrame(false, token, 0, 0, 0L).encode()
+                new ScreenMetaCodec.ScreenFrame(false, token, 0, 0, 0L, 0L).encode()
             )));
         }
     }
