@@ -865,6 +865,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     let _audio_drop: u32 = rt_audio_close_slot(mut b, slot)
     let _lod_drop: u32 = rt_lod_clear_slot(mut b, slot)
     rt_acts_cancel_slot(mut b, slot)
+    rt_container_unload_slot(mut b, slot)
     rt_bulk_net_close_slot(mut b, slot)
     rt_world_query_close_slot(mut b, slot)
     rt_tp_clear_provider_cfg(mut b, slot)
@@ -924,6 +925,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     let _audio_drop: u32 = rt_audio_close_slot(mut b_sl5[0u64], slot)
     let _lod_drop: u32 = rt_lod_clear_slot(mut b_sl5[0u64], slot)
     rt_acts_cancel_slot(mut b_sl5[0u64], slot)
+    rt_container_unload_slot(mut b_sl5[0u64], slot)
     rt_bulk_net_close_slot(mut b_sl5[0u64], slot)
     rt_world_query_close_slot(mut b_sl5[0u64], slot)
     rt_tp_clear_provider_cfg(mut b_sl5[0u64], slot)
@@ -952,6 +954,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
         let _adrop: u32 = rt_audio_close_slot(mut b_sl6[0u64], base_slot + i)
         let _loddrop: u32 = rt_lod_clear_slot(mut b_sl6[0u64], base_slot + i)
         rt_acts_cancel_slot(mut b_sl6[0u64], base_slot + i)
+        rt_container_unload_slot(mut b_sl6[0u64], base_slot + i)
         rt_bulk_net_close_slot(mut b_sl6[0u64], base_slot + i)
         rt_world_query_close_slot(mut b_sl6[0u64], base_slot + i)
         rt_tp_clear_provider_cfg(mut b_sl6[0u64], base_slot + i)
@@ -988,6 +991,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_lod_clear_all(mut b_sl7[0u64], true)
     rt_acts_cancel_all(mut b_sl7[0u64], true)
     rt_hud_phase_clear_all_controls(mut b_sl7[0u64])
+    rt_container_unload_all(mut b_sl7[0u64], true)
     rt_bulk_net_close_all(mut b_sl7[0u64], true)
     rt_world_query_close_all(mut b_sl7[0u64], true)
     rt_tp_clear_all_providers(mut b_sl7[0u64])
@@ -8211,6 +8215,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_xp_orb(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WW_DROP_BLOCK_LOOT && op <= marrow.OP_WW_LOOT_EDIT {
         svc_ww_block_ops(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WW_COMPARATOR_SET && op <= marrow.OP_WW_CONTAINER_DRAIN_DELTAS {
+        svc_ww_container_ops(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8522,7 +8528,12 @@ priv fn svc_op_uses_active_mod(svc_id: u32, op: u32) -> bool {
     } else if svc_id == abi_vtable.SVC_WORLD_READ {
         op == marrow.OP_WR_ENTITY_DATA_GET
     } else if svc_id == abi_vtable.SVC_WORLD_WRITE {
-        op == marrow.OP_WW_STORAGE_TRANSFER || op == marrow.OP_WW_ACT || op == marrow.OP_WW_ENTITY_DATA_SET
+        op == marrow.OP_WW_STORAGE_TRANSFER
+            || op == marrow.OP_WW_ACT
+            || op == marrow.OP_WW_ENTITY_DATA_SET
+            || op == marrow.OP_WW_CONTAINER_PUBLISH_SLOT
+            || op == marrow.OP_WW_CONTAINER_UNPUBLISH
+            || op == marrow.OP_WW_CONTAINER_DRAIN_DELTAS
     } else {
         false
     }

@@ -3376,6 +3376,10 @@ priv layer V2tGatedCloseWorldWrite(
     fn loot_info() -> Option<marrow.LootContextInfo> { provide { marrow.SimHost(s) } { marrow.WorldWrite.loot_info() } }
     fn loot_stacks(mut out: [marrow.LootStack]) -> u32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.loot_stacks(mut out) } }
     fn loot_edit(edit: marrow.LootEdit) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.loot_edit(edit) } }
+    fn comparator_set(dim: i32, x: i32, y: i32, z: i32, level: u8) { provide { marrow.SimHost(s) } { marrow.WorldWrite.comparator_set(dim, x, y, z, level) } }
+    fn container_publish_slot(dim: i32, x: i32, y: i32, z: i32, spec: marrow.PublishedSlotSpec) -> marrow.PublishedSlotResult { provide { marrow.SimHost(s) } { marrow.WorldWrite.container_publish_slot(dim, x, y, z, spec) } }
+    fn container_unpublish(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.container_unpublish(dim, x, y, z, slot) } }
+    fn container_drain_deltas(mut out: [marrow.PublishedSlotDelta]) -> u32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.container_drain_deltas(mut out) } }
 }
 
 priv fn v2t_forge_interact_event(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> marrow.EventContext {

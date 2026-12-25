@@ -4340,6 +4340,25 @@ public final class HostCoreRuntimeTest {
             checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, srvRt.pollRedstoneAction(actOut), "pollRedstoneAction returns 20");
             check(Arrays.equals(act, actOut), "MRS1 SET action roundtrips byte-for-byte");
 
+            // 2b. MRS1 COMPARATOR_SET opcode, clamping, defId tracking, and chunk eviction.
+            checkEq(3, HostCoreRuntime.REDSTONE_OP_COMPARATOR_SET, "REDSTONE_OP_COMPARATOR_SET == 3");
+            check(!srvRt.hasEmittedComparator(), "comparator empty initially");
+            checkEq(0, srvRt.setEmittedComparator(0, -1, 64, -1, 42, 7), "comparator set prev 0");
+            checkEq(15, srvRt.getEmittedComparator(0, -1, 64, -1), "comparator clamped to 15");
+            checkEq(7, srvRt.getEmittedComparatorDefId(0, -1, 64, -1), "comparator defId tracked");
+            checkEq(0, srvRt.setEmittedComparator(0, -16, 64, -16, 5, 7), "comparator same neg chunk");
+            checkEq(0, srvRt.setEmittedComparator(0, 16, 64, 0, 9, 8), "comparator other chunk");
+            checkEq(2, srvRt.evictEmittedComparatorChunk(0, -1, -1), "comparator evicts neg chunk (-1,-1)");
+            checkEq(0, srvRt.getEmittedComparator(0, -1, 64, -1), "comparator evicted (-1,64,-1)");
+            checkEq(9, srvRt.getEmittedComparator(0, 16, 64, 0), "comparator other chunk kept");
+            checkEq(9, srvRt.setEmittedComparator(0, 16, 64, 0, 0), "comparator clear returns prev");
+            check(!srvRt.hasEmittedComparator(), "comparator empty after clear");
+            checkEq(0, srvRt.setEmittedComparator(0, 1, 64, 1, -5), "comparator negative clamped to 0");
+            check(!srvRt.hasEmittedComparator(), "comparator still empty after negative");
+            srvRt.setEmittedComparator(0, 1, 64, 1, 6);
+            srvRt.clearEmittedComparator();
+            check(!srvRt.hasEmittedComparator(), "clearEmittedComparator resets state");
+
             // 3. Multi-kind MTAG v1 encoding and publishVanillaTagsMtag.
             Map<Long, long[]> blockTags = Collections.singletonMap(Long.valueOf(0x20L), new long[] { 0x200L, 0x100L, 0x200L });
             Map<Long, long[]> itemTags = Collections.singletonMap(Long.valueOf(0x10L), new long[] { 0xF000_0000_0000_0001L, 0x05L });

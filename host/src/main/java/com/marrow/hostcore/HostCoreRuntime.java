@@ -226,6 +226,12 @@ public final class HostCoreRuntime {
     /** {@code MRS1} opcode: native-to-host watch subscription for a queried block position. */
     public static final byte REDSTONE_OP_WATCH = 2;
 
+    /** {@code MRS1} opcode: native-to-host emitted comparator analog signal update ({@code 0..15}). */
+    public static final byte REDSTONE_OP_COMPARATOR_SET = 3;
+
+    /** Maximum distinct live block positions storing a non-zero mod-emitted comparator signal. */
+    public static final int MAX_EMITTED_COMPARATOR = 65_536;
+
     /**
      * Native config key publishing the off-heap client audio/mic mirror ({@code MAM1})
      * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
@@ -1053,6 +1059,15 @@ public final class HostCoreRuntime {
     private final byte[] blockChangeScratch = new byte[HudBridgeCodec.MBC1_CHANGE_BYTES];
     private final ConcurrentHashMap<RedstonePos, Integer> emittedRedstone =
         new ConcurrentHashMap<RedstonePos, Integer>();
+    private record ComparatorEntry(int level, int defId) {}
+    private final Object comparatorLock = new Object();
+    private final java.util.HashMap<RedstonePos, ComparatorEntry> emittedComparator =
+        new java.util.HashMap<RedstonePos, ComparatorEntry>();
+    private final java.util.HashMap<PublishedSlotTable.ChunkKey, java.util.HashSet<RedstonePos>> emittedComparatorByChunk =
+        new java.util.HashMap<PublishedSlotTable.ChunkKey, java.util.HashSet<RedstonePos>>();
+    private volatile boolean hasEmittedComparator;
+    private volatile boolean warnedComparatorCap;
+    private final PublishedSlotTable publishedSlots = new PublishedSlotTable();
     private volatile long publishedHostSvcCapsMask = -1L;
     private final Object blockStatesRegionLock = new Object();
     private OffHeapRegion blockStatesRegion;
@@ -5891,6 +5906,8 @@ public final class HostCoreRuntime {
         clearRenderedSectionsRegion();
         clearWorldQueryRings();
         emittedRedstone.clear();
+        clearEmittedComparator();
+        publishedSlots.clearAll();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
@@ -5989,6 +6006,8 @@ public final class HostCoreRuntime {
         keybindState.clearOnShutdown();
         keybindAction.clearOnShutdown();
         emittedRedstone.clear();
+        clearEmittedComparator();
+        publishedSlots.clearAll();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
         blockExtraRegion.clearOnShutdown();
@@ -13519,6 +13538,131 @@ public final class HostCoreRuntime {
     /** Clears all stored mod-emitted redstone signals (called on server stop and shutdown). */
     public void clearEmittedRedstone() {
         emittedRedstone.clear();
+    }
+
+    /** Returns the host-authoritative table of mod-published hopper/dropper container slots. */
+    public PublishedSlotTable publishedSlots() {
+        return publishedSlots;
+    }
+
+    /** Lock-free fast-path check returning {@code true} when any comparator signal is stored. */
+    public boolean hasEmittedComparator() {
+        return hasEmittedComparator;
+    }
+
+    /**
+     * Stores or clears ({@code level <= 0}) the mod-emitted comparator signal ({@code 0..15}) at
+     * {@code (dim, x, y, z)} and returns the previous emitted level ({@code 0} if unset).
+     */
+    public int setEmittedComparator(int dim, int x, int y, int z, int level) {
+        return setEmittedComparator(dim, x, y, z, level, -1);
+    }
+
+    /**
+     * Stores or clears ({@code level <= 0}) the mod-emitted comparator signal ({@code 0..15}) and
+     * owning {@code MarrowBlock} {@code defId} at {@code (dim, x, y, z)}, returning the previous
+     * emitted level ({@code 0} if unset). Bounded by {@link #MAX_EMITTED_COMPARATOR}.
+     */
+    public int setEmittedComparator(int dim, int x, int y, int z, int level, int defId) {
+        int clamped = level < 0 ? 0 : Math.min(15, level);
+        if (clamped == 0 && !hasEmittedComparator) {
+            return 0;
+        }
+        RedstonePos key = new RedstonePos(dim, x, y, z);
+        PublishedSlotTable.ChunkKey ck = new PublishedSlotTable.ChunkKey(dim, x >> 4, z >> 4);
+        boolean overflow = false;
+        int prevLevel;
+        synchronized (comparatorLock) {
+            if (clamped == 0) {
+                ComparatorEntry prev = emittedComparator.remove(key);
+                if (prev != null) {
+                    java.util.HashSet<RedstonePos> set = emittedComparatorByChunk.get(ck);
+                    if (set != null) {
+                        set.remove(key);
+                        if (set.isEmpty()) {
+                            emittedComparatorByChunk.remove(ck);
+                        }
+                    }
+                    hasEmittedComparator = !emittedComparator.isEmpty();
+                    return prev.level();
+                }
+                return 0;
+            }
+            ComparatorEntry prev = emittedComparator.get(key);
+            if (prev == null && emittedComparator.size() >= MAX_EMITTED_COMPARATOR) {
+                overflow = true;
+                prevLevel = 0;
+            } else {
+                emittedComparator.put(key, new ComparatorEntry(clamped, defId));
+                if (prev == null) {
+                    emittedComparatorByChunk.computeIfAbsent(ck, _ -> new java.util.HashSet<RedstonePos>()).add(key);
+                    hasEmittedComparator = true;
+                }
+                prevLevel = prev != null ? prev.level() : 0;
+            }
+        }
+        if (overflow && !warnedComparatorCap) {
+            warnedComparatorCap = true;
+            diagRing.warn(
+                "COMPARATOR_SET_CAP",
+                "Emitted comparator table reached cap=" + MAX_EMITTED_COMPARATOR + "; ignoring new position"
+            );
+        }
+        return prevLevel;
+    }
+
+    /** Returns the mod-emitted comparator signal ({@code 0..15}) at {@code (dim, x, y, z)}. */
+    public int getEmittedComparator(int dim, int x, int y, int z) {
+        if (!hasEmittedComparator) {
+            return 0;
+        }
+        synchronized (comparatorLock) {
+            ComparatorEntry e = emittedComparator.get(new RedstonePos(dim, x, y, z));
+            return e != null ? e.level() : 0;
+        }
+    }
+
+    /** Returns the {@code MarrowBlock} {@code defId} recorded for a comparator signal, or {@code -1}. */
+    public int getEmittedComparatorDefId(int dim, int x, int y, int z) {
+        if (!hasEmittedComparator) {
+            return -1;
+        }
+        synchronized (comparatorLock) {
+            ComparatorEntry e = emittedComparator.get(new RedstonePos(dim, x, y, z));
+            return e != null ? e.defId() : -1;
+        }
+    }
+
+    /** Evicts all stored comparator signals in chunk {@code (dim, cx, cz)}; returns count removed. */
+    public int evictEmittedComparatorChunk(int dim, int cx, int cz) {
+        if (!hasEmittedComparator) {
+            return 0;
+        }
+        synchronized (comparatorLock) {
+            java.util.HashSet<RedstonePos> set =
+                emittedComparatorByChunk.remove(new PublishedSlotTable.ChunkKey(dim, cx, cz));
+            if (set == null || set.isEmpty()) {
+                return 0;
+            }
+            int removed = 0;
+            for (RedstonePos rp : set) {
+                if (emittedComparator.remove(rp) != null) {
+                    removed++;
+                }
+            }
+            hasEmittedComparator = !emittedComparator.isEmpty();
+            return removed;
+        }
+    }
+
+    /** Clears all stored mod-emitted comparator signals (world reset, server stop, shutdown). */
+    public void clearEmittedComparator() {
+        synchronized (comparatorLock) {
+            emittedComparator.clear();
+            emittedComparatorByChunk.clear();
+            hasEmittedComparator = false;
+            warnedComparatorCap = false;
+        }
     }
 
     /**

@@ -7089,6 +7089,51 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn comparator_set(dim: i32, x: i32, y: i32, z: i32, level: u8) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            sim_comparator_set_locked(mut st, dim, x, y, z, level)
+        })
+    }
+    fn container_publish_slot(dim: i32, x: i32, y: i32, z: i32, spec: PublishedSlotSpec) -> PublishedSlotResult {
+        std.sync.Shared.with_mutex<SimState, PublishedSlotResult>(s, |mut st: SimState| -> PublishedSlotResult {
+            let owner: u64 = spc_active_owner(st)
+            sim_container_publish_slot_locked(mut st, owner, dim, x, y, z, spec)
+        })
+    }
+    fn container_unpublish(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u64 = spc_active_owner(st)
+            sim_container_unpublish_locked(mut st, owner, dim, x, y, z, slot)
+        })
+    }
+    fn container_drain_deltas(mut out: [PublishedSlotDelta]) -> u32 {
+        let total: u64 = 0u64
+        while total < out.len() {
+            let rem_cap: u64 = out.len() - total
+            let chunk: u64 = if rem_cap < 64u64 { rem_cap } else { 64u64 }
+            let (got, rem, buf): (u32, u32, [PublishedSlotDelta; 64]) =
+                std.sync.Shared.with_mutex<SimState, (u32, u32, [PublishedSlotDelta; 64])>(
+                    s,
+                    |mut st: SimState| -> (u32, u32, [PublishedSlotDelta; 64]) {
+                        let tmp: [PublishedSlotDelta; 64] = [published_slot_delta_empty(); 64]
+                        let owner: u64 = spc_active_owner(st)
+                        let (w, r): (u32, u32) = sim_container_drain_deltas_locked(mut st, owner, mut tmp[0u64..chunk])
+                        (w, r, tmp)
+                    },
+                )
+            let n: u64 = got.to_u64()
+            let i: u64 = 0u64
+            while i < n && total + i < out.len() {
+                out[total + i] = buf[i]
+                i += 1u64
+            }
+            total += n
+            if n == 0u64 || rem == 0u32 {
+                break
+            }
+        }
+        total.to_u32()
+    }
 
     // --- 9: Save ---
     fn save_blob(key: u64, data: [u8]) -> bool {

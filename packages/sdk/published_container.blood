@@ -1,0 +1,1194 @@
+namespace marrow
+
+// Public types, little-endian wire codecs, and `SimHost` backing state for
+// `WorldWrite.comparator_set`, `container_publish_slot`, `container_unpublish`,
+// and `container_drain_deltas` (vanilla comparator, hopper, and dropper interop).
+
+/// Maximum distinct active `(dim, x, y, z)` positions holding published container slots.
+pub const MAX_PUBLISHED_POSITIONS: u32 = 16384u32
+
+/// Maximum slot index count per published block position (`0..MAX_PUBLISHED_SLOTS_PER_POS`).
+pub const MAX_PUBLISHED_SLOTS_PER_POS: u16 = 128u16
+
+/// Maximum total active published slots across all positions.
+pub const MAX_PUBLISHED_TOTAL_SLOTS: u32 = 65536u32
+
+/// Maximum item count and per-slot limit (matches vanilla `Item.ABSOLUTE_MAX_STACK_SIZE`).
+pub const MAX_PUBLISHED_SLOT_LIMIT: u32 = 99u32
+
+/// Soft global cap on queued undrained hopper/dropper deltas before new vanilla moves pause.
+pub const MAX_PUBLISHED_PENDING_DELTAS: u32 = 16384u32
+
+/// Soft per-owner cap on queued undrained deltas so one stalled mod cannot starve others.
+pub const MAX_PUBLISHED_PENDING_DELTAS_PER_OWNER: u32 = 8192u32
+
+/// Maximum deltas transferred in a single `OP_WW_CONTAINER_DRAIN_DELTAS` vtable/sync call.
+pub const MAX_PUBLISHED_DRAIN_PER_CALL: u32 = 64u32
+
+/// Maximum distinct non-zero comparator output positions stored by the host.
+pub const MAX_EMITTED_COMPARATOR: u32 = 65536u32
+
+/// Sentinel `slot` value passed to `WorldWrite.container_unpublish` to remove the whole position.
+pub const PUBLISHED_SLOT_ALL: u16 = 0xFFFFu16
+
+/// Bitmask covering all six canonical cube faces (`1 << FACE_DOWN .. 1 << FACE_EAST`).
+pub const PUBLISHED_FACE_MASK_ALL: u8 = 0x3Fu8
+
+/// `PublishedSlotSpec.flags` bit 0: restrict inserts to `filter_item_hash` (`0` blocks all inserts).
+pub const PUBLISHED_SLOT_FILTERED: u16 = 1u16
+
+/// `PublishedSlotSpec.flags` bit 1: allow non-plain stacks carrying interned `MCP1` `meta_id != 0`.
+/// When unset (default), vanilla stacks with non-empty component patches are rejected so enchanted
+/// or custom-data items are never silently stripped.
+pub const PUBLISHED_SLOT_ALLOW_COMPONENTS: u16 = 2u16
+
+/// `PublishedSlotSpec.flags` bit 2: when combined with `PUBLISHED_SLOT_FILTERED`, also require
+/// incoming `meta_id == filter_meta_id`.
+pub const PUBLISHED_SLOT_FILTER_MATCH_META: u16 = 4u16
+
+/// Bitmask of all valid `PublishedSlotSpec.flags` bits.
+pub const PUBLISHED_SLOT_FLAGS_VALID: u16 = 7u16
+
+/// Reserved invalid `meta_id` sentinel (`0xFFFF_FFFF`).
+pub const PUBLISHED_META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// `PublishedSlotResult.status`: slot created or updated.
+pub const PUBLISHED_SLOT_OK: u8 = 0u8
+
+/// `PublishedSlotResult.status`: `expected_seq` did not match the active slot's `seq` (or `0` when inactive).
+pub const PUBLISHED_SLOT_STALE_SEQ: u8 = 1u8
+
+/// `PublishedSlotResult.status`: slot has undrained vanilla deltas; call `container_drain_deltas` first.
+pub const PUBLISHED_SLOT_PENDING_DELTAS: u8 = 2u8
+
+/// `PublishedSlotResult.status`: position is currently owned by another mod.
+pub const PUBLISHED_SLOT_NOT_OWNER: u8 = 3u8
+
+/// `PublishedSlotResult.status`: host position or total-slot capacity limit reached.
+pub const PUBLISHED_SLOT_FULL: u8 = 4u8
+
+/// `PublishedSlotResult.status`: invalid spec, unknown item/meta, unloaded chunk, or non-Marrow block.
+pub const PUBLISHED_SLOT_INVALID: u8 = 5u8
+
+/// `PublishedSlotResult.status`: host sync bridge unavailable, wrong side/thread, or non-live mode.
+pub const PUBLISHED_SLOT_UNAVAILABLE: u8 = 6u8
+
+/// `PublishedSlotDelta.kind`: vanilla inserted items (`delta > 0`).
+pub const PUBLISHED_DELTA_INSERT: u8 = 1u8
+
+/// `PublishedSlotDelta.kind`: vanilla extracted items (`delta < 0`).
+pub const PUBLISHED_DELTA_EXTRACT: u8 = 2u8
+
+/// Wire byte length of one encoded `PublishedSlotSpec`.
+pub const PUBLISHED_SLOT_SPEC_WIRE_BYTES: u64 = 48u64
+
+/// Wire byte length of an `OP_WW_CONTAINER_PUBLISH_SLOT` vtable request (`pos + spec`).
+pub const PUBLISHED_SLOT_PUBLISH_REQ_BYTES: u64 = 64u64
+
+/// Wire byte length of one encoded `PublishedSlotResult`.
+pub const PUBLISHED_SLOT_RESULT_WIRE_BYTES: u64 = 40u64
+
+/// Wire byte length of an `OP_WW_CONTAINER_UNPUBLISH` vtable request.
+pub const PUBLISHED_SLOT_UNPUBLISH_REQ_BYTES: u64 = 20u64
+
+/// Wire byte length of an `OP_WW_CONTAINER_DRAIN_DELTAS` response header (`written, remaining`).
+pub const PUBLISHED_DELTA_DRAIN_HDR_BYTES: u64 = 8u64
+
+/// Wire byte length of one encoded `PublishedSlotDelta`.
+pub const PUBLISHED_SLOT_DELTA_WIRE_BYTES: u64 = 56u64
+
+/// Specification for publishing or CAS-updating one mod-owned block slot for hoppers and droppers.
+///
+/// Pass `expected_seq = 0` to bind an unpublished or previously evicted/unloaded slot, and pass the
+/// slot's latest `seq` (from `PublishedSlotResult.seq` or the newest drained `PublishedSlotDelta.seq`)
+/// to update an active slot without clobbering concurrent hopper moves.
+@derive(Copy, Eq)
+pub struct PublishedSlotSpec {
+    /// Zero-based slot index (`0..MAX_PUBLISHED_SLOTS_PER_POS`).
+    pub slot: u16
+    /// Bitmask of cube faces (`1 << face`, `0..=0x3F`) allowed to insert into this slot.
+    pub insert_mask: u8
+    /// Bitmask of cube faces (`1 << face`, `0..=0x3F`) allowed to extract from this slot.
+    pub extract_mask: u8
+    /// Combination of `PUBLISHED_SLOT_*` flag bits.
+    pub flags: u16
+    /// Current item count (`0..=MAX_PUBLISHED_SLOT_LIMIT`). Must be `0` iff `item_hash == 0`.
+    pub count: u32
+    /// Maximum count hoppers/droppers may fill this slot to (`0..=MAX_PUBLISHED_SLOT_LIMIT`).
+    pub limit: u32
+    /// Canonical `xxh64("namespace:path", 0)` item ID hash, or `0` when empty.
+    pub item_hash: u64
+    /// Interned `MCP1` component patch ID (`0` for plain; requires `PUBLISHED_SLOT_ALLOW_COMPONENTS` when non-zero).
+    pub meta_id: u32
+    /// Allowed item hash when `PUBLISHED_SLOT_FILTERED` is set (`0` rejects all inserts).
+    pub filter_item_hash: u64
+    /// Allowed `meta_id` when `PUBLISHED_SLOT_FILTERED | PUBLISHED_SLOT_FILTER_MATCH_META` are set.
+    pub filter_meta_id: u32
+    /// Expected current host `seq` (`0` for a fresh bind of an inactive slot).
+    pub expected_seq: u64
+}
+
+/// Authoritative result returned by `WorldWrite.container_publish_slot`.
+@derive(Copy, Eq)
+pub struct PublishedSlotResult {
+    /// Outcome code (`PUBLISHED_SLOT_OK` or one of the `PUBLISHED_SLOT_*` failure codes).
+    pub status: u8
+    /// New host `seq` on `OK`, or current host `seq` on `STALE_SEQ`/`PENDING_DELTAS` (`0` if inactive).
+    pub seq: u64
+    /// Binding epoch (incremented on every fresh bind after unpublish, eviction, or mod unload).
+    pub epoch: u64
+    /// Current host `item_hash` after the call (`0` when empty or inactive).
+    pub item_hash: u64
+    /// Current host `meta_id` after the call (`0` when plain, empty, or inactive).
+    pub meta_id: u32
+    /// Current host item count after the call (`0` when empty or inactive).
+    pub count: u32
+    /// Number of undrained vanilla deltas currently queued for this `(owner, pos, slot)`.
+    pub pending_deltas: u32
+}
+
+/// One ordered, single-item vanilla hopper or dropper mutation returned by `WorldWrite.container_drain_deltas`.
+@derive(Copy, Eq)
+pub struct PublishedSlotDelta {
+    /// Strictly monotonic host sequence number matching the slot's `seq` right after this move.
+    pub seq: u64
+    /// Slot binding epoch in which this move occurred.
+    pub epoch: u64
+    /// Canonical `xxh64("namespace:path", 0)` item ID hash of the moved item (always non-zero).
+    pub item_hash: u64
+    /// Dimension identifier of the block.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Interned `MCP1` component patch ID (`0` for plain stacks).
+    pub meta_id: u32
+    /// Signed count change (`> 0` inserted, `< 0` extracted; never `0`).
+    pub delta: i32
+    /// Slot count immediately after this move (`0` when emptied).
+    pub new_count: u32
+    /// Zero-based slot index.
+    pub slot: u16
+    /// `PUBLISHED_DELTA_INSERT` (`1`) or `PUBLISHED_DELTA_EXTRACT` (`2`).
+    pub kind: u8
+    /// Reserved flags (`0`).
+    pub flags: u8
+}
+
+/// Builds a plain-only `PublishedSlotSpec` (rejecting component-bearing stacks by default).
+pub fn published_slot_plain(
+    slot: u16,
+    item_hash: u64,
+    count: u32,
+    limit: u32,
+    insert_mask: u8,
+    extract_mask: u8,
+    expected_seq: u64,
+) -> PublishedSlotSpec {
+    PublishedSlotSpec {
+        slot,
+        insert_mask,
+        extract_mask,
+        flags: 0u16,
+        count,
+        limit,
+        item_hash: if count == 0u32 { 0u64 } else { item_hash },
+        meta_id: 0u32,
+        filter_item_hash: 0u64,
+        filter_meta_id: 0u32,
+        expected_seq,
+    }
+}
+
+/// Builds a `PublishedSlotResult` carrying only `status` and zeroed slot fields.
+pub fn published_slot_result_status(status: u8) -> PublishedSlotResult {
+    PublishedSlotResult {
+        status,
+        seq: 0u64,
+        epoch: 0u64,
+        item_hash: 0u64,
+        meta_id: 0u32,
+        count: 0u32,
+        pending_deltas: 0u32,
+    }
+}
+
+/// Returns `true` when `r.status == PUBLISHED_SLOT_OK`.
+pub fn PublishedSlotResult.is_ok(r: PublishedSlotResult) -> bool {
+    r.status == PUBLISHED_SLOT_OK
+}
+
+/// Returns a zeroed `PublishedSlotDelta` suitable for initializing drain buffers.
+pub fn published_slot_delta_empty() -> PublishedSlotDelta {
+    PublishedSlotDelta {
+        seq: 0u64,
+        epoch: 0u64,
+        item_hash: 0u64,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        meta_id: 0u32,
+        delta: 0i32,
+        new_count: 0u32,
+        slot: 0u16,
+        kind: 0u8,
+        flags: 0u8,
+    }
+}
+
+/// Returns the canonical face bitmask bit `1 << face` for `face` in `0..6`, or `0` otherwise.
+pub fn published_face_bit(face: u8) -> u8 {
+    if face < 6u8 { 1u8 << face } else { 0u8 }
+}
+
+/// Validates `spec` invariants independent of live world or registry state.
+@budget(max_heap_allocs: 0)
+pub fn published_slot_spec_valid(spec: PublishedSlotSpec) -> bool {
+    if spec.slot >= MAX_PUBLISHED_SLOTS_PER_POS {
+        return false
+    }
+    if (spec.flags & (~PUBLISHED_SLOT_FLAGS_VALID)) != 0u16 {
+        return false
+    }
+    if (spec.insert_mask & (~PUBLISHED_FACE_MASK_ALL)) != 0u8
+        || (spec.extract_mask & (~PUBLISHED_FACE_MASK_ALL)) != 0u8
+    {
+        return false
+    }
+    if spec.count > MAX_PUBLISHED_SLOT_LIMIT || spec.limit > MAX_PUBLISHED_SLOT_LIMIT {
+        return false
+    }
+    if spec.meta_id == PUBLISHED_META_ID_INVALID || spec.filter_meta_id == PUBLISHED_META_ID_INVALID {
+        return false
+    }
+    if spec.count == 0u32 {
+        if spec.item_hash != 0u64 || spec.meta_id != 0u32 {
+            return false
+        }
+    } else if spec.item_hash == 0u64 {
+        return false
+    }
+    let filtered: bool = (spec.flags & PUBLISHED_SLOT_FILTERED) != 0u16
+    let allow_comp: bool = (spec.flags & PUBLISHED_SLOT_ALLOW_COMPONENTS) != 0u16
+    let match_meta: bool = (spec.flags & PUBLISHED_SLOT_FILTER_MATCH_META) != 0u16
+    if match_meta && !filtered {
+        return false
+    }
+    if !allow_comp && spec.meta_id != 0u32 {
+        return false
+    }
+    if !allow_comp && match_meta && spec.filter_meta_id != 0u32 {
+        return false
+    }
+    true
+}
+
+/// Encodes `spec` into `out[0..48]` (little-endian). Returns `false` if `out.len() < 48`.
+@budget(max_heap_allocs: 0)
+pub fn encode_published_slot_spec(mut out: [u8], spec: PublishedSlotSpec) -> bool {
+    if out.len() < PUBLISHED_SLOT_SPEC_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, spec.item_hash)
+    wire.put_u64_le(mut out, 8u64, spec.filter_item_hash)
+    wire.put_u64_le(mut out, 16u64, spec.expected_seq)
+    wire.put_u32_le(mut out, 24u64, spec.meta_id)
+    wire.put_u32_le(mut out, 28u64, spec.filter_meta_id)
+    wire.put_u32_le(mut out, 32u64, spec.count)
+    wire.put_u32_le(mut out, 36u64, spec.limit)
+    wire.put_u16_le(mut out, 40u64, spec.slot)
+    wire.put_u16_le(mut out, 42u64, spec.flags)
+    out[44u64] = spec.insert_mask
+    out[45u64] = spec.extract_mask
+    out[46u64] = 0u8
+    out[47u64] = 0u8
+    true
+}
+
+/// Decodes a 48-byte little-endian `PublishedSlotSpec`, rejecting short slices or non-zero padding.
+@budget(max_heap_allocs: 0)
+pub fn decode_published_slot_spec(src: [u8]) -> Option<PublishedSlotSpec> {
+    if src.len() < PUBLISHED_SLOT_SPEC_WIRE_BYTES {
+        return .None
+    }
+    if src[46u64] != 0u8 || src[47u64] != 0u8 {
+        return .None
+    }
+    .Some(PublishedSlotSpec {
+        slot: wire.get_u16_le(src, 40u64),
+        insert_mask: src[44u64],
+        extract_mask: src[45u64],
+        flags: wire.get_u16_le(src, 42u64),
+        count: wire.get_u32_le(src, 32u64),
+        limit: wire.get_u32_le(src, 36u64),
+        item_hash: wire.get_u64_le(src, 0u64),
+        meta_id: wire.get_u32_le(src, 24u64),
+        filter_item_hash: wire.get_u64_le(src, 8u64),
+        filter_meta_id: wire.get_u32_le(src, 28u64),
+        expected_seq: wire.get_u64_le(src, 16u64),
+    })
+}
+
+/// Encodes `res` into `out[0..40]` (little-endian). Returns `false` if `out.len() < 40`.
+@budget(max_heap_allocs: 0)
+pub fn encode_published_slot_result(mut out: [u8], res: PublishedSlotResult) -> bool {
+    if out.len() < PUBLISHED_SLOT_RESULT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, res.seq)
+    wire.put_u64_le(mut out, 8u64, res.epoch)
+    wire.put_u64_le(mut out, 16u64, res.item_hash)
+    wire.put_u32_le(mut out, 24u64, res.meta_id)
+    wire.put_u32_le(mut out, 28u64, res.count)
+    out[32u64] = res.status
+    out[33u64] = 0u8
+    out[34u64] = 0u8
+    out[35u64] = 0u8
+    wire.put_u32_le(mut out, 36u64, res.pending_deltas)
+    true
+}
+
+/// Decodes a 40-byte little-endian `PublishedSlotResult`.
+@budget(max_heap_allocs: 0)
+pub fn decode_published_slot_result(src: [u8]) -> Option<PublishedSlotResult> {
+    if src.len() < PUBLISHED_SLOT_RESULT_WIRE_BYTES {
+        return .None
+    }
+    .Some(PublishedSlotResult {
+        status: src[32u64],
+        seq: wire.get_u64_le(src, 0u64),
+        epoch: wire.get_u64_le(src, 8u64),
+        item_hash: wire.get_u64_le(src, 16u64),
+        meta_id: wire.get_u32_le(src, 24u64),
+        count: wire.get_u32_le(src, 28u64),
+        pending_deltas: wire.get_u32_le(src, 36u64),
+    })
+}
+
+/// Encodes `d` into `out[0..56]` (little-endian). Returns `false` if `out.len() < 56`.
+@budget(max_heap_allocs: 0)
+pub fn encode_published_slot_delta(mut out: [u8], d: PublishedSlotDelta) -> bool {
+    if out.len() < PUBLISHED_SLOT_DELTA_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, d.seq)
+    wire.put_u64_le(mut out, 8u64, d.epoch)
+    wire.put_u64_le(mut out, 16u64, d.item_hash)
+    wire.put_i32_le(mut out, 24u64, d.dim)
+    wire.put_i32_le(mut out, 28u64, d.x)
+    wire.put_i32_le(mut out, 32u64, d.y)
+    wire.put_i32_le(mut out, 36u64, d.z)
+    wire.put_u32_le(mut out, 40u64, d.meta_id)
+    wire.put_i32_le(mut out, 44u64, d.delta)
+    wire.put_u32_le(mut out, 48u64, d.new_count)
+    wire.put_u16_le(mut out, 52u64, d.slot)
+    out[54u64] = d.kind
+    out[55u64] = d.flags
+    true
+}
+
+/// Decodes a 56-byte little-endian `PublishedSlotDelta`.
+@budget(max_heap_allocs: 0)
+pub fn decode_published_slot_delta(src: [u8]) -> Option<PublishedSlotDelta> {
+    if src.len() < PUBLISHED_SLOT_DELTA_WIRE_BYTES {
+        return .None
+    }
+    .Some(PublishedSlotDelta {
+        seq: wire.get_u64_le(src, 0u64),
+        epoch: wire.get_u64_le(src, 8u64),
+        item_hash: wire.get_u64_le(src, 16u64),
+        dim: wire.get_i32_le(src, 24u64),
+        x: wire.get_i32_le(src, 28u64),
+        y: wire.get_i32_le(src, 32u64),
+        z: wire.get_i32_le(src, 36u64),
+        meta_id: wire.get_u32_le(src, 40u64),
+        delta: wire.get_i32_le(src, 44u64),
+        new_count: wire.get_u32_le(src, 48u64),
+        slot: wire.get_u16_le(src, 52u64),
+        kind: src[54u64],
+        flags: src[55u64],
+    })
+}
+
+/// Derives the stable non-zero owner key for an anonymous `mod_slot` in `SimHost` and offline runtime.
+pub fn published_owner_key_for_slot(mod_slot: u16) -> u64 {
+    0xFFFF_0000_0000_0000u64 | (mod_slot.to_u64() + 1u64)
+}
+
+/// Derives the stable non-zero owner key for a named `mod_id` (survives slot changes across reload).
+pub fn published_owner_key_for_mod_id(mod_id: str) -> u64 {
+    let h: u64 = std.hash.xxh64(mod_id, 0x4D50_534C_4F54_0001u64) & 0x7FFF_FFFF_FFFF_FFFFu64
+    if h == 0u64 { 1u64 } else { h }
+}
+
+// ---------------------------------------------------------------------------
+// SimHost in-memory parity model (mirrors PublishedSlotTable.java)
+// ---------------------------------------------------------------------------
+
+/// One stored comparator output level in `SimPublishedContainers`.
+@derive(Copy, Eq)
+pub struct SimComparatorEntry {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Clamped comparator level (`1..=15`).
+    pub level: u8
+}
+
+/// One active published slot entry in `SimPublishedContainers`.
+@derive(Copy, Eq)
+pub struct SimPublishedSlot {
+    /// Owning mod key.
+    pub owner_key: u64
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Zero-based slot index.
+    pub slot: u16
+    /// Current monotonic host sequence number.
+    pub seq: u64
+    /// Binding epoch.
+    pub epoch: u64
+    /// Canonical item hash (`0` when empty).
+    pub item_hash: u64
+    /// Interned `MCP1` `meta_id` (`0` when plain/empty).
+    pub meta_id: u32
+    /// Current item count.
+    pub count: u32
+    /// Per-slot insert limit.
+    pub limit: u32
+    /// Allowed insert face mask.
+    pub insert_mask: u8
+    /// Allowed extract face mask.
+    pub extract_mask: u8
+    /// `PUBLISHED_SLOT_*` flags.
+    pub flags: u16
+    /// Filter item hash when `PUBLISHED_SLOT_FILTERED` is set.
+    pub filter_item_hash: u64
+    /// Filter `meta_id` when `PUBLISHED_SLOT_FILTER_MATCH_META` is set.
+    pub filter_meta_id: u32
+}
+
+/// One queued undrained delta tagged with its owning mod key in `SimPublishedContainers`.
+@derive(Copy, Eq)
+pub struct SimQueuedDelta {
+    /// Owning mod key.
+    pub owner_key: u64
+    /// Ordered delta payload.
+    pub delta: PublishedSlotDelta
+}
+
+/// Outcome of a simulated hopper extraction (`sim_container_hopper_extract`).
+@derive(Copy, Eq)
+pub struct SimPublishedExtracted {
+    /// Extracted item hash (`0` when nothing moved).
+    pub item_hash: u64
+    /// Extracted `meta_id`.
+    pub meta_id: u32
+    /// Extracted item count (`0` when nothing moved).
+    pub count: u32
+    /// New slot sequence number (`0` when nothing moved).
+    pub seq: u64
+    /// Slot binding epoch (`0` when nothing moved).
+    pub epoch: u64
+}
+
+/// Simulated comparator outputs and host-authoritative published container slots for `SimState`.
+pub struct SimPublishedContainers {
+    /// Active non-zero comparator output signals.
+    pub comparators: Vec<SimComparatorEntry>
+    /// Active published container slots across all positions and owners.
+    pub slots: Vec<SimPublishedSlot>
+    /// FIFO queue of undrained vanilla deltas across all owners (retained across unload/evict).
+    pub deltas: Vec<SimQueuedDelta>
+    /// Monotonic sequence counter.
+    pub next_seq: u64
+    /// Monotonic binding epoch counter.
+    pub next_epoch: u64
+    /// Optional explicit owner key override for `SimHost` tests (`0` uses `active_mod_slot`).
+    pub active_owner_override: u64
+}
+
+/// Creates an empty `SimPublishedContainers` state.
+pub fn SimPublishedContainers.new() -> SimPublishedContainers {
+    SimPublishedContainers {
+        comparators: Vec.new<SimComparatorEntry>(),
+        slots: Vec.new<SimPublishedSlot>(),
+        deltas: Vec.new<SimQueuedDelta>(),
+        next_seq: 0u64,
+        next_epoch: 0u64,
+        active_owner_override: 0u64,
+    }
+}
+
+priv fn spc_active_owner(st: SimState) -> u64 {
+    if st.containers.active_owner_override != 0u64 {
+        st.containers.active_owner_override
+    } else {
+        published_owner_key_for_slot(st.active_mod_slot)
+    }
+}
+
+priv fn spc_remove_slot_swap(mut v: Vec<SimPublishedSlot>, idx: u64) {
+    let last: u64 = v.len() - 1u64
+    if idx < last {
+        v[idx] = v[last]
+    }
+    let _ = try { v.pop()? } catch { NotFound { .. } => return }
+}
+
+priv fn spc_remove_comp_swap(mut v: Vec<SimComparatorEntry>, idx: u64) {
+    let last: u64 = v.len() - 1u64
+    if idx < last {
+        v[idx] = v[last]
+    }
+    let _ = try { v.pop()? } catch { NotFound { .. } => SimComparatorEntry { dim: 0i32, x: 0i32, y: 0i32, z: 0i32, level: 0u8 } }
+}
+
+priv fn spc_find_slot(c: SimPublishedContainers, dim: i32, x: i32, y: i32, z: i32, slot: u16) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < c.slots.len() {
+        let s: SimPublishedSlot = c.slots[i]
+        if s.dim == dim && s.x == x && s.y == y && s.z == z && s.slot == slot {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn spc_pos_owner(c: SimPublishedContainers, dim: i32, x: i32, y: i32, z: i32) -> u64 {
+    let i: u64 = 0u64
+    while i < c.slots.len() {
+        let s: SimPublishedSlot = c.slots[i]
+        if s.dim == dim && s.x == x && s.y == y && s.z == z {
+            return s.owner_key
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn spc_distinct_pos_count(c: SimPublishedContainers) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.slots.len() {
+        let a: SimPublishedSlot = c.slots[i]
+        let seen: bool = false
+        let j: u64 = 0u64
+        while j < i {
+            let b: SimPublishedSlot = c.slots[j]
+            if b.dim == a.dim && b.x == a.x && b.y == a.y && b.z == a.z {
+                seen = true
+                break
+            }
+            j += 1u64
+        }
+        if !seen {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn spc_pending_for_slot(
+    c: SimPublishedContainers,
+    owner_key: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u16,
+) -> (u32, u64) {
+    let cnt: u32 = 0u32
+    let last_seq: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.deltas.len() {
+        let q: SimQueuedDelta = c.deltas[i]
+        if q.owner_key == owner_key
+            && q.delta.dim == dim
+            && q.delta.x == x
+            && q.delta.y == y
+            && q.delta.z == z
+            && q.delta.slot == slot
+        {
+            cnt += 1u32
+            last_seq = q.delta.seq
+        }
+        i += 1u64
+    }
+    (cnt, last_seq)
+}
+
+priv fn spc_can_accept_delta(c: SimPublishedContainers, owner_key: u64) -> bool {
+    if c.deltas.len() >= MAX_PUBLISHED_PENDING_DELTAS.to_u64() {
+        return false
+    }
+    let own: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.deltas.len() {
+        if c.deltas[i].owner_key == owner_key {
+            own += 1u64
+        }
+        i += 1u64
+    }
+    own < MAX_PUBLISHED_PENDING_DELTAS_PER_OWNER.to_u64()
+}
+
+priv fn spc_item_allowed(s: SimPublishedSlot, item_hash: u64, meta_id: u32) -> bool {
+    if meta_id != 0u32 && (s.flags & PUBLISHED_SLOT_ALLOW_COMPONENTS) == 0u16 {
+        return false
+    }
+    if (s.flags & PUBLISHED_SLOT_FILTERED) != 0u16 {
+        if s.filter_item_hash == 0u64 || item_hash != s.filter_item_hash {
+            return false
+        }
+        if (s.flags & PUBLISHED_SLOT_FILTER_MATCH_META) != 0u16 && meta_id != s.filter_meta_id {
+            return false
+        }
+    }
+    true
+}
+
+/// Sets or clears (`0`) the simulated comparator output level (`0..=15`, clamped) at `(dim, x, y, z)`.
+pub fn sim_comparator_set_locked(mut st: SimState, dim: i32, x: i32, y: i32, z: i32, level: u8) {
+    let clamped: u8 = if level > 15u8 { 15u8 } else { level }
+    let i: u64 = 0u64
+    while i < st.containers.comparators.len() {
+        let e: SimComparatorEntry = st.containers.comparators[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            if clamped == 0u8 {
+                spc_remove_comp_swap(mut st.containers.comparators, i)
+            } else {
+                st.containers.comparators[i].level = clamped
+            }
+            return
+        }
+        i += 1u64
+    }
+    if clamped > 0u8 && st.containers.comparators.len() < MAX_EMITTED_COMPARATOR.to_u64() {
+        st.containers.comparators.push(SimComparatorEntry { dim, x, y, z, level: clamped })
+    }
+}
+
+/// Reads the simulated comparator output level (`0..=15`, default `0`) at `(dim, x, y, z)`.
+pub fn sim_comparator_get_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> u8 {
+    let i: u64 = 0u64
+    while i < st.containers.comparators.len() {
+        let e: SimComparatorEntry = st.containers.comparators[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return e.level
+        }
+        i += 1u64
+    }
+    0u8
+}
+
+/// Publishes or CAS-updates one slot on `st.containers` for `owner_key`.
+pub fn sim_container_publish_slot_locked(
+    mut st: SimState,
+    owner_key: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    spec: PublishedSlotSpec,
+) -> PublishedSlotResult {
+    if owner_key == 0u64 || !published_slot_spec_valid(spec) {
+        return published_slot_result_status(PUBLISHED_SLOT_INVALID)
+    }
+    let pos_owner: u64 = spc_pos_owner(st.containers, dim, x, y, z)
+    if pos_owner != 0u64 && pos_owner != owner_key {
+        return published_slot_result_status(PUBLISHED_SLOT_NOT_OWNER)
+    }
+    let cur_idx: Option<u64> = spc_find_slot(st.containers, dim, x, y, z, spec.slot)
+    let (pending, last_seq): (u32, u64) = spc_pending_for_slot(st.containers, owner_key, dim, x, y, z, spec.slot)
+    if pending > 0u32 {
+        if cur_idx is .Some(ci) {
+            let cur: SimPublishedSlot = st.containers.slots[ci]
+            return PublishedSlotResult {
+                status: PUBLISHED_SLOT_PENDING_DELTAS,
+                seq: cur.seq,
+                epoch: cur.epoch,
+                item_hash: cur.item_hash,
+                meta_id: cur.meta_id,
+                count: cur.count,
+                pending_deltas: pending,
+            }
+        }
+        return PublishedSlotResult {
+            status: PUBLISHED_SLOT_PENDING_DELTAS,
+            seq: last_seq,
+            epoch: 0u64,
+            item_hash: 0u64,
+            meta_id: 0u32,
+            count: 0u32,
+            pending_deltas: pending,
+        }
+    }
+    if cur_idx is .Some(ci) {
+        let cur: SimPublishedSlot = st.containers.slots[ci]
+        if spec.expected_seq != cur.seq {
+            return PublishedSlotResult {
+                status: PUBLISHED_SLOT_STALE_SEQ,
+                seq: cur.seq,
+                epoch: cur.epoch,
+                item_hash: cur.item_hash,
+                meta_id: cur.meta_id,
+                count: cur.count,
+                pending_deltas: 0u32,
+            }
+        }
+        st.containers.next_seq += 1u64
+        let new_seq: u64 = st.containers.next_seq
+        st.containers.slots[ci] = SimPublishedSlot {
+            owner_key,
+            dim,
+            x,
+            y,
+            z,
+            slot: spec.slot,
+            seq: new_seq,
+            epoch: cur.epoch,
+            item_hash: spec.item_hash,
+            meta_id: spec.meta_id,
+            count: spec.count,
+            limit: spec.limit,
+            insert_mask: spec.insert_mask,
+            extract_mask: spec.extract_mask,
+            flags: spec.flags,
+            filter_item_hash: spec.filter_item_hash,
+            filter_meta_id: spec.filter_meta_id,
+        }
+        return PublishedSlotResult {
+            status: PUBLISHED_SLOT_OK,
+            seq: new_seq,
+            epoch: cur.epoch,
+            item_hash: spec.item_hash,
+            meta_id: spec.meta_id,
+            count: spec.count,
+            pending_deltas: 0u32,
+        }
+    }
+    if spec.expected_seq != 0u64 {
+        return published_slot_result_status(PUBLISHED_SLOT_STALE_SEQ)
+    }
+    if pos_owner == 0u64 && spc_distinct_pos_count(st.containers) >= MAX_PUBLISHED_POSITIONS.to_u64() {
+        return published_slot_result_status(PUBLISHED_SLOT_FULL)
+    }
+    if st.containers.slots.len() >= MAX_PUBLISHED_TOTAL_SLOTS.to_u64() {
+        return published_slot_result_status(PUBLISHED_SLOT_FULL)
+    }
+    st.containers.next_seq += 1u64
+    st.containers.next_epoch += 1u64
+    let new_seq: u64 = st.containers.next_seq
+    let new_epoch: u64 = st.containers.next_epoch
+    st.containers.slots.push(SimPublishedSlot {
+        owner_key,
+        dim,
+        x,
+        y,
+        z,
+        slot: spec.slot,
+        seq: new_seq,
+        epoch: new_epoch,
+        item_hash: spec.item_hash,
+        meta_id: spec.meta_id,
+        count: spec.count,
+        limit: spec.limit,
+        insert_mask: spec.insert_mask,
+        extract_mask: spec.extract_mask,
+        flags: spec.flags,
+        filter_item_hash: spec.filter_item_hash,
+        filter_meta_id: spec.filter_meta_id,
+    })
+    PublishedSlotResult {
+        status: PUBLISHED_SLOT_OK,
+        seq: new_seq,
+        epoch: new_epoch,
+        item_hash: spec.item_hash,
+        meta_id: spec.meta_id,
+        count: spec.count,
+        pending_deltas: 0u32,
+    }
+}
+
+/// Unpublishes one slot (or all slots when `slot == PUBLISHED_SLOT_ALL`) for `owner_key`, keeping deltas.
+pub fn sim_container_unpublish_locked(
+    mut st: SimState,
+    owner_key: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u16,
+) -> bool {
+    if owner_key == 0u64 || (slot != PUBLISHED_SLOT_ALL && slot >= MAX_PUBLISHED_SLOTS_PER_POS) {
+        return false
+    }
+    let pos_owner: u64 = spc_pos_owner(st.containers, dim, x, y, z)
+    if pos_owner == 0u64 || pos_owner != owner_key {
+        return false
+    }
+    let removed: bool = false
+    let i: u64 = 0u64
+    while i < st.containers.slots.len() {
+        let s: SimPublishedSlot = st.containers.slots[i]
+        if s.dim == dim && s.x == x && s.y == y && s.z == z && (slot == PUBLISHED_SLOT_ALL || s.slot == slot) {
+            spc_remove_slot_swap(mut st.containers.slots, i)
+            removed = true
+            if slot != PUBLISHED_SLOT_ALL {
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Drains up to `out.len()` oldest pending deltas for `owner_key` in FIFO order.
+/// Returns `(written, remaining)`.
+pub fn sim_container_drain_deltas_locked(
+    mut st: SimState,
+    owner_key: u64,
+    mut out: [PublishedSlotDelta],
+) -> (u32, u32) {
+    if owner_key == 0u64 {
+        return (0u32, 0u32)
+    }
+    let want: u64 = out.len()
+    let written: u64 = 0u64
+    let rem_owner: u32 = 0u32
+    let keep: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = st.containers.deltas.len()
+    while i < n {
+        let q: SimQueuedDelta = st.containers.deltas[i]
+        if q.owner_key == owner_key && written < want {
+            out[written] = q.delta
+            written += 1u64
+        } else {
+            if q.owner_key == owner_key {
+                rem_owner += 1u32
+            }
+            if keep != i {
+                st.containers.deltas[keep] = q
+            }
+            keep += 1u64
+        }
+        i += 1u64
+    }
+    while st.containers.deltas.len() > keep {
+        let _ = try { st.containers.deltas.pop()? } catch { NotFound { .. } => SimQueuedDelta { owner_key: 0u64, delta: published_slot_delta_empty() } }
+    }
+    (written.to_u32(), rem_owner)
+}
+
+/// Suspends/removes all active slots owned by `owner_key` while retaining undrained deltas.
+@budget(max_heap_allocs: 0)
+pub fn sim_container_unload_owner_locked(mut st: SimState, owner_key: u64) -> u32 {
+    if owner_key == 0u64 {
+        return 0u32
+    }
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.containers.slots.len() {
+        if st.containers.slots[i].owner_key == owner_key {
+            spc_remove_slot_swap(mut st.containers.slots, i)
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Suspends/removes all active slots across all owners while retaining undrained deltas.
+@budget(max_heap_allocs: 0)
+pub fn sim_container_unload_all_locked(mut st: SimState) -> u32 {
+    let n: u32 = st.containers.slots.len().to_u32()
+    st.containers.slots.clear()
+    n
+}
+
+/// Evicts active slots and comparator output at `(dim, x, y, z)` while retaining undrained deltas.
+pub fn sim_container_evict_pos_locked(mut st: SimState, dim: i32, x: i32, y: i32, z: i32) -> u32 {
+    sim_comparator_set_locked(mut st, dim, x, y, z, 0u8)
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.containers.slots.len() {
+        let s: SimPublishedSlot = st.containers.slots[i]
+        if s.dim == dim && s.x == x && s.y == y && s.z == z {
+            spc_remove_slot_swap(mut st.containers.slots, i)
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Evicts active slots and comparator outputs in chunk `(dim, cx, cz)` while retaining undrained deltas.
+pub fn sim_container_evict_chunk_locked(mut st: SimState, dim: i32, cx: i32, cz: i32) -> u32 {
+    let ci: u64 = 0u64
+    while ci < st.containers.comparators.len() {
+        let e: SimComparatorEntry = st.containers.comparators[ci]
+        if e.dim == dim && (e.x >> 4i32) == cx && (e.z >> 4i32) == cz {
+            spc_remove_comp_swap(mut st.containers.comparators, ci)
+        } else {
+            ci += 1u64
+        }
+    }
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.containers.slots.len() {
+        let s: SimPublishedSlot = st.containers.slots[i]
+        if s.dim == dim && (s.x >> 4i32) == cx && (s.z >> 4i32) == cz {
+            spc_remove_slot_swap(mut st.containers.slots, i)
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Clears all simulated comparator outputs, active slots, and pending deltas (world reset).
+pub fn sim_container_clear_all_locked(mut st: SimState) {
+    st.containers.comparators.clear()
+    st.containers.slots.clear()
+    st.containers.deltas.clear()
+}
+
+/// Simulates a vanilla hopper/dropper insert of up to `amount` items into `(dim, x, y, z, slot)`
+/// through `face` (`0..6`). Returns the exact count moved.
+pub fn sim_container_hopper_insert_locked(
+    mut st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u16,
+    face: u8,
+    item_hash: u64,
+    meta_id: u32,
+    amount: u32,
+    item_max_stack: u32,
+) -> u32 {
+    if item_hash == 0u64 || meta_id == PUBLISHED_META_ID_INVALID || amount == 0u32 || item_max_stack == 0u32 || face >= 6u8 {
+        return 0u32
+    }
+    let .Some(idx) = spc_find_slot(st.containers, dim, x, y, z, slot) else {
+        return 0u32
+    }
+    let s: SimPublishedSlot = st.containers.slots[idx]
+    if (s.insert_mask & (1u8 << face)) == 0u8 {
+        return 0u32
+    }
+    if !spc_item_allowed(s, item_hash, meta_id) || !spc_can_accept_delta(st.containers, s.owner_key) {
+        return 0u32
+    }
+    if s.count > 0u32 && (s.item_hash != item_hash || s.meta_id != meta_id) {
+        return 0u32
+    }
+    let clamped_max: u32 = if item_max_stack < MAX_PUBLISHED_SLOT_LIMIT { item_max_stack } else { MAX_PUBLISHED_SLOT_LIMIT }
+    let eff_limit: u32 = if s.limit < clamped_max { s.limit } else { clamped_max }
+    if s.count >= eff_limit {
+        return 0u32
+    }
+    let room: u32 = eff_limit - s.count
+    let moved: u32 = if amount < room { amount } else { room }
+    let new_count: u32 = s.count + moved
+    st.containers.next_seq += 1u64
+    let new_seq: u64 = st.containers.next_seq
+    st.containers.slots[idx].item_hash = item_hash
+    st.containers.slots[idx].meta_id = meta_id
+    st.containers.slots[idx].count = new_count
+    st.containers.slots[idx].seq = new_seq
+    st.containers.deltas.push(SimQueuedDelta {
+        owner_key: s.owner_key,
+        delta: PublishedSlotDelta {
+            seq: new_seq,
+            epoch: s.epoch,
+            item_hash,
+            dim,
+            x,
+            y,
+            z,
+            meta_id,
+            delta: moved.to_i32(),
+            new_count,
+            slot,
+            kind: PUBLISHED_DELTA_INSERT,
+            flags: 0u8,
+        },
+    })
+    moved
+}
+
+/// Simulates a vanilla hopper extract of up to `max_amount` items from `(dim, x, y, z, slot)`
+/// through `face` (`0..6`).
+pub fn sim_container_hopper_extract_locked(
+    mut st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u16,
+    face: u8,
+    max_amount: u32,
+) -> SimPublishedExtracted {
+    let empty: SimPublishedExtracted = SimPublishedExtracted { item_hash: 0u64, meta_id: 0u32, count: 0u32, seq: 0u64, epoch: 0u64 }
+    if max_amount == 0u32 || face >= 6u8 {
+        return empty
+    }
+    let .Some(idx) = spc_find_slot(st.containers, dim, x, y, z, slot) else {
+        return empty
+    }
+    let s: SimPublishedSlot = st.containers.slots[idx]
+    if s.count == 0u32 || s.item_hash == 0u64 || s.meta_id == PUBLISHED_META_ID_INVALID {
+        return empty
+    }
+    if (s.extract_mask & (1u8 << face)) == 0u8 || !spc_can_accept_delta(st.containers, s.owner_key) {
+        return empty
+    }
+    let take: u32 = if max_amount < s.count { max_amount } else { s.count }
+    let new_count: u32 = s.count - take
+    st.containers.next_seq += 1u64
+    let new_seq: u64 = st.containers.next_seq
+    st.containers.slots[idx].count = new_count
+    st.containers.slots[idx].seq = new_seq
+    if new_count == 0u32 {
+        st.containers.slots[idx].item_hash = 0u64
+        st.containers.slots[idx].meta_id = 0u32
+    }
+    st.containers.deltas.push(SimQueuedDelta {
+        owner_key: s.owner_key,
+        delta: PublishedSlotDelta {
+            seq: new_seq,
+            epoch: s.epoch,
+            item_hash: s.item_hash,
+            dim,
+            x,
+            y,
+            z,
+            meta_id: s.meta_id,
+            delta: -(take.to_i32()),
+            new_count,
+            slot,
+            kind: PUBLISHED_DELTA_EXTRACT,
+            flags: 0u8,
+        },
+    })
+    SimPublishedExtracted {
+        item_hash: s.item_hash,
+        meta_id: s.meta_id,
+        count: take,
+        seq: new_seq,
+        epoch: s.epoch,
+    }
+}
+
+/// Reads the simulated comparator output level (`0..=15`) from a `SimHost` handle.
+pub fn sim_comparator_get(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32) -> u8 {
+    std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
+        sim_comparator_get_locked(st, dim, x, y, z)
+    })
+}
+
+/// Sets an explicit `owner_key` override for `SimHost` container calls (`0` reverts to `active_mod_slot`).
+pub fn sim_container_set_owner(s: std.sync.Shared<std.sync.Mutex<SimState>>, owner_key: u64) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.containers.active_owner_override = owner_key
+    })
+}
+
+/// Simulates a vanilla hopper/dropper insert against a `SimHost` handle.
+pub fn sim_container_hopper_insert(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u16,
+    face: u8,
+    item_hash: u64,
+    meta_id: u32,
+    amount: u32,
+    item_max_stack: u32,
+) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        sim_container_hopper_insert_locked(mut st, dim, x, y, z, slot, face, item_hash, meta_id, amount, item_max_stack)
+    })
+}
+
+/// Simulates a vanilla hopper extract against a `SimHost` handle.
+pub fn sim_container_hopper_extract(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u16,
+    face: u8,
+    max_amount: u32,
+) -> SimPublishedExtracted {
+    std.sync.Shared.with_mutex<SimState, SimPublishedExtracted>(s, |mut st: SimState| -> SimPublishedExtracted {
+        sim_container_hopper_extract_locked(mut st, dim, x, y, z, slot, face, max_amount)
+    })
+}
+
+/// Simulates unloading `owner_key` (retaining undrained deltas) on a `SimHost` handle.
+pub fn sim_container_unload_owner(s: std.sync.Shared<std.sync.Mutex<SimState>>, owner_key: u64) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        sim_container_unload_owner_locked(mut st, owner_key)
+    })
+}
+
+/// Simulates block break/replace eviction at `(dim, x, y, z)` on a `SimHost` handle.
+pub fn sim_container_evict_pos(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        sim_container_evict_pos_locked(mut st, dim, x, y, z)
+    })
+}
+
+/// Simulates chunk unload eviction for `(dim, cx, cz)` on a `SimHost` handle.
+pub fn sim_container_evict_chunk(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, cx: i32, cz: i32) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        sim_container_evict_chunk_locked(mut st, dim, cx, cz)
+    })
+}
+
+/// Returns a snapshot of one active simulated published slot, or `.None` if inactive.
+pub fn sim_container_slot_get(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u16,
+) -> Option<SimPublishedSlot> {
+    std.sync.Shared.with_mutex<SimState, Option<SimPublishedSlot>>(s, |mut st: SimState| -> Option<SimPublishedSlot> {
+        if spc_find_slot(st.containers, dim, x, y, z, slot) is .Some(i) {
+            .Some(st.containers.slots[i])
+        } else {
+            .None
+        }
+    })
+}

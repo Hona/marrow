@@ -21,6 +21,7 @@ import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.PackSyncCodec;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.PortMirrorContainer;
+import com.marrow.hostcore.PublishedSlotTable;
 import com.marrow.hostcore.RenderFrameSync;
 import com.marrow.hostcore.VersionPolicy;
 import com.marrow.hostcore.WorldEventGate;
@@ -443,6 +444,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final WorldActs acts;
     private final Mc264PlayerOps playerOps;
     private final Mc264XpOrbBridge xpOrbBridge;
+    /** Server-thread {@link WorldlyContainer} bridge for mod-published hopper/dropper slots. */
+    private final Mc264PublishedContainers publishedContainers;
     /** Server-safe {@code marrow:bulk} ({@code MBL1}) bridge with isolated server/client schedulers. */
     private final Mc264BulkNet bulkNet;
     /** Server-safe optional {@code marrow:udp} lossy datagram bridge with TCP fallback. */
@@ -734,6 +737,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.acts = new WorldActs(this.runtime);
         this.playerOps = new Mc264PlayerOps(this.runtime);
         this.xpOrbBridge = new Mc264XpOrbBridge(this.runtime);
+        this.publishedContainers = new Mc264PublishedContainers(this.runtime, this);
         this.bulkNet = new Mc264BulkNet(this.runtime);
         this.lossyNet = new Mc264LossyNet(this.runtime, this.bulkNet);
         this.worldQuery = new Mc264WorldQuery(this.runtime);
@@ -890,6 +894,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setHostSyncCallHandler((op, in, inLen, out, outCap) ->
             op >= com.marrow.hostcore.HostCallCodec.HC_BLOCK_OPS_BASE
                 ? Mc264BlockOps.handleHostCall(this, op, in, inLen, out, outCap)
+                : PublishedSlotTable.isContainerSyncOp(op)
+                ? publishedContainers.handleSyncCall(this.server, this, op, in, inLen, out, outCap)
                 : playerOps.handleSyncCall(this.server, this, op, in, inLen, out, outCap));
         runtime.installDefaultNetS2cSender(defaultNetS2cSender);
         if (!runtime.isDedicatedServer()) {
@@ -1106,7 +1112,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         watchedRedstone.clear();
         runtime.clearEmittedRedstone();
+        runtime.clearEmittedComparator();
+        publishedContainers.onServerStop();
         warnedNonMarrowRedstoneSet = false;
+        warnedNonMarrowComparatorSet = false;
         lastTagsServer = null;
         lastTagsClientLevel = null;
         lastToolsServer = null;
@@ -3451,6 +3460,34 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         return new ItemStack(item);
+    }
+
+    ItemStack buildPublishedItemStack(Item item, long itemHash, int count, int metaId) {
+        return buildItemStack(item, itemHash, count, metaId, "PUBLISHED_SLOT_META");
+    }
+
+    static WorldlyContainer getPublishedContainer(ServerLevel level, BlockPos pos) {
+        Mc264Adapter ad = active;
+        if (ad == null || level == null || pos == null) {
+            return null;
+        }
+        return ad.publishedContainers.getContainer(level, dimensionId(level), pos.getX(), pos.getY(), pos.getZ());
+    }
+
+    static void flushPublishedContainerAt(Level level, BlockPos pos) {
+        Mc264Adapter ad = active;
+        if (ad == null || level == null || level.isClientSide() || pos == null) {
+            return;
+        }
+        ad.publishedContainers.flushPosition(dimensionId(level), pos.getX(), pos.getY(), pos.getZ());
+    }
+
+    static void onMarrowBlockRemoved(ServerLevel level, BlockPos pos) {
+        Mc264Adapter ad = active;
+        if (ad == null || level == null || pos == null) {
+            return;
+        }
+        ad.publishedContainers.evictPosition(dimensionId(level), pos.getX(), pos.getY(), pos.getZ());
     }
 
     ItemStack buildItemStack(Item item, long itemHash, int count, int metaId, String diagCode) {
@@ -9789,7 +9826,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ? ad.shouldTrackContainerPorts()
             : (ad.portSync.hasPublished() || ad.runtime.isPortMirrorActive());
         boolean wantDeferredWrites = loaded && ad.hasTrackedChunkGen;
-        if (!wantIngest && !wantHook && !wantPortTrack && !wantPorts && !wantDeferredWrites) {
+        boolean wantPublishedEvict = !loaded
+            && (ad.runtime.hasEmittedComparator() || ad.runtime.publishedSlots().hasAnyActive());
+        if (!wantIngest && !wantHook && !wantPortTrack && !wantPorts && !wantDeferredWrites && !wantPublishedEvict) {
             return;
         }
         Level level = chunk.getLevel();
@@ -9806,6 +9845,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ChunkPos pos = chunk.getPos();
         int dim = dimensionId(level);
+        if (wantPublishedEvict) {
+            ad.runtime.evictEmittedComparatorChunk(dim, pos.x(), pos.z());
+            ad.publishedContainers.evictChunk(dim, pos.x(), pos.z());
+        }
         if (wantPortTrack) {
             if (loaded) {
                 ad.portSync.onChunkLoaded(dim, pos.x(), pos.z());
@@ -9873,8 +9916,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean wantIngest = ad.shouldEnqueueChunkIngest();
         boolean trackPorts = ad.shouldTrackContainerPorts();
         boolean wantPorts = trackPorts || ad.portSync.hasPublished();
+        boolean wantPublished = ad.runtime.hasEmittedComparator() || ad.runtime.publishedSlots().hasAnyActive();
         com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
-        if (!wantIngest && !wantPorts && bs == null) {
+        if (!wantIngest && !wantPorts && !wantPublished && bs == null) {
             return;
         }
         Level level = chunk.getLevel();
@@ -9889,7 +9933,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (!wantIngest || !ad.isClientChunkOwner()) {
                 return;
             }
-        } else if (!wantIngest && !wantPorts) {
+        } else if (!wantIngest && !wantPorts && !wantPublished) {
             return;
         }
         int dim = dimensionId(level);
@@ -9915,6 +9959,34 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 long pos64 = WorldEventGate.packBlockPos(bx, by, bz);
                 if (ad.portSync.isPublished(dim, pos64)) {
                     ad.portSync.markRemoved(dim, pos64);
+                }
+            }
+        }
+        if (!clientSide && wantPublished) {
+            if (!readState) {
+                st = chunk.getBlockState(pos);
+                readState = true;
+            }
+            Block block = st != null ? st.getBlock() : null;
+            if (block instanceof MarrowBlock mb) {
+                int curDef = mb.defId();
+                int compDef = ad.runtime.getEmittedComparatorDefId(dim, bx, by, bz);
+                if (compDef >= 0 && compDef != curDef
+                    && ad.runtime.setEmittedComparator(dim, bx, by, bz, 0) != 0
+                    && level instanceof ServerLevel sl) {
+                    sl.updateNeighbourForOutputSignal(pos, mb);
+                }
+                int pubDef = ad.runtime.publishedSlots().blockDefIdAt(dim, bx, by, bz);
+                if (pubDef >= 0 && pubDef != curDef) {
+                    ad.publishedContainers.evictPosition(dim, bx, by, bz);
+                }
+            } else {
+                if (ad.runtime.setEmittedComparator(dim, bx, by, bz, 0) != 0
+                    && level instanceof ServerLevel sl && block != null) {
+                    sl.updateNeighbourForOutputSignal(pos, block);
+                }
+                if (ad.runtime.publishedSlots().isActive(dim, bx, by, bz)) {
+                    ad.publishedContainers.evictPosition(dim, bx, by, bz);
                 }
             }
         }
@@ -10938,6 +11010,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         };
     private final byte[] redstoneActionScratch = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
     private boolean warnedNonMarrowRedstoneSet;
+    private boolean warnedNonMarrowComparatorSet;
     private MinecraftServer lastTagsServer;
     private ClientLevel lastTagsClientLevel;
     private MinecraftServer lastToolsServer;
@@ -11415,6 +11488,38 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                             + "); only MarrowBlock instances emit live redstone power"
                     );
                 }
+            } else if (op == HostCoreRuntime.REDSTONE_OP_COMPARATOR_SET) {
+                int clamped = Math.min(15, power);
+                ServerLevel lvl = levelForDim(dim);
+                if (lvl == null || !lvl.hasChunk(x >> 4, z >> 4)) {
+                    if (clamped == 0) {
+                        runtime.setEmittedComparator(dim, x, y, z, 0);
+                    }
+                    continue;
+                }
+                BlockPos pos = new BlockPos(x, y, z);
+                BlockState bs = lvl.getBlockState(pos);
+                if (bs.getBlock() instanceof MarrowBlock mb) {
+                    boolean wasAnalog = mb.hasDynamicAnalogOutput();
+                    mb.markDynamicAnalogOutput();
+                    int prev = runtime.setEmittedComparator(dim, x, y, z, clamped, mb.defId());
+                    if (prev != clamped || !wasAnalog) {
+                        lvl.updateNeighbourForOutputSignal(pos, mb);
+                    }
+                } else {
+                    if (runtime.setEmittedComparator(dim, x, y, z, 0) != 0) {
+                        lvl.updateNeighbourForOutputSignal(pos, bs.getBlock());
+                    }
+                    if (clamped > 0 && !warnedNonMarrowComparatorSet) {
+                        warnedNonMarrowComparatorSet = true;
+                        runtime.diagnostics().warn(
+                            "COMPARATOR_SET_NON_MARROW_BLOCK",
+                            "WorldWrite.comparator_set targeted a non-Marrow block at ("
+                                + dim + "," + x + "," + y + "," + z
+                                + "); only MarrowBlock instances emit comparator output"
+                        );
+                    }
+                }
             } else if (op == HostCoreRuntime.REDSTONE_OP_WATCH) {
                 HostCoreRuntime.RedstonePos rp = new HostCoreRuntime.RedstonePos(dim, x, y, z);
                 // get() promotes an existing watch to MRU; put() evicts the LRU entry past MAX_WATCHED_REDSTONE.
@@ -11503,6 +11608,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.acts.stop(srv);
             }
             ad.drainServerChunkIngest(srv);
+            ad.publishedContainers.onServerTickBefore();
             ad.bulkNet.onServerTickBefore(srv);
             ad.lossyNet.onServerTickBefore(srv);
             ad.worldQuery.onServerTickBefore(srv);
@@ -11524,6 +11630,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.runtime.redstoneActionRingAddress() != 0L) {
                 ad.drainRedstoneActions();
             }
+            ad.publishedContainers.onServerTickAfter();
             ad.bulkNet.onServerTickAfter(srv);
             ad.lossyNet.onServerTickAfter(srv);
             ad.worldQuery.onServerTickAfter(srv);
@@ -11546,6 +11653,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.serverStopping && ad.serverSavedDuringStop) {
             return;
         }
+        ad.publishedContainers.flushAll();
         ad.runtime.onWorldSave(srv.getWorldPath(LevelResource.ROOT));
         if (ad.serverStopping) {
             ad.serverSavedDuringStop = true;
@@ -11619,6 +11727,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.runtime.isAgentEnabled() && ad.runtime.isInitialized()) {
                 ad.runtime.publishServerStateJson("");
             }
+            ad.publishedContainers.flushAll();
             ad.runtime.onServerStop(targetDir, flushSave);
         } finally {
             ad.serverStopped = true;
@@ -11650,7 +11759,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.playerInvSync().clearAll();
             ad.watchedRedstone.clear();
             ad.runtime.clearEmittedRedstone();
+            ad.runtime.clearEmittedComparator();
+            ad.publishedContainers.onServerStop();
             ad.warnedNonMarrowRedstoneSet = false;
+            ad.warnedNonMarrowComparatorSet = false;
             ad.hadPublishedWorldProbe = false;
             ad.lastTagsServer = null;
             ad.lastToolsServer = null;

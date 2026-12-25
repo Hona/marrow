@@ -6745,6 +6745,33 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_loot_edit(mut b_sl[0u64], edit)
     }
+    fn comparator_set(dim: i32, x: i32, y: i32, z: i32, level: u8) {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_comparator_set(mut b_sl[0u64], dim, x, y, z, level)
+    }
+    fn container_publish_slot(dim: i32, x: i32, y: i32, z: i32, spec: marrow.PublishedSlotSpec) -> marrow.PublishedSlotResult {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_container_publish_slot_for(mut b_sl[0u64], slot, dim, x, y, z, spec)
+    }
+    fn container_unpublish(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let mod_slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_container_unpublish_for(mut b_sl[0u64], mod_slot, dim, x, y, z, slot)
+    }
+    fn container_drain_deltas(mut out: [marrow.PublishedSlotDelta]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let mod_slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_container_drain_deltas_for(mut b_sl[0u64], mod_slot, mut out)
+    }
 }
 
 priv fn rtw_cfg_key_has_mod_prefix(mod_raw: [u8], key_raw: [u8]) -> bool {
