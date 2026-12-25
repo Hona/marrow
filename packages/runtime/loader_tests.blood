@@ -15537,7 +15537,7 @@ test "issue_455_entity_target_server_only_ring_and_vtable" {
                 assert marrow.WorldRead.entity_target(me) == ai.ENTITY_NULL
             }
         }
-        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
+        assert wire.ABI_SCHEMA_HASH == 0x91BB_175C_2DA2_780Du64
     }
 }
 
