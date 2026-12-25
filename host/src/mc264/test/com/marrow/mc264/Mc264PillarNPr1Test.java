@@ -24,6 +24,8 @@ import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.MethodModel;
+import java.lang.classfile.constantpool.ClassEntry;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -32,6 +34,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -39,7 +43,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import net.minecraft.SharedConstants;
 import net.minecraft.advancements.Advancement;
@@ -73,7 +81,9 @@ import net.minecraft.stats.ServerRecipeBook;
 import net.minecraft.tags.TagKey;
 import net.minecraft.tags.TagLoader;
 import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.CreativeModeTabs;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemStackLinkedSet;
@@ -142,6 +152,7 @@ public final class Mc264PillarNPr1Test {
         testCodecAndMoveFlags();
         testNamespaces();
         testCreativeVariantsUnboundGuardBytecode();
+        testVanillaCatalogCreativeTabIsolationBytecode();
         testCustomRecipeUnboundTagGuardBytecode();
         testSyncComponentInternBlood();
         if (hasBootstrapRuntimeDeps()) {
@@ -209,6 +220,238 @@ public final class Mc264PillarNPr1Test {
             "com/marrow/mc264/Mc264CreativeVariants$StackEntry.class", "resolve");
         check(resolveInv.contains("com/marrow/mc264/Mc264CreativeVariants.areItemComponentsBound"),
             "StackEntry.resolve guards on areItemComponentsBound");
+    }
+
+    /**
+     * Runs on compile-only CP as well as full runtime CP to guard issue #958: integrated
+     * {@code Server thread} {@code VCAT} builds never touch live {@code CreativeModeTab} display
+     * sets or {@code CreativeModeTabs}, {@code Mc264VanillaCatalog} stays common-safe with zero
+     * reflection, and {@code Mc264Adapter.publishVcatOrdered} prevents stale-snapshot overwrites.
+     */
+    private static void testVanillaCatalogCreativeTabIsolationBytecode() throws Exception {
+        String vcatRes = "com/marrow/mc264/Mc264VanillaCatalog.class";
+        byte[] vcatBytes;
+        try (InputStream is = Mc264PillarNPr1Test.class.getClassLoader().getResourceAsStream(vcatRes)) {
+            check(is != null, "Mc264VanillaCatalog.class present");
+            vcatBytes = is.readAllBytes();
+        }
+        ClassModel vcatCm = ClassFile.of().parse(vcatBytes);
+        List<String> reflectCalls = new ArrayList<>();
+        List<String> clientRefs = new ArrayList<>();
+        for (var entry : vcatCm.constantPool()) {
+            if (entry instanceof ClassEntry ce) {
+                String name = ce.asInternalName();
+                if (name.startsWith("net/minecraft/client/")
+                    || name.startsWith("com/mojang/blaze3d/")
+                    || name.startsWith("com/mojang/renderpearl/")
+                    || name.startsWith("com/mojang/realmsclient/")
+                    || name.startsWith("org/lwjgl/")) {
+                    clientRefs.add(name);
+                }
+            }
+        }
+        check(clientRefs.isEmpty(), "Mc264VanillaCatalog has zero client-only refs (found " + clientRefs + ")");
+
+        Set<String> fromSnapRefs = new HashSet<>();
+        Set<String> buildMapRefs = new HashSet<>();
+        Set<String> buildServerInv = new HashSet<>();
+        Set<String> captureInv = new HashSet<>();
+        Set<String> captureLambdaInv = new HashSet<>();
+        for (MethodModel mm : vcatCm.methods()) {
+            String mname = mm.methodName().stringValue();
+            String mdesc = mm.methodType().stringValue();
+            mm.code().ifPresent(code -> {
+                for (CodeElement el : code) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        String name = inv.name().stringValue();
+                        String ref = owner + "." + name;
+                        if (owner.startsWith("java/lang/reflect/")
+                            || ("java/lang/Class".equals(owner) && name.startsWith("getDeclared"))) {
+                            reflectCalls.add(ref);
+                        }
+                        if ("buildVcatFromSnapshot".equals(mname)) {
+                            fromSnapRefs.add(ref);
+                        } else if ("buildVcat".equals(mname) && "(Ljava/util/Map;)[B".equals(mdesc)) {
+                            buildMapRefs.add(ref);
+                        } else if ("buildServerVcat".equals(mname)) {
+                            buildServerInv.add(ref);
+                        } else if ("captureCreativeTabSnapshot".equals(mname)) {
+                            captureInv.add(ref);
+                        } else if (mname.startsWith("lambda$captureCreativeTabSnapshot$")) {
+                            captureLambdaInv.add(ref);
+                        }
+                    } else if (el instanceof FieldInstruction fi) {
+                        String ref = fi.owner().asInternalName() + "." + fi.name().stringValue();
+                        if ("buildVcatFromSnapshot".equals(mname)) {
+                            fromSnapRefs.add(ref);
+                        } else if ("buildVcat".equals(mname) && "(Ljava/util/Map;)[B".equals(mdesc)) {
+                            buildMapRefs.add(ref);
+                        }
+                    }
+                }
+            });
+        }
+        check(reflectCalls.isEmpty(), "Mc264VanillaCatalog uses zero reflection (found " + reflectCalls + ")");
+        for (String forbidden : List.of(
+            "net/minecraft/world/item/CreativeModeTab.getDisplayItems",
+            "net/minecraft/world/item/CreativeModeTab.getSearchTabDisplayItems",
+            "net/minecraft/world/item/CreativeModeTabs.tryRebuildTabContents",
+            "net/minecraft/core/registries/BuiltInRegistries.CREATIVE_MODE_TAB",
+            "com/marrow/mc264/Mc264VanillaCatalog.captureCreativeTabSnapshot",
+            "com/marrow/mc264/Mc264VanillaCatalog.buildVcatWithSnapshot"
+        )) {
+            check(!fromSnapRefs.contains(forbidden), "buildVcatFromSnapshot avoids " + forbidden);
+            check(!buildMapRefs.contains(forbidden), "buildVcat(Map) avoids " + forbidden);
+        }
+        check(fromSnapRefs.contains("com/marrow/mc264/Mc264VanillaCatalog.creativeTabSnapshot"),
+            "buildVcatFromSnapshot reads volatile creativeTabSnapshot");
+        check(fromSnapRefs.contains("com/marrow/mc264/Mc264VanillaCatalog.buildVcat"),
+            "buildVcatFromSnapshot delegates to buildVcat(Map)");
+        check(buildServerInv.contains("com/marrow/mc264/Mc264VanillaCatalog.buildVcatWithSnapshot")
+                && buildServerInv.contains("com/marrow/mc264/Mc264VanillaCatalog.buildVcatFromSnapshot"),
+            "buildServerVcat routes dedicated vs integrated server paths");
+        check(captureInv.contains("java/util/Collections.unmodifiableMap"),
+            "captureCreativeTabSnapshot wraps snapshot in Collections.unmodifiableMap");
+        check(captureLambdaInv.contains("net/minecraft/world/item/CreativeModeTab.getDisplayItems"),
+            "captureCreativeTabSnapshot scans CreativeModeTab.getDisplayItems on owner thread");
+
+        Set<String> pubInv = methodInvokes(
+            "com/marrow/mc264/Mc264Adapter.class", "publishVanillaCatalogAndRecipesIfNeeded");
+        check(pubInv.contains("com/marrow/hostcore/HostCoreRuntime.isDedicatedServer"),
+            "publishVanillaCatalogAndRecipesIfNeeded checks runtime.isDedicatedServer");
+        check(pubInv.contains("net/minecraft/server/MinecraftServer.isDedicatedServer"),
+            "publishVanillaCatalogAndRecipesIfNeeded checks srv.isDedicatedServer");
+        check(pubInv.contains("net/minecraft/server/MinecraftServer.isSameThread"),
+            "publishVanillaCatalogAndRecipesIfNeeded checks srv.isSameThread");
+        check(pubInv.contains("com/marrow/mc264/Mc264VanillaCatalog.buildServerVcat"),
+            "publishVanillaCatalogAndRecipesIfNeeded calls buildServerVcat");
+        check(pubInv.contains("com/marrow/mc264/Mc264Adapter.publishServerVcat"),
+            "publishVanillaCatalogAndRecipesIfNeeded calls publishServerVcat");
+        check(!pubInv.contains("com/marrow/mc264/Mc264VanillaCatalog.buildVcat"),
+            "publishVanillaCatalogAndRecipesIfNeeded does not call buildVcat directly");
+        check(!pubInv.contains("com/marrow/mc264/Mc264VanillaCatalog.buildVcatWithSnapshot"),
+            "publishVanillaCatalogAndRecipesIfNeeded does not call buildVcatWithSnapshot directly");
+        check(!pubInv.contains("com/marrow/mc264/Mc264VanillaCatalog.captureCreativeTabSnapshot"),
+            "publishVanillaCatalogAndRecipesIfNeeded does not call captureCreativeTabSnapshot directly");
+        check(!pubInv.contains("net/minecraft/world/item/CreativeModeTab.getDisplayItems"),
+            "publishVanillaCatalogAndRecipesIfNeeded never reads CreativeModeTab.getDisplayItems");
+        check(!pubInv.contains("net/minecraft/world/item/CreativeModeTabs.tryRebuildTabContents"),
+            "publishVanillaCatalogAndRecipesIfNeeded never calls tryRebuildTabContents");
+
+        Set<String> emiInv = methodInvokes("com/marrow/mc264/Mc264EmiMenu.class", "buildClientVcat");
+        check(emiInv.contains("net/minecraft/client/Minecraft.isSameThread"),
+            "Mc264EmiMenu.buildClientVcat guards on Minecraft.isSameThread");
+        check(emiInv.contains("com/marrow/mc264/Mc264VanillaCatalog.buildVcatWithSnapshot"),
+            "Mc264EmiMenu.buildClientVcat captures snapshot via buildVcatWithSnapshot");
+
+        // Snapshot clear monotonicity and publishVcatOrdered watermark/epoch checks (no Bootstrap needed).
+        var s0 = Mc264VanillaCatalog.currentCreativeTabSnapshot();
+        var s1 = Mc264VanillaCatalog.clearCreativeTabSnapshot();
+        var s2 = Mc264VanillaCatalog.clearCreativeTabSnapshot();
+        check(s1.seq() > s0.seq() && s2.seq() > s1.seq(), "clearCreativeTabSnapshot strictly increments seq");
+        check(s2.tabByItem().isEmpty(), "cleared snapshot is empty");
+        check(Mc264EmiMenu.buildClientVcat(null) == null, "buildClientVcat(null) returns null");
+
+        Path tmp = Files.createTempDirectory("marrow-pn1-vcat-order-");
+        HostCoreRuntime rt = new HostCoreRuntime(
+            NativeBackend.create(), tmp, HostAbi.MC_26_4_1, false, false, true);
+        Mc264Adapter ad = new Mc264Adapter(rt);
+        try {
+            AtomicReference<byte[]> lastPublished = new AtomicReference<>();
+            AtomicInteger sinkCalls = new AtomicInteger();
+            java.util.function.Predicate<byte[]> sink = b -> {
+                sinkCalls.incrementAndGet();
+                lastPublished.set(b);
+                return true;
+            };
+            byte[] emptyPayload = new byte[] { 1 };
+            byte[] fullPayload = new byte[] { 2, 2 };
+            byte[] reloadPayload = new byte[] { 3, 3, 3 };
+            var staleBuild = new Mc264VanillaCatalog.VcatBuild(
+                emptyPayload, new Mc264VanillaCatalog.TabSnapshot(10L, Map.of()));
+            var clientBuild = new Mc264VanillaCatalog.VcatBuild(
+                fullPayload, new Mc264VanillaCatalog.TabSnapshot(11L, Map.of()));
+            var sameSeqReload = new Mc264VanillaCatalog.VcatBuild(
+                reloadPayload, new Mc264VanillaCatalog.TabSnapshot(11L, Map.of()));
+
+            // Render finishes first -> stale Server build is superseded and must not overwrite.
+            long ep0 = ad.currentVcatResetEpoch();
+            check(!ad.publishVcatOrdered(null, ep0, false, sink), "null build rejected");
+            check(ad.publishVcatOrdered(clientBuild, ep0, true, sink), "client build accepted");
+            check(ad.isClientVcatPublished(), "clientVcatPublished set after client publish");
+            check(lastPublished.get() == fullPayload && sinkCalls.get() == 1, "client payload written once");
+            check(ad.publishVcatOrdered(staleBuild, ep0, false, sink), "stale server build reports superseded=true");
+            check(lastPublished.get() == fullPayload && sinkCalls.get() == 1,
+                "stale server build does not overwrite newer client VCAT");
+            check(ad.publishVcatOrdered(sameSeqReload, ep0, false, sink), "same-seq server reload accepted");
+            check(lastPublished.get() == reloadPayload && sinkCalls.get() == 2, "same-seq reload updates payload");
+
+            // Reset rejects in-flight builds from the previous epoch and allows Server-then-Render.
+            ad.resetVcatPublishState();
+            long ep1 = ad.currentVcatResetEpoch();
+            check(ep1 > ep0 && !ad.isClientVcatPublished(), "reset bumps epoch and clears clientVcatPublished");
+            check(!ad.publishVcatOrdered(clientBuild, ep0, true, sink), "stale-epoch client build rejected");
+            check(!ad.publishVcatOrdered(staleBuild, ep0, false, sink), "stale-epoch server build rejected");
+            checkEq(2, sinkCalls.get(), "stale-epoch builds never invoke sink");
+
+            // Sink failure does not advance watermark or mark clientVcatPublished.
+            check(!ad.publishVcatOrdered(clientBuild, ep1, true, b -> false), "sink failure returns false");
+            check(!ad.isClientVcatPublished(), "sink failure leaves clientVcatPublished false");
+
+            // Server finishes first -> Render overwrites with newer snapshot.
+            check(ad.publishVcatOrdered(staleBuild, ep1, false, sink), "initial server build accepted");
+            check(!ad.isClientVcatPublished(), "server build does not mark clientVcatPublished");
+            check(lastPublished.get() == emptyPayload, "initial server payload written");
+            check(ad.publishVcatOrdered(clientBuild, ep1, true, sink), "newer client build accepted");
+            check(ad.isClientVcatPublished(), "clientVcatPublished true after upgrade");
+            check(lastPublished.get() == fullPayload, "newer client payload replaces initial server payload");
+
+            // Concurrent publishVcatOrdered race: highest seq always wins regardless of interleaving.
+            ad.resetVcatPublishState();
+            long ep2 = ad.currentVcatResetEpoch();
+            AtomicInteger maxSeenSeq = new AtomicInteger(-1);
+            AtomicReference<Throwable> raceErr = new AtomicReference<>();
+            int workers = 4;
+            int rounds = 200;
+            CountDownLatch start = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(workers);
+            for (int w = 0; w < workers; w++) {
+                final int wid = w;
+                Thread t = new Thread(() -> {
+                    try {
+                        start.await();
+                        for (int r = 0; r < rounds; r++) {
+                            int seq = (wid == 0) ? r : (rounds - 1 - r);
+                            byte[] tag = new byte[] { (byte) seq, (byte) (seq >>> 8) };
+                            var b = new Mc264VanillaCatalog.VcatBuild(
+                                tag, new Mc264VanillaCatalog.TabSnapshot(seq, Map.of()));
+                            ad.publishVcatOrdered(b, ep2, wid == 0, bytes -> {
+                                int cur = (bytes[0] & 0xFF) | ((bytes[1] & 0xFF) << 8);
+                                int prev = maxSeenSeq.getAndSet(cur);
+                                if (cur < prev) {
+                                    throw new AssertionError("VCAT seq regressed: " + prev + " -> " + cur);
+                                }
+                                return true;
+                            });
+                        }
+                    } catch (Throwable ex) {
+                        raceErr.compareAndSet(null, ex);
+                    } finally {
+                        done.countDown();
+                    }
+                }, "marrow-vcat-order-" + wid);
+                t.start();
+            }
+            start.countDown();
+            check(done.await(15, TimeUnit.SECONDS), "concurrent publishVcatOrdered finished in time");
+            check(raceErr.get() == null, "concurrent publishVcatOrdered never regressed: " + raceErr.get());
+            checkEq(rounds - 1, maxSeenSeq.get(), "highest seq won concurrent publishVcatOrdered");
+        } finally {
+            ad.resetVcatPublishState();
+            rt.shutdown();
+            Files.deleteIfExists(tmp);
+        }
     }
 
     /** Runs on compile-only CP as well as full runtime CP to guard issue #867 wiring and zero reflection. */
@@ -672,6 +915,303 @@ public final class Mc264PillarNPr1Test {
             // before PendingTags.apply(), across recipe types, tag shapes, stacked layers, /reload,
             // concurrent lookups, mod-namespaced items, frozenTags, and recipe_unlocked advancements.
             testMarrowRecipeConditionsLifecycle(regs);
+
+            // 7. Issue #958: Mc264VanillaCatalog integrated-server isolation, dedicated-server
+            // parity, disconnect/registry-swap reset, and concurrent CreativeModeTabs rebuild +
+            // in-place ObjectLinkedOpenCustomHashSet rehash stress test.
+            testVanillaCatalogCreativeTabIsolationAndConcurrency();
+        }
+
+        private static Map<String, String> decodeVcatTabs(byte[] raw, Map<String, Integer> maxStacks) {
+            if (raw == null || raw.length < 16) {
+                throw new AssertionError("VCAT too short: " + (raw == null ? "null" : raw.length));
+            }
+            ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+            int magic = bb.getInt(0);
+            int ver = bb.getShort(4) & 0xFFFF;
+            int count = bb.getInt(8);
+            int total = bb.getInt(12);
+            if (magic != 0x54414356 || ver != 1 || total != raw.length || count < 0) {
+                throw new AssertionError("bad VCAT header magic=" + Integer.toHexString(magic)
+                    + " ver=" + ver + " count=" + count + " total=" + total + " len=" + raw.length);
+            }
+            Map<String, String> tabs = new HashMap<>(count * 2);
+            int pos = 16;
+            for (int i = 0; i < count; i++) {
+                if (raw.length - pos < 20) {
+                    throw new AssertionError("truncated VCAT entry at " + i);
+                }
+                int kind = raw[pos] & 0xFF;
+                int maxStack = raw[pos + 1] & 0xFF;
+                int idLen = bb.getShort(pos + 2) & 0xFFFF;
+                int nameLen = bb.getShort(pos + 4) & 0xFFFF;
+                int tabLen = bb.getShort(pos + 6) & 0xFFFF;
+                int strStart = pos + 20;
+                if (strStart + idLen + nameLen + tabLen > raw.length) {
+                    throw new AssertionError("truncated VCAT strings at " + i);
+                }
+                String id = new String(raw, strStart, idLen, StandardCharsets.UTF_8);
+                String tab = new String(raw, strStart + idLen + nameLen, tabLen, StandardCharsets.UTF_8);
+                tabs.put(kind + ":" + id, tab);
+                if (maxStacks != null && kind == HostCoreRuntime.VCAT_KIND_ITEM) {
+                    maxStacks.put(id, maxStack);
+                }
+                pos = strStart + idLen + nameLen + tabLen;
+            }
+            if (pos != raw.length) {
+                throw new AssertionError("trailing VCAT bytes: pos=" + pos + " len=" + raw.length);
+            }
+            return tabs;
+        }
+
+        private static void testVanillaCatalogCreativeTabIsolationAndConcurrency() throws Exception {
+            HolderLookup.Provider worldLookup = VanillaRegistries.createWorldLookup();
+            HolderLookup.Provider reloadableLookup = VanillaRegistries.createReloadableLookup(worldLookup);
+            // Omit optional PAINTING_VARIANT and INSTRUMENT whose synthetic VanillaRegistries holders lack bound tags.
+            HolderLookup.Provider tabLookup = HolderLookup.Provider.create(
+                reloadableLookup.listRegistries().filter(
+                    r -> !r.key().equals(Registries.PAINTING_VARIANT) && !r.key().equals(Registries.INSTRUMENT)));
+
+            Path tmp = Files.createTempDirectory("marrow-pn1-vcat-race-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, false);
+            Mc264Adapter ad = new Mc264Adapter(rt);
+            ad.install();
+            try {
+                Mc264VanillaCatalog.clearCreativeTabSnapshot();
+                check(Mc264VanillaCatalog.currentCreativeTabSnapshot().tabByItem().isEmpty(),
+                    "snapshot starts empty after clear");
+
+                // Populate live CreativeModeTab.displayItems (hasPermissions=true).
+                CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup);
+                check(CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup),
+                    "tryRebuildTabContents(true) populates 26.4.1 creative tabs");
+                CreativeModeTab buildingTab = BuiltInRegistries.CREATIVE_MODE_TAB.getValue(
+                    Identifier.parse("minecraft:building_blocks"));
+                CreativeModeTab combatTab = BuiltInRegistries.CREATIVE_MODE_TAB.getValue(
+                    Identifier.parse("minecraft:combat"));
+                CreativeModeTab opTab = BuiltInRegistries.CREATIVE_MODE_TAB.getValue(
+                    Identifier.parse("minecraft:op_blocks"));
+                check(buildingTab != null && !buildingTab.getDisplayItems().isEmpty(),
+                    "building_blocks live displayItems populated");
+                check(combatTab != null && !combatTab.getDisplayItems().isEmpty(),
+                    "combat live displayItems populated");
+                check(opTab != null && !opTab.getDisplayItems().isEmpty(),
+                    "op_blocks live displayItems populated");
+
+                // Integrated server BEFORE Render thread captures a snapshot must NOT read live displayItems,
+                // while still emitting every item (with maxStack) and source fluid.
+                var preSnap = Mc264VanillaCatalog.buildServerVcat(false);
+                check(preSnap != null && preSnap.snapshot().tabByItem().isEmpty(),
+                    "integrated buildServerVcat(false) uses empty snapshot before capture");
+                Map<String, Integer> maxStacks = new HashMap<>();
+                Map<String, String> preTabs = decodeVcatTabs(preSnap.bytes(), maxStacks);
+                check(!preTabs.containsKey("0:minecraft:air"), "VCAT excludes minecraft:air");
+                checkEq("", preTabs.get("0:minecraft:stone"),
+                    "integrated pre-snapshot VCAT ignores live building_blocks displayItems");
+                checkEq("", preTabs.get("0:minecraft:diamond_sword"),
+                    "integrated pre-snapshot VCAT ignores live combat displayItems");
+                checkEq(16, maxStacks.get("minecraft:ender_pearl"), "VCAT records ender_pearl maxStack=16");
+                checkEq(1, maxStacks.get("minecraft:diamond_sword"), "VCAT records diamond_sword maxStack=1");
+                check(preTabs.containsKey("1:minecraft:water") && preTabs.containsKey("1:minecraft:lava"),
+                    "VCAT includes source fluids water and lava");
+
+                // Owner-thread capture populates immutable tab mapping (including op_blocks, excluding search).
+                var clientBuild = Mc264VanillaCatalog.buildVcatWithSnapshot();
+                check(clientBuild != null && !clientBuild.snapshot().tabByItem().isEmpty(),
+                    "buildVcatWithSnapshot captures non-empty tabByItem");
+                check(clientBuild.snapshot().seq() > preSnap.snapshot().seq(),
+                    "captured snapshot seq exceeds pre-snapshot seq");
+                boolean immutable = false;
+                try {
+                    clientBuild.snapshot().tabByItem().put(Items.STONE, "minecraft:combat");
+                } catch (UnsupportedOperationException expected) {
+                    immutable = true;
+                }
+                check(immutable, "captured TabSnapshot.tabByItem is unmodifiable");
+                Map<String, String> fullTabs = decodeVcatTabs(clientBuild.bytes(), null);
+                checkEq(preTabs.size(), fullTabs.size(), "pre-snapshot and full VCAT have identical entry count");
+                checkEq("minecraft:building_blocks", fullTabs.get("0:minecraft:stone"), "stone tab");
+                checkEq("minecraft:combat", fullTabs.get("0:minecraft:diamond_sword"), "diamond_sword tab");
+                checkEq("minecraft:op_blocks", fullTabs.get("0:minecraft:command_block"), "command_block op tab");
+                check(!fullTabs.containsValue("minecraft:search"), "VCAT never assigns minecraft:search tab");
+
+                // Integrated server AFTER capture matches client VCAT byte-for-byte, even after Render thread
+                // restores hasPermissions=false (clearing op_blocks live displayItems).
+                CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup);
+                var postSnap = Mc264VanillaCatalog.buildServerVcat(false);
+                check(postSnap != null && Arrays.equals(clientBuild.bytes(), postSnap.bytes()),
+                    "integrated buildServerVcat(false) matches captured client VCAT byte-for-byte");
+
+                // Dedicated server path scans live displayItems directly on its own thread.
+                CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup);
+                Mc264VanillaCatalog.clearCreativeTabSnapshot();
+                var dedBuild = Mc264VanillaCatalog.buildServerVcat(true);
+                check(dedBuild != null && Arrays.equals(clientBuild.bytes(), dedBuild.bytes()),
+                    "dedicated buildServerVcat(true) matches full VCAT byte-for-byte");
+
+                // No-op disconnect (title screen) preserves snapshot; real disconnect & registry swap clear it.
+                long epBeforeNoop = ad.currentVcatResetEpoch();
+                ad.clientHadSession = false;
+                Mc264Adapter.onClientDisconnect(null);
+                checkEq(epBeforeNoop, ad.currentVcatResetEpoch(), "no-op disconnect keeps vcatResetEpoch");
+                check(!Mc264VanillaCatalog.currentCreativeTabSnapshot().tabByItem().isEmpty(),
+                    "no-op disconnect keeps creativeTabSnapshot");
+
+                ad.clientHadSession = true;
+                Mc264Adapter.onClientDisconnect(null);
+                check(ad.currentVcatResetEpoch() > epBeforeNoop, "real disconnect bumps vcatResetEpoch");
+                check(Mc264VanillaCatalog.currentCreativeTabSnapshot().tabByItem().isEmpty(),
+                    "real disconnect clears creativeTabSnapshot");
+
+                Mc264VanillaCatalog.captureCreativeTabSnapshot();
+                long epBeforeSwap = ad.currentVcatResetEpoch();
+                ad.invalidateRegistryCachesForAppend();
+                check(ad.currentVcatResetEpoch() > epBeforeSwap, "invalidateRegistryCachesForAppend bumps epoch");
+                check(Mc264VanillaCatalog.currentCreativeTabSnapshot().tabByItem().isEmpty(),
+                    "invalidateRegistryCachesForAppend clears creativeTabSnapshot");
+
+                // Pre-build 220 distinct dyed stacks to push ObjectLinkedOpenCustomHashSet across the
+                // n=64 (key.length=65) -> 128 -> 256 rehash boundary on every in-place mutation pass.
+                List<ItemStack> churnStacks = new ArrayList<>(220);
+                for (int i = 0; i < 220; i++) {
+                    ItemStack st = new ItemStack(Items.LEATHER_CHESTPLATE);
+                    st.set(DataComponents.DYED_COLOR, new DyedItemColor(0x010000 + i));
+                    churnStacks.add(st);
+                }
+
+                // Concurrent stress test: simulated Render thread repeatedly rebuilds CreativeModeTabs,
+                // mutates displayItems in place (like onBuildCreativeTabContents / applyToTab /
+                // applyTabPlacements), and publishes full snapshots while 2 simulated Server threads
+                // continuously build and publish integrated-server VCATs.
+                ad.resetVcatPublishState();
+                final long raceEpoch = ad.currentVcatResetEpoch();
+                final int expectedCount = fullTabs.size();
+                final AtomicReference<byte[]> published = new AtomicReference<>();
+                final AtomicBoolean stop = new AtomicBoolean(false);
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                final AtomicInteger serverBuilds = new AtomicInteger();
+                final AtomicInteger renderRebuilds = new AtomicInteger();
+                final CountDownLatch ready = new CountDownLatch(3);
+                final CountDownLatch go = new CountDownLatch(1);
+                final java.util.function.Predicate<byte[]> sink = bytes -> {
+                    published.set(bytes);
+                    return true;
+                };
+
+                Thread renderThread = new Thread(() -> {
+                    try {
+                        ready.countDown();
+                        go.await();
+                        int iter = 0;
+                        while (!stop.get() && failure.get() == null) {
+                            boolean hasOp = (iter & 1) == 1;
+                            CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, hasOp, tabLookup);
+                            if (hasOp && (iter % 4 == 1)) {
+                                var built = Mc264VanillaCatalog.buildVcatWithSnapshot();
+                                if (built == null) {
+                                    throw new AssertionError("render buildVcatWithSnapshot returned null");
+                                }
+                                ad.publishVcatOrdered(built, raceEpoch, true, sink);
+                            }
+                            // In-place mutation of the already-published fastutil displayItems sets.
+                            Collection<ItemStack> opItems = opTab.getDisplayItems();
+                            Collection<ItemStack> combatItems = combatTab.getDisplayItems();
+                            for (int i = 0; i < churnStacks.size(); i++) {
+                                opItems.add(churnStacks.get(i));
+                                combatItems.add(churnStacks.get(i));
+                            }
+                            opItems.clear();
+                            for (int i = 0; i < 96; i++) {
+                                opItems.add(churnStacks.get(i));
+                            }
+                            renderRebuilds.incrementAndGet();
+                            iter++;
+                        }
+                        // Final clean hasPermissions=true rebuild and publish.
+                        CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup);
+                        CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup);
+                        var finalBuilt = Mc264VanillaCatalog.buildVcatWithSnapshot();
+                        if (finalBuilt == null || !ad.publishVcatOrdered(finalBuilt, raceEpoch, true, sink)) {
+                            throw new AssertionError("final render VCAT publish failed");
+                        }
+                    } catch (Throwable ex) {
+                        failure.compareAndSet(null, ex);
+                    }
+                }, "marrow-test-render-958");
+
+                Thread[] serverThreads = new Thread[2];
+                for (int s = 0; s < serverThreads.length; s++) {
+                    serverThreads[s] = new Thread(() -> {
+                        try {
+                            ready.countDown();
+                            go.await();
+                            for (int i = 0; i < 40 && failure.get() == null; i++) {
+                                var built = Mc264VanillaCatalog.buildServerVcat(false);
+                                if (built == null) {
+                                    throw new AssertionError("server buildServerVcat(false) returned null");
+                                }
+                                Map<String, String> decoded = decodeVcatTabs(built.bytes(), null);
+                                if (decoded.size() != expectedCount) {
+                                    throw new AssertionError("unexpected VCAT count: " + decoded.size());
+                                }
+                                String stoneTab = decoded.get("0:minecraft:stone");
+                                String swordTab = decoded.get("0:minecraft:diamond_sword");
+                                String cmdTab = decoded.get("0:minecraft:command_block");
+                                boolean allEmpty = "".equals(stoneTab) && "".equals(swordTab) && "".equals(cmdTab);
+                                boolean allFull = "minecraft:building_blocks".equals(stoneTab)
+                                    && "minecraft:combat".equals(swordTab)
+                                    && "minecraft:op_blocks".equals(cmdTab);
+                                if (!allEmpty && !allFull) {
+                                    throw new AssertionError("torn VCAT snapshot: stone=" + stoneTab
+                                        + " sword=" + swordTab + " cmd=" + cmdTab);
+                                }
+                                if (decoded.containsValue("minecraft:search")) {
+                                    throw new AssertionError("VCAT leaked minecraft:search tab");
+                                }
+                                if (!ad.publishVcatOrdered(built, raceEpoch, false, sink)) {
+                                    throw new AssertionError("server publishVcatOrdered failed");
+                                }
+                                serverBuilds.incrementAndGet();
+                            }
+                        } catch (Throwable ex) {
+                            failure.compareAndSet(null, ex);
+                        }
+                    }, "marrow-test-server-958-" + s);
+                }
+
+                renderThread.start();
+                for (Thread st : serverThreads) {
+                    st.start();
+                }
+                check(ready.await(10, TimeUnit.SECONDS), "race threads ready");
+                go.countDown();
+                for (Thread st : serverThreads) {
+                    st.join(30_000L);
+                    check(!st.isAlive(), st.getName() + " exited in time");
+                }
+                // Ensure the render thread also completed multiple rebuild/rehash passes.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (renderRebuilds.get() < 6 && failure.get() == null && System.nanoTime() < deadline) {
+                    Thread.sleep(5L);
+                }
+                stop.set(true);
+                renderThread.join(30_000L);
+                check(!renderThread.isAlive(), "render thread exited in time");
+                check(failure.get() == null, "concurrent VCAT build/rebuild succeeded: " + failure.get());
+                checkEq(80, serverBuilds.get(), "all 80 concurrent integrated-server VCAT builds completed");
+                check(renderRebuilds.get() >= 6, "render thread completed >= 6 rebuild/rehash passes (got "
+                    + renderRebuilds.get() + ")");
+                check(ad.isClientVcatPublished(), "clientVcatPublished true after concurrent race");
+                check(Arrays.equals(clientBuild.bytes(), published.get()),
+                    "final published VCAT is the complete tab-populated snapshot (never clobbered)");
+            } finally {
+                CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup);
+                ad.uninstall();
+                rt.shutdown();
+                Mc264VanillaCatalog.clearCreativeTabSnapshot();
+                deleteTree(tmp);
+            }
         }
 
         private static void testCustomRecipeHashCollectionAbove255(

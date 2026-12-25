@@ -355,8 +355,8 @@ public final class Mc264EmiMenu {
      * populated for the loaded {@code mc.level}, restoring the player's operator-tab setting when
      * rebuilt. Returns {@code null} when components or tags are not yet bound so the caller retries.
      */
-    static byte[] buildClientVcat(Minecraft mc) {
-        if (mc == null || mc.level == null) {
+    static Mc264VanillaCatalog.VcatBuild buildClientVcat(Minecraft mc) {
+        if (mc == null || !mc.isSameThread() || mc.level == null) {
             return null;
         }
         FeatureFlagSet features = mc.level.enabledFeatures();
@@ -365,13 +365,13 @@ public final class Mc264EmiMenu {
         boolean rebuilt = false;
         try {
             rebuilt = CreativeModeTabs.tryRebuildTabContents(features, true, holders);
-            return Mc264VanillaCatalog.buildVcat();
+            return Mc264VanillaCatalog.buildVcatWithSnapshot();
         } catch (RuntimeException ex) {
             String msg = ex.getMessage();
             if (msg != null && (msg.contains("Components not bound") || msg.contains("Unbound"))) {
                 return null;
             }
-            return Mc264VanillaCatalog.buildVcat();
+            return Mc264VanillaCatalog.buildVcatWithSnapshot();
         } finally {
             if (rebuilt && !hasOp) {
                 try {
