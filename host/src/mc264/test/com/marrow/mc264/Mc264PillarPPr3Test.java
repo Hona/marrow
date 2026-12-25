@@ -89,7 +89,7 @@ public final class Mc264PillarPPr3Test {
         check(WearablesCodec.traitStatDefault(13) == 1.0f, "break speed mult default 1.0");
         checkEq(1 << 19, ItemExtras.FLAG_DYNAMIC_FUEL, "FLAG_DYNAMIC_FUEL");
         checkEq(1 << 20, ItemExtras.FLAG_ITEM_ENTITY_FLUID_EVENT, "FLAG_ITEM_ENTITY_FLUID_EVENT");
-        checkEq((1 << 21) - 1, ItemExtras.FLAGS_MASK, "ItemExtras.FLAGS_MASK 21 bits");
+        checkEq((1 << 22) - 1, ItemExtras.FLAGS_MASK, "ItemExtras.FLAGS_MASK 22 bits");
         checkEq(2, ItemDisplay.VERSION_V2, "MITD VERSION_V2");
         checkEq(1 << 3, ItemDisplay.BAR_FLAG_SECONDARY_ROW, "BAR_FLAG_SECONDARY_ROW");
         checkEq(15, ItemDisplay.BAR_FLAGS_MASK, "BAR_FLAGS_MASK");

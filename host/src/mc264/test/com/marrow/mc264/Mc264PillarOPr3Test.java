@@ -147,6 +147,8 @@ public final class Mc264PillarOPr3Test {
 
         // 4. Null-safe hook fast paths.
         check(Mc264ItemProps.filterCraftingRemainder(null, null) == null, "filterCraftingRemainder null");
+        check(Mc264ItemProps.filterDefaultCraftingRemainder(null, null) == null, "filterDefaultCraftingRemainder null");
+        check(!Mc264ItemProps.keepsCraftRemainderComponents(null), "keepsCraftRemainderComponents null");
         check(Mc264CollisionPolicy.filterShouldBlockExplode(true, null), "filterShouldBlockExplode null");
         check(!Mc264CollisionPolicy.filterShouldBlockExplode(false, null), "filterShouldBlockExplode false");
         check(!Mc264CraftBlockOps.isMarrowCrop(null), "isMarrowCrop null");
