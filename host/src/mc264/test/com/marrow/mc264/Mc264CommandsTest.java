@@ -789,6 +789,16 @@ public final class Mc264CommandsTest {
         mb.putLong(16, total);
         mb.putInt(24, poolOff);
         mb.putInt(28, effName.length + partName.length);
+        mb.putInt(ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_BLOCK * ItemDef88.MCNT_DIR_ENTRY_BYTES + 8,
+            McntDefs.STRIDE_BLOCK);
+        mb.putInt(ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * ItemDef88.MCNT_DIR_ENTRY_BYTES + 8,
+            ItemDef88.STRIDE);
+        mb.putInt(ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_ENTITY * ItemDef88.MCNT_DIR_ENTRY_BYTES + 8,
+            McntDefs.STRIDE_ENTITY);
+        mb.putInt(ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_SOUND * ItemDef88.MCNT_DIR_ENTRY_BYTES + 8,
+            McntDefs.STRIDE_SOUND);
+        mb.putInt(ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_CREATIVE_TAB * ItemDef88.MCNT_DIR_ENTRY_BYTES + 8,
+            McntDefs.STRIDE_CREATIVE_TAB);
         int dEff = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_EFFECT * ItemDef88.MCNT_DIR_ENTRY_BYTES;
         mb.putInt(dEff, effOff);
         mb.putInt(dEff + 4, 1);
@@ -808,19 +818,82 @@ public final class Mc264CommandsTest {
         mb.put(partName);
         byte[] mcnt = mb.array();
 
-        String bothKnown = Mc264PackLoadHost.findUnsupportedNewEffectOrParticle(
-            mcnt, Set.of("grapple:dash")::contains, Set.of("grapple:spark")::contains);
-        check(bothKnown == null, "existing effect/particle allowed");
+        // parseMcnt includes TBL_EFFECT and TBL_PARTICLE for APPEND_ONLY live loads.
+        Mc264RegistrySwap.SlotContent parsedFx = Mc264RegistrySwap.parseMcnt(mcnt);
+        check(!parsedFx.isEmpty(), "effect+particle-only SlotContent is non-empty");
+        check(parsedFx.effects().length == 1 && "grapple:dash".equals(parsedFx.effects()[0].id),
+            "parseMcnt decodes TBL_EFFECT");
+        check(parsedFx.particles().length == 1 && "grapple:spark".equals(parsedFx.particles()[0].id()),
+            "parseMcnt decodes TBL_PARTICLE");
+        check(parsedFx.allIds().equals(Set.of("grapple:dash", "grapple:spark")),
+            "SlotContent.allIds includes effects and particles");
 
-        String newEff = Mc264PackLoadHost.findUnsupportedNewEffectOrParticle(
-            mcnt, Set.<String>of()::contains, Set.of("grapple:spark")::contains);
-        check(newEff != null && newEff.contains("grapple:dash") && newEff.contains("TBL_EFFECT"),
-            "new TBL_EFFECT rejected with restart message: " + newEff);
+        // Compatibility checks accept slot-local defId/nameOff shifts and reject every field edit or collision.
+        long dashHash = Xxh64.hash("grapple:dash");
+        McntDefs.EffectDef effBase = new McntDefs.EffectDef(
+            0, "grapple:dash", dashHash, 0, 12, 0x22AAFFFF, McntDefs.EFF_BENEFICIAL, false, 20, 0);
+        check(Mc264RegistrySwap.checkEffectDefCompat(effBase, new McntDefs.EffectDef(
+            7, "grapple:dash", dashHash, 64, 12, 0x22AAFFFF, McntDefs.EFF_BENEFICIAL, false, 20, 0)) == null,
+            "effect compat ignores slot-local defId/nameOff");
+        check(Mc264RegistrySwap.checkEffectDefCompat(effBase, new McntDefs.EffectDef(
+            0, "grapple:other", dashHash, 0, 13, 0x22AAFFFF, McntDefs.EFF_BENEFICIAL, false, 20, 0)) != null,
+            "effect compat rejects hash collision");
+        check(Mc264RegistrySwap.checkEffectDefCompat(effBase, new McntDefs.EffectDef(
+            0, "grapple:dash", dashHash, 0, 12, 0x22AAFFFF, McntDefs.EFF_HARMFUL, false, 20, 0)) != null,
+            "effect compat rejects category change");
+        check(Mc264RegistrySwap.checkEffectDefCompat(effBase, new McntDefs.EffectDef(
+            0, "grapple:dash", dashHash, 0, 12, 0x33AAFFFF, McntDefs.EFF_BENEFICIAL, false, 20, 0)) != null,
+            "effect compat rejects color_rgba change");
+        check(Mc264RegistrySwap.checkEffectDefCompat(effBase, new McntDefs.EffectDef(
+            0, "grapple:dash", dashHash, 0, 12, 0x22AAFFFF, McntDefs.EFF_BENEFICIAL, true, 20, 0)) != null,
+            "effect compat rejects is_instant change");
+        check(Mc264RegistrySwap.checkEffectDefCompat(effBase, new McntDefs.EffectDef(
+            0, "grapple:dash", dashHash, 0, 12, 0x22AAFFFF, McntDefs.EFF_BENEFICIAL, false, 10, 0)) != null,
+            "effect compat rejects tick_interval change");
+        check(Mc264RegistrySwap.checkEffectDefCompat(effBase, new McntDefs.EffectDef(
+            0, "grapple:dash", dashHash, 0, 12, 0x22AAFFFF, McntDefs.EFF_BENEFICIAL, false, 20,
+            McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT)) != null,
+            "effect compat rejects flags change");
 
-        String newPart = Mc264PackLoadHost.findUnsupportedNewEffectOrParticle(
-            mcnt, Set.of("grapple:dash")::contains, Set.<String>of()::contains);
-        check(newPart != null && newPart.contains("grapple:spark") && newPart.contains("TBL_PARTICLE"),
-            "new TBL_PARTICLE rejected with restart message: " + newPart);
+        long sparkHash = Xxh64.hash("grapple:spark");
+        McntDefs.ParticleDef prtBase = new McntDefs.ParticleDef(
+            0, "grapple:spark", sparkHash, 0xFFCC00FF, 0.2f, -0.05f, 25, 0, McntDefs.PART_FLAG_FULLBRIGHT);
+        check(Mc264RegistrySwap.checkParticleDefCompat(prtBase, new McntDefs.ParticleDef(
+            4, "grapple:spark", sparkHash, 0xFFCC00FF, 0.2f, -0.05f, 25, 0, McntDefs.PART_FLAG_FULLBRIGHT)) == null,
+            "particle compat ignores slot-local defId");
+        check(Mc264RegistrySwap.checkParticleDefCompat(prtBase, new McntDefs.ParticleDef(
+            0, "grapple:other", sparkHash, 0xFFCC00FF, 0.2f, -0.05f, 25, 0, McntDefs.PART_FLAG_FULLBRIGHT)) != null,
+            "particle compat rejects hash collision");
+        check(Mc264RegistrySwap.checkParticleDefCompat(prtBase, new McntDefs.ParticleDef(
+            0, "grapple:spark", sparkHash, 0xFFCC00FF, 0.2f, -0.05f, 25, 0, McntDefs.PART_FLAG_BLOCK_STATE)) != null,
+            "particle compat rejects flags change");
+        check(Mc264RegistrySwap.checkParticleDefCompat(prtBase, new McntDefs.ParticleDef(
+            0, "grapple:spark", sparkHash, 0x00CC00FF, 0.2f, -0.05f, 25, 0, McntDefs.PART_FLAG_FULLBRIGHT)) != null,
+            "particle compat rejects color_rgba change");
+        check(Mc264RegistrySwap.checkParticleDefCompat(prtBase, new McntDefs.ParticleDef(
+            0, "grapple:spark", sparkHash, 0xFFCC00FF, 0.5f, -0.05f, 25, 0, McntDefs.PART_FLAG_FULLBRIGHT)) != null,
+            "particle compat rejects size change");
+        check(Mc264RegistrySwap.checkParticleDefCompat(prtBase, new McntDefs.ParticleDef(
+            0, "grapple:spark", sparkHash, 0xFFCC00FF, 0.2f, 0.05f, 25, 0, McntDefs.PART_FLAG_FULLBRIGHT)) != null,
+            "particle compat rejects gravity change");
+        check(Mc264RegistrySwap.checkParticleDefCompat(prtBase, new McntDefs.ParticleDef(
+            0, "grapple:spark", sparkHash, 0xFFCC00FF, 0.2f, -0.05f, 40, 0, McntDefs.PART_FLAG_FULLBRIGHT)) != null,
+            "particle compat rejects lifetime_ticks change");
+        check(Mc264RegistrySwap.checkParticleDefCompat(prtBase, new McntDefs.ParticleDef(
+            0, "grapple:spark", sparkHash, 0xFFCC00FF, 0.2f, -0.05f, 25, 3, McntDefs.PART_FLAG_FULLBRIGHT)) != null,
+            "particle compat rejects tex_id change");
+
+        // Newly appended effects and particles trigger a client resource reload.
+        check(!Mc264PackLoadHost.needsClientReloadForAppend(null), "needsClientReloadForAppend null=false");
+        check(!Mc264PackLoadHost.needsClientReloadForAppend(new Mc264RegistrySwap.AppendResult(
+            true, false, "", 0, 0, 0, 0, 0, 0, 1, 0, List.of(), List.of(), List.of(), 1L, 0L)),
+            "needsClientReloadForAppend tab-only=false");
+        check(Mc264PackLoadHost.needsClientReloadForAppend(new Mc264RegistrySwap.AppendResult(
+            true, false, "", 0, 0, 0, 1, 0, 0, 0, 0, List.of(), List.of(), List.of(), 1L, 1L)),
+            "needsClientReloadForAppend effect=true");
+        check(Mc264PackLoadHost.needsClientReloadForAppend(new Mc264RegistrySwap.AppendResult(
+            true, false, "", 0, 0, 0, 0, 0, 1, 0, 0, List.of(), List.of(), List.of(), 1L, 1L)),
+            "needsClientReloadForAppend particle=true");
 
         // Slot-10 MTAG v1 payloads are not MCNT; corrupt MTAG and unknown magic fail closed.
         byte[] emptyMtag = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN)
@@ -841,12 +914,8 @@ public final class Mc264CommandsTest {
         check(Mc264PackLoadHost.hasMcntPayload(truncMtag), "hasMcntPayload truncated MTAG=true");
         check(Mc264PackLoadHost.hasMcntPayload(new byte[] { 'X', 'Y', 'Z', 'W' }),
             "hasMcntPayload unknown magic=true");
-        check(Mc264PackLoadHost.findUnsupportedNewEffectOrParticle(
-            emptyMtag, Set.<String>of()::contains, Set.<String>of()::contains) == null,
-            "empty MTAG allowed by effect/particle guard");
-        check(Mc264PackLoadHost.findUnsupportedNewEffectOrParticle(
-            oneTagMtag, Set.<String>of()::contains, Set.<String>of()::contains) == null,
-            "non-empty MTAG allowed by effect/particle guard");
+        check(Mc264RegistrySwap.parseMcnt(emptyMtag).isEmpty(), "empty MTAG parses as empty SlotContent");
+        check(Mc264RegistrySwap.parseMcnt(oneTagMtag).isEmpty(), "non-empty MTAG parses as empty SlotContent");
     }
 
     private static void testCommandTreeCodecAndBrigadier() {

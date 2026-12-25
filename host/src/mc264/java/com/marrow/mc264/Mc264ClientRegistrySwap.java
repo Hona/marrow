@@ -2,11 +2,15 @@ package com.marrow.mc264;
 
 import com.marrow.bridge.MarrowCreativeReset;
 import com.marrow.bridge.MarrowRegistryReset;
+import com.marrow.hostcore.McntDefs;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.core.registries.BuiltInClientRegistries;
 import net.minecraft.client.gui.screens.LoadingOverlay;
@@ -15,12 +19,18 @@ import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.Registry;
 import net.minecraft.core.WritableRegistry;
+import net.minecraft.core.particles.ParticleType;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.entity.EntityType;
 
 /**
  * Client-only companion to {@link Mc264RegistrySwap} owning
- * {@link BuiltInClientRegistries#ENTITY_RENDERER}, {@code CreativeModeInventoryScreen} static
+ * {@link BuiltInClientRegistries#ENTITY_RENDERER},
+ * {@link BuiltInClientRegistries#PARTICLE_PROVIDER}, {@code ParticleResources.SPRITE_SETS} and
+ * cached {@code ParticleResources.providers} maps, {@code CreativeModeInventoryScreen} static
  * state, and {@link CreativeTabPages#reset()}.
  *
  * <p>Listed in {@code DedicatedServerTest.CLIENT_ONLY_ADAPTER_CLASSES}; never loaded on a
@@ -32,6 +42,8 @@ public final class Mc264ClientRegistrySwap {
     private static volatile Mc264RegistrySwap.RegistrySnapshot vanillaParticleProviderSnapshot;
     private static volatile Map<?, ?> particleSpriteSets;
     private static volatile Set<?> vanillaSpriteSetKeys = Set.of();
+    private static final CopyOnWriteArrayList<WeakReference<Map<ParticleType<?>, ParticleProvider<?>>>>
+        PARTICLE_PROVIDER_LOOKUPS = new CopyOnWriteArrayList<>();
 
     private Mc264ClientRegistrySwap() {}
 
@@ -69,6 +81,70 @@ public final class Mc264ClientRegistrySwap {
                 vanillaSpriteSetKeys = Set.copyOf(spriteSets.keySet());
             }
             vanillaParticleProviderSnapshot = snap;
+        }
+    }
+
+    /**
+     * Tail hook for {@code ParticleResources.<init>()}. Tracks the instance's cached
+     * {@code providers} lookup map (built once in the constructor and not refreshed by
+     * {@code ParticleResources.reload}) via a weak reference so {@link #fullRebuild} and
+     * {@link #appendContent} keep live particle spawning in sync without reflection.
+     */
+    @SuppressWarnings("unchecked")
+    public static void onParticleResourcesInit(Map<?, ?> providers) {
+        if (providers == null) {
+            return;
+        }
+        Map<ParticleType<?>, ParticleProvider<?>> typed =
+            (Map<ParticleType<?>, ParticleProvider<?>>) providers;
+        pruneDeadProviderLookups();
+        for (WeakReference<Map<ParticleType<?>, ParticleProvider<?>>> ref : PARTICLE_PROVIDER_LOOKUPS) {
+            if (ref.get() == typed) {
+                return;
+            }
+        }
+        PARTICLE_PROVIDER_LOOKUPS.add(new WeakReference<>(typed));
+    }
+
+    static boolean hasParticleSpriteSet(ResourceKey<ParticleProvider<?>> key) {
+        Map<?, ?> map = particleSpriteSets;
+        return map != null && key != null && map.containsKey(key);
+    }
+
+    static int particleSpriteSetCount() {
+        Map<?, ?> map = particleSpriteSets;
+        return map != null ? map.size() : 0;
+    }
+
+    private static void pruneDeadProviderLookups() {
+        PARTICLE_PROVIDER_LOOKUPS.removeIf(ref -> ref.get() == null);
+    }
+
+    private static void syncParticleProviderLookups() {
+        if (PARTICLE_PROVIDER_LOOKUPS.isEmpty()) {
+            return;
+        }
+        pruneDeadProviderLookups();
+        if (PARTICLE_PROVIDER_LOOKUPS.isEmpty()) {
+            return;
+        }
+        Registry<ParticleProvider<?>> ppReg = BuiltInClientRegistries.PARTICLE_PROVIDER;
+        for (WeakReference<Map<ParticleType<?>, ParticleProvider<?>>> ref : PARTICLE_PROVIDER_LOOKUPS) {
+            Map<ParticleType<?>, ParticleProvider<?>> map = ref.get();
+            if (map == null) {
+                continue;
+            }
+            map.clear();
+            for (ParticleType<?> type : BuiltInRegistries.PARTICLE_TYPE) {
+                Identifier id = BuiltInRegistries.PARTICLE_TYPE.getKey(type);
+                if (id == null) {
+                    continue;
+                }
+                ParticleProvider<?> provider = ppReg.getValue(id);
+                if (provider != null) {
+                    map.put(type, provider);
+                }
+            }
         }
     }
 
@@ -182,6 +258,7 @@ public final class Mc264ClientRegistrySwap {
                 Mc264RegistrySwap.revertAndUnfreeze(ppReg, ppSnap);
                 Mc264Particles.onRegisterParticleProviders(ppWritable);
                 Mc264RegistrySwap.freezeWithEmptyTags(ppReg);
+                syncParticleProviderLookups();
             } catch (RuntimeException | Error failure) {
                 Mc264RegistrySwap.runRollbackStep(failure, Mc264ClientRegistrySwap::resetClientToVanilla);
                 throw failure;
@@ -217,6 +294,7 @@ public final class Mc264ClientRegistrySwap {
                 Registry<ParticleProvider<?>> ppReg = BuiltInClientRegistries.PARTICLE_PROVIDER;
                 Mc264RegistrySwap.revertAndUnfreeze(ppReg, ppSnap);
                 Mc264RegistrySwap.freezeWithEmptyTags(ppReg);
+                syncParticleProviderLookups();
             } catch (RuntimeException | Error err) {
                 if (first == null) first = err; else first.addSuppressed(err);
             }
@@ -242,8 +320,10 @@ public final class Mc264ClientRegistrySwap {
     /**
      * Runs an append-only registry update on the client, guarding against an active
      * {@link LoadingOverlay}, registering placeholder {@code ENTITY_RENDERER} entries for any
-     * newly added entities, and resetting {@link CreativeTabPages} when items or tabs were added.
-     * Callers with an attached client must invoke this method from the render thread.
+     * newly added entities and {@code PARTICLE_PROVIDER} / {@code SPRITE_SETS} /
+     * {@code ParticleResources.providers} entries for any newly added particles, and resetting
+     * {@link CreativeTabPages} when items or tabs were added. Callers with an attached client must
+     * invoke this method from the render thread.
      */
     public static Mc264RegistrySwap.AppendResult appendContent(
         Mc264Adapter adapter,
@@ -262,9 +342,12 @@ public final class Mc264ClientRegistrySwap {
                 adapter.runtime().packEpoch()
             );
         }
+        Runnable[] rollbacks = new Runnable[2];
         Mc264RegistrySwap.AppendResult result = Mc264RegistrySwap.appendContent(
             adapter, slot, previousSlotIds, server, componentLookupProvider,
-            newEntities -> appendEntityRenderers(adapter, newEntities)
+            newEntities -> rollbacks[0] = appendEntityRenderersWithRollback(adapter, newEntities),
+            newParticles -> rollbacks[1] = appendParticleProvidersWithRollback(adapter, newParticles),
+            () -> runClientRollbacks(rollbacks)
         );
         if (result.ok() && (result.addedItems() > 0 || result.addedTabs() > 0)) {
             CreativeTabPages.reset();
@@ -272,16 +355,45 @@ public final class Mc264ClientRegistrySwap {
         return result;
     }
 
+    static void runClientRollbacks(Runnable[] rollbacks) {
+        Throwable first = null;
+        for (int i = rollbacks.length - 1; i >= 0; i--) {
+            Runnable rb = rollbacks[i];
+            if (rb == null) {
+                continue;
+            }
+            rollbacks[i] = null;
+            try {
+                rb.run();
+            } catch (RuntimeException | Error err) {
+                if (first == null) first = err; else first.addSuppressed(err);
+            }
+        }
+        if (first instanceof RuntimeException re) {
+            throw re;
+        }
+        if (first instanceof Error err) {
+            throw err;
+        }
+    }
+
     /**
      * Registers placeholder {@link EntityRendererProvider} instances for {@code newEntities}
      * without truncating existing {@link BuiltInClientRegistries#ENTITY_RENDERER} entries.
      */
-    @SuppressWarnings("unchecked")
     public static void appendEntityRenderers(Mc264Adapter adapter, List<EntityType<MarrowEntity>> newEntities) {
+        appendEntityRenderersWithRollback(adapter, newEntities);
+    }
+
+    @SuppressWarnings("unchecked")
+    static Runnable appendEntityRenderersWithRollback(
+        Mc264Adapter adapter,
+        List<EntityType<MarrowEntity>> newEntities
+    ) {
         Objects.requireNonNull(adapter, "adapter");
         Mc264RegistrySwap.RegistrySnapshot snap = vanillaEntityRendererSnapshot;
         if (snap == null || newEntities == null || newEntities.isEmpty()) {
-            return;
+            return null;
         }
         Registry<EntityRendererProvider<?>> reg = BuiltInClientRegistries.ENTITY_RENDERER;
         if (!(reg instanceof WritableRegistry<?>)) {
@@ -305,18 +417,179 @@ public final class Mc264ClientRegistrySwap {
             Mc264RegistrySwap.freezeAfterAppend(reg, savedTags);
         } catch (RuntimeException | Error failure) {
             if (unfroze) {
-                Object tagsToRestore = savedTags;
-                Mc264RegistrySwap.runRollbackStep(failure, () -> {
-                    reset.marrow$revertAndUnfreeze(preCount, snap.intrusive(), preLifecycle, preFrozenTags);
-                    Mc264RegistrySwap.freezeAfterAppend(reg, tagsToRestore);
-                });
-                Mc264RegistrySwap.runRollbackStep(failure, () -> {
-                    if (!reset.marrow$isFrozen()) {
-                        Mc264RegistrySwap.freezeAfterAppend(reg, tagsToRestore);
-                    }
-                });
+                rollbackClientRegistry(failure, reg, reset, preCount, snap.intrusive(),
+                    preLifecycle, preFrozenTags, savedTags);
             }
             throw failure;
         }
+        Object tagsToRestore = savedTags;
+        return () -> {
+            RuntimeException holder = new RuntimeException("ENTITY_RENDERER append rollback");
+            rollbackClientRegistry(holder, reg, reset, preCount, snap.intrusive(),
+                preLifecycle, preFrozenTags, tagsToRestore);
+            rethrowSuppressed(holder);
+        };
+    }
+
+    /**
+     * Registers {@link ParticleProvider} instances (plus empty-initialized
+     * {@code ParticleResources.SPRITE_SETS} slots and live {@code ParticleResources.providers}
+     * entries) for {@code newParticles} without truncating existing
+     * {@link BuiltInClientRegistries#PARTICLE_PROVIDER} entries.
+     */
+    public static void appendParticleProviders(
+        Mc264Adapter adapter,
+        Map<ParticleType<?>, McntDefs.ParticleDef> newParticles
+    ) {
+        appendParticleProvidersWithRollback(adapter, newParticles);
+    }
+
+    @SuppressWarnings("unchecked")
+    static Runnable appendParticleProvidersWithRollback(
+        Mc264Adapter adapter,
+        Map<ParticleType<?>, McntDefs.ParticleDef> newParticles
+    ) {
+        Objects.requireNonNull(adapter, "adapter");
+        Mc264RegistrySwap.RegistrySnapshot snap = vanillaParticleProviderSnapshot;
+        if (snap == null || newParticles == null || newParticles.isEmpty()) {
+            return null;
+        }
+        Registry<ParticleProvider<?>> reg = BuiltInClientRegistries.PARTICLE_PROVIDER;
+        if (!(reg instanceof WritableRegistry<?>)) {
+            throw new IllegalStateException("BuiltInClientRegistries.PARTICLE_PROVIDER is not a WritableRegistry");
+        }
+        WritableRegistry<ParticleProvider<?>> writable = (WritableRegistry<ParticleProvider<?>>) reg;
+        if (!(reg instanceof MarrowRegistryReset reset)) {
+            throw new IllegalStateException(
+                "BuiltInClientRegistries.PARTICLE_PROVIDER was not transformed with MarrowRegistryReset in premain");
+        }
+        int preCount = reg.size();
+        Object preLifecycle = reset.marrow$lifecycle();
+        Set<?> preFrozenTags = reset.marrow$frozenTagKeys();
+        Map<?, ?> spriteSets = particleSpriteSets;
+        Set<?> preSpriteKeys = spriteSets != null ? Set.copyOf(spriteSets.keySet()) : null;
+        ArrayList<Map.Entry<ParticleType<?>, ParticleProvider<?>>> addedLookups =
+            new ArrayList<>(newParticles.size());
+        boolean unfroze = false;
+        Object savedTags = null;
+        try {
+            savedTags = Mc264RegistrySwap.unfreezeForAppend(reg, snap.intrusive());
+            unfroze = true;
+            Mc264Particles.registerParticleProvidersFor(
+                writable,
+                newParticles,
+                adapter.runtime().diagnostics(),
+                adapter.runtime().getVirtualPack(),
+                true
+            );
+            Mc264RegistrySwap.freezeAfterAppend(reg, savedTags);
+            if (!PARTICLE_PROVIDER_LOOKUPS.isEmpty()) {
+                pruneDeadProviderLookups();
+                for (ParticleType<?> type : newParticles.keySet()) {
+                    Identifier id = type != null ? BuiltInRegistries.PARTICLE_TYPE.getKey(type) : null;
+                    if (id == null) {
+                        continue;
+                    }
+                    ParticleProvider<?> provider = reg.getValue(id);
+                    if (provider == null) {
+                        continue;
+                    }
+                    if (reg.getId(provider) >= preCount) {
+                        addedLookups.add(Map.entry(type, provider));
+                    }
+                    for (WeakReference<Map<ParticleType<?>, ParticleProvider<?>>> ref : PARTICLE_PROVIDER_LOOKUPS) {
+                        Map<ParticleType<?>, ParticleProvider<?>> map = ref.get();
+                        if (map != null) {
+                            map.putIfAbsent(type, provider);
+                        }
+                    }
+                }
+            }
+        } catch (RuntimeException | Error failure) {
+            rollbackParticleProviders(failure, reg, reset, unfroze, preCount, snap.intrusive(),
+                preLifecycle, preFrozenTags, savedTags, spriteSets, preSpriteKeys, addedLookups);
+            throw failure;
+        }
+        Object tagsToRestore = savedTags;
+        return () -> {
+            RuntimeException holder = new RuntimeException("PARTICLE_PROVIDER append rollback");
+            rollbackParticleProviders(holder, reg, reset, true, preCount, snap.intrusive(),
+                preLifecycle, preFrozenTags, tagsToRestore, spriteSets, preSpriteKeys, addedLookups);
+            rethrowSuppressed(holder);
+        };
+    }
+
+    private static void rollbackParticleProviders(
+        Throwable primary,
+        Registry<?> reg,
+        MarrowRegistryReset reset,
+        boolean unfroze,
+        int preCount,
+        boolean intrusive,
+        Object preLifecycle,
+        Set<?> preFrozenTags,
+        Object savedTags,
+        Map<?, ?> spriteSets,
+        Set<?> preSpriteKeys,
+        List<Map.Entry<ParticleType<?>, ParticleProvider<?>>> addedLookups
+    ) {
+        if (!addedLookups.isEmpty()) {
+            Mc264RegistrySwap.runRollbackStep(primary, () -> {
+                for (WeakReference<Map<ParticleType<?>, ParticleProvider<?>>> ref : PARTICLE_PROVIDER_LOOKUPS) {
+                    Map<ParticleType<?>, ParticleProvider<?>> map = ref.get();
+                    if (map == null) {
+                        continue;
+                    }
+                    for (Map.Entry<ParticleType<?>, ParticleProvider<?>> e : addedLookups) {
+                        map.remove(e.getKey(), e.getValue());
+                    }
+                }
+            });
+        }
+        if (spriteSets != null && preSpriteKeys != null) {
+            Mc264RegistrySwap.runRollbackStep(primary, () -> spriteSets.keySet().retainAll(preSpriteKeys));
+        }
+        if (unfroze) {
+            rollbackClientRegistry(primary, reg, reset, preCount, intrusive, preLifecycle, preFrozenTags, savedTags);
+        }
+    }
+
+    private static void rollbackClientRegistry(
+        Throwable primary,
+        Registry<?> reg,
+        MarrowRegistryReset reset,
+        int preCount,
+        boolean intrusive,
+        Object preLifecycle,
+        Set<?> preFrozenTags,
+        Object savedTags
+    ) {
+        Mc264RegistrySwap.runRollbackStep(primary, () -> {
+            reset.marrow$revertAndUnfreeze(preCount, intrusive, preLifecycle, preFrozenTags);
+            Mc264RegistrySwap.freezeAfterAppend(reg, savedTags);
+        });
+        Mc264RegistrySwap.runRollbackStep(primary, () -> {
+            if (!reset.marrow$isFrozen()) {
+                Mc264RegistrySwap.freezeAfterAppend(reg, savedTags);
+            }
+        });
+    }
+
+    private static void rethrowSuppressed(RuntimeException holder) {
+        Throwable[] sup = holder.getSuppressed();
+        if (sup.length == 0) {
+            return;
+        }
+        Throwable first = sup[0];
+        for (int i = 1; i < sup.length; i++) {
+            first.addSuppressed(sup[i]);
+        }
+        if (first instanceof RuntimeException re) {
+            throw re;
+        }
+        if (first instanceof Error err) {
+            throw err;
+        }
+        throw holder;
     }
 }

@@ -223,6 +223,10 @@ public final class Mc264PlayerOps {
         alwaysEatEffects = next != null ? Set.copyOf(next) : Collections.emptySet();
     }
 
+    boolean hasAlwaysEatEffect(Identifier id) {
+        return id != null && alwaysEatEffects.contains(id);
+    }
+
     /**
      * Head-veto hook on {@code Player.canEat(boolean)}. Returns {@code true} (forcing {@code canEat}
      * to return {@code true}) when the player has any active effect with {@code EFF_FLAG_ALLOW_ALWAYS_EAT}.

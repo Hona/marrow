@@ -5,7 +5,6 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.marrow.hostcore.HostCoreRuntime;
-import com.marrow.hostcore.McntDefs;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -14,11 +13,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Predicate;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.server.IntegratedServer;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerPlayer;
 
 /**
@@ -33,8 +29,9 @@ import net.minecraft.server.level.ServerPlayer;
  *   <li>Strict local-dev singleplayer gate ({@link Mc264ClientCommands#isLocalDevAllowed}) and
  *       Java-side {@link HostCoreRuntime#resolveSafeDevClot} confinement (no symlinks/junctions).</li>
  *   <li>Fail-closed {@code needs_restart: true} rejection (with {@code abort_single}) if a staged
- *       {@code MCNT} introduces brand-new {@code TBL_EFFECT} or {@code TBL_PARTICLE} entries that
- *       {@link Mc264RegistrySwap#appendContent} does not append live.</li>
+ *       {@code MCNT} makes an incompatible edit to an existing registry entry (including
+ *       {@code TBL_EFFECT} or {@code TBL_PARTICLE}), conflicts with a non-Marrow entry, or crosses
+ *       a block-state palette-bit boundary in {@link Mc264RegistrySwap#appendContent}.</li>
  *   <li>Zero-copy {@code VirtualPackV2} lifetime: always calls
  *       {@link HostCoreRuntime#unmountVirtualPackSlot(int)} on {@code oldSlot} <b>before</b>
  *       {@code commit_single}, {@code rollback_single}, or {@code unload_single} can call
@@ -282,7 +279,7 @@ public final class Mc264PackLoadHost {
             }
             Set<String> prevIds = oldSlot >= 0 ? readSlotMcntIds(runtime, oldSlot) : Set.of();
 
-            // 3. Inspect staged MCNT: reject on prior def_id desync or brand-new TBL_EFFECT / TBL_PARTICLE.
+            // 3. Inspect staged MCNT: reject on prior def_id desync, malformed bytes, or incompatible edits.
             byte[] mcntRaw;
             try {
                 mcntRaw = querySlotMcntStrict(runtime, stagedSlot);
@@ -311,15 +308,9 @@ public final class Mc264PackLoadHost {
                     ));
                     return;
                 }
-                String unsupported;
                 Mc264RegistrySwap.SlotContent slotContent;
                 try {
-                    unsupported = findUnsupportedNewEffectOrParticle(
-                        mcntRaw,
-                        id -> registryContains(BuiltInRegistries.MOB_EFFECT, id),
-                        id -> registryContains(BuiltInRegistries.PARTICLE_TYPE, id)
-                    );
-                    slotContent = unsupported == null ? Mc264RegistrySwap.parseMcnt(mcntRaw) : Mc264RegistrySwap.SlotContent.EMPTY;
+                    slotContent = Mc264RegistrySwap.parseMcnt(mcntRaw);
                 } catch (RuntimeException e) {
                     int toAbort = stagedSlot;
                     stagedSlot = -1;
@@ -328,16 +319,6 @@ public final class Mc264PackLoadHost {
                     enqueueResult(buildResultJson(
                         req.reqId(), false, 409, -1, -1, modIdHint, 0L, 0L, false, false, List.of(),
                         "Malformed staged MCNT: " + e.getMessage()
-                    ));
-                    return;
-                }
-                if (unsupported != null) {
-                    int toAbort = stagedSlot;
-                    stagedSlot = -1;
-                    safeAbortStaged(runtime, toAbort);
-                    resultHandled = true;
-                    enqueueResult(buildResultJson(
-                        req.reqId(), false, 409, -1, -1, modIdHint, 0L, 0L, true, false, List.of(), unsupported
                     ));
                     return;
                 }
@@ -427,6 +408,9 @@ public final class Mc264PackLoadHost {
 
             // 6. Mount the newly committed slot into VirtualPackV2 (zero-copy when spans are exposed).
             HostCoreRuntime.ClotSlotProbe mountedProbe = runtime.mountSingleVirtualPackSlot(committedSlot, realClot);
+            if (appendRes != null && !appendRes.newParticles().isEmpty()) {
+                Mc264Particles.warnMissingParticleDescriptions(runtime, appendRes.newParticles());
+            }
             RevStatus revInfo = findRevByClotSlot(runtime, committedSlot, modIdHint);
             String finalModId = revInfo != null && !revInfo.modId().isEmpty() ? revInfo.modId() : modIdHint;
             long finalRev = revInfo != null ? revInfo.currentRev() : (req.rev() != null ? req.rev().longValue() : 1L);
@@ -442,9 +426,7 @@ public final class Mc264PackLoadHost {
 
             boolean oldUnknown = oldWasMounted && oldPath == null;
             boolean needClientReload = mountedProbe.hasAssets() || fileProbe.hasAssets() || oldProbe.hasAssets()
-                || oldUnknown
-                || (appendRes != null && (appendRes.addedBlocks() > 0 || appendRes.addedItems() > 0
-                    || appendRes.addedEntities() > 0 || appendRes.addedSounds() > 0));
+                || oldUnknown || needsClientReloadForAppend(appendRes);
             boolean needServerReload = mountedProbe.hasData() || fileProbe.hasData() || oldProbe.hasData()
                 || oldUnknown || addedAny;
             boolean needSendCommands = needServerReload || addedAny;
@@ -791,37 +773,19 @@ public final class Mc264PackLoadHost {
     }
 
     /**
-     * Checks a raw {@code MCNT} section for brand-new {@code TBL_EFFECT} or {@code TBL_PARTICLE}
-     * entries not yet present in the live registries. Returns {@code null} when safe for
-     * {@code APPEND_ONLY} (including valid {@code MTAG} v1 payloads), or a user-facing error
-     * message when a restart is required.
+     * Returns {@code true} when {@code appendRes} registered entries whose client-side resources
+     * (models, renderers, effect sprites, sounds, or particle sprite sets) require a resource-pack
+     * reload.
      */
-    public static String findUnsupportedNewEffectOrParticle(
-        byte[] mcntRaw,
-        Predicate<String> hasEffect,
-        Predicate<String> hasParticle
-    ) {
-        if (!hasMcntPayload(mcntRaw)) {
-            return null;
-        }
-        McntDefs.EffectDef[] effects = McntDefs.parseEffects(mcntRaw);
-        for (McntDefs.EffectDef eff : effects) {
-            if (eff.id != null && !eff.id.isEmpty() && !hasEffect.test(eff.id)) {
-                return "New status effect '" + eff.id + "' (TBL_EFFECT) requires a restart to register.";
-            }
-        }
-        McntDefs.ParticleDef[] particles = McntDefs.parseParticles(mcntRaw);
-        for (McntDefs.ParticleDef part : particles) {
-            if (!part.id().isEmpty() && !hasParticle.test(part.id())) {
-                return "New particle type '" + part.id() + "' (TBL_PARTICLE) requires a restart to register.";
-            }
-        }
-        return null;
-    }
-
-    private static boolean registryContains(net.minecraft.core.Registry<?> reg, String id) {
-        Identifier parsed = Identifier.tryParse(id);
-        return parsed != null && reg.containsKey(parsed);
+    static boolean needsClientReloadForAppend(Mc264RegistrySwap.AppendResult appendRes) {
+        return appendRes != null && (
+            appendRes.addedBlocks() > 0
+                || appendRes.addedItems() > 0
+                || appendRes.addedEntities() > 0
+                || appendRes.addedEffects() > 0
+                || appendRes.addedSounds() > 0
+                || appendRes.addedParticles() > 0
+        );
     }
 
     private static byte[] querySlotMcntStrict(HostCoreRuntime runtime, int clotSlot) {
