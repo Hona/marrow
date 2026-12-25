@@ -3484,6 +3484,9 @@ priv fn md_load_scenarios(
             .Ok(pair) => move pair,
             .Err(msg) => return .Err("${path}: ${msg}"),
         }
+        if scs.len() > 1u64 {
+            return .Err("${path}: has ${scs.len()} scenarios, pass each one with its own --scenario")
+        }
         if scs.len() == 0u64 {
             return .Err("scenario file contains zero scenarios: ${path}")
         }
