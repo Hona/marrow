@@ -2199,3 +2199,65 @@ test "marrow:custom_crafting routes as VanillaOk and indexes optional shaped dis
     assert rec_pl.kind == recipe_kind_code(.Custom)
     assert rec_pl.shaped_idx == NO_SHAPED_PATTERN
 }
+
+test "marrow:conditions tag_not_empty routes as VanillaOk, fails closed, and filters MRCP2" {
+    let loaded: [u64; 2] = [id_hash("minecraft"), id_hash("demo")]
+    let ok_bare: str = "{\"type\":\"minecraft:crafting_shaped\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/constantan\"}],\"pattern\":[\"#\"],\"key\":{\"#\":\"#c:ingots/constantan\"},\"result\":{\"id\":\"demo:dagger\"}}"
+    let ok_hash: str = "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"#c:ingots/constantan\"}],\"ingredients\":[\"#c:ingots/constantan\"],\"result\":{\"id\":\"demo:nugget\"}}"
+    let ok_empty_tag: str = "{\"type\":\"minecraft:smelting\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\"}],\"ingredient\":\"#c:ingots/tin\",\"result\":{\"id\":\"demo:bar\"},\"cookingtime\":200}"
+    let ok_missing_tag: str = "{\"type\":\"minecraft:smelting\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/lead\"}],\"ingredient\":\"#c:ingots/lead\",\"result\":{\"id\":\"demo:lead_bar\"},\"cookingtime\":200}"
+    let ok_nested: str = "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"demo:ingots/alloy\"}],\"ingredients\":[\"#demo:ingots/alloy\"],\"result\":{\"id\":\"demo:alloy_part\"}}"
+
+    assert classify_recipe_route(ok_bare, loaded[0u64..2u64]) == .VanillaOk
+    assert classify_recipe_route(ok_hash, loaded[0u64..2u64]) == .VanillaOk
+    assert classify_recipe_route(ok_empty_tag, loaded[0u64..2u64]) == .VanillaOk
+
+    let bad_cases: [str; 13] = [
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":null,\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":{},\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[\"c:ingots/tin\"],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:mod_loaded\",\"tag\":\"c:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"forge:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"#fabric:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"quilt:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"##c:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"planks\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/../tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\",\"invert\":true}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_cases.len() {
+        assert classify_recipe_route(bad_cases[bi], loaded[0u64..2u64]) == .Malformed
+        bi += 1u64
+    }
+    let dup_key: str = "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/constantan\"}],\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}"
+    assert classify_recipe_route(dup_key, loaded[0u64..2u64]) == .Malformed
+
+    // Build MTAG with populated c:ingots/constantan, nested demo:ingots/alloy, and empty c:ingots/tin.
+    let tw: Vec<str> = Vec.new<str>()
+    let tc: TagCompiler = TagCompiler.new()
+    assert tc.add_json(.Item, "c:ingots/constantan", "{\"values\":[\"demo:constantan_ingot\"]}", mut tw)
+    assert tc.add_json(.Item, "demo:ingots/alloy", "{\"values\":[\"#c:ingots/constantan\"]}", mut tw)
+    assert tc.add_json(.Item, "c:ingots/tin", "{\"values\":[]}", mut tw)
+    let mtag: Vec<u8> = tc.finish(mut tw)
+
+    let rw: Vec<str> = Vec.new<str>()
+    let rc: RecipeCompiler = RecipeCompiler.new(wire.MC_26_4_1)
+    assert rc.add_json("demo:dagger", ok_bare, loaded[0u64..2u64], mtag.view_of(), mut rw)
+    assert rc.add_json("demo:nugget", ok_hash, loaded[0u64..2u64], mtag.view_of(), mut rw)
+    assert rc.add_json("demo:alloy_part", ok_nested, loaded[0u64..2u64], mtag.view_of(), mut rw)
+    assert !rc.add_json("demo:bar", ok_empty_tag, loaded[0u64..2u64], mtag.view_of(), mut rw)
+    assert !rc.add_json("demo:lead_bar", ok_missing_tag, loaded[0u64..2u64], mtag.view_of(), mut rw)
+    assert rc.filtered_count() == 2u32
+    assert rw.len() == 0u64
+
+    // Malformed, duplicate, and pre-26.4.1 marrow:conditions fail closed with a warning.
+    assert !rc.add_json("demo:bad", bad_cases[4u64], loaded[0u64..2u64], mtag.view_of(), mut rw)
+    assert !rc.add_json("demo:dup", dup_key, loaded[0u64..2u64], mtag.view_of(), mut rw)
+    assert rw.len() == 2u64
+    let rc_old: RecipeCompiler = RecipeCompiler.new(wire.MC_1_21_1)
+    assert !rc_old.add_json("demo:old", ok_bare, loaded[0u64..2u64], mtag.view_of(), mut rw)
+    assert rw.len() == 3u64
+}

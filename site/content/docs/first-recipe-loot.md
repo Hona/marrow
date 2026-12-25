@@ -126,6 +126,30 @@ pub fn build_recipes() -> craft.RecipeIndex {
 }
 ```
 
+### Gate vanilla recipes on populated tags {#conditions}
+
+For optional cross-mod datapack recipes under `data/<ns>/recipe/`, add a root `marrow:conditions` array with `marrow:tag_not_empty` (Minecraft `26.4.1+`). It works on any vanilla recipe type (`crafting_shaped`, `crafting_shapeless`, `smelting`, `blasting`, `stonecutting`, `smithing_transform`, and others) without converting the recipe to `marrow:custom_crafting`.
+
+```json title=ember/data/ember/recipe/constantan_frame.json
+{
+  "type": "minecraft:crafting_shaped",
+  "marrow:conditions": [
+    { "type": "marrow:tag_not_empty", "tag": "c:ingots/constantan" }
+  ],
+  "category": "misc",
+  "pattern": ["#", "|"],
+  "key": {
+    "#": "#c:ingots/constantan",
+    "|": "minecraft:stick"
+  },
+  "result": { "id": "ember:ember_frame" }
+}
+```
+
+- **Schema:** `marrow:conditions` takes 1 to 64 objects. Each object accepts only `type` (`"marrow:tag_not_empty"`) and `tag` (an explicit lowercase `ns:path`, with one optional leading `#`). Malformed entries, unknown condition types, unknown fields, and loader-namespaced IDs (`forge:`, `neoforge:`, `fabric:`, `quilt:`) fail closed in `marrow fuse`, `VirtualPackV2`, and server recipe loading.
+- **When all tags are non-empty:** Marrow strips `marrow:conditions` and loads the normal vanilla recipe with zero FFM overhead, including across integrated servers, dedicated servers, stacked `marrow_layers/<k>`, and `/reload`.
+- **When any tag is missing or empty:** Marrow silently replaces the recipe with an inactive special recipe (no `can't be placed due to empty ingredients` warning, no `unloaded_server_data` entry, and hidden from the recipe book and JEI). The recipe key stays bound in `minecraft:recipe`, so `minecraft:recipe_unlocked` advancements referencing it still load without errors when the tag file exists.
+
 ## 3. Build a weighted loot table {#loot}
 
 `content.LootTable` stores flat pools and entries rolled via SplitMix64 with zero heap allocations. Chances use basis points (`10000` = 100%). `LOOT_FLAG_FORTUNE_ORE` applies the vanilla ore multiplier when `silk` is `false`, while `LOOT_FLAG_SILK_ONLY` drops the intact ore block.

@@ -466,6 +466,110 @@ priv fn fuse_check_recipe_ingredient_26(
 /// Validates one `data/<ns>/recipe/<name>.json` (or legacy `recipes/<name>.json`) payload for
 /// common Minecraft `26.4.1` format errors. Custom non-vanilla recipe serializers
 /// (for example `mekanism:*`) emit a non-fatal warning and skip vanilla ingredient checks.
+priv const FUSE_MAX_MARROW_CONDITIONS: u64 = 64u64
+
+priv fn fuse_is_loader_ns(ns: [u8]) -> bool {
+    std.bytes.eq(ns, "neoforge")
+        || std.bytes.eq(ns, "forge")
+        || std.bytes.eq(ns, "fabric")
+        || std.bytes.eq(ns, "quilt")
+}
+
+priv fn fuse_is_valid_marrow_cond_tag(raw: str) -> bool {
+    let b: [u8] = raw
+    if b.len() == 0u64 {
+        return false
+    }
+    let s: [u8] = if b[0u64] == '#' { b[1u64..b.len()] } else { b }
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let colon: u64 = 0u64
+    while colon < n && s[colon] != ':' {
+        colon += 1u64
+    }
+    if colon == 0u64 || colon + 1u64 >= n {
+        return false
+    }
+    let ns: [u8] = s[0u64..colon]
+    if (ns.len() == 1u64 && ns[0u64] == '.')
+        || (ns.len() == 2u64 && ns[0u64] == '.' && ns[1u64] == '.')
+        || fuse_is_loader_ns(ns)
+    {
+        return false
+    }
+    let ni: u64 = 0u64
+    while ni < ns.len() {
+        if !fuse_is_ns_char(ns[ni]) {
+            return false
+        }
+        ni += 1u64
+    }
+    fuse_is_valid_id_path(s[(colon + 1u64)..n])
+}
+
+priv fn fuse_validate_marrow_conditions(
+    node: std.json.DocNode,
+    pack_path: str,
+    mc_code: u32,
+    mut out: Vec<FuseDataDiag>,
+) {
+    if mc_code != 0u32 && mc_code < wire.MC_26_4_1 {
+        fuse_push_diag(mut out, pack_path, "'marrow:conditions' requires Minecraft 26.4.1+", true)
+        return
+    }
+    if !node.is_array() {
+        fuse_push_diag(mut out, pack_path, "'marrow:conditions' must be an array of 1..64 condition objects", true)
+        return
+    }
+    let n: u64 = node.len()
+    if n == 0u64 || n > FUSE_MAX_MARROW_CONDITIONS {
+        fuse_push_diag(mut out, pack_path, "'marrow:conditions' must contain 1..64 entries (got ${n})", true)
+        return
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if node.at(i) is .Some(elem) {
+            if !elem.is_object() {
+                fuse_push_diag(mut out, pack_path, "marrow:conditions[${i}]: expected a JSON object", true)
+            } else {
+                let fit: std.json.DocFields = elem.fields()
+                loop {
+                    let .Some(df) = fit.next(elem) else { break }
+                    let fk: str = df.key_str()
+                    if fk != "type" && fk != "tag" {
+                        fuse_push_diag(mut out, pack_path, "marrow:conditions[${i}]: unknown field '${fk}'", true)
+                    }
+                }
+                match elem.get("type") {
+                    .Some(tn) => match tn.as_str() {
+                        .Some(ty) => {
+                            if ty != "marrow:tag_not_empty" {
+                                fuse_push_diag(mut out, pack_path, "marrow:conditions[${i}]: unsupported condition type '${ty}'", true)
+                            }
+                        },
+                        .None => fuse_push_diag(mut out, pack_path, "marrow:conditions[${i}]: missing string 'type'", true),
+                    },
+                    .None => fuse_push_diag(mut out, pack_path, "marrow:conditions[${i}]: missing string 'type'", true),
+                }
+                match elem.get("tag") {
+                    .Some(gn) => match gn.as_str() {
+                        .Some(tag_s) => {
+                            if !fuse_is_valid_marrow_cond_tag(tag_s) {
+                                fuse_push_diag(mut out, pack_path, "marrow:conditions[${i}]: invalid or loader-namespaced tag '${tag_s}'", true)
+                            }
+                        },
+                        .None => fuse_push_diag(mut out, pack_path, "marrow:conditions[${i}]: missing string 'tag'", true),
+                    },
+                    .None => fuse_push_diag(mut out, pack_path, "marrow:conditions[${i}]: missing string 'tag'", true),
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
 priv fn fuse_validate_recipe_json(pack_path: str, raw: [u8], mc_code: u32) -> Vec<FuseDataDiag> {
     let out: Vec<FuseDataDiag> = Vec.new<FuseDataDiag>()
     let kind: u8 = fuse_classify_recipe_pack_path(pack_path)
@@ -502,6 +606,9 @@ priv fn fuse_validate_recipe_json(pack_path: str, raw: [u8], mc_code: u32) -> Ve
         fuse_push_diag(mut out, pack_path, "unsupported loader condition 'neoforge:conditions' (will not be loaded by vanilla)", false)
     } else if root.get("forge:conditions").is_some() {
         fuse_push_diag(mut out, pack_path, "unsupported loader condition 'forge:conditions' (will not be loaded by vanilla)", false)
+    }
+    if root.get("marrow:conditions") is .Some(mc_node) {
+        fuse_validate_marrow_conditions(mc_node, pack_path, mc_code, mut out)
     }
 
     let rtype: str = match root.get("type") {
@@ -1962,6 +2069,31 @@ test "cli_fuse_recipe_and_tag_validation_164" {
 
     // marrow_recipe/ is ignored by vanilla recipe checks.
     assert fuse_validate_recipe_json("data/demo/marrow_recipe/x.json", bad_item, wire.MC_26_4_1).len() == 0u64
+
+    // Standalone marrow:conditions (marrow:tag_not_empty) accepts valid ns:path (with optional '#')
+    // and fails closed on malformed values, unknown types/fields, and loader-namespaced IDs.
+    let ok_mc: str = "{\"type\":\"minecraft:crafting_shaped\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/constantan\"},{\"type\":\"marrow:tag_not_empty\",\"tag\":\"#demo:handles\"}],\"pattern\":[\"#\",\"|\"],\"key\":{\"#\":\"#c:ingots/constantan\",\"|\":\"#demo:handles\"},\"result\":{\"id\":\"demo:dagger\"}}"
+    assert fuse_validate_recipe_json("data/demo/recipe/mc_ok.json", ok_mc, wire.MC_26_4_1).len() == 0u64
+    let d_mc_old: Vec<FuseDataDiag> = fuse_validate_recipe_json("data/demo/recipe/mc_ok.json", ok_mc, wire.MC_1_21_1)
+    assert d_mc_old.len() == 1u64 && d_mc_old[0u64].is_error && d_mc_old[0u64].reason.contains("26.4.1+")
+
+    let bad_mcs: [str; 9] = [
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":null,\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:unknown\",\"tag\":\"c:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"fabric:tags_populated\",\"tag\":\"c:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"neoforge:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"##c:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"planks\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/../tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\",\"invert\":true}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:x\"}}",
+    ]
+    let mci: u64 = 0u64
+    while mci < bad_mcs.len() {
+        let dm: Vec<FuseDataDiag> = fuse_validate_recipe_json("data/demo/recipe/mc_bad.json", bad_mcs[mci], wire.MC_26_4_1)
+        assert dm.len() >= 1u64 && dm[0u64].is_error
+        mci += 1u64
+    }
 
     // Tag validation against MCNT warns only on required unregistered non-minecraft non-# entries.
     let cp: content.ContentPackBuilder = content.ContentPackBuilder.new()
