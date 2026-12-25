@@ -206,7 +206,13 @@ priv fn cam_remove_detached_slot(mut c: SimCameraCtrl, slot: u32) -> bool {
     let i: u64 = 0u64
     while i < c.detached_cams.len() {
         if c.detached_cams[i].0 == slot {
-            let _: Option<(u32, DetachedCameraSpec)> = try { .Some(c.detached_cams.remove(i)?) } catch { NotFound { .. } => .None }
+            let k: u64 = i
+            let last: u64 = c.detached_cams.len() - 1u64
+            while k < last {
+                c.detached_cams[k] = c.detached_cams[k + 1u64]
+                k += 1u64
+            }
+            let _: Option<(u32, DetachedCameraSpec)> = try { .Some(c.detached_cams.pop()?) } catch { NotFound { .. } => .None }
             return true
         }
         i += 1u64
@@ -243,12 +249,28 @@ pub fn sim_camera_ctrl_set_detached(mut c: SimCameraCtrl, slot: u32, spec: Detac
     if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !detached_camera_spec_valid(spec) {
         return false
     }
-    let _removed: bool = cam_remove_detached_slot(mut c, slot)
-    if (spec.flags & CAM_DETACH_ACTIVE) != 0u32 {
-        let norm: DetachedCameraSpec = spec
-        norm.pitch = clamp_camera_pitch(norm.pitch)
-        c.detached_cams.push((slot, norm))
+    if (spec.flags & CAM_DETACH_ACTIVE) == 0u32 {
+        let _removed: bool = cam_remove_detached_slot(mut c, slot)
+        return true
     }
+    let norm: DetachedCameraSpec = spec
+    norm.pitch = clamp_camera_pitch(norm.pitch)
+    let n: u64 = c.detached_cams.len()
+    let i: u64 = 0u64
+    while i < n {
+        if c.detached_cams[i].0 == slot {
+            let last: u64 = n - 1u64
+            let k: u64 = i
+            while k < last {
+                c.detached_cams[k] = c.detached_cams[k + 1u64]
+                k += 1u64
+            }
+            c.detached_cams[last] = (slot, norm)
+            return true
+        }
+        i += 1u64
+    }
+    c.detached_cams.push((slot, norm))
     true
 }
 
@@ -264,10 +286,19 @@ pub fn sim_camera_ctrl_set_lightmap(mut c: SimCameraCtrl, slot: u32, brightness:
     if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !lightmap_brightness_valid(brightness) {
         return false
     }
-    let _removed: bool = cam_remove_lightmap_slot(mut c, slot)
-    if brightness >= 0.0f32 {
-        c.lightmap_overrides.push((slot, brightness))
+    if brightness < 0.0f32 {
+        let _removed: bool = cam_remove_lightmap_slot(mut c, slot)
+        return true
     }
+    let i: u64 = 0u64
+    while i < c.lightmap_overrides.len() {
+        if c.lightmap_overrides[i].0 == slot {
+            c.lightmap_overrides[i] = (slot, brightness)
+            return true
+        }
+        i += 1u64
+    }
+    c.lightmap_overrides.push((slot, brightness))
     true
 }
 
@@ -291,10 +322,19 @@ pub fn sim_camera_ctrl_set_input_capture(mut c: SimCameraCtrl, slot: u32, flags:
     if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || (flags & (~INPUT_CAP_FLAG_MASK)) != 0u32 {
         return false
     }
-    let _removed: bool = cam_remove_input_cap_slot(mut c, slot)
-    if flags != 0u32 {
-        c.input_captures.push((slot, flags))
+    if flags == 0u32 {
+        let _removed: bool = cam_remove_input_cap_slot(mut c, slot)
+        return true
     }
+    let i: u64 = 0u64
+    while i < c.input_captures.len() {
+        if c.input_captures[i].0 == slot {
+            c.input_captures[i] = (slot, flags)
+            return true
+        }
+        i += 1u64
+    }
+    c.input_captures.push((slot, flags))
     true
 }
 

@@ -2603,6 +2603,9 @@ pub fn SimState.new() -> SimState {
     let cam_ctrl: SimCameraCtrl = sim_camera_ctrl_new()
     cam_ctrl.fov_scales.reserve(4u64)
     cam_ctrl.smooth_modes.reserve(4u64)
+    cam_ctrl.detached_cams.reserve(4u64)
+    cam_ctrl.lightmap_overrides.reserve(4u64)
+    cam_ctrl.input_captures.reserve(4u64)
     SimState {
         mc_version: wire.MC_1_21_1
         frame: 0u64
