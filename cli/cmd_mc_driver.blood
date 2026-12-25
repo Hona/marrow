@@ -57,6 +57,18 @@ priv const MC_DRIVER_POLL_MS: i64 = 100i64
 /// The game log is read on every this many polls while the world loads.
 priv const MC_DRIVER_LOG_POLLS: u64 = 10u64
 
+/// Shared prefix for errors where the Minecraft JVM exited before reaching a startup gate.
+priv const MC_DRIVER_EARLY_EXIT_PREFIX: str = "Minecraft exited early "
+
+/// Error reason returned when the Minecraft JVM exits before the world finishes loading.
+priv const MC_DRIVER_EARLY_EXIT_WORLD: str = "Minecraft exited early while loading the world"
+
+/// Maximum trailing bytes read from a single log file when formatting an early-exit diagnostic.
+priv const MC_DRIVER_LOG_TAIL_MAX_BYTES: u64 = 65_536u64
+
+/// Maximum byte length (including any `...` ellipsis) of a sanitized last log line.
+priv const MC_DRIVER_LAST_LOG_LINE_MAX_BYTES: u64 = 240u64
+
 // ---------------------------------------------------------------------------
 // 1. Public data model
 // ---------------------------------------------------------------------------
@@ -2359,28 +2371,62 @@ priv fn md_kill_process_tree(cpid: u64, self_pid: u64) needs { std.sys.Clock, st
     }
 }
 
-priv fn md_wait_or_kill_child(
+@derive(std.Eq, Copy)
+priv enum MdChildExit {
+    Code { code: i64 }
+    Unknown
+    Killed
+}
+
+priv fn md_classify_child_exit(ex: std.sys.Exit) -> MdChildExit {
+    if ex is .Unknown {
+        .Unknown
+    } else {
+        .Code { code: exit_code_of(ex).to_i64() }
+    }
+}
+
+priv fn md_child_exit_to_opt(status: MdChildExit) -> Option<i64> {
+    match status {
+        .Code { code } => .Some(code),
+        .Unknown => .Some(1i64),
+        .Killed => .None,
+    }
+}
+
+priv fn md_wait_or_kill_child_status(
     move child: std.sys.PipeChild,
     self_pid: u64,
     wait_ms: u64,
-) -> (Option<i64>, u64) needs { std.sys.Clock, std.sys.Process, sys.SysC } {
+) -> (MdChildExit, u64) needs { std.sys.Clock, std.sys.Process, sys.SysC } {
     let t0: u64 = std.sys.Clock.now()
-    let deadline: u64 = t0 + wait_ms * 1_000_000u64
     let cpid: u64 = child.pid().to_u64()
-    while std.sys.Clock.now() < deadline {
+    while true {
         if !bab_pid_is_alive(cpid) {
-            let rc: u8 = try {
-                exit_code_of(std.sys.PipeChild.close_exit(move child)?)
+            let status: MdChildExit = try {
+                md_classify_child_exit(std.sys.PipeChild.close_exit(move child)?)
             } catch {
-                std.sys.IoError { .. } => 1u8,
+                std.sys.IoError { .. } => .Unknown,
             }
-            return (.Some(rc.to_i64()), e2e_elapsed_ms(t0, std.sys.Clock.now()))
+            return (status, e2e_elapsed_ms(t0, std.sys.Clock.now()))
+        }
+        if e2e_elapsed_ms(t0, std.sys.Clock.now()) >= wait_ms {
+            break
         }
         std.sys.Clock.sleep(std.time.millis(MC_DRIVER_POLL_MS))
     }
     md_kill_process_tree(cpid, self_pid)
     std.sys.PipeChild.abort(move child)
-    (.None, e2e_elapsed_ms(t0, std.sys.Clock.now()))
+    (.Killed, e2e_elapsed_ms(t0, std.sys.Clock.now()))
+}
+
+priv fn md_wait_or_kill_child(
+    move child: std.sys.PipeChild,
+    self_pid: u64,
+    wait_ms: u64,
+) -> (Option<i64>, u64) needs { std.sys.Clock, std.sys.Process, sys.SysC } {
+    let (status, elapsed_ms) = md_wait_or_kill_child_status(move child, self_pid, wait_ms)
+    (md_child_exit_to_opt(status), elapsed_ms)
 }
 
 priv fn md_http(ctrl: ControlInfo, method: str, path: str, body: str, max_resp: u64, timeout_ms: u32) -> Result<HttpResp, str> needs { sys.SysC } {
@@ -2452,7 +2498,7 @@ priv fn md_wait_for_control(
     let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
     while std.sys.Clock.now() < deadline {
         if !bab_pid_is_alive(cpid) {
-            return .Err("Minecraft exited early before creating ${ctrl_path}")
+            return .Err("${MC_DRIVER_EARLY_EXIT_PREFIX}before creating ${ctrl_path}")
         }
         if fs_exists(ctrl_path) {
             if fs_read_text(ctrl_path) is .Some(txt) {
@@ -2551,7 +2597,7 @@ priv fn md_wait_for_world(
     let polls: u64 = 0u64
     while std.sys.Clock.now() < deadline {
         if !bab_pid_is_alive(cpid) {
-            return .Err("Minecraft exited early while loading the world")
+            return .Err(MC_DRIVER_EARLY_EXIT_WORLD)
         }
         polls += 1u64
         if polls % MC_DRIVER_LOG_POLLS == 0u64 && fs_read_text(log_path) is .Some(log) {
@@ -2608,7 +2654,7 @@ priv fn md_wait_for_splash(
     let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
     while std.sys.Clock.now() < deadline {
         if !bab_pid_is_alive(cpid) {
-            return .Err("Minecraft exited early while waiting for splash_done")
+            return .Err("${MC_DRIVER_EARLY_EXIT_PREFIX}while waiting for splash_done")
         }
         if fs_read_text(stdout_log) is .Some(txt) {
             if txt.contains("[Marrow] splash_done") {
@@ -2955,6 +3001,7 @@ priv fn md_run_builtin_smoke(
     let stdout_log: str = pjoin(plan.game_dir, "stdout.log")
     let stderr_log: str = pjoin(plan.game_dir, "stderr.log")
     let self_pid: u64 = std.sys.Process.pid().to_u64()
+    let prev_latest: Option<std.sys.Stat> = md_stat_latest_log(plan.game_dir)
     let t_launch: u64 = std.sys.Clock.now()
 
     let child: std.sys.PipeChild = match md_spawn_minecraft(plan, stdout_log, stderr_log) {
@@ -2968,10 +3015,13 @@ priv fn md_run_builtin_smoke(
     let ctrl: ControlInfo = match md_wait_for_control(cpid, plan.game_dir, opts.timeout_sec) {
         .Ok(c) => move c,
         .Err(msg) => {
-            let (rc_opt, _ems) = md_wait_or_kill_child(move child, self_pid, 1000u64)
-            let code_txt: str = match rc_opt { .Some(c) => " (exit=${c})", .None => " (killed)" }
-            let crash_note: str = md_preserve_crash_logs(plan.game_dir, opts.out_dir)
-            let det: str = if crash_note.len() > 0u64 { "${msg}${code_txt} | ${crash_note}" } else { "${msg}${code_txt}" }
+            let logs: MdLaunchLogs = MdLaunchLogs {
+                game_dir: plan.game_dir.clone()
+                stdout_log: stdout_log.clone()
+                stderr_log: stderr_log.clone()
+                prev_latest: prev_latest
+            }
+            let (det, _lived_ms) = md_finish_failed_start(move child, self_pid, t_launch, msg, logs, opts.out_dir)
             rows.push(md_row(plan.version, "live_e2e", "fail", e2e_elapsed_ms(t_launch, std.sys.Clock.now()), det))
             return rows
         },
@@ -3103,13 +3153,33 @@ priv fn md_run_builtin_smoke(
 
     // 6. Send quit and verify process_exit == 0 within MC_DRIVER_QUIT_WAIT_MS.
     let tq0: u64 = std.sys.Clock.now()
-    md_send_quit_quiet(ctrl)
-    let (exit_opt, exit_ms) = md_wait_or_kill_child(move child, self_pid, MC_DRIVER_QUIT_WAIT_MS)
+    let early_exit_abort: bool = if abort_err is .Some(m) {
+        m.starts_with(MC_DRIVER_EARLY_EXIT_PREFIX)
+    } else {
+        false
+    }
+    if !early_exit_abort {
+        md_send_quit_quiet(ctrl)
+    }
+    let (exit_status, exit_ms) = md_wait_or_kill_child_status(move child, self_pid, MC_DRIVER_QUIT_WAIT_MS)
+    let lived_ms: u64 = e2e_elapsed_ms(t_launch, std.sys.Clock.now())
     match abort_err {
         .Some(msg) => {
-            rows.push(md_row(plan.version, "live_e2e", "fail", e2e_elapsed_ms(t_launch, std.sys.Clock.now()), "${msg} (logs: ${stdout_log}, ${stderr_log})"))
+            let det: str = if msg.starts_with(MC_DRIVER_EARLY_EXIT_PREFIX) {
+                let logs: MdLaunchLogs = MdLaunchLogs {
+                    game_dir: plan.game_dir.clone()
+                    stdout_log: stdout_log.clone()
+                    stderr_log: stderr_log.clone()
+                    prev_latest: prev_latest
+                }
+                let last_line: str = md_read_last_log_line(logs)
+                md_format_early_exit_status(msg, exit_status, lived_ms, last_line)
+            } else {
+                msg
+            }
+            rows.push(md_row(plan.version, "live_e2e", "fail", e2e_elapsed_ms(t_launch, std.sys.Clock.now()), "${det} (logs: ${stdout_log}, ${stderr_log})"))
         },
-        .None => match exit_opt {
+        .None => match md_child_exit_to_opt(exit_status) {
             .Some(code) => {
                 rows.push(md_row(plan.version, "quit", if code == 0i64 { "pass" } else { "fail" }, e2e_elapsed_ms(tq0, std.sys.Clock.now()), "exit_code=${code} (${exit_ms} ms)"))
             },
@@ -3454,6 +3524,287 @@ pub fn mc_driver_log_file_tail(text: str, max_lines: u64) -> str {
     out
 }
 
+priv struct MdFileTail {
+    pub bytes: Vec<u8>
+    pub truncated: bool
+}
+
+priv struct MdLaunchLogs {
+    pub game_dir: str
+    pub stdout_log: str
+    pub stderr_log: str
+    pub prev_latest: Option<std.sys.Stat>
+}
+
+/// Formats a millisecond duration in seconds with one decimal place (rounded half-up).
+priv fn md_format_duration_s(ms: u64) -> str {
+    let tenths: u64 = if ms > std.u64.MAX - 50u64 {
+        std.u64.MAX / 100u64
+    } else {
+        (ms + 50u64) / 100u64
+    }
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    "${whole}.${frac} s"
+}
+
+priv fn md_sanitize_log_line_bytes(raw: [u8], skip_leading_cont: bool) -> str {
+    let i: u64 = 0u64
+    if skip_leading_cont {
+        let skipped: u64 = 0u64
+        while i < raw.len() && skipped < 3u64 && (raw[i] & 0xC0u8) == 0x80u8 {
+            i += 1u64
+            skipped += 1u64
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() - i)
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 0x09u8 {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            i += 1u64
+        } else if b == 0xC2u8 && i + 1u64 < raw.len() && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            // Strip UTF-8 encoded C1 control characters (U+0080..=U+009F).
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim()
+}
+
+/// Returns the last non-empty line in `raw`, stripped of CR/LF and C0/C1/DEL control characters
+/// (with tabs turned into spaces), decoded lossily as UTF-8, and clamped to at most 240 bytes
+/// (including any `...` ellipsis). Set `truncated_head` when `raw` is a trailing slice whose
+/// start may fall mid-line or mid-UTF-8 code point.
+pub fn mc_driver_last_log_line(raw: [u8], truncated_head: bool) -> str {
+    let end: u64 = raw.len()
+    while end > 0u64 {
+        while end > 0u64 && (raw[end - 1u64] == '\n' || raw[end - 1u64] == '\r') {
+            end -= 1u64
+        }
+        if end == 0u64 {
+            break
+        }
+        let start: u64 = end
+        while start > 0u64 && raw[start - 1u64] != '\n' && raw[start - 1u64] != '\r' {
+            start -= 1u64
+        }
+        let cut_head: bool = truncated_head && start == 0u64
+        let line: str = md_sanitize_log_line_bytes(raw[start..end], cut_head)
+        if line.len() > 0u64 {
+            let max_len: u64 = MC_DRIVER_LAST_LOG_LINE_MAX_BYTES
+            let body_max: u64 = max_len - 3u64
+            if cut_head {
+                if line.len() > body_max {
+                    let from: u64 = line.len() - body_max
+                    while from < line.len() && !line.is_char_boundary(from) {
+                        from += 1u64
+                    }
+                    return "...${line[from..line.len()]}"
+                }
+                return "...${line}"
+            }
+            if line.len() > max_len {
+                let cut: u64 = prim.utf8_clamp_boundary(line, body_max)
+                return "${line[0u64..cut]}..."
+            }
+            return line
+        }
+        end = start
+    }
+    ""
+}
+
+priv fn md_stat_latest_log(game_dir: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if game_dir.is_empty() {
+        return .None
+    }
+    let path: str = pjoin(pjoin(game_dir, "logs"), "latest.log")
+    let opened: Result<std.os.Fd, ()> = try {
+        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    let .Ok(fd) = move opened else {
+        return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if st.kind == std.sys.FileKind.File { .Some(st) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Reads at most the final `max_bytes` of regular file `path` via `read_at` so huge logs are
+/// never loaded whole into memory. Returns `.None` when `path` is missing, unreadable, not a
+/// regular file, or matches `skip_if_unchanged`.
+priv fn md_read_file_tail_bytes(
+    path: str,
+    max_bytes: u64,
+    skip_if_unchanged: Option<std.sys.Stat>,
+) -> Option<MdFileTail> needs { std.sys.Fs } {
+    if path.is_empty() || max_bytes == 0u64 {
+        return .None
+    }
+    let opened: Result<std.os.Fd, ()> = try {
+        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    let .Ok(fd) = move opened else {
+        return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st_res: Result<std.sys.Stat, ()> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    let .Ok(info) = st_res else {
+        return .None
+    }
+    if info.kind != std.sys.FileKind.File {
+        return .None
+    }
+    if skip_if_unchanged is .Some(prev) && prev == info {
+        return .None
+    }
+    if info.len == 0u64 {
+        return .Some(MdFileTail { bytes: Vec.new<u8>(), truncated: false })
+    }
+    let truncated: bool = info.len > max_bytes
+    let start: u64 = if truncated { info.len - max_bytes } else { 0u64 }
+    let want: u64 = info.len - start
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    let read_res: Result<u64, ()> = try {
+        .Ok(std.sys.Fs.read_at(fd, start, want, mut buf)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    if read_res is .Err(_) {
+        return .None
+    }
+    .Some(MdFileTail { bytes: std.bytes.Bytes.into_vec(move buf), truncated: truncated })
+}
+
+priv fn md_read_last_log_line_from_file(
+    path: str,
+    skip_if_unchanged: Option<std.sys.Stat>,
+) -> str needs { std.sys.Fs } {
+    let .Some(tail) = md_read_file_tail_bytes(path, MC_DRIVER_LOG_TAIL_MAX_BYTES, skip_if_unchanged) else {
+        return ""
+    }
+    mc_driver_last_log_line(tail.bytes.view_of(), tail.truncated)
+}
+
+priv fn md_read_last_log_line(logs: MdLaunchLogs) -> str needs { std.sys.Fs } {
+    if logs.game_dir.len() > 0u64 {
+        let latest: str = pjoin(pjoin(logs.game_dir, "logs"), "latest.log")
+        let line: str = md_read_last_log_line_from_file(latest, logs.prev_latest)
+        if line.len() > 0u64 {
+            return line
+        }
+    }
+    let out_line: str = md_read_last_log_line_from_file(logs.stdout_log, .None)
+    if out_line.len() > 0u64 {
+        return out_line
+    }
+    md_read_last_log_line_from_file(logs.stderr_log, .None)
+}
+
+priv fn md_format_early_exit_label(
+    reason: str,
+    code_txt: str,
+    lived_ms: u64,
+    last_log_line: str,
+) -> str {
+    let lived_txt: str = md_format_duration_s(lived_ms)
+    let clean_line: str = mc_driver_last_log_line(last_log_line, false)
+    if clean_line.len() > 0u64 {
+        "${reason}: ${code_txt} after ${lived_txt}, last log line: ${clean_line}"
+    } else {
+        "${reason}: ${code_txt} after ${lived_txt}, no log output"
+    }
+}
+
+/// Formats an early-exit diagnostic message naming the exit code (or `unknown exit code` when
+/// `.None`), process lifetime in seconds, and the sanitized last non-empty log line (or
+/// `no log output` when missing or empty).
+pub fn mc_driver_format_early_exit(
+    reason: str,
+    exit_code: Option<i64>,
+    lived_ms: u64,
+    last_log_line: str,
+) -> str {
+    let code_txt: str = match exit_code {
+        .Some(code) => "code ${code}",
+        .None => "unknown exit code",
+    }
+    md_format_early_exit_label(reason, code_txt, lived_ms, last_log_line)
+}
+
+priv fn md_format_early_exit_status(
+    reason: str,
+    status: MdChildExit,
+    lived_ms: u64,
+    last_log_line: str,
+) -> str {
+    match status {
+        .Code { code } => mc_driver_format_early_exit(reason, .Some(code), lived_ms, last_log_line),
+        .Unknown => mc_driver_format_early_exit(reason, .None, lived_ms, last_log_line),
+        .Killed => md_format_early_exit_label(reason, "unknown exit code (still running; killed)", lived_ms, last_log_line),
+    }
+}
+
+priv fn md_format_start_failure(
+    msg: str,
+    status: MdChildExit,
+    lived_ms: u64,
+    last_log_line: str,
+    crash_note: str,
+) -> str {
+    let base: str = if msg.starts_with(MC_DRIVER_EARLY_EXIT_PREFIX) {
+        md_format_early_exit_status(msg, status, lived_ms, last_log_line)
+    } else {
+        let suf: str = match status {
+            .Code { code } => " (exit=${code})",
+            .Unknown => " (exit=unknown)",
+            .Killed => " (killed)",
+        }
+        "${msg}${suf}"
+    }
+    if crash_note.len() > 0u64 {
+        "${base} | ${crash_note}"
+    } else {
+        base
+    }
+}
+
+priv fn md_finish_failed_start(
+    move child: std.sys.PipeChild,
+    self_pid: u64,
+    t_launch: u64,
+    msg: str,
+    logs: MdLaunchLogs,
+    out_dir: str,
+) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let (status, _wait_ms) = md_wait_or_kill_child_status(move child, self_pid, 1000u64)
+    let lived_ms: u64 = e2e_elapsed_ms(t_launch, std.sys.Clock.now())
+    let last_line: str = if msg.starts_with(MC_DRIVER_EARLY_EXIT_PREFIX) {
+        md_read_last_log_line(logs)
+    } else {
+        ""
+    }
+    let crash_note: str = md_preserve_crash_logs(logs.game_dir, out_dir)
+    (md_format_start_failure(msg, status, lived_ms, last_line, crash_note), lived_ms)
+}
+
 /// Formats the early-abort message when the spawned Minecraft JVM exits mid-scenario.
 pub fn mc_driver_format_child_died(pid: u64, skipped: u64, log_tail: str) -> str {
     let base: str = "Minecraft JVM (pid=${pid}) exited unexpectedly mid-scenario; aborted ${skipped} remaining step(s)"
@@ -3666,7 +4017,11 @@ priv fn md_run_scenarios_live(
     let out_dir: str = if opts.out_dir.len() > 0u64 { opts.out_dir.clone() } else { pjoin(plan.game_dir, "captures") }
     let _mk_out: bool = fs_mkdir_all(out_dir)
 
-    let child1: std.sys.PipeChild = match md_spawn_minecraft(plan, pjoin(plan.game_dir, "stdout.log"), pjoin(plan.game_dir, "stderr.log")) {
+    let stdout1: str = pjoin(plan.game_dir, "stdout.log")
+    let stderr1: str = pjoin(plan.game_dir, "stderr.log")
+    let prev_latest1: Option<std.sys.Stat> = md_stat_latest_log(plan.game_dir)
+    let t_launch1: u64 = std.sys.Clock.now()
+    let child1: std.sys.PipeChild = match md_spawn_minecraft(plan, stdout1, stderr1) {
         .Ok(c) => move c,
         .Err(msg) => {
             let fi: u64 = 0u64
@@ -3681,10 +4036,13 @@ priv fn md_run_scenarios_live(
     let ctrl1: ControlInfo = match md_wait_for_scenario_start(plan, child1.pid().to_u64(), opts.timeout_sec) {
         .Ok(c) => move c,
         .Err(msg) => {
-            let (rc_opt, _e) = md_wait_or_kill_child(move child1, self_pid, 1000u64)
-            let suf: str = match rc_opt { .Some(c) => " (exit=${c})", .None => " (killed)" }
-            let crash_note: str = md_preserve_crash_logs(plan.game_dir, opts.out_dir)
-            let det: str = if crash_note.len() > 0u64 { "${msg}${suf} | ${crash_note}" } else { "${msg}${suf}" }
+            let logs1: MdLaunchLogs = MdLaunchLogs {
+                game_dir: plan.game_dir.clone()
+                stdout_log: stdout1
+                stderr_log: stderr1
+                prev_latest: prev_latest1
+            }
+            let (det, _lived1_ms) = md_finish_failed_start(move child1, self_pid, t_launch1, msg, logs1, opts.out_dir)
             let el: u64 = e2e_elapsed_ms(t_boot, std.sys.Clock.now())
             let fi: u64 = 0u64
             while fi < items.len() {
@@ -3991,8 +4349,15 @@ priv fn md_run_scenarios_live(
         st.logs_dirty = true
         st.events_dirty = true
         st.bench_dirty = true
+        let stdout2: str = pjoin(plan.game_dir, "stdout_relaunch.log")
+        let stderr2: str = pjoin(plan.game_dir, "stderr_relaunch.log")
+        let prev_latest2: Option<std.sys.Stat> = md_stat_latest_log(plan.game_dir)
+        let t_launch2: u64 = std.sys.Clock.now()
         let child2_res: Result<std.sys.PipeChild, str> = match md_stage_audio_wav_for_launch(opts.audio_wav, plan.game_dir, 1u32) {
-            .Ok(audio_env2) => md_spawn_minecraft_with_audio(plan, audio_env2.view_of(), pjoin(plan.game_dir, "stdout_relaunch.log"), pjoin(plan.game_dir, "stderr_relaunch.log")),
+            .Ok(audio_env2) => {
+                t_launch2 = std.sys.Clock.now()
+                md_spawn_minecraft_with_audio(plan, audio_env2.view_of(), stdout2, stderr2)
+            },
             .Err(msg) => .Err(move msg),
         }
         match move child2_res {
@@ -4035,10 +4400,16 @@ priv fn md_run_scenarios_live(
                         md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
                     },
                     .Err(msg) => {
-                        let _w2: (Option<i64>, u64) = md_wait_or_kill_child(move child2, self_pid, 1000u64)
-                        let rmsg: str = "relaunch: ${msg}"
+                        let logs2: MdLaunchLogs = MdLaunchLogs {
+                            game_dir: plan.game_dir.clone()
+                            stdout_log: stdout2
+                            stderr_log: stderr2
+                            prev_latest: prev_latest2
+                        }
+                        let (det2, lived2_ms) = md_finish_failed_start(move child2, self_pid, t_launch2, msg, logs2, opts.out_dir)
+                        let rmsg: str = "relaunch: ${det2}"
                         failures.push(rmsg.clone())
-                        results.push(E2eStepResult { index: idx, kind: "lifecycle", label: "launch_2", ok: false, status: 0u32, elapsed_ms: 0u64, detail: move rmsg })
+                        results.push(E2eStepResult { index: idx, kind: "lifecycle", label: "launch_2", ok: false, status: 0u32, elapsed_ms: lived2_ms, detail: move rmsg })
                         idx += 1u64
                     },
                 }
