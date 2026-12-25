@@ -12,64 +12,20 @@ import {
 } from "../data/releaseData";
 import type { OsId } from "../data/siteData";
 import { highlightCode } from "../lib/highlight";
+import {
+  LAUNCHER_DOWNLOAD_BASE,
+  LAUNCHER_FEED_URL,
+  LAUNCHER_PLATFORMS,
+  LAUNCHER_RELEASES_URL,
+  detectDesktopOs,
+  formatLauncherMeta,
+  parseLauncherRelease,
+  type LauncherRelease,
+} from "../lib/launcherFeed";
 import { Link } from "../lib/router";
 
 type QuickTab = "cli" | "agent";
 type AgentSub = "prompt" | "mcp";
-type LauncherTarget = "windows-x86_64" | "macos-arm64" | "linux-x86_64";
-
-interface LauncherPlatform {
-  os: OsId;
-  target: LauncherTarget;
-  label: string;
-  cta: string;
-}
-
-interface LauncherRelease {
-  version: string;
-  sizes: Partial<Record<LauncherTarget, number>>;
-}
-
-const LAUNCHER_FEED_URL = "https://update.marrowmc.com/release/marrow/desktop/stable.json";
-const LAUNCHER_DOWNLOAD_BASE = "https://update.marrowmc.com/download";
-const LAUNCHER_RELEASES_URL = "https://github.com/MarrowMC/launcher/releases";
-const LAUNCHER_FALLBACK_META = "Windows, macOS (Apple Silicon), and Linux";
-const LAUNCHER_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-const MAX_LAUNCHER_BYTES = 10 * 1024 * 1024 * 1024;
-
-const LAUNCHER_PLATFORMS: readonly LauncherPlatform[] = [
-  { os: "win", target: "windows-x86_64", label: "Windows", cta: "Download for Windows" },
-  { os: "mac", target: "macos-arm64", label: "macOS", cta: "Download for macOS" },
-  { os: "linux", target: "linux-x86_64", label: "Linux", cta: "Download for Linux" },
-];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseLauncherRelease(payload: unknown): LauncherRelease | null {
-  if (!isRecord(payload) || !isRecord(payload.release)) return null;
-  const { version, downloads } = payload.release;
-  if (typeof version !== "string" || version.length > 32 || !LAUNCHER_VERSION_RE.test(version)) {
-    return null;
-  }
-  if (!isRecord(downloads)) return null;
-  const sizes: Partial<Record<LauncherTarget, number>> = {};
-  for (const platform of LAUNCHER_PLATFORMS) {
-    if (!Object.prototype.hasOwnProperty.call(downloads, platform.target)) continue;
-    const entry = downloads[platform.target];
-    if (!isRecord(entry)) continue;
-    const size = entry.size;
-    if (typeof size === "number" && Number.isFinite(size) && size > 0 && size <= MAX_LAUNCHER_BYTES) {
-      sizes[platform.target] = size;
-    }
-  }
-  return { version, sizes };
-}
-
-function formatSizeMb(bytes: number): string {
-  return Math.max(0.1, bytes / (1024 * 1024)).toFixed(1);
-}
 
 const QUICK_TABS: readonly { id: QuickTab; label: string }[] = [
   { id: "cli", label: "CLI" },
@@ -121,17 +77,17 @@ function moveIdx(key: string, idx: number, len: number): number | null {
 export function DownloadPage() {
   const uid = useId();
   const [tab, setTab] = useState<QuickTab>("cli");
-  const [os, setOs] = useState<OsId>("win");
+  const [launcherOs, setLauncherOs] = useState<OsId>("win");
+  const [cliOs, setCliOs] = useState<OsId>("win");
   const [agentSub, setAgentSub] = useState<AgentSub>("prompt");
   const [launcherRelease, setLauncherRelease] = useState<LauncherRelease | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const subRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
-    const ua = navigator.userAgent.toLowerCase();
-    if (ua.includes("mac")) setOs("mac");
-    else if (ua.includes("linux")) setOs("linux");
-    else setOs("win");
+    const detected = detectDesktopOs(navigator.userAgent, navigator.maxTouchPoints);
+    setLauncherOs(detected);
+    setCliOs(detected);
   }, []);
 
   useEffect(() => {
@@ -149,16 +105,12 @@ export function DownloadPage() {
     return () => controller.abort();
   }, []);
 
-  const activeLauncher = LAUNCHER_PLATFORMS.find((p) => p.os === os) ?? LAUNCHER_PLATFORMS[0];
+  const activeLauncher = LAUNCHER_PLATFORMS.find((p) => p.os === launcherOs) ?? LAUNCHER_PLATFORMS[0];
   const otherLaunchers = LAUNCHER_PLATFORMS.filter((p) => p.os !== activeLauncher.os);
-  const activeSize = launcherRelease?.sizes[activeLauncher.target];
-  const launcherMeta =
-    launcherRelease && activeSize !== undefined
-      ? `v${launcherRelease.version} · ${formatSizeMb(activeSize)} MB`
-      : LAUNCHER_FALLBACK_META;
+  const launcherMeta = formatLauncherMeta(launcherRelease, activeLauncher.target);
 
   const mc = LATEST_STABLE?.mc ?? RUNTIME_MC;
-  const cmd = useMemo(() => quickCmd(tab, os, agentSub, mc), [tab, os, agentSub, mc]);
+  const cmd = useMemo(() => quickCmd(tab, cliOs, agentSub, mc), [tab, cliOs, agentSub, mc]);
   const cmdHtml = useMemo(() => {
     if (tab === "agent" && agentSub === "prompt") return null;
     if (tab === "agent" && agentSub === "mcp") return highlightCode(cmd, "json");
@@ -179,7 +131,7 @@ export function DownloadPage() {
     if (next === null) return;
     e.preventDefault();
     if (tab === "agent") setAgentSub(AGENT_OPTIONS[next].id);
-    else setOs(OS_OPTIONS[next].id);
+    else setCliOs(OS_OPTIONS[next].id);
     subRefs.current[next]?.focus();
   };
 
@@ -218,6 +170,8 @@ export function DownloadPage() {
                   key={p.target}
                   className="dl-text-link"
                   href={`${LAUNCHER_DOWNLOAD_BASE}/${p.target}`}
+                  aria-label={p.ariaLabel}
+                  title={p.title}
                 >
                   {p.label}
                 </a>
@@ -227,12 +181,13 @@ export function DownloadPage() {
                 href={LAUNCHER_RELEASES_URL}
                 target="_blank"
                 rel="noopener noreferrer"
+                aria-label="Marrow Launcher releases on GitHub"
               >
                 Releases
               </a>
             </span>
           </div>
-          {os === "mac" ? (
+          {launcherOs === "mac" ? (
             <p className="dl-launcher-note">
               macOS 15+, Apple Silicon (.app.zip). Unsigned preview: open via Privacy &amp; Security, or run:{" "}
               <code>xattr -dr com.apple.quarantine /Applications/Marrow.app</code>
@@ -282,7 +237,7 @@ export function DownloadPage() {
                   aria-label={tab === "agent" ? "Agent format" : "Operating system"}
                 >
                   {subItems.map((opt, idx) => {
-                    const selected = tab === "agent" ? agentSub === opt.id : os === opt.id;
+                    const selected = tab === "agent" ? agentSub === opt.id : cliOs === opt.id;
                     return (
                       <button
                         key={opt.id}
@@ -297,7 +252,7 @@ export function DownloadPage() {
                         data-active={selected || undefined}
                         onClick={() => {
                           if (tab === "agent") setAgentSub(opt.id as AgentSub);
-                          else setOs(opt.id as OsId);
+                          else setCliOs(opt.id as OsId);
                         }}
                         onKeyDown={(e) => onSubKey(e, idx)}
                       >

@@ -56,6 +56,7 @@
 .cat-page .mc-row-sub,
 .cat-page .param-k,
 .mc-modal-sub,
+.mc-modal-note,
 .mc-modal-foot {
   -webkit-font-smoothing: antialiased;
 }
@@ -1858,12 +1859,10 @@ button.mc-row[aria-pressed="true"] {
 
 .mc-modal-note {
   margin: 0;
-  padding: 10px 12px;
   font-size: 13px;
   line-height: 1.45;
   color: var(--mc-ink-2);
-  background: rgba(255, 255, 255, 0.04);
-  border-left: 2px solid var(--mc-panel-hi);
+  text-wrap: pretty;
 }
 
 .mc-modal-list {
@@ -1993,7 +1992,8 @@ button.mc-row[aria-pressed="true"] {
 .dl-launcher-links {
   display: inline-flex;
   align-items: center;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 6px 14px;
   flex-shrink: 0;
 }
 
@@ -2016,7 +2016,7 @@ button.mc-row[aria-pressed="true"] {
   max-width: 100%;
   margin-top: 2px;
   font-family: var(--font-mono);
-  font-size: 0.88em;
+  font-size: 12px;
   color: #e4e4df;
   background: rgba(255, 255, 255, 0.06);
   padding: 1px 5px;
