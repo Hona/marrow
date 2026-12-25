@@ -489,7 +489,8 @@ priv fn fuse_insert_mcnt_name(
     }
 }
 
-/// Collects all registered `ns:id` content identifiers from a merged `MCNT` section.
+/// Collects all registered `ns:id` content identifiers from a merged `MCNT` section,
+/// including custom `GameEvent` entries in the trailing `MEXT`/`MGEV` sub-table.
 priv fn fuse_collect_mcnt_ids(mcnt_bytes: [u8]) -> Map<str, bool> {
     let out: Map<str, bool> = Map.new<str, bool>()
     if mcnt_bytes.len() == 0u64 {
@@ -590,6 +591,14 @@ priv fn fuse_collect_mcnt_ids(mcnt_bytes: [u8]) -> Map<str, bool> {
     let n_dim: u32 = content.ContentPackView.count(view, content.TBL_DIMENSION)
     while i < n_dim {
         if content.dimension_at(mcnt_bytes, i) is .Some(d) {
+            fuse_insert_mcnt_name(view, mcnt_bytes, d.name_off, d.name_len, mut out)
+        }
+        i += 1u32
+    }
+    i = 0u32
+    let n_gev: u32 = content.ContentPackView.game_event_count(view)
+    while i < n_gev {
+        if content.ContentPackView.game_event_at(view, mcnt_bytes, i) is .Some(d) {
             fuse_insert_mcnt_name(view, mcnt_bytes, d.name_off, d.name_len, mut out)
         }
         i += 1u32
@@ -1805,5 +1814,106 @@ test "cli_fuse_and_check_data_diag_and_timings_164_165" {
         assert js.contains("\"asset_data_dirs\":[")
         assert js.contains("demo/big.blood")
         assert js.contains("assets/demo/textures")
+    }
+}
+
+test "cli_fuse_mgev_game_event_tag_validation_785" {
+    // 1. MEXT/MGEV-only MCNT pack registers custom GameEvent IDs with no fixed-table entries.
+    let cp: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    cp.add_game_event("artifacts", "fart", 16u16, 3u8)
+    cp.add_game_event("artifacts", "silent_ping", 8u16, 0u8)
+    let .Ok { value: mcnt } = content.ContentPackBuilder.finish_checked(move cp) else {
+        assert false
+        return
+    }
+    assert fuse_mcnt_total_records(mcnt.view_of()) == 2u64
+
+    let known: Map<str, bool> = fuse_collect_mcnt_ids(mcnt.view_of())
+    assert known.contains("artifacts:fart")
+    assert known.contains("artifacts:silent_ping")
+    assert !known.contains("artifacts:missing_event")
+
+    // 2. Registered MGEV entries, vanilla IDs, #tag refs, and optional entries pass silently;
+    //    genuinely unregistered required game_event entries and malformed tags still warn.
+    let staged: Vec<StagedTagCheck> = [
+        StagedTagCheck {
+            path: "data/minecraft/tags/game_event/vibrations.json"
+            raw: std.bytes.of_str("{\"values\":[\"minecraft:step\",\"#minecraft:vibrations\",\"artifacts:fart\",{\"id\":\"artifacts:silent_ping\",\"required\":true},{\"id\":\"other:opt_event\",\"required\":false}]}")
+        },
+        StagedTagCheck {
+            path: "data/minecraft/tags/game_event/warden_can_listen.json"
+            raw: std.bytes.of_str("{\"values\":[\"artifacts:fart\",\"artifacts:missing_event\",{\"id\":\"other:req_missing\",\"required\":true}]}")
+        },
+        StagedTagCheck {
+            path: "data/artifacts/tags/game_event/custom.json"
+            raw: std.bytes.of_str("{\"values\":[\"artifacts:fart\"]}")
+        },
+        StagedTagCheck {
+            path: "data/artifacts/tags/game_event/bad_vals.json"
+            raw: std.bytes.of_str("{\"values\":\"nope\"}")
+        },
+    ]
+    let warns: Vec<str> = Vec.new<str>()
+    assert fuse_run_staged_data_checks(Vec.new<StagedRecipeCheck>(), staged, wire.MC_26_4_1, mcnt.view_of(), mut warns) is .Ok { .. }
+    assert warns.len() == 3u64
+    assert warns[0u64].contains("warden_can_listen.json") && warns[0u64].contains("artifacts:missing_event") && warns[0u64].contains("\"required\": false")
+    assert warns[1u64].contains("warden_can_listen.json") && warns[1u64].contains("other:req_missing") && warns[1u64].contains("\"required\": false")
+    assert warns[2u64].contains("bad_vals.json") && warns[2u64].contains("'values' must be a JSON array")
+
+    // 3. Full fuse path merging two MCNT .clot inputs (one MGEV-only, one with a second MGEV)
+    //    suppresses warnings for registered GameEvents, keeps warnings for typos, and counts MGEV.
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-785-${std.sys.Clock.now()}")
+        defer fs_remove_tree_quiet(base)
+
+        let mod_dir: str = pjoin(base, "artifacts")
+        assert fs_mkdir_all(pjoin(mod_dir, "data/minecraft/tags/game_event"))
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"artifacts\"\n    version: \"0.0.1\"\n    mc: [\"26.4.1\"]\n    side: .Both\n    caps: []\n    hooks: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(mod_dir, "data/minecraft/tags/game_event/vibrations.json"),
+            "{\"values\":[\"artifacts:fart\",\"other:chime\"]}",
+        )
+        assert fs_write_text(
+            pjoin(mod_dir, "data/minecraft/tags/game_event/warden_can_listen.json"),
+            "{\"values\":[\"artifacts:fart\",\"artifacts:typo\"]}",
+        )
+
+        let topo: [u16; 1] = [0u16]
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _: u32 = cb1.add_mod("artifacts", "0.0.1", 2u8, 0u64, 0u64)
+        cb1.set_topo_order(topo)
+        cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 2u32, mcnt.view_of())
+        let clot1: str = pjoin(base, "auto-mcnt-artifacts.clot")
+        assert fs_write_bytes(clot1, pack.ClotBuilder.finish(move cb1).view_of())
+
+        let cp2: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        cp2.add_game_event("other", "chime", 32u16, 15u8)
+        let .Ok { value: mcnt2 } = content.ContentPackBuilder.finish_checked(move cp2) else {
+            assert false
+            return
+        }
+        let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _: u32 = cb2.add_mod("other", "0.0.1", 2u8, 0u64, 0u64)
+        cb2.set_topo_order(topo)
+        cb2.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mcnt2.view_of())
+        let clot2: str = pjoin(base, "auto-mcnt-other.clot")
+        assert fs_write_bytes(clot2, pack.ClotBuilder.finish(move cb2).view_of())
+
+        let extra: FuseExtraOptions = fuse_extra_opts_empty()
+        extra.auto_clots.push(clot1)
+        extra.merge_clots.push(clot2)
+        let run: FuseRunResult = fuse_mods_from_dir_with_outputs(
+            mod_dir, "", "26.4.1", false, false, extra, Vec.new<str>(),
+        )
+        assert run.summary.err.len() == 0u64
+        assert inspect_clot_metrics(run.summary.image.view_of()).mcnt == 3u64
+        assert run.warnings.len() == 1u64
+        assert run.warnings[0u64].contains("warden_can_listen.json")
+        assert run.warnings[0u64].contains("artifacts:typo")
+        assert !run.warnings[0u64].contains("artifacts:fart")
+        assert !run.warnings[0u64].contains("other:chime")
     }
 }
