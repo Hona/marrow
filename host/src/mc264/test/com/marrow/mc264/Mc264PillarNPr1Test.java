@@ -106,7 +106,7 @@ public final class Mc264PillarNPr1Test {
         check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_CREATIVE_TAB_SET_STACKS), "600 is client sync op");
         check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT), "603 is client sync op");
         check(!ClientMediaCodec.isClientSyncOp(599), "599 outside");
-        check(!ClientMediaCodec.isClientSyncOp(604), "604 unassigned");
+        check(!ClientMediaCodec.isClientSyncOp(607), "607 unassigned");
 
         check(ClientMediaCodec.isValidStackFlags(0), "stack flags 0");
         check(ClientMediaCodec.isValidStackFlags(ClientMediaCodec.CREATIVE_TAB_STACK_PARENT_ONLY), "parent only");

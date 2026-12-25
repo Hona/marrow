@@ -1,0 +1,461 @@
+namespace marrow
+
+// Async pre-HUD world framebuffer RGBA8 readback (`Gpu.capture_world_request` / `capture_world_poll`),
+// dynamic `Gpu` RGBA8 texture blitting in 2D UI (`Ui.draw_gpu_tex`), and per-mod-slot look-sensitivity
+// scaling (`Gpu.set_look_sensitivity_scale`).
+
+/// `Gpu.capture_world_request` stage: after `renderLevel`, `world_item_draw`, and `post_pass`; strictly pre-hand and pre-HUD.
+pub const CAPTURE_STAGE_WORLD_POST: u32 = 0u32
+
+/// `Gpu.capture_world_request` crop mode: full framebuffer (aspect-preserving downsample to `<= max_w x max_h`).
+pub const CAPTURE_CROP_FULL: u32 = 0u32
+/// `Gpu.capture_world_request` crop mode: centered square of side `min(fb_w, fb_h)`.
+pub const CAPTURE_CROP_CENTER_SQUARE: u32 = 1u32
+
+/// `Gpu.capture_world_request` flag: also hide the first-person hand on the capture frame.
+pub const CAPTURE_FLAG_HIDE_HAND: u32 = 1u32 << 0u32
+/// `Gpu.capture_world_request` flag: hide the targeted block outline while the capture is queued.
+pub const CAPTURE_FLAG_HIDE_OUTLINE: u32 = 1u32 << 1u32
+/// `Gpu.capture_world_request` flag: marks a single-frame pose capture (paired with `Gpu.set_detached_camera`).
+pub const CAPTURE_FLAG_SINGLE_FRAME_POSE: u32 = 1u32 << 2u32
+/// Bitmask of all valid `Gpu.capture_world_request` flags.
+pub const CAPTURE_FLAG_MASK: u32 = CAPTURE_FLAG_HIDE_HAND | CAPTURE_FLAG_HIDE_OUTLINE | CAPTURE_FLAG_SINGLE_FRAME_POSE
+
+/// Maximum output width or height in pixels (`1024 x 1024 x 4 = 4 MiB` RGBA8).
+pub const CAPTURE_MAX_DIM: u32 = 1024u32
+/// Byte length of the `(width: u32, height: u32)` LE header written by `Gpu.capture_world_poll`.
+pub const CAPTURE_HDR_BYTES: u64 = 8u64
+/// Maximum total payload byte length returned by `Gpu.capture_world_poll` (`8 + 1024 * 1024 * 4`).
+pub const CAPTURE_MAX_PAYLOAD_BYTES: u64 = 8u64 + 1024u64 * 1024u64 * 4u64
+/// Maximum concurrent queued/in-flight/unconsumed captures per mod slot.
+pub const CAPTURE_MAX_IN_FLIGHT_PER_SLOT: u32 = 2u32
+/// Maximum concurrent tracked captures across all mod slots.
+pub const CAPTURE_MAX_IN_FLIGHT_TOTAL: u32 = 8u32
+/// Fixed wire byte length of an `OP_GPU_CAPTURE_WORLD_REQUEST` request.
+pub const CAPTURE_REQ_WIRE_BYTES: u64 = 20u64
+/// Fixed wire byte length of an `OP_GPU_CAPTURE_WORLD_POLL` request.
+pub const CAPTURE_POLL_REQ_WIRE_BYTES: u64 = 16u64
+
+/// `Gpu.capture_world_poll` error: unknown, wrong-owner, already consumed, or cancelled request.
+pub const CAPTURE_ERR_NOT_FOUND: i64 = -1i64
+/// `Gpu.capture_world_poll` error: GPU or unsupported framebuffer format failure.
+pub const CAPTURE_ERR_FAILED: i64 = -2i64
+/// `Gpu.capture_world_poll` error: request expired before completion or consumption.
+pub const CAPTURE_ERR_EXPIRED: i64 = -3i64
+/// `Gpu.capture_world_poll` error: `out_rgba` is non-empty and smaller than required (not consumed).
+pub const CAPTURE_ERR_TOO_SMALL: i64 = -4i64
+
+/// `Ui.draw_gpu_tex` flag: use bilinear sampling instead of the default crisp nearest-neighbor filter.
+pub const UI_GPU_TEX_FLAG_LINEAR: u32 = 1u32 << 0u32
+/// Bitmask of all valid `Ui.draw_gpu_tex` flags.
+pub const UI_GPU_TEX_FLAG_MASK: u32 = UI_GPU_TEX_FLAG_LINEAR
+/// Fixed wire byte length of an `OP_UI_DRAW_GPU_TEX` request.
+pub const UI_DRAW_GPU_TEX_REQ_WIRE_BYTES: u64 = 44u64
+
+/// Minimum accepted `Gpu.set_look_sensitivity_scale` multiplier.
+pub const LOOK_SENS_MIN: f32 = 0.01f32
+/// Maximum accepted `Gpu.set_look_sensitivity_scale` multiplier.
+pub const LOOK_SENS_MAX: f32 = 4.0f32
+
+/// Returns `true` when `Gpu.capture_world_request` arguments are valid.
+@budget(max_heap_allocs: 0)
+pub fn capture_world_req_valid(stage: u32, crop_mode: u32, max_w: u32, max_h: u32, flags: u32) -> bool {
+    stage == CAPTURE_STAGE_WORLD_POST
+        && (crop_mode == CAPTURE_CROP_FULL || crop_mode == CAPTURE_CROP_CENTER_SQUARE)
+        && max_w >= 1u32 && max_w <= CAPTURE_MAX_DIM
+        && max_h >= 1u32 && max_h <= CAPTURE_MAX_DIM
+        && (flags & (~CAPTURE_FLAG_MASK)) == 0u32
+}
+
+/// Encodes a 20-byte `OP_GPU_CAPTURE_WORLD_REQUEST` payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_capture_world_req(
+    mut out: [u8],
+    stage: u32,
+    crop_mode: u32,
+    max_w: u32,
+    max_h: u32,
+    flags: u32,
+) -> bool {
+    if out.len() < CAPTURE_REQ_WIRE_BYTES || !capture_world_req_valid(stage, crop_mode, max_w, max_h, flags) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, stage)
+    wire.put_u32_le(mut out, 4u64, crop_mode)
+    wire.put_u32_le(mut out, 8u64, max_w)
+    wire.put_u32_le(mut out, 12u64, max_h)
+    wire.put_u32_le(mut out, 16u64, flags)
+    true
+}
+
+/// Decodes a 20-byte `OP_GPU_CAPTURE_WORLD_REQUEST` payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_capture_world_req(src: [u8]) -> Option<(u32, u32, u32, u32, u32)> {
+    if src.len() != CAPTURE_REQ_WIRE_BYTES {
+        return .None
+    }
+    let stage: u32 = wire.get_u32_le(src, 0u64)
+    let crop_mode: u32 = wire.get_u32_le(src, 4u64)
+    let max_w: u32 = wire.get_u32_le(src, 8u64)
+    let max_h: u32 = wire.get_u32_le(src, 12u64)
+    let flags: u32 = wire.get_u32_le(src, 16u64)
+    if !capture_world_req_valid(stage, crop_mode, max_w, max_h, flags) {
+        return .None
+    }
+    .Some((stage, crop_mode, max_w, max_h, flags))
+}
+
+/// Decodes and validates the 8-byte `(width, height)` LE header of a `Gpu.capture_world_poll` buffer,
+/// verifying `buf` holds at least `8 + width * height * 4` bytes.
+@budget(max_heap_allocs: 0)
+pub fn decode_capture_header(buf: [u8]) -> Option<(u32, u32)> {
+    if buf.len() < CAPTURE_HDR_BYTES {
+        return .None
+    }
+    let w: u32 = wire.get_u32_le(buf, 0u64)
+    let h: u32 = wire.get_u32_le(buf, 4u64)
+    if w == 0u32 || h == 0u32 || w > CAPTURE_MAX_DIM || h > CAPTURE_MAX_DIM {
+        return .None
+    }
+    let need: u64 = CAPTURE_HDR_BYTES + w.to_u64() * h.to_u64() * 4u64
+    if buf.len() < need {
+        return .None
+    }
+    .Some((w, h))
+}
+
+/// Returns `true` when `scale` is finite and within `[LOOK_SENS_MIN, LOOK_SENS_MAX]` (`[0.01, 4.0]`).
+@budget(max_heap_allocs: 0)
+pub fn look_sensitivity_valid(scale: f32) -> bool {
+    std.f32.is_finite(scale) && scale >= LOOK_SENS_MIN && scale <= LOOK_SENS_MAX
+}
+
+/// Returns `true` when normalized UV coordinates are finite and in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn gpu_tex_uv_valid(u0: f32, v0: f32, u1: f32, v1: f32) -> bool {
+    std.f32.is_finite(u0) && u0 >= 0.0f32 && u0 <= 1.0f32
+        && std.f32.is_finite(v0) && v0 >= 0.0f32 && v0 <= 1.0f32
+        && std.f32.is_finite(u1) && u1 >= 0.0f32 && u1 <= 1.0f32
+        && std.f32.is_finite(v1) && v1 >= 0.0f32 && v1 <= 1.0f32
+}
+
+/// Encodes a 44-byte `OP_UI_DRAW_GPU_TEX` request into `out[0..44]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_ui_draw_gpu_tex_req(
+    mut out: [u8],
+    tex_id: u32,
+    dst: Rect,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    tint_rgba: u32,
+    flags: u32,
+) -> bool {
+    if out.len() < UI_DRAW_GPU_TEX_REQ_WIRE_BYTES
+        || tex_id == 0u32 || tex_id > GPU_STREAM_MAX_HANDLE
+        || (flags & (~UI_GPU_TEX_FLAG_MASK)) != 0u32
+        || !rect_is_finite(dst) || !(dst.w > 0.0f32) || !(dst.h > 0.0f32)
+        || !gpu_tex_uv_valid(u0, v0, u1, v1)
+    {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, tex_id)
+    wire.put_u32_le(mut out, 4u64, flags)
+    wire.put_u32_le(mut out, 8u64, tint_rgba)
+    wire.put_f32_le(mut out, 12u64, dst.x)
+    wire.put_f32_le(mut out, 16u64, dst.y)
+    wire.put_f32_le(mut out, 20u64, dst.w)
+    wire.put_f32_le(mut out, 24u64, dst.h)
+    wire.put_f32_le(mut out, 28u64, u0)
+    wire.put_f32_le(mut out, 32u64, v0)
+    wire.put_f32_le(mut out, 36u64, u1)
+    wire.put_f32_le(mut out, 40u64, v1)
+    true
+}
+
+/// Decodes a 44-byte `OP_UI_DRAW_GPU_TEX` request.
+@budget(max_heap_allocs: 0)
+pub fn decode_ui_draw_gpu_tex_req(src: [u8]) -> Option<(u32, Rect, f32, f32, f32, f32, u32, u32)> {
+    if src.len() != UI_DRAW_GPU_TEX_REQ_WIRE_BYTES {
+        return .None
+    }
+    let tex_id: u32 = wire.get_u32_le(src, 0u64)
+    let flags: u32 = wire.get_u32_le(src, 4u64)
+    let tint_rgba: u32 = wire.get_u32_le(src, 8u64)
+    let dst: Rect = Rect {
+        x: wire.get_f32_le(src, 12u64),
+        y: wire.get_f32_le(src, 16u64),
+        w: wire.get_f32_le(src, 20u64),
+        h: wire.get_f32_le(src, 24u64),
+    }
+    let u0: f32 = wire.get_f32_le(src, 28u64)
+    let v0: f32 = wire.get_f32_le(src, 32u64)
+    let u1: f32 = wire.get_f32_le(src, 36u64)
+    let v1: f32 = wire.get_f32_le(src, 40u64)
+    if tex_id == 0u32 || tex_id > GPU_STREAM_MAX_HANDLE
+        || (flags & (~UI_GPU_TEX_FLAG_MASK)) != 0u32
+        || !rect_is_finite(dst) || !(dst.w > 0.0f32) || !(dst.h > 0.0f32)
+        || !gpu_tex_uv_valid(u0, v0, u1, v1)
+    {
+        return .None
+    }
+    .Some((tex_id, dst, u0, v0, u1, v1, tint_rgba, flags))
+}
+
+// ---------------------------------------------------------------------------
+// SimHost in-memory state
+// ---------------------------------------------------------------------------
+
+/// One simulated world-capture entry tracked by `SimHost`.
+pub struct SimCaptureEntry {
+    /// Unique non-zero request ID.
+    pub req_id: u64
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Requested `CAPTURE_CROP_*` mode.
+    pub crop_mode: u32
+    /// Requested maximum width.
+    pub max_w: u32
+    /// Requested maximum height.
+    pub max_h: u32
+    /// Requested `CAPTURE_FLAG_*` mask.
+    pub flags: u32
+    /// Completed `8 + w * h * 4` payload when ready, or `.None` while pending.
+    pub payload: Option<Vec<u8>>
+}
+
+/// One simulated `Ui.draw_gpu_tex` call recorded by `SimHost`.
+@derive(Copy)
+pub struct SimGpuTexDraw {
+    /// Calling mod slot.
+    pub owner_slot: u32
+    /// 1-based `Gpu` texture handle.
+    pub tex_id: u32
+    /// Destination rectangle in logical GUI pixels.
+    pub dst: Rect
+    /// Source UV bounds `(u0, v0, u1, v1)`.
+    pub uv: (f32, f32, f32, f32)
+    /// `0xRRGGBBAA` tint color.
+    pub tint_rgba: u32
+    /// `UI_GPU_TEX_FLAG_*` mask.
+    pub flags: u32
+}
+
+/// Simulated frame-capture, `Ui.draw_gpu_tex`, and look-sensitivity state on `SimState`.
+pub struct SimFrameCaptureState {
+    /// Next request ID issued by `Gpu.capture_world_request`.
+    pub next_req_id: u64
+    /// Active queued or completed-unconsumed capture requests.
+    pub captures: Vec<SimCaptureEntry>
+    /// Pre-queued deterministic RGBA8 payloads (`8 + w*h*4`) consumed in FIFO order by new requests.
+    pub injected_payloads: Vec<Vec<u8>>
+    /// Recorded `Ui.draw_gpu_tex` calls.
+    pub gpu_tex_draws: Vec<SimGpuTexDraw>
+    /// Per-slot look-sensitivity overrides (`(slot, scale)`).
+    pub look_sens_by_slot: Vec<(u32, f32)>
+    /// Composed multiplicative look-sensitivity scale clamped to `[0.01, 4.0]`.
+    pub look_sensitivity_scale: f32
+}
+
+/// Creates an empty `SimFrameCaptureState`.
+pub fn SimFrameCaptureState.new() -> SimFrameCaptureState {
+    SimFrameCaptureState {
+        next_req_id: 1u64,
+        captures: Vec.new<SimCaptureEntry>(),
+        injected_payloads: Vec.new<Vec<u8>>(),
+        gpu_tex_draws: Vec.new<SimGpuTexDraw>(),
+        look_sens_by_slot: Vec.new<(u32, f32)>(),
+        look_sensitivity_scale: 1.0f32,
+    }
+}
+
+/// Enqueues a deterministic top-down RGBA8 frame (`width * height * 4` bytes) for the next
+/// `Gpu.capture_world_request` (or completes the oldest pending request immediately) in `SimHost`.
+pub fn sim_enqueue_capture_rgba8(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+) -> bool {
+    if width == 0u32 || height == 0u32 || width > CAPTURE_MAX_DIM || height > CAPTURE_MAX_DIM {
+        return false
+    }
+    let need: u64 = width.to_u64() * height.to_u64() * 4u64
+    if rgba.len() != need {
+        return false
+    }
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let buf: Vec<u8> = Vec.filled<u8>(CAPTURE_HDR_BYTES + need, 0u8)
+        let bv: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bv, 0u64, width)
+        wire.put_u32_le(mut bv, 4u64, height)
+        let i: u64 = 0u64
+        while i < need {
+            bv[CAPTURE_HDR_BYTES + i] = rgba[i]
+            i += 1u64
+        }
+        let ci: u64 = 0u64
+        while ci < st.frame_capture.captures.len() {
+            if st.frame_capture.captures[ci].payload is .None {
+                st.frame_capture.captures[ci].payload = .Some(move buf)
+                return true
+            }
+            ci += 1u64
+        }
+        st.frame_capture.injected_payloads.push(move buf)
+        true
+    })
+}
+
+/// Applies `Gpu.capture_world_request` into `fc` for `slot`.
+pub fn sim_capture_world_request_locked(
+    mut fc: SimFrameCaptureState,
+    slot: u32,
+    stage: u32,
+    crop_mode: u32,
+    max_w: u32,
+    max_h: u32,
+    flags: u32,
+) -> u64 {
+    if !capture_world_req_valid(stage, crop_mode, max_w, max_h, flags) {
+        return 0u64
+    }
+    if fc.captures.len() >= CAPTURE_MAX_IN_FLIGHT_TOTAL.to_u64() {
+        return 0u64
+    }
+    let sc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < fc.captures.len() {
+        if fc.captures[i].owner_slot == slot {
+            sc += 1u32
+        }
+        i += 1u64
+    }
+    if sc >= CAPTURE_MAX_IN_FLIGHT_PER_SLOT {
+        return 0u64
+    }
+    let id: u64 = fc.next_req_id
+    fc.next_req_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+    let ready: Option<Vec<u8>> = if fc.injected_payloads.len() > 0u64 {
+        let old: Vec<Vec<u8>> = std.mem.replace<Vec<Vec<u8>>>(mut fc.injected_payloads, Vec.new<Vec<u8>>())
+        let first: Vec<u8> = std.mem.replace<Vec<u8>>(mut old[0u64], Vec.new<u8>())
+        let rest: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(old.len() - 1u64)
+        let ri: u64 = 1u64
+        while ri < old.len() {
+            let item: Vec<u8> = std.mem.replace<Vec<u8>>(mut old[ri], Vec.new<u8>())
+            rest.push(move item)
+            ri += 1u64
+        }
+        fc.injected_payloads = move rest
+        .Some(move first)
+    } else {
+        .None
+    }
+    fc.captures.push(SimCaptureEntry {
+        req_id: id,
+        owner_slot: slot,
+        crop_mode,
+        max_w,
+        max_h,
+        flags,
+        payload: move ready,
+    })
+    id
+}
+
+/// Applies `Gpu.capture_world_poll` into `fc` for `slot`.
+pub fn sim_capture_world_poll_locked(
+    mut fc: SimFrameCaptureState,
+    slot: u32,
+    req_id: u64,
+    mut out_rgba: [u8],
+) -> i64 {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < fc.captures.len() {
+        if fc.captures[i].req_id == req_id && fc.captures[i].owner_slot == slot {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(idx) = found else {
+        return CAPTURE_ERR_NOT_FOUND
+    }
+    let total: u64 = match fc.captures[idx].payload {
+        .None => return 0i64,
+        .Some(p) => p.len(),
+    }
+    if out_rgba.len() == 0u64 {
+        return total.to_i64()
+    }
+    if out_rgba.len() < total {
+        return CAPTURE_ERR_TOO_SMALL
+    }
+    if fc.captures[idx].payload is .Some(p) {
+        let k: u64 = 0u64
+        while k < total {
+            out_rgba[k] = p[k]
+            k += 1u64
+        }
+    }
+    let _rm: Option<SimCaptureEntry> = try { .Some(fc.captures.swap_remove(idx)?) } catch { NotFound { .. } => .None }
+    total.to_i64()
+}
+
+priv fn sim_recompute_look_sens(mut fc: SimFrameCaptureState) {
+    let prod: f64 = 1.0f64
+    let i: u64 = 0u64
+    while i < fc.look_sens_by_slot.len() {
+        prod *= fc.look_sens_by_slot[i].1.to_f64()
+        i += 1u64
+    }
+    if !std.f64.is_finite(prod) {
+        fc.look_sensitivity_scale = 1.0f32
+    } else if prod < LOOK_SENS_MIN.to_f64() {
+        fc.look_sensitivity_scale = LOOK_SENS_MIN
+    } else if prod > LOOK_SENS_MAX.to_f64() {
+        fc.look_sensitivity_scale = LOOK_SENS_MAX
+    } else {
+        fc.look_sensitivity_scale = prod.to_f32()
+    }
+}
+
+/// Applies `Gpu.set_look_sensitivity_scale` into `fc` for `slot` (`1.0` clears the slot override).
+pub fn sim_set_look_sensitivity_locked(mut fc: SimFrameCaptureState, slot: u32, scale: f32) -> bool {
+    if !look_sensitivity_valid(scale) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < fc.look_sens_by_slot.len() {
+        if fc.look_sens_by_slot[i].0 == slot {
+            if scale == 1.0f32 {
+                let _rm: Option<(u32, f32)> = try { .Some(fc.look_sens_by_slot.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            } else {
+                fc.look_sens_by_slot[i] = (slot, scale)
+            }
+            sim_recompute_look_sens(mut fc)
+            return true
+        }
+        i += 1u64
+    }
+    if scale != 1.0f32 {
+        fc.look_sens_by_slot.push((slot, scale))
+        sim_recompute_look_sens(mut fc)
+    }
+    true
+}
+
+/// Clears all simulated captures and look-sensitivity overrides owned by `slot`.
+pub fn sim_frame_capture_clear_slot_locked(mut fc: SimFrameCaptureState, slot: u32) {
+    let i: u64 = 0u64
+    while i < fc.captures.len() {
+        if fc.captures[i].owner_slot == slot {
+            let _rm: Option<SimCaptureEntry> = try { .Some(fc.captures.swap_remove(i)?) } catch { NotFound { .. } => .None }
+        } else {
+            i += 1u64
+        }
+    }
+    let _s: bool = sim_set_look_sensitivity_locked(mut fc, slot, 1.0f32)
+}

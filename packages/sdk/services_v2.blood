@@ -1616,6 +1616,14 @@ pub shareable service Ui {
     /// `wire.SOUND_UI_2D`. Looping and 3D voices auto-stop on pause; all voices auto-stop on
     /// disable, quarantine, unload, world swap, disconnect, and shutdown. Client-only; denied on `.Server` hooks.
     fn play_client_sound_voice(sound_hash: u64, voice_id: u64, source: u8, volume: f32, pitch: f32, flags: u16, pos: Vec3d) -> bool
+    /// Draws a live dynamic RGBA8 texture uploaded or updated via `Gpu.texture_upload_rgba8` /
+    /// `Gpu.texture_write_rgba8` inside `dst` (logical GUI pixels) with normalized UVs in `[0, 1]`,
+    /// `0xRRGGBBAA` `tint_rgba`, and `flags` (`0` = nearest-neighbor default,
+    /// `UI_GPU_TEX_FLAG_LINEAR` = bilinear). Works in both `HOOK_HUD_2D` (`MarrowScreen`, exact
+    /// layer/z-order and `Ui.push_clip` scissor) and `HOOK_HUD_PHASE` (`MHP1`). Requires the calling
+    /// mod slot to own `tex_id` (or have read-only access via `Gpu.resource_share`); returns `false`
+    /// for destroyed, unknown, or cross-slot handles. Client-only; denied on `.Server` hooks.
+    fn draw_gpu_tex(tex_id: u32, dst: Rect, u0: f32, v0: f32, u1: f32, v1: f32, tint_rgba: u32, flags: u32) -> bool
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -2728,6 +2736,26 @@ pub shareable service Gpu {
     /// `set_client_particle_wind` is unchanged and independent. Client-only (`.Render`); returns
     /// `false` on bad arguments and on server, audio, job, or dedicated-server calls.
     fn set_client_particle_wind_field(x0: i32, z0: i32, cell: u32, nx: u32, nz: u32, flow: [f32]) -> bool
+    /// Enqueues an async, fence-polled, pre-HUD `Renderpearl` world framebuffer `RGBA8_UNORM`
+    /// readback (`CAPTURE_STAGE_WORLD_POST`, after `renderLevel`, `world_item_draw`, and `post_pass`,
+    /// strictly before the first-person hand, HUD, chat, and GUI screens). `crop_mode` selects
+    /// `CAPTURE_CROP_FULL` (`0`) or `CAPTURE_CROP_CENTER_SQUARE` (`1`); output is box-downsampled
+    /// preserving aspect ratio into `<= max_w x max_h` (each `1..=1024`). Capped at 2 active
+    /// requests per mod slot (8 total, 16/s rate limit). Returns a non-zero `req_id`, or `0` when
+    /// full, rate-limited, or outside a world. Auto-cancelled on disable, quarantine, unload, world
+    /// swap, disconnect, and shutdown. Client-only; denied on `.Server` hooks.
+    fn capture_world_request(stage: u32, crop_mode: u32, max_w: u32, max_h: u32, flags: u32) -> u64
+    /// Polls a capture started by `Gpu.capture_world_request` without stalling the render thread.
+    /// Returns `0` while pending, a negative `CAPTURE_ERR_*` code on failure/expiry/wrong owner, or
+    /// the total byte count `8 + w * h * 4` when ready. Pass an empty `out_rgba` to probe required
+    /// size without consuming. When `out_rgba.len() >= total`, writes an 8-byte LE `(w: u32, h: u32)`
+    /// header followed by top-down `RGBA8_UNORM` pixels and consumes the buffer. Client-only.
+    fn capture_world_poll(req_id: u64, mut out_rgba: [u8]) -> i64
+    /// Sets the calling mod slot's mouse look-sensitivity multiplier (`[0.01, 4.0]`; `1.0` clears),
+    /// applied in `MouseHandler.turnPlayer` when `INPUT_CAP_LOOK` is not capturing look deltas.
+    /// Composed multiplicatively across active mod slots and clamped to `[0.01, 4.0]`. Auto-reset on
+    /// disable, quarantine, unload, world swap, disconnect, and shutdown. Client-only.
+    fn set_look_sensitivity_scale(scale: f32) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

@@ -892,6 +892,10 @@ pub struct UiContext {
     priv layer_popover_48: std.bytes.Bytes
     priv layer_drag_48: std.bytes.Bytes
     priv layer_tooltip_48: std.bytes.Bytes
+    /// Pre-assembly dynamic `Gpu` texture bindings emitted by `draw_gpu_tex` this frame.
+    priv gpu_tex_binds: Vec<UiGpuTexBind>
+    /// Post-assembly flattened `inst_bytes_48` indices bound to dynamic `Gpu` textures (ascending).
+    pub gpu_tex_spans: Vec<UiGpuTexSpan>
     priv layer_counts: [u32; 5]
     priv layer_stack: [u8; 16]
     priv layer_gens: [u64; 16]
@@ -1133,6 +1137,8 @@ pub fn UiContext.new() -> UiContext {
         layer_popover_48: std.bytes.Bytes.with_capacity(LAYER_AUX_48_INIT_BYTES)
         layer_drag_48: std.bytes.Bytes.with_capacity(LAYER_AUX_48_INIT_BYTES)
         layer_tooltip_48: std.bytes.Bytes.with_capacity(LAYER_AUX_48_INIT_BYTES)
+        gpu_tex_binds: Vec.new<UiGpuTexBind>()
+        gpu_tex_spans: Vec.new<UiGpuTexSpan>()
         layer_counts: [0u32; 5]
         layer_stack: lstack
         layer_gens: lgens
@@ -1698,6 +1704,8 @@ pub fn begin_frame(
     ctx.layer_popover_48.clear()
     ctx.layer_drag_48.clear()
     ctx.layer_tooltip_48.clear()
+    ctx.gpu_tex_binds.clear()
+    ctx.gpu_tex_spans.clear()
     let li: u64 = 0u64
     while li < LAYER_COUNT {
         ctx.layer_counts[li] = 0u32
@@ -2756,6 +2764,139 @@ pub fn assemble_layers_48(mut ctx: UiContext) {
     ctx.inst_bytes_48.push_bytes(ctx.layer_drag_48.view_of())
     ctx.inst_bytes_48.push_bytes(ctx.layer_tooltip_48.view_of())
     ctx.inst_count_48 = (ctx.inst_bytes_48.len() / UI_INSTANCE_48_BYTES).to_u32()
+    ctx.gpu_tex_spans.clear()
+    if ctx.gpu_tex_binds.len() > 0u64 {
+        let c0: u32 = (ctx.layer_bg_48.len() / UI_INSTANCE_48_BYTES).to_u32()
+        let c1: u32 = (ctx.layer_base_48.len() / UI_INSTANCE_48_BYTES).to_u32()
+        let c2: u32 = (ctx.layer_popover_48.len() / UI_INSTANCE_48_BYTES).to_u32()
+        let c3: u32 = (ctx.layer_drag_48.len() / UI_INSTANCE_48_BYTES).to_u32()
+        let bases: [u32; 5] = [0u32, c0, c0 + c1, c0 + c1 + c2, c0 + c1 + c2 + c3]
+        let ly: u8 = 0u8
+        while ly < 5u8 {
+            let base: u32 = bases[ly.to_u64()]
+            let bi: u64 = 0u64
+            while bi < ctx.gpu_tex_binds.len() {
+                let gb: UiGpuTexBind = ctx.gpu_tex_binds[bi]
+                if gb.layer == ly {
+                    let idx: u32 = base + gb.layer_idx
+                    if idx < ctx.inst_count_48 {
+                        ctx.gpu_tex_spans.push(UiGpuTexSpan {
+                            inst_idx: idx,
+                            tex_handle: gb.tex_handle,
+                            linear: gb.linear,
+                        })
+                    }
+                }
+                bi += 1u64
+            }
+            ly += 1u8
+        }
+    }
+}
+
+/// Maximum `Ui.draw_gpu_tex` quads emitted into one `UiContext` frame.
+pub const MAX_UI_GPU_TEX_DRAWS: u64 = 256u64
+
+/// Pre-assembly record linking one `FLAG_KIT_TEX` `UiInstance48` in a layer buffer to a dynamic `MRHI` texture.
+@derive(Copy, Eq)
+pub struct UiGpuTexBind {
+    /// Layer index (`0..=4`: `BG`, `BASE`, `POPOVER`, `DRAG`, `TOOLTIP`).
+    pub layer: u8
+    /// Zero-based instance index within that layer's 48-byte buffer.
+    pub layer_idx: u32
+    /// `MRHI` texture handle (`MRHI_NS_TEXTURE | tex_id`).
+    pub tex_handle: u32
+    /// `true` for bilinear sampling, `false` for nearest-neighbor.
+    pub linear: bool
+}
+
+/// Post-assembly flattened instance index in `UiContext.inst_bytes_48` bound to a dynamic `MRHI` texture.
+@derive(Copy, Eq)
+pub struct UiGpuTexSpan {
+    /// Zero-based instance index inside `UiContext.inst_bytes_48` (strictly ascending).
+    pub inst_idx: u32
+    /// `MRHI` texture handle (`MRHI_NS_TEXTURE | tex_id`).
+    pub tex_handle: u32
+    /// `true` for bilinear sampling, `false` for nearest-neighbor.
+    pub linear: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quantize_uv_u16(v: f32) -> u16 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        0u16
+    } else if v >= 1.0f32 {
+        65535u16
+    } else {
+        (v * 65535.0f32 + 0.5f32).to_u16()
+    }
+}
+
+/// Appends a dynamic `MRHI` `Gpu` texture quad into the active layer and scissor clip of `ctx`.
+/// Uses `FLAG_KIT_TEX` so `mrhi_emit` rebinds `u2` around this instance with exact z-order,
+/// inline scissor clipping, RGBA tint, and nearest or linear sampling (zero shader changes).
+pub fn draw_gpu_tex(
+    mut ctx: UiContext,
+    tex_handle: u32,
+    dst: marrow.Rect,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    tint_rgba: u32,
+    linear: bool,
+) -> bool {
+    if tex_handle == 0u32 || ctx.gpu_tex_binds.len() >= MAX_UI_GPU_TEX_DRAWS {
+        return false
+    }
+    if (tint_rgba & 0xFFu32) == 0u32 {
+        return true
+    }
+    let l: u8 = ctx.current_layer
+    let li: u64 = if l == LAYER_BG {
+        0u64
+    } else if l == LAYER_BASE {
+        1u64
+    } else if l == LAYER_POPOVER {
+        2u64
+    } else if l == LAYER_DRAG {
+        3u64
+    } else {
+        4u64
+    }
+    let before: u32 = ctx.layer_counts[li]
+    emit_inst(
+        mut ctx,
+        UiInstance {
+            x: dst.x,
+            y: dst.y,
+            w: dst.w,
+            h: dst.h,
+            u0: quantize_uv_u16(u0),
+            v0: quantize_uv_u16(v0),
+            u1: quantize_uv_u16(u1),
+            v1: quantize_uv_u16(v1),
+            rgba: pack_rgba_le(tint_rgba),
+            radius_px: 0u8,
+            border_px: 0u8,
+            clip_idx: ctx.current_clip,
+            flags: FLAG_KIT_TEX,
+            rgba1: 0u32,
+            aux0: 0u8,
+            aux1: 0u8,
+            aux2: 0u8,
+            aux3: 0u8,
+        },
+    )
+    if ctx.layer_counts[li] == before + 1u32 {
+        ctx.gpu_tex_binds.push(UiGpuTexBind {
+            layer: li.to_u8(),
+            layer_idx: before,
+            tex_handle,
+            linear,
+        })
+    }
+    true
 }
 
 /// Intersects `r` with the active clip rectangle, pushes the exact intersection

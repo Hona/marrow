@@ -1,0 +1,88 @@
+namespace runtime
+
+test "pillar_n_pr2_capture_draw_gpu_tex_and_look_sens_dispatch" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let b: HostBridge = HostBridge.new()
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        let creq: [u8; 20] = [0u8; 20]
+        assert marrow.encode_capture_world_req(mut creq, marrow.CAPTURE_STAGE_WORLD_POST, marrow.CAPTURE_CROP_FULL, 64u32, 64u32, 0u32)
+        let sreq: [u8; 4] = [0u8; 4]
+        wire.put_f32_le(mut sreq, 0u64, 0.5f32)
+        let dreq: [u8; 44] = [0u8; 44]
+        let dst: marrow.Rect = marrow.Rect { x: 4.0f32, y: 4.0f32, w: 32.0f32, h: 32.0f32 }
+        assert marrow.encode_ui_draw_gpu_tex_req(mut dreq, 1u32, dst, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFF_FFFFu32, 0u32)
+
+        // Capability denial.
+        sys.SysC.msys_mem_write(in_addr, creq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 3u32, marrow.OP_GPU_CAPTURE_WORLD_REQUEST, in_addr, 20u32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 3u32, marrow.OP_GPU_CAPTURE_WORLD_POLL, in_addr, 16u32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 3u32, marrow.OP_GPU_SET_LOOK_SENSITIVITY_SCALE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, dreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, 0u64, fl, 0u64, 3u32, marrow.OP_UI_DRAW_GPU_TEX, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Offline capture request + pending poll + look sensitivity.
+        sys.SysC.msys_mem_write(in_addr, creq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 3u32, marrow.OP_GPU_CAPTURE_WORLD_REQUEST, in_addr, 20u32, out_addr, 8u32, 0u64, bh) == 8i32
+        let r8: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(out_addr, mut r8)
+        let rid: u64 = wire.get_u64_le(r8, 0u64)
+        assert rid == 1u64
+
+        let preq: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut preq, 0u64, rid)
+        sys.SysC.msys_mem_write(in_addr, preq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 3u32, marrow.OP_GPU_CAPTURE_WORLD_POLL, in_addr, 16u32, out_addr, 8u32, 0u64, bh) == 8i32
+        sys.SysC.msys_mem_copy(out_addr, mut r8)
+        assert wire.get_i64_le(r8, 0u64) == 0i64
+
+        sys.SysC.msys_mem_write(in_addr, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 3u32, marrow.OP_GPU_SET_LOOK_SENSITIVITY_SCALE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == 1i32
+
+        // Bad sensitivity rejected.
+        wire.put_f32_le(mut sreq, 0u64, 9.0f32)
+        sys.SysC.msys_mem_write(in_addr, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 3u32, marrow.OP_GPU_SET_LOOK_SENSITIVITY_SCALE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // draw_gpu_tex fails closed when tex_id is not owned/alive.
+        let one: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_write(in_addr, dreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 3u32, marrow.OP_UI_DRAW_GPU_TEX, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut one)
+        assert one[0u64] == 0u8
+
+        // Slot clear cancels capture and resets look sensitivity + schedules SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT.
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        assert sl[0u64].sim.frame_capture.captures.len() == 1u64
+        assert sl[0u64].sim.frame_capture.look_sensitivity_scale == 0.5f32
+        let _d: u32 = rt_lod_clear_slot(mut sl[0u64], 3u32)
+        assert sl[0u64].sim.frame_capture.captures.len() == 0u64
+        assert sl[0u64].sim.frame_capture.look_sensitivity_scale == 1.0f32
+        assert (sl[0u64].client_media.pending_clear_slots[0u64] & (1u64 << 3u64)) != 0u64
+
+        // Server-hook denial.
+        sl[0u64].is_server_hook = true
+        sl[0u64].frame_addr = 0x1000u64
+        rt_box_put<HostBridge>(bh, move bx)
+        sys.SysC.msys_mem_write(in_addr, creq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 3u32, marrow.OP_GPU_CAPTURE_WORLD_REQUEST, in_addr, 20u32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, preq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 3u32, marrow.OP_GPU_CAPTURE_WORLD_POLL, in_addr, 16u32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        wire.put_f32_le(mut sreq, 0u64, 0.5f32)
+        sys.SysC.msys_mem_write(in_addr, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 3u32, marrow.OP_GPU_SET_LOOK_SENSITIVITY_SCALE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, dreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 3u32, marrow.OP_UI_DRAW_GPU_TEX, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}

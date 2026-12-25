@@ -451,6 +451,8 @@ pub const OP_UI_CREATIVE_TAB_SET_STACKS: u32 = 0x057Du32
 pub const OP_UI_PLAY_CLIENT_SOUND_VOICE: u32 = 0x057Eu32
 /// Generated SDK vtable opcode for `OP_UI_BLOCK_SCENE`.
 pub const OP_UI_BLOCK_SCENE: u32 = 0x057Fu32
+/// Generated SDK vtable opcode for `OP_UI_DRAW_GPU_TEX`.
+pub const OP_UI_DRAW_GPU_TEX: u32 = 0x0580u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -599,6 +601,12 @@ pub const OP_GPU_BLOCK_SCENE_DRAW: u32 = 0x0648u32
 pub const OP_GPU_BLOCK_SCENE_FREE: u32 = 0x0649u32
 /// Generated SDK vtable opcode for `OP_GPU_SET_CLIENT_PARTICLE_WIND_FIELD`.
 pub const OP_GPU_SET_CLIENT_PARTICLE_WIND_FIELD: u32 = 0x064Au32
+/// Generated SDK vtable opcode for `OP_GPU_CAPTURE_WORLD_REQUEST`.
+pub const OP_GPU_CAPTURE_WORLD_REQUEST: u32 = 0x064Bu32
+/// Generated SDK vtable opcode for `OP_GPU_CAPTURE_WORLD_POLL`.
+pub const OP_GPU_CAPTURE_WORLD_POLL: u32 = 0x064Cu32
+/// Generated SDK vtable opcode for `OP_GPU_SET_LOOK_SENSITIVITY_SCALE`.
+pub const OP_GPU_SET_LOOK_SENSITIVITY_SCALE: u32 = 0x064Du32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -1269,17 +1277,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 629u32
+pub const SDK_OP_COUNT: u32 = 633u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x7BBBC8D014E2BD70u64
+pub const SDK_SCHEMA_HASH: u64 = 0x8B370C11F1674C4Fu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,127,74,140,126,5,14,15,9,7,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,128,77,140,126,5,14,15,9,7,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x8B370C11F1674C4Fu64 => true,
         0x7BBBC8D014E2BD70u64 => true,
         0x3F236FC273164EA9u64 => true,
         0x1979CAB093B1DAB5u64 => true,
@@ -1388,8 +1397,8 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 4u32,
         3u32 => 22u32,
         4u32 => 4u32,
-        5u32 => 127u32,
-        6u32 => 74u32,
+        5u32 => 128u32,
+        6u32 => 77u32,
         7u32 => 140u32,
         8u32 => 126u32,
         9u32 => 5u32,

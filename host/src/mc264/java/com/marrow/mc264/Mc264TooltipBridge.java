@@ -1209,6 +1209,31 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
                     }
                     off += 31 + idLen;
                 }
+                case HostQueryCodec.TT_CMD_BLIT_GPU_TEX -> {
+                    int flags = cmds[off + 1] & 0xFF;
+                    int x = ox + le16s(cmds, off + 2);
+                    int y = oy + le16s(cmds, off + 4);
+                    int w = le16u(cmds, off + 6);
+                    int h = le16u(cmds, off + 8);
+                    int texId = le32(cmds, off + 10);
+                    float u0 = Float.intBitsToFloat(le32(cmds, off + 14));
+                    float v0 = Float.intBitsToFloat(le32(cmds, off + 18));
+                    float u1 = Float.intBitsToFloat(le32(cmds, off + 22));
+                    float v1 = Float.intBitsToFloat(le32(cmds, off + 26));
+                    int argb = rgbaToArgb(le32(cmds, off + 30));
+                    if (w > 0 && h > 0 && texId > 0 && texId <= HostQueryCodec.GPU_STREAM_MAX_HANDLE) {
+                        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+                        if (ad != null && ad.worldBridge() != null) {
+                            long handle = HostQueryCodec.MRHI_NS_TEXTURE | Integer.toUnsignedLong(texId);
+                            boolean linear = (flags & HostQueryCodec.TT_GPU_TEX_FLAG_LINEAR) != 0;
+                            ad.worldBridge().blitGpuTex(
+                                ad.clientInstance(), ad.hostRuntime(), gge, handle,
+                                x, y, x + w, y + h, u0, v0, u1, v1, argb, linear
+                            );
+                        }
+                    }
+                    off += HostQueryCodec.TT_CMD_BLIT_GPU_TEX_BYTES;
+                }
                 case HostQueryCodec.TT_CMD_BLIT_SPRITE -> {
                     int x = ox + le16s(cmds, off + 1);
                     int y = oy + le16s(cmds, off + 3);
@@ -1393,6 +1418,30 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
                         return false;
                     }
                     off += 16 + tlen;
+                }
+                case HostQueryCodec.TT_CMD_BLIT_GPU_TEX -> {
+                    if (rem < HostQueryCodec.TT_CMD_BLIT_GPU_TEX_BYTES) {
+                        return false;
+                    }
+                    int flags = buf[off + 1] & 0xFF;
+                    int w = le16u(buf, off + 6);
+                    int h = le16u(buf, off + 8);
+                    int texId = le32(buf, off + 10);
+                    float u0 = Float.intBitsToFloat(le32(buf, off + 14));
+                    float v0 = Float.intBitsToFloat(le32(buf, off + 18));
+                    float u1 = Float.intBitsToFloat(le32(buf, off + 22));
+                    float v1 = Float.intBitsToFloat(le32(buf, off + 26));
+                    if ((flags & ~HostQueryCodec.TT_GPU_TEX_FLAG_MASK) != 0
+                        || w > HostQueryCodec.TOOLTIP_MAX_COMP_DIM
+                        || h > HostQueryCodec.TOOLTIP_MAX_COMP_DIM
+                        || texId <= 0 || texId > HostQueryCodec.GPU_STREAM_MAX_HANDLE
+                        || !Float.isFinite(u0) || u0 < 0.0f || u0 > 1.0f
+                        || !Float.isFinite(v0) || v0 < 0.0f || v0 > 1.0f
+                        || !Float.isFinite(u1) || u1 < 0.0f || u1 > 1.0f
+                        || !Float.isFinite(v1) || v1 < 0.0f || v1 > 1.0f) {
+                        return false;
+                    }
+                    off += HostQueryCodec.TT_CMD_BLIT_GPU_TEX_BYTES;
                 }
                 default -> {
                     return false;

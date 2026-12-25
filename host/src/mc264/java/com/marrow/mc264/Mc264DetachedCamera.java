@@ -615,7 +615,12 @@ public final class Mc264DetachedCamera {
     public static void onMouseTurnPlayer(LocalPlayer player, double yawDelta, double pitchDelta) {
         if ((inputCapFlags & LodBridgeCodec.INPUT_CAP_LOOK) == 0) {
             if (player != null) {
-                player.turn(yawDelta, pitchDelta);
+                float scale = Mc264FrameReadback.lookSensitivityScale();
+                if (scale != 1.0f && Double.isFinite(yawDelta) && Double.isFinite(pitchDelta)) {
+                    player.turn(yawDelta * scale, pitchDelta * scale);
+                } else {
+                    player.turn(yawDelta, pitchDelta);
+                }
             }
             return;
         }

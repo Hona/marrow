@@ -323,6 +323,27 @@ public final class Mc264HudPhases {
         return rt != null && (rt.hudSuppressMask() & HudPhaseCodec.SUPPRESS_TEXTURE_OVERLAY) != 0;
     }
 
+    /** {@code HEAD_VETO} on {@code Hud.extractCrosshair(GuiGraphicsExtractor)}. */
+    public static boolean shouldSuppressCrosshair() {
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        HostCoreRuntime rt = ad != null ? ad.hostRuntime() : null;
+        return rt != null && (rt.hudSuppressMask() & HudPhaseCodec.SUPPRESS_CROSSHAIR) != 0;
+    }
+
+    /** {@code HEAD_VETO} on {@code Hud.extractHotbarAndDecorations(GuiGraphicsExtractor)}. */
+    public static boolean shouldSuppressHotbar() {
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        HostCoreRuntime rt = ad != null ? ad.hostRuntime() : null;
+        return rt != null && (rt.hudSuppressMask() & HudPhaseCodec.SUPPRESS_HOTBAR) != 0;
+    }
+
+    /** {@code HEAD_VETO} on {@code Hud.extractRenderState(GuiGraphicsExtractor)}; {@code HOOK_HUD_2D} still runs. */
+    public static boolean shouldSuppressAllVanillaHud() {
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        HostCoreRuntime rt = ad != null ? ad.hostRuntime() : null;
+        return rt != null && (rt.hudSuppressMask() & HudPhaseCodec.SUPPRESS_ALL_VANILLA) != 0;
+    }
+
     /** {@code HEAD_VETO} on {@code BossHealthOverlay.extractRenderState(GuiGraphicsExtractor)}. */
     public static boolean shouldSuppressBossbar() {
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
@@ -1065,6 +1086,7 @@ public final class Mc264HudPhases {
                     case HudPhaseCodec.CMD_ITEM -> replayItem(g, ad, mc, font, player, buf, pos, flags, itemSeed++, false);
                     case HudPhaseCodec.CMD_ITEM_EX -> replayItem(g, ad, mc, font, player, buf, pos, flags, itemSeed++, true);
                     case HudPhaseCodec.CMD_PLAYER_HEAD -> replayPlayerHead(g, mc, buf, pos, flags);
+                    case HudPhaseCodec.CMD_GPU_TEX -> replayGpuTex(g, ad, rt, mc, buf, pos, flags);
                     case HudPhaseCodec.CMD_PUSH_CLIP -> {
                         float cx = Float.intBitsToFloat(le32(buf, pos + 8));
                         float cy = Float.intBitsToFloat(le32(buf, pos + 12));
@@ -1384,6 +1406,36 @@ public final class Mc264HudPhases {
             ? parseFormattedText(line, bold, italic)
             : Component.literal(line).withStyle(Style.EMPTY.withBold(bold).withItalic(italic));
         g.text(font, comp, x, y, argb, shadow);
+    }
+
+    private static void replayGpuTex(
+        GuiGraphicsExtractor g, Mc264Adapter ad, HostCoreRuntime rt, Minecraft mc, byte[] buf, int pos, int flags
+    ) {
+        if (ad == null || ad.worldBridge() == null) {
+            return;
+        }
+        long handle = Integer.toUnsignedLong(le32(buf, pos + 8));
+        int rgba = le32(buf, pos + 12);
+        int argb = ((rgba & 0xFF) << 24) | (rgba >>> 8);
+        float dx = Float.intBitsToFloat(le32(buf, pos + 16));
+        float dy = Float.intBitsToFloat(le32(buf, pos + 20));
+        float dw = Float.intBitsToFloat(le32(buf, pos + 24));
+        float dh = Float.intBitsToFloat(le32(buf, pos + 28));
+        float u0 = Float.intBitsToFloat(le32(buf, pos + 32));
+        float v0 = Float.intBitsToFloat(le32(buf, pos + 36));
+        float u1 = Float.intBitsToFloat(le32(buf, pos + 40));
+        float v1 = Float.intBitsToFloat(le32(buf, pos + 44));
+        if (!Float.isFinite(dx) || !Float.isFinite(dy) || !Float.isFinite(dw) || !Float.isFinite(dh)
+            || !(dw > 0.0f) || !(dh > 0.0f)
+            || !Float.isFinite(u0) || !Float.isFinite(v0) || !Float.isFinite(u1) || !Float.isFinite(v1)) {
+            return;
+        }
+        int x0 = Math.round(dx);
+        int y0 = Math.round(dy);
+        int x1 = Math.round(dx + dw);
+        int y1 = Math.round(dy + dh);
+        boolean linear = (flags & HudPhaseCodec.GPU_TEX_FLAG_LINEAR) != 0;
+        ad.worldBridge().blitGpuTex(mc, rt, g, handle, x0, y0, x1, y1, u0, v0, u1, v1, argb, linear);
     }
 
     private static void replayPlayerHead(

@@ -6558,6 +6558,9 @@ priv fn svc_dispatch_gpu(
     if bh == 0u64 {
         return abi_vtable.SVC_ERR_UNSUPPORTED
     }
+    if is_gpu_client_media_op(op) {
+        return svc_dispatch_gpu_client_media(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    }
     if op == marrow.OP_GPU_MESH_REGISTER {
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(asset_hash) = marrow.decode_u64_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -9233,7 +9236,7 @@ priv fn svc_dispatch_decoded(
             {
                 svc_ui_item_comp(bh, op, in_bytes, out_ptr, out_cap)
             } else if op >= marrow.OP_UI_TOOLTIP_CONTEXT && op <= marrow.OP_UI_TOOLTIP_SHOW_ITEM {
-                svc_ui_tooltip(bh, op, in_bytes, out_ptr, out_cap)
+                svc_ui_tooltip(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
             } else if op >= marrow.OP_UI_MENU_SLOT_META_EX && op <= marrow.OP_UI_MENU_ITEM_CREATIVE_ORDER {
                 svc_ui_menu_ex(bh, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_OPEN_LOCAL_SCREEN {
@@ -9324,6 +9327,9 @@ priv fn svc_dispatch_decoded(
         }
         if op == marrow.OP_UI_BLOCK_SCENE {
             return rt_svc_dispatch_ui_block_scene(bh, uh, mod_slot, in_bytes, out_ptr, out_cap)
+        }
+        if op == marrow.OP_UI_DRAW_GPU_TEX {
+            return rt_svc_dispatch_ui_draw_gpu_tex(bh, uh, mod_slot, in_bytes, out_ptr, out_cap)
         }
         if op == marrow.OP_UI_DISPLAY_ITEM_ACTIVATION {
             return svc_ui_display_item_activation(bh, in_bytes, out_ptr, out_cap)

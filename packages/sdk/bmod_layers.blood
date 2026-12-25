@@ -4367,6 +4367,16 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_PLAY_CLIENT_SOUND_VOICE, req)
     }
+    fn draw_gpu_tex(tex_id: u32, dst: Rect, u0: f32, v0: f32, u1: f32, v1: f32, tint_rgba: u32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        let req: [u8; 44] = [0u8; 44]
+        if !encode_ui_draw_gpu_tex_req(mut req, tex_id, dst, u0, v0, u1, v1, tint_rgba, flags) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_DRAW_GPU_TEX, req)
+    }
 }
 
 priv fn bmod_call_debug_blob(
@@ -5134,6 +5144,71 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         let req: [u8; 4] = [0u8; 4]
         wire.put_u32_le(mut req, 0u64, scene_id)
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_BLOCK_SCENE_FREE, req)
+    }
+    fn capture_world_request(stage: u32, crop_mode: u32, max_w: u32, max_h: u32, flags: u32) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return 0u64
+        }
+        let req: [u8; 20] = [0u8; 20]
+        if !encode_capture_world_req(mut req, stage, crop_mode, max_w, max_h, flags) {
+            return 0u64
+        }
+        bmod_call_u64(ctx, abi_vtable.SVC_GPU, OP_GPU_CAPTURE_WORLD_REQUEST, req)
+    }
+    fn capture_world_poll(req_id: u64, mut out_rgba: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || req_id == 0u64 {
+            return CAPTURE_ERR_NOT_FOUND
+        }
+        // Zero-alloc 8-byte probe first so polling while a GPU fence is pending never allocates.
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, req_id)
+        wire.put_u32_le(mut req, 8u64, 0u32)
+        wire.put_u32_le(mut req, 12u64, 0u32)
+        let probe: [u8; 8] = [0u8; 8]
+        let prc: i32 = bmod_invoke(ctx, abi_vtable.SVC_GPU, OP_GPU_CAPTURE_WORLD_POLL, req, mut probe)
+        if prc < 8i32 {
+            return CAPTURE_ERR_FAILED
+        }
+        let status: i64 = wire.get_i64_le(probe, 0u64)
+        if status <= 0i64 || out_rgba.len() == 0u64 {
+            return status
+        }
+        let total: u64 = status.to_u64()
+        if total > CAPTURE_MAX_PAYLOAD_BYTES {
+            return CAPTURE_ERR_FAILED
+        }
+        if out_rgba.len() < total {
+            return CAPTURE_ERR_TOO_SMALL
+        }
+        wire.put_u32_le(mut req, 8u64, total.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(8u64 + total, 0u8)
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_GPU, OP_GPU_CAPTURE_WORLD_POLL, req, mut resp.view_of_mut())
+        if rc < 8i32 {
+            return CAPTURE_ERR_FAILED
+        }
+        let st2: i64 = wire.get_i64_le(resp.view_of(), 0u64)
+        if st2 <= 0i64 {
+            return st2
+        }
+        let n: u64 = st2.to_u64()
+        if n > out_rgba.len() || 8u64 + n > rc.to_u64() {
+            return CAPTURE_ERR_FAILED
+        }
+        let rv: [u8] = resp.view_of()
+        let i: u64 = 0u64
+        while i < n {
+            out_rgba[i] = rv[8u64 + i]
+            i += 1u64
+        }
+        st2
+    }
+    fn set_look_sensitivity_scale(scale: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !look_sensitivity_valid(scale) {
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_f32_le(mut req, 0u64, scale)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_LOOK_SENSITIVITY_SCALE, req)
     }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }

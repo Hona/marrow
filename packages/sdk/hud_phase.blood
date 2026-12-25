@@ -579,8 +579,14 @@ pub const HUD_SUPPRESS_BOSSBAR: u32 = 1u32 << 2u32
 pub const HUD_SUPPRESS_SIDEBAR: u32 = 1u32 << 3u32
 /// Suppress vanilla fullscreen HUD texture overlays (`Hud.extractTextureOverlay`, such as pumpkin blur and powder snow vignette).
 pub const HUD_SUPPRESS_TEXTURE_OVERLAY: u32 = 1u32 << 4u32
+/// `Ui.set_hud_suppress` bit: suppress the vanilla crosshair (`Hud.extractCrosshair`).
+pub const HUD_SUPPRESS_CROSSHAIR: u32 = 1u32 << 5u32
+/// `Ui.set_hud_suppress` bit: suppress the vanilla hotbar and status-bar decorations (`Hud.extractHotbarAndDecorations`).
+pub const HUD_SUPPRESS_HOTBAR: u32 = 1u32 << 6u32
+/// `Ui.set_hud_suppress` bit: suppress all vanilla HUD rendering (`Hud.extractRenderState`) while keeping Marrow `HOOK_HUD_2D` and `MarrowScreen` active.
+pub const HUD_SUPPRESS_ALL_VANILLA: u32 = 1u32 << 7u32
 /// Bitmask of all supported `Ui.set_hud_suppress` bits.
-pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR | HUD_SUPPRESS_TEXTURE_OVERLAY
+pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR | HUD_SUPPRESS_TEXTURE_OVERLAY | HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA
 
 /// `Ui.set_hud_inset` target: shift vanilla `BossHealthOverlay` downward by `+offset_px`.
 pub const HUD_INSET_BOSSBAR_TOP: u8 = 0u8
@@ -825,6 +831,8 @@ pub const HUD_PHASE_DRAW_PUSH_POSE: u8 = 7u8
 pub const HUD_PHASE_DRAW_POP_POSE: u8 = 8u8
 /// Draw-command kind recorded for `Ui.item_ex` during `HOOK_HUD_PHASE`.
 pub const HUD_PHASE_DRAW_ITEM_EX: u8 = 9u8
+/// `HudPhaseDraw.kind` for `Ui.draw_gpu_tex`.
+pub const HUD_PHASE_DRAW_GPU_TEX: u8 = 10u8
 
 /// Recorded `Ui.player_head` call captured on `SimHost`.
 @derive(Copy)

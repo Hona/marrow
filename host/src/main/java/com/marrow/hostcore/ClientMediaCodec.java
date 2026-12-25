@@ -24,8 +24,14 @@ public final class ClientMediaCodec {
     public static final int SYNC_OP_CLIENT_SOUND_VOICE = 601;
     /** Apply bounded client-side {@code LocalPlayer} velocity prediction (server stays authoritative). */
     public static final int SYNC_OP_LOCAL_PLAYER_SET_VELOCITY = 602;
-    /** Thread-safely clear one mod slot's creative-tab overrides and active client voices on unload/quarantine. */
+    /** Thread-safely clear one mod slot's creative-tab overrides, client voices, captures, and look sensitivity. */
     public static final int SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT = 603;
+    /** Enqueue an async, fence-polled, pre-HUD world framebuffer RGBA8 readback request. */
+    public static final int SYNC_OP_CAPTURE_WORLD_REQUEST = 604;
+    /** Poll or read a chunk of a completed pre-HUD world framebuffer RGBA8 readback. */
+    public static final int SYNC_OP_CAPTURE_WORLD_POLL = 605;
+    /** Set or clear one mod slot's look-sensitivity multiplier ({@code [0.01, 4.0]}). */
+    public static final int SYNC_OP_SET_LOOK_SENSITIVITY = 606;
 
     /** Maximum mod slot index (exclusive), matching {@code runtime.MAX_MOD_SLOTS}. */
     public static final int MAX_MOD_SLOTS = 1024;
@@ -88,9 +94,76 @@ public final class ClientMediaCodec {
     /** Per-axis velocity clamp matching vanilla packet bounds ({@code [-3.9, 3.9]} blocks/tick). */
     public static final double LOCAL_VEL_MAX_COMPONENT = 3.9d;
 
+    // ---- Pre-HUD world framebuffer readback (SYNC_OP_CAPTURE_WORLD_REQUEST / POLL) ----
+
+    /** Fixed byte length of {@link #SYNC_OP_CAPTURE_WORLD_REQUEST}. */
+    public static final int CAPTURE_REQ_SYNC_BYTES = 24;
+    /** Fixed byte length of {@link #SYNC_OP_CAPTURE_WORLD_POLL} request. */
+    public static final int CAPTURE_POLL_SYNC_REQ_BYTES = 24;
+    /** Fixed byte length of {@link #SYNC_OP_CAPTURE_WORLD_POLL} response header ({@code i64 + u32}). */
+    public static final int CAPTURE_POLL_SYNC_RESP_HDR_BYTES = 12;
+    /** Maximum payload bytes returned in one {@link #SYNC_OP_CAPTURE_WORLD_POLL} chunk (512 KiB). */
+    public static final int CAPTURE_POLL_MAX_CHUNK_BYTES = 524_288;
+    /** Poll flag bit 0: consume and free the completed capture once {@code offset + n >= total}. */
+    public static final int CAPTURE_POLL_FLAG_CONSUME = 1 << 0;
+    /** Output payload header byte length ({@code width:u32, height:u32} LE). */
+    public static final int CAPTURE_HDR_BYTES = 8;
+    /** Capture stage: after {@code renderLevel}, world items, and {@code post_pass}; strictly pre-hand and pre-HUD. */
+    public static final int CAPTURE_STAGE_WORLD_POST = 0;
+    /** Crop mode: full framebuffer (aspect-preserving downsample to {@code <= maxW x maxH}). */
+    public static final int CAPTURE_CROP_FULL = 0;
+    /** Crop mode: centered square of side {@code min(fbW, fbH)}. */
+    public static final int CAPTURE_CROP_CENTER_SQUARE = 1;
+    /** Capture flag: also hide first-person hand on the capture frame. */
+    public static final int CAPTURE_FLAG_HIDE_HAND = 1 << 0;
+    /** Capture flag: hide the targeted block outline while the capture is queued. */
+    public static final int CAPTURE_FLAG_HIDE_OUTLINE = 1 << 1;
+    /** Capture flag: marks a single-frame pose capture (paired with {@code Gpu.set_detached_camera}). */
+    public static final int CAPTURE_FLAG_SINGLE_FRAME_POSE = 1 << 2;
+    /** Bitmask of all valid {@code Gpu.capture_world_request} flags. */
+    public static final int CAPTURE_FLAG_MASK =
+        CAPTURE_FLAG_HIDE_HAND | CAPTURE_FLAG_HIDE_OUTLINE | CAPTURE_FLAG_SINGLE_FRAME_POSE;
+    /** Maximum output width or height in pixels ({@code 1024 x 1024 x 4 = 4 MiB}). */
+    public static final int CAPTURE_MAX_DIM = 1024;
+    /** Maximum concurrent queued/in-flight/unconsumed captures per mod slot. */
+    public static final int CAPTURE_MAX_IN_FLIGHT_PER_SLOT = 2;
+    /** Maximum concurrent tracked captures across all mod slots. */
+    public static final int CAPTURE_MAX_IN_FLIGHT_TOTAL = 8;
+    /** Poll error: unknown, wrong-owner, already consumed, or cancelled request. */
+    public static final long CAPTURE_ERR_NOT_FOUND = -1L;
+    /** Poll error: GPU/format failure. */
+    public static final long CAPTURE_ERR_FAILED = -2L;
+    /** Poll error: request expired before completion or consumption. */
+    public static final long CAPTURE_ERR_EXPIRED = -3L;
+    /** Poll error: caller buffer is non-empty and smaller than required (not consumed). */
+    public static final long CAPTURE_ERR_TOO_SMALL = -4L;
+
+    // ---- Look sensitivity scale (SYNC_OP_SET_LOOK_SENSITIVITY) ----
+
+    /** Fixed byte length of {@link #SYNC_OP_SET_LOOK_SENSITIVITY}. */
+    public static final int LOOK_SENS_SYNC_REQ_BYTES = 8;
+    /** Minimum accepted look-sensitivity multiplier. */
+    public static final float LOOK_SENS_MIN = 0.01f;
+    /** Maximum accepted look-sensitivity multiplier. */
+    public static final float LOOK_SENS_MAX = 4.0f;
+
     /** Returns {@code true} when {@code op} is a client-only {@link ClientMediaCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
-        return op >= SYNC_OP_CREATIVE_TAB_SET_STACKS && op <= SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT;
+        return op >= SYNC_OP_CREATIVE_TAB_SET_STACKS && op <= SYNC_OP_SET_LOOK_SENSITIVITY;
+    }
+
+    /** Returns {@code true} when capture request arguments are within bounds. */
+    public static boolean isValidCaptureRequest(int stage, int cropMode, int maxW, int maxH, int flags) {
+        return stage == CAPTURE_STAGE_WORLD_POST
+            && (cropMode == CAPTURE_CROP_FULL || cropMode == CAPTURE_CROP_CENTER_SQUARE)
+            && maxW >= 1 && maxW <= CAPTURE_MAX_DIM
+            && maxH >= 1 && maxH <= CAPTURE_MAX_DIM
+            && (flags & ~CAPTURE_FLAG_MASK) == 0;
+    }
+
+    /** Returns {@code true} when {@code scale} is finite and in {@code [0.01, 4.0]}. */
+    public static boolean isValidLookSensitivity(float scale) {
+        return Float.isFinite(scale) && scale >= LOOK_SENS_MIN && scale <= LOOK_SENS_MAX;
     }
 
     /** Returns {@code true} when {@code flags} is a valid {@code CreativeTabStack.flags} value. */

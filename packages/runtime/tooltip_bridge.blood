@@ -68,8 +68,43 @@ priv fn rt_tooltip_call_bool(hq_op: u32, in_bytes: [u8]) -> bool needs { sys.Sys
     rc == 1i64 && resp[0u64] == 1u8
 }
 
+priv fn rt_tooltip_check_gpu_tex_owners(bh: u64, mod_slot: u32, cmds: [u8]) -> (bool, bool) {
+    let off: u64 = 0u64
+    let has_gpu_tex: bool = false
+    while off < cmds.len() {
+        let .Some((cv, next)) = marrow.decode_tooltip_cmd_at(cmds, off) else { return (false, false) }
+        if cv.op == marrow.TOOLTIP_CMD_BLIT_GPU_TEX {
+            has_gpu_tex = true
+            break
+        }
+        off = next
+    }
+    if !has_gpu_tex {
+        return (true, false)
+    }
+    if mod_slot >= MAX_MOD_SLOTS {
+        return (false, true)
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let cur: u64 = off
+    while cur < cmds.len() {
+        let .Some((cv, next)) = marrow.decode_tooltip_cmd_at(cmds, cur) else { return (false, true) }
+        if cv.op == marrow.TOOLTIP_CMD_BLIT_GPU_TEX {
+            let tid: u32 = cv.item_hash.to_u32()
+            if !marrow.sim_gpu_can_bind(b_sl[0u64].sim, mod_slot, marrow.GPU_BIND_TEXTURE, tid) {
+                return (false, true)
+            }
+        }
+        cur = next
+    }
+    (true, true)
+}
+
 priv fn svc_ui_tooltip(
     bh: u64,
+    mod_slot: u32,
     op: u32,
     in_bytes: [u8],
     out_ptr: u64,
@@ -139,8 +174,16 @@ priv fn svc_ui_tooltip(
         if !in_tt || w > marrow.TOOLTIP_MAX_COMP_DIM || h > marrow.TOOLTIP_MAX_COMP_DIM {
             return svc_reply_u32(out_ptr, out_cap, 0u32)
         }
-        if !marrow.validate_tooltip_cmds(in_bytes[marrow.TOOLTIP_COMP_REQ_HDR_BYTES..in_bytes.len()]) {
+        let cmd_slice: [u8] = in_bytes[marrow.TOOLTIP_COMP_REQ_HDR_BYTES..in_bytes.len()]
+        if !marrow.validate_tooltip_cmds(cmd_slice) {
             return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        let (tex_ok, has_gpu_tex): (bool, bool) = rt_tooltip_check_gpu_tex_owners(bh, mod_slot, cmd_slice)
+        if !tex_ok {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        if has_gpu_tex {
+            rt_flush_mrhi_resources(bh)
         }
         if sys.SysC.msys_host_query_get_fn() == 0u64 {
             return svc_reply_u32(out_ptr, out_cap, 0u32)

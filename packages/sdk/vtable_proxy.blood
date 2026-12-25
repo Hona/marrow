@@ -4566,6 +4566,44 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_block_scene_free_locked(mut st.block_scene, slot, scene_id)
         })
     }
+    fn capture_world_request(stage: u32, crop_mode: u32, max_w: u32, max_h: u32, flags: u32) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return 0u64 }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_capture_world_request_locked(mut st.frame_capture, slot, stage, crop_mode, max_w, max_h, flags)
+        })
+    }
+    fn capture_world_poll(req_id: u64, mut out_rgba: [u8]) -> i64 {
+        let cap: u64 = out_rgba.len()
+        let (status, data): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return (CAPTURE_ERR_NOT_FOUND, Vec.new<u8>()) }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            let empty: [u8; 0] = []
+            let probe: i64 = sim_capture_world_poll_locked(mut st.frame_capture, slot, req_id, mut empty)
+            if probe <= 0i64 || cap == 0u64 { return (probe, Vec.new<u8>()) }
+            let total: u64 = probe.to_u64()
+            if cap < total { return (CAPTURE_ERR_TOO_SMALL, Vec.new<u8>()) }
+            let tmp: Vec<u8> = Vec.filled<u8>(total, 0u8)
+            let got: i64 = sim_capture_world_poll_locked(mut st.frame_capture, slot, req_id, mut tmp.view_of_mut())
+            (got, move tmp)
+        })
+        if status > 0i64 && data.len() > 0u64 {
+            let n: u64 = data.len()
+            let i: u64 = 0u64
+            while i < n {
+                out_rgba[i] = data[i]
+                i += 1u64
+            }
+        }
+        status
+    }
+    fn set_look_sensitivity_scale(scale: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_look_sensitivity_locked(mut st.frame_capture, slot, scale)
+        })
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !smooth_camera_mode_valid(mode) {
             return false
@@ -8495,6 +8533,30 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             let slot: u32 = st.active_mod_slot.to_u32()
             sim_play_client_sound_voice_locked(mut st.client_media, mut st.sounds, slot, sound_hash, voice_id, source, volume, pitch, flags, pos)
+        })
+    }
+    fn draw_gpu_tex(tex_id: u32, dst: Rect, u0: f32, v0: f32, u1: f32, v1: f32, tint_rgba: u32, flags: u32) -> bool {
+        if tex_id == 0u32 || tex_id > GPU_STREAM_MAX_HANDLE
+            || (flags & (~UI_GPU_TEX_FLAG_MASK)) != 0u32
+            || !rect_is_finite(dst) || !(dst.w > 0.0f32) || !(dst.h > 0.0f32)
+            || !gpu_tex_uv_valid(u0, v0, u1, v1)
+        {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if !sim_gpu_can_bind(st, slot, GPU_BIND_TEXTURE, tex_id) { return false }
+            st.frame_capture.gpu_tex_draws.push(SimGpuTexDraw {
+                owner_slot: slot, tex_id, dst, uv: (u0, v0, u1, v1), tint_rgba, flags,
+            })
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_GPU_TEX, flags: flags.to_u8(),
+                    key: tex_id.to_u64(), rect: dst, rgba: tint_rgba,
+                })
+            }
+            true
         })
     }
     fn client_option_int_set(opt_id: u32, val: i32) -> bool {

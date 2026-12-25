@@ -133,6 +133,7 @@ final class Mc264ClientVoices {
             int slot = PlayerOpsCodec.le32(in, 0);
             clearSlot(slot);
             Mc264CreativeVariants.clearSlot(slot);
+            Mc264FrameReadback.clearSlot(slot);
             out[0] = 1;
             return 1;
         }
@@ -146,6 +147,12 @@ final class Mc264ClientVoices {
                 syncClientSoundVoice(ad, ad.clientInstance(), in, inLen, out, outCap);
             case ClientMediaCodec.SYNC_OP_LOCAL_PLAYER_SET_VELOCITY ->
                 syncLocalPlayerSetVelocity(ad.clientInstance(), in, inLen, out, outCap);
+            case ClientMediaCodec.SYNC_OP_CAPTURE_WORLD_REQUEST ->
+                Mc264FrameReadback.handleSyncCaptureRequest(ad.clientInstance(), in, inLen, out, outCap);
+            case ClientMediaCodec.SYNC_OP_CAPTURE_WORLD_POLL ->
+                Mc264FrameReadback.handleSyncCapturePoll(in, inLen, out, outCap);
+            case ClientMediaCodec.SYNC_OP_SET_LOOK_SENSITIVITY ->
+                Mc264FrameReadback.handleSyncSetLookSensitivity(in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -382,6 +389,7 @@ final class Mc264ClientVoices {
         if (mc == null) {
             return;
         }
+        Mc264FrameReadback.onClientTick(mc);
         long curEpoch = Mc264CreativeVariants.overrideEpoch();
         if (curEpoch != lastCreativeOverrideEpoch) {
             lastCreativeOverrideEpoch = curEpoch;
@@ -491,6 +499,7 @@ final class Mc264ClientVoices {
 
     /** Stops all active client voices across all slots (world swap, disconnect, or shutdown). */
     static void reset() {
+        Mc264FrameReadback.reset();
         ArrayList<ModClientVoice> all = new ArrayList<>();
         synchronized (LOCK) {
             for (HashMap<Long, ModClientVoice> map : BY_SLOT.values()) {
