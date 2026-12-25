@@ -96,7 +96,7 @@ Every rule below comes directly from real `26.4.1` defects fixed across `Ender I
     - Ensure `.mcmeta` animation `frames` lists are non-empty when present and cooking recipes specify `cookingtime`.
     - Remove or replace broken `builtin/entity` models and orphan advancements.
     - Convert or cleanly handle loader-specific recipe serializers and conditions (`neoforge:conditions`, `fabric:load_conditions`, custom data-preserving recipes).
-16. **Follow `blood 0.0.22` and `DESIGN_BIBLE.md`:**
+16. **Follow `blood 0.0.23` and `DESIGN_BIBLE.md`:**
     - No `let mut`, no `/* */`, no `as` casts, no `@derive(Clone)`, explicit `pub`/`priv` on top-level items and struct fields, `.len()`.
     - Bind local copies for nested `SaveReader` and decoded item structs.
     - Put `///` doc comments directly above every `pub` item with no blank line between them.

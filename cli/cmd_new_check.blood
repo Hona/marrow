@@ -2480,7 +2480,7 @@ pub fn skill_markdown() -> str {
     b.push_str("}\n")
     b.push_str("```\n")
     b.push_str("\n")
-    b.push_str("## 3. Blood Idioms (`0.0.22`)\n")
+    b.push_str("## 3. Blood Idioms (`0.0.23`)\n")
     b.push_str("\n")
     b.push_str("- `let x: u64 = 0` (mutable by default; **no** `let mut`). Always pass `mut x` at call sites.\n")
     b.push_str("- Line comments `//` and attached doc comments `///` only (**no** block comments).\n")

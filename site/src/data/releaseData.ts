@@ -80,7 +80,7 @@ const CHANGELOG_TAGS = new Set<string>(RAW_CHANGELOG_TAGS);
 export const RUNTIME_MC = rawRuntime.tracks?.latest || rawRuntime.mc || CATALOG_MC_VERSION;
 export const RUNTIME_LTS_MC = rawRuntime.tracks?.lts || null;
 export const RUNTIME_JDK = typeof rawRuntime.jdk === "number" ? rawRuntime.jdk : 25;
-export const RUNTIME_BLOOD = rawRuntime.blood || "0.0.22";
+export const RUNTIME_BLOOD = rawRuntime.blood || "0.0.23";
 
 export const RELEASE_LIST: readonly RuntimeRelease[] = (rawRuntime.releases ?? [])
   .filter((r) => typeof r?.tag === "string" && typeof r?.version === "string")

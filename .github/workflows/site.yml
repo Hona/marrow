@@ -51,7 +51,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $cfgRepo = if ($null -ne $env:CFG_REPO) { $env:CFG_REPO.Trim() } else { '' }
           $repo = if ($cfgRepo) { $cfgRepo } else { 'anomalyco/blood' }
-          $ver = if ($env:CFG_VER_LINUX) { $env:CFG_VER_LINUX.Trim() } elseif ($env:CFG_VER_GLOBAL) { $env:CFG_VER_GLOBAL.Trim() } else { '0.0.22' }
+          $ver = if ($env:CFG_VER_LINUX) { $env:CFG_VER_LINUX.Trim() } elseif ($env:CFG_VER_GLOBAL) { $env:CFG_VER_GLOBAL.Trim() } else { '0.0.23' }
           $ver = $ver.TrimStart('v')
           $url = if ($env:CFG_URL_LINUX) { $env:CFG_URL_LINUX.Trim() } elseif ($env:CFG_URL_GLOBAL) { $env:CFG_URL_GLOBAL.Trim() } else { '' }
           $hasUrl = [bool]$url
@@ -225,7 +225,13 @@ jobs:
             fi
           done
           mkdir -p "$RUNNER_TEMP/bin"
-          rm -rf "$RUNNER_TEMP/blood-db"
+          rm -rf "$RUNNER_TEMP/blood-db" "$RUNNER_TEMP/blood-cache"
+          mkdir -p "$RUNNER_TEMP/blood-cache"
+          chmod 700 "$RUNNER_TEMP/blood-cache"
+          export BLOOD_CACHE_DIR="$RUNNER_TEMP/blood-cache"
+          export BLOOD_TOOLCHAIN=local
+          export BLOOD_TOOLCHAIN_AUTO=0
+          export NO_COLOR=1
           "$BLOOD_BIN" --no-color --db "$RUNNER_TEMP/blood-db" build cli.main --opt=2 -o "$RUNNER_TEMP/bin/marrow"
           chmod +x "$RUNNER_TEMP/bin/marrow"
           echo "MARROW_BLOOD=$BLOOD_BIN" >> "$GITHUB_ENV"

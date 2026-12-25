@@ -207,7 +207,7 @@ pub fn sync_probe_blood_version(blood_exe: str) -> Result<str, str> needs { std.
     let env: Vec<str> = sandbox_blood_env()
     let res: TimedCmdResult = run_cmd_capture_env_timeout(
         blood_exe,
-        ["--version"],
+        ["--no-color", "--version"],
         "",
         .Some(move env),
         SOURCE_SYNC_VERSION_TIMEOUT_MS,

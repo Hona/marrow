@@ -271,14 +271,14 @@ jobs:
             ext: tar.gz
             cli_name: marrow
             lib_name: libmarrow.so
-            default_version: "0.0.22"
+            default_version: "0.0.23"
             toolchain_dir: .toolchain/blood
           - os: windows-latest
             target: windows-x86_64
             ext: zip
             cli_name: marrow.exe
             lib_name: marrow.dll
-            default_version: "0.0.22"
+            default_version: "0.0.23"
             toolchain_dir: .toolchain/blood-win
     steps:
       - uses: actions/checkout@v4
@@ -364,6 +364,17 @@ jobs:
           $env:PATH = "$(Split-Path -Parent $bloodBin)$([IO.Path]::PathSeparator)$env:PATH"
 
           $db = Join-Path $env:RUNNER_TEMP 'marrow-rel-db'
+          $bloodCache = Join-Path $env:RUNNER_TEMP 'marrow-rel-cache'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $db, $bloodCache
+          New-Item -ItemType Directory -Force -Path $bloodCache | Out-Null
+          if (-not $IsWindows) {
+            & chmod 700 $bloodCache
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $env:BLOOD_CACHE_DIR = $bloodCache
+          $env:BLOOD_TOOLCHAIN = 'local'
+          $env:BLOOD_TOOLCHAIN_AUTO = '0'
+          $env:NO_COLOR = '1'
           $pkg = Join-Path $env:RUNNER_TEMP "pkg-$($env:TARGET)"
           $out = Join-Path $env:RUNNER_TEMP 'rel-out'
           New-Item -ItemType Directory -Force -Path (Join-Path $pkg 'bin'), (Join-Path $pkg 'lib'), $out | Out-Null
@@ -958,7 +969,7 @@ jobs:
             "world_data_version": 5141,
             "lwjgl": "3.4.3-mojang",
             "jdk": 25,
-            "blood": "0.0.22",
+            "blood": "0.0.23",
             "host_abi": 1,
             "bmod_abi": ${BMOD_ABI},
             "net_abi": 1,
@@ -1043,7 +1054,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="${CFG_REPO:-anomalyco/blood}"
-          ver="${CFG_VER_GLOBAL:-0.0.22}"
+          ver="${CFG_VER_GLOBAL:-0.0.23}"
           ver="${ver#v}"
           asset="blood-${ver}-macos-arm64.tar.gz"
           dl="$RUNNER_TEMP/blood-dl"
@@ -1063,6 +1074,13 @@ jobs:
           export PATH="$(dirname "$blood_bin"):$PATH"
 
           db="$RUNNER_TEMP/marrow-rel-db"
+          rm -rf "$db" "$RUNNER_TEMP/marrow-rel-cache"
+          mkdir -p "$RUNNER_TEMP/marrow-rel-cache"
+          chmod 700 "$RUNNER_TEMP/marrow-rel-cache"
+          export BLOOD_CACHE_DIR="$RUNNER_TEMP/marrow-rel-cache"
+          export BLOOD_TOOLCHAIN=local
+          export BLOOD_TOOLCHAIN_AUTO=0
+          export NO_COLOR=1
           pkg="$RUNNER_TEMP/pkg-macos-arm64"
           out="$RUNNER_TEMP/rel-out"
           mkdir -p "$pkg/bin" "$pkg/lib" "$out"

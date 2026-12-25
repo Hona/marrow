@@ -308,7 +308,7 @@ priv fn push_provide_list_inner(mut b: std.bytes.Bytes, svc: u64, direct_runtime
     }
 }
 
-/// Emits a deterministic, portable Blood `0.0.22` fused dispatch module
+/// Emits a deterministic, portable Blood `0.0.23` fused dispatch module
 /// for `mods` in their given order (typically pre-sorted by `solve_pack_v2`).
 ///
 /// Each subscribed hook is invoked as a 0-argument call (`<mod>.on_<hook>()`)
@@ -1943,7 +1943,7 @@ priv fn push_bmod_entry_fn(
     b.push_str("}\n")
 }
 
-/// Emits a portable Blood `0.0.22` `@export("bmod_entry")` shim matching
+/// Emits a portable Blood `0.0.23` `@export("bmod_entry")` shim matching
 /// `packages/engine/sys/c/dynload.c` (`int64_t (*)(uint64_t, uint64_t, uint64_t)`)
 /// and the `abi_vtable` `BmodHeader` (88-byte `"MVT1"`, ABI v4) and
 /// `MarrowServiceVtable` (200-byte) contract.

@@ -768,7 +768,7 @@ const SEED_RUNTIME = {
   world_data_version: 5141,
   lwjgl: "3.4.3-mojang",
   jdk: 25,
-  blood: "0.0.22",
+  blood: "0.0.23",
   marrow_abi: 4,
   bmod_abi: 4,
   host_abi: 1,

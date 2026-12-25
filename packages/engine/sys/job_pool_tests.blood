@@ -2,7 +2,7 @@ namespace sys
 
 // Real-cdylib tests for `job_pool.c` and `dynload.c` split `hook_refs`/`job_refs`.
 // Compiles a real Blood `--cdylib --rt-prefix bmod` module (matching `dynload_tests.blood`)
-// so Blood 0.0.22's per-module slab allocator, `bmod_thread_enter`/`leave`, and
+// so Blood 0.0.23's per-module slab allocator, `bmod_thread_enter`/`leave`, and
 // `bmod_cdylib_last_trap`/`bmod_last_trap_msg` are exercised across 8 OS threads.
 
 priv const JP_TEST_DYN_SLOT_A: u32 = 241u32

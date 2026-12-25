@@ -93,6 +93,11 @@ runs:
         else
           unset BLOOD_STD_STORE
         fi
+        rm -rf "$RUNNER_TEMP/bloodline-cache"
+        mkdir -p "$RUNNER_TEMP/bloodline-cache"
+        chmod 700 "$RUNNER_TEMP/bloodline-cache"
+        export BLOOD_CACHE_DIR="$RUNNER_TEMP/bloodline-cache"
+        unset BLOOD_TOOLCHAIN BLOOD_TOOLCHAIN_AUTO BLOOD_DB
         "$BLOOD" pkg fetch
         mkdir -p "$RUNNER_TEMP/bin"
         "$BLOOD" --no-color --db "$RUNNER_TEMP/bloodline-db" build --opt=2 -o "$RUNNER_TEMP/bin/bloodline"

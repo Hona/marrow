@@ -162,7 +162,7 @@ Pin a version with `MARROW_VERSION=v0.3.11`, skip changing your default with `MA
 
 ### Build from source (contributors & mod authors)
 
-- **Blood toolchain:** **`v0.0.22`** from [`anomalyco/blood`](https://github.com/anomalyco/blood) (official prebuilt archives for Windows `x86_64`, macOS `arm64`, Linux `x86_64`, and Linux `arm64`; see [CI](.github/workflows/ci.yml)).
+- **Blood toolchain:** **`v0.0.23`** from [`anomalyco/blood`](https://github.com/anomalyco/blood) (official prebuilt archives for Windows `x86_64`, macOS `arm64`, Linux `x86_64`, and Linux `arm64`; see [CI](.github/workflows/ci.yml)).
 - **JDK:** **JDK 25** (`--release 25`, FFM only; set `MARROW_MC264_CP` and `MARROW_MC264_JAR` to also compile `host/src/mc264` against unobfuscated Minecraft `26.4.1`).
 - **C11 / ObjC compiler:** Clang (for the thin `packages/engine/sys/c/` OS and macOS Metal shim).
 
@@ -199,7 +199,7 @@ marrow extract-baselines --dll ./marrow.dll --agent-jar ./marrow-agent-core.jar 
 
 ### Build the site and docs
 
-The guides are Markdown in [`site/content/docs`](site/content/docs), built by [Bloodline](https://github.com/G9Pedro/bloodline). The pinned Bloodline commit currently builds with Blood `v0.0.19` and Clang 16+ (while Marrow itself builds with Blood `v0.0.22`). From the root of this repository, build it at the commit CI pins and put it on `PATH`:
+The guides are Markdown in [`site/content/docs`](site/content/docs), built by [Bloodline](https://github.com/G9Pedro/bloodline). The pinned Bloodline commit currently builds with Blood `v0.0.19` and Clang 16+ (while Marrow itself builds with Blood `v0.0.23`). From the root of this repository, build it at the commit CI pins and put it on `PATH`:
 
 ```sh
 ref=$(sed -n 's/.*BLOODLINE_REF: //p' .github/actions/build-bloodline/action.yml)

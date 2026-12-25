@@ -470,21 +470,21 @@ jobs:
             ext: tar.gz
             cli_name: marrow
             lib_name: libmarrow.so
-            default_version: "0.0.22"
+            default_version: "0.0.23"
             toolchain_dir: .toolchain/blood
           - os: macos-15
             target: macos-arm64
             ext: tar.gz
             cli_name: marrow
             lib_name: libmarrow.dylib
-            default_version: "0.0.22"
+            default_version: "0.0.23"
             toolchain_dir: .toolchain/blood
           - os: windows-latest
             target: windows-x86_64
             ext: zip
             cli_name: marrow.exe
             lib_name: marrow.dll
-            default_version: "0.0.22"
+            default_version: "0.0.23"
             toolchain_dir: .toolchain/blood-win
     steps:
       - name: Check out repository
@@ -761,11 +761,21 @@ jobs:
           $stdStore = $stdCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
 
           $bloodDb = Join-Path $env:RUNNER_TEMP 'blood-db'
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $bloodDb
+          $bloodCache = Join-Path $env:RUNNER_TEMP 'blood-cache'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $bloodDb, $bloodCache
+          New-Item -ItemType Directory -Force -Path $bloodCache | Out-Null
+          if (-not $IsWindows) {
+            & chmod 700 $bloodCache
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
           (Split-Path -Parent $bloodBin) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           "MARROW_BLOOD=$bloodBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "BLOOD_DB=$bloodDb" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BLOOD_CACHE_DIR=$bloodCache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BLOOD_TOOLCHAIN=local" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BLOOD_TOOLCHAIN_AUTO=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NO_COLOR=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           if ($stdStore) {
             "BLOOD_STD_STORE=$stdStore" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             Write-Host "BLOOD_STD_STORE=$stdStore"
