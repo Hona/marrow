@@ -10807,6 +10807,16 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         req[12u64] = if enabled { 1u8 } else { 0u8 }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_FLAG_OVERRIDE, req)
     }
+    fn place_feature(dim: i32, x: i32, y: i32, z: i32, feature_hash: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || feature_hash == 0u64 { return false }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u64_le(mut req, 16u64, feature_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLACE_FEATURE, req)
+    }
 }
 
 priv fn bmod_call_loot_stacks(ctx: VtableCallCtx, mut out: [LootStack]) -> u32 needs { VtableInvoker } {

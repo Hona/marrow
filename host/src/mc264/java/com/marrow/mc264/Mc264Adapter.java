@@ -8032,6 +8032,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         MarrowCustomBrewingRecipe.registerSerializer();
         MarrowTagCookingRecipes.registerSerializers();
         MarrowGridDensityFunction.registerType();
+        MarrowCellularDensityFunction.registerType();
+        Mc264BiomeModifiers.registerTypes();
+        Mc264CustomFeatures.registerTypes();
         Mc264RegistrySwap.captureVanillaSnapshotOnce();
         Mc264Adapter ad = active;
         if (ad == null) {
@@ -10961,14 +10964,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.chunkIngestTouched = false;
         ad.serverTerrainIngestWasActive = false;
         ad.resetDynamicRegistryIdsLocal();
-        Mc264WorldgenAdditions.apply(srv, ad.runtime.getVirtualPack(), ad.runtime.diagnostics());
         if (srv != null) {
             java.nio.file.Path wgCfgDir = ad.runtime.gameDir() != null ? ad.runtime.gameDir() : srv.getServerDirectory();
             Mc264WorldgenConfig wgCfg = Mc264WorldgenConfig.fromGameDir(wgCfgDir, ad.runtime.diagnostics());
+            Mc264CustomFeatures.setActiveConfig(wgCfg);
+            Mc264WorldgenAdditions.apply(srv.registryAccess(), ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
             net.minecraft.core.RegistryAccess wgRegs = srv.registries().compositeAccess();
             long wgSeed = srv.getWorldGenSettings().options().seed();
             Mc264BiomeRegions.apply(wgRegs, wgSeed, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
             Mc264MaterialRules.apply(wgRegs, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
+            Mc264BiomeModifiers.apply(wgRegs, wgSeed, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
         }
         ad.runtime.onBeforeWorldLoad();
         ad.clientBlockAcks.markUnpublished();
@@ -13605,6 +13610,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264WorldgenAdditions.reset();
             Mc264BiomeRegions.reset();
             Mc264MaterialRules.reset();
+            Mc264BiomeModifiers.reset();
+            Mc264CustomFeatures.reset();
             ad.playerOps.onServerStop();
             ad.attributes.reset();
             Mc264BlockExtras.reset();

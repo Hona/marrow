@@ -8172,6 +8172,12 @@ priv fn rt_dispatch_ext_hook_with_core(
             .Some(ev) => .Some(marrow.anvil_eval_event_context(ev)),
             .None => .None,
         }
+    } else if ext_id == wire.EXT_HOOK_ID_FEATURE_PLACE {
+        let fmbox: [u8] = core.frame.bytes[wire.HF_COMBAT_LOOT_MAILBOX..(wire.HF_COMBAT_LOOT_MAILBOX + wire.FEATURE_PLACE_BYTES)]
+        match marrow.decode_feature_place_event(fmbox) {
+            .Some(ev) => .Some(marrow.feature_place_event_context(ev)),
+            .None => .None,
+        }
     } else {
         .None
     }

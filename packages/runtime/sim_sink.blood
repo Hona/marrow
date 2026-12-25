@@ -1324,6 +1324,7 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == HC_BEACON_LEVEL
         || op == HC_REDSTONE_SIGNAL
         || op == HC_COMPARATOR_SIGNAL
+        || op == HC_FEATURE_GET_BLOCK
         || op == HC_MATCH_CRAFTING
         || op == HC_REDSTONE_WIRE_PROBE_BOX
         || op == HC_REDSTONE_WIRE_PROBE_BATCH
@@ -1423,6 +1424,8 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == HC_RANDOM_TICK_BLOCK
         || op == HC_APPLY_BONEMEAL_EX
         || op == HC_SET_BLOCK_SHAPE
+        || op == HC_FEATURE_SET_BLOCK
+        || op == HC_PLACE_FEATURE
         // 200..299: DebugScreenCodec (6 mutating)
         || op == SYNC_OP_DEBUG_OVERLAY_CONTROL
         || op == SYNC_OP_DEBUG_REGISTER_ENTRY

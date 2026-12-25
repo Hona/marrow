@@ -318,7 +318,13 @@ public final class VirtualPackV2 {
     private static final String PFX_WG_DENSITY_FUNCTION = "worldgen/density_function/";
     private static final String PFX_WG_NOISE_SETTINGS = "worldgen/noise_settings/";
     private static final String PFX_WG_MATERIAL_RULE = "worldgen/material_rule/";
+    private static final String PFX_WG_PROCESSOR_LIST = "worldgen/processor_list/";
     private static final String MARROW_GRID_DENSITY_TYPE = "marrow:grid";
+    private static final String MARROW_CELLULAR_DENSITY_TYPE = "marrow:cellular";
+    private static final String MARROW_FEATURE_TYPE = "marrow:feature";
+    private static final String MARROW_NOISE_SLOPE_TYPE = "marrow:noise_slope";
+    private static final String MARROW_CONFIG_CONDITION_TYPE = "marrow:config_condition";
+    private static final String MARROW_BIOME_BLOCK_SWAP_TYPE = "marrow:biome_block_swap";
     private static final String PFX_DIMENSION = "dimension/";
     private static final String PFX_PREDICATE = "predicate/";
     private static final String PFX_ENCHANTMENT = "enchantment/";
@@ -359,6 +365,9 @@ public final class VirtualPackV2 {
     private static final int REG_KIND_DENSITY_FUNCTION = 4;
     private static final int REG_KIND_NOISE_SETTINGS = 5;
     private static final int REG_KIND_MATERIAL_RULE = 6;
+    private static final int REG_KIND_FEATURE = 7;
+    private static final int REG_KIND_PLACED_FEATURE = 8;
+    private static final int REG_KIND_PROCESSOR_LIST = 9;
     private static final int WORLDGEN_MIN_Y = -2032;
     private static final int WORLDGEN_MAX_Y = 2031;
 
@@ -6129,6 +6138,15 @@ public final class VirtualPackV2 {
         if (rel.startsWith(PFX_WG_MATERIAL_RULE)) {
             return REG_KIND_MATERIAL_RULE;
         }
+        if (rel.startsWith(PFX_WG_FEATURE)) {
+            return REG_KIND_FEATURE;
+        }
+        if (rel.startsWith(PFX_WG_PLACED)) {
+            return REG_KIND_PLACED_FEATURE;
+        }
+        if (rel.startsWith(PFX_WG_PROCESSOR_LIST)) {
+            return REG_KIND_PROCESSOR_LIST;
+        }
         return REG_KIND_OTHER;
     }
 
@@ -9578,7 +9596,12 @@ public final class VirtualPackV2 {
     }
 
     private static boolean isValidVanillaFeature264(JsonObj root, Set<String> featureTypes264) {
-        String type = vanillaRegistryPath(root.getString("type"));
+        String rawType = root.getString("type");
+        if (MARROW_FEATURE_TYPE.equals(rawType)) {
+            String id = root.getString("id");
+            return id != null && isValidMcResourceLocation(id) && isOptionalJsonInt(root, "variant");
+        }
+        String type = vanillaRegistryPath(rawType);
         if (type == null) {
             return false;
         }
@@ -9598,7 +9621,22 @@ public final class VirtualPackV2 {
         }
         boolean is264 = mcVersion >= HostAbi.MC_26_4_1;
         JsonObj obj = (JsonObj) val;
-        String type = vanillaRegistryPath(obj.getString("type"));
+        String rawType = obj.getString("type");
+        if (is264 && MARROW_NOISE_SLOPE_TYPE.equals(rawType)) {
+            String hm = obj.getString("heightmap");
+            if (obj.get("heightmap") != null && !isValidHeightmapType(hm)) return false;
+            if (obj.get("min_slope") != null && !isJsonIntInRange(obj.get("min_slope"), 0, 4096)) return false;
+            if (obj.get("max_slope") != null && !isJsonIntInRange(obj.get("max_slope"), 0, 4096)) return false;
+            if (obj.get("offset") != null && !isJsonIntInRange(obj.get("offset"), 1, 16)) return false;
+            return true;
+        }
+        if (is264 && MARROW_CONFIG_CONDITION_TYPE.equals(rawType)) {
+            String ck = obj.getString("config_key");
+            return ck != null && !ck.isEmpty()
+                && isOptionalBool(obj, "config_default")
+                && isOptionalBool(obj, "invert");
+        }
+        String type = vanillaRegistryPath(rawType);
         if (type == null) {
             return false;
         }
@@ -10785,8 +10823,8 @@ public final class VirtualPackV2 {
                 return false;
             }
             if ("type".equals(memberKey)) {
-                // Built-in marrow:grid DensityFunction registered in BuiltInRegistries.DENSITY_FUNCTION_TYPE.
-                if (MARROW_GRID_DENSITY_TYPE.equals(val)) {
+                // Built-in marrow:grid and marrow:cellular DensityFunctions.
+                if (MARROW_GRID_DENSITY_TYPE.equals(val) || MARROW_CELLULAR_DENSITY_TYPE.equals(val)) {
                     if (regKind == REG_KIND_DENSITY_FUNCTION) {
                         return true;
                     }
@@ -10799,6 +10837,15 @@ public final class VirtualPackV2 {
                     if (regKind == REG_KIND_WORLD_PRESET && depth >= 6) {
                         return true;
                     }
+                }
+                // Built-in marrow:feature and marrow:{noise_slope,config_condition} worldgen codecs.
+                if (MARROW_FEATURE_TYPE.equals(val)
+                    && (regKind == REG_KIND_FEATURE || regKind == REG_KIND_PLACED_FEATURE)) {
+                    return true;
+                }
+                if ((MARROW_NOISE_SLOPE_TYPE.equals(val) || MARROW_CONFIG_CONDITION_TYPE.equals(val))
+                    && regKind == REG_KIND_PLACED_FEATURE) {
+                    return true;
                 }
                 // LevelStem.type is Holder<DimensionType> (data-driven registry, not a Java codec).
                 if (regKind == REG_KIND_DIMENSION && depth == 1 && !ownerFromArray) {
@@ -10840,6 +10887,9 @@ public final class VirtualPackV2 {
             if ("damage_type".equals(memberKey)) {
                 // DamageEntity / ExplodeEffect / SulfurCubeArchetype.ContactDamage hold Holder<DamageType>.
                 return isValidMcResourceLocation(val);
+            }
+            if ("processor_type".equals(memberKey) && regKind == REG_KIND_PROCESSOR_LIST) {
+                return MARROW_BIOME_BLOCK_SWAP_TYPE.equals(val);
             }
             if ("entity_type".equals(memberKey) || "minecraft:entity_type".equals(memberKey)) {
                 return knownEntityIds != null && knownEntityIds.contains(val);

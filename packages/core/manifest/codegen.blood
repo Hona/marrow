@@ -1424,6 +1424,20 @@ priv fn push_bmod_ext_hook_fns(
         b.push_str("        return 0i64\n")
         b.push_str("    }\n")
     }
+    if (union_ext_hooks & EXT_HOOK_FEATURE_PLACE) != 0u64 {
+        b.push_str("    if ext_id == 15u64 {\n")
+        b.push_str("        let raw: [u8; 192] = [0u8; 192]\n")
+        b.push_str("        BmodC.mbmod_mem_read(payload_ptr, mut raw)\n")
+        b.push_str("        let .Some(ev) = marrow.decode_feature_place_event(raw) else {\n")
+        b.push_str("            return BMOD_ERR_BAD_ARG.to_i64()\n")
+        b.push_str("        }\n")
+        b.push_str("        let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()\n")
+        b.push_str("        provide { marrow.VtableInvoker = BmodCInvoker } {\n")
+        push_bmod_ext_hook_slots(mut b, mods, slots, slot_ns, 14u32)
+        b.push_str("        }\n")
+        b.push_str("        return 0i64\n")
+        b.push_str("    }\n")
+    }
     b.push_str("    0i64\n")
     b.push_str("}\n\n")
 }

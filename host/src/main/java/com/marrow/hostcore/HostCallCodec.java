@@ -82,6 +82,9 @@ public final class HostCallCodec {
     public static final int HC_RANDOM_TICK_BLOCK = 149;
     public static final int HC_APPLY_BONEMEAL_EX = 150;
     public static final int HC_SET_BLOCK_SHAPE = 151;
+    public static final int HC_FEATURE_GET_BLOCK = 152;
+    public static final int HC_FEATURE_SET_BLOCK = 153;
+    public static final int HC_PLACE_FEATURE = 154;
 
     // --- Per-position dynamic multi-AABB block shapes (HC_SET_BLOCK_SHAPE / MBS1_BLOCK_SHAPE_SET) ---
     public static final int BLOCK_SHAPE_CH_OUTLINE = 1 << 0;

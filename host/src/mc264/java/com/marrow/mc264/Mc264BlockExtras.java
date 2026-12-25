@@ -283,8 +283,6 @@ public final class Mc264BlockExtras {
 
     private static int hcSetBlockFlags(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
         if (inLen != 24) return HostCallCodec.HC_ERR_BAD_ARG;
-        MinecraftServer srv = ad.server();
-        if (srv == null || !srv.isSameThread()) return replyBool(out, outCap, false);
         int dim = HostCallCodec.getLe32(in, 0);
         int x = HostCallCodec.getLe32(in, 4);
         int y = HostCallCodec.getLe32(in, 8);
@@ -292,6 +290,11 @@ public final class Mc264BlockExtras {
         int stateId = HostCallCodec.getLe32(in, 16);
         int flags = HostCallCodec.getLe32(in, 20);
         if ((flags & ~SET_BLOCK_FLAGS_MASK) != 0) return replyBool(out, outCap, false);
+        if (Mc264CustomFeatures.hasActiveScope()) {
+            return replyBool(out, outCap, Mc264CustomFeatures.setBlockInActiveScope(ad, dim, x, y, z, stateId, flags));
+        }
+        MinecraftServer srv = ad.server();
+        if (srv == null || !srv.isSameThread()) return replyBool(out, outCap, false);
         ServerLevel lvl = ad.levelForDim(dim);
         if (lvl == null) return replyBool(out, outCap, false);
         BlockPos pos = new BlockPos(x, y, z);

@@ -669,6 +669,12 @@ public final class HostCoreRuntime {
     public static final int ANVIL_EVAL_MAGIC = 0x3156_414D;
     public static final int ANVIL_EVAL_VERSION = 1;
     public static final int ANVIL_RENAME_MAX_BYTES = 128;
+    /** 1-based extended hook ID for server-side {@code .FeaturePlace} ({@code on_feature_place}). */
+    public static final int EXT_HOOK_ID_FEATURE_PLACE = 15;
+    /** Little-endian {@code "MFP1"} magic for {@code .FeaturePlace} mailbox payloads (192 B). */
+    public static final int FEATURE_PLACE_MAGIC = 0x3150_464D;
+    public static final int FEATURE_PLACE_VERSION = 1;
+    public static final int FEATURE_PLACE_PARAMS_MAX_BYTES = 128;
     /** Custom output returned by {@link #dispatchAnvilEval} when a mod calls {@code WorldWrite.anvil_set_result}. */
     public record AnvilEvalResult(long itemHash, int metaId, int count, int xpCost, int materialCost) {}
     private static final ThreadLocal<AnvilEvalResult[]> ACTIVE_ANVIL_RESULT = new ThreadLocal<>();
@@ -7703,7 +7709,8 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_LIVING_DAMAGED
             || id == EXT_HOOK_ID_PROJECTILE_EVENT
             || id == EXT_HOOK_ID_ITEM_PICKUP
-            || id == EXT_HOOK_ID_ANVIL_EVAL;
+            || id == EXT_HOOK_ID_ANVIL_EVAL
+            || id == EXT_HOOK_ID_FEATURE_PLACE;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -9642,6 +9649,71 @@ public final class HostCoreRuntime {
         }
         drainServerCommandsForActor(playerActorId);
         return out >= 0 ? box[0] : null;
+    }
+
+    /**
+     * Dispatches the server-side {@code .FeaturePlace} extended hook
+     * ({@link #EXT_HOOK_ID_FEATURE_PLACE}, {@code MFP1}, 192 B). Safe to invoke from
+     * {@code ChunkStatus.FEATURES} worker threads as well as the server thread; callers must
+     * serialize via {@code eventContextLock} (held here) and this method does not drain the
+     * server command ring on worker threads.
+     */
+    public int dispatchFeaturePlace(
+        long featureHash,
+        int dim,
+        int originX,
+        int originY,
+        int originZ,
+        long seed,
+        int minY,
+        int maxY,
+        int variant,
+        int flags,
+        long paramsHash,
+        byte[] paramsUtf8
+    ) {
+        if (featureHash == 0L || shutdownDone || !initialized
+            || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return 0;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_FEATURE_PLACE", EXT_HOOK_ACTIVE_BIT)) {
+            return 0;
+        }
+        int plen = (paramsUtf8 != null && paramsUtf8.length > 0)
+            ? truncateUtf8Len(paramsUtf8, FEATURE_PLACE_PARAMS_MAX_BYTES)
+            : 0;
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return 0;
+            }
+            long[] saved = new long[24];
+            for (int i = 0; i < 24; i++) saved[i] = frame.getLong(base + (long) i * 8L);
+            try {
+                for (int i = 0; i < 24; i++) frame.putLong(base + (long) i * 8L, 0L);
+                frame.putInt(base, FEATURE_PLACE_MAGIC);
+                frame.putShort(base + 4L, (short) FEATURE_PLACE_VERSION);
+                frame.putShort(base + 6L, (short) plen);
+                frame.putLong(base + 8L, featureHash);
+                frame.putInt(base + 16L, dim);
+                frame.putInt(base + 20L, originX);
+                frame.putInt(base + 24L, originY);
+                frame.putInt(base + 28L, originZ);
+                frame.putLong(base + 32L, seed);
+                frame.putInt(base + 40L, minY);
+                frame.putInt(base + 44L, maxY);
+                frame.putInt(base + 48L, variant);
+                frame.putInt(base + 52L, flags);
+                frame.putLong(base + 56L, paramsHash);
+                for (int i = 0; i < plen; i++) {
+                    frame.putByte(base + 64L + i, paramsUtf8[i]);
+                }
+                return dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_FEATURE_PLACE));
+            } finally {
+                for (int i = 0; i < 24; i++) frame.putLong(base + (long) i * 8L, saved[i]);
+            }
+        }
     }
 
     /** Records a custom output during an active {@link #dispatchAnvilEval} on the calling thread. */

@@ -814,6 +814,10 @@ priv fn rt_log_lost_blocks(mut b: HostBridge) {
 }
 
 priv fn rtw_set_block(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, state_id: u32) needs { sys.SysC } {
+    if rt_in_feature_place(b) {
+        let _ok: bool = rtw_feature_set_block(b, dim, x, y, z, state_id)
+        return
+    }
     if rt_block_write_room(b) < RT_SET_BLOCK_BYTES {
         rt_note_lost_blocks(mut b, "set_block", 1u64)
         return
@@ -871,6 +875,10 @@ priv fn rtw_fill_box(
     let hy: i64 = if y0 <= y1 { y1.to_i64() } else { y0.to_i64() }
     let lz: i64 = if z0 <= z1 { z0.to_i64() } else { z1.to_i64() }
     let hz: i64 = if z0 <= z1 { z1.to_i64() } else { z0.to_i64() }
+    if rt_in_feature_place(b) {
+        rtw_feature_fill_box(b, dim, lx, ly, lz, hx, hy, hz, state_id)
+        return
+    }
     let live: bool = rt_bridge_uses_live_world(b)
     let sim_idx: u64 = if live { 0u64 } else { rt_ensure_dim_idx(mut b.sim, dim) }
     let has_ring: bool = rt_bridge_has_cmd_ring(b)
@@ -3812,7 +3820,11 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         let b_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx2)
         let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
-        rtw_get_block(b_sl2[0u64], dim, x, y, z)
+        if rt_in_feature_place(b_sl2[0u64]) {
+            rtw_feature_get_block(b_sl2[0u64], dim, x, y, z)
+        } else {
+            rtw_get_block(b_sl2[0u64], dim, x, y, z)
+        }
     }
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
         let b_bx3: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -5462,7 +5474,11 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_bx42: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx42)
         let b_sl42: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx42)
-        rtw_get_block(b_sl42[0u64], dim, x, y, z)
+        if rt_in_feature_place(b_sl42[0u64]) {
+            rtw_feature_get_block(b_sl42[0u64], dim, x, y, z)
+        } else {
+            rtw_get_block(b_sl42[0u64], dim, x, y, z)
+        }
     }
     fn is_loaded(dim: i32, cx: i32, cz: i32) -> bool {
         let b_bx43: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -7932,6 +7948,13 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         let slot: u32 = b_sl[0u64].active_mod_slot
         rtw_set_block_flag_override(mut b_sl[0u64], slot, block_hash, flag_mask, enabled)
+    }
+    fn place_feature(dim: i32, x: i32, y: i32, z: i32, feature_hash: u64) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_place_feature(mut b_sl[0u64], dim, x, y, z, feature_hash)
     }
     fn lectern_set(dim: i32, x: i32, y: i32, z: i32, op: u8, page: u32, player_id: u32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

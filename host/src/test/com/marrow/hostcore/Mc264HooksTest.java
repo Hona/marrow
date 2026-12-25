@@ -7568,17 +7568,17 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 124, "expected 124 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 126, "expected 126 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 212,
-            "expected 212 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 214,
+            "expected 214 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 213,
-            "expected 213 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 215,
+            "expected 215 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 214, "expected 214 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 216, "expected 216 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_COLLISIONS, true), "server targets BlockCollisions");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_COLLISIONS, false, false, false),
             "base client targets BlockCollisions");
@@ -7764,7 +7764,9 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_CHUNK_GENERATOR,
             Mc264Hooks.CLS_SEQUENCE_RULE,
             Mc264Hooks.CLS_MATERIAL_RULE_HOLDER,
-            Mc264Hooks.CLS_NOISE_GENERATOR_SETTINGS
+            Mc264Hooks.CLS_NOISE_GENERATOR_SETTINGS,
+            Mc264Hooks.CLS_BIOME_GENERATION_SETTINGS,
+            Mc264Hooks.CLS_TEMPLATE_STRUCTURE_PIECE
         )) {
             check(Mc264Hooks.isTargetClass(cls, true), "server targets " + cls);
             check(Mc264Hooks.isTargetClass(cls, false), "client targets " + cls);
@@ -8374,10 +8376,14 @@ public final class Mc264HooksTest {
                     check(patched != null && patched.length > 0, "patched " + internal);
                     Set<String> baseline = new java.util.HashSet<>();
                     for (VerifyError e : ClassFileHooker.verify(raw, resolver)) {
-                        baseline.add(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*"));
+                        baseline.add(String.valueOf(e.getMessage())
+                            .replaceAll(" @\\d+", " @*")
+                            .replaceAll("exception handler \\d+", "exception handler *"));
                     }
                     List<VerifyError> newErrs = ClassFileHooker.verify(patched, resolver).stream()
-                        .filter(e -> !baseline.contains(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*")))
+                        .filter(e -> !baseline.contains(String.valueOf(e.getMessage())
+                            .replaceAll(" @\\d+", " @*")
+                            .replaceAll("exception handler \\d+", "exception handler *")))
                         .toList();
                     check(newErrs.isEmpty(), "ClassFile.verify introduced errors in " + internal + ": " + newErrs);
                     if (Mc264Hooks.CLS_LEVEL_RENDERER.equals(internal)) {
@@ -8698,6 +8704,20 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "materialRule", "()Lnet/minecraft/core/Holder;")
                                 .contains(Mc264Hooks.MATERIAL_RULES + ".filterSettingsRule"),
                             "patched 26.4.1 NoiseGeneratorSettings.materialRule calls filterSettingsRule");
+                        check(methodInvokes(patched, "aquifers", "()Ljava/util/Optional;")
+                                .contains(Mc264Hooks.BIOME_MODIFIERS + ".filterAquifers"),
+                            "patched 26.4.1 NoiseGeneratorSettings.aquifers calls filterAquifers");
+                    } else if (Mc264Hooks.CLS_BIOME_GENERATION_SETTINGS.equals(internal)) {
+                        check(methodInvokes(patched, "features", "()Ljava/util/List;")
+                                .contains(Mc264Hooks.BIOME_MODIFIERS + ".filterFeatures"),
+                            "patched 26.4.1 BiomeGenerationSettings.features calls filterFeatures");
+                        check(methodInvokes(patched, "hasFeature", "(Lnet/minecraft/world/level/levelgen/placement/PlacedFeature;)Z")
+                                .contains(Mc264Hooks.BIOME_MODIFIERS + ".filterHasFeature"),
+                            "patched 26.4.1 BiomeGenerationSettings.hasFeature calls filterHasFeature");
+                    } else if (Mc264Hooks.CLS_TEMPLATE_STRUCTURE_PIECE.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "postProcess", Mc264Hooks.DESC_TEMPLATE_PIECE_POST_PROCESS);
+                        check(inv.contains(Mc264Hooks.BIOME_MODIFIERS + ".placeTemplateWithRepalettes"),
+                            "patched 26.4.1 TemplateStructurePiece.postProcess redirects placeInWorld");
                     } else if (Mc264Hooks.CLS_PARTICLE_RESOURCES.equals(internal)) {
                         Set<String> prInv = methodInvokes(patched, "bootstrap", "(Lnet/minecraft/core/WritableRegistry;)V");
                         check(prInv.contains(Mc264Hooks.CLIENT_REGISTRY_SWAP + ".captureVanillaParticleProvidersOnce")

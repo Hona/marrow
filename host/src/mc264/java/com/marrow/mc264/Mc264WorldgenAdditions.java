@@ -295,6 +295,17 @@ public final class Mc264WorldgenAdditions {
      * Idempotent when called repeatedly for the same {@link RegistryAccess} instance.
      */
     public static ApplyResult apply(RegistryAccess registries, VirtualPackV2 vpack, HostDiagRing diag) {
+        return apply(registries, vpack, Mc264WorldgenConfig.EMPTY, diag);
+    }
+
+    /** Applies all mounted {@code marrow_worldgen} pool and processor additions with {@code .bcfg} gating. */
+    public static ApplyResult apply(
+        RegistryAccess registries,
+        VirtualPackV2 vpack,
+        Mc264WorldgenConfig config,
+        HostDiagRing diag
+    ) {
+        Mc264WorldgenConfig cfg = config != null ? config : Mc264WorldgenConfig.EMPTY;
         if (registries == null || vpack == null) {
             return new ApplyResult(0, 0, 0, 0);
         }
@@ -334,13 +345,13 @@ public final class Mc264WorldgenAdditions {
                 if (regOps == null) {
                     regOps = RegistryOps.create(JsonOps.INSTANCE, registries);
                 }
-                applyProcessorFile(ns, procBytes, procReg, regOps, procMut, counts, diag);
+                applyProcessorFile(ns, procBytes, procReg, regOps, cfg, procMut, counts, diag);
             }
         }
         for (String ns : namespaces) {
             byte[] poolBytes = vpack.getResource(true, ns, POOL_ADDITIONS_PATH);
             if (poolBytes != null) {
-                applyPoolFile(ns, poolBytes, poolReg, procReg, rawMut, elemGroups, groupDefs, counts, diag);
+                applyPoolFile(ns, poolBytes, poolReg, procReg, cfg, rawMut, elemGroups, groupDefs, counts, diag);
             }
         }
 
@@ -542,6 +553,7 @@ public final class Mc264WorldgenAdditions {
         byte[] bytes,
         Registry<StructureTemplatePool> poolReg,
         Registry<StructureProcessorList> procReg,
+        Mc264WorldgenConfig cfg,
         IdentityHashMap<StructureTemplatePool, List<Pair<StructurePoolElement, Integer>>> rawMut,
         IdentityHashMap<StructurePoolElement, GroupCap> elemGroups,
         HashMap<String, GroupCap> groupDefs,
@@ -572,6 +584,9 @@ public final class Mc264WorldgenAdditions {
                 continue;
             }
             JsonObject obj = item.getAsJsonObject();
+            if (!cfg.isEnabled(obj, ns)) {
+                continue;
+            }
             if (hasLoaderOrCustomCodecKey(obj, false, 0)) {
                 warn(diag, "WG_POOL_INVALID", src + " entries[" + i + "]: loader-prefixed key is not allowed");
                 counts[2]++;
@@ -700,6 +715,7 @@ public final class Mc264WorldgenAdditions {
         byte[] bytes,
         Registry<StructureProcessorList> procReg,
         DynamicOps<JsonElement> regOps,
+        Mc264WorldgenConfig cfg,
         IdentityHashMap<StructureProcessorList, List<StructureProcessor>> procMut,
         int[] counts,
         HostDiagRing diag
@@ -723,6 +739,9 @@ public final class Mc264WorldgenAdditions {
                 continue;
             }
             JsonObject obj = item.getAsJsonObject();
+            if (!cfg.isEnabled(obj, ns)) {
+                continue;
+            }
             if (hasLoaderOrCustomCodecKey(obj, true, 0)) {
                 warn(diag, "WG_PROCESSOR_INVALID",
                     src + " entries[" + i + "]: loader-prefixed key or non-vanilla codec type is not allowed");
@@ -825,7 +844,8 @@ public final class Mc264WorldgenAdditions {
                         || "rule_test".equals(k) || k.endsWith("_type"))) {
                     String s = v.getAsString();
                     int colon = s.indexOf(':');
-                    if (colon > 0 && !s.startsWith("minecraft:")) {
+                    if (colon > 0 && !s.startsWith("minecraft:")
+                        && !("processor_type".equals(k) && "marrow:biome_block_swap".equals(s))) {
                         return true;
                     }
                 }

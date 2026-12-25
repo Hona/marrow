@@ -1,0 +1,194 @@
+namespace marrow
+
+// `.FeaturePlace` (`MFP1`, 192 B, `EXT_HOOK_ID_FEATURE_PLACE = 15`) and
+// `WorldWrite.place_feature` (`OP_WW_PLACE_FEATURE`) codec + `SimHost` state.
+
+/// Maximum inline UTF-8 byte length of `FeaturePlaceEvent.params_bytes` (`128`).
+pub const FEATURE_PLACE_PARAMS_MAX_BYTES: u64 = 128u64
+
+/// `FeaturePlaceEvent.flags` bit 0: active target is a `WorldGenRegion` (async chunk generation)
+/// rather than a live `ServerLevel` (such as `/place feature` or `WorldWrite.place_feature`).
+pub const FEATURE_PLACE_FLAG_WORLDGEN_REGION: u32 = wire.FEATURE_PLACE_FLAG_WORLDGEN_REGION
+
+/// Bitmask of all valid `FeaturePlaceEvent.flags` bits.
+pub const FEATURE_PLACE_FLAG_MASK: u32 = wire.FEATURE_PLACE_FLAG_MASK
+
+/// Typed server-side event passed to `pub fn on_feature_place(ev: marrow.FeaturePlaceEvent)`.
+///
+/// While `on_feature_place` runs, `WorldRead.get_block`, `WorldWrite.set_block`,
+/// `WorldWrite.fill_box`, and `WorldWrite.set_block_flags` are bound to the active
+/// `WorldGenLevel` (bounded to `32,768` writes and checked against `WorldGenRegion`'s write zone).
+/// The feature reports `placed = true` to Minecraft whenever at least one block is written.
+@derive(Copy)
+pub struct FeaturePlaceEvent {
+    /// `xxh64(id, 0)` of the `marrow:feature` JSON's `id` field.
+    pub feature_hash: u64
+    /// Target dimension ID.
+    pub dim: i32
+    /// Feature origin block X.
+    pub origin_x: i32
+    /// Feature origin block Y.
+    pub origin_y: i32
+    /// Feature origin block Z.
+    pub origin_z: i32
+    /// Deterministic 64-bit RNG seed drawn from the feature's `RandomSource`.
+    pub seed: u64
+    /// Inclusive minimum buildable Y of the active `WorldGenLevel`.
+    pub min_y: i32
+    /// Inclusive maximum buildable Y of the active `WorldGenLevel`.
+    pub max_y: i32
+    /// Optional integer `variant` from the `marrow:feature` JSON (default `0`).
+    pub variant: i32
+    /// `FEATURE_PLACE_FLAG_*` bitmask.
+    pub flags: u32
+    /// `xxh64(full_params_utf8, 0)` (`0` when `params` is empty).
+    pub params_hash: u64
+    /// Valid UTF-8 byte length inside `params_bytes` (`0..=128`).
+    pub params_len: u16
+    /// Inline UTF-8 `params` string or compact JSON (use `feature_place_params(ev)` to read as `str`).
+    pub params_bytes: [u8; 128]
+}
+
+/// Returns the UTF-8 `params` string from a `FeaturePlaceEvent` (`""` when empty or invalid).
+pub fn feature_place_params(ev: FeaturePlaceEvent) -> str {
+    let n: u64 = ev.params_len.to_u64()
+    if n == 0u64 || n > FEATURE_PLACE_PARAMS_MAX_BYTES { return "" }
+    try { std.text.from_utf8_slice(ev.params_bytes[0u64..n])? } catch { std.Malformed { .. } => "" }
+}
+
+/// Encodes a `FeaturePlaceEvent` into a 192-byte little-endian `MFP1` v1 payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_feature_place_event(mut dst: [u8], ev: FeaturePlaceEvent) -> bool {
+    if dst.len() < wire.FEATURE_PLACE_BYTES
+        || ev.feature_hash == 0u64
+        || ev.params_len.to_u64() > FEATURE_PLACE_PARAMS_MAX_BYTES
+        || (ev.flags & (~FEATURE_PLACE_FLAG_MASK)) != 0u32
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < wire.FEATURE_PLACE_BYTES { dst[i] = 0u8; i += 1u64 }
+    wire.put_u32_le(mut dst, 0u64, wire.FEATURE_PLACE_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.FEATURE_PLACE_VERSION)
+    wire.put_u16_le(mut dst, 6u64, ev.params_len)
+    wire.put_u64_le(mut dst, 8u64, ev.feature_hash)
+    wire.put_i32_le(mut dst, 16u64, ev.dim)
+    wire.put_i32_le(mut dst, 20u64, ev.origin_x)
+    wire.put_i32_le(mut dst, 24u64, ev.origin_y)
+    wire.put_i32_le(mut dst, 28u64, ev.origin_z)
+    wire.put_u64_le(mut dst, 32u64, ev.seed)
+    wire.put_i32_le(mut dst, 40u64, ev.min_y)
+    wire.put_i32_le(mut dst, 44u64, ev.max_y)
+    wire.put_i32_le(mut dst, 48u64, ev.variant)
+    wire.put_u32_le(mut dst, 52u64, ev.flags)
+    wire.put_u64_le(mut dst, 56u64, ev.params_hash)
+    let n: u64 = ev.params_len.to_u64()
+    i = 0u64
+    while i < n { dst[64u64 + i] = ev.params_bytes[i]; i += 1u64 }
+    true
+}
+
+/// Decodes and validates a 192-byte little-endian `MFP1` v1 `FeaturePlaceEvent`.
+@budget(max_heap_allocs: 0)
+pub fn decode_feature_place_event(src: [u8]) -> Option<FeaturePlaceEvent> {
+    if src.len() < wire.FEATURE_PLACE_BYTES
+        || wire.get_u32_le(src, 0u64) != wire.FEATURE_PLACE_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.FEATURE_PLACE_VERSION
+    {
+        return .None
+    }
+    let plen: u16 = wire.get_u16_le(src, 6u64)
+    let fhash: u64 = wire.get_u64_le(src, 8u64)
+    let flags: u32 = wire.get_u32_le(src, 52u64)
+    if fhash == 0u64 || plen.to_u64() > FEATURE_PLACE_PARAMS_MAX_BYTES || (flags & (~FEATURE_PLACE_FLAG_MASK)) != 0u32 {
+        return .None
+    }
+    let pb: [u8; 128] = [0u8; 128]
+    let n: u64 = plen.to_u64()
+    let i: u64 = 0u64
+    while i < n { pb[i] = src[64u64 + i]; i += 1u64 }
+    .Some(FeaturePlaceEvent {
+        feature_hash: fhash
+        dim: wire.get_i32_le(src, 16u64)
+        origin_x: wire.get_i32_le(src, 20u64)
+        origin_y: wire.get_i32_le(src, 24u64)
+        origin_z: wire.get_i32_le(src, 28u64)
+        seed: wire.get_u64_le(src, 32u64)
+        min_y: wire.get_i32_le(src, 40u64)
+        max_y: wire.get_i32_le(src, 44u64)
+        variant: wire.get_i32_le(src, 48u64)
+        flags: flags
+        params_hash: wire.get_u64_le(src, 56u64)
+        params_len: plen
+        params_bytes: pb
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_feature_place` runs.
+@budget(max_heap_allocs: 0)
+pub fn feature_place_event_context(ev: FeaturePlaceEvent) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_FEATURE_PLACE.to_u16()
+    ctx.dim = ev.dim
+    ctx.x = ev.origin_x
+    ctx.y = ev.origin_y
+    ctx.z = ev.origin_z
+    ctx.block_hash = ev.feature_hash
+    ctx.flags = ev.flags
+    ctx
+}
+
+/// One recorded `WorldWrite.place_feature` call inside `SimHost`.
+@derive(Copy, Eq)
+pub struct SimPlacedFeature {
+    /// Target dimension ID.
+    pub dim: i32
+    /// Origin block X.
+    pub x: i32
+    /// Origin block Y.
+    pub y: i32
+    /// Origin block Z.
+    pub z: i32
+    /// Requested `worldgen/feature` `xxh64("ns:path", 0)`.
+    pub feature_hash: u64
+}
+
+/// Deterministic in-memory state for `WorldWrite.place_feature` in `SimHost`.
+pub struct SimFeatureState {
+    /// Registered `feature_hash -> returns_true` outcomes (unregistered hashes return `false`).
+    pub known: Map<u64, bool>
+    /// Recorded successful `WorldWrite.place_feature` calls in order.
+    pub placed: Vec<SimPlacedFeature>
+}
+
+/// Returns an empty `SimFeatureState`.
+pub fn sim_feature_state_new() -> SimFeatureState {
+    SimFeatureState {
+        known: Map.new<u64, bool>()
+        placed: Vec.new<SimPlacedFeature>()
+    }
+}
+
+/// Registers a simulated `worldgen/feature` hash and its `place_feature` return value on `SimHost`.
+pub fn sim_register_feature(s: std.sync.Shared<std.sync.Mutex<SimState>>, feature_hash: u64, succeeds: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.features.known.insert(feature_hash, succeeds)
+    })
+}
+
+/// Drains and returns all recorded successful `WorldWrite.place_feature` calls from `SimHost`.
+pub fn sim_take_placed_features(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimPlacedFeature> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimPlacedFeature>>(s, |mut st: SimState| -> Vec<SimPlacedFeature> {
+        std.mem.replace(mut st.features.placed, Vec.new<SimPlacedFeature>())
+    })
+}
+
+/// Locked `SimFeatureState` implementation of `WorldWrite.place_feature`.
+pub fn sim_place_feature_locked(mut fs: SimFeatureState, dim: i32, x: i32, y: i32, z: i32, feature_hash: u64) -> bool {
+    if feature_hash == 0u64 { return false }
+    let ok: bool = fs.known.lookup(feature_hash) ?? false
+    if ok {
+        fs.placed.push(SimPlacedFeature { dim: dim, x: x, y: y, z: z, feature_hash: feature_hash })
+    }
+    ok
+}
