@@ -1502,3 +1502,56 @@ test "flex_intrinsic_cancelling_margins_preserve_child_size" {
     assert approx(rc.w, 50.0f32, 0.01f32)
     assert approx(rc.h, 75.0f32, 0.01f32)
 }
+
+test "grow and shrink share space from the flex basis and not from clamped min or max size" {
+    let tree: LayoutTree = LayoutTree.new()
+    let root: u32 = tree.add_node(style_row())
+    let a: Style = style_default()
+    a.width = len_px(0.0f32)
+    a.min_w = 50.0f32
+    a.grow = 1.0f32
+    let b: Style = style_default()
+    b.width = len_px(0.0f32)
+    b.grow = 1.0f32
+    let na: u32 = tree.add_node(a)
+    let nb: u32 = tree.add_node(b)
+    tree.add_child(root, na)
+    tree.add_child(root, nb)
+    tree.compute(root, 200.0f32, 20.0f32)
+    assert tree.rect_of(na).w == 100.0f32
+    assert tree.rect_of(nb).w == 100.0f32
+
+    let t2: LayoutTree = LayoutTree.new()
+    let r2: u32 = t2.add_node(style_row())
+    let c: Style = style_default()
+    c.width = len_px(150.0f32)
+    c.max_w = 40.0f32
+    c.grow = 1.0f32
+    let d: Style = style_default()
+    d.width = len_px(20.0f32)
+    d.grow = 1.0f32
+    let nc: u32 = t2.add_node(c)
+    let nd: u32 = t2.add_node(d)
+    t2.add_child(r2, nc)
+    t2.add_child(r2, nd)
+    t2.compute(r2, 200.0f32, 20.0f32)
+    assert t2.rect_of(nc).w == 40.0f32
+    assert t2.rect_of(nd).w == 160.0f32
+
+    let t3: LayoutTree = LayoutTree.new()
+    let r3: u32 = t3.add_node(style_row())
+    let e: Style = style_default()
+    e.width = len_px(150.0f32)
+    e.max_w = 120.0f32
+    e.shrink = 1.0f32
+    let f: Style = style_default()
+    f.width = len_px(150.0f32)
+    f.shrink = 1.0f32
+    let ne: u32 = t3.add_node(e)
+    let nf: u32 = t3.add_node(f)
+    t3.add_child(r3, ne)
+    t3.add_child(r3, nf)
+    t3.compute(r3, 100.0f32, 20.0f32)
+    assert approx(t3.rect_of(ne).w, 50.0f32, 0.01f32)
+    assert approx(t3.rect_of(nf).w, 50.0f32, 0.01f32)
+}
