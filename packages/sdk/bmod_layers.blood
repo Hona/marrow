@@ -3453,6 +3453,53 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         let total: u64 = TOOLTIP_ADD_REQ_HDR_BYTES + n
         bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_ADD_TOOLTIP_LINE, req[0u64..total])
     }
+    fn tooltip_context() -> Option<TooltipContext> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return .None }
+        let empty: [u8; 0] = []
+        let resp: [u8; 57] = [0u8; 57]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_TOOLTIP_CONTEXT, empty, mut resp) else { return .None }
+        if n < 57u64 || resp[0u64] != 1u8 { return .None }
+        decode_tooltip_context(resp[1u64..57u64])
+    }
+    fn tooltip_suppress(mask: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || (mask & (~TOOLTIP_SUPPRESS_MASK)) != 0u32 { return false }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, mask)
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_TOOLTIP_SUPPRESS, req)
+    }
+    fn tooltip_add_line(text: str, rgba: u32, flags: u8) -> bool {
+        bmod_call_tooltip_text(ctx, OP_UI_TOOLTIP_ADD_LINE, text, rgba, flags, TOOLTIP_HOOK_MAX_LINE_BYTES, TOOLTIP_HOOK_LINE_FLAG_MASK, true)
+    }
+    fn tooltip_add_component(width: u16, height: u16, cmds: [u8]) -> u32 {
+        bmod_call_tooltip_add_component(ctx, width, height, cmds)
+    }
+    fn tooltip_set_name(text: str, rgba: u32, flags: u8) -> bool {
+        bmod_call_tooltip_text(ctx, OP_UI_TOOLTIP_SET_NAME, text, rgba, flags, TOOLTIP_MAX_NAME_BYTES, TOOLTIP_NAME_FLAG_MASK, false)
+    }
+    fn tooltip_placed_rect(slot_tag: u32) -> Option<TooltipPlacement> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return .None }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, slot_tag)
+        let resp: [u8; 33] = [0u8; 33]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_TOOLTIP_PLACED_RECT, req, mut resp) else { return .None }
+        if n < 33u64 || resp[0u64] != 1u8 { return .None }
+        decode_tooltip_placement(resp[1u64..33u64])
+    }
+    fn tooltip_lock_slot(container_id: i32, slot_index: i32, anchor_x: i32, anchor_y: i32, use_slot_rect: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+        let req: [u8; 20] = [0u8; 20]
+        if !encode_tooltip_lock_req(mut req, container_id, slot_index, anchor_x, anchor_y, use_slot_rect) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_TOOLTIP_LOCK_SLOT, req)
+    }
+    fn item_tooltip_lines(item_hash: u64, meta_id: u32, mut out: [u8]) -> i64 {
+        bmod_call_item_tooltip_lines(ctx, item_hash, meta_id, mut out)
+    }
+    fn tooltip_show_item(item_hash: u64, meta_id: u32, count: u32, x: i32, y: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || item_hash == 0u64 || meta_id == META_ID_INVALID || count == 0u32 { return false }
+        let req: [u8; 24] = [0u8; 24]
+        if !encode_tooltip_show_req(mut req, item_hash, meta_id, count, x, y) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_TOOLTIP_SHOW_ITEM, req)
+    }
 }
 
 priv fn bmod_decode_player_tab_text(resp: [u8], mut text: [u8]) -> u32 {
@@ -7136,6 +7183,29 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             }
         }
         total.to_u32()
+    }
+    fn item_stack_click_context() -> Option<ItemStackClickContext> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return .None }
+        let empty: [u8; 0] = []
+        let resp: [u8; 49] = [0u8; 49]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_STACK_CLICK_CONTEXT, empty, mut resp) else { return .None }
+        if n < 49u64 || resp[0u64] != 1u8 { return .None }
+        decode_item_stack_click_context(resp[1u64..49u64])
+    }
+    fn item_stack_click_set_result(self_item_hash: u64, self_meta_id: u32, self_count: u32, other_item_hash: u64, other_meta_id: u32, other_count: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        if !is_valid_stack_click_tuple(self_item_hash, self_meta_id, self_count)
+            || !is_valid_stack_click_tuple(other_item_hash, other_meta_id, other_count)
+        {
+            return false
+        }
+        let req: [u8; 32] = [0u8; 32]
+        let r: ItemStackClickResult = ItemStackClickResult {
+            self_item_hash: self_item_hash, self_meta_id: self_meta_id, self_count: self_count,
+            other_item_hash: other_item_hash, other_meta_id: other_meta_id, other_count: other_count,
+        }
+        if !encode_item_stack_click_result(mut req, r) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_STACK_CLICK_SET_RESULT, req)
     }
 }
 

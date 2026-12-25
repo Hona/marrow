@@ -1165,7 +1165,7 @@ pub struct SdkInstallSummary {
     pub file_count: u64
     /// Total size in bytes of all copied SDK files.
     pub total_bytes: u64
-    /// Uppercase hexadecimal canonical ABI schema hash (`0x515D98B858FDC86D`).
+    /// Uppercase hexadecimal canonical ABI schema hash (`0xDB550342981E9415`).
     pub abi_schema_hash: str
     /// Whether the install used `--full` (adding `kit_studio` and any remaining full-SDK seeds).
     pub full: bool
@@ -2453,7 +2453,7 @@ test "cli_sdk_install_and_resolve_sdk_root" {
             assert out.contains("\"full\":false")
             assert out.contains("\"package_count\":15")
             assert out.contains("\"file_count\":31")
-            assert out.contains("\"abi_schema_hash\":\"0x515D98B858FDC86D\"")
+            assert out.contains("\"abi_schema_hash\":\"0xDB550342981E9415\"")
         }
 
         // Verify kit_vanilla + transitive deps were copied, test files/build/target/unused were skipped, and workspace.blood + manifest match.
@@ -2481,7 +2481,7 @@ test "cli_sdk_install_and_resolve_sdk_root" {
         assert manifest_txt.contains("\"package_count\": 15")
         assert manifest_txt.contains("\"file_count\": 31")
         assert manifest_txt.contains("\"total_bytes\": ")
-        assert manifest_txt.contains("\"abi_schema_hash\": \"0x515D98B858FDC86D\"")
+        assert manifest_txt.contains("\"abi_schema_hash\": \"0xDB550342981E9415\"")
 
         // Verify explicit and MARROW_SDK discovery plus default OS install path via ParityTestEnv.
         let fake_la: str = pjoin(base, "localappdata")

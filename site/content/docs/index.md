@@ -45,7 +45,7 @@ description: Build Minecraft mods in Blood. Start with the quickstart, follow a 
 - [Coming from Forge 1.7.10](coming-from-forge-1710.md)
   Leave behind Forge 1.7.10, TileEntity HashMaps, OreDictionary, GuiContainer, and RetroFuturaGradle.
 - [Coming from Mixin](coming-from-mixin.md)
-  Replace fragile @Inject, @Redirect, @ModifyVariable, and @Accessor patches with 50 typed engine hooks, explicit capabilities, proxy classes, and per-mod trap isolation.
+  Replace fragile @Inject, @Redirect, @ModifyVariable, and @Accessor patches with 51 typed engine hooks, explicit capabilities, proxy classes, and per-mod trap isolation.
 - [Coming from Architectury](coming-from-architectury.md)
   Collapse common/, fabric/, and neoforge/ 3-subproject Gradle splits and @ExpectPlatform stubs into one Blood package targeting Minecraft 26.4.1.
 - [Coming from KubeJS & datapacks](coming-from-kubejs-datapacks.md)
@@ -131,5 +131,5 @@ description: Build Minecraft mods in Blood. Start with the quickstart, follow a 
 - [Bundling & kits](sharing-and-kits.md)
   Author mods, reusable libraries, UI kits, and modpacks with SemVer ranges, a non-transitive capability firewall, and the source-only .marrow verification format.
 - [Architecture](architecture.md)
-  How Marrow keeps startup and frame overhead tiny using a thin JDK 25 FFM host agent, the 403-opcode SDK v3, 16-slot .clot images, a 4,096-byte HostFrame with 5 SPSC rings, and flat zero-allocation arrays.
+  How Marrow keeps startup and frame overhead tiny using a thin JDK 25 FFM host agent, the 414-opcode SDK v3, 16-slot .clot images, a 4,096-byte HostFrame with 5 SPSC rings, and flat zero-allocation arrays.
 :::

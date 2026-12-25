@@ -58,6 +58,8 @@ public final class Mc264Hooks {
     public static final String ITEM_DISPLAY = "com/marrow/mc264/Mc264ItemDisplay";
     public static final String BLOCK_OPS = "com/marrow/mc264/Mc264BlockOps";
     public static final String BLOCK_OPS_CLIENT = "com/marrow/mc264/Mc264BlockOpsClient";
+    public static final String TOOLTIP_BRIDGE = "com/marrow/mc264/Mc264TooltipBridge";
+    public static final String GUI_GRAPHICS_TOOLTIP_ACCESS = "com/marrow/hostcore/GuiGraphicsTooltipAccess";
 
     public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
@@ -192,6 +194,14 @@ public final class Mc264Hooks {
         "net/minecraft/client/gui/components/toasts/ToastManager";
     public static final String CLS_GUI_GRAPHICS_EXTRACTOR =
         "net/minecraft/client/gui/GuiGraphicsExtractor";
+    public static final String CLS_SLOT_WIDGET =
+        "net/minecraft/client/gui/components/inventory/SlotWidget";
+    public static final String CLS_TOOLTIP_RENDER_UTIL =
+        "net/minecraft/client/gui/screens/inventory/tooltip/TooltipRenderUtil";
+    public static final String CLS_SHULKER_BOX_SLOT = "net/minecraft/world/inventory/ShulkerBoxSlot";
+    public static final String CLS_BUNDLE_CONTENTS = "net/minecraft/world/item/component/BundleContents";
+    public static final String CLS_SHULKER_BOX_BLOCK_ENTITY =
+        "net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity";
     public static final String CLS_ABSTRACT_CONTAINER_MENU = "net/minecraft/world/inventory/AbstractContainerMenu";
     public static final String CLS_CONNECTION = "net/minecraft/network/Connection";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
@@ -473,6 +483,23 @@ public final class Mc264Hooks {
                     "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/item/ItemStack;"),
                 ITEM_COMPONENTS, "onFinishUsingItem",
                 "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/item/ItemStack;")
+        )),
+        // Enforce ITEM_NO_CONTAINER_NEST (including hopper insertion) and ITEM_NO_CONTAINER_WHEN_META.
+        Map.entry(CLS_SHULKER_BOX_SLOT, List.of(
+            Hook.headVeto("mayPlace", "(Lnet/minecraft/world/item/ItemStack;)Z",
+                ITEM_COMPONENTS, "isBlockedFromContainer", "(Lnet/minecraft/world/item/ItemStack;)Z",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_BUNDLE_CONTENTS, List.of(
+            Hook.headVeto("canItemBeInBundle", "(Lnet/minecraft/world/item/ItemStack;)Z",
+                ITEM_COMPONENTS, "isBlockedFromContainer", "(Lnet/minecraft/world/item/ItemStack;)Z",
+                Arg.aload(0))
+        )),
+        Map.entry(CLS_SHULKER_BOX_BLOCK_ENTITY, List.of(
+            Hook.headVeto("canPlaceItemThroughFace",
+                "(ILnet/minecraft/world/item/ItemStack;Lnet/minecraft/core/Direction;)Z",
+                ITEM_COMPONENTS, "isBlockedFromContainer", "(Lnet/minecraft/world/item/ItemStack;)Z",
+                Arg.aload(2))
         )),
         // Ore features write straight into the sections; "/place feature" runs one in a live level.
         Map.entry(CLS_ORE_FEATURE, List.of(
@@ -1152,6 +1179,18 @@ public final class Mc264Hooks {
                 Arg.THIS, Arg.iload(2), Arg.iload(3))
         )),
         Map.entry(CLS_ITEM_STACK, List.of(
+            // Synchronous HOOK_ITEM_TOOLTIP (lines, suppression, embedded components, image suppression).
+            Hook.headOverrideRef(
+                "getTooltipLines",
+                "(Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;)Ljava/util/List;",
+                TOOLTIP_BRIDGE, "onGetTooltipLines",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;)Ljava/util/List;",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.aload(3)),
+            Hook.headOverrideRef(
+                "getTooltipImage", "()Ljava/util/Optional;",
+                TOOLTIP_BRIDGE, "onGetTooltipImage",
+                "(Lnet/minecraft/world/item/ItemStack;)Ljava/util/Optional;",
+                Arg.THIS),
             // Static MTTP translation-key lines go right after Item.appendHoverText (below item name).
             Hook.afterInvoke(
                 "addDetailsToTooltip", DESC_ADD_DETAILS_TO_TOOLTIP,
@@ -1604,6 +1643,53 @@ public final class Mc264Hooks {
             Hook.tail("<clinit>", "()V",
                 KEYBINDS, "onInputKeyClinit", "(Ljava/util/Map;)V",
                 Arg.staticField(CLS_INPUT_CONSTANTS_KEY, "NAME_MAP", "Ljava/util/Map;"))
+        )),
+        // Unified client-only HOOK_ITEM_TOOLTIP, embedded ClientTooltipComponent, placement, and slot lock.
+        Map.entry(CLS_SLOT_WIDGET, List.of(
+            Hook.headVeto(
+                "extractTooltipForNextRenderPass", DESC_TOAST_EXTRACT,
+                TOOLTIP_BRIDGE, "onSlotWidgetTooltipHead",
+                "(Lnet/minecraft/client/gui/components/inventory/SlotWidget;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.exit(
+                "extractTooltipForNextRenderPass", DESC_TOAST_EXTRACT,
+                TOOLTIP_BRIDGE, "onSlotWidgetTooltipExit", "()V")
+        )),
+        Map.entry(CLS_SCREEN, List.of(
+            Hook.head(
+                "extractRenderStateWithTooltipAndSubtitles", DESC_TOAST_EXTRACT,
+                TOOLTIP_BRIDGE, "onScreenExtractHead",
+                "(Lnet/minecraft/client/gui/screens/Screen;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.exit(
+                "extractRenderStateWithTooltipAndSubtitles", DESC_TOAST_EXTRACT,
+                TOOLTIP_BRIDGE, "onScreenExtractExit", "()V"),
+            Hook.head("init", "(II)V",
+                TOOLTIP_BRIDGE, "onScreenInit", "(Lnet/minecraft/client/gui/screens/Screen;)V",
+                Arg.THIS),
+            Hook.head("removed", "()V",
+                TOOLTIP_BRIDGE, "onScreenRemoved", "(Lnet/minecraft/client/gui/screens/Screen;)V",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_GUI_GRAPHICS_EXTRACTOR, List.of(
+            Hook.headVeto(
+                "setTooltipForNextFrameInternal",
+                "(Lnet/minecraft/client/gui/Font;Ljava/util/List;IILnet/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipPositioner;Lnet/minecraft/resources/Identifier;ZI)V",
+                TOOLTIP_BRIDGE, "onSetTooltipForNextFrameInternal",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/client/gui/Font;Ljava/util/List;IILnet/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipPositioner;Lnet/minecraft/resources/Identifier;ZI)Z",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.iload(4),
+                Arg.aload(5), Arg.aload(6), Arg.iload(7), Arg.iload(8)),
+            Hook.redirectInvoke(
+                "tooltip",
+                "(Lnet/minecraft/client/gui/Font;Ljava/util/List;IILnet/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipPositioner;Lnet/minecraft/resources/Identifier;I)V",
+                InvokeMatch.first(CLS_TOOLTIP_RENDER_UTIL, "extractTooltipBackground",
+                    "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;IIIILnet/minecraft/resources/Identifier;)V"),
+                TOOLTIP_BRIDGE, "onExtractTooltipBackground",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;IIIILnet/minecraft/resources/Identifier;Ljava/util/List;)V",
+                Arg.aload(2)),
+            Hook.head("extractDeferredElements", "()V",
+                TOOLTIP_BRIDGE, "onBeforeExtractDeferredElements", DESC_TOAST_EXTRACT,
+                Arg.THIS)
         ))
     );
 
@@ -1799,7 +1885,20 @@ public final class Mc264Hooks {
             return patchCreativeModeTabs(classBytes, resolver);
         }
         if (!dedicatedServer && CLS_ABSTRACT_CONTAINER_SCREEN.equals(internalName)) {
-            return patchAbstractContainerScreenAccess(classBytes, resolver);
+            byte[] access = patchAbstractContainerScreenAccess(classBytes, resolver);
+            byte[] cur = access != null ? access : classBytes;
+            // AbstractContainerScreen.removed() does not call super.removed(); hook it idempotently.
+            if (!methodCalls(cur, "removed", "()V", TOOLTIP_BRIDGE, "onScreenRemoved")) {
+                byte[] hooked = ClassFileHooker.apply(cur, List.of(
+                    Hook.head("removed", "()V",
+                        TOOLTIP_BRIDGE, "onScreenRemoved", "(Lnet/minecraft/client/gui/screens/Screen;)V",
+                        Arg.THIS)
+                ), List.of(), resolver);
+                if (hooked != null) {
+                    return hooked;
+                }
+            }
+            return access;
         }
         if (!dedicatedServer && CLS_PLAYER_TAB_OVERLAY.equals(internalName)) {
             return patchPlayerTabAccess(classBytes, resolver);
@@ -1847,6 +1946,18 @@ public final class Mc264Hooks {
         if (!dedicatedServer && CLS_RENDER_SYSTEM.equals(internalName)) {
             byte[] base = patched != null ? patched : classBytes;
             byte[] next = patchRenderSystemGetCompiledPipeline(base, resolver);
+            return next != null ? next : patched;
+        }
+        if (!dedicatedServer && CLS_GUI_GRAPHICS_EXTRACTOR.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = ClassFileHooker.implementFieldAccessors(
+                base,
+                GUI_GRAPHICS_TOOLTIP_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor(
+                    "deferredTooltip", "Ljava/lang/Runnable;",
+                    "marrow$getDeferredTooltip", "marrow$setDeferredTooltip")),
+                resolver
+            );
             return next != null ? next : patched;
         }
         if (!dedicatedServer && CLS_CREATIVE_SCREEN.equals(internalName)) {
@@ -2182,6 +2293,25 @@ public final class Mc264Hooks {
                         .return_());
             }
         });
+    }
+
+    private static boolean methodCalls(byte[] classBytes, String mName, String mDesc, String owner, String target) {
+        java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(classBytes);
+        for (java.lang.classfile.MethodModel mm : cm.methods()) {
+            if (mName.equals(mm.methodName().stringValue()) && mDesc.equals(mm.methodType().stringValue())) {
+                if (mm.code().isEmpty()) {
+                    return false;
+                }
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                        && owner.equals(inv.owner().asInternalName())
+                        && target.equals(inv.name().stringValue())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /** Implements {@link CreativeScreenAccess} on {@code CreativeModeInventoryScreen} with zero reflection. */

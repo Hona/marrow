@@ -74,6 +74,7 @@ public final class DedicatedServerTest {
         "Mc264PlayerTab",
         "Mc264ScreenFlags",
         "Mc264ScreenText",
+        "Mc264TooltipBridge",
         "Mc264SeamMask",
         "Mc264WorldIdentityClient",
         "Mc264WorldItemText",

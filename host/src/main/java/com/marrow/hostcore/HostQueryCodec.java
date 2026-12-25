@@ -65,6 +65,105 @@ public final class HostQueryCodec {
     public static final int OP_COMPONENT_MERGE = 12;
     /** Atomically extract matching items from a {@code count == 1} container/bundle in a player inventory slot. */
     public static final int OP_PLAYER_SLOT_CONTAINER_EXTRACT = 13;
+    /** Read active 56-byte {@code TooltipContext} during {@code HOOK_ITEM_TOOLTIP}. */
+    public static final int OP_TOOLTIP_CONTEXT = 14;
+    /** OR {@code TT_SUPPRESS_*} bits into the active {@code HOOK_ITEM_TOOLTIP} session. */
+    public static final int OP_TOOLTIP_SUPPRESS = 15;
+    /** Append a styled line to the active {@code HOOK_ITEM_TOOLTIP} session. */
+    public static final int OP_TOOLTIP_ADD_LINE = 16;
+    /** Add an embedded {@code ClientTooltipComponent} (or {@code (0, 0)} tracker) to the active tooltip. */
+    public static final int OP_TOOLTIP_ADD_COMPONENT = 17;
+    /** Set the dynamic display name override for the active {@code HOOK_ITEM_TOOLTIP} session. */
+    public static final int OP_TOOLTIP_SET_NAME = 18;
+    /** Read 32-byte same-frame {@code TooltipPlacement} for {@code slot_tag}. */
+    public static final int OP_TOOLTIP_PLACED_RECT = 19;
+    /** Lock or unlock a container slot's vanilla tooltip. */
+    public static final int OP_TOOLTIP_LOCK_SLOT = 20;
+    /** Query encoded vanilla tooltip lines for {@code (item_hash, meta_id)} with hook suppressed. */
+    public static final int OP_ITEM_TOOLTIP_LINES = 21;
+    /** Queue a one-shot vanilla item tooltip for {@code (item_hash, meta_id, count, x, y)}. */
+    public static final int OP_TOOLTIP_SHOW_ITEM = 22;
+    /** Read active 48-byte {@code ItemStackClickContext} during slot-stacking {@code HOOK_ITEM_ACTION}. */
+    public static final int OP_ITEM_STACK_CLICK_CONTEXT = 23;
+    /** Stage (32 bytes) or clear (0 bytes) {@code ItemStackClickResult} for active slot stacking. */
+    public static final int OP_ITEM_STACK_CLICK_SET_RESULT = 24;
+
+    /** Tooltip & slot-stacking wire sizes and limits matching {@code packages/sdk/tooltip.blood}. */
+    public static final int TOOLTIP_CONTEXT_BYTES = 56;
+    public static final int TOOLTIP_PLACEMENT_BYTES = 32;
+    public static final int TOOLTIP_LOCK_REQ_BYTES = 20;
+    public static final int TOOLTIP_SHOW_REQ_BYTES = 24;
+    public static final int STACK_CLICK_CTX_BYTES = 48;
+    public static final int STACK_CLICK_RESULT_BYTES = 32;
+    public static final int TOOLTIP_MAX_LINES = 64;
+    public static final int TOOLTIP_MAX_LINE_BYTES = 512;
+    public static final int TOOLTIP_MAX_TOTAL_LINE_BYTES = 16_384;
+    public static final int TOOLTIP_MAX_NAME_BYTES = 256;
+    public static final int TOOLTIP_MAX_COMPONENTS = 16;
+    public static final int TOOLTIP_MAX_COMP_DIM = 1024;
+    public static final int TOOLTIP_MAX_COMP_CMDS = 256;
+    public static final int TOOLTIP_MAX_COMP_BYTES = 16_384;
+    public static final int TOOLTIP_MAX_TOTAL_COMP_BYTES = 65_536;
+    public static final int TOOLTIP_MAX_ID_BYTES = 256;
+    public static final int TOOLTIP_MAX_ITEM_LABEL_BYTES = 64;
+    public static final int TOOLTIP_MAX_QUERY_LINES = 64;
+    public static final int TOOLTIP_MAX_QUERY_BYTES = 16_384;
+    public static final float TOOLTIP_TEXT_SCALE_MIN = 0.25f;
+    public static final float TOOLTIP_TEXT_SCALE_MAX = 4.0f;
+
+    public static final byte TT_KIND_LINES = 0;
+    public static final byte TT_KIND_NAME = 1;
+    public static final int TT_FLAG_SHIFT = 1 << 0;
+    public static final int TT_FLAG_CTRL = 1 << 1;
+    public static final int TT_FLAG_ALT = 1 << 2;
+    public static final int TT_FLAG_ADVANCED = 1 << 3;
+    public static final int TT_FLAG_CREATIVE = 1 << 4;
+    public static final int TT_FLAG_HIDE_TOOLTIP = 1 << 5;
+    public static final int TT_FLAG_FROM_SLOT_WIDGET = 1 << 6;
+    public static final int TT_FLAG_KEYBOARD_FOCUS = 1 << 7;
+    public static final int TT_FLAG_LOCKED = 1 << 8;
+    public static final int TT_FLAG_SHOW_ITEM = 1 << 9;
+    public static final int TT_FLAG_MASK = 0x03FF;
+
+    public static final int TT_SUPPRESS_CONTAINER = 1 << 0;
+    public static final int TT_SUPPRESS_LORE = 1 << 1;
+    public static final int TT_SUPPRESS_IMAGE = 1 << 2;
+    public static final int TT_SUPPRESS_ALL = 1 << 3;
+    public static final int TT_SUPPRESS_CONTAINER_LOOT = 1 << 4;
+    public static final int TT_SUPPRESS_MASK = 0x001F;
+
+    public static final int TT_STYLE_BOLD = 1 << 0;
+    public static final int TT_STYLE_ITALIC = 1 << 1;
+    public static final int TT_STYLE_UNDERLINE = 1 << 2;
+    public static final int TT_STYLE_STRIKETHROUGH = 1 << 3;
+    public static final int TT_STYLE_OBFUSCATED = 1 << 4;
+    public static final int TT_LINE_TRANSLATABLE = 1 << 5;
+    public static final int TT_LINE_AFTER_TITLE = 1 << 6;
+    public static final int TT_STYLE_MASK = 0x1F;
+    public static final int TT_LINE_FLAG_MASK = 0x7F;
+    public static final int TT_NAME_FLAG_MASK = 0x3F;
+    public static final int TT_LINES_TRUNCATED = 1 << 0;
+
+    public static final int TT_CMD_FILL = 1;
+    public static final int TT_CMD_BLIT_TEX = 2;
+    public static final int TT_CMD_BLIT_SPRITE = 3;
+    public static final int TT_CMD_ITEM = 4;
+    public static final int TT_CMD_TEXT = 5;
+    public static final int TT_ITEM_DECORATIONS = 1 << 0;
+    public static final int TT_ITEM_FLAG_MASK = 0x01;
+    public static final int TT_TEXT_SHADOW = 1 << 0;
+    public static final int TT_TEXT_CENTERED = 1 << 1;
+    public static final int TT_TEXT_TRANSLATABLE = 1 << 2;
+    public static final int TT_TEXT_FLAG_MASK = 0x07;
+
+    public static final byte STACK_CLICK_ON_ME = 0;
+    public static final byte STACK_CLICK_ON_OTHER = 1;
+    public static final byte CLICK_ACTION_PRIMARY = 0;
+    public static final byte CLICK_ACTION_SECONDARY = 1;
+    public static final int STACK_CLICK_FLAG_ALLOW_MOD = 1 << 0;
+    public static final int STACK_CLICK_FLAG_CREATIVE = 1 << 1;
+    public static final int STACK_CLICK_FLAG_SELF_IN_SLOT = 1 << 2;
+    public static final int STACK_CLICK_FLAG_MASK = 0x0007;
 
     /** Wire byte sizes matching {@code packages/sdk/item_components.blood}. */
     public static final int COMPONENT_READ_REQ_BYTES = 24;

@@ -947,6 +947,8 @@ pub struct HostBridge {
     pub hud_phase: HudPhaseState
     /// `true` strictly while dispatching `HOOK_COMBAT_DAMAGE` or `.EntityEvent` (`HURT` / `DEATH`).
     pub in_combat_damage: bool
+    /// `true` strictly while dispatching a client-only `HOOK_ITEM_TOOLTIP` hook.
+    pub in_item_tooltip: bool
     /// Active combat mailbox snapshot (zeroed outside `HOOK_COMBAT_DAMAGE` and `.EntityEvent` `HURT` / `DEATH`).
     pub current_combat_info: marrow.CombatEventInfo
     /// Cached off-heap address of the 16-byte `EventHit` mailbox (`CFG_EVENT_HIT_REGION`, `0` when unset).
@@ -1857,6 +1859,7 @@ pub fn HostBridge.new() -> HostBridge {
         menu_continue_slots: [0u64; 4],
         hud_phase: hud_phase_state_new(),
         in_combat_damage: false,
+        in_item_tooltip: false,
         current_combat_info: marrow.combat_event_info_empty(),
         event_hit_mailbox_addr: 0u64,
         current_event_hit: .None,
@@ -9956,7 +9959,7 @@ pub fn compute_active_hooks(
     let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | mod_hooks
     let is_client: bool = (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
     if !is_client {
-        mask = mask & (~(wire.HOOK_CLIENT_COMMAND | wire.HOOK_SCREEN_MOUSE | wire.HOOK_HUD_PHASE))
+        mask = mask & (~(wire.HOOK_CLIENT_COMMAND | wire.HOOK_SCREEN_MOUSE | wire.HOOK_HUD_PHASE | wire.HOOK_ITEM_TOOLTIP))
     }
     let eff_ext: u64 = if is_client {
         core.loader.active_ext_hooks_mask

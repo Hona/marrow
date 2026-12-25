@@ -195,7 +195,7 @@ test "cross-checks every wire/lib.blood constant, hook 0..49, and v2 additions" 
     assert s.frame_bytes == 4096u32
     assert s.fields.len() == 137u64
     assert s.field_aliases.len() == 3u64
-    assert s.hooks.len() == 50u64
+    assert s.hooks.len() == 51u64
     assert s.cmds.len() == 36u64
     assert s.events.len() == 23u64
     assert s.host_caps.len() == 11u64
@@ -233,7 +233,7 @@ test "cross-checks every wire/lib.blood constant, hook 0..49, and v2 additions" 
     assert find_field_offset(s, "HF_DOES_NOT_EXIST") is .None
 
     // Verify all 50 hooks 0..49 against wire/lib.blood masks.
-    let lib_hooks: [u64; 50] = [
+    let lib_hooks: [u64; 51] = [
         HOOK_INIT, HOOK_SHUTDOWN, HOOK_CLIENT_TICK, HOOK_SERVER_TICK,
         HOOK_FRAME_BEGIN, HOOK_WORLD_POST, HOOK_HUD_2D, HOOK_FRAME_END,
         HOOK_INPUT, HOOK_RESIZE, HOOK_CHUNK_GEN, HOOK_PLAYER_JOIN,
@@ -245,10 +245,10 @@ test "cross-checks every wire/lib.blood constant, hook 0..49, and v2 additions" 
         HOOK_PORTAL_IGNITE, HOOK_ENTITY_TICK, HOOK_COMBAT_DAMAGE, HOOK_ITEM_ACTION,
         HOOK_EFFECT_TICK, HOOK_LOOT_MODIFY, HOOK_CONFIG_RELOAD, HOOK_COMMAND_EXEC,
         HOOK_VESSEL_TERRAIN_REBUILD, HOOK_VESSEL_TERRAIN_DRAW, HOOK_VESSEL_ENTITY_CULL,
-        HOOK_VESSEL_HUD_CACHE, HOOK_VESSEL_STATE_DEDUP, HOOK_CLIENT_COMMAND, HOOK_SCREEN_MOUSE, HOOK_HUD_PHASE, HOOK_XP_ORB, HOOK_BLOCK_ATTACK
+        HOOK_VESSEL_HUD_CACHE, HOOK_VESSEL_STATE_DEDUP, HOOK_CLIENT_COMMAND, HOOK_SCREEN_MOUSE, HOOK_HUD_PHASE, HOOK_XP_ORB, HOOK_BLOCK_ATTACK, HOOK_ITEM_TOOLTIP
     ]
     i = 0u64
-    while i < 50u64 {
+    while i < 51u64 {
         assert s.hooks[i].bit.to_u64() == i
         assert (1u64 << s.hooks[i].bit.to_u64()) == lib_hooks[i]
         i += 1u64
@@ -298,6 +298,13 @@ test "cross-checks every wire/lib.blood constant, hook 0..49, and v2 additions" 
     assert hook_callback_name("HOOK_XP_ORB") == "on_xp_orb"
     assert hook_variant_name("HOOK_BLOCK_ATTACK") == "BlockAttack"
     assert hook_callback_name("HOOK_BLOCK_ATTACK") == "on_block_attack"
+    assert s.hooks[50u64].name == "HOOK_ITEM_TOOLTIP" && s.hooks[50u64].legacy_alias == ""
+    assert s.hooks[50u64].fn_name == "on_item_tooltip"
+    assert s.hooks[50u64].domain is .Client
+    assert s.hooks[50u64].required_caps == ABI_CAP_HUD
+    assert s.hooks[50u64].host_status is .Wired
+    assert hook_variant_name("HOOK_ITEM_TOOLTIP") == "ItemTooltip"
+    assert hook_callback_name("HOOK_ITEM_TOOLTIP") == "on_item_tooltip"
     assert hook_variant_name("HOOK_NET_C2S") == "NetC2s"
     assert hook_variant_name("HOOK_TERRAIN_REBUILD") == "TerrainRebuild"
     assert hook_variant_name("HOOK_VESSEL_TERRAIN_REBUILD") == "VesselTerrainRebuild"
@@ -318,7 +325,7 @@ test "cross-checks every wire/lib.blood constant, hook 0..49, and v2 additions" 
     assert (dm_server & HOOK_HUD_PHASE) == 0u64
     assert (dm_server & HOOK_BLOCK_ATTACK) == HOOK_BLOCK_ATTACK
     assert (dm_client & HOOK_BLOCK_ATTACK) == 0u64
-    assert (dm_shared | dm_client | dm_server) == ((1u64 << 50u64) - 1u64)
+    assert (dm_shared | dm_client | dm_server) == ((1u64 << 51u64) - 1u64)
 
     // Key hook required_caps gates match canonical abi_schema.
     assert s.hooks[0u64].required_caps == ABI_CAP_NONE
@@ -542,7 +549,8 @@ test "checks emit_blood_abi, emit_java_host_abi, and emit_manifest_hooks determi
     assert j1.contains("public static final int CMD_PLAY_SOUND_OGG = 32;")
 
     // Manifest hook fragment includes canonical and legacy lookups.
-    assert m1.contains("pub const HOOK_COUNT: u32 = 50u32")
+    assert m1.contains("pub const HOOK_COUNT: u32 = 51u32")
+    assert m1.contains("\"ItemTooltip\"")
     assert m1.contains("\"XpOrb\"")
     assert j1.contains("public static final long HOOK_XP_ORB = 1L << 48;")
     assert m1.contains("\"HudPhase\"")
@@ -553,6 +561,7 @@ test "checks emit_blood_abi, emit_java_host_abi, and emit_manifest_hooks determi
     assert j1.contains("public static final long HOOK_SCREEN_MOUSE = 1L << 46;")
     assert j1.contains("public static final int OUT_MENU_CONTINUE = 1 << 14;")
     assert j1.contains("public static final long HOOK_BLOCK_ATTACK = 1L << 49;")
+    assert j1.contains("public static final long HOOK_ITEM_TOOLTIP = 1L << 50;")
     assert m1.contains("pub fn hook_from_name(name: str) -> Option<u64>")
     assert m1.contains("\"TerrainRebuild\"")
     assert m1.contains("\"VesselTerrainRebuild\"")
@@ -875,7 +884,7 @@ test "rejects overlapping, misaligned, duplicate, and drifted mutated schemas" {
     assert as_t_err_msg(validate_abi_schema(s11a)).contains("offset drift")
 
     let s11b: AbiSchema = canonical_abi_schema()
-    s11b.hooks[0u64].bit = 50u8
+    s11b.hooks[0u64].bit = 60u8
     assert as_t_err_msg(validate_abi_schema(s11b)).contains("hook bit drift")
 
     let s11c: AbiSchema = canonical_abi_schema()
@@ -903,13 +912,13 @@ test "abi_codegen --check parity locks wire.ABI_SCHEMA_HASH to canonical schema"
     let s: AbiSchema = canonical_abi_schema()
     let computed: u64 = compute_abi_schema_hash(s)
     assert ABI_SCHEMA_HASH == computed
-    assert ABI_SCHEMA_HASH == 0x515D98B858FDC86Du64
+    assert ABI_SCHEMA_HASH == 0xDB550342981E9415u64
     assert QUERY_ABI_SCHEMA_HASH == 13u64
     assert as_t_expect_ok(validate_abi_schema(s)) == ABI_SCHEMA_HASH
     assert as_t_expect_ok(check_abi_schema_hash(s)) == ABI_SCHEMA_HASH
 
     let hex: str = format_abi_hash_hex(ABI_SCHEMA_HASH)
-    assert hex == "0x515D98B858FDC86D"
+    assert hex == "0xDB550342981E9415"
     let blood_src: str = emit_blood_abi(s)
     let java_src: str = emit_java_host_abi(s)
     assert blood_src.contains("pub const ABI_SCHEMA_HASH: u64 = ${hex}u64")
@@ -935,7 +944,7 @@ test "abi_codegen --check parity locks wire.ABI_SCHEMA_HASH to canonical schema"
 
 test "rejects reserved CMD_CHUNK_FORCE layout constant names in extended schemas" {
     let canon: AbiSchema = canonical_abi_schema()
-    assert as_t_expect_ok(validate_abi_schema(canon)) == 0x515D98B858FDC86Du64
+    assert as_t_expect_ok(validate_abi_schema(canon)) == 0xDB550342981E9415u64
     let blood_canon: str = emit_blood_abi(canon)
     let java_canon: str = emit_java_host_abi(canon)
 
@@ -1071,7 +1080,7 @@ test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH"
     assert host_status_name(.SimOnly) == "SimOnly"
 
     let s: AbiSchema = canonical_abi_schema()
-    assert compute_abi_schema_hash(s) == 0x515D98B858FDC86Du64
+    assert compute_abi_schema_hash(s) == 0xDB550342981E9415u64
 
     let wired_mask: u64 = schema_hook_wired_mask(s)
     assert wired_mask == canonical_hook_wired_mask()
@@ -1095,6 +1104,7 @@ test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH"
     assert (wired_mask & HOOK_HUD_PHASE) != 0u64
     assert (wired_mask & HOOK_XP_ORB) != 0u64
     assert (wired_mask & HOOK_BLOCK_ATTACK) != 0u64
+    assert (wired_mask & HOOK_ITEM_TOOLTIP) != 0u64
     assert (wired_mask & HOOK_LOOT_MODIFY) != 0u64
 
     assert schema_cmd_is_wired(s, CMD_SET_BLOCK)
@@ -1128,8 +1138,8 @@ test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH"
     flipped.hooks[0u64].host_status = .SimOnly
     flipped.hooks[31u64].host_status = .Wired
     flipped.cmds[0u64].host_status = .SimOnly
-    assert compute_abi_schema_hash(flipped) == 0x515D98B858FDC86Du64
-    assert as_t_expect_ok(check_abi_schema_hash(flipped)) == 0x515D98B858FDC86Du64
+    assert compute_abi_schema_hash(flipped) == 0xDB550342981E9415u64
+    assert as_t_expect_ok(check_abi_schema_hash(flipped)) == 0xDB550342981E9415u64
 
     let java_src: str = emit_java_host_abi(s)
     assert java_src.contains("public static final int MC_LATEST = 260401;")

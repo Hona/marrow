@@ -247,6 +247,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final MarrowOpenAlAudio audio;
     private final Mc264StackSerializer stackSerializer;
     private final Mc264ItemComponents itemComponents;
+    private final Mc264TooltipBridge tooltipBridge;
     private static final int PATCH_META_CACHE_MAX = 2048;
     private static final int FAILED_PATCH_CACHE_MAX = 128;
     private final Object patchMetaCacheLock = new Object();
@@ -756,6 +757,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             sp -> forceRepublishServerPlayerInventory(sp, liveEntityId(sp.getId())),
             this.runtime.isDedicatedServer() ? null : this::queryClientMenuSlotMeta
         );
+        this.tooltipBridge = this.runtime.isDedicatedServer()
+            ? null : new Mc264TooltipBridge(this, this.runtime, this.itemComponents);
+    }
+
+    Mc264ItemComponents itemComponents() {
+        return itemComponents;
     }
 
     public static Mc264Adapter active() {
@@ -887,6 +894,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             runtime.setClientResourceReloader(this::triggerClientResourceReload);
         }
         runtime.setComponentSerializer(stackSerializer);
+        if (tooltipBridge != null) {
+            tooltipBridge.install();
+        }
         runtime.setHostQueryHandler(itemComponents);
         runtime.setHeldStackMetaResolver(obj ->
             obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
@@ -7194,6 +7204,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (itemComponents != null) {
             itemComponents.clearCaches();
         }
+        if (tooltipBridge != null) {
+            tooltipBridge.reset();
+        }
     }
 
     private ServerPlayer findServerPlayerOnThread(int entityId) {
@@ -9038,7 +9051,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean hudHidden = gui != null && gui.hud != null && gui.hud.isHidden();
         Minecraft mc = ad.client;
         ad.publishHudHidden(hudHidden);
-        if (wantHud && ((renderLevel && !hudHidden) || (renderGui && ad.marrowScreenOpen))) {
+        boolean containerOpen = renderGui && Mc264ContainerScreen.isContainerScreenOpen(mc);
+        if (wantHud && ((renderLevel && !hudHidden) || (renderGui && (ad.marrowScreenOpen || containerOpen)))) {
             ad.syncViewport(mc);
             ad.syncScreenOpenFlag(mc);
             Mc264HudPhases.onBeforeHud2d(ad, mc, gui);
@@ -9067,6 +9081,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.syncTextInput(mc, false);
             ad.syncCursorGrab(mc, 0);
         }
+        Mc264TooltipBridge.endGuiFrame();
     }
 
     private boolean isDrawerCursorActive(Minecraft mc) {

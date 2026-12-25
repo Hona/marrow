@@ -10892,6 +10892,22 @@ test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
         assert r_ee_21.warnings.len() == 1u64
         assert r_ee_21.warnings[0u64].contains(".EntityEvent")
 
+        // .ItemTooltip is wired on 26.4.1 (no warning) and unwired on archived 1.21.1 / 26.1.2.
+        let it_dir: str = pjoin(base, "itemtooltip")
+        assert fs_mkdir_all(it_dir)
+        assert fs_write_text(
+            pjoin(it_dir, "marrow.blood"),
+            "Mod {\n    id: \"itemtooltip\"\n    name: \"ItemTooltip\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\", \"26.4.1\"]\n    caps: [.Hud]\n    hooks: [.ItemTooltip]\n    deps: []\n}\n",
+        )
+        let r_it_264: FuseRunResult = fuse_mods_from_dir_with_opts(it_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert r_it_264.summary.err.len() == 0u64
+        assert r_it_264.warnings.len() == 0u64
+        assert r_it_264.summary.union_hooks == manifest.HOOK_ITEM_TOOLTIP
+        let r_it_21: FuseRunResult = fuse_mods_from_dir_with_opts(it_dir, "", "1.21.1", false, false, fuse_extra_opts_empty())
+        assert r_it_21.summary.err.len() == 0u64
+        assert r_it_21.warnings.len() == 1u64
+        assert r_it_21.warnings[0u64].contains(".ItemTooltip")
+
         // Compiled clot assembly surfaces the same warning and exits cleanly.
         let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x00u8, 0x01u8]
         match assemble_compiled_clot(mod_dir, "26.4.1", false, false, fake_bmod) {

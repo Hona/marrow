@@ -321,6 +321,12 @@ pub const EV_FLAG_ITEM_USE_TICK: u32 = 1u32 << 8u32
 /// `EventContext.flags` bit 9: active `HOOK_ITEM_ACTION` fired when a player releases a Marrow item or block item
 /// before finishing (`block_state_id` holds remaining use ticks).
 pub const EV_FLAG_ITEM_RELEASE_USE: u32 = 1u32 << 9u32
+/// `EventContext.flags` bit 11: active `HOOK_ITEM_ACTION` fired when a player clicked a carried stack (or empty cursor)
+/// onto a Marrow item or block item in a container slot (`Item.overrideOtherStackedOnMe`).
+pub const EV_FLAG_ITEM_STACK_ON_ME: u32 = 1u32 << 11u32
+/// `EventContext.flags` bit 12: active `HOOK_ITEM_ACTION` fired when a player clicked a carried Marrow item or block item
+/// onto a container slot (`Item.overrideStackedOnOther`).
+pub const EV_FLAG_ITEM_STACK_ON_OTHER: u32 = 1u32 << 12u32
 
 /// Returns the target `ai.EntityId` when `ev` is an entity-interact `HOOK_ITEM_ACTION`
 /// (`(ev.flags & EV_FLAG_ENTITY_INTERACT) != 0`), or `ai.ENTITY_NULL` otherwise.
@@ -1237,6 +1243,42 @@ pub shareable service Ui {
     /// `Ui.text_edit` draw of field `id`, rendered in sync with horizontal scroll, selection, and caret.
     /// Denied on `.Server` hooks.
     fn text_edit_set_spans(id: str, spans: [TextStyleSpan])
+    /// Returns the active `TooltipContext` during `HOOK_ITEM_TOOLTIP`, or `.None` outside `HOOK_ITEM_TOOLTIP`.
+    /// Denied on `.Server` hooks and dedicated servers with `SVC_ERR_DENIED`.
+    fn tooltip_context() -> Option<TooltipContext>
+    /// Suppresses vanilla tooltip sections (`TOOLTIP_SUPPRESS_*` bitmask) during `HOOK_ITEM_TOOLTIP`
+    /// with `kind == TOOLTIP_KIND_LINES`. Returns `false` outside that hook or on unknown bits.
+    fn tooltip_suppress(mask: u32) -> bool
+    /// Appends a styled line (or inserts after the title when `TOOLTIP_STYLE_AFTER_TITLE` is set) to the
+    /// active vanilla item tooltip during `HOOK_ITEM_TOOLTIP` (`TOOLTIP_KIND_LINES`). Supports legacy `§`
+    /// codes and `§#RRGGBB`, or a translation key with `TOOLTIP_STYLE_TRANSLATABLE`. `rgba` is `0xRRGGBBAA`
+    /// (`0` inherits default). Bounded to `TOOLTIP_HOOK_MAX_LINES` (`64`) and `TOOLTIP_HOOK_MAX_LINE_BYTES` (`512`).
+    fn tooltip_add_line(text: str, rgba: u32, flags: u8) -> bool
+    /// Inserts a host-owned `ClientTooltipComponent` of `(width, height)` GUI pixels that replays `cmds`
+    /// (built with `TooltipCmdBuilder`) inside the active vanilla item tooltip during `HOOK_ITEM_TOOLTIP`
+    /// (`TOOLTIP_KIND_LINES`). Returns a unique per-frame `slot_tag >= 1`, or `0` on failure.
+    /// Empty `cmds` reserves a blank spacer; `(0, 0, [])` attaches a zero-size tracker without adding spacing.
+    fn tooltip_add_component(width: u16, height: u16, cmds: [u8]) -> u32
+    /// Overrides the item's display name during `HOOK_ITEM_TOOLTIP` (`TOOLTIP_KIND_NAME` for `Item.getName`,
+    /// or `TOOLTIP_KIND_LINES` to replace tooltip line 0). Supports `§` codes, `§#RRGGBB`, and
+    /// `TOOLTIP_STYLE_TRANSLATABLE`. `rgba` is `0xRRGGBBAA` (`0` inherits rarity/default color).
+    fn tooltip_set_name(text: str, rgba: u32, flags: u8) -> bool
+    /// Returns the exact same-frame positioned `TooltipPlacement` for `slot_tag` (or `0` for the active
+    /// rendered item tooltip's inner content rectangle), readable in `on_hud_2d` of the same frame.
+    fn tooltip_placed_rect(slot_tag: u32) -> Option<TooltipPlacement>
+    /// Pins a container `SlotWidget`'s vanilla tooltip at `(anchor_x, anchor_y)` (or via
+    /// `BelowOrAboveWidgetTooltipPositioner` when `use_slot_rect` is `true`), clearing competing deferred
+    /// tooltips. Pass `slot_index < 0` to unlock. Auto-clears on `Screen.init`, `Screen.removed`, or menu mismatch.
+    fn tooltip_lock_slot(container_id: i32, slot_index: i32, anchor_x: i32, anchor_y: i32, use_slot_rect: bool) -> bool
+    /// Queries vanilla `Screen.getTooltipFromItem` lines for `(item_hash, meta_id)` with `HOOK_ITEM_TOOLTIP`
+    /// suppressed (line 0 is `getStyledHoverName()`). Writes a 4-byte header plus complete line records
+    /// (decode via `decode_tooltip_lines_header` and `decode_tooltip_line_at`), setting
+    /// `TOOLTIP_LINES_TRUNCATED` when `out` is smaller than the full stream, and returns the full byte length
+    /// (pass empty `out` as a sizing probe), or `TOOLTIP_ERR_NOT_FOUND` (`-1`) on failure.
+    fn item_tooltip_lines(item_hash: u64, meta_id: u32, mut out: [u8]) -> i64
+    /// Queues a one-shot vanilla item tooltip (firing `HOOK_ITEM_TOOLTIP` and embedded components) at
+    /// `(x, y)` on the next screen extraction pass when no slot lock or vanilla tooltip is active.
+    fn tooltip_show_item(item_hash: u64, meta_id: u32, count: u32, x: i32, y: i32) -> bool
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -3889,6 +3931,14 @@ pub shareable service WorldWrite {
     /// Drains up to `out.len()` oldest vanilla hopper/dropper deltas belonging to the calling mod in
     /// strict FIFO `seq` order, returning the exact number of entries written into `out`. Server-only.
     fn container_drain_deltas(mut out: [PublishedSlotDelta]) -> u32
+    /// Returns the active `ItemStackClickContext` during a server-side `HOOK_ITEM_ACTION` with
+    /// `EV_FLAG_ITEM_STACK_ON_ME` or `EV_FLAG_ITEM_STACK_ON_OTHER`, or `.None` otherwise.
+    fn item_stack_click_context() -> Option<ItemStackClickContext>
+    /// Atomically stages replacement `(self, other)` stacks for the active bundle-style slot-stacking
+    /// `HOOK_ITEM_ACTION` and marks the click handled (`override*` returns `true`). Use `(0, 0, 0)` for an
+    /// empty stack, and `WorldWrite.component_merge` when creating a new `meta_id` synchronously.
+    /// Validated against `slot.allowModification(player)`, `slot.mayPlace`, `getMaxStackSize`, and live `meta_id`.
+    fn item_stack_click_set_result(self_item_hash: u64, self_meta_id: u32, self_count: u32, other_item_hash: u64, other_meta_id: u32, other_count: u32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

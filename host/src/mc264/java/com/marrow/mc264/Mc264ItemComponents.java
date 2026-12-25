@@ -5,6 +5,7 @@ import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostQueryCodec;
+import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.ItemDetailsCodec;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.Xxh64;
@@ -34,6 +35,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.level.ServerPlayer;
@@ -42,9 +44,13 @@ import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectCategory;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.SlotAccess;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ClickAction;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemStackTemplate;
@@ -77,6 +83,58 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
     private static final int MAX_BUNDLE_SEL_CACHE = 128;
     private static final long HASH_CUSTOM_DATA = Xxh64.hash(ComponentInternBridge.KEY_CUSTOM_DATA);
     private static final long HASH_BAR = Xxh64.hash(ComponentInternBridge.KEY_BAR);
+
+    /** Client-injected dynamic item-name resolver (null on dedicated servers). */
+    @FunctionalInterface
+    interface DynamicNameResolver {
+        Component resolve(ItemStack stack, long itemHash);
+    }
+
+    private static final class StackClickSession {
+        final long selfHash;
+        final int selfMeta;
+        final int selfCount;
+        final long otherHash;
+        final int otherMeta;
+        final int otherCount;
+        final int playerId;
+        final int containerId;
+        final int slotIndex;
+        final byte kind;
+        final byte action;
+        final int flags;
+        final Slot slot;
+        final boolean allowMod;
+        boolean hasResult;
+        ItemStack newSelf = ItemStack.EMPTY;
+        ItemStack newOther = ItemStack.EMPTY;
+
+        StackClickSession(
+            long selfHash, int selfMeta, int selfCount,
+            long otherHash, int otherMeta, int otherCount,
+            int playerId, int containerId, int slotIndex,
+            byte kind, byte action, int flags, Slot slot, boolean allowMod
+        ) {
+            this.selfHash = selfHash;
+            this.selfMeta = selfMeta;
+            this.selfCount = selfCount;
+            this.otherHash = otherHash;
+            this.otherMeta = otherMeta;
+            this.otherCount = otherCount;
+            this.playerId = playerId;
+            this.containerId = containerId;
+            this.slotIndex = slotIndex;
+            this.kind = kind;
+            this.action = action;
+            this.flags = flags;
+            this.slot = slot;
+            this.allowMod = allowMod;
+        }
+    }
+
+    private static volatile DynamicNameResolver activeNameResolver;
+    private volatile HostQueryCodec.Handler clientTooltipHandler;
+    private final ThreadLocal<StackClickSession> activeStackClick = new ThreadLocal<>();
 
     private final HostCoreRuntime runtime;
     private final Mc264StackSerializer serializer;
@@ -117,6 +175,25 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
         this.serverPlayerResolver = serverPlayerResolver;
         this.serverPlayerInvChanged = serverPlayerInvChanged;
         this.clientMenuMetaSupplier = clientMenuMetaSupplier;
+    }
+
+    /** Installs or clears the client-only tooltip {@link HostQueryCodec.Handler} (ops 14..22). */
+    void setClientTooltipHandler(HostQueryCodec.Handler handler) {
+        this.clientTooltipHandler = handler;
+    }
+
+    /** Installs or clears the client-only dynamic {@code Item.getName} resolver. */
+    void setDynamicNameResolver(DynamicNameResolver resolver) {
+        activeNameResolver = resolver;
+    }
+
+    /** Resolves a client-side dynamic display name for a Marrow item, or {@code null} to keep default. */
+    static Component resolveDynamicName(HostCoreRuntime runtime, ItemStack stack, long itemHash) {
+        if (runtime == null || runtime.isDedicatedServer()) {
+            return null;
+        }
+        DynamicNameResolver r = activeNameResolver;
+        return r != null ? r.resolve(stack, itemHash) : null;
     }
 
     /** Clears transient client-side bundle selection state on world/epoch reset. */
@@ -170,6 +247,20 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
             case HostQueryCodec.OP_COMPONENT_INTERN_CLIENT -> handleComponentInternClient(in, out);
             case HostQueryCodec.OP_COMPONENT_MERGE -> handleComponentMerge(in, out);
             case HostQueryCodec.OP_PLAYER_SLOT_CONTAINER_EXTRACT -> handlePlayerSlotContainerExtract(in, out);
+            case HostQueryCodec.OP_TOOLTIP_CONTEXT,
+                 HostQueryCodec.OP_TOOLTIP_SUPPRESS,
+                 HostQueryCodec.OP_TOOLTIP_ADD_LINE,
+                 HostQueryCodec.OP_TOOLTIP_ADD_COMPONENT,
+                 HostQueryCodec.OP_TOOLTIP_SET_NAME,
+                 HostQueryCodec.OP_TOOLTIP_PLACED_RECT,
+                 HostQueryCodec.OP_TOOLTIP_LOCK_SLOT,
+                 HostQueryCodec.OP_ITEM_TOOLTIP_LINES,
+                 HostQueryCodec.OP_TOOLTIP_SHOW_ITEM -> {
+                HostQueryCodec.Handler h = this.clientTooltipHandler;
+                yield h != null ? h.handle(op, in, out) : HostQueryCodec.ERR_NOT_FOUND;
+            }
+            case HostQueryCodec.OP_ITEM_STACK_CLICK_CONTEXT -> handleStackClickContext(in, out);
+            case HostQueryCodec.OP_ITEM_STACK_CLICK_SET_RESULT -> handleStackClickSetResult(in, out);
             default -> HostQueryCodec.ERR_NOT_FOUND;
         };
     }
@@ -1369,7 +1460,267 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
         return null;
     }
 
-    private ItemStack resolveStack(long itemHash, int metaId) {
+    // -----------------------------------------------------------------------
+    // Container nesting guard & server-authoritative bundle-style slot stacking
+    // -----------------------------------------------------------------------
+
+    /**
+     * Head-veto hook for {@code ShulkerBoxSlot.mayPlace}, {@code BundleContents.canItemBeInBundle},
+     * and {@code ShulkerBoxBlockEntity.canPlaceItemThroughFace}. Returns {@code true} to forbid
+     * placing {@code stack} inside a vanilla container item.
+     */
+    public static boolean isBlockedFromContainer(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return false;
+        }
+        Item item = stack.getItem();
+        int flags;
+        if (item instanceof MarrowItem mi) {
+            flags = mi.itemFlags();
+        } else if (item instanceof MarrowBlockItem mbi) {
+            flags = mbi.itemFlags();
+        } else {
+            return false;
+        }
+        return isBlockedFromContainerFlags(flags, item.canFitInsideContainerItems(), !stack.getComponentsPatch().isEmpty());
+    }
+
+    static boolean isBlockedFromContainerFlags(int flags, boolean canFit, boolean hasPatch) {
+        if ((flags & ItemDef88.ITEM_NO_CONTAINER_NEST) != 0 || !canFit) {
+            return true;
+        }
+        return (flags & ItemDef88.ITEM_NO_CONTAINER_WHEN_META) != 0 && hasPatch;
+    }
+
+    /** Dispatches {@code overrideOtherStackedOnMe} or {@code overrideStackedOnOther} on the server. */
+    static boolean dispatchStackClick(
+        HostCoreRuntime runtime,
+        ItemStack self,
+        ItemStack other,
+        Slot slot,
+        ClickAction action,
+        Player player,
+        SlotAccess carriedAccess,
+        long selfHash,
+        boolean onMe
+    ) {
+        if (runtime == null || self == null || self.isEmpty() || slot == null || action == null
+            || !(player instanceof ServerPlayer sp) || player.level().isClientSide() || selfHash == 0L) {
+            return false;
+        }
+        if ((runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) == 0L) {
+            return false;
+        }
+        if (!slot.allowModification(sp)) {
+            return false;
+        }
+        Mc264Adapter ad = Mc264Adapter.active();
+        if (ad == null || ad.itemComponents() == null) {
+            return false;
+        }
+        return ad.itemComponents().runStackClick(self, other, slot, action, sp, carriedAccess, selfHash, onMe);
+    }
+
+    boolean runStackClick(
+        ItemStack self,
+        ItemStack other,
+        Slot slot,
+        ClickAction action,
+        ServerPlayer sp,
+        SlotAccess carriedAccess,
+        long selfHash,
+        boolean onMe
+    ) {
+        if (activeStackClick.get() != null) {
+            return false;
+        }
+        int selfMeta = stackInterner.applyAsInt(self);
+        boolean otherEmpty = other == null || other.isEmpty();
+        long otherHash = otherEmpty ? 0L : hashOfItem(other.getItem());
+        int otherMeta = otherEmpty ? ComponentInternBridge.META_ID_EMPTY : stackInterner.applyAsInt(other);
+        int otherCount = otherEmpty ? 0 : other.getCount();
+        AbstractContainerMenu menu = sp.containerMenu;
+        int cid = menu != null ? menu.containerId : -1;
+        byte kind = onMe ? HostQueryCodec.STACK_CLICK_ON_ME : HostQueryCodec.STACK_CLICK_ON_OTHER;
+        byte act = action == ClickAction.SECONDARY
+            ? HostQueryCodec.CLICK_ACTION_SECONDARY : HostQueryCodec.CLICK_ACTION_PRIMARY;
+        int flags = HostQueryCodec.STACK_CLICK_FLAG_ALLOW_MOD
+            | (sp.isCreative() ? HostQueryCodec.STACK_CLICK_FLAG_CREATIVE : 0)
+            | (onMe ? HostQueryCodec.STACK_CLICK_FLAG_SELF_IN_SLOT : 0);
+        StackClickSession session = new StackClickSession(
+            selfHash, selfMeta, self.getCount(),
+            otherHash, otherMeta, otherCount,
+            sp.getId(), cid, slot.index, kind, act, flags, slot, true
+        );
+        int evFlag = onMe ? HostCoreRuntime.EV_FLAG_ITEM_STACK_ON_ME : HostCoreRuntime.EV_FLAG_ITEM_STACK_ON_OTHER;
+        boolean cancelled;
+        activeStackClick.set(session);
+        try {
+            BlockPos pos = sp.blockPosition();
+            cancelled = runtime.dispatchItemUseLifecycle(
+                sp.getId(),
+                Mc264Adapter.dimensionId(sp.level()),
+                pos.getX(), pos.getY(), pos.getZ(),
+                act,
+                sp.isShiftKeyDown(),
+                sp.isCreative(),
+                selfHash,
+                self.getCount(),
+                selfMeta,
+                evFlag,
+                Math.max(0, slot.index)
+            );
+        } finally {
+            activeStackClick.remove();
+        }
+        if (!session.hasResult) {
+            return cancelled;
+        }
+        if (!applyStackClickResult(session, self, slot, sp, carriedAccess, menu)) {
+            return false;
+        }
+        slot.setChanged();
+        if (menu != null) {
+            menu.broadcastFullState();
+        }
+        if (serverPlayerInvChanged != null) {
+            serverPlayerInvChanged.accept(sp);
+        }
+        return true;
+    }
+
+    private static boolean applyStackClickResult(
+        StackClickSession session,
+        ItemStack origSelf,
+        Slot slot,
+        ServerPlayer sp,
+        SlotAccess carriedAccess,
+        AbstractContainerMenu menu
+    ) {
+        if (session.kind == HostQueryCodec.STACK_CLICK_ON_ME) {
+            if (carriedAccess == null) {
+                return false;
+            }
+            if (!session.newSelf.isEmpty() && !slot.mayPlace(session.newSelf)) {
+                return false;
+            }
+            ItemStack prevSlot = slot.getItem().copy();
+            slot.setByPlayer(session.newSelf);
+            if (!carriedAccess.set(session.newOther)) {
+                slot.setByPlayer(prevSlot);
+                return false;
+            }
+            return true;
+        }
+        if (menu == null || menu.getCarried() != origSelf) {
+            return false;
+        }
+        if (!session.newOther.isEmpty() && !slot.mayPlace(session.newOther)) {
+            return false;
+        }
+        slot.setByPlayer(session.newOther);
+        menu.setCarried(session.newSelf);
+        return sp != null;
+    }
+
+    /** Package-private test hook to execute {@code body} inside a synthetic slot-stacking session. */
+    ItemStack[] withTestStackClickSession(
+        ItemStack self, ItemStack other, Slot slot, byte kind, byte action, boolean allowMod, Runnable body
+    ) {
+        int selfMeta = self.isEmpty() ? 0 : stackInterner.applyAsInt(self);
+        int otherMeta = other.isEmpty() ? 0 : stackInterner.applyAsInt(other);
+        int flags = (allowMod ? HostQueryCodec.STACK_CLICK_FLAG_ALLOW_MOD : 0)
+            | (kind == HostQueryCodec.STACK_CLICK_ON_ME ? HostQueryCodec.STACK_CLICK_FLAG_SELF_IN_SLOT : 0);
+        StackClickSession s = new StackClickSession(
+            hashOfItem(self.getItem()), selfMeta, self.getCount(),
+            other.isEmpty() ? 0L : hashOfItem(other.getItem()), otherMeta, other.getCount(),
+            1, 0, slot != null ? slot.index : 0, kind, action, flags, slot, allowMod
+        );
+        activeStackClick.set(s);
+        try {
+            body.run();
+        } finally {
+            activeStackClick.remove();
+        }
+        return s.hasResult ? new ItemStack[] { s.newSelf, s.newOther } : null;
+    }
+
+    private long handleStackClickContext(byte[] in, byte[] out) {
+        StackClickSession s = activeStackClick.get();
+        if (s == null || in.length != 0 || out.length < HostQueryCodec.STACK_CLICK_CTX_BYTES) {
+            return HostQueryCodec.ERR_NOT_FOUND;
+        }
+        putLe64(out, 0, s.selfHash);
+        putLe32(out, 8, s.selfMeta);
+        putLe32(out, 12, s.selfCount);
+        putLe64(out, 16, s.otherHash);
+        putLe32(out, 24, s.otherMeta);
+        putLe32(out, 28, s.otherCount);
+        putLe32(out, 32, s.playerId);
+        putLe32(out, 36, s.containerId);
+        putLe32(out, 40, s.slotIndex);
+        out[44] = s.kind;
+        out[45] = s.action;
+        putLe16(out, 46, s.flags & HostQueryCodec.STACK_CLICK_FLAG_MASK);
+        return HostQueryCodec.STACK_CLICK_CTX_BYTES;
+    }
+
+    private long handleStackClickSetResult(byte[] in, byte[] out) {
+        if (out.length < 1) {
+            return HostQueryCodec.ERR_NOT_FOUND;
+        }
+        StackClickSession s = activeStackClick.get();
+        if (in.length == 0) {
+            if (s != null) {
+                s.hasResult = false;
+                s.newSelf = ItemStack.EMPTY;
+                s.newOther = ItemStack.EMPTY;
+            }
+            out[0] = 1;
+            return 1L;
+        }
+        if (in.length != HostQueryCodec.STACK_CLICK_RESULT_BYTES) {
+            return HostQueryCodec.ERR_NOT_FOUND;
+        }
+        if (s == null || !s.allowMod) {
+            out[0] = 0;
+            return 1L;
+        }
+        ItemStack ns = resolveResultStack(le64(in, 0), le32(in, 8), le32(in, 12));
+        ItemStack no = resolveResultStack(le64(in, 16), le32(in, 24), le32(in, 28));
+        if (ns == null || no == null) {
+            out[0] = 0;
+            return 1L;
+        }
+        ItemStack intoSlot = s.kind == HostQueryCodec.STACK_CLICK_ON_ME ? ns : no;
+        if (!intoSlot.isEmpty() && s.slot != null && !s.slot.mayPlace(intoSlot)) {
+            out[0] = 0;
+            return 1L;
+        }
+        s.newSelf = ns;
+        s.newOther = no;
+        s.hasResult = true;
+        out[0] = 1;
+        return 1L;
+    }
+
+    private ItemStack resolveResultStack(long itemHash, int metaId, int count) {
+        if (itemHash == 0L || count == 0) {
+            return (itemHash == 0L && count == 0 && metaId == ComponentInternBridge.META_ID_EMPTY)
+                ? ItemStack.EMPTY : null;
+        }
+        if (count < 0 || count > 99 || metaId == ComponentInternBridge.META_ID_INVALID) {
+            return null;
+        }
+        ItemStack stack = resolveStack(itemHash, metaId);
+        if (stack == null || stack.isEmpty() || count > stack.getMaxStackSize()) {
+            return null;
+        }
+        stack.setCount(count);
+        return stack;
+    }
+
+    ItemStack resolveStack(long itemHash, int metaId) {
         if (itemHash == 0L || metaId == ComponentInternBridge.META_ID_INVALID) {
             return null;
         }

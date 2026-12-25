@@ -1,0 +1,256 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn tt_zero_alloc_roundtrip() -> bool {
+    let ctx: TooltipContext = TooltipContext {
+        item_hash: 0x0123_4567_89AB_CDEFu64,
+        meta_id: 42u32,
+        count: 16u32,
+        flags: TOOLTIP_FLAG_SHIFT | TOOLTIP_FLAG_ADVANCED | TOOLTIP_FLAG_FROM_SLOT_WIDGET | TOOLTIP_FLAG_LOCKED | 0x8000_0000u32,
+        container_id: 7i32,
+        slot_index: 12i32,
+        slot_x: 88i32,
+        slot_y: -4i32,
+        slot_w: 18i32,
+        slot_h: 18i32,
+        mouse_x: 100i32,
+        mouse_y: 200i32,
+        kind: TOOLTIP_KIND_LINES,
+        pad0: 9u8,
+        pad1: 99u16,
+    }
+    let cb: [u8; 56] = [0u8; 56]
+    if !encode_tooltip_context(mut cb, ctx) { return false }
+    let .Some(c2) = decode_tooltip_context(cb) else { return false }
+    if c2.item_hash != ctx.item_hash || c2.meta_id != 42u32 || c2.count != 16u32 { return false }
+    if c2.flags != (TOOLTIP_FLAG_SHIFT | TOOLTIP_FLAG_ADVANCED | TOOLTIP_FLAG_FROM_SLOT_WIDGET | TOOLTIP_FLAG_LOCKED) { return false }
+    if c2.container_id != 7i32 || c2.slot_index != 12i32 || c2.slot_y != -4i32 { return false }
+    if c2.pad0 != 0u8 || c2.pad1 != 0u16 || c2.kind != TOOLTIP_KIND_LINES { return false }
+    if decode_tooltip_context(cb[0u64..55u64]).is_some() { return false }
+    cb[52u64] = 2u8
+    if decode_tooltip_context(cb).is_some() { return false }
+
+    let pl: TooltipPlacement = TooltipPlacement {
+        tooltip_x: 12i32, tooltip_y: 34i32, tooltip_w: 120i32, tooltip_h: 48i32,
+        image_x: 12i32, image_y: 56i32, image_w: 90i32, image_h: 20i32,
+    }
+    let pb: [u8; 32] = [0u8; 32]
+    if !encode_tooltip_placement(mut pb, pl) { return false }
+    if decode_tooltip_placement(pb) != .Some(pl) { return false }
+    if decode_tooltip_placement(pb[0u64..31u64]).is_some() { return false }
+
+    let sc: ItemStackClickContext = ItemStackClickContext {
+        self_item_hash: 0xAAAAu64, self_meta_id: 3u32, self_count: 1u32,
+        other_item_hash: 0xBBBBu64, other_meta_id: 0u32, other_count: 2u32,
+        player_id: 19u32, container_id: 0i32, slot_index: 36i32,
+        kind: STACK_CLICK_ON_OTHER, action: CLICK_ACTION_SECONDARY,
+        flags: STACK_CLICK_FLAG_ALLOW_MOD | STACK_CLICK_FLAG_CREATIVE | 0x8000u16,
+    }
+    let sb: [u8; 48] = [0u8; 48]
+    if !encode_item_stack_click_context(mut sb, sc) { return false }
+    let .Some(sc2) = decode_item_stack_click_context(sb) else { return false }
+    if sc2.self_item_hash != 0xAAAAu64 || sc2.other_count != 2u32 || sc2.slot_index != 36i32 { return false }
+    if sc2.kind != STACK_CLICK_ON_OTHER || sc2.action != CLICK_ACTION_SECONDARY { return false }
+    if sc2.flags != (STACK_CLICK_FLAG_ALLOW_MOD | STACK_CLICK_FLAG_CREATIVE) { return false }
+    sb[45u64] = 9u8
+    if decode_item_stack_click_context(sb).is_some() { return false }
+
+    let sr: ItemStackClickResult = ItemStackClickResult {
+        self_item_hash: 0xCCCCu64, self_meta_id: 5u32, self_count: 1u32,
+        other_item_hash: 0u64, other_meta_id: 0u32, other_count: 0u32,
+    }
+    let rb: [u8; 32] = [0u8; 32]
+    if !encode_item_stack_click_result(mut rb, sr) { return false }
+    if decode_item_stack_click_result(rb) != .Some(sr) { return false }
+    if !is_valid_stack_click_tuple(0u64, 0u32, 0u32) { return false }
+    if is_valid_stack_click_tuple(0u64, 1u32, 0u32) { return false }
+    if is_valid_stack_click_tuple(1u64, 0u32, 0u32) { return false }
+    if is_valid_stack_click_tuple(1u64, META_ID_INVALID, 1u32) { return false }
+    if is_valid_stack_click_tuple(1u64, 0u32, 100u32) { return false }
+    true
+}
+
+test "tooltip_and_stack_click_wire_codecs_zero_alloc" {
+    assert tt_zero_alloc_roundtrip()
+}
+
+test "tooltip_cmd_builder_decode_and_reject_malformed" {
+    let b: TooltipCmdBuilder = tooltip_cmd_builder_new()
+    assert tooltip_cmd_fill(mut b, -2i32, 0i32, 90u16, 20u16, 0x1010_18CCu32)
+    assert tooltip_cmd_blit_tex(mut b, "appleskin:textures/icons.png", 1i32, 2i32, 9u16, 9u16, 0.0f32, 27.0f32, 256u16, 256u16, 0xFFFF_FFFFu32)
+    assert tooltip_cmd_blit_sprite(mut b, "minecraft:hud/food_full", 10i32, 2i32, 9u16, 9u16, 0xFFFF_FFFFu32)
+    assert tooltip_cmd_item_labeled(mut b, 20i32, 1i32, 0x1234u64, 7u32, 128u32, true, "128")
+    assert tooltip_cmd_text(mut b, 40i32, 4i32, 0.75f32, 0xFFAA_00FFu32, TOOLTIP_TEXT_SHADOW, "x3")
+    assert b.count == 5u32
+    assert validate_tooltip_cmds(b.buf.view_of())
+
+    let raw: [u8] = b.buf.view_of()
+    let .Some((c0, o1)) = decode_tooltip_cmd_at(raw, 0u64) else { assert false; return }
+    assert c0.op == TOOLTIP_CMD_FILL && c0.x == -2i32 && c0.w == 90u16 && c0.rgba == 0x1010_18CCu32
+    let .Some((c1, o2)) = decode_tooltip_cmd_at(raw, o1) else { assert false; return }
+    assert c1.op == TOOLTIP_CMD_BLIT_TEX && c1.v == 27.0f32 && c1.src_w == 9u16 && c1.tex_w == 256u16
+    let s1: str = std.text.from_utf8(copy_slice_to_vec(raw[c1.str_off..(c1.str_off + c1.str_len)]))?
+    assert s1 == "appleskin:textures/icons.png"
+    let .Some((c2, o3)) = decode_tooltip_cmd_at(raw, o2) else { assert false; return }
+    assert c2.op == TOOLTIP_CMD_BLIT_SPRITE && c2.x == 10i32
+    let .Some((c3, o4)) = decode_tooltip_cmd_at(raw, o3) else { assert false; return }
+    assert c3.op == TOOLTIP_CMD_ITEM && c3.item_hash == 0x1234u64 && c3.meta_id == 7u32 && c3.count == 128u32
+    let s3: str = std.text.from_utf8(copy_slice_to_vec(raw[c3.str_off..(c3.str_off + c3.str_len)]))?
+    assert s3 == "128"
+    let .Some((c4, o5)) = decode_tooltip_cmd_at(raw, o4) else { assert false; return }
+    assert c4.op == TOOLTIP_CMD_TEXT && c4.scale == 0.75f32 && c4.flags == TOOLTIP_TEXT_SHADOW
+    assert o5 == raw.len()
+
+    // Truncation and invalid inputs rejected.
+    assert !validate_tooltip_cmds(raw[0u64..(raw.len() - 1u64)])
+    assert !validate_tooltip_cmds([0x7Fu8])
+    assert !tooltip_cmd_fill(mut b, 40000i32, 0i32, 1u16, 1u16, 0u32)
+    assert !tooltip_cmd_fill(mut b, 0i32, 0i32, 1025u16, 1u16, 0u32)
+    assert !tooltip_cmd_blit_tex(mut b, "a:b", 0i32, 0i32, 1u16, 1u16, 0.0f32, 0.0f32, 0u16, 16u16, 0u32)
+    assert !tooltip_cmd_blit_sprite(mut b, "", 0i32, 0i32, 1u16, 1u16, 0u32)
+    assert !tooltip_cmd_item(mut b, 0i32, 0i32, 0u64, 0u32, 1u32)
+    assert !tooltip_cmd_item(mut b, 0i32, 0i32, 1u64, META_ID_INVALID, 1u32)
+    assert !tooltip_cmd_text(mut b, 0i32, 0i32, 0.1f32, 0u32, 0u8, "tiny")
+    assert !tooltip_cmd_text(mut b, 0i32, 0i32, 5.0f32, 0u32, 0u8, "huge")
+    assert !tooltip_cmd_text(mut b, 0i32, 0i32, 1.0f32, 0u32, 0x80u8, "badflag")
+
+    // Command count cap (256).
+    let full: TooltipCmdBuilder = tooltip_cmd_builder_new()
+    let i: u32 = 0u32
+    while i < TOOLTIP_MAX_COMP_CMDS {
+        assert tooltip_cmd_fill(mut full, 0i32, 0i32, 1u16, 1u16, 0xFFFF_FFFFu32)
+        i += 1u32
+    }
+    assert !tooltip_cmd_fill(mut full, 0i32, 0i32, 1u16, 1u16, 0xFFFF_FFFFu32)
+    assert validate_tooltip_cmds(full.buf.view_of())
+    // Raw 257th command rejected by validator.
+    let over: Vec<u8> = copy_slice_to_vec(full.buf.view_of())
+    let j: u64 = 0u64
+    while j < 13u64 {
+        over.push(full.buf[j])
+        j += 1u64
+    }
+    assert !validate_tooltip_cmds(over.view_of())
+
+    // Invalid UTF-8 in text command rejected.
+    let bad_utf8: [u8; 17] = [
+        TOOLTIP_CMD_TEXT, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0x80u8, 0x3Fu8, // 1.0f32
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        1u8, 0u8, 0xFFu8,
+    ]
+    assert !validate_tooltip_cmds(bad_utf8)
+}
+
+test "tooltip_and_stack_click_sim_host_semantics" {
+    let s = sim_new()
+    defer sim_close(move s)
+    provide { SimHost(s) } {
+        // Outside HOOK_ITEM_TOOLTIP: no-op / None.
+        assert Ui.tooltip_context().is_none()
+        assert !Ui.tooltip_suppress(TOOLTIP_SUPPRESS_CONTAINER)
+        assert !Ui.tooltip_add_line("hi", 0xFFFF_FFFFu32, 0u8)
+        assert tooltip_reserve_image(10u16, 10u16) == 0u32
+        assert !Ui.tooltip_set_name("Name", 0u32, 0u8)
+        assert WorldWrite.item_stack_click_context().is_none()
+        assert !WorldWrite.item_stack_click_set_result(0u64, 0u32, 0u32, 0u64, 0u32, 0u32)
+    }
+
+    // Active LINES session + fixture + placement.
+    let ctx: TooltipContext = tooltip_context_empty()
+    ctx.item_hash = 0x5555u64
+    ctx.meta_id = 9u32
+    ctx.count = 1u32
+    ctx.flags = TOOLTIP_FLAG_SHIFT | TOOLTIP_FLAG_FROM_SLOT_WIDGET
+    ctx.container_id = 2i32
+    ctx.slot_index = 4i32
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_set_tooltip_context(mut st, .Some(ctx))
+        let fx: [SimTooltipHookLine; 2] = [
+            SimTooltipHookLine { text: "Diamond Sword".clone(), rgba: 0x55FF_FFFFu32, flags: 0u8 },
+            SimTooltipHookLine { text: "Mending".clone(), rgba: 0xAAAA_AAFFu32, flags: TOOLTIP_STYLE_ITALIC },
+        ]
+        sim_set_item_tooltip_lines(mut st, 0x7777u64, 3u32, fx)
+    })
+
+    provide { SimHost(s) } {
+        assert Ui.tooltip_context() == .Some(ctx)
+        assert Ui.tooltip_suppress(TOOLTIP_SUPPRESS_CONTAINER | TOOLTIP_SUPPRESS_LORE)
+        assert !Ui.tooltip_suppress(0x8000u32)
+        assert Ui.tooltip_add_line("§6Left Shift: §fview contents", 0u32, 0u8)
+        assert !Ui.tooltip_add_line("bad", 0u32, 0x80u8)
+        let t1: u32 = tooltip_reserve_image(0u16, 0u16)
+        let t2: u32 = tooltip_reserve_image(90u16, 20u16)
+        assert t1 == 1u32 && t2 == 2u32
+        assert Ui.tooltip_add_component(10u16, 10u16, [0x99u8]) == 0u32
+        assert Ui.tooltip_lock_slot(2i32, 4i32, 120i32, 80i32, true)
+        assert !Ui.tooltip_lock_slot(-1i32, 4i32, 0i32, 0i32, false)
+        assert Ui.tooltip_show_item(0x7777u64, 3u32, 1u32, 50i32, 60i32)
+
+        // Sizing probe, truncated prefix, and full read.
+        let empty: [u8; 0] = []
+        let full_len: i64 = Ui.item_tooltip_lines(0x7777u64, 3u32, mut empty)
+        assert full_len == (4i64 + 8i64 + 13i64 + 8i64 + 7i64)
+        let small: [u8; 28] = [0u8; 28]
+        assert Ui.item_tooltip_lines(0x7777u64, 3u32, mut small) == full_len
+        let .Some((cnt_s, fl_s)) = decode_tooltip_lines_header(small) else { assert false; return }
+        assert cnt_s == 1u16 && (fl_s & TOOLTIP_LINES_TRUNCATED) != 0u16
+        let big: [u8; 64] = [0u8; 64]
+        assert Ui.item_tooltip_lines(0x7777u64, 3u32, mut big) == full_len
+        let .Some((cnt_b, fl_b)) = decode_tooltip_lines_header(big) else { assert false; return }
+        assert cnt_b == 2u16 && fl_b == 0u16
+        let .Some((l0, n1)) = decode_tooltip_line_at(big, 4u64) else { assert false; return }
+        let .Some((l1, _)) = decode_tooltip_line_at(big, n1) else { assert false; return }
+        let ls0: str = std.text.from_utf8(copy_slice_to_vec(big[l0.text_off..(l0.text_off + l0.text_len)]))?
+        assert ls0 == "Diamond Sword"
+        assert l1.style_flags == TOOLTIP_STYLE_ITALIC
+        assert Ui.item_tooltip_lines(0x9999u64, 0u32, mut big) == TOOLTIP_ERR_NOT_FOUND
+    }
+
+    // NAME session allows set_name only, rejects lines/suppress/components.
+    let nctx: TooltipContext = tooltip_context_empty()
+    nctx.item_hash = 0x5555u64
+    nctx.kind = TOOLTIP_KIND_NAME
+    let pl: TooltipPlacement = TooltipPlacement {
+        tooltip_x: 10i32, tooltip_y: 20i32, tooltip_w: 100i32, tooltip_h: 40i32,
+        image_x: 10i32, image_y: 32i32, image_w: 90i32, image_h: 20i32,
+    }
+    let sc: ItemStackClickContext = item_stack_click_context_empty()
+    sc.self_item_hash = 0x1111u64
+    sc.self_count = 1u32
+    sc.other_item_hash = 0x2222u64
+    sc.other_count = 1u32
+    sc.action = CLICK_ACTION_SECONDARY
+    sc.flags = STACK_CLICK_FLAG_ALLOW_MOD | STACK_CLICK_FLAG_SELF_IN_SLOT
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_set_tooltip_context(mut st, .Some(nctx))
+        sim_set_tooltip_placement(mut st, 2u32, pl)
+        sim_set_item_stack_click(mut st, .Some(sc))
+    })
+    provide { SimHost(s) } {
+        assert !Ui.tooltip_suppress(TOOLTIP_SUPPRESS_ALL)
+        assert !Ui.tooltip_add_line("no", 0u32, 0u8)
+        assert tooltip_reserve_image(4u16, 4u16) == 0u32
+        assert !Ui.tooltip_set_name("", 0u32, 0u8)
+        assert !Ui.tooltip_set_name("x", 0u32, TOOLTIP_STYLE_AFTER_TITLE)
+        assert Ui.tooltip_set_name("Empty Scroll", 0u32, 0u8)
+        assert Ui.tooltip_placed_rect(2u32) == .Some(pl)
+        assert Ui.tooltip_placed_rect(99u32).is_none()
+        assert Ui.tooltip_lock_slot(0i32, -1i32, 0i32, 0i32, false)
+
+        assert WorldWrite.item_stack_click_context() == .Some(sc)
+        assert !WorldWrite.item_stack_click_set_result(0x1111u64, 0u32, 0u32, 0u64, 0u32, 0u32)
+        assert WorldWrite.item_stack_click_set_result(0x3333u64, 4u32, 1u32, 0u64, 0u32, 0u32)
+    }
+
+    // Disallow modification rejects set_result.
+    sc.flags = STACK_CLICK_FLAG_SELF_IN_SLOT
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert !st.tooltip.lock.active
+        assert st.tooltip.stack_click_result.is_some()
+        sim_set_item_stack_click(mut st, .Some(sc))
+    })
+    provide { SimHost(s) } {
+        assert !WorldWrite.item_stack_click_set_result(0x3333u64, 4u32, 1u32, 0u64, 0u32, 0u32)
+    }
+}

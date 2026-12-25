@@ -4574,7 +4574,7 @@ public final class Mc264HooksTest {
      * compiled {@code Mc264Adapter.onServerCommand} switch bytecode when present.
      */
     private static void testHostWiringMatchesSchema(Path adapterClass) throws Exception {
-        check(HostAbi.ABI_SCHEMA_HASH == 0x515D98B858FDC86DL, "ABI_SCHEMA_HASH preserved");
+        check(HostAbi.ABI_SCHEMA_HASH == 0xDB550342981E9415L, "ABI_SCHEMA_HASH preserved");
         check(HostAbi.MC_LATEST == HostAbi.MC_26_4_1, "MC_LATEST is MC_26_4_1");
         check(HostAbi.HOST_STATUS_MC_VERSION == HostAbi.MC_LATEST,
             "HOST_STATUS_MC_VERSION matches MC_LATEST (" + HostAbi.MC_LATEST + ")");
@@ -6486,14 +6486,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 48, "expected 48 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 98,
-            "expected 98 base client target classes when agent=false, got "
+        check(serverTargets.size() == 51, "expected 51 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 104,
+            "expected 104 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 99,
-            "expected 99 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 105,
+            "expected 105 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 100, "expected 100 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 106, "expected 106 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -7840,6 +7840,9 @@ public final class Mc264HooksTest {
                         }
                         check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
                             "AbstractContainerScreen ContainerScreenAccess patch is idempotent");
+                        check(methodInvokes(patched, "removed", "()V")
+                                .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onScreenRemoved"),
+                            "patched 26.4.1 AbstractContainerScreen.removed calls Mc264TooltipBridge.onScreenRemoved");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 AbstractContainerScreen");
                     } else if (Mc264Hooks.CLS_LIVING_ENTITY_RENDER_STATE.equals(internal)) {
@@ -7891,6 +7894,51 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 ModelFeatureRenderer.prepareModel preserves Model.setupAnim");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ModelFeatureRenderer");
+                    } else if (Mc264Hooks.CLS_SLOT_WIDGET.equals(internal)) {
+                        Set<String> swInv = methodInvokes(patched, "extractTooltipForNextRenderPass", Mc264Hooks.DESC_TOAST_EXTRACT);
+                        check(swInv.contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onSlotWidgetTooltipHead"),
+                            "patched 26.4.1 SlotWidget calls onSlotWidgetTooltipHead");
+                        check(swInv.contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onSlotWidgetTooltipExit"),
+                            "patched 26.4.1 SlotWidget calls onSlotWidgetTooltipExit");
+                    } else if (Mc264Hooks.CLS_SCREEN.equals(internal)) {
+                        Set<String> scInv = methodInvokes(patched, "extractRenderStateWithTooltipAndSubtitles", Mc264Hooks.DESC_TOAST_EXTRACT);
+                        check(scInv.contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onScreenExtractHead"),
+                            "patched 26.4.1 Screen calls onScreenExtractHead");
+                        check(scInv.contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onScreenExtractExit"),
+                            "patched 26.4.1 Screen calls onScreenExtractExit");
+                        check(methodInvokes(patched, "init", "(II)V")
+                                .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onScreenInit"),
+                            "patched 26.4.1 Screen.init calls onScreenInit");
+                        check(methodInvokes(patched, "removed", "()V")
+                                .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onScreenRemoved"),
+                            "patched 26.4.1 Screen.removed calls onScreenRemoved");
+                    } else if (Mc264Hooks.CLS_GUI_GRAPHICS_EXTRACTOR.equals(internal)) {
+                        check(ClassFile.of().parse(patched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.GUI_GRAPHICS_TOOLTIP_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 GuiGraphicsExtractor implements GuiGraphicsTooltipAccess");
+                        check(methodInvokes(patched, "setTooltipForNextFrameInternal",
+                                "(Lnet/minecraft/client/gui/Font;Ljava/util/List;IILnet/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipPositioner;Lnet/minecraft/resources/Identifier;ZI)V")
+                                .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onSetTooltipForNextFrameInternal"),
+                            "patched 26.4.1 GuiGraphicsExtractor.setTooltipForNextFrameInternal hooked");
+                        check(methodInvokes(patched, "tooltip",
+                                "(Lnet/minecraft/client/gui/Font;Ljava/util/List;IILnet/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipPositioner;Lnet/minecraft/resources/Identifier;I)V")
+                                .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onExtractTooltipBackground"),
+                            "patched 26.4.1 GuiGraphicsExtractor.tooltip redirects extractTooltipBackground");
+                        check(methodInvokes(patched, "extractDeferredElements", "()V")
+                                .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onBeforeExtractDeferredElements"),
+                            "patched 26.4.1 GuiGraphicsExtractor.extractDeferredElements hooked");
+                    } else if (Mc264Hooks.CLS_SHULKER_BOX_SLOT.equals(internal)) {
+                        check(methodInvokes(patched, "mayPlace", "(Lnet/minecraft/world/item/ItemStack;)Z")
+                                .contains(Mc264Hooks.ITEM_COMPONENTS + ".isBlockedFromContainer"),
+                            "patched 26.4.1 ShulkerBoxSlot.mayPlace calls isBlockedFromContainer");
+                    } else if (Mc264Hooks.CLS_BUNDLE_CONTENTS.equals(internal)) {
+                        check(methodInvokes(patched, "canItemBeInBundle", "(Lnet/minecraft/world/item/ItemStack;)Z")
+                                .contains(Mc264Hooks.ITEM_COMPONENTS + ".isBlockedFromContainer"),
+                            "patched 26.4.1 BundleContents.canItemBeInBundle calls isBlockedFromContainer");
+                    } else if (Mc264Hooks.CLS_SHULKER_BOX_BLOCK_ENTITY.equals(internal)) {
+                        check(methodInvokes(patched, "canPlaceItemThroughFace", "(ILnet/minecraft/world/item/ItemStack;Lnet/minecraft/core/Direction;)Z")
+                                .contains(Mc264Hooks.ITEM_COMPONENTS + ".isBlockedFromContainer"),
+                            "patched 26.4.1 ShulkerBoxBlockEntity.canPlaceItemThroughFace calls isBlockedFromContainer");
                     } else if (Mc264Hooks.CLS_PLAYER_TAB_OVERLAY.equals(internal)) {
                         check(ClassFile.of().parse(patched).interfaces().stream()
                                 .anyMatch(ie -> Mc264Hooks.PLAYER_TAB_ACCESS.equals(ie.asInternalName())),
@@ -7969,6 +8017,13 @@ public final class Mc264HooksTest {
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ToastManager");
                     } else if (Mc264Hooks.CLS_ITEM_STACK.equals(internal)) {
+                        check(methodInvokes(patched, "getTooltipLines",
+                                "(Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;)Ljava/util/List;")
+                                .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onGetTooltipLines"),
+                            "patched 26.4.1 ItemStack.getTooltipLines calls onGetTooltipLines");
+                        check(methodInvokes(patched, "getTooltipImage", "()Ljava/util/Optional;")
+                                .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onGetTooltipImage"),
+                            "patched 26.4.1 ItemStack.getTooltipImage calls onGetTooltipImage");
                         var invs = methodInvokes(patched, "addDetailsToTooltip", Mc264Hooks.DESC_ADD_DETAILS_TO_TOOLTIP);
                         check(invs.contains(Mc264Hooks.ITEM_TOOLTIPS + ".onAfterAppendHoverText"),
                             "patched 26.4.1 ItemStack.addDetailsToTooltip calls onAfterAppendHoverText");

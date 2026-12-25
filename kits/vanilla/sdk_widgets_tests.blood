@@ -925,6 +925,15 @@ priv layer VtestFracUi(
     fn text_edit_cursor(id: str) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_cursor(id) } }
     fn text_edit_set_cursor(id: str, byte_offset: u32) { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_set_cursor(id, byte_offset) } }
     fn text_edit_set_spans(id: str, spans: [marrow.TextStyleSpan]) { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_set_spans(id, spans) } }
+    fn tooltip_context() -> Option<marrow.TooltipContext> { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_context() } }
+    fn tooltip_suppress(mask: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_suppress(mask) } }
+    fn tooltip_add_line(text: str, rgba: u32, flags: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_add_line(text, rgba, flags) } }
+    fn tooltip_add_component(width: u16, height: u16, cmds: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_add_component(width, height, cmds) } }
+    fn tooltip_set_name(text: str, rgba: u32, flags: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_set_name(text, rgba, flags) } }
+    fn tooltip_placed_rect(slot_tag: u32) -> Option<marrow.TooltipPlacement> { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_placed_rect(slot_tag) } }
+    fn tooltip_lock_slot(container_id: i32, slot_index: i32, anchor_x: i32, anchor_y: i32, use_slot_rect: bool) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_lock_slot(container_id, slot_index, anchor_x, anchor_y, use_slot_rect) } }
+    fn item_tooltip_lines(item_hash: u64, meta_id: u32, mut out: [u8]) -> i64 { provide { marrow.SimHost(s) } { marrow.Ui.item_tooltip_lines(item_hash, meta_id, mut out) } }
+    fn tooltip_show_item(item_hash: u64, meta_id: u32, count: u32, x: i32, y: i32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_show_item(item_hash, meta_id, count, x, y) } }
 }
 
 priv fn vtest_assert_sharp_nine_slices(st: marrow.SimState, max_x: f32, max_y: f32) {
@@ -1264,6 +1273,15 @@ priv layer VtestClipUi(
     fn text_edit_cursor(id: str) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_cursor(id) } }
     fn text_edit_set_cursor(id: str, byte_offset: u32) { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_set_cursor(id, byte_offset) } }
     fn text_edit_set_spans(id: str, spans: [marrow.TextStyleSpan]) { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_set_spans(id, spans) } }
+    fn tooltip_context() -> Option<marrow.TooltipContext> { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_context() } }
+    fn tooltip_suppress(mask: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_suppress(mask) } }
+    fn tooltip_add_line(text: str, rgba: u32, flags: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_add_line(text, rgba, flags) } }
+    fn tooltip_add_component(width: u16, height: u16, cmds: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_add_component(width, height, cmds) } }
+    fn tooltip_set_name(text: str, rgba: u32, flags: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_set_name(text, rgba, flags) } }
+    fn tooltip_placed_rect(slot_tag: u32) -> Option<marrow.TooltipPlacement> { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_placed_rect(slot_tag) } }
+    fn tooltip_lock_slot(container_id: i32, slot_index: i32, anchor_x: i32, anchor_y: i32, use_slot_rect: bool) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_lock_slot(container_id, slot_index, anchor_x, anchor_y, use_slot_rect) } }
+    fn item_tooltip_lines(item_hash: u64, meta_id: u32, mut out: [u8]) -> i64 { provide { marrow.SimHost(s) } { marrow.Ui.item_tooltip_lines(item_hash, meta_id, mut out) } }
+    fn tooltip_show_item(item_hash: u64, meta_id: u32, count: u32, x: i32, y: i32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.tooltip_show_item(item_hash, meta_id, count, x, y) } }
 }
 
 priv fn vtest_assert_tooltip_clipped_before_pop(tr: std.sync.Shared<std.sync.Mutex<VtestClipTrace>>, expected: marrow.Rect) {

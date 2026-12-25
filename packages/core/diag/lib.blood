@@ -80,6 +80,7 @@ pub fn hook_name(hook_bit: u64) -> str {
     if hook_bit == wire.HOOK_HUD_PHASE { return "HudPhase" }
     if hook_bit == wire.HOOK_XP_ORB { return "XpOrb" }
     if hook_bit == wire.HOOK_BLOCK_ATTACK { return "BlockAttack" }
+    if hook_bit == wire.HOOK_ITEM_TOOLTIP { return "ItemTooltip" }
     "Unknown"
 }
 
