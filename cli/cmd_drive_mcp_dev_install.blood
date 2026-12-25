@@ -2064,10 +2064,10 @@ priv fn prism_copy_exec_if_diff(
     } catch {
         std.sys.IoError { .. } => 0u16,
     }
-    // Preserve POSIX permission bits when the source is already executable;
+    // Preserve POSIX permission bits when the source is already owner-executable;
     // otherwise create with mode 0o755 (493) so HostCoreRuntime.resolveMarrowCli
     // (Files.isExecutable) accepts the staged binary.
-    let need_exec_mode: bool = !is_win() && src_mode != 0u16 && (src_mode & 0x49u16) == 0u16
+    let need_exec_mode: bool = !is_win() && (src_mode & 0x40u16) == 0u16
     if need_exec_mode {
         let bytes: Vec<u8> = match fs_read_bytes(src) {
             .Some(v) => move v,

@@ -1435,6 +1435,11 @@ priv fn ensure_layer_in_store_inner(
     offline: bool,
     strict_remote: bool,
 ) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    let local_mode: bool = reg_is_local_registry(registry)
+    if strict_remote && is_clot_layer_kind(layer.kind) {
+        let allowed_caps: u64 = manifest.CAP_VALID_MASK & (~manifest.CAP_REMOTE_DENY_MASK)
+        return sync_fetch_and_verify_remote_clot(home, registry, local_mode, layer, allowed_caps, offline)
+    }
     let dst: str = match layer_store_path(home, layer.blake3) {
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
@@ -1460,31 +1465,54 @@ priv fn ensure_layer_in_store_inner(
     if !fs_mkdir_all(dst_dir) || !fs_mkdir_all(tmp_dir) {
         return .Err("could not create shared store directories under '${home}'")
     }
-    let part: str = pjoin_os(tmp_dir, "${layer.blake3}.part")
-    let local_mode: bool = reg_is_local_registry(registry)
+    let part: str = if strict_remote {
+        let pid: u32 = std.sys.Process.pid()
+        let p: str = pjoin_os(tmp_dir, "${layer.blake3}-${pid}.part")
+        fs_remove_quiet(p)
+        move p
+    } else {
+        pjoin_os(tmp_dir, "${layer.blake3}.part")
+    }
     let last_err: str = "no usable mirror URL"
 
     let i: u64 = 0u64
     while i < layer.urls.len() {
         let url: str = layer.urls[i].clone()
-        if local_mode && !url.starts_with("https://") && !url.starts_with("http://") {
-            if !zip.is_safe_rel_path(url) {
+        let is_local_rel: bool = local_mode
+            && !url.starts_with("https://")
+            && !url.starts_with("http://")
+            && (!strict_remote || !sync_has_url_scheme(url))
+        if is_local_rel {
+            let safe_rel: bool = if strict_remote {
+                sync_is_safe_local_layer_rel(url)
+            } else {
+                zip.is_safe_rel_path(url)
+            }
+            if !safe_rel {
                 last_err = "unsafe local layer path '${url}'"
                 i += 1u64
                 continue
             }
             let src_path: str = pjoin_os(registry, url)
-            match fs_read_bytes(src_path) {
-                .None => {
-                    last_err = "missing local layer '${src_path}'"
+            let read_res: Result<Vec<u8>, str> = if strict_remote {
+                sync_read_regular_file_bounded(src_path, layer.size, "local layer")
+            } else {
+                match fs_read_bytes(src_path) {
+                    .Some(d) => .Ok(move d),
+                    .None => .Err("missing local layer '${src_path}'"),
+                }
+            }
+            match read_res {
+                .Err { error } => {
+                    last_err = move error
                 },
-                .Some(data) => {
-                    match verify_layer_bytes(layer, data.view_of()) {
+                .Ok { value } => {
+                    match verify_layer_bytes(layer, value.view_of()) {
                         .Err { error } => {
                             last_err = error
                         },
                         .Ok { .. } => {
-                            if !fs_write_bytes(part, data.view_of()) || !reg_rename_replace(part, dst) {
+                            if !fs_write_bytes(part, value.view_of()) || !reg_rename_replace(part, dst) {
                                 fs_remove_quiet(part)
                                 return .Err("failed to write layer into '${dst}'")
                             }
@@ -1518,10 +1546,19 @@ priv fn ensure_layer_in_store_inner(
             "--connect-timeout", "10",
             "--max-time", "300",
             "--max-filesize", "${layer.size}",
-            "-C", "-",
-            "-o", part.clone(),
-            url.clone(),
         ]
+        if strict_remote {
+            args.push("--globoff")
+        } else {
+            args.push("-C")
+            args.push("-")
+        }
+        args.push("-o")
+        args.push(part.clone())
+        if strict_remote {
+            args.push("--")
+        }
+        args.push(url.clone())
         let res: CmdResult = run_cmd_capture(curl_bin(), args, ".")
         if res.code != 0u8 {
             last_err = "download failed for '${url}' (exit=${res.code})"
@@ -1529,12 +1566,20 @@ priv fn ensure_layer_in_store_inner(
             i += 1u64
             continue
         }
-        match fs_read_bytes(part) {
-            .None => {
-                last_err = "downloaded file missing for '${url}'"
+        let dl_res: Result<Vec<u8>, str> = if strict_remote {
+            sync_read_regular_file_bounded(part, layer.size, "downloaded layer")
+        } else {
+            match fs_read_bytes(part) {
+                .Some(d) => .Ok(move d),
+                .None => .Err("downloaded file missing for '${url}'"),
+            }
+        }
+        match dl_res {
+            .Err { error } => {
+                last_err = if strict_remote { "${error} (from ${url})" } else { move error }
                 fs_remove_quiet(part)
             },
-            .Some(data) => match verify_layer_bytes(layer, data.view_of()) {
+            .Ok { value: data } => match verify_layer_bytes(layer, data.view_of()) {
                 .Err { error } => {
                     last_err = "${error} (from ${url})"
                     fs_remove_quiet(part)
@@ -3178,17 +3223,29 @@ priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             return 1u8
         }
         let local_mode: bool = reg_is_local_registry(opts.registry)
+        let lock_allowed_caps: u64 = manifest.CAP_VALID_MASK & (~manifest.CAP_REMOTE_DENY_MASK)
         let pi: u64 = 0u64
         while pi < plan.items.len() {
-            if is_clot_layer_kind(plan.items[pi].layer.kind) {
+            let is_clot: bool = is_clot_layer_kind(plan.items[pi].layer.kind)
+            if is_clot {
                 if sync_validate_strict_clot_urls(plan.items[pi].layer, local_mode) is .Err { error } {
                     cli_err_out(opts.as_json, "${plan.items[pi].mod_id}: ${error}")
                     return 1u8
                 }
             }
-            if reg_verify_cached_layer_strict(home, plan.items[pi].layer) is .Err { error } {
-                cli_err_out(opts.as_json, "${plan.items[pi].mod_id}: ${error}")
-                return 1u8
+            match reg_verify_cached_layer_strict(home, plan.items[pi].layer) {
+                .Err { error } => {
+                    cli_err_out(opts.as_json, "${plan.items[pi].mod_id}: ${error}")
+                    return 1u8
+                },
+                .Ok { value } => {
+                    if is_clot && value is .Some(cached_bytes) {
+                        if verify_remote_clot_bytes(cached_bytes.view_of(), lock_allowed_caps) is .Err { error } {
+                            cli_err_out(opts.as_json, "${plan.items[pi].mod_id}: cached .clot failed strict-remote verification: ${error}")
+                            return 1u8
+                        }
+                    }
+                },
             }
             pi += 1u64
         }

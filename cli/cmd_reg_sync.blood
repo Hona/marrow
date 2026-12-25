@@ -323,11 +323,10 @@ pub fn is_valid_manifest_mod_id(id: str) -> bool {
 }
 
 priv fn sync_has_url_scheme(val: str) -> bool {
-    let lo: str = prim.ascii_to_lower(val)
-    lo.contains("https://")
-        || lo.contains("http://")
-        || lo.contains("file://")
-        || lo.contains("ftp://")
+    let lo: str = prim.ascii_to_lower(val.trim())
+    lo.contains("://")
+        || lo.starts_with("data:")
+        || lo.starts_with("javascript:")
 }
 
 priv fn sync_is_valid_utf8(raw: [u8]) -> bool {
@@ -1533,7 +1532,7 @@ priv fn sync_resolve_home(home_override: str) -> Result<str, str> needs { std.sy
 }
 
 priv fn sync_is_safe_local_layer_rel(url: str) -> bool {
-    if url.len() == 0u64 || url.contains(":") || url.contains("\\") || sync_has_control_char(url) {
+    if url.len() == 0u64 || url.ends_with("/") || url.contains(":") || url.contains("\\") || sync_has_control_char(url) {
         return false
     }
     zip.is_safe_rel_path(url)
@@ -1790,6 +1789,9 @@ priv fn sync_try_inspect_local_clot(path: str) -> Option<LocalClotCandidate> nee
     if sync_verify_clot_envelope(view) is .Err { .. } {
         return .None
     }
+    if sync_verify_no_class_patches(view) is .Err { .. } {
+        return .None
+    }
     let s5: [u8] = pack.section_slice(view, pack.SECT_BIN_TABLES)
     let subs: Vec<BinSubtableInfo> = match parse_bin_subtables_strict(s5) {
         .Ok { value } => move value,
@@ -1994,6 +1996,7 @@ priv fn sync_fetch_and_verify_remote_clot(
         let args: Vec<str> = [
             "-sS",
             "--fail",
+            "--globoff",
             "-L",
             "--proto", "=https",
             "--proto-redir", "=https",
@@ -2002,6 +2005,7 @@ priv fn sync_fetch_and_verify_remote_clot(
             "--max-time", "300",
             "--max-filesize", "${layer.size}",
             "-o", part.clone(),
+            "--",
             url.clone(),
         ]
         let res: CmdResult = run_cmd_capture(curl_bin(), args, ".")
@@ -2162,6 +2166,11 @@ priv fn run_sync_server_manifest(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio,
                         i += 1u64
                         continue
                     },
+                }
+                if v.yanked {
+                    errors.push("${id}@${ver}: rejected because version is yanked (forbidden under --strict-remote)")
+                    i += 1u64
+                    continue
                 }
                 if v.mc != PLAY_SUPPORTED_MC {
                     errors.push("${id}@${ver}: targets Minecraft '${v.mc}' (expected '${PLAY_SUPPORTED_MC}')")

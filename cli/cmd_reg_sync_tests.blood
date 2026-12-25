@@ -210,8 +210,22 @@ test "reg_sync_manifest_parser_strict" {
         .Ok { .. } => assert false,
         .Err { error } => assert error.contains("forbidden URL/registry key"),
     }
-    // URL scheme inside a string value is rejected.
-    assert parse_server_manifest_json("{\"schema\":1,\"server_name\":\"https://evil.test/a\",\"entries\":[]}") is .Err
+    // URL schemes inside a string value are rejected.
+    let bad_schemes: Vec<str> = [
+        "https://evil.test/a", "http://evil.test/a", "file:///etc/passwd", "ftp://evil.test/a",
+        "ftps://evil.test/a", "ws://evil.test/a", "wss://evil.test/a", "git://evil.test/a",
+        "ssh://evil.test/a", "sftp://evil.test/a", "data:text/plain,hi", "javascript:alert(1)",
+        "  DATA:text/plain,hi",
+    ]
+    let bsi: u64 = 0u64
+    while bsi < bad_schemes.len() {
+        assert parse_server_manifest_json("{\"schema\":1,\"server_name\":\"${bad_schemes[bsi]}\",\"entries\":[]}") is .Err
+        bsi += 1u64
+    }
+    assert !sync_is_safe_local_layer_rel("files/dir/")
+    assert !sync_is_safe_local_layer_rel("../outside.clot")
+    assert !sync_is_safe_local_layer_rel("files\\a.clot")
+    assert sync_is_safe_local_layer_rel("files/a.clot")
 
     // Schema, trailing tokens, duplicate keys/ids, invalid ids, invalid SemVer, unknown keys.
     let bad_docs: Vec<str> = [
@@ -398,6 +412,8 @@ test "reg_sync_verify_data_clot_and_store" {
     cb.add_asset("assets/smp_decor/textures/block/lamp.png", png_ok.view_of())
     cb.add_asset("assets/smp_decor/models/block/lamp.json", "{\"parent\":\"minecraft:block/cube_all\"}")
     cb.add_asset("assets/smp_decor/sounds/chime.ogg", ogg_ok.view_of())
+    cb.add_asset("marrow/smp_decor/atlas_main.png", png_ok.view_of())
+    cb.add_asset("marrow/smp_decor/atlas_manifest.json", "{\"atlas\":\"main\"}")
     let good: Vec<u8> = pack.ClotBuilder.finish(move cb)
     let good_b3: str = rs_test_b3(good.view_of())
 
@@ -406,7 +422,7 @@ test "reg_sync_verify_data_clot_and_store" {
         .Ok { value } => {
             assert value.size == good.len()
             assert value.mc_code == wire.MC_26_4_1
-            assert value.assets == 4u64
+            assert value.assets == 6u64
             assert value.mods == 1u32
         },
     }
@@ -464,6 +480,21 @@ test "reg_sync_verify_data_clot_and_store" {
     cb_dup.set_bin_tables(dup_bt.view_of())
     let dup_c: Vec<u8> = pack.ClotBuilder.finish(move cb_dup)
     assert verify_data_clot_bytes(dup_c.view_of(), rs_test_b3(dup_c.view_of())) is .Err
+
+    // Overlapping SECT_BIN_TABLES subtable payloads rejected in data-only .clot.
+    let ov_bt: Vec<u8> = encode_bin_tables_dir(
+        [wire.FOURCC_MMET],
+        [mmet_ok.clone()],
+        datapack.MTAG_MAGIC,
+        0i64,
+    )
+    let cb_ov: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_ov.set_bin_tables(ov_bt.view_of())
+    let ov_c: Vec<u8> = pack.ClotBuilder.finish(move cb_ov)
+    match verify_data_clot_bytes(ov_c.view_of(), rs_test_b3(ov_c.view_of())) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("overlapping"),
+    }
 
     // SECT_CLASS_PATCHES and SECT_SHADER_CACHE rejected.
     let patched: Vec<u8> = rs_test_build_clot("d", "1.0.0", 0u64, mmet_ok, 0u32, "", true)
@@ -572,7 +603,7 @@ test "reg_sync_verify_data_clot_and_store" {
         assert cmd_sync(["sync", "--verify-data-clot", good_p.clone(), "--blake3", good_b3.clone(), "--store", "--home", home.clone(), "--json"]) == 0u8
         let ok_out: str = install_capture_take(out_cap)
         assert is_valid_json_text(ok_out)
-        assert ok_out.contains("\"ok\":true") && ok_out.contains("\"stored\":true") && ok_out.contains("\"assets\":4")
+        assert ok_out.contains("\"ok\":true") && ok_out.contains("\"stored\":true") && ok_out.contains("\"assets\":6")
         let exp_dst: str = match data_clot_store_path(home, good_b3) { .Ok { value } => move value, .Err { .. } => "" }
         assert fs_exists(exp_dst)
 
@@ -640,6 +671,11 @@ test "reg_sync_server_manifest_e2e_local" {
         assert fs_write_text(pjoin_os(mods_dir, "bad-abi.json"), rs_test_mod_json("bad-abi", "Bad ABI", "0.1.0", false, "[]", host_kind, bad_abi_b3, bad_abi_clot.len(), sdk_hex, 4u32, "files/bad-abi.clot"))
         assert fs_write_text(pjoin_os(mods_dir, "bad-sdk.json"), rs_test_mod_json("bad-sdk", "Bad SDK", "0.1.0", false, "[]", host_kind, bad_sdk_b3, bad_sdk_clot.len(), sdk_hex, 4u32, "files/bad-sdk.clot"))
         assert fs_write_text(pjoin_os(mods_dir, "spoof-url.json"), rs_test_mod_json("spoof-url", "Spoof", "0.1.0", false, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "https://evil.example/good.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "http-url.json"), rs_test_mod_json("http-url", "Http", "0.1.0", false, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "http://github.com/MarrowMC/registry/releases/download/v1/good.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "trav-url.json"), rs_test_mod_json("trav-url", "Trav", "0.1.0", false, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "../outside.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "slash-url.json"), rs_test_mod_json("slash-url", "Slash", "0.1.0", false, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "files/"))
+        let yanked_json: str = "{\"schema\":1,\"id\":\"yanked-mod\",\"name\":\"Yanked\",\"needs_pc_access\":false,\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"yanked\":true,\"needs_pc_access\":false,\"caps\":[],\"sdk_schema_hash\":\"${sdk_hex}\",\"layers\":[{\"kind\":\"${host_kind}\",\"blake3\":\"${good_b3}\",\"size\":${good_clot.len()},\"sdk_schema_hash\":\"${sdk_hex}\",\"bmod_abi\":4,\"urls\":[\"files/good.clot\"]}]}]}"
+        assert fs_write_text(pjoin_os(mods_dir, "yanked-mod.json"), yanked_json)
         assert fs_write_text(pjoin_os(mods_dir, "id-mismatch.json"), rs_test_mod_json("other-mod", "Other", "0.1.0", false, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "files/good.clot"))
 
         // 5 x 120 MiB = 600 MiB (> 512 MiB total cap).
@@ -743,6 +779,61 @@ test "reg_sync_server_manifest_e2e_local" {
         let lk_err: str = install_capture_take(err_cap)
         assert lk_out.contains("corrupt or tampered") || lk_err.contains("corrupt or tampered")
 
+        // 4c. Plain lockfile `marrow sync --strict-remote` rejects SECT_CLASS_PATCHES and CAP_HOST
+        //     on both fresh fetches (without promoting into CAS) and pre-cached CAS hits.
+        let host_clot: Vec<u8> = rs_test_build_clot("host-clot", "0.1.0", manifest.CAP_HOST, mmet_ok, FOURCC_BWIN, "MZ-host", false)
+        let host_clot_b3: str = rs_test_b3(host_clot.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "host.clot"), host_clot.view_of())
+        let lock_home: str = pjoin_os(root, "lock-home")
+        let lock_patch_inst: str = pjoin_os(root, "lock-patch-inst")
+        let lock_host_inst: str = pjoin_os(root, "lock-host-inst")
+        assert fs_mkdir_all(lock_patch_inst) && fs_mkdir_all(lock_host_inst)
+        let lp_doc: StoreLock = StoreLock {
+            mc: "26.4.1",
+            mods: [LockedStoreMod {
+                id: "patched-mod", version: "0.1.0", needs_pc_access: false,
+                layers: [RegLayer {
+                    kind: host_kind.clone(), blake3: patched_b3.clone(), size: patched_clot.len(),
+                    sdk_schema_hash: sdk_hex.clone(), sdk_op_counts: [], bmod_abi: 4u32,
+                    marrow_version: "0.3.6", urls: ["files/patched.clot"],
+                }],
+            }],
+        }
+        let lh_doc: StoreLock = StoreLock {
+            mc: "26.4.1",
+            mods: [LockedStoreMod {
+                id: "host-clot", version: "0.1.0", needs_pc_access: false,
+                layers: [RegLayer {
+                    kind: host_kind.clone(), blake3: host_clot_b3.clone(), size: host_clot.len(),
+                    sdk_schema_hash: sdk_hex.clone(), sdk_op_counts: [], bmod_abi: 4u32,
+                    marrow_version: "0.3.6", urls: ["files/host.clot"],
+                }],
+            }],
+        }
+        assert save_lock(lock_patch_inst, lp_doc) is .Ok
+        assert save_lock(lock_host_inst, lh_doc) is .Ok
+        let lp_store: str = match layer_store_path(lock_home, patched_b3) { .Ok { value } => move value, .Err { .. } => "" }
+        let lh_store: str = match layer_store_path(lock_home, host_clot_b3) { .Ok { value } => move value, .Err { .. } => "" }
+        assert cmd_sync(["sync", "--instance", lock_patch_inst.clone(), "--strict-remote", "--registry", reg.clone(), "--home", lock_home.clone(), "--json"]) == 1u8
+        let lp_out: str = install_capture_take(out_cap)
+        let lp_err: str = install_capture_take(err_cap)
+        assert (lp_out.contains("SECT_CLASS_PATCHES") || lp_err.contains("SECT_CLASS_PATCHES")) && !fs_exists(lp_store)
+        assert cmd_sync(["sync", "--instance", lock_host_inst.clone(), "--strict-remote", "--registry", reg.clone(), "--home", lock_home.clone(), "--json"]) == 1u8
+        let lh_out: str = install_capture_take(out_cap)
+        let lh_err: str = install_capture_take(err_cap)
+        assert (lh_out.contains("remote-denied") || lh_err.contains("remote-denied")) && !fs_exists(lh_store)
+        // Pre-cached CAS hits are also rejected during --plan.
+        assert fs_mkdir_all(pparent(lp_store)) && fs_write_bytes(lp_store, patched_clot.view_of())
+        assert fs_mkdir_all(pparent(lh_store)) && fs_write_bytes(lh_store, host_clot.view_of())
+        assert cmd_sync(["sync", "--instance", lock_patch_inst, "--plan", "--strict-remote", "--registry", reg.clone(), "--home", lock_home.clone(), "--json"]) == 1u8
+        let lpc_out: str = install_capture_take(out_cap)
+        let lpc_err: str = install_capture_take(err_cap)
+        assert lpc_out.contains("SECT_CLASS_PATCHES") || lpc_err.contains("SECT_CLASS_PATCHES")
+        assert cmd_sync(["sync", "--instance", lock_host_inst, "--plan", "--strict-remote", "--registry", reg.clone(), "--home", lock_home.clone(), "--json"]) == 1u8
+        let lhc_out: str = install_capture_take(out_cap)
+        let lhc_err: str = install_capture_take(err_cap)
+        assert lhc_out.contains("remote-denied") || lhc_err.contains("remote-denied")
+
         // 5. All policy rejections (plan & apply).
         let reject_ids: Vec<(str, str, bool)> = [
             ("pc-mod", "needs_pc_access", false),
@@ -750,6 +841,10 @@ test "reg_sync_server_manifest_e2e_local" {
             ("fs-mod", "remote-denied", false),
             ("unk-cap", "unknown capability", false),
             ("spoof-url", "untrusted .clot download URL", false),
+            ("http-url", "untrusted .clot download URL", false),
+            ("trav-url", "unsafe local .clot layer path", false),
+            ("slash-url", "unsafe local .clot layer path", false),
+            ("yanked-mod", "yanked", false),
             ("id-mismatch", "mismatched id", false),
             ("sneaky-cap", "undeclared capabilities", true),
             ("patched-mod", "SECT_CLASS_PATCHES", true),
@@ -794,6 +889,11 @@ test "reg_sync_server_manifest_e2e_local" {
         assert cmd_sync(["sync", "--server-manifest", ul_p.clone(), "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
         let ul_miss: str = install_capture_take(out_cap)
         assert ul_miss.contains("\"local_match\":false") && ul_miss.contains("not installed locally")
+        let priv_patched: Vec<u8> = rs_test_build_clot("private-mod", "0.2.0", manifest.CAP_RENDER, mmet_ok, FOURCC_BWIN, "MZ-priv", true)
+        let priv_patched_p: str = pjoin_os(root, "private-mod-patched.clot")
+        assert fs_write_bytes(priv_patched_p, priv_patched.view_of())
+        assert cmd_sync(["sync", "--server-manifest", ul_p.clone(), "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--local-clot", priv_patched_p, "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("\"local_match\":false")
         assert cmd_sync(["sync", "--server-manifest", ul_p, "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--local-clot", priv_p, "--json"]) == 0u8
         let ul_hit: str = install_capture_take(out_cap)
         assert ul_hit.contains("\"ok\":true") && ul_hit.contains("\"local_match\":true") && ul_hit.contains("\"cached\":true")
