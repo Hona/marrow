@@ -319,6 +319,7 @@ public final class VirtualPackV2 {
     private static final String PFX_WG_NOISE_SETTINGS = "worldgen/noise_settings/";
     private static final String PFX_WG_MATERIAL_RULE = "worldgen/material_rule/";
     private static final String PFX_WG_PROCESSOR_LIST = "worldgen/processor_list/";
+    private static final String PFX_WG_BIOME = "worldgen/biome/";
     private static final String MARROW_GRID_DENSITY_TYPE = "marrow:grid";
     private static final String MARROW_CELLULAR_DENSITY_TYPE = "marrow:cellular";
     private static final String MARROW_FEATURE_TYPE = "marrow:feature";
@@ -368,6 +369,7 @@ public final class VirtualPackV2 {
     private static final int REG_KIND_FEATURE = 7;
     private static final int REG_KIND_PLACED_FEATURE = 8;
     private static final int REG_KIND_PROCESSOR_LIST = 9;
+    private static final int REG_KIND_BIOME = 10;
     private static final int WORLDGEN_MIN_Y = -2032;
     private static final int WORLDGEN_MAX_Y = 2031;
 
@@ -6147,6 +6149,9 @@ public final class VirtualPackV2 {
         if (rel.startsWith(PFX_WG_PROCESSOR_LIST)) {
             return REG_KIND_PROCESSOR_LIST;
         }
+        if (rel.startsWith(PFX_WG_BIOME)) {
+            return REG_KIND_BIOME;
+        }
         return REG_KIND_OTHER;
     }
 
@@ -7674,13 +7679,17 @@ public final class VirtualPackV2 {
             text, checkEnchantmentMaps, checkLoaderKeys, needSchemaCheck, is264, regKind,
             knownEntityIds, knownParticleIds, out
         ).scan();
-        if (needSchemaCheck && !out.invalid && !out.hasCustomCodec) {
+        if ((needSchemaCheck || out.hasMarrowPlacement) && !out.invalid && !out.hasCustomCodec) {
             JsonVal parsed = new StrictJsonParser(text, MAX_REGISTRY_JSON_DEPTH).parse();
             if (!(parsed instanceof JsonObj)) {
                 out.invalid = true;
                 return out;
             }
             JsonObj root = (JsonObj) parsed;
+            if (out.hasMarrowPlacement && !hasValidMarrowPlacements(root, regKind)) {
+                out.invalid = true;
+                return out;
+            }
             if (checkEnchantmentMaps) {
                 if (!isValidVanillaEnchantment(root, mcVersion)) {
                     out.invalid = true;
@@ -9610,6 +9619,165 @@ public final class VirtualPackV2 {
         return allowed.contains(type);
     }
 
+    private static boolean isMarrowPlacementModifierType(String rawType) {
+        return MARROW_NOISE_SLOPE_TYPE.equals(rawType) || MARROW_CONFIG_CONDITION_TYPE.equals(rawType);
+    }
+
+    private static boolean isValidMarrowPlacementModifier(JsonObj obj, String rawType) {
+        if (MARROW_NOISE_SLOPE_TYPE.equals(rawType)) {
+            if (obj.get("heightmap") != null && !isValidHeightmapType(obj.getString("heightmap"))) {
+                return false;
+            }
+            int[] parsed = new int[1];
+            int minSlope = 0;
+            JsonVal minVal = obj.get("min_slope");
+            if (minVal != null) {
+                if (!parseJsonInt(minVal, parsed, 0) || parsed[0] < 0 || parsed[0] > 4096) {
+                    return false;
+                }
+                minSlope = parsed[0];
+            }
+            int maxSlope = 4096;
+            JsonVal maxVal = obj.get("max_slope");
+            if (maxVal != null) {
+                if (!parseJsonInt(maxVal, parsed, 0) || parsed[0] < 0 || parsed[0] > 4096) {
+                    return false;
+                }
+                maxSlope = parsed[0];
+            }
+            if (minSlope > maxSlope) {
+                return false;
+            }
+            JsonVal offVal = obj.get("offset");
+            return offVal == null || isJsonIntInRange(offVal, 1, 16);
+        }
+        if (MARROW_CONFIG_CONDITION_TYPE.equals(rawType)) {
+            String ck = obj.getString("config_key");
+            return ck != null && !ck.isEmpty()
+                && isOptionalBool(obj, "config_default")
+                && isOptionalBool(obj, "invert");
+        }
+        return false;
+    }
+
+    /**
+     * Verifies that every non-opaque {@code marrow:noise_slope} and {@code marrow:config_condition}
+     * object in a {@code 26.4.1+} {@code worldgen/placed_feature}, {@code worldgen/feature}, or
+     * {@code worldgen/biome} JSON sits in a {@code PlacedFeature.placement} list (or a nested
+     * {@code minecraft:randomly_selected} {@code placements} list) and satisfies its codec bounds.
+     */
+    private static boolean hasValidMarrowPlacements(JsonObj root, int regKind) {
+        if (regKind == REG_KIND_PLACED_FEATURE) {
+            return validateMarrowPlacementsInTree(root, true, true, false, 0);
+        }
+        if (regKind == REG_KIND_FEATURE) {
+            return validateMarrowPlacementsInTree(root, false, true, false, 0);
+        }
+        if (regKind == REG_KIND_BIOME) {
+            for (Map.Entry<String, JsonVal> e : root.fields.entrySet()) {
+                JsonVal v = e.getValue();
+                if ("features".equals(e.getKey()) && v instanceof JsonArr) {
+                    JsonArr steps = (JsonArr) v;
+                    for (int i = 0; i < steps.items.size(); i++) {
+                        JsonVal step = steps.items.get(i);
+                        if (step instanceof JsonArr) {
+                            JsonArr entries = (JsonArr) step;
+                            for (int j = 0; j < entries.items.size(); j++) {
+                                JsonVal pf = entries.items.get(j);
+                                boolean pfIsObj = pf instanceof JsonObj;
+                                if (!validateMarrowPlacementsInTree(pf, pfIsObj, pfIsObj, false, 3)) {
+                                    return false;
+                                }
+                            }
+                        } else if (!validateMarrowPlacementsInTree(step, false, false, false, 2)) {
+                            return false;
+                        }
+                    }
+                } else if (!validateMarrowPlacementsInTree(v, false, false, false, 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean validateMarrowPlacementsInTree(
+        JsonVal val,
+        boolean allowSelfPlacedFeature,
+        boolean allowNestedPlacedFeature,
+        boolean inPlacementList,
+        int depth
+    ) {
+        if (!(val instanceof JsonObj) && !(val instanceof JsonArr)) {
+            return true;
+        }
+        if (depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            for (int i = 0; i < arr.items.size(); i++) {
+                if (!validateMarrowPlacementsInTree(
+                    arr.items.get(i), allowNestedPlacedFeature, allowNestedPlacedFeature, false, depth + 1
+                )) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        JsonObj obj = (JsonObj) val;
+        String rawType = obj.getString("type");
+        if (isMarrowPlacementModifierType(rawType)
+            && (!inPlacementList || !isValidMarrowPlacementModifier(obj, rawType))) {
+            return false;
+        }
+        String normType = vanillaRegistryPath(rawType);
+        JsonVal featVal = obj.get("feature");
+        boolean isPlacedFeatureObj = allowSelfPlacedFeature && !inPlacementList
+            && obj.get("type") == null && (featVal instanceof JsonStr || featVal instanceof JsonObj);
+        boolean isRandomlySelected = inPlacementList && "randomly_selected".equals(normType);
+        boolean isAppendStatic = "append_static".equals(normType);
+        boolean isSetCustomData = "set_custom_data".equals(normType);
+        for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
+            String key = e.getKey();
+            JsonVal child = e.getValue();
+            if ((isAppendStatic && "data".equals(key)) || (isSetCustomData && "tag".equals(key))) {
+                continue;
+            }
+            if (isComponentOrPredicateMapKey(key) && child instanceof JsonObj) {
+                JsonObj compMap = (JsonObj) child;
+                for (Map.Entry<String, JsonVal> ce : compMap.fields.entrySet()) {
+                    if (isOpaqueComponentKey(ce.getKey(), true)) {
+                        continue;
+                    }
+                    if (!validateMarrowPlacementsInTree(ce.getValue(), false, false, false, depth + 2)) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            if (child instanceof JsonArr
+                && (("placement".equals(key) && isPlacedFeatureObj)
+                    || ("placements".equals(key) && isRandomlySelected))) {
+                JsonArr list = (JsonArr) child;
+                for (int i = 0; i < list.items.size(); i++) {
+                    JsonVal elem = list.items.get(i);
+                    boolean elemIsObj = elem instanceof JsonObj;
+                    if (!validateMarrowPlacementsInTree(elem, false, false, elemIsObj, depth + 2)) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            boolean childAllow = allowNestedPlacedFeature && !inPlacementList;
+            if (!validateMarrowPlacementsInTree(child, childAllow, childAllow, false, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static boolean isValidPlacementModifier(
         JsonVal val,
         int mcVersion,
@@ -9623,19 +9791,8 @@ public final class VirtualPackV2 {
         boolean is264 = mcVersion >= HostAbi.MC_26_4_1;
         JsonObj obj = (JsonObj) val;
         String rawType = obj.getString("type");
-        if (is264 && MARROW_NOISE_SLOPE_TYPE.equals(rawType)) {
-            String hm = obj.getString("heightmap");
-            if (obj.get("heightmap") != null && !isValidHeightmapType(hm)) return false;
-            if (obj.get("min_slope") != null && !isJsonIntInRange(obj.get("min_slope"), 0, 4096)) return false;
-            if (obj.get("max_slope") != null && !isJsonIntInRange(obj.get("max_slope"), 0, 4096)) return false;
-            if (obj.get("offset") != null && !isJsonIntInRange(obj.get("offset"), 1, 16)) return false;
-            return true;
-        }
-        if (is264 && MARROW_CONFIG_CONDITION_TYPE.equals(rawType)) {
-            String ck = obj.getString("config_key");
-            return ck != null && !ck.isEmpty()
-                && isOptionalBool(obj, "config_default")
-                && isOptionalBool(obj, "invert");
+        if (is264 && isMarrowPlacementModifierType(rawType)) {
+            return isValidMarrowPlacementModifier(obj, rawType);
         }
         String type = vanillaRegistryPath(rawType);
         if (type == null) {
@@ -9802,6 +9959,7 @@ public final class VirtualPackV2 {
         boolean hasCustomCodec;
         boolean invalid;
         boolean hasInlineFeature;
+        boolean hasMarrowPlacement;
         String topLevelFeature;
         String customCodecDetail;
     }
@@ -10792,6 +10950,35 @@ public final class VirtualPackV2 {
             return is264 && !ownerFromArray && depth == ambientParticleMemberDepth && "particle".equals(ownerKey);
         }
 
+        private boolean isPlacementModifierSlot(
+            String ownerKey,
+            String grandParentKey,
+            boolean ownerFromArray,
+            int depth
+        ) {
+            if (!ownerFromArray) {
+                return false;
+            }
+            if (regKind != REG_KIND_PLACED_FEATURE
+                && regKind != REG_KIND_FEATURE
+                && regKind != REG_KIND_BIOME) {
+                return false;
+            }
+            boolean inPlacementList = "placement".equals(ownerKey)
+                || ("placements".equals(ownerKey)
+                    && ("placement".equals(grandParentKey) || "placements".equals(grandParentKey)));
+            if (!inPlacementList) {
+                return false;
+            }
+            if (regKind == REG_KIND_PLACED_FEATURE) {
+                return depth >= 3;
+            }
+            if (regKind == REG_KIND_FEATURE) {
+                return depth >= 4;
+            }
+            return depth >= 6;
+        }
+
         void scan() {
             skipWs();
             if (pos >= len) {
@@ -10844,8 +11031,9 @@ public final class VirtualPackV2 {
                     && (regKind == REG_KIND_FEATURE || regKind == REG_KIND_PLACED_FEATURE)) {
                     return true;
                 }
-                if ((MARROW_NOISE_SLOPE_TYPE.equals(val) || MARROW_CONFIG_CONDITION_TYPE.equals(val))
-                    && regKind == REG_KIND_PLACED_FEATURE) {
+                if (isMarrowPlacementModifierType(val)
+                    && isPlacementModifierSlot(ownerKey, grandParentKey, ownerFromArray, depth)) {
+                    out.hasMarrowPlacement = true;
                     return true;
                 }
                 // LevelStem.type is Holder<DimensionType> (data-driven registry, not a Java codec).
