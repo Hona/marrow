@@ -244,9 +244,10 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.remote_apply", bin_payload) == CTL_ERR_INVALID
         assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.snap_build", bin_payload) == CTL_ERR_INVALID
         assert sp_call_c_set_config(0u64, "marrow.ctl.pack.swap_begin", "{}") == CTL_ERR_INVALID
-        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.agent_result", "{}") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.agent_result", "{}") == CTL_ERR_INVALID
         assert sp_call_c_set_config(0u64, "marrow.ctl.sim.snapshot", "{}") == CTL_ERR_INVALID
-        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "list") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "list") == CTL_OK
+        let _sp_list_notice: Vec<(u8, str)> = mct_drain_notices()
         assert sp_call_c_set_config(0u64, "marrow.ctl.mod.quarantine", "set:foo") == PACK_SWAP_ERR_NOT_FOUND
         assert sp_call_c_set_config(0u64, "marrow.ctl.unknown_op", "") == CTL_ERR_UNSUPPORTED
 
@@ -375,7 +376,8 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         assert rt_query(QUERY_PORT_BUS_JSON, 0u64, 0u64, 0u64) == 2i64
         assert rt_query(QUERY_CLOT_SLOT_SPANS, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(QUERY_CLOT_SLOT_SPANS, 256u64, 0u64, 0u64) == -1i64
-        assert rt_query(33u64, 0u64, 0u64, 0u64) == -1i64
+        assert rt_query(QUERY_TOOLTIP_LINES, 0u64, 0u64, 0u64) == 0i64
+        assert rt_query(34u64, 0u64, 0u64, 0u64) == -1i64
 
         // Shutdown resets dev_flags_locked; post-init dispatch locks dev_flags even if never set.
         rt_shutdown()

@@ -1,0 +1,1396 @@
+namespace agent
+
+// Bounded `ModJob` ring, companion heartbeat tracking, per-session agent
+// consent, and lazily allocated `AgentModExt` state backing `/mod/*`,
+// `/pack/*`, `GET /xray`, and `GET /timeline` on the loopback agent server.
+//
+// Keeps `AgentServer` inline growth under 32 bytes (4 bools + one 24-byte
+// `Vec<AgentModExt>` holding at most 1 element) so `marrow.dll` stack frames
+// stay well below the 160 KiB `__chkstk` limit and idle 0-mod runs allocate 0 B.
+
+/// Maximum number of `ModJob` records retained in the bounded ring.
+pub const MAX_MOD_JOBS: u64 = 16u64
+
+/// Maximum number of log lines retained per `ModJob`.
+pub const MAX_MOD_JOB_LOG_LINES: u64 = 64u64
+
+/// Maximum UTF-8 byte length of one sanitized `ModJob` log line.
+pub const MAX_MOD_JOB_LOG_LINE_BYTES: u64 = 240u64
+
+/// Maximum UTF-8 byte length of a `ModJob` prompt.
+pub const MOD_JOB_MAX_PROMPT_BYTES: u64 = 4096u64
+
+/// Maximum UTF-8 byte length of a `ModJob` `target` or `agent_label` string.
+pub const MOD_JOB_MAX_LABEL_BYTES: u64 = 128u64
+
+/// Maximum UTF-8 byte length of a `ModJob` `target` field.
+pub const MOD_JOB_MAX_TARGET_BYTES: u64 = 512u64
+
+/// Maximum UTF-8 byte length of a `ModJob` `error` string.
+pub const MOD_JOB_MAX_ERROR_BYTES: u64 = 512u64
+
+/// Companion heartbeat time-to-live in nanoseconds (5 seconds).
+pub const WORKBENCH_HEARTBEAT_TTL_NS: u64 = 5_000_000_000u64
+
+/// Maximum number of queued local chat notices buffered for `runtime` to drain.
+pub const MAX_MOD_JOB_NOTICES: u64 = 32u64
+
+/// Maximum number of concurrently parked `GET /xray` or `GET /timeline` clients.
+pub const MAX_PENDING_EXT_READS: u64 = 8u64
+
+/// Notice severity matching `runtime.CLIENT_NOTICE_INFO`.
+pub const MOD_NOTICE_INFO: u8 = 0x00u8
+
+/// Notice severity matching `runtime.CLIENT_NOTICE_WARN`.
+pub const MOD_NOTICE_WARN: u8 = 0x01u8
+
+/// Notice severity matching `runtime.CLIENT_NOTICE_ERROR`.
+pub const MOD_NOTICE_ERROR: u8 = 0x02u8
+
+/// Notice severity matching `runtime.CLIENT_NOTICE_OK`.
+pub const MOD_NOTICE_OK: u8 = 0x03u8
+
+/// Severity-tagged local chat notice queued by `mod_jobs` / `pack_load` for `runtime`.
+pub struct ModJobNotice {
+    /// Severity byte (`MOD_NOTICE_INFO`..`MOD_NOTICE_OK`).
+    pub level: u8
+    /// Plain UTF-8 message text without the severity prefix byte.
+    pub text: str
+}
+
+/// Latest companion daemon (`marrow dev --workbench`) heartbeat metadata.
+pub struct CompanionStatus {
+    /// `true` once at least one valid heartbeat has been received.
+    pub seen: bool
+    /// Companion OS process ID reported by the last heartbeat.
+    pub pid: u64
+    /// `true` when the companion has an external coding agent configured.
+    pub agent_configured: bool
+    /// Short display label for the configured agent (sanitized, `<= 128 B`).
+    pub agent_label: str
+    /// `true` when the companion resolved a usable Marrow SDK directory.
+    pub sdk_ready: bool
+    /// Monotonic timestamp (ns) of the last heartbeat.
+    pub last_heartbeat_ns: u64
+}
+
+/// Snapshot of companion connectivity returned to `runtime` and UI callers.
+pub struct CompanionSnapshot {
+    /// `true` when a heartbeat arrived within `WORKBENCH_HEARTBEAT_TTL_NS`.
+    pub connected: bool
+    /// Companion OS process ID (`0` when never seen).
+    pub pid: u64
+    /// `true` when the companion has an agent configured.
+    pub agent_configured: bool
+    /// Short display label for the configured agent.
+    pub agent_label: str
+    /// `true` when the companion resolved a usable Marrow SDK directory.
+    pub sdk_ready: bool
+}
+
+/// Single workbench job tracked in the bounded `ModJob` ring.
+pub struct ModJob {
+    /// Monotonic 1-based job identifier.
+    pub id: u64
+    /// Monotonic ring sequence number of the last mutation to this job.
+    pub seq: u64
+    /// Job kind: `"new"`, `"edit"`, `"reload"`, or `"load"`.
+    pub kind: str
+    /// Target or resolved mod identifier (empty for unclaimed `"new"` jobs).
+    pub mod_id: str
+    /// User prompt text (empty for `"reload"` / `"load"`).
+    pub prompt: str
+    /// Optional target path or mod folder/ID for `"load"` jobs.
+    pub target: str
+    /// Lifecycle phase (`queued`, `scaffolding`, `generating`, `checking`,
+    /// `compiling`, `loading`, `verifying`, `ready`, `failed`, `cancelled`).
+    pub phase: str
+    /// PID of the companion that claimed this job (`0` while `queued`).
+    pub claimed_pid: u64
+    /// `true` once cancellation has been requested by the user or HTTP API.
+    pub cancel_requested: bool
+    /// `true` when `rev` has been populated.
+    pub has_rev: bool
+    /// Built or loaded revision number (`r<N>`).
+    pub rev: u32
+    /// `true` when `slot` has been populated.
+    pub has_slot: bool
+    /// Runtime mod slot index assigned after loading.
+    pub slot: u32
+    /// Latest failure or diagnostic message (empty when healthy).
+    pub error: str
+    /// Bounded FIFO ring of sanitized log lines (`<= 64` lines, `<= 240 B` each).
+    pub log_lines: Vec<str>
+    /// Monotonic creation timestamp in nanoseconds.
+    pub created_ns: u64
+    /// Monotonic last-update timestamp in nanoseconds.
+    pub updated_ns: u64
+}
+
+/// Compact summary of the `ModJob` ring for `/mod status` and UI callers.
+pub struct ModJobSummary {
+    /// Total jobs retained in the ring.
+    pub total: u64
+    /// Count of jobs in `queued` phase.
+    pub queued: u64
+    /// Count of jobs in an active (`scaffolding`..`verifying`) phase.
+    pub active: u64
+    /// Latest job ID (`0` when empty).
+    pub latest_id: u64
+    /// Latest job kind (empty when empty).
+    pub latest_kind: str
+    /// Latest job mod ID (empty when empty).
+    pub latest_mod_id: str
+    /// Latest job phase (empty when empty).
+    pub latest_phase: str
+}
+
+/// Lazily allocated extension state stored inside `AgentServer.wb_ext` (0 or 1 item).
+pub struct AgentModExt {
+    /// Per-session user consent allowing external agent runs (`new`/`edit`).
+    pub agent_allowed: bool
+    /// Companion daemon heartbeat record.
+    pub companion: CompanionStatus
+    /// Monotonic sequence number bumped on every `ModJob` mutation.
+    pub job_seq: u64
+    /// Next 1-based `ModJob.id`.
+    pub next_job_id: u64
+    /// Bounded ring of `ModJob` entries (max `MAX_MOD_JOBS`).
+    pub jobs: Vec<ModJob>
+    /// Queued local chat notices drained by `runtime` into `QUERY_CLIENT_NOTICE`.
+    pub notices: Vec<ModJobNotice>
+    /// Parked `POST /pack/{load,rollback,unload}` and `/mod` pack requests (max `MAX_PENDING_PACK_LOADS`).
+    pub pending_pack_loads: Vec<PendingPackLoad>
+    /// Next 1-based monotonic `PendingPackLoad.req_id`.
+    pub next_pack_req_id: u64
+    /// Parked `GET /xray` IPC client IDs fulfilled in `rt_poll_ext`.
+    pub pending_xray: Vec<i32>
+    /// Parked `GET /timeline` IPC client IDs fulfilled in `rt_poll_ext`.
+    pub pending_timeline: Vec<i32>
+}
+
+/// Creates an empty `CompanionStatus`.
+pub fn CompanionStatus.new() -> CompanionStatus {
+    CompanionStatus {
+        seen: false,
+        pid: 0u64,
+        agent_configured: false,
+        agent_label: "",
+        sdk_ready: false,
+        last_heartbeat_ns: 0u64,
+    }
+}
+
+/// Creates an empty `AgentModExt`.
+pub fn AgentModExt.new() -> AgentModExt {
+    AgentModExt {
+        agent_allowed: false,
+        companion: CompanionStatus.new(),
+        job_seq: 0u64,
+        next_job_id: 1u64,
+        jobs: Vec.new<ModJob>(),
+        notices: Vec.new<ModJobNotice>(),
+        pending_pack_loads: Vec.new<PendingPackLoad>(),
+        next_pack_req_id: 1u64,
+        pending_xray: Vec.new<i32>(),
+        pending_timeline: Vec.new<i32>(),
+    }
+}
+
+priv fn ensure_mod_ext(mut srv: AgentServer) {
+    if srv.wb_ext.is_empty() {
+        srv.wb_ext.push(AgentModExt.new())
+    }
+}
+
+/// Clears parked IPC queues and transient session consent when `stop_server` runs.
+pub fn reset_mod_ext_on_stop(mut srv: AgentServer) {
+    if srv.wb_ext.is_empty() {
+        return
+    }
+    srv.wb_ext[0u64].pending_pack_loads.clear()
+    srv.wb_ext[0u64].pending_xray.clear()
+    srv.wb_ext[0u64].pending_timeline.clear()
+    srv.wb_ext[0u64].notices.clear()
+    srv.wb_ext[0u64].agent_allowed = false
+    srv.wb_ext[0u64].companion = CompanionStatus.new()
+}
+
+/// Synchronizes the host-owned dev-mode and session-kind security gate onto `srv`.
+/// Revokes per-session `agent_allowed` whenever leaving unpublished local singleplayer dev mode
+/// (remote session, LAN publish, world exit, or `!dev_mode`).
+@budget(max_heap_allocs: 0)
+pub fn set_dev_session_gate(
+    mut srv: AgentServer,
+    dev_mode: bool,
+    dev_auto_confirm: bool,
+    local_singleplayer: bool,
+    remote_session: bool,
+) {
+    srv.dev_mode = dev_mode
+    srv.dev_auto_confirm = dev_auto_confirm
+    srv.remote_session = remote_session
+    srv.local_singleplayer = local_singleplayer && !remote_session
+    if (remote_session || !dev_mode || !local_singleplayer) && !srv.wb_ext.is_empty() {
+        srv.wb_ext[0u64].agent_allowed = false
+    }
+}
+
+/// Returns `true` when mutating `/mod/*` and `/pack/*` operations are permitted:
+/// requires `dev_mode && local_singleplayer && !remote_session`.
+@budget(max_heap_allocs: 0)
+pub fn is_dev_mutation_allowed(srv: AgentServer) -> bool {
+    srv.dev_mode && srv.local_singleplayer && !srv.remote_session
+}
+
+/// Returns `true` when external agent jobs (`new`/`edit`) have user consent for this session.
+/// Honors `dev_auto_confirm` strictly when `is_dev_mutation_allowed(srv)` holds.
+@budget(max_heap_allocs: 0)
+pub fn is_agent_allowed(srv: AgentServer) -> bool {
+    if !is_dev_mutation_allowed(srv) {
+        return false
+    }
+    if srv.dev_auto_confirm {
+        return true
+    }
+    !srv.wb_ext.is_empty() && srv.wb_ext[0u64].agent_allowed
+}
+
+/// Sets the per-session external-agent consent flag (ignored when `allowed` and `!is_dev_mutation_allowed(srv)`).
+pub fn set_agent_allowed(mut srv: AgentServer, allowed: bool) {
+    if allowed && !is_dev_mutation_allowed(srv) {
+        return
+    }
+    if !allowed && srv.wb_ext.is_empty() {
+        return
+    }
+    ensure_mod_ext(mut srv)
+    srv.wb_ext[0u64].agent_allowed = allowed
+}
+
+/// Returns `true` when `rt_poll_ext` has any queued notices, parked `/xray` or `/timeline`
+/// reads, or parked `/pack/*` requests to inspect. Zero-allocation fast path.
+@budget(max_heap_allocs: 0)
+pub fn has_mod_ext_work(srv: AgentServer) -> bool {
+    if srv.wb_ext.is_empty() {
+        return false
+    }
+    !srv.wb_ext[0u64].notices.is_empty()
+        || !srv.wb_ext[0u64].pending_xray.is_empty()
+        || !srv.wb_ext[0u64].pending_timeline.is_empty()
+        || !srv.wb_ext[0u64].pending_pack_loads.is_empty()
+}
+
+/// Returns `true` when any `GET /xray` or `GET /timeline` client is currently parked.
+@budget(max_heap_allocs: 0)
+pub fn has_pending_ext_reads(srv: AgentServer) -> bool {
+    if srv.wb_ext.is_empty() {
+        return false
+    }
+    !srv.wb_ext[0u64].pending_xray.is_empty() || !srv.wb_ext[0u64].pending_timeline.is_empty()
+}
+
+/// Returns `true` when at least one `GET /xray` client is parked awaiting `rt_poll_ext`.
+@budget(max_heap_allocs: 0)
+pub fn has_pending_xray(srv: AgentServer) -> bool {
+    !srv.wb_ext.is_empty() && !srv.wb_ext[0u64].pending_xray.is_empty()
+}
+
+/// Returns `true` when at least one `GET /timeline` client is parked awaiting `rt_poll_ext`.
+@budget(max_heap_allocs: 0)
+pub fn has_pending_timeline(srv: AgentServer) -> bool {
+    !srv.wb_ext.is_empty() && !srv.wb_ext[0u64].pending_timeline.is_empty()
+}
+
+/// Drains all parked `GET /xray` IPC client IDs.
+pub fn take_pending_xray(mut srv: AgentServer) -> Vec<i32> {
+    if srv.wb_ext.is_empty() || srv.wb_ext[0u64].pending_xray.is_empty() {
+        return Vec.new<i32>()
+    }
+    std.mem.replace<Vec<i32>>(mut srv.wb_ext[0u64].pending_xray, Vec.new<i32>())
+}
+
+/// Drains all parked `GET /timeline` IPC client IDs.
+pub fn take_pending_timeline(mut srv: AgentServer) -> Vec<i32> {
+    if srv.wb_ext.is_empty() || srv.wb_ext[0u64].pending_timeline.is_empty() {
+        return Vec.new<i32>()
+    }
+    std.mem.replace<Vec<i32>>(mut srv.wb_ext[0u64].pending_timeline, Vec.new<i32>())
+}
+
+/// Sends a framed `application/json` HTTP/1.1 response to a parked IPC client.
+pub fn reply_json_bytes(client_id: i32, status: u16, body: [u8]) needs { sys.SysC } {
+    let resp: std.bytes.Bytes = build_http_response(status, "application/json", body)
+    let _sent: i32 = sys.SysC.msys_ipc_send_resp(client_id, resp.view_of())
+}
+
+/// Drains queued local chat notices produced by `ModJob` and `/pack/*` transitions.
+pub fn take_mod_job_notices(mut srv: AgentServer) -> Vec<ModJobNotice> {
+    if srv.wb_ext.is_empty() || srv.wb_ext[0u64].notices.is_empty() {
+        return Vec.new<ModJobNotice>()
+    }
+    std.mem.replace<Vec<ModJobNotice>>(mut srv.wb_ext[0u64].notices, Vec.new<ModJobNotice>())
+}
+
+priv fn push_mod_notice(mut srv: AgentServer, level: u8, text: str) {
+    ensure_mod_ext(mut srv)
+    if srv.wb_ext[0u64].notices.len() >= MAX_MOD_JOB_NOTICES {
+        let _: Option<ModJobNotice> = try {
+            .Some(srv.wb_ext[0u64].notices.remove(0u64)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+    }
+    srv.wb_ext[0u64].notices.push(ModJobNotice {
+        level: level,
+        text: clamp_utf8_str(text, 1000u64),
+    })
+}
+
+priv fn park_ext_read(mut srv: AgentServer, client_id: i32, is_xray: bool) -> Option<std.bytes.Bytes> {
+    ensure_mod_ext(mut srv)
+    if is_xray {
+        if srv.wb_ext[0u64].pending_xray.len() >= MAX_PENDING_EXT_READS {
+            return .Some(build_json_response(503u16, "{\"error\":\"xray_busy\"}"))
+        }
+        srv.wb_ext[0u64].pending_xray.push(client_id)
+    } else {
+        if srv.wb_ext[0u64].pending_timeline.len() >= MAX_PENDING_EXT_READS {
+            return .Some(build_json_response(503u16, "{\"error\":\"timeline_busy\"}"))
+        }
+        srv.wb_ext[0u64].pending_timeline.push(client_id)
+    }
+    .None
+}
+
+priv fn dev_gate_err_resp(srv: AgentServer) -> std.bytes.Bytes {
+    if !srv.dev_mode {
+        return build_json_response(
+            403u16,
+            "{\"ok\":false,\"error\":\"dev_mode_required\",\"message\":\"Launch with -Dmarrow.dev=true to use live /mod and /pack endpoints.\"}",
+        )
+    }
+    if srv.remote_session {
+        return build_json_response(
+            403u16,
+            "{\"ok\":false,\"error\":\"remote_session_forbidden\",\"message\":\"Live /mod and /pack mutations are disabled on remote servers.\"}",
+        )
+    }
+    build_json_response(
+        403u16,
+        "{\"ok\":false,\"error\":\"local_singleplayer_required\",\"message\":\"Live /mod and /pack mutations require an unpublished local singleplayer world.\"}",
+    )
+}
+
+priv fn mod_err_resp(code: u16, err_code: str, msg: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"error\":")
+    push_json_str(mut out, err_code, 64u64)
+    if msg.len() > 0u64 {
+        out.push_str(",\"message\":")
+        push_json_str(mut out, msg, MAX_LOG_STR_BYTES)
+    }
+    out.push_byte('}')
+    build_json_response(code, finish_utf8(out))
+}
+
+/// Returns `true` when `s` is a valid lowercase mod identifier (`1..=64` bytes of
+/// `[a-z0-9_-]`, starting with `[a-z0-9]`, not `"marrow"`, and not a DOS device name).
+pub fn is_valid_agent_mod_id(s: str) -> bool {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if n == 0u64 || n > 64u64 || s == "marrow" {
+        return false
+    }
+    let first: u8 = raw[0u64]
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    if is_dos_reserved_seg(raw) {
+        return false
+    }
+    true
+}
+
+priv fn is_dos_reserved_seg(seg: [u8]) -> bool {
+    if is_extra_windows_reserved_seg(seg) {
+        return true
+    }
+    let end: u64 = seg.len()
+    while end > 0u64 && (seg[end - 1u64] == ' ' || seg[end - 1u64] == '.') {
+        end -= 1u64
+    }
+    let stem_end: u64 = 0u64
+    while stem_end < end && seg[stem_end] != '.' {
+        stem_end += 1u64
+    }
+    while stem_end > 0u64 && seg[stem_end - 1u64] == ' ' {
+        stem_end -= 1u64
+    }
+    let stem: [u8] = seg[0u64..stem_end]
+    if stem_end == 3u64 {
+        return eq_str_bytes_icase("con", stem)
+            || eq_str_bytes_icase("prn", stem)
+            || eq_str_bytes_icase("aux", stem)
+            || eq_str_bytes_icase("nul", stem)
+    }
+    if stem_end == 4u64 {
+        let d: u8 = stem[3u64]
+        if d >= '0' && d <= '9' {
+            let pfx: [u8] = stem[0u64..3u64]
+            return eq_str_bytes_icase("com", pfx) || eq_str_bytes_icase("lpt", pfx)
+        }
+    }
+    false
+}
+
+/// Returns `true` when `prompt` is valid UTF-8, `<= MOD_JOB_MAX_PROMPT_BYTES`, and contains
+/// no NUL or ASCII control bytes other than `\n` and `\t`.
+pub fn is_valid_mod_job_prompt(prompt: str) -> bool {
+    let raw: [u8] = prompt
+    if raw.len() > MOD_JOB_MAX_PROMPT_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 0u8 || b == 127u8 || (b < 32u8 && b != 9u8 && b != 10u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sanitize_single_line(s: str, max_bytes: u64) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < raw.len() && out.len() < max_bytes {
+        let b: u8 = raw[i]
+        if b < 32u8 || b == 127u8 {
+            if b == 9u8 || b == 10u8 || b == 13u8 {
+                out.push_byte(' ')
+            }
+            i += 1u64
+        } else if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            // Copy full UTF-8 code point only if it fits inside max_bytes.
+            let step: u64 = if (b & 0xE0u8) == 0xC0u8 {
+                2u64
+            } else if (b & 0xF0u8) == 0xE0u8 {
+                3u64
+            } else if (b & 0xF8u8) == 0xF0u8 {
+                4u64
+            } else {
+                1u64
+            }
+            if i + step > raw.len() || out.len() + step > max_bytes {
+                break
+            }
+            out.push_bytes(raw[i..(i + step)])
+            i += step
+        }
+    }
+    finish_utf8(out)
+}
+
+/// Returns `true` when `kind` is one of `"new"`, `"edit"`, `"reload"`, or `"load"`.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_mod_job_kind(kind: str) -> bool {
+    kind == "new" || kind == "edit" || kind == "reload" || kind == "load"
+}
+
+/// Returns `true` when `phase` is a terminal `ModJob` phase (`ready`, `failed`, `cancelled`).
+@budget(max_heap_allocs: 0)
+pub fn is_terminal_mod_job_phase(phase: str) -> bool {
+    phase == "ready" || phase == "failed" || phase == "cancelled"
+}
+
+/// Returns `true` when `phase` is an active (claimed, non-terminal) `ModJob` phase.
+@budget(max_heap_allocs: 0)
+pub fn is_active_mod_job_phase(phase: str) -> bool {
+    phase == "scaffolding"
+        || phase == "generating"
+        || phase == "checking"
+        || phase == "compiling"
+        || phase == "loading"
+        || phase == "verifying"
+}
+
+priv fn mod_job_phase_rank(phase: str) -> u8 {
+    if phase == "queued" { return 0u8 }
+    if phase == "scaffolding" { return 1u8 }
+    if phase == "generating" { return 2u8 }
+    if phase == "checking" { return 3u8 }
+    if phase == "compiling" { return 4u8 }
+    if phase == "loading" { return 5u8 }
+    if phase == "verifying" { return 6u8 }
+    if phase == "ready" || phase == "failed" || phase == "cancelled" { return 7u8 }
+    255u8
+}
+
+/// Returns `true` when a `POST /mod/jobs/update` transition from `from` to `to` is valid.
+///
+/// Terminal phases are immutable and `queued` jobs must be claimed before updating.
+/// Allows forward/same-phase progress plus repair retries from `checking`, `compiling`,
+/// or `verifying` back to `generating`.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_mod_job_transition(from: str, to: str) -> bool {
+    if !is_active_mod_job_phase(from) {
+        return false
+    }
+    if is_terminal_mod_job_phase(to) {
+        return true
+    }
+    if !is_active_mod_job_phase(to) {
+        return false
+    }
+    let fr: u8 = mod_job_phase_rank(from)
+    let tr: u8 = mod_job_phase_rank(to)
+    if tr >= fr {
+        return true
+    }
+    // Bounded repair retry loop in `marrow dev --workbench`.
+    to == "generating" && (from == "checking" || from == "compiling" || from == "verifying")
+}
+
+/// Returns `true` when the companion daemon heartbeat is fresh at `now_ns`.
+@budget(max_heap_allocs: 0)
+pub fn is_companion_connected(srv: AgentServer, now_ns: u64) -> bool {
+    if srv.wb_ext.is_empty() {
+        return false
+    }
+    if !srv.wb_ext[0u64].companion.seen {
+        return false
+    }
+    let last_ns: u64 = srv.wb_ext[0u64].companion.last_heartbeat_ns
+    if now_ns < last_ns {
+        return true
+    }
+    (now_ns - last_ns) <= WORKBENCH_HEARTBEAT_TTL_NS
+}
+
+/// Returns a snapshot of the companion daemon's connectivity and capabilities at `now_ns`.
+pub fn companion_snapshot(srv: AgentServer, now_ns: u64) -> CompanionSnapshot {
+    if srv.wb_ext.is_empty() {
+        return CompanionSnapshot {
+            connected: false,
+            pid: 0u64,
+            agent_configured: false,
+            agent_label: "",
+            sdk_ready: false,
+        }
+    }
+    let connected: bool = is_companion_connected(srv, now_ns)
+    CompanionSnapshot {
+        connected: connected,
+        pid: srv.wb_ext[0u64].companion.pid,
+        agent_configured: srv.wb_ext[0u64].companion.agent_configured,
+        agent_label: srv.wb_ext[0u64].companion.agent_label.clone(),
+        sdk_ready: srv.wb_ext[0u64].companion.sdk_ready,
+    }
+}
+
+/// Returns a compact summary of the `ModJob` ring for `/mod status`.
+pub fn mod_job_summary(srv: AgentServer) -> ModJobSummary {
+    if srv.wb_ext.is_empty() || srv.wb_ext[0u64].jobs.is_empty() {
+        return ModJobSummary {
+            total: 0u64,
+            queued: 0u64,
+            active: 0u64,
+            latest_id: 0u64,
+            latest_kind: "",
+            latest_mod_id: "",
+            latest_phase: "",
+        }
+    }
+    let n: u64 = srv.wb_ext[0u64].jobs.len()
+    let queued: u64 = 0u64
+    let active: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if srv.wb_ext[0u64].jobs[i].phase == "queued" {
+            queued += 1u64
+        } else if is_active_mod_job_phase(srv.wb_ext[0u64].jobs[i].phase) {
+            active += 1u64
+        }
+        i += 1u64
+    }
+    let last: u64 = n - 1u64
+    ModJobSummary {
+        total: n,
+        queued: queued,
+        active: active,
+        latest_id: srv.wb_ext[0u64].jobs[last].id,
+        latest_kind: srv.wb_ext[0u64].jobs[last].kind.clone(),
+        latest_mod_id: srv.wb_ext[0u64].jobs[last].mod_id.clone(),
+        latest_phase: srv.wb_ext[0u64].jobs[last].phase.clone(),
+    }
+}
+
+priv fn bump_job_seq(mut srv: AgentServer) -> u64 {
+    let cur: u64 = srv.wb_ext[0u64].job_seq
+    let next: u64 = if cur < std.u64.MAX { cur + 1u64 } else { std.u64.MAX }
+    srv.wb_ext[0u64].job_seq = next
+    next
+}
+
+priv fn emit_mod_job_event(mut srv: AgentServer, idx: u64) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    push_dec_u64(mut out, srv.wb_ext[0u64].jobs[idx].id)
+    out.push_str(",\"seq\":")
+    push_dec_u64(mut out, srv.wb_ext[0u64].jobs[idx].seq)
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, srv.wb_ext[0u64].jobs[idx].kind, 16u64)
+    out.push_str(",\"mod_id\":")
+    push_json_str(mut out, srv.wb_ext[0u64].jobs[idx].mod_id, 64u64)
+    out.push_str(",\"phase\":")
+    push_json_str(mut out, srv.wb_ext[0u64].jobs[idx].phase, 32u64)
+    out.push_str(",\"cancel_requested\":")
+    out.push_str(if srv.wb_ext[0u64].jobs[idx].cancel_requested { "true" } else { "false" })
+    if srv.wb_ext[0u64].jobs[idx].has_rev {
+        out.push_str(",\"rev\":")
+        push_dec_u64(mut out, srv.wb_ext[0u64].jobs[idx].rev.to_u64())
+    }
+    if srv.wb_ext[0u64].jobs[idx].has_slot {
+        out.push_str(",\"slot\":")
+        push_dec_u64(mut out, srv.wb_ext[0u64].jobs[idx].slot.to_u64())
+    }
+    if srv.wb_ext[0u64].jobs[idx].error.len() > 0u64 {
+        out.push_str(",\"error\":")
+        push_json_str(mut out, srv.wb_ext[0u64].jobs[idx].error, MOD_JOB_MAX_ERROR_BYTES)
+    }
+    out.push_byte('}')
+    let _ev_seq: u64 = push_event(mut srv, "mod_job", finish_utf8(out))
+}
+
+priv fn push_job_json(mut out: std.bytes.Bytes, j: ModJob) {
+    out.push_str("{\"id\":")
+    push_dec_u64(mut out, j.id)
+    out.push_str(",\"seq\":")
+    push_dec_u64(mut out, j.seq)
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, j.kind, 16u64)
+    out.push_str(",\"mod_id\":")
+    push_json_str(mut out, j.mod_id, 64u64)
+    out.push_str(",\"prompt\":")
+    push_json_str(mut out, j.prompt, MOD_JOB_MAX_PROMPT_BYTES)
+    out.push_str(",\"target\":")
+    push_json_str(mut out, j.target, MOD_JOB_MAX_TARGET_BYTES)
+    out.push_str(",\"phase\":")
+    push_json_str(mut out, j.phase, 32u64)
+    out.push_str(",\"claimed_pid\":")
+    push_dec_u64(mut out, j.claimed_pid)
+    out.push_str(",\"cancel_requested\":")
+    out.push_str(if j.cancel_requested { "true" } else { "false" })
+    out.push_str(",\"rev\":")
+    if j.has_rev {
+        push_dec_u64(mut out, j.rev.to_u64())
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"slot\":")
+    if j.has_slot {
+        push_dec_u64(mut out, j.slot.to_u64())
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"error\":")
+    push_json_str(mut out, j.error, MOD_JOB_MAX_ERROR_BYTES)
+    out.push_str(",\"log_lines\":[")
+    let li: u64 = 0u64
+    while li < j.log_lines.len() {
+        if li > 0u64 {
+            out.push_byte(',')
+        }
+        push_json_str(mut out, j.log_lines[li], MAX_MOD_JOB_LOG_LINE_BYTES)
+        li += 1u64
+    }
+    out.push_str("]}")
+}
+
+/// Validates and enqueues a new `ModJob` in the bounded ring, emitting a `mod_job` event.
+/// Returns `.Ok(job_id)` or `.Err((http_status, err_code, message))`.
+pub fn enqueue_mod_job(
+    mut srv: AgentServer,
+    kind: str,
+    mod_id: str,
+    prompt: str,
+    target: str,
+    now_ns: u64,
+) -> Result<u64, (u16, str, str)> {
+    if !is_dev_mutation_allowed(srv) {
+        if !srv.dev_mode {
+            return .Err((403u16, "dev_mode_required", "Launch with -Dmarrow.dev=true to queue mod jobs."))
+        }
+        if srv.remote_session {
+            return .Err((403u16, "remote_session_forbidden", "Mod jobs are disabled on remote servers."))
+        }
+        return .Err((403u16, "local_singleplayer_required", "Mod jobs require an unpublished local singleplayer world."))
+    }
+    if !is_valid_mod_job_kind(kind) {
+        return .Err((400u16, "bad_job_kind", "kind must be new, edit, reload, or load"))
+    }
+    if mod_id.len() > 0u64 && !is_valid_agent_mod_id(mod_id) {
+        return .Err((400u16, "bad_mod_id", "invalid mod_id"))
+    }
+    if !is_valid_mod_job_prompt(prompt) {
+        return .Err((400u16, "bad_prompt", "prompt exceeds 4096 bytes or contains forbidden control bytes"))
+    }
+    if target.len() > MOD_JOB_MAX_TARGET_BYTES || has_ctrl_byte(target) {
+        return .Err((400u16, "bad_target", "target exceeds 512 bytes or contains control bytes"))
+    }
+    if kind == "new" || kind == "edit" {
+        if !is_agent_allowed(srv) {
+            return .Err((
+                403u16,
+                "agent_consent_required",
+                "Run /mod allow or click Allow Agent in /mod first (or pass -Dmarrow.dev.auto_confirm=true).",
+            ))
+        }
+        if prompt.trim().len() == 0u64 {
+            return .Err((400u16, "bad_prompt", "prompt must not be empty"))
+        }
+        if kind == "edit" && mod_id.len() == 0u64 {
+            return .Err((400u16, "bad_mod_id", "edit job requires mod_id"))
+        }
+    } else if kind == "load" {
+        if target.trim().len() == 0u64 && mod_id.len() == 0u64 {
+            return .Err((400u16, "bad_target", "load job requires target or mod_id"))
+        }
+    }
+
+    ensure_mod_ext(mut srv)
+    if srv.wb_ext[0u64].jobs.len() >= MAX_MOD_JOBS {
+        let evict_opt: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < srv.wb_ext[0u64].jobs.len() {
+            if is_terminal_mod_job_phase(srv.wb_ext[0u64].jobs[i].phase) {
+                evict_opt = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        let .Some(evict_idx) = evict_opt else {
+            return .Err((409u16, "job_queue_full", "all 16 mod job slots are active or queued"))
+        }
+        let _: Option<ModJob> = try {
+            .Some(srv.wb_ext[0u64].jobs.remove(evict_idx)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+    }
+
+    let id: u64 = srv.wb_ext[0u64].next_job_id
+    srv.wb_ext[0u64].next_job_id = if id < std.u64.MAX { id + 1u64 } else { std.u64.MAX }
+    let seq: u64 = bump_job_seq(mut srv)
+    let job: ModJob = ModJob {
+        id: id,
+        seq: seq,
+        kind: kind.clone(),
+        mod_id: mod_id.clone(),
+        prompt: prompt.clone(),
+        target: target.clone(),
+        phase: "queued",
+        claimed_pid: 0u64,
+        cancel_requested: false,
+        has_rev: false,
+        rev: 0u32,
+        has_slot: false,
+        slot: 0u32,
+        error: "",
+        log_lines: Vec.new<str>(),
+        created_ns: now_ns,
+        updated_ns: now_ns,
+    }
+    srv.wb_ext[0u64].jobs.push(move job)
+    let idx: u64 = srv.wb_ext[0u64].jobs.len() - 1u64
+    emit_mod_job_event(mut srv, idx)
+    .Ok(id)
+}
+
+/// Requests cancellation of job `id_opt` (or the newest active/queued job when `.None`).
+///
+/// A `queued` job transitions straight to `cancelled`. An active job sets
+/// `cancel_requested = true` so the companion stops its child process and reports
+/// `cancelled`. Returns `.Some((id, phase, cancel_requested))` or `.None` when not found.
+pub fn cancel_mod_job(
+    mut srv: AgentServer,
+    id_opt: Option<u64>,
+    now_ns: u64,
+) -> Option<(u64, str, bool)> {
+    if srv.wb_ext.is_empty() || srv.wb_ext[0u64].jobs.is_empty() {
+        return .None
+    }
+    let n: u64 = srv.wb_ext[0u64].jobs.len()
+    let hit_opt: Option<u64> = .None
+    match id_opt {
+        .Some(want_id) => {
+            let i: u64 = 0u64
+            while i < n {
+                if srv.wb_ext[0u64].jobs[i].id == want_id {
+                    hit_opt = .Some(i)
+                    break
+                }
+                i += 1u64
+            }
+        },
+        .None => {
+            let i: u64 = n
+            while i > 0u64 {
+                i -= 1u64
+                if is_active_mod_job_phase(srv.wb_ext[0u64].jobs[i].phase) {
+                    hit_opt = .Some(i)
+                    break
+                }
+            }
+            if hit_opt is .None {
+                let j: u64 = n
+                while j > 0u64 {
+                    j -= 1u64
+                    if srv.wb_ext[0u64].jobs[j].phase == "queued" {
+                        hit_opt = .Some(j)
+                        break
+                    }
+                }
+            }
+        },
+    }
+    let .Some(idx) = hit_opt else {
+        return .None
+    }
+    let jid: u64 = srv.wb_ext[0u64].jobs[idx].id
+    let cur_phase: str = srv.wb_ext[0u64].jobs[idx].phase.clone()
+    if cur_phase == "queued" {
+        srv.wb_ext[0u64].jobs[idx].cancel_requested = true
+        srv.wb_ext[0u64].jobs[idx].phase = "cancelled"
+        srv.wb_ext[0u64].jobs[idx].updated_ns = now_ns
+        let seq: u64 = bump_job_seq(mut srv)
+        srv.wb_ext[0u64].jobs[idx].seq = seq
+        emit_mod_job_event(mut srv, idx)
+        push_mod_notice(mut srv, MOD_NOTICE_WARN, "Job #${jid} cancelled.")
+        return .Some((jid, "cancelled", true))
+    }
+    if is_active_mod_job_phase(cur_phase) {
+        if !srv.wb_ext[0u64].jobs[idx].cancel_requested {
+            srv.wb_ext[0u64].jobs[idx].cancel_requested = true
+            srv.wb_ext[0u64].jobs[idx].updated_ns = now_ns
+            let seq: u64 = bump_job_seq(mut srv)
+            srv.wb_ext[0u64].jobs[idx].seq = seq
+            emit_mod_job_event(mut srv, idx)
+            push_mod_notice(mut srv, MOD_NOTICE_WARN, "Cancel requested for job #${jid} (${cur_phase}).")
+        }
+        return .Some((jid, move cur_phase, true))
+    }
+    let cr: bool = srv.wb_ext[0u64].jobs[idx].cancel_requested
+    .Some((jid, move cur_phase, cr))
+}
+
+priv fn json_cursor_is_null(c: std.json.Cursor) -> bool {
+    try {
+        c.kind()? == .Null
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn handle_workbench_heartbeat(mut srv: AgentServer, body: [u8], now_ns: u64) -> std.bytes.Bytes {
+    if !is_dev_mutation_allowed(srv) {
+        return dev_gate_err_resp(srv)
+    }
+    if !json_object_is_complete(body) {
+        return mod_err_resp(400u16, "bad_request", "expected a JSON object")
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let pid: u64 = 0u64
+    let saw_pid: bool = false
+    let agent_configured: bool = false
+    let agent_label: str = ""
+    let sdk_ready: bool = false
+    let it: std.json.Cursor = c
+    loop {
+        let fo: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "malformed JSON"),
+        }
+        let .Some(f) = fo else { break }
+        if f.key_eq("pid") {
+            let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "pid must be an unsigned integer") }
+            pid = v
+            saw_pid = true
+        } else if f.key_eq("agent_configured") {
+            let v: bool = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "agent_configured must be a boolean") }
+            agent_configured = v
+        } else if f.key_eq("agent_label") {
+            if !json_cursor_is_null(f.value) {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "agent_label must be a string") }
+                agent_label = sanitize_single_line(s, MOD_JOB_MAX_LABEL_BYTES)
+            }
+        } else if f.key_eq("sdk_ready") {
+            let v: bool = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "sdk_ready must be a boolean") }
+            sdk_ready = v
+        } else {
+            return mod_err_resp(400u16, "bad_request", "unknown heartbeat field")
+        }
+    }
+    if !saw_pid {
+        return mod_err_resp(400u16, "bad_request", "pid is required")
+    }
+    ensure_mod_ext(mut srv)
+    srv.wb_ext[0u64].companion = CompanionStatus {
+        seen: true,
+        pid: pid,
+        agent_configured: agent_configured,
+        agent_label: move agent_label,
+        sdk_ready: sdk_ready,
+        last_heartbeat_ns: now_ns,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"dev_mode\":")
+    out.push_str(if srv.dev_mode { "true" } else { "false" })
+    out.push_str(",\"local_singleplayer\":")
+    out.push_str(if srv.local_singleplayer && !srv.remote_session { "true" } else { "false" })
+    out.push_byte('}')
+    build_json_response(200u16, finish_utf8(out))
+}
+
+priv fn handle_mod_jobs_get(srv: AgentServer, query: [u8], now_ns: u64) -> std.bytes.Bytes {
+    let since_key: [u8] = "since"
+    let since: u64 = match find_query_param_bytes(query, since_key) {
+        .None => 0u64,
+        .Some(sv) => {
+            if sv.len() == 0u64 {
+                0u64
+            } else {
+                match parse_u64_ascii(sv) {
+                    .Some(v) => v,
+                    .None => return build_json_response(400u16, "{\"error\":\"bad_query\"}"),
+                }
+            }
+        },
+    }
+    let snap: CompanionSnapshot = companion_snapshot(srv, now_ns)
+    let seq: u64 = if srv.wb_ext.is_empty() { 0u64 } else { srv.wb_ext[0u64].job_seq }
+    let allowed: bool = is_agent_allowed(srv)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"seq\":")
+    push_dec_u64(mut out, seq)
+    out.push_str(",\"agent_allowed\":")
+    out.push_str(if allowed { "true" } else { "false" })
+    out.push_str(",\"companion\":{\"connected\":")
+    out.push_str(if snap.connected { "true" } else { "false" })
+    out.push_str(",\"agent_configured\":")
+    out.push_str(if snap.agent_configured { "true" } else { "false" })
+    out.push_str(",\"agent_label\":")
+    push_json_str(mut out, snap.agent_label, MOD_JOB_MAX_LABEL_BYTES)
+    out.push_str(",\"sdk_ready\":")
+    out.push_str(if snap.sdk_ready { "true" } else { "false" })
+    out.push_str("},\"jobs\":[")
+    if !srv.wb_ext.is_empty() {
+        let emitted: u64 = 0u64
+        let i: u64 = 0u64
+        while i < srv.wb_ext[0u64].jobs.len() {
+            if srv.wb_ext[0u64].jobs[i].seq > since {
+                if emitted > 0u64 {
+                    out.push_byte(',')
+                }
+                push_job_json(mut out, srv.wb_ext[0u64].jobs[i])
+                emitted += 1u64
+            }
+            i += 1u64
+        }
+    }
+    out.push_str("]}")
+    build_json_response(200u16, finish_utf8(out))
+}
+
+priv fn handle_mod_jobs_post(mut srv: AgentServer, body: [u8], now_ns: u64) -> std.bytes.Bytes {
+    if !is_dev_mutation_allowed(srv) {
+        return dev_gate_err_resp(srv)
+    }
+    if !json_object_is_complete(body) {
+        return mod_err_resp(400u16, "bad_request", "expected a JSON object")
+    }
+    let kind: str = ""
+    let mod_id: str = ""
+    let prompt: str = ""
+    let target: str = ""
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    loop {
+        let fo: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "malformed JSON"),
+        }
+        let .Some(f) = fo else { break }
+        if f.key_eq("kind") {
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "kind must be a string") }
+            kind = move s
+        } else if f.key_eq("mod_id") {
+            if !json_cursor_is_null(f.value) {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "mod_id must be a string") }
+                mod_id = move s
+            }
+        } else if f.key_eq("prompt") {
+            if !json_cursor_is_null(f.value) {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "prompt must be a string") }
+                prompt = move s
+            }
+        } else if f.key_eq("target") {
+            if !json_cursor_is_null(f.value) {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "target must be a string") }
+                target = move s
+            }
+        } else {
+            return mod_err_resp(400u16, "bad_request", "unknown job field")
+        }
+    }
+    match enqueue_mod_job(mut srv, kind, mod_id, prompt, target, now_ns) {
+        .Ok { value: id } => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("{\"ok\":true,\"id\":")
+            push_dec_u64(mut out, id)
+            out.push_str(",\"phase\":\"queued\"}")
+            build_json_response(200u16, finish_utf8(out))
+        },
+        .Err { error } => mod_err_resp(error.0, error.1, error.2),
+    }
+}
+
+priv fn handle_mod_jobs_claim(mut srv: AgentServer, body: [u8], now_ns: u64) -> std.bytes.Bytes {
+    if !is_dev_mutation_allowed(srv) {
+        return dev_gate_err_resp(srv)
+    }
+    if !json_object_is_complete(body) {
+        return mod_err_resp(400u16, "bad_request", "expected a JSON object")
+    }
+    let pid: u64 = 0u64
+    let saw_pid: bool = false
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    loop {
+        let fo: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "malformed JSON"),
+        }
+        let .Some(f) = fo else { break }
+        if f.key_eq("pid") {
+            let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "pid must be an unsigned integer") }
+            pid = v
+            saw_pid = true
+        } else {
+            return mod_err_resp(400u16, "bad_request", "unknown claim field")
+        }
+    }
+    if !saw_pid {
+        return mod_err_resp(400u16, "bad_request", "pid is required")
+    }
+    if srv.wb_ext.is_empty() {
+        return build_json_response(200u16, "{\"ok\":true,\"job\":null}")
+    }
+    let allow_agent: bool = is_agent_allowed(srv)
+    let hit_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < srv.wb_ext[0u64].jobs.len() {
+        if srv.wb_ext[0u64].jobs[i].phase == "queued" {
+            let needs_agent: bool = srv.wb_ext[0u64].jobs[i].kind == "new"
+                || srv.wb_ext[0u64].jobs[i].kind == "edit"
+            if !needs_agent || allow_agent {
+                hit_opt = .Some(i)
+                break
+            }
+        }
+        i += 1u64
+    }
+    let .Some(idx) = hit_opt else {
+        return build_json_response(200u16, "{\"ok\":true,\"job\":null}")
+    }
+    srv.wb_ext[0u64].jobs[idx].phase = "scaffolding"
+    srv.wb_ext[0u64].jobs[idx].claimed_pid = pid
+    srv.wb_ext[0u64].jobs[idx].updated_ns = now_ns
+    let seq: u64 = bump_job_seq(mut srv)
+    srv.wb_ext[0u64].jobs[idx].seq = seq
+    let jid: u64 = srv.wb_ext[0u64].jobs[idx].id
+    let jkind: str = srv.wb_ext[0u64].jobs[idx].kind.clone()
+    emit_mod_job_event(mut srv, idx)
+    push_mod_notice(mut srv, MOD_NOTICE_INFO, "Job #${jid} (${jkind}): scaffolding...")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":true,\"job\":")
+    push_job_json(mut out, srv.wb_ext[0u64].jobs[idx])
+    out.push_byte('}')
+    build_json_response(200u16, finish_utf8(out))
+}
+
+priv fn handle_mod_jobs_update(mut srv: AgentServer, body: [u8], now_ns: u64) -> std.bytes.Bytes {
+    if !is_dev_mutation_allowed(srv) {
+        return dev_gate_err_resp(srv)
+    }
+    if !json_object_is_complete(body) {
+        return mod_err_resp(400u16, "bad_request", "expected a JSON object")
+    }
+    let saw_id: bool = false
+    let id: u64 = 0u64
+    let saw_phase: bool = false
+    let phase: str = ""
+    let has_mod_id: bool = false
+    let mod_id: str = ""
+    let has_rev: bool = false
+    let rev: u32 = 0u32
+    let has_slot: bool = false
+    let slot: u32 = 0u32
+    let has_error: bool = false
+    let err_msg: str = ""
+    let new_lines: Vec<str> = Vec.new<str>()
+
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    loop {
+        let fo: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "malformed JSON"),
+        }
+        let .Some(f) = fo else { break }
+        if f.key_eq("id") {
+            let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "id must be an unsigned integer") }
+            id = v
+            saw_id = true
+        } else if f.key_eq("phase") {
+            if !json_cursor_is_null(f.value) {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "phase must be a string") }
+                phase = move s
+                saw_phase = true
+            }
+        } else if f.key_eq("mod_id") {
+            if !json_cursor_is_null(f.value) {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "mod_id must be a string") }
+                if s.len() > 0u64 && !is_valid_agent_mod_id(s) {
+                    return mod_err_resp(400u16, "bad_mod_id", "invalid mod_id")
+                }
+                mod_id = move s
+                has_mod_id = true
+            }
+        } else if f.key_eq("rev") {
+            if !json_cursor_is_null(f.value) {
+                let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "rev must be an unsigned integer") }
+                if v > 0x7FFF_FFFFu64 {
+                    return mod_err_resp(400u16, "bad_request", "rev out of range")
+                }
+                rev = v.to_u32()
+                has_rev = true
+            }
+        } else if f.key_eq("slot") {
+            if !json_cursor_is_null(f.value) {
+                let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "slot must be an unsigned integer") }
+                if v >= MAX_SLOTS {
+                    return mod_err_resp(400u16, "bad_request", "slot out of range")
+                }
+                slot = v.to_u32()
+                has_slot = true
+            }
+        } else if f.key_eq("error") {
+            if !json_cursor_is_null(f.value) {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "error must be a string") }
+                err_msg = sanitize_single_line(s, MOD_JOB_MAX_ERROR_BYTES)
+                has_error = true
+            }
+        } else if f.key_eq("log_lines") {
+            if !json_cursor_is_null(f.value) {
+                let k: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "malformed log_lines") }
+                if k != .Array {
+                    return mod_err_resp(400u16, "bad_request", "log_lines must be an array of strings")
+                }
+                let ait: std.json.Cursor = f.value
+                let seen_lines: u64 = 0u64
+                loop {
+                    let eo: Option<std.json.Cursor> = try { ait.next_elem()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "malformed log_lines array") }
+                    let .Some(el) = eo else { break }
+                    let line: str = try { el.as_str()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "log_lines entries must be strings") }
+                    seen_lines += 1u64
+                    if seen_lines > 256u64 {
+                        return mod_err_resp(413u16, "payload_too_large", "too many log_lines in one update")
+                    }
+                    let clean: str = sanitize_single_line(line, MAX_MOD_JOB_LOG_LINE_BYTES)
+                    if new_lines.len() >= MAX_MOD_JOB_LOG_LINES {
+                        let _: Option<str> = try { .Some(new_lines.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+                    }
+                    new_lines.push(move clean)
+                }
+            }
+        } else {
+            return mod_err_resp(400u16, "bad_request", "unknown update field")
+        }
+    }
+    if !saw_id || !saw_phase {
+        return mod_err_resp(400u16, "bad_request", "id and phase are required")
+    }
+    if srv.wb_ext.is_empty() {
+        return mod_err_resp(404u16, "job_not_found", "no matching mod job")
+    }
+    let hit_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < srv.wb_ext[0u64].jobs.len() {
+        if srv.wb_ext[0u64].jobs[i].id == id {
+            hit_opt = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(idx) = hit_opt else {
+        return mod_err_resp(404u16, "job_not_found", "no matching mod job")
+    }
+    let prev_phase: str = srv.wb_ext[0u64].jobs[idx].phase.clone()
+    if !is_valid_mod_job_transition(prev_phase, phase) {
+        return mod_err_resp(409u16, "invalid_phase_transition", "cannot transition job from ${prev_phase} to ${phase}")
+    }
+    let phase_changed: bool = prev_phase != phase
+    srv.wb_ext[0u64].jobs[idx].phase = phase.clone()
+    if has_mod_id {
+        srv.wb_ext[0u64].jobs[idx].mod_id = move mod_id
+    }
+    if has_rev {
+        srv.wb_ext[0u64].jobs[idx].has_rev = true
+        srv.wb_ext[0u64].jobs[idx].rev = rev
+    }
+    if has_slot {
+        srv.wb_ext[0u64].jobs[idx].has_slot = true
+        srv.wb_ext[0u64].jobs[idx].slot = slot
+    }
+    if has_error {
+        srv.wb_ext[0u64].jobs[idx].error = move err_msg
+    }
+    let li: u64 = 0u64
+    while li < new_lines.len() {
+        if srv.wb_ext[0u64].jobs[idx].log_lines.len() >= MAX_MOD_JOB_LOG_LINES {
+            let _: Option<str> = try {
+                .Some(srv.wb_ext[0u64].jobs[idx].log_lines.remove(0u64)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+        }
+        srv.wb_ext[0u64].jobs[idx].log_lines.push(new_lines[li].clone())
+        li += 1u64
+    }
+    srv.wb_ext[0u64].jobs[idx].updated_ns = now_ns
+    let seq: u64 = bump_job_seq(mut srv)
+    srv.wb_ext[0u64].jobs[idx].seq = seq
+    let cancel_req: bool = srv.wb_ext[0u64].jobs[idx].cancel_requested
+    if phase_changed {
+        let jmod: str = srv.wb_ext[0u64].jobs[idx].mod_id.clone()
+        let jerr: str = srv.wb_ext[0u64].jobs[idx].error.clone()
+        let jhas_rev: bool = srv.wb_ext[0u64].jobs[idx].has_rev
+        let jrev: u32 = srv.wb_ext[0u64].jobs[idx].rev
+        emit_mod_job_event(mut srv, idx)
+        let label: str = if jmod.len() > 0u64 { "${jmod}" } else { "job #${id}" }
+        if phase == "ready" {
+            let rev_tag: str = if jhas_rev { " r${jrev}" } else { "" }
+            push_mod_notice(mut srv, MOD_NOTICE_OK, "Job #${id} (${label}${rev_tag}) ready.")
+        } else if phase == "failed" {
+            let detail: str = if jerr.len() > 0u64 { ": ${jerr}" } else { "." }
+            push_mod_notice(mut srv, MOD_NOTICE_ERROR, "Job #${id} (${label}) failed${detail}")
+        } else if phase == "cancelled" {
+            push_mod_notice(mut srv, MOD_NOTICE_WARN, "Job #${id} (${label}) cancelled.")
+        } else {
+            push_mod_notice(mut srv, MOD_NOTICE_INFO, "Job #${id} (${label}): ${phase}...")
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"cancel_requested\":")
+    out.push_str(if cancel_req { "true" } else { "false" })
+    out.push_byte('}')
+    build_json_response(200u16, finish_utf8(out))
+}
+
+priv fn handle_mod_jobs_cancel(mut srv: AgentServer, path_id: Option<u64>, body: [u8], now_ns: u64) -> std.bytes.Bytes {
+    if !is_dev_mutation_allowed(srv) {
+        return dev_gate_err_resp(srv)
+    }
+    let id_opt: Option<u64> = path_id
+    if !body_is_blank(body) {
+        if !json_object_is_complete(body) {
+            return mod_err_resp(400u16, "bad_request", "expected a JSON object")
+        }
+        let it: std.json.Cursor = std.json.Cursor.new(body)
+        loop {
+            let fo: Option<std.json.Field> = try {
+                it.next_field()?
+            } catch {
+                std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "malformed JSON"),
+            }
+            let .Some(f) = fo else { break }
+            if f.key_eq("id") {
+                if !json_cursor_is_null(f.value) {
+                    let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return mod_err_resp(400u16, "bad_request", "id must be an unsigned integer") }
+                    if path_id is .Some(pid) {
+                        if pid != v {
+                            return mod_err_resp(400u16, "bad_request", "path id and body id disagree")
+                        }
+                    }
+                    id_opt = .Some(v)
+                }
+            } else {
+                return mod_err_resp(400u16, "bad_request", "unknown cancel field")
+            }
+        }
+    }
+    match cancel_mod_job(mut srv, id_opt, now_ns) {
+        .Some((jid, phase, cr)) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("{\"ok\":true,\"id\":")
+            push_dec_u64(mut out, jid)
+            out.push_str(",\"phase\":")
+            push_json_str(mut out, phase, 32u64)
+            out.push_str(",\"cancel_requested\":")
+            out.push_str(if cr { "true" } else { "false" })
+            out.push_byte('}')
+            build_json_response(200u16, finish_utf8(out))
+        },
+        .None => mod_err_resp(404u16, "job_not_found", "no matching mod job to cancel"),
+    }
+}
+
+/// Matches `/mod/jobs/<id>/cancel` where `<id>` is a non-empty strict decimal `u64`.
+/// Returns `.Some(.Some(id))` on a valid ID, `.Some(.None)` when the route shape matches
+/// with an invalid ID (caller returns `400`), or `.None` when the path does not match.
+priv fn match_mod_job_cancel_path(path: [u8]) -> Option<Option<u64>> {
+    let pfx: [u8] = "/mod/jobs/"
+    let sfx: [u8] = "/cancel"
+    if path.len() <= pfx.len() + sfx.len() {
+        return .None
+    }
+    if !starts_with_bytes(path, pfx) {
+        return .None
+    }
+    let tail_start: u64 = path.len() - sfx.len()
+    if !eq_bytes(path[tail_start..path.len()], sfx) {
+        return .None
+    }
+    let mid: [u8] = path[pfx.len()..tail_start]
+    let i: u64 = 0u64
+    while i < mid.len() {
+        if mid[i] == '/' {
+            return .None
+        }
+        i += 1u64
+    }
+    match parse_u64_ascii(mid) {
+        .Some(v) => if v > 0u64 { .Some(.Some(v)) } else { .Some(.None) },
+        .None => .Some(.None),
+    }
+}

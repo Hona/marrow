@@ -1,0 +1,902 @@
+namespace runtime
+
+// Client-only `/mod` command router (`marrow.ctl.mod.cmd`), host pack-load
+// result handler (`marrow.ctl.pack.agent_result`), additive claim queries
+// `QUERY_AGENT_PACK_LOAD` (29) and `QUERY_CLIENT_NOTICE` (30), and the
+// `rt_poll_ext` bridge serving parked `GET /xray`, `GET /timeline`,
+// `ModJob` notices, and `/pack/*` expiry.
+//
+// No process-spawn capability, uses typed slot helpers only, and zero heap
+// allocations on idle ticks when no agent request or notice is queued.
+
+/// Synchronizes `core.agent`'s dev-mode and session-kind security gate from
+/// `RuntimeCore` and `HostBridge` (including `host_svc_caps_mask` remote check).
+priv fn rt_mod_sync_agent_gate(mut core: RuntimeCore) needs { RtC } {
+    let is_remote: bool = core.host_svc_caps_mask == RT_SVC_CLIENT_REMOTE_MASK
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].mod_cfg.remote_session {
+            is_remote = true
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    let is_server: bool = (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32
+    let local_sp: bool = core.local_singleplayer && !is_remote && !is_server
+    agent.set_dev_session_gate(
+        mut core.agent,
+        core.dev_mode,
+        core.dev_auto_confirm,
+        local_sp,
+        is_remote,
+    )
+}
+
+/// Drains any notices buffered inside `core.agent` into `PackSwapBox.notices` (`Q30`).
+priv fn rt_mod_drain_agent_notices(mut core: RuntimeCore) needs { RtC } {
+    let notices: Vec<agent.ModJobNotice> = agent.take_mod_job_notices(mut core.agent)
+    let i: u64 = 0u64
+    while i < notices.len() {
+        rt_pack_swap_push_notice(notices[i].level, notices[i].text)
+        i += 1u64
+    }
+}
+
+priv fn mc_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn mc_has_forbidden_ctrl(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 0u8 || b == 127u8 || (b < 32u8 && b != 9u8) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Splits `s` on the first run of ASCII spaces/tabs into `(head, trimmed_tail)`.
+priv fn mc_split_first_word(s: str) -> (str, str) {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    while start < n && mc_is_ws(raw[start]) {
+        start += 1u64
+    }
+    let end: u64 = start
+    while end < n && !mc_is_ws(raw[end]) && raw[end] != '\n' {
+        end += 1u64
+    }
+    let rest_start: u64 = end
+    while rest_start < n && mc_is_ws(raw[rest_start]) {
+        rest_start += 1u64
+    }
+    let rest_end: u64 = n
+    while rest_end > rest_start && (mc_is_ws(raw[rest_end - 1u64]) || raw[rest_end - 1u64] == '\n') {
+        rest_end -= 1u64
+    }
+    (s[start..end].clone(), s[rest_start..rest_end].clone())
+}
+
+priv fn mc_lookup_current_rev(mod_id: str) -> Option<u32> needs { RtC } {
+    let h: u64 = ps_handle()
+    if h == 0u64 {
+        return .None
+    }
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    let out: Option<u32> = .None
+    let i: u64 = 0u64
+    while i < sl[0u64].rev_rings.len() {
+        if sl[0u64].rev_rings[i].loaded && sl[0u64].rev_rings[i].mod_id == mod_id {
+            out = .Some(sl[0u64].rev_rings[i].current_rev)
+            break
+        }
+        i += 1u64
+    }
+    rt_box_put<PackSwapBox>(h, move bx)
+    out
+}
+
+priv fn mc_looks_like_clot_path(target: str) -> bool {
+    if target.contains("/") || target.contains("\\") {
+        return true
+    }
+    let raw: [u8] = target
+    let ext: [u8] = ".clot"
+    prim.has_ext_ci(raw, ext)
+}
+
+priv fn mc_cmd_list(core: RuntimeCore) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    let rows: Vec<(u32, str)> = Vec.new<(u32, str)>()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let i: u64 = 0u64
+        while i < b_sl[0u64].mods.len() {
+            let slot: u32 = b_sl[0u64].mods[i].slot
+            if slot < MAX_MOD_SLOTS && b_sl[0u64].mods[i].id.len() > 0u64 {
+                rows.push((slot, b_sl[0u64].mods[i].id.clone()))
+            }
+            i += 1u64
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    if rows.is_empty() {
+        rt_pack_swap_push_notice(CLIENT_NOTICE_INFO, "No mods loaded.")
+        return
+    }
+    rt_pack_swap_push_notice(CLIENT_NOTICE_INFO, "Loaded mods (${rows.len()}):")
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let slot: u32 = rows[i].0
+        let su: u64 = slot.to_u64()
+        let id: str = rows[i].1.clone()
+        let rev_tag: str = match mc_lookup_current_rev(id) {
+            .Some(r) => " r${r}",
+            .None => "",
+        }
+        let quar: bool = core.agent.traps.quarantined[su]
+            || (su < core.loader.slots.len() && core.loader.slots[su].quarantined)
+        let en: bool = core.agent.mod_enabled[su]
+        let state_tag: str = if quar {
+            "QUARANTINED"
+        } else if en {
+            "on"
+        } else {
+            "off"
+        }
+        let us: u32 = core.agent.mod_last_us[su]
+        let traps: u32 = core.agent.traps.counts[su]
+        let line: str = "  [${slot}] ${id}${rev_tag} - ${state_tag}, ${us} us/t, traps=${traps}"
+        let lvl: u8 = if quar { CLIENT_NOTICE_ERROR } else { CLIENT_NOTICE_INFO }
+        rt_pack_swap_push_notice(lvl, line)
+        i += 1u64
+    }
+}
+
+priv fn mc_cmd_status(core: RuntimeCore, now_ns: u64) needs { sys.SysC, RtC } {
+    let budget: CdylibBudget = rt_read_cdylib_budget()
+    let comp: agent.CompanionSnapshot = agent.companion_snapshot(core.agent, now_ns)
+    let jobs: agent.ModJobSummary = agent.mod_job_summary(core.agent)
+    let active_mods: u32 = 0u32
+    let i: u64 = 0u64
+    while i < core.loader.slots.len() {
+        if core.loader.slots[i].active && !core.loader.slots[i].quarantined {
+            active_mods += 1u32
+        }
+        i += 1u64
+    }
+    let session_tag: str = if core.agent.remote_session {
+        "remote (read-only)"
+    } else if core.agent.local_singleplayer {
+        "local singleplayer"
+    } else {
+        "menu/LAN (read-only)"
+    }
+    let dev_tag: str = if core.dev_mode { "on" } else { "off" }
+    let consent_tag: str = if agent.is_agent_allowed(core.agent) { "allowed" } else { "not allowed" }
+    let comp_tag: str = if comp.connected {
+        if comp.agent_label.len() > 0u64 {
+            "connected (${comp.agent_label})"
+        } else {
+            "connected"
+        }
+    } else {
+        "offline"
+    }
+    rt_pack_swap_push_notice(
+        CLIENT_NOTICE_INFO,
+        "Marrow: mods=${active_mods}, dev=${dev_tag}, session=${session_tag}, agent=${consent_tag}, companion=${comp_tag}, cdylibs=${budget.total_loaded}/${budget.hard_cap}",
+    )
+    if jobs.total > 0u64 {
+        let mod_part: str = if jobs.latest_mod_id.len() > 0u64 { " ${jobs.latest_mod_id}" } else { "" }
+        rt_pack_swap_push_notice(
+            CLIENT_NOTICE_INFO,
+            "Jobs: ${jobs.active} active, ${jobs.queued} queued | latest #${jobs.latest_id} (${jobs.latest_kind}${mod_part}): ${jobs.latest_phase}",
+        )
+    }
+}
+
+priv fn mc_cmd_help(dev_allowed: bool) needs { RtC } {
+    if dev_allowed {
+        rt_pack_swap_push_notice(
+            CLIENT_NOTICE_INFO,
+            "/mod [list|status|allow [off]|new <prompt>|edit <id> <prompt>|reload [id]|load <path-or-id>|rollback <id> [rev]|unload <id>|enable <id>|disable <id>|cancel [job_id]]",
+        )
+    } else {
+        rt_pack_swap_push_notice(
+            CLIENT_NOTICE_INFO,
+            "/mod [list|status] (live edits require -Dmarrow.dev=true in unpublished singleplayer)",
+        )
+    }
+}
+
+priv fn mc_require_local_dev(core: RuntimeCore) -> bool needs { RtC } {
+    if !core.initialized {
+        rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Marrow runtime is not initialized yet.")
+        return false
+    }
+    if !core.dev_mode {
+        rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Live /mod changes require launching with -Dmarrow.dev=true.")
+        return false
+    }
+    if core.agent.remote_session {
+        rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Live /mod changes are disabled on remote servers.")
+        return false
+    }
+    if !core.agent.local_singleplayer {
+        rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Live /mod changes require an unpublished local singleplayer world.")
+        return false
+    }
+    true
+}
+
+priv fn mc_warn_if_companion_offline(core: RuntimeCore, now_ns: u64) needs { RtC } {
+    if !agent.is_companion_connected(core.agent, now_ns) {
+        rt_pack_swap_push_notice(
+            CLIENT_NOTICE_WARN,
+            "Companion is offline. Run 'marrow dev --workbench' to process queued jobs.",
+        )
+    }
+}
+
+priv fn mc_status_to_ctl_rc(status: u16) -> i32 {
+    if status == 403u16 {
+        CTL_ERR_DENIED
+    } else if status == 404u16 {
+        PACK_SWAP_ERR_NOT_FOUND
+    } else if status == 409u16 || status == 503u16 {
+        PACK_SWAP_ERR_CONFLICT
+    } else {
+        CTL_ERR_INVALID
+    }
+}
+
+priv fn mc_find_single_loaded_slot(core: RuntimeCore) -> Option<u32> {
+    let found: Option<u32> = .None
+    let i: u32 = 0u32
+    while i < MAX_MOD_SLOTS && i.to_u64() < core.loader.slots.len() {
+        let iu: u64 = i.to_u64()
+        if core.loader.slots[iu].active || core.loader.slots[iu].quarantined {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(i)
+        }
+        i += 1u32
+    }
+    found
+}
+
+/// Dispatches `marrow.ctl.mod.cmd` using the caller-provided `LoaderDyn` (for tests and live).
+priv fn rt_mod_cmd_ctl_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return CTL_ERR_DENIED
+    }
+    let .Some(raw_text) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    if mc_has_forbidden_ctrl(raw_text) {
+        rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Rejected /mod command containing control characters.")
+        return CTL_ERR_INVALID
+    }
+    rt_mod_sync_agent_gate(mut core)
+    let now_ns: u64 = std.sys.Clock.now()
+    let (sub, rest) = mc_split_first_word(raw_text)
+
+    // Read-only subcommands: always permitted, including on remote servers and when !dev_mode.
+    if sub.len() == 0u64 {
+        rt_builtin_ui_request_open(mut core, SCREEN_WORKBENCH)
+        return CTL_OK
+    }
+    if sub == "list" {
+        if rest.len() > 0u64 {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod list")
+            return CTL_ERR_INVALID
+        }
+        mc_cmd_list(core)
+        return CTL_OK
+    }
+    if sub == "status" {
+        if rest.len() > 0u64 {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod status")
+            return CTL_ERR_INVALID
+        }
+        mc_cmd_status(core, now_ns)
+        return CTL_OK
+    }
+    if sub == "help" {
+        mc_cmd_help(agent.is_dev_mutation_allowed(core.agent))
+        return CTL_OK
+    }
+
+    let is_known_mut: bool = sub == "allow"
+        || sub == "new"
+        || sub == "edit"
+        || sub == "reload"
+        || sub == "load"
+        || sub == "rollback"
+        || sub == "unload"
+        || sub == "enable"
+        || sub == "disable"
+        || sub == "cancel"
+    if !is_known_mut {
+        rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Unknown /mod subcommand '${sub}'. Try /mod help.")
+        return CTL_ERR_INVALID
+    }
+
+    if !mc_require_local_dev(core) {
+        return CTL_ERR_DENIED
+    }
+
+    if sub == "allow" {
+        if rest.len() == 0u64 || rest == "on" {
+            agent.set_agent_allowed(mut core.agent, true)
+            rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "External mod agent allowed for this local session.")
+            return CTL_OK
+        }
+        if rest == "off" || rest == "revoke" {
+            agent.set_agent_allowed(mut core.agent, false)
+            if core.dev_auto_confirm {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_WARN, "Session flag cleared, but -Dmarrow.dev.auto_confirm=true stays active.")
+            } else {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_INFO, "External mod agent consent revoked for this session.")
+            }
+            return CTL_OK
+        }
+        rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod allow [on|off]")
+        return CTL_ERR_INVALID
+    }
+
+    if sub == "new" {
+        if rest.len() == 0u64 {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod new <prompt>")
+            return CTL_ERR_INVALID
+        }
+        match agent.enqueue_mod_job(mut core.agent, "new", "", rest, "", now_ns) {
+            .Ok { value: id } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "Queued new mod job #${id}.")
+                mc_warn_if_companion_offline(core, now_ns)
+                return CTL_OK
+            },
+            .Err { error } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, error.2)
+                return mc_status_to_ctl_rc(error.0)
+            },
+        }
+    }
+
+    if sub == "edit" {
+        let (mod_id, prompt) = mc_split_first_word(rest)
+        if mod_id.len() == 0u64 || prompt.len() == 0u64 {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod edit <id> <prompt>")
+            return CTL_ERR_INVALID
+        }
+        match agent.enqueue_mod_job(mut core.agent, "edit", mod_id, prompt, "", now_ns) {
+            .Ok { value: id } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "Queued edit job #${id} for ${mod_id}.")
+                mc_warn_if_companion_offline(core, now_ns)
+                return CTL_OK
+            },
+            .Err { error } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, error.2)
+                return mc_status_to_ctl_rc(error.0)
+            },
+        }
+    }
+
+    if sub == "reload" {
+        let (mod_id, extra) = mc_split_first_word(rest)
+        if extra.len() > 0u64 {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod reload [id]")
+            return CTL_ERR_INVALID
+        }
+        if mod_id.len() > 0u64 && !agent.is_valid_agent_mod_id(mod_id) {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Invalid mod id '${mod_id}'.")
+            return CTL_ERR_INVALID
+        }
+        if agent.is_companion_connected(core.agent, now_ns) {
+            match agent.enqueue_mod_job(mut core.agent, "reload", mod_id, "", "", now_ns) {
+                .Ok { value: id } => {
+                    let who: str = if mod_id.len() > 0u64 { " for ${mod_id}" } else { "" }
+                    rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "Queued reload job #${id}${who}.")
+                    return CTL_OK
+                },
+                .Err { error } => {
+                    rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, error.2)
+                    return mc_status_to_ctl_rc(error.0)
+                },
+            }
+        }
+        let slot_opt: Option<u32> = if mod_id.len() > 0u64 {
+            ps_find_loader_slot_by_mod_id(core, mod_id)
+        } else {
+            mc_find_single_loaded_slot(core)
+        }
+        let .Some(slot) = slot_opt else {
+            if mod_id.len() == 0u64 {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod reload <id>")
+                return CTL_ERR_INVALID
+            }
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Mod '${mod_id}' is not loaded.")
+            return PACK_SWAP_ERR_NOT_FOUND
+        }
+        match reload_slot_with_dyn(mut core, slot, "") {
+            .Ok { value: msg } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "Reloaded slot ${slot}: ${msg} (run 'marrow dev --workbench' to recompile).")
+                return CTL_OK
+            },
+            .Err { error } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Reload failed for slot ${slot}: ${error.msg}")
+                return PACK_SWAP_ERR_LOAD
+            },
+        }
+    }
+
+    if sub == "load" {
+        if rest.len() == 0u64 {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod load <rel.clot|id>")
+            return CTL_ERR_INVALID
+        }
+        if mc_looks_like_clot_path(rest) {
+            let abs_path: str = match agent.resolve_dev_clot_path_checked(core.game_dir, rest) {
+                .Ok { value } => move value,
+                .Err { error } => {
+                    rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, error.2)
+                    return mc_status_to_ctl_rc(error.0)
+                },
+            }
+            let hints: agent.ClotHeaderHints = rt_probe_clot_header_hints(abs_path)
+            match agent.enqueue_pack_load_request(
+                mut core.agent,
+                .None,
+                "load",
+                abs_path,
+                rest,
+                "",
+                false,
+                1u32,
+                false,
+                "workbench",
+                "",
+                hints,
+                now_ns,
+            ) {
+                .Ok { value: req_id } => {
+                    rt_pack_swap_push_notice(CLIENT_NOTICE_INFO, "Loading ${rest} (req #${req_id})...")
+                    return CTL_OK
+                },
+                .Err { error } => {
+                    rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, error.2)
+                    return mc_status_to_ctl_rc(error.0)
+                },
+            }
+        }
+        if !agent.is_valid_agent_mod_id(rest) {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Invalid mod id or .clot path '${rest}'.")
+            return CTL_ERR_INVALID
+        }
+        match agent.enqueue_mod_job(mut core.agent, "load", rest, "", rest, now_ns) {
+            .Ok { value: id } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "Queued load job #${id} for ${rest}.")
+                mc_warn_if_companion_offline(core, now_ns)
+                return CTL_OK
+            },
+            .Err { error } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, error.2)
+                return mc_status_to_ctl_rc(error.0)
+            },
+        }
+    }
+
+    if sub == "rollback" {
+        let (mod_id, rev_str) = mc_split_first_word(rest)
+        if !agent.is_valid_agent_mod_id(mod_id) {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod rollback <id> [rev]")
+            return CTL_ERR_INVALID
+        }
+        let has_rev: bool = false
+        let rev: u32 = 0u32
+        if rev_str.len() > 0u64 {
+            let .Some(rv) = parse_u32_strict(rev_str) else {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Invalid revision '${rev_str}'.")
+                return CTL_ERR_INVALID
+            }
+            if rv == 0u32 || rv > 0x7FFF_FFFFu32 {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Revision must be a positive integer.")
+                return CTL_ERR_INVALID
+            }
+            has_rev = true
+            rev = rv
+        }
+        let hints: agent.ClotHeaderHints = agent.ClotHeaderHints {
+            has_mcnt: false,
+            has_assets: false,
+            has_data: false,
+            mod_id: "",
+        }
+        match agent.enqueue_pack_load_request(
+            mut core.agent,
+            .None,
+            "rollback",
+            "",
+            "",
+            mod_id,
+            has_rev,
+            rev,
+            false,
+            "workbench",
+            "",
+            hints,
+            now_ns,
+        ) {
+            .Ok { value: req_id } => {
+                let tag: str = if has_rev { " to r${rev}" } else { "" }
+                rt_pack_swap_push_notice(CLIENT_NOTICE_INFO, "Rolling back ${mod_id}${tag} (req #${req_id})...")
+                return CTL_OK
+            },
+            .Err { error } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, error.2)
+                return mc_status_to_ctl_rc(error.0)
+            },
+        }
+    }
+
+    if sub == "unload" {
+        let (mod_id, extra) = mc_split_first_word(rest)
+        if extra.len() > 0u64 || !agent.is_valid_agent_mod_id(mod_id) {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod unload <id>")
+            return CTL_ERR_INVALID
+        }
+        let hints: agent.ClotHeaderHints = agent.ClotHeaderHints {
+            has_mcnt: false,
+            has_assets: false,
+            has_data: false,
+            mod_id: "",
+        }
+        match agent.enqueue_pack_load_request(
+            mut core.agent,
+            .None,
+            "unload",
+            "",
+            "",
+            mod_id,
+            false,
+            0u32,
+            false,
+            "workbench",
+            "",
+            hints,
+            now_ns,
+        ) {
+            .Ok { value: req_id } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_INFO, "Unloading ${mod_id} (req #${req_id})...")
+                return CTL_OK
+            },
+            .Err { error } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, error.2)
+                return mc_status_to_ctl_rc(error.0)
+            },
+        }
+    }
+
+    if sub == "enable" || sub == "disable" {
+        let (mod_id, extra) = mc_split_first_word(rest)
+        if extra.len() > 0u64 || !agent.is_valid_agent_mod_id(mod_id) {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod ${sub} <id>")
+            return CTL_ERR_INVALID
+        }
+        let .Some(slot) = ps_find_loader_slot_by_mod_id(core, mod_id) else {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Mod '${mod_id}' is not loaded.")
+            return PACK_SWAP_ERR_NOT_FOUND
+        }
+        let on: bool = sub == "enable"
+        let rc: i32 = rt_mod_set_enabled_with_dyn(mut core, slot, on)
+        if rc == CTL_OK {
+            let verb: str = if on { "Enabled" } else { "Disabled" }
+            rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "${verb} ${mod_id} (slot ${slot}).")
+        } else {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Failed to ${sub} ${mod_id} (rc=${rc}).")
+        }
+        return rc
+    }
+
+    // `sub == "cancel"`
+    let (id_str, extra) = mc_split_first_word(rest)
+    if extra.len() > 0u64 {
+        rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Usage: /mod cancel [job_id]")
+        return CTL_ERR_INVALID
+    }
+    let id_opt: Option<u64> = if id_str.len() == 0u64 {
+        .None
+    } else {
+        let parsed: u64 = try {
+            std.num.parse_u64(id_str)?
+        } catch {
+            std.Malformed { .. } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Invalid job id '${id_str}'.")
+                return CTL_ERR_INVALID
+            },
+            std.Overflow { .. } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Invalid job id '${id_str}'.")
+                return CTL_ERR_INVALID
+            },
+        }
+        if parsed == 0u64 {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_ERROR, "Job id must be >= 1.")
+            return CTL_ERR_INVALID
+        }
+        .Some(parsed)
+    }
+    match agent.cancel_mod_job(mut core.agent, id_opt, now_ns) {
+        .Some((jid, phase, _cr)) => {
+            rt_mod_drain_agent_notices(mut core)
+            if phase == "ready" || phase == "failed" {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_INFO, "Job #${jid} is already ${phase}.")
+            }
+            CTL_OK
+        },
+        .None => {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_WARN, "No matching mod job to cancel.")
+            PACK_SWAP_ERR_NOT_FOUND
+        },
+    }
+}
+
+/// Handles `marrow.ctl.mod.cmd` from verified client-side `Mc264ClientCommands`.
+priv fn rt_mod_cmd_ctl(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    provide { LiveLoaderDyn } {
+        rt_mod_cmd_ctl_with(mut core, payload)
+    }
+}
+
+/// Handles `marrow.ctl.pack.agent_result` reported by `Mc264PackLoadHost`.
+priv fn rt_pack_agent_result_ctl(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC } {
+    let .Some(text) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    match agent.complete_pack_load_result(mut core.agent, text) {
+        .Ok { value: notice_opt } => {
+            if notice_opt is .Some(n) {
+                rt_pack_swap_push_notice(n.level, n.text)
+            }
+            CTL_OK
+        },
+        .Err { .. } => CTL_ERR_INVALID,
+    }
+}
+
+/// Answers `QUERY_AGENT_PACK_LOAD` (`29`) using the non-mutating two-step `(NULL, 0)` probe.
+priv fn rt_query_agent_pack_load(
+    mut core: RuntimeCore,
+    out_ptr: u64,
+    out_len: u64,
+) -> i64 needs { sys.SysC } {
+    let need: u64 = agent.next_pack_load_byte_len(core.agent)
+    if need == 0u64 {
+        return 0i64
+    }
+    if out_ptr == 0u64 || out_len < need {
+        return need.to_i64()
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let written: u64 = agent.take_next_pack_load_bytes(mut core.agent, mut buf.view_of_mut())
+    write_query_bytes(buf.view_of()[0u64..written], out_ptr, out_len)
+}
+
+/// Answers `QUERY_CLIENT_NOTICE` (`30`) using the non-mutating two-step `(NULL, 0)` probe.
+/// Never allocates `SLOT_PACK_SWAP` when no notice has ever been pushed.
+priv fn rt_query_client_notice(out_ptr: u64, out_len: u64) -> i64 needs { sys.SysC, RtC } {
+    let h: u64 = ps_handle()
+    if h == 0u64 {
+        return 0i64
+    }
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    if sl[0u64].notices.is_empty() {
+        rt_box_put<PackSwapBox>(h, move bx)
+        return 0i64
+    }
+    let need: u64 = sl[0u64].notices[0u64].len()
+    if out_ptr == 0u64 || out_len < need {
+        rt_box_put<PackSwapBox>(h, move bx)
+        return need.to_i64()
+    }
+    let rec_opt: Option<Vec<u8>> = try {
+        .Some(sl[0u64].notices.remove(0u64)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    rt_box_put<PackSwapBox>(h, move bx)
+    match rec_opt {
+        .Some(rec) => write_query_bytes(rec.view_of(), out_ptr, out_len),
+        .None => 0i64,
+    }
+}
+
+priv const MC_CLOT_PROBE_MAX_VFS_SCAN: u64 = 1024u64
+priv const MC_CLOT_ASSET_ENTRY_STRIDE: u64 = 32u64
+
+priv fn mc_probe_clot_fd(fd: std.os.Fd, file_len: u64) -> agent.ClotHeaderHints needs { std.sys.Fs } {
+    let empty: agent.ClotHeaderHints = agent.ClotHeaderHints {
+        has_mcnt: false,
+        has_assets: false,
+        has_data: false,
+        mod_id: "",
+    }
+    if file_len < CLOT_HEADER_AND_DIR {
+        return empty
+    }
+    let hdr_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CLOT_HEADER_AND_DIR)
+    if !ps_read_exact_at(fd, 0u64, CLOT_HEADER_AND_DIR, mut hdr_buf) {
+        return empty
+    }
+    let hdr: [u8; 320] = [0u8; 320]
+    ps_copy_hdr_320(hdr_buf.view_of(), mut hdr)
+    if !pack.verify_header_only(hdr, file_len) {
+        return empty
+    }
+    let has_mcnt: bool = clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_CONTENT_DEFS).is_some()
+    let mod_id: str = ""
+    let has_assets: bool = false
+    let has_data: bool = false
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    if clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_DATA_ARENA) is .Some((arena_off, _ae, arena_len)) {
+        if clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_MOD_TABLE) is .Some((mt_off, mt_elems, mt_len)) {
+            if mt_elems == 1u64 && mt_len == pack.MOD_ENTRY_BYTES {
+                if ps_read_exact_at(fd, mt_off, pack.MOD_ENTRY_BYTES, mut scratch) {
+                    let rec: [u8] = scratch.view_of()
+                    let id_off: u64 = std.bytes.load_u32_le(rec, 0u64).to_u64()
+                    let id_len: u64 = std.bytes.load_u16_le(rec, 4u64).to_u64()
+                    if id_len > 0u64 && id_len <= 64u64 && id_off <= arena_len && id_len <= arena_len - id_off {
+                        if ps_read_exact_at(fd, arena_off + id_off, id_len, mut scratch) {
+                            if std.bytes.is_valid_utf8(scratch.view_of()) {
+                                let cand: str = bytes_to_str(scratch.view_of())
+                                if agent.is_valid_agent_mod_id(cand) {
+                                    mod_id = move cand
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_ASSET_VFS) is .Some((vfs_off, vfs_elems, vfs_len)) {
+            if vfs_elems > 0u64
+                && vfs_elems <= vfs_len / MC_CLOT_ASSET_ENTRY_STRIDE
+                && vfs_elems * MC_CLOT_ASSET_ENTRY_STRIDE == vfs_len
+            {
+                if vfs_elems > MC_CLOT_PROBE_MAX_VFS_SCAN {
+                    has_assets = true
+                    has_data = true
+                } else {
+                    let offs_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let lens_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let col_bytes: u64 = vfs_elems * 4u64
+                    if ps_read_exact_at(fd, vfs_off + vfs_elems * 8u64, col_bytes, mut offs_buf)
+                        && ps_read_exact_at(fd, vfs_off + vfs_elems * 12u64, col_bytes, mut lens_buf)
+                    {
+                        let i: u64 = 0u64
+                        while i < vfs_elems && !(has_assets && has_data) {
+                            let po: u64 = std.bytes.load_u32_le(offs_buf.view_of(), i * 4u64).to_u64()
+                            let pl: u64 = std.bytes.load_u32_le(lens_buf.view_of(), i * 4u64).to_u64()
+                            if pl >= 5u64 && po <= arena_len && pl <= arena_len - po {
+                                let want: u64 = if pl < 7u64 { pl } else { 7u64 }
+                                if ps_read_exact_at(fd, arena_off + po, want, mut scratch) {
+                                    let pv: [u8] = scratch.view_of()
+                                    if rt_bytes_starts_with(pv, 0u64, "assets/") {
+                                        has_assets = true
+                                    } else if rt_bytes_starts_with(pv, 0u64, "data/") {
+                                        has_data = true
+                                    }
+                                }
+                            }
+                            i += 1u64
+                        }
+                    } else {
+                        has_assets = true
+                        has_data = true
+                    }
+                }
+            }
+        }
+    }
+    agent.ClotHeaderHints {
+        has_mcnt: has_mcnt,
+        has_assets: has_assets,
+        has_data: has_data,
+        mod_id: move mod_id,
+    }
+}
+
+/// Bounded header probe of a `.clot` file using `pack.verify_header_only` and `ReadNonBlockNoFollow`.
+/// Native `stage_single` and the Java host always re-verify the full image before committing.
+priv fn rt_probe_clot_header_hints(abs_path: str) -> agent.ClotHeaderHints needs { std.sys.Fs } {
+    let empty: agent.ClotHeaderHints = agent.ClotHeaderHints {
+        has_mcnt: false,
+        has_assets: false,
+        has_data: false,
+        mod_id: "",
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(abs_path)?
+    } catch {
+        std.sys.IoError { .. } => return empty,
+    }
+    if st.kind != std.sys.FileKind.File || st.len < CLOT_HEADER_AND_DIR {
+        return empty
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(abs_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return empty,
+    }
+    let hints: agent.ClotHeaderHints = mc_probe_clot_fd(fd, st.len)
+    let _closed: bool = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    hints
+}
+
+/// `rt_poll_ext` handler for `/mod/jobs` notices, parked `GET /xray` and `GET /timeline`,
+/// and `/pack/*` timeout/session-revocation expiry. Zero-alloc when no work is queued.
+priv fn rt_mod_poll_ext(mut core: RuntimeCore) needs { sys.SysC, RtC, std.sys.Clock, std.sys.Fs } {
+    rt_mod_sync_agent_gate(mut core)
+    if !agent.has_mod_ext_work(core.agent) {
+        return
+    }
+    if agent.has_pending_pack_loads(core.agent) {
+        agent.expire_pack_loads(mut core.agent, std.sys.Clock.now())
+        let unprobed: Vec<(u64, str)> = agent.unprobed_pack_loads(core.agent)
+        let ui: u64 = 0u64
+        while ui < unprobed.len() {
+            let hints: agent.ClotHeaderHints = rt_probe_clot_header_hints(unprobed[ui].1)
+            agent.set_pack_load_hints(mut core.agent, unprobed[ui].0, hints)
+            ui += 1u64
+        }
+    }
+    rt_mod_drain_agent_notices(mut core)
+    if agent.has_pending_xray(core.agent) {
+        let clients: Vec<i32> = agent.take_pending_xray(mut core.agent)
+        if !clients.is_empty() {
+            let body: Vec<u8> = rt_xray_build_json(core)
+            let i: u64 = 0u64
+            while i < clients.len() {
+                agent.reply_json_bytes(clients[i], 200u16, body.view_of())
+                i += 1u64
+            }
+        }
+    }
+    if agent.has_pending_timeline(core.agent) {
+        let clients: Vec<i32> = agent.take_pending_timeline(mut core.agent)
+        if !clients.is_empty() {
+            let json: str = rt_timeline_build_json(core)
+            let raw: [u8] = json
+            let i: u64 = 0u64
+            while i < clients.len() {
+                agent.reply_json_bytes(clients[i], 200u16, raw)
+                i += 1u64
+            }
+        }
+    }
+}

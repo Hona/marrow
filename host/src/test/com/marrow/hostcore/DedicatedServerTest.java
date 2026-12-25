@@ -60,6 +60,7 @@ public final class DedicatedServerTest {
         "Mc264Atmosphere",
         "Mc264BlockAppearance",
         "Mc264BlockOpsClient",
+        "Mc264ClientCommands",
         "Mc264ClientRecipes",
         "Mc264ClientRegistrySwap",
         "Mc264Keybinds",
@@ -68,6 +69,7 @@ public final class DedicatedServerTest {
         "Mc264HudPhases",
         "Mc264ItemTooltips",
         "Mc264LodRenderer",
+        "Mc264PackLoadHost",
         "Mc264PackSyncClient",
         "Mc264MimicModels",
         "Mc264Particles",
@@ -233,6 +235,9 @@ public final class DedicatedServerTest {
         }
         if (serverTargets.contains(Mc264Hooks.CLS_CREATIVE_SCREEN)) {
             throw new AssertionError("Mc264Hooks must not target CreativeModeInventoryScreen on dedicated server");
+        }
+        if (serverTargets.contains(Mc264Hooks.CLS_SUGGESTION_BOX)) {
+            throw new AssertionError("Mc264Hooks must not target SuggestionBox on dedicated server");
         }
         if (!Mc264RenderAccelHooks.targetClasses(true).isEmpty()) {
             throw new AssertionError("Mc264RenderAccelHooks must not target any class on a dedicated server");

@@ -408,6 +408,16 @@ pub struct AgentServer {
     pub pending_asset_reloads: Vec<PendingAssetReload>
     /// Next monotonic sequence number for `PendingAssetReload`.
     pub next_asset_reload_seq: u32
+    /// Immutable host-reported `-Dmarrow.dev=true` flag gating mutating `/mod/*` and `/pack/*` routes.
+    pub dev_mode: bool
+    /// Immutable host-reported `-Dmarrow.dev.auto_confirm=true` flag skipping per-session agent consent.
+    pub dev_auto_confirm: bool
+    /// `true` only while attached to an unpublished local singleplayer world.
+    pub local_singleplayer: bool
+    /// `true` while connected to a remote server session.
+    pub remote_session: bool
+    /// Lazily allocated (0 or 1 item) state for `/mod/*`, `/pack/*`, `GET /xray`, and `GET /timeline`.
+    pub wb_ext: Vec<AgentModExt>
     /// Current operating system process ID (truncated to `u32`).
     pub pid: u32
     /// Active clock progression mode (`Wall` or `Step`).
@@ -1548,6 +1558,11 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         host_asset_reload_mode: ASSET_RELOAD_MODE_CLIENT,
         pending_asset_reloads: Vec.new<PendingAssetReload>(),
         next_asset_reload_seq: 1u32,
+        dev_mode: false,
+        dev_auto_confirm: false,
+        local_singleplayer: false,
+        remote_session: false,
+        wb_ext: Vec.new<AgentModExt>(),
         world_probe_body: "",
         probe_blocks: Vec.new<ProbeBlockPos>(),
         extra_state_mask: 0u16,
@@ -1629,6 +1644,7 @@ priv fn reset_server_stopped(mut srv: AgentServer) needs { std.sys.Fs } {
     srv.waits.clear()
     srv.active_wait_count = 0u32
     srv.pending_asset_reloads.clear()
+    reset_mod_ext_on_stop(mut srv)
     srv.bench_frame_ns.clear()
     srv.bench_frame_ids.clear()
     srv.bench_frame_head = 0u64
@@ -2636,6 +2652,7 @@ pub fn validate_request_headers(raw_headers: str, expected_token: str, port: u32
 
 priv fn status_reason(code: u16) -> str {
     if code == 413u16 { return "Payload Too Large" }
+    if code == 504u16 { return "Gateway Timeout" }
     http.status_reason(code)
 }
 
@@ -3966,6 +3983,8 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
 priv fn is_server_idle(srv: AgentServer, ui_ctx: ui.UiContext) -> bool {
     srv.pending_reloads.is_empty()
         && srv.pending_asset_reloads.is_empty()
+        && !has_pending_pack_loads(srv)
+        && !has_pending_ext_reads(srv)
         && srv.pending_toggles.is_empty()
         && srv.pending_keys.is_empty()
         && srv.pending_mouse.is_empty()
@@ -4502,6 +4521,7 @@ priv enum DispatchOutcome {
     Screenshot(u64, u64),
     ModReload(u32, str),
     AssetReload(ParsedAssetReload),
+    PackLoad(ParsedPackLoad),
     RecordStart(video.RecordConfig, str, u64),
 }
 
@@ -4536,6 +4556,10 @@ pub fn dispatch_http_pure(
             .Some(std.bytes.Bytes.into_vec(build_json_response(200u16, "{\"ok\":true}")))
         },
         .AssetReload(parsed) => match park_asset_reload(mut srv, client_id, now_ns, move parsed) {
+            .Some(b) => .Some(std.bytes.Bytes.into_vec(move b)),
+            .None => .None,
+        },
+        .PackLoad(parsed) => match park_pack_load_pure(mut srv, client_id, now_ns, move parsed) {
             .Some(b) => .Some(std.bytes.Bytes.into_vec(move b)),
             .None => .None,
         },
@@ -4587,6 +4611,7 @@ priv fn dispatch_http_bytes(
             }
         },
         .AssetReload(parsed) => validate_and_park_asset_reload(mut srv, client_id, now_ns, move parsed),
+        .PackLoad(parsed) => validate_and_park_pack_load(mut srv, client_id, now_ns, move parsed),
         .RecordStart(cfg, norm_rel, ts) => {
             if !is_confined_no_symlink(srv.game_dir, "captures", norm_rel) {
                 return .Some(build_json_response(403u16, "{\"error\":\"forbidden_path\"}"))
@@ -4829,6 +4854,74 @@ priv fn dispatch_http_core(
         match parse_asset_reload_body(body) {
             .Ok { value } => return .AssetReload(move value),
             .Err { error } => return .Reply(move error),
+        }
+    }
+    if eq_str_bytes("/mod/workbench/heartbeat", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_workbench_heartbeat(mut srv, body, now_ns))
+    }
+    if eq_str_bytes("/mod/jobs", path) {
+        if is_get {
+            return .Reply(handle_mod_jobs_get(srv, query, now_ns))
+        }
+        if is_post {
+            return .Reply(handle_mod_jobs_post(mut srv, body, now_ns))
+        }
+        return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}"))
+    }
+    if eq_str_bytes("/mod/jobs/claim", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_mod_jobs_claim(mut srv, body, now_ns))
+    }
+    if eq_str_bytes("/mod/jobs/update", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_mod_jobs_update(mut srv, body, now_ns))
+    }
+    if eq_str_bytes("/mod/jobs/cancel", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_mod_jobs_cancel(mut srv, .None, body, now_ns))
+    }
+    if match_mod_job_cancel_path(path) is .Some(id_res) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        if !is_dev_mutation_allowed(srv) { return .Reply(dev_gate_err_resp(srv)) }
+        let .Some(jid) = id_res else {
+            return .Reply(mod_err_resp(400u16, "bad_job_id", "invalid job id in path"))
+        }
+        return .Reply(handle_mod_jobs_cancel(mut srv, .Some(jid), body, now_ns))
+    }
+    if eq_str_bytes("/pack/load", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        match parse_pack_load_body(srv, body) {
+            .Ok { value } => return .PackLoad(move value),
+            .Err { error } => return .Reply(move error),
+        }
+    }
+    if eq_str_bytes("/pack/rollback", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        match handle_pack_rollback_post(mut srv, client_id, body, now_ns) {
+            .Some(b) => return .Reply(move b),
+            .None => return .Parked,
+        }
+    }
+    if eq_str_bytes("/pack/unload", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        match handle_pack_unload_post(mut srv, client_id, body, now_ns) {
+            .Some(b) => return .Reply(move b),
+            .None => return .Parked,
+        }
+    }
+    if eq_str_bytes("/xray", path) {
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        match park_ext_read(mut srv, client_id, true) {
+            .Some(b) => return .Reply(move b),
+            .None => return .Parked,
+        }
+    }
+    if eq_str_bytes("/timeline", path) {
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        match park_ext_read(mut srv, client_id, false) {
+            .Some(b) => return .Reply(move b),
+            .None => return .Parked,
         }
     }
 
