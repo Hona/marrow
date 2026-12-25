@@ -5845,6 +5845,9 @@ public final class Mc264HooksTest {
         testDecodeBlocksFromMcnt();
         testDecodeEntitySeatsFromMcnt();
         testShapesSoundsTabsAndMultiClot();
+        expectIae(() -> Mc264Hooks.patchClass(Mc264Hooks.CLS_PACK_REPOSITORY,
+            buildEmptyStub(Mc264Hooks.CLS_PACK_REPOSITORY), false, null),
+            "PackRepository without the expected constructor must not load unpatched in silence");
         testVersionPolicy();
         testHeadlessSdl3Synthetic();
         testNonSaveableMountHooksSynthetic();
