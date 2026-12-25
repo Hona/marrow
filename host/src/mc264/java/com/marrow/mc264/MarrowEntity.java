@@ -3,7 +3,12 @@ package com.marrow.mc264;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.UUID;
+import net.minecraft.network.syncher.EntityDataAccessor;
+import net.minecraft.network.syncher.EntityDataSerializers;
+import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -28,8 +33,12 @@ import net.minecraft.world.phys.Vec3;
 public final class MarrowEntity extends PathfinderMob {
     private static final String KEY_DEF_ID = "marrow_def_id";
     private static final String KEY_TRANSIENT_ID = "marrow_transient_id";
+    private static final String KEY_SAVED_SEATS = "marrow_saved_seats";
     private static final float DEG_TO_RAD = 0.017453292f;
     private static final int EMPTY_SEAT = -1;
+    private static final long SEATS_IN_PASSENGER_ORDER = 0xFEDC_BA98_7654_3210L;
+    private static final EntityDataAccessor<Long> PASSENGER_SEATS =
+        SynchedEntityData.defineId(MarrowEntity.class, EntityDataSerializers.LONG);
 
     private int marrowDefId;
     private long marrowTransientId;
@@ -39,6 +48,7 @@ public final class MarrowEntity extends PathfinderMob {
     private final boolean pushable;
     private final boolean weightless;
     private final int[] seatOccupants = new int[McntDefs.MAX_ENTITY_SEATS];
+    private final HashMap<UUID, Integer> savedSeatsByUuid = new HashMap<>();
     private int pendingSeatRiderId = EMPTY_SEAT;
     private int pendingSeatIndex = EMPTY_SEAT;
     private volatile boolean pendingLoadEvent;
@@ -183,7 +193,12 @@ public final class MarrowEntity extends PathfinderMob {
         if (rider.getVehicle() == this) {
             clearSeatFor(riderId);
             seatOccupants[seat] = riderId;
+            UUID uuid = rider.getUUID();
+            if (uuid != null) {
+                savedSeatsByUuid.remove(uuid);
+            }
             positionRider(rider);
+            syncPassengerSeats();
             return true;
         }
         pendingSeatRiderId = riderId;
@@ -201,6 +216,18 @@ public final class MarrowEntity extends PathfinderMob {
         if (passenger == null || seats.isEmpty()) {
             return EMPTY_SEAT;
         }
+        int order = getPassengers().indexOf(passenger);
+        if (level().isClientSide()) {
+            if (order < 0 || order >= McntDefs.MAX_ENTITY_SEATS || this.entityData == null) {
+                return order;
+            }
+            int seat = (int) ((this.entityData.get(PASSENGER_SEATS) >>> (order * 4)) & 0xFL);
+            return seat < seats.size() ? seat : order;
+        }
+        return serverSeatIndexOf(passenger, order);
+    }
+
+    private int serverSeatIndexOf(Entity passenger, int fallbackOrder) {
         int pid = passenger.getId();
         int n = seats.size();
         for (int i = 0; i < n; i++) {
@@ -208,7 +235,61 @@ public final class MarrowEntity extends PathfinderMob {
                 return i;
             }
         }
-        return getPassengers().indexOf(passenger);
+        return fallbackOrder;
+    }
+
+    private long packPassengerSeats() {
+        if (seats.isEmpty()) {
+            return SEATS_IN_PASSENGER_ORDER;
+        }
+        List<Entity> passengers = getPassengers();
+        int limit = Math.min(passengers.size(), Math.min(seats.size(), McntDefs.MAX_ENTITY_SEATS));
+        long packed = SEATS_IN_PASSENGER_ORDER;
+        for (int i = 0; i < limit; i++) {
+            int seat = serverSeatIndexOf(passengers.get(i), i);
+            if (seat >= 0 && seat < McntDefs.MAX_ENTITY_SEATS) {
+                int shift = i * 4;
+                packed = (packed & ~(0xFL << shift)) | ((long) seat << shift);
+            }
+        }
+        return packed;
+    }
+
+    private void syncPassengerSeats() {
+        if (this.entityData == null || level().isClientSide()) {
+            return;
+        }
+        long packed = packPassengerSeats();
+        Long current = this.entityData.get(PASSENGER_SEATS);
+        if (current == null || current.longValue() != packed) {
+            this.entityData.set(PASSENGER_SEATS, packed);
+            this.needsSync = true;
+        }
+    }
+
+    @Override
+    protected void defineSynchedData(SynchedEntityData.Builder builder) {
+        super.defineSynchedData(builder);
+        builder.define(PASSENGER_SEATS, SEATS_IN_PASSENGER_ORDER);
+    }
+
+    @Override
+    public void updateDataBeforeSync() {
+        super.updateDataBeforeSync();
+        if (!seats.isEmpty()) {
+            pruneStaleSeatOccupants();
+            syncPassengerSeats();
+        }
+    }
+
+    @Override
+    public void onSyncedDataUpdated(EntityDataAccessor<?> key) {
+        super.onSyncedDataUpdated(key);
+        if (PASSENGER_SEATS.equals(key) && level().isClientSide()) {
+            for (Entity passenger : getPassengers()) {
+                positionRider(passenger);
+            }
+        }
     }
 
     /** Returns the Minecraft entity ID occupying {@code seat}, or {@code -1} when empty/out of range. */
@@ -263,17 +344,27 @@ public final class MarrowEntity extends PathfinderMob {
         pruneStaleSeatOccupants();
         int pid = passenger.getId();
         clearSeatFor(pid);
+        UUID uuid = passenger.getUUID();
+        Integer saved = uuid != null ? savedSeatsByUuid.remove(uuid) : null;
         if (pid == pendingSeatRiderId && pendingSeatIndex >= 0 && pendingSeatIndex < seats.size()
             && seatOccupants[pendingSeatIndex] == EMPTY_SEAT) {
             seatOccupants[pendingSeatIndex] = pid;
+            syncPassengerSeats();
+            return;
+        }
+        if (saved != null && saved >= 0 && saved < seats.size() && seatOccupants[saved] == EMPTY_SEAT) {
+            seatOccupants[saved] = pid;
+            syncPassengerSeats();
             return;
         }
         for (int i = 0; i < seats.size(); i++) {
             if (seatOccupants[i] == EMPTY_SEAT) {
                 seatOccupants[i] = pid;
+                syncPassengerSeats();
                 return;
             }
         }
+        syncPassengerSeats();
     }
 
     @Override
@@ -281,6 +372,7 @@ public final class MarrowEntity extends PathfinderMob {
         super.removePassenger(passenger);
         if (passenger != null) {
             clearSeatFor(passenger.getId());
+            syncPassengerSeats();
         }
     }
 
@@ -416,6 +508,27 @@ public final class MarrowEntity extends PathfinderMob {
         if (marrowTransientId != 0L) {
             out.putLong(KEY_TRANSIENT_ID, marrowTransientId);
         }
+        if (!seats.isEmpty()) {
+            pruneStaleSeatOccupants();
+            List<Entity> passengers = getPassengers();
+            if (!passengers.isEmpty()) {
+                ValueOutput.ValueOutputList list = out.childrenList(KEY_SAVED_SEATS);
+                for (int i = 0; i < passengers.size(); i++) {
+                    Entity p = passengers.get(i);
+                    int seat = serverSeatIndexOf(p, i);
+                    UUID uuid = p.getUUID();
+                    if (seat >= 0 && seat < seats.size() && uuid != null) {
+                        ValueOutput entry = list.addChild();
+                        entry.putInt("seat", seat);
+                        entry.putLong("u0", uuid.getMostSignificantBits());
+                        entry.putLong("u1", uuid.getLeastSignificantBits());
+                    }
+                }
+                if (list.isEmpty()) {
+                    out.discard(KEY_SAVED_SEATS);
+                }
+            }
+        }
     }
 
     @Override
@@ -423,5 +536,16 @@ public final class MarrowEntity extends PathfinderMob {
         super.readAdditionalSaveData(in);
         this.marrowDefId = in.getIntOr(KEY_DEF_ID, this.marrowDefId);
         this.marrowTransientId = in.getLongOr(KEY_TRANSIENT_ID, 0L);
+        savedSeatsByUuid.clear();
+        if (!seats.isEmpty()) {
+            for (ValueInput entry : in.childrenListOrEmpty(KEY_SAVED_SEATS)) {
+                int seat = entry.getIntOr("seat", EMPTY_SEAT);
+                long u0 = entry.getLongOr("u0", 0L);
+                long u1 = entry.getLongOr("u1", 0L);
+                if (seat >= 0 && seat < seats.size() && (u0 != 0L || u1 != 0L)) {
+                    savedSeatsByUuid.put(new UUID(u0, u1), seat);
+                }
+            }
+        }
     }
 }
