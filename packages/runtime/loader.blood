@@ -6881,7 +6881,7 @@ priv fn svc_dispatch_world_read(
         if out_cap < 24u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
         let hand: u8 = in_bytes[8u64]
-        let sh: marrow.StackHandle = if hand >= marrow.ENTITY_HAND_COUNT {
+        let sh: marrow.StackHandle = if hand >= marrow.ENTITY_ITEM_SLOT_COUNT {
             marrow.stack_handle_empty()
         } else {
             provide { RuntimeWorldRead(bh) } { marrow.WorldRead.entity_item(eid, hand) }
@@ -6894,7 +6894,7 @@ priv fn svc_dispatch_world_read(
         if out_cap < 37u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
         let hand: u8 = in_bytes[8u64]
-        let det_opt: Option<marrow.ItemDetails> = if hand >= marrow.ENTITY_HAND_COUNT {
+        let det_opt: Option<marrow.ItemDetails> = if hand >= marrow.ENTITY_ITEM_SLOT_COUNT {
             .None
         } else {
             provide { RuntimeWorldRead(bh) } { marrow.WorldRead.entity_item_details(eid, hand) }

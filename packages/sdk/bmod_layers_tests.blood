@@ -4506,7 +4506,7 @@ priv layer Eex329MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Eex329MockState>
             assert in_bytes.len() == 12u64 && out_buf.len() == 24u64
             assert wire.get_u64_le(in_bytes, 0u64) == expected_eid
             let hand: u8 = in_bytes[8u64]
-            assert hand < ENTITY_HAND_COUNT
+            assert hand < ENTITY_ITEM_SLOT_COUNT
             let sh: StackHandle = if mode == 1u32 || hand == ENTITY_HAND_OFF {
                 stack_handle_empty()
             } else {
@@ -4519,7 +4519,7 @@ priv layer Eex329MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Eex329MockState>
             assert in_bytes.len() == 12u64 && out_buf.len() == 37u64
             assert wire.get_u64_le(in_bytes, 0u64) == expected_eid
             let hand: u8 = in_bytes[8u64]
-            assert hand < ENTITY_HAND_COUNT
+            assert hand < ENTITY_ITEM_SLOT_COUNT
             if mode == 1u32 || hand == ENTITY_HAND_OFF {
                 out_buf[0u64] = 0u8
                 return 37i32
@@ -4570,15 +4570,17 @@ test "issue_329_bmod_entity_extras_wire_and_zero_alloc" {
             assert short[0u64] == 'B' && short[3u64] == 'n'
             assert stack_handle_is_empty(WorldRead.entity_item(eid, ENTITY_HAND_OFF))
             assert WorldRead.entity_item_details(eid, ENTITY_HAND_OFF) is .None
-            // Null entity and invalid hand >= 2 short-circuit without calling host.
+            assert WorldRead.entity_item(eid, ENTITY_ARMOR_HEAD).key.bits == 0xBEEFu64
+            assert WorldRead.entity_item_details(eid, ENTITY_ARMOR_HEAD).is_some()
+            // Null entity and an invalid slot short-circuit without calling host.
             let c0: u32 = std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.calls })
             assert WorldRead.entity_uuid(ai.ENTITY_NULL) is .None
             assert WorldRead.entity_target(ai.ENTITY_NULL) == ai.ENTITY_NULL
             assert WorldRead.entity_custom_name(ai.ENTITY_NULL, mut empty) == -1i64
             assert stack_handle_is_empty(WorldRead.entity_item(ai.ENTITY_NULL, 0u8))
-            assert stack_handle_is_empty(WorldRead.entity_item(eid, 2u8))
+            assert stack_handle_is_empty(WorldRead.entity_item(eid, ENTITY_ITEM_SLOT_COUNT))
             assert WorldRead.entity_item_details(ai.ENTITY_NULL, 0u8) is .None
-            assert WorldRead.entity_item_details(eid, 2u8) is .None
+            assert WorldRead.entity_item_details(eid, ENTITY_ITEM_SLOT_COUNT) is .None
             let c1: u32 = std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.calls })
             assert c0 == c1
             // Absent, explicit empty, and corrupt oversized name replies.

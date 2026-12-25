@@ -2320,7 +2320,7 @@ public final class HostCoreRuntimeTest {
         pos += wEmptyName;
 
         // 4b. Issue #455: trailing 8-byte server-side attack target (HAS_TARGET = 16).
-        checkEq(668, EntityExtrasCodec.MAX_RECORD_BYTES, "i455: MAX_RECORD_BYTES is 668");
+        checkEq(1029, EntityExtrasCodec.MAX_RECORD_BYTES, "i455: MAX_RECORD_BYTES is 1029");
         checkEq(36, EntityExtrasCodec.setRecordSize(true, -1, false, false, true), "i455: uuid+target size");
         checkEq(20, EntityExtrasCodec.setRecordSize(false, -1, false, false, true), "i455: target-only size");
         checkEq(0, EntityExtrasCodec.encodeSet(
@@ -2343,6 +2343,87 @@ public final class HostCoreRuntimeTest {
         checkEq(wantTarget, gotTarget, "i455: trailing LE target entity ID");
         pos += wTarget;
         checkEq(16, EntityExtrasCodec.encodeHeader(batch, 0, 0, 4, 9), "i329: batch header");
+
+        // 4c. Worn item slots (HAS_WORN_ITEMS = 32, trailing 1-byte bitmap + 60 B per set slot).
+        byte[] worn = new byte[EntityExtrasCodec.MAX_RECORD_BYTES];
+        byte[][] stacks = new byte[EntityExtrasCodec.ITEM_SLOTS][PlayerInvSync.PLAYER_SLOT_BYTES];
+        byte[][] summaries = new byte[EntityExtrasCodec.ITEM_SLOTS][];
+        for (int slot = 0; slot < EntityExtrasCodec.ITEM_SLOTS; slot++) {
+            summaries[slot] = sum;
+            check(PlayerInvSync.encodeStackLe(stacks[slot], 0, 0x100L + slot, 1, 1, 0), "worn: encodeStackLe " + slot);
+        }
+        byte[] longestName = "n".repeat(EntityExtrasCodec.MAX_CUSTOM_NAME_BYTES).getBytes(StandardCharsets.UTF_8);
+        checkEq(EntityExtrasCodec.MAX_RECORD_BYTES,
+            EntityExtrasCodec.encodeSet(worn, 0, 5L, true, 1L, 2L, longestName, stacks, summaries, 9L),
+            "worn: every field at its longest fills MAX_RECORD_BYTES");
+        checkEq(0x3F, worn[9] & 0xFF, "worn: every mask bit set");
+        int wornAt = 28 + 2 * EntityExtrasCodec.ITEM_BYTES + longestName.length + EntityExtrasCodec.TARGET_BYTES;
+        checkEq(0xFC, worn[wornAt] & 0xFF, "worn: slot bitmap follows the target");
+        for (int slot = 0; slot < EntityExtrasCodec.ITEM_SLOTS; slot++) {
+            int at = slot < 2 ? 28 + slot * EntityExtrasCodec.ITEM_BYTES
+                : wornAt + 1 + (slot - 2) * EntityExtrasCodec.ITEM_BYTES;
+            checkEq(0x100 + slot, Xxh64.le32(worn, at), "worn: slot order " + slot);
+        }
+        checkEq(0, EntityExtrasCodec.encodeSet(new byte[EntityExtrasCodec.MAX_RECORD_BYTES - 1], 0, 5L, true, 1L, 2L,
+            longestName, stacks, summaries, 9L), "worn: short buffer rejected");
+        summaries[5] = null;
+        checkEq(0, EntityExtrasCodec.encodeSet(worn, 0, 5L, false, 0L, 0L, null, stacks, summaries, 0L),
+            "worn: missing summary rejected");
+        summaries[5] = sum;
+        for (int slot = 0; slot < EntityExtrasCodec.ITEM_SLOTS; slot++) {
+            stacks[slot] = slot == 5 ? stacks[slot] : null;
+        }
+        checkEq(12 + 1 + 60, EntityExtrasCodec.encodeSet(worn, 0, 5L, false, 0L, 0L, null, stacks, summaries, 0L),
+            "worn: helmet only is 73B");
+        checkEq(EntityExtrasCodec.HAS_WORN_ITEMS, worn[9] & 0xFF, "worn: helmet only mask");
+        checkEq(1 << 5, worn[12] & 0xFF, "worn: helmet only slot bitmap");
+        checkEq(0, EntityExtrasCodec.setRecordSize(false, -1, null, false), "worn: null stacks size rejected");
+        checkEq(0, EntityExtrasCodec.setRecordSize(false, -1, new byte[2][], false), "worn: short stacks size rejected");
+        checkEq(0, EntityExtrasCodec.encodeSet(worn, 0, 5L, false, 0L, 0L, null, null, summaries, 0L),
+            "worn: null stacks rejected");
+        checkEq(0, EntityExtrasCodec.encodeSet(worn, 0, 5L, false, 0L, 0L, null, stacks, null, 0L),
+            "worn: null summaries rejected");
+        checkEq(0, EntityExtrasCodec.encodeSet(worn, 0, 5L, false, 0L, 0L, null, new byte[2][], summaries, 0L),
+            "worn: wrong stack slot count rejected");
+        checkEq(0, EntityExtrasCodec.encodeSet(worn, 0, 5L, false, 0L, 0L, null, stacks, new byte[2][], 0L),
+            "worn: wrong summary slot count rejected");
+
+        // 4d. ComponentInternBridge.emittedDeltaBytes stays monotonic across insert, eviction, reject, and clear.
+        boolean[] acceptDelta = { true };
+        long[] seenDeltaBytes = { 0L };
+        ComponentInternBridge deltaBridge = new ComponentInternBridge(1, 4096L, (ch, id, f, o, l) -> {
+            if (!acceptDelta[0]) {
+                return false;
+            }
+            seenDeltaBytes[0] += l;
+            return true;
+        });
+        byte[] dp1 = ComponentInternBridge.encodePatchChecked(List.of(
+            ComponentInternBridge.ComponentEntry.present(
+                ComponentInternBridge.KEY_CUSTOM_NAME, "one".getBytes(StandardCharsets.UTF_8))));
+        byte[] dp2 = ComponentInternBridge.encodePatchChecked(List.of(
+            ComponentInternBridge.ComponentEntry.present(
+                ComponentInternBridge.KEY_CUSTOM_NAME, "two".getBytes(StandardCharsets.UTF_8))));
+        byte[] dp3 = ComponentInternBridge.encodePatchChecked(List.of(
+            ComponentInternBridge.ComponentEntry.present(
+                ComponentInternBridge.KEY_CUSTOM_NAME, "six".getBytes(StandardCharsets.UTF_8))));
+        int dm1 = deltaBridge.internCanonical(dp1);
+        check(ComponentInternBridge.isJvmMetaId(dm1), "deltaBytes: intern 1");
+        long after1 = deltaBridge.emittedDeltaBytes();
+        checkEq(seenDeltaBytes[0], after1, "deltaBytes: matches insert 1");
+        check(deltaBridge.release(dm1), "deltaBytes: release 1");
+        int dm2 = deltaBridge.internCanonical(dp2);
+        check(ComponentInternBridge.isJvmMetaId(dm2), "deltaBytes: intern 2 evicts 1");
+        long after2 = deltaBridge.emittedDeltaBytes();
+        checkEq(after1 + ComponentInternBridge.DELTA_HEADER_BYTES + ComponentInternBridge.DELTA_HEADER_BYTES + dp2.length,
+            after2, "deltaBytes: grows across eviction even while liveBytes stays flat");
+        checkEq(seenDeltaBytes[0], after2, "deltaBytes: matches sink total");
+        check(deltaBridge.release(dm2), "deltaBytes: release 2");
+        acceptDelta[0] = false;
+        checkEq(ComponentInternBridge.META_ID_INVALID, deltaBridge.internCanonical(dp3), "deltaBytes: rejected");
+        checkEq(after2, deltaBridge.emittedDeltaBytes(), "deltaBytes: unchanged on rejected delta");
+        deltaBridge.clear();
+        checkEq(after2, deltaBridge.emittedDeltaBytes(), "deltaBytes: monotonic across clear");
 
         // 5. Publish onto entity_mirror_ring and verify disconnect clears ring & bumps componentBridgeEpoch.
         MockBackend be = new MockBackend();

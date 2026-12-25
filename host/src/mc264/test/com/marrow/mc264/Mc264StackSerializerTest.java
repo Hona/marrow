@@ -3,6 +3,8 @@ package com.marrow.mc264;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
 import com.marrow.hostcore.ComponentInternBridge.EnchantmentEntry;
+import com.marrow.hostcore.DualSpscRing;
+import com.marrow.hostcore.EntityExtrasCodec;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
@@ -15,11 +17,13 @@ import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.serialization.DataResult;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -53,9 +57,12 @@ import net.minecraft.server.network.Filterable;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.util.Unit;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.EquipmentSlotGroup;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -78,6 +85,7 @@ import net.minecraft.world.item.enchantment.Enchantable;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.equipment.Equippable;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 
 /**
@@ -177,6 +185,7 @@ public final class Mc264StackSerializerTest {
             testRefusedMountIsNotUnhandled();
             testIssue489PlayerSlotChurnAndMirrorOwnership();
             testItemTooltipsStaticAndDynamic();
+            testEntityArmorTrackingAndOwnership();
             return checks;
         }
 
@@ -1437,6 +1446,259 @@ public final class Mc264StackSerializerTest {
                 rt.shutdown();
                 deleteRecursive(tmp);
             }
+        }
+
+        private static NativeBackend boundBackend() {
+            NativeBackend memory = NativeBackend.create();
+            return (NativeBackend) Proxy.newProxyInstance(
+                NativeBackend.class.getClassLoader(), new Class<?>[] { NativeBackend.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "backendName", "hostCapBit", "allocAligned", "allocateAligned" -> method.invoke(memory, args);
+                    case "bind", "isBound" -> true;
+                    case "abiVersion" -> HostAbi.ABI_VERSION;
+                    case "query" -> -1L;
+                    default -> {
+                        Class<?> type = method.getReturnType();
+                        yield type == int.class ? (Object) 0
+                            : type == long.class ? (Object) 0L
+                            : type == boolean.class ? (Object) false : null;
+                    }
+                });
+        }
+
+        private static Level bareLevel() throws Exception {
+            Class<?> unsafe = Class.forName("sun.misc.Unsafe");
+            java.lang.reflect.Field unsafeField = unsafe.getDeclaredField("theUnsafe");
+            unsafeField.setAccessible(true);
+            // ClientLevel inherits Level's simple entity-ID counter without needing a ServerChunkCache.
+            return (Level) unsafe.getMethod("allocateInstance", Class.class)
+                .invoke(unsafeField.get(null), Class.forName("net.minecraft.client.multiplayer.ClientLevel"));
+        }
+
+        private static ArmorStand armorStand(Level level, int id) {
+            ArmorStand stand = new ArmorStand(EntityTypes.ARMOR_STAND, level);
+            stand.setId(id);
+            return stand;
+        }
+
+        private static ItemStack uniqueHead(int seed, int bytes) {
+            CompoundTag skin = new CompoundTag();
+            skin.putString("texture", seed + "x".repeat(bytes));
+            ItemStack head = new ItemStack(Items.PLAYER_HEAD);
+            head.set(DataComponents.CUSTOM_DATA, CustomData.of(skin));
+            return head;
+        }
+
+        private static ByteBuffer nextFrame(DualSpscRing ring) {
+            byte[] frame = ring.tryPop();
+            return frame == null ? null : ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        private static void testEntityArmorTrackingAndOwnership() throws Exception {
+            Path tmp = Files.createTempDirectory("marrow-mc264-armor-test-");
+            HostCoreRuntime rt = new HostCoreRuntime(boundBackend(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "armor: runtime initialized");
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                adapter.install();
+                ComponentInternBridge bridge = rt.componentBridge();
+                Mc264EntityExtras.Tracker tracker = new Mc264EntityExtras.Tracker(true);
+                Level level = bareLevel();
+                ArmorStand stand = armorStand(level, 501);
+                List<Entity> world = new ArrayList<>(List.of(stand));
+                int item = EntityExtrasCodec.HEADER_BYTES + EntityExtrasCodec.RECORD_HEADER_BYTES
+                    + EntityExtrasCodec.UUID_BYTES;
+                int mask = EntityExtrasCodec.HEADER_BYTES + 9;
+
+                // 1. Head-only worn item acquires exactly one owned meta_id reference.
+                stand.setItemSlot(EquipmentSlot.HEAD, uniqueHead(1, 100));
+                tracker.sync(world, adapter, rt, 1);
+                DualSpscRing ring = DualSpscRing.attach(rt.entityMirrorRing());
+                ByteBuffer frame = nextFrame(ring);
+                check(frame != null, "armor: head-only frame published");
+                checkEq(item + 1 + EntityExtrasCodec.ITEM_BYTES, frame.capacity(), "armor: head-only frame size");
+                checkEq(EntityExtrasCodec.HAS_UUID | EntityExtrasCodec.HAS_WORN_ITEMS, frame.get(mask) & 0xFF,
+                    "armor: head-only mask");
+                checkEq(1 << 5, frame.get(item) & 0xFF, "armor: head-only slots");
+                checkEq(adapter.itemHash(Items.PLAYER_HEAD), frame.getLong(item + 1), "armor: head item");
+                int headMeta = frame.getInt(item + 17);
+                check(ComponentInternBridge.isJvmMetaId(headMeta), "armor: head metaId interned");
+                checkEq(1, bridge.refCount(headMeta), "armor: head metaId owned once");
+                checkEq(1, bridge.pinnedCount(), "armor: only head pinned");
+
+                // 2. Unchanged stand sends nothing and keeps refCount balanced.
+                tracker.sync(world, adapter, rt, 2);
+                check(nextFrame(ring) == null, "armor: unchanged stand sends nothing");
+                checkEq(1, bridge.refCount(headMeta), "armor: unchanged head stays refCount 1");
+
+                // 3. Equip main hand plus every worn slot; existing head refCount stays 1.
+                stand.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.STICK, 3));
+                stand.setItemSlot(EquipmentSlot.FEET, new ItemStack(Items.IRON_BOOTS));
+                stand.setItemSlot(EquipmentSlot.LEGS, new ItemStack(Items.IRON_LEGGINGS));
+                ItemStack chestplate = new ItemStack(Items.IRON_CHESTPLATE);
+                stand.setItemSlot(EquipmentSlot.CHEST, chestplate);
+                stand.setItemSlot(EquipmentSlot.BODY, new ItemStack(Items.WOLF_ARMOR));
+                stand.setItemSlot(EquipmentSlot.SADDLE, new ItemStack(Items.SADDLE));
+                tracker.sync(world, adapter, rt, 3);
+                frame = nextFrame(ring);
+                check(frame != null, "armor: full frame published");
+                checkEq(adapter.itemHash(Items.STICK), frame.getLong(item), "armor: main hand");
+                int worn = item + EntityExtrasCodec.ITEM_BYTES;
+                checkEq(0xFC, frame.get(worn) & 0xFF, "armor: every worn slot");
+                Item[] order = {
+                    Items.IRON_BOOTS, Items.IRON_LEGGINGS, Items.IRON_CHESTPLATE, Items.PLAYER_HEAD,
+                    Items.WOLF_ARMOR, Items.SADDLE
+                };
+                checkEq(worn + 1 + order.length * EntityExtrasCodec.ITEM_BYTES, frame.capacity(),
+                    "armor: full frame size");
+                for (int i = 0; i < order.length; i++) {
+                    checkEq(adapter.itemHash(order[i]), frame.getLong(worn + 1 + i * EntityExtrasCodec.ITEM_BYTES),
+                        "armor: slot order " + i);
+                }
+                checkEq(1, bridge.refCount(headMeta), "armor: re-encoded head stays refCount 1");
+
+                // 4. Live durability mutation updates summary and replaces worn meta_id without leaking.
+                chestplate.setDamageValue(7);
+                tracker.sync(world, adapter, rt, 4);
+                frame = nextFrame(ring);
+                check(frame != null, "armor: damaged chestplate frame published");
+                int chestOff = worn + 1 + 2 * EntityExtrasCodec.ITEM_BYTES;
+                checkEq(7, frame.getInt(chestOff + PlayerInvSync.PLAYER_SLOT_BYTES + 4),
+                    "armor: worn piece damage follows the live stack");
+                int chestMeta1 = frame.getInt(chestOff + 16);
+                check(ComponentInternBridge.isJvmMetaId(chestMeta1), "armor: damaged chest metaId interned");
+                checkEq(1, bridge.refCount(chestMeta1), "armor: damaged chest pinned once");
+                checkEq(1, bridge.refCount(headMeta), "armor: head still pinned once");
+
+                chestplate.setDamageValue(12);
+                tracker.sync(world, adapter, rt, 5);
+                frame = nextFrame(ring);
+                check(frame != null, "armor: second damage frame published");
+                int chestMeta2 = frame.getInt(chestOff + 16);
+                check(chestMeta2 != chestMeta1, "armor: new damage yields distinct metaId");
+                checkEq(0, bridge.refCount(chestMeta1), "armor: replaced worn metaId released");
+                checkEq(1, bridge.refCount(chestMeta2), "armor: latest worn metaId pinned once");
+
+                // 5. Stripping all slots emits UUID-only record and releases every owned worn meta_id.
+                for (EquipmentSlot slot : EquipmentSlot.VALUES) {
+                    stand.setItemSlot(slot, ItemStack.EMPTY);
+                }
+                tracker.sync(world, adapter, rt, 6);
+                frame = nextFrame(ring);
+                check(frame != null, "armor: stripped frame published");
+                checkEq(item, frame.capacity(), "armor: stripped stand is UUID only");
+                checkEq(EntityExtrasCodec.HAS_UUID, frame.get(mask) & 0xFF, "armor: stripped mask");
+                checkEq(0, bridge.refCount(headMeta), "armor: stripped head released");
+                checkEq(0, bridge.refCount(chestMeta2), "armor: stripped chest released");
+                checkEq(0, bridge.pinnedCount(), "armor: zero pinned after stripping");
+
+                // 6. Burst of 300 unique 1.5 KB player heads stays inside the delta ring and releases cleanly.
+                testHeadBurstStaysInsideDeltaRing(adapter, rt, tracker, level, ring);
+
+                // 7. World reset epoch guard: stale tracker.resetLocal() after onDisconnect keeps new ID 1 pinned.
+                rt.onDisconnect();
+                tracker.resetLocal();
+                ArmorStand epochStand = armorStand(level, 601);
+                epochStand.setItemSlot(EquipmentSlot.HEAD, uniqueHead(601, 40));
+                tracker.sync(List.of(epochStand), adapter, rt, 200);
+                ByteBuffer epochFrame = nextFrame(ring);
+                check(epochFrame != null, "armor: pre-reset frame published");
+                checkEq(1, epochFrame.getInt(item + 17), "armor: pre-reset head got ID 1");
+                while (nextFrame(ring) != null) {
+                    // drain
+                }
+                checkEq(1, bridge.pinnedCount(), "armor: pre-reset head pinned");
+                rt.onDisconnect();
+                byte[] slotBuf = new byte[PlayerInvSync.PLAYER_SLOT_BYTES];
+                ItemStack post = new ItemStack(Items.BREAD);
+                post.set(DataComponents.CUSTOM_NAME, Component.literal("post-reset-armor"));
+                int postId = adapter.putServerPlayerMirrorSlot(99L, 0, post, slotBuf, 0);
+                checkEq(1, postId, "armor: post-reset starts at ID 1");
+                tracker.resetLocal();
+                checkEq(1, bridge.refCount(postId), "armor: stale resetLocal does not drop new ID 1");
+                adapter.uninstall();
+                checkEq(0, bridge.pinnedCount(), "armor: zero pinned after uninstall");
+            } finally {
+                rt.shutdown();
+                deleteRecursive(tmp);
+            }
+        }
+
+        private static void testHeadBurstStaysInsideDeltaRing(
+            Mc264Adapter adapter, HostCoreRuntime rt, Mc264EntityExtras.Tracker tracker, Level level, DualSpscRing ring
+        ) {
+            ComponentInternBridge bridge = rt.componentBridge();
+            long[] tickBytes = new long[1];
+            int[] rejected = new int[1];
+            bridge.setDeltaSink((channel, id, delta, off, len) -> {
+                if (tickBytes[0] + len > HostCoreRuntime.COMPONENT_DELTA_RING_CAPACITY) {
+                    rejected[0]++;
+                    return false;
+                }
+                tickBytes[0] += len;
+                return true;
+            });
+            int stands = 300;
+            List<Entity> lobby = new ArrayList<>();
+            for (int i = 0; i < stands; i++) {
+                ArmorStand stand = armorStand(level, 1000 + i);
+                stand.setItemSlot(EquipmentSlot.HEAD, uniqueHead(1000 + i, 1500));
+                lobby.add(stand);
+            }
+            // Append an unarmored stand after the burst: it must not wait behind the component-delta cap.
+            ArmorStand bare = armorStand(level, 9999);
+            long bareEid = Mc264Adapter.liveEntityId(9999);
+            lobby.add(bare);
+
+            Map<Long, Integer> metaByEntity = new HashMap<>();
+            boolean bareSeenOnTick1 = false;
+            int sent = 0;
+            int ticks = 0;
+            while (metaByEntity.size() < stands && ticks < 40) {
+                ticks++;
+                tickBytes[0] = 0L;
+                tracker.sync(lobby, adapter, rt, 100 + ticks);
+                for (ByteBuffer frame = nextFrame(ring); frame != null; frame = nextFrame(ring)) {
+                    int pos = EntityExtrasCodec.HEADER_BYTES;
+                    for (int r = frame.getInt(8); r > 0; r--) {
+                        long eid = frame.getLong(pos);
+                        byte op = frame.get(pos + 8);
+                        int recMask = frame.get(pos + 9) & 0xFF;
+                        if (op == EntityExtrasCodec.OP_REMOVE) {
+                            pos += EntityExtrasCodec.RECORD_HEADER_BYTES;
+                            continue;
+                        }
+                        if ((recMask & EntityExtrasCodec.HAS_WORN_ITEMS) == 0) {
+                            if (eid == bareEid && ticks == 1) {
+                                bareSeenOnTick1 = true;
+                            }
+                            pos += EntityExtrasCodec.RECORD_HEADER_BYTES + EntityExtrasCodec.UUID_BYTES;
+                            continue;
+                        }
+                        int stack = pos + EntityExtrasCodec.RECORD_HEADER_BYTES + EntityExtrasCodec.UUID_BYTES + 1;
+                        metaByEntity.put(eid, frame.getInt(stack + 16));
+                        sent++;
+                        pos = stack + EntityExtrasCodec.ITEM_BYTES;
+                    }
+                }
+            }
+            check(bareSeenOnTick1, "burst: unarmored entity is not stalled by delta cap");
+            checkEq(stands, metaByEntity.size(), "burst: every stand arrives");
+            checkEq(stands, sent, "burst: each stand is sent once");
+            checkEq(0, rejected[0], "burst: no head overflows the delta ring");
+            check(ticks > 1 && ticks <= 10, "burst: spread over a few ticks, took " + ticks);
+            checkEq(stands, bridge.pinnedCount(), "burst: every mirrored head is pinned once");
+            for (int meta : metaByEntity.values()) {
+                check(ComponentInternBridge.isJvmMetaId(meta), "burst: head keeps a usable metaId");
+                checkEq(1, bridge.refCount(meta), "burst: head refCount is 1");
+            }
+            // Removing all stands releases every owned worn-item reference.
+            tracker.sync(List.of(), adapter, rt, 150);
+            while (nextFrame(ring) != null) {
+                // drain OP_REMOVE frames
+            }
+            checkEq(0, bridge.pinnedCount(), "burst: removing all stands releases every head ref");
+            bridge.setDeltaSink(null);
         }
 
         private static String snbtOf(String customData, boolean[] tooLarge) throws Exception {
