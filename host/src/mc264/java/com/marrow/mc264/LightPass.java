@@ -225,13 +225,9 @@ final class LightPass implements AutoCloseable {
         }
         count = Math.min(count, MAX_LIGHTS);
         sanitizeJoinFlags(lightData, count);
-        int batches = classifyDrawBatches(lightData, count);
+        int batches = drawableBatches(lightData, count, extPasses);
         boolean hasFast = (batches & BATCH_FAST) != 0;
         boolean hasExt = (batches & BATCH_EXT) != 0;
-        if (hasExt && !extPasses.ready()) {
-            skip();
-            return;
-        }
         idle = 0;
         if (dx != 0.0f || dy != 0.0f || dz != 0.0f) {
             for (int at = 0; at < count * LIGHT_BYTES; at += LIGHT_BYTES) {
@@ -431,18 +427,43 @@ final class LightPass implements AutoCloseable {
         int n = Math.max(0, Math.min(count, Math.min(MAX_LIGHTS, data.capacity() / LIGHT_BYTES)));
         int mask = 0;
         for (int i = 0; i < n && mask != (BATCH_FAST | BATCH_EXT); i++) {
-            int bits = readValidTag(data, i);
-            if (bits < 0 || (bits & 0xFF) >= LENS) {
-                continue;
-            }
-            boolean ext = (bits & EXT_MASK) != 0;
-            if (!ext && i + 1 < n) {
-                int next = readValidTag(data, i + 1);
-                ext = next >= 0 && (next & 0xFF) < LENS && (next & FLAG_JOIN) != 0;
-            }
-            mask |= ext ? BATCH_EXT : BATCH_FAST;
+            mask |= batchOf(data, i, n);
         }
         return mask;
+    }
+
+    /** The batch of light {@code i} of {@code n}, or 0 for a lens or an invalid tag. */
+    private static int batchOf(ByteBuffer data, int i, int n) {
+        int bits = readValidTag(data, i);
+        if (bits < 0 || (bits & 0xFF) >= LENS) {
+            return 0;
+        }
+        boolean ext = (bits & EXT_MASK) != 0;
+        if (!ext && i + 1 < n) {
+            int next = readValidTag(data, i + 1);
+            ext = next >= 0 && (next & 0xFF) < LENS && (next & FLAG_JOIN) != 0;
+        }
+        return ext ? BATCH_EXT : BATCH_FAST;
+    }
+
+    /**
+     * The batches to draw this frame. While {@code extended} still compiles, or if it never does, the
+     * lights of {@link #BATCH_EXT} are left out and the others go on. The start of a joined run waits
+     * with the run, so that it does not change its shape later.
+     */
+    static int drawableBatches(ByteBuffer data, int count, Passes extended) {
+        int batches = classifyDrawBatches(data, count);
+        if ((batches & BATCH_EXT) == 0 || extended.readyIfItCompiles()) {
+            return batches;
+        }
+        int n = Math.max(0, Math.min(count, Math.min(MAX_LIGHTS, data.capacity() / LIGHT_BYTES)));
+        for (int i = 0; i < n; i++) {
+            if (batchOf(data, i, n) == BATCH_EXT) {
+                // Shadows are traced for all lights with power, so without this it would thin out those of the others.
+                data.putFloat(i * LIGHT_BYTES + 76, 0.0f);
+            }
+        }
+        return batches & ~BATCH_EXT;
     }
 
     /** Returns {@code true} when any non-lens light in {@code 0..count} needs {@code draw_ext}. */

@@ -33,6 +33,7 @@ final class Passes implements AutoCloseable {
     private final String ubo;
     private final List<Pass> passes = new ArrayList<>();
     private int ready;
+    private boolean failed;
 
     /**
      * @param group the name of the group in the game's log
@@ -106,6 +107,23 @@ final class Passes implements AutoCloseable {
         return ready == passes.size();
     }
 
+    /**
+     * Same as {@link #ready}, for a group that the others can do without: if one of its shaders does not
+     * compile, that is logged once and the group is never ready.
+     */
+    boolean readyIfItCompiles() {
+        if (failed) {
+            return false;
+        }
+        try {
+            return ready();
+        } catch (RuntimeException e) {
+            failed = true;
+            System.err.println("[Marrow] WARN: LIGHT_OPTIONS_OFF: lights with options are not drawn: " + e);
+            return false;
+        }
+    }
+
     static GpuSampler sampler(FilterMode mode) {
         return RenderSystem.getSamplerCache().getClampToEdge(mode);
     }
@@ -134,6 +152,7 @@ final class Passes implements AutoCloseable {
         }
         passes.clear();
         ready = 0;
+        failed = false;
     }
 
     /** One pass and, once it is compiled, its pipeline. */
