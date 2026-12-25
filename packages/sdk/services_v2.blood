@@ -5199,6 +5199,10 @@ pub shareable service WorldWrite {
     /// Merges a bounded SNBT `DataComponentPatch` onto `item_hash`'s default `DataComponentMap`
     /// (for example `blocks_attacks`, `piercing_weapon`, `death_protection`, `equippable`, `max_damage`).
     /// Pass `""` to restore the original defaults; automatically restored on mod clear and server stop.
+    /// Rebinds only the item holder's default map, so updates and restores apply only to newly created
+    /// or reloaded `ItemStack`s. Existing in-memory `ItemStack`s (such as stacks already in an online
+    /// player's inventory) keep the `PatchedDataComponentMap` prototype captured at construction until
+    /// reconstructed or reloaded.
     fn item_set_default_components_snbt(item_hash: u64, snbt: str) -> bool
     /// Triggers a normal Minecraft explosion at `(x, y, z)` in `dim` with blast `power` and
     /// `EXPLODE_*` `flags` (`EXPLODE_BLOCKS`, `EXPLODE_FIRE`, `EXPLODE_DROPS`).
