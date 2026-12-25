@@ -1078,6 +1078,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     ? -1
                     : Mc264ClientVoices.handleSyncCall(this, op, in, inLen, out, outCap);
             }
+            if (com.marrow.hostcore.WorldGenCodec.isWorldGenSyncOp(op)) {
+                return Mc264StagedChunkGen.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
+            }
             if (com.marrow.hostcore.ClientMediaCodec.isCommonSyncOp(op)) {
                 return Mc264Lectern.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
             }
@@ -11212,6 +11215,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         deferredChunkGenWrites.clear();
         deferredChunkGenWriteCount = 0;
         Mc264EntityCombat.resetDeferredLootTables();
+        Mc264SpawnerOps.resetDeferredSpawners();
+        Mc264StagedChunkGen.reset();
         activeChunkGenTarget = null;
         activeChunkGenNotifyClients = false;
         hasPublishedWorldSeed = false;
@@ -11368,12 +11373,35 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     /** Marks chunk-gen tracking active after queuing a deferred {@code HOOK_CHUNK_GEN} write. */
+    boolean activeChunkGenNotifyClients() {
+        return this.activeChunkGenNotifyClients;
+    }
+
+    /** Publishes block facts, registries, world seed, and dimension info before early worldgen hooks. */
+    void ensureWorldGenMetaPublished(MinecraftServer srv, ServerLevel level) {
+        if (srv == null || runtime.isShutdown()) return;
+        if (runtime.isDedicatedServer() && !runtime.isInitialized()) {
+            runtime.ensureServerInitialized();
+        }
+        if (!runtime.isInitialized()) return;
+        publishBlockFactsIfNeeded();
+        publishStaticRegistryIdsIfNeeded();
+        publishDynamicRegistryIdsIfNeeded(srv.registryAccess(), true);
+        if (level != null) {
+            publishWorldSeedIfNeeded(level);
+        }
+        syncServerWorldInfo(srv);
+    }
+
     void markDeferredChunkGenTracked() {
         this.hasTrackedChunkGen = true;
     }
 
     private boolean hasDeferredChunkGenWrites() {
-        return this.deferredChunkGenWriteCount > 0 || Mc264EntityCombat.hasDeferredLootTables();
+        return this.deferredChunkGenWriteCount > 0
+            || Mc264EntityCombat.hasDeferredLootTables()
+            || Mc264SpawnerOps.hasDeferredSpawners()
+            || Mc264StagedChunkGen.hasPendingPoi();
     }
 
     private void flushDeferredChunkGenWritesForChunk(ServerLevel sl, LevelChunk chunk, boolean notifyClients) {
@@ -11390,11 +11418,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         Mc264EntityCombat.flushDeferredLootTablesForChunk(sl, chunk);
+        Mc264SpawnerOps.flushDeferredSpawnersForChunk(sl, chunk);
+        Mc264StagedChunkGen.flushPendingPoiForChunk(sl, chunk);
     }
 
     private void drainDeferredChunkGenWrites(boolean notifyClients) {
         if (deferredChunkGenWriteCount == 0 || deferredChunkGenWrites.isEmpty()) {
             Mc264EntityCombat.drainDeferredLootTables(this);
+            Mc264SpawnerOps.drainDeferredSpawners(this);
+            Mc264StagedChunkGen.drainPendingPoi(this);
             return;
         }
         // Snapshot keys so setBlockState hooks cannot cause ConcurrentModificationException;
@@ -11417,8 +11449,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             deferredChunkGenWriteCount -= writes.size();
             applyDeferredWritesToChunk(lvl, chunk, writes, notifyClients);
             Mc264EntityCombat.flushDeferredLootTablesForChunk(lvl, chunk);
+            Mc264SpawnerOps.flushDeferredSpawnersForChunk(lvl, chunk);
+            Mc264StagedChunkGen.flushPendingPoiForChunk(lvl, chunk);
         }
         Mc264EntityCombat.drainDeferredLootTables(this);
+        Mc264SpawnerOps.drainDeferredSpawners(this);
+        Mc264StagedChunkGen.drainPendingPoi(this);
     }
 
     /**
@@ -11470,6 +11506,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         try {
             runtime.dispatchChunkGen(dim, cx, cz);
         } finally {
+            Mc264StagedChunkGen.finishFullChunkGen(sl, chunk);
             this.activeChunkGenTarget = null;
             this.activeChunkGenNotifyClients = false;
         }

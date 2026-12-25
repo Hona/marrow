@@ -1993,7 +1993,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 70] = [
+        let read_ops: [u32; 73] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2064,8 +2064,11 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_EXPLOSION_TARGETS,
             HC_BLOCK_ENTITIES,
             SYNC_OP_CLIPBOARD_GET,
+            SYNC_OP_SAMPLE_GEN_COLUMNS,
+            SYNC_OP_CHUNK_STRUCTURE_REFS,
+            SYNC_OP_READ_STAGED_BLOCKS,
         ]
-        let mut_ops: [u32; 106] = [
+        let mut_ops: [u32; 110] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2160,6 +2163,10 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_EXPLOSION_REMOVE,
             SYNC_OP_CLIPBOARD_SET,
             SYNC_OP_EXPLODE,
+            SYNC_OP_WRITE_CHUNK_SECTION,
+            SYNC_OP_SET_WORLD_SPAWN,
+            SYNC_OP_STAGED_SET_LOOT_TABLE,
+            SYNC_OP_SET_SPAWNER_ENTITY,
             SYNC_OP_CREATIVE_TAB_SET_STACKS,
             SYNC_OP_CLIENT_SOUND_VOICE,
             SYNC_OP_LOCAL_PLAYER_SET_VELOCITY,

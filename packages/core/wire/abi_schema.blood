@@ -2040,7 +2040,7 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 28u8, "HOOK_CHUNK_NOISE", "", "on_chunk_noise", .Server, ABI_CAP_GEN, .SimOnly, "Worker ChunkBuf stage 1: terrain density/noise fill.")
     as_push_h(mut h, 29u8, "HOOK_CHUNK_SURFACE", "", "on_chunk_surface", .Server, ABI_CAP_GEN, .SimOnly, "Worker ChunkBuf stage 2: surface rule painting.")
     as_push_h(mut h, 30u8, "HOOK_CHUNK_CARVE", "", "on_chunk_carve", .Server, ABI_CAP_GEN, .SimOnly, "Worker ChunkBuf stage 3: cave and canyon carving.")
-    as_push_h(mut h, 31u8, "HOOK_CHUNK_DECORATE", "", "on_chunk_decorate", .Server, ABI_CAP_GEN, .SimOnly, "Worker ChunkBuf stage 4: decoration with 3x3 read-only chunk halo.")
+    as_push_h(mut h, 31u8, "HOOK_CHUNK_DECORATE", "", "on_chunk_decorate", .Server, ABI_CAP_GEN, .Wired, "Staged chunk decoration (RAW_GENERATION and TOP_LAYER_MODIFICATION) on WorldGenRegion.")
     as_push_h(mut h, 32u8, "HOOK_PORTAL_IGNITE", "", "on_portal_ignite", .Server, ABI_CAP_GEN, .SimOnly, "Planar portal frame matcher and dimension transition gate.")
     as_push_h(mut h, 33u8, "HOOK_ENTITY_TICK", "", "on_entity_tick", .Server, ABI_CAP_WORLD_WRITE, .Wired, "EntityWorld AI and projectile tick hook.")
     as_push_h(mut h, 34u8, "HOOK_COMBAT_DAMAGE", "", "on_combat_damage", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Five-stage combat damage pipeline hook using HF_COMBAT_LOOT_MAILBOX.")

@@ -7465,6 +7465,40 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if rc < 8i32 { return 0u32 }
         decode_match_stonecutting_resp(resp[0u64..rc.to_u64()], mut out)
     }
+    fn sample_gen_columns(dim: i32, heightmap_kind: u8, flags: u8, coords_xz: [i32], mut out: [GenColumnSample]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0u32 }
+        if heightmap_kind > GEN_HEIGHTMAP_MAX || (flags & (~GEN_SAMPLE_FLAGS_MASK)) != 0u8 { return 0u32 }
+        if (coords_xz.len() % 2u64) != 0u64 { return 0u32 }
+        let pairs: u64 = coords_xz.len() / 2u64
+        if pairs > GEN_SAMPLE_MAX_COLUMNS { return 0u32 }
+        let n: u64 = if pairs < out.len() { pairs } else { out.len() }
+        if n == 0u64 { return 0u32 }
+        let req_len: u64 = GEN_SAMPLE_REQ_HDR_BYTES + n * 8u64
+        let req: [u8; 2056] = [0u8; 2056]
+        if !encode_sample_gen_columns_req(mut req[0u64..req_len], dim, heightmap_kind, flags, coords_xz, n) {
+            return 0u32
+        }
+        let resp_len: u64 = n * GEN_COLUMN_SAMPLE_BYTES
+        let resp: [u8; 4096] = [0u8; 4096]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_SAMPLE_GEN_COLUMNS, req[0u64..req_len], mut resp[0u64..resp_len])
+        if rc <= 0i32 { return 0u32 }
+        decode_sample_gen_columns_resp(resp[0u64..rc.to_u64()], mut out)
+    }
+    fn chunk_structure_refs(dim: i32, cx: i32, cz: i32, mut out_hashes: [u64]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0u32 }
+        let mo: u64 = if out_hashes.len() < CHUNK_STRUCTURE_REFS_MAX { out_hashes.len() } else { CHUNK_STRUCTURE_REFS_MAX }
+        if mo == 0u64 { return 0u32 }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, cx)
+        wire.put_i32_le(mut req, 8u64, cz)
+        wire.put_u32_le(mut req, 12u64, mo.to_u32())
+        let resp: [u8; 2052] = [0u8; 2052]
+        let cap: u64 = 4u64 + mo * 8u64
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CHUNK_STRUCTURE_REFS, req, mut resp[0u64..cap])
+        if rc < 4i32 { return 0u32 }
+        decode_chunk_structure_refs_resp(resp[0u64..rc.to_u64()], mut out_hashes)
+    }
     fn potion_id(potion_hash: u64) -> Option<str> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || potion_hash == 0u64 { return .None }
         let req: [u8; 8] = [0u8; 8]
@@ -11118,6 +11152,44 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_i32_le(mut req, 20u64, z)
         wire.put_u32_le(mut req, 24u64, mult.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SET_BREAK_SPEED_MULT, req)
+    }
+    fn write_chunk_sections(dim: i32, cx: i32, cz: i32, sec_y: i32, flags: u32, palette: [u32], indices: [u16]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        if (flags & (~SEC_FLAGS_MASK)) != 0u32 || palette.len() > CHUNK_SECTION_MAX_PALETTE || indices.len() != CHUNK_SECTION_VOL {
+            return false
+        }
+        let need: u64 = WRITE_CHUNK_SECTION_HDR_BYTES + palette.len() * 4u64 + WRITE_CHUNK_SECTION_INDICES_BYTES
+        let req: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        if !encode_write_chunk_section_req(mut req.view_of_mut(), dim, cx, cz, sec_y, flags, palette, indices) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_WRITE_CHUNK_SECTIONS, req.view_of())
+    }
+    fn set_spawner_entity(dim: i32, x: i32, y: i32, z: i32, entity_type_id: str, seed: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !is_valid_spawner_entity_id(entity_type_id) {
+            return false
+        }
+        let eb: [u8] = entity_type_id
+        let need: u64 = SET_SPAWNER_ENTITY_REQ_HDR_BYTES + eb.len()
+        let req: [u8; 284] = [0u8; 284]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u64_le(mut req, 16u64, seed)
+        wire.put_u32_le(mut req, 24u64, eb.len().to_u32())
+        let i: u64 = 0u64
+        while i < eb.len() {
+            req[SET_SPAWNER_ENTITY_REQ_HDR_BYTES + i] = eb[i]
+            i += 1u64
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_SPAWNER_ENTITY, req[0u64..need])
+    }
+    fn set_world_spawn(dim: i32, x: i32, y: i32, z: i32, yaw: f32, pitch: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 24] = [0u8; 24]
+        if !encode_set_world_spawn_req(mut req, dim, x, y, z, yaw, pitch) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_WORLD_SPAWN, req)
     }
     fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || fluid_hash == 0u64 || (flags & (~FLUID_PLACE_FLAGS_MASK)) != 0u32 {

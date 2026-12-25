@@ -3599,6 +3599,18 @@ pub shareable service WorldRead {
     /// `canFallInLove()`, `!isInLove()`, tamed for `AbstractHorse`) and, when `item_hash != 0`,
     /// accepts `(item_hash, meta_id)` as breeding food. Server-only.
     fn animal_can_breed_with(entity: ai.EntityId, item_hash: u64, meta_id: u32) -> bool
+    /// Synchronously samples unloaded-chunk terrain heights and noise biomes for up to `GEN_SAMPLE_MAX_COLUMNS`
+    /// (`256`) flat `(x, z)` pairs in `coords_xz` without loading or generating chunks. Uses
+    /// `ChunkGenerator.getFirstFreeHeight` (or `getFirstOccupiedHeight` with `GEN_SAMPLE_FLAG_OCCUPIED`) for
+    /// `heightmap_kind` (`0..=5`, including `HEIGHTMAP_WORLD_SURFACE_WG` and `HEIGHTMAP_OCEAN_FLOOR_WG`) and a
+    /// batch-local `BiomeSource.createCachingResolver`. Writes up to `min(pairs, out.len())` entries and returns
+    /// the count written (`0` on odd `coords_xz`, `pairs > 256`, or invalid args). Server-only (safe in `HOOK_CHUNK_DECORATE`).
+    fn sample_gen_columns(dim: i32, heightmap_kind: u8, flags: u8, coords_xz: [i32], mut out: [GenColumnSample]) -> u32
+    /// Writes sorted, deduplicated `Registries.STRUCTURE` ID hashes (`xxh64("ns:path", 0)`) for every non-empty
+    /// entry in `ChunkAccess.getAllReferences()` for chunk `(dim, cx, cz)`, up to `min(out_hashes.len(), 256)`.
+    /// Reads the active `HOOK_CHUNK_DECORATE` `WorldGenRegion`, active `HOOK_CHUNK_GEN` chunk, or already-loaded
+    /// `LevelChunk` without forcing chunk generation. Returns the count written. Server-only.
+    fn chunk_structure_refs(dim: i32, cx: i32, cz: i32, mut out_hashes: [u64]) -> u32
     /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
     /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64>
@@ -5413,6 +5425,26 @@ pub shareable service WorldWrite {
     /// Marks snapshot indices (from `explosion_targets`) for removal from the active `.ExplosionDetonate`
     /// explosion without shifting indices for subsequent calls or mods. Server-only.
     fn explosion_remove(kind: u8, indices: [u32]) -> bool
+    /// Batch-writes one `16x16x16` `LevelChunkSection` at `(dim, cx, sec_y, cz)` during `HOOK_CHUNK_GEN` or
+    /// `HOOK_CHUNK_DECORATE` without emitting `block_change_ring` records. `indices` must contain exactly
+    /// `4096` entries in `y * 256 + z * 16 + x` order (`CHUNK_SECTION_UNCHANGED = 0xFFFF` leaves the cell
+    /// untouched); `palette` holds up to `4096` block-state IDs. Updates `BlockEntity` entries only for changed
+    /// `EntityBlock` states, primes heightmaps once per modified chunk at stage end (or immediately with
+    /// `SEC_FLAG_PRIME_HEIGHTMAPS_NOW`), and syncs `PoiManager.checkConsistencyWithBlocks` on the server thread
+    /// when `SEC_FLAG_SYNC_POI` is set. Server-only.
+    fn write_chunk_sections(dim: i32, cx: i32, cz: i32, sec_y: i32, flags: u32, palette: [u32], indices: [u16]) -> bool
+    /// Sets the spawned `EntityType` on a `SpawnerBlockEntity` at `(dim, x, y, z)` without requiring `.Admin`
+    /// (accepts no arbitrary NBT). Validates `entity_type_id` against `BuiltInRegistries.ENTITY_TYPE`, requires
+    /// `EntityType.canSummon()`, and rejects `player` and `command_block_minecart`. Safe inside
+    /// `HOOK_CHUNK_DECORATE` (synchronous on the active `ProtoChunk`) and `HOOK_CHUNK_GEN` (queued after
+    /// `set_block`, using `chunk.markUnsaved()` without `setChanged()`). Server-only.
+    fn set_spawner_entity(dim: i32, x: i32, y: i32, z: i32, entity_type_id: str, seed: u64) -> bool
+    /// Sets the global world spawn (`ServerLevel.setRespawnData`) to `(dim, x, y, z, yaw, pitch)`. When called
+    /// inside `.WorldSpawn` (`on_world_spawn`), overrides `MinecraftServer.setInitialSpawn` (`WORLD_SPAWN_INITIAL`,
+    /// skipping vanilla's surface scan) or `PlayerSpawnFinder.findSpawn` (`WORLD_SPAWN_FIND`, returning
+    /// `Vec3.atBottomCenterOf(pos)` in the same dimension without mutating global respawn data). Rejects non-finite
+    /// `yaw`/`pitch` and out-of-bounds positions. Server-only.
+    fn set_world_spawn(dim: i32, x: i32, y: i32, z: i32, yaw: f32, pitch: f32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

@@ -684,6 +684,21 @@ public final class HostCoreRuntime {
     public static final int EXPLOSION_DETONATE_MAGIC = 0x3158_454D;
     public static final int EXPLOSION_DETONATE_VERSION = 1;
 
+    /** 1-based extended hook ID for server-side {@code .WorldSpawn} ({@code on_world_spawn}). */
+    public static final int EXT_HOOK_ID_WORLD_SPAWN = 17;
+    /** Little-endian {@code "MWS1"} magic for {@code .WorldSpawn} mailbox payloads (40 B). */
+    public static final int WORLD_SPAWN_MAGIC = 0x3153_574D;
+    public static final int WORLD_SPAWN_VERSION = 1;
+    /** Spawn override recorded by {@code WorldWrite.set_world_spawn} during {@link #dispatchWorldSpawn}. */
+    public record WorldSpawnResult(int dim, int x, int y, int z, float yaw, float pitch) {}
+    private static final class WorldSpawnScope {
+        final int kind;
+        final int dim;
+        WorldSpawnResult result;
+        WorldSpawnScope(int kind, int dim) { this.kind = kind; this.dim = dim; }
+    }
+    private static final ThreadLocal<WorldSpawnScope> ACTIVE_WORLD_SPAWN = new ThreadLocal<>();
+
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
 
@@ -7740,7 +7755,8 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_ITEM_PICKUP
             || id == EXT_HOOK_ID_ANVIL_EVAL
             || id == EXT_HOOK_ID_FEATURE_PLACE
-            || id == EXT_HOOK_ID_EXPLOSION_DETONATE;
+            || id == EXT_HOOK_ID_EXPLOSION_DETONATE
+            || id == EXT_HOOK_ID_WORLD_SPAWN;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -7884,7 +7900,8 @@ public final class HostCoreRuntime {
                     && hookBit != HostAbi.HOOK_SHUTDOWN
                     && hookBit != HostAbi.HOOK_INIT
                     && hookBit != HostAbi.HOOK_RESIZE
-                    && hookBit != HostAbi.HOOK_WORLD_SAVE)));
+                    && hookBit != HostAbi.HOOK_WORLD_SAVE
+                    && hookBit != HostAbi.HOOK_CHUNK_DECORATE)));
     }
 
     private int dispatchCore(long hookBit) {
@@ -9799,6 +9816,76 @@ public final class HostCoreRuntime {
         return out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
+    /**
+     * Dispatches the server-side {@code .WorldSpawn} extended hook ({@link #EXT_HOOK_ID_WORLD_SPAWN})
+     * for {@code MinecraftServer.setInitialSpawn} or {@code PlayerSpawnFinder.findSpawn}.
+     */
+    public WorldSpawnResult dispatchWorldSpawn(
+        int kind, int flags, int dim, int x, int y, int z, long seed
+    ) {
+        if ((kind != WorldGenCodec.WORLD_SPAWN_INITIAL && kind != WorldGenCodec.WORLD_SPAWN_FIND)
+            || (flags & ~WorldGenCodec.WORLD_SPAWN_FLAGS_MASK) != 0
+            || shutdownDone || !initialized
+            || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return null;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_WORLD_SPAWN", EXT_HOOK_ACTIVE_BIT)) {
+            return null;
+        }
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        WorldSpawnScope scope = new WorldSpawnScope(kind, dim);
+        WorldSpawnScope prev = ACTIVE_WORLD_SPAWN.get();
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return null;
+            }
+            long[] saved = new long[5];
+            for (int i = 0; i < 5; i++) saved[i] = frame.getLong(base + (long) i * 8L);
+            ACTIVE_WORLD_SPAWN.set(scope);
+            try {
+                frame.putInt(base, WORLD_SPAWN_MAGIC);
+                frame.putShort(base + 4L, (short) WORLD_SPAWN_VERSION);
+                frame.putByte(base + 6L, (byte) kind);
+                frame.putByte(base + 7L, (byte) flags);
+                frame.putInt(base + 8L, dim);
+                frame.putInt(base + 12L, x);
+                frame.putInt(base + 16L, y);
+                frame.putInt(base + 20L, z);
+                frame.putLong(base + 24L, seed);
+                frame.putLong(base + 32L, 0L);
+                out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_WORLD_SPAWN));
+            } finally {
+                if (prev != null) ACTIVE_WORLD_SPAWN.set(prev);
+                else ACTIVE_WORLD_SPAWN.remove();
+                for (int i = 0; i < 5; i++) frame.putLong(base + (long) i * 8L, saved[i]);
+            }
+        }
+        drainServerCommands();
+        return out >= 0 ? scope.result : null;
+    }
+
+    /** Returns the active {@code .WorldSpawn} kind on the calling thread, or {@code 0} outside dispatch. */
+    public static int activeWorldSpawnKind() {
+        WorldSpawnScope s = ACTIVE_WORLD_SPAWN.get();
+        return s != null ? s.kind : 0;
+    }
+
+    /** Returns the active {@code .WorldSpawn} dimension ID on the calling thread, or {@code 0}. */
+    public static int activeWorldSpawnDim() {
+        WorldSpawnScope s = ACTIVE_WORLD_SPAWN.get();
+        return s != null ? s.dim : 0;
+    }
+
+    /** Records a spawn override during an active {@link #dispatchWorldSpawn} on the calling thread. */
+    public static boolean setActiveWorldSpawnResult(WorldSpawnResult res) {
+        WorldSpawnScope s = ACTIVE_WORLD_SPAWN.get();
+        if (s == null || res == null) return false;
+        s.result = res;
+        return true;
+    }
+
     /** Truncates a UTF-8 byte array length to {@code <= maxBytes} without splitting a multi-byte sequence. */
     public static int truncateUtf8Len(byte[] utf8, int maxBytes) {
         if (utf8 == null || maxBytes <= 0) return 0;
@@ -10177,6 +10264,66 @@ public final class HostCoreRuntime {
             out = dispatchChunkGenOnPrimaryFrame(dimId, packedChunkPos);
         }
         drainServerCommands();
+        return out;
+    }
+
+    /**
+     * Dispatches staged {@link HostAbi#HOOK_CHUNK_DECORATE} ({@code RAW_GENERATION} or
+     * {@code TOP_LAYER_MODIFICATION}) using the dedicated snapshot {@code HostFrame} under
+     * {@code serverChunkGenLock} so worldgen worker threads never clobber the primary
+     * {@code HostFrame} or race {@link #drainServerCommands()}.
+     */
+    public int dispatchChunkDecorate(int dimId, int cx, int cz, int stage, boolean drainCommands) {
+        if (shutdownDone || !initialized || (activeHooksMask & HostAbi.HOOK_CHUNK_DECORATE) == 0L
+                || skipIfInNativeDispatch("HOOK_CHUNK_DECORATE", HostAbi.HOOK_CHUNK_DECORATE)) {
+            return 0;
+        }
+        long packedChunkPos = (cx & 0xFFFF_FFFFL) | ((cz & 0xFFFF_FFFFL) << 32);
+        byte stageByte = (byte) (stage & 0xFF);
+        int out;
+        synchronized (serverChunkGenLock) {
+            OffHeapRegion snap;
+            synchronized (eventContextLock) {
+                OffHeapRegion frame = this.hostFrame;
+                if (frame == null || shutdownDone || !initialized
+                        || (activeHooksMask & HostAbi.HOOK_CHUNK_DECORATE) == 0L) {
+                    return 0;
+                }
+                snap = ensureServerChunkGenFrame(frame);
+                if (snap != null) {
+                    byte[] scratch = this.serverChunkGenScratch;
+                    frame.getBytes(0L, scratch, 0, scratch.length);
+                    snap.putBytes(0L, scratch, 0, scratch.length);
+                    snap.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                    snap.putLong(HostAbi.HF_COMBAT_LOOT_POS64, packedChunkPos);
+                    snap.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, stageByte);
+                }
+            }
+            if (snap != null) {
+                out = dispatchCoreWithFrame(HostAbi.HOOK_CHUNK_DECORATE, snap);
+            } else {
+                synchronized (eventContextLock) {
+                    OffHeapRegion frame = this.hostFrame;
+                    if (frame == null || shutdownDone) return 0;
+                    int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+                    long prevPos64 = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                    byte prevFlags = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS);
+                    try {
+                        frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                        frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, packedChunkPos);
+                        frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, stageByte);
+                        out = dispatchIfActive(HostAbi.HOOK_CHUNK_DECORATE);
+                    } finally {
+                        frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, prevFlags);
+                        frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos64);
+                        frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+                    }
+                }
+            }
+        }
+        if (drainCommands) {
+            drainServerCommands();
+        }
         return out;
     }
 

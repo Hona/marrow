@@ -279,6 +279,8 @@ public final class SyncOpRegistryTest {
             CombatEntityCodec.COMBAT_ENTITY_SYNC_OP_BASE, CombatEntityCodec.COMBAT_ENTITY_SYNC_OP_END, reflected);
         checkReflectedClass(ClientMediaCodec.class,
             ClientMediaCodec.CLIENT_MEDIA_SYNC_OP_BASE, ClientMediaCodec.CLIENT_MEDIA_SYNC_OP_END, reflected);
+        checkReflectedClass(WorldGenCodec.class,
+            WorldGenCodec.WORLDGEN_SYNC_OP_BASE, WorldGenCodec.WORLDGEN_SYNC_OP_END, reflected);
 
         // 2. Dispatch predicates used by Mc264Adapter are pairwise disjoint across 0..1000.
         for (int op = 0; op <= 1000; op++) {
@@ -294,6 +296,7 @@ public final class SyncOpRegistryTest {
             if (CombatEntityCodec.isCombatEntitySyncOp(op)) hits++;
             if (ClientMediaCodec.isClientSyncOp(op)) hits++;
             if (ClientMediaCodec.isCommonSyncOp(op)) hits++;
+            if (WorldGenCodec.isWorldGenSyncOp(op)) hits++;
             check(hits <= 1, "multiple CFG_HOST_SYNC_CALL dispatch predicates claimed op " + op);
         }
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details routed to playerOps");

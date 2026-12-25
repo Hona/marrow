@@ -71,6 +71,8 @@ public final class Mc264Hooks {
     public static final String MATERIAL_RULES = "com/marrow/mc264/Mc264MaterialRules";
     public static final String BIOME_MODIFIERS = "com/marrow/mc264/Mc264BiomeModifiers";
     public static final String BLOCK_POLISH = "com/marrow/mc264/Mc264BlockPolish";
+    public static final String STAGED_CHUNK_GEN = "com/marrow/mc264/Mc264StagedChunkGen";
+    public static final String WORLD_SPAWN = "com/marrow/mc264/Mc264WorldSpawn";
     public static final String PARTICLES = "com/marrow/mc264/Mc264Particles";
     public static final String REGISTRY_SWAP = "com/marrow/mc264/Mc264RegistrySwap";
     public static final String CLIENT_REGISTRY_SWAP = "com/marrow/mc264/Mc264ClientRegistrySwap";
@@ -262,6 +264,10 @@ public final class Mc264Hooks {
         "net/minecraft/world/level/biome/BiomeSource";
     public static final String CLS_CHUNK_GENERATOR =
         "net/minecraft/world/level/chunk/ChunkGenerator";
+    public static final String CLS_CHUNK_STATUS_TASKS =
+        "net/minecraft/world/level/chunk/status/ChunkStatusTasks";
+    public static final String CLS_PLAYER_SPAWN_FINDER =
+        "net/minecraft/server/level/PlayerSpawnFinder";
     public static final String CLS_SEQUENCE_RULE =
         "net/minecraft/world/level/levelgen/material/rule/SequenceRule";
     public static final String CLS_MATERIAL_RULE_HOLDER =
@@ -553,6 +559,13 @@ public final class Mc264Hooks {
         Map.entry(CLS_SERVER, List.of(
             Hook.head("loadLevel", "()V",
                 ADAPTER, "onBeforeServerLoadLevel", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS),
+            Hook.headVeto("setInitialSpawn",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/storage/ServerLevelData;ZZLnet/minecraft/server/level/progress/LevelLoadListener;)V",
+                WORLD_SPAWN, "onSetInitialSpawn",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/storage/ServerLevelData;ZZ)Z",
+                Arg.aload(0), Arg.aload(1), Arg.iload(2), Arg.iload(3)),
+            Hook.head("prepareLevels", "()V",
+                STAGED_CHUNK_GEN, "onBeforePrepareLevels", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS),
             Hook.tail("loadLevel", "()V",
                 ADAPTER, "onServerLoadLevel", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS),
             Hook.tail("tickServer", "(Ljava/util/function/BooleanSupplier;)V",
@@ -1325,6 +1338,25 @@ public final class Mc264Hooks {
                     "(Lcom/google/common/base/Supplier;)Lcom/google/common/base/Supplier;"),
                 BIOME_REGIONS, "wrapFeaturesPerStep",
                 "(Lcom/google/common/base/Supplier;)Lcom/google/common/base/Supplier;")
+        )),
+        Map.entry(CLS_CHUNK_STATUS_TASKS, List.of(
+            Hook.redirectInvoke(
+                "generateFeatures",
+                "(Lnet/minecraft/world/level/chunk/status/WorldGenContext;Lnet/minecraft/world/level/chunk/status/ChunkStep;Lnet/minecraft/util/StaticCache2D;Lnet/minecraft/world/level/chunk/ChunkAccess;)Ljava/util/concurrent/CompletableFuture;",
+                InvokeMatch.first(
+                    CLS_CHUNK_GENERATOR,
+                    "applyBiomeDecoration",
+                    "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkAccess;Lnet/minecraft/world/level/StructureManager;)V"),
+                STAGED_CHUNK_GEN, "onGenerateFeaturesApplyBiomeDecoration",
+                "(Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkAccess;Lnet/minecraft/world/level/StructureManager;)V")
+        )),
+        Map.entry(CLS_PLAYER_SPAWN_FINDER, List.of(
+            Hook.headOverrideRef(
+                "findSpawn",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)Ljava/util/concurrent/CompletableFuture;",
+                WORLD_SPAWN, "onFindSpawn",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)Ljava/util/concurrent/CompletableFuture;",
+                Arg.aload(0), Arg.aload(1))
         )),
         Map.entry(CLS_SEQUENCE_RULE, List.of(
             Hook.headOverrideRef(

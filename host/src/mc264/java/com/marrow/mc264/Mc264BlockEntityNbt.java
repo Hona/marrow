@@ -231,7 +231,8 @@ public final class Mc264BlockEntityNbt {
         if (outCap < 16) return HostCallCodec.HC_ERR_TOO_SMALL;
         if (ad == null) return replyNbtHdr(out, HostCallCodec.BE_NBT_ERR_UNAVAILABLE, 0L);
         MinecraftServer srv = ad.server();
-        if (srv == null || !srv.isSameThread()) {
+        boolean inStaged = Mc264StagedChunkGen.active() != null;
+        if (srv == null || (!srv.isSameThread() && !inStaged)) {
             return replyNbtHdr(out, HostCallCodec.BE_NBT_ERR_UNAVAILABLE, 0L);
         }
         int dim = HostCallCodec.getLe32(in, 0);
@@ -248,13 +249,18 @@ public final class Mc264BlockEntityNbt {
         int maxCopy = Math.min(Math.min(want, SYNC_CHUNK_MAX), outCap - 16);
         if (offset == 0) {
             readSnapBytes = null;
-            ServerLevel lvl = ad.levelForDim(dim);
+            ServerLevel lvl = Mc264StagedChunkGen.resolveLevel(ad, dim);
             if (lvl == null) return replyNbtHdr(out, HostCallCodec.BE_NBT_ERR_UNAVAILABLE, 0L);
             BlockPos pos = new BlockPos(x, y, z);
-            if (!lvl.isInValidBounds(pos) || !lvl.hasChunk(x >> 4, z >> 4)) {
+            if (!lvl.isInValidBounds(pos)) {
                 return replyNbtHdr(out, HostCallCodec.BE_NBT_ERR_UNAVAILABLE, 0L);
             }
-            BlockEntity be = lvl.getBlockEntity(pos);
+            net.minecraft.world.level.chunk.ChunkAccess ca =
+                Mc264StagedChunkGen.resolveReadableChunk(ad, lvl, x >> 4, z >> 4);
+            if (ca == null) {
+                return replyNbtHdr(out, HostCallCodec.BE_NBT_ERR_UNAVAILABLE, 0L);
+            }
+            BlockEntity be = Mc264StagedChunkGen.getOrCreateBlockEntity(ca, pos);
             if (be == null) return replyNbtHdr(out, HostCallCodec.BE_NBT_ERR_UNAVAILABLE, 0L);
             if (be.getType().onlyOpCanSetNbt() && (flags & HostCallCodec.BE_NBT_ALLOW_OPERATOR) == 0) {
                 return replyNbtHdr(out, HostCallCodec.BE_NBT_ERR_UNAVAILABLE, 0L);
@@ -319,7 +325,8 @@ public final class Mc264BlockEntityNbt {
         if (inLen < 28) return HostCallCodec.HC_ERR_BAD_ARG;
         if (ad == null) return replyBool(out, outCap, false);
         MinecraftServer srv = ad.server();
-        if (srv == null || !srv.isSameThread()) return replyBool(out, outCap, false);
+        boolean inStaged = Mc264StagedChunkGen.active() != null;
+        if (srv == null || (!srv.isSameThread() && !inStaged)) return replyBool(out, outCap, false);
         int dim = HostCallCodec.getLe32(in, 0);
         int x = HostCallCodec.getLe32(in, 4);
         int y = HostCallCodec.getLe32(in, 8);
@@ -361,13 +368,20 @@ public final class Mc264BlockEntityNbt {
             payload = writeBuf;
             clearWriteBuf();
         }
-        ServerLevel lvl = ad.levelForDim(dim);
+        ServerLevel lvl = Mc264StagedChunkGen.resolveLevel(ad, dim);
         if (lvl == null) return replyBool(out, outCap, false);
         BlockPos pos = new BlockPos(x, y, z);
-        if (!lvl.isInValidBounds(pos) || !lvl.hasChunk(x >> 4, z >> 4)) {
+        if (!lvl.isInValidBounds(pos)) {
             return replyBool(out, outCap, false);
         }
-        BlockEntity be = lvl.getBlockEntity(pos);
+        boolean inChunkGen = Mc264StagedChunkGen.isInChunkGen(ad);
+        net.minecraft.world.level.chunk.ChunkAccess ca = inStaged
+            ? Mc264StagedChunkGen.resolveWritableChunk(ad, lvl, x >> 4, z >> 4)
+            : Mc264StagedChunkGen.resolveReadableChunk(ad, lvl, x >> 4, z >> 4);
+        if (ca == null) {
+            return replyBool(out, outCap, false);
+        }
+        BlockEntity be = Mc264StagedChunkGen.getOrCreateBlockEntity(ca, pos);
         if (be == null) return replyBool(out, outCap, false);
         if (be.getType().onlyOpCanSetNbt() && (flags & HostCallCodec.BE_NBT_ALLOW_OPERATOR) == 0) {
             return replyBool(out, outCap, false);
@@ -398,9 +412,16 @@ public final class Mc264BlockEntityNbt {
             } else {
                 be.loadCustomOnly(vi);
             }
-            be.setChanged();
-            BlockState state = lvl.getBlockState(pos);
-            lvl.sendBlockUpdated(pos, state, state, Block.UPDATE_ALL);
+            if (inChunkGen) {
+                ca.markUnsaved();
+                if (ca instanceof net.minecraft.world.level.chunk.LevelChunk && srv.isSameThread()) {
+                    Mc264Adapter.onBlockEntityChanged(lvl, pos, be.getBlockState());
+                }
+            } else {
+                be.setChanged();
+                BlockState state = ca.getBlockState(pos);
+                lvl.sendBlockUpdated(pos, state, state, Block.UPDATE_ALL);
+            }
             return replyBool(out, outCap, true);
         } catch (RuntimeException e) {
             return replyBool(out, outCap, false);

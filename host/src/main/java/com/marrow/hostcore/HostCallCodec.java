@@ -28,7 +28,8 @@ public final class HostCallCodec {
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
     //   500..599 CombatEntityCodec  (500..510 cooking/default-snbt/explode/projectiles/attack-strength/start-use/anvil/use-state/potions, 511..516 entity-save-nbt/tick-be/entity-flags/entity-target/air-supply/break-speed-mult; 517..599 reserved for entity/combat/projectile/brewing ops)
     //   600..699 ClientMediaCodec   (600..610 client media/capture/canvas/potion tint/narrate; 650..651 lectern get/set; rest reserved)
-    //   700+     Unassigned (allocate a new 100-wide block here before adding constants)
+    //   700..799 WorldGenCodec      (700..706 staged chunk-gen, column sampling, structure refs, world spawn, staged reads/loot/spawner; 707..799 reserved)
+    //   800+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
     public static final int HC_BLOCK_OPS_END = 199;
     public static final int HC_BLOCK_PLACEMENT_STATE = 101;

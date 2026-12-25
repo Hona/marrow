@@ -2337,6 +2337,7 @@ priv fn rt_is_server_hook(hook_bit: u64) -> bool {
     }
     hook_bit == wire.HOOK_SERVER_TICK
         || hook_bit == wire.HOOK_CHUNK_GEN
+        || hook_bit == wire.HOOK_CHUNK_DECORATE
         || hook_bit == wire.HOOK_BLOCK_PLACE
         || hook_bit == wire.HOOK_BLOCK_BREAK
         || hook_bit == wire.HOOK_BLOCK_INTERACT
@@ -2795,7 +2796,7 @@ priv fn rt_event_from_frame(
         } else if ctx.flags == 0u32 && mb_flags != 0u32 {
             ctx.flags = mb_flags
         }
-    } else if hook_bit == wire.HOOK_CHUNK_GEN {
+    } else if hook_bit == wire.HOOK_CHUNK_GEN || hook_bit == wire.HOOK_CHUNK_DECORATE {
         // Unconditionally unpack (cx, cz) so chunk (0, 0) never falls back to HF_PLAYER_BLOCK_POS.
         let packed_chunk: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_POS64)
         let cx: i32 = rt_u32_bits_to_i32((packed_chunk & 0xFFFF_FFFFu64).to_u32())
@@ -2805,6 +2806,11 @@ priv fn rt_event_from_frame(
         ctx.x = if cx >= -134_217_728i32 && cx <= 134_217_727i32 { cx * 16i32 } else { 0i32 }
         ctx.y = 0i32
         ctx.z = if cz >= -134_217_728i32 && cz <= 134_217_727i32 { cz * 16i32 } else { 0i32 }
+        ctx.flags = if hook_bit == wire.HOOK_CHUNK_DECORATE {
+            frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32()
+        } else {
+            marrow.CHUNK_STAGE_FULL.to_u32()
+        }
     } else if hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || hook_bit == wire.HOOK_HUD_PHASE || hook_bit == wire.HOOK_DEBUG_KEY || hook_bit == wire.HOOK_SCREEN_LIFECYCLE {
         ctx.flags = 0u32
         ctx.hand = 0u8
@@ -8187,6 +8193,12 @@ priv fn rt_dispatch_ext_hook_with_core(
             .Some(ev) => .Some(marrow.explosion_detonate_event_context(ev)),
             .None => .None,
         }
+    } else if ext_id == wire.EXT_HOOK_ID_WORLD_SPAWN {
+        let wmbox: [u8] = core.frame.bytes[wire.HF_COMBAT_LOOT_MAILBOX..(wire.HF_COMBAT_LOOT_MAILBOX + wire.WORLD_SPAWN_BYTES)]
+        match marrow.decode_world_spawn_event(wmbox) {
+            .Some(ev) => .Some(marrow.world_spawn_event_context(ev)),
+            .None => .None,
+        }
     } else {
         .None
     }
@@ -11367,6 +11379,7 @@ priv const RT_HOST_FRAME_BASE_BYTES: u64 = wire.HF_PER_MOD_US_TOP32
 priv fn rt_hook_reads_combat_mailbox(hook_bit: u64) -> bool {
     wire.is_ext_hook_dispatch(hook_bit)
         || hook_bit == wire.HOOK_CHUNK_GEN
+        || hook_bit == wire.HOOK_CHUNK_DECORATE
         || hook_bit == wire.HOOK_CLIENT_COMMAND
         || rt_is_frame_event_hook(hook_bit)
         || rt_server_event_kind_for_hook(hook_bit) != 0u16
@@ -11558,6 +11571,7 @@ priv fn rt_dispatch_pre_core(
         && hook_bit != wire.HOOK_WORLD_SAVE
         && hook_bit != wire.HOOK_INIT
         && hook_bit != wire.HOOK_RESIZE
+        && hook_bit != wire.HOOK_CHUNK_DECORATE
     if is_ingest_tick_hook || is_chunk_gen_ingest || allow_non_tick_ingest {
         let ingest_addr: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_MAIN_CHUNK_BUF_ADDR)
         let should_drain_ingest: bool = if ingest_addr == 0u64 {
@@ -12917,7 +12931,7 @@ priv fn rt_dispatch_boxed(
         out_flags = out_flags | rt_dispatch_hud_post(mut core_sl[0u64], hud_ph, h_flags, bh, uh, frame_addr, t_start)
         rt_box_put<RuntimeCore>(ch, move core_bx)
         dyn_dispatched = true
-    } else if hook_bit == wire.HOOK_CHUNK_GEN {
+    } else if hook_bit == wire.HOOK_CHUNK_GEN || hook_bit == wire.HOOK_CHUNK_DECORATE {
         let want_dyn: bool = {
             let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
             defer rt_box_put<RuntimeCore>(ch, move core_bx)

@@ -3823,6 +3823,8 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
         if rt_in_feature_place(b_sl2[0u64]) {
             rtw_feature_get_block(b_sl2[0u64], dim, x, y, z)
+        } else if rt_in_chunk_decorate_live(b_sl2[0u64]) {
+            rtw_read_staged_block(b_sl2[0u64], dim, x, y, z)
         } else {
             rtw_get_block(b_sl2[0u64], dim, x, y, z)
         }
@@ -5477,6 +5479,8 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl42: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx42)
         if rt_in_feature_place(b_sl42[0u64]) {
             rtw_feature_get_block(b_sl42[0u64], dim, x, y, z)
+        } else if rt_in_chunk_decorate_live(b_sl42[0u64]) {
+            rtw_read_staged_block(b_sl42[0u64], dim, x, y, z)
         } else {
             rtw_get_block(b_sl42[0u64], dim, x, y, z)
         }
@@ -5705,6 +5709,9 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_in_chunk_decorate_live(b_sl[0u64]) {
+            return rtw_read_staged_blocks(b_sl[0u64], dim, x, y, z, size_x, size_y, size_z, mut out)
+        }
         rtw_get_blocks(b_sl[0u64], dim, x, y, z, size_x, size_y, size_z, mut out)
     }
     fn player_item_details(player_id: u32, slot: u16) -> Option<marrow.ItemDetails> {
@@ -6163,6 +6170,20 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_save_nbt(b_sl[0u64], entity, flags, mut out)
+    }
+    fn sample_gen_columns(dim: i32, heightmap_kind: u8, flags: u8, coords_xz: [i32], mut out: [marrow.GenColumnSample]) -> u32 {
+        if h == 0u64 { return 0u32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_sample_gen_columns(b_sl[0u64], dim, heightmap_kind, flags, coords_xz, mut out)
+    }
+    fn chunk_structure_refs(dim: i32, cx: i32, cz: i32, mut out_hashes: [u64]) -> u32 {
+        if h == 0u64 { return 0u32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_chunk_structure_refs(b_sl[0u64], dim, cx, cz, mut out_hashes)
     }
     fn fluid_to_block(fluid_hash: u64) -> Option<u32> {
         if h == 0u64 { return .None }
@@ -8117,6 +8138,27 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_apply_bonemeal_ex(mut b_sl[0u64], dim, x, y, z, flags)
+    }
+    fn write_chunk_sections(dim: i32, cx: i32, cz: i32, sec_y: i32, flags: u32, palette: [u32], indices: [u16]) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_write_chunk_sections(mut b_sl[0u64], dim, cx, cz, sec_y, flags, palette, indices)
+    }
+    fn set_spawner_entity(dim: i32, x: i32, y: i32, z: i32, entity_type_id: str, seed: u64) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_set_spawner_entity(mut b_sl[0u64], dim, x, y, z, entity_type_id, seed)
+    }
+    fn set_world_spawn(dim: i32, x: i32, y: i32, z: i32, yaw: f32, pitch: f32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_set_world_spawn(mut b_sl[0u64], dim, x, y, z, yaw, pitch)
     }
     fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {
         if h == 0u64 { return marrow.FLUID_PLACE_FAILED }

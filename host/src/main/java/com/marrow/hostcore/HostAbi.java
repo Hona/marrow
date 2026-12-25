@@ -728,7 +728,7 @@ public final class HostAbi {
     /** Bitmask of hooks dispatched on the Server domain. */
     public static final long HOOK_DOMAIN_SERVER_MASK = 0x005B00BFF7F03C08L;
     /** Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long HOOK_WIRED_MASK = 0x00FFFFFE0FF07FFFL;
+    public static final long HOOK_WIRED_MASK = 0x00FFFFFE8FF07FFFL;
     /** Lifecycle hook fired once after runtime initialization. */
     public static final long HOOK_INIT = 1L << 0;
     /** Lifecycle hook fired once before runtime shutdown. */
@@ -791,7 +791,7 @@ public final class HostAbi {
     public static final long HOOK_CHUNK_SURFACE = 1L << 29;
     /** Worker ChunkBuf stage 3: cave and canyon carving. */
     public static final long HOOK_CHUNK_CARVE = 1L << 30;
-    /** Worker ChunkBuf stage 4: decoration with 3x3 read-only chunk halo. */
+    /** Staged chunk decoration (RAW_GENERATION and TOP_LAYER_MODIFICATION) on WorldGenRegion. */
     public static final long HOOK_CHUNK_DECORATE = 1L << 31;
     /** Planar portal frame matcher and dimension transition gate. */
     public static final long HOOK_PORTAL_IGNITE = 1L << 32;

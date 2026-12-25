@@ -1,0 +1,683 @@
+namespace marrow
+
+// Pillar T PR 2 SDK constants, typed events, zero-allocation wire codecs, and `SimHost` state for:
+//   - Staged `HOOK_CHUNK_DECORATE` (`CHUNK_STAGE_*`, `chunk_gen_stage`)
+//   - `WorldWrite.write_chunk_sections` (`OP_WW_WRITE_CHUNK_SECTIONS`)
+//   - `WorldRead.sample_gen_columns` (`OP_WR_SAMPLE_GEN_COLUMNS`)
+//   - `WorldWrite.set_spawner_entity` (`OP_WW_SET_SPAWNER_ENTITY`)
+//   - `WorldWrite.set_world_spawn` (`OP_WW_SET_WORLD_SPAWN`) + `.WorldSpawn` (`MWS1`, `EXT_HOOK_ID_WORLD_SPAWN = 17`)
+//   - `WorldRead.chunk_structure_refs` (`OP_WR_CHUNK_STRUCTURE_REFS`)
+
+/// Chunk-generation stage for `HOOK_CHUNK_GEN` (`ChunkStatusTasks.full`, post-decoration).
+pub const CHUNK_STAGE_FULL: u8 = 0u8
+/// Chunk-generation stage for `HOOK_CHUNK_DECORATE` at the head of `ChunkGenerator.applyBiomeDecoration` (`RAW_GENERATION`).
+pub const CHUNK_STAGE_RAW_GEN: u8 = 1u8
+/// Chunk-generation stage for `HOOK_CHUNK_DECORATE` at the tail of `ChunkGenerator.applyBiomeDecoration` (`TOP_LAYER_MODIFICATION`).
+pub const CHUNK_STAGE_TOP_LAYER: u8 = 2u8
+/// Bitmask extracting `CHUNK_STAGE_*` from `EventContext.flags` during `HOOK_CHUNK_GEN` / `HOOK_CHUNK_DECORATE`.
+pub const CHUNK_STAGE_MASK: u32 = 0xFFu32
+
+/// Number of block cells in one `16x16x16` chunk section (`y * 256 + z * 16 + x`).
+pub const CHUNK_SECTION_VOL: u64 = 4096u64
+/// Sentinel palette index in `WorldWrite.write_chunk_sections` leaving the existing block untouched.
+pub const CHUNK_SECTION_UNCHANGED: u16 = 0xFFFFu16
+/// Maximum palette entries accepted by `WorldWrite.write_chunk_sections`.
+pub const CHUNK_SECTION_MAX_PALETTE: u64 = 4096u64
+/// Fixed header byte length of an `OP_WW_WRITE_CHUNK_SECTIONS` request (`dim, cx, cz, sec_y, flags, palette_len`).
+pub const WRITE_CHUNK_SECTION_HDR_BYTES: u64 = 24u64
+/// Byte length of the `4096` little-endian `u16` indices in `OP_WW_WRITE_CHUNK_SECTIONS`.
+pub const WRITE_CHUNK_SECTION_INDICES_BYTES: u64 = 8192u64
+/// `WorldWrite.write_chunk_sections` flag: sync `PoiManager.checkConsistencyWithBlocks` for this section on the server thread.
+pub const SEC_FLAG_SYNC_POI: u32 = 1u32 << 0u32
+/// `WorldWrite.write_chunk_sections` flag: call `Heightmap.primeHeightmaps` immediately instead of deferring to stage end.
+pub const SEC_FLAG_PRIME_HEIGHTMAPS_NOW: u32 = 1u32 << 1u32
+/// Bitmask of all valid `WorldWrite.write_chunk_sections` `SEC_FLAG_*` bits.
+pub const SEC_FLAGS_MASK: u32 = SEC_FLAG_SYNC_POI | SEC_FLAG_PRIME_HEIGHTMAPS_NOW
+
+/// `WorldRead.sample_gen_columns` heightmap kind matching `Heightmap.Types.WORLD_SURFACE_WG`.
+pub const HEIGHTMAP_WORLD_SURFACE_WG: u8 = 4u8
+/// `WorldRead.sample_gen_columns` heightmap kind matching `Heightmap.Types.OCEAN_FLOOR_WG`.
+pub const HEIGHTMAP_OCEAN_FLOOR_WG: u8 = 5u8
+/// Highest valid `heightmap_kind` for `WorldRead.sample_gen_columns` (`0..=5`).
+pub const GEN_HEIGHTMAP_MAX: u8 = HEIGHTMAP_OCEAN_FLOOR_WG
+
+/// `WorldRead.sample_gen_columns` flag: skip `ChunkGenerator` height evaluation (sets `height = sea_level`).
+pub const GEN_SAMPLE_FLAG_SKIP_HEIGHT: u8 = 1u8 << 0u8
+/// `WorldRead.sample_gen_columns` flag: skip `NoiseBiomeResolver.getNoiseBiome` (sets `biome_hash = 0`).
+pub const GEN_SAMPLE_FLAG_SKIP_BIOME: u8 = 1u8 << 1u8
+/// `WorldRead.sample_gen_columns` flag: call `getFirstOccupiedHeight` instead of `getFirstFreeHeight`.
+pub const GEN_SAMPLE_FLAG_OCCUPIED: u8 = 1u8 << 2u8
+/// Bitmask of all valid `GEN_SAMPLE_FLAG_*` bits.
+pub const GEN_SAMPLE_FLAGS_MASK: u8 = GEN_SAMPLE_FLAG_SKIP_HEIGHT | GEN_SAMPLE_FLAG_SKIP_BIOME | GEN_SAMPLE_FLAG_OCCUPIED
+/// Maximum `(x, z)` column pairs accepted by one `WorldRead.sample_gen_columns` call.
+pub const GEN_SAMPLE_MAX_COLUMNS: u64 = 256u64
+/// Fixed header byte length of an `OP_WR_SAMPLE_GEN_COLUMNS` request (`dim:i32, kind:u8, flags:u8, count:u16`).
+pub const GEN_SAMPLE_REQ_HDR_BYTES: u64 = 8u64
+/// Byte stride of one encoded `GenColumnSample` (`height:i32, sea_level:i32, biome_hash:u64`).
+pub const GEN_COLUMN_SAMPLE_BYTES: u64 = 16u64
+
+/// Maximum structure ID hashes returned by one `WorldRead.chunk_structure_refs` call.
+pub const CHUNK_STRUCTURE_REFS_MAX: u64 = 256u64
+/// Fixed byte length of an `OP_WR_CHUNK_STRUCTURE_REFS` request (`dim:i32, cx:i32, cz:i32, max_out:u32`).
+pub const CHUNK_STRUCTURE_REFS_REQ_BYTES: u64 = 16u64
+
+/// Maximum UTF-8 byte length of `entity_type_id` in `WorldWrite.set_spawner_entity`.
+pub const SPAWNER_ENTITY_ID_MAX_BYTES: u64 = 256u64
+/// Fixed header byte length of an `OP_WW_SET_SPAWNER_ENTITY` request (`dim, x, y, z, seed:u64, slen:u32`).
+pub const SET_SPAWNER_ENTITY_REQ_HDR_BYTES: u64 = 28u64
+
+/// Fixed byte length of an `OP_WW_SET_WORLD_SPAWN` request (`dim, x, y, z, yaw:f32, pitch:f32`).
+pub const SET_WORLD_SPAWN_REQ_BYTES: u64 = 24u64
+
+/// `WorldSpawnEvent.kind`: fired at the head of `MinecraftServer.setInitialSpawn` on newly created worlds.
+pub const WORLD_SPAWN_INITIAL: u8 = 1u8
+/// `WorldSpawnEvent.kind`: fired at the head of `PlayerSpawnFinder.findSpawn` before vanilla scans the surface.
+pub const WORLD_SPAWN_FIND: u8 = 2u8
+/// `WorldSpawnEvent.flags` bit 0: `bonusChest` is enabled (`WORLD_SPAWN_INITIAL`).
+pub const WORLD_SPAWN_FLAG_BONUS_CHEST: u8 = 1u8 << 0u8
+/// `WorldSpawnEvent.flags` bit 1: `debugWorld` is `true` (`WORLD_SPAWN_INITIAL`).
+pub const WORLD_SPAWN_FLAG_DEBUG_WORLD: u8 = 1u8 << 1u8
+/// Bitmask of all valid `WORLD_SPAWN_FLAG_*` bits.
+pub const WORLD_SPAWN_FLAGS_MASK: u8 = WORLD_SPAWN_FLAG_BONUS_CHEST | WORLD_SPAWN_FLAG_DEBUG_WORLD
+/// Fixed little-endian byte size of one `MWS1` `.WorldSpawn` mailbox payload (`40` bytes).
+pub const WORLD_SPAWN_EVENT_BYTES: u64 = wire.WORLD_SPAWN_BYTES
+
+/// One unloaded-chunk terrain height and noise-biome sample returned by `WorldRead.sample_gen_columns` (16 B LE).
+@derive(Copy, Eq)
+pub struct GenColumnSample {
+    /// Sampled `getFirstFreeHeight` (or `getFirstOccupiedHeight` with `GEN_SAMPLE_FLAG_OCCUPIED`, or `sea_level` when skipped).
+    pub height: i32
+    /// `ChunkGenerator.getSeaLevel()` for the queried dimension.
+    pub sea_level: i32
+    /// Canonical `xxh64("ns:path", 0)` of the sampled noise biome (`0` when skipped or unbound).
+    pub biome_hash: u64
+}
+
+/// Returns a zeroed `GenColumnSample`.
+@budget(max_heap_allocs: 0)
+pub fn gen_column_sample_empty() -> GenColumnSample {
+    GenColumnSample { height: 0i32, sea_level: 0i32, biome_hash: 0u64 }
+}
+
+/// Typed server-side event passed to `pub fn on_world_spawn(ev: marrow.WorldSpawnEvent)`.
+@derive(Copy, Eq)
+pub struct WorldSpawnEvent {
+    /// Sub-event kind: `WORLD_SPAWN_INITIAL` (`1`) or `WORLD_SPAWN_FIND` (`2`).
+    pub kind: u8
+    /// `WORLD_SPAWN_FLAG_*` bitmask.
+    pub flags: u8
+    /// Target dimension ID.
+    pub dim: i32
+    /// Candidate block X (generator origin `+ 8` for `INITIAL`, input `BlockPos.x` for `FIND`).
+    pub x: i32
+    /// Candidate block Y (`getSpawnHeight` for `INITIAL`, input `BlockPos.y` for `FIND`).
+    pub y: i32
+    /// Candidate block Z (generator origin `+ 8` for `INITIAL`, input `BlockPos.z` for `FIND`).
+    pub z: i32
+    /// World generation seed (`ServerLevel.getSeed()`).
+    pub seed: u64
+}
+
+/// Extracts the `CHUNK_STAGE_*` ordinal (`0` full, `1` raw_gen, `2` top_layer) from `ev.flags`.
+@budget(max_heap_allocs: 0)
+pub fn chunk_gen_stage(ev: EventContext) -> u8 {
+    (ev.flags & CHUNK_STAGE_MASK).to_u8()
+}
+
+/// Encodes a `WorldSpawnEvent` into a 40-byte little-endian `MWS1` v1 payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_world_spawn_event(mut dst: [u8], ev: WorldSpawnEvent) -> bool {
+    if dst.len() < WORLD_SPAWN_EVENT_BYTES { return false }
+    if ev.kind != WORLD_SPAWN_INITIAL && ev.kind != WORLD_SPAWN_FIND { return false }
+    if (ev.flags & (~WORLD_SPAWN_FLAGS_MASK)) != 0u8 { return false }
+    wire.put_u32_le(mut dst, 0u64, wire.WORLD_SPAWN_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.WORLD_SPAWN_VERSION)
+    dst[6u64] = ev.kind
+    dst[7u64] = ev.flags
+    wire.put_i32_le(mut dst, 8u64, ev.dim)
+    wire.put_i32_le(mut dst, 12u64, ev.x)
+    wire.put_i32_le(mut dst, 16u64, ev.y)
+    wire.put_i32_le(mut dst, 20u64, ev.z)
+    wire.put_u64_le(mut dst, 24u64, ev.seed)
+    wire.put_u64_le(mut dst, 32u64, 0u64)
+    true
+}
+
+/// Decodes and validates a 40-byte little-endian `MWS1` v1 `WorldSpawnEvent`.
+@budget(max_heap_allocs: 0)
+pub fn decode_world_spawn_event(src: [u8]) -> Option<WorldSpawnEvent> {
+    if src.len() < WORLD_SPAWN_EVENT_BYTES { return .None }
+    if wire.get_u32_le(src, 0u64) != wire.WORLD_SPAWN_MAGIC { return .None }
+    if wire.get_u16_le(src, 4u64) != wire.WORLD_SPAWN_VERSION { return .None }
+    let kind: u8 = src[6u64]
+    let flags: u8 = src[7u64]
+    if kind != WORLD_SPAWN_INITIAL && kind != WORLD_SPAWN_FIND { return .None }
+    if (flags & (~WORLD_SPAWN_FLAGS_MASK)) != 0u8 { return .None }
+    if wire.get_u64_le(src, 32u64) != 0u64 { return .None }
+    .Some(WorldSpawnEvent {
+        kind,
+        flags,
+        dim: wire.get_i32_le(src, 8u64),
+        x: wire.get_i32_le(src, 12u64),
+        y: wire.get_i32_le(src, 16u64),
+        z: wire.get_i32_le(src, 20u64),
+        seed: wire.get_u64_le(src, 24u64),
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_world_spawn` runs.
+@budget(max_heap_allocs: 0)
+pub fn world_spawn_event_context(ev: WorldSpawnEvent) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_WORLD_SPAWN.to_u16()
+    ctx.dim = ev.dim
+    ctx.x = ev.x
+    ctx.y = ev.y
+    ctx.z = ev.z
+    ctx.cx = ev.x >> 4i32
+    ctx.cz = ev.z >> 4i32
+    ctx.flags = ev.kind.to_u32() | (ev.flags.to_u32() << 8u32)
+    ctx
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wg_is_id_ns_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wg_is_id_path_byte(b: u8) -> bool {
+    wg_is_id_ns_byte(b) || b == '/'
+}
+
+/// Validates a `WorldWrite.set_spawner_entity` `entity_type_id` string for Minecraft `Identifier` syntax
+/// and rejects `player` and `command_block_minecart` (with or without the `minecraft:` prefix).
+/// The live host also checks `BuiltInRegistries.ENTITY_TYPE` membership and `EntityType.canSummon()`.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_spawner_entity_id(entity_type_id: str) -> bool {
+    let raw: [u8] = entity_type_id
+    if raw.len() == 0u64 || raw.len() > SPAWNER_ENTITY_ID_MAX_BYTES { return false }
+    if entity_type_id == "player"
+        || entity_type_id == "minecraft:player"
+        || entity_type_id == "command_block_minecart"
+        || entity_type_id == "minecraft:command_block_minecart" {
+        return false
+    }
+    let colon: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == ':' {
+            if colon != std.u64.MAX || i == 0u64 || i + 1u64 == raw.len() { return false }
+            colon = i
+        } else if colon == std.u64.MAX {
+            if !wg_is_id_path_byte(b) { return false }
+        } else {
+            if !wg_is_id_path_byte(b) { return false }
+        }
+        i += 1u64
+    }
+    if colon != std.u64.MAX {
+        let j: u64 = 0u64
+        while j < colon {
+            if !wg_is_id_ns_byte(raw[j]) { return false }
+            j += 1u64
+        }
+    }
+    true
+}
+
+/// Encodes an `OP_WR_SAMPLE_GEN_COLUMNS` request for `count` `(x, z)` pairs into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_sample_gen_columns_req(
+    mut dst: [u8],
+    dim: i32,
+    heightmap_kind: u8,
+    flags: u8,
+    coords_xz: [i32],
+    count: u64,
+) -> bool {
+    if heightmap_kind > GEN_HEIGHTMAP_MAX || (flags & (~GEN_SAMPLE_FLAGS_MASK)) != 0u8 { return false }
+    if count > GEN_SAMPLE_MAX_COLUMNS || coords_xz.len() < count * 2u64 { return false }
+    let need: u64 = GEN_SAMPLE_REQ_HDR_BYTES + count * 8u64
+    if dst.len() < need { return false }
+    wire.put_i32_le(mut dst, 0u64, dim)
+    dst[4u64] = heightmap_kind
+    dst[5u64] = flags
+    wire.put_u16_le(mut dst, 6u64, count.to_u16())
+    let i: u64 = 0u64
+    while i < count {
+        let at: u64 = GEN_SAMPLE_REQ_HDR_BYTES + i * 8u64
+        wire.put_i32_le(mut dst, at, coords_xz[i * 2u64])
+        wire.put_i32_le(mut dst, at + 4u64, coords_xz[i * 2u64 + 1u64])
+        i += 1u64
+    }
+    true
+}
+
+/// Decodes an `OP_WR_SAMPLE_GEN_COLUMNS` response (`count * 16` B LE) into `out`, returning samples written.
+@budget(max_heap_allocs: 0)
+pub fn decode_sample_gen_columns_resp(src: [u8], mut out: [GenColumnSample]) -> u32 {
+    if (src.len() % GEN_COLUMN_SAMPLE_BYTES) != 0u64 { return 0u32 }
+    let avail: u64 = src.len() / GEN_COLUMN_SAMPLE_BYTES
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let at: u64 = i * GEN_COLUMN_SAMPLE_BYTES
+        out[i] = GenColumnSample {
+            height: wire.get_i32_le(src, at),
+            sea_level: wire.get_i32_le(src, at + 4u64),
+            biome_hash: wire.get_u64_le(src, at + 8u64),
+        }
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Decodes an `OP_WR_CHUNK_STRUCTURE_REFS` response (`count:u32` + `count * 8` B LE hashes) into `out_hashes`.
+@budget(max_heap_allocs: 0)
+pub fn decode_chunk_structure_refs_resp(src: [u8], mut out_hashes: [u64]) -> u32 {
+    if src.len() < 4u64 { return 0u32 }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if cnt > CHUNK_STRUCTURE_REFS_MAX || 4u64 + cnt * 8u64 > src.len() { return 0u32 }
+    let n: u64 = if cnt < out_hashes.len() { cnt } else { out_hashes.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out_hashes[i] = wire.get_u64_le(src, 4u64 + i * 8u64)
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Encodes an `OP_WW_WRITE_CHUNK_SECTIONS` request into `dst` (validating flags, palette, and every index).
+@budget(max_heap_allocs: 0)
+pub fn encode_write_chunk_section_req(
+    mut dst: [u8],
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    sec_y: i32,
+    flags: u32,
+    palette: [u32],
+    indices: [u16],
+) -> bool {
+    if (flags & (~SEC_FLAGS_MASK)) != 0u32 { return false }
+    if palette.len() > CHUNK_SECTION_MAX_PALETTE || indices.len() != CHUNK_SECTION_VOL { return false }
+    let need: u64 = WRITE_CHUNK_SECTION_HDR_BYTES + palette.len() * 4u64 + WRITE_CHUNK_SECTION_INDICES_BYTES
+    if dst.len() < need { return false }
+    wire.put_i32_le(mut dst, 0u64, dim)
+    wire.put_i32_le(mut dst, 4u64, cx)
+    wire.put_i32_le(mut dst, 8u64, cz)
+    wire.put_i32_le(mut dst, 12u64, sec_y)
+    wire.put_u32_le(mut dst, 16u64, flags)
+    wire.put_u32_le(mut dst, 20u64, palette.len().to_u32())
+    let p: u64 = 0u64
+    while p < palette.len() {
+        wire.put_u32_le(mut dst, WRITE_CHUNK_SECTION_HDR_BYTES + p * 4u64, palette[p])
+        p += 1u64
+    }
+    let idx_base: u64 = WRITE_CHUNK_SECTION_HDR_BYTES + palette.len() * 4u64
+    let plen: u64 = palette.len()
+    let i: u64 = 0u64
+    while i < CHUNK_SECTION_VOL {
+        let idx: u16 = indices[i]
+        if idx != CHUNK_SECTION_UNCHANGED && idx.to_u64() >= plen {
+            return false
+        }
+        wire.put_u16_le(mut dst, idx_base + i * 2u64, idx)
+        i += 1u64
+    }
+    true
+}
+
+/// Encodes an `OP_WW_SET_WORLD_SPAWN` request (`24` bytes LE), rejecting non-finite `yaw` or `pitch`.
+@budget(max_heap_allocs: 0)
+pub fn encode_set_world_spawn_req(mut dst: [u8], dim: i32, x: i32, y: i32, z: i32, yaw: f32, pitch: f32) -> bool {
+    if dst.len() < SET_WORLD_SPAWN_REQ_BYTES { return false }
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
+    wire.put_i32_le(mut dst, 0u64, dim)
+    wire.put_i32_le(mut dst, 4u64, x)
+    wire.put_i32_le(mut dst, 8u64, y)
+    wire.put_i32_le(mut dst, 12u64, z)
+    wire.put_f32_le(mut dst, 16u64, yaw)
+    wire.put_f32_le(mut dst, 20u64, pitch)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// SimHost state & helpers
+// ---------------------------------------------------------------------------
+
+/// Recorded `WorldWrite.set_spawner_entity` entry in `SimHost`.
+pub struct SimSpawnerEntry {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Validated `entity_type_id` string.
+    pub entity_type_id: str
+    /// RNG seed passed to `set_spawner_entity`.
+    pub seed: u64
+}
+
+/// Recorded `WorldWrite.set_world_spawn` entry in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimWorldSpawn {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Spawn yaw in degrees.
+    pub yaw: f32
+    /// Spawn pitch in degrees.
+    pub pitch: f32
+}
+
+/// Recorded section key `(dim, cx, sec_y, cz)` for `SimHost` POI sync tracking.
+@derive(Copy, Eq)
+pub struct SimSectionKey {
+    /// Dimension ID.
+    pub dim: i32
+    /// Chunk X.
+    pub cx: i32
+    /// Section Y.
+    pub sec_y: i32
+    /// Chunk Z.
+    pub cz: i32
+}
+
+/// Configured `SimHost` column sample entry.
+@derive(Copy, Eq)
+pub struct SimGenColumnEntry {
+    /// Dimension ID.
+    pub dim: i32
+    /// Heightmap kind (`0..=5`, or `255` to match any kind).
+    pub kind: u8
+    /// Block X.
+    pub x: i32
+    /// Block Z.
+    pub z: i32
+    /// Sample returned for this column.
+    pub sample: GenColumnSample
+}
+
+/// Configured `SimHost` chunk structure-reference entry.
+pub struct SimChunkStructRefs {
+    /// Dimension ID.
+    pub dim: i32
+    /// Chunk X.
+    pub cx: i32
+    /// Chunk Z.
+    pub cz: i32
+    /// Structure ID hashes.
+    pub hashes: Vec<u64>
+}
+
+/// Deterministic in-memory `SimHost` state for Pillar T PR 2 worldgen, spawner, and spawn ops.
+pub struct SimWorldGenState {
+    /// Default sample returned by `sample_gen_columns` when no explicit entry matches.
+    pub default_sample: GenColumnSample
+    /// Explicit per-column sample overrides.
+    pub columns: Vec<SimGenColumnEntry>
+    /// Explicit per-chunk structure reference lists.
+    pub struct_refs: Vec<SimChunkStructRefs>
+    /// Recorded `set_spawner_entity` writes (latest wins per `(dim, x, y, z)`).
+    pub spawners: Vec<SimSpawnerEntry>
+    /// Most recent `set_world_spawn` call (outside or inside `.WorldSpawn`).
+    pub world_spawn: Option<SimWorldSpawn>
+    /// Most recent `set_world_spawn` call made while `on_world_spawn` (`WORLD_SPAWN_FIND`) was active.
+    pub find_spawn_override: Option<SimWorldSpawn>
+    /// Sections written with `SEC_FLAG_SYNC_POI`.
+    pub poi_synced: Vec<SimSectionKey>
+    /// Total `write_chunk_sections` calls accepted.
+    pub sections_written: u64
+    /// Total `write_chunk_sections` calls with `SEC_FLAG_PRIME_HEIGHTMAPS_NOW`.
+    pub heightmaps_primed_now: u64
+}
+
+/// Creates an empty `SimWorldGenState` (default `sea_level = 63`, `height = 64`).
+pub fn sim_worldgen_state_new() -> SimWorldGenState {
+    SimWorldGenState {
+        default_sample: GenColumnSample { height: 64i32, sea_level: 63i32, biome_hash: 0u64 },
+        columns: Vec.new<SimGenColumnEntry>(),
+        struct_refs: Vec.new<SimChunkStructRefs>(),
+        spawners: Vec.new<SimSpawnerEntry>(),
+        world_spawn: .None,
+        find_spawn_override: .None,
+        poi_synced: Vec.new<SimSectionKey>(),
+        sections_written: 0u64,
+        heightmaps_primed_now: 0u64,
+    }
+}
+
+/// Configures a `SimHost` column sample for `(dim, kind, x, z)` (`kind = 255` matches any heightmap kind).
+pub fn sim_set_gen_column(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    kind: u8,
+    x: i32,
+    z: i32,
+    sample: GenColumnSample,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        let i: u64 = 0u64
+        while i < st.worldgen.columns.len() {
+            let e: SimGenColumnEntry = st.worldgen.columns[i]
+            if e.dim == dim && e.kind == kind && e.x == x && e.z == z {
+                st.worldgen.columns[i].sample = sample
+                return ()
+            }
+            i += 1u64
+        }
+        st.worldgen.columns.push(SimGenColumnEntry { dim, kind, x, z, sample })
+    })
+}
+
+/// Configures `SimHost` `WorldRead.chunk_structure_refs` hashes for `(dim, cx, cz)`.
+pub fn sim_set_chunk_structure_refs(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    hashes: [u64],
+) {
+    let copy: Vec<u64> = Vec.with_capacity<u64>(hashes.len())
+    let k: u64 = 0u64
+    while k < hashes.len() {
+        copy.push(hashes[k])
+        k += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        let i: u64 = 0u64
+        while i < st.worldgen.struct_refs.len() {
+            if st.worldgen.struct_refs[i].dim == dim
+                && st.worldgen.struct_refs[i].cx == cx
+                && st.worldgen.struct_refs[i].cz == cz {
+                st.worldgen.struct_refs[i].hashes.clear()
+                let j: u64 = 0u64
+                while j < copy.len() {
+                    st.worldgen.struct_refs[i].hashes.push(copy[j])
+                    j += 1u64
+                }
+                return ()
+            }
+            i += 1u64
+        }
+        let v: Vec<u64> = Vec.with_capacity<u64>(copy.len())
+        let j: u64 = 0u64
+        while j < copy.len() {
+            v.push(copy[j])
+            j += 1u64
+        }
+        st.worldgen.struct_refs.push(SimChunkStructRefs { dim, cx, cz, hashes: move v })
+    })
+}
+
+/// Locked `SimWorldGenState` implementation of `WorldRead.sample_gen_columns`.
+pub fn sim_sample_gen_columns_locked(
+    wg: SimWorldGenState,
+    dim: i32,
+    heightmap_kind: u8,
+    flags: u8,
+    coords_xz: [i32],
+    mut out: [GenColumnSample],
+) -> u32 {
+    if heightmap_kind > GEN_HEIGHTMAP_MAX || (flags & (~GEN_SAMPLE_FLAGS_MASK)) != 0u8 { return 0u32 }
+    if (coords_xz.len() % 2u64) != 0u64 { return 0u32 }
+    let pairs: u64 = coords_xz.len() / 2u64
+    if pairs > GEN_SAMPLE_MAX_COLUMNS { return 0u32 }
+    let n: u64 = if pairs < out.len() { pairs } else { out.len() }
+    let skip_h: bool = (flags & GEN_SAMPLE_FLAG_SKIP_HEIGHT) != 0u8
+    let skip_b: bool = (flags & GEN_SAMPLE_FLAG_SKIP_BIOME) != 0u8
+    let occ: bool = (flags & GEN_SAMPLE_FLAG_OCCUPIED) != 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let x: i32 = coords_xz[i * 2u64]
+        let z: i32 = coords_xz[i * 2u64 + 1u64]
+        let s: GenColumnSample = wg.default_sample
+        let found_exact: bool = false
+        let j: u64 = 0u64
+        while j < wg.columns.len() {
+            let e: SimGenColumnEntry = wg.columns[j]
+            if e.dim == dim && e.x == x && e.z == z {
+                if e.kind == heightmap_kind {
+                    s = e.sample
+                    found_exact = true
+                    break
+                } else if e.kind == 255u8 && !found_exact {
+                    s = e.sample
+                }
+            }
+            j += 1u64
+        }
+        let h: i32 = if skip_h { s.sea_level } else if occ { s.height - 1i32 } else { s.height }
+        let bh: u64 = if skip_b { 0u64 } else { s.biome_hash }
+        out[i] = GenColumnSample { height: h, sea_level: s.sea_level, biome_hash: bh }
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Locked `SimWorldGenState` implementation of `WorldRead.chunk_structure_refs`.
+pub fn sim_chunk_structure_refs_locked(
+    wg: SimWorldGenState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    mut out_hashes: [u64],
+) -> u32 {
+    let i: u64 = 0u64
+    while i < wg.struct_refs.len() {
+        if wg.struct_refs[i].dim == dim && wg.struct_refs[i].cx == cx && wg.struct_refs[i].cz == cz {
+            let hv: [u64] = wg.struct_refs[i].hashes.view_of()
+            let cap0: u64 = if hv.len() < CHUNK_STRUCTURE_REFS_MAX { hv.len() } else { CHUNK_STRUCTURE_REFS_MAX }
+            let n: u64 = if cap0 < out_hashes.len() { cap0 } else { out_hashes.len() }
+            let j: u64 = 0u64
+            while j < n {
+                out_hashes[j] = hv[j]
+                j += 1u64
+            }
+            return n.to_u32()
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Locked `SimState` implementation of `WorldWrite.write_chunk_sections`.
+pub fn sim_write_chunk_sections_locked(
+    mut st: SimState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    sec_y: i32,
+    flags: u32,
+    palette: [u32],
+    indices: [u16],
+) -> bool {
+    if (flags & (~SEC_FLAGS_MASK)) != 0u32 { return false }
+    if palette.len() > CHUNK_SECTION_MAX_PALETTE || indices.len() != CHUNK_SECTION_VOL { return false }
+    let plen: u64 = palette.len()
+    let k: u64 = 0u64
+    while k < CHUNK_SECTION_VOL {
+        let idx: u16 = indices[k]
+        if idx != CHUNK_SECTION_UNCHANGED && idx.to_u64() >= plen { return false }
+        k += 1u64
+    }
+    let bx: i32 = cx * 16i32
+    let by: i32 = sec_y * 16i32
+    let bz: i32 = cz * 16i32
+    let i: u64 = 0u64
+    while i < CHUNK_SECTION_VOL {
+        let idx: u16 = indices[i]
+        if idx != CHUNK_SECTION_UNCHANGED {
+            let lx: i32 = (i & 15u64).to_i32()
+            let lz: i32 = ((i >> 4u64) & 15u64).to_i32()
+            let ly: i32 = (i >> 8u64).to_i32()
+            set_block_locked(mut st, dim, bx + lx, by + ly, bz + lz, palette[idx.to_u64()])
+        }
+        i += 1u64
+    }
+    st.worldgen.sections_written += 1u64
+    if (flags & SEC_FLAG_SYNC_POI) != 0u32 {
+        st.worldgen.poi_synced.push(SimSectionKey { dim, cx, sec_y, cz })
+    }
+    if (flags & SEC_FLAG_PRIME_HEIGHTMAPS_NOW) != 0u32 {
+        st.worldgen.heightmaps_primed_now += 1u64
+    }
+    true
+}
+
+/// Locked `SimWorldGenState` implementation of `WorldWrite.set_spawner_entity`.
+pub fn sim_set_spawner_entity_locked(
+    mut wg: SimWorldGenState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    entity_type_id: str,
+    seed: u64,
+) -> bool {
+    if !is_valid_spawner_entity_id(entity_type_id) { return false }
+    let i: u64 = 0u64
+    while i < wg.spawners.len() {
+        if wg.spawners[i].dim == dim && wg.spawners[i].x == x && wg.spawners[i].y == y && wg.spawners[i].z == z {
+            wg.spawners[i].entity_type_id = entity_type_id.clone()
+            wg.spawners[i].seed = seed
+            return true
+        }
+        i += 1u64
+    }
+    wg.spawners.push(SimSpawnerEntry { dim, x, y, z, entity_type_id: entity_type_id.clone(), seed })
+    true
+}
+
+/// Locked `SimState` implementation of `WorldWrite.set_world_spawn`.
+pub fn sim_set_world_spawn_locked(
+    mut st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
+    let sp: SimWorldSpawn = SimWorldSpawn { dim, x, y, z, yaw, pitch }
+    let ws_hook: u16 = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_WORLD_SPAWN.to_u16()
+    if st.current_event.hook_id == ws_hook && (st.current_event.flags & 0xFFu32) == WORLD_SPAWN_FIND.to_u32() {
+        if dim != st.current_event.dim { return false }
+        st.worldgen.find_spawn_override = .Some(sp)
+        return true
+    }
+    st.worldgen.world_spawn = .Some(sp)
+    true
+}
