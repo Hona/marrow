@@ -1,6 +1,6 @@
 Package {
     name: "cli"
-    caps: [.Stdio, .Fs, .Env, .Clock, .Process, .Net, .Random]
+    caps: [.Stdio, .Fs, .Env, .Clock, .Process, .Net, .Random, .Scheduler]
     ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "pack", caps: [] },

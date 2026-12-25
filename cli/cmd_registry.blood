@@ -2738,6 +2738,84 @@ priv struct PackAssetScan {
     priv seen: Set<str>
 }
 
+priv fn pack_asset_scan_new() -> PackAssetScan {
+    PackAssetScan {
+        file_issues: Vec.new<manifest.ArchiveError>()
+        limit_issues: Vec.new<manifest.ArchiveError>()
+        file_count: 0u64
+        total_bytes: 0u64
+        overflowed: false
+        saw_over: false
+        over_path: ""
+        over_size: 0u64
+        seen: Set.new<str>()
+    }
+}
+
+priv fn pack_asset_scan_push_issue(mut scan: PackAssetScan, move path: str, move reason: str) {
+    scan.file_issues.push(manifest.ArchiveError {
+        path: move path
+        reason: move reason
+    })
+}
+
+priv fn pack_asset_scan_record_file(
+    mut scan: PackAssetScan,
+    rel: str,
+    file_len: u64,
+    max_bytes: u64,
+    max_entry_bytes: u64,
+) {
+    scan.file_count += 1u64
+    if manifest.asset_entry_path_error(rel) is .Some(reason) {
+        scan.file_issues.push(manifest.ArchiveError {
+            path: rel.clone()
+            reason: move reason
+        })
+    }
+    if file_len > max_entry_bytes {
+        scan.file_issues.push(manifest.ArchiveError {
+            path: rel.clone()
+            reason: manifest.format_entry_size_limit_reason(file_len, max_entry_bytes)
+        })
+    }
+    let key: str = prim.ascii_to_lower(rel)
+    if scan.seen.contains(key) {
+        scan.file_issues.push(manifest.ArchiveError {
+            path: rel.clone()
+            reason: "duplicate entry path (case-insensitive collision)"
+        })
+    } else {
+        let _ = scan.seen.insert(move key)
+    }
+    if file_len > std.u64.MAX - scan.total_bytes {
+        scan.overflowed = true
+        scan.total_bytes = std.u64.MAX
+    } else {
+        scan.total_bytes += file_len
+    }
+    if !scan.saw_over && (scan.overflowed || scan.total_bytes > max_bytes) {
+        scan.saw_over = true
+        scan.over_path = rel.clone()
+        scan.over_size = file_len
+    }
+}
+
+priv fn pack_asset_scan_finish(mut scan: PackAssetScan, max_bytes: u64, max_entries: u64) {
+    if scan.file_count > max_entries {
+        scan.limit_issues.push(manifest.ArchiveError {
+            path: ""
+            reason: "assets layer has ${scan.file_count} files, exceeding the ${max_entries}-entry limit"
+        })
+    }
+    if scan.saw_over {
+        scan.limit_issues.push(manifest.ArchiveError {
+            path: scan.over_path.clone()
+            reason: manifest.format_unpacked_size_limit_reason(scan.total_bytes, max_bytes, scan.over_size, scan.overflowed)
+        })
+    }
+}
+
 priv fn walk_pack_asset_dir(
     mod_dir: str,
     root_name: str,
@@ -2755,10 +2833,11 @@ priv fn walk_pack_asset_dir(
         "${root_name}/${sub_prefix}"
     }
     let cur: str = pjoin(mod_dir, rel_dir)
-    let names: Vec<str> = fs_list_sorted_names(cur)
+    let entries: Vec<std.sys.DirEntry> = fs_list_sorted_entries(cur)
     let i: u64 = 0u64
-    while i < names.len() {
-        let nm: str = names[i].clone()
+    while i < entries.len() {
+        let kind: std.sys.FileKind = entries[i].kind
+        let nm: str = entries[i].name
         i += 1u64
         if nm.len() == 0u64 || nm.byte(0u64) == '.' {
             continue
@@ -2772,70 +2851,36 @@ priv fn walk_pack_asset_dir(
             continue
         }
         let rel: str = "${root_name}/${sub_rel}"
-        let full: str = pjoin(mod_dir, rel)
-        match parity_lstat_res(full) {
-            .Err(_) => {
-                scan.file_issues.push(manifest.ArchiveError {
-                    path: move rel
-                    reason: "cannot inspect file metadata"
-                })
-            },
-            .Ok(st) => {
-                if st.kind == std.sys.FileKind.Symlink {
-                    scan.file_issues.push(manifest.ArchiveError {
-                        path: move rel
-                        reason: "symlinks and reparse points are not allowed"
-                    })
-                } else if st.kind == std.sys.FileKind.Dir {
-                    if depth >= PACK_ASSET_MAX_DEPTH {
-                        scan.file_issues.push(manifest.ArchiveError {
-                            path: move rel
-                            reason: "directory nesting exceeds maximum depth of ${PACK_ASSET_MAX_DEPTH}"
-                        })
+        if kind == std.sys.FileKind.Symlink {
+            pack_asset_scan_push_issue(mut scan, move rel, "symlinks and reparse points are not allowed")
+        } else if kind == std.sys.FileKind.Dir {
+            if depth >= PACK_ASSET_MAX_DEPTH {
+                pack_asset_scan_push_issue(mut scan, move rel, "directory nesting exceeds maximum depth of ${PACK_ASSET_MAX_DEPTH}")
+            } else {
+                walk_pack_asset_dir(mod_dir, root_name, sub_rel, depth + 1u32, excluded_rels, ci, max_bytes, max_entry_bytes, mut scan)
+            }
+        } else {
+            let full: str = pjoin(mod_dir, rel)
+            match parity_lstat_res(full) {
+                .Err(_) => {
+                    pack_asset_scan_push_issue(mut scan, move rel, "cannot inspect file metadata")
+                },
+                .Ok(st) => {
+                    if st.kind == std.sys.FileKind.Symlink {
+                        pack_asset_scan_push_issue(mut scan, move rel, "symlinks and reparse points are not allowed")
+                    } else if st.kind == std.sys.FileKind.Dir {
+                        if depth >= PACK_ASSET_MAX_DEPTH {
+                            pack_asset_scan_push_issue(mut scan, move rel, "directory nesting exceeds maximum depth of ${PACK_ASSET_MAX_DEPTH}")
+                        } else {
+                            walk_pack_asset_dir(mod_dir, root_name, sub_rel, depth + 1u32, excluded_rels, ci, max_bytes, max_entry_bytes, mut scan)
+                        }
+                    } else if st.kind == std.sys.FileKind.File {
+                        pack_asset_scan_record_file(mut scan, rel, st.len, max_bytes, max_entry_bytes)
                     } else {
-                        walk_pack_asset_dir(mod_dir, root_name, sub_rel, depth + 1u32, excluded_rels, ci, max_bytes, max_entry_bytes, mut scan)
+                        pack_asset_scan_push_issue(mut scan, move rel, "non-regular special file is not allowed")
                     }
-                } else if st.kind == std.sys.FileKind.File {
-                    scan.file_count += 1u64
-                    if manifest.asset_entry_path_error(rel) is .Some(reason) {
-                        scan.file_issues.push(manifest.ArchiveError {
-                            path: rel.clone()
-                            reason: move reason
-                        })
-                    }
-                    if st.len > max_entry_bytes {
-                        scan.file_issues.push(manifest.ArchiveError {
-                            path: rel.clone()
-                            reason: manifest.format_entry_size_limit_reason(st.len, max_entry_bytes)
-                        })
-                    }
-                    let key: str = prim.ascii_to_lower(rel)
-                    if scan.seen.contains(key) {
-                        scan.file_issues.push(manifest.ArchiveError {
-                            path: rel.clone()
-                            reason: "duplicate entry path (case-insensitive collision)"
-                        })
-                    } else {
-                        let _ = scan.seen.insert(move key)
-                    }
-                    if st.len > std.u64.MAX - scan.total_bytes {
-                        scan.overflowed = true
-                        scan.total_bytes = std.u64.MAX
-                    } else {
-                        scan.total_bytes += st.len
-                    }
-                    if !scan.saw_over && (scan.overflowed || scan.total_bytes > max_bytes) {
-                        scan.saw_over = true
-                        scan.over_path = rel.clone()
-                        scan.over_size = st.len
-                    }
-                } else {
-                    scan.file_issues.push(manifest.ArchiveError {
-                        path: move rel
-                        reason: "non-regular special file is not allowed"
-                    })
-                }
-            },
+                },
+            }
         }
     }
 }
@@ -2847,17 +2892,7 @@ priv fn scan_mod_pack_assets_with_limits(
     max_entry_bytes: u64,
     max_entries: u64,
 ) -> PackAssetScan needs { std.sys.Fs } {
-    let scan: PackAssetScan = PackAssetScan {
-        file_issues: Vec.new<manifest.ArchiveError>()
-        limit_issues: Vec.new<manifest.ArchiveError>()
-        file_count: 0u64
-        total_bytes: 0u64
-        overflowed: false
-        saw_over: false
-        over_path: ""
-        over_size: 0u64
-        seen: Set.new<str>()
-    }
+    let scan: PackAssetScan = pack_asset_scan_new()
     let ci: bool = cli_is_case_insensitive_fs()
     let roots: [str; 3] = ["assets", "data", "resourcepacks"]
     let ri: u64 = 0u64
@@ -2867,18 +2902,12 @@ priv fn scan_mod_pack_assets_with_limits(
         match parity_lstat_res(root_dir) {
             .Err(ek) => {
                 if ek != std.sys.IoKind.NotFound {
-                    scan.file_issues.push(manifest.ArchiveError {
-                        path: root_name.clone()
-                        reason: "cannot inspect directory metadata"
-                    })
+                    pack_asset_scan_push_issue(mut scan, root_name.clone(), "cannot inspect directory metadata")
                 }
             },
             .Ok(st) => {
                 if st.kind == std.sys.FileKind.Symlink {
-                    scan.file_issues.push(manifest.ArchiveError {
-                        path: root_name.clone()
-                        reason: "symlinks and reparse points are not allowed"
-                    })
+                    pack_asset_scan_push_issue(mut scan, root_name.clone(), "symlinks and reparse points are not allowed")
                 } else if st.kind == std.sys.FileKind.Dir {
                     let excluded_rels: Vec<str> = if excluded_keys.is_empty() {
                         Vec.new<str>()
@@ -2891,18 +2920,7 @@ priv fn scan_mod_pack_assets_with_limits(
         }
         ri += 1u64
     }
-    if scan.file_count > max_entries {
-        scan.limit_issues.push(manifest.ArchiveError {
-            path: ""
-            reason: "assets layer has ${scan.file_count} files, exceeding the ${max_entries}-entry limit"
-        })
-    }
-    if scan.saw_over {
-        scan.limit_issues.push(manifest.ArchiveError {
-            path: scan.over_path.clone()
-            reason: manifest.format_unpacked_size_limit_reason(scan.total_bytes, max_bytes, scan.over_size, scan.overflowed)
-        })
-    }
+    pack_asset_scan_finish(mut scan, max_bytes, max_entries)
     scan
 }
 

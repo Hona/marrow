@@ -2,7 +2,7 @@ namespace cli
 
 // Native Marrow CLI entrypoint (`marrow` / `marrow.exe`).
 
-/// Entry point providing the seven standard OS services plus `sys.SysC`.
+/// Entry point providing the seven standard OS services plus `std.tasks.PoolTasks` and `sys.SysC`.
 pub fn main() -> u8 {
     provide {
         std.sys.SystemStdio,
@@ -12,6 +12,7 @@ pub fn main() -> u8 {
         std.sys.SystemProcess,
         std.sys.Net.Live,
         std.sys.Random.Live,
+        std.tasks.PoolTasks,
         sys.SysC,
     } {
         run_cli()
@@ -137,6 +138,7 @@ priv fn run_cli() -> u8 needs {
     std.sys.Process,
     std.sys.Net,
     std.sys.Random,
+    std.tasks.Tasks,
     sys.SysC,
 } {
     let args: Vec<str> = std.os.args()
@@ -170,7 +172,7 @@ priv fn run_cli() -> u8 needs {
     } else if cmd == "build" {
         return cmd_build(args)
     } else if cmd == "fuse" {
-        return cmd_fuse(args)
+        return cmd_fuse_with_tasks(args)
     } else if cmd == "inspect" {
         return cmd_inspect(args)
     } else if cmd == "import-assets" {
