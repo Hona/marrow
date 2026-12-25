@@ -513,14 +513,16 @@ priv fn dispatch_look_act(
     if has_yaw is .None && has_pitch is .None {
         fail bad_json(c.offset())
     }
-    let yaw: f64 = match has_yaw {
-        .Some(v) => v,
-        .None => wire.get_f32_le(frame.bytes, wire.HF_CAM_YAW).to_f64(),
+    let own: bot.BotPose = client_player_pose(srv) ?? bot.BotPose {
+        x: wire.get_f64_le(frame.bytes, wire.HF_CAM_POS),
+        eye_y: wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 8u64),
+        z: wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 16u64),
+        yaw: wire.get_f32_le(frame.bytes, wire.HF_CAM_YAW),
+        pitch: wire.get_f32_le(frame.bytes, wire.HF_CAM_PITCH),
+        ..bot.bot_pose(0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32)
     }
-    let pitch: f64 = match has_pitch {
-        .Some(v) => v,
-        .None => wire.get_f32_le(frame.bytes, wire.HF_CAM_PITCH).to_f64(),
-    }
+    let yaw: f64 = has_yaw ?? own.yaw.to_f64()
+    let pitch: f64 = has_pitch ?? own.pitch.to_f64()
     let .Some(yaw_f32) = f64_to_finite_f32(yaw) else {
         fail bad_json(c.offset())
     }
@@ -528,12 +530,9 @@ priv fn dispatch_look_act(
         fail bad_json(c.offset())
     }
     let dir: math.V3 = bot.look_direction(yaw_f32, pitch_f32)
-    let raw_cx: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS)
-    let raw_cy: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 8u64)
-    let raw_cz: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 16u64)
-    let cx: f64 = if std.f64.is_finite(raw_cx) { raw_cx } else { 0.0f64 }
-    let cy: f64 = if std.f64.is_finite(raw_cy) { raw_cy } else { 0.0f64 }
-    let cz: f64 = if std.f64.is_finite(raw_cz) { raw_cz } else { 0.0f64 }
+    let cx: f64 = if std.f64.is_finite(own.x) { own.x } else { 0.0f64 }
+    let cy: f64 = if std.f64.is_finite(own.eye_y) { own.eye_y } else { 0.0f64 }
+    let cz: f64 = if std.f64.is_finite(own.z) { own.z } else { 0.0f64 }
     let tx: f64 = cx + dir.x.to_f64() * LOOK_RAY_DIST
     let ty: f64 = cy + dir.y.to_f64() * LOOK_RAY_DIST
     let tz: f64 = cz + dir.z.to_f64() * LOOK_RAY_DIST

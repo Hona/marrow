@@ -926,6 +926,48 @@ test "bot_controller_writes_and_releases_host_frame_virtual_input" {
     }
 }
 
+test "bot_steers_by_the_player_and_not_by_the_camera" {
+    provide { sys.SysC, RtC } {
+        let walk: Vec<wire.InputWriteCmd> = Vec.new<wire.InputWriteCmd>()
+        for moved in [false, true] {
+            let core: RuntimeCore = RuntimeCore.new()
+            wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS, if moved { 8.5f64 } else { -8.5f64 })
+            wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 8u64, if moved { 90.0f64 } else { 64.62f64 })
+            wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 16u64, if moved { -10.0f64 } else { -8.5f64 })
+            let cam_yaw: f32 = if moved { 30.0f32 } else { 5.0f32 }
+            let cam_pitch: f32 = if moved { 30.0f32 } else { 2.0f32 }
+            wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_YAW, cam_yaw)
+            wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_PITCH, cam_pitch)
+            assert agent.set_client_state_json(mut core.agent, "{\"player\":{\"pos\":[-8.5,63.0,-8.5],\"eye_height\":1.62,\"yaw\":5.0,\"pitch\":2.0}}")
+            core.view_yaw = 5.0f32
+            core.view_pitch = 2.0f32
+            core.has_view_angles = true
+
+            let dir: math.V3 = bot.look_direction(90.0f32, 10.0f32)
+            let _look: u32 = bot.enqueue_look(
+                mut core.agent.bot_ctrl,
+                -8.5f64 + dir.x.to_f64() * 16.0f64,
+                64.62f64 + dir.y.to_f64() * 16.0f64,
+                -8.5f64 + dir.z.to_f64() * 16.0f64,
+                0.0f32,
+                10u32,
+            )
+            let _f1: u32 = step_bot_controller(mut core, 0u64)
+            assert std.f32.abs(core.bot_input.delta_yaw - 85.0f32) < 0.01f32
+            assert std.f32.abs(core.bot_input.delta_pitch - 8.0f32) < 0.01f32
+            assert std.f32.abs(wire.get_f32_le(core.frame.bytes, wire.HF_OUT_FREECAM_YAW_PITCH) - 90.0f32) < 0.01f32
+            assert wire.get_f32_le(core.frame.bytes, wire.HF_CAM_YAW) == cam_yaw
+            assert wire.get_f32_le(core.frame.bytes, wire.HF_CAM_PITCH) == cam_pitch
+
+            let _goto: u32 = bot.enqueue_goto(mut core.agent.bot_ctrl, [(-8i32, 63i32, -3i32)], 1.25f32, true, 100u32)
+            let _f2: u32 = step_bot_controller(mut core, 0u64)
+            assert core.bot_input.delta_yaw < 0.0f32
+            walk.push(core.bot_input)
+        }
+        assert walk[0u64] == walk[1u64]
+    }
+}
+
 test "bot_dig_completes_from_world_mirror_with_solid_block_behind" {
     provide { sys.SysC, RtC } {
         let core: RuntimeCore = RuntimeCore.new()

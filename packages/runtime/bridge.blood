@@ -2164,9 +2164,10 @@ priv fn eval_bot_dig_broken(
     state_id != core.bot_dig_watch.base_state
 }
 
-/// Advances `core.agent.bot_ctrl` by one tick using the live `BotPose` from
-/// `core.frame` and writes `VirtualInput` key bitmap bits, mouse attack/use flags,
-/// modifier mask, and gaze yaw/pitch into `HostFrame` with zero OS cursor steal.
+/// Advances `core.agent.bot_ctrl` by one tick using the live `BotPose` of the player, or of
+/// the camera in `core.frame` until the host sends one, and writes `VirtualInput` key bitmap
+/// bits, mouse attack/use flags, modifier mask, and gaze yaw/pitch into `HostFrame` with zero
+/// OS cursor steal.
 pub fn step_bot_controller(mut core: RuntimeCore, frame_addr: u64) -> u32 needs { sys.SysC } {
     step_bot_controller_with_mirror(mut core, frame_addr, .None)
 }
@@ -2214,8 +2215,8 @@ priv fn step_bot_controller_with_mirror(
     let vy: f32 = if has_prev { f64_diff_to_finite_f32(cy, py) } else { 0.0f32 }
     let vz: f32 = if has_prev { f64_diff_to_finite_f32(cz, pz) } else { 0.0f32 }
 
-    let raw_yaw: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_CAM_YAW)
-    let raw_pitch: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_CAM_PITCH)
+    let raw_yaw: f32 = if core.has_view_angles { core.view_yaw } else { wire.get_f32_le(core.frame.bytes, wire.HF_CAM_YAW) }
+    let raw_pitch: f32 = if core.has_view_angles { core.view_pitch } else { wire.get_f32_le(core.frame.bytes, wire.HF_CAM_PITCH) }
     let yaw: f32 = if std.f32.is_finite(raw_yaw) { raw_yaw } else { 0.0f32 }
     let pitch: f32 = if std.f32.is_finite(raw_pitch) { raw_pitch } else { 0.0f32 }
     let in_water: bool = wire.get_u32_le(core.frame.bytes, wire.HF_EYE_IN_WATER) != 0u32
@@ -2232,6 +2233,12 @@ priv fn step_bot_controller_with_mirror(
         vz: vz,
         on_ground: !in_water,
         in_water: in_water,
+    }
+    if agent.client_player_pose(core.agent) is .Some(own) {
+        pose.x = own.x
+        pose.y = own.y
+        pose.z = own.z
+        pose.eye_y = own.eye_y
     }
     let vi: bot.VirtualInput = bot.step_tick(mut core.agent.bot_ctrl, pose, block_broken, tick)
     if bot.active_dig_target(core.agent.bot_ctrl) is .None {
@@ -2314,13 +2321,17 @@ priv fn step_bot_controller_with_mirror(
         let vyaw: f32 = bot.wrap_deg(vi.yaw)
         let raw_vpitch: f32 = if std.f32.is_finite(vi.pitch) { vi.pitch } else { 0.0f32 }
         let vpitch: f32 = math.clamp_f32(raw_vpitch, -90.0f32, 90.0f32)
-        wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_YAW, vyaw)
-        wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_PITCH, vpitch)
+        if !core.has_view_angles {
+            wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_YAW, vyaw)
+            wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_PITCH, vpitch)
+        }
         wire.put_f32_le(mut core.frame.bytes, wire.HF_OUT_FREECAM_YAW_PITCH, vyaw)
         wire.put_f32_le(mut core.frame.bytes, wire.HF_OUT_FREECAM_YAW_PITCH + 4u64, vpitch)
         if frame_addr != 0u64 {
-            raw_write_f32(frame_addr + wire.HF_CAM_YAW, vyaw)
-            raw_write_f32(frame_addr + wire.HF_CAM_PITCH, vpitch)
+            if !core.has_view_angles {
+                raw_write_f32(frame_addr + wire.HF_CAM_YAW, vyaw)
+                raw_write_f32(frame_addr + wire.HF_CAM_PITCH, vpitch)
+            }
             raw_write_f32(frame_addr + wire.HF_OUT_FREECAM_YAW_PITCH, vyaw)
             raw_write_f32(frame_addr + wire.HF_OUT_FREECAM_YAW_PITCH + 4u64, vpitch)
         }
