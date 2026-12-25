@@ -1052,6 +1052,28 @@ test "silent_audio_env_and_options_txt_generator" {
     assert wav_env[1u64].key == "ALSOFT_WAVE_OUT"
     assert wav_env[1u64].value == "C:\\Temp\\opencode\\clip.wav"
 
+    let conf_txt: str = try {
+        render_alsoft_wave_conf("C:\\Temp\\opencode\\clip.wav")?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert conf_txt == "[general]\ndrivers = wave\n\n[wave]\nfile = C:/Temp/opencode/clip.wav\n"
+    let wav_conf_env: Vec<EnvVar> = try {
+        wave_audio_env_with_conf("C:\\Temp\\opencode\\clip.wav", "C:\\Temp\\opencode\\alsoft.ini")?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert wav_conf_env.len() == 3u64
+    assert wav_conf_env[2u64].key == "ALSOFT_CONF"
+    assert wav_conf_env[2u64].value == "C:\\Temp\\opencode\\alsoft.ini"
+    let bad_conf: Option<LauncherError> = try {
+        let _c: str = render_alsoft_wave_conf("a.wav\r\n[evil]")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert bad_conf is .Some(.InvalidPath)
+
     let bad_empty: Option<LauncherError> = try {
         let _e: Vec<EnvVar> = wave_audio_env("")?
         .None

@@ -65,6 +65,57 @@ test "live WorldWrite.player_add_xp pushes CMD_PLAYER_XP and updates mirror (pos
     }
 }
 
+test "live WorldWrite.player_add_xp uses exact integer math and ignores drifting xp_total" {
+    provide { sys.SysC, RtC } {
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(16384u64))
+        assert sc != 0u64
+        defer RtC.mrt_free(sc)
+        dual_ring_init(sc, 16384u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.is_headless_sim = false
+        b0.is_server_hook = true
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.server_cmd = sc
+        b0.local_player_entity_id = 7u64
+        let pl: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(7u64, 1u64, 2u64, "Steve")
+        assert world_mirror.upsert_player(mut b0.world_mirror.players, pl)
+        // Simulate post-enchanting drift: level 27 (exact 1089 XP) with stale totalExperience 1395 (level 30).
+        assert world_mirror.set_player_xp(mut b0.world_mirror.players, 7u64, 27i32, 0.0f32, 1395i32)
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        assert (provide { RuntimeWorldWrite(bh) } { marrow.WorldWrite.player_add_xp(7u32, 0i32) }) == 1089i32
+        let after_spend: i32 = provide { RuntimeWorldWrite(bh) } { marrow.WorldWrite.player_add_xp(7u32, -100i32) }
+        assert after_spend == 989i32
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        let .Some(p1) = world_mirror.get_player(b1.world_mirror.players, 7u64) else { assert false; return }
+        assert p1.xp_level == 25i32 && p1.xp_total == 989i32
+        rt_slot_put<HostBridge>(bh, move b1)
+
+        // All 101 exact levels 0..=100 (including 550 -> 20 and 30970 -> 100) land on exact L, prog 0.
+        let lvl: i64 = 0i64
+        while lvl <= 100i64 {
+            let need_tot: i32 = rt_xp_for_level(lvl).to_i32()
+            let (gl, gp, gt): (i32, f32, i32) = rt_recompute_xp(need_tot)
+            assert gl == lvl.to_i32() && gp == 0.0f32 && gt == need_tot
+            lvl += 1i64
+        }
+        assert rt_xp_for_level(20i64) == 550i64
+        assert rt_xp_for_level(100i64) == 30970i64
+
+        // Above 2^24 round-trips with zero XP duplication up to i32.MAX.
+        let big: [i32; 4] = [20_000_000i32, 50_000_000i32, 100_000_000i32, std.i32.MAX]
+        let bi: u64 = 0u64
+        while bi < 4u64 {
+            let (gl, gp, gt): (i32, f32, i32) = rt_recompute_xp(big[bi])
+            assert gt == big[bi]
+            assert rt_xp_from_level_progress(gl, gp) == big[bi].to_i64()
+            bi += 1u64
+        }
+    }
+}
+
 test "rtw_play_sound routes server one-shot world sounds to CMD_SERVER_SOUND with dim and keeps loop/UI on CMD_SOUND" {
     provide { sys.SysC, RtC } {
         let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(4096u64))

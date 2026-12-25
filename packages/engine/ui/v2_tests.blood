@@ -236,12 +236,12 @@ test "char_queue and key_queue live typing utf8 backspace escape enter and clamp
     push_key_input(mut ctx, marrow.KEY_BACKSPACE)
     let un_out: str = input(mut ctx, "search", "seed", r)
     assert un_out == "seed"
-    assert ctx.char_count == 1u8
+    assert ctx.char_count == 1u16
     assert ctx.key_count == 1u8
     // Empty-ID input also stays unfocused when focused_id is empty.
     let empty_id_out: str = input(mut ctx, "", "keep", marrow.rect(10.0f32, 40.0f32, 100.0f32, 20.0f32))
     assert empty_id_out == "keep"
-    assert ctx.char_count == 1u8
+    assert ctx.char_count == 1u16
 
     // Click to focus, then type "hi" + UTF-8 'e' acute (U+00E9) + fire emoji (U+1F525).
     begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, true, true, 0.0f32)
@@ -263,7 +263,7 @@ test "char_queue and key_queue live typing utf8 backspace escape enter and clamp
     push_char_input(mut ctx, 0x110000u32)
     let s1: str = input(mut ctx, "search", s0, r)
     assert s1 == "hié🔥"
-    assert ctx.char_count == 0u8
+    assert ctx.char_count == 0u16
     assert ctx.focused_id == "search"
 
     // KEY_BACKSPACE deletes the entire 4-byte emoji codepoint, then ASCII BS (0x08) deletes 2-byte 'e' acute.
@@ -307,7 +307,7 @@ test "char_queue and key_queue live typing utf8 backspace escape enter and clamp
     push_char_input(mut ctx, 0x1Bu32) // ESC
     push_char_input(mut ctx, 0x32u32) // '2' ignored after ESC
     let s6: str = input(mut ctx, "search", "x", r)
-    assert s6 == "x1" && ctx.focused_id == "" && ctx.char_count == 0u8
+    assert s6 == "x1" && ctx.focused_id == "" && ctx.char_count == 0u16
 
     // Owner-mod prefixing and unfocused-before-focused ordering in the same frame.
     ctx.focused_id = "mod:rs/second"

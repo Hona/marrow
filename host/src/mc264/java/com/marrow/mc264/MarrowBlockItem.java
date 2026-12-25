@@ -3,6 +3,7 @@ package com.marrow.mc264;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.ItemDef88;
+import com.marrow.hostcore.ItemDisplay;
 import com.marrow.hostcore.Xxh64;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -26,6 +27,7 @@ import net.minecraft.world.level.block.state.BlockState;
 /** Typed Minecraft {@code 26.4.1} {@link BlockItem} subclass for a Marrow-registered block. */
 public class MarrowBlockItem extends BlockItem {
     private static final ThreadLocal<Integer> PENDING_CLICKED_FACE = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> PLACE_DEPTH = new ThreadLocal<>();
 
     private final int defId;
     private final int itemFlags;
@@ -33,6 +35,7 @@ public class MarrowBlockItem extends BlockItem {
     private final boolean canNestInContainers;
     private final int continuousUseTicks;
     private final ItemUseAnimation useAnimOverride;
+    private final ItemDisplay.BarDef barDef;
     private long cachedItemHash;
 
     public MarrowBlockItem(int defId, Block block, Item.Properties properties) {
@@ -59,6 +62,20 @@ public class MarrowBlockItem extends BlockItem {
         int continuousUseTicks,
         ItemUseAnimation useAnimOverride
     ) {
+        this(defId, itemFlags, block, properties, runtime, canNestInContainers, continuousUseTicks, useAnimOverride, null);
+    }
+
+    public MarrowBlockItem(
+        int defId,
+        int itemFlags,
+        Block block,
+        Item.Properties properties,
+        HostCoreRuntime runtime,
+        boolean canNestInContainers,
+        int continuousUseTicks,
+        ItemUseAnimation useAnimOverride,
+        ItemDisplay.BarDef barDef
+    ) {
         super(block, properties);
         this.defId = defId;
         this.itemFlags = itemFlags;
@@ -66,6 +83,7 @@ public class MarrowBlockItem extends BlockItem {
         this.canNestInContainers = canNestInContainers;
         this.continuousUseTicks = Math.max(0, continuousUseTicks);
         this.useAnimOverride = useAnimOverride;
+        this.barDef = barDef;
     }
 
     /** Zero-based Marrow item definition ID. */
@@ -97,19 +115,42 @@ public class MarrowBlockItem extends BlockItem {
 
     @Override
     public boolean isBarVisible(ItemStack stack) {
-        return Mc264ItemComponents.readCustomBar(stack) >= 0 || super.isBarVisible(stack);
+        if (Mc264ItemComponents.readCustomBar(stack) >= 0) {
+            return true;
+        }
+        if (barDef != null && barDef.visMode() != ItemDisplay.BAR_VIS_NONE) {
+            return Mc264ItemDisplay.isBarVisible(stack, barDef);
+        }
+        return super.isBarVisible(stack);
     }
 
     @Override
     public int getBarWidth(ItemStack stack) {
         int bar = Mc264ItemComponents.readCustomBar(stack);
-        return bar >= 0 ? (bar >>> 24) : super.getBarWidth(stack);
+        if (bar >= 0) {
+            return bar >>> 24;
+        }
+        if (barDef != null && barDef.visMode() != ItemDisplay.BAR_VIS_NONE) {
+            return Mc264ItemDisplay.getBarWidth(stack, barDef);
+        }
+        return super.getBarWidth(stack);
     }
 
     @Override
     public int getBarColor(ItemStack stack) {
         int bar = Mc264ItemComponents.readCustomBar(stack);
-        return bar >= 0 ? (bar & 0x00FF_FFFF) : super.getBarColor(stack);
+        if (bar >= 0) {
+            return bar & 0x00FF_FFFF;
+        }
+        if (barDef != null && barDef.visMode() != ItemDisplay.BAR_VIS_NONE) {
+            return Mc264ItemDisplay.getBarColor(stack, barDef);
+        }
+        return super.getBarColor(stack);
+    }
+
+    @Override
+    public boolean isFoil(ItemStack stack) {
+        return Mc264ItemDisplay.isFoil(stack, barDef) || super.isFoil(stack);
     }
 
     @Override
@@ -130,6 +171,9 @@ public class MarrowBlockItem extends BlockItem {
         if (!level.isClientSide() && runtime != null) {
             BlockPos pos = player.blockPosition();
             ItemStack stack = player.getItemInHand(hand);
+            if ((runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) != 0L) {
+                Mc264Adapter.refreshActingPlayer(player);
+            }
             runtime.dispatchItemAction(
                 player.getId(),
                 Mc264Adapter.dimensionId(level),
@@ -191,6 +235,7 @@ public class MarrowBlockItem extends BlockItem {
                 Identifier blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock());
                 long blockHash = blockId != null ? Xxh64.hash(blockId.toString()) : 0L;
                 int handOrdinal = ctx.getHand().ordinal();
+                Mc264Adapter.refreshActingPlayer(player);
                 boolean handled = runtime.dispatchItemAction(
                     player != null ? player.getId() : 0L,
                     Mc264Adapter.dimensionId(level),
@@ -231,6 +276,8 @@ public class MarrowBlockItem extends BlockItem {
     @Override
     public InteractionResult place(BlockPlaceContext ctx) {
         Integer prev = PENDING_CLICKED_FACE.get();
+        Integer prevDepth = PLACE_DEPTH.get();
+        PLACE_DEPTH.set(prevDepth == null ? 1 : prevDepth.intValue() + 1);
         if (ctx != null && ctx.getClickedFace() != null) {
             PENDING_CLICKED_FACE.set(ctx.getClickedFace().get3DDataValue());
         } else {
@@ -239,12 +286,23 @@ public class MarrowBlockItem extends BlockItem {
         try {
             return super.place(ctx);
         } finally {
+            if (prevDepth != null && prevDepth.intValue() > 0) {
+                PLACE_DEPTH.set(prevDepth);
+            } else {
+                PLACE_DEPTH.remove();
+            }
             if (prev != null) {
                 PENDING_CLICKED_FACE.set(prev);
             } else {
                 PENDING_CLICKED_FACE.remove();
             }
         }
+    }
+
+    /** Returns {@code true} while the current thread is executing {@link #place(BlockPlaceContext)}. */
+    static boolean isInsideBlockItemPlace() {
+        Integer d = PLACE_DEPTH.get();
+        return d != null && d.intValue() > 0;
     }
 
     /** Consumes and returns the pending clicked face ({@code 0..5}) on this thread, or {@code -1}. */

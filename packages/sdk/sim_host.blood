@@ -511,33 +511,72 @@ priv fn tex_bpp(format: u32) -> u64 {
     }
 }
 
+priv const SIM_MAX_I32_XP_LEVEL: i64 = 21863i64
+
 priv fn xp_for_next_level(level: i64) -> i64 {
-    if level >= 31i64 {
-        9i64 * level - 158i64
-    } else if level >= 16i64 {
-        5i64 * level - 38i64
+    let l: i64 = if level < 0i64 { 0i64 } else { level }
+    if l >= 31i64 {
+        9i64 * l - 158i64
+    } else if l >= 16i64 {
+        5i64 * l - 38i64
     } else {
-        2i64 * level + 7i64
+        2i64 * l + 7i64
     }
+}
+
+priv fn xp_for_level(level: i64) -> i64 {
+    if level <= 0i64 {
+        0i64
+    } else if level <= 16i64 {
+        level * level + 6i64 * level
+    } else if level <= 31i64 {
+        (5i64 * level * level - 81i64 * level + 720i64) / 2i64
+    } else if level > 1_000_000_000i64 {
+        std.i64.MAX / 4i64
+    } else {
+        (9i64 * level * level - 325i64 * level + 4440i64) / 2i64
+    }
+}
+
+priv fn xp_from_level_progress(level: i32, progress: f32) -> i64 {
+    let l: i64 = if level <= 0i32 { 0i64 } else { level.to_i64() }
+    let base: i64 = xp_for_level(l)
+    if l > 1_000_000_000i64 {
+        return base
+    }
+    let p: f64 = if std.f32.is_finite(progress) {
+        let cp: f32 = std.num.clamp(progress, 0.0f32, 1.0f32)
+        cp.to_f64()
+    } else {
+        0.0f64
+    }
+    let need: i64 = xp_for_next_level(l)
+    let rem: i64 = std.f64.floor(p * need.to_f64() + 0.5f64).to_i64()
+    base + (if rem < 0i64 { 0i64 } else if rem > need { need } else { rem })
 }
 
 priv fn recompute_xp(total_points: i32) -> (i32, f32, i32) {
     let clamped: i64 = if total_points < 0i32 { 0i64 } else { total_points.to_i64() }
-    let lvl: i64 = 0i64
-    let rem: i64 = clamped
-    loop {
-        let need: i64 = xp_for_next_level(lvl)
-        if need <= 0i64 || rem < need || lvl >= SIM_I32_MAX_I64 {
-            let prog: f32 = if need > 0i64 {
-                std.num.clamp(rem.to_f32() / need.to_f32(), 0.0f32, 1.0f32)
-            } else {
-                0.0f32
-            }
-            return (lvl.to_i32(), prog, clamped.to_i32())
+    let lo: i64 = 0i64
+    let hi: i64 = SIM_MAX_I32_XP_LEVEL
+    while lo < hi {
+        let mid: i64 = lo + (hi - lo + 1i64) / 2i64
+        if xp_for_level(mid) <= clamped {
+            lo = mid
+        } else {
+            hi = mid - 1i64
         }
-        rem -= need
-        lvl += 1i64
     }
+    let rem: i64 = clamped - xp_for_level(lo)
+    let need: i64 = xp_for_next_level(lo)
+    let prog: f32 = if need > 0i64 {
+        let fn_: f32 = need.to_f32()
+        let max_p: f32 = (fn_ - 1.0f32) / fn_
+        std.num.clamp(rem.to_f32() / fn_, 0.0f32, max_p)
+    } else {
+        0.0f32
+    }
+    (lo.to_i32(), prog, clamped.to_i32())
 }
 
 // ---------------------------------------------------------------------------

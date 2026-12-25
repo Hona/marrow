@@ -879,7 +879,7 @@ priv fn draw_text_field_impl(
             }
             ci += 1u64
         }
-        ctx.char_count = 0u8
+        ctx.char_count = 0u16
 
         let raw_kn: u64 = ctx.key_count.to_u64()
         let kn: u64 = if raw_kn > MAX_KEY_QUEUE { MAX_KEY_QUEUE } else { raw_kn }

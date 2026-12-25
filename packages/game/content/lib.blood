@@ -175,6 +175,35 @@ pub const MAX_ITEM_EXTRA_EFFECTS: u64 = 32u64
 /// Most total effect entries one `MITX` table can hold, because `effect_start` is a `u16`.
 pub const ITEM_EXTRA_EFFECT_MAX_TOTAL: u64 = 65535u64
 
+/// Header flag bit indicating an optional trailing `MITD` item-display table (custom fill bars,
+/// dynamic foil rules, and multi-tab creative-tab placements) is present.
+///
+/// When set, the reserved `u32` at byte offset `0x10C` (`TBL_CREATIVE_TAB` directory entry `+12`)
+/// holds the 8-byte-aligned byte offset of the `MITD` table within `total_bytes`.
+/// When clear, no `MITD` bytes are emitted and `STRIDE_ITEM` (`88`) remains unchanged.
+pub const CONTENT_FLAG_ITEM_DISPLAY: u32 = 1u32 << 9u32
+
+/// Little-endian 4-byte magic word (`"MITD"`, `0x4454494D`) starting the optional item-display table.
+pub const ITEM_DISPLAY_MAGIC: u32 = 0x4454494Du32
+
+/// Binary format version of the optional trailing `MITD` item-display table (`1`).
+pub const ITEM_DISPLAY_VERSION: u16 = 1u16
+
+/// Fixed header size in bytes of the optional trailing `MITD` item-display table (`16` bytes).
+pub const ITEM_DISPLAY_HEADER_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one sparse `MITD` custom item-bar record (`48` bytes).
+pub const STRIDE_ITEM_BAR: u64 = 48u64
+
+/// Fixed byte stride of one `MITD` creative-tab placement record (`24` bytes).
+pub const STRIDE_ITEM_TAB_PLACEMENT: u64 = 24u64
+
+/// Maximum creative-tab placements allowed for a single `ItemDef` in `MITD` (`64`).
+pub const MAX_ITEM_TAB_PLACEMENTS: u64 = 64u64
+
+/// Maximum total creative-tab placement records in one `MITD` table (`65535`).
+pub const ITEM_TAB_PLACEMENT_MAX_TOTAL: u64 = 65535u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

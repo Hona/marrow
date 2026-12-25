@@ -306,30 +306,7 @@ public final class Mc264XpOrbBridge {
      * 32-bit {@code iadd} overflow on both {@code totalExperience} and {@code score}.
      */
     public static void giveExperiencePointsSafe(ServerPlayer sp, int delta) {
-        if (sp == null || delta == 0) {
-            return;
-        }
-        int safeDelta = delta;
-        if (safeDelta > 0) {
-            int curTotal = Math.max(0, sp.totalExperience);
-            if (curTotal > Integer.MAX_VALUE - safeDelta) {
-                safeDelta = Integer.MAX_VALUE - curTotal;
-            }
-            if (safeDelta <= 0) {
-                return;
-            }
-            int prevScore = sp.getScore();
-            boolean scoreWouldOverflow = prevScore > 0 && prevScore > Integer.MAX_VALUE - safeDelta;
-            sp.giveExperiencePoints(safeDelta);
-            if (scoreWouldOverflow) {
-                sp.setScore(Integer.MAX_VALUE);
-            }
-        } else {
-            if (sp.totalExperience < 0) {
-                sp.totalExperience = 0;
-            }
-            sp.giveExperiencePoints(safeDelta);
-        }
+        Mc264XpOps.applyAddExperiencePoints(sp, delta);
     }
 
     /**

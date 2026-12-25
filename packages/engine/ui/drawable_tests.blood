@@ -112,11 +112,11 @@ test "popover occlusion blocks lower layer hover and clicks on next frame" {
     assert md_hot_is_hovered(ctx, under)
 }
 
-test "extended input mouse_released edge modifiers scroll_x and char_queue 16 cap" {
+test "extended input mouse_released edge modifiers scroll_x and char_queue 256 cap" {
     let ctx: UiContext = UiContext.new()
     assert !ctx.mouse_released && !ctx.right_released && !ctx.prev_mouse_down
     assert !ctx.ctrl_down && !ctx.alt_down && ctx.scroll_x == 0.0f32
-    assert ctx.char_count == 0u8 && !ctx.debug_bounds
+    assert ctx.char_count == 0u16 && !ctx.debug_bounds
 
     // Frame 1: idle -> pressed (not released).
     begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 10.0f32, 10.0f32, true, true, 1.5f32)
@@ -142,32 +142,43 @@ test "extended input mouse_released edge modifiers scroll_x and char_queue 16 ca
     set_input_ext(mut ctx, nan, false, true)
     assert ctx.scroll_x == 0.0f32 && !ctx.ctrl_down && ctx.alt_down
 
-    // Push 20 codepoints into char_queue; cap stays at 16 FIFO entries.
+    // Push 260 codepoints into char_queue; cap stays at 256 FIFO entries.
     let i: u32 = 0u32
-    while i < 20u32 {
+    while i < 260u32 {
         push_char_input(mut ctx, 65u32 + i)
         i += 1u32
     }
-    assert ctx.char_count == 16u8
+    assert ctx.char_count == 256u16
     let drained: Vec<u32> = drain_chars(mut ctx)
-    assert drained.len() == 16u64
+    assert drained.len() == 256u64
     let j: u64 = 0u64
-    while j < 16u64 {
+    while j < 256u64 {
         assert drained[j] == 65u32 + j.to_u32()
         j += 1u64
     }
-    assert ctx.char_count == 0u8
+    assert ctx.char_count == 0u16
     assert drain_chars(mut ctx).len() == 0u64
+
+    // Single-frame 25-char item ID (previously truncated at 16 chars) survives intact.
+    let sample: str = "minecraft:red_shulker_box"
+    let sb: [u8] = sample
+    let si: u64 = 0u64
+    while si < sb.len() {
+        push_char_input(mut ctx, sb[si].to_u32())
+        si += 1u64
+    }
+    assert apply_text_input(mut ctx, "", 64u64) == "minecraft:red_shulker_box"
+    assert ctx.char_count == 0u16
 
     // begin_frame resets transient extended inputs and unconsumed char_queue, preserves debug_bounds.
     ctx.debug_bounds = true
     set_input_ext(mut ctx, 4.0f32, true, true)
     set_right_released(mut ctx, true)
     push_char_input(mut ctx, 0x1F525u32)
-    assert ctx.char_count == 1u8
+    assert ctx.char_count == 1u16
     begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
     assert ctx.scroll_x == 0.0f32 && !ctx.ctrl_down && !ctx.alt_down && !ctx.right_released
-    assert ctx.char_count == 0u8 && ctx.char_queue[0u64] == 0u32
+    assert ctx.char_count == 0u16 && ctx.char_queue[0u64] == 0u32
     assert ctx.debug_bounds
 }
 

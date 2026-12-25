@@ -207,6 +207,16 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
         .Err(_) => assert false,
     }
 
+    match mc_driver_audio_env_with_conf("tmp/capture.wav", "tmp/gd/alsoft.ini") {
+        .Ok(ev) => {
+            assert ev.len() == 3u64
+            assert ev[0u64].key == "ALSOFT_DRIVERS" && ev[0u64].value == "wave"
+            assert ev[1u64].key == "ALSOFT_WAVE_OUT" && ev[1u64].value == "tmp/capture.wav"
+            assert ev[2u64].key == "ALSOFT_CONF" && ev[2u64].value == "tmp/gd/alsoft.ini"
+        },
+        .Err(_) => assert false,
+    }
+
     // Default JVM args include -Xss8m and marrow-agent-core.jar, never retired legacy agent JARs.
     let jvm26: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {
         version: "26.4.1"

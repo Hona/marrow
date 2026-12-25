@@ -401,6 +401,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ConcurrentHashMap<EntityType<?>, AttributeSupplier> entityAttributes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<CreativeModeTab, List<Item>> creativeTabItems = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Identifier, List<Item>> vanillaCreativeTabItems = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Identifier, List<Mc264ItemDisplay.PlacedItem>> creativeTabPlacements = new ConcurrentHashMap<>();
+    private static final java.util.function.Predicate<BlockState> IS_MARROW_AIR =
+        st -> st != null && st.isAir() && st.getBlock() instanceof MarrowBlockBases.MarrowBlockRef;
+    private volatile boolean hasAnyMarrowAir;
     private final ConcurrentHashMap<Long, Integer> transientToMcId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, Long> entityTypeHashes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<MobEffect, Long> mobEffectHashes = new ConcurrentHashMap<>();
@@ -1961,6 +1965,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /** Refreshes the acting server player's XP, vitals, inventory, and item details before item-action dispatch. */
+    static void refreshActingPlayer(Player player) {
+        Mc264Adapter ad = active;
+        if (ad != null && player instanceof ServerPlayer sp && ad.runtime.isEntityMirrorActive()) {
+            ad.streamJoinedPlayer(sp);
+        }
+    }
+
+    private static boolean isCollapsedAir(BlockState st) {
+        return st == null || (st.isAir() && !(st.getBlock() instanceof MarrowBlockBases.MarrowBlockRef));
+    }
+
     private void streamJoinedPlayer(ServerPlayer player) {
         List<ServerPlayer> joined = List.of(player);
         int tick = ++mirrorTick;
@@ -3068,9 +3084,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
                     if (playerId == 0 || sp.getId() == playerId) {
                         if (mode == HostAbi.PLAYER_XP_MODE_POINTS) {
-                            Mc264XpOrbBridge.giveExperiencePointsSafe(sp, delta);
+                            Mc264XpOps.applyAddExperiencePoints(sp, delta);
                         } else {
                             Mc264XpOrbBridge.giveExperienceLevelsSafe(sp, delta);
+                        }
+                        if (runtime.isEntityMirrorActive()) {
+                            streamJoinedPlayer(sp);
                         }
                         yield true;
                     }
@@ -5549,7 +5568,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             || (bd.flags() & McntDefs.BLK_SUB_BOX_SHAPE) != 0) {
             props.noOcclusion();
         }
-        if (bd.base().isNone()) {
+        if ((bd.flags() & McntDefs.BLK_AIR) != 0) {
+            // Match vanilla Blocks.LIGHT (omit Properties.air()) because 26.4.1 LevelChunk.setBlockState
+            // returns null and drops placement when section.hasOnlyAir() && state.isAir().
+            props.replaceable()
+                .noCollision()
+                .noOcclusion()
+                .noLootTable()
+                .noSound()
+                .noTerrainParticles()
+                .pushReaction(PushReaction.POPPED);
+        } else if (bd.base().isNone()) {
             if ((bd.flags() & McntDefs.BLK_TICKLESS) == 0) {
                 props.pushReaction(PushReaction.IMMOVEABLE);
             }
@@ -5619,6 +5648,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Map<EntityType<?>, McntDefs.EntityDef> entityDefsByType,
         Map<CreativeModeTab, List<Item>> tabItems,
         Map<Identifier, List<Item>> vanillaTabItems,
+        Map<Identifier, List<Mc264ItemDisplay.PlacedItem>> tabPlacements,
         Map<Long, McntDefs.BlockDef> blockDefsByHash,
         Map<Long, Block> blocksByHash,
         Map<Long, Item> itemsByHash,
@@ -5666,6 +5696,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             new HashMap<>(registeredEntityDefsByType),
             new HashMap<>(creativeTabItems),
             new HashMap<>(vanillaCreativeTabItems),
+            new HashMap<>(creativeTabPlacements),
             new HashMap<>(registeredBlockDefsByHash),
             new HashMap<>(registeredBlocksByHash),
             new HashMap<>(registeredItemsByHash),
@@ -5693,6 +5724,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         creativeTabItems.putAll(cp.tabItems());
         vanillaCreativeTabItems.clear();
         vanillaCreativeTabItems.putAll(cp.vanillaTabItems());
+        creativeTabPlacements.clear();
+        creativeTabPlacements.putAll(cp.tabPlacements());
         registeredBlockDefsByHash.clear();
         registeredBlockDefsByHash.putAll(cp.blockDefsByHash());
         registeredBlocksByHash.clear();
@@ -5752,6 +5785,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         entityAttributes.clear();
         creativeTabItems.clear();
         vanillaCreativeTabItems.clear();
+        creativeTabPlacements.clear();
+        hasAnyMarrowAir = false;
         registeredBlockDefsByHash.clear();
         registeredBlocksByHash.clear();
         registeredItemsByHash.clear();
@@ -5995,10 +6030,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, parsed);
             boolean doubleTall = (bd.flags() & McntDefs.BLK_DOUBLE_TALL) != 0;
+            boolean airLike = (bd.flags() & McntDefs.BLK_AIR) != 0;
+            if (airLike) {
+                outline = Shapes.empty();
+                collision = Shapes.empty();
+                blockShapes = null;
+            }
             MarrowBlock mb = MarrowBlock.create(
-                bd.defId(), bd.stateBits(), faceClicked, doubleTall, bd.stateProps(),
+                bd.defId(), bd.stateBits(), faceClicked, doubleTall, airLike, bd.stateProps(),
                 props.setId(key), signalSource, outline, collision, blockShapes, runtime);
             blk = registerBlockInstance(bd.defId(), key, mb);
+            if (blk.defaultBlockState().isAir()) {
+                hasAnyMarrowAir = true;
+            }
         } else {
             BlockState stairBase = null;
             if (isStairs) {
@@ -6163,9 +6207,27 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         HashMap<Integer, LinkedHashSet<Item>> tabItems = new HashMap<>(Math.max(8, sorted.length * 2));
         LinkedHashSet<Item> unassigned = new LinkedHashSet<>();
+        HashMap<Identifier, List<Mc264ItemDisplay.PlacedItem>> extraPlacements = null;
         for (RegisteredModItem ri : modItems) {
             if (ri.item() == null || ri.item() == Items.AIR) {
                 continue;
+            }
+            boolean hasExplicitPlacements = false;
+            if (ri.def().display != null && ri.def().display.hasTabPlacements()) {
+                for (com.marrow.hostcore.ItemDisplay.TabPlacement tp : ri.def().display.tabPlacements) {
+                    Identifier tabId = Identifier.tryParse(tp.tabId());
+                    if (tabId == null) {
+                        runtime.diagnostics().warn("MCNT_CREATIVE_TAB_ID", "Skipping invalid MITD tab ID: " + tp.tabId());
+                        continue;
+                    }
+                    Identifier afterId = tp.afterItemId().isEmpty() ? null : Identifier.tryParse(tp.afterItemId());
+                    if (extraPlacements == null) {
+                        extraPlacements = new HashMap<>();
+                    }
+                    extraPlacements.computeIfAbsent(tabId, k -> new ArrayList<>())
+                        .add(new Mc264ItemDisplay.PlacedItem(ri.item(), afterId, tp.flags()));
+                    hasExplicitPlacements = true;
+                }
             }
             if (ri.def().tabId == McntDefs.CREATIVE_TAB_HIDDEN) {
                 continue;
@@ -6173,8 +6235,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             McntDefs.CreativeTabDef target = McntDefs.resolveCreativeTab(ri.def().id, ri.def().tabId, tabsByDefId);
             if (target != null) {
                 tabItems.computeIfAbsent(target.defId(), k -> new LinkedHashSet<>()).add(ri.item());
-            } else {
+            } else if (!hasExplicitPlacements) {
                 unassigned.add(ri.item());
+            }
+        }
+        if (extraPlacements != null) {
+            for (Map.Entry<Identifier, List<Mc264ItemDisplay.PlacedItem>> e : extraPlacements.entrySet()) {
+                creativeTabPlacements.compute(e.getKey(),
+                    (k, prev) -> Mc264ItemDisplay.mergePlacements(prev, e.getValue()));
             }
         }
         if (declaredDefault != null && !unassigned.isEmpty()) {
@@ -6309,9 +6377,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         List<Item> items = ad.creativeTabItems.get(tab);
-        Identifier tabKey = ad.vanillaCreativeTabItems.isEmpty() ? null : BuiltInRegistries.CREATIVE_MODE_TAB.getKey(tab);
+        boolean needKey = !ad.vanillaCreativeTabItems.isEmpty() || !ad.creativeTabPlacements.isEmpty();
+        Identifier tabKey = needKey ? BuiltInRegistries.CREATIVE_MODE_TAB.getKey(tab) : null;
         List<Item> appended = tabKey != null ? ad.vanillaCreativeTabItems.get(tabKey) : null;
-        if ((items == null || items.isEmpty()) && (appended == null || appended.isEmpty())) {
+        List<Mc264ItemDisplay.PlacedItem> placed = tabKey != null ? ad.creativeTabPlacements.get(tabKey) : null;
+        if ((items == null || items.isEmpty())
+            && (appended == null || appended.isEmpty())
+            && (placed == null || placed.isEmpty())) {
             return;
         }
         java.util.Collection<ItemStack> display = tab.getDisplayItems();
@@ -6328,6 +6400,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     search.add(stack.copy());
                 }
             }
+        }
+        if (placed != null && !placed.isEmpty()) {
+            Mc264ItemDisplay.applyTabPlacements(display, search, placed, params.enabledFeatures());
         }
     }
 
@@ -9716,7 +9791,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (!readState) {
                 st = chunk.getBlockState(pos);
             }
-            int stateId = (st == null || st.isAir()) ? 0 : Math.max(0, Block.getId(st));
+            int stateId = isCollapsedAir(st) ? 0 : Math.max(0, Block.getId(st));
             ad.runtime.recordBlockChange(dim, bx, by, bz, stateId);
         }
     }
@@ -10546,7 +10621,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         // 3. Block states (global u16 Block.getId, with all isAir() variants mapped to 0 so
         // cave_air and void_air never act as opaque blockers in WorldRead.raycast or sees_sky).
         boolean ok;
-        if (section.hasOnlyAir()) {
+        if (section.hasOnlyAir() && !(hasAnyMarrowAir && section.maybeHas(IS_MARROW_AIR))) {
             ok = chunkEncoder.writeUniformIfFits(
                 ring, dim, sx, sy, sz, generation, playerEdit, 0,
                 skyFill, blockFill, skyArr, blockArr, biomes, extraFlags
@@ -10563,7 +10638,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         BlockState st = states.get(x, y, z);
                         if (st != lastState) {
                             lastState = st;
-                            if (st == null || st.isAir()) {
+                            if (isCollapsedAir(st)) {
                                 lastId = 0;
                             } else {
                                 int rawId = Block.getId(st);

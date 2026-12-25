@@ -124,6 +124,8 @@ public final class ItemDef88 {
     public static final int ITEM_USE_ON_HOOK = 1 << 5;
     /** Item cannot be placed inside vanilla container items (shulker boxes, bundles). */
     public static final int ITEM_NO_CONTAINER_NEST = 1 << 6;
+    /** Item cannot be used in either input slot of a vanilla anvil ({@code AnvilMenu.createResult} veto). */
+    public static final int ITEM_NO_ANVIL = 1 << 7;
 
     private static final int MAX_ITEMS = 1_000_000;
 
@@ -158,6 +160,8 @@ public final class ItemDef88 {
     public final int reserved84;
     /** Optional trailing {@code MITX} v1 extended item properties (never {@code null}). */
     public final ItemExtras extras;
+    /** Optional trailing {@code MITD} v1 item-display metadata (never {@code null}). */
+    public final ItemDisplay display;
 
     /** Constructs an immutable {@code ItemDef88} covering all 88 serialized bytes. */
     public ItemDef88(
@@ -216,9 +220,10 @@ public final class ItemDef88 {
         this.tabId = tabId;
         this.reserved84 = reserved84;
         this.extras = ItemExtras.NONE;
+        this.display = ItemDisplay.NONE;
     }
 
-    private ItemDef88(ItemDef88 src, int newDefId, int newTabId, ItemExtras newExtras) {
+    private ItemDef88(ItemDef88 src, int newDefId, int newTabId, ItemExtras newExtras, ItemDisplay newDisplay) {
         this.defId = newDefId;
         this.id = src.id;
         this.idHash = src.idHash;
@@ -247,6 +252,7 @@ public final class ItemDef88 {
         this.tabId = newTabId;
         this.reserved84 = src.reserved84;
         this.extras = newExtras == null ? ItemExtras.NONE : newExtras;
+        this.display = newDisplay == null ? ItemDisplay.NONE : newDisplay;
     }
 
     /** Decodes a standalone 88-byte {@code ItemDef} record ({@code defId = -1}, {@code id = ""}). */
@@ -313,7 +319,7 @@ public final class ItemDef88 {
         if (this.defId == newDefId) {
             return this;
         }
-        return new ItemDef88(this, newDefId, tabId, extras);
+        return new ItemDef88(this, newDefId, tabId, extras, display);
     }
 
     /**
@@ -324,13 +330,19 @@ public final class ItemDef88 {
         if (this.tabId == newTabId) {
             return this;
         }
-        return new ItemDef88(this, defId, newTabId, extras);
+        return new ItemDef88(this, defId, newTabId, extras, display);
     }
 
     /** Returns a copy of this record with {@link #extras} attached. */
     public ItemDef88 withExtras(ItemExtras newExtras) {
         ItemExtras ex = newExtras == null ? ItemExtras.NONE : newExtras;
-        return this.extras == ex ? this : new ItemDef88(this, defId, tabId, ex);
+        return this.extras == ex ? this : new ItemDef88(this, defId, tabId, ex, display);
+    }
+
+    /** Returns a copy of this record with {@link #display} attached. */
+    public ItemDef88 withDisplay(ItemDisplay newDisplay) {
+        ItemDisplay dp = newDisplay == null ? ItemDisplay.NONE : newDisplay;
+        return this.display == dp ? this : new ItemDef88(this, defId, tabId, extras, dp);
     }
 
     /**
@@ -400,6 +412,7 @@ public final class ItemDef88 {
             out[i] = decodeRecord(mcntRaw, base + i * STRIDE, baseDefIndex + i, mcntRaw, po, pl);
         }
         ItemExtras.applyFromMcnt(mcntRaw, total, po, pl, out);
+        ItemDisplay.applyFromMcnt(mcntRaw, total, po, pl, out);
         return out;
     }
 
@@ -460,6 +473,11 @@ public final class ItemDef88 {
     /** Returns true when {@link #ITEM_STACKABLE_META} is set. */
     public boolean isStackableMeta() {
         return (flags & ITEM_STACKABLE_META) != 0;
+    }
+
+    /** Returns true when {@link #ITEM_NO_ANVIL} is set. */
+    public boolean isNoAnvil() {
+        return (flags & ITEM_NO_ANVIL) != 0;
     }
 
     /** Returns true when both records have identical 88-byte wire values, {@code defId}, and {@code id}. */

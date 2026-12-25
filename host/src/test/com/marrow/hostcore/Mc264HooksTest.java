@@ -6200,14 +6200,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 44, "expected 44 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 86,
-            "expected 86 base client target classes when agent=false, got "
+        check(serverTargets.size() == 45, "expected 45 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 87,
+            "expected 87 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 87,
-            "expected 87 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 88,
+            "expected 88 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 88, "expected 88 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 89, "expected 89 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
@@ -6245,6 +6245,8 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS, true).stream().anyMatch(h ->
             h.methodName().equals("onTrackingEnd") && h.targetOwner().equals(Mc264Hooks.XP_ORB_BRIDGE)),
             "EntityCallbacks hooks onTrackingEnd for XP_ORB_BRIDGE");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ANVIL_MENU, true), "server targets AnvilMenu");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ANVIL_MENU, false, false, false), "base client targets AnvilMenu");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SIMPLE_CONTAINER, true), "server targets SimpleContainer");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_PLAYER, true).stream().anyMatch(h ->
             h.methodName().equals("canEat") && h.targetOwner().equals(Mc264Hooks.PLAYER_OPS)),
@@ -6901,6 +6903,12 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "completeUsingItem", "()V")
                                 .contains(Mc264Hooks.ITEM_COMPONENTS + ".onFinishUsingItem"),
                             "patched 26.4.1 LivingEntity.completeUsingItem calls Mc264ItemComponents.onFinishUsingItem");
+                    } else if (Mc264Hooks.CLS_ANVIL_MENU.equals(internal)) {
+                        check(methodInvokes(patched, "createResult", "()V")
+                                .contains(Mc264Hooks.ITEM_DISPLAY + ".shouldVetoAnvil"),
+                            "patched 26.4.1 AnvilMenu.createResult calls Mc264ItemDisplay.shouldVetoAnvil");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "AnvilMenu patch is idempotent");
                     } else if (Mc264Hooks.CLS_CONNECTION.equals(internal)) {
                         check(methodInvokes(patched, "channelActive", "(Lio/netty/channel/ChannelHandlerContext;)V")
                                 .contains(Mc264Hooks.BULK_NET + ".onChannelActive"),

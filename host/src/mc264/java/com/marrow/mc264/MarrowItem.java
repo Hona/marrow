@@ -1,7 +1,9 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.ItemDef88;
+import com.marrow.hostcore.ItemDisplay;
 import com.marrow.hostcore.Xxh64;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -26,6 +28,7 @@ public class MarrowItem extends Item {
     private final boolean canNestInContainers;
     private final int continuousUseTicks;
     private final ItemUseAnimation useAnimOverride;
+    private final ItemDisplay.BarDef barDef;
     private long cachedItemHash;
 
     public MarrowItem(int defId, Item.Properties properties, HostCoreRuntime runtime) {
@@ -45,6 +48,19 @@ public class MarrowItem extends Item {
         int continuousUseTicks,
         ItemUseAnimation useAnimOverride
     ) {
+        this(defId, itemFlags, properties, runtime, canNestInContainers, continuousUseTicks, useAnimOverride, null);
+    }
+
+    public MarrowItem(
+        int defId,
+        int itemFlags,
+        Item.Properties properties,
+        HostCoreRuntime runtime,
+        boolean canNestInContainers,
+        int continuousUseTicks,
+        ItemUseAnimation useAnimOverride,
+        ItemDisplay.BarDef barDef
+    ) {
         super(properties);
         this.defId = defId;
         this.itemFlags = itemFlags;
@@ -52,6 +68,7 @@ public class MarrowItem extends Item {
         this.canNestInContainers = canNestInContainers;
         this.continuousUseTicks = Math.max(0, continuousUseTicks);
         this.useAnimOverride = useAnimOverride;
+        this.barDef = barDef;
     }
 
     /** Zero-based Marrow content definition ID. */
@@ -83,19 +100,42 @@ public class MarrowItem extends Item {
 
     @Override
     public boolean isBarVisible(ItemStack stack) {
-        return Mc264ItemComponents.readCustomBar(stack) >= 0 || super.isBarVisible(stack);
+        if (Mc264ItemComponents.readCustomBar(stack) >= 0) {
+            return true;
+        }
+        if (barDef != null && barDef.visMode() != ItemDisplay.BAR_VIS_NONE) {
+            return Mc264ItemDisplay.isBarVisible(stack, barDef);
+        }
+        return super.isBarVisible(stack);
     }
 
     @Override
     public int getBarWidth(ItemStack stack) {
         int bar = Mc264ItemComponents.readCustomBar(stack);
-        return bar >= 0 ? (bar >>> 24) : super.getBarWidth(stack);
+        if (bar >= 0) {
+            return bar >>> 24;
+        }
+        if (barDef != null && barDef.visMode() != ItemDisplay.BAR_VIS_NONE) {
+            return Mc264ItemDisplay.getBarWidth(stack, barDef);
+        }
+        return super.getBarWidth(stack);
     }
 
     @Override
     public int getBarColor(ItemStack stack) {
         int bar = Mc264ItemComponents.readCustomBar(stack);
-        return bar >= 0 ? (bar & 0x00FF_FFFF) : super.getBarColor(stack);
+        if (bar >= 0) {
+            return bar & 0x00FF_FFFF;
+        }
+        if (barDef != null && barDef.visMode() != ItemDisplay.BAR_VIS_NONE) {
+            return Mc264ItemDisplay.getBarColor(stack, barDef);
+        }
+        return super.getBarColor(stack);
+    }
+
+    @Override
+    public boolean isFoil(ItemStack stack) {
+        return Mc264ItemDisplay.isFoil(stack, barDef) || super.isFoil(stack);
     }
 
     @Override
@@ -145,6 +185,9 @@ public class MarrowItem extends Item {
         Identifier blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock());
         long blockHash = blockId != null ? Xxh64.hash(blockId.toString()) : 0L;
         int handOrdinal = ctx.getHand().ordinal();
+        if ((runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) != 0L) {
+            Mc264Adapter.refreshActingPlayer(player);
+        }
         boolean handled = runtime.dispatchItemAction(
             player != null ? player.getId() : 0L,
             Mc264Adapter.dimensionId(level),
@@ -197,6 +240,9 @@ public class MarrowItem extends Item {
         }
         BlockPos pos = player.blockPosition();
         ItemStack stack = player.getItemInHand(hand);
+        if ((runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) != 0L) {
+            Mc264Adapter.refreshActingPlayer(player);
+        }
         boolean handled = runtime.dispatchItemAction(
             player.getId(),
             Mc264Adapter.dimensionId(level),

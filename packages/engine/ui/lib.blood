@@ -132,7 +132,7 @@ pub const MAX_CLIPS: u64 = 32u64
 pub const MAX_TREE_STR_BYTES: u64 = 512u64
 
 /// Maximum number of Unicode codepoints buffered per frame in `UiContext.char_queue`.
-pub const MAX_CHAR_QUEUE: u64 = 16u64
+pub const MAX_CHAR_QUEUE: u64 = 256u64
 
 /// Maximum number of key press codes buffered per frame in `UiContext.key_queue`.
 pub const MAX_KEY_QUEUE: u64 = 16u64
@@ -698,9 +698,9 @@ pub struct UiContext {
     /// Whether an Alt modifier key is held this frame.
     pub alt_down: bool
     /// Fixed-capacity FIFO queue of Unicode codepoints received during the current frame.
-    pub char_queue: [u32; 16]
-    /// Number of valid queued codepoints currently stored in `char_queue` (`0..=16`).
-    pub char_count: u8
+    pub char_queue: [u32; 256]
+    /// Number of valid queued codepoints currently stored in `char_queue` (`0..=256`).
+    pub char_count: u16
     /// Fixed-capacity FIFO queue of GLFW/LWJGL key codes received during the current frame.
     pub key_queue: [u32; 16]
     /// Number of valid queued key codes currently stored in `key_queue` (`0..=16`).
@@ -999,8 +999,8 @@ pub fn UiContext.new() -> UiContext {
         prev_mouse_down: false
         ctrl_down: false
         alt_down: false
-        char_queue: [0u32; 16]
-        char_count: 0u8
+        char_queue: [0u32; 256]
+        char_count: 0u16
         key_queue: [0u32; 16]
         key_count: 0u8
         active_tokens: theme.vanilla_dark()
@@ -1650,7 +1650,7 @@ pub fn begin_frame(
         ctx.char_queue[cq_i] = 0u32
         cq_i += 1u64
     }
-    ctx.char_count = 0u8
+    ctx.char_count = 0u16
     let kq_i: u64 = 0u64
     while kq_i < MAX_KEY_QUEUE {
         ctx.key_queue[kq_i] = 0u32
@@ -2256,7 +2256,7 @@ pub fn set_input_ext(mut ctx: UiContext, scroll_x: f32, ctrl: bool, alt: bool) {
     ctx.alt_down = alt
 }
 
-/// Appends one Unicode codepoint to the 16-entry per-frame `char_queue`,
+/// Appends one Unicode codepoint to the 256-entry per-frame `char_queue`,
 /// silently dropping entries once full. Focused text inputs also recognize ASCII
 /// control codes `0x08` (Backspace), `0x0A`/`0x0D` (Enter), and `0x1B` (Escape).
 pub fn push_char_input(mut ctx: UiContext, codepoint: u32) {
@@ -2265,7 +2265,7 @@ pub fn push_char_input(mut ctx: UiContext, codepoint: u32) {
         return
     }
     ctx.char_queue[n] = codepoint
-    ctx.char_count = (n + 1u64).to_u8()
+    ctx.char_count = (n + 1u64).to_u16()
 }
 
 /// Removes and returns all queued Unicode codepoints from `char_queue` in FIFO order,
@@ -2274,7 +2274,7 @@ pub fn drain_chars(mut ctx: UiContext) -> Vec<u32> {
     let raw_n: u64 = ctx.char_count.to_u64()
     let n: u64 = if raw_n > MAX_CHAR_QUEUE { MAX_CHAR_QUEUE } else { raw_n }
     if n == 0u64 {
-        ctx.char_count = 0u8
+        ctx.char_count = 0u16
         return Vec.new<u32>()
     }
     let out: Vec<u32> = Vec.with_capacity<u32>(n)
@@ -2284,7 +2284,7 @@ pub fn drain_chars(mut ctx: UiContext) -> Vec<u32> {
         ctx.char_queue[i] = 0u32
         i += 1u64
     }
-    ctx.char_count = 0u8
+    ctx.char_count = 0u16
     out
 }
 
@@ -2385,7 +2385,7 @@ pub fn apply_text_input(mut ctx: UiContext, val: str, max_bytes: u64) -> str {
     let kn: u64 = if raw_kn > MAX_KEY_QUEUE { MAX_KEY_QUEUE } else { raw_kn }
     let raw: [u8] = val
     if cn == 0u64 && kn == 0u64 && raw.len() <= max_bytes {
-        ctx.char_count = 0u8
+        ctx.char_count = 0u16
         ctx.key_count = 0u8
         return val.clone()
     }
@@ -2412,7 +2412,7 @@ pub fn apply_text_input(mut ctx: UiContext, val: str, max_bytes: u64) -> str {
         }
         ci += 1u64
     }
-    ctx.char_count = 0u8
+    ctx.char_count = 0u16
 
     let write_k: u64 = 0u64
     let ki: u64 = 0u64

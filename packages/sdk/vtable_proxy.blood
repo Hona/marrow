@@ -6433,7 +6433,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn player_add_xp(player_id: u32, delta_points: i32) -> i32 {
         std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
             let .Some(i) = find_player_idx(st, player_id) else { return 0i32 }
-            let sum: i64 = st.players[i].xp_total.to_i64() + delta_points.to_i64()
+            let cur: i64 = xp_from_level_progress(st.players[i].xp_level, st.players[i].xp_progress)
+            let sum: i64 = cur + delta_points.to_i64()
             let clamped: i32 = if sum <= 0i64 { 0i32 } else if sum > SIM_I32_MAX_I64 { SIM_I32_MAX } else { sum.to_i32() }
             let (lvl, prog, tot): (i32, f32, i32) = recompute_xp(clamped)
             st.players[i].xp_level = lvl

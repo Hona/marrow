@@ -34,6 +34,7 @@ import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.ScheduledTickAccess;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Mirror;
+import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.RotatedPillarBlock;
 import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.SimpleWaterloggedBlock;
@@ -75,6 +76,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     private final BoundProp[] customProps;
     private final boolean faceClicked;
     private final boolean doubleTall;
+    private final boolean airLike;
     private final boolean signalSource;
     private volatile boolean dynamicSignalSource;
     private final VoxelShape outlineShape;
@@ -150,9 +152,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             VoxelShape outlineShape,
             VoxelShape collisionShape,
             Msh2ShapeReader shapes,
-            HostCoreRuntime runtime
+            HostCoreRuntime runtime,
+            boolean airLike
         ) {
-            super(defId, stateBits, faceClicked, doubleTall, stateProps, properties,
+            super(defId, stateBits, faceClicked, doubleTall, airLike, stateProps, properties,
                 signalSource, outlineShape, collisionShape, shapes, runtime);
         }
 
@@ -365,11 +368,30 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         Msh2ShapeReader shapes,
         HostCoreRuntime runtime
     ) {
+        return create(defId, stateBits, faceClicked, doubleTall, false, stateProps, properties,
+            signalSource, outlineShape, collisionShape, shapes, runtime);
+    }
+
+    /** Creates a {@link MarrowBlock} (or {@link Waterlogged} subclass), optionally flagged {@link McntDefs#BLK_AIR}. */
+    public static MarrowBlock create(
+        int defId,
+        int stateBits,
+        boolean faceClicked,
+        boolean doubleTall,
+        boolean airLike,
+        List<McntDefs.StatePropDef> stateProps,
+        BlockBehaviour.Properties properties,
+        boolean signalSource,
+        VoxelShape outlineShape,
+        VoxelShape collisionShape,
+        Msh2ShapeReader shapes,
+        HostCoreRuntime runtime
+    ) {
         if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
             return new Waterlogged(defId, stateBits, faceClicked, doubleTall, stateProps, properties,
-                signalSource, outlineShape, collisionShape, shapes, runtime);
+                signalSource, outlineShape, collisionShape, shapes, runtime, airLike);
         }
-        return new MarrowBlock(defId, stateBits, faceClicked, doubleTall, stateProps, properties,
+        return new MarrowBlock(defId, stateBits, faceClicked, doubleTall, airLike, stateProps, properties,
             signalSource, outlineShape, collisionShape, shapes, runtime);
     }
 
@@ -424,12 +446,30 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             signalSource, outlineShape, collisionShape, shapes, runtime);
     }
 
+    public MarrowBlock(
+        int defId,
+        int stateBits,
+        boolean faceClicked,
+        boolean doubleTall,
+        List<McntDefs.StatePropDef> stateProps,
+        BlockBehaviour.Properties properties,
+        boolean signalSource,
+        VoxelShape outlineShape,
+        VoxelShape collisionShape,
+        Msh2ShapeReader shapes,
+        HostCoreRuntime runtime
+    ) {
+        this(defId, stateBits, faceClicked, doubleTall, false, stateProps, properties,
+            signalSource, outlineShape, collisionShape, shapes, runtime);
+    }
+
     @SuppressWarnings("this-escape")
     public MarrowBlock(
         int defId,
         int stateBits,
         boolean faceClicked,
         boolean doubleTall,
+        boolean airLike,
         List<McntDefs.StatePropDef> stateProps,
         BlockBehaviour.Properties properties,
         boolean signalSource,
@@ -456,15 +496,16 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             }
         }
         this.doubleTall = doubleTall || hasHalf;
+        this.airLike = airLike;
         this.signalSource = signalSource;
-        this.outlineShape = outlineShape != null ? outlineShape : Shapes.block();
-        this.collisionShape = !this.hasCollision
+        this.outlineShape = airLike ? Shapes.empty() : (outlineShape != null ? outlineShape : Shapes.block());
+        this.collisionShape = (airLike || !this.hasCollision)
             ? Shapes.empty()
             : (collisionShape != null ? collisionShape : this.outlineShape);
         // Waterlogging never changes voxel geometry; exclude it so STATE_WATERLOGGED-only blocks
         // (for example cables) do not map waterlogged=true to MSH2 connection-arm mask 1.
         int shapeBits = stateBits & ~McntDefs.STATE_WATERLOGGED;
-        if (shapes != null && (shapeBits != 0 || builtProps.length > 0) && shapes.hasPerStateShape(defId)) {
+        if (!airLike && shapes != null && (shapeBits != 0 || builtProps.length > 0) && shapes.hasPerStateShape(defId)) {
             List<BlockState> possible = this.stateDefinition.getPossibleStates();
             IdentityHashMap<BlockState, VoxelShape> outMap = new IdentityHashMap<>(possible.size());
             IdentityHashMap<BlockState, VoxelShape> colMap = new IdentityHashMap<>(possible.size());
@@ -870,6 +911,26 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         return outlineFor(state);
     }
 
+    /** Returns {@code true} when this block was declared with {@link McntDefs#BLK_AIR}. */
+    public boolean isAirLike() {
+        return airLike;
+    }
+
+    @Override
+    protected RenderShape getRenderShape(BlockState state) {
+        return airLike ? RenderShape.INVISIBLE : super.getRenderShape(state);
+    }
+
+    @Override
+    protected boolean propagatesSkylightDown(BlockState state) {
+        return airLike ? state.getFluidState().isEmpty() : super.propagatesSkylightDown(state);
+    }
+
+    @Override
+    protected float getShadeBrightness(BlockState state, BlockGetter level, BlockPos pos) {
+        return airLike ? 1.0f : super.getShadeBrightness(state, level, pos);
+    }
+
     /** Marks this block type as a redstone signal source after a live {@code redstone_set} call. */
     public void markDynamicSignalSource() {
         this.dynamicSignalSource = true;
@@ -906,20 +967,35 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     protected void onPlace(BlockState state, Level level, BlockPos pos, BlockState oldState, boolean movedByPiston) {
         super.onPlace(state, level, pos, oldState, movedByPiston);
         if (runtime != null && !level.isClientSide()) {
+            int dim = Mc264Adapter.dimensionId(level);
             runtime.publishRedstoneSignal(
-                Mc264Adapter.dimensionId(level),
+                dim,
                 pos.getX(), pos.getY(), pos.getZ(),
                 level.getBestOwnOrNeighbourSignal(pos)
             );
+            // Emit EV_BLOCK_PLACE for non-player placements (/setblock, /fill, /clone, structures,
+            // pistons, WorldWrite.set_block); MarrowBlockItem.place fires setPlacedBy with the real placer.
+            if ((oldState == null || !oldState.is(this)) && !MarrowBlockItem.isInsideBlockItemPlace()) {
+                runtime.onBlockEvent(
+                    false,
+                    false,
+                    HostAbi.EV_BLOCK_PLACE,
+                    0L,
+                    dim,
+                    pos.getX(), pos.getY(), pos.getZ(),
+                    resolveStateFacing(state),
+                    state != null ? state : this,
+                    0,
+                    false,
+                    ItemStack.EMPTY,
+                    0
+                );
+            }
         }
     }
 
-    /** Resolves the clicked face captured by {@link MarrowBlockItem#place}, falling back to block facing. */
-    static int resolvePlacedFace(BlockState state) {
-        int pending = MarrowBlockItem.consumePendingClickedFace();
-        if (pending >= 0 && pending <= 5) {
-            return pending;
-        }
+    /** Resolves block facing without consuming {@link MarrowBlockItem}'s pending clicked face. */
+    static int resolveStateFacing(BlockState state) {
         if (state != null) {
             if (state.hasProperty(BlockStateProperties.FACING)) {
                 return state.getValue(BlockStateProperties.FACING).get3DDataValue();
@@ -929,6 +1005,15 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             }
         }
         return 0;
+    }
+
+    /** Resolves the clicked face captured by {@link MarrowBlockItem#place}, falling back to block facing. */
+    static int resolvePlacedFace(BlockState state) {
+        int pending = MarrowBlockItem.consumePendingClickedFace();
+        if (pending >= 0 && pending <= 5) {
+            return pending;
+        }
+        return resolveStateFacing(state);
     }
 
     @Override
