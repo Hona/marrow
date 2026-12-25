@@ -7,8 +7,6 @@ import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.brigadier.arguments.IntegerArgumentType;
-import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
@@ -25,6 +23,8 @@ import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.SuggestionBox;
+import net.minecraft.commands.arguments.IntegerArgument;
+import net.minecraft.commands.arguments.StringArgument;
 import net.minecraft.commands.suggestions.SuggestionContext;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.permissions.PermissionProviderCheck;
@@ -400,25 +400,25 @@ public final class Mc264ClientCommands {
                     .then(lit("on", restricted).executes(NOOP))
                     .then(lit("off", restricted).executes(NOOP)))
                 .then(lit("new", restricted)
-                    .then(arg("prompt", StringArgumentType.greedyString(), restricted).executes(NOOP)))
+                    .then(arg("prompt", StringArgument.greedyString(), restricted).executes(NOOP)))
                 .then(lit("edit", restricted)
-                    .then(arg("id", StringArgumentType.word(), restricted).suggests(modIds)
-                        .then(arg("prompt", StringArgumentType.greedyString(), restricted).executes(NOOP))))
+                    .then(arg("id", StringArgument.word(), restricted).suggests(modIds)
+                        .then(arg("prompt", StringArgument.greedyString(), restricted).executes(NOOP))))
                 .then(lit("reload", restricted).executes(NOOP)
-                    .then(arg("id", StringArgumentType.word(), restricted).suggests(modIds).executes(NOOP)))
+                    .then(arg("id", StringArgument.word(), restricted).suggests(modIds).executes(NOOP)))
                 .then(lit("load", restricted)
-                    .then(arg("target", StringArgumentType.greedyString(), restricted).suggests(modIds).executes(NOOP)))
+                    .then(arg("target", StringArgument.greedyString(), restricted).suggests(modIds).executes(NOOP)))
                 .then(lit("disable", restricted)
-                    .then(arg("id", StringArgumentType.word(), restricted).suggests(modIds).executes(NOOP)))
+                    .then(arg("id", StringArgument.word(), restricted).suggests(modIds).executes(NOOP)))
                 .then(lit("enable", restricted)
-                    .then(arg("id", StringArgumentType.word(), restricted).suggests(modIds).executes(NOOP)))
+                    .then(arg("id", StringArgument.word(), restricted).suggests(modIds).executes(NOOP)))
                 .then(lit("rollback", restricted)
-                    .then(arg("id", StringArgumentType.word(), restricted).suggests(modIds).executes(NOOP)
-                        .then(arg("rev", IntegerArgumentType.integer(1), restricted).executes(NOOP))))
+                    .then(arg("id", StringArgument.word(), restricted).suggests(modIds).executes(NOOP)
+                        .then(arg("rev", IntegerArgument.integer(1), restricted).executes(NOOP))))
                 .then(lit("unload", restricted)
-                    .then(arg("id", StringArgumentType.word(), restricted).suggests(modIds).executes(NOOP)))
+                    .then(arg("id", StringArgument.word(), restricted).suggests(modIds).executes(NOOP)))
                 .then(lit("cancel", restricted).executes(NOOP)
-                    .then(arg("job_id", IntegerArgumentType.integer(1), restricted).executes(NOOP)));
+                    .then(arg("job_id", IntegerArgument.integer(1), restricted).executes(NOOP)));
         }
         dispatcher.register(mod);
 
@@ -427,7 +427,7 @@ public final class Mc264ClientCommands {
             xray.then(lit(mode, restricted).executes(NOOP));
         }
         xray.then(lit("radius", restricted)
-            .then(arg("blocks", IntegerArgumentType.integer(8, 128), restricted).executes(NOOP)));
+            .then(arg("blocks", IntegerArgument.integer(8, 128), restricted).executes(NOOP)));
         xray.then(lit("allow_all", restricted)
             .then(lit("on", restricted).executes(NOOP))
             .then(lit("off", restricted).executes(NOOP)));
@@ -438,25 +438,25 @@ public final class Mc264ClientCommands {
             .then(lit("status", restricted).executes(NOOP))
             .then(lit("pack", restricted).executes(NOOP))
             .then(lit("snapshot", restricted).executes(NOOP)
-                .then(arg("label", StringArgumentType.greedyString(), restricted).executes(NOOP)))
+                .then(arg("label", StringArgument.greedyString(), restricted).executes(NOOP)))
             .then(lit("snap", restricted).executes(NOOP)
-                .then(arg("label", StringArgumentType.greedyString(), restricted).executes(NOOP)))
+                .then(arg("label", StringArgument.greedyString(), restricted).executes(NOOP)))
             .then(lit("snapshots", restricted).executes(NOOP))
             .then(lit("snaps", restricted).executes(NOOP))
             .then(lit("rewind", restricted)
                 .then(lit("latest", restricted).executes(NOOP))
-                .then(arg("id", IntegerArgumentType.integer(1), restricted).executes(NOOP)))
+                .then(arg("target", StringArgument.greedyString(), restricted).executes(NOOP)))
             .then(simBranch("forecast", restricted, false))
             .then(simBranch("fastforward", restricted, true))
             .then(simBranch("ff", restricted, true))
             .then(lit("catchup", restricted).executes(NOOP)
                 .then(lit("preview", restricted).executes(NOOP))
                 .then(lit("skip", restricted).executes(NOOP))
-                .then(arg("ticks", IntegerArgumentType.integer(1, (int) Mc264ServerCommands.MAX_SIM_TICKS), restricted).executes(NOOP)))
+                .then(arg("ticks", IntegerArgument.integer(1, (int) Mc264ServerCommands.MAX_SIM_TICKS), restricted).executes(NOOP)))
             .then(lit("quarantine", restricted)
-                .then(arg("mod", StringArgumentType.word(), restricted).suggests(modIds).executes(NOOP)))
+                .then(arg("mod", StringArgument.word(), restricted).suggests(modIds).executes(NOOP)))
             .then(lit("unquarantine", restricted)
-                .then(arg("mod", StringArgumentType.word(), restricted).suggests(modIds).executes(NOOP)))
+                .then(arg("mod", StringArgument.word(), restricted).suggests(modIds).executes(NOOP)))
             .then(lit("config", restricted)
                 .then(lit("reload", restricted).executes(NOOP)))
             .then(lit("reload-config", restricted).executes(NOOP));
@@ -469,9 +469,9 @@ public final class Mc264ClientCommands {
         boolean allowCancel
     ) {
         LiteralArgumentBuilder<SuggestionContext> b = lit(name, req)
-            .then(arg("ticks", IntegerArgumentType.integer(1, (int) Mc264ServerCommands.MAX_SIM_TICKS), req).executes(NOOP)
+            .then(arg("ticks", IntegerArgument.integer(1, (int) Mc264ServerCommands.MAX_SIM_TICKS), req).executes(NOOP)
                 .then(lit("--exact", req).executes(NOOP))
-                .then(arg("max_ms", IntegerArgumentType.integer(1, 600_000), req).executes(NOOP)
+                .then(arg("max_ms", IntegerArgument.integer(1, 600_000), req).executes(NOOP)
                     .then(lit("--exact", req).executes(NOOP))));
         if (allowCancel) {
             b.then(lit("cancel", req).executes(NOOP));

@@ -685,3 +685,380 @@ test "timeline_ui_0xff02_nodes_actions_f1_escape_and_close" {
         assert q_after.contains("\"snapshots\":[]")
     }
 }
+
+@derive(Copy)
+priv struct TluiOverlayProbe {
+    pub hud_calls: u32
+    pub screen_mouse_calls: u32
+    pub stole_clicks: u32
+}
+
+priv layer TluiOverlayDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn retire_slot(_slot: u32) -> str { "" }
+    fn call(_slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 {
+            trap_out[0u64] = 0u8
+        }
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: TluiOverlayProbe = std.hot.box_take<TluiOverlayProbe>(sh)
+        if a1 == wire.HOOK_HUD_2D {
+            st.hud_calls += 1u32
+            let uh: u64 = ui_handle()
+            if uh != 0u64 {
+                let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+                let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+                if u_sl[0u64].mouse_clicked {
+                    st.stole_clicks += 1u32
+                    u_sl[0u64].mouse_clicked = false
+                }
+                ui.push_ui_node(
+                    mut u_sl[0u64],
+                    "jei.overlay",
+                    marrow.UiRole.Button,
+                    "Overlay",
+                    0.0f32,
+                    false,
+                    true,
+                    false,
+                    marrow.Rect { x: 0.0f32, y: 0.0f32, w: 640.0f32, h: 360.0f32 },
+                )
+                rt_box_put<ui.UiContext>(uh, move u_bx)
+            }
+        } else if a1 == wire.HOOK_SCREEN_MOUSE {
+            st.screen_mouse_calls += 1u32
+            let bh: u64 = bridge_handle()
+            if bh != 0u64 {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].out_flags = b_sl[0u64].out_flags | wire.OUT_CANCEL_EVENT
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+        }
+        std.hot.box_put<TluiOverlayProbe>(sh, move st)
+        0i64
+    }
+}
+
+priv fn tlui_has_node_suffix(suffix: str) -> bool needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return false
+    }
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < u_sl[0u64].nodes.len() {
+        if u_sl[0u64].nodes[i].id.ends_with(suffix) {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+    found
+}
+
+priv fn tlui_node_bounds(full_id: str) -> Option<marrow.Rect> needs { RtC } {
+    let uh: u64 = ui_handle()
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let res: Option<marrow.Rect> = ui.find_node_bounds(u_sl[0u64], full_id)
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+    res
+}
+
+priv fn tlui_assert_bridge_unborrowed() needs { RtC } {
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+    assert !c_sl[0u64].world_borrowed_to_bridge
+    rt_box_put<RuntimeCore>(ch, move c_bx)
+    let bh: u64 = bridge_handle()
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    assert !b_sl[0u64].is_server_hook
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn tlui_click_rect_center(f_addr: u64, r: marrow.Rect, gui_scale: f32) needs { sys.SysC, RtC } {
+    raw_write_f32(f_addr + wire.HF_MOUSE_X, (r.x + r.w * 0.5f32) * gui_scale)
+    raw_write_f32(f_addr + wire.HF_MOUSE_Y, (r.y + r.h * 0.5f32) * gui_scale)
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+    c_sl[0u64].mouse_clicked = true
+    rt_box_put<RuntimeCore>(ch, move c_bx)
+}
+
+test "builtin_modal_blocks_dyn_hud_and_screen_mouse_then_resumes" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, true)
+
+        let sh: u64 = std.hot.box_new<TluiOverlayProbe>(TluiOverlayProbe {
+            hud_calls: 0u32,
+            screen_mouse_calls: 0u32,
+            stole_clicks: 0u32,
+        })
+        defer { let _d: bool = std.hot.try_box_drop<TluiOverlayProbe>(sh) }
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].loader.slots[0u64].active = true
+            c_sl[0u64].loader.slots[0u64].enabled = true
+            c_sl[0u64].loader.slots[0u64].hooks_mask = wire.HOOK_HUD_2D | wire.HOOK_SCREEN_MOUSE
+            c_sl[0u64].loader.active_hooks_mask = wire.HOOK_HUD_2D | wire.HOOK_SCREEN_MOUSE
+            c_sl[0u64].active_dyn_slots_valid = false
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        let pop_buf: [u8; 64] = [0u8; 64]
+        provide { TluiOverlayDyn(sh) } {
+            // 1. 0xFF01 open: dynamic HUD overlay and HOOK_SCREEN_MOUSE are skipped; wb.close works.
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "0xFF01") == CTL_OK
+            let _t1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            let _ = dual_ring_cmd_pop(cc, mut pop_buf)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+
+            let sm1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SCREEN_MOUSE)
+            assert (sm1 & wire.OUT_CANCEL_EVENT) == 0u32
+            let _h1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            tlui_assert_bridge_unborrowed()
+            assert !tlui_has_node_suffix("jei.overlay")
+            assert tlui_node_bounds("mod:marrow/wb.panel").is_some()
+            let .Some(wb_close_r) = tlui_node_bounds("mod:marrow/wb.close") else { assert false; return }
+
+            tlui_click_rect_center(f_addr, wb_close_r, 2.0f32)
+            let hc1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            tlui_assert_bridge_unborrowed()
+            assert (hc1 & wire.OUT_GRAB_CURSOR) != 0u32
+            let .Some((op1, fl1, _)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+            assert op1 == wire.CMD_OPEN_SCREEN && fl1 == 0u16
+            {
+                let st: TluiOverlayProbe = std.hot.box_take<TluiOverlayProbe>(sh)
+                assert st.hud_calls == 0u32
+                assert st.screen_mouse_calls == 0u32
+                assert st.stole_clicks == 0u32
+                std.hot.box_put<TluiOverlayProbe>(sh, move st)
+            }
+
+            // Immediately after 0xFF01 closes, dynamic HOOK_HUD_2D resumes.
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            let _ha1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            assert tlui_has_node_suffix("jei.overlay")
+            {
+                let st: TluiOverlayProbe = std.hot.box_take<TluiOverlayProbe>(sh)
+                assert st.hud_calls == 1u32
+                std.hot.box_put<TluiOverlayProbe>(sh, move st)
+            }
+
+            // 2. 0xFF02 open: dynamic HUD overlay and HOOK_SCREEN_MOUSE are skipped; tl.close works.
+            assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "0xFF02") == CTL_OK
+            let _t2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            let _ = dual_ring_cmd_pop(cc, mut pop_buf)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+
+            let sm2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SCREEN_MOUSE)
+            assert (sm2 & wire.OUT_CANCEL_EVENT) == 0u32
+            let _h2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            tlui_assert_bridge_unborrowed()
+            assert !tlui_has_node_suffix("jei.overlay")
+            assert tlui_node_bounds("mod:marrow/tl.panel").is_some()
+            let .Some(tl_close_r) = tlui_node_bounds("mod:marrow/tl.close") else { assert false; return }
+
+            tlui_click_rect_center(f_addr, tl_close_r, 2.0f32)
+            let hc2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            tlui_assert_bridge_unborrowed()
+            assert (hc2 & wire.OUT_GRAB_CURSOR) != 0u32
+            let .Some((op2, fl2, _)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+            assert op2 == wire.CMD_OPEN_SCREEN && fl2 == 0u16
+            {
+                let st: TluiOverlayProbe = std.hot.box_take<TluiOverlayProbe>(sh)
+                assert st.hud_calls == 1u32
+                assert st.screen_mouse_calls == 0u32
+                assert st.stole_clicks == 0u32
+                std.hot.box_put<TluiOverlayProbe>(sh, move st)
+            }
+
+            // Immediately after 0xFF02 closes, dynamic HOOK_HUD_2D resumes again.
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            let _ha2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            assert tlui_has_node_suffix("jei.overlay")
+            {
+                let st: TluiOverlayProbe = std.hot.box_take<TluiOverlayProbe>(sh)
+                assert st.hud_calls == 2u32
+                std.hot.box_put<TluiOverlayProbe>(sh, move st)
+            }
+        }
+    }
+}
+
+test "timeline_ui_readable_delta_labels_clear_footer_and_restore_closes_mod_screen" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+        raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+        raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+        raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        // 1. Readable port_deltas labels: strip minecraft:, keep ns:path, Energy without hash, hex fallback.
+        let h_iron: u64 = 0x76D3_04A5_1111_2222u64
+        let h_enr: u64 = 0x96B5_3FA9_3333_4444u64
+        let h_unk: u64 = 0xDEAD_BEEF_0000_0001u64
+        let h_fe: u64 = 0x3000_0001_0000_0000u64
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].item_id_names.insert(h_iron, "minecraft:iron_ingot".clone())
+            b_sl[0u64].item_id_names.insert(h_enr, "mekanism:enriched_iron".clone())
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        let deltas: Vec<TimelinePortDelta> = Vec.new<TimelinePortDelta>()
+        deltas.push(TimelinePortDelta { source: TL_SRC_WORLD_MIRROR, domain: 0u8, resource_hash: h_iron, meta_id: 0u32, before: 10i64, after: 6i64, delta: -4i64 })
+        deltas.push(TimelinePortDelta { source: TL_SRC_PORT_BUS, domain: 0u8, resource_hash: h_enr, meta_id: 0u32, before: 0i64, after: 4i64, delta: 4i64 })
+        deltas.push(TimelinePortDelta { source: TL_SRC_PORT_BUS, domain: 2u8, resource_hash: h_fe, meta_id: 0u32, before: 0i64, after: 20i64, delta: 20i64 })
+        deltas.push(TimelinePortDelta { source: TL_SRC_WORLD_MIRROR, domain: 0u8, resource_hash: h_unk, meta_id: 0u32, before: 0i64, after: 1i64, delta: 1i64 })
+        deltas.push(TimelinePortDelta { source: TL_SRC_WORLD_MIRROR, domain: 0u8, resource_hash: h_iron, meta_id: 7u32, before: 0i64, after: 2i64, delta: 2i64 })
+        let rec: LastReceipt = LastReceipt {
+            kind: "catchup",
+            ticks_requested: 100u64,
+            ticks_run: 100u64,
+            exact: false,
+            start_tick: 0u64,
+            end_tick: 100u64,
+            wall_ns: 1_000_000u64,
+            stop_reason: "completed",
+            coalesced_cmds: 0u64,
+            suppressed_cmds: 0u64,
+            pending_flush_cmds: 0u64,
+            dropped_items: 0u64,
+            first_starved_tick: .None,
+            first_full_tick: .None,
+            delta_items: 0i64,
+            delta_fluid_mb: 0i64,
+            delta_energy_fe: 0i64,
+            delta_chem_mb: 0i64,
+            port_deltas: move deltas,
+        }
+        let lines: Vec<TlDeltaLine> = tl_ui_collect_delta_lines(rec)
+        assert lines.len() == 5u64
+        assert lines[0u64].left == "iron_ingot (chest)"
+        assert lines[1u64].left == "mekanism:enriched_iron (bus)"
+        assert lines[2u64].left == "Energy (bus)"
+        assert lines[2u64].right == "+20 FE"
+        assert lines[3u64].left == "Item deadbeef (chest)"
+        assert lines[4u64].left == "iron_ingot#7 (chest)"
+
+        // 2. Stale queued footer clears on start_ff, cancel_ff, and run_forecast; errors/prompts stay.
+        let th: u64 = tl_ensure_slot()
+        {
+            let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(th)
+            let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+            sl[0u64].ui.status_msg = "Click Confirm #1? again to rewind."
+            sl[0u64].ui.status_is_err = false
+            tl_ui_clear_queued_status(mut sl[0u64].ui)
+            assert sl[0u64].ui.status_msg == "Click Confirm #1? again to rewind."
+            sl[0u64].ui.status_msg = "Queued error"
+            sl[0u64].ui.status_is_err = true
+            tl_ui_clear_queued_status(mut sl[0u64].ui)
+            assert sl[0u64].ui.status_msg == "Queued error"
+            sl[0u64].ui.status_msg = "Queued simulation."
+            sl[0u64].ui.status_is_err = false
+            rt_box_put<TimelineBox>(th, move bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.start_ff", "{\"ticks\":20,\"max_ms\":1000,\"exact\":false,\"reason\":\"ff\"}") == CTL_OK
+        {
+            let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(th)
+            let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+            assert sl[0u64].ui.status_msg.is_empty()
+            sl[0u64].ui.status_msg = "Cancelling run.."
+            rt_box_put<TimelineBox>(th, move bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.cancel_ff", "") == CTL_OK
+        {
+            let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(th)
+            let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+            assert sl[0u64].ui.status_msg.is_empty()
+            sl[0u64].ui.status_msg = "Queued dry-run preview."
+            rt_box_put<TimelineBox>(th, move bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.run_forecast", "{\"ticks\":10,\"max_ms\":500,\"exact\":false}") == CTL_OK
+        {
+            let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(th)
+            let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+            assert sl[0u64].ui.status_msg.is_empty()
+            rt_box_put<TimelineBox>(th, move bx)
+        }
+
+        // 3. Restore closes an open mod MarrowScreen (< 0xFF00), but leaves 0xFF02 open.
+        let snap_id: i32 = sp_call_c_set_config(0u64, "marrow.ctl.sim.snapshot", "{\"label\":\"s1\",\"unix_ms\":1000}")
+        assert snap_id >= 1i32
+        let pop_buf: [u8; 64] = [0u8; 64]
+        while dual_ring_cmd_pop(cc, mut pop_buf).is_some() {}
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].active_screen_id = 42u32
+            b_sl[0u64].marrow_screen_open = true
+            b_sl[0u64].screen_open = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.restore", "{\"id\":${snap_id}}") == snap_id
+        let .Some((cop, cfl, clen)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert cop == wire.CMD_OPEN_SCREEN && cfl == 0u16 && clen == 16u32
+        assert rt_bridge_active_screen_id() == 0u32
+        assert !rt_bridge_marrow_screen_open()
+
+        tlui_open_0xff02(f_addr, cc)
+        while dual_ring_cmd_pop(cc, mut pop_buf).is_some() {}
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.restore", "{\"id\":${snap_id}}") == snap_id
+        assert dual_ring_cmd_pop(cc, mut pop_buf).is_none()
+        assert rt_bridge_active_screen_id() == SCREEN_TIMELINE.to_u32()
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].builtin_screen == SCREEN_TIMELINE
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+    }
+}

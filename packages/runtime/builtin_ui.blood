@@ -385,7 +385,7 @@ priv fn rt_builtin_ui_tick(mut core: RuntimeCore, frame_addr: u64) -> u32 needs 
 /// Pushes deferred character/key input into `ctx` and renders active built-in
 /// runtime HUD overlays and `0xFF00+` screens under `owner_mod = "marrow"`.
 ///
-/// Called from `HOOK_HUD_2D` after dynamic mod dispatch and before
+/// Called from `HOOK_HUD_2D` after dynamic mod dispatch (skipped while `core.builtin_screen != 0u16`) and before
 /// `rt_prune_stale_ctx_focus` / `rt_wants_text_input` so focused built-in inputs
 /// drive `OUT_TEXT_INPUT` and appear in `GET /tree`.
 priv fn rt_builtin_ui_draw(

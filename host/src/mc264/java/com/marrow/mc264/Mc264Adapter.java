@@ -598,6 +598,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             runtime.setEmittedRedstone(dim, x, y, z, 0);
             runtime.publishRedstoneSignal(dim, x, y, z, 0);
         }
+
+        @Override
+        public void closeOpenModScreen() {
+            Mc264Adapter.this.closeOpenModMarrowScreen();
+        }
     };
     static Mc264Adapter activeAdapter() { return active; }
     HostCoreRuntime hostRuntime() { return runtime; }
@@ -751,6 +756,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int SDL_SCANCODE_LIMIT = 512;
 
     private volatile boolean marrowScreenOpen;
+    private volatile int activeMarrowScreenId;
     private volatile boolean suspendedForVanillaChild;
     private volatile int pendingOpenScreenFlags;
     private boolean closingMarrowScreen;
@@ -1079,12 +1085,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setClientCommandListener(new HostCoreRuntime.ClientCommandListener() {
             @Override
             public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
-                handleOpenScreen(open, open ? HostCoreRuntime.OPEN_SCREEN_FLAG_OPEN : 0);
+                handleOpenScreen(open, screenId, open ? HostCoreRuntime.OPEN_SCREEN_FLAG_OPEN : 0);
             }
 
             @Override
             public void onOpenScreenEx(int player, int screenId, int dim, long pos64, boolean open, int flags) {
-                handleOpenScreen(open, flags);
+                handleOpenScreen(open, screenId, flags);
             }
 
             @Override
@@ -1271,6 +1277,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.clearMenuActionRing();
         lastMenuInstance = null;
         marrowScreenOpen = false;
+        activeMarrowScreenId = 0;
         suspendedForVanillaChild = false;
         inClientSendCommand = false;
         drawerCursorOwned = false;
@@ -1388,6 +1395,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     void openMarrowScreenFromMenuButton(Minecraft mc, int flags) {
         this.marrowScreenOpen = true;
+        this.activeMarrowScreenId = 0;
         this.suspendedForVanillaChild = false;
         this.pendingOpenScreenFlags = flags;
         applyOpenScreen(mc, true, flags);
@@ -1395,6 +1403,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     void onMarrowScreenReplacedSync(Minecraft mc) {
         this.marrowScreenOpen = true;
+        this.activeMarrowScreenId = 0;
         this.suspendedForVanillaChild = false;
         drawerCursorOwned = false;
         releaseModHolds(mc, false);
@@ -1416,12 +1425,31 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     void clearSuspendedMarrowScreen(Minecraft mc) {
         suspendedForVanillaChild = false;
         marrowScreenOpen = false;
+        activeMarrowScreenId = 0;
         Mc264ScreenHooks.resetForScreenClosed();
         syncScreenOpenFlag(mc);
     }
 
-    private void handleOpenScreen(boolean open, int flags) {
+    /** Closes an active mod {@link MarrowScreen} (ID {@code < 0xFF00}) on the client thread. */
+    private void closeOpenModMarrowScreen() {
+        Minecraft mc = this.client;
+        if (mc == null) {
+            return;
+        }
+        mc.execute(() -> {
+            if (runtime != null && runtime.isInitialized() && !runtime.isShutdown()) {
+                runtime.drainClientCommands();
+            }
+            if (marrowScreenOpen && activeMarrowScreenId < 0xFF00
+                && mc.gui != null && MarrowScreen.isInstance(mc.gui.screen())) {
+                handleOpenScreen(false, 0, 0);
+            }
+        });
+    }
+
+    private void handleOpenScreen(boolean open, int screenId, int flags) {
         this.marrowScreenOpen = open;
+        this.activeMarrowScreenId = open ? (screenId & 0xFFFF) : 0;
         if (open) {
             this.suspendedForVanillaChild = false;
             this.pendingOpenScreenFlags = flags;
@@ -1466,6 +1494,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     if (prev != null && allowOver && parent == null) {
                         // Never hijack DeathScreen, ConfirmLinkScreen, or ChatScreen.
                         marrowScreenOpen = false;
+                        activeMarrowScreenId = 0;
                         syncScreenOpenFlag(mc);
                         return;
                     }
@@ -1553,6 +1582,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (!closingMarrowScreen) {
             marrowScreenOpen = false;
+            activeMarrowScreenId = 0;
             Mc264ScreenHooks.resetForScreenClosed();
             syncScreenOpenFlag(this.client);
         }
@@ -9287,6 +9317,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, 0L);
         }
         ad.marrowScreenOpen = false;
+        ad.activeMarrowScreenId = 0;
         ad.suspendedForVanillaChild = false;
         MarrowScreen.clearParent(mc);
         Mc264ScreenHooks.resetForScreenClosed();

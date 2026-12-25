@@ -493,7 +493,7 @@ public final class Mc264ServerCommands {
 
         return switch (sub) {
             case "", "help" -> List.of(new CommandReply(true,
-                "/marrow <status|pack|xray|timeline|snapshot [label]|snapshots|rewind <id|latest>|"
+                "/marrow <status|pack|xray|timeline|snapshot [label]|snapshots|rewind <id|latest|label>|"
                     + "forecast <ticks> [max_ms] [--exact]|ff <ticks> [max_ms] [--exact]|"
                     + "catchup [ticks|preview|skip]|quarantine <mod>|unquarantine <mod>|config reload|reload-config>"));
             case "status" -> handleStatus(ops);
@@ -685,19 +685,46 @@ public final class Mc264ServerCommands {
 
     private static List<CommandReply> handleRewind(RuntimeOps ops, String tail) {
         if (tail.isEmpty()) {
-            return List.of(new CommandReply(false, "Usage: /marrow rewind <id|latest>"));
+            return List.of(new CommandReply(false, "Usage: /marrow rewind <id|latest|label>"));
         }
         long id;
         if ("latest".equalsIgnoreCase(tail)) {
             id = 0L;
         } else {
             Long parsed = parseUnsignedLong(tail);
-            if (parsed == null || parsed <= 0L) {
-                return List.of(new CommandReply(false, "Usage: /marrow rewind <id|latest>"));
+            if (parsed != null && parsed > 0L) {
+                id = parsed;
+            } else {
+                long byLabel = resolveSnapshotIdByLabel(ops, tail);
+                if (byLabel <= 0L) {
+                    return List.of(new CommandReply(false, "No snapshot found matching '" + tail + "'."));
+                }
+                id = byLabel;
             }
-            id = parsed;
         }
         return List.of(ops.rewindReply(id));
+    }
+
+    /** Resolves an exact snapshot label to the most recent (highest-ID) matching snapshot, or {@code 0}. */
+    private static long resolveSnapshotIdByLabel(RuntimeOps ops, String label) {
+        JsonObject tl = queryJsonObject(ops, HostCoreRuntime.QUERY_TIMELINE_JSON);
+        if (tl == null || !tl.has("snapshots") || !tl.get("snapshots").isJsonArray()) {
+            return 0L;
+        }
+        long bestId = 0L;
+        for (JsonElement el : tl.getAsJsonArray("snapshots")) {
+            if (!el.isJsonObject()) {
+                continue;
+            }
+            JsonObject s = el.getAsJsonObject();
+            if (label.equals(jsonStr(s, "label", ""))) {
+                long sid = jsonLong(s, "id", 0L);
+                if (sid > bestId) {
+                    bestId = sid;
+                }
+            }
+        }
+        return bestId;
     }
 
     private record SimArgs(long ticks, long maxMs, boolean exact) {}
