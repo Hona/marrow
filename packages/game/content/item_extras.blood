@@ -1,0 +1,964 @@
+namespace content
+
+// Optional trailing `MITX` v1 extended item-properties CSR table for `MCNT` v1.
+//
+// Keeps `STRIDE_ITEM = 88` unchanged and emits zero bytes when no item declares extras.
+// Stored at the 8-byte-aligned offset written to `TBL_ENCHANTMENT` directory entry `+12` (`0x9C`)
+// when `CONTENT_FLAG_ITEM_EXTRAS` (`1 << 8`) is set in the `MCNT` header flags.
+//
+// Header (16 B, LE):
+//   0..4   magic         u32  "MITX" (0x5854494D)
+//   4..6   version       u16  1
+//   6..8   entry_stride  u16  104
+//   8..12  entry_count   u32  sparse entries sorted strictly ascending by item_idx
+//   12..16 effect_count  u32  total 20-byte effect pool records following entries (<= 65535)
+//
+// Entry (104 B, LE):
+//   0..4    item_idx                 u32
+//   4..8    flags                    u32  MITX_FLAG_*
+//   8..12   consume_seconds          f32  (<= 0 uses vanilla default 1.6s)
+//   12..16  fuel_burn_ticks          u32  (0 = not a cooking fuel)
+//   16..20  continuous_use_ticks     u32  (0 = default Item.getUseDuration)
+//   20..22  compost_chance_bps       u16  (0, 3000, 5000, 6500, 8500, or 10000)
+//   22      use_anim                 u8   (0..=11, matching ItemUseAnimation)
+//   23      villager_food            u8   (0 = none)
+//   24      tool_damage_per_block    u8   (used when MITX_FLAG_HAS_TOOL_DAMAGE is set)
+//   25      weapon_damage_per_attack u8   (used when MITX_FLAG_HAS_WEAPON_DAMAGE is set)
+//   26      consume_eff_count        u8   (0..=32)
+//   27      stew_eff_count           u8   (0..=32)
+//   28..30  effect_start             u16  (index into effect pool; consume then stew)
+//   30..32  reserved                 u16  (must be 0)
+//   32..104 9 string-pool refs (off: u32, len: u32), (0, 0) when absent:
+//           0: use_remainder, 1: craft_remainder, 2: repair_id ("#ns:path" or "ns:path"),
+//           3: mineable_tag, 4: block_id, 5: dispense_behavior,
+//           6: equip_asset, 7: equip_sound, 8: desc_key
+//
+// Effect pool entry (20 B, LE):
+//   0..4    id_off          u32  UTF-8 "ns:path" in MCNT string pool
+//   4..8    id_len          u32  (> 0)
+//   8..12   duration_ticks  i32  (-1 infinite for consume effects, >= 0 for stew)
+//   12..14  amplifier       u16  (0..=255)
+//   14..16  chance_bps      u16  (0..=10000)
+//   16      flags           u8   MITX_EFF_*
+//   17..20  reserved        [u8; 3] (must be 0)
+
+/// `MITX` directory-entry extension offset (`TBL_CHEMICAL` `+12`, byte `0x7C`).
+priv const MCNT_MITX_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_ENCHANTMENT * MCNT_DIR_ENTRY_BYTES + 12u64
+
+/// Number of `(off, len)` string-pool references inside one `MITX` entry (`9`).
+priv const MITX_STR_COUNT: u64 = 9u64
+
+/// `ItemExtras.flags` bit 0: food may be eaten even when the player's hunger bar is full.
+pub const MITX_FLAG_ALWAYS_EDIBLE: u32 = 1u32 << 0u32
+/// `ItemExtras.flags` bit 1: attach `DataComponents.CONSUMABLE` even when `nutrition == 0` and `category != ITEM_FOOD`.
+pub const MITX_FLAG_HAS_CONSUMABLE: u32 = 1u32 << 1u32
+/// `ItemExtras.flags` bit 2: disable consume particles on `DataComponents.CONSUMABLE`.
+pub const MITX_FLAG_NO_CONSUME_PARTICLES: u32 = 1u32 << 2u32
+/// `ItemExtras.flags` bit 3: set `Tool.canDestroyBlocksInCreative = false` (for example knives).
+pub const MITX_FLAG_NO_CREATIVE_DESTROY: u32 = 1u32 << 3u32
+/// `ItemExtras.flags` bit 4: use `item.<ns>.<path>` description prefix instead of `block.<ns>.<path>` on a `BlockItem`.
+pub const MITX_FLAG_USE_ITEM_DESC_PREFIX: u32 = 1u32 << 4u32
+/// `ItemExtras.flags` bit 5: register the paired `BlockItem` as a `DoubleHighBlockItem`.
+pub const MITX_FLAG_DOUBLE_HIGH: u32 = 1u32 << 5u32
+/// `ItemExtras.flags` bit 6: apply `tool_damage_per_block` explicitly (allowing `0`).
+pub const MITX_FLAG_HAS_TOOL_DAMAGE: u32 = 1u32 << 6u32
+/// `ItemExtras.flags` bit 7: apply `weapon_damage_per_attack` explicitly (for example `Weapon(1)`).
+pub const MITX_FLAG_HAS_WEAPON_DAMAGE: u32 = 1u32 << 7u32
+/// `ItemExtras.flags` bit 8: disallow placing this item inside vanilla container items (shulker boxes, bundles).
+pub const MITX_FLAG_NO_CONTAINER_NEST: u32 = 1u32 << 8u32
+/// `ItemExtras.flags` bit 9: mark `DataComponents.EQUIPPABLE` as unswappable on right-click.
+pub const MITX_FLAG_EQUIP_UNSWAPPABLE: u32 = 1u32 << 9u32
+/// Bitmask of all defined `MITX_FLAG_*` bits.
+pub const MITX_FLAGS_MASK: u32 = (1u32 << 10u32) - 1u32
+
+/// `ItemExtraEffect.flags` bit 0: ambient mob effect particles (beacon-style).
+pub const MITX_EFF_AMBIENT: u8 = 1u8 << 0u8
+/// `ItemExtraEffect.flags` bit 1: hide mob effect particles.
+pub const MITX_EFF_HIDE_PARTICLES: u8 = 1u8 << 1u8
+/// `ItemExtraEffect.flags` bit 2: hide mob effect HUD icon.
+pub const MITX_EFF_HIDE_ICON: u8 = 1u8 << 2u8
+/// Bitmask of all defined `MITX_EFF_*` bits.
+pub const MITX_EFF_FLAGS_MASK: u8 = 7u8
+
+/// `ItemExtras.use_anim`: `ItemUseAnimation.NONE` (`0`).
+pub const USE_ANIM_NONE: u8 = 0u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.EAT` (`1`).
+pub const USE_ANIM_EAT: u8 = 1u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.DRINK` (`2`).
+pub const USE_ANIM_DRINK: u8 = 2u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.BLOCK` (`3`).
+pub const USE_ANIM_BLOCK: u8 = 3u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.BOW` (`4`).
+pub const USE_ANIM_BOW: u8 = 4u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.TRIDENT` (`5`).
+pub const USE_ANIM_TRIDENT: u8 = 5u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.CROSSBOW` (`6`).
+pub const USE_ANIM_CROSSBOW: u8 = 6u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.SPYGLASS` (`7`).
+pub const USE_ANIM_SPYGLASS: u8 = 7u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.TOOT_HORN` (`8`).
+pub const USE_ANIM_TOOT_HORN: u8 = 8u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.BRUSH` (`9`).
+pub const USE_ANIM_BRUSH: u8 = 9u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.BUNDLE` (`10`).
+pub const USE_ANIM_BUNDLE: u8 = 10u8
+/// `ItemExtras.use_anim`: `ItemUseAnimation.SPEAR` (`11`).
+pub const USE_ANIM_SPEAR: u8 = 11u8
+/// Highest valid `USE_ANIM_*` constant (`11`).
+pub const USE_ANIM_MAX: u8 = 11u8
+
+/// Valid vanilla `26.4.1` composter probability in basis points: `0.30` (`compostable/low`).
+pub const COMPOST_BPS_LOW: u16 = 3000u16
+/// Valid vanilla `26.4.1` composter probability in basis points: `0.50` (`compostable/low_medium`).
+pub const COMPOST_BPS_LOW_MEDIUM: u16 = 5000u16
+/// Valid vanilla `26.4.1` composter probability in basis points: `0.65` (`compostable/medium`).
+pub const COMPOST_BPS_MEDIUM: u16 = 6500u16
+/// Valid vanilla `26.4.1` composter probability in basis points: `0.85` (`compostable/medium_high`).
+pub const COMPOST_BPS_MEDIUM_HIGH: u16 = 8500u16
+/// Valid vanilla `26.4.1` composter probability in basis points: `1.00` (`compostable/always_add_one`).
+pub const COMPOST_BPS_ALWAYS: u16 = 10000u16
+
+/// Returns `true` when `bps` is `0` (not compostable) or one of the five vanilla `26.4.1`
+/// `minecraft:compostable/*` tiers (`3000`, `5000`, `6500`, `8500`, `10000`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_compost_bps(bps: u16) -> bool {
+    bps == 0u16
+        || bps == COMPOST_BPS_LOW
+        || bps == COMPOST_BPS_LOW_MEDIUM
+        || bps == COMPOST_BPS_MEDIUM
+        || bps == COMPOST_BPS_MEDIUM_HIGH
+        || bps == COMPOST_BPS_ALWAYS
+}
+
+/// One status effect attached to an `ItemExtras` consumable or suspicious-stew entry.
+pub struct ItemExtraEffect {
+    /// Registry ID (`"ns:path"`) of the `MobEffect` (for example `"minecraft:regeneration"`).
+    pub effect_id: str
+    /// Duration in ticks (`-1` for infinite on consume effects; must be `>= 0` for stew effects).
+    pub duration_ticks: i32
+    /// Zero-based amplifier (`0..=255`).
+    pub amplifier: u16
+    /// Application probability in basis points (`0..=10000`; `10000` = `1.0`).
+    pub chance_bps: u16
+    /// Bitmask of `MITX_EFF_*` flags.
+    pub flags: u8
+}
+
+/// Optional extended Minecraft `26.4.1` item properties attached to an `ItemDef` via `MITX` v1.
+pub struct ItemExtras {
+    /// Bitmask of `MITX_FLAG_*` flags.
+    pub flags: u32
+    /// Consume duration in seconds (`<= 0.0` uses vanilla's `1.6` second default).
+    pub consume_seconds: f32
+    /// Furnace/smoker/blast-furnace burn time in ticks (`0` = not a fuel).
+    pub fuel_burn_ticks: u32
+    /// Continuous item-use duration in ticks for `getUseDuration` (`0` = default).
+    pub continuous_use_ticks: u32
+    /// Composter tier in basis points (`0`, `3000`, `5000`, `6500`, `8500`, or `10000`).
+    pub compost_chance_bps: u16
+    /// Use animation (`USE_ANIM_*`, `0..=11`).
+    pub use_anim: u8
+    /// `DataComponents.VILLAGER_FOOD` points (`0` = none).
+    pub villager_food: u8
+    /// `Tool.damagePerBlock` when `MITX_FLAG_HAS_TOOL_DAMAGE` is set.
+    pub tool_damage_per_block: u8
+    /// `Weapon.itemDamagePerAttack` when `MITX_FLAG_HAS_WEAPON_DAMAGE` is set.
+    pub weapon_damage_per_attack: u8
+    /// `DataComponents.USE_REMAINDER` item ID (`"ns:path"`, empty when absent).
+    pub use_remainder: str
+    /// Crafting remainder item ID (`"ns:path"`, empty when absent).
+    pub craft_remainder: str
+    /// `DataComponents.REPAIRABLE` item tag (`"#ns:path"`) or item ID (`"ns:path"`), empty when absent.
+    pub repair_id: str
+    /// Custom `Tool` mineable block tag (`"ns:path"`, without `#`), empty for default inference.
+    pub mineable_tag: str
+    /// Paired block ID (`"ns:path"`) when `item.id != block.id`, empty for default pairing.
+    pub block_id: str
+    /// `DataComponents.DISPENSE_BEHAVIOR` registry ID (`"ns:path"`), empty when absent.
+    pub dispense_behavior: str
+    /// `Equippable.assetId` (`"ns:path"` in `EquipmentAssets`, for example `"minecraft:iron"`).
+    pub equip_asset: str
+    /// `Equippable.equipSound` (`"ns:path"` in `minecraft:sound_event`).
+    pub equip_sound: str
+    /// Optional `Item.Properties.overrideDescription` translation key, empty when absent.
+    pub desc_key: str
+    /// `ApplyStatusEffectsConsumeEffect` entries (`0..=32`).
+    pub consume_effects: Vec<ItemExtraEffect>
+    /// `SuspiciousStewEffects.Entry` entries (`0..=32`).
+    pub stew_effects: Vec<ItemExtraEffect>
+}
+
+/// Returns an empty `ItemExtras` (all defaults; emits zero `MITX` bytes).
+pub fn item_extras_empty() -> ItemExtras {
+    ItemExtras {
+        flags: 0u32
+        consume_seconds: 0.0f32
+        fuel_burn_ticks: 0u32
+        continuous_use_ticks: 0u32
+        compost_chance_bps: 0u16
+        use_anim: USE_ANIM_NONE
+        villager_food: 0u8
+        tool_damage_per_block: 0u8
+        weapon_damage_per_attack: 0u8
+        use_remainder: ""
+        craft_remainder: ""
+        repair_id: ""
+        mineable_tag: ""
+        block_id: ""
+        dispense_behavior: ""
+        equip_asset: ""
+        equip_sound: ""
+        desc_key: ""
+        consume_effects: Vec.new<ItemExtraEffect>()
+        stew_effects: Vec.new<ItemExtraEffect>()
+    }
+}
+
+/// Returns `true` when `ex` carries no non-default fields or effects.
+@budget(max_heap_allocs: 0)
+pub fn item_extras_is_empty(ex: ItemExtras) -> bool {
+    ex.flags == 0u32
+        && ex.consume_seconds == 0.0f32
+        && ex.fuel_burn_ticks == 0u32
+        && ex.continuous_use_ticks == 0u32
+        && ex.compost_chance_bps == 0u16
+        && ex.use_anim == 0u8
+        && ex.villager_food == 0u8
+        && ex.tool_damage_per_block == 0u8
+        && ex.weapon_damage_per_attack == 0u8
+        && ex.use_remainder.is_empty()
+        && ex.craft_remainder.is_empty()
+        && ex.repair_id.is_empty()
+        && ex.mineable_tag.is_empty()
+        && ex.block_id.is_empty()
+        && ex.dispense_behavior.is_empty()
+        && ex.equip_asset.is_empty()
+        && ex.equip_sound.is_empty()
+        && ex.desc_key.is_empty()
+        && ex.consume_effects.is_empty()
+        && ex.stew_effects.is_empty()
+}
+
+/// Decoded zero-allocation `MITX` v1 entry pointing into an `MCNT` UTF-8 string pool and effect pool.
+@derive(Copy, Eq)
+pub struct ItemExtrasEntry {
+    /// Sorted zero-based `TBL_ITEM` index.
+    pub item_idx: u32
+    /// Bitmask of `MITX_FLAG_*` flags.
+    pub flags: u32
+    /// Consume duration in seconds (`<= 0.0` uses vanilla default `1.6`).
+    pub consume_seconds: f32
+    /// Cooking fuel burn time in ticks (`0` = none).
+    pub fuel_burn_ticks: u32
+    /// Continuous item-use duration in ticks (`0` = default).
+    pub continuous_use_ticks: u32
+    /// Composter tier in basis points (`0`, `3000`, `5000`, `6500`, `8500`, or `10000`).
+    pub compost_chance_bps: u16
+    /// Use animation (`USE_ANIM_*`).
+    pub use_anim: u8
+    /// `VILLAGER_FOOD` points (`0` = none).
+    pub villager_food: u8
+    /// `Tool.damagePerBlock` when `MITX_FLAG_HAS_TOOL_DAMAGE` is set.
+    pub tool_damage_per_block: u8
+    /// `Weapon.itemDamagePerAttack` when `MITX_FLAG_HAS_WEAPON_DAMAGE` is set.
+    pub weapon_damage_per_attack: u8
+    /// Number of consume effects starting at `effect_start`.
+    pub consume_eff_count: u8
+    /// Number of suspicious-stew effects starting at `effect_start + consume_eff_count`.
+    pub stew_eff_count: u8
+    /// Start index inside the `MITX` effect pool.
+    pub effect_start: u16
+    /// String-pool offsets for the 9 optional string fields.
+    pub str_off: [u32; 9]
+    /// String-pool byte lengths for the 9 optional string fields.
+    pub str_len: [u32; 9]
+}
+
+/// Decoded zero-allocation `MITX` v1 effect pool record pointing into an `MCNT` UTF-8 string pool.
+@derive(Copy, Eq)
+pub struct ItemExtraEffectEntry {
+    /// String-pool byte offset of the `MobEffect` `"ns:path"` identifier.
+    pub id_off: u32
+    /// String-pool byte length of the `MobEffect` `"ns:path"` identifier.
+    pub id_len: u32
+    /// Duration in ticks (`-1` infinite for consume effects; `>= 0` for stew effects).
+    pub duration_ticks: i32
+    /// Zero-based amplifier (`0..=255`).
+    pub amplifier: u16
+    /// Application probability in basis points (`0..=10000`).
+    pub chance_bps: u16
+    /// Bitmask of `MITX_EFF_*` flags.
+    pub flags: u8
+}
+
+@derive(Copy, Eq)
+priv struct ItemExtraEffectStaged {
+    pub id_sid: u32
+    pub duration_ticks: i32
+    pub amplifier: u16
+    pub chance_bps: u16
+    pub flags: u8
+}
+
+@derive(Copy, Eq)
+priv struct ItemExtrasStaged {
+    pub item_seq: u64
+    pub cleared: bool
+    pub flags: u32
+    pub consume_seconds: f32
+    pub fuel_burn_ticks: u32
+    pub continuous_use_ticks: u32
+    pub compost_chance_bps: u16
+    pub use_anim: u8
+    pub villager_food: u8
+    pub tool_damage_per_block: u8
+    pub weapon_damage_per_attack: u8
+    pub sids: [u32; 9]
+    pub first_eff: u64
+    pub consume_eff_count: u64
+    pub stew_eff_count: u64
+}
+
+@derive(Copy, Eq)
+priv struct MitxBuildEntry {
+    pub item_idx: u32
+    pub staged_idx: u64
+    pub effect_start: u16
+    pub consume_eff_count: u8
+    pub stew_eff_count: u8
+}
+
+@derive(Copy, Eq)
+priv struct MitxSpan {
+    pub present: bool
+    pub off: u64
+    pub len: u64
+    pub entry_count: u64
+    pub effect_count: u64
+}
+
+priv fn mitx_span_empty() -> MitxSpan {
+    MitxSpan { present: false, off: 0u64, len: 0u64, entry_count: 0u64, effect_count: 0u64 }
+}
+
+priv fn mitx_intern_opt(mut b: ContentPackBuilder, s: str) -> u32 {
+    if s.len() > 0u64 {
+        intern_string(mut b.pool_strs, mut b.pool_map, s)
+    } else {
+        EMPTY_STR_ID
+    }
+}
+
+priv fn stage_item_extras(mut b: ContentPackBuilder, seq: u64, ex: ItemExtras) {
+    if item_extras_is_empty(ex) {
+        b.item_extras.push(ItemExtrasStaged {
+            item_seq: seq
+            cleared: true
+            flags: 0u32
+            consume_seconds: 0.0f32
+            fuel_burn_ticks: 0u32
+            continuous_use_ticks: 0u32
+            compost_chance_bps: 0u16
+            use_anim: 0u8
+            villager_food: 0u8
+            tool_damage_per_block: 0u8
+            weapon_damage_per_attack: 0u8
+            sids: [EMPTY_STR_ID; 9]
+            first_eff: 0u64
+            consume_eff_count: 0u64
+            stew_eff_count: 0u64
+        })
+        return
+    }
+    let sids: [u32; 9] = [
+        mitx_intern_opt(mut b, ex.use_remainder),
+        mitx_intern_opt(mut b, ex.craft_remainder),
+        mitx_intern_opt(mut b, ex.repair_id),
+        mitx_intern_opt(mut b, ex.mineable_tag),
+        mitx_intern_opt(mut b, ex.block_id),
+        mitx_intern_opt(mut b, ex.dispense_behavior),
+        mitx_intern_opt(mut b, ex.equip_asset),
+        mitx_intern_opt(mut b, ex.equip_sound),
+        mitx_intern_opt(mut b, ex.desc_key),
+    ]
+    let first_eff: u64 = b.item_extra_effects.len()
+    let ci: u64 = 0u64
+    while ci < ex.consume_effects.len() {
+        let sid: u32 = mitx_intern_opt(mut b, ex.consume_effects[ci].effect_id)
+        b.item_extra_effects.push(ItemExtraEffectStaged {
+            id_sid: sid
+            duration_ticks: ex.consume_effects[ci].duration_ticks
+            amplifier: ex.consume_effects[ci].amplifier
+            chance_bps: ex.consume_effects[ci].chance_bps
+            flags: ex.consume_effects[ci].flags
+        })
+        ci += 1u64
+    }
+    let si: u64 = 0u64
+    while si < ex.stew_effects.len() {
+        let sid: u32 = mitx_intern_opt(mut b, ex.stew_effects[si].effect_id)
+        b.item_extra_effects.push(ItemExtraEffectStaged {
+            id_sid: sid
+            duration_ticks: ex.stew_effects[si].duration_ticks
+            amplifier: ex.stew_effects[si].amplifier
+            chance_bps: ex.stew_effects[si].chance_bps
+            flags: ex.stew_effects[si].flags
+        })
+        si += 1u64
+    }
+    b.item_extras.push(ItemExtrasStaged {
+        item_seq: seq
+        cleared: false
+        flags: ex.flags
+        consume_seconds: ex.consume_seconds
+        fuel_burn_ticks: ex.fuel_burn_ticks
+        continuous_use_ticks: ex.continuous_use_ticks
+        compost_chance_bps: ex.compost_chance_bps
+        use_anim: ex.use_anim
+        villager_food: ex.villager_food
+        tool_damage_per_block: ex.tool_damage_per_block
+        weapon_damage_per_attack: ex.weapon_damage_per_attack
+        sids: sids
+        first_eff: first_eff
+        consume_eff_count: ex.consume_effects.len()
+        stew_eff_count: ex.stew_effects.len()
+    })
+}
+
+/// Sets or clears extended `26.4.1` `MITX` properties on the most recently added `ItemDef`
+/// matching `ns:path`. Passing `item_extras_empty()` clears any previously staged extras.
+/// Returns `true` when a matching item was found, or `false` otherwise.
+pub fn ContentPackBuilder.set_item_extras(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    extras: ItemExtras,
+) -> bool {
+    if find_latest_item_seq(b, ns, path) is .Some(seq) {
+        stage_item_extras(mut b, seq, extras)
+        return true
+    }
+    false
+}
+
+
+priv fn mitx_is_valid_id(raw: [u8]) -> bool {
+    is_valid_block_id(raw)
+}
+
+priv fn mitx_is_valid_repair_id(raw: [u8]) -> bool {
+    if raw.len() > 1u64 && raw[0u64] == '#' {
+        return mitx_is_valid_id(raw[1u64..raw.len()])
+    }
+    mitx_is_valid_id(raw)
+}
+
+priv fn mitx_is_valid_desc_key(raw: [u8]) -> bool {
+    if raw.len() == 0u64 || raw.len() > 256u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mitx_validate_str_field(idx: u64, s: [u8]) -> bool {
+    if s.len() == 0u64 {
+        return true
+    }
+    if idx == 2u64 {
+        return mitx_is_valid_repair_id(s)
+    }
+    if idx == 8u64 {
+        return mitx_is_valid_desc_key(s)
+    }
+    mitx_is_valid_id(s)
+}
+
+priv fn mitx_validate_scalars(
+    flags: u32,
+    consume_seconds: f32,
+    compost_bps: u16,
+    use_anim: u8,
+    consume_cnt: u64,
+    stew_cnt: u64,
+) -> bool {
+    if (flags & (~MITX_FLAGS_MASK)) != 0u32 {
+        return false
+    }
+    if !std.f32.is_finite(consume_seconds) || consume_seconds < 0.0f32 {
+        return false
+    }
+    if !is_valid_compost_bps(compost_bps) {
+        return false
+    }
+    if use_anim > USE_ANIM_MAX {
+        return false
+    }
+    if consume_cnt > MAX_ITEM_EXTRA_EFFECTS || stew_cnt > MAX_ITEM_EXTRA_EFFECTS {
+        return false
+    }
+    true
+}
+
+priv fn mitx_validate_effect(
+    id_bytes: [u8],
+    duration_ticks: i32,
+    amplifier: u16,
+    chance_bps: u16,
+    flags: u8,
+    is_stew: bool,
+) -> bool {
+    if !mitx_is_valid_id(id_bytes) {
+        return false
+    }
+    if is_stew {
+        if duration_ticks < 0i32 {
+            return false
+        }
+    } else if duration_ticks < -1i32 {
+        return false
+    }
+    if amplifier > 255u16 || chance_bps > 10000u16 {
+        return false
+    }
+    if (flags & (~MITX_EFF_FLAGS_MASK)) != 0u8 {
+        return false
+    }
+    true
+}
+
+priv fn append_mitx_table(
+    b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    pool_view: [u8],
+    mut out: std.bytes.Bytes,
+) -> Result<u32, ContentError> {
+    let item_len: u64 = b.items.len()
+    let ex_n: u64 = b.item_extras.len()
+    if ex_n == 0u64 || item_len == 0u64 {
+        return .Ok(0u32)
+    }
+    let latest: Vec<u64> = Vec.filled<u64>(item_len, 0u64)
+    let li: u64 = 0u64
+    while li < ex_n {
+        let sq: u64 = b.item_extras[li].item_seq
+        if sq < item_len {
+            latest[sq] = li + 1u64
+        }
+        li += 1u64
+    }
+    let entries: Vec<MitxBuildEntry> = Vec.new<MitxBuildEntry>()
+    let eff_pool: Vec<ItemExtraEffectStaged> = Vec.new<ItemExtraEffectStaged>()
+    let ii: u64 = 0u64
+    while ii < item_len {
+        let slot: u64 = latest[b.items[ii].seq]
+        if slot > 0u64 {
+            let sidx: u64 = slot - 1u64
+            let st: ItemExtrasStaged = b.item_extras[sidx]
+            if !st.cleared {
+                if !mitx_validate_scalars(
+                    st.flags, st.consume_seconds, st.compost_chance_bps,
+                    st.use_anim, st.consume_eff_count, st.stew_eff_count,
+                ) {
+                    return .Err(.MalformedPacket)
+                }
+                let fi: u64 = 0u64
+                while fi < MITX_STR_COUNT {
+                    let sid: u32 = st.sids[fi]
+                    if sid != EMPTY_STR_ID {
+                        let sp: StrSpan = resolve_span(spans, sid)
+                        let sb: [u8] = pool_view[sp.off.to_u64()..sp.off.to_u64() + sp.len.to_u64()]
+                        if !mitx_validate_str_field(fi, sb) {
+                            return .Err(.MalformedPacket)
+                        }
+                    }
+                    fi += 1u64
+                }
+                let tot_eff: u64 = st.consume_eff_count + st.stew_eff_count
+                if tot_eff > ITEM_EXTRA_EFFECT_MAX_TOTAL - eff_pool.len() {
+                    return .Err(.TableOutOfBounds)
+                }
+                let start: u16 = if tot_eff == 0u64 { 0u16 } else { eff_pool.len().to_u16() }
+                let ei: u64 = 0u64
+                while ei < tot_eff {
+                    let ef: ItemExtraEffectStaged = b.item_extra_effects[st.first_eff + ei]
+                    if ef.id_sid == EMPTY_STR_ID {
+                        return .Err(.MalformedPacket)
+                    }
+                    let sp: StrSpan = resolve_span(spans, ef.id_sid)
+                    let id_b: [u8] = pool_view[sp.off.to_u64()..sp.off.to_u64() + sp.len.to_u64()]
+                    let is_stew: bool = ei >= st.consume_eff_count
+                    if !mitx_validate_effect(id_b, ef.duration_ticks, ef.amplifier, ef.chance_bps, ef.flags, is_stew) {
+                        return .Err(.MalformedPacket)
+                    }
+                    eff_pool.push(ef)
+                    ei += 1u64
+                }
+                entries.push(MitxBuildEntry {
+                    item_idx: ii.to_u32()
+                    staged_idx: sidx
+                    effect_start: start
+                    consume_eff_count: st.consume_eff_count.to_u8()
+                    stew_eff_count: st.stew_eff_count.to_u8()
+                })
+            }
+        }
+        ii += 1u64
+    }
+    if entries.is_empty() {
+        return .Ok(0u32)
+    }
+    pad_8(mut out)
+    if out.len() > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let mitx_off: u32 = out.len().to_u32()
+    out.push_u32_le(ITEM_EXTRAS_MAGIC)
+    out.push_u16_le(ITEM_EXTRAS_VERSION)
+    out.push_u16_le(STRIDE_ITEM_EXTRAS)
+    out.push_u32_le(entries.len().to_u32())
+    out.push_u32_le(eff_pool.len().to_u32())
+    let mi: u64 = 0u64
+    while mi < entries.len() {
+        let me: MitxBuildEntry = entries[mi]
+        let st: ItemExtrasStaged = b.item_extras[me.staged_idx]
+        out.push_u32_le(me.item_idx)
+        out.push_u32_le(st.flags)
+        out.push_u32_le(st.consume_seconds.to_bits())
+        out.push_u32_le(st.fuel_burn_ticks)
+        out.push_u32_le(st.continuous_use_ticks)
+        out.push_u16_le(st.compost_chance_bps)
+        out.push_byte(st.use_anim)
+        out.push_byte(st.villager_food)
+        out.push_byte(st.tool_damage_per_block)
+        out.push_byte(st.weapon_damage_per_attack)
+        out.push_byte(me.consume_eff_count)
+        out.push_byte(me.stew_eff_count)
+        out.push_u16_le(me.effect_start)
+        out.push_u16_le(0u16)
+        let fi: u64 = 0u64
+        while fi < MITX_STR_COUNT {
+            let sid: u32 = st.sids[fi]
+            if sid != EMPTY_STR_ID {
+                let sp: StrSpan = resolve_span(spans, sid)
+                out.push_u32_le(sp.off)
+                out.push_u32_le(sp.len)
+            } else {
+                out.push_u32_le(0u32)
+                out.push_u32_le(0u32)
+            }
+            fi += 1u64
+        }
+        mi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < eff_pool.len() {
+        let ef: ItemExtraEffectStaged = eff_pool[pi]
+        let sp: StrSpan = resolve_span(spans, ef.id_sid)
+        out.push_u32_le(sp.off)
+        out.push_u32_le(sp.len)
+        let dur_b: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut dur_b, 0u64, ef.duration_ticks)
+        out.push_bytes(dur_b)
+        out.push_u16_le(ef.amplifier)
+        out.push_u16_le(ef.chance_bps)
+        out.push_byte(ef.flags)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        pi += 1u64
+    }
+    .Ok(mitx_off)
+}
+
+priv fn validate_mitx_header(raw: [u8], layout: DirLayout) -> Result<MitxSpan, ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MITX_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & 7u64) != 0u64
+        || ext_off > layout.total
+        || ITEM_EXTRAS_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != ITEM_EXTRAS_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if wire.get_u16_le(raw, ext_off + 4u64) != ITEM_EXTRAS_VERSION {
+        return .Err(.BadVersion)
+    }
+    if wire.get_u16_le(raw, ext_off + 6u64) != STRIDE_ITEM_EXTRAS {
+        return .Err(.BadStride)
+    }
+    let entry_count: u64 = wire.get_u32_le(raw, ext_off + 8u64).to_u64()
+    let effect_count: u64 = wire.get_u32_le(raw, ext_off + 12u64).to_u64()
+    if entry_count > layout.tab_cnt[TBL_ITEM] || effect_count > ITEM_EXTRA_EFFECT_MAX_TOTAL {
+        return .Err(.TableOutOfBounds)
+    }
+    let rem: u64 = layout.total - ext_off - ITEM_EXTRAS_HEADER_BYTES
+    let stride: u64 = STRIDE_ITEM_EXTRAS.to_u64()
+    if entry_count > rem / stride {
+        return .Err(.TableOutOfBounds)
+    }
+    let entries_bytes: u64 = entry_count * stride
+    if effect_count > (rem - entries_bytes) / STRIDE_ITEM_EXTRA_EFFECT {
+        return .Err(.TableOutOfBounds)
+    }
+    let mitx_len: u64 = ITEM_EXTRAS_HEADER_BYTES + entries_bytes + effect_count * STRIDE_ITEM_EXTRA_EFFECT
+    .Ok(MitxSpan {
+        present: true
+        off: ext_off
+        len: mitx_len
+        entry_count: entry_count
+        effect_count: effect_count
+    })
+}
+
+priv fn validate_mitx_body(raw: [u8], layout: DirLayout, span: MitxSpan) -> Result<(), ContentError> {
+    let item_cnt: u64 = layout.tab_cnt[TBL_ITEM]
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let stride: u64 = STRIDE_ITEM_EXTRAS.to_u64()
+    let entries_off: u64 = span.off + ITEM_EXTRAS_HEADER_BYTES
+    let eff_off: u64 = entries_off + span.entry_count * stride
+    let prev_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.entry_count {
+        let rec: u64 = entries_off + i * stride
+        let idx: u64 = wire.get_u32_le(raw, rec).to_u64()
+        if idx >= item_cnt || (i > 0u64 && idx <= prev_idx) {
+            return .Err(.TableOutOfBounds)
+        }
+        prev_idx = idx
+        let flags: u32 = wire.get_u32_le(raw, rec + 4u64)
+        let csec: f32 = f32.from_bits(wire.get_u32_le(raw, rec + 8u64))
+        let compost: u16 = wire.get_u16_le(raw, rec + 20u64)
+        let anim: u8 = raw[rec + 22u64]
+        let c_cnt: u64 = raw[rec + 26u64].to_u64()
+        let s_cnt: u64 = raw[rec + 27u64].to_u64()
+        let e_start: u64 = wire.get_u16_le(raw, rec + 28u64).to_u64()
+        let rsv: u16 = wire.get_u16_le(raw, rec + 30u64)
+        if rsv != 0u16 || !mitx_validate_scalars(flags, csec, compost, anim, c_cnt, s_cnt) {
+            return .Err(.MalformedPacket)
+        }
+        let tot_eff: u64 = c_cnt + s_cnt
+        if tot_eff == 0u64 {
+            if e_start != 0u64 {
+                return .Err(.MalformedPacket)
+            }
+        } else if e_start > span.effect_count || tot_eff > span.effect_count - e_start {
+            return .Err(.TableOutOfBounds)
+        }
+        let fi: u64 = 0u64
+        while fi < MITX_STR_COUNT {
+            let fa: u64 = rec + 32u64 + fi * 8u64
+            let so: u64 = wire.get_u32_le(raw, fa).to_u64()
+            let sl: u64 = wire.get_u32_le(raw, fa + 4u64).to_u64()
+            if sl == 0u64 {
+                if so != 0u64 {
+                    return .Err(.MalformedPacket)
+                }
+            } else {
+                match check_pool_span(raw, po, pl, so, sl) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { let _ = value },
+                }
+                if !mitx_validate_str_field(fi, raw[po + so..po + so + sl]) {
+                    return .Err(.MalformedPacket)
+                }
+            }
+            fi += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < tot_eff {
+            let er: u64 = eff_off + (e_start + ei) * STRIDE_ITEM_EXTRA_EFFECT
+            let io: u64 = wire.get_u32_le(raw, er).to_u64()
+            let il: u64 = wire.get_u32_le(raw, er + 4u64).to_u64()
+            if il == 0u64 {
+                return .Err(.MalformedPacket)
+            }
+            match check_pool_span(raw, po, pl, io, il) {
+                .Err { error } => return .Err(error),
+                .Ok { value } => { let _ = value },
+            }
+            let dur: i32 = wire.get_i32_le(raw, er + 8u64)
+            let amp: u16 = wire.get_u16_le(raw, er + 12u64)
+            let ch: u16 = wire.get_u16_le(raw, er + 14u64)
+            let ef: u8 = raw[er + 16u64]
+            if raw[er + 17u64] != 0u8 || wire.get_u16_le(raw, er + 18u64) != 0u16 {
+                return .Err(.MalformedPacket)
+            }
+            if !mitx_validate_effect(raw[po + io..po + io + il], dur, amp, ch, ef, ei >= c_cnt) {
+                return .Err(.MalformedPacket)
+            }
+            ei += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn decode_mitx_entry(raw: [u8], rec: u64) -> ItemExtrasEntry {
+    let so: [u32; 9] = [0u32; 9]
+    let sl: [u32; 9] = [0u32; 9]
+    let fi: u64 = 0u64
+    while fi < MITX_STR_COUNT {
+        let fa: u64 = rec + 32u64 + fi * 8u64
+        so[fi] = wire.get_u32_le(raw, fa)
+        sl[fi] = wire.get_u32_le(raw, fa + 4u64)
+        fi += 1u64
+    }
+    ItemExtrasEntry {
+        item_idx: wire.get_u32_le(raw, rec)
+        flags: wire.get_u32_le(raw, rec + 4u64)
+        consume_seconds: f32.from_bits(wire.get_u32_le(raw, rec + 8u64))
+        fuel_burn_ticks: wire.get_u32_le(raw, rec + 12u64)
+        continuous_use_ticks: wire.get_u32_le(raw, rec + 16u64)
+        compost_chance_bps: wire.get_u16_le(raw, rec + 20u64)
+        use_anim: raw[rec + 22u64]
+        villager_food: raw[rec + 23u64]
+        tool_damage_per_block: raw[rec + 24u64]
+        weapon_damage_per_attack: raw[rec + 25u64]
+        consume_eff_count: raw[rec + 26u64]
+        stew_eff_count: raw[rec + 27u64]
+        effect_start: wire.get_u16_le(raw, rec + 28u64)
+        str_off: so
+        str_len: sl
+    }
+}
+
+/// Returns the number of sparse `MITX` extended item-property entries in this pack (`0` when absent).
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_extras_count(v: ContentPackView) -> u32 {
+    if !v.item_extras.present { 0u32 } else { v.item_extras.entry_count.to_u32() }
+}
+
+/// Looks up the optional `MITX` `ItemExtrasEntry` for sorted `TBL_ITEM` index `item_idx`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_extras(v: ContentPackView, raw: [u8], item_idx: u32) -> Option<ItemExtrasEntry> {
+    if !v.item_extras.present || raw.len() < v.total_bytes {
+        return .None
+    }
+    let stride: u64 = STRIDE_ITEM_EXTRAS.to_u64()
+    let base: u64 = v.item_extras.off + ITEM_EXTRAS_HEADER_BYTES
+    let lo: u64 = 0u64
+    let hi: u64 = v.item_extras.entry_count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let rec: u64 = base + mid * stride
+        let cur: u32 = wire.get_u32_le(raw, rec)
+        if cur == item_idx {
+            return .Some(decode_mitx_entry(raw, rec))
+        }
+        if cur < item_idx {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Reads one `MITX` effect pool entry at `entry.effect_start + rel_index` (`0..consume_eff_count + stew_eff_count`).
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_extra_effect_at(
+    v: ContentPackView,
+    raw: [u8],
+    entry: ItemExtrasEntry,
+    rel_index: u32,
+) -> Option<ItemExtraEffectEntry> {
+    if !v.item_extras.present || raw.len() < v.total_bytes {
+        return .None
+    }
+    let tot: u64 = entry.consume_eff_count.to_u64() + entry.stew_eff_count.to_u64()
+    if rel_index.to_u64() >= tot {
+        return .None
+    }
+    let idx: u64 = entry.effect_start.to_u64() + rel_index.to_u64()
+    if idx >= v.item_extras.effect_count {
+        return .None
+    }
+    let eff_base: u64 = v.item_extras.off + ITEM_EXTRAS_HEADER_BYTES
+        + v.item_extras.entry_count * STRIDE_ITEM_EXTRAS.to_u64()
+    let er: u64 = eff_base + idx * STRIDE_ITEM_EXTRA_EFFECT
+    .Some(ItemExtraEffectEntry {
+        id_off: wire.get_u32_le(raw, er)
+        id_len: wire.get_u32_le(raw, er + 4u64)
+        duration_ticks: wire.get_i32_le(raw, er + 8u64)
+        amplifier: wire.get_u16_le(raw, er + 12u64)
+        chance_bps: wire.get_u16_le(raw, er + 14u64)
+        flags: raw[er + 16u64]
+    })
+}
+
+priv fn mitx_pool_str(v: ContentPackView, raw: [u8], off: u32, len: u32) -> str {
+    if len == 0u32 {
+        return ""
+    }
+    let po: u64 = v.str_pool_off.to_u64()
+    let s: u64 = po + off.to_u64()
+    let e: u64 = s + len.to_u64()
+    if e > raw.len() {
+        return ""
+    }
+    std.text.from_utf8_slice(raw[s..e]) catch { std.Malformed { .. } => "" }
+}
+
+/// Materializes an owned `ItemExtras` from a validated `ContentPackView` and `ItemExtrasEntry`.
+pub fn ContentPackView.decode_item_extras(v: ContentPackView, raw: [u8], entry: ItemExtrasEntry) -> ItemExtras {
+    let c_effs: Vec<ItemExtraEffect> = Vec.with_capacity<ItemExtraEffect>(entry.consume_eff_count.to_u64())
+    let s_effs: Vec<ItemExtraEffect> = Vec.with_capacity<ItemExtraEffect>(entry.stew_eff_count.to_u64())
+    let ci: u32 = 0u32
+    while ci < entry.consume_eff_count.to_u32() {
+        if v.item_extra_effect_at(raw, entry, ci) is .Some(ef) {
+            c_effs.push(ItemExtraEffect {
+                effect_id: mitx_pool_str(v, raw, ef.id_off, ef.id_len)
+                duration_ticks: ef.duration_ticks
+                amplifier: ef.amplifier
+                chance_bps: ef.chance_bps
+                flags: ef.flags
+            })
+        }
+        ci += 1u32
+    }
+    let si: u32 = 0u32
+    while si < entry.stew_eff_count.to_u32() {
+        if v.item_extra_effect_at(raw, entry, entry.consume_eff_count.to_u32() + si) is .Some(ef) {
+            s_effs.push(ItemExtraEffect {
+                effect_id: mitx_pool_str(v, raw, ef.id_off, ef.id_len)
+                duration_ticks: ef.duration_ticks
+                amplifier: ef.amplifier
+                chance_bps: ef.chance_bps
+                flags: ef.flags
+            })
+        }
+        si += 1u32
+    }
+    ItemExtras {
+        flags: entry.flags
+        consume_seconds: entry.consume_seconds
+        fuel_burn_ticks: entry.fuel_burn_ticks
+        continuous_use_ticks: entry.continuous_use_ticks
+        compost_chance_bps: entry.compost_chance_bps
+        use_anim: entry.use_anim
+        villager_food: entry.villager_food
+        tool_damage_per_block: entry.tool_damage_per_block
+        weapon_damage_per_attack: entry.weapon_damage_per_attack
+        use_remainder: mitx_pool_str(v, raw, entry.str_off[0u64], entry.str_len[0u64])
+        craft_remainder: mitx_pool_str(v, raw, entry.str_off[1u64], entry.str_len[1u64])
+        repair_id: mitx_pool_str(v, raw, entry.str_off[2u64], entry.str_len[2u64])
+        mineable_tag: mitx_pool_str(v, raw, entry.str_off[3u64], entry.str_len[3u64])
+        block_id: mitx_pool_str(v, raw, entry.str_off[4u64], entry.str_len[4u64])
+        dispense_behavior: mitx_pool_str(v, raw, entry.str_off[5u64], entry.str_len[5u64])
+        equip_asset: mitx_pool_str(v, raw, entry.str_off[6u64], entry.str_len[6u64])
+        equip_sound: mitx_pool_str(v, raw, entry.str_off[7u64], entry.str_len[7u64])
+        desc_key: mitx_pool_str(v, raw, entry.str_off[8u64], entry.str_len[8u64])
+        consume_effects: move c_effs
+        stew_effects: move s_effs
+    }
+}

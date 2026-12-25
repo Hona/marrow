@@ -170,6 +170,8 @@ pub struct ContentPackBuilder {
     priv entity_seat_pool: Vec<EntitySeat>
     priv item_metas: Vec<ItemMetaStaged>
     priv custom_stats: Vec<CustomStatEntry>
+    priv item_extras: Vec<ItemExtrasStaged>
+    priv item_extra_effects: Vec<ItemExtraEffectStaged>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -197,6 +199,7 @@ pub struct ContentPackView {
     priv entity_seats: MsetSpan
     priv item_metas: TableSpan
     priv custom_stats: TableSpan
+    priv item_extras: MitxSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +410,8 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         entity_seat_pool: Vec.new<EntitySeat>()
         item_metas: Vec.new<ItemMetaStaged>()
         custom_stats: Vec.new<CustomStatEntry>()
+        item_extras: Vec.new<ItemExtrasStaged>()
+        item_extra_effects: Vec.new<ItemExtraEffectStaged>()
     }
 }
 
@@ -2449,6 +2454,11 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             csi += 1u64
         }
     }
+    // 3h. Append optional trailing MITX extended item-properties CSR table (8-byte aligned).
+    let mitx_off: u32 = match append_mitx_table(b, spans, pool_buf.view_of(), mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => value,
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
@@ -2460,6 +2470,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     if mset_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ENTITY_SEATS }
     if mitm_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ITEM_META }
     if mcst_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_CUSTOM_STATS }
+    if mitx_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ITEM_EXTRAS }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
     out.put_u32_le(8u64, header_flags)
@@ -2483,6 +2494,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             mset_off
         } else if i == TBL_ADVANCEMENT {
             mcst_off
+        } else if i == TBL_ENCHANTMENT {
+            mitx_off
         } else if i == TBL_STATE_PROP {
             mbsp_off
         } else {
@@ -2691,6 +2704,7 @@ priv struct TrailingSpans {
     pub mcst_off: u64
     pub mcst_end: u64
     pub mcst: TableSpan
+    pub mitx: MitxSpan
 }
 
 @derive(Copy, Eq)
@@ -3031,6 +3045,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
     let has_mset: bool = (layout.flags & CONTENT_FLAG_ENTITY_SEATS) != 0u32
     let has_mitm: bool = (layout.flags & CONTENT_FLAG_ITEM_META) != 0u32
     let has_mcst: bool = (layout.flags & CONTENT_FLAG_CUSTOM_STATS) != 0u32
+    let has_mitx: bool = (layout.flags & CONTENT_FLAG_ITEM_EXTRAS) != 0u32
     let mshp_off: u64 = 0u64
     let mshp_end: u64 = 0u64
     let mshp: TableSpan = empty_span()
@@ -3167,6 +3182,34 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             return .Err(.TableOutOfBounds)
         }
     }
+    let mitx: MitxSpan = mitx_span_empty()
+    if has_mitx {
+        mitx = match validate_mitx_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => value,
+        }
+        if has_mshp && ranges_overlap(mshp_off, mshp_end, mitx.off, mitx.off + mitx.len) {
+            return .Err(.TableOutOfBounds)
+        }
+        if msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, mitx.off, mitx.off + mitx.len) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mbsp.present && ranges_overlap(mbsp.off, mbsp.off + mbsp.len, mitx.off, mitx.off + mitx.len) {
+            return .Err(.TableOutOfBounds)
+        }
+        if has_mblb && ranges_overlap(mblb_off, mblb_end, mitx.off, mitx.off + mitx.len) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mset.present && ranges_overlap(mset.off, mset.off + mset.len, mitx.off, mitx.off + mitx.len) {
+            return .Err(.TableOutOfBounds)
+        }
+        if has_mitm && ranges_overlap(mitm_off, mitm_end, mitx.off, mitx.off + mitx.len) {
+            return .Err(.TableOutOfBounds)
+        }
+        if has_mcst && ranges_overlap(mcst_off, mcst_end, mitx.off, mitx.off + mitx.len) {
+            return .Err(.TableOutOfBounds)
+        }
+    }
     .Ok(TrailingSpans {
         has_mshp: has_mshp
         mshp_off: mshp_off
@@ -3187,6 +3230,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
         mcst_off: mcst_off
         mcst_end: mcst_end
         mcst: mcst
+        mitx: mitx
     })
 }
 
@@ -3336,6 +3380,12 @@ priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans
     }
     if tr.has_mcst {
         match validate_mcst_body(raw, layout, tr.mcst) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    if tr.mitx.present {
+        match validate_mitx_body(raw, layout, tr.mitx) {
             .Err { error } => return .Err(error),
             .Ok { value } => { let _ = value },
         }
@@ -3665,6 +3715,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         entity_seats: trailing.mset
         item_metas: trailing.mitm
         custom_stats: trailing.mcst
+        item_extras: trailing.mitx
     }
 }
 

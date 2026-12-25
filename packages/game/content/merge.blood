@@ -126,6 +126,10 @@ priv fn copy_record(
             let snd: str = if im.equip_sound_len > 0u32 { pool_text(view, raw, im.equip_sound_off, im.equip_sound_len) } else { "" }
             stage_item_meta(mut b, seq, rep, ast, snd, false, false)
         }
+        if view.item_extras(raw, idx) is .Some(ie) {
+            let ex: ItemExtras = view.decode_item_extras(raw, ie)
+            stage_item_extras(mut b, seq, ex)
+        }
     } else if table == TBL_FLUID {
         b.add_fluid(ns, path, decode_fluid(raw, at))
     } else if table == TBL_CHEMICAL {

@@ -6845,6 +6845,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_world_query(bh, jh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_PLAYER_EXHAUSTION && op <= marrow.OP_WR_PLAYER_ENDER_CHEST_SLOTS {
         svc_wr_player_ops(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WR_COMPONENT_READ && op <= marrow.OP_WR_ITEM_TEXT_FOR {
+        svc_wr_item_comp(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -7802,6 +7804,8 @@ priv fn svc_dispatch_world_write(
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op >= marrow.OP_WW_PLAYER_ADD_EXHAUSTION && op <= marrow.OP_WW_GRANT_ADVANCEMENT {
         svc_ww_player_ops(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WW_COMPONENT_MERGE || op == marrow.OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT {
+        svc_ww_item_comp(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8169,6 +8173,8 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_MENU_TITLE_KEY
             || op == marrow.OP_UI_PLAYER_TAB_ENTRY
             || op == marrow.OP_UI_PLAYER_TAB_TEXT
+            || op == marrow.OP_UI_MENU_ITEM_META
+            || op == marrow.OP_UI_COMPONENT_INTERN_CLIENT
         {
             if bh == 0u64 {
                 return abi_vtable.SVC_ERR_UNSUPPORTED
@@ -8204,6 +8210,10 @@ priv fn svc_dispatch_decoded(
                 || op == marrow.OP_UI_RECIPE_INGREDIENT
             {
                 svc_dispatch_ui_recipes(bh, op, in_bytes, out_ptr, out_cap)
+            } else if op == marrow.OP_UI_MENU_ITEM_META
+                || op == marrow.OP_UI_COMPONENT_INTERN_CLIENT
+            {
+                svc_ui_item_comp(bh, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_OPEN_LOCAL_SCREEN {
                 if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
                 if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }

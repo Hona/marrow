@@ -1,0 +1,1219 @@
+namespace marrow
+
+// Item data-component (`MCP1`) inspection, container/bundle/loot-table queries,
+// food/consumable queries, arbitrary `(item_hash, meta_id)` item details,
+// client-side bounded `MCP1` interning, sibling-preserving `MCP1` merge, and
+// atomic player-slot container extraction.
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Canonical `meta_id` representing an empty `DataComponentPatch` (`0`).
+pub const META_ID_EMPTY: u32 = 0u32
+/// Sentinel `meta_id` representing an invalid, rejected, or depth-limited component patch (`0xFFFF_FFFF`).
+pub const META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// Sentinel `slot` passed to `Ui.menu_item_meta` to query the cursor-carried stack (`0xFFFF_FFFE`).
+pub const MENU_SLOT_CARRIED: u32 = 0xFFFF_FFFEu32
+
+/// Maximum canonical `MCP1` patch byte length (`1 MiB`).
+pub const COMPONENT_MAX_PATCH_BYTES: u64 = 1_048_576u64
+/// Maximum canonical `MCP1` patch byte length accepted by `Ui.component_intern_client` (`256 KiB`).
+pub const CLIENT_COMPONENT_INTERN_MAX_BYTES: u64 = 262_144u64
+/// Maximum container/bundle nesting depth accepted for `MCP1` export, client intern, merge, and child-slot interning (`8`).
+pub const ITEM_MAX_CONTAINER_DEPTH: u32 = 8u32
+/// Maximum total nested item stacks visited during `MCP1` container-depth validation (`1024`).
+pub const ITEM_MAX_CONTAINER_TOTAL_ITEMS: u32 = 1024u32
+/// Maximum non-empty container/bundle entries returned by `WorldRead.item_container_slots` (`256`).
+pub const ITEM_MAX_CONTAINER_SLOTS: u32 = 256u32
+/// Maximum UTF-8 bytes returned by `WorldRead.item_container_loot_table` (`256`).
+pub const ITEM_MAX_LOOT_TABLE_BYTES: u32 = 256u32
+/// Maximum `ItemConsumeEffect` entries returned by `WorldRead.item_consume_effects` (`32`).
+pub const ITEM_MAX_CONSUME_EFFECTS: u32 = 32u32
+
+/// `WorldRead.component_read` / `component_export` return code: `meta_id` or entry absent, invalid, or denied (`-1`).
+pub const COMPONENT_READ_ERR_NOT_FOUND: i64 = -1i64
+/// `WorldRead.component_read` / `component_export` return code: patch exceeds size or container-depth limit (`-2`).
+pub const COMPONENT_READ_ERR_OVERSIZED: i64 = -2i64
+/// `WorldRead.component_read` / `component_export` return code: patch changed across chunked reads (`-3`).
+pub const COMPONENT_READ_ERR_CHANGED: i64 = -3i64
+
+/// `OP_WR_COMPONENT_READ` flag bit 0: strip `SeededContainerLoot.seed` recursively (forced on client hooks and `component_export`).
+pub const COMPONENT_READ_FLAG_REDACT_LOOT_SEED: u32 = 1u32 << 0u32
+/// Bitmask of valid `OP_WR_COMPONENT_READ` flags.
+pub const COMPONENT_READ_FLAG_MASK: u32 = COMPONENT_READ_FLAG_REDACT_LOOT_SEED
+
+/// Fixed wire size of an `OP_WR_COMPONENT_READ` request (`24` bytes).
+pub const COMPONENT_READ_REQ_WIRE_BYTES: u64 = 24u64
+/// Fixed wire size of an `OP_WR_COMPONENT_READ` response header (`total: i64, stamp: u64, copy_n: u32`, `20` bytes).
+pub const COMPONENT_READ_RESP_HDR_BYTES: u64 = 20u64
+/// Maximum payload bytes copied in one `OP_WR_COMPONENT_READ` vtable chunk (`65504` bytes).
+pub const COMPONENT_READ_MAX_CHUNK_BYTES: u64 = 65504u64
+
+/// Fixed wire size of an `ItemContainerInfo` record (`24` bytes).
+pub const ITEM_CONTAINER_INFO_WIRE_BYTES: u64 = 24u64
+/// Fixed wire size of an `ItemFoodInfo` record (`32` bytes).
+pub const ITEM_FOOD_INFO_WIRE_BYTES: u64 = 32u64
+/// Fixed wire size of an `ItemConsumeEffect` record (`24` bytes).
+pub const ITEM_CONSUME_EFFECT_WIRE_BYTES: u64 = 24u64
+/// Fixed wire size of an `OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT` request (`24` bytes).
+pub const CONTAINER_EXTRACT_REQ_WIRE_BYTES: u64 = 24u64
+
+/// `ItemContainerInfo.flags` bit 0: `minecraft:container` present.
+pub const CONTAINER_INFO_HAS_CONTAINER: u32 = 1u32 << 0u32
+/// `ItemContainerInfo.flags` bit 1: `minecraft:bundle_contents` present.
+pub const CONTAINER_INFO_HAS_BUNDLE: u32 = 1u32 << 1u32
+/// `ItemContainerInfo.flags` bit 2: `minecraft:container_loot` present (never unpacked; seed never exposed).
+pub const CONTAINER_INFO_HAS_LOOT_TABLE: u32 = 1u32 << 2u32
+/// `ItemContainerInfo.flags` bit 3: `minecraft:block_entity_data` present.
+pub const CONTAINER_INFO_HAS_BLOCK_ENTITY_DATA: u32 = 1u32 << 3u32
+/// `ItemContainerInfo.flags` bit 4: `minecraft:tooltip_display` has `hide_tooltip == true`.
+pub const CONTAINER_INFO_HIDE_TOOLTIP: u32 = 1u32 << 4u32
+/// `ItemContainerInfo.flags` bit 5: `minecraft:custom_data` present.
+pub const CONTAINER_INFO_HAS_CUSTOM_DATA: u32 = 1u32 << 5u32
+/// `ItemContainerInfo.flags` bit 6: `minecraft:block_entity_data` contains a valid `"Book"` stack (lectern).
+pub const CONTAINER_INFO_HAS_BLOCK_ENTITY_BOOK: u32 = 1u32 << 6u32
+/// `ItemContainerInfo.flags` bit 7: container exceeded `ITEM_MAX_CONTAINER_SLOTS` or `ITEM_MAX_CONTAINER_DEPTH`.
+pub const CONTAINER_INFO_TRUNCATED: u32 = 1u32 << 7u32
+/// Bitmask of all defined `CONTAINER_INFO_*` flags.
+pub const CONTAINER_INFO_FLAG_MASK: u32 = 0xFFu32
+
+
+/// `ItemFoodInfo.flags` bit 0: stack has `minecraft:food`.
+pub const FOOD_FLAG_HAS_FOOD: u32 = 1u32 << 0u32
+/// `ItemFoodInfo.flags` bit 1: stack has `minecraft:consumable`.
+pub const FOOD_FLAG_HAS_CONSUMABLE: u32 = 1u32 << 1u32
+/// `ItemFoodInfo.flags` bit 2: `FoodProperties.canAlwaysEat()` is `true`.
+pub const FOOD_FLAG_CAN_ALWAYS_EAT: u32 = 1u32 << 2u32
+/// `ItemFoodInfo.flags` bit 3: at least one `ApplyStatusEffectsConsumeEffect` entry is `HARMFUL`.
+pub const FOOD_FLAG_HAS_HARMFUL_EFFECT: u32 = 1u32 << 3u32
+/// `ItemFoodInfo.flags` bit 4: `TooltipDisplay.hideTooltip()` is `true`.
+pub const FOOD_FLAG_HIDE_TOOLTIP: u32 = 1u32 << 4u32
+/// `ItemFoodInfo.flags` bit 5: `ApplyStatusEffectsConsumeEffect` list exceeded `ITEM_MAX_CONSUME_EFFECTS`.
+pub const FOOD_FLAG_EFFECTS_TRUNCATED: u32 = 1u32 << 5u32
+/// `ItemFoodInfo.flags` bit 6: `Consumable.hasConsumeParticles()` is `true`.
+pub const FOOD_FLAG_HAS_CONSUME_PARTICLES: u32 = 1u32 << 6u32
+/// `ItemFoodInfo.flags` bit 7: `Consumable.onConsumeEffects()` contains a non-`ApplyStatusEffectsConsumeEffect` entry.
+pub const FOOD_FLAG_HAS_OTHER_EFFECT: u32 = 1u32 << 7u32
+/// Bitmask of all defined `FOOD_FLAG_*` bits.
+pub const FOOD_FLAG_MASK: u32 = 0xFFu32
+
+/// `ItemConsumeEffect.category`: `MobEffectCategory.BENEFICIAL` (`0`).
+pub const EFFECT_CAT_BENEFICIAL: u8 = 0u8
+/// `ItemConsumeEffect.category`: `MobEffectCategory.HARMFUL` (`1`).
+pub const EFFECT_CAT_HARMFUL: u8 = 1u8
+/// `ItemConsumeEffect.category`: `MobEffectCategory.NEUTRAL` (`2`).
+pub const EFFECT_CAT_NEUTRAL: u8 = 2u8
+
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.NONE` (`0`).
+pub const ITEM_USE_ANIM_NONE: u32 = 0u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.EAT` (`1`).
+pub const ITEM_USE_ANIM_EAT: u32 = 1u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.DRINK` (`2`).
+pub const ITEM_USE_ANIM_DRINK: u32 = 2u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.BLOCK` (`3`).
+pub const ITEM_USE_ANIM_BLOCK: u32 = 3u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.BOW` (`4`).
+pub const ITEM_USE_ANIM_BOW: u32 = 4u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.TRIDENT` (`5`).
+pub const ITEM_USE_ANIM_TRIDENT: u32 = 5u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.CROSSBOW` (`6`).
+pub const ITEM_USE_ANIM_CROSSBOW: u32 = 6u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.SPYGLASS` (`7`).
+pub const ITEM_USE_ANIM_SPYGLASS: u32 = 7u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.TOOT_HORN` (`8`).
+pub const ITEM_USE_ANIM_TOOT_HORN: u32 = 8u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.BRUSH` (`9`).
+pub const ITEM_USE_ANIM_BRUSH: u32 = 9u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.BUNDLE` (`10`).
+pub const ITEM_USE_ANIM_BUNDLE: u32 = 10u32
+/// `ItemFoodInfo.animation`: `ItemUseAnimation.SPEAR` (`11`).
+pub const ITEM_USE_ANIM_SPEAR: u32 = 11u32
+/// Highest valid `ITEM_USE_ANIM_*` value (`11`).
+pub const ITEM_USE_ANIM_MAX: u32 = 11u32
+
+/// Returns `flags` with its 3-bit `ITEM_EQUIP_*` slot field (bits `5..7`) replaced by `slot` (`> 7` clears to `ITEM_EQUIP_NONE`).
+@budget(max_heap_allocs: 0)
+pub fn item_details_with_equippable_slot(flags: u32, slot: u8) -> u32 {
+    let s: u32 = if slot > ITEM_EQUIP_HAND { 0u32 } else { slot.to_u32() }
+    (flags & (~ITEM_FLAG_EQUIP_SLOT_MASK)) | (s << ITEM_FLAG_EQUIP_SLOT_SHIFT)
+}
+
+// ---------------------------------------------------------------------------
+// Public structs
+// ---------------------------------------------------------------------------
+
+/// Summary of container, bundle, loot-table, block-entity-data, tooltip-display, and custom-data
+/// components on an interned `meta_id` (`24` bytes on the wire).
+@derive(Copy, Eq)
+pub struct ItemContainerInfo {
+    /// Bitmask of `CONTAINER_INFO_*` flags.
+    pub flags: u32
+    /// Total slot span (`ItemContainerContents.size()`, `BundleContents.size()`, or `1` for lectern book).
+    pub slot_count: u32
+    /// Count of non-empty child stacks (capped at `ITEM_MAX_CONTAINER_SLOTS`).
+    pub non_empty_count: u32
+    /// `BundleContents.getSelectedItemIndex()`, or `-1` when unselected or not a bundle.
+    pub selected_index: i32
+    /// UTF-8 byte length of `SeededContainerLoot.lootTable().identifier()` (`0` when absent; seed never exposed).
+    pub loot_table_bytes: u32
+    /// Byte length of the canonical `minecraft:custom_data` `MCP1` payload (`0` when absent).
+    pub custom_data_bytes: u32
+}
+
+/// Returns a zeroed `ItemContainerInfo` with `selected_index = -1`.
+@budget(max_heap_allocs: 0)
+pub fn item_container_info_empty() -> ItemContainerInfo {
+    ItemContainerInfo {
+        flags: 0u32
+        slot_count: 0u32
+        non_empty_count: 0u32
+        selected_index: -1i32
+        loot_table_bytes: 0u32
+        custom_data_bytes: 0u32
+    }
+}
+
+
+/// Effective `minecraft:food`, `minecraft:consumable`, `minecraft:use_remainder`, and
+/// `minecraft:tooltip_display.hide_tooltip` summary for an `(item_hash, meta_id)` stack (`32` bytes on the wire).
+@derive(Copy, Eq)
+pub struct ItemFoodInfo {
+    /// Bitmask of `FOOD_FLAG_*` flags.
+    pub flags: u32
+    /// `FoodProperties.nutrition()` (`0` when `FOOD_FLAG_HAS_FOOD` is clear).
+    pub nutrition: i32
+    /// `FoodProperties.saturation()` total saturation points (sanitized finite; not legacy modifier).
+    pub saturation: f32
+    /// `Consumable.consumeSeconds()` (sanitized finite `>= 0.0`).
+    pub consume_seconds: f32
+    /// Number of `ApplyStatusEffectsConsumeEffect` entries (capped at `ITEM_MAX_CONSUME_EFFECTS`).
+    pub effect_count: u32
+    /// `Consumable.animation()` mapped to `ITEM_USE_ANIM_*` (`0..=11`).
+    pub animation: u32
+    /// `xxh64("ns:path", 0)` of `DataComponents.USE_REMAINDER` item, or `0` when absent.
+    pub use_remainder_hash: u64
+}
+
+/// Returns a zeroed `ItemFoodInfo`.
+@budget(max_heap_allocs: 0)
+pub fn item_food_info_empty() -> ItemFoodInfo {
+    ItemFoodInfo {
+        flags: 0u32
+        nutrition: 0i32
+        saturation: 0.0f32
+        consume_seconds: 0.0f32
+        effect_count: 0u32
+        animation: ITEM_USE_ANIM_NONE
+        use_remainder_hash: 0u64
+    }
+}
+
+/// One `MobEffectInstance` from a `Consumable`'s `ApplyStatusEffectsConsumeEffect` list (`24` bytes on the wire).
+@derive(Copy, Eq)
+pub struct ItemConsumeEffect {
+    /// Canonical `xxh64("ns:path", 0)` of the `MobEffect` registry ID.
+    pub effect_hash: u64
+    /// Zero-based effect amplifier (`0..=255`).
+    pub amplifier: u32
+    /// Duration in ticks (`-1` for infinite).
+    pub duration_ticks: i32
+    /// Application probability clamped to `0.0..=1.0`.
+    pub probability: f32
+    /// `EFFECT_CAT_BENEFICIAL` (`0`), `EFFECT_CAT_HARMFUL` (`1`), or `EFFECT_CAT_NEUTRAL` (`2`).
+    pub category: u8
+    /// Zero-based index of the owning `ApplyStatusEffectsConsumeEffect` in `Consumable.onConsumeEffects()`.
+    pub group_index: u8
+    /// Reserved alignment padding (`0`).
+    pub pad: u16
+}
+
+/// Returns a zeroed `ItemConsumeEffect`.
+@budget(max_heap_allocs: 0)
+pub fn item_consume_effect_empty() -> ItemConsumeEffect {
+    ItemConsumeEffect {
+        effect_hash: 0u64
+        amplifier: 0u32
+        duration_ticks: 0i32
+        probability: 0.0f32
+        category: EFFECT_CAT_NEUTRAL
+        group_index: 0u8
+        pad: 0u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation wire codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes an `OP_WR_COMPONENT_READ` request (`24` bytes) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_component_read_req(
+    mut dst: [u8],
+    meta_id: u32,
+    flags: u32,
+    component_hash: u64,
+    offset: u32,
+    max_bytes: u32,
+) -> bool {
+    if dst.len() < COMPONENT_READ_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, meta_id)
+    wire.put_u32_le(mut dst, 4u64, flags & COMPONENT_READ_FLAG_MASK)
+    wire.put_u64_le(mut dst, 8u64, component_hash)
+    wire.put_u32_le(mut dst, 16u64, offset)
+    wire.put_u32_le(mut dst, 20u64, max_bytes)
+    true
+}
+
+/// Decodes an `OP_WR_COMPONENT_READ` request (`24` bytes) from `src`, rejecting unknown flag bits.
+@budget(max_heap_allocs: 0)
+pub fn decode_component_read_req(src: [u8]) -> Option<(u32, u32, u64, u32, u32)> {
+    if src.len() != COMPONENT_READ_REQ_WIRE_BYTES {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 4u64)
+    if (flags & (~COMPONENT_READ_FLAG_MASK)) != 0u32 {
+        return .None
+    }
+    .Some((
+        wire.get_u32_le(src, 0u64),
+        flags,
+        wire.get_u64_le(src, 8u64),
+        wire.get_u32_le(src, 16u64),
+        wire.get_u32_le(src, 20u64),
+    ))
+}
+
+/// Encodes an `ItemContainerInfo` (`24` bytes) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_item_container_info(mut dst: [u8], v: ItemContainerInfo) -> bool {
+    if dst.len() < ITEM_CONTAINER_INFO_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, v.flags & CONTAINER_INFO_FLAG_MASK)
+    wire.put_u32_le(mut dst, 4u64, v.slot_count)
+    wire.put_u32_le(mut dst, 8u64, v.non_empty_count)
+    wire.put_i32_le(mut dst, 12u64, v.selected_index)
+    wire.put_u32_le(mut dst, 16u64, v.loot_table_bytes)
+    wire.put_u32_le(mut dst, 20u64, v.custom_data_bytes)
+    true
+}
+
+/// Decodes an `ItemContainerInfo` (`24` bytes) from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_item_container_info(src: [u8]) -> Option<ItemContainerInfo> {
+    if src.len() < ITEM_CONTAINER_INFO_WIRE_BYTES {
+        return .None
+    }
+    .Some(ItemContainerInfo {
+        flags: wire.get_u32_le(src, 0u64) & CONTAINER_INFO_FLAG_MASK
+        slot_count: wire.get_u32_le(src, 4u64)
+        non_empty_count: wire.get_u32_le(src, 8u64)
+        selected_index: wire.get_i32_le(src, 12u64)
+        loot_table_bytes: wire.get_u32_le(src, 16u64)
+        custom_data_bytes: wire.get_u32_le(src, 20u64)
+    })
+}
+
+
+/// Sanitizes non-finite floats, unknown flags, and out-of-range fields on `ItemFoodInfo`.
+@budget(max_heap_allocs: 0)
+pub fn item_food_info_sanitize(v: ItemFoodInfo) -> ItemFoodInfo {
+    let sat: f32 = if std.f32.is_finite(v.saturation) { v.saturation } else { 0.0f32 }
+    let sec: f32 = if std.f32.is_finite(v.consume_seconds) && v.consume_seconds >= 0.0f32 {
+        v.consume_seconds
+    } else {
+        0.0f32
+    }
+    let ec: u32 = if v.effect_count > ITEM_MAX_CONSUME_EFFECTS { ITEM_MAX_CONSUME_EFFECTS } else { v.effect_count }
+    let anim: u32 = if v.animation > ITEM_USE_ANIM_MAX { ITEM_USE_ANIM_NONE } else { v.animation }
+    ItemFoodInfo {
+        flags: v.flags & FOOD_FLAG_MASK
+        nutrition: v.nutrition
+        saturation: sat
+        consume_seconds: sec
+        effect_count: ec
+        animation: anim
+        use_remainder_hash: v.use_remainder_hash
+    }
+}
+
+/// Encodes an `ItemFoodInfo` (`32` bytes) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_item_food_info(mut dst: [u8], raw: ItemFoodInfo) -> bool {
+    if dst.len() < ITEM_FOOD_INFO_WIRE_BYTES {
+        return false
+    }
+    let v: ItemFoodInfo = item_food_info_sanitize(raw)
+    wire.put_u32_le(mut dst, 0u64, v.flags)
+    wire.put_i32_le(mut dst, 4u64, v.nutrition)
+    wire.put_u32_le(mut dst, 8u64, v.saturation.to_bits())
+    wire.put_u32_le(mut dst, 12u64, v.consume_seconds.to_bits())
+    wire.put_u32_le(mut dst, 16u64, v.effect_count)
+    wire.put_u32_le(mut dst, 20u64, v.animation)
+    wire.put_u64_le(mut dst, 24u64, v.use_remainder_hash)
+    true
+}
+
+/// Decodes an `ItemFoodInfo` (`32` bytes) from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_item_food_info(src: [u8]) -> Option<ItemFoodInfo> {
+    if src.len() < ITEM_FOOD_INFO_WIRE_BYTES {
+        return .None
+    }
+    .Some(item_food_info_sanitize(ItemFoodInfo {
+        flags: wire.get_u32_le(src, 0u64)
+        nutrition: wire.get_i32_le(src, 4u64)
+        saturation: f32.from_bits(wire.get_u32_le(src, 8u64))
+        consume_seconds: f32.from_bits(wire.get_u32_le(src, 12u64))
+        effect_count: wire.get_u32_le(src, 16u64)
+        animation: wire.get_u32_le(src, 20u64)
+        use_remainder_hash: wire.get_u64_le(src, 24u64)
+    }))
+}
+
+/// Encodes an `ItemConsumeEffect` (`24` bytes) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_item_consume_effect(mut dst: [u8], v: ItemConsumeEffect) -> bool {
+    if dst.len() < ITEM_CONSUME_EFFECT_WIRE_BYTES {
+        return false
+    }
+    let prob: f32 = if !std.f32.is_finite(v.probability) || v.probability < 0.0f32 {
+        0.0f32
+    } else if v.probability > 1.0f32 {
+        1.0f32
+    } else {
+        v.probability
+    }
+    let cat: u8 = if v.category > EFFECT_CAT_NEUTRAL { EFFECT_CAT_NEUTRAL } else { v.category }
+    wire.put_u64_le(mut dst, 0u64, v.effect_hash)
+    wire.put_u32_le(mut dst, 8u64, v.amplifier)
+    wire.put_i32_le(mut dst, 12u64, v.duration_ticks)
+    wire.put_u32_le(mut dst, 16u64, prob.to_bits())
+    dst[20u64] = cat
+    dst[21u64] = v.group_index
+    wire.put_u16_le(mut dst, 22u64, 0u16)
+    true
+}
+
+/// Decodes an `ItemConsumeEffect` (`24` bytes) from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_item_consume_effect(src: [u8]) -> Option<ItemConsumeEffect> {
+    if src.len() < ITEM_CONSUME_EFFECT_WIRE_BYTES {
+        return .None
+    }
+    let rp: f32 = f32.from_bits(wire.get_u32_le(src, 16u64))
+    let prob: f32 = if !std.f32.is_finite(rp) || rp < 0.0f32 {
+        0.0f32
+    } else if rp > 1.0f32 {
+        1.0f32
+    } else {
+        rp
+    }
+    let rc: u8 = src[20u64]
+    let cat: u8 = if rc > EFFECT_CAT_NEUTRAL { EFFECT_CAT_NEUTRAL } else { rc }
+    .Some(ItemConsumeEffect {
+        effect_hash: wire.get_u64_le(src, 0u64)
+        amplifier: wire.get_u32_le(src, 8u64)
+        duration_ticks: wire.get_i32_le(src, 12u64)
+        probability: prob
+        category: cat
+        group_index: src[21u64]
+        pad: 0u16
+    })
+}
+
+/// Encodes an `OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT` request (`24` bytes) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_container_extract_req(
+    mut dst: [u8],
+    player_id: u32,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    max_count: u32,
+) -> bool {
+    if dst.len() < CONTAINER_EXTRACT_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, player_id)
+    wire.put_u16_le(mut dst, 4u64, slot)
+    wire.put_u16_le(mut dst, 6u64, 0u16)
+    wire.put_u64_le(mut dst, 8u64, item_hash)
+    wire.put_u32_le(mut dst, 16u64, meta_id)
+    wire.put_u32_le(mut dst, 20u64, max_count)
+    true
+}
+
+/// Decodes an `OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT` request (`24` bytes) from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_container_extract_req(src: [u8]) -> Option<(u32, u16, u64, u32, u32)> {
+    if src.len() != CONTAINER_EXTRACT_REQ_WIRE_BYTES {
+        return .None
+    }
+    if wire.get_u16_le(src, 6u64) != 0u16 {
+        return .None
+    }
+    .Some((
+        wire.get_u32_le(src, 0u64),
+        wire.get_u16_le(src, 4u64),
+        wire.get_u64_le(src, 8u64),
+        wire.get_u32_le(src, 16u64),
+        wire.get_u32_le(src, 20u64),
+    ))
+}
+
+/// Returns the canonical 12-byte empty `MCP1` patch without allocating.
+@budget(max_heap_allocs: 0)
+pub fn empty_mcp1_patch() -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut out, 0u64, 0x3150_434Du32)
+    wire.put_u16_le(mut out, 4u64, 1u16)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Minimal self-contained canonical MCP1 helpers for SimHost (keeps SDK DAG unchanged)
+// ---------------------------------------------------------------------------
+
+priv const SIM_MCP1_MAGIC: u32 = 0x3150_434Du32
+priv const SIM_MCP1_HDR: u64 = 12u64
+priv const SIM_MCP1_EHDR: u64 = 16u64
+priv const SIM_MCP1_MAX_ENTRIES: u32 = 1024u32
+priv const SIM_MCP1_MAX_KEY: u64 = 1024u64
+
+@budget(max_heap_allocs: 0)
+priv fn sim_mcp1_cmp_key(ah: u64, ak: [u8], bh: u64, bk: [u8]) -> i32 {
+    if ah < bh { return -1i32 }
+    if ah > bh { return 1i32 }
+    let n: u64 = if ak.len() < bk.len() { ak.len() } else { bk.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ak[i] < bk[i] { return -1i32 }
+        if ak[i] > bk[i] { return 1i32 }
+        i += 1u64
+    }
+    if ak.len() < bk.len() { -1i32 } else if ak.len() > bk.len() { 1i32 } else { 0i32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_mcp1_is_valid(raw: [u8], max_bytes: u64) -> bool {
+    let total: u64 = raw.len()
+    if total < SIM_MCP1_HDR || total > max_bytes {
+        return false
+    }
+    if wire.get_u32_le(raw, 0u64) != SIM_MCP1_MAGIC
+        || wire.get_u16_le(raw, 4u64) != 1u16
+        || wire.get_u16_le(raw, 6u64) != 0u16
+    {
+        return false
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    if count > SIM_MCP1_MAX_ENTRIES || count.to_u64() > (total - SIM_MCP1_HDR) / (SIM_MCP1_EHDR + 1u64) {
+        return false
+    }
+    let pos: u64 = SIM_MCP1_HDR
+    let has_prev: bool = false
+    let prev_h: u64 = 0u64
+    let prev_ko: u64 = 0u64
+    let prev_kl: u64 = 0u64
+    let i: u32 = 0u32
+    while i < count {
+        if total - pos < SIM_MCP1_EHDR { return false }
+        let kh: u64 = wire.get_u64_le(raw, pos)
+        let kl: u64 = wire.get_u16_le(raw, pos + 8u64).to_u64()
+        let ef: u8 = raw[pos + 10u64]
+        let rv: u8 = raw[pos + 11u64]
+        let pl: u64 = wire.get_u32_le(raw, pos + 12u64).to_u64()
+        pos += SIM_MCP1_EHDR
+        if kl == 0u64 || kl > SIM_MCP1_MAX_KEY || (ef & 0xFEu8) != 0u8 || rv != 0u8 {
+            return false
+        }
+        if (ef & 1u8) != 0u8 && pl != 0u64 { return false }
+        if total - pos < kl { return false }
+        let ko: u64 = pos
+        let ks: [u8] = raw[ko..ko + kl]
+        if !std.bytes.is_valid_utf8(ks) || std.hash.xxh64(ks, 0u64) != kh {
+            return false
+        }
+        if has_prev && sim_mcp1_cmp_key(prev_h, raw[prev_ko..prev_ko + prev_kl], kh, ks) >= 0i32 {
+            return false
+        }
+        pos += kl
+        if total - pos < pl { return false }
+        pos += pl
+        prev_h = kh
+        prev_ko = ko
+        prev_kl = kl
+        has_prev = true
+        i += 1u32
+    }
+    pos == total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_mcp1_find_entry(raw: [u8], key_hash: u64) -> Option<(u64, u64)> {
+    if !sim_mcp1_is_valid(raw, COMPONENT_MAX_PATCH_BYTES) {
+        return .None
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let pos: u64 = SIM_MCP1_HDR
+    let i: u32 = 0u32
+    while i < count {
+        let kh: u64 = wire.get_u64_le(raw, pos)
+        let kl: u64 = wire.get_u16_le(raw, pos + 8u64).to_u64()
+        let ef: u8 = raw[pos + 10u64]
+        let pl: u64 = wire.get_u32_le(raw, pos + 12u64).to_u64()
+        let vo: u64 = pos + SIM_MCP1_EHDR + kl
+        if kh == key_hash {
+            if (ef & 1u8) != 0u8 { return .None }
+            return .Some((vo, pl))
+        }
+        if kh > key_hash { return .None }
+        pos = vo + pl
+        i += 1u32
+    }
+    .None
+}
+
+priv fn sim_mcp1_merge(base: [u8], overlay: [u8]) -> Option<Vec<u8>> {
+    if !sim_mcp1_is_valid(base, COMPONENT_MAX_PATCH_BYTES)
+        || !sim_mcp1_is_valid(overlay, COMPONENT_MAX_PATCH_BYTES)
+    {
+        return .None
+    }
+    let bc: u32 = wire.get_u32_le(base, 8u64)
+    let oc: u32 = wire.get_u32_le(overlay, 8u64)
+    let bi: u32 = 0u32
+    let oi: u32 = 0u32
+    let bp: u64 = SIM_MCP1_HDR
+    let op: u64 = SIM_MCP1_HDR
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + overlay.len())
+    out.push_u32_le(SIM_MCP1_MAGIC)
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    let cnt: u32 = 0u32
+    while bi < bc || oi < oc {
+        let take_o: bool = false
+        let adv_b: bool = false
+        let adv_o: bool = false
+        if bi >= bc {
+            take_o = true
+            adv_o = true
+        } else if oi >= oc {
+            adv_b = true
+        } else {
+            let bkh: u64 = wire.get_u64_le(base, bp)
+            let bkl: u64 = wire.get_u16_le(base, bp + 8u64).to_u64()
+            let okh: u64 = wire.get_u64_le(overlay, op)
+            let okl: u64 = wire.get_u16_le(overlay, op + 8u64).to_u64()
+            let c: i32 = sim_mcp1_cmp_key(
+                bkh, base[bp + SIM_MCP1_EHDR..bp + SIM_MCP1_EHDR + bkl],
+                okh, overlay[op + SIM_MCP1_EHDR..op + SIM_MCP1_EHDR + okl],
+            )
+            if c < 0i32 {
+                adv_b = true
+            } else if c > 0i32 {
+                take_o = true
+                adv_o = true
+            } else {
+                take_o = true
+                adv_b = true
+                adv_o = true
+            }
+        }
+        if cnt >= SIM_MCP1_MAX_ENTRIES { return .None }
+        if take_o {
+            let el: u64 = SIM_MCP1_EHDR + wire.get_u16_le(overlay, op + 8u64).to_u64() + wire.get_u32_le(overlay, op + 12u64).to_u64()
+            if el > COMPONENT_MAX_PATCH_BYTES - out.len() { return .None }
+            out.push_bytes(overlay[op..op + el])
+        } else {
+            let el: u64 = SIM_MCP1_EHDR + wire.get_u16_le(base, bp + 8u64).to_u64() + wire.get_u32_le(base, bp + 12u64).to_u64()
+            if el > COMPONENT_MAX_PATCH_BYTES - out.len() { return .None }
+            out.push_bytes(base[bp..bp + el])
+        }
+        cnt += 1u32
+        if adv_b {
+            bp += SIM_MCP1_EHDR + wire.get_u16_le(base, bp + 8u64).to_u64() + wire.get_u32_le(base, bp + 12u64).to_u64()
+            bi += 1u32
+        }
+        if adv_o {
+            op += SIM_MCP1_EHDR + wire.get_u16_le(overlay, op + 8u64).to_u64() + wire.get_u32_le(overlay, op + 12u64).to_u64()
+            oi += 1u32
+        }
+    }
+    out.put_u32_le(8u64, cnt)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+// ---------------------------------------------------------------------------
+// SimHost state & helpers
+// ---------------------------------------------------------------------------
+
+/// Simulated container/bundle/loot-table snapshot keyed by `meta_id` in `SimHost`.
+pub struct SimItemContainer {
+    /// Summary metadata.
+    pub info: ItemContainerInfo
+    /// Non-empty child slots.
+    pub slots: Vec<ContainerSlot>
+    /// Loot-table identifier (`"ns:path"`, empty when absent; never contains seed).
+    pub loot_table: str
+}
+
+/// Simulated food/consumable snapshot keyed by `(item_hash, meta_id)` in `SimHost`.
+pub struct SimItemFood {
+    /// Item identifier hash.
+    pub item_hash: u64
+    /// Component `meta_id`.
+    pub meta_id: u32
+    /// Food/consumable summary.
+    pub info: ItemFoodInfo
+    /// Consume status effects (capped at `ITEM_MAX_CONSUME_EFFECTS`).
+    pub effects: Vec<ItemConsumeEffect>
+}
+
+/// Simulated `SimItemDetails` keyed by `(item_hash, meta_id)` in `SimHost`.
+pub struct SimItemDetailsKeyed {
+    /// Item identifier hash.
+    pub item_hash: u64
+    /// Component `meta_id`.
+    pub meta_id: u32
+    /// Details snapshot.
+    pub details: SimItemDetails
+}
+
+/// Simulated per-component byte override keyed by `(meta_id, component_hash)` in `SimHost`.
+pub struct SimComponentOverride {
+    /// Component `meta_id`.
+    pub meta_id: u32
+    /// Component key hash (`0` for full `MCP1` blob).
+    pub component_hash: u64
+    /// Raw payload bytes.
+    pub bytes: Vec<u8>
+}
+
+/// Deterministic in-memory item data-component state for `SimHost`.
+pub struct SimItemCompState {
+    /// Next JVM-range `meta_id` allocated by `component_intern_client`, `component_merge`, or container extraction.
+    pub next_meta_id: u32
+    /// Simulated per-`meta_id` container snapshots.
+    pub containers: Map<u32, SimItemContainer>
+    /// Simulated `(item_hash, meta_id)` food/consumable snapshots.
+    pub foods: Vec<SimItemFood>
+    /// Simulated `(item_hash, meta_id)` item-details snapshots.
+    pub details_for: Vec<SimItemDetailsKeyed>
+    /// Simulated per-`(meta_id, component_hash)` raw component overrides.
+    pub comp_overrides: Vec<SimComponentOverride>
+    /// Simulated open-menu `slot -> meta_id` overrides (use `MENU_SLOT_CARRIED` for carried stack).
+    pub menu_meta: Map<u32, u32>
+}
+
+/// Returns an empty `SimItemCompState`.
+pub fn sim_item_comp_state_new() -> SimItemCompState {
+    SimItemCompState {
+        next_meta_id: 1u32
+        containers: Map.new<u32, SimItemContainer>()
+        foods: Vec.new<SimItemFood>()
+        details_for: Vec.new<SimItemDetailsKeyed>()
+        comp_overrides: Vec.new<SimComponentOverride>()
+        menu_meta: Map.new<u32, u32>()
+    }
+}
+
+/// Stores a simulated canonical `MCP1` blob (when `component_hash == 0`) or single-component
+/// payload override (when `component_hash != 0`) for `meta_id` on `s`.
+pub fn sim_set_component_bytes(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    meta_id: u32,
+    component_hash: u64,
+    bytes: [u8],
+) {
+    if meta_id == META_ID_EMPTY || meta_id == META_ID_INVALID {
+        return
+    }
+    let copied: Vec<u8> = copy_slice_to_vec(bytes)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if component_hash == 0u64 {
+            st.interned_components.insert(meta_id, move copied)
+            return
+        }
+        let i: u64 = 0u64
+        while i < st.item_comp.comp_overrides.len() {
+            if st.item_comp.comp_overrides[i].meta_id == meta_id
+                && st.item_comp.comp_overrides[i].component_hash == component_hash
+            {
+                st.item_comp.comp_overrides[i].bytes = move copied
+                return
+            }
+            i += 1u64
+        }
+        st.item_comp.comp_overrides.push(SimComponentOverride {
+            meta_id: meta_id
+            component_hash: component_hash
+            bytes: move copied
+        })
+    })
+}
+
+/// Stores a simulated container/bundle/loot-table snapshot for `meta_id` on `s`.
+pub fn sim_set_item_container(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    meta_id: u32,
+    info: ItemContainerInfo,
+    slots: [ContainerSlot],
+    loot_table: str,
+) {
+    if meta_id == META_ID_EMPTY || meta_id == META_ID_INVALID {
+        return
+    }
+    let lim: u64 = if slots.len() > ITEM_MAX_CONTAINER_SLOTS.to_u64() {
+        ITEM_MAX_CONTAINER_SLOTS.to_u64()
+    } else {
+        slots.len()
+    }
+    let sv: Vec<ContainerSlot> = Vec.with_capacity<ContainerSlot>(lim)
+    let i: u64 = 0u64
+    while i < lim {
+        sv.push(slots[i])
+        i += 1u64
+    }
+    let lt: str = loot_table.clone()
+    let norm: ItemContainerInfo = info
+    norm.flags = norm.flags & CONTAINER_INFO_FLAG_MASK
+    if slots.len() > lim {
+        norm.flags = norm.flags | CONTAINER_INFO_TRUNCATED
+    }
+    if !lt.is_empty() {
+        norm.flags = norm.flags | CONTAINER_INFO_HAS_LOOT_TABLE
+        let lb: u64 = if lt.len() > ITEM_MAX_LOOT_TABLE_BYTES.to_u64() {
+            ITEM_MAX_LOOT_TABLE_BYTES.to_u64()
+        } else {
+            lt.len()
+        }
+        norm.loot_table_bytes = lb.to_u32()
+    }
+    norm.non_empty_count = sv.len().to_u32()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.item_comp.containers.insert(meta_id, SimItemContainer {
+            info: norm
+            slots: move sv
+            loot_table: move lt
+        })
+    })
+}
+
+/// Stores a simulated `ItemFoodInfo` and `ItemConsumeEffect` list for `(item_hash, meta_id)` on `s`.
+pub fn sim_set_item_food(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    item_hash: u64,
+    meta_id: u32,
+    info: ItemFoodInfo,
+    effects: [ItemConsumeEffect],
+) {
+    let lim: u64 = if effects.len() > ITEM_MAX_CONSUME_EFFECTS.to_u64() {
+        ITEM_MAX_CONSUME_EFFECTS.to_u64()
+    } else {
+        effects.len()
+    }
+    let ev: Vec<ItemConsumeEffect> = Vec.with_capacity<ItemConsumeEffect>(lim)
+    let i: u64 = 0u64
+    while i < lim {
+        ev.push(effects[i])
+        i += 1u64
+    }
+    let norm: ItemFoodInfo = item_food_info_sanitize(info)
+    norm.effect_count = ev.len().to_u32()
+    if effects.len() > lim {
+        norm.flags = norm.flags | FOOD_FLAG_EFFECTS_TRUNCATED
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let j: u64 = 0u64
+        while j < st.item_comp.foods.len() {
+            if st.item_comp.foods[j].item_hash == item_hash && st.item_comp.foods[j].meta_id == meta_id {
+                st.item_comp.foods[j].info = norm
+                st.item_comp.foods[j].effects = move ev
+                return
+            }
+            j += 1u64
+        }
+        st.item_comp.foods.push(SimItemFood {
+            item_hash: item_hash
+            meta_id: meta_id
+            info: norm
+            effects: move ev
+        })
+    })
+}
+
+/// Stores a simulated `SimItemDetails` snapshot for arbitrary `(item_hash, meta_id)` on `s`.
+pub fn sim_set_item_details_for(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    item_hash: u64,
+    meta_id: u32,
+    move details: SimItemDetails,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.item_comp.details_for.len() {
+            if st.item_comp.details_for[i].item_hash == item_hash
+                && st.item_comp.details_for[i].meta_id == meta_id
+            {
+                st.item_comp.details_for[i].details = move details
+                return
+            }
+            i += 1u64
+        }
+        st.item_comp.details_for.push(SimItemDetailsKeyed {
+            item_hash: item_hash
+            meta_id: meta_id
+            details: move details
+        })
+    })
+}
+
+/// Sets the simulated `meta_id` returned by `Ui.menu_item_meta(slot)` (use `MENU_SLOT_CARRIED` for carried stack).
+pub fn sim_set_menu_item_meta(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    slot: u32,
+    meta_id: u32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.item_comp.menu_meta.insert(slot, meta_id)
+    })
+}
+
+priv fn sim_alloc_meta_id(mut st: SimState) -> u32 {
+    let tries: u32 = 0u32
+    while tries < 65536u32 {
+        let id: u32 = st.item_comp.next_meta_id
+        if id == 0u32 || id >= 0x7FFF_FFFFu32 {
+            st.item_comp.next_meta_id = 1u32
+        } else {
+            st.item_comp.next_meta_id = id + 1u32
+        }
+        if id != 0u32 && !st.interned_components.contains(id) && !st.item_comp.containers.contains(id) {
+            return id
+        }
+        tries += 1u32
+    }
+    META_ID_INVALID
+}
+
+priv fn sim_component_read_locked(st: SimState, meta_id: u32, component_hash: u64, mut out: [u8]) -> i64 {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+        return COMPONENT_READ_ERR_NOT_FOUND
+    }
+    if meta_id == META_ID_INVALID {
+        return COMPONENT_READ_ERR_NOT_FOUND
+    }
+    if meta_id == META_ID_EMPTY {
+        if component_hash != 0u64 {
+            return COMPONENT_READ_ERR_NOT_FOUND
+        }
+        let emp: [u8; 12] = empty_mcp1_patch()
+        let cn: u64 = if 12u64 < out.len() { 12u64 } else { out.len() }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = emp[i]
+            i += 1u64
+        }
+        return 12i64
+    }
+    if component_hash != 0u64 {
+        let oi: u64 = 0u64
+        while oi < st.item_comp.comp_overrides.len() {
+            if st.item_comp.comp_overrides[oi].meta_id == meta_id
+                && st.item_comp.comp_overrides[oi].component_hash == component_hash
+            {
+                let src: [u8] = st.item_comp.comp_overrides[oi].bytes.view_of()
+                if src.len() > COMPONENT_MAX_PATCH_BYTES {
+                    return COMPONENT_READ_ERR_OVERSIZED
+                }
+                let cn: u64 = if src.len() < out.len() { src.len() } else { out.len() }
+                let k: u64 = 0u64
+                while k < cn {
+                    out[k] = src[k]
+                    k += 1u64
+                }
+                return src.len().to_i64()
+            }
+            oi += 1u64
+        }
+    }
+    let .Some(blob) = st.interned_components.get_view(meta_id) else {
+        return COMPONENT_READ_ERR_NOT_FOUND
+    }
+    let raw: [u8] = blob.view_of()
+    if raw.len() > COMPONENT_MAX_PATCH_BYTES {
+        return COMPONENT_READ_ERR_OVERSIZED
+    }
+    if component_hash == 0u64 {
+        let cn: u64 = if raw.len() < out.len() { raw.len() } else { out.len() }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = raw[i]
+            i += 1u64
+        }
+        return raw.len().to_i64()
+    }
+    let .Some((vo, vl)) = sim_mcp1_find_entry(raw, component_hash) else {
+        return COMPONENT_READ_ERR_NOT_FOUND
+    }
+    let cn: u64 = if vl < out.len() { vl } else { out.len() }
+    let i: u64 = 0u64
+    while i < cn {
+        out[i] = raw[vo + i]
+        i += 1u64
+    }
+    vl.to_i64()
+}
+
+priv fn sim_intern_canonical_locked(mut st: SimState, mcp1: [u8], max_bytes: u64) -> u32 {
+    if !sim_mcp1_is_valid(mcp1, max_bytes) {
+        return META_ID_INVALID
+    }
+    if mcp1.len() == SIM_MCP1_HDR && wire.get_u32_le(mcp1, 8u64) == 0u32 {
+        return META_ID_EMPTY
+    }
+    let keys: [u32] = st.interned_components.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: u32 = keys[i]
+        if st.interned_components.get_view(k) is .Some(existing) {
+            if std.bytes.eq(existing.view_of(), mcp1) {
+                return k
+            }
+        }
+        i += 1u64
+    }
+    let id: u32 = sim_alloc_meta_id(mut st)
+    if id == META_ID_INVALID {
+        return META_ID_INVALID
+    }
+    st.interned_components.insert(id, copy_slice_to_vec(mcp1))
+    id
+}
+
+priv fn sim_component_merge_locked(mut st: SimState, base_meta_id: u32, overlay: [u8]) -> u32 {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+        return META_ID_INVALID
+    }
+    if base_meta_id == META_ID_INVALID {
+        return META_ID_INVALID
+    }
+    let merged_opt: Option<Vec<u8>> = if base_meta_id == META_ID_EMPTY {
+        let emp: [u8; 12] = empty_mcp1_patch()
+        sim_mcp1_merge(emp, overlay)
+    } else {
+        match st.interned_components.get_view(base_meta_id) {
+            .Some(b) => sim_mcp1_merge(b.view_of(), overlay),
+            .None => .None,
+        }
+    }
+    let .Some(merged) = merged_opt else {
+        return META_ID_INVALID
+    }
+    sim_intern_canonical_locked(mut st, merged.view_of(), COMPONENT_MAX_PATCH_BYTES)
+}
+
+priv fn sim_player_slot_container_extract_locked(
+    mut st: SimState,
+    player_id: u32,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    max_count: u32,
+) -> u32 {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+        return 0u32
+    }
+    if max_count == 0u32 || item_hash == 0u64 || meta_id == META_ID_INVALID || slot >= 41u16 {
+        return 0u32
+    }
+    let .Some(pidx) = find_player_idx(st, player_id) else {
+        return 0u32
+    }
+    let si: u64 = slot.to_u64()
+    if si >= st.players[pidx].inv.len() {
+        return 0u32
+    }
+    let holder: StackHandle = st.players[pidx].inv[si]
+    if holder.amount != 1i64 || holder.key.bits == 0u64 {
+        return 0u32
+    }
+    let cmeta: u32 = (holder.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if cmeta == META_ID_EMPTY || cmeta == META_ID_INVALID {
+        return 0u32
+    }
+    let .Some(cv) = st.item_comp.containers.get_view(cmeta) else {
+        return 0u32
+    }
+    if (cv.info.flags & CONTAINER_INFO_HAS_LOOT_TABLE) != 0u32 {
+        return 0u32
+    }
+    let new_info: ItemContainerInfo = cv.info
+    let lt: str = cv.loot_table.clone()
+    let is_bundle: bool = (cv.info.flags & CONTAINER_INFO_HAS_BUNDLE) != 0u32
+        && (cv.info.flags & CONTAINER_INFO_HAS_CONTAINER) == 0u32
+    let next_slots: Vec<ContainerSlot> = Vec.with_capacity<ContainerSlot>(cv.slots.len())
+    let rem: u32 = max_count
+    let taken: u32 = 0u32
+    let i: u64 = 0u64
+    while i < cv.slots.len() {
+        let cs: ContainerSlot = cv.slots[i]
+        if rem > 0u32 && cs.item_hash == item_hash && cs.meta_id == meta_id {
+            let take: u32 = if cs.count < rem { cs.count } else { rem }
+            cs.count -= take
+            rem -= take
+            taken += take
+        }
+        if cs.count > 0u32 {
+            if is_bundle {
+                cs.slot = next_slots.len().to_u16()
+            }
+            next_slots.push(cs)
+        }
+        i += 1u64
+    }
+    if taken == 0u32 {
+        return 0u32
+    }
+    new_info.non_empty_count = next_slots.len().to_u32()
+    if is_bundle {
+        new_info.slot_count = next_slots.len().to_u32()
+        new_info.selected_index = -1i32
+    }
+    let new_meta: u32 = sim_alloc_meta_id(mut st)
+    if new_meta == META_ID_INVALID {
+        return 0u32
+    }
+    st.item_comp.containers.insert(new_meta, SimItemContainer {
+        info: new_info
+        slots: move next_slots
+        loot_table: move lt
+    })
+    st.players[pidx].inv[si].aux_val = new_meta.to_u64()
+    taken
+}
+
+// ---------------------------------------------------------------------------
+// Bmod vtable helpers for item-component opcodes
+// ---------------------------------------------------------------------------
+
+priv fn bmod_component_read_once(
+    ctx: VtableCallCtx,
+    meta_id: u32,
+    flags: u32,
+    component_hash: u64,
+    mut resp: [u8],
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if resp.len() < COMPONENT_READ_RESP_HDR_BYTES {
+        return COMPONENT_READ_ERR_NOT_FOUND
+    }
+    let max_chunk: u64 = resp.len() - COMPONENT_READ_RESP_HDR_BYTES
+    let req: [u8; 24] = [0u8; 24]
+    let copied: u64 = 0u64
+    let expected_total: i64 = 0i64
+    let expected_stamp: u64 = 0u64
+    let target: u64 = out.len()
+    let first: bool = true
+    while first || copied < target {
+        if copied > std.u32.MAX.to_u64() {
+            return COMPONENT_READ_ERR_NOT_FOUND
+        }
+        let rem: u64 = target - copied
+        let want: u64 = if rem < max_chunk { rem } else { max_chunk }
+        if !encode_component_read_req(mut req, meta_id, flags, component_hash, copied.to_u32(), want.to_u32()) {
+            return COMPONENT_READ_ERR_NOT_FOUND
+        }
+        let rcap: u64 = COMPONENT_READ_RESP_HDR_BYTES + want
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_COMPONENT_READ, req, mut resp[0u64..rcap]) else {
+            return COMPONENT_READ_ERR_NOT_FOUND
+        }
+        if used < COMPONENT_READ_RESP_HDR_BYTES {
+            return COMPONENT_READ_ERR_NOT_FOUND
+        }
+        let status: i64 = wire.get_i64_le(resp, 0u64)
+        let stamp: u64 = wire.get_u64_le(resp, 8u64)
+        let clen: u64 = wire.get_u32_le(resp, 16u64).to_u64()
+        if status < 0i64 {
+            if first {
+                return if status == COMPONENT_READ_ERR_OVERSIZED {
+                    COMPONENT_READ_ERR_OVERSIZED
+                } else {
+                    COMPONENT_READ_ERR_NOT_FOUND
+                }
+            }
+            return COMPONENT_READ_ERR_CHANGED
+        }
+        if clen > used - COMPONENT_READ_RESP_HDR_BYTES || clen > want {
+            return COMPONENT_READ_ERR_NOT_FOUND
+        }
+        let total_u: u64 = status.to_u64()
+        if first {
+            expected_total = status
+            expected_stamp = stamp
+            if total_u < target {
+                target = total_u
+            }
+            first = false
+        } else if status != expected_total || stamp != expected_stamp {
+            return COMPONENT_READ_ERR_CHANGED
+        }
+        if clen > 0u64 {
+            let take: u64 = if clen < target - copied { clen } else { target - copied }
+            let i: u64 = 0u64
+            while i < take {
+                out[copied + i] = resp[COMPONENT_READ_RESP_HDR_BYTES + i]
+                i += 1u64
+            }
+            copied += take
+        } else if copied < target {
+            return COMPONENT_READ_ERR_NOT_FOUND
+        }
+    }
+    expected_total
+}
+
+priv fn bmod_call_component_read(
+    ctx: VtableCallCtx,
+    meta_id: u32,
+    flags: u32,
+    component_hash: u64,
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || meta_id == META_ID_INVALID {
+        return COMPONENT_READ_ERR_NOT_FOUND
+    }
+    if out.len() <= 4096u64 {
+        let stack_resp: [u8; 4116] = [0u8; 4116]
+        let r0: i64 = bmod_component_read_once(ctx, meta_id, flags, component_hash, mut stack_resp, mut out)
+        if r0 != COMPONENT_READ_ERR_CHANGED {
+            return r0
+        }
+        return bmod_component_read_once(ctx, meta_id, flags, component_hash, mut stack_resp, mut out)
+    }
+    let chunk: u64 = if out.len() < COMPONENT_READ_MAX_CHUNK_BYTES { out.len() } else { COMPONENT_READ_MAX_CHUNK_BYTES }
+    let heap_resp: Vec<u8> = Vec.filled<u8>(COMPONENT_READ_RESP_HDR_BYTES + chunk, 0u8)
+    let r0: i64 = bmod_component_read_once(ctx, meta_id, flags, component_hash, mut heap_resp.view_of_mut(), mut out)
+    if r0 != COMPONENT_READ_ERR_CHANGED {
+        return r0
+    }
+    bmod_component_read_once(ctx, meta_id, flags, component_hash, mut heap_resp.view_of_mut(), mut out)
+}
+
+priv fn bmod_call_u32_or(ctx: VtableCallCtx, svc_id: u32, op: u32, req: [u8], fallback: u32) -> u32 needs { VtableInvoker } {
+    let resp: [u8; 4] = [0u8; 4]
+    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp) else {
+        return fallback
+    }
+    if n != 4u64 {
+        return fallback
+    }
+    wire.get_u32_le(resp, 0u64)
+}

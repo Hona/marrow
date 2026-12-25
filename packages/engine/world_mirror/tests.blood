@@ -3692,7 +3692,7 @@ test "issue_255_mid1_codec_store_bounds_and_player_mirror" {
     bad[5u64] = 9u8
     assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
     bad = rec.clone()
-    bad[33u64] = 0x01u8 // bit 8 (0x100) is outside ITEM_FLAG_MASK (0xFF)
+    bad[35u64] = 0x80u8 // bit 31 is outside ITEM_FLAG_MASK
     assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
     bad = rec.clone()
     bad[58u64] = 1u8

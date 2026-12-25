@@ -44,6 +44,7 @@ public final class Mc264Hooks {
     public static final String CREATIVE_RESET = "com/marrow/bridge/MarrowCreativeReset";
     public static final String PLAYER_OPS = "com/marrow/mc264/Mc264PlayerOps";
     public static final String IFACE_FOOD_DATA_ACCESS = "com/marrow/bridge/MarrowFoodDataAccess";
+    public static final String ITEM_COMPONENTS = "com/marrow/mc264/Mc264ItemComponents";
 
     public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
@@ -413,7 +414,16 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
                 ADAPTER, "onLivingHurt",
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)F",
-                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3)),
+            Hook.redirectInvoke(
+                "completeUsingItem",
+                "()V",
+                InvokeMatch.first(
+                    "net/minecraft/world/item/ItemStack",
+                    "finishUsingItem",
+                    "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/item/ItemStack;"),
+                ITEM_COMPONENTS, "onFinishUsingItem",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/item/ItemStack;")
         )),
         // Ore features write straight into the sections; "/place feature" runs one in a live level.
         Map.entry(CLS_ORE_FEATURE, List.of(

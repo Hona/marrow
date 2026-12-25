@@ -1,0 +1,133 @@
+namespace runtime
+
+priv fn rtic_make_mcp1(key: str, val: [u8]) -> Vec<u8> {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, key, val)
+    component.encode_patch(p)
+}
+
+test "item_comp_bridge_mcd1_drain_redaction_ctl_and_vtable_denial" {
+    provide { sys.SysC, RtC, std.sys.Host } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let slot_ok: u32 = 240u32
+        let slot_no: u32 = 241u32
+        let all_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_WORLD_WRITE
+        RtC.mrt_slot_caps_set(slot_ok, all_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+
+        // Allocate a 4 KiB MCD1 DualSpscRing and push a plain patch + a container_loot patch.
+        let rcap: u64 = 4096u64
+        let rlen: u64 = dual_ring_total_bytes(rcap)
+        let raddr: u64 = RtC.mrt_alloc_zero(rlen)
+        assert raddr != 0u64
+        defer RtC.mrt_free(raddr)
+        assert dual_ring_init(raddr, rcap)
+
+        let p_name: Vec<u8> = rtic_make_mcp1("minecraft:custom_name", "Hello")
+        let p_loot: Vec<u8> = rtic_make_mcp1("minecraft:container_loot", [0x0Au8, 0u8, 0u8, 0u8])
+        let d1: Vec<u8> = Vec.filled<u8>(component.DELTA_HEADER_BYTES + p_name.len(), 0u8)
+        let d1n: u64 = component.encode_intern_delta(77u32, p_name.view_of(), mut d1.view_of_mut())
+        assert d1n == d1.len()
+        assert dual_ring_push(raddr, d1.view_of())
+        let d2: Vec<u8> = Vec.filled<u8>(component.DELTA_HEADER_BYTES + p_loot.len(), 0u8)
+        let d2n: u64 = component.encode_intern_delta(78u32, p_loot.view_of(), mut d2.view_of_mut())
+        assert d2n == d2.len()
+        assert dual_ring_push(raddr, d2.view_of())
+
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].frame_addr = 0u64
+            b_sl[0u64].is_server_hook = false
+            b_sl[0u64].config.insert(CFG_COMPONENT_DELTA_RING.clone(), "${raddr}:${rlen}")
+            rt_item_comp_refresh_cfg_key(mut b_sl[0u64], CFG_COMPONENT_DELTA_RING, "${raddr}:${rlen}")
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        defer {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].config.insert(CFG_COMPONENT_DELTA_RING.clone(), "")
+            b_sl[0u64].is_server_hook = false
+            rt_item_comp_reset_shutdown(mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Client hook: plain patch reads from MCD1 ring; container_loot fails closed offline (no seed leak).
+        let req77: [u8; 24] = [0u8; 24]
+        assert marrow.encode_component_read_req(mut req77, 77u32, 0u32, std.hash.xxh64("minecraft:custom_name", 0u64), 0u32, 64u32)
+        let out: [u8; 128] = [0u8; 128]
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req77, mut out) == 25i32
+        assert wire.get_i64_le(out, 0u64) == 5i64
+        assert std.bytes.eq(out[20u64..25u64], "Hello")
+
+        let req78: [u8; 24] = [0u8; 24]
+        assert marrow.encode_component_read_req(mut req78, 78u32, 0u32, 0u64, 0u32, 64u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req78, mut out) == 20i32
+        assert wire.get_i64_le(out, 0u64) == marrow.COMPONENT_READ_ERR_NOT_FOUND
+
+        // Server hook: unredacted read succeeds; explicit export (redact flag) fails closed offline; Ui ops denied.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req78, mut out) == (20u64 + p_loot.len()).to_i32()
+        let req78_exp: [u8; 24] = [0u8; 24]
+        assert marrow.encode_component_read_req(mut req78_exp, 78u32, marrow.COMPONENT_READ_FLAG_REDACT_LOOT_SEED, 0u64, 0u32, 64u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req78_exp, mut out) == 20i32
+        assert wire.get_i64_le(out, 0u64) == marrow.COMPONENT_READ_ERR_NOT_FOUND
+
+        let out4: [u8; 4] = [0u8; 4]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_MENU_ITEM_META, [0u8; 4], mut out4) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_COMPONENT_INTERN_CLIENT, p_name.view_of(), mut out4) == abi_vtable.SVC_ERR_DENIED
+
+        // Capability denial and bad-arg / too-small checks.
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_no, marrow.OP_WR_COMPONENT_READ, req77, mut out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_no, marrow.OP_WR_ITEM_CONTAINER_INFO, [0u8; 4], mut out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_no, marrow.OP_WR_ITEM_FOOD, [0u8; 12], mut out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_no, marrow.OP_WR_ITEM_DETAILS_FOR, [0u8; 12], mut out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_no, marrow.OP_WW_COMPONENT_MERGE, [0u8; 8], mut out4) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_no, marrow.OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT, [0u8; 24], mut out4) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_no, marrow.OP_UI_MENU_ITEM_META, [0u8; 4], mut out4) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, [0u8; 4], mut out) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req77, mut out4) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Offline component_merge preserves sibling key.
+        let p_opt: Vec<u8> = rtic_make_mcp1("cw:opt", [9u8, 8u8])
+        let mreq: Vec<u8> = marrow.encode_component_intern_req(77u32, p_opt.view_of())
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_ok, marrow.OP_WW_COMPONENT_MERGE, mreq.view_of(), mut out4) == 4i32
+        let mid: u32 = wire.get_u32_le(out4, 0u64)
+        assert mid != marrow.META_ID_EMPTY && mid != marrow.META_ID_INVALID
+        let req_m: [u8; 24] = [0u8; 24]
+        assert marrow.encode_component_read_req(mut req_m, mid, 0u32, std.hash.xxh64("minecraft:custom_name", 0u64), 0u32, 64u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req_m, mut out) == 25i32
+
+        // marrow.ctl.host_query_fn and marrow.ctl.component_reset are blocked from apply_config_inner (-3).
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert apply_config_inner(mut c_sl[0u64], 0u64, CTL_HOST_QUERY_FN.clone(), "123") == CTL_ERR_DENIED
+            assert apply_config_inner(mut c_sl[0u64], 0u64, CTL_COMPONENT_RESET.clone(), "") == CTL_ERR_DENIED
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert ctl_handle_host_query_fn([1u8, 2u8]) == CTL_ERR_INVALID
+        assert ctl_handle_host_query_fn([]) == CTL_OK
+        assert ctl_handle_component_reset([]) == CTL_OK
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req77, mut out) == 20i32
+        assert wire.get_i64_le(out, 0u64) == marrow.COMPONENT_READ_ERR_NOT_FOUND
+
+        // HOOK_ITEM_ACTION decodes EV_FLAG_ITEM_FINISH_USE and HF_HELD_STACK + 12 meta_id.
+        let frame: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0u8)
+        let fv = frame.view_of_mut()
+        wire.put_u32_le(mut fv, wire.HF_INTERACT_FLAGS, marrow.EV_FLAG_ITEM_FINISH_USE)
+        wire.put_i32_le(mut fv, wire.HF_CLICKED_FACE, -1i32)
+        wire.put_u32_le(mut fv, wire.HF_HELD_STACK + 12u64, 1234u32)
+        let ev: marrow.EventContext = rt_event_from_frame(frame.view_of(), wire.HOOK_ITEM_ACTION, 5u64)
+        assert (ev.flags & marrow.EV_FLAG_ITEM_FINISH_USE) != 0u32
+        assert ev.meta_id == 1234u32
+        assert ev.face == 255u8
+    }
+}

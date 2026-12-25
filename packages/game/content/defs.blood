@@ -202,6 +202,8 @@ pub const ITEM_CONSUME_USE_ON_CLIENT: u32 = 1u32 << 3u32
 pub const ITEM_CONSUME_USE_CLIENT: u32 = 1u32 << 4u32
 /// Item flag: `MarrowBlockItem.useOn` dispatches `HOOK_ITEM_ACTION` before placement on all blocks (not only Marrow blocks).
 pub const ITEM_USE_ON_HOOK: u32 = 1u32 << 5u32
+/// `ItemDef.flags`: item cannot be placed inside vanilla container items (shulker boxes, bundles).
+pub const ITEM_NO_CONTAINER_NEST: u32 = 1u32 << 6u32
 
 // ---------------------------------------------------------------------------
 // Chemical, entity, effect, damage, dimension, keybind, advancement constants

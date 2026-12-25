@@ -5151,6 +5151,36 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_player_ender_chest_slots(mut b_sl[0u64], player_id, mut out)
     }
+    fn component_read(meta_id: u32, component_hash: u64, mut out: [u8]) -> i64 {
+        rtw_component_read(h, meta_id, 0u32, component_hash, mut out)
+    }
+    fn component_export(meta_id: u32, mut out: [u8]) -> i64 {
+        rtw_component_read(h, meta_id, marrow.COMPONENT_READ_FLAG_REDACT_LOOT_SEED, 0u64, mut out)
+    }
+    fn item_container_info(meta_id: u32) -> Option<marrow.ItemContainerInfo> {
+        rtw_item_container_info(meta_id)
+    }
+    fn item_container_slots(meta_id: u32, start: u32, mut out: [marrow.ContainerSlot]) -> u32 {
+        rtw_item_container_slots(meta_id, start, mut out)
+    }
+    fn item_container_loot_table(meta_id: u32, mut out: [u8]) -> u32 {
+        rtw_item_container_loot_table(meta_id, mut out)
+    }
+    fn item_food(item_hash: u64, meta_id: u32) -> Option<marrow.ItemFoodInfo> {
+        rtw_item_food(item_hash, meta_id)
+    }
+    fn item_consume_effects(item_hash: u64, meta_id: u32, mut out: [marrow.ItemConsumeEffect]) -> u32 {
+        rtw_item_consume_effects(item_hash, meta_id, mut out)
+    }
+    fn item_details_for(item_hash: u64, meta_id: u32) -> Option<marrow.ItemDetails> {
+        rtw_item_details_for(item_hash, meta_id)
+    }
+    fn item_enchantments_for(item_hash: u64, meta_id: u32, mut out: [marrow.ItemEnchantment]) -> u32 {
+        rtw_item_enchantments_for(item_hash, meta_id, mut out)
+    }
+    fn item_text_for(item_hash: u64, meta_id: u32, kind: u8, index: u32, mut out: [u8]) -> u32 {
+        rtw_item_text_for(item_hash, meta_id, kind, index, mut out)
+    }
 }
 
 priv fn rtw_block_acks(mut b: HostBridge) -> (u32, u32) needs { sys.SysC } {
@@ -6280,6 +6310,12 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_grant_advancement(mut b_sl[0u64], player_id, adv_id, criterion)
+    }
+    fn component_merge(base_meta_id: u32, overlay_mcp1: [u8]) -> u32 {
+        rtw_component_merge(h, base_meta_id, overlay_mcp1)
+    }
+    fn player_slot_container_extract(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, max_count: u32) -> u32 {
+        rtw_player_slot_container_extract(h, player_id, slot, item_hash, meta_id, max_count)
     }
 }
 

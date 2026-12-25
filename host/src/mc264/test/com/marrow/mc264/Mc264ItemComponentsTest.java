@@ -1,0 +1,549 @@
+package com.marrow.mc264;
+
+import com.marrow.hostcore.ComponentInternBridge;
+import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.HostDiagRing;
+import com.marrow.hostcore.HostQueryCodec;
+import com.marrow.hostcore.ItemDef88;
+import com.marrow.hostcore.ItemDetailsCodec;
+import com.marrow.hostcore.ItemExtras;
+import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.Xxh64;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import net.minecraft.ChatFormatting;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.NonNullList;
+import net.minecraft.core.component.DataComponentInitializers;
+import net.minecraft.core.component.DataComponentMap;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.data.registries.VanillaRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryOps;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.item.ItemUseAnimation;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.BlockTransformers;
+import net.minecraft.world.item.component.BundleContents;
+import net.minecraft.world.item.component.Consumable;
+import net.minecraft.world.item.component.Consumables;
+import net.minecraft.world.item.component.CookingFuel;
+import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.item.component.ItemContainerContents;
+import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.item.component.SeededContainerLoot;
+import net.minecraft.world.item.component.SuspiciousStewEffects;
+import net.minecraft.world.item.component.Tool;
+import net.minecraft.world.item.component.TooltipDisplay;
+import net.minecraft.world.item.component.TypedEntityData;
+import net.minecraft.world.item.component.Weapon;
+import net.minecraft.world.item.consume_effects.ApplyStatusEffectsConsumeEffect;
+import net.minecraft.world.item.enchantment.Enchantments;
+import net.minecraft.world.item.equipment.EquipmentAssets;
+import net.minecraft.world.item.equipment.Equippable;
+import net.minecraft.world.level.block.entity.BlockEntityTypes;
+import net.minecraft.world.level.storage.loot.LootTable;
+import net.minecraft.world.level.storage.loot.providers.number.ints.ResolvableInt;
+
+/**
+ * Direct-typed Minecraft {@code 26.4.1} unit tests for {@link Mc264ItemComponents},
+ * {@link Mc264ItemDetails} extended flags, {@code minecraft:item_name} serialization,
+ * {@code marrow:bar}, and {@link ItemExtras} ({@code MITX} v1) in {@link Mc264ItemProps}.
+ */
+public final class Mc264ItemComponentsTest {
+    private static final String[] REQUIRED_RUNTIME_RESOURCES = {
+        "org/slf4j/LoggerFactory.class",
+        "com/mojang/logging/LogUtils.class",
+        "org/apache/logging/log4j/LogManager.class",
+        "org/apache/commons/lang3/StringUtils.class",
+        "com/mojang/authlib/GameProfile.class"
+    };
+
+    private Mc264ItemComponentsTest() {}
+
+    private static boolean hasBootstrapRuntimeDeps() {
+        ClassLoader cl = Mc264ItemComponentsTest.class.getClassLoader();
+        for (String res : REQUIRED_RUNTIME_RESOURCES) {
+            if (cl.getResource(res) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (!hasBootstrapRuntimeDeps()) {
+            System.out.println("[Mc264ItemComponentsTest] SKIPPED: compile-only MARROW_MC264_CP");
+            return;
+        }
+        int passed = Runner.runAll();
+        System.out.println("[Mc264ItemComponentsTest] PASS (" + passed + " checks)");
+    }
+
+    private static final class Runner {
+        private static int checks;
+
+        private static void check(boolean cond, String msg) {
+            checks++;
+            if (!cond) {
+                throw new AssertionError("FAIL: " + msg);
+            }
+        }
+
+        private static void checkEq(Object expected, Object actual, String msg) {
+            checks++;
+            if (!Objects.equals(expected, actual)) {
+                throw new AssertionError("FAIL: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
+            }
+        }
+
+        private static long hashOf(Item item) {
+            return Xxh64.hash(BuiltInRegistries.ITEM.getKey(item).toString());
+        }
+
+        private static int detailFlags(ItemStack stack) {
+            byte[] sum = new byte[ItemDetailsCodec.SUMMARY_BYTES];
+            check(Mc264ItemDetails.encodeSummary(new Mc264ItemDetails.EncodeScratch(), stack, sum, 0), "summary encodes");
+            return ByteBuffer.wrap(sum).order(ByteOrder.LITTLE_ENDIAN).getInt(12);
+        }
+
+        static int runAll() throws Exception {
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+            HolderLookup.Provider worldLookup = VanillaRegistries.createWorldLookup();
+            HolderLookup.Provider reloadable = VanillaRegistries.createReloadableLookup(worldLookup);
+            for (DataComponentInitializers.PendingComponents<?> p
+                : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
+                p.apply();
+            }
+            Map<Long, Item> byHash = new HashMap<>();
+            for (Item item : BuiltInRegistries.ITEM) {
+                Identifier id = BuiltInRegistries.ITEM.getKey(item);
+                if (id != null) {
+                    byHash.put(Xxh64.hash(id.toString()), item);
+                }
+            }
+
+            testItemDetailsFlags(reloadable);
+            testItemNameAndCustomBar(worldLookup, byHash);
+            testComponentQueriesMergeExtractAndBounds(worldLookup, byHash);
+            testMitxItemProps(reloadable);
+            return checks;
+        }
+
+        private static void testItemDetailsFlags(HolderLookup.Provider reloadable) {
+            int hoeFlags = detailFlags(new ItemStack(Items.IRON_HOE));
+            check((hoeFlags & ItemDetailsCodec.FLAG_TRANSFORMER_HOE) != 0, "iron hoe has TRANSFORMER_HOE");
+            check((detailFlags(new ItemStack(Items.IRON_SHOVEL)) & ItemDetailsCodec.FLAG_TRANSFORMER_SHOVEL) != 0, "shovel flag");
+            check((detailFlags(new ItemStack(Items.IRON_AXE)) & ItemDetailsCodec.FLAG_TRANSFORMER_AXE) != 0, "axe flag");
+            ItemStack wax = new ItemStack(Items.HONEYCOMB);
+            wax.set(DataComponents.BLOCK_TRANSFORMER,
+                reloadable.lookupOrThrow(Registries.BLOCK_TRANSFORMER).getOrThrow(BlockTransformers.HONEYCOMB));
+            check((detailFlags(wax) & ItemDetailsCodec.FLAG_TRANSFORMER_HONEYCOMB) != 0, "honeycomb flag");
+
+            // Patched stick with hoe block_transformer does not set FLAG_HAS_OTHER.
+            ItemStack hoeStick = new ItemStack(Items.STICK);
+            hoeStick.set(DataComponents.BLOCK_TRANSFORMER,
+                reloadable.lookupOrThrow(Registries.BLOCK_TRANSFORMER).getOrThrow(BlockTransformers.HOE));
+            checkEq(ItemDetailsCodec.FLAG_TRANSFORMER_HOE, detailFlags(hoeStick), "patched hoe stick flag only");
+
+            // Equippable slot bits.
+            int helmFlags = detailFlags(new ItemStack(Items.IRON_HELMET));
+            checkEq(ItemDetailsCodec.EQUIP_HEAD,
+                (helmFlags & ItemDetailsCodec.FLAG_EQUIP_SLOT_MASK) >>> ItemDetailsCodec.FLAG_EQUIP_SLOT_SHIFT, "helmet HEAD");
+            int chestFlags = detailFlags(new ItemStack(Items.DIAMOND_CHESTPLATE));
+            checkEq(ItemDetailsCodec.EQUIP_CHEST,
+                (chestFlags & ItemDetailsCodec.FLAG_EQUIP_SLOT_MASK) >>> ItemDetailsCodec.FLAG_EQUIP_SLOT_SHIFT, "chestplate CHEST");
+
+            // TooltipDisplay hideTooltip.
+            ItemStack hidden = new ItemStack(Items.APPLE);
+            hidden.set(DataComponents.TOOLTIP_DISPLAY,
+                new TooltipDisplay(TooltipDisplay.DEFAULT.splitLines(), true, new LinkedHashSet<>()));
+            checkEq(ItemDetailsCodec.FLAG_HIDE_TOOLTIP, detailFlags(hidden), "hideTooltip flag only");
+
+            // Container / bundle flags.
+            check((detailFlags(new ItemStack(Items.SHULKER_BOX)) & ItemDetailsCodec.FLAG_HAS_CONTAINER) != 0, "shulker HAS_CONTAINER");
+            check((detailFlags(new ItemStack(Items.BUNDLE)) & ItemDetailsCodec.FLAG_HAS_BUNDLE) != 0, "bundle HAS_BUNDLE");
+        }
+
+        private static void testItemNameAndCustomBar(HolderLookup.Provider lookup, Map<Long, Item> byHash) {
+            HostDiagRing diag = new HostDiagRing(64, 0L);
+            Mc264StackSerializer ser = new Mc264StackSerializer(() -> lookup, byHash::get, diag);
+
+            // Plain UTF-8 minecraft:item_name (non-italic) round-trip.
+            byte[] plainMcp1 = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_ITEM_NAME, "Empty Scroll".getBytes(StandardCharsets.UTF_8))
+            ));
+            ItemStack decoded = ser.decodeStack(Items.PAPER, 1, 1, plainMcp1);
+            check(decoded != null, "item_name plain decodes");
+            checkEq("Empty Scroll", decoded.get(DataComponents.ITEM_NAME).getString(), "item_name text");
+            check(!decoded.get(DataComponents.ITEM_NAME).getStyle().isItalic(), "item_name non-italic");
+            check(java.util.Arrays.equals(plainMcp1, ser.encodeComponents(decoded)), "item_name canonical round-trip");
+
+            // Styled minecraft:item_name round-trip.
+            ItemStack styled = new ItemStack(Items.PAPER);
+            styled.set(DataComponents.ITEM_NAME, Component.literal("Waystone Scroll").withStyle(ChatFormatting.AQUA));
+            byte[] styledMcp1 = ser.encodeComponents(styled);
+            ItemStack styledBack = ser.decodeStack(Items.PAPER, 1, 2, styledMcp1);
+            check(styledBack != null && styledBack.get(DataComponents.ITEM_NAME).equals(styled.get(DataComponents.ITEM_NAME)),
+                "styled item_name round-trip");
+
+            // marrow:bar custom fill bar.
+            byte[] barPayload = new byte[] { 9, (byte) 0xFF, 0x66, 0x66, 0x00 };
+            byte[] barMcp1 = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_BAR, barPayload)
+            ));
+            ItemStack barred = ser.decodeStack(Items.PAPER, 1, 3, barMcp1);
+            int bar = Mc264ItemComponents.readCustomBar(barred);
+            checkEq(9, bar >>> 24, "marrow:bar width");
+            checkEq(0x006666FF, bar & 0x00FF_FFFF, "marrow:bar rgb");
+            checkEq(-1, Mc264ItemComponents.readCustomBar(new ItemStack(Items.PAPER)), "no bar on plain paper");
+        }
+
+        private static void testComponentQueriesMergeExtractAndBounds(
+            HolderLookup.Provider lookup,
+            Map<Long, Item> byHash
+        ) throws Exception {
+            Path tmp = Files.createTempDirectory("marrow-mc264-ic-test-");
+            HostCoreRuntime rt = new HostCoreRuntime(NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, false);
+            try {
+                Mc264StackSerializer ser = new Mc264StackSerializer(() -> lookup, byHash::get, rt.diagnostics());
+                Mc264ItemComponents ic = new Mc264ItemComponents(
+                    rt, ser, () -> lookup, byHash::get,
+                    st -> rt.componentBridge().internStack(st, ser),
+                    null, null, slot -> slot == 0 ? 42 : 0
+                );
+
+                // 1. Shulker box with enchanted sword + stone + custom_data + custom_name.
+                ItemStack sword = new ItemStack(Items.DIAMOND_SWORD);
+                sword.enchant(lookup.lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.UNBREAKING), 3);
+                sword.setDamageValue(12);
+                NonNullList<ItemStack> boxItems = NonNullList.withSize(27, ItemStack.EMPTY);
+                boxItems.set(2, new ItemStack(Items.STONE, 20));
+                boxItems.set(7, sword);
+                ItemStack box = new ItemStack(Items.SHULKER_BOX);
+                box.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(boxItems));
+                box.set(DataComponents.CUSTOM_NAME, Component.literal("Builder Box"));
+                CompoundTag cd = new CompoundTag();
+                cd.putInt("tag_v", 7);
+                box.set(DataComponents.CUSTOM_DATA, CustomData.of(cd));
+                int boxMeta = rt.componentBridge().internStack(box, ser);
+                check(boxMeta > 0, "box interned");
+
+                byte[] infoOut = new byte[24];
+                checkEq(24L, ic.handle(HostQueryCodec.OP_ITEM_CONTAINER_INFO, i32(boxMeta), infoOut), "container info len");
+                ByteBuffer ib = ByteBuffer.wrap(infoOut).order(ByteOrder.LITTLE_ENDIAN);
+                int cflags = ib.getInt(0);
+                check((cflags & HostQueryCodec.CI_HAS_CONTAINER) != 0, "CI_HAS_CONTAINER");
+                check((cflags & HostQueryCodec.CI_HAS_CUSTOM_DATA) != 0, "CI_HAS_CUSTOM_DATA");
+                checkEq(2, ib.getInt(8), "non_empty_count=2");
+                check(ib.getInt(20) > 0, "custom_data_bytes > 0");
+
+                byte[] slotReq = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(boxMeta).putInt(0).putInt(16).array();
+                byte[] slotOut = new byte[8 + 16 * 32];
+                checkEq(8L + 64L, ic.handle(HostQueryCodec.OP_ITEM_CONTAINER_SLOTS, slotReq, slotOut), "container slots len");
+                ByteBuffer sb = ByteBuffer.wrap(slotOut).order(ByteOrder.LITTLE_ENDIAN);
+                checkEq(2, sb.getInt(0), "slots total=2");
+                checkEq(2, sb.getInt(4), "slots copied=2");
+                checkEq(2, sb.getShort(8) & 0xFFFF, "first slot idx=2");
+                checkEq(20, sb.getInt(12), "first count=20");
+                checkEq(7, sb.getShort(40) & 0xFFFF, "second slot idx=7");
+                check((sb.getShort(42) & HostQueryCodec.CS_GLINT) != 0, "sword child has GLINT");
+                check(sb.getInt(56) > 0, "sword child lazily interned meta_id");
+                checkEq(12, sb.getInt(60), "sword child damage=12");
+
+                // 2. Lectern block_entity_data Book.
+                ItemStack book = new ItemStack(Items.WRITABLE_BOOK);
+                RegistryOps<Tag> ops = RegistryOps.create(NbtOps.INSTANCE, lookup);
+                CompoundTag lecTag = new CompoundTag();
+                lecTag.put("Book", ItemStack.CODEC.encodeStart(ops, book).getOrThrow());
+                ItemStack lectern = new ItemStack(Items.LECTERN);
+                lectern.set(DataComponents.BLOCK_ENTITY_DATA, TypedEntityData.of(BlockEntityTypes.LECTERN, lecTag));
+                int lecMeta = rt.componentBridge().internStack(lectern, ser);
+                checkEq(24L, ic.handle(HostQueryCodec.OP_ITEM_CONTAINER_INFO, i32(lecMeta), infoOut), "lectern info");
+                check((ByteBuffer.wrap(infoOut).order(ByteOrder.LITTLE_ENDIAN).getInt(0) & HostQueryCodec.CI_HAS_BLOCK_ENTITY_BOOK) != 0,
+                    "lectern CI_HAS_BLOCK_ENTITY_BOOK");
+                byte[] lecSlotReq = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).putInt(lecMeta).putInt(0).putInt(4).array();
+                checkEq(40L, ic.handle(HostQueryCodec.OP_ITEM_CONTAINER_SLOTS, lecSlotReq, slotOut), "lectern book slot");
+
+                // 3. SeededContainerLoot: never leaks seed in loot_table, export, or client intern (incl. nested!).
+                long secretSeed = 0x1234_5678_9ABC_DEF0L;
+                ResourceKey<LootTable> ltKey = ResourceKey.create(
+                    Registries.LOOT_TABLE, Identifier.withDefaultNamespace("chests/end_city_treasure"));
+                ItemStack lootBox = new ItemStack(Items.SHULKER_BOX);
+                lootBox.set(DataComponents.CONTAINER_LOOT, new SeededContainerLoot(ltKey, secretSeed));
+                ItemStack outer = new ItemStack(Items.CHEST);
+                outer.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(List.of(lootBox)));
+                int lootMeta = rt.componentBridge().internStack(lootBox, ser);
+                int outerMeta = rt.componentBridge().internStack(outer, ser);
+
+                byte[] ltOut = new byte[264];
+                long ltRc = ic.handle(HostQueryCodec.OP_ITEM_CONTAINER_LOOT_TABLE, i32(lootMeta), ltOut);
+                check(ltRc > 8L, "loot table returned");
+                int ltLen = ByteBuffer.wrap(ltOut).order(ByteOrder.LITTLE_ENDIAN).getInt(4);
+                checkEq("minecraft:chests/end_city_treasure",
+                    new String(ltOut, 8, ltLen, StandardCharsets.UTF_8), "loot table id");
+
+                byte[] expReq = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(outerMeta).putInt(HostQueryCodec.COMPONENT_READ_FLAG_REDACT_LOOT_SEED)
+                    .putLong(0L).putInt(0).putInt(4096).array();
+                byte[] expOut = new byte[4116];
+                long expRc = ic.handle(HostQueryCodec.OP_COMPONENT_READ, expReq, expOut);
+                check(expRc > 20L, "nested loot export ok");
+                byte[] exported = java.util.Arrays.copyOfRange(expOut, 20, (int) expRc);
+                DataComponentPatch expPatch = ser.decodePatch(exported);
+                ItemStack innerBack = expPatch.split().added().get(DataComponents.CONTAINER).copyOne();
+                checkEq(0L, innerBack.get(DataComponents.CONTAINER_LOOT).seed(), "nested loot seed stripped on export");
+
+                // Client intern also strips seed from raw unredacted MCP1.
+                int clientLootId = ic.internClientPatch(ser.encodeComponents(lootBox));
+                check(clientLootId > 0, "client intern accepts loot box");
+                DataComponentPatch clPatch = ser.decodePatch(rt.componentBridge().lookupBytes(clientLootId));
+                checkEq(0L, clPatch.split().added().get(DataComponents.CONTAINER_LOOT).seed(), "client intern strips seed");
+
+                // 4. Deeply nested container bomb (depth = 9 > MAX_CONTAINER_DEPTH 8) fails closed.
+                ItemStack nested = new ItemStack(Items.STONE);
+                for (int d = 0; d < 9; d++) {
+                    ItemStack wrap = new ItemStack(Items.CHEST);
+                    wrap.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(List.of(nested)));
+                    nested = wrap;
+                }
+                check(!Mc264ItemComponents.checkContainerDepth(
+                    nested.getComponentsPatch(), lookup, HostQueryCodec.MAX_CONTAINER_DEPTH, HostQueryCodec.MAX_CONTAINER_TOTAL_ITEMS),
+                    "depth 9 rejected");
+                byte[] deepMcp1 = ser.encodeComponents(nested);
+                checkEq(ComponentInternBridge.META_ID_INVALID, ic.internClientPatch(deepMcp1), "client intern rejects depth 9");
+                checkEq(ComponentInternBridge.META_ID_INVALID, ic.mergeAndIntern(0, deepMcp1), "merge rejects depth 9");
+                int deepMeta = rt.componentBridge().internCanonical(deepMcp1);
+                check(ic.sanitizeForExport(deepMcp1) == null, "export rejects depth 9");
+                byte[] deepSlotReq = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).putInt(deepMeta).putInt(0).putInt(4).array();
+                checkEq(40L, ic.handle(HostQueryCodec.OP_ITEM_CONTAINER_SLOTS, deepSlotReq, slotOut), "deep slot entry");
+                ByteBuffer dsb = ByteBuffer.wrap(slotOut).order(ByteOrder.LITTLE_ENDIAN);
+                check((dsb.getShort(10) & HostQueryCodec.CS_DEPTH_LIMITED) != 0, "deep child flagged CS_DEPTH_LIMITED");
+                checkEq(ComponentInternBridge.META_ID_INVALID, dsb.getInt(24), "deep child meta_id is META_ID_INVALID");
+
+                // 5. Food / consumable / group_index / use_remainder / patched stick.
+                byte[] foodOut = new byte[32];
+                checkEq(32L, ic.handle(HostQueryCodec.OP_ITEM_FOOD, itemKey(Items.GOLDEN_APPLE, 0), foodOut), "golden apple food");
+                ByteBuffer fb = ByteBuffer.wrap(foodOut).order(ByteOrder.LITTLE_ENDIAN);
+                check((fb.getInt(0) & HostQueryCodec.FOOD_HAS_FOOD) != 0, "gapple HAS_FOOD");
+                check((fb.getInt(0) & HostQueryCodec.FOOD_HAS_CONSUMABLE) != 0, "gapple HAS_CONSUMABLE");
+                check((fb.getInt(0) & HostQueryCodec.FOOD_CAN_ALWAYS_EAT) != 0, "gapple CAN_ALWAYS_EAT");
+                checkEq(4, fb.getInt(4), "gapple nutrition=4");
+                checkEq(2, fb.getInt(16), "gapple 2 effects");
+
+                checkEq(32L, ic.handle(HostQueryCodec.OP_ITEM_FOOD, itemKey(Items.ROTTEN_FLESH, 0), foodOut), "rotten flesh food");
+                check((ByteBuffer.wrap(foodOut).order(ByteOrder.LITTLE_ENDIAN).getInt(0) & HostQueryCodec.FOOD_HAS_HARMFUL_EFFECT) != 0,
+                    "rotten flesh harmful");
+
+                checkEq(32L, ic.handle(HostQueryCodec.OP_ITEM_FOOD, itemKey(Items.MUSHROOM_STEW, 0), foodOut), "stew food");
+                checkEq(hashOf(Items.BOWL), ByteBuffer.wrap(foodOut).order(ByteOrder.LITTLE_ENDIAN).getLong(24), "stew use_remainder=bowl");
+
+                checkEq(0L, ic.handle(HostQueryCodec.OP_ITEM_FOOD, itemKey(Items.STICK, 0), foodOut), "plain stick not food");
+                ItemStack foodStick = new ItemStack(Items.STICK);
+                foodStick.set(DataComponents.FOOD, new FoodProperties(6, 4.0f, false));
+                foodStick.set(DataComponents.CONSUMABLE, Consumables.defaultFood()
+                    .consumeSeconds(0.8f)
+                    .onConsume(new ApplyStatusEffectsConsumeEffect(new MobEffectInstance(MobEffects.REGENERATION, 100, 0), 1.0f))
+                    .onConsume(new ApplyStatusEffectsConsumeEffect(new MobEffectInstance(MobEffects.POISON, 60, 1), 0.5f))
+                    .build());
+                int fsMeta = rt.componentBridge().internStack(foodStick, ser);
+                byte[] effReq = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                    .putLong(hashOf(Items.STICK)).putInt(fsMeta).putInt(8).array();
+                byte[] effOut = new byte[4 + 8 * 24];
+                checkEq(52L, ic.handle(HostQueryCodec.OP_ITEM_CONSUME_EFFECTS, effReq, effOut), "patched stick 2 effects");
+                checkEq(0, effOut[4 + 21] & 0xFF, "effect 0 group_index=0");
+                checkEq(1, effOut[4 + 24 + 21] & 0xFF, "effect 1 group_index=1");
+                checkEq(HostQueryCodec.EFFECT_CAT_HARMFUL, effOut[4 + 24 + 20], "effect 1 harmful");
+
+                // 6. Sibling-preserving component_merge (keeps enchantments, damage, custom_name, repair_cost, lore).
+                ItemStack wand = new ItemStack(Items.DIAMOND_SWORD);
+                wand.enchant(lookup.lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.MENDING), 1);
+                wand.setDamageValue(42);
+                wand.set(DataComponents.REPAIR_COST, 3);
+                wand.set(DataComponents.CUSTOM_NAME, Component.literal("My Wand").withStyle(ChatFormatting.GOLD));
+                wand.set(DataComponents.LORE, new ItemLore(List.of(Component.literal("Keep me"))));
+                int wandMeta = rt.componentBridge().internStack(wand, ser);
+                byte[] overlay = ComponentInternBridge.encodePatchChecked(List.of(
+                    ComponentEntry.present("constructionwand:options", new byte[] { 1, 2, 3, 4 })
+                ));
+                int mergedMeta = ic.mergeAndIntern(wandMeta, overlay);
+                check(mergedMeta > 0 && mergedMeta != wandMeta, "merged wand meta");
+                ItemStack mergedWand = ser.decodeStack(Items.DIAMOND_SWORD, 1, mergedMeta, rt.componentBridge().lookupBytes(mergedMeta));
+                checkEq(42, mergedWand.getDamageValue(), "merge keeps damage");
+                checkEq(3, mergedWand.get(DataComponents.REPAIR_COST), "merge keeps repair_cost");
+                checkEq("My Wand", mergedWand.get(DataComponents.CUSTOM_NAME).getString(), "merge keeps custom_name");
+                check(!mergedWand.get(DataComponents.ENCHANTMENTS).isEmpty(), "merge keeps enchantments");
+                checkEq(1, mergedWand.get(DataComponents.LORE).lines().size(), "merge keeps lore");
+
+                // 7. Atomic container extraction (shulker box + dyed bundle, preserves siblings & refuses loot/count>1).
+                checkEq(15, ic.extractFromContainerStack(box, hashOf(Items.STONE), 0, 15), "extract 15 stone from shulker");
+                checkEq("Builder Box", box.get(DataComponents.CUSTOM_NAME).getString(), "shulker name preserved");
+                checkEq(7, box.get(DataComponents.CUSTOM_DATA).copyTag().getIntOr("tag_v", 0), "shulker custom_data preserved");
+                NonNullList<ItemStack> after = NonNullList.withSize(27, ItemStack.EMPTY);
+                box.get(DataComponents.CONTAINER).copyInto(after);
+                checkEq(5, after.get(2).getCount(), "slot 2 has 5 stone left");
+                checkEq(Items.DIAMOND_SWORD, after.get(7).getItem(), "slot 7 sword preserved at index 7");
+                checkEq(0, ic.extractFromContainerStack(lootBox, hashOf(Items.STONE), 0, 1), "refuses loot box");
+                ItemStack stacked = box.copyWithCount(2);
+                checkEq(0, ic.extractFromContainerStack(stacked, hashOf(Items.STONE), 0, 1), "refuses count=2");
+
+                ItemStack bundle = new ItemStack(BuiltInRegistries.ITEM.getValue(Identifier.withDefaultNamespace("red_bundle")));
+                bundle.set(DataComponents.CUSTOM_NAME, Component.literal("Red Pouch"));
+                bundle.set(DataComponents.BUNDLE_CONTENTS, new BundleContents(List.of(
+                    new ItemStackTemplate(Items.STONE, 10),
+                    new ItemStackTemplate(Items.DIRT, 8)
+                )));
+                checkEq(10, ic.extractFromContainerStack(bundle, hashOf(Items.STONE), 0, 64), "extract all stone from bundle");
+                checkEq("Red Pouch", bundle.get(DataComponents.CUSTOM_NAME).getString(), "bundle name preserved");
+                checkEq(1, bundle.get(DataComponents.BUNDLE_CONTENTS).size(), "bundle keeps dirt");
+            } finally {
+                rt.shutdown();
+            }
+        }
+
+        private static void testMitxItemProps(HolderLookup.Provider reloadable) {
+            HostDiagRing diag = new HostDiagRing(64, 0L);
+            // Knife: custom mineable tag, no creative destroy, Weapon(1), repairable tag.
+            ItemExtras knifeEx = new ItemExtras(
+                ItemExtras.FLAG_NO_CREATIVE_DESTROY | ItemExtras.FLAG_HAS_WEAPON_DAMAGE | ItemExtras.FLAG_HAS_TOOL_DAMAGE,
+                0.0f, 0, 0, 0, ItemExtras.USE_ANIM_NONE, 0, 1, 1,
+                "", "", "#minecraft:iron_tool_materials", "minecraft:mineable/hoe",
+                "", "", "", "", "", List.of(), List.of()
+            );
+            ItemDef88 knifeDef = new ItemDef88(
+                0, "fd:iron_knife", Xxh64.hash("fd:iron_knife"), 0, 0, 1, 14, 250,
+                ItemDef88.RARITY_COMMON, ItemDef88.ITEM_TOOL, 2, ItemDef88.ARMOR_NONE,
+                3.5f, -2.0f, 6.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ).withExtras(knifeEx);
+            RecProps kp = new RecProps();
+            Mc264ItemProps.applyItemProperties(kp, knifeDef, diag);
+            DataComponentMap km = kp.immediate.build();
+            Weapon kw = km.get(DataComponents.WEAPON);
+            check(kw != null && kw.itemDamagePerAttack() == 1, "knife Weapon(1)");
+            Tool kt = kp.resolve(DataComponents.TOOL, reloadable);
+            check(kt != null && kt.rules().size() == 2 && !kt.canDestroyBlocksInCreative(), "knife single mineable tag + no creative destroy");
+            check(kt.rules().get(1).blocks().unwrapKey().map(k -> k.equals(BlockTags.MINEABLE_WITH_HOE)).orElse(false),
+                "knife uses custom mineable tag");
+
+            // Drink + use_remainder + compostable + fuel + villager_food + consume & stew effects.
+            ItemExtras drinkEx = new ItemExtras(
+                ItemExtras.FLAG_ALWAYS_EDIBLE | ItemExtras.FLAG_HAS_CONSUMABLE,
+                0.8f, 300, 0, ItemExtras.COMPOST_BPS_MEDIUM, ItemExtras.USE_ANIM_DRINK, 2, 0, 0,
+                "minecraft:glass_bottle", "minecraft:bowl", "", "", "", "", "", "", "item.fd.tonic",
+                List.of(new ItemExtras.Effect("minecraft:regeneration", 100, 1, 5000, 0)),
+                List.of(new ItemExtras.Effect("minecraft:strength", 120, 0, 10000, 0))
+            );
+            ItemDef88 drinkDef = new ItemDef88(
+                1, "fd:tonic", Xxh64.hash("fd:tonic"), 0, 0, 16, 0, 0,
+                ItemDef88.RARITY_COMMON, ItemDef88.ITEM_FOOD, 0, ItemDef88.ARMOR_NONE,
+                0, 0, 0, 0, 0, 0, 2, 0, 0.5f, 0, 0, 0, 0, 0, 0
+            ).withExtras(drinkEx);
+            RecProps dp = new RecProps();
+            Mc264ItemProps.applyItemProperties(dp, drinkDef, diag);
+            DataComponentMap dm = dp.immediate.build();
+            check(dm.get(DataComponents.FOOD).canAlwaysEat(), "tonic alwaysEdible");
+            check(dm.has(DataComponents.USE_REMAINDER), "tonic USE_REMAINDER");
+            check(dm.has(DataComponents.COMPOSTABLE), "tonic COMPOSTABLE");
+            CookingFuel cf = dm.get(DataComponents.COOKING_FUEL);
+            check(cf != null && cf.burnTime() instanceof ResolvableInt.Constant c && c.value() == 300, "tonic fuel=300");
+            check(dm.has(DataComponents.VILLAGER_FOOD), "tonic VILLAGER_FOOD");
+            Consumable dc = dp.resolve(DataComponents.CONSUMABLE, reloadable);
+            check(dc != null && dc.animation() == ItemUseAnimation.DRINK && Math.abs(dc.consumeSeconds() - 0.8f) < 1e-4f
+                && dc.onConsumeEffects().size() == 1, "tonic Consumable DRINK 0.8s + 1 effect");
+            SuspiciousStewEffects se = dp.resolve(DataComponents.SUSPICIOUS_STEW_EFFECTS, reloadable);
+            check(se != null && se.effects().size() == 1 && se.effects().get(0).duration() == 120, "tonic stew effect");
+            checkEq("item.fd.tonic", dp.descOverride, "tonic overrideDescription");
+
+            // Probe helmet: Equippable assetId + equipSound.
+            ItemExtras helmEx = new ItemExtras(
+                0, 0.0f, 0, 0, 0, 0, 0, 0, 0,
+                "", "", "#minecraft:repairs_iron_armor", "", "", "",
+                "minecraft:iron", "minecraft:item.armor.equip_iron", "",
+                List.of(), List.of()
+            );
+            ItemDef88 helmDef = new ItemDef88(
+                2, "top:iron_helmet_probe", Xxh64.hash("top:iron_helmet_probe"), 0, 0, 1, 9, 165,
+                ItemDef88.RARITY_COMMON, ItemDef88.ITEM_ARMOR, 0, ItemDef88.ARMOR_HEAD,
+                0, 0, 0, 2.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ).withExtras(helmEx);
+            RecProps hp = new RecProps();
+            Mc264ItemProps.applyItemProperties(hp, helmDef, diag);
+            Equippable eq = hp.immediate.build().get(DataComponents.EQUIPPABLE);
+            check(eq != null && eq.slot() == EquipmentSlot.HEAD, "helmet slot HEAD");
+            checkEq(EquipmentAssets.IRON, eq.assetId().orElse(null), "helmet assetId IRON");
+            check(eq.equipSound().isPresent(), "helmet equipSound present");
+        }
+
+        private static byte[] i32(int v) {
+            return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array();
+        }
+
+        private static byte[] itemKey(Item item, int metaId) {
+            return ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).putLong(hashOf(item)).putInt(metaId).array();
+        }
+
+        private static final class RecProps extends Item.Properties {
+            final DataComponentMap.Builder immediate = DataComponentMap.builder();
+            final Map<DataComponentType<?>, DataComponentInitializers.SingleComponentInitializer<?>> delayed = new HashMap<>();
+            String descOverride;
+
+            @Override
+            public <T> Item.Properties component(DataComponentType<T> type, T value) {
+                immediate.set(type, value);
+                return super.component(type, value);
+            }
+
+            @Override
+            public <T> Item.Properties delayedComponent(
+                DataComponentType<T> type,
+                DataComponentInitializers.SingleComponentInitializer<T> init
+            ) {
+                delayed.put(type, init);
+                return super.delayedComponent(type, init);
+            }
+
+            @Override
+            public Item.Properties overrideDescription(String key) {
+                this.descOverride = key;
+                return super.overrideDescription(key);
+            }
+
+            @SuppressWarnings("unchecked")
+            <T> T resolve(DataComponentType<T> type, HolderLookup.Provider regs) {
+                DataComponentInitializers.SingleComponentInitializer<T> init =
+                    (DataComponentInitializers.SingleComponentInitializer<T>) delayed.get(type);
+                return init != null ? init.create(regs) : null;
+            }
+        }
+    }
+}

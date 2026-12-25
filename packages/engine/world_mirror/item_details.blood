@@ -42,8 +42,26 @@ pub const ITEM_FLAG_GLINT: u32 = 16u32
 pub const ITEM_FLAG_EQUIP_SLOT_SHIFT: u32 = 5u32
 /// Bitmask of the 3-bit `DataComponents.EQUIPPABLE` slot code in `MirroredItemDetails.flags` (bits `5..7`).
 pub const ITEM_FLAG_EQUIP_SLOT_MASK: u32 = 7u32 << 5u32
-/// Bitmask of all valid `ITEM_FLAG_*` bits.
-pub const ITEM_FLAG_MASK: u32 = 255u32
+/// `MirroredItemDetails.flags` bit 8: `DataComponents.TOOLTIP_DISPLAY` sets `hideTooltip() == true`.
+pub const ITEM_FLAG_HIDE_TOOLTIP: u32 = 1u32 << 8u32
+/// `MirroredItemDetails.flags` bit 9: stack carries `DataComponents.CONTAINER`.
+pub const ITEM_FLAG_HAS_CONTAINER: u32 = 1u32 << 9u32
+/// `MirroredItemDetails.flags` bit 10: stack carries `DataComponents.BUNDLE_CONTENTS`.
+pub const ITEM_FLAG_HAS_BUNDLE: u32 = 1u32 << 10u32
+/// `MirroredItemDetails.flags` bit 11: stack carries `DataComponents.CONTAINER_LOOT` (never unpacked).
+pub const ITEM_FLAG_HAS_LOOT_TABLE: u32 = 1u32 << 11u32
+/// `MirroredItemDetails.flags` bit 12: stack carries `DataComponents.BLOCK_ENTITY_DATA`.
+pub const ITEM_FLAG_HAS_BLOCK_ENTITY_DATA: u32 = 1u32 << 12u32
+/// `MirroredItemDetails.flags` bit 13: `DataComponents.BLOCK_TRANSFORMER` matches `BlockTransformers.SHOVEL`.
+pub const ITEM_FLAG_TRANSFORMER_SHOVEL: u32 = 1u32 << 13u32
+/// `MirroredItemDetails.flags` bit 14: `DataComponents.BLOCK_TRANSFORMER` matches `BlockTransformers.AXE`.
+pub const ITEM_FLAG_TRANSFORMER_AXE: u32 = 1u32 << 14u32
+/// `MirroredItemDetails.flags` bit 15: `DataComponents.BLOCK_TRANSFORMER` matches `BlockTransformers.HOE`.
+pub const ITEM_FLAG_TRANSFORMER_HOE: u32 = 1u32 << 15u32
+/// `MirroredItemDetails.flags` bit 16: `DataComponents.BLOCK_TRANSFORMER` matches `BlockTransformers.HONEYCOMB`.
+pub const ITEM_FLAG_TRANSFORMER_HONEYCOMB: u32 = 1u32 << 16u32
+/// Bitmask of all valid `ITEM_FLAG_*` bits (including `ITEM_FLAG_EQUIP_SLOT_MASK`).
+pub const ITEM_FLAG_MASK: u32 = 0x0001_FFFFu32
 
 /// Text selector: effective hover/display name (`index == 0`).
 pub const ITEM_TEXT_DISPLAY_NAME: u8 = 0u8

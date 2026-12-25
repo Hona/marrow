@@ -17,6 +17,7 @@ import java.util.TreeSet;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.component.BlockTransformer;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.locale.Language;
 import net.minecraft.nbt.ByteArrayTag;
@@ -43,7 +44,12 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.alchemy.Potion;
 import net.minecraft.world.item.alchemy.PotionContents;
 import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.item.component.BlockTransformers;
+import net.minecraft.world.item.component.Consumable;
 import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.item.component.TooltipDisplay;
+import net.minecraft.world.item.consume_effects.ApplyStatusEffectsConsumeEffect;
+import net.minecraft.world.item.consume_effects.ConsumeEffect;
 import net.minecraft.world.item.component.WritableBookContent;
 import net.minecraft.world.item.component.WrittenBookContent;
 import net.minecraft.world.item.enchantment.Enchantment;
@@ -100,10 +106,104 @@ final class Mc264ItemDetails {
             || type == DataComponents.ENCHANTMENT_GLINT_OVERRIDE
             || type == DataComponents.POTION_CONTENTS
             || type == DataComponents.WRITTEN_BOOK_CONTENT
-            || type == DataComponents.WRITABLE_BOOK_CONTENT;
+            || type == DataComponents.WRITABLE_BOOK_CONTENT
+            || type == DataComponents.BLOCK_TRANSFORMER
+            || type == DataComponents.TOOLTIP_DISPLAY
+            || type == DataComponents.FOOD
+            || type == DataComponents.CONSUMABLE;
     }
 
-    private static long holderKeyHash(Holder<?> holder) {
+
+    static int encodeEnchantments(ItemStack stack, long[] hashes, int[] levels) {
+        if (stack == null || stack.isEmpty()) {
+            return 0;
+        }
+        boolean[] extra = new boolean[1];
+        int n = appendEnchantments(stack.get(DataComponents.ENCHANTMENTS), hashes, levels, 0, extra);
+        ItemEnchantments stored = stack.get(DataComponents.STORED_ENCHANTMENTS);
+        if (stored != null && !stored.isEmpty()) {
+            n = appendEnchantments(stored, hashes, levels, n, extra);
+        }
+        return n;
+    }
+
+    static byte[] encodeTextField(ItemStack stack, int kind, int index) {
+        if (stack == null || stack.isEmpty() || index < 0) {
+            return null;
+        }
+        return switch (kind) {
+            case 0 -> index == 0
+                ? ItemDetailsCodec.encodeBoundedUtf8(componentPlain(stack.getHoverName(), ItemDetailsCodec.MAX_NAME_BYTES), ItemDetailsCodec.MAX_NAME_BYTES)
+                : null;
+            case 1 -> {
+                if (index != 0) yield null;
+                Component c = stack.get(DataComponents.CUSTOM_NAME);
+                yield c != null
+                    ? ItemDetailsCodec.encodeBoundedUtf8(componentPlain(c, ItemDetailsCodec.MAX_NAME_BYTES), ItemDetailsCodec.MAX_NAME_BYTES)
+                    : null;
+            }
+            case 2 -> {
+                ItemLore lore = stack.get(DataComponents.LORE);
+                if (lore == null || index >= ItemDetailsCodec.MAX_LORE_LINES || index >= lore.lines().size()) yield null;
+                yield ItemDetailsCodec.encodeBoundedUtf8(
+                    componentPlain(lore.lines().get(index), ItemDetailsCodec.MAX_LORE_LINE_BYTES),
+                    ItemDetailsCodec.MAX_LORE_LINE_BYTES);
+            }
+            case 3 -> {
+                if (index != 0) yield null;
+                WrittenBookContent wb = stack.get(DataComponents.WRITTEN_BOOK_CONTENT);
+                if (wb == null || wb.title() == null || wb.title().raw() == null) yield null;
+                yield ItemDetailsCodec.encodeBoundedUtf8(wb.title().raw(), ItemDetailsCodec.MAX_TITLE_BYTES);
+            }
+            case 4 -> {
+                if (index != 0) yield null;
+                WrittenBookContent wb = stack.get(DataComponents.WRITTEN_BOOK_CONTENT);
+                if (wb == null || wb.author() == null) yield null;
+                yield ItemDetailsCodec.encodeBoundedUtf8(wb.author(), ItemDetailsCodec.MAX_AUTHOR_BYTES);
+            }
+            case 5 -> {
+                if (index >= ItemDetailsCodec.MAX_BOOK_PAGES) yield null;
+                WrittenBookContent wb = stack.get(DataComponents.WRITTEN_BOOK_CONTENT);
+                if (wb != null) {
+                    if (index >= wb.pages().size()) yield null;
+                    Filterable<Component> fp = wb.pages().get(index);
+                    yield ItemDetailsCodec.encodeBoundedUtf8(
+                        fp != null ? componentPlain(fp.raw(), ItemDetailsCodec.MAX_BOOK_PAGE_BYTES) : "",
+                        ItemDetailsCodec.MAX_BOOK_PAGE_BYTES);
+                }
+                WritableBookContent wr = stack.get(DataComponents.WRITABLE_BOOK_CONTENT);
+                if (wr == null || index >= wr.pages().size()) yield null;
+                Filterable<String> fp = wr.pages().get(index);
+                String raw = (fp != null && fp.raw() != null) ? fp.raw() : "";
+                yield ItemDetailsCodec.encodeBoundedUtf8(raw, ItemDetailsCodec.MAX_BOOK_PAGE_BYTES);
+            }
+            case 6 -> {
+                if (index != 0) yield null;
+                boolean[] tooLarge = new boolean[1];
+                String snbt = customDataSnbt(stack, tooLarge);
+                if (tooLarge[0] || snbt == null) yield null;
+                byte[] raw = snbt.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                yield raw.length <= ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES ? raw : null;
+            }
+            default -> null;
+        };
+    }
+
+    private static boolean hasUnexposedConsumeEffects(Consumable cons) {
+        int total = 0;
+        for (ConsumeEffect ce : cons.onConsumeEffects()) {
+            if (!(ce instanceof ApplyStatusEffectsConsumeEffect ase)) {
+                return true;
+            }
+            total += ase.effects().size();
+            if (total > com.marrow.hostcore.HostQueryCodec.MAX_CONSUME_EFFECTS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static long holderKeyHash(Holder<?> holder) {
         if (holder == null) {
             return 0L;
         }
@@ -475,6 +575,36 @@ final class Mc264ItemDetails {
         if (stack.hasFoil()) {
             flags |= ItemDetailsCodec.FLAG_GLINT;
         }
+        TooltipDisplay tooltipDisplay = stack.get(DataComponents.TOOLTIP_DISPLAY);
+        if (tooltipDisplay != null && tooltipDisplay.hideTooltip()) {
+            flags |= ItemDetailsCodec.FLAG_HIDE_TOOLTIP;
+        }
+        if (stack.has(DataComponents.CONTAINER)) {
+            flags |= ItemDetailsCodec.FLAG_HAS_CONTAINER;
+        }
+        if (stack.has(DataComponents.BUNDLE_CONTENTS)) {
+            flags |= ItemDetailsCodec.FLAG_HAS_BUNDLE;
+        }
+        if (stack.has(DataComponents.CONTAINER_LOOT)) {
+            flags |= ItemDetailsCodec.FLAG_HAS_LOOT_TABLE;
+        }
+        if (stack.has(DataComponents.BLOCK_ENTITY_DATA)) {
+            flags |= ItemDetailsCodec.FLAG_HAS_BLOCK_ENTITY_DATA;
+        }
+        Holder<BlockTransformer> transformer = stack.get(DataComponents.BLOCK_TRANSFORMER);
+        if (transformer != null) {
+            if (transformer.is(BlockTransformers.SHOVEL)) {
+                flags |= ItemDetailsCodec.FLAG_TRANSFORMER_SHOVEL;
+            } else if (transformer.is(BlockTransformers.AXE)) {
+                flags |= ItemDetailsCodec.FLAG_TRANSFORMER_AXE;
+            } else if (transformer.is(BlockTransformers.HOE)) {
+                flags |= ItemDetailsCodec.FLAG_TRANSFORMER_HOE;
+            } else if (transformer.is(BlockTransformers.HONEYCOMB)) {
+                flags |= ItemDetailsCodec.FLAG_TRANSFORMER_HONEYCOMB;
+            } else {
+                extra[0] = true;
+            }
+        }
         net.minecraft.world.item.equipment.Equippable eq = stack.get(DataComponents.EQUIPPABLE);
         if (eq != null) {
             int slotCode = switch (eq.slot()) {
@@ -585,6 +715,19 @@ final class Mc264ItemDetails {
                     if (!isExposedComponent(t)) {
                         extra[0] = true;
                         break;
+                    }
+                    if (t == DataComponents.TOOLTIP_DISPLAY && tooltipDisplay != null
+                        && (!tooltipDisplay.hiddenComponents().isEmpty()
+                            || tooltipDisplay.splitLines() != TooltipDisplay.DEFAULT.splitLines())) {
+                        extra[0] = true;
+                        break;
+                    }
+                    if (t == DataComponents.CONSUMABLE) {
+                        Consumable cons = stack.get(DataComponents.CONSUMABLE);
+                        if (cons != null && hasUnexposedConsumeEffects(cons)) {
+                            extra[0] = true;
+                            break;
+                        }
                     }
                 }
                 if (!extra[0]) {

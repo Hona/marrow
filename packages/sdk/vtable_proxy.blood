@@ -4790,6 +4790,218 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_terrain_preview_info_in(st.terrain_preview, dim)
         })
     }
+    fn component_read(meta_id: u32, component_hash: u64, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        if cap <= 256u64 {
+            let (tmp, rc): ([u8; 256], i64) = std.sync.Shared.with_mutex<SimState, ([u8; 256], i64)>(
+                s,
+                |mut st: SimState| -> ([u8; 256], i64) {
+                    let buf: [u8; 256] = [0u8; 256]
+                    let r: i64 = sim_component_read_locked(st, meta_id, component_hash, mut buf[0u64..cap])
+                    (buf, r)
+                },
+            )
+            if rc > 0i64 {
+                let cn: u64 = if rc.to_u64() < cap { rc.to_u64() } else { cap }
+                let i: u64 = 0u64
+                while i < cn { out[i] = tmp[i]; i += 1u64 }
+            }
+            return rc
+        }
+        let (tmp, rc): (Vec<u8>, i64) = std.sync.Shared.with_mutex<SimState, (Vec<u8>, i64)>(
+            s,
+            |mut st: SimState| -> (Vec<u8>, i64) {
+                let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+                let r: i64 = sim_component_read_locked(st, meta_id, component_hash, mut buf.view_of_mut())
+                (move buf, r)
+            },
+        )
+        if rc > 0i64 {
+            let cn: u64 = if rc.to_u64() < cap { rc.to_u64() } else { cap }
+            let i: u64 = 0u64
+            while i < cn { out[i] = tmp[i]; i += 1u64 }
+        }
+        rc
+    }
+    fn component_export(meta_id: u32, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let (tmp, rc): (Vec<u8>, i64) = std.sync.Shared.with_mutex<SimState, (Vec<u8>, i64)>(
+            s,
+            |mut st: SimState| -> (Vec<u8>, i64) {
+                let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+                let r: i64 = sim_component_read_locked(st, meta_id, 0u64, mut buf.view_of_mut())
+                (move buf, r)
+            },
+        )
+        if rc > 0i64 {
+            let cn: u64 = if rc.to_u64() < cap { rc.to_u64() } else { cap }
+            let i: u64 = 0u64
+            while i < cn { out[i] = tmp[i]; i += 1u64 }
+        }
+        rc
+    }
+    fn item_container_info(meta_id: u32) -> Option<ItemContainerInfo> {
+        if meta_id == META_ID_EMPTY || meta_id == META_ID_INVALID { return .None }
+        std.sync.Shared.with_mutex<SimState, Option<ItemContainerInfo>>(s, |mut st: SimState| -> Option<ItemContainerInfo> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return .None }
+            match st.item_comp.containers.get_view(meta_id) {
+                .Some(c) => .Some(c.info),
+                .None => .None,
+            }
+        })
+    }
+    fn item_container_slots(meta_id: u32, start: u32, mut out: [ContainerSlot]) -> u32 {
+        if meta_id == META_ID_EMPTY || meta_id == META_ID_INVALID { return 0u32 }
+        let cap: u64 = out.len()
+        let (items, total): (Vec<ContainerSlot>, u32) = std.sync.Shared.with_mutex<SimState, (Vec<ContainerSlot>, u32)>(
+            s,
+            |mut st: SimState| -> (Vec<ContainerSlot>, u32) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+                    return (Vec.new<ContainerSlot>(), 0u32)
+                }
+                let .Some(c) = st.item_comp.containers.get_view(meta_id) else {
+                    return (Vec.new<ContainerSlot>(), 0u32)
+                }
+                let tot: u64 = c.slots.len()
+                let s0: u64 = start.to_u64()
+                if s0 >= tot || cap == 0u64 {
+                    return (Vec.new<ContainerSlot>(), tot.to_u32())
+                }
+                let avail: u64 = tot - s0
+                let n: u64 = if avail < cap { avail } else { cap }
+                let v: Vec<ContainerSlot> = Vec.with_capacity<ContainerSlot>(n)
+                let i: u64 = 0u64
+                while i < n { v.push(c.slots[s0 + i]); i += 1u64 }
+                (move v, tot.to_u32())
+            },
+        )
+        let i: u64 = 0u64
+        while i < items.len() && i < cap { out[i] = items[i]; i += 1u64 }
+        total
+    }
+    fn item_container_loot_table(meta_id: u32, mut out: [u8]) -> u32 {
+        if meta_id == META_ID_EMPTY || meta_id == META_ID_INVALID { return 0u32 }
+        let cap: u64 = if out.len() < 256u64 { out.len() } else { 256u64 }
+        let (tmp, total): ([u8; 256], u32) = std.sync.Shared.with_mutex<SimState, ([u8; 256], u32)>(
+            s,
+            |mut st: SimState| -> ([u8; 256], u32) {
+                let buf: [u8; 256] = [0u8; 256]
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return (buf, 0u32) }
+                let .Some(c) = st.item_comp.containers.get_view(meta_id) else { return (buf, 0u32) }
+                let raw: [u8] = c.loot_table
+                let full: u64 = if raw.len() > 256u64 { 256u64 } else { raw.len() }
+                let cn: u64 = if full < cap { full } else { cap }
+                let i: u64 = 0u64
+                while i < cn { buf[i] = raw[i]; i += 1u64 }
+                (buf, full.to_u32())
+            },
+        )
+        let cn: u64 = if total.to_u64() < cap { total.to_u64() } else { cap }
+        let i: u64 = 0u64
+        while i < cn { out[i] = tmp[i]; i += 1u64 }
+        total
+    }
+    fn item_food(item_hash: u64, meta_id: u32) -> Option<ItemFoodInfo> {
+        if item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+        std.sync.Shared.with_mutex<SimState, Option<ItemFoodInfo>>(s, |mut st: SimState| -> Option<ItemFoodInfo> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return .None }
+            let i: u64 = 0u64
+            while i < st.item_comp.foods.len() {
+                if st.item_comp.foods[i].item_hash == item_hash && st.item_comp.foods[i].meta_id == meta_id {
+                    return .Some(st.item_comp.foods[i].info)
+                }
+                i += 1u64
+            }
+            .None
+        })
+    }
+    fn item_consume_effects(item_hash: u64, meta_id: u32, mut out: [ItemConsumeEffect]) -> u32 {
+        if item_hash == 0u64 || meta_id == META_ID_INVALID || out.len() == 0u64 { return 0u32 }
+        let cap: u64 = if out.len() < 32u64 { out.len() } else { 32u64 }
+        let (tmp, cnt): ([ItemConsumeEffect; 32], u32) = std.sync.Shared.with_mutex<SimState, ([ItemConsumeEffect; 32], u32)>(
+            s,
+            |mut st: SimState| -> ([ItemConsumeEffect; 32], u32) {
+                let buf: [ItemConsumeEffect; 32] = [item_consume_effect_empty(); 32]
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return (buf, 0u32) }
+                let i: u64 = 0u64
+                while i < st.item_comp.foods.len() {
+                    if st.item_comp.foods[i].item_hash == item_hash && st.item_comp.foods[i].meta_id == meta_id {
+                        let avail: u64 = st.item_comp.foods[i].effects.len()
+                        let n: u64 = if avail < cap { avail } else { cap }
+                        let j: u64 = 0u64
+                        while j < n { buf[j] = st.item_comp.foods[i].effects[j]; j += 1u64 }
+                        return (buf, n.to_u32())
+                    }
+                    i += 1u64
+                }
+                (buf, 0u32)
+            },
+        )
+        let i: u64 = 0u64
+        while i < cnt.to_u64() { out[i] = tmp[i]; i += 1u64 }
+        cnt
+    }
+    fn item_details_for(item_hash: u64, meta_id: u32) -> Option<ItemDetails> {
+        if item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+        std.sync.Shared.with_mutex<SimState, Option<ItemDetails>>(s, |mut st: SimState| -> Option<ItemDetails> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return .None }
+            let i: u64 = 0u64
+            while i < st.item_comp.details_for.len() {
+                if st.item_comp.details_for[i].item_hash == item_hash && st.item_comp.details_for[i].meta_id == meta_id {
+                    return .Some(st.item_comp.details_for[i].details.details)
+                }
+                i += 1u64
+            }
+            .None
+        })
+    }
+    fn item_enchantments_for(item_hash: u64, meta_id: u32, mut out: [ItemEnchantment]) -> u32 {
+        if item_hash == 0u64 || meta_id == META_ID_INVALID || out.len() == 0u64 { return 0u32 }
+        let cap: u64 = if out.len() < 64u64 { out.len() } else { 64u64 }
+        let (tmp, cnt): ([ItemEnchantment; 64], u32) = std.sync.Shared.with_mutex<SimState, ([ItemEnchantment; 64], u32)>(
+            s,
+            |mut st: SimState| -> ([ItemEnchantment; 64], u32) {
+                let buf: [ItemEnchantment; 64] = [item_enchantment_empty(); 64]
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return (buf, 0u32) }
+                let i: u64 = 0u64
+                while i < st.item_comp.details_for.len() {
+                    if st.item_comp.details_for[i].item_hash == item_hash && st.item_comp.details_for[i].meta_id == meta_id {
+                        let n: u32 = sim_copy_item_enchantments(st.item_comp.details_for[i].details, mut buf[0u64..cap])
+                        return (buf, n)
+                    }
+                    i += 1u64
+                }
+                (buf, 0u32)
+            },
+        )
+        let i: u64 = 0u64
+        while i < cnt.to_u64() { out[i] = tmp[i]; i += 1u64 }
+        cnt
+    }
+    fn item_text_for(item_hash: u64, meta_id: u32, kind: u8, index: u32, mut out: [u8]) -> u32 {
+        if item_hash == 0u64 || meta_id == META_ID_INVALID || kind >= ITEM_TEXT_KIND_COUNT { return 0u32 }
+        let cap: u64 = out.len()
+        let (tmp, total): (Vec<u8>, u32) = std.sync.Shared.with_mutex<SimState, (Vec<u8>, u32)>(
+            s,
+            |mut st: SimState| -> (Vec<u8>, u32) {
+                let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return (move buf, 0u32) }
+                let i: u64 = 0u64
+                while i < st.item_comp.details_for.len() {
+                    if st.item_comp.details_for[i].item_hash == item_hash && st.item_comp.details_for[i].meta_id == meta_id {
+                        let t: u32 = sim_copy_item_text(st.item_comp.details_for[i].details, kind, index, mut buf.view_of_mut())
+                        return (move buf, t)
+                    }
+                    i += 1u64
+                }
+                (move buf, 0u32)
+            },
+        )
+        let cn: u64 = if total.to_u64() < cap { total.to_u64() } else { cap }
+        let i: u64 = 0u64
+        while i < cn { out[i] = tmp[i]; i += 1u64 }
+        total
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -5860,6 +6072,31 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         let _w: u64 = copy_bytes_into(staged.view_of(), mut text)
         full_len
     }
+    fn menu_item_meta(slot: u32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return META_ID_EMPTY
+            }
+            let .Some(info) = st.menu_info else {
+                return META_ID_EMPTY
+            }
+            if slot != MENU_SLOT_CARRIED && slot >= info.slot_count {
+                return META_ID_EMPTY
+            }
+            match st.item_comp.menu_meta.lookup(slot) {
+                .Some(m) => m,
+                .None => META_ID_EMPTY,
+            }
+        })
+    }
+    fn component_intern_client(mcp1: [u8]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return META_ID_INVALID
+            }
+            sim_intern_canonical_locked(mut st, mcp1, CLIENT_COMPONENT_INTERN_MAX_BYTES)
+        })
+    }
     fn close_screen(_player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.gui_screen_open = false
@@ -6071,6 +6308,16 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         let c: str = criterion.clone()
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_grant_advancement_locked(mut st, player_id, a, c)
+        })
+    }
+    fn component_merge(base_meta_id: u32, overlay_mcp1: [u8]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim_component_merge_locked(mut st, base_meta_id, overlay_mcp1)
+        })
+    }
+    fn player_slot_container_extract(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, max_count: u32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim_player_slot_container_extract_locked(mut st, player_id, slot, item_hash, meta_id, max_count)
         })
     }
 

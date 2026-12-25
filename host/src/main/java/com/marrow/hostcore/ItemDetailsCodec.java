@@ -65,8 +65,26 @@ public final class ItemDetailsCodec {
     public static final int EQUIP_SADDLE = 6;
     /** Equippable slot code: {@code MAINHAND} or {@code OFFHAND}. */
     public static final int EQUIP_HAND = 7;
+    /** {@code ItemDetails.flags} bit 8: {@code TOOLTIP_DISPLAY.hideTooltip()} is {@code true}. */
+    public static final int FLAG_HIDE_TOOLTIP = 1 << 8;
+    /** {@code ItemDetails.flags} bit 9: {@code CONTAINER} component present. */
+    public static final int FLAG_HAS_CONTAINER = 1 << 9;
+    /** {@code ItemDetails.flags} bit 10: {@code BUNDLE_CONTENTS} component present. */
+    public static final int FLAG_HAS_BUNDLE = 1 << 10;
+    /** {@code ItemDetails.flags} bit 11: {@code CONTAINER_LOOT} component present (never unpacked). */
+    public static final int FLAG_HAS_LOOT_TABLE = 1 << 11;
+    /** {@code ItemDetails.flags} bit 12: {@code BLOCK_ENTITY_DATA} component present. */
+    public static final int FLAG_HAS_BLOCK_ENTITY_DATA = 1 << 12;
+    /** {@code ItemDetails.flags} bit 13: {@code BLOCK_TRANSFORMER} matches {@code BlockTransformers.SHOVEL}. */
+    public static final int FLAG_TRANSFORMER_SHOVEL = 1 << 13;
+    /** {@code ItemDetails.flags} bit 14: {@code BLOCK_TRANSFORMER} matches {@code BlockTransformers.AXE}. */
+    public static final int FLAG_TRANSFORMER_AXE = 1 << 14;
+    /** {@code ItemDetails.flags} bit 15: {@code BLOCK_TRANSFORMER} matches {@code BlockTransformers.HOE}. */
+    public static final int FLAG_TRANSFORMER_HOE = 1 << 15;
+    /** {@code ItemDetails.flags} bit 16: {@code BLOCK_TRANSFORMER} matches {@code BlockTransformers.HONEYCOMB}. */
+    public static final int FLAG_TRANSFORMER_HONEYCOMB = 1 << 16;
     /** Bitmask of all defined {@code FLAG_*} bits (including {@link #FLAG_EQUIP_SLOT_MASK}). */
-    public static final int FLAG_MASK = 255;
+    public static final int FLAG_MASK = 0x0001_FFFF;
 
     /** Maximum enchantments encoded per stack ({@code 64}). */
     public static final int MAX_ENCHANTMENTS = 64;

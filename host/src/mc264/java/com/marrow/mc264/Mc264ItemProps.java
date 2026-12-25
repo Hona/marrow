@@ -2,57 +2,66 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.ItemDef88;
+import com.marrow.hostcore.ItemExtras;
 import com.marrow.hostcore.McntDefs;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.component.DataComponents;
-import net.minecraft.references.BlockItemIds;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.references.BlockItemIds;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.world.item.enchantment.Repairable;
-import net.minecraft.world.item.equipment.EquipmentAssets;
-import net.minecraft.world.item.equipment.Equippable;
+import net.minecraft.sounds.SoundEvent;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.EquipmentSlotGroup;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.item.ItemUseAnimation;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.Rarity;
 import net.minecraft.world.item.ShearsItem;
+import net.minecraft.world.item.component.Consumable;
+import net.minecraft.world.item.component.Consumables;
+import net.minecraft.world.item.component.CookingFuel;
 import net.minecraft.world.item.component.ItemAttributeModifiers;
+import net.minecraft.world.item.component.SuspiciousStewEffects;
 import net.minecraft.world.item.component.Tool;
+import net.minecraft.world.item.component.UseRemainder;
 import net.minecraft.world.item.component.Weapon;
+import net.minecraft.world.item.consume_effects.ApplyStatusEffectsConsumeEffect;
+import net.minecraft.world.item.enchantment.Repairable;
+import net.minecraft.world.item.equipment.EquipmentAssets;
+import net.minecraft.world.item.equipment.Equippable;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.storage.loot.providers.number.floats.ContextFloatProviders;
+import net.minecraft.world.level.storage.loot.providers.number.floats.ResolvableFloat;
+import net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders;
+import net.minecraft.world.level.storage.loot.providers.number.ints.ResolvableInt;
 
 /**
- * Direct-typed, server-safe builder translating {@link ItemDef88} records into Minecraft
- * {@code 26.4.1} {@link Item.Properties} data components.
+ * Direct-typed, server-safe builder translating {@link ItemDef88} and optional trailing
+ * {@link ItemExtras} ({@code MITX} v1) records into Minecraft {@code 26.4.1}
+ * {@link Item.Properties} data components.
  *
- * <p>{@link DataComponents#TOOL} rules are attached through
- * {@link Item.Properties#delayedComponent} (matching vanilla {@code ToolMaterial}) so tag lookups
- * execute when {@code BuiltInRegistries.DATA_COMPONENT_INITIALIZERS} runs after tag binding, never
- * throwing during {@code onBeforeRegistryFreeze}.
- *
- * <p>Because {@link ItemDef88} has no {@code tool_kind_mask} field yet (it lives on
- * {@code BlockDef}), tool mineable tags are inferred from the item path suffix ({@code _pickaxe},
- * {@code _axe}, {@code _shovel}, {@code _hoe}, {@code _shears}) with no mod-ID hardcoding; other
- * {@link ItemDef88#ITEM_TOOL} items with {@code miningSpeed > 1.0f} (multi-tools) receive all four
- * vanilla {@code mineable/*} tags.
- *
- * <p>Ported {@link ItemDef88} records store total melee damage in {@code attackDamage} (for
- * example {@code 7.0} for a diamond-tier sword, {@code 5.0} for a pickaxe, {@code 9.0} for an axe,
- * {@code 1.0} for shears) and the offset from vanilla's {@code 4.0} base in {@code attackSpeed}
- * (for example {@code -2.4}, {@code -2.8}, {@code -3.0}). Vanilla's {@code 1.0} player base attack
- * damage is therefore subtracted when constructing the {@link Item#BASE_ATTACK_DAMAGE_ID}
- * {@code ADD_VALUE} modifier.
+ * <p>Tag- and registry-dependent components ({@link DataComponents#TOOL},
+ * {@link DataComponents#REPAIRABLE}, {@link DataComponents#USE_REMAINDER},
+ * {@link DataComponents#CONSUMABLE} with effects, {@link DataComponents#SUSPICIOUS_STEW_EFFECTS},
+ * and {@link DataComponents#EQUIPPABLE} with custom sounds) are attached through
+ * {@link Item.Properties#delayedComponent} so lookups execute after all mod entries and tags bind,
+ * never throwing during {@code onBeforeRegistryFreeze}.
  */
 public final class Mc264ItemProps {
     /** Vanilla player base {@code minecraft:attack_damage} attribute value. */
@@ -62,30 +71,86 @@ public final class Mc264ItemProps {
     private Mc264ItemProps() {
     }
 
-    /** Builds a fresh {@link Item.Properties} populated from {@code it}. */
+    /** Resolves the paired {@link Block} for {@code it} (including {@code MITX.block_id}) and registers the item. */
+    static Item registerModItem(
+        ItemDef88 it,
+        Identifier parsed,
+        java.util.Map<String, Block> byId,
+        java.util.Map<Integer, Block> byDefId,
+        com.marrow.hostcore.HostCoreRuntime runtime
+    ) {
+        ItemExtras ex = it.extras != null ? it.extras : ItemExtras.NONE;
+        Item.Properties props = buildItemProperties(it, runtime.itemMeta(it.defId), runtime.diagnostics());
+        Block paired = null;
+        if (!ex.blockId.isEmpty()) {
+            paired = byId.get(ex.blockId);
+            if (paired == null) {
+                Identifier bid = Identifier.tryParse(ex.blockId);
+                if (bid != null && BuiltInRegistries.BLOCK.containsKey(bid)) {
+                    paired = BuiltInRegistries.BLOCK.getValue(bid);
+                }
+            }
+            if (paired == null) {
+                runtime.diagnostics().warn("MITX_BLOCK_ID", "Item " + it.id + " references unknown block_id " + ex.blockId);
+            }
+        }
+        if (paired == null) {
+            paired = byId.get(it.id);
+        }
+        if (paired == null && it.category == ItemDef88.ITEM_BLOCK_ITEM) {
+            paired = byDefId.get(it.blockId);
+        }
+        boolean canNest = (it.flags & ItemDef88.ITEM_NO_CONTAINER_NEST) == 0
+            && !ex.hasFlag(ItemExtras.FLAG_NO_CONTAINER_NEST);
+        int contTicks = Math.max(0, ex.continuousUseTicks);
+        ItemUseAnimation animOverride = (contTicks > 0 && ex.useAnim != ItemExtras.USE_ANIM_NONE)
+            ? resolveUseAnimation(ex.useAnim) : null;
+        ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
+        props.setId(key);
+        if (paired != null) {
+            if (ex.descKey.isEmpty()) {
+                if (ex.hasFlag(ItemExtras.FLAG_USE_ITEM_DESC_PREFIX)) {
+                    props.useItemDescriptionPrefix();
+                } else {
+                    props.useBlockDescriptionPrefix();
+                }
+            }
+            boolean doubleHigh = paired instanceof net.minecraft.world.level.block.DoorBlock
+                || ex.hasFlag(ItemExtras.FLAG_DOUBLE_HIGH);
+            net.minecraft.world.item.BlockItem bi = doubleHigh
+                ? new net.minecraft.world.item.DoubleHighBlockItem(paired, props)
+                : new MarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride);
+            net.minecraft.world.item.BlockItem reg = net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, bi);
+            // Do not overwrite an existing primary Block -> Item mapping when a secondary item aliases a block.
+            if (ex.blockId.isEmpty() || !Item.BY_BLOCK.containsKey(paired)) {
+                reg.registerBlocks(Item.BY_BLOCK, reg);
+            }
+            return reg;
+        }
+        MarrowItem item = new MarrowItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride);
+        return net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, item);
+    }
+
+    /** Builds a fresh {@link Item.Properties} populated from {@code it} (including {@code it.extras}). */
     public static Item.Properties buildItemProperties(ItemDef88 it, HostDiagRing diag) {
         return applyItemProperties(new Item.Properties(), it, null, diag);
     }
 
-    /** Builds a fresh {@link Item.Properties} populated from {@code it} and optional {@code MITM} {@code meta}. */
+    /** Builds a fresh {@link Item.Properties} populated from {@code it}, optional {@code MITM} {@code meta}, and {@code MITX} {@code it.extras}. */
     public static Item.Properties buildItemProperties(ItemDef88 it, McntDefs.ItemMeta meta, HostDiagRing diag) {
         return applyItemProperties(new Item.Properties(), it, meta, diag);
     }
 
-    /** Applies all {@link ItemDef88} fields onto {@code props} and returns it. */
+    /** Applies all {@link ItemDef88} and {@link ItemExtras} fields onto {@code props} and returns it. */
     static Item.Properties applyItemProperties(Item.Properties props, ItemDef88 it, HostDiagRing diag) {
         return applyItemProperties(props, it, null, diag);
     }
 
-    /** Applies all {@link ItemDef88} and optional {@link McntDefs.ItemMeta} fields onto {@code props}. */
-    static Item.Properties applyItemProperties(
-        Item.Properties props,
-        ItemDef88 it,
-        McntDefs.ItemMeta meta,
-        HostDiagRing diag
-    ) {
+    /** Applies all {@link ItemDef88}, optional {@link McntDefs.ItemMeta}, and {@link ItemExtras} fields onto {@code props}. */
+    static Item.Properties applyItemProperties(Item.Properties props, ItemDef88 it, McntDefs.ItemMeta meta, HostDiagRing diag) {
         Objects.requireNonNull(props, "props");
         Objects.requireNonNull(it, "it");
+        ItemExtras ex = it.extras != null ? it.extras : ItemExtras.NONE;
 
         int clampedStack = Math.clamp(it.maxStack <= 0 ? Item.DEFAULT_MAX_STACK_SIZE : it.maxStack,
             1, Item.ABSOLUTE_MAX_STACK_SIZE);
@@ -117,22 +182,27 @@ public final class Mc264ItemProps {
         if (it.enchantability > 0) {
             props.enchantable(it.enchantability);
         }
-        if (it.category == ItemDef88.ITEM_BUCKET && clampedStack == 1) {
+        if (!ex.craftRemainder.isEmpty()) {
+            Identifier crId = Identifier.tryParse(ex.craftRemainder);
+            if (crId != null && BuiltInRegistries.ITEM.containsKey(crId)) {
+                Item rem = BuiltInRegistries.ITEM.getValue(crId);
+                if (rem != null && rem != Items.AIR) {
+                    props.craftRemainder(rem);
+                }
+            } else if (diag != null) {
+                diag.warn("MITX_CRAFT_REMAINDER", "Item " + it.id + " references unknown craft_remainder " + ex.craftRemainder);
+            }
+        } else if (it.category == ItemDef88.ITEM_BUCKET && clampedStack == 1) {
             props.craftRemainder(Items.BUCKET);
         }
-        if (it.nutrition > 0 || it.category == ItemDef88.ITEM_FOOD) {
-            int nutrition = Math.max(0, it.nutrition);
-            float saturation = Float.isFinite(it.saturation) && it.saturation > 0.0f ? it.saturation : 0.0f;
-            props.food(new FoodProperties.Builder()
-                .nutrition(nutrition)
-                .saturationModifier(saturation)
-                .build());
-        }
+
+        applyFoodAndConsumable(props, it, ex, diag);
+        applyExtrasComponents(props, it, ex, meta, diag);
 
         ItemAttributeModifiers.Builder attrs = null;
         EquipmentSlot armorSlot = resolveArmorSlot(it.armorSlot);
         if (armorSlot != null) {
-            applyEquippable(props, it.id, armorSlot, meta, diag);
+            applyEquippable(props, it, ex, meta, armorSlot, diag);
             EquipmentSlotGroup group = EquipmentSlotGroup.bySlot(armorSlot);
             Identifier modId = Identifier.fromNamespaceAndPath("marrow", "armor." + armorSlot.getName());
             if (Float.isFinite(it.armorDefense) && it.armorDefense > 0.0f) {
@@ -192,23 +262,43 @@ public final class Mc264ItemProps {
                     EquipmentSlotGroup.MAINHAND
                 );
             }
-            if (hasDamage || hasSpeed) {
-                if (isWeapon) {
+            if (hasDamage || hasSpeed || ex.hasFlag(ItemExtras.FLAG_HAS_WEAPON_DAMAGE)) {
+                if (ex.hasFlag(ItemExtras.FLAG_HAS_WEAPON_DAMAGE)) {
+                    float disableBlocking = (!isWeapon && isAxePath(path)) ? Weapon.AXE_DISABLES_BLOCKING_FOR_SECONDS : 0.0f;
+                    props.component(DataComponents.WEAPON, new Weapon(ex.weaponDamagePerAttack, disableBlocking));
+                } else if (isWeapon) {
                     props.component(DataComponents.WEAPON, new Weapon(1));
                 } else {
                     float disableBlocking = isAxePath(path) ? Weapon.AXE_DISABLES_BLOCKING_FOR_SECONDS : 0.0f;
                     props.component(DataComponents.WEAPON, new Weapon(2, disableBlocking));
                 }
             }
+        } else if (ex.hasFlag(ItemExtras.FLAG_HAS_WEAPON_DAMAGE)) {
+            props.component(DataComponents.WEAPON, new Weapon(ex.weaponDamagePerAttack));
         }
 
         if (attrs != null) {
             props.attributes(attrs.build());
         }
 
-        if (Float.isFinite(it.miningSpeed) && it.miningSpeed > 1.0f) {
-            final float speed = it.miningSpeed;
-            if (isTool) {
+        boolean hasCustomMineable = !ex.mineableTag.isEmpty();
+        if (hasCustomMineable || (Float.isFinite(it.miningSpeed) && it.miningSpeed > 1.0f)) {
+            final float speed = (Float.isFinite(it.miningSpeed) && it.miningSpeed > 0.0f) ? it.miningSpeed : 1.0f;
+            final int dmgPerBlock = ex.hasFlag(ItemExtras.FLAG_HAS_TOOL_DAMAGE) ? ex.toolDamagePerBlock : (isWeapon ? 2 : 1);
+            final boolean creativeDestroy = !ex.hasFlag(ItemExtras.FLAG_NO_CREATIVE_DESTROY);
+            if (hasCustomMineable) {
+                Identifier tagId = Identifier.tryParse(ex.mineableTag);
+                if (tagId != null) {
+                    final TagKey<Block> incorrectTag = incorrectForHarvestTier(it.harvestTier);
+                    final List<TagKey<Block>> mineableTags = List.of(TagKey.create(Registries.BLOCK, tagId));
+                    props.delayedComponent(
+                        DataComponents.TOOL,
+                        registries -> createToolComponent(registries, incorrectTag, mineableTags, speed, dmgPerBlock, creativeDestroy)
+                    );
+                } else if (diag != null) {
+                    diag.warn("MITX_MINEABLE_TAG", "Item " + it.id + " has invalid mineable_tag " + ex.mineableTag);
+                }
+            } else if (isTool) {
                 if (isShearsPath(path)) {
                     props.delayedComponent(DataComponents.TOOL, ShearsItem::createToolProperties);
                 } else {
@@ -216,95 +306,254 @@ public final class Mc264ItemProps {
                     final List<TagKey<Block>> mineableTags = mineableTagsForPath(path);
                     props.delayedComponent(
                         DataComponents.TOOL,
-                        registries -> createToolComponent(registries, incorrectTag, mineableTags, speed)
+                        registries -> createToolComponent(registries, incorrectTag, mineableTags, speed, dmgPerBlock, creativeDestroy)
                     );
                 }
             } else if (isWeapon) {
                 props.delayedComponent(
                     DataComponents.TOOL,
-                    registries -> createSwordToolComponent(registries, speed)
+                    registries -> createSwordToolComponent(registries, speed, dmgPerBlock)
                 );
             }
         }
 
-        if (meta != null && !meta.repairIngredient().isEmpty()) {
-            applyRepairable(props, it.id, meta.repairIngredient(), diag);
+        if (!ex.descKey.isEmpty()) {
+            props.overrideDescription(ex.descKey);
+        }
+        return props;
+    }
+
+    private static void applyFoodAndConsumable(Item.Properties props, ItemDef88 it, ItemExtras ex, HostDiagRing diag) {
+        boolean isFood = it.nutrition > 0 || it.category == ItemDef88.ITEM_FOOD || ex.hasFlag(ItemExtras.FLAG_ALWAYS_EDIBLE);
+        boolean customConsumable = ex.hasFlag(ItemExtras.FLAG_HAS_CONSUMABLE)
+            || ex.consumeSeconds > 0.0f
+            || ex.useAnim == ItemExtras.USE_ANIM_DRINK
+            || (isFood && ex.useAnim != ItemExtras.USE_ANIM_NONE && ex.useAnim != ItemExtras.USE_ANIM_EAT)
+            || ex.hasFlag(ItemExtras.FLAG_NO_CONSUME_PARTICLES)
+            || !ex.consumeEffects.isEmpty();
+
+        if (isFood) {
+            int nutrition = Math.max(0, it.nutrition);
+            float saturation = Float.isFinite(it.saturation) && it.saturation > 0.0f ? it.saturation : 0.0f;
+            FoodProperties.Builder fb = new FoodProperties.Builder()
+                .nutrition(nutrition)
+                .saturationModifier(saturation);
+            if (ex.hasFlag(ItemExtras.FLAG_ALWAYS_EDIBLE)) {
+                fb.alwaysEdible();
+            }
+            FoodProperties food = fb.build();
+            if (!customConsumable) {
+                props.food(food);
+                return;
+            }
+            if (ex.consumeEffects.isEmpty()) {
+                props.food(food, buildConsumable(ex, null, it.id, diag));
+                return;
+            }
+            props.component(DataComponents.FOOD, food);
+            props.delayedComponent(DataComponents.CONSUMABLE, regs -> buildConsumable(ex, regs, it.id, diag));
+        } else if (customConsumable && ex.hasFlag(ItemExtras.FLAG_HAS_CONSUMABLE)) {
+            if (ex.consumeEffects.isEmpty()) {
+                props.component(DataComponents.CONSUMABLE, buildConsumable(ex, null, it.id, diag));
+            } else {
+                props.delayedComponent(DataComponents.CONSUMABLE, regs -> buildConsumable(ex, regs, it.id, diag));
+            }
+        }
+    }
+
+    private static Consumable buildConsumable(ItemExtras ex, HolderLookup.Provider regs, String itemId, HostDiagRing diag) {
+        boolean isDrink = ex.useAnim == ItemExtras.USE_ANIM_DRINK;
+        Consumable.Builder cb = isDrink ? Consumables.defaultDrink() : Consumables.defaultFood();
+        if (Float.isFinite(ex.consumeSeconds) && ex.consumeSeconds > 0.0f) {
+            cb.consumeSeconds(ex.consumeSeconds);
+        }
+        if (ex.useAnim != ItemExtras.USE_ANIM_NONE) {
+            cb.animation(resolveUseAnimation(ex.useAnim));
+        }
+        if (ex.hasFlag(ItemExtras.FLAG_NO_CONSUME_PARTICLES)) {
+            cb.hasConsumeParticles(false);
+        }
+        if (regs != null && !ex.consumeEffects.isEmpty()) {
+            HolderLookup<MobEffect> effLookup = regs.lookupOrThrow(Registries.MOB_EFFECT);
+            for (ItemExtras.Effect e : ex.consumeEffects) {
+                Identifier id = Identifier.tryParse(e.effectId());
+                Optional<Holder.Reference<MobEffect>> holder = id != null
+                    ? effLookup.get(ResourceKey.create(Registries.MOB_EFFECT, id))
+                    : Optional.empty();
+                if (holder.isEmpty()) {
+                    if (diag != null) {
+                        diag.warn("MITX_CONSUME_EFFECT", "Item " + itemId + " references unknown mob effect " + e.effectId());
+                    }
+                    continue;
+                }
+                MobEffectInstance inst = new MobEffectInstance(
+                    holder.get(), e.durationTicks(), e.amplifier(), e.ambient(), e.showParticles(), e.showIcon());
+                cb.onConsume(new ApplyStatusEffectsConsumeEffect(inst, e.probability()));
+            }
+        }
+        return cb.build();
+    }
+
+    private static void applyExtrasComponents(Item.Properties props, ItemDef88 it, ItemExtras ex, McntDefs.ItemMeta meta, HostDiagRing diag) {
+        String repairSpec = !ex.repairId.isEmpty() ? ex.repairId : (meta != null ? meta.repairIngredient() : "");
+        if (!repairSpec.isEmpty()) {
+            if (repairSpec.startsWith("#")) {
+                Identifier tagId = Identifier.tryParse(repairSpec.substring(1));
+                if (tagId != null) {
+                    props.repairable(TagKey.create(Registries.ITEM, tagId));
+                } else if (diag != null) {
+                    diag.warn("MCNT_ITEM_REPAIRABLE", "Item " + it.id + " has invalid repair tag: " + repairSpec);
+                }
+            } else {
+                Identifier itemId = Identifier.tryParse(repairSpec);
+                if (itemId != null) {
+                    ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, itemId);
+                    props.delayedComponent(DataComponents.REPAIRABLE, regs ->
+                        regs.lookup(Registries.ITEM).flatMap(r -> r.get(key))
+                            .map(h -> new Repairable(HolderSet.direct(h)))
+                            .orElseGet(() -> new Repairable(HolderSet.empty())));
+                } else if (diag != null) {
+                    diag.warn("MCNT_ITEM_REPAIRABLE", "Item " + it.id + " has invalid repair item: " + repairSpec);
+                }
+            }
+        }
+        if (ex.isNone()) {
+            return;
+        }
+        if (!ex.useRemainder.isEmpty()) {
+            Identifier urId = Identifier.tryParse(ex.useRemainder);
+            if (urId != null) {
+                if (BuiltInRegistries.ITEM.containsKey(urId)) {
+                    Item rem = BuiltInRegistries.ITEM.getValue(urId);
+                    if (rem != null && rem != Items.AIR) {
+                        props.usingConvertsTo(rem);
+                    }
+                } else {
+                    ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, urId);
+                    props.delayedComponent(DataComponents.USE_REMAINDER, regs ->
+                        new UseRemainder(new ItemStackTemplate(regs.getOrThrow(key), 1, net.minecraft.core.component.DataComponentPatch.EMPTY)));
+                }
+            } else if (diag != null) {
+                diag.warn("MITX_USE_REMAINDER", "Item " + it.id + " has invalid use_remainder " + ex.useRemainder);
+            }
+        }
+        if (ex.compostChanceBps > 0) {
+            var key = switch (ex.compostChanceBps) {
+                case ItemExtras.COMPOST_BPS_LOW -> ContextIntProviders.COMPOSTABLE_LOW;
+                case ItemExtras.COMPOST_BPS_LOW_MEDIUM -> ContextIntProviders.COMPOSTABLE_LOW_MEDIUM;
+                case ItemExtras.COMPOST_BPS_MEDIUM -> ContextIntProviders.COMPOSTABLE_MEDIUM;
+                case ItemExtras.COMPOST_BPS_MEDIUM_HIGH -> ContextIntProviders.COMPOSTABLE_MEDIUM_HIGH;
+                case ItemExtras.COMPOST_BPS_ALWAYS -> ContextIntProviders.COMPOSTABLE_ALWAYS_ADD_ONE;
+                default -> null;
+            };
+            if (key != null) {
+                props.compostable(key);
+            }
+        }
+        if (ex.fuelBurnTicks > 0) {
+            props.component(
+                DataComponents.COOKING_FUEL,
+                new CookingFuel(
+                    new ResolvableInt.Constant(ex.fuelBurnTicks),
+                    ResolvableFloat.fromKey(ContextFloatProviders.COOKING_DEFAULT_SPEED_MULTIPLIER)
+                )
+            );
+        }
+        if (ex.villagerFood > 0) {
+            props.villagerFood(ex.villagerFood);
         }
 
-        return props;
+        if (!ex.dispenseBehavior.isEmpty()) {
+            Identifier dbId = Identifier.tryParse(ex.dispenseBehavior);
+            if (dbId != null) {
+                props.dispensed(ResourceKey.create(Registries.DISPENSE_BEHAVIOR, dbId));
+            }
+        }
+        if (!ex.stewEffects.isEmpty()) {
+            props.delayedComponent(DataComponents.SUSPICIOUS_STEW_EFFECTS, regs -> {
+                HolderLookup<MobEffect> effLookup = regs.lookupOrThrow(Registries.MOB_EFFECT);
+                ArrayList<SuspiciousStewEffects.Entry> list = new ArrayList<>(ex.stewEffects.size());
+                for (ItemExtras.Effect e : ex.stewEffects) {
+                    Identifier id = Identifier.tryParse(e.effectId());
+                    Optional<Holder.Reference<MobEffect>> h = id != null
+                        ? effLookup.get(ResourceKey.create(Registries.MOB_EFFECT, id))
+                        : Optional.empty();
+                    if (h.isPresent()) {
+                        list.add(new SuspiciousStewEffects.Entry(h.get(), Math.max(0, e.durationTicks())));
+                    } else if (diag != null) {
+                        diag.warn("MITX_STEW_EFFECT", "Item " + it.id + " references unknown mob effect " + e.effectId());
+                    }
+                }
+                return new SuspiciousStewEffects(List.copyOf(list));
+            });
+        }
     }
 
     private static void applyEquippable(
         Item.Properties props,
-        String itemId,
-        EquipmentSlot slot,
+        ItemDef88 it,
+        ItemExtras ex,
         McntDefs.ItemMeta meta,
+        EquipmentSlot slot,
         HostDiagRing diag
     ) {
-        if (meta == null || (meta.equipAsset().isEmpty() && meta.equipSound().isEmpty())) {
+        String assetStr = !ex.equipAsset.isEmpty() ? ex.equipAsset : (meta != null ? meta.equipAsset() : "");
+        String soundStr = !ex.equipSound.isEmpty() ? ex.equipSound : (meta != null ? meta.equipSound() : "");
+        boolean unswappable = ex.hasFlag(ItemExtras.FLAG_EQUIP_UNSWAPPABLE);
+        if (assetStr.isEmpty() && soundStr.isEmpty() && !unswappable) {
             props.equippable(slot);
             return;
         }
-        final Identifier assetId = meta.equipAsset().isEmpty() ? null : Identifier.tryParse(meta.equipAsset());
-        if (!meta.equipAsset().isEmpty() && assetId == null && diag != null) {
-            diag.warn("MCNT_ITEM_EQUIP_ASSET", "Item " + itemId + " has invalid equip asset ID: " + meta.equipAsset());
+        if (assetStr.isEmpty() && soundStr.isEmpty()) {
+            props.equippableUnswappable(slot);
+            return;
         }
-        final Identifier soundId = meta.equipSound().isEmpty() ? null : Identifier.tryParse(meta.equipSound());
-        if (!meta.equipSound().isEmpty() && soundId == null && diag != null) {
-            diag.warn("MCNT_ITEM_EQUIP_SOUND", "Item " + itemId + " has invalid equip sound ID: " + meta.equipSound());
-        }
-        if (soundId != null) {
-            // Delayed so custom TBL_SOUND events registered after TBL_ITEM resolve cleanly.
-            props.delayedComponent(DataComponents.EQUIPPABLE, registries -> {
-                Equippable.Builder eb = Equippable.builder(slot);
+        Identifier assetId = assetStr.isEmpty() ? null : Identifier.tryParse(assetStr);
+        Identifier soundId = soundStr.isEmpty() ? null : Identifier.tryParse(soundStr);
+        if (soundId != null && !BuiltInRegistries.SOUND_EVENT.containsKey(soundId)) {
+            props.delayedComponent(DataComponents.EQUIPPABLE, regs -> {
+                Equippable.Builder eb = Equippable.builder(slot).setSwappable(!unswappable);
                 if (assetId != null) {
                     eb.setAsset(ResourceKey.create(EquipmentAssets.ROOT_ID, assetId));
                 }
-                registries.lookup(Registries.SOUND_EVENT)
-                    .flatMap(reg -> reg.get(ResourceKey.create(Registries.SOUND_EVENT, soundId)))
-                    .ifPresent(eb::setEquipSound);
+                Optional<Holder.Reference<SoundEvent>> sh =
+                    regs.lookupOrThrow(Registries.SOUND_EVENT).get(ResourceKey.create(Registries.SOUND_EVENT, soundId));
+                if (sh.isPresent()) {
+                    eb.setEquipSound(sh.get());
+                } else if (diag != null) {
+                    diag.warn("MITX_EQUIP_SOUND", "Item " + it.id + " references unknown equip_sound " + soundStr);
+                }
                 return eb.build();
             });
-        } else if (assetId != null) {
-            props.component(
-                DataComponents.EQUIPPABLE,
-                Equippable.builder(slot).setAsset(ResourceKey.create(EquipmentAssets.ROOT_ID, assetId)).build()
-            );
-        } else {
-            props.equippable(slot);
+            return;
         }
+        Equippable.Builder eb = Equippable.builder(slot).setSwappable(!unswappable);
+        if (assetId != null) {
+            eb.setAsset(ResourceKey.create(EquipmentAssets.ROOT_ID, assetId));
+        }
+        if (soundId != null) {
+            Optional<Holder.Reference<SoundEvent>> sh = BuiltInRegistries.SOUND_EVENT.get(soundId);
+            sh.ifPresent(eb::setEquipSound);
+        }
+        props.component(DataComponents.EQUIPPABLE, eb.build());
     }
 
-    private static void applyRepairable(
-        Item.Properties props,
-        String itemId,
-        String ingredient,
-        HostDiagRing diag
-    ) {
-        if (ingredient.startsWith("#")) {
-            Identifier tagId = Identifier.tryParse(ingredient.substring(1));
-            if (tagId == null) {
-                if (diag != null) {
-                    diag.warn("MCNT_ITEM_REPAIRABLE", "Item " + itemId + " has invalid repair tag: " + ingredient);
-                }
-                return;
-            }
-            props.repairable(TagKey.create(Registries.ITEM, tagId));
-            return;
-        }
-        Identifier targetId = Identifier.tryParse(ingredient);
-        if (targetId == null) {
-            if (diag != null) {
-                diag.warn("MCNT_ITEM_REPAIRABLE", "Item " + itemId + " has invalid repair item: " + ingredient);
-            }
-            return;
-        }
-        props.delayedComponent(DataComponents.REPAIRABLE, registries ->
-            registries.lookup(Registries.ITEM)
-                .flatMap(reg -> reg.get(ResourceKey.create(Registries.ITEM, targetId)))
-                .map(holder -> new Repairable(HolderSet.direct(holder)))
-                .orElseGet(() -> new Repairable(HolderSet.empty()))
-        );
+    /** Maps an {@link ItemExtras} {@code USE_ANIM_*} code to {@link ItemUseAnimation}. */
+    static ItemUseAnimation resolveUseAnimation(int code) {
+        return switch (code) {
+            case ItemExtras.USE_ANIM_EAT -> ItemUseAnimation.EAT;
+            case ItemExtras.USE_ANIM_DRINK -> ItemUseAnimation.DRINK;
+            case ItemExtras.USE_ANIM_BLOCK -> ItemUseAnimation.BLOCK;
+            case ItemExtras.USE_ANIM_BOW -> ItemUseAnimation.BOW;
+            case ItemExtras.USE_ANIM_TRIDENT -> ItemUseAnimation.TRIDENT;
+            case ItemExtras.USE_ANIM_CROSSBOW -> ItemUseAnimation.CROSSBOW;
+            case ItemExtras.USE_ANIM_SPYGLASS -> ItemUseAnimation.SPYGLASS;
+            case ItemExtras.USE_ANIM_TOOT_HORN -> ItemUseAnimation.TOOT_HORN;
+            case ItemExtras.USE_ANIM_BRUSH -> ItemUseAnimation.BRUSH;
+            case ItemExtras.USE_ANIM_BUNDLE -> ItemUseAnimation.BUNDLE;
+            case ItemExtras.USE_ANIM_SPEAR -> ItemUseAnimation.SPEAR;
+            default -> ItemUseAnimation.NONE;
+        };
     }
 
     /** Maps an {@link ItemDef88} {@code ARMOR_*} constant to {@link EquipmentSlot}, or {@code null}. */
@@ -357,17 +606,19 @@ public final class Mc264ItemProps {
         HolderLookup.Provider registries,
         TagKey<Block> incorrectTag,
         List<TagKey<Block>> mineableTags,
-        float speed
+        float speed,
+        int damagePerBlock,
+        boolean canDestroyInCreative
     ) {
         ArrayList<Tool.Rule> rules = new ArrayList<>(1 + mineableTags.size());
         rules.add(Tool.Rule.deniesDrops(registries.getOrThrow(incorrectTag)));
         for (int i = 0; i < mineableTags.size(); i++) {
             rules.add(Tool.Rule.minesAndDrops(registries.getOrThrow(mineableTags.get(i)), speed));
         }
-        return new Tool(List.copyOf(rules), 1.0f, 1, true);
+        return new Tool(List.copyOf(rules), 1.0f, damagePerBlock, canDestroyInCreative);
     }
 
-    private static Tool createSwordToolComponent(HolderLookup.Provider registries, float speed) {
+    private static Tool createSwordToolComponent(HolderLookup.Provider registries, float speed, int damagePerBlock) {
         return new Tool(
             List.of(
                 Tool.Rule.minesAndDrops(
@@ -378,7 +629,7 @@ public final class Mc264ItemProps {
                 Tool.Rule.overrideSpeed(registries.getOrThrow(BlockTags.SWORD_EFFICIENT), speed)
             ),
             1.0f,
-            2,
+            damagePerBlock,
             false
         );
     }

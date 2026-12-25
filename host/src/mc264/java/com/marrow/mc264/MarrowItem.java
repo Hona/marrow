@@ -8,9 +8,11 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ItemUseAnimation;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -21,6 +23,9 @@ public class MarrowItem extends Item {
     private final int defId;
     private final int itemFlags;
     private final HostCoreRuntime runtime;
+    private final boolean canNestInContainers;
+    private final int continuousUseTicks;
+    private final ItemUseAnimation useAnimOverride;
     private long cachedItemHash;
 
     public MarrowItem(int defId, Item.Properties properties, HostCoreRuntime runtime) {
@@ -28,10 +33,25 @@ public class MarrowItem extends Item {
     }
 
     public MarrowItem(int defId, int itemFlags, Item.Properties properties, HostCoreRuntime runtime) {
+        this(defId, itemFlags, properties, runtime, (itemFlags & ItemDef88.ITEM_NO_CONTAINER_NEST) == 0, 0, null);
+    }
+
+    public MarrowItem(
+        int defId,
+        int itemFlags,
+        Item.Properties properties,
+        HostCoreRuntime runtime,
+        boolean canNestInContainers,
+        int continuousUseTicks,
+        ItemUseAnimation useAnimOverride
+    ) {
         super(properties);
         this.defId = defId;
         this.itemFlags = itemFlags;
         this.runtime = runtime;
+        this.canNestInContainers = canNestInContainers;
+        this.continuousUseTicks = Math.max(0, continuousUseTicks);
+        this.useAnimOverride = useAnimOverride;
     }
 
     /** Zero-based Marrow content definition ID. */
@@ -44,7 +64,7 @@ public class MarrowItem extends Item {
         return itemFlags;
     }
 
-    private long itemHash() {
+    long itemHash() {
         long h = cachedItemHash;
         if (h == 0L) {
             Identifier id = BuiltInRegistries.ITEM.getKey(this);
@@ -54,6 +74,54 @@ public class MarrowItem extends Item {
             }
         }
         return h;
+    }
+
+    @Override
+    public boolean canFitInsideContainerItems() {
+        return canNestInContainers;
+    }
+
+    @Override
+    public boolean isBarVisible(ItemStack stack) {
+        return Mc264ItemComponents.readCustomBar(stack) >= 0 || super.isBarVisible(stack);
+    }
+
+    @Override
+    public int getBarWidth(ItemStack stack) {
+        int bar = Mc264ItemComponents.readCustomBar(stack);
+        return bar >= 0 ? (bar >>> 24) : super.getBarWidth(stack);
+    }
+
+    @Override
+    public int getBarColor(ItemStack stack) {
+        int bar = Mc264ItemComponents.readCustomBar(stack);
+        return bar >= 0 ? (bar & 0x00FF_FFFF) : super.getBarColor(stack);
+    }
+
+    @Override
+    public int getUseDuration(ItemStack stack, LivingEntity entity) {
+        return continuousUseTicks > 0 ? continuousUseTicks : super.getUseDuration(stack, entity);
+    }
+
+    @Override
+    public ItemUseAnimation getUseAnimation(ItemStack stack) {
+        return useAnimOverride != null ? useAnimOverride : super.getUseAnimation(stack);
+    }
+
+    @Override
+    public void onUseTick(Level level, LivingEntity entity, ItemStack stack, int remainingUseDuration) {
+        super.onUseTick(level, entity, stack, remainingUseDuration);
+        Mc264ItemComponents.dispatchUseLifecycle(
+            runtime, level, entity, stack, itemHash(),
+            HostCoreRuntime.EV_FLAG_ITEM_USE_TICK, remainingUseDuration);
+    }
+
+    @Override
+    public boolean releaseUsing(ItemStack stack, Level level, LivingEntity entity, int timeLeft) {
+        boolean handled = Mc264ItemComponents.dispatchUseLifecycle(
+            runtime, level, entity, stack, itemHash(),
+            HostCoreRuntime.EV_FLAG_ITEM_RELEASE_USE, timeLeft);
+        return handled || super.releaseUsing(stack, level, entity, timeLeft);
     }
 
     @Override
@@ -105,9 +173,17 @@ public class MarrowItem extends Item {
     @Override
     public InteractionResult use(Level level, Player player, InteractionHand hand) {
         if (runtime == null) {
+            if (continuousUseTicks > 0 && player != null) {
+                player.startUsingItem(hand);
+                return InteractionResult.CONSUME;
+            }
             return super.use(level, player, hand);
         }
         if (level.isClientSide()) {
+            if (continuousUseTicks > 0 && player != null) {
+                player.startUsingItem(hand);
+                return InteractionResult.CONSUME;
+            }
             if ((itemFlags & ItemDef88.ITEM_CONSUME_USE_CLIENT) != 0) {
                 return InteractionResult.CONSUME;
             }
@@ -139,7 +215,15 @@ public class MarrowItem extends Item {
             if (hand == InteractionHand.MAIN_HAND) {
                 runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());
             }
+            if (continuousUseTicks > 0) {
+                player.startUsingItem(hand);
+                return InteractionResult.CONSUME;
+            }
             return InteractionResult.SUCCESS_SERVER;
+        }
+        if (continuousUseTicks > 0) {
+            player.startUsingItem(hand);
+            return InteractionResult.CONSUME;
         }
         return super.use(level, player, hand);
     }

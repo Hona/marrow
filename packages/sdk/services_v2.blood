@@ -308,6 +308,16 @@ pub fn event_can_harvest(ev: EventContext) -> bool {
     (ev.flags & EV_FLAG_CAN_HARVEST) != 0u32
 }
 
+/// `EventContext.flags` bit 7: active `HOOK_ITEM_ACTION` fired when a player finished using/consuming an item
+/// (both vanilla and Marrow items, from `LivingEntity.completeUsingItem`).
+pub const EV_FLAG_ITEM_FINISH_USE: u32 = 1u32 << 7u32
+/// `EventContext.flags` bit 8: active `HOOK_ITEM_ACTION` fired on each server tick while a player holds-to-use
+/// a Marrow item or block item (`block_state_id` holds remaining use ticks).
+pub const EV_FLAG_ITEM_USE_TICK: u32 = 1u32 << 8u32
+/// `EventContext.flags` bit 9: active `HOOK_ITEM_ACTION` fired when a player releases a Marrow item or block item
+/// before finishing (`block_state_id` holds remaining use ticks).
+pub const EV_FLAG_ITEM_RELEASE_USE: u32 = 1u32 << 9u32
+
 /// Returns the target `ai.EntityId` when `ev` is an entity-interact `HOOK_ITEM_ACTION`
 /// (`(ev.flags & EV_FLAG_ENTITY_INTERACT) != 0`), or `ai.ENTITY_NULL` otherwise.
 pub fn event_target_entity(ev: EventContext) -> ai.EntityId {
@@ -963,6 +973,23 @@ pub shareable service Ui {
     /// Returns `0` when the server set none, for any other `kind`, while disconnected, or on a dedicated
     /// server. Denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn player_tab_text(kind: u8, mut text: [u8]) -> u32
+    /// Returns the lazily interned `MCP1` `meta_id` for `slot` of the currently open client container
+    /// menu (or `MENU_SLOT_CARRIED` for the cursor-carried stack).
+    ///
+    /// Keeps `Ui.menu_slots` `StackHandle.key` as raw `xxh64` and avoids interning unqueried slots.
+    /// Returns `0` (`META_ID_EMPTY`) when closed, empty, unpatched, out of range, or denied, and
+    /// `META_ID_INVALID` (`0xFFFF_FFFF`) if the stack's patch fails strict validation.
+    /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn menu_item_meta(slot: u32) -> u32
+    /// Validates and interns a canonical `MCP1` component patch (up to `CLIENT_COMPONENT_INTERN_MAX_BYTES`,
+    /// `256 KiB`, nesting depth `<= ITEM_MAX_CONTAINER_DEPTH`) on the client for rendering/inspection
+    /// (for example dedicated-server S2C Ender Chest previews). Never grants `.WorldWrite` and strips
+    /// any `minecraft:container_loot` `seed` field.
+    ///
+    /// Returns `META_ID_EMPTY` (`0`) for the canonical 12-byte empty patch, a live `meta_id` on success,
+    /// or `META_ID_INVALID` (`0xFFFF_FFFF`) when malformed, oversized, too deeply nested, full, or denied.
+    /// Denied on `.Server` hooks and dedicated servers with `SVC_ERR_DENIED`.
+    fn component_intern_client(mcp1: [u8]) -> u32
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -1981,6 +2008,49 @@ pub shareable service WorldRead {
     /// (lazily interning `meta_id` for non-empty component patches) and returns `27`, or `0` when
     /// absent or called on a live client hook.
     fn player_ender_chest_slots(player_id: u32, mut out: [ContainerSlot]) -> u32
+    /// Reads canonical `MCP1` bytes for `meta_id` (when `component_hash == 0`) or the raw payload of
+    /// a single present component entry matching `component_hash = xxh64("ns:path", 0)`.
+    ///
+    /// Copies up to `out.len()` bytes and returns the full byte length (pass an empty `out` as a
+    /// sizing probe). `META_ID_EMPTY` (`0`) returns `12` (the canonical empty `MCP1` patch) when
+    /// `component_hash == 0`, or `COMPONENT_READ_ERR_NOT_FOUND` (`-1`) otherwise. On client hooks,
+    /// `minecraft:container_loot` `seed` fields are automatically stripped. Returns `-1` when
+    /// unknown/absent/removed/denied, `-2` when oversized, or `-3` if changed mid-transfer.
+    fn component_read(meta_id: u32, component_hash: u64, mut out: [u8]) -> i64
+    /// Exports the full canonical `MCP1` patch for `meta_id` with `minecraft:container_loot` `seed`
+    /// fields stripped recursively and container nesting bounded to `ITEM_MAX_CONTAINER_DEPTH` (`8`),
+    /// suitable for sending from a dedicated server to a client's `Ui.component_intern_client`.
+    fn component_export(meta_id: u32, mut out: [u8]) -> i64
+    /// Returns container, bundle, loot-table, block-entity-data, tooltip-display, and custom-data
+    /// summary metadata for `meta_id`, or `.None` when `0`, `META_ID_INVALID`, unknown, or denied.
+    /// Never unpacks loot tables or exposes `SeededContainerLoot.seed()`.
+    fn item_container_info(meta_id: u32) -> Option<ItemContainerInfo>
+    /// Copies non-empty child stacks `[start .. min(total, start + out.len()))` from `meta_id`'s
+    /// `minecraft:container`, `minecraft:bundle_contents`, or lectern `minecraft:block_entity_data`
+    /// `"Book"` field (at slot `0`). Lazily interns each copied child stack's `meta_id` (bounded by
+    /// `ITEM_MAX_CONTAINER_DEPTH`). Returns total non-empty entries (capped at `ITEM_MAX_CONTAINER_SLOTS`),
+    /// or `0` when absent/invalid/loot-only. Never unpacks loot tables.
+    fn item_container_slots(meta_id: u32, start: u32, mut out: [ContainerSlot]) -> u32
+    /// Copies the UTF-8 `"ns:path"` identifier of `SeededContainerLoot.lootTable()` for `meta_id`
+    /// (capped at `ITEM_MAX_LOOT_TABLE_BYTES`, `256` bytes). Returns total byte length (`0` when absent).
+    /// Never unpacks loot or exposes `seed()`.
+    fn item_container_loot_table(meta_id: u32, mut out: [u8]) -> u32
+    /// Returns effective `minecraft:food`, `minecraft:consumable`, `minecraft:use_remainder`, and
+    /// `tooltip_display.hide_tooltip` metadata for any `(item_hash, meta_id)` stack (vanilla, modded,
+    /// or component-patched), or `.None` when unknown/invalid or carrying neither `FOOD` nor `CONSUMABLE`.
+    fn item_food(item_hash: u64, meta_id: u32) -> Option<ItemFoodInfo>
+    /// Copies up to `out.len()` `ItemConsumeEffect` entries from `(item_hash, meta_id)`'s
+    /// `Consumable.onConsumeEffects()` (capped at `ITEM_MAX_CONSUME_EFFECTS`, `32`). Returns the
+    /// number of entries copied (`0` when absent or invalid).
+    fn item_consume_effects(item_hash: u64, meta_id: u32, mut out: [ItemConsumeEffect]) -> u32
+    /// Returns `ItemDetails` for an arbitrary `(item_hash, meta_id)` stack, or `.None` when unknown/invalid.
+    fn item_details_for(item_hash: u64, meta_id: u32) -> Option<ItemDetails>
+    /// Copies up to `out.len()` enchantments (including `STORED_ENCHANTMENTS`) for an arbitrary
+    /// `(item_hash, meta_id)` stack, returning the number copied.
+    fn item_enchantments_for(item_hash: u64, meta_id: u32, mut out: [ItemEnchantment]) -> u32
+    /// Copies UTF-8 text selected by `(kind, index)` (`ITEM_TEXT_*`) for an arbitrary
+    /// `(item_hash, meta_id)` stack into `out`, returning the full UTF-8 byte length (`0` when absent).
+    fn item_text_for(item_hash: u64, meta_id: u32, kind: u8, index: u32, mut out: [u8]) -> u32
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -2333,8 +2403,26 @@ pub const ITEM_EQUIP_BODY: u8 = 5u8
 pub const ITEM_EQUIP_SADDLE: u8 = 6u8
 /// `ItemDetails` equippable slot code: `MAINHAND` or `OFFHAND`.
 pub const ITEM_EQUIP_HAND: u8 = 7u8
+/// `ItemDetails.flags` bit 8: `DataComponents.TOOLTIP_DISPLAY` sets `hideTooltip() == true`.
+pub const ITEM_FLAG_HIDE_TOOLTIP: u32 = 1u32 << 8u32
+/// `ItemDetails.flags` bit 9: stack carries `DataComponents.CONTAINER` (inspect via `WorldRead.item_container_info`).
+pub const ITEM_FLAG_HAS_CONTAINER: u32 = 1u32 << 9u32
+/// `ItemDetails.flags` bit 10: stack carries `DataComponents.BUNDLE_CONTENTS`.
+pub const ITEM_FLAG_HAS_BUNDLE: u32 = 1u32 << 10u32
+/// `ItemDetails.flags` bit 11: stack carries `DataComponents.CONTAINER_LOOT` (never unpacked; seed never exposed).
+pub const ITEM_FLAG_HAS_LOOT_TABLE: u32 = 1u32 << 11u32
+/// `ItemDetails.flags` bit 12: stack carries `DataComponents.BLOCK_ENTITY_DATA`.
+pub const ITEM_FLAG_HAS_BLOCK_ENTITY_DATA: u32 = 1u32 << 12u32
+/// `ItemDetails.flags` bit 13: `DataComponents.BLOCK_TRANSFORMER` matches `BlockTransformers.SHOVEL`.
+pub const ITEM_FLAG_TRANSFORMER_SHOVEL: u32 = 1u32 << 13u32
+/// `ItemDetails.flags` bit 14: `DataComponents.BLOCK_TRANSFORMER` matches `BlockTransformers.AXE`.
+pub const ITEM_FLAG_TRANSFORMER_AXE: u32 = 1u32 << 14u32
+/// `ItemDetails.flags` bit 15: `DataComponents.BLOCK_TRANSFORMER` matches `BlockTransformers.HOE`.
+pub const ITEM_FLAG_TRANSFORMER_HOE: u32 = 1u32 << 15u32
+/// `ItemDetails.flags` bit 16: `DataComponents.BLOCK_TRANSFORMER` matches `BlockTransformers.HONEYCOMB`.
+pub const ITEM_FLAG_TRANSFORMER_HONEYCOMB: u32 = 1u32 << 16u32
 /// Bitmask of all defined `ITEM_FLAG_*` bits (including `ITEM_FLAG_EQUIP_SLOT_MASK`).
-pub const ITEM_FLAG_MASK: u32 = 255u32
+pub const ITEM_FLAG_MASK: u32 = 0x0001_FFFFu32
 
 /// Extracts the 3-bit `ITEM_EQUIP_*` slot code from `ItemDetails.flags`.
 @budget(max_heap_allocs: 0)
@@ -3146,6 +3234,20 @@ pub shareable service WorldWrite {
     /// Awards `criterion` on advancement `adv_id` (`"ns:path"`) to `player_id`. When `criterion` is
     /// empty, awards all remaining criteria of the advancement. Server-only.
     fn grant_advancement(player_id: u32, adv_id: str, criterion: str) -> bool
+    /// Merges canonical `overlay_mcp1` entries onto `base_meta_id` (`0` for empty, up to `1 MiB`),
+    /// preserving all untouched sibling components (enchantments, `repair_cost`, styled `custom_name`,
+    /// `damage`, `unbreakable`, and other mods' `MCP1` keys), strictly validates the result (including
+    /// `ITEM_MAX_CONTAINER_DEPTH`), and interns it synchronously. Returns the resulting `meta_id`
+    /// (`META_ID_EMPTY` if empty, `META_ID_INVALID` on invalid/unknown/oversized/denied).
+    /// Server-only (`SVC_ERR_DENIED` outside server hooks on a live host).
+    fn component_merge(base_meta_id: u32, overlay_mcp1: [u8]) -> u32
+    /// Atomically extracts up to `max_count` items matching exact `(item_hash, meta_id)` from a
+    /// `count == 1` `minecraft:container` (for example a shulker box) or `minecraft:bundle_contents`
+    /// (including dyed bundles) in `player_id`'s inventory `slot` (`0..40`), preserving all other
+    /// child stacks and all sibling components on the container item. Refuses (`0`) ungenerated
+    /// `minecraft:container_loot` stacks and `count != 1`. Returns the exact count extracted.
+    /// Server-only (`SVC_ERR_DENIED` outside server hooks on a live host).
+    fn player_slot_container_extract(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, max_count: u32) -> u32
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

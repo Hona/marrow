@@ -910,6 +910,8 @@ priv layer VtestFracUi(
     fn set_screen_menu_meta(flags: u32, carried: marrow.ItemView) { provide { marrow.SimHost(s) } { marrow.Ui.set_screen_menu_meta(flags, carried) } }
     fn player_tab_entry(index: u32, mut text: [u8]) -> Option<(u32, i32, u64, u64)> { provide { marrow.SimHost(s) } { marrow.Ui.player_tab_entry(index, mut text) } }
     fn player_tab_text(kind: u8, mut text: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.player_tab_text(kind, mut text) } }
+    fn menu_item_meta(slot: u32) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_meta(slot) } }
+    fn component_intern_client(mcp1: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.component_intern_client(mcp1) } }
 }
 
 priv fn vtest_assert_sharp_nine_slices(st: marrow.SimState, max_x: f32, max_y: f32) {
@@ -1234,6 +1236,8 @@ priv layer VtestClipUi(
     fn set_screen_menu_meta(flags: u32, carried: marrow.ItemView) { provide { marrow.SimHost(s) } { marrow.Ui.set_screen_menu_meta(flags, carried) } }
     fn player_tab_entry(index: u32, mut text: [u8]) -> Option<(u32, i32, u64, u64)> { provide { marrow.SimHost(s) } { marrow.Ui.player_tab_entry(index, mut text) } }
     fn player_tab_text(kind: u8, mut text: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.player_tab_text(kind, mut text) } }
+    fn menu_item_meta(slot: u32) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_meta(slot) } }
+    fn component_intern_client(mcp1: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.component_intern_client(mcp1) } }
 }
 
 priv fn vtest_assert_tooltip_clipped_before_pop(tr: std.sync.Shared<std.sync.Mutex<VtestClipTrace>>, expected: marrow.Rect) {

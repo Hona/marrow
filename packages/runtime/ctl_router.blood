@@ -410,6 +410,12 @@ priv fn rt_dispatch_ctl(
     if key == "marrow.ctl.ui.open_builtin" {
         return ctl_handle_open_builtin(mut core, payload)
     }
+    if key == CTL_HOST_QUERY_FN {
+        return ctl_handle_host_query_fn(payload)
+    }
+    if key == CTL_COMPONENT_RESET {
+        return ctl_handle_component_reset(payload)
+    }
 
     // =========================================================================
     // [SECTION: PACK] - Control keys for pack swap, config overlay, quarantine.

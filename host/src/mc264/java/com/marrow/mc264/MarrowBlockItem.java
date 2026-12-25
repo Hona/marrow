@@ -11,10 +11,12 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ItemUseAnimation;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
@@ -28,6 +30,9 @@ public class MarrowBlockItem extends BlockItem {
     private final int defId;
     private final int itemFlags;
     private final HostCoreRuntime runtime;
+    private final boolean canNestInContainers;
+    private final int continuousUseTicks;
+    private final ItemUseAnimation useAnimOverride;
     private long cachedItemHash;
 
     public MarrowBlockItem(int defId, Block block, Item.Properties properties) {
@@ -41,10 +46,26 @@ public class MarrowBlockItem extends BlockItem {
         Item.Properties properties,
         HostCoreRuntime runtime
     ) {
+        this(defId, itemFlags, block, properties, runtime, (itemFlags & ItemDef88.ITEM_NO_CONTAINER_NEST) == 0, 0, null);
+    }
+
+    public MarrowBlockItem(
+        int defId,
+        int itemFlags,
+        Block block,
+        Item.Properties properties,
+        HostCoreRuntime runtime,
+        boolean canNestInContainers,
+        int continuousUseTicks,
+        ItemUseAnimation useAnimOverride
+    ) {
         super(block, properties);
         this.defId = defId;
         this.itemFlags = itemFlags;
         this.runtime = runtime;
+        this.canNestInContainers = canNestInContainers;
+        this.continuousUseTicks = Math.max(0, continuousUseTicks);
+        this.useAnimOverride = useAnimOverride;
     }
 
     /** Zero-based Marrow item definition ID. */
@@ -57,7 +78,7 @@ public class MarrowBlockItem extends BlockItem {
         return itemFlags;
     }
 
-    private long itemHash() {
+    long itemHash() {
         long h = cachedItemHash;
         if (h == 0L) {
             Identifier id = BuiltInRegistries.ITEM.getKey(this);
@@ -67,6 +88,79 @@ public class MarrowBlockItem extends BlockItem {
             }
         }
         return h;
+    }
+
+    @Override
+    public boolean canFitInsideContainerItems() {
+        return canNestInContainers;
+    }
+
+    @Override
+    public boolean isBarVisible(ItemStack stack) {
+        return Mc264ItemComponents.readCustomBar(stack) >= 0 || super.isBarVisible(stack);
+    }
+
+    @Override
+    public int getBarWidth(ItemStack stack) {
+        int bar = Mc264ItemComponents.readCustomBar(stack);
+        return bar >= 0 ? (bar >>> 24) : super.getBarWidth(stack);
+    }
+
+    @Override
+    public int getBarColor(ItemStack stack) {
+        int bar = Mc264ItemComponents.readCustomBar(stack);
+        return bar >= 0 ? (bar & 0x00FF_FFFF) : super.getBarColor(stack);
+    }
+
+    @Override
+    public int getUseDuration(ItemStack stack, LivingEntity entity) {
+        return continuousUseTicks > 0 ? continuousUseTicks : super.getUseDuration(stack, entity);
+    }
+
+    @Override
+    public ItemUseAnimation getUseAnimation(ItemStack stack) {
+        return useAnimOverride != null ? useAnimOverride : super.getUseAnimation(stack);
+    }
+
+    @Override
+    public InteractionResult use(Level level, Player player, InteractionHand hand) {
+        if (continuousUseTicks <= 0 || player == null) {
+            return super.use(level, player, hand);
+        }
+        if (!level.isClientSide() && runtime != null) {
+            BlockPos pos = player.blockPosition();
+            ItemStack stack = player.getItemInHand(hand);
+            runtime.dispatchItemAction(
+                player.getId(),
+                Mc264Adapter.dimensionId(level),
+                pos.getX(), pos.getY(), pos.getZ(),
+                -1, 0, hand.ordinal(),
+                player.isShiftKeyDown(),
+                itemHash(),
+                stack != null ? stack.getCount() : 0,
+                stack,
+                true,
+                player.isCreative()
+            );
+        }
+        player.startUsingItem(hand);
+        return InteractionResult.CONSUME;
+    }
+
+    @Override
+    public void onUseTick(Level level, LivingEntity entity, ItemStack stack, int remainingUseDuration) {
+        super.onUseTick(level, entity, stack, remainingUseDuration);
+        Mc264ItemComponents.dispatchUseLifecycle(
+            runtime, level, entity, stack, itemHash(),
+            HostCoreRuntime.EV_FLAG_ITEM_USE_TICK, remainingUseDuration);
+    }
+
+    @Override
+    public boolean releaseUsing(ItemStack stack, Level level, LivingEntity entity, int timeLeft) {
+        boolean handled = Mc264ItemComponents.dispatchUseLifecycle(
+            runtime, level, entity, stack, itemHash(),
+            HostCoreRuntime.EV_FLAG_ITEM_RELEASE_USE, timeLeft);
+        return handled || super.releaseUsing(stack, level, entity, timeLeft);
     }
 
     /**

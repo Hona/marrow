@@ -75,8 +75,10 @@ pub const CONTAINER_SLOT_FLAG_HAS_BUNDLE: u16 = 1u16 << 3u16
 pub const CONTAINER_SLOT_FLAG_HAS_LOOT_TABLE: u16 = 1u16 << 4u16
 /// `ContainerSlot.flags` bit 5: stack carries `minecraft:tooltip_display` with `hide_tooltip = true`.
 pub const CONTAINER_SLOT_FLAG_HIDE_TOOLTIP: u16 = 1u16 << 5u16
+/// `ContainerSlot.flags` bit 6: child stack exceeded `ITEM_MAX_CONTAINER_DEPTH`, so `meta_id` is `META_ID_INVALID`.
+pub const CONTAINER_SLOT_FLAG_DEPTH_LIMITED: u16 = 1u16 << 6u16
 /// Bitmask of all defined `CONTAINER_SLOT_FLAG_*` bits.
-pub const CONTAINER_SLOT_FLAG_MASK: u16 = 0x003Fu16
+pub const CONTAINER_SLOT_FLAG_MASK: u16 = 0x007Fu16
 
 /// Fixed little-endian wire size in bytes of one serialized `ItemDamageResult` (`12` bytes).
 pub const ITEM_DAMAGE_RESULT_WIRE_BYTES: u64 = 12u64
