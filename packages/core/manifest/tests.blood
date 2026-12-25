@@ -2476,7 +2476,8 @@ test "EntityEvent extended hook parses, requires WorldWrite, round-trips, and wi
     assert unwired_host_ext_hooks(EXT_HOOK_ENTITY_EVENT, wire.MC_26_4_1) == 0u64
     assert unwired_host_ext_hooks(EXT_HOOK_ENTITY_EVENT, wire.MC_1_21_1) == EXT_HOOK_ENTITY_EVENT
     assert format_hooks_all(HOOK_SERVER_TICK, EXT_HOOK_ENTITY_EVENT) == "[.ServerTick, .EntityEvent]"
-    assert format_hooks_all(0u64, 1u64 << 4u64) == "[]"
+    assert format_hooks_all(0u64, EXT_HOOK_PORT_IO) == "[.PortIo]"
+    assert format_hooks_all(0u64, 1u64 << 5u64) == "[]"
 
     let m: ModManifest = parse_manifest(
         "Mod { id: \"mobs\", version: \"1.0.0\", side: .Server, caps: [.WorldWrite, .Hud], hooks: [.EntityEvent] }",
