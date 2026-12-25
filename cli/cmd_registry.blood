@@ -3588,13 +3588,17 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         upsert_locked_mod(mut lock, resolved[j])
         j += 1u64
     }
+    if !fs_mkdir_all(inst) {
+        cli_err_out(opts.as_json, "could not create instance directory '${inst}'")
+        return 1u8
+    }
+    let link_res: LinkInstanceResult = match link_instance(home, inst, lock.mc, lock.mods.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
     if save_lock(inst, lock) is .Err { error } {
         cli_err_out(opts.as_json, error)
         return 1u8
-    }
-    let linked: str = match link_prism_instance(home, inst, lock.mc, lock.mods.view_of()) {
-        .Ok { value } => move value,
-        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
     }
     print_plan_result_with_warnings(opts.as_json, "add", inst, false, plan, warnings.view_of())
     if !opts.as_json {
@@ -3603,7 +3607,7 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
             out_line("note: ${source_notes[ni]}")
             ni += 1u64
         }
-        out_line(linked)
+        out_line(link_res.message)
     }
     0u8
 }
@@ -3781,15 +3785,134 @@ priv fn play_planned_clot_paths(mods_dir: str, mods: [LockedStoreMod]) -> Vec<st
     out
 }
 
+/// Returns the best compatible `clot-<target>` layer in `layers` for `host_clot_kind` and `want_sdk_hash`.
+priv fn find_compat_clot_layer(
+    layers: [RegLayer],
+    host_clot_kind: Option<str>,
+    want_sdk_hash: u64,
+) -> Option<RegLayer> {
+    let selected: Vec<RegLayer> = select_layers_for_host(layers, "", host_clot_kind, want_sdk_hash)
+    let i: u64 = 0u64
+    while i < selected.len() {
+        if is_clot_layer_kind(selected[i].kind) {
+            return .Some(clone_reg_layer(selected[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Checks (and when `create` is true, creates) `dir` as a real, non-symlink, non-junction directory.
+/// Returns its canonicalized POSIX-normalized path.
+priv fn reg_check_or_create_real_dir(dir: str, create: bool) -> Result<str, str> needs { std.sys.Fs } {
+    if dir.len() == 0u64 {
+        return .Err("mods directory path cannot be empty")
+    }
+    let raw_parent: str = pparent(dir)
+    let parent: str = if raw_parent.len() == 0u64 { "." } else { raw_parent }
+    let leaf: str = pbase(dir)
+    if leaf.len() == 0u64 || leaf == "." || leaf == ".." {
+        return .Err("invalid mods directory path '${dir}'")
+    }
+    if create && !fs_exists(parent) {
+        if !fs_mkdir_all(parent) {
+            return .Err("could not create parent directory '${parent}'")
+        }
+    }
+    let parent_abs: str = parity_resolve_clean_path(parent)
+    let expected_abs: str = normalize_posix_path(pjoin(parent_abs, leaf))
+    match parity_lstat_res(dir) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                return .Err("refusing symlinked mods directory '${dir}'")
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                return .Err("mods path '${dir}' is not a regular directory")
+            }
+        },
+        .Err(kind) => {
+            if kind != std.sys.IoKind.NotFound {
+                return .Err("could not inspect mods directory '${dir}'")
+            }
+            if !create {
+                return .Err("mods directory not found: '${dir}'")
+            }
+            if !fs_mkdir_all(dir) {
+                return .Err("could not create mods directory '${dir}'")
+            }
+            match parity_lstat_res(dir) {
+                .Ok(st2) => {
+                    if st2.kind != std.sys.FileKind.Dir {
+                        return .Err("refusing non-directory mods path '${dir}'")
+                    }
+                },
+                .Err(_) => return .Err("could not inspect mods directory '${dir}'"),
+            }
+        },
+    }
+    let resolved_abs: str = parity_resolve_clean_path(dir)
+    if !parity_paths_equal(resolved_abs, expected_abs) {
+        return .Err("refusing redirected or junction mods directory '${dir}'")
+    }
+    .Ok(move resolved_abs)
+}
+
+/// Checks that `dst` (`<mods_abs>/<file_name>`) is either absent or a real, non-symlink,
+/// non-redirected regular file, returning its byte length when present.
+priv fn reg_check_staged_clot_target(mods_abs: str, dst: str, file_name: str) -> Result<Option<u64>, str> needs { std.sys.Fs } {
+    match parity_lstat_res(dst) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                return .Err("refusing symlinked .clot target '${dst}'")
+            }
+            if st.kind != std.sys.FileKind.File {
+                return .Err("refusing non-regular .clot target '${dst}'")
+            }
+            let expected: str = normalize_posix_path(pjoin(mods_abs, file_name))
+            if !parity_paths_equal(parity_resolve_clean_path(dst), expected) {
+                return .Err("refusing redirected .clot target '${dst}'")
+            }
+            .Ok(.Some(st.len))
+        },
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                .Ok(.None)
+            } else {
+                .Err("could not inspect '${dst}'")
+            }
+        },
+    }
+}
+
+priv fn reg_staged_clot_matches(mods_abs: str, dst: str, file_name: str, layer: RegLayer) -> Result<bool, str> needs { std.sys.Fs } {
+    let len_opt: Option<u64> = match reg_check_staged_clot_target(mods_abs, dst, file_name) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    if len_opt != .Some(layer.size) {
+        return .Ok(false)
+    }
+    match fs_read_bytes(dst) {
+        .Some(existing) => .Ok(verify_layer_bytes(layer, existing.view_of()) is .Ok),
+        .None => .Ok(false),
+    }
+}
+
 priv fn stage_play_clots(
     home: str,
     mods_dir: str,
     mods: [LockedStoreMod],
 ) -> Result<Vec<str>, str> needs { std.sys.Fs } {
-    if !fs_mkdir_all(mods_dir) {
-        return .Err("could not create mods directory '${mods_dir}'")
+    if mods.is_empty() {
+        return .Ok(Vec.new<str>())
     }
-    let staged: Vec<str> = Vec.with_capacity<str>(mods.len())
+    let mods_abs: str = match reg_check_or_create_real_dir(mods_dir, true) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    // Pass 1: validate every mod ID, destination path, and CAS source entry before writing.
+    let needs_write: Vec<bool> = Vec.with_capacity<bool>(mods.len())
+    let layers: Vec<RegLayer> = Vec.with_capacity<RegLayer>(mods.len())
     let i: u64 = 0u64
     while i < mods.len() {
         let mid: str = mods[i].id.clone()
@@ -3803,28 +3926,68 @@ priv fn stage_play_clots(
             .Ok { value } => move value,
             .Err { error } => return .Err(error),
         }
-        let dst: str = pjoin_os(mods_dir, "${mid}.clot")
-        let already_ok: bool = if reg_file_len(dst) == .Some(layer.size) {
-            match fs_read_bytes(dst) {
-                .Some(existing) => verify_layer_bytes(layer, existing.view_of()) is .Ok,
-                .None => false,
-            }
-        } else {
-            false
+        let file_name: str = "${mid}.clot"
+        let dst: str = pjoin_os(mods_dir, file_name)
+        let already_ok: bool = match reg_staged_clot_matches(mods_abs, dst, file_name, layer) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(move error),
         }
         if !already_ok {
-            let .Some(data) = fs_read_bytes(src) else {
-                return .Err("missing cached .clot layer for '${mid}@${mods[i].version}' at '${src}'")
+            match parity_lstat_res(src) {
+                .Ok(sst) => {
+                    if sst.kind != std.sys.FileKind.File {
+                        return .Err("${mid}: cached layer ${layer.blake3} at '${src}' is not a regular file (refusing tampered cache entry)")
+                    }
+                    if sst.len != layer.size {
+                        return .Err("${mid}: cached layer ${layer.blake3} is corrupt or tampered: size mismatch (expected ${layer.size}, got ${sst.len})")
+                    }
+                },
+                .Err(kind) => {
+                    if kind == std.sys.IoKind.NotFound {
+                        return .Err("missing cached .clot layer for '${mid}@${mods[i].version}' at '${src}' (run 'marrow sync' to fetch missing layers)")
+                    }
+                    return .Err("could not inspect cached .clot layer for '${mid}@${mods[i].version}' at '${src}'")
+                },
             }
-            if verify_layer_bytes(layer, data.view_of()) is .Err { error } {
-                return .Err("${mid}: ${error}")
+        }
+        needs_write.push(!already_ok)
+        layers.push(move layer)
+        i += 1u64
+    }
+    // Pass 2: strictly verify each needed CAS blob (BLAKE3 + .clot header/digest) and write atomically.
+    let staged: Vec<str> = Vec.with_capacity<str>(mods.len())
+    let j: u64 = 0u64
+    while j < mods.len() {
+        let mid: str = mods[j].id.clone()
+        let file_name: str = "${mid}.clot"
+        let dst: str = pjoin_os(mods_dir, file_name)
+        if needs_write[j] {
+            let data: Vec<u8> = match reg_verify_cached_layer_strict(home, layers[j]) {
+                .Ok { value: .Some(bytes) } => move bytes,
+                .Ok { value: .None } => {
+                    let src: str = match layer_store_path(home, layers[j].blake3) {
+                        .Ok { value } => move value,
+                        .Err { .. } => "",
+                    }
+                    return .Err("missing cached .clot layer for '${mid}@${mods[j].version}' at '${src}' (run 'marrow sync' to fetch missing layers)")
+                },
+                .Err { error } => return .Err("${mid}: ${error}"),
             }
-            if !fs_write_bytes(dst, data.view_of()) {
-                return .Err("failed to stage '${dst}'")
+            if reg_check_staged_clot_target(mods_abs, dst, file_name) is .Err { error } {
+                return .Err(move error)
+            }
+            let wrote: bool = try {
+                std.sys.Fs.write_atomic(dst, data.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wrote {
+                return .Err("failed to atomically stage '${dst}' (stop the running server or game if the file is in use)")
             }
         }
         staged.push(prism_fwd_slashes(prism_to_abs_path(dst)))
-        i += 1u64
+        j += 1u64
     }
     .Ok(move staged)
 }
@@ -4305,20 +4468,259 @@ priv fn clot_mod_ids(path: str) -> Vec<str> needs { std.sys.Fs } {
     ids
 }
 
-/// Stages the ready-built `mods` into a PrismLauncher instance made by `marrow install` and lists them
-/// in its `-Dmarrow.clot=` setting, after any `.clot` the player added by hand. Returns a line for the
-/// player. Other directories keep only the lockfile, which the Marrow launcher reads itself.
-priv fn link_prism_instance(home: str, inst: str, mc: str, mods: [LockedStoreMod]) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+priv struct LinkInstanceResult {
+    priv message: str
+    priv staged_clots: Vec<str>
+    priv clot_arg: str
+}
+
+priv fn reg_is_prism_like(inst: str) -> bool needs { std.sys.Fs } {
+    fs_exists(pjoin_os(inst, "instance.cfg")) || fs_exists(pjoin_os(inst, "mmc-pack.json"))
+}
+
+priv fn reg_has_server_marker(inst: str) -> bool needs { std.sys.Fs } {
+    fs_exists(pjoin_os(inst, "server.jar"))
+        || fs_exists(pjoin_os(inst, "server.properties"))
+        || fs_exists(pjoin_os(inst, "eula.txt"))
+}
+
+/// Returns `.Ok(true)` when a non-Prism directory should stage `<inst>/mods/<id>.clot`
+/// (either `<inst>/mods` already exists, such as after `marrow play --instance <dir>`,
+/// or `<inst>` holds a dedicated-server marker file). Fails closed if `<inst>/mods` is
+/// a symlink, junction, or non-directory.
+priv fn reg_should_stage_standalone_mods(inst: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if reg_is_prism_like(inst) {
+        return .Ok(false)
+    }
+    let mods_dir: str = pjoin_os(inst, "mods")
+    match parity_lstat_res(mods_dir) {
+        .Ok(_) => match reg_check_or_create_real_dir(mods_dir, false) {
+            .Ok { .. } => .Ok(true),
+            .Err { error } => .Err(move error),
+        },
+        .Err(kind) => {
+            if kind != std.sys.IoKind.NotFound {
+                return .Err("could not inspect mods directory '${mods_dir}'")
+            }
+            .Ok(reg_has_server_marker(inst))
+        },
+    }
+}
+
+/// Orders staged `.clot` paths dependencies-first using each image's embedded `MCAT`
+/// table (lexicographic tie-break by mod ID), keeping input order when no `MCAT`
+/// dependency edges exist between them.
+priv fn order_staged_clots_by_mcat_deps(ids: [str], paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let n: u64 = ids.len()
+    if n <= 1u64 || paths.len() != n {
+        return reg_clone_strs(paths)
+    }
+    let edges: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let i: u64 = 0u64
+    while i < n {
+        if fs_read_bytes(paths[i]) is .Some(raw) {
+            let rv: [u8] = raw.view_of()
+            if pack.verify_header(rv) is .Ok {
+                let s5: [u8] = pack.section_slice(rv, pack.SECT_BIN_TABLES)
+                if lookup_bin_subtable(s5, FOURCC_MCAT) is .Some((off, len)) {
+                    if off <= s5.len() && len <= s5.len() - off {
+                        if manifest.decode_mcat_v1(s5[off..(off + len)]) is .Ok(mcat) {
+                            let ri: u64 = 0u64
+                            while ri < mcat.records.len() {
+                                let di: u64 = 0u64
+                                while di < mcat.records[ri].deps.len() {
+                                    let dep_id: str = mcat.records[ri].deps[di].id
+                                    if !reg_is_sdk_dep_id(dep_id) {
+                                        if reg_find_id_idx(ids, dep_id) is .Some(v) {
+                                            if v != i {
+                                                edges.push((i, v))
+                                            }
+                                        }
+                                    }
+                                    di += 1u64
+                                }
+                                ri += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if edges.is_empty() {
+        return reg_clone_strs(paths)
+    }
+    match reg_topo_order_deps(ids, edges.view_of(), REG_MAX_DEP_DEPTH) {
+        .Ok { value: order } => {
+            let out: Vec<str> = Vec.with_capacity<str>(order.len())
+            let oi: u64 = 0u64
+            while oi < order.len() {
+                out.push(paths[order[oi]].clone())
+                oi += 1u64
+            }
+            out
+        },
+        .Err { .. } => reg_clone_strs(paths),
+    }
+}
+
+/// Returns locked mods (filtered by `filter` when non-empty) whose compatible host `.clot`
+/// is missing or does not match `<inst>/mods/<id>.clot` in a standalone staged directory.
+priv fn find_stale_standalone_clots(
+    inst: str,
+    mods: [LockedStoreMod],
+    filter: [str],
+    host_kind: Option<str>,
+    want_sdk_hash: u64,
+) -> Result<Vec<LockedStoreMod>, str> needs { std.sys.Fs } {
+    let should_stage: bool = match reg_should_stage_standalone_mods(inst) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    if !should_stage {
+        return .Ok(Vec.new<LockedStoreMod>())
+    }
+    let mods_dir: str = pjoin_os(inst, "mods")
+    let mods_abs_opt: Option<str> = match parity_lstat_res(mods_dir) {
+        .Ok(_) => match reg_check_or_create_real_dir(mods_dir, false) {
+            .Ok { value } => .Some(move value),
+            .Err { error } => return .Err(move error),
+        },
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                return .Err("could not inspect mods directory '${mods_dir}'")
+            }
+        },
+    }
+    let stale: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let mid: str = mods[i].id.clone()
+        let wanted: bool = filter.is_empty() || (reg_find_id_idx(filter, mid) is .Some(_))
+        if wanted {
+            if !is_safe_registry_id(mid) {
+                return .Err("invalid mod id '${mid}'")
+            }
+            if find_compat_clot_layer(mods[i].layers.view_of(), host_kind, want_sdk_hash) is .Some(layer) {
+                let matches: bool = match mods_abs_opt {
+                    .Some(mods_abs) => {
+                        let file_name: str = "${mid}.clot"
+                        let dst: str = pjoin_os(mods_dir, file_name)
+                        match reg_staged_clot_matches(mods_abs, dst, file_name, layer) {
+                            .Ok { value } => value,
+                            .Err { error } => return .Err(move error),
+                        }
+                    },
+                    .None => false,
+                }
+                if !matches {
+                    stale.push(LockedStoreMod {
+                        id: move mid
+                        version: mods[i].version.clone()
+                        needs_pc_access: mods[i].needs_pc_access
+                        layers: [move layer]
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(move stale)
+}
+
+/// Stages ready-built `mods` into `<inst>/mods/<id>.clot` for a standalone or dedicated-server
+/// directory (leaving unmanaged files untouched) and returns the full `-Dmarrow.clot=` line.
+priv fn link_standalone_instance(
+    home: str,
+    inst: str,
+    mods: [LockedStoreMod],
+) -> Result<LinkInstanceResult, str> needs { std.sys.Fs, std.sys.Env } {
+    let mods_dir: str = pjoin_os(inst, "mods")
+    let notes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ready: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
+    let ready_ids: Vec<str> = Vec.new<str>()
+    let host_kind: Option<str> = host_clot_layer_kind_for(host_os(), host_cpu())
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let m: LockedStoreMod = clone_locked_mod(mods[i])
+        m.layers = select_layers_for_host(mods[i].layers.view_of(), "", host_kind, marrow.SDK_SCHEMA_HASH)
+        i += 1u64
+        if play_find_clot_layer(m) is .None {
+            notes.push_str("\n  ${m.id}: not staged, no ready-built .clot for this computer")
+            continue
+        }
+        ready_ids.push(m.id.clone())
+        ready.push(move m)
+    }
+    if ready.is_empty() {
+        return .Ok(LinkInstanceResult {
+            message: "saved ${STORE_LOCK_FILENAME} in '${inst}'; no .clot files were staged in '${mods_dir}'${bytes_to_str_lossy(notes)}"
+            staged_clots: Vec.new<str>()
+            clot_arg: ""
+        })
+    }
+    // Validate the joined path list before writing any staged .clot file.
+    let planned: Vec<str> = play_planned_clot_paths(mods_dir, ready.view_of())
+    if join_clot_paths_for(planned.view_of(), is_win()) is .Err { error } {
+        return .Err(move error)
+    }
+    let staged_raw: Vec<str> = match stage_play_clots(home, mods_dir, ready.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let staged: Vec<str> = order_staged_clots_by_mcat_deps(ready_ids.view_of(), staged_raw.view_of())
+    let clot_arg: str = match join_clot_paths_for(staged.view_of(), is_win()) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let msg: str = "staged ${staged.len()} .clot file(s) in ${mods_dir}; restart the server or game to load changes\n  ${PRISM_CLOT_ARG_PREFIX}${clot_arg}${bytes_to_str_lossy(notes)}"
+    .Ok(LinkInstanceResult {
+        message: move msg
+        staged_clots: move staged
+        clot_arg: move clot_arg
+    })
+}
+
+/// Stages ready-built `mods` into `inst` when it is either:
+/// - a PrismLauncher instance made by `marrow install` (`<game>/marrow/mods/<id>.clot`,
+///   updating `-Dmarrow.clot=` in `instance.cfg` after any `.clot` added by hand), or
+/// - a standalone / dedicated-server directory with an existing `mods/` folder or
+///   server marker file (`<inst>/mods/<id>.clot`, printing the full `-Dmarrow.clot=` line).
+/// Unmanaged PrismLauncher directories and plain lockfile-only directories keep only the lockfile.
+priv fn link_instance(home: str, inst: str, mc: str, mods: [LockedStoreMod]) -> Result<LinkInstanceResult, str> needs { std.sys.Fs, std.sys.Env } {
     let cfg_path: str = pjoin_os(inst, "instance.cfg")
     let patch: Option<str> = fs_read_text(pjoin_os(pjoin_os(inst, "patches"), prism_patch_filename(mc)))
     let (.Some(patch_raw), .Some(cfg_raw)) = (patch, fs_read_text(cfg_path)) else {
-        return .Ok("saved ${STORE_LOCK_FILENAME} in '${inst}'; it is not a PrismLauncher instance made by `marrow install`, so no launch settings were changed")
+        if reg_is_prism_like(inst) {
+            return .Ok(LinkInstanceResult {
+                message: "saved ${STORE_LOCK_FILENAME} in '${inst}'; it is not a PrismLauncher instance made by `marrow install`, so no launch settings or .clot files were changed"
+                staged_clots: Vec.new<str>()
+                clot_arg: ""
+            })
+        }
+        let should_stage: bool = match reg_should_stage_standalone_mods(inst) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(move error),
+        }
+        if should_stage {
+            return link_standalone_instance(home, inst, mods)
+        }
+        let mods_dir: str = pjoin_os(inst, "mods")
+        return .Ok(LinkInstanceResult {
+            message: "saved ${STORE_LOCK_FILENAME} in '${inst}'; no .clot files were staged (not a PrismLauncher instance made by `marrow install`, and '${mods_dir}' does not exist; create it and run `marrow sync` to stage .clot files)"
+            staged_clots: Vec.new<str>()
+            clot_arg: ""
+        })
     }
     if patch_raw.contains(PRISM_CLOT_ARG_PREFIX) {
         return .Err("'${inst}' lists its mods in the component patch; re-run `marrow install --prism` without --patch-jvm-args")
     }
 
-    let mods_dir: str = pjoin_os(pjoin_os(pjoin_os(inst, play_prism_game_subdir(inst)), "marrow"), "mods")
+    let marrow_dir: str = pjoin_os(pjoin_os(inst, play_prism_game_subdir(inst)), "marrow")
+    let mods_dir: str = pjoin_os(marrow_dir, "mods")
     let planned: Vec<str> = play_planned_clot_paths(mods_dir, mods)
     let paths: Vec<str> = Vec.new<str>()
     let loaded: Set<str> = Set.new<str>()
@@ -4334,11 +4736,12 @@ priv fn link_prism_instance(home: str, inst: str, mc: str, mods: [LockedStoreMod
 
     let notes: std.bytes.Bytes = std.bytes.Bytes.new()
     let ready: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
+    let ready_ids: Vec<str> = Vec.new<str>()
     let host_kind: Option<str> = host_clot_layer_kind_for(host_os(), host_cpu())
     let i: u64 = 0u64
     while i < mods.len() {
         let m: LockedStoreMod = clone_locked_mod(mods[i])
-        m.layers = select_layers_for_host(mods[i].layers.view_of(), "", host_kind.clone(), marrow.SDK_SCHEMA_HASH)
+        m.layers = select_layers_for_host(mods[i].layers.view_of(), "", host_kind, marrow.SDK_SCHEMA_HASH)
         i += 1u64
         let .Some(layer) = play_find_clot_layer(m) else {
             notes.push_str("\n  ${m.id}: not linked, no ready-built .clot for this computer")
@@ -4354,15 +4757,21 @@ priv fn link_prism_instance(home: str, inst: str, mc: str, mods: [LockedStoreMod
             notes.push_str("\n  ${m.id}: not linked, the instance already loads it from your own .clot")
             continue
         }
+        ready_ids.push(m.id.clone())
         ready.push(move m)
     }
-    match stage_play_clots(home, mods_dir, ready.view_of()) {
-        .Ok { value } => {
-            for p in value {
-                paths.push(p.clone())
-            }
-        },
+    if !ready.is_empty() {
+        if reg_check_or_create_real_dir(marrow_dir, true) is .Err { error } {
+            return .Err(move error)
+        }
+    }
+    let staged_raw: Vec<str> = match stage_play_clots(home, mods_dir, ready.view_of()) {
+        .Ok { value } => move value,
         .Err { error } => return .Err(error),
+    }
+    let staged: Vec<str> = order_staged_clots_by_mcat_deps(ready_ids.view_of(), staged_raw.view_of())
+    for p in staged {
+        paths.push(p.clone())
     }
 
     let managed: Vec<str> = Vec.new<str>()
@@ -4371,6 +4780,7 @@ priv fn link_prism_instance(home: str, inst: str, mc: str, mods: [LockedStoreMod
             managed.push(tok.clone())
         }
     }
+    let clot_arg: str = ""
     if !paths.is_empty() {
         let clot_list: str = match join_clot_paths_for(paths.view_of(), is_win()) {
             .Ok { value } => move value,
@@ -4380,6 +4790,7 @@ priv fn link_prism_instance(home: str, inst: str, mc: str, mods: [LockedStoreMod
             return .Err("unsafe .clot path in '${clot_list}'")
         }
         managed.push("${PRISM_CLOT_ARG_PREFIX}${clot_list}")
+        clot_arg = move clot_list
     }
     let spec: PrismLaunchSpec = PrismLaunchSpec {
         mc_ver: mc.clone(), agent_jar: "", dll_path: "", metal_dylib_path: "", cli_path: "", clot_path: "", mvmap_path: "", game_dir: "",
@@ -4388,7 +4799,11 @@ priv fn link_prism_instance(home: str, inst: str, mc: str, mods: [LockedStoreMod
     if text != cfg_raw && !reg_write_text_atomic(cfg_path, text) {
         return .Err("could not write '${cfg_path}'")
     }
-    .Ok("linked ${ready.len()} mod(s) to '${inst}'; restart PrismLauncher if it is open${bytes_to_str_lossy(notes)}")
+    .Ok(LinkInstanceResult {
+        message: "linked ${ready.len()} mod(s) to '${inst}'; restart PrismLauncher if it is open${bytes_to_str_lossy(notes)}"
+        staged_clots: move staged
+        clot_arg: move clot_arg
+    })
 }
 
 priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
@@ -4535,13 +4950,13 @@ priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         cli_err_out(opts.as_json, error)
         return 1u8
     }
-    let linked: str = match link_prism_instance(home, inst, lock.mc, lock.mods.view_of()) {
+    let link_res: LinkInstanceResult = match link_instance(home, inst, lock.mc, lock.mods.view_of()) {
         .Ok { value } => move value,
         .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
     }
     print_plan_result(opts.as_json, "sync", inst, false, plan)
     if !opts.as_json {
-        out_line(linked)
+        out_line(link_res.message)
     }
     0u8
 }
@@ -4580,20 +4995,38 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             return 1u8
         }
     }
+    let host_kind: Option<str> = host_clot_layer_kind_for(host_os(), host_cpu())
+    let target_label: str = match host_kind {
+        .Some(hk) => hk.clone(),
+        .None => "clot-*",
+    }
     let updates: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
     let from_vers: Vec<str> = Vec.new<str>()
+    let reasons: Vec<str> = Vec.new<str>()
     let warnings: Vec<str> = Vec.new<str>()
+    let missing_clot_count: u64 = 0u64
     let i: u64 = 0u64
     while i < lock.mods.len() {
         let cur_id: str = lock.mods[i].id.clone()
         let cur_ver: str = lock.mods[i].version.clone()
         let wanted: bool = opts.positional.is_empty() || opts.positional.contains(cur_id)
         if wanted {
+            let cur_has_any_clot: bool = has_any_clot_layer(lock.mods[i].layers.view_of())
+            let cur_has_compat_clot: bool = find_compat_clot_layer(
+                lock.mods[i].layers.view_of(),
+                host_kind,
+                marrow.SDK_SCHEMA_HASH,
+            ) is .Some(_)
             match resolve_mod_spec_inner(home, opts.registry, cur_id, "", opts.offline, false) {
                 .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
                 .Ok { value } => {
-                    let is_upgrade: bool = is_newer_mod_version(value.locked.version, cur_ver)
+                    let cand_ver: str = value.locked.version.clone()
+                    let cand_has_clot: bool = play_find_clot_layer(value.locked) is .Some(_)
+                    let is_upgrade: bool = is_newer_mod_version(cand_ver, cur_ver)
+                    let is_same_ver: bool = cand_ver == cur_ver
+                    let is_clot_repair: bool = !is_upgrade && is_same_ver && !cur_has_compat_clot && cand_has_clot
                     let newer_skipped: Vec<SkippedModVersion> = Vec.new<SkippedModVersion>()
+                    let cur_skipped_reason: str = ""
                     let si: u64 = 0u64
                     while si < value.skipped.len() {
                         if is_newer_mod_version(value.skipped[si].version, cur_ver) {
@@ -4602,20 +5035,42 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
                                 version: value.skipped[si].version.clone()
                                 reason: value.skipped[si].reason.clone()
                             })
+                        } else if value.skipped[si].version == cur_ver && cur_skipped_reason.len() == 0u64 {
+                            cur_skipped_reason = value.skipped[si].reason.clone()
                         }
                         si += 1u64
                     }
                     if !newer_skipped.is_empty() {
                         let action_phrase: str = if is_upgrade {
-                            "picked ${value.locked.version}"
+                            "picked ${cand_ver}"
                         } else {
                             "keeping ${cur_ver}"
                         }
                         warnings.push(format_skipped_note(newer_skipped.view_of(), action_phrase))
                     }
                     if is_upgrade {
+                        if !cand_has_clot {
+                            warnings.push("mod '${cur_id}@${cand_ver}' is source-only (no prebuilt .clot layers); build from source with 'marrow fuse --compile'")
+                        }
                         from_vers.push(move cur_ver)
+                        reasons.push("upgrade")
                         updates.push(clone_locked_mod(value.locked))
+                    } else if is_clot_repair {
+                        let reason: str = if cur_has_any_clot { "incompatible_clot" } else { "missing_clot" }
+                        from_vers.push(move cur_ver)
+                        reasons.push(move reason)
+                        updates.push(clone_locked_mod(value.locked))
+                    } else if !cur_has_compat_clot {
+                        missing_clot_count += 1u64
+                        if value.source_only {
+                            warnings.push("mod '${cur_id}@${cur_ver}' has no prebuilt .clot layer (source-only); build from source with 'marrow fuse --compile'")
+                        } else if cur_skipped_reason.len() > 0u64 {
+                            warnings.push("mod '${cur_id}@${cur_ver}' has no compatible ${target_label} layer in ${STORE_LOCK_FILENAME} (newest compatible release is ${cand_ver}; not downgrading automatically): ${cur_skipped_reason} (or run 'marrow add ${cur_id}@${cand_ver}' to downgrade)")
+                        } else if cand_has_clot && !is_same_ver {
+                            warnings.push("mod '${cur_id}@${cur_ver}' has no compatible ${target_label} layer in ${STORE_LOCK_FILENAME} (newest compatible release is ${cand_ver}; not downgrading automatically); run 'marrow add ${cur_id}@${cand_ver}' to downgrade, or build from source with 'marrow fuse --compile'")
+                        } else {
+                            warnings.push("mod '${cur_id}@${cur_ver}' has no compatible ${target_label} layer in ${STORE_LOCK_FILENAME}; update Marrow or the mod, or build from source with 'marrow fuse --compile'")
+                        }
                     }
                 },
             }
@@ -4623,14 +5078,31 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         i += 1u64
     }
 
-    let linked: str = ""
+    let applied: bool = opts.apply && !opts.plan_only
+    let link_res: LinkInstanceResult = LinkInstanceResult {
+        message: ""
+        staged_clots: Vec.new<str>()
+        clot_arg: ""
+    }
+    let stale_staged_count: u64 = 0u64
+    let restaged_count: u64 = 0u64
     // Check-only by default: never auto-update without explicit `--apply`.
-    if opts.apply && !opts.plan_only && !updates.is_empty() {
+    if applied && !updates.is_empty() {
         if check_pc_access_gate(updates.view_of(), opts.allow_pc) is .Err { error } {
             cli_err_out(opts.as_json, error)
             return 1u8
         }
         let plan: InstallPlan = build_install_plan(home, updates.view_of())
+        let pi: u64 = 0u64
+        while pi < plan.items.len() {
+            if plan.items[pi].reused && is_clot_layer_kind(plan.items[pi].layer.kind) {
+                if reg_verify_cached_layer_strict(home, plan.items[pi].layer) is .Err { error } {
+                    cli_err_out(opts.as_json, "${plan.items[pi].mod_id}: ${error}")
+                    return 1u8
+                }
+            }
+            pi += 1u64
+        }
         if execute_plan_downloads(home, opts.registry, plan, opts.offline) is .Err { error } {
             cli_err_out(opts.as_json, error)
             return 1u8
@@ -4640,17 +5112,56 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             upsert_locked_mod(mut lock, updates[j])
             j += 1u64
         }
+        // Stage/link before writing marrow.lock.json so a staging failure never leaves the lock ahead of mods/.
+        match link_instance(home, inst, lock.mc, lock.mods.view_of()) {
+            .Ok { value } => { link_res = move value },
+            .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+        }
         if save_lock(inst, lock) is .Err { error } {
             cli_err_out(opts.as_json, error)
             return 1u8
         }
-        match link_prism_instance(home, inst, lock.mc, lock.mods.view_of()) {
-            .Ok { value } => { linked = move value },
+    } else if updates.is_empty() {
+        let stale: Vec<LockedStoreMod> = match find_stale_standalone_clots(
+            inst,
+            lock.mods.view_of(),
+            opts.positional.view_of(),
+            host_kind,
+            marrow.SDK_SCHEMA_HASH,
+        ) {
+            .Ok { value } => move value,
             .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+        }
+        stale_staged_count = stale.len()
+        if !stale.is_empty() {
+            if applied {
+                let splan: InstallPlan = build_install_plan(home, stale.view_of())
+                if splan.download_count > 0u64 {
+                    if check_pc_access_gate(stale.view_of(), opts.allow_pc) is .Err { error } {
+                        cli_err_out(opts.as_json, error)
+                        return 1u8
+                    }
+                    if execute_plan_downloads(home, opts.registry, splan, opts.offline) is .Err { error } {
+                        cli_err_out(opts.as_json, error)
+                        return 1u8
+                    }
+                }
+                match link_instance(home, inst, lock.mc, lock.mods.view_of()) {
+                    .Ok { value } => { link_res = move value },
+                    .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+                }
+                restaged_count = stale.len()
+            } else {
+                let mods_dir: str = pjoin_os(inst, "mods")
+                let si: u64 = 0u64
+                while si < stale.len() {
+                    warnings.push("staged .clot for '${stale[si].id}@${stale[si].version}' in '${mods_dir}' is missing or does not match ${STORE_LOCK_FILENAME}; re-run with --apply (or 'marrow sync') to stage it")
+                    si += 1u64
+                }
+            }
         }
     }
 
-    let applied: bool = opts.apply && !opts.plan_only
     if opts.as_json {
         let b: std.bytes.Bytes = std.bytes.Bytes.new()
         b.push_str("{\"ok\":true,\"applied\":")
@@ -4665,12 +5176,30 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             json_push_str(mut b, from_vers[k])
             b.push_str(",\"to\":")
             json_push_str(mut b, updates[k].version)
+            b.push_str(",\"reason\":")
+            json_push_str(mut b, reasons[k])
             b.push_str(",\"needs_pc_access\":")
             b.push_str(if updates[k].needs_pc_access { "true" } else { "false" })
             b.push_byte('}')
             k += 1u64
         }
         b.push_byte(']')
+        if !link_res.staged_clots.is_empty() {
+            b.push_str(",\"clot\":")
+            json_push_str(mut b, link_res.clot_arg)
+            b.push_str(",\"staged_clots\":[")
+            let ci: u64 = 0u64
+            while ci < link_res.staged_clots.len() {
+                if ci > 0u64 { b.push_byte(',') }
+                json_push_str(mut b, link_res.staged_clots[ci])
+                ci += 1u64
+            }
+            b.push_byte(']')
+        }
+        if restaged_count > 0u64 {
+            b.push_str(",\"restaged\":")
+            b.push_u64(restaged_count)
+        }
         reg_json_push_warnings(mut b, warnings.view_of())
         b.push_byte('}')
         out_line(bytes_to_str_lossy(b))
@@ -4680,11 +5209,33 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             out_line("note: ${warnings[wi]}")
             wi += 1u64
         }
-        out_line("everything is up to date")
+        if restaged_count > 0u64 {
+            out_line("re-staged ${restaged_count} out-of-date .clot file(s) to match ${STORE_LOCK_FILENAME}")
+            out_line(link_res.message)
+            if missing_clot_count > 0u64 {
+                out_line("no updates available (${missing_clot_count} mod(s) have no compatible .clot layer)")
+            }
+        } else if missing_clot_count > 0u64 && stale_staged_count > 0u64 {
+            out_line("no newer mod versions (${missing_clot_count} mod(s) have no compatible .clot layer; ${stale_staged_count} staged .clot file(s) out of sync with ${STORE_LOCK_FILENAME}, re-run with --apply)")
+        } else if stale_staged_count > 0u64 {
+            out_line("no newer mod versions (${stale_staged_count} staged .clot file(s) out of sync with ${STORE_LOCK_FILENAME}; re-run with --apply)")
+        } else if missing_clot_count > 0u64 {
+            out_line("no updates available (${missing_clot_count} mod(s) have no compatible .clot layer)")
+        } else {
+            out_line("everything is up to date")
+        }
     } else {
         let k: u64 = 0u64
         while k < updates.len() {
-            out_line("  ${updates[k].id}: ${from_vers[k]} -> ${updates[k].version}")
+            if reasons[k] == "missing_clot" {
+                let ck: str = if play_find_clot_layer(updates[k]) is .Some(l) { move l.kind } else { "${target_label}" }
+                out_line("  ${updates[k].id}: ${updates[k].version} (add missing ${ck} layer)")
+            } else if reasons[k] == "incompatible_clot" {
+                let ck: str = if play_find_clot_layer(updates[k]) is .Some(l) { move l.kind } else { "${target_label}" }
+                out_line("  ${updates[k].id}: ${updates[k].version} (replace incompatible .clot with ${ck} layer)")
+            } else {
+                out_line("  ${updates[k].id}: ${from_vers[k]} -> ${updates[k].version}")
+            }
             k += 1u64
         }
         let wi: u64 = 0u64
@@ -4694,7 +5245,7 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         }
         if applied {
             out_line("updated ${updates.len()} mod(s)")
-            out_line(linked)
+            out_line(link_res.message)
         } else {
             out_line("${updates.len()} update(s) available (re-run with --apply to install)")
         }
