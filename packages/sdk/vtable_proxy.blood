@@ -4001,7 +4001,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 return stack_handle_empty()
             }
             let rs: resource.ResourceStack = resource.Inventory.get(st.storage_ports[idx].inv, si)
-            StackHandle { key: rs.key, amount: rs.amount, aux_val: 0u64 }
+            StackHandle { key: rs.key, amount: rs.amount, aux_val: resource.key_meta_hash(rs.key).to_u64() }
         })
     }
     fn player_pos(player_id: u32) -> Vec3d {
