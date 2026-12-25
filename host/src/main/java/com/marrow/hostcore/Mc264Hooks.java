@@ -3203,7 +3203,18 @@ public final class Mc264Hooks {
             Hook.headVeto(
                 "submitBlockOutline",
                 "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V",
-                ADAPTER, "shouldSuppressBlockOutline", "()Z")
+                ADAPTER, "shouldSuppressBlockOutline", "()Z"),
+            // With the entities, so that translucent terrain is drawn over them. Before the features are prepared.
+            Hook.afterInvoke(
+                "submitFeatures",
+                "(Lnet/minecraft/client/renderer/state/level/LevelRenderState;Lnet/minecraft/client/renderer/SubmitNodeCollector;Z)V",
+                InvokeMatch.first(
+                    "net/minecraft/client/renderer/LevelRenderer",
+                    "submitEntities",
+                    "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/state/level/LevelRenderState;Lnet/minecraft/client/renderer/SubmitNodeCollector;)V"),
+                ADAPTER, "onSubmitEntities",
+                "(Lnet/minecraft/client/renderer/state/level/LevelRenderState;Lnet/minecraft/client/renderer/SubmitNodeCollector;)V",
+                Arg.aload(1), Arg.aload(2))
         )),
         Map.entry(CLS_LEVEL_EXTRACTOR, List.of(
             Hook.tail("extractVisibleEntities",

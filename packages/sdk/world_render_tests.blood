@@ -49,6 +49,11 @@ test "world_item, world_text, and ui_entity codecs roundtrip and validate zero-a
     assert !world_item_valid(bad_sn)
     let bad_fl: WorldItemInstance = inst; bad_fl.flags = 0x8000u16
     assert !world_item_valid(bad_fl)
+    let phase: WorldItemInstance = inst
+    phase.flags = WORLD_ITEM_FLAG_ENTITY_PHASE | WORLD_ITEM_FLAG_AUTO_LIGHT | WORLD_ITEM_FLAG_DEPTH_BIAS
+    assert wr_t_item_rt(phase) == .Some(phase)
+    let bad_ph: WorldItemInstance = phase; bad_ph.flags = WORLD_ITEM_FLAG_ENTITY_PHASE | WORLD_ITEM_FLAG_FLAT_LIGHT
+    assert !world_item_valid(bad_ph)
 
     let pool: [u8] = "12.5K"
     let tc: WorldTextCmd = WorldTextCmd {

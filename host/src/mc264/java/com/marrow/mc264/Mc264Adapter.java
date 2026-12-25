@@ -10745,6 +10745,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /** The level's entities are submitted and nothing is drawn yet: {@code WORLD_ITEM_FLAG_ENTITY_PHASE} items join them. */
+    public static void onSubmitEntities(
+        net.minecraft.client.renderer.state.level.LevelRenderState levelState,
+        net.minecraft.client.renderer.SubmitNodeCollector collector
+    ) {
+        Mc264Adapter ad = active;
+        Mc264WorldItemText wit = ad != null ? ad.worldItemText : null;
+        if (wit != null) {
+            wit.submitEntityPhaseItems(ad.client, ad.runtime, levelState.cameraRenderState, collector);
+        }
+    }
+
     /** The world is drawn and its depth is still there: mods draw into it now. */
     public static void onWorldPost(CameraRenderState camera, Matrix4f projection) {
         Mc264Adapter ad = active;

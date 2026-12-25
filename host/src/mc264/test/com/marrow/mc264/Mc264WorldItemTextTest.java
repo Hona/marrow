@@ -66,6 +66,16 @@ public final class Mc264WorldItemTextTest {
         check(n == 2 && w.size() == 1 && mh.size() == 1 && oh.isEmpty(), "decodeWorldItems splits spaces and skips invalid");
         check(w.get(0).metaId() == 7 && w.get(0).blockLight() == 13, "world item meta & light");
 
+        // ENTITY_PHASE is known, and refused together with the lighting it cannot have.
+        putItem(ib, 160, 0xCCCCL, 0, 8, WorldRenderCodec.SPACE_WORLD,
+            WorldRenderCodec.ITEM_FLAG_ENTITY_PHASE | WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT);
+        putItem(ib, 16, 0xAAAAL, 7, 6, WorldRenderCodec.SPACE_WORLD,
+            WorldRenderCodec.ITEM_FLAG_ENTITY_PHASE | WorldRenderCodec.ITEM_FLAG_FLAT_LIGHT);
+        w.clear();
+        mh.clear();
+        check(WorldRenderCodec.decodeWorldItems(ib, w, mh, oh) == 2 && w.size() == 1 && w.get(0).itemHash() == 0xCCCCL,
+            "decodeWorldItems accepts ENTITY_PHASE and skips ENTITY_PHASE | FLAT_LIGHT");
+
         // Reject malformed length.
         ib.putInt(4, 4);
         check(WorldRenderCodec.decodeWorldItems(ib, w, mh, oh) == -1, "reject bad item count framing");

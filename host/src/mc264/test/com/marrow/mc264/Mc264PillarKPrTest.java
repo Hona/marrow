@@ -583,8 +583,8 @@ public final class Mc264PillarKPrTest {
         putWorldItem(bb, 3, 0L, 42, 0);
         // 4: invalid metaId=-1 with BLOCK_STATE
         putWorldItem(bb, 4, 0L, -1, WorldRenderCodec.ITEM_FLAG_BLOCK_STATE);
-        // 5: invalid unknown flag bit 7
-        putWorldItem(bb, 5, 0xCAFEL, 0, 1 << 7);
+        // 5: invalid unknown flag bit 8
+        putWorldItem(bb, 5, 0xCAFEL, 0, 1 << 8);
 
         ArrayList<WorldItem> world = new ArrayList<>();
         ArrayList<WorldItem> main = new ArrayList<>();

@@ -2612,7 +2612,9 @@ pub shareable service Gpu {
     /// frame, rendered through Minecraft's `ItemModelResolver` and `FeatureRenderDispatcher` with full
     /// 2D sprite and 3D block support, `meta_id` tints/glint, depth testing, and world lighting.
     ///
-    /// Call from `on_world_render_instanced`. Returns the number of valid instances accepted within
+    /// Call from `on_world_render_instanced`, or from `on_frame_begin` with
+    /// `WORLD_ITEM_FLAG_ENTITY_PHASE` for items that must show through water and stained glass.
+    /// Returns the number of valid instances accepted within
     /// `WORLD_ITEM_MAX_PER_FRAME` (`4096`; `64` for `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`).
     fn world_item_draw(instances: [WorldItemInstance]) -> u32
     /// Queues crisp in-world 3D text commands backed by Minecraft's real `Font` (including Unicode,
