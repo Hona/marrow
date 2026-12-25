@@ -810,9 +810,9 @@ pub struct BoneUpload {
     pub mats_3x4: Vec<f32>
 }
 
-/// Recorded particle instance batch emitted via `Gpu.particles_draw`.
+/// Recorded particle instance batch emitted via `Gpu.particles_draw` or `Gpu.particles_draw_textured`.
 pub struct ParticleDrawBatch {
-    /// Blend mode selector (`0` alpha, `1` additive).
+    /// Blend mode selector (`0` cutout, `1` alpha, `2` additive; matches `particle.BLEND_*` and `PARTICLE_BLEND_*`).
     pub blend: u8
     /// Texture handle (`0` = built-in white texture).
     pub tex_id: u32

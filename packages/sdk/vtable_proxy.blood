@@ -4065,7 +4065,10 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn particles_draw(blend: u8, instances_32b: [u8]) -> bool {
-        if instances_32b.len() == 0u64 || (instances_32b.len() % 32u64) != 0u64 {
+        if !particle_blend_valid(blend)
+            || instances_32b.len() == 0u64
+            || (instances_32b.len() % PARTICLE_INSTANCE_BYTES) != 0u64
+        {
             return false
         }
         let copied: Vec<u8> = copy_slice_to_vec(instances_32b)
@@ -4993,7 +4996,10 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         items.len().to_u32()
     }
     fn particles_draw_textured(blend: u8, tex_id: u32, instances_32b: [u8]) -> bool {
-        if instances_32b.len() == 0u64 || (instances_32b.len() % 32u64) != 0u64 {
+        if !particle_blend_valid(blend)
+            || instances_32b.len() == 0u64
+            || (instances_32b.len() % PARTICLE_INSTANCE_BYTES) != 0u64
+        {
             return false
         }
         let copied: Vec<u8> = copy_slice_to_vec(instances_32b)

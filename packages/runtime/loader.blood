@@ -6671,7 +6671,10 @@ priv fn svc_dispatch_gpu(
         let .Some(len_u32) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
         if r.remaining() != len_u32.to_u64() { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(raw) = r.take(len_u32.to_u64()) else { return abi_vtable.SVC_ERR_BAD_ARG }
-        if raw.len() == 0u64 || (raw.len() % gpu.PARTICLE_INSTANCE_BYTES) != 0u64 {
+        if !marrow.particle_blend_valid(blend)
+            || raw.len() == 0u64
+            || (raw.len() % gpu.PARTICLE_INSTANCE_BYTES) != 0u64
+        {
             return svc_reply_bool(out_ptr, out_cap, false)
         }
         let copied: Vec<u8> = svc_copy_vec_from_slice(raw)

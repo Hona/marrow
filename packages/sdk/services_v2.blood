@@ -2369,7 +2369,11 @@ pub shareable service Gpu {
     fn mesh_draw_instanced(mesh_id: u32, instances: [MeshInstance])
     /// Uploads 3x4 row-major float bone matrices starting at `first_bone`; returns `true` if accepted.
     fn bones_upload(first_bone: u16, mats_3x4: [f32]) -> bool
-    /// Queues packed 32-byte particle instance records with blend mode `blend`; returns `true` if accepted.
+    /// Queues packed 32-byte particle instance records with blend mode `blend`
+    /// (`0` cutout, `1` alpha, `2` additive; matches `particle.BLEND_*` and `PARTICLE_BLEND_*`).
+    /// On `26.4.1` `MRHI`, `0` (cutout) and `1` (alpha) currently draw with `GPU_MAT_VFX_ALPHA`
+    /// and `2` (additive) draws with `GPU_MAT_VFX_ADDITIVE`. Returns `false` when `blend > 2`
+    /// or `instances_32b` is empty or not a multiple of 32 bytes.
     fn particles_draw(blend: u8, instances_32b: [u8]) -> bool
     /// Enables or disables a detached camera override at world pose `(x, y, z, yaw, pitch)`. Shows the local
     /// player unless the camera is inside them, and hides hand and in-block overlay. Ignores non-finite values
@@ -2679,7 +2683,10 @@ pub shareable service Gpu {
     /// `PARTICLE_FILTER_INTERCEPT` filter and returns the count written.
     fn poll_intercepted_particles(mut out: [InterceptedParticle]) -> u32
     /// Submits a batch of tightly packed 32-byte billboard particle instances bound to `tex_id`
-    /// (`0` selects the built-in white texture, matching `particles_draw`).
+    /// (`0` selects the built-in white texture, matching `particles_draw`). Uses the same
+    /// `blend` values as `particles_draw` (`0` cutout, `1` alpha, `2` additive; matches
+    /// `particle.BLEND_*` and `PARTICLE_BLEND_*`) and returns `false` when `blend > 2` or
+    /// `instances_32b` is empty or not a multiple of 32 bytes.
     fn particles_draw_textured(blend: u8, tex_id: u32, instances_32b: [u8]) -> bool
     /// Returns the exact per-frame camera world position and column-major 4x4 view/projection
     /// matrices (including `CameraOffset` roll, `bobHurt`, `bobView`, portal/nausea warp, and active

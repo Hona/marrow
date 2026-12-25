@@ -21,7 +21,7 @@ priv fn v2bt_all_particle_batches_additive(s: marrow.SimState) -> bool {
     }
     let i: u64 = 0u64
     while i < s.particle_draws.len() {
-        if s.particle_draws[i].blend != 1u8 || s.particle_draws[i].instances_32b.len() == 0u64 {
+        if s.particle_draws[i].blend != particle.BLEND_ADDITIVE || s.particle_draws[i].instances_32b.len() == 0u64 {
             return false
         }
         i += 1u64
@@ -47,9 +47,17 @@ priv fn v2bt_has_tree_id(s: marrow.SimState, target: str) -> bool {
     false
 }
 
-test "ember_v2_gpu_particle_blend_additive_is_1" {
-    assert GPU_PARTICLE_BLEND_ADDITIVE == 1u8
-    assert GPU_PARTICLE_BLEND_ADDITIVE != particle.BLEND_ADDITIVE
+test "ember_v2_gpu_particle_blend_matches_particle_constants" {
+    assert particle.BLEND_CUTOUT.to_u32() == marrow.PARTICLE_BLEND_CUTOUT
+    assert particle.BLEND_ALPHA.to_u32() == marrow.PARTICLE_BLEND_ALPHA
+    assert particle.BLEND_ADDITIVE.to_u32() == marrow.PARTICLE_BLEND_ADDITIVE
+    assert particle.BLEND_CUTOUT == 0u8
+    assert particle.BLEND_ALPHA == 1u8
+    assert particle.BLEND_ADDITIVE == 2u8
+    assert marrow.particle_blend_valid(particle.BLEND_CUTOUT)
+    assert marrow.particle_blend_valid(particle.BLEND_ALPHA)
+    assert marrow.particle_blend_valid(particle.BLEND_ADDITIVE)
+    assert !marrow.particle_blend_valid(3u8)
 
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer {
@@ -57,8 +65,8 @@ test "ember_v2_gpu_particle_blend_additive_is_1" {
         marrow.sim_close(move sim)
     }
 
-    // flush_ember_particles (via emit_ember_slash_particles) filters ParticlePool with
-    // particle.BLEND_ADDITIVE (2) and submits Gpu.particles_draw with blend 1 (additive).
+    // flush_ember_particles (via emit_ember_slash_particles) filters ParticlePool and
+    // submits Gpu.particles_draw with the same particle.BLEND_ADDITIVE (2) constant.
     let st: EmberV2State = EmberV2State.new()
     let origin: marrow.Vec3d = marrow.Vec3d { x: 1.0f64, y: 65.0f64, z: -2.0f64 }
     let cam_pos: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 66.0f64, z: -5.0f64 }

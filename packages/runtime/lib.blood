@@ -2080,22 +2080,22 @@ priv fn try_load_clot_bmod_post_init(mut core: RuntimeCore, slot: u32) needs { s
 priv fn append_particle_batches(mut core: RuntimeCore, batches: Vec<marrow.ParticleDrawBatch>) {
     let i: u64 = 0u64
     while i < batches.len() {
-        let blend: u8 = batches[i].blend
+        let blend: u32 = batches[i].blend.to_u32()
         let raw: [u8] = batches[i].instances_32b.view_of()
         let k: u64 = 0u64
-        if blend == 1u8 {
-            while k < raw.len() {
-                core.particle_additive.push(raw[k])
-                k += 1u64
-            }
-        } else if blend == 2u8 {
+        if blend == marrow.PARTICLE_BLEND_CUTOUT {
             while k < raw.len() {
                 core.particle_cutout.push(raw[k])
                 k += 1u64
             }
-        } else {
+        } else if blend == marrow.PARTICLE_BLEND_ALPHA {
             while k < raw.len() {
                 core.particle_alpha.push(raw[k])
+                k += 1u64
+            }
+        } else if blend == marrow.PARTICLE_BLEND_ADDITIVE {
+            while k < raw.len() {
+                core.particle_additive.push(raw[k])
                 k += 1u64
             }
         }

@@ -3853,3 +3853,171 @@ test "mrhi ui48 splits elevated layers above Ui.entity and Ui.block_scene only w
         }
     }
 }
+
+priv fn mrhi_t_make_particle_32b(blend: u8, tag: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    wire.put_u32_le(mut out, 0u64, 0.0f32.to_bits())
+    wire.put_u32_le(mut out, 4u64, 0.0f32.to_bits())
+    wire.put_u32_le(mut out, 8u64, (-4.0f32).to_bits())
+    wire.put_u32_le(mut out, 12u64, 0.5f32.to_bits())
+    wire.put_u32_le(mut out, 16u64, 0.0f32.to_bits())
+    wire.put_u32_le(mut out, 24u64, 0xFF20_2020u32)
+    out[29u64] = blend
+    out[30u64] = tag
+    out
+}
+
+test "mrhi particles_draw blend modes match PARTICLE_BLEND_* and reject out-of-range" {
+    // Canonical constant parity across SDK, engine/gpu, and MRHI pipeline handles.
+    assert marrow.PARTICLE_BLEND_CUTOUT == 0u32
+    assert marrow.PARTICLE_BLEND_ALPHA == 1u32
+    assert marrow.PARTICLE_BLEND_ADDITIVE == 2u32
+    assert marrow.PARTICLE_BLEND_CUTOUT == gpu.PARTICLE_BLEND_CUTOUT
+    assert marrow.PARTICLE_BLEND_ALPHA == gpu.PARTICLE_BLEND_ALPHA
+    assert marrow.PARTICLE_BLEND_ADDITIVE == gpu.PARTICLE_BLEND_ADDITIVE
+    assert marrow.GPU_MAT_VFX_ALPHA.to_u64() == rhi.MRHI_HANDLE_PIPE_VFX_ALPHA
+    assert marrow.GPU_MAT_VFX_ADDITIVE.to_u64() == rhi.MRHI_HANDLE_PIPE_VFX_ADDITIVE
+
+    assert mrhi_particle_blend_material(0u8) == .Some(marrow.GPU_MAT_VFX_ALPHA)
+    assert mrhi_particle_blend_material(1u8) == .Some(marrow.GPU_MAT_VFX_ALPHA)
+    assert mrhi_particle_blend_material(2u8) == .Some(marrow.GPU_MAT_VFX_ADDITIVE)
+    assert mrhi_particle_blend_material(3u8) is .None
+    assert mrhi_particle_blend_material(255u8) is .None
+
+    // Runtime vtable dispatch for OP_GPU_PARTICLES_DRAW and OP_GPU_PARTICLES_DRAW_TEXTURED.
+    provide { sys.SysC, RtC } {
+        let p_in: u64 = RtC.mrt_alloc_zero(64u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(8u64)
+        assert p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        let uh: u64 = rt_slot_new<ui.UiContext>(ui.UiContext.new())
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        let modes: [u8; 5] = [0u8, 1u8, 2u8, 3u8, 255u8]
+        let r1: [u8; 1] = [0u8; 1]
+        let mi: u64 = 0u64
+        while mi < modes.len() {
+            let bl: u8 = modes[mi]
+            let inst: Vec<u8> = mrhi_t_make_particle_32b(bl, bl)
+            let req: [u8; 40] = [0u8; 40]
+            req[0u64] = bl
+            wire.put_u32_le(mut req, 4u64, 32u32)
+            let k: u64 = 0u64
+            while k < 32u64 { req[8u64 + k] = inst[k]; k += 1u64 }
+            sys.SysC.msys_mem_write(p_in, req)
+            let rc: i32 = svc_dispatch_with_handles(
+                abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE,
+                0u64, 0u32, marrow.OP_GPU_PARTICLES_DRAW, p_in, 40u32, p_out, 1u32, uh, bh,
+            )
+            assert rc == 1i32
+            sys.SysC.msys_mem_copy(p_out, mut r1)
+            let want: u8 = if bl <= 2u8 { 1u8 } else { 0u8 }
+            assert r1[0u64] == want
+            mi += 1u64
+        }
+
+        let ti: u64 = 0u64
+        while ti < modes.len() {
+            let bl: u8 = modes[ti]
+            let inst: Vec<u8> = mrhi_t_make_particle_32b(bl, bl)
+            let req: [u8; 44] = [0u8; 44]
+            req[0u64] = bl
+            wire.put_u32_le(mut req, 4u64, 7u32)
+            wire.put_u32_le(mut req, 8u64, 32u32)
+            let k: u64 = 0u64
+            while k < 32u64 { req[12u64 + k] = inst[k]; k += 1u64 }
+            sys.SysC.msys_mem_write(p_in, req)
+            let rc: i32 = svc_dispatch_with_handles(
+                abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE,
+                0u64, 0u32, marrow.OP_GPU_PARTICLES_DRAW_TEXTURED, p_in, 44u32, p_out, 1u32, uh, bh,
+            )
+            assert rc == 1i32
+            sys.SysC.msys_mem_copy(p_out, mut r1)
+            let want: u8 = if bl <= 2u8 { 1u8 } else { 0u8 }
+            assert r1[0u64] == want
+            ti += 1u64
+        }
+
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        assert sl[0u64].sim.particle_draws.len() == 6u64
+        // Direct out-of-range batch injected into SimState is skipped rather than drawn as alpha.
+        sl[0u64].sim.particle_draws.push(marrow.ParticleDrawBatch {
+            blend: 99u8,
+            tex_id: 0u32,
+            instances_32b: mrhi_t_make_particle_32b(99u8, 0x99u8),
+        })
+        mrhi_fold_beams_and_particles(mut sl[0u64], 720i32, MRHI_EMIT_BUF_BYTES)
+        assert sl[0u64].sim.particle_draws.len() == 0u64
+        assert sl[0u64].sim.vfx.vfx_draws.len() == 6u64
+        // 0 = cutout (alpha pipeline on MRHI), 1 = alpha, 2 = additive.
+        assert sl[0u64].sim.vfx.vfx_draws[0u64].material_id == marrow.GPU_MAT_VFX_ALPHA
+        assert sl[0u64].sim.vfx.vfx_draws[0u64].tex_id == 0u32
+        assert sl[0u64].sim.vfx.vfx_draws[1u64].material_id == marrow.GPU_MAT_VFX_ALPHA
+        assert sl[0u64].sim.vfx.vfx_draws[1u64].tex_id == 0u32
+        assert sl[0u64].sim.vfx.vfx_draws[2u64].material_id == marrow.GPU_MAT_VFX_ADDITIVE
+        assert sl[0u64].sim.vfx.vfx_draws[2u64].tex_id == 0u32
+        assert sl[0u64].sim.vfx.vfx_draws[3u64].material_id == marrow.GPU_MAT_VFX_ALPHA
+        assert sl[0u64].sim.vfx.vfx_draws[3u64].tex_id == 7u32
+        assert sl[0u64].sim.vfx.vfx_draws[4u64].material_id == marrow.GPU_MAT_VFX_ALPHA
+        assert sl[0u64].sim.vfx.vfx_draws[4u64].tex_id == 7u32
+        assert sl[0u64].sim.vfx.vfx_draws[5u64].material_id == marrow.GPU_MAT_VFX_ADDITIVE
+        assert sl[0u64].sim.vfx.vfx_draws[5u64].tex_id == 7u32
+
+        // Verify the encoded MRHI stream binds PIPE_VFX_ALPHA, PIPE_VFX_ALPHA, PIPE_VFX_ADDITIVE.
+        let sbuf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+        let no_bones: Vec<marrow.BoneUpload> = Vec.new<marrow.BoneUpload>()
+        let no_meshes: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
+        let no_binds: Vec<marrow.MeshTexBind> = Vec.new<marrow.MeshTexBind>()
+        let empty_map: Map<u32, u32> = Map.new<u32, u32>()
+        let ready: Set<u32> = Set.new<u32>()
+        let _ = ready.insert(rhi.MRHI_NS_TEXTURE | 7u32)
+        let sn: u64 = build_mrhi_world_stream(
+            sl[0u64].sim.vfx, no_bones.view_of(), no_meshes.view_of(),
+            empty_map, empty_map, no_binds.view_of(), empty_map, ready,
+            1280u32, 720u32, 0.0f32, 0.0f32, mut sbuf,
+        )
+        assert sn > rhi.MRHI_HEADER_BYTES
+        let pipes: Vec<u64> = Vec.new<u64>()
+        let cur: u64 = rhi.MRHI_HEADER_BYTES
+        while cur < sn {
+            let op: u16 = wire.get_u16_le(sbuf, cur)
+            let plen: u64 = wire.get_u32_le(sbuf, cur + 4u64).to_u64()
+            if op == rhi.CMD_SET_PIPELINE { pipes.push(wire.get_u64_le(sbuf, cur + 8u64)) }
+            cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
+        }
+        assert pipes.len() == 6u64
+        assert pipes[0u64] == rhi.MRHI_HANDLE_PIPE_VFX_ALPHA
+        assert pipes[1u64] == rhi.MRHI_HANDLE_PIPE_VFX_ALPHA
+        assert pipes[2u64] == rhi.MRHI_HANDLE_PIPE_VFX_ADDITIVE
+        assert pipes[3u64] == rhi.MRHI_HANDLE_PIPE_VFX_ALPHA
+        assert pipes[4u64] == rhi.MRHI_HANDLE_PIPE_VFX_ALPHA
+        assert pipes[5u64] == rhi.MRHI_HANDLE_PIPE_VFX_ADDITIVE
+        rt_box_put<HostBridge>(bh, move bx)
+    }
+
+    // append_particle_batches routes 0 -> cutout, 1 -> alpha, 2 -> additive, and drops > 2.
+    let core: RuntimeCore = RuntimeCore.new()
+    let bad_only: Vec<marrow.ParticleDrawBatch> = Vec.new<marrow.ParticleDrawBatch>()
+    bad_only.push(marrow.ParticleDrawBatch { blend: 3u8, tex_id: 0u32, instances_32b: mrhi_t_make_particle_32b(3u8, 0x40u8) })
+    bad_only.push(marrow.ParticleDrawBatch { blend: 255u8, tex_id: 0u32, instances_32b: mrhi_t_make_particle_32b(255u8, 0x50u8) })
+    append_particle_batches(mut core, bad_only)
+    assert queued_particle_count(core) == 0u32
+    assert (core.active_hooks_mask & wire.HOOK_WORLD_RENDER_INSTANCED) == 0u64
+
+    let batches: Vec<marrow.ParticleDrawBatch> = Vec.new<marrow.ParticleDrawBatch>()
+    batches.push(marrow.ParticleDrawBatch { blend: 0u8, tex_id: 0u32, instances_32b: mrhi_t_make_particle_32b(0u8, 0x10u8) })
+    batches.push(marrow.ParticleDrawBatch { blend: 1u8, tex_id: 0u32, instances_32b: mrhi_t_make_particle_32b(1u8, 0x20u8) })
+    batches.push(marrow.ParticleDrawBatch { blend: 2u8, tex_id: 0u32, instances_32b: mrhi_t_make_particle_32b(2u8, 0x30u8) })
+    batches.push(marrow.ParticleDrawBatch { blend: 3u8, tex_id: 0u32, instances_32b: mrhi_t_make_particle_32b(3u8, 0x40u8) })
+    append_particle_batches(mut core, batches)
+    assert core.particle_cutout.len() == 32u64 && core.particle_cutout[30u64] == 0x10u8
+    assert core.particle_alpha.len() == 32u64 && core.particle_alpha[30u64] == 0x20u8
+    assert core.particle_additive.len() == 32u64 && core.particle_additive[30u64] == 0x30u8
+    assert queued_particle_count(core) == 3u32
+    assert (core.active_hooks_mask & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+}
