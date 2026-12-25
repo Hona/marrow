@@ -25,10 +25,10 @@ pub const MRHI_RES_BLOCK_MIMIC_CLEAR_BYTES: u64 = 16u64
 /// Compact per-slot mimic ownership/clear tracking stored on `LodBridgeState` (zero heap allocs).
 @derive(Copy)
 pub struct MimicBridgeState {
-    /// 256-bit mask of mod slots that have registered at least one mimic/material override.
-    pub touched_slots: [u64; 4]
-    /// 256-bit mask of mod slots waiting to flush `MRHI_RES_BLOCK_MIMIC_CLEAR`.
-    pub pending_clear_slots: [u64; 4]
+    /// 1024-bit mask of mod slots that have registered at least one mimic/material override.
+    pub touched_slots: [u64; 16]
+    /// 1024-bit mask of mod slots waiting to flush `MRHI_RES_BLOCK_MIMIC_CLEAR`.
+    pub pending_clear_slots: [u64; 16]
     /// `true` when an all-slots `MRHI_RES_BLOCK_MIMIC_CLEAR` is pending.
     pub pending_clear_all: bool
 }
@@ -37,15 +37,15 @@ pub struct MimicBridgeState {
 @budget(max_heap_allocs: 0)
 pub fn rt_mimic_state_new() -> MimicBridgeState {
     MimicBridgeState {
-        touched_slots: [0u64; 4],
-        pending_clear_slots: [0u64; 4],
+        touched_slots: [0u64; 16],
+        pending_clear_slots: [0u64; 16],
         pending_clear_all: false,
     }
 }
 
 @budget(max_heap_allocs: 0)
-priv fn mimic_mask_any(m: [u64; 4]) -> bool {
-    m[0u64] != 0u64 || m[1u64] != 0u64 || m[2u64] != 0u64 || m[3u64] != 0u64
+priv fn mimic_mask_any(m: [u64; 16]) -> bool {
+    rt_slot_mask_any(m)
 }
 
 @budget(max_heap_allocs: 0)
@@ -74,8 +74,8 @@ pub fn rt_mimic_clear_slot(mut st: MimicBridgeState, slot: u32) {
 @budget(max_heap_allocs: 0)
 pub fn rt_mimic_clear_all(mut st: MimicBridgeState, emit_host_clear: bool) {
     let had: bool = mimic_mask_any(st.touched_slots) || mimic_mask_any(st.pending_clear_slots) || st.pending_clear_all
-    st.touched_slots = [0u64; 4]
-    st.pending_clear_slots = [0u64; 4]
+    st.touched_slots = [0u64; 16]
+    st.pending_clear_slots = [0u64; 16]
     st.pending_clear_all = emit_host_clear && had
 }
 
@@ -89,14 +89,14 @@ pub fn rt_flush_pending_mimic(mut b: HostBridge) -> u64 needs { sys.SysC } {
         mimic_encode_clear(mut rec, 0xFFFF_FFFFu32)
         if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec) {
             b.lod.mimic.pending_clear_all = false
-            b.lod.mimic.pending_clear_slots = [0u64; 4]
+            b.lod.mimic.pending_clear_slots = [0u64; 16]
             return 1u64
         }
         return 0u64
     }
     let pushed: u64 = 0u64
     let w: u64 = 0u64
-    while w < 4u64 {
+    while w < MOD_SLOT_MASK_WORDS {
         let mask: u64 = b.lod.mimic.pending_clear_slots[w]
         if mask != 0u64 {
             let bit_i: u64 = 0u64

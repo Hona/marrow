@@ -171,7 +171,7 @@ public final class LodBridgeCodec {
     /** Sentinel {@code modSlot} carried by {@link #OP_CLEAR_ALL}. */
     public static final int ALL_SLOTS = 0xFFFF_FFFF;
     /** Maximum mod slot count (matches {@code MAX_MOD_SLOTS}). */
-    public static final int MAX_MOD_SLOTS = 256;
+    public static final int MAX_MOD_SLOTS = HostCoreRuntime.MAX_CLOT_SLOTS;
 
     /** Opaque LOD render pass. */
     public static final int PASS_OPAQUE = 0;

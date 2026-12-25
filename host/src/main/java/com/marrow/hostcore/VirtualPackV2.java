@@ -63,7 +63,7 @@ import java.util.function.BiConsumer;
  * snapshot.
  */
 public final class VirtualPackV2 {
-    /** Maximum number of mounted {@code .clot} slots ({@code 0..255}). */
+    /** Maximum number of mounted {@code .clot} slots ({@code 0..1023}). */
     public static final int MAX_SLOTS = HostCoreRuntime.MAX_CLOT_SLOTS;
 
     /** {@code .clot} section index for the sorted {@code xxh64} SoA asset index. */
@@ -1136,7 +1136,7 @@ public final class VirtualPackV2 {
 
     /**
      * Mounts raw immutable {@code SECT_ASSET_VFS} and {@code SECT_DATA_ARENA} byte arrays into
-     * {@code slot} ({@code 0..255}). Callers must not mutate the supplied arrays after mounting.
+     * {@code slot} ({@code 0..1023}). Callers must not mutate the supplied arrays after mounting.
      *
      * @throws IllegalArgumentException if {@code slot} is out of range, {@code assetVfs} is not a
      *                                  multiple of 32 bytes, or its {@code xxh64} column is not
@@ -1162,7 +1162,7 @@ public final class VirtualPackV2 {
 
     /**
      * Mounts immutable {@link OffHeapRegion} views of {@code SECT_ASSET_VFS} and
-     * {@code SECT_DATA_ARENA} into {@code slot} ({@code 0..255}).
+     * {@code SECT_DATA_ARENA} into {@code slot} ({@code 0..1023}).
      *
      * @throws IllegalArgumentException if {@code slot} is out of range, {@code assetVfs} size is
      *                                  not a multiple of 32 bytes or exceeds {@link #MAX_SECTION_BYTES},
@@ -1175,7 +1175,7 @@ public final class VirtualPackV2 {
     /**
      * Mounts immutable, already-verified {@link OffHeapRegion} views of {@code SECT_ASSET_VFS},
      * {@code SECT_DATA_ARENA}, and optional {@code SECT_CONTENT_DEFS} ({@code MCNT}) into
-     * {@code slot} ({@code 0..255}) without copying the asset VFS or data arena onto the Java heap.
+     * {@code slot} ({@code 0..1023}) without copying the asset VFS or data arena onto the Java heap.
      *
      * <p>When {@code onClose} is non-null, it is invoked once when the slot is replaced, unmounted
      * via {@link #unmountSlot(int)}, or cleared via {@link #clear()} / {@link #close()} (or
@@ -1340,7 +1340,7 @@ public final class VirtualPackV2 {
         }
     }
 
-    /** Unmounts {@code slot} ({@code 0..255}) and invalidates the cached namespace/path index. */
+    /** Unmounts {@code slot} ({@code 0..1023}) and invalidates the cached namespace/path index. */
     public void unmountSlot(int slot) {
         checkSlotIndex(slot);
         installSlot(slot, null);
@@ -1982,7 +1982,7 @@ public final class VirtualPackV2 {
         return s != null ? s.count : 0;
     }
 
-    /** Returns the number of currently mounted slots across {@code 0..255}. */
+    /** Returns the number of currently mounted slots across {@code 0..1023}. */
     public int mountedSlotCount() {
         return mountedSlots.length;
     }
@@ -1999,7 +1999,7 @@ public final class VirtualPackV2 {
     }
 
     /**
-     * Looks up a client resource ({@code assets/<namespace>/<path>}) across slots {@code 0..255}.
+     * Looks up a client resource ({@code assets/<namespace>/<path>}) across slots {@code 0..1023}.
      * Returns {@code null} if missing or if {@code namespace}/{@code path} fails validation.
      */
     public byte[] getResource(String namespace, String path) {
@@ -2008,7 +2008,7 @@ public final class VirtualPackV2 {
 
     /**
      * Looks up a resource in either {@code assets/} ({@code isServerData == false}) or
-     * {@code data/} ({@code isServerData == true}) across slots {@code 0..255} with slot-0
+     * {@code data/} ({@code isServerData == true}) across slots {@code 0..1023} with slot-0
      * precedence.
      *
      * <p>Within each slot for {@code assets/} lookups, resolution tries:
@@ -2412,7 +2412,7 @@ public final class VirtualPackV2 {
     }
 
     /**
-     * Looks up a raw VFS key directly across slots {@code 0..255} after validating with
+     * Looks up a raw VFS key directly across slots {@code 0..1023} after validating with
      * {@link #isSafeKey(String)}. Returns {@code null} if invalid or missing.
      */
     public byte[] getRaw(String key) {
@@ -2425,7 +2425,7 @@ public final class VirtualPackV2 {
 
     /**
      * Resolves a root resource (such as {@code "pack.mcmeta"} or {@code "sub", "ok.txt"})
-     * across slots {@code 0..255}. Every segment is validated with {@link #isSafeSegment(String)}.
+     * across slots {@code 0..1023}. Every segment is validated with {@link #isSafeSegment(String)}.
      * When {@code names} resolves to {@code "pack.mcmeta"} and no slot supplies non-empty
      * metadata, returns a defensive copy of the canonical synthesized {@code pack.mcmeta}.
      */
@@ -2472,7 +2472,7 @@ public final class VirtualPackV2 {
     /**
      * Returns an unmodifiable, deterministically sorted set of valid namespaces for either
      * client assets ({@code isServerData == false}) or server data ({@code isServerData == true})
-     * across all mounted slots {@code 0..255}.
+     * across all mounted slots {@code 0..1023}.
      */
     public Set<String> getNamespaces(boolean isServerData) {
         IndexSnapshot idx = ensureIndex();
@@ -2481,7 +2481,7 @@ public final class VirtualPackV2 {
 
     /**
      * Lists client ({@code assets/}) resources under {@code namespace} matching {@code prefix}
-     * in lexicographic order, deduplicated across slots {@code 0..255} with slot-0 payload
+     * in lexicographic order, deduplicated across slots {@code 0..1023} with slot-0 payload
      * precedence.
      */
     public void listResources(String namespace, String prefix, BiConsumer<String, byte[]> out) {
@@ -2491,7 +2491,7 @@ public final class VirtualPackV2 {
     /**
      * Lists resources in {@code assets/} ({@code isServerData == false}) or {@code data/}
      * ({@code isServerData == true}) under {@code namespace} matching {@code prefix} in
-     * lexicographic order, deduplicated across slots {@code 0..255} with slot-0 payload
+     * lexicographic order, deduplicated across slots {@code 0..1023} with slot-0 payload
      * precedence.
      *
      * <p>When {@code prefix} is {@code null} or empty, all resources in {@code namespace} are
@@ -3336,7 +3336,7 @@ public final class VirtualPackV2 {
             }
 
             // Merge data/<ns>/tags/**/*.json present in >= 2 sources (lowest to highest precedence:
-            // synthesized BlockBaseAssets/tool tags, then mounted slots 255..0 where slot 0 wins).
+            // synthesized BlockBaseAssets/tool tags, then mounted slots 1023..0 where slot 0 wins).
             // Single-source tags are never rewritten so their bytes stay identical.
             if (tagMultiSlots != null || collidingSynthTags != null) {
                 TreeSet<String> mergeKeys = new TreeSet<String>();
@@ -4495,7 +4495,7 @@ public final class VirtualPackV2 {
 
     /**
      * Merges {@code data/<ns>/tags/} JSON payloads ordered from lowest to highest precedence
-     * (synthesized defaults first, then mounted slots {@code 255..0} so slot 0 wins). Matches
+     * (synthesized defaults first, then mounted slots {@code 1023..0} so slot 0 wins). Matches
      * vanilla {@code TagLoader} stacking: a source with {@code "replace": true} clears earlier
      * entries and sets {@code "replace": true} on the merged payload. Duplicate entry IDs are
      * collapsed in deterministic first-seen order; {@code required: true} (string form) wins over

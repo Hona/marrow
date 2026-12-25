@@ -25,7 +25,7 @@ pub struct TraceEvent {
     pub ts_us: u64
     /// Span duration in microseconds.
     pub dur_us: u32
-    /// Mod slot index (`0..255`), or `TRACE_SLOT_HOST` (`0xFFFF`) for engine spans.
+    /// Mod slot index (`0..1023`), or `TRACE_SLOT_HOST` (`0xFFFF`) for engine spans.
     pub slot: u16
     /// Event category discriminant (`TRACE_KIND_*` or caller-defined).
     pub kind: u16

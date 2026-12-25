@@ -921,11 +921,11 @@ public final class Mc264RegistrySwapTest {
             check(Mc264RegistrySwap.parseMcnt(mbspRaw).hasMbsp(), "parseMcnt preserves MBSP header flag");
             boolean badSlotThrew = false;
             try {
-                Mc264RegistrySwap.querySlotContent(runtime, 256);
+                Mc264RegistrySwap.querySlotContent(runtime, HostCoreRuntime.MAX_CLOT_SLOTS);
             } catch (IllegalArgumentException expected) {
                 badSlotThrew = true;
             }
-            check(badSlotThrew, "querySlotContent rejects slot > 255");
+            check(badSlotThrew, "querySlotContent rejects slot >= MAX_CLOT_SLOTS (1024)");
             if (runtime.backend() == null || !runtime.backend().isBound()) {
                 boolean unboundThrew = false;
                 try {

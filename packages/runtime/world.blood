@@ -4817,7 +4817,7 @@ pub fn rtw_read_clot_section(mut b: HostBridge, section_id: u8, mut out: [u8]) -
     if probe {
         if !rtw_section_lens_valid(b) {
             b.section_lens = [0i64; 4]
-            b.section_len_gens = b.clot_gens
+            rt_copy_u64_vec(mut b.section_len_gens, b.clot_gens)
         } else if b.section_lens[sec - pack.SECT_CONTENT_DEFS] > 0i64 {
             return b.section_lens[sec - pack.SECT_CONTENT_DEFS]
         }
@@ -7540,7 +7540,7 @@ priv layer RuntimeData(h: u64): RtData needs { sys.SysC } {
         let b_bx92: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx92)
         let b_sl92: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx92)
-        let rc: i64 = clot_slots_recipe_count(b_sl92[0u64].clot_addrs, b_sl92[0u64].clot_lens, b_sl92[0u64].clot_gens)
+        let rc: i64 = clot_slots_recipe_count(b_sl92[0u64].clot_addrs.view_of(), b_sl92[0u64].clot_lens.view_of(), b_sl92[0u64].clot_gens.view_of())
         if rc >= 0i64 {
             return rc.to_u32()
         }
@@ -7555,9 +7555,9 @@ priv layer RuntimeData(h: u64): RtData needs { sys.SysC } {
         let b_sl93: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx93)
         if b_sl93[0u64].host_assets.has_locale_tag && !rt_loc_is_en_us(b_sl93[0u64].host_assets.locale_tag) {
             let arc: i64 = clot_slots_copy_locale_tag(
-                b_sl93[0u64].clot_addrs,
-                b_sl93[0u64].clot_lens,
-                b_sl93[0u64].clot_gens,
+                b_sl93[0u64].clot_addrs.view_of(),
+                b_sl93[0u64].clot_lens.view_of(),
+                b_sl93[0u64].clot_gens.view_of(),
                 b_sl93[0u64].host_assets.locale_tag,
                 true,
                 key_hash,
@@ -7574,7 +7574,7 @@ priv layer RuntimeData(h: u64): RtData needs { sys.SysC } {
         if hrc >= 0i64 {
             return hrc.to_u32()
         }
-        let rc: i64 = clot_slots_copy_locale(b_sl93[0u64].clot_addrs, b_sl93[0u64].clot_lens, b_sl93[0u64].clot_gens, key_hash, mut out)
+        let rc: i64 = clot_slots_copy_locale(b_sl93[0u64].clot_addrs.view_of(), b_sl93[0u64].clot_lens.view_of(), b_sl93[0u64].clot_gens.view_of(), key_hash, mut out)
         if rc >= 0i64 {
             return rc.to_u32()
         }
@@ -7593,7 +7593,7 @@ priv layer RuntimeData(h: u64): RtData needs { sys.SysC } {
         let b_bx94: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx94)
         let b_sl94: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx94)
-        let rc: i64 = clot_slots_copy_bin_subtable(b_sl94[0u64].clot_addrs, b_sl94[0u64].clot_lens, b_sl94[0u64].clot_gens, fourcc, mut out)
+        let rc: i64 = clot_slots_copy_bin_subtable(b_sl94[0u64].clot_addrs.view_of(), b_sl94[0u64].clot_lens.view_of(), b_sl94[0u64].clot_gens.view_of(), fourcc, mut out)
         if rc >= 0i64 {
             return rc
         }

@@ -66,10 +66,10 @@ pub struct DebugScreenState {
     pub current_key_event: Option<marrow.DebugKeyEvent>
     /// Deferred `on_init` entry registrations / fact updates awaiting `host_sync_call_fn`.
     pub pending_ops: Vec<PendingDebugSyncOp>
-    /// 256-bit mask of mod slots that registered at least one `DEBUG_SCREEN_ENTRY`.
-    pub active_entry_slots: [u64; 4]
-    /// 256-bit mask of mod slots awaiting `SYNC_OP_DEBUG_CLEAR_SLOT` on the next client flush.
-    pub pending_clear_slots: [u64; 4]
+    /// 1024-bit mask of mod slots that registered at least one `DEBUG_SCREEN_ENTRY`.
+    pub active_entry_slots: [u64; 16]
+    /// 1024-bit mask of mod slots awaiting `SYNC_OP_DEBUG_CLEAR_SLOT` on the next client flush.
+    pub pending_clear_slots: [u64; 16]
 }
 
 /// Constructs an empty `DebugScreenState`.
@@ -79,8 +79,8 @@ pub fn debug_screen_state_new() -> DebugScreenState {
         key_mailbox_len: 0u64,
         current_key_event: .None,
         pending_ops: Vec.new<PendingDebugSyncOp>(),
-        active_entry_slots: [0u64; 4],
-        pending_clear_slots: [0u64; 4],
+        active_entry_slots: [0u64; 16],
+        pending_clear_slots: [0u64; 16],
     }
 }
 
@@ -119,8 +119,8 @@ pub fn rt_debug_reset_shutdown(mut b: HostBridge) {
     b.debug_screen.key_mailbox_len = 0u64
     b.debug_screen.current_key_event = .None
     b.debug_screen.pending_ops.clear()
-    b.debug_screen.active_entry_slots = [0u64; 4]
-    b.debug_screen.pending_clear_slots = [0u64; 4]
+    b.debug_screen.active_entry_slots = [0u64; 16]
+    b.debug_screen.pending_clear_slots = [0u64; 16]
 }
 
 /// Flushes deferred `DEBUG_SCREEN_ENTRY` registrations/facts and quarantined-slot clears on the client thread.
@@ -130,15 +130,12 @@ pub fn rt_debug_flush_pending(mut b: HostBridge) needs { sys.SysC } {
     if fn_addr == 0u64 || b.is_server_hook || (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
         return
     }
-    let has_clears: bool = b.debug_screen.pending_clear_slots[0u64] != 0u64
-        || b.debug_screen.pending_clear_slots[1u64] != 0u64
-        || b.debug_screen.pending_clear_slots[2u64] != 0u64
-        || b.debug_screen.pending_clear_slots[3u64] != 0u64
+    let has_clears: bool = rt_slot_mask_any(b.debug_screen.pending_clear_slots)
     if has_clears {
         let req: [u8; 4] = [0u8; 4]
         let out: [u8; 1] = [0u8; 1]
         let w: u64 = 0u64
-        while w < 4u64 {
+        while w < MOD_SLOT_MASK_WORDS {
             let mask: u64 = b.debug_screen.pending_clear_slots[w]
             if mask != 0u64 {
                 let k: u64 = 0u64

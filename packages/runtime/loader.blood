@@ -1,6 +1,6 @@
 namespace runtime
 
-// Generic 256-slot `abi_vtable` dynamic `.bmod` loader, capability-checked
+// Generic 1024-slot `abi_vtable` dynamic `.bmod` loader, capability-checked
 // service dispatcher, `<game_dir>/mods/` directory scanner, and `.clot`
 // `SECT_BIN_TABLES` native payload extractor.
 
@@ -112,7 +112,7 @@ pub struct BmodSlot {
     pub granted_caps: u64
     /// Mod identifier hash (`xxh64(mod_id, 0)`) from `BmodHeader.mod_id_hash`.
     pub mod_id_hash: u64
-    /// Backing `msys_dyn_*` slot index (`0..255`) or `NO_DYN_SLOT`. Every reload moves the mod to
+    /// Backing `msys_dyn_*` slot index (`0..1023`) or `NO_DYN_SLOT`. Every reload moves the mod to
     /// another one, so never assume it equals the mod slot.
     pub dyn_slot: u32
     /// Library file the running module was loaded from.
@@ -146,9 +146,9 @@ pub struct FusedSiblingEntry {
     pub version: str = ""
 }
 
-/// 256-slot generic dynamic `.bmod` loader state.
+/// 1024-slot generic dynamic `.bmod` loader state.
 pub struct BmodLoader {
-    /// Fixed-length 256-slot descriptor table indexed by slot (`0..255`).
+    /// Fixed-length 1024-slot descriptor table indexed by slot (`0..1023`).
     pub slots: Vec<BmodSlot>
     /// Directory used by `msys_dyn_load_slot` for shadow-copied dynamic libraries.
     pub shadow_dir: str
@@ -166,17 +166,18 @@ pub struct BmodLoader {
     pub total_traps: u64
     /// Most recent human-readable loader diagnostic message.
     pub last_error: str
-    /// Contiguous fused child slot count owned by base slot `s` (`0` when not fused, else `N` spanning `s..s+N-1`).
-    pub sibling_count: [u16; 256]
-    /// 1-based owner base slot (`base + 1`) for a reserved fused sibling slot, or `0` when not a sibling slot.
-    pub parent_slot: [u16; 256]
-    /// `true` on the base slot of a fused pack whose header advertises `abi_vtable.BMOD_FN_DISPATCH_PER_SLOT`.
-    pub per_slot_dispatch: [bool; 256]
+    /// Contiguous fused child slot count owned by base slot `s` (`0` when not fused, else `N` spanning `s..s+N-1`; heap-backed).
+    pub sibling_count: Vec<u16>
+    /// 1-based owner base slot (`base + 1`) for a reserved fused sibling slot, or `0` when not a sibling slot (heap-backed).
+    pub parent_slot: Vec<u16>
+    /// `true` on the base slot of a fused pack whose header advertises `abi_vtable.BMOD_FN_DISPATCH_PER_SLOT` (heap-backed).
+    pub per_slot_dispatch: Vec<bool>
     /// Deduplicated labels of mods or packs whose most recent load attempt failed.
     pub failed_mod_ids: Vec<str>
     /// Flat CSR offset table (length `LOADER_HOOK_SLOTS + 1` when populated) indexing `hook_sub_slots` by hook bit `0..63`.
-    pub hook_sub_offsets: Vec<u16>
-    /// Flat CSR slot indices (`0..255`, strictly ascending per hook bit) for active, enabled, non-quarantined subscribers.
+    /// Stored as `u32` so full-pack subscriber counts (`64 * 1024 = 65536`) never overflow `u16`.
+    pub hook_sub_offsets: Vec<u32>
+    /// Flat CSR slot indices (`0..1023`, strictly ascending per hook bit) for active, enabled, non-quarantined subscribers.
     pub hook_sub_slots: Vec<u16>
     /// Snapshot of `active_hooks_mask` when `hook_sub_slots` was last rebuilt.
     pub hook_subs_mask: u64
@@ -218,7 +219,7 @@ pub fn bmod_slot_empty() -> BmodSlot {
     }
 }
 
-/// Constructs a `BmodLoader` pre-sized with `256` (`MAX_MOD_SLOTS`) empty slots.
+/// Constructs a `BmodLoader` pre-sized with `1024` (`MAX_MOD_SLOTS`) empty slots.
 pub fn BmodLoader.new() -> BmodLoader {
     let cap: u64 = MAX_MOD_SLOTS.to_u64()
     let slots: Vec<BmodSlot> = Vec.with_capacity<BmodSlot>(cap)
@@ -237,11 +238,11 @@ pub fn BmodLoader.new() -> BmodLoader {
         quarantined_count: 0u32,
         total_traps: 0u64,
         last_error: "",
-        sibling_count: [0u16; 256],
-        parent_slot: [0u16; 256],
-        per_slot_dispatch: [false; 256],
+        sibling_count: Vec.filled<u16>(cap, 0u16),
+        parent_slot: Vec.filled<u16>(cap, 0u16),
+        per_slot_dispatch: Vec.filled<bool>(cap, false),
         failed_mod_ids: Vec.new<str>(),
-        hook_sub_offsets: Vec.new<u16>(),
+        hook_sub_offsets: Vec.new<u32>(),
         hook_sub_slots: Vec.new<u16>(),
         hook_subs_mask: 0u64,
         hook_subs_quarantined: 0u32,
@@ -250,7 +251,7 @@ pub fn BmodLoader.new() -> BmodLoader {
     }
 }
 
-/// Constructs a `BmodLoader` with `256` empty slots and an explicit shadow-copy directory.
+/// Constructs a `BmodLoader` with `1024` empty slots and an explicit shadow-copy directory.
 pub fn BmodLoader.with_shadow_dir(shadow_dir: str) -> BmodLoader {
     let ldr: BmodLoader = BmodLoader.new()
     if shadow_dir.len() > 0u64 {
@@ -383,7 +384,7 @@ pub fn loader_active_audio_tick_count(ldr: BmodLoader) -> u32 {
 /// Rebuilds `ldr`'s flat CSR per-hook subscriber table (`hook_sub_offsets` and `hook_sub_slots`)
 /// in strictly ascending slot order while reusing existing buffer capacity.
 pub fn loader_rebuild_hook_subscribers(mut ldr: BmodLoader) {
-    let counts: [u16; 64] = [0u16; 64]
+    let counts: [u32; 64] = [0u32; 64]
     let n: u64 = ldr.slots.len()
     let cap_n: u64 = if n < MAX_MOD_SLOTS.to_u64() { n } else { MAX_MOD_SLOTS.to_u64() }
     let i: u64 = 0u64
@@ -392,7 +393,7 @@ pub fn loader_rebuild_hook_subscribers(mut ldr: BmodLoader) {
             let m: u64 = ldr.slots[i].hooks_mask & LOADER_HOOK_SLOTS_MASK
             while m != 0u64 {
                 let b: u64 = std.u64.trailing_zeros(m)
-                counts[b] += 1u16
+                counts[b] += 1u32
                 m = std.u64.clear_lowest(m)
             }
         }
@@ -400,8 +401,8 @@ pub fn loader_rebuild_hook_subscribers(mut ldr: BmodLoader) {
     }
     ldr.hook_sub_offsets.clear()
     ldr.hook_sub_offsets.reserve(LOADER_HOOK_SLOTS + 1u64)
-    let cursor: [u16; 64] = [0u16; 64]
-    let total: u16 = 0u16
+    let cursor: [u32; 64] = [0u32; 64]
+    let total: u32 = 0u32
     let h: u64 = 0u64
     while h < LOADER_HOOK_SLOTS {
         ldr.hook_sub_offsets.push(total)
@@ -429,7 +430,7 @@ pub fn loader_rebuild_hook_subscribers(mut ldr: BmodLoader) {
                     let b: u64 = std.u64.trailing_zeros(m)
                     let dst: u64 = cursor[b].to_u64()
                     ldr.hook_sub_slots[dst] = slot16
-                    cursor[b] += 1u16
+                    cursor[b] += 1u32
                     m = std.u64.clear_lowest(m)
                 }
             }
@@ -626,14 +627,14 @@ pub fn loader_slot_active_or_quarantined(ldr: BmodLoader, slot: u32) -> bool {
     ldr.slots[idx].active || ldr.slots[idx].quarantined
 }
 
-priv fn snapshot_clot_meta_owners() -> [u16; 256] needs { RtC } {
+priv fn snapshot_clot_meta_owners() -> Vec<u16> needs { RtC } {
     let ah: u64 = rt_gl_aux_handle()
     if ah == 0u64 {
-        return [RT_CLOT_META_NONE; 256]
+        return Vec.filled<u16>(MAX_MOD_SLOTS.to_u64(), RT_CLOT_META_NONE)
     }
     let aux_bx1: std.Box<RtGlAux> = rt_box_take<RtGlAux>(ah)
     let aux_sl1: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx1)
-    let owners: [u16; 256] = aux_sl1[0u64].clot_meta_owner
+    let owners: Vec<u16> = aux_sl1[0u64].clot_meta_owner.clone()
     rt_box_put<RtGlAux>(ah, move aux_bx1)
     owners
 }
@@ -658,7 +659,7 @@ priv fn clear_clot_meta_owner_range(base_slot: u32, start_off: u32, count: u32) 
     rt_box_put<RtGlAux>(ah, move aux_bx2)
 }
 
-priv fn loader_slot_is_occupied(ldr: BmodLoader, owners: [u16; 256], slot_idx: u64) -> bool {
+priv fn loader_slot_is_occupied(ldr: BmodLoader, owners: [u16], slot_idx: u64) -> bool {
     if slot_idx >= ldr.slots.len() || slot_idx >= MAX_MOD_SLOTS.to_u64() {
         return true
     }
@@ -684,7 +685,7 @@ priv fn loader_resolve_root_slot(ldr: BmodLoader, slot: u32) -> u32 {
 
 priv fn loader_sibling_tail_available(
     ldr: BmodLoader,
-    owners: [u16; 256],
+    owners: [u16],
     base_slot: u32,
     count: u64,
 ) -> bool {
@@ -717,7 +718,7 @@ priv fn loader_sibling_tail_available(
 
 priv fn loader_find_free_slot_run_inner(
     ldr: BmodLoader,
-    owners: [u16; 256],
+    owners: [u16],
     mod_ids: [str],
     count: u32,
 ) -> Option<u32> {
@@ -750,8 +751,54 @@ priv fn loader_find_free_slot_run_inner(
     .None
 }
 
+priv fn loader_slot_usage_stats(ldr: BmodLoader, owners: [u16], mod_ids: [str]) -> (u64, u64, u64) {
+    let n: u64 = std.num.min<u64>(ldr.slots.len(), MAX_MOD_SLOTS.to_u64())
+    let used: u64 = 0u64
+    let free: u64 = 0u64
+    let cur_run: u64 = 0u64
+    let best_run: u64 = 0u64
+    let i: u64 = BUILTIN_MOD_COUNT.to_u64()
+    while i < n {
+        let has_id: bool = i < mod_ids.len() && mod_ids[i].len() > 0u64
+        if !loader_slot_is_occupied(ldr, owners, i) && !has_id {
+            free += 1u64
+            cur_run += 1u64
+            if cur_run > best_run {
+                best_run = cur_run
+            }
+        } else {
+            used += 1u64
+            cur_run = 0u64
+        }
+        i += 1u64
+    }
+    (used, free, best_run)
+}
+
+priv fn loader_format_no_slot_run_error(ldr: BmodLoader, want: u32) -> str needs { RtC } {
+    let owners: Vec<u16> = snapshot_clot_meta_owners()
+    let bh: u64 = bridge_handle()
+    let (used, free, best_run): (u64, u64, u64) = if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let st: (u64, u64, u64) = loader_slot_usage_stats(ldr, owners, b_sl[0u64].mod_ids.view_of())
+        rt_box_put<HostBridge>(bh, move b_bx)
+        st
+    } else {
+        let empty: [str; 0] = []
+        loader_slot_usage_stats(ldr, owners, empty)
+    }
+    let want_u: u64 = want.to_u64()
+    if free < want_u {
+        let noun: str = if want == 1u32 { "slot" } else { "slots" }
+        "mod slots are full: need ${want} ${noun}, ${used}/${MAX_MOD_SLOTS} used, ${free} free (Marrow can load at most ${MAX_MOD_SLOTS} mods)"
+    } else {
+        "free mod slots are fragmented: need ${want} contiguous slots, ${used}/${MAX_MOD_SLOTS} used, ${free} free (largest contiguous run is ${best_run})"
+    }
+}
+
 priv fn loader_find_free_slot_run_live(ldr: BmodLoader, count: u32) -> Option<u32> needs { RtC } {
-    let owners: [u16; 256] = snapshot_clot_meta_owners()
+    let owners: Vec<u16> = snapshot_clot_meta_owners()
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
         let b_bx3: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -784,18 +831,18 @@ pub fn loader_slot_parent(ldr: BmodLoader, slot: u32) -> Option<u32> {
 /// active, quarantined, fused sibling/owner, and `RtGlAux.clot_meta_owner` slots, or
 /// `.None` if all dynamic slots are occupied.
 pub fn loader_find_free_slot(ldr: BmodLoader) -> Option<u32> needs { RtC } {
-    let owners: [u16; 256] = snapshot_clot_meta_owners()
+    let owners: Vec<u16> = snapshot_clot_meta_owners()
     let empty: [str; 0] = []
     loader_find_free_slot_run_inner(ldr, owners, empty, 1u32)
 }
 
 /// Returns the first contiguous `[base, base + count)` dynamic slot window at or above
-/// `BUILTIN_MOD_COUNT` within `MAX_MOD_SLOTS` (`256`), skipping active slots, quarantined
+/// `BUILTIN_MOD_COUNT` within `MAX_MOD_SLOTS` (`1024`), skipping active slots, quarantined
 /// slots, reserved fused sibling/owner slots (`parent_slot != 0` or `sibling_count != 0`),
 /// `RtGlAux.clot_meta_owner` slots, and populated `bridge.mod_ids` entries.
 /// Returns `.None` when `count == 0` or no contiguous window fits.
 pub fn loader_find_free_slot_run(ldr: BmodLoader, bridge: HostBridge, count: u32) -> Option<u32> needs { RtC } {
-    let owners: [u16; 256] = snapshot_clot_meta_owners()
+    let owners: Vec<u16> = snapshot_clot_meta_owners()
     loader_find_free_slot_run_inner(ldr, owners, bridge.mod_ids.view_of(), count)
 }
 
@@ -1148,7 +1195,7 @@ priv fn activate_fused_siblings_c_and_loader(
         let (_root, old_cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, base_slot)
         return (0u32, old_cnt)
     }
-    let owners: [u16; 256] = snapshot_clot_meta_owners()
+    let owners: Vec<u16> = snapshot_clot_meta_owners()
     if !loader_sibling_tail_available(ldr, owners, base_slot, n) {
         return (0u32, 0u32)
     }
@@ -1608,21 +1655,22 @@ priv fn fused_entries_svc_mask(mods: [FusedSiblingEntry]) -> u64 {
 
 // The slot's own index when it is free, so a mod alternates between two libraries across reloads.
 priv fn loader_spare_dyn_slot(ldr: BmodLoader, slot: u32) -> Option<u32> {
-    let used: [bool; 256] = [false; 256]
+    let used: [u64; 16] = [0u64; 16]
     let i: u64 = 0u64
     while i < ldr.slots.len() {
-        if ldr.slots[i].dyn_slot < MAX_MOD_SLOTS {
-            used[ldr.slots[i].dyn_slot.to_u64()] = true
+        let ds: u32 = ldr.slots[i].dyn_slot
+        if ds < MAX_MOD_SLOTS {
+            used = rt_slot_bit_set(used, ds)
         }
         i += 1u64
     }
-    if !used[slot.to_u64()] {
+    if slot < MAX_MOD_SLOTS && !rt_slot_bit_get(used, slot) {
         return .Some(slot)
     }
     let s: u32 = MAX_MOD_SLOTS
     while s > 0u32 {
         s -= 1u32
-        if !used[s.to_u64()] {
+        if !rt_slot_bit_get(used, s) {
             return .Some(s)
         }
     }
@@ -1986,7 +2034,7 @@ priv fn save_module_state_for_pack(
         let su: u64 = (root + k).to_u64()
         if ldr.slots[su].active && !ldr.slots[su].quarantined {
             let arg: u64 = abi_vtable.BMOD_DISPATCH_SLOT_TAG
-                | ((k.to_u64() & 0xFFu64) << abi_vtable.BMOD_DISPATCH_SLOT_SHIFT)
+                | ((k.to_u64() & abi_vtable.BMOD_DISPATCH_SLOT_MASK) << abi_vtable.BMOD_DISPATCH_SLOT_SHIFT)
                 | cap_eff
             trap_buf[0u64] = 0u8
             let rc: i64 = LoaderDyn.call(
@@ -2372,7 +2420,7 @@ priv fn install_module_ex(
         })
     }
     if mods.len() > 0u64 {
-        let owners: [u16; 256] = snapshot_clot_meta_owners()
+        let owners: Vec<u16> = snapshot_clot_meta_owners()
         if !loader_sibling_tail_available(ldr, owners, slot, mods.len()) {
             return .Err(BmodLoadError {
                 code: LOADER_ERR_INVALID,
@@ -2655,7 +2703,7 @@ priv fn reload_bmod_slot_with_dyn(
     )
 }
 
-/// Loads, validates, and initializes a `.bmod` shared library into explicit `slot` (`0..255`),
+/// Loads, validates, and initializes a `.bmod` shared library into explicit `slot` (`0..1023`),
 /// activating fused child sibling slots `slot + 0 .. slot + N - 1` (narrowed C-side `SVC_BIT_*`
 /// capabilities, `BMOD_SLOT_FLAG_ACTIVE`, and `HostBridge.mod_ids`) before `BMOD_OP_INIT` fires.
 ///
@@ -2685,7 +2733,7 @@ pub fn load_bmod_file_into_with_clot_siblings(
     }
 }
 
-/// Loads, validates, and initializes a `.bmod` shared library into explicit `slot` (`0..255`).
+/// Loads, validates, and initializes a `.bmod` shared library into explicit `slot` (`0..1023`).
 ///
 /// Steps: `msys_dyn_load_slot` -> `BMOD_OP_ABI_VER` (`== 1`) -> `BMOD_OP_EXPORT_VTBL`
 /// (88-byte `BmodHeader`) -> `abi_vtable.check_bmod_load` -> build 168-byte
@@ -2880,7 +2928,7 @@ pub fn dispatch_hook(
     }
 }
 
-/// Retires every active dynamic `.bmod` slot and resets the 256-slot loader table.
+/// Retires every active dynamic `.bmod` slot and resets the 1024-slot loader table.
 pub fn loader_shutdown_all(mut ldr: BmodLoader) needs { sys.SysC, RtC } {
     let n: u64 = ldr.slots.len()
     let has_jp: bool = job_pool_handle() != 0u64
@@ -2910,15 +2958,15 @@ pub fn loader_shutdown_all(mut ldr: BmodLoader) needs { sys.SysC, RtC } {
     ldr.hook_subs_quarantined = 0u32
     ldr.hook_subs_valid = true
     ldr.hook_subs_gen = std.u64.saturating_add(ldr.hook_subs_gen, 1u64)
-    ldr.sibling_count = [0u16; 256]
-    ldr.parent_slot = [0u16; 256]
-    ldr.per_slot_dispatch = [false; 256]
+    rt_fill_u16_vec(mut ldr.sibling_count, 0u16)
+    rt_fill_u16_vec(mut ldr.parent_slot, 0u16)
+    rt_fill_bool_vec(mut ldr.per_slot_dispatch, false)
     RtC.mrt_slot_caps_reset_all()
     reset_all_bridge_slot_states()
 }
 
 /// Retires every active dynamic `.bmod` slot through `LoaderDyn` (leaving mapped OS libraries
-/// loaded per `BLD-001`) and resets the 256-slot loader table and bridge slot states.
+/// loaded per `BLD-001`) and resets the 1024-slot loader table and bridge slot states.
 priv fn loader_shutdown_all_with_dyn(mut ldr: BmodLoader) needs { sys.SysC, RtC, LoaderDyn } {
     let n: u64 = ldr.slots.len()
     let has_jp: bool = job_pool_handle() != 0u64
@@ -2949,9 +2997,9 @@ priv fn loader_shutdown_all_with_dyn(mut ldr: BmodLoader) needs { sys.SysC, RtC,
     ldr.hook_subs_quarantined = 0u32
     ldr.hook_subs_valid = true
     ldr.hook_subs_gen = std.u64.saturating_add(ldr.hook_subs_gen, 1u64)
-    ldr.sibling_count = [0u16; 256]
-    ldr.parent_slot = [0u16; 256]
-    ldr.per_slot_dispatch = [false; 256]
+    rt_fill_u16_vec(mut ldr.sibling_count, 0u16)
+    rt_fill_u16_vec(mut ldr.parent_slot, 0u16)
+    rt_fill_bool_vec(mut ldr.per_slot_dispatch, false)
     RtC.mrt_slot_caps_reset_all()
     reset_all_bridge_slot_states()
 }
@@ -3384,35 +3432,50 @@ pub fn read_fused_siblings_from_clot_bytes(clot_bytes: [u8]) -> Vec<FusedSibling
     out
 }
 
+priv fn check_clot_mod_entry_count(
+    clot_slot: u32,
+    clot_addr: u64,
+    clot_len: u64,
+    clot_gen: u64,
+) -> Result<u32, str> needs { sys.SysC } {
+    if clot_addr == 0u64 || clot_len < CLOT_HEADER_AND_DIR {
+        return .Err("invalid SECT_MOD_TABLE")
+    }
+    let hdr: [u8; 320] = [0u8; 320]
+    if !rt_gl_aux_copy_slot_bytes(clot_slot, clot_addr, clot_gen, 0u64, mut hdr) {
+        return .Err("invalid SECT_MOD_TABLE")
+    }
+    if !pack.verify_header_only(hdr, clot_len) {
+        return .Err("invalid SECT_MOD_TABLE")
+    }
+    let dir_off: u64 = pack.HEADER_BYTES + pack.SECT_MOD_TABLE * CLOT_DIR_ENTRY_BYTES
+    let elem_count: u64 = wire.get_u32_le(hdr, dir_off + 4u64).to_u64()
+    let byte_len: u64 = wire.get_u64_le(hdr, dir_off + 8u64)
+    if elem_count == 0u64 && byte_len == 0u64 {
+        return .Ok(0u32)
+    }
+    if elem_count > std.u64.MAX / pack.MOD_ENTRY_BYTES || elem_count * pack.MOD_ENTRY_BYTES != byte_len {
+        return .Err("invalid SECT_MOD_TABLE")
+    }
+    if elem_count > MAX_MOD_SLOTS.to_u64() {
+        return .Err("this pack has ${elem_count} mods, Marrow can load at most ${MAX_MOD_SLOTS}")
+    }
+    .Ok(elem_count.to_u32())
+}
+
 /// Reads the validated `SECT_MOD_TABLE` element count from a mounted `.clot` slot without
 /// copying the full image. Returns `.Some(0)` when empty, or `.None` when stale, corrupt,
-/// or exceeding `MAX_MOD_SLOTS` (`256`).
+/// or exceeding `MAX_MOD_SLOTS` (`1024`).
 pub fn count_clot_mod_entries(
     clot_slot: u32,
     clot_addr: u64,
     clot_len: u64,
     clot_gen: u64,
 ) -> Option<u32> needs { sys.SysC } {
-    if clot_addr == 0u64 || clot_len < CLOT_HEADER_AND_DIR {
-        return .None
+    match check_clot_mod_entry_count(clot_slot, clot_addr, clot_len, clot_gen) {
+        .Ok { value } => .Some(value),
+        .Err { .. } => .None,
     }
-    let hdr: [u8; 320] = [0u8; 320]
-    if !rt_gl_aux_copy_slot_bytes(clot_slot, clot_addr, clot_gen, 0u64, mut hdr) {
-        return .None
-    }
-    if !pack.verify_header_only(hdr, clot_len) {
-        return .None
-    }
-    let dir_off: u64 = pack.HEADER_BYTES + pack.SECT_MOD_TABLE * CLOT_DIR_ENTRY_BYTES
-    let elem_count: u64 = wire.get_u32_le(hdr, dir_off + 4u64).to_u64()
-    let byte_len: u64 = wire.get_u64_le(hdr, dir_off + 8u64)
-    if elem_count == 0u64 && byte_len == 0u64 {
-        return .Some(0u32)
-    }
-    if elem_count > MAX_MOD_SLOTS.to_u64() || elem_count * pack.MOD_ENTRY_BYTES != byte_len {
-        return .None
-    }
-    .Some(elem_count.to_u32())
 }
 
 /// Streams `SECT_MOD_TABLE` entries (in table order) from a mounted `.clot` slot without
@@ -3459,9 +3522,12 @@ priv fn extract_and_load_clot_bmod_with_dyn(
     let .Some(cached_path) = extract_clot_bmod_from_region(addr, len, clot_slot, cache_dir) else {
         return LOADER_ERR_NOT_FOUND
     }
-    let .Some(mod_n) = count_clot_mod_entries(clot_slot, addr, len, gen) else {
-        ldr.last_error = "extract_and_load_clot_bmod: invalid or oversized SECT_MOD_TABLE"
-        return LOADER_ERR_INVALID
+    let mod_n: u32 = match check_clot_mod_entry_count(clot_slot, addr, len, gen) {
+        .Ok { value } => value,
+        .Err { error } => {
+            ldr.last_error = "extract_and_load_clot_bmod: ${error}"
+            return LOADER_ERR_INVALID
+        },
     }
     let siblings: Vec<FusedSiblingEntry> = if mod_n > 0u32 {
         read_fused_siblings_from_clot_slot(clot_slot, addr, len, gen)
@@ -3474,7 +3540,8 @@ priv fn extract_and_load_clot_bmod_with_dyn(
     }
     let run_len: u32 = if mod_n > 0u32 { mod_n } else { 1u32 }
     let .Some(base_slot) = loader_find_free_slot_run_live(ldr, run_len) else {
-        ldr.last_error = "extract_and_load_clot_bmod: no contiguous ${run_len}-slot run available"
+        let detail: str = loader_format_no_slot_run_error(ldr, run_len)
+        ldr.last_error = "extract_and_load_clot_bmod: ${detail}"
         return LOADER_ERR_INVALID
     }
     load_bmod_file_into_with_dyn(
@@ -3516,8 +3583,9 @@ priv fn reload_clot_into_slot_with_dyn(
     let .Some(cached_path) = extract_clot_bmod_from_region(clot_addr, clot_len, clot_slot, cache_dir) else {
         return .Err(BmodLoadError { code: LOADER_ERR_NOT_FOUND, msg: "reload_clot_into_slot: failed to extract embedded .bmod" })
     }
-    let .Some(mod_n) = count_clot_mod_entries(clot_slot, clot_addr, clot_len, clot_gen) else {
-        return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "reload_clot_into_slot: invalid or oversized SECT_MOD_TABLE" })
+    let mod_n: u32 = match check_clot_mod_entry_count(clot_slot, clot_addr, clot_len, clot_gen) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "reload_clot_into_slot: ${error}" }),
     }
     let siblings: Vec<FusedSiblingEntry> = if mod_n > 0u32 {
         read_fused_siblings_from_clot_slot(clot_slot, clot_addr, clot_len, clot_gen)
@@ -3552,7 +3620,7 @@ priv fn reload_clot_into_slot_with_dyn(
 // (with `run_len = count_clot_mod_entries(...) ?? 1`, or `load_bmod_file_into_with_clot_siblings`
 // directly if pre-selecting the base slot; `extract_and_load_clot_bmod` already performs both).
 
-/// Checks `SECT_BIN_TABLES` of mounted `clot_slot` (`0..255`) for `"BWIN"` / `"BMAC"` /
+/// Checks `SECT_BIN_TABLES` of mounted `clot_slot` (`0..1023`) for `"BWIN"` / `"BMAC"` /
 /// `"BLNX"` (or fallback `"BMOD"`), parses `SECT_MOD_TABLE`, reserves a contiguous
 /// sibling slot run, caches the extracted library under `cache_dir` (typically
 /// `<game_dir>/.marrow/cache/`), and loads it into `ldr` with sibling slots activated
@@ -5301,7 +5369,7 @@ priv fn svc_dispatch_assets(
         let empty: [u8; 0] = []
         let b_bx38: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl38: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx38)
-        let rc: i64 = clot_slots_copy_asset(b_sl38[0u64].clot_addrs, b_sl38[0u64].clot_lens, b_sl38[0u64].clot_gens, path_hash, mut empty)
+        let rc: i64 = clot_slots_copy_asset(b_sl38[0u64].clot_addrs.view_of(), b_sl38[0u64].clot_lens.view_of(), b_sl38[0u64].clot_gens.view_of(), path_hash, mut empty)
         let exists: bool = if rc >= 0i64 {
             true
         } else if rc == CLOT_COPY_STALE {
@@ -5524,9 +5592,9 @@ priv fn svc_lazy_load_ui_sprite(
     }
     let b_bx43: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl43: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx43)
-    let addrs: [u64; 256] = b_sl43[0u64].clot_addrs
-    let lens: [u64; 256] = b_sl43[0u64].clot_lens
-    let gens: [u64; 256] = b_sl43[0u64].clot_gens
+    let addrs: Vec<u64> = b_sl43[0u64].clot_addrs.clone()
+    let lens: Vec<u64> = b_sl43[0u64].clot_lens.clone()
+    let gens: Vec<u64> = b_sl43[0u64].clot_gens.clone()
     rt_box_put<HostBridge>(bh, move b_bx43)
 
     let has_slot: bool = false
@@ -10578,6 +10646,10 @@ priv fn queue_denial_logs(mut b: HostBridge) {
     b.has_unlogged_denials = false
     let slot: u32 = 0u32
     while slot < MAX_MOD_SLOTS {
+        if (b.denied_svcs[slot.to_u64()] & 0xFFFF_FFFFu64) == 0u64 {
+            slot += 1u32
+            continue
+        }
         let svc: u32 = 0u32
         while svc < abi_vtable.SVC_COUNT {
             let bit: u64 = 1u64 << svc

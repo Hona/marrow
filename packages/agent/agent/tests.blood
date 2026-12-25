@@ -499,8 +499,8 @@ test "record_mod_trap 3-in-60 sliding window, boundary, frame-0, and clear" {
     assert !is_mod_quarantined(srv, 3u32)
 
     // Out-of-range slot is safely ignored.
-    assert !record_mod_trap(mut srv, 256u32, 1u64, "bad", "oob")
-    assert !is_mod_quarantined(srv, 256u32)
+    assert !record_mod_trap(mut srv, 1024u32, 1u64, "bad", "oob")
+    assert !is_mod_quarantined(srv, 1024u32)
 
     // Clear resets quarantine and sliding window.
     clear_mod_quarantine(mut srv, 1u32)
@@ -539,7 +539,7 @@ test "note_loader_trap logs every trap and recompute_quarantined_count stays exa
     assert srv.logs[2u64].trap_msg == "boom 3" && srv.logs[2u64].quarantined
 
     // Out-of-range slot is ignored cleanly.
-    note_loader_trap(mut srv, 256u32, "oob", "ignored", true)
+    note_loader_trap(mut srv, 1024u32, "oob", "ignored", true)
     assert srv.traps.total_traps == 3u32 && srv.traps.quarantined_count == 1u32
 
     // Direct quarantine array mutations reconcile via recompute_quarantined_count.
@@ -816,7 +816,7 @@ test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"key\",\"code\":66,\"action\":\"hold\"}") == 400u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"click\",\"id\":\"\"}") == 400u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"slider\",\"id\":\"x\"}") == 400u16
-        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":256}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":1024}") == 400u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_toggle\",\"slot\":0}") == 400u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"clock\"}") == 400u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"clock\",\"mode\":\"warp\"}") == 400u16

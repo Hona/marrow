@@ -1213,8 +1213,8 @@ priv fn ensure_mod_meta_len(mut core: RuntimeCore, mut b: HostBridge, target_len
 
 priv fn find_free_clot_meta_slot(
     core: RuntimeCore,
-    owners: [u16; 256],
-    reserved: [bool; 256],
+    owners: [u16],
+    reserved: [u64; 16],
     mod_ids: [str],
     start: u32,
 ) -> Option<u32> {
@@ -1225,7 +1225,7 @@ priv fn find_free_clot_meta_slot(
             && (core.loader.slots[idx].active || core.loader.slots[idx].quarantined)
         let sib_busy: bool = core.loader.parent_slot[idx] != 0u16 || core.loader.sibling_count[idx] != 0u16
         let id_busy: bool = idx < mod_ids.len() && mod_ids[idx].len() > 0u64
-        if !loader_busy && !sib_busy && !id_busy && owners[idx] == RT_CLOT_META_NONE && !reserved[idx] {
+        if !loader_busy && !sib_busy && !id_busy && owners[idx] == RT_CLOT_META_NONE && !rt_slot_bit_get(reserved, s) {
             return .Some(s)
         }
         s += 1u32
@@ -1269,7 +1269,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
         s_clr += 1u32
     }
 
-    let reserved: [bool; 256] = [false; 256]
+    let reserved: [u64; 16] = [0u64; 16]
     let new_count: u32 = BUILTIN_MOD_COUNT
     let s_chk: u32 = BUILTIN_MOD_COUNT
     while s_chk < MAX_MOD_SLOTS {
@@ -1280,13 +1280,13 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
         let id_busy: bool = idx < b.mod_ids.len() && b.mod_ids[idx].len() > 0u64
         if loader_busy || sib_busy {
             if sib_busy {
-                reserved[idx] = true
+                reserved = rt_slot_bit_set(reserved, s_chk)
             }
             if s_chk + 1u32 > new_count {
                 new_count = s_chk + 1u32
             }
         } else if id_busy || (idx < b.mods.len() && b.mods[idx].slot == s_chk && b.mods[idx].id != "mod_${s_chk}") {
-            reserved[idx] = true
+            reserved = rt_slot_bit_set(reserved, s_chk)
             if s_chk + 1u32 > new_count {
                 new_count = s_chk + 1u32
             }
@@ -1397,7 +1397,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
             } else {
                 let .Some(target) = find_free_clot_meta_slot(
                     core,
-                    aux_sl4[0u64].clot_meta_owner,
+                    aux_sl4[0u64].clot_meta_owner.view_of(),
                     reserved,
                     b.mod_ids.view_of(),
                     next_hint,
@@ -1482,9 +1482,9 @@ priv fn sync_bridge_for_bmod_init(core: RuntimeCore) needs { sys.SysC, RtC } {
     }
     b_sl6[0u64].clot_addr = core.clot_addr
     b_sl6[0u64].clot_len = core.clot_len
-    b_sl6[0u64].clot_addrs = core.clot_addrs
-    b_sl6[0u64].clot_lens = core.clot_lens
-    b_sl6[0u64].clot_gens = core.clot_gens
+    rt_copy_u64_vec(mut b_sl6[0u64].clot_addrs, core.clot_addrs)
+    rt_copy_u64_vec(mut b_sl6[0u64].clot_lens, core.clot_lens)
+    rt_copy_u64_vec(mut b_sl6[0u64].clot_gens, core.clot_gens)
     let diag_addr: u64 = if core.diag_ring_addr != 0u64 {
         core.diag_ring_addr
     } else {
@@ -2299,9 +2299,9 @@ priv fn rt_unpack_pos64(pos64: u64) -> (i32, i32, i32) {
 }
 
 priv fn rt_resolve_block_hash(
-    clot_addrs: [u64; 256],
-    clot_lens: [u64; 256],
-    clot_gens: [u64; 256],
+    clot_addrs: [u64],
+    clot_lens: [u64],
+    clot_gens: [u64],
     def_id: u32,
 ) -> u64 needs { sys.SysC, RtC } {
     // Wire defId == 0 is reserved strictly for vanilla/unresolved blocks;
@@ -2322,9 +2322,9 @@ priv fn rt_resolve_block_hash(
             return h
         }
     }
-    b_sl9[0u64].clot_addrs = clot_addrs
-    b_sl9[0u64].clot_lens = clot_lens
-    b_sl9[0u64].clot_gens = clot_gens
+    rt_copy_u64_vec(mut b_sl9[0u64].clot_addrs, clot_addrs)
+    rt_copy_u64_vec(mut b_sl9[0u64].clot_lens, clot_lens)
+    rt_copy_u64_vec(mut b_sl9[0u64].clot_gens, clot_gens)
     sync_bridge_content_pack(mut b_sl9[0u64])
     let idx: u64 = raw_def_id.to_u64()
     if idx < b_sl9[0u64].block_hash_by_def_id.len() {
@@ -2354,9 +2354,9 @@ priv fn rt_decode_server_event(
     ev: wire.EventRecord,
     frame_bytes: [u8],
     player_entity: u64,
-    clot_addrs: [u64; 256],
-    clot_lens: [u64; 256],
-    clot_gens: [u64; 256],
+    clot_addrs: [u64],
+    clot_lens: [u64],
+    clot_gens: [u64],
 ) -> (u64, marrow.EventContext) needs { sys.SysC, RtC } {
     let ctx: marrow.EventContext = marrow.event_context_empty()
     let ent: u64 = if player_entity != 0u64 {
@@ -2847,7 +2847,7 @@ priv fn rt_begin_screen_mouse_state(ev: Option<marrow.ScreenMouseEvent>) needs {
     }
     b_sl[0u64].current_screen_mouse_event = ev
     b_sl[0u64].menu_continue_requested = false
-    b_sl[0u64].menu_continue_slots = [0u64; 4]
+    b_sl[0u64].menu_continue_slots = [0u64; 16]
     rt_box_put<HostBridge>(bh, move b_bx)
 }
 
@@ -2876,7 +2876,7 @@ priv fn rt_clear_screen_mouse_state() -> bool needs { sys.SysC, RtC } {
     let want_cont: bool = b_sl[0u64].menu_continue_requested
     b_sl[0u64].current_screen_mouse_event = .None
     b_sl[0u64].menu_continue_requested = false
-    b_sl[0u64].menu_continue_slots = [0u64; 4]
+    b_sl[0u64].menu_continue_slots = [0u64; 16]
     let addr: u64 = b_sl[0u64].screen_mouse_mailbox_addr
     let cap: u64 = b_sl[0u64].screen_mouse_mailbox_len
     rt_box_put<HostBridge>(bh, move b_bx)
@@ -4274,9 +4274,9 @@ priv fn sync_bridge_from_core(
     let _unread: u32 = rt_net_drop_unread(mut b_sl21[0u64])
     b_sl21[0u64].clot_addr = core.clot_addr
     b_sl21[0u64].clot_len = core.clot_len
-    b_sl21[0u64].clot_addrs = core.clot_addrs
-    b_sl21[0u64].clot_lens = core.clot_lens
-    b_sl21[0u64].clot_gens = core.clot_gens
+    rt_copy_u64_vec(mut b_sl21[0u64].clot_addrs, core.clot_addrs)
+    rt_copy_u64_vec(mut b_sl21[0u64].clot_lens, core.clot_lens)
+    rt_copy_u64_vec(mut b_sl21[0u64].clot_gens, core.clot_gens)
     let keep_primary_fa: u64 = if is_server && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
         core.frame_addr
     } else {
@@ -4400,7 +4400,7 @@ priv fn rt_save_ui_clip_scope_hud() -> (ui.ClipScope, u64, u64) needs { RtC } {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn rt_slot_bit_get(mask: [u64; 4], slot: u32) -> bool {
+priv fn rt_slot_bit_get(mask: [u64; 16], slot: u32) -> bool {
     if slot >= MAX_MOD_SLOTS {
         return false
     }
@@ -4409,8 +4409,8 @@ priv fn rt_slot_bit_get(mask: [u64; 4], slot: u32) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn rt_slot_bit_set(mask: [u64; 4], slot: u32) -> [u64; 4] {
-    let out: [u64; 4] = mask
+priv fn rt_slot_bit_set(mask: [u64; 16], slot: u32) -> [u64; 16] {
+    let out: [u64; 16] = mask
     if slot < MAX_MOD_SLOTS {
         let s: u64 = slot.to_u64()
         let wi: u64 = s >> 6u64
@@ -4420,8 +4420,15 @@ priv fn rt_slot_bit_set(mask: [u64; 4], slot: u32) -> [u64; 4] {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn rt_slot_mask_any(mask: [u64; 4]) -> bool {
-    (mask[0u64] | mask[1u64] | mask[2u64] | mask[3u64]) != 0u64
+priv fn rt_slot_mask_any(mask: [u64; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < MOD_SLOT_MASK_WORDS {
+        if mask[i] != 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 @budget(max_heap_allocs: 0)
@@ -6598,7 +6605,7 @@ priv fn dispatch_dynamic_mods_mode(
 ) -> u32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
     let is_hud_2d: bool = hook_bit == wire.HOOK_HUD_2D
     if is_hud_2d {
-        core.hud_popover_slots = [0u64; 4]
+        core.hud_popover_slots = [0u64; 16]
         core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
     }
     if hook_bit == 0u64 || (core.loader.active_hooks_mask & hook_bit) == 0u64 {
@@ -6618,7 +6625,7 @@ priv fn dispatch_dynamic_mods_mode(
     let cap_tap_tick: [u64; 8] = if has_cap_mask { core.focused_captured_taps_tick } else { [0u64; 8] }
     let cap_tap_frame: [u64; 8] = if has_cap_mask { core.focused_captured_taps_frame } else { [0u64; 8] }
     let cap_owner: u32 = core.focused_capture_slot
-    let pop_mask: [u64; 4] = if is_input && !focused_only { core.hud_popover_slots } else { [0u64; 4] }
+    let pop_mask: [u64; 16] = if is_input && !focused_only { core.hud_popover_slots } else { [0u64; 16] }
     let has_pop_prio: bool = is_input && !focused_only && rt_slot_mask_any(pop_mask)
     let use_prio: bool = focus_slot != NO_ACTIVE_MOD_SLOT || has_pop_prio
     let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_bit, frame_addr)
@@ -6886,7 +6893,7 @@ priv struct RtDynCursor {
     pub focus_slot: u32
     pub has_pop_prio: bool
     pub use_prio: bool
-    pub pop_mask: [u64; 4]
+    pub pop_mask: [u64; 16]
     pub use_csr: bool
     pub hook_idx: u64
     pub sub_start: u64
@@ -6990,7 +6997,7 @@ priv fn rt_dyn_init_boxed(
     let is_hud_2d: bool = hook_bit == wire.HOOK_HUD_2D
     let is_srv_hook: bool = rt_is_server_domain_hook(hook_bit)
     if is_hud_2d {
-        core_sl[0u64].hud_popover_slots = [0u64; 4]
+        core_sl[0u64].hud_popover_slots = [0u64; 16]
         core_sl[0u64].hud_focus_slot = NO_ACTIVE_MOD_SLOT
     }
     let empty: RtDynCursor = RtDynCursor {
@@ -7004,7 +7011,7 @@ priv fn rt_dyn_init_boxed(
         focus_slot: NO_ACTIVE_MOD_SLOT,
         has_pop_prio: false,
         use_prio: false,
-        pop_mask: [0u64; 4],
+        pop_mask: [0u64; 16],
         use_csr: false,
         hook_idx: 0u64,
         sub_start: 0u64,
@@ -7038,7 +7045,7 @@ priv fn rt_dyn_init_boxed(
         cap_tap_tick = core_sl[0u64].focused_captured_taps_tick
         cap_tap_frame = core_sl[0u64].focused_captured_taps_frame
     }
-    let pop_mask: [u64; 4] = if is_input && !focused_only { core_sl[0u64].hud_popover_slots } else { [0u64; 4] }
+    let pop_mask: [u64; 16] = if is_input && !focused_only { core_sl[0u64].hud_popover_slots } else { [0u64; 16] }
     let has_pop_prio: bool = is_input && !focused_only && rt_slot_mask_any(pop_mask)
     let use_prio: bool = focus_slot != NO_ACTIVE_MOD_SLOT || has_pop_prio
     let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_bit, frame_addr)
@@ -7548,11 +7555,11 @@ priv fn dispatch_dynamic_ext_mods_with(
     let trap_buf: [u8; 256] = [0u8; 256]
     rt_ensure_active_dyn_slots(mut core)
     let an: u64 = core.active_dyn_slots.len()
-    let ext_order: [u16; 256] = [0u16; 256]
-    let ext_ranks: [u32; 256] = [0u32; 256]
+    let ext_order: [u16; 1024] = [0u16; 1024]
+    let ext_ranks: [u32; 1024] = [0u32; 1024]
     let ext_n: u64 = 0u64
     let ci: u64 = 0u64
-    while ci < an && ext_n < 256u64 {
+    while ci < an && ext_n < MAX_MOD_SLOTS.to_u64() {
         let cs: u32 = core.active_dyn_slots[ci]
         let cl: u64 = cs.to_u64()
         if cl < core.loader.slots.len()
@@ -8658,8 +8665,8 @@ priv fn vfs_sprite_alias_hash(raw: [u8]) -> Option<u64> {
 
 priv fn atlas_cache_lookup_vfs_alias(
     mut cache: SlotAtlasCache,
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     sprite_key: u64,
 ) -> Option<u64> needs { sys.SysC } {
     if sprite_key == 0u64 {
@@ -9011,13 +9018,14 @@ priv fn atlas_ensure_slot_page(
 
 priv fn atlas_cache_read_sprite(
     mut cache: SlotAtlasCache,
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     vfs_path: str,
 ) -> Option<image.RgbaImage> needs { sys.SysC } {
     atlas_cache_ensure_slots(mut cache)
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         if addr != 0u64 && len != 0u64 {
@@ -9039,16 +9047,17 @@ priv fn atlas_cache_read_sprite(
 
 priv fn atlas_cache_read_sprite_by_key(
     mut cache: SlotAtlasCache,
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     sprite_key: u64,
 ) -> Option<image.RgbaImage> needs { sys.SysC } {
     if sprite_key == 0u64 {
         return .None
     }
     atlas_cache_ensure_slots(mut cache)
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         if addr != 0u64 && len != 0u64 {
@@ -9069,8 +9078,8 @@ priv fn atlas_cache_read_sprite_by_key(
 }
 
 priv fn clot_read_png_rgba8(
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     mut cache: SlotAtlasCache,
     vfs_path: str,
 ) -> Option<image.RgbaImage> needs { sys.SysC } {
@@ -9092,8 +9101,8 @@ priv fn clot_read_png_rgba8(
 
 priv fn try_register_clot_icon(
     mut ctx: ui.UiContext,
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     mut cache: SlotAtlasCache,
     key_a: u64,
     key_b: u64,
@@ -9131,8 +9140,8 @@ priv fn try_register_clot_icon(
 
 priv fn try_register_clot_sprite(
     mut ctx: ui.UiContext,
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     mut cache: SlotAtlasCache,
     vfs_path: str,
     mut sprite_count: u32,
@@ -9159,8 +9168,8 @@ priv fn try_register_clot_sprite(
 
 priv fn preload_clot_priority_icons(
     mut ctx: ui.UiContext,
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     mut cache: SlotAtlasCache,
     mut icon_count: u32,
 ) needs { sys.SysC } {
@@ -9223,8 +9232,9 @@ priv fn preload_clot_priority_icons(
     )
 
     let max_icons: u32 = ui_preload_icon_limit()
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let cs: u64 = 0u64
-    while cs < MAX_MMAP_SLOTS.to_u64() && icon_count < max_icons {
+    while cs < slot_n && icon_count < max_icons {
         if addrs[cs] != 0u64 && lens[cs] >= CLOT_HEADER_AND_DIR {
             let mcnt: Vec<u8> = match clot_section_bounds(addrs[cs], lens[cs], pack.SECT_CONTENT_DEFS) {
                 .Some((sec_off, _elem, byte_len)) if byte_len > 0u64 && byte_len <= MAX_CONTENT_SECTION_BYTES => {
@@ -9388,8 +9398,8 @@ priv fn png_peek_ihdr_dims(hdr: [u8]) -> Option<(u32, u32)> {
 }
 
 priv fn clot_peek_sprite_dims(
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     mut cache: SlotAtlasCache,
     vfs_path: str,
 ) -> Option<(u32, u32)> needs { sys.SysC } {
@@ -9402,8 +9412,9 @@ priv fn clot_peek_sprite_dims(
         return png_peek_ihdr_dims(hdr)
     }
     atlas_cache_ensure_slots(mut cache)
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         if addr != 0u64 && len != 0u64 {
@@ -9421,8 +9432,8 @@ priv fn clot_peek_sprite_dims(
 }
 
 priv fn collect_clot_gui_sprite(
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     mut cache: SlotAtlasCache,
     move p: str,
     mut seen_paths: Map<str, bool>,
@@ -9463,8 +9474,8 @@ priv fn sort_gui_sprite_preload_order(entries: [GuiSpritePreloadEntry]) -> Vec<u
 /// takes the ones in the content table, and `gpu.IconVfsIndex` bakes any other on first draw.
 priv fn preload_clot_gui_sprites(
     mut ctx: ui.UiContext,
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     mut cache: SlotAtlasCache,
     mut sprite_count: u32,
 ) needs { sys.SysC } {
@@ -9487,8 +9498,9 @@ priv fn preload_clot_gui_sprites(
         }
     }
     atlas_cache_ensure_slots(mut cache)
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let slot_i: u64 = 0u64
-    while slot_i < MAX_MMAP_SLOTS.to_u64() {
+    while slot_i < slot_n {
         let addr: u64 = addrs[slot_i]
         let len: u64 = lens[slot_i]
         if addr != 0u64 && len != 0u64 {
@@ -10258,7 +10270,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].key_mods = 0u8
     core_sl56[0u64].typed_chars.clear()
     core_sl56[0u64].typed_keys.clear()
-    core_sl56[0u64].hud_popover_slots = [0u64; 4]
+    core_sl56[0u64].hud_popover_slots = [0u64; 16]
     core_sl56[0u64].hud_focus_slot = NO_ACTIVE_MOD_SLOT
     rt_reset_focused_capture_state(mut core_sl56[0u64])
     core_sl56[0u64].scroll_y = 0.0f32
@@ -10630,9 +10642,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].gl_attempted = false
     core_sl59[0u64].clot_addr = 0u64
     core_sl59[0u64].clot_len = 0u64
-    core_sl59[0u64].clot_addrs = [0u64; 256]
-    core_sl59[0u64].clot_lens = [0u64; 256]
-    core_sl59[0u64].clot_gens = [0u64; 256]
+    rt_fill_u64_vec(mut core_sl59[0u64].clot_addrs, 0u64)
+    rt_fill_u64_vec(mut core_sl59[0u64].clot_lens, 0u64)
+    rt_fill_u64_vec(mut core_sl59[0u64].clot_gens, 0u64)
     core_sl59[0u64].active_hooks_mask = 0u64
     core_sl59[0u64].active_caps_mask = 0u64
     core_sl59[0u64].mod_count = BUILTIN_MOD_COUNT
@@ -10644,7 +10656,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].active_dyn_slots_quarantined = 0u32
     core_sl59[0u64].active_dyn_slots_subs_gen = 0u64
     core_sl59[0u64].active_dyn_slots_valid = false
-    core_sl59[0u64].hud_popover_slots = [0u64; 4]
+    core_sl59[0u64].hud_popover_slots = [0u64; 16]
     core_sl59[0u64].hud_focus_slot = NO_ACTIVE_MOD_SLOT
     rt_reset_focused_capture_state(mut core_sl59[0u64])
     core_sl59[0u64].typed_chars.clear()
@@ -10722,14 +10734,14 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     let b_sl62: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx62)
     b_sl62[0u64].clot_addr = 0u64
     b_sl62[0u64].clot_len = 0u64
-    b_sl62[0u64].clot_addrs = [0u64; 256]
-    b_sl62[0u64].clot_lens = [0u64; 256]
-    b_sl62[0u64].clot_gens = [0u64; 256]
+    rt_fill_u64_vec(mut b_sl62[0u64].clot_addrs, 0u64)
+    rt_fill_u64_vec(mut b_sl62[0u64].clot_lens, 0u64)
+    rt_fill_u64_vec(mut b_sl62[0u64].clot_gens, 0u64)
     b_sl62[0u64].cached_clot_addr = 0u64
     b_sl62[0u64].cached_clot_len = 0u64
-    b_sl62[0u64].cached_clot_addrs = [0u64; 256]
-    b_sl62[0u64].cached_clot_lens = [0u64; 256]
-    b_sl62[0u64].cached_clot_gens = [0u64; 256]
+    rt_fill_u64_vec(mut b_sl62[0u64].cached_clot_addrs, 0u64)
+    rt_fill_u64_vec(mut b_sl62[0u64].cached_clot_lens, 0u64)
+    rt_fill_u64_vec(mut b_sl62[0u64].cached_clot_gens, 0u64)
     rt_acts_cancel_all(mut b_sl62[0u64], true)
     let _ac_shut: u64 = rt_flush_pending_act_cancels(mut b_sl62[0u64])
     rt_acts_cancel_all(mut b_sl62[0u64], false)
@@ -10858,7 +10870,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].server_event_mailbox_addr = 0u64
     b_sl62[0u64].server_event_mailbox_len = 0u64
     b_sl62[0u64].menu_continue_requested = false
-    b_sl62[0u64].menu_continue_slots = [0u64; 4]
+    b_sl62[0u64].menu_continue_slots = [0u64; 16]
     b_sl62[0u64].in_combat_damage = false
     b_sl62[0u64].current_combat_info = marrow.combat_event_info_empty()
     b_sl62[0u64].event_hit_mailbox_addr = 0u64
@@ -11610,7 +11622,7 @@ priv fn rt_dispatch_server_tick_events_boxed(
                 }
                 let (eh, ec): (u64, marrow.EventContext) = rt_decode_server_event(
                     sev, core_sl[0u64].frame.bytes, fp,
-                    core_sl[0u64].clot_addrs, core_sl[0u64].clot_lens, core_sl[0u64].clot_gens,
+                    core_sl[0u64].clot_addrs.view_of(), core_sl[0u64].clot_lens.view_of(), core_sl[0u64].clot_gens.view_of(),
                 )
                 out_ev.push(RtDecodedSrvEvent { rec: sev, ev_hook: eh, ev_ctx: ec })
                 di += 1u64
@@ -11811,7 +11823,7 @@ priv fn rt_dispatch_hud_pre(
     let builtin_open_before: bool = core.builtin_screen != 0u16
     let out_flags: u32 = 0u32
     if hud_hidden && !has_hud_dyn && !builtin_open_before && !core.prev_builtin_screen_open {
-        core.hud_popover_slots = [0u64; 4]
+        core.hud_popover_slots = [0u64; 16]
         core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
         rt_release_focused_captured_keys(mut core)
         let ctx_begin_bx66: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
@@ -12510,7 +12522,7 @@ priv fn rt_dispatch_boxed(
                     .Some(ev) => {
                         let decoded: marrow.EventContext = rt_decode_server_event(
                             ev, core_sl[0u64].frame.bytes, frame_player,
-                            core_sl[0u64].clot_addrs, core_sl[0u64].clot_lens, core_sl[0u64].clot_gens,
+                            core_sl[0u64].clot_addrs.view_of(), core_sl[0u64].clot_lens.view_of(), core_sl[0u64].clot_gens.view_of(),
                         ).1
                         if want_kind == wire.EV_BLOCK_BREAK {
                             decoded.flags = decoded.flags | (wire.get_u32_le(core_sl[0u64].frame.bytes, wire.HF_INTERACT_FLAGS) & RT_EV_FLAG_BREAK_EXTRA_MASK)
@@ -13183,16 +13195,17 @@ priv fn rt_query_write_clot_span(
 }
 
 priv fn clot_slots_merge_content_defs(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
     max_bytes: u64,
 ) -> ContentMergeResult needs { sys.SysC } {
     let blobs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     let total_read: u64 = 0u64
     let magic_buf: [u8; 4] = [0u8; 4]
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         let gen: u64 = gens[s]
@@ -13249,9 +13262,9 @@ priv fn clot_slots_merge_content_defs(
 }
 
 priv fn query_clot_content_defs_with_limits(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
     out_ptr: u64,
     out_len: u64,
     merge_budget: u64,
@@ -13265,8 +13278,9 @@ priv fn query_clot_content_defs_with_limits(
     let first_len: u64 = 0u64
     let total_len: u64 = 0u64
     let budget_exceeded: bool = false
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         if addrs[s] != 0u64 && lens[s] != 0u64 {
             let slot_u: u32 = s.to_u32()
             let gen: u64 = gens[s]
@@ -13317,13 +13331,13 @@ priv fn query_clot_content_defs_with_limits(
 }
 
 priv fn query_clot_content_defs_with_budget(
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     out_ptr: u64,
     out_len: u64,
     merge_budget: u64,
 ) -> i64 needs { sys.SysC, RtC } {
-    let zero_gens: [u64; 256] = [0u64; 256]
+    let zero_gens: Vec<u64> = Vec.filled<u64>(rt_clot_slice_len2(addrs, lens), 0u64)
     query_clot_content_defs_with_limits(
         addrs,
         lens,
@@ -13335,8 +13349,8 @@ priv fn query_clot_content_defs_with_budget(
 }
 
 priv fn query_clot_content_defs(
-    addrs: [u64; 256],
-    lens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
     out_ptr: u64,
     out_len: u64,
 ) -> i64 needs { sys.SysC, RtC } {
@@ -13374,12 +13388,12 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         let raw: [u8] = json
         write_query_bytes(raw, out_ptr, out_len)
     } else if kind == wire.QUERY_CLASS_PATCH {
-        match clot_slots_locate_class_patch(core_sl79[0u64].clot_addrs, core_sl79[0u64].clot_lens, arg) {
+        match clot_slots_locate_class_patch(core_sl79[0u64].clot_addrs.view_of(), core_sl79[0u64].clot_lens.view_of(), arg) {
             .None => 0i64,
             .Some((src, dlen)) => rt_query_write_clot_span(core_sl79[0u64], src, dlen, out_ptr, out_len),
         }
     } else if kind == wire.QUERY_ASSET_BYTES {
-        match clot_slots_locate_asset(core_sl79[0u64].clot_addrs, core_sl79[0u64].clot_lens, arg) {
+        match clot_slots_locate_asset(core_sl79[0u64].clot_addrs.view_of(), core_sl79[0u64].clot_lens.view_of(), arg) {
             .None => 0i64,
             .Some((src, dlen)) => rt_query_write_clot_span(core_sl79[0u64], src, dlen, out_ptr, out_len),
         }
@@ -13396,9 +13410,9 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
             -1i64
         } else if arg == pack.SECT_CONTENT_DEFS {
             let content_rc: i64 = query_clot_content_defs_with_limits(
-                core_sl79[0u64].clot_addrs,
-                core_sl79[0u64].clot_lens,
-                core_sl79[0u64].clot_gens,
+                core_sl79[0u64].clot_addrs.view_of(),
+                core_sl79[0u64].clot_lens.view_of(),
+                core_sl79[0u64].clot_gens.view_of(),
                 out_ptr,
                 out_len,
                 MAX_CONTENT_SECTION_BYTES,
@@ -13410,7 +13424,7 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
             }
             content_rc
         } else {
-            match clot_slots_locate_section(core_sl79[0u64].clot_addrs, core_sl79[0u64].clot_lens, arg) {
+            match clot_slots_locate_section(core_sl79[0u64].clot_addrs.view_of(), core_sl79[0u64].clot_lens.view_of(), arg) {
                 .None => 0i64,
                 .Some((sec_addr, _elem_count, dlen)) => rt_query_write_clot_span(core_sl79[0u64], sec_addr, dlen, out_ptr, out_len),
             }
@@ -13419,16 +13433,16 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         if arg > 0xFFFF_FFFFu64 {
             -1i64
         } else {
-            match clot_slots_locate_bin_subtable(core_sl79[0u64].clot_addrs, core_sl79[0u64].clot_lens, arg.to_u32()) {
+            match clot_slots_locate_bin_subtable(core_sl79[0u64].clot_addrs.view_of(), core_sl79[0u64].clot_lens.view_of(), arg.to_u32()) {
                 .None => 0i64,
                 .Some((src, dlen)) => rt_query_write_clot_span(core_sl79[0u64], src, dlen, out_ptr, out_len),
             }
         }
     } else if kind == wire.QUERY_ASSET_LIST {
-        let list_bytes: Vec<u8> = clot_slots_build_asset_list(core_sl79[0u64].clot_addrs, core_sl79[0u64].clot_lens, arg)
+        let list_bytes: Vec<u8> = clot_slots_build_asset_list(core_sl79[0u64].clot_addrs.view_of(), core_sl79[0u64].clot_lens.view_of(), arg)
         write_query_bytes(list_bytes.view_of(), out_ptr, out_len)
     } else if kind == wire.QUERY_MODEL_QUADS {
-        match clot_slots_locate_model_quads(core_sl79[0u64].clot_addrs, core_sl79[0u64].clot_lens, arg) {
+        match clot_slots_locate_model_quads(core_sl79[0u64].clot_addrs.view_of(), core_sl79[0u64].clot_lens.view_of(), arg) {
             .None => 0i64,
             .Some((src, dlen)) => rt_query_write_clot_span(core_sl79[0u64], src, dlen, out_ptr, out_len),
         }
@@ -13733,7 +13747,7 @@ priv fn rt_apply_screen_mouse_region(
             b_sl[0u64].screen_mouse_mailbox_len = 0u64
             b_sl[0u64].current_screen_mouse_event = .None
             b_sl[0u64].menu_continue_requested = false
-            b_sl[0u64].menu_continue_slots = [0u64; 4]
+            b_sl[0u64].menu_continue_slots = [0u64; 16]
         }
         return true
     }

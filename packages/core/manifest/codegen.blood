@@ -761,7 +761,7 @@ pub fn emit_bmod_tramp_c() -> str {
 }
 
 /// Maximum runtime mod slot count matching `runtime.MAX_MOD_SLOTS`.
-priv const BMOD_MAX_MOD_SLOTS: u64 = 256u64
+priv const BMOD_MAX_MOD_SLOTS: u64 = 1024u64
 
 priv fn push_bmod_shim_prelude(
     mut b: std.bytes.Bytes,
@@ -806,13 +806,15 @@ priv fn push_bmod_shim_prelude(
         b.push_str("pub const BMOD_DISPATCH_SLOT_TAG: u64 = 0x8000_0000_0000_0000u64\n")
         b.push_str("/// Tag bit (`1 << 62`) set alongside `BMOD_DISPATCH_SLOT_TAG` when bits `0..5` encode a hook index (`48..62`).\n")
         b.push_str("pub const BMOD_DISPATCH_INDEX_TAG: u64 = 0x4000_0000_0000_0000u64\n")
-        b.push_str("/// Bit shift (`48`) of the 8-bit child slot offset in a tagged `a1` word.\n")
+        b.push_str("/// Bit shift (`48`) of the 14-bit child slot offset (bits `48..61`) in a tagged `a1` word.\n")
         b.push_str("pub const BMOD_DISPATCH_SLOT_SHIFT: u64 = 48u64\n")
+        b.push_str("/// 14-bit mask (`0x3FFF`) of the child slot offset in a tagged `a1` word.\n")
+        b.push_str("pub const BMOD_DISPATCH_SLOT_MASK: u64 = 0x3FFFu64\n")
     }
     b.push_str("/// Exact byte size of `MarrowServiceVtable` (`200` bytes).\n")
     b.push_str("pub const BMOD_VTABLE_SIZE: u32 = 200u32\n")
-    b.push_str("/// Maximum runtime mod slot count matching `runtime.MAX_MOD_SLOTS` (`256`).\n")
-    b.push_str("pub const BMOD_MAX_MOD_SLOTS: u32 = 256u32\n")
+    b.push_str("/// Maximum runtime mod slot count matching `runtime.MAX_MOD_SLOTS` (`1024`).\n")
+    b.push_str("pub const BMOD_MAX_MOD_SLOTS: u32 = 1024u32\n")
     b.push_str("/// Subscribed lifecycle and frame hook bitmask (`HOOK_*`).\n")
     b.push_str("pub const BMOD_HOOKS_MASK: u64 = ")
     push_hex_u64(mut b, clean_hooks)
@@ -1022,7 +1024,7 @@ priv fn push_bmod_state_fns(mut b: std.bytes.Bytes, mods: Vec<ModManifest>, slot
     b.push_str("""
 priv fn bmod_state_save(dst: u64, cap_arg: u64) -> i64 needs { BmodC } {
     let filter_slot: bool = (cap_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64
-    let target_slot: u64 = (cap_arg >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64
+    let target_slot: u64 = (cap_arg >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK
     let cap: u64 = if filter_slot { cap_arg & 0x0000_FFFF_FFFF_FFFFu64 } else { cap_arg }
     let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1236,7 +1238,7 @@ priv fn push_bmod_ext_hook_fns(
     b.push_str("priv fn bmod_dispatch_ext_hook(ext_arg: u64, payload_ptr: u64) -> i64 needs { BmodC } {\n")
     b.push_str("    let _payload_ptr: u64 = payload_ptr\n")
     b.push_str("    let filter_slot: bool = (ext_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64\n")
-    b.push_str("    let target_slot: u64 = (ext_arg >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64\n")
+    b.push_str("    let target_slot: u64 = (ext_arg >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK\n")
     b.push_str("    let ext_id: u64 = ext_arg & 0xFFFF_FFFFu64\n")
     if (union_ext_hooks & EXT_HOOK_PLAYER_DEATH) != 0u64 {
         b.push_str("    if ext_id == 1u64 {\n")
@@ -1544,9 +1546,9 @@ priv fn push_bmod_service_fns(
     b.push_str("}\n\n")
 
     b.push_str("priv fn bmod_slot_service_word(arg: u64) -> u64 {\n")
-    b.push_str("    let slot_off: u64 = arg & 0xFFu64\n")
-    b.push_str("    let half: u64 = (arg >> 8u64) & 0xFFu64\n")
-    b.push_str("    let idx: u64 = arg >> 16u64\n")
+    b.push_str("    let slot_off: u64 = arg & 0xFFFFu64\n")
+    b.push_str("    let half: u64 = (arg >> 16u64) & 0xFFu64\n")
+    b.push_str("    let idx: u64 = arg >> 24u64\n")
     b.push_str("    let h: u64 = match slot_off {\n")
     s = 0u64
     while s < slots.len() && s < BMOD_MAX_MOD_SLOTS {
@@ -1846,7 +1848,7 @@ pub fn emit_bmod_entry_shim(mod_id: str, hooks_mask: u64, caps_mask: u64, hook_f
 /// lexical `provide { ... }` capability sandbox scoped strictly to that mod's
 /// own `caps_mask` (both at compile time and via `bmod_scope_ctx` at runtime),
 /// with `mod_slot = base.mod_slot + slot_offset` matching `SECT_MOD_TABLE`
-/// order (failing closed to an unbound slot-0 context at or above `256`).
+/// order (failing closed to an unbound slot-0 context at or above `1024`).
 /// `mod_namespaces` is indexed by the original `mods` index; empty entries fall
 /// back to the sanitized `mods[idx].id`.
 ///
@@ -1950,7 +1952,7 @@ pub fn emit_fused_bmod_shim_checked(
         b.push_str("}\n\n")
     } else {
         b.push_str("    let filter_slot: bool = (hook_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64\n")
-        b.push_str("    let target_slot: u64 = (hook_arg >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64\n")
+        b.push_str("    let target_slot: u64 = (hook_arg >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK\n")
         b.push_str("    let raw_hook: u64 = if filter_slot { if (hook_arg & BMOD_DISPATCH_INDEX_TAG) != 0u64 { 1u64 << (hook_arg & 0x3Fu64) } else { hook_arg & 0x0000_FFFF_FFFF_FFFFu64 } } else { hook_arg }\n")
         b.push_str("    let hook_bit: u64 = raw_hook & ")
         push_hex_u64(mut b, HOOK_VALID_MASK)

@@ -81,7 +81,7 @@ typedef pthread_t mc_thread_t;
 #define MC_MAX_PENDING_PUT_BYTES (128ULL * 1024ULL * 1024ULL)
 #define MC_WORKER_STACK_BYTES (4u * 1024u * 1024u)
 #define MC_IO_SCRATCH_BYTES 65536u
-#define MC_MAX_MOD_SLOTS 256u
+#define MC_MAX_MOD_SLOTS 1024u
 
 #define MC_MAX_GAME_DIR 3072u
 #define MC_MAX_MOD_ID 64u

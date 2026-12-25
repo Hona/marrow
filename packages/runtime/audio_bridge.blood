@@ -94,12 +94,12 @@ pub struct AudioBridgeState {
     pub pending_closes: Vec<u32>
     /// `true` when a `MAU1_OP_CLOSE_ALL` record must be pushed before any new commands.
     pub pending_close_all: bool
-    /// Per-mod-slot microphone capture hold flags.
-    pub mic_holds: [bool; 256]
+    /// Per-mod-slot microphone capture hold flags (heap-backed, length `MAX_MOD_SLOTS`).
+    pub mic_holds: Vec<bool>
     /// Number of mod slots currently holding the microphone.
     pub mic_hold_count: u32
-    /// Per-mod-slot monotonic read cursor into `mic_ring`.
-    pub mic_read_pos: [u64; 256]
+    /// Per-mod-slot monotonic read cursor into `mic_ring` (heap-backed, length `MAX_MOD_SLOTS`).
+    pub mic_read_pos: Vec<u64>
     /// Current microphone capture state (`marrow.MIC_*`).
     pub mic_state: u32
     /// Requested capture device name (`""` for system default).
@@ -116,16 +116,16 @@ pub struct AudioBridgeState {
     pub mic_write_pos: u64
 }
 
-/// Returns a fresh, closed `AudioBridgeState` with zero heap allocations.
+/// Returns a fresh, closed `AudioBridgeState` pre-sized for `MAX_MOD_SLOTS`.
 pub fn rt_audio_state_new() -> AudioBridgeState {
     AudioBridgeState {
         next_stream_id: 1u32,
         streams: Vec.new<AudioStreamEntry>(),
         pending_closes: Vec.new<u32>(),
         pending_close_all: false,
-        mic_holds: [false; 256],
+        mic_holds: Vec.filled<bool>(MAX_MOD_SLOTS.to_u64(), false),
         mic_hold_count: 0u32,
-        mic_read_pos: [0u64; 256],
+        mic_read_pos: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
         mic_state: marrow.MIC_CLOSED,
         mic_device: "",
         mic_cmd_pending: RT_MIC_CMD_NONE,
@@ -585,13 +585,9 @@ pub fn rt_audio_reset_state(mut st: AudioBridgeState, emit_host_close: bool) {
     }
     st.streams.clear()
     st.pending_closes.clear()
-    st.mic_holds = [false; 256]
+    rt_fill_bool_vec(mut st.mic_holds, false)
     st.mic_hold_count = 0u32
-    let s: u64 = 0u64
-    while s < 256u64 {
-        st.mic_read_pos[s] = st.mic_write_pos
-        s += 1u64
-    }
+    rt_fill_u64_vec(mut st.mic_read_pos, st.mic_write_pos)
     st.mic_state = marrow.MIC_CLOSED
     st.mic_device = ""
     st.mic_cmd_pending = RT_MIC_CMD_NONE

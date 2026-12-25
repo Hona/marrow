@@ -6,8 +6,11 @@ namespace runtime
 /// Number of built-in first-party mods statically fused into `marrow` (`0`; all mods load via `.clot`/`.bmod`).
 pub const BUILTIN_MOD_COUNT: u32 = 0u32
 
-/// Maximum number of runtime mod slots (built-in `0..7` plus dynamic overrides).
-pub const MAX_MOD_SLOTS: u32 = 256u32
+/// Maximum number of runtime mod slots (`0..1023`, matching `abi_vtable.BMOD_MAX_MOD_SLOTS`).
+pub const MAX_MOD_SLOTS: u32 = 1024u32
+
+/// Number of 64-bit words in a `MAX_MOD_SLOTS`-bit slot mask (`16 * 64 = 1024`).
+pub const MOD_SLOT_MASK_WORDS: u64 = 16u64
 
 /// Stack scratch chunk size in bytes used by streaming `.clot` BLAKE3 verification (`64 KiB`).
 pub const CLOT_STREAM_CHUNK_BYTES: u64 = 65536u64
@@ -425,7 +428,80 @@ priv const RT_MTAG_HEADER_BYTES: u64 = 48u64
 priv const RT_MTAG_DEF_BYTES: u64 = 16u64
 priv const RT_MTAG_KIND_COUNT: u64 = 5u64
 
-priv const MAX_MMAP_SLOTS: u32 = 256u32
+priv const MAX_MMAP_SLOTS: u32 = 1024u32
+
+priv fn rt_clot_vec_new() -> Vec<u64> {
+    Vec.filled<u64>(MAX_MMAP_SLOTS.to_u64(), 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_fill_u64_vec(mut dst: Vec<u64>, val: u64) {
+    let n: u64 = dst.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = val
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_copy_u64_vec(mut dst: Vec<u64>, src: [u64]) {
+    let dn: u64 = dst.len()
+    let sn: u64 = src.len()
+    let n: u64 = if dn < sn { dn } else { sn }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    while i < dn {
+        dst[i] = 0u64
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_fill_u32_vec(mut dst: Vec<u32>, val: u32) {
+    let n: u64 = dst.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = val
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_fill_u16_vec(mut dst: Vec<u16>, val: u16) {
+    let n: u64 = dst.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = val
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_fill_bool_vec(mut dst: Vec<bool>, val: bool) {
+    let n: u64 = dst.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = val
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_clot_slice_len2(a: [u64], b: [u64]) -> u64 {
+    let m: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let cap: u64 = MAX_MMAP_SLOTS.to_u64()
+    if m < cap { m } else { cap }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_clot_slice_len3(a: [u64], b: [u64], c: [u64]) -> u64 {
+    let m: u64 = rt_clot_slice_len2(a, b)
+    if c.len() < m { c.len() } else { m }
+}
 
 /// Minimal C11 global handle-slot and serialization scratch-buffer service.
 pub shareable extern service RtC {
@@ -461,9 +537,9 @@ pub shareable extern service RtC {
     fn mrt_state_lock_if_needed() -> i32 = "mrt_state_lock_if_needed"
     /// Fails fast with `0` on any same-thread runtime re-entry; otherwise acquires only `g_mrt_lock` and returns `1`.
     fn mrt_state_try_enter() -> i32 = "mrt_state_try_enter"
-    /// Acquires the per-logical-slot hook mutex for `slot` (`0..255`) while `g_mrt_lock` is free; returns `1` when locked.
+    /// Acquires the per-logical-slot hook mutex for `slot` (`0..1023`) while `g_mrt_lock` is free; returns `1` when locked.
     fn mrt_slot_lock(slot: u32) -> i32 = "mrt_slot_lock"
-    /// Releases the per-logical-slot hook mutex for `slot` (`0..255`).
+    /// Releases the per-logical-slot hook mutex for `slot` (`0..1023`).
     fn mrt_slot_unlock(slot: u32) = "mrt_slot_unlock"
     /// Pushes `target_slot` onto the calling thread's IPC call stack; returns `0` on cycle or depth `> 4`.
     fn mrt_ipc_push(caller_slot: u32, target_slot: u32) -> i32 = "mrt_ipc_push"
@@ -495,13 +571,13 @@ pub shareable extern service RtC {
     fn mrt_free(addr: u64) = "mrt_free"
     /// Copies `len` bytes from raw address `src_addr` to `dst_addr` (null-checked).
     fn mrt_mem_copy_raw(dst_addr: u64, src_addr: u64, len: u64) = "mrt_mem_copy_raw"
-    /// Returns the 8-byte-aligned off-heap base address of the 200-byte vtable for `slot` (`0..255`).
+    /// Returns the 8-byte-aligned off-heap base address of the 200-byte vtable for `slot` (`0..1023`).
     fn mrt_vtable_addr(slot: u32) -> u64 = "mrt_vtable_addr"
-    /// Updates the lock-free capability bitmask and active/quarantine flags for `slot` (`0..255`).
+    /// Updates the lock-free capability bitmask and active/quarantine flags for `slot` (`0..1023`).
     fn mrt_slot_caps_set(slot: u32, caps: u64, flags: u32) = "mrt_slot_caps_set"
-    /// Reads the lock-free granted capability bitmask for `slot` (`0..255`).
+    /// Reads the lock-free granted capability bitmask for `slot` (`0..1023`).
     fn mrt_slot_caps_get(slot: u32) -> u64 = "mrt_slot_caps_get"
-    /// Reads the lock-free active/quarantine flag bits for `slot` (`0..255`).
+    /// Reads the lock-free active/quarantine flag bits for `slot` (`0..1023`).
     fn mrt_slot_flags_get(slot: u32) -> u32 = "mrt_slot_flags_get"
     /// Zeroes all 256 slot capability masks, flags, and off-heap vtable buffers.
     fn mrt_slot_caps_reset_all() = "mrt_slot_caps_reset_all"
@@ -570,7 +646,7 @@ pub const MOD_LOG_RATE_WINDOW_NS: u64 = 1_000_000_000u64
 /// Maximum `MOD_LOG` lines forwarded per mod within one `MOD_LOG_RATE_WINDOW_NS` window.
 pub const MOD_LOG_MAX_PER_WINDOW: u32 = 20u32
 /// Maximum distinct mod IDs tracked simultaneously by the `MOD_LOG` rate limiter.
-pub const MOD_LOG_MAX_TRACKED_MODS: u64 = 256u64
+pub const MOD_LOG_MAX_TRACKED_MODS: u64 = 1024u64
 /// Maximum sanitized `mod_id` byte length inside a `MOD_LOG` record.
 pub const MOD_LOG_MAX_ID_BYTES: u64 = 64u64
 /// Maximum sanitized message UTF-8 byte length inside a `MOD_LOG` record.
@@ -728,12 +804,12 @@ pub struct HostBridge {
     pub clot_addr: u64
     /// Mapped byte length of the mounted `.clot` image in slot 0.
     pub clot_len: u64
-    /// Raw base addresses of mounted `.clot` images across slots `0..255` (`0` if unmounted).
-    pub clot_addrs: [u64; 256]
-    /// Mapped byte lengths of mounted `.clot` images across slots `0..255`.
-    pub clot_lens: [u64; 256]
-    /// Active `msys_mmap_gen` generations across slots `0..255` (`0` when unmounted or synthetic).
-    pub clot_gens: [u64; 256]
+    /// Raw base addresses of mounted `.clot` images across slots `0..1023` (`0` if unmounted; heap-backed per `BLD-042`).
+    pub clot_addrs: Vec<u64>
+    /// Mapped byte lengths of mounted `.clot` images across slots `0..1023`.
+    pub clot_lens: Vec<u64>
+    /// Active `msys_mmap_gen` generations across slots `0..1023` (`0` when unmounted or synthetic).
+    pub clot_gens: Vec<u64>
     /// Active output flags accumulated during the current hook (`wire.OUT_*`).
     pub out_flags: u32
     /// `true` when `Gpu.set_fov` was called during the current hook.
@@ -778,17 +854,17 @@ pub struct HostBridge {
     pub cached_clot_addr: u64
     /// Mounted `.clot` byte length matching `sim.content_pack` cache (slot 0 mirror).
     pub cached_clot_len: u64
-    /// Mounted `.clot` base addresses across slots `0..255` matching the cached content packs.
-    pub cached_clot_addrs: [u64; 256]
-    /// Mounted `.clot` byte lengths across slots `0..255` matching the cached content packs.
-    pub cached_clot_lens: [u64; 256]
-    /// Mounted `.clot` `msys_mmap_gen` generations across slots `0..255` matching the cached content packs.
-    pub cached_clot_gens: [u64; 256]
+    /// Mounted `.clot` base addresses across slots `0..1023` matching the cached content packs.
+    pub cached_clot_addrs: Vec<u64>
+    /// Mounted `.clot` byte lengths across slots `0..1023` matching the cached content packs.
+    pub cached_clot_lens: Vec<u64>
+    /// Mounted `.clot` `msys_mmap_gen` generations across slots `0..1023` matching the cached content packs.
+    pub cached_clot_gens: Vec<u64>
     /// Lengths of compiled sections `10..=13` last returned to a sizing probe (`0` when unknown),
     /// valid while `clot_gens` equals `section_len_gens`.
     pub section_lens: [i64; 4]
     /// `clot_gens` snapshot that `section_lens` was computed from.
-    pub section_len_gens: [u64; 256]
+    pub section_len_gens: Vec<u64>
     /// Additional cached `SECT_CONTENT_DEFS` payloads from later mounted slots in slot order.
     pub extra_content_packs: Vec<Vec<u8>>
     /// Cached canonical block `id_hash` values indexed by merged `def_id`, matching
@@ -918,18 +994,18 @@ pub struct HostBridge {
     pub pending_terrain_region_bytes: u64
     /// Coalesced chunk force-load requests staged by `WorldWrite.chunk_force` (bounded by `marrow.WORLD_MAX_FORCED_CHUNKS`).
     pub pending_chunk_forces: Vec<PendingChunkForce>
-    /// 256-bit mask of mod slots that have queued at least one live `wire.CMD_ACT`.
-    pub act_slots_seen: [u64; 4]
-    /// 256-bit mask of mod slots awaiting a host-side `wire.CMD_ACT` cancel frame.
-    pub pending_act_cancels: [u64; 4]
+    /// 1024-bit mask of mod slots that have queued at least one live `wire.CMD_ACT`.
+    pub act_slots_seen: [u64; 16]
+    /// 1024-bit mask of mod slots awaiting a host-side `wire.CMD_ACT` cancel frame.
+    pub pending_act_cancels: [u64; 16]
     /// Whether an unscoped caller (no active mod slot) has queued a live `wire.CMD_ACT`.
     pub act_unscoped_seen: bool
-    /// 256-bit mask of mod slots that have published at least one container slot.
-    pub container_slots_seen: [u64; 4]
-    /// 256-bit mask of mod slots awaiting a host-side `SYNC_OP_CONTAINER_UNLOAD_OWNER`.
-    pub pending_container_unloads: [u64; 4]
-    /// Stable owner key recorded per mod slot for container unload after `mod_ids` clears.
-    pub container_slot_owners: [u64; 256]
+    /// 1024-bit mask of mod slots that have published at least one container slot.
+    pub container_slots_seen: [u64; 16]
+    /// 1024-bit mask of mod slots awaiting a host-side `SYNC_OP_CONTAINER_UNLOAD_OWNER`.
+    pub pending_container_unloads: [u64; 16]
+    /// Stable owner key recorded per mod slot for container unload after `mod_ids` clears (heap-backed).
+    pub container_slot_owners: Vec<u64>
     /// Whether an unscoped caller has published a container slot.
     pub container_unscoped_seen: bool
     /// Whether a host-side `SYNC_OP_CONTAINER_UNLOAD_ALL` is pending flush.
@@ -981,8 +1057,8 @@ pub struct HostBridge {
     pub server_event_mailbox_len: u64
     /// `true` when a mod called `MenuWrite.menu_request_continue()` during the active `HOOK_SCREEN_MOUSE`.
     pub menu_continue_requested: bool
-    /// 256-bit mask of mod slots that called `MenuWrite.menu_request_continue()` during the active `HOOK_SCREEN_MOUSE`.
-    pub menu_continue_slots: [u64; 4]
+    /// 1024-bit mask of mod slots that called `MenuWrite.menu_request_continue()` during the active `HOOK_SCREEN_MOUSE`.
+    pub menu_continue_slots: [u64; 16]
     /// Off-heap `MHB1`/`MHC1` HUD bars & per-slot suppress/inset controls, `MHP1` phase draw stream, and queued local client messages.
     pub hud_phase: HudPhaseState
     /// `HOOK_DEBUG_KEY` mailbox and deferred `DEBUG_SCREEN_ENTRY` sync-call state.
@@ -1055,7 +1131,7 @@ pub struct HostBridge {
     pub menu_item_details_ring_cfg: str
     /// Mirrored open client container menu snapshot and bounded FIFO `MenuWrite` action queue.
     pub menu: MenuMirrorState
-    /// Cached `MTAG` v1 CSR tables loaded from mounted `.clot` `SECT_BIN_TABLES` (`0..255`).
+    /// Cached `MTAG` v1 CSR tables loaded from mounted `.clot` `SECT_BIN_TABLES` (`0..1023`).
     pub clot_mtag_tables: Vec<Vec<u8>>
     /// Decoded host-exported vanilla `MTAG` v1 CSR table from `CFG_VANILLA_TAGS_MTAG_HEX`.
     pub vanilla_mtag: Vec<u8>
@@ -1465,7 +1541,7 @@ pub struct RuntimeCore {
     pub world_seed_explicit: bool
     /// Configured `.clot` path for slot 0 (may be set before `marrow_init`).
     pub clot_path: str
-    /// Configured `.clot` paths across slots `0..255` (slot `0` mirrors `clot_path`).
+    /// Configured `.clot` paths across slots `0..1023` (slot `0` mirrors `clot_path`).
     pub clot_paths: Vec<str>
     /// Optional loopback port hint for `marrow/agent` (`0` = ephemeral).
     pub agent_port_hint: u32
@@ -1475,12 +1551,12 @@ pub struct RuntimeCore {
     pub clot_addr: u64
     /// Mapped byte length of mounted `.clot` in slot 0.
     pub clot_len: u64
-    /// Base addresses of mounted `.clot` images across slots `0..255` (`0` if unmounted).
-    pub clot_addrs: [u64; 256]
-    /// Mapped byte lengths of mounted `.clot` images across slots `0..255`.
-    pub clot_lens: [u64; 256]
-    /// Active `msys_mmap_gen` generations across slots `0..255` (`0` when unmounted or synthetic).
-    pub clot_gens: [u64; 256]
+    /// Base addresses of mounted `.clot` images across slots `0..1023` (`0` if unmounted; heap-backed per `BLD-042`).
+    pub clot_addrs: Vec<u64>
+    /// Mapped byte lengths of mounted `.clot` images across slots `0..1023`.
+    pub clot_lens: Vec<u64>
+    /// Active `msys_mmap_gen` generations across slots `0..1023` (`0` when unmounted or synthetic).
+    pub clot_gens: Vec<u64>
     /// Elapsed `.clot` mount + verify time in microseconds.
     pub clot_mmap_us: u64
     /// Elapsed `marrow_init` time in microseconds (`>= 1` after init).
@@ -1609,13 +1685,13 @@ pub struct RuntimeCore {
     pub dirty_save_since_ns: u64
     /// 256-slot in-memory world blob store persisted under `<world_dir>/data/marrow/`.
     pub save_blobs: WorldSaveBlobs
-    /// Generic 256-slot `abi_vtable` dynamic `.bmod` loader.
+    /// Generic 1024-slot `abi_vtable` dynamic `.bmod` loader.
     pub loader: BmodLoader
     /// Compact sorted list of active, enabled, non-quarantined `loader.slots` indices for fast dispatch.
     pub active_dyn_slots: Vec<u32>
     /// Cached mod labels parallel to `active_dyn_slots`, swapped into `HostBridge.active_mod_id` with zero clones.
     pub active_dyn_labels: Vec<str>
-    /// Dense reverse map from mod slot (`0..255`) to index in `active_dyn_slots` (`0xFFFF` when absent).
+    /// Dense reverse map from mod slot (`0..1023`) to index in `active_dyn_slots` (`0xFFFF` when absent).
     pub active_dyn_slot_pos: Vec<u16>
     /// Snapshot of `loader.active_hooks_mask` when `active_dyn_slots` was last rebuilt.
     pub active_dyn_slots_mask: u64
@@ -1627,8 +1703,8 @@ pub struct RuntimeCore {
     pub active_dyn_slots_subs_gen: u64
     /// `true` when `active_dyn_slots` matches the current `loader.slots` table.
     pub active_dyn_slots_valid: bool
-    /// 256-bit mask of dynamic mod slots that emitted visible `UiLayer.Popover` nodes or rects on the last `HOOK_HUD_2D` pass.
-    pub hud_popover_slots: [u64; 4]
+    /// 1024-bit mask of dynamic mod slots that emitted visible `UiLayer.Popover` nodes or rects on the last `HOOK_HUD_2D` pass.
+    pub hud_popover_slots: [u64; 16]
     /// Dynamic mod slot that owned a live visible enabled `UiRole.Input` widget on the last `HOOK_HUD_2D` pass, or `NO_ACTIVE_MOD_SLOT`.
     pub hud_focus_slot: u32
     /// 512-bit mask of currently held typing keys captured while a live `UiRole.Input` was focused.
@@ -1826,9 +1902,9 @@ pub fn HostBridge.new() -> HostBridge {
         is_server_hook: false,
         clot_addr: 0u64,
         clot_len: 0u64,
-        clot_addrs: [0u64; 256],
-        clot_lens: [0u64; 256],
-        clot_gens: [0u64; 256],
+        clot_addrs: rt_clot_vec_new(),
+        clot_lens: rt_clot_vec_new(),
+        clot_gens: rt_clot_vec_new(),
         out_flags: 0u32,
         fov_dirty: false,
         out_fov_scale: 1.0f32,
@@ -1851,11 +1927,11 @@ pub fn HostBridge.new() -> HostBridge {
         gpu_gl_textures: Map.new<u32, u32>(),
         cached_clot_addr: 0u64,
         cached_clot_len: 0u64,
-        cached_clot_addrs: [0u64; 256],
-        cached_clot_lens: [0u64; 256],
-        cached_clot_gens: [0u64; 256],
+        cached_clot_addrs: rt_clot_vec_new(),
+        cached_clot_lens: rt_clot_vec_new(),
+        cached_clot_gens: rt_clot_vec_new(),
         section_lens: [0i64; 4],
-        section_len_gens: [0u64; 256],
+        section_len_gens: rt_clot_vec_new(),
         extra_content_packs: Vec.new<Vec<u8>>(),
         block_hash_by_def_id: Vec.new<u64>(),
         merged_def_hashes: Vec.new<Vec<u64>>(),
@@ -1916,12 +1992,12 @@ pub fn HostBridge.new() -> HostBridge {
         pending_terrain_regions: Vec.new<marrow.TerrainRegionSubmit>(),
         pending_terrain_region_bytes: 0u64,
         pending_chunk_forces: Vec.new<PendingChunkForce>(),
-        act_slots_seen: [0u64; 4],
-        pending_act_cancels: [0u64; 4],
+        act_slots_seen: [0u64; 16],
+        pending_act_cancels: [0u64; 16],
         act_unscoped_seen: false,
-        container_slots_seen: [0u64; 4],
-        pending_container_unloads: [0u64; 4],
-        container_slot_owners: [0u64; 256],
+        container_slots_seen: [0u64; 16],
+        pending_container_unloads: [0u64; 16],
+        container_slot_owners: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
         container_unscoped_seen: false,
         pending_container_unload_all: false,
         pending_act_cancel_all: false,
@@ -1947,7 +2023,7 @@ pub fn HostBridge.new() -> HostBridge {
         server_event_mailbox_addr: 0u64,
         server_event_mailbox_len: 0u64,
         menu_continue_requested: false,
-        menu_continue_slots: [0u64; 4],
+        menu_continue_slots: [0u64; 16],
         hud_phase: hud_phase_state_new(),
         debug_screen: debug_screen_state_new(),
         in_combat_damage: false,
@@ -2856,9 +2932,9 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         clot_slot: 0u32,
         clot_addr: 0u64,
         clot_len: 0u64,
-        clot_addrs: [0u64; 256],
-        clot_lens: [0u64; 256],
-        clot_gens: [0u64; 256],
+        clot_addrs: rt_clot_vec_new(),
+        clot_lens: rt_clot_vec_new(),
+        clot_gens: rt_clot_vec_new(),
         clot_mmap_us: 0u64,
         boot_us: 0u64,
         mc_version: wire.MC_26_4_1,
@@ -2932,7 +3008,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         active_dyn_slots_quarantined: 0u32,
         active_dyn_slots_subs_gen: 0u64,
         active_dyn_slots_valid: false,
-        hud_popover_slots: [0u64; 4],
+        hud_popover_slots: [0u64; 16],
         hud_focus_slot: NO_ACTIVE_MOD_SLOT,
         focused_captured_keys: [0u64; 8],
         focused_captured_taps_tick: [0u64; 8],
@@ -4939,12 +5015,13 @@ pub fn clot_build_asset_list(clot_addr: u64, clot_len: u64, ns_hash: u64) -> Vec
 }
 
 /// Merges, deduplicates, and sorts the NUL-delimited UTF-8 asset path index across
-/// mounted `.clot` slots `0..255` (filtered by `xxh64(ns, 0) == ns_hash` when non-zero).
-/// Slot order `0..255` preserves slot 0 precedence on ties.
-pub fn clot_slots_build_asset_list(addrs: [u64; 256], lens: [u64; 256], ns_hash: u64) -> Vec<u8> needs { sys.SysC } {
+/// mounted `.clot` slots `0..1023` (filtered by `xxh64(ns, 0) == ns_hash` when non-zero).
+/// Slot order `0..1023` preserves slot 0 precedence on ties.
+pub fn clot_slots_build_asset_list(addrs: [u64], lens: [u64], ns_hash: u64) -> Vec<u8> needs { sys.SysC } {
     let paths: Vec<str> = Vec.new<str>()
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         if addrs[s] != 0u64 && lens[s] != 0u64 {
             clot_collect_asset_paths(addrs[s], lens[s], ns_hash, mut paths)
         }
@@ -5047,15 +5124,15 @@ priv fn rt_clot_slot_read_bytes(
     }
 }
 
-/// Scans mounted `.clot` slots `0..255` for a baked `MMDL` v1 `BakedQuad` (`32 B`) model
+/// Scans mounted `.clot` slots `0..1023` for a baked `MMDL` v1 `BakedQuad` (`32 B`) model
 /// matching `model_key` inside `SECT_MODELS_PACK` (`12`), returning its copied quad bytes.
 ///
 /// Skips compact `MMDL` v1 metadata-only tables, malformed headers, and stale mmap slots.
 /// Uses generation-checked `msys_mmap_copy` when `gens[slot] != 0`.
 pub fn clot_slots_copy_mmdl_quads(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
     model_key: u64,
 ) -> Option<Vec<u8>> needs { sys.SysC } {
     if model_key == 0u64 {
@@ -5064,8 +5141,9 @@ pub fn clot_slots_copy_mmdl_quads(
     let max_quads_v: u64 = marrow.MESH_UPLOAD_MAX_VERT_BYTES / (4u64 * mesh.VERTEX32_BYTES)
     let max_quads_i: u64 = marrow.MESH_UPLOAD_MAX_INDICES / 6u64
     let max_quads: u64 = if max_quads_v < max_quads_i { max_quads_v } else { max_quads_i }
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         let gen: u64 = gens[s]
@@ -5551,7 +5629,7 @@ priv fn rt_bridge_table_count(b: HostBridge, table: u64) -> u32 {
 }
 
 /// Synchronizes `b.sim.content_pack`, `b.extra_content_packs`, `b.merged_def_hashes`, and `b.block_hash_by_def_id`
-/// with mounted `.clot` `SECT_CONTENT_DEFS` sections across slots `0..255` whenever any slot
+/// with mounted `.clot` `SECT_CONTENT_DEFS` sections across slots `0..1023` whenever any slot
 /// mapping or `msys_mmap_gen` generation changes. Uses generation-checked `msys_mmap_copy`
 /// for active mmap-backed slots (`gen != 0`). The first slot containing `SECT_CONTENT_DEFS`
 /// fills `b.sim.content_pack`; later slots append to `b.extra_content_packs` in slot order.
@@ -5571,9 +5649,9 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
     if same {
         return
     }
-    b.cached_clot_addrs = b.clot_addrs
-    b.cached_clot_lens = b.clot_lens
-    b.cached_clot_gens = b.clot_gens
+    rt_copy_u64_vec(mut b.cached_clot_addrs, b.clot_addrs)
+    rt_copy_u64_vec(mut b.cached_clot_lens, b.clot_lens)
+    rt_copy_u64_vec(mut b.cached_clot_gens, b.clot_gens)
     b.cached_clot_addr = b.clot_addr
     b.cached_clot_len = b.clot_len
     b.sim.content_pack = Vec.new<u8>()
@@ -5943,11 +6021,12 @@ priv fn clot_bin_tables_check_entry(
     .Some((tag, off, len))
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and returns `(raw_sec_addr, elem_count, byte_len)`
+/// Scans mounted `.clot` slots `0..1023` in order and returns `(raw_sec_addr, elem_count, byte_len)`
 /// for the first slot containing `sect_idx`.
-pub fn clot_slots_locate_section(addrs: [u64; 256], lens: [u64; 256], sect_idx: u64) -> Option<(u64, u64, u64)> needs { sys.SysC } {
+pub fn clot_slots_locate_section(addrs: [u64], lens: [u64], sect_idx: u64) -> Option<(u64, u64, u64)> needs { sys.SysC } {
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         if addrs[s] != 0u64 && lens[s] != 0u64 {
             if clot_section_bounds(addrs[s], lens[s], sect_idx) is .Some((sec_off, elem_count, byte_len)) {
                 return .Some((addrs[s] + sec_off, elem_count, byte_len))
@@ -6303,15 +6382,16 @@ priv fn clot_copy_locale_slot_mmap_tag(
 }
 
 priv fn clot_slots_copy_asset_to(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
     path_hash: u64,
     dst_addr: u64,
     dst_cap: u64,
 ) -> i64 needs { sys.SysC } {
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         let gen: u64 = gens[s]
@@ -6357,21 +6437,22 @@ priv fn clot_slots_copy_asset_to(
     CLOT_COPY_MISS
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and copies asset `path_hash` into `out`.
+/// Scans mounted `.clot` slots `0..1023` in order and copies asset `path_hash` into `out`.
 ///
 /// For active `msys_mmap`-backed slots (`gens[slot] != 0`), every header, index, and payload
 /// read runs through generation-checked `sys.SysC.msys_mmap_copy` under the C read lock,
 /// failing closed with `CLOT_COPY_STALE` if the slot was closed or remapped. Returns the
 /// full asset byte length on hit, or `CLOT_COPY_MISS` when absent.
 pub fn clot_slots_copy_asset(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
     path_hash: u64,
     mut out: [u8],
 ) -> i64 needs { sys.SysC } {
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         let gen: u64 = gens[s]
@@ -6394,22 +6475,23 @@ pub fn clot_slots_copy_asset(
     CLOT_COPY_MISS
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and copies localization entry `key_hash` for
+/// Scans mounted `.clot` slots `0..1023` in order and copies localization entry `key_hash` for
 /// `tag` (or also the section's default `en_us` locale when `exact_only` is `false`) into `out`.
 ///
 /// Supports `MLOC` v1, `MLC2` v2, and datapack `MLOC` v2 sections, using generation-checked
 /// `sys.SysC.msys_mmap_copy` for `msys_mmap`-backed slots.
 pub fn clot_slots_copy_locale_tag(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
     tag: [u8; 16],
     exact_only: bool,
     key_hash: u64,
     mut out: [u8],
 ) -> i64 needs { sys.SysC } {
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         let gen: u64 = gens[s]
@@ -6432,16 +6514,16 @@ pub fn clot_slots_copy_locale_tag(
     CLOT_COPY_MISS
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and copies localization entry `key_hash` into `out`.
+/// Scans mounted `.clot` slots `0..1023` in order and copies localization entry `key_hash` into `out`.
 ///
 /// For active `msys_mmap`-backed slots (`gens[slot] != 0`), every header, index, and payload
 /// read runs through generation-checked `sys.SysC.msys_mmap_copy` under the C read lock,
 /// failing closed with `CLOT_COPY_STALE` if the slot was closed or remapped. Returns the
 /// full value byte length on hit, or `CLOT_COPY_MISS` when absent.
 pub fn clot_slots_copy_locale(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
     key_hash: u64,
     mut out: [u8],
 ) -> i64 needs { sys.SysC } {
@@ -6523,7 +6605,7 @@ priv fn clot_copy_bin_subtable_slot_mmap(
     }
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and returns the saturating sum of recipe
+/// Scans mounted `.clot` slots `0..1023` in order and returns the saturating sum of recipe
 /// counts across every valid `SECT_RECIPE_GRAPH` section (directory `elem_count` when
 /// non-zero, otherwise the `"MRCP"` header count at offset `+8`), clamped to `u32.MAX`.
 ///
@@ -6532,15 +6614,16 @@ priv fn clot_copy_bin_subtable_slot_mmap(
 /// failing closed with `CLOT_COPY_STALE` if any tracked slot was closed or remapped. Returns
 /// `CLOT_COPY_MISS` only when no slot carried a recipe section.
 pub fn clot_slots_recipe_count(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
 ) -> i64 needs { sys.SysC } {
     let max_u32: u64 = 0xFFFF_FFFFu64
     let found: bool = false
     let total: u64 = 0u64
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         let gen: u64 = gens[s]
@@ -6576,21 +6659,22 @@ pub fn clot_slots_recipe_count(
     if found { total.to_i64() } else { CLOT_COPY_MISS }
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and copies binary subtable `fourcc` into `out`.
+/// Scans mounted `.clot` slots `0..1023` in order and copies binary subtable `fourcc` into `out`.
 ///
 /// For active `msys_mmap`-backed slots (`gens[slot] != 0`), every header, directory, and
 /// payload read runs through generation-checked `sys.SysC.msys_mmap_copy` under the C read
 /// lock, failing closed with `CLOT_COPY_STALE` if the slot was closed or remapped. Returns
 /// the full subtable byte length on hit, or `CLOT_COPY_MISS` when absent.
 pub fn clot_slots_copy_bin_subtable(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
     fourcc: u32,
     mut out: [u8],
 ) -> i64 needs { sys.SysC } {
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         let gen: u64 = gens[s]
@@ -8219,16 +8303,17 @@ priv fn rt_mrc2_merge_compact(blobs: Vec<Vec<u8>>) -> ContentMergeResult {
 }
 
 priv fn clot_slots_merge_recipe_graph(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
 ) -> ContentMergeResult needs { sys.SysC } {
     let blobs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     let kinds: Vec<u8> = Vec.new<u8>()
     let has_signed: bool = false
     let total_read: u64 = 0u64
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         let gen: u64 = gens[s]
@@ -8873,16 +8958,17 @@ priv fn rt_loc_merge_to_dp_mloc2(blobs: Vec<Vec<u8>>) -> ContentMergeResult {
 }
 
 priv fn clot_slots_merge_localization(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
 ) -> ContentMergeResult needs { sys.SysC } {
     let blobs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     let kinds: Vec<u8> = Vec.new<u8>()
     let all_dp_mloc2: bool = true
     let total_read: u64 = 0u64
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         let gen: u64 = gens[s]
@@ -8976,7 +9062,7 @@ priv fn rt_copy_merged_section_res(
         .Empty => .None,
     }
 }
-/// Scans mounted `.clot` slots `0..255` and copies compiled section `sect_idx` (`10..=13`) into `out`.
+/// Scans mounted `.clot` slots `0..1023` and copies compiled section `sect_idx` (`10..=13`) into `out`.
 ///
 /// When `sect_idx == pack.SECT_CONTENT_DEFS` (`10`), skips non-`MCNT` payloads (such as `MTAG` tag
 /// tables) by verifying the leading `content.CONTENT_MAGIC` word, and merges multiple `MCNT` slots
@@ -8992,9 +9078,9 @@ priv fn rt_copy_merged_section_res(
 /// `out.len() < total`, leaves `out` untouched (after preserving stale-slot validation) and
 /// returns `total` instead of silently copying a truncated prefix.
 pub fn clot_slots_copy_section(
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
     sect_idx: u64,
     mut out: [u8],
 ) -> i64 needs { sys.SysC } {
@@ -9009,8 +9095,9 @@ pub fn clot_slots_copy_section(
     let first_len: u64 = 0u64
     let hdr: [u8; 320] = [0u8; 320]
     let magic_buf: [u8; 4] = [0u8; 4]
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         let addr: u64 = addrs[s]
         let len: u64 = lens[s]
         let gen: u64 = gens[s]
@@ -9119,11 +9206,12 @@ pub fn clot_slots_copy_section(
     first_len.to_i64()
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and returns `(raw_addr, byte_len)`
+/// Scans mounted `.clot` slots `0..1023` in order and returns `(raw_addr, byte_len)`
 /// for the first slot containing asset `path_hash`.
-pub fn clot_slots_locate_asset(addrs: [u64; 256], lens: [u64; 256], path_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+pub fn clot_slots_locate_asset(addrs: [u64], lens: [u64], path_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         if addrs[s] != 0u64 && lens[s] != 0u64 {
             if clot_locate_asset(addrs[s], lens[s], path_hash) is .Some(v) {
                 return .Some(v)
@@ -9134,11 +9222,12 @@ pub fn clot_slots_locate_asset(addrs: [u64; 256], lens: [u64; 256], path_hash: u
     .None
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and returns `(raw_addr, byte_len)`
+/// Scans mounted `.clot` slots `0..1023` in order and returns `(raw_addr, byte_len)`
 /// for the first slot containing static baked quads for `model_key`.
-pub fn clot_slots_locate_model_quads(addrs: [u64; 256], lens: [u64; 256], model_key: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+pub fn clot_slots_locate_model_quads(addrs: [u64], lens: [u64], model_key: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         if addrs[s] != 0u64 && lens[s] != 0u64 {
             if clot_locate_model_quads(addrs[s], lens[s], model_key) is .Some(v) {
                 return .Some(v)
@@ -9149,11 +9238,12 @@ pub fn clot_slots_locate_model_quads(addrs: [u64; 256], lens: [u64; 256], model_
     .None
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and returns `(raw_addr, byte_len)`
+/// Scans mounted `.clot` slots `0..1023` in order and returns `(raw_addr, byte_len)`
 /// for the first slot containing class patch `name_hash`.
-pub fn clot_slots_locate_class_patch(addrs: [u64; 256], lens: [u64; 256], name_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+pub fn clot_slots_locate_class_patch(addrs: [u64], lens: [u64], name_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         if addrs[s] != 0u64 && lens[s] != 0u64 {
             if clot_locate_class_patch(addrs[s], lens[s], name_hash) is .Some(v) {
                 return .Some(v)
@@ -9164,11 +9254,12 @@ pub fn clot_slots_locate_class_patch(addrs: [u64; 256], lens: [u64; 256], name_h
     .None
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and returns `(raw_addr, byte_len)`
+/// Scans mounted `.clot` slots `0..1023` in order and returns `(raw_addr, byte_len)`
 /// for the first slot containing localization entry `key_hash`.
-pub fn clot_slots_locate_locale(addrs: [u64; 256], lens: [u64; 256], key_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+pub fn clot_slots_locate_locale(addrs: [u64], lens: [u64], key_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         if addrs[s] != 0u64 && lens[s] != 0u64 {
             if clot_locate_locale(addrs[s], lens[s], key_hash) is .Some(v) {
                 return .Some(v)
@@ -9179,11 +9270,12 @@ pub fn clot_slots_locate_locale(addrs: [u64; 256], lens: [u64; 256], key_hash: u
     .None
 }
 
-/// Scans mounted `.clot` slots `0..255` in order and returns `(raw_addr, byte_len)`
+/// Scans mounted `.clot` slots `0..1023` in order and returns `(raw_addr, byte_len)`
 /// for the first slot containing binary subtable `fourcc`.
-pub fn clot_slots_locate_bin_subtable(addrs: [u64; 256], lens: [u64; 256], fourcc: u32) -> Option<(u64, u64)> needs { sys.SysC } {
+pub fn clot_slots_locate_bin_subtable(addrs: [u64], lens: [u64], fourcc: u32) -> Option<(u64, u64)> needs { sys.SysC } {
+    let slot_n: u64 = rt_clot_slice_len2(addrs, lens)
     let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
+    while s < slot_n {
         if addrs[s] != 0u64 && lens[s] != 0u64 {
             if clot_locate_bin_subtable(addrs[s], lens[s], fourcc) is .Some(v) {
                 return .Some(v)
@@ -9311,7 +9403,7 @@ pub const MOD_CFG_MAX_ENTRIES_PER_MOD: u64 = 1024u64
 pub const MOD_CFG_MAX_FILE_BYTES: u64 = 1_048_576u64
 
 /// Maximum number of distinct per-mod config buckets tracked in one runtime session.
-pub const MOD_CFG_MAX_MODS: u64 = 256u64
+pub const MOD_CFG_MAX_MODS: u64 = 1024u64
 
 /// Persisted configuration bucket for a single validated `mod_id`.
 pub struct ModCfgBucket {

@@ -183,23 +183,37 @@ test "a mod without a dispatch address is refused" {
     hdr.fn_dispatch = BMOD_FN_DISPATCH_PER_SLOT
     assert check_bmod_load(hdr, 0u64, 0u64) == .Ok
     assert bmod_dispatch_uses_entry(hdr)
-    let tagged: u64 = encode_per_slot_dispatch_arg(0x123u32, BMOD_DISPATCH_LOW_MASK)
-    assert (tagged & BMOD_DISPATCH_SLOT_TAG) != 0u64
-    assert (tagged & BMOD_DISPATCH_INDEX_TAG) == 0u64
-    assert ((tagged >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 0x23u64
-    assert decode_per_slot_dispatch_hook(tagged) == BMOD_DISPATCH_LOW_MASK
+    assert BMOD_MAX_MOD_SLOTS == 1024u32
+    assert BMOD_DISPATCH_SLOT_MASK == 0x3FFFu64
+    assert ((BMOD_DISPATCH_SLOT_MASK << BMOD_DISPATCH_SLOT_SHIFT) & (BMOD_DISPATCH_SLOT_TAG | BMOD_DISPATCH_INDEX_TAG | BMOD_DISPATCH_LOW_MASK)) == 0u64
+    // Slot offsets 0..255 stay bit-identical to v0.3.6; 300, 1023, and 1024 stay distinct without wrapping.
     let hi_bit: u64 = 1u64 << 48u64
-    let tagged_hi: u64 = encode_per_slot_dispatch_arg(0x123u32, hi_bit)
-    assert (tagged_hi & BMOD_DISPATCH_SLOT_TAG) != 0u64
-    assert (tagged_hi & BMOD_DISPATCH_INDEX_TAG) != 0u64
-    assert ((tagged_hi >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 0x23u64
-    assert (tagged_hi & 0x3Fu64) == 48u64
-    assert decode_per_slot_dispatch_hook(tagged_hi) == hi_bit
+    let sample_slots: [u32; 6] = [0u32, 0x23u32, 255u32, 300u32, 1023u32, 1024u32]
+    let si: u64 = 0u64
+    while si < 6u64 {
+        let s: u32 = sample_slots[si]
+        let tagged: u64 = encode_per_slot_dispatch_arg(s, BMOD_DISPATCH_LOW_MASK)
+        assert (tagged & BMOD_DISPATCH_SLOT_TAG) != 0u64
+        assert (tagged & BMOD_DISPATCH_INDEX_TAG) == 0u64
+        assert ((tagged >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK) == s.to_u64()
+        assert decode_per_slot_dispatch_hook(tagged) == BMOD_DISPATCH_LOW_MASK
+        let tagged_hi: u64 = encode_per_slot_dispatch_arg(s, hi_bit)
+        assert (tagged_hi & BMOD_DISPATCH_SLOT_TAG) != 0u64
+        assert (tagged_hi & BMOD_DISPATCH_INDEX_TAG) != 0u64
+        assert ((tagged_hi >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK) == s.to_u64()
+        assert (tagged_hi & 0x3Fu64) == 48u64
+        assert decode_per_slot_dispatch_hook(tagged_hi) == hi_bit
+        si += 1u64
+    }
+    // Bits above 14-bit mask are truncated cleanly without corrupting tag bits 62..63.
+    let ov: u64 = encode_per_slot_dispatch_arg(0xC123u32, 1u64 << 2u64)
+    assert (ov & BMOD_DISPATCH_SLOT_TAG) != 0u64 && (ov & BMOD_DISPATCH_INDEX_TAG) == 0u64
+    assert ((ov >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK) == 0x0123u64
     assert decode_per_slot_dispatch_hook(hi_bit) == hi_bit
     let dk_bit: u64 = 1u64 << 53u64
     let tagged_dk: u64 = encode_per_slot_dispatch_arg(0x05u32, dk_bit)
     assert (tagged_dk & BMOD_DISPATCH_INDEX_TAG) != 0u64
-    assert ((tagged_dk >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 0x05u64
+    assert ((tagged_dk >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK) == 0x05u64
     assert decode_per_slot_dispatch_hook(tagged_dk) == dk_bit
     assert (VALID_HOOKS_MASK & (BMOD_DISPATCH_SLOT_TAG | wire.EXT_HOOK_ACTIVE_BIT)) == 0u64
     hdr.fn_dispatch = 0x1000u64
@@ -386,14 +400,21 @@ test "encode_per_slot_ext_hook_arg stays disjoint from BMOD_DISPATCH_SLOT_SHIFT=
     assert VALID_HOOKS_MASK == ((1u64 << wire.HOOK_ACTIVE_COUNT) - 1u64)
     let a: u64 = encode_per_slot_ext_hook_arg(0x23u32, wire.EXT_HOOK_ID_PLAYER_DEATH)
     assert (a & BMOD_DISPATCH_SLOT_TAG) != 0u64
-    assert ((a >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 0x23u64
+    assert ((a >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK) == 0x23u64
     assert (a & wire.EXT_HOOK_ID_MASK) == 1u64
     let ee: u64 = encode_per_slot_ext_hook_arg(0x23u32, wire.EXT_HOOK_ID_ENTITY_EVENT)
     assert (ee & BMOD_DISPATCH_SLOT_TAG) != 0u64
-    assert ((ee >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 0x23u64
+    assert ((ee >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK) == 0x23u64
     assert (ee & wire.EXT_HOOK_ID_MASK) == 3u64
-    let hi: u64 = encode_per_slot_ext_hook_arg(0x1FFu32, 0xDEAD_BEEFu32)
-    assert ((hi >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 0xFFu64
+    let s300: u64 = encode_per_slot_ext_hook_arg(300u32, wire.EXT_HOOK_ID_PLAYER_RESPAWN)
+    assert ((s300 >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK) == 300u64
+    assert (s300 & wire.EXT_HOOK_ID_MASK) == 2u64
+    let hi: u64 = encode_per_slot_ext_hook_arg(1023u32, 0xDEAD_BEEFu32)
+    assert (hi & BMOD_DISPATCH_INDEX_TAG) == 0u64
+    assert ((hi >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK) == 1023u64
     assert (hi & wire.EXT_HOOK_ID_MASK) == 0xDEAD_BEEFu64
     assert ((hi >> 32u64) & 0xFFFFu64) == 0u64
+    let masked: u64 = encode_per_slot_ext_hook_arg(0xFFFFu32, 0xDEAD_BEEFu32)
+    assert (masked & BMOD_DISPATCH_INDEX_TAG) == 0u64
+    assert ((masked >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK) == 0x3FFFu64
 }

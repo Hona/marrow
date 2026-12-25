@@ -1431,9 +1431,9 @@ priv fn test_verify_multi_slot_clot_singleton(base_dir: str) needs {
     assert test_str_query(wire.QUERY_BIN_SUBTABLE, 0x54414731u64) == "BIN1"
     assert rt_query(wire.QUERY_BIN_SUBTABLE, 0xDEADBEEFu64, 0u64, 0u64) == 0i64
 
-    // Config-driven extra slots (`clot_path.<1..255>` and `clot_path_<1..255>`) and bounds checks.
+    // Config-driven extra slots (`clot_path.<1..1023>` and `clot_path_<1..1023>`) and bounds checks.
     assert test_set_cfg(0u64, "clot_path.0", extra1_path) == -2i32
-    assert test_set_cfg(0u64, "clot_path.256", extra1_path) == -2i32
+    assert test_set_cfg(0u64, "clot_path.1024", extra1_path) == -2i32
     assert test_set_cfg(0u64, "clot_path_abc", extra1_path) == -2i32
     assert test_set_cfg(0u64, "clot_path.", extra1_path) == -2i32
 
@@ -1459,13 +1459,19 @@ priv fn test_verify_multi_slot_clot_singleton(base_dir: str) needs {
     assert rt_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot2:only.txt", 0u64), 0u64, 0u64) == 0i64
     assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot3:only.txt", 0u64)) == "three"
 
-    // Slots 16 and 255 (beyond the old 16-slot cap) mount, serve assets, and unmount cleanly.
+    // Slots 16, 255, 300, and 1023 (beyond the old 16- and 256-slot caps) mount, serve assets, and unmount cleanly.
     assert test_set_cfg(0u64, "clot_path.16", extra2_path) == 0i32
     assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot2:only.txt", 0u64)) == "two"
     assert test_set_cfg(0u64, "clot_path.16", "") == 0i32
     assert test_set_cfg(0u64, "clot_path.255", extra2_path) == 0i32
     assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot2:only.txt", 0u64)) == "two"
     assert test_set_cfg(0u64, "clot_path.255", "") == 0i32
+    assert test_set_cfg(0u64, "clot_path.300", extra2_path) == 0i32
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot2:only.txt", 0u64)) == "two"
+    assert test_set_cfg(0u64, "clot_path.300", "") == 0i32
+    assert test_set_cfg(0u64, "clot_path.1023", extra2_path) == 0i32
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot2:only.txt", 0u64)) == "two"
+    assert test_set_cfg(0u64, "clot_path.1023", "") == 0i32
 }
 
 test "multi_slot_clot_helpers_precedence_and_dedup" {
@@ -2173,12 +2179,12 @@ priv fn test_verify_abi_and_config_hardening_singleton(
     let slot3_hash: u64 = std.hash.xxh64("slot3:only.txt", 0u64)
     assert test_str_query(wire.QUERY_ASSET_BYTES, slot3_hash) == "three"
 
-    // 1. rt_mmap_clot rejects slot >= 256, null/0-len pointers, overlong paths, bad UTF-8, CTLs, and 0-byte files.
+    // 1. rt_mmap_clot rejects slot >= 1024, null/0-len pointers, overlong paths, bad UTF-8, CTLs, and 0-byte files.
     let probe_path: [u8; 8] = ['a', 'b', 'c', '.', 'c', 'l', 'o', 't']
     let probe_ptr: u64 = test_alloc_copy(probe_path)
     defer RtC.mrt_free(probe_ptr)
-    assert rt_mmap_clot(256u64, probe_ptr, 8u64) == -1i64
-    assert rt_mmap_clot(257u64, probe_ptr, 8u64) == -1i64
+    assert rt_mmap_clot(1024u64, probe_ptr, 8u64) == -1i64
+    assert rt_mmap_clot(1025u64, probe_ptr, 8u64) == -1i64
     assert rt_mmap_clot(std.u64.MAX, probe_ptr, 8u64) == -1i64
     assert rt_mmap_clot(3u64, 0u64, 0u64) == -1i64
     assert rt_mmap_clot(3u64, 0u64, 16u64) == -1i64
@@ -2207,8 +2213,8 @@ priv fn test_verify_abi_and_config_hardening_singleton(
     assert test_str_query(wire.QUERY_LAST_ERROR, 0u64) == "clot truncated"
     assert test_set_cfg(0u64, "clot_path.4", empty_path) == -2i32
 
-    // 2. rt_reload_mod rejects slot >= 256, null/0-len/overlong dll or shadow pointers, and invalid UTF-8.
-    assert rt_reload_mod(256u64, probe_ptr, 8u64, 0u64, 0u64) == -1i32
+    // 2. rt_reload_mod rejects slot >= 1024, null/0-len/overlong dll or shadow pointers, and invalid UTF-8.
+    assert rt_reload_mod(1024u64, probe_ptr, 8u64, 0u64, 0u64) == -1i32
     assert rt_reload_mod(0u64, 0u64, 8u64, 0u64, 0u64) == -1i32
     assert rt_reload_mod(0u64, probe_ptr, 0u64, 0u64, 0u64) == -1i32
     assert rt_reload_mod(0u64, probe_ptr, 1024u64, 0u64, 0u64) == -1i32
@@ -2268,7 +2274,7 @@ priv fn test_verify_abi_and_config_hardening_singleton(
     }
 
     let bad_clot_keys: [str; 7] = [
-        "clot_path.0", "clot_path.256", "clot_path.+1", "clot_path.01", "clot_path.-1", "clot_path_", "clot_path.",
+        "clot_path.0", "clot_path.1024", "clot_path.+1", "clot_path.01", "clot_path.-1", "clot_path_", "clot_path.",
     ]
     for k in bad_clot_keys { assert test_set_cfg(0u64, k, "ok.clot") == -2i32 }
     let long_path: str = test_repeat_byte('a', 1024u64)
@@ -3278,8 +3284,8 @@ test "atlas_manifest_slicing_bounds_and_laserio_preload" {
 
         // 5. Full preload_ui_icons on atlas-only slots loads generic MCNT items, blocks, and GUI buttons.
         let core: RuntimeCore = RuntimeCore.new()
-        core.clot_addrs = addrs
-        core.clot_lens = lens
+        rt_copy_u64_vec(mut core.clot_addrs, addrs)
+        rt_copy_u64_vec(mut core.clot_lens, lens)
         core.ui_icons_dirty = true
         let ctx: ui.UiContext = ui.UiContext.new()
         preload_ui_icons(mut core, mut ctx)
@@ -3349,7 +3355,7 @@ test "clot_preload_treats_every_mod_the_same" {
     }
 }
 
-priv fn test_read_content_query(addrs: [u64; 256], lens: [u64; 256]) -> Vec<u8> needs { sys.SysC, RtC } {
+priv fn test_read_content_query(addrs: [u64], lens: [u64]) -> Vec<u8> needs { sys.SysC, RtC } {
     let need: i64 = query_clot_content_defs(addrs, lens, 0u64, 0u64)
     if need <= 0i64 {
         return Vec.new<u8>()
@@ -3759,15 +3765,15 @@ test "failed_remount_invalidates_ui_icons_and_equal_size_remount_refreshes" {
         let cp_b: [u8] = clot_p
 
         let b0: HostBridge = rt_slot_take<HostBridge>(bh)
-        let prev_addrs: [u64; 256] = b0.clot_addrs
-        let prev_lens: [u64; 256] = b0.clot_lens
-        let prev_gens: [u64; 256] = b0.clot_gens
-        b0.clot_addrs = [0u64; 256]
-        b0.clot_lens = [0u64; 256]
-        b0.clot_gens = [0u64; 256]
-        b0.cached_clot_addrs = [0u64; 256]
-        b0.cached_clot_lens = [0u64; 256]
-        b0.cached_clot_gens = [0u64; 256]
+        let prev_addrs: Vec<u64> = b0.clot_addrs.clone()
+        let prev_lens: Vec<u64> = b0.clot_lens.clone()
+        let prev_gens: Vec<u64> = b0.clot_gens.clone()
+        rt_fill_u64_vec(mut b0.clot_addrs, 0u64)
+        rt_fill_u64_vec(mut b0.clot_lens, 0u64)
+        rt_fill_u64_vec(mut b0.clot_gens, 0u64)
+        rt_fill_u64_vec(mut b0.cached_clot_addrs, 0u64)
+        rt_fill_u64_vec(mut b0.cached_clot_lens, 0u64)
+        rt_fill_u64_vec(mut b0.cached_clot_gens, 0u64)
         rt_slot_put<HostBridge>(bh, move b0)
 
         assert mount_clot_core(mut core, 6u32, cp_b) == ca.len().to_i64()
@@ -3808,12 +3814,12 @@ test "failed_remount_invalidates_ui_icons_and_equal_size_remount_refreshes" {
         assert core.clot_gens[6u64] == 0u64 && sys.SysC.msys_mmap_gen(6u32) == 0u64
 
         let b_rest: HostBridge = rt_slot_take<HostBridge>(bh)
-        b_rest.clot_addrs = prev_addrs
-        b_rest.clot_lens = prev_lens
-        b_rest.clot_gens = prev_gens
-        b_rest.cached_clot_addrs = [0u64; 256]
-        b_rest.cached_clot_lens = [0u64; 256]
-        b_rest.cached_clot_gens = [0u64; 256]
+        b_rest.clot_addrs = move prev_addrs
+        b_rest.clot_lens = move prev_lens
+        b_rest.clot_gens = move prev_gens
+        rt_fill_u64_vec(mut b_rest.cached_clot_addrs, 0u64)
+        rt_fill_u64_vec(mut b_rest.cached_clot_lens, 0u64)
+        rt_fill_u64_vec(mut b_rest.cached_clot_gens, 0u64)
         sync_bridge_content_pack(mut b_rest)
         rt_slot_put<HostBridge>(bh, move b_rest)
     }
@@ -5486,20 +5492,20 @@ test "w5_rt_glue_preload_cap_and_finish_checked_overflow" {
         ensure_slots()
         let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
         let core: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
-        let prev_addrs: [u64; 256] = core.clot_addrs
-        let prev_lens: [u64; 256] = core.clot_lens
-        let prev_gens: [u64; 256] = core.clot_gens
-        core.clot_addrs = addrs
-        core.clot_lens = lens
-        core.clot_gens = [0u64; 256]
+        let prev_addrs: Vec<u64> = core.clot_addrs.clone()
+        let prev_lens: Vec<u64> = core.clot_lens.clone()
+        let prev_gens: Vec<u64> = core.clot_gens.clone()
+        rt_copy_u64_vec(mut core.clot_addrs, addrs)
+        rt_copy_u64_vec(mut core.clot_lens, lens)
+        rt_fill_u64_vec(mut core.clot_gens, 0u64)
         core.last_error = ""
         rt_slot_put<RuntimeCore>(ch, move core)
         let status: i64 = rt_query(wire.QUERY_CLOT_SECTION, pack.SECT_CONTENT_DEFS, 0u64, 0u64)
         let after: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
         let reported: str = after.last_error.clone()
-        after.clot_addrs = prev_addrs
-        after.clot_lens = prev_lens
-        after.clot_gens = prev_gens
+        after.clot_addrs = move prev_addrs
+        after.clot_lens = move prev_lens
+        after.clot_gens = move prev_gens
         rt_slot_put<RuntimeCore>(ch, move after)
         assert status == QUERY_STATUS_TOO_LARGE
         assert reported.contains("65535")
@@ -5888,9 +5894,9 @@ test "w6_rt_b3d_mc_version_and_clot_synced_before_on_init" {
             let bh: u64 = bridge_handle()
             let b_pre: HostBridge = rt_slot_take<HostBridge>(bh)
             b_pre.mc_version = wire.MC_26_1_2
-            b_pre.clot_addrs = [0u64; 256]
-            b_pre.clot_lens = [0u64; 256]
-            b_pre.clot_gens = [0u64; 256]
+            rt_fill_u64_vec(mut b_pre.clot_addrs, 0u64)
+            rt_fill_u64_vec(mut b_pre.clot_lens, 0u64)
+            rt_fill_u64_vec(mut b_pre.clot_gens, 0u64)
             rt_slot_put<HostBridge>(bh, move b_pre)
 
             let c_pre: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
@@ -5924,9 +5930,9 @@ test "w6_rt_b3d_mc_version_and_clot_synced_before_on_init" {
             // (and before any hook dispatch).
             let b_stale: HostBridge = rt_slot_take<HostBridge>(bh)
             b_stale.mc_version = wire.MC_26_1_2
-            b_stale.clot_addrs = [0u64; 256]
-            b_stale.clot_lens = [0u64; 256]
-            b_stale.clot_gens = [0u64; 256]
+            rt_fill_u64_vec(mut b_stale.clot_addrs, 0u64)
+            rt_fill_u64_vec(mut b_stale.clot_lens, 0u64)
+            rt_fill_u64_vec(mut b_stale.clot_gens, 0u64)
             rt_slot_put<HostBridge>(bh, move b_stale)
 
             assert rt_init(f_addr, 0u64) == 0i32

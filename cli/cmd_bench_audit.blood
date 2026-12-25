@@ -642,7 +642,7 @@ pub struct BenchOptions {
 
 priv const DEFAULT_DISPATCH_ITERS: u32 = 10000u32
 priv const DEFAULT_DISPATCH_WARMUP: u32 = 1000u32
-priv const BENCH_MAX_DISPATCH_MODS: u32 = 256u32
+priv const BENCH_MAX_DISPATCH_MODS: u32 = abi_vtable.BMOD_MAX_MOD_SLOTS
 
 @derive(Copy)
 priv struct BenchDispatchResult {
@@ -2887,7 +2887,9 @@ test "cmd_bench_and_audit_arg_hardening" {
     assert parse_bench_args(["bench", "--runtime"]) is .Err
     assert parse_bench_args(["bench", "--runtime", "-evil.dll"]) is .Err
     assert parse_bench_args(["bench", "--runtime", "../evil.dll"]) is .Err
-    assert parse_bench_args(["bench", "--runtime", "marrow.dll", "--mods", "257"]) is .Err
+    assert parse_bench_args(["bench", "--runtime", "marrow.dll", "--mods", "300"]) is .Ok
+    assert parse_bench_args(["bench", "--runtime", "marrow.dll", "--mods", "1024"]) is .Ok
+    assert parse_bench_args(["bench", "--runtime", "marrow.dll", "--mods", "1025"]) is .Err
     assert parse_bench_args(["bench", "--dispatch-iters"]) is .Err
     assert parse_bench_args(["bench", "--dispatch-iters", "0"]) is .Err
     assert parse_bench_args(["bench", "--dispatch-iters", "abc"]) is .Err

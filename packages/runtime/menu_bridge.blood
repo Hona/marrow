@@ -136,8 +136,8 @@ pub struct VirtualMenuState {
     pub pending: Vec<ui.SynthSlotAction>
     /// Set to `true` when `UiContext.synth_slot_queue` must be cleared before the next `Hud2d` frame.
     pub needs_ui_clear: bool
-    /// 256-bit mask of mod slots whose already-transferred `UiContext.synth_slot_queue` entries must be dropped.
-    pub dropped_mod_slots: [u64; 4]
+    /// 1024-bit mask of mod slots whose already-transferred `UiContext.synth_slot_queue` entries must be dropped.
+    pub dropped_mod_slots: [u64; 16]
 }
 
 /// Returns an empty, closed `VirtualMenuState`.
@@ -156,7 +156,7 @@ pub fn rt_virt_menu_new() -> VirtualMenuState {
         gen_seq: 0u64,
         pending: Vec.new<ui.SynthSlotAction>(),
         needs_ui_clear: false,
-        dropped_mod_slots: [0u64; 4],
+        dropped_mod_slots: [0u64; 16],
     }
 }
 
@@ -263,10 +263,7 @@ pub fn rt_menu_actions_drop_slot(mut b: HostBridge, slot: u32) -> u32 {
         }
         if (b.menu_continue_slots[word] & bit) != 0u64 {
             b.menu_continue_slots[word] = b.menu_continue_slots[word] & (~bit)
-            b.menu_continue_requested = b.menu_continue_slots[0u64] != 0u64
-                || b.menu_continue_slots[1u64] != 0u64
-                || b.menu_continue_slots[2u64] != 0u64
-                || b.menu_continue_slots[3u64] != 0u64
+            b.menu_continue_requested = rt_slot_mask_any(b.menu_continue_slots)
         }
     }
     if b.menu.pending.len() == 0u64 {
@@ -1415,18 +1412,14 @@ pub fn rt_virt_menu_begin_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
         rt_virt_menu_clear(mut b.menu.virt)
         ui.clear_synth_slot_actions(mut ctx)
         b.menu.virt.needs_ui_clear = false
-        b.menu.virt.dropped_mod_slots = [0u64; 4]
+        b.menu.virt.dropped_mod_slots = [0u64; 16]
     } else if b.menu.virt.needs_ui_clear {
         ui.clear_synth_slot_actions(mut ctx)
         b.menu.virt.needs_ui_clear = false
-        b.menu.virt.dropped_mod_slots = [0u64; 4]
-    } else if b.menu.virt.dropped_mod_slots[0u64] != 0u64
-        || b.menu.virt.dropped_mod_slots[1u64] != 0u64
-        || b.menu.virt.dropped_mod_slots[2u64] != 0u64
-        || b.menu.virt.dropped_mod_slots[3u64] != 0u64
-    {
+        b.menu.virt.dropped_mod_slots = [0u64; 16]
+    } else if rt_slot_mask_any(b.menu.virt.dropped_mod_slots) {
         let wi: u64 = 0u64
-        while wi < 4u64 {
+        while wi < MOD_SLOT_MASK_WORDS {
             let wm: u64 = b.menu.virt.dropped_mod_slots[wi]
             if wm != 0u64 {
                 let bi: u64 = 0u64
@@ -1439,7 +1432,7 @@ pub fn rt_virt_menu_begin_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
             }
             wi += 1u64
         }
-        b.menu.virt.dropped_mod_slots = [0u64; 4]
+        b.menu.virt.dropped_mod_slots = [0u64; 16]
     }
     if open && b.menu.virt.pending.len() > 0u64 {
         let i: u64 = 0u64

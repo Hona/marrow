@@ -39,7 +39,7 @@ pub const QUERY_CDYLIB_BUDGET: u64 = 22u64
 /// Additive `marrow_query` opcode `23`: UTF-8 JSON pack-swap and revision-ring status snapshot.
 pub const QUERY_PACK_SWAP_STATUS_JSON: u64 = 23u64
 
-/// Additive `marrow_query` opcode `24`: raw `SECT_CONTENT_DEFS` bytes for a single `.clot` slot (`arg` in `0..255`).
+/// Additive `marrow_query` opcode `24`: raw `SECT_CONTENT_DEFS` bytes for a single `.clot` slot (`arg` in `0..1023`).
 pub const QUERY_CLOT_SLOT_MCNT: u64 = 24u64
 
 /// Additive `marrow_query` opcode `25`: UTF-8 JSON `PortBus` X-Ray telemetry and per-mod tick timing summary.
@@ -65,7 +65,7 @@ pub const QUERY_PORT_BUS_JSON: u64 = 31u64
 
 /// Additive `marrow_query` opcode `32`: 96-byte LE verified `.clot` slot span descriptor
 /// `(gen, vfs_addr, vfs_len, vfs_elems, arena_addr, arena_len, mcnt_addr, mcnt_len, digest[32])`
-/// for `arg` in `0..255` (`0` when unmounted or not backed by a live `msys_mmap` slot).
+/// for `arg` in `0..1023` (`0` when unmounted or not backed by a live `msys_mmap` slot).
 pub const QUERY_CLOT_SLOT_SPANS: u64 = 32u64
 
 /// Exact byte length of one `QUERY_CLOT_SLOT_SPANS` payload (8 LE `u64` fields + 32-byte digest).

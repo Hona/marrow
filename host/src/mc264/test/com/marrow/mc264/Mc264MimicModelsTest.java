@@ -71,7 +71,8 @@ public final class Mc264MimicModelsTest {
         SetMimicCmd sm = MimicCodec.decodeSetMimic(ByteBuffer.wrap(mimicPkt(3, 0, 1, 64, 2, 42)));
         check(sm != null && sm.modSlot() == 3 && sm.mimicStateId() == 42, "decodeSetMimic");
         check(MimicCodec.decodeSetMimic(ByteBuffer.wrap(mimicPkt(3, 0, 1, 64, 2, -1))) == null, "reject stateId=-1");
-        check(MimicCodec.decodeSetMimic(ByteBuffer.wrap(mimicPkt(256, 0, 1, 64, 2, 1))) == null, "reject slot=256");
+        check(MimicCodec.decodeSetMimic(ByteBuffer.wrap(mimicPkt(1023, 0, 1, 64, 2, 1))) != null, "accept slot=1023");
+        check(MimicCodec.decodeSetMimic(ByteBuffer.wrap(mimicPkt(1024, 0, 1, 64, 2, 1))) == null, "reject slot=1024");
 
         ByteBuffer mb = ByteBuffer.allocate(32 + 24).order(ByteOrder.LITTLE_ENDIAN);
         mb.putInt(0, MimicCodec.MRHI_RES_BLOCK_MATERIALS);

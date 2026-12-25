@@ -9,7 +9,7 @@ namespace save
 //   `O(log N)` zero-allocation lookup and per-entry CRC-32 verification.
 // - `migrate.blood`: `SchemaMigrator` / `SchemaPlan` deterministic forward migration planner.
 // - `world_store.blood`: `WorldSaveEnvelope` (`MWSV1`), atomic journal paths, recovery chooser,
-//   and 256-slot `DirtySaveTracker`.
+//   and 1024-slot `DirtySaveTracker`.
 // - `tlv.blood`: `SaveWriter` / `SaveReader` (`MTLV`) forward/backward-compatible tagged codec.
 // - `remap.blood`: `DefIdRemap` / `WorldIdMap17` persistent registry ID remapping in `MTLV`.
 

@@ -131,7 +131,7 @@ test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
         defer RtC.mrt_slot_caps_reset_all()
 
         let ldr: BmodLoader = BmodLoader.new()
-        assert ldr.slots.len() == 256u64
+        assert ldr.slots.len() == 1024u64
         assert ldr.active_hooks_mask == 0u64
         assert ldr.quarantined_count == 0u32
 
@@ -243,7 +243,7 @@ test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
         assert mrt_svc_dispatch(abi_vtable.SVC_ADMIN, 0u64, 3u32, 0u32, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_DENIED
         assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 3u32, 0u32, 0u64, 4u32, 0u64, 0u32) == abi_vtable.SVC_ERR_BAD_ARG
         assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 3u32, 999u32, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
-        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 999u32, 0u32, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 1024u32, 0u32, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_BAD_ARG
 
         // Trap quarantine: 2 traps stay active; traps older than 60s expire; 3 within 60s quarantine.
         ldr.slots[3u64].active = true
@@ -2780,9 +2780,9 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         big_sec[0u64] = 0x11u8
         big_sec[big_len - 1u64] = 0x99u8
         let b4: HostBridge = rt_slot_take<HostBridge>(bh)
-        b4.clot_addrs = [0u64; 256]
-        b4.clot_lens = [0u64; 256]
-        b4.clot_gens = [0u64; 256]
+        rt_fill_u64_vec(mut b4.clot_addrs, 0u64)
+        rt_fill_u64_vec(mut b4.clot_lens, 0u64)
+        rt_fill_u64_vec(mut b4.clot_gens, 0u64)
         b4.sim.clot_sections.insert(11u8, move big_sec)
         rt_slot_put<HostBridge>(bh, move b4)
         let big_probe: [u8; 0] = []
@@ -3479,17 +3479,17 @@ test "fused_sibling_slots_caps_narrowing_overflow_and_init_ordering" {
         assert rt_slot_mod_id_get(b0, 10u32) == "alpha"
         assert rt_slot_mod_id_get(b0, 11u32) == "beta"
         assert rt_slot_mod_id_get(b0, 12u32) == "gamma"
-        // Overflow (>= 256) and nested-sibling activation fail closed with 0.
-        assert activate_fused_sibling_slots(mut ldr, mut b0, 254u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 0u32
-        assert RtC.mrt_slot_flags_get(254u32) == 0u32 && RtC.mrt_slot_flags_get(255u32) == 0u32
-        assert activate_fused_sibling_slots(mut ldr, mut b0, 256u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 0u32
+        // Overflow (>= 1024) and nested-sibling activation fail closed with 0.
+        assert activate_fused_sibling_slots(mut ldr, mut b0, 1022u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 0u32
+        assert RtC.mrt_slot_flags_get(1022u32) == 0u32 && RtC.mrt_slot_flags_get(1023u32) == 0u32
+        assert activate_fused_sibling_slots(mut ldr, mut b0, 1024u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 0u32
         assert activate_fused_sibling_slots(mut ldr, mut b0, 11u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 0u32
-        // Exact boundary fit at 253..255 succeeds, quarantines and deactivates via sibling slot.
-        assert activate_fused_sibling_slots(mut ldr, mut b0, 253u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 3u32
-        assert quarantine_fused_sibling_slots(mut ldr, mut b0, 254u32) == 3u32
-        assert RtC.mrt_slot_flags_get(253u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_flags_get(255u32) == BMOD_SLOT_FLAG_QUARANTINED
-        assert deactivate_fused_sibling_slots(mut ldr, mut b0, 255u32) == 3u32
-        assert RtC.mrt_slot_flags_get(253u32) == 0u32 && RtC.mrt_slot_flags_get(255u32) == 0u32
+        // Exact boundary fit at 1021..1023 succeeds, quarantines and deactivates via sibling slot.
+        assert activate_fused_sibling_slots(mut ldr, mut b0, 1021u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 3u32
+        assert quarantine_fused_sibling_slots(mut ldr, mut b0, 1022u32) == 3u32
+        assert RtC.mrt_slot_flags_get(1021u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_flags_get(1023u32) == BMOD_SLOT_FLAG_QUARANTINED
+        assert deactivate_fused_sibling_slots(mut ldr, mut b0, 1023u32) == 3u32
+        assert RtC.mrt_slot_flags_get(1021u32) == 0u32 && RtC.mrt_slot_flags_get(1023u32) == 0u32
         rt_slot_put<HostBridge>(bh, move b0)
 
         assert RtC.mrt_slot_flags_get(10u32) == BMOD_SLOT_FLAG_ACTIVE
@@ -3839,7 +3839,7 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
             rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let h: u64 = std.hot.box_new<MockReloadState>(MockReloadState {
-            loaded: Vec.filled<str>(256u64, ""),
+            loaded: Vec.filled<str>(MAX_MOD_SLOTS.to_u64(), ""),
             events: Vec.new<str>(),
         })
         let core: RuntimeCore = RuntimeCore.new()
@@ -3954,7 +3954,7 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
                 .Err { error } => assert error.msg == "no pack module runs in this slot",
             }
             assert !loader_slot_active_or_quarantined(core.loader, 1u32)
-            assert reload_slot_with_dyn(mut core, 999u32, "fresh.so") is .Err
+            assert reload_slot_with_dyn(mut core, 1024u32, "fresh.so") is .Err
         }
         let _done: MockReloadState = std.hot.box_take<MockReloadState>(h)
     }
@@ -4196,7 +4196,7 @@ test "a_refused_reload_changes_nothing_and_a_good_one_leaves_what_the_new_build_
             rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let h: u64 = std.hot.box_new<MockReloadState>(MockReloadState {
-            loaded: Vec.filled<str>(256u64, ""),
+            loaded: Vec.filled<str>(MAX_MOD_SLOTS.to_u64(), ""),
             events: Vec.new<str>(),
         })
         let all: u64 = abi_vtable.SVC_ALL_MASK
@@ -4292,7 +4292,8 @@ test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister"
         assert loader_find_free_slot_run(ldr, b0, 0u32).is_none()
         assert loader_find_free_slot_run(ldr, b0, 1u32) == .Some(9u32)
         assert loader_find_free_slot_run(ldr, b0, 2u32) == .Some(19u32)
-        assert loader_find_free_slot_run(ldr, b0, 250u32).is_none()
+        assert loader_find_free_slot_run(ldr, b0, 250u32) == .Some(19u32)
+        assert loader_find_free_slot_run(ldr, b0, 1010u32).is_none()
         assert loader_find_free_slot(ldr) == .Some(9u32)
         // Occupying 9 and 11 forces loader_find_free_slot to skip clot_meta_owner[12].
         ldr.slots[9u64].active = true
@@ -4311,7 +4312,7 @@ test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister"
         rt_state_handle_set(mut b0, 15u32, 150u64)
         rt_state_handle_set(mut b0, 16u32, 160u64)
         rt_state_handle_set(mut b0, 25u32, 250u64)
-        assert rtw_port_unregister_all_for_slot(mut b0, 999u32) == 0u64
+        assert rtw_port_unregister_all_for_slot(mut b0, 1024u32) == 0u64
         rt_slot_put<HostBridge>(bh, move b0)
 
         // Quarantine via sibling slot 15 isolates all of 14..16, keeps them reserved, and leaves slot 25 intact.
@@ -4334,7 +4335,7 @@ test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister"
         aux1.clot_meta_owner[16u64] = 0u16
         rt_slot_put<RtGlAux>(ah, move aux1)
         assert unload_bmod_slot(mut ldr, 16u32)
-        assert !unload_bmod_slot(mut ldr, 256u32)
+        assert !unload_bmod_slot(mut ldr, 1024u32)
         assert ldr.quarantined_count == 1u32
         assert ldr.sibling_count[14u64] == 0u16 && ldr.parent_slot[15u64] == 0u16 && ldr.parent_slot[16u64] == 0u16
         assert RtC.mrt_slot_flags_get(14u32) == 0u32 && RtC.mrt_slot_flags_get(15u32) == 0u32 && RtC.mrt_slot_flags_get(16u32) == 0u32
@@ -4724,9 +4725,9 @@ test "svc_slot_ex_ghost_double_click_and_nbt_hash_key_distinct" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         // Out-of-range rt_slot bounds checks.
-        RtC.mrt_slot_caps_set(256u32, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
-        assert RtC.mrt_slot_caps_get(256u32) == 0u64
-        assert RtC.mrt_slot_flags_get(256u32) == 0u32
+        RtC.mrt_slot_caps_set(1024u32, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        assert RtC.mrt_slot_caps_get(1024u32) == 0u64
+        assert RtC.mrt_slot_flags_get(1024u32) == 0u32
         assert RtC.mrt_slot_get(8u32) == 0u64
 
         let uh: u64 = ui_handle()
@@ -10661,7 +10662,7 @@ priv layer MockPerSlotDyn(h: u64): LoaderDyn needs { sys.SysC } {
         }
         if op == wire.BMOD_OP_SERIALIZE {
             if (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64 {
-                let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
+                let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & abi_vtable.BMOD_DISPATCH_SLOT_MASK).to_u32()
                 st.serialized_offsets.push(off)
                 let rec: [u8; 8] = [0u8; 8]
                 wire.put_u32_le(mut rec, 0u64, off)
@@ -10676,7 +10677,7 @@ priv layer MockPerSlotDyn(h: u64): LoaderDyn needs { sys.SysC } {
         }
         if op == wire.BMOD_OP_DISPATCH {
             assert (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64
-            let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
+            let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & abi_vtable.BMOD_DISPATCH_SLOT_MASK).to_u32()
             let hook_bit: u64 = abi_vtable.decode_per_slot_dispatch_hook(a1)
             assert hook_bit == wire.HOOK_CLIENT_TICK
             if off < 4u32 {
@@ -10761,7 +10762,7 @@ test "per_slot_fused_pack_isolates_trapping_child_and_reports_quarantine" {
             manifest.CAP_HUD | manifest.CAP_INPUT | manifest.CAP_WORLD_READ | manifest.CAP_WORLD_WRITE,
         )
         let st_h: u64 = std.hot.box_new<MockPerSlotState>(MockPerSlotState {
-            loaded: Vec.filled<str>(256u64, ""),
+            loaded: Vec.filled<str>(MAX_MOD_SLOTS.to_u64(), ""),
             hdr_hooks: wire.HOOK_CLIENT_TICK,
             hdr_caps: pack_caps,
             trap_offset: 1u32,
@@ -10942,7 +10943,7 @@ test "per_slot_fused_pack_root_quarantine_keeps_siblings_and_dyn_slot" {
         let all: u64 = abi_vtable.SVC_ALL_MASK
         let pack_caps: u64 = manifest.caps_to_svc_mask(manifest.CAP_HUD | manifest.CAP_WORLD_READ)
         let st_h: u64 = std.hot.box_new<MockPerSlotState>(MockPerSlotState {
-            loaded: Vec.filled<str>(256u64, ""),
+            loaded: Vec.filled<str>(MAX_MOD_SLOTS.to_u64(), ""),
             hdr_hooks: wire.HOOK_CLIENT_TICK,
             hdr_caps: pack_caps,
             trap_offset: 0u32,
@@ -11125,7 +11126,7 @@ test "saved_state_survives_trap_quarantine_and_updates_on_clean_reload" {
             rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let st_h: u64 = std.hot.box_new<MockSavedState>(MockSavedState {
-            loaded: Vec.filled<str>(256u64, ""),
+            loaded: Vec.filled<str>(MAX_MOD_SLOTS.to_u64(), ""),
             save_payload: "good-v1",
             deserialized: Vec.new<str>(),
             trap_on_tick: false,
@@ -11293,7 +11294,7 @@ priv layer MockPerSlotSavedDyn(h: u64): LoaderDyn needs { sys.SysC } {
             return abi_vtable.BMOD_HEADER_BYTES.to_i64()
         }
         if op == wire.BMOD_OP_SERIALIZE && (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64 {
-            let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
+            let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & abi_vtable.BMOD_DISPATCH_SLOT_MASK).to_u32()
             st.serialized_offsets.push(off)
             if off.to_u64() >= st.payloads.len() {
                 return 0i64
@@ -11315,7 +11316,7 @@ priv layer MockPerSlotSavedDyn(h: u64): LoaderDyn needs { sys.SysC } {
             return 0i64
         }
         if op == wire.BMOD_OP_DISPATCH && st.trap_enabled {
-            let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
+            let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & abi_vtable.BMOD_DISPATCH_SLOT_MASK).to_u32()
             if off == st.trap_offset {
                 mock_write_trap(mut trap_out, "child boom")
             }
@@ -11353,7 +11354,7 @@ test "per_slot_fused_pack_merges_fresh_sibling_state_with_quarantined_saved_stat
         init_payloads.push("t1")
         init_payloads.push("g1")
         let st_h: u64 = std.hot.box_new<MockPerSlotSavedState>(MockPerSlotSavedState {
-            loaded: Vec.filled<str>(256u64, ""),
+            loaded: Vec.filled<str>(MAX_MOD_SLOTS.to_u64(), ""),
             payloads: move init_payloads,
             serialized_offsets: Vec.new<u32>(),
             last_deserialized: Vec.new<u8>(),
@@ -14801,20 +14802,20 @@ test "world_write_act_and_world_read_senses_in_a_live_world" {
         let .Some((aop, afl, _alen)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
         assert aop == wire.CMD_ACT && afl == ACT_CMD_FLAG_CANCEL
         assert rt_flush_pending_act_cancels(mut cb) == 0u64
-        // High slot (255) fits in ACT_CMD_OWNER_MASK as 256.
+        // High slot (1023) fits in ACT_CMD_OWNER_MASK as 1024 without colliding with ACT_CMD_FLAG_CANCEL.
         cb.is_server_hook = true
-        cb.active_mod_slot = 255u32
+        cb.active_mod_slot = 1023u32
         rt_slot_put<HostBridge>(bh, move cb)
         provide { RuntimeWorldWrite(bh) } {
             assert marrow.WorldWrite.act(7u32, guard) == .Queued
         }
         let .Some((hop, hfl, _hlen)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
-        assert hop == wire.CMD_ACT && hfl == 256u16
+        assert hop == wire.CMD_ACT && hfl == 1024u16 && (hfl & ACT_CMD_OWNER_MASK) == 1024u16
         let cb2: HostBridge = rt_slot_take<HostBridge>(bh)
-        rt_acts_cancel_slot(mut cb2, 255u32)
+        rt_acts_cancel_slot(mut cb2, 1023u32)
         assert rt_flush_pending_act_cancels(mut cb2) == 1u64
         let .Some((hcop, hcfl, _hclen)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
-        assert hcop == wire.CMD_ACT && hcfl == (ACT_CMD_FLAG_CANCEL | 256u16)
+        assert hcop == wire.CMD_ACT && hcfl == (ACT_CMD_FLAG_CANCEL | 1024u16)
         world_mirror.clear_all(mut cb2.world_mirror)
         assert world_mirror.sense_around(cb2.world_mirror.senses, me) is .None
         rt_slot_put<HostBridge>(bh, move cb2)
@@ -16966,5 +16967,312 @@ test "issue_368_world_identity_reset_on_world_load_disconnect_and_shutdown" {
             assert b4.sim.dim_names.len() == 0u64
             rt_slot_put<HostBridge>(bh_after, move b4)
         }
+    }
+}
+
+priv struct I478DynState {
+    priv hdr_hooks: u64
+    priv calls: Vec<(u32, u64, bool)>
+    priv serialized: Vec<u32>
+}
+
+priv layer I478MockDyn(h: u64): LoaderDyn needs { sys.SysC } {
+    fn load_slot(_dyn_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 {
+        0i32
+    }
+    fn call(_dyn_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        let st: I478DynState = std.hot.box_take<I478DynState>(h)
+        defer std.hot.box_put<I478DynState>(h, move st)
+        if op == wire.BMOD_OP_ABI_VER {
+            return if a0 == 1u64 {
+                (marrow.SDK_SCHEMA_HASH & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
+            } else {
+                abi_vtable.ABI_VTABLE_VERSION.to_i64()
+            }
+        }
+        if op == wire.BMOD_OP_EXPORT_VTBL {
+            sys.SysC.msys_mem_write(a0, mock_per_slot_header(st.hdr_hooks, abi_vtable.SVC_BIT_CORE, 0x0478_0001u64))
+            return abi_vtable.BMOD_HEADER_BYTES.to_i64()
+        }
+        if op == wire.BMOD_OP_SERIALIZE && (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64 {
+            let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & abi_vtable.BMOD_DISPATCH_SLOT_MASK).to_u32()
+            st.serialized.push(off)
+            if off == 299u32 || off == 1023u32 {
+                let rec: [u8; 8] = [0u8; 8]
+                wire.put_u32_le(mut rec, 0u64, off)
+                wire.put_u32_le(mut rec, 4u64, 0u32)
+                sys.SysC.msys_mem_write(a0, rec)
+                return 8i64
+            }
+            return 0i64
+        }
+        if op == wire.BMOD_OP_DISPATCH {
+            let tagged: bool = (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64
+            let idx_tagged: bool = (a1 & abi_vtable.BMOD_DISPATCH_INDEX_TAG) != 0u64
+            let off: u32 = if tagged {
+                ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & abi_vtable.BMOD_DISPATCH_SLOT_MASK).to_u32()
+            } else {
+                0xFFFF_FFFFu32
+            }
+            let hook: u64 = abi_vtable.decode_per_slot_dispatch_hook(a1)
+            st.calls.push((off, hook, idx_tagged))
+            return 0i64
+        }
+        0i64
+    }
+    fn retire_slot(_dyn_slot: u32) -> str {
+        ""
+    }
+}
+
+priv fn i478_make_siblings(prefix: str, count: u32, mark_a: u32, mark_b: u32, hooks: u64) -> Vec<FusedSiblingEntry> {
+    let out: Vec<FusedSiblingEntry> = Vec.with_capacity<FusedSiblingEntry>(count.to_u64())
+    let i: u32 = 0u32
+    while i < count {
+        let hm: u64 = if i == mark_a || i == mark_b { hooks } else { 0u64 }
+        out.push(FusedSiblingEntry { id: "${prefix}_${i}", caps_mask: 0u64, hooks_mask: hm })
+        i += 1u32
+    }
+    out
+}
+
+test "issue_478_max_mod_slots_1024_load_dispatch_csr_and_errors" {
+    // 1. Cross-package slot cap parity at 1024.
+    assert MAX_MOD_SLOTS == 1024u32
+    assert abi_vtable.BMOD_MAX_MOD_SLOTS == 1024u32
+    assert MAX_MMAP_SLOTS == 1024u32
+    assert MOD_SLOT_MASK_WORDS == 16u64
+    assert MOD_CFG_MAX_MODS == 1024u64
+    assert MOD_LOG_MAX_TRACKED_MODS == 1024u64
+    assert diag.MAX_SLOTS == 1024u64
+    assert agent.MAX_SLOTS == 1024u64
+    assert save.WORLD_SAVE_MAX_SLOTS == 1024u64
+
+    // 2. MOD_CFG_MAX_MODS accepts 1024 distinct mod buckets and rejects the 1025th.
+    let cfg: ModCfgStore = ModCfgStore.new()
+    let ci: u64 = 0u64
+    while ci < 1024u64 {
+        assert mod_cfg_find_or_add_bucket(mut cfg, "cfg_mod_${ci}") == .Some(ci)
+        ci += 1u64
+    }
+    assert mod_cfg_find_or_add_bucket(mut cfg, "cfg_mod_1024").is_none()
+
+    // 3. hook_sub_offsets (Vec<u32>) does not overflow u16 when all 1024 slots subscribe to all 64 indexed hooks (65536).
+    {
+        let csr_ldr: BmodLoader = BmodLoader.new()
+        let si: u64 = 0u64
+        while si < MAX_MOD_SLOTS.to_u64() {
+            csr_ldr.slots[si].active = true
+            csr_ldr.slots[si].enabled = true
+            csr_ldr.slots[si].dyn_slot = si.to_u32()
+            csr_ldr.slots[si].hooks_mask = LOADER_HOOK_SLOTS_MASK
+            si += 1u64
+        }
+        loader_refresh_hooks(mut csr_ldr)
+        assert csr_ldr.hook_sub_offsets.len() == LOADER_HOOK_SLOTS + 1u64
+        let total_off: u32 = csr_ldr.hook_sub_offsets[LOADER_HOOK_SLOTS]
+        assert total_off == 65536u32
+        assert total_off == (LOADER_HOOK_SLOTS * MAX_MOD_SLOTS.to_u64()).to_u32()
+        let last_r: (u64, u64) = loader_hook_subscribers_range(csr_ldr, LOADER_HOOK_SLOTS - 1u64)
+        assert last_r.0 == (LOADER_HOOK_SLOTS - 1u64) * 1024u64 && last_r.1 == LOADER_HOOK_SLOTS * 1024u64
+        assert csr_ldr.hook_sub_slots[last_r.0] == 0u16
+        assert csr_ldr.hook_sub_slots[last_r.1 - 1u64] == 1023u16
+    }
+
+    // 4. Per-slot lock bounds at 1023 (valid) and 1024 (rejected) while g_mrt_lock is not held.
+    provide { RtC } {
+        assert RtC.mrt_slot_lock(1023u32) == 1i32
+        RtC.mrt_slot_unlock(1023u32)
+        assert RtC.mrt_slot_lock(1024u32) == 0i32
+        assert RtC.mrt_vtable_addr(1023u32) != 0u64
+        assert RtC.mrt_vtable_addr(1024u32) == 0u64
+    }
+
+    // 5. Load and dispatch 300-mod and 1024-mod fused packs, reject 1025-mod pack, and distinguish full vs fragmented.
+    provide { sys.SysC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        rt_gl_aux_reset_offline()
+        RtC.mrt_slot_caps_reset_all()
+        defer {
+            RtC.mrt_slot_caps_reset_all()
+            rt_gl_aux_reset_offline()
+        }
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
+        defer {
+            let _mine: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let dir: str = test_temp_subdir("lt-i478-slots")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        let _mk: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        assert _mk
+        let cache_dir: str = path_join(dir, BMOD_CACHE_LEAF)
+
+        let both_hooks: u64 = wire.HOOK_CLIENT_TICK | wire.HOOK_XP_ORB
+        let st_h: u64 = std.hot.box_new<I478DynState>(I478DynState {
+            hdr_hooks: both_hooks,
+            calls: Vec.new<(u32, u64, bool)>(),
+            serialized: Vec.new<u32>(),
+        })
+        defer {
+            let _drop: I478DynState = std.hot.box_take<I478DynState>(st_h)
+        }
+
+        // 5a. 300-mod fused .clot mounted at high mmap slot 300.
+        let sib300: Vec<FusedSiblingEntry> = i478_make_siblings("p300", 300u32, 0u32, 299u32, both_hooks)
+        let img300: Vec<u8> = lt_build_fused_mod_clot(sib300.view_of(), true)
+        let p300: str = path_join(dir, "pack300.clot")
+        let _w300: bool = try { std.sys.Fs.write_atomic(p300, img300.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert _w300
+        assert sys.SysC.msys_mmap_open(300u32, p300) == img300.len().to_i64()
+        defer sys.SysC.msys_mmap_close(300u32)
+
+        let ldr: BmodLoader = BmodLoader.new()
+        let base300: i32 = provide { I478MockDyn(st_h) } {
+            extract_and_load_clot_bmod_with_dyn(
+                mut ldr, 300u32, cache_dir, 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_4_1,
+            )
+        }
+        assert base300 == 0i32
+        assert ldr.sibling_count[0u64] == 300u16
+        assert RtC.mrt_slot_flags_get(299u32) == BMOD_SLOT_FLAG_ACTIVE
+
+        provide { I478MockDyn(st_h) } {
+            let _o1: u32 = dispatch_hook_with_dyn(mut ldr, 0u64, wire.HOOK_CLIENT_TICK)
+            let _o2: u32 = dispatch_hook_with_dyn(mut ldr, 0u64, wire.HOOK_XP_ORB)
+            let empty_prev: [u8; 0] = []
+            let saved: Result<Vec<u8>, str> = save_module_state_for_pack(ldr, 0u32, 300u32, empty_prev)
+            match saved {
+                .Ok { value } => {
+                    assert value.len() == 8u64
+                    assert wire.get_u32_le(value.view_of(), 0u64) == 299u32
+                },
+                .Err { .. } => assert false,
+            }
+        }
+        {
+            let st: I478DynState = std.hot.box_take<I478DynState>(st_h)
+            assert st.calls.len() == 4u64
+            assert st.calls[0u64] == (0u32, wire.HOOK_CLIENT_TICK, false)
+            assert st.calls[1u64] == (299u32, wire.HOOK_CLIENT_TICK, false)
+            assert st.calls[2u64] == (0u32, wire.HOOK_XP_ORB, true)
+            assert st.calls[3u64] == (299u32, wire.HOOK_XP_ORB, true)
+            assert st.serialized.len() == 300u64 && st.serialized[299u64] == 299u32
+            st.calls.clear()
+            st.serialized.clear()
+            std.hot.box_put<I478DynState>(st_h, move st)
+        }
+
+        // 5b. 1025-mod .clot is rejected with the plain oversized message.
+        let sib1025: Vec<FusedSiblingEntry> = i478_make_siblings("big", 1025u32, 0u32, 1024u32, 0u64)
+        let img1025: Vec<u8> = lt_build_fused_mod_clot(sib1025.view_of(), true)
+        let p1025: str = path_join(dir, "pack1025.clot")
+        let _w1025: bool = try { std.sys.Fs.write_atomic(p1025, img1025.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert _w1025
+        assert sys.SysC.msys_mmap_open(1023u32, p1025) == img1025.len().to_i64()
+        defer sys.SysC.msys_mmap_close(1023u32)
+        let rc1025: i32 = provide { I478MockDyn(st_h) } {
+            extract_and_load_clot_bmod_with_dyn(
+                mut ldr, 1023u32, cache_dir, 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_4_1,
+            )
+        }
+        assert rc1025 == LOADER_ERR_INVALID
+        assert ldr.last_error.contains("this pack has 1025 mods, Marrow can load at most 1024")
+
+        // 5c. Full 1024-mod fused pack dispatches slot_offset 300 and 1023 for hook < 48 and hook >= 48.
+        provide { I478MockDyn(st_h) } {
+            loader_shutdown_all_with_dyn(mut ldr)
+        }
+        let sib1024: Vec<FusedSiblingEntry> = i478_make_siblings("full", 1024u32, 300u32, 1023u32, both_hooks)
+        let img1024: Vec<u8> = lt_build_fused_mod_clot(sib1024.view_of(), true)
+        let p1024: str = path_join(dir, "pack1024.clot")
+        let _w1024: bool = try { std.sys.Fs.write_atomic(p1024, img1024.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert _w1024
+        assert sys.SysC.msys_mmap_open(1022u32, p1024) == img1024.len().to_i64()
+        defer sys.SysC.msys_mmap_close(1022u32)
+        let base1024: i32 = provide { I478MockDyn(st_h) } {
+            extract_and_load_clot_bmod_with_dyn(
+                mut ldr, 1022u32, cache_dir, 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_4_1,
+            )
+        }
+        assert base1024 == 0i32
+        assert RtC.mrt_slot_flags_get(1023u32) == BMOD_SLOT_FLAG_ACTIVE
+        provide { I478MockDyn(st_h) } {
+            let _o3: u32 = dispatch_hook_with_dyn(mut ldr, 0u64, wire.HOOK_CLIENT_TICK)
+            let _o4: u32 = dispatch_hook_with_dyn(mut ldr, 0u64, wire.HOOK_XP_ORB)
+        }
+        {
+            let st: I478DynState = std.hot.box_take<I478DynState>(st_h)
+            assert st.calls.len() == 4u64
+            assert st.calls[0u64] == (300u32, wire.HOOK_CLIENT_TICK, false)
+            assert st.calls[1u64] == (1023u32, wire.HOOK_CLIENT_TICK, false)
+            assert st.calls[2u64] == (300u32, wire.HOOK_XP_ORB, true)
+            assert st.calls[3u64] == (1023u32, wire.HOOK_XP_ORB, true)
+            std.hot.box_put<I478DynState>(st_h, move st)
+        }
+
+        // 5d. Full error message vs fragmented error message.
+        let sib2: Vec<FusedSiblingEntry> = i478_make_siblings("two", 2u32, 0u32, 1u32, 0u64)
+        let img2: Vec<u8> = lt_build_fused_mod_clot(sib2.view_of(), true)
+        let p2: str = path_join(dir, "pack2.clot")
+        let _w2: bool = try { std.sys.Fs.write_atomic(p2, img2.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert _w2
+        assert sys.SysC.msys_mmap_open(1021u32, p2) == img2.len().to_i64()
+        defer sys.SysC.msys_mmap_close(1021u32)
+        let rc_full: i32 = provide { I478MockDyn(st_h) } {
+            extract_and_load_clot_bmod_with_dyn(
+                mut ldr, 1021u32, cache_dir, 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_4_1,
+            )
+        }
+        assert rc_full == LOADER_ERR_INVALID
+        assert ldr.last_error.contains("mod slots are full")
+        assert ldr.last_error.contains("1024/1024 used, 0 free")
+
+        // Carve two non-adjacent 1-slot holes (slots 10 and 500) with 1022 active slots.
+        provide { I478MockDyn(st_h) } {
+            loader_shutdown_all_with_dyn(mut ldr)
+        }
+        let fi: u64 = 0u64
+        while fi < MAX_MOD_SLOTS.to_u64() {
+            if fi != 10u64 && fi != 500u64 {
+                ldr.slots[fi].active = true
+            }
+            fi += 1u64
+        }
+        let rc_frag: i32 = provide { I478MockDyn(st_h) } {
+            extract_and_load_clot_bmod_with_dyn(
+                mut ldr, 1021u32, cache_dir, 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_4_1,
+            )
+        }
+        assert rc_frag == LOADER_ERR_INVALID
+        assert ldr.last_error.contains("free mod slots are fragmented")
+        assert ldr.last_error.contains("1022/1024 used, 2 free")
+        assert ldr.last_error.contains("largest contiguous run is 1")
+
+        // 6. High-slot (1023) runtime bridge bitsets and high-water tracking.
+        let bh_st: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_hud_set_suppress(mut bh_st, 1023u32, marrow.HUD_SUPPRESS_BOSSBAR)
+        assert bh_st.hud_phase.ctrl_high_water == 1024u32 && bh_st.hud_phase.eff_suppress == marrow.HUD_SUPPRESS_BOSSBAR
+        assert !rt_hud_set_suppress(mut bh_st, 1024u32, marrow.HUD_SUPPRESS_BOSSBAR)
+        rt_hud_phase_clear_slot(mut bh_st, 1023u32)
+        assert bh_st.hud_phase.ctrl_high_water == 0u32 && bh_st.hud_phase.eff_suppress == 0u32
+        assert rt_cam_set_hand_hidden(mut bh_st, 1023u32, true)
+        assert !rt_cam_set_hand_hidden(mut bh_st, 1024u32, true)
+        rt_cam_clear_slot(mut bh_st, 1023u32)
+        assert rt_pose_add(mut bh_st, 1023u32, ai.EntityId.from_parts(1u32, 1u32), marrow.POSE_PART_HEAD, [0.1f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        assert !rt_pose_add(mut bh_st, 1024u32, ai.EntityId.from_parts(1u32, 1u32), marrow.POSE_PART_HEAD, [0.1f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        rt_slot_put<HostBridge>(bh, move bh_st)
+
+        let topo: [u16; 2] = [300u16, 0u16]
+        rt_tp_apply_loader_topo_order(mut ldr, 10u32, 301u32, topo)
+        assert ldr.slots[310u64].topo_rank == 10u32 * MAX_MOD_SLOTS
+        assert ldr.slots[10u64].topo_rank == 10u32 * MAX_MOD_SLOTS + 1u32
     }
 }

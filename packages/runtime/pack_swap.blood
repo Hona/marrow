@@ -100,7 +100,7 @@ pub struct CdylibBudget {
 
 /// One target `.clot` slot inside a staged full pack-swap plan.
 pub struct StagedSwapSlot {
-    /// Target `msys_mmap` slot index (`0..255`).
+    /// Target `msys_mmap` slot index (`0..1023`).
     pub slot: u32
     /// Filesystem path to the `.clot` archive.
     pub path: str
@@ -1028,8 +1028,11 @@ priv fn ps_probe_clot_fd(
     // Validate SECT_MOD_TABLE count, raw mod IDs, and declared capability policy before teardown.
     let mod_ids: Vec<str> = Vec.new<str>()
     if clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_MOD_TABLE) is .Some((mt_off, mt_n, mt_len)) {
-        if mt_n > MAX_MOD_SLOTS.to_u64() || mt_n * pack.MOD_ENTRY_BYTES != mt_len {
-            return .Err((PACK_SWAP_ERR_VERIFY, "invalid or oversized SECT_MOD_TABLE"))
+        if mt_n > std.u64.MAX / pack.MOD_ENTRY_BYTES || mt_n * pack.MOD_ENTRY_BYTES != mt_len {
+            return .Err((PACK_SWAP_ERR_VERIFY, "invalid SECT_MOD_TABLE"))
+        }
+        if mt_n > MAX_MOD_SLOTS.to_u64() {
+            return .Err((PACK_SWAP_ERR_VERIFY, "this pack has ${mt_n} mods, Marrow can load at most ${MAX_MOD_SLOTS}"))
         }
         if mt_n > 0u64 {
             if !ps_read_exact_at(fd, mt_off, mt_len, mut scratch) {
@@ -1151,8 +1154,9 @@ priv fn ps_verify_mapped_clot(
     if ps_check_mmet_bytes(mmet_buf, mmet_rc.to_u64(), host_mc_code, has_any_bmod) is .Err(msg) {
         return .Err((PACK_SWAP_ERR_VERIFY, move msg))
     }
-    let .Some(mod_n) = count_clot_mod_entries(slot, addr, len, gen) else {
-        return .Err((PACK_SWAP_ERR_VERIFY, "invalid or oversized SECT_MOD_TABLE"))
+    let mod_n: u32 = match check_clot_mod_entry_count(slot, addr, len, gen) {
+        .Ok { value } => value,
+        .Err { error } => return .Err((PACK_SWAP_ERR_VERIFY, move error)),
     }
     let entries: Vec<ClotModEntry> = if mod_n > 0u32 {
         read_clot_mod_table_entries(slot, addr, len, gen)
@@ -1421,7 +1425,7 @@ priv fn ps_parse_swap_begin(payload: [u8]) -> Result<StagedSwapPlan, i32> {
         std.json.Bad { .. } => return .Err(CTL_ERR_INVALID),
     }
     let slots: Vec<StagedSwapSlot> = Vec.new<StagedSwapSlot>()
-    let seen: [bool; 256] = [false; 256]
+    let seen: [u64; 16] = [0u64; 16]
     let sit: std.json.Cursor = slots_cur
     loop {
         let el: Option<std.json.Cursor> = try { sit.next_elem()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
@@ -1433,11 +1437,10 @@ priv fn ps_parse_swap_begin(payload: [u8]) -> Result<StagedSwapPlan, i32> {
             .Ok { value } => move value,
             .Err { error } => return .Err(error),
         }
-        let si: u64 = s.slot.to_u64()
-        if seen[si] {
+        if s.slot >= MAX_MMAP_SLOTS || rt_slot_bit_get(seen, s.slot) {
             return .Err(CTL_ERR_INVALID)
         }
-        seen[si] = true
+        seen = rt_slot_bit_set(seen, s.slot)
         slots.push(move s)
     }
     if !is_remote {
@@ -1792,9 +1795,9 @@ priv fn ps_zero_all_clot_slots(mut core: RuntimeCore) needs { sys.SysC, RtC } {
     core.clot_slot = 0u32
     core.clot_addr = 0u64
     core.clot_len = 0u64
-    core.clot_addrs = [0u64; 256]
-    core.clot_lens = [0u64; 256]
-    core.clot_gens = [0u64; 256]
+    rt_fill_u64_vec(mut core.clot_addrs, 0u64)
+    rt_fill_u64_vec(mut core.clot_lens, 0u64)
+    rt_fill_u64_vec(mut core.clot_gens, 0u64)
     core.clot_path = ""
     let pi: u64 = 0u64
     while pi < core.clot_paths.len() {
@@ -1807,14 +1810,14 @@ priv fn ps_zero_all_clot_slots(mut core: RuntimeCore) needs { sys.SysC, RtC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         b_sl[0u64].clot_addr = 0u64
         b_sl[0u64].clot_len = 0u64
-        b_sl[0u64].clot_addrs = [0u64; 256]
-        b_sl[0u64].clot_lens = [0u64; 256]
-        b_sl[0u64].clot_gens = [0u64; 256]
+        rt_fill_u64_vec(mut b_sl[0u64].clot_addrs, 0u64)
+        rt_fill_u64_vec(mut b_sl[0u64].clot_lens, 0u64)
+        rt_fill_u64_vec(mut b_sl[0u64].clot_gens, 0u64)
         b_sl[0u64].cached_clot_addr = 0u64
         b_sl[0u64].cached_clot_len = 0u64
-        b_sl[0u64].cached_clot_addrs = [0u64; 256]
-        b_sl[0u64].cached_clot_lens = [0u64; 256]
-        b_sl[0u64].cached_clot_gens = [0u64; 256]
+        rt_fill_u64_vec(mut b_sl[0u64].cached_clot_addrs, 0u64)
+        rt_fill_u64_vec(mut b_sl[0u64].cached_clot_lens, 0u64)
+        rt_fill_u64_vec(mut b_sl[0u64].cached_clot_gens, 0u64)
         b_sl[0u64].sim.content_pack = Vec.new<u8>()
         b_sl[0u64].extra_content_packs.clear()
         b_sl[0u64].clot_mtag_tables.clear()
@@ -1882,7 +1885,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
     core.active_dyn_slots_quarantined = 0u32
     core.active_dyn_slots_subs_gen = 0u64
     core.active_dyn_slots_valid = false
-    core.hud_popover_slots = [0u64; 4]
+    core.hud_popover_slots = [0u64; 16]
     core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
     core.hud_prev_screen_open = false
     rt_reset_focused_capture_state(mut core)
@@ -2027,7 +2030,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         b_sl[0u64].current_client_command_text = ""
         b_sl[0u64].current_screen_mouse_event = .None
         b_sl[0u64].menu_continue_requested = false
-        b_sl[0u64].menu_continue_slots = [0u64; 4]
+        b_sl[0u64].menu_continue_slots = [0u64; 16]
         b_sl[0u64].in_combat_damage = false
         b_sl[0u64].current_combat_info = marrow.combat_event_info_empty()
         b_sl[0u64].current_xp_orb_event = .None
@@ -3861,7 +3864,7 @@ priv fn rt_query_pack_swap_status_json(
 }
 
 /// Answers `QUERY_CLOT_SLOT_MCNT` (`24`): raw `SECT_CONTENT_DEFS` bytes for a single mounted or
-/// staged `clot_slot` (`0..255`). Returns `0` if absent, `-1` if out of range, `-2` if stale gen.
+/// staged `clot_slot` (`0..1023`). Returns `0` if absent, `-1` if out of range, `-2` if stale gen.
 priv fn rt_query_clot_slot_mcnt(
     core: RuntimeCore,
     arg: u64,

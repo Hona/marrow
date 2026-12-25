@@ -1843,23 +1843,24 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testClotSlotLimit256AndOrderIndependentPackHash(Path tmp) throws Exception {
-        checkEq(256, HostCoreRuntime.MAX_CLOT_SLOTS, "MAX_CLOT_SLOTS is 256");
-        checkEq(256, VirtualPackV2.MAX_SLOTS, "VirtualPackV2.MAX_SLOTS matches MAX_CLOT_SLOTS");
+        checkEq(1024, HostCoreRuntime.MAX_CLOT_SLOTS, "MAX_CLOT_SLOTS is 1024");
+        checkEq(1024, VirtualPackV2.MAX_SLOTS, "VirtualPackV2.MAX_SLOTS matches MAX_CLOT_SLOTS");
+        checkEq(1024, LodBridgeCodec.MAX_MOD_SLOTS, "LodBridgeCodec.MAX_MOD_SLOTS matches MAX_CLOT_SLOTS");
 
-        Path dir = Files.createDirectories(tmp.resolve("clot-slots-256"));
+        Path dir = Files.createDirectories(tmp.resolve("clot-slots-1024"));
         byte[] baseClot = buildClotWithMmet(HostAbi.MC_26_4_1, 0L);
-        List<Path> all258 = new ArrayList<Path>(258);
-        for (int i = 0; i < 258; i++) {
-            Path p = dir.resolve(String.format(Locale.ROOT, "mod-%03d.clot", i));
+        List<Path> all1026 = new ArrayList<Path>(1026);
+        for (int i = 0; i < 1026; i++) {
+            Path p = dir.resolve(String.format(Locale.ROOT, "mod-%04d.clot", i));
             Files.write(p, baseClot);
-            all258.add(p);
+            all1026.add(p);
         }
 
-        // 1. Mounting 20 (> 16) and 256 .clot files succeeds without dropping any.
+        // 1. Mounting 20 (> 16), 300 (> 256), and 1024 .clot files succeeds without dropping any.
         MockBackend b = new MockBackend();
         HostCoreRuntime rt = new HostCoreRuntime(b, dir.resolve("game"), HostAbi.MC_26_4_1, true, false, false);
         try {
-            List<Path> first20 = all258.subList(0, 20);
+            List<Path> first20 = all1026.subList(0, 20);
             checkEq(20, rt.mountClots(first20), "mountClots mounts all 20 .clot files");
             checkEq(20, rt.mountedClotCount(), "mountedClotCount == 20");
             checkEq(20, rt.discoveredClotCount(), "discoveredClotCount == 20");
@@ -1868,37 +1869,42 @@ public final class HostCoreRuntimeTest {
             check(!b.configs.containsKey("clot_path") && !b.configs.containsKey("clot_path.19"),
                 "mountClots skips redundant clot_path[.N] setConfig double-mount");
 
-            List<Path> first256 = all258.subList(0, 256);
-            checkEq(256, rt.mountClots(first256), "mountClots mounts all 256 .clot files");
-            checkEq(256, rt.mountedClotCount(), "mountedClotCount == 256");
-            checkEq(first256.get(255).toAbsolutePath().toString(), b.mappedClots.get(255L), "slot 255 mapped via mmapClot");
-            check(!b.configs.containsKey("clot_path.255"), "slot 255 skips clot_path.255 setConfig");
+            List<Path> first300 = all1026.subList(0, 300);
+            checkEq(300, rt.mountClots(first300), "mountClots mounts all 300 .clot files");
+            checkEq(300, rt.mountedClotCount(), "mountedClotCount == 300");
+            checkEq(first300.get(299).toAbsolutePath().toString(), b.mappedClots.get(299L), "slot 299 mapped via mmapClot");
+
+            List<Path> first1024 = all1026.subList(0, 1024);
+            checkEq(1024, rt.mountClots(first1024), "mountClots mounts all 1024 .clot files");
+            checkEq(1024, rt.mountedClotCount(), "mountedClotCount == 1024");
+            checkEq(first1024.get(1023).toAbsolutePath().toString(), b.mappedClots.get(1023L), "slot 1023 mapped via mmapClot");
+            check(!b.configs.containsKey("clot_path.1023"), "slot 1023 skips clot_path.1023 setConfig");
             for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
-                check(!"CLOT_SLOT_LIMIT".equals(e.code()), "no CLOT_SLOT_LIMIT at <= 256 slots");
+                check(!"CLOT_SLOT_LIMIT".equals(e.code()), "no CLOT_SLOT_LIMIT at <= 1024 slots");
             }
 
-            // 2. Mounting 258 (> 256) fails closed with CLOT_SLOT_LIMIT ERROR naming every skipped file.
+            // 2. Mounting 1026 (> 1024) fails closed with CLOT_SLOT_LIMIT ERROR naming every skipped file.
             java.io.PrintStream prevErr = System.err;
             ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
             IllegalStateException caught = null;
             System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
             try {
-                rt.mountClots(all258);
+                rt.mountClots(all1026);
             } catch (IllegalStateException ise) {
                 caught = ise;
             } finally {
                 System.setErr(prevErr);
             }
             String errText = new String(errBuf.toByteArray(), StandardCharsets.UTF_8);
-            check(caught != null, "mountClots(258) throws IllegalStateException");
-            check(caught.getMessage().contains("258")
-                && caught.getMessage().contains("mod-256.clot")
-                && caught.getMessage().contains("mod-257.clot"),
+            check(caught != null, "mountClots(1026) throws IllegalStateException");
+            check(caught.getMessage().contains("1026")
+                && caught.getMessage().contains("mod-1024.clot")
+                && caught.getMessage().contains("mod-1025.clot"),
                 "exception names total count and both skipped files");
             check(errText.contains("[Marrow] ERROR:")
                 && errText.contains("CLOT_SLOT_LIMIT")
-                && errText.contains("mod-256.clot")
-                && errText.contains("mod-257.clot"),
+                && errText.contains("mod-1024.clot")
+                && errText.contains("mod-1025.clot"),
                 "stderr prints [Marrow] ERROR naming both skipped files");
             HostDiagRing.Entry limitEntry = null;
             for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
@@ -1908,9 +1914,9 @@ public final class HostCoreRuntimeTest {
             }
             check(limitEntry != null && limitEntry.severity() == HostDiagRing.Severity.ERROR,
                 "CLOT_SLOT_LIMIT recorded at ERROR severity");
-            check(limitEntry.message().contains("258")
-                && limitEntry.message().contains("mod-256.clot")
-                && limitEntry.message().contains("mod-257.clot"),
+            check(limitEntry.message().contains("1026")
+                && limitEntry.message().contains("mod-1024.clot")
+                && limitEntry.message().contains("mod-1025.clot"),
                 "CLOT_SLOT_LIMIT diagnostic names total count and both skipped files");
             checkEq(0, rt.mountedClotCount(), "overflow leaves mountedClotCount == 0");
             checkEq(0, rt.discoveredClotCount(), "overflow leaves discoveredClotCount == 0");
@@ -11753,9 +11759,12 @@ public final class HostCoreRuntimeTest {
         checkEq(0, HostCoreRuntime.parseClotPathConfigSlot("clot_path"), "i410: parse clot_path");
         checkEq(1, HostCoreRuntime.parseClotPathConfigSlot("clot_path.1"), "i410: parse clot_path.1");
         checkEq(255, HostCoreRuntime.parseClotPathConfigSlot("clot_path_255"), "i410: parse clot_path_255");
+        checkEq(256, HostCoreRuntime.parseClotPathConfigSlot("clot_path.256"), "i478: parse clot_path.256");
+        checkEq(1023, HostCoreRuntime.parseClotPathConfigSlot("clot_path_1023"), "i478: parse clot_path_1023");
         checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path.0"), "i410: reject clot_path.0");
         checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path.01"), "i410: reject clot_path.01");
-        checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path.256"), "i410: reject clot_path.256");
+        checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path.1024"), "i478: reject clot_path.1024");
+        checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path.10000"), "i478: reject clot_path.10000");
         checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path."), "i410: reject clot_path.");
         checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path_abc"), "i410: reject clot_path_abc");
         checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("other"), "i410: reject other");

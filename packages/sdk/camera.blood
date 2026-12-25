@@ -212,10 +212,10 @@ pub struct SimCameraCtrl {
     pub fov_scales: Vec<(u32, f32)>
     /// Active non-inherit `(mod_slot, mode)` smooth-camera overrides in update order (last wins).
     pub smooth_modes: Vec<(u32, u8)>
-    /// 256-bit mask of mod slots requesting hidden first-person hands.
-    pub hand_hidden_slots: [u64; 4]
-    /// 256-bit mask of mod slots requesting vanilla block-outline suppression.
-    pub outline_hidden_slots: [u64; 4]
+    /// 1024-bit mask of mod slots requesting hidden first-person hands.
+    pub hand_hidden_slots: [u64; 16]
+    /// 1024-bit mask of mod slots requesting vanilla block-outline suppression.
+    pub outline_hidden_slots: [u64; 16]
 }
 
 /// Creates an empty `SimCameraCtrl` with zero heap allocations.
@@ -224,19 +224,26 @@ pub fn sim_camera_ctrl_new() -> SimCameraCtrl {
     SimCameraCtrl {
         fov_scales: Vec.new<(u32, f32)>(),
         smooth_modes: Vec.new<(u32, u8)>(),
-        hand_hidden_slots: [0u64; 4],
-        outline_hidden_slots: [0u64; 4],
+        hand_hidden_slots: [0u64; 16],
+        outline_hidden_slots: [0u64; 16],
     }
 }
 
 @budget(max_heap_allocs: 0)
-priv fn cam_mask_any(m: [u64; 4]) -> bool {
-    m[0u64] != 0u64 || m[1u64] != 0u64 || m[2u64] != 0u64 || m[3u64] != 0u64
+priv fn cam_mask_any(m: [u64; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if m[i] != 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 @budget(max_heap_allocs: 0)
-priv fn cam_mask_set(mut m: [u64; 4], slot: u32, on: bool) {
-    if slot >= 256u32 {
+priv fn cam_mask_set(mut m: [u64; 16], slot: u32, on: bool) {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS {
         return
     }
     let w: u64 = (slot >> 6u32).to_u64()
@@ -292,7 +299,7 @@ pub fn sim_camera_ctrl_outline_hidden(c: SimCameraCtrl) -> bool {
 
 /// Updates `slot`'s FOV scale in `c`. Rejects non-finite or non-positive values without mutating `c`.
 pub fn sim_camera_ctrl_set_fov(mut c: SimCameraCtrl, slot: u32, scale: f32) -> bool {
-    if slot >= 256u32 || !fov_scale_valid(scale) {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !fov_scale_valid(scale) {
         return false
     }
     let clamped: f32 = fov_scale_clamp(scale)
@@ -335,7 +342,7 @@ priv fn cam_remove_smooth_slot(mut c: SimCameraCtrl, slot: u32) -> bool {
 
 /// Updates `slot`'s smooth-camera override mode in `c`. Rejects `mode > 2` without mutating `c`.
 pub fn sim_camera_ctrl_set_smooth(mut c: SimCameraCtrl, slot: u32, mode: u8) -> bool {
-    if slot >= 256u32 || !smooth_camera_mode_valid(mode) {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !smooth_camera_mode_valid(mode) {
         return false
     }
     let _removed: bool = cam_remove_smooth_slot(mut c, slot)
@@ -348,7 +355,7 @@ pub fn sim_camera_ctrl_set_smooth(mut c: SimCameraCtrl, slot: u32, mode: u8) -> 
 /// Updates `slot`'s first-person hand-hidden flag in `c`.
 @budget(max_heap_allocs: 0)
 pub fn sim_camera_ctrl_set_hand_hidden(mut c: SimCameraCtrl, slot: u32, hidden: bool) -> bool {
-    if slot >= 256u32 {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS {
         return false
     }
     cam_mask_set(mut c.hand_hidden_slots, slot, hidden)
@@ -358,7 +365,7 @@ pub fn sim_camera_ctrl_set_hand_hidden(mut c: SimCameraCtrl, slot: u32, hidden: 
 /// Updates `slot`'s vanilla block-outline-hidden flag in `c`.
 @budget(max_heap_allocs: 0)
 pub fn sim_camera_ctrl_set_outline_hidden(mut c: SimCameraCtrl, slot: u32, hidden: bool) -> bool {
-    if slot >= 256u32 {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS {
         return false
     }
     cam_mask_set(mut c.outline_hidden_slots, slot, hidden)
@@ -367,7 +374,7 @@ pub fn sim_camera_ctrl_set_outline_hidden(mut c: SimCameraCtrl, slot: u32, hidde
 
 /// Clears all camera overrides owned by `slot` in `c`. Returns `true` if any entry was removed.
 pub fn sim_camera_ctrl_clear_slot(mut c: SimCameraCtrl, slot: u32) -> bool {
-    if slot >= 256u32 {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS {
         return false
     }
     let changed: bool = false
@@ -401,8 +408,8 @@ pub fn sim_camera_ctrl_clear_slot(mut c: SimCameraCtrl, slot: u32) -> bool {
 pub fn sim_camera_ctrl_clear_all(mut c: SimCameraCtrl) {
     c.fov_scales.clear()
     c.smooth_modes.clear()
-    c.hand_hidden_slots = [0u64; 4]
-    c.outline_hidden_slots = [0u64; 4]
+    c.hand_hidden_slots = [0u64; 16]
+    c.outline_hidden_slots = [0u64; 16]
 }
 
 /// Clears all `SimHost` camera overrides owned by `slot` and recomputes the composed `SimState` fields.

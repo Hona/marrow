@@ -177,6 +177,7 @@ public final class CrossLangWireTest {
             verifyHostAbiSourceIsGenerated(repoRoot, ioDir);
             verifyContract7SynthMouseAndShaderState(ioDir, fx);
             verifyContract9PackSyncWire(ioDir);
+            verifyContract10ModSlotCapParity(repoRoot, ioDir);
         } finally {
             try {
                 backend.shutdown();
@@ -1536,6 +1537,66 @@ public final class CrossLangWireTest {
     }
 
     // -------------------------------------------------------------------------
+    // Contract 10: MAX_MOD_SLOTS / MAX_CLOT_SLOTS parity across Blood, C11, and Java
+    // -------------------------------------------------------------------------
+
+    private static void verifyContract10ModSlotCapParity(Path repoRoot, Path ioDir) throws IOException {
+        System.out.println("[C10] MAX_MOD_SLOTS / MAX_CLOT_SLOTS parity (Blood <-> C11 <-> Java)");
+        byte[] c9 = Files.readAllBytes(ioDir.resolve("c10_slot_cap.bin"));
+        checkEq(56L, c9.length, "C10 c10_slot_cap.bin length");
+        long bloodMaxSlots = le64(c9, 0);
+        long slotShift = le64(c9, 8);
+        long slotMask = le64(c9, 16);
+        long enc300Low = le64(c9, 24);
+        long enc300Hi = le64(c9, 32);
+        long enc1023Low = le64(c9, 40);
+        long enc1023Hi = le64(c9, 48);
+
+        checkEq(1024L, bloodMaxSlots, "C9 abi_vtable.BMOD_MAX_MOD_SLOTS == 1024");
+        checkEq(bloodMaxSlots, HostCoreRuntime.MAX_CLOT_SLOTS, "C9 HostCoreRuntime.MAX_CLOT_SLOTS");
+        checkEq(bloodMaxSlots, VirtualPackV2.MAX_SLOTS, "C9 VirtualPackV2.MAX_SLOTS");
+        checkEq(bloodMaxSlots, LodBridgeCodec.MAX_MOD_SLOTS, "C9 LodBridgeCodec.MAX_MOD_SLOTS");
+        checkEq(48L, slotShift, "C9 BMOD_DISPATCH_SLOT_SHIFT");
+        checkEqHex64(0x3FFFL, slotMask, "C9 BMOD_DISPATCH_SLOT_MASK");
+        check(bloodMaxSlots - 1L <= slotMask, "C9 MAX_MOD_SLOTS - 1 fits in BMOD_DISPATCH_SLOT_MASK");
+
+        long slotTag = 1L << 63;
+        long idxTag = 1L << 62;
+        checkEqHex64(slotTag | (300L << 48) | (1L << 2), enc300Low, "C9 encode slot 300 hook 2");
+        checkEqHex64(slotTag | idxTag | (300L << 48) | 48L, enc300Hi, "C9 encode slot 300 hook 48");
+        checkEqHex64(slotTag | (1023L << 48) | (1L << 2), enc1023Low, "C9 encode slot 1023 hook 2");
+        checkEqHex64(slotTag | idxTag | (1023L << 48) | 48L, enc1023Hi, "C9 encode slot 1023 hook 48");
+
+        String cap = Long.toString(bloodMaxSlots);
+        String[][] expectedDecls = {
+            { "packages/runtime/state.blood", "pub const MAX_MOD_SLOTS: u32 = " + cap + "u32" },
+            { "packages/runtime/state.blood", "priv const MAX_MMAP_SLOTS: u32 = " + cap + "u32" },
+            { "packages/runtime/state.blood", "pub const MOD_CFG_MAX_MODS: u64 = " + cap + "u64" },
+            { "packages/runtime/c/rt_slot.c", "#define MRT_MOD_SLOTS " + cap + "u" },
+            { "packages/engine/sys/c/dynload.c", "#define MSYS_DYN_MAX_SLOTS " + cap + "u" },
+            { "packages/engine/sys/c/mmap_file.c", "#define MSYS_MMAP_MAX_SLOTS " + cap + "u" },
+            { "packages/engine/sys/c/job_pool.c", "#define MSYS_JP_MAX_SLOTS " + cap + "u" },
+            { "packages/engine/sys/c/cache_io.c", "#define MC_MAX_MOD_SLOTS " + cap + "u" },
+            { "packages/core/manifest/codegen.blood", "priv const BMOD_MAX_MOD_SLOTS: u64 = " + cap + "u64" },
+            { "packages/core/manifest/codegen.blood", "pub const BMOD_MAX_MOD_SLOTS: u32 = " + cap + "u32" },
+            { "packages/core/diag/lib.blood", "pub const MAX_SLOTS: u64 = " + cap + "u64" },
+            { "packages/core/save/world_store.blood", "pub const WORLD_SAVE_MAX_SLOTS: u64 = " + cap + "u64" },
+            { "packages/agent/agent/lib.blood", "pub const MAX_SLOTS: u64 = " + cap + "u64" },
+            { "packages/runtime/acts.blood", "pub const ACT_CMD_OWNER_MASK: u16 = 0x07FFu16" },
+            { "host/src/mc264/java/com/marrow/mc264/WorldActs.java", "static final int FLAG_OWNER_MASK = 0x07FF;" },
+            { "host/src/mc264/java/com/marrow/mc264/WorldActs.java", "private static final int MAX_OWNER = HostCoreRuntime.MAX_CLOT_SLOTS;" },
+            { "host/src/mc264/java/com/marrow/mc264/Mc264PackSync.java", "public static final int MAX_CLOT_SLOTS = HostCoreRuntime.MAX_CLOT_SLOTS;" },
+            { "host/src/mc264/java/com/marrow/mc264/Mc264PackSync.java", "public static final int MAX_MOD_SLOTS = HostCoreRuntime.MAX_CLOT_SLOTS;" }
+        };
+        for (int i = 0; i < expectedDecls.length; i++) {
+            String rel = expectedDecls[i][0];
+            String needle = expectedDecls[i][1];
+            String src = new String(Files.readAllBytes(repoRoot.resolve(rel)), StandardCharsets.UTF_8);
+            check(src.contains(needle), "C9 " + rel + " contains '" + needle + "'");
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Throwaway Blood dumper build & execution
     // -------------------------------------------------------------------------
 
@@ -1643,6 +1704,7 @@ public final class CrossLangWireTest {
             { "packages/core/math", "math" },
             { "packages/core/bcfg", "bcfg" },
             { "packages/core/wire", "wire" },
+            { "packages/core/abi_vtable", "abi_vtable" },
             { "packages/core/pack", "pack" },
             { "packages/engine/chunk", "chunk" },
             { "packages/engine/world_mirror", "world_mirror" },
@@ -1653,7 +1715,7 @@ public final class CrossLangWireTest {
         }
 
         String ws = "Workspace {\n"
-            + "    members: [\"prim\", \"math\", \"bcfg\", \"wire\", \"pack\", "
+            + "    members: [\"prim\", \"math\", \"bcfg\", \"wire\", \"abi_vtable\", \"pack\", "
             + "\"chunk\", \"world_mirror\", \"content\", \"dumper\"]\n"
             + "}\n";
         Files.write(tmp.resolve("workspace.blood"), ws.getBytes(StandardCharsets.UTF_8));
@@ -1664,6 +1726,7 @@ public final class CrossLangWireTest {
             + "    deps: [\n"
             + "        Dep { name: \"prim\", caps: [] },\n"
             + "        Dep { name: \"wire\", caps: [] },\n"
+            + "        Dep { name: \"abi_vtable\", caps: [] },\n"
             + "        Dep { name: \"pack\", caps: [] },\n"
             + "        Dep { name: \"chunk\", caps: [] },\n"
             + "        Dep { name: \"world_mirror\", caps: [] },\n"
@@ -2557,6 +2620,16 @@ public final class CrossLangWireTest {
         s.append("    c8.push(chunk.MMDL2_STATE_FLAGS_MASK)\n");
         s.append("    prim.push_u32_le(mut c8, chunk.MMDL2_PACK_FLAG_NETHER_SHADE)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c8_mmdl2_consts.bin\", c8.view_of())?\n");
+        s.append("    // Contract 10: MAX_MOD_SLOTS and per-slot dispatch encoding\n");
+        s.append("    let c10: Vec<u8> = Vec.new<u8>()\n");
+        s.append("    prim.push_u64_le(mut c10, abi_vtable.BMOD_MAX_MOD_SLOTS.to_u64())\n");
+        s.append("    prim.push_u64_le(mut c10, abi_vtable.BMOD_DISPATCH_SLOT_SHIFT)\n");
+        s.append("    prim.push_u64_le(mut c10, abi_vtable.BMOD_DISPATCH_SLOT_MASK)\n");
+        s.append("    prim.push_u64_le(mut c10, abi_vtable.encode_per_slot_dispatch_arg(300u32, 1u64 << 2u64))\n");
+        s.append("    prim.push_u64_le(mut c10, abi_vtable.encode_per_slot_dispatch_arg(300u32, 1u64 << 48u64))\n");
+        s.append("    prim.push_u64_le(mut c10, abi_vtable.encode_per_slot_dispatch_arg(1023u32, 1u64 << 2u64))\n");
+        s.append("    prim.push_u64_le(mut c10, abi_vtable.encode_per_slot_dispatch_arg(1023u32, 1u64 << 48u64))\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c10_slot_cap.bin\", c10.view_of())?\n");
         s.append("        if dump_c7_chunk_force() && dump_c9_net_consts() { 0u8 } else { 2u8 }\n");
         s.append("    } catch {\n");
         s.append("        std.sys.IoError { .. } => 2u8,\n");

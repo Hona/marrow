@@ -565,7 +565,7 @@ test "the audio, mic and menu write bits are set only while an enabled mod may u
 test "loader_csr_indexes_hook_xp_orb_and_high_hook_bits" {
     provide { sys.SysC, RtC } {
         assert LOADER_HOOK_SLOTS == 64u64
-        assert LOADER_HOOK_SLOTS * MAX_MOD_SLOTS.to_u64() <= 65535u64
+        assert LOADER_HOOK_SLOTS * MAX_MOD_SLOTS.to_u64() <= std.u32.MAX.to_u64()
         assert loader_is_single_indexed_hook(wire.HOOK_XP_ORB)
         assert !loader_is_single_indexed_hook(wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_PLAYER_DEATH.to_u64())
         assert (abi_vtable.VALID_HOOKS_MASK & wire.EXT_HOOK_ACTIVE_BIT) == 0u64
@@ -614,14 +614,14 @@ test "loader_csr_indexes_hook_xp_orb_and_high_hook_bits" {
         std.hot.box_put<CsrTestState>(sh, move st)
 
         // Per-slot fused encoding for bit 48 sets BMOD_DISPATCH_SLOT_TAG | BMOD_DISPATCH_INDEX_TAG
-        // in BMOD_OP_DISPATCH a1 and round-trips cleanly without touching slot offset bits 48..55.
+        // in BMOD_OP_DISPATCH a1 and round-trips cleanly without touching slot offset bits 48..61.
         ldr.per_slot_dispatch[3u64] = true
         ldr.parent_slot[4u64] = 4u16
         let (dslot, a1): (u32, u64) = loader_dispatch_target(ldr, 4u32, wire.HOOK_XP_ORB)
         assert dslot == 3u32
         assert (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64
         assert (a1 & abi_vtable.BMOD_DISPATCH_INDEX_TAG) != 0u64
-        assert ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 1u64
+        assert ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & abi_vtable.BMOD_DISPATCH_SLOT_MASK) == 1u64
         assert abi_vtable.decode_per_slot_dispatch_hook(a1) == wire.HOOK_XP_ORB
     }
 }

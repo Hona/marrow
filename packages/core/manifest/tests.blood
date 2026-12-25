@@ -1879,8 +1879,8 @@ test "emit_fused_bmod_shim assigns per-child mod_slot offsets and narrows caps" 
     let ns: Vec<str> = ["alpha", "beta", "gamma"]
     let fused: str = emit_fused_bmod_shim("fused_pack", "fused_pack", mods, order, ns)
 
-    // Guarded mod_slot offset helper stays overflow-safe and fails closed at >= 256.
-    assert fused.contains("pub const BMOD_MAX_MOD_SLOTS: u32 = 256u32")
+    // Guarded mod_slot offset helper stays overflow-safe and fails closed at >= 1024.
+    assert fused.contains("pub const BMOD_MAX_MOD_SLOTS: u32 = 1024u32")
     assert fused.contains("priv fn bmod_scope_ctx(base: marrow.VtableCallCtx, svc_mask: u64, slot_offset: u32) -> marrow.VtableCallCtx")
     assert fused.contains("if base.vtable_addr == 0u64 || base.mod_slot >= BMOD_MAX_MOD_SLOTS || slot_offset >= BMOD_MAX_MOD_SLOTS - base.mod_slot")
     assert fused.contains("return marrow.VtableCallCtx { vtable_addr: 0u64, host_ctx: 0u64, mod_slot: 0u32, granted_caps: 0u64 }")
@@ -1942,22 +1942,26 @@ test "emit_fused_bmod_shim assigns per-child mod_slot offsets and narrows caps" 
     assert solo_fused.contains("bmod_scope_ctx(base_ctx, 0x0000000000000021u64, 0u32)")
     assert !solo_fused.contains(", 1u32)")
 
-    // Child indices at or above 256 clamp to 256u32 so bmod_scope_ctx fails closed at runtime.
-    let many_mods: Vec<ModManifest> = Vec.with_capacity<ModManifest>(257u64)
-    let many_order: Vec<u32> = Vec.with_capacity<u32>(257u64)
-    let many_ns: Vec<str> = Vec.with_capacity<str>(257u64)
+    // Child indices 0..1023 keep exact offsets (including 300 and 1023); >= 1024 clamp to 1024u32 to fail closed.
+    let many_mods: Vec<ModManifest> = Vec.with_capacity<ModManifest>(1026u64)
+    let many_order: Vec<u32> = Vec.with_capacity<u32>(1026u64)
+    let many_ns: Vec<str> = Vec.with_capacity<str>(1026u64)
     let i: u32 = 0u32
-    while i < 257u32 {
+    while i < 1026u32 {
         let mid: str = fmt_mod_id(i)
-        many_mods.push(make_mod(mid, 0u64, HOOK_INIT, []))
+        let h: u64 = if i == 300u32 || i >= 1023u32 { HOOK_INIT } else { 0u64 }
+        many_mods.push(make_mod(mid, 0u64, h, []))
         many_order.push(i)
         many_ns.push(move mid)
         i += 1u32
     }
     let many_fused: str = emit_fused_bmod_shim("big_pack", "big_pack", many_mods, many_order.view_of(), many_ns)
-    assert many_fused.contains("bmod_scope_ctx(base_ctx, 0x0000000000000001u64, 255u32)")
-    assert many_fused.contains("bmod_scope_ctx(base_ctx, 0x0000000000000001u64, 256u32)")
-    assert !many_fused.contains(", 257u32)")
+    assert many_fused.contains("if !filter_slot || target_slot == 300u64 {")
+    assert many_fused.contains("bmod_scope_ctx(base_ctx, 0x0000000000000001u64, 300u32)")
+    assert many_fused.contains("if !filter_slot || target_slot == 1023u64 {")
+    assert many_fused.contains("bmod_scope_ctx(base_ctx, 0x0000000000000001u64, 1023u32)")
+    assert many_fused.contains("bmod_scope_ctx(base_ctx, 0x0000000000000001u64, 1024u32)")
+    assert !many_fused.contains(", 1025u32)")
 }
 
 test "bmod shims map hook bits 0..45 including 40..44 and skip unsubscribed slots" {

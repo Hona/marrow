@@ -488,9 +488,9 @@ priv struct RtGlAux {
     pub baked_total: u64
     pub mmdl_cache: Vec<u8>
     pub mmdl_dirty: bool
-    pub mmdl_addrs: [u64; 256]
-    pub mmdl_lens: [u64; 256]
-    pub mmdl_gens: [u64; 256]
+    pub mmdl_addrs: Vec<u64>
+    pub mmdl_lens: Vec<u64>
+    pub mmdl_gens: Vec<u64>
     /// Pure-Blood VFS asset and model-chain icon index (`.png`, `.json`, plus `MCNT` fluid/chemical tints).
     pub icon_vfs: gpu.IconVfsIndex
     /// Maps canonical `xxh64("assets/<ns>/models/<rel>.json", 0)` to its `models/marrow_fallback/` asset hash.
@@ -544,10 +544,10 @@ priv struct RtGlAux {
     pub pending_migrate_regs: Vec<RtStagedIconReg>
     pub tile_scratch: Vec<u8>
     pub mc_font_warned: bool
-    pub clot_bmod_slot: [u32; 256]
+    pub clot_bmod_slot: Vec<u32>
     pub clot_bmod_label: Vec<str>
-    pub clot_bmod_is_fused: [bool; 256]
-    pub clot_meta_owner: [u16; 256]
+    pub clot_bmod_is_fused: Vec<bool>
+    pub clot_meta_owner: Vec<u16>
     pub agent_key_held: [u64; 8]
     pub agent_key_tap: [u64; 8]
     pub agent_key_last_mirrored: [u64; 8]
@@ -589,9 +589,9 @@ priv struct RtGlAux {
     pub icon_migrate_blocked_gen: u32
     /// Lazily populated `marrow/atlas_manifest.json` cache for on-demand `OP_UI_SPRITE` loading.
     pub sprite_atlas_cache: SlotAtlasCache
-    pub sprite_atlas_addrs: [u64; 256]
-    pub sprite_atlas_lens: [u64; 256]
-    pub sprite_atlas_gens: [u64; 256]
+    pub sprite_atlas_addrs: Vec<u64>
+    pub sprite_atlas_lens: Vec<u64>
+    pub sprite_atlas_gens: Vec<u64>
 }
 
 priv fn rt_gl_aux_empty_labels() -> Vec<str> {
@@ -641,9 +641,9 @@ priv fn RtGlAux.new() -> RtGlAux {
         baked_total: 0u64,
         mmdl_cache: Vec.new<u8>(),
         mmdl_dirty: true,
-        mmdl_addrs: [0u64; 256],
-        mmdl_lens: [0u64; 256],
-        mmdl_gens: [0u64; 256],
+        mmdl_addrs: rt_clot_vec_new(),
+        mmdl_lens: rt_clot_vec_new(),
+        mmdl_gens: rt_clot_vec_new(),
         icon_vfs: gpu.IconVfsIndex.new(),
         icon_vfs_fb_hashes: Map.new<u64, u64>(),
         icon_vfs_block_tints: Map.new<u64, u32>(),
@@ -682,10 +682,10 @@ priv fn RtGlAux.new() -> RtGlAux {
         pending_migrate_regs: Vec.new<RtStagedIconReg>(),
         tile_scratch: Vec.new<u8>(),
         mc_font_warned: false,
-        clot_bmod_slot: [NO_ACTIVE_MOD_SLOT; 256],
+        clot_bmod_slot: Vec.filled<u32>(MAX_MMAP_SLOTS.to_u64(), NO_ACTIVE_MOD_SLOT),
         clot_bmod_label: rt_gl_aux_empty_labels(),
-        clot_bmod_is_fused: [false; 256],
-        clot_meta_owner: [RT_CLOT_META_NONE; 256],
+        clot_bmod_is_fused: Vec.filled<bool>(MAX_MMAP_SLOTS.to_u64(), false),
+        clot_meta_owner: Vec.filled<u16>(MAX_MOD_SLOTS.to_u64(), RT_CLOT_META_NONE),
         agent_key_held: [0u64; 8],
         agent_key_tap: [0u64; 8],
         agent_key_last_mirrored: [0u64; 8],
@@ -709,9 +709,9 @@ priv fn RtGlAux.new() -> RtGlAux {
         icon_migrate_blocked_slots: 0u64,
         icon_migrate_blocked_gen: 0u32,
         sprite_atlas_cache: slot_atlas_cache_new(),
-        sprite_atlas_addrs: [0u64; 256],
-        sprite_atlas_lens: [0u64; 256],
-        sprite_atlas_gens: [0u64; 256],
+        sprite_atlas_addrs: rt_clot_vec_new(),
+        sprite_atlas_lens: rt_clot_vec_new(),
+        sprite_atlas_gens: rt_clot_vec_new(),
     }
 }
 
@@ -925,16 +925,16 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.baked_total = 0u64
     aux.mmdl_cache.clear()
     aux.mmdl_dirty = true
-    aux.mmdl_addrs = [0u64; 256]
-    aux.mmdl_lens = [0u64; 256]
-    aux.mmdl_gens = [0u64; 256]
+    rt_fill_u64_vec(mut aux.mmdl_addrs, 0u64)
+    rt_fill_u64_vec(mut aux.mmdl_lens, 0u64)
+    rt_fill_u64_vec(mut aux.mmdl_gens, 0u64)
     rt_gl_aux_clear_vfs_index(mut aux)
     aux.tile_scratch.clear()
     aux.mc_font_warned = false
-    aux.clot_bmod_slot = [NO_ACTIVE_MOD_SLOT; 256]
+    rt_fill_u32_vec(mut aux.clot_bmod_slot, NO_ACTIVE_MOD_SLOT)
     aux.clot_bmod_label = rt_gl_aux_empty_labels()
-    aux.clot_bmod_is_fused = [false; 256]
-    aux.clot_meta_owner = [RT_CLOT_META_NONE; 256]
+    rt_fill_bool_vec(mut aux.clot_bmod_is_fused, false)
+    rt_fill_u16_vec(mut aux.clot_meta_owner, RT_CLOT_META_NONE)
     aux.agent_key_held = [0u64; 8]
     aux.agent_key_tap = [0u64; 8]
     aux.agent_key_last_mirrored = [0u64; 8]
@@ -958,23 +958,27 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.icon_migrate_blocked_slots = 0u64
     aux.icon_migrate_blocked_gen = 0u32
     aux.sprite_atlas_cache = slot_atlas_cache_new()
-    aux.sprite_atlas_addrs = [0u64; 256]
-    aux.sprite_atlas_lens = [0u64; 256]
-    aux.sprite_atlas_gens = [0u64; 256]
+    rt_fill_u64_vec(mut aux.sprite_atlas_addrs, 0u64)
+    rt_fill_u64_vec(mut aux.sprite_atlas_lens, 0u64)
+    rt_fill_u64_vec(mut aux.sprite_atlas_gens, 0u64)
 }
 
 priv fn rt_gl_aux_sync_sprite_atlas_cache(
     mut aux: RtGlAux,
-    addrs: [u64; 256],
-    lens: [u64; 256],
-    gens: [u64; 256],
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
 ) {
     let changed: bool = false
+    let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let i: u64 = 0u64
     while i < MAX_MMAP_SLOTS.to_u64() {
-        if aux.sprite_atlas_addrs[i] != addrs[i]
-            || aux.sprite_atlas_lens[i] != lens[i]
-            || aux.sprite_atlas_gens[i] != gens[i]
+        let a: u64 = if i < slot_n { addrs[i] } else { 0u64 }
+        let l: u64 = if i < slot_n { lens[i] } else { 0u64 }
+        let g: u64 = if i < slot_n { gens[i] } else { 0u64 }
+        if aux.sprite_atlas_addrs[i] != a
+            || aux.sprite_atlas_lens[i] != l
+            || aux.sprite_atlas_gens[i] != g
         {
             changed = true
             break
@@ -983,9 +987,9 @@ priv fn rt_gl_aux_sync_sprite_atlas_cache(
     }
     if changed {
         aux.sprite_atlas_cache = slot_atlas_cache_new()
-        aux.sprite_atlas_addrs = addrs
-        aux.sprite_atlas_lens = lens
-        aux.sprite_atlas_gens = gens
+        rt_copy_u64_vec(mut aux.sprite_atlas_addrs, addrs)
+        rt_copy_u64_vec(mut aux.sprite_atlas_lens, lens)
+        rt_copy_u64_vec(mut aux.sprite_atlas_gens, gens)
     }
 }
 
@@ -1025,9 +1029,9 @@ priv fn rt_gl_aux_invalidate_icons() needs { RtC } {
     aux_sl2[0u64].icon_migrate_blocked_slots = 0u64
     aux_sl2[0u64].icon_migrate_blocked_gen = 0u32
     aux_sl2[0u64].sprite_atlas_cache = slot_atlas_cache_new()
-    aux_sl2[0u64].sprite_atlas_addrs = [0u64; 256]
-    aux_sl2[0u64].sprite_atlas_lens = [0u64; 256]
-    aux_sl2[0u64].sprite_atlas_gens = [0u64; 256]
+    rt_fill_u64_vec(mut aux_sl2[0u64].sprite_atlas_addrs, 0u64)
+    rt_fill_u64_vec(mut aux_sl2[0u64].sprite_atlas_lens, 0u64)
+    rt_fill_u64_vec(mut aux_sl2[0u64].sprite_atlas_gens, 0u64)
 }
 
 priv fn rt_gl_aux_invalidate_hud_fbo() needs { RtC } {
@@ -3472,9 +3476,9 @@ priv fn rt_gl_aux_sync_mmdl(mut aux: RtGlAux, core: RuntimeCore) needs { sys.Sys
     }
     aux.mmdl_cache.clear()
     rt_gl_aux_clear_vfs_index(mut aux)
-    aux.mmdl_addrs = core.clot_addrs
-    aux.mmdl_lens = core.clot_lens
-    aux.mmdl_gens = core.clot_gens
+    rt_copy_u64_vec(mut aux.mmdl_addrs, core.clot_addrs)
+    rt_copy_u64_vec(mut aux.mmdl_lens, core.clot_lens)
+    rt_copy_u64_vec(mut aux.mmdl_gens, core.clot_gens)
     aux.mmdl_dirty = false
     let have_mmdl: bool = false
     let seen_mcnt: Set<u64> = Set.new<u64>()

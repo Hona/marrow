@@ -1140,7 +1140,19 @@ priv fn fuse_mc_candidates(mods_dir: str, sdk_root: str) -> Result<Vec<str>, str
     if mods.len() == 0u64 {
         return .Err("no marrow.blood found in ${mods_dir} or its immediate subdirectories")
     }
+    match fuse_check_mod_count(mods.len()) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
     require_common_mc_versions(mods)
+}
+
+priv fn fuse_check_mod_count(count: u64) -> Result<(), str> {
+    let max_mods: u64 = abi_vtable.BMOD_MAX_MOD_SLOTS.to_u64()
+    if count > max_mods {
+        return .Err("this pack has ${count} mods, Marrow can load at most ${max_mods}")
+    }
+    .Ok(())
 }
 
 priv fn fuse_mods_from_dir_opts(mods_dir: str, allow_host_caps: bool, include_c_tags: bool) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
@@ -1218,8 +1230,9 @@ priv fn fuse_mods_from_dir_with_outputs(
     if mods.len() == 0u64 {
         return empty_fuse_run_err("no marrow.blood found in ${mods_dir} or its immediate subdirectories")
     }
-    if mods.len() > 65535u64 {
-        return empty_fuse_run_err("too many mods (${mods.len()}); .clot supports at most 65535")
+    match fuse_check_mod_count(mods.len()) {
+        .Ok { .. } => (),
+        .Err { error } => return empty_fuse_run_err(error),
     }
 
     match manifest.check_sdk_compat(mods, wire.MARROW_VERSION) {
@@ -6564,8 +6577,9 @@ priv fn assemble_compiled_clot_with_outputs(
     if mods.len() == 0u64 {
         return .Err("no marrow.blood found in ${mods_dir} or its immediate subdirectories")
     }
-    if mods.len() > 65535u64 {
-        return .Err("too many mods (${mods.len()}); .clot supports at most 65535")
+    match fuse_check_mod_count(mods.len()) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
     }
 
     match manifest.check_sdk_compat(mods, wire.MARROW_VERSION) {
@@ -6832,6 +6846,10 @@ priv fn compile_mods_to_bmod_with_opts(
         .Err { error } => return .Err(move error),
     }
     match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    match fuse_check_mod_count(mods.len()) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
     }
@@ -11669,5 +11687,50 @@ test "cli_fuse_merged_clot_seeds_compiled_slots_before_vfs" {
             && std.bytes.eq(pt, "{\"values\":[\"demo:a\",\"demo:b\"]}")
         assert pack.lookup_asset(raw, "data/c/tags/item/ingots/iron.json").is_some()
         assert pack.lookup_asset(raw, "marrow/demo/atlas_manifest.json").is_some()
+    }
+}
+
+test "cli_fuse_accepts_300_mods_and_rejects_1025_with_clear_message" {
+    assert fuse_check_mod_count(0u64) is .Ok
+    assert fuse_check_mod_count(300u64) is .Ok
+    assert fuse_check_mod_count(1024u64) is .Ok
+    match fuse_check_mod_count(1025u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == "this pack has 1025 mods, Marrow can load at most 1024",
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-cap-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mods_dir: str = pjoin(base, "mods")
+        assert fs_mkdir_all(mods_dir)
+        let i: u64 = 0u64
+        while i < 300u64 {
+            let id: str = "m${i}"
+            let md: str = pjoin(mods_dir, id)
+            assert fs_mkdir_all(md)
+            assert fs_write_text(
+                pjoin(md, "marrow.blood"),
+                "Mod {\n    id: \"${id}\"\n    name: \"${id}\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+            )
+            i += 1u64
+        }
+        let ok_run: FuseRunResult = fuse_mods_from_dir_with_opts(mods_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert ok_run.summary.err.len() == 0u64
+        assert pack.mod_count(ok_run.summary.image.view_of()) == 300u32
+
+        while i < 1025u64 {
+            let id: str = "m${i}"
+            let md: str = pjoin(mods_dir, id)
+            assert fs_mkdir_all(md)
+            assert fs_write_text(
+                pjoin(md, "marrow.blood"),
+                "Mod {\n    id: \"${id}\"\n    name: \"${id}\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+            )
+            i += 1u64
+        }
+        let big_run: FuseRunResult = fuse_mods_from_dir_with_opts(mods_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert big_run.summary.err == "this pack has 1025 mods, Marrow can load at most 1024"
     }
 }

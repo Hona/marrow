@@ -34,7 +34,7 @@ pub const PORT_TELEM_NO_TICK: u64 = std.u64.MAX
 /// Synthetic `owner_slot` recorded for mirrored vanilla containers.
 pub const PORT_TELEM_VANILLA_OWNER: u16 = 0xFFFFu16
 
-/// Sentinel caller slot when no dynamic mod slot (`0..255`) is active on `HostBridge`.
+/// Sentinel caller slot when no dynamic mod slot (`0..1023`) is active on `HostBridge`.
 pub const PORT_TELEM_NO_CALLER: u16 = 0xFFFEu16
 
 /// Minimum allowed client X-Ray radius in blocks.
