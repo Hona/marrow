@@ -4021,3 +4021,97 @@ test "mrhi particles_draw blend modes match PARTICLE_BLEND_* and reject out-of-r
     assert queued_particle_count(core) == 3u32
     assert (core.active_hooks_mask & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_t_xray_budget_zero_alloc(mut b: HostBridge, fbh: i32) -> u64 {
+    mrhi_xray_prepare_and_budget(mut b, fbh)
+}
+
+// Gives the x-ray overlay all it is granted beside `b.sim.mesh_draws` and encodes into the arena or inline stream.
+priv fn mrhi_t_xray_encode_full_budget(mut b: HostBridge, use_arena: bool) -> (u64, u64) {
+    let cap: u64 = if use_arena { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
+    b.mrhi_arena_addr = if use_arena { 64u64 } else { 0u64 } // Only selects the stream size here.
+    let q: u64 = mrhi_t_xray_budget_zero_alloc(mut b, 720i32)
+    b.mrhi_arena_addr = 0u64
+    if q == 0u64 { return (0u64, 0u64) }
+    assert mrhi_append_xray_draws(mut b.sim.vfx, Vec.filled<u8>(q * 96u64, 0u8), Vec.filled<u8>(q * 96u64, 0u8), Vec.filled<u32>(q * 6u64, 0u32))
+    let out: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let scratch: MrhiWorldScratch = MrhiWorldScratch.new()
+    let res: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+        b.sim.vfx, b.sim.bone_uploads.view_of(), b.sim.mesh_draws.view_of(), b.mrhi_mesh_indices, b.mrhi_mesh_flags,
+        b.sim.mesh_textures.view_of(), b.mrhi_tex_flags, b.mrhi_ready_textures, 1280u32, 720u32, 0.0f32, 0.0f32,
+        rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut out,
+    )
+    assert res.byte_len > 0u64
+    (q, res.total_dropped())
+}
+
+// Gives the x-ray overlay all it is granted beside `meshes` draws of `each` instances. Returns the quads per pass and what was dropped.
+priv fn mrhi_t_xray_beside_meshes(meshes: u64, each: u64) -> (u64, u64) {
+    let b: HostBridge = HostBridge.new()
+    let i: u64 = 0u64
+    while i < meshes {
+        let mid: u32 = i.to_u32() + 1u32
+        let _ = b.mrhi_mesh_indices.insert(mid, 6u32)
+        b.sim.mesh_draws.push(marrow.MeshDrawCall { mesh_id: mid, instances: Vec.filled<marrow.MeshInstance>(each, mrhi_test_unit_instance()) })
+        i += 1u64
+    }
+    mrhi_t_xray_encode_full_budget(mut b, true)
+}
+
+priv fn mrhi_t_xray_beside_mixed_pass_meshes(meshes: u64, use_arena: bool) -> (u64, u64) {
+    let b: HostBridge = HostBridge.new()
+    let full_uv: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+    let i: u64 = 0u64
+    while i < meshes {
+        let mid: u32 = i.to_u32() + 1u32
+        let _ = b.mrhi_mesh_indices.insert(mid, 6u32)
+        b.sim.mesh_draws.push(marrow.MeshDrawCall {
+            mesh_id: mid,
+            instances: [
+                mrhi_t_make_inst(0.0f32, full_uv, 0xFFFF_FFFFu32, 0u16),
+                mrhi_t_make_inst(1.0f32, full_uv, 0xFFFF_FFFFu32, gpu.MESH_FLAG_CUTOUT),
+                mrhi_t_make_inst(2.0f32, full_uv, 0x80FF_FFFFu32, gpu.MESH_FLAG_TRANSLUCENT),
+            ],
+        })
+        i += 1u64
+    }
+    mrhi_t_xray_encode_full_budget(mut b, use_arena)
+}
+
+test "xray overlay budget leaves room beside 5,000 instances of one mesh" {
+    let (quads, dropped): (u64, u64) = mrhi_t_xray_beside_meshes(1u64, 5000u64)
+    assert dropped == 0u64
+    assert quads > 1800u64
+}
+
+test "xray overlay budget grants no more than fits beside 3,000 different meshes" {
+    let (quads, dropped): (u64, u64) = mrhi_t_xray_beside_meshes(3000u64, 1u64)
+    assert dropped == 0u64
+    assert quads > 500u64
+}
+
+test "xray overlay budget accounts for mixed-pass mesh draws" {
+    let (quads, dropped): (u64, u64) = mrhi_t_xray_beside_mixed_pass_meshes(1000u64, true)
+    assert dropped == 0u64
+    assert quads > 500u64
+
+    let (iq, idrop): (u64, u64) = mrhi_t_xray_beside_mixed_pass_meshes(50u64, false)
+    assert idrop == 0u64
+    assert iq > 0u64
+
+    // Same-pass 3-instance calls still charge only one batch each.
+    let (sq, sdrop): (u64, u64) = mrhi_t_xray_beside_meshes(1000u64, 3u64)
+    assert sdrop == 0u64
+    assert sq == XRAY_MAX_PASS_QUADS
+}
+
+test "xray overlay budget ignores zero-instance mesh draws" {
+    let empty: [marrow.MeshDrawCall; 1] = [marrow.MeshDrawCall { mesh_id: 1u32, instances: Vec.new<marrow.MeshInstance>() }]
+    assert mrhi_v32_budget_bytes(empty) == 0u64
+    let one: [marrow.MeshDrawCall; 1] = [marrow.MeshDrawCall { mesh_id: 1u32, instances: [mrhi_test_unit_instance()] }]
+    assert mrhi_v32_budget_bytes(one) == rhi.MRHI_V32_INSTANCE_BYTES + MRHI_V32_BATCH_CMD_BYTES + rhi.MRHI_WRITE_BUFFER_PREFIX_BYTES + 3u64 * MRHI_V32_PASS_CMD_BYTES
+    let (quads, dropped): (u64, u64) = mrhi_t_xray_beside_meshes(5000u64, 0u64)
+    assert dropped == 0u64
+    assert quads == XRAY_MAX_PASS_QUADS
+}
