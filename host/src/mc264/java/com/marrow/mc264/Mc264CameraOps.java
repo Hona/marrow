@@ -44,8 +44,9 @@ public final class Mc264CameraOps {
     // Deduplicated MGM1_OP_CAMERA_STATE publish buffer (render thread only).
     private final byte[] stateBuf = new byte[LodBridgeCodec.MGM1_CAMERA_STATE_BYTES];
     private final byte[] lastPublishedState = new byte[LodBridgeCodec.MGM1_CAMERA_STATE_BYTES];
-    private final byte[] pktScratch = new byte[LodBridgeCodec.MRHI_RES_CAMERA_CTRL_BYTES];
+    private final byte[] pktScratch = new byte[LodBridgeCodec.MRHI_RES_DETACHED_CAMERA_BYTES];
     private boolean hasPublishedState;
+    private volatile int respawnSeq;
 
     // Deduplicated MGM1_OP_CAMERA_MATRICES publish buffers (render thread only, zero-alloc).
     private final byte[] matBuf = new byte[LodBridgeCodec.MGM1_CAMERA_MATRICES_BYTES];
@@ -190,11 +191,36 @@ public final class Mc264CameraOps {
 
     /** Applies a decoded {@link LodBridgeCodec#MRHI_RES_CAMERA_CTRL} packet on the client/render thread. */
     public boolean applyResourcePacket(ByteBuffer bb, Minecraft mc, HostCoreRuntime runtime) {
-        if (bb == null || bb.remaining() < LodBridgeCodec.MRHI_RES_CAMERA_CTRL_BYTES) {
+        if (bb == null || bb.remaining() < 16 || bb.remaining() > pktScratch.length) {
             return false;
         }
         ByteBuffer dup = bb.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         int len = dup.remaining();
+        int sub = dup.getInt(dup.position());
+        if (sub == LodBridgeCodec.MRHI_RES_DETACHED_CAMERA) {
+            if (len != LodBridgeCodec.MRHI_RES_DETACHED_CAMERA_BYTES) {
+                return false;
+            }
+            dup.get(pktScratch, 0, len);
+            LodBridgeCodec.DetachedCameraSpec ds = LodBridgeCodec.decodeDetachedCamera(pktScratch, 0, len);
+            if (ds == null) {
+                return false;
+            }
+            Mc264DetachedCamera.applyDetachedSpec(ds, mc);
+            return true;
+        }
+        if (sub == LodBridgeCodec.MRHI_RES_CAMERA_EXT) {
+            if (len != LodBridgeCodec.MRHI_RES_CAMERA_EXT_BYTES) {
+                return false;
+            }
+            dup.get(pktScratch, 0, len);
+            LodBridgeCodec.CameraExtSpec es = LodBridgeCodec.decodeCameraExt(pktScratch, 0, len);
+            if (es == null) {
+                return false;
+            }
+            Mc264DetachedCamera.applyExtSpec(es, mc);
+            return true;
+        }
         if (len != LodBridgeCodec.MRHI_RES_CAMERA_CTRL_BYTES) {
             return false;
         }
@@ -222,6 +248,7 @@ public final class Mc264CameraOps {
         if (mc == null || runtime == null || runtime.isDedicatedServer() || !runtime.isInitialized()) {
             return;
         }
+        Mc264DetachedCamera.flushCapturedLook(runtime);
         if (!runtime.isRenderCapActive() && !hasPublishedState) {
             return;
         }
@@ -251,7 +278,7 @@ public final class Mc264CameraOps {
         if (mc.level != null && mc.player != null) flags |= LodBridgeCodec.CAMERA_FLAG_IN_WORLD;
         if (mc.isPaused()) flags |= LodBridgeCodec.CAMERA_FLAG_PAUSED;
 
-        int len = LodBridgeCodec.encodeCameraState(stateBuf, 0, fovDeg, optFov, hudFov, camType, flags);
+        int len = LodBridgeCodec.encodeCameraState(stateBuf, 0, fovDeg, optFov, hudFov, camType, flags, this.respawnSeq);
         if (len == LodBridgeCodec.MGM1_CAMERA_STATE_BYTES) {
             if (!hasPublishedState || !Arrays.equals(stateBuf, lastPublishedState)) {
                 if (runtime.publishGpuMetaRecord(stateBuf, 0, len)) {
@@ -331,11 +358,14 @@ public final class Mc264CameraOps {
         hasPublishedMat = false;
     }
 
-    /**
-     * Clears all active camera overrides, restores any saved {@code Options.smoothCamera}, and
-     * resets {@code RenderFrameSync} and {@code HF_OUT_FOV_SCALE} to {@code 1.0f}.
-     */
+    /** Increments the wrapping {@code u16} client respawn counter (including same-dimension respawns). */
+    public void onClientRespawn() {
+        this.respawnSeq = (this.respawnSeq + 1) & 0xFFFF;
+    }
+
+    /** Resets all active camera, detached-camera, lightmap, and input-capture overrides. */
     public void reset(Minecraft mc, HostCoreRuntime runtime) {
+        Mc264DetachedCamera.reset(mc);
         this.smoothMode = LodBridgeCodec.SMOOTH_CAMERA_INHERIT;
         this.handHidden = false;
         this.blockOutlineHidden = false;

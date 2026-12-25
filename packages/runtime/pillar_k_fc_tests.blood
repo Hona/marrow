@@ -1,0 +1,120 @@
+namespace runtime
+
+test "pillar_k_fc_detached_camera_lightmap_input_cap_and_auto_reset" {
+    provide { sys.SysC, RtC } {
+        let cc_cap: u64 = 8192u64
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cc_cap))
+        let meta_cap: u64 = 4096u64
+        let meta_len: u64 = dual_ring_total_bytes(meta_cap)
+        let meta_addr: u64 = RtC.mrt_alloc_zero(meta_len)
+        let in_addr: u64 = RtC.mrt_alloc_zero(512u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(512u64)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(meta_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        assert dual_ring_init(cc, cc_cap)
+        assert dual_ring_init(meta_addr, meta_cap)
+
+        let b: HostBridge = HostBridge.new()
+        b.ring_routes.is_dual = true
+        b.ring_routes.client_cmd = cc
+        let meta_cfg: str = "${meta_addr}:${meta_len}"
+        b.config.insert(CFG_GPU_META_RING.clone(), meta_cfg.clone())
+        rt_lod_refresh_cfg_key(mut b, CFG_GPU_META_RING, meta_cfg)
+
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        // 1. Capability denial on all 4 new opcodes.
+        let sp: marrow.DetachedCameraSpec = marrow.detached_camera_spec_from_pose(true, 1.0f64, 66.0f64, 5.0f64, 180.0f32, 10.0f32)
+        let sreq: [u8; 76] = [0u8; 76]
+        assert marrow.encode_detached_camera_spec(mut sreq, sp)
+        sys.SysC.msys_mem_write(in_addr, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 76u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 1u32, marrow.OP_GPU_SET_LIGHTMAP_BRIGHTNESS, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT_WRITE, 0u64, fl, 0u64, 1u32, marrow.OP_INPUT_WRITE_SET_PLAYER_INPUT_CAPTURE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT, 0u64, fl, 0u64, 1u32, marrow.OP_INPUT_TAKE_CAPTURED_LOOK, in_addr, 0u32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // 2. Slot 1 sets detached camera -> emits MRHI_RES_DETACHED_CAMERA (34, 80 B).
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 76u32, out_addr, 1u32, 0u64, bh) == 1i32
+        let pkt: [u8; 128] = [0u8; 128]
+        let .Some((_, _, l1)) = dual_ring_cmd_pop(cc, mut pkt) else {
+            assert false
+            return
+        }
+        assert l1 == 80u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_DETACHED_CAMERA
+        assert (wire.get_u32_le(pkt, 4u64) & marrow.CAM_DETACH_ACTIVE) != 0u32
+
+        // 3. Slot 1 sets lightmap 16.0 and input capture -> emits MRHI_RES_CAMERA_EXT (35, 16 B).
+        let f4: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut f4, 0u64, 16.0f32.to_bits())
+        sys.SysC.msys_mem_write(in_addr, f4)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_LIGHTMAP_BRIGHTNESS, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == 1i32
+        let .Some((_, _, l2)) = dual_ring_cmd_pop(cc, mut pkt) else {
+            assert false
+            return
+        }
+        assert l2 == 16u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_CAMERA_EXT
+        assert wire.get_f32_le(pkt, 8u64) == 16.0f32
+
+        wire.put_u32_le(mut f4, 0u64, marrow.INPUT_CAP_MOVEMENT | marrow.INPUT_CAP_LOOK)
+        sys.SysC.msys_mem_write(in_addr, f4)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT_WRITE, abi_vtable.SVC_BIT_INPUT_WRITE, fl, 0u64, 1u32, marrow.OP_INPUT_WRITE_SET_PLAYER_INPUT_CAPTURE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == 1i32
+        let .Some((_, _, l3)) = dual_ring_cmd_pop(cc, mut pkt) else {
+            assert false
+            return
+        }
+        assert l3 == 16u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_CAMERA_EXT
+        assert wire.get_u32_le(pkt, 4u64) == (marrow.INPUT_CAP_MOVEMENT | marrow.INPUT_CAP_LOOK)
+
+        // 4. MGM1_OP_CAPTURED_LOOK accumulates across multiple records and clears on take.
+        let lrec: [u8; 16] = [0u8; 16]
+        assert rt_mgm1_encode_captured_look(mut lrec, 4.0f32, -2.0f32)
+        assert dual_ring_push(meta_addr, lrec)
+        assert rt_mgm1_encode_captured_look(mut lrec, 1.5f32, 0.5f32)
+        assert dual_ring_push(meta_addr, lrec)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT, abi_vtable.SVC_BIT_INPUT, fl, 0u64, 1u32, marrow.OP_INPUT_TAKE_CAPTURED_LOOK, in_addr, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
+        let lout: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(out_addr, mut lout)
+        assert wire.get_f32_le(lout, 0u64) == 5.5f32 && wire.get_f32_le(lout, 4u64) == -1.5f32
+        assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT, abi_vtable.SVC_BIT_INPUT, fl, 0u64, 1u32, marrow.OP_INPUT_TAKE_CAPTURED_LOOK, in_addr, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
+        sys.SysC.msys_mem_copy(out_addr, mut lout)
+        assert wire.get_f32_le(lout, 0u64) == 0.0f32 && wire.get_f32_le(lout, 4u64) == 0.0f32
+
+        // 5. Quarantine/clear slot 1 via rt_lod_clear_slot emits BOTH clear packets!
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        let _d: u32 = rt_lod_clear_slot(mut sl[0u64], 1u32)
+        assert rt_flush_pending_cam(mut sl[0u64]) == 2u64
+        // Also verify respawn_seq is preserved through MGM1_OP_CAMERA_STATE.
+        let csrec: [u8; 24] = [0u8; 24]
+        let cs: marrow.CameraState = marrow.camera_state_default_sim()
+        cs.pad = 7u16
+        assert rt_mgm1_encode_camera_state(mut csrec, cs)
+        assert dual_ring_push(meta_addr, csrec)
+        let got_cs: marrow.CameraState = rt_cam_get_state(mut sl[0u64])
+        assert marrow.camera_state_respawn_seq(got_cs) == 7u16
+        // Server-hook denial.
+        sl[0u64].is_server_hook = true
+        rt_box_put<HostBridge>(bh, move bx)
+
+        let .Some((_, _, lc1)) = dual_ring_cmd_pop(cc, mut pkt) else {
+            assert false
+            return
+        }
+        assert lc1 == 80u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_DETACHED_CAMERA && wire.get_u32_le(pkt, 4u64) == 0u32
+        let .Some((_, _, lc2)) = dual_ring_cmd_pop(cc, mut pkt) else {
+            assert false
+            return
+        }
+        assert lc2 == 16u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_CAMERA_EXT && wire.get_u32_le(pkt, 4u64) == 0u32 && wire.get_f32_le(pkt, 8u64) == -1.0f32
+
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 76u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_LIGHTMAP_BRIGHTNESS, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT, abi_vtable.SVC_BIT_INPUT, fl, 0u64, 1u32, marrow.OP_INPUT_TAKE_CAPTURED_LOOK, in_addr, 0u32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}

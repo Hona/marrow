@@ -109,6 +109,7 @@ public final class Mc264WorldIdentityClient {
         WorldIdentity.Tracker tracker = ad.worldIdentity.tracker();
         tracker.onClientRespawn(listener.getLevel(), dimKey, dimType, spawn.isFlat());
         tracker.flush(ad.hostRuntime());
+        ad.onClientRespawnCamera();
     }
 
     /**

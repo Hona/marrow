@@ -313,6 +313,16 @@ public final class Mc264HudPhases {
         return rt != null && (rt.hudSuppressMask() & HudPhaseCodec.SUPPRESS_SIDEBAR) != 0;
     }
 
+    /** {@code HEAD_VETO} on {@code Hud.extractTextureOverlay(GuiGraphicsExtractor, Identifier, float)}. */
+    public static boolean shouldSuppressTextureOverlay() {
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        if (ad == null) {
+            return false;
+        }
+        HostCoreRuntime rt = ad.hostRuntime();
+        return rt != null && (rt.hudSuppressMask() & HudPhaseCodec.SUPPRESS_TEXTURE_OVERLAY) != 0;
+    }
+
     /** {@code HEAD_VETO} on {@code BossHealthOverlay.extractRenderState(GuiGraphicsExtractor)}. */
     public static boolean shouldSuppressBossbar() {
         Mc264Adapter ad = Mc264Adapter.activeAdapter();

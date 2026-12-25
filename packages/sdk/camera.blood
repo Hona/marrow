@@ -68,8 +68,16 @@ pub struct CameraState {
     pub camera_type: u8
     /// Bitmask of `CAMERA_FLAG_*` state bits.
     pub flags: u8
-    /// Reserved padding (always `0`).
+    /// Wrapping `u16` client respawn sequence counter incremented on every `ClientPacketListener.handleRespawn`
+    /// (including same-dimension respawns). Field name stays `pad` for source compatibility; read via `camera_state_respawn_seq`.
     pub pad: u16
+}
+
+/// Returns the wrapping `u16` client respawn counter carried in `st` (incremented on every
+/// `ClientPacketListener.handleRespawn`, including same-dimension non-death respawns).
+@budget(max_heap_allocs: 0)
+pub fn camera_state_respawn_seq(st: CameraState) -> u16 {
+    st.pad
 }
 
 /// Returns a zeroed, uninitialized `CameraState`.
@@ -175,7 +183,7 @@ pub fn encode_camera_state(mut out: [u8], st: CameraState) -> bool {
     wire.put_f32_le(mut out, 8u64, hud)
     out[12u64] = ct
     out[13u64] = st.flags & CAMERA_FLAG_VALID_MASK
-    wire.put_u16_le(mut out, 14u64, 0u16)
+    wire.put_u16_le(mut out, 14u64, st.pad)
     true
 }
 
@@ -205,7 +213,7 @@ pub fn decode_camera_state(src: [u8]) -> Option<CameraState> {
         hud_fov_deg: hud,
         camera_type: ct,
         flags: src[13u64] & CAMERA_FLAG_VALID_MASK,
-        pad: 0u16,
+        pad: wire.get_u16_le(src, 14u64),
     })
 }
 
@@ -219,6 +227,12 @@ pub struct SimCameraCtrl {
     pub hand_hidden_slots: [u64; 16]
     /// 1024-bit mask of mod slots requesting vanilla block-outline suppression.
     pub outline_hidden_slots: [u64; 16]
+    /// Active `(mod_slot, DetachedCameraSpec)` overrides in update order (last writer wins).
+    pub detached_cams: Vec<(u32, DetachedCameraSpec)>
+    /// Active `(mod_slot, brightness)` lightmap brightness overrides (`0.0..=16.0`, max wins).
+    pub lightmap_overrides: Vec<(u32, f32)>
+    /// Active non-zero `(mod_slot, INPUT_CAP_*)` player input-capture masks (OR-composed).
+    pub input_captures: Vec<(u32, u32)>
 }
 
 /// Creates an empty `SimCameraCtrl` with zero heap allocations.
@@ -229,6 +243,9 @@ pub fn sim_camera_ctrl_new() -> SimCameraCtrl {
         smooth_modes: Vec.new<(u32, u8)>(),
         hand_hidden_slots: [0u64; 16],
         outline_hidden_slots: [0u64; 16],
+        detached_cams: Vec.new<(u32, DetachedCameraSpec)>(),
+        lightmap_overrides: Vec.new<(u32, f32)>(),
+        input_captures: Vec.new<(u32, u32)>(),
     }
 }
 
@@ -403,6 +420,15 @@ pub fn sim_camera_ctrl_clear_slot(mut c: SimCameraCtrl, slot: u32) -> bool {
         c.outline_hidden_slots[w] = c.outline_hidden_slots[w] & (std.u64.MAX ^ bit)
         changed = true
     }
+    if cam_remove_detached_slot(mut c, slot) {
+        changed = true
+    }
+    if cam_remove_lightmap_slot(mut c, slot) {
+        changed = true
+    }
+    if cam_remove_input_cap_slot(mut c, slot) {
+        changed = true
+    }
     changed
 }
 
@@ -413,15 +439,21 @@ pub fn sim_camera_ctrl_clear_all(mut c: SimCameraCtrl) {
     c.smooth_modes.clear()
     c.hand_hidden_slots = [0u64; 16]
     c.outline_hidden_slots = [0u64; 16]
+    c.detached_cams.clear()
+    c.lightmap_overrides.clear()
+    c.input_captures.clear()
 }
 
-/// Clears all `SimHost` camera overrides owned by `slot` and recomputes the composed `SimState` fields.
+/// Clears all `SimHost` camera and input-capture overrides owned by `slot` and recomputes composed `SimState` fields.
 pub fn sim_camera_clear_slot(mut st: SimState, slot: u32) {
     if sim_camera_ctrl_clear_slot(mut st.cam_ctrl, slot) {
         st.fov_scale = sim_camera_ctrl_fov(st.cam_ctrl)
         st.smooth_camera_override = sim_camera_ctrl_smooth(st.cam_ctrl)
         st.hand_hidden = sim_camera_ctrl_hand_hidden(st.cam_ctrl)
         st.block_outline_hidden = sim_camera_ctrl_outline_hidden(st.cam_ctrl)
+        sim_sync_detached_fields(mut st)
+        st.lightmap_brightness = sim_camera_ctrl_lightmap(st.cam_ctrl)
+        st.player_input_capture = sim_camera_ctrl_input_capture(st.cam_ctrl)
     }
 }
 
@@ -434,7 +466,6 @@ pub fn sim_camera_state_snapshot(st: SimState) -> CameraState {
     let u: u8 = if st.user_smooth_camera { CAMERA_FLAG_USER_SMOOTH } else { 0u8 }
     let e: u8 = if effective_smooth_camera(st.user_smooth_camera, st.smooth_camera_override) { CAMERA_FLAG_SMOOTH } else { 0u8 }
     out.flags = base | u | e
-    out.pad = 0u16
     out
 }
 

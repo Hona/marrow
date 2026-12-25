@@ -71,6 +71,7 @@ public final class DedicatedServerTest {
         "Mc264DebugScreen",
         "Mc264EntityPose",
         "Mc264ClientParticles",
+        "Mc264DetachedCamera",
         "Mc264FluidsClient",
         "Mc264Wearables",
         "Mc264HudPhases",

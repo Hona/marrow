@@ -3200,6 +3200,18 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         items.len().to_u32()
     }
+    fn take_captured_look() -> (f32, f32) {
+        std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT) == 0u64 {
+                return (0.0f32, 0.0f32)
+            }
+            let dy: f32 = st.captured_look_yaw
+            let dp: f32 = st.captured_look_pitch
+            st.captured_look_yaw = 0.0f32
+            st.captured_look_pitch = 0.0f32
+            (dy, dp)
+        })
+    }
     fn debug_key_event() -> Option<DebugKeyEvent> {
         std.sync.Shared.with_mutex<SimState, Option<DebugKeyEvent>>(s, |mut st: SimState| -> Option<DebugKeyEvent> {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT) == 0u64 {
@@ -3923,11 +3935,15 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn set_camera(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+        let spec: DetachedCameraSpec = detached_camera_spec_from_pose(active, x, y, z, yaw, pitch)
+        if !detached_camera_spec_valid(spec) {
+            return
+        }
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-            st.camera_active = active
-            st.camera_pos = Vec3d { x, y, z }
-            st.camera_yaw = yaw
-            st.camera_pitch = pitch
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if sim_camera_ctrl_set_detached(mut st.cam_ctrl, slot, spec) {
+                sim_sync_detached_fields(mut st)
+            }
         })
     }
     fn set_fov(scale: f32) {
@@ -4314,6 +4330,34 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn camera_matrices() -> Option<CameraMatrices> {
         std.sync.Shared.with_mutex<SimState, Option<CameraMatrices>>(s, |mut st: SimState| -> Option<CameraMatrices> {
             st.camera_matrices
+        })
+    }
+    fn set_detached_camera(spec: DetachedCameraSpec) -> bool {
+        if !detached_camera_spec_valid(spec) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if !sim_camera_ctrl_set_detached(mut st.cam_ctrl, slot, spec) {
+                return false
+            }
+            sim_sync_detached_fields(mut st)
+            true
+        })
+    }
+    fn set_lightmap_brightness(brightness: f32) -> bool {
+        if !lightmap_brightness_valid(brightness) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if !sim_camera_ctrl_set_lightmap(mut st.cam_ctrl, slot, brightness) {
+                return false
+            }
+            st.lightmap_brightness = sim_camera_ctrl_lightmap(st.cam_ctrl)
+            true
         })
     }
     fn set_smooth_camera_override(mode: u8) -> bool {
@@ -9415,6 +9459,22 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             sim_recompute_keybind_flags(mut st.keybinds.entries)
             st.keybinds.revision += 1u64
+            true
+        })
+    }
+    fn set_player_input_capture(flags: u32) -> bool {
+        if (flags & (~INPUT_CAP_FLAG_MASK)) != 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT_WRITE) == 0u64 {
+                return false
+            }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if !sim_camera_ctrl_set_input_capture(mut st.cam_ctrl, slot, flags) {
+                return false
+            }
+            st.player_input_capture = sim_camera_ctrl_input_capture(st.cam_ctrl)
             true
         })
     }

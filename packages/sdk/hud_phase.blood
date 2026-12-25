@@ -577,8 +577,10 @@ pub const HUD_SUPPRESS_DEBUG_CROSSHAIR: u32 = 1u32 << 1u32
 pub const HUD_SUPPRESS_BOSSBAR: u32 = 1u32 << 2u32
 /// `Ui.set_hud_suppress` bit: suppress `Hud.displayScoreboardSidebar`.
 pub const HUD_SUPPRESS_SIDEBAR: u32 = 1u32 << 3u32
+/// Suppress vanilla fullscreen HUD texture overlays (`Hud.extractTextureOverlay`, such as pumpkin blur and powder snow vignette).
+pub const HUD_SUPPRESS_TEXTURE_OVERLAY: u32 = 1u32 << 4u32
 /// Bitmask of all supported `Ui.set_hud_suppress` bits.
-pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR
+pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR | HUD_SUPPRESS_TEXTURE_OVERLAY
 
 /// `Ui.set_hud_inset` target: shift vanilla `BossHealthOverlay` downward by `+offset_px`.
 pub const HUD_INSET_BOSSBAR_TOP: u8 = 0u8

@@ -1,0 +1,342 @@
+namespace marrow
+
+// Detached camera (`Gpu.set_detached_camera`), lightmap fullbright (`Gpu.set_lightmap_brightness`),
+// client player input/look/interaction capture (`InputWrite.set_player_input_capture`),
+// and captured mouse-look delta drain (`Input.take_captured_look`).
+
+/// `DetachedCameraSpec.flags` bit 0: enable detached camera pose override.
+pub const CAM_DETACH_ACTIVE: u32 = 1u32 << 0u32
+/// `DetachedCameraSpec.flags` bit 1: save `Options.cameraType`, force `FIRST_PERSON`, veto external changes, and restore on clear.
+pub const CAM_DETACH_LOCK_FIRST_PERSON: u32 = 1u32 << 1u32
+/// `DetachedCameraSpec.flags` bit 2: save `Minecraft.smartCull`, set `false`, and restore on clear.
+pub const CAM_DETACH_DISABLE_SMART_CULL: u32 = 1u32 << 2u32
+/// `DetachedCameraSpec.flags` bit 3: render the local player's body while detached (`Camera.detached = true`).
+pub const CAM_DETACH_SHOW_LOCAL_PLAYER: u32 = 1u32 << 3u32
+/// `DetachedCameraSpec.flags` bit 4: render a glowing outline around the local player in their team color while detached.
+pub const CAM_DETACH_OUTLINE_LOCAL_PLAYER: u32 = 1u32 << 4u32
+/// `DetachedCameraSpec.flags` bit 5: orient, bob, and light first-person hands from the detached camera pose.
+pub const CAM_DETACH_HAND_FOLLOW_CAMERA: u32 = 1u32 << 5u32
+/// `DetachedCameraSpec.flags` bit 6: suppress submersion fog (`Camera.getFogType() -> FogType.NONE`) while detached.
+pub const CAM_DETACH_HIDE_SUBMERSION_FOG: u32 = 1u32 << 6u32
+/// `DetachedCameraSpec.flags` bit 7: suppress the `26.4` in-block suffocation overlay (`LevelExtractor.getViewBlockingState -> null`).
+pub const CAM_DETACH_HIDE_IN_BLOCK_OVERLAY: u32 = 1u32 << 7u32
+/// `DetachedCameraSpec.flags` bit 8: raycast `Minecraft.pick` from the detached camera pose (using vanilla player reach; server remains authoritative).
+pub const CAM_DETACH_PICK_FROM_CAMERA: u32 = 1u32 << 8u32
+/// `DetachedCameraSpec.flags` bit 9: replace host-accumulated live look `(yaw, pitch)` immediately instead of keeping unflushed deltas.
+pub const CAM_DETACH_SNAP_ROTATION: u32 = 1u32 << 9u32
+/// Bitmask of all valid `DetachedCameraSpec.flags` bits.
+pub const CAM_DETACH_FLAG_MASK: u32 = (1u32 << 10u32) - 1u32
+
+/// Exact little-endian wire byte size of `DetachedCameraSpec` (`76` bytes).
+pub const DETACHED_CAMERA_SPEC_WIRE_BYTES: u64 = 76u64
+
+/// Sentinel `Gpu.set_lightmap_brightness` value meaning inherit/clear override (`-1.0`).
+pub const LIGHTMAP_BRIGHTNESS_INHERIT: f32 = -1.0f32
+/// Maximum allowed `Gpu.set_lightmap_brightness` override (`16.0`, fullbright).
+pub const LIGHTMAP_BRIGHTNESS_MAX: f32 = 16.0f32
+
+/// `InputWrite.set_player_input_capture` bit 0: replace `mc.player.input` with a neutral `ClientInput` (restored on clear).
+pub const INPUT_CAP_MOVEMENT: u32 = 1u32 << 0u32
+/// `InputWrite.set_player_input_capture` bit 1: snapshot `keyPresses.shift()` into the neutral `ClientInput` when movement capture starts.
+pub const INPUT_CAP_KEEP_SNEAK: u32 = 1u32 << 1u32
+/// `InputWrite.set_player_input_capture` bit 2: veto `KeyMapping`/`ToggleKeyMapping.setDown` on `mc.options.keyShift`.
+pub const INPUT_CAP_FREEZE_SNEAK_TOGGLE: u32 = 1u32 << 2u32
+/// `InputWrite.set_player_input_capture` bit 3: intercept `LocalPlayer.turn` inside `MouseHandler.turnPlayer` and feed `Input.take_captured_look`.
+pub const INPUT_CAP_LOOK: u32 = 1u32 << 3u32
+/// `InputWrite.set_player_input_capture` bit 4: freeze client-side `LocalPlayer.move` motion (never blocks server `handleMovePlayer` teleports).
+pub const INPUT_CAP_FREEZE_LOCAL_PLAYER: u32 = 1u32 << 4u32
+/// `InputWrite.set_player_input_capture` bit 5: suppress client attack, continue-attack, pick-block, `useItemOn`, and entity `interact`.
+pub const INPUT_CAP_BLOCK_INTERACT: u32 = 1u32 << 5u32
+/// `InputWrite.set_player_input_capture` bit 6: block client `interact` and `attack` when the target is the local player.
+pub const INPUT_CAP_BLOCK_SELF_TARGET: u32 = 1u32 << 6u32
+/// Bitmask of all valid `InputWrite.set_player_input_capture` flag bits.
+pub const INPUT_CAP_FLAG_MASK: u32 = (1u32 << 7u32) - 1u32
+
+/// Composable detached camera pose and rendering specification for `Gpu.set_detached_camera`.
+///
+/// The host linearly interpolates `(prev_x/y/z)` to `(x/y/z)` by `partialTick` inside
+/// `Camera.alignWithEntity` (keeping `mc.getCameraEntity() == mc.player`, zero fake player entity).
+/// Pitch is clamped to `[-90.0, 90.0]`.
+@derive(Copy, Eq)
+pub struct DetachedCameraSpec {
+    /// Bitmask of `CAM_DETACH_*` flags (`0` clears the calling mod's override).
+    pub flags: u32
+    /// Previous-tick camera eye X in world blocks.
+    pub prev_x: f64
+    /// Previous-tick camera eye Y in world blocks.
+    pub prev_y: f64
+    /// Previous-tick camera eye Z in world blocks.
+    pub prev_z: f64
+    /// Current-tick camera eye X in world blocks.
+    pub x: f64
+    /// Current-tick camera eye Y in world blocks.
+    pub y: f64
+    /// Current-tick camera eye Z in world blocks.
+    pub z: f64
+    /// Camera yaw in degrees.
+    pub yaw: f32
+    /// Camera pitch in degrees (clamped to `[-90.0, 90.0]`).
+    pub pitch: f32
+    /// Previous-tick first-person hand X bob (used with `CAM_DETACH_HAND_FOLLOW_CAMERA`).
+    pub x_bob_o: f32 = 0.0f32
+    /// Previous-tick first-person hand Y bob (used with `CAM_DETACH_HAND_FOLLOW_CAMERA`).
+    pub y_bob_o: f32 = 0.0f32
+    /// Current-tick first-person hand X bob (used with `CAM_DETACH_HAND_FOLLOW_CAMERA`).
+    pub x_bob: f32 = 0.0f32
+    /// Current-tick first-person hand Y bob (used with `CAM_DETACH_HAND_FOLLOW_CAMERA`).
+    pub y_bob: f32 = 0.0f32
+}
+
+/// Returns an inactive, zeroed `DetachedCameraSpec`.
+@budget(max_heap_allocs: 0)
+pub fn detached_camera_spec_empty() -> DetachedCameraSpec {
+    DetachedCameraSpec {
+        flags: 0u32,
+        prev_x: 0.0f64, prev_y: 0.0f64, prev_z: 0.0f64,
+        x: 0.0f64, y: 0.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32,
+        x_bob_o: 0.0f32, y_bob_o: 0.0f32, x_bob: 0.0f32, y_bob: 0.0f32,
+    }
+}
+
+/// Builds a shorthand `DetachedCameraSpec` matching `Gpu.set_camera(active, x, y, z, yaw, pitch)`.
+@budget(max_heap_allocs: 0)
+pub fn detached_camera_spec_from_pose(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> DetachedCameraSpec {
+    if !active {
+        return detached_camera_spec_empty()
+    }
+    DetachedCameraSpec {
+        flags: CAM_DETACH_ACTIVE | CAM_DETACH_SHOW_LOCAL_PLAYER | CAM_DETACH_SNAP_ROTATION,
+        prev_x: x, prev_y: y, prev_z: z,
+        x, y, z,
+        yaw, pitch: clamp_camera_pitch(pitch),
+        x_bob_o: 0.0f32, y_bob_o: 0.0f32, x_bob: 0.0f32, y_bob: 0.0f32,
+    }
+}
+
+/// Clamps a finite pitch angle into `[-90.0, 90.0]` degrees.
+@budget(max_heap_allocs: 0)
+pub fn clamp_camera_pitch(pitch: f32) -> f32 {
+    if pitch < -90.0f32 { -90.0f32 } else if pitch > 90.0f32 { 90.0f32 } else { pitch }
+}
+
+/// Returns `true` when `spec` has no unknown flag bits and all floats are finite.
+@budget(max_heap_allocs: 0)
+pub fn detached_camera_spec_valid(spec: DetachedCameraSpec) -> bool {
+    if (spec.flags & (~CAM_DETACH_FLAG_MASK)) != 0u32 {
+        return false
+    }
+    if (spec.flags & CAM_DETACH_ACTIVE) == 0u32 {
+        return spec.flags == 0u32
+    }
+    std.f64.is_finite(spec.prev_x) && std.f64.is_finite(spec.prev_y) && std.f64.is_finite(spec.prev_z)
+        && std.f64.is_finite(spec.x) && std.f64.is_finite(spec.y) && std.f64.is_finite(spec.z)
+        && std.f32.is_finite(spec.yaw) && std.f32.is_finite(spec.pitch)
+        && std.f32.is_finite(spec.x_bob_o) && std.f32.is_finite(spec.y_bob_o)
+        && std.f32.is_finite(spec.x_bob) && std.f32.is_finite(spec.y_bob)
+}
+
+/// Returns `true` when `brightness` is finite and either `< 0.0` (clear/inherit) or in `0.0..=16.0`.
+@budget(max_heap_allocs: 0)
+pub fn lightmap_brightness_valid(brightness: f32) -> bool {
+    std.f32.is_finite(brightness) && brightness <= LIGHTMAP_BRIGHTNESS_MAX
+}
+
+/// Encodes a 76-byte little-endian `DetachedCameraSpec` into `out[0..76]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_detached_camera_spec(mut out: [u8], spec: DetachedCameraSpec) -> bool {
+    if out.len() < DETACHED_CAMERA_SPEC_WIRE_BYTES || !detached_camera_spec_valid(spec) {
+        return false
+    }
+    let s: DetachedCameraSpec = if (spec.flags & CAM_DETACH_ACTIVE) == 0u32 {
+        detached_camera_spec_empty()
+    } else {
+        let c: DetachedCameraSpec = spec
+        c.pitch = clamp_camera_pitch(c.pitch)
+        c
+    }
+    wire.put_u32_le(mut out, 0u64, s.flags)
+    wire.put_u64_le(mut out, 4u64, s.prev_x.to_bits())
+    wire.put_u64_le(mut out, 12u64, s.prev_y.to_bits())
+    wire.put_u64_le(mut out, 20u64, s.prev_z.to_bits())
+    wire.put_u64_le(mut out, 28u64, s.x.to_bits())
+    wire.put_u64_le(mut out, 36u64, s.y.to_bits())
+    wire.put_u64_le(mut out, 44u64, s.z.to_bits())
+    wire.put_u32_le(mut out, 52u64, s.yaw.to_bits())
+    wire.put_u32_le(mut out, 56u64, s.pitch.to_bits())
+    wire.put_u32_le(mut out, 60u64, s.x_bob_o.to_bits())
+    wire.put_u32_le(mut out, 64u64, s.y_bob_o.to_bits())
+    wire.put_u32_le(mut out, 68u64, s.x_bob.to_bits())
+    wire.put_u32_le(mut out, 72u64, s.y_bob.to_bits())
+    true
+}
+
+/// Decodes a 76-byte little-endian `DetachedCameraSpec` from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_detached_camera_spec(src: [u8]) -> Option<DetachedCameraSpec> {
+    if src.len() != DETACHED_CAMERA_SPEC_WIRE_BYTES {
+        return .None
+    }
+    let s: DetachedCameraSpec = DetachedCameraSpec {
+        flags: wire.get_u32_le(src, 0u64),
+        prev_x: std.f64.from_bits(wire.get_u64_le(src, 4u64)),
+        prev_y: std.f64.from_bits(wire.get_u64_le(src, 12u64)),
+        prev_z: std.f64.from_bits(wire.get_u64_le(src, 20u64)),
+        x: std.f64.from_bits(wire.get_u64_le(src, 28u64)),
+        y: std.f64.from_bits(wire.get_u64_le(src, 36u64)),
+        z: std.f64.from_bits(wire.get_u64_le(src, 44u64)),
+        yaw: std.f32.from_bits(wire.get_u32_le(src, 52u64)),
+        pitch: std.f32.from_bits(wire.get_u32_le(src, 56u64)),
+        x_bob_o: std.f32.from_bits(wire.get_u32_le(src, 60u64)),
+        y_bob_o: std.f32.from_bits(wire.get_u32_le(src, 64u64)),
+        x_bob: std.f32.from_bits(wire.get_u32_le(src, 68u64)),
+        y_bob: std.f32.from_bits(wire.get_u32_le(src, 72u64)),
+    }
+    if !detached_camera_spec_valid(s) {
+        return .None
+    }
+    if (s.flags & CAM_DETACH_ACTIVE) == 0u32 {
+        return .Some(detached_camera_spec_empty())
+    }
+    s.pitch = clamp_camera_pitch(s.pitch)
+    .Some(s)
+}
+
+priv fn cam_remove_detached_slot(mut c: SimCameraCtrl, slot: u32) -> bool {
+    let i: u64 = 0u64
+    while i < c.detached_cams.len() {
+        if c.detached_cams[i].0 == slot {
+            let _: Option<(u32, DetachedCameraSpec)> = try { .Some(c.detached_cams.remove(i)?) } catch { NotFound { .. } => .None }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cam_remove_lightmap_slot(mut c: SimCameraCtrl, slot: u32) -> bool {
+    let i: u64 = 0u64
+    while i < c.lightmap_overrides.len() {
+        if c.lightmap_overrides[i].0 == slot {
+            let _: Option<(u32, f32)> = try { .Some(c.lightmap_overrides.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cam_remove_input_cap_slot(mut c: SimCameraCtrl, slot: u32) -> bool {
+    let i: u64 = 0u64
+    while i < c.input_captures.len() {
+        if c.input_captures[i].0 == slot {
+            let _: Option<(u32, u32)> = try { .Some(c.input_captures.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Updates `slot`'s detached camera spec in `c` (last writer wins). Returns `false` on invalid args.
+pub fn sim_camera_ctrl_set_detached(mut c: SimCameraCtrl, slot: u32, spec: DetachedCameraSpec) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !detached_camera_spec_valid(spec) {
+        return false
+    }
+    let _removed: bool = cam_remove_detached_slot(mut c, slot)
+    if (spec.flags & CAM_DETACH_ACTIVE) != 0u32 {
+        let norm: DetachedCameraSpec = spec
+        norm.pitch = clamp_camera_pitch(norm.pitch)
+        c.detached_cams.push((slot, norm))
+    }
+    true
+}
+
+/// Returns the active composed `DetachedCameraSpec` (last writer wins), or an empty inactive spec.
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_detached(c: SimCameraCtrl) -> DetachedCameraSpec {
+    let n: u64 = c.detached_cams.len()
+    if n == 0u64 { detached_camera_spec_empty() } else { c.detached_cams[n - 1u64].1 }
+}
+
+/// Updates `slot`'s lightmap brightness override (`< 0.0` clears, `0.0..=16.0` sets).
+pub fn sim_camera_ctrl_set_lightmap(mut c: SimCameraCtrl, slot: u32, brightness: f32) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !lightmap_brightness_valid(brightness) {
+        return false
+    }
+    let _removed: bool = cam_remove_lightmap_slot(mut c, slot)
+    if brightness >= 0.0f32 {
+        c.lightmap_overrides.push((slot, brightness))
+    }
+    true
+}
+
+/// Returns the composed lightmap brightness override (max across active slots, or `-1.0` when unset).
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_lightmap(c: SimCameraCtrl) -> f32 {
+    let best: f32 = LIGHTMAP_BRIGHTNESS_INHERIT
+    let i: u64 = 0u64
+    while i < c.lightmap_overrides.len() {
+        let v: f32 = c.lightmap_overrides[i].1
+        if v > best {
+            best = v
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Updates `slot`'s `INPUT_CAP_*` bitmask in `c` (`0` clears).
+pub fn sim_camera_ctrl_set_input_capture(mut c: SimCameraCtrl, slot: u32, flags: u32) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || (flags & (~INPUT_CAP_FLAG_MASK)) != 0u32 {
+        return false
+    }
+    let _removed: bool = cam_remove_input_cap_slot(mut c, slot)
+    if flags != 0u32 {
+        c.input_captures.push((slot, flags))
+    }
+    true
+}
+
+/// Returns the OR-composed `INPUT_CAP_*` bitmask across all active slots.
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_input_capture(c: SimCameraCtrl) -> u32 {
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < c.input_captures.len() {
+        acc = acc | c.input_captures[i].1
+        i += 1u64
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_sync_detached_fields(mut st: SimState) {
+    let d: DetachedCameraSpec = sim_camera_ctrl_detached(st.cam_ctrl)
+    st.detached_camera = d
+    let on: bool = (d.flags & CAM_DETACH_ACTIVE) != 0u32
+    st.camera_active = on
+    st.camera_pos = Vec3d { x: d.x, y: d.y, z: d.z }
+    st.camera_yaw = d.yaw
+    st.camera_pitch = d.pitch
+}
+
+/// Adds a simulated captured mouse-look delta `(dyaw_deg, dpitch_deg)` for `Input.take_captured_look()`.
+pub fn sim_push_captured_look(s: std.sync.Shared<std.sync.Mutex<SimState>>, dyaw_deg: f32, dpitch_deg: f32) {
+    if !std.f32.is_finite(dyaw_deg) || !std.f32.is_finite(dpitch_deg) {
+        return
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.captured_look_yaw += dyaw_deg
+        st.captured_look_pitch += dpitch_deg
+    })
+}
+
+/// Increments the simulated wrapping `u16` `CameraState` respawn sequence counter (`camera_state_respawn_seq`).
+@overflow(wrap)
+pub fn sim_bump_camera_respawn_seq(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let next: u32 = (st.camera_state.pad.to_u32() + 1u32) & 0xFFFFu32
+        st.camera_state.pad = next.to_u16()
+    })
+}

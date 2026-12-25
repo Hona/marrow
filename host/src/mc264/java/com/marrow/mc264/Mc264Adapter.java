@@ -8086,6 +8086,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.runtime.isAgentEnabled() && ad.runtime.isInitialized() && ad.agentBotActiveLastTick) {
             ad.syncAgentDigTarget(mc.level != null ? asLevel(mc.level) : null);
         }
+        Mc264CameraOps tickCamOps = ad.cameraOps;
+        if (tickCamOps != null) {
+            tickCamOps.syncBeforeHooks(mc, ad.runtime);
+        }
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
         if (ad.runtime.isAgentEnabled()) {
             ad.agentBotActiveLastTick = ((out & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0) || ad.agentDigTargetActive;
@@ -9588,6 +9592,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (camOps != null) {
                 camOps.syncMatrices(ad.client, ad.runtime, state);
             }
+        }
+    }
+
+    /** Bumps the wrapping {@code u16} client respawn counter and syncs {@code CameraState}. */
+    void onClientRespawnCamera() {
+        Mc264CameraOps camOps = this.cameraOps;
+        if (camOps != null) {
+            camOps.onClientRespawn();
+            camOps.syncBeforeHooks(this.client, this.runtime);
         }
     }
 

@@ -151,7 +151,7 @@ test "rt_hud_controls_multimod_quarantine_disconnect_and_denial" {
                 assert marrow.Ui.add_client_message("/local-only", marrow.CLIENT_MSG_SYSTEM)
             }
             provide { marrow.Ui = marrow.BmodUiLayer(vb) } {
-                assert marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_DEBUG_TEXT | marrow.HUD_SUPPRESS_SIDEBAR | marrow.HUD_SUPPRESS_DEBUG_CROSSHAIR)
+                assert marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_DEBUG_TEXT | marrow.HUD_SUPPRESS_SIDEBAR | marrow.HUD_SUPPRESS_DEBUG_CROSSHAIR | marrow.HUD_SUPPRESS_TEXTURE_OVERLAY)
                 assert marrow.Ui.set_hud_inset(marrow.HUD_INSET_BOSSBAR_TOP, 48i32)
                 assert marrow.Ui.set_hud_inset(marrow.HUD_INSET_EFFECTS_TOP, 9999i32)
                 assert marrow.Ui.add_client_message("drop-me", marrow.CLIENT_MSG_ACTIONBAR)

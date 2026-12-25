@@ -126,8 +126,10 @@ public final class HudPhaseCodec {
     public static final int SUPPRESS_DEBUG_CROSSHAIR = 1 << 1;
     public static final int SUPPRESS_BOSSBAR = 1 << 2;
     public static final int SUPPRESS_SIDEBAR = 1 << 3;
+    public static final int SUPPRESS_TEXTURE_OVERLAY = 1 << 4;
     public static final int SUPPRESS_VALID_MASK =
-        SUPPRESS_DEBUG_TEXT | SUPPRESS_DEBUG_CROSSHAIR | SUPPRESS_BOSSBAR | SUPPRESS_SIDEBAR;
+        SUPPRESS_DEBUG_TEXT | SUPPRESS_DEBUG_CROSSHAIR | SUPPRESS_BOSSBAR | SUPPRESS_SIDEBAR
+            | SUPPRESS_TEXTURE_OVERLAY;
 
     public static final int INSET_BOSSBAR_TOP = 0;
     public static final int INSET_EFFECTS_TOP = 1;

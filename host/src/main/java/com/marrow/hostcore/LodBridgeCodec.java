@@ -37,6 +37,8 @@ public final class LodBridgeCodec {
     public static final int MGM1_OP_CAMERA_STATE = 4;
     /** {@code MGM1} opcode: exact per-frame {@code CameraMatrices} snapshot ({@code 168} bytes). */
     public static final int MGM1_OP_CAMERA_MATRICES = 5;
+    /** {@code MGM1} opcode: intercepted mouse-look delta in degrees ({@code 16} bytes). */
+    public static final int MGM1_OP_CAPTURED_LOOK = 6;
 
     /** Four-byte little-endian magic {@code "MRS2"} ({@code 0x3253524D}); distinct from {@code MRS1} redstone. */
     public static final int MRS2_MAGIC = 0x3253_524D;
@@ -95,6 +97,40 @@ public final class LodBridgeCodec {
     public static final int MRHI_RES_TERRAIN_SUBDIV = 33;
     /** Exact byte size of {@link #MRHI_RES_TERRAIN_SUBDIV}. */
     public static final int MRHI_RES_TERRAIN_SUBDIV_BYTES = 16;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: latched composed detached camera override ({@code 80} bytes). */
+    public static final int MRHI_RES_DETACHED_CAMERA = 34;
+    /** Exact byte size of {@link #MRHI_RES_DETACHED_CAMERA} ({@code 4 + 76}). */
+    public static final int MRHI_RES_DETACHED_CAMERA_BYTES = 80;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed {@code INPUT_CAP_*} mask and lightmap brightness ({@code 16} bytes). */
+    public static final int MRHI_RES_CAMERA_EXT = 35;
+    /** Exact byte size of {@link #MRHI_RES_CAMERA_EXT}. */
+    public static final int MRHI_RES_CAMERA_EXT_BYTES = 16;
+    /** Exact byte size of {@link #MGM1_OP_CAPTURED_LOOK} ({@code 8 + 8}). */
+    public static final int MGM1_CAPTURED_LOOK_BYTES = 16;
+
+    public static final int CAM_DETACH_ACTIVE = 1;
+    public static final int CAM_DETACH_LOCK_FIRST_PERSON = 1 << 1;
+    public static final int CAM_DETACH_DISABLE_SMART_CULL = 1 << 2;
+    public static final int CAM_DETACH_SHOW_LOCAL_PLAYER = 1 << 3;
+    public static final int CAM_DETACH_OUTLINE_LOCAL_PLAYER = 1 << 4;
+    public static final int CAM_DETACH_HAND_FOLLOW_CAMERA = 1 << 5;
+    public static final int CAM_DETACH_HIDE_SUBMERSION_FOG = 1 << 6;
+    public static final int CAM_DETACH_HIDE_IN_BLOCK_OVERLAY = 1 << 7;
+    public static final int CAM_DETACH_PICK_FROM_CAMERA = 1 << 8;
+    public static final int CAM_DETACH_SNAP_ROTATION = 1 << 9;
+    public static final int CAM_DETACH_FLAG_MASK = (1 << 10) - 1;
+
+    public static final int INPUT_CAP_MOVEMENT = 1;
+    public static final int INPUT_CAP_KEEP_SNEAK = 1 << 1;
+    public static final int INPUT_CAP_FREEZE_SNEAK_TOGGLE = 1 << 2;
+    public static final int INPUT_CAP_LOOK = 1 << 3;
+    public static final int INPUT_CAP_FREEZE_LOCAL_PLAYER = 1 << 4;
+    public static final int INPUT_CAP_BLOCK_INTERACT = 1 << 5;
+    public static final int INPUT_CAP_BLOCK_SELF_TARGET = 1 << 6;
+    public static final int INPUT_CAP_FLAG_MASK = (1 << 7) - 1;
+
+    public static final float LIGHTMAP_BRIGHTNESS_INHERIT = -1.0f;
+    public static final float LIGHTMAP_BRIGHTNESS_MAX = 16.0f;
     /**
      * Bitmask of valid {@code TerrainMaterialClassifier} classes accepted by
      * {@code Gpu.set_terrain_subdivision} ({@code 0x057E}: bits 1..6, 8, 10; excludes
@@ -793,8 +829,12 @@ public final class LodBridgeCodec {
 
     /** Decoded {@link #MGM1_OP_CAMERA_STATE} snapshot. */
     public record CameraStateSnapshot(
-        float fovDeg, float optionFovDeg, float hudFovDeg, int cameraType, int flags
-    ) {}
+        float fovDeg, float optionFovDeg, float hudFovDeg, int cameraType, int flags, int respawnSeq
+    ) {
+        public CameraStateSnapshot(float fovDeg, float optionFovDeg, float hudFovDeg, int cameraType, int flags) {
+            this(fovDeg, optionFovDeg, hudFovDeg, cameraType, flags, 0);
+        }
+    }
 
     /** Decoded {@link #MRHI_RES_CAMERA_CTRL} payload. */
     public record CameraCtrlSpec(
@@ -805,6 +845,14 @@ public final class LodBridgeCodec {
     public static int encodeCameraState(
         byte[] dst, int off,
         float fovDeg, float optionFovDeg, float hudFovDeg, int cameraType, int flags
+    ) {
+        return encodeCameraState(dst, off, fovDeg, optionFovDeg, hudFovDeg, cameraType, flags, 0);
+    }
+
+    /** Encodes a 24-byte {@link #MGM1_OP_CAMERA_STATE} record with wrapping {@code u16} {@code respawnSeq}. */
+    public static int encodeCameraState(
+        byte[] dst, int off,
+        float fovDeg, float optionFovDeg, float hudFovDeg, int cameraType, int flags, int respawnSeq
     ) {
         if (dst == null || off < 0 || off > dst.length - MGM1_CAMERA_STATE_BYTES) {
             return -1;
@@ -822,7 +870,7 @@ public final class LodBridgeCodec {
         putIntLE(dst, p + 8, Float.floatToRawIntBits(safeHud));
         dst[p + 12] = (byte) safeType;
         dst[p + 13] = (byte) (flags & CAMERA_FLAG_VALID_MASK);
-        putShortLE(dst, p + 14, 0);
+        putShortLE(dst, p + 14, respawnSeq & 0xFFFF);
         return MGM1_CAMERA_STATE_BYTES;
     }
 
@@ -843,7 +891,8 @@ public final class LodBridgeCodec {
             || !Float.isFinite(hud) || hud < 0.0f || ct > CAMERA_TYPE_THIRD_PERSON_FRONT) {
             return null;
         }
-        return new CameraStateSnapshot(fov, opt, hud, ct, src[p + 13] & CAMERA_FLAG_VALID_MASK);
+        int respawnSeq = (src[p + 14] & 0xFF) | ((src[p + 15] & 0xFF) << 8);
+        return new CameraStateSnapshot(fov, opt, hud, ct, src[p + 13] & CAMERA_FLAG_VALID_MASK, respawnSeq);
     }
 
     /** Decoded {@link #MGM1_OP_CAMERA_MATRICES} snapshot. */
@@ -915,6 +964,141 @@ public final class LodBridgeCodec {
             }
         }
         return new CameraMatricesSnapshot(cx, cy, cz, view, proj, pt, flags);
+    }
+
+    /** Decoded {@link #MRHI_RES_DETACHED_CAMERA} payload. */
+    public record DetachedCameraSpec(
+        int flags,
+        double prevX, double prevY, double prevZ,
+        double x, double y, double z,
+        float yaw, float pitch,
+        float xBobO, float yBobO, float xBob, float yBob
+    ) {}
+
+    /** Decoded {@link #MRHI_RES_CAMERA_EXT} payload. */
+    public record CameraExtSpec(int inputCapFlags, float lightmapBrightness) {}
+
+    /** Encodes an 80-byte {@link #MRHI_RES_DETACHED_CAMERA} packet, returning {@code 80} or {@code -1}. */
+    public static int encodeDetachedCamera(
+        byte[] dst, int off, int flags,
+        double prevX, double prevY, double prevZ,
+        double x, double y, double z,
+        float yaw, float pitch,
+        float xBobO, float yBobO, float xBob, float yBob
+    ) {
+        if (dst == null || off < 0 || off > dst.length - MRHI_RES_DETACHED_CAMERA_BYTES
+            || (flags & ~CAM_DETACH_FLAG_MASK) != 0) {
+            return -1;
+        }
+        boolean active = (flags & CAM_DETACH_ACTIVE) != 0;
+        if (!active) {
+            if (flags != 0) {
+                return -1;
+            }
+            java.util.Arrays.fill(dst, off, off + MRHI_RES_DETACHED_CAMERA_BYTES, (byte) 0);
+            putIntLE(dst, off, MRHI_RES_DETACHED_CAMERA);
+            return MRHI_RES_DETACHED_CAMERA_BYTES;
+        }
+        if (!Double.isFinite(prevX) || !Double.isFinite(prevY) || !Double.isFinite(prevZ)
+            || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+            || !Float.isFinite(yaw) || !Float.isFinite(pitch)
+            || !Float.isFinite(xBobO) || !Float.isFinite(yBobO)
+            || !Float.isFinite(xBob) || !Float.isFinite(yBob)) {
+            return -1;
+        }
+        float cp = Math.max(-90.0f, Math.min(90.0f, pitch));
+        putIntLE(dst, off, MRHI_RES_DETACHED_CAMERA);
+        putIntLE(dst, off + 4, flags);
+        putLongLE(dst, off + 8, Double.doubleToRawLongBits(prevX));
+        putLongLE(dst, off + 16, Double.doubleToRawLongBits(prevY));
+        putLongLE(dst, off + 24, Double.doubleToRawLongBits(prevZ));
+        putLongLE(dst, off + 32, Double.doubleToRawLongBits(x));
+        putLongLE(dst, off + 40, Double.doubleToRawLongBits(y));
+        putLongLE(dst, off + 48, Double.doubleToRawLongBits(z));
+        putIntLE(dst, off + 56, Float.floatToRawIntBits(yaw));
+        putIntLE(dst, off + 60, Float.floatToRawIntBits(cp));
+        putIntLE(dst, off + 64, Float.floatToRawIntBits(xBobO));
+        putIntLE(dst, off + 68, Float.floatToRawIntBits(yBobO));
+        putIntLE(dst, off + 72, Float.floatToRawIntBits(xBob));
+        putIntLE(dst, off + 76, Float.floatToRawIntBits(yBob));
+        return MRHI_RES_DETACHED_CAMERA_BYTES;
+    }
+
+    /** Decodes an 80-byte {@link #MRHI_RES_DETACHED_CAMERA} packet, or {@code null} if invalid. */
+    public static DetachedCameraSpec decodeDetachedCamera(byte[] src, int off, int len) {
+        if (src == null || off < 0 || len != MRHI_RES_DETACHED_CAMERA_BYTES || off > src.length - len
+            || getIntLE(src, off) != MRHI_RES_DETACHED_CAMERA) {
+            return null;
+        }
+        int flags = getIntLE(src, off + 4);
+        if ((flags & ~CAM_DETACH_FLAG_MASK) != 0) {
+            return null;
+        }
+        if ((flags & CAM_DETACH_ACTIVE) == 0) {
+            return flags == 0 ? new DetachedCameraSpec(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) : null;
+        }
+        double px = Double.longBitsToDouble(getLongLE(src, off + 8));
+        double py = Double.longBitsToDouble(getLongLE(src, off + 16));
+        double pz = Double.longBitsToDouble(getLongLE(src, off + 24));
+        double x = Double.longBitsToDouble(getLongLE(src, off + 32));
+        double y = Double.longBitsToDouble(getLongLE(src, off + 40));
+        double z = Double.longBitsToDouble(getLongLE(src, off + 48));
+        float yaw = Float.intBitsToFloat(getIntLE(src, off + 56));
+        float pitch = Float.intBitsToFloat(getIntLE(src, off + 60));
+        float xbo = Float.intBitsToFloat(getIntLE(src, off + 64));
+        float ybo = Float.intBitsToFloat(getIntLE(src, off + 68));
+        float xb = Float.intBitsToFloat(getIntLE(src, off + 72));
+        float yb = Float.intBitsToFloat(getIntLE(src, off + 76));
+        if (!Double.isFinite(px) || !Double.isFinite(py) || !Double.isFinite(pz)
+            || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+            || !Float.isFinite(yaw) || !Float.isFinite(pitch)
+            || !Float.isFinite(xbo) || !Float.isFinite(ybo)
+            || !Float.isFinite(xb) || !Float.isFinite(yb)) {
+            return null;
+        }
+        return new DetachedCameraSpec(flags, px, py, pz, x, y, z, yaw, Math.max(-90.0f, Math.min(90.0f, pitch)), xbo, ybo, xb, yb);
+    }
+
+    /** Encodes a 16-byte {@link #MRHI_RES_CAMERA_EXT} packet, returning {@code 16} or {@code -1}. */
+    public static int encodeCameraExt(byte[] dst, int off, int inputCapFlags, float lightmapBrightness) {
+        if (dst == null || off < 0 || off > dst.length - MRHI_RES_CAMERA_EXT_BYTES
+            || (inputCapFlags & ~INPUT_CAP_FLAG_MASK) != 0
+            || !Float.isFinite(lightmapBrightness) || lightmapBrightness > LIGHTMAP_BRIGHTNESS_MAX) {
+            return -1;
+        }
+        float lb = lightmapBrightness < 0.0f ? LIGHTMAP_BRIGHTNESS_INHERIT : lightmapBrightness;
+        putIntLE(dst, off, MRHI_RES_CAMERA_EXT);
+        putIntLE(dst, off + 4, inputCapFlags);
+        putIntLE(dst, off + 8, Float.floatToRawIntBits(lb));
+        putIntLE(dst, off + 12, 0);
+        return MRHI_RES_CAMERA_EXT_BYTES;
+    }
+
+    /** Decodes a 16-byte {@link #MRHI_RES_CAMERA_EXT} packet, or {@code null} if invalid. */
+    public static CameraExtSpec decodeCameraExt(byte[] src, int off, int len) {
+        if (src == null || off < 0 || len != MRHI_RES_CAMERA_EXT_BYTES || off > src.length - len
+            || getIntLE(src, off) != MRHI_RES_CAMERA_EXT || getIntLE(src, off + 12) != 0) {
+            return null;
+        }
+        int cap = getIntLE(src, off + 4);
+        float lb = Float.intBitsToFloat(getIntLE(src, off + 8));
+        if ((cap & ~INPUT_CAP_FLAG_MASK) != 0 || !Float.isFinite(lb) || lb > LIGHTMAP_BRIGHTNESS_MAX) {
+            return null;
+        }
+        return new CameraExtSpec(cap, lb < 0.0f ? LIGHTMAP_BRIGHTNESS_INHERIT : lb);
+    }
+
+    /** Encodes a 16-byte {@link #MGM1_OP_CAPTURED_LOOK} record, returning {@code 16} or {@code -1}. */
+    public static int encodeCapturedLook(byte[] dst, int off, float dyawDeg, float dpitchDeg) {
+        if (dst == null || off < 0 || off > dst.length - MGM1_CAPTURED_LOOK_BYTES
+            || !Float.isFinite(dyawDeg) || !Float.isFinite(dpitchDeg)) {
+            return -1;
+        }
+        putIntLE(dst, off, MGM1_MAGIC);
+        putIntLE(dst, off + 4, MGM1_OP_CAPTURED_LOOK);
+        putIntLE(dst, off + 8, Float.floatToRawIntBits(dyawDeg));
+        putIntLE(dst, off + 12, Float.floatToRawIntBits(dpitchDeg));
+        return MGM1_CAPTURED_LOOK_BYTES;
     }
 
     /** Encodes a 16-byte {@link #MRHI_RES_TERRAIN_SUBDIV} payload, returning {@code 16} or {@code -1}. */

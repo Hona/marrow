@@ -877,6 +877,10 @@ pub shareable service Input {
     /// Returns the active normalized `DebugKeyEvent` during `HOOK_DEBUG_KEY` (`F3+<key>`),
     /// or `.None` outside `HOOK_DEBUG_KEY` and on dedicated servers.
     fn debug_key_event() -> Option<DebugKeyEvent>
+    /// Returns and clears the accumulated post-sensitivity, post-`smoothCamera`, post-invert
+    /// mouse-look delta `(delta_yaw_deg, delta_pitch_deg)` intercepted while `INPUT_CAP_LOOK` is
+    /// active (`(0.0, 0.0)` when idle). Client-only; denied on `.Server` hooks.
+    fn take_captured_look() -> (f32, f32)
 }
 
 /// Service `2` (`abi_vtable.SVC_ASSETS`): read-only pack asset reads, localization lookup,
@@ -2563,6 +2567,18 @@ pub shareable service Gpu {
     /// `Gpu.set_fov` zoom), synced on `Camera.extractRenderState` and immediately before
     /// `HOOK_HUD_PHASE`. Returns `.None` when not in a world or before the first camera extract.
     fn camera_matrices() -> Option<CameraMatrices>
+    /// Sets or clears (`spec.flags == 0`) the calling mod's detached camera override with
+    /// sub-tick `(prev, cur)` interpolation, `CameraType` lock/restore, `smartCull` override,
+    /// local player visibility/outline, hand follow, submersion-fog and in-block-overlay hiding,
+    /// and crosshair pick-source override. Tracked per mod slot (last writer wins) and auto-reset
+    /// on disable, reload, unload, quarantine, disconnect, level change, and shutdown. Rejects
+    /// unknown flag bits, non-zero flags without `CAM_DETACH_ACTIVE`, or non-finite floats.
+    fn set_detached_camera(spec: DetachedCameraSpec) -> bool
+    /// Sets the calling mod's client lightmap brightness override (`0.0..=16.0`, where `16.0` is
+    /// fullbright), or clears/inherits when `brightness < 0.0` (`LIGHTMAP_BRIGHTNESS_INHERIT`).
+    /// Rejects `NaN`, infinities, and values `> 16.0`. Composed by max across active mod slots and
+    /// auto-reset on disable, reload, unload, quarantine, disconnect, level change, and shutdown.
+    fn set_lightmap_brightness(brightness: f32) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -4946,6 +4962,11 @@ pub shareable service InputWrite {
     /// thread. Duplicate calls in the same drain are coalesced into one save. Works when `mc.level == null`.
     /// Returns `false` on a dedicated server or full queue. Denied on `.Server` hooks.
     fn keybind_save() -> bool
+    /// Sets the calling mod's client-side player input, look, freeze, and interaction capture mask
+    /// (`INPUT_CAP_*`; `0` clears). OR-composed across active mod slots and auto-reset on disable,
+    /// reload, unload, quarantine, disconnect, level change, and shutdown. Never spoofs server-side
+    /// player position or blocks server-authoritative `handleMovePlayer` teleports.
+    fn set_player_input_capture(flags: u32) -> bool
 }
 
 /// Service `12` (`abi_vtable.SVC_MENU_WRITE`, client-only, `.MenuWrite`): queued player-like

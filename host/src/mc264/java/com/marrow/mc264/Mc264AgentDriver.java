@@ -672,6 +672,20 @@ final class Mc264AgentDriver {
         sb.append(",\"camera_type\":");
         HostCoreRuntime.appendJsonString(sb,
             (mc.options != null && mc.options.getCameraType() != null) ? mc.options.getCameraType().name() : "FIRST_PERSON");
+        boolean camInit = mainCam != null && mainCam.isInitialized() && mainCam.position() != null;
+        sb.append(",\"camera_pos\":[");
+        Mc264ServerState.appendFinite(sb, camInit ? mainCam.position().x : 0.0);
+        sb.append(',');
+        Mc264ServerState.appendFinite(sb, camInit ? mainCam.position().y : 0.0);
+        sb.append(',');
+        Mc264ServerState.appendFinite(sb, camInit ? mainCam.position().z : 0.0);
+        sb.append("],\"camera_yaw\":");
+        Mc264ServerState.appendFinite(sb, camInit ? mainCam.yRot() : 0.0);
+        sb.append(",\"camera_pitch\":");
+        Mc264ServerState.appendFinite(sb, camInit ? mainCam.xRot() : 0.0);
+        sb.append(",\"camera_detached\":").append(mainCam != null && mainCam.isDetached());
+        sb.append(",\"camera_override_active\":").append(Mc264DetachedCamera.isActive());
+        sb.append(",\"smart_cull\":").append(mc.smartCull);
         sb.append(",\"crosshair\":");
         appendCrosshair(sb, mc);
         sb.append(",\"creative\":");

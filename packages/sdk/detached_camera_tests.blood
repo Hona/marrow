@@ -1,0 +1,107 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn fc_t_zero_alloc_codecs() -> bool {
+    let spec: DetachedCameraSpec = DetachedCameraSpec {
+        flags: CAM_DETACH_ACTIVE | CAM_DETACH_LOCK_FIRST_PERSON | CAM_DETACH_DISABLE_SMART_CULL
+            | CAM_DETACH_SHOW_LOCAL_PLAYER | CAM_DETACH_OUTLINE_LOCAL_PLAYER
+            | CAM_DETACH_HAND_FOLLOW_CAMERA | CAM_DETACH_HIDE_SUBMERSION_FOG
+            | CAM_DETACH_HIDE_IN_BLOCK_OVERLAY | CAM_DETACH_PICK_FROM_CAMERA
+            | CAM_DETACH_SNAP_ROTATION,
+        prev_x: 1.0f64, prev_y: 64.0f64, prev_z: -2.0f64,
+        x: 1.5f64, y: 64.5f64, z: -1.5f64,
+        yaw: 180.0f32, pitch: 120.0f32,
+        x_bob_o: 0.1f32, y_bob_o: 0.2f32, x_bob: 0.3f32, y_bob: 0.4f32,
+    }
+    let buf: [u8; 76] = [0u8; 76]
+    if !encode_detached_camera_spec(mut buf, spec) { return false }
+    let .Some(dec) = decode_detached_camera_spec(buf) else { return false }
+    if dec.pitch != 90.0f32 || dec.x != 1.5f64 || dec.flags != CAM_DETACH_FLAG_MASK { return false }
+
+    let cs: CameraState = camera_state_default_sim()
+    cs.pad = 0x1234u16
+    let cb: [u8; 16] = [0u8; 16]
+    if !encode_camera_state(mut cb, cs) { return false }
+    let .Some(dcs) = decode_camera_state(cb) else { return false }
+    camera_state_respawn_seq(dcs) == 0x1234u16
+}
+
+test "pillar_k_fc_codecs_and_validation" {
+    assert fc_t_zero_alloc_codecs()
+    let nanf: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let pinf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let bad: DetachedCameraSpec = detached_camera_spec_empty()
+    // Non-zero flags without CAM_DETACH_ACTIVE rejected.
+    bad.flags = CAM_DETACH_SHOW_LOCAL_PLAYER
+    assert !detached_camera_spec_valid(bad)
+    // Unknown flag bit rejected.
+    bad.flags = CAM_DETACH_ACTIVE | (1u32 << 10u32)
+    assert !detached_camera_spec_valid(bad)
+    // Non-finite yaw rejected.
+    bad.flags = CAM_DETACH_ACTIVE
+    bad.yaw = nanf
+    assert !detached_camera_spec_valid(bad)
+    // Inactive zero spec valid.
+    assert detached_camera_spec_valid(detached_camera_spec_empty())
+
+    // Lightmap brightness validation.
+    assert lightmap_brightness_valid(-1.0f32)
+    assert lightmap_brightness_valid(0.0f32)
+    assert lightmap_brightness_valid(16.0f32)
+    assert !lightmap_brightness_valid(16.01f32)
+    assert !lightmap_brightness_valid(nanf)
+    assert !lightmap_brightness_valid(pinf)
+    assert HUD_SUPPRESS_TEXTURE_OVERLAY == (1u32 << 4u32)
+}
+
+test "pillar_k_fc_sim_host_per_slot_composition_and_auto_reset" {
+    let s = sim_new()
+    defer sim_close(move s)
+
+    // Slot 1 sets detached camera, lightmap 8.0, INPUT_CAP_MOVEMENT.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+    provide { SimHost(s) } {
+        let sp1: DetachedCameraSpec = detached_camera_spec_from_pose(true, 10.0f64, 70.0f64, 20.0f64, 45.0f32, -15.0f32)
+        assert Gpu.set_detached_camera(sp1)
+        assert Gpu.set_lightmap_brightness(8.0f32)
+        assert !Gpu.set_lightmap_brightness(17.0f32)
+        assert InputWrite.set_player_input_capture(INPUT_CAP_MOVEMENT | INPUT_CAP_KEEP_SNEAK)
+        assert !InputWrite.set_player_input_capture(1u32 << 12u32)
+    }
+
+    // Slot 2 overrides detached camera (last writer wins), lightmap 16.0 (max wins), INPUT_CAP_LOOK (OR).
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
+    provide { SimHost(s) } {
+        Gpu.set_camera(true, 30.0f64, 80.0f64, 40.0f64, 90.0f32, -120.0f32)
+        assert Gpu.set_lightmap_brightness(16.0f32)
+        assert InputWrite.set_player_input_capture(INPUT_CAP_LOOK | INPUT_CAP_BLOCK_INTERACT)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.camera_active && st.camera_pos.x == 30.0f64 && st.camera_pitch == -90.0f32
+        assert st.lightmap_brightness == 16.0f32
+        assert st.player_input_capture == (INPUT_CAP_MOVEMENT | INPUT_CAP_KEEP_SNEAK | INPUT_CAP_LOOK | INPUT_CAP_BLOCK_INTERACT)
+        // Clear slot 2 -> falls back cleanly to slot 1!
+        sim_camera_clear_slot(mut st, 2u32)
+        assert st.camera_active && st.camera_pos.x == 10.0f64 && st.camera_pitch == -15.0f32
+        assert st.lightmap_brightness == 8.0f32
+        assert st.player_input_capture == (INPUT_CAP_MOVEMENT | INPUT_CAP_KEEP_SNEAK)
+        // Clear slot 1 -> everything back to neutral!
+        sim_camera_clear_slot(mut st, 1u32)
+        assert !st.camera_active && st.detached_camera.flags == 0u32
+        assert st.lightmap_brightness == LIGHTMAP_BRIGHTNESS_INHERIT
+        assert st.player_input_capture == 0u32
+    })
+
+    // Captured look accumulates and clears on take; respawn_seq wraps at u16.
+    sim_push_captured_look(s, 3.5f32, -1.25f32)
+    sim_push_captured_look(s, 1.5f32, 0.25f32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.camera_state.pad = 65535u16 })
+    sim_bump_camera_respawn_seq(s)
+    provide { SimHost(s) } {
+        let (dy, dp) = Input.take_captured_look()
+        assert dy == 5.0f32 && dp == -1.0f32
+        let (dy2, dp2) = Input.take_captured_look()
+        assert dy2 == 0.0f32 && dp2 == 0.0f32
+        assert camera_state_respawn_seq(Gpu.camera_state()) == 0u16
+    }
+}
