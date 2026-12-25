@@ -33,7 +33,9 @@ import { SplitCompare } from "../components/SplitCompare";
 import { formatBytes } from "../lib/blake3";
 import { ALLOWED_LICENSES, getLicenseWarning, isAllowedLicense } from "../lib/licenses";
 import {
+  getModFirstVersionBlocker,
   inspectMarrowArchive,
+  isAllowedReleaseUrl,
   MAX_ARCHIVE_BYTES,
   REGISTRY_ID_RE,
   type InspectedMarrowArchive,
@@ -232,9 +234,18 @@ function SubmitModForm() {
   const effectiveId = id || "my-mod";
   const owner = ownerOverride.trim() || inferOwnerFromRepo(repoUrl) || "your-github-username";
   const filename = `mods/${effectiveId}.json`;
-  const hasUrl = downloadUrl.trim().length > 0;
+  const trimmedDownloadUrl = downloadUrl.trim();
+  const hasUrl = trimmedDownloadUrl.length > 0;
+  const hasValidUrl = isAllowedReleaseUrl(trimmedDownloadUrl);
   const hasBadFile = Boolean(codeFile && !codeFile.info.ok);
-  const needsFileCheck = readingFile || hasBadFile || (hasUrl && !validInfo);
+  const submitBlock = getModFirstVersionBlocker({
+    readingFile,
+    hasBadFile,
+    hasValidArchive: Boolean(validInfo),
+    downloadUrl: trimmedDownloadUrl,
+    version,
+  });
+  const hasFirstVersion = submitBlock === null;
   const showReleaseFields = Boolean(validInfo || hasUrl);
 
   const caps = manifest ? manifest.caps : EMPTY_CAPS;
@@ -303,7 +314,7 @@ function SubmitModForm() {
         permissions,
         needs_pc_access: needsPcAccess,
         versions:
-          hasUrl && validInfo
+          hasValidUrl && validInfo
             ? [
                 {
                   version: version.trim() || "0.0.1",
@@ -318,7 +329,7 @@ function SubmitModForm() {
                       kind: "code",
                       blake3: validInfo.blake3,
                       size: validInfo.size,
-                      urls: [downloadUrl.trim()],
+                      urls: [trimmedDownloadUrl],
                     },
                   ],
                 },
@@ -345,8 +356,8 @@ function SubmitModForm() {
     mc,
     notes,
     caps,
-    downloadUrl,
-    hasUrl,
+    trimmedDownloadUrl,
+    hasValidUrl,
     validInfo,
   ]);
 
@@ -367,7 +378,7 @@ function SubmitModForm() {
       <div className="wb-fields">
         <div className="wb-field">
           <div className="wb-label-row">
-            <label htmlFor="mod-file">Release file (optional)</label>
+            <label htmlFor="mod-file">Release file</label>
             {codeFile && (
               <button type="button" className="mc-link-btn" onClick={clearFile}>
                 Clear
@@ -415,7 +426,7 @@ function SubmitModForm() {
             {!readingFile && !codeFile && (
               <>
                 <span className="mc-drop-title">Drop .marrow file to fill &amp; verify</span>
-                <span className="wb-hint">Read locally, never uploaded</span>
+                <span className="wb-hint">Required for the first version. Read locally, never uploaded.</span>
               </>
             )}
             {!readingFile && codeFile && codeFile.info.ok && (
@@ -630,8 +641,13 @@ function SubmitModForm() {
                 placeholder="https://github.com/you/vein/releases/download/v0.0.1/vein-0.0.1.marrow"
               />
               {validInfo && !hasUrl && (
-                <span className="wb-hint">
-                  Paste the release download URL to include v{version.trim() || "0.0.1"} in the JSON.
+                <span className="wb-hint" style={{ color: "var(--mc-warn)" }}>
+                  Required. Paste the release download URL to include v{version.trim() || "0.0.1"}.
+                </span>
+              )}
+              {hasUrl && !hasValidUrl && (
+                <span className="wb-hint" style={{ color: "var(--mc-warn)" }}>
+                  Use an HTTPS release URL on github.com, codeberg.org, or gitlab.com.
                 </span>
               )}
             </div>
@@ -798,16 +814,23 @@ function SubmitModForm() {
 
       <div className="wb-actions">
         <div className="wb-actions-left">
-          {needsFileCheck ? (
-            <button type="button" className="mc-btn mc-btn-primary" disabled>
-              {readingFile ? "Reading .marrow..." : hasBadFile ? "Fix .marrow file" : "Drop .marrow to verify"}
+          {submitBlock ? (
+            <button type="button" className="mc-btn mc-btn-primary" disabled title={submitBlock.hint}>
+              {submitBlock.label}
             </button>
           ) : (
             <a href={prUrl} target="_blank" rel="noopener noreferrer" className="mc-btn mc-btn-primary">
               Open PR on GitHub
             </a>
           )}
-          <button type="button" className="mc-btn mc-btn-icon" onClick={copyJson} aria-label="Copy JSON" title={copied ? "Copied" : "Copy JSON"}>
+          <button
+            type="button"
+            className="mc-btn mc-btn-icon"
+            onClick={copyJson}
+            disabled={!hasFirstVersion}
+            aria-label="Copy JSON"
+            title={submitBlock ? submitBlock.hint : copied ? "Copied" : "Copy JSON"}
+          >
             {copied ? <PxCheck size={12} /> : <PxCopy size={13} />}
           </button>
         </div>
@@ -815,6 +838,12 @@ function SubmitModForm() {
           {showJson ? "Hide JSON" : filename}
         </button>
       </div>
+
+      {submitBlock && !readingFile && (
+        <p className="wb-hint" role="status" style={{ margin: 0 }}>
+          {submitBlock.hint}
+        </p>
+      )}
 
       {showJson && <pre className="mc-well wb-json">{json}</pre>}
     </>

@@ -54,7 +54,7 @@ export const CAP_PERMISSION_LABELS: Record<MarrowCap, string> = {
   Save: "Save mod data",
   Audio: "Play sound",
   Mic: "Use your microphone",
-  Files: "Read mod config files",
+  Files: "Read mod config & read/write mod exports",
   Cache: "Store local cache data",
   Fs: "Read & write PC files",
   NetRaw: "Direct internet access",
