@@ -219,6 +219,23 @@ pub fn load_atlas_page_rgba8(clot_raw: [u8], asset_path: str) -> Option<image.Rg
     }
 }
 
+priv fn png_through_iend(data: [u8]) -> [u8] {
+    let n: u64 = data.len()
+    let pos: u64 = 8u64
+    while pos <= n && n - pos >= 12u64 {
+        let len: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        if len > n - pos - 12u64 {
+            return data
+        }
+        let end: u64 = pos + 12u64 + len
+        if std.bytes.eq(data[pos + 4u64..pos + 8u64], b"IEND") {
+            return data[0u64..end]
+        }
+        pos = end
+    }
+    data
+}
+
 priv fn try_decode_png(data: [u8]) -> Option<image.RgbaImage> {
     try {
         .Some(image.decode_png_rgba8(data)?)
@@ -777,7 +794,7 @@ pub fn pack_scoped_atlas(vfs_prefix: str, inputs: [AtlasPngInput], max_dim: u32)
         }
         has_prev = true
         prev_idx = idx
-        let raw_png: [u8] = inputs[idx].png_bytes.view_of()
+        let raw_png: [u8] = png_through_iend(inputs[idx].png_bytes.view_of())
         match try_decode_png(raw_png) {
             .Some(img) => {
                 if img.width == 0u32 || img.height == 0u32 {
@@ -1699,7 +1716,7 @@ priv fn synthesize_missing_client_item_defs_multi(entries: [MultiPlannedEntry], 
 
 priv fn process_texture_png_entry(
     move canon: str,
-    data: Vec<u8>,
+    raw: Vec<u8>,
     has_mcmeta: bool,
     mut clot: pack.ClotBuilder,
     mut sprites: Vec<DecodedSprite>,
@@ -1707,7 +1724,8 @@ priv fn process_texture_png_entry(
     mut standalone: Vec<StandaloneSprite>,
     mut report: ImportReport,
 ) {
-    match try_decode_png(data.view_of()) {
+    let data: [u8] = png_through_iend(raw.view_of())
+    match try_decode_png(data) {
         .Some(img) => {
             if should_warn_non_pot_texture(canon, img.width, img.height, has_mcmeta) {
                 report.non_pot_textures += 1u32
@@ -1720,10 +1738,10 @@ priv fn process_texture_png_entry(
                     if reenc.len() < data.len() {
                         clot.add_asset(canon, reenc.view_of())
                     } else {
-                        clot.add_asset(canon, data.view_of())
+                        clot.add_asset(canon, data)
                     }
                 } else {
-                    clot.add_asset(canon, data.view_of())
+                    clot.add_asset(canon, data)
                 }
                 standalone.push(StandaloneSprite {
                     canon: move canon,
@@ -1736,7 +1754,7 @@ priv fn process_texture_png_entry(
                 // vanilla's model baker can load individual textures without unpacking
                 // the packed atlas. Planned entries are strictly deduplicated by
                 // `canon`, so each canonical texture path is emitted once.
-                clot.add_asset(canon, data.view_of())
+                clot.add_asset(canon, data)
                 let sid: u32 = saturating_u32(sprites.len())
                 specs.push(mesh.SpriteSpec {
                     id: sid,
@@ -1760,7 +1778,7 @@ priv fn process_texture_png_entry(
                 report.included_total -= 1u32
             }
             report.failed_pngs += 1u32
-            let reason: str = image.decode_png_reason(data.view_of())
+            let reason: str = image.decode_png_reason(data)
             report.warnings.push(concat_two(concat_two("skipped PNG: ", canon), concat_two(" (", concat_two(reason, ")"))))
         },
     }
