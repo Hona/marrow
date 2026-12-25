@@ -607,3 +607,217 @@ test "disappearing and newly disabled focused widget recovery" {
     begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
     assert ctx.focused_id == "manual_target"
 }
+
+priv fn ft_push_ascii(mut ctx: UiContext, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        push_char_input(mut ctx, s.byte(i).to_u32())
+        i += 1u64
+    }
+}
+
+priv fn ft_draw_mod_a_field(mut ctx: UiContext, ra: marrow.Rect, apply_pending: bool) -> TextFieldEvent {
+    set_owner_mod(mut ctx, "refinedstorage")
+    if apply_pending {
+        apply_pending_focus(mut ctx, "grid_search")
+    }
+    let ev: TextFieldEvent = draw_text_field_flags(
+        mut ctx, "grid_search", ra, "@mod #tag", 256u32, false, marrow.EDIT_FLAG_BORDERLESS,
+    )
+    set_owner_mod(mut ctx, "")
+    reset_layer(mut ctx)
+    ev
+}
+
+priv fn ft_draw_mod_b_field(mut ctx: UiContext, rb: marrow.Rect, apply_pending: bool) -> TextFieldEvent {
+    set_owner_mod(mut ctx, "jei")
+    push_ui_layer(mut ctx, marrow.UiLayer.Popover)
+    if apply_pending {
+        apply_pending_focus(mut ctx, "jei.overlay.search")
+    }
+    let ev: TextFieldEvent = draw_text_field_flags(
+        mut ctx, "jei.overlay.search", rb, "Search...", 256u32, false, marrow.EDIT_FLAG_BORDERLESS,
+    )
+    pop_layer(mut ctx)
+    set_owner_mod(mut ctx, "")
+    reset_layer(mut ctx)
+    ev
+}
+
+priv fn ft_draw_cross_mod_pair(
+    mut ctx: UiContext,
+    ra: marrow.Rect,
+    rb: marrow.Rect,
+    a_first: bool,
+    apply_pending: bool,
+) -> (TextFieldEvent, TextFieldEvent) {
+    if a_first {
+        let ea: TextFieldEvent = ft_draw_mod_a_field(mut ctx, ra, apply_pending)
+        let eb: TextFieldEvent = ft_draw_mod_b_field(mut ctx, rb, apply_pending)
+        (ea, eb)
+    } else {
+        let eb: TextFieldEvent = ft_draw_mod_b_field(mut ctx, rb, apply_pending)
+        let ea: TextFieldEvent = ft_draw_mod_a_field(mut ctx, ra, apply_pending)
+        (ea, eb)
+    }
+}
+
+priv fn ft_draw_cross_mod_with_btn(
+    mut ctx: UiContext,
+    ra: marrow.Rect,
+    rbtn: marrow.Rect,
+    rb: marrow.Rect,
+    a_first: bool,
+) {
+    if a_first {
+        let _ea: TextFieldEvent = ft_draw_mod_a_field(mut ctx, ra, false)
+        set_owner_mod(mut ctx, "refinedstorage")
+        let _b: bool = button(mut ctx, "mode_btn", "Mode", rbtn)
+        set_owner_mod(mut ctx, "")
+        let _eb: TextFieldEvent = ft_draw_mod_b_field(mut ctx, rb, false)
+    } else {
+        let _eb: TextFieldEvent = ft_draw_mod_b_field(mut ctx, rb, false)
+        let _ea: TextFieldEvent = ft_draw_mod_a_field(mut ctx, ra, false)
+        set_owner_mod(mut ctx, "refinedstorage")
+        let _b: bool = button(mut ctx, "mode_btn", "Mode", rbtn)
+        set_owner_mod(mut ctx, "")
+    }
+}
+
+test "cross mod text_field click transfers focus in both draw orders" {
+    let a_id: str = "mod:refinedstorage/grid_search"
+    let b_id: str = "mod:jei/jei.overlay.search"
+    let btn_id: str = "mod:refinedstorage/mode_btn"
+    let ra: marrow.Rect = marrow.rect(200.0f32, 80.0f32, 100.0f32, 14.0f32)
+    let rbtn: marrow.Rect = marrow.rect(170.0f32, 80.0f32, 18.0f32, 18.0f32)
+    let rb: marrow.Rect = marrow.rect(480.0f32, 320.0f32, 140.0f32, 18.0f32)
+
+    let order: u8 = 0u8
+    while order < 2u8 {
+        let a_first: bool = order == 0u8
+        let ctx: UiContext = UiContext.new()
+
+        // 1. Focus mod A via pointer click and type "Diamond gjpq".
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 220.0f32, 86.0f32, true, true, 0.0f32)
+        let (ea1, eb1): (TextFieldEvent, TextFieldEvent) = ft_draw_cross_mod_pair(mut ctx, ra, rb, a_first, true)
+        assert ea1.focused && !eb1.focused && ctx.focused_id == a_id
+
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 220.0f32, 86.0f32, false, false, 0.0f32)
+        ft_push_ascii(mut ctx, "Diamond gjpq")
+        let (ea2, eb2): (TextFieldEvent, TextFieldEvent) = ft_draw_cross_mod_pair(mut ctx, ra, rb, a_first, true)
+        assert ea2.focused && !eb2.focused
+        assert ea2.text == "Diamond gjpq" && eb2.text == ""
+
+        // 2. Left pointer click mod B (on Popover layer): A blurs, B focuses, only B's node is focused.
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 520.0f32, 328.0f32, true, true, 0.0f32)
+        let (ea3, eb3): (TextFieldEvent, TextFieldEvent) = ft_draw_cross_mod_pair(mut ctx, ra, rb, a_first, true)
+        assert !ea3.focused && eb3.focused && ctx.focused_id == b_id
+        assert !ft_node_focused(ctx, a_id) && ft_node_focused(ctx, b_id)
+
+        // 3. Subsequent typed text routes solely to mod B.
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 520.0f32, 328.0f32, false, false, 0.0f32)
+        ft_push_ascii(mut ctx, "pickaxe")
+        let (ea4, eb4): (TextFieldEvent, TextFieldEvent) = ft_draw_cross_mod_pair(mut ctx, ra, rb, a_first, true)
+        assert !ea4.focused && eb4.focused
+        assert ea4.text == "Diamond gjpq" && eb4.text == "pickaxe"
+
+        // 4. Pointer click back to mod A with same-frame typed text routes solely to A.
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 220.0f32, 86.0f32, true, true, 0.0f32)
+        ft_push_ascii(mut ctx, "!")
+        let (ea5, eb5): (TextFieldEvent, TextFieldEvent) = ft_draw_cross_mod_pair(mut ctx, ra, rb, a_first, true)
+        assert ea5.focused && !eb5.focused && ctx.focused_id == a_id
+        assert ea5.text == "Diamond gjpq!" && eb5.text == "pickaxe"
+
+        // 5. Synthetic node-ID click (inject_click) on mod B plus same-frame typed text:
+        //    A must blur before draining char_queue even when A draws before B.
+        inject_click(mut ctx, b_id)
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ft_push_ascii(mut ctx, "2")
+        let (ea6, eb6): (TextFieldEvent, TextFieldEvent) = ft_draw_cross_mod_pair(mut ctx, ra, rb, a_first, true)
+        assert !ea6.focused && eb6.focused && ctx.focused_id == b_id
+        assert !ft_node_focused(ctx, a_id) && ft_node_focused(ctx, b_id)
+        assert ea6.text == "Diamond gjpq!" && eb6.text == "pickaxe2"
+
+        // 6. Subsequent frame after inject_click continues routing solely to B.
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ft_push_ascii(mut ctx, "3")
+        let (ea7, eb7): (TextFieldEvent, TextFieldEvent) = ft_draw_cross_mod_pair(mut ctx, ra, rb, a_first, true)
+        assert ea7.text == "Diamond gjpq!" && eb7.text == "pickaxe23"
+
+        // 7. Right-click on mod A clears A, blurs B, focuses A, and routes same-frame text to A.
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 220.0f32, 86.0f32, false, false, 0.0f32)
+        set_right_click(mut ctx, true)
+        ft_push_ascii(mut ctx, "ore")
+        let (ea8, eb8): (TextFieldEvent, TextFieldEvent) = ft_draw_cross_mod_pair(mut ctx, ra, rb, a_first, true)
+        assert ea8.focused && ea8.cleared && !eb8.focused && ctx.focused_id == a_id
+        assert ft_node_focused(ctx, a_id) && !ft_node_focused(ctx, b_id)
+        assert ea8.text == "ore" && eb8.text == "pickaxe23"
+
+        // 8. Stale pending set_focus(A) staged earlier in the frame does not reclaim focus from a click on B.
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 520.0f32, 328.0f32, true, true, 0.0f32)
+        set_focus(mut ctx, prim.id_hash_full(a_id))
+        let (ea9, eb9): (TextFieldEvent, TextFieldEvent) = ft_draw_cross_mod_pair(mut ctx, ra, rb, a_first, true)
+        assert !ea9.focused && eb9.focused && ctx.focused_id == b_id
+        assert focused_id(ctx) == prim.id_hash_full(b_id)
+
+        // 9. Tab / Shift+Tab focus traversal (#655) across both mods and a button stays intact.
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ft_draw_cross_mod_with_btn(mut ctx, ra, rbtn, rb, a_first)
+        assert ctx.focused_id == b_id
+
+        // In both draw orders ([A, btn, B] and [B, A, btn]), cyclic order after B is A -> btn -> B.
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        push_key_input(mut ctx, input.KEY_TAB)
+        ft_draw_cross_mod_with_btn(mut ctx, ra, rbtn, rb, a_first)
+        assert ctx.focused_id == a_id
+
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        push_key_input(mut ctx, input.KEY_TAB)
+        ft_draw_cross_mod_with_btn(mut ctx, ra, rbtn, rb, a_first)
+        assert ctx.focused_id == btn_id
+
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        set_shift_down(mut ctx, true)
+        push_key_input(mut ctx, input.KEY_TAB)
+        ft_draw_cross_mod_with_btn(mut ctx, ra, rbtn, rb, a_first)
+        assert ctx.focused_id == a_id
+
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        set_shift_down(mut ctx, true)
+        push_key_input(mut ctx, input.KEY_TAB)
+        ft_draw_cross_mod_with_btn(mut ctx, ra, rbtn, rb, a_first)
+        assert ctx.focused_id == b_id
+
+        // 10. Clicking outside both fields blurs focus cleanly.
+        begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 10.0f32, 10.0f32, true, true, 0.0f32)
+        let (ea10, eb10): (TextFieldEvent, TextFieldEvent) = ft_draw_cross_mod_pair(mut ctx, ra, rb, a_first, true)
+        assert !ea10.focused && !eb10.focused && ctx.focused_id == ""
+        assert !ft_node_focused(ctx, a_id) && !ft_node_focused(ctx, b_id)
+
+        order += 1u8
+    }
+
+    // 11. Mid-frame inject_click(B) after A already drew clears A's recorded node.focused flag.
+    let mid: UiContext = UiContext.new()
+    mid.focused_id = a_id.clone()
+    begin_frame_logical(mut mid, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ma: TextFieldEvent = ft_draw_mod_a_field(mut mid, ra, false)
+    assert ft_node_focused(mid, a_id)
+    inject_click(mut mid, b_id)
+    let mb: TextFieldEvent = ft_draw_mod_b_field(mut mid, rb, false)
+    assert mb.focused && mid.focused_id == b_id
+    assert !ft_node_focused(mid, a_id) && ft_node_focused(mid, b_id)
+
+    // 12. Legacy ui.input also blurs on a pending inject_click for another mod's input.
+    let leg: UiContext = UiContext.new()
+    leg.focused_id = a_id.clone()
+    inject_click(mut leg, b_id)
+    begin_frame_logical(mut leg, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ft_push_ascii(mut leg, "x")
+    set_owner_mod(mut leg, "refinedstorage")
+    let la: str = input(mut leg, "grid_search", "old", ra)
+    set_owner_mod(mut leg, "jei")
+    let lb: str = input(mut leg, "jei.overlay.search", "", rb)
+    assert la == "old" && lb == "x" && leg.focused_id == b_id
+    assert !ft_node_focused(leg, a_id) && ft_node_focused(leg, b_id)
+}

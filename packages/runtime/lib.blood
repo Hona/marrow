@@ -4809,6 +4809,9 @@ priv fn rt_enter_dynamic_mod_context_cached(
     defer rt_box_put<HostBridge>(bh, move b_bx)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
     b_sl[0u64].active_mod_slot = slot
+    if hook_bit == wire.HOOK_INPUT {
+        b_sl[0u64].keybinds.raw_events_read = false
+    }
     let lbl_sl: [str] = core.active_dyn_labels.view_of_mut()
     std.mem.swap<str>(mut b_sl[0u64].active_mod_id, mut lbl_sl[ai])
     true
@@ -5049,6 +5052,18 @@ priv fn rt_bridge_marrow_screen_open() -> bool needs { RtC } {
     let open: bool = rt_bridge_has_marrow_screen(b_sl[0u64])
     rt_box_put<HostBridge>(bh, move b_bx)
     open
+}
+
+priv fn rt_bridge_active_screen_owner() -> u32 needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return NO_ACTIVE_MOD_SLOT
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let owner: u32 = b_sl[0u64].screen_meta.active_screen_owner
+    rt_box_put<HostBridge>(bh, move b_bx)
+    owner
 }
 
 priv fn rt_shader_drawer_open(core: RuntimeCore) -> bool needs { RtC } {
@@ -7134,6 +7149,7 @@ priv fn dispatch_dynamic_mods_mode(
                         } else {
                             rt_clear_consumed_escape_keys(mut core)
                             if hook_bit == wire.HOOK_INPUT {
+                                rt_note_bridge_input_cancel(slot_u)
                                 break
                             }
                         }
@@ -7670,6 +7686,7 @@ priv fn rt_dyn_finish_slot_boxed(
                 } else {
                     rt_clear_consumed_escape_keys(mut core_sl[0u64])
                     if hook_bit == wire.HOOK_INPUT {
+                        rt_note_bridge_input_cancel(slot_u)
                         should_break = true
                     }
                 }
@@ -12415,8 +12432,8 @@ priv fn rt_dispatch_input_boxed(
     prev_typed_keys_len: u64,
     prev_typed_chars_len: u64,
 ) -> u32 needs { sys.SysC, RtC, std.sys.Clock, LoaderDyn } {
-    let (pre_flags, handled_esc, run_dyn, drawer_open_before, focused_typing, marrow_screen_before, shown_after):
-        (u32, bool, bool, bool, bool, bool, u32) = {
+    let (pre_flags, handled_esc, run_dyn, drawer_open_before, focused_typing, marrow_screen_before, screen_owner_before, shown_after):
+        (u32, bool, bool, bool, bool, bool, u32, u32) = {
         let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
         defer rt_box_put<RuntimeCore>(ch, move core_bx)
         let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
@@ -12438,7 +12455,7 @@ priv fn rt_dispatch_input_boxed(
             }
         }
         if esc_done {
-            (pf, true, false, false, false, false, shown)
+            (pf, true, false, false, false, false, NO_ACTIVE_MOD_SLOT, shown)
         } else {
             let dob: bool = rt_shader_drawer_open(core_sl[0u64])
             let ft: bool = input_is_typing_event && rt_has_live_focused_input_for(core_sl[0u64])
@@ -12447,13 +12464,14 @@ priv fn rt_dispatch_input_boxed(
                 rt_builtin_ui_sync_from_bridge(mut core_sl[0u64], frame_addr)
             }
             let msb: bool = rt_bridge_marrow_screen_open() || core_sl[0u64].builtin_screen != 0u16
+            let sob: u32 = if core_sl[0u64].builtin_screen == 0u16 { rt_bridge_active_screen_owner() } else { NO_ACTIVE_MOD_SLOT }
             let rd: bool = core_sl[0u64].builtin_screen == 0u16
             if rd {
                 rt_set_bridge_raw_events(core_sl[0u64].pending_raw_events.view_of())
             } else {
                 commit_bridge_live_world(mut core_sl[0u64])
             }
-            (pf, false, rd, dob, ft, msb, shown)
+            (pf, false, rd, dob, ft, msb, sob, shown)
         }
     }
     let out_flags: u32 = pre_flags
@@ -12466,16 +12484,28 @@ priv fn rt_dispatch_input_boxed(
     if !handled_esc {
         if run_dyn {
             out_flags = out_flags | flush_bridge_outputs(mut core_sl[0u64], frame_addr)
-            rt_clear_bridge_raw_events()
-            if (out_flags & wire.OUT_CANCEL_EVENT) != 0u32 && marrow_screen_before {
-                let ri: u64 = 0u64
-                while ri < core_sl[0u64].pending_raw_events.len() {
-                    let rev: marrow.RawInputEvent = core_sl[0u64].pending_raw_events[ri]
-                    if rev.kind == marrow.RAW_INPUT_MOUSE_BTN && rev.action == marrow.RAW_INPUT_ACTION_PRESS {
-                        if rev.code == 0i32 { core_sl[0u64].mouse_clicked = prev_mouse_clicked }
-                        if rev.code == 1i32 { core_sl[0u64].mouse_right_clicked = prev_mouse_rclicked }
+            let (raw_cancelled, cancel_slot): (bool, u32) = rt_clear_bridge_raw_events()
+            let owner_cancelled: bool = screen_owner_before != NO_ACTIVE_MOD_SLOT
+                && cancel_slot == screen_owner_before
+            // Roll back latched UI clicks and typed chars only when the cancelling mod
+            // read raw input (keybind capture). Overlay mods call Core.cancel_event() to
+            // block vanilla handling while still expecting HOOK_HUD_2D widgets (and
+            // outside-click blur on other mods) to receive the click and typed text.
+            // Also drop latched keys when the active MarrowScreen owner consumed the key.
+            if (out_flags & wire.OUT_CANCEL_EVENT) != 0u32 && marrow_screen_before && (raw_cancelled || owner_cancelled) {
+                if raw_cancelled {
+                    let ri: u64 = 0u64
+                    while ri < core_sl[0u64].pending_raw_events.len() {
+                        let rev: marrow.RawInputEvent = core_sl[0u64].pending_raw_events[ri]
+                        if rev.kind == marrow.RAW_INPUT_MOUSE_BTN && rev.action == marrow.RAW_INPUT_ACTION_PRESS {
+                            if rev.code == 0i32 { core_sl[0u64].mouse_clicked = prev_mouse_clicked }
+                            if rev.code == 1i32 { core_sl[0u64].mouse_right_clicked = prev_mouse_rclicked }
+                        }
+                        ri += 1u64
                     }
-                    ri += 1u64
+                    while core_sl[0u64].typed_chars.len() > prev_typed_chars_len {
+                        let _ = try { core_sl[0u64].typed_chars.pop()? } catch { NotFound { .. } => 0u32 }
+                    }
                 }
                 while core_sl[0u64].typed_keys.len() > prev_typed_keys_len {
                     let _ = try { core_sl[0u64].typed_keys.pop()? } catch { NotFound { .. } => 0u32 }
@@ -12484,9 +12514,6 @@ priv fn rt_dispatch_input_boxed(
                     core_sl[0u64].typed_keys_repeat_mask = 0u64
                 } else if prev_typed_keys_len < 64u64 {
                     core_sl[0u64].typed_keys_repeat_mask = core_sl[0u64].typed_keys_repeat_mask & ((1u64 << prev_typed_keys_len) - 1u64)
-                }
-                while core_sl[0u64].typed_chars.len() > prev_typed_chars_len {
-                    let _ = try { core_sl[0u64].typed_chars.pop()? } catch { NotFound { .. } => 0u32 }
                 }
             }
         }

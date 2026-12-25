@@ -3108,8 +3108,12 @@ pub fn apply_pending_focus(mut ctx: UiContext, id: str) {
     }
     let full_id: str = qualify_id(ctx.owner_mod, id)
     if matches_pending_focus(ctx, full_id, id) {
+        if ctx.focused_id != full_id {
+            clear_other_focused_nodes(mut ctx, full_id)
+        }
         ctx.focused_id = move full_id
         ctx.focus_id = 0u64
+        ctx.focus_owner_hash = 0u64
         ctx.tab_pending_dir = 0i8
         ctx.tab_wrap_back_target = false
         ctx.focus_tracked_hash = 0u64
@@ -4038,6 +4042,37 @@ priv fn consume_click_raw(mut ctx: UiContext, full_id: str) -> bool {
     let stale: bool = if !ctx.armed_clicks.is_empty() { ctx.armed_clicks.remove(full_id) } else { false }
     let fresh: bool = if !ctx.pending_clicks.is_empty() { ctx.pending_clicks.remove(full_id) } else { false }
     fresh || stale
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_other_click_raw(ctx: UiContext, full_id: str) -> bool {
+    if !ctx.armed_clicks.is_empty() {
+        for id in ctx.armed_clicks.items_view() {
+            if !std.bytes.eq(id, full_id) {
+                return true
+            }
+        }
+    }
+    if !ctx.pending_clicks.is_empty() {
+        for id in ctx.pending_clicks.items_view() {
+            if !std.bytes.eq(id, full_id) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clear_other_focused_nodes(mut ctx: UiContext, keep_id: str) {
+    let i: u64 = 0u64
+    let n: u64 = ctx.nodes.len()
+    while i < n {
+        if ctx.nodes[i].focused && !std.bytes.eq(ctx.nodes[i].id, keep_id) {
+            ctx.nodes[i].focused = false
+        }
+        i += 1u64
+    }
 }
 
 priv fn consume_slider_raw(mut ctx: UiContext, full_id: str) -> Option<f32> {
@@ -5518,16 +5553,35 @@ priv fn input_impl(mut ctx: UiContext, id: str, val: str, placeholder: str, r: m
         ctx.tab_pending_dir = 0i8
     }
     let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
+    let other_click: bool = !clicked && has_other_click_raw(ctx, full_id)
     if clicked {
+        if has_id && ctx.focused_id != full_id {
+            clear_other_focused_nodes(mut ctx, full_id)
+        }
         ctx.focused_id = full_id.clone()
         ctx.focus_id = 0u64
-    } else if ctx.mouse_clicked && !hovered && ctx.focused_id == full_id {
+        ctx.focus_owner_hash = 0u64
+        ctx.tab_pending_dir = 0i8
+        ctx.tab_wrap_back_target = false
+        ctx.focus_tracked_hash = 0u64
+    } else if (((ctx.mouse_clicked || ctx.mouse_right_clicked) && !hovered) || other_click)
+        && has_id
+        && ctx.focused_id == full_id
+    {
         ctx.focused_id = ""
+        ctx.focus_tracked_hash = 0u64
     }
     let next: str = if consume_text_raw(mut ctx, full_id) is .Some(ov) {
         if has_id {
+            if ctx.focused_id != full_id {
+                clear_other_focused_nodes(mut ctx, full_id)
+            }
             ctx.focused_id = full_id.clone()
             ctx.focus_id = 0u64
+            ctx.focus_owner_hash = 0u64
+            ctx.tab_pending_dir = 0i8
+            ctx.tab_wrap_back_target = false
+            ctx.focus_tracked_hash = 0u64
         }
         ov
     } else if has_id && ctx.focused_id == full_id {

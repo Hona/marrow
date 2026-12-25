@@ -121,6 +121,12 @@ pub struct KeybindsState {
     pub action_ring_len: u64
     /// Raw input events visible to `Input.raw_event` / `Input.raw_events` during the active `HOOK_INPUT`.
     pub active_raw_events: Vec<marrow.RawInputEvent>
+    /// `true` when the currently executing `HOOK_INPUT` mod slot read a non-empty `Input.raw_event` or `Input.raw_events`.
+    pub raw_events_read: bool
+    /// `true` when the mod slot that cancelled the active `HOOK_INPUT` had read `Input.raw_event` or `Input.raw_events`.
+    pub raw_events_cancelled: bool
+    /// Mod slot that cancelled the active `HOOK_INPUT`, or `NO_ACTIVE_MOD_SLOT` when uncancelled.
+    pub input_cancel_slot: u32
 }
 
 /// Creates an empty `KeybindsState`.
@@ -148,6 +154,9 @@ pub fn rt_keybinds_state_new() -> KeybindsState {
         action_ring_addr: 0u64
         action_ring_len: 0u64
         active_raw_events: Vec.new<marrow.RawInputEvent>()
+        raw_events_read: false
+        raw_events_cancelled: false
+        input_cancel_slot: NO_ACTIVE_MOD_SLOT
     }
 }
 
@@ -648,6 +657,9 @@ priv fn rt_set_bridge_raw_events(events: [marrow.RawInputEvent]) needs { RtC } {
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
     b_sl[0u64].keybinds.active_raw_events.clear()
+    b_sl[0u64].keybinds.raw_events_read = false
+    b_sl[0u64].keybinds.raw_events_cancelled = false
+    b_sl[0u64].keybinds.input_cancel_slot = NO_ACTIVE_MOD_SLOT
     let n: u64 = if events.len() < marrow.MAX_RAW_INPUT_EVENTS { events.len() } else { marrow.MAX_RAW_INPUT_EVENTS }
     let i: u64 = 0u64
     while i < n {
@@ -657,15 +669,34 @@ priv fn rt_set_bridge_raw_events(events: [marrow.RawInputEvent]) needs { RtC } {
     rt_box_put<HostBridge>(bh, move b_bx)
 }
 
-priv fn rt_clear_bridge_raw_events() needs { RtC } {
+@budget(max_heap_allocs: 0)
+priv fn rt_note_bridge_input_cancel(slot: u32) needs { RtC } {
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
         return
     }
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
-    b_sl[0u64].keybinds.active_raw_events.clear()
+    b_sl[0u64].keybinds.input_cancel_slot = slot
+    b_sl[0u64].keybinds.raw_events_cancelled = b_sl[0u64].keybinds.raw_events_read
     rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn rt_clear_bridge_raw_events() -> (bool, u32) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return (false, NO_ACTIVE_MOD_SLOT)
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let raw_cancelled: bool = b_sl[0u64].keybinds.raw_events_cancelled
+    let cancel_slot: u32 = b_sl[0u64].keybinds.input_cancel_slot
+    b_sl[0u64].keybinds.active_raw_events.clear()
+    b_sl[0u64].keybinds.raw_events_read = false
+    b_sl[0u64].keybinds.raw_events_cancelled = false
+    b_sl[0u64].keybinds.input_cancel_slot = NO_ACTIVE_MOD_SLOT
+    rt_box_put<HostBridge>(bh, move b_bx)
+    (raw_cancelled, cancel_slot)
 }
 
 priv fn rt_raw_event_from_wire(ev: wire.EventRecord, scroll_is_f32_bits: bool) -> Option<marrow.RawInputEvent> {

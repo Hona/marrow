@@ -1390,3 +1390,468 @@ test "ui_vtable_sense_ex_tab_focus_toggle_checked_and_repeat_mask" {
     assert core.typed_keys.len() == 2u64
     assert core.typed_keys_repeat_mask == 2u64
 }
+
+priv struct UitCrossFocusState {
+    pub rs_slot: u32
+    pub jei_slot: u32
+    pub rs_text: str
+    pub jei_text: str
+    pub rs_focused: bool
+    pub jei_focused: bool
+    pub rs_read_raw_no_cancel: bool
+    pub rs_raw_capture: bool
+    pub rs_cancel_tab: bool
+    pub jei_prev_btns: u32
+    pub jei_cancel_overlay: bool
+    pub rs_raw_seen: u32
+}
+
+priv fn uit_push_mouse_btn(ce: u64, button: i32, action: i32) needs { sys.SysC } {
+    assert dual_ring_event_push(ce, wire.EventRecord {
+        kind: wire.EV_MOUSE_BTN,
+        mods: 0u16,
+        a: button,
+        b: action,
+        c: (button + 1i32).to_u32(),
+    })
+}
+
+priv fn uit_push_ascii_chars(ce: u64, f_addr: u64, s: str) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random, LoaderDyn } {
+    let i: u64 = 0u64
+    while i < s.len() {
+        uit_push_char(ce, s.byte(i).to_u32())
+        let _out: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        i += 1u64
+    }
+}
+
+priv fn uit_ctx_node_focused(uh: u64, full_id: str) -> bool {
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < u_sl[0u64].nodes.len() {
+        if u_sl[0u64].nodes[i].id == full_id {
+            found = u_sl[0u64].nodes[i].focused
+            break
+        }
+        i += 1u64
+    }
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+    found
+}
+
+priv fn uit_ctx_focused_id(uh: u64) -> str {
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let out: str = u_sl[0u64].focused_id.clone()
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+    out
+}
+
+priv fn uit_core_focus_slot(ch: u64) -> u32 {
+    let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+    let out: u32 = c_sl[0u64].hud_focus_slot
+    rt_box_put<RuntimeCore>(ch, move c_bx)
+    out
+}
+
+priv layer UitCrossFocusDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let rs_r: marrow.Rect = marrow.Rect { x: 200.0f32, y: 80.0f32, w: 100.0f32, h: 14.0f32 }
+        let jei_r: marrow.Rect = marrow.Rect { x: 480.0f32, y: 320.0f32, w: 140.0f32, h: 18.0f32 }
+        let st_bx: std.Box<UitCrossFocusState> = rt_box_take<UitCrossFocusState>(sh)
+        let st_sl: [UitCrossFocusState] = std.Box.view_of_mut<UitCrossFocusState>(mut st_bx)
+        let rs_slot: u32 = st_sl[0u64].rs_slot
+        let jei_slot: u32 = st_sl[0u64].jei_slot
+        if slot != rs_slot && slot != jei_slot {
+            rt_box_put<UitCrossFocusState>(sh, move st_bx)
+            return 0i64
+        }
+        if a1 == wire.HOOK_HUD_2D {
+            let is_rs: bool = slot == rs_slot
+            let cur: str = if is_rs { st_sl[0u64].rs_text.clone() } else { st_sl[0u64].jei_text.clone() }
+            rt_box_put<UitCrossFocusState>(sh, move st_bx)
+
+            let vctx: marrow.VtableCallCtx = lt_mock_vctx(slot, abi_vtable.SVC_ALL_MASK)
+            let in_s: u64 = RtC.mrt_alloc_zero(4096u64)
+            let out_s: u64 = RtC.mrt_alloc_zero(4096u64)
+            defer RtC.mrt_free(in_s)
+            defer RtC.mrt_free(out_s)
+            let res: marrow.InputResult = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+                provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                    if is_rs {
+                        marrow.Ui.text_edit("grid_search", cur, "@mod #tag", 256u32, rs_r, marrow.EDIT_FLAG_BORDERLESS)
+                    } else {
+                        marrow.Ui.push_layer(marrow.UiLayer.Popover)
+                        let r_jei: marrow.InputResult = marrow.Ui.text_edit(
+                            "jei.overlay.search", cur, "Search...", 256u32, jei_r, marrow.EDIT_FLAG_BORDERLESS,
+                        )
+                        marrow.Ui.pop_layer()
+                        r_jei
+                    }
+                }
+            }
+            let st2_bx: std.Box<UitCrossFocusState> = rt_box_take<UitCrossFocusState>(sh)
+            let st2_sl: [UitCrossFocusState] = std.Box.view_of_mut<UitCrossFocusState>(mut st2_bx)
+            if is_rs {
+                st2_sl[0u64].rs_focused = res.focused
+                st2_sl[0u64].rs_text = res.value.clone()
+            } else {
+                st2_sl[0u64].jei_focused = res.focused
+                st2_sl[0u64].jei_text = res.value.clone()
+            }
+            rt_box_put<UitCrossFocusState>(sh, move st2_bx)
+            return 0i64
+        }
+        if a1 == wire.HOOK_INPUT {
+            let read_raw_nc: bool = st_sl[0u64].rs_read_raw_no_cancel
+            let raw_cap: bool = st_sl[0u64].rs_raw_capture
+            let cancel_tab: bool = st_sl[0u64].rs_cancel_tab
+            let jei_foc: bool = st_sl[0u64].jei_focused
+            let jei_prev: u32 = st_sl[0u64].jei_prev_btns
+            let jei_cancel: bool = st_sl[0u64].jei_cancel_overlay
+            rt_box_put<UitCrossFocusState>(sh, move st_bx)
+
+            let vctx: marrow.VtableCallCtx = lt_mock_vctx(slot, abi_vtable.SVC_ALL_MASK)
+            let in_s: u64 = RtC.mrt_alloc_zero(4096u64)
+            let out_s: u64 = RtC.mrt_alloc_zero(4096u64)
+            defer RtC.mrt_free(in_s)
+            defer RtC.mrt_free(out_s)
+            if slot == rs_slot {
+                let seen_n: u32 = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+                    provide { marrow.BmodCoreLayer(vctx), marrow.BmodInputLayer(vctx) } {
+                        let rn: u32 = 0u32
+                        if read_raw_nc || raw_cap {
+                            let buf: [marrow.RawInputEvent; 8] = [marrow.raw_input_event_empty(); 8]
+                            rn = marrow.Input.raw_events(mut buf)
+                            if raw_cap && rn > 0u32 {
+                                marrow.Core.cancel_event()
+                            }
+                        }
+                        if cancel_tab && marrow.Input.key_just_pressed(marrow.KEY_TAB) {
+                            marrow.Core.cancel_event()
+                        }
+                        rn
+                    }
+                }
+                if seen_n > 0u32 {
+                    let st3_bx: std.Box<UitCrossFocusState> = rt_box_take<UitCrossFocusState>(sh)
+                    let st3_sl: [UitCrossFocusState] = std.Box.view_of_mut<UitCrossFocusState>(mut st3_bx)
+                    st3_sl[0u64].rs_raw_seen += seen_n
+                    rt_box_put<UitCrossFocusState>(sh, move st3_bx)
+                }
+            } else {
+                // Mirror JEI's on_input: cancel clicks inside the overlay rect and typing
+                // events while focused (without reading Input.raw_event / raw_events).
+                let btns_now: u32 = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+                    provide { marrow.BmodCoreLayer(vctx), marrow.BmodInputLayer(vctx) } {
+                        let btns: u32 = marrow.Input.mouse_buttons()
+                        let rising: u32 = btns & (~jei_prev)
+                        let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+                        let in_jei: bool = mx >= jei_r.x && mx < jei_r.x + jei_r.w
+                            && my >= jei_r.y && my < jei_r.y + jei_r.h
+                        if jei_cancel {
+                            if rising != 0u32 && in_jei {
+                                marrow.Core.cancel_event()
+                            } else if jei_foc && rising == 0u32 && (btns == jei_prev) {
+                                marrow.Core.cancel_event()
+                            }
+                        }
+                        btns
+                    }
+                }
+                let st4_bx: std.Box<UitCrossFocusState> = rt_box_take<UitCrossFocusState>(sh)
+                let st4_sl: [UitCrossFocusState] = std.Box.view_of_mut<UitCrossFocusState>(mut st4_bx)
+                st4_sl[0u64].jei_prev_btns = btns_now
+                rt_box_put<UitCrossFocusState>(sh, move st4_bx)
+            }
+            return 0i64
+        }
+        rt_box_put<UitCrossFocusState>(sh, move st_bx)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn uit_run_cross_mod_focus_case(
+    a_first: bool,
+    set_rs_owner: bool,
+) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+    let se: u64 = test_glue_alloc_dual_ring(4096u64)
+    let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+    let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+    let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+    let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+    defer RtC.mrt_free(ce)
+    defer RtC.mrt_free(se)
+    defer RtC.mrt_free(cc)
+    defer RtC.mrt_free(sc)
+    defer RtC.mrt_free(dg)
+    defer RtC.mrt_free(f_addr)
+
+    uit_init_dual_frame(f_addr, ce, se, cc, sc, dg)
+    raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+    rt_shutdown()
+    assert test_set_cfg(0u64, "game_dir", "") == 0i32
+    assert rt_init(f_addr, 0u64) == 0i32
+    defer rt_shutdown()
+
+    let s1: u32 = BUILTIN_MOD_COUNT + 1u32
+    let s2: u32 = BUILTIN_MOD_COUNT + 2u32
+    let rs_slot: u32 = if a_first { s1 } else { s2 }
+    let jei_slot: u32 = if a_first { s2 } else { s1 }
+    RtC.mrt_slot_caps_set(s1, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+    RtC.mrt_slot_caps_set(s2, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+    defer RtC.mrt_slot_caps_set(s1, 0u64, 0u32)
+    defer RtC.mrt_slot_caps_set(s2, 0u64, 0u32)
+
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let bh: u64 = bridge_handle()
+    let uh: u64 = ui_handle()
+    let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+    let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+    let hooks: u64 = wire.HOOK_HUD_2D | wire.HOOK_INPUT
+    uit_mount_named_mod(mut c0, mut b0, rs_slot, "refinedstorage", hooks)
+    uit_mount_named_mod(mut c0, mut b0, jei_slot, "jei", hooks)
+    sync_mod_tables(mut c0, mut b0)
+    b0.active_screen_id = 17u32
+    b0.marrow_screen_open = true
+    b0.screen_open = true
+    b0.screen_meta.active_screen_owner = if set_rs_owner { rs_slot } else { NO_ACTIVE_MOD_SLOT }
+    rt_slot_put<HostBridge>(bh, move b0)
+    rt_slot_put<RuntimeCore>(ch, move c0)
+
+    let sh: u64 = rt_slot_new_local<UitCrossFocusState>(UitCrossFocusState {
+        rs_slot: rs_slot,
+        jei_slot: jei_slot,
+        rs_text: "",
+        jei_text: "",
+        rs_focused: false,
+        jei_focused: false,
+        rs_read_raw_no_cancel: false,
+        rs_raw_capture: false,
+        rs_cancel_tab: false,
+        jei_prev_btns: 0u32,
+        jei_cancel_overlay: true,
+        rs_raw_seen: 0u32,
+    })
+    defer {
+        let _d: bool = rt_slot_try_drop<UitCrossFocusState>(sh)
+    }
+
+    let rs_id: str = "mod:refinedstorage/grid_search"
+    let jei_id: str = "mod:jei/jei.overlay.search"
+
+    provide { UitCrossFocusDyn(sh) } {
+        // 1. Initial frame populates popover priority for JEI and focus order.
+        let _h0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+
+        // 2. Pointer-click RS grid_search (logical 250, 87 -> fb 500, 174 at gui_scale 2).
+        raw_write_f32(f_addr + wire.HF_MOUSE_X, 500.0f32)
+        raw_write_f32(f_addr + wire.HF_MOUSE_Y, 174.0f32)
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 1u32)
+        uit_push_mouse_btn(ce, 0i32, 1i32)
+        let _in_rs: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        let h_rs: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e_rs: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 0u32)
+        uit_push_mouse_btn(ce, 0i32, 0i32)
+        let _in_rs_u: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert (h_rs & wire.OUT_TEXT_INPUT) != 0u32
+        assert uit_ctx_focused_id(uh) == rs_id
+        assert uit_core_focus_slot(ch) == rs_slot
+
+        // 3. Type "Diamond gjpq" into RS grid_search.
+        uit_push_ascii_chars(ce, f_addr, "Diamond gjpq")
+        let _h_t1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e_t1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        {
+            let st: UitCrossFocusState = rt_slot_take<UitCrossFocusState>(sh)
+            assert st.rs_text == "Diamond gjpq" && st.jei_text == ""
+            assert st.rs_focused && !st.jei_focused
+            // Also have RS (pass 0 focus owner) read Input.raw_events without cancelling
+            // to prove it cannot poison JEI's subsequent overlay cancel in pass 1.
+            st.rs_read_raw_no_cancel = true
+            rt_slot_put<UitCrossFocusState>(sh, move st)
+        }
+
+        // 4. Pointer-click JEI search (logical 550, 329 -> fb 1100, 658). JEI cancels
+        //    HOOK_INPUT to block vanilla, yet HOOK_HUD_2D must still transfer focus.
+        raw_write_f32(f_addr + wire.HF_MOUSE_X, 1100.0f32)
+        raw_write_f32(f_addr + wire.HF_MOUSE_Y, 658.0f32)
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 1u32)
+        uit_push_mouse_btn(ce, 0i32, 1i32)
+        let in_jei: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert (in_jei & wire.OUT_CANCEL_EVENT) != 0u32
+        let h_jei: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        assert (h_jei & wire.OUT_TEXT_INPUT) != 0u32
+        assert uit_ctx_focused_id(uh) == jei_id
+        assert !uit_ctx_node_focused(uh, rs_id) && uit_ctx_node_focused(uh, jei_id)
+        assert uit_core_focus_slot(ch) == jei_slot
+        let _e_jei: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 0u32)
+        uit_push_mouse_btn(ce, 0i32, 0i32)
+        let _in_jei_u: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        {
+            let st: UitCrossFocusState = rt_slot_take<UitCrossFocusState>(sh)
+            assert st.rs_raw_seen > 0u32
+            assert !st.rs_focused && st.jei_focused
+            st.rs_read_raw_no_cancel = false
+            rt_slot_put<UitCrossFocusState>(sh, move st)
+        }
+
+        // 5. Type "pickaxex" + Backspace while JEI cancels HOOK_INPUT on every typing event.
+        uit_push_ascii_chars(ce, f_addr, "pickaxex")
+        uit_push_key(ce, marrow.KEY_BACKSPACE, 1i32, 0u8)
+        let in_bs: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert (in_bs & wire.OUT_CANCEL_EVENT) != 0u32
+        let _h_t2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e_t2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        uit_push_key(ce, marrow.KEY_BACKSPACE, 0i32, 0u8)
+        let _in_bs_u: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        {
+            let st: UitCrossFocusState = rt_slot_take<UitCrossFocusState>(sh)
+            assert st.rs_text == "Diamond gjpq"
+            assert st.jei_text == "pickaxe"
+            assert !st.rs_focused && st.jei_focused
+            rt_slot_put<UitCrossFocusState>(sh, move st)
+        }
+
+        // 6. Synthetic node-ID click (inject_click) to RS, then to JEI with same-frame char '!'.
+        {
+            let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+            ui.inject_click(mut u_sl[0u64], rs_id)
+            rt_box_put<ui.UiContext>(uh, move u_bx)
+        }
+        let _h_inj_rs: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e_inj_rs: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        assert uit_ctx_focused_id(uh) == rs_id && uit_core_focus_slot(ch) == rs_slot
+
+        {
+            let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+            ui.inject_click(mut u_sl[0u64], jei_id)
+            rt_box_put<ui.UiContext>(uh, move u_bx)
+        }
+        uit_push_ascii_chars(ce, f_addr, "!")
+        let _h_inj_jei: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        assert uit_ctx_focused_id(uh) == jei_id && uit_core_focus_slot(ch) == jei_slot
+        assert !uit_ctx_node_focused(uh, rs_id) && uit_ctx_node_focused(uh, jei_id)
+        let _e_inj_jei: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        {
+            let st: UitCrossFocusState = rt_slot_take<UitCrossFocusState>(sh)
+            assert st.rs_text == "Diamond gjpq" && st.jei_text == "pickaxe!"
+            rt_slot_put<UitCrossFocusState>(sh, move st)
+        }
+
+        // 7. Tab / Shift+Tab (#655) still moves focus between the two mods' text fields.
+        uit_push_key(ce, marrow.KEY_TAB, 1i32, 0u8)
+        let _in_tab1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        let _h_tab1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e_tab1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        uit_push_key(ce, marrow.KEY_TAB, 0i32, 0u8)
+        let _in_tab1_u: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert uit_ctx_focused_id(uh) == rs_id
+
+        uit_push_key(ce, marrow.KEY_TAB, 1i32, marrow.MOD_SHIFT)
+        let _in_tab2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        let _h_tab2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e_tab2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        uit_push_key(ce, marrow.KEY_TAB, 0i32, 0u8)
+        let _in_tab2_u: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert uit_ctx_focused_id(uh) == jei_id
+
+        // 8. Clicking outside both fields blurs both and clears OUT_TEXT_INPUT.
+        raw_write_f32(f_addr + wire.HF_MOUSE_X, 20.0f32)
+        raw_write_f32(f_addr + wire.HF_MOUSE_Y, 20.0f32)
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 1u32)
+        uit_push_mouse_btn(ce, 0i32, 1i32)
+        let _in_out: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        let h_out: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e_out: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 0u32)
+        uit_push_mouse_btn(ce, 0i32, 0i32)
+        let _in_out_u: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert (h_out & wire.OUT_TEXT_INPUT) == 0u32
+        assert uit_ctx_focused_id(uh) == ""
+        assert uit_core_focus_slot(ch) == NO_ACTIVE_MOD_SLOT
+
+        // 9. Active raw input capture (reads Input.raw_events and cancels) still rolls back
+        //    latched mouse_clicked, mouse_right_clicked, typed_keys, and typed_chars.
+        {
+            let st: UitCrossFocusState = rt_slot_take<UitCrossFocusState>(sh)
+            st.rs_raw_capture = true
+            st.jei_cancel_overlay = false
+            rt_slot_put<UitCrossFocusState>(sh, move st)
+        }
+        raw_write_f32(f_addr + wire.HF_MOUSE_X, 500.0f32)
+        raw_write_f32(f_addr + wire.HF_MOUSE_Y, 174.0f32)
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 1u32)
+        uit_push_mouse_btn(ce, 0i32, 1i32)
+        let in_cap_m: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert (in_cap_m & wire.OUT_CANCEL_EVENT) != 0u32
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 3u32)
+        uit_push_mouse_btn(ce, 1i32, 1i32)
+        let in_cap_r: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert (in_cap_r & wire.OUT_CANCEL_EVENT) != 0u32
+        uit_push_key(ce, marrow.KEY_TAB, 1i32, 0u8)
+        let in_cap_k: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert (in_cap_k & wire.OUT_CANCEL_EVENT) != 0u32
+        uit_push_char(ce, 0x7Au32)
+        let in_cap_c: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert (in_cap_c & wire.OUT_CANCEL_EVENT) != 0u32
+        {
+            let c_chk: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert !c_chk.mouse_clicked && !c_chk.mouse_right_clicked
+            assert c_chk.typed_keys.len() == 0u64 && c_chk.typed_chars.len() == 0u64
+            rt_slot_put<RuntimeCore>(ch, move c_chk)
+        }
+        let _h_cap: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e_cap: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        assert uit_ctx_focused_id(uh) == ""
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 0u32)
+        uit_push_mouse_btn(ce, 0i32, 0i32)
+        let _in_cap_mu: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        uit_push_mouse_btn(ce, 1i32, 0i32)
+        let _in_cap_ru: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        uit_push_key(ce, marrow.KEY_TAB, 0i32, 0u8)
+        let _in_cap_ku: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        let _e_cap2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+
+        // 10. When the active MarrowScreen owner cancels KEY_TAB without reading raw_events,
+        //     typed_keys is still dropped so HOOK_HUD_2D does not double-handle Tab.
+        if set_rs_owner {
+            {
+                let st: UitCrossFocusState = rt_slot_take<UitCrossFocusState>(sh)
+                st.rs_raw_capture = false
+                st.rs_cancel_tab = true
+                rt_slot_put<UitCrossFocusState>(sh, move st)
+            }
+            uit_push_key(ce, marrow.KEY_TAB, 1i32, 0u8)
+            let in_own_tab: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (in_own_tab & wire.OUT_CANCEL_EVENT) != 0u32
+            let _h_own: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _e_own: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            assert uit_ctx_focused_id(uh) == ""
+        }
+    }
+}
+
+test "ui_input_cross_mod_text_field_click_focus_both_orders" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        uit_run_cross_mod_focus_case(true, false)
+        uit_run_cross_mod_focus_case(false, false)
+        uit_run_cross_mod_focus_case(true, true)
+        uit_run_cross_mod_focus_case(false, true)
+    }
+}
