@@ -1349,7 +1349,7 @@ priv fn rtw_player_slot_get(b: HostBridge, player_id: u32, slot: u16) -> marrow.
 // Large enough to drain a full 256 KiB port mirror ring even when packed with 24 B removal records
 // (262144 / 28 = 9362), while staying strictly bounded against a concurrent producer.
 priv const RT_PORT_MIRROR_DRAIN_MAX: u32 = 16384u32
-priv const RT_ENTITY_MIRROR_DRAIN_MAX: u32 = 256u32
+priv const RT_ENTITY_MIRROR_DRAIN_MAX: u32 = 1024u32
 priv const RT_SYNC_ENTITY_MOUNT: u16 = 0x0100u16
 priv const RT_SYNC_ENTITY_DISMOUNT: u16 = 0x0200u16
 priv const RT_SYNC_ENTITY_POSE: u16 = 0x0400u16
