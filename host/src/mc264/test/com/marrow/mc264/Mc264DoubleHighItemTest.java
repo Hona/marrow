@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ChunkIngestQueue;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.ItemDef88;
@@ -7,16 +8,21 @@ import com.marrow.hostcore.ItemDisplay;
 import com.marrow.hostcore.ItemExtras;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.OffHeapRegion;
+import com.marrow.hostcore.WorldEventGate;
 import com.marrow.hostcore.Xxh64;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.function.LongToIntFunction;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
@@ -25,20 +31,64 @@ import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundOpenSignEditorPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.dedicated.DedicatedServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.ServerPlayerGameMode;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityEquipment;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Abilities;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.player.PlayerEquipment;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ContainerSynchronizer;
+import net.minecraft.world.inventory.InventoryMenu;
+import net.minecraft.world.inventory.RemoteSlot;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemCooldowns;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.context.BlockPlaceContext;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.AbstractBedBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.DoublePlantBlock;
+import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.SnowLayerBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.properties.BlockSetType;
+import net.minecraft.world.level.block.state.properties.ChestType;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.world.level.block.state.properties.SlabType;
+import net.minecraft.world.level.block.state.properties.WoodType;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
@@ -119,9 +169,21 @@ public final class Mc264DoubleHighItemTest {
         }
 
         private static final class TestPlaceContext extends BlockPlaceContext {
+            private final BlockPos exactPos;
+
             TestPlaceContext(Level level, BlockPos pos, ItemStack stack) {
-                super(level, null, InteractionHand.MAIN_HAND, stack,
-                    new BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false));
+                this(level, null, pos, Direction.UP, stack);
+            }
+
+            TestPlaceContext(Level level, Player player, BlockPos pos, Direction face, ItemStack stack) {
+                super(level, player, InteractionHand.MAIN_HAND, stack,
+                    new BlockHitResult(Vec3.atCenterOf(pos), face, pos, false));
+                this.exactPos = pos;
+            }
+
+            @Override
+            public BlockPos getClickedPos() {
+                return exactPos != null ? exactPos : super.getClickedPos();
             }
         }
 
@@ -248,6 +310,718 @@ public final class Mc264DoubleHighItemTest {
                 checkEq(Blocks.WATER.defaultBlockState(), lvl.placedState.get(0), "above cleared to WATER when submerged");
                 checkEq(27, lvl.placedFlags.get(0), "water clear uses vanilla flag 27");
             } finally {
+                rt.shutdown();
+            }
+            testIssue954BlockPlaceCancelRollback();
+        }
+
+        private static final class StubPlaceBackend implements NativeBackend {
+            private final NativeBackend delegate;
+            LongToIntFunction onDispatch = hb -> 0;
+
+            StubPlaceBackend(NativeBackend delegate) {
+                this.delegate = delegate;
+            }
+
+            @Override public String backendName() { return delegate.backendName(); }
+            @Override public long hostCapBit() { return delegate.hostCapBit(); }
+            @Override public boolean bind(String absDllPath) { return true; }
+            @Override public boolean isBound() { return true; }
+            @Override public OffHeapRegion allocAligned(long bytes, long align) { return delegate.allocAligned(bytes, align); }
+            @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+            @Override public int init(long frameAddr, long glLoaderAddr) { return 0; }
+            @Override public void shutdown() {}
+            @Override public int dispatch(long frameAddr, long hookBit) { return onDispatch.applyAsInt(hookBit); }
+            @Override public int pollControl(long frameAddr) { return 0; }
+            @Override public void onResize(long frameAddr, int width, int height) {}
+            @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+            @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+            @Override public int setConfig(long flags, String key, String val) { return 0; }
+            @Override public long query(long kind, long arg, long outAddr, long outCap) {
+                if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH && outAddr != 0L && outCap >= 8L) {
+                    delegate.storeLongRelease(outAddr, HostAbi.ABI_SCHEMA_HASH);
+                    return 8L;
+                }
+                return -1L;
+            }
+            @Override public int threadEnter() { return 0; }
+            @Override public void threadLeave() {}
+            @Override public int lastTrap() { return 0; }
+            @Override public void releaseFence() { delegate.releaseFence(); }
+            @Override public void acquireFence() { delegate.acquireFence(); }
+            @Override public long loadLongAcquire(long addr) { return delegate.loadLongAcquire(addr); }
+            @Override public void storeLongRelease(long addr, long value) { delegate.storeLongRelease(addr, value); }
+        }
+
+        private static final class MapServerLevel extends ServerLevel {
+            MinecraftServer srv;
+            Map<BlockPos, BlockState> blocks;
+            Map<BlockPos, BlockEntity> bes;
+            List<Integer> setFlags;
+            List<BlockPos> setPositions;
+            StubChunk chunk;
+            boolean fireChunkHooks;
+            int signal;
+
+            MapServerLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override public MinecraftServer getServer() { return srv; }
+            @Override public boolean isClientSide() { return false; }
+            @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
+            @Override public net.minecraft.core.RegistryAccess registryAccess() {
+                return net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+            }
+            @Override public boolean isInValidBounds(BlockPos pos) { return pos.getY() >= -64 && pos.getY() <= 319; }
+            @Override public BlockState getBlockState(BlockPos pos) {
+                return blocks.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+            }
+            @Override public FluidState getFluidState(BlockPos pos) { return getBlockState(pos).getFluidState(); }
+            @Override public boolean isWaterAt(BlockPos pos) { return getBlockState(pos).is(Blocks.WATER); }
+            @Override public BlockEntity getBlockEntity(BlockPos pos) { return bes.get(pos); }
+            @Override public int getBestOwnOrNeighbourSignal(BlockPos pos) { return signal; }
+            @Override public void sendBlockUpdated(BlockPos pos, BlockState oldState, BlockState newState, int flags) {}
+            @Override public void blockEntityChanged(BlockPos pos) {}
+            @Override public void updateNeighbourForOutputSignal(BlockPos pos, Block block) {}
+            @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursionLeft) {
+                BlockPos imm = pos.immutable();
+                BlockState prev = getBlockState(imm);
+                if (fireChunkHooks && chunk != null) {
+                    Mc264Adapter.onBeforeLevelChunkSetBlock(chunk, pos, state);
+                }
+                if (prev == state) {
+                    return false;
+                }
+                if (!prev.is(state.getBlock()) && bes.containsKey(imm)) {
+                    if (fireChunkHooks && chunk != null) {
+                        Mc264BlockOps.onBeforeRemoveBlockEntity(chunk, imm);
+                    }
+                    bes.remove(imm);
+                }
+                blocks.put(imm, state);
+                setPositions.add(imm);
+                setFlags.add(flags);
+                if ((flags & Block.UPDATE_SKIP_ON_PLACE) == 0 && state.getBlock() instanceof MarrowBlock mb) {
+                    mb.onPlace(state, this, imm, prev, false);
+                }
+                return true;
+            }
+            @Override public boolean setBlock(BlockPos pos, BlockState state, int flags) {
+                return setBlock(pos, state, flags, 512);
+            }
+            @Override public boolean setBlockAndUpdate(BlockPos pos, BlockState state) {
+                return setBlock(pos, state, Block.UPDATE_ALL, 512);
+            }
+        }
+
+        private static final class StubChunk extends LevelChunk {
+            MapServerLevel owner;
+            StubChunk() { super(null, (ChunkPos) null); }
+            @Override public boolean isEmpty() { return false; }
+            @Override public Level getLevel() { return owner; }
+            @Override public BlockState getBlockState(BlockPos pos) { return owner.getBlockState(pos); }
+            @Override public BlockEntity getBlockEntity(BlockPos pos, EntityCreationType type) { return owner.bes.get(pos); }
+        }
+
+        private static final class RecordingConnection extends ServerGamePacketListenerImpl {
+            List<Packet<?>> sent;
+            RecordingConnection() { super(null, null, null, null); }
+            @Override public void send(Packet<?> packet) { sent.add(packet); }
+        }
+
+        private static final class RecordingSync implements ContainerSynchronizer {
+            int initialCount;
+            @Override public void sendInitialData(AbstractContainerMenu m, List<ItemStack> items, ItemStack carried, int[] data) {
+                initialCount++;
+            }
+            @Override public void sendSlotChange(AbstractContainerMenu m, int slot, ItemStack stack) {}
+            @Override public void sendCarriedChange(AbstractContainerMenu m, ItemStack stack) {}
+            @Override public void sendDataChange(AbstractContainerMenu m, int id, int value) {}
+            @Override public RemoteSlot createSlot() { return RemoteSlot.PLACEHOLDER; }
+        }
+
+        private static <T> T allocUnsafe(Object unsafe, Class<T> type) throws Exception {
+            return type.cast(Class.forName("sun.misc.Unsafe").getMethod("allocateInstance", Class.class).invoke(unsafe, type));
+        }
+
+        private static void setField(Object target, Class<?> owner, String name, Object value) throws Exception {
+            Field f = owner.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, value);
+        }
+
+        private static BlockPlaceContext makeCtx(Level lvl, Player player, BlockPos pos, Direction face, ItemStack stack) {
+            return new TestPlaceContext(lvl, player, pos, face, stack);
+        }
+
+        /** Simulates the exact hook sequence of patched 26.4.1 BlockItem.place(BlockPlaceContext). */
+        private static boolean simulatePatchedPlace(
+            BlockItem item,
+            Method placeBlockMethod,
+            MapServerLevel sl,
+            BlockPlaceContext origCtx,
+            BlockPlaceContext placeCtx,
+            BlockState placementState,
+            LivingEntity placer,
+            ItemStack stack,
+            Runnable afterPlaceBlock
+        ) throws Exception {
+            Mc264Adapter.onEnterBlockItemPlace();
+            try {
+                Mc264Adapter.onBeforeBlockItemPlaceBlock(item, placeCtx, placementState);
+                boolean ok = Boolean.TRUE.equals(placeBlockMethod.invoke(item, placeCtx, placementState));
+                if (!ok) {
+                    return false;
+                }
+                if (afterPlaceBlock != null) {
+                    afterPlaceBlock.run();
+                }
+                BlockPos pos = placeCtx.getClickedPos();
+                BlockState placed = sl.getBlockState(pos);
+                if (placed.is(placementState.getBlock())) {
+                    Mc264Adapter.onBlockItemSetPlacedBy(placed.getBlock(), sl, pos, placed, placer, stack, origCtx);
+                    if (Mc264Adapter.isCurrentBlockItemPlaceCancelled()) {
+                        return false;
+                    }
+                }
+                stack.consume(1, placer);
+                return true;
+            } finally {
+                Mc264Adapter.onExitBlockItemPlace();
+            }
+        }
+
+        private static Map<BlockPos, BlockState> blockUpdatePackets(List<Packet<?>> sent) {
+            Map<BlockPos, BlockState> out = new LinkedHashMap<>();
+            for (Packet<?> pkt : sent) {
+                if (pkt instanceof ClientboundBlockUpdatePacket bu) {
+                    out.put(bu.getPos(), bu.getBlockState());
+                }
+            }
+            return out;
+        }
+
+        private static boolean hasSignEditorPacket(List<Packet<?>> sent) {
+            for (Packet<?> pkt : sent) {
+                if (pkt instanceof ClientboundOpenSignEditorPacket) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void testIssue954BlockPlaceCancelRollback() throws Exception {
+            Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+
+            StubPlaceBackend be = new StubPlaceBackend(NativeBackend.create());
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, Files.createTempDirectory("mc264-i954"),
+                HostAbi.MC_26_4_1, true, false, true
+            );
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            adapter.install();
+            try {
+                check(rt.init(0L), "i954: runtime init");
+                long hooks = HostAbi.HOOK_BLOCK_PLACE | HostAbi.HOOK_BLOCK_BREAK | HostAbi.HOOK_SERVER_TICK;
+                OffHeapRegion frame = rt.hostFrame();
+                frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, hooks);
+                Field capsOffF = HostCoreRuntime.class.getDeclaredField("HF_ACTIVE_CAPS_MASK");
+                capsOffF.setAccessible(true);
+                frame.putInt(((Number) capsOffF.get(null)).longValue(), (int) HostAbi.CAP_WORLD_READ);
+                rt.syncHooksMask();
+
+                Field ciqField = Mc264Adapter.class.getDeclaredField("chunkIngestQueue");
+                ciqField.setAccessible(true);
+                ChunkIngestQueue ciq = (ChunkIngestQueue) ciqField.get(adapter);
+                OffHeapRegion ciqRing = rt.initChunkIngestRing(65536L);
+                Runnable resetLoadedCol = () -> {
+                    ciq.reset();
+                    ciq.enqueueColumnLoad(0, 0, 0, 0, 8);
+                    ciq.drainFlagged(ciqRing, 16, 32, List.of(),
+                        (r, d, sx, sy, sz, gen, pe, extra) -> ChunkIngestQueue.WriteOutcome.WRITTEN);
+                };
+                resetLoadedCol.run();
+
+                DedicatedServer srv = allocUnsafe(unsafe, DedicatedServer.class);
+                setField(srv, MinecraftServer.class, "serverThread", Thread.currentThread());
+
+                MapServerLevel sl = allocUnsafe(unsafe, MapServerLevel.class);
+                setField(sl, Level.class, "isClientSide", false);
+                setField(sl, Level.class, "random", RandomSource.create(954L));
+                setField(sl, Level.class, "dimension", Level.OVERWORLD);
+                sl.srv = srv;
+                sl.blocks = new HashMap<>();
+                sl.bes = new HashMap<>();
+                sl.setFlags = new ArrayList<>();
+                sl.setPositions = new ArrayList<>();
+                StubChunk chunk = allocUnsafe(unsafe, StubChunk.class);
+                chunk.owner = sl;
+                sl.chunk = chunk;
+                sl.fireChunkHooks = true;
+
+                ClientLevel dummyClient = allocUnsafe(unsafe, RecordingLevel.class);
+                setField(dummyClient, Level.class, "isClientSide", true);
+                setField(dummyClient, Level.class, "random", RandomSource.create(1L));
+                setField(dummyClient, Level.class, "dimension", Level.OVERWORLD);
+                MarrowEntity dataSrc = new MarrowEntity(EntityTypes.PIG, dummyClient, 954, 0L, List.of(), false);
+
+                ServerPlayer sp = allocUnsafe(unsafe, ServerPlayer.class);
+                EntityEquipment eq = new PlayerEquipment(sp);
+                Inventory inv = new Inventory(sp, eq);
+                inv.setSelectedSlot(0);
+                InventoryMenu invMenu = new InventoryMenu(inv, false, sp);
+                setField(sp, Entity.class, "id", 42);
+                setField(sp, Entity.class, "uuid", new UUID(0L, 42L));
+                setField(sp, Entity.class, "type", EntityTypes.PLAYER);
+                setField(sp, Entity.class, "level", sl);
+                setField(sp, Entity.class, "blockPosition", new BlockPos(0, 64, 0));
+                setField(sp, Entity.class, "entityData", dataSrc.getEntityData());
+                setField(sp, Entity.class, "firstTick", true);
+                setField(sp, LivingEntity.class, "equipment", eq);
+                setField(sp, LivingEntity.class, "useItem", ItemStack.EMPTY);
+                setField(sp, Player.class, "inventory", inv);
+                setField(sp, Player.class, "cooldowns", new ItemCooldowns());
+                Abilities abilities = new Abilities();
+                setField(sp, Player.class, "abilities", abilities);
+                setField(sp, Player.class, "inventoryMenu", invMenu);
+                setField(sp, Player.class, "containerMenu", invMenu);
+                ServerPlayerGameMode gm = new ServerPlayerGameMode(sp);
+                setField(gm, ServerPlayerGameMode.class, "gameModeForPlayer", GameType.SURVIVAL);
+                setField(sp, ServerPlayer.class, "gameMode", gm);
+                RecordingConnection conn = allocUnsafe(unsafe, RecordingConnection.class);
+                conn.sent = new ArrayList<>();
+                sp.connection = conn;
+                RecordingSync invSync = new RecordingSync();
+                invMenu.setSynchronizer(invSync);
+                invSync.initialCount = 0;
+
+                // Register mod blocks/items bound to this test's runtime.
+                MarrowBlock modCube = new MarrowBlock(10, props("i954_cube"), true, null, null, rt);
+                MarrowBlockBases.MarrowDoorBlock modDoor =
+                    new MarrowBlockBases.MarrowDoorBlock(11, BlockSetType.STONE, props("i954_door"), rt, null);
+                MarrowBlockBases.MarrowSlabBlock modSlab =
+                    new MarrowBlockBases.MarrowSlabBlock(12, props("i954_slab"), rt);
+                MarrowBlockBases.MarrowStandingSignBlock modSign =
+                    new MarrowBlockBases.MarrowStandingSignBlock(13, WoodType.OAK, DyeColor.WHITE, props("i954_sign"), rt);
+                Map<String, Block> byId = new LinkedHashMap<>();
+                byId.put("dh:i954_cube", modCube);
+                byId.put("dh:i954_door", modDoor);
+                byId.put("dh:i954_slab", modSlab);
+                byId.put("dh:i954_sign", modSign);
+                BlockItem modCubeItem = (BlockItem) Mc264ItemProps.registerModItem(
+                    def(10, "dh:i954_cube", 0), Identifier.parse("dh:i954_cube"), byId, Map.of(), rt);
+                BlockItem modDoorItem = (BlockItem) Mc264ItemProps.registerModItem(
+                    def(11, "dh:i954_door", 0), Identifier.parse("dh:i954_door"), byId, Map.of(), rt);
+                BlockItem modSlabItem = (BlockItem) Mc264ItemProps.registerModItem(
+                    def(12, "dh:i954_slab", 0), Identifier.parse("dh:i954_slab"), byId, Map.of(), rt);
+                BlockItem modSignItem = (BlockItem) Mc264ItemProps.registerModItem(
+                    def(13, "dh:i954_sign", 0), Identifier.parse("dh:i954_sign"), byId, Map.of(), rt);
+                for (String n : List.of(
+                    "dh:i954_cube", "dh:i954_door", "dh:i954_slab", "dh:i954_sign",
+                    "minecraft:cobblestone", "minecraft:oak_slab", "minecraft:oak_door",
+                    "minecraft:sunflower", "minecraft:red_bed", "minecraft:chest", "minecraft:oak_sign"
+                )) {
+                    bindEmpty(Identifier.parse(n));
+                }
+
+                Method placeBlock = BlockItem.class.getDeclaredMethod("placeBlock", BlockPlaceContext.class, BlockState.class);
+                placeBlock.setAccessible(true);
+
+                final int[] placeCount = new int[1];
+                final int[] breakCount = new int[1];
+                final int[] placeRc = { HostAbi.OUT_CANCEL_EVENT };
+                final int[] lastFlags = new int[1];
+                final Runnable[] inHook = new Runnable[1];
+                be.onDispatch = hb -> {
+                    if (hb == HostAbi.HOOK_BLOCK_PLACE) {
+                        placeCount[0]++;
+                        lastFlags[0] = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+                        if (inHook[0] != null) {
+                            inHook[0].run();
+                        }
+                        return placeRc[0];
+                    }
+                    if (hb == HostAbi.HOOK_BLOCK_BREAK) {
+                        breakCount[0]++;
+                    }
+                    return 0;
+                };
+
+                BlockItem cobbleItem = (BlockItem) Items.COBBLESTONE;
+                BlockState cobble = Blocks.COBBLESTONE.defaultBlockState();
+                int expectedFlags = Block.UPDATE_CLIENTS | Block.UPDATE_SKIP_ALL_SIDEEFFECTS;
+                checkEq(818, Mc264Adapter.BLOCK_PLACE_ROLLBACK_FLAGS, "i954: rollback flags == 818");
+
+                // 1. Vanilla cobblestone over air, snow, short_grass, water source, flowing water (Survival).
+                BlockState[] prevStates = {
+                    Blocks.AIR.defaultBlockState(),
+                    Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 1),
+                    Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 2),
+                    Blocks.SHORT_GRASS.defaultBlockState(),
+                    Blocks.WATER.defaultBlockState(),
+                    Blocks.WATER.defaultBlockState().setValue(LiquidBlock.LEVEL, 3),
+                };
+                for (int i = 0; i < prevStates.length; i++) {
+                    BlockPos p = new BlockPos(i, 64, 0);
+                    sl.blocks.put(p, prevStates[i]);
+                    sl.setFlags.clear();
+                    conn.sent.clear();
+                    invSync.initialCount = 0;
+                    resetLoadedCol.run();
+                    ItemStack stack = new ItemStack(cobbleItem, i == 0 ? 5 : 1);
+                    BlockPlaceContext ctx = makeCtx(sl, sp, p, Direction.UP, stack);
+                    boolean placed = simulatePatchedPlace(cobbleItem, placeBlock, sl, ctx, ctx, cobble, sp, stack, null);
+                    check(!placed, "i954: vanilla cancel #" + i + " returns false");
+                    checkEq(prevStates[i], sl.getBlockState(p), "i954: vanilla cancel #" + i + " restores prevState");
+                    checkEq(expectedFlags, sl.setFlags.get(sl.setFlags.size() - 1),
+                        "i954: vanilla cancel #" + i + " uses rollback flags 818");
+                    checkEq(i == 0 ? 5 : 1, stack.getCount(), "i954: vanilla cancel #" + i + " preserves stack count");
+                    checkEq(prevStates[i], blockUpdatePackets(conn.sent).get(p),
+                        "i954: vanilla cancel #" + i + " resends restored block");
+                    checkEq(1, invSync.initialCount, "i954: vanilla cancel #" + i + " resyncs inventoryMenu");
+                    check(ciq.hasPendingSectionOrPriority(0, p.getX() >> 4, p.getY() >> 4, p.getZ() >> 4),
+                        "i954: vanilla cancel #" + i + " marks restored section dirty (#948)");
+                    check(!Mc264Adapter.isCapturingBlockItemPlace(), "i954: capture closed #" + i);
+                }
+
+                // 2. Same-tick retry at the exact same position is re-dispatched and vetoed again.
+                {
+                    BlockPos p = new BlockPos(0, 64, 0);
+                    int before = placeCount[0];
+                    ItemStack stack = new ItemStack(cobbleItem, 5);
+                    BlockPlaceContext ctx = makeCtx(sl, sp, p, Direction.UP, stack);
+                    check(!simulatePatchedPlace(cobbleItem, placeBlock, sl, ctx, ctx, cobble, sp, stack, null),
+                        "i954: same-tick retry vetoed");
+                    checkEq(before + 1, placeCount[0], "i954: same-tick retry re-dispatched");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(p), "i954: same-tick retry stays air");
+                    checkEq(5, stack.getCount(), "i954: same-tick retry keeps 5");
+                }
+
+                // 3. Creative mode: EV_FLAG_CREATIVE set, no dupe, stack stays 5.
+                {
+                    setField(gm, ServerPlayerGameMode.class, "gameModeForPlayer", GameType.CREATIVE);
+                    abilities.instabuild = true;
+                    BlockPos p = new BlockPos(0, 64, 1);
+                    ItemStack stack = new ItemStack(cobbleItem, 5);
+                    BlockPlaceContext ctx = makeCtx(sl, sp, p, Direction.UP, stack);
+                    check(!simulatePatchedPlace(cobbleItem, placeBlock, sl, ctx, ctx, cobble, sp, stack, null),
+                        "i954: creative cancel returns false");
+                    check((lastFlags[0] & WorldEventGate.EV_FLAG_CREATIVE) != 0, "i954: creative flag set");
+                    checkEq(5, stack.getCount(), "i954: creative cancel does not dupe");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(p), "i954: creative cancel restores air");
+                    abilities.instabuild = false;
+                    setField(gm, ServerPlayerGameMode.class, "gameModeForPlayer", GameType.SURVIVAL);
+                }
+
+                // 4. Slab combining (vanilla waterlogged bottom -> double, and MarrowSlabBlock bottom -> double).
+                {
+                    BlockPos p = new BlockPos(1, 64, 1);
+                    BlockState bottomWl = Blocks.OAK_SLAB.defaultBlockState()
+                        .setValue(SlabBlock.TYPE, SlabType.BOTTOM).setValue(SlabBlock.WATERLOGGED, true);
+                    BlockState dbl = Blocks.OAK_SLAB.defaultBlockState()
+                        .setValue(SlabBlock.TYPE, SlabType.DOUBLE).setValue(SlabBlock.WATERLOGGED, false);
+                    sl.blocks.put(p, bottomWl);
+                    ItemStack stack = new ItemStack(Items.OAK_SLAB, 3);
+                    BlockPlaceContext ctx = makeCtx(sl, sp, p, Direction.UP, stack);
+                    check(!simulatePatchedPlace((BlockItem) Items.OAK_SLAB, placeBlock, sl, ctx, ctx, dbl, sp, stack, null),
+                        "i954: vanilla slab combine cancelled");
+                    checkEq(bottomWl, sl.getBlockState(p), "i954: vanilla waterlogged bottom slab restored");
+                    checkEq(3, stack.getCount(), "i954: vanilla slab stack preserved");
+
+                    BlockPos mp = new BlockPos(2, 64, 1);
+                    BlockState mBottom = modSlab.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM);
+                    BlockState mDbl = modSlab.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.DOUBLE);
+                    sl.blocks.put(mp, mBottom);
+                    ItemStack mStack = new ItemStack(modSlabItem, 2);
+                    BlockPlaceContext mCtx = makeCtx(sl, sp, mp, Direction.UP, mStack);
+                    check(!simulatePatchedPlace(modSlabItem, placeBlock, sl, mCtx, mCtx, mDbl, sp, mStack, null),
+                        "i954: mod slab combine cancelled");
+                    checkEq(mBottom, sl.getBlockState(mp), "i954: mod bottom slab restored");
+                    checkEq(2, mStack.getCount(), "i954: mod slab stack preserved");
+                }
+
+                // 5. Multi-block: vanilla DoorBlock (across section boundary y=63/64, upper over short_grass),
+                //    DoublePlantBlock (sunflower), BedBlock (facing EAST), and MarrowDoorBlock (submerged upper).
+                {
+                    BlockPos dp = new BlockPos(3, 63, 1);
+                    BlockState prevLow = Blocks.SNOW.defaultBlockState();
+                    BlockState prevUp = Blocks.SHORT_GRASS.defaultBlockState();
+                    sl.blocks.put(dp, prevLow);
+                    sl.blocks.put(dp.above(), prevUp);
+                    conn.sent.clear();
+                    resetLoadedCol.run();
+                    ItemStack dStack = new ItemStack(Items.OAK_DOOR, 1);
+                    BlockPlaceContext dCtx = makeCtx(sl, sp, dp, Direction.UP, dStack);
+                    BlockState doorLow = Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER);
+                    check(!simulatePatchedPlace((BlockItem) Items.OAK_DOOR, placeBlock, sl, dCtx, dCtx, doorLow, sp, dStack, null),
+                        "i954: oak door cancelled");
+                    checkEq(prevLow, sl.getBlockState(dp), "i954: oak door lower restored to snow");
+                    checkEq(prevUp, sl.getBlockState(dp.above()), "i954: oak door upper restored to short_grass");
+                    Map<BlockPos, BlockState> pkts = blockUpdatePackets(conn.sent);
+                    checkEq(prevLow, pkts.get(dp), "i954: oak door lower packet sent");
+                    checkEq(prevUp, pkts.get(dp.above()), "i954: oak door upper packet sent");
+                    check(ciq.pendingSectionCount() == 2, "i954: both y=63 and y=64 sections marked dirty");
+                    checkEq(1, dStack.getCount(), "i954: oak door stack preserved");
+
+                    BlockPos fp = new BlockPos(4, 64, 1);
+                    sl.blocks.put(fp, Blocks.AIR.defaultBlockState());
+                    sl.blocks.put(fp.above(), Blocks.AIR.defaultBlockState());
+                    ItemStack fStack = new ItemStack(Items.SUNFLOWER, 4);
+                    BlockPlaceContext fCtx = makeCtx(sl, sp, fp, Direction.UP, fStack);
+                    BlockState sunLow = Blocks.SUNFLOWER.defaultBlockState().setValue(DoublePlantBlock.HALF, DoubleBlockHalf.LOWER);
+                    check(!simulatePatchedPlace((BlockItem) Items.SUNFLOWER, placeBlock, sl, fCtx, fCtx, sunLow, sp, fStack, null),
+                        "i954: sunflower cancelled");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(fp), "i954: sunflower lower restored");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(fp.above()), "i954: sunflower upper restored");
+
+                    BlockPos bp = new BlockPos(5, 64, 1);
+                    BlockPos head = bp.east();
+                    sl.blocks.put(bp, Blocks.AIR.defaultBlockState());
+                    sl.blocks.put(head, Blocks.SHORT_GRASS.defaultBlockState());
+                    conn.sent.clear();
+                    Block redBed = BuiltInRegistries.BLOCK.getValue(Identifier.parse("minecraft:red_bed"));
+                    Item redBedItem = BuiltInRegistries.ITEM.getValue(Identifier.parse("minecraft:red_bed"));
+                    check(redBed instanceof AbstractBedBlock && redBedItem instanceof BlockItem,
+                        "i954: red_bed is AbstractBedBlock + BlockItem");
+                    ItemStack bStack = new ItemStack(redBedItem, 1);
+                    BlockPlaceContext bCtx = makeCtx(sl, sp, bp, Direction.UP, bStack);
+                    BlockState bedFoot = redBed.defaultBlockState()
+                        .setValue(AbstractBedBlock.FACING, Direction.EAST)
+                        .setValue(AbstractBedBlock.PART, BedPart.FOOT);
+                    check(!simulatePatchedPlace((BlockItem) redBedItem, placeBlock, sl, bCtx, bCtx, bedFoot, sp, bStack, null),
+                        "i954: bed cancelled");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(bp), "i954: bed foot restored");
+                    checkEq(Blocks.SHORT_GRASS.defaultBlockState(), sl.getBlockState(head), "i954: bed head restored");
+                    checkEq(Blocks.SHORT_GRASS.defaultBlockState(), blockUpdatePackets(conn.sent).get(head),
+                        "i954: bed head packet sent");
+
+                    BlockPos mdp = new BlockPos(7, 64, 1);
+                    BlockState flowWater = Blocks.WATER.defaultBlockState().setValue(LiquidBlock.LEVEL, 2);
+                    sl.blocks.put(mdp, Blocks.AIR.defaultBlockState());
+                    sl.blocks.put(mdp.above(), flowWater);
+                    ItemStack mdStack = new ItemStack(modDoorItem, 2);
+                    BlockPlaceContext mdCtx = makeCtx(sl, sp, mdp, Direction.UP, mdStack);
+                    check(!simulatePatchedPlace(modDoorItem, placeBlock, sl, mdCtx, mdCtx, modDoor.defaultBlockState(), sp, mdStack, null),
+                        "i954: mod door cancelled");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(mdp), "i954: mod door lower restored");
+                    checkEq(flowWater, sl.getBlockState(mdp.above()), "i954: mod door upper keeps original flowing water");
+                    checkEq(2, mdStack.getCount(), "i954: mod door stack preserved");
+                }
+
+                // 6. Neighbor shape update via onBeforeLevelChunkSetBlock (MutableBlockPos + double chest)
+                //    and vanilla BE removal (chest) without firing EV_BLOCK_BREAK.
+                {
+                    BlockPos cp = new BlockPos(10, 64, 2);
+                    BlockPos nb = cp.east();
+                    BlockState singleChest = Blocks.CHEST.defaultBlockState().setValue(ChestBlock.TYPE, ChestType.SINGLE);
+                    BlockState leftChest = Blocks.CHEST.defaultBlockState().setValue(ChestBlock.TYPE, ChestType.LEFT);
+                    BlockState rightChest = Blocks.CHEST.defaultBlockState().setValue(ChestBlock.TYPE, ChestType.RIGHT);
+                    sl.blocks.put(cp, Blocks.AIR.defaultBlockState());
+                    sl.blocks.put(nb, singleChest);
+                    ChestBlockEntity nbBe = new ChestBlockEntity(nb, singleChest);
+                    sl.bes.put(nb, nbBe);
+                    int breaksBefore = breakCount[0];
+                    conn.sent.clear();
+                    ItemStack cStack = new ItemStack(Items.CHEST, 1);
+                    BlockPlaceContext cCtx = makeCtx(sl, sp, cp, Direction.UP, cStack);
+                    check(!simulatePatchedPlace((BlockItem) Items.CHEST, placeBlock, sl, cCtx, cCtx, rightChest, sp, cStack, () -> {
+                        sl.bes.put(cp, new ChestBlockEntity(cp, rightChest));
+                        BlockPos.MutableBlockPos mut = new BlockPos.MutableBlockPos(nb.getX(), nb.getY(), nb.getZ());
+                        sl.setBlock(mut, leftChest, 2);
+                        // Mutate after recording to prove scope copies pos.immutable().
+                        mut.set(999, 64, 999);
+                        // Second write at nb must not overwrite the original SINGLE snapshot.
+                        sl.setBlock(nb, rightChest, 2);
+                    }), "i954: chest cancelled");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(cp), "i954: placed chest restored to air");
+                    check(!sl.bes.containsKey(cp), "i954: placed chest BE removed");
+                    checkEq(singleChest, sl.getBlockState(nb), "i954: neighbor chest restored to SINGLE");
+                    check(sl.bes.get(nb) == nbBe, "i954: neighbor chest BE preserved");
+                    checkEq(singleChest, blockUpdatePackets(conn.sent).get(nb), "i954: neighbor chest packet sent");
+                    checkEq(breaksBefore, breakCount[0], "i954: rollback chest BE removal fired no EV_BLOCK_BREAK");
+                }
+
+                // 7. MarrowBlock: onPlace does not double-fire, rollback clears host state, no EV_BLOCK_BREAK.
+                {
+                    BlockPos mp = new BlockPos(12, 64, 2);
+                    sl.blocks.put(mp, Blocks.SHORT_GRASS.defaultBlockState());
+                    int placesBefore = placeCount[0];
+                    int breaksBefore = breakCount[0];
+                    inHook[0] = () -> {
+                        rt.setEmittedComparator(0, mp.getX(), mp.getY(), mp.getZ(), 9);
+                        rt.setEmittedRedstoneSided(0, mp.getX(), mp.getY(), mp.getZ(), 0x0FL);
+                    };
+                    ItemStack mStack = new ItemStack(modCubeItem, 5);
+                    BlockPlaceContext mCtx = makeCtx(sl, sp, mp, Direction.UP, mStack);
+                    check(!simulatePatchedPlace(modCubeItem, placeBlock, sl, mCtx, mCtx, modCube.defaultBlockState(), sp, mStack, null),
+                        "i954: MarrowBlock cancelled");
+                    inHook[0] = null;
+                    checkEq(placesBefore + 1, placeCount[0], "i954: MarrowBlock fired EV_BLOCK_PLACE once (no onPlace dup)");
+                    checkEq(breaksBefore, breakCount[0], "i954: MarrowBlock rollback fired no EV_BLOCK_BREAK");
+                    checkEq(Blocks.SHORT_GRASS.defaultBlockState(), sl.getBlockState(mp),
+                        "i954: MarrowBlock restored to short_grass");
+                    checkEq(0, rt.getEmittedComparator(0, mp.getX(), mp.getY(), mp.getZ()),
+                        "i954: MarrowBlock rollback clears emitted comparator");
+                    checkEq(0L, rt.setEmittedRedstoneSided(0, mp.getX(), mp.getY(), mp.getZ(), 0L),
+                        "i954: MarrowBlock rollback clears emitted redstone");
+                    checkEq(5, mStack.getCount(), "i954: MarrowBlock stack stays 5");
+                }
+
+                // 8. Explicit mod overwrite during on_block_place is preserved and unrelated mod write is not captured.
+                {
+                    BlockPos p = new BlockPos(14, 64, 2);
+                    BlockPos other = new BlockPos(15, 64, 2);
+                    sl.blocks.put(p, Blocks.AIR.defaultBlockState());
+                    sl.blocks.put(other, Blocks.AIR.defaultBlockState());
+                    inHook[0] = () -> {
+                        sl.setBlock(p, Blocks.STONE.defaultBlockState(), 3);
+                        sl.setBlock(other, Blocks.DIRT.defaultBlockState(), 3);
+                    };
+                    ItemStack stack = new ItemStack(cobbleItem, 2);
+                    BlockPlaceContext ctx = makeCtx(sl, sp, p, Direction.UP, stack);
+                    check(!simulatePatchedPlace(cobbleItem, placeBlock, sl, ctx, ctx, cobble, sp, stack, null),
+                        "i954: overwrite+cancel returns false");
+                    inHook[0] = null;
+                    checkEq(Blocks.STONE.defaultBlockState(), sl.getBlockState(p),
+                        "i954: hook's explicit replacement at pos is preserved");
+                    checkEq(Blocks.DIRT.defaultBlockState(), sl.getBlockState(other),
+                        "i954: hook's write at other pos is not rolled back");
+                    checkEq(2, stack.getCount(), "i954: overwrite+cancel preserves stack");
+                }
+
+                // 9. Vanilla SignBlock & MarrowStandingSignBlock: skip openTextEdit on cancel, open on allow.
+                {
+                    BlockPos sp1 = new BlockPos(0, 64, 3);
+                    BlockState oakSign = Blocks.OAK_SIGN.defaultBlockState();
+                    sl.blocks.put(sp1, Blocks.AIR.defaultBlockState());
+                    conn.sent.clear();
+                    ItemStack sStack = new ItemStack(Items.OAK_SIGN, 1);
+                    BlockPlaceContext sCtx = makeCtx(sl, sp, sp1, Direction.UP, sStack);
+                    java.util.function.Consumer<BlockPos> putSignBe = bp -> {
+                        SignBlockEntity sbe = new SignBlockEntity(bp, oakSign);
+                        sbe.setLevel(sl);
+                        sl.bes.put(bp, sbe);
+                    };
+                    check(!simulatePatchedPlace((BlockItem) Items.OAK_SIGN, placeBlock, sl, sCtx, sCtx, oakSign, sp, sStack,
+                        () -> putSignBe.accept(sp1)), "i954: vanilla sign cancelled");
+                    check(!hasSignEditorPacket(conn.sent), "i954: cancelled vanilla sign skips openTextEdit");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(sp1), "i954: vanilla sign restored to air");
+
+                    BlockPos sp2 = new BlockPos(1, 64, 3);
+                    BlockState mSign = modSign.defaultBlockState();
+                    sl.blocks.put(sp2, Blocks.AIR.defaultBlockState());
+                    conn.sent.clear();
+                    ItemStack msStack = new ItemStack(modSignItem, 1);
+                    BlockPlaceContext msCtx = makeCtx(sl, sp, sp2, Direction.UP, msStack);
+                    check(!simulatePatchedPlace(modSignItem, placeBlock, sl, msCtx, msCtx, mSign, sp, msStack,
+                        () -> putSignBe.accept(sp2)), "i954: mod sign cancelled");
+                    check(!hasSignEditorPacket(conn.sent), "i954: cancelled mod sign skips openTextEdit");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(sp2), "i954: mod sign restored to air");
+
+                    placeRc[0] = 0;
+                    conn.sent.clear();
+                    check(simulatePatchedPlace((BlockItem) Items.OAK_SIGN, placeBlock, sl, sCtx, sCtx, oakSign, sp, sStack,
+                        () -> putSignBe.accept(sp1)), "i954: allowed vanilla sign succeeds");
+                    check(hasSignEditorPacket(conn.sent), "i954: allowed vanilla sign opens editor");
+                    checkEq(0, sStack.getCount(), "i954: allowed vanilla sign consumes stack");
+
+                    conn.sent.clear();
+                    check(simulatePatchedPlace(modSignItem, placeBlock, sl, msCtx, msCtx, mSign, sp, msStack,
+                        () -> putSignBe.accept(sp2)), "i954: allowed mod sign succeeds");
+                    check(hasSignEditorPacket(conn.sent), "i954: allowed mod sign opens editor");
+                    checkEq(0, msStack.getCount(), "i954: allowed mod sign consumes stack");
+                    placeRc[0] = HostAbi.OUT_CANCEL_EVENT;
+                }
+
+                // 10. Shifted placeCtx (scaffolding-style), distinct open containerMenu, null connection, null placer.
+                {
+                    BlockPos clicked = new BlockPos(0, 64, 4);
+                    BlockPos shifted = new BlockPos(0, 70, 4);
+                    sl.blocks.put(clicked, Blocks.SCAFFOLDING.defaultBlockState());
+                    sl.blocks.put(shifted, Blocks.AIR.defaultBlockState());
+                    InventoryMenu otherMenu = new InventoryMenu(inv, false, sp);
+                    RecordingSync otherSync = new RecordingSync();
+                    otherMenu.setSynchronizer(otherSync);
+                    otherSync.initialCount = 0;
+                    sp.containerMenu = otherMenu;
+                    invSync.initialCount = 0;
+                    conn.sent.clear();
+                    ItemStack stack = new ItemStack(cobbleItem, 3);
+                    BlockPlaceContext origCtx = makeCtx(sl, sp, clicked, Direction.UP, stack);
+                    BlockPlaceContext updCtx = makeCtx(sl, sp, shifted, Direction.UP, stack);
+                    check(!simulatePatchedPlace(cobbleItem, placeBlock, sl, origCtx, updCtx, cobble, sp, stack, null),
+                        "i954: shifted place cancelled");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(shifted), "i954: shifted pos restored");
+                    Map<BlockPos, BlockState> pkts = blockUpdatePackets(conn.sent);
+                    checkEq(Blocks.AIR.defaultBlockState(), pkts.get(shifted), "i954: shifted pos packet sent");
+                    checkEq(Blocks.SCAFFOLDING.defaultBlockState(), pkts.get(clicked), "i954: clicked pos packet sent");
+                    checkEq(1, invSync.initialCount, "i954: inventoryMenu resynced");
+                    checkEq(1, otherSync.initialCount, "i954: distinct containerMenu resynced");
+                    sp.containerMenu = invMenu;
+
+                    sp.connection = null;
+                    invSync.initialCount = 0;
+                    BlockPos ncPos = new BlockPos(1, 64, 4);
+                    BlockPlaceContext ncCtx = makeCtx(sl, sp, ncPos, Direction.UP, stack);
+                    check(!simulatePatchedPlace(cobbleItem, placeBlock, sl, ncCtx, ncCtx, cobble, sp, stack, null),
+                        "i954: null connection cancels safely");
+                    checkEq(0, invSync.initialCount, "i954: null connection skips sendAllDataToRemote");
+                    sp.connection = conn;
+
+                    BlockPos npPos = new BlockPos(2, 64, 4);
+                    BlockPlaceContext npCtx = makeCtx(sl, null, npPos, Direction.UP, stack);
+                    check(!simulatePatchedPlace(cobbleItem, placeBlock, sl, npCtx, npCtx, cobble, null, stack, null),
+                        "i954: null placer (dispenser) cancels safely");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(npPos), "i954: dispenser pos restored");
+                    checkEq(3, stack.getCount(), "i954: dispenser stack preserved");
+                }
+
+                // 11. Negative native trap code (-1) and allowed (0) do NOT cancel; nested early return preserves outer scope.
+                {
+                    placeRc[0] = -1;
+                    BlockPos tp = new BlockPos(3, 64, 4);
+                    ItemStack stack = new ItemStack(cobbleItem, 5);
+                    BlockPlaceContext ctx = makeCtx(sl, sp, tp, Direction.UP, stack);
+                    check(simulatePatchedPlace(cobbleItem, placeBlock, sl, ctx, ctx, cobble, sp, stack, null),
+                        "i954: negative trap -1 does not cancel placement");
+                    checkEq(cobble, sl.getBlockState(tp), "i954: block stays on trap -1");
+                    checkEq(4, stack.getCount(), "i954: stack consumed on trap -1");
+
+                    placeRc[0] = HostAbi.OUT_CANCEL_EVENT;
+                    BlockPos op = new BlockPos(4, 64, 4);
+                    BlockPlaceContext oCtx = makeCtx(sl, sp, op, Direction.UP, stack);
+                    check(!simulatePatchedPlace(cobbleItem, placeBlock, sl, oCtx, oCtx, cobble, sp, stack, () -> {
+                        // Nested early return (enter + exit without beforePlaceBlock) must keep outer scope alive.
+                        Mc264Adapter.onEnterBlockItemPlace();
+                        Mc264Adapter.onExitBlockItemPlace();
+                        check(Mc264Adapter.isCapturingBlockItemPlace(), "i954: nested early return keeps outer capture");
+                    }), "i954: outer placement still cancelled after nested early return");
+                    checkEq(Blocks.AIR.defaultBlockState(), sl.getBlockState(op), "i954: outer pos restored");
+                    check(!Mc264Adapter.isCapturingBlockItemPlace(), "i954: outer capture closed");
+                    check(!Mc264Adapter.isCurrentBlockItemPlaceCancelled(), "i954: no stale cancel latch");
+                }
+
+                // 12. placeBlock returning false (identical state) and direct setPlacedBy leave no leaked state.
+                {
+                    BlockPos same = new BlockPos(5, 64, 4);
+                    sl.blocks.put(same, cobble);
+                    ItemStack stack = new ItemStack(cobbleItem, 2);
+                    BlockPlaceContext ctx = makeCtx(sl, sp, same, Direction.UP, stack);
+                    check(!simulatePatchedPlace(cobbleItem, placeBlock, sl, ctx, ctx, cobble, sp, stack, null),
+                        "i954: placeBlock=false returns false");
+                    check(!Mc264Adapter.isCapturingBlockItemPlace(), "i954: placeBlock=false closes capture");
+
+                    // Direct setPlacedBy outside BlockItem.place does not leak a cancel latch.
+                    modCube.setPlacedBy(sl, new BlockPos(6, 64, 4), modCube.defaultBlockState(), sp, stack);
+                    check(!Mc264Adapter.isCurrentBlockItemPlaceCancelled(), "i954: direct setPlacedBy leaves no latch");
+                }
+
+                checkEq(0, breakCount[0], "i954: zero spurious EV_BLOCK_BREAK across all rollbacks");
+            } finally {
+                adapter.uninstall();
                 rt.shutdown();
             }
         }

@@ -395,6 +395,9 @@ public final class Mc264BlockOps {
         if (srv != null && !srv.isSameThread()) {
             return;
         }
+        if (rt.isInBlockPlaceRollback()) {
+            return;
+        }
         long pos64 = WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ());
         if (rt.isInPlayerDestroyScope(sl, pos64)) {
             return;

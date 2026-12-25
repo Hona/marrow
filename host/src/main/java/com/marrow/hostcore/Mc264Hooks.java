@@ -625,6 +625,18 @@ public final class Mc264Hooks {
             Hook.tail("setLoaded", "(Z)V",
                 ADAPTER, "onLevelChunkSetLoaded", "(Lnet/minecraft/world/level/chunk/LevelChunk;Z)V",
                 Arg.THIS, Arg.iload(1)),
+            // Snapshot the pre-change state while a server BlockItem.place is capturing for
+            // potential HOOK_BLOCK_PLACE rollback (single volatile-int fast path otherwise).
+            Hook.beforeInvoke(
+                "setBlockState",
+                "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Lnet/minecraft/world/level/block/state/BlockState;",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/chunk/LevelChunkSection",
+                    "setBlockState",
+                    "(IIILnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/block/state/BlockState;"),
+                ADAPTER, "onBeforeLevelChunkSetBlock",
+                "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2)),
             // Right after the section itself changed, before neighbours and entities can react to it.
             Hook.afterInvoke(
                 "setBlockState",
@@ -1893,8 +1905,29 @@ public final class Mc264Hooks {
                 Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.iload(4), Arg.iload(5))
         )),
         Map.entry(CLS_BLOCK_ITEM, List.of(
+            // Bracket BlockItem.place 1:1 so pre-place snapshots stay balanced across early
+            // returns, nested placements, cancellations, and escaping exceptions.
+            Hook.head(
+                "place",
+                "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;",
+                ADAPTER, "onEnterBlockItemPlace",
+                "()V"),
+            // Capture pre-placement states using the updated BlockPlaceContext (local 2, e.g.
+            // ScaffoldingBlockItem) and resolved placementState (local 3) right before placeBlock.
+            Hook.beforeInvoke(
+                "place",
+                "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;",
+                InvokeMatch.first(
+                    CLS_BLOCK_ITEM,
+                    "placeBlock",
+                    "(Lnet/minecraft/world/item/context/BlockPlaceContext;Lnet/minecraft/world/level/block/state/BlockState;)Z"),
+                ADAPTER, "onBeforeBlockItemPlaceBlock",
+                "(Lnet/minecraft/world/item/BlockItem;Lnet/minecraft/world/item/context/BlockPlaceContext;Lnet/minecraft/world/level/block/state/BlockState;)V",
+                Arg.THIS, Arg.aload(2), Arg.aload(3)),
             // Dispatch zero-tax HOOK_BLOCK_PLACE for vanilla block placements right after
-            // Block.setPlacedBy (after block-state/block-entity tag application, before consume).
+            // Block.setPlacedBy (after block-state/block-entity tag application, before consume),
+            // and roll back captured block changes when a vanilla or MarrowBlock placement is
+            // cancelled (paired with patchBlockItemPlaceCancel returning InteractionResult.FAIL).
             Hook.redirectInvoke(
                 "place",
                 "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;",
@@ -1904,7 +1937,12 @@ public final class Mc264Hooks {
                     "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;)V"),
                 ADAPTER, "onBlockItemSetPlacedBy",
                 "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/context/BlockPlaceContext;)V",
-                Arg.aload(1))
+                Arg.aload(1)),
+            Hook.exit(
+                "place",
+                "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;",
+                ADAPTER, "onExitBlockItemPlace",
+                "()V")
         )),
         Map.entry(CLS_SERVER_MAIN, List.of(GAME_SHUTDOWN_HOOK)),
         Map.entry(CLS_DEDICATED_SERVER, List.of(
@@ -4361,7 +4399,21 @@ public final class Mc264Hooks {
         if (hooks.isEmpty()) {
             return null;
         }
-        byte[] patched = ClassFileHooker.apply(classBytes, hooks, List.of(), resolver);
+        byte[] hookInput = classBytes;
+        boolean prePatched = false;
+        if (CLS_BLOCK_ITEM.equals(internalName)) {
+            // Insert the cancelled early-return before ClassFileHooker.apply so the FINALLY hook
+            // (onExitBlockItemPlace) wraps the new areturn identically to vanilla return paths.
+            byte[] next = patchBlockItemPlaceCancel(classBytes, resolver);
+            if (next != null) {
+                hookInput = next;
+                prePatched = true;
+            }
+        }
+        byte[] patched = ClassFileHooker.apply(hookInput, hooks, List.of(), resolver);
+        if (patched == null && prePatched) {
+            patched = hookInput;
+        }
         if (CLS_LIVING_ENTITY.equals(internalName)) {
             byte[] base = patched != null ? patched : classBytes;
             byte[] next = patchLivingEntityEffectsAndTraits(base, resolver);
@@ -5069,6 +5121,56 @@ public final class Mc264Hooks {
         byte[] step1 = cf.transformClass(model, createResultXform);
         byte[] step2 = cf.transformClass(cf.parse(step1), setItemNameXform);
         return cf.transformClass(cf.parse(step2), mayPickupXform);
+    }
+
+    /**
+     * Inserts an early {@code return InteractionResult.FAIL} immediately after
+     * {@code Block.setPlacedBy} inside {@code BlockItem.place(BlockPlaceContext)} when
+     * {@code Mc264Adapter.isCurrentBlockItemPlaceCancelled()} returns {@code true}, skipping
+     * {@code CriteriaTriggers.PLACED_BLOCK}, placement sound, {@code GameEvent.BLOCK_PLACE}, and
+     * {@code ItemStack.consume}. Applied before {@link ClassFileHooker#apply} so
+     * {@code onBlockItemSetPlacedBy} and {@code onExitBlockItemPlace} wrap the new return path.
+     */
+    static byte[] patchBlockItemPlaceCancel(byte[] classBytes, ClassHierarchyResolver resolver) {
+        String placeDesc = "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;";
+        String setPlacedByDesc = "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;)V";
+        if (methodCalls(classBytes, "place", placeDesc, ADAPTER, "isCurrentBlockItemPlaceCancelled")) {
+            return null;
+        }
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        requireMethod(model, "place", placeDesc);
+        var cdAdapter = java.lang.constant.ClassDesc.ofInternalName(ADAPTER);
+        var mtdCancelled = java.lang.constant.MethodTypeDesc.ofDescriptor("()Z");
+        var cdResult = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/InteractionResult");
+        var cdFail = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/InteractionResult$Fail");
+        boolean[] matched = new boolean[1];
+        byte[] out = cf.transformClass(model, java.lang.classfile.ClassTransform.transformingMethodBodies(
+            mm -> "place".equals(mm.methodName().stringValue())
+                && placeDesc.equals(mm.methodType().stringValue()),
+            (cb, ce) -> {
+                cb.with(ce);
+                if (!matched[0]
+                    && ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                    && "net/minecraft/world/level/block/Block".equals(inv.owner().asInternalName())
+                    && "setPlacedBy".equals(inv.name().stringValue())
+                    && setPlacedByDesc.equals(inv.type().stringValue())) {
+                    var cont = cb.newLabel();
+                    cb.invokestatic(cdAdapter, "isCurrentBlockItemPlaceCancelled", mtdCancelled);
+                    cb.ifeq(cont);
+                    cb.getstatic(cdResult, "FAIL", cdFail);
+                    cb.areturn();
+                    cb.labelBinding(cont);
+                    matched[0] = true;
+                }
+            }
+        ));
+        if (!matched[0]) {
+            throw new IllegalArgumentException("Missing Block.setPlacedBy call inside BlockItem.place");
+        }
+        return out;
     }
 
     /**

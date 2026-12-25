@@ -409,7 +409,7 @@ public final class MarrowBlockBases {
         return false;
     }
 
-    static void firePlaced(
+    static boolean firePlaced(
         HostCoreRuntime runtime,
         Block self,
         BlockState state,
@@ -420,14 +420,19 @@ public final class MarrowBlockBases {
     ) {
         int face = MarrowBlock.resolvePlacedFace(state);
         if (runtime == null) {
-            return;
+            return false;
+        }
+        boolean clientSide = level.isClientSide();
+        if (!clientSide) {
+            Mc264Adapter.freezeBlockItemPlaceCapture(level, pos);
         }
         int flags = (placer instanceof Player p && p.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
-        runtime.onBlockEvent(
-            level.isClientSide(),
+        long actorId = placer != null ? placer.getId() : 0L;
+        int rc = runtime.onBlockEvent(
+            clientSide,
             false,
             HostAbi.EV_BLOCK_PLACE,
-            placer != null ? placer.getId() : 0L,
+            actorId,
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
             face,
@@ -437,6 +442,9 @@ public final class MarrowBlockBases {
             stack,
             flags
         );
+        return !clientSide
+            && HostCoreRuntime.isEventCancelled(rc)
+            && Mc264Adapter.markBlockItemPlaceCancelled(level, pos, actorId);
     }
 
     static void firePlayerBreak(
@@ -498,11 +506,13 @@ public final class MarrowBlockBases {
         }
         // LevelChunk.setBlockState invokes affectNeighborsAfterRemoval before markUnsaved.
         Mc264Adapter.markServerSectionDirty(level, pos);
-        runtime.onBlockEvent(
-            false, true, HostAbi.EV_BLOCK_BREAK, 0L,
-            Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ(),
-            0, self, 0, false, ItemStack.EMPTY
-        );
+        if (!runtime.isInBlockPlaceRollback()) {
+            runtime.onBlockEvent(
+                false, true, HostAbi.EV_BLOCK_BREAK, 0L,
+                Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ(),
+                0, self, 0, false, ItemStack.EMPTY
+            );
+        }
     }
 
     static void fireNeighbor(HostCoreRuntime runtime, Block self, Level level, BlockPos pos) {
@@ -1019,7 +1029,9 @@ public final class MarrowBlockBases {
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
             applyDefaultSignColorOnPlacedBy(l, p, pl, st, defaultTextColor);
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+            if (!firePlaced(runtime, this, s, l, p, pl, st) && l.getBlockState(p).is(this)) {
+                super.setPlacedBy(l, p, s, pl, st);
+            }
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
             firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
@@ -1046,7 +1058,9 @@ public final class MarrowBlockBases {
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
             applyDefaultSignColorOnPlacedBy(l, p, pl, st, defaultTextColor);
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+            if (!firePlaced(runtime, this, s, l, p, pl, st) && l.getBlockState(p).is(this)) {
+                super.setPlacedBy(l, p, s, pl, st);
+            }
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
             firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
@@ -1076,7 +1090,9 @@ public final class MarrowBlockBases {
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
             applyDefaultSignColorOnPlacedBy(l, p, pl, st, defaultTextColor);
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+            if (!firePlaced(runtime, this, s, l, p, pl, st) && l.getBlockState(p).is(this)) {
+                super.setPlacedBy(l, p, s, pl, st);
+            }
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
             firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
@@ -1103,7 +1119,9 @@ public final class MarrowBlockBases {
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
             applyDefaultSignColorOnPlacedBy(l, p, pl, st, defaultTextColor);
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+            if (!firePlaced(runtime, this, s, l, p, pl, st) && l.getBlockState(p).is(this)) {
+                super.setPlacedBy(l, p, s, pl, st);
+            }
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
             firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);

@@ -1500,7 +1500,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             }
             // Emit EV_BLOCK_PLACE for non-player placements (/setblock, /fill, /clone, structures,
             // pistons, WorldWrite.set_block); MarrowBlockItem.place fires setPlacedBy with the real placer.
-            if ((oldState == null || !oldState.is(this)) && !MarrowBlockItem.isInsideBlockItemPlace()) {
+            if ((oldState == null || !oldState.is(this))
+                && !MarrowBlockItem.isInsideBlockItemPlace()
+                && !Mc264Adapter.isCapturingBlockItemPlace()
+                && !runtime.isInBlockPlaceRollback()) {
                 // LevelChunk.setBlockState invokes onPlace before markUnsaved/onLevelChunkBlockChanged.
                 Mc264Adapter.markServerSectionDirty(level, pos);
                 runtime.onBlockEvent(
@@ -1646,12 +1649,17 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         if (runtime == null) {
             return;
         }
+        boolean clientSide = level.isClientSide();
+        if (!clientSide) {
+            Mc264Adapter.freezeBlockItemPlaceCapture(level, pos);
+        }
         int flags = (placer instanceof Player p && p.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
-        runtime.onBlockEvent(
-            level.isClientSide(),
+        long actorId = placer != null ? placer.getId() : 0L;
+        int rc = runtime.onBlockEvent(
+            clientSide,
             false,
             HostAbi.EV_BLOCK_PLACE,
-            placer != null ? placer.getId() : 0L,
+            actorId,
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
             face,
@@ -1661,6 +1669,37 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             stack,
             flags
         );
+        if (!clientSide && HostCoreRuntime.isEventCancelled(rc)) {
+            Mc264Adapter.markBlockItemPlaceCancelled(level, pos, actorId);
+        }
+    }
+
+    /**
+     * Clears per-position host state when a cancelled {@link HostAbi#EV_BLOCK_PLACE} restores the
+     * previous block with {@link Mc264Adapter#BLOCK_PLACE_ROLLBACK_FLAGS} (which skips
+     * {@link #affectNeighborsAfterRemoval} and must not emit {@link HostAbi#EV_BLOCK_BREAK}).
+     */
+    void clearHostStateOnRollback(ServerLevel level, BlockPos pos) {
+        if (runtime == null || level == null || pos == null) {
+            return;
+        }
+        int dim = Mc264Adapter.dimensionId(level);
+        int x = pos.getX();
+        int y = pos.getY();
+        int z = pos.getZ();
+        boolean hadEmittedRedstone = runtime.setEmittedRedstoneSided(dim, x, y, z, 0L) != 0L;
+        runtime.setEmittedComparator(dim, x, y, z, 0);
+        runtime.setPosMiningOverride(dim, x, y, z, null);
+        Mc264BlockExtras.clearImitate(dim, pos);
+        Mc264CollisionPolicy.clearPos(level, dim, pos);
+        Mc264Adapter.onMarrowBlockRemoved(level, pos);
+        if (runtime.isWorldReadActive()) {
+            if (hadEmittedRedstone) {
+                runtime.publishRedstoneSignal(dim, x, y, z, 0);
+            } else {
+                runtime.publishRedstoneSignalIfChanged(dim, x, y, z, 0);
+            }
+        }
     }
 
     @Override
@@ -1744,19 +1783,21 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             }
             // LevelChunk.setBlockState invokes affectNeighborsAfterRemoval before markUnsaved.
             Mc264Adapter.markServerSectionDirty(level, pos);
-            runtime.onBlockEvent(
-                false,
-                true,
-                HostAbi.EV_BLOCK_BREAK,
-                0L,
-                dim,
-                pos.getX(), pos.getY(), pos.getZ(),
-                0,
-                state != null ? state : this,
-                0,
-                false,
-                ItemStack.EMPTY
-            );
+            if (!runtime.isInBlockPlaceRollback()) {
+                runtime.onBlockEvent(
+                    false,
+                    true,
+                    HostAbi.EV_BLOCK_BREAK,
+                    0L,
+                    dim,
+                    pos.getX(), pos.getY(), pos.getZ(),
+                    0,
+                    state != null ? state : this,
+                    0,
+                    false,
+                    ItemStack.EMPTY
+                );
+            }
         }
     }
 
