@@ -499,6 +499,705 @@ function parseSide(cur: Cursor): RegistryModSide {
   );
 }
 
+function parseBool(cur: Cursor, key: string, fieldLine: number): boolean {
+  const word = cur.readIdent();
+  if (word !== "true" && word !== "false") {
+    throw new ParseError(
+      `invalid ${key} value at line ${fieldLine} (expected true or false)`,
+      fieldLine
+    );
+  }
+  return word === "true";
+}
+
+// Mirrors packages/core/manifest/parser.blood, client_cfg.blood, and commands.blood.
+const VALID_MANIFEST_BADGES = new Set(["library", "deprecated", "modpack"]);
+const MCFG_MAX_KEYS_PER_MOD = 1024;
+const MCFG_MAX_KEY_BYTES = 1024;
+const MCFG_MAX_KEY_DEPTH = 64;
+const MCFG_MOD_ID_RE = /^[a-z0-9_-]{1,64}$/;
+const MCFG_WINDOWS_RESERVED = new Set([
+  "con", "prn", "aux", "nul",
+  "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+  "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]);
+const MCFG_SHARED_EPHEMERAL_KEYS = new Set([
+  "jei.open_category",
+  "jei.show_recipes",
+  "jei.show_uses",
+  "jei.search",
+]);
+const MCFG_JEI_EPHEMERAL_KEYS = new Set([
+  "open_category",
+  "show_recipes",
+  "show_uses",
+  "search",
+]);
+const UTF8_ENCODER = new TextEncoder();
+
+const MCMD_MAX_NODES = 2048;
+const MCMD_MAX_DEPTH = 16;
+const MCMD_MAX_ALIASES = 16;
+const MCMD_MAX_SUGGESTIONS = 128;
+const MCMD_TOKEN_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
+const COMMAND_ARG_KINDS = new Map<string, string>([
+  ["Bool", "Bool"],
+  ["Int", "Int"],
+  ["Long", "Long"],
+  ["Float", "Float"],
+  ["Double", "Double"],
+  ["Word", "Word"],
+  ["String", "String"],
+  ["Quoted", "String"],
+  ["Greedy", "Greedy"],
+  ["Ident", "Ident"],
+  ["BlockPos", "BlockPos"],
+  ["Vec3", "Vec3"],
+  ["Player", "Player"],
+  ["Players", "Players"],
+  ["Entity", "Entity"],
+  ["Entities", "Entities"],
+  ["Selector", "Entities"],
+  ["Uuid", "Uuid"],
+]);
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+const U32_MAX = 0xffff_ffffn;
+const I64_MAX = 9223372036854775807n;
+const I64_MIN_ABS = 9223372036854775808n;
+const I64_DIV10 = 922337203685477580n;
+
+function isValidMcfgModId(modId: string): boolean {
+  return modId !== "marrow" && MCFG_MOD_ID_RE.test(modId) && !MCFG_WINDOWS_RESERVED.has(modId);
+}
+
+function isValidClientCfgKey(key: string): boolean {
+  const raw = UTF8_ENCODER.encode(key);
+  const n = raw.length;
+  if (n === 0 || n > MCFG_MAX_KEY_BYTES) return false;
+  if (n >= 2 && raw[0] === 0x5f && raw[1] === 0x5f) return false;
+  if (MCFG_SHARED_EPHEMERAL_KEYS.has(key)) return false;
+  if (raw[0] === 0x2e || raw[n - 1] === 0x2e) return false;
+  let prevDot = false;
+  let depth = 1;
+  for (let i = 0; i < n; i++) {
+    const c = raw[i];
+    if (c <= 0x20 || c === 0x7f) return false;
+    if (c === 0xef && i + 2 < n && raw[i + 1] === 0xbb && raw[i + 2] === 0xbf) return false;
+    if (
+      c === 0x3d || // =
+      c === 0x3a || // :
+      c === 0x22 || // "
+      c === 0x5b || // [
+      c === 0x5d || // ]
+      c === 0x5c || // \
+      c === 0x23 || // #
+      c === 0x3b    // ;
+    ) {
+      return false;
+    }
+    if (c === 0x2f && i + 1 < n && raw[i + 1] === 0x2f) return false;
+    if (c === 0x2e) {
+      if (prevDot) return false;
+      depth++;
+      if (depth > MCFG_MAX_KEY_DEPTH) return false;
+      prevDot = true;
+    } else {
+      prevDot = false;
+    }
+  }
+  return true;
+}
+
+function isValidClientCfgKeyForMod(modId: string, key: string): boolean {
+  if (!isValidClientCfgKey(key)) return false;
+  if (modId === "jei" && MCFG_JEI_EPHEMERAL_KEYS.has(key)) return false;
+  return true;
+}
+
+function parseClientConfig(cur: Cursor, fieldLine: number): string[] {
+  const raw = parseStrList(cur);
+  if (raw.length > MCFG_MAX_KEYS_PER_MOD) {
+    throw new ParseError(
+      `client_config exceeds maximum of ${MCFG_MAX_KEYS_PER_MOD} keys at line ${fieldLine}`,
+      fieldLine
+    );
+  }
+  const seen = new Set<string>();
+  for (const k of raw) {
+    if (!isValidClientCfgKey(k)) {
+      throw new ParseError(
+        `invalid client_config key '${k}' at line ${fieldLine} (expected unprefixed non-ephemeral .bcfg key)`,
+        fieldLine
+      );
+    }
+    if (seen.has(k)) {
+      throw new ParseError(`duplicate client_config key '${k}' at line ${fieldLine}`, fieldLine);
+    }
+    seen.add(k);
+  }
+  return raw;
+}
+
+function parseBadgesList(cur: Cursor): string[] {
+  const startLine = cur.line;
+  const raw = parseStrList(cur);
+  for (const badge of raw) {
+    if (!VALID_MANIFEST_BADGES.has(badge)) {
+      throw new ParseError(
+        `unknown badge '${badge}' at line ${startLine} (valid: library, deprecated, modpack)`,
+        startLine
+      );
+    }
+  }
+  return raw;
+}
+
+function parseParentStruct(cur: Cursor): void {
+  const pLine = cur.line;
+  const head = cur.readIdent();
+  if (head !== "Parent") {
+    throw new ParseError(
+      `unexpected parent entry '${head}' at line ${pLine} (expected Parent { ... } or quoted id)`,
+      pLine
+    );
+  }
+  cur.skipTrivia();
+  cur.expect("{");
+  let id = "";
+  const seen = new Set<string>();
+  while (true) {
+    cur.skipTrivia();
+    if (cur.eof) throw new ParseError(`unterminated Parent block at line ${cur.line}`, cur.line);
+    if (cur.peek() === "}") {
+      cur.pos++;
+      break;
+    }
+    const kLine = cur.line;
+    const k = cur.readIdent();
+    if (!k) throw new ParseError(`expected Parent field name at line ${kLine}`, kLine);
+    cur.skipTrivia();
+    cur.expect(":");
+    cur.skipTrivia();
+    if (seen.has(k)) throw new ParseError(`duplicate Parent field '${k}' at line ${kLine}`, kLine);
+    if (k === "id") {
+      id = cur.readString();
+    } else if (k === "name" || k === "description" || k === "icon") {
+      cur.readString();
+    } else if (k === "badges") {
+      parseBadgesList(cur);
+    } else {
+      throw new ParseError(
+        `unknown Parent field '${k}' at line ${kLine} (valid: id, name, description, icon, badges)`,
+        kLine
+      );
+    }
+    seen.add(k);
+    cur.consumeOptComma();
+  }
+  if (!seen.has("id") || !id) {
+    throw new ParseError(`missing required Parent field 'id' at line ${pLine}`, pLine);
+  }
+  if (!isSafePkgId(id)) {
+    throw new ParseError(`invalid parent id '${id}' at line ${pLine}`, pLine);
+  }
+}
+
+function parseLinksList(cur: Cursor): void {
+  cur.expect("[");
+  while (true) {
+    cur.skipTrivia();
+    if (cur.eof) throw new ParseError(`unterminated links list at line ${cur.line}`, cur.line);
+    const ch = cur.peek();
+    if (ch === "]") {
+      cur.pos++;
+      return;
+    }
+    const itemLine = cur.line;
+    if (ch === "(") {
+      cur.pos++;
+      cur.skipTrivia();
+      const lk = cur.readString();
+      cur.skipTrivia();
+      cur.expect(",");
+      cur.skipTrivia();
+      const lu = cur.readString();
+      cur.consumeOptComma();
+      cur.skipTrivia();
+      cur.expect(")");
+      if (!lk || !lu) {
+        throw new ParseError(`empty link key or url at line ${itemLine}`, itemLine);
+      }
+    } else {
+      if (ch !== "{") {
+        const head = cur.readIdent();
+        if (head !== "Link") {
+          throw new ParseError(
+            `unexpected link entry '${head}' at line ${itemLine} (expected Link { key, url } or ("key", "url"))`,
+            itemLine
+          );
+        }
+        cur.skipTrivia();
+      }
+      cur.expect("{");
+      let lk = "";
+      let lu = "";
+      const seen = new Set<string>();
+      while (true) {
+        cur.skipTrivia();
+        if (cur.eof) throw new ParseError(`unterminated Link block at line ${cur.line}`, cur.line);
+        if (cur.peek() === "}") {
+          cur.pos++;
+          break;
+        }
+        const kLine = cur.line;
+        const k = cur.readIdent();
+        if (!k) throw new ParseError(`expected Link field name at line ${kLine}`, kLine);
+        cur.skipTrivia();
+        cur.expect(":");
+        cur.skipTrivia();
+        if (seen.has(k)) throw new ParseError(`duplicate Link field '${k}' at line ${kLine}`, kLine);
+        if (k === "key") {
+          lk = cur.readString();
+        } else if (k === "url") {
+          lu = cur.readString();
+        } else {
+          throw new ParseError(`unknown Link field '${k}' at line ${kLine} (valid: key, url)`, kLine);
+        }
+        seen.add(k);
+        cur.consumeOptComma();
+      }
+      if (!seen.has("key") || !lk || !seen.has("url") || !lu) {
+        throw new ParseError(`Link requires non-empty 'key' and 'url' at line ${itemLine}`, itemLine);
+      }
+    }
+    cur.consumeOptComma();
+  }
+}
+
+function parseCreditsList(cur: Cursor): void {
+  cur.expect("[");
+  while (true) {
+    cur.skipTrivia();
+    if (cur.eof) throw new ParseError(`unterminated contributors list at line ${cur.line}`, cur.line);
+    const ch = cur.peek();
+    if (ch === "]") {
+      cur.pos++;
+      return;
+    }
+    const itemLine = cur.line;
+    if (ch === '"') {
+      const nm = cur.readString();
+      if (!nm) throw new ParseError(`empty contributor name at line ${itemLine}`, itemLine);
+    } else {
+      if (ch !== "{") {
+        const head = cur.readIdent();
+        if (head !== "Credit") {
+          throw new ParseError(
+            `unexpected contributor entry '${head}' at line ${itemLine} (expected Credit { ... } or quoted name)`,
+            itemLine
+          );
+        }
+        cur.skipTrivia();
+      }
+      cur.expect("{");
+      let nm = "";
+      const seen = new Set<string>();
+      while (true) {
+        cur.skipTrivia();
+        if (cur.eof) throw new ParseError(`unterminated Credit block at line ${cur.line}`, cur.line);
+        if (cur.peek() === "}") {
+          cur.pos++;
+          break;
+        }
+        const kLine = cur.line;
+        const k = cur.readIdent();
+        if (!k) throw new ParseError(`expected Credit field name at line ${kLine}`, kLine);
+        cur.skipTrivia();
+        cur.expect(":");
+        cur.skipTrivia();
+        if (seen.has(k)) throw new ParseError(`duplicate Credit field '${k}' at line ${kLine}`, kLine);
+        if (k === "name") {
+          nm = cur.readString();
+        } else if (k === "role" || k === "email" || k === "homepage") {
+          cur.readString();
+        } else {
+          throw new ParseError(
+            `unknown Credit field '${k}' at line ${kLine} (valid: name, role, email, homepage)`,
+            kLine
+          );
+        }
+        seen.add(k);
+        cur.consumeOptComma();
+      }
+      if (!seen.has("name") || !nm) {
+        throw new ParseError(`missing required Credit field 'name' at line ${itemLine}`, itemLine);
+      }
+    }
+    cur.consumeOptComma();
+  }
+}
+
+function hexNibble(code: number): number {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
+  if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10;
+  return -1;
+}
+
+function readU64Lit(cur: Cursor, line: number): bigint {
+  const { src } = cur;
+  const n = src.length;
+  if (cur.pos >= n) throw new ParseError(`expected integer literal at line ${line}`, line);
+  let val = 0n;
+  let digits = 0;
+  if (src[cur.pos] === "0" && cur.pos + 1 < n && (src[cur.pos + 1] === "x" || src[cur.pos + 1] === "X")) {
+    cur.pos += 2;
+    while (cur.pos < n) {
+      const c = src.charCodeAt(cur.pos);
+      if (c === 0x5f) {
+        if (digits === 0) throw new ParseError(`invalid integer literal at line ${line}`, line);
+        cur.pos++;
+      } else {
+        const d = hexNibble(c);
+        if (d < 0) break;
+        val = (val << 4n) | BigInt(d);
+        if (val > U64_MAX) throw new ParseError(`integer literal overflow at line ${line}`, line);
+        digits++;
+        cur.pos++;
+      }
+    }
+  } else {
+    while (cur.pos < n) {
+      const c = src.charCodeAt(cur.pos);
+      if (c === 0x5f) {
+        if (digits === 0) throw new ParseError(`invalid integer literal at line ${line}`, line);
+        cur.pos++;
+      } else if (c >= 0x30 && c <= 0x39) {
+        val = val * 10n + BigInt(c - 0x30);
+        if (val > U64_MAX) throw new ParseError(`integer literal overflow at line ${line}`, line);
+        digits++;
+        cur.pos++;
+      } else {
+        break;
+      }
+    }
+  }
+  if (digits === 0) throw new ParseError(`expected integer literal at line ${line}`, line);
+  if (cur.pos < n && isIdentStart(src.charCodeAt(cur.pos))) {
+    const suffix = cur.readIdent();
+    if (suffix === "u32") {
+      if (val > U32_MAX) throw new ParseError(`u32 literal overflow at line ${line}`, line);
+    } else if (suffix !== "u64") {
+      throw new ParseError(`invalid integer suffix '${suffix}' at line ${line}`, line);
+    }
+  }
+  return val;
+}
+
+function parseCmdNumber(cur: Cursor, line: number): { iv: bigint; fv: number } {
+  const { src } = cur;
+  const n = src.length;
+  let neg = false;
+  if (cur.pos < n && src[cur.pos] === "-") {
+    neg = true;
+    cur.pos++;
+  }
+  let intPart = 0n;
+  let digits = 0;
+  while (cur.pos < n) {
+    const c = src.charCodeAt(cur.pos);
+    if (c >= 0x30 && c <= 0x39) {
+      if (intPart > I64_DIV10) throw new ParseError(`number literal overflow at line ${line}`, line);
+      intPart = intPart * 10n + BigInt(c - 0x30);
+      digits++;
+      cur.pos++;
+    } else {
+      break;
+    }
+  }
+  if (digits === 0) throw new ParseError(`expected number literal at line ${line}`, line);
+  let frac = 0;
+  if (cur.pos < n && src[cur.pos] === ".") {
+    cur.pos++;
+    let scale = 0.1;
+    let fdig = 0;
+    while (cur.pos < n) {
+      const c = src.charCodeAt(cur.pos);
+      if (c >= 0x30 && c <= 0x39) {
+        frac += (c - 0x30) * scale;
+        scale *= 0.1;
+        fdig++;
+        cur.pos++;
+      } else {
+        break;
+      }
+    }
+    if (fdig === 0) throw new ParseError(`expected fractional digits at line ${line}`, line);
+  }
+  if (neg ? intPart > I64_MIN_ABS : intPart > I64_MAX) {
+    throw new ParseError(`number literal overflow at line ${line}`, line);
+  }
+  const iv = neg ? -intPart : intPart;
+  const fvAbs = Number(intPart) + frac;
+  return { iv, fv: neg ? -fvAbs : fvAbs };
+}
+
+interface ParsedCommandNode {
+  parent: number;
+  name: string;
+  kind: string;
+  permLevel: number;
+  hasMin: boolean;
+  hasMax: boolean;
+  minI64: bigint;
+  maxI64: bigint;
+  minF64: number;
+  maxF64: number;
+  suggestionCount: number;
+}
+
+interface ParsedCommandSpec {
+  side: RegistryModSide;
+  explicitSide: boolean;
+  aliases: string[];
+  nodes: ParsedCommandNode[];
+  line: number;
+}
+
+function makeCommandNode(parent: number, name: string, kind: string): ParsedCommandNode {
+  return {
+    parent,
+    name,
+    kind,
+    permLevel: 0,
+    hasMin: false,
+    hasMax: false,
+    minI64: 0n,
+    maxI64: 0n,
+    minF64: 0,
+    maxF64: 0,
+    suggestionCount: 0,
+  };
+}
+
+function isReservedCommandRoot(name: string): boolean {
+  return name === "mod" || name === "marrow";
+}
+
+function parseCmdChildren(
+  cur: Cursor,
+  parentIdx: number,
+  depth: number,
+  nodes: ParsedCommandNode[]
+): void {
+  if (depth > MCMD_MAX_DEPTH) {
+    throw new ParseError(`command tree exceeds max depth ${MCMD_MAX_DEPTH} at line ${cur.line}`, cur.line);
+  }
+  cur.expect("[");
+  while (true) {
+    cur.skipTrivia();
+    if (cur.eof) throw new ParseError(`unterminated command children list at line ${cur.line}`, cur.line);
+    const ch = cur.peek();
+    if (ch === "]") {
+      cur.pos++;
+      return;
+    }
+    if (nodes.length >= MCMD_MAX_NODES) {
+      throw new ParseError(
+        `command tree exceeds max node count ${MCMD_MAX_NODES} at line ${cur.line}`,
+        cur.line
+      );
+    }
+    const itemLine = cur.line;
+    if (ch === '"') {
+      const nm = cur.readString();
+      if (!MCMD_TOKEN_RE.test(nm)) {
+        throw new ParseError(`invalid command literal '${nm}' at line ${itemLine}`, itemLine);
+      }
+      nodes.push(makeCommandNode(parentIdx, nm, "Literal"));
+    } else {
+      const head = cur.readIdent();
+      if (head !== "Literal" && head !== "Arg") {
+        throw new ParseError(
+          `unexpected command child '${head}' at line ${itemLine} (expected Literal, Arg, or quoted literal)`,
+          itemLine
+        );
+      }
+      const isArg = head === "Arg";
+      cur.skipTrivia();
+      cur.expect("{");
+      const myIdx = nodes.length;
+      const node = makeCommandNode(parentIdx, "", isArg ? "Word" : "Literal");
+      nodes.push(node);
+      const seen = new Set<string>();
+      while (true) {
+        cur.skipTrivia();
+        if (cur.eof) throw new ParseError(`unterminated ${head} block at line ${cur.line}`, cur.line);
+        if (cur.peek() === "}") {
+          cur.pos++;
+          break;
+        }
+        const kLine = cur.line;
+        const k = cur.readIdent();
+        if (!k) throw new ParseError(`expected ${head} field name at line ${kLine}`, kLine);
+        cur.skipTrivia();
+        cur.expect(":");
+        cur.skipTrivia();
+        if (seen.has(k)) throw new ParseError(`duplicate ${head} field '${k}' at line ${kLine}`, kLine);
+        if (k === "name") {
+          node.name = cur.readString();
+        } else if (k === "kind" && isArg) {
+          const v = cur.readDotVariant();
+          if (v === "Literal") {
+            throw new ParseError(`use Literal { ... } instead of Arg kind: .Literal at line ${kLine}`, kLine);
+          }
+          const mapped = COMMAND_ARG_KINDS.get(v);
+          if (!mapped) throw new ParseError(`unknown Arg kind '.${v}' at line ${kLine}`, kLine);
+          node.kind = mapped;
+        } else if (k === "perm_level") {
+          const pv = readU64Lit(cur, kLine);
+          if (pv > 4n) throw new ParseError(`perm_level must be 0..=4 at line ${kLine}`, kLine);
+          node.permLevel = Number(pv);
+        } else if (k === "executable") {
+          parseBool(cur, "executable", kLine);
+        } else if (k === "min" && isArg) {
+          const num = parseCmdNumber(cur, kLine);
+          node.hasMin = true;
+          node.minI64 = num.iv;
+          node.minF64 = num.fv;
+        } else if (k === "max" && isArg) {
+          const num = parseCmdNumber(cur, kLine);
+          node.hasMax = true;
+          node.maxI64 = num.iv;
+          node.maxF64 = num.fv;
+        } else if (k === "suggestions" && isArg) {
+          node.suggestionCount = parseStrList(cur).length;
+        } else if (k === "children") {
+          parseCmdChildren(cur, myIdx, depth + 1, nodes);
+        } else {
+          throw new ParseError(`unknown ${head} field '${k}' at line ${kLine}`, kLine);
+        }
+        seen.add(k);
+        cur.consumeOptComma();
+      }
+      if (!seen.has("name") || !MCMD_TOKEN_RE.test(node.name)) {
+        throw new ParseError(`missing or invalid ${head} 'name' at line ${itemLine}`, itemLine);
+      }
+    }
+    cur.consumeOptComma();
+  }
+}
+
+function parseCommandsList(cur: Cursor): ParsedCommandSpec[] {
+  cur.expect("[");
+  const out: ParsedCommandSpec[] = [];
+  while (true) {
+    cur.skipTrivia();
+    if (cur.eof) throw new ParseError(`unterminated commands list at line ${cur.line}`, cur.line);
+    if (cur.peek() === "]") {
+      cur.pos++;
+      return out;
+    }
+    const cLine = cur.line;
+    const head = cur.readIdent();
+    if (head !== "Command") {
+      throw new ParseError(
+        `unexpected commands entry '${head}' at line ${cLine} (expected Command { ... })`,
+        cLine
+      );
+    }
+    cur.skipTrivia();
+    cur.expect("{");
+    const root = makeCommandNode(-1, "", "Literal");
+    const nodes: ParsedCommandNode[] = [root];
+    let aliases: string[] = [];
+    let cside: RegistryModSide = "server";
+    const seen = new Set<string>();
+    while (true) {
+      cur.skipTrivia();
+      if (cur.eof) throw new ParseError(`unterminated Command block at line ${cur.line}`, cur.line);
+      if (cur.peek() === "}") {
+        cur.pos++;
+        break;
+      }
+      const kLine = cur.line;
+      const k = cur.readIdent();
+      if (!k) throw new ParseError(`expected Command field name at line ${kLine}`, kLine);
+      cur.skipTrivia();
+      cur.expect(":");
+      cur.skipTrivia();
+      if (seen.has(k)) throw new ParseError(`duplicate Command field '${k}' at line ${kLine}`, kLine);
+      if (k === "name") {
+        root.name = cur.readString();
+      } else if (k === "aliases") {
+        aliases = parseStrList(cur);
+      } else if (k === "side") {
+        cside = parseSide(cur);
+        if (cside === "both") {
+          throw new ParseError(
+            `Command side must be .Server or .Client (not .Both) at line ${kLine}`,
+            kLine
+          );
+        }
+      } else if (k === "perm_level") {
+        const pv = readU64Lit(cur, kLine);
+        if (pv > 4n) throw new ParseError(`perm_level must be 0..=4 at line ${kLine}`, kLine);
+        root.permLevel = Number(pv);
+      } else if (k === "executable") {
+        parseBool(cur, "executable", kLine);
+      } else if (k === "children") {
+        parseCmdChildren(cur, 0, 2, nodes);
+      } else {
+        throw new ParseError(
+          `unknown Command field '${k}' at line ${kLine} (valid: name, aliases, side, perm_level, executable, children)`,
+          kLine
+        );
+      }
+      seen.add(k);
+      cur.consumeOptComma();
+    }
+    if (!seen.has("name") || !root.name) {
+      throw new ParseError(`missing required Command field 'name' at line ${cLine}`, cLine);
+    }
+    out.push({ side: cside, explicitSide: seen.has("side"), aliases, nodes, line: cLine });
+    cur.consumeOptComma();
+  }
+}
+
+function validateCommandSpec(cmd: ParsedCommandSpec, side: RegistryModSide): boolean {
+  if (side === "both" || cmd.nodes.length === 0 || cmd.nodes.length > MCMD_MAX_NODES) return false;
+  if (cmd.aliases.length > MCMD_MAX_ALIASES) return false;
+  const root = cmd.nodes[0];
+  if (!MCMD_TOKEN_RE.test(root.name) || isReservedCommandRoot(root.name)) return false;
+  for (const alias of cmd.aliases) {
+    if (!MCMD_TOKEN_RE.test(alias) || isReservedCommandRoot(alias)) return false;
+  }
+  const depths = new Int32Array(cmd.nodes.length);
+  depths[0] = 1;
+  for (let i = 0; i < cmd.nodes.length; i++) {
+    const n = cmd.nodes[i];
+    if (n.permLevel > 4 || !MCMD_TOKEN_RE.test(n.name)) return false;
+    if (n.suggestionCount > MCMD_MAX_SUGGESTIONS) return false;
+    const isInt = n.kind === "Int" || n.kind === "Long";
+    const isFloat = n.kind === "Float" || n.kind === "Double";
+    if ((n.hasMin || n.hasMax) && !isInt && !isFloat) return false;
+    if (isInt && n.hasMin && n.hasMax && n.minI64 > n.maxI64) return false;
+    if (isFloat) {
+      if (n.hasMin && !Number.isFinite(n.minF64)) return false;
+      if (n.hasMax && !Number.isFinite(n.maxF64)) return false;
+      if (n.hasMin && n.hasMax && n.minF64 > n.maxF64) return false;
+    }
+    if (i > 0) {
+      if (n.parent < 0 || n.parent >= i) return false;
+      if (cmd.nodes[n.parent].kind === "Greedy") return false;
+      const d = depths[n.parent] + 1;
+      if (d > MCMD_MAX_DEPTH) return false;
+      depths[i] = d;
+    }
+  }
+  return true;
+}
+
 /**
  * Parses a declarative `marrow.blood` manifest literal without executing code.
  */
@@ -540,12 +1239,18 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
     let allowCaps: MarrowCap[] = [];
     let keepsState = false;
     let terrainPreview = false;
+    let hasConfigScreen = false;
+    let providesConfigFor: string[] = [];
+    let clientConfig: string[] = [];
+    let rawCommands: ParsedCommandSpec[] = [];
 
     const seen = new Set<string>();
     let idLine = startLine;
     let versionLine = startLine;
     let optDepsLine = startLine;
     let terrainPreviewLine = startLine;
+    let configScreenLine = startLine;
+    let clientConfigLine = startLine;
 
     while (true) {
       cur.skipTrivia();
@@ -639,49 +1344,78 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
         case "allow_caps":
           allowCaps = parseCapsList(cur);
           break;
-        case "keeps_state": {
-          const word = cur.readIdent();
-          if (word !== "true" && word !== "false") {
-            throw new ParseError(
-              `invalid keeps_state value at line ${fieldLine} (expected true or false)`,
-              fieldLine
-            );
-          }
-          keepsState = word === "true";
+        case "keeps_state":
+          keepsState = parseBool(cur, key, fieldLine);
           break;
-        }
-        case "has_jobs": {
-          const word = cur.readIdent();
-          if (word !== "true" && word !== "false") {
-            throw new ParseError(
-              `invalid has_jobs value at line ${fieldLine} (expected true or false)`,
-              fieldLine
-            );
-          }
+        case "has_jobs":
+        case "has_services":
+        case "update_checker":
+        case "include_c_tags":
+          parseBool(cur, key, fieldLine);
           break;
-        }
-        case "include_c_tags": {
-          const word = cur.readIdent();
-          if (word !== "true" && word !== "false") {
-            throw new ParseError(
-              `invalid include_c_tags value at line ${fieldLine} (expected true or false)`,
-              fieldLine
-            );
-          }
-          break;
-        }
-        case "terrain_preview": {
-          const word = cur.readIdent();
-          if (word !== "true" && word !== "false") {
-            throw new ParseError(
-              `invalid terrain_preview value at line ${fieldLine} (expected true or false)`,
-              fieldLine
-            );
-          }
-          terrainPreview = word === "true";
+        case "terrain_preview":
+          terrainPreview = parseBool(cur, key, fieldLine);
           terrainPreviewLine = fieldLine;
           break;
+        case "has_config_screen":
+          hasConfigScreen = parseBool(cur, key, fieldLine);
+          configScreenLine = fieldLine;
+          break;
+        case "description":
+        case "icon":
+        case "homepage":
+        case "issues":
+          cur.readString();
+          break;
+        case "parent":
+          if (cur.peek() === '"') {
+            const pid = cur.readString();
+            if (pid.length > 0 && !isSafePkgId(pid)) {
+              throw new ParseError(`invalid parent id '${pid}' at line ${fieldLine}`, fieldLine);
+            }
+          } else {
+            parseParentStruct(cur);
+          }
+          break;
+        case "badges":
+          parseBadgesList(cur);
+          break;
+        case "links":
+          parseLinksList(cur);
+          break;
+        case "contributors":
+          parseCreditsList(cur);
+          break;
+        case "provides_config_for": {
+          const rawPcf = parseStrList(cur);
+          for (const pid of rawPcf) {
+            if (!pid || !isSafePkgId(pid)) {
+              throw new ParseError(
+                `invalid provides_config_for id '${pid}' at line ${fieldLine}`,
+                fieldLine
+              );
+            }
+          }
+          providesConfigFor = rawPcf;
+          if (configScreenLine === startLine) configScreenLine = fieldLine;
+          break;
         }
+        case "namespaces": {
+          const rawNs = parseStrList(cur);
+          for (const ns of rawNs) {
+            if (!ns || hasCtrlOrWs(ns)) {
+              throw new ParseError(`invalid namespace '${ns}' at line ${fieldLine}`, fieldLine);
+            }
+          }
+          break;
+        }
+        case "commands":
+          rawCommands = parseCommandsList(cur);
+          break;
+        case "client_config":
+          clientConfig = parseClientConfig(cur, fieldLine);
+          clientConfigLine = fieldLine;
+          break;
         default:
           throw new ParseError(`unknown ${head} field '${key}' at line ${fieldLine}`, fieldLine);
       }
@@ -725,6 +1459,58 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
         `terrain_preview: true requires .Gen in caps at line ${terrainPreviewLine}`,
         terrainPreviewLine
       );
+    }
+    if (hasConfigScreen || providesConfigFor.length > 0) {
+      if (side === "server") {
+        throw new ParseError(
+          `has_config_screen / provides_config_for cannot be declared on side: .Server at line ${configScreenLine}`,
+          configScreenLine
+        );
+      }
+      if (!caps.includes("Hud") || !hooks.includes("ScreenLifecycle")) {
+        throw new ParseError(
+          `has_config_screen / provides_config_for requires .Hud in caps and .ScreenLifecycle in hooks at line ${configScreenLine}`,
+          configScreenLine
+        );
+      }
+    }
+    if (clientConfig.length > 0) {
+      if (side === "server") {
+        throw new ParseError(
+          `client_config cannot be declared on side: .Server at line ${clientConfigLine}`,
+          clientConfigLine
+        );
+      }
+      if (!isValidMcfgModId(id)) {
+        throw new ParseError(
+          `client_config requires a valid lowercase .bcfg mod id ([a-z0-9_-], 1..=64 bytes, not 'marrow' or reserved) at line ${clientConfigLine}`,
+          clientConfigLine
+        );
+      }
+      for (const k of clientConfig) {
+        if (!isValidClientCfgKeyForMod(id, k)) {
+          throw new ParseError(
+            `invalid client_config key '${k}' for mod '${id}' at line ${clientConfigLine}`,
+            clientConfigLine
+          );
+        }
+      }
+    }
+    for (const cmd of rawCommands) {
+      const cside: RegistryModSide = cmd.explicitSide
+        ? cmd.side
+        : side === "client"
+          ? "client"
+          : "server";
+      if ((side === "client" && cside === "server") || (side === "server" && cside === "client")) {
+        throw new ParseError(`Command side conflicts with mod side at line ${cmd.line}`, cmd.line);
+      }
+      if (!validateCommandSpec(cmd, cside)) {
+        throw new ParseError(
+          `invalid Command declaration at line ${cmd.line} (check reserved root, token chars, bounds, and Greedy leaf rule)`,
+          cmd.line
+        );
+      }
     }
     if (!seen.has("name")) {
       name = id;
