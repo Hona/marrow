@@ -146,3 +146,156 @@ test "port_be_ops_sim_host_container_transfer_redstone_and_port_io" {
     if rep is .Some(r) { assert r.amount_or_total == 5i64 }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pbe_pos_codec_zero_alloc() -> bool {
+    let p0: BlockEntityPos = BlockEntityPos { x: -16i32, y: -64i32, z: -32i32, state_id: 0x8000_0005u32 }
+    let p1: BlockEntityPos = BlockEntityPos { x: -1i32, y: 319i32, z: -17i32, state_id: 0x0001_5F91u32 }
+    let p2: BlockEntityPos = BlockEntityPos { x: std.i32.MIN, y: 0i32, z: std.i32.MAX, state_id: std.u32.MAX }
+    let buf: [u8; 16] = [0u8; 16]
+    if encode_block_entity_pos(mut buf[0u64..15u64], p0) { return false }
+    if !encode_block_entity_pos(mut buf, p0) { return false }
+    if decode_block_entity_pos(buf[0u64..15u64]) is .Some(_) { return false }
+    if decode_block_entity_pos(buf) != .Some(p0) { return false }
+    if !encode_block_entity_pos(mut buf, p2) { return false }
+    if decode_block_entity_pos(buf) != .Some(p2) { return false }
+
+    // List codec: 4-byte count + 2 * 16-byte entries.
+    let list_buf: [u8; 36] = [0u8; 36]
+    wire.put_u32_le(mut list_buf, 0u64, 2u32)
+    if !encode_block_entity_pos(mut list_buf[4u64..20u64], p0) { return false }
+    if !encode_block_entity_pos(mut list_buf[20u64..36u64], p1) { return false }
+    let out: [BlockEntityPos; 4] = [block_entity_pos_empty(); 4]
+    // Short header, truncated payload, and count > max_out / out.len() all fail closed with 0.
+    if decode_block_entity_pos_list(list_buf[0u64..3u64], 4u64, mut out) != 0u32 { return false }
+    if decode_block_entity_pos_list(list_buf[0u64..35u64], 4u64, mut out) != 0u32 { return false }
+    if decode_block_entity_pos_list(list_buf, 1u64, mut out) != 0u32 { return false }
+    if decode_block_entity_pos_list(list_buf, 4u64, mut out[0u64..1u64]) != 0u32 { return false }
+    if decode_block_entity_pos_list(list_buf, 4u64, mut out) != 2u32 { return false }
+    if out[0u64] != p0 || out[1u64] != p1 { return false }
+    // Zero-count header succeeds with 0.
+    wire.put_u32_le(mut list_buf, 0u64, 0u32)
+    if decode_block_entity_pos_list(list_buf[0u64..4u64], 4u64, mut out) != 0u32 { return false }
+    true
+}
+
+test "issue_860_block_entity_pos_codec_and_sim_host_block_entities" {
+    assert OP_WR_BLOCK_ENTITIES == 0x07A1u32
+    assert BLOCK_ENTITY_POS_WIRE_BYTES == 16u64
+    assert BLOCK_ENTITIES_REQ_WIRE_BYTES == 20u64
+    assert BLOCK_ENTITIES_MAX_BATCH == 16384u32
+    assert pbe_pos_codec_zero_alloc()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    // Register one BLOCK_ENTITY state and one plain block state.
+    let chest_facts: BlockFacts = block_facts_empty()
+    chest_facts.flags = BLOCK_KNOWN | BLOCK_ENTITY
+    let stone_facts: BlockFacts = block_facts_empty()
+    stone_facts.flags = BLOCK_KNOWN
+    sim_set_block_facts(s, 70001u32, chest_facts)
+    sim_set_block_facts(s, 1u32, stone_facts)
+
+    // Seed all 8 simulated BE sources inside negative chunk (dim=0, cx=-1, cz=-2):
+    // x in -16..-1, z in -32..-17.
+    let bi: BlockEntityInfo = block_entity_info_empty()
+    bi.kind = BE_KIND_FURNACE
+    // 1. (-16, -64, -32): container + duplicate BE info + duplicate BE NBT -> must appear once.
+    sim_set_container(s, 0i32, -16i32, -64i32, -32i32, 27u32, CONTAINER_FLAG_CAN_OPEN, "minecraft:chests/simple_dungeon")
+    sim_set_block_entity_info(s, 0i32, -16i32, -64i32, -32i32, bi, "minecraft:chest")
+    let nbt_raw: [u8; 3] = [10u8, 0u8, 0u8]
+    sim_set_block_entity_nbt(s, 0i32, -16i32, -64i32, -32i32, false, nbt_raw)
+    // 2. (-1, -64, -32): BE info only (same y and z, larger x), no block set -> state_id 0.
+    sim_set_block_entity_info(s, 0i32, -1i32, -64i32, -32i32, bi, "minecraft:furnace")
+    // 3. (-16, -64, -17): active beacon (same y, larger z).
+    sim_set_beacon_level(s, 0i32, -16i32, -64i32, -17i32, 0i32)
+    // Removed beacon (-1) must NOT appear.
+    sim_set_beacon_level(s, 0i32, -8i32, -64i32, -20i32, 3i32)
+    sim_set_beacon_level(s, 0i32, -8i32, -64i32, -20i32, -1i32)
+    // 4. (-5, -1, -25): BE NBT only.
+    sim_set_block_entity_nbt(s, 0i32, -5i32, -1i32, -25i32, false, nbt_raw)
+    // 5. (-4, 0, -25): sign.
+    sim_set_sign_text(s, 0i32, -4i32, 0i32, -25i32, true, 0u32, "hello")
+    // 6. (-3, 64, -20): beehive.
+    sim_set_beehive_info(s, 0i32, -3i32, 64i32, -20i32, .Some(beehive_info_empty()))
+    // 7. (-2, 64, -20): lectern.
+    sim_set_lectern_book(s, 0i32, -2i32, 64i32, -20i32, 0xBEEFu64, 0u32, 0u32, 1u32)
+    // Out-of-chunk and other-dimension entries must NOT appear.
+    sim_set_container(s, 0i32, 0i32, 64i32, -20i32, 27u32, CONTAINER_FLAG_CAN_OPEN, "")
+    sim_set_container(s, 0i32, -17i32, 64i32, -20i32, 27u32, CONTAINER_FLAG_CAN_OPEN, "")
+    sim_set_container(s, 0i32, -10i32, 64i32, -16i32, 27u32, CONTAINER_FLAG_CAN_OPEN, "")
+    sim_set_container(s, -1i32, -10i32, 64i32, -20i32, 27u32, CONTAINER_FLAG_CAN_OPEN, "")
+
+    provide { SimHost(s) } {
+        // Set block states (including 8: (-10, 319, -20) via BLOCK_ENTITY BlockFacts, and plain stone).
+        WorldWrite.set_block(0i32, -16i32, -64i32, -32i32, 70001u32)
+        WorldWrite.set_block(0i32, -16i32, -64i32, -17i32, 55u32)
+        WorldWrite.set_block(0i32, -10i32, 319i32, -20i32, 70001u32)
+        WorldWrite.set_block(0i32, -9i32, 10i32, -20i32, 1u32)
+
+        let all: [BlockEntityPos; 16] = [block_entity_pos_empty(); 16]
+        // Unloaded chunk and unknown dimension return 0.
+        assert WorldRead.block_entities(0i32, -1i32, -2i32, 0u32, mut all) == 0u32
+        assert WorldRead.block_entities(99i32, -1i32, -2i32, 0u32, mut all) == 0u32
+    }
+
+    sim_set_chunk_loaded(s, 0i32, -1i32, -2i32, true)
+    provide { SimHost(s) } {
+        let empty: [BlockEntityPos; 0] = []
+        assert WorldRead.block_entities(0i32, -1i32, -2i32, 0u32, mut empty) == 0u32
+
+        let all: [BlockEntityPos; 16] = [block_entity_pos_empty(); 16]
+        assert WorldRead.block_entities(0i32, -1i32, -2i32, 0u32, mut all) == 8u32
+        assert all[0u64] == BlockEntityPos { x: -16i32, y: -64i32, z: -32i32, state_id: 70001u32 }
+        assert all[1u64] == BlockEntityPos { x: -1i32, y: -64i32, z: -32i32, state_id: 0u32 }
+        assert all[2u64] == BlockEntityPos { x: -16i32, y: -64i32, z: -17i32, state_id: 55u32 }
+        assert all[3u64] == BlockEntityPos { x: -5i32, y: -1i32, z: -25i32, state_id: 0u32 }
+        assert all[4u64] == BlockEntityPos { x: -4i32, y: 0i32, z: -25i32, state_id: 0u32 }
+        assert all[5u64] == BlockEntityPos { x: -3i32, y: 64i32, z: -20i32, state_id: 0u32 }
+        assert all[6u64] == BlockEntityPos { x: -2i32, y: 64i32, z: -20i32, state_id: 0u32 }
+        assert all[7u64] == BlockEntityPos { x: -10i32, y: 319i32, z: -20i32, state_id: 70001u32 }
+
+        // Pagination by 3 + past-end and u32.MAX offsets.
+        let page: [BlockEntityPos; 3] = [block_entity_pos_empty(); 3]
+        assert WorldRead.block_entities(0i32, -1i32, -2i32, 0u32, mut page) == 3u32
+        assert page[0u64] == all[0u64] && page[1u64] == all[1u64] && page[2u64] == all[2u64]
+        assert WorldRead.block_entities(0i32, -1i32, -2i32, 3u32, mut page) == 3u32
+        assert page[0u64] == all[3u64] && page[1u64] == all[4u64] && page[2u64] == all[5u64]
+        assert WorldRead.block_entities(0i32, -1i32, -2i32, 6u32, mut page) == 2u32
+        assert page[0u64] == all[6u64] && page[1u64] == all[7u64]
+        assert WorldRead.block_entities(0i32, -1i32, -2i32, 8u32, mut page) == 0u32
+        assert WorldRead.block_entities(0i32, -1i32, -2i32, std.u32.MAX, mut page) == 0u32
+
+        // Force-loaded chunk also counts as loaded.
+        WorldWrite.chunk_force(-1i32, -1i32, -2i32, true)
+        assert WorldRead.block_entities(-1i32, -1i32, -2i32, 0u32, mut page) == 1u32
+        assert page[0u64] == BlockEntityPos { x: -10i32, y: 64i32, z: -20i32, state_id: 0u32 }
+    }
+
+    // Unloading hides the chunk again.
+    sim_set_chunk_loaded(s, 0i32, -1i32, -2i32, false)
+    provide { SimHost(s) } {
+        let one: [BlockEntityPos; 1] = [block_entity_pos_empty(); 1]
+        assert WorldRead.block_entities(0i32, -1i32, -2i32, 0u32, mut one) == 0u32
+    }
+
+    // > 64 entries exercises the heap-backed batch path and deterministic reverse-order sort.
+    sim_set_chunk_loaded(s, 0i32, 2i32, 3i32, true)
+    let k: i32 = 69i32
+    while k >= 0i32 {
+        sim_set_container(s, 0i32, 32i32 + (k % 16i32), k, 48i32, 9u32, CONTAINER_FLAG_CAN_OPEN, "")
+        k -= 1i32
+    }
+    provide { SimHost(s) } {
+        let big: Vec<BlockEntityPos> = Vec.filled<BlockEntityPos>(80u64, block_entity_pos_empty())
+        assert WorldRead.block_entities(0i32, 2i32, 3i32, 0u32, mut big.view_of_mut()) == 70u32
+        let i: u64 = 0u64
+        while i < 70u64 {
+            assert big[i].y == i.to_i32()
+            assert big[i].x == 32i32 + (i.to_i32() % 16i32)
+            assert big[i].z == 48i32
+            i += 1u64
+        }
+    }
+}

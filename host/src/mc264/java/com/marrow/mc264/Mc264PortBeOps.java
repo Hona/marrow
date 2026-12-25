@@ -7,6 +7,9 @@ import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.PortMirrorContainer;
 import com.marrow.hostcore.Xxh64;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -24,6 +27,7 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.ResolvableProfile;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ChestBlock;
@@ -58,6 +62,7 @@ final class Mc264PortBeOps {
             case HostCallCodec.HC_CONTAINER_SLOT_GET -> hcContainerSlotGet(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_SLOT_NAME -> hcContainerSlotName(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_ENTITY_INFO -> hcBlockEntityInfo(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_BLOCK_ENTITIES -> hcBlockEntities(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BEACON_LEVEL -> hcBeaconLevel(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_REDSTONE_SIGNAL -> hcRedstoneSignal(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_COMPARATOR_SIGNAL -> Mc264VirtualRedstone.hcComparatorSignal(ad, in, inLen, out, outCap);
@@ -496,6 +501,149 @@ final class Mc264PortBeOps {
             }
         }
         return 72 + written;
+    }
+
+    // in: dim:i32, cx:i32, cz:i32, offset:u32, max_out:u32 (20 B)
+    // out: count:u32@0, BlockEntityPos(x:i32, y:i32, z:i32, state_id:u32)[count]@4..
+    private static int hcBlockEntities(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || out == null || inLen != HostCallCodec.BLOCK_ENTITIES_REQ_WIRE_BYTES || in.length < inLen) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        if (outCap < 4 || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        HostCallCodec.putLe32(out, 0, 0);
+        int dim = HostCallCodec.getLe32(in, 0);
+        int cx = HostCallCodec.getLe32(in, 4);
+        int cz = HostCallCodec.getLe32(in, 8);
+        long offset = Integer.toUnsignedLong(HostCallCodec.getLe32(in, 12));
+        long maxOutRaw = Integer.toUnsignedLong(HostCallCodec.getLe32(in, 16));
+        int fit = (outCap - 4) / HostCallCodec.BLOCK_ENTITY_POS_WIRE_BYTES;
+        int maxOut = (int) Math.min(maxOutRaw, Math.min(HostCallCodec.BLOCK_ENTITIES_MAX_BATCH, fit));
+        if (ad == null || maxOut <= 0) {
+            return 4;
+        }
+        if (cx < -0x0800_0000 || cx > 0x07FF_FFFF || cz < -0x0800_0000 || cz > 0x07FF_FFFF) {
+            return 4;
+        }
+        Level lvl = Mc264BlockOps.resolveLevelForCurrentThread(ad, dim);
+        if (lvl == null) {
+            return 4;
+        }
+        LevelChunk chunk = resolveLoadedChunkForRead(ad, lvl, cx, cz);
+        if (chunk == null || chunk.isEmpty()) {
+            return 4;
+        }
+        return encodeChunkBlockEntities(chunk, cx, cz, offset, maxOut, out, outCap);
+    }
+
+    /**
+     * Resolves an already-loaded {@link LevelChunk} on the owning thread without ever triggering
+     * synchronous chunk loading or generation. During {@code HOOK_CHUNK_GEN}, returns the active
+     * promoting chunk when {@code (lvl, cx, cz)} matches it.
+     */
+    private static LevelChunk resolveLoadedChunkForRead(Mc264Adapter ad, Level lvl, int cx, int cz) {
+        if (lvl instanceof ServerLevel) {
+            LevelChunk target = ad.activeChunkGenTarget();
+            if (target != null && target.getLevel() == lvl) {
+                ChunkPos tp = target.getPos();
+                if (tp.x() == cx && tp.z() == cz) {
+                    return target;
+                }
+            }
+        }
+        return lvl.getChunkSource().getChunkNow(cx, cz);
+    }
+
+    /**
+     * Encodes one deterministic ascending {@code (y, z, x)} page of block entities in {@code chunk}
+     * without mutating {@code blockEntities} or promoting {@code pendingBlockEntities}.
+     */
+    static int encodeChunkBlockEntities(
+        LevelChunk chunk,
+        int cx,
+        int cz,
+        long offset,
+        int maxOut,
+        byte[] out,
+        int outCap
+    ) {
+        if (chunk == null || chunk.isEmpty()) {
+            if (out == null || outCap < 4 || out.length < outCap) {
+                return HostCallCodec.HC_ERR_TOO_SMALL;
+            }
+            HostCallCodec.putLe32(out, 0, 0);
+            return 4;
+        }
+        return encodeBlockEntitiesFromMaps(
+            cx, cz, chunk.getBlockEntitiesPos(), chunk.getBlockEntities(),
+            chunk::getBlockState, offset, maxOut, out, outCap
+        );
+    }
+
+    /**
+     * Pure read-only collector backing {@link #encodeChunkBlockEntities}. Never calls
+     * {@code LevelChunk.getBlockEntity(pos, ...)} because even {@code CHECK} promotes pending
+     * entries and removes {@code isRemoved()} entries from the chunk map.
+     */
+    static int encodeBlockEntitiesFromMaps(
+        int cx,
+        int cz,
+        Set<BlockPos> allPos,
+        Map<BlockPos, BlockEntity> blockEntities,
+        Function<BlockPos, BlockState> stateAt,
+        long offset,
+        int maxOut,
+        byte[] out,
+        int outCap
+    ) {
+        if (out == null || outCap < 4 || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        HostCallCodec.putLe32(out, 0, 0);
+        if (allPos == null || blockEntities == null || stateAt == null || allPos.isEmpty() || maxOut <= 0) {
+            return 4;
+        }
+        if (offset < 0L || offset >= allPos.size()) {
+            return 4;
+        }
+        int cap = Math.min(allPos.size(), HostCallCodec.BLOCK_ENTITIES_SORT_INDEX_LIMIT);
+        long[] sortKeys = new long[cap];
+        int[] stateIds = new int[cap];
+        int count = 0;
+        for (BlockPos pos : allPos) {
+            if (pos == null) {
+                continue;
+            }
+            int x = pos.getX();
+            int z = pos.getZ();
+            if ((x >> 4) != cx || (z >> 4) != cz) {
+                continue;
+            }
+            BlockEntity be = blockEntities.get(pos);
+            BlockState state;
+            if (be != null) {
+                if (be.isRemoved()) {
+                    continue;
+                }
+                state = stateAt.apply(pos);
+            } else {
+                // Pending (unpromoted) entry: include only while the live block still expects a BE.
+                state = stateAt.apply(pos);
+                if (state == null || !state.hasBlockEntity()) {
+                    continue;
+                }
+            }
+            if (count >= cap) {
+                break;
+            }
+            stateIds[count] = Block.getId(state);
+            sortKeys[count] = HostCallCodec.packChunkBlockEntitySortKey(x, pos.getY(), z, count);
+            count++;
+        }
+        return HostCallCodec.encodeChunkBlockEntitiesPage(
+            cx, cz, sortKeys, stateIds, count, offset, maxOut, out, outCap
+        );
     }
 
     // in: dim:i32, x:i32, y:i32, z:i32 (16 B) -> out: level:i32 (-1 if not loaded beacon, 0..4)

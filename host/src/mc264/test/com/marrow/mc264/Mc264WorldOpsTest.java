@@ -330,9 +330,189 @@ public final class Mc264WorldOpsTest {
         dr.invalidateClient();
         checkEq(rev0 + 1L, dr.clientRevision(), "invalidateClient bumps clientRevision");
 
+        testChunkBlockEntitiesPure();
+        if (ranDigBoot) {
+            testChunkBlockEntitiesBootstrapped();
+        }
+
         System.out.println("[Mc264WorldOpsTest] PASS (" + checks + " checks"
             + (ranNbt ? ", incl. NBT" : "; NBT skipped on compile-only CP")
             + (ranDigBoot ? ", incl. DigBootstrap" : "; DigBootstrap skipped on compile-only CP") + ")");
+    }
+
+    private static void testChunkBlockEntitiesPure() {
+        checkEq(169, com.marrow.hostcore.HostCallCodec.HC_BLOCK_ENTITIES, "HC_BLOCK_ENTITIES == 169");
+        check(com.marrow.hostcore.HostCallCodec.isHostCallOp(com.marrow.hostcore.HostCallCodec.HC_BLOCK_ENTITIES),
+            "HC_BLOCK_ENTITIES in HostCallCodec range");
+        checkEq(16, com.marrow.hostcore.HostCallCodec.BLOCK_ENTITY_POS_WIRE_BYTES, "BE pos wire bytes");
+        checkEq(20, com.marrow.hostcore.HostCallCodec.BLOCK_ENTITIES_REQ_WIRE_BYTES, "BE req wire bytes");
+        checkEq(16_384, com.marrow.hostcore.HostCallCodec.BLOCK_ENTITIES_MAX_BATCH, "BE max batch");
+
+        byte[] req = new byte[20];
+        byte[] out = new byte[128];
+        int op = com.marrow.hostcore.HostCallCodec.HC_BLOCK_ENTITIES;
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, null, 20, out, out.length), "BE null in");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 20, null, 64), "BE null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 19, out, out.length), "BE short inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, new byte[21], 21, out, out.length), "BE long inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, new byte[8], 20, out, out.length), "BE short in backing");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 20, out, 3), "BE outCap < 4");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 20, new byte[4], 16), "BE short out backing");
+
+        // Null adapter returns 4 bytes with count = 0 (including unsigned max_out = 0xFFFF_FFFF).
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 12, 0xFFFF_FFFF);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 16, 0xFFFF_FFFF);
+        com.marrow.hostcore.HostCallCodec.putLe32(out, 0, 99);
+        checkEq(4, Mc264PortBeOps.handleHostCall(null, op, req, 20, out, out.length), "BE null adapter len");
+        checkEq(0, com.marrow.hostcore.HostCallCodec.getLe32(out, 0), "BE null adapter count");
+        checkEq(4, Mc264PortBeOps.encodeChunkBlockEntities(null, 0, 0, 0L, 16, out, out.length), "BE null chunk");
+        checkEq(0, com.marrow.hostcore.HostCallCodec.getLe32(out, 0), "BE null chunk count");
+
+        // Sort order (y, z, x) across negative chunk (-1, -2), negative/zero/positive Y, and wide u32 state IDs.
+        int[][] raw = {
+            { -10, 319, -20, 70_001 },
+            { -1, -64, -32, 11 },
+            { -16, -64, -17, 22 },
+            { -16, -64, -32, 0x8000_0005 },
+            { -5, 0, -25, 44 },
+            { -5, -1, -25, 33 },
+        };
+        long[] keys = new long[raw.length];
+        int[] sids = new int[raw.length];
+        for (int i = 0; i < raw.length; i++) {
+            keys[i] = com.marrow.hostcore.HostCallCodec.packChunkBlockEntitySortKey(raw[i][0], raw[i][1], raw[i][2], i);
+            sids[i] = raw[i][3];
+        }
+        int[][] expected = {
+            { -16, -64, -32, 0x8000_0005 },
+            { -1, -64, -32, 11 },
+            { -16, -64, -17, 22 },
+            { -5, -1, -25, 33 },
+            { -5, 0, -25, 44 },
+            { -10, 319, -20, 70_001 },
+        };
+        int w = com.marrow.hostcore.HostCallCodec.encodeChunkBlockEntitiesPage(-1, -2, keys.clone(), sids, 6, 0L, 16, out, out.length);
+        checkEq(4 + 6 * 16, w, "BE full page len");
+        checkEq(6, com.marrow.hostcore.HostCallCodec.getLe32(out, 0), "BE full page count");
+        for (int i = 0; i < expected.length; i++) {
+            int p = 4 + i * 16;
+            checkEq(expected[i][0], com.marrow.hostcore.HostCallCodec.getLe32(out, p), "BE[" + i + "].x");
+            checkEq(expected[i][1], com.marrow.hostcore.HostCallCodec.getLe32(out, p + 4), "BE[" + i + "].y");
+            checkEq(expected[i][2], com.marrow.hostcore.HostCallCodec.getLe32(out, p + 8), "BE[" + i + "].z");
+            checkEq(expected[i][3], com.marrow.hostcore.HostCallCodec.getLe32(out, p + 12), "BE[" + i + "].state_id");
+        }
+        // Pagination + outCap clamping (outCap = 39 fits 2 entries, not 3) + unsigned past-end offset.
+        checkEq(4 + 2 * 16,
+            com.marrow.hostcore.HostCallCodec.encodeChunkBlockEntitiesPage(-1, -2, keys.clone(), sids, 6, 2L, 10, out, 39),
+            "BE outCap-clamped page len");
+        checkEq(2, com.marrow.hostcore.HostCallCodec.getLe32(out, 0), "BE clamped count");
+        checkEq(22, com.marrow.hostcore.HostCallCodec.getLe32(out, 16), "BE page[0] sid");
+        checkEq(33, com.marrow.hostcore.HostCallCodec.getLe32(out, 32), "BE page[1] sid");
+        checkEq(4,
+            com.marrow.hostcore.HostCallCodec.encodeChunkBlockEntitiesPage(-1, -2, keys.clone(), sids, 6, 6L, 10, out, out.length),
+            "BE offset == count");
+        checkEq(4,
+            com.marrow.hostcore.HostCallCodec.encodeChunkBlockEntitiesPage(-1, -2, keys.clone(), sids, 6, 0xFFFF_FFFFL, 10, out, out.length),
+            "BE offset == u32.MAX");
+        checkEq(4,
+            com.marrow.hostcore.HostCallCodec.encodeChunkBlockEntitiesPage(-1, -2, keys.clone(), sids, 6, 0L, 0, out, out.length),
+            "BE maxOut == 0");
+
+        // Clamps to BLOCK_ENTITIES_MAX_BATCH even when caller buffer and maxOut are larger.
+        int bigN = com.marrow.hostcore.HostCallCodec.BLOCK_ENTITIES_MAX_BATCH + 1;
+        long[] bigKeys = new long[bigN];
+        int[] bigSids = new int[bigN];
+        for (int i = 0; i < bigN; i++) {
+            int y = i >> 8;
+            int z = (i >> 4) & 15;
+            int x = i & 15;
+            bigKeys[i] = com.marrow.hostcore.HostCallCodec.packChunkBlockEntitySortKey(x, y, z, i);
+            bigSids[i] = 100 + i;
+        }
+        byte[] bigOut = new byte[4 + bigN * 16];
+        int bw = com.marrow.hostcore.HostCallCodec.encodeChunkBlockEntitiesPage(
+            0, 0, bigKeys, bigSids, bigN, 0L, Integer.MAX_VALUE, bigOut, bigOut.length);
+        checkEq(4 + com.marrow.hostcore.HostCallCodec.BLOCK_ENTITIES_MAX_BATCH * 16, bw, "BE max batch clamped len");
+        checkEq(com.marrow.hostcore.HostCallCodec.BLOCK_ENTITIES_MAX_BATCH,
+            com.marrow.hostcore.HostCallCodec.getLe32(bigOut, 0), "BE max batch clamped count");
+        int bw2 = com.marrow.hostcore.HostCallCodec.encodeChunkBlockEntitiesPage(
+            0, 0, bigKeys, bigSids, bigN, com.marrow.hostcore.HostCallCodec.BLOCK_ENTITIES_MAX_BATCH,
+            16, out, out.length);
+        checkEq(20, bw2, "BE tail page len");
+        checkEq(1, com.marrow.hostcore.HostCallCodec.getLe32(out, 0), "BE tail page count");
+        checkEq(100 + com.marrow.hostcore.HostCallCodec.BLOCK_ENTITIES_MAX_BATCH,
+            com.marrow.hostcore.HostCallCodec.getLe32(out, 16), "BE tail page sid");
+    }
+
+    private static void testChunkBlockEntitiesBootstrapped() {
+        net.minecraft.core.BlockPos pChest = new net.minecraft.core.BlockPos(-15, 64, -30);
+        net.minecraft.core.BlockPos pFurnace = new net.minecraft.core.BlockPos(-2, -10, -18);
+        net.minecraft.core.BlockPos pRemoved = new net.minecraft.core.BlockPos(-8, 20, -24);
+        net.minecraft.core.BlockPos pPendingOk = new net.minecraft.core.BlockPos(-1, 64, -30);
+        net.minecraft.core.BlockPos pPendingStale = new net.minecraft.core.BlockPos(-3, 64, -30);
+        net.minecraft.core.BlockPos pOutside = new net.minecraft.core.BlockPos(0, 64, -30);
+
+        BlockState chestSt = Blocks.CHEST.defaultBlockState();
+        BlockState furnaceSt = Blocks.FURNACE.defaultBlockState();
+        BlockState barrelSt = Blocks.BARREL.defaultBlockState();
+        BlockState stoneSt = Blocks.STONE.defaultBlockState();
+
+        net.minecraft.world.level.block.entity.ChestBlockEntity chestBe =
+            new net.minecraft.world.level.block.entity.ChestBlockEntity(pChest, chestSt);
+        net.minecraft.world.level.block.entity.FurnaceBlockEntity furnaceBe =
+            new net.minecraft.world.level.block.entity.FurnaceBlockEntity(pFurnace, furnaceSt);
+        net.minecraft.world.level.block.entity.ChestBlockEntity removedBe =
+            new net.minecraft.world.level.block.entity.ChestBlockEntity(pRemoved, chestSt);
+        removedBe.setRemoved();
+        net.minecraft.world.level.block.entity.ChestBlockEntity outsideBe =
+            new net.minecraft.world.level.block.entity.ChestBlockEntity(pOutside, chestSt);
+
+        Map<net.minecraft.core.BlockPos, net.minecraft.world.level.block.entity.BlockEntity> bes = new HashMap<>();
+        bes.put(pChest, chestBe);
+        bes.put(pFurnace, furnaceBe);
+        bes.put(pRemoved, removedBe);
+        bes.put(pOutside, outsideBe);
+
+        java.util.Set<net.minecraft.core.BlockPos> allPos = new java.util.HashSet<>(bes.keySet());
+        allPos.add(pPendingOk);
+        allPos.add(pPendingStale);
+
+        Map<net.minecraft.core.BlockPos, BlockState> states = new HashMap<>();
+        states.put(pChest, chestSt);
+        states.put(pFurnace, furnaceSt);
+        states.put(pRemoved, chestSt);
+        states.put(pPendingOk, barrelSt);
+        states.put(pPendingStale, stoneSt);
+        states.put(pOutside, chestSt);
+
+        byte[] out = new byte[128];
+        int w = Mc264PortBeOps.encodeBlockEntitiesFromMaps(
+            -1, -2, allPos, bes, states::get, 0L, 16, out, out.length);
+        checkEq(4 + 3 * 16, w, "boot BE len (furnace, chest, pending barrel)");
+        checkEq(3, com.marrow.hostcore.HostCallCodec.getLe32(out, 0), "boot BE count");
+        // Strictly read-only: neither removed nor pending entries were mutated.
+        checkEq(4, bes.size(), "boot BE map not mutated");
+        checkEq(6, allPos.size(), "boot BE pos set not mutated");
+
+        checkEq(-2, com.marrow.hostcore.HostCallCodec.getLe32(out, 4), "boot BE[0].x (furnace)");
+        checkEq(-10, com.marrow.hostcore.HostCallCodec.getLe32(out, 8), "boot BE[0].y");
+        checkEq(Block.getId(furnaceSt), com.marrow.hostcore.HostCallCodec.getLe32(out, 16), "boot BE[0].sid");
+        checkEq(-15, com.marrow.hostcore.HostCallCodec.getLe32(out, 20), "boot BE[1].x (chest)");
+        checkEq(Block.getId(chestSt), com.marrow.hostcore.HostCallCodec.getLe32(out, 32), "boot BE[1].sid");
+        checkEq(-1, com.marrow.hostcore.HostCallCodec.getLe32(out, 36), "boot BE[2].x (pending barrel)");
+        checkEq(Block.getId(barrelSt), com.marrow.hostcore.HostCallCodec.getLe32(out, 48), "boot BE[2].sid");
+
+        // Offset past filtered live count (3) but < allPos.size() (6) returns 0.
+        checkEq(4, Mc264PortBeOps.encodeBlockEntitiesFromMaps(
+            -1, -2, allPos, bes, states::get, 3L, 16, out, out.length), "boot BE offset past live count");
+        checkEq(0, com.marrow.hostcore.HostCallCodec.getLe32(out, 0), "boot BE offset past live count == 0");
     }
 
     private static boolean hasBootstrapRuntimeDeps() {
