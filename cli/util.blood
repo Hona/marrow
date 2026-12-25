@@ -280,30 +280,83 @@ priv fn fs_list_subdirs_sorted(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn collect_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let cur: str = if rel_prefix.len() == 0u64 { base_dir.clone() } else { pjoin(base_dir, rel_prefix) }
-    let entries: Vec<std.sys.DirEntry> = fs_list_dir(cur)
-    let names: Vec<str> = Vec.with_capacity<str>(entries.len())
-    let i: u64 = 0u64
-    while i < entries.len() {
-        names.push(entries[i].name.clone())
-        i += 1u64
+priv fn fs_list_sorted_entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(dir)
+    let n: u64 = entries.len()
+    if n > 1u64 {
+        let sorted: bool = true
+        let i: u64 = 1u64
+        while i < n {
+            if entries[i - 1u64].name > entries[i].name {
+                sorted = false
+                break
+            }
+            i += 1u64
+        }
+        if !sorted {
+            entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> Ordering {
+                a.name.cmp(b.name)
+            })
+        }
     }
-    names.sort()
+    entries
+}
+
+/// Returns `true` when a `DirEntry` is a directory without following symlinks,
+/// matching `fs_is_dir` while avoiding a per-entry `stat` syscall for known kinds.
+priv fn dir_entry_is_dir(kind: std.sys.FileKind, base_dir: str, rel: str) -> bool needs { std.sys.Fs } {
+    match kind {
+        .Dir => true,
+        .File => false,
+        .Symlink => false,
+        .Other => fs_is_dir(pjoin(base_dir, rel)),
+    }
+}
+
+priv fn collect_files_rec_impl(
+    base_dir: str,
+    rel_prefix: str,
+    skip_top_build: bool,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let cur: str = if rel_prefix.len() == 0u64 { base_dir.clone() } else { pjoin(base_dir, rel_prefix) }
+    let entries: Vec<std.sys.DirEntry> = fs_list_sorted_entries(cur)
     let j: u64 = 0u64
-    while j < names.len() {
-        let nm: str = names[j].clone()
+    while j < entries.len() {
+        let kind: std.sys.FileKind = entries[j].kind
+        let nm: str = entries[j].name
         if nm.len() > 0u64 && nm.byte(0u64) != '.' {
             let rel: str = if rel_prefix.len() == 0u64 { nm.clone() } else { pjoin(rel_prefix, nm) }
-            let full: str = pjoin(base_dir, rel)
-            if fs_is_dir(full) {
-                collect_files_rec(base_dir, rel, mut out)
+            if dir_entry_is_dir(kind, base_dir, rel) {
+                if !(skip_top_build && rel_prefix.len() == 0u64 && (nm == "build" || nm == "target")) {
+                    collect_files_rec_impl(base_dir, rel, false, mut out)
+                }
             } else {
                 out.push(move rel)
             }
         }
         j += 1u64
     }
+}
+
+priv fn collect_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    collect_files_rec_impl(base_dir, rel_prefix, false, mut out)
+}
+
+priv fn collect_files_rec_skip_top_build(base_dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    collect_files_rec_impl(base_dir, "", true, mut out)
+}
+
+priv fn mod_dir_blake3_feed(mut hasher: std.hash.Blake3, rel: str, data: [u8]) {
+    let hdr: [u8; 9] = [0u8; 9]
+    wire.put_u64_le(mut hdr, 1u64, data.len())
+    let nul: [u8; 1] = [0u8]
+    hasher.update(rel)
+    hasher.update(hdr)
+    if data.len() > 0u64 {
+        hasher.update(data)
+    }
+    hasher.update(nul)
 }
 
 priv fn find_blood_exe() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -1761,29 +1814,30 @@ pub fn stage_sdk_and_mods_workspace_for_fuse(
 
 priv fn compute_mod_dir_blake3_hex(mod_dir: str) -> str needs { std.sys.Fs } {
     let rels: Vec<str> = Vec.new<str>()
-    collect_files_rec(mod_dir, "", mut rels)
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    collect_files_rec_skip_top_build(mod_dir, mut rels)
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
     let i: u64 = 0u64
     let count: u64 = 0u64
     while i < rels.len() {
         let rel: str = rels[i]
-        if !rel.starts_with("build/") && !rel.starts_with("target/") {
-            if fs_read_bytes(pjoin(mod_dir, rel)) is .Some(data) {
-                buf.push_str(rel)
-                buf.push_byte(0u8)
-                buf.push_u64_le(data.len())
-                buf.push_bytes(data.view_of())
-                buf.push_byte(0u8)
-                count += 1u64
-            }
+        scratch.clear()
+        let ok: bool = try {
+            std.sys.Fs.read_into(pjoin(mod_dir, rel), mut scratch)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            mod_dir_blake3_feed(mut hasher, rel, scratch.view_of())
+            count += 1u64
         }
         i += 1u64
     }
     if count == 0u64 {
         return ""
     }
-    let digest: [u8; 32] = std.hash.blake3(buf.view_of())
-    fmt_hex_bytes(digest)
+    fmt_hex_bytes(hasher.finish())
 }
 
 priv fn parse_u64_hex_strict(t: str) -> Option<u64> {

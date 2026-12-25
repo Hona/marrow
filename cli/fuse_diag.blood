@@ -10,7 +10,7 @@ priv const FUSE_MAX_RECIPE_ING_DEPTH: u64 = 32u64
 /// Per-phase elapsed durations in nanoseconds for one `marrow fuse` run.
 @derive(Copy)
 priv struct FuseTimings {
-    /// Manifest discovery, SDK dependency resolution, DAG solve, and dispatch codegen.
+    /// Manifest discovery, recipe preflight (`--compile`), SDK dependency resolution, DAG solve, and dispatch codegen.
     pub discover_solve_ns: u64
     /// Staging the SDK and mod sources into a temporary build workspace (`--compile` only).
     pub stage_workspace_ns: u64
@@ -20,7 +20,7 @@ priv struct FuseTimings {
     pub export_content_ns: u64
     /// Ingesting assets/data, validating recipes/tags, and finalizing binary pack sections.
     pub assets_data_ns: u64
-    /// Sealing/hashing the `.clot` image and writing output files to disk.
+    /// Sealing/hashing the `.clot` image, lockfile encoding, post-seal warning/top-input scans, and writing output files to disk.
     pub pack_write_ns: u64
     /// Total end-to-end elapsed time in nanoseconds.
     pub total_ns: u64
@@ -1030,22 +1030,89 @@ priv fn fuse_validate_mod_dir_data(
     }
 }
 
+/// Collects `data/<ns>/recipe/**/*.json` and `data/<ns>/recipes/**/*.json` in sorted order
+/// without walking unrelated `data/` subtrees (such as `tags/`, `loot_table/`, or `worldgen/`).
+priv fn fuse_collect_mod_recipe_paths(
+    mod_dir: str,
+    mut pack_paths: Vec<str>,
+    mut full_paths: Vec<str>,
+) needs { std.sys.Fs } {
+    let ddir: str = pjoin(mod_dir, "data")
+    if !fs_is_dir(ddir) {
+        return
+    }
+    let ns_entries: Vec<std.sys.DirEntry> = fs_list_sorted_entries(ddir)
+    let ni: u64 = 0u64
+    while ni < ns_entries.len() {
+        let ns: str = ns_entries[ni].name
+        if ns.len() > 0u64 && ns.byte(0u64) != '.' && dir_entry_is_dir(ns_entries[ni].kind, ddir, ns) {
+            let ns_dir: str = pjoin(ddir, ns)
+            let cat_entries: Vec<std.sys.DirEntry> = fs_list_sorted_entries(ns_dir)
+            let ci: u64 = 0u64
+            while ci < cat_entries.len() {
+                let cat: str = cat_entries[ci].name
+                if (cat == "recipe" || cat == "recipes") && dir_entry_is_dir(cat_entries[ci].kind, ns_dir, cat) {
+                    let cat_dir: str = pjoin(ns_dir, cat)
+                    let rels: Vec<str> = Vec.new<str>()
+                    collect_files_rec(cat_dir, "", mut rels)
+                    let ri: u64 = 0u64
+                    while ri < rels.len() {
+                        let pack_path: str = "data/${ns}/${cat}/${rels[ri]}"
+                        if fuse_classify_recipe_pack_path(pack_path) != 0u8 {
+                            full_paths.push(pjoin(cat_dir, rels[ri]))
+                            pack_paths.push(move pack_path)
+                        }
+                        ri += 1u64
+                    }
+                }
+                ci += 1u64
+            }
+        }
+        ni += 1u64
+    }
+}
+
 /// Fast preflight check on target mod(s) in `mods_dir` before invoking the Blood compiler.
-priv fn fuse_preflight_target_recipes(mods_dir: str, mc_code: u32) -> Result<(), str> needs { std.sys.Fs } {
+/// Only inspects `data/<ns>/recipe/` and `data/<ns>/recipes/` because tag JSON issues are
+/// non-fatal warnings validated later during `assets_data`.
+priv fn fuse_preflight_target_recipes(mods_dir: str, mc_code: u32) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
     let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
     let mod_dirs: Vec<str> = Vec.new<str>()
     match fuse_load_initial_mods(mods_dir, mut mods, mut mod_dirs) {
         .Ok { .. } => (),
         .Err { .. } => return .Ok(()),
     }
-    let errors: Vec<str> = Vec.new<str>()
-    let ignored_warnings: Vec<str> = Vec.new<str>()
+    let pack_paths: Vec<str> = Vec.new<str>()
+    let full_paths: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < mod_dirs.len() {
-        fuse_validate_mod_dir_data(mod_dirs[i], mc_code, mut errors, mut ignored_warnings)
+        fuse_collect_mod_recipe_paths(mod_dirs[i], mut pack_paths, mut full_paths)
         i += 1u64
     }
-    let _ = ignored_warnings
+    let errors: Vec<str> = Vec.new<str>()
+    let total: u64 = full_paths.len()
+    let off: u64 = 0u64
+    while off < total {
+        let end: u64 = if total - off > FUSE_PAR_READ_BATCH_FILES { off + FUSE_PAR_READ_BATCH_FILES } else { total }
+        let blobs: Vec<Option<Vec<u8>>> = fuse_read_paths_in_pool(full_paths.view_of()[off..end], FUSE_PAR_READ_MAX_WORKERS)
+        let bi: u64 = 0u64
+        while bi < blobs.len() {
+            let got: Option<Vec<u8>> = std.mem.replace(mut blobs[bi], .None)
+            if got is .Some(raw) {
+                let pp: str = pack_paths[off + bi]
+                let diags: Vec<FuseDataDiag> = fuse_validate_recipe_json(pp, raw.view_of(), mc_code)
+                let di: u64 = 0u64
+                while di < diags.len() {
+                    if diags[di].is_error {
+                        errors.push("${diags[di].path}: ${diags[di].reason}")
+                    }
+                    di += 1u64
+                }
+            }
+            bi += 1u64
+        }
+        off = end
+    }
     if errors.len() > 0u64 {
         return .Err(fuse_format_recipe_errors(errors))
     }
@@ -1172,18 +1239,18 @@ priv fn fuse_collect_blood_sizes_rec(
     mut out: Vec<FuseInputSize>,
 ) needs { std.sys.Fs } {
     let dir: str = if rel_prefix.len() == 0u64 { base_dir.clone() } else { pjoin(base_dir, rel_prefix) }
-    let names: Vec<str> = fs_list_sorted_names(dir)
+    let entries: Vec<std.sys.DirEntry> = fs_list_sorted_entries(dir)
     let i: u64 = 0u64
-    while i < names.len() {
-        let nm: str = names[i]
+    while i < entries.len() {
+        let kind: std.sys.FileKind = entries[i].kind
+        let nm: str = entries[i].name
         let rel: str = if rel_prefix.len() == 0u64 { nm.clone() } else { "${rel_prefix}/${nm}" }
-        let full: str = pjoin(dir, nm)
-        if fs_is_dir(full) {
+        if dir_entry_is_dir(kind, dir, nm) {
             if !fuse_skip_blood_scan_dir(nm) {
                 fuse_collect_blood_sizes_rec(base_dir, rel, mod_id, excluded_rels, ci, mut out)
             }
         } else if nm.ends_with(".blood") && !fuse_rel_is_excluded(excluded_rels, rel, ci) {
-            let sz: u64 = fuse_file_size_bytes(full)
+            let sz: u64 = fuse_file_size_bytes(pjoin(dir, nm))
             out.push(FuseInputSize {
                 path: "${mod_id}/${rel}"
                 bytes: sz

@@ -802,13 +802,33 @@ priv fn fuse_dir_has_blockstates(mod_dir: str) -> bool needs { std.sys.Fs } {
     if !fs_is_dir(adir) {
         return false
     }
-    let rels: Vec<str> = Vec.new<str>()
-    collect_files_rec(adir, "", mut rels)
+    let ns_entries: Vec<std.sys.DirEntry> = fs_list_dir(adir)
     let i: u64 = 0u64
-    while i < rels.len() {
-        let rel: str = doc_normalize_path(rels[i])
-        if fuse_is_blockstate_rel(rel) {
-            return true
+    while i < ns_entries.len() {
+        let ns: str = ns_entries[i].name
+        if ns.len() > 0u64 && ns.byte(0u64) != '.' && dir_entry_is_dir(ns_entries[i].kind, adir, ns) {
+            let ns_dir: str = pjoin(adir, ns)
+            let cat_entries: Vec<std.sys.DirEntry> = fs_list_dir(ns_dir)
+            let ci: u64 = 0u64
+            while ci < cat_entries.len() {
+                if cat_entries[ci].name == "blockstates" && dir_entry_is_dir(cat_entries[ci].kind, ns_dir, "blockstates") {
+                    let bs_dir: str = pjoin(ns_dir, "blockstates")
+                    let bs_entries: Vec<std.sys.DirEntry> = fs_list_dir(bs_dir)
+                    let j: u64 = 0u64
+                    while j < bs_entries.len() {
+                        let fnm: str = bs_entries[j].name
+                        if fnm.len() > 5u64
+                            && fnm.byte(0u64) != '.'
+                            && fnm.ends_with(".json")
+                            && !dir_entry_is_dir(bs_entries[j].kind, bs_dir, fnm)
+                        {
+                            return true
+                        }
+                        j += 1u64
+                    }
+                }
+                ci += 1u64
+            }
         }
         i += 1u64
     }
@@ -1229,6 +1249,20 @@ priv fn fuse_mods_from_dir_with_outputs(
     extra: FuseExtraOptions,
     excluded_keys: Vec<str>,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
+    provide { std.tasks.Tasks.Deterministic } {
+        fuse_mods_from_dir_with_outputs_tasks(mods_dir, sdk_root, mc_ver, allow_host_caps, include_c_tags, extra, excluded_keys)
+    }
+}
+
+priv fn fuse_mods_from_dir_with_outputs_tasks(
+    mods_dir: str,
+    sdk_root: str,
+    mc_ver: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    extra: FuseExtraOptions,
+    excluded_keys: Vec<str>,
+) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if !fs_is_dir(mods_dir) {
         return empty_fuse_run_err("mods directory not found: ${mods_dir}")
     }
@@ -1321,14 +1355,18 @@ priv fn fuse_mods_from_dir_with_outputs(
     let stage: FuseAssetStage = fuse_stage_new(want_c_tags)
     fuse_stage_seed_mcat(mut stage, mods.view_of(), mod_dirs.view_of(), solved.order.view_of())
 
-    let ai: u64 = 0u64
-    while ai < resolved_n {
-        let orig_idx: u64 = solved.order[ai].to_u64()
-        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx], excluded_keys, orig_idx < initial_mod_count) {
-            .Ok { .. } => (),
-            .Err { error } => return empty_fuse_run_err(error),
-        }
-        ai += 1u64
+    let ingested: FuseModIngestResult = match fuse_stage_ingest_mod_dirs(
+        mut stage,
+        mut cb,
+        mods,
+        mod_dirs,
+        solved.order.view_of(),
+        excluded_keys,
+        initial_mod_count,
+        false,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => return empty_fuse_run_err(error),
     }
     match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, solved.order.view_of(), extra, mc_ver, excluded_keys) {
         .Ok { .. } => (),
@@ -1361,8 +1399,8 @@ priv fn fuse_mods_from_dir_with_outputs(
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
     }
-    let codegen_ns: u64 = std.sys.Clock.now() - t_cg0
-    let total_ns: u64 = std.sys.Clock.now() - t_start
+    let t_post0: u64 = std.sys.Clock.now()
+    let codegen_ns: u64 = fuse_elapsed_ns(t_cg0, t_post0)
 
     let b3_hex: str = if image.len() >= 64u64 { fmt_hex_bytes(image.view_of()[32u64..64u64]) } else { "" }
     let img_len: u64 = image.len()
@@ -1373,16 +1411,19 @@ priv fn fuse_mods_from_dir_with_outputs(
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, false)
     fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
-    fuse_append_warnings(mut warnings, fuse_detect_unpackable_asset_warnings(mods, mod_dirs, solved.order.view_of(), excluded_keys))
+    fuse_append_warnings(mut warnings, ingested.pack_warnings)
     fuse_append_warnings(mut warnings, fin.item_warnings)
     let top_blood: Vec<FuseInputSize> = fuse_collect_top_blood_files(mods, mod_dirs, solved.order.view_of(), excluded_keys, FUSE_TOP_INPUTS_LIMIT)
+    let t_post1: u64 = std.sys.Clock.now()
+    let post_ns: u64 = fuse_elapsed_ns(t_post0, t_post1)
+    let total_ns: u64 = fuse_elapsed_ns(t_start, t_post1)
     let timings: FuseTimings = FuseTimings {
         discover_solve_ns: parse_ns + solve_ns + codegen_ns
         stage_workspace_ns: 0u64
         compile_blood_ns: 0u64
         export_content_ns: 0u64
         assets_data_ns: assets_data_ns
-        pack_write_ns: pack_write_ns
+        pack_write_ns: pack_write_ns + post_ns
         total_ns: total_ns
     }
 
@@ -4192,114 +4233,739 @@ priv fn fuse_rel_is_excluded(excluded_rels: Vec<str>, rel: str, case_insensitive
     str_vec_contains(excluded_rels, rel_key)
 }
 
-priv fn fuse_stage_ingest_mod_dir(
-    mut st: FuseAssetStage,
-    mut cb: pack.ClotBuilder,
+priv const FUSE_PAR_READ_MIN_FILES: u64 = 16u64
+priv const FUSE_PAR_READ_BATCH_FILES: u64 = 1024u64
+priv const FUSE_PAR_READ_MAX_WORKERS: u64 = 32u64
+priv const FUSE_PAR_WALK_MAX_WORKERS: u64 = 16u64
+
+priv const FUSE_ITEM_HASH_ONLY: u8 = 0u8
+priv const FUSE_ITEM_ASSET: u8 = 1u8
+priv const FUSE_ITEM_DATA: u8 = 2u8
+priv const FUSE_ITEM_RPACK: u8 = 3u8
+
+/// One ordered `PackAssetScan` event recorded while walking a mod's asset roots.
+/// When `issue_reason` is non-empty it records a direct `ArchiveError`; otherwise
+/// `file_ord` indexes the mod's ingested `assets`/`data`/`resourcepacks` byte lengths.
+priv struct FuseScanEvent {
+    pub rel: str
+    pub issue_reason: str
+    pub file_ord: u64
+}
+
+/// Ordered single-pass ingestion plan for one resolved mod directory.
+priv struct FuseModIngestPlan {
+    pub mod_id: str
+    pub mod_dir: str
+    pub is_target: bool
+    pub hash_assets_inline: bool
+    pub hash_data_inline: bool
+    pub hash_rpack_inline: bool
+    pub other0: Vec<str>
+    pub assets_rels: Vec<str>
+    pub other1: Vec<str>
+    pub data_rels: Vec<str>
+    pub other2: Vec<str>
+    pub rpack_rels: Vec<str>
+    pub rpack_err: str
+    pub other3: Vec<str>
+    pub scan_events: Vec<FuseScanEvent>
+}
+
+/// One flat read task in exact deterministic `(mod_slot, sorted_rel)` order.
+priv struct FuseReadItem {
+    pub mod_slot: u64
+    pub kind: u8
+    pub rel: str
+}
+
+/// Side outputs computed in the same pass as mod asset ingestion so `marrow fuse`
+/// does not re-walk, re-stat, or re-read `assets/`, `data/`, and `resourcepacks/`.
+priv struct FuseModIngestResult {
+    pub pack_warnings: Vec<str>
+    pub mod_blake3_hex: Vec<str>
+}
+
+priv fn fuse_read_paths_seq(paths: [str]) -> Vec<Option<Vec<u8>>> needs { std.sys.Fs } {
+    let n: u64 = paths.len()
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(fs_read_bytes(paths[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn fuse_clamp_workers(requested: u64) -> u64 needs { std.tasks.Tasks } {
+    if requested <= 1u64 || std.tasks.Tasks.width() <= 1u64 {
+        return 1u64
+    }
+    let limit: u64 = std.tasks.Tasks.carrier_limit()
+    let avail: u64 = if limit > 2u64 { limit - 1u64 } else { 1u64 }
+    if requested < avail { requested } else { avail }
+}
+
+priv fn fuse_read_paths_in_pool(paths: [str], max_workers: u64) -> Vec<Option<Vec<u8>>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let n: u64 = paths.len()
+    let workers: u64 = if n < FUSE_PAR_READ_MIN_FILES { 1u64 } else { fuse_clamp_workers(max_workers) }
+    if workers <= 1u64 {
+        return fuse_read_paths_seq(paths)
+    }
+    std.tasks.for_n_bounded<Option<Vec<u8>>>(n, workers, |i: u64| -> Option<Vec<u8>> {
+        fs_read_bytes(paths[i])
+    })
+}
+
+priv fn fuse_walk_pack_root_rec(
+    root_dir: str,
+    root_name: str,
+    sub_prefix: str,
+    depth: u32,
+    in_scan: bool,
+    excluded_rels: Vec<str>,
+    ci: bool,
+    mut out_rels: Vec<str>,
+    mut file_ord: u64,
+    mut scan_events: Vec<FuseScanEvent>,
+) needs { std.sys.Fs } {
+    let cur: str = if sub_prefix.len() == 0u64 { root_dir.clone() } else { pjoin(root_dir, sub_prefix) }
+    let entries: Vec<std.sys.DirEntry> = fs_list_sorted_entries(cur)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let kind: std.sys.FileKind = entries[i].kind
+        let nm: str = entries[i].name
+        i += 1u64
+        if nm.len() == 0u64 || nm.byte(0u64) == '.' {
+            continue
+        }
+        let sub_rel: str = if sub_prefix.len() == 0u64 { nm.clone() } else { pjoin(sub_prefix, nm) }
+        if fuse_rel_is_excluded(excluded_rels, sub_rel, ci) {
+            continue
+        }
+        let rel: str = "${root_name}/${sub_rel}"
+        let eff_kind: std.sys.FileKind = kind
+        let stat_failed: bool = false
+        if kind == std.sys.FileKind.Other {
+            match parity_lstat_res(pjoin(root_dir, sub_rel)) {
+                .Ok(st) => { eff_kind = st.kind },
+                .Err(_) => { stat_failed = true },
+            }
+        }
+        if stat_failed {
+            if in_scan {
+                scan_events.push(FuseScanEvent {
+                    rel: move rel
+                    issue_reason: "cannot inspect file metadata"
+                    file_ord: 0u64
+                })
+            }
+            out_rels.push(move sub_rel)
+            file_ord += 1u64
+        } else if eff_kind == std.sys.FileKind.Dir {
+            let child_scan: bool = if in_scan && depth >= PACK_ASSET_MAX_DEPTH {
+                scan_events.push(FuseScanEvent {
+                    rel: move rel
+                    issue_reason: "directory nesting exceeds maximum depth of ${PACK_ASSET_MAX_DEPTH}"
+                    file_ord: 0u64
+                })
+                false
+            } else {
+                in_scan
+            }
+            fuse_walk_pack_root_rec(root_dir, root_name, sub_rel, depth + 1u32, child_scan, excluded_rels, ci, mut out_rels, mut file_ord, mut scan_events)
+        } else if eff_kind == std.sys.FileKind.File {
+            if in_scan {
+                scan_events.push(FuseScanEvent {
+                    rel: move rel
+                    issue_reason: ""
+                    file_ord: file_ord
+                })
+            }
+            out_rels.push(move sub_rel)
+            file_ord += 1u64
+        } else if eff_kind == std.sys.FileKind.Symlink {
+            if in_scan {
+                scan_events.push(FuseScanEvent {
+                    rel: move rel
+                    issue_reason: "symlinks and reparse points are not allowed"
+                    file_ord: 0u64
+                })
+            }
+            out_rels.push(move sub_rel)
+            file_ord += 1u64
+        } else {
+            if in_scan {
+                scan_events.push(FuseScanEvent {
+                    rel: move rel
+                    issue_reason: "non-regular special file is not allowed"
+                    file_ord: 0u64
+                })
+            }
+            out_rels.push(move sub_rel)
+            file_ord += 1u64
+        }
+    }
+}
+
+priv fn fuse_probe_pack_root(
+    mod_dir: str,
+    root_name: str,
+    mut scan_events: Vec<FuseScanEvent>,
+) -> bool needs { std.sys.Fs } {
+    let root_dir: str = pjoin(mod_dir, root_name)
+    match parity_lstat_res(root_dir) {
+        .Err(ek) => {
+            if ek != std.sys.IoKind.NotFound {
+                scan_events.push(FuseScanEvent {
+                    rel: root_name.clone()
+                    issue_reason: "cannot inspect directory metadata"
+                    file_ord: 0u64
+                })
+            }
+            false
+        },
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                scan_events.push(FuseScanEvent {
+                    rel: root_name.clone()
+                    issue_reason: "symlinks and reparse points are not allowed"
+                    file_ord: 0u64
+                })
+                false
+            } else {
+                st.kind == std.sys.FileKind.Dir
+            }
+        },
+    }
+}
+
+priv fn fuse_push_other_rel(
+    bucket: u8,
+    move rel: str,
+    mut other0: Vec<str>,
+    mut other1: Vec<str>,
+    mut other2: Vec<str>,
+    mut other3: Vec<str>,
+) {
+    if bucket == 0u8 {
+        other0.push(move rel)
+    } else if bucket == 1u8 {
+        other1.push(move rel)
+    } else if bucket == 2u8 {
+        other2.push(move rel)
+    } else {
+        other3.push(move rel)
+    }
+}
+
+priv fn fuse_plan_mod_dir(
     mod_id: str,
     mod_dir: str,
     excluded_keys: Vec<str>,
     is_target: bool,
-) -> Result<(), str> needs { std.sys.Fs } {
-    let ci: bool = cli_is_case_insensitive_fs()
-    let adir: str = pjoin(mod_dir, "assets")
-    if fs_is_dir(adir) {
-        let excluded_rels: Vec<str> = fuse_collect_excluded_rels(adir, excluded_keys, ci)
-        let rels: Vec<str> = Vec.new<str>()
-        collect_files_rec(adir, "", mut rels)
-        let ri: u64 = 0u64
-        while ri < rels.len() {
-            let rel: str = rels[ri]
-            if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
-                let full: str = pjoin(adir, rel)
-                match fs_read_bytes(full) {
-                    .Some(data) => {
-                        let pack_path: str = make_asset_ns_path(mod_id, rel)
-                        let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
-                        fuse_stage_datapack_file(mut st, pack_path, data.view_of())
-                    },
-                    .None => return .Err("cannot read asset ${full}"),
-                }
-            }
-            ri += 1u64
-        }
+    compute_hashes: bool,
+    ci: bool,
+) -> FuseModIngestPlan needs { std.sys.Fs } {
+    let scan_events: Vec<FuseScanEvent> = Vec.new<FuseScanEvent>()
+    let file_ord: u64 = 0u64
+
+    let assets_rels: Vec<str> = Vec.new<str>()
+    let has_assets_dir: bool = fuse_probe_pack_root(mod_dir, "assets", mut scan_events)
+    if has_assets_dir {
+        let adir: str = pjoin(mod_dir, "assets")
+        let excl: Vec<str> = fuse_collect_excluded_rels(adir, excluded_keys, ci)
+        fuse_walk_pack_root_rec(adir, "assets", "", 1u32, true, excl, ci, mut assets_rels, mut file_ord, mut scan_events)
     }
-    let ddir: str = pjoin(mod_dir, "data")
-    if fs_is_dir(ddir) {
-        let excluded_rels: Vec<str> = fuse_collect_excluded_rels(ddir, excluded_keys, ci)
-        let drels: Vec<str> = Vec.new<str>()
-        collect_files_rec(ddir, "", mut drels)
-        let di: u64 = 0u64
-        while di < drels.len() {
-            let rel: str = drels[di]
-            if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
-                let full: str = pjoin(ddir, rel)
-                match fs_read_bytes(full) {
-                    .Some(data) => {
-                        let pack_path: str = pjoin("data", rel)
-                        let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
-                        fuse_stage_datapack_file_owned(mut st, pack_path, data.view_of(), is_target)
-                    },
-                    .None => return .Err("cannot read data file ${full}"),
-                }
-            }
-            di += 1u64
-        }
+
+    let data_rels: Vec<str> = Vec.new<str>()
+    let has_data_dir: bool = fuse_probe_pack_root(mod_dir, "data", mut scan_events)
+    if has_data_dir {
+        let ddir: str = pjoin(mod_dir, "data")
+        let excl: Vec<str> = fuse_collect_excluded_rels(ddir, excluded_keys, ci)
+        fuse_walk_pack_root_rec(ddir, "data", "", 1u32, true, excl, ci, mut data_rels, mut file_ord, mut scan_events)
     }
-    let rdir: str = pjoin(mod_dir, "resourcepacks")
-    if fs_is_dir(rdir) {
+
+    let rpack_rels: Vec<str> = Vec.new<str>()
+    let rpack_err: str = ""
+    let has_rpack_dir: bool = fuse_probe_pack_root(mod_dir, "resourcepacks", mut scan_events)
+    if has_rpack_dir {
         if !manifest.is_safe_builtin_pack_id(mod_id) {
-            return .Err("mod '${mod_id}' cannot ship resourcepacks/: mod id must match [a-z0-9_.-]+")
-        }
-        let excluded_rels: Vec<str> = fuse_collect_excluded_rels(rdir, excluded_keys, ci)
-        let rrels: Vec<str> = Vec.new<str>()
-        collect_files_rec(rdir, "", mut rrels)
-        let seen_packs: Vec<str> = Vec.new<str>()
-        let seen_pack_set: Map<str, bool> = Map.new<str, bool>()
-        let seen_pack_meta: Map<str, bool> = Map.new<str, bool>()
-        let ri: u64 = 0u64
-        while ri < rrels.len() {
-            let rel: str = rrels[ri]
-            if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
+            rpack_err = "mod '${mod_id}' cannot ship resourcepacks/: mod id must match [a-z0-9_.-]+"
+        } else {
+            let rdir: str = pjoin(mod_dir, "resourcepacks")
+            let excl: Vec<str> = fuse_collect_excluded_rels(rdir, excluded_keys, ci)
+            let raw_rrels: Vec<str> = Vec.new<str>()
+            fuse_walk_pack_root_rec(rdir, "resourcepacks", "", 1u32, true, excl, ci, mut raw_rrels, mut file_ord, mut scan_events)
+            // Validate built-in resource pack paths before scheduling reads so disallowed
+            // entries are never opened and preserve exact deterministic error order.
+            let ri: u64 = 0u64
+            while ri < raw_rrels.len() {
+                let rel: str = raw_rrels[ri]
                 let norm_rel: str = rel.replace("\\", "/")
                 let mod_rel: str = "resourcepacks/${norm_rel}"
                 if !manifest.is_allowed_builtin_resourcepack_path(mod_rel) {
-                    return .Err("mod '${mod_id}': disallowed built-in resource pack entry '${mod_rel}' (expected resourcepacks/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...})")
+                    rpack_err = "mod '${mod_id}': disallowed built-in resource pack entry '${mod_rel}' (expected resourcepacks/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...})"
+                    break
                 }
                 let .Some(pid) = builtin_pack_id_of_rel(norm_rel) else {
-                    return .Err("mod '${mod_id}': invalid built-in resource pack entry '${mod_rel}'")
+                    rpack_err = "mod '${mod_id}': invalid built-in resource pack entry '${mod_rel}'"
+                    break
                 }
                 if mod_id == "marrow" && pid == "virtual" {
-                    return .Err("mod '${mod_id}': built-in resource pack id 'marrow:virtual' is reserved")
+                    rpack_err = "mod '${mod_id}': built-in resource pack id 'marrow:virtual' is reserved"
+                    break
+                }
+                rpack_rels.push(rel.clone())
+                ri += 1u64
+            }
+        }
+    }
+
+    let other0: Vec<str> = Vec.new<str>()
+    let other1: Vec<str> = Vec.new<str>()
+    let other2: Vec<str> = Vec.new<str>()
+    let other3: Vec<str> = Vec.new<str>()
+    let hash_assets_inline: bool = false
+    let hash_data_inline: bool = false
+    let hash_rpack_inline: bool = false
+    if compute_hashes && rpack_err.len() == 0u64 {
+        let mod_excl: Vec<str> = fuse_collect_excluded_rels(mod_dir, excluded_keys, ci)
+        let top: Vec<std.sys.DirEntry> = fs_list_sorted_entries(mod_dir)
+        let ti: u64 = 0u64
+        while ti < top.len() {
+            let kind: std.sys.FileKind = top[ti].kind
+            let nm: str = top[ti].name
+            ti += 1u64
+            if nm.len() == 0u64 || nm.byte(0u64) == '.' {
+                continue
+            }
+            if nm == "assets" && has_assets_dir {
+                hash_assets_inline = true
+                continue
+            }
+            if nm == "data" && has_data_dir {
+                hash_data_inline = true
+                continue
+            }
+            if nm == "resourcepacks" && has_rpack_dir {
+                hash_rpack_inline = true
+                continue
+            }
+            let is_dir: bool = dir_entry_is_dir(kind, mod_dir, nm)
+            if is_dir && (nm == "build" || nm == "target") {
+                continue
+            }
+            let bucket: u8 = if nm <= "assets" {
+                0u8
+            } else if nm <= "data" {
+                1u8
+            } else if nm <= "resourcepacks" {
+                2u8
+            } else {
+                3u8
+            }
+            if is_dir {
+                let sub: Vec<str> = Vec.new<str>()
+                collect_files_rec(mod_dir, nm, mut sub)
+                let si: u64 = 0u64
+                while si < sub.len() {
+                    let srel: str = sub[si]
+                    if !fuse_rel_is_excluded(mod_excl, srel, ci) {
+                        fuse_push_other_rel(bucket, srel.clone(), mut other0, mut other1, mut other2, mut other3)
+                    }
+                    si += 1u64
+                }
+            } else if !fuse_rel_is_excluded(mod_excl, nm, ci) {
+                fuse_push_other_rel(bucket, nm.clone(), mut other0, mut other1, mut other2, mut other3)
+            }
+        }
+    }
+
+    FuseModIngestPlan {
+        mod_id: mod_id.clone()
+        mod_dir: mod_dir.clone()
+        is_target: is_target
+        hash_assets_inline: hash_assets_inline
+        hash_data_inline: hash_data_inline
+        hash_rpack_inline: hash_rpack_inline
+        other0: move other0
+        assets_rels: move assets_rels
+        other1: move other1
+        data_rels: move data_rels
+        other2: move other2
+        rpack_rels: move rpack_rels
+        rpack_err: move rpack_err
+        other3: move other3
+        scan_events: move scan_events
+    }
+}
+
+priv fn fuse_enqueue_plan_rels(
+    mod_slot: u64,
+    kind: u8,
+    base_dir: str,
+    rels: [str],
+    mut items: Vec<FuseReadItem>,
+    mut full_paths: Vec<str>,
+) {
+    let i: u64 = 0u64
+    while i < rels.len() {
+        let rel: str = rels[i]
+        full_paths.push(pjoin(base_dir, rel))
+        items.push(FuseReadItem {
+            mod_slot: mod_slot
+            kind: kind
+            rel: rel.clone()
+        })
+        i += 1u64
+    }
+}
+
+priv fn fuse_finalize_mod_ingest(
+    plan: FuseModIngestPlan,
+    compute_hashes: bool,
+    mut seen_packs: Vec<str>,
+    mut seen_pack_set: Map<str, bool>,
+    mut seen_pack_meta: Map<str, bool>,
+    mut file_lens: Vec<u64>,
+    mut hasher: std.hash.Blake3,
+    mut hash_count: u64,
+    mut pack_warnings: Vec<str>,
+    mut mod_blake3_hex: Vec<str>,
+) -> Result<(), str> {
+    if plan.rpack_err.len() > 0u64 {
+        return .Err(plan.rpack_err.clone())
+    }
+    let pi: u64 = 0u64
+    while pi < seen_packs.len() {
+        let pid: str = seen_packs[pi]
+        if !seen_pack_meta.contains(pid) {
+            return .Err("mod '${plan.mod_id}': built-in resource pack 'resourcepacks/${pid}/' is missing pack.mcmeta")
+        }
+        pi += 1u64
+    }
+    seen_packs.clear()
+    seen_pack_set.clear()
+    seen_pack_meta.clear()
+
+    let max_bytes: u64 = manifest.MAX_ASSETS_ARCHIVE_BYTES
+    let max_entry_bytes: u64 = manifest.MAX_ASSETS_ENTRY_BYTES
+    let max_entries: u64 = manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64()
+    if plan.scan_events.len() > 0u64 {
+        let scan: PackAssetScan = pack_asset_scan_new()
+        let ei: u64 = 0u64
+        while ei < plan.scan_events.len() {
+            let ev: FuseScanEvent = plan.scan_events[ei]
+            if ev.issue_reason.len() > 0u64 {
+                pack_asset_scan_push_issue(mut scan, ev.rel.clone(), ev.issue_reason.clone())
+            } else {
+                let flen: u64 = if ev.file_ord < file_lens.len() { file_lens[ev.file_ord] } else { 0u64 }
+                pack_asset_scan_record_file(mut scan, ev.rel, flen, max_bytes, max_entry_bytes)
+            }
+            ei += 1u64
+        }
+        pack_asset_scan_finish(mut scan, max_bytes, max_entries)
+        append_pack_asset_warnings(plan.mod_id, scan, max_bytes, max_entries, mut pack_warnings)
+    }
+    file_lens.clear()
+
+    if compute_hashes {
+        if hash_count > 0u64 {
+            mod_blake3_hex.push(fmt_hex_bytes(hasher.finish()))
+        } else {
+            mod_blake3_hex.push("")
+        }
+        hasher.reset()
+        hash_count = 0u64
+    }
+    .Ok(())
+}
+
+priv fn fuse_stage_ingest_mod_dirs_with_workers(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    mods: Vec<manifest.ModManifest>,
+    mod_dirs: Vec<str>,
+    order: [u32],
+    excluded_keys: Vec<str>,
+    initial_mod_count: u64,
+    compute_hashes: bool,
+    max_workers: u64,
+) -> Result<FuseModIngestResult, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let resolved_n: u64 = order.len()
+    let ci: bool = cli_is_case_insensitive_fs()
+    let slot_ids: Vec<str> = Vec.with_capacity<str>(resolved_n)
+    let slot_dirs: Vec<str> = Vec.with_capacity<str>(resolved_n)
+    let slot_targets: Vec<bool> = Vec.with_capacity<bool>(resolved_n)
+    let si: u64 = 0u64
+    while si < resolved_n {
+        let orig_idx: u64 = order[si].to_u64()
+        slot_ids.push(mods[orig_idx].id.clone())
+        slot_dirs.push(mod_dirs[orig_idx].clone())
+        slot_targets.push(orig_idx < initial_mod_count)
+        si += 1u64
+    }
+
+    let walk_req: u64 = if max_workers < FUSE_PAR_WALK_MAX_WORKERS { max_workers } else { FUSE_PAR_WALK_MAX_WORKERS }
+    let walk_workers: u64 = if resolved_n >= 2u64 { fuse_clamp_workers(walk_req) } else { 1u64 }
+    let plans: Vec<FuseModIngestPlan> = if walk_workers > 1u64 {
+        let ids_v: [str] = slot_ids.view_of()
+        let dirs_v: [str] = slot_dirs.view_of()
+        let tgts_v: [bool] = slot_targets.view_of()
+        std.tasks.for_n_bounded<FuseModIngestPlan>(resolved_n, walk_workers, |i: u64| -> FuseModIngestPlan {
+            fuse_plan_mod_dir(ids_v[i], dirs_v[i], excluded_keys, tgts_v[i], compute_hashes, ci)
+        })
+    } else {
+        let out: Vec<FuseModIngestPlan> = Vec.with_capacity<FuseModIngestPlan>(resolved_n)
+        let i: u64 = 0u64
+        while i < resolved_n {
+            out.push(fuse_plan_mod_dir(slot_ids[i], slot_dirs[i], excluded_keys, slot_targets[i], compute_hashes, ci))
+            i += 1u64
+        }
+        out
+    }
+
+    let total_est: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < resolved_n {
+        let p: FuseModIngestPlan = plans[pi]
+        total_est += p.other0.len() + p.assets_rels.len() + p.other1.len()
+            + p.data_rels.len() + p.other2.len() + p.rpack_rels.len() + p.other3.len()
+        pi += 1u64
+    }
+
+    let items: Vec<FuseReadItem> = Vec.with_capacity<FuseReadItem>(total_est)
+    let full_paths: Vec<str> = Vec.with_capacity<str>(total_est)
+    pi = 0u64
+    while pi < resolved_n {
+        let p: FuseModIngestPlan = plans[pi]
+        let mdir: str = p.mod_dir
+        if p.other0.len() > 0u64 {
+            fuse_enqueue_plan_rels(pi, FUSE_ITEM_HASH_ONLY, mdir, p.other0.view_of(), mut items, mut full_paths)
+        }
+        if p.assets_rels.len() > 0u64 {
+            fuse_enqueue_plan_rels(pi, FUSE_ITEM_ASSET, pjoin(mdir, "assets"), p.assets_rels.view_of(), mut items, mut full_paths)
+        }
+        if p.other1.len() > 0u64 {
+            fuse_enqueue_plan_rels(pi, FUSE_ITEM_HASH_ONLY, mdir, p.other1.view_of(), mut items, mut full_paths)
+        }
+        if p.data_rels.len() > 0u64 {
+            fuse_enqueue_plan_rels(pi, FUSE_ITEM_DATA, pjoin(mdir, "data"), p.data_rels.view_of(), mut items, mut full_paths)
+        }
+        if p.other2.len() > 0u64 {
+            fuse_enqueue_plan_rels(pi, FUSE_ITEM_HASH_ONLY, mdir, p.other2.view_of(), mut items, mut full_paths)
+        }
+        if p.rpack_rels.len() > 0u64 {
+            fuse_enqueue_plan_rels(pi, FUSE_ITEM_RPACK, pjoin(mdir, "resourcepacks"), p.rpack_rels.view_of(), mut items, mut full_paths)
+        }
+        if p.rpack_err.len() > 0u64 {
+            break
+        }
+        if p.other3.len() > 0u64 {
+            fuse_enqueue_plan_rels(pi, FUSE_ITEM_HASH_ONLY, mdir, p.other3.view_of(), mut items, mut full_paths)
+        }
+        pi += 1u64
+    }
+
+    let pack_warnings: Vec<str> = Vec.new<str>()
+    let mod_blake3_hex: Vec<str> = if compute_hashes { Vec.with_capacity<str>(resolved_n) } else { Vec.new<str>() }
+    let seen_packs: Vec<str> = Vec.new<str>()
+    let seen_pack_set: Map<str, bool> = Map.new<str, bool>()
+    let seen_pack_meta: Map<str, bool> = Map.new<str, bool>()
+    let file_lens: Vec<u64> = Vec.new<u64>()
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    let hash_count: u64 = 0u64
+    let cur_mod: u64 = 0u64
+
+    let total: u64 = items.len()
+    let off: u64 = 0u64
+    while off < total {
+        let end: u64 = if total - off > FUSE_PAR_READ_BATCH_FILES { off + FUSE_PAR_READ_BATCH_FILES } else { total }
+        let blobs: Vec<Option<Vec<u8>>> = fuse_read_paths_in_pool(full_paths.view_of()[off..end], max_workers)
+        let bi: u64 = 0u64
+        while bi < blobs.len() {
+            let idx: u64 = off + bi
+            let mslot: u64 = items[idx].mod_slot
+            while cur_mod < mslot {
+                match fuse_finalize_mod_ingest(
+                    plans[cur_mod],
+                    compute_hashes,
+                    mut seen_packs,
+                    mut seen_pack_set,
+                    mut seen_pack_meta,
+                    mut file_lens,
+                    mut hasher,
+                    mut hash_count,
+                    mut pack_warnings,
+                    mut mod_blake3_hex,
+                ) {
+                    .Ok { .. } => (),
+                    .Err { error } => return .Err(move error),
+                }
+                cur_mod += 1u64
+            }
+            let kind: u8 = items[idx].kind
+            let rel: str = items[idx].rel
+            let full: str = full_paths[idx]
+            let got: Option<Vec<u8>> = std.mem.replace(mut blobs[bi], .None)
+            if kind == FUSE_ITEM_HASH_ONLY {
+                if got is .Some(data) {
+                    mod_dir_blake3_feed(mut hasher, rel, data.view_of())
+                    hash_count += 1u64
+                }
+            } else if kind == FUSE_ITEM_ASSET {
+                let .Some(data) = got else {
+                    return .Err("cannot read asset ${full}")
+                }
+                let raw: [u8] = data.view_of()
+                file_lens.push(raw.len())
+                if plans[mslot].hash_assets_inline {
+                    let mod_rel: str = pjoin("assets", rel)
+                    mod_dir_blake3_feed(mut hasher, mod_rel, raw)
+                    hash_count += 1u64
+                }
+                let pack_path: str = make_asset_ns_path(plans[mslot].mod_id, rel)
+                let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, raw)
+                fuse_stage_datapack_file(mut st, pack_path, raw)
+            } else if kind == FUSE_ITEM_DATA {
+                let .Some(data) = got else {
+                    return .Err("cannot read data file ${full}")
+                }
+                let raw: [u8] = data.view_of()
+                file_lens.push(raw.len())
+                let pack_path: str = pjoin("data", rel)
+                if plans[mslot].hash_data_inline {
+                    mod_dir_blake3_feed(mut hasher, pack_path, raw)
+                    hash_count += 1u64
+                }
+                let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, raw)
+                fuse_stage_datapack_file_owned(mut st, pack_path, raw, plans[mslot].is_target)
+            } else {
+                let .Some(data) = got else {
+                    return .Err("cannot read built-in resource pack file ${full}")
+                }
+                let raw: [u8] = data.view_of()
+                file_lens.push(raw.len())
+                if plans[mslot].hash_rpack_inline {
+                    let hash_rel: str = pjoin("resourcepacks", rel)
+                    mod_dir_blake3_feed(mut hasher, hash_rel, raw)
+                    hash_count += 1u64
+                }
+                let mod_id: str = plans[mslot].mod_id
+                let norm_rel: str = rel.replace("\\", "/")
+                let mod_rel: str = "resourcepacks/${norm_rel}"
+                let .Some(pid) = builtin_pack_id_of_rel(norm_rel) else {
+                    return .Err("mod '${mod_id}': invalid built-in resource pack entry '${mod_rel}'")
                 }
                 if !seen_pack_set.contains(pid) {
                     seen_pack_set.insert(pid.clone(), true)
                     seen_packs.push(pid.clone())
                 }
-                let full: str = pjoin(rdir, rel)
-                match fs_read_bytes(full) {
-                    .Some(data) => {
-                        if is_builtin_pack_root_mcmeta(norm_rel) {
-                            if validate_builtin_pack_mcmeta(mod_rel, data.view_of()) is .Err { error } {
-                                return .Err("mod '${mod_id}': ${error}")
-                            }
-                            seen_pack_meta.insert(pid, true)
-                        }
-                        let pack_path: str = "${FUSE_BUILTIN_PACK_PREFIX}${mod_id}/${norm_rel}"
-                        let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
-                    },
-                    .None => return .Err("cannot read built-in resource pack file ${full}"),
+                if is_builtin_pack_root_mcmeta(norm_rel) {
+                    if validate_builtin_pack_mcmeta(mod_rel, raw) is .Err { error } {
+                        return .Err("mod '${mod_id}': ${error}")
+                    }
+                    seen_pack_meta.insert(pid, true)
                 }
+                let pack_path: str = "${FUSE_BUILTIN_PACK_PREFIX}${mod_id}/${norm_rel}"
+                let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, raw)
             }
-            ri += 1u64
+            bi += 1u64
         }
-        let pi: u64 = 0u64
-        while pi < seen_packs.len() {
-            let pid: str = seen_packs[pi]
-            if !seen_pack_meta.contains(pid) {
-                return .Err("mod '${mod_id}': built-in resource pack 'resourcepacks/${pid}/' is missing pack.mcmeta")
+        off = end
+    }
+
+    while cur_mod < resolved_n {
+        match fuse_finalize_mod_ingest(
+            plans[cur_mod],
+            compute_hashes,
+            mut seen_packs,
+            mut seen_pack_set,
+            mut seen_pack_meta,
+            mut file_lens,
+            mut hasher,
+            mut hash_count,
+            mut pack_warnings,
+            mut mod_blake3_hex,
+        ) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
+        }
+        cur_mod += 1u64
+    }
+
+    .Ok(FuseModIngestResult {
+        pack_warnings: move pack_warnings
+        mod_blake3_hex: move mod_blake3_hex
+    })
+}
+
+priv fn fuse_stage_ingest_mod_dirs(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    mods: Vec<manifest.ModManifest>,
+    mod_dirs: Vec<str>,
+    order: [u32],
+    excluded_keys: Vec<str>,
+    initial_mod_count: u64,
+    compute_hashes: bool,
+) -> Result<FuseModIngestResult, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    fuse_stage_ingest_mod_dirs_with_workers(
+        mut st,
+        mut cb,
+        mods,
+        mod_dirs,
+        order,
+        excluded_keys,
+        initial_mod_count,
+        compute_hashes,
+        FUSE_PAR_READ_MAX_WORKERS,
+    )
+}
+
+priv fn fuse_stage_ingest_extra_tree(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    root_dir: str,
+    prefix: str,
+    err_label: str,
+    excluded_keys: Vec<str>,
+    ci: bool,
+) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let excluded_rels: Vec<str> = fuse_collect_excluded_rels(root_dir, excluded_keys, ci)
+    let rels: Vec<str> = Vec.new<str>()
+    collect_files_rec(root_dir, "", mut rels)
+    let kept_rels: Vec<str> = Vec.with_capacity<str>(rels.len())
+    let full_paths: Vec<str> = Vec.with_capacity<str>(rels.len())
+    let ri: u64 = 0u64
+    while ri < rels.len() {
+        let rel: str = rels[ri]
+        if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
+            full_paths.push(pjoin(root_dir, rel))
+            kept_rels.push(rel.clone())
+        }
+        ri += 1u64
+    }
+    let total: u64 = full_paths.len()
+    let off: u64 = 0u64
+    while off < total {
+        let end: u64 = if total - off > FUSE_PAR_READ_BATCH_FILES { off + FUSE_PAR_READ_BATCH_FILES } else { total }
+        let blobs: Vec<Option<Vec<u8>>> = fuse_read_paths_in_pool(full_paths.view_of()[off..end], FUSE_PAR_READ_MAX_WORKERS)
+        let bi: u64 = 0u64
+        while bi < blobs.len() {
+            let idx: u64 = off + bi
+            let got: Option<Vec<u8>> = std.mem.replace(mut blobs[bi], .None)
+            match got {
+                .Some(data) => {
+                    let pack_path: str = pjoin(prefix, kept_rels[idx])
+                    let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
+                    fuse_stage_datapack_file(mut st, pack_path, data.view_of())
+                },
+                .None => return .Err("cannot read ${err_label} ${full_paths[idx]}"),
             }
-            pi += 1u64
+            bi += 1u64
         }
+        off = end
     }
     .Ok(())
 }
@@ -4309,16 +4975,16 @@ priv fn fuse_stage_ingest_assets_dir(
     mut cb: pack.ClotBuilder,
     dir: str,
     excluded_keys: Vec<str>,
-) -> Result<(), str> needs { std.sys.Fs } {
+) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
     let ci: bool = cli_is_case_insensitive_fs()
     let top_excluded: Vec<str> = fuse_collect_excluded_rels(dir, excluded_keys, ci)
-    let names: Vec<str> = fs_list_sorted_names(dir)
+    let entries: Vec<std.sys.DirEntry> = fs_list_sorted_entries(dir)
     let i: u64 = 0u64
-    while i < names.len() {
-        let nm: str = names[i]
+    while i < entries.len() {
+        let nm: str = entries[i].name
         if !fuse_rel_is_excluded(top_excluded, nm, ci) {
-            let full: str = pjoin(dir, nm)
-            if !fs_is_dir(full) && fuse_ends_with_ci(nm, ".clot") {
+            if !dir_entry_is_dir(entries[i].kind, dir, nm) && fuse_ends_with_ci(nm, ".clot") {
+                let full: str = pjoin(dir, nm)
                 match fuse_stage_ingest_clot_file(mut st, mut cb, full) {
                     .Ok { .. } => (),
                     .Err { error } => return .Err(move error),
@@ -4329,46 +4995,16 @@ priv fn fuse_stage_ingest_assets_dir(
     }
     let adir: str = pjoin(dir, "assets")
     if fs_is_dir(adir) {
-        let excluded_rels: Vec<str> = fuse_collect_excluded_rels(adir, excluded_keys, ci)
-        let rels: Vec<str> = Vec.new<str>()
-        collect_files_rec(adir, "", mut rels)
-        let ri: u64 = 0u64
-        while ri < rels.len() {
-            let rel: str = rels[ri]
-            if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
-                let full: str = pjoin(adir, rel)
-                match fs_read_bytes(full) {
-                    .Some(data) => {
-                        let pack_path: str = pjoin("assets", rel)
-                        let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
-                        fuse_stage_datapack_file(mut st, pack_path, data.view_of())
-                    },
-                    .None => return .Err("cannot read asset ${full}"),
-                }
-            }
-            ri += 1u64
+        match fuse_stage_ingest_extra_tree(mut st, mut cb, adir, "assets", "asset", excluded_keys, ci) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
         }
     }
     let ddir: str = pjoin(dir, "data")
     if fs_is_dir(ddir) {
-        let excluded_rels: Vec<str> = fuse_collect_excluded_rels(ddir, excluded_keys, ci)
-        let drels: Vec<str> = Vec.new<str>()
-        collect_files_rec(ddir, "", mut drels)
-        let di: u64 = 0u64
-        while di < drels.len() {
-            let rel: str = drels[di]
-            if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
-                let full: str = pjoin(ddir, rel)
-                match fs_read_bytes(full) {
-                    .Some(data) => {
-                        let pack_path: str = pjoin("data", rel)
-                        let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
-                        fuse_stage_datapack_file(mut st, pack_path, data.view_of())
-                    },
-                    .None => return .Err("cannot read data file ${full}"),
-                }
-            }
-            di += 1u64
+        match fuse_stage_ingest_extra_tree(mut st, mut cb, ddir, "data", "data file", excluded_keys, ci) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
         }
     }
     let meta_path: str = pjoin(dir, "pack.mcmeta")
@@ -4633,7 +5269,7 @@ priv fn fuse_stage_ingest_extra(
     extra: FuseExtraOptions,
     mc_ver: str,
     excluded_keys: Vec<str>,
-) -> Result<(), str> needs { std.sys.Fs } {
+) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
     let i: u64 = 0u64
     while i < extra.merge_clots.len() {
         match fuse_stage_ingest_clot_file(mut st, mut cb, extra.merge_clots[i]) {
@@ -7009,23 +7645,25 @@ priv fn fuse_compute_mod_dir_blake3_hex(mod_dir: str, excluded_keys: Vec<str>) -
         return compute_mod_dir_blake3_hex(mod_dir)
     }
     let rels: Vec<str> = Vec.new<str>()
-    collect_files_rec(mod_dir, "", mut rels)
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    collect_files_rec_skip_top_build(mod_dir, mut rels)
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
     let i: u64 = 0u64
     let count: u64 = 0u64
     while i < rels.len() {
         let rel: str = rels[i]
-        if !rel.starts_with("build/") && !rel.starts_with("target/") {
-            let rel_key: str = cli_canonical_path_key(rel, ci)
-            if !str_vec_contains(excluded_rels, rel_key) {
-                if fs_read_bytes(pjoin(mod_dir, rel)) is .Some(data) {
-                    buf.push_str(rel)
-                    buf.push_byte(0u8)
-                    buf.push_u64_le(data.len())
-                    buf.push_bytes(data.view_of())
-                    buf.push_byte(0u8)
-                    count += 1u64
-                }
+        let rel_key: str = cli_canonical_path_key(rel, ci)
+        if !str_vec_contains(excluded_rels, rel_key) {
+            scratch.clear()
+            let ok: bool = try {
+                std.sys.Fs.read_into(pjoin(mod_dir, rel), mut scratch)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok {
+                mod_dir_blake3_feed(mut hasher, rel, scratch.view_of())
+                count += 1u64
             }
         }
         i += 1u64
@@ -7033,8 +7671,7 @@ priv fn fuse_compute_mod_dir_blake3_hex(mod_dir: str, excluded_keys: Vec<str>) -
     if count == 0u64 {
         return ""
     }
-    let digest: [u8; 32] = std.hash.blake3(buf.view_of())
-    fmt_hex_bytes(digest)
+    fmt_hex_bytes(hasher.finish())
 }
 
 priv fn fuse_entry_blake3_hex(mod_dir: str, fallback_b3: str, excluded_keys: Vec<str>) -> str needs { std.sys.Fs } {
@@ -7075,6 +7712,21 @@ priv fn assemble_compiled_clot_with_outputs(
     extra: FuseExtraOptions,
     excluded_keys: Vec<str>,
 ) -> Result<FuseRunResult, str> needs { std.sys.Fs, std.sys.Clock } {
+    provide { std.tasks.Tasks.Deterministic } {
+        assemble_compiled_clot_with_outputs_tasks(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, bmod_bytes, extra, excluded_keys)
+    }
+}
+
+priv fn assemble_compiled_clot_with_outputs_tasks(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_root: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    bmod_bytes: [u8],
+    extra: FuseExtraOptions,
+    excluded_keys: Vec<str>,
+) -> Result<FuseRunResult, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let mc_code: u32 = match fuse_resolve_mc_code(mc_ver) {
         .Ok { value } => value,
         .Err { error } => return .Err(move error),
@@ -7179,14 +7831,18 @@ priv fn assemble_compiled_clot_with_outputs(
         stage.bmod_alias_idx = bmod_idx
     }
 
-    let ai: u64 = 0u64
-    while ai < resolved_n {
-        let orig_idx: u64 = solved.order[ai].to_u64()
-        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx], excluded_keys, orig_idx < initial_mod_count) {
-            .Ok { .. } => (),
-            .Err { error } => return .Err(move error),
-        }
-        ai += 1u64
+    let ingested: FuseModIngestResult = match fuse_stage_ingest_mod_dirs(
+        mut stage,
+        mut cb,
+        mods,
+        mod_dirs,
+        solved.order.view_of(),
+        excluded_keys,
+        initial_mod_count,
+        true,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
     }
     match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, solved.order.view_of(), extra, mc_ver, excluded_keys) {
         .Ok { .. } => (),
@@ -7217,16 +7873,14 @@ priv fn assemble_compiled_clot_with_outputs(
         return .Err("sealed .clot image failed 320-byte header verification")
     }
     let t_build1: u64 = std.sys.Clock.now()
-    let pack_write_ns: u64 = fuse_elapsed_ns(t_seal0, t_build1)
     let build_ns: u64 = fuse_elapsed_ns(t_build0, t_build1)
-    let total_ns: u64 = std.sys.Clock.now() - t_start
     let b3_hex: str = fmt_hex_bytes(image.view_of()[32u64..64u64])
     let locked_entries: Vec<manifest.LockEntryV2> = Vec.with_capacity<manifest.LockEntryV2>(solved.entries.len())
     let li: u64 = 0u64
     while li < solved.entries.len() {
         let entry: manifest.LockEntryV2 = manifest.clone_lock_entry_v2(solved.entries[li])
-        let orig_idx: u64 = solved.order[li].to_u64()
-        entry.blake3_hex = fuse_entry_blake3_hex(mod_dirs[orig_idx], b3_hex, excluded_keys)
+        let mod_b3: str = if li < ingested.mod_blake3_hex.len() { ingested.mod_blake3_hex[li] } else { "" }
+        entry.blake3_hex = if mod_b3.len() == 64u64 { mod_b3.clone() } else { b3_hex.clone() }
         locked_entries.push(move entry)
         li += 1u64
     }
@@ -7234,9 +7888,12 @@ priv fn assemble_compiled_clot_with_outputs(
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, true)
     fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
-    fuse_append_warnings(mut warnings, fuse_detect_unpackable_asset_warnings(mods, mod_dirs, solved.order.view_of(), excluded_keys))
+    fuse_append_warnings(mut warnings, ingested.pack_warnings)
     fuse_append_warnings(mut warnings, fin.item_warnings)
     let top_blood: Vec<FuseInputSize> = fuse_collect_top_blood_files(mods, mod_dirs, solved.order.view_of(), excluded_keys, FUSE_TOP_INPUTS_LIMIT)
+    let t_post1: u64 = std.sys.Clock.now()
+    let pack_write_ns: u64 = fuse_elapsed_ns(t_seal0, t_post1)
+    let total_ns: u64 = fuse_elapsed_ns(t_start, t_post1)
     let timings: FuseTimings = FuseTimings {
         discover_solve_ns: parse_ns + solve_ns + codegen_ns
         stage_workspace_ns: 0u64
@@ -7495,6 +8152,22 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
     excluded_keys: Vec<str>,
     db_dir: str,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    provide { std.tasks.Tasks.Deterministic } {
+        fuse_compile_mods_dir_with_outputs_and_db_tasks(mods_dir, mc_ver, sdk_dir, allow_host_caps, include_c_tags, release, extra, excluded_keys, db_dir)
+    }
+}
+
+priv fn fuse_compile_mods_dir_with_outputs_and_db_tasks(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_dir: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    release: bool,
+    extra: FuseExtraOptions,
+    excluded_keys: Vec<str>,
+    db_dir: str,
+) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let t_fuse0: u64 = std.sys.Clock.now()
     match fuse_resolve_mc_code(mc_ver) {
         .Ok { .. } => (),
@@ -7507,12 +8180,14 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
     }
+    let t_pre0: u64 = std.sys.Clock.now()
     if fuse_mc_code(mc_ver) is .Some(mc_code_pre) {
         match fuse_preflight_target_recipes(mods_dir, mc_code_pre) {
             .Ok { .. } => (),
             .Err { error } => return empty_fuse_run_err(error),
         }
     }
+    let preflight_ns: u64 = fuse_elapsed_ns(t_pre0, std.sys.Clock.now())
     let export_dir: str = if extra.no_export_content {
         ""
     } else {
@@ -7568,10 +8243,10 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         && !merged_extra.sandbox
         && !merged_extra.allow_external_deps
         && excluded_keys.len() == 0u64
-    let assembled: Result<FuseRunResult, str> = if use_default_assemble {
+    let assembled: Result<FuseRunResult, str> = if use_default_assemble && std.tasks.Tasks.width() <= 1u64 {
         assemble_compiled_clot(mods_dir, mc_ver, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of())
     } else {
-        assemble_compiled_clot_with_outputs(mods_dir, mc_ver, build_out.sdk_root, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of(), merged_extra, excluded_keys)
+        assemble_compiled_clot_with_outputs_tasks(mods_dir, mc_ver, build_out.sdk_root, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of(), merged_extra, excluded_keys)
     }
     match assembled {
         .Ok { value } => {
@@ -7579,7 +8254,7 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
             out_res.summary.build_ns += compile_ns
             let total_ns: u64 = fuse_elapsed_ns(t_fuse0, std.sys.Clock.now())
             out_res.summary.total_ns = total_ns
-            out_res.timings.discover_solve_ns += build_out.discover_solve_ns
+            out_res.timings.discover_solve_ns += build_out.discover_solve_ns + preflight_ns
             out_res.timings.stage_workspace_ns = build_out.stage_workspace_ns
             out_res.timings.compile_blood_ns = build_out.compile_blood_ns
             out_res.timings.export_content_ns = build_out.export_content_ns
@@ -7834,6 +8509,12 @@ priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str,
 priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--sandbox] [--allow-input-write] [--allow-files] [--allow-host-caps] [--allow-external-deps] [--include-c-tags] [--timings] [--json]"
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    provide { std.tasks.Tasks.Deterministic } {
+        cmd_fuse_with_tasks(args)
+    }
+}
+
+priv fn cmd_fuse_with_tasks(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let as_json: bool = has_flag(args, "--json")
     if args.len() < 2u64 {
         cli_err_out(as_json, "${FUSE_HELP_USAGE} | marrow fuse --c-tags-only -o <out.clot> [--json]")
@@ -8088,7 +8769,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         build_c_tags_only_clot()
     } else if compile_mode {
         let excluded_keys: Vec<str> = fuse_build_excluded_output_keys(out_clot, lock_path, dispatch_path)
-        fuse_compile_mods_dir_with_outputs_and_db(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode, extra, excluded_keys, db_dir)
+        fuse_compile_mods_dir_with_outputs_and_db_tasks(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode, extra, excluded_keys, db_dir)
     } else {
         let opt_sdk: str = if sdk_dir.len() > 0u64 {
             match resolve_sdk_root(sdk_dir, mods_dir) {
@@ -8105,7 +8786,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             }
         }
         let excluded_keys: Vec<str> = fuse_build_excluded_output_keys(out_clot, lock_path, dispatch_path)
-        fuse_mods_from_dir_with_outputs(mods_dir, opt_sdk, mc_ver, allow_host, include_c_tags, extra, excluded_keys)
+        fuse_mods_from_dir_with_outputs_tasks(mods_dir, opt_sdk, mc_ver, allow_host, include_c_tags, extra, excluded_keys)
     }
     let res: FusedPackSummary = move run.summary
     let c_tag_count: u64 = run.c_tag_count
@@ -13230,5 +13911,240 @@ test "cli_fuse_allow_external_deps_preserves_mcat_and_fails_closed" {
         )
         assert cmd_fuse(["fuse", bad_req_dir, "--mc", "26.4.1", "--allow-external-deps", "-o", pjoin(base, "badreq.clot")]) == 1u8
         assert install_capture_take(err_cap).contains("pack solve failed")
+    }
+}
+
+priv fn fuse_test_ref_mod_blake3(mod_dir: str, excluded_keys: Vec<str>) -> str needs { std.sys.Fs } {
+    let ci: bool = cli_is_case_insensitive_fs()
+    let excluded_rels: Vec<str> = fuse_collect_excluded_rels(mod_dir, excluded_keys, ci)
+    let rels: Vec<str> = Vec.new<str>()
+    collect_files_rec(mod_dir, "", mut rels)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rels.len() {
+        let rel: str = rels[i]
+        if !rel.starts_with("build/") && !rel.starts_with("target/") {
+            let rk: str = cli_canonical_path_key(rel, ci)
+            if !str_vec_contains(excluded_rels, rk) {
+                if fs_read_bytes(pjoin(mod_dir, rel)) is .Some(data) {
+                    buf.push_str(rel)
+                    buf.push_byte(0u8)
+                    buf.push_u64_le(data.len())
+                    buf.push_bytes(data.view_of())
+                    buf.push_byte(0u8)
+                    count += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    if count == 0u64 { "" } else { fmt_hex_bytes(std.hash.blake3(buf.view_of())) }
+}
+
+test "cli_fuse_parallel_single_pass_parity_940" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-par-940-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        let mods_dir: str = pjoin(base, "mods")
+        let alpha: str = pjoin(mods_dir, "alpha")
+        let beta: str = pjoin(mods_dir, "beta")
+        let gamma: str = pjoin(mods_dir, "gamma")
+        let ext_dir: str = pjoin(base, "extra")
+
+        // Mod alpha: files spanning all four root sort buckets, build/ & target/ dirs,
+        // > 24 assets/data files, built-in resource pack, and an unpackable stray file.
+        assert fs_write_text(pjoin(alpha, "LICENSE"), "MIT\n")
+        assert fs_write_text(pjoin(alpha, "behaviors.blood"), "namespace alpha\n")
+        assert fs_write_text(
+            pjoin(alpha, "marrow.blood"),
+            "Mod {\n    id: \"alpha\"\n    name: \"Alpha\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(alpha, "src/sub.blood"), "namespace alpha\n")
+        assert fs_write_text(pjoin(alpha, "z_tail.blood"), "namespace alpha\n")
+        assert fs_write_text(pjoin(alpha, "build/ignored.bin"), "skip-build")
+        assert fs_write_text(pjoin(alpha, "target/ignored.bin"), "skip-target")
+        assert fs_write_text(pjoin(alpha, "assets/alpha/stray.bin"), "warn-me")
+        assert fs_write_text(pjoin(alpha, "assets/alpha/blockstates/lamp.json"), "{\"variants\":{\"\":{\"model\":\"alpha:block/lamp\"}}}")
+        assert fs_write_text(pjoin(alpha, "assets/shared/lang/en_us.json"), "{\"k.first\":\"from_alpha\",\"k.alpha\":\"A\"}")
+        assert fs_write_text(pjoin(alpha, "data/shared/tags/item/ores.json"), "{\"values\":[\"minecraft:iron_ore\"]}")
+        assert fs_write_text(pjoin(alpha, "data/shared/loot_table/box.json"), "{\"layer\":\"alpha\"}")
+        assert fs_write_text(pjoin(alpha, "data/alpha/worldgen/biome/oak_vale.json"), "{}")
+        assert fs_write_text(pjoin(alpha, "data/alpha/tags/worldgen/biome/vales.json"), "{\"values\":[\"alpha:oak_vale\",\"alpha:missing_vale\"]}")
+        assert fs_write_text(pjoin(alpha, "resourcepacks/alt/pack.mcmeta"), "{\"pack\":{\"description\":\"Alt\",\"pack_format\":48}}")
+        assert fs_write_text(pjoin(alpha, "resourcepacks/alt/assets/alpha/lang/en_us.json"), "{\"k.alt\":\"1\"}")
+        let i: u64 = 0u64
+        while i < 24u64 {
+            assert fs_write_text(pjoin(alpha, "assets/alpha/models/item/part_${i}.json"), "{\"parent\":\"minecraft:item/generated\"}")
+            i += 1u64
+        }
+
+        // Mod beta: colliding tag, lang (first-wins), and non-tag data/ (marrow_layers/1),
+        // plus a regular file named `build` (must NOT be skipped like a `build/` directory)
+        // and nested blockstates/sub/x.json (must NOT count as a blockstate).
+        assert fs_write_text(
+            pjoin(beta, "marrow.blood"),
+            "Mod {\n    id: \"beta\"\n    name: \"Beta\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: [Dep { id: \"alpha\", req: \"^0.1.0\" }]\n}\n",
+        )
+        assert fs_write_text(pjoin(beta, "build"), "regular-file-named-build")
+        assert fs_write_text(pjoin(beta, "assets/beta/blockstates/sub/nested.json"), "{}")
+        assert fs_write_text(pjoin(beta, "assets/beta/blockstates/.json"), "{}")
+        assert fs_write_text(pjoin(beta, "assets/shared/lang/en_us.json"), "{\"k.first\":\"from_beta\",\"k.beta\":\"B\"}")
+        assert fs_write_text(pjoin(beta, "data/shared/tags/item/ores.json"), "{\"values\":[\"minecraft:gold_ore\"]}")
+        assert fs_write_text(pjoin(beta, "data/shared/loot_table/box.json"), "{\"layer\":\"beta\"}")
+        i = 0u64
+        while i < 24u64 {
+            assert fs_write_text(pjoin(beta, "assets/beta/models/item/gear_${i}.json"), "{\"parent\":\"minecraft:item/generated\"}")
+            i += 1u64
+        }
+
+        // Mod gamma: regular file named `assets` (not a directory) and zero pack dirs.
+        assert fs_write_text(
+            pjoin(gamma, "marrow.blood"),
+            "Mod {\n    id: \"gamma\"\n    name: \"Gamma\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(gamma, "assets"), "not-a-directory")
+
+        // Extra --assets-dir with > 16 files to exercise parallel extra-tree reads.
+        i = 0u64
+        while i < 20u64 {
+            assert fs_write_text(pjoin(ext_dir, "assets/ext/models/item/x_${i}.json"), "{\"parent\":\"minecraft:item/generated\"}")
+            i += 1u64
+        }
+
+        // Direct blockstate directory check matches shallow `<ns>/blockstates/<name>.json` rules.
+        assert fuse_dir_has_blockstates(alpha)
+        assert !fuse_dir_has_blockstates(beta)
+        assert !fuse_dir_has_blockstates(gamma)
+
+        // Excluded output paths placed inside alpha's assets/, data/, and root.
+        let excl_clot: str = pjoin(alpha, "assets/out.clot")
+        let excl_lock: str = pjoin(alpha, "data/marrow.lock")
+        let excl_disp: str = pjoin(alpha, "generated_dispatch.blood")
+        assert fs_write_text(excl_clot, "stale-clot")
+        assert fs_write_text(excl_lock, "stale-lock")
+        assert fs_write_text(excl_disp, "stale-disp")
+        let excluded: Vec<str> = fuse_build_excluded_output_keys(excl_clot, excl_lock, excl_disp)
+
+        let extra: FuseExtraOptions = fuse_extra_opts_empty()
+        extra.assets_dirs.push(ext_dir.clone())
+
+        // 1. Non-compile fuse: PoolTasks vs Deterministic (sequential) byte-identity.
+        let par_run: FuseRunResult = fuse_mods_from_dir_with_outputs_tasks(
+            mods_dir, "", "26.4.1", false, false, extra, excluded,
+        )
+        let seq_run: FuseRunResult = fuse_mods_from_dir_with_outputs(
+            mods_dir, "", "26.4.1", false, false, extra, excluded,
+        )
+        assert par_run.summary.err.len() == 0u64
+        assert seq_run.summary.err.len() == 0u64
+        assert par_run.summary.blake3_hex == seq_run.summary.blake3_hex
+        assert std.bytes.eq(par_run.summary.image.view_of(), seq_run.summary.image.view_of())
+        assert par_run.summary.lock_text == seq_run.summary.lock_text
+        assert par_run.summary.dispatch_text == seq_run.summary.dispatch_text
+        assert std.text.join(par_run.warnings, "\n") == std.text.join(seq_run.warnings, "\n")
+
+        // Verify stacked data layer, merged tag, merged lang (first-wins), and #820 biome check.
+        let img: [u8] = par_run.summary.image.view_of()
+        let .Some(layer0) = pack.lookup_asset(img, "data/shared/loot_table/box.json") else {
+            assert false
+            return
+        }
+        let .Some(layer1) = pack.lookup_asset(img, "marrow_layers/1/data/shared/loot_table/box.json") else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(layer0, "{\"layer\":\"alpha\"}")
+        assert std.bytes.eq(layer1, "{\"layer\":\"beta\"}")
+        let .Some(mtag_raw) = pack.lookup_asset(img, "data/shared/tags/item/ores.json") else {
+            assert false
+            return
+        }
+        let mtag_s: str = slice_to_str_lossy(mtag_raw)
+        assert mtag_s.contains("minecraft:iron_ore") && mtag_s.contains("minecraft:gold_ore")
+        let .Some(mlang_raw) = pack.lookup_asset(img, "assets/shared/lang/en_us.json") else {
+            assert false
+            return
+        }
+        let mlang_s: str = slice_to_str_lossy(mlang_raw)
+        assert mlang_s.contains("\"from_alpha\"") && !mlang_s.contains("\"from_beta\"")
+        assert mlang_s.contains("\"k.alpha\"") && mlang_s.contains("\"k.beta\"")
+        assert pack.lookup_asset(img, "assets/alpha/out.clot") is .None
+        assert pack.lookup_asset(img, "data/marrow.lock") is .None
+        let joined_w: str = std.text.join(par_run.warnings, "\n")
+        assert joined_w.contains("assets/alpha/stray.bin")
+        assert joined_w.contains("data/alpha/worldgen/biome/missing_vale.json")
+        assert !joined_w.contains("oak_vale")
+
+        // 2. Compiled assembly: in-pass BLAKE3 lockfile hashes match standalone reference & sequential.
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+        let .Ok { value: c_par } = assemble_compiled_clot_with_outputs_tasks(
+            mods_dir, "26.4.1", "", false, false, fake_bmod, extra, excluded,
+        ) else {
+            assert false
+            return
+        }
+        let .Ok { value: c_seq } = assemble_compiled_clot_with_outputs(
+            mods_dir, "26.4.1", "", false, false, fake_bmod, extra, excluded,
+        ) else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(c_par.summary.image.view_of(), c_seq.summary.image.view_of())
+        assert c_par.summary.lock_text == c_seq.summary.lock_text
+        assert std.text.join(c_par.warnings, "\n") == std.text.join(c_seq.warnings, "\n")
+
+        let ref_a: str = fuse_test_ref_mod_blake3(alpha, excluded)
+        let ref_b: str = fuse_test_ref_mod_blake3(beta, excluded)
+        let ref_g: str = fuse_test_ref_mod_blake3(gamma, excluded)
+        assert ref_a.len() == 64u64 && ref_b.len() == 64u64 && ref_g.len() == 64u64
+        assert fuse_entry_blake3_hex(alpha, "fb", excluded) == ref_a
+        assert fuse_entry_blake3_hex(beta, "fb", excluded) == ref_b
+        assert fuse_entry_blake3_hex(gamma, "fb", excluded) == ref_g
+        assert c_par.summary.lock_text.contains(ref_a)
+        assert c_par.summary.lock_text.contains(ref_b)
+        assert c_par.summary.lock_text.contains(ref_g)
+
+        // 3. In-pass pack warnings match standalone `fuse_detect_unpackable_asset_warnings`.
+        let loaded_mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
+        let loaded_dirs: Vec<str> = Vec.new<str>()
+        assert fuse_load_initial_mods(mods_dir, mut loaded_mods, mut loaded_dirs) is .Ok { .. }
+        let ord: [u32; 3] = [0u32, 1u32, 2u32]
+        let st_chk: FuseAssetStage = fuse_stage_new(false)
+        let cb_chk: pack.ClotBuilder = pack.ClotBuilder.new()
+        let .Ok { value: ing_chk } = fuse_stage_ingest_mod_dirs_with_workers(
+            mut st_chk, mut cb_chk, loaded_mods, loaded_dirs, ord, excluded, 3u64, true, 8u64,
+        ) else {
+            assert false
+            return
+        }
+        let standalone_w: Vec<str> = fuse_detect_unpackable_asset_warnings(loaded_mods, loaded_dirs, ord, excluded)
+        assert std.text.join(ing_chk.pack_warnings, "\n") == std.text.join(standalone_w, "\n")
+        assert ing_chk.mod_blake3_hex.len() == 3u64
+        assert ing_chk.mod_blake3_hex[0u64] == ref_a
+        assert ing_chk.mod_blake3_hex[1u64] == ref_b
+        assert ing_chk.mod_blake3_hex[2u64] == ref_g
+
+        // 4. Preflight ignores malformed tag JSON (warning-only) and catches legacy recipes/ errors.
+        assert fs_write_text(pjoin(alpha, "data/alpha/tags/item/broken.json"), "{not-json")
+        assert fuse_preflight_target_recipes(mods_dir, wire.MC_26_4_1) is .Ok { .. }
+        assert fs_write_text(pjoin(alpha, "data/alpha/recipes/old.json"), "{\"type\":\"minecraft:crafting_shapeless\"}")
+        let .Err { error: pre_err } = fuse_preflight_target_recipes(mods_dir, wire.MC_26_4_1) else {
+            assert false
+            return
+        }
+        assert pre_err.contains("data/alpha/recipes/old.json")
+        fs_remove_quiet(pjoin(alpha, "data/alpha/recipes/old.json"))
+
+        // 5. Disallowed built-in resource pack entry fails closed in deterministic mod order.
+        assert fs_write_text(pjoin(alpha, "resourcepacks/alt/evil.exe"), "no")
+        assert fs_write_text(pjoin(beta, "resourcepacks/bad/evil.exe"), "no")
+        let bad_par: FuseRunResult = fuse_mods_from_dir_with_outputs_tasks(
+            mods_dir, "", "26.4.1", false, false, fuse_extra_opts_empty(), excluded,
+        )
+        assert bad_par.summary.err.contains("mod 'alpha'")
+        assert bad_par.summary.err.contains("resourcepacks/alt/evil.exe")
     }
 }
