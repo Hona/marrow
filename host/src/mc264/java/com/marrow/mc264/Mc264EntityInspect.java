@@ -230,11 +230,20 @@ public final class Mc264EntityInspect {
             return 0;
         }
         boolean isDeath = kind == ServerEventCodec.LIVING_DEATH_EV_DEATH;
+        boolean hasDeathCtx = isDeath || kind == ServerEventCodec.LIVING_DEATH_EV_TOTEM_CHECK;
         long preHead = isDeath ? runtime.serverCmdHead() : 0L;
-        int out = runtime.dispatchServerEvent(
-            HostAbi.HOOK_LIVING_DEATH, ServerEventCodec.KIND_LIVING_DEATH, deathScratch, len, dim,
-            entity.getBlockX(), entity.getBlockY(), entity.getBlockZ()
-        );
+        Mc264WorldOps.DeathContext prevDeath = hasDeathCtx ? Mc264WorldOps.pushDeathContext(entity, source) : null;
+        int out;
+        try {
+            out = runtime.dispatchServerEvent(
+                HostAbi.HOOK_LIVING_DEATH, ServerEventCodec.KIND_LIVING_DEATH, deathScratch, len, dim,
+                entity.getBlockX(), entity.getBlockY(), entity.getBlockZ()
+            );
+        } finally {
+            if (hasDeathCtx) {
+                Mc264WorldOps.popDeathContext(prevDeath);
+            }
+        }
         if (isDeath) {
             runtime.drainDeathCommandsForActor(eid, preHead);
         } else {

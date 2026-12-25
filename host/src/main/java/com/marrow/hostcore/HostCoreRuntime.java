@@ -1804,9 +1804,11 @@ public final class HostCoreRuntime {
     public static final int EV_FLAG_ITEM_STACK_ON_ME = 1 << 11;
     /** {@code EventContext.flags} bit 12 marking an {@code overrideStackedOnOther} {@link HostAbi#HOOK_ITEM_ACTION}. */
     public static final int EV_FLAG_ITEM_STACK_ON_OTHER = 1 << 12;
+    /** {@code EventContext.flags} bit 13 marking an {@code Item.onCraftedBy} {@link HostAbi#HOOK_ITEM_ACTION}. */
+    public static final int EV_FLAG_ITEM_CRAFTED = 1 << 13;
     private static final int EV_FLAG_ITEM_USE_MASK =
         EV_FLAG_ITEM_FINISH_USE | EV_FLAG_ITEM_USE_TICK | EV_FLAG_ITEM_RELEASE_USE
-            | EV_FLAG_ITEM_STACK_ON_ME | EV_FLAG_ITEM_STACK_ON_OTHER;
+            | EV_FLAG_ITEM_STACK_ON_ME | EV_FLAG_ITEM_STACK_ON_OTHER | EV_FLAG_ITEM_CRAFTED;
     private volatile HostQueryCodec.Handler hostQueryHandler;
     private volatile boolean hostQueryPublished;
     /** EventRecord.mods bit 5 (after face:3 | hand:1 | sneaking:1) for creative-mode EV_BLOCK_BREAK. */

@@ -94,6 +94,11 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     private volatile long blockHash;
     private volatile McntDefs.BlockExtras extras = McntDefs.BlockExtras.NONE;
     private volatile TagKey<Block> supportTagKey;
+    private volatile boolean unbreakableWhenActive;
+    private volatile boolean bypassSpawnProtection;
+    private volatile boolean protectFromEndPlatform;
+    /** Optional runtime shape override indexed by {@code Direction.get2DDataValue()} (0=S, 1=W, 2=N, 3=E). */
+    private volatile VoxelShape[] shapeOverride;
     private final VoxelShape outlineShape;
     private final VoxelShape collisionShape;
     private final IdentityHashMap<BlockState, VoxelShape> outlineByState;
@@ -1061,9 +1066,58 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         return collisionShape;
     }
 
+    private VoxelShape overrideShapeFor(BlockState state) {
+        VoxelShape[] ov = this.shapeOverride;
+        if (ov == null) {
+            return null;
+        }
+        if (state != null) {
+            if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
+                int idx = state.getValue(BlockStateProperties.FACING).get2DDataValue();
+                if (idx >= 0 && idx < ov.length) {
+                    return ov[idx];
+                }
+            } else if ((stateBits & McntDefs.STATE_FACING) != 0) {
+                int idx = state.getValue(BlockStateProperties.HORIZONTAL_FACING).get2DDataValue();
+                if (idx >= 0 && idx < ov.length) {
+                    return ov[idx];
+                }
+            }
+        }
+        return ov[Direction.NORTH.get2DDataValue()];
+    }
+
+    /** Installs a 4-facing runtime {@link VoxelShape} override (indexed by {@code Direction.get2DDataValue()}). */
+    void setShapeOverride(VoxelShape[] byHorizontal2d) {
+        this.shapeOverride = byHorizontal2d;
+    }
+
+    /** Clears any runtime {@link VoxelShape} override, restoring the static {@code MSH2} shape. */
+    void clearShapeOverride() {
+        this.shapeOverride = null;
+    }
+
+    /** Applies additive {@link McntDefs}{@code .BLK_*} policy flags after construction. */
+    void applyExtraFlags(int flags) {
+        this.unbreakableWhenActive = (flags & McntDefs.BLK_UNBREAKABLE_WHEN_ACTIVE) != 0;
+        this.bypassSpawnProtection = (flags & McntDefs.BLK_BYPASS_SPAWN_PROTECTION) != 0;
+        this.protectFromEndPlatform = (flags & McntDefs.BLK_PROTECT_FROM_END_PLATFORM) != 0;
+    }
+
+    /** Returns {@code true} when declared with {@link McntDefs#BLK_BYPASS_SPAWN_PROTECTION}. */
+    boolean bypassesSpawnProtection() {
+        return bypassSpawnProtection;
+    }
+
+    /** Returns {@code true} when declared with {@link McntDefs#BLK_PROTECT_FROM_END_PLATFORM}. */
+    boolean isProtectedFromEndPlatform() {
+        return protectFromEndPlatform;
+    }
+
     @Override
     protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext ctx) {
-        return outlineFor(state);
+        VoxelShape ov = overrideShapeFor(state);
+        return ov != null ? ov : outlineFor(state);
     }
 
     @Override
@@ -1071,12 +1125,14 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         if (!this.hasCollision) {
             return Shapes.empty();
         }
-        return collisionFor(state);
+        VoxelShape ov = overrideShapeFor(state);
+        return ov != null ? ov : collisionFor(state);
     }
 
     @Override
     protected VoxelShape getOcclusionShape(BlockState state) {
-        return outlineFor(state);
+        VoxelShape ov = overrideShapeFor(state);
+        return ov != null ? ov : outlineFor(state);
     }
 
     /** Returns {@code true} when this block was declared with {@link McntDefs#BLK_AIR}. */
@@ -1565,6 +1621,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     @Override
     protected float getDestroyProgress(BlockState state, Player player, BlockGetter level, BlockPos pos) {
+        if (unbreakableWhenActive && (stateBits & McntDefs.STATE_ACTIVE) != 0
+            && state != null && state.getValue(ACTIVE)) {
+            return 0.0f;
+        }
         float base = super.getDestroyProgress(state, player, level, pos);
         return Mc264CraftBlockOps.computeDestroyProgress(runtime, this.blockHash, state, player, level, pos, base);
     }

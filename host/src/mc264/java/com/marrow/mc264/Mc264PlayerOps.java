@@ -640,12 +640,17 @@ public final class Mc264PlayerOps {
         if (subOp == PlayerOpsCodec.SUB_JIGSAW_POOL_ADD) {
             return Mc264WorldgenAdditions.handleJigsawPoolAdd(srv, payload, offset, length, Mc264Adapter.activeDiagnostics());
         }
+        if (subOp == PlayerOpsCodec.SUB_SPAWN_ENTITY_NBT) {
+            return Mc264WorldOps.handleSpawnEntityNbt(srv, adapter, payload, offset, length);
+        }
         ServerPlayer sp = findPlayerByMcId(srv, mcId);
         if (sp == null) {
             // Player disconnected between hook emission and drain; treat as consumed.
             return true;
         }
         return switch (subOp) {
+            case PlayerOpsCodec.SUB_SET_ITEM_COOLDOWN ->
+                Mc264WorldOps.handleSetItemCooldown(adapter, sp, payload, offset, length);
             case PlayerOpsCodec.SUB_ADD_EXHAUSTION -> {
                 if (length != 12) {
                     yield false;
@@ -996,6 +1001,15 @@ public final class Mc264PlayerOps {
                  PlayerOpsCodec.SYNC_OP_ENTITY_LOOK_AT,
                  PlayerOpsCodec.SYNC_OP_ENTITY_SET_ANGER ->
                 adapter.entityInspect().handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_DEATH_EVENT_TEXT,
+                 PlayerOpsCodec.SYNC_OP_WORLD_BORDER,
+                 PlayerOpsCodec.SYNC_OP_PLAYER_ITEM_COOLDOWN,
+                 PlayerOpsCodec.SYNC_OP_COMPONENT_INTERN_SNBT,
+                 PlayerOpsCodec.SYNC_OP_ITEM_SET_RUNTIME_PROPS,
+                 PlayerOpsCodec.SYNC_OP_ITEM_CRAFTED_SET_META,
+                 PlayerOpsCodec.SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS,
+                 PlayerOpsCodec.SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE ->
+                Mc264WorldOps.handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
             default -> -1;
         };
     }

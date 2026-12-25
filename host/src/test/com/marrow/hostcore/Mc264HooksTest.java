@@ -6697,14 +6697,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 69, "expected 69 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 133,
-            "expected 133 base client target classes when agent=false, got "
+        check(serverTargets.size() == 71, "expected 71 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 135,
+            "expected 135 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 134,
-            "expected 134 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 136,
+            "expected 136 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 135, "expected 135 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 137, "expected 137 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -7103,6 +7103,16 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.HEAD_VETO
                 && hook.targetName().equals("shouldSuppressDeathLoot")),
             "server hooks LivingEntity.dropAllDeathLoot headVeto with shouldSuppressDeathLoot");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_DEDICATED_SERVER, true).stream().anyMatch(hook ->
+            hook.methodName().equals("isUnderSpawnProtection")
+                && hook.point() == ClassFileHooker.Point.HEAD_VETO
+                && hook.targetName().equals("shouldBypassSpawnProtection")),
+            "server hooks DedicatedServer.isUnderSpawnProtection headVeto");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_END_PLATFORM_FEATURE, true).stream().anyMatch(hook ->
+            hook.methodName().equals("createEndPlatform")
+                && hook.point() == ClassFileHooker.Point.REDIRECT_INVOKE
+                && hook.targetName().equals("shouldSkipEndPlatformReplace")),
+            "server hooks EndPlatformFeature.createEndPlatform redirectInvoke");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_PLAYER_LIST, true).stream().anyMatch(hook ->
             hook.methodName().equals("respawn")
                 && hook.point() == ClassFileHooker.Point.TAIL_FILTER_RETURN
@@ -7639,6 +7649,16 @@ public final class Mc264HooksTest {
                                 && dieInv.contains(Mc264Hooks.ADAPTER + ".onPlayerDeath")
                                 && dieInv.contains(Mc264Hooks.ADAPTER + ".onAfterPlayerDeath"),
                             "patched 26.4.1 ServerPlayer.die calls onServerPlayerDie, onPlayerDeath, and onAfterPlayerDeath");
+                    } else if (Mc264Hooks.CLS_DEDICATED_SERVER.equals(internal)) {
+                        check(methodInvokes(patched, "isUnderSpawnProtection",
+                                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)Z")
+                                .contains(Mc264Hooks.WORLD_OPS + ".shouldBypassSpawnProtection"),
+                            "patched 26.4.1 DedicatedServer.isUnderSpawnProtection calls shouldBypassSpawnProtection");
+                    } else if (Mc264Hooks.CLS_END_PLATFORM_FEATURE.equals(internal)) {
+                        check(methodInvokes(patched, "createEndPlatform",
+                                "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;Z)V")
+                                .contains(Mc264Hooks.WORLD_OPS + ".shouldSkipEndPlatformReplace"),
+                            "patched 26.4.1 EndPlatformFeature.createEndPlatform calls shouldSkipEndPlatformReplace");
                     } else if (Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "destroyBlock", "(Lnet/minecraft/core/BlockPos;)Z");
                         check(inv.contains(Mc264Hooks.ADAPTER + ".onBeforeDestroyBlock")

@@ -5980,6 +5980,24 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     fn player_menu_slots(player_id: u32, container_id: i32, mut out: [marrow.ServerMenuSlot]) -> u32 {
         rtw_player_menu_slots(h, player_id, container_id, mut out)
     }
+    fn death_event_text(kind: u8, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_death_event_text(b_sl[0u64], kind, mut out)
+    }
+    fn world_border(dim: i32) -> Option<marrow.WorldBorderInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_world_border(b_sl[0u64], dim)
+    }
+    fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_item_cooldown(mut b_sl[0u64], player_id, item_hash)
+    }
     fn living_death_event() -> Option<marrow.LivingDeathEvent> {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -7362,6 +7380,48 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
     }
     fn player_menu_move(player_id: u32, container_id: i32, src_slots: [u16], dst_slots: [u16], flags: u32, validate_threshold: u32) -> i32 {
         rtw_player_menu_move(h, player_id, container_id, src_slots, dst_slots, flags, validate_threshold)
+    }
+    fn spawn_entity_nbt(dim: i32, pos: marrow.Vec3d, type_hash: u64, snbt: str) -> ai.EntityId {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_spawn_entity_nbt(mut b_sl[0u64], dim, pos, type_hash, snbt)
+    }
+    fn component_intern_snbt(base_meta_id: u32, kind: u8, snbt: str) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_component_intern_snbt(mut b_sl[0u64], base_meta_id, kind, snbt)
+    }
+    fn player_set_item_cooldown(player_id: u32, item_hash: u64, ticks: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_set_item_cooldown(mut b_sl[0u64], player_id, item_hash, ticks)
+    }
+    fn item_set_runtime_props(item_hash: u64, mask: u8, use_duration_ticks: i32, enabled: bool) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_set_runtime_props(mut b_sl[0u64], item_hash, mask, use_duration_ticks, enabled)
+    }
+    fn item_crafted_set_meta(meta_id: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_crafted_set_meta(mut b_sl[0u64], meta_id)
+    }
+    fn item_set_default_components(item_hash: u64, mask: u8, max_stack_size: u8, nutrition: i32, saturation: f32, can_always_eat: bool) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_set_default_components(mut b_sl[0u64], item_hash, mask, max_stack_size, nutrition, saturation, can_always_eat)
+    }
+    fn block_set_shape_override(block_hash: u64, boxes: [marrow.BlockShapeBox]) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_set_shape_override(mut b_sl[0u64], block_hash, boxes)
     }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)

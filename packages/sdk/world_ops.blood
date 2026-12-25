@@ -1,0 +1,685 @@
+namespace marrow
+
+// Types, constants, zero-allocation codecs/validators, and SimHost helpers for:
+//   - `WorldRead.death_event_text` (`OP_WR_DEATH_EVENT_TEXT`)
+//   - `WorldRead.world_border` (`OP_WR_WORLD_BORDER`)
+//   - `WorldRead.player_item_cooldown` (`OP_WR_PLAYER_ITEM_COOLDOWN`)
+//   - `WorldWrite.spawn_entity_nbt` (`OP_WW_SPAWN_ENTITY_NBT`)
+//   - `WorldWrite.component_intern_snbt` (`OP_WW_COMPONENT_INTERN_SNBT`)
+//   - `WorldWrite.player_set_item_cooldown` (`OP_WW_PLAYER_SET_ITEM_COOLDOWN`)
+//   - `WorldWrite.item_set_runtime_props` (`OP_WW_ITEM_SET_RUNTIME_PROPS`)
+//   - `WorldWrite.item_crafted_set_meta` (`OP_WW_ITEM_CRAFTED_SET_META`)
+//   - `WorldWrite.item_set_default_components` (`OP_WW_ITEM_SET_DEFAULT_COMPONENTS`)
+//   - `WorldWrite.block_set_shape_override` (`OP_WW_BLOCK_SET_SHAPE_OVERRIDE`)
+
+/// `WorldRead.death_event_text` kind: plain UTF-8 localized death message (`DamageSource.getLocalizedDeathMessage`).
+pub const DEATH_TEXT_PLAIN: u8 = 0u8
+/// `WorldRead.death_event_text` kind: JSON-encoded `Component` death message (`ComponentSerialization.CODEC`).
+pub const DEATH_TEXT_JSON: u8 = 1u8
+/// `WorldRead.death_event_text` kind: `DamageSource.getMsgId()` identifier (for example `"fall"`, `"genericKill"`).
+pub const DEATH_TEXT_MSG_ID: u8 = 2u8
+/// Maximum UTF-8 bytes returned by `WorldRead.death_event_text` (truncated on a UTF-8 codepoint boundary).
+pub const DEATH_TEXT_MAX_BYTES: u64 = 4096u64
+
+/// Exact wire byte size of an encoded `WorldBorderInfo` (`80` bytes).
+pub const WORLD_BORDER_WIRE_BYTES: u64 = 80u64
+
+/// Maximum UTF-8 byte length of SNBT accepted by `spawn_entity_nbt` and `component_intern_snbt`.
+pub const SNBT_MAX_BYTES: u64 = 16384u64
+/// Maximum container nesting depth of SNBT accepted by `spawn_entity_nbt` and `component_intern_snbt`.
+pub const SNBT_MAX_DEPTH: u32 = 32u32
+/// Maximum total NBT nodes accepted by the host after parsing SNBT.
+pub const SNBT_MAX_NODES: u32 = 2048u32
+/// Maximum total entities (root plus recursive `Passengers`) spawned by one `spawn_entity_nbt` call.
+pub const SNBT_MAX_PASSENGERS_TOTAL: u32 = 4u32
+
+/// `WorldWrite.component_intern_snbt` kind: wrap the parsed SNBT compound inside `minecraft:custom_data`.
+pub const SNBT_ITEM_CUSTOM_DATA: u8 = 0u8
+/// `WorldWrite.component_intern_snbt` kind: parse the SNBT compound as a `DataComponentPatch`.
+pub const SNBT_ITEM_COMPONENTS: u8 = 1u8
+
+/// Maximum cooldown duration in ticks accepted by `WorldWrite.player_set_item_cooldown`.
+pub const ITEM_COOLDOWN_MAX_TICKS: i32 = 1000000i32
+/// Maximum runtime `useDuration` in ticks accepted by `WorldWrite.item_set_runtime_props`.
+pub const ITEM_USE_DURATION_MAX_TICKS: i32 = 72000i32
+
+/// `WorldWrite.item_set_runtime_props` mask bit 0: update `useDuration` (`-1` resets to `MITX` default, `0` forces instant, `1..=72000` sets ticks).
+pub const ITEM_RT_USE_DURATION: u8 = 1u8
+/// `WorldWrite.item_set_runtime_props` mask bit 1: update `Item.isEnabled`.
+pub const ITEM_RT_ENABLED: u8 = 2u8
+/// Bitmask of all valid `ITEM_RT_*` bits (`0` resets all runtime overrides on the item).
+pub const ITEM_RT_MASK: u8 = 3u8
+
+/// `WorldWrite.item_set_default_components` mask bit 0: override default `minecraft:max_stack_size` (`1..=99`).
+pub const ITEM_DEFAULT_MAX_STACK: u8 = 1u8
+/// `WorldWrite.item_set_default_components` mask bit 1: override default `minecraft:food`.
+pub const ITEM_DEFAULT_FOOD: u8 = 2u8
+/// Bitmask of all valid `ITEM_DEFAULT_*` bits (`0` restores the item's original default components).
+pub const ITEM_DEFAULT_MASK: u8 = 3u8
+/// Maximum `max_stack_size` accepted by `WorldWrite.item_set_default_components`.
+pub const ITEM_DEFAULT_MAX_STACK_CAP: u8 = 99u8
+/// Maximum `nutrition` accepted by `WorldWrite.item_set_default_components`.
+pub const ITEM_DEFAULT_MAX_NUTRITION: i32 = 100i32
+/// Maximum total `saturation` accepted by `WorldWrite.item_set_default_components`.
+pub const ITEM_DEFAULT_MAX_SATURATION: f32 = 200.0f32
+
+/// Exact wire byte size of one `BlockShapeBox` (`24` bytes, six `f32` LE coordinates).
+pub const BLOCK_SHAPE_BOX_BYTES: u64 = 24u64
+/// Maximum number of `BlockShapeBox` entries accepted by `WorldWrite.block_set_shape_override`.
+pub const BLOCK_SHAPE_MAX_BOXES: u64 = 32u64
+/// Minimum coordinate accepted on a `BlockShapeBox` (block units).
+pub const BLOCK_SHAPE_COORD_MIN: f32 = -1.0f32
+/// Maximum coordinate accepted on a `BlockShapeBox` (block units).
+pub const BLOCK_SHAPE_COORD_MAX: f32 = 2.0f32
+
+/// Snapshot of a dimension's vanilla `WorldBorder` returned by `WorldRead.world_border`.
+@derive(Copy)
+pub struct WorldBorderInfo {
+    /// Border center X coordinate.
+    pub center_x: f64
+    /// Border center Z coordinate.
+    pub center_z: f64
+    /// Current border diameter (width and depth in blocks).
+    pub size: f64
+    /// Minimum X coordinate inside the border.
+    pub min_x: f64
+    /// Minimum Z coordinate inside the border.
+    pub min_z: f64
+    /// Maximum X coordinate inside the border.
+    pub max_x: f64
+    /// Maximum Z coordinate inside the border.
+    pub max_z: f64
+    /// Damage dealt per second per block beyond `safe_zone`.
+    pub damage_per_block: f64
+    /// Buffer distance outside the border before damage starts.
+    pub safe_zone: f64
+    /// Warning distance in blocks inside the border.
+    pub warning_blocks: i32
+    /// Warning lead time in seconds when the border is shrinking.
+    pub warning_time: i32
+}
+
+/// Returns vanilla's default overworld `WorldBorderInfo` (`size = 59999968.0`, centered at `(0, 0)`).
+@budget(max_heap_allocs: 0)
+pub fn world_border_default() -> WorldBorderInfo {
+    WorldBorderInfo {
+        center_x: 0.0f64,
+        center_z: 0.0f64,
+        size: 59999968.0f64,
+        min_x: -29999984.0f64,
+        min_z: -29999984.0f64,
+        max_x: 29999984.0f64,
+        max_z: 29999984.0f64,
+        damage_per_block: 0.2f64,
+        safe_zone: 5.0f64,
+        warning_blocks: 5i32,
+        warning_time: 15i32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_safe_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0f64 }
+}
+
+/// Encodes `info` into the first `80` bytes of `dst`, sanitizing non-finite floats to `0.0`.
+@budget(max_heap_allocs: 0)
+pub fn encode_world_border(info: WorldBorderInfo, mut dst: [u8]) -> bool {
+    if dst.len() < WORLD_BORDER_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, wo_safe_f64(info.center_x).to_bits())
+    wire.put_u64_le(mut dst, 8u64, wo_safe_f64(info.center_z).to_bits())
+    wire.put_u64_le(mut dst, 16u64, wo_safe_f64(info.size).to_bits())
+    wire.put_u64_le(mut dst, 24u64, wo_safe_f64(info.min_x).to_bits())
+    wire.put_u64_le(mut dst, 32u64, wo_safe_f64(info.min_z).to_bits())
+    wire.put_u64_le(mut dst, 40u64, wo_safe_f64(info.max_x).to_bits())
+    wire.put_u64_le(mut dst, 48u64, wo_safe_f64(info.max_z).to_bits())
+    wire.put_u64_le(mut dst, 56u64, wo_safe_f64(info.damage_per_block).to_bits())
+    wire.put_u64_le(mut dst, 64u64, wo_safe_f64(info.safe_zone).to_bits())
+    wire.put_i32_le(mut dst, 72u64, info.warning_blocks)
+    wire.put_i32_le(mut dst, 76u64, info.warning_time)
+    true
+}
+
+/// Decodes an `80`-byte `WorldBorderInfo` from `src`, sanitizing non-finite floats to `0.0`.
+@budget(max_heap_allocs: 0)
+pub fn decode_world_border(src: [u8]) -> Option<WorldBorderInfo> {
+    if src.len() < WORLD_BORDER_WIRE_BYTES {
+        return .None
+    }
+    .Some(WorldBorderInfo {
+        center_x: wo_safe_f64(f64.from_bits(wire.get_u64_le(src, 0u64))),
+        center_z: wo_safe_f64(f64.from_bits(wire.get_u64_le(src, 8u64))),
+        size: wo_safe_f64(f64.from_bits(wire.get_u64_le(src, 16u64))),
+        min_x: wo_safe_f64(f64.from_bits(wire.get_u64_le(src, 24u64))),
+        min_z: wo_safe_f64(f64.from_bits(wire.get_u64_le(src, 32u64))),
+        max_x: wo_safe_f64(f64.from_bits(wire.get_u64_le(src, 40u64))),
+        max_z: wo_safe_f64(f64.from_bits(wire.get_u64_le(src, 48u64))),
+        damage_per_block: wo_safe_f64(f64.from_bits(wire.get_u64_le(src, 56u64))),
+        safe_zone: wo_safe_f64(f64.from_bits(wire.get_u64_le(src, 64u64))),
+        warning_blocks: wire.get_i32_le(src, 72u64),
+        warning_time: wire.get_i32_le(src, 76u64),
+    })
+}
+
+/// One north-oriented axis-aligned box in block units (`[-1.0, 2.0]`, `min < max`) for `WorldWrite.block_set_shape_override`.
+@derive(Copy)
+pub struct BlockShapeBox {
+    /// Minimum X in block units (`0.0..1.0` for a standard block).
+    pub min_x: f32
+    /// Minimum Y in block units.
+    pub min_y: f32
+    /// Minimum Z in block units.
+    pub min_z: f32
+    /// Maximum X in block units (strictly greater than `min_x`).
+    pub max_x: f32
+    /// Maximum Y in block units (strictly greater than `min_y`).
+    pub max_y: f32
+    /// Maximum Z in block units (strictly greater than `min_z`).
+    pub max_z: f32
+}
+
+/// Returns `true` when `b` has finite coordinates inside `[-1.0, 2.0]` with `min < max` on every axis.
+@budget(max_heap_allocs: 0)
+pub fn block_shape_box_valid(b: BlockShapeBox) -> bool {
+    std.f32.is_finite(b.min_x) && std.f32.is_finite(b.min_y) && std.f32.is_finite(b.min_z)
+        && std.f32.is_finite(b.max_x) && std.f32.is_finite(b.max_y) && std.f32.is_finite(b.max_z)
+        && b.min_x >= BLOCK_SHAPE_COORD_MIN && b.min_y >= BLOCK_SHAPE_COORD_MIN && b.min_z >= BLOCK_SHAPE_COORD_MIN
+        && b.max_x <= BLOCK_SHAPE_COORD_MAX && b.max_y <= BLOCK_SHAPE_COORD_MAX && b.max_z <= BLOCK_SHAPE_COORD_MAX
+        && b.min_x < b.max_x && b.min_y < b.max_y && b.min_z < b.max_z
+}
+
+/// Encodes one validated `BlockShapeBox` into `dst[off..off+24]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_shape_box(b: BlockShapeBox, mut dst: [u8], off: u64) -> bool {
+    if off > dst.len() || dst.len() - off < BLOCK_SHAPE_BOX_BYTES || !block_shape_box_valid(b) {
+        return false
+    }
+    wire.put_u32_le(mut dst, off, b.min_x.to_bits())
+    wire.put_u32_le(mut dst, off + 4u64, b.min_y.to_bits())
+    wire.put_u32_le(mut dst, off + 8u64, b.min_z.to_bits())
+    wire.put_u32_le(mut dst, off + 12u64, b.max_x.to_bits())
+    wire.put_u32_le(mut dst, off + 16u64, b.max_y.to_bits())
+    wire.put_u32_le(mut dst, off + 20u64, b.max_z.to_bits())
+    true
+}
+
+/// Decodes and validates one `BlockShapeBox` from `src[off..off+24]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_shape_box(src: [u8], off: u64) -> Option<BlockShapeBox> {
+    if off > src.len() || src.len() - off < BLOCK_SHAPE_BOX_BYTES {
+        return .None
+    }
+    let b: BlockShapeBox = BlockShapeBox {
+        min_x: f32.from_bits(wire.get_u32_le(src, off)),
+        min_y: f32.from_bits(wire.get_u32_le(src, off + 4u64)),
+        min_z: f32.from_bits(wire.get_u32_le(src, off + 8u64)),
+        max_x: f32.from_bits(wire.get_u32_le(src, off + 12u64)),
+        max_y: f32.from_bits(wire.get_u32_le(src, off + 16u64)),
+        max_z: f32.from_bits(wire.get_u32_le(src, off + 20u64)),
+    }
+    if block_shape_box_valid(b) { .Some(b) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_is_ascii_ws(c: u8) -> bool {
+    c == 0x20u8 || c == 0x09u8 || c == 0x0Au8 || c == 0x0Du8
+}
+
+/// Quote-aware lexical check for SNBT compound strings (empty/whitespace is accepted as `{}`).
+/// Enforces `SNBT_MAX_BYTES`, compound `{...}` root, balanced braces/brackets, closed quotes,
+/// and nesting depth `<= SNBT_MAX_DEPTH`. Matches `PlayerOpsCodec.checkSnbtLexicalBounds`.
+@budget(max_heap_allocs: 0)
+pub fn snbt_lexical_bounds_ok(snbt: str) -> bool {
+    let raw: [u8] = snbt
+    if raw.len() > SNBT_MAX_BYTES {
+        return false
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len()
+    while lo < hi && wo_is_ascii_ws(raw[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && wo_is_ascii_ws(raw[hi - 1u64]) {
+        hi -= 1u64
+    }
+    if lo == hi {
+        return true
+    }
+    if raw[lo] != 0x7Bu8 || raw[hi - 1u64] != 0x7Du8 {
+        return false
+    }
+    let depth: u32 = 0u32
+    let quote: u8 = 0u8
+    let escape: bool = false
+    let i: u64 = lo
+    while i < hi {
+        let c: u8 = raw[i]
+        if quote != 0u8 {
+            if escape {
+                escape = false
+            } else if c == 0x5Cu8 {
+                escape = true
+            } else if c == quote {
+                quote = 0u8
+            }
+        } else if c == 0x22u8 || c == 0x27u8 {
+            quote = c
+        } else if c == 0x7Bu8 || c == 0x5Bu8 {
+            depth += 1u32
+            if depth > SNBT_MAX_DEPTH {
+                return false
+            }
+        } else if c == 0x7Du8 || c == 0x5Du8 {
+            if depth == 0u32 {
+                return false
+            }
+            depth -= 1u32
+        }
+        i += 1u64
+    }
+    quote == 0u8 && !escape && depth == 0u32
+}
+
+/// Validates arguments for `WorldWrite.item_set_runtime_props`.
+@budget(max_heap_allocs: 0)
+pub fn item_runtime_props_args_ok(item_hash: u64, mask: u8, use_duration_ticks: i32) -> bool {
+    if item_hash == 0u64 || (mask & (~ITEM_RT_MASK)) != 0u8 {
+        return false
+    }
+    if (mask & ITEM_RT_USE_DURATION) != 0u8 {
+        if use_duration_ticks < -1i32 || use_duration_ticks > ITEM_USE_DURATION_MAX_TICKS {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates arguments for `WorldWrite.item_set_default_components`.
+@budget(max_heap_allocs: 0)
+pub fn item_default_components_args_ok(
+    item_hash: u64,
+    mask: u8,
+    max_stack_size: u8,
+    nutrition: i32,
+    saturation: f32,
+) -> bool {
+    if item_hash == 0u64 || (mask & (~ITEM_DEFAULT_MASK)) != 0u8 {
+        return false
+    }
+    if (mask & ITEM_DEFAULT_MAX_STACK) != 0u8 {
+        if max_stack_size < 1u8 || max_stack_size > ITEM_DEFAULT_MAX_STACK_CAP {
+            return false
+        }
+    }
+    if (mask & ITEM_DEFAULT_FOOD) != 0u8 {
+        if nutrition < 0i32 || nutrition > ITEM_DEFAULT_MAX_NUTRITION
+            || !std.f32.is_finite(saturation)
+            || saturation < 0.0f32
+            || saturation > ITEM_DEFAULT_MAX_SATURATION {
+            return false
+        }
+    }
+    true
+}
+
+/// Recorded `WorldWrite.spawn_entity_nbt` call inside `SimHost`.
+pub struct SimSpawnedEntityNbt {
+    /// Assigned simulated entity ID.
+    pub id: ai.EntityId
+    /// Target dimension ID.
+    pub dim: i32
+    /// Spawn coordinates.
+    pub pos: Vec3d
+    /// Requested `EntityType` `xxh64` hash.
+    pub type_hash: u64
+    /// Raw SNBT string passed by the mod.
+    pub snbt: str
+}
+
+/// Simulated runtime overrides set via `WorldWrite.item_set_runtime_props`.
+@derive(Copy, Eq)
+pub struct SimItemRuntimeProps {
+    /// Override `useDuration` in ticks (`-1` = default, `0` = instant, `> 0` = ticks).
+    pub use_duration_ticks: i32
+    /// Whether `Item.isEnabled` returns `true`.
+    pub enabled: bool
+}
+
+/// Simulated default-component overrides set via `WorldWrite.item_set_default_components`.
+@derive(Copy)
+pub struct SimItemDefaultComponents {
+    /// Active `ITEM_DEFAULT_*` mask.
+    pub mask: u8
+    /// Overridden `MAX_STACK_SIZE` when `ITEM_DEFAULT_MAX_STACK` is set.
+    pub max_stack_size: u8
+    /// Overridden `FoodProperties.nutrition` when `ITEM_DEFAULT_FOOD` is set.
+    pub nutrition: i32
+    /// Overridden total `FoodProperties.saturation` when `ITEM_DEFAULT_FOOD` is set.
+    pub saturation: f32
+    /// Overridden `FoodProperties.canAlwaysEat` when `ITEM_DEFAULT_FOOD` is set.
+    pub can_always_eat: bool
+}
+
+/// Simulated state backing the 10 `world_ops` `WorldRead`/`WorldWrite` methods in `SimHost`.
+pub struct SimWorldOpsState {
+    /// Whether a simulated death event text tuple is active.
+    pub death_text_active: bool
+    /// Active plain UTF-8 death message.
+    pub death_text_plain: str
+    /// Active JSON-encoded death message.
+    pub death_text_json: str
+    /// Active `DamageSource.getMsgId()`.
+    pub death_text_msg_id: str
+    /// Per-dimension `WorldBorderInfo` overrides (defaults to `world_border_default()`).
+    pub borders: Map<i32, WorldBorderInfo>
+    /// Per-`(player_id, item_hash)` cooldown `(remaining_ticks, total_ticks)` keyed by mixed `u64`.
+    pub cooldowns: Map<u64, (i32, i32)>
+    /// Recorded `spawn_entity_nbt` calls.
+    pub spawned_nbt: Vec<SimSpawnedEntityNbt>
+    /// Next synthetic `meta_id` allocated by `sim_component_intern_snbt_locked`.
+    pub next_snbt_meta_id: u32
+    /// Simulated SNBT-interned `(kind, base_meta_id, snbt)` entries by `meta_id`.
+    pub interned_snbt: Map<u32, str>
+    /// Per-item runtime `useDuration` / `isEnabled` overrides.
+    pub item_runtime_props: Map<u64, SimItemRuntimeProps>
+    /// Whether an `EV_FLAG_ITEM_CRAFTED` callback is active in `SimHost`.
+    pub crafting_active: bool
+    /// Most recent `meta_id` staged via `WorldWrite.item_crafted_set_meta`.
+    pub crafted_meta_id: Option<u32>
+    /// Per-item default-component overrides.
+    pub item_defaults: Map<u64, SimItemDefaultComponents>
+    /// Per-block runtime `BlockShapeBox` overrides.
+    pub block_shapes: Map<u64, Vec<BlockShapeBox>>
+}
+
+/// Constructs an empty `SimWorldOpsState`.
+pub fn SimWorldOpsState.new() -> SimWorldOpsState {
+    SimWorldOpsState {
+        death_text_active: false,
+        death_text_plain: "",
+        death_text_json: "",
+        death_text_msg_id: "",
+        borders: Map.new<i32, WorldBorderInfo>(),
+        cooldowns: Map.new<u64, (i32, i32)>(),
+        spawned_nbt: Vec.new<SimSpawnedEntityNbt>(),
+        next_snbt_meta_id: 0x7000_0001u32,
+        interned_snbt: Map.new<u32, str>(),
+        item_runtime_props: Map.new<u64, SimItemRuntimeProps>(),
+        crafting_active: false,
+        crafted_meta_id: .None,
+        item_defaults: Map.new<u64, SimItemDefaultComponents>(),
+        block_shapes: Map.new<u64, Vec<BlockShapeBox>>(),
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn wo_cooldown_key(player_id: u32, item_hash: u64) -> u64 {
+    item_hash ^ ((player_id.to_u64() * 0x9E37_79B9_7F4A_7C15u64) + 0xBF58_476D_1CE4_E5B9u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_truncate_utf8(raw: [u8], max_len: u64) -> u64 {
+    if max_len >= raw.len() {
+        return raw.len()
+    }
+    let end: u64 = max_len
+    while end > 0u64 && (raw[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    end
+}
+
+/// Sets the active simulated death-event text tuple in `SimHost`.
+pub fn sim_set_death_event_text(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    plain: str,
+    json: str,
+    msg_id: str,
+) {
+    let p: str = plain.clone()
+    let j: str = json.clone()
+    let m: str = msg_id.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.world_ops.death_text_active = true
+        st.world_ops.death_text_plain = move p
+        st.world_ops.death_text_json = move j
+        st.world_ops.death_text_msg_id = move m
+    })
+}
+
+/// Clears the active simulated death-event text tuple in `SimHost`.
+pub fn sim_clear_death_event_text(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.world_ops.death_text_active = false
+        st.world_ops.death_text_plain = ""
+        st.world_ops.death_text_json = ""
+        st.world_ops.death_text_msg_id = ""
+    })
+}
+
+/// Sets the simulated `WorldBorderInfo` for `dim` in `SimHost`.
+pub fn sim_set_world_border(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, info: WorldBorderInfo) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.world_ops.borders.insert(dim, info)
+    })
+}
+
+/// Toggles whether a simulated `EV_FLAG_ITEM_CRAFTED` hook is active and clears any prior staged `meta_id`.
+pub fn sim_set_crafting_active(s: std.sync.Shared<std.sync.Mutex<SimState>>, active: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.world_ops.crafting_active = active
+        if active {
+            st.world_ops.crafted_meta_id = .None
+        }
+    })
+}
+
+/// Returns the `meta_id` staged during the most recent simulated `EV_FLAG_ITEM_CRAFTED` hook.
+pub fn sim_last_crafted_meta(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<u32> {
+    std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+        st.world_ops.crafted_meta_id
+    })
+}
+
+/// Locked `SimState` implementation of `WorldRead.death_event_text`.
+pub fn sim_death_event_text_locked(st: SimState, kind: u8, mut out: [u8]) -> i64 {
+    if kind > DEATH_TEXT_MSG_ID {
+        return -2i64
+    }
+    if !st.world_ops.death_text_active {
+        return -1i64
+    }
+    let raw: [u8] = if kind == DEATH_TEXT_PLAIN {
+        st.world_ops.death_text_plain
+    } else if kind == DEATH_TEXT_JSON {
+        st.world_ops.death_text_json
+    } else {
+        st.world_ops.death_text_msg_id
+    }
+    let total: u64 = wo_truncate_utf8(raw, DEATH_TEXT_MAX_BYTES)
+    let n: u64 = if out.len() < total { out.len() } else { total }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    total.to_i64()
+}
+
+/// Locked `SimState` implementation of `WorldRead.world_border`.
+pub fn sim_world_border_locked(st: SimState, dim: i32) -> Option<WorldBorderInfo> {
+    if st.world_ops.borders.lookup(dim) is .Some(info) {
+        return .Some(info)
+    }
+    .Some(world_border_default())
+}
+
+/// Locked `SimState` implementation of `WorldRead.player_item_cooldown`.
+pub fn sim_player_item_cooldown_locked(st: SimState, player_id: u32, item_hash: u64) -> f32 {
+    if item_hash == 0u64 {
+        return 0.0f32
+    }
+    if st.world_ops.cooldowns.lookup(wo_cooldown_key(player_id, item_hash)) is .Some((rem, tot)) {
+        if rem > 0i32 && tot > 0i32 {
+            let pct: f32 = rem.to_f32() / tot.to_f32()
+            return if pct > 1.0f32 { 1.0f32 } else { pct }
+        }
+    }
+    0.0f32
+}
+
+/// Locked `SimState` implementation of `WorldWrite.player_set_item_cooldown`.
+pub fn sim_player_set_item_cooldown_locked(mut st: SimState, player_id: u32, item_hash: u64, ticks: i32) -> bool {
+    if item_hash == 0u64 || ticks > ITEM_COOLDOWN_MAX_TICKS {
+        return false
+    }
+    let k: u64 = wo_cooldown_key(player_id, item_hash)
+    if ticks <= 0i32 {
+        let _r: Option<(i32, i32)> = st.world_ops.cooldowns.remove(k)
+    } else {
+        st.world_ops.cooldowns.insert(k, (ticks, ticks))
+    }
+    true
+}
+
+/// Locked `SimState` implementation of `WorldWrite.spawn_entity_nbt`.
+pub fn sim_spawn_entity_nbt_locked(mut st: SimState, dim: i32, pos: Vec3d, type_hash: u64, snbt: str) -> ai.EntityId {
+    if type_hash == 0u64 || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+        || !snbt_lexical_bounds_ok(snbt) {
+        return ai.ENTITY_NULL
+    }
+    if type_hash == std.hash.xxh64("minecraft:player", 0u64)
+        || type_hash == std.hash.xxh64("minecraft:command_block_minecart", 0u64)
+        || type_hash == std.hash.xxh64("minecraft:spawner_minecart", 0u64) {
+        return ai.ENTITY_NULL
+    }
+    let id: ai.EntityId = ai.EntityWorld.spawn(mut st.entities, 0u32, dim, pos.x, pos.y, pos.z, 0.3f32, 1.8f32, 20.0f32)
+    st.world_ops.spawned_nbt.push(SimSpawnedEntityNbt {
+        id: id,
+        dim: dim,
+        pos: pos,
+        type_hash: type_hash,
+        snbt: snbt.clone(),
+    })
+    id
+}
+
+/// Locked `SimState` implementation of `WorldWrite.component_intern_snbt`.
+pub fn sim_component_intern_snbt_locked(mut st: SimState, base_meta_id: u32, kind: u8, snbt: str) -> u32 {
+    if base_meta_id == META_ID_INVALID
+        || (kind != SNBT_ITEM_CUSTOM_DATA && kind != SNBT_ITEM_COMPONENTS)
+        || !snbt_lexical_bounds_ok(snbt) {
+        return META_ID_INVALID
+    }
+    let trimmed: str = snbt.trim().clone()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return base_meta_id
+    }
+    if trimmed.contains("marrow:mcp1") {
+        return META_ID_INVALID
+    }
+    let id: u32 = st.world_ops.next_snbt_meta_id
+    if id >= 0x7FFF_FFFFu32 {
+        return META_ID_INVALID
+    }
+    st.world_ops.next_snbt_meta_id = id + 1u32
+    st.world_ops.interned_snbt.insert(id, move trimmed)
+    id
+}
+
+/// Locked `SimState` implementation of `WorldWrite.item_set_runtime_props`.
+pub fn sim_item_set_runtime_props_locked(
+    mut st: SimState,
+    item_hash: u64,
+    mask: u8,
+    use_duration_ticks: i32,
+    enabled: bool,
+) -> bool {
+    if !item_runtime_props_args_ok(item_hash, mask, use_duration_ticks) {
+        return false
+    }
+    if mask == 0u8 {
+        let _r: Option<SimItemRuntimeProps> = st.world_ops.item_runtime_props.remove(item_hash)
+        return true
+    }
+    let cur: SimItemRuntimeProps = st.world_ops.item_runtime_props.lookup(item_hash)
+        ?? SimItemRuntimeProps { use_duration_ticks: -1i32, enabled: true }
+    if (mask & ITEM_RT_USE_DURATION) != 0u8 {
+        cur.use_duration_ticks = use_duration_ticks
+    }
+    if (mask & ITEM_RT_ENABLED) != 0u8 {
+        cur.enabled = enabled
+    }
+    st.world_ops.item_runtime_props.insert(item_hash, cur)
+    true
+}
+
+/// Locked `SimState` implementation of `WorldWrite.item_crafted_set_meta`.
+pub fn sim_item_crafted_set_meta_locked(mut st: SimState, meta_id: u32) -> bool {
+    if !st.world_ops.crafting_active || meta_id == META_ID_INVALID {
+        return false
+    }
+    st.world_ops.crafted_meta_id = .Some(meta_id)
+    true
+}
+
+/// Locked `SimState` implementation of `WorldWrite.item_set_default_components`.
+pub fn sim_item_set_default_components_locked(
+    mut st: SimState,
+    item_hash: u64,
+    mask: u8,
+    max_stack_size: u8,
+    nutrition: i32,
+    saturation: f32,
+    can_always_eat: bool,
+) -> bool {
+    if !item_default_components_args_ok(item_hash, mask, max_stack_size, nutrition, saturation) {
+        return false
+    }
+    if mask == 0u8 {
+        let _r: Option<SimItemDefaultComponents> = st.world_ops.item_defaults.remove(item_hash)
+        return true
+    }
+    let cur: SimItemDefaultComponents = st.world_ops.item_defaults.lookup(item_hash)
+        ?? SimItemDefaultComponents { mask: 0u8, max_stack_size: 1u8, nutrition: 0i32, saturation: 0.0f32, can_always_eat: false }
+    cur.mask = cur.mask | mask
+    if (mask & ITEM_DEFAULT_MAX_STACK) != 0u8 {
+        cur.max_stack_size = max_stack_size
+    }
+    if (mask & ITEM_DEFAULT_FOOD) != 0u8 {
+        cur.nutrition = nutrition
+        cur.saturation = saturation
+        cur.can_always_eat = can_always_eat
+    }
+    st.world_ops.item_defaults.insert(item_hash, cur)
+    true
+}
+
+/// Locked `SimState` implementation of `WorldWrite.block_set_shape_override`.
+pub fn sim_block_set_shape_override_locked(mut st: SimState, block_hash: u64, boxes: [BlockShapeBox]) -> bool {
+    if block_hash == 0u64 || boxes.len() > BLOCK_SHAPE_MAX_BOXES {
+        return false
+    }
+    if boxes.is_empty() {
+        let _r: Option<Vec<BlockShapeBox>> = st.world_ops.block_shapes.remove(block_hash)
+        return true
+    }
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        if !block_shape_box_valid(boxes[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    let v: Vec<BlockShapeBox> = Vec.with_capacity<BlockShapeBox>(boxes.len())
+    let j: u64 = 0u64
+    while j < boxes.len() {
+        v.push(boxes[j])
+        j += 1u64
+    }
+    st.world_ops.block_shapes.insert(block_hash, move v)
+    true
+}

@@ -51,8 +51,16 @@ public final class PlayerOpsCodec {
     public static final int SUB_JIGSAW_POOL_ADD = 21;
     /** Exact byte length of {@link #SUB_SPAWN_PROJECTILE} (60 B). */
     public static final int SPAWN_PROJECTILE_CMD_BYTES = 60;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: spawn an arbitrary summonable {@code EntityType} with bounded SNBT (56 + len B). */
+    public static final int SUB_SPAWN_ENTITY_NBT = 22;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: set or clear a player's {@code ItemCooldowns} entry (20 B). */
+    public static final int SUB_SET_ITEM_COOLDOWN = 23;
     /** Fixed header byte length of {@link #SUB_JIGSAW_POOL_ADD} (28 B). */
     public static final int JIGSAW_POOL_ADD_HDR_BYTES = 28;
+    /** Fixed header byte length of {@link #SUB_SPAWN_ENTITY_NBT} (56 B). */
+    public static final int SPAWN_ENTITY_NBT_HDR_BYTES = 56;
+    /** Exact byte length of {@link #SUB_SET_ITEM_COOLDOWN} (20 B). */
+    public static final int SET_ITEM_COOLDOWN_CMD_BYTES = 20;
 
     /** {@link #SUB_SET_FOOD} flag bit 0: update food level. */
     public static final int FOOD_MASK_FOOD = 1;
@@ -147,6 +155,115 @@ public final class PlayerOpsCodec {
     public static final int SYNC_OP_ENTITY_LOOK_AT = 18;
     /** Synchronous host upcall opcode: set or clear {@code NeutralMob} persistent anger. */
     public static final int SYNC_OP_ENTITY_SET_ANGER = 19;
+    /** Synchronous host upcall opcode: read active death-event text (plain, JSON, or {@code msgId}). */
+    public static final int SYNC_OP_DEATH_EVENT_TEXT = 20;
+    /** Synchronous host upcall opcode: read a dimension's {@code WorldBorder} snapshot (80 B). */
+    public static final int SYNC_OP_WORLD_BORDER = 21;
+    /** Synchronous host upcall opcode: read a player's remaining {@code ItemCooldowns} fraction. */
+    public static final int SYNC_OP_PLAYER_ITEM_COOLDOWN = 22;
+    /** Synchronous host upcall opcode: parse bounded SNBT into an interned {@code MCP1} component patch. */
+    public static final int SYNC_OP_COMPONENT_INTERN_SNBT = 23;
+    /** Synchronous host upcall opcode: set/reset runtime {@code useDuration} and {@code isEnabled} on a Marrow item. */
+    public static final int SYNC_OP_ITEM_SET_RUNTIME_PROPS = 24;
+    /** Synchronous host upcall opcode: stage a {@code meta_id} patch onto the active {@code onCraftedBy} stack. */
+    public static final int SYNC_OP_ITEM_CRAFTED_SET_META = 25;
+    /** Synchronous host upcall opcode: reversibly override default {@code MAX_STACK_SIZE} / {@code FOOD} on an item. */
+    public static final int SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS = 26;
+    /** Synchronous host upcall opcode: set or clear a runtime {@code VoxelShape} override on a Marrow block. */
+    public static final int SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE = 27;
+
+    /** {@link #SYNC_OP_DEATH_EVENT_TEXT} kind: plain UTF-8 localized death message. */
+    public static final int DEATH_TEXT_PLAIN = 0;
+    /** {@link #SYNC_OP_DEATH_EVENT_TEXT} kind: JSON-serialized {@code Component} death message. */
+    public static final int DEATH_TEXT_JSON = 1;
+    /** {@link #SYNC_OP_DEATH_EVENT_TEXT} kind: {@code DamageSource.getMsgId()}. */
+    public static final int DEATH_TEXT_MSG_ID = 2;
+    /** Maximum UTF-8 bytes returned by {@link #SYNC_OP_DEATH_EVENT_TEXT}. */
+    public static final int DEATH_TEXT_MAX_BYTES = 4096;
+    /** Exact wire byte size of a {@code WorldBorderInfo} record. */
+    public static final int WORLD_BORDER_WIRE_BYTES = 80;
+    /** Maximum UTF-8 byte length of SNBT accepted by {@link #SUB_SPAWN_ENTITY_NBT} and {@link #SYNC_OP_COMPONENT_INTERN_SNBT}. */
+    public static final int SNBT_MAX_BYTES = 16_384;
+    /** Maximum container nesting depth of SNBT accepted by {@link #SUB_SPAWN_ENTITY_NBT} and {@link #SYNC_OP_COMPONENT_INTERN_SNBT}. */
+    public static final int SNBT_MAX_DEPTH = 32;
+    /** Maximum total NBT tags accepted after parsing SNBT. */
+    public static final int SNBT_MAX_NODES = 2_048;
+    /** Maximum total entities (root plus recursive {@code Passengers}) spawned by one {@link #SUB_SPAWN_ENTITY_NBT}. */
+    public static final int SNBT_MAX_PASSENGERS_TOTAL = 4;
+    /** {@link #SYNC_OP_COMPONENT_INTERN_SNBT} kind: wrap compound in {@code minecraft:custom_data}. */
+    public static final int SNBT_ITEM_CUSTOM_DATA = 0;
+    /** {@link #SYNC_OP_COMPONENT_INTERN_SNBT} kind: parse compound as {@code DataComponentPatch}. */
+    public static final int SNBT_ITEM_COMPONENTS = 1;
+    /** Maximum cooldown duration (ticks) accepted by {@link #SUB_SET_ITEM_COOLDOWN}. */
+    public static final int ITEM_COOLDOWN_MAX_TICKS = 1_000_000;
+    /** Maximum runtime {@code useDuration} (ticks) accepted by {@link #SYNC_OP_ITEM_SET_RUNTIME_PROPS}. */
+    public static final int ITEM_USE_DURATION_MAX_TICKS = 72_000;
+    /** {@link #SYNC_OP_ITEM_SET_RUNTIME_PROPS} mask bit 0: update {@code useDuration}. */
+    public static final int ITEM_RT_USE_DURATION = 1;
+    /** {@link #SYNC_OP_ITEM_SET_RUNTIME_PROPS} mask bit 1: update {@code isEnabled}. */
+    public static final int ITEM_RT_ENABLED = 1 << 1;
+    /** Valid mask bits for {@link #SYNC_OP_ITEM_SET_RUNTIME_PROPS}. */
+    public static final int ITEM_RT_MASK = ITEM_RT_USE_DURATION | ITEM_RT_ENABLED;
+    /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 0: override {@code MAX_STACK_SIZE}. */
+    public static final int ITEM_DEFAULT_MAX_STACK = 1;
+    /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 1: override {@code FOOD}. */
+    public static final int ITEM_DEFAULT_FOOD = 1 << 1;
+    /** Valid mask bits for {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS}. */
+    public static final int ITEM_DEFAULT_MASK = ITEM_DEFAULT_MAX_STACK | ITEM_DEFAULT_FOOD;
+    /** Maximum {@code MAX_STACK_SIZE} accepted by {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS}. */
+    public static final int ITEM_DEFAULT_MAX_STACK_CAP = 99;
+    /** Maximum {@code FoodProperties.nutrition} accepted by {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS}. */
+    public static final int ITEM_DEFAULT_MAX_NUTRITION = 100;
+    /** Maximum {@code FoodProperties.saturation} accepted by {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS}. */
+    public static final float ITEM_DEFAULT_MAX_SATURATION = 200.0f;
+    /** Exact wire byte size of one {@code BlockShapeBox} (6 x {@code f32}). */
+    public static final int BLOCK_SHAPE_BOX_BYTES = 24;
+    /** Maximum {@code BlockShapeBox} entries accepted by {@link #SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE}. */
+    public static final int BLOCK_SHAPE_MAX_BOXES = 32;
+
+    /**
+     * Quote-aware lexical pre-scan for a trimmed SNBT compound string. Rejects non-compound roots,
+     * unclosed quotes, unbalanced {@code {}}/ {@code []}, and nesting deeper than {@code maxDepth}
+     * before invoking {@code TagParser.parseCompoundFully}.
+     */
+    public static boolean checkSnbtLexicalBounds(String trimmed, int maxDepth) {
+        if (trimmed == null || trimmed.isEmpty() || maxDepth <= 0) {
+            return false;
+        }
+        if (trimmed.charAt(0) != '{' || trimmed.charAt(trimmed.length() - 1) != '}') {
+            return false;
+        }
+        int depth = 0;
+        char quote = 0;
+        boolean escape = false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (quote != 0) {
+                if (escape) {
+                    escape = false;
+                } else if (c == '\\') {
+                    escape = true;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '{' || c == '[') {
+                depth++;
+                if (depth > maxDepth) {
+                    return false;
+                }
+            } else if (c == '}' || c == ']') {
+                depth--;
+                if (depth < 0) {
+                    return false;
+                }
+            }
+        }
+        return quote == 0 && !escape && depth == 0;
+    }
 
     /** Returns {@code true} when {@code op} falls in {@link PlayerOpsCodec}'s reserved {@code 1..49} sync range. */
     public static boolean isPlayerSyncOp(int op) {

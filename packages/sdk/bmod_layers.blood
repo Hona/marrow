@@ -6581,6 +6581,29 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         total
     }
+    fn death_event_text(kind: u8, mut out: [u8]) -> i64 {
+        if kind > DEATH_TEXT_MSG_ID { return -2i64 }
+        bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_DEATH_EVENT_TEXT, kind.to_u64(), mut out, -2i64)
+    }
+    fn world_border(dim: i32) -> Option<WorldBorderInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut req, 0u64, dim)
+        let resp: [u8; 81] = [0u8; 81]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_WORLD_BORDER, req, mut resp) else { return .None }
+        if n < 81u64 || resp[0u64] != 1u8 { return .None }
+        decode_world_border(resp[1u64..81u64])
+    }
+    fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 { return 0.0f32 }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u32_le(mut req, 4u64, 0u32)
+        wire.put_u64_le(mut req, 8u64, item_hash)
+        let bits: u32 = bmod_call_u32(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_ITEM_COOLDOWN, req)
+        let pct: f32 = f32.from_bits(bits)
+        if !std.f32.is_finite(pct) || pct < 0.0f32 { 0.0f32 } else if pct > 1.0f32 { 1.0f32 } else { pct }
+    }
     fn living_death_event() -> Option<LivingDeathEvent> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
         let req: [u8; 0] = []
@@ -8235,6 +8258,121 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             return MENU_OP_ERR_NO_PLAYER
         }
         if n < 4u64 { MENU_OP_ERR_NO_PLAYER } else { wire.get_i32_le(resp, 0u64) }
+    }
+    fn spawn_entity_nbt(dim: i32, pos: Vec3d, type_hash: u64, snbt: str) -> ai.EntityId {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || type_hash == 0u64
+            || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+            || !snbt_lexical_bounds_ok(snbt) {
+            return ai.ENTITY_NULL
+        }
+        let sb: [u8] = snbt
+        let total: u64 = 40u64 + sb.len()
+        let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let rm: [u8] = req.view_of_mut()
+        wire.put_i32_le(mut rm, 0u64, dim)
+        wire.put_u32_le(mut rm, 4u64, sb.len().to_u32())
+        wire.put_u64_le(mut rm, 8u64, pos.x.to_bits())
+        wire.put_u64_le(mut rm, 16u64, pos.y.to_bits())
+        wire.put_u64_le(mut rm, 24u64, pos.z.to_bits())
+        wire.put_u64_le(mut rm, 32u64, type_hash)
+        let i: u64 = 0u64
+        while i < sb.len() {
+            rm[40u64 + i] = sb[i]
+            i += 1u64
+        }
+        let resp: [u8; 8] = [0u8; 8]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SPAWN_ENTITY_NBT, req.view_of(), mut resp) else {
+            return ai.ENTITY_NULL
+        }
+        if n < 8u64 { return ai.ENTITY_NULL }
+        ai.EntityId { bits: wire.get_u64_le(resp, 0u64) }
+    }
+    fn component_intern_snbt(base_meta_id: u32, kind: u8, snbt: str) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || base_meta_id == META_ID_INVALID
+            || (kind != SNBT_ITEM_CUSTOM_DATA && kind != SNBT_ITEM_COMPONENTS)
+            || !snbt_lexical_bounds_ok(snbt) {
+            return META_ID_INVALID
+        }
+        let sb: [u8] = snbt
+        let total: u64 = 12u64 + sb.len()
+        let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let rm: [u8] = req.view_of_mut()
+        wire.put_u32_le(mut rm, 0u64, base_meta_id)
+        rm[4u64] = kind
+        wire.put_u32_le(mut rm, 8u64, sb.len().to_u32())
+        let i: u64 = 0u64
+        while i < sb.len() {
+            rm[12u64 + i] = sb[i]
+            i += 1u64
+        }
+        let resp: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_COMPONENT_INTERN_SNBT, req.view_of(), mut resp) else {
+            return META_ID_INVALID
+        }
+        if n < 4u64 { return META_ID_INVALID }
+        wire.get_u32_le(resp, 0u64)
+    }
+    fn player_set_item_cooldown(player_id: u32, item_hash: u64, ticks: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || item_hash == 0u64 || ticks > ITEM_COOLDOWN_MAX_TICKS {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, ticks)
+        wire.put_u64_le(mut req, 8u64, item_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SET_ITEM_COOLDOWN, req)
+    }
+    fn item_set_runtime_props(item_hash: u64, mask: u8, use_duration_ticks: i32, enabled: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !item_runtime_props_args_ok(item_hash, mask, use_duration_ticks) {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_i32_le(mut req, 8u64, use_duration_ticks)
+        req[12u64] = mask
+        req[13u64] = if enabled { 1u8 } else { 0u8 }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_SET_RUNTIME_PROPS, req)
+    }
+    fn item_crafted_set_meta(meta_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || meta_id == META_ID_INVALID {
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, meta_id)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_CRAFTED_SET_META, req)
+    }
+    fn item_set_default_components(item_hash: u64, mask: u8, max_stack_size: u8, nutrition: i32, saturation: f32, can_always_eat: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || !item_default_components_args_ok(item_hash, mask, max_stack_size, nutrition, saturation) {
+            return false
+        }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_i32_le(mut req, 8u64, nutrition)
+        let sat_bits: u32 = if (mask & ITEM_DEFAULT_FOOD) != 0u8 { saturation.to_bits() } else { 0u32 }
+        wire.put_u32_le(mut req, 12u64, sat_bits)
+        req[16u64] = mask
+        req[17u64] = max_stack_size
+        req[18u64] = if can_always_eat { 1u8 } else { 0u8 }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_SET_DEFAULT_COMPONENTS, req)
+    }
+    fn block_set_shape_override(block_hash: u64, boxes: [BlockShapeBox]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || block_hash == 0u64 || boxes.len() > BLOCK_SHAPE_MAX_BOXES {
+            return false
+        }
+        let total: u64 = 12u64 + boxes.len() * BLOCK_SHAPE_BOX_BYTES
+        let req: [u8; 780] = [0u8; 780]
+        wire.put_u64_le(mut req, 0u64, block_hash)
+        wire.put_u32_le(mut req, 8u64, boxes.len().to_u32())
+        let i: u64 = 0u64
+        while i < boxes.len() {
+            if !encode_block_shape_box(boxes[i], mut req, 12u64 + i * BLOCK_SHAPE_BOX_BYTES) {
+                return false
+            }
+            i += 1u64
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_BLOCK_SET_SHAPE_OVERRIDE, req[0u64..total])
     }
     fn spawn_particle(dim: i32, particle_hash: u64, pos: Vec3d, delta: Vec3d, speed: f32, count: u32, extra: u64, flags: u32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)

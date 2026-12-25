@@ -1,0 +1,151 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn wo_check_zero_alloc_codecs() {
+    let wb: WorldBorderInfo = WorldBorderInfo {
+        center_x: 12.5f64,
+        center_z: -34.25f64,
+        size: 128.0f64,
+        min_x: -51.5f64,
+        min_z: -98.25f64,
+        max_x: 76.5f64,
+        max_z: 29.75f64,
+        damage_per_block: f64.from_bits(0x7FF8_0000_0000_0000u64),
+        safe_zone: 5.0f64,
+        warning_blocks: 7i32,
+        warning_time: 20i32,
+    }
+    let buf: [u8; 80] = [0u8; 80]
+    assert encode_world_border(wb, mut buf)
+    let .Some(dec) = decode_world_border(buf) else {
+        assert false
+        return
+    }
+    assert dec.center_x == 12.5f64 && dec.center_z == -34.25f64 && dec.size == 128.0f64
+    assert dec.damage_per_block == 0.0f64
+    assert dec.warning_blocks == 7i32 && dec.warning_time == 20i32
+    assert decode_world_border(buf[0u64..79u64]) is .None
+
+    let bx: BlockShapeBox = BlockShapeBox {
+        min_x: 0.125f32, min_y: 0.0f32, min_z: 0.25f32,
+        max_x: 0.875f32, max_y: 1.0f32, max_z: 0.75f32,
+    }
+    let bbuf: [u8; 24] = [0u8; 24]
+    assert encode_block_shape_box(bx, mut bbuf, 0u64)
+    let .Some(bdec) = decode_block_shape_box(bbuf, 0u64) else {
+        assert false
+        return
+    }
+    assert bdec.min_x == 0.125f32 && bdec.max_z == 0.75f32
+    assert !block_shape_box_valid(BlockShapeBox {
+        min_x: 0.5f32, min_y: 0.0f32, min_z: 0.0f32,
+        max_x: 0.5f32, max_y: 1.0f32, max_z: 1.0f32,
+    })
+
+    assert snbt_lexical_bounds_ok("")
+    assert snbt_lexical_bounds_ok("  {}  ")
+    assert snbt_lexical_bounds_ok("{a:\"{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{\",b:[1,2]}")
+    assert !snbt_lexical_bounds_ok("[1,2]")
+    assert !snbt_lexical_bounds_ok("{a:\"unclosed}")
+    assert !snbt_lexical_bounds_ok("{{}")
+    assert !snbt_lexical_bounds_ok("{}}")
+    assert item_runtime_props_args_ok(1u64, ITEM_RT_USE_DURATION | ITEM_RT_ENABLED, 20i32)
+    assert item_runtime_props_args_ok(1u64, ITEM_RT_USE_DURATION, -1i32)
+    assert !item_runtime_props_args_ok(1u64, ITEM_RT_USE_DURATION, -2i32)
+    assert !item_runtime_props_args_ok(1u64, ITEM_RT_USE_DURATION, 72001i32)
+    assert !item_runtime_props_args_ok(1u64, 4u8, 0i32)
+    assert item_default_components_args_ok(1u64, ITEM_DEFAULT_MAX_STACK | ITEM_DEFAULT_FOOD, 16u8, 14i32, 21.0f32)
+    assert !item_default_components_args_ok(1u64, ITEM_DEFAULT_MAX_STACK, 0u8, 0i32, 0.0f32)
+    assert !item_default_components_args_ok(1u64, ITEM_DEFAULT_MAX_STACK, 100u8, 0i32, 0.0f32)
+    assert !item_default_components_args_ok(1u64, ITEM_DEFAULT_FOOD, 1u8, 14i32, f32.from_bits(0x7FC0_0000u32))
+}
+
+test "world_ops zero-alloc codecs, SNBT depth bounds, and SimHost round-trips" {
+    wo_check_zero_alloc_codecs()
+
+    let deep32: str = ""
+    for _ in 0u32..31u32 { deep32.push("{a:") }
+    deep32.push("{}")
+    for _ in 0u32..31u32 { deep32.push("}") }
+    assert snbt_lexical_bounds_ok(deep32)
+
+    let deep33: str = "{a:"
+    deep33.push(deep32)
+    deep33.push("}")
+    assert !snbt_lexical_bounds_ok(deep33)
+
+    let sim = sim_new()
+    defer sim_close(move sim)
+
+    assert EV_FLAG_ITEM_CRAFTED == (1u32 << 13u32)
+    provide { SimHost(sim) } {
+        let out: [u8; 64] = [0u8; 64]
+        assert WorldRead.death_event_text(DEATH_TEXT_PLAIN, mut out) == -1i64
+        assert WorldRead.death_event_text(9u8, mut out) == -2i64
+        sim_set_death_event_text(sim, "Alice fell", "{\"text\":\"Alice fell\"}", "fall")
+        let empty: [u8; 0] = []
+        assert WorldRead.death_event_text(DEATH_TEXT_PLAIN, mut empty) == 10i64
+        assert WorldRead.death_event_text(DEATH_TEXT_MSG_ID, mut out) == 4i64
+        assert out[0u64] == 'f' && out[3u64] == 'l'
+        sim_clear_death_event_text(sim)
+        assert WorldRead.death_event_text(DEATH_TEXT_PLAIN, mut out) == -1i64
+
+        let .Some(def_wb) = WorldRead.world_border(0i32) else {
+        assert false
+        return
+    }
+        assert def_wb.size == 59999968.0f64
+        let custom_wb: WorldBorderInfo = WorldBorderInfo {
+            center_x: 10.0f64, center_z: -5.0f64, size: 50.0f64,
+            min_x: -15.0f64, min_z: -30.0f64, max_x: 35.0f64, max_z: 20.0f64,
+            damage_per_block: 0.5f64, safe_zone: 2.0f64, warning_blocks: 4i32, warning_time: 10i32,
+        }
+        sim_set_world_border(sim, 0i32, custom_wb)
+        let .Some(got_wb) = WorldRead.world_border(0i32) else {
+        assert false
+        return
+    }
+        assert got_wb.size == 50.0f64 && got_wb.min_x == -15.0f64
+
+        let scroll_h: u64 = std.hash.xxh64("yigd:death_scroll", 0u64)
+        assert WorldRead.player_item_cooldown(1u32, scroll_h) == 0.0f32
+        assert WorldWrite.player_set_item_cooldown(1u32, scroll_h, 40i32)
+        assert WorldRead.player_item_cooldown(1u32, scroll_h) == 1.0f32
+        assert !WorldWrite.player_set_item_cooldown(1u32, scroll_h, ITEM_COOLDOWN_MAX_TICKS + 1i32)
+        assert WorldWrite.player_set_item_cooldown(1u32, scroll_h, 0i32)
+        assert WorldRead.player_item_cooldown(1u32, scroll_h) == 0.0f32
+
+        let z_h: u64 = std.hash.xxh64("minecraft:zombie", 0u64)
+        let p_h: u64 = std.hash.xxh64("minecraft:player", 0u64)
+        let cm_h: u64 = std.hash.xxh64("minecraft:command_block_minecart", 0u64)
+        let pos: Vec3d = Vec3d { x: 1.0, y: 64.0, z: 2.0 }
+        assert !ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, z_h, "{NoAI:1b}"))
+        assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, p_h, "{}"))
+        assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, cm_h, "{}"))
+        assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, z_h, deep33))
+
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, "{}") == 0u32
+        let mid: u32 = WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, "{k:1}")
+        assert mid != 0u32 && mid != META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, "{\"marrow:mcp1\":1}") == META_ID_INVALID
+
+        assert !WorldWrite.item_crafted_set_meta(mid)
+        sim_set_crafting_active(sim, true)
+        assert WorldWrite.item_crafted_set_meta(mid)
+        assert sim_last_crafted_meta(sim) == .Some(mid)
+        sim_set_crafting_active(sim, false)
+
+        assert WorldWrite.item_set_runtime_props(scroll_h, ITEM_RT_USE_DURATION | ITEM_RT_ENABLED, 30i32, false)
+        assert WorldWrite.item_set_runtime_props(scroll_h, 0u8, 0i32, true)
+
+        let stew_h: u64 = std.hash.xxh64("minecraft:rabbit_stew", 0u64)
+        assert WorldWrite.item_set_default_components(stew_h, ITEM_DEFAULT_MAX_STACK | ITEM_DEFAULT_FOOD, 16u8, 14i32, 21.0f32, false)
+        assert WorldWrite.item_set_default_components(stew_h, 0u8, 0u8, 0i32, 0.0f32, false)
+
+        let grave_h: u64 = std.hash.xxh64("yigd:grave", 0u64)
+        let boxes: [BlockShapeBox; 1] = [BlockShapeBox { min_x: 0.0f32, min_y: 0.0f32, min_z: 0.0f32, max_x: 1.0f32, max_y: 0.5f32, max_z: 1.0f32 }]
+        assert WorldWrite.block_set_shape_override(grave_h, boxes)
+        let no_boxes: [BlockShapeBox; 0] = []
+        assert WorldWrite.block_set_shape_override(grave_h, no_boxes)
+    }
+}

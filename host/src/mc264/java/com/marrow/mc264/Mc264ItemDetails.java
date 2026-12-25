@@ -301,7 +301,7 @@ final class Mc264ItemDetails {
     }
 
     /** Matches {@code marrow:mcp1} and the exact wrapper keys of {@code custom_data.blood}. */
-    private static boolean isMarrowDataKey(String key) {
+    static boolean isMarrowDataKey(String key) {
         return switch (key) {
             case Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG,
                 "marrow_mcp1",

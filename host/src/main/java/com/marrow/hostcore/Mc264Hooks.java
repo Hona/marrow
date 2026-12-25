@@ -126,7 +126,10 @@ public final class Mc264Hooks {
         "net/minecraft/client/gui/components/debug/DebugScreenEntries";
     public static final String CLS_KEYBOARD = "net/minecraft/client/KeyboardHandler";
     public static final String CLS_MOUSE = "net/minecraft/client/MouseHandler";
+    public static final String WORLD_OPS = "com/marrow/mc264/Mc264WorldOps";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
+    public static final String CLS_DEDICATED_SERVER = "net/minecraft/server/dedicated/DedicatedServer";
+    public static final String CLS_END_PLATFORM_FEATURE = "net/minecraft/world/level/levelgen/feature/EndPlatformFeature";
     public static final String CLS_LEVEL_CHUNK = "net/minecraft/world/level/chunk/LevelChunk";
     public static final String CLS_BLOCK_ENTITY = "net/minecraft/world/level/block/entity/BlockEntity";
     public static final String CLS_BASE_CONTAINER_BLOCK_ENTITY =
@@ -947,6 +950,27 @@ public final class Mc264Hooks {
                 ADAPTER, "onBlockItemSetPlacedBy",
                 "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/context/BlockPlaceContext;)V",
                 Arg.aload(1))
+        )),
+        Map.entry(CLS_DEDICATED_SERVER, List.of(
+            // Allow MarrowBlock definitions carrying BLK_BYPASS_SPAWN_PROTECTION to bypass spawn protection.
+            Hook.headVeto(
+                "isUnderSpawnProtection",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)Z",
+                WORLD_OPS, "shouldBypassSpawnProtection",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)Z",
+                Arg.aload(1), Arg.aload(2))
+        )),
+        Map.entry(CLS_END_PLATFORM_FEATURE, List.of(
+            // Prevent End-platform regeneration from overwriting MarrowBlock with BLK_PROTECT_FROM_END_PLATFORM.
+            Hook.redirectInvoke(
+                "createEndPlatform",
+                "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;Z)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/block/state/BlockState",
+                    "is",
+                    "(Ljava/lang/Object;)Z"),
+                WORLD_OPS, "shouldSkipEndPlatformReplace",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Ljava/lang/Object;)Z")
         )),
         Map.entry(CLS_LOOT_TABLE, List.of(
             // Zero-tax global loot modifier hook (HOOK_LOOT_MODIFY) wrapping outermost getRandomItemsRaw.

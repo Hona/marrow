@@ -50,6 +50,12 @@ public final class McntDefs {
     public static final int BLK_ALWAYS_WATERLOGGED = 1 << 16;
     /** Intercept a facing vanilla {@code DispenserBlock} via {@code .BlockEvent} ({@code BEV_DISPENSE}). */
     public static final int BLK_DISPENSER_TARGET = 1 << 17;
+    /** {@code BlockDef.flags} bit 18: returns {@code 0.0f} from {@code getDestroyProgress} while {@code STATE_ACTIVE} is {@code true}. */
+    public static final int BLK_UNBREAKABLE_WHEN_ACTIVE = 1 << 18;
+    /** {@code BlockDef.flags} bit 19: bypasses {@code DedicatedServer.isUnderSpawnProtection} for this block. */
+    public static final int BLK_BYPASS_SPAWN_PROTECTION = 1 << 19;
+    /** {@code BlockDef.flags} bit 20: prevents {@code EndPlatformFeature.createEndPlatform} from overwriting this block. */
+    public static final int BLK_PROTECT_FROM_END_PLATFORM = 1 << 20;
     /** {@code BlockDef.stateBits} flags matching {@code packages/game/content/defs.blood}. */
     public static final int STATE_FACING = 1 << 0;
     public static final int STATE_LIT = 1 << 1;
