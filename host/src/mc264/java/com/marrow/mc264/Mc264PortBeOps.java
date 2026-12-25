@@ -60,6 +60,7 @@ final class Mc264PortBeOps {
             case HostCallCodec.HC_BLOCK_ENTITY_INFO -> hcBlockEntityInfo(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BEACON_LEVEL -> hcBeaconLevel(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_REDSTONE_SIGNAL -> hcRedstoneSignal(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_COMPARATOR_SIGNAL -> Mc264VirtualRedstone.hcComparatorSignal(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_STORAGE_TRANSFER_EX -> hcStorageTransferEx(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_REDSTONE_SET_SIDED -> hcRedstoneSetSided(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_MOD_ITEM_PORT_MARK -> hcModItemPortMark(ad, in, inLen, out, outCap);
@@ -707,26 +708,29 @@ final class Mc264PortBeOps {
         return ContainerTransfer.applyDelta(view, slots, delta, keepPerSlot, simulate);
     }
 
-    // in: dim:i32, x:i32, y:i32, z:i32, weak[6]:u8@16, strong[6]:u8@22 (28 B) -> out: ok:u8 (1 B)
+    // in: dim:i32, x:i32, y:i32, z:i32, weak[6]:u8@16, strong[6]:u8@22 [, owner_slot:u32@28] (28 or 32 B) -> out: ok:u8 (1 B)
     private static int hcRedstoneSetSided(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
-        if (inLen != 28) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (inLen != 28 && inLen != 32) return HostCallCodec.HC_ERR_BAD_ARG;
         if (outCap < 1) return HostCallCodec.HC_ERR_TOO_SMALL;
         int dim = HostCallCodec.getLe32(in, 0);
         int x = HostCallCodec.getLe32(in, 4);
         int y = HostCallCodec.getLe32(in, 8);
         int z = HostCallCodec.getLe32(in, 12);
         long packed = HostCallCodec.packRedstoneSided(in, 16, in, 22);
+        int ownerSlot = inLen == 32 ? HostCallCodec.getLe32(in, 28) : 0;
+        if (ownerSlot < 0) return HostCallCodec.HC_ERR_BAD_ARG;
         ServerLevel sl = serverLevelOnThread(ad, dim);
         if (sl == null) {
             out[0] = 0;
             return 1;
         }
         HostCoreRuntime rt = ad.runtime();
-        long prev = rt.setEmittedRedstoneSided(dim, x, y, z, packed);
         BlockPos pos = new BlockPos(x, y, z);
         if (sl.isInWorldBounds(pos) && sl.hasChunk(x >> 4, z >> 4)) {
             BlockState bs = sl.getBlockState(pos);
             if (bs.getBlock() instanceof MarrowBlock mb) {
+                Mc264VirtualRedstone.clearEntryQuiet(dim, x, y, z, ownerSlot);
+                long prev = rt.setEmittedRedstoneSided(dim, x, y, z, packed);
                 if (packed != 0L) {
                     mb.markDynamicSignalSource();
                 }
@@ -744,8 +748,23 @@ final class Mc264PortBeOps {
                     }
                 }
                 rt.publishRedstoneSignal(dim, x, y, z, sl.getBestOwnOrNeighbourSignal(pos));
+                out[0] = 1;
+                return 1;
             }
+            if (packed == 0L) {
+                rt.setEmittedRedstoneSided(dim, x, y, z, 0L);
+            }
+            boolean ok = Mc264VirtualRedstone.setSided(sl, dim, pos, bs, ownerSlot, packed);
+            out[0] = (byte) (ok ? 1 : 0);
+            return 1;
         }
+        if (packed == 0L) {
+            rt.setEmittedRedstoneSided(dim, x, y, z, 0L);
+            Mc264VirtualRedstone.clearEntryQuiet(dim, x, y, z, ownerSlot);
+            out[0] = 1;
+            return 1;
+        }
+        rt.setEmittedRedstoneSided(dim, x, y, z, packed);
         out[0] = 1;
         return 1;
     }

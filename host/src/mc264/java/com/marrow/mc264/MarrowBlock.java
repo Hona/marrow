@@ -209,11 +209,13 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         @Override
         public boolean canPlaceLiquid(LivingEntity entity, BlockGetter level, BlockPos pos, BlockState state, FluidState fluid) {
             if (isAlwaysWaterlogged()) return false;
+            if (hasExtrasFlag(McntDefs.MBLX_NO_WATERLOG_FULL_CUBE) && isFullCubeState(state)) return false;
             return SimpleWaterloggedBlock.super.canPlaceLiquid(entity, level, pos, state, fluid);
         }
 
         @Override
         public boolean placeLiquid(LevelAccessor level, BlockPos pos, BlockState state, FluidState fluid) {
+            if (hasExtrasFlag(McntDefs.MBLX_NO_WATERLOG_FULL_CUBE) && isFullCubeState(state)) return false;
             if (hasExtrasFlag(McntDefs.MBLX_WATER_EXTINGUISHES) && fluid.getType() == Fluids.WATER
                 && !state.getValue(BlockStateProperties.WATERLOGGED)) {
                 if (state.hasProperty(BlockStateProperties.LIT) && Boolean.TRUE.equals(state.getValue(BlockStateProperties.LIT))) {
@@ -547,6 +549,15 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         return this.extras != null && this.extras.hasFlag(bit);
     }
 
+    long blockHash() {
+        return this.blockHash;
+    }
+
+    boolean isFullCubeState(BlockState state) {
+        VoxelShape s = outlineFor(state);
+        return s != null && !s.isEmpty() && (s == Shapes.block() || Block.isShapeFullBlock(s));
+    }
+
     public MarrowBlock(
         int defId,
         BlockBehaviour.Properties properties,
@@ -801,7 +812,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                 if (alwaysWaterlogged && !isWater) {
                     return null;
                 }
-                boolean wl = alwaysWaterlogged || isWater;
+                boolean wl = alwaysWaterlogged || (isWater && !(this.extras.hasFlag(McntDefs.MBLX_NO_WATERLOG_FULL_CUBE) && isFullCubeState(state)));
                 state = state.setValue(BlockStateProperties.WATERLOGGED, wl);
                 if (wl && (stateBits & McntDefs.STATE_LIT) != 0 && this.extras.hasFlag(McntDefs.MBLX_WATER_EXTINGUISHES)) {
                     state = state.setValue(BlockStateProperties.LIT, Boolean.FALSE);
@@ -1731,8 +1742,41 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     }
 
     @Override
+    public void animateTick(BlockState state, Level level, BlockPos pos, RandomSource random) {
+        super.animateTick(state, level, pos, random);
+        Mc264BlockLifecycle.onAnimateTick(this.runtime, this.blockHash, level, pos, random);
+    }
+
+    @Override
     public void fallOn(Level level, BlockState state, BlockPos pos, Entity entity, double fallDistance) {
         McntDefs.BlockExtras ex = this.extras;
+        if (runtime != null && entity != null && ex.hasFlag(McntDefs.MBLX_FALL_ON_EVENT)
+            && level instanceof ServerLevel sl) {
+            double clamped = Double.isFinite(fallDistance) && fallDistance > 0.0 ? fallDistance : 0.0;
+            int fallMilli = (int) Math.clamp(Math.round(clamped * 1000.0), 0L, Integer.MAX_VALUE);
+            double vy = entity.getDeltaMovement() != null ? entity.getDeltaMovement().y : 0.0;
+            int velYMilli = Double.isFinite(vy)
+                ? Math.clamp(Math.round(vy * 1000.0), Integer.MIN_VALUE, Integer.MAX_VALUE)
+                : 0;
+            int fallBits = Float.floatToRawIntBits((float) clamped);
+            HostCallCodec.BlockEventReply rep = runtime.invokeBlockEvent(
+                HostCallCodec.BEV_FALL_ON, 255, 0, 0, Mc264CraftBlockOps.entityFlags(entity),
+                Mc264Adapter.dimensionId(sl), pos.getX(), pos.getY(), pos.getZ(),
+                fallMilli, velYMilli, fallBits,
+                this.defId, Block.getId(state), this.blockHash,
+                Mc264Adapter.liveEntityId(entity.getId()), 0L, 0, 0
+            );
+            if (rep.hasFallDist()) {
+                fallDistance = rep.damage() / 1000.0;
+                entity.fallDistance = fallDistance;
+            }
+            if (rep.cancelled()) {
+                if (rep.hasFallDist() && fallDistance > 0.0) {
+                    Mc264BlockLifecycle.preserveFallDistance(entity, fallDistance);
+                }
+                return;
+            }
+        }
         if (ex.fallDamageMult() != 1.0f && entity != null) {
             if (ex.hasFlag(McntDefs.MBLX_BOUNCE_SUPPRESS_FALL) && entity.isSuppressingBounce()) {
                 super.fallOn(level, state, pos, entity, fallDistance);

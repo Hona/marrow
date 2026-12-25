@@ -1,0 +1,99 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn pr1_bev_roundtrip_zero_alloc() -> bool {
+    let nb: BlockHookEvent = block_hook_event_empty()
+    nb.kind = BEV_NOTE_BLOCK_PLAY
+    nb.slot = 17u8
+    nb.aux = 3u8
+    nb.dim = 0i32
+    nb.x = 4i32
+    nb.y = 65i32
+    nb.z = -9i32
+    nb.block_hash = std.hash.xxh64("minecraft:note_block", 0u64)
+    let harp: u64 = std.hash.xxh64("harp", 0u64)
+    nb.item = StackHandle { key: resource.key_from_bits(harp), amount: 0i64, aux_val: 0u64 }
+    let buf: [u8; 96] = [0u8; 96]
+    if !encode_block_hook_event(mut buf, nb) { return false }
+    let .Some(dnb) = decode_block_hook_event(buf) else { return false }
+    if dnb.kind != BEV_NOTE_BLOCK_PLAY || dnb.slot != 17u8 || dnb.aux != 3u8 { return false }
+    if block_event_note_instrument_hash(dnb) != harp { return false }
+
+    let fo: BlockHookEvent = block_hook_event_empty()
+    fo.kind = BEV_FALL_ON
+    fo.src_x = 12_500i32
+    fo.src_y = -1_340i32
+    fo.src_z = (12.5f32).to_bits().to_i32()
+    if !encode_block_hook_event(mut buf, fo) { return false }
+    let .Some(dfo) = decode_block_hook_event(buf) else { return false }
+    if block_event_fall_distance_milli(dfo) != 12_500i32 { return false }
+    if block_event_fall_vel_y_milli(dfo) != -1_340i32 { return false }
+    if block_event_fall_distance(dfo) != 12.5f32 { return false }
+
+    // Negative src_z must never trap and returns 0.0.
+    let bad: BlockHookEvent = fo
+    bad.src_z = -1i32
+    if block_event_fall_distance(bad) != 0.0f32 { return false }
+
+    // Unknown kind above BEV_FALL_ON fails closed.
+    buf[0u64] = BEV_FALL_ON + 1u8
+    if decode_block_hook_event(buf).is_some() { return false }
+
+    // merge_block_event_reply takes min for BEV_REPLY_SET_FALL_DIST and max for dispenser damage.
+    let r0: BlockEventReply = BlockEventReply { flags: 0u32, damage: 0u32, shrink: 0u32 }
+    let r1: BlockEventReply = merge_block_event_reply(r0, BEV_REPLY_CANCEL | BEV_REPLY_SET_FALL_DIST, 8250u32, 0u32)
+    let r2: BlockEventReply = merge_block_event_reply(r1, BEV_REPLY_SET_FALL_DIST, 5445u32, 0u32)
+    let r3: BlockEventReply = merge_block_event_reply(r2, BEV_REPLY_SET_FALL_DIST, 9999u32, 0u32)
+    let r4: BlockEventReply = merge_block_event_reply(r3, BEV_REPLY_SILENT, 12000u32, 0u32)
+    r4.damage == 5445u32 && r4.flags == (BEV_REPLY_CANCEL | BEV_REPLY_SET_FALL_DIST | BEV_REPLY_SILENT)
+}
+
+test "pillar_r_pr1_bev_sound_comparator_and_flag_override_sim" {
+    assert pr1_bev_roundtrip_zero_alloc()
+    assert SOUND_SRC_RECORDS == wire.SOUND_SRC_RECORDS
+    assert sound_flags_source(SOUND_SRC_RECORDS) == SOUND_SOURCE_RECORDS
+    assert encode_client_sound_flags(SOUND_SOURCE_RECORDS, false) == .Some(SOUND_SRC_RECORDS)
+    assert BLOCK_FLAG_OVERRIDE_CLIMBABLE_PLAYER_DRY == (1u32 << 30u32)
+
+    let s = sim_new()
+    let bh: u64 = std.hash.xxh64("dynamictrees:oak_branch", 0u64)
+    sim_set_comparator_signal(s, 0i32, 2i32, 64i32, 3i32, 11u8)
+    sim_set_comparator_signal(s, 0i32, 2i32, 64i32, 4i32, 99u8)
+    let fo: BlockHookEvent = block_hook_event_empty()
+    fo.kind = BEV_FALL_ON
+    fo.src_x = 10_000i32
+    fo.src_y = -900i32
+    fo.src_z = (10.0f32).to_bits().to_i32()
+    sim_set_block_event(s, .Some(fo))
+
+    provide { SimHost(s) } {
+        assert WorldRead.comparator_signal(0i32, 2i32, 64i32, 3i32, prim.FACE_NORTH) == 11u8
+        assert WorldRead.comparator_signal(0i32, 2i32, 64i32, 3i32, prim.FACE_NONE) == 11u8
+        assert WorldRead.comparator_signal(0i32, 2i32, 64i32, 3i32, 99u8) == 0u8
+        assert WorldRead.comparator_signal(0i32, 2i32, 64i32, 4i32, prim.FACE_UP) == 15u8
+        assert WorldRead.comparator_signal(0i32, 9i32, 64i32, 9i32, prim.FACE_UP) == 0u8
+
+        WorldWrite.comparator_set(0i32, 5i32, 64i32, 5i32, 7u8)
+        assert WorldRead.comparator_signal(0i32, 5i32, 64i32, 5i32, prim.FACE_EAST) == 7u8
+
+        assert !WorldWrite.set_block_flag_override(0u64, BLOCK_FLAG_OVERRIDE_CLIMBABLE_PLAYER_DRY, false)
+        assert !WorldWrite.set_block_flag_override(bh, 0u32, false)
+        assert !WorldWrite.set_block_flag_override(bh, 1u32, false)
+        assert WorldWrite.set_block_flag_override(bh, BLOCK_FLAG_OVERRIDE_CLIMBABLE_PLAYER_DRY, false)
+
+        let .Some(ev) = WorldWrite.block_event() else { assert false; return }
+        assert ev.kind == BEV_FALL_ON && block_event_fall_distance_milli(ev) == 10_000i32
+        assert WorldWrite.block_event_reply(BEV_REPLY_CANCEL | BEV_REPLY_SET_FALL_DIST, 6600u32, 0u32)
+        assert !WorldWrite.block_event_reply(1u32 << 3u32, 0u32, 0u32)
+
+        WorldWrite.play_sound(0x55u64, 0u64, 0i32, Vec3d { x: 1.0f64, y: 64.0f64, z: 1.0f64 }, 1.0f32, 1.0f32, SOUND_SRC_RECORDS)
+    }
+
+    assert sim_is_block_flag_disabled(s, bh, BLOCK_FLAG_OVERRIDE_CLIMBABLE_PLAYER_DRY)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.sounds.len() == 1u64 && sound_flags_source(st.sounds[0u64].flags) == SOUND_SOURCE_RECORDS
+        assert sim_block_policy_clear_slot_locked(mut st.block_policy, 0u32) == 1u32
+    })
+    assert !sim_is_block_flag_disabled(s, bh, BLOCK_FLAG_OVERRIDE_CLIMBABLE_PLAYER_DRY)
+    sim_close(move s)
+}

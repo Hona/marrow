@@ -40,6 +40,8 @@ public final class Mc264Hooks {
     public static final String ATTRIBUTES = "com/marrow/mc264/Mc264Attributes";
     public static final String BLOCK_EXTRAS = "com/marrow/mc264/Mc264BlockExtras";
     public static final String COLLISION_POLICY = "com/marrow/mc264/Mc264CollisionPolicy";
+    public static final String VIRTUAL_REDSTONE = "com/marrow/mc264/Mc264VirtualRedstone";
+    public static final String BLOCK_LIFECYCLE = "com/marrow/mc264/Mc264BlockLifecycle";
     public static final String BLOCK_TINTS_CLIENT = "com/marrow/mc264/Mc264BlockTintsClient";
     public static final String REDSTONE_WIRE = "com/marrow/mc264/Mc264RedstoneWire";
     public static final String BLOCK_ENTITY_NBT = "com/marrow/mc264/Mc264BlockEntityNbt";
@@ -152,6 +154,9 @@ public final class Mc264Hooks {
     public static final String CLS_WITHER_SKULL = "net/minecraft/world/entity/projectile/hurtingprojectile/WitherSkull";
     public static final String CLS_WITHER_BOSS = "net/minecraft/world/entity/boss/wither/WitherBoss";
     public static final String CLS_ENDER_DRAGON = "net/minecraft/world/entity/boss/enderdragon/EnderDragon";
+    public static final String CLS_NOTE_BLOCK = "net/minecraft/world/level/block/NoteBlock";
+    public static final String CLS_BLOCK_STATE_BASE = "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
+    public static final String CLS_VEGETATION_BLOCK = "net/minecraft/world/level/block/VegetationBlock";
     public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
     public static final String CLS_HUD = "net/minecraft/client/gui/Hud";
     public static final String CLS_CHAT_COMPONENT = "net/minecraft/client/gui/components/ChatComponent";
@@ -816,7 +821,12 @@ public final class Mc264Hooks {
                 InvokeMatch.first("net/minecraft/world/damagesource/CombatRules", "getDamageAfterAbsorb",
                     "(Lnet/minecraft/world/entity/LivingEntity;FLnet/minecraft/world/damagesource/DamageSource;FF)F"),
                 PROJECTILES, "applyArmorPierceAbsorb",
-                "(Lnet/minecraft/world/entity/LivingEntity;FLnet/minecraft/world/damagesource/DamageSource;FF)F")
+                "(Lnet/minecraft/world/entity/LivingEntity;FLnet/minecraft/world/damagesource/DamageSource;FF)F"),
+            Hook.tailFilterReturn(
+                "onClimbable", "()Z",
+                BLOCK_LIFECYCLE, "filterOnClimbable",
+                "(ZLnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.THIS)
         )),
         Map.entry(CLS_PIGLIN_AI, List.of(
             Hook.tailFilterReturn(
@@ -1302,7 +1312,13 @@ public final class Mc264Hooks {
                 "isInRain", "()Z",
                 ENTITY_TRAITS, "filterIsInRain",
                 "(ZLnet/minecraft/world/entity/Entity;)Z",
-                Arg.THIS)
+                Arg.THIS),
+            Hook.redirectInvoke(
+                "checkFallDamage",
+                "(ZLnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;)V",
+                InvokeMatch.first(CLS_ENTITY, "resetFallDistance", "()V"),
+                BLOCK_LIFECYCLE, "onCheckFallReset",
+                "(Lnet/minecraft/world/entity/Entity;)V")
         )),
         Map.entry(CLS_SERVER_ENTITY, List.of(
             Hook.tail(
@@ -1905,6 +1921,40 @@ public final class Mc264Hooks {
                     "(Lnet/minecraft/core/BlockPos;Z)Z"),
                 COLLISION_POLICY, "onDragonRemoveBlock",
                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Z)Z")
+        )),
+        Map.entry(CLS_NOTE_BLOCK, List.of(
+            Hook.afterInvoke(
+                "playNote",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/Level",
+                    "blockEvent",
+                    "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;II)V"),
+                BLOCK_LIFECYCLE, "onNoteBlockPlay",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)V",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4))
+        )),
+        Map.entry(CLS_BLOCK_STATE_BASE, List.of(
+            Hook.tailFilterReturn(
+                "getSignal",
+                "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)I",
+                VIRTUAL_REDSTONE, "filterGetSignal",
+                "(ILnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)I",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3)),
+            Hook.tailFilterReturn(
+                "getDirectSignal",
+                "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)I",
+                VIRTUAL_REDSTONE, "filterGetDirectSignal",
+                "(ILnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)I",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3))
+        )),
+        Map.entry(CLS_VEGETATION_BLOCK, List.of(
+            Hook.tailFilterReturn(
+                "mayPlaceOn",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Z",
+                BLOCK_LIFECYCLE, "filterVegetationMayPlaceOn",
+                "(ZLnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Z",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3))
         ))
     );
 

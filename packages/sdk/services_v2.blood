@@ -3462,6 +3462,11 @@ pub shareable service WorldRead {
     /// Synchronously returns `(weak, strong)` redstone signal (`0..=15`) emitted on outward `face` (`0..=5`,
     /// or `prim.FACE_NONE` for the max across all 6 faces).
     fn redstone_signal(dim: i32, x: i32, y: i32, z: i32, face: u8) -> (u8, u8)
+    /// Synchronously returns the comparator analog output signal (`0..=15`, `BlockState.getAnalogOutputSignal`)
+    /// emitted on outward `face` (`0..=5`, or `prim.FACE_NONE` for the max across all 6 faces) of any loaded
+    /// vanilla or modded block at `(dim, x, y, z)`. Server-only; returns `0` when unloaded, on client hooks,
+    /// or when `!state.hasAnalogOutputSignal()`.
+    fn comparator_signal(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u8
     /// Queries a `PortBus` endpoint's slots starting at `start` (falling back to `prim.FACE_NONE`), copying up to
     /// `min(out.len(), PORT_IO_MAX_SLOTS)` views and returning the total slot count (`0` when absent).
     /// Dispatches synchronously to `.PortIo` on server hooks when `PORT_FLAG_DYNAMIC` is set.
@@ -5213,6 +5218,11 @@ pub shareable service WorldWrite {
     /// Places `fluid_hash` at `(dim, x, y, z)`, honoring `EnvironmentAttributes.WATER_EVAPORATES`,
     /// `LiquidBlockContainer`, and `canBeReplaced(fluid)`. Returns `FLUID_PLACE_*` (`0..=3`). Server-only.
     fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8
+    /// Enables or disables runtime-toggleable `MBLX_*` flags (`BLOCK_FLAG_OVERRIDE_MASK`, currently
+    /// `BLOCK_FLAG_OVERRIDE_CLIMBABLE_PLAYER_DRY`) on the `MarrowBlock` matching `block_hash`.
+    /// Scoped per mod slot, synced to remote clients over `marrow:block_sync`, and automatically
+    /// cleared on mod disable, quarantine, trap, unload, disconnect, or server stop. Server-only.
+    fn set_block_flag_override(block_hash: u64, flag_mask: u32, enabled: bool) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

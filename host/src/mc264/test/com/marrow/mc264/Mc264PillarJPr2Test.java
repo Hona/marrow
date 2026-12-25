@@ -220,7 +220,7 @@ public final class Mc264PillarJPr2Test {
             for (var p : net.minecraft.core.registries.BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
                 p.apply();
             }
-            checkEq(9, Mc264RegistryIds.STATIC_REGISTRY_COUNT, "STATIC_REGISTRY_COUNT == 9");
+            checkEq(10, Mc264RegistryIds.STATIC_REGISTRY_COUNT, "STATIC_REGISTRY_COUNT == 10");
             byte[] mrg = Mc264RegistryIds.buildStaticMrg1(new HostDiagRing());
             check(mrg != null && mrg.length > 0, "MRG1 non-empty");
             long partHash = Xxh64.hash(RegistryIdsCodec.REG_PARTICLE_TYPE);

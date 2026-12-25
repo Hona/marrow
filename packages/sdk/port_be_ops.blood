@@ -824,6 +824,20 @@ pub fn sim_set_redstone_signal(
     })
 }
 
+/// Sets the simulated comparator analog output signal (`0..=15`) at `(dim, x, y, z)`.
+pub fn sim_set_comparator_signal(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    level: u8,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_comparator_set_locked(mut st, dim, x, y, z, level)
+    })
+}
+
 /// Returns the simulated `(weak, strong)` 6-face redstone arrays at `(dim, x, y, z)`.
 pub fn sim_get_redstone_sided(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32) -> ([u8; 6], [u8; 6]) {
     std.sync.Shared.with_mutex<SimState, ([u8; 6], [u8; 6])>(s, |mut st: SimState| -> ([u8; 6], [u8; 6]) {
@@ -1008,6 +1022,20 @@ pub fn sim_redstone_signal_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32
         return (v, v)
     }
     (0u8, 0u8)
+}
+
+/// Locked `SimHost` implementation of `WorldRead.comparator_signal`.
+pub fn sim_comparator_signal_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, face: u8) -> u8 {
+    if !port_be_valid_face(face) { return 0u8 }
+    let i: u64 = 0u64
+    while i < st.containers.comparators.len() {
+        let e: SimComparatorEntry = st.containers.comparators[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return if e.level > 15u8 { 15u8 } else { e.level }
+        }
+        i += 1u64
+    }
+    0u8
 }
 
 /// Locked `SimHost` implementation of `WorldWrite.storage_transfer_ex`.

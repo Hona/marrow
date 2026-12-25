@@ -13,8 +13,10 @@ pub const HC_SET_COLLISION_POLICY: u32 = 130u32
 pub const HC_SET_BLOCK_COLLISION_POLICY: u32 = 131u32
 /// Host sync opcode: set or clear a per-position blast-resistance override.
 pub const HC_SET_BLOCK_BLAST_RESISTANCE: u32 = 132u32
-/// Host sync opcode: thread-safely clear one mod slot's collision policies, bindings, blast overrides, and imitates.
+/// Host sync opcode: thread-safely clear one mod slot's collision policies, bindings, blast overrides, imitates, virtual redstone, and block flag overrides.
 pub const HC_BLOCK_POLICY_CLEAR_SLOT: u32 = 133u32
+/// Host sync opcode: set or clear a per-block runtime `MBLX_*` flag-disable override.
+pub const HC_SET_BLOCK_FLAG_OVERRIDE: u32 = 144u32
 /// Host sync opcode: set or clear batched client-side per-position `0xRRGGBBAA` block tints.
 pub const SYNC_OP_SET_BLOCK_TINT_BATCH: u32 = 421u32
 
@@ -95,7 +97,8 @@ pub fn rt_block_policy_flush_pending(mut b: HostBridge) needs { sys.SysC } {
 /// Returns `true` when `op` is a `WorldWrite` block-policy or blast-resistance opcode.
 @budget(max_heap_allocs: 0)
 pub fn rt_is_ww_block_policy_op(op: u32) -> bool {
-    op >= marrow.OP_WW_SET_COLLISION_POLICY && op <= marrow.OP_WW_SET_BLOCK_BLAST_RESISTANCE
+    (op >= marrow.OP_WW_SET_COLLISION_POLICY && op <= marrow.OP_WW_SET_BLOCK_BLAST_RESISTANCE)
+        || op == marrow.OP_WW_SET_BLOCK_FLAG_OVERRIDE
 }
 
 /// Returns `true` when `op` is `OP_GPU_SET_BLOCK_TINT_BATCH`.
@@ -225,8 +228,37 @@ priv fn rtw_set_block_blast_resistance(
     ok
 }
 
+priv fn rtw_set_block_flag_override(
+    mut b: HostBridge,
+    slot: u32,
+    block_hash: u64,
+    flag_mask: u32,
+    enabled: bool,
+) -> bool needs { sys.SysC } {
+    if block_hash == 0u64 || flag_mask == 0u32 || (flag_mask & (~marrow.BLOCK_FLAG_OVERRIDE_MASK)) != 0u32 {
+        return false
+    }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        let ok: bool = marrow.sim_set_block_flag_override_locked(mut b.sim.block_policy, slot, block_hash, flag_mask, enabled)
+        if ok && !enabled { rt_block_policy_mark_slot(mut b, slot) }
+        return ok
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_u32_le(mut req, 0u64, slot)
+    wire.put_u64_le(mut req, 4u64, block_hash)
+    wire.put_u32_le(mut req, 12u64, flag_mask)
+    req[16u64] = if enabled { 1u8 } else { 0u8 }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, HC_SET_BLOCK_FLAG_OVERRIDE, req, mut out)
+    let ok: bool = rc == 1i32 && out[0u64] == 1u8
+    if ok && !enabled { rt_block_policy_mark_slot(mut b, slot) }
+    ok
+}
+
 /// Raw-pointer dispatcher for `OP_WW_SET_COLLISION_POLICY`, `OP_WW_SET_BLOCK_COLLISION_POLICY`,
-/// and `OP_WW_SET_BLOCK_BLAST_RESISTANCE`.
+/// `OP_WW_SET_BLOCK_BLAST_RESISTANCE`, and `OP_WW_SET_BLOCK_FLAG_OVERRIDE`.
 pub fn rt_dispatch_ww_block_policy_raw(
     bh: u64,
     mod_slot: u32,
@@ -324,6 +356,25 @@ pub fn rt_dispatch_ww_block_policy_raw(
         let n: u32 = if rc == 4i32 { wire.get_u32_le(out, 0u64) } else { 0u32 }
         if n > 0u32 && policy_id != 0u32 { rt_block_policy_mark_slot(mut b_sl[0u64], mod_slot) }
         return bp_reply_u32(out_ptr, out_cap, n)
+    }
+    if op == marrow.OP_WW_SET_BLOCK_FLAG_OVERRIDE {
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if il != 16u64 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let block_hash: u64 = wire.get_u64_le(req, 0u64)
+        let flag_mask: u32 = wire.get_u32_le(req, 8u64)
+        let en_b: u8 = req[12u64]
+        if block_hash == 0u64
+            || flag_mask == 0u32
+            || (flag_mask & (~marrow.BLOCK_FLAG_OVERRIDE_MASK)) != 0u32
+            || en_b > 1u8
+            || req[13u64] != 0u8 || req[14u64] != 0u8 || req[15u64] != 0u8
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = rtw_set_block_flag_override(mut b_sl[0u64], mod_slot, block_hash, flag_mask, en_b == 1u8)
+        return bp_reply_bool(out_ptr, out_cap, ok)
     }
     // OP_WW_SET_BLOCK_BLAST_RESISTANCE
     if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }

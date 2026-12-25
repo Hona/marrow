@@ -7046,6 +7046,19 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if n < 2u64 { return (0u8, 0u8) }
         (out[0u64], out[1u64])
     }
+    fn comparator_signal(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u8 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !port_be_valid_face(face) { return 0u8 }
+        let req: [u8; 17] = [0u8; 17]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = face
+        let out: [u8; 1] = [0u8; 1]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_COMPARATOR_SIGNAL, req, mut out) else { return 0u8 }
+        if n < 1u64 { return 0u8 }
+        if out[0u64] > 15u8 { 15u8 } else { out[0u64] }
+    }
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) || attr_hash == 0u64 { return .None }
         let req: [u8; 16] = [0u8; 16]
@@ -10682,6 +10695,20 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         let out: [u8; 1] = [0u8; 1]
         let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_FLUID_PLACE_BLOCK, req, mut out)
         if rc < 1i32 || out[0u64] > FLUID_PLACE_EVAPORATED { FLUID_PLACE_FAILED } else { out[0u64] }
+    }
+    fn set_block_flag_override(block_hash: u64, flag_mask: u32, enabled: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || block_hash == 0u64
+            || flag_mask == 0u32
+            || (flag_mask & (~BLOCK_FLAG_OVERRIDE_MASK)) != 0u32
+        {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, block_hash)
+        wire.put_u32_le(mut req, 8u64, flag_mask)
+        req[12u64] = if enabled { 1u8 } else { 0u8 }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_FLAG_OVERRIDE, req)
     }
 }
 

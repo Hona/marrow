@@ -73,7 +73,7 @@ test "MBLX block extras omit default, round-trip, validate, and survive merge" {
     let bad1: ContentPackBuilder = ContentPackBuilder.new()
     bad1.add_block("m", "a", be_plain_block())
     let e1: BlockExtras = block_extras_default()
-    e1.flags = 1u32 << 30u32
+    e1.flags = 1u32 << 31u32
     assert bad1.set_block_extras("m", "a", e1)
     assert bad1.finish_checked() is .Err(.MalformedPacket)
 

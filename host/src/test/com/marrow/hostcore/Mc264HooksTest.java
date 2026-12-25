@@ -3564,6 +3564,11 @@ public final class Mc264HooksTest {
             cb.withMethodBody("isShiftKeyDown", MethodTypeDesc.ofDescriptor("()Z"), pub, c ->
                 c.aload(0).getfield(cdEntity, "sneaking", ConstantDescs.CD_boolean).ireturn());
             cb.withMethodBody("isInRain", MethodTypeDesc.ofDescriptor("()Z"), pub, c -> c.iconst_0().ireturn());
+            cb.withMethodBody("resetFallDistance", MethodTypeDesc.ofDescriptor("()V"), pub, c -> c.return_());
+            cb.withMethodBody("checkFallDamage",
+                MethodTypeDesc.ofDescriptor("(ZLnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;)V"),
+                ClassFile.ACC_PROTECTED,
+                c -> c.aload(0).invokevirtual(cdEntity, "resetFallDistance", MethodTypeDesc.ofDescriptor("()V")).return_());
             cb.withMethodBody("level", MethodTypeDesc.of(cdLevel), pub, c ->
                 c.aload(0).getfield(cdEntity, "level", cdLevel).areturn());
             cb.withMethodBody("registryAccess", MethodTypeDesc.of(cdRegAccess), pub, c -> c.aconst_null().areturn());
@@ -7563,18 +7568,24 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 103, "expected 103 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 191,
-            "expected 191 base client target classes when agent=false, got "
+        check(serverTargets.size() == 106, "expected 106 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 194,
+            "expected 194 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 192,
-            "expected 192 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 195,
+            "expected 195 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 193, "expected 193 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 196, "expected 196 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, false), "client targets EffectsInInventory");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, true), "server skips EffectsInInventory");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_RECIPE_BOOK_COMPONENT, false), "client targets RecipeBookComponent");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_RECIPE_BOOK_COMPONENT, true), "server skips RecipeBookComponent");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EXPLOSION_DAMAGE_CALC, true), "server targets ExplosionDamageCalculator");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WITHER_SKULL, true), "server targets WitherSkull");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WITHER_BOSS, true), "server targets WitherBoss");

@@ -5996,6 +5996,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_redstone_signal(b_sl[0u64], dim, x, y, z, face)
     }
+    fn comparator_signal(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u8 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_comparator_signal(b_sl[0u64], dim, x, y, z, face)
+    }
     fn port_slots_query(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, start: u32, mut out: [marrow.PortSlotView]) -> u32 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -7891,6 +7897,14 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let slot: u32 = b_sl[0u64].active_mod_slot
         rtw_set_block_blast_resistance(mut b_sl[0u64], slot, dim, x, y, z, resistance, flags)
     }
+    fn set_block_flag_override(block_hash: u64, flag_mask: u32, enabled: bool) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_set_block_flag_override(mut b_sl[0u64], slot, block_hash, flag_mask, enabled)
+    }
     fn lectern_set(dim: i32, x: i32, y: i32, z: i32, op: u8, page: u32, player_id: u32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -8000,7 +8014,8 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
-        rtw_redstone_set_sided(mut b_sl[0u64], dim, x, y, z, weak, strong)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_redstone_set_sided(mut b_sl[0u64], slot, dim, x, y, z, weak, strong)
     }
     fn port_set_flags(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, flags: u32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

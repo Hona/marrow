@@ -6169,8 +6169,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             );
             return false;
         }
-        SoundSource source = (flags & HostAbi.SOUND_SRC_PLAYERS) != 0 ? SoundSource.PLAYERS : SoundSource.BLOCKS;
-        lvl.playSound(null, x, y, z, event, source, volume, pitch);
+        int srcOrd = com.marrow.hostcore.HudPhaseCodec.decodeSoundSourceOrdinal(flags);
+        SoundSource[] allSources = SoundSource.values();
+        if (srcOrd < 0 || srcOrd >= allSources.length) {
+            runtime.diagnostics().warn("CMD_SOUND_BAD", "Dropped CMD_SERVER_SOUND with invalid SoundSource flags=" + flags);
+            return false;
+        }
+        lvl.playSound(null, x, y, z, event, allSources[srcOrd], volume, pitch);
         return true;
     }
 
@@ -6307,6 +6312,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (type == ParticleTypes.FLASH) {
             return ColorParticleOption.create(ParticleTypes.FLASH, argb);
+        }
+        if (type == ParticleTypes.DRAGON_BREATH) {
+            return net.minecraft.core.particles.PowerParticleOption.create(ParticleTypes.DRAGON_BREATH, 1.0f);
+        }
+        if (type == ParticleTypes.EFFECT) {
+            return net.minecraft.core.particles.SpellParticleOption.create(ParticleTypes.EFFECT, rgba == 0 ? -1 : argb, 1.0f);
+        }
+        if (type == ParticleTypes.INSTANT_EFFECT) {
+            return net.minecraft.core.particles.SpellParticleOption.create(ParticleTypes.INSTANT_EFFECT, rgba == 0 ? -1 : argb, 1.0f);
         }
         return null;
     }

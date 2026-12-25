@@ -1913,6 +1913,7 @@ public final class HostCoreRuntime {
     private volatile Map<Long, McntExtDir.SkullDef> skullsByBlockHash = Collections.emptyMap();
     private volatile Map<Long, McntExtDir.SmithingTemplateDef> smithingTemplatesByItemHash = Collections.emptyMap();
     private volatile McntExtDir.BlockTintDef[] blockTintDefs = new McntExtDir.BlockTintDef[0];
+    private volatile Map<Long, McntExtDir.BlockAnimParticleDef> blockAnimParticlesByHash = Collections.emptyMap();
     private static final ThreadLocal<float[]> LAST_ARMOR_PIERCE_OUT = ThreadLocal.withInitial(() -> new float[] { -1.0f });
     private volatile McntDefs.FluidDef[] fluidDefs = new McntDefs.FluidDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
@@ -5920,6 +5921,7 @@ public final class HostCoreRuntime {
         this.skullsByBlockHash = Collections.emptyMap();
         this.smithingTemplatesByItemHash = Collections.emptyMap();
         this.blockTintDefs = new McntExtDir.BlockTintDef[0];
+        this.blockAnimParticlesByHash = Collections.emptyMap();
         this.fluidDefs = new McntDefs.FluidDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -6210,6 +6212,7 @@ public final class HostCoreRuntime {
         this.skullsByBlockHash = Collections.emptyMap();
         this.smithingTemplatesByItemHash = Collections.emptyMap();
         this.blockTintDefs = new McntExtDir.BlockTintDef[0];
+        this.blockAnimParticlesByHash = Collections.emptyMap();
         this.fluidDefs = new McntDefs.FluidDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -15049,18 +15052,31 @@ public final class HostCoreRuntime {
     public McntExtDir.SmithingTemplateDef smithingTemplate(long itemHash) { return smithingTemplatesByItemHash.get(Long.valueOf(itemHash)); }
     /** Returns a defensive copy of loaded {@code MEXT}/{@code MBTN} static block-tint definitions. */
     public McntExtDir.BlockTintDef[] blockTintDefs() { return blockTintDefs.clone(); }
-    /** Merges {@code MBTN} static block-tint definitions from a parsed {@code MEXT} bundle. */
+    /** Returns {@code true} when at least one {@code MEXT}/{@code MBAP} {@code animateTick} particle binding is loaded. */
+    public boolean hasBlockAnimParticles() { return !blockAnimParticlesByHash.isEmpty(); }
+    /** Returns the {@code MEXT}/{@code MBAP} {@code animateTick} particle binding for {@code blockHash}, or {@code null}. */
+    public McntExtDir.BlockAnimParticleDef blockAnimParticle(long blockHash) { return blockAnimParticlesByHash.get(Long.valueOf(blockHash)); }
+    /** Merges {@code MBTN} and {@code MBAP} block definitions from a parsed {@code MEXT} bundle. */
     public void mergeExtBlockDefs(McntExtDir.Parsed ext) {
-        if (ext == null || ext.blockTints().length == 0) return;
-        McntExtDir.BlockTintDef[] add = ext.blockTints();
-        McntExtDir.BlockTintDef[] prev = this.blockTintDefs;
-        if (prev.length == 0) {
-            this.blockTintDefs = add.clone();
-            return;
+        if (ext == null) return;
+        if (ext.blockTints().length > 0) {
+            McntExtDir.BlockTintDef[] add = ext.blockTints();
+            McntExtDir.BlockTintDef[] prev = this.blockTintDefs;
+            if (prev.length == 0) {
+                this.blockTintDefs = add.clone();
+            } else {
+                McntExtDir.BlockTintDef[] merged = java.util.Arrays.copyOf(prev, prev.length + add.length);
+                System.arraycopy(add, 0, merged, prev.length, add.length);
+                this.blockTintDefs = merged;
+            }
         }
-        McntExtDir.BlockTintDef[] merged = java.util.Arrays.copyOf(prev, prev.length + add.length);
-        System.arraycopy(add, 0, merged, prev.length, add.length);
-        this.blockTintDefs = merged;
+        if (ext.blockAnimParticles().length > 0) {
+            HashMap<Long, McntExtDir.BlockAnimParticleDef> m = new HashMap<>(this.blockAnimParticlesByHash);
+            for (McntExtDir.BlockAnimParticleDef p : ext.blockAnimParticles()) {
+                if (p != null && p.blockHash() != 0L) m.put(Long.valueOf(p.blockHash()), p);
+            }
+            this.blockAnimParticlesByHash = Collections.unmodifiableMap(m);
+        }
     }
     /** Merges {@code MPRJ}, {@code MIT2}, and {@code MIAM} sub-tables from a parsed {@code MEXT} bundle. */
     public void mergeExtCombatDefs(McntExtDir.Parsed ext) {

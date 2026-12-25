@@ -22,7 +22,7 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids; 143..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override; 145..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
@@ -73,6 +73,8 @@ public final class HostCallCodec {
     public static final int HC_ENTITY_TELEPORT = 140;
     public static final int HC_FLUID_PICKUP_BLOCK = 141;
     public static final int HC_FLUID_PLACE_BLOCK = 142;
+    public static final int HC_COMPARATOR_SIGNAL = 143;
+    public static final int HC_SET_BLOCK_FLAG_OVERRIDE = 144;
 
     // --- Server automation & fluid world-op constants ---
     public static final int SYNTH_ACT_USE_ON_BLOCK = 1;
@@ -131,6 +133,9 @@ public final class HostCallCodec {
     public static final int BLAST_FLAGS_MASK = BLAST_FLAG_NO_ENTITY_DESTROY;
     public static final float BLAST_RESISTANCE_MAX = 3_600_000.0f;
     public static final int BLAST_RESISTANCE_MAX_ENTRIES = 65_536;
+    public static final int BLOCK_FLAG_OVERRIDE_MASK = McntDefs.MBLX_CLIMBABLE_PLAYER_DRY;
+    public static final int BLOCK_FLAG_OVERRIDE_MAX_ENTRIES = 4096;
+    public static final int VIRTUAL_REDSTONE_MAX_ENTRIES = 4096;
 
     /** Reserved S2C-only host channel syncing block imitates and selective collision policies. */
     public static final String CHANNEL_BLOCK_SYNC = "marrow:block_sync";
@@ -144,6 +149,7 @@ public final class HostCallCodec {
     public static final int MBS1_BLOCK_POLICY_SET = 3;
     public static final int MBS1_CLEAR_SLOT = 4;
     public static final int MBS1_RESET_ALL = 5;
+    public static final int MBS1_BLOCK_FLAG_SET = 6;
 
     /** Returns {@code true} when {@code channel} is the reserved {@link #CHANNEL_BLOCK_SYNC} channel. */
     public static boolean isReservedChannel(String channel) {
@@ -259,6 +265,8 @@ public final class HostCallCodec {
     public static final int BEV_ENTITY_INSIDE = 7;
     public static final int BEV_PROJECTILE_HIT = 8;
     public static final int BEV_NEIGHBOR_CHANGED = 9;
+    public static final int BEV_NOTE_BLOCK_PLAY = 10;
+    public static final int BEV_FALL_ON = 11;
     public static final int BEV_FLAG_SNEAKING = 1 << 0;
     public static final int BEV_FLAG_FIRE_IMMUNE = 1 << 1;
     public static final int BEV_FLAG_LIVING = 1 << 2;
@@ -269,6 +277,8 @@ public final class HostCallCodec {
     public static final int BEV_REPLY_PASS = 0;
     public static final int BEV_REPLY_CANCEL = 1 << 0;
     public static final int BEV_REPLY_SILENT = 1 << 1;
+    public static final int BEV_REPLY_SET_FALL_DIST = 1 << 2;
+    public static final int BEV_REPLY_FLAGS_MASK = BEV_REPLY_CANCEL | BEV_REPLY_SILENT | BEV_REPLY_SET_FALL_DIST;
 
     /** {@code HC_SET_BLOCK_MINING} constants matching {@code packages/sdk/craft_block_ops.blood}. */
     public static final int MINING_KIND_BLOCK = 0;
@@ -832,6 +842,7 @@ public final class HostCallCodec {
         public static final BlockEventReply PASS = new BlockEventReply(0, 0, 0);
         public boolean cancelled() { return (flags & BEV_REPLY_CANCEL) != 0; }
         public boolean silent() { return (flags & BEV_REPLY_SILENT) != 0; }
+        public boolean hasFallDist() { return (flags & BEV_REPLY_SET_FALL_DIST) != 0; }
     }
 
     /** Writes a {@code CRF1} v1 request into {@code reg}. */
@@ -945,7 +956,7 @@ public final class HostCallCodec {
         if (reg.getIntLE(0L) != BLOCK_EVENT_MAILBOX_MAGIC || reg.getIntLE(116L) == 0) {
             return BlockEventReply.PASS;
         }
-        int flags = reg.getIntLE(104L) & (BEV_REPLY_CANCEL | BEV_REPLY_SILENT);
+        int flags = reg.getIntLE(104L) & BEV_REPLY_FLAGS_MASK;
         int dmg = Math.max(0, reg.getIntLE(108L));
         int shr = Math.max(0, reg.getIntLE(112L));
         return new BlockEventReply(flags, dmg, shr);
