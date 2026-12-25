@@ -4591,6 +4591,26 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_entity_pose_table_add(mut st.entity_pose_offsets, entity, part, rot_rad, pos_off)
         })
     }
+    fn banner_cloth_set(banners: [BannerCloth]) -> u32 {
+        if banners.is_empty() {
+            return 0u32
+        }
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 {
+                return 0u32
+            }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            let accepted: u32 = 0u32
+            let i: u64 = 0u64
+            while i < banners.len() {
+                if sim_banner_cloth_table_set(mut st.banner_cloths, banners[i], slot) {
+                    accepted += 1u32
+                }
+                i += 1u64
+            }
+            accepted
+        })
+    }
     fn set_block_mimic(dim: i32, x: i32, y: i32, z: i32, mimic_state_id: u32) -> bool {
         if mimic_state_id == BLOCK_UNLOADED { return false }
         let key: BlockMimicKey = BlockMimicKey { dim: dim, x: x, y: y, z: z }

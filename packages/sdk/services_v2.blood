@@ -2660,6 +2660,22 @@ pub shareable service Gpu {
     /// (`PARTICLE_WIND_FLAG_CLEAR_ALL`) client particles. Auto-reset on disable, reload, unload,
     /// quarantine, disconnect, and shutdown. Client-only.
     fn set_client_particle_wind(ax: f32, ay: f32, az: f32, flags: u32) -> bool
+    /// Shapes the cloth of placed standing and wall banners for the current frame, and returns how
+    /// many entries were accepted.
+    ///
+    /// Call from `on_frame_begin` each frame. Each accepted banner replaces the stiff vanilla
+    /// `20 x 40 x 1` flag box with an 8-row by 4-column subdivided cloth (keeping the pole, bar,
+    /// vanilla UVs, pattern layers, dye colors, lighting, Looks, and break overlay). Items, shields,
+    /// and worn/carried banners (`BannerRenderer.submitSpecial`) stay untouched.
+    ///
+    /// When two mods shape the same `(x, y, z)` in one frame, the later mod in load order wins
+    /// (including all-zero shapes, which hold the cloth straight down without vanilla sway). Shapes
+    /// are cleared at the end of every frame, and on disconnect, world change, mod disable, reload,
+    /// unload, quarantine, pack swap, and shutdown. Entries with non-finite values, values beyond
+    /// `+-BANNER_CLOTH_MAX_ABS` (`4.0`), or new distinct positions past
+    /// `BANNER_CLOTH_MAX_PER_FRAME` (`256`) are skipped. Client-only; returns `0` on server, audio,
+    /// job, and dedicated-server calls.
+    fn banner_cloth_set(banners: [BannerCloth]) -> u32
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

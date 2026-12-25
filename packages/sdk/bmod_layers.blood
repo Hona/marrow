@@ -5102,6 +5102,41 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         if !encode_entity_pose_req(mut req, entity, part, rot_rad, pos_off) { return false }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_ENTITY_POSE_OFFSET, req)
     }
+    fn banner_cloth_set(banners: [BannerCloth]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || banners.is_empty() { return 0u32 }
+        let req: [u8; 2068] = [0u8; 2068]
+        let out: [u8; 4] = [0u8; 4]
+        let accepted: u32 = 0u32
+        let batch: u32 = 0u32
+        let i: u64 = 0u64
+        while i < banners.len() {
+            if banner_cloth_valid(banners[i]) {
+                let off: u64 = BANNER_CLOTH_REQ_HDR_WIRE_BYTES + batch.to_u64() * BANNER_CLOTH_ENTRY_WIRE_BYTES
+                if encode_banner_cloth_entry(mut req, off, banners[i]) {
+                    batch += 1u32
+                    if batch == BANNER_CLOTH_REQ_CHUNK {
+                        wire.put_u32_le(mut req, 0u64, batch)
+                        let total: u64 = BANNER_CLOTH_REQ_HDR_WIRE_BYTES + batch.to_u64() * BANNER_CLOTH_ENTRY_WIRE_BYTES
+                        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_GPU, OP_GPU_BANNER_CLOTH_SET, req[0u64..total], mut out) else {
+                            return accepted
+                        }
+                        accepted += decode_u32_resp(out[0u64..n]) ?? 0u32
+                        batch = 0u32
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if batch > 0u32 {
+            wire.put_u32_le(mut req, 0u64, batch)
+            let total: u64 = BANNER_CLOTH_REQ_HDR_WIRE_BYTES + batch.to_u64() * BANNER_CLOTH_ENTRY_WIRE_BYTES
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_GPU, OP_GPU_BANNER_CLOTH_SET, req[0u64..total], mut out) else {
+                return accepted
+            }
+            accepted += decode_u32_resp(out[0u64..n]) ?? 0u32
+        }
+        accepted
+    }
     fn set_block_mimic(dim: i32, x: i32, y: i32, z: i32, mimic_state_id: u32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || mimic_state_id == BLOCK_UNLOADED { return false }
         let req: [u8; 20] = [0u8; 20]

@@ -565,11 +565,305 @@ public final class Mc264CameraOpsTest {
         }
     }
 
+    private static final class RecordingVertexConsumer implements com.mojang.blaze3d.vertex.VertexConsumer {
+        final java.util.ArrayList<float[]> verts = new java.util.ArrayList<>();
+
+        @Override
+        public void addVertex(
+            float x, float y, float z, int color, float u, float v,
+            int overlay, int light, float nx, float ny, float nz
+        ) {
+            verts.add(new float[] { x, y, z, u, v, nx, ny, nz });
+        }
+
+        @Override public com.mojang.blaze3d.vertex.VertexConsumer addVertex(float x, float y, float z) { return this; }
+        @Override public com.mojang.blaze3d.vertex.VertexConsumer setColor(int r, int g, int b, int a) { return this; }
+        @Override public com.mojang.blaze3d.vertex.VertexConsumer setColor(int argb) { return this; }
+        @Override public com.mojang.blaze3d.vertex.VertexConsumer setUv(float u, float v) { return this; }
+        @Override public com.mojang.blaze3d.vertex.VertexConsumer setUv1(int u, int v) { return this; }
+        @Override public com.mojang.blaze3d.vertex.VertexConsumer setUv2(int u, int v) { return this; }
+        @Override public com.mojang.blaze3d.vertex.VertexConsumer setUv3(float u, float v) { return this; }
+        @Override public com.mojang.blaze3d.vertex.VertexConsumer setNormal(float x, float y, float z) { return this; }
+        @Override public com.mojang.blaze3d.vertex.VertexConsumer setLineWidth(float w) { return this; }
+    }
+
+    private static boolean hasMatchingVertex(java.util.List<float[]> list, float[] want, float eps) {
+        for (float[] g : list) {
+            boolean ok = true;
+            for (int i = 0; i < 8; i++) {
+                if (Math.abs(g[i] - want[i]) > eps) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void testBannerClothCodecTableAndGeometry() {
+        Mc264BannerCloth.reset();
+        try {
+            check(Mc264BannerCloth.activeCount() == 0 && !Mc264BannerCloth.hasCullEntries(), "banner cloth starts idle");
+            check(Mc264BannerCloth.cullMargin(0, 0, 0) == 0.0, "idle cullMargin is 0");
+
+            float[] r0 = new float[Mc264BannerCloth.ROW_FLOATS];
+            r0[0] = -4.0f;
+            r0[1] = 4.0f;
+            r0[2] = 1.5f;
+            r0[3] = -0.25f;
+            r0[4] = 0.5f;
+            r0[39] = 0.125f;
+            float[] rZero = new float[Mc264BannerCloth.ROW_FLOATS];
+
+            byte[] pkt = new byte[LodBridgeCodec.MRHI_RES_BANNER_CLOTH_HDR_BYTES
+                + 2 * LodBridgeCodec.MRHI_RES_BANNER_CLOTH_ENTRY_BYTES];
+            check(LodBridgeCodec.encodeBannerClothHeader(pkt, 0, 0, 2) == 16, "banner hdr encodes 16");
+            check(LodBridgeCodec.encodeBannerClothHeader(pkt, 0, 2, 0) == -1, "reject bad banner flag");
+            check(LodBridgeCodec.encodeBannerClothHeader(pkt, 0, 0, 13) == -1, "reject banner batch > 12");
+            check(LodBridgeCodec.encodeBannerClothEntry(pkt, 16, 0, 0, 0, r0) == 172, "encode (0,0,0)");
+            check(LodBridgeCodec.encodeBannerClothEntry(pkt, 188, Integer.MIN_VALUE, -64, Integer.MAX_VALUE, rZero) == 172,
+                "encode extreme i32 coords");
+
+            float[] badRows = rZero.clone();
+            badRows[7] = 4.0001f;
+            check(LodBridgeCodec.encodeBannerClothEntry(pkt, 16, 1, 2, 3, badRows) == -1, "reject > 4.0");
+            badRows[7] = Float.NaN;
+            check(LodBridgeCodec.encodeBannerClothEntry(pkt, 16, 1, 2, 3, badRows) == -1, "reject NaN");
+            badRows[7] = Float.NEGATIVE_INFINITY;
+            check(LodBridgeCodec.encodeBannerClothEntry(pkt, 16, 1, 2, 3, badRows) == -1, "reject -Inf");
+
+            // Immediate sink dispatch via RenderpearlWorldBridge.
+            try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+                Mc264BannerCloth.installSink(bridge);
+                bridge.enqueueResourceCommand(pkt);
+                check(Mc264BannerCloth.activeCount() == 2, "bannerClothSink applied 2 banners");
+                Mc264BannerCloth.detachSink(bridge);
+            }
+
+            float[] out40 = new float[40];
+            check(Mc264BannerCloth.readCloth(0, 0, 0, out40), "read (0,0,0)");
+            checkNear(out40[0], -4.0f, 1.0e-6f, "read (0,0,0) right");
+            checkNear(out40[39], 0.125f, 1.0e-6f, "read (0,0,0) last");
+            check(Mc264BannerCloth.readCloth(Integer.MIN_VALUE, -64, Integer.MAX_VALUE, out40),
+                "read extreme i32 coords");
+
+            // Malformed packet with FLAG_CLEAR must fail closed without clearing active entries.
+            byte[] badPkt = pkt.clone();
+            LodBridgeCodec.encodeBannerClothHeader(badPkt, 0, LodBridgeCodec.BANNER_CLOTH_FLAG_CLEAR, 2);
+            ByteBuffer.wrap(badPkt).order(ByteOrder.LITTLE_ENDIAN).putFloat(188 + 12 + 39 * 4, -4.5f);
+            check(!Mc264BannerCloth.applyResourcePacket(ByteBuffer.wrap(badPkt)), "reject out-of-range FLAG_CLEAR");
+            check(Mc264BannerCloth.activeCount() == 2, "rejected FLAG_CLEAR kept table");
+            ByteBuffer.wrap(badPkt).order(ByteOrder.LITTLE_ENDIAN).putInt(12, 1);
+            check(!Mc264BannerCloth.applyResourcePacket(ByteBuffer.wrap(badPkt)), "reject non-zero reserved");
+            check(!Mc264BannerCloth.applyResourcePacket(ByteBuffer.wrap(pkt, 0, pkt.length - 1)), "reject truncated");
+
+            // Overwrite with all-zero wins on the same (x, y, z).
+            check(Mc264BannerCloth.setCloth(0, 0, 0, rZero), "overwrite (0,0,0) with zero");
+            check(Mc264BannerCloth.activeCount() == 2, "overwrite keeps count 2");
+            check(Mc264BannerCloth.readCloth(0, 0, 0, out40) && out40[0] == 0.0f, "overwrite took effect");
+
+            // 1-frame prevCull window bridges GameRenderer.extract -> GameRenderer.render.
+            float[] rWind = new float[40];
+            rWind[35 + 2] = 2.5f; // row 7 out = 2.5 blocks
+            check(Mc264BannerCloth.setCloth(10, 64, 10, rWind), "set windy banner");
+            checkNear((float) Mc264BannerCloth.cullMargin(10, 64, 10), 2.5f, 1.0e-5f, "active cullMargin == 2.5");
+            Mc264BannerCloth.clearFrame();
+            check(Mc264BannerCloth.activeCount() == 0, "clearFrame clears activeCount");
+            check(Mc264BannerCloth.hasCullEntries(), "prevCull retained for next extract");
+            checkNear((float) Mc264BannerCloth.cullMargin(10, 64, 10), 2.5f, 1.0e-5f, "prevCull margin == 2.5");
+            Mc264BannerCloth.clearFrame();
+            check(!Mc264BannerCloth.hasCullEntries(), "second idle clearFrame drops prevCull");
+            check(Mc264BannerCloth.cullMargin(10, 64, 10) == 0.0, "cullMargin returns to 0");
+
+            // FLAG_CLEAR wipes both active and prevCull immediately.
+            check(Mc264BannerCloth.setCloth(10, 64, 10, rWind), "set windy again");
+            Mc264BannerCloth.clearFrame();
+            check(Mc264BannerCloth.setCloth(11, 64, 10, rWind), "set second windy");
+            byte[] clr = new byte[16];
+            LodBridgeCodec.encodeBannerClothHeader(clr, 0, LodBridgeCodec.BANNER_CLOTH_FLAG_CLEAR, 0);
+            check(Mc264BannerCloth.applyResourcePacket(ByteBuffer.wrap(clr)), "apply FLAG_CLEAR");
+            check(Mc264BannerCloth.activeCount() == 0 && !Mc264BannerCloth.hasCullEntries(),
+                "FLAG_CLEAR clears active and prevCull");
+
+            // 256 cap; 257th distinct rejected, overwrite of existing still succeeds.
+            for (int i = 0; i < Mc264BannerCloth.MAX_BANNERS; i++) {
+                check(Mc264BannerCloth.setCloth(i, 64, 0, rZero), "insert banner " + i);
+            }
+            check(Mc264BannerCloth.activeCount() == 256, "activeCount == 256");
+            check(!Mc264BannerCloth.setCloth(9999, 64, 0, rZero), "reject 257th distinct banner");
+            check(Mc264BannerCloth.setCloth(0, 64, 0, rWind), "overwrite existing when full");
+            Mc264BannerCloth.reset();
+            check(Mc264BannerCloth.activeCount() == 0 && !Mc264BannerCloth.hasCullEntries(), "reset clears all");
+
+            if (!hasModelRuntimeDeps()) {
+                System.out.println("[Mc264CameraOpsTest] SKIP real ModelPart.Cube/BannerFlagModel geometry (compile-only MARROW_MC264_CP)");
+                return;
+            }
+
+            // Geometry parity: all-zero ShapedClothCube matches every corner vertex/UV/normal of vanilla 20x40x1 Cube.
+            check(Mc264BannerCloth.setCloth(1, 64, 1, rZero), "set zero geometry banner");
+            Mc264BannerCloth.ShapedClothCube zeroCube = Mc264BannerCloth.cubeForPos(1, 64, 1);
+            check(zeroCube != null, "zeroCube exists");
+            com.mojang.blaze3d.vertex.PoseStack ps = new com.mojang.blaze3d.vertex.PoseStack();
+            RecordingVertexConsumer gotZero = new RecordingVertexConsumer();
+            zeroCube.compile(ps.last(), gotZero, 0xF000F0, 0, -1);
+            check(gotZero.verts.size() == Mc264BannerCloth.QUADS_PER_BANNER * 4, "88 quads = 352 vertices");
+
+            net.minecraft.client.model.geom.ModelPart.Cube vanillaCube =
+                new net.minecraft.client.model.geom.ModelPart.Cube(
+                    0, 0, -10.0f, 0.0f, -2.0f, 20.0f, 40.0f, 1.0f,
+                    0.0f, 0.0f, 0.0f, false, 64.0f, 64.0f,
+                    java.util.EnumSet.allOf(net.minecraft.core.Direction.class));
+            RecordingVertexConsumer wantVanilla = new RecordingVertexConsumer();
+            vanillaCube.compile(ps.last(), wantVanilla, 0xF000F0, 0, -1);
+            check(wantVanilla.verts.size() == 24, "vanilla cube has 24 vertices");
+            for (int i = 0; i < wantVanilla.verts.size(); i++) {
+                float[] w = wantVanilla.verts.get(i);
+                check(hasMatchingVertex(gotZero.verts, w, 1.0e-5f),
+                    "all-zero cloth matches vanilla corner #" + i + " " + java.util.Arrays.toString(w));
+            }
+            // Verify every quad of all-zero cloth has CCW outward winding matching its emitted normal.
+            for (int q = 0; q < gotZero.verts.size(); q += 4) {
+                float[] p0 = gotZero.verts.get(q);
+                float[] p1 = gotZero.verts.get(q + 1);
+                float[] p2 = gotZero.verts.get(q + 2);
+                float[] p3 = gotZero.verts.get(q + 3);
+                float d0x = p2[0] - p0[0], d0y = p2[1] - p0[1], d0z = p2[2] - p0[2];
+                float d1x = p3[0] - p1[0], d1y = p3[1] - p1[1], d1z = p3[2] - p1[2];
+                float cx = d0y * d1z - d0z * d1y;
+                float cy = d0z * d1x - d0x * d1z;
+                float cz = d0x * d1y - d0y * d1x;
+                float dot = cx * p0[5] + cy * p0[6] + cz * p0[7];
+                check(dot > 0.0f, "quad " + (q / 4) + " winding matches outward normal");
+            }
+
+            // World-space axis signs under BannerRenderer's SOUTH-facing transform:
+            // translate(0.5, 0, 0.5), scale(2/3, -2/3, -2/3), standing flag offset (0, -44/16, 0).
+            float[] rShift = new float[40];
+            for (int r = 0; r < 8; r++) {
+                rShift[r * 5] = 1.0f;     // right = +1 block -> +X
+                rShift[r * 5 + 1] = 0.5f; // up = +0.5 block -> +Y
+                rShift[r * 5 + 2] = 1.25f; // out = +1.25 block -> +Z
+            }
+            float[] rCurl = new float[40];
+            for (int r = 0; r < 8; r++) {
+                rCurl[r * 5 + 4] = 0.5f; // curl = +0.5 block forward at both ends
+            }
+            check(Mc264BannerCloth.setCloth(2, 64, 1, rShift), "set shifted banner A");
+            check(Mc264BannerCloth.setCloth(3, 64, 1, rCurl), "set curled banner B");
+
+            // Deferred SubmitNodeCollector isolation: acquire both cubes before compiling in reverse order.
+            Mc264BannerCloth.ShapedClothCube cubeA = Mc264BannerCloth.cubeForPos(2, 64, 1);
+            Mc264BannerCloth.ShapedClothCube cubeB = Mc264BannerCloth.cubeForPos(3, 64, 1);
+            check(cubeA != cubeB, "distinct banners get distinct pooled cubes");
+
+            com.mojang.blaze3d.vertex.PoseStack worldPs = new com.mojang.blaze3d.vertex.PoseStack();
+            worldPs.translate(0.5f, 0.0f, 0.5f);
+            worldPs.scale(0.6666667f, -0.6666667f, -0.6666667f);
+            worldPs.translate(0.0f, -44.0f / 16.0f, 0.0f);
+
+            RecordingVertexConsumer gotB = new RecordingVertexConsumer();
+            cubeB.compile(worldPs.last(), gotB, 0xF000F0, 0, -1);
+            RecordingVertexConsumer gotA = new RecordingVertexConsumer();
+            cubeA.compile(worldPs.last(), gotA, 0xF000F0, 0, -1);
+
+            // Check bottom-center front vertex (u = 11/64, v = 41/64) of banner A:
+            // rest is (0.5, 4/24, 0.5 + 2/24); shifted by (+1.0, +0.5, +1.25).
+            float[] aBotMid = null;
+            for (float[] v : gotA.verts) {
+                if (Math.abs(v[3] - 11.0f / 64.0f) < 1.0e-5f && Math.abs(v[4] - 41.0f / 64.0f) < 1.0e-5f) {
+                    aBotMid = v;
+                    break;
+                }
+            }
+            check(aBotMid != null, "found banner A bottom-center front vertex");
+            checkNear(aBotMid[0], 1.5f, 1.0e-4f, "right=+1 moves +1 in world X");
+            checkNear(aBotMid[1], 4.0f / 24.0f + 0.5f, 1.0e-4f, "up=+0.5 moves +0.5 in world Y");
+            checkNear(aBotMid[2], 0.5f + 2.0f / 24.0f + 1.25f, 1.0e-4f, "out=+1.25 moves +1.25 in world Z");
+
+            // Check banner B curl: bottom-left (u=1/64) and bottom-right (u=21/64) are ~0.5 forward of middle (u=11/64).
+            float bMidZ = Float.NaN, bLeftZ = Float.NaN, bRightZ = Float.NaN;
+            for (float[] v : gotB.verts) {
+                if (Math.abs(v[4] - 41.0f / 64.0f) < 1.0e-5f) {
+                    if (Math.abs(v[3] - 11.0f / 64.0f) < 1.0e-5f) bMidZ = v[2];
+                    if (Math.abs(v[3] - 1.0f / 64.0f) < 1.0e-5f && v[7] > 0.0f) bLeftZ = v[2];
+                    if (Math.abs(v[3] - 21.0f / 64.0f) < 1.0e-5f && v[7] > 0.0f) bRightZ = v[2];
+                }
+            }
+            checkNear(bMidZ, 0.5f + 2.0f / 24.0f, 1.0e-4f, "curl leaves middle at rest Z");
+            check(bLeftZ > bMidZ + 0.45f && bRightZ > bMidZ + 0.45f,
+                "curl=+0.5 bends both ends forward: left=" + bLeftZ + " right=" + bRightZ + " mid=" + bMidZ);
+
+            // Extreme deformation stays strictly inside the widened EntityCullBridge AABB.
+            float[] rExt = new float[40];
+            for (int r = 0; r < 8; r++) {
+                rExt[r * 5] = 4.0f;
+                rExt[r * 5 + 1] = -4.0f;
+                rExt[r * 5 + 2] = 4.0f;
+                rExt[r * 5 + 3] = 1.2f;
+                rExt[r * 5 + 4] = 4.0f;
+            }
+            check(Mc264BannerCloth.setCloth(4, 64, 1, rExt), "set extreme banner");
+            double pad = Mc264BannerCloth.cullMargin(4, 64, 1);
+            RecordingVertexConsumer gotExt = new RecordingVertexConsumer();
+            com.mojang.blaze3d.vertex.PoseStack wallPs = new com.mojang.blaze3d.vertex.PoseStack();
+            wallPs.translate(0.5f, 0.0f, 0.5f);
+            wallPs.scale(0.6666667f, -0.6666667f, -0.6666667f);
+            wallPs.translate(0.0f, -20.5f / 16.0f, 10.5f / 16.0f);
+            Mc264BannerCloth.cubeForPos(4, 64, 1).compile(wallPs.last(), gotExt, 0xF000F0, 0, -1);
+            for (float[] v : gotExt.verts) {
+                check(v[0] >= -1.0 - pad && v[0] <= 2.0 + pad
+                        && v[1] >= -1.0 - pad && v[1] <= 2.5 + pad
+                        && v[2] >= -1.0 - pad && v[2] <= 2.0 + pad,
+                    "extreme wall vertex inside widened cull box: " + java.util.Arrays.toString(v) + " pad=" + pad);
+            }
+
+            // Real BannerFlagModel / BannerRenderState selection (standing + wall, xRot suppressed).
+            try {
+                net.minecraft.client.model.object.banner.BannerFlagModel vanillaStanding =
+                    new net.minecraft.client.model.object.banner.BannerFlagModel(
+                        net.minecraft.client.model.object.banner.BannerFlagModel.createFlagLayer(true).bakeRoot());
+                net.minecraft.client.renderer.blockentity.state.BannerRenderState st =
+                    new net.minecraft.client.renderer.blockentity.state.BannerRenderState();
+                st.blockPos = new net.minecraft.core.BlockPos(999, 64, 999);
+                check(Mc264BannerCloth.selectFlagModel(vanillaStanding, st) == vanillaStanding,
+                    "unshaped banner returns vanilla flag model");
+                st.blockPos = new net.minecraft.core.BlockPos(2, 64, 1);
+                st.attachmentType = net.minecraft.world.level.block.BannerBlock.AttachmentType.GROUND;
+                net.minecraft.client.model.object.banner.BannerFlagModel selStand =
+                    Mc264BannerCloth.selectFlagModel(vanillaStanding, st);
+                check(selStand != vanillaStanding, "shaped standing banner returns pooled model");
+                selStand.setupAnim(0.5f);
+                net.minecraft.client.model.geom.ModelPart sf = selStand.root().getChild("flag");
+                checkNear(sf.xRot, 0.0f, 1.0e-6f, "shaped standing setupAnim keeps xRot=0");
+                checkNear(sf.y, -44.0f, 1.0e-6f, "shaped standing y=-44");
+                checkNear(sf.z, 0.0f, 1.0e-6f, "shaped standing z=0");
+
+                st.attachmentType = net.minecraft.world.level.block.BannerBlock.AttachmentType.WALL;
+                net.minecraft.client.model.object.banner.BannerFlagModel selWall =
+                    Mc264BannerCloth.selectFlagModel(vanillaStanding, st);
+                selWall.setupAnim(0.5f);
+                net.minecraft.client.model.geom.ModelPart wf = selWall.root().getChild("flag");
+                checkNear(wf.xRot, 0.0f, 1.0e-6f, "shaped wall setupAnim keeps xRot=0");
+                checkNear(wf.y, -20.5f, 1.0e-6f, "shaped wall y=-20.5");
+                checkNear(wf.z, 10.5f, 1.0e-6f, "shaped wall z=10.5");
+            } catch (NoClassDefFoundError | ExceptionInInitializerError e) {
+                System.out.println("[Mc264CameraOpsTest] SKIP real BannerFlagModel (compile-only MARROW_MC264_CP): " + e);
+            }
+        } finally {
+            Mc264BannerCloth.reset();
+        }
+    }
+
     public static void main(String[] args) {
         testCodecs();
         testProjectionAndCullFov();
         testSmoothCameraSaveRestoreAndSink();
         testEntityPoseCodecTableAndModels();
+        testBannerClothCodecTableAndGeometry();
         System.out.println("[Mc264CameraOpsTest] PASS (" + checks + " checks)");
     }
 }

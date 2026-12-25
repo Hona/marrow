@@ -1,0 +1,319 @@
+namespace runtime
+
+// Client-only, per-frame placed banner cloth bridge:
+// - Blood -> Java: `MRHI_RES_BANNER_CLOTH` (`36`) via `CMD_MRHI_RESOURCE`.
+//   Header (16 B): `[subop: u32 = 36, flags: u32, count: u32, reserved: u32 = 0]`
+//   Entries (172 B * count, 0 <= count <= 12):
+//     `[x: i32, y: i32, z: i32, rows: f32 * 40]`
+//
+// Zero `HostAbi` / `ABI_SCHEMA_HASH` impact, zero new `SYNC_OP_*`, and zero new `HOOK_*` bits.
+// Idle frames (no dirty entries and no pending clear) do zero work and zero allocations.
+
+/// `CMD_MRHI_RESOURCE` sub-op: batched per-frame placed banner cloth shapes.
+pub const MRHI_RES_BANNER_CLOTH: u32 = 36u32
+/// Byte size of the `MRHI_RES_BANNER_CLOTH` header (`16` bytes).
+pub const MRHI_RES_BANNER_CLOTH_HDR_BYTES: u64 = 16u64
+/// Byte size of one `MRHI_RES_BANNER_CLOTH` entry (`172` bytes).
+pub const MRHI_RES_BANNER_CLOTH_ENTRY_BYTES: u64 = 172u64
+/// Maximum entries packed into a single `MRHI_RES_BANNER_CLOTH` packet (`12`).
+pub const MRHI_RES_BANNER_CLOTH_MAX_BATCH: u32 = 12u32
+/// Maximum byte size of a single `MRHI_RES_BANNER_CLOTH` packet (`16 + 12 * 172 = 2080` bytes).
+pub const MRHI_RES_BANNER_CLOTH_MAX_BYTES: u64 = 2080u64
+
+/// `MRHI_RES_BANNER_CLOTH` `flags` bit 0: clear the host's banner cloth table before applying entries.
+pub const BANNER_CLOTH_FLAG_CLEAR: u32 = 1u32 << 0u32
+/// Bitmask of all recognized `MRHI_RES_BANNER_CLOTH` flags.
+pub const BANNER_CLOTH_FLAG_VALID_MASK: u32 = BANNER_CLOTH_FLAG_CLEAR
+
+/// Per-frame placed banner cloth state stored on `LodBridgeState`.
+///
+/// Entries stay in `table` until the end of the frame (or until `b.frame_index` advances,
+/// covering mods that subscribe only to `HOOK_FRAME_BEGIN` without `HOOK_FRAME_END`) so the
+/// 256-banner cap, later-mod-wins overwrites, and per-slot mid-frame quarantine remain exact
+/// across multiple flushes in the same frame.
+pub struct BannerClothBridgeState {
+    /// Active placed-banner shapes for `frame_idx` (capped at `BANNER_CLOTH_MAX_PER_FRAME`).
+    pub table: marrow.SimBannerClothTable
+    /// 1024-bit mask of mod slots that wrote at least one banner cloth shape in `frame_idx`.
+    pub contrib_slots: [u64; 16]
+    /// `HostBridge.frame_index` associated with `table`.
+    pub frame_idx: u64
+    /// `true` when at least one entry in `table` has `dirty == true`.
+    pub has_dirty: bool
+    /// `true` when a `BANNER_CLOTH_FLAG_CLEAR` packet must be pushed to `clientCmd`.
+    pub pending_clear: bool
+    /// `true` once at least one non-empty packet was pushed since the last frame end or clear.
+    pub sent_this_frame: bool
+}
+
+/// Creates an empty `BannerClothBridgeState` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn rt_banner_cloth_state_new() -> BannerClothBridgeState {
+    BannerClothBridgeState {
+        table: marrow.sim_banner_cloth_table_new(),
+        contrib_slots: [0u64; 16],
+        frame_idx: 0u64,
+        has_dirty: false,
+        pending_clear: false,
+        sent_this_frame: false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_mask_has(m: [u64; 16], slot: u32) -> bool {
+    if slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    let w: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    (m[w] & bit) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_mask_set(mut m: [u64; 16], slot: u32, on: bool) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let w: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    if on {
+        m[w] = m[w] | bit
+    } else {
+        m[w] = m[w] & (std.u64.MAX ^ bit)
+    }
+}
+
+/// Encodes a 16-byte `MRHI_RES_BANNER_CLOTH` header into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mrhi_encode_banner_cloth_hdr(mut out: [u8], flags: u32, count: u32) -> bool {
+    if out.len() < MRHI_RES_BANNER_CLOTH_HDR_BYTES
+        || (flags & (std.u32.MAX ^ BANNER_CLOTH_FLAG_VALID_MASK)) != 0u32
+        || count > MRHI_RES_BANNER_CLOTH_MAX_BATCH
+    {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MRHI_RES_BANNER_CLOTH)
+    wire.put_u32_le(mut out, 4u64, flags)
+    wire.put_u32_le(mut out, 8u64, count)
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    true
+}
+
+/// Drops all banner cloth shapes locally, optionally scheduling a `BANNER_CLOTH_FLAG_CLEAR`
+/// packet if any non-empty packet was already sent to the host this frame.
+@budget(max_heap_allocs: 0)
+pub fn rt_banner_cloth_drop_all_local(mut st: BannerClothBridgeState, emit_host_clear: bool) {
+    let need_host_clear: bool = st.sent_this_frame || st.pending_clear
+    marrow.sim_banner_cloth_table_clear(mut st.table)
+    st.contrib_slots = [0u64; 16]
+    st.has_dirty = false
+    st.sent_this_frame = false
+    if emit_host_clear && need_host_clear {
+        st.pending_clear = true
+    } else if !emit_host_clear {
+        st.pending_clear = false
+    }
+}
+
+/// Resets runtime-side per-frame banner cloth tracking at end of frame (the host clears its own
+/// table in `Mc264Adapter.onFrameEnd`). Preserves any queued `pending_clear` and reserved capacity.
+@budget(max_heap_allocs: 0)
+pub fn rt_banner_cloth_end_frame(mut st: BannerClothBridgeState) {
+    marrow.sim_banner_cloth_table_clear(mut st.table)
+    st.contrib_slots = [0u64; 16]
+    st.has_dirty = false
+    st.sent_this_frame = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_sync_frame(mut b: HostBridge) {
+    let fi: u64 = b.frame_index
+    if b.lod.banner_cloth.frame_idx != fi {
+        rt_banner_cloth_end_frame(mut b.lod.banner_cloth)
+        b.lod.banner_cloth.frame_idx = fi
+    }
+}
+
+/// Removes banner cloth shapes owned by `slot` for the current frame (on disable, reload, unload,
+/// or quarantine). If `slot`'s shapes were already sent to the host this frame, schedules a
+/// `BANNER_CLOTH_FLAG_CLEAR` and marks any surviving mods' entries dirty so they are re-applied.
+@budget(max_heap_allocs: 0)
+pub fn rt_banner_cloth_clear_slot(mut b: HostBridge, slot: u32) {
+    if !bc_mask_has(b.lod.banner_cloth.contrib_slots, slot) {
+        return
+    }
+    bc_mask_set(mut b.lod.banner_cloth.contrib_slots, slot, false)
+    let removed: u32 = marrow.sim_banner_cloth_table_remove_slot(mut b.lod.banner_cloth.table, slot)
+    if b.lod.banner_cloth.table.entries.is_empty() {
+        rt_banner_cloth_drop_all_local(mut b.lod.banner_cloth, true)
+        return
+    }
+    if removed == 0u32 {
+        return
+    }
+    if b.lod.banner_cloth.sent_this_frame {
+        b.lod.banner_cloth.pending_clear = true
+        let i: u64 = 0u64
+        let n: u64 = b.lod.banner_cloth.table.entries.len()
+        while i < n {
+            b.lod.banner_cloth.table.entries[i].dirty = true
+            i += 1u64
+        }
+        b.lod.banner_cloth.has_dirty = true
+    } else {
+        let any_dirty: bool = false
+        let i: u64 = 0u64
+        let n: u64 = b.lod.banner_cloth.table.entries.len()
+        while i < n {
+            if b.lod.banner_cloth.table.entries[i].dirty {
+                any_dirty = true
+                break
+            }
+            i += 1u64
+        }
+        b.lod.banner_cloth.has_dirty = any_dirty
+    }
+}
+
+/// Inserts or overwrites one placed banner's cloth shape for the current frame on behalf of `mod_slot`.
+/// Later writes win on the same `(x, y, z)`. Returns `false` for invalid slots, non-finite or
+/// out-of-range (`> +-4.0`) values, or new distinct positions past `BANNER_CLOTH_MAX_PER_FRAME`.
+pub fn rt_banner_cloth_set_one(mut b: HostBridge, mod_slot: u32, cloth: marrow.BannerCloth) -> bool {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    bc_sync_frame(mut b)
+    if !marrow.sim_banner_cloth_table_set(mut b.lod.banner_cloth.table, cloth, mod_slot) {
+        return false
+    }
+    bc_mask_set(mut b.lod.banner_cloth.contrib_slots, mod_slot, true)
+    b.lod.banner_cloth.has_dirty = true
+    true
+}
+
+priv fn bc_push_packet(mut b: HostBridge, pkt: [u8]) -> bool needs { sys.SysC } {
+    if b.mrhi_arena_addr != 0u64 && pkt.len() > MRHI_RES_BANNER_CLOTH_HDR_BYTES {
+        let empty: [u8; 0] = []
+        if mrhi_try_push_arena_parts(mut b, wire.CMD_MRHI_RESOURCE, 0u16, empty, pkt, 0u64, 0u64) {
+            return true
+        }
+    }
+    mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, pkt)
+}
+
+/// Flushes dirty `MRHI_RES_BANNER_CLOTH` (`36`) packets onto `clientCmd` in batches of up to `12`
+/// entries. Returns the number of packets pushed (`0` immediately when idle).
+pub fn rt_flush_pending_banner_cloth(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    bc_sync_frame(mut b)
+    if !b.lod.banner_cloth.pending_clear && !b.lod.banner_cloth.has_dirty {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    let buf: [u8; 2080] = [0u8; 2080]
+    let batch_idx: [u16; 12] = [0u16; 12]
+    let n_ent: u64 = b.lod.banner_cloth.table.entries.len()
+    let ei: u64 = 0u64
+    let stopped: bool = false
+
+    if b.lod.banner_cloth.has_dirty {
+        while ei < n_ent && !stopped {
+            let count: u32 = 0u32
+            while ei < n_ent && count < MRHI_RES_BANNER_CLOTH_MAX_BATCH {
+                if b.lod.banner_cloth.table.entries[ei].dirty {
+                    let off: u64 = MRHI_RES_BANNER_CLOTH_HDR_BYTES + count.to_u64() * MRHI_RES_BANNER_CLOTH_ENTRY_BYTES
+                    let cloth: marrow.BannerCloth = b.lod.banner_cloth.table.entries[ei].cloth
+                    if marrow.encode_banner_cloth_entry(mut buf, off, cloth) {
+                        batch_idx[count.to_u64()] = ei.to_u16()
+                        count += 1u32
+                    }
+                }
+                ei += 1u64
+            }
+            if count == 0u32 {
+                break
+            }
+            let flags: u32 = if b.lod.banner_cloth.pending_clear { BANNER_CLOTH_FLAG_CLEAR } else { 0u32 }
+            let _hok: bool = rt_mrhi_encode_banner_cloth_hdr(mut buf, flags, count)
+            let total: u64 = MRHI_RES_BANNER_CLOTH_HDR_BYTES + count.to_u64() * MRHI_RES_BANNER_CLOTH_ENTRY_BYTES
+            if !bc_push_packet(mut b, buf[0u64..total]) {
+                stopped = true
+                break
+            }
+            b.lod.banner_cloth.pending_clear = false
+            b.lod.banner_cloth.sent_this_frame = true
+            pushed += 1u64
+            let k: u64 = 0u64
+            while k < count.to_u64() {
+                b.lod.banner_cloth.table.entries[batch_idx[k].to_u64()].dirty = false
+                k += 1u64
+            }
+        }
+    }
+
+    if !stopped {
+        b.lod.banner_cloth.has_dirty = false
+        if b.lod.banner_cloth.pending_clear {
+            let hdr: [u8; 16] = [0u8; 16]
+            let _hok: bool = rt_mrhi_encode_banner_cloth_hdr(mut hdr, BANNER_CLOTH_FLAG_CLEAR, 0u32)
+            if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, hdr) {
+                b.lod.banner_cloth.pending_clear = false
+                b.lod.banner_cloth.sent_this_frame = false
+                pushed += 1u64
+            }
+        }
+    }
+    pushed
+}
+
+/// Dispatches `OP_GPU_BANNER_CLOTH_SET` for `mod_slot` (client-only, gated on `.Render`).
+///
+/// Request framing: `[count: u32][BannerCloth * count]` (`0 <= count <= 256`, `172` B each).
+/// Malformed framing returns `SVC_ERR_BAD_ARG`. Within a well-framed batch, entries with
+/// non-finite values, values beyond `+-4.0`, or new distinct positions past `256` are skipped,
+/// and the accepted count is returned as a little-endian `u32`.
+pub fn rt_svc_dispatch_gpu_banner_cloth(
+    bh: u64,
+    mod_slot: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if in_bytes.len() < marrow.BANNER_CLOTH_REQ_HDR_WIRE_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let count: u32 = wire.get_u32_le(in_bytes, 0u64)
+    if count > marrow.BANNER_CLOTH_MAX_PER_FRAME {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let want: u64 = marrow.BANNER_CLOTH_REQ_HDR_WIRE_BYTES + count.to_u64() * marrow.BANNER_CLOTH_ENTRY_WIRE_BYTES
+    if in_bytes.len() != want {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 4u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let accepted: u32 = 0u32
+    let i: u32 = 0u32
+    while i < count {
+        let off: u64 = marrow.BANNER_CLOTH_REQ_HDR_WIRE_BYTES + i.to_u64() * marrow.BANNER_CLOTH_ENTRY_WIRE_BYTES
+        if marrow.decode_banner_cloth_entry(in_bytes, off) is .Some(cloth) {
+            if rt_banner_cloth_set_one(mut b_sl[0u64], mod_slot, cloth) {
+                accepted += 1u32
+            }
+        }
+        i += 1u32
+    }
+    svc_reply_u32(out_ptr, out_cap, accepted)
+}

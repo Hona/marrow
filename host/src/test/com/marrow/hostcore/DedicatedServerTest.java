@@ -70,6 +70,7 @@ public final class DedicatedServerTest {
         "Mc264ContainerScreen",
         "Mc264DebugScreen",
         "Mc264EntityPose",
+        "Mc264BannerCloth",
         "Mc264ClientParticles",
         "Mc264ClientVoices",
         "Mc264WeatherControl",
