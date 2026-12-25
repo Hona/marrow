@@ -645,14 +645,26 @@ async function findDocsRouteHeadTags(template: string): Promise<string> {
   return tags.join("\n    ");
 }
 
-const MOJANGLES_URL_RE = /url\((["']?)\/fonts\/minecraft\.otf\1\)\s*format\((["']?)opentype\2\)/g;
+const MOJANGLES_FACE_RE = /@font-face\s*\{[^}]*\/fonts\/minecraft\.otf[^}]*\}/g;
 const MOJANGLES_PRELOAD_RE = /\s*<link\b(?=[^>]*\brel=["']preload["'])(?=[^>]*\bhref=["']\/fonts\/minecraft\.otf["'])[^>]*\/?>/gi;
+const MOJANGLES_FALLBACK_FACE =
+  '@font-face{font-family:"Mojangles";src:url("/fonts/minecraft-v1.woff2") format("woff2");font-weight:400;font-style:normal;font-display:swap}';
 
-async function loadMojanglesDataUri(): Promise<string | null> {
+/**
+ * Builds an inline <head> snippet that registers the 3.6 KB Mojangles WOFF2 as a
+ * binary FontFace before <body> parses. Unlike a CSS data: URI (which Chromium
+ * decodes lazily on first layout, causing a 1-frame fallback shift on /mods/ and
+ * /playground/), passing a Uint8Array decodes synchronously before first paint.
+ */
+async function loadMojanglesBootHtml(): Promise<string | null> {
   const f = Bun.file(join(DIST_DIR, "fonts", "minecraft-v1.woff2"));
   if (!(await f.exists())) return null;
   const b64 = Buffer.from(await f.arrayBuffer()).toString("base64");
-  return `url("data:font/woff2;base64,${b64}") format("woff2")`;
+  return (
+    `<script>(function(){try{var b=atob("${b64}"),n=b.length,u=new Uint8Array(n);for(var i=0;i<n;i++)u[i]=b.charCodeAt(i);` +
+    `var f=new FontFace("Mojangles",u,{weight:"400",style:"normal",display:"swap"});document.fonts.add(f);f.load();}catch(_e){var s=document.createElement("style");s.textContent=${JSON.stringify(MOJANGLES_FALLBACK_FACE)};document.head.appendChild(s);}})();</script>` +
+    `<noscript><style>${MOJANGLES_FALLBACK_FACE}</style></noscript>`
+  );
 }
 
 const DOCS_FONT_PRELOADS =
@@ -746,13 +758,13 @@ async function injectDocsTopNav(docsDir: string, renderTopNav: (url: string) => 
   // Prepare minified inline CSS for Bloodline's app.*.css and marrow.css so /docs/* has
   // zero render-blocking stylesheet round trips (and zero max-age=0 revalidation on marrow.css).
   // A disabled marker <link rel="stylesheet"> keeps Bloodline's SPA version check intact without fetching.
-  const mojanglesSrc = await loadMojanglesDataUri();
+  const mojanglesBoot = await loadMojanglesBootHtml();
   const marrowCssFile = Bun.file(join(docsDir, "marrow.css"));
   const marrowCssRawMin = (await marrowCssFile.exists())
     ? minifyCss("marrow.css", await marrowCssFile.text())
     : "";
-  const marrowCssMin = mojanglesSrc
-    ? marrowCssRawMin.replace(MOJANGLES_URL_RE, () => mojanglesSrc)
+  const marrowCssMin = mojanglesBoot
+    ? marrowCssRawMin.replace(MOJANGLES_FACE_RE, "")
     : marrowCssRawMin;
   const appCssCache = new Map<string, { markerHref: string; inlineHtml: string }>();
   const getInlineDocsCss = async (appHref: string): Promise<{ markerHref: string; inlineHtml: string } | null> => {
@@ -771,6 +783,7 @@ async function injectDocsTopNav(docsDir: string, renderTopNav: (url: string) => 
     const markerHref = `${appHref}?v=${v}`;
     const inlineHtml =
       `<link rel="stylesheet" href="${escapeAttr(markerHref)}" disabled>` +
+      (mojanglesBoot ?? "") +
       `<style>${appCssMin}</style>` +
       (marrowCssMin ? `<style>${marrowCssMin}</style>` : "");
     const entry = { markerHref, inlineHtml };
@@ -870,15 +883,18 @@ async function main() {
   const mainCssMatch = /<link\b(?=[^>]*\brel=["']stylesheet["'])[^>]*\bhref=["'](\/assets\/index-[^"']+\.css)["'][^>]*>/i.exec(template);
   if (mainCssMatch) {
     const mainCssPath = join(DIST_DIR, mainCssMatch[1].slice(1));
-    const mojanglesSrc = await loadMojanglesDataUri();
+    const mojanglesBoot = await loadMojanglesBootHtml();
     let mainCss = await Bun.file(mainCssPath).text();
-    if (mojanglesSrc && MOJANGLES_URL_RE.test(mainCss)) {
-      MOJANGLES_URL_RE.lastIndex = 0;
-      mainCss = mainCss.replace(MOJANGLES_URL_RE, () => mojanglesSrc);
+    let strippedMojangles = false;
+    if (mojanglesBoot && MOJANGLES_FACE_RE.test(mainCss)) {
+      MOJANGLES_FACE_RE.lastIndex = 0;
+      mainCss = mainCss.replace(MOJANGLES_FACE_RE, "");
       template = template.replace(MOJANGLES_PRELOAD_RE, "");
+      strippedMojangles = true;
     }
     if (!/<\/style/i.test(mainCss)) {
-      template = template.replace(mainCssMatch[0], () => `<style>${mainCss}</style>`);
+      const boot = strippedMojangles && mojanglesBoot ? mojanglesBoot : "";
+      template = template.replace(mainCssMatch[0], () => `${boot}<style>${mainCss}</style>`);
     }
   }
   const ssrEntry = await import(join(SSR_DIR, "entry-server.js"));
