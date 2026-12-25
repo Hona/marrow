@@ -1,23 +1,55 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.OffHeapRegion;
+import com.marrow.hostcore.Xxh64;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
+import java.lang.classfile.CodeModel;
+import java.lang.classfile.FieldModel;
+import java.lang.classfile.Instruction;
+import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
+import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.ArrayLoadInstruction;
+import java.lang.classfile.instruction.ArrayStoreInstruction;
+import java.lang.classfile.instruction.BranchInstruction;
+import java.lang.classfile.instruction.ExceptionCatch;
+import java.lang.classfile.instruction.FieldInstruction;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.LabelTarget;
+import java.lang.classfile.instruction.LookupSwitchInstruction;
+import java.lang.classfile.instruction.MonitorInstruction;
+import java.lang.classfile.instruction.NewObjectInstruction;
+import java.lang.classfile.instruction.NewPrimitiveArrayInstruction;
+import java.lang.classfile.instruction.NewReferenceArrayInstruction;
+import java.lang.classfile.instruction.OperatorInstruction;
+import java.lang.classfile.instruction.ReturnInstruction;
+import java.lang.classfile.instruction.SwitchCase;
+import java.lang.classfile.instruction.TableSwitchInstruction;
+import java.lang.classfile.instruction.ThrowInstruction;
+import java.lang.classfile.instruction.TypeCheckInstruction;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.LongToIntFunction;
 import java.util.stream.Stream;
@@ -97,6 +129,14 @@ public final class Mc264PillarOPr2Test {
             i -> "com/marrow/mc264/Mc264FakePlayer$SynthAccess".equals(i.asInternalName())),
             "MarrowSyntheticPlayer implements SynthAccess");
         testIssue855RefreshActingPlayerGuards();
+        testIssue859SynthGuardPreChecks();
+        testIssue859SynthGuardBytecode();
+        if (hasRuntimeDeps()) {
+            Issue859RuntimeChecks.run();
+        } else {
+            System.out.println(
+                "[Mc264PillarOPr2Test] NOTE: skipped Issue859RuntimeChecks (compile-only MARROW_MC264_CP)");
+        }
         Mc264FakePlayer.reset();
 
         // --- Issue #833: entity_set_carrier (HC_ENTITY_SET_CARRIER = 164, MBS1_CARRIER_SET = 8) ---
@@ -215,6 +255,928 @@ public final class Mc264PillarOPr2Test {
         verifyCarrierClass("com/marrow/mc264/Mc264EntityCarrierClient.class", false);
 
         System.out.println("[Mc264PillarOPr2Test] PASS (" + checks + " checks)");
+    }
+
+    private static final String[] REQUIRED_RUNTIME_RESOURCES = {
+        "org/slf4j/LoggerFactory.class",
+        "com/mojang/logging/LogUtils.class",
+        "org/apache/logging/log4j/LogManager.class",
+        "org/apache/commons/lang3/StringUtils.class",
+        "com/mojang/authlib/GameProfile.class"
+    };
+
+    private static boolean hasRuntimeDeps() {
+        ClassLoader cl = Mc264PillarOPr2Test.class.getClassLoader();
+        for (String res : REQUIRED_RUNTIME_RESOURCES) {
+            if (cl.getResource(res) == null) return false;
+        }
+        return true;
+    }
+
+    private static byte[] synthReq(
+        int kind, int face, int maxOverflow, int flags, int dim,
+        int hitX, int hitY, int hitZ,
+        double ax, double ay, double az,
+        float yaw, float pitch,
+        double hx, double hy, double hz,
+        long heldHash, int heldCount, int heldMeta,
+        long targetBits, long rsv
+    ) {
+        byte[] b = new byte[HostCallCodec.SYNTH_ACT_REQ_BYTES];
+        b[0] = (byte) kind;
+        b[1] = (byte) face;
+        b[2] = (byte) (maxOverflow & 0xFF);
+        b[3] = (byte) ((maxOverflow >>> 8) & 0xFF);
+        HostCallCodec.putLe32(b, 4, flags);
+        HostCallCodec.putLe32(b, 8, dim);
+        HostCallCodec.putLe32(b, 12, hitX);
+        HostCallCodec.putLe32(b, 16, hitY);
+        HostCallCodec.putLe32(b, 20, hitZ);
+        HostCallCodec.putLe64(b, 24, 0L);
+        HostCallCodec.putLe64(b, 32, 0L);
+        HostCallCodec.putLe64(b, 40, Double.doubleToRawLongBits(ax));
+        HostCallCodec.putLe64(b, 48, Double.doubleToRawLongBits(ay));
+        HostCallCodec.putLe64(b, 56, Double.doubleToRawLongBits(az));
+        HostCallCodec.putLe32(b, 64, Float.floatToRawIntBits(yaw));
+        HostCallCodec.putLe32(b, 68, Float.floatToRawIntBits(pitch));
+        HostCallCodec.putLe64(b, 72, Double.doubleToRawLongBits(hx));
+        HostCallCodec.putLe64(b, 80, Double.doubleToRawLongBits(hy));
+        HostCallCodec.putLe64(b, 88, Double.doubleToRawLongBits(hz));
+        HostCallCodec.putLe64(b, 96, heldHash);
+        HostCallCodec.putLe32(b, 104, heldCount);
+        HostCallCodec.putLe32(b, 108, heldMeta);
+        HostCallCodec.putLe64(b, 112, targetBits);
+        HostCallCodec.putLe64(b, 120, rsv);
+        return b;
+    }
+
+    private static void testIssue859SynthGuardPreChecks() {
+        byte[] out = new byte[64];
+        byte[] valid = synthReq(
+            HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+            2, 64, 2, 2.5, 64.0, 2.5, 0.0f, 0.0f, 2.5, 65.0, 2.5,
+            0L, 0, ComponentInternBridge.META_ID_EMPTY, 0L, 0L);
+
+        check(!Mc264FakePlayer.isInSyntheticAction(), "i859: initially not in synth");
+        check(Mc264FakePlayer.handleHostCall(null, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, null, 128, out, 64)
+            == HostCallCodec.HC_ERR_BAD_ARG, "i859: null in");
+        check(Mc264FakePlayer.handleHostCall(null, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, valid, 128, null, 64)
+            == HostCallCodec.HC_ERR_TOO_SMALL, "i859: null out");
+        check(Mc264FakePlayer.handleHostCall(null, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, valid, 128, out, 27)
+            == HostCallCodec.HC_ERR_TOO_SMALL, "i859: outCap < 28");
+
+        byte[][] invalidReqs = {
+            synthReq(1, 1, 0, 0, 0, 0, 64, 0, 0, 64, 0, 0, 0, 0, 64, 0, 0L, 0, 0, 0L, 1L),
+            synthReq(0, 1, 0, 0, 0, 0, 64, 0, 0, 64, 0, 0, 0, 0, 64, 0, 0L, 0, 0, 0L, 0L),
+            synthReq(1, 1, 0, 0, 0, 0, 64, 0, Double.NaN, 64, 0, 0, 0, 0, 64, 0, 0L, 0, 0, 0L, 0L),
+            synthReq(1, 1, 0, 0, 0, 0, 64, 0, 0, 64, 0, Float.NaN, 0, 0, 64, 0, 0L, 0, 0, 0L, 0L),
+            synthReq(1, 1, 0, 0, 0, 0, 64, 0, 0, 64, 0, 0, 0, 0, 64, 0, 123L, 100, 0, 0L, 0L),
+            synthReq(1, 1, 0, 0, 0, 0, 64, 0, 0, 64, 0, 0, 0, 0, 64, 0, 123L, 1, ComponentInternBridge.META_ID_INVALID, 0L, 0L),
+            valid,
+        };
+        for (int i = 0; i < invalidReqs.length; i++) {
+            int rc = Mc264FakePlayer.handleHostCall(
+                null, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, invalidReqs[i], 128, out, 64);
+            check(rc == 28 && (out[0] & 0xFF) == HostCallCodec.SYNTH_STATUS_INVALID,
+                "i859: pre-check case " + i + " returns INVALID");
+            check(!Mc264FakePlayer.isInSyntheticAction(),
+                "i859: pre-check case " + i + " leaves IN_SYNTH cleared");
+        }
+    }
+
+    private static boolean canThrow(Instruction insn) {
+        if (insn instanceof InvokeInstruction
+            || insn instanceof InvokeDynamicInstruction
+            || insn instanceof ThrowInstruction
+            || insn instanceof NewObjectInstruction
+            || insn instanceof NewReferenceArrayInstruction
+            || insn instanceof NewPrimitiveArrayInstruction
+            || insn instanceof ArrayLoadInstruction
+            || insn instanceof ArrayStoreInstruction
+            || insn instanceof MonitorInstruction) {
+            return true;
+        }
+        if (insn instanceof TypeCheckInstruction tci) {
+            return tci.opcode() == Opcode.CHECKCAST;
+        }
+        if (insn instanceof FieldInstruction fi) {
+            return fi.opcode() == Opcode.GETFIELD || fi.opcode() == Opcode.PUTFIELD;
+        }
+        if (insn instanceof OperatorInstruction oi) {
+            Opcode op = oi.opcode();
+            return op == Opcode.IDIV || op == Opcode.IREM || op == Opcode.LDIV || op == Opcode.LREM;
+        }
+        return false;
+    }
+
+    private static void enqueueState(int[] seen, ArrayDeque<Integer> work, int pc, int state) {
+        int bit = 1 << state;
+        if ((seen[pc] & bit) == 0) {
+            seen[pc] |= bit;
+            work.addLast((pc << 3) | state);
+        }
+    }
+
+    /**
+     * Exact bytecode CFG dataflow check over {@code Mc264FakePlayer.hcSyntheticPlayerAct}
+     * (runs on the compile-only 18-JAR {@code MARROW_MC264_CP}). Verifies that once
+     * {@code IN_SYNTH.set(Boolean.TRUE)} executes, every reachable return path (including all
+     * early {@code writeSynthReply} returns and the {@code default} branch) calls
+     * {@code clearSynthInventory} and {@code IN_SYNTH.remove()}, and every throwing instruction
+     * (including {@code Error}s and {@code clearSynthInventory} itself) is covered by a catch-all
+     * handler that executes {@code IN_SYNTH.remove()} before exiting.
+     */
+    private static void testIssue859SynthGuardBytecode() throws IOException {
+        byte[] fpBytes;
+        try (InputStream in = Mc264PillarOPr2Test.class.getClassLoader()
+                .getResourceAsStream("com/marrow/mc264/Mc264FakePlayer.class")) {
+            check(in != null, "i859: Mc264FakePlayer.class present");
+            fpBytes = in.readAllBytes();
+        }
+        ClassModel fp = ClassFile.of().parse(fpBytes);
+
+        int tlFields = 0;
+        for (FieldModel fm : fp.fields()) {
+            if ("Ljava/lang/ThreadLocal;".equals(fm.fieldType().stringValue())) {
+                tlFields++;
+                check("IN_SYNTH".equals(fm.fieldName().stringValue()),
+                    "i859: unexpected ThreadLocal field " + fm.fieldName().stringValue());
+            }
+        }
+        check(tlFields == 1, "i859: exactly one ThreadLocal field (IN_SYNTH)");
+
+        MethodModel target = null;
+        for (MethodModel mm : fp.methods()) {
+            if ("hcSyntheticPlayerAct".equals(mm.methodName().stringValue())) {
+                target = mm;
+                break;
+            }
+        }
+        check(target != null && target.code().isPresent(), "i859: hcSyntheticPlayerAct present");
+        CodeModel code = target.code().get();
+
+        List<Instruction> insns = new ArrayList<>();
+        Map<Label, Integer> labelIdx = new HashMap<>();
+        for (CodeElement ce : code) {
+            if (ce instanceof LabelTarget lt) {
+                labelIdx.put(lt.label(), insns.size());
+            } else if (ce instanceof Instruction insn) {
+                insns.add(insn);
+            }
+        }
+        List<ExceptionCatch> handlers = code.exceptionHandlers();
+
+        int setCalls = 0;
+        int removeCalls = 0;
+        boolean sawBooleanFalse = false;
+        for (int i = 0; i < insns.size(); i++) {
+            Instruction insn = insns.get(i);
+            if (insn instanceof FieldInstruction fi
+                && "java/lang/Boolean".equals(fi.owner().asInternalName())
+                && "FALSE".equals(fi.name().stringValue())) {
+                sawBooleanFalse = true;
+            }
+            if (insn instanceof InvokeInstruction ii
+                && "java/lang/ThreadLocal".equals(ii.owner().asInternalName())) {
+                String name = ii.name().stringValue();
+                if ("set".equals(name)) {
+                    setCalls++;
+                    check(i >= 2
+                        && insns.get(i - 2) instanceof FieldInstruction f0
+                        && "IN_SYNTH".equals(f0.name().stringValue())
+                        && insns.get(i - 1) instanceof FieldInstruction f1
+                        && "java/lang/Boolean".equals(f1.owner().asInternalName())
+                        && "TRUE".equals(f1.name().stringValue()),
+                        "i859: ThreadLocal.set at pc " + i + " must be IN_SYNTH.set(Boolean.TRUE)");
+                } else if ("remove".equals(name)) {
+                    removeCalls++;
+                    check(i >= 1
+                        && insns.get(i - 1) instanceof FieldInstruction f0
+                        && "IN_SYNTH".equals(f0.name().stringValue()),
+                        "i859: ThreadLocal.remove at pc " + i + " must target IN_SYNTH");
+                }
+            }
+        }
+        check(setCalls == 1, "i859: exactly one IN_SYNTH.set(Boolean.TRUE), got " + setCalls);
+        check(removeCalls >= 1, "i859: IN_SYNTH.remove() called, got " + removeCalls);
+        check(!sawBooleanFalse, "i859: uses IN_SYNTH.remove() instead of Boolean.FALSE");
+
+        // Abstract state bits: bit 0 = inSynth, bit 1 = invDirty, bit 2 = enteredSynth.
+        final int IN_SYNTH_BIT = 1;
+        final int INV_DIRTY_BIT = 2;
+        final int ENTERED_BIT = 4;
+        int n = insns.size();
+        int[] seen = new int[n];
+        ArrayDeque<Integer> work = new ArrayDeque<>();
+        enqueueState(seen, work, 0, 0);
+
+        Set<Integer> leakingReturns = new HashSet<>();
+        Set<Integer> dirtyReturns = new HashSet<>();
+        Set<Integer> uncoveredThrows = new HashSet<>();
+        Set<Integer> postSetReturns = new HashSet<>();
+        Set<Integer> guardedReplies = new HashSet<>();
+        boolean reachedSet = false;
+        boolean doubleAcquire = false;
+
+        while (!work.isEmpty()) {
+            int item = work.removeFirst();
+            int pc = item >>> 3;
+            int st = item & 7;
+            boolean inSynth = (st & IN_SYNTH_BIT) != 0;
+            boolean invDirty = (st & INV_DIRTY_BIT) != 0;
+            boolean entered = (st & ENTERED_BIT) != 0;
+            Instruction insn = insns.get(pc);
+
+            boolean isTlSet = false;
+            boolean isTlRemove = false;
+            int nextSt = st;
+            if (insn instanceof InvokeInstruction ii) {
+                String owner = ii.owner().asInternalName();
+                String name = ii.name().stringValue();
+                if ("java/lang/ThreadLocal".equals(owner) && "set".equals(name)) {
+                    isTlSet = true;
+                    reachedSet = true;
+                    if (inSynth) doubleAcquire = true;
+                    nextSt = IN_SYNTH_BIT | INV_DIRTY_BIT | ENTERED_BIT;
+                } else if ("java/lang/ThreadLocal".equals(owner) && "remove".equals(name)) {
+                    isTlRemove = true;
+                    nextSt = st & ~IN_SYNTH_BIT;
+                } else if ("com/marrow/mc264/Mc264FakePlayer".equals(owner)
+                    && "clearSynthInventory".equals(name)) {
+                    nextSt = st & ~INV_DIRTY_BIT;
+                } else if ("net/minecraft/world/entity/player/Inventory".equals(owner)
+                    && "setItem".equals(name) && inSynth) {
+                    nextSt = st | INV_DIRTY_BIT;
+                } else if ("com/marrow/mc264/Mc264FakePlayer".equals(owner)
+                    && "writeSynthReply".equals(name) && inSynth) {
+                    guardedReplies.add(pc);
+                }
+            }
+
+            if (!isTlRemove && canThrow(insn)) {
+                boolean hasCatchAll = false;
+                for (ExceptionCatch ec : handlers) {
+                    int start = labelIdx.get(ec.tryStart());
+                    int end = labelIdx.get(ec.tryEnd());
+                    if (pc >= start && pc < end) {
+                        int hpc = labelIdx.get(ec.handler());
+                        enqueueState(seen, work, hpc, st);
+                        if (isTlSet) {
+                            enqueueState(seen, work, hpc, nextSt);
+                        }
+                        if (ec.catchType().isEmpty()) {
+                            hasCatchAll = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasCatchAll && (inSynth || isTlSet)) {
+                    uncoveredThrows.add(pc);
+                }
+            }
+
+            if (insn instanceof ReturnInstruction) {
+                if (entered) postSetReturns.add(pc);
+                if (inSynth) leakingReturns.add(pc);
+                if (invDirty) dirtyReturns.add(pc);
+            } else if (insn instanceof ThrowInstruction) {
+                // Exception edges handled above.
+            } else if (insn instanceof BranchInstruction bi) {
+                enqueueState(seen, work, labelIdx.get(bi.target()), nextSt);
+                if (bi.opcode() != Opcode.GOTO && bi.opcode() != Opcode.GOTO_W) {
+                    enqueueState(seen, work, pc + 1, nextSt);
+                }
+            } else if (insn instanceof LookupSwitchInstruction lsi) {
+                enqueueState(seen, work, labelIdx.get(lsi.defaultTarget()), nextSt);
+                for (SwitchCase sc : lsi.cases()) {
+                    enqueueState(seen, work, labelIdx.get(sc.target()), nextSt);
+                }
+            } else if (insn instanceof TableSwitchInstruction tsi) {
+                enqueueState(seen, work, labelIdx.get(tsi.defaultTarget()), nextSt);
+                for (SwitchCase sc : tsi.cases()) {
+                    enqueueState(seen, work, labelIdx.get(sc.target()), nextSt);
+                }
+            } else if (pc + 1 < n) {
+                enqueueState(seen, work, pc + 1, nextSt);
+            }
+        }
+
+        check(reachedSet, "i859: IN_SYNTH.set(Boolean.TRUE) is reachable");
+        check(!doubleAcquire, "i859: IN_SYNTH is never acquired while already true");
+        check(guardedReplies.size() == 11,
+            "i859: expected 11 writeSynthReply exits inside IN_SYNTH scope (10 switch + THREW), got "
+                + guardedReplies.size());
+        check(postSetReturns.size() >= 12,
+            "i859: expected >= 12 post-IN_SYNTH return exits, got " + postSetReturns.size());
+        check(leakingReturns.isEmpty(),
+            "i859: return instructions leaking IN_SYNTH=true: " + leakingReturns);
+        check(dirtyReturns.isEmpty(),
+            "i859: return instructions skipping clearSynthInventory: " + dirtyReturns);
+        check(uncoveredThrows.isEmpty(),
+            "i859: throwing instructions uncovered by catch-all while IN_SYNTH=true: " + uncoveredThrows);
+
+        // Also confirm reset() invokes IN_SYNTH.remove().
+        List<String> resetCalls = invokedNames(fp, "reset");
+        check(resetCalls.contains("remove"), "i859: reset() calls IN_SYNTH.remove(): " + resetCalls);
+    }
+
+    /**
+     * Isolated so compile-only {@code MARROW_MC264_CP} never loads {@code Bootstrap},
+     * {@code ServerLevel}, or {@code ServerPlayer} when runtime libraries are absent.
+     */
+    private static final class Issue859RuntimeChecks {
+        private Issue859RuntimeChecks() {}
+
+        private static final class StubServer extends net.minecraft.server.dedicated.DedicatedServer {
+            Set<net.minecraft.core.BlockPos> spawnProtected;
+
+            StubServer() {
+                super(null, null, null, null, null, null, null, null, null, null);
+            }
+
+            @Override
+            public boolean isUnderSpawnProtection(
+                net.minecraft.server.level.ServerLevel level,
+                net.minecraft.core.BlockPos pos,
+                net.minecraft.world.entity.player.Player player
+            ) {
+                return spawnProtected.contains(pos);
+            }
+        }
+
+        private static final class StubLevel extends net.minecraft.server.level.ServerLevel {
+            net.minecraft.server.MinecraftServer srv;
+            net.minecraft.world.level.border.WorldBorder border;
+            Set<Long> loadedChunks;
+            Map<net.minecraft.core.BlockPos, net.minecraft.world.level.block.state.BlockState> blocks;
+            Map<Integer, net.minecraft.world.entity.Entity> entities;
+            net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey;
+
+            StubLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override
+            public net.minecraft.server.MinecraftServer getServer() {
+                return srv;
+            }
+
+            @Override
+            public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() {
+                return dimKey;
+            }
+
+            @Override
+            public boolean isClientSide() {
+                return false;
+            }
+
+            @Override
+            public boolean isInValidBounds(net.minecraft.core.BlockPos pos) {
+                return pos.getY() >= -64 && pos.getY() < 320
+                    && pos.getX() >= -30_000_000 && pos.getX() < 30_000_000
+                    && pos.getZ() >= -30_000_000 && pos.getZ() < 30_000_000;
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public boolean hasChunk(int cx, int cz) {
+                return loadedChunks.contains(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+            }
+
+            @Override
+            public net.minecraft.world.level.border.WorldBorder getWorldBorder() {
+                return border;
+            }
+
+            @Override
+            public net.minecraft.world.level.block.state.BlockState getBlockState(net.minecraft.core.BlockPos pos) {
+                net.minecraft.world.level.block.state.BlockState st = blocks.get(pos);
+                return st != null ? st : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+            }
+
+            @Override
+            public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(net.minecraft.core.BlockPos pos) {
+                return null;
+            }
+
+            @Override
+            public net.minecraft.world.entity.Entity getEntity(int id) {
+                return entities.get(id);
+            }
+
+            @Override
+            public boolean mayInteract(net.minecraft.world.entity.Entity entity, net.minecraft.core.BlockPos pos) {
+                return true;
+            }
+
+            int nextEntityId;
+
+            @Override
+            public int getNextEntityId() {
+                return 1000 + (++nextEntityId);
+            }
+
+            @Override
+            public net.minecraft.world.level.BlockGetter getChunkForCollisions(int cx, int cz) {
+                return null;
+            }
+
+            @Override
+            public boolean addFreshEntity(net.minecraft.world.entity.Entity entity) {
+                return true;
+            }
+        }
+
+        private static final class StubGameMode extends net.minecraft.server.level.ServerPlayerGameMode {
+            Runnable onUseItemOn;
+            net.minecraft.world.InteractionResult nextResult;
+
+            StubGameMode(net.minecraft.server.level.ServerPlayer player) {
+                super(player);
+            }
+
+            @Override
+            public net.minecraft.world.InteractionResult useItemOn(
+                net.minecraft.server.level.ServerPlayer player,
+                net.minecraft.world.level.Level level,
+                net.minecraft.world.item.ItemStack stack,
+                net.minecraft.world.InteractionHand hand,
+                net.minecraft.world.phys.BlockHitResult hit
+            ) {
+                if (onUseItemOn != null) {
+                    onUseItemOn.run();
+                }
+                return nextResult;
+            }
+        }
+
+        private static final class StubInventory extends net.minecraft.world.entity.player.Inventory {
+            int throwOnClearCall;
+            int clearCalls;
+
+            StubInventory(
+                net.minecraft.world.entity.player.Player player,
+                net.minecraft.world.entity.EntityEquipment equipment
+            ) {
+                super(player, equipment);
+            }
+
+            @Override
+            public void clearContent() {
+                clearCalls++;
+                if (throwOnClearCall > 0 && clearCalls == throwOnClearCall) {
+                    throw new IllegalStateException("simulated clearSynthInventory failure");
+                }
+                super.clearContent();
+            }
+        }
+
+        private static final class StubTarget extends net.minecraft.world.entity.Marker {
+            boolean attackable;
+            boolean spectator;
+            net.minecraft.core.BlockPos posOverride;
+
+            StubTarget(net.minecraft.world.level.Level level) {
+                super(net.minecraft.world.entity.EntityTypes.MARKER, level);
+            }
+
+            @Override
+            public boolean isAttackable() {
+                return attackable;
+            }
+
+            @Override
+            public boolean isSpectator() {
+                return spectator;
+            }
+
+            @Override
+            public net.minecraft.core.BlockPos blockPosition() {
+                return posOverride;
+            }
+        }
+
+        private static void setField(Object obj, Class<?> cls, String name, Object val) throws Exception {
+            Field f = cls.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(obj, val);
+        }
+
+        private static StubTarget makeTarget(
+            Method alloc, Object unsafe, StubLevel level, int id,
+            net.minecraft.core.BlockPos pos, boolean removed, boolean attackable, boolean spectator
+        ) throws Exception {
+            StubTarget t = (StubTarget) alloc.invoke(unsafe, StubTarget.class);
+            setField(t, net.minecraft.world.entity.Entity.class, "id", id);
+            setField(t, net.minecraft.world.entity.Entity.class, "level", level);
+            setField(t, net.minecraft.world.entity.Entity.class, "position",
+                new net.minecraft.world.phys.Vec3(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5));
+            setField(t, net.minecraft.world.entity.Entity.class, "blockPosition", pos);
+            setField(t, net.minecraft.world.entity.Entity.class, "removalReason",
+                removed ? net.minecraft.world.entity.Entity.RemovalReason.DISCARDED : null);
+            t.attackable = attackable;
+            t.spectator = spectator;
+            t.posOverride = pos;
+            return t;
+        }
+
+        private static void assertFollowUpSucceeds(
+            Mc264Adapter adapter,
+            net.minecraft.server.level.ServerPlayer synth,
+            long stickHash,
+            String afterLabel
+        ) {
+            byte[] out = new byte[64];
+            byte[] okReq = synthReq(
+                HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                2, 64, 2, 2.5, 64.0, 2.5, 0.0f, 0.0f, 2.5, 65.0, 2.5,
+                stickHash, 1, ComponentInternBridge.META_ID_EMPTY, 0L, 0L);
+            int rc = Mc264FakePlayer.handleHostCall(
+                adapter, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, okReq, 128, out, out.length);
+            check(rc == 28 && (out[0] & 0xFF) == HostCallCodec.SYNTH_STATUS_CONSUMED,
+                "i859: follow-up valid call after [" + afterLabel + "] expected CONSUMED, got rc="
+                    + rc + " status=" + (out[0] & 0xFF));
+            check(!Mc264FakePlayer.isInSyntheticAction(),
+                "i859: IN_SYNTH cleared after follow-up [" + afterLabel + "]");
+            check(synth.getInventory().isEmpty(),
+                "i859: synth inventory empty after follow-up [" + afterLabel + "]");
+        }
+
+        private static void assertEarlyReturnClean(
+            Mc264Adapter adapter,
+            net.minecraft.server.level.ServerPlayer synth,
+            byte[] req,
+            int expectedStatus,
+            long expectedHeldHash,
+            int expectedHeldCount,
+            long stickHash,
+            String label
+        ) {
+            byte[] out = new byte[64];
+            int rc = Mc264FakePlayer.handleHostCall(
+                adapter, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, req, 128, out, out.length);
+            check(rc == 28 && (out[0] & 0xFF) == expectedStatus,
+                "i859: [" + label + "] expected status=" + expectedStatus
+                    + ", got rc=" + rc + " status=" + (out[0] & 0xFF));
+            check(HostCallCodec.getLe64(out, 12) == expectedHeldHash
+                && HostCallCodec.getLe32(out, 20) == expectedHeldCount,
+                "i859: [" + label + "] echoes original held stack");
+            check(!Mc264FakePlayer.isInSyntheticAction(),
+                "i859: [" + label + "] cleared IN_SYNTH");
+            check(synth.getInventory().isEmpty(),
+                "i859: [" + label + "] cleared synth inventory (slot 0="
+                    + synth.getInventory().getItem(0) + ")");
+            assertFollowUpSucceeds(adapter, synth, stickHash, label);
+        }
+
+        static void run() throws Exception {
+            net.minecraft.SharedConstants.tryDetectVersion();
+            net.minecraft.server.Bootstrap.bootStrap();
+            net.minecraft.core.HolderLookup.Provider worldLookup =
+                net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+            net.minecraft.core.HolderLookup.Provider reloadable =
+                net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(worldLookup);
+            for (net.minecraft.core.component.DataComponentInitializers.PendingComponents<?> p
+                : net.minecraft.core.registries.BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
+                p.apply();
+            }
+
+            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+            Field uf = unsafeCls.getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+            Method alloc = unsafeCls.getMethod("allocateInstance", Class.class);
+
+            Path tmp = Files.createTempDirectory("marrow-i859-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            Mc264FakePlayer.reset();
+            try {
+                StubServer server = (StubServer) alloc.invoke(unsafe, StubServer.class);
+                server.spawnProtected = new HashSet<>();
+                setField(server, net.minecraft.server.MinecraftServer.class, "serverThread", Thread.currentThread());
+
+                net.minecraft.world.level.border.WorldBorder border = new net.minecraft.world.level.border.WorldBorder();
+                border.setCenter(0.0, 0.0);
+                border.setSize(64.0); // [-32, +32)
+
+                StubLevel overworld = (StubLevel) alloc.invoke(unsafe, StubLevel.class);
+                overworld.srv = server;
+                overworld.border = border;
+                overworld.loadedChunks = new HashSet<>();
+                overworld.loadedChunks.add(net.minecraft.world.level.ChunkPos.pack(0, 0));
+                overworld.loadedChunks.add(net.minecraft.world.level.ChunkPos.pack(10, 0)); // loaded, outside border
+                overworld.blocks = new HashMap<>();
+                overworld.entities = new HashMap<>();
+                overworld.dimKey = net.minecraft.world.level.Level.OVERWORLD;
+                setField(overworld, net.minecraft.world.level.Level.class, "isClientSide", false);
+                setField(overworld, net.minecraft.world.level.Level.class, "random",
+                    net.minecraft.util.RandomSource.create(1L));
+                setField(overworld, net.minecraft.world.level.Level.class, "dimension",
+                    net.minecraft.world.level.Level.OVERWORLD);
+                setField(overworld, net.minecraft.server.level.ServerLevel.class, "waypointManager",
+                    new net.minecraft.server.waypoints.ServerWaypointManager());
+
+                StubLevel nether = (StubLevel) alloc.invoke(unsafe, StubLevel.class);
+                nether.srv = server;
+                nether.border = border;
+                nether.loadedChunks = new HashSet<>();
+                nether.blocks = new HashMap<>();
+                nether.entities = new HashMap<>();
+                nether.dimKey = net.minecraft.world.level.Level.NETHER;
+                setField(nether, net.minecraft.world.level.Level.class, "isClientSide", false);
+                setField(nether, net.minecraft.world.level.Level.class, "random",
+                    net.minecraft.util.RandomSource.create(2L));
+                setField(nether, net.minecraft.world.level.Level.class, "dimension",
+                    net.minecraft.world.level.Level.NETHER);
+
+                Map<Object, Object> levelMap = new LinkedHashMap<>();
+                levelMap.put(net.minecraft.world.level.Level.OVERWORLD, overworld);
+                levelMap.put(net.minecraft.world.level.Level.NETHER, nether);
+                setField(server, net.minecraft.server.MinecraftServer.class, "levels", levelMap);
+                setField(adapter, Mc264Adapter.class, "server", server);
+
+                // Borrow initialized LivingEntity SynchedEntityData (for shared + living entity flags).
+                net.minecraft.world.entity.monster.zombie.Zombie dataSource =
+                    new net.minecraft.world.entity.monster.zombie.Zombie(
+                        net.minecraft.world.entity.EntityTypes.ZOMBIE, overworld);
+
+                net.minecraft.server.level.ServerPlayer synth =
+                    (net.minecraft.server.level.ServerPlayer) alloc.invoke(
+                        unsafe, net.minecraft.server.level.ServerPlayer.class);
+                setField(synth, net.minecraft.world.entity.Entity.class, "id", 900);
+                setField(synth, net.minecraft.world.entity.Entity.class, "type",
+                    net.minecraft.world.entity.EntityTypes.PLAYER);
+                setField(synth, net.minecraft.world.entity.Entity.class, "level", overworld);
+                setField(synth, net.minecraft.world.entity.Entity.class, "position",
+                    net.minecraft.world.phys.Vec3.ZERO);
+                setField(synth, net.minecraft.world.entity.Entity.class, "blockPosition",
+                    net.minecraft.core.BlockPos.ZERO);
+                setField(synth, net.minecraft.world.entity.Entity.class, "chunkPosition",
+                    net.minecraft.world.level.ChunkPos.ZERO);
+                setField(synth, net.minecraft.world.entity.Entity.class, "dimensions",
+                    net.minecraft.world.entity.EntityDimensions.fixed(0.6f, 1.8f));
+                setField(synth, net.minecraft.world.entity.Entity.class, "bb",
+                    new net.minecraft.world.phys.AABB(0, 0, 0, 0.6, 1.8, 0.6));
+                setField(synth, net.minecraft.world.entity.Entity.class, "firstTick", true);
+                setField(synth, net.minecraft.world.entity.Entity.class, "mainSupportingBlockPos",
+                    java.util.Optional.empty());
+                setField(synth, net.minecraft.world.entity.Entity.class, "passengers",
+                    com.google.common.collect.ImmutableList.of());
+                setField(synth, net.minecraft.world.entity.Entity.class, "levelCallback",
+                    net.minecraft.world.level.entity.EntityInLevelCallback.NULL);
+                setField(synth, net.minecraft.world.entity.Entity.class, "entityData",
+                    dataSource.getEntityData());
+                setField(synth, net.minecraft.world.entity.LivingEntity.class, "useItem",
+                    net.minecraft.world.item.ItemStack.EMPTY);
+                setField(synth, net.minecraft.world.entity.LivingEntity.class, "attributes",
+                    new net.minecraft.world.entity.ai.attributes.AttributeMap(
+                        net.minecraft.world.entity.player.Player.createAttributes().build()));
+                setField(synth, net.minecraft.world.entity.player.Player.class, "abilities",
+                    new net.minecraft.world.entity.player.Abilities());
+                net.minecraft.world.entity.player.PlayerEquipment eq =
+                    new net.minecraft.world.entity.player.PlayerEquipment(synth);
+                StubInventory inv = new StubInventory(synth, eq);
+                setField(synth, net.minecraft.world.entity.LivingEntity.class, "equipment", eq);
+                setField(synth, net.minecraft.world.entity.player.Player.class, "inventory", inv);
+                StubGameMode gm = new StubGameMode(synth);
+                gm.nextResult = net.minecraft.world.InteractionResult.SUCCESS_SERVER;
+                setField(gm, net.minecraft.server.level.ServerPlayerGameMode.class,
+                    "gameModeForPlayer", net.minecraft.world.level.GameType.SURVIVAL);
+                setField(synth, net.minecraft.server.level.ServerPlayer.class, "gameMode", gm);
+
+                Field byLevelField = Mc264FakePlayer.class.getDeclaredField("BY_LEVEL");
+                byLevelField.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                IdentityHashMap<net.minecraft.server.level.ServerLevel, net.minecraft.server.level.ServerPlayer>
+                    byLevel = (IdentityHashMap<net.minecraft.server.level.ServerLevel,
+                        net.minecraft.server.level.ServerPlayer>) byLevelField.get(null);
+                synchronized (byLevel) {
+                    byLevel.put(overworld, synth);
+                }
+
+                // World blocks.
+                net.minecraft.core.BlockPos okPos = new net.minecraft.core.BlockPos(2, 64, 2);
+                net.minecraft.core.BlockPos deniedPos = new net.minecraft.core.BlockPos(3, 64, 2);
+                net.minecraft.core.BlockPos cmdPos = new net.minecraft.core.BlockPos(4, 64, 2);
+                net.minecraft.core.BlockPos adjBasePos = new net.minecraft.core.BlockPos(5, 64, 2);
+                net.minecraft.core.BlockPos adjDeniedPos = new net.minecraft.core.BlockPos(5, 65, 2);
+                overworld.blocks.put(okPos, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+                overworld.blocks.put(deniedPos, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+                overworld.blocks.put(cmdPos, net.minecraft.world.level.block.Blocks.COMMAND_BLOCK.defaultBlockState());
+                overworld.blocks.put(adjBasePos, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+                server.spawnProtected.add(deniedPos);
+                server.spawnProtected.add(adjDeniedPos);
+
+                // Entities.
+                overworld.entities.put(900, synth);
+                overworld.entities.put(101, makeTarget(alloc, unsafe, overworld, 101, okPos, true, true, false));
+                nether.entities.put(102, makeTarget(alloc, unsafe, nether, 102, okPos, false, true, false));
+                overworld.entities.put(103, makeTarget(alloc, unsafe, overworld, 103, deniedPos, false, true, false));
+                overworld.entities.put(104, makeTarget(alloc, unsafe, overworld, 104, okPos, false, false, false));
+                overworld.entities.put(105, makeTarget(alloc, unsafe, overworld, 105, okPos, false, true, true));
+                overworld.entities.put(106, makeTarget(alloc, unsafe, overworld, 106,
+                    new net.minecraft.core.BlockPos(160, 64, 0), false, true, false)); // outside border
+                overworld.entities.put(107, makeTarget(alloc, unsafe, overworld, 107,
+                    new net.minecraft.core.BlockPos(20, 64, 0), false, true, false)); // inside border, unloaded chunk (1,0)
+
+                long stoneHash = Xxh64.hash("minecraft:stone");
+                long stickHash = Xxh64.hash("minecraft:stick");
+                long cmdItemHash = Xxh64.hash("minecraft:command_block");
+                int emptyMeta = ComponentInternBridge.META_ID_EMPTY;
+
+                // Pre-IN_SYNTH early returns with a live adapter/server.
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 99,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 65.0, 2.5, stoneHash, 3, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_INVALID, stoneHash, 3, stickHash, "pre: unknown dim");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                        2, 64, 2, 20.5, 64.0, 0.5, 0, 0, 2.5, 65.0, 2.5, stoneHash, 3, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "pre: actor unloaded chunk");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                        2, 64, 2, 160.5, 64.0, 0.5, 0, 0, 2.5, 65.0, 2.5, stoneHash, 3, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "pre: actor outside border");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 65.0, 2.5, 0xDEAD_BEEFL, 1, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_INVALID, 0xDEAD_BEEFL, 1, stickHash, "pre: unknown held item");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 65.0, 2.5, cmdItemHash, 1, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, cmdItemHash, 1, stickHash, "pre: operator-only held item");
+
+                // Every early return inside the IN_SYNTH scope (with held minecraft:stone x 3 in slot 0).
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                        3, 64, 2, 2.5, 64.0, 2.5, 0, 0, 3.5, 65.0, 2.5, stoneHash, 3, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "USE_ON_BLOCK !mayActAt(hitBp) spawn");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                        20, 64, 0, 2.5, 64.0, 2.5, 0, 0, 20.5, 65.0, 0.5, stoneHash, 3, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "USE_ON_BLOCK !mayActAt(hitBp) unloaded");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                        4, 64, 2, 2.5, 64.0, 2.5, 0, 0, 4.5, 65.0, 2.5, stoneHash, 3, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "USE_ON_BLOCK isOperatorOnlyBlock");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, HostCallCodec.SYNTH_FLAG_BLOCK_ITEM_ONLY, 0,
+                        5, 64, 2, 2.5, 64.0, 2.5, 0, 0, 5.5, 65.0, 2.5, stoneHash, 3, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "USE_ON_BLOCK BLOCK_ITEM_ONLY !mayActAt(placePos)");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                        5, 64, 2, 2.5, 64.0, 2.5, 0, 0, 5.5, 65.0, 2.5, stoneHash, 3, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "USE_ON_BLOCK !mayActAt(adj)");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_USE_ITEM, 1, 0, 0, 0,
+                        3, 64, 2, 3.5, 64.0, 2.5, 0, 0, 3.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 0L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "USE_ITEM !mayActAt(actorBp)");
+
+                // INTERACT_ENTITY early returns.
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_INTERACT_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 999L, 0L),
+                    HostCallCodec.SYNTH_STATUS_PASS, stoneHash, 3, stickHash, "INTERACT_ENTITY missing target");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_INTERACT_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 101L, 0L),
+                    HostCallCodec.SYNTH_STATUS_PASS, stoneHash, 3, stickHash, "INTERACT_ENTITY removed target");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_INTERACT_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 900L, 0L),
+                    HostCallCodec.SYNTH_STATUS_PASS, stoneHash, 3, stickHash, "INTERACT_ENTITY self target");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_INTERACT_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 102L, 0L),
+                    HostCallCodec.SYNTH_STATUS_PASS, stoneHash, 3, stickHash, "INTERACT_ENTITY wrong-level target");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_INTERACT_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 103L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "INTERACT_ENTITY !mayActAt(tbp)");
+
+                // ATTACK_ENTITY early returns.
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_ATTACK_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 999L, 0L),
+                    HostCallCodec.SYNTH_STATUS_PASS, stoneHash, 3, stickHash, "ATTACK_ENTITY missing target");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_ATTACK_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 101L, 0L),
+                    HostCallCodec.SYNTH_STATUS_PASS, stoneHash, 3, stickHash, "ATTACK_ENTITY removed target");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_ATTACK_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 900L, 0L),
+                    HostCallCodec.SYNTH_STATUS_PASS, stoneHash, 3, stickHash, "ATTACK_ENTITY self target");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_ATTACK_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 102L, 0L),
+                    HostCallCodec.SYNTH_STATUS_PASS, stoneHash, 3, stickHash, "ATTACK_ENTITY wrong-level target");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_ATTACK_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 104L, 0L),
+                    HostCallCodec.SYNTH_STATUS_PASS, stoneHash, 3, stickHash, "ATTACK_ENTITY !isAttackable");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_ATTACK_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 105L, 0L),
+                    HostCallCodec.SYNTH_STATUS_PASS, stoneHash, 3, stickHash, "ATTACK_ENTITY isSpectator");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_ATTACK_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 106L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "ATTACK_ENTITY outside border");
+                assertEarlyReturnClean(adapter, synth,
+                    synthReq(HostCallCodec.SYNTH_ACT_ATTACK_ENTITY, 1, 0, 0, 0,
+                        2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 64.5, 2.5, stoneHash, 3, emptyMeta, 107L, 0L),
+                    HostCallCodec.SYNTH_STATUS_DENIED, stoneHash, 3, stickHash, "ATTACK_ENTITY unloaded chunk");
+
+                // RuntimeException -> SYNTH_STATUS_THREW, cleared IN_SYNTH + inventory.
+                gm.onUseItemOn = () -> { throw new IllegalStateException("boom"); };
+                byte[] out = new byte[64];
+                byte[] okStoneReq = synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                    2, 64, 2, 2.5, 64.0, 2.5, 0, 0, 2.5, 65.0, 2.5, stoneHash, 3, emptyMeta, 0L, 0L);
+                int threwRc = Mc264FakePlayer.handleHostCall(
+                    adapter, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, okStoneReq, 128, out, out.length);
+                gm.onUseItemOn = null;
+                check(threwRc == 28 && (out[0] & 0xFF) == HostCallCodec.SYNTH_STATUS_THREW,
+                    "i859: RuntimeException returns SYNTH_STATUS_THREW");
+                check(!Mc264FakePlayer.isInSyntheticAction(), "i859: RuntimeException clears IN_SYNTH");
+                check(synth.getInventory().isEmpty(), "i859: RuntimeException clears synth inventory");
+                assertFollowUpSucceeds(adapter, synth, stickHash, "RuntimeException");
+
+                // Error (not caught by catch (RuntimeException)) propagates, still clears IN_SYNTH + inventory.
+                AssertionError sentinel = new AssertionError("simulated Error");
+                gm.onUseItemOn = () -> { throw sentinel; };
+                boolean caughtError = false;
+                try {
+                    Mc264FakePlayer.handleHostCall(
+                        adapter, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, okStoneReq, 128, out, out.length);
+                } catch (AssertionError err) {
+                    if (err != sentinel) throw err;
+                    caughtError = true;
+                } finally {
+                    gm.onUseItemOn = null;
+                }
+                check(caughtError, "i859: Error propagates");
+                check(!Mc264FakePlayer.isInSyntheticAction(), "i859: Error clears IN_SYNTH");
+                check(synth.getInventory().isEmpty(), "i859: Error clears synth inventory");
+                assertFollowUpSucceeds(adapter, synth, stickHash, "Error");
+
+                // clearSynthInventory throwing in finally still clears IN_SYNTH.
+                inv.clearCalls = 0;
+                inv.throwOnClearCall = 2; // 1st is setup clear, 2nd is outer finally clear.
+                boolean caughtCleanup = false;
+                try {
+                    Mc264FakePlayer.handleHostCall(
+                        adapter, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT,
+                        synthReq(HostCallCodec.SYNTH_ACT_USE_ON_BLOCK, 1, 0, 0, 0,
+                            4, 64, 2, 2.5, 64.0, 2.5, 0, 0, 4.5, 65.0, 2.5, stoneHash, 3, emptyMeta, 0L, 0L),
+                        128, out, out.length);
+                } catch (IllegalStateException ex) {
+                    caughtCleanup = true;
+                } finally {
+                    inv.throwOnClearCall = 0;
+                }
+                check(caughtCleanup, "i859: cleanup throw propagates");
+                check(!Mc264FakePlayer.isInSyntheticAction(), "i859: cleanup throw still clears IN_SYNTH");
+                assertFollowUpSucceeds(adapter, synth, stickHash, "clearSynthInventory throw");
+
+                // Re-entrant call during an active action is rejected without clearing outer IN_SYNTH.
+                boolean[] reentrantRan = { false };
+                gm.onUseItemOn = () -> {
+                    reentrantRan[0] = true;
+                    check(Mc264FakePlayer.isInSyntheticAction(), "i859: IN_SYNTH true inside outer action");
+                    byte[] innerOut = new byte[64];
+                    int innerRc = Mc264FakePlayer.handleHostCall(
+                        adapter, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, okStoneReq, 128, innerOut, innerOut.length);
+                    check(innerRc == 28 && (innerOut[0] & 0xFF) == HostCallCodec.SYNTH_STATUS_INVALID,
+                        "i859: re-entrant call rejected with SYNTH_STATUS_INVALID");
+                    check(Mc264FakePlayer.isInSyntheticAction(),
+                        "i859: rejected re-entrant call preserves outer IN_SYNTH=true");
+                };
+                int outerRc = Mc264FakePlayer.handleHostCall(
+                    adapter, HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, okStoneReq, 128, out, out.length);
+                gm.onUseItemOn = null;
+                check(reentrantRan[0], "i859: re-entrant probe ran");
+                check(outerRc == 28 && (out[0] & 0xFF) == HostCallCodec.SYNTH_STATUS_CONSUMED,
+                    "i859: outer call completes with CONSUMED");
+                check(!Mc264FakePlayer.isInSyntheticAction(), "i859: outer call clears IN_SYNTH");
+                check(synth.getInventory().isEmpty(), "i859: outer call clears synth inventory");
+            } finally {
+                Mc264FakePlayer.reset();
+                rt.shutdown();
+                try (Stream<Path> walk = Files.walk(tmp)) {
+                    walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                        try {
+                            Files.deleteIfExists(p);
+                        } catch (IOException ignored) {
+                            // Best-effort temp cleanup on Windows.
+                        }
+                    });
+                }
+            }
+        }
     }
 
     private static List<String> invokedNames(ClassModel cm, String methodName) {
