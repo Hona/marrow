@@ -1841,3 +1841,306 @@ test "mc_driver_log_file_tail and child_died formatting" {
     let msg_empty: str = mc_driver_format_child_died(9u64, 0u64, "")
     assert !msg_empty.contains("log tail")
 }
+
+priv fn md_test_count_env_key_ci(env: [str], key: str) -> u64 {
+    let prefix: str = "${ascii_lower_str(key)}="
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < env.len() {
+        if ascii_lower_str(env[i]).starts_with(prefix) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+test "cli_mc_driver_audio_env_precedence_and_options" {
+    // Reject malformed scenario env containers, non-string values, bad keys, and control bytes.
+    let bad_env_docs: [str; 12] = [
+        "{\"env\":[]}",
+        "{\"env\":\"ALSOFT_DRIVERS=null\"}",
+        "{\"env\":42}",
+        "{\"env\":{\"ALSOFT_DRIVERS\":null}}",
+        "{\"env\":{\"ALSOFT_DRIVERS\":1}}",
+        "{\"env\":{\"ALSOFT_DRIVERS\":false}}",
+        "{\"env\":{\"\":\"null\"}}",
+        "{\"env\":{\" ALSOFT_DRIVERS\":\"null\"}}",
+        "{\"env\":{\"ALSOFT_DRIVERS \":\"null\"}}",
+        "{\"env\":{\"A=B\":\"1\"}}",
+        "{\"env\":{\"BAD\\nKEY\":\"1\"}}",
+        "{\"env\":{\"ALSOFT_DRIVERS\":\"null\\r\\nX=1\"}}",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_env_docs.len() {
+        assert mc_driver_parse_scenario_lifecycle(bad_env_docs[bi], "", 0.015f64, 0.015f64) is .Err(_)
+        bi += 1u64
+    }
+
+    // Parse scenario env (case-insensitive upsert) and soundCategory_music validation.
+    let parsed_ex: McDriverScenarioExtra = match mc_driver_parse_scenario_lifecycle(
+        "{\"env\":{\"ALSOFT_DRIVERS\":\"null\"},\"options\":{\"soundCategory_master\":0,\"soundCategory_music\":0}}",
+        "",
+        0.015f64,
+        0.015f64,
+    ) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert parsed_ex.env.len() == 1u64
+    assert parsed_ex.env[0u64].key == "ALSOFT_DRIVERS" && parsed_ex.env[0u64].value == "null"
+    assert mc_driver_parse_scenario_lifecycle("{\"options\":{\"soundCategory_music\":-0.1}}", "", 0.015f64, 0.015f64) is .Err(_)
+    assert mc_driver_parse_scenario_lifecycle("{\"options\":{\"soundCategory_music\":1.2}}", "", 0.015f64, 0.015f64) is .Err(_)
+    assert mc_driver_parse_scenario_lifecycle("{\"options\":{\"soundCategory_music\":\"off\"}}", "", 0.015f64, 0.015f64) is .Err(_)
+
+    // With --audio-wav, scenario soundCategory_master:0 does not clobber 1.0, and soundCategory_music stays 0.0.
+    let ow1: Vec<str> = Vec.new<str>()
+    let wav_opts: str = match mc_driver_render_options_txt_with_overrides("26.4.1", true, 1280u32, 720u32, parsed_ex.options.view_of(), mut ow1) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert ow1.len() == 1u64 && ow1[0u64].contains("soundCategory_master")
+    assert wav_opts.contains("soundCategory_master:1.0\n")
+    assert wav_opts.contains("soundCategory_music:0.0\n")
+    assert !md_test_has_duplicate_option_keys(wav_opts)
+
+    // With --audio-wav, explicit soundCategory_master:1 and soundCategory_music:0 produce 1.0/0.0 with zero warnings.
+    let one_ex: McDriverScenarioExtra = match mc_driver_parse_scenario_lifecycle(
+        "{\"options\":{\"soundCategory_master\":1,\"soundCategory_music\":0}}",
+        "",
+        0.015f64,
+        0.015f64,
+    ) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let ow2: Vec<str> = Vec.new<str>()
+    let one_opts: str = match mc_driver_render_options_txt_with_overrides("26.4.1", true, 1280u32, 720u32, one_ex.options.view_of(), mut ow2) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert ow2.len() == 0u64
+    assert one_opts.contains("soundCategory_master:1.0\n")
+    assert one_opts.contains("soundCategory_music:0.0\n")
+
+    // --audio-wav overrides both inherited process env and scenario env (including ALSOFT_DRIVERS=null).
+    let base_env: Vec<launcher.EnvVar> = [
+        launcher.EnvVar { key: "PATH", value: "/usr/bin" },
+        launcher.EnvVar { key: "alsoft_drivers", value: "null" },
+        launcher.EnvVar { key: "ALSOFT_WAVE_OUT", value: "stale.wav" },
+        launcher.EnvVar { key: "ALSOFT_CONF", value: "stale.ini" },
+        launcher.EnvVar { key: "MARROW_CAPTURE_AUDIO", value: "0" },
+    ]
+    let scen_env: Vec<launcher.EnvVar> = [
+        launcher.EnvVar { key: "ALSOFT_DRIVERS", value: "null" },
+        launcher.EnvVar { key: "ALSOFT_WAVE_OUT", value: "scen.wav" },
+        launcher.EnvVar { key: "ALSOFT_CONF", value: "scen.ini" },
+        launcher.EnvVar { key: "JAVA_TOOL_OPTIONS", value: "-Dignored=1" },
+    ]
+    let wave_audio: Vec<launcher.EnvVar> = match mc_driver_audio_env_with_conf("out/audio.wav", "gd/alsoft.ini") {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let mw: Vec<str> = Vec.new<str>()
+    let merged_wave: Vec<str> = mc_driver_merge_spawn_env(base_env.view_of(), scen_env.view_of(), wave_audio.view_of(), mut mw)
+    assert str_vec_contains(merged_wave, "PATH=/usr/bin")
+    assert str_vec_contains(merged_wave, "ALSOFT_DRIVERS=wave")
+    assert str_vec_contains(merged_wave, "ALSOFT_WAVE_OUT=out/audio.wav")
+    assert str_vec_contains(merged_wave, "ALSOFT_CONF=gd/alsoft.ini")
+    assert md_test_count_env_key_ci(merged_wave.view_of(), "ALSOFT_DRIVERS") == 1u64
+    assert md_test_count_env_key_ci(merged_wave.view_of(), "ALSOFT_WAVE_OUT") == 1u64
+    assert md_test_count_env_key_ci(merged_wave.view_of(), "ALSOFT_CONF") == 1u64
+    assert md_test_count_env_key_ci(merged_wave.view_of(), "MARROW_CAPTURE_AUDIO") == 0u64
+    assert md_test_count_env_key_ci(merged_wave.view_of(), "JAVA_TOOL_OPTIONS") == 0u64
+    assert mw.len() == 4u64
+    assert bab_join_str(mw, "\n").contains("ALSOFT_DRIVERS=null")
+
+    // Without --audio-wav, ALSOFT_DRIVERS stays null with zero warnings when scenario already says null.
+    let null_audio: Vec<launcher.EnvVar> = match mc_driver_audio_env("") {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let nw_ok: Vec<str> = Vec.new<str>()
+    let merged_null_ok: Vec<str> = mc_driver_merge_spawn_env(
+        [launcher.EnvVar { key: "ALSOFT_DRIVERS", value: "pulse" }],
+        [launcher.EnvVar { key: "ALSOFT_DRIVERS", value: "null" }],
+        null_audio.view_of(),
+        mut nw_ok,
+    )
+    assert nw_ok.len() == 0u64
+    assert str_vec_contains(merged_null_ok, "ALSOFT_DRIVERS=null")
+    assert md_test_count_env_key_ci(merged_null_ok.view_of(), "ALSOFT_DRIVERS") == 1u64
+    assert md_test_count_env_key_ci(merged_null_ok.view_of(), "ALSOFT_WAVE_OUT") == 0u64
+    assert md_test_count_env_key_ci(merged_null_ok.view_of(), "ALSOFT_CONF") == 0u64
+
+    // Without --audio-wav, scenario attempts to pick a speaker driver or wave output are blocked with warnings.
+    let nw_loud: Vec<str> = Vec.new<str>()
+    let merged_null_loud: Vec<str> = mc_driver_merge_spawn_env(
+        [],
+        [
+            launcher.EnvVar { key: "ALSOFT_DRIVERS", value: "wasapi" },
+            launcher.EnvVar { key: "ALSOFT_WAVE_OUT", value: "sneaky.wav" },
+        ],
+        null_audio.view_of(),
+        mut nw_loud,
+    )
+    assert nw_loud.len() == 2u64
+    assert str_vec_contains(merged_null_loud, "ALSOFT_DRIVERS=null")
+    assert md_test_count_env_key_ci(merged_null_loud.view_of(), "ALSOFT_WAVE_OUT") == 0u64
+
+    // Empty audio_env still fails closed to ALSOFT_DRIVERS=null.
+    let nw_empty: Vec<str> = Vec.new<str>()
+    let merged_empty: Vec<str> = mc_driver_merge_spawn_env(
+        [launcher.EnvVar { key: "ALSOFT_DRIVERS", value: "wasapi" }],
+        [launcher.EnvVar { key: "ALSOFT_DRIVERS", value: "pulse" }],
+        [],
+        mut nw_empty,
+    )
+    assert str_vec_contains(merged_empty, "ALSOFT_DRIVERS=null")
+    assert nw_empty.len() == 1u64
+
+    // Dry-run integration: scenario with env.ALSOFT_DRIVERS=null, soundCategory_master:0, /record routes, and relaunch.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        let tmp: str = pjoin(std.sys.temp_dir(), "marrow-md-audio-${std.sys.Clock.now()}")
+        let tmp_cleanup: str = tmp.clone()
+        defer fs_remove_tree_quiet(tmp_cleanup)
+        assert fs_mkdir_all(tmp)
+        let fake_prism: str = pjoin(tmp, "prism")
+        let sc_path: str = pjoin(tmp, "rec_audio.json")
+        let sc_json: str = "{\"id\":\"rec_audio\",\"mc_versions\":[\"26.4.1\"],\"env\":{\"ALSOFT_DRIVERS\":\"null\"},\"options\":{\"soundCategory_master\":0,\"soundCategory_music\":0},\"preamble\":[{\"method\":\"GET\",\"path\":\"/record/status\"}],\"steps\":[{\"method\":\"POST\",\"path\":\"/record/start\",\"body\":{\"width\":1280,\"height\":720,\"fps\":15,\"codec\":\"mp4\",\"out_path\":\"demo.mp4\",\"stage\":\"final\"},\"expect_status\":200},{\"method\":\"POST\",\"path\":\"/record/stop\",\"body\":{},\"expect_status\":200}],\"relaunch\":true,\"reload_steps\":[{\"method\":\"POST\",\"path\":\"/record/stop\"}],\"assertions\":[]}"
+        assert fs_write_text(sc_path, sc_json)
+
+        let wav_path: str = pjoin(tmp, "audio.wav")
+        let o_wav: McDriverOptions = mc_driver_default_options()
+        o_wav.prism_dir = fake_prism.clone()
+        o_wav.dry_run = true
+        o_wav.audio_wav = wav_path.clone()
+        o_wav.scenario_paths = [sc_path.clone()]
+        let w_wav: Vec<str> = Vec.new<str>()
+        match md_run_mc_driver_with_warnings(o_wav, ".", mut w_wav) {
+            .Ok((_rows, plans)) => {
+                assert plans.len() == 1u64
+                let p: McDriverLaunchSpec = plans[0u64]
+                assert p.audio_mode == "wave"
+                assert p.audio_env.len() == 3u64
+                assert p.audio_env[0u64].key == "ALSOFT_DRIVERS" && p.audio_env[0u64].value == "wave"
+                assert p.audio_env[1u64].key == "ALSOFT_WAVE_OUT" && p.audio_env[1u64].value == resolve_abs_path(wav_path)
+                assert p.audio_env[2u64].key == "ALSOFT_CONF" && p.audio_env[2u64].value == resolve_abs_path(pjoin(p.game_dir, "alsoft.ini"))
+                assert p.options_txt.contains("soundCategory_master:1.0\n")
+                assert p.options_txt.contains("soundCategory_music:0.0\n")
+                let spawn_env: Vec<str> = md_build_spawn_env(p.scenario_env.view_of(), p.audio_env.view_of())
+                assert str_vec_contains(spawn_env, "ALSOFT_DRIVERS=wave")
+                assert str_vec_contains(spawn_env, "ALSOFT_WAVE_OUT=${resolve_abs_path(wav_path)}")
+                assert md_test_count_env_key_ci(spawn_env.view_of(), "ALSOFT_DRIVERS") == 1u64
+            },
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        let joined_wav_w: str = bab_join_str(w_wav, "\n")
+        assert joined_wav_w.contains("ALSOFT_DRIVERS=null")
+        assert joined_wav_w.contains("soundCategory_master")
+
+        let o_silent: McDriverOptions = mc_driver_default_options()
+        o_silent.prism_dir = fake_prism.clone()
+        o_silent.dry_run = true
+        o_silent.scenario_paths = [sc_path.clone()]
+        let w_silent: Vec<str> = Vec.new<str>()
+        match md_run_mc_driver_with_warnings(o_silent, ".", mut w_silent) {
+            .Ok((_rows, plans)) => {
+                assert plans.len() == 1u64
+                let p: McDriverLaunchSpec = plans[0u64]
+                assert p.audio_mode == "null"
+                assert p.audio_env.len() == 1u64
+                assert p.audio_env[0u64].key == "ALSOFT_DRIVERS" && p.audio_env[0u64].value == "null"
+                assert p.options_txt.contains("soundCategory_master:0.0\n")
+                assert p.options_txt.contains("soundCategory_music:0.0\n")
+                let spawn_env: Vec<str> = md_build_spawn_env(p.scenario_env.view_of(), p.audio_env.view_of())
+                assert str_vec_contains(spawn_env, "ALSOFT_DRIVERS=null")
+                assert md_test_count_env_key_ci(spawn_env.view_of(), "ALSOFT_WAVE_OUT") == 0u64
+                assert md_test_count_env_key_ci(spawn_env.view_of(), "ALSOFT_CONF") == 0u64
+            },
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        assert w_silent.len() == 0u64
+    }
+}
+
+test "cli_mc_driver_relaunch_audio_wav_preserves_launch_1" {
+    assert mc_driver_relaunch_audio_wav_path("", 1u32) == ""
+    assert mc_driver_relaunch_audio_wav_path("audio.wav", 0u32) == "audio.wav"
+    assert mc_driver_relaunch_audio_wav_path("audio.wav", 1u32) == "audio-relaunch1.wav"
+    assert mc_driver_relaunch_audio_wav_path("audio.wav", 2u32) == "audio-relaunch2.wav"
+    assert mc_driver_relaunch_audio_wav_path("dir/sub/clip.WAV", 1u32) == "dir/sub/clip-relaunch1.WAV"
+    assert mc_driver_relaunch_audio_wav_path("dir\\my.sub\\a.b.wav", 1u32) == "dir\\my.sub\\a.b-relaunch1.wav"
+    assert mc_driver_relaunch_audio_wav_path("dir.v1/audio", 1u32) == "dir.v1/audio-relaunch1"
+    assert mc_driver_relaunch_audio_wav_path("dir/.hidden", 1u32) == "dir/.hidden-relaunch1"
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp: str = pjoin(std.sys.temp_dir(), "marrow-md-relwav-${std.sys.Clock.now()}")
+        let tmp_cleanup: str = tmp.clone()
+        defer fs_remove_tree_quiet(tmp_cleanup)
+        let gd: str = pjoin(tmp, "gd")
+        assert fs_mkdir_all(gd)
+        let wav_in: str = pjoin(pjoin(tmp, "out"), "audio.wav")
+
+        let env1: Vec<launcher.EnvVar> = match md_stage_audio_wav_for_launch(wav_in, gd, 0u32) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        assert env1.len() == 3u64
+        let wav1: str = env1[1u64].value.clone()
+        let ini1: str = env1[2u64].value.clone()
+        assert env1[0u64].key == "ALSOFT_DRIVERS" && env1[0u64].value == "wave"
+        assert wav1 == resolve_abs_path(wav_in)
+        assert ini1 == resolve_abs_path(pjoin(gd, "alsoft.ini"))
+        let .Some(ini1_before) = fs_read_text(ini1) else { assert false; return }
+        assert ini1_before.contains("file = ${wav1.replace("\\", "/")}\n")
+
+        // Simulate launch 1 writing its recorded WAV.
+        assert fs_write_text(wav1, "LAUNCH1_WAV_BYTES")
+
+        // Stage launch 2 (relaunch 1): distinct WAV and INI, launch 1 artifacts untouched.
+        let env2: Vec<launcher.EnvVar> = match md_stage_audio_wav_for_launch(wav_in, gd, 1u32) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        assert env2.len() == 3u64
+        let wav2: str = env2[1u64].value.clone()
+        let ini2: str = env2[2u64].value.clone()
+        assert env2[0u64].key == "ALSOFT_DRIVERS" && env2[0u64].value == "wave"
+        assert wav2 != wav1
+        assert wav2 == mc_driver_relaunch_audio_wav_path(wav1, 1u32)
+        assert wav2.ends_with("audio-relaunch1.wav")
+        assert ini2 != ini1
+        assert ini2 == resolve_abs_path(pjoin(gd, "alsoft-relaunch1.ini"))
+        let .Some(ini2_txt) = fs_read_text(ini2) else { assert false; return }
+        assert ini2_txt.contains("file = ${wav2.replace("\\", "/")}\n")
+
+        // Simulate launch 2 writing to its ALSOFT_WAVE_OUT and verify launch 1's WAV survives.
+        assert fs_write_text(wav2, "LAUNCH2_WAV_BYTES")
+        assert fs_read_text(wav1) == .Some("LAUNCH1_WAV_BYTES")
+        assert fs_read_text(wav2) == .Some("LAUNCH2_WAV_BYTES")
+        assert fs_read_text(ini1) == .Some(ini1_before)
+
+        // Relaunch spawn env still overrides scenario ALSOFT_DRIVERS=null.
+        let spawn2: Vec<str> = md_build_spawn_env(
+            [launcher.EnvVar { key: "ALSOFT_DRIVERS", value: "null" }],
+            env2.view_of(),
+        )
+        assert str_vec_contains(spawn2, "ALSOFT_DRIVERS=wave")
+        assert str_vec_contains(spawn2, "ALSOFT_WAVE_OUT=${wav2}")
+        assert str_vec_contains(spawn2, "ALSOFT_CONF=${ini2}")
+        assert md_test_count_env_key_ci(spawn2.view_of(), "ALSOFT_DRIVERS") == 1u64
+
+        // Without --audio-wav, relaunch stays ALSOFT_DRIVERS=null and writes no INI.
+        let gd_silent: str = pjoin(tmp, "gd_silent")
+        assert fs_mkdir_all(gd_silent)
+        let env_s: Vec<launcher.EnvVar> = match md_stage_audio_wav_for_launch("", gd_silent, 1u32) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        assert env_s.len() == 1u64
+        assert env_s[0u64].key == "ALSOFT_DRIVERS" && env_s[0u64].value == "null"
+        assert !fs_exists(pjoin(gd_silent, "alsoft.ini"))
+        assert !fs_exists(pjoin(gd_silent, "alsoft-relaunch1.ini"))
+    }
+}

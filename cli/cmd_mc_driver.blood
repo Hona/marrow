@@ -173,6 +173,8 @@ pub struct McDriverScenarioExtra {
     pub world_cheats: Option<bool>
     /// Validated `options.txt` overrides parsed from the scenario `options` object.
     pub options: Vec<McDriverOptionEntry>
+    /// Validated environment entries parsed from the scenario `env` object.
+    pub env: Vec<launcher.EnvVar>
     /// Non-fatal warnings collected while parsing lifecycle metadata (for example unknown `world.*` keys).
     pub warnings: Vec<str>
 }
@@ -235,8 +237,10 @@ pub struct McDriverLaunchSpec {
     pub jvm_args: Vec<str>
     /// Ordered Minecraft client arguments following `main_class`.
     pub game_args: Vec<str>
-    /// OpenAL Soft audio environment overrides (`ALSOFT_DRIVERS`, optional `ALSOFT_WAVE_OUT`).
+    /// OpenAL Soft audio environment overrides (`ALSOFT_DRIVERS`, optional `ALSOFT_WAVE_OUT`, optional `ALSOFT_CONF`).
     pub audio_env: Vec<launcher.EnvVar>
+    /// Validated scenario `env` entries checked for precedence against `audio_env`.
+    pub scenario_env: Vec<launcher.EnvVar>
     /// Active audio mode (`"null"` or `"wave"`).
     pub audio_mode: str
     /// Deterministic LF-terminated `options.txt` contents.
@@ -706,8 +710,10 @@ priv fn md_sort_options_by_key(mut entries: Vec<McDriverOptionEntry>) {
 /// `key:` lines, and new keys are appended in sorted-key order. Enforces
 /// `narrator:0`, `tutorialStep:none`, and (when `capture_audio` is `false`)
 /// `soundCategory_master:0.0`, recording a warning whenever an override tries to
-/// change a locked headless-safety key. Rejects empty keys, `:` in keys, and
-/// ASCII control bytes in keys or values.
+/// change a locked headless-safety key. When `capture_audio` is `true`, ignores
+/// a silent `soundCategory_master:0.0` override with a warning so `--audio-wav`
+/// keeps `1.0` (explicit non-zero values remain honored). Rejects empty keys,
+/// `:` in keys, and ASCII control bytes in keys or values.
 pub fn mc_driver_render_options_txt_with_overrides(
     version: str,
     capture_audio: bool,
@@ -748,12 +754,19 @@ pub fn mc_driver_render_options_txt_with_overrides(
         let v: str = overrides[oi].value.clone()
         md_validate_option_key(k)?
         md_validate_option_value(k, v)?
-        if k == "soundCategory_master" && !capture_audio {
-            if parse_f64_opt(v) != .Some(0.0f64) {
-                warnings_out.push("ignoring scenario option 'soundCategory_master=${v}': locked to 0.0 for silent headless audio (pass --audio-wav to record)")
+        if k == "soundCategory_master" {
+            if !capture_audio {
+                if parse_f64_opt(v) != .Some(0.0f64) {
+                    warnings_out.push("ignoring scenario option 'soundCategory_master=${v}': locked to 0.0 for silent headless audio (pass --audio-wav to record)")
+                }
+                oi += 1u64
+                continue
             }
-            oi += 1u64
-            continue
+            if parse_f64_opt(v) == .Some(0.0f64) {
+                warnings_out.push("ignoring scenario option 'soundCategory_master=${v}': keeping 1.0 for --audio-wav capture")
+                oi += 1u64
+                continue
+            }
         }
         if k == "narrator" {
             if v != "0" {
@@ -856,6 +869,43 @@ pub fn mc_driver_audio_env_with_conf(audio_wav: str, conf_path: str) -> Result<V
         .Ok(launcher.wave_audio_env_with_conf(audio_wav, conf_path)?)
     } catch {
         e => .Err("failed to build audio environment: ${format_launcher_err(e)}"),
+    }
+}
+
+/// Returns the WAV output path for a given relaunch index (`0` returns `audio_wav`
+/// unchanged; `N >= 1` inserts `-relaunch<N>` before the final extension of the
+/// basename, or appends `-relaunch<N>` when the basename has no extension).
+pub fn mc_driver_relaunch_audio_wav_path(audio_wav: str, relaunch_index: u32) -> str {
+    if audio_wav.len() == 0u64 || relaunch_index == 0u32 {
+        return audio_wav.clone()
+    }
+    let raw: [u8] = audio_wav
+    let n: u64 = raw.len()
+    let base_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == '/' || b == '\\' {
+            base_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let last_dot: Option<u64> = .None
+    let j: u64 = base_start + 1u64
+    while j < n {
+        if raw[j] == '.' {
+            last_dot = .Some(j)
+        }
+        j += 1u64
+    }
+    let suffix: str = "-relaunch${relaunch_index}"
+    match last_dot {
+        .Some(dot) => {
+            let stem: str = slice_to_str_lossy(raw[0u64..dot])
+            let ext: str = slice_to_str_lossy(raw[dot..n])
+            "${stem}${suffix}${ext}"
+        },
+        .None => "${audio_wav}${suffix}",
     }
 }
 
@@ -1108,20 +1158,20 @@ priv fn md_format_scenario_option(key: str, val_cur: std.json.Cursor) -> Result<
         }
         return .Err("options.renderClouds: expected \"false\", \"fast\", or \"true\" (or boolean)")
     }
-    if key == "soundCategory_master" {
+    if key == "soundCategory_master" || key == "soundCategory_music" {
         if kind != .Number {
-            return .Err("options.soundCategory_master: expected number in 0.0..=1.0")
+            return .Err("options.${key}: expected number in 0.0..=1.0")
         }
         let raw_num: str = slice_to_str_lossy(try {
             val_cur.raw()?
         } catch {
-            std.json.Bad { .. } => return .Err("options.soundCategory_master: malformed number"),
+            std.json.Bad { .. } => return .Err("options.${key}: malformed number"),
         }).trim()
         let .Some(v) = parse_f64_opt(raw_num) else {
-            return .Err("options.soundCategory_master: expected finite number in 0.0..=1.0")
+            return .Err("options.${key}: expected finite number in 0.0..=1.0")
         }
         if v < 0.0f64 || v > 1.0f64 {
-            return .Err("options.soundCategory_master: value ${raw_num} out of range (expected 0.0..=1.0)")
+            return .Err("options.${key}: value ${raw_num} out of range (expected 0.0..=1.0)")
         }
         return .Ok(md_format_options_double(v))
     }
@@ -1201,6 +1251,109 @@ priv fn md_parse_scenario_options(root: std.json.Cursor) -> Result<Vec<McDriverO
     .Ok(move out)
 }
 
+priv fn md_find_env_var_ci(items: [launcher.EnvVar], key: str) -> Option<u64> {
+    let want: str = ascii_lower_str(key)
+    let i: u64 = 0u64
+    while i < items.len() {
+        if ascii_lower_str(items[i].key) == want {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn md_upsert_env_var_ci(mut items: Vec<launcher.EnvVar>, key: str, value: str) {
+    if md_find_env_var_ci(items.view_of(), key) is .Some(idx) {
+        items[idx].key = key.clone()
+        items[idx].value = value.clone()
+    } else {
+        items.push(launcher.EnvVar { key: key.clone(), value: value.clone() })
+    }
+}
+
+priv fn md_validate_env_key(key: str) -> Result<(), str> {
+    let n: u64 = key.len()
+    if n == 0u64 {
+        return .Err("env contains an empty key")
+    }
+    if n > MC_DRIVER_MAX_OPTION_KEY_LEN {
+        return .Err("env key exceeds ${MC_DRIVER_MAX_OPTION_KEY_LEN} bytes")
+    }
+    if md_has_ascii_control(key) {
+        return .Err("env key contains a forbidden control byte (CR, LF, NUL, or ASCII control)")
+    }
+    if md_has_utf8_bom(key) {
+        return .Err("env key contains a forbidden UTF-8 BOM")
+    }
+    if key.byte(0u64) == ' ' || key.byte(n - 1u64) == ' ' {
+        return .Err("env key '${key}' must not have leading or trailing spaces")
+    }
+    if key.contains("=") {
+        return .Err("env key '${key}' must not contain '='")
+    }
+    .Ok(())
+}
+
+priv fn md_parse_scenario_env(root: std.json.Cursor) -> Result<Vec<launcher.EnvVar>, str> {
+    let out: Vec<launcher.EnvVar> = Vec.new<launcher.EnvVar>()
+    let eo: Option<std.json.Cursor> = try {
+        root.opt_field("env")?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON reading 'env'"),
+    }
+    let .Some(ec) = eo else {
+        return .Ok(move out)
+    }
+    let ekind: std.json.Kind = try {
+        ec.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed value for 'env'"),
+    }
+    if ekind == .Null {
+        return .Ok(move out)
+    }
+    if ekind != .Object {
+        return .Err("'env' must be a JSON object")
+    }
+    let it: std.json.Cursor = ec
+    while true {
+        let fo: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed entry in 'env'"),
+        }
+        let .Some(f) = fo else { break }
+        let key: str = try {
+            f.key_str()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed key in 'env'"),
+        }
+        md_validate_env_key(key)?
+        let vk: std.json.Kind = try {
+            f.value.kind()?
+        } catch {
+            std.json.Bad { .. } => return .Err("env.${key}: malformed value"),
+        }
+        if vk != .Str {
+            return .Err("env.${key}: expected string")
+        }
+        let val: str = try {
+            f.value.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .Err("env.${key}: malformed string"),
+        }
+        if val.len() > MC_DRIVER_MAX_OPTION_VAL_LEN {
+            return .Err("env.${key}: value exceeds ${MC_DRIVER_MAX_OPTION_VAL_LEN} bytes")
+        }
+        if md_has_ascii_control(val) {
+            return .Err("env.${key}: value contains a forbidden control byte (CR, LF, NUL, or ASCII control)")
+        }
+        md_upsert_env_var_ci(mut out, key, val)
+    }
+    .Ok(move out)
+}
+
 priv fn md_parse_world_time(cur: std.json.Cursor) -> Result<str, str> {
     let kind: std.json.Kind = try {
         cur.kind()?
@@ -1252,11 +1405,11 @@ priv fn md_parse_world_time(cur: std.json.Cursor) -> Result<str, str> {
     .Err("world.time: expected non-negative integer tick (0..=${MC_DRIVER_MAX_WORLD_TIME_TICKS}) or one of: day, noon, night, midnight, sunrise, sunset")
 }
 
-/// Parses optional `preamble`, `relaunch`, `reload_steps`, `options`, and `world`
+/// Parses optional `preamble`, `relaunch`, `reload_steps`, `options`, `env`, and `world`
 /// metadata from a single scenario JSON document. Rejects unsafe `.msav` traversal
-/// paths, invalid `options` entries (including CR/LF/NUL or `:` in keys), and
-/// invalid `world.{time,weather,difficulty,mode,cheats}` values, and records a
-/// warning for any unrecognized `world.*` field.
+/// paths, invalid `options` or `env` entries (including CR/LF/NUL, `:` in option keys,
+/// or `=` in env keys), and invalid `world.{time,weather,difficulty,mode,cheats}` values,
+/// and records a warning for any unrecognized `world.*` field.
 pub fn mc_driver_parse_scenario_lifecycle(
     raw_json: str,
     golden_path: str,
@@ -1340,6 +1493,7 @@ pub fn mc_driver_parse_scenario_lifecycle(
     }
 
     let options: Vec<McDriverOptionEntry> = md_parse_scenario_options(root)?
+    let env: Vec<launcher.EnvVar> = md_parse_scenario_env(root)?
     let warnings: Vec<str> = Vec.new<str>()
 
     let world_name: str = ""
@@ -1471,6 +1625,7 @@ pub fn mc_driver_parse_scenario_lifecycle(
         world_mode: move world_mode
         world_cheats: world_cheats
         options: move options
+        env: move env
         warnings: move warnings
     })
 }
@@ -1898,6 +2053,7 @@ pub fn mc_driver_resolve_launch_plan(
         jvm_args: move jvm_args
         game_args: move game_args
         audio_env: move audio_env
+        scenario_env: Vec.new<launcher.EnvVar>()
         audio_mode: move audio_mode
         options_txt: move options_txt
         phases: Vec.new<str>()
@@ -1955,8 +2111,70 @@ priv fn md_env_remove_ci(mut items: Vec<BenchAbEnvEntry>, key: str) {
     items = move out
 }
 
-priv fn md_build_spawn_env(audio_env: Vec<launcher.EnvVar>) -> Vec<str> needs { std.sys.Env } {
-    let entries: Vec<BenchAbEnvEntry> = bab_current_process_env_entries()
+priv fn md_is_managed_audio_env_key(key: str) -> bool {
+    let lo: str = ascii_lower_str(key)
+    lo == "alsoft_drivers"
+        || lo == "alsoft_wave_out"
+        || lo == "alsoft_conf"
+        || lo == "marrow_capture_audio"
+}
+
+priv fn md_check_scenario_env(
+    scenario_env: [launcher.EnvVar],
+    audio_env: [launcher.EnvVar],
+    mut warnings_out: Vec<str>,
+) {
+    let eff_driver: str = match md_find_env_var_ci(audio_env, launcher.ALSOFT_DRIVERS_ENV) {
+        .Some(di) => audio_env[di].value.clone(),
+        .None => launcher.ALSOFT_DRIVER_NULL,
+    }
+    let capture_audio: bool = eff_driver == launcher.ALSOFT_DRIVER_WAVE
+    let i: u64 = 0u64
+    while i < scenario_env.len() {
+        let k: str = scenario_env[i].key.clone()
+        let v: str = scenario_env[i].value.clone()
+        if !md_is_managed_audio_env_key(k) {
+            warnings_out.push("ignoring unsupported scenario env '${k}': mc-driver does not forward arbitrary scenario env keys")
+        } else if ascii_lower_str(k) == "alsoft_drivers" {
+            if v != eff_driver {
+                if capture_audio {
+                    warnings_out.push("ignoring scenario env '${k}=${v}': overridden by --audio-wav (${launcher.ALSOFT_DRIVERS_ENV}=${eff_driver})")
+                } else {
+                    warnings_out.push("ignoring scenario env '${k}=${v}': locked to ${eff_driver} for silent headless audio (pass --audio-wav to record)")
+                }
+            }
+        } else {
+            match md_find_env_var_ci(audio_env, k) {
+                .Some(ai) => {
+                    if audio_env[ai].value != v {
+                        if capture_audio {
+                            warnings_out.push("ignoring scenario env '${k}=${v}': overridden by --audio-wav (${audio_env[ai].key}=${audio_env[ai].value})")
+                        } else {
+                            warnings_out.push("ignoring scenario env '${k}=${v}': locked to ${audio_env[ai].value} for silent headless audio (pass --audio-wav to record)")
+                        }
+                    }
+                },
+                .None => {
+                    if capture_audio {
+                        warnings_out.push("ignoring scenario env '${k}=${v}': managed by --audio-wav")
+                    } else {
+                        warnings_out.push("ignoring scenario env '${k}=${v}': cleared for silent headless audio (pass --audio-wav to record)")
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn md_merge_spawn_env_entries(
+    move entries_in: Vec<BenchAbEnvEntry>,
+    scenario_env: [launcher.EnvVar],
+    audio_env: [launcher.EnvVar],
+    mut warnings_out: Vec<str>,
+) -> Vec<str> {
+    let entries: Vec<BenchAbEnvEntry> = move entries_in
+    md_check_scenario_env(scenario_env, audio_env, mut warnings_out)
     md_env_remove_ci(mut entries, "MARROW_CAPTURE_AUDIO")
     md_env_remove_ci(mut entries, launcher.ALSOFT_CONF_ENV)
     md_env_remove_ci(mut entries, launcher.ALSOFT_WAVE_OUT_ENV)
@@ -1966,7 +2184,39 @@ priv fn md_build_spawn_env(audio_env: Vec<launcher.EnvVar>) -> Vec<str> needs { 
         bab_env_set(mut entries, audio_env[i].key, audio_env[i].value)
         i += 1u64
     }
+    if md_find_env_var_ci(audio_env, launcher.ALSOFT_DRIVERS_ENV) is .None {
+        bab_env_set(mut entries, launcher.ALSOFT_DRIVERS_ENV, launcher.ALSOFT_DRIVER_NULL)
+    }
     bab_env_entries_to_kv_strs(entries)
+}
+
+/// Builds the child `KEY=VALUE` environment from `base_env`, checking `scenario_env`
+/// and giving `audio_env` strict precedence over both inherited and scenario OpenAL
+/// Soft keys (`ALSOFT_DRIVERS`, `ALSOFT_WAVE_OUT`, `ALSOFT_CONF`, `MARROW_CAPTURE_AUDIO`).
+/// Fails closed to `ALSOFT_DRIVERS=null` when `audio_env` omits `ALSOFT_DRIVERS`, and
+/// ignores non-audio `scenario_env` keys with a warning.
+pub fn mc_driver_merge_spawn_env(
+    base_env: [launcher.EnvVar],
+    scenario_env: [launcher.EnvVar],
+    audio_env: [launcher.EnvVar],
+    mut warnings_out: Vec<str>,
+) -> Vec<str> {
+    let entries: Vec<BenchAbEnvEntry> = Vec.with_capacity<BenchAbEnvEntry>(base_env.len() + audio_env.len() + 1u64)
+    let i: u64 = 0u64
+    while i < base_env.len() {
+        entries.push(BenchAbEnvEntry {
+            key: base_env[i].key.clone()
+            value: base_env[i].value.clone()
+        })
+        i += 1u64
+    }
+    md_merge_spawn_env_entries(move entries, scenario_env, audio_env, mut warnings_out)
+}
+
+priv fn md_build_spawn_env(scenario_env: [launcher.EnvVar], audio_env: [launcher.EnvVar]) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<BenchAbEnvEntry> = bab_current_process_env_entries()
+    let ignored_warnings: Vec<str> = Vec.new<str>()
+    md_merge_spawn_env_entries(move entries, scenario_env, audio_env, mut ignored_warnings)
 }
 
 priv fn md_kill_process_tree(cpid: u64, self_pid: u64) needs { std.sys.Clock, std.sys.Process } {
@@ -2048,6 +2298,15 @@ priv fn md_spawn_minecraft(
     stdout_log: str,
     stderr_log: str,
 ) -> Result<std.sys.PipeChild, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    md_spawn_minecraft_with_audio(plan, plan.audio_env.view_of(), stdout_log, stderr_log)
+}
+
+priv fn md_spawn_minecraft_with_audio(
+    plan: McDriverLaunchSpec,
+    audio_env: [launcher.EnvVar],
+    stdout_log: str,
+    stderr_log: str,
+) -> Result<std.sys.PipeChild, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     fs_remove_quiet(control_json_path(plan.game_dir))
     let cp_sep: str = if is_win() { ";" } else { ":" }
     let argv: Vec<str> = Vec.with_capacity<str>(plan.jvm_args.len() + plan.game_args.len() + 3u64)
@@ -2067,7 +2326,7 @@ priv fn md_spawn_minecraft(
     let cmd: std.sys.Command = std.sys.command(plan.java_exe)
     cmd.args = move argv
     cmd.cwd = plan.game_dir.clone()
-    cmd.env = .Some(md_build_spawn_env(plan.audio_env))
+    cmd.env = .Some(md_build_spawn_env(plan.scenario_env.view_of(), audio_env))
     cmd.stdout = std.sys.Stream.File { path: stdout_log.clone() }
     cmd.stderr = std.sys.Stream.File { path: stderr_log.clone() }
     let ch_res: Result<std.sys.PipeChild, str> = try {
@@ -2395,19 +2654,7 @@ priv fn md_stage_gamedir(
     if !fs_write_text(pjoin(plan.game_dir, "options.txt"), plan.options_txt) {
         return .Err("failed to write options.txt in ${plan.game_dir}")
     }
-    if opts.audio_wav.len() > 0u64 {
-        let abs_wav: str = resolve_abs_path(opts.audio_wav)
-        let _mk_a: bool = fs_mkdir_all(pparent(abs_wav))
-        let ini_txt: str = try {
-            launcher.render_alsoft_wave_conf(abs_wav)?
-        } catch {
-            e => return .Err("failed to render OpenAL Soft wave config: ${format_launcher_err(e)}"),
-        }
-        let ini_path: str = pjoin(plan.game_dir, "alsoft.ini")
-        if !fs_write_text(ini_path, ini_txt) {
-            return .Err("failed to write alsoft.ini in ${plan.game_dir}")
-        }
-    }
+    let _staged_audio: Vec<launcher.EnvVar> = md_stage_audio_wav_for_launch(opts.audio_wav, plan.game_dir, 0u32)?
     if opts.world_dir.len() > 0u64 {
         if !fs_is_dir(opts.world_dir) {
             return .Err("world directory not found: ${opts.world_dir}")
@@ -2424,6 +2671,29 @@ priv fn md_stage_gamedir(
         bab_copy_world_read_only(opts.shaderpacks_dir, pjoin(plan.game_dir, "shaderpacks"))?
     }
     .Ok(())
+}
+
+priv fn md_stage_audio_wav_for_launch(
+    audio_wav: str,
+    game_dir: str,
+    relaunch_index: u32,
+) -> Result<Vec<launcher.EnvVar>, str> needs { std.sys.Fs } {
+    if audio_wav.len() == 0u64 {
+        return mc_driver_audio_env("")
+    }
+    let target_wav: str = mc_driver_relaunch_audio_wav_path(resolve_abs_path(audio_wav), relaunch_index)
+    let _mk_a: bool = fs_mkdir_all(pparent(target_wav))
+    let ini_txt: str = try {
+        launcher.render_alsoft_wave_conf(target_wav)?
+    } catch {
+        e => return .Err("failed to render OpenAL Soft wave config: ${format_launcher_err(e)}"),
+    }
+    let ini_name: str = if relaunch_index == 0u32 { "alsoft.ini" } else { "alsoft-relaunch${relaunch_index}.ini" }
+    let ini_path: str = resolve_abs_path(pjoin(game_dir, ini_name))
+    if !fs_write_text(ini_path, ini_txt) {
+        return .Err("failed to write ${ini_name} in ${game_dir}")
+    }
+    mc_driver_audio_env_with_conf(target_wav, ini_path)
 }
 
 priv fn md_capture_keyframe(
@@ -3577,7 +3847,10 @@ priv fn md_run_scenarios_live(
         st.logs_dirty = true
         st.events_dirty = true
         st.bench_dirty = true
-        let child2_res: Result<std.sys.PipeChild, str> = md_spawn_minecraft(plan, pjoin(plan.game_dir, "stdout_relaunch.log"), pjoin(plan.game_dir, "stderr_relaunch.log"))
+        let child2_res: Result<std.sys.PipeChild, str> = match md_stage_audio_wav_for_launch(opts.audio_wav, plan.game_dir, 1u32) {
+            .Ok(audio_env2) => md_spawn_minecraft_with_audio(plan, audio_env2.view_of(), pjoin(plan.game_dir, "stdout_relaunch.log"), pjoin(plan.game_dir, "stderr_relaunch.log")),
+            .Err(msg) => .Err(move msg),
+        }
         match move child2_res {
             .Ok(child2) => {
                 match md_wait_for_scenario_start(plan, child2.pid().to_u64(), opts.timeout_sec) {
@@ -3766,6 +4039,7 @@ priv fn md_run_single_version(
     let world_mode: str = ""
     let world_cheats: Option<bool> = .None
     let merged_options: Vec<McDriverOptionEntry> = Vec.new<McDriverOptionEntry>()
+    let merged_env: Vec<launcher.EnvVar> = Vec.new<launcher.EnvVar>()
     let scenario_warnings: Vec<str> = Vec.new<str>()
     let wi: u64 = 0u64
     while wi < items.len() {
@@ -3802,6 +4076,20 @@ priv fn md_run_single_version(
             }
             oi += 1u64
         }
+        let ei: u64 = 0u64
+        while ei < items[wi].extra.env.len() {
+            let ek: str = items[wi].extra.env[ei].key.clone()
+            let ev: str = items[wi].extra.env[ei].value.clone()
+            if md_find_env_var_ci(merged_env.view_of(), ek) is .Some(prev_idx) {
+                let prev_val: str = merged_env[prev_idx].value.clone()
+                if prev_val != ev {
+                    scenario_warnings.push("${items[wi].source}: env '${ek}=${ev}' differs from earlier scenario value '${prev_val}' in shared JVM run; keeping '${prev_val}'")
+                }
+            } else {
+                merged_env.push(launcher.EnvVar { key: move ek, value: move ev })
+            }
+            ei += 1u64
+        }
         wi += 1u64
     }
     if world_name.len() == 0u64 && opts.world_dir.len() > 0u64 {
@@ -3833,6 +4121,10 @@ priv fn md_run_single_version(
         game_dir: game_dir.clone()
         world_name: world_name.clone()
     })?
+    if merged_env.len() > 0u64 {
+        md_check_scenario_env(merged_env.view_of(), plan.audio_env.view_of(), mut scenario_warnings)
+        plan.scenario_env = move merged_env
+    }
     if merged_options.len() > 0u64 {
         let capture_audio: bool = opts.audio_wav.len() > 0u64
         plan.options_txt = mc_driver_render_options_txt_with_overrides(
