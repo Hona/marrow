@@ -3272,6 +3272,11 @@ priv fn sanitize_anchor(v: f32, limit: f32) -> f32 {
     }
 }
 
+/// Returns the active intersected clip rectangle of `ctx` in logical GUI pixels.
+pub fn current_clip_rect(ctx: UiContext) -> marrow.Rect {
+    effective_clip(ctx)
+}
+
 priv fn effective_clip(ctx: UiContext) -> marrow.Rect {
     if ctx.clip_empty_depth != 0u16 {
         return marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }

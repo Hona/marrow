@@ -2971,6 +2971,19 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         }
         bmod_call_u32_or(ctx, abi_vtable.SVC_UI, OP_UI_COMPONENT_INTERN_CLIENT, mcp1, META_ID_INVALID)
     }
+    fn entity(id: str, entity: ai.EntityId, type_hash: u64, r: Rect, scale: f32, yaw_deg: f32, pitch_deg: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+        let id_b: [u8] = id
+        if id_b.len() > UI_ENTITY_MAX_ID_BYTES || !ui_entity_args_valid(entity, type_hash, r, scale, yaw_deg, pitch_deg) {
+            return false
+        }
+        let buf: [u8; 176] = [0u8; 176]
+        let _ok: bool = encode_ui_entity_req_fixed(mut buf, entity, type_hash, r, scale, yaw_deg, pitch_deg, id_b.len().to_u32())
+        let i: u64 = 0u64
+        while i < id_b.len() { buf[UI_ENTITY_REQ_FIXED_BYTES + i] = id_b[i]; i += 1u64 }
+        let total: u64 = UI_ENTITY_REQ_FIXED_BYTES + id_b.len()
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_ENTITY, buf[0u64..total])
+    }
 }
 
 priv fn bmod_decode_player_tab_text(resp: [u8], mut text: [u8]) -> u32 {
@@ -3587,6 +3600,38 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
         let req: [u8; 1] = [if hidden { 1u8 } else { 0u8 }]
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_BLOCK_OUTLINE_HIDDEN, req)
+    }
+    fn world_item_draw(instances: [WorldItemInstance]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || instances.is_empty() { return 0u32 }
+        let n: u64 = if instances.len() > WORLD_ITEM_MAX_PER_FRAME.to_u64() { WORLD_ITEM_MAX_PER_FRAME.to_u64() } else { instances.len() }
+        let req: Vec<u8> = Vec.filled<u8>(4u64 + n * WORLD_ITEM_WIRE_BYTES, 0u8)
+        wire.put_u32_le(mut req.view_of_mut(), 0u64, n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            let _ok: bool = encode_world_item(mut req.view_of_mut(), 4u64 + i * WORLD_ITEM_WIRE_BYTES, instances[i])
+            i += 1u64
+        }
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_WORLD_ITEM_DRAW, req.view_of())
+    }
+    fn world_text_draw(cmds: [WorldTextCmd], utf8_pool: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || cmds.is_empty() || utf8_pool.is_empty() { return 0u32 }
+        if utf8_pool.len() > WORLD_TEXT_MAX_POOL_BYTES { return 0u32 }
+        let n: u64 = if cmds.len() > WORLD_TEXT_MAX_PER_FRAME.to_u64() { WORLD_TEXT_MAX_PER_FRAME.to_u64() } else { cmds.len() }
+        let cmds_bytes: u64 = n * WORLD_TEXT_WIRE_BYTES
+        let req: Vec<u8> = Vec.filled<u8>(8u64 + cmds_bytes + utf8_pool.len(), 0u8)
+        wire.put_u32_le(mut req.view_of_mut(), 0u64, n.to_u32())
+        wire.put_u32_le(mut req.view_of_mut(), 4u64, utf8_pool.len().to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            let _ok: bool = encode_world_text(mut req.view_of_mut(), 8u64 + i * WORLD_TEXT_WIRE_BYTES, cmds[i])
+            i += 1u64
+        }
+        let p: u64 = 0u64
+        while p < utf8_pool.len() {
+            req[8u64 + cmds_bytes + p] = utf8_pool[p]
+            p += 1u64
+        }
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_WORLD_TEXT_DRAW, req.view_of())
     }
 }
 

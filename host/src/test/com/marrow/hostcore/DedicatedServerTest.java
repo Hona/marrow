@@ -68,6 +68,7 @@ public final class DedicatedServerTest {
         "Mc264ScreenText",
         "Mc264SeamMask",
         "Mc264WorldIdentityClient",
+        "Mc264WorldItemText",
         "Passes",
         "RenderpearlBuiltinPipelines",
         "RenderpearlFrameAccel",

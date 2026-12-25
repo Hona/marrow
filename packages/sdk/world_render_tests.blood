@@ -1,0 +1,129 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn wr_t_item_rt(inst: WorldItemInstance) -> Option<WorldItemInstance> {
+    let buf: [u8; 72] = [0u8; 72]
+    if !encode_world_item(mut buf, 0u64, inst) { return .None }
+    decode_world_item(buf, 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wr_t_text_rt(cmd: WorldTextCmd, pool: [u8]) -> bool {
+    let buf: [u8; 64] = [0u8; 64]
+    if !encode_world_text(mut buf, 0u64, cmd) { return false }
+    let .Some(got) = decode_world_text(buf, 0u64) else { return false }
+    got == cmd && world_text_valid(got, pool)
+}
+
+test "world_item, world_text, and ui_entity codecs roundtrip and validate zero-alloc" {
+    let q: [f32; 4] = quat_from_euler_deg(90.0f32, 180.0f32, 0.0f32)
+    let inst: WorldItemInstance = WorldItemInstance {
+        item_hash: 0x1122_3344_5566_7788u64,
+        meta_id: 42u32,
+        display_ctx: ITEM_DISPLAY_GUI,
+        space: WORLD_ITEM_SPACE_FIRST_PERSON_MAIN_HAND,
+        block_light: 13u8,
+        sky_light: 7u8,
+        pos: [1000.25f64, 64.5f64, -2000.75f64],
+        quat: q,
+        scale: [0.5f32, 0.5f32, 0.01f32],
+        flags: WORLD_ITEM_FLAG_FLAT_LIGHT | WORLD_ITEM_FLAG_AUTO_LIGHT | WORLD_ITEM_FLAG_MIN_LIGHT | WORLD_ITEM_FLAG_DEPTH_BIAS,
+        pad: 0u16,
+    }
+    assert wr_t_item_rt(inst) == .Some(inst)
+
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let bad_zero: WorldItemInstance = inst; bad_zero.item_hash = 0u64
+    assert !world_item_valid(bad_zero)
+    let bad_meta: WorldItemInstance = inst; bad_meta.meta_id = 0xFFFF_FFFFu32
+    assert !world_item_valid(bad_meta)
+    let bad_ctx: WorldItemInstance = inst; bad_ctx.display_ctx = 10u8
+    assert !world_item_valid(bad_ctx)
+    let bad_sp: WorldItemInstance = inst; bad_sp.space = 3u8
+    assert !world_item_valid(bad_sp)
+    let bad_q: WorldItemInstance = inst; bad_q.quat = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert !world_item_valid(bad_q)
+    let bad_s: WorldItemInstance = inst; bad_s.scale[2u64] = 0.0f32
+    assert !world_item_valid(bad_s)
+    let bad_sn: WorldItemInstance = inst; bad_sn.scale[0u64] = nan
+    assert !world_item_valid(bad_sn)
+    let bad_fl: WorldItemInstance = inst; bad_fl.flags = 0x8000u16
+    assert !world_item_valid(bad_fl)
+
+    let pool: [u8] = "12.5K"
+    let tc: WorldTextCmd = WorldTextCmd {
+        pos: [1.5f64, 65.2f64, 4.99f64],
+        quat: [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        scale: 0.015625f32,
+        rgba: 0xFFFF_FFFFu32,
+        bg_rgba: 0x0000_0080u32,
+        text_off: 0u32,
+        text_len: 5u16,
+        block_light: 15u8,
+        sky_light: 12u8,
+        flags: WORLD_TEXT_ALIGN_CENTER | WORLD_TEXT_FLAG_SHADOW | WORLD_TEXT_FLAG_POLYGON_OFFSET | WORLD_TEXT_FLAG_VCENTER,
+        pad: 0u16,
+    }
+    assert wr_t_text_rt(tc, pool)
+
+    let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+    let tc_u: WorldTextCmd = tc; tc_u.text_len = 2u16
+    assert !world_text_valid(tc_u, bad_utf8)
+    let tc_oob: WorldTextCmd = tc; tc_oob.text_off = 3u32; tc_oob.text_len = 4u16
+    assert !world_text_valid(tc_oob, pool)
+    let tc_al: WorldTextCmd = tc; tc_al.flags = 3u16
+    assert !world_text_valid(tc_al, pool)
+    let tc_sc: WorldTextCmd = tc; tc_sc.scale = -0.1f32
+    assert !world_text_valid(tc_sc, pool)
+
+    // Ui.entity request roundtrip.
+    let req: [u8; 53] = [0u8; 53]
+    let r: Rect = Rect { x: 10.0f32, y: 12.0f32, w: 25.0f32, h: 25.0f32 }
+    assert encode_ui_entity_req_fixed(mut req, ai.EntityId { bits: (1u64 << 32u64) | 7u64 }, 0xABCDu64, r, 0.0f32, 35.0f32, -10.0f32, 5u32)
+    let idb: [u8] = "probe"
+    let i: u64 = 0u64
+    while i < 5u64 { req[48u64 + i] = idb[i]; i += 1u64 }
+    let .Some((e, th, gr, sc, yaw, pitch)) = decode_ui_entity_req(req) else { assert false; return }
+    assert e.bits == ((1u64 << 32u64) | 7u64) && th == 0xABCDu64
+    assert gr.w == 25.0f32 && sc == 0.0f32 && yaw == 35.0f32 && pitch == -10.0f32
+    assert !ui_entity_args_valid(ai.ENTITY_NULL, 0u64, r, 10.0f32, 0.0f32, 0.0f32)
+    assert !ui_entity_args_valid(ai.ENTITY_NULL, 1u64, Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 10.0f32 }, 10.0f32, 0.0f32, 0.0f32)
+    assert !ui_entity_args_valid(ai.ENTITY_NULL, 1u64, r, -1.0f32, 0.0f32, 0.0f32)
+    assert !ui_entity_args_valid(ai.ENTITY_NULL, 1u64, r, 10.0f32, nan, 0.0f32)
+}
+
+test "SimHost records world_item_draw, world_text_draw, and Ui.entity and clears on sim_advance_frame" {
+    let sh = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move sh)
+
+    provide { SimHost(sh) } {
+        let ok_i: WorldItemInstance = WorldItemInstance.at(0xBEEFu64, 1.0f64, 65.0f64, 2.0f64)
+        let bad_i: WorldItemInstance = WorldItemInstance.at(0u64, 1.0f64, 65.0f64, 2.0f64)
+        assert Gpu.world_item_draw([ok_i, bad_i]) == 1u32
+
+        let tb: WorldTextBuilder = WorldTextBuilder.new()
+        assert WorldTextBuilder.push(mut tb, "64", [1.0f64, 65.0f64, 2.0f64], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 0.015f32, 0xFFFF_FFFFu32, WORLD_TEXT_ALIGN_CENTER | WORLD_TEXT_FLAG_SHADOW, 15u8, 15u8)
+        assert Gpu.world_text_draw(tb.cmds.view_of(), tb.pool.view_of()) == 1u32
+
+        let r: Rect = Rect { x: 4.0f32, y: 4.0f32, w: 25.0f32, h: 25.0f32 }
+        assert Ui.entity("top_ent", ai.ENTITY_NULL, 0xCAFEu64, r, 12.0f32, 30.0f32, 10.0f32)
+        assert !Ui.entity("bad_ent", ai.ENTITY_NULL, 0u64, r, 12.0f32, 0.0f32, 0.0f32)
+    }
+
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.world_item_draws.len() == 1u64
+        assert st.world_item_draws[0u64].item_hash == 0xBEEFu64
+        assert st.world_text_draws.len() == 1u64
+        assert st.world_text_draws[0u64].text == "64"
+        assert st.ui_entity_draws.len() == 1u64
+        assert st.ui_entity_draws[0u64].id == "top_ent"
+        assert st.ui_entity_draws[0u64].type_hash == 0xCAFEu64
+    })
+
+    sim_advance_frame(sh)
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.world_item_draws.is_empty()
+        assert st.world_text_draws.is_empty()
+        assert st.ui_entity_draws.is_empty()
+    })
+}

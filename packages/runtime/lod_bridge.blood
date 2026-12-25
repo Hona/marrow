@@ -165,6 +165,8 @@ pub struct LodBridgeState {
     pub pending_seam_sync: bool
     /// Per-slot camera/FOV/smooth-camera/hand/outline overrides and `MGM1_OP_CAMERA_STATE` mirror.
     pub cam: CameraBridgeState
+    /// Per-frame budget counters for `world_item_draw`, `world_text_draw`, and `Ui.entity`.
+    pub wr_budget: WorldRenderBudget
 }
 
 /// Creates an empty `LodBridgeState` with zero heap allocations.
@@ -203,6 +205,7 @@ pub fn rt_lod_state_new() -> LodBridgeState {
         seam_sent_active: false,
         pending_seam_sync: false,
         cam: rt_cam_state_new(),
+        wr_budget: rt_world_render_budget_new(),
     }
 }
 

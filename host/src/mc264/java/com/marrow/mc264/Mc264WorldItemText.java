@@ -1,0 +1,758 @@
+package com.marrow.mc264;
+
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.WorldRenderCodec;
+import com.marrow.hostcore.WorldRenderCodec.UiEntity;
+import com.marrow.hostcore.WorldRenderCodec.WorldItem;
+import com.marrow.hostcore.WorldRenderCodec.WorldText;
+import com.marrow.hostcore.Xxh64;
+import com.mojang.blaze3d.ProjectionType;
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.platform.Lighting;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.renderpearl.api.commands.CommandEncoder;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.device.GpuDevice;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.function.LongFunction;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.render.GuiRenderer;
+import net.minecraft.client.gui.render.pip.GuiEntityRenderer;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.ProjectionMatrixBuffer;
+import net.minecraft.client.renderer.RenderPassLayouts;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.SubmitNodeStorage;
+import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
+import net.minecraft.client.renderer.entity.state.BoatRenderState;
+import net.minecraft.client.renderer.entity.state.EntityRenderState;
+import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
+import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
+import net.minecraft.client.renderer.item.ItemModelResolver;
+import net.minecraft.client.renderer.item.ItemStackRenderState;
+import net.minecraft.client.renderer.state.gui.GuiRenderState;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.FormattedCharSequence;
+import net.minecraft.util.LightCoordsUtil;
+import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.item.ItemDisplayContext;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4f;
+import org.joml.Matrix4fStack;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
+
+/**
+ * Client-only renderer for {@code Gpu.world_item_draw} (in-world and first-person held-item
+ * sub-items), {@code Gpu.world_text_draw} (crisp Minecraft-font 3D text), and {@code Ui.entity}
+ * (3D entity model preview in HUD/GUI) on standalone vanilla Minecraft {@code 26.4.1}.
+ *
+ * <p>Uses Renderpearl / {@link FeatureRenderDispatcher} and {@link GuiGraphicsExtractor#entity}
+ * exclusively (zero OpenGL paths). All queues are strictly bounded per frame and cleared at
+ * {@link #endFrame()}, level change, disconnect, and shutdown.
+ */
+public final class Mc264WorldItemText implements AutoCloseable {
+    /** Resolves {@code (itemHash, metaId)} into a display {@link ItemStack} (never throws). */
+    @FunctionalInterface
+    public interface StackResolver {
+        ItemStack resolve(long itemHash, int metaId);
+    }
+
+    private record StackKey(long itemHash, int metaId) {}
+
+    private static final int STACK_CACHE_MAX = 1024;
+    private static final int PREVIEW_ENTITY_CACHE_MAX = 32;
+    private static final int MAX_PIP_GUI_DIM = 512;
+    private static final double DEPTH_BIAS_BLOCKS = 0.002;
+
+    private final StackResolver stackResolver;
+    private final LongFunction<Entity> liveEntityResolver;
+
+    private final ArrayList<WorldItem> worldItems = new ArrayList<>();
+    private final ArrayList<WorldItem> mainHandItems = new ArrayList<>();
+    private final ArrayList<WorldItem> offHandItems = new ArrayList<>();
+    private final ArrayList<WorldText> worldTexts = new ArrayList<>();
+    private final ArrayList<UiEntity> uiEntities = new ArrayList<>();
+
+    // Reusable render-thread buffers (no per-frame SubmitNodeStorage/PoseStack churn).
+    private SubmitNodeStorage levelNodes;
+    private SubmitNodeStorage flatNodes;
+    private SubmitNodeStorage gui3dNodes;
+    private final ArrayList<ItemStackRenderState> itemStatePool = new ArrayList<>();
+    private int itemStateCursor;
+    private PoseStack poseStack;
+    private final Quaternionf quatScratch = new Quaternionf();
+    private BlockPos.MutableBlockPos posScratch;
+    private ProjectionMatrixBuffer worldProjBuf;
+
+    // Dedicated post-ui48 GuiRenderer for Ui.entity so 3D previews sit above ui48 panels.
+    private GuiRenderState entityGuiState;
+    private GuiRenderer entityGuiRenderer;
+    private FeatureRenderDispatcher boundFrd;
+    private EntityRenderDispatcher boundErd;
+
+    private final Map<StackKey, ItemStack> stackCache = new LinkedHashMap<>(128, 0.75f, true) {
+        private static final long serialVersionUID = 1L;
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<StackKey, ItemStack> eldest) {
+            return size() > STACK_CACHE_MAX;
+        }
+    };
+    private final Map<Long, Entity> previewEntities = new LinkedHashMap<>(16, 0.75f, true) {
+        private static final long serialVersionUID = 1L;
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, Entity> eldest) {
+            return size() > PREVIEW_ENTITY_CACHE_MAX;
+        }
+    };
+    private ClientLevel previewEntityLevel;
+    private final HashMap<Long, EntityType<?>> entityTypeByHash = new HashMap<>();
+    private int indexedEntityTypeCount = -1;
+    private boolean warnedWorldFail;
+    private boolean warnedEntityFail;
+
+    public Mc264WorldItemText(StackResolver stackResolver, LongFunction<Entity> liveEntityResolver) {
+        this.stackResolver = stackResolver;
+        this.liveEntityResolver = liveEntityResolver;
+    }
+
+    /** Returns {@code true} when at least one {@code Ui.entity} preview is queued for post-GUI flush. */
+    public boolean hasPendingUiEntities() {
+        return !uiEntities.isEmpty();
+    }
+
+    /** Returns the queued world-space item count (for tests). */
+    public int pendingWorldItemCount() {
+        return worldItems.size();
+    }
+
+    /** Returns the queued first-person hand sub-item count (for tests). */
+    public int pendingHandItemCount() {
+        return mainHandItems.size() + offHandItems.size();
+    }
+
+    /** Returns the queued world-space text count (for tests). */
+    public int pendingWorldTextCount() {
+        return worldTexts.size();
+    }
+
+    /** Returns the queued {@code Ui.entity} count (for tests). */
+    public int pendingUiEntityCount() {
+        return uiEntities.size();
+    }
+
+    /**
+     * Decodes a {@code CMD_MRHI_RESOURCE} packet ({@code 26..28}) immediately on the render thread
+     * so shared MRHI arena slices can be marked consumed right away.
+     */
+    public boolean applyResourcePacket(ByteBuffer bb) {
+        if (bb == null || bb.remaining() < WorldRenderCodec.HEADER_BYTES) {
+            return false;
+        }
+        int sub = bb.duplicate().order(ByteOrder.LITTLE_ENDIAN).getInt(bb.position());
+        if (sub == WorldRenderCodec.MRHI_RES_WORLD_ITEMS) {
+            return WorldRenderCodec.decodeWorldItems(bb, worldItems, mainHandItems, offHandItems) >= 0;
+        }
+        if (sub == WorldRenderCodec.MRHI_RES_WORLD_TEXT) {
+            return WorldRenderCodec.decodeWorldTexts(bb, worldTexts) >= 0;
+        }
+        if (sub == WorldRenderCodec.MRHI_RES_UI_ENTITY) {
+            UiEntity cmd = WorldRenderCodec.decodeUiEntity(bb);
+            if (cmd == null) return false;
+            if (uiEntities.size() < WorldRenderCodec.MAX_UI_ENTITIES_PER_FRAME) {
+                uiEntities.add(cmd);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** Maps a validated SDK {@code ITEM_DISPLAY_*} code to {@link ItemDisplayContext}. */
+    static ItemDisplayContext mapDisplayContext(int code) {
+        return switch (code) {
+            case 0 -> ItemDisplayContext.NONE;
+            case 1 -> ItemDisplayContext.THIRD_PERSON_LEFT_HAND;
+            case 2 -> ItemDisplayContext.THIRD_PERSON_RIGHT_HAND;
+            case 3 -> ItemDisplayContext.FIRST_PERSON_LEFT_HAND;
+            case 4 -> ItemDisplayContext.FIRST_PERSON_RIGHT_HAND;
+            case 5 -> ItemDisplayContext.HEAD;
+            case 6 -> ItemDisplayContext.GUI;
+            case 7 -> ItemDisplayContext.GROUND;
+            case 8 -> ItemDisplayContext.FIXED;
+            case 9 -> ItemDisplayContext.ON_SHELF;
+            default -> ItemDisplayContext.FIXED;
+        };
+    }
+
+    /** Computes auto-fit or explicit GUI-pixels-per-block scale for {@code Ui.entity}. */
+    public static float computeEntityScale(float requested, int boxW, int boxH, float bbWidth, float bbHeight) {
+        if (requested > 0.0f && Float.isFinite(requested)) {
+            return Math.min(requested, WorldRenderCodec.MAX_UI_ENTITY_SCALE);
+        }
+        float extent = Math.max(0.5f, Math.max(
+            Float.isFinite(bbWidth) ? bbWidth : 0.6f,
+            Float.isFinite(bbHeight) ? bbHeight : 1.8f));
+        float box = Math.max(1, Math.min(boxW, boxH));
+        return Math.max(1.0f, Math.min(WorldRenderCodec.MAX_UI_ENTITY_SCALE, (box * 0.62f) / extent));
+    }
+
+    /** Computes packed Minecraft light coords for an item or text command. */
+    static int resolvePackedLight(
+        ClientLevel level, BlockPos.MutableBlockPos scratch,
+        double x, double y, double z,
+        int blockLight, int skyLight,
+        boolean fullbright, boolean autoLight, boolean minLight
+    ) {
+        if (fullbright) {
+            return LightCoordsUtil.FULL_BRIGHT;
+        }
+        int bl = Math.max(0, Math.min(15, blockLight));
+        int sl = Math.max(0, Math.min(15, skyLight));
+        if (autoLight && level != null) {
+            scratch.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
+            int sb = level.getBrightness(LightLayer.BLOCK, scratch);
+            int ss = level.getBrightness(LightLayer.SKY, scratch);
+            if (minLight) {
+                bl = Math.max(bl, sb);
+                sl = Math.max(sl, ss);
+            } else {
+                bl = sb;
+                sl = ss;
+            }
+        }
+        return LightCoordsUtil.pack(bl, sl);
+    }
+
+    /** Computes horizontal text X offset in font pixels for {@code WORLD_TEXT_ALIGN_*}. */
+    public static float computeAlignedTextX(int flags, int textWidthPx) {
+        int align = flags & WorldRenderCodec.TEXT_ALIGN_MASK;
+        if (align == WorldRenderCodec.TEXT_ALIGN_CENTER) {
+            return -textWidthPx * 0.5f;
+        }
+        if (align == WorldRenderCodec.TEXT_ALIGN_RIGHT) {
+            return -textWidthPx;
+        }
+        return 0.0f;
+    }
+
+    /** Prepares an extracted {@link EntityRenderState} for clean GUI portrait rendering. */
+    public static void prepareGuiEntityState(EntityRenderState state) {
+        if (state == null) return;
+        state.shadowPieces.clear();
+        state.shadowRadius = 0.0f;
+        state.outlineColor = 0;
+        state.nameTag = null;
+        state.scoreText = null;
+        state.leashStates = null;
+        if (state instanceof BoatRenderState boat) {
+            // Required in 26.4.1 to avoid the OIT water-mask crash inside GUI PiP passes.
+            boat.isUnderWater = true;
+            boat.yRot = 0.0f;
+        }
+        if (state instanceof LivingEntityRenderState living) {
+            float sc = living.scale;
+            if (Float.isFinite(sc) && sc > 1.0e-4f && sc != 1.0f) {
+                living.boundingBoxWidth /= sc;
+                living.boundingBoxHeight /= sc;
+                living.eyeHeight /= sc;
+            }
+            living.scale = 1.0f;
+            living.bodyRot = 180.0f;
+            living.yRot = 0.0f;
+            living.xRot = 0.0f;
+        }
+    }
+
+    private ItemStackRenderState nextItemState() {
+        if (itemStateCursor < itemStatePool.size()) {
+            ItemStackRenderState st = itemStatePool.get(itemStateCursor++);
+            st.clear();
+            return st;
+        }
+        ItemStackRenderState st = new ItemStackRenderState();
+        itemStatePool.add(st);
+        itemStateCursor++;
+        return st;
+    }
+
+    private ItemStack lookupStack(long itemHash, int metaId) {
+        if (stackResolver == null || itemHash == 0L) return ItemStack.EMPTY;
+        StackKey key = new StackKey(itemHash, metaId);
+        ItemStack cached = stackCache.get(key);
+        if (cached != null) return cached;
+        ItemStack resolved = stackResolver.resolve(itemHash, metaId);
+        if (resolved == null || resolved.isEmpty()) {
+            // Do not negatively cache non-zero metaId in case its MCP1 delta arrives next tick.
+            if (metaId == 0) {
+                stackCache.put(key, ItemStack.EMPTY);
+            }
+            return ItemStack.EMPTY;
+        }
+        stackCache.put(key, resolved);
+        return resolved;
+    }
+
+    /**
+     * Renders queued world-space 3D {@link ItemStack}s and 3D Minecraft-font text into
+     * {@code mainRenderTarget} right after {@code LevelRenderer.render} (before {@code render3dHud}
+     * clears the world depth buffer).
+     */
+    public void flushWorldPost(
+        Minecraft mc, HostCoreRuntime runtime, CameraRenderState camera, Matrix4f projection
+    ) {
+        if (worldItems.isEmpty() && worldTexts.isEmpty()) {
+            return;
+        }
+        try {
+            if (mc == null || mc.level == null || mc.gameRenderer == null
+                || camera == null || camera.pos == null || projection == null) {
+                return;
+            }
+            GpuDevice device = RenderSystem.tryGetDevice();
+            RenderTarget rt = mc.gameRenderer.mainRenderTarget();
+            FeatureRenderDispatcher frd = mc.gameRenderer.featureRenderDispatcher();
+            ItemModelResolver imr = mc.getItemModelResolver();
+            if (device == null || rt == null || frd == null || imr == null) return;
+            GpuTextureView color = rt.getColorTextureView();
+            GpuTextureView depth = rt.getDepthTextureView();
+            if (color == null || depth == null) return;
+
+            ClientLevel level = mc.level;
+            Vec3 camPos = camera.pos;
+            if (levelNodes == null) {
+                levelNodes = new SubmitNodeStorage();
+                flatNodes = new SubmitNodeStorage();
+                gui3dNodes = new SubmitNodeStorage();
+                poseStack = new PoseStack();
+                posScratch = new BlockPos.MutableBlockPos();
+            }
+            levelNodes.setUseImprovedTransparency(false);
+            flatNodes.setUseImprovedTransparency(false);
+            gui3dNodes.setUseImprovedTransparency(false);
+            itemStateCursor = 0;
+
+            int levelCount = 0;
+            int flatCount = 0;
+            int gui3dCount = 0;
+
+            for (int i = 0, n = worldItems.size(); i < n; i++) {
+                WorldItem wi = worldItems.get(i);
+                ItemStack stack = lookupStack(wi.itemHash(), wi.metaId());
+                if (stack.isEmpty()) continue;
+                ItemStackRenderState state = nextItemState();
+                int seed = (int) (wi.itemHash() ^ (wi.itemHash() >>> 32)) ^ wi.metaId();
+                imr.updateForTopItem(state, stack, mapDisplayContext(wi.displayCtx()), level, null, seed);
+                if (state.isEmpty()) continue;
+
+                double dx = wi.x() - camPos.x;
+                double dy = wi.y() - camPos.y;
+                double dz = wi.z() - camPos.z;
+                if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_DEPTH_BIAS) != 0) {
+                    double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    if (dist > 0.05) {
+                        double pull = 1.0 - Math.min(0.05, DEPTH_BIAS_BLOCKS / dist);
+                        dx *= pull;
+                        dy *= pull;
+                        dz *= pull;
+                    }
+                }
+                int light = resolvePackedLight(
+                    level, posScratch, wi.x(), wi.y(), wi.z(),
+                    wi.blockLight(), wi.skyLight(),
+                    (wi.flags() & WorldRenderCodec.ITEM_FLAG_FULLBRIGHT) != 0,
+                    (wi.flags() & WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT) != 0,
+                    (wi.flags() & WorldRenderCodec.ITEM_FLAG_MIN_LIGHT) != 0);
+
+                SubmitNodeStorage target;
+                if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_FLAT_LIGHT) != 0) {
+                    if (state.usesBlockLight()) {
+                        target = gui3dNodes;
+                        gui3dCount++;
+                    } else {
+                        target = flatNodes;
+                        flatCount++;
+                    }
+                } else {
+                    target = levelNodes;
+                    levelCount++;
+                }
+
+                quatScratch.set(wi.qx(), wi.qy(), wi.qz(), wi.qw()).normalize();
+                boolean viewSpaceLight = (target == flatNodes || target == gui3dNodes);
+                poseStack.pushPose();
+                try {
+                    // Bake viewRotationMatrix into poseStack for flat-lit items (with identity ModelView)
+                    // so ITEMS_FLAT/LEVEL light normals uniformly on all 4 cardinal block facings.
+                    if (viewSpaceLight && camera.viewRotationMatrix != null) {
+                        poseStack.mulPose(camera.viewRotationMatrix);
+                    }
+                    poseStack.translate(dx, dy, dz);
+                    poseStack.rotate(quatScratch);
+                    poseStack.scale(wi.sx(), wi.sy(), wi.sz());
+                    state.submit(poseStack, target, light, OverlayTexture.NO_OVERLAY, 0);
+                } finally {
+                    poseStack.popPose();
+                }
+            }
+
+            Font font = mc.font;
+            if (font != null && !worldTexts.isEmpty()) {
+                for (int i = 0, n = worldTexts.size(); i < n; i++) {
+                    WorldText wt = worldTexts.get(i);
+                    FormattedCharSequence seq = Component.literal(wt.text()).getVisualOrderText();
+                    int tw = font.width(seq);
+                    float tx = computeAlignedTextX(wt.flags(), tw);
+                    float ty = (wt.flags() & WorldRenderCodec.TEXT_FLAG_VCENTER) != 0
+                        ? -font.lineHeight * 0.5f : 0.0f;
+                    Font.DisplayMode mode;
+                    if ((wt.flags() & WorldRenderCodec.TEXT_FLAG_SEE_THROUGH) != 0) {
+                        mode = Font.DisplayMode.SEE_THROUGH;
+                    } else if ((wt.flags() & WorldRenderCodec.TEXT_FLAG_POLYGON_OFFSET) != 0) {
+                        mode = Font.DisplayMode.POLYGON_OFFSET;
+                    } else {
+                        mode = Font.DisplayMode.NORMAL;
+                    }
+                    boolean shadow = (wt.flags() & WorldRenderCodec.TEXT_FLAG_SHADOW) != 0;
+                    int light = resolvePackedLight(
+                        level, posScratch, wt.x(), wt.y(), wt.z(),
+                        wt.blockLight(), wt.skyLight(),
+                        (wt.flags() & WorldRenderCodec.TEXT_FLAG_FULLBRIGHT) != 0,
+                        (wt.flags() & WorldRenderCodec.TEXT_FLAG_AUTO_LIGHT) != 0,
+                        (wt.flags() & WorldRenderCodec.TEXT_FLAG_MIN_LIGHT) != 0);
+
+                    if ((wt.flags() & WorldRenderCodec.TEXT_FLAG_BILLBOARD) != 0 && camera.orientation != null) {
+                        quatScratch.set(camera.orientation);
+                    } else {
+                        quatScratch.set(wt.qx(), wt.qy(), wt.qz(), wt.qw()).normalize();
+                    }
+                    poseStack.pushPose();
+                    try {
+                        poseStack.translate(wt.x() - camPos.x, wt.y() - camPos.y, wt.z() - camPos.z);
+                        poseStack.rotate(quatScratch);
+                        // Minecraft Font draws with +Y down; flip Y so identity quat faces +Z with +Y up.
+                        poseStack.scale(wt.scale(), -wt.scale(), wt.scale());
+                        levelNodes.order(1).submitText(
+                            poseStack, tx, ty, seq, shadow, mode, light, wt.argb(), wt.bgArgb(), 0);
+                        levelCount++;
+                    } finally {
+                        poseStack.popPose();
+                    }
+                }
+            }
+
+            if (levelCount == 0 && flatCount == 0 && gui3dCount == 0) {
+                return;
+            }
+
+            if (worldProjBuf == null) {
+                worldProjBuf = new ProjectionMatrixBuffer("marrow_world_items_text");
+            }
+            RenderSystem.backupProjectionMatrix();
+            Matrix4fStack mv = RenderSystem.getModelViewStack();
+            mv.pushMatrix();
+            try {
+                RenderSystem.setProjectionMatrix(worldProjBuf.getBuffer(projection), ProjectionType.PERSPECTIVE);
+                CommandEncoder encoder = device.createCommandEncoder();
+                if (flatCount > 0) {
+                    mc.gameRenderer.lighting().setupFor(Lighting.Entry.ITEMS_FLAT);
+                    executeNodes(encoder, frd, flatNodes, color, depth, "marrow_world_items_flat");
+                }
+                if (gui3dCount > 0) {
+                    // Y-up view-space 3D block items: LEVEL lights from above (+Y) and both +/-Z sides.
+                    mc.gameRenderer.lighting().setupFor(Lighting.Entry.LEVEL);
+                    executeNodes(encoder, frd, gui3dNodes, color, depth, "marrow_world_items_3d");
+                }
+                mc.gameRenderer.lighting().setupFor(Lighting.Entry.LEVEL);
+                if (levelCount > 0) {
+                    if (camera.viewRotationMatrix != null) {
+                        mv.mul(camera.viewRotationMatrix);
+                    }
+                    executeNodes(encoder, frd, levelNodes, color, depth, "marrow_world_items_text");
+                }
+            } finally {
+                mv.popMatrix();
+                RenderSystem.restoreProjectionMatrix();
+            }
+        } catch (RuntimeException ex) {
+            if (!warnedWorldFail && runtime != null) {
+                warnedWorldFail = true;
+                runtime.diagnostics().warn(
+                    "WORLD_ITEM_TEXT_FAIL",
+                    "Failed rendering world items/text: " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
+            }
+        } finally {
+            worldItems.clear();
+            worldTexts.clear();
+            itemStateCursor = 0;
+        }
+    }
+
+    private static void executeNodes(
+        CommandEncoder encoder, FeatureRenderDispatcher frd, SubmitNodeStorage nodes,
+        GpuTextureView color, GpuTextureView depth, String label
+    ) {
+        try (FeatureRenderDispatcher.PreparedFrame prepared = frd.prepareFrame(nodes);
+             RenderPass pass = encoder.createRenderPass(
+                 () -> label,
+                 RenderPassLayouts.COLOR_DEPTH,
+                 color, Optional.empty(),
+                 depth, OptionalDouble.empty())) {
+            RenderSystem.bindDefaultUniforms(pass);
+            FeatureRenderDispatcher.renderAllFeatures(pass, prepared);
+        }
+    }
+
+    /**
+     * Submits queued first-person held-item sub-items (for example cooking food in a held skillet)
+     * directly inside {@code FirstPersonHandsAndItemsRenderer.submitArmWithItem}'s {@link PoseStack}.
+     */
+    public void onFirstPersonItemSubmit(
+        Minecraft mc, HostCoreRuntime runtime,
+        InteractionHand hand, PoseStack handPose, SubmitNodeCollector collector, int handLight
+    ) {
+        ArrayList<WorldItem> list = hand == InteractionHand.OFF_HAND ? offHandItems : mainHandItems;
+        if (list.isEmpty() || mc == null || mc.level == null || handPose == null || collector == null) {
+            return;
+        }
+        ItemModelResolver imr = mc.getItemModelResolver();
+        if (imr == null) {
+            list.clear();
+            return;
+        }
+        try {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                WorldItem wi = list.get(i);
+                ItemStack stack = lookupStack(wi.itemHash(), wi.metaId());
+                if (stack.isEmpty()) continue;
+                ItemStackRenderState state = new ItemStackRenderState();
+                int seed = (int) (wi.itemHash() ^ (wi.itemHash() >>> 32)) ^ wi.metaId();
+                imr.updateForTopItem(state, stack, mapDisplayContext(wi.displayCtx()), mc.level, mc.player, seed);
+                if (state.isEmpty()) continue;
+
+                int light;
+                if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_FULLBRIGHT) != 0) {
+                    light = LightCoordsUtil.FULL_BRIGHT;
+                } else if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT) != 0) {
+                    if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_MIN_LIGHT) != 0) {
+                        light = LightCoordsUtil.pack(
+                            Math.max(LightCoordsUtil.block(handLight), wi.blockLight()),
+                            Math.max(LightCoordsUtil.sky(handLight), wi.skyLight()));
+                    } else {
+                        light = handLight;
+                    }
+                } else {
+                    light = LightCoordsUtil.pack(wi.blockLight(), wi.skyLight());
+                }
+
+                quatScratch.set(wi.qx(), wi.qy(), wi.qz(), wi.qw()).normalize();
+                handPose.pushPose();
+                try {
+                    handPose.translate(wi.x(), wi.y(), wi.z());
+                    handPose.rotate(quatScratch);
+                    handPose.scale(wi.sx(), wi.sy(), wi.sz());
+                    state.submit(handPose, collector, light, OverlayTexture.NO_OVERLAY, 0);
+                } finally {
+                    handPose.popPose();
+                }
+            }
+        } catch (RuntimeException ex) {
+            if (!warnedWorldFail && runtime != null) {
+                warnedWorldFail = true;
+                runtime.diagnostics().warn(
+                    "HAND_SUB_ITEM_FAIL",
+                    "Failed rendering held-item sub-item: " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
+            }
+        } finally {
+            list.clear();
+        }
+    }
+
+    private EntityType<?> resolveEntityType(long typeHash) {
+        if (typeHash == 0L) return null;
+        int sz = BuiltInRegistries.ENTITY_TYPE.size();
+        if (sz != indexedEntityTypeCount) {
+            entityTypeByHash.clear();
+            for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+                Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
+                if (key != null) {
+                    entityTypeByHash.put(Xxh64.hash(key.toString()), type);
+                }
+            }
+            indexedEntityTypeCount = sz;
+        }
+        return entityTypeByHash.get(typeHash);
+    }
+
+    private Entity resolvePreviewEntity(ClientLevel level, long entityBits, long typeHash) {
+        if (level == null) return null;
+        if (previewEntityLevel != level) {
+            previewEntities.clear();
+            previewEntityLevel = level;
+        }
+        if (entityBits != 0L && liveEntityResolver != null) {
+            Entity live = liveEntityResolver.apply(entityBits);
+            if (live != null && !live.isRemoved() && live.level() == level) {
+                return live;
+            }
+        }
+        if (typeHash == 0L) return null;
+        Entity cached = previewEntities.get(typeHash);
+        if (cached != null) return cached;
+        EntityType<?> type = resolveEntityType(typeHash);
+        if (type == null || type == net.minecraft.world.entity.EntityTypes.PLAYER) return null;
+        Entity created = type.create(level, EntitySpawnReason.LOAD);
+        if (created == null) return null;
+        created.setId(-1);
+        previewEntities.put(typeHash, created);
+        return created;
+    }
+
+    private GuiRenderer ensureEntityGuiRenderer(FeatureRenderDispatcher frd, EntityRenderDispatcher erd) {
+        if (entityGuiRenderer == null || boundFrd != frd || boundErd != erd) {
+            if (entityGuiRenderer != null) {
+                entityGuiRenderer.close();
+            }
+            entityGuiState = new GuiRenderState();
+            entityGuiRenderer = new GuiRenderer(entityGuiState, frd, List.of(new GuiEntityRenderer(erd)));
+            boundFrd = frd;
+            boundErd = erd;
+        }
+        return entityGuiRenderer;
+    }
+
+    /**
+     * Renders queued {@code Ui.entity} 3D previews after {@code ui48} panels and before
+     * {@code /screenshot} readback, using {@link EntityRenderDispatcher#extractEntity} and
+     * {@link GuiGraphicsExtractor#entity}.
+     */
+    public void flushUiEntities(Minecraft mc, HostCoreRuntime runtime) {
+        if (uiEntities.isEmpty()) return;
+        try {
+            if (mc == null || mc.level == null || mc.gameRenderer == null) return;
+            FeatureRenderDispatcher frd = mc.gameRenderer.featureRenderDispatcher();
+            EntityRenderDispatcher erd = mc.getEntityRenderDispatcher();
+            if (frd == null || erd == null) return;
+            GuiRenderer gr = ensureEntityGuiRenderer(frd, erd);
+            float pt = mc.getDeltaTracker() != null ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false) : 0.0f;
+
+            RenderSystem.backupProjectionMatrix();
+            try {
+                for (int i = 0, n = uiEntities.size(); i < n; i++) {
+                    UiEntity cmd = uiEntities.get(i);
+                    int x0 = Math.round(cmd.rx());
+                    int y0 = Math.round(cmd.ry());
+                    int x1 = Math.round(cmd.rx() + cmd.rw());
+                    int y1 = Math.round(cmd.ry() + cmd.rh());
+                    int bw = x1 - x0;
+                    int bh = y1 - y0;
+                    if (bw <= 0 || bh <= 0 || bw > MAX_PIP_GUI_DIM || bh > MAX_PIP_GUI_DIM) continue;
+                    int sx0 = Math.max(x0, (int) Math.floor(cmd.cx()));
+                    int sy0 = Math.max(y0, (int) Math.floor(cmd.cy()));
+                    int sx1 = Math.min(x1, (int) Math.ceil(cmd.cx() + cmd.cw()));
+                    int sy1 = Math.min(y1, (int) Math.ceil(cmd.cy() + cmd.ch()));
+                    if (sx1 <= sx0 || sy1 <= sy0) continue;
+
+                    try {
+                        Entity ent = resolvePreviewEntity(mc.level, cmd.entityBits(), cmd.typeHash());
+                        if (ent == null) continue;
+                        EntityRenderState state = erd.extractEntity(ent, pt);
+                        if (state == null) continue;
+                        prepareGuiEntityState(state);
+
+                        float effScale = computeEntityScale(
+                            cmd.scale(), bw, bh, state.boundingBoxWidth, state.boundingBoxHeight);
+                        // Positive pitchDeg looks slightly down from above (matching Minecraft camera pitch).
+                        Quaternionf camRot = new Quaternionf()
+                            .rotateX((float) Math.toRadians(-cmd.pitchDeg()))
+                            .rotateY((float) Math.toRadians(cmd.yawDeg()));
+                        Quaternionf rot = new Quaternionf().rotateZ((float) Math.PI).mul(camRot);
+                        Vector3f offset = new Vector3f(0.0f, state.boundingBoxHeight * 0.5f, 0.0f);
+
+                        entityGuiState.reset();
+                        GuiGraphicsExtractor extractor = new GuiGraphicsExtractor(mc, entityGuiState, 0, 0);
+                        extractor.enableScissor(sx0, sy0, sx1, sy1);
+                        extractor.entity(state, effScale, offset, rot, camRot, x0, y0, x1, y1);
+                        extractor.disableScissor();
+                        // Render each entity separately because GuiEntityRenderer owns one PiP texture.
+                        gr.render();
+                    } catch (RuntimeException ex) {
+                        if (entityGuiState != null) entityGuiState.reset();
+                        if (!warnedEntityFail && runtime != null) {
+                            warnedEntityFail = true;
+                            runtime.diagnostics().warn(
+                                "UI_ENTITY_RENDER_FAIL",
+                                "Failed rendering Ui.entity preview: " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
+                        }
+                    }
+                }
+                gr.endFrame();
+            } finally {
+                RenderSystem.restoreProjectionMatrix();
+            }
+        } finally {
+            uiEntities.clear();
+        }
+    }
+
+    /** Drops any unconsumed per-frame commands (for example hand sub-items while the hand is hidden). */
+    public void endFrame() {
+        worldItems.clear();
+        mainHandItems.clear();
+        offHandItems.clear();
+        worldTexts.clear();
+        uiEntities.clear();
+        itemStateCursor = 0;
+    }
+
+    /** Clears queued commands and level-scoped caches on world change or disconnect. */
+    public void reset() {
+        endFrame();
+        stackCache.clear();
+        previewEntities.clear();
+        previewEntityLevel = null;
+        itemStatePool.clear();
+        warnedWorldFail = false;
+        warnedEntityFail = false;
+    }
+
+    @Override
+    public void close() {
+        reset();
+        entityTypeByHash.clear();
+        indexedEntityTypeCount = -1;
+        if (entityGuiRenderer != null) {
+            entityGuiRenderer.close();
+            entityGuiRenderer = null;
+        }
+        entityGuiState = null;
+        boundFrd = null;
+        boundErd = null;
+        if (worldProjBuf != null) {
+            worldProjBuf.close();
+            worldProjBuf = null;
+        }
+    }
+}

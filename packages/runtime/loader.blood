@@ -6145,6 +6145,8 @@ priv fn svc_dispatch_gpu(
         || op == marrow.OP_GPU_SET_BLOCK_OUTLINE_HIDDEN
     {
         rt_svc_dispatch_gpu_cam(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_GPU_WORLD_ITEM_DRAW || op == marrow.OP_GPU_WORLD_TEXT_DRAW {
+        rt_svc_dispatch_gpu_world_render(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8296,6 +8298,9 @@ priv fn svc_dispatch_decoded(
             } else {
                 abi_vtable.SVC_ERR_UNKNOWN_OP
             }
+        }
+        if op == marrow.OP_UI_ENTITY {
+            return rt_svc_dispatch_ui_entity(bh, uh, in_bytes, out_ptr, out_cap)
         }
         if op == marrow.OP_UI_SET_SCREEN_MENU_META && bh != 0u64 {
             let b_chk_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

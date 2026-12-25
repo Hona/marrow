@@ -1,0 +1,579 @@
+namespace marrow
+
+// In-world 3D ItemStack rendering (including first-person held-item sub-items),
+// crisp in-world 3D Minecraft-font text rendering, and 3D entity previews in HUD/GUI:
+// `Gpu.world_item_draw`, `Gpu.world_text_draw`, and `Ui.entity`.
+
+/// Maximum `WorldItemInstance` records accepted across all mods per frame.
+pub const WORLD_ITEM_MAX_PER_FRAME: u32 = 4096u32
+/// Maximum first-person held-item sub-item instances accepted per frame (counted inside `WORLD_ITEM_MAX_PER_FRAME`).
+pub const WORLD_ITEM_MAX_HAND_PER_FRAME: u32 = 64u32
+/// Exact little-endian wire byte size of one `WorldItemInstance` (`72` bytes).
+pub const WORLD_ITEM_WIRE_BYTES: u64 = 72u64
+
+/// `WorldItemInstance.display_ctx`: `ItemDisplayContext.NONE`.
+pub const ITEM_DISPLAY_NONE: u8 = 0u8
+/// `WorldItemInstance.display_ctx`: `ItemDisplayContext.THIRD_PERSON_LEFT_HAND`.
+pub const ITEM_DISPLAY_THIRD_PERSON_LEFT_HAND: u8 = 1u8
+/// `WorldItemInstance.display_ctx`: `ItemDisplayContext.THIRD_PERSON_RIGHT_HAND`.
+pub const ITEM_DISPLAY_THIRD_PERSON_RIGHT_HAND: u8 = 2u8
+/// `WorldItemInstance.display_ctx`: `ItemDisplayContext.FIRST_PERSON_LEFT_HAND`.
+pub const ITEM_DISPLAY_FIRST_PERSON_LEFT_HAND: u8 = 3u8
+/// `WorldItemInstance.display_ctx`: `ItemDisplayContext.FIRST_PERSON_RIGHT_HAND`.
+pub const ITEM_DISPLAY_FIRST_PERSON_RIGHT_HAND: u8 = 4u8
+/// `WorldItemInstance.display_ctx`: `ItemDisplayContext.HEAD`.
+pub const ITEM_DISPLAY_HEAD: u8 = 5u8
+/// `WorldItemInstance.display_ctx`: `ItemDisplayContext.GUI` (ideal for flat drawer/placard labels).
+pub const ITEM_DISPLAY_GUI: u8 = 6u8
+/// `WorldItemInstance.display_ctx`: `ItemDisplayContext.GROUND`.
+pub const ITEM_DISPLAY_GROUND: u8 = 7u8
+/// `WorldItemInstance.display_ctx`: `ItemDisplayContext.FIXED` (ideal for item frames, stoves, cutting boards, skillets).
+pub const ITEM_DISPLAY_FIXED: u8 = 8u8
+/// `WorldItemInstance.display_ctx`: `ItemDisplayContext.ON_SHELF`.
+pub const ITEM_DISPLAY_ON_SHELF: u8 = 9u8
+
+/// `WorldItemInstance.space`: `pos` is in world-space block coordinates.
+pub const WORLD_ITEM_SPACE_WORLD: u8 = 0u8
+/// `WorldItemInstance.space`: `pos` is relative to the local player's first-person main-hand item `PoseStack`.
+pub const WORLD_ITEM_SPACE_FIRST_PERSON_MAIN_HAND: u8 = 1u8
+/// `WorldItemInstance.space`: `pos` is relative to the local player's first-person off-hand item `PoseStack`.
+pub const WORLD_ITEM_SPACE_FIRST_PERSON_OFF_HAND: u8 = 2u8
+
+/// `WorldItemInstance.flags` bit 0: render at fullbright (`block=15, sky=15`), ignoring world light.
+pub const WORLD_ITEM_FLAG_FULLBRIGHT: u16 = 1u16 << 0u16
+/// `WorldItemInstance.flags` bit 1: use flat GUI-style item lighting (`ITEMS_FLAT` for 2D sprites,
+/// `ITEMS_3D` for 3D block models) so flattened drawer-face labels avoid dark angled normals.
+pub const WORLD_ITEM_FLAG_FLAT_LIGHT: u16 = 1u16 << 1u16
+/// `WorldItemInstance.flags` bit 2: sample live `(block_light, sky_light)` from the client world at
+/// `pos` (or inherit the held hand's packed light for `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`).
+pub const WORLD_ITEM_FLAG_AUTO_LIGHT: u16 = 1u16 << 2u16
+/// `WorldItemInstance.flags` bit 3: nudge slightly toward the camera (`0.002` blocks) to avoid
+/// Z-fighting when placed flush on a block face.
+pub const WORLD_ITEM_FLAG_DEPTH_BIAS: u16 = 1u16 << 3u16
+/// `WorldItemInstance.flags` bit 4: with `WORLD_ITEM_FLAG_AUTO_LIGHT`, take
+/// `max(sampled, block_light/sky_light)` (for example `illumination_upgrade` minimum light `13`).
+pub const WORLD_ITEM_FLAG_MIN_LIGHT: u16 = 1u16 << 4u16
+/// Bitmask of all recognized `WorldItemInstance.flags` bits.
+pub const WORLD_ITEM_FLAG_VALID_MASK: u16 =
+    WORLD_ITEM_FLAG_FULLBRIGHT
+    | WORLD_ITEM_FLAG_FLAT_LIGHT
+    | WORLD_ITEM_FLAG_AUTO_LIGHT
+    | WORLD_ITEM_FLAG_DEPTH_BIAS
+    | WORLD_ITEM_FLAG_MIN_LIGHT
+
+/// Maximum `WorldTextCmd` records accepted across all mods per frame.
+pub const WORLD_TEXT_MAX_PER_FRAME: u32 = 4096u32
+/// Maximum UTF-8 byte length of a single `WorldTextCmd` string.
+pub const WORLD_TEXT_MAX_LEN: u16 = 512u16
+/// Maximum UTF-8 pool byte length in one `Gpu.world_text_draw` call (`256 KiB`).
+pub const WORLD_TEXT_MAX_POOL_BYTES: u64 = 262_144u64
+/// Exact little-endian wire byte size of one `WorldTextCmd` (`64` bytes).
+pub const WORLD_TEXT_WIRE_BYTES: u64 = 64u64
+
+/// `WorldTextCmd.flags` bits `0..1` mask selecting horizontal alignment.
+pub const WORLD_TEXT_ALIGN_MASK: u16 = 3u16
+/// `WorldTextCmd.flags` alignment: left edge at `pos`.
+pub const WORLD_TEXT_ALIGN_LEFT: u16 = 0u16
+/// `WorldTextCmd.flags` alignment: horizontally centered at `pos`.
+pub const WORLD_TEXT_ALIGN_CENTER: u16 = 1u16
+/// `WorldTextCmd.flags` alignment: right edge at `pos`.
+pub const WORLD_TEXT_ALIGN_RIGHT: u16 = 2u16
+/// `WorldTextCmd.flags` bit 2: draw Minecraft's 1-pixel drop shadow.
+pub const WORLD_TEXT_FLAG_SHADOW: u16 = 1u16 << 2u16
+/// `WorldTextCmd.flags` bit 3: render at fullbright (`block=15, sky=15`).
+pub const WORLD_TEXT_FLAG_FULLBRIGHT: u16 = 1u16 << 3u16
+/// `WorldTextCmd.flags` bit 4: use `Font.DisplayMode.POLYGON_OFFSET` to prevent Z-fighting on flush faces.
+pub const WORLD_TEXT_FLAG_POLYGON_OFFSET: u16 = 1u16 << 4u16
+/// `WorldTextCmd.flags` bit 5: use `Font.DisplayMode.SEE_THROUGH` (renders through occluding blocks).
+pub const WORLD_TEXT_FLAG_SEE_THROUGH: u16 = 1u16 << 5u16
+/// `WorldTextCmd.flags` bit 6: orient text to face the camera (ignores `quat`).
+pub const WORLD_TEXT_FLAG_BILLBOARD: u16 = 1u16 << 6u16
+/// `WorldTextCmd.flags` bit 7: vertically center the line around `pos` (`-lineHeight * 0.5`).
+pub const WORLD_TEXT_FLAG_VCENTER: u16 = 1u16 << 7u16
+/// `WorldTextCmd.flags` bit 8: sample live `(block_light, sky_light)` from the client world at `pos`.
+pub const WORLD_TEXT_FLAG_AUTO_LIGHT: u16 = 1u16 << 8u16
+/// `WorldTextCmd.flags` bit 9: with `WORLD_TEXT_FLAG_AUTO_LIGHT`, take `max(sampled, block_light/sky_light)`.
+pub const WORLD_TEXT_FLAG_MIN_LIGHT: u16 = 1u16 << 9u16
+/// Bitmask of all recognized `WorldTextCmd.flags` bits.
+pub const WORLD_TEXT_FLAG_VALID_MASK: u16 =
+    WORLD_TEXT_ALIGN_MASK
+    | WORLD_TEXT_FLAG_SHADOW
+    | WORLD_TEXT_FLAG_FULLBRIGHT
+    | WORLD_TEXT_FLAG_POLYGON_OFFSET
+    | WORLD_TEXT_FLAG_SEE_THROUGH
+    | WORLD_TEXT_FLAG_BILLBOARD
+    | WORLD_TEXT_FLAG_VCENTER
+    | WORLD_TEXT_FLAG_AUTO_LIGHT
+    | WORLD_TEXT_FLAG_MIN_LIGHT
+
+/// Maximum `Ui.entity` 3D entity previews rendered per frame across all mods.
+pub const UI_ENTITY_MAX_PER_FRAME: u32 = 16u32
+/// Maximum explicit `scale` (GUI pixels per block) accepted by `Ui.entity` (`0.0` selects auto-fit).
+pub const UI_ENTITY_MAX_SCALE: f32 = 1024.0f32
+/// Maximum UTF-8 byte length of `Ui.entity`'s `id` string.
+pub const UI_ENTITY_MAX_ID_BYTES: u64 = 128u64
+/// Fixed little-endian header size of an `OP_UI_ENTITY` vtable request (before `id` bytes).
+pub const UI_ENTITY_REQ_FIXED_BYTES: u64 = 48u64
+
+priv const WR_DEG_TO_RAD_HALF: f64 = 0.008726646259971648f64
+priv const WR_MAX_SCALE: f32 = 64.0f32
+
+/// One in-world (or first-person held-item attached) 3D `ItemStack` draw instance (`72` bytes on the wire).
+@repr(C)
+@derive(Copy, Eq)
+pub struct WorldItemInstance {
+    /// Canonical `xxh64("ns:item")` hash or packed `ResourceKey` item key (`0` is rejected).
+    pub item_hash: u64
+    /// Interned `MCP1` component patch ID (`0` for default stack; preserves tints, potions, glint, and variants).
+    pub meta_id: u32
+    /// Vanilla `ItemDisplayContext` code (`ITEM_DISPLAY_*`, `0..=9`).
+    pub display_ctx: u8
+    /// Coordinate space (`WORLD_ITEM_SPACE_*`, `0..=2`).
+    pub space: u8
+    /// Block light level (`0..=15`, clamped on encode/host).
+    pub block_light: u8
+    /// Sky light level (`0..=15`, clamped on encode/host).
+    pub sky_light: u8
+    /// World-space position `[x, y, z]` (or hand-local offset for `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`).
+    pub pos: [f64; 3]
+    /// Orientation quaternion `[qx, qy, qz, qw]` (identity `[0, 0, 0, 1]`; normalized by the host).
+    pub quat: [f32; 4]
+    /// Non-uniform `[sx, sy, sz]` scale (each finite and `|s| <= 64.0`, non-zero).
+    pub scale: [f32; 3]
+    /// Bitmask of `WORLD_ITEM_FLAG_*` bits.
+    pub flags: u16
+    /// Reserved padding (always `0`).
+    pub pad: u16
+}
+
+/// One in-world 3D Minecraft-font text draw command referencing a slice of `utf8_pool` (`64` bytes on the wire).
+@repr(C)
+@derive(Copy, Eq)
+pub struct WorldTextCmd {
+    /// World-space anchor position `[x, y, z]`.
+    pub pos: [f64; 3]
+    /// Orientation quaternion `[qx, qy, qz, qw]` (identity faces `+Z` with `+X` right and `+Y` up).
+    pub quat: [f32; 4]
+    /// World blocks per font pixel (for example `1.0 / 64.0` or `1.0 / 96.0`; finite, `0 < scale <= 64.0`).
+    pub scale: f32
+    /// Foreground color in canonical `0xRRGGBBAA` order.
+    pub rgba: u32
+    /// Optional background plate color in canonical `0xRRGGBBAA` order (`0` for none).
+    pub bg_rgba: u32
+    /// Byte offset of the UTF-8 string inside `utf8_pool`.
+    pub text_off: u32
+    /// Byte length of the UTF-8 string inside `utf8_pool` (`1..=WORLD_TEXT_MAX_LEN`).
+    pub text_len: u16
+    /// Block light level (`0..=15`, clamped on encode/host).
+    pub block_light: u8
+    /// Sky light level (`0..=15`, clamped on encode/host).
+    pub sky_light: u8
+    /// Bitmask of `WORLD_TEXT_ALIGN_*` and `WORLD_TEXT_FLAG_*` bits.
+    pub flags: u16
+    /// Reserved padding (always `0`).
+    pub pad: u16
+}
+
+/// Recorded `Gpu.world_text_draw` entry stored in `SimState.world_text_draws`.
+pub struct SimWorldTextDraw {
+    /// Copy of the submitted `WorldTextCmd` (with `text_off` normalized to `0`).
+    pub cmd: WorldTextCmd
+    /// Decoded UTF-8 text content.
+    pub text: str
+}
+
+/// Recorded `Ui.entity` call stored in `SimState.ui_entity_draws`.
+pub struct SimUiEntityDraw {
+    /// Caller-supplied semantic widget ID.
+    pub id: str
+    /// Live entity handle (`ai.ENTITY_NULL` when drawing from `type_hash`).
+    pub entity: ai.EntityId
+    /// Fallback `xxh64("ns:entity_type")` hash (`0` when drawing a live entity only).
+    pub type_hash: u64
+    /// Target rectangle in logical GUI pixels.
+    pub rect: Rect
+    /// Requested GUI-pixel scale per block (`0.0` = auto-fit).
+    pub scale: f32
+    /// Horizontal rotation in degrees.
+    pub yaw_deg: f32
+    /// Vertical tilt in degrees.
+    pub pitch_deg: f32
+}
+
+/// Builds a unit quaternion `[qx, qy, qz, qw]` from intrinsic `Y * X * Z` Euler angles in degrees.
+@budget(max_heap_allocs: 0)
+pub fn quat_from_euler_deg(rx_deg: f32, ry_deg: f32, rz_deg: f32) -> [f32; 4] {
+    if !std.f32.is_finite(rx_deg) || !std.f32.is_finite(ry_deg) || !std.f32.is_finite(rz_deg) {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let hx: f64 = rx_deg.to_f64() * WR_DEG_TO_RAD_HALF
+    let hy: f64 = ry_deg.to_f64() * WR_DEG_TO_RAD_HALF
+    let hz: f64 = rz_deg.to_f64() * WR_DEG_TO_RAD_HALF
+    let cx: f64 = std.f64.cos(hx); let sx: f64 = std.f64.sin(hx)
+    let cy: f64 = std.f64.cos(hy); let sy: f64 = std.f64.sin(hy)
+    let cz: f64 = std.f64.cos(hz); let sz: f64 = std.f64.sin(hz)
+    // q = qy * qx * qz
+    let qx: f64 = cy * sx * cz + sy * cx * sz
+    let qy: f64 = sy * cx * cz - cy * sx * sz
+    let qz: f64 = cy * cx * sz - sy * sx * cz
+    let qw: f64 = cy * cx * cz + sy * sx * sz
+    [qx.to_f32(), qy.to_f32(), qz.to_f32(), qw.to_f32()]
+}
+
+/// Creates a default `WorldItemInstance` at `(x, y, z)` using `ITEM_DISPLAY_FIXED`, unit scale, and `AUTO_LIGHT`.
+@budget(max_heap_allocs: 0)
+pub fn WorldItemInstance.at(item_hash: u64, x: f64, y: f64, z: f64) -> WorldItemInstance {
+    WorldItemInstance {
+        item_hash: item_hash,
+        meta_id: 0u32,
+        display_ctx: ITEM_DISPLAY_FIXED,
+        space: WORLD_ITEM_SPACE_WORLD,
+        block_light: 0u8,
+        sky_light: 0u8,
+        pos: [x, y, z],
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        flags: WORLD_ITEM_FLAG_AUTO_LIGHT,
+        pad: 0u16,
+    }
+}
+
+/// Reusable batch builder for `Gpu.world_text_draw`.
+pub struct WorldTextBuilder {
+    /// Queued `WorldTextCmd` records.
+    pub cmds: Vec<WorldTextCmd>
+    /// Packed UTF-8 byte pool referenced by `cmds`.
+    pub pool: Vec<u8>
+}
+
+/// Creates an empty `WorldTextBuilder`.
+pub fn WorldTextBuilder.new() -> WorldTextBuilder {
+    WorldTextBuilder {
+        cmds: Vec.new<WorldTextCmd>(),
+        pool: Vec.new<u8>(),
+    }
+}
+
+/// Clears queued commands and UTF-8 bytes while keeping allocated capacity.
+@budget(max_heap_allocs: 0)
+pub fn WorldTextBuilder.clear(mut b: WorldTextBuilder) {
+    b.cmds.clear()
+    b.pool.clear()
+}
+
+/// Appends one text command to `b`. Returns `false` if `text` is empty, exceeds `WORLD_TEXT_MAX_LEN`,
+/// or would exceed `WORLD_TEXT_MAX_PER_FRAME` / `WORLD_TEXT_MAX_POOL_BYTES`.
+pub fn WorldTextBuilder.push(
+    mut b: WorldTextBuilder,
+    text: str,
+    pos: [f64; 3],
+    quat: [f32; 4],
+    scale: f32,
+    rgba: u32,
+    flags: u16,
+    block_light: u8,
+    sky_light: u8,
+) -> bool {
+    let raw: [u8] = text
+    if raw.is_empty() || raw.len() > WORLD_TEXT_MAX_LEN.to_u64() {
+        return false
+    }
+    if b.cmds.len() >= WORLD_TEXT_MAX_PER_FRAME.to_u64() || b.pool.len() > WORLD_TEXT_MAX_POOL_BYTES - raw.len() {
+        return false
+    }
+    let off: u32 = b.pool.len().to_u32()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        b.pool.push(raw[i])
+        i += 1u64
+    }
+    b.cmds.push(WorldTextCmd {
+        pos: pos,
+        quat: quat,
+        scale: scale,
+        rgba: rgba,
+        bg_rgba: 0u32,
+        text_off: off,
+        text_len: raw.len().to_u16(),
+        block_light: if block_light > 15u8 { 15u8 } else { block_light },
+        sky_light: if sky_light > 15u8 { 15u8 } else { sky_light },
+        flags: flags,
+        pad: 0u16,
+    })
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wr_quat_valid(q: [f32; 4]) -> bool {
+    if !std.f32.is_finite(q[0u64]) || !std.f32.is_finite(q[1u64])
+        || !std.f32.is_finite(q[2u64]) || !std.f32.is_finite(q[3u64])
+    {
+        return false
+    }
+    let lsq: f64 = q[0u64].to_f64() * q[0u64].to_f64()
+        + q[1u64].to_f64() * q[1u64].to_f64()
+        + q[2u64].to_f64() * q[2u64].to_f64()
+        + q[3u64].to_f64() * q[3u64].to_f64()
+    std.f64.is_finite(lsq) && lsq > 1.0e-10f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wr_pos_valid(p: [f64; 3]) -> bool {
+    std.f64.is_finite(p[0u64]) && std.f64.is_finite(p[1u64]) && std.f64.is_finite(p[2u64])
+}
+
+/// Returns `true` when `inst` has a non-zero item hash, valid enums/flags, and finite transform.
+@budget(max_heap_allocs: 0)
+pub fn world_item_valid(inst: WorldItemInstance) -> bool {
+    if inst.item_hash == 0u64 || inst.meta_id == 0xFFFF_FFFFu32 {
+        return false
+    }
+    if inst.display_ctx > ITEM_DISPLAY_ON_SHELF || inst.space > WORLD_ITEM_SPACE_FIRST_PERSON_OFF_HAND {
+        return false
+    }
+    if (inst.flags & (~WORLD_ITEM_FLAG_VALID_MASK)) != 0u16 {
+        return false
+    }
+    if !wr_pos_valid(inst.pos) || !wr_quat_valid(inst.quat) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let s: f32 = inst.scale[i]
+        if !std.f32.is_finite(s) || s == 0.0f32 || std.f32.abs(s) > WR_MAX_SCALE {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Encodes one `WorldItemInstance` into `out[off..off+72]` in little-endian layout.
+@budget(max_heap_allocs: 0)
+pub fn encode_world_item(mut out: [u8], off: u64, inst: WorldItemInstance) -> bool {
+    if off > out.len() || out.len() - off < WORLD_ITEM_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, off + 0u64, inst.item_hash)
+    wire.put_u32_le(mut out, off + 8u64, inst.meta_id)
+    out[off + 12u64] = inst.display_ctx
+    out[off + 13u64] = inst.space
+    out[off + 14u64] = if inst.block_light > 15u8 { 15u8 } else { inst.block_light }
+    out[off + 15u64] = if inst.sky_light > 15u8 { 15u8 } else { inst.sky_light }
+    wire.put_f64_le(mut out, off + 16u64, inst.pos[0u64])
+    wire.put_f64_le(mut out, off + 24u64, inst.pos[1u64])
+    wire.put_f64_le(mut out, off + 32u64, inst.pos[2u64])
+    wire.put_f32_le(mut out, off + 40u64, inst.quat[0u64])
+    wire.put_f32_le(mut out, off + 44u64, inst.quat[1u64])
+    wire.put_f32_le(mut out, off + 48u64, inst.quat[2u64])
+    wire.put_f32_le(mut out, off + 52u64, inst.quat[3u64])
+    wire.put_f32_le(mut out, off + 56u64, inst.scale[0u64])
+    wire.put_f32_le(mut out, off + 60u64, inst.scale[1u64])
+    wire.put_f32_le(mut out, off + 64u64, inst.scale[2u64])
+    wire.put_u16_le(mut out, off + 68u64, inst.flags)
+    wire.put_u16_le(mut out, off + 70u64, 0u16)
+    true
+}
+
+/// Decodes and validates one `WorldItemInstance` from `src[off..off+72]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_world_item(src: [u8], off: u64) -> Option<WorldItemInstance> {
+    if off > src.len() || src.len() - off < WORLD_ITEM_WIRE_BYTES {
+        return .None
+    }
+    let bl: u8 = src[off + 14u64]
+    let sl: u8 = src[off + 15u64]
+    let inst: WorldItemInstance = WorldItemInstance {
+        item_hash: wire.get_u64_le(src, off + 0u64),
+        meta_id: wire.get_u32_le(src, off + 8u64),
+        display_ctx: src[off + 12u64],
+        space: src[off + 13u64],
+        block_light: if bl > 15u8 { 15u8 } else { bl },
+        sky_light: if sl > 15u8 { 15u8 } else { sl },
+        pos: [
+            wire.get_f64_le(src, off + 16u64),
+            wire.get_f64_le(src, off + 24u64),
+            wire.get_f64_le(src, off + 32u64),
+        ],
+        quat: [
+            wire.get_f32_le(src, off + 40u64),
+            wire.get_f32_le(src, off + 44u64),
+            wire.get_f32_le(src, off + 48u64),
+            wire.get_f32_le(src, off + 52u64),
+        ],
+        scale: [
+            wire.get_f32_le(src, off + 56u64),
+            wire.get_f32_le(src, off + 60u64),
+            wire.get_f32_le(src, off + 64u64),
+        ],
+        flags: wire.get_u16_le(src, off + 68u64),
+        pad: 0u16,
+    }
+    if !world_item_valid(inst) {
+        return .None
+    }
+    .Some(inst)
+}
+
+/// Returns `true` when `cmd` is valid and its `[text_off..text_off+text_len]` slice is valid UTF-8 inside `pool`.
+@budget(max_heap_allocs: 0)
+pub fn world_text_valid(cmd: WorldTextCmd, pool: [u8]) -> bool {
+    if (cmd.flags & (~WORLD_TEXT_FLAG_VALID_MASK)) != 0u16 {
+        return false
+    }
+    if (cmd.flags & WORLD_TEXT_ALIGN_MASK) > WORLD_TEXT_ALIGN_RIGHT {
+        return false
+    }
+    if !wr_pos_valid(cmd.pos) {
+        return false
+    }
+    if (cmd.flags & WORLD_TEXT_FLAG_BILLBOARD) == 0u16 && !wr_quat_valid(cmd.quat) {
+        return false
+    }
+    if !std.f32.is_finite(cmd.scale) || cmd.scale <= 0.0f32 || cmd.scale > WR_MAX_SCALE {
+        return false
+    }
+    if cmd.text_len == 0u16 || cmd.text_len > WORLD_TEXT_MAX_LEN {
+        return false
+    }
+    let off: u64 = cmd.text_off.to_u64()
+    let len: u64 = cmd.text_len.to_u64()
+    if off > pool.len() || len > pool.len() - off {
+        return false
+    }
+    try { std.bytes.validate_utf8(pool[off..(off + len)])?; true } catch { std.Malformed { .. } => false }
+}
+
+/// Encodes one `WorldTextCmd` into `out[off..off+64]` in little-endian layout.
+@budget(max_heap_allocs: 0)
+pub fn encode_world_text(mut out: [u8], off: u64, cmd: WorldTextCmd) -> bool {
+    if off > out.len() || out.len() - off < WORLD_TEXT_WIRE_BYTES {
+        return false
+    }
+    wire.put_f64_le(mut out, off + 0u64, cmd.pos[0u64])
+    wire.put_f64_le(mut out, off + 8u64, cmd.pos[1u64])
+    wire.put_f64_le(mut out, off + 16u64, cmd.pos[2u64])
+    wire.put_f32_le(mut out, off + 24u64, cmd.quat[0u64])
+    wire.put_f32_le(mut out, off + 28u64, cmd.quat[1u64])
+    wire.put_f32_le(mut out, off + 32u64, cmd.quat[2u64])
+    wire.put_f32_le(mut out, off + 36u64, cmd.quat[3u64])
+    wire.put_f32_le(mut out, off + 40u64, cmd.scale)
+    wire.put_u32_le(mut out, off + 44u64, cmd.rgba)
+    wire.put_u32_le(mut out, off + 48u64, cmd.bg_rgba)
+    wire.put_u32_le(mut out, off + 52u64, cmd.text_off)
+    wire.put_u16_le(mut out, off + 56u64, cmd.text_len)
+    out[off + 58u64] = if cmd.block_light > 15u8 { 15u8 } else { cmd.block_light }
+    out[off + 59u64] = if cmd.sky_light > 15u8 { 15u8 } else { cmd.sky_light }
+    wire.put_u16_le(mut out, off + 60u64, cmd.flags)
+    wire.put_u16_le(mut out, off + 62u64, 0u16)
+    true
+}
+
+/// Decodes one `WorldTextCmd` from `src[off..off+64]` (caller validates against `utf8_pool` via `world_text_valid`).
+@budget(max_heap_allocs: 0)
+pub fn decode_world_text(src: [u8], off: u64) -> Option<WorldTextCmd> {
+    if off > src.len() || src.len() - off < WORLD_TEXT_WIRE_BYTES {
+        return .None
+    }
+    let bl: u8 = src[off + 58u64]
+    let sl: u8 = src[off + 59u64]
+    .Some(WorldTextCmd {
+        pos: [
+            wire.get_f64_le(src, off + 0u64),
+            wire.get_f64_le(src, off + 8u64),
+            wire.get_f64_le(src, off + 16u64),
+        ],
+        quat: [
+            wire.get_f32_le(src, off + 24u64),
+            wire.get_f32_le(src, off + 28u64),
+            wire.get_f32_le(src, off + 32u64),
+            wire.get_f32_le(src, off + 36u64),
+        ],
+        scale: wire.get_f32_le(src, off + 40u64),
+        rgba: wire.get_u32_le(src, off + 44u64),
+        bg_rgba: wire.get_u32_le(src, off + 48u64),
+        text_off: wire.get_u32_le(src, off + 52u64),
+        text_len: wire.get_u16_le(src, off + 56u64),
+        block_light: if bl > 15u8 { 15u8 } else { bl },
+        sky_light: if sl > 15u8 { 15u8 } else { sl },
+        flags: wire.get_u16_le(src, off + 60u64),
+        pad: 0u16,
+    })
+}
+
+/// Returns `true` when `Ui.entity` arguments are valid and finite.
+@budget(max_heap_allocs: 0)
+pub fn ui_entity_args_valid(entity: ai.EntityId, type_hash: u64, r: Rect, scale: f32, yaw_deg: f32, pitch_deg: f32) -> bool {
+    if entity.bits == 0u64 && type_hash == 0u64 {
+        return false
+    }
+    if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y)
+        || !std.f32.is_finite(r.w) || !std.f32.is_finite(r.h)
+        || r.w <= 0.0f32 || r.h <= 0.0f32
+    {
+        return false
+    }
+    if !std.f32.is_finite(scale) || scale < 0.0f32 || scale > UI_ENTITY_MAX_SCALE {
+        return false
+    }
+    std.f32.is_finite(yaw_deg) && std.f32.is_finite(pitch_deg)
+}
+
+/// Encodes the 48-byte fixed `OP_UI_ENTITY` request header into `out[0..48]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_ui_entity_req_fixed(
+    mut out: [u8],
+    entity: ai.EntityId,
+    type_hash: u64,
+    r: Rect,
+    scale: f32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    id_len: u32,
+) -> bool {
+    if out.len() < UI_ENTITY_REQ_FIXED_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, entity.bits)
+    wire.put_u64_le(mut out, 8u64, type_hash)
+    wire.put_f32_le(mut out, 16u64, r.x)
+    wire.put_f32_le(mut out, 20u64, r.y)
+    wire.put_f32_le(mut out, 24u64, r.w)
+    wire.put_f32_le(mut out, 28u64, r.h)
+    wire.put_f32_le(mut out, 32u64, scale)
+    wire.put_f32_le(mut out, 36u64, yaw_deg)
+    wire.put_f32_le(mut out, 40u64, pitch_deg)
+    wire.put_u32_le(mut out, 44u64, id_len)
+    true
+}
+
+/// Decodes and validates an `OP_UI_ENTITY` request (`48 B` fixed + `id_len` UTF-8 bytes).
+@budget(max_heap_allocs: 0)
+pub fn decode_ui_entity_req(src: [u8]) -> Option<(ai.EntityId, u64, Rect, f32, f32, f32)> {
+    if src.len() < UI_ENTITY_REQ_FIXED_BYTES {
+        return .None
+    }
+    let id_len: u64 = wire.get_u32_le(src, 44u64).to_u64()
+    if id_len > UI_ENTITY_MAX_ID_BYTES || src.len() != UI_ENTITY_REQ_FIXED_BYTES + id_len {
+        return .None
+    }
+    let id_ok: bool = if id_len == 0u64 { true } else { try { std.bytes.validate_utf8(src[UI_ENTITY_REQ_FIXED_BYTES..src.len()])?; true } catch { std.Malformed { .. } => false } }
+    if !id_ok {
+        return .None
+    }
+    let ent: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(src, 0u64) }
+    let th: u64 = wire.get_u64_le(src, 8u64)
+    let r: Rect = Rect {
+        x: wire.get_f32_le(src, 16u64),
+        y: wire.get_f32_le(src, 20u64),
+        w: wire.get_f32_le(src, 24u64),
+        h: wire.get_f32_le(src, 28u64),
+    }
+    let sc: f32 = wire.get_f32_le(src, 32u64)
+    let yaw: f32 = wire.get_f32_le(src, 36u64)
+    let pitch: f32 = wire.get_f32_le(src, 40u64)
+    if !ui_entity_args_valid(ent, th, r, sc, yaw, pitch) {
+        return .None
+    }
+    .Some((ent, th, r, sc, yaw, pitch))
+}

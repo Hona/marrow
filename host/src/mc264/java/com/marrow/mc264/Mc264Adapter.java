@@ -232,6 +232,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile Mc264LodRenderer lodRenderer;
     private volatile Mc264Atmosphere atmosphere;
     private volatile Mc264CameraOps cameraOps;
+    private volatile Mc264WorldItemText worldItemText;
     private final MarrowOpenAlAudio audio;
     private final Mc264StackSerializer stackSerializer;
     private final Mc264ItemComponents itemComponents;
@@ -6285,6 +6286,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.ensureBloodstream();
         ad.ensureAtmosphere();
         ad.ensureCameraOps();
+        ad.ensureWorldItemText();
         if (!ad.runtime.isInitialized() && ad.runtime.backend().isBound()) {
             ad.runtime.init(0L);
             if (ad.runtime.isInitialized()) {
@@ -7560,6 +7562,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (camOps != null) {
             camOps.reset(mc != null ? mc : ad.client, ad.runtime);
         }
+        Mc264WorldItemText wit = ad.worldItemText;
+        if (wit != null) {
+            wit.reset();
+        }
         Mc264LodRenderer lod = ad.lodRenderer;
         if (lod != null) {
             lod.onWorldChanged(ad.runtime);
@@ -7639,6 +7645,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
         ad.audio.shutdown();
+        ad.closeWorldItemText();
         ad.closeCameraOps(mc);
         ad.closeAtmosphere();
         ad.closeLodRenderer();
@@ -7933,6 +7940,79 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return co != null && co.isHandHidden();
     }
 
+    private Mc264WorldItemText ensureWorldItemText() {
+        Mc264WorldItemText wit = this.worldItemText;
+        if (wit == null) {
+            synchronized (this) {
+                wit = this.worldItemText;
+                if (wit == null) {
+                    Mc264WorldItemText created = new Mc264WorldItemText(
+                        this::resolveWorldRenderStack, this::resolveClientEntity);
+                    if (this.worldBridge != null) {
+                        this.worldBridge.setWorldRenderSink(created::applyResourcePacket);
+                        this.worldBridge.setPostGuiOverlay(created::hasPendingUiEntities, created::flushUiEntities);
+                    }
+                    this.worldItemText = created;
+                    wit = created;
+                }
+            }
+        }
+        return wit;
+    }
+
+    private void closeWorldItemText() {
+        if (worldBridge != null) {
+            worldBridge.setWorldRenderSink(null);
+            worldBridge.setPostGuiOverlay(null, null);
+        }
+        Mc264WorldItemText wit = this.worldItemText;
+        this.worldItemText = null;
+        if (wit != null) {
+            wit.close();
+        }
+    }
+
+    private ItemStack resolveWorldRenderStack(long itemHash, int metaId) {
+        if (itemHash == 0L || metaId == ComponentInternBridge.META_ID_INVALID) {
+            return ItemStack.EMPTY;
+        }
+        Item item = resolveItemByHash(itemHash);
+        if (item != null) {
+            if (item == Items.AIR) return ItemStack.EMPTY;
+            if (metaId == ComponentInternBridge.META_ID_EMPTY) return new ItemStack(item);
+            if (runtime.componentBridge().lookupBytes(metaId) == null) return ItemStack.EMPTY;
+            ItemStack rich = buildItemStack(item, itemHash, 1, metaId, "WORLD_ITEM_META");
+            return rich != null ? rich : ItemStack.EMPTY;
+        }
+        return resolveItemStackForIcon(itemHash);
+    }
+
+    private Entity resolveClientEntity(long rawIdBits) {
+        Minecraft mc = this.client;
+        if (mc == null || mc.level == null || rawIdBits == 0L) return null;
+        long gen = rawIdBits >>> 32;
+        if (gen == TRANSIENT_ENTITY_GEN) {
+            Integer mapped = transientToMcId.get(rawIdBits);
+            return mapped != null ? mc.level.getEntity(mapped) : null;
+        }
+        if (gen != 1L) return null;
+        return mc.level.getEntity((int) rawIdBits);
+    }
+
+    /** After-invoke hook on {@code FirstPersonHandsAndItemsRenderer.submitArmWithItem} for held-item sub-items. */
+    public static void onFirstPersonItemSubmit(
+        net.minecraft.world.InteractionHand hand,
+        com.mojang.blaze3d.vertex.PoseStack poseStack,
+        net.minecraft.client.renderer.SubmitNodeCollector collector,
+        int packedLight
+    ) {
+        Mc264Adapter ad = active;
+        Mc264WorldItemText wit = ad != null ? ad.worldItemText : null;
+        if (wit != null) {
+            wit.onFirstPersonItemSubmit(ad.client, ad.runtime, hand, poseStack, collector, packedLight);
+        }
+    }
+
     /** Head veto on {@code LevelRenderer.submitBlockOutline} for {@code Gpu.set_block_outline_hidden}. */
     public static boolean shouldSuppressBlockOutline() {
         Mc264Adapter ad = active;
@@ -8079,6 +8159,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.lightPass.skip();
             }
             ad.worldBridge.flushWorldPost(mc, ad.runtime);
+            Mc264WorldItemText wit = ad.worldItemText;
+            if (wit != null) {
+                wit.flushWorldPost(mc, ad.runtime, camera, projection);
+            }
         }
     }
 
@@ -8134,6 +8218,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.runtime.drainClientCommands();
             }
             ad.worldBridge.flushPostGui(ad.client, ad.runtime);
+            Mc264WorldItemText witEnd = ad.worldItemText;
+            if (witEnd != null) {
+                witEnd.endFrame();
+            }
             if (wantFrameEnd) {
                 ad.runtime.onFrameEnd(ad.client);
                 ad.runtime.drainClientCommands();
@@ -9411,6 +9499,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264CameraOps camOps = ad.cameraOps;
             if (camOps != null) {
                 camOps.reset(mc != null ? mc : ad.client, ad.runtime);
+            }
+            Mc264WorldItemText wit = ad.worldItemText;
+            if (wit != null) {
+                wit.reset();
             }
             Mc264LodRenderer lod = ad.lodRenderer;
             if (lod != null) {

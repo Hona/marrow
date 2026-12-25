@@ -184,6 +184,12 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_CLOUD_RANGE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_CLOUD_RANGE;
     /** {@code CMD_MRHI_RESOURCE} sub-op: composed camera view-control override ({@code 16} B). */
     public static final int RES_CAMERA_CTRL = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_CAMERA_CTRL;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: in-world/hand 3D {@code ItemStack} batch. */
+    public static final int RES_WORLD_ITEMS = com.marrow.hostcore.WorldRenderCodec.MRHI_RES_WORLD_ITEMS;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: in-world 3D Minecraft-font text batch. */
+    public static final int RES_WORLD_TEXT = com.marrow.hostcore.WorldRenderCodec.MRHI_RES_WORLD_TEXT;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: {@code Ui.entity} 3D entity preview ({@code 72} B). */
+    public static final int RES_UI_ENTITY = com.marrow.hostcore.WorldRenderCodec.MRHI_RES_UI_ENTITY;
     private static final int MAX_MOD_LIGHTS = 16;
     private static final ValueLayout.OfShort I16_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt I32_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -237,6 +243,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private volatile java.util.function.Consumer<ByteBuffer> bloodstreamStateSink;
     private volatile java.util.function.Consumer<ByteBuffer> atmosphereSink;
     private volatile java.util.function.Consumer<ByteBuffer> cameraSink;
+    private volatile java.util.function.Consumer<ByteBuffer> worldRenderSink;
+    private volatile java.util.function.BooleanSupplier postGuiOverlayPending;
+    private volatile java.util.function.BiConsumer<Minecraft, HostCoreRuntime> postGuiOverlay;
     private float worldSkyDarken;
     private float worldAmbientFloor;
     private float worldNightVision;
@@ -306,6 +315,20 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     /** Installs the immediate sink for {@link #RES_CAMERA_CTRL}. */
     public void setCameraSink(java.util.function.Consumer<ByteBuffer> sink) {
         this.cameraSink = sink;
+    }
+
+    /** Installs the immediate sink for {@link #RES_WORLD_ITEMS}, {@link #RES_WORLD_TEXT}, and {@link #RES_UI_ENTITY}. */
+    public void setWorldRenderSink(java.util.function.Consumer<ByteBuffer> sink) {
+        this.worldRenderSink = sink;
+    }
+
+    /** Installs a callback invoked after {@code ui48} replay and before {@code /screenshot} readback. */
+    public void setPostGuiOverlay(
+        java.util.function.BooleanSupplier pending,
+        java.util.function.BiConsumer<Minecraft, HostCoreRuntime> renderer
+    ) {
+        this.postGuiOverlayPending = pending;
+        this.postGuiOverlay = renderer;
     }
 
     /** Installs the immediate sink for {@link #RES_BLOODSTREAM_ZIP} ({@code BSZN} v1) packets. */
@@ -540,7 +563,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (mc.level == null && !pendingStreams.isEmpty()) {
             discardStreams(pendingStreams);
         }
-        if (pendingUiStreams.isEmpty() && pendingResources.isEmpty() && pendingScreenshots.isEmpty() && !iconBaker.hasPending()) return 0;
+        java.util.function.BooleanSupplier ovPending = this.postGuiOverlayPending;
+        boolean hasOverlay = ovPending != null && ovPending.getAsBoolean();
+        if (pendingUiStreams.isEmpty() && pendingResources.isEmpty() && pendingScreenshots.isEmpty() && !iconBaker.hasPending() && !hasOverlay) return 0;
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null || rt.getColorTextureView() == null) {
@@ -572,6 +597,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
         // Defer encoder.submit() to Minecraft.renderFrame() to avoid a mid-frame GPU drain on the singleton encoder.
         int cmds = flushQueue(pendingUiStreams, device, color, depth, rt.width, rt.height, rfs, runtime, true, false, false);
+        java.util.function.BiConsumer<Minecraft, HostCoreRuntime> ov = this.postGuiOverlay;
+        if (ov != null) {
+            ov.accept(mc, runtime);
+        }
         if (!pendingScreenshots.isEmpty() && runtime != null && runtime.gameDir() != null) {
             serviceScreenshots(device, rt.getColorTextureView().texture(), rt.width, rt.height, runtime);
         }
@@ -766,6 +795,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             }
             if (subAtmo == RES_CAMERA_CTRL) {
                 java.util.function.Consumer<ByteBuffer> sink = this.cameraSink;
+                if (sink != null) {
+                    sink.accept(bbAtmo);
+                }
+                markArenaConsumed(record);
+                return;
+            }
+            if (subAtmo == RES_WORLD_ITEMS || subAtmo == RES_WORLD_TEXT || subAtmo == RES_UI_ENTITY) {
+                java.util.function.Consumer<ByteBuffer> sink = this.worldRenderSink;
                 if (sink != null) {
                     sink.accept(bbAtmo);
                 }

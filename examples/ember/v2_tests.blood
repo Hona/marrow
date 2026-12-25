@@ -5006,6 +5006,8 @@ priv layer V2tCountingGpu(
     fn set_smooth_camera_override(mode: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_smooth_camera_override(mode) } }
     fn set_hand_hidden(hidden: bool) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_hand_hidden(hidden) } }
     fn set_block_outline_hidden(hidden: bool) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_block_outline_hidden(hidden) } }
+    fn world_item_draw(instances: [marrow.WorldItemInstance]) -> u32 { provide { marrow.SimHost(s) } { marrow.Gpu.world_item_draw(instances) } }
+    fn world_text_draw(cmds: [marrow.WorldTextCmd], utf8_pool: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Gpu.world_text_draw(cmds, utf8_pool) } }
 }
 
 @budget(max_heap_allocs: 0)

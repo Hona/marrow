@@ -5445,13 +5445,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 43, "expected 43 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 79,
-            "expected 79 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 80,
+            "expected 80 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 80,
-            "expected 80 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 81,
+            "expected 81 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 81, "expected 81 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 82, "expected 82 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
@@ -6032,6 +6032,12 @@ public final class Mc264HooksTest {
                             "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V");
                         check(outInv.contains(Mc264Hooks.ADAPTER + ".shouldSuppressBlockOutline"),
                             "patched 26.4.1 LevelRenderer.submitBlockOutline vetoes via shouldSuppressBlockOutline: " + outInv);
+                    }
+                    if (Mc264Hooks.CLS_FIRST_PERSON_HANDS.equals(internal)) {
+                        Set<String> fpInv = methodInvokes(patched, "submitArmWithItem",
+                            "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;FFLnet/minecraft/world/InteractionHand;FLnet/minecraft/world/item/ItemStack;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V");
+                        check(fpInv.contains(Mc264Hooks.ADAPTER + ".onFirstPersonItemSubmit"),
+                            "patched 26.4.1 FirstPersonHandsAndItemsRenderer.submitArmWithItem invokes onFirstPersonItemSubmit: " + fpInv);
                     }
                     if (Mc264Hooks.CLS_FOG_RENDERER.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "updateBuffer", Mc264Hooks.DESC_FOG_UPDATE_BUFFER);
@@ -6716,6 +6722,8 @@ public final class Mc264HooksTest {
                 "Mc264Adapter exports public static shouldHideFirstPersonHand()Z");
             check(adapterExported.contains("shouldSuppressBlockOutline()Z"),
                 "Mc264Adapter exports public static shouldSuppressBlockOutline()Z");
+            check(adapterExported.contains("onFirstPersonItemSubmit(Lnet/minecraft/world/InteractionHand;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V"),
+                "Mc264Adapter exports public static onFirstPersonItemSubmit");
             check(adapterExported.contains("onFogUpdateBuffer" + Mc264Hooks.DESC_FOG_UPDATE_BUFFER),
                 "Mc264Adapter exports public static onFogUpdateBuffer" + Mc264Hooks.DESC_FOG_UPDATE_BUFFER);
             // Verify Mc264RegistrySwap exports every static trampoline invoked by injected reset methods,
