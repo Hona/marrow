@@ -6361,8 +6361,9 @@ public final class HostCoreRuntime {
      * {@code 0} when unsubscribed, uninitialized, out of bounds, or on same-thread re-entry.
      * Callers drain {@code server_cmd} after this method returns so cascading hooks (such as
      * {@code onTrackingEnd} during {@code discard()}) run cleanly without re-entering the mailbox.
+     * {@code x}, {@code y} and {@code z} are the block position of the event, as {@code event_context()} reports it.
      */
-    public int dispatchServerEvent(long hookBit, int kind, byte[] payload, int len, int dim) {
+    public int dispatchServerEvent(long hookBit, int kind, byte[] payload, int len, int dim, int x, int y, int z) {
         if (shutdownDone || !initialized || kind <= 0 || payload == null
             || len < 0 || len > payload.length || len > ServerEventCodec.MSE1_MAX_PAYLOAD_BYTES
             || (activeHooksMask & hookBit) == 0L) {
@@ -6384,6 +6385,9 @@ public final class HostCoreRuntime {
                     return 0;
                 }
                 int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+                int prevX = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS);
+                int prevY = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L);
+                int prevZ = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L);
                 try {
                     mailbox.putInt(4L, kind);
                     mailbox.putInt(8L, len);
@@ -6395,10 +6399,16 @@ public final class HostCoreRuntime {
                     mailbox.putInt(0L, ServerEventCodec.MSE1_MAGIC);
                     backend.releaseFence();
                     frame.putInt(HostAbi.HF_DIMENSION_ID, dim);
+                    frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS, x);
+                    frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L, y);
+                    frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L, z);
                     int out = dispatchIfActive(hookBit);
                     return Math.max(0, out);
                 } finally {
                     frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+                    frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS, prevX);
+                    frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L, prevY);
+                    frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L, prevZ);
                     mailbox.putInt(0L, 0);
                     mailbox.fillZero(4L, ServerEventCodec.MSE1_HEADER_BYTES - 4 + len);
                     backend.releaseFence();
