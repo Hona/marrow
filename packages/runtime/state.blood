@@ -1153,6 +1153,8 @@ pub struct DomainCallCtx {
     pub in_combat_damage: bool
     /// Active `CombatEventInfo` for the parked domain.
     pub current_combat_info: marrow.CombatEventInfo
+    /// Active `XpOrbEvent` for the parked domain (`.None` outside `HOOK_XP_ORB`).
+    pub current_xp_orb_event: Option<marrow.XpOrbEvent>
     /// Accumulated `wire.OUT_*` flags belonging strictly to the parked domain.
     pub out_flags: u32
     /// Active dimension ID for the parked domain.
@@ -1173,6 +1175,7 @@ pub fn DomainCallCtx.new() -> DomainCallCtx {
         current_command_text: "",
         in_combat_damage: false,
         current_combat_info: marrow.combat_event_info_empty(),
+        current_xp_orb_event: .None,
         out_flags: 0u32,
         dim: 0i32,
         frame_addr: 0u64,
@@ -1194,6 +1197,7 @@ priv fn rt_bridge_mount_domain(mut b: HostBridge, want: u8) needs { RtC } {
     std.mem.swap<str>(mut b.current_command_text, mut b.alt_ctx.current_command_text)
     std.mem.swap<bool>(mut b.in_combat_damage, mut b.alt_ctx.in_combat_damage)
     std.mem.swap<marrow.CombatEventInfo>(mut b.current_combat_info, mut b.alt_ctx.current_combat_info)
+    std.mem.swap<Option<marrow.XpOrbEvent>>(mut b.current_xp_orb_event, mut b.alt_ctx.current_xp_orb_event)
     std.mem.swap<u32>(mut b.out_flags, mut b.alt_ctx.out_flags)
     std.mem.swap<i32>(mut b.dim, mut b.alt_ctx.dim)
     std.mem.swap<u64>(mut b.frame_addr, mut b.alt_ctx.frame_addr)
@@ -1224,6 +1228,7 @@ priv fn rt_bridge_reset_alt_ctx(mut ctx: DomainCallCtx, is_srv: bool, dim: i32, 
     }
     ctx.in_combat_damage = false
     ctx.current_combat_info = marrow.combat_event_info_empty()
+    ctx.current_xp_orb_event = .None
     ctx.out_flags = 0u32
     ctx.dim = dim
     ctx.frame_addr = frame_addr

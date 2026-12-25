@@ -1771,7 +1771,7 @@ test "BMOD_OP_EXT_HOOK and MPL1 constants preserve HOOK_ACTIVE_COUNT=48 and ABI_
     assert BMOD_EXT_HOOKS_TAG != BMOD_SLOT_FEAT_TAG
     assert EXT_HOOK_ACTIVE_BIT == (1u64 << 62u64)
     assert EXT_HOOK_DISPATCH_TAG == (1u64 << 62u64)
-    assert (EXT_HOOK_ACTIVE_BIT & ((1u64 << 48u64) - 1u64)) == 0u64
+    assert (EXT_HOOK_ACTIVE_BIT & ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)) == 0u64
     assert EXT_HOOK_COUNT == 3u64
     assert EXT_HOOK_ID_PLAYER_DEATH == 1u32 && EXT_HOOK_ID_PLAYER_RESPAWN == 2u32 && EXT_HOOK_ID_ENTITY_EVENT == 3u32
     assert EXT_HOOK_PLAYER_DEATH == 1u64 && EXT_HOOK_PLAYER_RESPAWN == 2u64 && EXT_HOOK_ENTITY_EVENT == 4u64
@@ -1787,6 +1787,7 @@ test "BMOD_OP_EXT_HOOK and MPL1 constants preserve HOOK_ACTIVE_COUNT=48 and ABI_
     assert EXT_HOOK_EVENT_ID_BASE == 1000u16
     assert !is_ext_hook_dispatch(HOOK_PLAYER_JOIN)
     assert !is_ext_hook_dispatch(1u64 << 47u64)
+    assert !is_ext_hook_dispatch(HOOK_XP_ORB)
 
     // MPL1 LE FourCC and mailbox fit.
     let magic_buf: [u8; 4] = [0u8; 4]
