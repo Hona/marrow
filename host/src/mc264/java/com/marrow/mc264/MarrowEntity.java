@@ -10,6 +10,8 @@ import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
@@ -17,6 +19,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.PathfinderMob;
+import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.storage.ValueInput;
@@ -30,7 +33,7 @@ import net.minecraft.world.phys.Vec3;
  * <p>Persists its Marrow definition index and spawn-time transient handle via {@link ValueOutput}
  * and {@link ValueInput} with zero reflection or runtime bytecode generation.
  */
-public final class MarrowEntity extends PathfinderMob implements MarrowSeatedEntity {
+public class MarrowEntity extends PathfinderMob implements MarrowSeatedEntity {
     private static final String KEY_DEF_ID = "marrow_def_id";
     private static final String KEY_TRANSIENT_ID = "marrow_transient_id";
     private static final String KEY_SAVED_SEATS = "marrow_saved_seats";
@@ -57,6 +60,10 @@ public final class MarrowEntity extends PathfinderMob implements MarrowSeatedEnt
     private final boolean saveable;
     private final boolean pushable;
     private final boolean weightless;
+    private final boolean persistent;
+    private final boolean silentDefaultSounds;
+    private final boolean noDrown;
+    private final boolean noFluidPush;
     private final int[] seatOccupants = new int[McntDefs.MAX_ENTITY_SEATS];
     private final HashMap<UUID, Integer> savedSeatsByUuid = new HashMap<>();
     private int pendingSeatRiderId = EMPTY_SEAT;
@@ -106,6 +113,10 @@ public final class MarrowEntity extends PathfinderMob implements MarrowSeatedEnt
         this.saveable = (flags & McntDefs.ENT_SAVEABLE) != 0 && type != null && type.canSerialize();
         this.pushable = (flags & McntDefs.ENT_PUSHABLE) != 0;
         this.weightless = (flags & McntDefs.ENT_NO_GRAVITY) != 0;
+        this.persistent = (flags & McntDefs.ENT_PERSISTENT) != 0;
+        this.silentDefaultSounds = (flags & McntDefs.ENT_SILENT_DEFAULT_SOUNDS) != 0;
+        this.noDrown = (flags & McntDefs.ENT_NO_DROWN) != 0;
+        this.noFluidPush = (flags & McntDefs.ENT_NO_FLUID_PUSH) != 0;
         Arrays.fill(this.seatOccupants, EMPTY_SEAT);
     }
 
@@ -149,6 +160,72 @@ public final class MarrowEntity extends PathfinderMob implements MarrowSeatedEnt
     @Override
     public boolean isNoGravity() {
         return weightless || super.isNoGravity();
+    }
+
+    /** Hostile {@link MarrowEntity} subclass implementing {@link Enemy} for {@link McntDefs#ENT_HOSTILE}. */
+    public static final class Hostile extends MarrowEntity implements Enemy {
+        public Hostile(
+            EntityType<? extends PathfinderMob> type,
+            Level level,
+            int defId,
+            long transientId,
+            List<McntDefs.EntitySeat> seats,
+            boolean noSneakDismount,
+            int flags
+        ) {
+            super(type, level, defId, transientId, seats, noSneakDismount, flags);
+        }
+
+        @Override
+        public SoundSource getSoundSource() {
+            return SoundSource.HOSTILE;
+        }
+    }
+
+    /** Creates {@link Hostile} when {@link McntDefs#ENT_HOSTILE} is set, otherwise a plain {@link MarrowEntity}. */
+    public static MarrowEntity create(
+        EntityType<? extends PathfinderMob> type,
+        Level level,
+        int defId,
+        long transientId,
+        List<McntDefs.EntitySeat> seats,
+        boolean noSneakDismount,
+        int flags
+    ) {
+        if ((flags & McntDefs.ENT_HOSTILE) != 0) {
+            return new Hostile(type, level, defId, transientId, seats, noSneakDismount, flags);
+        }
+        return new MarrowEntity(type, level, defId, transientId, seats, noSneakDismount, flags);
+    }
+
+    @Override
+    public boolean removeWhenFarAway(double distanceToClosestPlayer) {
+        return !persistent && super.removeWhenFarAway(distanceToClosestPlayer);
+    }
+
+    @Override
+    protected SoundEvent getHurtSound(DamageSource source) {
+        return silentDefaultSounds ? null : super.getHurtSound(source);
+    }
+
+    @Override
+    protected SoundEvent getDeathSound() {
+        return silentDefaultSounds ? null : super.getDeathSound();
+    }
+
+    @Override
+    public boolean canBreatheUnderwater() {
+        return noDrown || super.canBreatheUnderwater();
+    }
+
+    @Override
+    protected int decreaseAirSupply(int currentAir) {
+        return noDrown ? currentAir : super.decreaseAirSupply(currentAir);
+    }
+
+    @Override
+    public boolean isPushedByFluid() {
+        return !noFluidPush && super.isPushedByFluid();
     }
 
     /** Returns {@code true} when this entity carries {@code ENT_SAVEABLE} and a serializable type. */

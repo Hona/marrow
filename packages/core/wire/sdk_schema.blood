@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 584 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 591 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(584u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(591u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 41u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -343,7 +343,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 63u32, name: "OP_GPU_CAMERA_MATRICES", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 64u32, name: "OP_GPU_SET_DETACHED_CAMERA", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 65u32, name: "OP_GPU_SET_LIGHTMAP_BRIGHTNESS", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 132u32 })
+    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 133u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 3u32, name: "OP_WR_RAYCAST", wire_rev: 1u32 })
@@ -476,7 +476,8 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 130u32, name: "OP_WR_REDSTONE_WIRE_EVENT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 131u32, name: "OP_WR_REDSTONE_WIRE_PROBE_BOX", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 132u32, name: "OP_WR_REDSTONE_WIRE_PROBE_BATCH", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 108u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 133u32, name: "OP_WR_MATCH_COOKING", wire_rev: 1u32 })
+    svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 114u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 3u32, name: "OP_WW_SPAWN_ENTITY", wire_rev: 1u32 })
@@ -585,6 +586,12 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 106u32, name: "OP_WW_COMPONENT_SET_CONTAINER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 107u32, name: "OP_WW_REDSTONE_WIRE_SET_HANDLER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 108u32, name: "OP_WW_REDSTONE_WIRE_SUBMIT_OPS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 109u32, name: "OP_WW_ENTITY_EFFECT_EX", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 110u32, name: "OP_WW_SET_CONTAINER_LOOT_TABLE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 111u32, name: "OP_WW_LOOT_ACTORS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 112u32, name: "OP_WW_EMIT_GAME_EVENT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 113u32, name: "OP_WW_ENTITY_SET_AABB", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 114u32, name: "OP_WW_ENTITY_SET_PICK_ITEM", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 9u32, name: "Save", side: .Common, cap_bit: 1u64 << 9u64, op_count: 5u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 1u32, name: "OP_SAVE_SAVE_BLOB", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 2u32, name: "OP_SAVE_LOAD_BLOB", wire_rev: 1u32 })
@@ -843,6 +850,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
         out.push(cur)
     }
     // 556-opcode ABI v4 snapshot (17 services, #662 composable terrain shader hooks and bindings).
+    // 584-opcode ABI v4 snapshot (17 services, #709 Core.note_sim_activity).
+    let p584_counts: [u32; 17] = [41u32, 26u32, 4u32, 19u32, 4u32, 122u32, 65u32, 132u32, 108u32, 5u32, 14u32, 14u32, 9u32, 6u32, 5u32, 2u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p584_counts) is .Some(h584) {
+        if !out.contains(h584) {
+            out.push(h584)
+        }
+    }
     // 567-opcode ABI v4 snapshot (17 services, #666 client particles, filter, biome climate, heightmap, client event rings).
     // 583-opcode ABI v4 snapshot (17 services, #695 RWE1 batched redstone wire evaluator).
     let p583_counts: [u32; 17] = [40u32, 26u32, 4u32, 19u32, 4u32, 122u32, 65u32, 132u32, 108u32, 5u32, 14u32, 14u32, 9u32, 6u32, 5u32, 2u32, 8u32]
@@ -1458,7 +1472,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(584u32)
+    assert validate_sdk_schema(schema) == .Ok(591u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -1785,10 +1799,18 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_WR_REDSTONE_WIRE_EVENT: u32 = 0x0782u32")
     assert emitted.contains("pub const OP_WR_REDSTONE_WIRE_PROBE_BOX: u32 = 0x0783u32")
     assert emitted.contains("pub const OP_WR_REDSTONE_WIRE_PROBE_BATCH: u32 = 0x0784u32")
+    assert emitted.contains("pub const OP_WR_MATCH_COOKING: u32 = 0x0785u32")
     assert emitted.contains("pub const OP_WW_REDSTONE_WIRE_SET_HANDLER: u32 = 0x086Bu32")
     assert emitted.contains("pub const OP_WW_REDSTONE_WIRE_SUBMIT_OPS: u32 = 0x086Cu32")
     assert emitted.contains("pub const OP_CORE_NOTE_SIM_ACTIVITY: u32 = 0x0029u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 584u32")
+    assert emitted.contains("pub const OP_WW_ENTITY_EFFECT_EX: u32 = 0x086Du32")
+    assert emitted.contains("pub const OP_WW_SET_CONTAINER_LOOT_TABLE: u32 = 0x086Eu32")
+    assert emitted.contains("pub const OP_WW_LOOT_ACTORS: u32 = 0x086Fu32")
+    assert emitted.contains("pub const OP_WW_EMIT_GAME_EVENT: u32 = 0x0870u32")
+    assert emitted.contains("pub const OP_WW_ENTITY_SET_AABB: u32 = 0x0871u32")
+    assert emitted.contains("pub const OP_WW_ENTITY_SET_PICK_ITEM: u32 = 0x0872u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 591u32")
+    assert emitted.contains("0x0E4611153AE9B44Au64 => true,")
     assert emitted.contains("0x32DE21984CBE9946u64 => true,")
     assert emitted.contains("0x6F7FB62602418EE1u64 => true,")
     assert emitted.contains("0x1AECB5AA9DDB141Eu64 => true,")

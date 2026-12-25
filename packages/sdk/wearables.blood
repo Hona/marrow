@@ -48,8 +48,10 @@ pub const ATTACH_FLAG_FULLBRIGHT: u8 = 1u8 << 2u8
 pub const ATTACH_FLAG_SLIM_ONLY: u8 = 1u8 << 3u8
 /// `EntityAttachment.flags` bit 4: render only on `PlayerModelType.WIDE` avatars.
 pub const ATTACH_FLAG_WIDE_ONLY: u8 = 1u8 << 4u8
+/// `EntityAttachment.flags` bit 5: apply `LivingEntityRenderer.getOverlayCoords` (hurt red flash) instead of `NO_OVERLAY`.
+pub const ATTACH_FLAG_HURT_OVERLAY: u8 = 1u8 << 5u8
 /// Bitmask of all valid `ATTACH_FLAG_*` bits.
-pub const ATTACH_FLAG_MASK: u8 = 0x1Fu8
+pub const ATTACH_FLAG_MASK: u8 = 0x3Fu8
 
 /// `ItemDisplayContext` ordinal for `NONE` (`0`).
 pub const DISPLAY_CTX_NONE: u8 = 0u8

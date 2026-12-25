@@ -96,6 +96,12 @@ public final class PlayerInvSync {
     public static final int PLAYER_FLAG_LEFT_HANDED = 1 << 14;
     /** {@code PlayerVitals.flags} bit 15: player's eyes are submerged in water ({@code Entity.isUnderWater()}). */
     public static final int PLAYER_FLAG_UNDER_WATER = 1 << 15;
+    /** {@code PlayerVitals.flags} bit 16: {@code LivingEntity.onClimbable()}. */
+    public static final int PLAYER_FLAG_ON_CLIMBABLE = 1 << 16;
+    /** {@code PlayerVitals.flags} bit 17: {@code LivingEntity.isUsingItem()}. */
+    public static final int PLAYER_FLAG_USING_ITEM = 1 << 17;
+    /** {@code PlayerVitals.flags} bit 18: {@code LivingEntity.isSwinging()}. */
+    public static final int PLAYER_FLAG_SWINGING = 1 << 18;
 
     /** {@code MEM1} header flag bit 10: trailing 24-byte extended player records. */
     public static final int MEM1_FLAG_HAS_PLAYER_EXT = 1 << 10;

@@ -8,6 +8,7 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockTintSource;
 import net.minecraft.client.renderer.block.FluidModel;
+import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.NoopRenderer;
 import net.minecraft.client.renderer.fog.FogData;
@@ -114,7 +115,24 @@ public final class Mc264FluidsClient {
         fogData.cloudEnd = end;
     }
 
-    /** Registers {@link NoopRenderer} for all registered {@link MarrowPlainEntity} types. */
+    /**
+     * Distinct {@link NoopRenderer} provider class. {@code MappedRegistry.register} enforces
+     * value-identity uniqueness, so a shared non-capturing {@code NoopRenderer::new} reference
+     * throws {@code IllegalStateException} when 2 or more {@code ENT_NON_LIVING} entities exist.
+     */
+    private static final class PlainNoopRendererProvider implements EntityRendererProvider<MarrowPlainEntity> {
+        @Override
+        public EntityRenderer<MarrowPlainEntity, ?> create(EntityRendererProvider.Context ctx) {
+            return new NoopRenderer<>(ctx);
+        }
+    }
+
+    /** Allocates a fresh {@link NoopRenderer} provider instance for one {@link MarrowPlainEntity} type. */
+    static EntityRendererProvider<MarrowPlainEntity> newPlainNoopRendererProvider() {
+        return new PlainNoopRendererProvider();
+    }
+
+    /** Registers a distinct {@link NoopRenderer} provider for every registered {@link MarrowPlainEntity} type. */
     static void registerPlainEntityRenderers(WritableRegistry<EntityRendererProvider<?>> registry) {
         if (registry == null || !Mc264BlockExtras.hasPlainEntities()) {
             return;
@@ -122,8 +140,7 @@ public final class Mc264FluidsClient {
         for (EntityType<MarrowPlainEntity> type : MarrowPlainEntity.registeredTypes()) {
             Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
             if (key != null && !registry.containsKey(key)) {
-                EntityRendererProvider<MarrowPlainEntity> prov = NoopRenderer::new;
-                Registry.register(registry, key, prov);
+                Registry.register(registry, key, newPlainNoopRendererProvider());
             }
         }
     }

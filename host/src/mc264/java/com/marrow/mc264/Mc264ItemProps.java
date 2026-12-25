@@ -216,6 +216,24 @@ public final class Mc264ItemProps {
             return reg;
         }
         long effHash = Mc264RegistrySwap.effectiveHash(it.idHash, it.id);
+        String spawnEggTarget = runtime != null ? runtime.spawnEggEntityId(effHash) : null;
+        if (spawnEggTarget != null && !spawnEggTarget.isEmpty()) {
+            Identifier entId = Identifier.tryParse(spawnEggTarget);
+            if (entId != null && BuiltInRegistries.ENTITY_TYPE.containsKey(entId)) {
+                net.minecraft.world.entity.EntityType<?> et = BuiltInRegistries.ENTITY_TYPE.getValue(entId);
+                props.spawns(et);
+                if (ex.dispenseBehavior.isEmpty()) {
+                    props.dispensed(net.minecraft.core.dispenser.DispenseBehaviorIds.SPAWN_EGG);
+                }
+                return net.minecraft.core.Registry.register(
+                    BuiltInRegistries.ITEM, key, new net.minecraft.world.item.SpawnEggItem(props));
+            }
+            if (runtime.diagnostics() != null) {
+                runtime.diagnostics().warn(
+                    "MSEG_ENTITY_ID",
+                    "Spawn egg " + it.id + " references unknown entity_id " + spawnEggTarget);
+            }
+        }
         boolean isProj = Mc264ThrownItem.isDispenseProjectileItem(effHash);
         if (isProj && ex.dispenseBehavior.isEmpty()) {
             props.dispensed(net.minecraft.core.dispenser.DispenseBehaviorIds.DEFAULT_PROJECTILE);

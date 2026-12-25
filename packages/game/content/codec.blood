@@ -215,6 +215,8 @@ pub struct ContentPackBuilder {
     priv block_extras: Vec<BlockExtrasStaged>
     priv criterion_triggers: Vec<CriterionTriggerEntry>
     priv fluid_extras: Vec<FluidExtrasStaged>
+    priv game_events: Vec<GameEventEntry>
+    priv spawn_eggs: Vec<SpawnEggEntry>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -250,6 +252,8 @@ pub struct ContentPackView {
     priv block_extras: TableSpan
     priv criterion_triggers: TableSpan
     priv fluid_extras: TableSpan
+    priv game_events: TableSpan
+    priv spawn_eggs: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -471,6 +475,8 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         block_extras: Vec.new<BlockExtrasStaged>()
         criterion_triggers: Vec.new<CriterionTriggerEntry>()
         fluid_extras: Vec.new<FluidExtrasStaged>()
+        game_events: Vec.new<GameEventEntry>()
+        spawn_eggs: Vec.new<SpawnEggEntry>()
     }
 }
 
@@ -2901,6 +2907,11 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         .Err { error } => return .Err(error),
         .Ok { value } => value,
     }
+    // 3p. Append optional trailing MEXT chained extension directory (TBL_KEYBIND dir +12).
+    let mext_off: u32 = match append_mext_tables(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => value,
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
@@ -2920,6 +2931,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     if mblx_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_EXTRAS }
     if mcrt_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_CRITERION_TRIGGERS }
     if mflx_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_FLUID_EXTRAS }
+    if mext_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_EXT_DIR }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
     out.put_u32_le(8u64, header_flags)
@@ -2959,6 +2971,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             mgrl_off
         } else if i == TBL_CREATIVE_TAB {
             mitd_off
+        } else if i == TBL_KEYBIND {
+            mext_off
         } else if i == TBL_STATE_PROP {
             mbsp_off
         } else {
@@ -3188,6 +3202,7 @@ priv struct TrailingSpans {
     pub mflx_off: u64
     pub mflx_end: u64
     pub mflx: TableSpan
+    pub mext: MextSpans
 }
 
 @derive(Copy, Eq)
@@ -3591,6 +3606,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
     let has_mblx: bool = (layout.flags & CONTENT_FLAG_BLOCK_EXTRAS) != 0u32
     let has_mcrt: bool = (layout.flags & CONTENT_FLAG_CRITERION_TRIGGERS) != 0u32
     let has_mflx: bool = (layout.flags & CONTENT_FLAG_FLUID_EXTRAS) != 0u32
+    let has_mext: bool = (layout.flags & CONTENT_FLAG_EXT_DIR) != 0u32
     let mshp_off: u64 = 0u64
     let mshp_end: u64 = 0u64
     let mshp: TableSpan = empty_span()
@@ -3948,6 +3964,33 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             return .Err(.TableOutOfBounds)
         }
     }
+    let mext: MextSpans = empty_mext_spans()
+    if has_mext {
+        mext = match validate_mext_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => value,
+        }
+        let mx0: u64 = mext.min_off
+        let mx1: u64 = mext.max_end
+        if (has_mshp && ranges_overlap(mshp_off, mshp_end, mx0, mx1))
+            || (msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, mx0, mx1))
+            || (mbsp.present && ranges_overlap(mbsp.off, mbsp.off + mbsp.len, mx0, mx1))
+            || (has_mblb && ranges_overlap(mblb_off, mblb_end, mx0, mx1))
+            || (mset.present && ranges_overlap(mset.off, mset.off + mset.len, mx0, mx1))
+            || (has_mitm && ranges_overlap(mitm_off, mitm_end, mx0, mx1))
+            || (has_mcst && ranges_overlap(mcst_off, mcst_end, mx0, mx1))
+            || (mitx.present && ranges_overlap(mitx.off, mitx.off + mitx.len, mx0, mx1))
+            || (mitd.present && ranges_overlap(mitd.off, mitd.off + mitd.len, mx0, mx1))
+            || (mttp.present && ranges_overlap(mttp.off, mttp.off + mttp.len, mx0, mx1))
+            || (has_mgrl && ranges_overlap(mgrl_off, mgrl_end, mx0, mx1))
+            || (has_menb && ranges_overlap(menb_off, menb_end, mx0, mx1))
+            || (has_mblx && ranges_overlap(mblx_off, mblx_end, mx0, mx1))
+            || (has_mcrt && ranges_overlap(mcrt_off, mcrt_end, mx0, mx1))
+            || (has_mflx && ranges_overlap(mflx_off, mflx_end, mx0, mx1))
+        {
+            return .Err(.TableOutOfBounds)
+        }
+    }
     .Ok(TrailingSpans {
         has_mshp: has_mshp
         mshp_off: mshp_off
@@ -3989,6 +4032,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
         mflx_off: mflx_off
         mflx_end: mflx_end
         mflx: mflx
+        mext: mext
     })
 }
 
@@ -4186,6 +4230,12 @@ priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans
     }
     if tr.has_mflx {
         match validate_mflx_body(raw, layout, tr.mflx) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    if tr.mext.present {
+        match validate_mext_body(raw, layout, tr.mext) {
             .Err { error } => return .Err(error),
             .Ok { value } => { let _ = value },
         }
@@ -4606,6 +4656,8 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         block_extras: trailing.mblx
         criterion_triggers: trailing.mcrt
         fluid_extras: trailing.mflx
+        game_events: trailing.mext.mgev
+        spawn_eggs: trailing.mext.mseg
     }
 }
 

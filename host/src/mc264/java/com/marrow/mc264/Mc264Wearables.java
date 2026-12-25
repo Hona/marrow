@@ -28,6 +28,7 @@ import net.minecraft.client.model.player.PlayerModel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
+import net.minecraft.client.renderer.entity.LivingEntityRenderer;
 import net.minecraft.client.renderer.entity.layers.CustomHeadLayer;
 import net.minecraft.client.renderer.entity.layers.EquipmentLayerRenderer;
 import net.minecraft.client.renderer.entity.player.AvatarRenderer;
@@ -530,19 +531,13 @@ public final class Mc264Wearables {
         if (model != null && layers != null && layers.isEmpty()) {
             model.setupAnim(state);
         }
-        boolean isSlim = false;
-        boolean hasSkinModel = false;
-        if (state instanceof AvatarRenderState ars && ars.skin != null && ars.skin.model() != null) {
-            hasSkinModel = true;
-            isSlim = ars.skin.model() == PlayerModelType.SLIM;
-        }
+        // Non-player humanoid mobs (zombies, skeletons) have no AvatarRenderState skin model and use wide arms.
+        boolean isSlim = state instanceof AvatarRenderState ars
+            && ars.skin != null
+            && ars.skin.model() == PlayerModelType.SLIM;
         for (int i = 0; i < list.length; i++) {
             Attachment a = list[i];
-            if ((a.tintRgba & 0xFF) == 0) continue;
-            if (hasSkinModel) {
-                if ((a.flags & WearablesCodec.ATTACH_FLAG_SLIM_ONLY) != 0 && !isSlim) continue;
-                if ((a.flags & WearablesCodec.ATTACH_FLAG_WIDE_ONLY) != 0 && isSlim) continue;
-            }
+            if ((a.tintRgba & 0xFF) == 0 || !matchesSkinModel(a.flags, isSlim)) continue;
             int light = computeLight(state.lightCoords, a.flags, a.tintRgba);
             poseStack.pushPose();
             try {
@@ -580,10 +575,12 @@ public final class Mc264Wearables {
             : WearablesCodec.BONE_RIGHT_ARM;
         ItemModelResolver resolver = cachedItemResolver != null ? cachedItemResolver : mc.getItemModelResolver();
         if (resolver == null) return;
+        boolean isSlim = mc.player.getSkin() != null && mc.player.getSkin().model() == PlayerModelType.SLIM;
         for (int i = 0; i < list.length; i++) {
             Attachment a = list[i];
             if ((a.flags & WearablesCodec.ATTACH_FLAG_FIRST_PERSON_ARM) == 0 || a.bone != targetBone) continue;
             if (a.kind != WearablesCodec.ATTACH_KIND_ITEM || (a.tintRgba & 0xFF) == 0) continue;
+            if (!matchesSkinModel(a.flags, isSlim)) continue;
             ItemStack stack = resolveStack(ad, a.itemHash, a.metaId);
             if (stack.isEmpty()) continue;
             int light = computeLight(packedLight, a.flags, a.tintRgba);
@@ -663,7 +660,10 @@ public final class Mc264Wearables {
         }
         ItemStackRenderState isrs = new ItemStackRenderState();
         resolver.updateForTopItem(isrs, stack, ctx, mc.level, null, eid);
-        isrs.submit(poseStack, collector, light, OverlayTexture.NO_OVERLAY, state.outlineColor);
+        int overlay = (a.flags & WearablesCodec.ATTACH_FLAG_HURT_OVERLAY) != 0
+            ? LivingEntityRenderer.getOverlayCoords(state, 0.0f)
+            : OverlayTexture.NO_OVERLAY;
+        isrs.submit(poseStack, collector, light, overlay, state.outlineColor);
     }
 
     private static void applyBoneTransform(PoseStack poseStack, EntityModel<?> model, int bone) {
@@ -699,6 +699,13 @@ public final class Mc264Wearables {
         if (a.sx != 1.0f || a.sy != 1.0f || a.sz != 1.0f) {
             poseStack.scale(a.sx, a.sy, a.sz);
         }
+    }
+
+    /** Returns {@code true} when {@code ATTACH_FLAG_SLIM_ONLY}/{@code WIDE_ONLY} match {@code isSlim}. */
+    static boolean matchesSkinModel(int flags, boolean isSlim) {
+        if ((flags & WearablesCodec.ATTACH_FLAG_SLIM_ONLY) != 0 && !isSlim) return false;
+        if ((flags & WearablesCodec.ATTACH_FLAG_WIDE_ONLY) != 0 && isSlim) return false;
+        return true;
     }
 
     static int computeLight(int baseLight, int flags, int tintRgba) {

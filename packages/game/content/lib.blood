@@ -364,6 +364,66 @@ pub const STRIDE_FLUID_EXTRAS: u32 = 80u32
 /// Maximum number of fluid-extras records allowed in one `MFLX` table (`4096`).
 pub const FLUID_EXTRAS_MAX_COUNT: u64 = 4096u64
 
+/// Header flag bit indicating an optional trailing `MEXT` chained extension directory is present.
+///
+/// When set, the reserved `u32` at byte offset `0x11C` (`TBL_KEYBIND` directory entry `+12`)
+/// holds the 8-byte-aligned byte offset of the first `MEXT` directory block within `total_bytes`.
+pub const CONTENT_FLAG_EXT_DIR: u32 = 1u32 << 16u32
+
+/// Little-endian 4-byte magic word (`"MEXT"`, `0x5458454D`) starting an extension directory block.
+pub const EXT_DIR_MAGIC: u32 = 0x5458_454Du32
+
+/// Binary format version of the `MEXT` chained extension directory (`1`).
+pub const EXT_DIR_VERSION: u16 = 1u16
+
+/// Fixed header size in bytes of one `MEXT` directory block (`16` bytes).
+pub const EXT_DIR_HEADER_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one `MEXT` directory entry (`16` bytes).
+pub const EXT_DIR_ENTRY_BYTES: u64 = 16u64
+
+/// Maximum number of entries in a single `MEXT` directory block (`256`).
+pub const EXT_DIR_MAX_ENTRIES: u64 = 256u64
+
+/// Maximum number of chained `MEXT` directory blocks in one `MCNT` blob (`8`).
+pub const EXT_DIR_MAX_CHAIN: u64 = 8u64
+
+/// `MEXT` entry flag bit 0: readers that do not recognize `tag_magic` must reject the blob.
+pub const MEXT_ENTRY_FLAG_REQUIRED: u16 = 1u16 << 0u16
+
+/// Bitmask of all defined `MEXT_ENTRY_FLAG_*` bits.
+pub const MEXT_ENTRY_FLAGS_MASK: u16 = 1u16
+
+/// Little-endian 4-byte magic word (`"MGEV"`, `0x5645474D`) for the `MEXT` custom `GameEvent` sub-table.
+pub const GAME_EVENT_MAGIC: u32 = 0x5645_474Du32
+
+/// Binary format version of the `MGEV` custom `GameEvent` sub-table (`1`).
+pub const GAME_EVENT_VERSION: u32 = 1u32
+
+/// Fixed byte stride of one `MGEV` record (`24` bytes).
+pub const STRIDE_GAME_EVENT: u32 = 24u32
+
+/// Maximum custom `GameEvent` records in one `MGEV` sub-table (`4096`).
+pub const GAME_EVENT_MAX_COUNT: u64 = 4096u64
+
+/// Maximum notification radius in blocks for a custom `GameEvent` (`256`).
+pub const GAME_EVENT_MAX_RADIUS: u16 = 256u16
+
+/// Maximum sculk vibration frequency for a custom `GameEvent` (`15`).
+pub const GAME_EVENT_MAX_FREQ: u8 = 15u8
+
+/// Little-endian 4-byte magic word (`"MSEG"`, `0x4745534D`) for the `MEXT` `SpawnEggItem` sub-table.
+pub const SPAWN_EGG_MAGIC: u32 = 0x4745_534Du32
+
+/// Binary format version of the `MSEG` `SpawnEggItem` sub-table (`1`).
+pub const SPAWN_EGG_VERSION: u32 = 1u32
+
+/// Fixed byte stride of one `MSEG` record (`24` bytes).
+pub const STRIDE_SPAWN_EGG: u32 = 24u32
+
+/// Maximum `SpawnEggItem` bindings in one `MSEG` sub-table (`4096`).
+pub const SPAWN_EGG_MAX_COUNT: u64 = 4096u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

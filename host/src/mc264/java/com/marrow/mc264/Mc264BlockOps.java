@@ -670,7 +670,10 @@ public final class Mc264BlockOps {
                 tableHash, entityTypeHash, toolHash, blockHash, blockStateId, flags,
                 fortune, looting, silk, Mc264Adapter.dimensionId(level), ctx.getLuck(), ox, oy, oz
             );
-            List<LootEditEntry> edits = rt.dispatchLootModify(hdr, snap);
+            long thisEid = thisEnt != null ? Mc264Adapter.liveEntityId(thisEnt.getId()) : 0L;
+            Entity atkActor = attacker != null ? attacker : lastPlayer;
+            long atkEid = atkActor != null ? Mc264Adapter.liveEntityId(atkActor.getId()) : 0L;
+            List<LootEditEntry> edits = rt.dispatchLootModify(hdr, snap, thisEid, atkEid);
             if (!edits.isEmpty()) {
                 applyLootEdits(ad, ctx, index, collected, edits);
             }

@@ -647,6 +647,18 @@ public final class Mc264PlayerOps {
         if (subOp == PlayerOpsCodec.SUB_SPAWN_ENTITY_NBT) {
             return Mc264WorldOps.handleSpawnEntityNbt(srv, adapter, payload, offset, length);
         }
+        if (subOp == PlayerOpsCodec.SUB_SET_CONTAINER_LOOT_TABLE) {
+            return Mc264EntityCombat.handleSetContainerLootTable(adapter, payload, offset, length);
+        }
+        if (subOp == PlayerOpsCodec.SUB_EMIT_GAME_EVENT) {
+            return Mc264EntityCombat.handleEmitGameEvent(srv, adapter, payload, offset, length);
+        }
+        if (subOp == PlayerOpsCodec.SUB_ENTITY_SET_AABB) {
+            return Mc264EntityCombat.handleEntitySetAabb(srv, adapter, payload, offset, length);
+        }
+        if (subOp == PlayerOpsCodec.SUB_ENTITY_SET_PICK_ITEM) {
+            return Mc264EntityCombat.handleEntitySetPickItem(srv, adapter, payload, offset, length);
+        }
         ServerPlayer sp = findPlayerByMcId(srv, mcId);
         if (sp == null) {
             // Player disconnected between hook emission and drain; treat as consumed.

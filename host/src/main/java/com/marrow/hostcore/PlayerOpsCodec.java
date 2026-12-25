@@ -55,6 +55,14 @@ public final class PlayerOpsCodec {
     public static final int SUB_SPAWN_ENTITY_NBT = 22;
     /** {@link HostAbi#CMD_PLAYER_OP} sub-op: set or clear a player's {@code ItemCooldowns} entry (20 B). */
     public static final int SUB_SET_ITEM_COOLDOWN = 23;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: set or clear a {@code RandomizableContainer} loot table (36 + len B). */
+    public static final int SUB_SET_CONTAINER_LOOT_TABLE = 24;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: emit a {@code GameEvent} into a {@code ServerLevel} (52 B). */
+    public static final int SUB_EMIT_GAME_EVENT = 25;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: set or clear a {@code MarrowPlainEntity} custom relative AABB (64 B). */
+    public static final int SUB_ENTITY_SET_AABB = 26;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: set or clear a {@code MarrowPlainEntity} pick-result stack (28 B). */
+    public static final int SUB_ENTITY_SET_PICK_ITEM = 27;
     /** Fixed header byte length of {@link #SUB_JIGSAW_POOL_ADD} (28 B). */
     public static final int JIGSAW_POOL_ADD_HDR_BYTES = 28;
     /** Fixed header byte length of {@link #SUB_SPAWN_ENTITY_NBT} (56 B). */

@@ -767,7 +767,18 @@ public final class Mc264RegistrySwap {
                 "QUERY_CLOT_SLOT_MCNT returned no bytes for slot " + clotSlot
                     + " (expected " + need + " bytes)");
         }
-        return parseMcnt(raw);
+        SlotContent parsed = parseMcnt(raw);
+        if (raw.length >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES
+            && readLe32(raw, 0) == ItemDef88.MCNT_MAGIC) {
+            try {
+                runtime.mergeSpawnEggDefs(com.marrow.hostcore.McntExtDir.parse(raw).spawnEggs());
+            } catch (IllegalArgumentException ex) {
+                if (runtime.diagnostics() != null) {
+                    runtime.diagnostics().warn("MCNT_MEXT_INVALID", "Ignoring malformed slot MEXT: " + ex.getMessage());
+                }
+            }
+        }
+        return parsed;
     }
 
     /**
@@ -1534,6 +1545,13 @@ public final class Mc264RegistrySwap {
                     newValues.add(effect);
                 }
 
+                // 4c-pre. Entities (registered before items so MSEG SpawnEggItem can resolve EntityType).
+                for (PendingEntity pe : pendingEntities) {
+                    EntityType<MarrowEntity> type = adapter.registerEntityDef(pe.rebased(), pe.id());
+                    addedEntities.add(type);
+                    newValues.add(type);
+                }
+
                 // 4c. Items: resolve paired block_id by id_hash; keep slot-local tab_id for tab resolution below.
                 ArrayList<Mc264Adapter.RegisteredModItem> newModItems = new ArrayList<>(pendingItems.size());
                 for (PendingItem pi : pendingItems) {
@@ -1569,13 +1587,6 @@ public final class Mc264RegistrySwap {
                     addedItemDefs.add(rebased);
                     newValues.add(regItem);
                     newModItems.add(new Mc264Adapter.RegisteredModItem(rebased, regItem));
-                }
-
-                // 4d. Entities.
-                for (PendingEntity pe : pendingEntities) {
-                    EntityType<MarrowEntity> type = adapter.registerEntityDef(pe.rebased(), pe.id());
-                    addedEntities.add(type);
-                    newValues.add(type);
                 }
 
                 // 4e. Sounds.

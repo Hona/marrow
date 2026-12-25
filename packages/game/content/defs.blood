@@ -291,6 +291,22 @@ pub const ENT_NON_LIVING: u32 = 1u32 << 7u32
 pub const ENT_NO_PHYSICS: u32 = 1u32 << 8u32
 /// `EntityDef.flags`: ignore all `hurtServer` damage on `MarrowPlainEntity`.
 pub const ENT_INVULNERABLE: u32 = 1u32 << 9u32
+/// `EntityDef.flags`: instantiate hostile `MarrowEntity.Hostile` implementing `Enemy` with `SoundSource.HOSTILE`.
+pub const ENT_HOSTILE: u32 = 1u32 << 10u32
+/// `EntityDef.flags`: never despawn when far from players (`removeWhenFarAway` returns `false`).
+pub const ENT_PERSISTENT: u32 = 1u32 << 11u32
+/// `EntityDef.flags`: suppress vanilla's default generic hurt and death sounds so mod-played sounds do not double-play.
+pub const ENT_SILENT_DEFAULT_SOUNDS: u32 = 1u32 << 12u32
+/// `EntityDef.flags`: render `MarrowEntity` through `MobRenderer` (shadow, hurt overlay, death tilt, nametag, `Ui.entity`, and `Gpu.entity_attachments_set`).
+pub const ENT_MOB_RENDERER: u32 = 1u32 << 13u32
+/// `EntityDef.flags`: force shadow radius `0.0` when `ENT_MOB_RENDERER` is set.
+pub const ENT_NO_SHADOW: u32 = 1u32 << 14u32
+/// `EntityDef.flags`: breathe underwater and never lose air supply (`MarrowEntity`).
+pub const ENT_NO_DROWN: u32 = 1u32 << 15u32
+/// `EntityDef.flags`: ignore flowing-fluid push forces (`isPushedByFluid` returns `false`).
+pub const ENT_NO_FLUID_PUSH: u32 = 1u32 << 16u32
+/// `EntityDef.flags`: allow a non-living `MarrowPlainEntity` to board colliding boats automatically when pushed.
+pub const ENT_CAN_RIDE_BOAT: u32 = 1u32 << 17u32
 
 /// Local-space passenger seat offset in blocks, rotated by entity yaw when attaching riders.
 @derive(Copy, Eq)

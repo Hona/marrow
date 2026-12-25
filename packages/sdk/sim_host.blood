@@ -2217,6 +2217,8 @@ pub struct SimState {
     pub menu_ex: SimMenuExState
     /// Simulated death-event text, world borders, cooldowns, SNBT spawns/interns, item overrides, and block shapes.
     pub world_ops: SimWorldOpsState
+    /// Simulated cooking recipes, loot actors/tables, game events, extended effects, and plain-entity overrides.
+    pub entity_combat: SimEntityCombatState
 }
 
 /// Simulated UUID, custom name, held, dropped, or worn item state, and attack target for one entity in `SimState`.
@@ -2878,6 +2880,7 @@ pub fn SimState.new() -> SimState {
         spawn: SimSpawnState.new()
         menu_ex: SimMenuExState.new()
         world_ops: SimWorldOpsState.new()
+        entity_combat: SimEntityCombatState.new()
     }
 }
 

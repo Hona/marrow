@@ -1752,6 +1752,22 @@ public final class McntDefs {
     public static final int ENT_NO_PHYSICS = 1 << 8;
     /** {@code EntityDef.flags}: ignore all {@code hurtServer} damage on {@code MarrowPlainEntity}. */
     public static final int ENT_INVULNERABLE = 1 << 9;
+    /** {@code EntityDef.flags}: instantiate hostile {@code MarrowEntity.Hostile} implementing {@code Enemy}. */
+    public static final int ENT_HOSTILE = 1 << 10;
+    /** {@code EntityDef.flags}: never despawn when far from players ({@code removeWhenFarAway} returns {@code false}). */
+    public static final int ENT_PERSISTENT = 1 << 11;
+    /** {@code EntityDef.flags}: return {@code null} for default generic hurt and death sounds. */
+    public static final int ENT_SILENT_DEFAULT_SOUNDS = 1 << 12;
+    /** {@code EntityDef.flags}: render {@code MarrowEntity} with {@code Mc264MobRenderer} (shadow, hurt overlay, attachments). */
+    public static final int ENT_MOB_RENDERER = 1 << 13;
+    /** {@code EntityDef.flags}: force shadow radius {@code 0.0f} when {@link #ENT_MOB_RENDERER} is set. */
+    public static final int ENT_NO_SHADOW = 1 << 14;
+    /** {@code EntityDef.flags}: breathe underwater and never lose air supply. */
+    public static final int ENT_NO_DROWN = 1 << 15;
+    /** {@code EntityDef.flags}: ignore flowing-fluid push forces ({@code isPushedByFluid} returns {@code false}). */
+    public static final int ENT_NO_FLUID_PUSH = 1 << 16;
+    /** {@code EntityDef.flags}: allow {@code MarrowPlainEntity} to auto-board colliding boats when pushed. */
+    public static final int ENT_CAN_RIDE_BOAT = 1 << 17;
 
     /** MCNT v1 header flag bit indicating an optional trailing {@code MSET} entity seat table is present. */
     public static final int MCNT_FLAG_ENTITY_SEATS = 1 << 5;

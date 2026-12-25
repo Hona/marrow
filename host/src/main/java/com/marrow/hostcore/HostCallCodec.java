@@ -26,7 +26,8 @@ public final class HostCallCodec {
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options; 211..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..313 attrs/traits/equip/trigger/dispense; 314..399 reserved)
     //   400..499 ClientVfxCodec     (400..406 client particles/filter/tint/events, 410..413 heightmap/climate/visual/item-attr; 414..499 reserved)
-    //   500+     Unassigned (allocate a new 100-wide block here before adding constants)
+    //   500..599 CombatEntityCodec  (500 match_cooking; 501..599 reserved for entity/combat/projectile/brewing ops)
+    //   600+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
     public static final int HC_BLOCK_OPS_END = 199;
     public static final int HC_BLOCK_PLACEMENT_STATE = 101;
@@ -239,6 +240,10 @@ public final class HostCallCodec {
     public static final int MLM1_OUT_FLAGS_OFF = 92;
     public static final int MLM1_STACKS_OFF = 96;
     public static final int MLM1_EDITS_OFF = 4192;
+    /** Trailing {@code MLM1} offset (past 256 * 32 B edits) for {@code LootContextParams.THIS_ENTITY} ID. */
+    public static final int MLM1_THIS_ENTITY_OFF = 12_384;
+    /** Trailing {@code MLM1} offset for {@code ATTACKING_ENTITY} (or {@code LAST_DAMAGE_PLAYER}) ID. */
+    public static final int MLM1_ATTACKER_ENTITY_OFF = 12_392;
 
     public static final int LOOT_FLAG_ENTITY_ON_FIRE = 1 << 0;
     public static final int LOOT_FLAG_KILLER_IS_PLAYER = 1 << 1;
@@ -280,6 +285,17 @@ public final class HostCallCodec {
 
     /** Writes an {@code MLM1} v1 input payload into {@code region} and resets {@code out_edit_count} to {@code 0}. */
     public static void writeLootMailbox(OffHeapRegion region, LootContextHeader hdr, List<LootStackEntry> stacks) {
+        writeLootMailbox(region, hdr, stacks, 0L, 0L);
+    }
+
+    /** Writes an {@code MLM1} v1 input payload plus optional actor entity IDs into {@code region}. */
+    public static void writeLootMailbox(
+        OffHeapRegion region,
+        LootContextHeader hdr,
+        List<LootStackEntry> stacks,
+        long thisEntityId,
+        long attackerEntityId
+    ) {
         int stackCount = stacks == null ? 0 : Math.min(stacks.size(), LOOT_MAX_STACKS);
         region.putInt(0L, MLM1_MAGIC);
         region.putInt(4L, MLM1_VERSION);
@@ -300,6 +316,8 @@ public final class HostCallCodec {
         region.putDouble(80L, Double.isFinite(hdr.originZ()) ? hdr.originZ() : 0.0d);
         region.putInt(MLM1_EDIT_COUNT_OFF, 0);
         region.putInt(MLM1_OUT_FLAGS_OFF, 0);
+        region.putLong(MLM1_THIS_ENTITY_OFF, thisEntityId);
+        region.putLong(MLM1_ATTACKER_ENTITY_OFF, attackerEntityId);
         for (int i = 0; i < stackCount; i++) {
             LootStackEntry s = stacks.get(i);
             long off = MLM1_STACKS_OFF + (long) i * 16L;

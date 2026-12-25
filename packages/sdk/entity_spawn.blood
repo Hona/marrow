@@ -15,8 +15,10 @@ pub const SPAWN_KIND_PHANTOM: u8 = 1u8
 pub const SPAWN_KIND_PATROL: u8 = 2u8
 /// `EntitySpawnEvent.kind`: zombie village siege setup check (`VillageSiege.tryToSetupSiege`).
 pub const SPAWN_KIND_VILLAGE_SIEGE: u8 = 3u8
+/// `EntitySpawnEvent.kind`: post-`Mob.finalizeSpawn` notification (non-cancellable; `player_id` holds the spawned mob's raw ID and `pad` holds `special_multiplier` bits).
+pub const SPAWN_KIND_FINALIZE: u8 = 4u8
 /// Highest valid `SPAWN_KIND_*` value.
-pub const SPAWN_KIND_MAX: u8 = 3u8
+pub const SPAWN_KIND_MAX: u8 = 4u8
 
 /// `EntitySpawnReason.NATURAL` (`0`).
 pub const SPAWN_REASON_NATURAL: u8 = 0u8
@@ -90,8 +92,12 @@ pub const SPAWN_FLAG_FRIENDLY: u8 = 1u8 << 3u8
 pub const SPAWN_FLAG_PERSISTENT: u8 = 1u8 << 4u8
 /// `EntitySpawnEvent.flags` bit 5: fired during `NaturalSpawner.spawnMobsForChunkGeneration` (may run on a worker thread).
 pub const SPAWN_FLAG_CHUNK_GEN: u8 = 1u8 << 5u8
+/// `EntitySpawnEvent.flags` bit 6: `DifficultyInstance.isHard()` is `true` (`SPAWN_KIND_FINALIZE`).
+pub const SPAWN_FLAG_HARD: u8 = 1u8 << 6u8
+/// `EntitySpawnEvent.flags` bit 7: spawned `Mob.isBaby()` is `true` (`SPAWN_KIND_FINALIZE`).
+pub const SPAWN_FLAG_BABY: u8 = 1u8 << 7u8
 /// Bitmask of all defined `SPAWN_FLAG_*` bits.
-pub const SPAWN_FLAGS_MASK: u8 = 0x3Fu8
+pub const SPAWN_FLAGS_MASK: u8 = 0xFFu8
 
 /// `Data.entity_type_categories` low-nibble mask for `MobCategory.ordinal()` (`0..=7`).
 pub const ENT_CAT_ORDINAL_MASK: u8 = 0x0Fu8
@@ -139,9 +145,9 @@ pub struct EntitySpawnEvent {
     pub flags: u8
     /// Dimension identifier (`0` Overworld, `-1` Nether, `1` End, or custom).
     pub dim: i32
-    /// Target `ServerPlayer` entity ID for `SPAWN_KIND_PHANTOM`, otherwise `0`.
+    /// Target `ServerPlayer` entity ID for `SPAWN_KIND_PHANTOM`, spawned `Mob` raw entity ID for `SPAWN_KIND_FINALIZE`, otherwise `0`.
     pub player_id: u32
-    /// Reserved padding (`0`).
+    /// Packed `f32` bits of `DifficultyInstance.getSpecialMultiplier()` for `SPAWN_KIND_FINALIZE`, otherwise `0`.
     pub pad: u32
     /// `xxh64("ns:path", 0)` of the spawning `EntityType`.
     pub entity_type_hash: u64
@@ -169,7 +175,8 @@ pub fn encode_entity_spawn_event(ev: EntitySpawnEvent, mut dst: [u8]) -> bool {
     dst[3u64] = ev.flags & SPAWN_FLAGS_MASK
     wire.put_i32_le(mut dst, 4u64, ev.dim)
     wire.put_u32_le(mut dst, 8u64, ev.player_id)
-    wire.put_u32_le(mut dst, 12u64, 0u32)
+    let pad_word: u32 = if ev.kind == SPAWN_KIND_FINALIZE { ev.pad } else { 0u32 }
+    wire.put_u32_le(mut dst, 12u64, pad_word)
     wire.put_u64_le(mut dst, 16u64, ev.entity_type_hash)
     let sx: f64 = if std.f64.is_finite(ev.x) { ev.x } else { 0.0f64 }
     let sy: f64 = if std.f64.is_finite(ev.y) { ev.y } else { 0.0f64 }
@@ -206,12 +213,51 @@ pub fn decode_entity_spawn_event(src: [u8]) -> Option<EntitySpawnEvent> {
         flags: flags & SPAWN_FLAGS_MASK
         dim: wire.get_i32_le(src, 4u64)
         player_id: wire.get_u32_le(src, 8u64)
-        pad: 0u32
+        pad: if kind == SPAWN_KIND_FINALIZE { wire.get_u32_le(src, 12u64) } else { 0u32 }
         entity_type_hash: wire.get_u64_le(src, 16u64)
         x: x
         y: y
         z: z
     })
+}
+
+/// Returns the live `ai.EntityId` of the finalized mob for `SPAWN_KIND_FINALIZE`, or `ai.ENTITY_NULL` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn spawn_event_entity_id(ev: EntitySpawnEvent) -> ai.EntityId {
+    if ev.kind == SPAWN_KIND_FINALIZE && ev.player_id != 0u32 {
+        ai.EntityId { bits: (1u64 << 32u64) | ev.player_id.to_u64() }
+    } else {
+        ai.ENTITY_NULL
+    }
+}
+
+/// Returns `DifficultyInstance.getSpecialMultiplier()` (`0.0..=1.0`) for `SPAWN_KIND_FINALIZE`, or `0.0` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn spawn_event_special_multiplier(ev: EntitySpawnEvent) -> f32 {
+    if ev.kind != SPAWN_KIND_FINALIZE {
+        return 0.0f32
+    }
+    let v: f32 = f32.from_bits(ev.pad)
+    if !std.f32.is_finite(v) || v < 0.0f32 {
+        0.0f32
+    } else if v > 1.0f32 {
+        1.0f32
+    } else {
+        v
+    }
+}
+
+/// Packs a `DifficultyInstance.getSpecialMultiplier()` (`0.0..=1.0`) into `EntitySpawnEvent.pad` bits.
+@budget(max_heap_allocs: 0)
+pub fn spawn_event_pack_multiplier(mult: f32) -> u32 {
+    let v: f32 = if !std.f32.is_finite(mult) || mult < 0.0f32 {
+        0.0f32
+    } else if mult > 1.0f32 {
+        1.0f32
+    } else {
+        mult
+    }
+    v.to_bits()
 }
 
 /// Returns the default vanilla 24-bit RGB tint for `minecraft:water`, `flowing_water`, `lava`, or `flowing_lava`.

@@ -6,6 +6,8 @@ import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.ServerEventCodec;
 import com.marrow.hostcore.Xxh64;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.HashMap;
@@ -847,6 +849,17 @@ public final class Mc264EntityInspect {
             flags |= ServerEventCodec.ED_FLAG_IS_ITEM_FRAME;
             itemRot = frame.getRotation() & 0xFF;
         }
+        if (e instanceof ItemEntity ie) {
+            if (ie.hasPickUpDelay()) {
+                flags |= ServerEventCodec.ED_FLAG_PICKUP_DELAY;
+            }
+            UUID throwerUuid = resolveItemThrowerUuid(ie);
+            if (throwerUuid != null) {
+                flags |= ServerEventCodec.ED_FLAG_HAS_OWNER;
+                ownerHi = throwerUuid.getMostSignificantBits();
+                ownerLo = throwerUuid.getLeastSignificantBits();
+            }
+        }
 
         out[0] = 1;
         int o = 1;
@@ -867,6 +880,30 @@ public final class Mc264EntityInspect {
         PlayerOpsCodec.putLe16(out, o + 66, 0);
         PlayerOpsCodec.putLe32(out, o + 68, Float.floatToRawIntBits(health));
         return 1 + ServerEventCodec.ENTITY_DETAILS_BYTES;
+    }
+
+    private static final VarHandle ITEM_ENTITY_THROWER = initItemEntityThrower();
+
+    private static VarHandle initItemEntityThrower() {
+        try {
+            MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(ItemEntity.class, MethodHandles.lookup());
+            return lookup.findVarHandle(ItemEntity.class, "thrower", EntityReference.class);
+        } catch (ReflectiveOperationException ex) {
+            return null;
+        }
+    }
+
+    static UUID resolveItemThrowerUuid(ItemEntity ie) {
+        if (ie == null) return null;
+        if (ITEM_ENTITY_THROWER != null) {
+            Object raw = ITEM_ENTITY_THROWER.get(ie);
+            if (raw instanceof EntityReference<?> ref) {
+                return ref.getUUID();
+            }
+            return null;
+        }
+        Entity owner = ie.getOwner();
+        return owner != null ? owner.getUUID() : null;
     }
 
     private int syncEntityEffects(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {

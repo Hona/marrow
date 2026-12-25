@@ -1053,6 +1053,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
         runtime.setServerCommandListener(this);
         runtime.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+            if (com.marrow.hostcore.CombatEntityCodec.isCombatEntitySyncOp(op)) {
+                return Mc264EntityCombat.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
+            }
             if (com.marrow.hostcore.ClientVfxCodec.isClientSyncOp(op)) {
                 return runtime.isDedicatedServer()
                     ? -1
@@ -2190,7 +2193,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return e;
         }
         Entity found = findEntityByMcId(srv, lowId);
-        return found != null ? found : xpOrbBridge.findActiveOrb(lowId);
+        if (found != null) {
+            return found;
+        }
+        Entity orb = xpOrbBridge.findActiveOrb(lowId);
+        return orb != null ? orb : Mc264SpawnHooks.findActiveFinalizingMob(lowId);
     }
 
     private Map<Long, Holder.Reference<DamageType>> ensureDamageTypes(MinecraftServer srv) {
@@ -2824,7 +2831,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     | (p.isFullyFrozen() ? PlayerInvSync.PLAYER_FLAG_FULLY_FROZEN : 0)
                     | (p.isFallFlying() ? PlayerInvSync.PLAYER_FLAG_FALL_FLYING : 0)
                     | (p.getMainArm() == net.minecraft.world.entity.HumanoidArm.LEFT ? PlayerInvSync.PLAYER_FLAG_LEFT_HANDED : 0)
-                    | (p.isUnderWater() ? PlayerInvSync.PLAYER_FLAG_UNDER_WATER : 0);
+                    | (p.isUnderWater() ? PlayerInvSync.PLAYER_FLAG_UNDER_WATER : 0)
+                    | (p.onClimbable() ? PlayerInvSync.PLAYER_FLAG_ON_CLIMBABLE : 0)
+                    | (p.isUsingItem() ? PlayerInvSync.PLAYER_FLAG_USING_ITEM : 0)
+                    | (p.isSwinging() ? PlayerInvSync.PLAYER_FLAG_SWINGING : 0);
                 GameType gm;
                 if (p instanceof ServerPlayer sp && sp.gameMode != null) {
                     gm = sp.gameMode.getGameModeForPlayer();
@@ -3303,7 +3313,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 McntDefs.EntityDef ed = registeredEntityDefsByType.get(type);
                 MarrowEntity ent = ed != null
-                    ? new MarrowEntity(type, lvl, defId, transientId, ed.seats, ed.noSneakDismount, ed.flags)
+                    ? MarrowEntity.create(type, lvl, defId, transientId, ed.seats, ed.noSneakDismount, ed.flags)
                     : new MarrowEntity(type, lvl, defId, transientId);
                 ent.setPos(x, y, z);
                 if (!lvl.addFreshEntity(ent)) {
@@ -3516,13 +3526,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (!(target instanceof LivingEntity living)) {
                     yield false;
                 }
-                if (duration <= 0) {
-                    living.removeEffect(holderOpt.get());
-                } else {
-                    boolean ambient = (effFlags & 1) != 0;
-                    boolean showParticles = (effFlags & 2) != 0;
-                    living.addEffect(new MobEffectInstance(holderOpt.get(), duration, amplifier, ambient, showParticles));
-                }
+                Mc264EntityCombat.applyEffectSync(living, holderOpt.get(), duration, amplifier, effFlags);
                 yield true;
             }
             case HostAbi.CMD_TELEPORT -> {
@@ -7143,7 +7147,32 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 registered++;
             }
         }
-        Mc264ThrownItem.indexDispenseItems(runtime.entityDefs());
+        McntDefs.EntityDef[] entities = runtime.entityDefs();
+        Mc264ThrownItem.indexDispenseItems(entities);
+        // Register entities before items so MSEG SpawnEggItem can bind Item.Properties.spawns(EntityType).
+        nextEntityDefId = Math.max(nextEntityDefId, entities.length);
+        for (McntDefs.EntityDef ed : entities) {
+            Identifier parsed = Identifier.tryParse(ed.id);
+            if (parsed == null) {
+                runtime.diagnostics().warn("MCNT_ENTITY_ID", "Skipping invalid entity ID: " + ed.id);
+                continue;
+            }
+            if (BuiltInRegistries.ENTITY_TYPE.containsKey(parsed)) {
+                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
+                continue;
+            }
+            if (ed.base != null && ed.base.isThrownItem()) {
+                Mc264ThrownItem.register(ed, parsed);
+                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
+            } else if ((ed.flags & McntDefs.ENT_NON_LIVING) != 0) {
+                MarrowPlainEntity.register(ed, parsed);
+                Mc264BlockExtras.markPlainEntityRegistered();
+                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
+            } else {
+                registerEntityDef(ed, parsed);
+            }
+            registered++;
+        }
         HashMap<Integer, Item> itemsByDefId = new HashMap<>(Math.max(16, items.length * 2));
         ArrayList<RegisteredModItem> registeredModItems = new ArrayList<>(items.length);
         // Register items without craft_remainder first so mod-item remainders resolve regardless of order.
@@ -7179,30 +7208,6 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 registered++;
             }
         }
-        McntDefs.EntityDef[] entities = runtime.entityDefs();
-        nextEntityDefId = Math.max(nextEntityDefId, entities.length);
-        for (McntDefs.EntityDef ed : entities) {
-            Identifier parsed = Identifier.tryParse(ed.id);
-            if (parsed == null) {
-                runtime.diagnostics().warn("MCNT_ENTITY_ID", "Skipping invalid entity ID: " + ed.id);
-                continue;
-            }
-            if (BuiltInRegistries.ENTITY_TYPE.containsKey(parsed)) {
-                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
-                continue;
-            }
-            if (ed.base != null && ed.base.isThrownItem()) {
-                Mc264ThrownItem.register(ed, parsed);
-                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
-            } else if ((ed.flags & McntDefs.ENT_NON_LIVING) != 0) {
-                MarrowPlainEntity.register(ed, parsed);
-                Mc264BlockExtras.markPlainEntityRegistered();
-                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
-            } else {
-                registerEntityDef(ed, parsed);
-            }
-            registered++;
-        }
         McntDefs.EffectDef[] effects = runtime.effectDefs();
         nextEffectDefId = Math.max(nextEffectDefId, effects.length);
         registered += registerLoadedEffects(effects);
@@ -7215,6 +7220,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         registered += playerOps.registerCustomStats(runtime.customStatDefs());
         registered += playerOps.registerGameRules(runtime.gameRuleDefs());
         registered += attributes.registerCriterionTriggers(runtime.criterionTriggerDefs());
+        registered += Mc264EntityCombat.registerGameEvents(runtime.gameEventDefs(), runtime.diagnostics());
         playerOps.refreshAlwaysEatEffects(runtime.effectDefs());
         McntDefs.CreativeTabDef[] tabs = runtime.creativeTabDefs();
         nextTabDefId = Math.max(nextTabDefId, tabs.length);
@@ -7433,7 +7439,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean noSneak = ed.noSneakDismount;
         boolean saveable = (ed.flags & McntDefs.ENT_SAVEABLE) != 0;
         EntityType.Builder<MarrowEntity> builder = EntityType.Builder.<MarrowEntity>of(
-            (t, lvl) -> new MarrowEntity(t, lvl, defId, 0L, seats, noSneak, ed.flags), category).sized(width, height);
+            (t, lvl) -> MarrowEntity.create(t, lvl, defId, 0L, seats, noSneak, ed.flags), category).sized(width, height);
         if (Float.isFinite(ed.eyeHeight) && ed.eyeHeight > 0.0f) {
             builder.eyeHeight(ed.eyeHeight);
         }
@@ -7785,9 +7791,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    /** Allocates a fresh placeholder {@link EntityRendererProvider} instance for one entity type. */
-    private static MarrowNoopRendererProvider newNoopEntityRendererProvider() {
-        return new MarrowNoopRendererProvider();
+    /** Registers a fresh renderer provider for {@code type} via client-only {@link Mc264MobRenderer}. */
+    private void registerEntityRenderer(
+        WritableRegistry<EntityRendererProvider<?>> registry,
+        Identifier key,
+        EntityType<MarrowEntity> type
+    ) {
+        Mc264MobRenderer.registerProvider(registry, key, registeredEntityDefsByType.get(type));
     }
 
     void registerAllEntityRenderers(WritableRegistry<EntityRendererProvider<?>> registry) {
@@ -7808,7 +7818,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
             if (key != null && !registry.containsKey(key)) {
-                Registry.register(registry, key, newNoopEntityRendererProvider());
+                registerEntityRenderer(registry, key, type);
             }
         }
     }
@@ -7826,7 +7836,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
             if (key != null && !registry.containsKey(key)) {
-                Registry.register(registry, key, newNoopEntityRendererProvider());
+                registerEntityRenderer(registry, key, type);
             }
         }
     }
@@ -7844,7 +7854,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         for (EntityType<MarrowEntity> type : ad.registeredEntitiesByDefId.values()) {
             Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
             if (key != null && !registry.containsKey(key)) {
-                Registry.register(registry, key, newNoopEntityRendererProvider());
+                ad.registerEntityRenderer(registry, key, type);
             }
         }
         Mc264ThrownItem.ClientRenderers.registerAll(registry);
@@ -10870,6 +10880,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         deferredChunkGen.clear();
         deferredChunkGenWrites.clear();
         deferredChunkGenWriteCount = 0;
+        Mc264EntityCombat.resetDeferredLootTables();
         activeChunkGenTarget = null;
         activeChunkGenNotifyClients = false;
         hasPublishedWorldSeed = false;
@@ -11020,22 +11031,30 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /** Returns the promoting {@link LevelChunk} during {@code HOOK_CHUNK_GEN}, or {@code null}. */
+    LevelChunk activeChunkGenTarget() {
+        return this.activeChunkGenTarget;
+    }
+
     private void flushDeferredChunkGenWritesForChunk(ServerLevel sl, LevelChunk chunk, boolean notifyClients) {
-        if (deferredChunkGenWriteCount == 0 || sl == null || chunk == null || chunk.isEmpty()) {
+        if (sl == null || chunk == null || chunk.isEmpty()) {
             return;
         }
-        ChunkPos pos = chunk.getPos();
-        ChunkIngestQueue.ColumnKey key = new ChunkIngestQueue.ColumnKey(dimensionId(sl), pos.x(), pos.z());
-        java.util.ArrayDeque<DeferredBlockWrite> writes = deferredChunkGenWrites.remove(key);
-        if (writes == null) {
-            return;
+        if (deferredChunkGenWriteCount > 0) {
+            ChunkPos pos = chunk.getPos();
+            ChunkIngestQueue.ColumnKey key = new ChunkIngestQueue.ColumnKey(dimensionId(sl), pos.x(), pos.z());
+            java.util.ArrayDeque<DeferredBlockWrite> writes = deferredChunkGenWrites.remove(key);
+            if (writes != null) {
+                deferredChunkGenWriteCount -= writes.size();
+                applyDeferredWritesToChunk(sl, chunk, writes, notifyClients);
+            }
         }
-        deferredChunkGenWriteCount -= writes.size();
-        applyDeferredWritesToChunk(sl, chunk, writes, notifyClients);
+        Mc264EntityCombat.flushDeferredLootTablesForChunk(sl, chunk);
     }
 
     private void drainDeferredChunkGenWrites(boolean notifyClients) {
         if (deferredChunkGenWriteCount == 0 || deferredChunkGenWrites.isEmpty()) {
+            Mc264EntityCombat.drainDeferredLootTables(this);
             return;
         }
         // Snapshot keys so setBlockState hooks cannot cause ConcurrentModificationException;
@@ -11057,7 +11076,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             deferredChunkGenWriteCount -= writes.size();
             applyDeferredWritesToChunk(lvl, chunk, writes, notifyClients);
+            Mc264EntityCombat.flushDeferredLootTablesForChunk(lvl, chunk);
         }
+        Mc264EntityCombat.drainDeferredLootTables(this);
     }
 
     /**

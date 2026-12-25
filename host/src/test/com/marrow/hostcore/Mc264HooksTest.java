@@ -2828,7 +2828,7 @@ public final class Mc264HooksTest {
                     if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
                         String ref = ii.owner().asInternalName() + "." + ii.name().stringValue();
                         allRefs.add(ref);
-                        if (isOnReg && "newNoopEntityRendererProvider".equals(ii.name().stringValue())) {
+                        if (isOnReg && "registerEntityRenderer".equals(ii.name().stringValue())) {
                             sawFactoryCall = true;
                         }
                     } else if (ce instanceof java.lang.classfile.instruction.FieldInstruction fi) {
@@ -2838,7 +2838,30 @@ public final class Mc264HooksTest {
             }
         }
         check(foundOnReg && !sawIndy && sawFactoryCall,
-            "onRegisterEntityRenderers allocates via newNoopEntityRendererProvider with zero invokedynamic");
+            "onRegisterEntityRenderers delegates to registerEntityRenderer with zero invokedynamic");
+        // Verify Mc264FluidsClient.registerPlainEntityRenderers and Mc264MobRenderer.registerProvider emit zero invokedynamic.
+        for (String[] pair : new String[][] {
+            { "Mc264FluidsClient.class", "registerPlainEntityRenderers" },
+            { "Mc264MobRenderer.class", "registerProvider" }
+        }) {
+            Path p = adapterClass.resolveSibling(pair[0]);
+            if (Files.isRegularFile(p)) {
+                ClassModel cm = java.lang.classfile.ClassFile.of().parse(Files.readAllBytes(p));
+                boolean found = false;
+                boolean indy = false;
+                for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                    if (pair[1].equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                        found = true;
+                        for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                            if (ce instanceof java.lang.classfile.instruction.InvokeDynamicInstruction) {
+                                indy = true;
+                            }
+                        }
+                    }
+                }
+                check(found && !indy, pair[0] + "." + pair[1] + " uses zero invokedynamic (distinct provider per type)");
+            }
+        }
         // #161 and #162 wiring checks on compiled Mc264Adapter bytecode.
         check(allRefs.contains("com/marrow/mc264/MarrowBlock.toVoxelShape"), "Mc264Adapter calls MarrowBlock.toVoxelShape");
         check(allRefs.contains("net/minecraft/core/registries/BuiltInRegistries.SOUND_EVENT"),
@@ -3219,26 +3242,32 @@ public final class Mc264HooksTest {
                 "MarrowItem latches handled useOn and suppresses duplicate use()");
         }
 
-        // Verify newNoopEntityRendererProvider executes a fresh `new MarrowNoopRendererProvider()`
-        // (no cached singleton field and no invokedynamic).
-        boolean factoryAllocatesFresh = false;
-        boolean factoryReadsStaticOrIndy = false;
-        for (java.lang.classfile.MethodModel mm : am.methods()) {
-            if ("newNoopEntityRendererProvider".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
-                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
-                    if (ce instanceof java.lang.classfile.instruction.NewObjectInstruction noi
-                        && "com/marrow/mc264/Mc264Adapter$MarrowNoopRendererProvider"
-                            .equals(noi.className().asInternalName())) {
-                        factoryAllocatesFresh = true;
-                    } else if (ce instanceof java.lang.classfile.instruction.FieldInstruction
-                        || ce instanceof java.lang.classfile.instruction.InvokeDynamicInstruction) {
-                        factoryReadsStaticOrIndy = true;
+        // Verify Mc264MobRenderer.newProvider and Mc264FluidsClient.newPlainNoopRendererProvider
+        // allocate fresh provider instances (no cached singleton field and no invokedynamic).
+        for (String[] spec : new String[][] {
+            { "Mc264MobRenderer.class", "newProvider", "com/marrow/mc264/Mc264MobRenderer$Provider" },
+            { "Mc264FluidsClient.class", "newPlainNoopRendererProvider", "com/marrow/mc264/Mc264FluidsClient$PlainNoopRendererProvider" }
+        }) {
+            Path clsPath = adapterClass.resolveSibling(spec[0]);
+            ClassModel cm = java.lang.classfile.ClassFile.of().parse(Files.readAllBytes(clsPath));
+            boolean factoryAllocatesFresh = false;
+            boolean factoryReadsStaticOrIndy = false;
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                if (spec[1].equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                    for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                        if (ce instanceof java.lang.classfile.instruction.NewObjectInstruction noi
+                            && spec[2].equals(noi.className().asInternalName())) {
+                            factoryAllocatesFresh = true;
+                        } else if (ce instanceof java.lang.classfile.instruction.FieldInstruction
+                            || ce instanceof java.lang.classfile.instruction.InvokeDynamicInstruction) {
+                            factoryReadsStaticOrIndy = true;
+                        }
                     }
                 }
             }
+            check(factoryAllocatesFresh && !factoryReadsStaticOrIndy,
+                spec[0] + "." + spec[1] + " allocates a fresh " + spec[2] + " with no static cache");
         }
-        check(factoryAllocatesFresh && !factoryReadsStaticOrIndy,
-            "newNoopEntityRendererProvider allocates a fresh MarrowNoopRendererProvider with no static cache");
 
         // #170 runtime identity check: instantiate the real provider class twice against 26.4.1's
         // EntityRendererProvider interface without triggering unrelated Mc264Adapter.<clinit> deps.
@@ -4070,6 +4099,20 @@ public final class Mc264HooksTest {
             }
         }));
         map.put("com.marrow.mc264.MarrowEntity", meBytes);
+        map.put("net.minecraft.world.entity.monster.Enemy", ClassFile.of().build(
+            ClassDesc.of("net.minecraft.world.entity.monster.Enemy"),
+            cb -> cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT)));
+        map.put("net.minecraft.sounds.SoundEvent", ClassFile.of().build(
+            ClassDesc.of("net.minecraft.sounds.SoundEvent"),
+            cb -> cb.withFlags(ClassFile.ACC_PUBLIC)));
+        map.put("net.minecraft.sounds.SoundSource", ClassFile.of().build(
+            ClassDesc.of("net.minecraft.sounds.SoundSource"),
+            cb -> cb.withFlags(ClassFile.ACC_PUBLIC)));
+        try (var in = Mc264HooksTest.class.getResourceAsStream("/com/marrow/mc264/MarrowEntity$Hostile.class")) {
+            if (in != null) {
+                map.put("com.marrow.mc264.MarrowEntity$Hostile", in.readAllBytes());
+            }
+        }
 
         // Child-first loader (ByteMapClassLoader resolves map entries before parent).
         ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
@@ -4199,6 +4242,20 @@ public final class Mc264HooksTest {
         Map<String, byte[]> map = buildNonSaveableMountStubs();
         patchNonSaveableMountStubs(map, true);
         map.put("com.marrow.mc264.MarrowEntity", meBytes);
+        map.put("net.minecraft.world.entity.monster.Enemy", ClassFile.of().build(
+            ClassDesc.of("net.minecraft.world.entity.monster.Enemy"),
+            cb -> cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT)));
+        map.put("net.minecraft.sounds.SoundEvent", ClassFile.of().build(
+            ClassDesc.of("net.minecraft.sounds.SoundEvent"),
+            cb -> cb.withFlags(ClassFile.ACC_PUBLIC)));
+        map.put("net.minecraft.sounds.SoundSource", ClassFile.of().build(
+            ClassDesc.of("net.minecraft.sounds.SoundSource"),
+            cb -> cb.withFlags(ClassFile.ACC_PUBLIC)));
+        try (var in = Mc264HooksTest.class.getResourceAsStream("/com/marrow/mc264/MarrowEntity$Hostile.class")) {
+            if (in != null) {
+                map.put("com.marrow.mc264.MarrowEntity$Hostile", in.readAllBytes());
+            }
+        }
 
         Set<String> keepMethods = Set.of(
             "canEntityAcceptServerRider",
@@ -7382,14 +7439,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 77, "expected 77 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 152,
-            "expected 152 base client target classes when agent=false, got "
+        check(serverTargets.size() == 78, "expected 78 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 153,
+            "expected 153 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 153,
-            "expected 153 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 154,
+            "expected 154 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 154, "expected 154 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 155, "expected 155 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true), "server targets RedstoneWireBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, false), "client targets RedstoneWireBlock");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true).size() == 4,
@@ -7511,6 +7568,7 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_BOOTSTRAP,
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_ENTITY_TYPE,
+            Mc264Hooks.CLS_SUMMON_COMMAND,
             Mc264Hooks.CLS_SERVER_PLAYER,
             Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE,
             Mc264Hooks.CLS_SERVER_ENTITY,

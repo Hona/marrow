@@ -1,0 +1,141 @@
+namespace content
+
+test "mext_game_events_and_spawn_eggs_roundtrip_and_merge" {
+    assert MCNT_MEXT_DIR_EXT_OFF == 0x11Cu64
+
+    // Empty pack emits zero MEXT bytes and leaves CONTENT_FLAG_EXT_DIR clear.
+    let b0: ContentPackBuilder = ContentPackBuilder.new()
+    let raw0: Vec<u8> = ContentPackBuilder.finish(move b0)
+    assert (wire.get_u32_le(raw0.view_of(), 8u64) & CONTENT_FLAG_EXT_DIR) == 0u32
+    assert wire.get_u32_le(raw0.view_of(), MCNT_MEXT_DIR_EXT_OFF) == 0u32
+
+    // Pack with custom GameEvent + SpawnEggItem binding (plus override on same item).
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_game_event("artifacts", "fart", 16u16, 3u8)
+    b1.add_game_event("artifacts", "silent_ping", 8u16, 0u8)
+    b1.set_item_spawn_egg("artifacts", "mimic_spawn_egg", "minecraft:pig")
+    b1.set_item_spawn_egg("artifacts", "mimic_spawn_egg", "artifacts:mimic")
+    let raw1: Vec<u8> = match ContentPackBuilder.finish_checked(move b1) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    let sl1: [u8] = raw1.view_of()
+    assert (wire.get_u32_le(sl1, 8u64) & CONTENT_FLAG_EXT_DIR) != 0u32
+    let mext_off: u64 = wire.get_u32_le(sl1, MCNT_MEXT_DIR_EXT_OFF).to_u64()
+    assert mext_off >= CONTENT_HEADER_AND_DIR_BYTES && (mext_off & 7u64) == 0u64
+    assert wire.get_u32_le(sl1, mext_off) == EXT_DIR_MAGIC
+    assert wire.get_u16_le(sl1, mext_off + 6u64) == 2u16
+    // Entries sorted strictly ascending by tag_magic (MSEG 0x4745534D < MGEV 0x5645474D).
+    assert wire.get_u32_le(sl1, mext_off + 16u64) == SPAWN_EGG_MAGIC
+    assert wire.get_u32_le(sl1, mext_off + 32u64) == GAME_EVENT_MAGIC
+
+    let v1: ContentPackView = match ContentPackView.open(sl1) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert v1.game_event_count() == 2u32
+    assert v1.spawn_egg_count() == 1u32
+    let .Some(eg) = v1.spawn_egg_at(sl1, 0u32) else { assert false; return }
+    assert eg.item_hash == id_hash("artifacts", "mimic_spawn_egg")
+    assert eg.entity_hash == id_hash("artifacts", "mimic")
+    let eg_str: str = try { std.text.from_utf8_slice(v1.read_str(sl1, eg.entity_id_off, eg.entity_id_len))? } catch { std.Malformed { .. } => "" }
+    assert eg_str == "artifacts:mimic"
+
+    let found_fart: bool = false
+    let gi: u32 = 0u32
+    while gi < v1.game_event_count() {
+        let .Some(ge) = v1.game_event_at(sl1, gi) else { assert false; return }
+        if ge.id_hash == id_hash("artifacts", "fart") {
+            assert ge.radius == 16u16 && ge.vibration_freq == 3u8
+            found_fart = true
+        }
+        gi += 1u32
+    }
+    assert found_fart
+
+    // Merge two packs strictly and keep-first.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_game_event("other", "chime", 32u16, 15u8)
+    b2.set_item_spawn_egg("other", "golem_egg", "other:golem")
+    let raw2: Vec<u8> = ContentPackBuilder.finish(move b2)
+    let merged: Vec<u8> = match merge_content_packs_strict([raw1.clone(), raw2]) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    let vm: ContentPackView = match ContentPackView.open(merged.view_of()) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert vm.game_event_count() == 3u32
+    assert vm.spawn_egg_count() == 2u32
+
+    // Strict merge rejects duplicate GameEvent ID; keep-first keeps first.
+    let bdup: ContentPackBuilder = ContentPackBuilder.new()
+    bdup.add_game_event("artifacts", "fart", 4u16, 1u8)
+    let raw_dup: Vec<u8> = ContentPackBuilder.finish(move bdup)
+    assert merge_content_packs_strict([raw1.clone(), raw_dup.clone()]) is .Err { .. }
+    let kf: Vec<u8> = match merge_content_packs_keep_first([raw1.clone(), raw_dup]) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    let vkf: ContentPackView = match ContentPackView.open(kf.view_of()) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert vkf.game_event_count() == 2u32
+
+    // Validation rejects radius == 0, radius > 256, freq > 15, and empty entity_id.
+    let bad_r: ContentPackBuilder = ContentPackBuilder.new()
+    bad_r.add_game_event("a", "b", 0u16, 1u8)
+    assert ContentPackBuilder.finish_checked(move bad_r) is .Err { .. }
+    let bad_f: ContentPackBuilder = ContentPackBuilder.new()
+    bad_f.add_game_event("a", "b", 16u16, 16u8)
+    assert ContentPackBuilder.finish_checked(move bad_f) is .Err { .. }
+    let bad_e: ContentPackBuilder = ContentPackBuilder.new()
+    bad_e.set_item_spawn_egg("a", "egg", "")
+    assert ContentPackBuilder.finish_checked(move bad_e) is .Err { .. }
+
+    // Corrupt MEXT: self-cycle next_off, unknown REQUIRED tag, and unknown optional tag skipped.
+    let cyc: Vec<u8> = raw1.clone()
+    let cyc_sl = cyc.items.slice_mut(0u64, cyc.len())
+    wire.put_u32_le(mut cyc_sl, mext_off + 8u64, mext_off.to_u32())
+    assert ContentPackView.open_fast(cyc.view_of()) is .Err { .. }
+
+    let unk_opt: Vec<u8> = raw1.clone()
+    let uo_sl = unk_opt.items.slice_mut(0u64, unk_opt.len())
+    wire.put_u32_le(mut uo_sl, mext_off + 16u64, 0x4142_4344u32)
+    wire.put_u16_le(mut uo_sl, mext_off + 30u64, 0u16)
+    let vuo: ContentPackView = match ContentPackView.open_fast(unk_opt.view_of()) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert vuo.spawn_egg_count() == 0u32 && vuo.game_event_count() == 2u32
+
+    let unk_req: Vec<u8> = unk_opt.clone()
+    let ur_sl = unk_req.items.slice_mut(0u64, unk_req.len())
+    wire.put_u16_le(mut ur_sl, mext_off + 30u64, MEXT_ENTRY_FLAG_REQUIRED)
+    assert ContentPackView.open_fast(unk_req.view_of()) is .Err { .. }
+
+    // Chained second MEXT block with an optional unknown entry succeeds.
+    let ch: std.bytes.Bytes = std.bytes.Bytes.new()
+    ch.push_bytes(raw1.view_of())
+    pad_8(mut ch)
+    let blk2: u32 = ch.len().to_u32()
+    ch.push_u32_le(EXT_DIR_MAGIC)
+    ch.push_u16_le(EXT_DIR_VERSION)
+    ch.push_u16_le(1u16)
+    ch.push_u32_le(0u32)
+    ch.push_u32_le(0u32)
+    ch.push_u32_le(0x5A5A_5A5Au32)
+    ch.push_u32_le(blk2 + 32u32)
+    ch.push_u32_le(0u32)
+    ch.push_u16_le(1u16)
+    ch.push_u16_le(0u16)
+    ch.put_u32_le(mext_off + 8u64, blk2)
+    ch.put_u64_le(16u64, ch.len())
+    let vch: ContentPackView = match ContentPackView.open_fast(ch.view_of()) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert vch.game_event_count() == 2u32 && vch.spawn_egg_count() == 1u32
+}

@@ -5181,6 +5181,9 @@ priv const RT_MCNT_EFFECT_MAX_IDX: u32 = 0xFFFFu32 - RT_MCNT_EFFECT_ID_BASE
 priv const RT_EFFECT_FLAG_AMBIENT: u8 = 1u8 << 0u8
 /// `CMD_EFFECT_SYNC` flags bit 1: show status effect particles on the target entity.
 priv const RT_EFFECT_FLAG_SHOW_PARTICLES: u8 = 1u8 << 1u8
+/// `CMD_EFFECT_SYNC` flags bit 7: bit 2 (`EFFECT_APPLY_SHOW_ICON`) explicitly controls `showIcon`
+/// instead of mirroring `showParticles` (set by `WorldWrite.entity_effect_ex`).
+priv const RT_EFFECT_FLAG_EXPLICIT_ICON: u8 = 1u8 << 7u8
 
 priv fn rtw_resolve_mcnt_effect_id(b: HostBridge, effect_hash: u64) -> u16 {
     if rt_bridge_find_def_id(b, content.TBL_EFFECT.to_u8(), effect_hash) is .Some(idx) {
@@ -5251,6 +5254,39 @@ priv fn rtw_player_effect(
     ambient: bool,
     show_particles: bool,
 ) -> bool needs { sys.SysC } {
+    let wire_flags: u8 = (if ambient { RT_EFFECT_FLAG_AMBIENT } else { 0u8 })
+        | (if show_particles { RT_EFFECT_FLAG_SHOW_PARTICLES } else { 0u8 })
+    rtw_player_effect_flags(mut b, player_entity_id, effect_hash, duration_ticks, amplifier, wire_flags)
+}
+
+/// Runtime implementation of `WorldWrite.entity_effect_ex`.
+pub fn rtw_entity_effect_ex(
+    mut b: HostBridge,
+    entity_id: u64,
+    effect_hash: u64,
+    duration_ticks: i32,
+    amplifier: u8,
+    flags: u8,
+) -> bool needs { sys.SysC } {
+    if (flags & (~marrow.EFFECT_APPLY_FLAGS_MASK)) != 0u8 {
+        return false
+    }
+    if !rt_bridge_uses_live_world(b) {
+        let _ = marrow.sim_entity_effect_ex_locked(mut b.sim, entity_id, effect_hash, duration_ticks, amplifier, flags)
+    }
+    rtw_player_effect_flags(mut b, entity_id, effect_hash, duration_ticks, amplifier, flags | RT_EFFECT_FLAG_EXPLICIT_ICON)
+}
+
+priv fn rtw_player_effect_flags(
+    mut b: HostBridge,
+    player_entity_id: u64,
+    effect_hash: u64,
+    duration_ticks: i32,
+    amplifier: u8,
+    wire_flags: u8,
+) -> bool needs { sys.SysC } {
+    let ambient: bool = (wire_flags & RT_EFFECT_FLAG_AMBIENT) != 0u8
+    let show_particles: bool = (wire_flags & RT_EFFECT_FLAG_SHOW_PARTICLES) != 0u8
     if player_entity_id == 0u64 || effect_hash == 0u64 {
         return false
     }
@@ -5321,20 +5357,23 @@ priv fn rtw_player_effect(
         ambient,
         show_particles,
     )
-    let ok: bool = rec_changed || combat_changed
+    // In live mode, vanilla-applied effects (mobs, potions, /effect give) are absent from
+    // b.sim.player_effects, so duration_ticks <= 0 must still emit CMD_EFFECT_SYNC to remove them.
+    let ok: bool = (live && duration_ticks <= 0i32) || rec_changed || combat_changed
     if ok && resolved_eff_id != 0u16 && rt_bridge_has_cmd_ring(b) {
         let payload: [u8; 16] = [0u8; 16]
-        let flags: u8 = (if ambient { RT_EFFECT_FLAG_AMBIENT } else { 0u8 })
-            | (if show_particles { RT_EFFECT_FLAG_SHOW_PARTICLES } else { 0u8 })
         wire.put_u32_le(mut payload, 0u64, cmd_entity_id)
         wire.put_u16_le(mut payload, 4u64, resolved_eff_id)
         payload[6u64] = amplifier
-        payload[7u64] = flags
+        payload[7u64] = wire_flags
         wire.put_i32_le(mut payload, 8u64, duration_ticks)
         let pushed: bool = rt_bridge_cmd_push(b, wire.CMD_EFFECT_SYNC, 0u16, payload)
         if live {
             return pushed
         }
+    }
+    if live && duration_ticks <= 0i32 && !rt_bridge_has_cmd_ring(b) {
+        return false
     }
     ok
 }
@@ -5901,6 +5940,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_match_crafting(b_sl[0u64], dim, width, height, grid, mut remainders)
+    }
+    fn match_cooking(dim: i32, kind: u8, item_hash: u64, meta_id: u32) -> Option<marrow.CookingMatch> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_match_cooking(b_sl[0u64], dim, kind, item_hash, meta_id)
     }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -7517,6 +7562,42 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         let slot: u32 = b_sl[0u64].active_mod_slot
         rtw_redstone_wire_submit_ops(mut b_sl[0u64], slot, ops, flags)
+    }
+    fn entity_effect_ex(entity_id: u64, effect_hash: u64, duration_ticks: i32, amplifier: u8, flags: u8) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_effect_ex(mut b_sl[0u64], entity_id, effect_hash, duration_ticks, amplifier, flags)
+    }
+    fn set_container_loot_table(dim: i32, x: i32, y: i32, z: i32, table_id: str, seed: u64) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_set_container_loot_table(mut b_sl[0u64], dim, x, y, z, table_id, seed)
+    }
+    fn loot_actors() -> Option<marrow.LootActors> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_loot_actors(b_sl[0u64])
+    }
+    fn emit_game_event(dim: i32, pos: marrow.Vec3d, event_hash: u64, source_entity: ai.EntityId) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_emit_game_event(mut b_sl[0u64], dim, pos, event_hash, source_entity)
+    }
+    fn entity_set_aabb(entity_id: u64, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_set_aabb(mut b_sl[0u64], entity_id, min_x, min_y, min_z, max_x, max_y, max_z)
+    }
+    fn entity_set_pick_item(entity_id: u64, item_hash: u64, meta_id: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_set_pick_item(mut b_sl[0u64], entity_id, item_hash, meta_id)
     }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)

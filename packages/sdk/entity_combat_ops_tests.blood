@@ -1,0 +1,117 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn ec_codec_zero_alloc_probe() -> bool {
+    let m: CookingMatch = CookingMatch {
+        result: StackHandle { key: resource.key_from_bits(0x1122_3344_5566_7788u64), amount: 2i64, aux_val: 7u64 }
+        experience: 0.7f32
+        cooking_time: 200u32
+    }
+    let buf: [u8; 24] = [0u8; 24]
+    if !encode_cooking_match(m, mut buf) { return false }
+    let .Some(got) = decode_cooking_match(buf) else { return false }
+    got == m
+}
+
+test "entity_combat_ops_flags_codecs_and_simhost" {
+    assert PLAYER_FLAG_ON_CLIMBABLE == (1u32 << 16u32)
+    assert PLAYER_FLAG_USING_ITEM == (1u32 << 17u32)
+    assert PLAYER_FLAG_SWINGING == (1u32 << 18u32)
+    assert ED_FLAG_PICKUP_DELAY == (1u32 << 12u32)
+    assert ATTACH_FLAG_HURT_OVERLAY == (1u8 << 5u8)
+    assert ATTACH_FLAG_MASK == 0x3Fu8
+    assert COMBAT_FLAG_PLAIN_ENTITY == (1u32 << 9u32)
+    assert SPAWN_KIND_FINALIZE == 4u8 && SPAWN_KIND_MAX == 4u8
+    assert SPAWN_FLAG_HARD == (1u8 << 6u8) && SPAWN_FLAG_BABY == (1u8 << 7u8)
+    assert ec_codec_zero_alloc_probe()
+
+    // SPAWN_KIND_FINALIZE preserves entity ID and special_multiplier inside the 48-byte wire frame.
+    let sev: EntitySpawnEvent = EntitySpawnEvent {
+        kind: SPAWN_KIND_FINALIZE
+        reason: SPAWN_REASON_NATURAL
+        category: MOB_CAT_MONSTER
+        flags: SPAWN_FLAG_HARD | SPAWN_FLAG_BABY
+        dim: 0i32
+        player_id: 4242u32
+        pad: spawn_event_pack_multiplier(0.75f32)
+        entity_type_hash: std.hash.xxh64("minecraft:zombie", 0u64)
+        x: 10.5f64
+        y: 64.0f64
+        z: -5.25f64
+    }
+    let sbuf: [u8; 48] = [0u8; 48]
+    assert encode_entity_spawn_event(sev, mut sbuf)
+    let .Some(sdec) = decode_entity_spawn_event(sbuf) else { assert false; return }
+    assert sdec == sev
+    assert spawn_event_entity_id(sdec).bits == ((1u64 << 32u64) | 4242u64)
+    assert spawn_event_special_multiplier(sdec) == 0.75f32
+
+    // Non-finalize spawn events keep pad == 0 and helpers return empty/0.
+    let chk: EntitySpawnEvent = EntitySpawnEvent {
+        kind: SPAWN_KIND_CHECK, reason: SPAWN_REASON_NATURAL, category: MOB_CAT_MONSTER,
+        flags: 0u8, dim: 0i32, player_id: 99u32, pad: 123u32,
+        entity_type_hash: 1u64, x: 0.0f64, y: 0.0f64, z: 0.0f64,
+    }
+    assert encode_entity_spawn_event(chk, mut sbuf)
+    let .Some(cdec) = decode_entity_spawn_event(sbuf) else { assert false; return }
+    assert cdec.pad == 0u32
+    assert spawn_event_entity_id(cdec) == ai.ENTITY_NULL
+    assert spawn_event_special_multiplier(cdec) == 0.0f32
+
+    // SimHost round-trip for all 7 new operations.
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let raw_iron: u64 = std.hash.xxh64("minecraft:raw_iron", 0u64)
+    let iron_ingot: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    let poison: u64 = std.hash.xxh64("minecraft:poison", 0u64)
+    let fart: u64 = std.hash.xxh64("artifacts:fart", 0u64)
+    sim_add_cooking_recipe(s, COOKING_SMELTING, raw_iron, CookingMatch {
+        result: StackHandle { key: resource.key_from_bits(iron_ingot), amount: 1i64, aux_val: 0u64 }
+        experience: 0.7f32
+        cooking_time: 200u32
+    })
+    let actors: LootActors = LootActors {
+        this_entity: ai.EntityId { bits: 11u64 }
+        attacker_entity: ai.EntityId { bits: 22u64 }
+    }
+    sim_set_loot_actors(s, .Some(actors))
+    provide { SimHost(s) } {
+        let cm_opt: Option<CookingMatch> = WorldRead.match_cooking(0i32, COOKING_SMELTING, raw_iron, 0u32)
+        assert cm_opt is .Some(cm) && cm.result.key.bits == iron_ingot && cm.cooking_time == 200u32
+        assert WorldRead.match_cooking(0i32, COOKING_BLASTING, raw_iron, 0u32) is .None
+        assert WorldRead.match_cooking(0i32, 9u8, raw_iron, 0u32) is .None
+
+        assert WorldWrite.loot_actors() == .Some(actors)
+        assert WorldWrite.entity_effect_ex(11u64, poison, 400i32, 0u8, EFFECT_APPLY_SHOW_ICON)
+        assert WorldWrite.entity_effect_ex(11u64, poison, 100i32, 0u8, EFFECT_APPLY_SHOW_ICON | EFFECT_APPLY_REPLACE_SHORTER)
+        assert !WorldWrite.entity_effect_ex(11u64, poison, 100i32, 0u8, 0x80u8)
+        assert WorldWrite.entity_effect_ex(11u64, poison, 0i32, 0u8, 0u8)
+
+        assert WorldWrite.set_container_loot_table(0i32, 1i32, 64i32, 2i32, "artifacts:chests/campsite_chest", 12345u64)
+        assert WorldWrite.emit_game_event(0i32, Vec3d { x: 1.0f64, y: 64.0f64, z: 2.0f64 }, fart, ai.EntityId { bits: 11u64 })
+        assert !WorldWrite.emit_game_event(0i32, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 0u64, ai.ENTITY_NULL)
+
+        assert WorldWrite.entity_set_aabb(55u64, -1.0f64, -1.0f64, -0.0625f64, 1.0f64, 1.0f64, 0.0625f64)
+        assert !WorldWrite.entity_set_aabb(55u64, 1.0f64, 0.0f64, 0.0f64, -1.0f64, 1.0f64, 1.0f64)
+        assert !WorldWrite.entity_set_aabb(0u64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64)
+        assert WorldWrite.entity_set_pick_item(55u64, iron_ingot, 3u32)
+        assert !WorldWrite.entity_set_pick_item(0u64, iron_ingot, 0u32)
+    }
+    let ok_state: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.entity_combat.loot_tables.len() == 1u64
+            && st.entity_combat.game_events.len() == 1u64
+            && st.entity_combat.entity_aabbs.len() == 1u64
+            && st.entity_combat.entity_pick_items.len() == 1u64
+            && st.entity_combat.entity_effects_ex.len() == 0u64
+    })
+    assert ok_state
+    // Clear AABB and pick item.
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_set_aabb(55u64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        assert WorldWrite.entity_set_pick_item(55u64, 0u64, 0u32)
+    }
+    let cleared: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.entity_combat.entity_aabbs.len() == 0u64 && st.entity_combat.entity_pick_items.len() == 0u64
+    })
+    assert cleared
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

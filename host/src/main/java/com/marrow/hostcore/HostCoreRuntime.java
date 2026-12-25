@@ -1848,6 +1848,8 @@ public final class HostCoreRuntime {
     private volatile McntDefs.CustomStatDef[] customStatDefs = new McntDefs.CustomStatDef[0];
     private volatile McntDefs.GameRuleDef[] gameRuleDefs = new McntDefs.GameRuleDef[0];
     private volatile McntDefs.CriterionTriggerDef[] criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
+    private volatile McntExtDir.GameEventDef[] gameEventDefs = new McntExtDir.GameEventDef[0];
+    private volatile Map<Long, String> spawnEggsByItemHash = Collections.emptyMap();
     private volatile McntDefs.FluidDef[] fluidDefs = new McntDefs.FluidDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
     private volatile McntDefs.CreativeTabDef[] creativeTabDefs = new McntDefs.CreativeTabDef[0];
@@ -5687,6 +5689,8 @@ public final class HostCoreRuntime {
             this.customStatDefs = new McntDefs.CustomStatDef[0];
             this.gameRuleDefs = new McntDefs.GameRuleDef[0];
         this.criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
+        this.gameEventDefs = new McntExtDir.GameEventDef[0];
+        this.spawnEggsByItemHash = Collections.emptyMap();
         this.fluidDefs = new McntDefs.FluidDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -5864,6 +5868,30 @@ public final class HostCoreRuntime {
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_GAMERULE_PARSE_FAIL", "Failed parsing MCNT game rule table: " + e.getMessage());
         }
+        try {
+            McntExtDir.Parsed ext = McntExtDir.parse(mcntRaw);
+            McntExtDir.GameEventDef[] decodedGe = ext.gameEvents();
+            if (decodedGe.length > 0) {
+                McntExtDir.GameEventDef[] prevGe = this.gameEventDefs;
+                if (prevGe.length == 0) {
+                    this.gameEventDefs = decodedGe;
+                } else {
+                    McntExtDir.GameEventDef[] merged = java.util.Arrays.copyOf(prevGe, prevGe.length + decodedGe.length);
+                    System.arraycopy(decodedGe, 0, merged, prevGe.length, decodedGe.length);
+                    this.gameEventDefs = merged;
+                }
+            }
+            McntExtDir.SpawnEggDef[] decodedSe = ext.spawnEggs();
+            if (decodedSe.length > 0) {
+                HashMap<Long, String> mergedEggs = new HashMap<>(this.spawnEggsByItemHash);
+                for (McntExtDir.SpawnEggDef se : decodedSe) {
+                    mergedEggs.putIfAbsent(Long.valueOf(se.itemHash()), se.entityId());
+                }
+                this.spawnEggsByItemHash = Collections.unmodifiableMap(mergedEggs);
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_MEXT_INVALID", "Ignoring malformed MEXT extension directory: " + e.getMessage());
+        }
         if (decodedTabs != null) {
             for (int i = 0; i < decodedTabs.length; i++) {
                 McntDefs.CreativeTabDef td = decodedTabs[i];
@@ -5943,6 +5971,8 @@ public final class HostCoreRuntime {
         this.customStatDefs = new McntDefs.CustomStatDef[0];
         this.gameRuleDefs = new McntDefs.GameRuleDef[0];
         this.criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
+        this.gameEventDefs = new McntExtDir.GameEventDef[0];
+        this.spawnEggsByItemHash = Collections.emptyMap();
         this.fluidDefs = new McntDefs.FluidDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -8430,6 +8460,8 @@ public final class HostCoreRuntime {
     public static final int COMBAT_FLAG_IS_EXPLOSION = 1 << 7;
     /** {@code CombatEventInfo.flags} bit 8: victim is an {@code ItemEntity} ({@code ItemEntity.hurtServer}). */
     public static final int COMBAT_FLAG_ITEM_ENTITY = 1 << 8;
+    /** {@code CombatEventInfo.flags} bit 9: victim is a non-living {@code MarrowPlainEntity}. */
+    public static final int COMBAT_FLAG_PLAIN_ENTITY = 1 << 9;
 
     /**
      * Dispatches {@link HostAbi#HOOK_COMBAT_DAMAGE} and returns the modified non-negative damage
@@ -8939,6 +8971,26 @@ public final class HostCoreRuntime {
         long attackerId, long victimId, long damageTypeHash, long itemHash,
         int dim, int x, int y, int z, float amount, int flags
     ) {
+        return dispatchNonLivingEntityHurt(
+            attackerId, victimId, damageTypeHash, itemHash, dim, x, y, z, amount, flags | COMBAT_FLAG_ITEM_ENTITY);
+    }
+
+    /**
+     * Dispatches {@code MarrowPlainEntity.hurtServer} through {@link HostAbi#HOOK_COMBAT_DAMAGE} with
+     * {@link #COMBAT_FLAG_PLAIN_ENTITY}, returning the filtered damage or {@code -1.0f} when cancelled.
+     */
+    public float dispatchPlainEntityHurt(
+        long attackerId, long victimId, long damageTypeHash, long weaponHash,
+        int dim, int x, int y, int z, float amount, int flags
+    ) {
+        return dispatchNonLivingEntityHurt(
+            attackerId, victimId, damageTypeHash, weaponHash, dim, x, y, z, amount, flags | COMBAT_FLAG_PLAIN_ENTITY);
+    }
+
+    private float dispatchNonLivingEntityHurt(
+        long attackerId, long victimId, long damageTypeHash, long itemHash,
+        int dim, int x, int y, int z, float amount, int allFlags
+    ) {
         float safeAmount = Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
         if (shutdownDone || skipIfInNativeDispatch("HOOK_COMBAT_DAMAGE", HostAbi.HOOK_COMBAT_DAMAGE)) {
             return safeAmount;
@@ -8946,7 +8998,6 @@ public final class HostCoreRuntime {
         if ((activeHooksMask & HostAbi.HOOK_COMBAT_DAMAGE) == 0L) {
             return safeAmount;
         }
-        int allFlags = flags | COMBAT_FLAG_ITEM_ENTITY;
         int out;
         float outAmt = safeAmount;
         synchronized (eventContextLock) {
@@ -14294,6 +14345,21 @@ public final class HostCoreRuntime {
     public McntDefs.GameRuleDef[] gameRuleDefs() { return gameRuleDefs.clone(); }
     /** Returns a defensive copy of loaded {@code MCRT} custom criterion-trigger definitions. */
     public McntDefs.CriterionTriggerDef[] criterionTriggerDefs() { return criterionTriggerDefs.clone(); }
+    /** Returns a defensive copy of loaded {@code MEXT}/{@code MGEV} custom {@code GameEvent} definitions. */
+    public McntExtDir.GameEventDef[] gameEventDefs() { return gameEventDefs.clone(); }
+    /** Returns the {@code MEXT}/{@code MSEG} target entity ID for {@code itemHash}, or {@code null}. */
+    public String spawnEggEntityId(long itemHash) { return spawnEggsByItemHash.get(Long.valueOf(itemHash)); }
+    /** Merges additional {@code MSEG} spawn-egg bindings (for example from a hot-joined {@code .clot} slot). */
+    public void mergeSpawnEggDefs(McntExtDir.SpawnEggDef[] defs) {
+        if (defs == null || defs.length == 0) return;
+        HashMap<Long, String> merged = new HashMap<>(this.spawnEggsByItemHash);
+        for (McntExtDir.SpawnEggDef se : defs) {
+            if (se != null && se.itemHash() != 0L && se.entityId() != null && !se.entityId().isEmpty()) {
+                merged.putIfAbsent(Long.valueOf(se.itemHash()), se.entityId());
+            }
+        }
+        this.spawnEggsByItemHash = Collections.unmodifiableMap(merged);
+    }
     /** Returns a defensive copy of loaded {@code TBL_FLUID} (+ {@code MFLX}) fluid definitions. */
     public McntDefs.FluidDef[] fluidDefs() { return fluidDefs.clone(); }
     public McntDefs.CreativeTabDef[] creativeTabDefs() { return creativeTabDefs.clone(); }
@@ -17373,6 +17439,16 @@ public final class HostCoreRuntime {
         HostCallCodec.LootContextHeader hdr,
         List<HostCallCodec.LootStackEntry> stacks
     ) {
+        return dispatchLootModify(hdr, stacks, 0L, 0L);
+    }
+
+    /** Dispatches {@link HostAbi#HOOK_LOOT_MODIFY} with optional {@code THIS_ENTITY} and attacker IDs. */
+    public List<HostCallCodec.LootEditEntry> dispatchLootModify(
+        HostCallCodec.LootContextHeader hdr,
+        List<HostCallCodec.LootStackEntry> stacks,
+        long thisEntityId,
+        long attackerEntityId
+    ) {
         if (shutdownDone || hdr == null || (activeHooksMask & HostAbi.HOOK_LOOT_MODIFY) == 0L
                 || isInHostCall()
                 || skipIfInNativeDispatch("HOOK_LOOT_MODIFY", HostAbi.HOOK_LOOT_MODIFY)) {
@@ -17396,13 +17472,15 @@ public final class HostCoreRuntime {
                     return List.of();
                 }
             }
-            HostCallCodec.writeLootMailbox(reg, hdr, stacks);
+            HostCallCodec.writeLootMailbox(reg, hdr, stacks, thisEntityId, attackerEntityId);
             try {
                 dispatchIfActive(HostAbi.HOOK_LOOT_MODIFY);
                 return HostCallCodec.readLootEdits(reg);
             } finally {
                 reg.putInt(0L, 0);
                 reg.putInt(HostCallCodec.MLM1_EDIT_COUNT_OFF, 0);
+                reg.putLong(HostCallCodec.MLM1_THIS_ENTITY_OFF, 0L);
+                reg.putLong(HostCallCodec.MLM1_ATTACKER_ENTITY_OFF, 0L);
             }
         }
     }
