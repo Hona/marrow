@@ -144,6 +144,27 @@ test "coords_smoke" {
 }
 ```
 
+To see how your mod copes when the host refuses a call, `marrow.sim_set_faults` makes `set_player_slot`, `set_carried`, `drop_item`, `component_intern` or `save_blob` fail. For any other op, write a layer that overrides just that op and ends with `..`, which passes all the others on to `SimHost`:
+
+```blood
+priv layer NoClipboard: marrow.Ui needs { marrow.Ui } {
+    fn set_clipboard(_text: str) -> bool { false }
+    ..
+}
+
+test "coords_without_a_clipboard" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    provide { marrow.SimHost(s), NoClipboard } {
+        assert !marrow.Ui.set_clipboard("0 64 0")
+        let (w, _) = marrow.Ui.viewport()
+        assert w > 0.0f32
+    }
+    marrow.sim_close(move s)
+}
+```
+
+Do not write out the other ops by hand. A layer that lists them stops compiling as soon as the SDK gains an op.
+
 ## 4. Test, fuse --compile, and inspect {#bundle}
 
 Run the unit test, compile and fuse `coords` (or a parent `mods/` folder containing multiple mods) into a BLAKE3-verified `pack.clot`, and inspect the output JSON. Outside a Marrow checkout, pass `--sdk <dir>` or export `MARROW_SDK` pointing at a folder containing `packages/sdk/package.blood`.
