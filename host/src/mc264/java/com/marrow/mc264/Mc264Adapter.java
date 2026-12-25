@@ -298,6 +298,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private int pubMcCreativeSearch = -1;
     private int pubMarrowScreenOpen = -1;
     private int pubHudHidden = -1;
+    private boolean hudTreePopulated;
     private static final String CFG_UI_MC_PAUSE_SCREEN = "ui.mc_pause_screen";
     private static final String CFG_UI_MC_CONTAINER_SCREEN = "ui.mc_container_screen";
     private static final String CFG_UI_MC_CREATIVE_SCREEN = "ui.mc_creative_screen";
@@ -1578,6 +1579,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         pubMcCreativeSearch = -1;
         pubMarrowScreenOpen = -1;
         pubHudHidden = -1;
+        hudTreePopulated = false;
     }
 
     private int publishBoolConfig(String key, int cached, boolean value) {
@@ -10046,6 +10048,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean wantHud = (ad.runtime.activeHooksMask() & HostAbi.HOOK_HUD_2D) != 0L || ad.runtime.isAgentEnabled();
         boolean hudHidden = gui != null && gui.hud != null && gui.hud.isHidden();
         Minecraft mc = ad.client;
+        int prevPubHudHidden = ad.pubHudHidden;
         ad.publishHudHidden(hudHidden);
         boolean containerOpen = renderGui && Mc264ContainerScreen.isContainerScreenOpen(mc);
         if (wantHud && !ad.suspendedForVanillaChild && ((renderLevel && !hudHidden) || (renderGui && (ad.marrowScreenOpen || containerOpen)))) {
@@ -10067,6 +10070,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             // Ignore negative re-entrancy sentinel (RT_DISPATCH_ERR_REENTRANT = 0x8000_0000)
             // so a skipped frame never drops active SDL3 text input or drawer cursor ownership.
             if (flags >= 0) {
+                ad.hudTreePopulated = true;
                 Mc264ItemTooltips.pullLinesAfterHud(ad.runtime, hadTooltipTarget);
                 ad.syncTextInput(mc, (flags & HostAbi.OUT_TEXT_INPUT) != 0);
                 ad.syncCursorGrab(mc, flags);
@@ -10077,6 +10081,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.syncMenuMirror(mc);
             }
         } else {
+            if (hudHidden && ad.hudTreePopulated) {
+                // publishHudHidden(true) already cleared the cached semantic UI tree on the
+                // false -> true edge (when no built-in modal is open). When F1 stayed active
+                // across closing a container or MarrowScreen, push "1" once to clear stale nodes.
+                if (ad.pubHudHidden == 1
+                    && (prevPubHudHidden != 1
+                        || (ad.runtime.isInitialized() && ad.runtime.backend().isBound()
+                            && ad.runtime.setConfig(CFG_HUD_HIDDEN, "1") == 0))) {
+                    ad.hudTreePopulated = false;
+                }
+            }
             Mc264ItemTooltips.onHudSkipped(ad.runtime);
             ad.syncTextInput(mc, false);
             ad.syncCursorGrab(mc, 0);

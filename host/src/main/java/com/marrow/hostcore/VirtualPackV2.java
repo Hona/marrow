@@ -2619,8 +2619,19 @@ public final class VirtualPackV2 {
         if (maps == null || maxLayer <= 0) {
             return Collections.emptyList();
         }
-        List<Map<String, String[]>> out = new ArrayList<Map<String, String[]>>(maxLayer);
-        for (int layer = 1; layer <= maxLayer; layer++) {
+        int top = maxLayer;
+        while (top > 0) {
+            Map<String, TreeSet<String>> lm = maps.get(Integer.valueOf(top));
+            if (lm != null && !lm.isEmpty()) {
+                break;
+            }
+            top--;
+        }
+        if (top <= 0) {
+            return Collections.emptyList();
+        }
+        List<Map<String, String[]>> out = new ArrayList<Map<String, String[]>>(top);
+        for (int layer = 1; layer <= top; layer++) {
             Map<String, TreeSet<String>> lm = maps.get(Integer.valueOf(layer));
             out.add(lm == null || lm.isEmpty() ? Collections.<String, String[]>emptyMap() : freezePathMap(lm));
         }
@@ -2670,12 +2681,23 @@ public final class VirtualPackV2 {
         if (layer < 1 || layer > MAX_EXTRA_DATA_LAYERS || !isSafeNamespace(namespace) || !isSafePath(path)) {
             return null;
         }
-        String canon = PFX_DATA + namespace + "/" + path;
-        byte[] raw = getRaw(PFX_DATA_LAYERS + layer + "/" + canon);
-        if (raw == null || !isSafeVanillaServerData(canon, raw, this.mcVersion)) {
+        IndexSnapshot idx = ensureIndex();
+        if (layer > idx.extraDataLayers.size()) {
             return null;
         }
-        return raw;
+        String[] indexed = idx.extraDataLayers.get(layer - 1).get(namespace);
+        if (indexed == null || Arrays.binarySearch(indexed, path) < 0) {
+            return null;
+        }
+        String fullKey = PFX_DATA_LAYERS + layer + "/" + PFX_DATA + namespace + "/" + path;
+        if (idx.excludedServerKeys.contains(fullKey)) {
+            return null;
+        }
+        byte[] synth = idx.synthesizedServerData.get(fullKey);
+        if (synth != null) {
+            return synth.clone();
+        }
+        return lookupExactAcrossSlots(idx.slots, idx.mountedSlots, fullKey);
     }
 
     /** Returns the number of malformed/unsafe VFS path entries skipped while building the index. */
@@ -3090,104 +3112,126 @@ public final class VirtualPackV2 {
             pub.hasModelFallbacks = hasModelFallbacks ? 1 : -1;
 
             // Evaluate RegistryDataLoader JSON payloads against the winning slot (slot-0 precedence)
-            // before synthesizing missing MCNT enchantments and generated item tags.
-            Iterator<Map.Entry<String, TreeSet<String>>> regNsIt = serverMap.entrySet().iterator();
-            while (regNsIt.hasNext()) {
-                Map.Entry<String, TreeSet<String>> nsEntry = regNsIt.next();
-                String ns = nsEntry.getKey();
-                TreeSet<String> rels = nsEntry.getValue();
-                Iterator<String> relIt = rels.iterator();
-                while (relIt.hasNext()) {
-                    String rel = relIt.next();
-                    if (!isRegistryDataLoaderPath(rel, mcVersion, regDirs264)) {
-                        continue;
-                    }
-                    String fullKey = PFX_DATA + ns + "/" + rel;
-                    boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
-                    int wgKind = worldgenFeatureKind(rel, mcVersion);
-                    String regDir264 = mcVersion >= HostAbi.MC_26_4_1 ? matchRegistryDataDir264(rel, regDirs264) : null;
-                    if ((isEnchantment && !isValidEnchantmentJson(ns, rel))
-                        || (wgKind != WG_KIND_NONE && !isValidWorldgenFeatureJson(ns, rel, mcVersion))
-                        || (regDir264 != null && !isValidRegistryJsonPath(ns, rel, regDir264))) {
-                        relIt.remove();
-                        excludedServerKeys.add(fullKey);
-                        unloadedReasons.put(fullKey, "invalid registry data path or identifier");
-                        deferredRegistry++;
-                        if (wgKind == WG_KIND_CONFIGURED) {
-                            String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
-                            if (cfgId != null) {
-                                excludedConfiguredFeatures.add(cfgId);
-                            }
-                        } else if (wgKind == WG_KIND_FEATURE_264 && excludedNativeFeatures != null) {
-                            String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
-                            if (featId != null) {
-                                excludedNativeFeatures.add(featId);
-                            }
-                        }
-                        continue;
-                    }
-                    byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
-                    RegistryJsonScan scan = scanRegistryJson(
-                        payload, isEnchantment, wgKind, registryScanKind(rel), !NS_MINECRAFT.equals(ns),
-                        mcVersion, knownBlockIds, knownEntityIds, featTypes264, pmTypes264
-                    );
-                    if (scan.invalid || scan.hasCustomCodec) {
-                        relIt.remove();
-                        excludedServerKeys.add(fullKey);
-                        String reason;
-                        if (scan.invalid) {
-                            reason = "invalid JSON or unsupported registry schema";
-                        } else if (scan.customCodecDetail != null) {
-                            reason = "uses custom non-vanilla codec (" + scan.customCodecDetail + ")";
-                        } else {
-                            reason = "uses custom non-vanilla codec";
-                        }
-                        unloadedReasons.put(fullKey, reason);
-                        deferredCodec++;
-                        if (wgKind == WG_KIND_CONFIGURED) {
-                            String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
-                            if (cfgId != null) {
-                                excludedConfiguredFeatures.add(cfgId);
-                            }
-                        } else if (wgKind == WG_KIND_FEATURE_264 && excludedNativeFeatures != null) {
-                            String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
-                            if (featId != null) {
-                                excludedNativeFeatures.add(featId);
-                            }
-                        }
-                    } else if (wgKind == WG_KIND_CONFIGURED) {
-                        String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
-                        if (cfgId != null) {
-                            allowedConfiguredFeatures.add(cfgId);
-                        }
-                    } else if (wgKind == WG_KIND_FEATURE_264 && allowedNativeFeatures != null) {
-                        String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
-                        if (featId != null) {
-                            allowedNativeFeatures.add(featId);
-                        }
-                    } else if (wgKind == WG_KIND_PLACED) {
-                        if (!scan.hasInlineFeature) {
-                            String targetId = normalizeResourceId(scan.topLevelFeature);
-                            if (targetId == null) {
-                                relIt.remove();
-                                excludedServerKeys.add(fullKey);
-                                unloadedReasons.put(fullKey, "missing or invalid 'feature' reference");
-                                deferredCodec++;
-                            } else {
-                                keptPlacedFeatures.add(new PlacedFeatureRef(ns, rel, fullKey, targetId));
-                            }
-                        }
-                    }
+            // across layer 0 and stacked marrow_layers/<k> (in ascending pack order) before
+            // synthesizing missing MCNT enchantments and generated item tags.
+            int regMaxLayer = extraDataLayerMaps != null ? maxExtraDataLayer : 0;
+            for (int layer = 0; layer <= regMaxLayer; layer++) {
+                Map<String, TreeSet<String>> layerMap =
+                    layer == 0 ? serverMap : extraDataLayerMaps.get(Integer.valueOf(layer));
+                if (layerMap == null || layerMap.isEmpty()) {
+                    continue;
                 }
-                if (rels.isEmpty()) {
-                    regNsIt.remove();
+                String keyPrefix = layer == 0 ? PFX_DATA : (PFX_DATA_LAYERS + layer + "/" + PFX_DATA);
+                Iterator<Map.Entry<String, TreeSet<String>>> regNsIt = layerMap.entrySet().iterator();
+                while (regNsIt.hasNext()) {
+                    Map.Entry<String, TreeSet<String>> nsEntry = regNsIt.next();
+                    String ns = nsEntry.getKey();
+                    TreeSet<String> rels = nsEntry.getValue();
+                    Iterator<String> relIt = rels.iterator();
+                    while (relIt.hasNext()) {
+                        String rel = relIt.next();
+                        if (!isRegistryDataLoaderPath(rel, mcVersion, regDirs264)) {
+                            continue;
+                        }
+                        String fullKey = keyPrefix + ns + "/" + rel;
+                        boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
+                        int wgKind = worldgenFeatureKind(rel, mcVersion);
+                        String regDir264 = mcVersion >= HostAbi.MC_26_4_1 ? matchRegistryDataDir264(rel, regDirs264) : null;
+                        if ((isEnchantment && !isValidEnchantmentJson(ns, rel))
+                            || (wgKind != WG_KIND_NONE && !isValidWorldgenFeatureJson(ns, rel, mcVersion))
+                            || (regDir264 != null && !isValidRegistryJsonPath(ns, rel, regDir264))) {
+                            relIt.remove();
+                            excludedServerKeys.add(fullKey);
+                            unloadedReasons.put(fullKey, "invalid registry data path or identifier");
+                            deferredRegistry++;
+                            if (wgKind == WG_KIND_CONFIGURED) {
+                                String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                                if (cfgId != null && !allowedConfiguredFeatures.contains(cfgId)) {
+                                    excludedConfiguredFeatures.add(cfgId);
+                                }
+                            } else if (wgKind == WG_KIND_FEATURE_264 && excludedNativeFeatures != null) {
+                                String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                                if (featId != null
+                                    && (allowedNativeFeatures == null || !allowedNativeFeatures.contains(featId))
+                                    && (layer == 0 || !allowedConfiguredFeatures.contains(featId))) {
+                                    excludedNativeFeatures.add(featId);
+                                }
+                            }
+                            continue;
+                        }
+                        byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
+                        RegistryJsonScan scan = scanRegistryJson(
+                            payload, isEnchantment, wgKind, registryScanKind(rel), !NS_MINECRAFT.equals(ns),
+                            mcVersion, knownBlockIds, knownEntityIds, featTypes264, pmTypes264
+                        );
+                        if (scan.invalid || scan.hasCustomCodec) {
+                            relIt.remove();
+                            excludedServerKeys.add(fullKey);
+                            String reason;
+                            if (scan.invalid) {
+                                reason = "invalid JSON or unsupported registry schema";
+                            } else if (scan.customCodecDetail != null) {
+                                reason = "uses custom non-vanilla codec (" + scan.customCodecDetail + ")";
+                            } else {
+                                reason = "uses custom non-vanilla codec";
+                            }
+                            unloadedReasons.put(fullKey, reason);
+                            deferredCodec++;
+                            if (wgKind == WG_KIND_CONFIGURED) {
+                                String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                                if (cfgId != null && !allowedConfiguredFeatures.contains(cfgId)) {
+                                    excludedConfiguredFeatures.add(cfgId);
+                                }
+                            } else if (wgKind == WG_KIND_FEATURE_264 && excludedNativeFeatures != null) {
+                                String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                                if (featId != null
+                                    && (allowedNativeFeatures == null || !allowedNativeFeatures.contains(featId))
+                                    && (layer == 0 || !allowedConfiguredFeatures.contains(featId))) {
+                                    excludedNativeFeatures.add(featId);
+                                }
+                            }
+                        } else if (wgKind == WG_KIND_CONFIGURED) {
+                            String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                            if (cfgId != null) {
+                                allowedConfiguredFeatures.add(cfgId);
+                                excludedConfiguredFeatures.remove(cfgId);
+                                if (layer > 0 && excludedNativeFeatures != null) {
+                                    excludedNativeFeatures.remove(cfgId);
+                                }
+                            }
+                        } else if (wgKind == WG_KIND_FEATURE_264 && allowedNativeFeatures != null) {
+                            String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                            if (featId != null) {
+                                allowedNativeFeatures.add(featId);
+                                if (excludedNativeFeatures != null) {
+                                    excludedNativeFeatures.remove(featId);
+                                }
+                            }
+                        } else if (wgKind == WG_KIND_PLACED) {
+                            if (!scan.hasInlineFeature) {
+                                String targetId = normalizeResourceId(scan.topLevelFeature);
+                                if (targetId == null) {
+                                    relIt.remove();
+                                    excludedServerKeys.add(fullKey);
+                                    unloadedReasons.put(fullKey, "missing or invalid 'feature' reference");
+                                    deferredCodec++;
+                                } else {
+                                    keptPlacedFeatures.add(new PlacedFeatureRef(layer, ns, rel, fullKey, targetId));
+                                }
+                            }
+                        }
+                    }
+                    if (rels.isEmpty()) {
+                        regNsIt.remove();
+                    }
                 }
             }
 
             // Transitively exclude placed_feature entries whose target feature was excluded
             // or does not resolve in the effective feature registry for mcVersion (accepted native
             // 26.4+ worldgen/feature entries, legacy worldgen/configured_feature entries, or
-            // verified built-in vanilla features). Native worldgen/feature shadows legacy configured_feature.
+            // verified built-in vanilla features across layer 0 and stacked marrow_layers/<k>).
+            // Native worldgen/feature shadows legacy configured_feature within layer 0.
             if (!keptPlacedFeatures.isEmpty()) {
                 for (int i = 0; i < keptPlacedFeatures.size(); i++) {
                     PlacedFeatureRef ref = keptPlacedFeatures.get(i);
@@ -3200,9 +3244,13 @@ public final class VirtualPackV2 {
                             || allowedConfiguredFeatures.contains(ref.featureId)
                             || isBuiltinVanillaConfiguredFeature(mcVersion, ref.featureId));
                     if (!resolved) {
-                        TreeSet<String> rels = serverMap.get(ref.namespace);
-                        if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
-                            serverMap.remove(ref.namespace);
+                        Map<String, TreeSet<String>> ownerMap =
+                            ref.layer == 0 ? serverMap : extraDataLayerMaps.get(Integer.valueOf(ref.layer));
+                        if (ownerMap != null) {
+                            TreeSet<String> rels = ownerMap.get(ref.namespace);
+                            if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
+                                ownerMap.remove(ref.namespace);
+                            }
                         }
                         if (excludedServerKeys.add(ref.fullKey)) {
                             unloadedReasons.put(
@@ -3489,6 +3537,75 @@ public final class VirtualPackV2 {
                 }
                 if (rels.isEmpty()) {
                     nsIt.remove();
+                }
+            }
+
+            // Filter and apply 26.4+ rewrites to recipe/advancement/loot_table entries in stacked
+            // marrow_layers/<k> without poisoning excludedAdvancements for a valid layer-0 entry.
+            if (extraDataLayerMaps != null && maxExtraDataLayer > 0) {
+                for (int layer = 1; layer <= maxExtraDataLayer; layer++) {
+                    Map<String, TreeSet<String>> lm = extraDataLayerMaps.get(Integer.valueOf(layer));
+                    if (lm == null || lm.isEmpty()) {
+                        continue;
+                    }
+                    String layerPrefix = PFX_DATA_LAYERS + layer + "/" + PFX_DATA;
+                    Iterator<Map.Entry<String, TreeSet<String>>> lNsIt = lm.entrySet().iterator();
+                    while (lNsIt.hasNext()) {
+                        Map.Entry<String, TreeSet<String>> nsEntry = lNsIt.next();
+                        String ns = nsEntry.getKey();
+                        TreeSet<String> rels = nsEntry.getValue();
+                        Iterator<String> relIt = rels.iterator();
+                        while (relIt.hasNext()) {
+                            String rel = relIt.next();
+                            int kind = classifyServerDataEntry(ns, rel);
+                            if (kind == SD_KIND_NONE) {
+                                continue;
+                            }
+                            String fullKey = layerPrefix + ns + "/" + rel;
+                            byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
+                            byte[][] outRewritten =
+                                (adapt264 && (kind == SD_KIND_ADVANCEMENT || kind == SD_KIND_LOOT_TABLE))
+                                    ? new byte[1][] : null;
+                            String skipReason = serverDataSkipReason(
+                                kind, payload, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds,
+                                vfsItemTags, snap, null, outRewritten, null
+                            );
+                            if (skipReason != null) {
+                                relIt.remove();
+                                excludedServerKeys.add(fullKey);
+                                unloadedReasons.put(fullKey, skipReason);
+                                if (kind == SD_KIND_RECIPE || kind == SD_KIND_MINECRAFT_RECIPE) {
+                                    deferredRecipe++;
+                                } else if (kind == SD_KIND_ADVANCEMENT) {
+                                    deferredAdvancement++;
+                                } else {
+                                    deferredLoot++;
+                                }
+                            } else {
+                                if (keptRecipeIds != null && kind == SD_KIND_RECIPE && rel.startsWith(PFX_RECIPE)) {
+                                    String recId = extractRegistryId(ns, rel, PFX_RECIPE);
+                                    if (recId != null) {
+                                        keptRecipeIds.add(recId);
+                                    }
+                                }
+                                byte[] rewritten = null;
+                                if (outRewritten != null) {
+                                    rewritten = outRewritten[0];
+                                } else if (kind == SD_KIND_RECIPE && adapt264) {
+                                    rewritten = addCookingTimeFor264(payload);
+                                }
+                                if (rewritten != null) {
+                                    if (synthesizedServerData == null) {
+                                        synthesizedServerData = new HashMap<String, byte[]>();
+                                    }
+                                    synthesizedServerData.put(fullKey, rewritten);
+                                }
+                            }
+                        }
+                        if (rels.isEmpty()) {
+                            lNsIt.remove();
+                        }
+                    }
                 }
             }
 
@@ -8186,12 +8303,14 @@ public final class VirtualPackV2 {
     }
 
     private static final class PlacedFeatureRef {
+        final int layer;
         final String namespace;
         final String rel;
         final String fullKey;
         final String featureId;
 
-        PlacedFeatureRef(String namespace, String rel, String fullKey, String featureId) {
+        PlacedFeatureRef(int layer, String namespace, String rel, String fullKey, String featureId) {
+            this.layer = layer;
             this.namespace = namespace;
             this.rel = rel;
             this.fullKey = fullKey;

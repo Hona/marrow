@@ -85,6 +85,7 @@ public final class VirtualPackV2Test {
             testDevAssetOverrides();
             testIssue341DevAssetValidation();
             testMc264WorldgenAndDatapackSupport();
+            testMc264ExtraDataLayerWorldgenFiltering();
             testIssue410ZeroCopyMountCompactSlotsAndCloseSafety();
 
             testChunkIngestHeaderAndLayout(backend);
@@ -8355,6 +8356,118 @@ public final class VirtualPackV2Test {
 
         // 4. Full stock Minecraft 26.4.1 client.jar data/minecraft/** corpus when available.
         verifyVanilla264FullServerDataCorpus();
+    }
+
+    private static void testMc264ExtraDataLayerWorldgenFiltering() {
+        String validOre = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":9,\"discard_chance_on_air_exposure\":0.0,"
+            + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:stone_ore_replaceables\"},"
+            + "\"state\":{\"Name\":\"minecraft:iron_ore\"}}]}}";
+        String badOre = "{\"type\":\"mekanism:ore\",\"config\":{}}";
+        String badPlaced = "{\"feature\":\"mekanism:ore_fluorite_buried\","
+            + "\"placement\":[{\"type\":\"mekanism:disableable\"}]}";
+        String validRootAdv = "{\"criteria\":{\"auto\":{\"trigger\":\"minecraft:tick\"}}}";
+        String validChildAdv = "{\"parent\":\"mekanism:root\",\"criteria\":{\"auto\":{\"trigger\":\"minecraft:tick\"}}}";
+        String badRootAdv = "{\"criteria\":{\"auto\":{\"trigger\":\"mekanism:logged_in\"}}}";
+
+        VfsSection vfs = buildVfs(
+            // Layer 0: upstream custom-codec worldgen rejected, plus valid base entries that layer 1 must not poison.
+            entry("data/mekanism/worldgen/configured_feature/ore_fluorite_buried.json", badOre),
+            entry("data/mekanism/worldgen/placed_feature/ore_fluorite_buried.json", badPlaced),
+            entry("data/mekanism/worldgen/configured_feature/ore_retrogen.json", badOre),
+            entry("data/mekanism/worldgen/placed_feature/from_layer0_to_layer1.json",
+                "{\"feature\":\"mekanism:ore_fluorite_buried\",\"placement\":[]}"),
+            entry("data/mekanism/worldgen/configured_feature/keep_base.json", validOre),
+            entry("data/mekanism/worldgen/placed_feature/keep_base.json",
+                "{\"feature\":\"mekanism:keep_base\",\"placement\":[]}"),
+            entry("data/mekanism/advancement/root.json", validRootAdv),
+            entry("data/mekanism/advancement/child.json", validChildAdv),
+            // Layer 1: pure-vanilla replacement pair, valid vanilla ref, plus invalid and dangling entries.
+            entry("marrow_layers/1/data/mekanism/worldgen/configured_feature/ore_fluorite_buried.json", validOre),
+            entry("marrow_layers/1/data/mekanism/worldgen/placed_feature/ore_fluorite_buried.json",
+                "{\"feature\":\"mekanism:ore_fluorite_buried\",\"placement\":[{\"type\":\"minecraft:in_square\"}]}"),
+            entry("marrow_layers/1/data/mekanism/worldgen/configured_feature/bad_custom.json", badOre),
+            entry("marrow_layers/1/data/mekanism/worldgen/placed_feature/bad_custom_ref.json",
+                "{\"feature\":\"mekanism:bad_custom\",\"placement\":[]}"),
+            entry("marrow_layers/1/data/mekanism/worldgen/placed_feature/dangling_retrogen.json",
+                "{\"feature\":\"mekanism:ore_retrogen\",\"placement\":[]}"),
+            entry("marrow_layers/1/data/mekanism/worldgen/placed_feature/dangling_missing.json",
+                "{\"feature\":\"mekanism:no_such_feature\",\"placement\":[]}"),
+            entry("marrow_layers/1/data/mekanism/worldgen/placed_feature/bad_modifier.json",
+                "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"mekanism:disableable\"}]}"),
+            entry("marrow_layers/1/data/mekanism/worldgen/placed_feature/vanilla_ok.json",
+                "{\"feature\":\"minecraft:ore_iron\",\"placement\":[]}"),
+            entry("marrow_layers/1/data/mekanism/worldgen/configured_feature/keep_base.json", badOre),
+            entry("marrow_layers/1/data/mekanism/advancement/root.json", badRootAdv),
+            // Layer 2: only a dangling placed_feature; trailing empty layer must be trimmed.
+            entry("marrow_layers/2/data/mekanism/worldgen/placed_feature/only_dangling.json",
+                "{\"feature\":\"mekanism:no_such_feature\",\"placement\":[]}")
+        );
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, vfs.vfs, vfs.arena);
+
+        checkEq(1, vp.extraDataLayerCount(), "trailing empty layer 2 trimmed after filtering");
+        check(!vp.resourceExists(true, "mekanism", "worldgen/configured_feature/ore_fluorite_buried.json"),
+            "layer 0 custom-codec configured_feature excluded");
+        check(!vp.resourceExists(true, "mekanism", "worldgen/placed_feature/ore_fluorite_buried.json"),
+            "layer 0 custom-codec placed_feature excluded");
+        check(vp.resourceExists(true, "mekanism", "worldgen/placed_feature/from_layer0_to_layer1.json"),
+            "layer 0 placed_feature resolves against accepted layer 1 configured_feature");
+        check(vp.resourceExists(true, "mekanism", "worldgen/configured_feature/keep_base.json"),
+            "layer 0 valid configured_feature preserved when layer 1 override is rejected");
+        check(vp.resourceExists(true, "mekanism", "worldgen/placed_feature/keep_base.json"),
+            "layer 0 placed_feature not poisoned by rejected layer 1 configured_feature");
+        check(vp.resourceExists(true, "mekanism", "advancement/root.json"),
+            "layer 0 valid root advancement preserved");
+        check(vp.resourceExists(true, "mekanism", "advancement/child.json"),
+            "layer 0 child advancement not poisoned by rejected layer 1 root advancement");
+
+        checkEq(
+            Collections.singletonList("worldgen/configured_feature/ore_fluorite_buried.json"),
+            vp.listExtraDataLayerPaths(1, "mekanism", "worldgen/configured_feature"),
+            "layer 1 lists only accepted configured_feature"
+        );
+        checkEq(
+            Arrays.asList(
+                "worldgen/placed_feature/ore_fluorite_buried.json",
+                "worldgen/placed_feature/vanilla_ok.json"
+            ),
+            vp.listExtraDataLayerPaths(1, "mekanism", "worldgen/placed_feature"),
+            "layer 1 lists only resolved, vanilla-codec placed_features"
+        );
+        checkStr(validOre,
+            vp.getExtraDataLayerResource(1, "mekanism", "worldgen/configured_feature/ore_fluorite_buried.json"),
+            "layer 1 valid configured_feature served");
+        check(vp.getExtraDataLayerResource(1, "mekanism", "worldgen/placed_feature/ore_fluorite_buried.json") != null,
+            "layer 1 valid placed_feature served");
+        check(vp.getExtraDataLayerResource(1, "mekanism", "worldgen/configured_feature/bad_custom.json") == null,
+            "layer 1 custom-codec configured_feature blocked on direct read");
+        check(vp.getExtraDataLayerResource(1, "mekanism", "worldgen/placed_feature/bad_custom_ref.json") == null,
+            "layer 1 placed_feature referencing rejected layer 1 feature blocked");
+        check(vp.getExtraDataLayerResource(1, "mekanism", "worldgen/placed_feature/dangling_retrogen.json") == null,
+            "layer 1 placed_feature referencing rejected layer 0 feature blocked");
+        check(vp.getExtraDataLayerResource(1, "mekanism", "worldgen/placed_feature/dangling_missing.json") == null,
+            "layer 1 placed_feature referencing missing feature blocked");
+        check(vp.getExtraDataLayerResource(1, "mekanism", "worldgen/placed_feature/bad_modifier.json") == null,
+            "layer 1 placed_feature with custom placement modifier blocked");
+        check(vp.getExtraDataLayerResource(1, "mekanism", "advancement/root.json") == null,
+            "layer 1 advancement with unsupported trigger blocked");
+        checkEq(Collections.emptyList(), vp.listExtraDataLayerPaths(1, "mekanism", "advancement"),
+            "layer 1 rejected advancement omitted from listing");
+        check(vp.getExtraDataLayerResource(2, "mekanism", "worldgen/placed_feature/only_dangling.json") == null,
+            "layer 2 dangling placed_feature blocked");
+
+        Map<String, String> unloaded = vp.unloadedServerData();
+        check(unloaded.containsKey("marrow_layers/1/data/mekanism/worldgen/configured_feature/bad_custom.json"),
+            "unloadedServerData records rejected layer 1 configured_feature");
+        check(unloaded.containsKey("marrow_layers/1/data/mekanism/worldgen/placed_feature/dangling_retrogen.json"),
+            "unloadedServerData records dangling layer 1 placed_feature (unloaded target)");
+        check(unloaded.containsKey("marrow_layers/1/data/mekanism/worldgen/placed_feature/dangling_missing.json"),
+            "unloadedServerData records dangling layer 1 placed_feature (missing target)");
+        check(unloaded.containsKey("marrow_layers/1/data/mekanism/advancement/root.json"),
+            "unloadedServerData records rejected layer 1 advancement");
+        check(unloaded.containsKey("marrow_layers/2/data/mekanism/worldgen/placed_feature/only_dangling.json"),
+            "unloadedServerData records dangling layer 2 placed_feature");
     }
 
     private static Path locateMc264Jar() {

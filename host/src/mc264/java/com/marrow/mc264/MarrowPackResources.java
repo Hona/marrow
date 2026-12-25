@@ -68,23 +68,31 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
         return () -> new ByteArrayInputStream(bytes);
     }
 
+    private byte[] readLayerResource(boolean serverData, String namespace, String path) {
+        return dataLayer > 0
+            ? vpack.getExtraDataLayerResource(dataLayer, namespace, path)
+            : vpack.getResource(serverData, namespace, path);
+    }
+
+    private List<String> listLayerPaths(boolean serverData, String namespace, String prefix) {
+        return dataLayer > 0
+            ? vpack.listExtraDataLayerPaths(dataLayer, namespace, prefix)
+            : vpack.listPaths(serverData, namespace, prefix);
+    }
+
     @Override
     public IoSupplier<InputStream> getResource(PackType type, Identifier id) {
         if (type == null || id == null) {
             return null;
         }
         boolean serverData = type == PackType.SERVER_DATA;
-        String path = id.getPath();
-        if (dataLayer > 0) {
-            if (!serverData) {
-                return null;
-            }
-            byte[] layered = vpack.getExtraDataLayerResource(dataLayer, id.getNamespace(), path);
-            return layered != null ? () -> new ByteArrayInputStream(layered) : null;
+        if (dataLayer > 0 && !serverData) {
+            return null;
         }
-        byte[] data = vpack.getResource(serverData, id.getNamespace(), path);
+        String path = id.getPath();
+        byte[] data = readLayerResource(serverData, id.getNamespace(), path);
         if (data == null && serverData && path.startsWith(WG_FEATURE_PFX)) {
-            byte[] legacy = vpack.getResource(true, id.getNamespace(), WG_CONFIGURED_PFX + path.substring(WG_FEATURE_PFX.length()));
+            byte[] legacy = readLayerResource(true, id.getNamespace(), WG_CONFIGURED_PFX + path.substring(WG_FEATURE_PFX.length()));
             if (legacy != null) {
                 data = VirtualPackV2.translateConfiguredFeature264(legacy);
             }
@@ -102,20 +110,7 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
             return;
         }
         boolean serverData = type == PackType.SERVER_DATA;
-        if (dataLayer > 0) {
-            if (!serverData) {
-                return;
-            }
-            for (String path : vpack.listExtraDataLayerPaths(dataLayer, namespace, prefix)) {
-                Identifier id = Identifier.tryBuild(namespace, path);
-                if (id == null) {
-                    continue;
-                }
-                byte[] layered = vpack.getExtraDataLayerResource(dataLayer, namespace, path);
-                if (layered != null) {
-                    out.accept(id, () -> new ByteArrayInputStream(layered));
-                }
-            }
+        if (dataLayer > 0 && !serverData) {
             return;
         }
         boolean mapWg = serverData && (WG_FEATURE_DIR.equals(prefix)
@@ -123,12 +118,12 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
             || "worldgen".equals(prefix)
             || "worldgen/".equals(prefix));
         java.util.HashSet<String> emittedFeatures = mapWg ? new java.util.HashSet<>() : null;
-        for (String path : vpack.listPaths(serverData, namespace, prefix)) {
+        for (String path : listLayerPaths(serverData, namespace, prefix)) {
             Identifier id = Identifier.tryBuild(namespace, path);
             if (id == null) {
                 continue;
             }
-            byte[] data = vpack.getResource(serverData, namespace, path);
+            byte[] data = readLayerResource(serverData, namespace, path);
             if (data != null) {
                 if (emittedFeatures != null && path.startsWith(WG_FEATURE_PFX)) {
                     emittedFeatures.add(path);
@@ -140,7 +135,7 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
             String legacyPrefix = prefix.startsWith(WG_FEATURE_PFX)
                 ? WG_CONFIGURED_PFX + prefix.substring(WG_FEATURE_PFX.length())
                 : WG_CONFIGURED_DIR;
-            for (String legacyPath : vpack.listPaths(true, namespace, legacyPrefix)) {
+            for (String legacyPath : listLayerPaths(true, namespace, legacyPrefix)) {
                 if (!legacyPath.startsWith(WG_CONFIGURED_PFX)) {
                     continue;
                 }
@@ -152,7 +147,7 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
                 if (id == null) {
                     continue;
                 }
-                byte[] legacy = vpack.getResource(true, namespace, legacyPath);
+                byte[] legacy = readLayerResource(true, namespace, legacyPath);
                 if (legacy != null) {
                     byte[] translated = VirtualPackV2.translateConfiguredFeature264(legacy);
                     out.accept(id, () -> new ByteArrayInputStream(translated));

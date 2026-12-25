@@ -1725,3 +1725,89 @@ test "mc-driver refuses a cases manifest with more than one scenario" {
     assert md_load_scenarios(["one.json"], [one], false, false) is .Ok
     assert md_load_scenarios(["plain.json"], [plain], false, false) is .Ok
 }
+
+test "cli_mc_driver_find_java_follows_symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp: str = pjoin(std.sys.temp_dir(), "marrow-md-javasym-${std.sys.Clock.now()}")
+        let tmp_cleanup: str = tmp.clone()
+        defer fs_remove_tree_quiet(tmp_cleanup)
+        let home_bin: str = pjoin(pjoin(tmp, "libexec"), "bin")
+        let link_bin: str = pjoin(tmp, "bin")
+        let empty_prism: str = pjoin(tmp, "prism")
+        assert fs_mkdir_all(home_bin)
+        assert fs_mkdir_all(link_bin)
+        assert fs_mkdir_all(empty_prism)
+
+        let real_java: str = pjoin(home_bin, "java")
+        let missing_java: str = pjoin(link_bin, "dangling-java")
+        assert fs_write_text(real_java, "#!/bin/sh\n")
+
+        assert !md_java_bin_exists("")
+        assert !md_java_bin_exists(home_bin)
+        assert !md_java_bin_exists(missing_java)
+        assert md_java_bin_exists(real_java)
+
+        // Simulate POSIX lstat/stat returning FileKind.Symlink while stat_follow_os resolves
+        // the underlying target (works on all OSes, including Windows without symlink privilege).
+        let ci: bool = is_win()
+        let st = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+            case_insensitive: ci,
+            symlink_keys: [
+                parity_link_key(real_java, ci),
+                parity_link_key(home_bin, ci),
+                parity_link_key(missing_java, ci),
+            ],
+            resolve_from_keys: Vec.new<str>(),
+            resolve_to_paths: Vec.new<str>(),
+            blocked_prefix_key: "",
+            blocked_mutations: 0u64,
+        })
+        defer { std.sync.Shared.release_mutex(move st) }
+        provide { ParityLinkFs(st) } {
+            assert !bab_fs_is_file(real_java)
+            assert md_java_bin_exists(real_java)
+            assert !md_java_bin_exists(home_bin)
+            assert !md_java_bin_exists(missing_java)
+            let (found_path, found_ok) = mc_driver_find_java("26.4.1", empty_prism, real_java)
+            assert found_ok
+            assert found_path == resolve_abs_path(real_java)
+        }
+
+        // Real OS symlink check where std.sys.Fs.symlink is supported (POSIX / Windows Dev Mode).
+        let sym_java: str = pjoin(link_bin, "java")
+        let created_file_link: bool = try {
+            std.sys.Fs.symlink(real_java, sym_java)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if created_file_link {
+            assert md_java_bin_exists(sym_java)
+            let (resolved, ok) = mc_driver_find_java("26.4.1", empty_prism, sym_java)
+            assert ok
+            assert resolved.len() > 0u64
+
+            let sym_dir: str = pjoin(link_bin, "java-dir")
+            let created_dir_link: bool = try {
+                std.sys.Fs.symlink(home_bin, sym_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if created_dir_link {
+                assert !md_java_bin_exists(sym_dir)
+            }
+
+            let sym_dangling: str = pjoin(link_bin, "java-broken")
+            let created_bad_link: bool = try {
+                std.sys.Fs.symlink(missing_java, sym_dangling)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if created_bad_link {
+                assert !md_java_bin_exists(sym_dangling)
+            }
+        }
+    }
+}
