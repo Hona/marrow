@@ -131,3 +131,94 @@ test "item_comp_bridge_mcd1_drain_redaction_ctl_and_vtable_denial" {
         assert ev.face == 255u8
     }
 }
+
+test "item_comp_bridge_mcd1_evict_and_if_bound_drain" {
+    provide { sys.SysC, RtC, std.sys.Host } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let slot_ok: u32 = 242u32
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_ok, caps, BMOD_SLOT_FLAG_ACTIVE)
+
+        let rcap: u64 = 4096u64
+        let rlen: u64 = dual_ring_total_bytes(rcap)
+        let raddr: u64 = RtC.mrt_alloc_zero(rlen)
+        assert raddr != 0u64
+        defer RtC.mrt_free(raddr)
+        assert dual_ring_init(raddr, rcap)
+
+        // Unbound drain is a no-op returning 0.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_item_comp_reset_shutdown(mut b_sl[0u64])
+            assert rt_item_comp_drain_if_bound(mut b_sl[0u64]) == 0u32
+            b_sl[0u64].frame_addr = 0u64
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].config.insert(CFG_COMPONENT_DELTA_RING.clone(), "${raddr}:${rlen}")
+            rt_item_comp_refresh_cfg_key(mut b_sl[0u64], CFG_COMPONENT_DELTA_RING, "${raddr}:${rlen}")
+            assert rt_item_comp_drain_if_bound(mut b_sl[0u64]) == 0u32
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        defer {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].config.insert(CFG_COMPONENT_DELTA_RING.clone(), "")
+            b_sl[0u64].is_server_hook = false
+            rt_item_comp_reset_shutdown(mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        let p_alpha: Vec<u8> = rtic_make_mcp1("minecraft:custom_name", "Alpha")
+        let p_beta: Vec<u8> = rtic_make_mcp1("minecraft:custom_name", "Beta")
+        let d1: Vec<u8> = Vec.filled<u8>(component.DELTA_HEADER_BYTES + p_alpha.len(), 0u8)
+        assert component.encode_intern_delta(101u32, p_alpha.view_of(), mut d1.view_of_mut()) == d1.len()
+        assert dual_ring_push(raddr, d1.view_of())
+        let d2: Vec<u8> = Vec.filled<u8>(component.DELTA_HEADER_BYTES + p_beta.len(), 0u8)
+        assert component.encode_intern_delta(102u32, p_beta.view_of(), mut d2.view_of_mut()) == d2.len()
+        assert dual_ring_push(raddr, d2.view_of())
+
+        // Tick-path drain empties the ring without any mod calling component_read.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert rt_item_comp_drain_if_bound(mut b_sl[0u64]) == 2u32
+            assert dual_ring_peek_len(raddr) == DUAL_RING_EMPTY
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        let name_h: u64 = std.hash.xxh64("minecraft:custom_name", 0u64)
+        let req101: [u8; 24] = [0u8; 24]
+        assert marrow.encode_component_read_req(mut req101, 101u32, 0u32, name_h, 0u32, 64u32)
+        let out: [u8; 128] = [0u8; 128]
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req101, mut out) == 25i32
+        assert std.bytes.eq(out[20u64..25u64], "Alpha")
+
+        // Push EVICT(101), duplicate EVICT(101), malformed EVICT(102), and INSERT(103, "Alpha").
+        let ev101: [u8; 24] = [0u8; 24]
+        assert component.encode_evict_delta(101u32, mut ev101) == component.DELTA_HEADER_BYTES
+        assert dual_ring_push(raddr, ev101)
+        assert dual_ring_push(raddr, ev101)
+        let bad_ev: [u8; 24] = [0u8; 24]
+        assert component.encode_evict_delta(102u32, mut bad_ev) == component.DELTA_HEADER_BYTES
+        bad_ev[16u64] = 1u8
+        assert dual_ring_push(raddr, bad_ev)
+        let d3: Vec<u8> = Vec.filled<u8>(component.DELTA_HEADER_BYTES + p_alpha.len(), 0u8)
+        assert component.encode_intern_delta(103u32, p_alpha.view_of(), mut d3.view_of_mut()) == d3.len()
+        assert dual_ring_push(raddr, d3.view_of())
+
+        // Evicted 101 fails closed; 102 survives malformed evict; 103 serves re-interned "Alpha".
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req101, mut out) == 20i32
+        assert wire.get_i64_le(out, 0u64) == marrow.COMPONENT_READ_ERR_NOT_FOUND
+
+        let req102: [u8; 24] = [0u8; 24]
+        assert marrow.encode_component_read_req(mut req102, 102u32, 0u32, name_h, 0u32, 64u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req102, mut out) == 24i32
+        assert std.bytes.eq(out[20u64..24u64], "Beta")
+
+        let req103: [u8; 24] = [0u8; 24]
+        assert marrow.encode_component_read_req(mut req103, 103u32, 0u32, name_h, 0u32, 64u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req103, mut out) == 25i32
+        assert std.bytes.eq(out[20u64..25u64], "Alpha")
+    }
+}

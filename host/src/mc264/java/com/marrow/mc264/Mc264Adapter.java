@@ -444,10 +444,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         new PlayerInvSync.OverflowTracker("server");
     private final PlayerInvSync.OverflowTracker clientPlayerOverflow =
         new PlayerInvSync.OverflowTracker("client");
+    private final HashMap<Long, OwnedMetaSlots> serverPlayerInvMeta = new HashMap<>();
+    private long serverPlayerMetaStamp;
+    private final long[] serverMetaEpochScratch = new long[1];
     private final ArrayList<Player> clientMirrorPlayers = new ArrayList<>(16);
     private final ArrayList<Entity> clientMirrorEntities = new ArrayList<>(256);
     private final byte[] clientMirrorBatchBuf = new byte[64 * 1024];
     private final byte[] clientInvBuf = new byte[PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES];
+    private final OwnedMetaSlots clientPlayerInvMeta = new OwnedMetaSlots(PlayerInvSync.PLAYER_TOTAL_SLOTS);
+    private AbstractContainerMenu clientMenuMetaOwner;
+    private OwnedMetaSlots clientMenuSlotMeta;
     private int clientMirrorTick;
     private String activeRemoteServerKey;
     private Path activeRemoteServerDir;
@@ -468,6 +474,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MAX_PORT_SYNCS_PER_DRAIN = 512;
     private long portMirrorGen;
     private final PortMirrorContainer.SyncTracker portSync = new PortMirrorContainer.SyncTracker();
+    private final HashMap<PortFaceKey, OwnedMetaArray> portFaceMeta = new HashMap<>();
     private static final int MAX_SIGN_CHUNK_CLEARS_PER_DRAIN = 1024;
     private static final int MAX_SIGN_REMOVALS_PER_DRAIN = 1024;
     private static final int MAX_SIGN_SYNCS_PER_DRAIN = 512;
@@ -1036,6 +1043,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         menuItemDetails.resetLocal();
         serverEntityExtras.resetLocal();
         clientEntityExtras.resetLocal();
+        releaseAllServerPlayerInvMeta();
+        releaseClientPlayerInvMeta();
+        releaseClientMenuSlotMeta();
+        releaseAllPortFaceMeta();
         if (clientRecipes != null) {
             clientRecipes.resetLocal();
         }
@@ -2495,9 +2506,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private void syncClientPlayerInventory(Player player) {
         if (player == null) {
+            releaseClientPlayerInvMeta();
             return;
         }
-        encodePlayerInventory(player, clientInvBuf, 0);
+        encodePlayerInventory(player, clientInvBuf, 0, clientPlayerInvMeta);
         runtime.publishPlayerInventory(clientInvBuf, 0);
     }
 
@@ -2507,6 +2519,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ? frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY)
             : 0L;
         int pCount = Math.min(players.size(), PlayerInvSync.MAX_PLAYERS);
+        long stamp = ++serverPlayerMetaStamp;
+        int seen = 0;
         int queued = 0;
         int pos = MEM1_HEADER_BYTES + MEM1_PLAYER_INV_HEADER_BYTES;
         byte[] batch = serverInvBatchBuf;
@@ -2514,7 +2528,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ServerPlayer sp = players.get(i);
             long eid = liveEntityId(sp.getId());
             runtime.playerInvSync().registerPlayer(eid);
-            encodePlayerInventory(sp, serverInvBuf, 0);
+            OwnedMetaSlots owned = serverPlayerMetaSlots(eid);
+            if (owned.seenStamp != stamp) {
+                owned.seenStamp = stamp;
+                seen++;
+            }
+            encodePlayerInventory(sp, serverInvBuf, 0, owned);
             if (localEid != 0L && eid == localEid) {
                 runtime.publishPlayerInventory(serverInvBuf, 0);
                 continue;
@@ -2543,6 +2562,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (queued > 0) {
             flushServerPlayerInvBatch(batch, queued, tick);
+        }
+        if (serverPlayerInvMeta.size() > seen) {
+            pruneServerPlayerInvMeta(stamp);
         }
     }
 
@@ -2608,6 +2630,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         worldIdentity.republish(runtime);
         runtime.onWorldLoad(dir);
         this.clientEntityExtras.resetLocal();
+        this.releaseClientPlayerInvMeta();
+        this.releaseClientMenuSlotMeta();
         this.lastClientWorldInfoSet = false;
         this.lastClientWorldInfoHash = 0L;
         this.clientSignSync.requestFullScanAfterWorldLoad();
@@ -2627,6 +2651,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.clientItemDetails.resetLocal();
         this.menuItemDetails.resetLocal();
         this.clientEntityExtras.resetLocal();
+        this.releaseClientPlayerInvMeta();
+        this.releaseClientMenuSlotMeta();
         this.resetClientWorldMetaLocal();
         this.resetClientBlockAcksAndPublish(null);
         if (this.clientRecipes != null) {
@@ -3197,7 +3223,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     void forceRepublishServerPlayerInventory(ServerPlayer sp, long eid) {
         Long key = Long.valueOf(eid);
         serverPlayerInvHashes.remove(key);
-        encodePlayerInventory(sp, serverInvBuf, 0);
+        encodePlayerInventory(sp, serverInvBuf, 0, serverPlayerMetaSlots(eid));
         OffHeapRegion frame = runtime.hostFrame();
         long localEid = (!runtime.isDedicatedServer() && frame != null && frame.address() != 0L)
             ? frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY)
@@ -3733,53 +3759,97 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return container;
     }
 
-    private boolean publishPortFace(
+    boolean publishPortFace(
         int dim, long pos64, int face, Direction dir, Container container, int[] indices, boolean warnOnFull
     ) {
         if (container == null) {
             long gen = ++portMirrorGen;
-            return warnOnFull
+            boolean ok = warnOnFull
                 ? runtime.publishPortMirrorSync(
                     dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64,
                     gen, HostCoreRuntime.PORT_SYNC_FLAG_REMOVE, null)
                 : runtime.tryPublishPortMirrorSync(
                     dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64,
                     gen, HostCoreRuntime.PORT_SYNC_FLAG_REMOVE, null);
+            if (ok && !portFaceMeta.isEmpty()) {
+                releaseOwnedMetaArray(portFaceMeta.remove(new PortFaceKey(dim, pos64, face)));
+            }
+            return ok;
         }
         int rawCount = indices != null ? indices.length : container.getContainerSize();
         int count = Math.min(rawCount, PortMirrorContainer.MAX_SLOTS_PER_PORT);
         int emptyCap = Math.min(container.getMaxStackSize(), Item.DEFAULT_MAX_STACK_SIZE);
         PortMirrorContainer.Slot[] snap = new PortMirrorContainer.Slot[count];
-        for (int i = 0; i < count; i++) {
-            int slotIdx = indices != null ? indices[i] : i;
-            ItemStack cur = container.getItem(slotIdx);
-            if (cur.isEmpty()) {
-                snap[i] = PortMirrorContainer.Slot.item(
-                    i, PortMirrorContainer.PORT_DIR_BOTH, 0L, 0L, emptyCap, 0
-                );
-                continue;
+        int[] newIds = null;
+        long[] newEpochs = null;
+        int newCount = 0;
+        boolean committed = false;
+        try {
+            for (int i = 0; i < count; i++) {
+                int slotIdx = indices != null ? indices[i] : i;
+                ItemStack cur = container.getItem(slotIdx);
+                if (cur.isEmpty()) {
+                    snap[i] = PortMirrorContainer.Slot.item(
+                        i, PortMirrorContainer.PORT_DIR_BOTH, 0L, 0L, emptyCap, 0
+                    );
+                    continue;
+                }
+                long hash = itemHash(cur.getItem());
+                int cap = Math.min(container.getMaxStackSize(cur), cur.getMaxStackSize());
+                int metaId = cur.getComponentsPatch().isEmpty()
+                    ? ComponentInternBridge.META_ID_EMPTY
+                    : acquireItemStackMeta(cur, serverMetaEpochScratch);
+                if (metaId != ComponentInternBridge.META_ID_EMPTY
+                    && metaId != ComponentInternBridge.META_ID_INVALID) {
+                    if (newIds == null) {
+                        newIds = new int[count];
+                        newEpochs = new long[count];
+                    }
+                    newIds[newCount] = metaId;
+                    newEpochs[newCount] = serverMetaEpochScratch[0];
+                    newCount++;
+                }
+                int access = PortMirrorContainer.PORT_DIR_NONE;
+                if (metaId != ComponentInternBridge.META_ID_INVALID) {
+                    boolean canIn = container.canPlaceItem(slotIdx, cur)
+                        && (!(container instanceof WorldlyContainer wc) || dir == null || wc.canPlaceItemThroughFace(slotIdx, cur, dir));
+                    boolean canOut = !(container instanceof WorldlyContainer wc) || dir == null || wc.canTakeItemThroughFace(slotIdx, cur, dir);
+                    if (canIn) access |= PortMirrorContainer.PORT_DIR_INSERT;
+                    if (canOut) access |= PortMirrorContainer.PORT_DIR_EXTRACT;
+                }
+                snap[i] = PortMirrorContainer.Slot.item(i, access, hash, cur.getCount(), cap, metaId);
             }
-            long hash = itemHash(cur.getItem());
-            int cap = Math.min(container.getMaxStackSize(cur), cur.getMaxStackSize());
-            int metaId = cur.getComponentsPatch().isEmpty()
-                ? ComponentInternBridge.META_ID_EMPTY
-                : internItemStackMeta(cur);
-            int access = PortMirrorContainer.PORT_DIR_NONE;
-            if (metaId != ComponentInternBridge.META_ID_INVALID) {
-                boolean canIn = container.canPlaceItem(slotIdx, cur)
-                    && (!(container instanceof WorldlyContainer wc) || dir == null || wc.canPlaceItemThroughFace(slotIdx, cur, dir));
-                boolean canOut = !(container instanceof WorldlyContainer wc) || dir == null || wc.canTakeItemThroughFace(slotIdx, cur, dir);
-                if (canIn) access |= PortMirrorContainer.PORT_DIR_INSERT;
-                if (canOut) access |= PortMirrorContainer.PORT_DIR_EXTRACT;
+            long gen = ++portMirrorGen;
+            boolean ok = warnOnFull
+                ? runtime.publishPortMirrorSync(
+                    dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64, gen, 0, snap)
+                : runtime.tryPublishPortMirrorSync(
+                    dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64, gen, 0, snap);
+            if (ok) {
+                committed = true;
+                if (newCount > 0) {
+                    int[] storedIds = newCount == newIds.length ? newIds : Arrays.copyOf(newIds, newCount);
+                    long[] storedEpochs = newCount == newEpochs.length ? newEpochs : Arrays.copyOf(newEpochs, newCount);
+                    OwnedMetaArray prev = portFaceMeta.put(
+                        new PortFaceKey(dim, pos64, face),
+                        new OwnedMetaArray(storedIds, storedEpochs)
+                    );
+                    releaseOwnedMetaArray(prev);
+                } else if (!portFaceMeta.isEmpty()) {
+                    releaseOwnedMetaArray(portFaceMeta.remove(new PortFaceKey(dim, pos64, face)));
+                }
             }
-            snap[i] = PortMirrorContainer.Slot.item(i, access, hash, cur.getCount(), cap, metaId);
+            return ok;
+        } finally {
+            if (!committed && newCount > 0) {
+                ComponentInternBridge bridge = runtime.componentBridge();
+                if (bridge != null) {
+                    for (int i = 0; i < newCount; i++) {
+                        bridge.releaseAtEpoch(newIds[i], newEpochs[i]);
+                    }
+                }
+            }
         }
-        long gen = ++portMirrorGen;
-        return warnOnFull
-            ? runtime.publishPortMirrorSync(
-                dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64, gen, 0, snap)
-            : runtime.tryPublishPortMirrorSync(
-                dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64, gen, 0, snap);
     }
 
     private boolean removePublishedPortFaces(int dim, long pos64, int mask) {
@@ -4462,23 +4532,27 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void clearContainerPortsOnStop() {
-        List<Map.Entry<PortMirrorContainer.SyncTracker.BlockKey, Integer>> published = portSync.drainAllForStop();
-        warnedPortSyncOverflow = false;
-        if (published.isEmpty() || runtime.isShutdown() || runtime.portMirrorRingAddress() == 0L) {
-            return;
-        }
-        for (Map.Entry<PortMirrorContainer.SyncTracker.BlockKey, Integer> entry : published) {
-            PortMirrorContainer.SyncTracker.BlockKey bk = entry.getKey();
-            int mask = entry.getValue().intValue();
-            for (int bit = 0; bit <= PortMirrorContainer.FACE_COUNT; bit++) {
-                if ((mask & (1 << bit)) == 0) {
-                    continue;
-                }
-                int face = PortMirrorContainer.faceFromBitIndex(bit);
-                if (!publishPortFace(bk.dim(), bk.pos64(), face, null, null, null, false)) {
-                    return;
+        try {
+            List<Map.Entry<PortMirrorContainer.SyncTracker.BlockKey, Integer>> published = portSync.drainAllForStop();
+            warnedPortSyncOverflow = false;
+            if (published.isEmpty() || runtime.isShutdown() || runtime.portMirrorRingAddress() == 0L) {
+                return;
+            }
+            for (Map.Entry<PortMirrorContainer.SyncTracker.BlockKey, Integer> entry : published) {
+                PortMirrorContainer.SyncTracker.BlockKey bk = entry.getKey();
+                int mask = entry.getValue().intValue();
+                for (int bit = 0; bit <= PortMirrorContainer.FACE_COUNT; bit++) {
+                    if ((mask & (1 << bit)) == 0) {
+                        continue;
+                    }
+                    int face = PortMirrorContainer.faceFromBitIndex(bit);
+                    if (!publishPortFace(bk.dim(), bk.pos64(), face, null, null, null, false)) {
+                        return;
+                    }
                 }
             }
+        } finally {
+            releaseAllPortFaceMeta();
         }
     }
 
@@ -5697,6 +5771,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         menuItemDetails.resetLocal();
         serverEntityExtras.resetLocal();
         clientEntityExtras.resetLocal();
+        releaseAllServerPlayerInvMeta();
+        releaseClientPlayerInvMeta();
+        releaseClientMenuSlotMeta();
+        releaseAllPortFaceMeta();
         if (clientRecipes != null) {
             clientRecipes.clear(runtime);
         }
@@ -6639,6 +6717,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             } else {
                 ad.clientSenses.clear();
             }
+        } else {
+            ad.releaseClientPlayerInvMeta();
+        }
+        if (ad.clientMenuMetaOwner != null && openClientMenu(mc) != ad.clientMenuMetaOwner) {
+            ad.releaseClientMenuSlotMeta();
         }
         if (ad.runtime.isInitialized() && mc.level != null && mc.player != null
             && ad.runtime.isEntityMirrorActive()) {
@@ -6906,31 +6989,65 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         AbstractContainerMenu menu = openClientMenu(mc);
         if (menu == null) {
+            releaseClientMenuSlotMeta();
             return ComponentInternBridge.META_ID_EMPTY;
         }
+        if (menu != clientMenuMetaOwner) {
+            releaseClientMenuSlotMeta();
+            clientMenuMetaOwner = menu;
+        }
         ItemStack stack;
+        int ownerIdx;
         if (slot == com.marrow.hostcore.HostQueryCodec.MENU_SLOT_CARRIED) {
             stack = menu.getCarried();
+            ownerIdx = MENU_MAX_SLOTS;
         } else if (slot >= 0 && slot < menu.slots.size() && slot < MENU_MAX_SLOTS) {
             Slot s = menu.slots.get(slot);
             stack = s != null ? s.getItem() : ItemStack.EMPTY;
+            ownerIdx = slot;
         } else {
             return ComponentInternBridge.META_ID_EMPTY;
         }
-        if (stack == null || stack.isEmpty()) {
+        ComponentInternBridge bridge = runtime.componentBridge();
+        if (stack == null || stack.isEmpty() || stack.getComponentsPatch().isEmpty()) {
+            if (clientMenuSlotMeta != null) {
+                clientMenuSlotMeta.clearSlot(bridge, ownerIdx);
+            }
             return ComponentInternBridge.META_ID_EMPTY;
         }
-        int metaId = internItemStackMeta(stack);
+        if (clientMenuSlotMeta == null) {
+            clientMenuSlotMeta = new OwnedMetaSlots(MENU_MAX_SLOTS + 1);
+        }
+        int metaId = acquireItemStackMeta(stack, clientMenuSlotMeta.epochScratch);
+        clientMenuSlotMeta.replaceSlot(bridge, ownerIdx, metaId, clientMenuSlotMeta.epochScratch[0]);
         itemComponents.noteBundleSelection(metaId, stack);
         return metaId;
     }
 
     /**
-     * Interns {@code stack}'s {@link DataComponentPatch} into {@link HostCoreRuntime#componentBridge()},
-     * returning {@link ComponentInternBridge#META_ID_EMPTY} for empty/unpatched stacks and
+     * Interns {@code stack}'s {@link DataComponentPatch} into {@link HostCoreRuntime#componentBridge()}
+     * as a transient (grace-protected, non-owning) handle, returning
+     * {@link ComponentInternBridge#META_ID_EMPTY} for empty/unpatched stacks and
      * {@link ComponentInternBridge#META_ID_INVALID} when encoding or interning fails closed.
+     *
+     * <p>Persistent mirrors must call {@link #acquireItemStackMeta(ItemStack, long[])} and release
+     * each valid non-empty handle with {@link ComponentInternBridge#releaseAtEpoch(int, long)}.
      */
     int internItemStackMeta(ItemStack stack) {
+        return internItemStackMetaInternal(stack, false, null);
+    }
+
+    /**
+     * Interns {@code stack}'s {@link DataComponentPatch} and acquires exactly one owned reference
+     * ({@code refCount++}) on both cache hits and misses, recording the bridge's
+     * {@link ComponentInternBridge#clearEpoch()} into {@code epochOut[0]} when returning a valid
+     * non-empty {@code meta_id}.
+     */
+    int acquireItemStackMeta(ItemStack stack, long[] epochOut) {
+        return internItemStackMetaInternal(stack, true, epochOut);
+    }
+
+    private int internItemStackMetaInternal(ItemStack stack, boolean retain, long[] epochOut) {
         if (stack == null || stack.isEmpty()) {
             return ComponentInternBridge.META_ID_EMPTY;
         }
@@ -6953,7 +7070,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (bridge == null) {
             return ComponentInternBridge.META_ID_INVALID;
         }
-        long epoch = runtime.componentBridgeEpoch();
+        long epoch = bridge.clearEpoch();
         HolderLookup.Provider regs = resolveLiveRegistryAccess();
         synchronized (patchMetaCacheLock) {
             if (epoch != patchMetaCacheEpoch || regs != patchMetaCacheRegistries) {
@@ -6966,7 +7083,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 Integer cached = patchMetaCache.get(patch);
                 if (cached != null) {
                     int id = cached.intValue();
-                    int resolved = bridge.resolveCanonicalId(id);
+                    int resolved = retain
+                        ? bridge.resolveAndRetainCanonicalId(id, epoch, epochOut)
+                        : bridge.resolveAndTouchCanonicalId(id, epoch);
                     if (resolved != ComponentInternBridge.META_ID_INVALID) {
                         if (resolved != id) {
                             patchMetaCache.put(patch, Integer.valueOf(resolved));
@@ -7007,7 +7126,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return ComponentInternBridge.META_ID_INVALID;
         }
-        int metaId = bridge.internCanonical(raw, 0, raw.length);
+        long[] outEp = epochOut != null ? epochOut : new long[1];
+        int metaId = retain
+            ? bridge.internCanonicalAtEpoch(raw, 0, raw.length, outEp)
+            : bridge.internCanonicalTransientAtEpoch(raw, 0, raw.length, outEp);
         if (metaId == ComponentInternBridge.META_ID_INVALID) {
             // Keep transient capacity / delta-ring-full failures retryable (do not cache).
             boolean shouldWarn;
@@ -7025,9 +7147,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return ComponentInternBridge.META_ID_INVALID;
         }
-        if (metaId != ComponentInternBridge.META_ID_EMPTY && runtime.componentBridgeEpoch() == epoch) {
+        if (metaId != ComponentInternBridge.META_ID_EMPTY) {
+            long acqEpoch = outEp[0];
             synchronized (patchMetaCacheLock) {
-                if (epoch == patchMetaCacheEpoch && regs == patchMetaCacheRegistries) {
+                if (acqEpoch == patchMetaCacheEpoch && regs == patchMetaCacheRegistries) {
                     patchMetaCache.put(patch, Integer.valueOf(metaId));
                 }
             }
@@ -7065,6 +7188,148 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private record PortFaceKey(int dim, long pos64, int face) {}
+
+    private record OwnedMetaArray(int[] ids, long[] epochs) {}
+
+    /** Single-threaded tracker owning one {@link ComponentInternBridge} reference per mirrored slot. */
+    static final class OwnedMetaSlots {
+        private final int[] ids;
+        private final long[] epochs;
+        final long[] epochScratch = new long[1];
+        private int activeCount;
+        long seenStamp;
+
+        OwnedMetaSlots(int slotCount) {
+            this.ids = new int[slotCount];
+            this.epochs = new long[slotCount];
+        }
+
+        void replaceSlot(ComponentInternBridge bridge, int slot, int newId, long newEpoch) {
+            int prevId = ids[slot];
+            long prevEpoch = epochs[slot];
+            boolean prevValid = prevId != ComponentInternBridge.META_ID_EMPTY;
+            boolean newValid = newId != ComponentInternBridge.META_ID_EMPTY
+                && newId != ComponentInternBridge.META_ID_INVALID;
+            if (newValid) {
+                ids[slot] = newId;
+                epochs[slot] = newEpoch;
+                if (!prevValid) {
+                    activeCount++;
+                }
+            } else {
+                ids[slot] = ComponentInternBridge.META_ID_EMPTY;
+                epochs[slot] = 0L;
+                if (prevValid) {
+                    activeCount--;
+                }
+            }
+            if (prevValid && bridge != null) {
+                bridge.releaseAtEpoch(prevId, prevEpoch);
+            }
+        }
+
+        void clearSlot(ComponentInternBridge bridge, int slot) {
+            if (ids[slot] != ComponentInternBridge.META_ID_EMPTY) {
+                replaceSlot(bridge, slot, ComponentInternBridge.META_ID_EMPTY, 0L);
+            }
+        }
+
+        void releaseAll(ComponentInternBridge bridge) {
+            if (activeCount == 0) {
+                return;
+            }
+            for (int i = 0; i < ids.length; i++) {
+                int id = ids[i];
+                if (id != ComponentInternBridge.META_ID_EMPTY) {
+                    long ep = epochs[i];
+                    ids[i] = ComponentInternBridge.META_ID_EMPTY;
+                    epochs[i] = 0L;
+                    if (bridge != null) {
+                        bridge.releaseAtEpoch(id, ep);
+                    }
+                }
+            }
+            activeCount = 0;
+        }
+    }
+
+    private OwnedMetaSlots serverPlayerMetaSlots(long eid) {
+        Long key = Long.valueOf(eid);
+        OwnedMetaSlots slots = serverPlayerInvMeta.get(key);
+        if (slots == null) {
+            slots = new OwnedMetaSlots(PlayerInvSync.PLAYER_TOTAL_SLOTS);
+            serverPlayerInvMeta.put(key, slots);
+        }
+        return slots;
+    }
+
+    private void pruneServerPlayerInvMeta(long stamp) {
+        ComponentInternBridge bridge = runtime.componentBridge();
+        java.util.Iterator<Map.Entry<Long, OwnedMetaSlots>> it = serverPlayerInvMeta.entrySet().iterator();
+        while (it.hasNext()) {
+            OwnedMetaSlots slots = it.next().getValue();
+            if (slots.seenStamp != stamp) {
+                slots.releaseAll(bridge);
+                it.remove();
+            }
+        }
+    }
+
+    void releaseServerPlayerInvMeta(long eid) {
+        OwnedMetaSlots slots = serverPlayerInvMeta.remove(Long.valueOf(eid));
+        if (slots != null) {
+            slots.releaseAll(runtime.componentBridge());
+        }
+    }
+
+    void releaseAllServerPlayerInvMeta() {
+        if (serverPlayerInvMeta.isEmpty()) {
+            return;
+        }
+        ComponentInternBridge bridge = runtime.componentBridge();
+        for (OwnedMetaSlots slots : serverPlayerInvMeta.values()) {
+            slots.releaseAll(bridge);
+        }
+        serverPlayerInvMeta.clear();
+    }
+
+    void releaseClientPlayerInvMeta() {
+        clientPlayerInvMeta.releaseAll(runtime.componentBridge());
+    }
+
+    void releaseClientMenuSlotMeta() {
+        clientMenuMetaOwner = null;
+        if (clientMenuSlotMeta != null) {
+            clientMenuSlotMeta.releaseAll(runtime.componentBridge());
+        }
+    }
+
+    private void releaseOwnedMetaArray(OwnedMetaArray arr) {
+        if (arr == null) {
+            return;
+        }
+        ComponentInternBridge bridge = runtime.componentBridge();
+        if (bridge == null) {
+            return;
+        }
+        int[] ids = arr.ids();
+        long[] epochs = arr.epochs();
+        for (int i = 0; i < ids.length; i++) {
+            bridge.releaseAtEpoch(ids[i], epochs[i]);
+        }
+    }
+
+    void releaseAllPortFaceMeta() {
+        if (portFaceMeta.isEmpty()) {
+            return;
+        }
+        for (OwnedMetaArray arr : portFaceMeta.values()) {
+            releaseOwnedMetaArray(arr);
+        }
+        portFaceMeta.clear();
+    }
+
     void putMirrorStack(byte[] buf, int off, ItemStack stack) {
         if (stack == null || stack.isEmpty()) {
             PlayerInvSync.encodeStackLe(buf, off, 0L, 0, 0, 0);
@@ -7072,20 +7337,61 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         long h = itemHash(stack.getItem());
         int count = stack.getCount();
+        if (h == 0L || count <= 0) {
+            PlayerInvSync.encodeStackLe(buf, off, 0L, 0, 0, 0);
+            return;
+        }
         int metaId = internItemStackMeta(stack);
         PlayerInvSync.encodeStackLe(buf, off, h, count, stack.getMaxStackSize(), metaId);
     }
 
-    private void encodePlayerInventory(Player player, byte[] dst, int off) {
+    /**
+     * Encodes {@code stack} into a 24-byte mirror slot while acquiring one owned
+     * {@link ComponentInternBridge} reference (caller must release via
+     * {@link ComponentInternBridge#releaseAtEpoch(int, long)} using {@code epochOut[0]}).
+     */
+    int putOwnedMirrorStack(byte[] buf, int off, ItemStack stack, long[] epochOut) {
+        if (stack == null || stack.isEmpty()) {
+            PlayerInvSync.encodeStackLe(buf, off, 0L, 0, 0, 0);
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        long h = itemHash(stack.getItem());
+        int count = stack.getCount();
+        if (h == 0L || count <= 0) {
+            PlayerInvSync.encodeStackLe(buf, off, 0L, 0, 0, 0);
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        int metaId = acquireItemStackMeta(stack, epochOut);
+        PlayerInvSync.encodeStackLe(buf, off, h, count, stack.getMaxStackSize(), metaId);
+        return metaId;
+    }
+
+    int putOwnedMirrorStack(byte[] buf, int off, ItemStack stack, OwnedMetaSlots owned, int slot) {
+        int metaId = putOwnedMirrorStack(buf, off, stack, owned.epochScratch);
+        owned.replaceSlot(runtime.componentBridge(), slot, metaId, owned.epochScratch[0]);
+        return metaId;
+    }
+
+    int putServerPlayerMirrorSlot(long eid, int slot, ItemStack stack, byte[] buf, int off) {
+        return putOwnedMirrorStack(buf, off, stack, serverPlayerMetaSlots(eid), slot);
+    }
+
+    private void encodePlayerInventory(Player player, byte[] dst, int off, OwnedMetaSlots owned) {
         Inventory inv = player != null ? player.getInventory() : null;
         int size = inv != null ? Math.min(PlayerInvSync.PLAYER_INV_SLOTS, inv.getContainerSize()) : 0;
         for (int s = 0; s < PlayerInvSync.PLAYER_INV_SLOTS; s++) {
             ItemStack st = s < size ? inv.getItem(s) : ItemStack.EMPTY;
-            putMirrorStack(dst, off + s * PlayerInvSync.PLAYER_SLOT_BYTES, st);
+            putOwnedMirrorStack(dst, off + s * PlayerInvSync.PLAYER_SLOT_BYTES, st, owned, s);
         }
         AbstractContainerMenu menu = player != null ? player.containerMenu : null;
         ItemStack carried = menu != null ? menu.getCarried() : ItemStack.EMPTY;
-        putMirrorStack(dst, off + PlayerInvSync.PLAYER_CARRIED_SLOT * PlayerInvSync.PLAYER_SLOT_BYTES, carried);
+        putOwnedMirrorStack(
+            dst,
+            off + PlayerInvSync.PLAYER_CARRIED_SLOT * PlayerInvSync.PLAYER_SLOT_BYTES,
+            carried,
+            owned,
+            PlayerInvSync.PLAYER_CARRIED_SLOT
+        );
     }
 
     private void putMenuOffer(byte[] buf, int off, MerchantOffer offer) {
@@ -7210,6 +7516,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.clearHudMirror();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
+        ad.releaseClientMenuSlotMeta();
         if (ad.clientRecipes != null) {
             ad.clientRecipes.clear(ad.runtime);
         }
@@ -7475,6 +7782,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         pruneMenuDataSlots(menu, invMenu);
         if (menu == null) {
             lastMenuInstance = null;
+            releaseClientMenuSlotMeta();
             if (lastMenuOpen) {
                 java.util.Arrays.fill(menuSnapBuf, 0, MMN1_HEADER_BYTES, (byte) 0);
                 putLe32(menuSnapBuf, 0, MMN1_MAGIC);
@@ -7491,6 +7799,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (lastMenuInstance != null && lastMenuInstance != menu) {
             runtime.clearMenuActionRing();
+            if (clientMenuMetaOwner != menu) {
+                releaseClientMenuSlotMeta();
+            }
         }
         lastMenuInstance = menu;
         // Ensure the return action ring is allocated and published whenever a menu is open.
@@ -7748,6 +8059,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.clearHudMirror();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
+        ad.releaseClientMenuSlotMeta();
+        ad.releaseClientPlayerInvMeta();
         ad.resetClientWorldMetaLocal();
         ad.worldIdentity.onClientDisconnect(ad.runtime, ad.server != null);
         ad.xraySync.onClientDisconnect(ad.runtime, ad.currentClientConnection());
@@ -7858,6 +8171,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264ContainerScreen.reset();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
+        ad.releaseClientMenuSlotMeta();
+        ad.releaseClientPlayerInvMeta();
         ad.audio.shutdown();
         Mc264EntityPose.detachSink(ad.worldBridge);
         Mc264EntityPose.reset();
@@ -8744,6 +9059,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverStopped = false;
         ad.warnedPortSyncOverflow = false;
         ad.portSync.reset();
+        ad.releaseAllPortFaceMeta();
         ad.resetServerWorldMetaLocal();
         ad.resetChunkGenState();
         ad.serverLevelLoading = true;
@@ -8779,6 +9095,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverPlayerInvHashes.clear();
         ad.serverPlayerInvGens.clear();
         ad.serverPlayerOverflow.reset();
+        ad.releaseAllServerPlayerInvMeta();
         ad.serverItemDetails.resetLocal();
         ad.serverEntityExtras.resetLocal();
         ad.clearPatchMetaCache();
@@ -8806,6 +9123,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         ad.portSync.requestFullScanAfterWorldLoad();
+        ad.releaseAllPortFaceMeta();
         ad.serverWorldInfoHashes.clear();
         ad.serverSignSync.requestFullScanAfterWorldLoad();
         ad.serverWorldLoaded = true;
@@ -9758,6 +10076,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clientPlayerOverflow.reset();
             ad.clientItemDetails.resetLocal();
             ad.clientEntityExtras.resetLocal();
+            ad.releaseClientPlayerInvMeta();
+            ad.releaseClientMenuSlotMeta();
             ad.menuItemDetails.onClosedOrInactive(ad.runtime);
             boolean hadClientMeta = ad.clientWorldMetaWasActive || ad.lastClientWorldInfoSet
                 || ad.clientSignSync.hasPublished() || ad.clientSignSync.hasPending();
@@ -10909,6 +11229,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             } else {
                 ad.serverItemDetails.onInactive(ad.runtime);
                 ad.serverEntityExtras.onInactive(ad.runtime);
+                if (!ad.serverPlayerInvMeta.isEmpty()) {
+                    ad.releaseAllServerPlayerInvMeta();
+                    ad.serverPlayerInvHashes.clear();
+                }
             }
             if (hasWorldRead || hasWorldWrite) {
                 if (!hasWorldWrite) {
@@ -11055,6 +11379,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();
             ad.serverPlayerOverflow.reset();
+            ad.releaseAllServerPlayerInvMeta();
             ad.serverItemDetails.resetLocal();
             ad.serverEntityExtras.resetLocal();
             ad.clearPatchMetaCache();
@@ -12279,6 +12604,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             returnCarriedInventoryMenuItem(player, false);
             ad.serverPlayerInvHashes.remove(eidKey);
             ad.serverPlayerInvGens.remove(eidKey);
+            ad.releaseServerPlayerInvMeta(eid);
             ad.serverItemDetails.removePlayer(eid, ad.runtime);
             ad.runtime.playerInvSync().removePlayer(eid);
             ad.bulkNet.onPlayerLeave(player);

@@ -94,6 +94,7 @@ public final class HostCoreRuntimeTest {
             testChunkGenEntityTickAndWorldSeed(tmp);
             testSurvivalBlockInteractAndSaveLifecycle(tmp);
             testComponentSerializerBindingAndEpoch(tmp);
+            testIssue489ComponentInternGraceEvictionAndChurn(tmp);
             testPackSyncCodecRoundTripBoundsAndFuzz();
             testHostSpineCompatFfmMountCliAndControls(tmp);
             testIssue410ZeroCopyClotMountAndShutdownOrder(tmp);
@@ -6262,6 +6263,283 @@ public final class HostCoreRuntimeTest {
             check(!rt.hasModernComponentPatchBridge(), "comp-ser: bound false after clear");
         } finally {
             rt.shutdown();
+        }
+    }
+
+    private static byte[] makeI489Patch(String key, byte[] payload) {
+        return ComponentInternBridge.encodePatchChecked(
+            Collections.singletonList(ComponentInternBridge.ComponentEntry.present(key, payload)));
+    }
+
+    private static int drainMcd1IntoPeer(HostCoreRuntime rt, ComponentInternBridge peer, byte[] scratch) {
+        DualSpscRing ring = rt.componentDeltaSpscRing();
+        if (ring == null) {
+            return 0;
+        }
+        int count = 0;
+        for (;;) {
+            int peek = ring.peekLength();
+            if (peek < 0) {
+                return count;
+            }
+            byte[] buf = peek <= scratch.length ? scratch : new byte[peek];
+            int got = ring.tryPop(buf, 0, buf.length);
+            if (got < 0) {
+                return count;
+            }
+            int applied = peer.applyInternDelta(buf, 0, got);
+            if (applied == ComponentInternBridge.META_ID_INVALID) {
+                throw new AssertionError("i489: peer rejected MCD1 frame len=" + got + " at count=" + count);
+            }
+            count++;
+        }
+    }
+
+    private static void testIssue489ComponentInternGraceEvictionAndChurn(Path tmp) throws Exception {
+        Path dir = Files.createDirectory(tmp.resolve("i489-intern-evict"));
+        HostCoreRuntime rt = new HostCoreRuntime(
+            NativeBackend.create(), dir, HostAbi.MC_26_4_1, true, false, true,
+            65_536L, 131_072L, 65_536L, new HostDiagRing(256, 0L));
+        try {
+            ComponentInternBridge bridge = rt.componentBridge();
+            checkEq(ComponentInternBridge.DEFAULT_GRACE_EPOCHS, bridge.graceEpochs(),
+                "i489: runtime bridge defaults to 2 grace epochs");
+            ComponentInternBridge peer = new ComponentInternBridge();
+            byte[] deltaScratch = new byte[ComponentInternBridge.PACKET_MAX_PAYLOAD_BYTES];
+            long[] ep = new long[1];
+
+            // Register player and capture applied inventory commands.
+            long pid = 77L;
+            long swordHash = Xxh64.hash("minecraft:diamond_sword");
+            rt.playerInvSync().registerPlayer(pid);
+            final ArrayList<PlayerInvSync.ValidatedCommand> appliedCmds = new ArrayList<PlayerInvSync.ValidatedCommand>();
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+                    appliedCmds.add(command);
+                    return true;
+                }
+            });
+
+            // Pin 1 still-held slot item (JVM-range) and 1 mod-owned CMD_COMPONENT_INTERN (Blood-range).
+            byte[] heldBytes = makeI489Patch(ComponentInternBridge.KEY_CUSTOM_NAME,
+                "held-forever".getBytes(StandardCharsets.UTF_8));
+            int heldId = bridge.internCanonicalAtEpoch(heldBytes, 0, heldBytes.length, ep);
+            long heldEpoch = ep[0];
+            int modPinnedId = 0x8000_0489;
+            byte[] modBytes = makeI489Patch(ComponentInternBridge.KEY_CUSTOM_NAME,
+                "mod-pinned".getBytes(StandardCharsets.UTF_8));
+            byte[] ciPayload = HostCoreRuntime.encodeComponentInternPayload(modPinnedId, 0, modBytes);
+            byte[] ciRec = HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_COMPONENT_INTERN, 0, ciPayload, 0, ciPayload.length);
+            check(rt.rings().serverCmd.tryPush(ciRec), "i489: push CMD_COMPONENT_INTERN");
+            rt.onServerTick();
+            drainMcd1IntoPeer(rt, peer, deltaScratch);
+            checkEq(1, bridge.refCount(modPinnedId), "i489: mod-pinned refCount == 1");
+
+            // 1. Churn 70,000 distinct items through slot 0 across ticks/drains.
+            final int total = 70_000;
+            int slotMeta = ComponentInternBridge.META_ID_EMPTY;
+            long slotEpoch = 0L;
+            int firstId = 0;
+            byte[] firstBytes = null;
+            int prevId = heldId;
+            byte[] dmgBuf = new byte[4];
+            for (int i = 0; i < total; i++) {
+                ComponentInternBridge.putI32Le(dmgBuf, 0, i + 1);
+                byte[] patch = makeI489Patch(ComponentInternBridge.KEY_DAMAGE, dmgBuf);
+                int id = bridge.internCanonicalAtEpoch(patch, 0, patch.length, ep);
+                if (!ComponentInternBridge.isJvmMetaId(id) || id <= prevId) {
+                    throw new AssertionError("i489: churn " + i + " bad metaId=" + id + " prev=" + prevId
+                        + " size=" + bridge.size() + " pinned=" + bridge.pinnedCount()
+                        + " grace=" + bridge.graceCount() + " evictable=" + bridge.evictableCount());
+                }
+                if (i == 0) {
+                    firstId = id;
+                    firstBytes = patch;
+                }
+                if (slotMeta != ComponentInternBridge.META_ID_EMPTY) {
+                    if (!bridge.releaseAtEpoch(slotMeta, slotEpoch)) {
+                        throw new AssertionError("i489: release failed for slotMeta=" + slotMeta);
+                    }
+                }
+                slotMeta = id;
+                slotEpoch = ep[0];
+                prevId = id;
+                if (i == ComponentInternBridge.DEFAULT_MAX_ENTRIES - 3) {
+                    checkEq(0L, bridge.evictedCount(), "i489: zero evictions before table reaches 65,536");
+                    checkEq(ComponentInternBridge.DEFAULT_MAX_ENTRIES, bridge.size(), "i489: filled to 65,536");
+                }
+                if ((i + 1) % 500 == 0) {
+                    drainMcd1IntoPeer(rt, peer, deltaScratch);
+                    rt.onServerTick();
+                }
+            }
+            drainMcd1IntoPeer(rt, peer, deltaScratch);
+            checkEq(ComponentInternBridge.DEFAULT_MAX_ENTRIES, bridge.size(), "i489: bounded at 65,536 entries");
+            checkEq(3, bridge.pinnedCount(), "i489: only held + mod-pinned + current slot remain pinned");
+            checkEq((long) (total + 2 - ComponentInternBridge.DEFAULT_MAX_ENTRIES), bridge.evictedCount(),
+                "i489: exact eviction count after 70,000 items");
+            check(Arrays.equals(heldBytes, bridge.lookupBytes(heldId)), "i489: held slot never evicted");
+            check(Arrays.equals(modBytes, bridge.lookupBytes(modPinnedId)), "i489: component_intern never evicted");
+            check(!bridge.contains(firstId), "i489: oldest released item evicted");
+            // Peer reflects every live JVM-range entry (all 65,536 minus 1 Blood-range mod-pinned entry).
+            checkEq(ComponentInternBridge.DEFAULT_MAX_ENTRIES - 1, peer.size(), "i489: MCD1 peer size matches JVM entries");
+            check(peer.contains(heldId) && peer.contains(slotMeta) && !peer.contains(firstId),
+                "i489: MCD1 peer matches live and evicted IDs");
+
+            // 2. Evicted stale meta_id fails closed across set_player_slot, set_carried, and drop_item.
+            byte[] badSet = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, swordHash, pid, firstId);
+            byte[] badCarry = PlayerInvSync.encodeSetCarriedCmd(1, firstId, swordHash, pid);
+            byte[] badDrop = PlayerInvSync.encodeDropItemCmd(1, firstId, swordHash, pid);
+            checkEq(PlayerInvSync.RejectReason.UNKNOWN_META_ID,
+                PlayerInvSync.validateCommand(HostAbi.CMD_SET_PLAYER_SLOT, pid, badSet, 0, badSet.length, bridge, 1).rejectReason(),
+                "i489: set_player_slot rejects evicted meta_id");
+            checkEq(PlayerInvSync.RejectReason.UNKNOWN_META_ID,
+                PlayerInvSync.validateCommand(HostAbi.CMD_SET_CARRIED, pid, badCarry, 0, badCarry.length, bridge, 1).rejectReason(),
+                "i489: set_carried rejects evicted meta_id");
+            checkEq(PlayerInvSync.RejectReason.UNKNOWN_META_ID,
+                PlayerInvSync.validateCommand(HostAbi.CMD_DROP_ITEM, pid, badDrop, 0, badDrop.length, bridge, 1).rejectReason(),
+                "i489: drop_item rejects evicted meta_id");
+
+            // 3. Re-interning evicted bytes assigns a fresh monotonic ID and syncs cleanly to peer.
+            int reinterned = bridge.internCanonicalTransient(firstBytes);
+            check(reinterned > slotMeta && reinterned != firstId, "i489: re-interned item never aliases evicted ID");
+            drainMcd1IntoPeer(rt, peer, deltaScratch);
+            check(Arrays.equals(firstBytes, peer.lookupBytes(reinterned)), "i489: peer stores re-interned item");
+
+            // 4. In-flight command referencing a just-released meta_id resolves during the grace window.
+            int inFlightId = slotMeta;
+            byte[] inFlightBytes = bridge.lookupBytes(inFlightId);
+            check(bridge.releaseAtEpoch(inFlightId, slotEpoch), "i489: release in-flight slotMeta");
+            byte[] okSet = PlayerInvSync.encodeSetPlayerSlotCmd(2, 1, swordHash, pid, inFlightId);
+            byte[] okRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, okSet, 0, okSet.length);
+            check(rt.rings().serverCmd.tryPush(okRec), "i489: enqueue in-flight CMD_SET_PLAYER_SLOT");
+            // Force another eviction while inFlightId is in grace; inFlightId must survive.
+            byte[] extra = makeI489Patch(ComponentInternBridge.KEY_CUSTOM_NAME, "after-release".getBytes(StandardCharsets.UTF_8));
+            check(ComponentInternBridge.isJvmMetaId(bridge.internCanonicalTransient(extra)), "i489: insert during grace");
+            drainMcd1IntoPeer(rt, peer, deltaScratch);
+            rt.onServerTick();
+            checkEq(1, appliedCmds.size(), "i489: in-flight command applied during grace window");
+            checkEq(inFlightId, appliedCmds.get(0).metaId(), "i489: in-flight command preserved meta_id");
+            check(Arrays.equals(inFlightBytes, bridge.lookupBytes(inFlightId)), "i489: in-flight bytes intact");
+
+            // 5. Command-ring backlog (> 1024 records) holds drainEpoch until serverCmd drains to empty.
+            long epBeforeBacklog = bridge.drainEpoch();
+            byte[] noopSet = PlayerInvSync.encodeSetPlayerSlotCmd(3, 0, 0L, pid, 0);
+            byte[] noopRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, noopSet, 0, noopSet.length);
+            for (int i = 0; i < 1025; i++) {
+                if (!rt.rings().serverCmd.tryPush(noopRec)) {
+                    throw new AssertionError("i489: failed pushing backlog cmd " + i);
+                }
+            }
+            rt.onServerTick();
+            check(rt.rings().serverCmd.peekLength() >= 0, "i489: 1 backlog command remains after tick 1");
+            checkEq(epBeforeBacklog, bridge.drainEpoch(), "i489: drainEpoch held while serverCmd non-empty");
+            rt.onServerTick();
+            check(rt.rings().serverCmd.peekLength() < 0, "i489: backlog drained to empty on tick 2");
+            checkEq(epBeforeBacklog + 1L, bridge.drainEpoch(), "i489: drainEpoch advances once serverCmd empties");
+
+            // 6. Same-tick overflow (65,536 unreferenced in-grace entries) fails closed until 2 ticks drain.
+            rt.onDisconnect();
+            peer.clear();
+            checkEq(0, bridge.size(), "i489: disconnect clears bridge");
+            checkEq(0L, bridge.drainEpoch(), "i489: disconnect resets drainEpoch");
+            check(!bridge.releaseAtEpoch(heldId, heldEpoch), "i489: stale release after disconnect is no-op");
+            int sameTickFirst = 0;
+            for (int i = 0; i < ComponentInternBridge.DEFAULT_MAX_ENTRIES; i++) {
+                ComponentInternBridge.putI32Le(dmgBuf, 0, i + 1);
+                byte[] patch = makeI489Patch(ComponentInternBridge.KEY_DAMAGE, dmgBuf);
+                int id = bridge.internCanonicalTransient(patch);
+                if (!ComponentInternBridge.isJvmMetaId(id)) {
+                    throw new AssertionError("i489: same-tick fill failed at " + i);
+                }
+                if (i == 0) {
+                    sameTickFirst = id;
+                }
+                if ((i + 1) % 500 == 0) {
+                    drainMcd1IntoPeer(rt, peer, deltaScratch);
+                }
+            }
+            drainMcd1IntoPeer(rt, peer, deltaScratch);
+            ComponentInternBridge.putI32Le(dmgBuf, 0, 999_999);
+            byte[] overflowPatch = makeI489Patch(ComponentInternBridge.KEY_DAMAGE, dmgBuf);
+            checkEq(ComponentInternBridge.META_ID_INVALID, bridge.internCanonicalTransient(overflowPatch),
+                "i489: same-tick 65,537th item fails closed while all entries are in grace");
+            check(bridge.contains(sameTickFirst), "i489: same-tick overflow preserves in-grace item");
+            rt.onServerTick();
+            checkEq(ComponentInternBridge.META_ID_INVALID, bridge.internCanonicalTransient(overflowPatch),
+                "i489: still fails closed after only 1 drain tick");
+            rt.onServerTick();
+            int afterGraceId = bridge.internCanonicalTransient(overflowPatch);
+            check(ComponentInternBridge.isJvmMetaId(afterGraceId), "i489: succeeds after 2 drain ticks");
+            check(!bridge.contains(sameTickFirst), "i489: oldest evicted once grace elapsed");
+            drainMcd1IntoPeer(rt, peer, deltaScratch);
+            check(!peer.contains(sameTickFirst) && peer.contains(afterGraceId), "i489: peer matches post-grace eviction");
+
+            // 7. 16 MiB byte-budget eviction (200 x ~100 KiB = ~20 MiB > 16 MiB, well below 65,536 entries).
+            rt.onDisconnect();
+            peer.clear();
+            long evictedBeforeBytes = bridge.evictedCount();
+            byte[] bigPayload = new byte[100 * 1024];
+            bigPayload[0] = (byte) 0x7F;
+            byte[] bigHeld = makeI489Patch("marrow:blob", bigPayload);
+            int bigHeldId = bridge.internCanonicalAtEpoch(bigHeld, 0, bigHeld.length, ep);
+            bigPayload[0] = (byte) 0x7E;
+            byte[] bigMod = makeI489Patch("marrow:blob", bigPayload);
+            check(bridge.insertWithId(modPinnedId, bigMod, 0, bigMod.length), "i489: insert big mod-pinned");
+            drainMcd1IntoPeer(rt, peer, deltaScratch);
+            int bigFirstId = 0;
+            int bigPrev = ComponentInternBridge.META_ID_EMPTY;
+            long bigPrevEp = 0L;
+            for (int i = 0; i < 200; i++) {
+                bigPayload[0] = 0;
+                ComponentInternBridge.putI32Le(bigPayload, 4, i + 1);
+                byte[] patch = makeI489Patch("marrow:blob", bigPayload);
+                int id = bridge.internCanonicalAtEpoch(patch, 0, patch.length, ep);
+                if (!ComponentInternBridge.isJvmMetaId(id)) {
+                    throw new AssertionError("i489: 16 MiB churn failed at " + i + " liveBytes=" + bridge.liveBytes());
+                }
+                if (i == 0) {
+                    bigFirstId = id;
+                }
+                if (bigPrev != ComponentInternBridge.META_ID_EMPTY) {
+                    bridge.releaseAtEpoch(bigPrev, bigPrevEp);
+                }
+                bigPrev = id;
+                bigPrevEp = ep[0];
+                drainMcd1IntoPeer(rt, peer, deltaScratch);
+                rt.onServerTick();
+            }
+            check(bridge.liveBytes() <= ComponentInternBridge.DEFAULT_MAX_BYTES,
+                "i489: liveBytes stays <= 16 MiB (" + bridge.liveBytes() + ")");
+            check(bridge.evictedCount() > evictedBeforeBytes, "i489: byte budget triggered evictions");
+            check(bridge.size() < 200, "i489: evicted well before 65,536 entry cap");
+            check(!bridge.contains(bigFirstId) && !peer.contains(bigFirstId), "i489: oldest big patch evicted");
+            check(bridge.contains(bigHeldId) && bridge.contains(modPinnedId), "i489: big held + mod-pinned kept");
+            checkEq(bridge.size() - 1, peer.size(), "i489: peer matches JVM entries after 16 MiB eviction");
+        } finally {
+            rt.shutdown();
+        }
+
+        // 8. Remote client advances drainEpoch on onClientTick; integrated server lets onServerTick own it.
+        Path cliDir = Files.createDirectory(tmp.resolve("i489-client-epoch"));
+        HostCoreRuntime cli = new HostCoreRuntime(
+            NativeBackend.create(), cliDir, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            checkEq(0L, cli.componentBridge().drainEpoch(), "i489: client initial drainEpoch 0");
+            cli.onClientTick();
+            checkEq(1L, cli.componentBridge().drainEpoch(), "i489: remote client advances drainEpoch on client tick");
+            cli.onServerTick();
+            checkEq(2L, cli.componentBridge().drainEpoch(), "i489: integrated server advances drainEpoch on server tick");
+            cli.onClientTick();
+            checkEq(2L, cli.componentBridge().drainEpoch(), "i489: client tick does not advance while local server active");
+            cli.onServerStop();
+            checkEq(0L, cli.componentBridge().drainEpoch(), "i489: onServerStop resets drainEpoch");
+            cli.onClientTick();
+            checkEq(1L, cli.componentBridge().drainEpoch(), "i489: client tick resumes advancing after server stop");
+        } finally {
+            cli.shutdown();
         }
     }
 

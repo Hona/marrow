@@ -34,6 +34,9 @@ pub const DELTA_MAGIC: u32 = 0x3144434Du32
 /// Current `PacketArena` intern delta frame wire version.
 pub const DELTA_VERSION: u16 = 1u16
 
+/// `MCD1` header flag marking a 24-byte eviction tombstone frame (zero payload, zero hash).
+pub const DELTA_FLAG_EVICT: u16 = 1u16
+
 /// Fixed byte size of an intern delta frame header.
 pub const DELTA_HEADER_BYTES: u64 = 24u64
 
@@ -872,7 +875,26 @@ pub fn ComponentInternTable.release(mut t: ComponentInternTable, meta_id: u32) -
         t.entry_ref[e] -= 1u32
         return true
     }
+    remove_entry_at(mut t, id_slot, e, meta_id)
+    true
+}
 
+/// Removes `meta_id` unconditionally regardless of its reference count, returning `true` when an
+/// entry was present and removed. `META_ID_EMPTY` and `0xFFFF_FFFF` always return `false`.
+/// Intended for applying authoritative peer `MCD1` eviction tombstones (`DELTA_FLAG_EVICT`).
+pub fn ComponentInternTable.remove(mut t: ComponentInternTable, meta_id: u32) -> bool {
+    if meta_id == META_ID_EMPTY || meta_id == U32_MAX {
+        return false
+    }
+    let .Some(id_slot) = find_id_bucket(t, meta_id) else {
+        return false
+    }
+    let e: u64 = (t.by_id[id_slot] - 1u32).to_u64()
+    remove_entry_at(mut t, id_slot, e, meta_id)
+    true
+}
+
+priv fn remove_entry_at(mut t: ComponentInternTable, id_slot: u64, e: u64, meta_id: u32) {
     let hash: u64 = t.entry_hash[e]
     let target_tag: u32 = e.to_u32() + 1u32
     let cap: u64 = t.by_content.len()
@@ -911,7 +933,6 @@ pub fn ComponentInternTable.release(mut t: ComponentInternTable, meta_id: u32) -
             prune_free_ids(mut t)
         }
     }
-    true
 }
 
 /// Reclaims dead arena bytes, dead entry slots, tombstones, and stale free-ID entries
@@ -1038,9 +1059,59 @@ pub fn decode_intern_delta(raw: [u8]) -> Option<(u32, u64, u64)> {
     .Some((meta_id, DELTA_HEADER_BYTES, plen))
 }
 
-/// Decodes a `"MCD1"` intern delta frame and inserts it into `t`, returning its `meta_id`
-/// on success or `.None` if the frame is invalid, conflicts, or exceeds table limits.
+/// Encodes one 24-byte `"MCD1"` eviction tombstone frame (`DELTA_FLAG_EVICT`) for `meta_id`
+/// into `out`, returning `DELTA_HEADER_BYTES` on success or `0` without modifying `out` if
+/// `meta_id` is `META_ID_EMPTY` or `0xFFFF_FFFF` or `out` is shorter than `DELTA_HEADER_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_evict_delta(meta_id: u32, mut out: [u8]) -> u64 {
+    if meta_id == META_ID_EMPTY || meta_id == U32_MAX || out.len() < DELTA_HEADER_BYTES {
+        return 0u64
+    }
+    wire.put_u32_le(mut out, 0u64, DELTA_MAGIC)
+    wire.put_u16_le(mut out, 4u64, DELTA_VERSION)
+    wire.put_u16_le(mut out, 6u64, DELTA_FLAG_EVICT)
+    wire.put_u32_le(mut out, 8u64, meta_id)
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    wire.put_u64_le(mut out, 16u64, 0u64)
+    DELTA_HEADER_BYTES
+}
+
+/// Validates and decodes one 24-byte `"MCD1"` eviction tombstone frame without allocating.
+///
+/// Returns `.Some(meta_id)` when `raw` is an exact 24-byte frame with `DELTA_FLAG_EVICT`,
+/// zero payload length, zero hash, and a non-sentinel `meta_id`, or `.None` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn decode_evict_delta(raw: [u8]) -> Option<u32> {
+    if raw.len() != DELTA_HEADER_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != DELTA_MAGIC {
+        return .None
+    }
+    if wire.get_u16_le(raw, 4u64) != DELTA_VERSION {
+        return .None
+    }
+    if wire.get_u16_le(raw, 6u64) != DELTA_FLAG_EVICT {
+        return .None
+    }
+    let meta_id: u32 = wire.get_u32_le(raw, 8u64)
+    if meta_id == META_ID_EMPTY || meta_id == U32_MAX {
+        return .None
+    }
+    if wire.get_u32_le(raw, 12u64) != 0u32 || wire.get_u64_le(raw, 16u64) != 0u64 {
+        return .None
+    }
+    .Some(meta_id)
+}
+
+/// Decodes a `"MCD1"` definition or eviction delta frame and applies it to `t`, returning its
+/// `meta_id` on success or `.None` if the frame is invalid, conflicts, or exceeds table limits.
+/// Valid eviction frames are idempotent and return `.Some(meta_id)` even when already absent.
 pub fn ComponentInternTable.apply_intern_delta(mut t: ComponentInternTable, raw: [u8]) -> Option<u32> {
+    if decode_evict_delta(raw) is .Some(evicted_id) {
+        let _removed: bool = ComponentInternTable.remove(mut t, evicted_id)
+        return .Some(evicted_id)
+    }
     let .Some((meta_id, off, len)) = decode_intern_delta(raw) else {
         return .None
     }

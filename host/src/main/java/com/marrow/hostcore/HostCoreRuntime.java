@@ -1486,6 +1486,7 @@ public final class HostCoreRuntime {
     private final ArrayList<String> pendingLoadFailureNotices = new ArrayList<String>();
     private volatile boolean hasPendingLoadFailureNotices;
     private volatile long serverTickCount;
+    private volatile boolean localServerActive;
     private volatile long frameCount;
     private long lastFrameBeginNs;
     private volatile int lastOutFlags;
@@ -1743,8 +1744,12 @@ public final class HostCoreRuntime {
                 && !hasZeroRingAddress(this.rings);
 
         this.worldEventGate = new WorldEventGate();
-        this.componentBridge = new ComponentInternBridge();
-        this.componentBridge.setDeltaSink(this.componentDeltaSink);
+        this.componentBridge = new ComponentInternBridge(
+            ComponentInternBridge.DEFAULT_MAX_ENTRIES,
+            ComponentInternBridge.DEFAULT_MAX_BYTES,
+            this.componentDeltaSink,
+            ComponentInternBridge.DEFAULT_GRACE_EPOCHS
+        );
         this.playerInvSync = new PlayerInvSync();
         this.playerInvSync.setDiagnostics(this.diagRing);
         this.shapeReader = Msh2ShapeReader.empty();
@@ -3033,6 +3038,9 @@ public final class HostCoreRuntime {
      * Gracefully handles older runtimes or mocks that reject {@code marrow.ctl.*}.
      */
     public boolean publishSessionState(boolean localSingleplayer, boolean remote) {
+        if (!shutdownDone && !dedicatedServer && !remote && localSingleplayer) {
+            this.localServerActive = true;
+        }
         if (shutdownDone || !backend.isBound()) {
             return false;
         }
@@ -4697,6 +4705,17 @@ public final class HostCoreRuntime {
             dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
         }
         drainClientCommands();
+        if (!shutdownDone
+            && !dedicatedServer
+            && !localServerActive
+            && componentBridge != null
+            && clientCmdDrainDepth == 0
+            && serverCmdDrainDepth == 0
+            && rings != null
+            && rings.clientCmd.peekLength() < 0
+            && rings.serverCmd.peekLength() < 0) {
+            componentBridge.advanceDrainEpoch();
+        }
         drainNativeDiag();
         publishDiagnostics();
         return out;
@@ -4714,6 +4733,7 @@ public final class HostCoreRuntime {
         }
         clearPendingWorldLoadChunkIngest();
         resetPlayerDestroyScopesOnTick();
+        this.localServerActive = true;
         long tick = serverTickCount + 1L;
         serverTickCount = tick;
         hostFrame.putLong(HostAbi.HF_SERVER_TICK, tick);
@@ -4751,6 +4771,13 @@ public final class HostCoreRuntime {
             drainServerCommands();
         }
         drainPendingNetC2s();
+        if (!shutdownDone
+            && componentBridge != null
+            && serverCmdDrainDepth == 0
+            && rings != null
+            && rings.serverCmd.peekLength() < 0) {
+            componentBridge.advanceDrainEpoch();
+        }
         if (dedicatedServer) {
             if (initialized && agentEnabled) {
                 servicePendingAssetReloads();
@@ -5306,6 +5333,7 @@ public final class HostCoreRuntime {
     }
 
     private void stopServerInternal(boolean preservePendingWorldLoadChunks, Path targetWorldDir, boolean flushSave) {
+        this.localServerActive = false;
         resetNetC2sDrainSchedule();
         flushAndClearWorldDir(targetWorldDir, flushSave);
         if (publishedSessionState > 0) {
@@ -5351,8 +5379,9 @@ public final class HostCoreRuntime {
         if (componentBridge != null) {
             componentBridge.clear();
         }
-        clearComponentDeltaRing();
-        if (hadComponents) {
+        boolean hadRingData = clearComponentDeltaRing();
+        componentBridgeEpoch.incrementAndGet();
+        if (hadComponents || hadRingData) {
             notifyNativeComponentReset();
         }
         clearPortMirrorRing();
@@ -5380,7 +5409,6 @@ public final class HostCoreRuntime {
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
-        componentBridgeEpoch.incrementAndGet();
     }
 
     /** Returns the monotonic epoch incremented whenever {@link #componentBridge()} is cleared. */
@@ -10678,11 +10706,11 @@ public final class HostCoreRuntime {
         }
     }
 
-    private void clearComponentDeltaRing() {
+    private boolean clearComponentDeltaRing() {
         synchronized (componentDeltaLock) {
             DualSpscRing ring = this.componentDeltaRing;
             if (ring == null) {
-                return;
+                return false;
             }
             OffHeapRegion region = ring.region();
             long cap = ring.capacity();
@@ -10691,9 +10719,12 @@ public final class HostCoreRuntime {
             long used = head - tail;
             if (used != 0L && Long.compareUnsigned(used, cap) <= 0) {
                 region.storeLongRelease(DualSpscRing.RING_OFF_TAIL, head);
+                return true;
             } else if (Long.compareUnsigned(used, cap) > 0) {
                 ring.reset();
+                return true;
             }
+            return false;
         }
     }
 

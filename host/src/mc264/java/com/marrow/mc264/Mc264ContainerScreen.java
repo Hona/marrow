@@ -122,6 +122,12 @@ public final class Mc264ContainerScreen {
     private static boolean lastMetaOpen;
     private static int lastMetaLen;
     private static long lastMetaHash;
+    private static WeakReference<ComponentInternBridge> ownedMetaBridgeRef = new WeakReference<>(null);
+    private static int ownedHoveredMeta = ComponentInternBridge.META_ID_EMPTY;
+    private static long ownedHoveredEpoch;
+    private static int ownedFocusedMeta = ComponentInternBridge.META_ID_EMPTY;
+    private static long ownedFocusedEpoch;
+    private static final long[] META_EPOCH_SCRATCH = new long[1];
 
     private static boolean inScreenMouseDispatch;
     private static boolean warnedMissingAccess;
@@ -147,6 +153,7 @@ public final class Mc264ContainerScreen {
         lastMetaOpen = false;
         lastMetaLen = 0;
         lastMetaHash = 0L;
+        releaseOwnedMeta();
         Arrays.fill(WIDGETS_BY_INDEX, null);
         resetMarrowScreenDrag();
     }
@@ -179,6 +186,26 @@ public final class Mc264ContainerScreen {
             lastMetaOpen = false;
             lastMetaLen = 0;
             lastMetaHash = 0L;
+        }
+        releaseOwnedMeta();
+    }
+
+    private static void releaseOwnedMeta() {
+        ComponentInternBridge bridge = ownedMetaBridgeRef.get();
+        if (bridge != null) {
+            if (ownedHoveredMeta != ComponentInternBridge.META_ID_EMPTY) {
+                bridge.releaseAtEpoch(ownedHoveredMeta, ownedHoveredEpoch);
+            }
+            if (ownedFocusedMeta != ComponentInternBridge.META_ID_EMPTY) {
+                bridge.releaseAtEpoch(ownedFocusedMeta, ownedFocusedEpoch);
+            }
+        }
+        ownedHoveredMeta = ComponentInternBridge.META_ID_EMPTY;
+        ownedHoveredEpoch = 0L;
+        ownedFocusedMeta = ComponentInternBridge.META_ID_EMPTY;
+        ownedFocusedEpoch = 0L;
+        if (bridge != null) {
+            ownedMetaBridgeRef = new WeakReference<>(null);
         }
     }
 
@@ -463,14 +490,49 @@ public final class Mc264ContainerScreen {
             int carriedMaxStack = carried.isEmpty() ? 0 : carried.getMaxStackSize();
             int carriedFlags = isBundleStack(carried) ? MenuScreenCodec.STACK_FLAG_BUNDLE : 0;
             // Lazily intern meta_id only for the single hovered and focused stacks (zero cost for unhovered slots).
-            int hoveredMetaId = (adapter != null && !hoveredStack.isEmpty())
-                ? adapter.internItemStackMeta(hoveredStack)
-                : ComponentInternBridge.META_ID_EMPTY;
-            int focusedMetaId = (focusedIdx == hoveredIdx)
-                ? hoveredMetaId
-                : ((adapter != null && !focusedStack.isEmpty())
-                    ? adapter.internItemStackMeta(focusedStack)
-                    : ComponentInternBridge.META_ID_EMPTY);
+            ComponentInternBridge bridge = runtime != null
+                ? runtime.componentBridge()
+                : (adapter != null && adapter.runtime() != null ? adapter.runtime().componentBridge() : null);
+            if (ownedMetaBridgeRef.get() != bridge) {
+                releaseOwnedMeta();
+                if (bridge != null) {
+                    ownedMetaBridgeRef = new WeakReference<>(bridge);
+                }
+            }
+            int hoveredMetaId = ComponentInternBridge.META_ID_EMPTY;
+            long newHoveredEpoch = 0L;
+            if (adapter != null && !hoveredStack.isEmpty()) {
+                hoveredMetaId = adapter.acquireItemStackMeta(hoveredStack, META_EPOCH_SCRATCH);
+                newHoveredEpoch = META_EPOCH_SCRATCH[0];
+            }
+            int focusedMetaId;
+            int newFocusedOwned = ComponentInternBridge.META_ID_EMPTY;
+            long newFocusedEpoch = 0L;
+            if (focusedIdx == hoveredIdx) {
+                focusedMetaId = hoveredMetaId;
+            } else if (adapter != null && !focusedStack.isEmpty()) {
+                focusedMetaId = adapter.acquireItemStackMeta(focusedStack, META_EPOCH_SCRATCH);
+                newFocusedEpoch = META_EPOCH_SCRATCH[0];
+                if (focusedMetaId != ComponentInternBridge.META_ID_INVALID) {
+                    newFocusedOwned = focusedMetaId;
+                }
+            } else {
+                focusedMetaId = ComponentInternBridge.META_ID_EMPTY;
+            }
+            int newHoveredOwned = hoveredMetaId == ComponentInternBridge.META_ID_INVALID
+                ? ComponentInternBridge.META_ID_EMPTY : hoveredMetaId;
+            if (bridge != null) {
+                if (ownedHoveredMeta != ComponentInternBridge.META_ID_EMPTY) {
+                    bridge.releaseAtEpoch(ownedHoveredMeta, ownedHoveredEpoch);
+                }
+                if (ownedFocusedMeta != ComponentInternBridge.META_ID_EMPTY) {
+                    bridge.releaseAtEpoch(ownedFocusedMeta, ownedFocusedEpoch);
+                }
+            }
+            ownedHoveredMeta = newHoveredOwned;
+            ownedHoveredEpoch = newHoveredOwned != ComponentInternBridge.META_ID_EMPTY ? newHoveredEpoch : 0L;
+            ownedFocusedMeta = newFocusedOwned;
+            ownedFocusedEpoch = newFocusedOwned != ComponentInternBridge.META_ID_EMPTY ? newFocusedEpoch : 0L;
 
             byte[] buf = META_BUF;
             MenuScreenCodec.putScreenInfo(
