@@ -10,6 +10,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.zip.DataFormatException;
+import java.util.zip.Inflater;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -27,7 +29,8 @@ import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
  * Immutable, server-safe, data-only 2D grid {@link DensityFunction} registered as
  * {@code marrow:grid} in {@link BuiltInRegistries#DENSITY_FUNCTION_TYPE}.
  *
- * <p>Reads a row-major ({@code z * width + x}) raw binary grid once at codec decode time from
+ * <p>Reads a row-major ({@code z * width + x}) binary grid (raw with {@code "none"} or
+ * zlib-wrapped RFC 1950 DEFLATE with {@code "deflate"}) once at codec decode time from
  * the mounted {@link VirtualPackV2} at {@code data/<ns>/marrow_worldgen/<path>}, where
  * {@code <ns>:<path>} is the {@code file} identifier (must end in {@code .bin}). Never reads
  * arbitrary filesystem paths and never executes mod code on world generation threads.
@@ -57,7 +60,10 @@ public final class MarrowGridDensityFunction implements DensityFunction, Density
     /** Maximum allowed {@code cell} side length in blocks. */
     public static final int MAX_CELL = 65_536;
 
-    /** Maximum allowed raw grid payload size in bytes (64 MiB, matching {@link VirtualPackV2#MAX_SECTION_BYTES}). */
+    /**
+     * Maximum allowed compressed and inflated grid payload size in bytes (64 MiB, matching
+     * {@link VirtualPackV2#MAX_SECTION_BYTES}).
+     */
     public static final long MAX_GRID_BYTES = VirtualPackV2.MAX_SECTION_BYTES;
 
     private static final int DATA_PREFIX_LEN = "data/".length();
@@ -102,7 +108,41 @@ public final class MarrowGridDensityFunction implements DensityFunction, Density
         }
     }
 
+    /** Supported file-level compression modes for {@code marrow:grid}. */
+    public enum Compression {
+        /** Uncompressed raw cell bytes (default). */
+        NONE("none"),
+        /** Zlib-wrapped DEFLATE stream (RFC 1950, with Adler-32 checksum; no preset dictionary). */
+        DEFLATE("deflate");
+
+        private final String id;
+
+        Compression(String id) {
+            this.id = id;
+        }
+
+        /** Canonical JSON {@code compression} string. */
+        public String id() {
+            return id;
+        }
+
+        /** Parses a canonical compression string, rejecting unknown names. */
+        public static DataResult<Compression> parse(String raw) {
+            if ("none".equals(raw)) {
+                return DataResult.success(NONE);
+            }
+            if ("deflate".equals(raw)) {
+                return DataResult.success(DEFLATE);
+            }
+            return DataResult.error(
+                () -> "marrow:grid: unsupported compression '" + raw + "' (expected 'none' or 'deflate')"
+            );
+        }
+    }
+
     private static final Codec<Format> FORMAT_CODEC = Codec.STRING.comapFlatMap(Format::parse, Format::id);
+    private static final Codec<Compression> COMPRESSION_CODEC =
+        Codec.STRING.comapFlatMap(Compression::parse, Compression::id);
 
     private static final Codec<List<Integer>> ORIGIN_CODEC = Codec.INT.listOf().validate(
         list -> list.size() == 2
@@ -126,6 +166,7 @@ public final class MarrowGridDensityFunction implements DensityFunction, Density
         int width,
         int height,
         Format format,
+        Compression compression,
         int cell,
         int originX,
         int originZ,
@@ -147,17 +188,19 @@ public final class MarrowGridDensityFunction implements DensityFunction, Density
             Codec.INT.fieldOf("width").forGetter(Spec::width),
             Codec.INT.fieldOf("height").forGetter(Spec::height),
             FORMAT_CODEC.optionalFieldOf("format", Format.U8).forGetter(Spec::format),
+            COMPRESSION_CODEC.optionalFieldOf("compression", Compression.NONE).forGetter(Spec::compression),
             Codec.INT.optionalFieldOf("cell", Integer.valueOf(1)).forGetter(Spec::cell),
             ORIGIN_CODEC.optionalFieldOf("origin", DEFAULT_ORIGIN).forGetter(Spec::originList),
             finiteDoubleCodec("outside").optionalFieldOf("outside", Double.valueOf(0.0)).forGetter(Spec::outside),
             finiteDoubleCodec("scale").optionalFieldOf("scale", Double.valueOf(1.0)).forGetter(Spec::scale),
             finiteDoubleCodec("offset").optionalFieldOf("offset", Double.valueOf(0.0)).forGetter(Spec::offset)
-        ).apply(instance, (file, width, height, format, cell, origin, outside, scale, offset) ->
+        ).apply(instance, (file, width, height, format, compression, cell, origin, outside, scale, offset) ->
             new Spec(
                 file,
                 width.intValue(),
                 height.intValue(),
                 format,
+                compression,
                 cell.intValue(),
                 origin.get(0).intValue(),
                 origin.get(1).intValue(),
@@ -236,6 +279,10 @@ public final class MarrowGridDensityFunction implements DensityFunction, Density
         if (format == null) {
             return DataResult.error(() -> "marrow:grid '" + file + "': missing 'format'");
         }
+        Compression compression = spec.compression();
+        if (compression == null) {
+            return DataResult.error(() -> "marrow:grid '" + file + "': missing 'compression'");
+        }
         int width = spec.width();
         int height = spec.height();
         if (width < 1 || width > MAX_DIMENSION) {
@@ -292,20 +339,40 @@ public final class MarrowGridDensityFunction implements DensityFunction, Density
             );
         }
         // VirtualPackV2 always returns a freshly copied byte[] (or shared empty array, rejected below).
-        byte[] raw = readGridBytes(vpack, ns, relPath);
-        if (raw == null) {
+        byte[] stored = readGridBytes(vpack, ns, relPath);
+        if (stored == null) {
             return DataResult.error(
                 () -> "marrow:grid: missing file '" + file + "' (" + vfsKey
                     + "): expected " + expectedBytes + " bytes, actual 0 bytes"
             );
         }
-        if (raw.length != expectedBytes) {
-            int actualBytes = raw.length;
+        if (stored.length > MAX_GRID_BYTES) {
+            int actualBytes = stored.length;
             return DataResult.error(
-                () -> "marrow:grid: size mismatch for file '" + file + "' (" + vfsKey
-                    + "): expected " + expectedBytes + " bytes (" + width + "x" + height + " "
-                    + format.id() + "), actual " + actualBytes + " bytes"
+                () -> "marrow:grid: file '" + file + "' (" + vfsKey
+                    + ") is " + actualBytes + " bytes, exceeding maximum " + MAX_GRID_BYTES + " bytes"
             );
+        }
+        byte[] raw;
+        if (compression == Compression.DEFLATE) {
+            DataResult<byte[]> inflated =
+                inflateDeflate(file, vfsKey, stored, width, height, format, (int) expectedBytes);
+            if (inflated.isError()) {
+                String msg = inflated.error().map(DataResult.Error::message)
+                    .orElse("marrow:grid: invalid deflate stream for file '" + file + "' (" + vfsKey + ")");
+                return DataResult.error(() -> msg);
+            }
+            raw = inflated.getOrThrow();
+        } else {
+            if (stored.length != expectedBytes) {
+                int actualBytes = stored.length;
+                return DataResult.error(
+                    () -> "marrow:grid: size mismatch for file '" + file + "' (" + vfsKey
+                        + "): expected " + expectedBytes + " bytes (" + width + "x" + height + " "
+                        + format.id() + "), actual " + actualBytes + " bytes"
+                );
+            }
+            raw = stored;
         }
 
         int minRaw;
@@ -393,6 +460,129 @@ public final class MarrowGridDensityFunction implements DensityFunction, Density
         return vpack.getResource(true, namespace, relPath);
     }
 
+    private static DataResult<byte[]> inflateDeflate(
+        Identifier file,
+        String vfsKey,
+        byte[] compressed,
+        int width,
+        int height,
+        Format format,
+        int expected
+    ) {
+        if (compressed.length > MAX_GRID_BYTES) {
+            int actualCompressed = compressed.length;
+            return DataResult.error(
+                () -> "marrow:grid: compressed file '" + file + "' (" + vfsKey
+                    + ") is " + actualCompressed + " bytes, exceeding maximum " + MAX_GRID_BYTES + " bytes"
+            );
+        }
+        if (compressed.length == 0) {
+            return DataResult.error(
+                () -> "marrow:grid: truncated deflate stream for file '" + file + "' (" + vfsKey
+                    + "): expected " + expected + " inflated bytes (" + width + "x" + height + " "
+                    + format.id() + "), actual 0 bytes (empty file)"
+            );
+        }
+        byte[] out = new byte[expected];
+        Inflater inflater = new Inflater(false);
+        try {
+            inflater.setInput(compressed);
+            int written = 0;
+            while (written < expected) {
+                int remBefore = inflater.getRemaining();
+                int n = inflater.inflate(out, written, expected - written);
+                if (n > 0) {
+                    written += n;
+                    continue;
+                }
+                if (inflater.finished()) {
+                    int actual = written;
+                    return DataResult.error(
+                        () -> "marrow:grid: size mismatch for file '" + file + "' (" + vfsKey
+                            + "): expected " + expected + " inflated bytes (" + width + "x" + height + " "
+                            + format.id() + "), actual " + actual + " bytes"
+                    );
+                }
+                if (inflater.needsDictionary()) {
+                    return DataResult.error(
+                        () -> "marrow:grid: invalid deflate stream for file '" + file + "' (" + vfsKey
+                            + "): preset zlib dictionary is not supported (expected " + expected + " inflated bytes)"
+                    );
+                }
+                if (inflater.needsInput()) {
+                    int actual = written;
+                    return DataResult.error(
+                        () -> "marrow:grid: truncated deflate stream for file '" + file + "' (" + vfsKey
+                            + "): expected " + expected + " inflated bytes (" + width + "x" + height + " "
+                            + format.id() + "), actual " + actual + " bytes before unexpected end of input"
+                    );
+                }
+                if (inflater.getRemaining() >= remBefore) {
+                    int actual = written;
+                    return DataResult.error(
+                        () -> "marrow:grid: invalid deflate stream for file '" + file + "' (" + vfsKey
+                            + "): inflater made no progress at " + actual + " of " + expected + " inflated bytes"
+                    );
+                }
+            }
+
+            if (!inflater.finished()) {
+                byte[] probe = new byte[1];
+                while (!inflater.finished()) {
+                    int remBefore = inflater.getRemaining();
+                    int extra = inflater.inflate(probe, 0, 1);
+                    if (extra > 0) {
+                        return DataResult.error(
+                            () -> "marrow:grid: size mismatch for file '" + file + "' (" + vfsKey
+                                + "): expected " + expected + " inflated bytes (" + width + "x" + height + " "
+                                + format.id() + "), actual exceeds " + expected + " bytes"
+                        );
+                    }
+                    if (inflater.finished()) {
+                        break;
+                    }
+                    if (inflater.needsDictionary()) {
+                        return DataResult.error(
+                            () -> "marrow:grid: invalid deflate stream for file '" + file + "' (" + vfsKey
+                                + "): preset zlib dictionary is not supported (expected " + expected + " inflated bytes)"
+                        );
+                    }
+                    if (inflater.needsInput()) {
+                        return DataResult.error(
+                            () -> "marrow:grid: truncated deflate stream for file '" + file + "' (" + vfsKey
+                                + "): expected " + expected + " inflated bytes, missing stream end or Adler-32 trailer"
+                        );
+                    }
+                    if (inflater.getRemaining() >= remBefore) {
+                        return DataResult.error(
+                            () -> "marrow:grid: invalid deflate stream for file '" + file + "' (" + vfsKey
+                                + "): inflater made no progress at end of " + expected + "-byte stream"
+                        );
+                    }
+                }
+            }
+
+            int trailing = inflater.getRemaining();
+            if (trailing != 0) {
+                return DataResult.error(
+                    () -> "marrow:grid: invalid deflate stream for file '" + file + "' (" + vfsKey
+                        + "): expected " + expected + " inflated bytes, found " + trailing
+                        + " trailing byte(s) after stream end"
+                );
+            }
+            return DataResult.success(out);
+        } catch (DataFormatException ex) {
+            String detail = ex.getMessage();
+            String reason = detail != null && !detail.isEmpty() ? detail : "corrupt stream";
+            return DataResult.error(
+                () -> "marrow:grid: invalid deflate stream for file '" + file + "' (" + vfsKey
+                    + "): expected RFC 1950 zlib stream inflating to " + expected + " bytes (" + reason + ")"
+            );
+        } finally {
+            inflater.end();
+        }
+    }
+
     private static int readI16Le(byte[] buf, int off) {
         return (short) ((buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8));
     }
@@ -419,6 +609,11 @@ public final class MarrowGridDensityFunction implements DensityFunction, Density
     /** Returns the cell encoding format. */
     public Format format() {
         return spec.format();
+    }
+
+    /** Returns the file-level compression mode. */
+    public Compression compression() {
+        return spec.compression();
     }
 
     /** Returns the cell side length in blocks. */
@@ -563,6 +758,7 @@ public final class MarrowGridDensityFunction implements DensityFunction, Density
             + ", width=" + width
             + ", height=" + height
             + ", format=" + spec.format().id()
+            + ", compression=" + spec.compression().id()
             + ", cell=" + cell
             + ", origin=[" + spec.originX() + ", " + spec.originZ() + "]"
             + ", outside=" + spec.outside()

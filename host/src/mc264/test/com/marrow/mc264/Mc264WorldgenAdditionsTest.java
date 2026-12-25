@@ -19,12 +19,15 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.Deflater;
+import java.util.zip.GZIPOutputStream;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -127,6 +130,7 @@ public final class Mc264WorldgenAdditionsTest {
                 testExtraDataLayerConfiguredFeatureRemap();
                 testGridDensityFunctionSamplingAndRange();
                 testGridDensityFunctionValidationErrors();
+                testGridDensityFunctionCompression();
             } catch (IOException e) {
                 throw new AssertionError("Unexpected IOException", e);
             } finally {
@@ -755,6 +759,209 @@ public final class Mc264WorldgenAdditionsTest {
                     check(res.isError(), "rejected non-finite " + field + "=" + badVal);
                 }
             }
+        }
+
+        private static void testGridDensityFunctionCompression() {
+            // 3x2 u8 and 3x2 i16_le grids (same values as raw sampling tests).
+            byte[] u8Raw = new byte[] { 0, 127, (byte) 128, (byte) 255, 10, 42 };
+            byte[] i16Raw = new byte[] {
+                0x00, (byte) 0x80,
+                (byte) 0xC0, (byte) 0xFF,
+                (byte) 0xFF, (byte) 0xFF,
+                0x00, 0x00,
+                0x40, 0x01,
+                (byte) 0xFF, 0x7F
+            };
+            // High-ratio (> 25:1) 512x512 u8 grid (262,144 bytes, mostly 64 with a few peaks).
+            byte[] bigRaw = new byte[512 * 512];
+            Arrays.fill(bigRaw, (byte) 64);
+            bigRaw[0] = 12;
+            bigRaw[100 * 512 + 200] = (byte) 250;
+            bigRaw[511 * 512 + 511] = (byte) 199;
+            byte[] bigZlib = deflateBytes(bigRaw, false, null);
+            check(bigRaw.length > bigZlib.length * 25,
+                "high-ratio fixture exceeds 25:1 (raw=" + bigRaw.length + ", zlib=" + bigZlib.length + ")");
+
+            byte[] u8Zlib = deflateBytes(u8Raw, false, null);
+            byte[] i16Zlib = deflateBytes(i16Raw, false, null);
+            byte[] u8RawDeflate = deflateBytes(u8Raw, true, null); // RFC 1951 (no zlib header/Adler-32)
+            byte[] u8ShortZlib = deflateBytes(Arrays.copyOf(u8Raw, u8Raw.length - 1), false, null);
+            byte[] u8LongRaw = Arrays.copyOf(u8Raw, u8Raw.length + 1);
+            u8LongRaw[u8Raw.length] = 77;
+            byte[] u8LongZlib = deflateBytes(u8LongRaw, false, null);
+            // Truncated mid-stream and truncated 1 byte from Adler-32 trailer.
+            byte[] u8TruncMid = Arrays.copyOf(u8Zlib, Math.max(1, u8Zlib.length / 2));
+            byte[] u8TruncTrailer = Arrays.copyOf(u8Zlib, u8Zlib.length - 1);
+            // Trailing garbage byte after valid zlib stream.
+            byte[] u8Trailing = Arrays.copyOf(u8Zlib, u8Zlib.length + 1);
+            u8Trailing[u8Zlib.length] = 0x00;
+            // Bad Adler-32 (flip last byte of 4-byte trailer).
+            byte[] u8BadAdler = u8Zlib.clone();
+            u8BadAdler[u8BadAdler.length - 1] ^= 0x01;
+            // Corrupt payload byte (inside DEFLATE body, preserving header).
+            byte[] u8CorruptBody = u8Zlib.clone();
+            u8CorruptBody[2] ^= (byte) 0xFF;
+            // Preset dictionary zlib stream (FDICT=1).
+            byte[] u8DictZlib = deflateBytes(u8Raw, false, new byte[] { 1, 2, 3, 4 });
+            // Gzip (RFC 1952) stream (must be rejected; only RFC 1950 zlib is accepted).
+            byte[] u8Gzip = gzipBytes(u8Raw);
+            // Zip-bomb fixture: 4 MiB of zeros deflated to a few KiB, decoded against a tiny 4x4 (16 B) grid.
+            byte[] bombZlib = deflateBytes(new byte[4 * 1024 * 1024], false, null);
+            check(bombZlib.length < 16 * 1024, "bomb fixture is compact: " + bombZlib.length + " bytes");
+
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            mountBinaryEntries(vp, 0, List.of(
+                Map.entry("data/mymod/marrow_worldgen/u8_raw.bin", u8Raw),
+                Map.entry("data/mymod/marrow_worldgen/u8_z.bin", u8Zlib),
+                Map.entry("data/mymod/marrow_worldgen/i16_z.bin", i16Zlib),
+                Map.entry("data/mymod/marrow_worldgen/big_z.bin", bigZlib),
+                Map.entry("data/mymod/marrow_worldgen/u8_rfc1951.bin", u8RawDeflate),
+                Map.entry("data/mymod/marrow_worldgen/u8_gzip.bin", u8Gzip),
+                Map.entry("data/mymod/marrow_worldgen/u8_short_z.bin", u8ShortZlib),
+                Map.entry("data/mymod/marrow_worldgen/u8_long_z.bin", u8LongZlib),
+                Map.entry("data/mymod/marrow_worldgen/u8_trunc_mid.bin", u8TruncMid),
+                Map.entry("data/mymod/marrow_worldgen/u8_trunc_trailer.bin", u8TruncTrailer),
+                Map.entry("data/mymod/marrow_worldgen/u8_trailing.bin", u8Trailing),
+                Map.entry("data/mymod/marrow_worldgen/u8_bad_adler.bin", u8BadAdler),
+                Map.entry("data/mymod/marrow_worldgen/u8_corrupt.bin", u8CorruptBody),
+                Map.entry("data/mymod/marrow_worldgen/u8_dict.bin", u8DictZlib),
+                Map.entry("data/mymod/marrow_worldgen/empty.bin", new byte[0]),
+                Map.entry("data/mymod/marrow_worldgen/bomb_z.bin", bombZlib)
+            ));
+            Codec<MarrowGridDensityFunction> codec = MarrowGridDensityFunction.mapCodec(() -> vp).codec();
+            SamplerContext ctx = SamplerContext.EMPTY_UNCACHED;
+
+            // 1. Default and explicit "none" are unchanged and omit "compression" when encoded.
+            MarrowGridDensityFunction defNone = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:u8_raw.bin\",\"width\":3,\"height\":2}"
+            )).getOrThrow();
+            MarrowGridDensityFunction expNone = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:u8_raw.bin\",\"width\":3,\"height\":2,\"compression\":\"none\"}"
+            )).getOrThrow();
+            check(defNone.compression() == MarrowGridDensityFunction.Compression.NONE, "default compression is none");
+            check(defNone.equals(expNone), "default and explicit compression=none are equal");
+            JsonElement encNone = codec.encodeStart(JsonOps.INSTANCE, expNone).getOrThrow();
+            check(!encNone.getAsJsonObject().has("compression"), "default compression=none omitted on encode");
+
+            // 2. Deflate u8.
+            MarrowGridDensityFunction u8 = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:u8_z.bin\",\"width\":3,\"height\":2,\"compression\":\"deflate\"}"
+            )).getOrThrow();
+            check(u8.compression() == MarrowGridDensityFunction.Compression.DEFLATE, "compression is deflate");
+            check(u8.range().equals(Interval.of(0.0f, 255.0f)), "deflate u8 range [0, 255]");
+            check(u8.sampleValue(ctx, 0, 0, 0) == 0.0f
+                    && u8.sampleValue(ctx, 2, 0, 0) == 128.0f
+                    && u8.sampleValue(ctx, 0, 0, 1) == 255.0f
+                    && u8.sampleValue(ctx, 2, 0, 1) == 42.0f,
+                "deflate u8 samples match raw");
+
+            // 3. Deflate i16_le with scale/offset/origin/cell + codec round-trip.
+            MarrowGridDensityFunction i16 = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:i16_z.bin\",\"width\":3,\"height\":2,\"format\":\"i16_le\","
+                    + "\"compression\":\"deflate\",\"cell\":4,\"origin\":[-8,-4],\"outside\":-999.0}"
+            )).getOrThrow();
+            check(i16.range().equals(Interval.of(-32768.0f, 32767.0f)), "deflate i16_le range");
+            check(i16.sampleValue(ctx, -8, 0, -4) == -32768.0f
+                    && i16.sampleValue(ctx, -1, 0, -1) == -64.0f
+                    && i16.sampleValue(ctx, -1, 0, 0) == 320.0f
+                    && i16.sampleValue(ctx, 3, 0, 3) == 32767.0f
+                    && i16.sampleValue(ctx, 4, 0, 0) == -999.0f,
+                "deflate i16_le samples match raw");
+            JsonElement encI16 = codec.encodeStart(JsonOps.INSTANCE, i16).getOrThrow();
+            check("deflate".equals(encI16.getAsJsonObject().get("compression").getAsString()),
+                "deflate compression encoded on round-trip");
+            MarrowGridDensityFunction decI16 = codec.parse(JsonOps.INSTANCE, encI16).getOrThrow();
+            check(i16.equals(decI16) && i16.hashCode() == decI16.hashCode(),
+                "deflate i16_le codec round-trip equals/hashCode");
+
+            // 4. High-ratio (> 25:1) 512x512 u8 grid inflates cleanly.
+            MarrowGridDensityFunction big = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:big_z.bin\",\"width\":512,\"height\":512,\"compression\":\"deflate\",\"outside\":0}"
+            )).getOrThrow();
+            check(big.sampleValue(ctx, 0, 0, 0) == 12.0f
+                    && big.sampleValue(ctx, 1, 0, 0) == 64.0f
+                    && big.sampleValue(ctx, 200, 0, 100) == 250.0f
+                    && big.sampleValue(ctx, 511, 0, 511) == 199.0f
+                    && big.sampleValue(ctx, 512, 0, 0) == 0.0f,
+                "high-ratio deflate grid samples accurately");
+            check(big.range().equals(Interval.of(0.0f, 250.0f)), "high-ratio deflate grid range [0, 250]");
+
+            // 5. Strict fail-closed error cases (each naming file, VFS path, and expected inflated size).
+            String[][] badStreams = {
+                { "mymod:u8_short_z.bin", "3", "2", "6", "5 bytes" },
+                { "mymod:u8_long_z.bin", "3", "2", "6", "exceeds 6 bytes" },
+                { "mymod:u8_trunc_mid.bin", "3", "2", "6", "truncated" },
+                { "mymod:u8_trunc_trailer.bin", "3", "2", "6", "truncated" },
+                { "mymod:u8_trailing.bin", "3", "2", "6", "1 trailing byte" },
+                { "mymod:u8_bad_adler.bin", "3", "2", "6", "RFC 1950" },
+                { "mymod:u8_corrupt.bin", "3", "2", "6", "RFC 1950" },
+                { "mymod:u8_rfc1951.bin", "3", "2", "6", "RFC 1950" },
+                { "mymod:u8_gzip.bin", "3", "2", "6", "RFC 1950" },
+                { "mymod:u8_dict.bin", "3", "2", "6", "dictionary" },
+                { "mymod:empty.bin", "3", "2", "6", "0 bytes" },
+                { "mymod:bomb_z.bin", "4", "4", "16", "exceeds 16 bytes" }
+            };
+            for (String[] tc : badStreams) {
+                String fileId = tc[0];
+                String rel = fileId.substring(fileId.indexOf(':') + 1);
+                String vfsKey = "data/mymod/marrow_worldgen/" + rel;
+                String json = "{\"file\":\"" + fileId + "\",\"width\":" + tc[1]
+                    + ",\"height\":" + tc[2] + ",\"compression\":\"deflate\"}";
+                DataResult<MarrowGridDensityFunction> res = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(json));
+                String msg = res.error().map(DataResult.Error::message).orElse("");
+                check(res.isError()
+                        && msg.contains(fileId)
+                        && msg.contains(vfsKey)
+                        && msg.contains(tc[3])
+                        && msg.contains(tc[4]),
+                    "rejected " + fileId + " with clear error (want '" + tc[4] + "'): " + msg);
+            }
+
+            // Declared size > 64 MiB with deflate is rejected before allocating.
+            DataResult<MarrowGridDensityFunction> overMax = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:bomb_z.bin\",\"width\":16384,\"height\":16384,\"compression\":\"deflate\"}"
+            ));
+            check(overMax.isError() && overMax.error().map(DataResult.Error::message).orElse("").contains("exceeds maximum"),
+                "deflate grid exceeding 64 MiB declared size rejected before allocation");
+
+            // Unknown compression names fail closed.
+            for (String badComp : new String[] { "gzip", "zlib", "zstd", "lz4", "raw", "DEFLATE", "NONE", "" }) {
+                String json = "{\"file\":\"mymod:u8_z.bin\",\"width\":3,\"height\":2,\"compression\":\"" + badComp + "\"}";
+                DataResult<MarrowGridDensityFunction> res = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(json));
+                check(res.isError(), "rejected unknown compression '" + badComp + "'");
+            }
+        }
+
+        private static byte[] deflateBytes(byte[] input, boolean nowrap, byte[] dict) {
+            Deflater deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, nowrap);
+            try {
+                if (dict != null) {
+                    deflater.setDictionary(dict);
+                }
+                deflater.setInput(input);
+                deflater.finish();
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                while (!deflater.finished()) {
+                    int n = deflater.deflate(buf);
+                    if (n > 0) {
+                        out.write(buf, 0, n);
+                    }
+                }
+                return out.toByteArray();
+            } finally {
+                deflater.end();
+            }
+        }
+
+        private static byte[] gzipBytes(byte[] input) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
+                gz.write(input);
+            } catch (IOException e) {
+                throw new AssertionError("unexpected GZIPOutputStream failure", e);
+            }
+            return out.toByteArray();
         }
 
         private static void mountBinaryEntries(VirtualPackV2 vp, int slot, List<Map.Entry<String, byte[]>> raw) {
