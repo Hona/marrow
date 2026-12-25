@@ -1017,6 +1017,7 @@ pub fn sync_loader_mods_into_tables(mut core: RuntimeCore, mut b: HostBridge) {
         j += 1u32
     }
     rt_tp_sync_from_loader(core.loader, mut b)
+    rt_sb_sync_from_loader(core.loader, mut b)
     rt_rebuild_active_dyn_slots(mut core)
 }
 
@@ -1442,6 +1443,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
     agent.recompute_quarantined_count(mut core.agent.traps)
     sync_mod_tables(mut core, mut b)
     rt_tp_sync_from_loader(core.loader, mut b)
+    rt_sb_sync_from_loader(core.loader, mut b)
     rt_rebuild_active_dyn_slots(mut core)
 }
 
@@ -5609,6 +5611,7 @@ priv fn drain_agent_actions(
             let tp_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(tpbh)
             let tp_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut tp_bx)
             rt_tp_sync_from_loader(core.loader, mut tp_sl[0u64])
+            rt_sb_sync_from_loader(core.loader, mut tp_sl[0u64])
             rt_tp_flush_cancels(mut tp_sl[0u64], job_pool_handle())
             rt_box_put<HostBridge>(tpbh, move tp_bx)
         }
@@ -5964,9 +5967,14 @@ priv fn flush_bridge_outputs(
         core.world_borrow_mask = core.world_borrow_mask & (~(1u8 << flush_dom.to_u8()))
     }
     rt_commit_live_world_to_core(mut core, mut b_sl37[0u64])
+    let sb_traps: Vec<ServicePendingTrap> = rt_sb_take_pending_traps(mut b_sl37[0u64])
+    let sb_now_ns: u64 = b_sl37[0u64].time_ns
     let bridge_dirty_saves: bool = b_sl37[0u64].world_borrowed
         && rt_has_pending_dirty_saves_in(core.world_dir, b_sl37[0u64].save_blobs, b_sl37[0u64].dirty_saves)
     rt_box_put<HostBridge>(bh, move b_bx37)
+    if sb_traps.len() > 0u64 {
+        rt_sb_apply_pending_traps(mut core, sb_traps, sb_now_ns, frame_addr)
+    }
 
     if beam_draws.len() > 0u64 {
         append_beam_draws(mut core, beam_draws)
@@ -6064,6 +6072,7 @@ priv fn flush_bridge_outputs(
         let tp_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let tp_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut tp_bx2)
         rt_tp_sync_from_loader(core.loader, mut tp_sl2[0u64])
+        rt_sb_sync_from_loader(core.loader, mut tp_sl2[0u64])
         rt_tp_flush_cancels(mut tp_sl2[0u64], job_pool_handle())
         rt_box_put<HostBridge>(bh, move tp_bx2)
     }
@@ -7202,7 +7211,7 @@ priv fn rt_dyn_pick_next_boxed(
             && !core_sl[0u64].loader.slots[li].quarantined
             && (core_sl[0u64].loader.slots[li].hooks_mask & hook_bit) != 0u64
         {
-            if rt_slot_is_multi_domain(core_sl[0u64].loader.slots[li].hooks_mask, core_sl[0u64].loader.slots[li].audio_tick) {
+            if rt_slot_is_multi_domain(core_sl[0u64].loader.slots[li].hooks_mask, core_sl[0u64].loader.slots[li].audio_tick) || core_sl[0u64].loader.slots[li].has_services {
                 let p: RtDynPrep = rt_dyn_prep_empty()
                 p.found = true
                 p.need_slot_lock = true
@@ -7534,10 +7543,38 @@ priv fn dispatch_dynamic_ext_mods_with(
     let trap_buf: [u8; 256] = [0u8; 256]
     rt_ensure_active_dyn_slots(mut core)
     let an: u64 = core.active_dyn_slots.len()
-    let ai: u64 = 0u64
+    let ext_order: [u16; 256] = [0u16; 256]
+    let ext_ranks: [u32; 256] = [0u32; 256]
+    let ext_n: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < an && ext_n < 256u64 {
+        let cs: u32 = core.active_dyn_slots[ci]
+        let cl: u64 = cs.to_u64()
+        if cl < core.loader.slots.len()
+            && ci < core.active_dyn_labels.len()
+            && core.loader.slots[cl].active
+            && core.loader.slots[cl].enabled
+            && !core.loader.slots[cl].quarantined
+            && (core.loader.slots[cl].ext_hooks_mask & ext_bit) != 0u64
+        {
+            let rk: u32 = sb_norm_rank(cs, core.loader.slots[cl].topo_rank)
+            let ins: u64 = ext_n
+            while ins > 0u64 && rk < ext_ranks[ins - 1u64] {
+                ext_order[ins] = ext_order[ins - 1u64]
+                ext_ranks[ins] = ext_ranks[ins - 1u64]
+                ins -= 1u64
+            }
+            ext_order[ins] = ci.to_u16()
+            ext_ranks[ins] = rk
+            ext_n += 1u64
+        }
+        ci += 1u64
+    }
+    let oi: u64 = 0u64
     let has_t_prev: bool = false
     let t_prev: u64 = 0u64
-    while ai < an {
+    while oi < ext_n {
+        let ai: u64 = ext_order[oi].to_u64()
         let slot_u: u32 = core.active_dyn_slots[ai]
         let li: u64 = slot_u.to_u64()
         if li < core.loader.slots.len()
@@ -7606,7 +7643,7 @@ priv fn dispatch_dynamic_ext_mods_with(
                 out_flags = out_flags | (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
             }
         }
-        ai += 1u64
+        oi += 1u64
     }
     if core.loader.quarantined_count != q_before {
         rt_sync_after_dyn_quarantine(mut core, frame_addr)
@@ -7687,6 +7724,11 @@ priv fn rt_dispatch_ext_hook_with_core(
     } else if ext_id == wire.EXT_HOOK_ID_PLAYER_RESPAWN {
         match marrow.decode_player_respawn_event(mbox) {
             .Some(ev) => .Some(marrow.player_respawn_event_context(ev)),
+            .None => .None,
+        }
+    } else if ext_id == wire.EXT_HOOK_ID_ENTITY_TRACK {
+        match marrow.decode_entity_track_event(mbox) {
+            .Some(ev) => .Some(marrow.entity_track_event_context(ev)),
             .None => .None,
         }
     } else {

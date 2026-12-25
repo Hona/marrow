@@ -429,6 +429,9 @@ priv fn rt_dispatch_ctl(
     if key == CTL_COMPONENT_RESET {
         return ctl_handle_component_reset(payload)
     }
+    if key == CTL_DATA_REVISION {
+        return ctl_handle_data_revision(payload)
+    }
 
     // =========================================================================
     // [SECTION: PACK] - Control keys for pack swap, config overlay, quarantine.

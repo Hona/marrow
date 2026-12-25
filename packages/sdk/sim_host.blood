@@ -1645,6 +1645,8 @@ pub struct SimState {
     pub item_comp: SimItemCompState
     /// Deterministic in-memory item tooltip and bundle-style slot-stacking state.
     pub tooltip: SimTooltipState
+    /// Deterministic in-memory cross-mod service/IPC bus and stacked data-resource state.
+    pub service_bus: SimServiceBusState
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
     pub world_time: i64
     /// Simulated local player or camera world-space position.
@@ -2505,6 +2507,7 @@ pub fn SimState.new() -> SimState {
         terrain_preview: sim_terrain_preview_state_new()
         item_comp: sim_item_comp_state_new()
         tooltip: sim_tooltip_state_new()
+        service_bus: sim_service_bus_state_new()
         world_time: 0i64
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         yaw: 0.0f32

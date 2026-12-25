@@ -525,6 +525,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let keeps_state: bool = false
     let has_jobs: bool = false
     let terrain_preview: bool = false
+    let has_services: bool = false
     let sdk_req: str = ""
 
     let has_id: bool = false
@@ -547,6 +548,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let has_keeps_state: bool = false
     let has_has_jobs: bool = false
     let has_terrain_preview: bool = false
+    let has_has_services: bool = false
     let has_sdk: bool = false
     let terrain_preview_line: u32 = start_line
 
@@ -733,6 +735,19 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             terrain_preview = word == "true"
             has_terrain_preview = true
             terrain_preview_line = field_line
+        } else if key == "has_services" {
+            let word: str = read_ident(src, mut pos)
+            if has_has_services {
+                fail_dup_field(collect, mut detail, head, "has_services", field_line)?
+            }
+            if word != "true" && word != "false" {
+                if collect {
+                    detail = "invalid has_services value at line ${field_line} (expected true or false)"
+                }
+                fail ManifestError.Syntax { line: field_line }
+            }
+            has_services = word == "true"
+            has_has_services = true
         } else {
             if collect {
                 detail = "unknown ${head} field '${key}' at line ${field_line} (valid: ${VALID_MOD_FIELDS})"
@@ -833,6 +848,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
         keeps_state: keeps_state
         has_jobs: has_jobs
         terrain_preview: terrain_preview
+        has_services: has_services
         sdk: move sdk_req
     }
 }
@@ -905,6 +921,9 @@ pub fn format_manifest(m: ModManifest) -> str {
     if m.terrain_preview {
         b.push_str("\n    terrain_preview: true")
     }
+    if m.has_services {
+        b.push_str("\n    has_services: true")
+    }
     b.push_str("\n}\n")
     finish_utf8(b)
 }
@@ -913,7 +932,7 @@ priv const VALID_HEADINGS: str = "Mod, Library, Kit, Pack"
 priv const VALID_SIDE_VARIANTS: str = ".Client, .Server, .Both"
 priv const VALID_KIND_VARIANTS: str = ".Mod, .Library, .Kit, .Pack"
 priv const VALID_DEP_FIELDS: str = "id, req"
-priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, sdk"
+priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk"
 priv const MAX_ERROR_SNIPPET_LEN: u64 = 120u64
 
 priv fn strip_outer_brackets(s: str) -> str {

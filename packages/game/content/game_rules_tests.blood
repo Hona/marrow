@@ -1,0 +1,66 @@
+namespace content
+
+test "MGRL custom game rules encode, sort, dedup, validate, and merge" {
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_game_rule_bool("accessories", "keep_accessory_inventory", GAME_RULE_CAT_PLAYER, false)
+    b1.add_game_rule_bool("decorative_blocks", "disable_thatch", GAME_RULE_CAT_MISC, false)
+    b1.add_game_rule_int("demo", "max_rings", GAME_RULE_CAT_PLAYER, 4i32, -1i32, 16i32)
+    // Duplicate keeps first staged entry.
+    b1.add_game_rule_bool("accessories", "keep_accessory_inventory", GAME_RULE_CAT_MISC, true)
+    let .Ok(raw1) = ContentPackBuilder.finish_checked(move b1) else {
+        assert false
+        return
+    }
+    assert (wire.get_u32_le(raw1.view_of(), 8u64) & CONTENT_FLAG_GAME_RULES) != 0u32
+    assert wire.get_u32_le(raw1.view_of(), MCNT_MGRL_DIR_EXT_OFF) != 0u32
+    let .Ok(v1) = ContentPackView.open(raw1.view_of()) else {
+        assert false
+        return
+    }
+    assert v1.game_rule_count() == 3u32
+    let found_acc: bool = false
+    let found_int: bool = false
+    let i: u32 = 0u32
+    while i < v1.game_rule_count() {
+        let .Some(r) = v1.game_rule_at(raw1.view_of(), i) else {
+            assert false
+            return
+        }
+        if r.id_hash == id_hash("accessories", "keep_accessory_inventory") {
+            assert r.kind == GAME_RULE_KIND_BOOL && r.category == GAME_RULE_CAT_PLAYER && r.default_val == 0i32
+            found_acc = true
+        } else if r.id_hash == id_hash("demo", "max_rings") {
+            assert r.kind == GAME_RULE_KIND_INT && r.default_val == 4i32 && r.min_val == -1i32 && r.max_val == 16i32
+            found_int = true
+        }
+        i += 1u32
+    }
+    assert found_acc && found_int
+
+    // Invalid bounds and category fail closed.
+    let bad_bounds: ContentPackBuilder = ContentPackBuilder.new()
+    bad_bounds.add_game_rule_int("demo", "bad", GAME_RULE_CAT_MISC, 20i32, 0i32, 10i32)
+    assert ContentPackBuilder.finish_checked(move bad_bounds) is .Err(.MalformedPacket)
+
+    let bad_cat: ContentPackBuilder = ContentPackBuilder.new()
+    bad_cat.add_game_rule_bool("demo", "bad_cat", 99u8, true)
+    assert ContentPackBuilder.finish_checked(move bad_cat) is .Err(.MalformedPacket)
+
+    // Merge combines disjoint rules and rejects duplicates in strict mode.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_game_rule_bool("other", "extra_rule", GAME_RULE_CAT_DROPS, true)
+    let .Ok(raw2) = ContentPackBuilder.finish_checked(move b2) else {
+        assert false
+        return
+    }
+    let blobs: Vec<Vec<u8>> = [raw1, raw2]
+    let .Ok(merged) = merge_content_packs_strict(blobs.view_of()) else {
+        assert false
+        return
+    }
+    let .Ok(vm) = ContentPackView.open(merged.view_of()) else {
+        assert false
+        return
+    }
+    assert vm.game_rule_count() == 4u32
+}

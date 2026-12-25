@@ -564,6 +564,23 @@ public final class HostCoreRuntime {
     /** 1-based extended hook ID for server-side {@code .EntityEvent} ({@code on_entity_event}). */
     public static final int EXT_HOOK_ID_ENTITY_EVENT = 3;
 
+    /** 1-based extended hook ID for server-side {@code .EntityTrack} ({@code on_entity_track}). */
+    public static final int EXT_HOOK_ID_ENTITY_TRACK = 4;
+
+    /** Little-endian FourCC magic ({@code "MET1"}) for entity tracking mailbox records. */
+    public static final int ENTITY_TRACK_MAGIC = 0x3154454D;
+    /** Wire format version for {@code MET1} entity tracking mailbox records. */
+    public static final int ENTITY_TRACK_VERSION = 1;
+    /** {@code MET1} kind: watcher started tracking the entity ({@code ServerEntity.addPairing}). */
+    public static final int ENTITY_TRACK_KIND_START = 1;
+    /** {@code MET1} kind: watcher stopped tracking the entity ({@code ServerEntity.removePairing}). */
+    public static final int ENTITY_TRACK_KIND_STOP = 2;
+    /** {@code MET1} flag bit 0: tracked entity is a {@code LivingEntity}. */
+    public static final int ENTITY_TRACK_FLAG_LIVING = 1 << 0;
+    /** {@code MET1} flag bit 1: tracked entity is a {@code Player}. */
+    public static final int ENTITY_TRACK_FLAG_PLAYER = 1 << 1;
+    private static final int ENTITY_TRACK_FLAG_MASK = ENTITY_TRACK_FLAG_LIVING | ENTITY_TRACK_FLAG_PLAYER;
+
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
 
@@ -1654,6 +1671,7 @@ public final class HostCoreRuntime {
     private volatile McntDefs.SoundDef[] soundDefs = new McntDefs.SoundDef[0];
     private volatile McntDefs.ParticleDef[] particleDefs = new McntDefs.ParticleDef[0];
     private volatile McntDefs.CustomStatDef[] customStatDefs = new McntDefs.CustomStatDef[0];
+    private volatile McntDefs.GameRuleDef[] gameRuleDefs = new McntDefs.GameRuleDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
     private volatile McntDefs.CreativeTabDef[] creativeTabDefs = new McntDefs.CreativeTabDef[0];
     private volatile McntDefs.KeybindDef[] keybindDefs = new McntDefs.KeybindDef[0];
@@ -5264,6 +5282,7 @@ public final class HostCoreRuntime {
             this.soundDefs = new McntDefs.SoundDef[0];
             this.particleDefs = new McntDefs.ParticleDef[0];
             this.customStatDefs = new McntDefs.CustomStatDef[0];
+            this.gameRuleDefs = new McntDefs.GameRuleDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
             this.itemMetaByDefId = Collections.emptyMap();
@@ -5401,6 +5420,19 @@ public final class HostCoreRuntime {
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_STAT_PARSE_FAIL", "Failed parsing MCNT custom stat table: " + e.getMessage());
         }
+        try {
+            McntDefs.GameRuleDef[] prevRules = this.gameRuleDefs;
+            McntDefs.GameRuleDef[] decodedRules = McntDefs.parseGameRules(mcntRaw);
+            if (prevRules.length == 0) {
+                this.gameRuleDefs = decodedRules;
+            } else if (decodedRules.length > 0) {
+                McntDefs.GameRuleDef[] merged = java.util.Arrays.copyOf(prevRules, prevRules.length + decodedRules.length);
+                System.arraycopy(decodedRules, 0, merged, prevRules.length, decodedRules.length);
+                this.gameRuleDefs = merged;
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_GAMERULE_PARSE_FAIL", "Failed parsing MCNT game rule table: " + e.getMessage());
+        }
         if (decodedTabs != null) {
             for (int i = 0; i < decodedTabs.length; i++) {
                 McntDefs.CreativeTabDef td = decodedTabs[i];
@@ -5478,6 +5510,7 @@ public final class HostCoreRuntime {
         this.soundDefs = new McntDefs.SoundDef[0];
         this.particleDefs = new McntDefs.ParticleDef[0];
         this.customStatDefs = new McntDefs.CustomStatDef[0];
+        this.gameRuleDefs = new McntDefs.GameRuleDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
         this.itemMetaByDefId = Collections.emptyMap();
@@ -6805,7 +6838,8 @@ public final class HostCoreRuntime {
         long id = hookBit & 0xFFFF_FFFFL;
         return id == EXT_HOOK_ID_PLAYER_DEATH
             || id == EXT_HOOK_ID_PLAYER_RESPAWN
-            || id == EXT_HOOK_ID_ENTITY_EVENT;
+            || id == EXT_HOOK_ID_ENTITY_EVENT
+            || id == EXT_HOOK_ID_ENTITY_TRACK;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -8306,6 +8340,83 @@ public final class HostCoreRuntime {
         return out;
     }
 
+    /**
+     * Dispatches the server-side {@code .EntityTrack} extended hook ({@link #EXT_HOOK_ID_ENTITY_TRACK})
+     * when a {@code ServerPlayer} starts or stops tracking an entity.
+     */
+    public int dispatchEntityTrack(
+        boolean started,
+        int watcherPlayerId,
+        long entityBits,
+        int dim,
+        long entityTypeHash,
+        long uuidHi,
+        long uuidLo,
+        double x,
+        double y,
+        double z,
+        int flags
+    ) {
+        if (shutdownDone || !initialized || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return 0;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_ENTITY_TRACK", EXT_HOOK_ACTIVE_BIT)) {
+            return 0;
+        }
+        float sx = Double.isFinite(x) ? (float) x : 0.0f;
+        float sy = Double.isFinite(y) ? (float) y : 0.0f;
+        float sz = Double.isFinite(z) ? (float) z : 0.0f;
+        if (!Float.isFinite(sx)) sx = 0.0f;
+        if (!Float.isFinite(sy)) sy = 0.0f;
+        if (!Float.isFinite(sz)) sz = 0.0f;
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return 0;
+            }
+            long s0 = frame.getLong(base);
+            long s1 = frame.getLong(base + 8L);
+            long s2 = frame.getLong(base + 16L);
+            long s3 = frame.getLong(base + 24L);
+            long s4 = frame.getLong(base + 32L);
+            long s5 = frame.getLong(base + 40L);
+            long s6 = frame.getLong(base + 48L);
+            long s7 = frame.getLong(base + 56L);
+            long s8 = frame.getLong(base + 64L);
+            try {
+                frame.putInt(base, ENTITY_TRACK_MAGIC);
+                frame.putShort(base + 4L, (short) ENTITY_TRACK_VERSION);
+                frame.putShort(base + 6L, (short) (started ? ENTITY_TRACK_KIND_START : ENTITY_TRACK_KIND_STOP));
+                frame.putInt(base + 8L, flags & ENTITY_TRACK_FLAG_MASK);
+                frame.putInt(base + 12L, dim);
+                frame.putInt(base + 16L, watcherPlayerId);
+                frame.putInt(base + 20L, 0);
+                frame.putLong(base + 24L, entityBits);
+                frame.putLong(base + 32L, entityTypeHash);
+                frame.putLong(base + 40L, uuidHi);
+                frame.putLong(base + 48L, uuidLo);
+                frame.putFloat(base + 56L, sx);
+                frame.putFloat(base + 60L, sy);
+                frame.putFloat(base + 64L, sz);
+                frame.putInt(base + 68L, 0);
+                out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_ENTITY_TRACK));
+            } finally {
+                frame.putLong(base, s0);
+                frame.putLong(base + 8L, s1);
+                frame.putLong(base + 16L, s2);
+                frame.putLong(base + 24L, s3);
+                frame.putLong(base + 32L, s4);
+                frame.putLong(base + 40L, s5);
+                frame.putLong(base + 48L, s6);
+                frame.putLong(base + 56L, s7);
+                frame.putLong(base + 64L, s8);
+            }
+        }
+        return out;
+    }
+
     int dispatchCombatDamageRaw(
         long attackerId,
         long victimId,
@@ -8944,6 +9055,20 @@ public final class HostCoreRuntime {
             backend.setConfigBytes(0L, HostQueryCodec.CTL_COMPONENT_RESET, payload);
         } catch (Throwable t) {
             diagRing.warn("COMPONENT_RESET_FAIL", "Failed notifying native component reset: " + t);
+        }
+    }
+
+    /** Publishes the monotonic server datapack revision ({@code Data.data_revision()}) to the native runtime. */
+    public void publishDataRevision(long revision) {
+        if (shutdownDone || !initialized || !backend.isBound()) {
+            return;
+        }
+        byte[] payload = new byte[8];
+        ComponentInternBridge.putI64Le(payload, 0, revision);
+        try {
+            backend.setConfigBytes(0L, HostQueryCodec.CTL_DATA_REVISION, payload);
+        } catch (Throwable t) {
+            diagRing.warn("DATA_REVISION_FAIL", "Failed publishing data revision: " + t);
         }
     }
 
@@ -12461,6 +12586,8 @@ public final class HostCoreRuntime {
     public McntDefs.SoundDef[] soundDefs() { return soundDefs.clone(); }
     public McntDefs.ParticleDef[] particleDefs() { return particleDefs.clone(); }
     public McntDefs.CustomStatDef[] customStatDefs() { return customStatDefs.clone(); }
+    /** Returns a defensive copy of loaded {@code MGRL} custom game-rule definitions. */
+    public McntDefs.GameRuleDef[] gameRuleDefs() { return gameRuleDefs.clone(); }
     public McntDefs.CreativeTabDef[] creativeTabDefs() { return creativeTabDefs.clone(); }
     /** Returns a copy of decoded {@code MCNT} {@code TBL_KEYBIND} definitions. */
     public McntDefs.KeybindDef[] keybindDefs() { return keybindDefs.clone(); }
@@ -16046,6 +16173,17 @@ public final class HostCoreRuntime {
      * {@code EntityType=3}, {@code Biome=4}) into the {@code MTAG} v1 CSR format matching
      * {@code packages/game/datapack/tags.blood}. Any kind map may be {@code null} or empty.
      */
+    private static final int MTAG_V1_FLAG_CUSTOM = 1 << 2;
+    private static final long MTAG_V1_CUSTOM_HASH_SEED = 0x4D54_4147L;
+
+    /** Computes the {@code MTAG} v1 custom-registry tag key matching {@code datapack/tags.blood}. */
+    public static long mtagCustomTagKey(long registryHash, long tagHash) {
+        byte[] key = new byte[16];
+        putLe64(key, 0, registryHash);
+        putLe64(key, 8, tagHash);
+        return Xxh64.hash(key, 0, 16, MTAG_V1_CUSTOM_HASH_SEED);
+    }
+
     public static byte[] encodeMtagV1(
         Map<Long, long[]> blockTags,
         Map<Long, long[]> itemTags,
@@ -16053,7 +16191,23 @@ public final class HostCoreRuntime {
         Map<Long, long[]> entityTypeTags,
         Map<Long, long[]> biomeTags
     ) {
-        return encodeMtagV1Named(blockTags, itemTags, fluidTags, entityTypeTags, biomeTags, null);
+        return encodeMtagV1Named(blockTags, itemTags, fluidTags, entityTypeTags, biomeTags, null, null);
+    }
+
+    /**
+     * Encodes the 5 standard tag registry kinds plus optional custom-registry tag maps
+     * ({@code registryHash -> (tagHash -> memberHashes)}, for example {@code minecraft:enchantment})
+     * using {@code MTAG_FLAG_CUSTOM} ({@code 1 << 2}) matching {@code packages/game/datapack/tags.blood}.
+     */
+    public static byte[] encodeMtagV1(
+        Map<Long, long[]> blockTags,
+        Map<Long, long[]> itemTags,
+        Map<Long, long[]> fluidTags,
+        Map<Long, long[]> entityTypeTags,
+        Map<Long, long[]> biomeTags,
+        Map<Long, Map<Long, long[]>> customRegistries
+    ) {
+        return encodeMtagV1Named(blockTags, itemTags, fluidTags, entityTypeTags, biomeTags, null, customRegistries);
     }
 
     /**
@@ -16068,6 +16222,22 @@ public final class HostCoreRuntime {
         Map<Long, long[]> entityTypeTags,
         Map<Long, long[]> biomeTags,
         Map<Long, String> tagNames
+    ) {
+        return encodeMtagV1Named(blockTags, itemTags, fluidTags, entityTypeTags, biomeTags, tagNames, null);
+    }
+
+    /**
+     * Encodes all 5 standard tag registry kinds plus optional {@code MTAG_FLAG_CUSTOM} registries
+     * and optional {@link #MTAG_FLAG_NAMES} UTF-8 tag-name trailer.
+     */
+    public static byte[] encodeMtagV1Named(
+        Map<Long, long[]> blockTags,
+        Map<Long, long[]> itemTags,
+        Map<Long, long[]> fluidTags,
+        Map<Long, long[]> entityTypeTags,
+        Map<Long, long[]> biomeTags,
+        Map<Long, String> tagNames,
+        Map<Long, Map<Long, long[]>> customRegistries
     ) {
         List<Map<Long, long[]>> kinds = Arrays.asList(blockTags, itemTags, fluidTags, entityTypeTags, biomeTags);
         int[] kindOffs = new int[6];
@@ -16117,8 +16287,60 @@ public final class HostCoreRuntime {
                 allMemLens.add(Integer.valueOf(kept));
             }
         }
+        kindOffs[5] = allTagKeys.size();
+        int mtagFlags = 0;
+        int customEnd = 0;
+        if (customRegistries != null && !customRegistries.isEmpty()) {
+            Map<Long, long[]> flatCustom = new java.util.HashMap<>();
+            for (Map.Entry<Long, Map<Long, long[]>> re : customRegistries.entrySet()) {
+                Long regHash = re.getKey();
+                Map<Long, long[]> rmap = re.getValue();
+                if (regHash == null || regHash.longValue() == 0L || rmap == null || rmap.isEmpty()) {
+                    continue;
+                }
+                for (Map.Entry<Long, long[]> te : rmap.entrySet()) {
+                    Long th = te.getKey();
+                    if (th == null || th.longValue() == 0L) {
+                        continue;
+                    }
+                    flatCustom.put(Long.valueOf(mtagCustomTagKey(regHash.longValue(), th.longValue())), te.getValue());
+                }
+            }
+            if (!flatCustom.isEmpty()) {
+                List<Long> cKeys = new ArrayList<>(flatCustom.keySet());
+                Collections.sort(cKeys, unsignedCmp);
+                for (int i = 0; i < cKeys.size(); i++) {
+                    Long ck = cKeys.get(i);
+                    allTagKeys.add(ck);
+                    allMemOffs.add(Integer.valueOf(allMembers.size()));
+                    long[] raw = flatCustom.get(ck);
+                    if (raw == null || raw.length == 0) {
+                        allMemLens.add(Integer.valueOf(0));
+                        continue;
+                    }
+                    Long[] boxed = new Long[raw.length];
+                    int n = 0;
+                    for (int j = 0; j < raw.length; j++) {
+                        if (raw[j] != 0L) {
+                            boxed[n++] = Long.valueOf(raw[j]);
+                        }
+                    }
+                    Arrays.sort(boxed, 0, n, unsignedCmp);
+                    int kept = 0;
+                    for (int j = 0; j < n; j++) {
+                        if (kept > 0 && allMembers.get(allMembers.size() - 1).longValue() == boxed[j].longValue()) {
+                            continue;
+                        }
+                        allMembers.add(boxed[j]);
+                        kept++;
+                    }
+                    allMemLens.add(Integer.valueOf(kept));
+                }
+                mtagFlags |= MTAG_V1_FLAG_CUSTOM;
+                customEnd = allTagKeys.size();
+            }
+        }
         int tagN = allTagKeys.size();
-        kindOffs[5] = tagN;
         int memN = allMembers.size();
         byte[][] nameBytes = null;
         int namePoolLen = 0;
@@ -16145,8 +16367,8 @@ public final class HostCoreRuntime {
         for (int k = 0; k < 6; k++) {
             Xxh64.putLe32(out, p, kindOffs[k]); p += 4;
         }
-        Xxh64.putLe32(out, p, hasNames ? MTAG_FLAG_NAMES : 0); p += 4;
-        Xxh64.putLe32(out, p, 0); p += 4;
+        Xxh64.putLe32(out, p, mtagFlags | (hasNames ? MTAG_FLAG_NAMES : 0)); p += 4;
+        Xxh64.putLe32(out, p, customEnd); p += 4;
         for (int i = 0; i < tagN; i++) {
             putLe64(out, p, allTagKeys.get(i).longValue()); p += 8;
             Xxh64.putLe32(out, p, allMemOffs.get(i).intValue()); p += 4;

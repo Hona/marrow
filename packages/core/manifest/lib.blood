@@ -82,6 +82,9 @@ pub struct ModManifest {
     /// `true` when the mod defines `pub fn on_terrain_preview(req: marrow.TerrainPreviewReq, cfg: [u8], base: [u8]) -> Vec<u8>`
     /// (optionally `needs { marrow.JobCtx }`) to provide distant terrain previews (requires `.Gen`).
     pub terrain_preview: bool = false
+    /// `true` when the mod defines `pub fn on_service_call(caller_slot: u32, caller_caps: u64, service_hash: u64, op: u16, req: [u8]) -> Vec<u8>`
+    /// to serve `provides` IPC calls (`Core.service_call`) or topic subscriptions (`Core.service_subscribe` / `Core.service_emit`).
+    pub has_services: bool = false
     /// Optional Marrow SDK SemVer requirement (for example `"^0.3.1"`; empty skips check during `0.3.x`).
     pub sdk: str = ""
 }
@@ -286,6 +289,7 @@ pub fn clone_manifest(m: ModManifest) -> ModManifest {
         keeps_state: m.keeps_state
         has_jobs: m.has_jobs
         terrain_preview: m.terrain_preview
+        has_services: m.has_services
         sdk: m.sdk.clone()
     }
 }

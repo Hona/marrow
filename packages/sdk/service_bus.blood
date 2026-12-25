@@ -1,0 +1,933 @@
+namespace marrow
+
+// Cross-mod synchronous runtime service/IPC and topic bus (`Core.service_*`),
+// stacked `ResourceManager` data-file discovery (`Data.data_revision`,
+// `Data.list_data_resources`, `Data.read_data_resource`), and server-side
+// entity tracking events (`EntityTrackEvent`, `MET1` 72-byte mailbox payload
+// dispatched via `wire.BMOD_OP_EXT_HOOK = 10`).
+
+// ---------------------------------------------------------------------------
+// Cross-mod service / IPC & topic bus constants
+// ---------------------------------------------------------------------------
+
+/// Maximum request or single-handler response byte length for `Core.service_call`
+/// and `Core.service_emit` (`256 KiB`).
+pub const SERVICE_MAX_IO_BYTES: u64 = 262_144u64
+
+/// Maximum nested synchronous `Core.service_call` / `Core.service_emit` call depth per thread (`4`).
+pub const SERVICE_MAX_DEPTH: u32 = 4u32
+
+/// Maximum topic subscriptions allowed per mod slot (`128`).
+pub const SERVICE_MAX_TOPICS_PER_SLOT: u32 = 128u32
+
+/// Maximum total topic subscriptions across all mod slots (`4096`).
+pub const SERVICE_MAX_TOPICS_TOTAL: u32 = 4096u32
+
+/// `Core.service_call` / `service_emit` error: provider absent, disabled, or quarantined (`-1`).
+pub const SERVICE_ERR_NOT_FOUND: i64 = -1i64
+
+/// `Core.service_call` / `service_emit` error: self-call, call-stack cycle, depth exceeded, or cross-domain slot busy (`-2`).
+pub const SERVICE_ERR_REENTRANT: i64 = -2i64
+
+/// `Core.service_call` / `service_emit` error: `out` buffer too small or response exceeds `SERVICE_MAX_IO_BYTES` (`-3`).
+/// When `out.len() >= 4`, the required byte length (`u32` LE) is written to `out[0..4]` (read with `service_needed_len`).
+pub const SERVICE_ERR_TOO_SMALL: i64 = -3i64
+
+/// `Core.service_call` error: provider trapped while executing `on_service_call` (`-4`).
+pub const SERVICE_ERR_TRAPPED: i64 = -4i64
+
+/// `Core.service_call` / `service_emit` error: invalid hash (`0`), oversized request, or denied (`-5`).
+pub const SERVICE_ERR_BAD_ARG: i64 = -5i64
+
+/// Fixed little-endian request header for `OP_CORE_SERVICE_CALL` and `OP_CORE_SERVICE_EMIT`
+/// (`hash: u64, op: u16, reserved: u16, req_len: u32`, `16` bytes).
+pub const SERVICE_CALL_REQ_HDR_BYTES: u64 = 16u64
+
+/// Fixed little-endian response header for `OP_CORE_SERVICE_CALL` and `OP_CORE_SERVICE_EMIT`
+/// (`status: i64, total_len: u32, copy_n: u32`, `16` bytes).
+pub const SERVICE_CALL_RESP_HDR_BYTES: u64 = 16u64
+
+/// Fixed little-endian request size for `OP_CORE_SERVICE_SUBSCRIBE` (`topic_hash: u64, enable: u8`, `9` bytes).
+pub const SERVICE_SUB_REQ_BYTES: u64 = 9u64
+
+/// Fixed little-endian frame header prefixed to each non-empty subscriber reply in `Core.service_emit`
+/// (`subscriber_slot: u32, resp_len: u32`, `8` bytes).
+pub const SERVICE_EMIT_FRAME_HDR_BYTES: u64 = 8u64
+
+/// Authenticated `caller_caps` bit for `marrow.Core` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_CORE: u64 = abi_vtable.SVC_BIT_CORE
+/// Authenticated `caller_caps` bit for `marrow.Input` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_INPUT: u64 = abi_vtable.SVC_BIT_INPUT
+/// Authenticated `caller_caps` bit for `marrow.Assets` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_ASSETS: u64 = abi_vtable.SVC_BIT_ASSETS
+/// Authenticated `caller_caps` bit for `marrow.Net` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_NET: u64 = abi_vtable.SVC_BIT_NET
+/// Authenticated `caller_caps` bit for `marrow.Admin` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_ADMIN: u64 = abi_vtable.SVC_BIT_ADMIN
+/// Authenticated `caller_caps` bit for `marrow.Ui` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_UI: u64 = abi_vtable.SVC_BIT_UI
+/// Authenticated `caller_caps` bit for `marrow.Gpu` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_GPU: u64 = abi_vtable.SVC_BIT_GPU
+/// Authenticated `caller_caps` bit for `marrow.WorldRead` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_WORLD_READ: u64 = abi_vtable.SVC_BIT_WORLD_READ
+/// Authenticated `caller_caps` bit for `marrow.WorldWrite` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_WORLD_WRITE: u64 = abi_vtable.SVC_BIT_WORLD_WRITE
+/// Authenticated `caller_caps` bit for `marrow.Save` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_SAVE: u64 = abi_vtable.SVC_BIT_SAVE
+/// Authenticated `caller_caps` bit for `marrow.Data` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_DATA: u64 = abi_vtable.SVC_BIT_DATA
+/// Authenticated `caller_caps` bit for `marrow.InputWrite` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_INPUT_WRITE: u64 = abi_vtable.SVC_BIT_INPUT_WRITE
+/// Authenticated `caller_caps` bit for `marrow.MenuWrite` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_MENU_WRITE: u64 = abi_vtable.SVC_BIT_MENU_WRITE
+/// Authenticated `caller_caps` bit for `marrow.Audio` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_AUDIO: u64 = abi_vtable.SVC_BIT_AUDIO
+/// Authenticated `caller_caps` bit for `marrow.Mic` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_MIC: u64 = abi_vtable.SVC_BIT_MIC
+/// Authenticated `caller_caps` bit for `marrow.Files` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_FILES: u64 = abi_vtable.SVC_BIT_FILES
+/// Authenticated `caller_caps` bit for `marrow.Cache` (matches `Core.host_caps_mask()`).
+pub const CALLER_CAP_CACHE: u64 = abi_vtable.SVC_BIT_CACHE
+
+/// Computes the canonical 64-bit `xxh64(name, 0)` identifier for a `provides` service or IPC topic.
+@budget(max_heap_allocs: 0)
+pub fn service_hash(name: str) -> u64 {
+    std.hash.xxh64(name, 0u64)
+}
+
+/// Returns `true` when `caller_caps` (passed to `on_service_call`) contains every bit in `required`.
+@budget(max_heap_allocs: 0)
+pub fn service_caller_has_cap(caller_caps: u64, required: u64) -> bool {
+    (caller_caps & required) == required
+}
+
+/// Reads the required response byte length stored in `out[0..4]` after `Core.service_call`
+/// or `Core.service_emit` returns `SERVICE_ERR_TOO_SMALL` (`-3`). Returns `0` when `out.len() < 4`.
+@budget(max_heap_allocs: 0)
+pub fn service_needed_len(out: [u8]) -> u32 {
+    if out.len() < 4u64 {
+        0u32
+    } else {
+        wire.get_u32_le(out, 0u64)
+    }
+}
+
+/// Decodes the next `(subscriber_slot, start_off, end_off)` reply frame written by `Core.service_emit`
+/// into `buf[0..buf.len()]`, advancing `cursor`. Returns `.None` at end or on a truncated frame.
+@budget(max_heap_allocs: 0)
+pub fn decode_service_emit_next(buf: [u8], mut cursor: u64) -> Option<(u32, u64, u64)> {
+    if cursor > buf.len() || buf.len() - cursor < SERVICE_EMIT_FRAME_HDR_BYTES {
+        return .None
+    }
+    let slot: u32 = wire.get_u32_le(buf, cursor)
+    let rlen: u64 = wire.get_u32_le(buf, cursor + 4u64).to_u64()
+    let start: u64 = cursor + SERVICE_EMIT_FRAME_HDR_BYTES
+    if rlen > buf.len() - start {
+        return .None
+    }
+    let end: u64 = start + rlen
+    cursor = end
+    .Some((slot, start, end))
+}
+
+/// Encodes a 16-byte `OP_CORE_SERVICE_CALL` / `OP_CORE_SERVICE_EMIT` request header into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_service_call_req_hdr(mut dst: [u8], hash: u64, op: u16, req_len: u32) -> bool {
+    if dst.len() < SERVICE_CALL_REQ_HDR_BYTES || hash == 0u64 || req_len.to_u64() > SERVICE_MAX_IO_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, hash)
+    wire.put_u16_le(mut dst, 8u64, op)
+    wire.put_u16_le(mut dst, 10u64, 0u16)
+    wire.put_u32_le(mut dst, 12u64, req_len)
+    true
+}
+
+/// Decodes a 16-byte `OP_CORE_SERVICE_CALL` / `OP_CORE_SERVICE_EMIT` request header from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_service_call_req_hdr(src: [u8]) -> Option<(u64, u16, u32)> {
+    if src.len() < SERVICE_CALL_REQ_HDR_BYTES {
+        return .None
+    }
+    let hash: u64 = wire.get_u64_le(src, 0u64)
+    let op: u16 = wire.get_u16_le(src, 8u64)
+    let reserved: u16 = wire.get_u16_le(src, 10u64)
+    let req_len: u32 = wire.get_u32_le(src, 12u64)
+    if hash == 0u64 || reserved != 0u16 || req_len.to_u64() > SERVICE_MAX_IO_BYTES {
+        return .None
+    }
+    .Some((hash, op, req_len))
+}
+
+/// Encodes a 16-byte `OP_CORE_SERVICE_CALL` / `OP_CORE_SERVICE_EMIT` response header into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_service_call_resp_hdr(mut dst: [u8], status: i64, total_len: u32, copy_n: u32) -> bool {
+    if dst.len() < SERVICE_CALL_RESP_HDR_BYTES {
+        return false
+    }
+    wire.put_i64_le(mut dst, 0u64, status)
+    wire.put_u32_le(mut dst, 8u64, total_len)
+    wire.put_u32_le(mut dst, 12u64, copy_n)
+    true
+}
+
+/// Decodes a 16-byte `OP_CORE_SERVICE_CALL` / `OP_CORE_SERVICE_EMIT` response header from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_service_call_resp_hdr(src: [u8]) -> Option<(i64, u32, u32)> {
+    if src.len() < SERVICE_CALL_RESP_HDR_BYTES {
+        return .None
+    }
+    let status: i64 = wire.get_i64_le(src, 0u64)
+    let total_len: u32 = wire.get_u32_le(src, 8u64)
+    let copy_n: u32 = wire.get_u32_le(src, 12u64)
+    .Some((status, total_len, copy_n))
+}
+
+// ---------------------------------------------------------------------------
+// Data resource discovery & stacking constants (`Data.*_data_resource*`)
+// ---------------------------------------------------------------------------
+
+/// `Data.list_data_resources` / `read_data_resource` domain: server datapacks (`PackType.SERVER_DATA`).
+pub const DATA_DOMAIN_SERVER: u8 = 0u8
+
+/// `Data.list_data_resources` / `read_data_resource` domain: client resource packs (`PackType.CLIENT_RESOURCES`).
+pub const DATA_DOMAIN_CLIENT: u8 = 1u8
+
+/// Maximum byte length of a single file returned by `Data.read_data_resource` (`1 MiB`).
+pub const DATA_RESOURCE_MAX_BYTES: u64 = 1_048_576u64
+
+/// Maximum UTF-8 byte length of `dir_prefix` in `Data.list_data_resources` (`256`).
+pub const DATA_RESOURCE_MAX_PREFIX_BYTES: u64 = 256u64
+
+/// Maximum UTF-8 byte length of `suffix` in `Data.list_data_resources` (`64`).
+pub const DATA_RESOURCE_MAX_SUFFIX_BYTES: u64 = 64u64
+
+/// Maximum UTF-8 byte length of `id` (`"ns:path"`) in `Data.read_data_resource` (`512`).
+pub const DATA_RESOURCE_MAX_ID_BYTES: u64 = 512u64
+
+/// Fixed little-endian request header for `OP_DATA_LIST_RESOURCES`
+/// (`domain: u8, pad: [u8; 3], offset: u32, max_bytes: u32, prefix_len: u16, suffix_len: u16`, `16` bytes).
+pub const DATA_LIST_REQ_HDR_BYTES: u64 = 16u64
+
+/// Fixed little-endian request header for `OP_DATA_READ_RESOURCE`
+/// (`domain: u8, pad: u8, id_len: u16, stack_index: u32, offset: u32, max_bytes: u32`, `16` bytes).
+pub const DATA_READ_REQ_HDR_BYTES: u64 = 16u64
+
+/// Fixed little-endian chunk response header for `OP_DATA_LIST_RESOURCES` and `OP_DATA_READ_RESOURCE`
+/// (`total: i64, stamp: u64, copy_n: u32`, `20` bytes).
+pub const DATA_RES_RESP_HDR_BYTES: u64 = 20u64
+
+/// Maximum payload bytes copied in one `OP_DATA_LIST_RESOURCES` / `OP_DATA_READ_RESOURCE` chunk (`65504`).
+pub const DATA_RES_MAX_CHUNK_BYTES: u64 = 65_504u64
+
+/// `Data.list_data_resources` / `read_data_resource` error: missing, unavailable, invalid, or denied (`-1`).
+pub const DATA_RES_ERR_NOT_FOUND: i64 = -1i64
+
+/// `Data.list_data_resources` / `read_data_resource` error: resource revision changed mid-transfer (`-2`).
+pub const DATA_RES_ERR_CHANGED: i64 = -2i64
+
+/// `Data.list_data_resources` / `read_data_resource` error: file or listing exceeds byte cap (`-3`).
+pub const DATA_RES_ERR_OVERSIZED: i64 = -3i64
+
+/// `EventContext.flags` bit set on `HOOK_CONFIG_RELOAD` when triggered by a server datapack `/reload`.
+pub const EV_FLAG_DATAPACK_RELOAD: u32 = 1u32 << 10u32
+
+/// Validates a `Data.list_data_resources` `(domain, dir_prefix, suffix)` tuple.
+@budget(max_heap_allocs: 0)
+pub fn data_list_args_valid(domain: u8, dir_prefix: str, suffix: str) -> bool {
+    if domain > DATA_DOMAIN_CLIENT {
+        return false
+    }
+    let p: [u8] = dir_prefix
+    let s: [u8] = suffix
+    if p.len() == 0u64 || p.len() > DATA_RESOURCE_MAX_PREFIX_BYTES || s.len() > DATA_RESOURCE_MAX_SUFFIX_BYTES {
+        return false
+    }
+    if p[0u64] == '/' || p[p.len() - 1u64] == '/' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < p.len() {
+        let c: u8 = p[i]
+        if c == 0u8 || c == '\\' || c == ':' {
+            return false
+        }
+        if c == '/' && i + 1u64 < p.len() && p[i + 1u64] == '/' {
+            return false
+        }
+        if c == '.' && i + 1u64 < p.len() && p[i + 1u64] == '.' {
+            let prev_sep: bool = i == 0u64 || p[i - 1u64] == '/'
+            let next_sep: bool = i + 2u64 == p.len() || p[i + 2u64] == '/'
+            if prev_sep && next_sep {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < s.len() {
+        if s[j] == 0u8 || s[j] == '\\' {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+/// Validates a `Data.read_data_resource` `(domain, id)` pair (`"namespace:path"`).
+@budget(max_heap_allocs: 0)
+pub fn data_read_args_valid(domain: u8, id: str) -> bool {
+    if domain > DATA_DOMAIN_CLIENT {
+        return false
+    }
+    let raw: [u8] = id
+    if raw.len() < 3u64 || raw.len() > DATA_RESOURCE_MAX_ID_BYTES {
+        return false
+    }
+    let colon: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c == 0u8 || c == '\\' {
+            return false
+        }
+        if c == ':' {
+            if colon != raw.len() {
+                return false
+            }
+            colon = i
+        }
+        i += 1u64
+    }
+    colon > 0u64 && colon + 1u64 < raw.len()
+}
+
+/// Encodes an `OP_DATA_LIST_RESOURCES` request payload (16-byte header + `dir_prefix` + `suffix`).
+pub fn encode_data_list_req(domain: u8, dir_prefix: str, suffix: str, offset: u32, max_bytes: u32) -> Vec<u8> {
+    if !data_list_args_valid(domain, dir_prefix, suffix) {
+        return Vec.new<u8>()
+    }
+    let p: [u8] = dir_prefix
+    let s: [u8] = suffix
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(DATA_LIST_REQ_HDR_BYTES + p.len() + s.len())
+    w.push_u8(domain)
+    w.push_u8(0u8)
+    w.push_u16_le(0u16)
+    w.push_u32_le(offset)
+    w.push_u32_le(max_bytes)
+    w.push_u16_le(p.len().to_u16())
+    w.push_u16_le(s.len().to_u16())
+    w.push_bytes(p)
+    w.push_bytes(s)
+    w.into_vec()
+}
+
+/// Encodes an `OP_DATA_READ_RESOURCE` request payload (16-byte header + `id`).
+pub fn encode_data_read_req(domain: u8, id: str, stack_index: u32, offset: u32, max_bytes: u32) -> Vec<u8> {
+    if !data_read_args_valid(domain, id) {
+        return Vec.new<u8>()
+    }
+    let raw: [u8] = id
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(DATA_READ_REQ_HDR_BYTES + raw.len())
+    w.push_u8(domain)
+    w.push_u8(0u8)
+    w.push_u16_le(raw.len().to_u16())
+    w.push_u32_le(stack_index)
+    w.push_u32_le(offset)
+    w.push_u32_le(max_bytes)
+    w.push_bytes(raw)
+    w.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Server-side entity tracking event (`MET1`, `EXT_HOOK_ID_ENTITY_TRACK = 3`)
+// ---------------------------------------------------------------------------
+
+/// Fixed little-endian byte size of one `MET1` entity tracking payload (`72` bytes).
+pub const ENTITY_TRACK_BYTES: u64 = wire.ENTITY_TRACK_BYTES
+
+/// Typed server-side event passed to `pub fn on_entity_track(ev: marrow.EntityTrackEvent)`.
+///
+/// Fired at the tail of `ServerEntity.addPairing(ServerPlayer)` (`started == true`, after
+/// vanilla sends the entity spawn packet) and `ServerEntity.removePairing(ServerPlayer)`
+/// (`started == false`).
+@derive(Copy)
+pub struct EntityTrackEvent {
+    /// `true` when the watcher started tracking `entity`; `false` when tracking stopped.
+    pub started: bool
+    /// Watching `ServerPlayer` entity ID (matches `Net.send_player` and `WorldRead.player_*`).
+    pub watcher_player_id: u32
+    /// Tracked entity handle (`ai.EntityId`, matching `WorldRead.entity_*` and `PlayerDeathEvent.attacker`).
+    pub entity: ai.EntityId
+    /// Dimension ID of the tracked entity (`0` Overworld, `-1` Nether, `1` End).
+    pub dim: i32
+    /// `xxh64("ns:path", 0)` of the tracked entity's `EntityType` registry key, or `0` if unregistered.
+    pub entity_type_hash: u64
+    /// Most-significant 64 bits of the tracked entity's UUID.
+    pub uuid_hi: u64
+    /// Least-significant 64 bits of the tracked entity's UUID.
+    pub uuid_lo: u64
+    /// World-space block-level position of the tracked entity (`f32` precision in `MET1`, widened to `Vec3d`).
+    pub pos: Vec3d
+    /// `true` when the tracked entity is a `LivingEntity`.
+    pub is_living: bool
+    /// `true` when the tracked entity is a `Player`.
+    pub is_player: bool
+}
+
+/// Returns `true` when every field of `a` and `b` matches.
+@budget(max_heap_allocs: 0)
+pub fn entity_track_event_eq(a: EntityTrackEvent, b: EntityTrackEvent) -> bool {
+    a.started == b.started
+        && a.watcher_player_id == b.watcher_player_id
+        && a.entity.bits == b.entity.bits
+        && a.dim == b.dim
+        && a.entity_type_hash == b.entity_type_hash
+        && a.uuid_hi == b.uuid_hi
+        && a.uuid_lo == b.uuid_lo
+        && a.pos.x == b.pos.x
+        && a.pos.y == b.pos.y
+        && a.pos.z == b.pos.z
+        && a.is_living == b.is_living
+        && a.is_player == b.is_player
+}
+
+/// Encodes an `EntityTrackEvent` into a 72-byte little-endian `MET1` v1 payload.
+///
+/// Layout: `magic: u32 (0), ver: u16 (4), kind: u16 (6), flags: u32 (8), dim: i32 (12),
+/// watcher_player_id: u32 (16), reserved: u32 (20), entity_bits: u64 (24),
+/// entity_type_hash: u64 (32), uuid_hi: u64 (40), uuid_lo: u64 (48),
+/// x: f32 (56), y: f32 (60), z: f32 (64), reserved2: u32 (68)`.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_track_event(mut dst: [u8], ev: EntityTrackEvent) -> bool {
+    if dst.len() < wire.ENTITY_TRACK_BYTES {
+        return false
+    }
+    if !ev.pos.x.is_finite() || !ev.pos.y.is_finite() || !ev.pos.z.is_finite() {
+        return false
+    }
+    let kind: u16 = if ev.started { wire.ENTITY_TRACK_KIND_START } else { wire.ENTITY_TRACK_KIND_STOP }
+    let flags: u32 = (if ev.is_living { wire.ENTITY_TRACK_FLAG_LIVING } else { 0u32 })
+        | (if ev.is_player { wire.ENTITY_TRACK_FLAG_PLAYER } else { 0u32 })
+    wire.put_u32_le(mut dst, 0u64, wire.ENTITY_TRACK_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.ENTITY_TRACK_VERSION)
+    wire.put_u16_le(mut dst, 6u64, kind)
+    wire.put_u32_le(mut dst, 8u64, flags)
+    wire.put_i32_le(mut dst, 12u64, ev.dim)
+    wire.put_u32_le(mut dst, 16u64, ev.watcher_player_id)
+    wire.put_u32_le(mut dst, 20u64, 0u32)
+    wire.put_u64_le(mut dst, 24u64, ev.entity.bits)
+    wire.put_u64_le(mut dst, 32u64, ev.entity_type_hash)
+    wire.put_u64_le(mut dst, 40u64, ev.uuid_hi)
+    wire.put_u64_le(mut dst, 48u64, ev.uuid_lo)
+    wire.put_f32_le(mut dst, 56u64, ev.pos.x.to_f32())
+    wire.put_f32_le(mut dst, 60u64, ev.pos.y.to_f32())
+    wire.put_f32_le(mut dst, 64u64, ev.pos.z.to_f32())
+    wire.put_u32_le(mut dst, 68u64, 0u32)
+    true
+}
+
+/// Decodes and validates a 72-byte little-endian `MET1` v1 `EntityTrackEvent`.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_track_event(src: [u8]) -> Option<EntityTrackEvent> {
+    if src.len() < wire.ENTITY_TRACK_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(src, 0u64) != wire.ENTITY_TRACK_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.ENTITY_TRACK_VERSION
+    {
+        return .None
+    }
+    let kind: u16 = wire.get_u16_le(src, 6u64)
+    if kind != wire.ENTITY_TRACK_KIND_START && kind != wire.ENTITY_TRACK_KIND_STOP {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 8u64)
+    if (flags & (~wire.ENTITY_TRACK_FLAG_MASK)) != 0u32 {
+        return .None
+    }
+    if wire.get_u32_le(src, 20u64) != 0u32 || wire.get_u32_le(src, 68u64) != 0u32 {
+        return .None
+    }
+    let x: f32 = wire.get_f32_le(src, 56u64)
+    let y: f32 = wire.get_f32_le(src, 60u64)
+    let z: f32 = wire.get_f32_le(src, 64u64)
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return .None
+    }
+    .Some(EntityTrackEvent {
+        started: kind == wire.ENTITY_TRACK_KIND_START
+        watcher_player_id: wire.get_u32_le(src, 16u64)
+        entity: ai.EntityId { bits: wire.get_u64_le(src, 24u64) }
+        dim: wire.get_i32_le(src, 12u64)
+        entity_type_hash: wire.get_u64_le(src, 32u64)
+        uuid_hi: wire.get_u64_le(src, 40u64)
+        uuid_lo: wire.get_u64_le(src, 48u64)
+        pos: Vec3d { x: x.to_f64(), y: y.to_f64(), z: z.to_f64() }
+        is_living: (flags & wire.ENTITY_TRACK_FLAG_LIVING) != 0u32
+        is_player: (flags & wire.ENTITY_TRACK_FLAG_PLAYER) != 0u32
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_entity_track` runs.
+@budget(max_heap_allocs: 0)
+pub fn entity_track_event_context(ev: EntityTrackEvent) -> EventContext {
+    let bx: i32 = pl_floor_i32(ev.pos.x)
+    let by: i32 = pl_floor_i32(ev.pos.y)
+    let bz: i32 = pl_floor_i32(ev.pos.z)
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_ENTITY_TRACK.to_u16()
+    ctx.flags = (if ev.is_living { wire.ENTITY_TRACK_FLAG_LIVING } else { 0u32 })
+        | (if ev.is_player { wire.ENTITY_TRACK_FLAG_PLAYER } else { 0u32 })
+    ctx.dim = ev.dim
+    ctx.x = bx
+    ctx.y = by
+    ctx.z = bz
+    ctx.cx = pl_floor_div16(bx)
+    ctx.cz = pl_floor_div16(bz)
+    ctx.player_id = ev.watcher_player_id
+    ctx.block_hash = ev.entity_type_hash
+    ctx
+}
+
+/// Sets `SimState.current_event` for an entity tracking start/stop event and returns `ev`
+/// ready to pass to `on_entity_track(ev)`.
+pub fn sim_entity_track(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    ev: EntityTrackEvent,
+) -> EntityTrackEvent {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.current_event = entity_track_event_context(ev)
+    })
+    ev
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic SimHost state for `Core.service_*` and `Data.*_data_resource*`
+// ---------------------------------------------------------------------------
+
+/// One canned response registered for a simulated `(service_hash, op)` pair in `SimHost`.
+pub struct SimServiceReply {
+    /// Target `service_hash`.
+    pub service_hash: u64
+    /// Target `op` code (`0xFFFF` matches any `op` when no exact match exists if `wildcard_op` is `true`).
+    pub op: u16
+    /// When `true`, matches any `op` if no exact `(service_hash, op)` entry is registered.
+    pub wildcard_op: bool
+    /// Optional forced negative error status (`0` means return `bytes`).
+    pub err_status: i64
+    /// Canned response bytes returned by `Core.service_call`.
+    pub bytes: Vec<u8>
+}
+
+/// One recorded `Core.service_call` or `Core.service_emit` invocation in `SimHost`.
+pub struct SimServiceCallRecord {
+    /// `true` for `Core.service_emit`, `false` for `Core.service_call`.
+    pub is_emit: bool
+    /// Target `service_hash` or `topic_hash`.
+    pub hash: u64
+    /// Opcode passed by the caller.
+    pub op: u16
+    /// Copy of the request payload bytes.
+    pub req: Vec<u8>
+}
+
+/// One canned subscriber reply returned by `Core.service_emit` in `SimHost`.
+pub struct SimTopicReply {
+    /// Target `topic_hash`.
+    pub topic_hash: u64
+    /// Simulated subscriber slot ID written into the `SERVICE_EMIT_FRAME_HDR_BYTES` header.
+    pub subscriber_slot: u32
+    /// Target `op` code (ignored when `wildcard_op` is `true`).
+    pub op: u16
+    /// When `true`, matches any `op`.
+    pub wildcard_op: bool
+    /// Reply bytes (empty replies are omitted from the output buffer, matching live runtime).
+    pub bytes: Vec<u8>
+}
+
+/// One simulated stacked data/client resource (`domain`, `"ns:path"`, bottom-to-top layers).
+pub struct SimDataResource {
+    /// `DATA_DOMAIN_SERVER` (`0`) or `DATA_DOMAIN_CLIENT` (`1`).
+    pub domain: u8
+    /// Canonical `"namespace:path"` identifier.
+    pub id: str
+    /// Stacked resource layers ordered bottom-to-top (index `0` is lowest precedence).
+    pub layers: Vec<Vec<u8>>
+}
+
+/// Deterministic in-memory `SimHost` state for cross-mod IPC and stacked data resources.
+pub struct SimServiceBusState {
+    /// Registered simulated service hashes (reported as `true` by `Core.service_exists`).
+    pub services: Vec<u64>
+    /// Canned `Core.service_call` replies.
+    pub replies: Vec<SimServiceReply>
+    /// Topics subscribed by the mod under test via `Core.service_subscribe`.
+    pub subscribed_topics: Vec<u64>
+    /// Canned `Core.service_emit` subscriber replies in deterministic emission order.
+    pub topic_replies: Vec<SimTopicReply>
+    /// Recorded `Core.service_call` and `Core.service_emit` calls in order.
+    pub calls: Vec<SimServiceCallRecord>
+    /// Simulated monotonic `Data.data_revision()` counter.
+    pub data_revision: u64
+    /// Simulated stacked resources for `Data.list_data_resources` and `Data.read_data_resource`.
+    pub resources: Vec<SimDataResource>
+}
+
+/// Returns an empty `SimServiceBusState`.
+pub fn sim_service_bus_state_new() -> SimServiceBusState {
+    SimServiceBusState {
+        services: Vec.new<u64>()
+        replies: Vec.new<SimServiceReply>()
+        subscribed_topics: Vec.new<u64>()
+        topic_replies: Vec.new<SimTopicReply>()
+        calls: Vec.new<SimServiceCallRecord>()
+        data_revision: 0u64
+        resources: Vec.new<SimDataResource>()
+    }
+}
+
+priv fn sbs_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Registers a simulated service provider and optional canned reply for `(svc_hash, op)` on `SimHost`.
+pub fn sim_register_service_reply(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    svc_hash: u64,
+    op: u16,
+    reply: [u8],
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        let copy: Vec<u8> = sbs_clone_bytes(reply)
+        if !st.service_bus.services.contains(svc_hash) {
+            st.service_bus.services.push(svc_hash)
+        }
+        let i: u64 = 0u64
+        while i < st.service_bus.replies.len() {
+            if st.service_bus.replies[i].service_hash == svc_hash
+                && !st.service_bus.replies[i].wildcard_op
+                && st.service_bus.replies[i].op == op
+            {
+                st.service_bus.replies[i].err_status = 0i64
+                st.service_bus.replies[i].bytes = move copy
+                return
+            }
+            i += 1u64
+        }
+        st.service_bus.replies.push(SimServiceReply {
+            service_hash: svc_hash
+            op: op
+            wildcard_op: false
+            err_status: 0i64
+            bytes: move copy
+        })
+    })
+}
+
+/// Registers a simulated service error status (such as `SERVICE_ERR_TRAPPED`) for `(svc_hash, op)`.
+pub fn sim_register_service_error(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    svc_hash: u64,
+    op: u16,
+    err_status: i64,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        if !st.service_bus.services.contains(svc_hash) {
+            st.service_bus.services.push(svc_hash)
+        }
+        let i: u64 = 0u64
+        while i < st.service_bus.replies.len() {
+            if st.service_bus.replies[i].service_hash == svc_hash
+                && !st.service_bus.replies[i].wildcard_op
+                && st.service_bus.replies[i].op == op
+            {
+                st.service_bus.replies[i].err_status = err_status
+                st.service_bus.replies[i].bytes.clear()
+                return
+            }
+            i += 1u64
+        }
+        st.service_bus.replies.push(SimServiceReply {
+            service_hash: svc_hash
+            op: op
+            wildcard_op: false
+            err_status: err_status
+            bytes: Vec.new<u8>()
+        })
+    })
+}
+
+/// Appends a canned subscriber reply for `Core.service_emit(topic_hash, op, ...)` on `SimHost`.
+pub fn sim_add_topic_reply(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    topic_hash: u64,
+    subscriber_slot: u32,
+    op: u16,
+    reply: [u8],
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.service_bus.topic_replies.push(SimTopicReply {
+            topic_hash: topic_hash
+            subscriber_slot: subscriber_slot
+            op: op
+            wildcard_op: false
+            bytes: sbs_clone_bytes(reply)
+        })
+    })
+}
+
+/// Sets the simulated `Data.data_revision()` counter on `SimHost`.
+pub fn sim_set_data_revision(s: std.sync.Shared<std.sync.Mutex<SimState>>, rev: u64) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.service_bus.data_revision = rev
+    })
+}
+
+/// Appends one resource layer (bottom-to-top) for `(domain, id)` on `SimHost` and bumps `data_revision` if `0`.
+pub fn sim_push_data_resource(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    domain: u8,
+    id: str,
+    bytes: [u8],
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        let copy: Vec<u8> = sbs_clone_bytes(bytes)
+        if st.service_bus.data_revision == 0u64 {
+            st.service_bus.data_revision = 1u64
+        }
+        let i: u64 = 0u64
+        while i < st.service_bus.resources.len() {
+            if st.service_bus.resources[i].domain == domain && st.service_bus.resources[i].id == id {
+                st.service_bus.resources[i].layers.push(move copy)
+                return
+            }
+            i += 1u64
+        }
+        let layers: Vec<Vec<u8>> = [move copy]
+        st.service_bus.resources.push(SimDataResource {
+            domain: domain
+            id: id.clone()
+            layers: move layers
+        })
+    })
+}
+
+/// Executes `Core.service_call` against a locked `SimState`.
+pub fn sim_service_call_locked(mut st: SimState, svc_hash: u64, op: u16, req: [u8], mut out: [u8]) -> i64 {
+    if svc_hash == 0u64 || req.len() > SERVICE_MAX_IO_BYTES {
+        return SERVICE_ERR_BAD_ARG
+    }
+    st.service_bus.calls.push(SimServiceCallRecord {
+        is_emit: false
+        hash: svc_hash
+        op: op
+        req: sbs_clone_bytes(req)
+    })
+    if !st.service_bus.services.contains(svc_hash) {
+        return SERVICE_ERR_NOT_FOUND
+    }
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.service_bus.replies.len() {
+        if st.service_bus.replies[i].service_hash == svc_hash {
+            if !st.service_bus.replies[i].wildcard_op && st.service_bus.replies[i].op == op {
+                found = .Some(i)
+                break
+            }
+            if st.service_bus.replies[i].wildcard_op && found.is_none() {
+                found = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    let .Some(idx) = found else {
+        return 0i64
+    }
+    let err: i64 = st.service_bus.replies[idx].err_status
+    if err < 0i64 {
+        return err
+    }
+    let rlen: u64 = st.service_bus.replies[idx].bytes.len()
+    if rlen > SERVICE_MAX_IO_BYTES || rlen > out.len() {
+        if out.len() >= 4u64 {
+            let need: u32 = if rlen > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { rlen.to_u32() }
+            wire.put_u32_le(mut out, 0u64, need)
+        }
+        return SERVICE_ERR_TOO_SMALL
+    }
+    let k: u64 = 0u64
+    while k < rlen {
+        out[k] = st.service_bus.replies[idx].bytes[k]
+        k += 1u64
+    }
+    rlen.to_i64()
+}
+
+/// Executes `Core.service_subscribe` against a locked `SimState`.
+pub fn sim_service_subscribe_locked(mut st: SimState, topic_hash: u64, enable: bool) -> bool {
+    if topic_hash == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.service_bus.subscribed_topics.len() {
+        if st.service_bus.subscribed_topics[i] == topic_hash {
+            if !enable {
+                let last: u64 = st.service_bus.subscribed_topics.len() - 1u64
+                let popped: Option<u64> = try { .Some(st.service_bus.subscribed_topics.pop()?) } catch { std.NotFound { .. } => .None }
+                if popped is .Some(tail) && i < last {
+                    st.service_bus.subscribed_topics[i] = tail
+                }
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if !enable {
+        return true
+    }
+    if st.service_bus.subscribed_topics.len() >= SERVICE_MAX_TOPICS_PER_SLOT.to_u64() {
+        return false
+    }
+    st.service_bus.subscribed_topics.push(topic_hash)
+    true
+}
+
+/// Executes `Core.service_emit` against a locked `SimState`.
+pub fn sim_service_emit_locked(mut st: SimState, topic_hash: u64, op: u16, payload: [u8], mut out: [u8]) -> i64 {
+    if topic_hash == 0u64 || payload.len() > SERVICE_MAX_IO_BYTES {
+        return SERVICE_ERR_BAD_ARG
+    }
+    st.service_bus.calls.push(SimServiceCallRecord {
+        is_emit: true
+        hash: topic_hash
+        op: op
+        req: sbs_clone_bytes(payload)
+    })
+    let total: u64 = 0u64
+    let overflow: bool = false
+    let i: u64 = 0u64
+    while i < st.service_bus.topic_replies.len() {
+        let tr_match: bool = st.service_bus.topic_replies[i].topic_hash == topic_hash
+            && (st.service_bus.topic_replies[i].wildcard_op || st.service_bus.topic_replies[i].op == op)
+        if tr_match {
+            let rlen: u64 = st.service_bus.topic_replies[i].bytes.len()
+            if rlen > 0u64 {
+                let frame_len: u64 = SERVICE_EMIT_FRAME_HDR_BYTES + rlen
+                if !overflow && total <= out.len() && frame_len <= out.len() - total && total + frame_len <= SERVICE_MAX_IO_BYTES {
+                    wire.put_u32_le(mut out, total, st.service_bus.topic_replies[i].subscriber_slot)
+                    wire.put_u32_le(mut out, total + 4u64, rlen.to_u32())
+                    let k: u64 = 0u64
+                    while k < rlen {
+                        out[total + SERVICE_EMIT_FRAME_HDR_BYTES + k] = st.service_bus.topic_replies[i].bytes[k]
+                        k += 1u64
+                    }
+                } else {
+                    overflow = true
+                }
+                total = std.u64.saturating_add(total, frame_len)
+            }
+        }
+        i += 1u64
+    }
+    if overflow {
+        if out.len() >= 4u64 {
+            let need: u32 = if total > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { total.to_u32() }
+            wire.put_u32_le(mut out, 0u64, need)
+        }
+        return SERVICE_ERR_TOO_SMALL
+    }
+    total.to_i64()
+}
+
+/// Executes `Data.list_data_resources` against a locked `SimState`.
+pub fn sim_list_data_resources_locked(st: SimState, domain: u8, dir_prefix: str, suffix: str, mut out: [u8]) -> i64 {
+    if !data_list_args_valid(domain, dir_prefix, suffix) {
+        return DATA_RES_ERR_NOT_FOUND
+    }
+    let matched: Vec<str> = Vec.new<str>()
+    let depths: Vec<u64> = Vec.new<u64>()
+    let pfx: str = "${dir_prefix}/"
+    let i: u64 = 0u64
+    while i < st.service_bus.resources.len() {
+        if st.service_bus.resources[i].domain == domain && st.service_bus.resources[i].layers.len() > 0u64 {
+            let id: str = st.service_bus.resources[i].id
+            let colon_opt: Option<u64> = try { .Some(id.find(":")?) } catch { std.NotFound { .. } => .None }
+            if colon_opt is .Some(ci) {
+                let path: str = id[(ci + 1u64)..id.len()]
+                if path.starts_with(pfx) && path.ends_with(suffix) {
+                    matched.push(id.clone())
+                    depths.push(st.service_bus.resources[i].layers.len())
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Deterministic insertion sort by identifier string.
+    let a: u64 = 1u64
+    while a < matched.len() {
+        let j: u64 = a
+        while j > 0u64 && matched[j] < matched[j - 1u64] {
+            let tmp_s: str = matched[j].clone()
+            matched[j] = matched[j - 1u64].clone()
+            matched[j - 1u64] = move tmp_s
+            let tmp_d: u64 = depths[j]
+            depths[j] = depths[j - 1u64]
+            depths[j - 1u64] = tmp_d
+            j -= 1u64
+        }
+        a += 1u64
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < matched.len() {
+        buf.push_str(matched[k])
+        buf.push_byte('\t')
+        buf.push_u64(depths[k])
+        buf.push_byte('\n')
+        k += 1u64
+    }
+    let raw: [u8] = buf.view_of()
+    let copy_n: u64 = if raw.len() < out.len() { raw.len() } else { out.len() }
+    let ci2: u64 = 0u64
+    while ci2 < copy_n {
+        out[ci2] = raw[ci2]
+        ci2 += 1u64
+    }
+    raw.len().to_i64()
+}
+
+/// Executes `Data.read_data_resource` against a locked `SimState`.
+pub fn sim_read_data_resource_locked(st: SimState, domain: u8, id: str, stack_index: u32, mut out: [u8]) -> i64 {
+    if !data_read_args_valid(domain, id) {
+        return DATA_RES_ERR_NOT_FOUND
+    }
+    let i: u64 = 0u64
+    while i < st.service_bus.resources.len() {
+        if st.service_bus.resources[i].domain == domain && st.service_bus.resources[i].id == id {
+            let si: u64 = stack_index.to_u64()
+            if si >= st.service_bus.resources[i].layers.len() {
+                return DATA_RES_ERR_NOT_FOUND
+            }
+            let raw: [u8] = st.service_bus.resources[i].layers[si].view_of()
+            if raw.len() > DATA_RESOURCE_MAX_BYTES {
+                return DATA_RES_ERR_OVERSIZED
+            }
+            let copy_n: u64 = if raw.len() < out.len() { raw.len() } else { out.len() }
+            let k: u64 = 0u64
+            while k < copy_n {
+                out[k] = raw[k]
+                k += 1u64
+            }
+            return raw.len().to_i64()
+        }
+        i += 1u64
+    }
+    DATA_RES_ERR_NOT_FOUND
+}

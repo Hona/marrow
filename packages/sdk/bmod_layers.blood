@@ -1731,6 +1731,85 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
         }
         decode_event_hit(out[0u64..n])
     }
+    fn service_exists(service_hash: u64) -> bool {
+        if service_hash == 0u64 || !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, service_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_SERVICE_EXISTS, req)
+    }
+    fn service_call(service_hash: u64, op: u16, req: [u8], mut out: [u8]) -> i64 {
+        bmod_call_service_io(ctx, OP_CORE_SERVICE_CALL, service_hash, op, req, mut out)
+    }
+    fn service_subscribe(topic_hash: u64, enable: bool) -> bool {
+        if topic_hash == 0u64 || !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return false
+        }
+        let req: [u8; 9] = [0u8; 9]
+        wire.put_u64_le(mut req, 0u64, topic_hash)
+        req[8u64] = if enable { 1u8 } else { 0u8 }
+        bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_SERVICE_SUBSCRIBE, req)
+    }
+    fn service_emit(topic_hash: u64, op: u16, payload: [u8], mut out: [u8]) -> i64 {
+        bmod_call_service_io(ctx, OP_CORE_SERVICE_EMIT, topic_hash, op, payload, mut out)
+    }
+}
+
+priv fn bmod_call_service_io(
+    ctx: VtableCallCtx,
+    vtable_op: u32,
+    hash: u64,
+    op: u16,
+    req: [u8],
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_CORE) || hash == 0u64 || req.len() > SERVICE_MAX_IO_BYTES {
+        return SERVICE_ERR_BAD_ARG
+    }
+    let want_out: u64 = if out.len() > SERVICE_MAX_IO_BYTES { SERVICE_MAX_IO_BYTES } else { out.len() }
+    let in_total: u64 = SERVICE_CALL_REQ_HDR_BYTES + req.len()
+    let out_total: u64 = SERVICE_CALL_RESP_HDR_BYTES + want_out
+    let req_buf: Vec<u8> = Vec.filled<u8>(in_total, 0u8)
+    let rv: [u8] = req_buf.view_of_mut()
+    if !encode_service_call_req_hdr(mut rv, hash, op, req.len().to_u32()) {
+        return SERVICE_ERR_BAD_ARG
+    }
+    let i: u64 = 0u64
+    while i < req.len() {
+        rv[SERVICE_CALL_REQ_HDR_BYTES + i] = req[i]
+        i += 1u64
+    }
+    let resp_buf: Vec<u8> = Vec.filled<u8>(out_total, 0u8)
+    let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_CORE, vtable_op, req_buf.view_of(), mut resp_buf.view_of_mut()) else {
+        return SERVICE_ERR_BAD_ARG
+    }
+    let rsv: [u8] = resp_buf.view_of()
+    if used < SERVICE_CALL_RESP_HDR_BYTES {
+        return SERVICE_ERR_BAD_ARG
+    }
+    let .Some((status, total_len, copy_n_u32)) = decode_service_call_resp_hdr(rsv[0u64..used]) else {
+        return SERVICE_ERR_BAD_ARG
+    }
+    if status == SERVICE_ERR_TOO_SMALL {
+        if out.len() >= 4u64 {
+            wire.put_u32_le(mut out, 0u64, total_len)
+        }
+        return SERVICE_ERR_TOO_SMALL
+    }
+    if status < 0i64 {
+        return status
+    }
+    let copy_n: u64 = copy_n_u32.to_u64()
+    if copy_n != status.to_u64() || copy_n > used - SERVICE_CALL_RESP_HDR_BYTES || copy_n > out.len() {
+        return SERVICE_ERR_BAD_ARG
+    }
+    let k: u64 = 0u64
+    while k < copy_n {
+        out[k] = rsv[SERVICE_CALL_RESP_HDR_BYTES + k]
+        k += 1u64
+    }
+    status
 }
 
 @budget(max_heap_allocs: 0)
@@ -7688,6 +7767,122 @@ pub layer BmodDataLayer(ctx: VtableCallCtx): Data needs { VtableInvoker } {
         if kind >= TAG_KIND_COUNT || entry_hash == 0u64 { return REGISTRY_IDS_ERR_NOT_FOUND }
         bmod_call_tag_lines_chunked(ctx, OP_DATA_ENTRY_TAGS, kind, entry_hash, mut out)
     }
+    fn data_revision() -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_DATA) {
+            return 0u64
+        }
+        let empty: [u8; 0] = []
+        let resp: [u8; 8] = [0u8; 8]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_REVISION, empty, mut resp) else {
+            return 0u64
+        }
+        if n != 8u64 { 0u64 } else { wire.get_u64_le(resp, 0u64) }
+    }
+    fn list_data_resources(domain: u8, dir_prefix: str, suffix: str, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_DATA) || !data_list_args_valid(domain, dir_prefix, suffix) {
+            return DATA_RES_ERR_NOT_FOUND
+        }
+        let r1: i64 = bmod_data_res_chunk_once(ctx, true, domain, dir_prefix, suffix, 0u32, mut out)
+        if r1 == DATA_RES_ERR_CHANGED {
+            bmod_data_res_chunk_once(ctx, true, domain, dir_prefix, suffix, 0u32, mut out)
+        } else {
+            r1
+        }
+    }
+    fn read_data_resource(domain: u8, id: str, stack_index: u32, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_DATA) || !data_read_args_valid(domain, id) {
+            return DATA_RES_ERR_NOT_FOUND
+        }
+        let r1: i64 = bmod_data_res_chunk_once(ctx, false, domain, id, "", stack_index, mut out)
+        if r1 == DATA_RES_ERR_CHANGED {
+            bmod_data_res_chunk_once(ctx, false, domain, id, "", stack_index, mut out)
+        } else {
+            r1
+        }
+    }
+}
+
+priv fn bmod_data_res_chunk_once(
+    ctx: VtableCallCtx,
+    is_list: bool,
+    domain: u8,
+    a: str,
+    b: str,
+    stack_index: u32,
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    let chunk_cap: u64 = if out.len() == 0u64 {
+        0u64
+    } else if out.len() < DATA_RES_MAX_CHUNK_BYTES {
+        out.len()
+    } else {
+        DATA_RES_MAX_CHUNK_BYTES
+    }
+    let resp_buf: Vec<u8> = Vec.filled<u8>(DATA_RES_RESP_HDR_BYTES + chunk_cap, 0u8)
+    let copied: u64 = 0u64
+    let expected_total: i64 = 0i64
+    let expected_stamp: u64 = 0u64
+    let target: u64 = out.len()
+    let first: bool = true
+    let op: u32 = if is_list { OP_DATA_LIST_RESOURCES } else { OP_DATA_READ_RESOURCE }
+    while first || copied < target {
+        if copied > std.u32.MAX.to_u64() {
+            return DATA_RES_ERR_NOT_FOUND
+        }
+        let rem: u64 = target - copied
+        let want: u64 = if rem < chunk_cap { rem } else { chunk_cap }
+        let req: Vec<u8> = if is_list {
+            encode_data_list_req(domain, a, b, copied.to_u32(), want.to_u32())
+        } else {
+            encode_data_read_req(domain, a, stack_index, copied.to_u32(), want.to_u32())
+        }
+        if req.len() == 0u64 {
+            return DATA_RES_ERR_NOT_FOUND
+        }
+        let rcap: u64 = DATA_RES_RESP_HDR_BYTES + want
+        let rv: [u8] = resp_buf.view_of_mut()
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, op, req.view_of(), mut rv[0u64..rcap]) else {
+            return DATA_RES_ERR_NOT_FOUND
+        }
+        if used < DATA_RES_RESP_HDR_BYTES {
+            return DATA_RES_ERR_NOT_FOUND
+        }
+        let status: i64 = wire.get_i64_le(rv, 0u64)
+        let stamp: u64 = wire.get_u64_le(rv, 8u64)
+        let clen: u64 = wire.get_u32_le(rv, 16u64).to_u64()
+        if status < 0i64 {
+            if first {
+                return if status == DATA_RES_ERR_OVERSIZED { DATA_RES_ERR_OVERSIZED } else { DATA_RES_ERR_NOT_FOUND }
+            }
+            return DATA_RES_ERR_CHANGED
+        }
+        if clen > used - DATA_RES_RESP_HDR_BYTES || clen > want {
+            return DATA_RES_ERR_NOT_FOUND
+        }
+        let total_u: u64 = status.to_u64()
+        if first {
+            expected_total = status
+            expected_stamp = stamp
+            target = if total_u < out.len() { total_u } else { out.len() }
+            first = false
+        } else if status != expected_total || stamp != expected_stamp {
+            return DATA_RES_ERR_CHANGED
+        }
+        if clen > target - copied {
+            return DATA_RES_ERR_NOT_FOUND
+        }
+        if clen > 0u64 {
+            let k: u64 = 0u64
+            while k < clen {
+                out[copied + k] = rv[DATA_RES_RESP_HDR_BYTES + k]
+                k += 1u64
+            }
+            copied += clen
+        } else if copied < target {
+            return DATA_RES_ERR_NOT_FOUND
+        }
+    }
+    expected_total
 }
 
 priv fn bmod_call_tag_name(ctx: VtableCallCtx, kind: u8, tag_hash: u64, mut out: [u8]) -> i64 needs { VtableInvoker } {

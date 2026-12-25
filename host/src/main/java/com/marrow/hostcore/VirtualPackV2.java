@@ -132,6 +132,8 @@ public final class VirtualPackV2 {
 
     private static final String PFX_ASSETS = "assets/";
     private static final String PFX_DATA = "data/";
+    private static final String PFX_DATA_LAYERS = "marrow_layers/";
+    private static final int MAX_EXTRA_DATA_LAYERS = 255;
     private static final String PFX_TEX_ITEMS = "textures/items/";
     private static final String PFX_TEX_BLOCKS = "textures/blocks/";
     private static final String PFX_TEX_ITEM = "textures/item/";
@@ -2589,6 +2591,87 @@ public final class VirtualPackV2 {
         return legacyTextureHitExists(target, true);
     }
 
+    private static int parseExtraDataLayerIndex(String key, int start, int end) {
+        if (end <= start || end - start > 3) {
+            return -1;
+        }
+        int v = 0;
+        for (int i = start; i < end; i++) {
+            char c = key.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+            v = v * 10 + (c - '0');
+        }
+        return v;
+    }
+
+    private static List<Map<String, String[]>> freezeExtraDataLayers(
+        Map<Integer, Map<String, TreeSet<String>>> maps,
+        int maxLayer
+    ) {
+        if (maps == null || maxLayer <= 0) {
+            return Collections.emptyList();
+        }
+        List<Map<String, String[]>> out = new ArrayList<Map<String, String[]>>(maxLayer);
+        for (int layer = 1; layer <= maxLayer; layer++) {
+            Map<String, TreeSet<String>> lm = maps.get(Integer.valueOf(layer));
+            out.add(lm == null || lm.isEmpty() ? Collections.<String, String[]>emptyMap() : freezePathMap(lm));
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    /** Returns the highest 1-based extra stacked {@code SERVER_DATA} layer index ({@code 0} when none). */
+    public int extraDataLayerCount() {
+        return ensureIndex().extraDataLayers.size();
+    }
+
+    /** Returns the namespaces present in 1-based extra stacked {@code SERVER_DATA} {@code layer}. */
+    public Set<String> getExtraDataLayerNamespaces(int layer) {
+        List<Map<String, String[]>> layers = ensureIndex().extraDataLayers;
+        if (layer < 1 || layer > layers.size()) {
+            return Collections.emptySet();
+        }
+        return layers.get(layer - 1).keySet();
+    }
+
+    /** Returns sorted relative paths matching {@code prefix} in 1-based extra {@code SERVER_DATA} {@code layer}. */
+    public List<String> listExtraDataLayerPaths(int layer, String namespace, String prefix) {
+        if (namespace == null || prefix == null) {
+            return Collections.emptyList();
+        }
+        List<Map<String, String[]>> layers = ensureIndex().extraDataLayers;
+        if (layer < 1 || layer > layers.size()) {
+            return Collections.emptyList();
+        }
+        String[] paths = layers.get(layer - 1).get(namespace);
+        if (paths == null || paths.length == 0) {
+            return Collections.emptyList();
+        }
+        String norm = prefix.isEmpty() || prefix.endsWith("/") ? prefix : prefix + "/";
+        List<String> out = new ArrayList<String>();
+        for (int i = 0; i < paths.length; i++) {
+            String p = paths[i];
+            if (norm.isEmpty() || p.startsWith(norm) || p.equals(prefix)) {
+                out.add(p);
+            }
+        }
+        return out;
+    }
+
+    /** Reads a resource from 1-based extra stacked {@code SERVER_DATA} {@code layer}, or {@code null}. */
+    public byte[] getExtraDataLayerResource(int layer, String namespace, String path) {
+        if (layer < 1 || layer > MAX_EXTRA_DATA_LAYERS || !isSafeNamespace(namespace) || !isSafePath(path)) {
+            return null;
+        }
+        String canon = PFX_DATA + namespace + "/" + path;
+        byte[] raw = getRaw(PFX_DATA_LAYERS + layer + "/" + canon);
+        if (raw == null || !isSafeVanillaServerData(canon, raw, this.mcVersion)) {
+            return null;
+        }
+        return raw;
+    }
+
     /** Returns the number of malformed/unsafe VFS path entries skipped while building the index. */
     public int skippedInvalidEntryCount() {
         return ensureIndex().skippedInvalidEntries;
@@ -2783,6 +2866,8 @@ public final class VirtualPackV2 {
             int deferredAdvancement = 0;
             int deferredLoot = 0;
             boolean allowCustomEnchantments = isModernMcVersion(mcVersion);
+            Map<Integer, Map<String, TreeSet<String>>> extraDataLayerMaps = null;
+            int maxExtraDataLayer = 0;
             Set<String> knownItemIds = null;
             Set<String> knownItemNamespaces = null;
             Set<String> knownBlockIds = null;
@@ -2868,6 +2953,39 @@ public final class VirtualPackV2 {
                         addPath(clientMap, ns, rel);
                         if (!hasModelFallbacks && rel.startsWith(PFX_MODELS_FALLBACK)) {
                             hasModelFallbacks = true;
+                        }
+                    } else if (key.startsWith(PFX_DATA_LAYERS)) {
+                        int slash = key.indexOf('/', PFX_DATA_LAYERS.length());
+                        if (slash <= PFX_DATA_LAYERS.length() || !key.startsWith(PFX_DATA, slash + 1)) {
+                            skipped++;
+                            continue;
+                        }
+                        int layer = parseExtraDataLayerIndex(key, PFX_DATA_LAYERS.length(), slash);
+                        if (layer < 1 || layer > MAX_EXTRA_DATA_LAYERS) {
+                            skipped++;
+                            continue;
+                        }
+                        int dataStart = slash + 1;
+                        int sep = key.indexOf('/', dataStart + PFX_DATA.length());
+                        if (sep <= dataStart + PFX_DATA.length() || sep + 1 >= key.length()) {
+                            skipped++;
+                            continue;
+                        }
+                        String ns = key.substring(dataStart + PFX_DATA.length(), sep);
+                        String rel = key.substring(sep + 1);
+                        if (!isSafeNamespace(ns) || !isSafePath(rel)
+                            || isUnconditionallyExcludedServerData(ns, rel)
+                            || isNonMinecraftRegistryData(ns, rel, allowCustomEnchantments, mcVersion, regDirs264)) {
+                            continue;
+                        }
+                        if (extraDataLayerMaps == null) {
+                            extraDataLayerMaps = new HashMap<Integer, Map<String, TreeSet<String>>>();
+                        }
+                        Map<String, TreeSet<String>> lm = extraDataLayerMaps.computeIfAbsent(
+                            Integer.valueOf(layer), k -> new HashMap<String, TreeSet<String>>());
+                        addPath(lm, ns, rel);
+                        if (layer > maxExtraDataLayer) {
+                            maxExtraDataLayer = layer;
                         }
                     } else if (key.startsWith(PFX_DATA)) {
                         int sep = key.indexOf('/', PFX_DATA.length());
@@ -3624,7 +3742,8 @@ public final class VirtualPackV2 {
                     : Collections.unmodifiableMap(synthesizedClientAssets),
                 skipped,
                 deferredTotal,
-                mergedBlocksAtlas
+                mergedBlocksAtlas,
+                freezeExtraDataLayers(extraDataLayerMaps, maxExtraDataLayer)
             );
             indexSnapshot = built;
         }
@@ -14731,6 +14850,7 @@ public final class VirtualPackV2 {
         final int skippedInvalidEntries;
         final int deferredServerDataEntries;
         final byte[] mergedBlocksAtlas;
+        final List<Map<String, String[]>> extraDataLayers;
 
         IndexSnapshot(
             PublishedSlots published,
@@ -14744,7 +14864,8 @@ public final class VirtualPackV2 {
             Map<String, byte[]> synthesizedClientAssets,
             int skippedInvalidEntries,
             int deferredServerDataEntries,
-            byte[] mergedBlocksAtlas
+            byte[] mergedBlocksAtlas,
+            List<Map<String, String[]>> extraDataLayers
         ) {
             this.published = published;
             this.slots = published.slots;
@@ -14760,6 +14881,7 @@ public final class VirtualPackV2 {
             this.skippedInvalidEntries = skippedInvalidEntries;
             this.deferredServerDataEntries = deferredServerDataEntries;
             this.mergedBlocksAtlas = mergedBlocksAtlas;
+            this.extraDataLayers = extraDataLayers;
         }
     }
 

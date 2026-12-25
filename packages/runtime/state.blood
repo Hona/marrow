@@ -465,6 +465,18 @@ pub shareable extern service RtC {
     fn mrt_slot_lock(slot: u32) -> i32 = "mrt_slot_lock"
     /// Releases the per-logical-slot hook mutex for `slot` (`0..255`).
     fn mrt_slot_unlock(slot: u32) = "mrt_slot_unlock"
+    /// Pushes `target_slot` onto the calling thread's IPC call stack; returns `0` on cycle or depth `> 4`.
+    fn mrt_ipc_push(caller_slot: u32, target_slot: u32) -> i32 = "mrt_ipc_push"
+    /// Pops `target_slot` from the calling thread's IPC call stack.
+    fn mrt_ipc_pop(target_slot: u32) = "mrt_ipc_pop"
+    /// Returns `1` when `slot` is currently on the calling thread's IPC call stack.
+    fn mrt_ipc_contains(slot: u32) -> i32 = "mrt_ipc_contains"
+    /// Returns the calling thread's current nested IPC call depth (`0..4`).
+    fn mrt_ipc_depth() -> u32 = "mrt_ipc_depth"
+    /// Acquires `g_mrt_slot_locks[slot]` for nested IPC while `g_mrt_lock` is free (cycle-safe, bounded).
+    fn mrt_slot_lock_ipc(slot: u32) -> i32 = "mrt_slot_lock_ipc"
+    /// Releases `g_mrt_slot_locks[slot]` acquired by `mrt_slot_lock_ipc`.
+    fn mrt_slot_unlock_ipc(slot: u32) = "mrt_slot_unlock_ipc"
     /// Reads the domain ID currently mounted in `HostBridge` (`0` client, `1` server).
     fn mrt_mounted_domain_get() -> u32 = "mrt_mounted_domain_get"
     /// Records the domain ID currently mounted in `HostBridge` (caller holds `g_mrt_lock`).
@@ -1147,6 +1159,10 @@ pub struct HostBridge {
     pub item_comp: Option<std.Box<ItemCompBridgeState>>
     /// Lazily boxed bounded cache of host-probed empty filtered container slot verdicts (`BLD-042` stack hygiene).
     pub port_filter: Option<std.Box<PortFilterCache>>
+    /// Lazily boxed cross-mod synchronous service/IPC and topic bus state (`BLD-042` stack hygiene).
+    pub service_bus: Option<std.Box<ServiceBusState>>
+    /// Monotonic server datapack revision counter (`Data.data_revision`, bumped on load and `/reload`).
+    pub data_revision: u64
     /// Latest server tick counter synced from `wire.HF_SERVER_TICK` (returned by `OP_CORE_TICK` on server hooks).
     pub server_tick: u64
     /// Cached `SLOT_SIM_SINK` (`12`) handle while `sim_cmd_mode != SIM_CMD_LIVE` (`0` in live mode),
@@ -2017,6 +2033,8 @@ pub fn HostBridge.new() -> HostBridge {
         world_query: .None,
         item_comp: .None,
         port_filter: .None,
+        service_bus: .None,
+        data_revision: 0u64,
         server_tick: 0u64,
         sim_sink_handle: 0u64,
         sim_cmd_mode: SIM_CMD_LIVE,

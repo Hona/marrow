@@ -272,6 +272,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final Mc264StackSerializer stackSerializer;
     private final Mc264ItemComponents itemComponents;
     private final Mc264TooltipBridge tooltipBridge;
+    private final Mc264DataResources dataResources;
     private static final int PATCH_META_CACHE_MAX = 2048;
     private static final int FAILED_PATCH_CACHE_MAX = 128;
     private final Object patchMetaCacheLock = new Object();
@@ -832,6 +833,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.bulkNet = new Mc264BulkNet(this.runtime);
         this.lossyNet = new Mc264LossyNet(this.runtime, this.bulkNet);
         this.worldQuery = new Mc264WorldQuery(this.runtime);
+        this.dataResources = new Mc264DataResources(
+            () -> {
+                MinecraftServer s = this.server;
+                return s != null ? s.getResourceManager() : null;
+            },
+            this.runtime.isDedicatedServer() ? null : Mc264Adapter::clientResourceManagerOrNull
+        );
         this.stackSerializer = new Mc264StackSerializer(
             this::resolveRegistryAccess,
             this::resolveItemByHash,
@@ -995,7 +1003,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (tooltipBridge != null) {
             tooltipBridge.install();
         }
-        runtime.setHostQueryHandler(itemComponents);
+        runtime.setHostQueryHandler((op, in, out) ->
+            (op == com.marrow.hostcore.HostQueryCodec.OP_DATA_LIST_RESOURCES
+                || op == com.marrow.hostcore.HostQueryCodec.OP_DATA_READ_RESOURCE)
+                ? dataResources.handle(op, in, out)
+                : itemComponents.handle(op, in, out));
         runtime.setHeldStackMetaResolver(obj ->
             obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
         runtime.setServerCommandListener(this);
@@ -6848,6 +6860,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         registered += registerLoadedSounds(sounds);
         registered += registerLoadedParticles(runtime.particleDefs());
         registered += playerOps.registerCustomStats(runtime.customStatDefs());
+        registered += playerOps.registerGameRules(runtime.gameRuleDefs());
         playerOps.refreshAlwaysEatEffects(runtime.effectDefs());
         McntDefs.CreativeTabDef[] tabs = runtime.creativeTabDefs();
         nextTabDefId = Math.max(nextTabDefId, tabs.length);
@@ -11910,12 +11923,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Map<Long, long[]> biomes = access != null
             ? access.lookup(Registries.BIOME).map(r -> Mc264BlockOps.collectRegistryTags(r, tagNames)).orElse(null)
             : null;
+        Map<Long, long[]> enchantments = access != null
+            ? access.lookup(Registries.ENCHANTMENT).map(Mc264Adapter::collectRegistryTags).orElse(null)
+            : null;
         int total = blocks.size() + items.size() + fluids.size() + entities.size()
-            + (biomes != null ? biomes.size() : 0);
+            + (biomes != null ? biomes.size() : 0)
+            + (enchantments != null ? enchantments.size() : 0);
         if (total == 0) {
             return false;
         }
-        byte[] mtag = HostCoreRuntime.encodeMtagV1Named(blocks, items, fluids, entities, biomes, tagNames);
+        Map<Long, Map<Long, long[]>> custom = (enchantments != null && !enchantments.isEmpty())
+            ? Map.of(Long.valueOf(Xxh64.hash("minecraft:enchantment")), enchantments)
+            : null;
+        byte[] mtag = HostCoreRuntime.encodeMtagV1Named(blocks, items, fluids, entities, biomes, tagNames, custom);
         return runtime.publishVanillaTagsMtag(mtag);
     }
 
@@ -12411,6 +12431,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     ad.lastDynamicRecipesManager = rm;
                     ad.lastServerResourceManager = resMgr;
                     ad.dynamicRegistryIdsDirty = true;
+                    long rev = ad.dataResources.bumpServerRevision();
+                    ad.runtime.publishDataRevision(rev);
                 }
                 ad.publishDynamicRegistryIdsIfNeeded(srv.registryAccess(), true);
             }
@@ -13877,7 +13899,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return null;
         }
         if (block instanceof MarrowBlockBases.MarrowBlockRef) {
-            return null;
+            // Vanilla ServerPlayerGameMode.useItemOn skips BlockState.useItemOn when sneaking
+            // with a non-empty hand. Forward sneak-RMB with vanilla items here; MarrowItem and
+            // MarrowBlockItem already dispatch HOOK_ITEM_ACTION from their own useOn().
+            boolean hasAnyHandItem = !player.getMainHandItem().isEmpty() || !player.getOffhandItem().isEmpty();
+            boolean heldIsMarrow = stack != null
+                && (stack.getItem() instanceof MarrowItem || stack.getItem() instanceof MarrowBlockItem);
+            if (!player.isSecondaryUseActive() || !hasAnyHandItem || heldIsMarrow) {
+                return null;
+            }
         }
         if (ad.runtime.isEntityMirrorActive()) {
             ad.streamJoinedPlayer(player);
@@ -13941,6 +13971,37 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (ad.runtime.consumeHandledItemUseOn(player.getId(), hand.ordinal(), gameTime)) {
             return InteractionResult.PASS;
+        }
+        if ((ad.runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) != 0L
+            && stack != null && !stack.isEmpty()
+            && !(stack.getItem() instanceof MarrowItem)
+            && !(stack.getItem() instanceof MarrowBlockItem)
+            && !player.isSpectator()
+            && !player.getCooldowns().isOnCooldown(stack)) {
+            Identifier itemId = BuiltInRegistries.ITEM.getKey(stack.getItem());
+            if (itemId != null) {
+                refreshActingPlayer(player);
+                BlockPos pos = player.blockPosition();
+                boolean handled = ad.runtime.dispatchItemAction(
+                    player.getId(),
+                    dimensionId(sl),
+                    pos.getX(), pos.getY(), pos.getZ(),
+                    -1, 0, hand.ordinal(),
+                    player.isShiftKeyDown(),
+                    Xxh64.hash(itemId.toString()),
+                    stack.getCount(),
+                    stack,
+                    true,
+                    player.isCreative()
+                );
+                if (handled) {
+                    if (hand == InteractionHand.MAIN_HAND) {
+                        ad.runtime.recordSuppressedOffhandUse(player.getId(), gameTime);
+                    }
+                    player.inventoryMenu.sendAllDataToRemote();
+                    return InteractionResult.SUCCESS_SERVER;
+                }
+            }
         }
         return null;
     }
@@ -14055,6 +14116,51 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      * {@link #onServerPlayerDie(ServerPlayer)} and before {@code dropAllDeathLoot}. Dispatches the
      * {@code .PlayerDeath} extended hook when any mod subscribes to extended hooks.
      */
+    private static net.minecraft.server.packs.resources.ResourceManager clientResourceManagerOrNull() {
+        Minecraft mc = Minecraft.getInstance();
+        return mc != null ? mc.getResourceManager() : null;
+    }
+
+    /** Tail hook on {@code ServerEntity.addPairing(ServerPlayer)}. */
+    public static void onEntityTrackStart(ServerLevel level, Entity entity, ServerPlayer watcher) {
+        dispatchEntityTrack(true, level, entity, watcher);
+    }
+
+    /** Tail hook on {@code ServerEntity.removePairing(ServerPlayer)}. */
+    public static void onEntityTrackStop(ServerLevel level, Entity entity, ServerPlayer watcher) {
+        dispatchEntityTrack(false, level, entity, watcher);
+    }
+
+    private static void dispatchEntityTrack(boolean started, ServerLevel level, Entity entity, ServerPlayer watcher) {
+        Mc264Adapter ad = active;
+        if (ad == null || entity == null || watcher == null || !ad.runtime.hasActiveExtHooks()) {
+            return;
+        }
+        Identifier typeId = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
+        long typeHash = typeId != null ? Xxh64.hash(typeId.toString()) : 0L;
+        java.util.UUID uuid = entity.getUUID();
+        int flags = 0;
+        if (entity instanceof LivingEntity) {
+            flags |= HostCoreRuntime.ENTITY_TRACK_FLAG_LIVING;
+        }
+        if (entity instanceof Player) {
+            flags |= HostCoreRuntime.ENTITY_TRACK_FLAG_PLAYER;
+        }
+        ad.runtime.dispatchEntityTrack(
+            started,
+            watcher.getId(),
+            liveEntityId(entity.getId()),
+            level != null ? dimensionId(level) : 0,
+            typeHash,
+            uuid != null ? uuid.getMostSignificantBits() : 0L,
+            uuid != null ? uuid.getLeastSignificantBits() : 0L,
+            entity.getX(),
+            entity.getY(),
+            entity.getZ(),
+            flags
+        );
+    }
+
     public static void onPlayerDeath(ServerPlayer player, DamageSource source) {
         Mc264Adapter ad = active;
         if (ad == null || player == null) {

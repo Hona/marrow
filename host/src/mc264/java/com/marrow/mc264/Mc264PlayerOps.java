@@ -142,6 +142,66 @@ public final class Mc264PlayerOps {
         return count;
     }
 
+    /** Registers loaded {@code MGRL} custom game rules into {@code BuiltInRegistries.GAME_RULE} before freeze. */
+    int registerGameRules(McntDefs.GameRuleDef[] defs) {
+        if (defs == null || defs.length == 0) {
+            return 0;
+        }
+        int count = 0;
+        for (McntDefs.GameRuleDef rd : defs) {
+            Identifier parsed = Identifier.tryParse(rd.id());
+            if (parsed == null) {
+                runtime.diagnostics().warn("MCNT_GAMERULE_ID", "Skipping invalid custom game rule ID: " + rd.id());
+                continue;
+            }
+            if (BuiltInRegistries.GAME_RULE.containsKey(parsed)) {
+                continue;
+            }
+            net.minecraft.world.level.gamerules.GameRuleCategory cat = switch (rd.category()) {
+                case McntDefs.GAME_RULE_CAT_PLAYER -> net.minecraft.world.level.gamerules.GameRuleCategory.PLAYER;
+                case McntDefs.GAME_RULE_CAT_MOBS -> net.minecraft.world.level.gamerules.GameRuleCategory.MOBS;
+                case McntDefs.GAME_RULE_CAT_SPAWNING -> net.minecraft.world.level.gamerules.GameRuleCategory.SPAWNING;
+                case McntDefs.GAME_RULE_CAT_DROPS -> net.minecraft.world.level.gamerules.GameRuleCategory.DROPS;
+                case McntDefs.GAME_RULE_CAT_UPDATES -> net.minecraft.world.level.gamerules.GameRuleCategory.UPDATES;
+                case McntDefs.GAME_RULE_CAT_CHAT -> net.minecraft.world.level.gamerules.GameRuleCategory.CHAT;
+                default -> net.minecraft.world.level.gamerules.GameRuleCategory.MISC;
+            };
+            if (rd.kind() == McntDefs.GAME_RULE_KIND_BOOL) {
+                GameRule<Boolean> rule = new GameRule<>(
+                    cat,
+                    net.minecraft.world.level.gamerules.GameRuleType.BOOL,
+                    net.minecraft.commands.arguments.BooleanArgument.INSTANCE,
+                    GameRuleTypeVisitor::visitBoolean,
+                    com.mojang.serialization.Codec.BOOL,
+                    b -> Boolean.TRUE.equals(b) ? 1 : 0,
+                    Boolean.valueOf(rd.defaultValue() != 0),
+                    net.minecraft.world.flag.FeatureFlagSet.of()
+                );
+                Registry.register(BuiltInRegistries.GAME_RULE, parsed, rule);
+                count++;
+            } else if (rd.kind() == McntDefs.GAME_RULE_KIND_INT) {
+                net.minecraft.advancements.predicates.MinMaxBounds.Bounds<Integer> bounds =
+                    net.minecraft.advancements.predicates.MinMaxBounds.Bounds.between(
+                        Integer.valueOf(rd.minValue()),
+                        Integer.valueOf(rd.maxValue())
+                    );
+                GameRule<Integer> rule = new GameRule<>(
+                    cat,
+                    net.minecraft.world.level.gamerules.GameRuleType.INT,
+                    new net.minecraft.commands.arguments.IntegerArgument(bounds),
+                    GameRuleTypeVisitor::visitInteger,
+                    net.minecraft.util.ExtraCodecs.inRange(com.mojang.serialization.Codec.INT, bounds.asRange()),
+                    Integer::intValue,
+                    Integer.valueOf(rd.defaultValue()),
+                    net.minecraft.world.flag.FeatureFlagSet.of()
+                );
+                Registry.register(BuiltInRegistries.GAME_RULE, parsed, rule);
+                count++;
+            }
+        }
+        return count;
+    }
+
     /** Rebuilds the zero-tax set of {@code EffectDef} IDs carrying {@link McntDefs#EFF_FLAG_ALLOW_ALWAYS_EAT}. */
     void refreshAlwaysEatEffects(McntDefs.EffectDef[] defs) {
         if (defs == null || defs.length == 0) {

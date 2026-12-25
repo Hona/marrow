@@ -590,6 +590,20 @@ final class Mc264ItemDetails {
         if (stack.has(DataComponents.BLOCK_ENTITY_DATA)) {
             flags |= ItemDetailsCodec.FLAG_HAS_BLOCK_ENTITY_DATA;
         }
+        if (stack.has(DataComponents.GLIDER)) {
+            flags |= ItemDetailsCodec.FLAG_GLIDER;
+        }
+        if (stack.has(DataComponents.DEATH_PROTECTION)) {
+            flags |= ItemDetailsCodec.FLAG_DEATH_PROTECTION;
+        }
+        if (net.minecraft.world.item.enchantment.EnchantmentHelper.has(
+                stack, net.minecraft.world.item.enchantment.EnchantmentEffectComponents.PREVENT_ARMOR_CHANGE)) {
+            flags |= ItemDetailsCodec.FLAG_PREVENT_ARMOR_CHANGE;
+        }
+        if (net.minecraft.world.item.enchantment.EnchantmentHelper.has(
+                stack, net.minecraft.world.item.enchantment.EnchantmentEffectComponents.PREVENT_EQUIPMENT_DROP)) {
+            flags |= ItemDetailsCodec.FLAG_PREVENT_EQUIPMENT_DROP;
+        }
         Holder<BlockTransformer> transformer = stack.get(DataComponents.BLOCK_TRANSFORMER);
         if (transformer != null) {
             if (transformer.is(BlockTransformers.SHOVEL)) {

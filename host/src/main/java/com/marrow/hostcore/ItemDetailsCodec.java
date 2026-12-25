@@ -83,8 +83,16 @@ public final class ItemDetailsCodec {
     public static final int FLAG_TRANSFORMER_HOE = 1 << 15;
     /** {@code ItemDetails.flags} bit 16: {@code BLOCK_TRANSFORMER} matches {@code BlockTransformers.HONEYCOMB}. */
     public static final int FLAG_TRANSFORMER_HONEYCOMB = 1 << 16;
+    /** {@code ItemDetails.flags} bit 17: stack carries {@code DataComponents.GLIDER}. */
+    public static final int FLAG_GLIDER = 1 << 17;
+    /** {@code ItemDetails.flags} bit 18: stack carries {@code DataComponents.DEATH_PROTECTION}. */
+    public static final int FLAG_DEATH_PROTECTION = 1 << 18;
+    /** {@code ItemDetails.flags} bit 19: stack carries an enchantment with {@code PREVENT_ARMOR_CHANGE}. */
+    public static final int FLAG_PREVENT_ARMOR_CHANGE = 1 << 19;
+    /** {@code ItemDetails.flags} bit 20: stack carries an enchantment with {@code PREVENT_EQUIPMENT_DROP}. */
+    public static final int FLAG_PREVENT_EQUIPMENT_DROP = 1 << 20;
     /** Bitmask of all defined {@code FLAG_*} bits (including {@link #FLAG_EQUIP_SLOT_MASK}). */
-    public static final int FLAG_MASK = 0x0001_FFFF;
+    public static final int FLAG_MASK = 0x001F_FFFF;
 
     /** Maximum enchantments encoded per stack ({@code 64}). */
     public static final int MAX_ENCHANTMENTS = 64;

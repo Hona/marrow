@@ -60,8 +60,16 @@ pub const ITEM_FLAG_TRANSFORMER_AXE: u32 = 1u32 << 14u32
 pub const ITEM_FLAG_TRANSFORMER_HOE: u32 = 1u32 << 15u32
 /// `MirroredItemDetails.flags` bit 16: `DataComponents.BLOCK_TRANSFORMER` matches `BlockTransformers.HONEYCOMB`.
 pub const ITEM_FLAG_TRANSFORMER_HONEYCOMB: u32 = 1u32 << 16u32
+/// `MirroredItemDetails.flags` bit 17: stack carries `DataComponents.GLIDER`.
+pub const ITEM_FLAG_GLIDER: u32 = 1u32 << 17u32
+/// `MirroredItemDetails.flags` bit 18: stack carries `DataComponents.DEATH_PROTECTION`.
+pub const ITEM_FLAG_DEATH_PROTECTION: u32 = 1u32 << 18u32
+/// `MirroredItemDetails.flags` bit 19: stack carries an enchantment with `PREVENT_ARMOR_CHANGE`.
+pub const ITEM_FLAG_PREVENT_ARMOR_CHANGE: u32 = 1u32 << 19u32
+/// `MirroredItemDetails.flags` bit 20: stack carries an enchantment with `PREVENT_EQUIPMENT_DROP`.
+pub const ITEM_FLAG_PREVENT_EQUIPMENT_DROP: u32 = 1u32 << 20u32
 /// Bitmask of all valid `ITEM_FLAG_*` bits (including `ITEM_FLAG_EQUIP_SLOT_MASK`).
-pub const ITEM_FLAG_MASK: u32 = 0x0001_FFFFu32
+pub const ITEM_FLAG_MASK: u32 = 0x001F_FFFFu32
 
 /// Text selector: effective hover/display name (`index == 0`).
 pub const ITEM_TEXT_DISPLAY_NAME: u8 = 0u8

@@ -96,7 +96,7 @@ public final class McntExtensionsTest {
             WorldEventGate.EV_FLAG_CAN_HARVEST);
         check((place & WorldEventGate.EV_FLAG_CAN_HARVEST) == 0, "CAN_HARVEST stripped on PLACE");
 
-        check(ItemDetailsCodec.FLAG_MASK == 0x0001_FFFF, "ItemDetails FLAG_MASK=0x1FFFF");
+        check(ItemDetailsCodec.FLAG_MASK == 0x001F_FFFF, "ItemDetails FLAG_MASK=0x1FFFFF");
         byte[] sum = new byte[ItemDetailsCodec.SUMMARY_BYTES];
         int inFlags = ItemDetailsCodec.FLAG_GLINT
             | (ItemDetailsCodec.EQUIP_HEAD << ItemDetailsCodec.FLAG_EQUIP_SLOT_SHIFT)
