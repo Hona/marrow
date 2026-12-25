@@ -10,6 +10,7 @@ import {
   derivePermissionsFromCaps,
   LOOK_TONEMAP_LABELS,
   LOOK_TONEMAPS,
+  MAX_MOD_CATEGORIES,
   mediaMiniThumb,
   mediaThumb,
   MOD_BY_ID,
@@ -139,6 +140,7 @@ function SubmitModForm() {
   const [mc, setMc] = useState(CATALOG_MC_VERSION);
   const [side, setSide] = useState<RegistryModSide>("both");
   const [category, setCategory] = useState<ModCategory>("tech");
+  const [extraCategories, setExtraCategories] = useState<ModCategory[]>([]);
   const [license, setLicense] = useState("MIT");
   const [imageUrl, setImageUrl] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
@@ -189,7 +191,10 @@ function SubmitModForm() {
         if (m.repo.trim()) {
           setRepoUrl((prev) => (prev.trim() ? prev : m.repo.trim()));
         }
-        if (m.kind === "Library") setCategory("library");
+        if (m.kind === "Library") {
+          setCategory("library");
+          setExtraCategories((prev) => prev.filter((c) => c !== "library"));
+        }
       }
     } catch {
       if (seq !== dropSeqRef.current) return;
@@ -287,6 +292,7 @@ function SubmitModForm() {
         name: name.trim() || "My Mod",
         summary: summary.trim() || "Short description of what this mod does.",
         category,
+        ...(extraCategories.length > 0 ? { categories: [category, ...extraCategories] } : {}),
         owners: [owner],
         author: owner,
         official: false,
@@ -328,6 +334,7 @@ function SubmitModForm() {
     name,
     summary,
     category,
+    extraCategories,
     license,
     side,
     repoUrl,
@@ -512,7 +519,11 @@ function SubmitModForm() {
               id="mod-cat"
               className="mc-select"
               value={category}
-              onChange={(e) => setCategory(e.target.value as ModCategory)}
+              onChange={(e) => {
+                const next = e.target.value as ModCategory;
+                setCategory(next);
+                setExtraCategories((prev) => prev.filter((c) => c !== next));
+              }}
             >
               {MOD_CATEGORIES.map((cat) => (
                 <option key={cat} value={cat}>
@@ -535,6 +546,40 @@ function SubmitModForm() {
                 </option>
               ))}
             </select>
+          </div>
+        </div>
+
+        <div className="wb-field">
+          <div className="wb-label-row">
+            <span className="wb-label">Extra categories (optional)</span>
+            <span className="wb-hint tnum">
+              {extraCategories.length}/{MAX_MOD_CATEGORIES - 1}
+            </span>
+          </div>
+          <div className="cat-tag-group" role="group" aria-label="Extra categories">
+            {MOD_CATEGORIES.filter((cat) => cat !== category).map((cat) => {
+              const selected = extraCategories.includes(cat);
+              const atLimit = !selected && extraCategories.length >= MAX_MOD_CATEGORIES - 1;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  className="mc-tag-btn"
+                  aria-pressed={selected}
+                  disabled={atLimit}
+                  onClick={() =>
+                    setExtraCategories((prev) => {
+                      if (prev.includes(cat)) return prev.filter((c) => c !== cat);
+                      if (prev.length >= MAX_MOD_CATEGORIES - 1) return prev;
+                      const next = new Set([...prev, cat]);
+                      return MOD_CATEGORIES.filter((c) => c !== category && next.has(c));
+                    })
+                  }
+                >
+                  {MOD_CATEGORY_LABELS[cat]}
+                </button>
+              );
+            })}
           </div>
         </div>
 

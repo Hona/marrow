@@ -11,6 +11,9 @@ export const MOD_CATEGORIES = [
 
 export type ModCategory = (typeof MOD_CATEGORIES)[number];
 
+/** Matches MAX_CATEGORIES in MarrowMC/registry scripts/validate.ts. */
+export const MAX_MOD_CATEGORIES = 4;
+
 export const MOD_CATEGORY_LABELS: Record<ModCategory, string> = {
   tech: "Tech",
   visuals: "Visuals",
@@ -21,6 +24,111 @@ export const MOD_CATEGORY_LABELS: Record<ModCategory, string> = {
   decoration: "Decoration",
   library: "Library",
 };
+
+export function isModCategory(value: unknown): value is ModCategory {
+  return typeof value === "string" && Object.hasOwn(MOD_CATEGORY_LABELS, value);
+}
+
+/**
+ * Normalizes a mod's category list with the primary category first,
+ * deduplicated and restricted to known MOD_CATEGORIES.
+ */
+export function normalizeModCategories(primary: unknown, extra?: unknown): ModCategory[] {
+  const first: ModCategory = isModCategory(primary) ? primary : "utility";
+  const out: ModCategory[] = [first];
+  if (Array.isArray(extra)) {
+    for (const item of extra) {
+      if (isModCategory(item) && !out.includes(item)) {
+        out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+function compareVersionPartsDesc(a: string, b: string): number {
+  const pa = a.split(/[.-]/);
+  const pb = b.split(/[.-]/);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const sa = pa[i] ?? "0";
+    const sb = pb[i] ?? "0";
+    const na = /^\d+$/.test(sa) ? Number(sa) : NaN;
+    const nb = /^\d+$/.test(sb) ? Number(sb) : NaN;
+    if (!Number.isNaN(na) && !Number.isNaN(nb)) {
+      if (na !== nb) return nb - na;
+    } else if (sa !== sb) {
+      return sa < sb ? 1 : -1;
+    }
+  }
+  return pb.length - pa.length;
+}
+
+/** Sorts Minecraft version strings newest-first (releases before prereleases). */
+export function compareMcVersionsDesc(a: string, b: string): number {
+  if (a === b) return 0;
+  const dashA = a.indexOf("-");
+  const dashB = b.indexOf("-");
+  const coreA = dashA >= 0 ? a.slice(0, dashA) : a;
+  const coreB = dashB >= 0 ? b.slice(0, dashB) : b;
+  const coreCmp = compareVersionPartsDesc(coreA, coreB);
+  if (coreCmp !== 0) return coreCmp;
+  const preA = dashA >= 0 ? a.slice(dashA + 1) : "";
+  const preB = dashB >= 0 ? b.slice(dashB + 1) : "";
+  if (!preA && preB) return -1;
+  if (preA && !preB) return 1;
+  const preCmp = compareVersionPartsDesc(preA, preB);
+  if (preCmp !== 0) return preCmp;
+  return a < b ? 1 : -1;
+}
+
+/**
+ * Derives a deduplicated, newest-first list of Minecraft versions from
+ * non-yanked release entries, falling back to fallbackMc when none exist.
+ */
+export function deriveModMcVersions(
+  versions: readonly unknown[] | undefined,
+  fallbackMc?: unknown
+): string[] {
+  const seen = new Set<string>();
+  if (Array.isArray(versions)) {
+    for (const entry of versions) {
+      if (!entry || typeof entry !== "object") continue;
+      const v = entry as { yanked?: unknown; mc?: unknown };
+      if (v.yanked) continue;
+      if (typeof v.mc === "string") {
+        const trimmed = v.mc.trim();
+        if (trimmed) seen.add(trimmed);
+      }
+    }
+  }
+  if (seen.size === 0 && typeof fallbackMc === "string" && fallbackMc.trim()) {
+    return [fallbackMc.trim()];
+  }
+  return [...seen].sort(compareMcVersionsDesc);
+}
+
+/**
+ * Resolves a mod's supported Minecraft versions from an explicit mc_versions
+ * feed array, falling back to non-yanked versions[].mc and then fallbackMc.
+ */
+export function resolveModMcVersions(
+  explicit: unknown,
+  versions: readonly unknown[] | undefined,
+  fallbackMc?: unknown
+): string[] {
+  if (Array.isArray(explicit)) {
+    const seen = new Set<string>();
+    for (const item of explicit) {
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (trimmed) seen.add(trimmed);
+      }
+    }
+    if (seen.size > 0) return [...seen].sort(compareMcVersionsDesc);
+  }
+  return deriveModMcVersions(versions, fallbackMc);
+}
 
 export type RegistryModSide = "both" | "client" | "server";
 export type ModSide = "Client & server" | "Client only" | "Server only";
@@ -63,6 +171,10 @@ export interface CatalogMod {
   summary: string;
   category: ModCategory;
   categoryLabel: string;
+  /** All category tags for this mod, with the primary category first. */
+  categories: readonly ModCategory[];
+  /** Display labels matching categories in order. */
+  categoryLabels: readonly string[];
   author: string;
   official: boolean;
   /** Present for unofficial ports of permissive upstream mods. */
@@ -76,6 +188,8 @@ export interface CatalogMod {
   side: ModSide;
   version: string;
   mc: string;
+  /** Distinct supported Minecraft versions across non-yanked releases, newest-first. */
+  mcVersions: readonly string[];
   repoUrl: string;
   /** Declared Marrow capability names from the latest non-yanked version, when present. */
   caps?: readonly string[];
@@ -209,12 +323,15 @@ export const SEED_MODS: readonly CatalogMod[] = [
     summary: "Native HDR shader engine with 14 Signature Shaders, 30 classic presets, and a live B drawer.",
     category: "visuals",
     categoryLabel: "Visuals",
+    categories: ["visuals"],
+    categoryLabels: ["Visuals"],
     author: "MarrowMC",
     official: true,
     license: "MIT",
     side: "Client only",
     version: "0.0.3",
     mc: CATALOG_MC_VERSION,
+    mcVersions: [CATALOG_MC_VERSION],
     repoUrl: "https://github.com/MarrowMC/bloodstream",
     permissions: ["Graphics & effects", "Keyboard & mouse input", "On-screen UI", "Save mod data"],
     needsPcAccess: false,
@@ -321,6 +438,8 @@ export const SEED_MODS: readonly CatalogMod[] = [
     summary: "Route items, fluids, energy, and redstone through compact laser nodes.",
     category: "tech",
     categoryLabel: "Tech",
+    categories: ["tech"],
+    categoryLabels: ["Tech"],
     author: "MarrowMC",
     official: true,
     upstream: {
@@ -333,6 +452,7 @@ export const SEED_MODS: readonly CatalogMod[] = [
     side: "Client & server",
     version: "0.0.1",
     mc: CATALOG_MC_VERSION,
+    mcVersions: [CATALOG_MC_VERSION],
     repoUrl: "https://github.com/MarrowMC/laserio",
     permissions: ["Machines & blocks", "Read & edit world", "Graphics & beams", "On-screen UI", "Multiplayer sync"],
     needsPcAccess: false,
@@ -394,6 +514,8 @@ export const SEED_MODS: readonly CatalogMod[] = [
     summary: "Ore processing, factories, generators, and multiblock reactors.",
     category: "tech",
     categoryLabel: "Tech",
+    categories: ["tech"],
+    categoryLabels: ["Tech"],
     author: "MarrowMC",
     official: true,
     upstream: {
@@ -406,6 +528,7 @@ export const SEED_MODS: readonly CatalogMod[] = [
     side: "Client & server",
     version: "0.0.1",
     mc: CATALOG_MC_VERSION,
+    mcVersions: [CATALOG_MC_VERSION],
     repoUrl: "https://github.com/MarrowMC/mekanism",
     permissions: ["Machines & blocks", "Read & edit world", "Graphics & models", "On-screen UI", "Multiplayer sync"],
     needsPcAccess: false,
@@ -462,6 +585,8 @@ export const SEED_MODS: readonly CatalogMod[] = [
     summary: "Bundled conduits, alloy smelters, and compact automation machines.",
     category: "tech",
     categoryLabel: "Tech",
+    categories: ["tech"],
+    categoryLabels: ["Tech"],
     author: "MarrowMC",
     official: true,
     upstream: {
@@ -474,6 +599,7 @@ export const SEED_MODS: readonly CatalogMod[] = [
     side: "Client & server",
     version: "0.0.1",
     mc: CATALOG_MC_VERSION,
+    mcVersions: [CATALOG_MC_VERSION],
     repoUrl: "https://github.com/MarrowMC/enderio",
     permissions: ["Machines & blocks", "Read & edit world", "Graphics & models", "On-screen UI", "Multiplayer sync"],
     needsPcAccess: false,
@@ -525,6 +651,8 @@ export const SEED_MODS: readonly CatalogMod[] = [
     summary: "One searchable digital network for all your items and fluids.",
     category: "tech",
     categoryLabel: "Tech",
+    categories: ["tech"],
+    categoryLabels: ["Tech"],
     author: "MarrowMC",
     official: true,
     upstream: {
@@ -537,6 +665,7 @@ export const SEED_MODS: readonly CatalogMod[] = [
     side: "Client & server",
     version: "0.0.1",
     mc: CATALOG_MC_VERSION,
+    mcVersions: [CATALOG_MC_VERSION],
     repoUrl: "https://github.com/MarrowMC/refinedstorage",
     permissions: ["Machines & blocks", "Read & edit world", "On-screen UI", "Multiplayer sync"],
     needsPcAccess: false,
@@ -588,6 +717,8 @@ export const SEED_MODS: readonly CatalogMod[] = [
     summary: "Look up every item, recipe, and use right beside your inventory.",
     category: "utility",
     categoryLabel: "Utility",
+    categories: ["utility"],
+    categoryLabels: ["Utility"],
     author: "MarrowMC",
     official: true,
     upstream: {
@@ -600,6 +731,7 @@ export const SEED_MODS: readonly CatalogMod[] = [
     side: "Client & server",
     version: "0.0.1",
     mc: CATALOG_MC_VERSION,
+    mcVersions: [CATALOG_MC_VERSION],
     repoUrl: "https://github.com/MarrowMC/jei",
     permissions: ["On-screen UI", "Keyboard shortcuts", "Read recipes"],
     needsPcAccess: false,
@@ -646,12 +778,15 @@ export const SEED_MODS: readonly CatalogMod[] = [
     summary: "Marrow's 11-module performance suite for Minecraft 26.4.1 on Vulkan and Metal 3, keeping vanilla visuals intact.",
     category: "utility",
     categoryLabel: "Utility",
+    categories: ["utility"],
+    categoryLabels: ["Utility"],
     author: "MarrowMC",
     official: true,
     license: "MIT",
     side: "Client & server",
     version: "0.0.2",
     mc: CATALOG_MC_VERSION,
+    mcVersions: [CATALOG_MC_VERSION],
     repoUrl: "https://github.com/MarrowMC/vessel",
     permissions: [
       "World generation",
@@ -713,12 +848,15 @@ export const SEED_MODS: readonly CatalogMod[] = [
     summary: "Shared library for in-game field guides, catalogs, and mod add-ons.",
     category: "library",
     categoryLabel: "Library",
+    categories: ["library"],
+    categoryLabels: ["Library"],
     author: "MarrowMC",
     official: true,
     license: "MIT",
     side: "Client & server",
     version: "0.0.1",
     mc: CATALOG_MC_VERSION,
+    mcVersions: [CATALOG_MC_VERSION],
     repoUrl: "https://github.com/MarrowMC/echo",
     permissions: ["On-screen UI", "Read pack data"],
     needsPcAccess: false,

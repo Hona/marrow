@@ -17,7 +17,9 @@ import { join, resolve } from "node:path";
 import {
   BLOODSTREAM_SIGNATURE_SINCE,
   CATALOG_MC_VERSION,
+  deriveModMcVersions,
   MOD_CATEGORIES,
+  normalizeModCategories,
   SEED_MODS,
   SEED_PACKS,
   SEED_SHADERS,
@@ -198,7 +200,48 @@ if (process.argv.includes("--self-test")) {
     writeFileSync(join(regIn, "mods", "demo.json"), JSON.stringify(sampleMod), "utf8");
     writeFileSync(join(regIn, "mods", "voice.json"), JSON.stringify(voiceMod), "utf8");
     writeFileSync(join(regIn, "mods", "legacy.json"), JSON.stringify(legacyMod), "utf8");
+    const multiMod = {
+      schema: 1,
+      id: "multi",
+      name: "Multi",
+      summary: "Multi-category and multi-version test entry.",
+      category: "utility",
+      categories: ["tech", "utility", "tech"],
+      owners: ["alice"],
+      author: "Alice",
+      official: false,
+      license: "MIT",
+      side: "both",
+      repo: "https://github.com/alice/multi",
+      cover: null,
+      needs_pc_access: false,
+      versions: [
+        {
+          version: "0.0.1",
+          mc: "26.3",
+          released: "2026-12-01",
+          yanked: true,
+          caps: [],
+          layers: [{ kind: "code", blake3: "f".repeat(64), size: 60, urls: ["https://github.com/alice/multi/releases/download/v0.0.1/multi.marrow"] }],
+        },
+        {
+          version: "0.0.2",
+          mc: "26.4.1",
+          released: "2026-12-20",
+          caps: [],
+          layers: [{ kind: "code", blake3: "1".repeat(64), size: 64, urls: ["https://github.com/alice/multi/releases/download/v0.0.2/multi.marrow"] }],
+        },
+        {
+          version: "0.0.3",
+          mc: "27.1",
+          released: "2026-12-25",
+          caps: [],
+          layers: [{ kind: "code", blake3: "2".repeat(64), size: 68, urls: ["https://github.com/alice/multi/releases/download/v0.0.3/multi.marrow"] }],
+        },
+      ],
+    };
     writeFileSync(join(regIn, "mods", "hostmod.json"), JSON.stringify(hostMod), "utf8");
+    writeFileSync(join(regIn, "mods", "multi.json"), JSON.stringify(multiMod), "utf8");
     writeFileSync(join(regIn, "runtime.json"), JSON.stringify(sampleRt), "utf8");
     mkdirSync(join(regIn, "shaders"), { recursive: true });
     const sampleLook = {
@@ -291,6 +334,24 @@ if (process.argv.includes("--self-test")) {
     if (!emittedHost.needs_pc_access || !idxHost?.needs_pc_access) {
       throw new Error("host capability Fs did not set needs_pc_access=true");
     }
+    if (
+      JSON.stringify(idxMod.categories) !== JSON.stringify(["utility"]) ||
+      JSON.stringify(emittedMod.categories) !== JSON.stringify(["utility"]) ||
+      JSON.stringify(idxMod.mc_versions) !== JSON.stringify(["26.4.1"]) ||
+      JSON.stringify(emittedMod.mc_versions) !== JSON.stringify(["26.4.1"])
+    ) {
+      throw new Error(`demo default categories/mc_versions mismatch: ${JSON.stringify({ idxMod, emittedMod })}`);
+    }
+    const emittedMulti = JSON.parse(readFileSync(join(out, "mods", "multi.json"), "utf8"));
+    const idxMulti = emittedIdx.mods.find((m: any) => m.id === "multi");
+    if (
+      JSON.stringify(idxMulti?.categories) !== JSON.stringify(["utility", "tech"]) ||
+      JSON.stringify(emittedMulti.categories) !== JSON.stringify(["utility", "tech"]) ||
+      JSON.stringify(idxMulti?.mc_versions) !== JSON.stringify(["27.1", "26.4.1"]) ||
+      JSON.stringify(emittedMulti.mc_versions) !== JSON.stringify(["27.1", "26.4.1"])
+    ) {
+      throw new Error(`multi categories/mc_versions mismatch: ${JSON.stringify({ idxMulti, emittedMulti })}`);
+    }
     for (const cat of ["tech", "visuals", "utility", "library", "social", "world", "gameplay", "decoration"]) {
       if (!(MOD_CATEGORIES as readonly string[]).includes(cat)) {
         throw new Error(`missing category ${cat} in MOD_CATEGORIES`);
@@ -367,6 +428,16 @@ if (process.argv.includes("--self-test")) {
     }
     if (seedSigs.some((s: any) => "versions" in s || "params" in s || s.latest !== "0.0.2" || !Array.isArray(s.about))) {
       throw new Error("offline seed signature shader has unexpected fields");
+    }
+    if (
+      seedIdx.mods.some(
+        (m: any) =>
+          !Array.isArray(m.categories) ||
+          m.categories[0] !== m.category ||
+          JSON.stringify(m.mc_versions) !== JSON.stringify([CATALOG_MC_VERSION])
+      )
+    ) {
+      throw new Error("offline seed mods missing normalized categories or mc_versions");
     }
     console.log("gen_registry self-test ok");
     process.exit(0);
@@ -454,45 +525,53 @@ if (REQUIRE_REGISTRY && (!hasExternalMods || !hasExternalRuntime)) {
 }
 const useExternal = hasExternalMods;
 
-function normalizeModEntry(m: any): any {
+function normalizeModEntry(m: any, fallbackMc?: string): any {
   const latestVer = latestNonYanked(m.versions);
   const latestObj = (m.versions ?? []).find((v: any) => v?.version === latestVer);
   const latestCaps = Array.isArray(latestObj?.caps)
     ? latestObj.caps.filter((c: unknown): c is string => typeof c === "string")
     : undefined;
+  const categories = normalizeModCategories(m.category, m.categories);
+  const mcVersions = deriveModMcVersions(m.versions, m.mc ?? fallbackMc);
   const permissions = resolveRegistryPermissions(latestCaps, m.permissions);
   const needsPcAccess = Boolean(
     m.needs_pc_access || latestObj?.needs_pc_access || (latestCaps && hasHostCaps(latestCaps))
   );
   return {
     ...m,
+    categories,
+    mc_versions: mcVersions,
     permissions,
     needs_pc_access: needsPcAccess,
   };
 }
 
-const mods: any[] = (
-  useExternal
-    ? loadJsonDir(join(REGISTRY_DIR, "mods"))
-    : SEED_MODS.map((m) => ({
-        schema: 1,
-        id: m.id,
-        name: m.name,
-        summary: m.summary,
-        category: m.category,
-        owners: ["Hona"],
-        author: m.author,
-        official: m.official,
-        license: m.license === "MIT / CC0" ? "MIT / CC0-1.0" : m.license,
-        side: m.side === "Client only" ? "client" : m.side === "Server only" ? "server" : "both",
-        repo: m.repoUrl,
-        ...(m.upstream ? { upstream: m.upstream } : {}),
-        cover: absMedia(m.cover?.src),
-        permissions: [...m.permissions],
-        needs_pc_access: m.needsPcAccess,
-        versions: [],
-      }))
-).map(normalizeModEntry);
+const mods: any[] = useExternal
+  ? loadJsonDir(join(REGISTRY_DIR, "mods")).map((m) => normalizeModEntry(m))
+  : SEED_MODS.map((m) =>
+      normalizeModEntry(
+        {
+          schema: 1,
+          id: m.id,
+          name: m.name,
+          summary: m.summary,
+          category: m.category,
+          categories: [...m.categories],
+          owners: ["Hona"],
+          author: m.author,
+          official: m.official,
+          license: m.license === "MIT / CC0" ? "MIT / CC0-1.0" : m.license,
+          side: m.side === "Client only" ? "client" : m.side === "Server only" ? "server" : "both",
+          repo: m.repoUrl,
+          ...(m.upstream ? { upstream: m.upstream } : {}),
+          cover: absMedia(m.cover?.src),
+          permissions: [...m.permissions],
+          needs_pc_access: m.needsPcAccess,
+          versions: [],
+        },
+        m.mc
+      )
+    );
 
 const packs: any[] = useExternal
   ? loadJsonDir(join(REGISTRY_DIR, "packs"))
@@ -1076,6 +1155,7 @@ const index = {
       name: m.name,
       summary: m.summary,
       category: m.category,
+      categories: m.categories,
       author: m.author,
       official: Boolean(m.official),
       side: m.side,
@@ -1085,6 +1165,7 @@ const index = {
       permissions: m.permissions,
       needs_pc_access: Boolean(m.needs_pc_access),
       latest: latestVer,
+      mc_versions: m.mc_versions,
       builds: summary.builds,
       sdk_schema_hash: summary.sdk_schema_hash,
       sdk_schema_hashes: summary.sdk_schema_hashes,
@@ -1438,6 +1519,8 @@ const siteMods = await Promise.all(
     name: m.name,
     summary: m.summary,
     category: m.category,
+    categories: m.categories,
+    mc_versions: m.mc_versions,
     author: m.author,
     official: Boolean(m.official),
     ...(m.upstream ? { upstream: m.upstream } : {}),
