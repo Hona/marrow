@@ -2962,7 +2962,9 @@ priv fn rt_clear_combat_info_state() needs { RtC } {
 }
 
 priv fn rt_hide_combat_info_for_hook(hook_bit: u64) -> (bool, marrow.CombatEventInfo) needs { RtC } {
-    if hook_bit == wire.HOOK_COMBAT_DAMAGE {
+    if hook_bit == wire.HOOK_COMBAT_DAMAGE
+        || hook_bit == (wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_ENTITY_EVENT.to_u64())
+    {
         return (false, marrow.combat_event_info_empty())
     }
     let bh: u64 = bridge_handle()
@@ -7379,10 +7381,14 @@ priv fn dispatch_dynamic_ext_mods_with(
         return 0u32
     }
     let hook_tag: u64 = wire.EXT_HOOK_DISPATCH_TAG | ext_id.to_u64()
+    let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_tag, frame_addr)
     let saved_combat: (bool, marrow.CombatEventInfo) = rt_hide_combat_info_for_hook(hook_tag)
     defer {
         if saved_combat.0 {
             rt_set_bridge_combat_info(true, saved_combat.1)
+        }
+        if saved_status_len != 0u32 && frame_addr != 0u64 && raw_read_u32(frame_addr + wire.HF_STATUS_LEN) == 0u32 {
+            raw_write_u32(frame_addr + wire.HF_STATUS_LEN, saved_status_len)
         }
     }
     clear_dynamic_mod_context(hook_tag)
@@ -7475,6 +7481,33 @@ priv fn dispatch_dynamic_ext_mods_with(
     out_flags
 }
 
+priv fn rt_entity_event_from_frame(frame_bytes: [u8]) -> Option<marrow.EventContext> {
+    if frame_bytes.len() < wire.HF_COMBAT_LOOT_DROPS + 4u64 {
+        return .None
+    }
+    let raw_flags: u32 = wire.get_u32_le(frame_bytes, wire.HF_INTERACT_FLAGS) & marrow.ENTITY_EVENT_KIND_MASK
+    let kind: u32 = raw_flags >> marrow.ENTITY_EVENT_KIND_SHIFT
+    if kind < marrow.ENTITY_EVENT_HURT || kind > marrow.ENTITY_EVENT_LOADED {
+        return .None
+    }
+    let (mx, my, mz): (i32, i32, i32) = rt_unpack_pos64(wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_POS64))
+    let ctx: marrow.EventContext = marrow.entity_event_context(
+        kind,
+        ai.EntityId { bits: wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_TARGET) },
+        wire.get_u32_le(frame_bytes, wire.HF_TARGET_BLOCK_ID),
+        wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID),
+        mx,
+        my,
+        mz,
+        wire.get_u32_le(frame_bytes, wire.HF_COMBAT_LOOT_DROPS),
+    )
+    if kind == marrow.ENTITY_EVENT_HURT {
+        let dmg: f32 = wire.get_f32_le(frame_bytes, wire.HF_COMBAT_LOOT_IN_AMT)
+        ctx.damage = if std.f32.is_finite(dmg) && dmg > 0.0f32 { dmg } else { 0.0f32 }
+    }
+    .Some(ctx)
+}
+
 priv fn rt_dispatch_ext_hook_with_core(
     mut core: RuntimeCore,
     frame_addr: u64,
@@ -7483,6 +7516,33 @@ priv fn rt_dispatch_ext_hook_with_core(
 ) -> u32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
     if (core.loader.active_ext_hooks_mask & ext_bit) == 0u64 {
         return 0u32
+    }
+    if ext_id == wire.EXT_HOOK_ID_ENTITY_EVENT {
+        let .Some(ev_ctx) = rt_entity_event_from_frame(core.frame.bytes) else {
+            let _d: bool = rt_emit_diag(
+                core,
+                DIAG_SEV_WARN,
+                -1i16,
+                "EXT_HOOK_BAD_PAYLOAD",
+                "Dropped malformed entity-event mailbox payload for ext_hook_id=${ext_id}",
+            )
+            return 0u32
+        }
+        let ee_kind: u32 = marrow.entity_event_kind(ev_ctx)
+        let has_combat: bool = ee_kind == marrow.ENTITY_EVENT_HURT || ee_kind == marrow.ENTITY_EVENT_DEATH
+        sync_bridge_from_core(mut core, true, false, frame_addr)
+        rt_set_bridge_current_event(ev_ctx)
+        if has_combat {
+            let ci: marrow.CombatEventInfo = rt_decode_combat_info_from_frame(core.frame.bytes)
+            ci.damage_in = if ee_kind == marrow.ENTITY_EVENT_HURT && ci.damage_in > 0.0f32 { ci.damage_in } else { 0.0f32 }
+            rt_set_bridge_combat_info(true, ci)
+        } else {
+            rt_clear_combat_info_state()
+        }
+        let out_flags: u32 = dispatch_dynamic_ext_mods_with(mut core, frame_addr, ext_id, ext_bit)
+        rt_clear_combat_info_state()
+        rt_set_bridge_current_event(marrow.event_context_empty())
+        return out_flags | flush_bridge_outputs(mut core, frame_addr)
     }
     let mbox: [u8] = core.frame.bytes[wire.HF_COMBAT_LOOT_MAILBOX..(wire.HF_COMBAT_LOOT_MAILBOX + wire.PLAYER_LIFE_BYTES)]
     let ev_ctx_opt: Option<marrow.EventContext> = if ext_id == wire.EXT_HOOK_ID_PLAYER_DEATH {

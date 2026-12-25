@@ -1,0 +1,156 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn check_entity_event_helpers_zero_alloc() -> bool {
+    let eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 77u64 }
+    let ev: EventContext = entity_event_context(ENTITY_EVENT_HURT, eid, 3u32, -1i32, -17i32, 64i32, 33i32, 42u32)
+    if ev.hook_id != HOOK_ID_ENTITY_EVENT { return false }
+    if ev.flags != (ENTITY_EVENT_HURT << ENTITY_EVENT_KIND_SHIFT) { return false }
+    if (ev.flags & ENTITY_EVENT_KIND_MASK) != 0x0100_0000u32 { return false }
+    if ev.cx != -2i32 || ev.cz != 2i32 { return false }
+    if ev.dim != -1i32 || ev.x != -17i32 || ev.y != 64i32 || ev.z != 33i32 { return false }
+    if ev.player_id != 42u32 || ev.block_hash != eid.bits || ev.block_state_id != 3u32 { return false }
+    if entity_event_kind(ev) != ENTITY_EVENT_HURT { return false }
+    if entity_event_entity(ev) != eid { return false }
+    if entity_event_def_id(ev) != 3u32 { return false }
+
+    // Non-entity hook carrying bits 24..27 must not decode as an entity event.
+    let other: EventContext = EventContext { hook_id: 34u16, ..ev }
+    if entity_event_kind(other) != 0u32 { return false }
+    if entity_event_entity(other) != ai.ENTITY_NULL { return false }
+    if entity_event_def_id(other) != 0u32 { return false }
+
+    // Out-of-range kinds (0 and 5..=15) normalize to 0.
+    let bad0: EventContext = entity_event_context(0u32, eid, 5u32, 0i32, 0i32, 0i32, 0i32, 0u32)
+    let bad5: EventContext = entity_event_context(5u32, eid, 5u32, 0i32, 0i32, 0i32, 0i32, 0u32)
+    let bad_raw: EventContext = EventContext { flags: 0x0Fu32 << 24u32, ..ev }
+    if entity_event_kind(bad0) != 0u32 || entity_event_kind(bad5) != 0u32 || entity_event_kind(bad_raw) != 0u32 {
+        return false
+    }
+    if entity_event_entity(bad_raw) != ai.ENTITY_NULL || entity_event_def_id(bad_raw) != 0u32 {
+        return false
+    }
+    true
+}
+
+test "entity_event_helpers_and_constants_zero_alloc" {
+    assert HOOK_ID_ENTITY_EVENT == 1003u16
+    assert ENTITY_EVENT_KIND_SHIFT == 24u32
+    assert ENTITY_EVENT_KIND_MASK == 0x0F00_0000u32
+    assert ENTITY_EVENT_HURT == 1u32
+    assert ENTITY_EVENT_DEATH == 2u32
+    assert ENTITY_EVENT_REMOVED == 3u32
+    assert ENTITY_EVENT_LOADED == 4u32
+    assert ENTITY_EVENT_MAX_DAMAGES_PER_DRAIN == 16u32
+    assert check_entity_event_helpers_zero_alloc()
+
+    let eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 9u64 }
+    let kinds: [u32; 4] = [ENTITY_EVENT_HURT, ENTITY_EVENT_DEATH, ENTITY_EVENT_REMOVED, ENTITY_EVENT_LOADED]
+    for i in 0u64..4u64 {
+        let ev: EventContext = entity_event_context(kinds[i], eid, 0u32, 0i32, 0i32, 0i32, 0i32, 0u32)
+        assert entity_event_kind(ev) == kinds[i]
+        assert entity_event_entity(ev) == eid
+        assert entity_event_def_id(ev) == 0u32
+        assert ev.player_id == 0u32
+        assert ev.x == 0i32 && ev.y == 0i32 && ev.z == 0i32
+    }
+}
+
+test "sim_raise_entity_event_hurt_death_removed_loaded" {
+    let sim = std.sync.Shared.new_mutex<SimState>(SimState.new())
+    let eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 501u64 }
+    let attacker: u64 = (1u64 << 32u64) | 12u64
+    let dt_hash: u64 = 0xCAFE_BABE_1234_5678u64
+
+    // 1. HURT seeds combat_info (defaulting target_id from ev.block_hash), damage, damage_out, and resets cancel.
+    sim_set_event_cancelled(sim, true)
+    let hurt_ev: EventContext = entity_event_context(ENTITY_EVENT_HURT, eid, 2u32, 0i32, 10i32, 65i32, -4i32, 12u32)
+    sim_raise_entity_event(sim, hurt_ev, CombatEventInfo {
+        attacker_id: attacker
+        target_id: 0u64
+        weapon_hash: dt_hash
+        damage_in: 6.5f32
+        flags: COMBAT_FLAG_DIRECT
+    })
+    assert !sim_event_cancelled(sim)
+    assert sim_damage_out(sim).to_bits() == 6.5f32.to_bits()
+    provide { SimHost(sim) } {
+        let ev: EventContext = Core.event_context()
+        assert entity_event_kind(ev) == ENTITY_EVENT_HURT
+        assert entity_event_entity(ev) == eid
+        assert entity_event_def_id(ev) == 2u32
+        assert ev.player_id == 12u32
+        assert ev.damage.to_bits() == 6.5f32.to_bits()
+        let ci: CombatEventInfo = Core.combat_info()
+        assert ci.attacker_id == attacker
+        assert ci.target_id == eid.bits
+        assert ci.weapon_hash == dt_hash
+        assert ci.damage_in.to_bits() == 6.5f32.to_bits()
+        assert ci.flags == COMBAT_FLAG_DIRECT
+        WorldWrite.set_damage_out(2.0f32)
+        Core.cancel_event()
+    }
+    assert sim_damage_out(sim).to_bits() == 2.0f32.to_bits()
+    assert sim_event_cancelled(sim)
+
+    // 2. HURT with NaN damage sanitizes to 0.0 and clears prior cancel.
+    sim_raise_entity_event(sim, hurt_ev, CombatEventInfo {
+        attacker_id: attacker
+        target_id: eid.bits
+        weapon_hash: dt_hash
+        damage_in: std.f32.NAN
+        flags: 0u32
+    })
+    assert !sim_event_cancelled(sim)
+    assert sim_damage_out(sim).to_bits() == 0.0f32.to_bits()
+    provide { SimHost(sim) } {
+        assert Core.event_context().damage.to_bits() == 0.0f32.to_bits()
+        assert Core.combat_info().damage_in.to_bits() == 0.0f32.to_bits()
+    }
+
+    // 3. DEATH keeps attacker + damage type hash with 0.0 damage_in and 0 player_id for mob attacker.
+    let mob_id: u64 = (1u64 << 32u64) | 88u64
+    let death_ev: EventContext = entity_event_context(ENTITY_EVENT_DEATH, eid, 2u32, 1i32, 0i32, 60i32, 0i32, 0u32)
+    sim_raise_entity_event(sim, death_ev, CombatEventInfo {
+        attacker_id: mob_id
+        target_id: eid.bits
+        weapon_hash: dt_hash
+        damage_in: 99.0f32
+        flags: COMBAT_FLAG_PROJECTILE
+    })
+    assert sim_damage_out(sim).to_bits() == 0.0f32.to_bits()
+    provide { SimHost(sim) } {
+        let ev: EventContext = Core.event_context()
+        assert entity_event_kind(ev) == ENTITY_EVENT_DEATH
+        assert ev.player_id == 0u32
+        assert ev.damage.to_bits() == 0.0f32.to_bits()
+        let ci: CombatEventInfo = Core.combat_info()
+        assert ci.attacker_id == mob_id
+        assert ci.target_id == eid.bits
+        assert ci.weapon_hash == dt_hash
+        assert ci.damage_in.to_bits() == 0.0f32.to_bits()
+        assert ci.flags == COMBAT_FLAG_PROJECTILE
+    }
+
+    // 4. REMOVED and LOADED clear combat_info and damage_out.
+    let stale_ci: CombatEventInfo = CombatEventInfo {
+        attacker_id: mob_id
+        target_id: eid.bits
+        weapon_hash: dt_hash
+        damage_in: 5.0f32
+        flags: COMBAT_FLAG_DIRECT
+    }
+    let rem_ev: EventContext = entity_event_context(ENTITY_EVENT_REMOVED, eid, 2u32, 0i32, 1i32, 2i32, 3i32, 0u32)
+    sim_raise_entity_event(sim, rem_ev, stale_ci)
+    provide { SimHost(sim) } {
+        assert entity_event_kind(Core.event_context()) == ENTITY_EVENT_REMOVED
+        assert Core.combat_info() == combat_event_info_empty()
+    }
+    let load_ev: EventContext = entity_event_context(ENTITY_EVENT_LOADED, eid, 2u32, 0i32, 1i32, 2i32, 3i32, 0u32)
+    sim_raise_entity_event(sim, load_ev, stale_ci)
+    provide { SimHost(sim) } {
+        assert entity_event_kind(Core.event_context()) == ENTITY_EVENT_LOADED
+        assert Core.combat_info() == combat_event_info_empty()
+    }
+    std.sync.Shared.release_mutex<SimState>(move sim)
+}

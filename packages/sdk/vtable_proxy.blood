@@ -9098,6 +9098,44 @@ pub fn sim_set_combat_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, info: C
     })
 }
 
+/// Installs a simulated `.EntityEvent` on `SimHost`, updating `current_event`, clearing
+/// `event_cancelled`, populating `current_combat_info` for `ENTITY_EVENT_HURT` and
+/// `ENTITY_EVENT_DEATH` (zeroed otherwise), and seeding `damage_out` to the sanitized incoming
+/// `combat.damage_in` for `ENTITY_EVENT_HURT` (or `0.0` otherwise).
+pub fn sim_raise_entity_event(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    ev: EventContext,
+    combat: CombatEventInfo,
+) {
+    let kind: u32 = entity_event_kind(ev)
+    let is_hurt: bool = kind == ENTITY_EVENT_HURT
+    let is_death: bool = kind == ENTITY_EVENT_DEATH
+    let safe_dmg: f32 = if is_hurt && std.f32.is_finite(combat.damage_in) && combat.damage_in > 0.0f32 {
+        combat.damage_in
+    } else {
+        0.0f32
+    }
+    let next_ev: EventContext = ev
+    next_ev.damage = safe_dmg
+    let next_combat: CombatEventInfo = if is_hurt || is_death {
+        CombatEventInfo {
+            attacker_id: combat.attacker_id
+            target_id: if combat.target_id != 0u64 { combat.target_id } else { ev.block_hash }
+            weapon_hash: combat.weapon_hash
+            damage_in: if is_hurt { safe_dmg } else { 0.0f32 }
+            flags: combat.flags
+        }
+    } else {
+        combat_event_info_empty()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.current_event = next_ev
+        st.current_combat_info = next_combat
+        st.damage_out = safe_dmg
+        st.event_cancelled = false
+    })
+}
+
 /// Controls whether `Gpu.terrain_host_pass` and `Gpu.terrain_region_submit` see an active host
 /// terrain pipeline on `SimHost`. Setting `active = false` also clears queued `terrain_region_submits`.
 pub fn sim_set_terrain_host_pass_active(s: std.sync.Shared<std.sync.Mutex<SimState>>, active: bool) {

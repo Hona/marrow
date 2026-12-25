@@ -509,6 +509,9 @@ public final class HostCoreRuntime {
     /** 1-based extended hook ID for server-side {@code .PlayerRespawn} ({@code on_player_respawn}). */
     public static final int EXT_HOOK_ID_PLAYER_RESPAWN = 2;
 
+    /** 1-based extended hook ID for server-side {@code .EntityEvent} ({@code on_entity_event}). */
+    public static final int EXT_HOOK_ID_ENTITY_EVENT = 3;
+
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
 
@@ -1406,6 +1409,13 @@ public final class HostCoreRuntime {
     private DualSpscRing batchMetaPoisonRing;
     private long batchMetaPoisonUntilHead;
     private int serverCmdDrainDepth;
+    private int entityEventHitDepth;
+    private int entityEventDamageCount;
+    private DualSpscRing entityEventCmdRing;
+    private long[] entityEventCmdStarts = new long[8];
+    private long[] entityEventCmdEnds = new long[8];
+    private int entityEventCmdHead;
+    private int entityEventCmdCount;
     private int clientCmdDrainDepth;
     private final PlayerInvSync.IntMetaPredicate batchPoisonedMetaPredicate =
         new PlayerInvSync.IntMetaPredicate() {
@@ -1459,6 +1469,23 @@ public final class HostCoreRuntime {
     static final int EV_FLAG_COMMITTED = 1 << 3;
     /** {@code EventContext.flags} bit 5 marking an entity-interact {@link HostAbi#HOOK_ITEM_ACTION}. */
     public static final int EV_FLAG_ENTITY_INTERACT = 1 << 5;
+    /** Bit shift of the 4-bit {@code ENTITY_EVENT_*} kind inside {@code EventContext.flags} (bits {@code 24..27}). */
+    public static final int ENTITY_EVENT_KIND_SHIFT = 24;
+    /** Bitmask of the 4-bit {@code ENTITY_EVENT_*} kind inside {@code EventContext.flags} (bits {@code 24..27}). */
+    public static final int ENTITY_EVENT_KIND_MASK = 0x0F << ENTITY_EVENT_KIND_SHIFT;
+    /** {@code .EntityEvent} kind: attempted hit on a {@code MarrowEntity}. */
+    public static final int ENTITY_EVENT_HURT = 1;
+    /** {@code .EntityEvent} kind: {@code MarrowEntity} died ({@code LivingEntity.die}). */
+    public static final int ENTITY_EVENT_DEATH = 2;
+    /** {@code .EntityEvent} kind: {@code MarrowEntity} permanently removed. */
+    public static final int ENTITY_EVENT_REMOVED = 3;
+    /** {@code .EntityEvent} kind: {@code MarrowEntity} loaded from saved data or a chunk. */
+    public static final int ENTITY_EVENT_LOADED = 4;
+    /** Maximum {@code CMD_APPLY_DAMAGE} records queued by {@code .EntityEvent} handlers per drain. */
+    public static final int MAX_ENTITY_EVENT_DAMAGES_PER_DRAIN = 16;
+    /** Diagnostic code emitted when an {@code .EntityEvent}-queued {@code CMD_APPLY_DAMAGE} is dropped. */
+    public static final String DIAG_ENTITY_EVENT_DAMAGE_LIMIT = "ENTITY_EVENT_DAMAGE_LIMIT";
+    private static final int MAX_ENTITY_EVENT_CMD_RANGES = 1024;
     /** {@code EventContext.flags} bit 7 marking a finish-using-item {@link HostAbi#HOOK_ITEM_ACTION}. */
     public static final int EV_FLAG_ITEM_FINISH_USE = 1 << 7;
     /** {@code EventContext.flags} bit 8 marking an on-use-tick {@link HostAbi#HOOK_ITEM_ACTION}. */
@@ -5735,7 +5762,9 @@ public final class HostCoreRuntime {
             return false;
         }
         long id = hookBit & 0xFFFF_FFFFL;
-        return id == EXT_HOOK_ID_PLAYER_DEATH || id == EXT_HOOK_ID_PLAYER_RESPAWN;
+        return id == EXT_HOOK_ID_PLAYER_DEATH
+            || id == EXT_HOOK_ID_PLAYER_RESPAWN
+            || id == EXT_HOOK_ID_ENTITY_EVENT;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -6533,6 +6562,238 @@ public final class HostCoreRuntime {
             return -1.0f;
         }
         return outAmt;
+    }
+
+    /**
+     * Begins a {@code MarrowEntity.hurtServer} scope that defers {@link #drainServerCommands()}
+     * until {@link #endEntityEventHit(long)} so commands (including {@code CMD_APPLY_DAMAGE})
+     * queued by {@code .EntityEvent} handlers run after the current hit completes.
+     *
+     * @return {@code true} when a scope was entered and the caller must invoke
+     *     {@link #endEntityEventHit(long)} in a {@code finally} block
+     */
+    public boolean beginEntityEventHit() {
+        if (shutdownDone) {
+            return false;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        if (!initialized || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return false;
+        }
+        entityEventHitDepth++;
+        return true;
+    }
+
+    /**
+     * Ends a {@link #beginEntityEventHit()} scope and drains queued server commands once the
+     * outermost hit finishes (or defers to an already-active enclosing
+     * {@link #drainServerCommands()} loop).
+     */
+    public void endEntityEventHit(long actorEntityId) {
+        if (entityEventHitDepth > 0) {
+            entityEventHitDepth--;
+        }
+        if (entityEventHitDepth == 0 && !shutdownDone) {
+            drainServerCommandsForActor(actorEntityId);
+        }
+    }
+
+    /**
+     * Dispatches the server-side {@code .EntityEvent} extended hook
+     * ({@link #EXT_HOOK_ID_ENTITY_EVENT}) for a {@code MarrowEntity} lifecycle event on the server
+     * thread, saving and restoring every reused {@code HostFrame} field in {@code finally}.
+     *
+     * <p>Records the monotonic {@code rings.serverCmd} byte range produced during the dispatch so
+     * the enclosing {@link #drainServerCommands()} caps handler-queued {@code CMD_APPLY_DAMAGE}
+     * records at {@link #MAX_ENTITY_EVENT_DAMAGES_PER_DRAIN} and drops excess records with
+     * {@link #DIAG_ENTITY_EVENT_DAMAGE_LIMIT}.
+     *
+     * @return for {@link #ENTITY_EVENT_HURT}, {@code -1.0f} when cancelled
+     *     ({@link HostAbi#OUT_CANCEL_EVENT}) or the sanitized non-negative outgoing damage amount
+     *     from {@link HostAbi#HF_COMBAT_LOOT_OUT_AMT}; for all other kinds, {@code 0.0f}
+     */
+    public float dispatchEntityEvent(
+        int kind,
+        long entityId,
+        int defId,
+        int dimId,
+        long pos64,
+        long attackerId,
+        int playerId,
+        long damageTypeHash,
+        float amount,
+        int combatFlags
+    ) {
+        boolean isHurt = kind == ENTITY_EVENT_HURT;
+        boolean isDeath = kind == ENTITY_EVENT_DEATH;
+        float safeAmount = isHurt && Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
+        if (kind < ENTITY_EVENT_HURT || kind > ENTITY_EVENT_LOADED || shutdownDone) {
+            return safeAmount;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        if (!initialized || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return safeAmount;
+        }
+        boolean hasCombat = isHurt || isDeath;
+        long mbActor = hasCombat ? attackerId : 0L;
+        long mbHash = hasCombat ? damageTypeHash : 0L;
+        int mbFlags = hasCombat ? (combatFlags & 0xFF) : 0;
+        int mbPlayerId = hasCombat ? playerId : 0;
+        int evFlags = (kind & 0x0F) << ENTITY_EVENT_KIND_SHIFT;
+        int out;
+        float outAmt = safeAmount;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return safeAmount;
+            }
+            long prevActor = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+            long prevTarget = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+            long prevHash = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+            float prevInAmt = frame.getFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT);
+            float prevOutAmt = frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT);
+            long prevPos64 = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+            byte prevFlags = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS);
+            int prevPlayerId = frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS);
+            int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+            int prevTargetBlock = frame.getInt(HostAbi.HF_TARGET_BLOCK_ID);
+            int prevInteractFlags = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+            DualSpscRing cmdRing = this.rings != null ? this.rings.serverCmd : null;
+            long headBefore = cmdRing != null ? cmdRing.head() : 0L;
+            try {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, mbActor);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, entityId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, mbHash);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT, safeAmount);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, safeAmount);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, pos64);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) mbFlags);
+                frame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, mbPlayerId);
+                frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, defId);
+                frame.putInt(HostAbi.HF_INTERACT_FLAGS, evFlags);
+                out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_ENTITY_EVENT));
+                if (isHurt && out >= 0) {
+                    float rawOut = frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT);
+                    outAmt = Float.isFinite(rawOut) && rawOut > 0.0f ? rawOut : 0.0f;
+                }
+            } finally {
+                if (cmdRing != null && this.rings != null && this.rings.serverCmd == cmdRing) {
+                    long headAfter = cmdRing.head();
+                    if ((headAfter - headBefore) > 0L) {
+                        recordEntityEventCmdRange(cmdRing, headBefore, headAfter);
+                    }
+                }
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, prevActor);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, prevTarget);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, prevHash);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT, prevInAmt);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, prevOutAmt);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos64);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, prevFlags);
+                frame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, prevPlayerId);
+                frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, prevTargetBlock);
+                frame.putInt(HostAbi.HF_INTERACT_FLAGS, prevInteractFlags);
+            }
+        }
+        long drainActor = mbPlayerId != 0
+            ? (((int) mbActor) == mbPlayerId ? mbActor : Integer.toUnsignedLong(mbPlayerId))
+            : 0L;
+        drainServerCommandsForActor(drainActor);
+        if (isHurt && out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0) {
+            return -1.0f;
+        }
+        return isHurt ? outAmt : 0.0f;
+    }
+
+    private void clearEntityEventCmdRanges() {
+        entityEventCmdRing = null;
+        entityEventCmdHead = 0;
+        entityEventCmdCount = 0;
+    }
+
+    private void pruneEntityEventCmdRanges(DualSpscRing ring, long tail) {
+        if (entityEventCmdCount == 0) {
+            return;
+        }
+        if (entityEventCmdRing != ring) {
+            clearEntityEventCmdRanges();
+            return;
+        }
+        int mask = entityEventCmdStarts.length - 1;
+        while (entityEventCmdCount > 0 && (entityEventCmdEnds[entityEventCmdHead] - tail) <= 0L) {
+            entityEventCmdHead = (entityEventCmdHead + 1) & mask;
+            entityEventCmdCount--;
+        }
+        if (entityEventCmdCount == 0) {
+            entityEventCmdHead = 0;
+        }
+    }
+
+    private void recordEntityEventCmdRange(DualSpscRing ring, long start, long end) {
+        if (ring == null || (end - start) <= 0L) {
+            return;
+        }
+        if (entityEventCmdRing != ring) {
+            clearEntityEventCmdRanges();
+            entityEventCmdRing = ring;
+        }
+        int cap = entityEventCmdStarts.length;
+        int mask = cap - 1;
+        // Coalesce contiguous or nested ranges to keep entries sorted and disjoint.
+        while (entityEventCmdCount > 0) {
+            int last = (entityEventCmdHead + entityEventCmdCount - 1) & mask;
+            if ((start - entityEventCmdEnds[last]) > 0L) {
+                break;
+            }
+            if ((entityEventCmdStarts[last] - start) < 0L) {
+                start = entityEventCmdStarts[last];
+            }
+            if ((entityEventCmdEnds[last] - end) > 0L) {
+                end = entityEventCmdEnds[last];
+            }
+            entityEventCmdCount--;
+        }
+        if (entityEventCmdCount == cap) {
+            if (cap < MAX_ENTITY_EVENT_CMD_RANGES) {
+                int newCap = cap << 1;
+                long[] nextStarts = new long[newCap];
+                long[] nextEnds = new long[newCap];
+                for (int i = 0; i < entityEventCmdCount; i++) {
+                    int idx = (entityEventCmdHead + i) & mask;
+                    nextStarts[i] = entityEventCmdStarts[idx];
+                    nextEnds[i] = entityEventCmdEnds[idx];
+                }
+                entityEventCmdStarts = nextStarts;
+                entityEventCmdEnds = nextEnds;
+                entityEventCmdHead = 0;
+                mask = newCap - 1;
+            } else {
+                int last = (entityEventCmdHead + entityEventCmdCount - 1) & mask;
+                entityEventCmdEnds[last] = end;
+                return;
+            }
+        }
+        int ins = (entityEventCmdHead + entityEventCmdCount) & mask;
+        entityEventCmdStarts[ins] = start;
+        entityEventCmdEnds[ins] = end;
+        entityEventCmdCount++;
+    }
+
+    private boolean consumeEntityEventCmdRange(DualSpscRing ring, long recTail) {
+        if (entityEventCmdCount == 0) {
+            return false;
+        }
+        pruneEntityEventCmdRanges(ring, recTail);
+        if (entityEventCmdCount == 0) {
+            return false;
+        }
+        return (recTail - entityEventCmdStarts[entityEventCmdHead]) >= 0L;
     }
 
     /**
@@ -7432,12 +7693,13 @@ public final class HostCoreRuntime {
      * execution or overwriting {@code serverCmdScratch}.
      */
     public int drainServerCommands() {
-        if (serverCmdDrainDepth > 0) {
+        if (serverCmdDrainDepth > 0 || entityEventHitDepth > 0) {
             return 0;
         }
         int processed = 0;
         boolean rootDrain = true;
         serverCmdDrainDepth++;
+        entityEventDamageCount = 0;
         if (rootDrain) {
             if (this.pendingClearBatchMetaPoison) {
                 this.pendingClearBatchMetaPoison = false;
@@ -7461,14 +7723,16 @@ public final class HostCoreRuntime {
                 if (batchMetaPoisonCarryOver && (batchMetaPoisonUntilHead - cmdRing.tail()) <= 0L) {
                     clearBatchMetaPoison();
                 }
+                long recTail = cmdRing.tail();
                 byte[] buf = peek <= serverCmdScratch.length ? serverCmdScratch : new byte[peek];
                 int len = cmdRing.tryPop(buf, 0, buf.length);
                 if (len < 0) {
                     drainedToEmpty = true;
                     break;
                 }
+                boolean fromEntityEvent = consumeEntityEventCmdRange(cmdRing, recTail);
                 processed++;
-                dispatchServerCommandRecord(buf, len);
+                dispatchServerCommandRecord(buf, len, fromEntityEvent);
             }
             if (!drainedToEmpty && hasBatchMetaPoison() && rings.serverCmd.peekLength() < 0) {
                 drainedToEmpty = true;
@@ -7476,7 +7740,13 @@ public final class HostCoreRuntime {
         } finally {
             serverCmdDrainDepth--;
             if (rootDrain) {
+                entityEventDamageCount = 0;
                 DualSpscRing endRing = rings.serverCmd;
+                if (drainedToEmpty || entityEventCmdRing != endRing) {
+                    clearEntityEventCmdRanges();
+                } else {
+                    pruneEntityEventCmdRanges(endRing, endRing.tail());
+                }
                 if (drainedToEmpty
                     || this.pendingClearBatchMetaPoison
                     || !hasBatchMetaPoison()
@@ -7572,7 +7842,7 @@ public final class HostCoreRuntime {
         return processed;
     }
 
-    private void dispatchServerCommandRecord(byte[] buf, int len) {
+    private void dispatchServerCommandRecord(byte[] buf, int len, boolean fromEntityEvent) {
         if (len < HostAbi.CMD_HEADER_BYTES) {
             if (len < 2 || readU16Le(buf, 0) == HostAbi.CMD_COMPONENT_INTERN) {
                 poisonAllBatchMetaIds();
@@ -7624,6 +7894,20 @@ public final class HostCoreRuntime {
                     break;
                 case HostAbi.CMD_PORT_MIRROR_SYNC:
                     handlePortMirrorSyncCommand(flags, buf, payloadOff, payloadLen);
+                    break;
+                case HostAbi.CMD_APPLY_DAMAGE:
+                    if (fromEntityEvent) {
+                        if (entityEventDamageCount >= MAX_ENTITY_EVENT_DAMAGES_PER_DRAIN) {
+                            diagRing.warn(
+                                DIAG_ENTITY_EVENT_DAMAGE_LIMIT,
+                                "Dropped CMD_APPLY_DAMAGE queued from .EntityEvent (limit "
+                                    + MAX_ENTITY_EVENT_DAMAGES_PER_DRAIN + " per server command drain)"
+                            );
+                            break;
+                        }
+                        entityEventDamageCount++;
+                    }
+                    forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
                     break;
                 case HostAbi.CMD_DROP_ITEMS:
                     forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
@@ -10683,7 +10967,7 @@ public final class HostCoreRuntime {
      * the outer drain's actor binding).
      */
     public int drainServerCommandsForActor(long actorEntityId) {
-        if (serverCmdDrainDepth > 0) {
+        if (serverCmdDrainDepth > 0 || entityEventHitDepth > 0) {
             return 0;
         }
         Long prev = activeServerCommandActor.get();

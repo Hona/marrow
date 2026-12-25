@@ -151,6 +151,8 @@ import net.minecraft.tags.DamageTypeTags;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntitySpawnRequest;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
@@ -430,6 +432,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ArrayList<Entity> mirrorEntities = new ArrayList<>(256);
     private long[] mirrorPassengerLinks = new long[64];
     private final byte[] mirrorBatchBuf = new byte[64 * 1024];
+    private final byte[] singleEntityMirrorBuf = new byte[MEM1_HEADER_BYTES + MEM1_ENTITY_BYTES];
     /** Does {@code WorldWrite.act}; server thread only. */
     private final WorldActs acts;
     private final Mc264PlayerOps playerOps;
@@ -2161,44 +2164,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 pos += MEM1_PLAYER_BYTES;
             }
             for (int i = 0; i < ec; i++) {
-                Entity e = entities.get(cursor + i);
-                Vec3 vel = e.getDeltaMovement();
-                AABB bb = e.getBoundingBox();
-                int eFlags = (e.onGround() ? (1 << 0) : 0)
-                    | (e.isCrouching() ? (1 << 1) : 0)
-                    | (e.isSprinting() ? (1 << 2) : 0)
-                    | (e.isSwimming() ? (1 << 3) : 0)
-                    | (e.isInvisible() ? (1 << 4) : 0)
-                    | (e.isCurrentlyGlowing() ? (1 << 5) : 0)
-                    | (e.isOnFire() ? (1 << 6) : 0)
-                    | (!e.isAlive() ? (1 << 7) : 0)
-                    | (e instanceof Enemy ? (1 << 8) : 0)
-                    | (!(e instanceof Enemy) && e instanceof OwnableEntity pet && pet.getOwnerReference() != null ? (1 << 9) : 0);
-                float hp = 0.0f;
-                if (e instanceof LivingEntity le) {
-                    hp = le.getHealth();
-                    eFlags |= le.hurtTime > 0 ? (1 << 10) : 0;
-                }
-                putLe64(buf, pos, liveEntityId(e.getId()));
-                putLe64(buf, pos + 8, entityTypeHash(e.getType()));
-                putLe32(buf, pos + 16, dimensionId(e.level()));
-                putLe32(buf, pos + 20, eFlags);
-                putLe64(buf, pos + 24, Double.doubleToRawLongBits(e.getX()));
-                putLe64(buf, pos + 32, Double.doubleToRawLongBits(e.getY()));
-                putLe64(buf, pos + 40, Double.doubleToRawLongBits(e.getZ()));
-                putLe64(buf, pos + 48, Double.doubleToRawLongBits(vel != null ? vel.x : 0.0));
-                putLe64(buf, pos + 56, Double.doubleToRawLongBits(vel != null ? vel.y : 0.0));
-                putLe64(buf, pos + 64, Double.doubleToRawLongBits(vel != null ? vel.z : 0.0));
-                putLe64(buf, pos + 72, Double.doubleToRawLongBits(bb != null ? bb.minX : e.getX()));
-                putLe64(buf, pos + 80, Double.doubleToRawLongBits(bb != null ? bb.minY : e.getY()));
-                putLe64(buf, pos + 88, Double.doubleToRawLongBits(bb != null ? bb.minZ : e.getZ()));
-                putLe64(buf, pos + 96, Double.doubleToRawLongBits(bb != null ? bb.maxX : e.getX()));
-                putLe64(buf, pos + 104, Double.doubleToRawLongBits(bb != null ? bb.maxY : e.getY()));
-                putLe64(buf, pos + 112, Double.doubleToRawLongBits(bb != null ? bb.maxZ : e.getZ()));
-                putLe32(buf, pos + 120, Float.floatToRawIntBits(e.getYRot()));
-                putLe32(buf, pos + 124, Float.floatToRawIntBits(e.getXRot()));
-                putLe32(buf, pos + 128, Float.floatToRawIntBits(hp));
-                putLe32(buf, pos + 132, 0);
+                encodeEntityMirrorRecord(entities.get(cursor + i), buf, pos);
                 pos += MEM1_ENTITY_BYTES;
             }
             for (int i = 0; i < pc; i++) {
@@ -2225,6 +2191,65 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             cursor += ec;
             first = false;
         } while (pCursor < pCount || cursor < totalEntities);
+    }
+
+    private void encodeEntityMirrorRecord(Entity e, byte[] buf, int pos) {
+        Vec3 vel = e.getDeltaMovement();
+        AABB bb = e.getBoundingBox();
+        int eFlags = (e.onGround() ? (1 << 0) : 0)
+            | (e.isCrouching() ? (1 << 1) : 0)
+            | (e.isSprinting() ? (1 << 2) : 0)
+            | (e.isSwimming() ? (1 << 3) : 0)
+            | (e.isInvisible() ? (1 << 4) : 0)
+            | (e.isCurrentlyGlowing() ? (1 << 5) : 0)
+            | (e.isOnFire() ? (1 << 6) : 0)
+            | (!e.isAlive() ? (1 << 7) : 0)
+            | (e instanceof Enemy ? (1 << 8) : 0)
+            | (!(e instanceof Enemy) && e instanceof OwnableEntity pet && pet.getOwnerReference() != null ? (1 << 9) : 0);
+        float hp = 0.0f;
+        if (e instanceof LivingEntity le) {
+            hp = le.getHealth();
+            eFlags |= le.hurtTime > 0 ? (1 << 10) : 0;
+        }
+        putLe64(buf, pos, liveEntityId(e.getId()));
+        putLe64(buf, pos + 8, entityTypeHash(e.getType()));
+        putLe32(buf, pos + 16, dimensionId(e.level()));
+        putLe32(buf, pos + 20, eFlags);
+        putLe64(buf, pos + 24, Double.doubleToRawLongBits(e.getX()));
+        putLe64(buf, pos + 32, Double.doubleToRawLongBits(e.getY()));
+        putLe64(buf, pos + 40, Double.doubleToRawLongBits(e.getZ()));
+        putLe64(buf, pos + 48, Double.doubleToRawLongBits(vel != null ? vel.x : 0.0));
+        putLe64(buf, pos + 56, Double.doubleToRawLongBits(vel != null ? vel.y : 0.0));
+        putLe64(buf, pos + 64, Double.doubleToRawLongBits(vel != null ? vel.z : 0.0));
+        putLe64(buf, pos + 72, Double.doubleToRawLongBits(bb != null ? bb.minX : e.getX()));
+        putLe64(buf, pos + 80, Double.doubleToRawLongBits(bb != null ? bb.minY : e.getY()));
+        putLe64(buf, pos + 88, Double.doubleToRawLongBits(bb != null ? bb.minZ : e.getZ()));
+        putLe64(buf, pos + 96, Double.doubleToRawLongBits(bb != null ? bb.maxX : e.getX()));
+        putLe64(buf, pos + 104, Double.doubleToRawLongBits(bb != null ? bb.maxY : e.getY()));
+        putLe64(buf, pos + 112, Double.doubleToRawLongBits(bb != null ? bb.maxZ : e.getZ()));
+        putLe32(buf, pos + 120, Float.floatToRawIntBits(e.getYRot()));
+        putLe32(buf, pos + 124, Float.floatToRawIntBits(e.getXRot()));
+        putLe32(buf, pos + 128, Float.floatToRawIntBits(hp));
+        putLe32(buf, pos + 132, 0);
+    }
+
+    /** Upserts one server entity (plus optional EEX1 extras) without clearing the active mirror snapshot. */
+    private void streamSingleEntity(Entity e) {
+        if (e == null || e.isRemoved()) {
+            return;
+        }
+        byte[] buf = singleEntityMirrorBuf;
+        int tick = mirrorTick;
+        putLe32(buf, 0, MEM1_MAGIC);
+        putLe16(buf, 4, 0);
+        putLe16(buf, 6, 0);
+        putLe32(buf, 8, 1);
+        putLe32(buf, 12, tick);
+        encodeEntityMirrorRecord(e, buf, MEM1_HEADER_BYTES);
+        runtime.publishEntityMirrorBatch(buf, 0, MEM1_HEADER_BYTES + MEM1_ENTITY_BYTES);
+        if (runtime.isWorldReadActive()) {
+            serverEntityExtras.syncSingle(e, this, runtime, tick);
+        }
     }
 
     private long mobEffectHash(Holder<MobEffect> holder) {
@@ -11733,6 +11758,189 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         );
     }
 
+    /**
+     * {@code TAIL_FILTER_RETURN} hook on {@code EntityType.create(Level, EntitySpawnRequest)}.
+     * Marks server-side {@link MarrowEntity} instances created with {@link EntitySpawnReason#LOAD}
+     * so {@code ENTITY_EVENT_LOADED} fires once after tracking begins.
+     */
+    public static Entity onEntityTypeCreate(Entity created, EntitySpawnRequest request) {
+        if (created instanceof MarrowEntity me
+            && request != null
+            && request.reason() == EntitySpawnReason.LOAD
+            && !me.level().isClientSide()) {
+            me.markLoadedFromSave();
+        }
+        return created;
+    }
+
+    /**
+     * {@code TAIL} hook on {@code ServerLevel$EntityCallbacks.onTrackingStart(Entity)}.
+     * Fires {@code ENTITY_EVENT_LOADED} once for a save-loaded {@link MarrowEntity} after it is
+     * registered in {@code visibleEntityStorage}, tracked by {@code ServerChunkCache}, and
+     * published into the native entity mirror so handlers can read and write it by ID.
+     */
+    public static void onServerEntityTrackingStart(Entity entity) {
+        if (!(entity instanceof MarrowEntity me) || !(me.level() instanceof ServerLevel level)) {
+            return;
+        }
+        if (!me.consumePendingLoadEvent()) {
+            return;
+        }
+        Mc264Adapter ad = active;
+        if (ad == null || !ad.runtime.hasActiveExtHooks()) {
+            return;
+        }
+        if (ad.runtime.isEntityMirrorActive()) {
+            ad.streamSingleEntity(me);
+        }
+        BlockPos pos = me.blockPosition();
+        ad.runtime.dispatchEntityEvent(
+            HostCoreRuntime.ENTITY_EVENT_LOADED,
+            liveEntityId(me.getId()),
+            me.marrowDefId(),
+            dimensionId(level),
+            WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()),
+            0L,
+            0,
+            0L,
+            0.0f,
+            0
+        );
+    }
+
+    /** Enters a deferred-drain scope around {@link MarrowEntity#hurtServer} when extended hooks are active. */
+    static HostCoreRuntime beginMarrowEntityHurt() {
+        Mc264Adapter ad = active;
+        if (ad == null) {
+            return null;
+        }
+        return ad.runtime.beginEntityEventHit() ? ad.runtime : null;
+    }
+
+    /** Leaves a deferred-drain scope entered by {@link #beginMarrowEntityHurt()} and drains queued commands. */
+    static void endMarrowEntityHurt(HostCoreRuntime hitRt, DamageSource source) {
+        if (hitRt == null) {
+            return;
+        }
+        Entity causing = source != null ? source.getEntity() : null;
+        long actorId = causing instanceof ServerPlayer sp ? liveEntityId(sp.getId()) : 0L;
+        hitRt.endEntityEventHit(actorId);
+    }
+
+    /**
+     * Dispatches {@code ENTITY_EVENT_HURT} for an attempted hit on a {@link MarrowEntity}.
+     * Returns {@code -1.0f} when cancelled, or the sanitized non-negative outgoing damage amount
+     * (including {@code 0.0f}, which still passes through vanilla hit and knockback).
+     */
+    static float onMarrowEntityHurt(MarrowEntity target, ServerLevel level, DamageSource source, float amount) {
+        float safeAmount = Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
+        Mc264Adapter ad = active;
+        if (ad == null || target == null || level == null) {
+            return safeAmount;
+        }
+        Entity causing = source != null ? source.getEntity() : null;
+        Entity attacker = causing != null ? causing : (source != null ? source.getDirectEntity() : null);
+        long attackerId = attacker != null ? liveEntityId(attacker.getId()) : 0L;
+        int playerId = causing instanceof ServerPlayer sp ? sp.getId() : 0;
+        BlockPos pos = target.blockPosition();
+        return ad.runtime.dispatchEntityEvent(
+            HostCoreRuntime.ENTITY_EVENT_HURT,
+            liveEntityId(target.getId()),
+            target.marrowDefId(),
+            dimensionId(level),
+            WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()),
+            attackerId,
+            playerId,
+            damageTypeHash(source),
+            safeAmount,
+            combatFlagsFor(source, causing)
+        );
+    }
+
+    /** Dispatches {@code ENTITY_EVENT_DEATH} once from {@link MarrowEntity#die}. */
+    static void onMarrowEntityDeath(MarrowEntity target, ServerLevel level, DamageSource source) {
+        Mc264Adapter ad = active;
+        if (ad == null || target == null || level == null || !ad.runtime.hasActiveExtHooks()) {
+            return;
+        }
+        Entity causing = source != null ? source.getEntity() : null;
+        Entity attacker = causing != null ? causing : (source != null ? source.getDirectEntity() : null);
+        long attackerId = attacker != null ? liveEntityId(attacker.getId()) : 0L;
+        int playerId = causing instanceof ServerPlayer sp ? sp.getId() : 0;
+        BlockPos pos = target.blockPosition();
+        ad.runtime.dispatchEntityEvent(
+            HostCoreRuntime.ENTITY_EVENT_DEATH,
+            liveEntityId(target.getId()),
+            target.marrowDefId(),
+            dimensionId(level),
+            WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()),
+            attackerId,
+            playerId,
+            damageTypeHash(source),
+            0.0f,
+            combatFlagsFor(source, causing)
+        );
+    }
+
+    /** Dispatches {@code ENTITY_EVENT_REMOVED} once for permanent {@link MarrowEntity} removal. */
+    static void onMarrowEntityRemoved(MarrowEntity target, ServerLevel level) {
+        Mc264Adapter ad = active;
+        if (ad == null || target == null || level == null) {
+            return;
+        }
+        long tid = target.marrowTransientId();
+        if (tid != 0L) {
+            ad.transientToMcId.remove(tid, target.getId());
+        }
+        if (!ad.runtime.hasActiveExtHooks()) {
+            return;
+        }
+        BlockPos pos = target.blockPosition();
+        ad.runtime.dispatchEntityEvent(
+            HostCoreRuntime.ENTITY_EVENT_REMOVED,
+            liveEntityId(target.getId()),
+            target.marrowDefId(),
+            dimensionId(level),
+            WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()),
+            0L,
+            0,
+            0L,
+            0.0f,
+            0
+        );
+    }
+
+    private static long damageTypeHash(DamageSource source) {
+        if (source == null) {
+            return 0L;
+        }
+        Optional<ResourceKey<DamageType>> dtKey = source.typeHolder().unwrapKey();
+        return dtKey.isPresent() ? Xxh64.hash(dtKey.get().identifier().toString()) : 0L;
+    }
+
+    private static int combatFlagsFor(DamageSource source, Entity attacker) {
+        if (source == null) {
+            return 0;
+        }
+        int flags = 0;
+        if (source.isDirect()) {
+            flags |= HostCoreRuntime.COMBAT_FLAG_DIRECT;
+            if (attacker instanceof Player player) {
+                AttackStrengthScope scope = ATTACK_STRENGTH_SCOPE.get();
+                float strength = (scope.depth > 0 && scope.playerId == player.getId() && scope.strength >= 0.0f)
+                    ? scope.strength
+                    : player.getAttackStrengthScale(0.0f);
+                if (strength > 0.8f) {
+                    flags |= HostCoreRuntime.COMBAT_FLAG_FULL_STRENGTH;
+                }
+            }
+        }
+        if (source.is(DamageTypeTags.IS_PROJECTILE)) {
+            flags |= HostCoreRuntime.COMBAT_FLAG_PROJECTILE;
+        }
+        return flags;
+    }
+
     /** Dispatches {@code HOOK_EFFECT_TICK} from {@link MarrowMobEffect#applyEffectTick}. */
     static boolean onEffectTick(McntDefs.EffectDef def, ServerLevel level, LivingEntity entity, int amplifier) {
         Mc264Adapter ad = active;
@@ -11757,7 +11965,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (scope.depth == 0) {
             Mc264Adapter ad = active;
             if (ad != null && player != null && !player.level().isClientSide()
-                && (ad.runtime.activeHooksMask() & HostAbi.HOOK_COMBAT_DAMAGE) != 0L) {
+                && (ad.runtime.activeHooksMask() & (HostAbi.HOOK_COMBAT_DAMAGE | HostCoreRuntime.EXT_HOOK_ACTIVE_BIT)) != 0L) {
                 scope.playerId = player.getId();
                 scope.strength = player.getAttackStrengthScale(0.0f);
             } else {
@@ -11811,21 +12019,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     weaponHash = Xxh64.hash(dtKey.get().identifier().toString());
                 }
             }
-            if (source.isDirect()) {
-                flags |= HostCoreRuntime.COMBAT_FLAG_DIRECT;
-                if (attacker instanceof Player player) {
-                    AttackStrengthScope scope = ATTACK_STRENGTH_SCOPE.get();
-                    float strength = (scope.depth > 0 && scope.playerId == player.getId() && scope.strength >= 0.0f)
-                        ? scope.strength
-                        : player.getAttackStrengthScale(0.0f);
-                    if (strength > 0.8f) {
-                        flags |= HostCoreRuntime.COMBAT_FLAG_FULL_STRENGTH;
-                    }
-                }
-            }
-            if (source.is(DamageTypeTags.IS_PROJECTILE)) {
-                flags |= HostCoreRuntime.COMBAT_FLAG_PROJECTILE;
-            }
+            flags = combatFlagsFor(source, attacker);
         }
         return ad.runtime.dispatchCombatDamageAmount(
             attacker != null ? liveEntityId(attacker.getId()) : 0L,

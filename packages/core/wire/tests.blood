@@ -1772,16 +1772,19 @@ test "BMOD_OP_EXT_HOOK and MPL1 constants preserve HOOK_ACTIVE_COUNT=48 and ABI_
     assert EXT_HOOK_ACTIVE_BIT == (1u64 << 62u64)
     assert EXT_HOOK_DISPATCH_TAG == (1u64 << 62u64)
     assert (EXT_HOOK_ACTIVE_BIT & ((1u64 << 48u64) - 1u64)) == 0u64
-    assert EXT_HOOK_COUNT == 2u64
-    assert EXT_HOOK_ID_PLAYER_DEATH == 1u32 && EXT_HOOK_ID_PLAYER_RESPAWN == 2u32
-    assert EXT_HOOK_PLAYER_DEATH == 1u64 && EXT_HOOK_PLAYER_RESPAWN == 2u64
-    assert EXT_HOOK_VALID_MASK == (EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN)
+    assert EXT_HOOK_COUNT == 3u64
+    assert EXT_HOOK_ID_PLAYER_DEATH == 1u32 && EXT_HOOK_ID_PLAYER_RESPAWN == 2u32 && EXT_HOOK_ID_ENTITY_EVENT == 3u32
+    assert EXT_HOOK_PLAYER_DEATH == 1u64 && EXT_HOOK_PLAYER_RESPAWN == 2u64 && EXT_HOOK_ENTITY_EVENT == 4u64
+    assert EXT_HOOK_VALID_MASK == (EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT)
     assert ext_hook_bit_for_id(0u32) == 0u64
     assert ext_hook_bit_for_id(1u32) == EXT_HOOK_PLAYER_DEATH
     assert ext_hook_bit_for_id(2u32) == EXT_HOOK_PLAYER_RESPAWN
-    assert ext_hook_bit_for_id(3u32) == 0u64
+    assert ext_hook_bit_for_id(3u32) == EXT_HOOK_ENTITY_EVENT
+    assert ext_hook_bit_for_id(4u32) == 0u64
     assert ext_hook_bit_for_id(0xFFFF_FFFFu32) == 0u64
     assert is_ext_hook_dispatch(EXT_HOOK_DISPATCH_TAG | 1u64)
+    assert is_ext_hook_dispatch(EXT_HOOK_DISPATCH_TAG | 3u64)
+    assert EXT_HOOK_EVENT_ID_BASE == 1000u16
     assert !is_ext_hook_dispatch(HOOK_PLAYER_JOIN)
     assert !is_ext_hook_dispatch(1u64 << 47u64)
 
@@ -1795,7 +1798,7 @@ test "BMOD_OP_EXT_HOOK and MPL1 constants preserve HOOK_ACTIVE_COUNT=48 and ABI_
     assert PLAYER_DEATH_FLAG_MASK == 7u32 && PLAYER_RESPAWN_FLAG_MASK == 3u32
 
     let s: AbiSchema = canonical_abi_schema()
-    assert s.hooks.len() == 48u64
+    assert s.hooks.len() == HOOK_ACTIVE_COUNT
     assert compute_abi_schema_hash(s) == 0xFCFF118FD76C8DA1u64
     assert ABI_SCHEMA_HASH == 0xFCFF118FD76C8DA1u64
 }

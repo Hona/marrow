@@ -2972,7 +2972,12 @@ public final class Mc264HooksTest {
                 "MarrowEntity defines isSaveable, save, saveAsPassenger, hasExactlyOnePlayerPassenger, describeMountFailure");
             check(!names.contains("shouldBeSaved"),
                 "MarrowEntity inherits Entity.shouldBeSaved so chunk unload still evicts non-saveable entities");
+            check(names.contains("hurtServer") && names.contains("die")
+                    && names.contains("onRemoval") && names.contains("markLoadedFromSave")
+                    && names.contains("consumePendingLoadEvent"),
+                "MarrowEntity defines hurtServer, die, onRemoval, markLoadedFromSave, consumePendingLoadEvent");
             testNonSaveableMarrowEntityBehavior(meBytes, am);
+            testMarrowEntityLifecycleBehavior(meBytes, am);
         }
 
         // Survival block-break, interaction, placement, DFU, and section-dirty wiring checks.
@@ -3600,6 +3605,23 @@ public final class Mc264HooksTest {
             cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), pub, c ->
                 c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V")).return_());
         }));
+        ClassDesc cdSrvLevel = ClassDesc.ofInternalName("net/minecraft/server/level/ServerLevel");
+        map.put("net.minecraft.server.level.ServerLevel", cf.build(cdSrvLevel, cb -> {
+            cb.withFlags(pub);
+            cb.withSuperclass(cdLevel);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), pub, c ->
+                c.aload(0).iconst_0().invokespecial(cdLevel, "<init>", MethodTypeDesc.ofDescriptor("(Z)V")).return_());
+        }));
+        ClassDesc cdRemovalReason = ClassDesc.ofInternalName("net/minecraft/world/entity/Entity$RemovalReason");
+        map.put("net.minecraft.world.entity.Entity$RemovalReason", cf.build(cdRemovalReason, cb -> {
+            cb.withFlags(pub | ClassFile.ACC_FINAL);
+            cb.withField("destroy", ConstantDescs.CD_boolean, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("(Z)V"), pub, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V"))
+                    .aload(0).iload(1).putfield(cdRemovalReason, "destroy", ConstantDescs.CD_boolean).return_());
+            cb.withMethodBody("shouldDestroy", MethodTypeDesc.ofDescriptor("()Z"), pub, c ->
+                c.aload(0).getfield(cdRemovalReason, "destroy", ConstantDescs.CD_boolean).ireturn());
+        }));
         map.put("net.minecraft.world.level.chunk.storage.EntityStorage", cf.build(cdEntityStorage, cb -> {
             cb.withFlags(pub);
             cb.withField("lastRoot", cdCompound, pub);
@@ -3820,6 +3842,270 @@ public final class Mc264HooksTest {
             ids.add((String) item.getClass().getField("id").get(item));
         }
         return ids;
+    }
+
+    /**
+     * Executes the real compiled {@code MarrowEntity.class} lifecycle overrides ({@code hurtServer},
+     * {@code die}, {@code onRemoval}, {@code markLoadedFromSave}, {@code consumePendingLoadEvent})
+     * and the real {@code Mc264Adapter.onEntityTypeCreate} method against synthetic {@code 26.4.1}
+     * stubs, verifying cancel, zero-damage pass-through, rewrite, deferred-hit ordering, once-only
+     * death/removal/load, and {@code RemovalReason.shouldDestroy()} / {@code EntitySpawnReason.LOAD}
+     * filtering.
+     */
+    private static void testMarrowEntityLifecycleBehavior(byte[] meBytes, ClassModel am) throws Exception {
+        int pub = ClassFile.ACC_PUBLIC;
+        int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+        ClassDesc cdLevel = ClassDesc.ofInternalName("net/minecraft/world/level/Level");
+        ClassDesc cdSrvLevel = ClassDesc.ofInternalName("net/minecraft/server/level/ServerLevel");
+        ClassDesc cdEntity = ClassDesc.ofInternalName(Mc264Hooks.CLS_ENTITY);
+        ClassDesc cdEntityType = ClassDesc.ofInternalName(Mc264Hooks.CLS_ENTITY_TYPE);
+        ClassDesc cdPathfinder = ClassDesc.ofInternalName("net/minecraft/world/entity/PathfinderMob");
+        ClassDesc cdDmg = ClassDesc.ofInternalName("net/minecraft/world/damagesource/DamageSource");
+        ClassDesc cdRemoval = ClassDesc.ofInternalName("net/minecraft/world/entity/Entity$RemovalReason");
+        ClassDesc cdSpawnReason = ClassDesc.ofInternalName("net/minecraft/world/entity/EntitySpawnReason");
+        ClassDesc cdSpawnReq = ClassDesc.ofInternalName("net/minecraft/world/entity/EntitySpawnRequest");
+        ClassDesc cdMe = ClassDesc.ofInternalName("com/marrow/mc264/MarrowEntity");
+        ClassDesc cdAd = ClassDesc.ofInternalName(Mc264Hooks.ADAPTER);
+        ClassDesc cdRt = ClassDesc.ofInternalName("com/marrow/hostcore/HostCoreRuntime");
+        ClassDesc cdList = ClassDesc.of("java.util.List");
+        ClassDesc cdArrayList = ClassDesc.of("java.util.ArrayList");
+
+        Map<String, byte[]> map = buildNonSaveableMountStubs();
+        ClassFile cf = ClassFile.of();
+
+        // Synthetic HostCoreRuntime token (never instantiated via real FFM).
+        map.put("com.marrow.hostcore.HostCoreRuntime", cf.build(cdRt, cb -> {
+            cb.withFlags(pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), pub, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V")).return_());
+        }));
+        map.put("net.minecraft.world.entity.EntitySpawnReason", cf.build(cdSpawnReason, cb -> {
+            cb.withFlags(pub | ClassFile.ACC_FINAL);
+            cb.withField("LOAD", cdSpawnReason, pubStatic | ClassFile.ACC_FINAL);
+            cb.withField("COMMAND", cdSpawnReason, pubStatic | ClassFile.ACC_FINAL);
+            cb.withField("DIMENSION_TRAVEL", cdSpawnReason, pubStatic | ClassFile.ACC_FINAL);
+            cb.withField("NATURAL", cdSpawnReason, pubStatic | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), pub, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V")).return_());
+            cb.withMethodBody("<clinit>", MethodTypeDesc.ofDescriptor("()V"), ClassFile.ACC_STATIC, c -> {
+                for (String f : List.of("LOAD", "COMMAND", "DIMENSION_TRAVEL", "NATURAL")) {
+                    c.new_(cdSpawnReason).dup()
+                        .invokespecial(cdSpawnReason, "<init>", MethodTypeDesc.ofDescriptor("()V"))
+                        .putstatic(cdSpawnReason, f, cdSpawnReason);
+                }
+                c.return_();
+            });
+        }));
+        map.put("net.minecraft.world.entity.EntitySpawnRequest", cf.build(cdSpawnReq, cb -> {
+            cb.withFlags(pub | ClassFile.ACC_FINAL);
+            cb.withField("reason", cdSpawnReason, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdSpawnReason), pub, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V"))
+                    .aload(0).aload(1).putfield(cdSpawnReq, "reason", cdSpawnReason).return_());
+            cb.withMethodBody("reason", MethodTypeDesc.of(cdSpawnReason), pub, c ->
+                c.aload(0).getfield(cdSpawnReq, "reason", cdSpawnReason).areturn());
+        }));
+        // Recording PathfinderMob stub tracking super.hurtServer / super.die / super.onRemoval.
+        map.put("net.minecraft.world.entity.PathfinderMob", cf.build(cdPathfinder, cb -> {
+            cb.withFlags(pub);
+            cb.withSuperclass(cdEntity);
+            cb.withField("dead", ConstantDescs.CD_boolean, ClassFile.ACC_PROTECTED);
+            cb.withField("removalReason", cdRemoval, pub);
+            cb.withField("superHurtCalls", ConstantDescs.CD_int, pub);
+            cb.withField("lastSuperHurtAmount", ConstantDescs.CD_float, pub);
+            cb.withField("superDieCalls", ConstantDescs.CD_int, pub);
+            cb.withField("superRemovalCalls", ConstantDescs.CD_int, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntityType, cdLevel), pub, c ->
+                c.aload(0).aload(1).aload(2)
+                    .invokespecial(cdEntity, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntityType, cdLevel))
+                    .return_());
+            cb.withMethodBody("getRemovalReason", MethodTypeDesc.of(cdRemoval), pub, c ->
+                c.aload(0).getfield(cdPathfinder, "removalReason", cdRemoval).areturn());
+            cb.withMethodBody("hurtServer",
+                MethodTypeDesc.of(ConstantDescs.CD_boolean, cdSrvLevel, cdDmg, ConstantDescs.CD_float), pub, c ->
+                    c.aload(0).dup().getfield(cdPathfinder, "superHurtCalls", ConstantDescs.CD_int)
+                        .iconst_1().iadd().putfield(cdPathfinder, "superHurtCalls", ConstantDescs.CD_int)
+                        .aload(0).fload(3).putfield(cdPathfinder, "lastSuperHurtAmount", ConstantDescs.CD_float)
+                        .getstatic(cdAd, "events", cdList).ldc("superHurt")
+                        .invokeinterface(cdList, "add", MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object)).pop()
+                        .iconst_1().ireturn());
+            cb.withMethodBody("die", MethodTypeDesc.of(ConstantDescs.CD_void, cdDmg), pub, c ->
+                c.aload(0).dup().getfield(cdPathfinder, "superDieCalls", ConstantDescs.CD_int)
+                    .iconst_1().iadd().putfield(cdPathfinder, "superDieCalls", ConstantDescs.CD_int)
+                    .aload(0).iconst_1().putfield(cdPathfinder, "dead", ConstantDescs.CD_boolean)
+                    .return_());
+            cb.withMethodBody("onRemoval", MethodTypeDesc.of(ConstantDescs.CD_void, cdRemoval), pub, c ->
+                c.aload(0).dup().getfield(cdPathfinder, "superRemovalCalls", ConstantDescs.CD_int)
+                    .iconst_1().iadd().putfield(cdPathfinder, "superRemovalCalls", ConstantDescs.CD_int)
+                    .return_());
+        }));
+
+        // Recording Mc264Adapter stub + real onEntityTypeCreate copied from compiled Mc264Adapter.class.
+        java.lang.classfile.MethodModel realOnCreate = null;
+        for (java.lang.classfile.MethodModel mm : am.methods()) {
+            if ("onEntityTypeCreate".equals(mm.methodName().stringValue())) {
+                realOnCreate = mm;
+                break;
+            }
+        }
+        check(realOnCreate != null, "Mc264Adapter defines onEntityTypeCreate");
+        final java.lang.classfile.MethodModel onCreateMm = realOnCreate;
+        map.put("com.marrow.mc264.Mc264Adapter", cf.build(cdAd, cb -> {
+            cb.withFlags(pub | ClassFile.ACC_FINAL);
+            cb.withField("activeRt", cdRt, pubStatic);
+            cb.withField("nextHurtOut", ConstantDescs.CD_float, pubStatic);
+            cb.withField("events", cdList, pubStatic);
+            cb.withMethodBody("<clinit>", MethodTypeDesc.ofDescriptor("()V"), ClassFile.ACC_STATIC, c ->
+                c.new_(cdArrayList).dup()
+                    .invokespecial(cdArrayList, "<init>", MethodTypeDesc.ofDescriptor("()V"))
+                    .putstatic(cdAd, "events", cdList).return_());
+            cb.withMethodBody("beginMarrowEntityHurt", MethodTypeDesc.of(cdRt), pubStatic, c ->
+                c.getstatic(cdAd, "events", cdList).ldc("begin")
+                    .invokeinterface(cdList, "add", MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object)).pop()
+                    .getstatic(cdAd, "activeRt", cdRt).areturn());
+            cb.withMethodBody("onMarrowEntityHurt",
+                MethodTypeDesc.of(ConstantDescs.CD_float, cdMe, cdSrvLevel, cdDmg, ConstantDescs.CD_float), pubStatic, c ->
+                    c.getstatic(cdAd, "events", cdList).ldc("hurt")
+                        .invokeinterface(cdList, "add", MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object)).pop()
+                        .getstatic(cdAd, "nextHurtOut", ConstantDescs.CD_float).freturn());
+            cb.withMethodBody("endMarrowEntityHurt",
+                MethodTypeDesc.of(ConstantDescs.CD_void, cdRt, cdDmg), pubStatic, c ->
+                    c.getstatic(cdAd, "events", cdList).ldc("end")
+                        .invokeinterface(cdList, "add", MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object)).pop()
+                        .return_());
+            cb.withMethodBody("onMarrowEntityDeath",
+                MethodTypeDesc.of(ConstantDescs.CD_void, cdMe, cdSrvLevel, cdDmg), pubStatic, c ->
+                    c.getstatic(cdAd, "events", cdList).ldc("death")
+                        .invokeinterface(cdList, "add", MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object)).pop()
+                        .return_());
+            cb.withMethodBody("onMarrowEntityRemoved",
+                MethodTypeDesc.of(ConstantDescs.CD_void, cdMe, cdSrvLevel), pubStatic, c ->
+                    c.getstatic(cdAd, "events", cdList).ldc("removed")
+                        .invokeinterface(cdList, "add", MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object)).pop()
+                        .return_());
+            if (onCreateMm != null) {
+                cb.with(onCreateMm);
+            }
+        }));
+        map.put("com.marrow.mc264.MarrowEntity", meBytes);
+
+        // Child-first loader (ByteMapClassLoader resolves map entries before parent).
+        ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+        Class<?> lvlCls = cl.loadClass("net.minecraft.world.level.Level");
+        Class<?> srvLvlCls = cl.loadClass("net.minecraft.server.level.ServerLevel");
+        Class<?> etCls = cl.loadClass("net.minecraft.world.entity.EntityType");
+        Class<?> entCls = cl.loadClass("net.minecraft.world.entity.Entity");
+        Class<?> pfCls = cl.loadClass("net.minecraft.world.entity.PathfinderMob");
+        Class<?> dmgCls = cl.loadClass("net.minecraft.world.damagesource.DamageSource");
+        Class<?> remCls = cl.loadClass("net.minecraft.world.entity.Entity$RemovalReason");
+        Class<?> srCls = cl.loadClass("net.minecraft.world.entity.EntitySpawnReason");
+        Class<?> reqCls = cl.loadClass("net.minecraft.world.entity.EntitySpawnRequest");
+        Class<?> meCls = cl.loadClass("com.marrow.mc264.MarrowEntity");
+        Class<?> adCls = cl.loadClass("com.marrow.mc264.Mc264Adapter");
+        Class<?> rtCls = cl.loadClass("com.marrow.hostcore.HostCoreRuntime");
+
+        @SuppressWarnings("unchecked")
+        List<String> events = (List<String>) adCls.getField("events").get(null);
+        Object srvLvl = srvLvlCls.getConstructor().newInstance();
+        Object cliLvl = lvlCls.getConstructor(boolean.class).newInstance(true);
+        Object saveType = etCls.getConstructor(boolean.class).newInstance(true);
+        Object dmg = dmgCls.getConstructor().newInstance();
+        Object rtTok = rtCls.getConstructor().newInstance();
+        java.lang.reflect.Constructor<?> meCtor = meCls.getConstructor(etCls, lvlCls, int.class, long.class);
+        java.lang.reflect.Method hurtM = meCls.getMethod("hurtServer", srvLvlCls, dmgCls, float.class);
+        java.lang.reflect.Method dieM = meCls.getMethod("die", dmgCls);
+        java.lang.reflect.Method onRemM = meCls.getMethod("onRemoval", remCls);
+        java.lang.reflect.Method consumeLoadM = meCls.getDeclaredMethod("consumePendingLoadEvent");
+        consumeLoadM.setAccessible(true);
+        java.lang.reflect.Method onCreateM = adCls.getMethod("onEntityTypeCreate", entCls, reqCls);
+
+        // 1. hurtServer: inactive fast path, rewrite, 0.0f pass-through, -1.0f cancel, end strictly after superHurt.
+        Object me = meCtor.newInstance(saveType, srvLvl, 2, 0L);
+        adCls.getField("activeRt").set(null, null);
+        events.clear();
+        check(Boolean.TRUE.equals(hurtM.invoke(me, srvLvl, dmg, 7.0f)), "i476: inactive hurtServer calls super");
+        check(events.equals(List.of("begin", "superHurt")), "i476: inactive hurtServer skips hook/end: " + events);
+        check(pfCls.getField("lastSuperHurtAmount").getFloat(me) == 7.0f, "i476: inactive amount preserved");
+
+        adCls.getField("activeRt").set(null, rtTok);
+        adCls.getField("nextHurtOut").setFloat(null, 3.25f);
+        events.clear();
+        check(Boolean.TRUE.equals(hurtM.invoke(me, srvLvl, dmg, 7.0f)), "i476: rewritten hurtServer calls super");
+        check(events.equals(List.of("begin", "hurt", "superHurt", "end")), "i476: end runs after superHurt: " + events);
+        check(pfCls.getField("lastSuperHurtAmount").getFloat(me) == 3.25f, "i476: rewritten amount passed to super");
+
+        adCls.getField("nextHurtOut").setFloat(null, 0.0f);
+        events.clear();
+        check(Boolean.TRUE.equals(hurtM.invoke(me, srvLvl, dmg, 7.0f)), "i476: zero-damage hurtServer passes through");
+        check(events.equals(List.of("begin", "hurt", "superHurt", "end")), "i476: zero-damage calls superHurt");
+        check(pfCls.getField("lastSuperHurtAmount").getFloat(me) == 0.0f, "i476: 0.0f passed to super");
+
+        adCls.getField("nextHurtOut").setFloat(null, -1.0f);
+        events.clear();
+        check(Boolean.FALSE.equals(hurtM.invoke(me, srvLvl, dmg, 7.0f)), "i476: cancelled hurtServer returns false");
+        check(events.equals(List.of("begin", "hurt", "end")), "i476: cancelled hurtServer skips superHurt and calls end");
+
+        // 2. die: fires once on ServerLevel; skipped when already dead or on client Level.
+        events.clear();
+        dieM.invoke(me, dmg);
+        dieM.invoke(me, dmg);
+        check(events.equals(List.of("death")), "i476: die fires once: " + events);
+
+        Object cliMe = meCtor.newInstance(saveType, cliLvl, 2, 0L);
+        events.clear();
+        dieM.invoke(cliMe, dmg);
+        check(events.isEmpty(), "i476: client die does not fire");
+
+        // 3. onRemoval: only shouldDestroy() reasons (KILLED, DISCARDED) fire, at most once.
+        Object rKilled = remCls.getConstructor(boolean.class).newInstance(true);
+        Object rDiscarded = remCls.getConstructor(boolean.class).newInstance(true);
+        Object rUnloadChunk = remCls.getConstructor(boolean.class).newInstance(false);
+        Object rUnloadPlayer = remCls.getConstructor(boolean.class).newInstance(false);
+        Object rChangedDim = remCls.getConstructor(boolean.class).newInstance(false);
+
+        events.clear();
+        onRemM.invoke(me, rUnloadChunk);
+        onRemM.invoke(me, rUnloadPlayer);
+        onRemM.invoke(me, rChangedDim);
+        check(events.isEmpty(), "i476: non-destroy removals do not fire");
+        onRemM.invoke(me, rKilled);
+        onRemM.invoke(me, rDiscarded);
+        check(events.equals(List.of("removed")), "i476: KILLED fires once, repeat ignored");
+
+        // Entity whose first recorded removalReason is UNLOADED_TO_CHUNK ignores later DISCARDED.
+        Object meUnloaded = meCtor.newInstance(saveType, srvLvl, 0, 0L);
+        pfCls.getField("removalReason").set(meUnloaded, rUnloadChunk);
+        events.clear();
+        onRemM.invoke(meUnloaded, rDiscarded);
+        check(events.isEmpty(), "i476: prior UNLOADED_TO_CHUNK suppresses later DISCARDED");
+
+        // 4. onEntityTypeCreate + consumePendingLoadEvent: LOAD only, server only, once only.
+        Object reqLoad = reqCls.getConstructor(srCls).newInstance(srCls.getField("LOAD").get(null));
+        Object reqCmd = reqCls.getConstructor(srCls).newInstance(srCls.getField("COMMAND").get(null));
+        Object reqDim = reqCls.getConstructor(srCls).newInstance(srCls.getField("DIMENSION_TRAVEL").get(null));
+        Object reqNat = reqCls.getConstructor(srCls).newInstance(srCls.getField("NATURAL").get(null));
+
+        check(onCreateM.invoke(null, null, reqLoad) == null, "i476: onEntityTypeCreate preserves null");
+        Object meLoad = meCtor.newInstance(saveType, srvLvl, 1, 0L);
+        check(onCreateM.invoke(null, meLoad, reqLoad) == meLoad, "i476: onEntityTypeCreate returns entity");
+        check(Boolean.TRUE.equals(consumeLoadM.invoke(meLoad)), "i476: LOAD consumes once");
+        check(Boolean.FALSE.equals(consumeLoadM.invoke(meLoad)), "i476: second tracking start does not re-fire");
+        onCreateM.invoke(null, meLoad, reqLoad);
+        check(Boolean.FALSE.equals(consumeLoadM.invoke(meLoad)), "i476: already-fired entity cannot re-arm");
+
+        for (Object req : List.of(reqCmd, reqDim, reqNat)) {
+            Object meOther = meCtor.newInstance(saveType, srvLvl, 1, 0L);
+            onCreateM.invoke(null, meOther, req);
+            check(Boolean.FALSE.equals(consumeLoadM.invoke(meOther)), "i476: non-LOAD spawn reason does not arm");
+        }
+        Object meCliLoad = meCtor.newInstance(saveType, cliLvl, 1, 0L);
+        onCreateM.invoke(null, meCliLoad, reqLoad);
+        check(Boolean.FALSE.equals(consumeLoadM.invoke(meCliLoad)), "i476: client-side LOAD does not arm");
+
+        Object meRemBeforeTrack = meCtor.newInstance(saveType, srvLvl, 1, 0L);
+        onCreateM.invoke(null, meRemBeforeTrack, reqLoad);
+        onRemM.invoke(meRemBeforeTrack, rUnloadChunk);
+        check(Boolean.FALSE.equals(consumeLoadM.invoke(meRemBeforeTrack)), "i476: removal clears pending LOAD");
     }
 
     /**
@@ -6200,14 +6486,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 45, "expected 45 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 88,
-            "expected 88 base client target classes when agent=false, got "
+        check(serverTargets.size() == 46, "expected 46 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 89,
+            "expected 89 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 89,
-            "expected 89 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 90,
+            "expected 90 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 90, "expected 90 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 91, "expected 91 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -6278,6 +6564,7 @@ public final class Mc264HooksTest {
         for (String cls : List.of(
             Mc264Hooks.CLS_BOOTSTRAP,
             Mc264Hooks.CLS_ENTITY,
+            Mc264Hooks.CLS_ENTITY_TYPE,
             Mc264Hooks.CLS_SERVER_PLAYER,
             Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE,
             Mc264Hooks.CLS_ENTITY_STORAGE,
@@ -6872,12 +7159,50 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;")
                                 .contains(Mc264Hooks.ENTITY_MOVES + ".collide"),
                             "patched 26.4.1 Entity.collide asks EntityMoves first");
+                    } else if (Mc264Hooks.CLS_ENTITY_TYPE.equals(internal)) {
+                        String etCreateDesc = "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/EntitySpawnRequest;)Lnet/minecraft/world/entity/Entity;";
+                        int hookCalls = 0;
+                        int retCount = 0;
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                            if ("create".equals(mm.methodName().stringValue())
+                                && etCreateDesc.equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                        && Mc264Hooks.ADAPTER.equals(inv.owner().asInternalName())
+                                        && "onEntityTypeCreate".equals(inv.name().stringValue())) {
+                                        hookCalls++;
+                                    } else if (ce instanceof java.lang.classfile.instruction.ReturnInstruction) {
+                                        retCount++;
+                                    }
+                                }
+                            }
+                        }
+                        check(retCount >= 1 && hookCalls == retCount,
+                            "patched 26.4.1 EntityType.create calls onEntityTypeCreate on every return (hooks="
+                                + hookCalls + ", returns=" + retCount + ")");
                     } else if (Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS.equals(internal)) {
                         for (String name : List.of("onTrackingStart", "onTrackingEnd")) {
                             check(methodInvokes(patched, name, "(Lnet/minecraft/world/entity/Entity;)V")
                                     .contains(Mc264Hooks.ENTITY_MOVES + "." + name),
                                 "patched 26.4.1 ServerLevel.EntityCallbacks." + name + " calls EntityMoves");
                         }
+                        List<String> tsOrder = new java.util.ArrayList<>();
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                            if ("onTrackingStart".equals(mm.methodName().stringValue())
+                                && "(Lnet/minecraft/world/entity/Entity;)V".equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        tsOrder.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                    }
+                                }
+                            }
+                        }
+                        int addIdx = tsOrder.indexOf("net/minecraft/server/level/ServerChunkCache.addEntity");
+                        int tailIdx = tsOrder.lastIndexOf(Mc264Hooks.ADAPTER + ".onServerEntityTrackingStart");
+                        check(addIdx >= 0 && tailIdx > addIdx,
+                            "patched 26.4.1 ServerLevel.EntityCallbacks.onTrackingStart calls onServerEntityTrackingStart after ServerChunkCache.addEntity");
                     } else if (Mc264Hooks.CLS_CHUNK_MAP.equals(internal)) {
                         String cmDesc = "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lcom/mojang/datafixers/DataFixer;Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager;Ljava/util/concurrent/Executor;Lnet/minecraft/util/thread/BlockableEventLoop;Lnet/minecraft/world/level/chunk/LightChunkGetter;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/world/level/entity/ChunkStatusUpdateListener;Lnet/minecraft/world/level/TicketStorage;IZ)V";
                         java.util.List<String> cmOrder = new java.util.ArrayList<>();
@@ -7519,6 +7844,7 @@ public final class Mc264HooksTest {
                         }
                     }
                     if (Mc264Hooks.CLS_ENTITY.equals(internal)
+                        || Mc264Hooks.CLS_ENTITY_TYPE.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE.equals(internal)
                         || Mc264Hooks.CLS_SERVER.equals(internal)

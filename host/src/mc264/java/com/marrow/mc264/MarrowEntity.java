@@ -1,10 +1,13 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
 import java.util.Arrays;
 import java.util.List;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
@@ -38,6 +41,10 @@ public final class MarrowEntity extends PathfinderMob {
     private final int[] seatOccupants = new int[McntDefs.MAX_ENTITY_SEATS];
     private int pendingSeatRiderId = EMPTY_SEAT;
     private int pendingSeatIndex = EMPTY_SEAT;
+    private volatile boolean pendingLoadEvent;
+    private boolean loadEventFired;
+    private boolean deathEventFired;
+    private boolean removedEventFired;
 
     /** Constructs a {@code MarrowEntity} with default Marrow metadata ({@code 0}) and no seats. */
     public MarrowEntity(EntityType<? extends PathfinderMob> type, Level level) {
@@ -289,6 +296,73 @@ public final class MarrowEntity extends PathfinderMob {
         // match EntityAttachments.transformPoint by rotating by -yRot * DEG_TO_RAD.
         return new Vec3(seat.x() * scale, seat.y() * scale, seat.z() * scale)
             .yRot(-this.getYRot() * DEG_TO_RAD);
+    }
+
+    /** Marks this entity as freshly instantiated via {@code EntitySpawnReason.LOAD} on the server. */
+    void markLoadedFromSave() {
+        if (!this.loadEventFired && !this.isRemoved()) {
+            this.pendingLoadEvent = true;
+        }
+    }
+
+    /**
+     * Consumes the pending {@code ENTITY_EVENT_LOADED} flag at most once after tracking begins.
+     * Returns {@code true} only for the first tracking start of a save-loaded entity.
+     */
+    boolean consumePendingLoadEvent() {
+        if (!this.pendingLoadEvent || this.loadEventFired || this.isRemoved()) {
+            return false;
+        }
+        this.pendingLoadEvent = false;
+        this.loadEventFired = true;
+        return true;
+    }
+
+    @Override
+    public boolean hurtServer(ServerLevel level, DamageSource source, float amount) {
+        HostCoreRuntime hitRt = Mc264Adapter.beginMarrowEntityHurt();
+        if (hitRt == null) {
+            return super.hurtServer(level, source, amount);
+        }
+        try {
+            float filtered = Mc264Adapter.onMarrowEntityHurt(this, level, source, amount);
+            if (filtered < 0.0f) {
+                return false;
+            }
+            return super.hurtServer(level, source, filtered);
+        } finally {
+            Mc264Adapter.endMarrowEntityHurt(hitRt, source);
+        }
+    }
+
+    @Override
+    public void die(DamageSource source) {
+        boolean shouldFire = !this.deathEventFired && !this.isRemoved() && !this.dead
+            && this.level() instanceof ServerLevel;
+        if (shouldFire) {
+            this.deathEventFired = true;
+        }
+        super.die(source);
+        if (shouldFire && this.level() instanceof ServerLevel serverLevel) {
+            Mc264Adapter.onMarrowEntityDeath(this, serverLevel, source);
+        }
+    }
+
+    @Override
+    public void onRemoval(RemovalReason reason) {
+        super.onRemoval(reason);
+        this.pendingLoadEvent = false;
+        RemovalReason effective = this.getRemovalReason();
+        if (effective == null) {
+            effective = reason;
+        }
+        if (!this.removedEventFired
+            && effective != null
+            && effective.shouldDestroy()
+            && this.level() instanceof ServerLevel serverLevel) {
+            this.removedEventFired = true;
+            Mc264Adapter.onMarrowEntityRemoved(this, serverLevel);
+        }
     }
 
     @Override

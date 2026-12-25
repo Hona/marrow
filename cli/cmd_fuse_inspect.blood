@@ -10828,6 +10828,22 @@ test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
         assert r_hp_21.warnings.len() == 1u64
         assert r_hp_21.warnings[0u64].contains(".HudPhase")
 
+        // .EntityEvent (extended hook, 0 canonical HOOK_* bits) is wired on 26.4.1 and unwired on 1.21.1.
+        let ee_dir: str = pjoin(base, "entityevent")
+        assert fs_mkdir_all(ee_dir)
+        assert fs_write_text(
+            pjoin(ee_dir, "marrow.blood"),
+            "Mod {\n    id: \"entityevent\"\n    name: \"EntityEvent\"\n    version: \"0.1.0\"\n    side: .Server\n    mc: [\"1.21.1\", \"26.4.1\"]\n    caps: [.WorldWrite]\n    hooks: [.EntityEvent]\n    deps: []\n}\n",
+        )
+        let r_ee_264: FuseRunResult = fuse_mods_from_dir_with_opts(ee_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert r_ee_264.summary.err.len() == 0u64
+        assert r_ee_264.warnings.len() == 0u64
+        assert r_ee_264.summary.union_hooks == 0u64
+        let r_ee_21: FuseRunResult = fuse_mods_from_dir_with_opts(ee_dir, "", "1.21.1", false, false, fuse_extra_opts_empty())
+        assert r_ee_21.summary.err.len() == 0u64
+        assert r_ee_21.warnings.len() == 1u64
+        assert r_ee_21.warnings[0u64].contains(".EntityEvent")
+
         // Compiled clot assembly surfaces the same warning and exits cleanly.
         let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x00u8, 0x01u8]
         match assemble_compiled_clot(mod_dir, "26.4.1", false, false, fake_bmod) {

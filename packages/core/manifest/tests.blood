@@ -2428,6 +2428,62 @@ test "terrain_preview parses, requires CAP_GEN, round-trips, and wires BMOD_OP_T
     assert fused_both.contains("atlas.on_job(kind, in_vec.view_of())")
 }
 
+test "EntityEvent extended hook parses, requires WorldWrite, round-trips, and wires BMOD_OP_EXT_HOOK" {
+    assert HOOK_COUNT.to_u64() == wire.HOOK_ACTIVE_COUNT
+    assert ext_hook_from_name("EntityEvent") == .Some(EXT_HOOK_ENTITY_EVENT)
+    assert ext_hook_from_name(".EntityEvent") == .Some(EXT_HOOK_ENTITY_EVENT)
+    assert ext_hook_from_name("..EntityEvent") == .None
+    assert hook_from_name(".EntityEvent") == .None
+    assert ext_hook_name(2u32) == "EntityEvent"
+    assert ext_hook_fn_name(2u32) == "on_entity_event"
+    assert ext_hook_param_sig(2u32) == ""
+    assert ext_hook_required_caps(2u32) == CAP_WORLD_WRITE
+    assert !has_unknown_ext_hooks(EXT_HOOK_ENTITY_EVENT)
+    assert !has_unknown_ext_hooks(EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN)
+    assert has_unknown_ext_hooks(1u64 << 3u64)
+    assert (ext_hook_allowed_svc_mask(EXT_HOOK_ENTITY_EVENT) & SVC_BIT_WORLD_WRITE) != 0u64
+    assert (ext_hook_allowed_svc_mask(EXT_HOOK_ENTITY_EVENT) & SVC_BIT_UI) == 0u64
+    assert unwired_host_ext_hooks(EXT_HOOK_ENTITY_EVENT, wire.MC_26_4_1) == 0u64
+    assert unwired_host_ext_hooks(EXT_HOOK_ENTITY_EVENT, wire.MC_1_21_1) == EXT_HOOK_ENTITY_EVENT
+    assert format_hooks_all(HOOK_SERVER_TICK, EXT_HOOK_ENTITY_EVENT) == "[.ServerTick, .EntityEvent]"
+    assert format_hooks_all(0u64, 1u64 << 3u64) == "[]"
+
+    let m: ModManifest = parse_manifest(
+        "Mod { id: \"mobs\", version: \"1.0.0\", side: .Server, caps: [.WorldWrite, .Hud], hooks: [.EntityEvent] }",
+    )?
+    assert m.hooks_mask == 0u64
+    assert m.ext_hooks_mask == EXT_HOOK_ENTITY_EVENT
+    assert clone_manifest(m).ext_hooks_mask == EXT_HOOK_ENTITY_EVENT
+    let rt: ModManifest = parse_manifest(format_manifest(m))?
+    assert rt.hooks_mask == 0u64 && rt.ext_hooks_mask == EXT_HOOK_ENTITY_EVENT
+    assert check_hook_caps(m) is .Ok
+
+    let nocap: ModManifest = parse_manifest(
+        "Mod { id: \"bad\", version: \"1.0.0\", caps: [.WorldRead], hooks: [.EntityEvent] }",
+    )?
+    assert check_hook_caps(nocap) is .Err
+    assert emit_fused_bmod_shim_checked("fused_pack", "fused_pack", [nocap], [0u32], ["bad"]) is .Err
+
+    let quiet: ModManifest = make_mod("quiet", 0u64, HOOK_SERVER_TICK, [])
+    let fused: str = emit_fused_bmod_shim("fused_pack", "fused_pack", [quiet, m], [0u32, 1u32], ["quiet", "mobs"])
+    assert fused.contains("pub const BMOD_OP_EXT_HOOK: u64 = 10u64")
+    assert fused.contains("pub const BMOD_SLOT_FEAT_EXT_HOOKS: u64 = 16u64")
+    assert fused.contains("pub const BMOD_EXT_HOOKS_TAG: u64 = 0x424D_4831_0000_0000u64")
+    assert fused.contains("else if a0 == 5u64 { (BMOD_EXT_HOOKS_TAG | bmod_slot_ext_hooks(a1)).to_i64() }")
+    assert fused.contains("10u64 => provide { BmodC } { bmod_dispatch_ext_hook(a1, a0) },")
+    assert fused.contains("1u64 => BMOD_SLOT_FEAT_EXT_HOOKS,")
+    assert fused.contains("1u64 => 0x0000000000000004u64,")
+    assert fused.contains("if ext_id == 3u64 {")
+    assert fused.contains("let _ = mobs.on_entity_event()")
+    assert !fused.contains("quiet.on_entity_event(")
+    // Server-side scoping must not provide BmodUiLayer to .EntityEvent even when .Hud is declared.
+    assert !fused.contains("BmodUiLayer")
+
+    let unk: ModManifest = make_mod("unk", CAP_WORLD_WRITE, 0u64, [])
+    unk.ext_hooks_mask = 1u64 << 5u64
+    assert topo_err_of([unk], true) == .Some(ManifestError.Syntax { line: 0u32 })
+}
+
 @budget(max_heap_allocs: 0)
 priv fn zero_alloc_allowlist_probe(code_ok: [u8], code_bad: [u8], asset_ok: [u8], asset_bad: [u8]) -> u64 {
     let acc: u64 = 0u64
@@ -2745,8 +2801,8 @@ test "PlayerDeath and PlayerRespawn parse, round-trip, gate .WorldRead, and wire
     assert ext_hook_from_name(".PlayerRespawn") == .Some(EXT_HOOK_PLAYER_RESPAWN)
     assert ext_hook_from_name("Nope") is .None
     assert !has_unknown_ext_hooks(EXT_HOOK_VALID_MASK)
-    assert has_unknown_ext_hooks(1u64 << 2u64)
-    assert has_unknown_hooks(1u64 << 48u64)
+    assert has_unknown_ext_hooks(1u64 << 3u64)
+    assert has_unknown_hooks(1u64 << HOOK_COUNT.to_u64())
 
     let graves: ModManifest = parse_manifest(
         "Mod { id: \"graves\", version: \"1.0.0\", caps: [.WorldRead, .WorldWrite, .Hud, .Input], hooks: [.PlayerDeath, .PlayerRespawn] }",

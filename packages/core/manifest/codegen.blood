@@ -1137,6 +1137,7 @@ priv fn push_bmod_ext_hook_slots(
     ebit: u32,
 ) {
     let emask: u64 = 1u64 << ebit.to_u64()
+    let has_arg: bool = ext_hook_param_sig(ebit).len() > 0u64
     let s: u64 = 0u64
     while s < slots.len() {
         let midx: u64 = slots[s].to_u64()
@@ -1167,7 +1168,11 @@ priv fn push_bmod_ext_hook_slots(
             b.push_str(slot_ns[s])
             b.push_byte('.')
             b.push_str(ext_hook_fn_name(ebit))
-            b.push_str("(ev)\n")
+            if has_arg {
+                b.push_str("(ev)\n")
+            } else {
+                b.push_str("()\n")
+            }
             b.push_str("                }\n")
             b.push_str("            }\n")
         }
@@ -1235,6 +1240,15 @@ priv fn push_bmod_ext_hook_fns(
         b.push_str("        let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()\n")
         b.push_str("        provide { marrow.VtableInvoker = BmodCInvoker } {\n")
         push_bmod_ext_hook_slots(mut b, mods, slots, slot_ns, 1u32)
+        b.push_str("        }\n")
+        b.push_str("        return 0i64\n")
+        b.push_str("    }\n")
+    }
+    if (union_ext_hooks & EXT_HOOK_ENTITY_EVENT) != 0u64 {
+        b.push_str("    if ext_id == 3u64 {\n")
+        b.push_str("        let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()\n")
+        b.push_str("        provide { marrow.VtableInvoker = BmodCInvoker } {\n")
+        push_bmod_ext_hook_slots(mut b, mods, slots, slot_ns, 2u32)
         b.push_str("        }\n")
         b.push_str("        return 0i64\n")
         b.push_str("    }\n")

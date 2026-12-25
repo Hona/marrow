@@ -267,7 +267,7 @@ pub struct EventContext {
     /// Interaction hand ordinal (`0` main hand, `1` offhand).
     pub hand: u8
     /// Interaction or event flags (bit `0` sneaking, bit `1` offhand). In `on_command_exec` the permission level of
-    /// the sender (`0..=4`), see `CommandEvent.perm_level`.
+    /// the sender (`0..=4`), see `CommandEvent.perm_level`. In `on_entity_event`, bits `24..27` carry `ENTITY_EVENT_*`.
     pub flags: u32
     /// Active dimension identifier (`0` Overworld, `-1` Nether, `1` End).
     pub dim: i32
@@ -325,6 +325,93 @@ pub fn event_target_entity(ev: EventContext) -> ai.EntityId {
         ai.EntityId { bits: ev.block_hash }
     } else {
         ai.ENTITY_NULL
+    }
+}
+
+/// Extended hook identifier of `.EntityEvent` (`wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_ENTITY_EVENT`) stored in `EventContext.hook_id`.
+pub const HOOK_ID_ENTITY_EVENT: u16 = 1003u16
+/// Bit shift of the 4-bit `ENTITY_EVENT_*` kind inside `EventContext.flags` (bits `24..27`).
+pub const ENTITY_EVENT_KIND_SHIFT: u32 = 24u32
+/// Bitmask covering the 4-bit `ENTITY_EVENT_*` kind inside `EventContext.flags` (bits `24..27`).
+pub const ENTITY_EVENT_KIND_MASK: u32 = 0x0Fu32 << 24u32
+/// `.EntityEvent` kind: a `MarrowEntity` received an attempted hit (cancellable, damage rewritable).
+/// Fires for every `hurtServer` call, including hits during vanilla damage cooldown that vanilla later ignores;
+/// zero damage still passes through to vanilla so knockback is preserved.
+pub const ENTITY_EVENT_HURT: u32 = 1u32
+/// `.EntityEvent` kind: a `MarrowEntity` died (`LivingEntity.die`, after totem-like saves).
+pub const ENTITY_EVENT_DEATH: u32 = 2u32
+/// `.EntityEvent` kind: a `MarrowEntity` was permanently removed (`KILLED` or `DISCARDED`).
+pub const ENTITY_EVENT_REMOVED: u32 = 3u32
+/// `.EntityEvent` kind: a `MarrowEntity` loaded from saved data or a chunk started tracking.
+pub const ENTITY_EVENT_LOADED: u32 = 4u32
+/// Maximum `CMD_APPLY_DAMAGE` commands queued by `.EntityEvent` handlers executed per server command drain.
+pub const ENTITY_EVENT_MAX_DAMAGES_PER_DRAIN: u32 = 16u32
+
+/// Returns the `ENTITY_EVENT_*` kind (`1..=4`) from `ev.flags` bits `24..27`, or `0` when `ev` is
+/// not a valid `.EntityEvent` context.
+@budget(max_heap_allocs: 0)
+pub fn entity_event_kind(ev: EventContext) -> u32 {
+    if ev.hook_id != HOOK_ID_ENTITY_EVENT {
+        return 0u32
+    }
+    let kind: u32 = (ev.flags & ENTITY_EVENT_KIND_MASK) >> ENTITY_EVENT_KIND_SHIFT
+    if kind >= ENTITY_EVENT_HURT && kind <= ENTITY_EVENT_LOADED { kind } else { 0u32 }
+}
+
+/// Returns the target `MarrowEntity` identifier from `ev.block_hash` for a valid
+/// `.EntityEvent` context, or `ai.ENTITY_NULL` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn entity_event_entity(ev: EventContext) -> ai.EntityId {
+    if entity_event_kind(ev) != 0u32 {
+        ai.EntityId { bits: ev.block_hash }
+    } else {
+        ai.ENTITY_NULL
+    }
+}
+
+/// Returns the zero-based `MCNT` entity definition ID from `ev.block_state_id` for a valid
+/// `.EntityEvent` context, or `0` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn entity_event_def_id(ev: EventContext) -> u32 {
+    if entity_event_kind(ev) != 0u32 {
+        ev.block_state_id
+    } else {
+        0u32
+    }
+}
+
+/// Builds a `.EntityEvent` `EventContext` with `kind` in `flags` bits `24..27`,
+/// `entity.bits` in `block_hash`, `def_id` in `block_state_id`, and `player_id` set to the lower
+/// 32 bits of a real player attacker (or `0`).
+@budget(max_heap_allocs: 0)
+pub fn entity_event_context(
+    kind: u32,
+    entity: ai.EntityId,
+    def_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    player_id: u32,
+) -> EventContext {
+    let valid_kind: u32 = if kind >= ENTITY_EVENT_HURT && kind <= ENTITY_EVENT_LOADED { kind } else { 0u32 }
+    EventContext {
+        hook_id: HOOK_ID_ENTITY_EVENT
+        face: 0u8
+        hand: 0u8
+        flags: valid_kind << ENTITY_EVENT_KIND_SHIFT
+        dim
+        x
+        y
+        z
+        cx: x >> 4i32
+        cz: z >> 4i32
+        player_id
+        block_state_id: def_id
+        meta_id: 0u32
+        damage: 0.0f32
+        block_hash: entity.bits
+        item_hash: 0u64
     }
 }
 
@@ -504,7 +591,7 @@ pub shareable service Core {
     fn command_text() -> str
     /// Marks the currently executing vetoable hook event as cancelled (`wire.OUT_CANCEL_EVENT`).
     fn cancel_event()
-    /// Returns the active `HOOK_COMBAT_DAMAGE` mailbox snapshot, or a zeroed `CombatEventInfo` outside combat damage dispatch.
+    /// Returns the active `HOOK_COMBAT_DAMAGE` or `.EntityEvent` (`ENTITY_EVENT_HURT` / `ENTITY_EVENT_DEATH`) mailbox snapshot, or a zeroed `CombatEventInfo` otherwise.
     fn combat_info() -> CombatEventInfo
     /// Marks the currently executing hook event so the host suppresses vanilla block or entity
     /// drops (`wire.OUT_SUPPRESS_VANILLA_DROPS`, `1 << 12`) without cancelling the event itself.
@@ -3500,7 +3587,7 @@ pub shareable service WorldWrite {
     /// stays open; `Ui.close_local_screen` closes the local player's container screen.
     /// Returns `true` when accepted or `false` when the command ring rejected the command.
     fn close_screen(player_id: u32) -> bool
-    /// Sets the outgoing damage override amount for the active `HOOK_COMBAT_DAMAGE` event (`HF_COMBAT_LOOT_OUT_AMT`).
+    /// Sets the outgoing damage override amount for the active `HOOK_COMBAT_DAMAGE` or `.EntityEvent` (`ENTITY_EVENT_HURT`) event (`HF_COMBAT_LOOT_OUT_AMT`).
     /// Negative or non-finite values are clamped to `0.0`.
     fn set_damage_out(_amount: f32)
     /// Requests force-loading (`force == true`) or releasing (`force == false`) chunk `(cx, cz)`

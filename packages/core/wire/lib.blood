@@ -1711,7 +1711,7 @@ pub const EXT_HOOK_DISPATCH_TAG: u64 = 1u64 << 62u64
 pub const EXT_HOOK_ID_MASK: u64 = 0xFFFF_FFFFu64
 
 /// Number of assigned extended hooks dispatched through `BMOD_OP_EXT_HOOK`.
-pub const EXT_HOOK_COUNT: u64 = 2u64
+pub const EXT_HOOK_COUNT: u64 = 3u64
 
 /// 1-based extended hook ID for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
@@ -1719,11 +1719,17 @@ pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
 /// 1-based extended hook ID for server-side `.PlayerRespawn` (`on_player_respawn`).
 pub const EXT_HOOK_ID_PLAYER_RESPAWN: u32 = 2u32
 
+/// 1-based extended hook ID for server-side `.EntityEvent` (`on_entity_event`).
+pub const EXT_HOOK_ID_ENTITY_EVENT: u32 = 3u32
+
 /// Extended hook subscription bit (`0`) for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = 1u64 << 0u64
 
 /// Extended hook subscription bit (`1`) for server-side `.PlayerRespawn` (`on_player_respawn`).
 pub const EXT_HOOK_PLAYER_RESPAWN: u64 = 1u64 << 1u64
+
+/// Extended hook subscription bit (`2`) for server-side `.EntityEvent` (`on_entity_event`).
+pub const EXT_HOOK_ENTITY_EVENT: u64 = 1u64 << 2u64
 
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = (1u64 << EXT_HOOK_COUNT) - 1u64
@@ -4142,6 +4148,9 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
     assert HOOK_HUD_PHASE == (1u64 << 47u64)
     assert (seen_hooks & HOOK_HUD_PHASE) == 0u64
     seen_hooks = seen_hooks | HOOK_HUD_PHASE
+    assert HOOK_XP_ORB == (1u64 << 48u64)
+    assert (seen_hooks & HOOK_XP_ORB) == 0u64
+    seen_hooks = seen_hooks | HOOK_XP_ORB
     assert seen_hooks == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
 
     let outs: [u32; 13] = [

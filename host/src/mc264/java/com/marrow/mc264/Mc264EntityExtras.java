@@ -293,7 +293,19 @@ final class Mc264EntityExtras {
             }
         }
 
+        /** Publishes {@code EEX1} extras for one newly tracked entity without pruning others. */
+        void syncSingle(Entity entity, Mc264Adapter adapter, HostCoreRuntime runtime, int tick) {
+            if (entity == null || entity.isRemoved()) {
+                return;
+            }
+            sync(List.of(entity), adapter, runtime, tick, false);
+        }
+
         void sync(List<Entity> entities, Mc264Adapter adapter, HostCoreRuntime runtime, int tick) {
+            sync(entities, adapter, runtime, tick, true);
+        }
+
+        private void sync(List<Entity> entities, Mc264Adapter adapter, HostCoreRuntime runtime, int tick, boolean pruneStale) {
             if (runtime == null || adapter == null || !runtime.isInitialized()) {
                 return;
             }
@@ -475,7 +487,7 @@ final class Mc264EntityExtras {
                 ));
             }
 
-            if (!aborted && visited < initialTracked) {
+            if (pruneStale && !aborted && visited < initialTracked) {
                 int staleCount = 0;
                 for (Tracked t : tracked.values()) {
                     if (t.seenStamp != stamp) {
