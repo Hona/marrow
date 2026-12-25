@@ -275,6 +275,65 @@ public final class Mc264SeatSyncTest {
             seatlessServer.addAdditionalSaveData(seatlessOut);
             check(!seatlessOut.buildResult().contains("marrow_saved_seats"),
                 "seatless entity writes no saved seats NBT");
+
+            // Full 16-seat vehicle in reverse order (covers top sign-bit nibble at shift 60 and
+            // entity-data-before-passengers arrival order).
+            check(McntDefs.MAX_ENTITY_SEATS <= 16, "MAX_ENTITY_SEATS fits in 16 x 4-bit long");
+            List<McntDefs.EntitySeat> seats16 = new ArrayList<>(16);
+            for (int i = 0; i < 16; i++) {
+                seats16.add(new McntDefs.EntitySeat(i * 0.5f, 1f, -i));
+            }
+            MarrowEntity sv16 = makeMob(sl, 400, null, seats16);
+            MarrowEntity cv16 = makeMob(cl, 400, null, seats16);
+            MarrowEntity[] sm16 = new MarrowEntity[16];
+            MarrowEntity[] cm16 = new MarrowEntity[16];
+            for (int i = 0; i < 16; i++) {
+                UUID u = new UUID(0L, 100L + i);
+                sm16[i] = makeMob(sl, 410 + i, u, List.of());
+                cm16[i] = makeMob(cl, 410 + i, u, List.of());
+                check(sv16.mountInSeat(sm16[i], 15 - i), "mount rider " + i + " in seat " + (15 - i));
+            }
+            ServerEntity tracker16 = new ServerEntity(trackerLvl, sv16, UpdateInterval.periodic(3), true, sync);
+            List<Packet<?>> pair16 = new ArrayList<>();
+            tracker16.sendPairingData(null, pair16::add);
+            // Force ClientboundSetEntityDataPacket before ClientboundSetPassengersPacket.
+            List<Packet<?>> dataFirst = new ArrayList<>();
+            for (Packet<?> p : pair16) {
+                if (p instanceof ClientboundSetEntityDataPacket) dataFirst.add(p);
+            }
+            for (Packet<?> p : pair16) {
+                if (p instanceof ClientboundSetPassengersPacket) dataFirst.add(p);
+            }
+            applyPackets(dataFirst, cv16, cm16);
+            for (int i = 0; i < 16; i++) {
+                verifyRider("16-seat reversed rider " + i, sv16, cv16, sm16[i], cm16[i], 15 - i);
+            }
+            // Remount rider 0 at the tail (order 15) in seat 15 so nibble 15 (bits 60..63, sign bit) is 0xF.
+            sm16[0].removeVehicle();
+            setField(sm16[0], Entity.class, "boardingCooldown", 0);
+            check(sv16.mountInSeat(sm16[0], 15), "remount rider 0 at order 15 in seat 15");
+            checkEq(15, sv16.getPassengers().indexOf(sm16[0]), "rider 0 is at passenger index 15");
+            sent.clear();
+            tracker16.sendChanges();
+            applyPackets(sent, cv16, cm16);
+            verifyRider("16-seat order 15 in seat 15 (sign bit)", sv16, cv16, sm16[0], cm16[0], 15);
+            verifyRider("16-seat order 14 in seat 0", sv16, cv16, sm16[15], cm16[15], 0);
+
+            // Oversized marrow_saved_seats NBT is bounded to seats.size().
+            TagValueOutput bloatedOut = TagValueOutput.createWithoutContext(ProblemReporter.DISCARDING);
+            var bloatedList = bloatedOut.childrenList("marrow_saved_seats");
+            for (int i = 0; i < 20; i++) {
+                var entry = bloatedList.addChild();
+                entry.putInt("seat", i % SEATS.size());
+                entry.putLong("u0", 0L);
+                entry.putLong("u1", 500L + i);
+            }
+            MarrowEntity capped = makeMob(sl, 500, null, SEATS);
+            capped.readAdditionalSaveData(TagValueInput.create(ProblemReporter.DISCARDING, lookup, bloatedOut.buildResult()));
+            Field savedField = MarrowEntity.class.getDeclaredField("savedSeatsByUuid");
+            savedField.setAccessible(true);
+            checkEq(SEATS.size(), ((java.util.Map<?, ?>) savedField.get(capped)).size(),
+                "savedSeatsByUuid capped at seats.size()");
         }
     }
 }

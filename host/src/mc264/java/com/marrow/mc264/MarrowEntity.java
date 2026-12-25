@@ -36,9 +36,19 @@ public final class MarrowEntity extends PathfinderMob {
     private static final String KEY_SAVED_SEATS = "marrow_saved_seats";
     private static final float DEG_TO_RAD = 0.017453292f;
     private static final int EMPTY_SEAT = -1;
+    private static final int MAX_PACKED_SEATS = 16;
     private static final long SEATS_IN_PASSENGER_ORDER = 0xFEDC_BA98_7654_3210L;
     private static final EntityDataAccessor<Long> PASSENGER_SEATS =
         SynchedEntityData.defineId(MarrowEntity.class, EntityDataSerializers.LONG);
+
+    static {
+        if (McntDefs.MAX_ENTITY_SEATS > MAX_PACKED_SEATS) {
+            throw new AssertionError(
+                "PASSENGER_SEATS packs 4 bits per seat (max " + MAX_PACKED_SEATS
+                    + "), but McntDefs.MAX_ENTITY_SEATS=" + McntDefs.MAX_ENTITY_SEATS
+            );
+        }
+    }
 
     private int marrowDefId;
     private long marrowTransientId;
@@ -218,10 +228,14 @@ public final class MarrowEntity extends PathfinderMob {
         }
         int order = getPassengers().indexOf(passenger);
         if (level().isClientSide()) {
-            if (order < 0 || order >= McntDefs.MAX_ENTITY_SEATS || this.entityData == null) {
+            if (order < 0 || order >= MAX_PACKED_SEATS || this.entityData == null) {
                 return order;
             }
-            int seat = (int) ((this.entityData.get(PASSENGER_SEATS) >>> (order * 4)) & 0xFL);
+            Long packed = this.entityData.get(PASSENGER_SEATS);
+            if (packed == null) {
+                return order;
+            }
+            int seat = (int) ((packed.longValue() >>> (order * 4)) & 0xFL);
             return seat < seats.size() ? seat : order;
         }
         return serverSeatIndexOf(passenger, order);
@@ -243,11 +257,11 @@ public final class MarrowEntity extends PathfinderMob {
             return SEATS_IN_PASSENGER_ORDER;
         }
         List<Entity> passengers = getPassengers();
-        int limit = Math.min(passengers.size(), Math.min(seats.size(), McntDefs.MAX_ENTITY_SEATS));
+        int limit = Math.min(passengers.size(), Math.min(seats.size(), MAX_PACKED_SEATS));
         long packed = SEATS_IN_PASSENGER_ORDER;
         for (int i = 0; i < limit; i++) {
             int seat = serverSeatIndexOf(passengers.get(i), i);
-            if (seat >= 0 && seat < McntDefs.MAX_ENTITY_SEATS) {
+            if (seat >= 0 && seat < MAX_PACKED_SEATS) {
                 int shift = i * 4;
                 packed = (packed & ~(0xFL << shift)) | ((long) seat << shift);
             }
@@ -538,11 +552,15 @@ public final class MarrowEntity extends PathfinderMob {
         this.marrowTransientId = in.getLongOr(KEY_TRANSIENT_ID, 0L);
         savedSeatsByUuid.clear();
         if (!seats.isEmpty()) {
+            int maxEntries = seats.size();
             for (ValueInput entry : in.childrenListOrEmpty(KEY_SAVED_SEATS)) {
+                if (savedSeatsByUuid.size() >= maxEntries) {
+                    break;
+                }
                 int seat = entry.getIntOr("seat", EMPTY_SEAT);
                 long u0 = entry.getLongOr("u0", 0L);
                 long u1 = entry.getLongOr("u1", 0L);
-                if (seat >= 0 && seat < seats.size() && (u0 != 0L || u1 != 0L)) {
+                if (seat >= 0 && seat < maxEntries && (u0 != 0L || u1 != 0L)) {
                     savedSeatsByUuid.put(new UUID(u0, u1), seat);
                 }
             }

@@ -82,6 +82,7 @@ public final class HostCoreRuntime {
     /** Native config key carrying lowercase hex of {@code assets/minecraft/textures/font/nonlatin_european.png}. */
     public static final String CFG_MC_FONT_NONLATIN_HEX = "ui.mc_font_nonlatin_hex";
 
+    /** Native config key carrying lowercase hex of {@code assets/minecraft/textures/font/accented.png}. */
     public static final String CFG_MC_FONT_ACCENTED_HEX = "ui.mc_font_accented_hex";
 
     /** Native config key carrying lowercase hex of {@code assets/minecraft/font/default.json}. */
