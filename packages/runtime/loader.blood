@@ -9322,6 +9322,9 @@ priv fn svc_dispatch_decoded(
         if op == marrow.OP_UI_ENTITY {
             return rt_svc_dispatch_ui_entity(bh, uh, in_bytes, out_ptr, out_cap)
         }
+        if op == marrow.OP_UI_BLOCK_SCENE {
+            return rt_svc_dispatch_ui_block_scene(bh, uh, mod_slot, in_bytes, out_ptr, out_cap)
+        }
         if op == marrow.OP_UI_DISPLAY_ITEM_ACTIVATION {
             return svc_ui_display_item_activation(bh, in_bytes, out_ptr, out_cap)
         }
@@ -11237,6 +11240,9 @@ priv fn svc_dispatch_with_handles_aux(
     }
     if svc_id == abi_vtable.SVC_WORLD_WRITE && rt_is_ww_rwe_op(op) {
         return rt_dispatch_ww_rwe_raw(bh, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_GPU && rt_is_gpu_block_scene_op(op) {
+        return rt_dispatch_gpu_block_scene_raw(bh, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
     if svc_id == abi_vtable.SVC_UI && rt_is_ui_builder_op(op) {
         return rt_dispatch_ui_builder_raw(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)

@@ -1,0 +1,18 @@
+namespace runtime
+
+test "block_scene_bridge_caps_dispatch_and_slot_cleanup" {
+    assert rt_is_gpu_block_scene_op(marrow.OP_GPU_WORLD_BLOCK_DRAW)
+    assert rt_is_gpu_block_scene_op(marrow.OP_GPU_BLOCK_SCENE_UPSERT)
+    assert rt_is_gpu_block_scene_op(marrow.OP_GPU_BLOCK_SCENE_DRAW)
+    assert rt_is_gpu_block_scene_op(marrow.OP_GPU_BLOCK_SCENE_FREE)
+    assert !rt_is_gpu_block_scene_op(marrow.OP_GPU_WORLD_ITEM_DRAW)
+
+    let b: HostBridge = HostBridge.new()
+    assert marrow.sim_block_scene_upsert_count_locked(mut b.sim.block_scene, 67u32, 3u32, 10u64, marrow.SCENE_CULL_NEIGHBORS)
+    bs_mark_slot_active(mut b, 67u32)
+    assert (b.client_vfx.active_scenes[1u64] & (1u64 << 3u64)) != 0u64
+    rt_client_vfx_clear_slot(mut b, 67u32)
+    assert (b.client_vfx.active_scenes[1u64] & (1u64 << 3u64)) == 0u64
+    assert (b.client_vfx.pending_clear_filters[1u64] & (1u64 << 3u64)) != 0u64
+    assert b.sim.block_scene.total_blocks == 0u64
+}

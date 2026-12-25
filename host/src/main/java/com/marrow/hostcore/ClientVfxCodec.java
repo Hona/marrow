@@ -50,9 +50,23 @@ public final class ClientVfxCodec {
     /** Query an item's effective {@code DataComponents.ATTRIBUTE_MODIFIERS} value for an attribute and slot. */
     public static final int SYNC_OP_ITEM_ATTRIBUTE_MODIFIER = 413;
 
+    // ---- Client-only block-scene & world-block sync ops (414..418) ----
+
+    /** Queue immediate in-world textured {@code BlockState} (and optional fluid) draws for this frame. */
+    public static final int SYNC_OP_WORLD_BLOCK_DRAW = 414;
+    /** Chunked upsert (create/replace/append) of a mod-slot-scoped retained {@code BlockState} scene. */
+    public static final int SYNC_OP_BLOCK_SCENE_UPSERT = 415;
+    /** Queue one retained {@code BlockState} scene draw in world space for this frame. */
+    public static final int SYNC_OP_BLOCK_SCENE_DRAW = 416;
+    /** Free one retained {@code BlockState} scene (or all owned by a mod slot when {@code scene_id == 0}). */
+    public static final int SYNC_OP_BLOCK_SCENE_FREE = 417;
+    /** Queue one in-GUI 3D {@code Ui.block_scene} picture-in-picture preview for this frame. */
+    public static final int SYNC_OP_UI_BLOCK_SCENE = 418;
+
     /** Returns {@code true} when {@code op} is a client-only {@link ClientVfxCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
-        return op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND;
+        return (op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND)
+            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_UI_BLOCK_SCENE);
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */
@@ -232,6 +246,77 @@ public final class ClientVfxCodec {
             return 1.0f;
         }
         return Math.clamp(s, -PARTICLE_WIND_MAX_SCALE, PARTICLE_WIND_MAX_SCALE);
+    }
+
+    // ---- Gpu.world_block_draw / block_scene_* / Ui.block_scene (414..418) ----
+
+    public static final int WORLD_BLOCK_MAX_PER_FRAME = 4096;
+    public static final int WORLD_BLOCK_INSTANCE_BYTES = 60;
+    public static final int WORLD_BLOCK_CULL_MASK_ALL = 0x3F;
+    public static final float BLOCK_SCENE_MAX_SCALE = 256.0f;
+
+    public static final int WORLD_BLOCK_FULLBRIGHT = 1 << 0;
+    public static final int WORLD_BLOCK_AUTO_LIGHT = 1 << 1;
+    public static final int WORLD_BLOCK_BIOME_TINT = 1 << 2;
+    public static final int WORLD_BLOCK_DEPTH_BIAS = 1 << 3;
+    public static final int WORLD_BLOCK_NO_DEPTH = 1 << 4;
+    public static final int WORLD_BLOCK_CLIP_UV_ADJUST = 1 << 5;
+    public static final int WORLD_BLOCK_CLIP_UV_BOTTOM_UP = 1 << 6;
+    public static final int WORLD_BLOCK_INCLUDE_FLUID = 1 << 7;
+    public static final int WORLD_BLOCK_GRAYSCALE = 1 << 8;
+    public static final int WORLD_BLOCK_FLAGS_MASK =
+        WORLD_BLOCK_FULLBRIGHT | WORLD_BLOCK_AUTO_LIGHT | WORLD_BLOCK_BIOME_TINT
+            | WORLD_BLOCK_DEPTH_BIAS | WORLD_BLOCK_NO_DEPTH
+            | WORLD_BLOCK_CLIP_UV_ADJUST | WORLD_BLOCK_CLIP_UV_BOTTOM_UP
+            | WORLD_BLOCK_INCLUDE_FLUID | WORLD_BLOCK_GRAYSCALE;
+
+    public static final int BLOCK_SCENE_MAX_BLOCKS = 100_000;
+    public static final int BLOCK_SCENE_MAX_PER_SLOT = 64;
+    public static final int BLOCK_SCENE_MAX_TOTAL_BLOCKS = 500_000;
+    public static final int BLOCK_SCENE_MAX_DRAWS_PER_FRAME = 256;
+    public static final int UI_BLOCK_SCENE_MAX_PER_FRAME = 16;
+    public static final int UI_BLOCK_SCENE_MAX_DIM = 512;
+    public static final float UI_BLOCK_SCENE_MIN_ZOOM = 0.05f;
+    public static final float UI_BLOCK_SCENE_MAX_ZOOM = 64.0f;
+    public static final int SCENE_BLOCK_BYTES = 16;
+    public static final int BLOCK_SCENE_UPSERT_SYNC_HDR_BYTES = 24;
+    public static final int BLOCK_SCENE_DRAW_SYNC_BYTES = 56;
+    public static final int BLOCK_SCENE_FREE_SYNC_BYTES = 8;
+    public static final int UI_BLOCK_SCENE_SYNC_BYTES = 64;
+
+    public static final int SCENE_CULL_NEIGHBORS = 1 << 0;
+    public static final int SCENE_BIOME_TINT = 1 << 1;
+    public static final int SCENE_APPEND = 1 << 2;
+    public static final int SCENE_NO_FLUID = 1 << 3;
+    public static final int SCENE_AMBIENT_OCCLUSION = 1 << 4;
+    public static final int SCENE_UPSERT_FLAGS_MASK =
+        SCENE_CULL_NEIGHBORS | SCENE_BIOME_TINT | SCENE_APPEND | SCENE_NO_FLUID | SCENE_AMBIENT_OCCLUSION;
+
+    public static final int SCENE_DRAW_DEPTH_BIAS = 1 << 0;
+    public static final int SCENE_DRAW_NO_DEPTH = 1 << 1;
+    public static final int SCENE_DRAW_GRAYSCALE = 1 << 2;
+    public static final int SCENE_DRAW_NO_DEPTH_WRITE = 1 << 3;
+    public static final int SCENE_DRAW_ROTATE_CENTER = 1 << 4;
+    public static final int SCENE_DRAW_FLAGS_MASK =
+        SCENE_DRAW_DEPTH_BIAS | SCENE_DRAW_NO_DEPTH | SCENE_DRAW_GRAYSCALE
+            | SCENE_DRAW_NO_DEPTH_WRITE | SCENE_DRAW_ROTATE_CENTER;
+
+    public static final int UI_SCENE_ORTHO = 1 << 0;
+    public static final int UI_SCENE_GRAYSCALE = 1 << 1;
+    public static final int UI_SCENE_FLAGS_MASK = UI_SCENE_ORTHO | UI_SCENE_GRAYSCALE;
+
+    /** Returns {@code true} when {@code flags} is a valid {@code WORLD_BLOCK_*} combination. */
+    public static boolean isValidWorldBlockFlags(int flags) {
+        if ((flags & ~WORLD_BLOCK_FLAGS_MASK) != 0) return false;
+        int both = WORLD_BLOCK_CLIP_UV_ADJUST | WORLD_BLOCK_CLIP_UV_BOTTOM_UP;
+        return (flags & both) != both;
+    }
+
+    /** Returns {@code true} when {@code (sx, sy, sz)} are finite and in {@code [0, BLOCK_SCENE_MAX_SCALE]}. */
+    public static boolean isValidBlockSceneScale(float sx, float sy, float sz) {
+        return Float.isFinite(sx) && sx >= 0.0f && sx <= BLOCK_SCENE_MAX_SCALE
+            && Float.isFinite(sy) && sy >= 0.0f && sy <= BLOCK_SCENE_MAX_SCALE
+            && Float.isFinite(sz) && sz >= 0.0f && sz <= BLOCK_SCENE_MAX_SCALE;
     }
 
     /** Converts {@code 0xRRGGBBAA} to {@code 0xAARRGGBB}. */

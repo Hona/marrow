@@ -62,6 +62,41 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
     public static final String SEEN_RESOURCE_PACKS_FILE = "seen-resourcepacks.txt";
     private static final long MAX_SEEN_FILE_BYTES = 1_048_576L;
     private static final String VANILLA_PACK_ID = "vanilla";
+    static final String BUILTIN_SHADER_NS = "marrow";
+    static final String BLOCK_GRAYSCALE_FSH_PATH = "shaders/core/block_grayscale.fsh";
+    private static final byte[] BLOCK_GRAYSCALE_FSH_BYTES = (
+        "#version 330\n"
+        + "#extension GL_ARB_separate_shader_objects : require\n"
+        + "#include <minecraft:fog.glsl>\n"
+        + "#include <minecraft:dynamictransforms.glsl>\n"
+        + "uniform sampler2D Sampler0;\n"
+        + "layout(location = 0) in float sphericalVertexDistance;\n"
+        + "layout(location = 1) in float cylindricalVertexDistance;\n"
+        + "layout(location = 2) in vec4 vertexColor;\n"
+        + "layout(location = 3) in vec2 texCoord0;\n"
+        + "layout(location = 0) out vec4 fragColor;\n"
+        + "void main() {\n"
+        + "    vec4 base = texture(Sampler0, texCoord0) * vertexColor;\n"
+        + "    float luma = dot(base.rgb, vec3(0.299, 0.587, 0.114));\n"
+        + "    vec4 color = vec4(vec3(luma), base.a) * ColorModulator;\n"
+        + "    #ifdef ALPHA_CUTOUT\n"
+        + "    if (color.a < ALPHA_CUTOUT) {\n"
+        + "        discard;\n"
+        + "    }\n"
+        + "    #endif\n"
+        + "    fragColor = apply_fog(color, sphericalVertexDistance, cylindricalVertexDistance, FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, FogColor);\n"
+        + "}\n"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    static boolean matchesBuiltinGrayscalePrefix(String prefix) {
+        if (prefix == null || prefix.isEmpty()) return true;
+        String p = prefix.endsWith("/") ? prefix : prefix + "/";
+        return BLOCK_GRAYSCALE_FSH_PATH.startsWith(p) || BLOCK_GRAYSCALE_FSH_PATH.equals(prefix);
+    }
+
+    static byte[] builtinBlockGrayscaleFsh() {
+        return BLOCK_GRAYSCALE_FSH_BYTES.clone();
+    }
     private static final class BuiltinSources {
         static final PackSource OPTIONAL = PackSource.create(PackSource.BUILT_IN::decorate, false);
         static final PackSource AUTO = PackSource.create(PackSource.BUILT_IN::decorate, true);
@@ -127,6 +162,10 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
                 data = VirtualPackV2.translateConfiguredFeature264(legacy);
             }
         }
+        if (data == null && !serverData && BUILTIN_SHADER_NS.equals(id.getNamespace())
+            && BLOCK_GRAYSCALE_FSH_PATH.equals(path)) {
+            data = BLOCK_GRAYSCALE_FSH_BYTES;
+        }
         if (data == null) {
             return null;
         }
@@ -159,6 +198,12 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
                     emittedFeatures.add(path);
                 }
                 out.accept(id, () -> new ByteArrayInputStream(data));
+            }
+        }
+        if (!serverData && BUILTIN_SHADER_NS.equals(namespace) && matchesBuiltinGrayscalePrefix(prefix)) {
+            Identifier sid = Identifier.tryBuild(BUILTIN_SHADER_NS, BLOCK_GRAYSCALE_FSH_PATH);
+            if (sid != null && readLayerResource(false, BUILTIN_SHADER_NS, BLOCK_GRAYSCALE_FSH_PATH) == null) {
+                out.accept(sid, () -> new ByteArrayInputStream(BLOCK_GRAYSCALE_FSH_BYTES));
             }
         }
         if (mapWg) {
@@ -194,7 +239,13 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
         if (dataLayer > 0) {
             return type == PackType.SERVER_DATA ? vpack.getExtraDataLayerNamespaces(dataLayer) : Set.of();
         }
-        return vpack.getNamespaces(type == PackType.SERVER_DATA);
+        Set<String> base = vpack.getNamespaces(type == PackType.SERVER_DATA);
+        if (type == PackType.CLIENT_RESOURCES && !base.contains(BUILTIN_SHADER_NS)) {
+            LinkedHashSet<String> withMarrow = new LinkedHashSet<>(base);
+            withMarrow.add(BUILTIN_SHADER_NS);
+            return java.util.Collections.unmodifiableSet(withMarrow);
+        }
+        return base;
     }
 
     @Override

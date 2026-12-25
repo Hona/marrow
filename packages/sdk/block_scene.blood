@@ -1,0 +1,645 @@
+// Pillar L PR 3 (GAP-BG2-03): In-world translucent/tinted/UV-clipped BlockState rendering,
+// retained BlockState + FluidState scene cache (up to 100,000 blocks/scene), and in-GUI 3D
+// BlockState scene preview (Ui.block_scene).
+//
+// Opcodes (5 additive, 0 new primary HOOK_* bits, Renderpearl-only, zero OpenGL):
+//   - Gpu.world_block_draw   (OP_GPU_WORLD_BLOCK_DRAW,   .Render, client-only)
+//   - Gpu.block_scene_upsert (OP_GPU_BLOCK_SCENE_UPSERT, .Render, client-only)
+//   - Gpu.block_scene_draw   (OP_GPU_BLOCK_SCENE_DRAW,   .Render, client-only)
+//   - Gpu.block_scene_free   (OP_GPU_BLOCK_SCENE_FREE,   .Render, client-only)
+//   - Ui.block_scene         (OP_UI_BLOCK_SCENE,         .Hud,    client-only)
+
+namespace marrow
+
+/// Maximum `WorldBlockInstance` entries accepted by `Gpu.world_block_draw` per frame.
+pub const WORLD_BLOCK_MAX_PER_FRAME: u64 = 4096u64
+/// Fixed little-endian wire size of one `WorldBlockInstance` (`60` bytes).
+pub const WORLD_BLOCK_INSTANCE_BYTES: u64 = 60u64
+/// Valid 6-face bitmask for `WorldBlockInstance.cull_mask` (canonical `prim.FACE_*`, `0..=5`).
+pub const WORLD_BLOCK_CULL_MASK_ALL: u8 = 0x3Fu8
+/// Maximum per-axis scale accepted by `WorldBlockInstance` and `Gpu.block_scene_draw`.
+pub const BLOCK_SCENE_MAX_SCALE: f32 = 256.0f32
+
+/// `WorldBlockInstance.flags`: force fullbright `(15, 15)` lightmap coordinates.
+pub const WORLD_BLOCK_FULLBRIGHT: u16 = 1u16 << 0u16
+/// `WorldBlockInstance.flags`: sample `ClientLevel` block and sky light at `floor(pos)`.
+pub const WORLD_BLOCK_AUTO_LIGHT: u16 = 1u16 << 1u16
+/// `WorldBlockInstance.flags`: sample `ClientLevel` biome tint colors at `floor(pos)`.
+pub const WORLD_BLOCK_BIOME_TINT: u16 = 1u16 << 2u16
+/// `WorldBlockInstance.flags`: apply polygon depth bias toward the camera (prevents z-fighting on overlays).
+pub const WORLD_BLOCK_DEPTH_BIAS: u16 = 1u16 << 3u16
+/// `WorldBlockInstance.flags`: disable depth testing and depth writes (draw through terrain).
+pub const WORLD_BLOCK_NO_DEPTH: u16 = 1u16 << 4u16
+/// `WorldBlockInstance.flags`: `GROWUP` vertical clip to `[clip_y_min, clip_y_max]` with interpolated UVs (mutually exclusive with `WORLD_BLOCK_CLIP_UV_BOTTOM_UP`).
+pub const WORLD_BLOCK_CLIP_UV_ADJUST: u16 = 1u16 << 5u16
+/// `WorldBlockInstance.flags`: `RISEUP` vertical clip sliding the top `clip_y_max - clip_y_min` of the block up from `clip_y_min` with interpolated UVs (mutually exclusive with `WORLD_BLOCK_CLIP_UV_ADJUST`).
+pub const WORLD_BLOCK_CLIP_UV_BOTTOM_UP: u16 = 1u16 << 6u16
+/// `WorldBlockInstance.flags`: also tessellate `state.getFluidState()` through `FluidRenderer`.
+pub const WORLD_BLOCK_INCLUDE_FLUID: u16 = 1u16 << 7u16
+/// `WorldBlockInstance.flags`: desaturate sampled block/fluid texels to Rec.601 luminance before multiplying `tint_rgba`.
+pub const WORLD_BLOCK_GRAYSCALE: u16 = 1u16 << 8u16
+/// Bitmask of all valid `WORLD_BLOCK_*` flags.
+pub const WORLD_BLOCK_FLAGS_MASK: u16 = WORLD_BLOCK_FULLBRIGHT
+    | WORLD_BLOCK_AUTO_LIGHT
+    | WORLD_BLOCK_BIOME_TINT
+    | WORLD_BLOCK_DEPTH_BIAS
+    | WORLD_BLOCK_NO_DEPTH
+    | WORLD_BLOCK_CLIP_UV_ADJUST
+    | WORLD_BLOCK_CLIP_UV_BOTTOM_UP
+    | WORLD_BLOCK_INCLUDE_FLUID
+    | WORLD_BLOCK_GRAYSCALE
+
+/// Maximum `SceneBlock` entries stored in a single retained `block_scene`.
+pub const BLOCK_SCENE_MAX_BLOCKS: u64 = 100_000u64
+/// Maximum retained `block_scene` handles owned by one mod slot.
+pub const BLOCK_SCENE_MAX_PER_SLOT: u64 = 64u64
+/// Maximum total `SceneBlock` entries retained across all mod slots.
+pub const BLOCK_SCENE_MAX_TOTAL_BLOCKS: u64 = 500_000u64
+/// Maximum `Gpu.block_scene_draw` submissions accepted per frame.
+pub const BLOCK_SCENE_MAX_DRAWS_PER_FRAME: u64 = 256u64
+/// Maximum `Ui.block_scene` previews accepted per frame.
+pub const UI_BLOCK_SCENE_MAX_PER_FRAME: u64 = 16u64
+/// Maximum GUI-pixel width or height of a `Ui.block_scene` PiP rectangle.
+pub const UI_BLOCK_SCENE_MAX_DIM: f32 = 512.0f32
+/// Minimum finite `zoom` accepted by `Ui.block_scene`.
+pub const UI_BLOCK_SCENE_MIN_ZOOM: f32 = 0.05f32
+/// Maximum finite `zoom` accepted by `Ui.block_scene`.
+pub const UI_BLOCK_SCENE_MAX_ZOOM: f32 = 64.0f32
+/// Fixed little-endian wire size of one `SceneBlock` (`16` bytes).
+pub const SCENE_BLOCK_BYTES: u64 = 16u64
+/// Fixed little-endian header size of `OP_GPU_BLOCK_SCENE_UPSERT` (`12` bytes: `scene_id`, `flags`, `count`).
+pub const BLOCK_SCENE_UPSERT_HDR_BYTES: u64 = 12u64
+/// Fixed little-endian request size of `OP_GPU_BLOCK_SCENE_DRAW` (`52` bytes).
+pub const BLOCK_SCENE_DRAW_REQ_BYTES: u64 = 52u64
+/// Fixed little-endian request size of `OP_UI_BLOCK_SCENE` (`44` bytes).
+pub const UI_BLOCK_SCENE_REQ_BYTES: u64 = 44u64
+
+/// `Gpu.block_scene_upsert` flag: cull hidden interior faces against neighboring blocks in the same scene.
+pub const SCENE_CULL_NEIGHBORS: u32 = 1u32 << 0u32
+/// `Gpu.block_scene_upsert` flag: sample `ClientLevel` biome tint colors when baking the scene.
+pub const SCENE_BIOME_TINT: u32 = 1u32 << 1u32
+/// `Gpu.block_scene_upsert` flag: append `blocks` onto an existing retained scene instead of replacing it.
+pub const SCENE_APPEND: u32 = 1u32 << 2u32
+/// `Gpu.block_scene_upsert` flag: skip `FluidRenderer` tessellation (fluids are included by default).
+pub const SCENE_NO_FLUID: u32 = 1u32 << 3u32
+/// `Gpu.block_scene_upsert` flag: enable smooth ambient occlusion during `ModelBlockRenderer` baking.
+pub const SCENE_AMBIENT_OCCLUSION: u32 = 1u32 << 4u32
+/// Bitmask of all valid `SCENE_*` upsert flags.
+pub const SCENE_UPSERT_FLAGS_MASK: u32 = SCENE_CULL_NEIGHBORS
+    | SCENE_BIOME_TINT
+    | SCENE_APPEND
+    | SCENE_NO_FLUID
+    | SCENE_AMBIENT_OCCLUSION
+
+/// `Gpu.block_scene_draw` flag: apply polygon depth bias toward the camera.
+pub const SCENE_DRAW_DEPTH_BIAS: u32 = 1u32 << 0u32
+/// `Gpu.block_scene_draw` flag: disable depth testing and depth writes.
+pub const SCENE_DRAW_NO_DEPTH: u32 = 1u32 << 1u32
+/// `Gpu.block_scene_draw` flag: desaturate sampled block/fluid texels to Rec.601 luminance before multiplying `tint_rgba`.
+pub const SCENE_DRAW_GRAYSCALE: u32 = 1u32 << 2u32
+/// `Gpu.block_scene_draw` flag: keep depth testing enabled while disabling depth writes (clean translucent ghosts).
+pub const SCENE_DRAW_NO_DEPTH_WRITE: u32 = 1u32 << 3u32
+/// `Gpu.block_scene_draw` flag: rotate `yaw_deg` around the scene's AABB center instead of local `(0, 0, 0)`.
+pub const SCENE_DRAW_ROTATE_CENTER: u32 = 1u32 << 4u32
+/// Bitmask of all valid `SCENE_DRAW_*` flags.
+pub const SCENE_DRAW_FLAGS_MASK: u32 = SCENE_DRAW_DEPTH_BIAS
+    | SCENE_DRAW_NO_DEPTH
+    | SCENE_DRAW_GRAYSCALE
+    | SCENE_DRAW_NO_DEPTH_WRITE
+    | SCENE_DRAW_ROTATE_CENTER
+
+/// `Ui.block_scene` flag: use orthographic projection instead of the default 45-degree perspective projection.
+pub const UI_SCENE_ORTHO: u32 = 1u32 << 0u32
+/// `Ui.block_scene` flag: desaturate sampled block/fluid texels to Rec.601 luminance.
+pub const UI_SCENE_GRAYSCALE: u32 = 1u32 << 1u32
+/// Bitmask of all valid `UI_SCENE_*` flags.
+pub const UI_SCENE_FLAGS_MASK: u32 = UI_SCENE_ORTHO | UI_SCENE_GRAYSCALE
+
+/// One immediate in-world `BlockState` (and optional `FluidState`) draw submitted to `Gpu.world_block_draw`.
+/// `pos` is the world-space minimum corner `(x, y, z)` of the scaled `[0, 1]^3` block box.
+@derive(Copy, Eq)
+pub struct WorldBlockInstance {
+    /// World-space corner position `[x, y, z]` in blocks.
+    pub pos: [f64; 3]
+    /// Host `BlockState` ID (`0` / air is skipped).
+    pub state_id: u32
+    /// Non-negative per-axis scale `[sx, sy, sz]` (`0.0..=BLOCK_SCENE_MAX_SCALE`).
+    pub scale: [f32; 3]
+    /// Canonical `0xRRGGBBAA` color multiplier (alpha `< 255` selects translucent blending; alpha `0` skips).
+    pub tint_rgba: u32
+    /// Lower vertical clip bound in local block space (`0.0..=1.0`, `<= clip_y_max`).
+    pub clip_y_min: f32
+    /// Upper vertical clip bound in local block space (`0.0..=1.0`, `>= clip_y_min`).
+    pub clip_y_max: f32
+    /// 6-face cull bitmask (`1 << prim.FACE_*` hides quads facing that direction; bits `6..7` must be `0`).
+    pub cull_mask: u8
+    /// Explicit block light level (`0..=15`) when neither `FULLBRIGHT` nor `AUTO_LIGHT` is set.
+    pub block_light: u8
+    /// Explicit sky light level (`0..=15`) when neither `FULLBRIGHT` nor `AUTO_LIGHT` is set.
+    pub sky_light: u8
+    /// `WORLD_BLOCK_*` flags.
+    pub flags: u16
+}
+
+/// One block entry inside a retained `Gpu.block_scene_upsert` structure (`16` bytes on the wire).
+@derive(Copy, Eq)
+pub struct SceneBlock {
+    /// Scene-local X coordinate in blocks.
+    pub x: i16
+    /// Scene-local Y coordinate in blocks.
+    pub y: i16
+    /// Scene-local Z coordinate in blocks.
+    pub z: i16
+    /// Reserved padding (must be `0`).
+    pub pad: u16
+    /// Host `BlockState` ID (`0` / air is skipped during baking).
+    pub state_id: u32
+    /// Canonical `0xRRGGBBAA` per-block tint (`0xFFFFFFFF` = untinted opaque; alpha `0` is skipped).
+    pub tint_rgba: u32
+}
+
+/// Convenience constructor for an untinted opaque `SceneBlock`.
+@budget(max_heap_allocs: 0)
+pub fn scene_block(x: i16, y: i16, z: i16, state_id: u32) -> SceneBlock {
+    SceneBlock { x: x, y: y, z: z, pad: 0u16, state_id: state_id, tint_rgba: 0xFFFF_FFFFu32 }
+}
+
+/// Convenience constructor for a full-size, unclipped, fullbright `WorldBlockInstance`.
+@budget(max_heap_allocs: 0)
+pub fn world_block_instance(pos: [f64; 3], state_id: u32, tint_rgba: u32, flags: u16) -> WorldBlockInstance {
+    WorldBlockInstance {
+        pos: pos,
+        state_id: state_id,
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        tint_rgba: tint_rgba,
+        clip_y_min: 0.0f32,
+        clip_y_max: 1.0f32,
+        cull_mask: 0u8,
+        block_light: 15u8,
+        sky_light: 15u8,
+        flags: flags,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_f32_finite(v: f32) -> bool {
+    (v.to_bits() & 0x7F80_0000u32) != 0x7F80_0000u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_f64_finite(v: f64) -> bool {
+    (v.to_bits() & 0x7FF0_0000_0000_0000u64) != 0x7FF0_0000_0000_0000u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_scale_ok(s: [f32; 3]) -> bool {
+    bs_f32_finite(s[0u64]) && s[0u64] >= 0.0f32 && s[0u64] <= BLOCK_SCENE_MAX_SCALE
+        && bs_f32_finite(s[1u64]) && s[1u64] >= 0.0f32 && s[1u64] <= BLOCK_SCENE_MAX_SCALE
+        && bs_f32_finite(s[2u64]) && s[2u64] >= 0.0f32 && s[2u64] <= BLOCK_SCENE_MAX_SCALE
+}
+
+/// Returns `true` when `inst` has finite coordinates/scales, valid clip bounds, light `0..=15`, and valid flags.
+@budget(max_heap_allocs: 0)
+pub fn world_block_instance_valid(inst: WorldBlockInstance) -> bool {
+    if (inst.flags & (~WORLD_BLOCK_FLAGS_MASK)) != 0u16 { return false }
+    let both_clip: u16 = WORLD_BLOCK_CLIP_UV_ADJUST | WORLD_BLOCK_CLIP_UV_BOTTOM_UP
+    if (inst.flags & both_clip) == both_clip { return false }
+    if (inst.cull_mask & (~WORLD_BLOCK_CULL_MASK_ALL)) != 0u8 { return false }
+    if inst.block_light > 15u8 || inst.sky_light > 15u8 { return false }
+    if !bs_f64_finite(inst.pos[0u64]) || !bs_f64_finite(inst.pos[1u64]) || !bs_f64_finite(inst.pos[2u64]) {
+        return false
+    }
+    if !bs_scale_ok(inst.scale) { return false }
+    bs_f32_finite(inst.clip_y_min) && bs_f32_finite(inst.clip_y_max)
+        && inst.clip_y_min >= 0.0f32 && inst.clip_y_max <= 1.0f32
+        && inst.clip_y_min <= inst.clip_y_max
+}
+
+/// Returns `true` when `Gpu.block_scene_upsert` arguments are valid.
+@budget(max_heap_allocs: 0)
+pub fn block_scene_upsert_args_ok(scene_id: u32, count: u64, flags: u32) -> bool {
+    scene_id != 0u32 && count <= BLOCK_SCENE_MAX_BLOCKS && (flags & (~SCENE_UPSERT_FLAGS_MASK)) == 0u32
+}
+
+/// Returns `true` when `Gpu.block_scene_draw` arguments are valid.
+@budget(max_heap_allocs: 0)
+pub fn block_scene_draw_args_ok(
+    scene_id: u32,
+    origin: [f64; 3],
+    scale: [f32; 3],
+    yaw_deg: f32,
+    flags: u32,
+) -> bool {
+    scene_id != 0u32
+        && (flags & (~SCENE_DRAW_FLAGS_MASK)) == 0u32
+        && bs_f64_finite(origin[0u64]) && bs_f64_finite(origin[1u64]) && bs_f64_finite(origin[2u64])
+        && bs_scale_ok(scale)
+        && bs_f32_finite(yaw_deg)
+}
+
+/// Returns `true` when `Ui.block_scene` arguments are valid.
+@budget(max_heap_allocs: 0)
+pub fn ui_block_scene_args_ok(
+    scene_id: u32,
+    rect: Rect,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    pan_x: f32,
+    pan_y: f32,
+    zoom: f32,
+    flags: u32,
+) -> bool {
+    scene_id != 0u32
+        && (flags & (~UI_SCENE_FLAGS_MASK)) == 0u32
+        && bs_f32_finite(rect.x) && bs_f32_finite(rect.y)
+        && bs_f32_finite(rect.w) && bs_f32_finite(rect.h)
+        && rect.w > 0.0f32 && rect.h > 0.0f32
+        && rect.w <= UI_BLOCK_SCENE_MAX_DIM && rect.h <= UI_BLOCK_SCENE_MAX_DIM
+        && bs_f32_finite(yaw_deg) && bs_f32_finite(pitch_deg)
+        && bs_f32_finite(pan_x) && bs_f32_finite(pan_y)
+        && bs_f32_finite(zoom)
+        && zoom >= UI_BLOCK_SCENE_MIN_ZOOM && zoom <= UI_BLOCK_SCENE_MAX_ZOOM
+}
+
+/// Encodes one `WorldBlockInstance` (60 bytes LE) at `out[off..off+60]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_world_block_instance(mut out: [u8], off: u64, inst: WorldBlockInstance) {
+    wire.put_u64_le(mut out, off, inst.pos[0u64].to_bits())
+    wire.put_u64_le(mut out, off + 8u64, inst.pos[1u64].to_bits())
+    wire.put_u64_le(mut out, off + 16u64, inst.pos[2u64].to_bits())
+    wire.put_u32_le(mut out, off + 24u64, inst.state_id)
+    wire.put_u32_le(mut out, off + 28u64, inst.scale[0u64].to_bits())
+    wire.put_u32_le(mut out, off + 32u64, inst.scale[1u64].to_bits())
+    wire.put_u32_le(mut out, off + 36u64, inst.scale[2u64].to_bits())
+    wire.put_u32_le(mut out, off + 40u64, inst.tint_rgba)
+    wire.put_u32_le(mut out, off + 44u64, inst.clip_y_min.to_bits())
+    wire.put_u32_le(mut out, off + 48u64, inst.clip_y_max.to_bits())
+    out[off + 52u64] = inst.cull_mask
+    out[off + 53u64] = inst.block_light
+    out[off + 54u64] = inst.sky_light
+    out[off + 55u64] = 0u8
+    wire.put_u16_le(mut out, off + 56u64, inst.flags)
+    wire.put_u16_le(mut out, off + 58u64, 0u16)
+}
+
+/// Decodes and validates one `WorldBlockInstance` (60 bytes LE) from `buf[off..off+60]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_world_block_instance(buf: [u8], off: u64) -> Option<WorldBlockInstance> {
+    if off > buf.len() || buf.len() - off < WORLD_BLOCK_INSTANCE_BYTES { return .None }
+    if buf[off + 55u64] != 0u8 || wire.get_u16_le(buf, off + 58u64) != 0u16 { return .None }
+    let inst: WorldBlockInstance = WorldBlockInstance {
+        pos: [
+            f64.from_bits(wire.get_u64_le(buf, off)),
+            f64.from_bits(wire.get_u64_le(buf, off + 8u64)),
+            f64.from_bits(wire.get_u64_le(buf, off + 16u64)),
+        ],
+        state_id: wire.get_u32_le(buf, off + 24u64),
+        scale: [
+            f32.from_bits(wire.get_u32_le(buf, off + 28u64)),
+            f32.from_bits(wire.get_u32_le(buf, off + 32u64)),
+            f32.from_bits(wire.get_u32_le(buf, off + 36u64)),
+        ],
+        tint_rgba: wire.get_u32_le(buf, off + 40u64),
+        clip_y_min: f32.from_bits(wire.get_u32_le(buf, off + 44u64)),
+        clip_y_max: f32.from_bits(wire.get_u32_le(buf, off + 48u64)),
+        cull_mask: buf[off + 52u64],
+        block_light: buf[off + 53u64],
+        sky_light: buf[off + 54u64],
+        flags: wire.get_u16_le(buf, off + 56u64),
+    }
+    if !world_block_instance_valid(inst) { return .None }
+    .Some(inst)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_i16_to_u16(v: i16) -> u16 {
+    let i: i32 = v.to_i32()
+    if i < 0i32 { (i + 65536i32).to_u16() } else { i.to_u16() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_u16_to_i16(v: u16) -> i16 {
+    let i: i32 = v.to_i32()
+    if i >= 32768i32 { (i - 65536i32).to_i16() } else { i.to_i16() }
+}
+
+/// Encodes one `SceneBlock` (16 bytes LE) at `out[off..off+16]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_scene_block(mut out: [u8], off: u64, blk: SceneBlock) {
+    wire.put_u16_le(mut out, off, bs_i16_to_u16(blk.x))
+    wire.put_u16_le(mut out, off + 2u64, bs_i16_to_u16(blk.y))
+    wire.put_u16_le(mut out, off + 4u64, bs_i16_to_u16(blk.z))
+    wire.put_u16_le(mut out, off + 6u64, blk.pad)
+    wire.put_u32_le(mut out, off + 8u64, blk.state_id)
+    wire.put_u32_le(mut out, off + 12u64, blk.tint_rgba)
+}
+
+/// Decodes one `SceneBlock` (16 bytes LE) from `buf[off..off+16]`, rejecting non-zero `pad`.
+@budget(max_heap_allocs: 0)
+pub fn decode_scene_block(buf: [u8], off: u64) -> Option<SceneBlock> {
+    if off > buf.len() || buf.len() - off < SCENE_BLOCK_BYTES { return .None }
+    let pad: u16 = wire.get_u16_le(buf, off + 6u64)
+    if pad != 0u16 { return .None }
+    .Some(SceneBlock {
+        x: bs_u16_to_i16(wire.get_u16_le(buf, off)),
+        y: bs_u16_to_i16(wire.get_u16_le(buf, off + 2u64)),
+        z: bs_u16_to_i16(wire.get_u16_le(buf, off + 4u64)),
+        pad: 0u16,
+        state_id: wire.get_u32_le(buf, off + 8u64),
+        tint_rgba: wire.get_u32_le(buf, off + 12u64),
+    })
+}
+
+/// Encodes an `OP_GPU_BLOCK_SCENE_DRAW` request (52 bytes LE).
+@budget(max_heap_allocs: 0)
+pub fn encode_block_scene_draw_req(
+    mut out: [u8],
+    scene_id: u32,
+    origin: [f64; 3],
+    scale: [f32; 3],
+    yaw_deg: f32,
+    tint_rgba: u32,
+    flags: u32,
+) {
+    wire.put_u32_le(mut out, 0u64, scene_id)
+    wire.put_u32_le(mut out, 4u64, flags)
+    wire.put_u64_le(mut out, 8u64, origin[0u64].to_bits())
+    wire.put_u64_le(mut out, 16u64, origin[1u64].to_bits())
+    wire.put_u64_le(mut out, 24u64, origin[2u64].to_bits())
+    wire.put_u32_le(mut out, 32u64, scale[0u64].to_bits())
+    wire.put_u32_le(mut out, 36u64, scale[1u64].to_bits())
+    wire.put_u32_le(mut out, 40u64, scale[2u64].to_bits())
+    wire.put_u32_le(mut out, 44u64, yaw_deg.to_bits())
+    wire.put_u32_le(mut out, 48u64, tint_rgba)
+}
+
+/// Encodes an `OP_UI_BLOCK_SCENE` request (44 bytes LE).
+@budget(max_heap_allocs: 0)
+pub fn encode_ui_block_scene_req(
+    mut out: [u8],
+    scene_id: u32,
+    rect: Rect,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    pan_x: f32,
+    pan_y: f32,
+    zoom: f32,
+    flags: u32,
+) {
+    wire.put_u32_le(mut out, 0u64, scene_id)
+    wire.put_u32_le(mut out, 4u64, flags)
+    wire.put_u32_le(mut out, 8u64, rect.x.to_bits())
+    wire.put_u32_le(mut out, 12u64, rect.y.to_bits())
+    wire.put_u32_le(mut out, 16u64, rect.w.to_bits())
+    wire.put_u32_le(mut out, 20u64, rect.h.to_bits())
+    wire.put_u32_le(mut out, 24u64, yaw_deg.to_bits())
+    wire.put_u32_le(mut out, 28u64, pitch_deg.to_bits())
+    wire.put_u32_le(mut out, 32u64, pan_x.to_bits())
+    wire.put_u32_le(mut out, 36u64, pan_y.to_bits())
+    wire.put_u32_le(mut out, 40u64, zoom.to_bits())
+}
+
+/// One retained scene entry tracked inside `SimBlockSceneState`.
+@derive(Copy, Eq)
+pub struct SimBlockSceneEntry {
+    /// Owning mod slot.
+    pub mod_slot: u32
+    /// Mod-local scene handle (`!= 0`).
+    pub scene_id: u32
+    /// Stored block count.
+    pub block_count: u32
+    /// Last `SCENE_*` flags (excluding `SCENE_APPEND`).
+    pub flags: u32
+}
+
+/// Recorded `Gpu.block_scene_draw` call in `SimBlockSceneState`.
+@derive(Copy, Eq)
+pub struct SimBlockSceneDraw {
+    /// Owning mod slot.
+    pub mod_slot: u32
+    /// Mod-local scene handle.
+    pub scene_id: u32
+    /// World-space origin `[x, y, z]`.
+    pub origin: [f64; 3]
+    /// Per-axis scale `[sx, sy, sz]`.
+    pub scale: [f32; 3]
+    /// Y-axis rotation in degrees.
+    pub yaw_deg: f32
+    /// Canonical `0xRRGGBBAA` tint multiplier.
+    pub tint_rgba: u32
+    /// `SCENE_DRAW_*` flags.
+    pub flags: u32
+}
+
+/// Recorded `Ui.block_scene` call in `SimBlockSceneState`.
+@derive(Copy)
+pub struct SimUiBlockSceneDraw {
+    /// Owning mod slot.
+    pub mod_slot: u32
+    /// Mod-local scene handle.
+    pub scene_id: u32
+    /// GUI-space rectangle.
+    pub rect: Rect
+    /// Orbit yaw in degrees.
+    pub yaw_deg: f32
+    /// Orbit pitch in degrees.
+    pub pitch_deg: f32
+    /// Horizontal pan in view-space blocks.
+    pub pan_x: f32
+    /// Vertical pan in view-space blocks.
+    pub pan_y: f32
+    /// Zoom factor (`1.0` fits bounding sphere).
+    pub zoom: f32
+    /// `UI_SCENE_*` flags.
+    pub flags: u32
+}
+
+/// Deterministic in-memory `SimHost` state for `world_block_draw`, `block_scene_*`, and `Ui.block_scene`.
+pub struct SimBlockSceneState {
+    /// Retained scene metadata keyed by `(mod_slot, scene_id)`.
+    pub scenes: Vec<SimBlockSceneEntry>
+    /// Total blocks across `scenes`.
+    pub total_blocks: u64
+    /// Immediate `WorldBlockInstance` entries recorded since the last `sim_block_scene_clear_frame`.
+    pub world_blocks: Vec<WorldBlockInstance>
+    /// Retained scene world draws recorded since the last `sim_block_scene_clear_frame`.
+    pub scene_draws: Vec<SimBlockSceneDraw>
+    /// In-GUI `Ui.block_scene` draws recorded since the last `sim_block_scene_clear_frame`.
+    pub ui_draws: Vec<SimUiBlockSceneDraw>
+}
+
+/// Returns an empty `SimBlockSceneState`.
+pub fn sim_block_scene_state_new() -> SimBlockSceneState {
+    SimBlockSceneState {
+        scenes: Vec.new<SimBlockSceneEntry>(),
+        total_blocks: 0u64,
+        world_blocks: Vec.new<WorldBlockInstance>(),
+        scene_draws: Vec.new<SimBlockSceneDraw>(),
+        ui_draws: Vec.new<SimUiBlockSceneDraw>(),
+    }
+}
+
+/// Clears per-frame recorded draw lists while keeping retained scenes intact.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_scene_clear_frame(mut st: SimBlockSceneState) {
+    st.world_blocks.clear()
+    st.scene_draws.clear()
+    st.ui_draws.clear()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_bs_find(st: SimBlockSceneState, slot: u32, scene_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.scenes.len() {
+        if st.scenes[i].mod_slot == slot && st.scenes[i].scene_id == scene_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Locked `SimState` implementation of `Gpu.world_block_draw`.
+pub fn sim_world_block_draw_locked(mut st: SimBlockSceneState, instances: [WorldBlockInstance]) -> u32 {
+    let added: u32 = 0u32
+    let i: u64 = 0u64
+    while i < instances.len() && st.world_blocks.len() < WORLD_BLOCK_MAX_PER_FRAME {
+        let inst: WorldBlockInstance = instances[i]
+        if world_block_instance_valid(inst) && inst.state_id != 0u32 && (inst.tint_rgba & 0xFFu32) != 0u32 {
+            st.world_blocks.push(inst)
+            added += 1u32
+        }
+        i += 1u64
+    }
+    added
+}
+
+/// Locked `SimState` implementation of `Gpu.block_scene_upsert` (tracks count and enforces caps).
+pub fn sim_block_scene_upsert_count_locked(
+    mut st: SimBlockSceneState,
+    slot: u32,
+    scene_id: u32,
+    count: u64,
+    flags: u32,
+) -> bool {
+    if !block_scene_upsert_args_ok(scene_id, count, flags) { return false }
+    let append: bool = (flags & SCENE_APPEND) != 0u32
+    let keep_flags: u32 = flags & (~SCENE_APPEND)
+    if sim_bs_find(st, slot, scene_id) is .Some(idx) {
+        let old_c: u64 = st.scenes[idx].block_count.to_u64()
+        let new_c: u64 = if append { old_c + count } else { count }
+        if new_c > BLOCK_SCENE_MAX_BLOCKS { return false }
+        let base_total: u64 = st.total_blocks - old_c
+        if base_total + new_c > BLOCK_SCENE_MAX_TOTAL_BLOCKS { return false }
+        st.scenes[idx].block_count = new_c.to_u32()
+        st.scenes[idx].flags = keep_flags
+        st.total_blocks = base_total + new_c
+        return true
+    }
+    let slot_cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.scenes.len() {
+        if st.scenes[i].mod_slot == slot { slot_cnt += 1u64 }
+        i += 1u64
+    }
+    if slot_cnt >= BLOCK_SCENE_MAX_PER_SLOT || st.total_blocks + count > BLOCK_SCENE_MAX_TOTAL_BLOCKS {
+        return false
+    }
+    st.scenes.push(SimBlockSceneEntry {
+        mod_slot: slot,
+        scene_id: scene_id,
+        block_count: count.to_u32(),
+        flags: keep_flags,
+    })
+    st.total_blocks += count
+    true
+}
+
+/// Locked `SimState` implementation of `Gpu.block_scene_draw`.
+pub fn sim_block_scene_draw_locked(
+    mut st: SimBlockSceneState,
+    slot: u32,
+    scene_id: u32,
+    origin: [f64; 3],
+    scale: [f32; 3],
+    yaw_deg: f32,
+    tint_rgba: u32,
+    flags: u32,
+) -> bool {
+    if !block_scene_draw_args_ok(scene_id, origin, scale, yaw_deg, flags) { return false }
+    if sim_bs_find(st, slot, scene_id) is .None { return false }
+    if st.scene_draws.len() >= BLOCK_SCENE_MAX_DRAWS_PER_FRAME { return false }
+    st.scene_draws.push(SimBlockSceneDraw {
+        mod_slot: slot,
+        scene_id: scene_id,
+        origin: origin,
+        scale: scale,
+        yaw_deg: yaw_deg,
+        tint_rgba: tint_rgba,
+        flags: flags,
+    })
+    true
+}
+
+/// Locked `SimState` implementation of `Gpu.block_scene_free` (`scene_id == 0` frees all scenes owned by `slot`).
+@budget(max_heap_allocs: 0)
+pub fn sim_block_scene_free_locked(mut st: SimBlockSceneState, slot: u32, scene_id: u32) -> bool {
+    if scene_id == 0u32 {
+        return sim_block_scene_clear_slot_locked(mut st, slot) > 0u32
+    }
+    let .Some(idx) = sim_bs_find(st, slot, scene_id) else { return false }
+    let removed: SimBlockSceneEntry = st.scenes.swap_remove(idx) ?? SimBlockSceneEntry { mod_slot: 0u32, scene_id: 0u32, block_count: 0u32, flags: 0u32 }
+    let rc: u64 = removed.block_count.to_u64()
+    st.total_blocks = if st.total_blocks >= rc { st.total_blocks - rc } else { 0u64 }
+    true
+}
+
+/// Removes all retained scenes owned by `slot` (zero heap allocations). Returns removed count.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_scene_clear_slot_locked(mut st: SimBlockSceneState, slot: u32) -> u32 {
+    let removed_n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.scenes.len() {
+        if st.scenes[i].mod_slot == slot {
+            let removed: SimBlockSceneEntry = st.scenes.swap_remove(i) ?? SimBlockSceneEntry { mod_slot: 0u32, scene_id: 0u32, block_count: 0u32, flags: 0u32 }
+            let rc: u64 = removed.block_count.to_u64()
+            st.total_blocks = if st.total_blocks >= rc { st.total_blocks - rc } else { 0u64 }
+            removed_n += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed_n
+}
+
+/// Locked `SimState` implementation of `Ui.block_scene`.
+pub fn sim_ui_block_scene_locked(
+    mut st: SimBlockSceneState,
+    slot: u32,
+    scene_id: u32,
+    rect: Rect,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    pan_x: f32,
+    pan_y: f32,
+    zoom: f32,
+    flags: u32,
+) -> bool {
+    if !ui_block_scene_args_ok(scene_id, rect, yaw_deg, pitch_deg, pan_x, pan_y, zoom, flags) {
+        return false
+    }
+    if sim_bs_find(st, slot, scene_id) is .None { return false }
+    if st.ui_draws.len() >= UI_BLOCK_SCENE_MAX_PER_FRAME { return false }
+    st.ui_draws.push(SimUiBlockSceneDraw {
+        mod_slot: slot,
+        scene_id: scene_id,
+        rect: rect,
+        yaw_deg: yaw_deg,
+        pitch_deg: pitch_deg,
+        pan_x: pan_x,
+        pan_y: pan_y,
+        zoom: zoom,
+        flags: flags,
+    })
+    true
+}

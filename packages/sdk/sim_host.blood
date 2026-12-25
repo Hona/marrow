@@ -1681,6 +1681,8 @@ pub struct SimState {
     pub redstone_wire: SimRedstoneWireState
     /// Deterministic in-memory BE NBT, block-state query, loot-roll, and enchant-filter state.
     pub builder_ops: SimBuilderOpsState
+    /// Deterministic in-memory retained block-scene and immediate world-block draw state.
+    pub block_scene: SimBlockSceneState
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
     pub world_time: i64
     /// Simulated local player or camera world-space position.
@@ -2630,6 +2632,7 @@ pub fn SimState.new() -> SimState {
         fluid_block: sim_fluid_block_state_new()
         redstone_wire: sim_redstone_wire_state_new()
         builder_ops: sim_builder_ops_state_new()
+        block_scene: sim_block_scene_state_new()
         world_time: 0i64
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         yaw: 0.0f32

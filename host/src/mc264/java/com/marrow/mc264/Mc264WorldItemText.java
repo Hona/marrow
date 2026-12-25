@@ -153,7 +153,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
 
     /** Returns {@code true} when at least one {@code Ui.entity} preview is queued for post-GUI flush. */
     public boolean hasPendingUiEntities() {
-        return !uiEntities.isEmpty();
+        return !uiEntities.isEmpty() || Mc264BlockScene.hasPendingUiScenes();
     }
 
     /** Returns the queued world-space item count (for tests). */
@@ -386,7 +386,9 @@ public final class Mc264WorldItemText implements AutoCloseable {
     public void flushWorldPost(
         Minecraft mc, HostCoreRuntime runtime, CameraRenderState camera, Matrix4f projection
     ) {
-        if (worldItems.isEmpty() && worldTexts.isEmpty()) {
+        Mc264BlockScene.drainPendingClose();
+        boolean hasBlockScenes = Mc264BlockScene.hasPendingWorldDraws();
+        if (worldItems.isEmpty() && worldTexts.isEmpty() && !hasBlockScenes) {
             return;
         }
         try {
@@ -546,12 +548,18 @@ public final class Mc264WorldItemText implements AutoCloseable {
                 }
             }
 
-            if (levelCount == 0 && flatCount == 0 && gui3dCount == 0) {
+            if (levelCount == 0 && flatCount == 0 && gui3dCount == 0 && !hasBlockScenes) {
                 return;
             }
 
             if (worldProjBuf == null) {
                 worldProjBuf = new ProjectionMatrixBuffer("marrow_world_items_text");
+            }
+            if (hasBlockScenes) {
+                Mc264BlockScene.flushWorldPost(this, mc, runtime, device, color, depth, camera, projection, worldProjBuf);
+            }
+            if (levelCount == 0 && flatCount == 0 && gui3dCount == 0) {
+                return;
             }
             RenderSystem.backupProjectionMatrix();
             Matrix4fStack mv = RenderSystem.getModelViewStack();
@@ -739,7 +747,8 @@ public final class Mc264WorldItemText implements AutoCloseable {
                 entityGuiRenderer.close();
             }
             entityGuiState = new GuiRenderState();
-            entityGuiRenderer = new GuiRenderer(entityGuiState, frd, List.of(new GuiEntityRenderer(erd)));
+            entityGuiRenderer = new GuiRenderer(entityGuiState, frd, List.of(
+                new GuiEntityRenderer(erd), new Mc264BlockScene.BlockScenePipRenderer()));
             boundFrd = frd;
             boundErd = erd;
         }
@@ -752,7 +761,8 @@ public final class Mc264WorldItemText implements AutoCloseable {
      * {@link GuiGraphicsExtractor#entity}.
      */
     public void flushUiEntities(Minecraft mc, HostCoreRuntime runtime) {
-        if (uiEntities.isEmpty()) return;
+        boolean hasUiScenes = Mc264BlockScene.hasPendingUiScenes();
+        if (uiEntities.isEmpty() && !hasUiScenes) return;
         try {
             if (mc == null || mc.level == null || mc.gameRenderer == null) return;
             FeatureRenderDispatcher frd = mc.gameRenderer.featureRenderDispatcher();
@@ -811,6 +821,9 @@ public final class Mc264WorldItemText implements AutoCloseable {
                         }
                     }
                 }
+                if (hasUiScenes) {
+                    Mc264BlockScene.flushUiScenes(this, mc, runtime, gr, entityGuiState);
+                }
                 gr.endFrame();
             } finally {
                 RenderSystem.restoreProjectionMatrix();
@@ -829,6 +842,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
         uiEntities.clear();
         itemStateCursor = 0;
         blockStateCursor = 0;
+        Mc264BlockScene.endFrame();
     }
 
     /** Clears queued commands and level-scoped caches on world change or disconnect. */
@@ -841,11 +855,13 @@ public final class Mc264WorldItemText implements AutoCloseable {
         blockStatePool.clear();
         warnedWorldFail = false;
         warnedEntityFail = false;
+        Mc264BlockScene.reset();
     }
 
     @Override
     public void close() {
         reset();
+        Mc264BlockScene.close();
         entityTypeByHash.clear();
         indexedEntityTypeCount = -1;
         blockByHash.clear();

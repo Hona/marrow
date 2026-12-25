@@ -449,6 +449,8 @@ pub const OP_UI_SET_CLIPBOARD_LARGE: u32 = 0x057Cu32
 pub const OP_UI_CREATIVE_TAB_SET_STACKS: u32 = 0x057Du32
 /// Generated SDK vtable opcode for `OP_UI_PLAY_CLIENT_SOUND_VOICE`.
 pub const OP_UI_PLAY_CLIENT_SOUND_VOICE: u32 = 0x057Eu32
+/// Generated SDK vtable opcode for `OP_UI_BLOCK_SCENE`.
+pub const OP_UI_BLOCK_SCENE: u32 = 0x057Fu32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -587,6 +589,14 @@ pub const OP_GPU_SET_PARTICLE_TINT_RULE: u32 = 0x0643u32
 pub const OP_GPU_SET_CLIENT_PARTICLE_WIND: u32 = 0x0644u32
 /// Generated SDK vtable opcode for `OP_GPU_BANNER_CLOTH_SET`.
 pub const OP_GPU_BANNER_CLOTH_SET: u32 = 0x0645u32
+/// Generated SDK vtable opcode for `OP_GPU_WORLD_BLOCK_DRAW`.
+pub const OP_GPU_WORLD_BLOCK_DRAW: u32 = 0x0646u32
+/// Generated SDK vtable opcode for `OP_GPU_BLOCK_SCENE_UPSERT`.
+pub const OP_GPU_BLOCK_SCENE_UPSERT: u32 = 0x0647u32
+/// Generated SDK vtable opcode for `OP_GPU_BLOCK_SCENE_DRAW`.
+pub const OP_GPU_BLOCK_SCENE_DRAW: u32 = 0x0648u32
+/// Generated SDK vtable opcode for `OP_GPU_BLOCK_SCENE_FREE`.
+pub const OP_GPU_BLOCK_SCENE_FREE: u32 = 0x0649u32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -1255,17 +1265,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 622u32
+pub const SDK_OP_COUNT: u32 = 627u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x25DD4A851D5E62EAu64
+pub const SDK_SCHEMA_HASH: u64 = 0x1979CAB093B1DAB5u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,126,69,140,126,5,14,15,9,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,127,73,140,126,5,14,15,9,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x1979CAB093B1DAB5u64 => true,
         0x25DD4A851D5E62EAu64 => true,
         0x4521FA8592AC7F21u64 => true,
         0xD3C57E9CAAD9DFEFu64 => true,
@@ -1371,8 +1382,8 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 4u32,
         3u32 => 22u32,
         4u32 => 4u32,
-        5u32 => 126u32,
-        6u32 => 69u32,
+        5u32 => 127u32,
+        6u32 => 73u32,
         7u32 => 140u32,
         8u32 => 126u32,
         9u32 => 5u32,

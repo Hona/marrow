@@ -220,6 +220,7 @@ public final class Mc264ClientParticles {
     static void clearSlot(int slot) {
         clearFilterOnly(slot);
         Mc264WeatherControl.clearSlot(slot);
+        Mc264BlockScene.clearSlot(slot);
     }
 
     static boolean hasAnyFilter() {
@@ -501,6 +502,11 @@ public final class Mc264ClientParticles {
             case ClientVfxCodec.SYNC_OP_SET_WEATHER_SUPPRESS -> Mc264WeatherControl.syncSetWeatherSuppress(in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_SET_PARTICLE_TINT_RULE -> Mc264WeatherControl.syncSetParticleTintRule(in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_SET_CLIENT_PARTICLE_WIND -> Mc264WeatherControl.syncSetClientParticleWind(mc, in, inLen, out, outCap);
+            case ClientVfxCodec.SYNC_OP_WORLD_BLOCK_DRAW,
+                 ClientVfxCodec.SYNC_OP_BLOCK_SCENE_UPSERT,
+                 ClientVfxCodec.SYNC_OP_BLOCK_SCENE_DRAW,
+                 ClientVfxCodec.SYNC_OP_BLOCK_SCENE_FREE,
+                 ClientVfxCodec.SYNC_OP_UI_BLOCK_SCENE -> Mc264BlockScene.handleSyncCall(mc, op, in, inLen, out, outCap);
             default -> -1;
         };
     }
