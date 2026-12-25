@@ -277,7 +277,7 @@ pub fn gen_pack_manifest(spec: SynthModSpec) -> str {
         while di < spec.deps.len() {
             b.push_str("        Dep { id: \"")
             b.push_str(spec.deps[di])
-            b.push_str("\", req: \"^0.1.0\" },\n")
+            b.push_str("\", req: \">=0.1.0\" },\n")
             di += 1u64
         }
         b.push_str("    ]\n}\n")
@@ -290,7 +290,7 @@ pub fn gen_pack_package(spec: SynthModSpec) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
     b.push_str("Package {\n    name: \"")
     b.push_str(spec.id)
-    b.push_str("\"\n    caps: []\n}\n")
+    b.push_str("\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n}\n")
     bytes_to_str_lossy(b)
 }
 
@@ -313,18 +313,15 @@ pub fn gen_pack_lib(spec: SynthModSpec) -> str {
     if spec.category == "active_tick" {
         let a: u64 = (spec.index + 17u32).to_u64()
         let c: u64 = (spec.index * 31u32 + 7u32).to_u64()
-        b.push_str("/// Synthetic client tick hook.\npub fn on_client_tick(frame_addr: u64) -> u32 {\n")
-        b.push_str("    let mix: u64 = (frame_addr + ${a}u64) ^ ${c}u64\n")
-        b.push_str("    if mix == 0u64 { 0u32 } else { 0u32 }\n}\n\n")
+        b.push_str("/// Synthetic client tick hook.\npub fn on_client_tick() {\n")
+        b.push_str("    let _mix: u64 = (MOD_INDEX.to_u64() + ${a}u64) ^ ${c}u64\n}\n\n")
         let s1: u64 = (spec.index + 101u32).to_u64()
         let s2: u64 = ((spec.index % 7u32) + 1u32).to_u64()
-        b.push_str("/// Synthetic server tick hook.\npub fn on_server_tick(frame_addr: u64) -> u32 {\n")
-        b.push_str("    let step: u64 = (frame_addr ^ ${s1}u64) + ${s2}u64\n")
-        b.push_str("    if step == 0u64 { 0u32 } else { 0u32 }\n}\n")
+        b.push_str("/// Synthetic server tick hook.\npub fn on_server_tick() {\n")
+        b.push_str("    let _step: u64 = (MOD_INDEX.to_u64() ^ ${s1}u64) + ${s2}u64\n}\n")
     } else if spec.category == "hud_render" {
-        b.push_str("/// Synthetic HUD 2D hook.\npub fn on_hud_2d(frame_addr: u64) -> u32 {\n")
-        b.push_str("    let tag: u64 = (frame_addr >> 4u32) + ${spec.index}u64\n")
-        b.push_str("    if tag == 0u64 { 0u32 } else { 0u32 }\n}\n")
+        b.push_str("/// Synthetic HUD 2D hook.\npub fn on_hud_2d() {\n")
+        b.push_str("    let _tag: u64 = (MOD_INDEX.to_u64() >> 4u32) + ${spec.index}u64\n}\n")
     } else {
         let tag: u32 = 1000u32 + spec.index
         b.push_str("/// Synthetic version tag.\npub fn version_tag() -> u32 {\n")
@@ -372,9 +369,9 @@ priv fn gp_recipe_json(spec: SynthModSpec, r_idx: u32) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
     if r_idx % 2u32 == 0u32 {
         let count: u32 = 1u32 + (r_idx % 4u32)
-        b.push_str("{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"pattern\":[\"###\",\"# #\",\"###\"],\"key\":{\"#\":{\"item\":\"minecraft:${mat}\"}},\"result\":{\"id\":\"${item_id}\",\"count\":${count}}}\n")
+        b.push_str("{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"pattern\":[\"###\",\"# #\",\"###\"],\"key\":{\"#\":\"minecraft:${mat}\"},\"result\":{\"id\":\"${item_id}\",\"count\":${count}}}\n")
     } else {
-        b.push_str("{\"type\":\"minecraft:smelting\",\"category\":\"misc\",\"ingredient\":{\"item\":\"minecraft:${mat}\"},\"result\":{\"id\":\"${item_id}\"},\"experience\":0.7,\"cookingtime\":200}\n")
+        b.push_str("{\"type\":\"minecraft:smelting\",\"category\":\"misc\",\"ingredient\":\"minecraft:${mat}\",\"result\":{\"id\":\"${item_id}\"},\"experience\":0.7,\"cookingtime\":200}\n")
     }
     bytes_to_str_lossy(b)
 }
@@ -1808,5 +1805,40 @@ test "cmd_doctor_java_version_and_jdk25_home" {
         provide { DoctorJavaTestEnv("", h21.clone()) } {
             assert find_java_exe() == exe21
         }
+    }
+}
+
+test "gen-pack and gen-200-mods output resolves and passes recipe and manifest checks" {
+    let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
+    for spec in gen_pack_plan(200u32, DEFAULT_GEN_PACK_SEED) {
+        mods.push(manifest.parse_manifest(gen_pack_manifest(spec))?)
+        assert !gen_pack_lib(spec).contains("frame_addr")
+        assert gen_pack_package(spec).contains("unloaded: [\"marrow.blood\"]")
+        assert fuse_validate_recipe_json("data/${spec.id}/recipe/alloy_0.json", gp_recipe_json(spec, 0u32), wire.MC_26_4_1).is_empty()
+        assert fuse_validate_recipe_json("data/${spec.id}/recipe/alloy_1.json", gp_recipe_json(spec, 1u32), wire.MC_26_4_1).is_empty()
+    }
+    match manifest.solve_pack_v2(mods, "26.4.1", 0u64) {
+        .Ok { value } => assert value.order.len() == 200u64,
+        .Err { error } => assert manifest.format_solve_error(error) == "",
+    }
+
+    let plan: Gen200Plan = match gen_200_mods_plan(20u32, DEFAULT_GEN_PACK_SEED) {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            return
+        },
+    }
+    let mods200: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
+    for m in plan.mods {
+        mods200.push(manifest.parse_manifest(format_gen_200_manifest(m, Gen200DepFormat.Dep))?)
+        assert !format_gen_200_lib(m).contains("frame_addr")
+        assert format_gen_200_package(m).contains("unloaded: [\"marrow.blood\"]")
+        assert fuse_validate_recipe_json("data/${m.id}/recipe/alloy_0.json", format_gen_200_recipe(m, 0u32), wire.MC_26_4_1).is_empty()
+        assert fuse_validate_recipe_json("data/${m.id}/recipe/alloy_1.json", format_gen_200_recipe(m, 1u32), wire.MC_26_4_1).is_empty()
+    }
+    match manifest.solve_pack_v2(mods200, "26.4.1", 0u64) {
+        .Ok { value } => assert value.order.len() == 20u64,
+        .Err { error } => assert manifest.format_solve_error(error) == "",
     }
 }
