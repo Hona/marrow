@@ -8261,6 +8261,281 @@ public final class Mc264HooksTest {
         }
     }
 
+    private static boolean methodReadsStaticField(
+        byte[] classBytes, String mName, String mDesc, String owner, String fieldName, String fieldDesc
+    ) {
+        ClassModel cm = ClassFile.of().parse(classBytes);
+        for (java.lang.classfile.MethodModel mm : cm.methods()) {
+            if (mName.equals(mm.methodName().stringValue())
+                && mDesc.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement el : mm.code().orElseThrow()) {
+                    if (el instanceof java.lang.classfile.instruction.FieldInstruction fi
+                        && fi.opcode() == java.lang.classfile.Opcode.GETSTATIC
+                        && owner.equals(fi.owner().asInternalName())
+                        && fieldName.equals(fi.name().stringValue())
+                        && fieldDesc.equals(fi.type().stringValue())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void testShaderManagerEndOfFrameHookSynthetic() throws Exception {
+        ClassFile cf = ClassFile.of();
+        ClassDesc cdLogger = ClassDesc.ofInternalName("org/slf4j/Logger");
+        ClassDesc cdId = ClassDesc.ofInternalName("net/minecraft/resources/Identifier");
+        ClassDesc cdGr = ClassDesc.ofInternalName(Mc264Hooks.CLS_GAME_RENDERER);
+        ClassDesc cdSm = ClassDesc.ofInternalName(Mc264Hooks.CLS_SHADER_MANAGER);
+        ClassDesc cdMap = ClassDesc.ofInternalName("java/util/Map");
+        ClassDesc cdSet = ClassDesc.ofInternalName("java/util/Set");
+        String missingMsg = "Requested post effect does not exist: {}";
+        String badTargetMsg = "Requested post chain {} can not be used as a post effect "
+            + "because it uses targets inaccessible to post effects: {}";
+        MethodTypeDesc mtdWarn1 = MethodTypeDesc.ofDescriptor("(Ljava/lang/String;Ljava/lang/Object;)V");
+        MethodTypeDesc mtdWarn2 = MethodTypeDesc.ofDescriptor(
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V");
+        MethodTypeDesc mtdValid = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/resources/Identifier;Ljava/util/Set;)Z");
+        MethodTypeDesc mtdEquals = MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Z");
+
+        byte[] loggerBytes = cf.build(cdLogger, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT);
+            cb.withMethod("warn", mtdWarn1, ClassFile.ACC_PUBLIC | ClassFile.ACC_ABSTRACT, mb -> {});
+            cb.withMethod("warn", mtdWarn2, ClassFile.ACC_PUBLIC | ClassFile.ACC_ABSTRACT, mb -> {});
+        });
+        byte[] idBytes = cf.build(cdId, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
+            cb.withField("value", ConstantDescs.CD_String, ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("(Ljava/lang/String;)V"),
+                ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void);
+                    code.aload(0);
+                    code.aload(1);
+                    code.putfield(cdId, "value", ConstantDescs.CD_String);
+                    code.return_();
+                });
+            cb.withMethodBody("equals", mtdEquals, ClassFile.ACC_PUBLIC, code -> {
+                var sameType = code.newLabel();
+                code.aload(1);
+                code.instanceOf(cdId);
+                code.ifne(sameType);
+                code.iconst_0();
+                code.ireturn();
+                code.labelBinding(sameType);
+                code.aload(0);
+                code.getfield(cdId, "value", ConstantDescs.CD_String);
+                code.aload(1);
+                code.checkcast(cdId);
+                code.getfield(cdId, "value", ConstantDescs.CD_String);
+                code.invokevirtual(ConstantDescs.CD_String, "equals", mtdEquals);
+                code.ireturn();
+            });
+            cb.withMethodBody("hashCode", MethodTypeDesc.ofDescriptor("()I"), ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0);
+                code.getfield(cdId, "value", ConstantDescs.CD_String);
+                code.invokevirtual(ConstantDescs.CD_String, "hashCode", MethodTypeDesc.ofDescriptor("()I"));
+                code.ireturn();
+            });
+            cb.withMethodBody("toString", MethodTypeDesc.ofDescriptor("()Ljava/lang/String;"),
+                ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdId, "value", ConstantDescs.CD_String);
+                    code.areturn();
+                });
+        });
+        byte[] grBytes = cf.build(cdGr, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withField("END_OF_FRAME_POST_EFFECT", cdId, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+        });
+        byte[] rawSm = cf.build(cdSm, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withField("LOGGER", cdLogger, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+            cb.withField("configs", cdMap, ClassFile.ACC_PUBLIC);
+            cb.withField("badTargets", cdSet, ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("<init>", ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0);
+                code.invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void);
+                code.return_();
+            });
+            cb.withMethodBody("isPostEffectValid", mtdValid, ClassFile.ACC_PUBLIC, code -> {
+                var present = code.newLabel();
+                var ok = code.newLabel();
+                code.aload(0);
+                code.getfield(cdSm, "configs", cdMap);
+                code.aload(1);
+                code.invokeinterface(cdMap, "get",
+                    MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/Object;"));
+                code.astore(3);
+                code.aload(3);
+                code.ifnonnull(present);
+                code.getstatic(cdSm, "LOGGER", cdLogger);
+                code.ldc(missingMsg);
+                code.aload(1);
+                code.invokeinterface(cdLogger, "warn", mtdWarn1);
+                code.iconst_0();
+                code.ireturn();
+                code.labelBinding(present);
+                code.aload(0);
+                code.getfield(cdSm, "badTargets", cdSet);
+                code.astore(4);
+                code.aload(4);
+                code.invokeinterface(cdSet, "isEmpty", MethodTypeDesc.ofDescriptor("()Z"));
+                code.ifne(ok);
+                code.getstatic(cdSm, "LOGGER", cdLogger);
+                code.ldc(badTargetMsg);
+                code.aload(1);
+                code.aload(4);
+                code.invokeinterface(cdLogger, "warn", mtdWarn2);
+                code.iconst_0();
+                code.ireturn();
+                code.labelBinding(ok);
+                code.iconst_1();
+                code.ireturn();
+            });
+        });
+
+        ClassHierarchyResolver resolver = ClassFileHooker.offlineResolver(null);
+        byte[] patchedSm = Mc264Hooks.patchClass(Mc264Hooks.CLS_SHADER_MANAGER, rawSm, false, resolver);
+        check(patchedSm != null && patchedSm.length > 0, "synthetic ShaderManager patched");
+        List<VerifyError> errs = ClassFileHooker.verify(patchedSm, resolver);
+        check(errs.isEmpty(), "synthetic ShaderManager verifies cleanly: " + errs);
+        check(Mc264Hooks.patchClass(Mc264Hooks.CLS_SHADER_MANAGER, patchedSm, false, resolver) == null,
+            "synthetic ShaderManager patch is idempotent");
+        check(Mc264Hooks.patchClass(Mc264Hooks.CLS_SHADER_MANAGER, rawSm, true, resolver) == null,
+            "synthetic ShaderManager skipped on dedicated server");
+
+        // Confirm unpatched synthetic ShaderManager reproduces the warning first, then verify patched behavior.
+        for (boolean isPatched : new boolean[] { false, true }) {
+            Map<String, byte[]> defs = Map.of(
+                "org.slf4j.Logger", loggerBytes,
+                "net.minecraft.resources.Identifier", idBytes,
+                "net.minecraft.client.renderer.GameRenderer", grBytes,
+                "net.minecraft.client.renderer.ShaderManager", isPatched ? patchedSm : rawSm
+            );
+            ClassLoader cl = new ClassLoader(ClassLoader.getPlatformClassLoader()) {
+                @Override
+                protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    byte[] b = defs.get(name);
+                    if (b == null) {
+                        throw new ClassNotFoundException(name);
+                    }
+                    return defineClass(name, b, 0, b.length);
+                }
+            };
+            Class<?> loggerCls = cl.loadClass("org.slf4j.Logger");
+            Class<?> idCls = cl.loadClass("net.minecraft.resources.Identifier");
+            Class<?> grCls = cl.loadClass("net.minecraft.client.renderer.GameRenderer");
+            Class<?> smCls = cl.loadClass("net.minecraft.client.renderer.ShaderManager");
+            List<String> warnings = new ArrayList<>();
+            Object logger = Proxy.newProxyInstance(cl, new Class<?>[] { loggerCls }, (p, m, a) -> {
+                if ("warn".equals(m.getName()) && a != null) {
+                    warnings.add(a[0] + "|" + a[1] + (a.length > 2 ? "|" + a[2] : ""));
+                }
+                return null;
+            });
+            Object eof = idCls.getConstructor(String.class).newInstance("minecraft:end_of_frame");
+            grCls.getField("END_OF_FRAME_POST_EFFECT").set(null, eof);
+            smCls.getField("LOGGER").set(null, logger);
+            Object sm = smCls.getConstructor().newInstance();
+            Map<Object, Object> configs = new HashMap<>();
+            Set<Object> badTargets = new java.util.HashSet<>();
+            smCls.getField("configs").set(sm, configs);
+            smCls.getField("badTargets").set(sm, badTargets);
+            Method isValid = smCls.getMethod("isPostEffectValid", idCls, Set.class);
+
+            if (!isPatched) {
+                check(Boolean.FALSE.equals(isValid.invoke(sm, eof, Set.of())),
+                    "unpatched missing end_of_frame returns false");
+                check(warnings.equals(List.of(missingMsg + "|minecraft:end_of_frame")),
+                    "unpatched missing end_of_frame emits warning: " + warnings);
+                continue;
+            }
+
+            // 1. Missing minecraft:end_of_frame (same instance and distinct equal instance): silent false.
+            check(Boolean.FALSE.equals(isValid.invoke(sm, eof, Set.of())) && warnings.isEmpty(),
+                "patched missing end_of_frame (same ref) is silent and returns false: " + warnings);
+            Object eofCopy = idCls.getConstructor(String.class).newInstance("minecraft:end_of_frame");
+            check(Boolean.FALSE.equals(isValid.invoke(sm, eofCopy, Set.of())) && warnings.isEmpty(),
+                "patched missing end_of_frame (equal ref) is silent and returns false: " + warnings);
+
+            // 2. Other missing post effects (including another namespace's end_of_frame) still warn.
+            Object other = idCls.getConstructor(String.class).newInstance("minecraft:missing_effect");
+            check(Boolean.FALSE.equals(isValid.invoke(sm, other, Set.of()))
+                    && warnings.equals(List.of(missingMsg + "|minecraft:missing_effect")),
+                "patched missing minecraft:missing_effect still warns: " + warnings);
+            warnings.clear();
+            Object modEof = idCls.getConstructor(String.class).newInstance("mymod:end_of_frame");
+            check(Boolean.FALSE.equals(isValid.invoke(sm, modEof, Set.of()))
+                    && warnings.equals(List.of(missingMsg + "|mymod:end_of_frame")),
+                "patched missing mymod:end_of_frame still warns: " + warnings);
+            warnings.clear();
+
+            // 3. Null id or null END_OF_FRAME_POST_EFFECT does not throw NPE and still warns.
+            check(Boolean.FALSE.equals(isValid.invoke(sm, null, Set.of()))
+                    && warnings.equals(List.of(missingMsg + "|null")),
+                "patched null post effect id still warns without NPE: " + warnings);
+            warnings.clear();
+            grCls.getField("END_OF_FRAME_POST_EFFECT").set(null, null);
+            check(Boolean.FALSE.equals(isValid.invoke(sm, eof, Set.of()))
+                    && warnings.equals(List.of(missingMsg + "|minecraft:end_of_frame")),
+                "patched null END_OF_FRAME_POST_EFFECT still warns without NPE: " + warnings);
+            warnings.clear();
+            grCls.getField("END_OF_FRAME_POST_EFFECT").set(null, eof);
+
+            // 4. Resource-pack-defined minecraft:end_of_frame succeeds when valid, warns on bad targets.
+            configs.put(eof, new Object());
+            check(Boolean.TRUE.equals(isValid.invoke(sm, eof, Set.of())) && warnings.isEmpty(),
+                "patched defined valid end_of_frame returns true without warning: " + warnings);
+            badTargets.add("minecraft:entity_outline");
+            check(Boolean.FALSE.equals(isValid.invoke(sm, eof, Set.of()))
+                    && warnings.size() == 1
+                    && warnings.get(0).startsWith(badTargetMsg + "|minecraft:end_of_frame|"),
+                "patched defined end_of_frame with inaccessible target still warns: " + warnings);
+        }
+
+        // Fail closed on missing method, missing LOGGER.warn anchor, and duplicate anchor.
+        byte[] noMethod = cf.build(cdSm, cb -> cb.withFlags(ClassFile.ACC_PUBLIC));
+        byte[] noAnchor = cf.build(cdSm, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withField("LOGGER", cdLogger, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+            cb.withMethodBody("isPostEffectValid", mtdValid, ClassFile.ACC_PUBLIC, code -> {
+                code.getstatic(cdSm, "LOGGER", cdLogger);
+                code.ldc("Some other message: {}");
+                code.aload(1);
+                code.invokeinterface(cdLogger, "warn", mtdWarn1);
+                code.iconst_0();
+                code.ireturn();
+            });
+        });
+        byte[] dupAnchor = cf.build(cdSm, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withField("LOGGER", cdLogger, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+            cb.withMethodBody("isPostEffectValid", mtdValid, ClassFile.ACC_PUBLIC, code -> {
+                for (int i = 0; i < 2; i++) {
+                    code.getstatic(cdSm, "LOGGER", cdLogger);
+                    code.ldc(missingMsg);
+                    code.aload(1);
+                    code.invokeinterface(cdLogger, "warn", mtdWarn1);
+                }
+                code.iconst_0();
+                code.ireturn();
+            });
+        });
+        for (byte[] bad : new byte[][] { noMethod, noAnchor, dupAnchor }) {
+            boolean threw = false;
+            try {
+                Mc264Hooks.patchClass(Mc264Hooks.CLS_SHADER_MANAGER, bad, false, resolver);
+            } catch (IllegalStateException expected) {
+                threw = true;
+            }
+            check(threw, "ShaderManager patch fails closed on missing or duplicate anchor");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
@@ -8268,13 +8543,13 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 239,
-            "expected 239 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 240,
+            "expected 240 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 240,
-            "expected 240 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 241,
+            "expected 241 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 241, "expected 241 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 242, "expected 242 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -8370,6 +8645,11 @@ public final class Mc264HooksTest {
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SECTION_BUFFER_BUILDER, true),
             "dedicated server skips SectionBufferBuilder");
         testTerrainMaterialHooksSynthetic();
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SHADER_MANAGER, false, false, false),
+            "base client targets ShaderManager");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SHADER_MANAGER, true),
+            "dedicated server skips ShaderManager");
+        testShaderManagerEndOfFrameHookSynthetic();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -10110,6 +10390,99 @@ public final class Mc264HooksTest {
                             "EquipmentLayerRenderer patch is idempotent");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 EquipmentLayerRenderer");
+                    } else if (Mc264Hooks.CLS_SHADER_MANAGER.equals(internal)) {
+                        String validDesc = "(Lnet/minecraft/resources/Identifier;Ljava/util/Set;)Z";
+                        String idDesc = "Lnet/minecraft/resources/Identifier;";
+                        check(!methodReadsStaticField(raw, "isPostEffectValid", validDesc,
+                                Mc264Hooks.CLS_GAME_RENDERER, "END_OF_FRAME_POST_EFFECT", idDesc),
+                            "raw 26.4.1 ShaderManager.isPostEffectValid lacks END_OF_FRAME_POST_EFFECT guard");
+                        check(methodReadsStaticField(patched, "isPostEffectValid", validDesc,
+                                Mc264Hooks.CLS_GAME_RENDERER, "END_OF_FRAME_POST_EFFECT", idDesc),
+                            "patched 26.4.1 ShaderManager.isPostEffectValid reads END_OF_FRAME_POST_EFFECT");
+                        int eofPos = -1;
+                        int eqPos = -1;
+                        int warn1Pos = -1;
+                        int warn2Pos = -1;
+                        int pos = 0;
+                        ClassModel smModel = ClassFile.of().parse(patched);
+                        for (java.lang.classfile.MethodModel mm : smModel.methods()) {
+                            if ("isPostEffectValid".equals(mm.methodName().stringValue())
+                                && validDesc.equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement el : mm.code().orElseThrow()) {
+                                    if (el instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                        && fi.opcode() == java.lang.classfile.Opcode.GETSTATIC
+                                        && Mc264Hooks.CLS_GAME_RENDERER.equals(fi.owner().asInternalName())
+                                        && "END_OF_FRAME_POST_EFFECT".equals(fi.name().stringValue())) {
+                                        eofPos = pos;
+                                    } else if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        String owner = inv.owner().asInternalName();
+                                        String nm = inv.name().stringValue();
+                                        String tp = inv.type().stringValue();
+                                        if ("net/minecraft/resources/Identifier".equals(owner)
+                                            && "equals".equals(nm)
+                                            && "(Ljava/lang/Object;)Z".equals(tp)) {
+                                            eqPos = pos;
+                                        } else if ("org/slf4j/Logger".equals(owner) && "warn".equals(nm)) {
+                                            if ("(Ljava/lang/String;Ljava/lang/Object;)V".equals(tp)) {
+                                                warn1Pos = pos;
+                                            } else if ("(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V".equals(tp)) {
+                                                warn2Pos = pos;
+                                            }
+                                        }
+                                    }
+                                    pos++;
+                                }
+                            }
+                        }
+                        check(eofPos >= 0 && eqPos > eofPos && warn1Pos > eqPos && warn2Pos > warn1Pos,
+                            "patched 26.4.1 ShaderManager.isPostEffectValid checks END_OF_FRAME_POST_EFFECT before "
+                                + "missing-effect warn and keeps both warns (eof=" + eofPos + ", eq=" + eqPos
+                                + ", warn1=" + warn1Pos + ", warn2=" + warn2Pos + ")");
+                        JarEntry grEntry = jar.getJarEntry(Mc264Hooks.CLS_GAME_RENDERER + ".class");
+                        check(grEntry != null, "26.4.1 JAR contains GameRenderer for END_OF_FRAME_POST_EFFECT check");
+                        try (InputStream grIn = jar.getInputStream(grEntry)) {
+                            ClassModel grModel = ClassFile.of().parse(grIn.readAllBytes());
+                            boolean hasEofField = false;
+                            for (FieldModel fm : grModel.fields()) {
+                                if ("END_OF_FRAME_POST_EFFECT".equals(fm.fieldName().stringValue())
+                                    && idDesc.equals(fm.fieldType().stringValue())
+                                    && fm.flags().has(java.lang.reflect.AccessFlag.PUBLIC)
+                                    && fm.flags().has(java.lang.reflect.AccessFlag.STATIC)) {
+                                    hasEofField = true;
+                                }
+                            }
+                            check(hasEofField, "26.4.1 GameRenderer exposes public static Identifier END_OF_FRAME_POST_EFFECT");
+                        }
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "ShaderManager patch is idempotent");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ShaderManager");
+                        byte[] chained = Mc264TerrainHooks.patchClass(internal, patched, false, resolver);
+                        List<VerifyError> smChainErrs = chained == null ? List.of()
+                            : ClassFileHooker.verify(chained, resolver).stream()
+                                .filter(ve -> !baseline.contains(String.valueOf(ve.getMessage())
+                                    .replaceAll(" @\\d+", " @*")
+                                    .replaceAll("exception handler \\d+", "exception handler *")))
+                                .toList();
+                        check(chained != null && smChainErrs.isEmpty(),
+                            "ShaderManager chains cleanly with Mc264TerrainHooks: " + smChainErrs);
+                        check(methodReadsStaticField(chained, "isPostEffectValid", validDesc,
+                                Mc264Hooks.CLS_GAME_RENDERER, "END_OF_FRAME_POST_EFFECT", idDesc),
+                            "chained ShaderManager retains END_OF_FRAME_POST_EFFECT guard");
+                        check(methodInvokes(chained, "loadConfigs",
+                                "(Lnet/minecraft/server/packs/resources/ResourceManager;)"
+                                    + "Lnet/minecraft/client/renderer/ShaderManager$Configs;")
+                                .contains(Mc264TerrainHooks.SHADER_HOOKS + ".beginReload"),
+                            "chained ShaderManager retains TerrainShaderHooks.beginReload");
+                        byte[] strippedSm = stripMethod(raw, "isPostEffectValid", validDesc, resolver);
+                        boolean smThrew = false;
+                        try {
+                            Mc264Hooks.patchClass(internal, strippedSm, false, resolver);
+                        } catch (IllegalStateException expected) {
+                            smThrew = true;
+                        }
+                        check(smThrew, "ShaderManager missing isPostEffectValid fails closed");
                     } else if (Mc264Hooks.CLS_MODEL_BLOCK_RENDERER.equals(internal)) {
                         String tessDesc = "(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFF"
                             + "Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"

@@ -7,7 +7,9 @@ import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.MethodModel;
+import java.lang.classfile.Opcode;
 import java.lang.classfile.constantpool.ClassEntry;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -256,17 +258,29 @@ public final class Mc264TerrainHooksTest {
                 }
                 if (Mc264TerrainHooks.CLS_SHADER_MANAGER.equals(internal)) {
                     boolean sawBegin = false;
+                    boolean sawEofGuard = false;
                     for (MethodModel mm : pm.methods()) {
                         if (mm.code().isEmpty()) continue;
+                        boolean isValidMethod = "isPostEffectValid".equals(mm.methodName().stringValue())
+                            && "(Lnet/minecraft/resources/Identifier;Ljava/util/Set;)Z"
+                                .equals(mm.methodType().stringValue());
                         for (CodeElement el : mm.code().orElseThrow()) {
                             if (el instanceof InvokeInstruction inv
                                 && Mc264TerrainHooks.SHADER_HOOKS.equals(inv.owner().asInternalName())
                                 && "beginReload".equals(inv.name().stringValue())) {
                                 sawBegin = true;
+                            } else if (isValidMethod
+                                && el instanceof FieldInstruction fi
+                                && fi.opcode() == Opcode.GETSTATIC
+                                && Mc264Hooks.CLS_GAME_RENDERER.equals(fi.owner().asInternalName())
+                                && "END_OF_FRAME_POST_EFFECT".equals(fi.name().stringValue())) {
+                                sawEofGuard = true;
                             }
                         }
                     }
                     check(sawBegin, "ShaderManager calls TerrainShaderHooks.beginReload");
+                    check(sawEofGuard,
+                        "4-way chained ShaderManager preserves Mc264Hooks END_OF_FRAME_POST_EFFECT guard");
                 }
                 if (Mc264TerrainHooks.CLS_PIPELINE_BUILDER.equals(internal)) {
                     boolean sawExtend = false;
