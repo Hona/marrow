@@ -115,3 +115,38 @@ marrow drive shot --stage final -o ore-slice-062.png
 :::
 
 Same chunk seed and slice. Lowering VEIN_THRESHOLD grows the same ore pockets.
+
+## 4. Fixed height and biome grids (`marrow:grid`) {#grid}
+
+For a hand-made world with fixed heights or biomes, use the data-only `marrow:grid` density function instead of nested `minecraft:interval_select` JSON. Put the raw binary grid under `data/<ns>/marrow_worldgen/<path>` (ending in `.bin`) and reference it from `data/<ns>/worldgen/density_function/*.json` or inline inside `worldgen/noise_settings/`, `worldgen/material_rule/`, `dimension/`, or `worldgen/world_preset/`.
+
+```json title="data/mymod/worldgen/density_function/heights.json"
+{
+  "type": "marrow:grid",
+  "file": "mymod:world/heights.bin",
+  "width": 2048,
+  "height": 2048,
+  "format": "i16_le",
+  "cell": 4,
+  "origin": [-4096, -4096],
+  "outside": 0,
+  "scale": 1.0,
+  "offset": 0.0
+}
+```
+
+| Field | Required | Default | Rules |
+|---|---|---|---|
+| `file` | Yes | None | Identifier `<ns>:<path>` ending in `.bin`. Resolves strictly from the mounted pack at `data/<ns>/marrow_worldgen/<path>` (lowercase `[a-z0-9_.-]+` namespace, no `..`, no hidden dot-prefixed segments, no filesystem paths). |
+| `width`, `height` | Yes | None | Grid size in cells along X and Z (`1..65536`). Total size `width * height * bytes_per_cell` must be at most `64 MiB` (`67108864` bytes). |
+| `format` | No | `"u8"` | `"u8"` (unsigned 8-bit, `0..255`, 1 byte/cell) or `"i16_le"` (signed little-endian 16-bit, `-32768..32767`, 2 bytes/cell). Unknown values fail closed. |
+| `cell` | No | `1` | Cell side length in blocks (`1..65536`). |
+| `origin` | No | `[0, 0]` | Two-integer `[x0, z0]` block coordinate of cell `(0, 0)`. |
+| `outside` | No | `0.0` | Finite value returned outside `[x0, x0 + width * cell)` by `[z0, z0 + height * cell)`. Must fit in a finite `float`. |
+| `scale`, `offset` | No | `1.0`, `0.0` | Finite doubles applied to in-bounds cells as `(float) (raw * scale + offset)`. Handy for mapping `u8` or `i16_le` values into `multi_noise` `[-1, 1]` parameters or fractional heights. |
+
+- **Layout and sampling:** Cells are stored row by row along Z then X (`z * width + x`). Coordinate lookup uses 64-bit subtraction and floor division, so negative origins and negative block coordinates have no off-by-one at `-1` and cannot overflow `int`.
+- **Thread safety and caching:** Each grid is read once when the density function decodes and stored as an immutable byte array, with no mod code and no heap allocations per sample. It declares `AXIS_X | AXIS_Z` (ignores `y`) and precomputes its exact `Interval` range (including `outside`, `scale`, and `offset`), so Minecraft `26.4.1` slices out `y` automatically and caches it cleanly with `minecraft:cache`.
+- **Fail-closed loading:** A missing file or a file whose byte length does not equal `width * height * bytes_per_cell` fails decoding with an error naming the file, the expected byte count, and the actual byte count.
+- **Server-only and restart-only:** `DENSITY_FUNCTION_TYPE` is not synced to clients and registers with a stable lifecycle (no extra experimental warning, no new capability, and no ABI/SDK schema change). Like other `data/<ns>/marrow_worldgen/` files, `.bin` grids are restart-only in `marrow dev`.
+- **Why raw cells instead of PNG:** Raw `u8` and `i16_le` buffers avoid gamma, color-space, and bit-depth conversion surprises, store signed heights directly (such as `y = -64`), and let Marrow check exact byte size before reading.

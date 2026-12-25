@@ -1197,6 +1197,7 @@ test "issue_684_dev_data_allowlist_and_chunking" {
 
     assert !is_reloadable_dev_data_path("data/ember/worldgen/biome/ash.json")
     assert !is_reloadable_dev_data_path("data/ember/marrow_worldgen/pool_additions.json")
+    assert !is_reloadable_dev_data_path("data/ember/marrow_worldgen/world/heights.bin")
     assert !is_reloadable_dev_data_path("data/ember/dimension/ash.json")
     assert !is_reloadable_dev_data_path("data/ember/dimension_type/ash.json")
     assert !is_reloadable_dev_data_path("data/ember/enchantment/spark.json")

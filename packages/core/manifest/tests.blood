@@ -3065,17 +3065,55 @@ test "archive asset data and mcfunction allowlist and detailed errors" {
         bfi += 1u64
     }
 
-    // Valid assets archive carrying plain data and .mcfunction entries.
+    // Allowed raw .bin worldgen grids strictly under data/<ns>/marrow_worldgen/ (lowercase ns).
+    let ok_wg_bin: [str; 4] = [
+        "data/demo/marrow_worldgen/heights.bin",
+        "data/demo/marrow_worldgen/world/heights.bin",
+        "data/my-mod_1.0/marrow_worldgen/biomes/overworld.bin",
+        "data/demo/marrow_worldgen/HEIGHTS.BIN",
+    ]
+    let wgi: u64 = 0u64
+    while wgi < ok_wg_bin.len() {
+        assert is_allowed_asset_entry_path(ok_wg_bin[wgi])
+        assert asset_entry_path_error(ok_wg_bin[wgi]) is .None
+        wgi += 1u64
+    }
+    let bad_wg_bin: [str; 15] = [
+        "data/demo/marrow_worldgen/lut.dat",
+        "data/demo/marrow_worldgen/rows.csv",
+        "data/demo/marrow_worldgen/table.tsv",
+        "data/demo/marrow_worldgen/evil.dll",
+        "data/demo/marrow_worldgen/run.sh",
+        "data/demo/marrow_worldgen/.bin",
+        "data/demo/marrow_worldgen/.hidden.bin",
+        "data/BadNs/marrow_worldgen/heights.bin",
+        "data/demo/Marrow_Worldgen/heights.bin",
+        "Data/demo/marrow_worldgen/heights.bin",
+        "data/a..b/marrow_worldgen/heights.bin",
+        "data/demo/marrow_worldgen2/heights.bin",
+        "data/demo/worldgen/heights.bin",
+        "assets/demo/marrow_worldgen/heights.bin",
+        "resourcepacks/compat/data/demo/marrow_worldgen/heights.bin",
+    ]
+    let bwgi: u64 = 0u64
+    while bwgi < bad_wg_bin.len() {
+        assert !is_allowed_asset_entry_path(bad_wg_bin[bwgi])
+        assert asset_entry_path_error(bad_wg_bin[bwgi]).is_some()
+        bwgi += 1u64
+    }
+
+    // Valid assets archive carrying plain data, marrow_worldgen .bin, and .mcfunction entries.
     let w_ok: zip.ZipWriter = zip.ZipWriter.new()
     w_ok.add_file("assets/demo/data/table.bin", [0x00u8, 0x4Du8, 0x5Au8, 0xFFu8], false)?
     w_ok.add_file("assets/demo/data/lut.dat", "dat", false)?
     w_ok.add_file("assets/demo/data/rows.csv", "a,b\n1,2\n", false)?
     w_ok.add_file("assets/demo/data/table.tsv", "a\tb\n1\t2\n", false)?
     w_ok.add_file("assets/demo/data/note.txt", "ok\n", false)?
+    w_ok.add_file("data/demo/marrow_worldgen/world/heights.bin", [0x00u8, 0x80u8, 0xFFu8, 0x7Fu8], false)?
     w_ok.add_file("data/demo/function/sub/tick.mcfunction", "say hi\n", false)?
     let z_ok: Vec<u8> = w_ok.finish()
-    assert validate_assets_archive_detailed(z_ok.view_of()) == .Ok(6u64)
-    assert validate_assets_archive(z_ok.view_of())? == 6u64
+    assert validate_assets_archive_detailed(z_ok.view_of()) == .Ok(7u64)
+    assert validate_assets_archive(z_ok.view_of())? == 7u64
 
     // Exact path and reason: disallowed script extension, forbidden binary, misplaced .bin and .mcfunction.
     let w_sh: zip.ZipWriter = zip.ZipWriter.new()

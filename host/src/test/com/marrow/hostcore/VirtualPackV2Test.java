@@ -7112,6 +7112,7 @@ public final class VirtualPackV2Test {
             "data/ember/worldgen/feature/ore.json",
             "data/ember/worldgen/placed_feature/ore.json",
             "data/ember/marrow_worldgen/pool_additions.json",
+            "data/ember/marrow_worldgen/world/heights.bin",
             "data/ember/dimension/ashlands.json",
             "data/ember/dimension_type/ashlands.json",
             "data/ember/enchantment/spark.json",
@@ -8796,12 +8797,26 @@ public final class VirtualPackV2Test {
         String biomeColors = "{\"testgen:skylands\":{\"color\":\"#88ccff\",\"type\":\"testgen:meta\"}}";
         String structureIcons = "{\"testgen:camp\":\"testgen:icon\"}";
         String cTag = "{\"values\":[\"testgen:skylands\"]}";
+        String gridDf = "{\"type\":\"marrow:grid\",\"file\":\"testgen:world/heights.bin\",\"width\":2,\"height\":2,\"format\":\"u8\"}";
+        String gridNestedDf = "{\"type\":\"minecraft:cache\",\"input\":" + gridDf + "}";
+        String gridNoiseSettings = "{\"noise_router\":{\"final_density\":" + gridDf + "}}";
+        String gridMatRule = "{\"type\":\"minecraft:ore_vein\",\"density\":" + gridDf + "}";
+        String gridDim = "{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"minecraft:noise\",\"settings\":{\"noise_router\":{\"final_density\":" + gridDf + "}}}}";
+        String gridPreset = "{\"dimensions\":{\"minecraft:overworld\":" + gridDim + "}}";
+        byte[] gridBin = new byte[] { 0x00, (byte) 0xFF, (byte) 0x80, 0x7F };
 
         List<RawEntry> good = Arrays.asList(
             entry("data/testgen/worldgen/biome/skylands.json", biome),
             entry("data/testgen/worldgen/density_function/overworld/base_erosion.json", deepDf.toString()),
             entry("data/testgen/worldgen/density_function/zero.json", "0.0"),
             entry("data/testgen/worldgen/density_function/alias.json", "\"testgen:overworld/base_erosion\""),
+            entry("data/testgen/worldgen/density_function/grid_heights.json", gridDf),
+            entry("data/testgen/worldgen/density_function/grid_cached.json", gridNestedDf),
+            entry("data/testgen/worldgen/noise_settings/grid_world.json", gridNoiseSettings),
+            entry("data/testgen/worldgen/material_rule/grid_vein.json", gridMatRule),
+            entry("data/testgen/dimension/grid_dim.json", gridDim),
+            entry("data/testgen/worldgen/world_preset/grid_preset.json", gridPreset),
+            entryRaw("data/testgen/marrow_worldgen/world/heights.bin".getBytes(StandardCharsets.UTF_8), gridBin),
             entry("data/testgen/worldgen/feature/marker.json", nativeFeat),
             entry("data/testgen/worldgen/configured_feature/legacy_ore.json", legacyOre),
             entry("data/testgen/worldgen/material_condition/is_floor.json", matCond),
@@ -8855,6 +8870,27 @@ public final class VirtualPackV2Test {
         checkStr(lootTable, vpGood.getResource(true, "testgen", "loot_table/chests/camp.json"),
             "26.4.1 loot_table with predicate ref and opaque NBT served untouched");
         check(vpGood.resourceExists(true, "testgen", "structure/camp.nbt"), "26.4.1 structure nbt kept");
+        check(Arrays.equals(gridBin, vpGood.getResource(true, "testgen", "marrow_worldgen/world/heights.bin")),
+            "26.4.1 marrow_worldgen .bin served verbatim without JSON parsing");
+        check(!vpGood.listPaths(true, "testgen", "worldgen").contains("marrow_worldgen/world/heights.bin"),
+            "marrow_worldgen .bin is not listed under worldgen/");
+        checkStr(gridDf, vpGood.getResource(true, "testgen", "worldgen/density_function/grid_heights.json"),
+            "26.4.1 marrow:grid density_function served");
+        check(VirtualPackV2.isSafeVanillaServerData(
+            "data/testgen/marrow_worldgen/world/heights.bin", gridBin, HostAbi.MC_26_4_1),
+            "26.4.1 isSafeVanillaServerData accepts raw marrow_worldgen .bin");
+        check(VirtualPackV2.isSafeVanillaServerData(
+            "data/testgen/worldgen/density_function/grid_heights.json",
+            gridDf.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+            "26.4.1 isSafeVanillaServerData accepts marrow:grid density_function");
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/minecraft/worldgen/density_function/grid_heights.json",
+            gridDf.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_1_2),
+            "26.1.2 rejects marrow:grid density_function");
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/minecraft/worldgen/density_function/grid_heights.json",
+            gridDf.getBytes(StandardCharsets.UTF_8)),
+            "legacy 2-arg isSafeVanillaServerData rejects marrow:grid density_function");
         check(vpGood.resourceExists(true, "testgen", "function/init.mcfunction"), "26.4.1 mcfunction kept");
         check(vpGood.resourceExists(true, "c", "tags/worldgen/biome/is_sky.json"), "26.4.1 c biome tag kept");
         checkEq(Collections.emptyList(), vpGood.listPaths(true, "c", "worldgen/biome"),
@@ -8905,6 +8941,14 @@ public final class VirtualPackV2Test {
             {"data/testgen/worldgen/placed_feature/old_carving.json", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:carving_mask\",\"step\":\"air\"}]}"},
             {"data/testgen/worldgen/placed_feature/bad_vol.json", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:block_predicate_filter\",\"predicate\":{\"type\":\"minecraft:volume_match\",\"min\":[2,0,0],\"max\":[1,0,0],\"match\":{\"type\":\"minecraft:true\"}}}]}"},
             {"data/testgen/worldgen/density_function/too_deep.json", tooDeepDf.toString()},
+            {"data/testgen/worldgen/density_function/bad_marrow_type.json", "{\"type\":\"marrow:unknown\"}"},
+            {"data/testgen/worldgen/density_function/bad_mod_grid.json", "{\"type\":\"testgen:grid\"}"},
+            {"data/testgen/worldgen/feature/grid_as_feature.json", gridDf},
+            {"data/testgen/worldgen/material_rule/grid_as_root.json", gridDf},
+            {"data/testgen/dimension/grid_as_gen.json", "{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"marrow:grid\"}}"},
+            {"data/testgen/dimension/grid_as_biome_src.json", "{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"minecraft:noise\",\"biome_source\":{\"type\":\"marrow:grid\"}}}"},
+            {"data/testgen/worldgen/world_preset/grid_as_gen.json", "{\"dimensions\":{\"minecraft:overworld\":{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"marrow:grid\"}}}}"},
+            {"data/testgen/predicate/grid_as_pred.json", gridDf},
             {"data/testgen/worldgen/world_preset/bad_gen.json", "{\"dimensions\":{\"minecraft:overworld\":{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"testgen:custom_gen\"}}}}"},
             {"data/testgen/dimension/bad_loader_type.json", "{\"type\":\"neoforge:dim\",\"generator\":{\"type\":\"minecraft:debug\"}}"},
             {"data/testgen/dimension/bad_gen.json", "{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"testgen:custom_gen\"}}"},

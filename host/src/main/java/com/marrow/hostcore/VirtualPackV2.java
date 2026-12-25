@@ -315,6 +315,10 @@ public final class VirtualPackV2 {
     private static final String PFX_WG_FEATURE = "worldgen/feature/";
     private static final String PFX_WG_PLACED = "worldgen/placed_feature/";
     private static final String PFX_WG_WORLD_PRESET = "worldgen/world_preset/";
+    private static final String PFX_WG_DENSITY_FUNCTION = "worldgen/density_function/";
+    private static final String PFX_WG_NOISE_SETTINGS = "worldgen/noise_settings/";
+    private static final String PFX_WG_MATERIAL_RULE = "worldgen/material_rule/";
+    private static final String MARROW_GRID_DENSITY_TYPE = "marrow:grid";
     private static final String PFX_DIMENSION = "dimension/";
     private static final String PFX_PREDICATE = "predicate/";
     private static final String PFX_ENCHANTMENT = "enchantment/";
@@ -352,6 +356,9 @@ public final class VirtualPackV2 {
     private static final int REG_KIND_DIMENSION = 1;
     private static final int REG_KIND_WORLD_PRESET = 2;
     private static final int REG_KIND_PREDICATE = 3;
+    private static final int REG_KIND_DENSITY_FUNCTION = 4;
+    private static final int REG_KIND_NOISE_SETTINGS = 5;
+    private static final int REG_KIND_MATERIAL_RULE = 6;
     private static final int WORLDGEN_MIN_Y = -2032;
     private static final int WORLDGEN_MAX_Y = 2031;
 
@@ -6102,6 +6109,15 @@ public final class VirtualPackV2 {
         if (rel.startsWith(PFX_PREDICATE)) {
             return REG_KIND_PREDICATE;
         }
+        if (rel.startsWith(PFX_WG_DENSITY_FUNCTION)) {
+            return REG_KIND_DENSITY_FUNCTION;
+        }
+        if (rel.startsWith(PFX_WG_NOISE_SETTINGS)) {
+            return REG_KIND_NOISE_SETTINGS;
+        }
+        if (rel.startsWith(PFX_WG_MATERIAL_RULE)) {
+            return REG_KIND_MATERIAL_RULE;
+        }
         return REG_KIND_OTHER;
     }
 
@@ -10707,6 +10723,21 @@ public final class VirtualPackV2 {
                 return false;
             }
             if ("type".equals(memberKey)) {
+                // Built-in marrow:grid DensityFunction registered in BuiltInRegistries.DENSITY_FUNCTION_TYPE.
+                if (MARROW_GRID_DENSITY_TYPE.equals(val)) {
+                    if (regKind == REG_KIND_DENSITY_FUNCTION) {
+                        return true;
+                    }
+                    if ((regKind == REG_KIND_NOISE_SETTINGS || regKind == REG_KIND_MATERIAL_RULE) && depth >= 2) {
+                        return true;
+                    }
+                    if (regKind == REG_KIND_DIMENSION && depth >= 4) {
+                        return true;
+                    }
+                    if (regKind == REG_KIND_WORLD_PRESET && depth >= 6) {
+                        return true;
+                    }
+                }
                 // LevelStem.type is Holder<DimensionType> (data-driven registry, not a Java codec).
                 if (regKind == REG_KIND_DIMENSION && depth == 1 && !ownerFromArray) {
                     return isValidMcResourceLocation(val);

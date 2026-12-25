@@ -12,8 +12,14 @@ import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.Mc264Hooks;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.Msh2ShapeReader;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.VirtualPackV2;
 import com.marrow.hostcore.Xxh64;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.Lifecycle;
+import com.mojang.serialization.MapCodec;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -42,7 +48,9 @@ import net.minecraft.client.particle.ParticleResources;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.RegistrationInfo;
 import net.minecraft.core.Registry;
+import net.minecraft.core.RegistrySynchronization;
 import net.minecraft.core.component.DataComponentInitializers;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.particles.ParticleType;
@@ -72,6 +80,9 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.sounds.BlockSoundSet;
 import net.minecraft.world.level.block.sounds.BlockSoundSets;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
+import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
+import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
@@ -271,8 +282,28 @@ public final class Mc264RegistrySwapTest {
             check(Mc264RegistrySwap.captureVanillaSnapshotOnce() == snap,
                 "captureVanillaSnapshotOnce is idempotent");
 
+            // Built-in marrow:grid density function type is registered before freeze with stable lifecycle.
+            ResourceKey<MapCodec<? extends DensityFunction>> gridTypeKey =
+                ResourceKey.create(Registries.DENSITY_FUNCTION_TYPE, MarrowGridDensityFunction.TYPE_ID);
+            check(BuiltInRegistries.DENSITY_FUNCTION_TYPE.getValue(MarrowGridDensityFunction.TYPE_ID)
+                    == MarrowGridDensityFunction.MAP_CODEC,
+                "marrow:grid registered in DENSITY_FUNCTION_TYPE before freeze");
+            Optional<RegistrationInfo> gridRegInfo = BuiltInRegistries.DENSITY_FUNCTION_TYPE.registrationInfo(gridTypeKey);
+            check(gridRegInfo.isPresent() && gridRegInfo.get().lifecycle().equals(Lifecycle.stable()),
+                "marrow:grid registered with Lifecycle.stable() (no experimental warning)");
+            check(!RegistrySynchronization.isNetworkable(Registries.DENSITY_FUNCTION_TYPE),
+                "DENSITY_FUNCTION_TYPE is not synced to clients");
+            int vGridTypeId = BuiltInRegistries.DENSITY_FUNCTION_TYPE.getId(MarrowGridDensityFunction.MAP_CODEC);
+            int vDfTypeCount = BuiltInRegistries.DENSITY_FUNCTION_TYPE.size();
+            check(vGridTypeId >= 0, "marrow:grid has valid numeric registry ID");
+
             // Second BuiltinRegistryBuilder.bootStrap() call (client registries).
             BuiltInClientRegistries.bootStrap();
+            check(BuiltInRegistries.DENSITY_FUNCTION_TYPE.getValue(MarrowGridDensityFunction.TYPE_ID)
+                    == MarrowGridDensityFunction.MAP_CODEC
+                    && BuiltInRegistries.DENSITY_FUNCTION_TYPE.getId(MarrowGridDensityFunction.MAP_CODEC) == vGridTypeId
+                    && BuiltInRegistries.DENSITY_FUNCTION_TYPE.size() == vDfTypeCount,
+                "client bootStrap preserves marrow:grid in DENSITY_FUNCTION_TYPE");
             check(Mc264RegistrySwap.vanillaSnapshot() == snap,
                 "client bootStrap does not overwrite shared vanilla snapshot");
             Mc264RegistrySwap.RegistrySnapshot erSnap = Mc264ClientRegistrySwap.vanillaEntityRendererSnapshot();
@@ -705,6 +736,11 @@ public final class Mc264RegistrySwapTest {
                 "after append -> vanilla restore");
             checkEq(vStates, ((MarrowIdMapperReset) (Object) Block.BLOCK_STATE_REGISTRY).marrow$backingSize(),
                 "IdMapper backing size matches vanilla after restore");
+            check(BuiltInRegistries.DENSITY_FUNCTION_TYPE.getValue(MarrowGridDensityFunction.TYPE_ID)
+                    == MarrowGridDensityFunction.MAP_CODEC
+                    && BuiltInRegistries.DENSITY_FUNCTION_TYPE.getId(MarrowGridDensityFunction.MAP_CODEC) == vGridTypeId
+                    && BuiltInRegistries.DENSITY_FUNCTION_TYPE.size() == vDfTypeCount,
+                "fullRebuild preserves marrow:grid in DENSITY_FUNCTION_TYPE");
 
             // 9b. appendContent with targetDefId < localIdx (vanilla block skipped at localIdx 0) remaps MSH2 shape.
             byte[] remapMsh2 = buildSingleBoxMsh2(1, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE,
@@ -1540,6 +1576,46 @@ public final class Mc264RegistrySwapTest {
             assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
                 "after fxApp1 vanilla restore");
             assertAllSixFrozen("after fxApp1 vanilla restore");
+            check(BuiltInRegistries.DENSITY_FUNCTION_TYPE.getValue(MarrowGridDensityFunction.TYPE_ID)
+                    == MarrowGridDensityFunction.MAP_CODEC
+                    && BuiltInRegistries.DENSITY_FUNCTION_TYPE.getId(MarrowGridDensityFunction.MAP_CODEC) == vGridTypeId
+                    && BuiltInRegistries.DENSITY_FUNCTION_TYPE.size() == vDfTypeCount,
+                "marrow:grid preserved after repeated fullRebuild cycles");
+
+            // Real DensityFunctions.DIRECT_CODEC dispatch & round-trip against active VirtualPackV2.
+            VirtualPackV2 activeVp = runtime.getVirtualPack();
+            int gridSlot = VirtualPackV2.MAX_SLOTS - 1;
+            byte[] gridPath = "data/gridtest/marrow_worldgen/h.bin".getBytes(StandardCharsets.UTF_8);
+            byte[] gridBytes = new byte[] { 5, (byte) 200, 12, 64 };
+            ByteArrayOutputStream gridArena = new ByteArrayOutputStream();
+            gridArena.writeBytes(gridPath);
+            gridArena.writeBytes(gridBytes);
+            byte[] gridVfs = new byte[VirtualPackV2.ASSET_ENTRY_STRIDE];
+            ByteBuffer gridBb = ByteBuffer.wrap(gridVfs).order(ByteOrder.LITTLE_ENDIAN);
+            gridBb.putLong(0, Xxh64.hash(gridPath, 0, gridPath.length, 0L));
+            gridBb.putInt(8, 0);
+            gridBb.putInt(12, gridPath.length);
+            gridBb.putLong(16, gridPath.length);
+            gridBb.putInt(24, gridBytes.length);
+            gridBb.putInt(28, 0);
+            activeVp.mountSlot(gridSlot, gridVfs, gridArena.toByteArray());
+            try {
+                JsonElement inJson = JsonParser.parseString(
+                    "{\"type\":\"marrow:grid\",\"file\":\"gridtest:h.bin\",\"width\":2,\"height\":2,\"outside\":-1}"
+                );
+                DensityFunction decoded = DensityFunctions.DIRECT_CODEC.parse(JsonOps.INSTANCE, inJson).getOrThrow();
+                check(decoded instanceof MarrowGridDensityFunction,
+                    "DensityFunctions.DIRECT_CODEC dispatches marrow:grid");
+                check(decoded.compileSampler(null).sampleValue(SamplerContext.EMPTY_UNCACHED, 1, 80, 0) == 200.0f,
+                    "dispatched marrow:grid reads mounted VirtualPackV2");
+                JsonElement reencoded = DensityFunctions.DIRECT_CODEC.encodeStart(JsonOps.INSTANCE, decoded).getOrThrow();
+                check("marrow:grid".equals(reencoded.getAsJsonObject().get("type").getAsString()),
+                    "DIRECT_CODEC encodes type=marrow:grid");
+                DensityFunction reparsed = DensityFunctions.DIRECT_CODEC.parse(JsonOps.INSTANCE, reencoded).getOrThrow();
+                check(decoded.equals(reparsed), "DIRECT_CODEC round-trips marrow:grid");
+            } finally {
+                activeVp.unmountSlot(gridSlot);
+            }
 
             // 14. revertAndUnfreeze rejects wrong key and count < vanillaCount; invalid keepCount stays frozen.
             boolean wrongKeyThrew = false;
