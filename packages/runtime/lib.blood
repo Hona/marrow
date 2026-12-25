@@ -5529,6 +5529,63 @@ priv fn drain_agent_host_synth_input(
     ok
 }
 
+priv fn drain_agent_local_msgs(
+    mut core: RuntimeCore,
+    routes: RingRoutes,
+    has_client_cmd_ring: bool,
+) -> bool needs { sys.SysC } {
+    let local_msgs: Vec<marrow.LocalClientMessage> = agent.take_pending_local_msgs(mut core.agent)
+    if local_msgs.len() == 0u64 {
+        return true
+    }
+    let live_flags: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_HOST_FLAGS)
+    let is_server_host: bool = ((core.host_flags | live_flags) & wire.HOST_FLAG_SERVER) != 0u32
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < local_msgs.len() {
+        let lkind: u8 = local_msgs[i].kind
+        let raw: [u8] = local_msgs[i].text
+        if is_server_host {
+            core.last_error = "pending local_msg rejected: unavailable on dedicated server"
+            agent.record_log(mut core.agent, 2u8, "runtime", core.last_error.clone(), "")
+            ok = false
+        } else if lkind >= marrow.CLIENT_MSG_KIND_COUNT
+            || raw.len() == 0u64
+            || raw.len() > marrow.CLIENT_MSG_MAX_BYTES
+            || !std.bytes.is_valid_utf8(raw)
+        {
+            core.last_error = "pending local_msg rejected: expected kind 0..2 and 1..1024 valid UTF-8 bytes"
+            agent.record_log(mut core.agent, 2u8, "runtime", core.last_error.clone(), "")
+            ok = false
+        } else if has_client_cmd_ring {
+            let fl: u16 = rt_local_msg_chat_flags(lkind)
+            let pushed: bool = if routes.is_dual {
+                dual_ring_cmd_push(routes.client_cmd, wire.CMD_CHAT, fl, raw)
+            } else {
+                legacy_cmd_push(routes.legacy_cmd, wire.CMD_CHAT, fl, raw)
+            }
+            if !pushed {
+                record_cmd_ring_drop(mut core, "pending local_msg")
+                let _d: bool = rt_emit_diag(
+                    core,
+                    DIAG_SEV_ERROR,
+                    DIAG_NO_MOD_SLOT,
+                    "CMD_RING_FULL",
+                    "command ring full: dropped pending local_msg",
+                )
+                ok = false
+            }
+        } else if routes.is_dual {
+            // Dual-ring frame with no client_cmd ring: never route local_msg onto server_cmd.
+            core.last_error = "pending local_msg rejected: no client command ring attached"
+            agent.record_log(mut core.agent, 2u8, "runtime", core.last_error.clone(), "")
+            ok = false
+        }
+        i += 1u64
+    }
+    ok
+}
+
 priv fn drain_agent_actions(
     mut core: RuntimeCore,
 ) -> bool needs { sys.SysC, RtC } {
@@ -5629,6 +5686,10 @@ priv fn drain_agent_actions(
             }
         }
         ci += 1u64
+    }
+
+    if !drain_agent_local_msgs(mut core, routes, has_client_cmd_ring) {
+        all_cmds_ok = false
     }
 
     let can_run_exclusive: bool = RtC.mrt_is_entered() != 0i32
@@ -9980,6 +10041,7 @@ priv fn write_query_bytes(data: [u8], out_ptr: u64, out_len: u64) -> i64 needs {
 
 priv fn rt_agent_has_pending_work(a: agent.AgentServer) -> bool {
     if a.pending_cmds.len() > 0u64
+        || a.pending_local_msgs.len() > 0u64
         || a.pending_keys.len() > 0u64
         || a.pending_mouse.len() > 0u64
         || a.pending_input.len() > 0u64
@@ -10411,6 +10473,9 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         core_sl56[0u64].agent = agent.new_offline(core_sl56[0u64].game_dir, core_sl56[0u64].mc_ver_str, "", 0u32)
     }
     core_sl56[0u64].agent.host_synth_input = prev_host_synth_input
+    if (core_sl56[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        core_sl56[0u64].agent.host_asset_reload_mode = agent.ASSET_RELOAD_MODE_SERVER
+    }
 
     if core_sl56[0u64].mod_count < BUILTIN_MOD_COUNT {
         core_sl56[0u64].mod_count = BUILTIN_MOD_COUNT

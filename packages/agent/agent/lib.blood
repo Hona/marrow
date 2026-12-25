@@ -372,6 +372,8 @@ pub enum AgentAction {
     Knob(str, f32),
     /// Slash command queued for host `CmdRing` execution.
     Cmd(str),
+    /// Strictly local client-only message `(text, marrow.CLIENT_MSG_*)`; never sent to the server.
+    LocalMsg(str, u8),
     /// Virtual clock mode and/or step budget update.
     Clock(Option<ClockMode>, Option<u32>),
     /// Dynamic mod reload request for `(slot, path)`.
@@ -456,6 +458,8 @@ pub struct AgentServer {
     pub pending_input: Vec<PendingInput>
     /// Queued host console commands drained by `runtime`.
     pub pending_cmds: Vec<str>
+    /// Queued strictly local client-only messages drained by `runtime` into `CMD_CHAT` (`CHAT_FLAG_LOCAL`).
+    pub pending_local_msgs: Vec<marrow.LocalClientMessage>
     /// `true` once `POST /act` `{"type":"quit"}` has been accepted.
     pub quit_requested: bool
     /// Asynchronous `POST /wait` slots (at most `MAX_WAITS` active concurrently).
@@ -1509,6 +1513,7 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         pending_mouse: Vec.new<PendingMouse>(),
         pending_input: Vec.new<PendingInput>(),
         pending_cmds: Vec.new<str>(),
+        pending_local_msgs: Vec.new<marrow.LocalClientMessage>(),
         quit_requested: false,
         waits: Vec.with_capacity<PendingWait>(MAX_WAITS),
         req_buf: Vec.filled<u8>(MAX_REQ_BYTES, 0u8),
@@ -1644,6 +1649,7 @@ priv fn reset_server_stopped(mut srv: AgentServer) needs { std.sys.Fs } {
     srv.waits.clear()
     srv.active_wait_count = 0u32
     srv.pending_asset_reloads.clear()
+    srv.pending_local_msgs.clear()
     reset_mod_ext_on_stop(mut srv)
     srv.bench_frame_ns.clear()
     srv.bench_frame_ids.clear()
@@ -2385,6 +2391,13 @@ pub fn take_pending_cmds(mut srv: AgentServer) -> Vec<str> {
     out
 }
 
+/// Drains and returns all queued strictly local client-only messages (`POST /act` `local_msg`).
+pub fn take_pending_local_msgs(mut srv: AgentServer) -> Vec<marrow.LocalClientMessage> {
+    let out: Vec<marrow.LocalClientMessage> = move srv.pending_local_msgs
+    srv.pending_local_msgs = Vec.new<marrow.LocalClientMessage>()
+    out
+}
+
 /// Drains and returns all queued `(name, value)` scalar knob updates.
 pub fn take_pending_knobs(mut srv: AgentServer) -> Vec<(str, f32)> {
     let out: Vec<(str, f32)> = move srv.pending_knobs
@@ -2716,6 +2729,7 @@ pub fn parse_action_json(body: str) -> Option<AgentAction> {
         .Parsed(act) => .Some(move act),
         .InvalidCommand(_) => .None,
         .InvalidKey(_) => .None,
+        .InvalidLocalMsg(_) => .None,
         .NotCore => .None,
     }
 }
@@ -2724,7 +2738,32 @@ priv enum ActionParse {
     Parsed(AgentAction),
     InvalidCommand(str),
     InvalidKey(str),
+    InvalidLocalMsg(str),
     NotCore,
+}
+
+priv fn is_dedicated_server_host(srv: AgentServer, frame: wire.HostFrame) -> bool {
+    srv.host_asset_reload_mode == ASSET_RELOAD_MODE_SERVER
+        || (wire.get_u32_le(frame.bytes, wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32
+}
+
+priv fn parse_local_msg_kind(name: str) -> Option<u8> {
+    if name == "system" {
+        .Some(marrow.CLIENT_MSG_SYSTEM)
+    } else if name == "debug" {
+        .Some(marrow.CLIENT_MSG_DEBUG)
+    } else if name == "actionbar" {
+        .Some(marrow.CLIENT_MSG_ACTIONBAR)
+    } else {
+        .None
+    }
+}
+
+priv fn is_valid_local_msg_text(text: str) -> bool {
+    let raw: [u8] = text
+    raw.len() > 0u64
+        && raw.len() <= marrow.CLIENT_MSG_MAX_BYTES
+        && std.bytes.is_valid_utf8(raw)
 }
 
 priv fn parse_mouse_coord(c: std.json.Cursor, field: str) -> Option<f32> {
@@ -3143,6 +3182,44 @@ priv fn parse_action_bytes(raw: [u8]) -> ActionParse {
         return .Parsed(.Cmd(move text))
     }
 
+    if kind == "local_msg" {
+        let text: str = try {
+            c.field("text")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .InvalidLocalMsg("local_msg requires a string 'text' field"),
+        }
+        let tlen: u64 = text.len()
+        if tlen == 0u64 {
+            return .InvalidLocalMsg("local_msg text must be non-empty")
+        }
+        if tlen > marrow.CLIENT_MSG_MAX_BYTES {
+            return .InvalidLocalMsg("local_msg text exceeds ${marrow.CLIENT_MSG_MAX_BYTES} bytes (${tlen} bytes)")
+        }
+        if !is_valid_local_msg_text(text) {
+            return .InvalidLocalMsg("local_msg text must be valid UTF-8")
+        }
+        let dest_cur: Option<std.json.Cursor> = try {
+            c.get_field("kind")?
+        } catch {
+            std.json.Bad { .. } => return .InvalidLocalMsg("local_msg 'kind' field is malformed"),
+        }
+        let dest: u8 = match dest_cur {
+            .None => marrow.CLIENT_MSG_SYSTEM,
+            .Some(kc) => {
+                let kname: str = try {
+                    kc.as_str()?
+                } catch {
+                    std.json.Bad { .. } => return .InvalidLocalMsg("local_msg 'kind' must be one of: system, debug, actionbar"),
+                }
+                match parse_local_msg_kind(kname) {
+                    .Some(v) => v,
+                    .None => return .InvalidLocalMsg("unknown local_msg kind '${kname}' (expected system, debug, or actionbar)"),
+                }
+            },
+        }
+        return .Parsed(.LocalMsg(move text, dest))
+    }
+
     if kind == "clock" {
         let mode_opt: Option<std.json.Cursor> = try {
             c.opt_field("mode")?
@@ -3350,6 +3427,15 @@ pub fn apply_action(
         },
         .Cmd(text) => {
             srv.pending_cmds.push(move text)
+        },
+        .LocalMsg(text, dest) => {
+            let can_queue: bool = !is_dedicated_server_host(srv, frame)
+                && dest < marrow.CLIENT_MSG_KIND_COUNT
+                && is_valid_local_msg_text(text)
+                && srv.pending_local_msgs.len() < marrow.CLIENT_MSG_MAX_PENDING
+            if can_queue {
+                srv.pending_local_msgs.push(marrow.LocalClientMessage { text: move text, kind: dest })
+            }
         },
         .Clock(mode_opt, steps_opt) => {
             match mode_opt {
@@ -3990,6 +4076,7 @@ priv fn is_server_idle(srv: AgentServer, ui_ctx: ui.UiContext) -> bool {
         && srv.pending_mouse.is_empty()
         && srv.pending_input.is_empty()
         && srv.pending_cmds.is_empty()
+        && srv.pending_local_msgs.is_empty()
         && srv.pending_knobs.is_empty()
         && srv.pending_world_actions.is_empty()
         && srv.pending_configs.is_empty()
@@ -4718,6 +4805,16 @@ priv fn dispatch_http_core(
                     }
                     return .ModReload(slot, "")
                 },
+                .LocalMsg(text, dest) => {
+                    if is_dedicated_server_host(srv, frame) {
+                        return .Reply(build_json_response(409u16, "{\"error\":\"dedicated_server\",\"message\":\"local_msg is unavailable on a dedicated server\"}"))
+                    }
+                    if srv.pending_local_msgs.len() >= marrow.CLIENT_MSG_MAX_PENDING {
+                        return .Reply(build_json_response(503u16, "{\"error\":\"queue_full\"}"))
+                    }
+                    apply_action(mut srv, mut frame, mut ui_ctx, .LocalMsg(move text, dest))
+                    return .Reply(build_json_response(200u16, "{\"ok\":true}"))
+                },
                 other => {
                     apply_action(mut srv, mut frame, mut ui_ctx, move other)
                     return .Reply(build_json_response(200u16, "{\"ok\":true}"))
@@ -4735,6 +4832,13 @@ priv fn dispatch_http_core(
                 let out: std.bytes.Bytes = std.bytes.Bytes.new()
                 out.push_str("{\"error\":\"unknown_key\",\"message\":")
                 push_json_str(mut out, msg, MAX_LOG_STR_BYTES)
+                out.push_byte('}')
+                return .Reply(build_json_response(400u16, finish_utf8(out)))
+            },
+            .InvalidLocalMsg(reason) => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                out.push_str("{\"error\":\"bad_action\",\"message\":")
+                push_json_str(mut out, reason, MAX_LOG_STR_BYTES)
                 out.push_byte('}')
                 return .Reply(build_json_response(400u16, finish_utf8(out)))
             },

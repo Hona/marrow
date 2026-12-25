@@ -3519,3 +3519,132 @@ test "agent_cmd_fifo_and_wait_ticks" {
     let (wst, _wh, wb) = split_resp(resp.view_of())
     assert wst == 200u16 && wb == "{\"ok\":true,\"frame\":501}"
 }
+
+test "POST /act local_msg validates, queues strictly local, and rejects unauth and dedicated server" {
+    let port: u32 = 41597u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // 401 when missing or wrong Bearer token; 403 on cross-origin; nothing queued.
+    let ok_body: str = "{\"type\":\"local_msg\",\"text\":\"hello\"}"
+    let no_auth: Vec<u8> = make_req("POST", "/act", port, "", "", ok_body)
+    let .Some(r_no) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, no_auth.view_of()) else { assert false; return }
+    assert split_resp(r_no.view_of()).0 == 401u16
+    let bad_auth: Vec<u8> = make_req("POST", "/act", port, "wrong-token", "", ok_body)
+    let .Some(r_bad) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, bad_auth.view_of()) else { assert false; return }
+    assert split_resp(r_bad.view_of()).0 == 401u16
+    let xorig: Vec<u8> = make_req("POST", "/act", port, TEST_TOKEN, "Origin: http://evil.example\r\n", ok_body)
+    let .Some(r_xo) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, xorig.view_of()) else { assert false; return }
+    assert split_resp(r_xo.view_of()).0 == 403u16
+    assert srv.pending_local_msgs.is_empty()
+
+    // Default kind (system = 0), explicit system/debug/actionbar, leading '/', and legacy section formatting.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 1u64, "{\"type\":\"local_msg\",\"text\":\"/op evil\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 2u64, "{\"type\":\"local_msg\",\"text\":\"//marrow reload\",\"kind\":\"system\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 3u64, "{\"type\":\"local_msg\",\"text\":\"/time set 0\",\"kind\":\"debug\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 4u64, "{\"type\":\"local_msg\",\"text\":\"\u{00a7}asynapse: rebuilding...\",\"kind\":\"actionbar\"}").0 == 200u16
+
+    // Never routed to pending_cmds or pending_world_actions; marks server non-idle until drained.
+    assert take_pending_cmds(mut srv).is_empty()
+    assert take_pending_world_actions(mut srv).is_empty()
+    assert !is_server_idle(srv, ui_ctx)
+
+    let msgs: Vec<marrow.LocalClientMessage> = take_pending_local_msgs(mut srv)
+    assert msgs.len() == 4u64
+    assert msgs[0u64].kind == marrow.CLIENT_MSG_SYSTEM && msgs[0u64].text == "/op evil"
+    assert msgs[1u64].kind == marrow.CLIENT_MSG_SYSTEM && msgs[1u64].text == "//marrow reload"
+    assert msgs[2u64].kind == marrow.CLIENT_MSG_DEBUG && msgs[2u64].text == "/time set 0"
+    assert msgs[3u64].kind == marrow.CLIENT_MSG_ACTIONBAR && msgs[3u64].text == "\u{00a7}asynapse: rebuilding..."
+    assert take_pending_local_msgs(mut srv).is_empty()
+    assert is_server_idle(srv, ui_ctx)
+
+    // Exact 1024-byte boundary (ASCII and 2-byte UTF-8).
+    let b1024: std.bytes.Bytes = std.bytes.Bytes.with_capacity(marrow.CLIENT_MSG_MAX_BYTES)
+    let i: u64 = 0u64
+    while i < marrow.CLIENT_MSG_MAX_BYTES {
+        b1024.push_byte('a')
+        i += 1u64
+    }
+    let s1024: str = finish_utf8(b1024)
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 5u64, "{\"type\":\"local_msg\",\"text\":\"${s1024}\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 6u64, "{\"type\":\"local_msg\",\"text\":\"${s1024}b\"}").0 == 400u16
+    let u1024: std.bytes.Bytes = std.bytes.Bytes.with_capacity(marrow.CLIENT_MSG_MAX_BYTES)
+    let ui_i: u64 = 0u64
+    while ui_i < 512u64 {
+        u1024.push_byte(0xC2u8)
+        u1024.push_byte(0xA7u8)
+        ui_i += 1u64
+    }
+    let su1024: str = finish_utf8(u1024)
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 7u64, "{\"type\":\"local_msg\",\"text\":\"${su1024}\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 8u64, "{\"type\":\"local_msg\",\"text\":\"${su1024}\u{00a7}\"}").0 == 400u16
+    let bound_msgs: Vec<marrow.LocalClientMessage> = take_pending_local_msgs(mut srv)
+    assert bound_msgs.len() == 2u64
+    assert bound_msgs[0u64].text.len() == 1024u64 && bound_msgs[1u64].text.len() == 1024u64
+
+    // Empty text, missing/non-string text, and unknown/non-string/null kind -> 400.
+    let bad_payloads: [str; 11] = [
+        "{\"type\":\"local_msg\"}",
+        "{\"type\":\"local_msg\",\"text\":\"\"}",
+        "{\"type\":\"local_msg\",\"text\":123}",
+        "{\"type\":\"local_msg\",\"text\":null}",
+        "{\"type\":\"local_msg\",\"text\":\"hi\",\"kind\":\"\"}",
+        "{\"type\":\"local_msg\",\"text\":\"hi\",\"kind\":\"chat\"}",
+        "{\"type\":\"local_msg\",\"text\":\"hi\",\"kind\":\"SYSTEM\"}",
+        "{\"type\":\"local_msg\",\"text\":\"hi\",\"kind\":\"title\"}",
+        "{\"type\":\"local_msg\",\"text\":\"hi\",\"kind\":0}",
+        "{\"type\":\"local_msg\",\"text\":\"hi\",\"kind\":true}",
+        "{\"type\":\"local_msg\",\"text\":\"hi\",\"kind\":null}",
+    ]
+    for bp in bad_payloads {
+        let (bst, bb) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 9u64, bp)
+        assert bst == 400u16 && bb.contains("\"bad_action\"")
+        assert parse_action_json(bp) is .None
+    }
+    assert srv.pending_local_msgs.is_empty()
+
+    // Invalid raw UTF-8 bytes in text (0xFF, truncated 2-byte 0xC3, overlong 0xC0 0xAF) -> 400.
+    let bad_seqs: [[u8; 2]; 3] = [[0xFFu8, 0x61u8], [0xC3u8, 0x28u8], [0xC0u8, 0xAFu8]]
+    for seq in bad_seqs {
+        let raw_body: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw_body.push_str("{\"type\":\"local_msg\",\"text\":\"")
+        raw_body.push_byte(seq[0u64])
+        raw_body.push_byte(seq[1u64])
+        raw_body.push_str("\"}")
+        let raw_req: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw_req.push_str("POST /act HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${TEST_TOKEN}\r\nContent-Length: ")
+        push_dec_u64(mut raw_req, raw_body.len())
+        raw_req.push_str("\r\n\r\n")
+        raw_req.push_bytes(raw_body.view_of())
+        let .Some(r_utf) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 10u64, raw_req.view_of()) else { assert false; return }
+        assert split_resp(r_utf.view_of()).0 == 400u16
+    }
+    assert srv.pending_local_msgs.is_empty()
+
+    // Queue cap: CLIENT_MSG_MAX_PENDING (64) accepted, 65th returns 503 queue_full.
+    let qi: u64 = 0u64
+    while qi < marrow.CLIENT_MSG_MAX_PENDING {
+        assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 11u64, ok_body).0 == 200u16
+        qi += 1u64
+    }
+    let (qst, qb) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 12u64, ok_body)
+    assert qst == 503u16 && qb == "{\"error\":\"queue_full\"}"
+    assert take_pending_local_msgs(mut srv).len() == marrow.CLIENT_MSG_MAX_PENDING
+
+    // Dedicated server rejection (via host_asset_reload_mode and via HF_HOST_FLAGS).
+    srv.host_asset_reload_mode = ASSET_RELOAD_MODE_SERVER
+    let (dst1, db1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 13u64, ok_body)
+    assert dst1 == 409u16 && db1.contains("\"dedicated_server\"")
+    apply_action(mut srv, mut frame, mut ui_ctx, .LocalMsg("nope", marrow.CLIENT_MSG_SYSTEM))
+    assert srv.pending_local_msgs.is_empty()
+
+    srv.host_asset_reload_mode = ASSET_RELOAD_MODE_CLIENT
+    let srv_frame: wire.HostFrame = make_frame()
+    let prev_fl: u32 = wire.get_u32_le(srv_frame.bytes, wire.HF_HOST_FLAGS)
+    wire.put_u32_le(mut srv_frame.bytes, wire.HF_HOST_FLAGS, prev_fl | wire.HOST_FLAG_SERVER)
+    let (dst2, db2) = send_pure(mut srv, mut srv_frame, mut ui_ctx, gpu_ctx, "POST", "/act", 14u64, ok_body)
+    assert dst2 == 409u16 && db2.contains("\"dedicated_server\"")
+    assert srv.pending_local_msgs.is_empty()
+}

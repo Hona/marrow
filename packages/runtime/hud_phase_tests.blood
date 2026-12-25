@@ -324,3 +324,116 @@ test "rt_hud_phase_dispatch_stream_clip_balance_and_trap_rollback" {
         assert !rt_hud_phase_is_active(bh)
     }
 }
+
+test "runtime_agent_local_msg_routes_only_to_client_ring_and_rejects_server" {
+    provide { sys.SysC, RtC } {
+        let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+        defer RtC.mrt_free(cc)
+        let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+        defer RtC.mrt_free(sc)
+        let dg: u64 = test_glue_alloc_dual_ring(1024u64)
+        defer RtC.mrt_free(dg)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let tok: str = "tok-local-msg-597"
+        let port: u32 = 43597u32
+        core.agent = agent.new_offline("", "26.4.1", tok, port)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_SERVER_CMD_RING_ADDR, sc)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_DIAG_RING_ADDR, dg)
+
+        let ui_ctx: ui.UiContext = ui.UiContext.new()
+        let .Some(a0) = agent.parse_action_json("{\"type\":\"local_msg\",\"text\":\"/op evil\"}") else { assert false; return }
+        let .Some(a1) = agent.parse_action_json("{\"type\":\"local_msg\",\"text\":\"/dbg\",\"kind\":\"debug\"}") else { assert false; return }
+        let .Some(a2) = agent.parse_action_json("{\"type\":\"local_msg\",\"text\":\"synapse: rebuilding...\",\"kind\":\"actionbar\"}") else { assert false; return }
+        let big_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(marrow.CLIENT_MSG_MAX_BYTES)
+        let bi: u64 = 0u64
+        while bi < marrow.CLIENT_MSG_MAX_BYTES {
+            big_b.push_byte('z')
+            bi += 1u64
+        }
+        let big_s: str = bytes_to_str(big_b.view_of())
+        agent.apply_action(mut core.agent, mut core.frame, mut ui_ctx, move a0)
+        agent.apply_action(mut core.agent, mut core.frame, mut ui_ctx, move a1)
+        agent.apply_action(mut core.agent, mut core.frame, mut ui_ctx, move a2)
+        agent.apply_action(mut core.agent, mut core.frame, mut ui_ctx, .LocalMsg(big_s.clone(), marrow.CLIENT_MSG_SYSTEM))
+
+        assert rt_agent_has_pending_work(core.agent)
+        assert drain_agent_actions(mut core)
+        assert !rt_agent_has_pending_work(core.agent)
+        assert core.cmd_ring_dropped == 0u64
+
+        // Strictly client_cmd with CHAT_FLAG_LOCAL | kind; server_cmd stays completely empty.
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+        let pop: [u8; 1024] = [0u8; 1024]
+        let .Some((op0, fl0, n0)) = dual_ring_cmd_pop(cc, mut pop) else { assert false; return }
+        assert op0 == wire.CMD_CHAT && fl0 == (wire.CHAT_FLAG_LOCAL | marrow.CLIENT_MSG_SYSTEM.to_u16())
+        assert bytes_to_str(pop[0u64..n0.to_u64()]) == "/op evil"
+        let .Some((op1, fl1, n1)) = dual_ring_cmd_pop(cc, mut pop) else { assert false; return }
+        assert op1 == wire.CMD_CHAT && fl1 == (wire.CHAT_FLAG_LOCAL | marrow.CLIENT_MSG_DEBUG.to_u16())
+        assert bytes_to_str(pop[0u64..n1.to_u64()]) == "/dbg"
+        let .Some((op2, fl2, n2)) = dual_ring_cmd_pop(cc, mut pop) else { assert false; return }
+        assert op2 == wire.CMD_CHAT && fl2 == (wire.CHAT_FLAG_LOCAL | marrow.CLIENT_MSG_ACTIONBAR.to_u16())
+        assert bytes_to_str(pop[0u64..n2.to_u64()]) == "synapse: rebuilding..."
+        let .Some((op3, fl3, n3)) = dual_ring_cmd_pop(cc, mut pop) else { assert false; return }
+        assert op3 == wire.CMD_CHAT && fl3 == (wire.CHAT_FLAG_LOCAL | marrow.CLIENT_MSG_SYSTEM.to_u16())
+        assert n3.to_u64() == marrow.CLIENT_MSG_MAX_BYTES && bytes_to_str(pop[0u64..n3.to_u64()]) == big_s
+        assert dual_ring_peek_len(cc) == DUAL_RING_EMPTY
+
+        // Full client_cmd ring reports drop and CMD_RING_FULL diag without touching server_cmd.
+        let tiny_cc: u64 = test_glue_alloc_dual_ring(16u64)
+        defer RtC.mrt_free(tiny_cc)
+        let c_full: RuntimeCore = RuntimeCore.new()
+        wire.put_u64_le(mut c_full.frame.bytes, wire.HF_CLIENT_CMD_RING_ADDR, tiny_cc)
+        wire.put_u64_le(mut c_full.frame.bytes, wire.HF_SERVER_CMD_RING_ADDR, sc)
+        wire.put_u64_le(mut c_full.frame.bytes, wire.HF_DIAG_RING_ADDR, dg)
+        c_full.agent.pending_local_msgs.push(marrow.LocalClientMessage { text: "exceeds-tiny-client-ring", kind: marrow.CLIENT_MSG_SYSTEM })
+        assert !drain_agent_actions(mut c_full)
+        assert c_full.cmd_ring_dropped == 1u64
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+        let dbuf: [u8; 256] = [0u8; 256]
+        let dlen: i64 = dual_ring_pop(dg, mut dbuf)
+        assert dlen >= 8i64 && dbuf[0u64] == DIAG_SEV_ERROR
+        let dclen: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+        assert bytes_to_str(dbuf[8u64..8u64 + dclen]) == "CMD_RING_FULL"
+
+        // Dual-ring frame with only server_cmd bound never routes local_msg to server_cmd.
+        let c_srv_ring: RuntimeCore = RuntimeCore.new()
+        wire.put_u64_le(mut c_srv_ring.frame.bytes, wire.HF_SERVER_CMD_RING_ADDR, sc)
+        c_srv_ring.agent.pending_local_msgs.push(marrow.LocalClientMessage { text: "/never-server", kind: marrow.CLIENT_MSG_SYSTEM })
+        assert !drain_agent_actions(mut c_srv_ring)
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+        assert c_srv_ring.last_error.contains("no client command ring")
+
+        // Dedicated server (core.host_flags or frame HF_HOST_FLAGS) rejects without writing either ring.
+        let c_ded1: RuntimeCore = RuntimeCore.new()
+        c_ded1.host_flags = wire.HOST_FLAG_SERVER
+        wire.put_u64_le(mut c_ded1.frame.bytes, wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        wire.put_u64_le(mut c_ded1.frame.bytes, wire.HF_SERVER_CMD_RING_ADDR, sc)
+        c_ded1.agent.pending_local_msgs.push(marrow.LocalClientMessage { text: "nope", kind: marrow.CLIENT_MSG_ACTIONBAR })
+        assert !drain_agent_actions(mut c_ded1)
+        assert c_ded1.last_error.contains("dedicated server")
+        assert dual_ring_peek_len(cc) == DUAL_RING_EMPTY && dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+
+        let c_ded2: RuntimeCore = RuntimeCore.new()
+        wire.put_u32_le(mut c_ded2.frame.bytes, wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+        wire.put_u64_le(mut c_ded2.frame.bytes, wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        wire.put_u64_le(mut c_ded2.frame.bytes, wire.HF_SERVER_CMD_RING_ADDR, sc)
+        c_ded2.agent.pending_local_msgs.push(marrow.LocalClientMessage { text: "nope", kind: marrow.CLIENT_MSG_SYSTEM })
+        assert !drain_agent_actions(mut c_ded2)
+        assert dual_ring_peek_len(cc) == DUAL_RING_EMPTY && dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+
+        // Defense-in-depth: empty, oversized, and out-of-range kind entries are rejected.
+        core.agent.pending_local_msgs.push(marrow.LocalClientMessage { text: "", kind: marrow.CLIENT_MSG_SYSTEM })
+        core.agent.pending_local_msgs.push(marrow.LocalClientMessage { text: "${big_s}x", kind: marrow.CLIENT_MSG_SYSTEM })
+        core.agent.pending_local_msgs.push(marrow.LocalClientMessage { text: "bad-kind", kind: marrow.CLIENT_MSG_KIND_COUNT })
+        assert !drain_agent_actions(mut core)
+        assert dual_ring_peek_len(cc) == DUAL_RING_EMPTY && dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+
+        // Offline client frame (all rings zero) skips without reporting a drop.
+        let c_off: RuntimeCore = RuntimeCore.new()
+        c_off.agent.pending_local_msgs.push(marrow.LocalClientMessage { text: "offline", kind: marrow.CLIENT_MSG_SYSTEM })
+        assert drain_agent_actions(mut c_off)
+        assert c_off.cmd_ring_dropped == 0u64
+    }
+}
