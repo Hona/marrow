@@ -350,6 +350,12 @@ public final class VirtualPackV2 {
     private static final String COLON_QUILT = "quilt:";
     private static final String KEY_FABRIC_LOAD_CONDITIONS = "fabric:load_conditions";
     private static final String KEY_QUILT_LOAD_CONDITIONS = "quilt:load_conditions";
+    /** Root JSON key for standalone Marrow recipe load conditions (Minecraft {@code 26.4.1+}). */
+    public static final String KEY_MARROW_CONDITIONS = "marrow:conditions";
+    /** Condition {@code type} requiring an item tag to exist and contain at least one item. */
+    public static final String MARROW_TAG_NOT_EMPTY_TYPE = "marrow:tag_not_empty";
+    /** Maximum number of entries permitted in a single {@code marrow:conditions} array. */
+    public static final int MAX_MARROW_CONDITIONS = 64;
     private static final int SD_KIND_NONE = 0;
     private static final int SD_KIND_RECIPE = 1;
     private static final int SD_KIND_ADVANCEMENT = 2;
@@ -4416,7 +4422,9 @@ public final class VirtualPackV2 {
 
             // Collect item tags after enchantment synthesis so recipes and advancements can reference
             // generated #marrow:enchantable/mask_XX tags without requiring an explicit tag file.
-            Set<String> vfsItemTags = mcVersion >= HostAbi.MC_26_1_2 ? collectVfsItemTags(serverMap) : null;
+            Set<String> vfsItemTags = mcVersion >= HostAbi.MC_26_1_2
+                ? collectVfsItemTags(serverMap, extraDataLayerMaps)
+                : null;
 
             boolean adapt264 = mcVersion >= HostAbi.MC_26_4_1;
             Set<String> keptRecipeIds = adapt264 ? new HashSet<String>() : null;
@@ -6851,9 +6859,25 @@ public final class VirtualPackV2 {
         return sb != null ? sb.toString() : raw;
     }
 
-    private static Set<String> collectVfsItemTags(Map<String, TreeSet<String>> serverMap) {
+    private static Set<String> collectVfsItemTags(
+        Map<String, TreeSet<String>> serverMap,
+        Map<Integer, Map<String, TreeSet<String>>> extraDataLayerMaps
+    ) {
         HashSet<String> tags = new HashSet<String>();
-        for (Map.Entry<String, TreeSet<String>> entry : serverMap.entrySet()) {
+        collectVfsItemTagsInto(serverMap, tags);
+        if (extraDataLayerMaps != null) {
+            for (Map<String, TreeSet<String>> lm : extraDataLayerMaps.values()) {
+                collectVfsItemTagsInto(lm, tags);
+            }
+        }
+        return tags;
+    }
+
+    private static void collectVfsItemTagsInto(Map<String, TreeSet<String>> layerMap, Set<String> tags) {
+        if (layerMap == null || layerMap.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<String, TreeSet<String>> entry : layerMap.entrySet()) {
             String ns = entry.getKey();
             for (String rel : entry.getValue()) {
                 if (!rel.endsWith(SFX_JSON)) {
@@ -6870,7 +6894,6 @@ public final class VirtualPackV2 {
                 }
             }
         }
-        return tags;
     }
 
     private static int classifyServerDataEntry(String namespace, String rel) {
@@ -6919,6 +6942,28 @@ public final class VirtualPackV2 {
             || value.startsWith(COLON_FORGE)
             || value.startsWith(COLON_FABRIC)
             || value.startsWith(COLON_QUILT));
+    }
+
+    /**
+     * Validates and normalizes a {@code marrow:tag_not_empty} {@code tag} value, stripping at most
+     * one optional leading {@code '#'}. Requires an explicit lowercase {@code ns:path} with safe
+     * non-empty segments (no {@code .}, {@code ..}, or empty segments) and rejects third-party
+     * loader namespaces ({@code neoforge}, {@code forge}, {@code fabric}, {@code quilt}).
+     *
+     * @return the normalized {@code ns:path} string, or {@code null} when invalid.
+     */
+    public static String normalizeConditionTagId(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        String s = raw.charAt(0) == '#' ? raw.substring(1) : raw;
+        if (s.isEmpty() || s.indexOf(':') <= 0) {
+            return null;
+        }
+        if (!isValidMcResourceLocation(s) || isLoaderNamespaced(s)) {
+            return null;
+        }
+        return s;
     }
 
     private static boolean isRegistryLoaderKey(String key, boolean is264) {
@@ -7123,13 +7168,16 @@ public final class VirtualPackV2 {
         }
         JsonObj root = (JsonObj) parsed;
         if (kind == SD_KIND_MINECRAFT_RECIPE) {
-            return rootLoadConditionReason(root);
+            return rootLoadConditionReason(root, mcVersion, null);
         }
         if (containsLoaderPrefixedKey(root, null, 0)) {
             return "contains loader-prefixed key (forge:/neoforge:)";
         }
         if (kind == SD_KIND_RECIPE) {
             return recipeSkipReason(root, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags);
+        }
+        if (root.fields.containsKey(KEY_MARROW_CONDITIONS)) {
+            return "'" + KEY_MARROW_CONDITIONS + "' is only supported on recipe JSONs";
         }
         if (kind == SD_KIND_LOOT_TABLE) {
             String reason = lootValSkipReason(
@@ -7175,12 +7223,67 @@ public final class VirtualPackV2 {
         return null;
     }
 
-    private static String rootLoadConditionReason(JsonObj root) {
+    private static String rootLoadConditionReason(JsonObj root, int mcVersion, Set<String> outGuardedTags) {
         if (root.fields.containsKey(KEY_FABRIC_LOAD_CONDITIONS)) {
             return "unsupported loader condition '" + KEY_FABRIC_LOAD_CONDITIONS + "'";
         }
         if (root.fields.containsKey(KEY_QUILT_LOAD_CONDITIONS)) {
             return "unsupported loader condition '" + KEY_QUILT_LOAD_CONDITIONS + "'";
+        }
+        return marrowConditionsSkipReason(root, mcVersion, outGuardedTags);
+    }
+
+    private static String marrowConditionsSkipReason(
+        JsonObj root,
+        int mcVersion,
+        Set<String> outGuardedTags
+    ) {
+        if (!root.fields.containsKey(KEY_MARROW_CONDITIONS)) {
+            return null;
+        }
+        if (mcVersion < HostAbi.MC_26_4_1) {
+            return "'" + KEY_MARROW_CONDITIONS + "' requires Minecraft 26.4.1+";
+        }
+        JsonVal raw = root.get(KEY_MARROW_CONDITIONS);
+        if (!(raw instanceof JsonArr)) {
+            return "'" + KEY_MARROW_CONDITIONS + "' must be an array of 1.." + MAX_MARROW_CONDITIONS + " condition objects";
+        }
+        JsonArr arr = (JsonArr) raw;
+        int n = arr.items.size();
+        if (n == 0 || n > MAX_MARROW_CONDITIONS) {
+            return "'" + KEY_MARROW_CONDITIONS + "' must contain 1.." + MAX_MARROW_CONDITIONS + " entries (got " + n + ")";
+        }
+        for (int i = 0; i < n; i++) {
+            JsonVal elem = arr.items.get(i);
+            if (!(elem instanceof JsonObj)) {
+                return KEY_MARROW_CONDITIONS + "[" + i + "]: expected a JSON object";
+            }
+            JsonObj cond = (JsonObj) elem;
+            for (String k : cond.fields.keySet()) {
+                if (!"type".equals(k) && !"tag".equals(k)) {
+                    return KEY_MARROW_CONDITIONS + "[" + i + "]: unknown field '" + k + "'";
+                }
+            }
+            JsonVal typeVal = cond.get("type");
+            if (!(typeVal instanceof JsonStr)) {
+                return KEY_MARROW_CONDITIONS + "[" + i + "]: missing string 'type'";
+            }
+            String type = ((JsonStr) typeVal).value;
+            if (!MARROW_TAG_NOT_EMPTY_TYPE.equals(type)) {
+                return KEY_MARROW_CONDITIONS + "[" + i + "]: unsupported condition type '" + type + "'";
+            }
+            JsonVal tagVal = cond.get("tag");
+            if (!(tagVal instanceof JsonStr)) {
+                return KEY_MARROW_CONDITIONS + "[" + i + "]: missing string 'tag'";
+            }
+            String rawTag = ((JsonStr) tagVal).value;
+            String normTag = normalizeConditionTagId(rawTag);
+            if (normTag == null) {
+                return KEY_MARROW_CONDITIONS + "[" + i + "]: invalid or loader-namespaced tag '" + rawTag + "'";
+            }
+            if (outGuardedTags != null) {
+                outGuardedTags.add(normTag);
+            }
         }
         return null;
     }
@@ -7192,7 +7295,8 @@ public final class VirtualPackV2 {
         Set<String> knownItemNamespaces,
         Set<String> vfsItemTags
     ) {
-        String condReason = rootLoadConditionReason(root);
+        Set<String> guardedTags = root.fields.containsKey(KEY_MARROW_CONDITIONS) ? new HashSet<String>(4) : null;
+        String condReason = rootLoadConditionReason(root, mcVersion, guardedTags);
         if (condReason != null) {
             return condReason;
         }
@@ -7230,7 +7334,9 @@ public final class VirtualPackV2 {
             if (isBrewing && "input".equals(field)) {
                 continue;
             }
-            String r = recipeIngredientSkipReason(root.get(field), field, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0);
+            String r = recipeIngredientSkipReason(
+                root.get(field), field, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, guardedTags, 0
+            );
             if (r != null) {
                 return r;
             }
@@ -7239,7 +7345,8 @@ public final class VirtualPackV2 {
         if (ingredients != null) {
             for (int i = 0; i < ingredients.items.size(); i++) {
                 String r = recipeIngredientSkipReason(
-                    ingredients.items.get(i), "ingredients[" + i + "]", mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0
+                    ingredients.items.get(i), "ingredients[" + i + "]", mcVersion, knownItemIds, knownItemNamespaces,
+                    vfsItemTags, guardedTags, 0
                 );
                 if (r != null) {
                     return r;
@@ -7250,7 +7357,8 @@ public final class VirtualPackV2 {
         if (keyObj != null) {
             for (Map.Entry<String, JsonVal> e : keyObj.fields.entrySet()) {
                 String r = recipeIngredientSkipReason(
-                    e.getValue(), "key." + e.getKey(), mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0
+                    e.getValue(), "key." + e.getKey(), mcVersion, knownItemIds, knownItemNamespaces,
+                    vfsItemTags, guardedTags, 0
                 );
                 if (r != null) {
                     return r;
@@ -7289,6 +7397,7 @@ public final class VirtualPackV2 {
         Set<String> knownItemIds,
         Set<String> knownItemNamespaces,
         Set<String> vfsItemTags,
+        Set<String> guardedTags,
         int depth
     ) {
         if (val == null || depth > MAX_MODEL_JSON_DEPTH) {
@@ -7300,7 +7409,10 @@ public final class VirtualPackV2 {
                 return fieldPath + ": string ingredient '" + s + "' requires object format on this Minecraft version";
             }
             if (s.startsWith("#")) {
-                if (mcVersion >= HostAbi.MC_26_1_2 && isMissingModItemTag(s.substring(1), vfsItemTags)) {
+                String tagId = s.substring(1);
+                if (mcVersion >= HostAbi.MC_26_1_2
+                    && isMissingModItemTag(tagId, vfsItemTags)
+                    && (guardedTags == null || !guardedTags.contains(tagId))) {
                     return fieldPath + ": references missing item tag '" + s + "'";
                 }
                 return null;
@@ -7314,7 +7426,8 @@ public final class VirtualPackV2 {
             JsonArr arr = (JsonArr) val;
             for (int i = 0; i < arr.items.size(); i++) {
                 String r = recipeIngredientSkipReason(
-                    arr.items.get(i), fieldPath + "[" + i + "]", mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, depth + 1
+                    arr.items.get(i), fieldPath + "[" + i + "]", mcVersion, knownItemIds, knownItemNamespaces,
+                    vfsItemTags, guardedTags, depth + 1
                 );
                 if (r != null) {
                     return r;
@@ -7341,7 +7454,9 @@ public final class VirtualPackV2 {
             if (isUnknownModItem(item, mcVersion, knownItemIds, knownItemNamespaces)) {
                 return fieldPath + ": references unregistered item '" + item + "'";
             }
-            if (mcVersion >= HostAbi.MC_26_1_2 && isMissingModItemTag(tag, vfsItemTags)) {
+            if (mcVersion >= HostAbi.MC_26_1_2
+                && isMissingModItemTag(tag, vfsItemTags)
+                && (guardedTags == null || !guardedTags.contains(tag))) {
                 return fieldPath + ": references missing item tag '#" + tag + "'";
             }
             if (hasNonMinecraftMapKey(obj.getObject("components"))
@@ -7356,7 +7471,8 @@ public final class VirtualPackV2 {
                 JsonVal child = e.getValue();
                 if (child instanceof JsonObj || child instanceof JsonArr) {
                     String r = recipeIngredientSkipReason(
-                        child, fieldPath + "." + k, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, depth + 1
+                        child, fieldPath + "." + k, mcVersion, knownItemIds, knownItemNamespaces,
+                        vfsItemTags, guardedTags, depth + 1
                     );
                     if (r != null) {
                         return r;

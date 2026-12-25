@@ -762,16 +762,168 @@ priv fn rc_conditions_allow_vanilla(arr: std.json.Cursor, loaded_mods: [u64]) ->
     eval_conditions_json(arr_raw, loaded_mods, empty_mtag[0u64..0u64])
 }
 
-/// Classifies a raw recipe JSON document for `26.1.2` routing, inspecting
-/// `neoforge:conditions`, `forge:conditions`, and `fabric:load_conditions` strictly
-/// against `loaded_mods` via `eval_conditions_json` and routing tag-dependent,
-/// negated-unsatisfied, or unknown custom conditions to `.MoveToMarrowRecipe`.
+priv const RC_MAX_MARROW_CONDITIONS: u64 = 64u64
+
+priv fn rc_is_mc_id_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+}
+
+priv fn rc_is_loader_ns(ns: [u8]) -> bool {
+    std.bytes.eq(ns, "neoforge")
+        || std.bytes.eq(ns, "forge")
+        || std.bytes.eq(ns, "fabric")
+        || std.bytes.eq(ns, "quilt")
+}
+
+priv fn rc_is_valid_mc_path(path: [u8]) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || path[i] == '/' {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            if seg_len == 1u64 && path[seg_start] == '.' {
+                return false
+            }
+            if seg_len == 2u64 && path[seg_start] == '.' && path[seg_start + 1u64] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        } else if !rc_is_mc_id_char(path[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rc_normalize_marrow_cond_tag(raw: [u8]) -> Option<[u8]> from { raw } {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let s: [u8] = if raw[0u64] == '#' { raw[1u64..raw.len()] } else { raw }
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let colon: u64 = 0u64
+    while colon < n && s[colon] != ':' {
+        colon += 1u64
+    }
+    if colon == 0u64 || colon + 1u64 >= n {
+        return .None
+    }
+    let ns: [u8] = s[0u64..colon]
+    if (ns.len() == 1u64 && ns[0u64] == '.')
+        || (ns.len() == 2u64 && ns[0u64] == '.' && ns[1u64] == '.')
+        || rc_is_loader_ns(ns)
+    {
+        return .None
+    }
+    let ni: u64 = 0u64
+    while ni < ns.len() {
+        if !rc_is_mc_id_char(ns[ni]) {
+            return .None
+        }
+        ni += 1u64
+    }
+    let path: [u8] = s[(colon + 1u64)..n]
+    if !rc_is_valid_mc_path(path) {
+        return .None
+    }
+    .Some(s)
+}
+
+/// Evaluates or validates a standalone `marrow:conditions` array (`1..=64` entries,
+/// each strictly `{"type":"marrow:tag_not_empty","tag":"[#]ns:path"}`).
+/// Returns `0` when malformed, `1` when valid and at least one tag is empty in `mtag`,
+/// or `2` when valid and all tags are non-empty (or when `eval_tags` is `false`).
+priv fn rc_check_marrow_conditions(arr: std.json.Cursor, eval_tags: bool, mtag: [u8]) -> u8 {
+    let kind: std.json.Kind = try { arr.kind()? } catch { std.json.Bad { .. } => return 0u8 }
+    if !(kind is .Array) {
+        return 0u8
+    }
+    let it: std.json.Cursor = arr
+    let count: u64 = 0u64
+    let all_ok: bool = true
+    loop {
+        let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return 0u8 }
+        match el_opt {
+            .None => break,
+            .Some(el) => {
+                count += 1u64
+                if count > RC_MAX_MARROW_CONDITIONS {
+                    return 0u8
+                }
+                let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => return 0u8 }
+                if !(ek is .Object) {
+                    return 0u8
+                }
+                let fit: std.json.Cursor = el
+                let saw_type: bool = false
+                let saw_tag: bool = false
+                let tag_ok: bool = false
+                loop {
+                    let f_opt: Option<std.json.Field> = try { fit.next_field()? } catch { std.json.Bad { .. } => return 0u8 }
+                    match f_opt {
+                        .None => break,
+                        .Some(f) => {
+                            if f.key_eq("type") {
+                                if saw_type { return 0u8 }
+                                saw_type = true
+                                let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return 0u8 }
+                                if !(vk is .Str) { return 0u8 }
+                                let ty: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return 0u8 }
+                                if !std.bytes.eq(ty, "marrow:tag_not_empty") { return 0u8 }
+                            } else if f.key_eq("tag") {
+                                if saw_tag { return 0u8 }
+                                saw_tag = true
+                                let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return 0u8 }
+                                if !(vk is .Str) { return 0u8 }
+                                let raw_tag: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return 0u8 }
+                                let .Some(norm) = rc_normalize_marrow_cond_tag(raw_tag) else { return 0u8 }
+                                tag_ok = !eval_tags || !tag_is_empty(mtag, .Item, dp_hash_norm_id(norm))
+                            } else {
+                                return 0u8
+                            }
+                        },
+                    }
+                }
+                if !saw_type || !saw_tag {
+                    return 0u8
+                }
+                if !tag_ok {
+                    all_ok = false
+                }
+            },
+        }
+    }
+    if count == 0u64 {
+        return 0u8
+    }
+    if all_ok { 2u8 } else { 1u8 }
+}
+
+/// Classifies a raw recipe JSON document for `26.x` routing, validating standalone
+/// `marrow:conditions` strictly (keeping valid recipes `.VanillaOk` for host-side
+/// evaluation against resolved tags), and inspecting `neoforge:conditions`,
+/// `forge:conditions`, and `fabric:load_conditions` strictly against `loaded_mods`
+/// via `eval_conditions_json` (routing tag-dependent, negated-unsatisfied, or
+/// unknown custom conditions to `.MoveToMarrowRecipe`).
 pub fn classify_recipe_route(raw: [u8], loaded_mods: [u64]) -> RecipeRoute {
     if !dp_is_valid_json_object(raw) { return .Malformed }
     let body: [u8] = dp_strip_utf8_bom(raw)
     let it: std.json.Cursor = std.json.Cursor.new(body)
     let has_type: bool = false
+    let saw_marrow_conds: bool = false
     let mv: bool = false
+    let empty_mtag: [u8; 0] = []
     loop {
         let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Malformed }
         match f_opt {
@@ -786,6 +938,11 @@ pub fn classify_recipe_route(raw: [u8], loaded_mods: [u64]) -> RecipeRoute {
                     has_type = true
                     let ty_norm_r: str = dp_norm_id(ty)
                     if !is_vanilla_recipe_type(ty_norm_r) && !std.bytes.eq(ty_norm_r, "marrow:custom_crafting") && !std.bytes.eq(ty_norm_r, "marrow:custom_brewing") && !std.bytes.eq(ty_norm_r, "marrow:custom_smithing") && !std.bytes.eq(ty_norm_r, "marrow:tag_smelting") && !std.bytes.eq(ty_norm_r, "marrow:tag_blasting") { mv = true }
+                } else if std.bytes.eq(k, "marrow:conditions") {
+                    if saw_marrow_conds || rc_check_marrow_conditions(f.value, false, empty_mtag[0u64..0u64]) == 0u8 {
+                        return .Malformed
+                    }
+                    saw_marrow_conds = true
                 } else if std.bytes.eq(k, "neoforge:conditions")
                     || std.bytes.eq(k, "forge:conditions")
                     || std.bytes.eq(k, "fabric:load_conditions")
@@ -1960,6 +2117,38 @@ pub fn RecipeCompiler.add_json(
     }
     let body: [u8] = dp_strip_utf8_bom(raw)
     let root: std.json.Cursor = std.json.Cursor.new(body)
+
+    // Evaluate standalone `marrow:conditions` strictly (rejecting duplicate or malformed keys).
+    let mc_it: std.json.Cursor = root
+    let saw_mc: bool = false
+    loop {
+        let mf_opt: Option<std.json.Field> = try { mc_it.next_field()? } catch { std.json.Bad { .. } => Option<std.json.Field>.None }
+        match mf_opt {
+            .None => break,
+            .Some(mf) => {
+                if mf.key_eq("marrow:conditions") {
+                    if saw_mc {
+                        warnings.push(dp_concat("duplicate marrow:conditions in ", recipe_id))
+                        return false
+                    }
+                    saw_mc = true
+                    if c.mc_code != 0u32 && c.mc_code < wire.MC_26_4_1 {
+                        warnings.push(dp_concat("marrow:conditions requires Minecraft 26.4.1+ in ", recipe_id))
+                        return false
+                    }
+                    let mc_st: u8 = rc_check_marrow_conditions(mf.value, true, mtag)
+                    if mc_st == 0u8 {
+                        warnings.push(dp_concat("invalid marrow:conditions in ", recipe_id))
+                        return false
+                    }
+                    if mc_st == 1u8 {
+                        c.filtered += 1u32
+                        return false
+                    }
+                }
+            },
+        }
+    }
 
     // Evaluate `neoforge:conditions` and `forge:conditions` first.
     if (try { root.opt_field("neoforge:conditions")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(conds) {

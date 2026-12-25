@@ -97,6 +97,7 @@ public final class VirtualPackV2Test {
             testIssue815BiomeAmbientParticles();
             testIssue897InlineMarrowPlacementModifiers();
             testIssue914BiomeModifiersAndLoaderNamespaces();
+            testIssue945MarrowRecipeConditions();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -11169,6 +11170,235 @@ public final class VirtualPackV2Test {
             check(vp.getExtraDataLayerResource(1, loader, rel) == null,
                 "i914: layer 1 excludes " + loader + " biome_modifiers.json");
         }
+    }
+
+    private static void testIssue945MarrowRecipeConditions() {
+        // 1. normalizeConditionTagId: explicit lowercase ns:path, at most one leading '#', no loader ns.
+        checkEq("c:ingots/constantan", VirtualPackV2.normalizeConditionTagId("c:ingots/constantan"), "i945: norm bare");
+        checkEq("c:ingots/constantan", VirtualPackV2.normalizeConditionTagId("#c:ingots/constantan"), "i945: norm hash");
+        checkEq("minecraft:planks", VirtualPackV2.normalizeConditionTagId("#minecraft:planks"), "i945: norm mc");
+        checkEq("mymod:ingots/a_b-c.d", VirtualPackV2.normalizeConditionTagId("mymod:ingots/a_b-c.d"), "i945: norm chars");
+        checkEq("forged:ingots/tin", VirtualPackV2.normalizeConditionTagId("forged:ingots/tin"), "i945: norm forged ok");
+        checkEq("fabricate:ingots/tin", VirtualPackV2.normalizeConditionTagId("fabricate:ingots/tin"), "i945: norm fabricate ok");
+        for (String bad : new String[] {
+            null, "", "#", "##c:ingots/tin", "planks", "#planks", ":planks", "c:", "c:a:b",
+            "c:Ingots/tin", "C:ingots/tin", "c:ingots/ tin", "c:/tin", "c:tin/", "c:ingots//tin",
+            "c:ingots/../tin", "c:ingots/./tin", ".:tin", "..:tin",
+            "forge:ingots/tin", "#forge:ingots/tin", "neoforge:ingots/tin", "#neoforge:ingots/tin",
+            "fabric:ingots/tin", "#fabric:ingots/tin", "quilt:ingots/tin", "#quilt:ingots/tin"
+        }) {
+            check(VirtualPackV2.normalizeConditionTagId(bad) == null, "i945: reject tag '" + bad + "'");
+        }
+
+        // 2. Static isSafeVanillaServerData checks (26.4.1 vs pre-26.4.1, boundary 64 vs 65, malformed).
+        String okShaped = "{\"type\":\"minecraft:crafting_shaped\","
+            + "\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/constantan\"}],"
+            + "\"category\":\"equipment\",\"pattern\":[\"#\",\"|\"],"
+            + "\"key\":{\"#\":\"#c:ingots/constantan\",\"|\":\"minecraft:stick\"},"
+            + "\"result\":{\"id\":\"minecraft:iron_sword\"}}";
+        String okHash = "{\"type\":\"minecraft:crafting_shapeless\","
+            + "\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"#c:ingots/constantan\"}],"
+            + "\"ingredients\":[\"#c:ingots/constantan\"],"
+            + "\"result\":{\"id\":\"minecraft:iron_nugget\"}}";
+        String okSmeltNoTime = "{\"type\":\"minecraft:smelting\","
+            + "\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:dusts/constantan\"}],"
+            + "\"ingredient\":\"#c:dusts/constantan\","
+            + "\"result\":{\"id\":\"minecraft:copper_ingot\"}}";
+        String okOpaqueCustomData = "{\"type\":\"minecraft:crafting_shapeless\","
+            + "\"ingredients\":[\"minecraft:stick\"],"
+            + "\"result\":{\"id\":\"minecraft:stick\",\"components\":{\"minecraft:custom_data\":{\"marrow:conditions\":\"opaque\"}}}}";
+
+        StringBuilder sb64 = new StringBuilder("[");
+        StringBuilder sb65 = new StringBuilder("[");
+        for (int i = 0; i < 65; i++) {
+            String item = "{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/m" + i + "\"}";
+            if (i < 64) {
+                if (i > 0) sb64.append(',');
+                sb64.append(item);
+            }
+            if (i > 0) sb65.append(',');
+            sb65.append(item);
+        }
+        sb64.append(']');
+        sb65.append(']');
+        String ok64 = "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":" + sb64
+            + ",\"ingredients\":[\"minecraft:stick\"],\"result\":{\"id\":\"minecraft:stick\"}}";
+        String bad65 = "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":" + sb65
+            + ",\"ingredients\":[\"minecraft:stick\"],\"result\":{\"id\":\"minecraft:stick\"}}";
+
+        for (String ok : new String[] { okShaped, okHash, okSmeltNoTime, okOpaqueCustomData, ok64 }) {
+            check(VirtualPackV2.isSafeVanillaServerData(
+                "data/mymod/recipe/ok.json", ok.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+                "i945: 26.4.1 accepts valid recipe");
+        }
+        check(VirtualPackV2.isSafeVanillaServerData(
+            "data/minecraft/recipe/ok.json", okShaped.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+            "i945: 26.4.1 accepts valid minecraft-ns recipe override");
+        for (int oldVer : new int[] { 0, HostAbi.MC_1_21_1, HostAbi.MC_26_1_2 }) {
+            check(!VirtualPackV2.isSafeVanillaServerData(
+                "data/mymod/recipe/ok.json", okShaped.getBytes(StandardCharsets.UTF_8), oldVer),
+                "i945: pre-26.4.1 (" + oldVer + ") rejects marrow:conditions");
+            check(!VirtualPackV2.isSafeVanillaServerData(
+                "data/minecraft/recipe/ok.json", okShaped.getBytes(StandardCharsets.UTF_8), oldVer),
+                "i945: pre-26.4.1 (" + oldVer + ") rejects minecraft-ns marrow:conditions");
+        }
+
+        String[] badConds = new String[] {
+            "null",
+            "[]",
+            "{}",
+            "\"marrow:tag_not_empty\"",
+            "true",
+            "42",
+            "[\"c:ingots/tin\"]",
+            "[null]",
+            "[{}]",
+            "[{\"type\":123,\"tag\":\"c:ingots/tin\"}]",
+            "[{\"type\":\"marrow:mod_loaded\",\"tag\":\"c:ingots/tin\"}]",
+            "[{\"type\":\"marrow:tag_empty\",\"tag\":\"c:ingots/tin\"}]",
+            "[{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:ingots/tin\"}]",
+            "[{\"type\":\"forge:tag_empty\",\"tag\":\"c:ingots/tin\"}]",
+            "[{\"type\":\"fabric:tags_populated\",\"tag\":\"c:ingots/tin\"}]",
+            "[{\"type\":\"quilt:tags_populated\",\"tag\":\"c:ingots/tin\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":true}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"planks\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"##c:ingots/tin\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/../tin\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"forge:ingots/tin\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"#neoforge:ingots/tin\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"fabric:ingots/tin\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"quilt:ingots/tin\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\",\"invert\":true}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\",\"registry\":\"minecraft:block\"}]",
+            "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\"},{\"type\":\"marrow:nope\",\"tag\":\"c:ingots/tin\"}]"
+        };
+        for (String bc : badConds) {
+            String json = "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":" + bc
+                + ",\"ingredients\":[\"minecraft:stick\"],\"result\":{\"id\":\"minecraft:stick\"}}";
+            byte[] jb = json.getBytes(StandardCharsets.UTF_8);
+            check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/recipe/bad.json", jb, HostAbi.MC_26_4_1),
+                "i945: rejects malformed marrow:conditions " + bc);
+            check(!VirtualPackV2.isSafeVanillaServerData("data/minecraft/recipe/bad.json", jb, HostAbi.MC_26_4_1),
+                "i945: rejects minecraft-ns malformed marrow:conditions " + bc);
+        }
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/mymod/recipe/bad65.json", bad65.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+            "i945: rejects 65 marrow:conditions entries");
+
+        // Combined with third-party loader condition keys is still rejected.
+        String mixedFabric = "{\"type\":\"minecraft:crafting_shapeless\","
+            + "\"fabric:load_conditions\":[],"
+            + "\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\"}],"
+            + "\"ingredients\":[\"minecraft:stick\"],\"result\":{\"id\":\"minecraft:stick\"}}";
+        String mixedNf = "{\"type\":\"minecraft:crafting_shapeless\","
+            + "\"neoforge:conditions\":[],"
+            + "\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\"}],"
+            + "\"ingredients\":[\"minecraft:stick\"],\"result\":{\"id\":\"minecraft:stick\"}}";
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/mymod/recipe/mf.json", mixedFabric.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+            "i945: rejects mixed fabric:load_conditions + marrow:conditions");
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/mymod/recipe/mnf.json", mixedNf.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+            "i945: rejects mixed neoforge:conditions + marrow:conditions");
+
+        // Non-recipe advancement/loot_table with root marrow:conditions fails closed.
+        String badAdv = "{\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\"}],"
+            + "\"criteria\":{\"imp\":{\"trigger\":\"minecraft:impossible\"}}}";
+        String badLoot = "{\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/tin\"}],"
+            + "\"type\":\"minecraft:empty\"}";
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/mymod/advancement/bad_cond.json", badAdv.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+            "i945: rejects marrow:conditions on advancement");
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/mymod/loot_table/bad_cond.json", badLoot.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+            "i945: rejects marrow:conditions on loot_table");
+
+        // 3. Mounted VirtualPackV2 (layer 0 + marrow_layers/<k>): guarded missing tags incur zero
+        // unloaded_server_data, unguarded missing tags still fail closed, layer tags join vfsItemTags,
+        // and cookingtime injection preserves marrow:conditions.
+        String unguardedMissing = "{\"type\":\"minecraft:crafting_shaped\","
+            + "\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"#c:ingots/constantan\"}],"
+            + "\"pattern\":[\"#|\"],"
+            + "\"key\":{\"#\":\"#c:ingots/constantan\",\"|\":\"#c:ingots/unguarded\"},"
+            + "\"result\":{\"id\":\"minecraft:iron_sword\"}}";
+        String usesLayerTag = "{\"type\":\"minecraft:crafting_shapeless\","
+            + "\"ingredients\":[\"#c:ingots/layer_only\"],"
+            + "\"result\":{\"id\":\"minecraft:iron_nugget\"}}";
+        String okWithStub = "{\"type\":\"minecraft:crafting_shapeless\","
+            + "\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/stub_empty\"}],"
+            + "\"ingredients\":[\"#c:ingots/stub_empty\"],"
+            + "\"result\":{\"id\":\"minecraft:iron_nugget\"}}";
+        String unlockAdv = "{\"parent\":\"minecraft:recipes/root\","
+            + "\"criteria\":{\"has_the_recipe\":{\"trigger\":\"minecraft:recipe_unlocked\","
+            + "\"conditions\":{\"recipes\":[\"mymod:stub_rec\"]}}},"
+            + "\"requirements\":[[\"has_the_recipe\"]],"
+            + "\"rewards\":{\"recipes\":[\"mymod:stub_rec\"]}}";
+        String badLayerRec = "{\"type\":\"minecraft:crafting_shapeless\","
+            + "\"marrow:conditions\":[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"forge:ingots/tin\"}],"
+            + "\"ingredients\":[\"minecraft:stick\"],\"result\":{\"id\":\"minecraft:stick\"}}";
+
+        List<RawEntry> cleanEntries = new ArrayList<RawEntry>();
+        cleanEntries.add(entry("data/c/tags/item/ingots/stub_empty.json", "{\"values\":[]}"));
+        cleanEntries.add(entry("data/mymod/recipe/missing_guarded.json", okShaped));
+        cleanEntries.add(entry("data/mymod/recipe/missing_guarded_hash.json", okHash));
+        cleanEntries.add(entry("data/mymod/recipe/smelt_guarded.json", okSmeltNoTime));
+        cleanEntries.add(entry("data/mymod/recipe/stub_rec.json", okWithStub));
+        cleanEntries.add(entry("data/mymod/recipe/uses_layer_tag.json", usesLayerTag));
+        cleanEntries.add(entry("data/mymod/recipe/opaque_cd.json", okOpaqueCustomData));
+        cleanEntries.add(entry("data/mymod/advancement/recipes/stub_rec.json", unlockAdv));
+        cleanEntries.add(entry("data/minecraft/recipe/override_ok.json", okShaped));
+        cleanEntries.add(entry("marrow_layers/1/data/c/tags/item/ingots/layer_only.json", "{\"values\":[\"minecraft:iron_ingot\"]}"));
+        cleanEntries.add(entry("marrow_layers/1/data/mymod/recipe/layer_smelt.json", okSmeltNoTime));
+        VfsSection cleanVfs = buildVfsList(cleanEntries);
+        VirtualPackV2 cleanVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        cleanVp.mountSlot(0, cleanVfs.vfs, cleanVfs.arena);
+        check(cleanVp.unloadedServerData().isEmpty(),
+            "i945: valid conditional recipes (including missing guarded tags) produce 0 unloaded_server_data, got: "
+                + cleanVp.unloadedServerData());
+        checkStr(okShaped, cleanVp.getResource(true, "mymod", "recipe/missing_guarded.json"),
+            "i945: guarded missing-tag recipe served");
+        checkStr(okShaped, cleanVp.getResource(true, "minecraft", "recipe/override_ok.json"),
+            "i945: minecraft-ns conditional recipe served");
+        check(cleanVp.resourceExists(true, "mymod", "advancement/recipes/stub_rec.json"),
+            "i945: recipe_unlocked advancement referencing conditional recipe kept");
+        String smeltOut = new String(cleanVp.getResource(true, "mymod", "recipe/smelt_guarded.json"), StandardCharsets.UTF_8);
+        check(smeltOut.contains("\"cookingtime\":200") && smeltOut.contains("\"marrow:conditions\""),
+            "i945: layer 0 smelting cookingtime rewrite preserves marrow:conditions");
+        String layerSmeltOut = new String(
+            cleanVp.getExtraDataLayerResource(1, "mymod", "recipe/layer_smelt.json"), StandardCharsets.UTF_8);
+        check(layerSmeltOut.contains("\"cookingtime\":200") && layerSmeltOut.contains("\"marrow:conditions\""),
+            "i945: layer 1 smelting cookingtime rewrite preserves marrow:conditions");
+
+        // Mixed valid + invalid across layer 0 and marrow_layers/{1,2}.
+        List<RawEntry> mixedEntries = new ArrayList<RawEntry>();
+        mixedEntries.add(entry("data/mymod/recipe/override.json", okShaped));
+        mixedEntries.add(entry("data/mymod/recipe/unguarded.json", unguardedMissing));
+        mixedEntries.add(entry("data/mymod/advancement/bad_cond.json", badAdv));
+        mixedEntries.add(entry("data/mymod/loot_table/bad_cond.json", badLoot));
+        mixedEntries.add(entry("data/minecraft/recipe/override_bad.json", badLayerRec));
+        mixedEntries.add(entry("marrow_layers/1/data/mymod/recipe/override.json", badLayerRec));
+        mixedEntries.add(entry("marrow_layers/1/data/mymod/recipe/layer_ok.json", okHash));
+        mixedEntries.add(entry("marrow_layers/2/data/mymod/recipe/only_bad.json", badLayerRec));
+        VfsSection mixedVfs = buildVfsList(mixedEntries);
+        VirtualPackV2 mixedVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        mixedVp.mountSlot(0, mixedVfs.vfs, mixedVfs.arena);
+        Map<String, String> unloaded = mixedVp.unloadedServerData();
+        checkStr(okShaped, mixedVp.getResource(true, "mymod", "recipe/override.json"),
+            "i945: layer 0 valid override survives rejected layer 1 override");
+        check(mixedVp.getExtraDataLayerResource(1, "mymod", "recipe/override.json") == null,
+            "i945: layer 1 malformed override rejected");
+        check(unloaded.containsKey("marrow_layers/1/data/mymod/recipe/override.json"),
+            "i945: layer 1 malformed override recorded in unloadedServerData");
+        checkStr(okHash, mixedVp.getExtraDataLayerResource(1, "mymod", "recipe/layer_ok.json"),
+            "i945: layer 1 valid conditional recipe served");
+        checkEq(1, mixedVp.extraDataLayerCount(), "i945: trailing empty layer 2 trimmed");
+        check(unloaded.get("data/mymod/recipe/unguarded.json").contains("#c:ingots/unguarded"),
+            "i945: unguarded missing tag still rejected");
+        check(unloaded.containsKey("data/mymod/advancement/bad_cond.json"), "i945: bad advancement recorded");
+        check(unloaded.containsKey("data/mymod/loot_table/bad_cond.json"), "i945: bad loot_table recorded");
+        check(unloaded.containsKey("data/minecraft/recipe/override_bad.json"), "i945: bad minecraft recipe recorded");
     }
 
     @FunctionalInterface

@@ -486,6 +486,11 @@ public final class MarrowCustomRecipe extends CustomRecipe {
         this(recipeId, shapedDisplay, false);
     }
 
+    /** Returns an inactive, zero-FFM special recipe placeholder for a skipped conditional recipe. */
+    static MarrowCustomRecipe disabled(Identifier recipeId) {
+        return new MarrowCustomRecipe(recipeId, null, true);
+    }
+
     private MarrowCustomRecipe(Identifier recipeId, ShapedDisplay shapedDisplay, boolean disabled) {
         super();
         this.recipeId = recipeId;

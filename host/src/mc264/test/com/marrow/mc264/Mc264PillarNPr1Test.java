@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.marrow.bridge.MarrowCreativeReset;
 import com.marrow.hostcore.ClientMediaCodec;
@@ -12,6 +13,9 @@ import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.HostQueryCodec;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.Xxh64;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.Decoder;
+import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.JsonOps;
 import com.mojang.serialization.Lifecycle;
 import io.netty.buffer.Unpooled;
@@ -38,6 +42,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import net.minecraft.SharedConstants;
+import net.minecraft.advancements.Advancement;
+import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.MappedRegistry;
@@ -53,13 +59,16 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.ServerAdvancementManager;
 import net.minecraft.server.packs.PackLocationInfo;
+import net.minecraft.server.packs.PackResources;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.PathPackResources;
 import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.stats.RecipeBookSettings;
 import net.minecraft.stats.ServerRecipeBook;
 import net.minecraft.tags.TagKey;
 import net.minecraft.tags.TagLoader;
@@ -70,10 +79,17 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemStackLinkedSet;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.DyedItemColor;
+import net.minecraft.world.item.crafting.BlastingRecipe;
 import net.minecraft.world.item.crafting.CraftingInput;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
 import net.minecraft.world.item.crafting.RecipeManager;
+import net.minecraft.world.item.crafting.RecipePropertySet;
+import net.minecraft.world.item.crafting.ShapedRecipe;
+import net.minecraft.world.item.crafting.ShapelessRecipe;
+import net.minecraft.world.item.crafting.SmeltingRecipe;
+import net.minecraft.world.item.crafting.SmithingTransformRecipe;
+import net.minecraft.world.item.crafting.StonecutterRecipe;
 import net.minecraft.world.item.crafting.display.RecipeDisplayEntry;
 import net.minecraft.world.item.crafting.display.ShapedCraftingRecipeDisplay;
 import net.minecraft.world.item.crafting.display.SlotDisplay;
@@ -274,6 +290,34 @@ public final class Mc264PillarNPr1Test {
             });
         }
         check(reflectCalls.isEmpty(), "MarrowCustomRecipe uses zero reflection (found " + reflectCalls + ")");
+
+        // Issue #945: MarrowRecipeConditions guards unbound HolderSet.Named and uses zero reflection.
+        String mrc = "com/marrow/mc264/MarrowRecipeConditions.class";
+        Set<String> mrcNonEmptyInv = methodInvokes(mrc, "isItemTagNonEmpty");
+        check(mrcNonEmptyInv.contains("net/minecraft/core/HolderSet$Named.isBound"),
+            "MarrowRecipeConditions.isItemTagNonEmpty checks HolderSet.Named.isBound");
+        byte[] mrcBytes;
+        try (InputStream is = Mc264PillarNPr1Test.class.getClassLoader().getResourceAsStream(mrc)) {
+            check(is != null, "MarrowRecipeConditions.class present");
+            mrcBytes = is.readAllBytes();
+        }
+        ClassModel mrcModel = ClassFile.of().parse(mrcBytes);
+        List<String> mrcReflect = new ArrayList<>();
+        for (MethodModel mm : mrcModel.methods()) {
+            mm.code().ifPresent(code -> {
+                for (CodeElement el : code) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        String name = inv.name().stringValue();
+                        if (owner.startsWith("java/lang/reflect/")
+                            || ("java/lang/Class".equals(owner) && name.startsWith("getDeclared"))) {
+                            mrcReflect.add(owner + "." + name);
+                        }
+                    }
+                }
+            });
+        }
+        check(mrcReflect.isEmpty(), "MarrowRecipeConditions uses zero reflection (found " + mrcReflect + ")");
     }
 
     private static Set<String> methodInvokes(String resource, String methodName) throws Exception {
@@ -623,6 +667,11 @@ public final class Mc264PillarNPr1Test {
             // 5. Issue #936: HC_MATCH_CRAFTING collects > 255 and > 510 active MarrowCustomRecipe
             // hashes from a real RecipeManager while skipping inactive empty-tag recipes.
             testCustomRecipeHashCollectionAbove255(regs, jsonOps);
+
+            // 6. Issue #945: standalone marrow:conditions (marrow:tag_not_empty) on vanilla recipes
+            // before PendingTags.apply(), across recipe types, tag shapes, stacked layers, /reload,
+            // concurrent lookups, mod-namespaced items, frozenTags, and recipe_unlocked advancements.
+            testMarrowRecipeConditionsLifecycle(regs);
         }
 
         private static void testCustomRecipeHashCollectionAbove255(
@@ -724,10 +773,10 @@ public final class Mc264PillarNPr1Test {
         }
 
         private static HolderLookup.Provider withRecipes(
-            HolderLookup.Provider base, Map<String, MarrowCustomRecipe> recipes
+            HolderLookup.Provider base, Map<String, ? extends Recipe<?>> recipes
         ) {
             MappedRegistry<Recipe<?>> recipeReg = new MappedRegistry<>(Registries.RECIPE, Lifecycle.stable());
-            for (Map.Entry<String, MarrowCustomRecipe> e : recipes.entrySet()) {
+            for (Map.Entry<String, ? extends Recipe<?>> e : recipes.entrySet()) {
                 recipeReg.register(recipeKey(e.getKey()), e.getValue(), RegistrationInfo.BUILT_IN);
             }
             recipeReg.freeze();
@@ -770,6 +819,419 @@ public final class Mc264PillarNPr1Test {
                 PackType.SERVER_DATA, List.of(new PathPackResources(info, packDir))
             )) {
                 return TagLoader.loadTagsForExistingRegistries(rm, regs);
+            }
+        }
+
+        private static Registry.PendingTags<Item> loadRecordedItemPendingTags(
+            List<Path> packDirs, Registry<Item> itemReg
+        ) {
+            List<PackResources> packs = new ArrayList<>(packDirs.size());
+            for (int i = 0; i < packDirs.size(); i++) {
+                String id = "cond-pack-" + i;
+                PackLocationInfo info = new PackLocationInfo(id, Component.literal(id), PackSource.WORLD, Optional.empty());
+                packs.add(new PathPackResources(info, packDirs.get(i)));
+            }
+            Map<TagKey<Item>, List<Holder<Item>>> loaded;
+            try (MultiPackResourceManager rm = new MultiPackResourceManager(PackType.SERVER_DATA, packs)) {
+                loaded = TagLoader.loadTagsForRegistry(rm, Registries.ITEM, (id, req) -> itemReg.get(id));
+            }
+            return MarrowRecipeConditions.prepareTagReloadAndRecord(
+                itemReg, new TagLoader.LoadResult<>(Registries.ITEM, loaded));
+        }
+
+        private static Recipe<?> parseConditionalRecipe(
+            DynamicOps<JsonElement> ops, String id, String json
+        ) {
+            JsonElement elem = JsonParser.parseString(json);
+            return MarrowRecipeConditions.parseRegistryElement(
+                Recipe.DIRECT_CODEC, ops, elem, recipeKey(id)).getOrThrow();
+        }
+
+        private static String condJson(String... tags) {
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < tags.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append("{\"type\":\"marrow:tag_not_empty\",\"tag\":\"").append(tags[i]).append("\"}");
+            }
+            return sb.append(']').toString();
+        }
+
+        private static String shapedCondJson(String conds, String ingTag) {
+            return "{\"type\":\"minecraft:crafting_shaped\",\"marrow:conditions\":" + conds
+                + ",\"category\":\"equipment\",\"pattern\":[\"#\",\"|\"],"
+                + "\"key\":{\"#\":\"" + ingTag + "\",\"|\":\"minecraft:stick\"},"
+                + "\"result\":{\"id\":\"minecraft:iron_sword\"}}";
+        }
+
+        private static void testMarrowRecipeConditionsLifecycle(RegistryAccess.Frozen regs) throws Exception {
+            Path pack1 = Files.createTempDirectory("marrow-pn1-945-p1-");
+            Path pack2 = Files.createTempDirectory("marrow-pn1-945-p2-");
+            Path layer0 = Files.createTempDirectory("marrow-pn1-945-l0-");
+            Path layer1 = Files.createTempDirectory("marrow-pn1-945-l1-");
+            Path modPack1 = Files.createTempDirectory("marrow-pn1-945-m1-");
+            Path modPack2 = Files.createTempDirectory("marrow-pn1-945-m2-");
+            try {
+                // 5a. Initial world-load tags: populated, empty, optional-only, optional-mixed, nested.
+                writeItemTag(pack1, "c", "ingots/constantan", "{\"values\":[\"minecraft:copper_ingot\"]}");
+                writeItemTag(pack1, "c", "ingots/empty_tin", "{\"values\":[]}");
+                writeItemTag(pack1, "c", "ingots/opt_missing",
+                    "{\"values\":[{\"id\":\"absent:tin\",\"required\":false},"
+                        + "{\"id\":\"#c:ingots/absent_nested\",\"required\":false}]}");
+                writeItemTag(pack1, "c", "ingots/opt_mixed",
+                    "{\"values\":[{\"id\":\"absent:tin\",\"required\":false},"
+                        + "{\"id\":\"minecraft:gold_ingot\",\"required\":false}]}");
+                writeItemTag(pack1, "c", "ingots/nested_ok", "{\"values\":[\"#c:ingots/constantan\"]}");
+                writeItemTag(pack1, "c", "ingots/nested_empty", "{\"values\":[\"#c:ingots/empty_tin\"]}");
+                writeItemTag(pack1, "c", "ingots/nested_req_missing", "{\"values\":[\"#c:ingots/does_not_exist\"]}");
+
+                Registry.PendingTags<Item> pending1 = loadRecordedItemPendingTags(List.of(pack1), BuiltInRegistries.ITEM);
+                HolderLookup.Provider lookup1 = HolderLookup.Provider.create(
+                    TagLoader.buildUpdatedLookups(regs, List.of(pending1)).stream());
+                TagKey<Item> constKey = TagKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("c", "ingots/constantan"));
+                TagKey<Item> emptyTinKey = TagKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("c", "ingots/empty_tin"));
+                check(!lookup1.lookupOrThrow(Registries.ITEM).get(constKey).orElseThrow().isBound(),
+                    "i945: pending #c:ingots/constantan is unbound before apply()");
+                RegistryOps<JsonElement> ops1 = RegistryOps.create(JsonOps.INSTANCE, lookup1);
+
+                // Concurrent/isolated second PendingTags snapshot (e.g. in-flight or failed /reload)
+                // must NOT overwrite or leak into pending1's lookup.
+                writeItemTag(pack2, "c", "ingots/constantan", "{\"values\":[]}");
+                writeItemTag(pack2, "c", "ingots/empty_tin", "{\"values\":[\"minecraft:iron_ingot\"]}");
+                writeItemTag(pack2, "c", "ingots/missing_lead", "{\"values\":[\"minecraft:iron_ingot\"]}");
+                Registry.PendingTags<Item> pending2 = loadRecordedItemPendingTags(List.of(pack2), BuiltInRegistries.ITEM);
+                HolderLookup.Provider lookup2 = HolderLookup.Provider.create(
+                    TagLoader.buildUpdatedLookups(regs, List.of(pending2)).stream());
+                RegistryOps<JsonElement> ops2 = RegistryOps.create(JsonOps.INSTANCE, lookup2);
+
+                // Verify marrow:conditions is stripped before decoder.parse and caller JsonObject is untouched.
+                JsonObject callerObj = JsonParser.parseString(
+                    shapedCondJson(condJson("c:ingots/constantan"), "#c:ingots/constantan")).getAsJsonObject();
+                boolean[] sawStripped = { false };
+                Decoder<Recipe<?>> spyDecoder = new Decoder<>() {
+                    @Override
+                    public <T> DataResult<com.mojang.datafixers.util.Pair<Recipe<?>, T>> decode(DynamicOps<T> o, T in) {
+                        if (in instanceof JsonObject jo && !jo.has("marrow:conditions")) {
+                            sawStripped[0] = true;
+                        }
+                        return Recipe.DIRECT_CODEC.decode(o, in);
+                    }
+                };
+                Recipe<?> spied = MarrowRecipeConditions.parseRegistryElement(
+                    spyDecoder, ops1, callerObj, recipeKey("demo:spy")).getOrThrow();
+                check(spied instanceof ShapedRecipe, "i945: spy decoded real ShapedRecipe");
+                check(sawStripped[0], "i945: marrow:conditions stripped before decoder.parse");
+                check(callerObj.has("marrow:conditions"), "i945: caller JsonObject not mutated");
+
+                // Non-RECIPE ResourceKey passes straight through untouched.
+                boolean[] nonRecSawKey = { false };
+                Decoder<String> passthrough = new Decoder<>() {
+                    @Override
+                    public <T> DataResult<com.mojang.datafixers.util.Pair<String, T>> decode(DynamicOps<T> o, T in) {
+                        nonRecSawKey[0] = (in instanceof JsonObject jo) && jo.has("marrow:conditions");
+                        return DataResult.success(com.mojang.datafixers.util.Pair.of("ok", o.empty()));
+                    }
+                };
+                ResourceKey<?> lootKey = ResourceKey.create(Registries.LOOT_TABLE, Identifier.parse("demo:any"));
+                checkEq("ok", MarrowRecipeConditions.parseRegistryElement(passthrough, ops1, callerObj, lootKey).getOrThrow(),
+                    "i945: non-RECIPE key passes through");
+                check(nonRecSawKey[0], "i945: non-RECIPE key keeps input untouched");
+
+                // Non-RegistryOps and RegistryOps missing minecraft:item fail closed.
+                check(MarrowRecipeConditions.parseRegistryElement(
+                    Recipe.DIRECT_CODEC, JsonOps.INSTANCE, callerObj, recipeKey("demo:no_regops")).isError(),
+                    "i945: non-RegistryOps fails closed");
+                RegistryOps<JsonElement> emptyRegOps = RegistryOps.create(
+                    JsonOps.INSTANCE, HolderLookup.Provider.create(Stream.empty()));
+                check(MarrowRecipeConditions.parseRegistryElement(
+                    Recipe.DIRECT_CODEC, emptyRegOps, callerObj, recipeKey("demo:no_item_lookup")).isError(),
+                    "i945: RegistryOps without minecraft:item fails closed");
+
+                // Malformed conditions fail closed with DataResult.error (including 65 entries, non-string primitives).
+                String[] badConds = {
+                    "null", "[]", "{}", "\"x\"", "true", "7", "[\"c:ingots/constantan\"]", "[{}]",
+                    "[{\"type\":1,\"tag\":\"c:ingots/constantan\"}]",
+                    "[{\"type\":\"marrow:mod_loaded\",\"tag\":\"c:ingots/constantan\"}]",
+                    "[{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:ingots/constantan\"}]",
+                    "[{\"type\":\"forge:tag_empty\",\"tag\":\"c:ingots/constantan\"}]",
+                    "[{\"type\":\"fabric:tags_populated\",\"tag\":\"c:ingots/constantan\"}]",
+                    "[{\"type\":\"quilt:tags_populated\",\"tag\":\"c:ingots/constantan\"}]",
+                    "[{\"type\":\"marrow:tag_not_empty\",\"tag\":false}]",
+                    "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"planks\"}]",
+                    "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"##c:ingots/constantan\"}]",
+                    "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/../constantan\"}]",
+                    "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"forge:ingots/constantan\"}]",
+                    "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"#fabric:ingots/constantan\"}]",
+                    "[{\"type\":\"marrow:tag_not_empty\",\"tag\":\"c:ingots/constantan\",\"invert\":true}]"
+                };
+                for (String bc : badConds) {
+                    JsonElement badEl = JsonParser.parseString(shapedCondJson(bc, "#c:ingots/constantan"));
+                    check(MarrowRecipeConditions.parseRegistryElement(
+                        Recipe.DIRECT_CODEC, ops1, badEl, recipeKey("demo:bad")).isError(),
+                        "i945: parseRegistryElement rejects " + bc);
+                }
+                String[] tags64 = new String[64];
+                Arrays.fill(tags64, "c:ingots/constantan");
+                String[] tags65 = new String[65];
+                Arrays.fill(tags65, "c:ingots/constantan");
+                check(parseConditionalRecipe(ops1, "demo:ok64",
+                    shapedCondJson(condJson(tags64), "#c:ingots/constantan")) instanceof ShapedRecipe,
+                    "i945: 64 conditions accepted");
+                check(MarrowRecipeConditions.parseRegistryElement(
+                    Recipe.DIRECT_CODEC, ops1,
+                    JsonParser.parseString(shapedCondJson(condJson(tags65), "#c:ingots/constantan")),
+                    recipeKey("demo:bad65")).isError(),
+                    "i945: 65 conditions rejected");
+
+                // Unrecorded unbound HolderSet.Named fails closed to disabled without throwing.
+                List<Registry.PendingTags<?>> unrecorded = loadPendingFromDir(pack1, "unrecorded", regs);
+                HolderLookup.Provider unrecLookup = HolderLookup.Provider.create(
+                    TagLoader.buildUpdatedLookups(regs, unrecorded).stream());
+                check(!unrecLookup.lookupOrThrow(Registries.ITEM).get(constKey).orElseThrow().isBound(),
+                    "i945: unrecorded tag is unbound");
+                Recipe<?> unrecParsed = parseConditionalRecipe(
+                    RegistryOps.create(JsonOps.INSTANCE, unrecLookup), "demo:unrec",
+                    shapedCondJson(condJson("c:ingots/constantan"), "#c:ingots/constantan"));
+                check(unrecParsed instanceof MarrowCustomRecipe mcr && mcr.isDisabledByEmptyTag() && mcr.isSpecial(),
+                    "i945: unrecorded unbound tag fails closed without throwing");
+
+                // 5b. Decode all tag shapes and vanilla recipe types against ops1 (while pending2 is also alive).
+                Map<String, Recipe<?>> recs1 = new LinkedHashMap<>();
+                recs1.put("demo:shaped_ok", parseConditionalRecipe(ops1, "demo:shaped_ok",
+                    shapedCondJson(condJson("c:ingots/constantan"), "#c:ingots/constantan")));
+                recs1.put("demo:shapeless_hash_ok", parseConditionalRecipe(ops1, "demo:shapeless_hash_ok",
+                    "{\"type\":\"minecraft:crafting_shapeless\",\"marrow:conditions\":" + condJson("#c:ingots/constantan")
+                        + ",\"ingredients\":[\"#c:ingots/constantan\"],\"result\":{\"id\":\"minecraft:iron_nugget\"}}"));
+                recs1.put("demo:smelt_ok", parseConditionalRecipe(ops1, "demo:smelt_ok",
+                    "{\"type\":\"minecraft:smelting\",\"marrow:conditions\":" + condJson("c:ingots/constantan")
+                        + ",\"ingredient\":\"#c:ingots/constantan\",\"result\":{\"id\":\"minecraft:gold_nugget\"},\"experience\":0.5,\"cookingtime\":200}"));
+                recs1.put("demo:blast_ok", parseConditionalRecipe(ops1, "demo:blast_ok",
+                    "{\"type\":\"minecraft:blasting\",\"marrow:conditions\":" + condJson("c:ingots/constantan")
+                        + ",\"ingredient\":\"#c:ingots/constantan\",\"result\":{\"id\":\"minecraft:gold_nugget\"},\"experience\":0.5,\"cookingtime\":100}"));
+                recs1.put("demo:stonecut_ok", parseConditionalRecipe(ops1, "demo:stonecut_ok",
+                    "{\"type\":\"minecraft:stonecutting\",\"marrow:conditions\":" + condJson("c:ingots/constantan")
+                        + ",\"ingredient\":\"#c:ingots/constantan\",\"result\":{\"id\":\"minecraft:iron_nugget\"}}"));
+                recs1.put("demo:smith_ok", parseConditionalRecipe(ops1, "demo:smith_ok",
+                    "{\"type\":\"minecraft:smithing_transform\",\"marrow:conditions\":" + condJson("c:ingots/constantan")
+                        + ",\"template\":\"minecraft:netherite_upgrade_smithing_template\","
+                        + "\"base\":\"minecraft:diamond_sword\",\"addition\":\"#c:ingots/constantan\","
+                        + "\"result\":{\"id\":\"minecraft:netherite_sword\"}}"));
+                recs1.put("demo:opt_mixed_ok", parseConditionalRecipe(ops1, "demo:opt_mixed_ok",
+                    shapedCondJson(condJson("c:ingots/opt_mixed"), "#c:ingots/opt_mixed")));
+                recs1.put("demo:nested_ok", parseConditionalRecipe(ops1, "demo:nested_ok",
+                    shapedCondJson(condJson("c:ingots/nested_ok"), "#c:ingots/nested_ok")));
+                recs1.put("demo:multi_ok", parseConditionalRecipe(ops1, "demo:multi_ok",
+                    shapedCondJson(condJson("c:ingots/constantan", "#c:ingots/nested_ok"), "#c:ingots/constantan")));
+
+                // Disabled recipes (including smelting/blasting/stonecutting/smithing with a real item
+                // ingredient gated on an empty tag, to prove they are excluded from property sets too).
+                recs1.put("demo:empty_tin", parseConditionalRecipe(ops1, "demo:empty_tin",
+                    shapedCondJson(condJson("c:ingots/empty_tin"), "#c:ingots/empty_tin")));
+                recs1.put("demo:missing_lead", parseConditionalRecipe(ops1, "demo:missing_lead",
+                    shapedCondJson(condJson("c:ingots/missing_lead"), "#c:ingots/missing_lead")));
+                recs1.put("demo:opt_missing", parseConditionalRecipe(ops1, "demo:opt_missing",
+                    shapedCondJson(condJson("c:ingots/opt_missing"), "#c:ingots/opt_missing")));
+                recs1.put("demo:nested_empty", parseConditionalRecipe(ops1, "demo:nested_empty",
+                    shapedCondJson(condJson("c:ingots/nested_empty"), "#c:ingots/nested_empty")));
+                recs1.put("demo:nested_req_missing", parseConditionalRecipe(ops1, "demo:nested_req_missing",
+                    shapedCondJson(condJson("c:ingots/nested_req_missing"), "#c:ingots/nested_req_missing")));
+                recs1.put("demo:multi_empty", parseConditionalRecipe(ops1, "demo:multi_empty",
+                    shapedCondJson(condJson("c:ingots/constantan", "c:ingots/empty_tin"), "#c:ingots/empty_tin")));
+                recs1.put("demo:multi_missing", parseConditionalRecipe(ops1, "demo:multi_missing",
+                    shapedCondJson(condJson("c:ingots/constantan", "c:ingots/missing_lead"), "#c:ingots/missing_lead")));
+                recs1.put("demo:smelt_off", parseConditionalRecipe(ops1, "demo:smelt_off",
+                    "{\"type\":\"minecraft:smelting\",\"marrow:conditions\":" + condJson("c:ingots/empty_tin")
+                        + ",\"ingredient\":\"minecraft:emerald\",\"result\":{\"id\":\"minecraft:diamond\"},\"cookingtime\":200}"));
+                recs1.put("demo:blast_off", parseConditionalRecipe(ops1, "demo:blast_off",
+                    "{\"type\":\"minecraft:blasting\",\"marrow:conditions\":" + condJson("c:ingots/empty_tin")
+                        + ",\"ingredient\":\"minecraft:emerald\",\"result\":{\"id\":\"minecraft:diamond\"},\"cookingtime\":100}"));
+                recs1.put("demo:stonecut_off", parseConditionalRecipe(ops1, "demo:stonecut_off",
+                    "{\"type\":\"minecraft:stonecutting\",\"marrow:conditions\":" + condJson("c:ingots/empty_tin")
+                        + ",\"ingredient\":\"minecraft:emerald\",\"result\":{\"id\":\"minecraft:diamond\"}}"));
+                recs1.put("demo:smith_off", parseConditionalRecipe(ops1, "demo:smith_off",
+                    "{\"type\":\"minecraft:smithing_transform\",\"marrow:conditions\":" + condJson("c:ingots/empty_tin")
+                        + ",\"template\":\"minecraft:netherite_upgrade_smithing_template\","
+                        + "\"base\":\"minecraft:emerald\",\"addition\":\"minecraft:emerald\","
+                        + "\"result\":{\"id\":\"minecraft:diamond\"}}"));
+
+                // Active recipes are real unmodified vanilla classes (zero wrapper, zero FFM).
+                check(recs1.get("demo:shaped_ok") instanceof ShapedRecipe, "i945: real ShapedRecipe");
+                check(recs1.get("demo:shapeless_hash_ok") instanceof ShapelessRecipe, "i945: real ShapelessRecipe");
+                check(recs1.get("demo:smelt_ok") instanceof SmeltingRecipe, "i945: real SmeltingRecipe");
+                check(recs1.get("demo:blast_ok") instanceof BlastingRecipe, "i945: real BlastingRecipe");
+                check(recs1.get("demo:stonecut_ok") instanceof StonecutterRecipe, "i945: real StonecutterRecipe");
+                check(recs1.get("demo:smith_ok") instanceof SmithingTransformRecipe, "i945: real SmithingTransformRecipe");
+
+                // Build RecipeManager BEFORE PendingTags.apply(), plus a recipe_unlocked advancement
+                // referencing the disabled demo:empty_tin recipe (mirrors RELOADABLE_REGISTRIES).
+                HolderLookup.Provider full1 = withRecipes(lookup1, recs1);
+                RecipeManager rm1 = new RecipeManager(full1);
+
+                JsonElement advJson = JsonParser.parseString(
+                    "{\"criteria\":{\"has_the_recipe\":{\"trigger\":\"minecraft:recipe_unlocked\","
+                        + "\"conditions\":{\"recipes\":[\"demo:empty_tin\"]}}},"
+                        + "\"requirements\":[[\"has_the_recipe\"]],"
+                        + "\"rewards\":{\"recipes\":[\"demo:empty_tin\"]}}");
+                Advancement adv = Advancement.CODEC.parse(RegistryOps.create(JsonOps.INSTANCE, full1), advJson).getOrThrow();
+                MappedRegistry<Advancement> advReg = new MappedRegistry<>(Registries.ADVANCEMENT, Lifecycle.stable());
+                advReg.register(ResourceKey.create(Registries.ADVANCEMENT, Identifier.parse("demo:recipes/empty_tin")),
+                    adv, RegistrationInfo.BUILT_IN);
+                advReg.freeze();
+                ServerAdvancementManager sam = new ServerAdvancementManager(
+                    HolderLookup.Provider.create(Stream.concat(full1.listRegistries(), Stream.of(advReg))));
+                check(sam.get(Identifier.parse("demo:recipes/empty_tin")) != null,
+                    "i945: recipe_unlocked advancement referencing disabled recipe loads cleanly");
+
+                // Now bind tags and finalize recipes.
+                pending1.apply();
+                rm1.finalizeRecipeLoading(FeatureFlags.DEFAULT_FLAGS);
+
+                Set<ResourceKey<Recipe<?>>> learnable1 = new HashSet<>();
+                for (RecipeHolder<?> h : rm1.getLearnableRecipes()) {
+                    learnable1.add(h.id());
+                }
+                for (String id : List.of(
+                    "demo:shaped_ok", "demo:shapeless_hash_ok", "demo:smelt_ok", "demo:blast_ok",
+                    "demo:stonecut_ok", "demo:smith_ok", "demo:opt_mixed_ok", "demo:nested_ok", "demo:multi_ok"
+                )) {
+                    check(learnable1.contains(recipeKey(id)), "i945: active in learnableRecipes: " + id);
+                    checkEq(1, countDisplays(rm1, id), "i945: active display count 1: " + id);
+                }
+                List<String> offIds = List.of(
+                    "demo:empty_tin", "demo:missing_lead", "demo:opt_missing", "demo:nested_empty",
+                    "demo:nested_req_missing", "demo:multi_empty", "demo:multi_missing",
+                    "demo:smelt_off", "demo:blast_off", "demo:stonecut_off", "demo:smith_off"
+                );
+                for (String id : offIds) {
+                    Recipe<?> r = recs1.get(id);
+                    check(r instanceof MarrowCustomRecipe, "i945: disabled placeholder for " + id);
+                    assertRecipeDisabled(rm1, (MarrowCustomRecipe) r, id, "i945 " + id);
+                    check(!learnable1.contains(recipeKey(id)), "i945: excluded from learnableRecipes: " + id);
+                    check(rm1.byKey(recipeKey(id)).isPresent(), "i945: stays bound in byKey for saved books: " + id);
+                }
+
+                ItemStack copper = new ItemStack(Items.COPPER_INGOT);
+                ItemStack emerald = new ItemStack(Items.EMERALD);
+                check(rm1.propertySet(RecipePropertySet.FURNACE_INPUT).test(copper), "i945: active smelt in FURNACE_INPUT");
+                check(!rm1.propertySet(RecipePropertySet.FURNACE_INPUT).test(emerald), "i945: disabled smelt not in FURNACE_INPUT");
+                check(rm1.propertySet(RecipePropertySet.BLAST_FURNACE_INPUT).test(copper), "i945: active blast in BLAST_FURNACE_INPUT");
+                check(!rm1.propertySet(RecipePropertySet.BLAST_FURNACE_INPUT).test(emerald), "i945: disabled blast not in BLAST_FURNACE_INPUT");
+                check(rm1.propertySet(RecipePropertySet.SMITHING_ADDITION).test(copper), "i945: active smith in SMITHING_ADDITION");
+                check(!rm1.propertySet(RecipePropertySet.SMITHING_ADDITION).test(emerald), "i945: disabled smith not in SMITHING_ADDITION");
+                check(rm1.stonecutterRecipes().acceptsInput(copper), "i945: active stonecut registered");
+                check(!rm1.stonecutterRecipes().acceptsInput(emerald), "i945: disabled stonecut excluded");
+
+                // ServerRecipeBook skips awarding disabled recipes and preserves previously-known keys cleanly.
+                ServerRecipeBook book = new ServerRecipeBook(rm1::listDisplaysForRecipe);
+                RecipeHolder<?> offHolder = rm1.byKey(recipeKey("demo:empty_tin")).orElseThrow();
+                checkEq(0, book.addRecipes(List.of(offHolder), null), "i945: ServerRecipeBook.addRecipes skips disabled");
+                book.loadUntrusted(
+                    new ServerRecipeBook.Packed(new RecipeBookSettings(), List.of(recipeKey("demo:empty_tin")), List.of()),
+                    k -> rm1.byKey(k).isPresent());
+                check(book.contains(recipeKey("demo:empty_tin")), "i945: saved key retained without error");
+
+                // Already-bound RegistryAccess (no PendingTags entry) evaluates directly against bound tags.
+                RegistryOps<JsonElement> boundOps = RegistryOps.create(JsonOps.INSTANCE, regs);
+                check(parseConditionalRecipe(boundOps, "demo:bound_ok",
+                    shapedCondJson(condJson("c:ingots/constantan"), "#c:ingots/constantan")) instanceof ShapedRecipe,
+                    "i945: bound RegistryAccess accepts populated tag");
+                check(parseConditionalRecipe(boundOps, "demo:bound_empty",
+                    shapedCondJson(condJson("c:ingots/empty_tin"), "#c:ingots/empty_tin")) instanceof MarrowCustomRecipe,
+                    "i945: bound RegistryAccess disables empty tag");
+                check(parseConditionalRecipe(boundOps, "demo:bound_missing",
+                    shapedCondJson(condJson("c:ingots/missing_lead"), "#c:ingots/missing_lead")) instanceof MarrowCustomRecipe,
+                    "i945: bound RegistryAccess disables missing tag");
+
+                // 5c. /reload using pending2: constantan->empty, empty_tin->populated, missing_lead->populated, opt_mixed->missing.
+                check(!lookup2.lookupOrThrow(Registries.ITEM).get(emptyTinKey).orElseThrow().isBound(),
+                    "i945: reload empty_tin starts unbound");
+                Map<String, Recipe<?>> recs2 = new LinkedHashMap<>();
+                recs2.put("demo:constantan", parseConditionalRecipe(ops2, "demo:constantan",
+                    shapedCondJson(condJson("c:ingots/constantan"), "#c:ingots/constantan")));
+                recs2.put("demo:empty_tin", parseConditionalRecipe(ops2, "demo:empty_tin",
+                    shapedCondJson(condJson("c:ingots/empty_tin"), "#c:ingots/empty_tin")));
+                recs2.put("demo:missing_lead", parseConditionalRecipe(ops2, "demo:missing_lead",
+                    shapedCondJson(condJson("c:ingots/missing_lead"), "#c:ingots/missing_lead")));
+                recs2.put("demo:opt_mixed", parseConditionalRecipe(ops2, "demo:opt_mixed",
+                    shapedCondJson(condJson("c:ingots/opt_mixed"), "#c:ingots/opt_mixed")));
+                RecipeManager rm2 = new RecipeManager(withRecipes(lookup2, recs2));
+                pending2.apply();
+                rm2.finalizeRecipeLoading(FeatureFlags.DEFAULT_FLAGS);
+                check(recs2.get("demo:constantan") instanceof MarrowCustomRecipe && countDisplays(rm2, "demo:constantan") == 0,
+                    "i945: reload constantan->empty disabled");
+                check(recs2.get("demo:empty_tin") instanceof ShapedRecipe && countDisplays(rm2, "demo:empty_tin") == 1,
+                    "i945: reload empty_tin->populated active");
+                check(recs2.get("demo:missing_lead") instanceof ShapedRecipe && countDisplays(rm2, "demo:missing_lead") == 1,
+                    "i945: reload missing_lead->populated active");
+                check(recs2.get("demo:opt_mixed") instanceof MarrowCustomRecipe && countDisplays(rm2, "demo:opt_mixed") == 0,
+                    "i945: reload opt_mixed->missing disabled");
+
+                // 5d. Stacked data layers (layer 0 empty stub + layer 1 populates it; layer 1 replace:true clears another).
+                writeItemTag(layer0, "c", "ingots/layered_on", "{\"values\":[]}");
+                writeItemTag(layer0, "c", "ingots/layered_off", "{\"values\":[\"minecraft:iron_ingot\"]}");
+                writeItemTag(layer1, "c", "ingots/layered_on", "{\"values\":[\"minecraft:copper_ingot\"]}");
+                writeItemTag(layer1, "c", "ingots/layered_off", "{\"replace\":true,\"values\":[]}");
+                Registry.PendingTags<Item> layerPending = loadRecordedItemPendingTags(
+                    List.of(layer0, layer1), BuiltInRegistries.ITEM);
+                HolderLookup.Provider layerLookup = HolderLookup.Provider.create(
+                    TagLoader.buildUpdatedLookups(regs, List.of(layerPending)).stream());
+                RegistryOps<JsonElement> layerOps = RegistryOps.create(JsonOps.INSTANCE, layerLookup);
+                check(parseConditionalRecipe(layerOps, "demo:l_on",
+                    shapedCondJson(condJson("c:ingots/layered_on"), "#c:ingots/layered_on")) instanceof ShapedRecipe,
+                    "i945: stacked layer 1 populating tag enables recipe");
+                check(parseConditionalRecipe(layerOps, "demo:l_off",
+                    shapedCondJson(condJson("c:ingots/layered_off"), "#c:ingots/layered_off")) instanceof MarrowCustomRecipe,
+                    "i945: stacked layer 1 replace:true empty disables recipe");
+                layerPending.apply();
+
+                // 5e. Mod-namespaced item + frozenTags reused across prepareTagReload (empty->populated->empty).
+                MappedRegistry<Item> modItemReg = new MappedRegistry<>(Registries.ITEM, Lifecycle.stable());
+                modItemReg.register(
+                    ResourceKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("othermod", "constantan_ingot")),
+                    Items.COPPER_INGOT,
+                    RegistrationInfo.BUILT_IN);
+                TagKey<Item> frozenKey = TagKey.create(
+                    Registries.ITEM, Identifier.fromNamespaceAndPath("c", "ingots/frozen_constantan"));
+                HolderSet.Named<Item> frozenNamed = modItemReg.createRegistrationLookup().getOrThrow(frozenKey);
+                modItemReg.bindAllTagsToEmpty();
+                modItemReg.freeze();
+                check(frozenNamed.isBound() && frozenNamed.size() == 0, "i945: frozenTags starts bound-empty");
+
+                writeItemTag(modPack1, "c", "ingots/constantan", "{\"values\":[\"othermod:constantan_ingot\"]}");
+                writeItemTag(modPack1, "c", "ingots/frozen_constantan", "{\"values\":[\"#c:ingots/constantan\"]}");
+                Registry.PendingTags<Item> mp1 = loadRecordedItemPendingTags(List.of(modPack1), modItemReg);
+                HolderLookup.Provider ml1 = HolderLookup.Provider.create(Stream.of(mp1.lookup()));
+                RegistryOps<JsonElement> mo1 = RegistryOps.create(JsonOps.INSTANCE, ml1);
+                Recipe<?> modRec1 = parseConditionalRecipe(mo1, "demo:mod_const",
+                    shapedCondJson(condJson("c:ingots/constantan"), "#c:ingots/constantan"));
+                Recipe<?> frozenRec1 = parseConditionalRecipe(mo1, "demo:frozen_const",
+                    shapedCondJson(condJson("c:ingots/frozen_constantan"), "#c:ingots/frozen_constantan"));
+                check(modRec1 instanceof ShapedRecipe, "i945: mod-item tag enables real ShapedRecipe before apply()");
+                check(frozenRec1 instanceof ShapedRecipe, "i945: frozenTags empty->populated uses new LoadResult, not stale empty");
+                RecipeManager mrm1 = new RecipeManager(withRecipes(ml1, Map.of(
+                    "demo:mod_const", modRec1, "demo:frozen_const", frozenRec1)));
+                mp1.apply();
+                mrm1.finalizeRecipeLoading(FeatureFlags.DEFAULT_FLAGS);
+                checkEq(1, countDisplays(mrm1, "demo:mod_const"), "i945: mod_const display 1");
+                checkEq(1, countDisplays(mrm1, "demo:frozen_const"), "i945: frozen_const display 1");
+
+                // Now frozenNamed is bound NON-empty; reload with empty frozen_constantan must disable it before apply().
+                check(frozenNamed.isBound() && frozenNamed.size() == 1, "i945: frozenTags now bound non-empty");
+                writeItemTag(modPack2, "c", "ingots/frozen_constantan", "{\"values\":[]}");
+                Registry.PendingTags<Item> mp2 = loadRecordedItemPendingTags(List.of(modPack2), modItemReg);
+                HolderLookup.Provider ml2 = HolderLookup.Provider.create(Stream.of(mp2.lookup()));
+                Recipe<?> frozenRec2 = parseConditionalRecipe(
+                    RegistryOps.create(JsonOps.INSTANCE, ml2), "demo:frozen_const",
+                    shapedCondJson(condJson("c:ingots/frozen_constantan"), "#c:ingots/frozen_constantan"));
+                check(frozenRec2 instanceof MarrowCustomRecipe mcr2 && mcr2.isDisabledByEmptyTag(),
+                    "i945: frozenTags populated->empty uses new LoadResult, not stale non-empty");
+                mp2.apply();
+            } finally {
+                deleteTree(pack1);
+                deleteTree(pack2);
+                deleteTree(layer0);
+                deleteTree(layer1);
+                deleteTree(modPack1);
+                deleteTree(modPack2);
             }
         }
 
