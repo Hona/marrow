@@ -1,0 +1,687 @@
+namespace runtime
+
+// Unit and integration tests for `timeline_ui.blood` (`SCREEN_TIMELINE = 0xFF02`),
+// `QUERY_TIMELINE_ACTION` (`28`), `rt_reset_ext_for_pack_swap()` timeline reset,
+// and `PortTelemetry` isolation during `Forecast` / reset during `Restore`.
+
+priv fn tlui_claim_action() -> Option<str> needs { sys.SysC, RtC } {
+    let need: i64 = rt_query(QUERY_TIMELINE_ACTION, 0u64, 0u64, 0u64)
+    if need == 0i64 {
+        return .None
+    }
+    assert need > 0i64
+    let n: u64 = need.to_u64()
+    let addr: u64 = RtC.mrt_alloc_zero(n)
+    defer RtC.mrt_free(addr)
+    let got: i64 = rt_query(QUERY_TIMELINE_ACTION, 0u64, addr, n)
+    assert got == need
+    let bytes: Vec<u8> = read_abi_bytes(addr, n)
+    .Some(bytes_to_str(bytes.view_of()))
+}
+
+priv fn tlui_find_node(full_id: str) -> Option<(str, bool, bool, bool, f32, str)> needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return .None
+    }
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let found: Option<(str, bool, bool, bool, f32, str)> = .None
+    let i: u64 = 0u64
+    while i < u_sl[0u64].nodes.len() {
+        if u_sl[0u64].nodes[i].id == full_id {
+            found = .Some((
+                u_sl[0u64].nodes[i].label.clone(),
+                u_sl[0u64].nodes[i].enabled,
+                u_sl[0u64].nodes[i].checked,
+                u_sl[0u64].nodes[i].focused,
+                u_sl[0u64].nodes[i].value,
+                u_sl[0u64].nodes[i].owner_mod.clone(),
+            ))
+            break
+        }
+        i += 1u64
+    }
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+    found
+}
+
+priv fn tlui_count_tl_nodes() -> u64 needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return 0u64
+    }
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < u_sl[0u64].nodes.len() {
+        if u_sl[0u64].nodes[i].id.starts_with("mod:marrow/tl.") {
+            assert u_sl[0u64].nodes[i].owner_mod == "marrow"
+            n += 1u64
+        }
+        i += 1u64
+    }
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+    n
+}
+
+priv fn tlui_inject_click(full_id: str) needs { RtC } {
+    let uh: u64 = ui_handle()
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    ui.inject_click(mut u_sl[0u64], full_id)
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+}
+
+priv fn tlui_inject_text(full_id: str, text: str) needs { RtC } {
+    let uh: u64 = ui_handle()
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    ui.inject_text(mut u_sl[0u64], full_id, text)
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+}
+
+priv fn tlui_open_0xff02(f_addr: u64, cc: u64) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+    assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "0xFF02") == CTL_OK
+    let of: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+    assert (of & wire.OUT_UNGRAB_CURSOR) != 0u32
+    let pop_buf: [u8; 64] = [0u8; 64]
+    let .Some((op, fl, len)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+    assert op == wire.CMD_OPEN_SCREEN && fl == 1u16 && len == 16u32
+    assert wire.get_u16_le(pop_buf, 2u64) == SCREEN_TIMELINE
+    raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+}
+
+@derive(Copy)
+priv struct TluiPtProbe {
+    pub saw_enabled_in_save: bool
+    pub saw_enabled_in_tick: bool
+    pub saw_enabled_in_load: bool
+    pub saw_nonzero_handle: bool
+    pub saves: u32
+    pub ticks: u32
+    pub loads: u32
+    pub trap_on_save: bool
+}
+
+priv layer TluiPtDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 {
+            trap_out[0u64] = 0u8
+        }
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: TluiPtProbe = std.hot.box_take<TluiPtProbe>(sh)
+        let bh: u64 = bridge_handle()
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let en: bool = b_sl[0u64].port_telem_enabled
+        let ph: u64 = b_sl[0u64].port_telem_handle
+        if ph != 0u64 {
+            st.saw_nonzero_handle = true
+        }
+        if a1 == wire.HOOK_WORLD_SAVE {
+            st.saves += 1u32
+            if en { st.saw_enabled_in_save = true }
+        } else if a1 == wire.HOOK_SERVER_TICK {
+            st.ticks += 1u32
+            if en { st.saw_enabled_in_tick = true }
+            // Mutate a PortBus endpoint to confirm PortTelemetry stays untouched during Forecast.
+            let _ok: bool = rtw_port_sync_state_for(
+                mut b_sl[0u64], 0u16, 0i32, 1i32, 64i32, 1i32,
+                world_mirror.FACE_UP, marrow.PORT_DOMAIN_ITEM, TLT_ORE_HASH, 0u32, 0i64,
+            )
+            let _ok2: bool = rtw_port_sync_state_for(
+                mut b_sl[0u64], 0u16, 0i32, 1i32, 64i32, 1i32,
+                world_mirror.FACE_DOWN, marrow.PORT_DOMAIN_ITEM, TLT_INGOT_HASH, 0u32, 10i64,
+            )
+        } else if a1 == wire.HOOK_WORLD_LOAD {
+            st.loads += 1u32
+            if en { st.saw_enabled_in_load = true }
+            tlt_register_factory_ports(mut b_sl[0u64], 5i64, 2i64)
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let do_trap: bool = a1 == wire.HOOK_WORLD_SAVE && st.trap_on_save
+        std.hot.box_put<TluiPtProbe>(sh, move st)
+        if do_trap {
+            mock_write_trap(mut trap_out, "forecast save trap")
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "timeline_ui_duration_parser_and_label_sanitizer" {
+    assert rt_timeline_parse_duration_ticks("1") is .Some(1u64)
+    assert rt_timeline_parse_duration_ticks(" 1200 ") is .Some(1_200u64)
+    assert rt_timeline_parse_duration_ticks("1200t") is .Some(1_200u64)
+    assert rt_timeline_parse_duration_ticks("30s") is .Some(600u64)
+    assert rt_timeline_parse_duration_ticks("1m") is .Some(1_200u64)
+    assert rt_timeline_parse_duration_ticks("10M") is .Some(12_000u64)
+    assert rt_timeline_parse_duration_ticks("1h") is .Some(72_000u64)
+    assert rt_timeline_parse_duration_ticks("8H") is .Some(TIMELINE_MAX_TICKS)
+    assert rt_timeline_parse_duration_ticks("576000") is .Some(TIMELINE_MAX_TICKS)
+
+    assert rt_timeline_parse_duration_ticks("").is_none()
+    assert rt_timeline_parse_duration_ticks("   ").is_none()
+    assert rt_timeline_parse_duration_ticks("0").is_none()
+    assert rt_timeline_parse_duration_ticks("0m").is_none()
+    assert rt_timeline_parse_duration_ticks("m").is_none()
+    assert rt_timeline_parse_duration_ticks("-5").is_none()
+    assert rt_timeline_parse_duration_ticks("576001").is_none()
+    assert rt_timeline_parse_duration_ticks("9h").is_none()
+    assert rt_timeline_parse_duration_ticks("99999999999999999999h").is_none()
+    assert rt_timeline_parse_duration_ticks("10x").is_none()
+
+    assert rt_timeline_sanitize_label("  hello\tworld\n ") == "helloworld"
+    assert rt_timeline_sanitize_label("") == ""
+    let long_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(400u64)
+    let i: u64 = 0u64
+    while i < 200u64 {
+        long_b.push_str("é")
+        i += 1u64
+    }
+    let long_s: str = tl_ui_bytes_str(long_b)
+    let clamped: str = rt_timeline_sanitize_label(long_s)
+    assert clamped.len() == TIMELINE_MAX_LABEL_BYTES
+    let clamped_raw: [u8] = clamped
+    assert std.bytes.is_valid_utf8(clamped_raw)
+
+    // Formatting sanity checks (no overflow on i64.MIN, no fake speedup on 0 ns).
+    assert tl_ui_fmt_signed(42i64, " FE") == "+42 FE"
+    assert tl_ui_fmt_signed(-7i64, "") == "-7"
+    assert tl_ui_fmt_signed(TL_I64_MIN, "") == "-9223372036854775808"
+    assert tl_ui_fmt_speedup(100u64, 0u64) == "--"
+    assert tl_ui_fmt_speedup(0u64, 1000u64) == "0.0x"
+    assert tl_ui_fmt_speedup(1000u64, 50_000_000u64) == "1000x"
+    assert tl_ui_fmt_bytes(512u64) == "512 B"
+    assert tl_ui_fmt_bytes(2048u64) == "2.0 KB"
+    assert tl_ui_fmt_bytes(2_097_152u64) == "2.0 MB"
+}
+
+test "timeline_q28_action_queue_probe_fifo_cap_and_pack_swap_reset" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        // Empty Q28 probe returns 0 and does NOT allocate SLOT_TIMELINE.
+        assert RtC.mrt_slot_get(SLOT_TIMELINE) == 0u64
+        assert rt_query(QUERY_TIMELINE_ACTION, 0u64, 0u64, 0u64) == 0i64
+        assert rt_timeline_pending_action_count() == 0u64
+        assert RtC.mrt_slot_get(SLOT_TIMELINE) == 0u64
+
+        let a1: str = rt_timeline_encode_snapshot_action("alpha \"1\"")
+        let a2: str = rt_timeline_encode_rewind_action(7u64)
+        assert !rt_timeline_push_action_json("", false)
+        assert rt_timeline_push_action_json(a1, false)
+        assert rt_timeline_push_action_json(a2, false)
+        assert rt_timeline_pending_action_count() == 2u64
+
+        // Sizing probe (NULL, 0) and short buffer (out_len < need) MUST NOT pop or write.
+        let need1: i64 = rt_query(QUERY_TIMELINE_ACTION, 0u64, 0u64, 0u64)
+        assert need1 == a1.len().to_i64()
+        assert rt_timeline_pending_action_count() == 2u64
+
+        let small: u64 = RtC.mrt_alloc_zero(4u64)
+        defer RtC.mrt_free(small)
+        raw_write_u32(small, 0xCAFEBABEu32)
+        assert rt_query(QUERY_TIMELINE_ACTION, 0u64, small, 4u64) == need1
+        assert raw_read_u32(small) == 0xCAFEBABEu32
+        assert rt_timeline_pending_action_count() == 2u64
+
+        // Claim in FIFO order.
+        assert tlui_claim_action() == .Some(a1)
+        assert tlui_claim_action() == .Some(a2)
+        assert tlui_claim_action().is_none()
+        assert rt_timeline_pending_action_count() == 0u64
+
+        // Queue cap = 16; normal push rejected, cancel evicts oldest so cancel always fits.
+        let i: u64 = 0u64
+        while i < TIMELINE_MAX_PENDING_ACTIONS {
+            assert rt_timeline_push_action_json(rt_timeline_encode_rewind_action(i + 1u64), false)
+            i += 1u64
+        }
+        assert !rt_timeline_push_action_json(rt_timeline_encode_rewind_action(99u64), false)
+        assert rt_timeline_push_action_json(rt_timeline_encode_simple_action("cancel"), true)
+        assert rt_timeline_pending_action_count() == TIMELINE_MAX_PENDING_ACTIONS
+        // Oldest (#1) was evicted, so #2 is now at head.
+        assert tlui_claim_action() == .Some("{\"op\":\"rewind\",\"id\":2}")
+
+        // rt_reset_ext_for_pack_swap clears both SLOT_TIMELINE and SLOT_SIM_SINK.
+        rt_sim_sink_begin()
+        assert RtC.mrt_slot_get(SLOT_TIMELINE) != 0u64
+        assert RtC.mrt_slot_get(SLOT_SIM_SINK) != 0u64
+        rt_reset_ext_for_pack_swap()
+        assert RtC.mrt_slot_get(SLOT_TIMELINE) == 0u64
+        assert RtC.mrt_slot_get(SLOT_SIM_SINK) == 0u64
+        assert rt_query(QUERY_TIMELINE_ACTION, 0u64, 0u64, 0u64) == 0i64
+    }
+}
+
+test "timeline_forecast_isolates_port_telem_and_restore_resets_it" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        assert rt_init(f_addr, 0u64) == 0i32
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=1;remote=0") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.xray", "1") == CTL_OK
+
+        let bh: u64 = bridge_handle()
+        let saved_ph: u64 = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].port_telem_enabled
+            let ph: u64 = b_sl[0u64].port_telem_handle
+            assert ph != 0u64
+            tlt_register_factory_ports(mut b_sl[0u64], 5i64, 2i64)
+            rt_box_put<HostBridge>(bh, move b_bx)
+            ph
+        }
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            tlt_install_mock_mod(mut c_sl[0u64], wire.HOOK_WORLD_SAVE | wire.HOOK_WORLD_LOAD | wire.HOOK_SERVER_TICK)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Seed 0 telemetry entries before forecast.
+        rt_port_telem_reset()
+        let sh: u64 = std.hot.box_new<TluiPtProbe>(TluiPtProbe {
+            saw_enabled_in_save: false,
+            saw_enabled_in_tick: false,
+            saw_enabled_in_load: false,
+            saw_nonzero_handle: false,
+            saves: 0u32,
+            ticks: 0u32,
+            loads: 0u32,
+            trap_on_save: false,
+        })
+
+        provide { TluiPtDyn(sh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let rc: i32 = rt_timeline_run_forecast_with(mut c_sl[0u64], 4u64, 500u64, true)
+            assert rc == CTL_OK
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        {
+            let st: TluiPtProbe = std.hot.box_take<TluiPtProbe>(sh)
+            assert st.saves == 1u32 && st.ticks == 4u32 && st.loads == 1u32
+            assert !st.saw_enabled_in_save && !st.saw_enabled_in_tick && !st.saw_enabled_in_load
+            assert !st.saw_nonzero_handle
+            std.hot.box_put<TluiPtProbe>(sh, move st)
+        }
+        // Live PortTelemetry flag/handle restored AND rolling buckets stayed empty!
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].port_telem_enabled
+            assert b_sl[0u64].port_telem_handle == saved_ph
+            rt_box_put<HostBridge>(bh, move b_bx)
+
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(saved_ph)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            assert p_sl[0u64].telem.port_count == 0u64
+            rt_box_put<PortTelemBox>(saved_ph, move p_bx)
+        }
+        // LastReceipt still recorded first_starved_tick and first_full_tick via TlFillTracker!
+        {
+            let th: u64 = RtC.mrt_slot_get(SLOT_TIMELINE)
+            let t_bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(th)
+            let t_sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut t_bx)
+            match t_sl[0u64].last_receipt {
+                .Some(rec) => {
+                    assert rec.first_starved_tick is .Some(1u64)
+                    assert rec.first_full_tick is .Some(1u64)
+                },
+                .None => assert false,
+            }
+            rt_box_put<TimelineBox>(th, move t_bx)
+        }
+
+        // Take a snapshot, record a live PortTelemetry sync_delta, then restore -> must reset PortTelemetry!
+        let snap_id: i32 = provide { TluiPtDyn(sh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let id: i32 = rt_timeline_snapshot_with(mut c_sl[0u64], "pre", 100u64)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+            id
+        }
+        assert snap_id >= 1i32
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let _ok: bool = rtw_port_sync_state_for(
+                mut b_sl[0u64], 0u16, 0i32, 1i32, 64i32, 1i32,
+                world_mirror.FACE_UP, marrow.PORT_DOMAIN_ITEM, TLT_ORE_HASH, 0u32, 1i64,
+            )
+            rt_box_put<HostBridge>(bh, move b_bx)
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(saved_ph)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            assert p_sl[0u64].telem.port_count > 0u64
+            rt_box_put<PortTelemBox>(saved_ph, move p_bx)
+        }
+        provide { TluiPtDyn(sh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert rt_timeline_restore_with(mut c_sl[0u64], snap_id.to_u64()) == snap_id
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(saved_ph)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            assert p_sl[0u64].telem.port_count == 0u64
+            rt_box_put<PortTelemBox>(saved_ph, move p_bx)
+        }
+
+        // Save-trap early return in Forecast must ALSO restore port_telem_enabled/handle!
+        {
+            let st: TluiPtProbe = std.hot.box_take<TluiPtProbe>(sh)
+            st.trap_on_save = true
+            std.hot.box_put<TluiPtProbe>(sh, move st)
+        }
+        provide { TluiPtDyn(sh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert rt_timeline_run_forecast_with(mut c_sl[0u64], 4u64, 500u64, true) == SIM_ERR_MOD_TRAP
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].port_telem_enabled
+            assert b_sl[0u64].port_telem_handle == saved_ph
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}
+
+test "timeline_ui_0xff02_nodes_actions_f1_escape_and_close" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+        raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+        raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+        raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+        assert rt_init(f_addr, 0u64) == 0i32
+        rt_on_resize(f_addr, 1280i32, 720i32)
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=1;remote=0") == CTL_OK
+
+        // Closed: SLOT_TIMELINE stays unallocated and 0 tl.* nodes are emitted.
+        assert RtC.mrt_slot_get(SLOT_TIMELINE) == 0u64
+        let _h0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_count_tl_nodes() == 0u64
+        assert RtC.mrt_slot_get(SLOT_TIMELINE) == 0u64
+
+        // Open 0xFF02 with 0 mods loaded.
+        tlui_open_0xff02(f_addr, cc)
+        let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+
+        // All Catch-Up tab contract nodes present under owner_mod = "marrow".
+        let catchup_ids: [str; 15] = [
+            "mod:marrow/tl.panel",
+            "mod:marrow/tl.close",
+            "mod:marrow/tl.tab.catchup",
+            "mod:marrow/tl.tab.timeline",
+            "mod:marrow/tl.preset.15m",
+            "mod:marrow/tl.preset.1h",
+            "mod:marrow/tl.preset.4h",
+            "mod:marrow/tl.preset.max",
+            "mod:marrow/tl.simulate",
+            "mod:marrow/tl.preview",
+            "mod:marrow/tl.apply",
+            "mod:marrow/tl.skip",
+            "mod:marrow/tl.cancel",
+            "mod:marrow/tl.progress",
+            "mod:marrow/tl.receipt",
+        ]
+        let ci: u64 = 0u64
+        while ci < 15u64 {
+            let .Some((_lbl, _en, _chk, _foc, _val, owner)) = tlui_find_node(catchup_ids[ci]) else {
+                assert false
+                return
+            }
+            assert owner == "marrow"
+            ci += 1u64
+        }
+        // Apply, Skip, and Cancel start disabled when idle with no pending catch-up / forecast.
+        let .Some((_, app_en0, _, _, _, _)) = tlui_find_node("mod:marrow/tl.apply") else { assert false; return }
+        let .Some((_, skp_en0, _, _, _, _)) = tlui_find_node("mod:marrow/tl.skip") else { assert false; return }
+        let .Some((_, can_en0, _, _, _, _)) = tlui_find_node("mod:marrow/tl.cancel") else { assert false; return }
+        assert !app_en0 && !skp_en0 && !can_en0
+
+        // Hidden under F1 (hud_hidden = true).
+        assert sp_call_c_set_config(0u64, gpu.HUD_HIDDEN_CFG_KEY, "true") == CTL_OK
+        let _hf1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_count_tl_nodes() == 0u64
+        assert sp_call_c_set_config(0u64, gpu.HUD_HIDDEN_CFG_KEY, "false") == CTL_OK
+
+        // Select 1h preset + toggle Exact + click Simulate -> queues ff action (no pending catch-up).
+        tlui_inject_click("mod:marrow/tl.preset.1h")
+        tlui_inject_click("mod:marrow/tl.exact")
+        let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        tlui_inject_click("mod:marrow/tl.simulate")
+        let _h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action() == .Some("{\"op\":\"ff\",\"ticks\":72000,\"max_ms\":5000,\"exact\":true}")
+
+        // Inject a pending catch-up + forecast receipt with deltas -> Apply and Skip enable!
+        {
+            let th: u64 = RtC.mrt_slot_get(SLOT_TIMELINE)
+            let t_bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(th)
+            let t_sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut t_bx)
+            t_sl[0u64].pending_catchup = .Some(PendingCatchup {
+                elapsed_ms: 3_600_000u64,
+                ticks: 72_000u64,
+                raw_ticks: 72_000u64,
+                capped: false,
+                last_saved_unix_ms: 1_000u64,
+                now_unix_ms: 3_601_000u64,
+                last_server_tick: 100u64,
+                last_world_time: 100i64,
+                saved_pack_hash: "0000000000000000",
+                current_pack_hash: "0000000000000000",
+                pack_hash_changed: false,
+                mode: CatchupMode.Prompt,
+            })
+            let deltas: Vec<TimelinePortDelta> = Vec.new<TimelinePortDelta>()
+            let di: u64 = 0u64
+            while di < 16u64 {
+                deltas.push(TimelinePortDelta {
+                    source: if (di & 1u64) == 0u64 { TL_SRC_PORT_BUS } else { TL_SRC_WORLD_MIRROR },
+                    domain: (di % 4u64).to_u8(),
+                    resource_hash: 0x1000u64 + di,
+                    meta_id: 0u32,
+                    before: 10i64,
+                    after: if (di & 1u64) == 0u64 { 25i64 } else { 3i64 },
+                    delta: if (di & 1u64) == 0u64 { 15i64 } else { -7i64 },
+                })
+                di += 1u64
+            }
+            t_sl[0u64].last_receipt = .Some(LastReceipt {
+                kind: "forecast",
+                ticks_requested: 18_000u64,
+                ticks_run: 18_000u64,
+                exact: false,
+                start_tick: 100u64,
+                end_tick: 18_100u64,
+                wall_ns: 90_000_000u64,
+                stop_reason: "completed",
+                coalesced_cmds: 42u64,
+                suppressed_cmds: 5u64,
+                pending_flush_cmds: 0u64,
+                dropped_items: 0u64,
+                first_starved_tick: .Some(300u64),
+                first_full_tick: .Some(900u64),
+                delta_items: 64i64,
+                delta_fluid_mb: -500i64,
+                delta_energy_fe: 10_000i64,
+                delta_chem_mb: 0i64,
+                port_deltas: move deltas,
+            })
+            rt_box_put<TimelineBox>(th, move t_bx)
+        }
+        tlui_inject_click("mod:marrow/tl.preview")
+        let _h4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action() == .Some("{\"op\":\"catchup_preview\",\"ticks\":72000,\"max_ms\":500,\"exact\":true}")
+        let .Some((rec_lbl, _, _, _, _, _)) = tlui_find_node("mod:marrow/tl.receipt") else { assert false; return }
+        assert rec_lbl.contains("forecast:18000:completed:10000x")
+
+        tlui_inject_click("mod:marrow/tl.apply")
+        let _h5: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action() == .Some("{\"op\":\"catchup_start\",\"ticks\":18000,\"max_ms\":5000,\"exact\":false}")
+
+        // Active job enables Cancel and disables Simulate.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.start_ff", "{\"ticks\":1000,\"reason\":\"ff\"}") == CTL_OK
+        tlui_inject_click("mod:marrow/tl.simulate")
+        tlui_inject_click("mod:marrow/tl.cancel")
+        let _h6: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action() == .Some("{\"op\":\"cancel\"}")
+        assert tlui_claim_action().is_none()
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.cancel_ff", "") == CTL_OK
+
+        // Switch to Timeline tab, create 2 snapshots in native store, verify nodes + 2-click rewind.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.snapshot", "{\"label\":\"first\",\"unix_ms\":10}") == 1i32
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.snapshot", "{\"label\":\"second\",\"unix_ms\":20}") == 2i32
+        tlui_inject_click("mod:marrow/tl.tab.timeline")
+        let _h7: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_find_node("mod:marrow/tl.snap.new").is_some()
+        assert tlui_find_node("mod:marrow/tl.snap.label").is_some()
+        assert tlui_find_node("mod:marrow/tl.snaps.1").is_some()
+        assert tlui_find_node("mod:marrow/tl.snaps.2").is_some()
+        assert tlui_find_node("mod:marrow/tl.rewind").is_some()
+        assert tlui_find_node("mod:marrow/tl.forecast.input").is_some()
+        assert tlui_find_node("mod:marrow/tl.forecast.run").is_some()
+
+        // Snapshot creation with label queues snapshot action.
+        tlui_inject_text("mod:marrow/tl.snap.label", "before upgrade")
+        tlui_inject_click("mod:marrow/tl.snap.new")
+        let _h8: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action() == .Some("{\"op\":\"snapshot\",\"label\":\"before upgrade\"}")
+
+        // 2-click rewind: 1st click arms #2 (no action); picking #1 disarms; 2 clicks on #1 queues rewind!
+        tlui_inject_click("mod:marrow/tl.rewind")
+        let _h9: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action().is_none()
+        let _h9b: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some((rew_lbl, _, _, _, _, _)) = tlui_find_node("mod:marrow/tl.rewind") else { assert false; return }
+        assert rew_lbl == "Confirm #2?"
+
+        tlui_inject_click("mod:marrow/tl.snaps.1")
+        let _h10: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        tlui_inject_click("mod:marrow/tl.rewind")
+        let _h11: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action().is_none()
+        tlui_inject_click("mod:marrow/tl.rewind")
+        let _h12: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action() == .Some("{\"op\":\"rewind\",\"id\":1}")
+
+        // Forecast input: invalid rejected, valid "10m" queues 12000 ticks.
+        tlui_inject_text("mod:marrow/tl.forecast.input", "99h")
+        tlui_inject_click("mod:marrow/tl.forecast.run")
+        let _h13: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action().is_none()
+
+        tlui_inject_text("mod:marrow/tl.forecast.input", "10m")
+        tlui_inject_click("mod:marrow/tl.forecast.run")
+        let _h14: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action() == .Some("{\"op\":\"forecast\",\"ticks\":12000,\"max_ms\":500,\"exact\":true}")
+
+        // Remote session disables mutating buttons.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=0;remote=1") == CTL_OK
+        tlui_inject_click("mod:marrow/tl.snap.new")
+        let _h15: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert tlui_claim_action().is_none()
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=1;remote=0") == CTL_OK
+
+        // Escape blur-then-close on 0xFF02 with focused tl.forecast.input.
+        {
+            let uh: u64 = ui_handle()
+            let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+            u_sl[0u64].focused_id = "mod:marrow/tl.forecast.input"
+            rt_box_put<ui.UiContext>(uh, move u_bx)
+        }
+        let pop_buf: [u8; 64] = [0u8; 64]
+        sp_push_key(ce, marrow.KEY_ESCAPE, 1i32)
+        let esc1: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        sp_push_key(ce, marrow.KEY_ESCAPE, 0i32)
+        let _esc1u: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        assert (esc1 & wire.OUT_CANCEL_EVENT) != 0u32
+        assert dual_ring_cmd_pop(cc, mut pop_buf).is_none()
+
+        sp_push_key(ce, marrow.KEY_ESCAPE, 1i32)
+        let esc2: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        sp_push_key(ce, marrow.KEY_ESCAPE, 0i32)
+        let _esc2u: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        assert (esc2 & (wire.OUT_CANCEL_EVENT | wire.OUT_GRAB_CURSOR)) == (wire.OUT_CANCEL_EVENT | wire.OUT_GRAB_CURSOR)
+        let .Some((cop1, cfl1, _)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert cop1 == wire.CMD_OPEN_SCREEN && cfl1 == 0u16
+
+        // Re-open, switch to Catch-Up, click Skip -> queues catchup_skip AND closes cleanly inside HOOK_HUD_2D!
+        tlui_open_0xff02(f_addr, cc)
+        tlui_inject_click("mod:marrow/tl.tab.catchup")
+        let _h16: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        tlui_inject_click("mod:marrow/tl.skip")
+        let h17: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (h17 & wire.OUT_GRAB_CURSOR) != 0u32
+        assert tlui_claim_action() == .Some("{\"op\":\"catchup_skip\"}")
+        let .Some((cop2, cfl2, _)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert cop2 == wire.CMD_OPEN_SCREEN && cfl2 == 0u16
+
+        // Re-open and click tl.close -> closes cleanly inside HOOK_HUD_2D (no SLOT_UI re-entrancy trap!).
+        tlui_open_0xff02(f_addr, cc)
+        tlui_inject_click("mod:marrow/tl.close")
+        let h18: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (h18 & wire.OUT_GRAB_CURSOR) != 0u32
+        let .Some((cop3, cfl3, _)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert cop3 == wire.CMD_OPEN_SCREEN && cfl3 == 0u16
+
+        // Cross-world load= clears stale snapshots and queued actions.
+        assert rt_timeline_push_action_json(rt_timeline_encode_simple_action("cancel"), true)
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=1000;dedicated=0;headless=1;pack_hash=00") == CTL_OK
+        assert rt_timeline_pending_action_count() == 0u64
+        let q_after: str = tlt_query_timeline_str()
+        assert q_after.contains("\"snapshots\":[]")
+    }
+}

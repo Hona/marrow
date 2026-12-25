@@ -635,7 +635,7 @@ priv fn rt_query_ext(
         return rt_timeline_query_json(core, out_ptr, out_len)
     }
     if kind == QUERY_TIMELINE_ACTION {
-        return 0i64
+        return rt_timeline_query_action(out_ptr, out_len)
     }
 
     // =========================================================================
@@ -805,6 +805,7 @@ priv fn rt_reset_ext_for_pack_swap() needs { RtC } {
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Wire TimelineBox and SimCmdSink reset here.
     // =========================================================================
+    rt_timeline_reset()
 
     // =========================================================================
     // [SECTION: MOD] - Pack-swap reset for /mod command state.

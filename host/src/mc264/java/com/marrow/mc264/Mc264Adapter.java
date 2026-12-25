@@ -108,6 +108,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Prediction;
+import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.WorldlyContainer;
@@ -180,6 +181,7 @@ import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -502,6 +504,53 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final WorldMetaCodec.BlockAckTracker clientBlockAcks = new WorldMetaCodec.BlockAckTracker();
     final Mc264WorldIdentity worldIdentity = new Mc264WorldIdentity();
     final Mc264XraySync xraySync = new Mc264XraySync();
+    final Mc264TimelineSidecar timelineSidecar = new Mc264TimelineSidecar();
+    private final Mc264TimelineSidecar.WorldHooks timelineHooks = new Mc264TimelineSidecar.WorldHooks() {
+        @Override
+        public ServerLevel levelForDim(int dim) {
+            return Mc264Adapter.this.levelForDim(dim);
+        }
+
+        @Override
+        public void scanLoadedChunks(Mc264TimelineSidecar.ChunkScanner scanner) {
+            for (PortMirrorContainer.SyncTracker.ChunkKey ck : portSync.snapshotLoadedChunks()) {
+                ServerLevel lvl = Mc264Adapter.this.levelForDim(ck.dim());
+                if (lvl == null) {
+                    continue;
+                }
+                LevelChunk chunk = lvl.getChunkSource().getChunkNow(ck.cx(), ck.cz());
+                if (chunk != null && !chunk.isEmpty()) {
+                    scanner.accept(ck.dim(), chunk);
+                }
+            }
+        }
+
+        @Override
+        public void capturePublishedAndOpenContainers(MinecraftServer srv, long snapshotId) {
+            Mc264Adapter.this.captureTimelineSnapshotContainers(srv, snapshotId);
+        }
+
+        @Override
+        public void republishPlayerInventory(ServerPlayer player) {
+            forceRepublishServerPlayerInventory(player, liveEntityId(player.getId()));
+        }
+
+        @Override
+        public void reconcileContainerPort(int dim, BlockPos pos, ServerLevel level) {
+            reconcileTimelineContainerPort(dim, pos, level);
+        }
+
+        @Override
+        public void drainDirtyContainerPorts(MinecraftServer srv) {
+            Mc264Adapter.this.drainDirtyContainerPorts(srv);
+        }
+
+        @Override
+        public void clearEmittedRedstone(int dim, int x, int y, int z) {
+            runtime.setEmittedRedstone(dim, x, y, z, 0);
+            runtime.publishRedstoneSignal(dim, x, y, z, 0);
+        }
+    };
     static Mc264Adapter activeAdapter() { return active; }
     HostCoreRuntime hostRuntime() { return runtime; }
     private int heldGlfwMouseButtons() {
@@ -4690,6 +4739,185 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private static boolean isOnServerThread(Level level) {
+        if (!(level instanceof ServerLevel sl)) {
+            return false;
+        }
+        MinecraftServer srv = sl.getServer();
+        return srv != null && Thread.currentThread() == srv.getRunningThread();
+    }
+
+    private void captureTimelineContainerAt(ServerLevel lvl, int dim, BlockPos pos, BlockState state) {
+        if (!timelineSidecar.hasSnapshots() || timelineSidecar.isReplaying()
+            || lvl == null || pos == null || !isOnServerThread(lvl)) {
+            return;
+        }
+        Container single = Mc264TimelineSidecar.resolveSingleContainer(lvl, pos);
+        if (single != null) {
+            timelineSidecar.captureContainerIfAbsent(
+                dim, WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()), single
+            );
+        }
+        BlockPos partner = connectedChestPartner(pos, state);
+        if (partner != null) {
+            Container partnerC = Mc264TimelineSidecar.resolveSingleContainer(lvl, partner);
+            if (partnerC != null) {
+                timelineSidecar.captureContainerIfAbsent(
+                    dim, WorldEventGate.packBlockPos(partner.getX(), partner.getY(), partner.getZ()), partnerC
+                );
+            }
+        }
+    }
+
+    private void captureTimelineContainerForSnapshot(
+        long snapshotId, ServerLevel lvl, int dim, BlockPos pos, BlockState state
+    ) {
+        if (lvl == null || pos == null) {
+            return;
+        }
+        Container single = Mc264TimelineSidecar.resolveSingleContainer(lvl, pos);
+        if (single != null) {
+            timelineSidecar.captureContainerForSnapshot(
+                snapshotId, dim, WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()), single
+            );
+        }
+        BlockPos partner = connectedChestPartner(pos, state);
+        if (partner != null) {
+            Container partnerC = Mc264TimelineSidecar.resolveSingleContainer(lvl, partner);
+            if (partnerC != null) {
+                timelineSidecar.captureContainerForSnapshot(
+                    snapshotId, dim, WorldEventGate.packBlockPos(partner.getX(), partner.getY(), partner.getZ()), partnerC
+                );
+            }
+        }
+    }
+
+    private void captureTimelineSnapshotContainers(MinecraftServer srv, long snapshotId) {
+        if (srv == null || !timelineSidecar.hasSnapshots() || Thread.currentThread() != srv.getRunningThread()) {
+            return;
+        }
+        ArrayList<CompoundContainer> openCompounds = null;
+        if (srv.getPlayerList() != null) {
+            for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
+                if (sp == null || sp.containerMenu == null || sp.containerMenu == sp.inventoryMenu) {
+                    continue;
+                }
+                Inventory inv = sp.getInventory();
+                Container ender = sp.getEnderChestInventory();
+                Container lastSeen = null;
+                for (Slot slot : sp.containerMenu.slots) {
+                    if (slot == null) {
+                        continue;
+                    }
+                    Container sc = slot.container;
+                    if (sc == null || sc == lastSeen || sc == inv || sc == ender) {
+                        continue;
+                    }
+                    lastSeen = sc;
+                    if (sc instanceof BlockEntity be && !be.isRemoved() && be.getLevel() instanceof ServerLevel sl) {
+                        captureTimelineContainerForSnapshot(
+                            snapshotId, sl, dimensionId(sl), be.getBlockPos(), be.getBlockState()
+                        );
+                    } else if (sc instanceof CompoundContainer cc) {
+                        if (openCompounds == null) {
+                            openCompounds = new ArrayList<>(2);
+                        }
+                        if (!openCompounds.contains(cc)) {
+                            openCompounds.add(cc);
+                        }
+                        // Scan the 3x3 chunks around the player so both halves of an open double
+                        // chest are captured even when portSync has not indexed the chunk.
+                        ServerLevel sl = sp.level();
+                        int pDim = dimensionId(sl);
+                        BlockPos pp = sp.blockPosition();
+                        int pcx = pp.getX() >> 4;
+                        int pcz = pp.getZ() >> 4;
+                        for (int dz = -1; dz <= 1; dz++) {
+                            for (int dx = -1; dx <= 1; dx++) {
+                                LevelChunk lc = sl.getChunkSource().getChunkNow(pcx + dx, pcz + dz);
+                                if (lc == null || lc.isEmpty()) {
+                                    continue;
+                                }
+                                for (BlockEntity be : lc.getBlockEntities().values()) {
+                                    if (be instanceof Container c && !be.isRemoved() && cc.contains(c)) {
+                                        captureTimelineContainerForSnapshot(
+                                            snapshotId, sl, pDim, be.getBlockPos(), be.getBlockState()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        boolean hasPublished = portSync.hasPublished();
+        if (!hasPublished && (openCompounds == null || openCompounds.isEmpty())) {
+            return;
+        }
+        for (PortMirrorContainer.SyncTracker.ChunkKey ck : portSync.snapshotLoadedChunks()) {
+            ServerLevel lvl = levelForDim(ck.dim());
+            if (lvl == null) {
+                continue;
+            }
+            LevelChunk chunk = lvl.getChunkSource().getChunkNow(ck.cx(), ck.cz());
+            if (chunk == null || chunk.isEmpty()) {
+                continue;
+            }
+            Map<BlockPos, BlockEntity> bes = chunk.getBlockEntities();
+            if (bes.isEmpty()) {
+                continue;
+            }
+            int dim = ck.dim();
+            for (BlockEntity be : bes.values()) {
+                if (!(be instanceof Container c) || be.isRemoved()) {
+                    continue;
+                }
+                BlockPos bp = be.getBlockPos();
+                if (bp == null) {
+                    continue;
+                }
+                long pos64 = WorldEventGate.packBlockPos(bp.getX(), bp.getY(), bp.getZ());
+                boolean match = hasPublished && portSync.isPublished(dim, pos64);
+                if (!match && openCompounds != null) {
+                    for (CompoundContainer cc : openCompounds) {
+                        if (cc.contains(c)) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (match) {
+                    captureTimelineContainerForSnapshot(snapshotId, lvl, dim, bp, be.getBlockState());
+                }
+            }
+        }
+    }
+
+    private void reconcileTimelineContainerPort(int dim, BlockPos pos, ServerLevel lvl) {
+        if (lvl == null || pos == null || !runtime.isPortMirrorActive() || !shouldTrackContainerPorts()) {
+            return;
+        }
+        int x = pos.getX();
+        int y = pos.getY();
+        int z = pos.getZ();
+        LevelChunk chunk = lvl.getChunkSource().getChunkNow(x >> 4, z >> 4);
+        BlockState state = (chunk != null && !chunk.isEmpty()) ? chunk.getBlockState(pos) : null;
+        Container container = (chunk != null && !chunk.isEmpty())
+            ? resolveBlockContainerForSync(lvl, chunk, pos, state)
+            : null;
+        if (container instanceof WorldlyContainer) {
+            for (int f = 0; f < PortMirrorContainer.FACE_COUNT; f++) {
+                reconcilePortMirror(dim, x, y, z, f, Direction.from3DDataValue(f), container);
+            }
+        } else {
+            reconcilePortMirror(dim, x, y, z, PortMirrorContainer.FACE_NONE, null, container);
+        }
+        if (state != null) {
+            markContainerPortDirty(dim, pos, state);
+        }
+    }
+
     private void reconcilePortMirror(int dim, int x, int y, int z, int face, Direction dir, Container container) {
         if (!PortMirrorContainer.isValidSide(face)) {
             return;
@@ -4858,6 +5086,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 target.setChanged();
             }
         };
+        if (!simulate && timelineSidecar.hasSnapshots()) {
+            captureTimelineContainerAt(lvl, dim, pos, lvl.getBlockState(pos));
+        }
         long moved = ContainerTransfer.applyDelta(view, slots, delta, simulate);
         if (!simulate) {
             if (moved != 0L && runtime.isPortMirrorActive()) {
@@ -9408,6 +9639,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         } else {
             ad.pendingSpawnChunkGen.clear();
         }
+        ad.timelineSidecar.onWorldLoad(srv, ad.runtime);
     }
 
     private boolean hadPublishedWorldProbe;
@@ -9597,7 +9829,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             enqueueDeferredChunkGenWrite(dimensionId(lvl), x, y, z, state);
             return;
         }
-        lvl.setBlock(new BlockPos(x, y, z), state, 3, 512);
+        BlockPos pos = new BlockPos(x, y, z);
+        if (timelineSidecar.hasSnapshots() && !timelineSidecar.isReplaying() && isOnServerThread(lvl)) {
+            int dim = dimensionId(lvl);
+            long pos64 = WorldEventGate.packBlockPos(x, y, z);
+            timelineSidecar.recordPreStateHint(dim, pos64, lvl.getBlockState(pos));
+            if (lvl.setBlock(pos, state, 3, 512)) {
+                timelineSidecar.onBlockChanged(dim, pos64, state);
+            }
+            return;
+        }
+        lvl.setBlock(pos, state, 3, 512);
     }
 
     private void applyDeferredWritesToChunk(
@@ -9828,7 +10070,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean wantDeferredWrites = loaded && ad.hasTrackedChunkGen;
         boolean wantPublishedEvict = !loaded
             && (ad.runtime.hasEmittedComparator() || ad.runtime.publishedSlots().hasAnyActive());
-        if (!wantIngest && !wantHook && !wantPortTrack && !wantPorts && !wantDeferredWrites && !wantPublishedEvict) {
+        boolean wantTimeline = loaded && ad.timelineSidecar.hasSnapshots();
+        if (!wantIngest && !wantHook && !wantPortTrack && !wantPorts && !wantDeferredWrites
+            && !wantPublishedEvict && !wantTimeline) {
             return;
         }
         Level level = chunk.getLevel();
@@ -9860,6 +10104,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.portSync.onChunkUnloaded(dim, pos.x(), pos.z());
                 ad.serverSignSync.onChunkUnloaded(dim, pos.x(), pos.z());
             }
+        }
+        if (wantTimeline && !level.isClientSide() && isOnServerThread(level)) {
+            ad.timelineSidecar.scanChunkMarrowBlocks(dim, chunk);
         }
         if (wantPorts) {
             if (loaded) {
@@ -9917,8 +10164,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean trackPorts = ad.shouldTrackContainerPorts();
         boolean wantPorts = trackPorts || ad.portSync.hasPublished();
         boolean wantPublished = ad.runtime.hasEmittedComparator() || ad.runtime.publishedSlots().hasAnyActive();
+        boolean hasTimeline = ad.timelineSidecar.hasSnapshots();
         com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
-        if (!wantIngest && !wantPorts && !wantPublished && bs == null) {
+        if (!wantIngest && !wantPorts && !wantPublished && !hasTimeline && bs == null) {
             return;
         }
         Level level = chunk.getLevel();
@@ -9926,6 +10174,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         boolean clientSide = level.isClientSide();
+        boolean wantTimeline = !clientSide && hasTimeline && !ad.timelineSidecar.isReplaying()
+            && isOnServerThread(level);
         if (clientSide) {
             if (bs != null) {
                 bs.onBlockDirty(pos.getX(), pos.getY(), pos.getZ());
@@ -9933,7 +10183,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (!wantIngest || !ad.isClientChunkOwner()) {
                 return;
             }
-        } else if (!wantIngest && !wantPorts && !wantPublished) {
+        } else if (!wantIngest && !wantPorts && !wantPublished && !wantTimeline) {
             return;
         }
         int dim = dimensionId(level);
@@ -9942,9 +10192,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int bz = pos.getZ();
         BlockState st = null;
         boolean readState = false;
-        if (!clientSide && wantPorts) {
+        if (wantTimeline) {
             st = chunk.getBlockState(pos);
             readState = true;
+            ad.timelineSidecar.onBlockChanged(dim, WorldEventGate.packBlockPos(bx, by, bz), st);
+        }
+        if (!clientSide && wantPorts) {
+            if (!readState) {
+                st = chunk.getBlockState(pos);
+                readState = true;
+            }
             Block block = st != null ? st.getBlock() : null;
             if (block instanceof ChestBlock) {
                 // Catches single <-> double chest merges/splits where TYPE changes without setBlockEntity.
@@ -11612,8 +11869,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.bulkNet.onServerTickBefore(srv);
             ad.lossyNet.onServerTickBefore(srv);
             ad.worldQuery.onServerTickBefore(srv);
+            ad.timelineSidecar.onServerTick(srv, ad.runtime, ad.timelineHooks);
         }
-        ad.runtime.onServerTick(srv);
+        if (ad.timelineSidecar.isJobActive() || ad.timelineSidecar.isFlushPending()) {
+            ad.runtime.drainServerCommands();
+        } else {
+            ad.runtime.onServerTick(srv);
+        }
         if (ad.runtime.isInitialized()) {
             if (!ad.deferredChunkGen.isEmpty()) {
                 ad.flushPendingChunkGen(srv, ad.deferredChunkGen, true);
@@ -11653,8 +11915,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.serverStopping && ad.serverSavedDuringStop) {
             return;
         }
+        if (!ad.serverStopping && (ad.timelineSidecar.isJobActive() || ad.timelineSidecar.isFlushPending())) {
+            return;
+        }
         ad.publishedContainers.flushAll();
         ad.runtime.onWorldSave(srv.getWorldPath(LevelResource.ROOT));
+        ad.timelineSidecar.onServerSave(srv, ad.runtime);
         if (ad.serverStopping) {
             ad.serverSavedDuringStop = true;
         }
@@ -11674,6 +11940,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverStopping = true;
         ad.serverSavedDuringStop = false;
         if (srv != null && ad.runtime.isInitialized() && Thread.currentThread() == srv.getRunningThread()) {
+            ad.timelineSidecar.onBeforeServerStop(ad.runtime);
             if (!ad.deferredChunkGen.isEmpty()) {
                 ad.flushPendingChunkGen(srv, ad.deferredChunkGen, false);
             }
@@ -11728,6 +11995,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.runtime.publishServerStateJson("");
             }
             ad.publishedContainers.flushAll();
+            if (flushSave) {
+                ad.timelineSidecar.onServerSave(srv, ad.runtime);
+            }
             ad.runtime.onServerStop(targetDir, flushSave);
         } finally {
             ad.serverStopped = true;
@@ -11746,6 +12016,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.worldQuery.onServerStop();
             ad.xraySync.onServerStop(ad.runtime);
             ad.packSync.onServerStop();
+            ad.timelineSidecar.onServerStop();
             Mc264WorldgenAdditions.reset();
             ad.playerOps.onServerStop();
             EntityMoves.stop(srv);
@@ -12899,6 +13170,28 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             resendInteractState(player, sl, pos, face);
             return InteractionResult.PASS;
         }
+        if (ad.timelineSidecar.hasSnapshots() && !ad.timelineSidecar.isReplaying()
+            && gameType != GameType.SPECTATOR && pos != null && isOnServerThread(sl)) {
+            int tlDim = dimensionId(sl);
+            BlockState hitState = sl.getBlockState(pos);
+            if (hitState.hasBlockEntity() && !(hitState.getBlock() instanceof WorldlyContainerHolder)) {
+                ad.captureTimelineContainerAt(sl, tlDim, pos, hitState);
+            }
+            if (stack != null && !stack.isEmpty() && stack.getItem() instanceof BlockItem bi
+                && bi.getBlock() instanceof MarrowBlockBases.MarrowBlockRef) {
+                ad.timelineSidecar.recordPreStateHint(
+                    tlDim, WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()), hitState
+                );
+                if (face != null) {
+                    BlockPos adj = pos.relative(face);
+                    if (sl.isLoaded(adj)) {
+                        ad.timelineSidecar.recordPreStateHint(
+                            tlDim, WorldEventGate.packBlockPos(adj.getX(), adj.getY(), adj.getZ()), sl.getBlockState(adj)
+                        );
+                    }
+                }
+            }
+        }
         if (gameType == GameType.SPECTATOR) {
             return null;
         }
@@ -13054,6 +13347,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 player.connection.send(new ClientboundBlockUpdatePacket(pos, current));
             }
             return true;
+        }
+        if (ad.timelineSidecar.hasSnapshots() && !ad.timelineSidecar.isReplaying()
+            && isOnServerThread(level)) {
+            ad.timelineSidecar.recordPreStateHint(dimensionId(level), pos64, state);
         }
         ad.runtime.enterPlayerDestroyScope(level, pos64, suppress);
         return false;

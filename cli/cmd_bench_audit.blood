@@ -616,6 +616,24 @@ pub struct BenchOptions {
     pub watch: bool
     /// Number of save-to-detect trials when `--watch` is set (default `20`, range `1..=200`).
     pub watch_iters: u32
+    /// Run the offline runtime simulation benchmark (`start_ff`/`step_ff` or `run_forecast`).
+    pub sim: bool
+    /// One or more `.clot` archives mounted when `--sim` is set.
+    pub sim_clots: Vec<str>
+    /// Optional explicit runtime cdylib path for `--sim` (`--dll`).
+    pub sim_dll: str
+    /// Optional world directory loaded (and saved on `--commit`) when `--sim` is set.
+    pub sim_world: str
+    /// Total wall-clock budget in milliseconds for `--sim` (default `5000`, max `600000`).
+    pub sim_max_ms: u64
+    /// Per-slice wall-clock budget in milliseconds for `--sim` (default `25`, max `600000`).
+    pub sim_slice_ms: u64
+    /// Disable steady-state early exit (`QUIET_WINDOW`) during `--sim`.
+    pub sim_exact: bool
+    /// Run synchronous non-mutating `run_forecast` instead of `start_ff`/`step_ff`.
+    pub sim_forecast: bool
+    /// Dispatch `HOOK_WORLD_SAVE` after `--sim` completes when `--world` is supplied.
+    pub sim_commit: bool
     /// Emit machine-readable JSON output.
     pub as_json: bool
     /// True when `-h` or `--help` was requested.
@@ -933,6 +951,19 @@ pub fn parse_bench_args(args: Vec<str>) -> Result<BenchOptions, str> {
     let has_out: bool = false
     let watch: bool = false
     let watch_iters: u32 = BENCH_WATCH_DEFAULT_ITERS
+    let sim: bool = false
+    let sim_clots: Vec<str> = Vec.new<str>()
+    let sim_dll: str = ""
+    let has_sim_dll: bool = false
+    let sim_world: str = ""
+    let has_sim_world: bool = false
+    let sim_max_ms: u64 = BENCH_SIM_DEFAULT_MAX_MS
+    let has_sim_max_ms: bool = false
+    let sim_slice_ms: u64 = BENCH_SIM_DEFAULT_SLICE_MS
+    let has_sim_slice_ms: bool = false
+    let sim_exact: bool = false
+    let sim_forecast: bool = false
+    let sim_commit: bool = false
     let as_json: bool = false
 
     let i: u64 = 1u64
@@ -951,6 +982,15 @@ pub fn parse_bench_args(args: Vec<str>) -> Result<BenchOptions, str> {
                 out_path: "",
                 watch: false,
                 watch_iters: BENCH_WATCH_DEFAULT_ITERS,
+                sim: false,
+                sim_clots: Vec.new<str>(),
+                sim_dll: "",
+                sim_world: "",
+                sim_max_ms: BENCH_SIM_DEFAULT_MAX_MS,
+                sim_slice_ms: BENCH_SIM_DEFAULT_SLICE_MS,
+                sim_exact: false,
+                sim_forecast: false,
+                sim_commit: false,
                 as_json: false,
                 show_help: true,
             })
@@ -1037,6 +1077,54 @@ pub fn parse_bench_args(args: Vec<str>) -> Result<BenchOptions, str> {
                 },
                 .None => return .Err("invalid --watch-iters '${args[i]}' (expected unsigned integer in 1..=${BENCH_WATCH_MAX_ITERS})"),
             }
+        } else if a == "--sim" {
+            sim = true
+        } else if a == "--clot" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --clot") }
+            i += 1u64
+            sim_clots.push(args[i].clone())
+        } else if a == "--dll" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --dll") }
+            i += 1u64
+            sim_dll = args[i].clone()
+            has_sim_dll = true
+        } else if a == "--world" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --world") }
+            i += 1u64
+            sim_world = args[i].clone()
+            has_sim_world = true
+        } else if a == "--max-ms" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --max-ms") }
+            i += 1u64
+            match parse_u32_dec_opt(args[i]) {
+                .Some(v) => {
+                    if v == 0u32 || v.to_u64() > BENCH_SIM_MAX_BUDGET_MS {
+                        return .Err("invalid --max-ms '${args[i]}' (must be in 1..=${BENCH_SIM_MAX_BUDGET_MS})")
+                    }
+                    sim_max_ms = v.to_u64()
+                    has_sim_max_ms = true
+                },
+                .None => return .Err("invalid --max-ms '${args[i]}' (expected unsigned integer in 1..=${BENCH_SIM_MAX_BUDGET_MS})"),
+            }
+        } else if a == "--slice-ms" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --slice-ms") }
+            i += 1u64
+            match parse_u32_dec_opt(args[i]) {
+                .Some(v) => {
+                    if v == 0u32 || v.to_u64() > BENCH_SIM_MAX_BUDGET_MS {
+                        return .Err("invalid --slice-ms '${args[i]}' (must be in 1..=${BENCH_SIM_MAX_BUDGET_MS})")
+                    }
+                    sim_slice_ms = v.to_u64()
+                    has_sim_slice_ms = true
+                },
+                .None => return .Err("invalid --slice-ms '${args[i]}' (expected unsigned integer in 1..=${BENCH_SIM_MAX_BUDGET_MS})"),
+            }
+        } else if a == "--exact" {
+            sim_exact = true
+        } else if a == "--forecast" {
+            sim_forecast = true
+        } else if a == "--commit" {
+            sim_commit = true
         } else if a == "--json" {
             as_json = true
         } else {
@@ -1056,6 +1144,47 @@ pub fn parse_bench_args(args: Vec<str>) -> Result<BenchOptions, str> {
     if has_out && !is_safe_cli_file_path(out_path) {
         return .Err("unsafe --out '${out_path}'")
     }
+    let has_sim_only_flag: bool = sim_clots.len() > 0u64 || has_sim_dll || has_sim_world
+        || has_sim_max_ms || has_sim_slice_ms || sim_exact || sim_forecast || sim_commit
+    if !sim && has_sim_only_flag {
+        return .Err("--clot, --dll, --world, --max-ms, --slice-ms, --exact, --forecast, and --commit require --sim")
+    }
+    if sim {
+        if watch {
+            return .Err("--sim cannot be combined with --watch")
+        }
+        if sim_forecast && sim_commit {
+            return .Err("--forecast and --commit are mutually exclusive")
+        }
+        if sim_commit && !has_sim_world {
+            return .Err("--commit requires --world <dir>")
+        }
+        if sim_clots.len() == 0u64 {
+            return .Err("--sim requires at least one --clot <path>")
+        }
+        if sim_clots.len() > BENCH_SIM_MAX_CLOTS {
+            return .Err("--sim accepts at most ${BENCH_SIM_MAX_CLOTS} --clot archives")
+        }
+        let sci: u64 = 0u64
+        while sci < sim_clots.len() {
+            if !is_safe_cli_file_path(sim_clots[sci]) {
+                return .Err("unsafe --clot '${sim_clots[sci]}'")
+            }
+            sci += 1u64
+        }
+        if has_sim_dll && !is_safe_cli_file_path(sim_dll) {
+            return .Err("unsafe --dll '${sim_dll}'")
+        }
+        if has_sim_dll && has_runtime && sim_dll != runtime_lib {
+            return .Err("pass either --dll or --runtime with --sim, not both")
+        }
+        if has_sim_world && !is_safe_cli_dir_path(sim_world) {
+            return .Err("unsafe --world '${sim_world}'")
+        }
+        if ticks > BENCH_SIM_MAX_TICKS {
+            return .Err("invalid --ticks '${ticks}' for --sim (must be in 1..=${BENCH_SIM_MAX_TICKS})")
+        }
+    }
     .Ok(BenchOptions {
         mod_count: mod_count,
         node_count: node_count,
@@ -1068,6 +1197,15 @@ pub fn parse_bench_args(args: Vec<str>) -> Result<BenchOptions, str> {
         out_path: move out_path,
         watch: watch,
         watch_iters: watch_iters,
+        sim: sim,
+        sim_clots: move sim_clots,
+        sim_dll: move sim_dll,
+        sim_world: move sim_world,
+        sim_max_ms: sim_max_ms,
+        sim_slice_ms: sim_slice_ms,
+        sim_exact: sim_exact,
+        sim_forecast: sim_forecast,
+        sim_commit: sim_commit,
         as_json: as_json,
         show_help: false,
     })
@@ -1423,8 +1561,490 @@ priv fn bench_run_watch(iters: u32, out_path: str, as_json: bool) -> u8 needs { 
     0u8
 }
 
+priv const BENCH_SIM_MAX_TICKS: u32 = 576_000u32
+priv const BENCH_SIM_MAX_BUDGET_MS: u64 = 600_000u64
+priv const BENCH_SIM_DEFAULT_MAX_MS: u64 = 5_000u64
+priv const BENCH_SIM_DEFAULT_SLICE_MS: u64 = 25u64
+priv const BENCH_SIM_MAX_CLOTS: u64 = 256u64
+priv const BENCH_SIM_QUERY_TIMELINE_JSON: u64 = 27u64
+priv const BENCH_SIM_FLUSH_RING_FULL: i32 = -5i32
+priv const BENCH_SIM_MAX_FLUSH_ITERS: u64 = 4_096u64
+priv const BENCH_SIM_MAX_SLICES: u64 = 1_000_000u64
+
+/// Parsed `last_receipt` metrics returned by `QUERY_TIMELINE_JSON` (`27`) for `marrow bench --sim`.
+pub struct BenchSimReceipt {
+    /// Run kind (`"ff"`, `"catchup"`, or `"forecast"`).
+    pub kind: str
+    /// Clamped tick count requested by the runtime.
+    pub ticks_requested: u64
+    /// Actual ticks executed by the runtime.
+    pub ticks_run: u64
+    /// Whether steady-state early exit was disabled.
+    pub exact: bool
+    /// Measured wall-clock duration in nanoseconds across all slices.
+    pub wall_ns: u64
+    /// Stop reason (`"completed"`, `"steady_state_idle"`, `"budget_ms"`, `"mod_trap"`, or `"cancelled"`).
+    pub stop_reason: str
+    /// Commands folded into `SimCmdSink` coalescing tables.
+    pub coalesced_cmds: u64
+    /// Commands suppressed or blocked by `SimCmdSink`.
+    pub suppressed_cmds: u64
+    /// Output records still awaiting `flush_step` when the run ended.
+    pub pending_flush_cmds: u64
+    /// Total dropped item units accepted during the run.
+    pub dropped_items: u64
+    /// First 1-based simulated tick where a previously non-empty port hit `0`, if observed.
+    pub first_starved_tick: Option<u64>
+    /// First 1-based simulated tick where a previously non-full port hit capacity, if observed.
+    pub first_full_tick: Option<u64>
+    /// Net item delta across `PortBus` and `world_mirror.ports`.
+    pub delta_items: i64
+    /// Net fluid delta (mB) across `PortBus` and `world_mirror.ports`.
+    pub delta_fluid_mb: i64
+    /// Net energy delta (FE) across `PortBus` and `world_mirror.ports`.
+    pub delta_energy_fe: i64
+    /// Net chemical delta (mB) across `PortBus` and `world_mirror.ports`.
+    pub delta_chem_mb: i64
+}
+
+priv fn bench_sim_opt_u64(cur: std.json.Cursor, name: str) -> Result<Option<u64>, str> {
+    let fc: std.json.Cursor = try { cur.field(name)? } catch { std.json.Bad { .. } => return .Ok(.None) }
+    let k: std.json.Kind = try { fc.kind()? } catch { std.json.Bad { .. } => return .Err("invalid '${name}' in last_receipt") }
+    if k is .Null {
+        return .Ok(.None)
+    }
+    let v: u64 = try { fc.as_u64()? } catch { std.json.Bad { .. } => return .Err("invalid '${name}' in last_receipt") }
+    .Ok(.Some(v))
+}
+
+/// Parses `last_receipt` from a raw `QUERY_TIMELINE_JSON` (`27`) UTF-8 payload.
+pub fn parse_bench_sim_receipt(raw: [u8]) -> Result<BenchSimReceipt, str> {
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let rc: std.json.Cursor = try {
+        root.field("last_receipt")?
+    } catch {
+        std.json.Bad { .. } => return .Err("QUERY_TIMELINE_JSON missing last_receipt"),
+    }
+    let rk: std.json.Kind = try { rc.kind()? } catch { std.json.Bad { .. } => return .Err("malformed last_receipt") }
+    if !(rk is .Object) {
+        return .Err("QUERY_TIMELINE_JSON last_receipt is null")
+    }
+    let stv: Option<u64> = bench_sim_opt_u64(rc, "first_starved_tick")?
+    let ful: Option<u64> = bench_sim_opt_u64(rc, "first_full_tick")?
+    let parsed: Result<BenchSimReceipt, str> = try {
+        let kind: str = rc.field("kind")?.as_str()?
+        let ticks_requested: u64 = rc.field("ticks_requested")?.as_u64()?
+        let ticks_run: u64 = rc.field("ticks_run")?.as_u64()?
+        let exact: bool = rc.field("exact")?.as_bool()?
+        let wall_ns: u64 = rc.field("wall_ns")?.as_u64()?
+        let stop_reason: str = rc.field("stop_reason")?.as_str()?
+        let coalesced_cmds: u64 = rc.field("coalesced_cmds")?.as_u64()?
+        let suppressed_cmds: u64 = rc.field("suppressed_cmds")?.as_u64()?
+        let pending_flush_cmds: u64 = rc.field("pending_flush_cmds")?.as_u64()?
+        let dropped_items: u64 = rc.field("dropped_items")?.as_u64()?
+        let dd: std.json.Cursor = rc.field("domain_deltas")?
+        let delta_items: i64 = dd.field("items")?.as_i64()?
+        let delta_fluid_mb: i64 = dd.field("fluid_mb")?.as_i64()?
+        let delta_energy_fe: i64 = dd.field("energy_fe")?.as_i64()?
+        let delta_chem_mb: i64 = dd.field("chem_mb")?.as_i64()?
+        .Ok(BenchSimReceipt {
+            kind: move kind,
+            ticks_requested,
+            ticks_run,
+            exact,
+            wall_ns,
+            stop_reason: move stop_reason,
+            coalesced_cmds,
+            suppressed_cmds,
+            pending_flush_cmds,
+            dropped_items,
+            first_starved_tick: stv,
+            first_full_tick: ful,
+            delta_items,
+            delta_fluid_mb,
+            delta_energy_fe,
+            delta_chem_mb,
+        })
+    } catch {
+        std.json.Bad { .. } => .Err("QUERY_TIMELINE_JSON last_receipt missing required fields"),
+    }
+    parsed
+}
+
+priv fn bench_sim_drain_ring(ring_addr: u64, mut scratch: [u8]) -> u64 needs { sys.SysC } {
+    if ring_addr == 0u64 {
+        return 0u64
+    }
+    let drained: u64 = 0u64
+    while drained < 4_096u64 {
+        if fuzz_ring_cmd_pop(ring_addr, mut scratch).is_none() {
+            break
+        }
+        drained += 1u64
+    }
+    drained
+}
+
+priv fn bench_sim_run_inner(
+    opts: BenchOptions,
+) -> Result<(bool, str, str), str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    if opts.sim_clots.len() == 0u64 {
+        return .Err("--sim requires at least one --clot <path>")
+    }
+    if opts.sim_clots.len() > BENCH_SIM_MAX_CLOTS {
+        return .Err("--sim accepts at most ${BENCH_SIM_MAX_CLOTS} --clot archives")
+    }
+    let ci: u64 = 0u64
+    while ci < opts.sim_clots.len() {
+        if !fs_exists(opts.sim_clots[ci]) || fs_is_dir(opts.sim_clots[ci]) {
+            return .Err("--clot archive not found: ${opts.sim_clots[ci]}")
+        }
+        ci += 1u64
+    }
+    if opts.sim_world.len() > 0u64 && !fs_is_dir(opts.sim_world) {
+        return .Err("--world directory not found: ${opts.sim_world}")
+    }
+    let explicit_dll: str = if opts.sim_dll.len() > 0u64 { opts.sim_dll.clone() } else { opts.runtime_lib.clone() }
+    let abs_dll: str = fuzz_resolve_dll_path(explicit_dll)?
+
+    let work_dir: str = pjoin_os(std.sys.temp_dir(), "marrow-bench-sim-${sys.SysC.msys_pid()}-${std.sys.Clock.now()}")
+    let game_dir: str = pjoin_os(work_dir, "game")
+    let tmp_world: str = pjoin_os(work_dir, "world")
+    if !fs_mkdir_all(game_dir) || !fs_mkdir_all(tmp_world) {
+        fs_remove_tree_quiet(work_dir)
+        return .Err("failed to create temporary --sim working directory")
+    }
+    defer fs_remove_tree_quiet(work_dir)
+    let world_dir: str = if opts.sim_world.len() > 0u64 { resolve_abs_path(opts.sim_world) } else { tmp_world.clone() }
+
+    // Load runtime cdylib (never unloaded, per BLD-001).
+    let rt_h: u64 = sys.SysC.msys_rt_load(abs_dll)
+    if rt_h == 0u64 {
+        let ebuf: [u8; 512] = [0u8; 512]
+        let en: u32 = sys.SysC.msys_rt_last_error(mut ebuf)
+        let emsg: str = std.text.from_utf8_lossy(ebuf[0u64..en.to_u64()])
+        return .Err("msys_rt_load failed for ${abs_dll}: ${emsg}")
+    }
+    if sys.SysC.msys_rt_thread_enter(rt_h) < 0i32 {
+        return .Err("msys_rt_thread_enter failed")
+    }
+    defer sys.SysC.msys_rt_thread_leave(rt_h)
+
+    // Verify ABI version and QUERY_ABI_SCHEMA_HASH BEFORE msys_rt_init or mounting any .clot.
+    let abi_ver: i32 = sys.SysC.msys_rt_abi_version(rt_h)
+    if abi_ver != wire.ABI_VERSION {
+        return .Err("runtime ABI version mismatch: got ${abi_ver}, expected ${wire.ABI_VERSION}")
+    }
+    let hash_buf: [u8; 8] = [0u8; 8]
+    let hrc: i64 = sys.SysC.msys_rt_query(rt_h, wire.QUERY_ABI_SCHEMA_HASH, 0u64, mut hash_buf)
+    if hrc != 8i64 {
+        return .Err("QUERY_ABI_SCHEMA_HASH failed before init (rc=${hrc})")
+    }
+    let got_hash: u64 = wire.get_u64_le(hash_buf, 0u64)
+    if got_hash != wire.ABI_SCHEMA_HASH {
+        return .Err("ABI_SCHEMA_HASH mismatch: runtime=${fuzz_fmt_hex64(got_hash)} cli=${fuzz_fmt_hex64(wire.ABI_SCHEMA_HASH)}")
+    }
+
+    let ring_bytes: u64 = wire.RING_HEADER_BYTES + FH_RING_CAP
+    let frame_addr: u64 = sys.SysC.msys_mem_alloc_zero(wire.HOST_FRAME_BYTES)
+    let ce_addr: u64 = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    let se_addr: u64 = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    let cc_addr: u64 = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    let sc_addr: u64 = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    let dg_addr: u64 = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    let pk_addr: u64 = sys.SysC.msys_mem_alloc_zero(wire.PACKET_ARENA_BYTES)
+    let pi_addr: u64 = sys.SysC.msys_mem_alloc_zero(FH_MIRROR_BYTES)
+    defer {
+        if pi_addr != 0u64 { sys.SysC.msys_mem_free(pi_addr) }
+        if pk_addr != 0u64 { sys.SysC.msys_mem_free(pk_addr) }
+        if dg_addr != 0u64 { sys.SysC.msys_mem_free(dg_addr) }
+        if sc_addr != 0u64 { sys.SysC.msys_mem_free(sc_addr) }
+        if cc_addr != 0u64 { sys.SysC.msys_mem_free(cc_addr) }
+        if se_addr != 0u64 { sys.SysC.msys_mem_free(se_addr) }
+        if ce_addr != 0u64 { sys.SysC.msys_mem_free(ce_addr) }
+        if frame_addr != 0u64 { sys.SysC.msys_mem_free(frame_addr) }
+    }
+    if frame_addr == 0u64 || ce_addr == 0u64 || se_addr == 0u64 || cc_addr == 0u64
+        || sc_addr == 0u64 || dg_addr == 0u64 || pk_addr == 0u64 || pi_addr == 0u64
+    {
+        return .Err("failed to allocate off-heap HostFrame and SPSC rings")
+    }
+    if !fuzz_ring_init(ce_addr, FH_RING_CAP)
+        || !fuzz_ring_init(se_addr, FH_RING_CAP)
+        || !fuzz_ring_init(cc_addr, FH_RING_CAP)
+        || !fuzz_ring_init(sc_addr, FH_RING_CAP)
+        || !fuzz_ring_init(dg_addr, FH_RING_CAP)
+    {
+        return .Err("failed to initialize off-heap SPSC ring headers")
+    }
+
+    let fbuf: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0u8)
+    wire.host_frame_init(mut fbuf.view_of_mut(), wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SPLASH_DONE)
+    wire.put_u64_le(mut fbuf.view_of_mut(), wire.HF_CLIENT_EVENT_RING_ADDR, ce_addr)
+    wire.put_u64_le(mut fbuf.view_of_mut(), wire.HF_SERVER_EVENT_RING_ADDR, se_addr)
+    wire.put_u64_le(mut fbuf.view_of_mut(), wire.HF_CLIENT_CMD_RING_ADDR, cc_addr)
+    wire.put_u64_le(mut fbuf.view_of_mut(), wire.HF_SERVER_CMD_RING_ADDR, sc_addr)
+    wire.put_u64_le(mut fbuf.view_of_mut(), wire.HF_DIAG_RING_ADDR, dg_addr)
+    wire.put_u64_le(mut fbuf.view_of_mut(), wire.HF_PACKET_ARENA_ADDR, pk_addr)
+    wire.put_u64_le(mut fbuf.view_of_mut(), wire.HF_PLAYER_INV_ADDR, pi_addr)
+    sys.SysC.msys_mem_write(frame_addr, fbuf.view_of())
+
+    if sys.SysC.msys_rt_set_config(rt_h, 0u64, "game_dir", game_dir) != 0i32 {
+        return .Err("marrow_set_config(game_dir) failed")
+    }
+    ci = 0u64
+    while ci < opts.sim_clots.len() {
+        let abs_cp: str = resolve_abs_path(opts.sim_clots[ci])
+        let mapped: i64 = sys.SysC.msys_rt_mmap_clot(rt_h, ci, abs_cp)
+        if mapped <= 0i64 {
+            let err: str = fh_rt_query_str(rt_h, wire.QUERY_LAST_ERROR, 0u64)
+            return .Err("marrow_mmap_clot failed for '${opts.sim_clots[ci]}' (rc=${mapped}): ${err}")
+        }
+        ci += 1u64
+    }
+
+    let init_rc: i32 = sys.SysC.msys_rt_init(rt_h, frame_addr, 0u64)
+    if init_rc != 0i32 || sys.SysC.msys_rt_last_trap(rt_h) != 0i32 {
+        let err: str = fh_rt_query_str(rt_h, wire.QUERY_LAST_ERROR, 0u64)
+        if init_rc == 0i32 {
+            sys.SysC.msys_rt_shutdown(rt_h)
+        }
+        return .Err("marrow_init failed (rc=${init_rc}): ${err}")
+    }
+    defer {
+        let _sh: u32 = sys.SysC.msys_rt_dispatch(rt_h, frame_addr, wire.HOOK_SHUTDOWN)
+        sys.SysC.msys_rt_shutdown(rt_h)
+    }
+
+    let mc_buf: [u8; 4] = [0u8; 4]
+    let qc_buf: [u8; 4] = [0u8; 4]
+    sys.SysC.msys_mem_copy(frame_addr + wire.HF_MOD_COUNT, mut mc_buf)
+    sys.SysC.msys_mem_copy(frame_addr + wire.HF_QUARANTINED_COUNT, mut qc_buf)
+    let loaded_mods: u32 = wire.get_u32_le(mc_buf, 0u64)
+    let quar_before: u32 = wire.get_u32_le(qc_buf, 0u64)
+    if loaded_mods == 0u32 {
+        return .Err("no mods loaded from supplied --clot archive(s)")
+    }
+
+    let _ss: i32 = sys.SysC.msys_rt_set_config(rt_h, 0u64, "marrow.ctl.session_state", "local_sp=1;remote=0")
+    if sys.SysC.msys_rt_set_config(rt_h, 0u64, "world_dir", world_dir) != 0i32 {
+        return .Err("marrow_set_config(world_dir) failed")
+    }
+    let _wl: u32 = sys.SysC.msys_rt_dispatch(rt_h, frame_addr, wire.HOOK_WORLD_LOAD)
+    if sys.SysC.msys_rt_last_trap(rt_h) != 0i32 {
+        return .Err("runtime trapped during HOOK_WORLD_LOAD")
+    }
+
+    let scratch: Vec<u8> = Vec.filled<u8>(FH_RING_CAP, 0u8)
+    let _ds0: u64 = bench_sim_drain_ring(sc_addr, mut scratch.view_of_mut())
+    let _dc0: u64 = bench_sim_drain_ring(cc_addr, mut scratch.view_of_mut())
+
+    let mode: str = if opts.sim_forecast {
+        "forecast"
+    } else if opts.sim_commit {
+        "commit"
+    } else {
+        "ff"
+    }
+    let exact_s: str = if opts.sim_exact { "true" } else { "false" }
+    let slices: u64 = 0u64
+    let flushed_cmds: u64 = 0u64
+    let run_rc: i32 = 0i32
+    let committed: bool = false
+
+    if opts.sim_forecast {
+        let req: str = "{\"ticks\":${opts.ticks},\"max_ms\":${opts.sim_max_ms},\"exact\":${exact_s}}"
+        run_rc = sys.SysC.msys_rt_set_config(rt_h, 0u64, "marrow.ctl.sim.run_forecast", req)
+        slices = 1u64
+        if run_rc != 0i32 && run_rc != -7i32 {
+            return .Err("marrow.ctl.sim.run_forecast failed (rc=${run_rc})")
+        }
+    } else {
+        let req: str = "{\"ticks\":${opts.ticks},\"max_ms\":${opts.sim_max_ms},\"slice_ms\":${opts.sim_slice_ms},\"exact\":${exact_s},\"reason\":\"ff\"}"
+        let start_rc: i32 = sys.SysC.msys_rt_set_config(rt_h, 0u64, "marrow.ctl.sim.start_ff", req)
+        if start_rc != 0i32 {
+            return .Err("marrow.ctl.sim.start_ff failed (rc=${start_rc})")
+        }
+        let slice_arg: str = "${opts.sim_slice_ms}"
+        loop {
+            if slices >= BENCH_SIM_MAX_SLICES {
+                let _c: i32 = sys.SysC.msys_rt_set_config(rt_h, 0u64, "marrow.ctl.sim.cancel_ff", "")
+                return .Err("marrow.ctl.sim.step_ff exceeded safety slice limit")
+            }
+            run_rc = sys.SysC.msys_rt_set_config(rt_h, 0u64, "marrow.ctl.sim.step_ff", slice_arg)
+            slices += 1u64
+            if run_rc != 1i32 {
+                break
+            }
+        }
+        if run_rc != 0i32 && run_rc != -7i32 {
+            return .Err("marrow.ctl.sim.step_ff failed (rc=${run_rc})")
+        }
+        // Drain coalesced commands through bounded flush_step + both SPSC command rings.
+        let fi: u64 = 0u64
+        let retried_full: bool = false
+        let flush_done: bool = false
+        while fi < BENCH_SIM_MAX_FLUSH_ITERS {
+            let frc: i32 = sys.SysC.msys_rt_set_config(rt_h, 0u64, "marrow.ctl.sim.flush_step", "")
+            if frc > 0i32 {
+                flushed_cmds += frc.to_u64()
+                retried_full = false
+                let _ds: u64 = bench_sim_drain_ring(sc_addr, mut scratch.view_of_mut())
+                let _dc: u64 = bench_sim_drain_ring(cc_addr, mut scratch.view_of_mut())
+            } else if frc == 0i32 {
+                flush_done = true
+                break
+            } else if frc == BENCH_SIM_FLUSH_RING_FULL && !retried_full {
+                retried_full = true
+                let _ds: u64 = bench_sim_drain_ring(sc_addr, mut scratch.view_of_mut())
+                let _dc: u64 = bench_sim_drain_ring(cc_addr, mut scratch.view_of_mut())
+            } else {
+                return .Err("marrow.ctl.sim.flush_step failed (rc=${frc})")
+            }
+            fi += 1u64
+        }
+        if !flush_done {
+            return .Err("marrow.ctl.sim.flush_step did not drain within ${BENCH_SIM_MAX_FLUSH_ITERS} iterations")
+        }
+        if opts.sim_commit && run_rc == 0i32 && opts.sim_world.len() > 0u64 {
+            let _ws: u32 = sys.SysC.msys_rt_dispatch(rt_h, frame_addr, wire.HOOK_WORLD_SAVE)
+            if sys.SysC.msys_rt_last_trap(rt_h) != 0i32 {
+                return .Err("runtime trapped during HOOK_WORLD_SAVE (--commit)")
+            }
+            committed = true
+        }
+    }
+
+    sys.SysC.msys_mem_copy(frame_addr + wire.HF_QUARANTINED_COUNT, mut qc_buf)
+    let quar_after: u32 = wire.get_u32_le(qc_buf, 0u64)
+
+    let .Some(tl_raw) = fh_rt_query_bytes(rt_h, BENCH_SIM_QUERY_TIMELINE_JSON, 0u64) else {
+        return .Err("QUERY_TIMELINE_JSON returned empty response")
+    }
+    let rec: BenchSimReceipt = parse_bench_sim_receipt(tl_raw.view_of())?
+    let ok: bool = run_rc == 0i32 && rec.stop_reason != "mod_trap" && quar_after == quar_before
+        && sys.SysC.msys_rt_last_trap(rt_h) == 0i32
+
+    let wall_ms: f64 = rec.wall_ns.to_f64() / 1_000_000.0f64
+    let has_rate: bool = rec.wall_ns > 0u64
+    let tps: f64 = if has_rate { (rec.ticks_run.to_f64() * 1_000_000_000.0f64) / rec.wall_ns.to_f64() } else { 0.0f64 }
+    let speedup: f64 = if has_rate { (rec.ticks_run.to_f64() * 50_000_000.0f64) / rec.wall_ns.to_f64() } else { 0.0f64 }
+
+    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    jb.push_str("{\"schema\":1,\"ok\":")
+    jb.push_str(if ok { "true" } else { "false" })
+    jb.push_str(",\"marrow_version\":")
+    json_push_str(mut jb, wire.MARROW_VERSION)
+    jb.push_str(",\"platform\":")
+    json_push_str(mut jb, platform_name())
+    jb.push_str(",\"abi_schema_hash\":")
+    json_push_str(mut jb, fuzz_fmt_hex64(got_hash))
+    jb.push_str(",\"mode\":")
+    json_push_str(mut jb, mode)
+    jb.push_str(",\"committed\":")
+    jb.push_str(if committed { "true" } else { "false" })
+    jb.push_str(",\"clot_count\":")
+    jb.push_u64(opts.sim_clots.len())
+    jb.push_str(",\"loaded_mods\":")
+    jb.push_u64(loaded_mods.to_u64())
+    jb.push_str(",\"quarantined_mods\":")
+    jb.push_u64(quar_after.to_u64())
+    jb.push_str(",\"slices\":")
+    jb.push_u64(slices)
+    jb.push_str(",\"ticks_requested\":")
+    jb.push_u64(rec.ticks_requested)
+    jb.push_str(",\"ticks_run\":")
+    jb.push_u64(rec.ticks_run)
+    jb.push_str(",\"exact\":")
+    jb.push_str(if rec.exact { "true" } else { "false" })
+    jb.push_str(",\"wall_ns\":")
+    jb.push_u64(rec.wall_ns)
+    jb.push_str(",\"wall_ms\":")
+    json_push_f64(mut jb, wall_ms, 3u8)
+    jb.push_str(",\"ticks_per_sec\":")
+    if has_rate {
+        json_push_f64(mut jb, tps, 2u8)
+    } else if rec.ticks_run == 0u64 {
+        jb.push_str("0.00")
+    } else {
+        jb.push_str("null")
+    }
+    jb.push_str(",\"speedup_x\":")
+    if has_rate {
+        json_push_f64(mut jb, speedup, 2u8)
+    } else if rec.ticks_run == 0u64 {
+        jb.push_str("0.00")
+    } else {
+        jb.push_str("null")
+    }
+    jb.push_str(",\"stop_reason\":")
+    json_push_str(mut jb, rec.stop_reason)
+    jb.push_str(",\"coalesced_cmds\":")
+    jb.push_u64(rec.coalesced_cmds)
+    jb.push_str(",\"suppressed_cmds\":")
+    jb.push_u64(rec.suppressed_cmds)
+    jb.push_str(",\"flushed_cmds\":")
+    jb.push_u64(flushed_cmds)
+    jb.push_str(",\"dropped_items\":")
+    jb.push_u64(rec.dropped_items)
+    jb.push_str(",\"first_starved_tick\":")
+    match rec.first_starved_tick {
+        .Some(t) => jb.push_u64(t),
+        .None => jb.push_str("null"),
+    }
+    jb.push_str(",\"first_full_tick\":")
+    match rec.first_full_tick {
+        .Some(t) => jb.push_u64(t),
+        .None => jb.push_str("null"),
+    }
+    jb.push_str(",\"domain_deltas\":{\"items\":")
+    jb.push_i64(rec.delta_items)
+    jb.push_str(",\"fluid_mb\":")
+    jb.push_i64(rec.delta_fluid_mb)
+    jb.push_str(",\"energy_fe\":")
+    jb.push_i64(rec.delta_energy_fe)
+    jb.push_str(",\"chem_mb\":")
+    jb.push_i64(rec.delta_chem_mb)
+    jb.push_str("}}")
+    let json_s: str = try { jb.to_str()? } catch { std.Malformed { .. } => "{}" }
+
+    let tps_s: str = if has_rate { fmt_f64_2(tps) } else if rec.ticks_run == 0u64 { "0.00" } else { "null" }
+    let spd_s: str = if has_rate { "${fmt_f64_2(speedup)}x" } else if rec.ticks_run == 0u64 { "0.00x" } else { "null" }
+    let stv_s: str = match rec.first_starved_tick { .Some(t) => "${t}", .None => "none" }
+    let ful_s: str = match rec.first_full_tick { .Some(t) => "${t}", .None => "none" }
+    let human: str = "bench --sim (${mode}, mods=${loaded_mods}, slices=${slices})\n  ticks_run:      ${rec.ticks_run}/${rec.ticks_requested} (exact=${exact_s})\n  wall_ms:        ${fmt_f64_3(wall_ms)}\n  ticks_per_sec:  ${tps_s}\n  speedup_x:      ${spd_s}\n  stop_reason:    ${rec.stop_reason}\n  coalesced_cmds: ${rec.coalesced_cmds} (suppressed=${rec.suppressed_cmds}, flushed=${flushed_cmds})\n  first_starved:  ${stv_s}  first_full: ${ful_s}"
+    .Ok((ok, move json_s, move human))
+}
+
+priv fn bench_run_sim(
+    opts: BenchOptions,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let out_path: str = opts.out_path.clone()
+    let as_json: bool = opts.as_json
+    let (ok, json_s, human): (bool, str, str) = match bench_sim_run_inner(opts) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
+    }
+    if out_path.len() > 0u64 {
+        let raw: [u8] = json_s
+        if !fs_write_bytes(out_path, raw) {
+            err_line("error: failed to write --out '${out_path}'")
+            return 1u8
+        }
+    }
+    if as_json {
+        out_line(json_s)
+    } else {
+        out_line(human)
+    }
+    if ok { 0u8 } else { 1u8 }
+}
 priv fn bench_print_usage() needs { std.sys.Stdio } {
     out_line("usage: marrow bench [--mods <N>] [--nodes <N>] [--ticks <N>] [--warmup <N>] [--seed <N|0xHEX>] [--pack-dir <dir>] [--runtime <file>] [--dispatch-iters <N>] [--watch] [--watch-iters <N>] [--out <file>] [--json]")
+    out_line("       marrow bench --sim --clot <file>... [--dll <file>] [--world <dir>] [--ticks <N>] [--max-ms <N>] [--slice-ms <N>] [--exact] [--forecast|--commit] [--out <file>] [--json]")
     out_line("  --mods <N>            synthetic mod count >= 1 (default: 200)")
     out_line("  --nodes <N>           CSR resource-graph node count >= 4 (default: 10000)")
     out_line("  --ticks <N>           measured ticks >= 1 (default: 1000)")
@@ -1435,6 +2055,15 @@ priv fn bench_print_usage() needs { std.sys.Stdio } {
     out_line("  --dispatch-iters <N>  measured marrow_dispatch iterations per hook (default: 10000)")
     out_line("  --watch               measure marrow dev save-to-detect latency (OS watch vs 200 ms poll)")
     out_line("  --watch-iters <N>     trials per mode for --watch, 1..=200 (default: 20)")
+    out_line("  --sim                 run offline headless runtime simulation on mounted .clot(s)")
+    out_line("  --clot <file>         .clot archive to mount for --sim (repeatable, 1..=256)")
+    out_line("  --dll <file>          runtime cdylib path for --sim (defaults to MARROW_LIB/sibling)")
+    out_line("  --world <dir>         optional world directory to load for --sim")
+    out_line("  --max-ms <N>          total wall-clock budget in ms for --sim (default: 5000)")
+    out_line("  --slice-ms <N>        per-slice budget in ms for --sim (default: 25)")
+    out_line("  --exact               disable steady-state early exit during --sim")
+    out_line("  --forecast            run synchronous dry-run forecast (0 disk writes) for --sim")
+    out_line("  --commit              save world blobs after --sim completes (requires --world)")
     out_line("  --out <file>          write JSON receipt to file")
     out_line("  --json                emit JSON receipt to stdout")
     out_line("  -h, --help            show this help message")
@@ -1454,6 +2083,9 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     }
     if opts.watch {
         return bench_run_watch(opts.watch_iters, opts.out_path, opts.as_json)
+    }
+    if opts.sim {
+        return bench_run_sim(opts)
     }
     let mod_count: u32 = opts.mod_count
     let node_count: u32 = opts.node_count
@@ -2267,6 +2899,49 @@ test "cmd_bench_and_audit_arg_hardening" {
         .Err(_) => assert false,
     }
     assert parse_bench_args(["bench", "--bogus"]) is .Err
+
+    // --sim flag validation and receipt parsing.
+    assert parse_bench_args(["bench", "--sim"]) is .Err
+    assert parse_bench_args(["bench", "--clot", "a.clot"]) is .Err
+    assert parse_bench_args(["bench", "--exact"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--watch", "--clot", "a.clot"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--clot", "a.clot", "--forecast", "--commit", "--world", "w"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--clot", "a.clot", "--commit"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--clot", "../evil.clot"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--clot", "a.clot", "--dll", "../evil.dll"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--clot", "a.clot", "--dll", "a.dll", "--runtime", "b.dll"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--clot", "a.clot", "--world", "../evil"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--clot", "a.clot", "--ticks", "576001"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--clot", "a.clot", "--max-ms", "0"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--clot", "a.clot", "--max-ms", "600001"]) is .Err
+    assert parse_bench_args(["bench", "--sim", "--clot", "a.clot", "--slice-ms", "0"]) is .Err
+    match parse_bench_args(["bench", "--sim", "--clot", "a.clot", "--clot", "b.clot", "--dll", "marrow.dll", "--ticks", "2400", "--max-ms", "1000", "--slice-ms", "50", "--exact", "--forecast", "--json"]) {
+        .Ok(o) => {
+            assert o.sim
+            assert o.sim_clots.len() == 2u64
+            assert o.sim_dll == "marrow.dll"
+            assert o.ticks == 2400u32
+            assert o.sim_max_ms == 1000u64
+            assert o.sim_slice_ms == 50u64
+            assert o.sim_exact && o.sim_forecast && !o.sim_commit && o.as_json
+        },
+        .Err(_) => assert false,
+    }
+    let sample_tl: str = "{\"last_receipt\":{\"kind\":\"ff\",\"ticks_requested\":1000,\"ticks_run\":1000,\"exact\":true,\"wall_ns\":2000000,\"stop_reason\":\"completed\",\"coalesced_cmds\":7,\"suppressed_cmds\":3,\"pending_flush_cmds\":0,\"dropped_items\":1,\"first_starved_tick\":42,\"first_full_tick\":null,\"domain_deltas\":{\"items\":-5,\"fluid_mb\":100,\"energy_fe\":250,\"chem_mb\":0}}}"
+    let sample_raw: [u8] = sample_tl
+    match parse_bench_sim_receipt(sample_raw) {
+        .Ok(r) => {
+            assert r.kind == "ff" && r.ticks_run == 1000u64 && r.exact
+            assert r.wall_ns == 2_000_000u64 && r.stop_reason == "completed"
+            assert r.coalesced_cmds == 7u64 && r.suppressed_cmds == 3u64 && r.dropped_items == 1u64
+            assert r.first_starved_tick is .Some(42u64)
+            assert r.first_full_tick.is_none()
+            assert r.delta_items == -5i64 && r.delta_fluid_mb == 100i64 && r.delta_energy_fe == 250i64
+        },
+        .Err(_) => assert false,
+    }
+    let null_tl: [u8] = "{\"last_receipt\":null}"
+    assert parse_bench_sim_receipt(null_tl) is .Err
 
     assert parse_audit_legacy_args(["audit-legacy", "-h"]) is .Ok
     assert parse_audit_legacy_args(["audit-legacy", "--help"]) is .Ok

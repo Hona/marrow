@@ -420,6 +420,7 @@ priv fn rt_builtin_ui_draw(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Gate strictly on core.builtin_screen == SCREEN_TIMELINE (0xFF02).
     // =========================================================================
+    if core.builtin_screen == SCREEN_TIMELINE && !hud_hidden { rt_timeline_ui_draw(mut core, mut ctx, log_w, log_h) }
 
     // =========================================================================
     // [SECTION: MOD] - Built-in overlays for /mod command status.
