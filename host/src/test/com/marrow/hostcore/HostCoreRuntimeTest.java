@@ -5660,9 +5660,134 @@ public final class HostCoreRuntimeTest {
                 "published MRC2 hex length matches");
             srvRt.clearVanillaRecipesMrc2();
             checkEq("", srvBackend.configs.get(HostCoreRuntime.CFG_VANILLA_RECIPES_MRC2_HEX), "recipes emptied");
+
+            // 5. Issue #998: MRC2 uses its own 16 MiB cap (separate from 2.5 MiB MTAG) and
+            //    distinguishes transient RETRY (RT_ERR_REENTRANT / unbound / mid-dispatch) from
+            //    permanent REJECTED outcomes.
+            checkEq(5_242_880 / 2, HostCoreRuntime.MAX_VANILLA_TAGS_MTAG_BYTES, "i998: MTAG cap stays 2.5 MiB");
+            checkEq(16 * 1024 * 1024, HostCoreRuntime.MAX_VANILLA_RECIPES_MRC2_BYTES, "i998: MRC2 cap is 16 MiB");
+            checkEq(RecipeBookCodec.MRB1_MAX_BYTES, HostCoreRuntime.MAX_VANILLA_RECIPES_MRC2_BYTES,
+                "i998: MRC2 cap matches MRB1_MAX_BYTES");
+            check(!srvRt.publishVanillaTagsMtag(new byte[HostCoreRuntime.MAX_VANILLA_TAGS_MTAG_BYTES + 1]),
+                "i998: MTAG still rejects > 2.5 MiB");
+
+            byte[] packMrc2 = new byte[2_658_884];
+            packMrc2[0] = (byte) 0x4D;
+            packMrc2[1] = (byte) 0x52;
+            packMrc2[packMrc2.length - 1] = (byte) 0xAF;
+            checkEq(HostCoreRuntime.Mrc2PublishResult.PUBLISHED,
+                srvRt.publishVanillaRecipesMrc2Status(packMrc2),
+                "i998: 2,658,884 B MRC2 (> 2.5 MiB) published");
+            String packHex = srvBackend.configs.get(HostCoreRuntime.CFG_VANILLA_RECIPES_MRC2_HEX);
+            checkEq(2 * packMrc2.length, packHex.length(), "i998: 2,658,884 B MRC2 hex length");
+            check(packHex.startsWith("4d52") && packHex.endsWith("af"), "i998: lowercase hex preserved");
+            packMrc2 = null;
+            packHex = null;
+
+            byte[] exactCapMrc2 = new byte[HostCoreRuntime.MAX_VANILLA_RECIPES_MRC2_BYTES];
+            exactCapMrc2[0] = (byte) 0x0A;
+            exactCapMrc2[exactCapMrc2.length - 1] = (byte) 0xF0;
+            checkEq(HostCoreRuntime.Mrc2PublishResult.PUBLISHED,
+                srvRt.publishVanillaRecipesMrc2Status(exactCapMrc2),
+                "i998: exact 16 MiB MRC2 published");
+            String exactHex = srvBackend.configs.get(HostCoreRuntime.CFG_VANILLA_RECIPES_MRC2_HEX);
+            checkEq(2 * HostCoreRuntime.MAX_VANILLA_RECIPES_MRC2_BYTES, exactHex.length(),
+                "i998: exact 16 MiB MRC2 hex length is 32 MiB");
+            check(exactHex.startsWith("0a") && exactHex.endsWith("f0"), "i998: exact 16 MiB hex boundaries");
+            exactCapMrc2 = null;
+            exactHex = null;
+            srvRt.clearVanillaRecipesMrc2();
+            checkEq("", srvBackend.configs.get(HostCoreRuntime.CFG_VANILLA_RECIPES_MRC2_HEX),
+                "i998: clearVanillaRecipesMrc2 empties large MRC2");
+
+            int cfgCallsBefore = srvBackend.setConfigCalls.get();
+            long tooLargeBefore = countDiagCode(srvRt, "VANILLA_RECIPES_TOO_LARGE");
+            long invalidBefore = countDiagCode(srvRt, "VANILLA_RECIPES_INVALID");
+            checkEq(HostCoreRuntime.Mrc2PublishResult.REJECTED,
+                srvRt.publishVanillaRecipesMrc2Status(new byte[HostCoreRuntime.MAX_VANILLA_RECIPES_MRC2_BYTES + 1]),
+                "i998: 16 MiB + 1 MRC2 rejected");
+            checkEq(cfgCallsBefore, srvBackend.setConfigCalls.get(), "i998: oversized MRC2 skips setConfig");
+            checkEq(tooLargeBefore + 1L, countDiagCode(srvRt, "VANILLA_RECIPES_TOO_LARGE"),
+                "i998: oversized MRC2 warns VANILLA_RECIPES_TOO_LARGE");
+
+            checkEq(HostCoreRuntime.Mrc2PublishResult.REJECTED,
+                srvRt.publishVanillaRecipesMrc2Status(new byte[0]),
+                "i998: empty encoder-cap sentinel rejected");
+            checkEq(cfgCallsBefore, srvBackend.setConfigCalls.get(), "i998: empty MRC2 skips setConfig");
+            checkEq(tooLargeBefore + 2L, countDiagCode(srvRt, "VANILLA_RECIPES_TOO_LARGE"),
+                "i998: empty MRC2 warns VANILLA_RECIPES_TOO_LARGE");
+
+            checkEq(HostCoreRuntime.Mrc2PublishResult.REJECTED,
+                srvRt.publishVanillaRecipesMrc2Status(null),
+                "i998: null MRC2 rejected");
+            checkEq(HostCoreRuntime.Mrc2PublishResult.REJECTED,
+                srvRt.publishVanillaRecipesMrc2Status(new byte[71]),
+                "i998: truncated 71 B MRC2 rejected");
+            checkEq(cfgCallsBefore, srvBackend.setConfigCalls.get(), "i998: invalid MRC2 skips setConfig");
+            checkEq(invalidBefore + 2L, countDiagCode(srvRt, "VANILLA_RECIPES_INVALID"),
+                "i998: invalid MRC2 warns VANILLA_RECIPES_INVALID");
+
+            srvBackend.rejectConfigKey = HostCoreRuntime.CFG_VANILLA_RECIPES_MRC2_HEX;
+            try {
+                srvBackend.rejectConfigRc = -8; // RT_ERR_REENTRANT
+                checkEq(HostCoreRuntime.Mrc2PublishResult.RETRY,
+                    srvRt.publishVanillaRecipesMrc2Status(mrc2),
+                    "i998: RT_ERR_REENTRANT returns RETRY");
+                check(!srvRt.publishVanillaRecipesMrc2(mrc2), "i998: boolean wrapper returns false on RETRY");
+                srvBackend.rejectConfigRc = -1;
+                checkEq(HostCoreRuntime.Mrc2PublishResult.REJECTED,
+                    srvRt.publishVanillaRecipesMrc2Status(mrc2),
+                    "i998: native rc=-1 returns REJECTED");
+                srvBackend.rejectConfigRc = -2;
+                checkEq(HostCoreRuntime.Mrc2PublishResult.REJECTED,
+                    srvRt.publishVanillaRecipesMrc2Status(mrc2),
+                    "i998: native rc=-2 returns REJECTED");
+            } finally {
+                srvBackend.rejectConfigKey = null;
+            }
+            checkEq(HostCoreRuntime.Mrc2PublishResult.PUBLISHED,
+                srvRt.publishVanillaRecipesMrc2Status(mrc2),
+                "i998: publish succeeds once backend stops rejecting");
+
+            // Unbound backend returns RETRY; mid-dispatch returns RETRY without calling setConfig.
+            HostCoreRuntime unboundRt = new HostCoreRuntime(
+                NativeBackend.create(), tmp.resolve("i998-unbound"), HostAbi.MC_26_4_1, true, false, true);
+            try {
+                checkEq(HostCoreRuntime.Mrc2PublishResult.RETRY,
+                    unboundRt.publishVanillaRecipesMrc2Status(mrc2),
+                    "i998: unbound backend returns RETRY");
+            } finally {
+                unboundRt.shutdown();
+            }
+            MockBackend dispBe = new MockBackend();
+            dispBe.hooksMask = HostAbi.HOOK_COMMAND_EXEC;
+            HostCoreRuntime dispRt = new HostCoreRuntime(
+                dispBe, tmp.resolve("i998-disp"), HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(dispRt.init(0L), "i998: dispRt init");
+                HostCoreRuntime.Mrc2PublishResult[] inDisp = new HostCoreRuntime.Mrc2PublishResult[1];
+                int[] inDispCalls = new int[1];
+                dispBe.onDispatchHook = (fa, hb) -> {
+                    if (hb == HostAbi.HOOK_COMMAND_EXEC) {
+                        int before = dispBe.setConfigCalls.get();
+                        inDisp[0] = dispRt.publishVanillaRecipesMrc2Status(mrc2);
+                        inDispCalls[0] = dispBe.setConfigCalls.get() - before;
+                    }
+                    return 0;
+                };
+                dispRt.dispatchCommandExec(1L, 4, "probe");
+                checkEq(HostCoreRuntime.Mrc2PublishResult.RETRY, inDisp[0],
+                    "i998: mid-dispatch publish returns RETRY");
+                checkEq(0, inDispCalls[0], "i998: mid-dispatch publish skips setConfig");
+            } finally {
+                dispRt.shutdown();
+            }
         } finally {
             srvRt.shutdown();
         }
+        checkEq(HostCoreRuntime.Mrc2PublishResult.REJECTED,
+            srvRt.publishVanillaRecipesMrc2Status(new byte[72]),
+            "i998: post-shutdown publish returns REJECTED");
         checkEq(0L, srvRt.redstoneMirrorRingAddress(), "redstone mirror ring cleared on shutdown");
         checkEq(0L, srvRt.redstoneActionRingAddress(), "redstone action ring cleared on shutdown");
     }

@@ -7649,6 +7649,94 @@ test "w8_rt_vanilla_catalog_vcat_hex_and_font_reload" {
     }
 }
 
+test "i998_rt_vanilla_recipes_mrc2_hex_cap" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        {
+            rt_shutdown()
+            assert MAX_MC_FONT_CFG_VAL_BYTES == 5_242_880u64
+            assert MAX_VANILLA_RECIPES_CFG_VAL_BYTES == 33_554_432u64
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+
+            // Accept a > 5 MiB hex MRC2 payload (2,658,884 raw bytes == 5,317,768 hex bytes, #998).
+            let mrc2_hex_len: u64 = 2_658_884u64 * 2u64
+            assert mrc2_hex_len > MAX_MC_FONT_CFG_VAL_BYTES
+            let big_mrc2: Vec<u8> = Vec.filled<u8>(mrc2_hex_len, 'a')
+            let big_mrc2_str: str = bytes_to_str(big_mrc2.view_of())
+            assert test_set_cfg(0u64, "ui.vanilla_recipes_mrc2_hex", big_mrc2_str) == 0i32
+
+            let bh: u64 = bridge_handle()
+            let uh: u64 = ui_handle()
+            let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+            match b0.config.get_view("ui.vanilla_recipes_mrc2_hex") {
+                .Some(stored) => assert stored.len() == mrc2_hex_len,
+                .None => assert false,
+            }
+            rt_slot_put<HostBridge>(bh, move b0)
+
+            // OP_CORE_CFG_GET_STR serves the full > 5 MiB hex payload with a 5-byte tag/len header.
+            let req: Vec<u8> = marrow.encode_str_pair_req("ui.vanilla_recipes_mrc2_hex", "")
+            let req_ptr: u64 = test_alloc_copy(req.view_of())
+            defer RtC.mrt_free(req_ptr)
+            let need: u64 = 5u64 + mrc2_hex_len
+            let out_ptr: u64 = RtC.mrt_alloc_zero(need)
+            defer RtC.mrt_free(out_ptr)
+            assert out_ptr != 0u64
+            let rc_small: i32 = svc_dispatch_with_handles(
+                abi_vtable.SVC_CORE,
+                abi_vtable.SVC_ALL_MASK,
+                BMOD_SLOT_FLAG_ACTIVE,
+                0u64,
+                0u32,
+                marrow.OP_CORE_CFG_GET_STR,
+                req_ptr,
+                req.len().to_u32(),
+                out_ptr,
+                (need - 1u64).to_u32(),
+                uh,
+                bh,
+            )
+            assert rc_small == abi_vtable.SVC_ERR_TOO_SMALL
+            let rc_ok: i32 = svc_dispatch_with_handles(
+                abi_vtable.SVC_CORE,
+                abi_vtable.SVC_ALL_MASK,
+                BMOD_SLOT_FLAG_ACTIVE,
+                0u64,
+                0u32,
+                marrow.OP_CORE_CFG_GET_STR,
+                req_ptr,
+                req.len().to_u32(),
+                out_ptr,
+                need.to_u32(),
+                uh,
+                bh,
+            )
+            assert rc_ok == need.to_i32()
+
+            // Clearing on server stop stores an empty value.
+            assert test_set_cfg(0u64, "ui.vanilla_recipes_mrc2_hex", "") == 0i32
+            let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b1.config.lookup("ui.vanilla_recipes_mrc2_hex") == .Some("")
+            let _rm: Option<str> = b1.config.remove("ui.vanilla_recipes_mrc2_hex")
+            rt_slot_put<HostBridge>(bh, move b1)
+
+            // Reject > 32 MiB hex MRC2 before reading; MTAG and VCAT keep their 5 MiB hex cap.
+            let dummy_ptr: u64 = test_alloc_copy("aa")
+            defer RtC.mrt_free(dummy_ptr)
+            let k_mrc2: u64 = test_alloc_copy("ui.vanilla_recipes_mrc2_hex")
+            defer RtC.mrt_free(k_mrc2)
+            assert rt_set_config(0u64, k_mrc2, 27u64, dummy_ptr, MAX_VANILLA_RECIPES_CFG_VAL_BYTES + 1u64) == -1i32
+            let k_mtag: u64 = test_alloc_copy("ui.vanilla_tags_mtag_hex")
+            defer RtC.mrt_free(k_mtag)
+            assert rt_set_config(0u64, k_mtag, 24u64, dummy_ptr, MAX_MC_FONT_CFG_VAL_BYTES + 1u64) == -1i32
+            let k_vcat: u64 = test_alloc_copy("ui.vanilla_catalog_vcat_hex")
+            defer RtC.mrt_free(k_vcat)
+            assert rt_set_config(0u64, k_vcat, 27u64, dummy_ptr, MAX_MC_FONT_CFG_VAL_BYTES + 1u64) == -1i32
+
+            rt_shutdown()
+        }
+    }
+}
+
 test "w8_rt_bloodstream_autoscan_query_shader_state_and_tight_aabb" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
         {

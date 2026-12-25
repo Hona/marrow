@@ -2398,6 +2398,91 @@ test "bmod_call_dyn_retry_rejects_oob_and_honors_short_rc" {
     assert ok2
 }
 
+priv struct DynCapProbeState {
+    priv min_cap: u64
+    priv max_seen: u64
+    priv reply: Vec<u8>
+}
+
+priv layer DynCapProbeInvoker(state: std.sync.Shared<std.sync.Mutex<DynCapProbeState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _in_bytes: [u8], mut out: [u8]) -> i32 {
+        let cap: u64 = out.len()
+        let (need, rep): (u64, Vec<u8>) = std.sync.Shared.with_mutex<DynCapProbeState, (u64, Vec<u8>)>(
+            state,
+            |mut st: DynCapProbeState| -> (u64, Vec<u8>) {
+                if cap > st.max_seen {
+                    st.max_seen = cap
+                }
+                (st.min_cap, copy_slice_to_vec(st.reply.view_of()))
+            },
+        )
+        if cap < need {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let n: u64 = copy_bytes_into(rep.view_of(), mut out)
+        n.to_i32()
+    }
+}
+
+test "i998_bmod_core_cfg_get_str_grows_to_32mib_plus_header" {
+    assert BMOD_MAX_RESP_BYTES == 16u64 * 1024u64 * 1024u64
+    assert BMOD_MAX_CORE_CFG_RESP_BYTES == (32u64 * 1024u64 * 1024u64) + 5u64
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+
+    // Core.cfg_get_str grows past BMOD_MAX_RESP_BYTES (16 MiB) up to BMOD_MAX_CORE_CFG_RESP_BYTES (32 MiB + 5).
+    let ok_rep: Vec<u8> = encode_opt_str_resp(.Some("mrc2_ok"))
+    let s_core = std.sync.Shared.new_mutex<DynCapProbeState>(DynCapProbeState {
+        min_cap: BMOD_MAX_CORE_CFG_RESP_BYTES
+        max_seen: 0u64
+        reply: move ok_rep
+    })
+    defer std.sync.Shared.release_mutex(move s_core)
+    provide { marrow.VtableInvoker = DynCapProbeInvoker(s_core) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.cfg_get_str("ui.vanilla_recipes_mrc2_hex", "fb") == "mrc2_ok"
+        }
+    }
+    let core_max: u64 = std.sync.Shared.with_mutex<DynCapProbeState, u64>(s_core, |mut st: DynCapProbeState| -> u64 {
+        st.max_seen
+    })
+    assert core_max == BMOD_MAX_CORE_CFG_RESP_BYTES
+
+    // Core.cfg_get_str stops at BMOD_MAX_CORE_CFG_RESP_BYTES and returns fallback when larger.
+    let s_over = std.sync.Shared.new_mutex<DynCapProbeState>(DynCapProbeState {
+        min_cap: BMOD_MAX_CORE_CFG_RESP_BYTES + 1u64
+        max_seen: 0u64
+        reply: encode_opt_str_resp(.Some("too_big"))
+    })
+    defer std.sync.Shared.release_mutex(move s_over)
+    provide { marrow.VtableInvoker = DynCapProbeInvoker(s_over) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.cfg_get_str("ui.vanilla_recipes_mrc2_hex", "fb_over") == "fb_over"
+        }
+    }
+    let over_max: u64 = std.sync.Shared.with_mutex<DynCapProbeState, u64>(s_over, |mut st: DynCapProbeState| -> u64 {
+        st.max_seen
+    })
+    assert over_max == BMOD_MAX_CORE_CFG_RESP_BYTES
+
+    // Save.cfg_get remains bounded at BMOD_MAX_RESP_BYTES (16 MiB).
+    let s_save = std.sync.Shared.new_mutex<DynCapProbeState>(DynCapProbeState {
+        min_cap: BMOD_MAX_RESP_BYTES + 1u64
+        max_seen: 0u64
+        reply: encode_opt_str_resp(.Some("too_big"))
+    })
+    defer std.sync.Shared.release_mutex(move s_save)
+    provide { marrow.VtableInvoker = DynCapProbeInvoker(s_save) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            assert Save.cfg_get("k", "fb_save") == "fb_save"
+        }
+    }
+    let save_max: u64 = std.sync.Shared.with_mutex<DynCapProbeState, u64>(s_save, |mut st: DynCapProbeState| -> u64 {
+        st.max_seen
+    })
+    assert save_max == BMOD_MAX_RESP_BYTES
+}
+
 priv fn make_read_i64_reply(total: i64, copied: u32, payload: [u8]) -> Vec<u8> {
     let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + payload.len())
     w.push_i64_le(total)

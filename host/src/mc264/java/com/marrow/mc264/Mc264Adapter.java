@@ -1418,7 +1418,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         resetClientBlockAcksAndPublish(null);
         clientBlockAcks.resetAll();
         worldIdentity.clear(runtime);
-        lastRecipesManager = null;
+        resetRecipesPublishState();
         resetVcatPublishState();
         synchronized (blockFactsPublishLock) {
             publishedBlockFactsStates = -1;
@@ -7212,7 +7212,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastToolsServer = null;
         lastToolsClientLevel = null;
         lastServerResourceManager = null;
-        lastRecipesManager = null;
+        resetRecipesPublishState();
         resetVcatPublishState();
         synchronized (blockFactsPublishLock) {
             publishedBlockFactsStates = -1;
@@ -13650,8 +13650,52 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    void resetRecipesPublishState() {
+        lastRecipesManager = null;
+    }
+
+    /**
+     * Builds and publishes the {@code MRC2} recipe graph once per {@code RecipeManager} generation.
+     * Latches both {@link HostCoreRuntime.Mrc2PublishResult#PUBLISHED} and permanent
+     * {@link HostCoreRuntime.Mrc2PublishResult#REJECTED} outcomes so an oversized or refused graph
+     * is not rebuilt on every server tick, while leaving transient
+     * {@link HostCoreRuntime.Mrc2PublishResult#RETRY} (and {@code null} builds before recipes are
+     * ready) unlatched for a later tick.
+     */
+    HostCoreRuntime.Mrc2PublishResult publishVanillaRecipesForManager(
+        Object rm,
+        int vcatBytes,
+        java.util.function.Supplier<byte[]> builder,
+        java.util.function.Function<byte[], HostCoreRuntime.Mrc2PublishResult> publisher
+    ) {
+        if (rm == null || builder == null || publisher == null || rm == lastRecipesManager) {
+            return null;
+        }
+        byte[] mrc2 = builder.get();
+        if (mrc2 == null) {
+            return HostCoreRuntime.Mrc2PublishResult.RETRY;
+        }
+        HostCoreRuntime.Mrc2PublishResult result = publisher.apply(mrc2);
+        if (result == HostCoreRuntime.Mrc2PublishResult.PUBLISHED) {
+            lastRecipesManager = rm;
+            runtime.diagnostics().info(
+                "VANILLA_CATALOG_OK",
+                "Published VCAT=" + vcatBytes + " B, MRC2=" + mrc2.length + " B"
+            );
+        } else if (result == HostCoreRuntime.Mrc2PublishResult.REJECTED) {
+            lastRecipesManager = rm;
+            runtime.diagnostics().warn(
+                "VANILLA_RECIPES_SKIPPED",
+                "Published VCAT=" + vcatBytes + " B; skipped MRC2 (" + mrc2.length
+                    + " B) for this RecipeManager until next reload"
+            );
+        }
+        return result;
+    }
+
     private void publishVanillaCatalogAndRecipesIfNeeded(MinecraftServer srv) {
-        if (srv == null || !runtime.isInitialized()) {
+        if (srv == null || !runtime.isInitialized()
+            || runtime.isInNativeDispatch() || runtime.isInHostCall()) {
             return;
         }
         Object rm = srv.getRecipeManager();
@@ -13668,14 +13712,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (built == null || !publishServerVcat(built, resetEpoch)) {
             return;
         }
-        byte[] mrc2 = Mc264VanillaCatalog.buildMrc2(srv, HostAbi.MC_26_4_1);
-        if (mrc2 != null && runtime.publishVanillaRecipesMrc2(mrc2)) {
-            lastRecipesManager = rm;
-            runtime.diagnostics().info(
-                "VANILLA_CATALOG_OK",
-                "Published VCAT=" + built.bytes().length + " B, MRC2=" + mrc2.length + " B"
-            );
-        }
+        publishVanillaRecipesForManager(
+            rm,
+            built.bytes().length,
+            () -> Mc264VanillaCatalog.buildMrc2(srv, HostAbi.MC_26_4_1),
+            runtime::publishVanillaRecipesMrc2Status
+        );
     }
 
     private void syncWatchedRedstone() {
@@ -13840,7 +13882,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         ad.lastTagsServer = null;
                         Mc264CollisionPolicy.onTagsUpdated();
                         ad.lastToolsServer = null;
-                        ad.lastRecipesManager = null;
+                        ad.resetRecipesPublishState();
                         // Keep the existing tab snapshot so Server thread does not regress VCAT
                         // tabs to empty while prompting Render thread to refresh once post-reload.
                         ad.clientVcatPublished = false;
@@ -14096,7 +14138,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.hadPublishedWorldProbe = false;
             ad.lastTagsServer = null;
             ad.lastToolsServer = null;
-            ad.lastRecipesManager = null;
+            ad.resetRecipesPublishState();
             if (ad.runtime.isDedicatedServer()) {
                 ad.resetVcatPublishState();
             }
