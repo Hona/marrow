@@ -143,3 +143,664 @@ test "screen_bridge local screen stack pushes during OPEN_CONFIG, pops on close,
         assert !b.marrow_screen_open && b.active_screen_id == 0u32
     }
 }
+
+priv struct SbtPopState {
+    pub child_slot: u32
+    pub parent_slot: u32
+    pub child_screen_id: u32
+    pub parent_screen_id: u32
+    pub parent_checks_suspended: bool
+    pub parent_focus_on_resume: bool
+    pub child_draws: u32
+    pub child_done_clicks: u32
+    pub parent_draws: u32
+    pub parent_suspended_skips: u32
+    pub parent_done_clicks: u32
+    pub parent_done_right_clicks: u32
+    pub parent_done_double_clicks: u32
+    pub parent_done_held_on_pop: bool
+    pub parent_done_focused: bool
+    pub child_popped_this_frame: bool
+}
+
+priv layer SbtPopDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH || a1 != wire.HOOK_HUD_2D {
+            return 0i64
+        }
+        let st_bx: std.Box<SbtPopState> = rt_box_take<SbtPopState>(sh)
+        let st_sl: [SbtPopState] = std.Box.view_of_mut<SbtPopState>(mut st_bx)
+        let child_slot: u32 = st_sl[0u64].child_slot
+        let parent_slot: u32 = st_sl[0u64].parent_slot
+        let child_sid: u32 = st_sl[0u64].child_screen_id
+        let parent_sid: u32 = st_sl[0u64].parent_screen_id
+        let check_susp: bool = st_sl[0u64].parent_checks_suspended
+        let focus_on_resume: bool = st_sl[0u64].parent_focus_on_resume
+        let popped_now: bool = st_sl[0u64].child_popped_this_frame
+        rt_box_put<SbtPopState>(sh, move st_bx)
+
+        if slot != child_slot && slot != parent_slot {
+            return 0i64
+        }
+        // Overlapping Done buttons at 640x360 GUI space (1280x720 at gui_scale 2);
+        // gui=(422, 336) sits inside both rects.
+        let child_done_r: marrow.Rect = marrow.Rect { x: 350.0f32, y: 326.0f32, w: 144.0f32, h: 20.0f32 }
+        let parent_done_r: marrow.Rect = marrow.Rect { x: 324.0f32, y: 333.0f32, w: 150.0f32, h: 20.0f32 }
+        let vctx: marrow.VtableCallCtx = lt_mock_vctx(slot, abi_vtable.SVC_ALL_MASK)
+        let in_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+
+        if slot == child_slot {
+            let (drew, clicked): (bool, bool) = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+                provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                    if marrow.Ui.gui_screen_id() != child_sid || marrow.Ui.is_screen_suspended() {
+                        (false, false)
+                    } else {
+                        let ev: marrow.Interaction = marrow.Ui.sense("btn.done", marrow.UiRole.Button, "Done", child_done_r)
+                        let fired: bool = ev.clicked || ev.right_clicked
+                        if fired {
+                            let _ = marrow.Ui.close_local_screen()
+                        }
+                        (true, fired)
+                    }
+                }
+            }
+            let st2_bx: std.Box<SbtPopState> = rt_box_take<SbtPopState>(sh)
+            let st2_sl: [SbtPopState] = std.Box.view_of_mut<SbtPopState>(mut st2_bx)
+            if drew { st2_sl[0u64].child_draws += 1u32 }
+            if clicked {
+                st2_sl[0u64].child_done_clicks += 1u32
+                st2_sl[0u64].child_popped_this_frame = true
+            }
+            rt_box_put<SbtPopState>(sh, move st2_bx)
+            return 0i64
+        }
+
+        let (drew, skipped_susp, ev_opt): (bool, bool, Option<marrow.Interaction>) = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                if marrow.Ui.gui_screen_id() != parent_sid {
+                    (false, false, .None)
+                } else if check_susp && marrow.Ui.is_screen_suspended() {
+                    (false, true, .None)
+                } else {
+                    if focus_on_resume {
+                        marrow.Ui.set_focus(prim.id_hash_full("mod:parent/mods.done"))
+                    }
+                    let ev: marrow.Interaction = marrow.Ui.sense("mods.done", marrow.UiRole.Button, "Done", parent_done_r)
+                    if ev.clicked {
+                        let _ = marrow.Ui.close_local_screen()
+                    }
+                    (true, false, .Some(ev))
+                }
+            }
+        }
+        let st3_bx: std.Box<SbtPopState> = rt_box_take<SbtPopState>(sh)
+        let st3_sl: [SbtPopState] = std.Box.view_of_mut<SbtPopState>(mut st3_bx)
+        if skipped_susp { st3_sl[0u64].parent_suspended_skips += 1u32 }
+        if drew {
+            st3_sl[0u64].parent_draws += 1u32
+            if focus_on_resume {
+                st3_sl[0u64].parent_focus_on_resume = false
+            }
+        }
+        if ev_opt is .Some(ev) {
+            if ev.clicked { st3_sl[0u64].parent_done_clicks += 1u32 }
+            if ev.right_clicked { st3_sl[0u64].parent_done_right_clicks += 1u32 }
+            if ev.double_clicked { st3_sl[0u64].parent_done_double_clicks += 1u32 }
+            if popped_now && ev.held { st3_sl[0u64].parent_done_held_on_pop = true }
+            st3_sl[0u64].parent_done_focused = ev.focused
+        }
+        rt_box_put<SbtPopState>(sh, move st3_bx)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn sbt_drain_close_screen_cmds(cc: u64) -> u32 needs { sys.SysC } {
+    let buf: [u8; 256] = [0u8; 256]
+    let closes: u32 = 0u32
+    while dual_ring_cmd_pop(cc, mut buf) is .Some((op, fl, _len)) {
+        if op == wire.CMD_OPEN_SCREEN && fl == 0u16 {
+            closes += 1u32
+        }
+    }
+    closes
+}
+
+priv fn sbt_call_is_suspended(slot: u32, uh: u64, bh: u64, out_addr: u64) -> bool needs { sys.SysC } {
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_UI,
+        abi_vtable.SVC_BIT_UI,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_UI_IS_SCREEN_SUSPENDED,
+        0u64,
+        0u32,
+        out_addr,
+        4u32,
+        uh,
+        bh,
+    )
+    assert rc == 1i32
+    let b: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_copy(out_addr, mut b)
+    b[0u64] != 0u8
+}
+
+priv fn sbt_run_pop_click_case(
+    child_first: bool,
+    parent_checks_suspended: bool,
+) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+    let se: u64 = test_glue_alloc_dual_ring(4096u64)
+    let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+    let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+    let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+    let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+    defer RtC.mrt_free(ce)
+    defer RtC.mrt_free(se)
+    defer RtC.mrt_free(cc)
+    defer RtC.mrt_free(sc)
+    defer RtC.mrt_free(dg)
+    defer RtC.mrt_free(f_addr)
+
+    uit_init_dual_frame(f_addr, ce, se, cc, sc, dg)
+    raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+    rt_shutdown()
+    assert test_set_cfg(0u64, "game_dir", "") == 0i32
+    assert rt_init(f_addr, 0u64) == 0i32
+    defer rt_shutdown()
+
+    let s1: u32 = BUILTIN_MOD_COUNT + 1u32
+    let s2: u32 = BUILTIN_MOD_COUNT + 2u32
+    let child_slot: u32 = if child_first { s1 } else { s2 }
+    let parent_slot: u32 = if child_first { s2 } else { s1 }
+    RtC.mrt_slot_caps_set(s1, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+    RtC.mrt_slot_caps_set(s2, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+    defer RtC.mrt_slot_caps_set(s1, 0u64, 0u32)
+    defer RtC.mrt_slot_caps_set(s2, 0u64, 0u32)
+
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let bh: u64 = bridge_handle()
+    let uh: u64 = ui_handle()
+    {
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        let hooks: u64 = wire.HOOK_HUD_2D | wire.HOOK_INPUT
+        uit_mount_named_mod(mut c0, mut b0, child_slot, "child", hooks)
+        uit_mount_named_mod(mut c0, mut b0, parent_slot, "parent", hooks)
+        sync_mod_tables(mut c0, mut b0)
+        // Push parent (100) and open child (200) on top.
+        b0.active_screen_id = 100u32
+        b0.marrow_screen_open = true
+        b0.marrow_screen_host_acked = true
+        b0.screen_open = true
+        b0.screen_meta.active_screen_owner = parent_slot
+        b0.screen_meta.has_vanilla_parent = true
+        b0.screen_meta.in_open_config = true
+        b0.screen_meta.open_config_opened = false
+        assert rtw_open_local_screen_ex(mut b0, child_slot, 200u16, 0u32)
+        b0.screen_meta.in_open_config = false
+        b0.screen_meta.clear_focus_pending = false
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+    }
+    let _ = sbt_drain_close_screen_cmds(cc)
+
+    let sh: u64 = rt_slot_new_local<SbtPopState>(SbtPopState {
+        child_slot: child_slot,
+        parent_slot: parent_slot,
+        child_screen_id: 200u32,
+        parent_screen_id: 100u32,
+        parent_checks_suspended: parent_checks_suspended,
+        parent_focus_on_resume: false,
+        child_draws: 0u32,
+        child_done_clicks: 0u32,
+        parent_draws: 0u32,
+        parent_suspended_skips: 0u32,
+        parent_done_clicks: 0u32,
+        parent_done_right_clicks: 0u32,
+        parent_done_double_clicks: 0u32,
+        parent_done_held_on_pop: false,
+        parent_done_focused: false,
+        child_popped_this_frame: false,
+    })
+    defer {
+        let _d: bool = rt_slot_try_drop<SbtPopState>(sh)
+    }
+
+    provide { SbtPopDyn(sh) } {
+        // 1. Initial frame renders only child.
+        let _h0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        {
+            let st: SbtPopState = rt_slot_take<SbtPopState>(sh)
+            assert st.child_draws == 1u32 && st.parent_draws == 0u32
+            rt_slot_put<SbtPopState>(sh, move st)
+        }
+
+        // 2. Click overlapping Done at gui=(422, 336) -> fb=(844, 672) at gui_scale 2.
+        raw_write_f32(f_addr + wire.HF_MOUSE_X, 844.0f32)
+        raw_write_f32(f_addr + wire.HF_MOUSE_Y, 672.0f32)
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 1u32)
+        uit_push_mouse_btn(ce, 0i32, 1i32)
+        let _in1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        let _h1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+
+        // Only child closed; parent remains open and did not consume the click.
+        assert sbt_drain_close_screen_cmds(cc) == 0u32
+        {
+            let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b1.marrow_screen_open && b1.screen_open
+            assert b1.active_screen_id == 100u32
+            assert b1.screen_meta.active_screen_owner == parent_slot
+            assert b1.screen_meta.stack.is_empty()
+            assert !b1.screen_meta.clear_focus_pending
+            assert !b1.screen_meta.pop_suspend_pending
+            rt_slot_put<HostBridge>(bh, move b1)
+        }
+        assert uit_ctx_focused_id(uh) == ""
+        assert uit_core_focus_slot(ch) == NO_ACTIVE_MOD_SLOT
+        {
+            let st: SbtPopState = rt_slot_take<SbtPopState>(sh)
+            assert st.child_done_clicks == 1u32
+            assert st.parent_done_clicks == 0u32
+            assert st.parent_done_right_clicks == 0u32
+            assert st.parent_done_double_clicks == 0u32
+            assert !st.parent_done_held_on_pop
+            if child_first && parent_checks_suspended {
+                assert st.parent_draws == 0u32 && st.parent_suspended_skips == 1u32
+            } else if child_first {
+                assert st.parent_draws == 1u32
+            } else {
+                assert st.parent_draws == 0u32
+            }
+            st.child_popped_this_frame = false
+            st.parent_draws = 0u32
+            st.parent_suspended_skips = 0u32
+            rt_slot_put<SbtPopState>(sh, move st)
+        }
+
+        // 3. Next frame while primary button is still held: parent resumes cleanly without firing Done.
+        let _h2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        assert sbt_drain_close_screen_cmds(cc) == 0u32
+        {
+            let st: SbtPopState = rt_slot_take<SbtPopState>(sh)
+            assert st.parent_draws == 1u32 && st.parent_suspended_skips == 0u32
+            assert st.parent_done_clicks == 0u32
+            rt_slot_put<SbtPopState>(sh, move st)
+        }
+
+        // 4. Release button: still no click-through.
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 0u32)
+        uit_push_mouse_btn(ce, 0i32, 0i32)
+        let _in_up: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        let _h3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        assert sbt_drain_close_screen_cmds(cc) == 0u32
+
+        // 5. Fresh click at gui=(422, 336) now closes the parent screen normally.
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 1u32)
+        uit_push_mouse_btn(ce, 0i32, 1i32)
+        let _in2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        let _h4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        let _e4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        assert sbt_drain_close_screen_cmds(cc) == 1u32
+        {
+            let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert !b2.marrow_screen_open && b2.active_screen_id == 0u32
+            rt_slot_put<HostBridge>(bh, move b2)
+            let st: SbtPopState = rt_slot_take<SbtPopState>(sh)
+            assert st.parent_done_clicks == 1u32
+            rt_slot_put<SbtPopState>(sh, move st)
+        }
+    }
+}
+
+test "screen_bridge HOOK_HUD_2D stack pop prevents same-frame click-through and parent overdraw" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Lower-slot child popping to higher-slot parent that checks is_screen_suspended().
+        sbt_run_pop_click_case(true, true)
+        // Lower-slot child popping to higher-slot parent that only checks gui_screen_id().
+        sbt_run_pop_click_case(true, false)
+        // Reverse slot order stays symmetric.
+        sbt_run_pop_click_case(false, true)
+    }
+}
+
+test "screen_bridge HOOK_HUD_2D stack pop blocks right-click and Enter/Tab bleed and Escape clears pending" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+        let se: u64 = test_glue_alloc_dual_ring(4096u64)
+        let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+
+        uit_init_dual_frame(f_addr, ce, se, cc, sc, dg)
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let child_slot: u32 = BUILTIN_MOD_COUNT + 1u32
+        let parent_slot: u32 = BUILTIN_MOD_COUNT + 2u32
+        RtC.mrt_slot_caps_set(child_slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(parent_slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(child_slot, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(parent_slot, 0u64, 0u32)
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        {
+            let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+            let hooks: u64 = wire.HOOK_HUD_2D | wire.HOOK_INPUT
+            uit_mount_named_mod(mut c0, mut b0, child_slot, "child", hooks)
+            uit_mount_named_mod(mut c0, mut b0, parent_slot, "parent", hooks)
+            sync_mod_tables(mut c0, mut b0)
+            b0.active_screen_id = 100u32
+            b0.marrow_screen_open = true
+            b0.marrow_screen_host_acked = true
+            b0.screen_open = true
+            b0.screen_meta.active_screen_owner = parent_slot
+            b0.screen_meta.in_open_config = true
+            b0.screen_meta.open_config_opened = false
+            assert rtw_open_local_screen_ex(mut b0, child_slot, 200u16, 0u32)
+            b0.screen_meta.in_open_config = false
+            b0.screen_meta.clear_focus_pending = false
+            rt_slot_put<HostBridge>(bh, move b0)
+            rt_slot_put<RuntimeCore>(ch, move c0)
+        }
+
+        let sh: u64 = rt_slot_new_local<SbtPopState>(SbtPopState {
+            child_slot: child_slot,
+            parent_slot: parent_slot,
+            child_screen_id: 200u32,
+            parent_screen_id: 100u32,
+            parent_checks_suspended: false,
+            parent_focus_on_resume: false,
+            child_draws: 0u32,
+            child_done_clicks: 0u32,
+            parent_draws: 0u32,
+            parent_suspended_skips: 0u32,
+            parent_done_clicks: 0u32,
+            parent_done_right_clicks: 0u32,
+            parent_done_double_clicks: 0u32,
+            parent_done_held_on_pop: false,
+            parent_done_focused: false,
+            child_popped_this_frame: false,
+        })
+        defer {
+            let _d: bool = rt_slot_try_drop<SbtPopState>(sh)
+        }
+
+        provide { SbtPopDyn(sh) } {
+            // (a) Right-click pop does not leak right_clicked into parent on the same frame.
+            raw_write_f32(f_addr + wire.HF_MOUSE_X, 844.0f32)
+            raw_write_f32(f_addr + wire.HF_MOUSE_Y, 672.0f32)
+            raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 2u32)
+            uit_push_mouse_btn(ce, 1i32, 1i32)
+            let _ir: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _hr: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _er: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 0u32)
+            uit_push_mouse_btn(ce, 1i32, 0i32)
+            let _iru: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            {
+                let st: SbtPopState = rt_slot_take<SbtPopState>(sh)
+                assert st.child_done_clicks == 1u32
+                assert st.parent_done_right_clicks == 0u32 && st.parent_done_clicks == 0u32
+                st.child_popped_this_frame = false
+                rt_slot_put<SbtPopState>(sh, move st)
+            }
+
+            // (b) Re-push child, focus child Done with Tab, then press Enter + trailing Tab in one frame.
+            {
+                let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+                b1.screen_meta.in_open_config = true
+                b1.screen_meta.open_config_opened = false
+                assert rtw_open_local_screen_ex(mut b1, child_slot, 200u16, 0u32)
+                b1.screen_meta.in_open_config = false
+                b1.screen_meta.clear_focus_pending = false
+                rt_slot_put<HostBridge>(bh, move b1)
+            }
+            uit_push_key(ce, marrow.KEY_TAB, 1i32, 0u8)
+            let _it: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _ht: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _et: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            assert uit_ctx_focused_id(uh) == "mod:child/btn.done"
+
+            uit_push_key(ce, marrow.KEY_ENTER, 1i32, 0u8)
+            uit_push_key(ce, marrow.KEY_TAB, 1i32, 0u8)
+            let _ie: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _he: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _ee: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            assert uit_ctx_focused_id(uh) == ""
+            {
+                let st: SbtPopState = rt_slot_take<SbtPopState>(sh)
+                assert st.child_done_clicks == 2u32
+                assert st.parent_done_clicks == 0u32
+                assert !st.parent_done_focused
+                st.child_popped_this_frame = false
+                rt_slot_put<SbtPopState>(sh, move st)
+            }
+
+            // Next frame Tab cleanly focuses parent's Done button (#655).
+            uit_push_key(ce, marrow.KEY_TAB, 1i32, 0u8)
+            let _it2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _ht2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _et2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            assert uit_ctx_focused_id(uh) == "mod:parent/mods.done"
+
+            // (c) Re-push child and pop with Escape: no pop_suspend_pending, no stale clear_focus_pending.
+            {
+                let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+                b2.screen_meta.in_open_config = true
+                b2.screen_meta.open_config_opened = false
+                assert rtw_open_local_screen_ex(mut b2, child_slot, 200u16, 0u32)
+                b2.screen_meta.in_open_config = false
+                b2.screen_meta.clear_focus_pending = false
+                rt_slot_put<HostBridge>(bh, move b2)
+                let st: SbtPopState = rt_slot_take<SbtPopState>(sh)
+                st.parent_checks_suspended = true
+                st.parent_focus_on_resume = true
+                st.parent_draws = 0u32
+                st.parent_suspended_skips = 0u32
+                rt_slot_put<SbtPopState>(sh, move st)
+            }
+            uit_push_key(ce, marrow.KEY_ESCAPE, 1i32, 0u8)
+            let _iesc: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            {
+                let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+                assert b3.active_screen_id == 100u32
+                assert !b3.screen_meta.pop_suspend_pending
+                assert !b3.screen_meta.clear_focus_pending
+                rt_slot_put<HostBridge>(bh, move b3)
+            }
+            let _hesc: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _eesc: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            assert uit_ctx_focused_id(uh) == "mod:parent/mods.done"
+            {
+                let st: SbtPopState = rt_slot_take<SbtPopState>(sh)
+                assert st.parent_draws == 1u32 && st.parent_suspended_skips == 0u32
+                rt_slot_put<SbtPopState>(sh, move st)
+            }
+        }
+    }
+}
+
+test "screen_bridge OP_UI_CLOSE_LOCAL_SCREEN clears UiContext edges on pop and spares 0xFF01/0xFF02" {
+    provide { sys.SysC, RtC } {
+        let bh: u64 = rt_slot_new_local<HostBridge>(HostBridge.new())
+        let uh: u64 = rt_slot_new_local<ui.UiContext>(ui.UiContext.new())
+        let out_addr: u64 = RtC.mrt_alloc_zero(8u64)
+        defer RtC.mrt_free(out_addr)
+        defer {
+            let _du: bool = rt_slot_try_drop<ui.UiContext>(uh)
+            let _db: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+
+        let grandparent: u32 = 10u32
+        let parent: u32 = 11u32
+        let child: u32 = 12u32
+        let other: u32 = 13u32
+
+        // Build 3-deep stack: grandparent (100) -> parent (101) -> child (102).
+        {
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rtw_open_local_screen_ex(mut b, grandparent, 100u16, 0u32)
+            b.screen_meta.in_open_config = true
+            b.screen_meta.open_config_opened = false
+            assert rtw_open_local_screen_ex(mut b, parent, 101u16, 0u32)
+            b.screen_meta.open_config_opened = false
+            assert rtw_open_local_screen_ex(mut b, child, 102u16, 0u32)
+            b.screen_meta.in_open_config = false
+            b.screen_meta.clear_focus_pending = false
+            b.active_hook_id = rt_hook_arg_to_diag_id(wire.HOOK_HUD_2D)
+            b.pending_ui_focus_id = 0xCAFEu64
+            rt_slot_put<HostBridge>(bh, move b)
+        }
+        {
+            let ctx: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 422.0f32, 336.0f32, true, true, -3.0f32)
+            ui.set_owner_mod(mut ctx, "child")
+            ui.set_right_click(mut ctx, true)
+            ui.set_double_click(mut ctx, true)
+            ui.set_right_released(mut ctx, true)
+            ui.set_input_ext(mut ctx, 2.0f32, false, false)
+            ctx.mouse_released = true
+            ctx.active_id = "mod:child/slider"
+            ctx.drag_payload.active = true
+            let _ = ui.record_slot_click(mut ctx, "slot0", 1000u64)
+            ui.push_char_input(mut ctx, 0x61u32)
+            ui.push_key_input_ex(mut ctx, marrow.KEY_TAB, false)
+            ui.set_focus(mut ctx, prim.id_hash_full("mod:child/search"))
+            ctx.focused_id = "mod:child/search"
+            rt_slot_put<ui.UiContext>(uh, move ctx)
+        }
+
+        // Pop child -> parent mid-HOOK_HUD_2D via OP_UI_CLOSE_LOCAL_SCREEN.
+        let rc: i32 = svc_dispatch_with_handles(
+            abi_vtable.SVC_UI,
+            abi_vtable.SVC_BIT_UI,
+            BMOD_SLOT_FLAG_ACTIVE,
+            0u64,
+            child,
+            marrow.OP_UI_CLOSE_LOCAL_SCREEN,
+            0u64,
+            0u32,
+            out_addr,
+            4u32,
+            uh,
+            bh,
+        )
+        assert rc == 1i32
+        let ok_b: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(out_addr, mut ok_b)
+        assert ok_b[0u64] == 1u8
+
+        // All transient UiContext edges, drag, double-click, queues, and focus are cleared immediately.
+        {
+            let ctx: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            assert !ctx.mouse_clicked && !ctx.mouse_right_clicked
+            assert !ctx.mouse_double_clicked && !ctx.double_clicked
+            assert !ctx.mouse_released && !ctx.right_released && !ctx.mouse_down
+            assert ctx.scroll_x == 0.0f32 && ctx.scroll_y == 0.0f32
+            assert ctx.active_id == "" && !ctx.drag_payload.active
+            assert !ctx.double_click.armed
+            assert ctx.char_count == 0u16 && ctx.key_count == 0u8
+            assert ctx.focused_id == "" && ui.focused_id(ctx) == 0u64
+            // Next frame with button up does not synthesize a spurious mouse_released.
+            ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 422.0f32, 336.0f32, false, false, 0.0f32)
+            assert !ctx.mouse_released
+            rt_slot_put<ui.UiContext>(uh, move ctx)
+        }
+
+        // Only resumed parent and still-stacked grandparent report suspended.
+        assert sbt_call_is_suspended(parent, uh, bh, out_addr)
+        assert sbt_call_is_suspended(grandparent, uh, bh, out_addr)
+        assert !sbt_call_is_suspended(child, uh, bh, out_addr)
+        assert !sbt_call_is_suspended(other, uh, bh, out_addr)
+
+        // Popping outside HOOK_HUD_2D does not arm pop_suspend_pending; reset clears it.
+        {
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b.active_screen_id == 101u32
+            assert b.pending_ui_focus_id == 0u64
+            assert b.screen_meta.clear_focus_pending && b.screen_meta.pop_suspend_pending
+            b.screen_meta.pop_suspend_pending = false
+            b.active_hook_id = rt_hook_arg_to_diag_id(wire.HOOK_CLIENT_TICK)
+            assert rtw_close_local_screen(mut b)
+            assert b.active_screen_id == 100u32 && !b.screen_meta.pop_suspend_pending
+            b.screen_meta.pop_suspend_pending = true
+            rt_screen_stack_reset(mut b.screen_meta)
+            assert !b.screen_meta.pop_suspend_pending
+            b.active_screen_id = 0u32
+            b.marrow_screen_open = false
+            b.screen_open = false
+            b.screen_meta.clear_focus_pending = false
+            rt_slot_put<HostBridge>(bh, move b)
+        }
+
+        // Reserved built-in screens (0xFF01, 0xFF02) reject OP_UI_CLOSE_LOCAL_SCREEN without clearing clicks/focus.
+        let builtins: [u16; 2] = [SCREEN_WORKBENCH, SCREEN_TIMELINE]
+        let bi: u64 = 0u64
+        while bi < 2u64 {
+            {
+                let b: HostBridge = rt_slot_take<HostBridge>(bh)
+                b.active_screen_id = 0u32
+                b.marrow_screen_open = false
+                b.screen_open = false
+                b.active_hook_id = rt_hook_arg_to_diag_id(wire.HOOK_HUD_2D)
+                assert rtw_open_local_screen_unchecked(mut b, builtins[bi])
+                rt_slot_put<HostBridge>(bh, move b)
+                let ctx: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+                ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 100.0f32, 100.0f32, true, true, 0.0f32)
+                ctx.focused_id = "builtin/prompt"
+                rt_slot_put<ui.UiContext>(uh, move ctx)
+            }
+            let brc: i32 = svc_dispatch_with_handles(
+                abi_vtable.SVC_UI,
+                abi_vtable.SVC_BIT_UI,
+                BMOD_SLOT_FLAG_ACTIVE,
+                0u64,
+                child,
+                marrow.OP_UI_CLOSE_LOCAL_SCREEN,
+                0u64,
+                0u32,
+                out_addr,
+                4u32,
+                uh,
+                bh,
+            )
+            assert brc == 1i32
+            sys.SysC.msys_mem_copy(out_addr, mut ok_b)
+            assert ok_b[0u64] == 0u8
+            {
+                let ctx: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+                assert ctx.mouse_clicked && ctx.mouse_down && ctx.focused_id == "builtin/prompt"
+                rt_slot_put<ui.UiContext>(uh, move ctx)
+                let b: HostBridge = rt_slot_take<HostBridge>(bh)
+                assert b.active_screen_id == builtins[bi].to_u32() && !b.screen_meta.pop_suspend_pending
+                rt_slot_put<HostBridge>(bh, move b)
+            }
+            bi += 1u64
+        }
+    }
+}

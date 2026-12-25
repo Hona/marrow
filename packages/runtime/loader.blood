@@ -9375,8 +9375,17 @@ priv fn svc_dispatch_decoded(
                 if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
                 let b_bx79: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let b_sl79: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx79)
+                let stack_before: u64 = b_sl79[0u64].screen_meta.stack.len()
+                let is_srv: bool = b_sl79[0u64].is_server_hook
                 let ok: bool = rtw_close_local_screen(mut b_sl79[0u64])
+                let clear_ui: bool = ok
+                    && !is_srv
+                    && (b_sl79[0u64].screen_meta.clear_focus_pending
+                        || b_sl79[0u64].screen_meta.stack.len() < stack_before)
                 rt_box_put<HostBridge>(bh, move b_bx79)
+                if clear_ui {
+                    rt_clear_ui_handle_on_screen_transition(uh)
+                }
                 svc_reply_bool(out_ptr, out_cap, ok)
             } else if op == marrow.OP_UI_GUI_SCREEN_OPEN {
                 if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
