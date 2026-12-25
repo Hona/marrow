@@ -8589,6 +8589,30 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 AnvilMenu.setItemName calls Mc264ItemDisplay.validateAnvilName");
                         check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
                             "AnvilMenu patch is idempotent");
+                    } else if (Mc264Hooks.CLS_SERVER_GAME_NET.equals(internal)) {
+                        ClassModel sgpModel = ClassFile.of().parse(patched);
+                        check(sgpModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.SERVER_GAME_NET_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 ServerGamePacketListenerImpl implements ServerGameNetAccess");
+                        check(sgpModel.methods().stream()
+                                .anyMatch(mm -> "marrow$getAwaitingPositionFromClient".equals(mm.methodName().stringValue())
+                                    && "()Lnet/minecraft/world/phys/Vec3;".equals(mm.methodType().stringValue())),
+                            "patched 26.4.1 ServerGamePacketListenerImpl exposes marrow$getAwaitingPositionFromClient");
+                        check(ClassFileHooker.implementFieldAccessors(
+                                patched,
+                                Mc264Hooks.SERVER_GAME_NET_ACCESS,
+                                List.of(new ClassFileHooker.FieldAccessor(
+                                    "awaitingPositionFromClient",
+                                    "Lnet/minecraft/world/phys/Vec3;",
+                                    "marrow$getAwaitingPositionFromClient",
+                                    null)),
+                                List.of(),
+                                resolver) == null,
+                            "ServerGameNetAccess accessor injection is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.SERVER_GAME_NET_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 ServerGamePacketListenerImpl implements ServerGameNetAccess");
                     } else if (Mc264Hooks.CLS_LECTERN_BLOCK_ENTITY.equals(internal)) {
                         check(methodInvokes(patched, "hasBook", "()Z")
                                 .contains(Mc264Hooks.LECTERN + ".filterHasBook"),

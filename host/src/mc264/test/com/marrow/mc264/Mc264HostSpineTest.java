@@ -129,6 +129,7 @@ public final class Mc264HostSpineTest {
         TerrainMaterialPureChecks.runAll();
         TerrainSubdivPureChecks.runAll();
         AudioCategoryPureChecks.runAll();
+        AgentReadinessPureChecks.runAll();
         if (!hasRuntimeResources(REQUIRED_NET_RESOURCES)) {
             System.out.println(
                 "[Mc264HostSpineTest] SKIPPED runtime checks (" + passed + " pure checks passed): compile-only MARROW_MC264_CP (set MARROW_MC264_RUNTIME_CP for netty-codec/logging)"
@@ -140,6 +141,128 @@ public final class Mc264HostSpineTest {
             BootstrapRunner.runAll();
         }
         System.out.println("[Mc264HostSpineTest] PASS (" + passed + " checks)");
+    }
+
+    /** Pure regression checks for #843 agent join/teleport readiness and click deferral (no Bootstrap/SDL). */
+    private static final class AgentReadinessPureChecks {
+        private AgentReadinessPureChecks() {}
+
+        static void runAll() {
+            Mc264ServerState.reset();
+            try {
+                // 1. Packed readiness snapshot: only (hasPlayer && clientLoaded && !teleportPending) is ready.
+                check(!Mc264ServerState.isPrimaryPlayerReadyForInput(), "i843: initial state not ready");
+                check(Mc264ServerState.packReadiness(false, true, false) == 0, "i843: no player packs to 0");
+                Mc264ServerState.setPrimaryReadinessForTest(true, false, false);
+                check(!Mc264ServerState.isPrimaryPlayerReadyForInput(), "i843: unloaded player not ready");
+                Mc264ServerState.setPrimaryReadinessForTest(true, true, true);
+                check(!Mc264ServerState.isPrimaryPlayerReadyForInput(), "i843: pending teleport not ready");
+                Mc264ServerState.setPrimaryReadinessForTest(true, false, true);
+                check(!Mc264ServerState.isPrimaryPlayerReadyForInput(), "i843: unloaded + pending teleport not ready");
+                Mc264ServerState.setPrimaryReadinessForTest(true, true, false);
+                check(Mc264ServerState.isPrimaryPlayerReadyForInput(), "i843: loaded + confirmed player is ready");
+
+                // 2. ServerGameNetAccess teleport-pending check (zero reflection).
+                check(!Mc264ServerState.isTeleportPending(null), "i843: null conn not pending");
+                check(!Mc264ServerState.isTeleportPending(new Object()), "i843: unpatched conn not pending");
+                ServerGameNetAccess confirmed = () -> null;
+                ServerGameNetAccess awaiting = () -> new net.minecraft.world.phys.Vec3(0.5, -60.0, 1.5);
+                check(!Mc264ServerState.isTeleportPending(confirmed), "i843: null awaitingPosition not pending");
+                check(Mc264ServerState.isTeleportPending(awaiting), "i843: non-null awaitingPosition is pending");
+
+                // 3. Agent teleport ack tag + bounded failed-tag ring + wrap-around clearing.
+                StringBuilder sb = new StringBuilder();
+                Mc264ServerState.appendTeleportAckFields(sb);
+                check(",\"teleport_ack\":0".equals(sb.toString()), "i843: initial teleport_ack=0, got " + sb);
+
+                // Tag 0 (mod-originated CMD_TELEPORT) is ignored.
+                Mc264ServerState.recordAgentTeleport(0, false);
+                sb.setLength(0);
+                Mc264ServerState.appendTeleportAckFields(sb);
+                check(",\"teleport_ack\":0".equals(sb.toString()), "i843: tag 0 ignored");
+
+                Mc264ServerState.recordAgentTeleport(1, true);
+                sb.setLength(0);
+                Mc264ServerState.appendTeleportAckFields(sb);
+                check(",\"teleport_ack\":1".equals(sb.toString()), "i843: tag 1 ok");
+
+                // Same-tick fail then succeed retains failed tag 2 while advancing ack to 3.
+                Mc264ServerState.recordAgentTeleport(2, false);
+                Mc264ServerState.recordAgentTeleport(3, true);
+                sb.setLength(0);
+                Mc264ServerState.appendTeleportAckFields(sb);
+                check(",\"teleport_ack\":3,\"teleport_failed\":[2]".equals(sb.toString()),
+                    "i843: retains failed tag 2, got " + sb);
+
+                // Reused tag 2 succeeding clears stale failure entry.
+                Mc264ServerState.recordAgentTeleport(2, true);
+                sb.setLength(0);
+                Mc264ServerState.appendTeleportAckFields(sb);
+                check(",\"teleport_ack\":2".equals(sb.toString()), "i843: reused ok tag clears failure");
+
+                // Ring caps at MAX_FAILED_TELEPORT_TAGS (8), keeping newest entries in FIFO order.
+                for (int t = 10; t < 20; t++) {
+                    Mc264ServerState.recordAgentTeleport(t, false);
+                }
+                sb.setLength(0);
+                Mc264ServerState.appendTeleportAckFields(sb);
+                check(",\"teleport_ack\":19,\"teleport_failed\":[12,13,14,15,16,17,18,19]".equals(sb.toString()),
+                    "i843: failed ring capped at 8, got " + sb);
+
+                // High bits masked to u16 (65535).
+                Mc264ServerState.recordAgentTeleport(0x1_FFFF, true);
+                sb.setLength(0);
+                Mc264ServerState.appendTeleportAckFields(sb);
+                check(sb.toString().startsWith(",\"teleport_ack\":65535,"), "i843: tag masked to u16");
+
+                // Player readiness JSON helper.
+                sb.setLength(0);
+                Mc264ServerState.appendPlayerReadinessFields(sb, true, false);
+                check(",\"client_loaded\":true,\"teleport_pending\":false".equals(sb.toString()),
+                    "i843: player readiness json");
+
+                // 4. Mc264AgentDriver pure client.ready and world-click deferral predicates.
+                check(!Mc264AgentDriver.isClientWorldReady(true, true, true, false, true, false, false, true),
+                    "i843: client.ready false when client not loaded");
+                check(!Mc264AgentDriver.isClientWorldReady(true, true, true, false, true, true, true, false),
+                    "i843: client.ready false when singleplayer server player not ready");
+                check(Mc264AgentDriver.isClientWorldReady(true, true, true, false, true, true, false, false),
+                    "i843: client.ready true on remote server once client loaded");
+                check(Mc264AgentDriver.isClientWorldReady(true, true, true, false, true, true, true, true),
+                    "i843: client.ready true when client and singleplayer server ready");
+
+                int down = com.marrow.hostcore.HostAbi.SYNTH_MOUSE_ACTION_DOWN;
+                int up = com.marrow.hostcore.HostAbi.SYNTH_MOUSE_ACTION_UP;
+                check(Mc264AgentDriver.shouldDeferWorldMousePress(down, true, false, false, false, false, false, false, true),
+                    "i843: defer world press before client loaded");
+                check(Mc264AgentDriver.shouldDeferWorldMousePress(down, true, false, false, false, false, true, true, false),
+                    "i843: defer world press while singleplayer server not ready");
+                check(Mc264AgentDriver.shouldDeferWorldMousePress(down, true, false, false, false, true, true, true, true),
+                    "i843: defer world press while LevelLoadingScreen open");
+                check(!Mc264AgentDriver.shouldDeferWorldMousePress(down, true, false, false, false, false, true, true, true),
+                    "i843: allow world press once ready");
+                check(!Mc264AgentDriver.shouldDeferWorldMousePress(down, true, false, false, true, false, false, true, false),
+                    "i843: never defer press on interactive screen (e.g. DeathScreen)");
+                check(!Mc264AgentDriver.shouldDeferWorldMousePress(down, true, false, true, false, false, false, true, false),
+                    "i843: never defer press on Marrow screen");
+                check(!Mc264AgentDriver.shouldDeferWorldMousePress(up, true, false, false, false, false, false, true, false),
+                    "i843: never defer mouse release");
+                check(!Mc264AgentDriver.shouldDeferWorldMousePress(down, false, false, false, false, false, false, false, false),
+                    "i843: never defer press outside world (title screen)");
+
+                long t0 = 1_000_000L;
+                check(!Mc264AgentDriver.isWorldClickWaitExpired(0L, t0 + 10_000_000_000L, Mc264AgentDriver.WORLD_CLICK_WAIT_TIMEOUT_NS),
+                    "i843: unblocked timestamp never expires");
+                check(!Mc264AgentDriver.isWorldClickWaitExpired(t0, t0 + Mc264AgentDriver.WORLD_CLICK_WAIT_TIMEOUT_NS - 1L,
+                        Mc264AgentDriver.WORLD_CLICK_WAIT_TIMEOUT_NS),
+                    "i843: wait does not expire before deadline");
+                check(Mc264AgentDriver.isWorldClickWaitExpired(t0, t0 + Mc264AgentDriver.WORLD_CLICK_WAIT_TIMEOUT_NS,
+                        Mc264AgentDriver.WORLD_CLICK_WAIT_TIMEOUT_NS),
+                    "i843: wait expires at deadline");
+            } finally {
+                Mc264ServerState.reset();
+            }
+        }
     }
 
     /** Isolated holder exercising real Minecraft 26.4.1 Bootstrap and RegistryDataLoader (no window). */

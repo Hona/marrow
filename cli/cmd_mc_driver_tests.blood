@@ -969,6 +969,14 @@ test "cli_mc_driver_playtest_multi_clot_scenarios_ready_and_report" {
     assert !mc_driver_state_world_ready("{\"client\":{\"ready\":true},\"server\":null}")
     assert !mc_driver_state_world_ready("{\"client\":{\"ready\":true},\"server\":{\"player_count\":0}}")
     assert mc_driver_state_world_ready("{\"client\":{\"ready\":true},\"server\":{\"player_count\":1}}")
+    // #843: join is not ready until client_loaded is true and no teleport is pending.
+    assert !mc_driver_state_world_ready("{\"in_world\":true,\"client_loaded\":false,\"teleport_pending\":false}")
+    assert !mc_driver_state_world_ready("{\"in_world\":true,\"client_loaded\":true,\"teleport_pending\":true}")
+    assert !mc_driver_state_world_ready("{\"client\":{\"ready\":true,\"client_loaded\":false}}")
+    assert !mc_driver_state_world_ready("{\"client\":{\"ready\":true,\"client_loaded\":true},\"server\":{\"player_count\":1,\"player\":null}}")
+    assert !mc_driver_state_world_ready("{\"client\":{\"ready\":true,\"client_loaded\":true},\"server\":{\"player_count\":1,\"player\":{\"client_loaded\":false,\"teleport_pending\":false}}}")
+    assert !mc_driver_state_world_ready("{\"client\":{\"ready\":true,\"client_loaded\":true},\"server\":{\"player_count\":1,\"player\":{\"client_loaded\":true,\"teleport_pending\":true}}}")
+    assert mc_driver_state_world_ready("{\"client_loaded\":true,\"teleport_pending\":false,\"client\":{\"ready\":true,\"client_loaded\":true},\"server\":{\"player_count\":1,\"player\":{\"client_loaded\":true,\"teleport_pending\":false}}}")
 
     // 3. Boolean relaunch: true and relaunch-on-last-only enforcement.
     let s1: str = "{\"id\":\"s1\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}"

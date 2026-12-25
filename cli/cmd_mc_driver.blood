@@ -2533,10 +2533,19 @@ pub fn mc_driver_join_clot_paths(paths: [str], os: launcher.OsKind) -> str {
 }
 
 /// Returns `true` when a `GET /state` JSON body indicates the world is ready for scenario input.
-/// When the `client` key is present, requires `client.ready == true` (and `server.player_count >= 1`
-/// whenever `server` is also present). Falls back to `in_world == true` only when `client` is absent.
+/// When the `client` key is present, requires `client.ready == true` (plus `client_loaded == true`
+/// when present), and whenever `server` is also present requires `server.player_count >= 1` with
+/// `server.player.client_loaded != false` and `server.player.teleport_pending != true`.
+/// Also rejects top-level `client_loaded == false` or `teleport_pending == true` when reported.
+/// Falls back to `in_world == true` only when `client` is absent.
 pub fn mc_driver_state_world_ready(state_json: str) -> bool {
     if !e2e_is_valid_json_object(state_json) {
+        return false
+    }
+    if eb_json_field_bool(state_json, "client_loaded") == .Some(false) {
+        return false
+    }
+    if eb_json_field_bool(state_json, "teleport_pending") == .Some(true) {
         return false
     }
     match e2e_extract_object_field_raw(state_json, "client") {
@@ -2547,14 +2556,36 @@ pub fn mc_driver_state_world_ready(state_json: str) -> bool {
             if eb_json_field_bool(client_raw, "ready") != .Some(true) {
                 return false
             }
+            if eb_json_field_bool(client_raw, "client_loaded") == .Some(false) {
+                return false
+            }
             match e2e_extract_object_field_raw(state_json, "server") {
                 .Ok(.Some(server_raw)) => {
                     if !e2e_is_valid_json_object(server_raw) {
                         return false
                     }
-                    match eb_json_field_u64(server_raw, "player_count") {
+                    let has_player: bool = match eb_json_field_u64(server_raw, "player_count") {
                         .Some(pc) => pc >= 1u64,
                         .None => false,
+                    }
+                    if !has_player {
+                        return false
+                    }
+                    match e2e_extract_object_field_raw(server_raw, "player") {
+                        .Ok(.Some(player_raw)) => {
+                            if !e2e_is_valid_json_object(player_raw) {
+                                return false
+                            }
+                            if eb_json_field_bool(player_raw, "client_loaded") == .Some(false) {
+                                return false
+                            }
+                            if eb_json_field_bool(player_raw, "teleport_pending") == .Some(true) {
+                                return false
+                            }
+                            true
+                        },
+                        .Ok(.None) => true,
+                        .Err(_) => false,
                     }
                 },
                 .Ok(.None) => true,

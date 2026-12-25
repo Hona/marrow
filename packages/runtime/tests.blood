@@ -15260,3 +15260,50 @@ test "vanilla default json with missing space and unifont enables paged unicode 
         rt_slot_put<RuntimeCore>(ch, move core)
     }
 }
+
+test "issue_843_drain_world_actions_tags_agent_teleport_and_reports_no_ring" {
+    provide { sys.SysC, RtC } {
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        let core: RuntimeCore = RuntimeCore.new()
+        let tok: str = "secret-token-843"
+        let port: u32 = 43843u32
+        core.agent = agent.new_offline("", "26.4.1", tok, port)
+        core.mc_version = wire.MC_26_4_1
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_CMD_RING_ADDR, cmd_addr)
+        let ctx: ui.UiContext = ui.UiContext.new()
+
+        // Untracked direct push emits flags == 0.
+        core.agent.pending_world_actions.push(.Teleport { x: 1.0f64, y: 64.0f64, z: 2.0f64, yaw: 0.0f32, pitch: 0.0f32, dim: 0i32 })
+        assert drain_world_actions(mut core)
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, fl, p)) => assert op == wire.CMD_TELEPORT && fl == 0u16 && p.len() == 40u64,
+            .None => assert false,
+        }
+
+        // Tracked POST /act teleport emits non-zero tag in CMD_TELEPORT flags (40 B payload unchanged).
+        assert agent.set_server_state_json(mut core.agent, "{\"level_id\":\"flat\",\"tick\":1,\"player_count\":1,\"teleport_ack\":0,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":false}}")
+        let req1: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"teleport\",\"pos\":[0.5,-60.0,1.5],\"yaw\":0,\"pitch\":20}")
+        assert agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 7i32, 100u64, req1.view_of()) is .None
+        assert rt_agent_has_pending_work(core.agent)
+        assert drain_world_actions(mut core)
+        assert core.agent.pending_world_actions.is_empty()
+        assert agent.is_teleport_pending(core.agent)
+        assert rt_agent_has_pending_work(core.agent)
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, fl, p)) => assert op == wire.CMD_TELEPORT && fl == 1u16 && p.len() == 40u64,
+            .None => assert false,
+        }
+
+        // Confirm seq 1 on server.
+        assert agent.set_server_state_json(mut core.agent, "{\"level_id\":\"flat\",\"tick\":2,\"player_count\":1,\"teleport_ack\":1,\"player\":{\"health\":20.0,\"client_loaded\":true,\"teleport_pending\":false}}")
+        assert !agent.is_teleport_pending(core.agent)
+
+        // With no command ring attached, tracked teleport fails closed and does not stay pending.
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_CMD_RING_ADDR, 0u64)
+        let req2: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"teleport\",\"pos\":[0.5,-60.0,1.5]}")
+        assert agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 8i32, 200u64, req2.view_of()) is .None
+        assert !drain_world_actions(mut core)
+        assert !agent.is_teleport_pending(core.agent)
+    }
+}

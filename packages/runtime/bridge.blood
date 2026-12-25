@@ -1659,6 +1659,7 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
     while i < actions.len() {
         match actions[i] {
             .Teleport { x, y, z, yaw, pitch, dim } => {
+                let tp_seq: u64 = agent.take_next_teleport_dispatch_seq(mut core.agent)
                 if !std.f64.is_finite(x)
                     || !std.f64.is_finite(y)
                     || !std.f64.is_finite(z)
@@ -1666,6 +1667,12 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
                     || !std.f32.is_finite(pitch)
                 {
                     reject_world_action(mut core, "Teleport", "non-finite coordinate or angle")
+                    if tp_seq != 0u64 {
+                        agent.mark_teleport_dispatch_failed(mut core.agent, tp_seq, agent.TELEPORT_FAIL_BAD_ACTION)
+                    }
+                } else if tp_seq != 0u64 && !has_cmd_ring {
+                    agent.mark_teleport_dispatch_failed(mut core.agent, tp_seq, agent.TELEPORT_FAIL_NO_RING)
+                    all_ok = false
                 } else {
                     let payload: [u8; 40] = [0u8; 40]
                     wire.put_u64_le(mut payload, 0u64, x.to_bits())
@@ -1675,8 +1682,14 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
                     wire.put_u32_le(mut payload, 28u64, yaw.to_bits())
                     wire.put_u32_le(mut payload, 32u64, pitch.to_bits())
                     wire.put_u32_le(mut payload, 36u64, 0u32)
-                    if !try_push_cmd(mut core, cmd_ring, wire.CMD_TELEPORT, 0u16, payload, "Teleport") {
+                    let tp_flags: u16 = agent.teleport_tag_for_seq(tp_seq)
+                    if !try_push_cmd(mut core, cmd_ring, wire.CMD_TELEPORT, tp_flags, payload, "Teleport") {
+                        if tp_seq != 0u64 {
+                            agent.mark_teleport_dispatch_failed(mut core.agent, tp_seq, agent.TELEPORT_FAIL_RING_FULL)
+                        }
                         all_ok = false
+                    } else if tp_seq != 0u64 {
+                        agent.mark_teleport_dispatched(mut core.agent, tp_seq)
                     }
                 }
             },

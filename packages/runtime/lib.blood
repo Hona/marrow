@@ -10319,6 +10319,7 @@ priv fn rt_agent_has_pending_work(a: agent.AgentServer) -> bool {
         || a.pending_configs.len() > 0u64
         || a.pending_pack >= 0i32
         || a.quit_requested
+        || agent.has_pending_ready_acts(a)
         || agent.streams_have_pending_work(a)
     {
         return true
