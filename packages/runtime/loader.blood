@@ -168,7 +168,7 @@ pub struct BmodLoader {
     pub per_slot_dispatch: [bool; 256]
     /// Deduplicated labels of mods or packs whose most recent load attempt failed.
     pub failed_mod_ids: Vec<str>
-    /// Flat CSR offset table (length `LOADER_HOOK_SLOTS + 1` when populated) indexing `hook_sub_slots` by hook bit `0..47`.
+    /// Flat CSR offset table (length `LOADER_HOOK_SLOTS + 1` when populated) indexing `hook_sub_slots` by hook bit `0..63`.
     pub hook_sub_offsets: Vec<u16>
     /// Flat CSR slot indices (`0..255`, strictly ascending per hook bit) for active, enabled, non-quarantined subscribers.
     pub hook_sub_slots: Vec<u16>
@@ -323,10 +323,10 @@ priv fn loader_clamp_us(t0: u64, t1: u64) -> u32 {
     }
 }
 
-/// Number of hook bits (`0..47`) indexed by `BmodLoader`'s compact per-hook CSR subscriber table.
-pub const LOADER_HOOK_SLOTS: u64 = 48u64
+/// Number of hook bits (`0..63`) indexed by `BmodLoader`'s compact per-hook CSR subscriber table.
+pub const LOADER_HOOK_SLOTS: u64 = 64u64
 
-priv const LOADER_HOOK_SLOTS_MASK: u64 = (1u64 << 48u64) - 1u64
+priv const LOADER_HOOK_SLOTS_MASK: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 /// Computes the union of `hooks_mask` across all active, enabled, non-quarantined slots.
 pub fn loader_active_hooks_mask(ldr: BmodLoader) -> u64 {
@@ -359,7 +359,7 @@ pub fn loader_active_ext_hooks_mask(ldr: BmodLoader) -> u64 {
 /// Rebuilds `ldr`'s flat CSR per-hook subscriber table (`hook_sub_offsets` and `hook_sub_slots`)
 /// in strictly ascending slot order while reusing existing buffer capacity.
 pub fn loader_rebuild_hook_subscribers(mut ldr: BmodLoader) {
-    let counts: [u16; 48] = [0u16; 48]
+    let counts: [u16; 64] = [0u16; 64]
     let n: u64 = ldr.slots.len()
     let cap_n: u64 = if n < MAX_MOD_SLOTS.to_u64() { n } else { MAX_MOD_SLOTS.to_u64() }
     let i: u64 = 0u64
@@ -376,7 +376,7 @@ pub fn loader_rebuild_hook_subscribers(mut ldr: BmodLoader) {
     }
     ldr.hook_sub_offsets.clear()
     ldr.hook_sub_offsets.reserve(LOADER_HOOK_SLOTS + 1u64)
-    let cursor: [u16; 48] = [0u16; 48]
+    let cursor: [u16; 64] = [0u16; 64]
     let total: u16 = 0u16
     let h: u64 = 0u64
     while h < LOADER_HOOK_SLOTS {
@@ -436,7 +436,7 @@ pub fn loader_ensure_hook_subscribers(mut ldr: BmodLoader) {
     }
 }
 
-/// Returns the `(start, end)` half-open range inside `ldr.hook_sub_slots` for `hook_idx` (`0..47`),
+/// Returns the `(start, end)` half-open range inside `ldr.hook_sub_slots` for `hook_idx` (`0..63`),
 /// or `(0, 0)` when `hook_idx` is out of range or the CSR table is empty.
 pub fn loader_hook_subscribers_range(ldr: BmodLoader, hook_idx: u64) -> (u64, u64) {
     if hook_idx >= LOADER_HOOK_SLOTS || ldr.hook_sub_offsets.len() <= hook_idx + 1u64 {
@@ -4573,6 +4573,8 @@ priv fn svc_dispatch_core(
         }
         rt_box_put<HostBridge>(bh, move b_bx28)
         abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_CORE_EVENT_HIT {
+        svc_core_event_hit(bh, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -6975,6 +6977,8 @@ priv fn svc_dispatch_world_read(
         svc_reply_u64(out_ptr, out_cap, target.bits)
     } else if op >= marrow.OP_WR_XP_ORB_EVENT && op <= marrow.OP_WR_ENTITY_DATA_GET {
         svc_wr_xp_orb(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WR_BLOCK_PLANT_INFO && op <= marrow.OP_WR_BLOCK_PLACEMENT_STATE {
+        svc_wr_block_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -7936,6 +7940,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_item_comp(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WW_XP_ORB_SET && op <= marrow.OP_WW_SPAWN_XP_ORB {
         svc_ww_xp_orb(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WW_DROP_BLOCK_LOOT && op <= marrow.OP_WW_LOOT_EDIT {
+        svc_ww_block_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8190,6 +8196,8 @@ priv fn svc_dispatch_data(
         } else {
             svc_reply_files_chunk(out_ptr, out_cap, total.to_i64(), stamp, b_sl_reg[0u64].registry_ids.static_snap.raw.view_of()[start..end])
         }
+    } else if op >= marrow.OP_DATA_TAG_IDS && op <= marrow.OP_DATA_ENTRY_TAGS {
+        svc_data_tag_strings(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

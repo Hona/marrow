@@ -37,7 +37,10 @@ import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.CollisionGetter;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.BonemealableBlock;
+import net.minecraft.world.level.block.CropBlock;
 import net.minecraft.world.level.block.FallingBlock;
+import net.minecraft.world.level.block.InfestedBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -272,6 +275,7 @@ final class Mc264BlockFacts {
             int flags = BlockFactsCodec.BLOCK_KNOWN;
             FluidState fs = state.getFluidState();
             if (fs != null && !fs.isEmpty()) {
+                flags |= BlockFactsCodec.BLOCK_FLUID_ANY;
                 if (fs.is(Fluids.WATER) || (fluidTagsBound && isTaggedWater(fs))) {
                     flags |= BlockFactsCodec.BLOCK_FLUID_WATER;
                 }
@@ -293,6 +297,15 @@ final class Mc264BlockFacts {
             }
             if (state.requiresCorrectToolForDrops()) {
                 flags |= BlockFactsCodec.BLOCK_NEEDS_TOOL;
+            }
+            if (block instanceof InfestedBlock) {
+                flags |= BlockFactsCodec.BLOCK_INFESTED;
+            }
+            if (block instanceof CropBlock) {
+                flags |= BlockFactsCodec.BLOCK_CROP;
+            }
+            if (block instanceof BonemealableBlock) {
+                flags |= BlockFactsCodec.BLOCK_BONEMEALABLE;
             }
 
             float hardness = state.getDestroySpeed(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);

@@ -126,6 +126,10 @@ public final class ItemDef88 {
     public static final int ITEM_NO_CONTAINER_NEST = 1 << 6;
     /** Item cannot be used in either input slot of a vanilla anvil ({@code AnvilMenu.createResult} veto). */
     public static final int ITEM_NO_ANVIL = 1 << 7;
+    /** Dispatches {@code HOOK_ITEM_ACTION} with {@code EV_FLAG_USE_FIRST} before the clicked block's use handler. */
+    public static final int ITEM_USE_FIRST = 1 << 8;
+    /** Attaches {@code DataComponents.TOOL} with {@code canDestroyBlocksInCreative = false}. */
+    public static final int ITEM_NO_CREATIVE_BREAK = 1 << 9;
 
     private static final int MAX_ITEMS = 1_000_000;
 

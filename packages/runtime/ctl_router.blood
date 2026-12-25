@@ -92,6 +92,10 @@ pub fn rt_is_host_only_cfg_key(key: str) -> bool {
         || key == "game_dir"
         || key == "world_dir"
         || key.starts_with("clot_path")
+        || key == CFG_HOST_SYNC_CALL
+        || key == CFG_BLOCK_EXTRA_REGION
+        || key == CFG_EVENT_HIT_REGION
+        || key == CFG_LOOT_MAILBOX_REGION
 }
 
 /// Returns `true` when the raw ABI key slice starts with `"marrow.ctl."`.

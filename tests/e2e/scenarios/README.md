@@ -13,7 +13,7 @@ The scenarios share fixed environment defaults matching `tests/e2e/parity_cases.
 
 | File | Gates | Mods | Coverage |
 |---|---|---|---|
-| `hostcore_smoke.json` | `W5-P0-01..04` | `vitals` | Unauthed `401`, cross-origin `403`, `abi_schema_hash == 0xFCFF118FD76C8DA1`, cold PNG (`0` `503`s), top-left `vitals` HUD `d80 > 5000` (`0,0,340,64`), `DualSpscRing` key/mouse/char/place dispatch, `0` traps, `0` dropped commands, clean exit `0`. |
+| `hostcore_smoke.json` | `W5-P0-01..04` | `vitals` | Unauthed `401`, cross-origin `403`, `abi_schema_hash == 0x515D98B858FDC86D`, cold PNG (`0` `503`s), top-left `vitals` HUD `d80 > 5000` (`0,0,340,64`), `DualSpscRing` key/mouse/char/place dispatch, `0` traps, `0` dropped commands, clean exit `0`. |
 
 A mod keeps its own scenarios and parity cases in its repository: `marrow mc-driver --scenario <file>`, `marrow e2e --dir <folder>` and `marrow mod-parity --cases <file>` take them from there.
 

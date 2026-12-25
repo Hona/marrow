@@ -590,7 +590,7 @@ pub struct AbiSchema {
     pub fields: Vec<AbiFieldSpec>
     /// Explicit union or enclosing aggregate aliases over `fields`.
     pub field_aliases: Vec<AbiFieldAlias>
-    /// Active hook bit specifications (`0..47`).
+    /// Active hook bit specifications (`0..49`).
     pub hooks: Vec<AbiHookSpec>
     /// `CmdRing` opcode specifications (`1..35` + `0xFFFF`).
     pub cmds: Vec<AbiCmdSpec>
@@ -765,7 +765,7 @@ pub fn canonical_hook_wired_mask() -> u64 {
     mask
 }
 
-/// Returns the live host wiring status for additive command opcodes (`36..=44`)
+/// Returns the live host wiring status for additive command opcodes (`36..=46`)
 /// kept outside `AbiSchema.cmds` to preserve `ABI_SCHEMA_HASH`.
 pub fn additive_cmd_host_status(opcode: u16) -> Option<HostStatus> {
     if opcode == CMD_SYNTH_MOUSE {
@@ -787,6 +787,8 @@ pub fn additive_cmd_host_status(opcode: u16) -> Option<HostStatus> {
     } else if opcode == CMD_SERVER_SOUND {
         .Some(.Wired)
     } else if opcode == CMD_PLAYER_OP {
+        .Some(.Wired)
+    } else if opcode == CMD_DROP_BLOCK_LOOT {
         .Some(.Wired)
     } else {
         .None
@@ -1322,7 +1324,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
     match as_expect_field(schema, "HF_OUT_MOVE_BLOCK", HF_OUT_MOVE_BLOCK) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_field(schema, "HF_COMBAT_LOOT_MAILBOX", HF_COMBAT_LOOT_MAILBOX) { .Err(e) => return .Err(e), .Ok(()) => {} }
 
-    // All 48 canonical hook bits 0..47 (checked via legacy names for 40..44 too).
+    // All 50 canonical hook bits 0..49 (checked via legacy names for 40..44 too).
     match as_expect_hook(schema, "HOOK_INIT", HOOK_INIT) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_SHUTDOWN", HOOK_SHUTDOWN) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_CLIENT_TICK", HOOK_CLIENT_TICK) { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -1372,6 +1374,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
     match as_expect_hook(schema, "HOOK_SCREEN_MOUSE", HOOK_SCREEN_MOUSE) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_HUD_PHASE", HOOK_HUD_PHASE) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_XP_ORB", HOOK_XP_ORB) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_BLOCK_ATTACK", HOOK_BLOCK_ATTACK) { .Err(e) => return .Err(e), .Ok(()) => {} }
 
     // All 23 existing EV_* discriminants.
     match as_expect_event(schema, "EV_KEY", EV_KEY) { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -1491,7 +1494,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
 /// - Hook bits in `0..63`, zero duplicate bits/names/legacy aliases/`fn_name`s, and valid `required_caps`.
 /// - Zero duplicate command or event opcodes/names, non-zero opcodes, and valid `required_cap`.
 /// - No emitted schema constant uses the six reserved generated `CMD_CHUNK_FORCE_*` layout names.
-/// - Exact parity against all existing `wire/lib.blood` offsets, hooks `0..47`, events `1..23`,
+/// - Exact parity against all existing `wire/lib.blood` offsets, hooks `0..49`, events `1..23`,
 ///   commands `1..31` + `0xFFFF`, host/out flags, `BMOD_OP_*`, and `QUERY_*`.
 ///
 /// Returns the deterministic 64-bit `abi_schema_hash` on success.
@@ -2037,7 +2040,7 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 34u8, "HOOK_COMBAT_DAMAGE", "", "on_combat_damage", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Five-stage combat damage pipeline hook using HF_COMBAT_LOOT_MAILBOX.")
     as_push_h(mut h, 35u8, "HOOK_ITEM_ACTION", "", "on_item_action", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Tool, bow, or item action hook using HF_COMBAT_LOOT_MAILBOX.")
     as_push_h(mut h, 36u8, "HOOK_EFFECT_TICK", "", "on_effect_tick", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Status effect tick hook.")
-    as_push_h(mut h, 37u8, "HOOK_LOOT_MODIFY", "", "on_loot_modify", .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "Loot drop modification hook using HF_COMBAT_LOOT_MAILBOX.")
+    as_push_h(mut h, 37u8, "HOOK_LOOT_MODIFY", "", "on_loot_modify", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Loot drop modification hook using HF_COMBAT_LOOT_MAILBOX.")
     as_push_h(mut h, 38u8, "HOOK_CONFIG_RELOAD", "", "on_config_reload", .Shared, ABI_CAP_NONE, .Wired, "Live configuration sync reload notification.")
     as_push_h(mut h, 39u8, "HOOK_COMMAND_EXEC", "", "on_command_exec", .Server, ABI_CAP_WORLD_READ, .Wired, "Brigadier CommandDef execution callback.")
     as_push_h(mut h, 40u8, "HOOK_TERRAIN_REBUILD", "HOOK_VESSEL_TERRAIN_REBUILD", "on_terrain_rebuild", .Client, ABI_CAP_RENDER, .Wired, "Terrain section rebuild dispatch hook.")
@@ -2049,6 +2052,7 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 46u8, "HOOK_SCREEN_MOUSE", "", "on_screen_mouse", .Client, ABI_CAP_INPUT, .Wired, "Client hook fired around open-screen mouse press, release, drag, scroll, and menu continuation; set OUT_CANCEL_EVENT to veto.")
     as_push_h(mut h, 47u8, "HOOK_HUD_PHASE", "", "on_hud_phase", .Client, ABI_CAP_HUD, .Wired, "Client hook fired at vanilla HUD and debug-overlay extraction phases to draw inside GuiGraphicsExtractor strata.")
     as_push_h(mut h, 48u8, "HOOK_XP_ORB", "", "on_xp_orb", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired on ExperienceOrb spawn-merge, merge, player pickup, tracking start, and tracking end; set OUT_CANCEL_EVENT to veto.")
+    as_push_h(mut h, 49u8, "HOOK_BLOCK_ATTACK", "", "on_block_attack", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired on left-click block (START_DESTROY_BLOCK); set OUT_CANCEL_EVENT to veto.")
     h
 }
 
@@ -2198,7 +2202,7 @@ priv fn as_build_queries() -> Vec<AbiOpSpec> {
 }
 
 /// Returns the canonical Marrow v2 ABI schema covering all `HostFrame` fields, aliases,
-/// hooks (`0..47`), commands (`1..35` + `0xFFFF`), events (`1..23`), host capabilities,
+/// hooks (`0..49`), commands (`1..35` + `0xFFFF`), events (`1..23`), host capabilities,
 /// host/out flags, `bmod_entry` opcodes, and `marrow_query` kinds.
 pub fn canonical_abi_schema() -> AbiSchema {
     AbiSchema {

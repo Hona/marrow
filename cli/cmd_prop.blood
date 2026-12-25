@@ -6,7 +6,7 @@ namespace cli
 // Deterministic randomized property-based test runner (`prim.SplitMix64`) over
 // the pure-Blood workspace packages declared in `cli/package.blood`:
 //   - pack     (`ClotBuilder` round-trip, class patch lookup, BLAKE3 tamper, section bounds)
-//   - manifest (parse/format round-trip across all 48 hooks `0..47`, Kahn topo solve,
+//   - manifest (parse/format round-trip across all 50 hooks `0..49`, Kahn topo solve,
 //               lockfile/dispatch determinism, cycle/host-cap denial, tier-DAG checks)
 //   - image    (`encode_png_rgba8` + `encode_png_rgba8_compressed` + `decode_png_rgba8`,
 //               `downsample_box2x_rgba8` bounds)
@@ -1030,14 +1030,14 @@ priv fn prop_manifest_roundtrip_one(m: manifest.ModManifest) -> Option<str> {
 }
 
 priv fn prop_manifest_case(mut rng: u64, c: u64) -> Option<str> {
-    // Exhaustively check all 48 hooks (0..47) individually on case 0 so even
+    // Exhaustively check all 50 hooks (0..49) individually on case 0 so even
     // small `--cases` runs cover every single hook bit.
     if c == 0u64 {
-        if manifest.HOOK_COUNT != 49u32 {
-            return .Some("expected HOOK_COUNT == 49")
+        if manifest.HOOK_COUNT != 50u32 {
+            return .Some("expected HOOK_COUNT == 50")
         }
-        if manifest.hook_name(49u32).len() != 0u64 {
-            return .Some("hook_name(49) should be empty")
+        if manifest.hook_name(50u32).len() != 0u64 {
+            return .Some("hook_name(50) should be empty")
         }
         if manifest.hook_from_name("NoSuchHook") is .Some(_) {
             return .Some("hook_from_name accepted unknown hook")

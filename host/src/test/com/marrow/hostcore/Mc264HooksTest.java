@@ -4574,7 +4574,7 @@ public final class Mc264HooksTest {
      * compiled {@code Mc264Adapter.onServerCommand} switch bytecode when present.
      */
     private static void testHostWiringMatchesSchema(Path adapterClass) throws Exception {
-        check(HostAbi.ABI_SCHEMA_HASH == 0xFCFF118FD76C8DA1L, "ABI_SCHEMA_HASH preserved");
+        check(HostAbi.ABI_SCHEMA_HASH == 0x515D98B858FDC86DL, "ABI_SCHEMA_HASH preserved");
         check(HostAbi.MC_LATEST == HostAbi.MC_26_4_1, "MC_LATEST is MC_26_4_1");
         check(HostAbi.HOST_STATUS_MC_VERSION == HostAbi.MC_LATEST,
             "HOST_STATUS_MC_VERSION matches MC_LATEST (" + HostAbi.MC_LATEST + ")");
@@ -6486,14 +6486,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 46, "expected 46 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 89,
-            "expected 89 base client target classes when agent=false, got "
+        check(serverTargets.size() == 47, "expected 47 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 91,
+            "expected 91 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 90,
-            "expected 90 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 92,
+            "expected 92 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 91, "expected 91 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 93, "expected 93 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -6528,6 +6528,10 @@ public final class Mc264HooksTest {
             "client targets DebugScreenEntryList");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEBUG_SCREEN_ENTRY_LIST, true),
             "dedicated server skips DebugScreenEntryList");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LOOT_TABLE, true), "server targets LootTable");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LOOT_TABLE, false), "client targets LootTable");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MULTI_PLAYER_GAME_MODE, false), "client targets MultiPlayerGameMode");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MULTI_PLAYER_GAME_MODE, true), "dedicated server skips MultiPlayerGameMode");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, false),
             "client targets AbstractContainerScreen");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, true),

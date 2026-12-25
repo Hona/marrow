@@ -75,6 +75,10 @@ public final class WorldMetaCodec {
     public static final int DIM_BOUNDS_FLAG_SPAWN_PROT_ACTIVE = 1;
     /** Exact byte size of {@link #OP_ENDER_CHEST_REV}. */
     public static final int ENDER_CHEST_REV_BYTES = 24;
+    /** {@code MWM1} opcode: replace the local client's active block-mining progress ({@code 28 B}). */
+    public static final int OP_BREAK_PROGRESS_SET = 15;
+    /** Exact byte size of one {@link #OP_BREAK_PROGRESS_SET} record ({@code 8 + 4 + 12 + 4}). */
+    public static final int BREAK_PROGRESS_SET_BYTES = 28;
 
     /** Fixed wire size of one {@code WorldInfo} payload ({@code 36 B}). */
     public static final int WORLD_INFO_WIRE_BYTES = 36;
@@ -230,6 +234,25 @@ public final class WorldMetaCodec {
         putLe32(dst, off + 8, Math.max(0, sent));
         putLe32(dst, off + 12, Math.max(0, confirmed));
         return BLOCK_ACKS_SET_BYTES;
+    }
+
+    /**
+     * Encodes a 28-byte {@link #OP_BREAK_PROGRESS_SET} record into {@code dst} at {@code off}.
+     * Clears active mining progress when {@code !active} or {@code progress} is not finite and positive.
+     */
+    public static int encodeBreakProgressSet(byte[] dst, int off, boolean active, int x, int y, int z, float progress) {
+        if (dst == null || off < 0 || dst.length - off < BREAK_PROGRESS_SET_BYTES) {
+            return 0;
+        }
+        boolean on = active && Float.isFinite(progress) && progress > 0.0f;
+        putLe32(dst, off, MWM1_MAGIC);
+        putLe32(dst, off + 4, OP_BREAK_PROGRESS_SET);
+        putLe32(dst, off + 8, on ? 1 : 0);
+        putLe32(dst, off + 12, on ? x : 0);
+        putLe32(dst, off + 16, on ? y : 0);
+        putLe32(dst, off + 20, on ? z : 0);
+        putLe32(dst, off + 24, on ? Float.floatToRawIntBits(Math.clamp(progress, 0.0f, 1.0f)) : 0);
+        return BREAK_PROGRESS_SET_BYTES;
     }
 
     /**

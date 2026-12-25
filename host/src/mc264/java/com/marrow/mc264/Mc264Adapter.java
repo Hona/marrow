@@ -863,10 +863,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
         runtime.setServerCommandListener(this);
         runtime.setHostSyncCallHandler((op, in, inLen, out, outCap) ->
-            playerOps.handleSyncCall(this.server, this, op, in, inLen, out, outCap));
+            op >= com.marrow.hostcore.HostCallCodec.HC_BLOCK_OPS_BASE
+                ? Mc264BlockOps.handleHostCall(this, op, in, inLen, out, outCap)
+                : playerOps.handleSyncCall(this.server, this, op, in, inLen, out, outCap));
         runtime.installDefaultNetS2cSender(defaultNetS2cSender);
         if (!runtime.isDedicatedServer()) {
             runtime.installDefaultNetC2sSender(defaultNetC2sSender);
+            Mc264BlockOpsClient.installLookup();
         }
         runtime.setPackSourceWrapper(sources -> {
             runtime.ensureContentLoaded();
@@ -1012,6 +1015,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         playerOps.onDetach();
         xpOrbBridge.reset();
         runtime.setServerCommandListener(null);
+        Mc264BlockOps.setClientLookup(null);
+        Mc264BlockOps.clearCaches();
         runtime.setClientCommandListener(null);
         audio.shutdown();
         bulkNet.shutdown();
@@ -3133,6 +3138,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             case HostAbi.CMD_SERVER_SOUND -> handleServerSoundCommand(flags, payload, offset, length);
             case HostAbi.CMD_PLAYER_OP -> playerOps.handlePlayerOp(srv, this, payload, offset, length);
+            case HostAbi.CMD_DROP_BLOCK_LOOT -> Mc264BlockOps.handleDropBlockLoot(this, payload, offset, length);
             case HostAbi.CMD_CHUNK_FORCE -> {
                 if (length < HostAbi.CMD_CHUNK_FORCE_BYTES) {
                     yield false;
@@ -3411,7 +3417,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return new ItemStack(item);
     }
 
-    private ItemStack buildItemStack(Item item, long itemHash, int count, int metaId, String diagCode) {
+    ItemStack buildItemStack(Item item, long itemHash, int count, int metaId, String diagCode) {
         if (item == null || item == Items.AIR || count <= 0) {
             return null;
         }
@@ -4512,6 +4518,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             clientBlockAcks.markUnpublished();
             return;
         }
+        Mc264BlockOpsClient.resetBreakProgress(runtime);
         if (clientBlockAcks.hasPublishedNonZero()
             && clientBlockAcks.sent() == 0
             && clientBlockAcks.confirmed() == 0
@@ -5919,6 +5926,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     continue;
                 }
                 Block blk = registerBlockDef(bd, parsed, shapes, byId);
+                if (blk != null && (bd.flags() & McntDefs.BLK_ATTACK_INTERACT) != 0) {
+                    attackInteractBlocks.add(blk);
+                }
                 byId.put(bd.id(), blk);
                 byDefId.put(bd.defId(), blk);
                 registered++;
@@ -10863,6 +10873,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile int publishedBlockFactsMods = -1;
     private volatile boolean publishedBlockFactsFluidTags;
     private volatile long publishedBlockFactsEpoch = -1L;
+    private volatile long publishedBlockExtraEpoch = -1L;
+    private volatile int publishedBlockExtraStates = -1;
+    private volatile boolean publishedBlockExtraComponentsBound;
+    private final java.util.Set<Block> attackInteractBlocks = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+
+    boolean isAttackInteractBlock(Block block) {
+        return block != null && attackInteractBlocks.contains(block);
+    }
     private Mc264BlockFacts.MiningScratch serverMiningScratch;
     private Mc264BlockFacts.MiningScratch clientMiningScratch;
 
@@ -10898,19 +10916,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private boolean publishVanillaTagsFrom(RegistryAccess access) {
-        Map<Long, long[]> blocks = collectRegistryTags(BuiltInRegistries.BLOCK);
-        Map<Long, long[]> items = collectRegistryTags(BuiltInRegistries.ITEM);
-        Map<Long, long[]> fluids = collectRegistryTags(BuiltInRegistries.FLUID);
-        Map<Long, long[]> entities = collectRegistryTags(BuiltInRegistries.ENTITY_TYPE);
+        Map<Long, String> tagNames = new HashMap<>();
+        Map<Long, long[]> blocks = Mc264BlockOps.collectRegistryTags(BuiltInRegistries.BLOCK, tagNames);
+        Map<Long, long[]> items = Mc264BlockOps.collectRegistryTags(BuiltInRegistries.ITEM, tagNames);
+        Map<Long, long[]> fluids = Mc264BlockOps.collectRegistryTags(BuiltInRegistries.FLUID, tagNames);
+        Map<Long, long[]> entities = Mc264BlockOps.collectRegistryTags(BuiltInRegistries.ENTITY_TYPE, tagNames);
         Map<Long, long[]> biomes = access != null
-            ? access.lookup(Registries.BIOME).map(Mc264Adapter::collectRegistryTags).orElse(null)
+            ? access.lookup(Registries.BIOME).map(r -> Mc264BlockOps.collectRegistryTags(r, tagNames)).orElse(null)
             : null;
         int total = blocks.size() + items.size() + fluids.size() + entities.size()
             + (biomes != null ? biomes.size() : 0);
         if (total == 0) {
             return false;
         }
-        byte[] mtag = HostCoreRuntime.encodeMtagV1(blocks, items, fluids, entities, biomes);
+        byte[] mtag = HostCoreRuntime.encodeMtagV1Named(blocks, items, fluids, entities, biomes, tagNames);
         return runtime.publishVanillaTagsMtag(mtag);
     }
 
@@ -11156,13 +11175,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         // Vanilla 26.4.1 has 3 fluids (EMPTY, WATER, LAVA); only re-check fluid tags when extra fluids exist.
         boolean needFluidTags = BuiltInRegistries.FLUID.size() > 3
             && areFluidTagsBound();
+        boolean needExtra = epoch != publishedBlockExtraEpoch
+            || stateCount != publishedBlockExtraStates
+            || (!publishedBlockExtraComponentsBound && Mc264BlockOps.areItemComponentsBound());
         if (epoch == publishedBlockFactsEpoch
             && stateCount == publishedBlockFactsStates
             && modCount == publishedBlockFactsMods
-            && (!needFluidTags || publishedBlockFactsFluidTags)) {
+            && (!needFluidTags || publishedBlockFactsFluidTags)
+            && !needExtra) {
             return;
         }
         synchronized (blockFactsPublishLock) {
+            if (!runtime.isInitialized()) {
+                return;
+            }
             epoch = runtime.packEpoch();
             stateCount = Block.BLOCK_STATE_REGISTRY.size();
             modCount = registeredBlocksByDefId.size();
@@ -11171,19 +11197,29 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 || stateCount != publishedBlockFactsStates
                 || modCount != publishedBlockFactsMods
                 || (BuiltInRegistries.FLUID.size() > 3 && fluidTagsBound && !publishedBlockFactsFluidTags);
-            if (!needRefresh || !runtime.isInitialized()) {
-                return;
+            if (needRefresh) {
+                byte[] mbf1 = Mc264BlockFacts.buildMbf1(registeredBlocksByDefId, fluidTagsBound);
+                if (mbf1 != null && runtime.publishBlockFactsRegion(mbf1)) {
+                    publishedBlockFactsStates = stateCount;
+                    publishedBlockFactsMods = modCount;
+                    publishedBlockFactsFluidTags = fluidTagsBound;
+                    publishedBlockFactsEpoch = epoch;
+                    runtime.diagnostics().info(
+                        "BLOCK_FACTS_OK",
+                        "Published MBF1=" + mbf1.length + " B (states=" + stateCount + ", modBlocks=" + modCount + ")"
+                    );
+                }
             }
-            byte[] mbf1 = Mc264BlockFacts.buildMbf1(registeredBlocksByDefId, fluidTagsBound);
-            if (mbf1 != null && runtime.publishBlockFactsRegion(mbf1)) {
-                publishedBlockFactsStates = stateCount;
-                publishedBlockFactsMods = modCount;
-                publishedBlockFactsFluidTags = fluidTagsBound;
-                publishedBlockFactsEpoch = epoch;
-                runtime.diagnostics().info(
-                    "BLOCK_FACTS_OK",
-                    "Published MBF1=" + mbf1.length + " B (states=" + stateCount + ", modBlocks=" + modCount + ")"
-                );
+            boolean compBound = Mc264BlockOps.areItemComponentsBound();
+            if (epoch != publishedBlockExtraEpoch || stateCount != publishedBlockExtraStates || (compBound && !publishedBlockExtraComponentsBound)) {
+                MinecraftServer srv = this.server;
+                RegistryAccess ra = srv != null ? srv.registryAccess() : null;
+                byte[] mbx1 = Mc264BlockOps.buildMbx1(ra, compBound);
+                if (mbx1 != null && runtime.publishBlockExtraRegion(mbx1)) {
+                    publishedBlockExtraStates = stateCount;
+                    publishedBlockExtraComponentsBound = compBound;
+                    publishedBlockExtraEpoch = epoch;
+                }
             }
         }
     }
@@ -12615,15 +12651,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             resendInteractState(player, sl, pos, face);
             return InteractionResult.PASS;
         }
-        if ((ad.runtime.activeHooksMask() & HostAbi.HOOK_BLOCK_INTERACT) == 0L) {
-            return null;
-        }
         if (gameType == GameType.SPECTATOR) {
             return null;
         }
         BlockState state = sl.getBlockState(pos);
         Block block = state.getBlock();
         if (!block.isEnabled(sl.enabledFeatures())) {
+            return null;
+        }
+        InteractionResult useFirst = Mc264BlockOps.tryDispatchItemUseFirst(
+            ad, player, sl, stack, hand, hit, state, gameTime
+        );
+        if (useFirst != null) {
+            return useFirst;
+        }
+        if ((ad.runtime.activeHooksMask() & HostAbi.HOOK_BLOCK_INTERACT) == 0L) {
             return null;
         }
         if (block instanceof MarrowBlockBases.MarrowBlockRef) {
@@ -12637,21 +12679,27 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int flags = player.isCreative() ? WorldEventGate.EV_FLAG_CREATIVE : 0;
         boolean sneaking = player.isCrouching() || player.isShiftKeyDown();
         int handOrdinal = hand.ordinal();
-        int rc = ad.runtime.onBlockEvent(
-            false,
-            false,
-            HostAbi.EV_BLOCK_INTERACT,
-            player.getId(),
-            dimensionId(sl),
-            pos.getX(), pos.getY(), pos.getZ(),
-            face != null ? face.get3DDataValue() : 0,
-            state,
-            handOrdinal,
-            sneaking,
-            stack != null ? stack : ItemStack.EMPTY,
-            flags,
-            blockHash
-        );
+        HostCoreRuntime.EventHitSnapshot prevHit = Mc264BlockOps.stageHit(ad.runtime, pos, hit);
+        int rc;
+        try {
+            rc = ad.runtime.onBlockEvent(
+                false,
+                false,
+                HostAbi.EV_BLOCK_INTERACT,
+                player.getId(),
+                dimensionId(sl),
+                pos.getX(), pos.getY(), pos.getZ(),
+                face != null ? face.get3DDataValue() : 0,
+                state,
+                handOrdinal,
+                sneaking,
+                stack != null ? stack : ItemStack.EMPTY,
+                flags,
+                blockHash
+            );
+        } finally {
+            ad.runtime.popEventHit(prevHit);
+        }
         if ((rc & MarrowBlock.INTERACT_CANCEL_MASK) != 0) {
             ad.runtime.recordHandledItemUseOn(player.getId(), handOrdinal, gameTime);
             if (hand == InteractionHand.MAIN_HAND) {
@@ -12712,7 +12760,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         long pos64 = WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ());
         BlockState state = level.getBlockState(pos);
-        if (!(state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef)) {
+        boolean isMarrowBlock = state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef;
+        if (!isMarrowBlock && (state.isAir() || (ad.runtime.activeHooksMask() & HostAbi.HOOK_BLOCK_BREAK) == 0L)) {
             ad.runtime.enterPlayerDestroyScope(level, pos64, false);
             return false;
         }
@@ -12729,6 +12778,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (player.hasCorrectToolForDrops(state)) {
             flags |= WorldEventGate.EV_FLAG_CAN_HARVEST;
         }
+        Identifier breakBlockId = isMarrowBlock ? null : BuiltInRegistries.BLOCK.getKey(state.getBlock());
+        long breakBlockHash = breakBlockId != null ? Xxh64.hash(breakBlockId.toString()) : 0L;
         int rc = ad.runtime.onBlockEvent(
             false,
             false,
@@ -12741,7 +12792,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             0,
             player.isShiftKeyDown(),
             held,
-            flags
+            flags,
+            breakBlockHash
         );
         // Clear the shared latch only; do not OR it into suppress because a nested break during
         // drainServerCommandsForActor (for example CMD_SET_BLOCK) could have flipped it to true.

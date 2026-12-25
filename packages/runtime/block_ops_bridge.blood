@@ -1,0 +1,1005 @@
+namespace runtime
+
+// Runtime bridge for Pillar E block operations:
+//   - `MBX1` v1 extended block metadata (`marrow.block_extra_region`)
+//   - `EventHit` 16 B mailbox (`marrow.event_hit_region`)
+//   - `MLM1` v1 `HOOK_LOOT_MODIFY` 16 KiB mailbox (`marrow.loot_mailbox_region`)
+//   - Synchronous FFM host-call trampoline (`marrow.host_sync_call`)
+//   - `MTAG_FLAG_NAMES` tag string enumeration (`Data.tag_ids`, `tag_name`, `entry_tags`)
+//   - `Core.event_hit`, `WorldRead` block-ops, and `WorldWrite` loot/placement dispatch.
+
+/// Native config key carrying `"<addr>:<len>"` of the retained `MBX1` v1 extended block metadata region.
+pub const CFG_BLOCK_EXTRA_REGION: str = "marrow.block_extra_region"
+/// Native config key carrying `"<addr>:<len>"` of the reusable 16-byte `EventHit` mailbox region.
+pub const CFG_EVENT_HIT_REGION: str = "marrow.event_hit_region"
+/// Native config key carrying `"<addr>:<len>"` of the reusable 16 KiB `MLM1` v1 loot-modify mailbox region.
+pub const CFG_LOOT_MAILBOX_REGION: str = "marrow.loot_mailbox_region"
+
+/// Exact byte size of the reusable `EventHit` mailbox region.
+pub const EVENT_HIT_MAILBOX_BYTES: u64 = 16u64
+/// Exact byte size of the reusable `MLM1` v1 loot-modify mailbox region (`16 KiB`).
+pub const LOOT_MAILBOX_BYTES: u64 = 16_384u64
+/// Little-endian magic tag for `MLM1` v1 loot-modify mailboxes (`"MLM1"`).
+pub const MLM1_MAGIC: u32 = 0x314D_4C4Du32
+/// Supported `MLM1` mailbox version (`1`).
+pub const MLM1_VERSION: u32 = 1u32
+priv const MLM1_INFO_OFF: u64 = 8u64
+priv const MLM1_EDIT_COUNT_OFF: u64 = 88u64
+priv const MLM1_STACKS_OFF: u64 = 96u64
+priv const MLM1_EDITS_OFF: u64 = 4192u64
+
+/// `MTAG` v1 header flag indicating a contiguous UTF-8 tag-name trailer after `members`.
+pub const RT_MTAG_FLAG_NAMES: u32 = 1u32 << 3u32
+
+/// Synchronous host-call opcode: evaluate `Block.getStateForPlacement` + `canSurvive`.
+pub const HC_BLOCK_PLACEMENT_STATE: u32 = 101u32
+/// Synchronous host-call opcode: place block with `mayInteract`, `canSurvive`, `setPlacedBy`, and `Stats.ITEM_USED`.
+pub const HC_PLACE_BLOCK_AS: u32 = 102u32
+/// Synchronous host-call opcode: evaluate live `ItemStack.isCorrectToolForDrops` for patched (`meta_id != 0`) stacks.
+pub const HC_BLOCK_TOOL_CHECK: u32 = 103u32
+
+// ---------------------------------------------------------------------------
+// Config ingestion
+// ---------------------------------------------------------------------------
+
+priv fn rt_apply_block_extra_region(mut core: RuntimeCore, val: str) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        if core.world_borrowed_to_bridge {
+            let bh: u64 = bridge_handle()
+            if bh != 0u64 {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                defer rt_box_put<HostBridge>(bh, move b_bx)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                world_mirror.clear_block_extra(mut b_sl[0u64].world_mirror)
+            }
+        } else {
+            world_mirror.clear_block_extra(mut core.world_mirror)
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || len < world_mirror.MBX1_HEADER_BYTES || len > world_mirror.MBX1_MAX_BYTES {
+        return false
+    }
+    let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut raw_buf.view_of_mut())
+    if core.world_borrowed_to_bridge {
+        let bh: u64 = bridge_handle()
+        if bh == 0u64 {
+            return false
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        return world_mirror.apply_block_extra_mbx1(mut b_sl[0u64].world_mirror, move raw_buf)
+    }
+    world_mirror.apply_block_extra_mbx1(mut core.world_mirror, move raw_buf)
+}
+
+priv fn rt_apply_event_hit_region(val: str) -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if val.len() == 0u64 || val == "0" {
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].event_hit_mailbox_addr = 0u64
+            b_sl[0u64].current_event_hit = .None
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else { return false }
+    if addr == 0u64 || (addr & 3u64) != 0u64 || len != EVENT_HIT_MAILBOX_BYTES || bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].event_hit_mailbox_addr = addr
+    true
+}
+
+priv fn rt_apply_loot_mailbox_region(val: str) -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if val.len() == 0u64 || val == "0" {
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].loot_mailbox_addr = 0u64
+            b_sl[0u64].in_loot_modify = false
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else { return false }
+    if addr == 0u64 || (addr & 7u64) != 0u64 || len != LOOT_MAILBOX_BYTES || bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].loot_mailbox_addr = addr
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Per-dispatch EventHit & LootModify scoping
+// ---------------------------------------------------------------------------
+
+priv fn rt_load_bridge_event_hit(hook_bit: u64, ev_ctx: marrow.EventContext) needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return }
+    let wants_hit: bool = hook_bit == wire.HOOK_BLOCK_INTERACT
+        || hook_bit == wire.HOOK_BLOCK_ATTACK
+        || (hook_bit == wire.HOOK_ITEM_ACTION
+            && ev_ctx.face != 255u8
+            && (ev_ctx.flags & marrow.EV_FLAG_ENTITY_INTERACT) == 0u32)
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if !wants_hit || b_sl[0u64].event_hit_mailbox_addr == 0u64 {
+        b_sl[0u64].current_event_hit = .None
+        return
+    }
+    let raw: [u8; 16] = [0u8; 16]
+    sys.SysC.msys_mem_copy(b_sl[0u64].event_hit_mailbox_addr, mut raw)
+    b_sl[0u64].current_event_hit = marrow.decode_event_hit(raw)
+}
+
+priv fn rt_clear_bridge_event_hit() needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].current_event_hit = .None
+}
+
+priv fn rt_set_bridge_in_loot_modify(active: bool) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].in_loot_modify = active
+}
+
+// ---------------------------------------------------------------------------
+// Direct HostBridge helpers (shared by RuntimeWorldRead/Write and loader.blood)
+// ---------------------------------------------------------------------------
+
+priv fn rtw_block_plant_info(b: HostBridge, state_id: u32) -> Option<marrow.BlockPlantInfo> {
+    if rt_bridge_uses_live_world(b) || world_mirror.block_extra_state_count(b.world_mirror.block_extra) > 0u32 {
+        let .Some(p) = world_mirror.get_block_plant_info(b.world_mirror.block_facts, b.world_mirror.block_extra, state_id) else {
+            return .None
+        }
+        return .Some(marrow.BlockPlantInfo {
+            kind: p.kind,
+            is_mature: p.is_mature,
+            bonemealable: p.bonemealable,
+            age: p.age,
+            max_age: p.max_age,
+            replant_state_id: p.replant_state_id,
+            block_hash: p.block_hash,
+            block_item_hash: p.block_item_hash,
+            clone_item_hash: p.clone_item_hash,
+        })
+    }
+    b.sim.block_ops.plant_info.lookup(state_id)
+}
+
+priv fn rtw_block_meta(b: HostBridge, state_id: u32) -> Option<marrow.BlockMeta> {
+    if rt_bridge_uses_live_world(b) || world_mirror.block_extra_state_count(b.world_mirror.block_extra) > 0u32 {
+        let .Some(m) = world_mirror.get_block_meta(b.world_mirror.block_facts, b.world_mirror.block_extra, state_id) else {
+            return .None
+        }
+        return .Some(marrow.BlockMeta {
+            block_hash: m.block_hash,
+            block_item_hash: m.block_item_hash,
+            clone_item_hash: m.clone_item_hash,
+            fluid_hash: m.fluid_hash,
+            fluid_bucket_hash: m.fluid_bucket_hash,
+            host_state_id: m.host_state_id,
+            light_emission: m.light_emission,
+            flags: m.flags,
+        })
+    }
+    b.sim.block_ops.block_meta.lookup(state_id)
+}
+
+priv fn rtw_block_class_name(b: HostBridge, state_id: u32, mut out: [u8]) -> i64 {
+    if rt_bridge_uses_live_world(b) || world_mirror.block_extra_state_count(b.world_mirror.block_extra) > 0u32 {
+        return world_mirror.get_block_class_name(b.world_mirror.block_facts, b.world_mirror.block_extra, state_id, mut out)
+    }
+    if b.sim.block_ops.block_class_names.lookup(state_id) is .Some(nm) {
+        let raw: [u8] = nm
+        let n: u64 = if raw.len() < out.len() { raw.len() } else { out.len() }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = raw[i]
+            i += 1u64
+        }
+        return raw.len().to_i64()
+    }
+    -1i64
+}
+
+priv fn rtw_item_to_block(b: HostBridge, item_hash: u64) -> Option<u32> {
+    if rt_bridge_uses_live_world(b) || world_mirror.block_extra_state_count(b.world_mirror.block_extra) > 0u32 {
+        return world_mirror.get_item_to_block(b.world_mirror.block_extra, item_hash)
+    }
+    b.sim.block_ops.item_to_block.lookup(item_hash)
+}
+
+priv fn rtw_block_to_item(b: HostBridge, state_id: u32) -> u64 {
+    if rt_bridge_uses_live_world(b) || world_mirror.block_extra_state_count(b.world_mirror.block_extra) > 0u32 {
+        return world_mirror.get_block_to_item(b.world_mirror.block_facts, b.world_mirror.block_extra, state_id)
+    }
+    match b.sim.block_ops.block_meta.lookup(state_id) {
+        .Some(m) => m.block_item_hash,
+        .None => 0u64,
+    }
+}
+
+priv fn rtw_block_tool_check(mut b: HostBridge, player_id: u32, slot: u32, state_id: u32) -> u32 needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        let (mask, meta_id): (u32, u32) = world_mirror.get_player_block_tool_check(b.world_mirror, eid, slot, state_id)
+        // Stacks with a component patch may override DataComponents.TOOL; ask the live host if available.
+        if (meta_id != 0u32 || mask == 0u32) && b.host_sync_call_fn != 0u64 {
+            let req: [u8; 12] = [0u8; 12]
+            wire.put_u32_le(mut req, 0u64, player_id)
+            wire.put_u32_le(mut req, 4u64, slot)
+            wire.put_u32_le(mut req, 8u64, state_id)
+            let resp: [u8; 4] = [0u8; 4]
+            let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BLOCK_TOOL_CHECK, req, mut resp)
+            if rc == 4i32 {
+                return wire.get_u32_le(resp, 0u64)
+            }
+        }
+        return mask
+    }
+    let i: u64 = 0u64
+    while i < b.sim.block_ops.tool_checks.len() {
+        let e: marrow.SimToolCheckEntry = b.sim.block_ops.tool_checks[i]
+        if e.player_id == player_id && e.slot == slot && e.state_id == state_id {
+            return e.mask
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+priv fn rtw_break_progress(mut b: HostBridge) -> Option<(i32, i32, i32, f32)> needs { sys.SysC } {
+    if b.is_server_hook || svc_recipes_is_dedicated_server(b) {
+        return .None
+    }
+    if b.world_meta_ring_addr != 0u64 {
+        let _drained: u32 = rt_drain_world_meta_if_bound(mut b)
+    } else {
+        let _synced: u32 = rt_sync_world_meta_from_bridge(mut b)
+    }
+    if rt_bridge_uses_live_world(b) || b.world_meta_ring_addr != 0u64 || b.world_meta.touched {
+        return rt_world_meta_break_progress(b.world_meta)
+    }
+    b.sim.block_ops.break_progress
+}
+
+priv fn rtw_block_placement_state(
+    b: HostBridge,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    hit_x: f32,
+    hit_y: f32,
+    hit_z: f32,
+    item_hash: u64,
+) -> Option<u32> needs { sys.SysC } {
+    if face > 5u8 || item_hash == 0u64 || !std.f32.is_finite(hit_x) || !std.f32.is_finite(hit_y) || !std.f32.is_finite(hit_z) {
+        return .None
+    }
+    if b.host_sync_call_fn != 0u64 {
+        let req: [u8; 48] = [0u8; 48]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, dim)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        req[20u64] = face
+        req[21u64] = if b.is_server_hook { 1u8 } else { 0u8 }
+        wire.put_f32_le(mut req, 24u64, hit_x)
+        wire.put_f32_le(mut req, 28u64, hit_y)
+        wire.put_f32_le(mut req, 32u64, hit_z)
+        wire.put_u64_le(mut req, 40u64, item_hash)
+        let resp: [u8; 8] = [0u8; 8]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BLOCK_PLACEMENT_STATE, req, mut resp)
+        if rc == 8i32 && wire.get_u32_le(resp, 0u64) != 0u32 {
+            return .Some(wire.get_u32_le(resp, 4u64))
+        }
+        return .None
+    }
+    if rt_bridge_uses_live_world(b) {
+        return .None
+    }
+    b.sim.block_ops.item_to_block.lookup(item_hash)
+}
+
+priv fn rtw_drop_block_loot(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    player_id: u32,
+    tool_slot: u16,
+    subtract_item_hash: u64,
+    subtract_count: u32,
+    flags: u32,
+) -> bool needs { sys.SysC } {
+    let payload: [u8; 48] = [0u8; 48]
+    if !marrow.encode_drop_block_loot(mut payload, dim, x, y, z, state_id, player_id, tool_slot, subtract_item_hash, subtract_count, flags) {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || !rt_bridge_has_cmd_ring(b) {
+            return false
+        }
+        return rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_DROP_BLOCK_LOOT, 0u16, payload)
+    }
+    if rt_bridge_has_cmd_ring(b) {
+        return rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_DROP_BLOCK_LOOT, 0u16, payload)
+    }
+    b.sim.block_ops.loot_drops.push(marrow.SimBlockLootDrop {
+        dim, x, y, z, state_id, player_id, tool_slot, subtract_item_hash, subtract_count, flags,
+    })
+    true
+}
+
+priv fn rtw_place_block_as(
+    mut b: HostBridge,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    item_hash: u64,
+) -> bool needs { sys.SysC } {
+    if state_id == 0u32 {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) && !b.is_server_hook {
+        return false
+    }
+    if b.host_sync_call_fn != 0u64 {
+        let req: [u8; 32] = [0u8; 32]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, dim)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        wire.put_u32_le(mut req, 20u64, state_id)
+        wire.put_u64_le(mut req, 24u64, item_hash)
+        let resp: [u8; 1] = [0u8; 1]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_PLACE_BLOCK_AS, req, mut resp)
+        return rc == 1i32 && resp[0u64] != 0u8
+    }
+    if rt_bridge_uses_live_world(b) {
+        return false
+    }
+    b.sim.block_ops.placed_blocks.push(marrow.SimPlacedBlock { player_id, dim, x, y, z, state_id, item_hash })
+    true
+}
+
+priv fn rtw_loot_info(b: HostBridge) -> Option<marrow.LootContextInfo> needs { sys.SysC } {
+    if b.in_loot_modify && b.loot_mailbox_addr != 0u64 {
+        let hdr: [u8; 88] = [0u8; 88]
+        sys.SysC.msys_mem_copy(b.loot_mailbox_addr, mut hdr)
+        if wire.get_u32_le(hdr, 0u64) != MLM1_MAGIC || wire.get_u32_le(hdr, 4u64) != MLM1_VERSION {
+            return .None
+        }
+        return marrow.decode_loot_context_info(hdr[MLM1_INFO_OFF..88u64])
+    }
+    if !rt_bridge_uses_live_world(b) {
+        return b.sim.block_ops.loot_ctx
+    }
+    .None
+}
+
+priv fn rtw_loot_stacks(b: HostBridge, mut out: [marrow.LootStack]) -> u32 needs { sys.SysC } {
+    if out.len() == 0u64 { return 0u32 }
+    if b.in_loot_modify && b.loot_mailbox_addr != 0u64 {
+        let .Some(info) = rtw_loot_info(b) else { return 0u32 }
+        let avail0: u64 = info.stack_count.to_u64()
+        let avail: u64 = if avail0 < marrow.LOOT_MAX_STACKS { avail0 } else { marrow.LOOT_MAX_STACKS }
+        let n: u64 = if avail < out.len() { avail } else { out.len() }
+        let rec: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < n {
+            sys.SysC.msys_mem_copy(b.loot_mailbox_addr + MLM1_STACKS_OFF + i * 16u64, mut rec)
+            out[i] = marrow.decode_loot_stack(rec) ?? marrow.loot_stack_empty()
+            i += 1u64
+        }
+        return n.to_u32()
+    }
+    if !rt_bridge_uses_live_world(b) && b.sim.block_ops.loot_ctx.is_some() {
+        let n: u64 = if b.sim.block_ops.loot_stacks.len() < out.len() { b.sim.block_ops.loot_stacks.len() } else { out.len() }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = b.sim.block_ops.loot_stacks[i]
+            i += 1u64
+        }
+        return n.to_u32()
+    }
+    0u32
+}
+
+priv fn rtw_loot_edit(mut b: HostBridge, edit: marrow.LootEdit) -> bool needs { sys.SysC } {
+    let enc: [u8; 32] = [0u8; 32]
+    if !marrow.encode_loot_edit(mut enc, edit) {
+        return false
+    }
+    if b.in_loot_modify && b.loot_mailbox_addr != 0u64 {
+        let cnt_buf: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(b.loot_mailbox_addr + MLM1_EDIT_COUNT_OFF, mut cnt_buf)
+        let cur: u64 = wire.get_u32_le(cnt_buf, 0u64).to_u64()
+        if cur >= marrow.LOOT_MAX_EDITS {
+            return false
+        }
+        sys.SysC.msys_mem_write(b.loot_mailbox_addr + MLM1_EDITS_OFF + cur * 32u64, enc)
+        wire.put_u32_le(mut cnt_buf, 0u64, (cur + 1u64).to_u32())
+        sys.SysC.msys_mem_write(b.loot_mailbox_addr + MLM1_EDIT_COUNT_OFF, cnt_buf)
+        return true
+    }
+    if !rt_bridge_uses_live_world(b) && b.sim.block_ops.loot_ctx.is_some() {
+        if b.sim.block_ops.loot_edits.len() >= marrow.LOOT_MAX_EDITS {
+            return false
+        }
+        b.sim.block_ops.loot_edits.push(edit)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// MTAG_FLAG_NAMES readers (no extra runtime -> datapack DAG edge)
+// ---------------------------------------------------------------------------
+
+priv fn rt_mtag_names_layout(raw: [u8]) -> Option<(u64, u64, u64, u64, u64)> {
+    let n: u64 = raw.len()
+    if n < RT_MTAG_HEADER_BYTES { return .None }
+    if std.bytes.load_u32_le(raw, 0u64) != RT_MTAG_MAGIC || std.bytes.load_u32_le(raw, 4u64) != RT_MTAG_VERSION {
+        return .None
+    }
+    let flags: u32 = std.bytes.load_u32_le(raw, 40u64)
+    if (flags & RT_MTAG_FLAG_NAMES) == 0u32 { return .None }
+    let tag_n: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let mem_n: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let avail: u64 = n - RT_MTAG_HEADER_BYTES
+    if tag_n > avail / RT_MTAG_DEF_BYTES { return .None }
+    let mem_base: u64 = RT_MTAG_HEADER_BYTES + tag_n * RT_MTAG_DEF_BYTES
+    let rem: u64 = n - mem_base
+    if mem_n > rem / 8u64 { return .None }
+    let spans_base: u64 = mem_base + mem_n * 8u64
+    let after_mem: u64 = n - spans_base
+    if tag_n > after_mem / 8u64 { return .None }
+    let pool_base: u64 = spans_base + tag_n * 8u64
+    .Some((tag_n, mem_n, mem_base, spans_base, pool_base))
+}
+
+priv fn rt_mtag_member_contains(raw: [u8], mem_base: u64, m_off: u64, m_len: u64, entry_hash: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = m_len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let v: u64 = std.bytes.load_u64_le(raw, mem_base + (m_off + mid) * 8u64)
+        if v < entry_hash {
+            lo = mid + 1u64
+        } else if v > entry_hash {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rt_mtag_collect_names(raw: [u8], kind_code: u64, filter_entry: Option<u64>, mut out: Vec<str>) {
+    if kind_code >= RT_MTAG_KIND_COUNT { return }
+    let .Some((tag_n, mem_n, mem_base, spans_base, pool_base)) = rt_mtag_names_layout(raw) else { return }
+    let start: u64 = std.bytes.load_u32_le(raw, 16u64 + kind_code * 4u64).to_u64()
+    let end: u64 = std.bytes.load_u32_le(raw, 20u64 + kind_code * 4u64).to_u64()
+    if start > end || end > tag_n { return }
+    let pool_len: u64 = raw.len() - pool_base
+    let i: u64 = start
+    while i < end {
+        let keep: bool = match filter_entry {
+            .None => true,
+            .Some(eh) => {
+                let doff: u64 = RT_MTAG_HEADER_BYTES + i * RT_MTAG_DEF_BYTES
+                let m_off: u64 = std.bytes.load_u32_le(raw, doff + 8u64).to_u64()
+                let m_len: u64 = std.bytes.load_u32_le(raw, doff + 12u64).to_u64()
+                m_off <= mem_n && m_len <= mem_n - m_off && rt_mtag_member_contains(raw, mem_base, m_off, m_len, eh)
+            },
+        }
+        if keep {
+            let so: u64 = spans_base + i * 8u64
+            let noff: u64 = std.bytes.load_u32_le(raw, so).to_u64()
+            let nlen: u64 = std.bytes.load_u32_le(raw, so + 4u64).to_u64()
+            if nlen > 0u64 && noff <= pool_len && nlen <= pool_len - noff {
+                let sl: [u8] = raw[(pool_base + noff)..(pool_base + noff + nlen)]
+                let s_opt: Option<str> = try { .Some(std.text.from_utf8_slice(sl)?) } catch { std.Malformed { .. } => .None }
+                if s_opt is .Some(s) {
+                    out.push(move s)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn rt_mtag_lookup_name(raw: [u8], kind_code: u64, tag_hash: u64) -> Option<str> {
+    if kind_code >= RT_MTAG_KIND_COUNT || tag_hash == 0u64 { return .None }
+    let .Some((tag_n, _mem_n, _mem_base, spans_base, pool_base)) = rt_mtag_names_layout(raw) else { return .None }
+    let start: u64 = std.bytes.load_u32_le(raw, 16u64 + kind_code * 4u64).to_u64()
+    let end: u64 = std.bytes.load_u32_le(raw, 20u64 + kind_code * 4u64).to_u64()
+    if start > end || end > tag_n { return .None }
+    let pool_len: u64 = raw.len() - pool_base
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = std.bytes.load_u64_le(raw, RT_MTAG_HEADER_BYTES + mid * RT_MTAG_DEF_BYTES)
+        if h < tag_hash {
+            lo = mid + 1u64
+        } else if h > tag_hash {
+            hi = mid
+        } else {
+            let so: u64 = spans_base + mid * 8u64
+            let noff: u64 = std.bytes.load_u32_le(raw, so).to_u64()
+            let nlen: u64 = std.bytes.load_u32_le(raw, so + 4u64).to_u64()
+            if nlen == 0u64 || noff > pool_len || nlen > pool_len - noff { return .None }
+            let sl: [u8] = raw[(pool_base + noff)..(pool_base + noff + nlen)]
+            return try { .Some(std.text.from_utf8_slice(sl)?) } catch { std.Malformed { .. } => .None }
+        }
+    }
+    .None
+}
+
+priv fn rtw_build_tag_lines(mut b: HostBridge, kind: u8, filter_entry: Option<u64>) -> (Vec<u8>, u64) needs { sys.SysC } {
+    sync_bridge_content_pack(mut b)
+    rtw_sync_vanilla_mtag(mut b)
+    let kc: u64 = kind.to_u64()
+    let names: Vec<str> = Vec.new<str>()
+    rt_mtag_collect_names(b.vanilla_mtag.view_of(), kc, filter_entry, mut names)
+    rt_mtag_collect_names(b.sim.content_pack.view_of(), kc, filter_entry, mut names)
+    let ei: u64 = 0u64
+    while ei < b.extra_content_packs.len() {
+        rt_mtag_collect_names(b.extra_content_packs[ei].view_of(), kc, filter_entry, mut names)
+        ei += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < b.clot_mtag_tables.len() {
+        rt_mtag_collect_names(b.clot_mtag_tables[bi].view_of(), kc, filter_entry, mut names)
+        bi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < b.sim.block_ops.named_tags.len() {
+        if b.sim.block_ops.named_tags[si].kind == kind {
+            let keep: bool = match filter_entry {
+                .None => true,
+                .Some(eh) => b.sim.block_ops.named_tags[si].members.contains(eh),
+            }
+            if keep {
+                names.push(b.sim.block_ops.named_tags[si].name.clone())
+            }
+        }
+        si += 1u64
+    }
+    if names.len() > 1u64 {
+        names.sort()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        if ni == 0u64 || names[ni] != names[ni - 1u64] {
+            out.push_str(names[ni])
+            out.push_byte('\n')
+        }
+        ni += 1u64
+    }
+    let vec: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let stamp: u64 = std.hash.xxh64(vec.view_of(), 0u64) | 1u64
+    (move vec, stamp)
+}
+
+priv fn rtw_find_tag_name(mut b: HostBridge, kind: u8, tag_hash: u64) -> Option<str> needs { sys.SysC } {
+    sync_bridge_content_pack(mut b)
+    rtw_sync_vanilla_mtag(mut b)
+    let kc: u64 = kind.to_u64()
+    if rt_mtag_lookup_name(b.vanilla_mtag.view_of(), kc, tag_hash) is .Some(s) { return .Some(s) }
+    if rt_mtag_lookup_name(b.sim.content_pack.view_of(), kc, tag_hash) is .Some(s) { return .Some(s) }
+    let ei: u64 = 0u64
+    while ei < b.extra_content_packs.len() {
+        if rt_mtag_lookup_name(b.extra_content_packs[ei].view_of(), kc, tag_hash) is .Some(s) { return .Some(s) }
+        ei += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < b.clot_mtag_tables.len() {
+        if rt_mtag_lookup_name(b.clot_mtag_tables[bi].view_of(), kc, tag_hash) is .Some(s) { return .Some(s) }
+        bi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < b.sim.block_ops.named_tags.len() {
+        if b.sim.block_ops.named_tags[si].kind == kind && b.sim.block_ops.named_tags[si].tag_hash == tag_hash {
+            return .Some(b.sim.block_ops.named_tags[si].name.clone())
+        }
+        si += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Vtable opcode dispatchers (called from loader.blood)
+// ---------------------------------------------------------------------------
+
+priv fn svc_core_event_hit(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < marrow.EVENT_HIT_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let hit_opt: Option<marrow.EventHit> = if b_sl[0u64].current_event_hit.is_some() {
+        b_sl[0u64].current_event_hit
+    } else if b_sl[0u64].frame_addr == 0u64 {
+        b_sl[0u64].sim.block_ops.event_hit
+    } else {
+        .None
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+    let out_buf: [u8; 16] = [0u8; 16]
+    let h: marrow.EventHit = hit_opt ?? marrow.event_hit_empty()
+    let _ok: bool = marrow.encode_event_hit(mut out_buf, h)
+    svc_reply_bytes(out_ptr, out_cap, out_buf)
+}
+
+priv fn svc_wr_block_ops(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WR_BLOCK_PLANT_INFO {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let sid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<marrow.BlockPlantInfo> = rtw_block_plant_info(b_sl[0u64], sid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match res {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(pi) => {
+                let buf: [u8; 41] = [0u8; 41]
+                buf[0u64] = 1u8
+                let _ok: bool = marrow.encode_block_plant_info(mut buf[1u64..41u64], pi)
+                svc_reply_bytes(out_ptr, out_cap, buf)
+            },
+        }
+    }
+    if op == marrow.OP_WR_BLOCK_META {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let sid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<marrow.BlockMeta> = rtw_block_meta(b_sl[0u64], sid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match res {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(bm) => {
+                let buf: [u8; 49] = [0u8; 49]
+                buf[0u64] = 1u8
+                let _ok: bool = marrow.encode_block_meta(mut buf[1u64..49u64], bm)
+                svc_reply_bytes(out_ptr, out_cap, buf)
+            },
+        }
+    }
+    if op == marrow.OP_WR_BLOCK_CLASS_NAME {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let sid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        let avail: u64 = out_cap.to_u64() - 12u64
+        let cap0: u64 = if req_max < avail { req_max } else { avail }
+        let cap: u64 = if cap0 < 1024u64 { cap0 } else { 1024u64 }
+        let buf: [u8; 1036] = [0u8; 1036]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let total: i64 = rtw_block_class_name(b_sl[0u64], sid, mut buf[12u64..(12u64 + cap)])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let copied: u64 = if total <= 0i64 { 0u64 } else if total.to_u64() < cap { total.to_u64() } else { cap }
+        wire.put_i64_le(mut buf, 0u64, total)
+        wire.put_u32_le(mut buf, 8u64, copied.to_u32())
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..(12u64 + copied)])
+    }
+    if op == marrow.OP_WR_ITEM_TO_BLOCK {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ih: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<u32> = rtw_item_to_block(b_sl[0u64], ih)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match res {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(sid) => {
+                let buf: [u8; 5] = [0u8; 5]
+                buf[0u64] = 1u8
+                wire.put_u32_le(mut buf, 1u64, sid)
+                svc_reply_bytes(out_ptr, out_cap, buf)
+            },
+        }
+    }
+    if op == marrow.OP_WR_BLOCK_TO_ITEM {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let sid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ih: u64 = rtw_block_to_item(b_sl[0u64], sid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u64(out_ptr, out_cap, ih)
+    }
+    if op == marrow.OP_WR_BLOCK_TOOL_CHECK {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let slot: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let sid: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let mask: u32 = rtw_block_tool_check(mut b_sl[0u64], pid, slot, sid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u32(out_ptr, out_cap, mask)
+    }
+    if op == marrow.OP_WR_BREAK_PROGRESS {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let res: Option<(i32, i32, i32, f32)> = rtw_break_progress(mut b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match res {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some((x, y, z, p)) => {
+                let buf: [u8; 17] = [0u8; 17]
+                buf[0u64] = 1u8
+                wire.put_i32_le(mut buf, 1u64, x)
+                wire.put_i32_le(mut buf, 5u64, y)
+                wire.put_i32_le(mut buf, 9u64, z)
+                wire.put_f32_le(mut buf, 13u64, p)
+                svc_reply_bytes(out_ptr, out_cap, buf)
+            },
+        }
+    }
+    if op == marrow.OP_WR_BLOCK_PLACEMENT_STATE {
+        if in_bytes.len() != marrow.BLOCK_PLACEMENT_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let dim: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 16u64)
+        let face: u8 = in_bytes[20u64]
+        let hx: f32 = wire.get_f32_le(in_bytes, 24u64)
+        let hy: f32 = wire.get_f32_le(in_bytes, 28u64)
+        let hz: f32 = wire.get_f32_le(in_bytes, 32u64)
+        let ih: u64 = wire.get_u64_le(in_bytes, 40u64)
+        if face > 5u8 || !std.f32.is_finite(hx) || !std.f32.is_finite(hy) || !std.f32.is_finite(hz) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<u32> = rtw_block_placement_state(b_sl[0u64], pid, dim, x, y, z, face, hx, hy, hz, ih)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match res {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(sid) => {
+                let buf: [u8; 5] = [0u8; 5]
+                buf[0u64] = 1u8
+                wire.put_u32_le(mut buf, 1u64, sid)
+                svc_reply_bytes(out_ptr, out_cap, buf)
+            },
+        }
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn svc_ww_block_ops(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WW_DROP_BLOCK_LOOT {
+        if in_bytes.len() != marrow.DROP_BLOCK_LOOT_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if wire.get_u16_le(in_bytes, 26u64) != 0u16 || wire.get_u32_le(in_bytes, 44u64) != 0u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let sid: u32 = wire.get_u32_le(in_bytes, 16u64)
+        let pid: u32 = wire.get_u32_le(in_bytes, 20u64)
+        let tslot: u16 = wire.get_u16_le(in_bytes, 24u64)
+        let sub_cnt: u32 = wire.get_u32_le(in_bytes, 28u64)
+        let sub_h: u64 = wire.get_u64_le(in_bytes, 32u64)
+        let flags: u32 = wire.get_u32_le(in_bytes, 40u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_drop_block_loot(mut b_sl[0u64], dim, x, y, z, sid, pid, tslot, sub_h, sub_cnt, flags)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_PLACE_BLOCK_AS {
+        if in_bytes.len() != marrow.PLACE_BLOCK_AS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let dim: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 16u64)
+        let sid: u32 = wire.get_u32_le(in_bytes, 20u64)
+        let ih: u64 = wire.get_u64_le(in_bytes, 24u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_place_block_as(mut b_sl[0u64], pid, dim, x, y, z, sid, ih)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_LOOT_INFO {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let res: Option<marrow.LootContextInfo> = rtw_loot_info(b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match res {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(ci) => {
+                let buf: [u8; 81] = [0u8; 81]
+                buf[0u64] = 1u8
+                let _ok: bool = marrow.encode_loot_context_info(mut buf[1u64..81u64], ci)
+                svc_reply_bytes(out_ptr, out_cap, buf)
+            },
+        }
+    }
+    if op == marrow.OP_WW_LOOT_STACKS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req_n: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.LOOT_STACK_WIRE_BYTES
+        let cap0: u64 = if req_n < fit { req_n } else { fit }
+        let cap: u64 = if cap0 < marrow.LOOT_MAX_STACKS { cap0 } else { marrow.LOOT_MAX_STACKS }
+        let tmp: Vec<marrow.LootStack> = Vec.filled<marrow.LootStack>(cap, marrow.loot_stack_empty())
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let got: u64 = if cap == 0u64 { 0u64 } else { rtw_loot_stacks(b_sl[0u64], mut tmp.view_of_mut()).to_u64() }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + got * marrow.LOOT_STACK_WIRE_BYTES, 0u8)
+        let rv: [u8] = resp.view_of_mut()
+        wire.put_u32_le(mut rv, 0u64, got.to_u32())
+        let i: u64 = 0u64
+        while i < got {
+            let off: u64 = 4u64 + i * marrow.LOOT_STACK_WIRE_BYTES
+            let _ok: bool = marrow.encode_loot_stack(mut rv[off..(off + marrow.LOOT_STACK_WIRE_BYTES)], tmp[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+    }
+    if op == marrow.OP_WW_LOOT_EDIT {
+        if in_bytes.len() != marrow.LOOT_EDIT_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(edit) = marrow.decode_loot_edit(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_loot_edit(mut b_sl[0u64], edit)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn svc_data_tag_strings(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_DATA_TAG_NAME {
+        if in_bytes.len() != marrow.TAG_NAME_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let kind: u8 = in_bytes[0u64]
+        let req_max: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        let tag_hash: u64 = wire.get_u64_le(in_bytes, 8u64)
+        let buf: [u8; 1036] = [0u8; 1036]
+        if kind >= marrow.TAG_KIND_COUNT || tag_hash == 0u64 {
+            wire.put_i64_le(mut buf, 0u64, -1i64)
+            wire.put_u32_le(mut buf, 8u64, 0u32)
+            return svc_reply_bytes(out_ptr, out_cap, buf[0u64..12u64])
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let found: Option<str> = rtw_find_tag_name(mut b_sl[0u64], kind, tag_hash)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let .Some(nm) = found else {
+            wire.put_i64_le(mut buf, 0u64, -1i64)
+            wire.put_u32_le(mut buf, 8u64, 0u32)
+            return svc_reply_bytes(out_ptr, out_cap, buf[0u64..12u64])
+        }
+        let raw: [u8] = nm
+        let avail: u64 = out_cap.to_u64() - 12u64
+        let cap0: u64 = if req_max < avail { req_max } else { avail }
+        let cap: u64 = if cap0 < 1024u64 { cap0 } else { 1024u64 }
+        let copied: u64 = if raw.len() < cap { raw.len() } else { cap }
+        wire.put_i64_le(mut buf, 0u64, raw.len().to_i64())
+        wire.put_u32_le(mut buf, 8u64, copied.to_u32())
+        let i: u64 = 0u64
+        while i < copied {
+            buf[12u64 + i] = raw[i]
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..(12u64 + copied)])
+    }
+    let (kind_u64, offset_u32, max_u32, filter_entry): (u64, u32, u32, Option<u64>) = if op == marrow.OP_DATA_TAG_IDS {
+        if in_bytes.len() != marrow.REGISTRY_IDS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((k, off, mx)) = marrow.decode_registry_ids_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        (k, off, mx, .None)
+    } else if op == marrow.OP_DATA_ENTRY_TAGS {
+        if in_bytes.len() != marrow.ENTRY_TAGS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let k: u64 = in_bytes[0u64].to_u64()
+        let off: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let mx: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let eh: u64 = wire.get_u64_le(in_bytes, 16u64)
+        (k, off, mx, .Some(eh))
+    } else {
+        return abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+    let hdr_len: u64 = marrow.REGISTRY_IDS_WIRE_RESP_HDR_BYTES
+    if out_cap.to_u64() < hdr_len { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let empty: [u8; 0] = []
+    if kind_u64 >= marrow.TAG_KIND_COUNT.to_u64() {
+        return svc_reply_files_chunk(out_ptr, out_cap, marrow.REGISTRY_IDS_ERR_NOT_FOUND, 0u64, empty)
+    }
+    if filter_entry is .Some(eh) {
+        if eh == 0u64 {
+            return svc_reply_files_chunk(out_ptr, out_cap, marrow.REGISTRY_IDS_ERR_NOT_FOUND, 0u64, empty)
+        }
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let (data, stamp): (Vec<u8>, u64) = rtw_build_tag_lines(mut b_sl[0u64], kind_u64.to_u8(), filter_entry)
+    rt_box_put<HostBridge>(bh, move b_bx)
+    let total: u64 = data.len()
+    let fit: u64 = out_cap.to_u64() - hdr_len
+    let want0: u64 = if max_u32.to_u64() < fit { max_u32.to_u64() } else { fit }
+    let want: u64 = if want0 < marrow.REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES { want0 } else { marrow.REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES }
+    let offset: u64 = offset_u32.to_u64()
+    let clen: u64 = if offset >= total { 0u64 } else if total - offset < want { total - offset } else { want }
+    if clen == 0u64 {
+        return svc_reply_files_chunk(out_ptr, out_cap, total.to_i64(), stamp, empty)
+    }
+    svc_reply_files_chunk(out_ptr, out_cap, total.to_i64(), stamp, data.view_of()[offset..(offset + clen)])
+}

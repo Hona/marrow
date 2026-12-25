@@ -188,21 +188,27 @@ public class MarrowItem extends Item {
         if ((runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) != 0L) {
             Mc264Adapter.refreshActingPlayer(player);
         }
-        boolean handled = runtime.dispatchItemAction(
-            player != null ? player.getId() : 0L,
-            Mc264Adapter.dimensionId(level),
-            pos.getX(), pos.getY(), pos.getZ(),
-            ctx.getClickedFace().get3DDataValue(),
-            Block.getId(state),
-            handOrdinal,
-            player != null && player.isShiftKeyDown(),
-            itemHash(),
-            stack != null ? stack.getCount() : 0,
-            stack,
-            false,
-            player != null && player.isCreative(),
-            blockHash
-        );
+        HostCoreRuntime.EventHitSnapshot prevHit = Mc264BlockOps.stageHit(runtime, pos, ctx.getClickLocation(), ctx.isInside());
+        boolean handled;
+        try {
+            handled = runtime.dispatchItemAction(
+                player != null ? player.getId() : 0L,
+                Mc264Adapter.dimensionId(level),
+                pos.getX(), pos.getY(), pos.getZ(),
+                ctx.getClickedFace().get3DDataValue(),
+                Block.getId(state),
+                handOrdinal,
+                player != null && player.isShiftKeyDown(),
+                itemHash(),
+                stack != null ? stack.getCount() : 0,
+                stack,
+                false,
+                player != null && player.isCreative(),
+                blockHash
+            );
+        } finally {
+            runtime.popEventHit(prevHit);
+        }
         if (handled && player != null) {
             long gt = level.getGameTime();
             runtime.recordHandledItemUseOn(player.getId(), handOrdinal, gt);

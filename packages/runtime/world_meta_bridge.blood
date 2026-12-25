@@ -113,6 +113,10 @@ pub struct EnderChestRevEntry {
     /// Monotonic revision counter (`>= 1`).
     pub rev: u64
 }
+/// `MWM1` opcode: replace the local client's active block-mining progress (`28 B`).
+pub const MWM1_OP_BREAK_PROGRESS_SET: u32 = 15u32
+/// Exact byte size of one `MWM1_OP_BREAK_PROGRESS_SET` record (`8 + active:u32 + x:i32 + y:i32 + z:i32 + progress:f32`).
+pub const MWM1_BREAK_PROGRESS_SET_BYTES: u64 = 28u64
 
 /// Exact byte size of one `MWM1_OP_WORLD_INFO_SET` record (`8 + 4 + 36`).
 pub const MWM1_WORLD_INFO_SET_BYTES: u64 = 48u64
@@ -201,6 +205,8 @@ pub struct WorldMetaState {
     pub block_acks_sent: u32
     /// Highest mirrored server-confirmed block-action sequence (`WorldRead.block_acks`).
     pub block_acks_confirmed: u32
+    /// Latest mirrored local client block-mining progress `(x, y, z, progress)`, or `.None`.
+    pub break_progress: Option<(i32, i32, i32, f32)>
     /// Latest mirrored `WorldIdentity` snapshot (`WorldRead.world_identity` and internal runtime consumers).
     pub world_identity: marrow.WorldIdentity
     /// Mirrored canonical dimension names sorted by ascending `dim` (capped at `WORLD_INFO_MAX_DIMS`).
@@ -226,6 +232,7 @@ pub fn rt_world_meta_state_new() -> WorldMetaState {
         total_text_bytes: 0u64,
         block_acks_sent: 0u32,
         block_acks_confirmed: 0u32,
+        break_progress: .None,
         world_identity: marrow.world_identity_empty(),
         dim_names: Vec.new<DimNameEntry>(),
         game_rules: Vec.new<GameRuleEntry>(),
@@ -250,6 +257,7 @@ pub fn rt_world_meta_clear_local(mut b: HostBridge) {
     rt_world_meta_clear_signs(mut b.world_meta)
     b.world_meta.block_acks_sent = 0u32
     b.world_meta.block_acks_confirmed = 0u32
+    b.world_meta.break_progress = .None
     b.world_meta.world_identity = marrow.world_identity_empty()
     b.world_meta.dim_names.clear()
     b.world_meta.game_rules.clear()
@@ -825,6 +833,7 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
         rt_world_meta_clear_signs(mut st)
         st.block_acks_sent = 0u32
         st.block_acks_confirmed = 0u32
+        st.break_progress = .None
         st.world_identity = marrow.world_identity_empty()
         st.dim_names.clear()
         st.game_rules.clear()
@@ -847,6 +856,21 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
         }
         st.block_acks_sent = wire.get_u32_le(src, 8u64)
         st.block_acks_confirmed = wire.get_u32_le(src, 12u64)
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_BREAK_PROGRESS_SET {
+        if src.len() != MWM1_BREAK_PROGRESS_SET_BYTES {
+            return false
+        }
+        let active: u32 = wire.get_u32_le(src, 8u64)
+        let prog: f32 = wire.get_f32_le(src, 24u64)
+        if active != 0u32 && std.f32.is_finite(prog) && prog > 0.0f32 {
+            let clamped: f32 = std.num.clamp<f32>(prog, 0.0f32, 1.0f32)
+            st.break_progress = .Some((wire.get_i32_le(src, 12u64), wire.get_i32_le(src, 16u64), wire.get_i32_le(src, 20u64), clamped))
+        } else {
+            st.break_progress = .None
+        }
         st.touched = true
         return true
     }
@@ -1286,6 +1310,12 @@ pub fn rt_world_meta_ender_chest_rev(st: WorldMetaState, entity_id: u64) -> u64 
 @budget(max_heap_allocs: 0)
 pub fn rt_world_meta_block_acks(st: WorldMetaState) -> (u32, u32) {
     (st.block_acks_sent, st.block_acks_confirmed)
+}
+
+/// Returns the mirrored local client block-mining progress `(x, y, z, progress)`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_break_progress(st: WorldMetaState) -> Option<(i32, i32, i32, f32)> {
+    st.break_progress
 }
 
 /// Returns the mirrored `WorldIdentity` snapshot from `st` (zero heap allocations).

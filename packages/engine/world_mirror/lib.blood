@@ -347,6 +347,8 @@ pub struct WorldMirror {
     pub redstone_overrides: RedstoneOverrides
     /// Validated `MBF1` block-state registry snapshot (preserved across `clear_all`).
     pub block_facts: BlockFactsTable
+    /// Validated `MBX1` v1 extended block metadata, plant facts, and `BlockItem` map.
+    pub block_extra: BlockExtraTable
     /// Validated `MTL1` registered item `DataComponents.TOOL` rule snapshot (preserved across `clear_all`).
     pub tool_table: ToolTable
     /// Validated client-only `MBA1` block-state appearance snapshot (preserved across `clear_all`).
@@ -373,6 +375,7 @@ pub fn WorldMirror.new() -> WorldMirror {
         thunder_level: 0.0f32,
         redstone_overrides: RedstoneOverrides.new(),
         block_facts: BlockFactsTable.new(),
+        block_extra: BlockExtraTable.new(),
         tool_table: ToolTable.new(),
         block_appearance: BlockAppearanceTable.new(),
         biome_tints: BiomeTintTable.new(),
@@ -395,6 +398,7 @@ pub fn WorldMirror.with_section_capacity(section_cap: u64) -> WorldMirror {
         thunder_level: 0.0f32,
         redstone_overrides: RedstoneOverrides.new(),
         block_facts: BlockFactsTable.new(),
+        block_extra: BlockExtraTable.new(),
         tool_table: ToolTable.new(),
         block_appearance: BlockAppearanceTable.new(),
         biome_tints: BiomeTintTable.new(),
@@ -418,6 +422,21 @@ pub fn apply_block_facts_mbf1(mut wm: WorldMirror, move raw: Vec<u8>) -> bool {
 pub fn clear_block_facts(mut wm: WorldMirror) {
     block_facts_clear(mut wm.block_facts)
     clear_state_fluids(mut wm.chunks)
+}
+
+/// Validates and installs an `MBX1` v1 extended block-metadata snapshot on `wm`.
+/// Leaves prior state intact on failure.
+pub fn apply_block_extra_mbx1(mut wm: WorldMirror, move raw: Vec<u8>) -> bool {
+    let .Some(tbl) = parse_block_extra_mbx1(move raw) else {
+        return false
+    }
+    wm.block_extra = move tbl
+    true
+}
+
+/// Clears `wm.block_extra`.
+pub fn clear_block_extra(mut wm: WorldMirror) {
+    block_extra_clear(mut wm.block_extra)
 }
 
 /// Validates and installs an `MTL1` v1 item tool-rule snapshot on `wm`.

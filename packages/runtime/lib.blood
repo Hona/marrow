@@ -2175,7 +2175,7 @@ priv fn rt_hook_bit_to_id(hook_bit: u64) -> u16 {
 
 // Canonical domain bitmasks matching HostAbi.HOOK_DOMAIN_CLIENT_MASK / HOOK_DOMAIN_SERVER_MASK.
 priv const RT_HOOK_DOMAIN_CLIENT_MASK: u64 = 0x0000_FF00_0807_C3F4u64
-priv const RT_HOOK_DOMAIN_SERVER_MASK: u64 = 0x0001_00BF_F7F0_3C08u64
+priv const RT_HOOK_DOMAIN_SERVER_MASK: u64 = 0x0003_00BF_F7F0_3C08u64
 // HOOK_WORLD_LOAD and HOOK_WORLD_SAVE stay exclusive (domain 0 -> domain 1 -> g_mrt_lock)
 // because they reset or serialize the shared live WorldMirror and save blobs.
 priv const RT_HOOK_DOMAIN_SERVER_CONCURRENT_MASK: u64 =
@@ -2219,6 +2219,7 @@ priv fn rt_is_server_hook(hook_bit: u64) -> bool {
         || hook_bit == wire.HOOK_BLOCK_PLACE
         || hook_bit == wire.HOOK_BLOCK_BREAK
         || hook_bit == wire.HOOK_BLOCK_INTERACT
+        || hook_bit == wire.HOOK_BLOCK_ATTACK
         || hook_bit == wire.HOOK_CHUNK_LOAD
         || hook_bit == wire.HOOK_CHUNK_UNLOAD
         || hook_bit == wire.HOOK_WORLD_LOAD
@@ -2242,6 +2243,8 @@ priv fn rt_server_event_kind_for_hook(hook_bit: u64) -> u16 {
         wire.EV_BLOCK_BREAK
     } else if hook_bit == wire.HOOK_BLOCK_INTERACT {
         wire.EV_BLOCK_INTERACT
+    } else if hook_bit == wire.HOOK_BLOCK_ATTACK {
+        wire.EV_BLOCK_ATTACK
     } else if hook_bit == wire.HOOK_CHUNK_LOAD {
         wire.EV_CHUNK_LOAD
     } else if hook_bit == wire.HOOK_CHUNK_UNLOAD {
@@ -2357,11 +2360,13 @@ priv fn rt_decode_server_event(
     ctx.dim = wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID)
     ctx.item_hash = wire.get_u64_le(frame_bytes, wire.HF_HELD_ITEM_HASH)
 
-    if ev.kind == wire.EV_BLOCK_PLACE || ev.kind == wire.EV_BLOCK_BREAK || ev.kind == wire.EV_BLOCK_INTERACT {
+    if ev.kind == wire.EV_BLOCK_PLACE || ev.kind == wire.EV_BLOCK_BREAK || ev.kind == wire.EV_BLOCK_INTERACT || ev.kind == wire.EV_BLOCK_ATTACK {
         let hook_bit: u64 = if ev.kind == wire.EV_BLOCK_PLACE {
             wire.HOOK_BLOCK_PLACE
         } else if ev.kind == wire.EV_BLOCK_BREAK {
             wire.HOOK_BLOCK_BREAK
+        } else if ev.kind == wire.EV_BLOCK_ATTACK {
+            wire.HOOK_BLOCK_ATTACK
         } else {
             wire.HOOK_BLOCK_INTERACT
         }
@@ -2663,6 +2668,7 @@ priv fn rt_event_from_frame(
     } else if hook_bit == wire.HOOK_BLOCK_PLACE
         || hook_bit == wire.HOOK_BLOCK_BREAK
         || hook_bit == wire.HOOK_BLOCK_INTERACT
+        || hook_bit == wire.HOOK_BLOCK_ATTACK
         || hook_bit == wire.HOOK_PLAYER_JOIN
         || hook_bit == wire.HOOK_PLAYER_LEAVE
     {
@@ -5565,6 +5571,9 @@ priv fn drain_agent_actions(
             && ck != CFG_MRHI_ARENA_REGION
             && ck != CFG_SHADER_BLOCK_STATES_REGION
             && ck != CFG_BLOCK_FACTS_REGION
+            && ck != CFG_BLOCK_EXTRA_REGION
+            && ck != CFG_EVENT_HIT_REGION
+            && ck != CFG_LOOT_MAILBOX_REGION
             && ck != CFG_BLOCK_APPEARANCE_REGION
             && ck != CFG_BIOME_TINTS_REGION
             && ck != CFG_TOOL_TABLE_REGION
@@ -6361,6 +6370,9 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_CLIENT_COMMAND_REGION
         || key == CFG_SCREEN_MOUSE_REGION
         || key == CFG_SERVER_EVENT_REGION
+        || key == CFG_BLOCK_EXTRA_REGION
+        || key == CFG_EVENT_HIT_REGION
+        || key == CFG_LOOT_MAILBOX_REGION
     {
         return false
     }
@@ -10667,6 +10679,10 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].menu_continue_slots = [0u64; 4]
     b_sl62[0u64].in_combat_damage = false
     b_sl62[0u64].current_combat_info = marrow.combat_event_info_empty()
+    b_sl62[0u64].event_hit_mailbox_addr = 0u64
+    b_sl62[0u64].current_event_hit = .None
+    b_sl62[0u64].loot_mailbox_addr = 0u64
+    b_sl62[0u64].in_loot_modify = false
     b_sl62[0u64].screen_open = false
     b_sl62[0u64].marrow_screen_open = false
     b_sl62[0u64].marrow_screen_host_acked = false
@@ -12265,7 +12281,7 @@ priv fn rt_dispatch_boxed(
                         ).1
                         if want_kind == wire.EV_BLOCK_BREAK {
                             decoded.flags = decoded.flags | (wire.get_u32_le(core_sl[0u64].frame.bytes, wire.HF_INTERACT_FLAGS) & RT_EV_FLAG_BREAK_EXTRA_MASK)
-                        } else if want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_INTERACT {
+                        } else if want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_INTERACT || want_kind == wire.EV_BLOCK_ATTACK {
                             decoded.flags = decoded.flags | (wire.get_u32_le(core_sl[0u64].frame.bytes, wire.HF_INTERACT_FLAGS) & RT_EV_FLAG_CREATIVE)
                         }
                         decoded
@@ -12292,9 +12308,11 @@ priv fn rt_dispatch_boxed(
                 let wd: bool = if has_subscribed_dyn_mods_with(core_sl[0u64], hook_bit) {
                     sync_bridge_from_core(mut core_sl[0u64], true, false, frame_addr)
                     rt_set_bridge_current_event(ev_ctx)
+                    rt_load_bridge_event_hit(hook_bit, ev_ctx)
                     true
                 } else {
                     rt_set_bridge_current_event(ev_ctx)
+                    rt_clear_bridge_event_hit()
                     rt_set_bridge_current_event(marrow.event_context_empty())
                     false
                 }
@@ -12303,6 +12321,7 @@ priv fn rt_dispatch_boxed(
         }
         if want_dyn {
             out_flags = out_flags | rt_dispatch_dyn_boxed(ch, domain, frame_addr, hook_bit, false)
+            rt_clear_bridge_event_hit()
             rt_set_bridge_current_event(marrow.event_context_empty())
         }
         if want_dyn || remove_leave {
@@ -12342,6 +12361,7 @@ priv fn rt_dispatch_boxed(
                 if is_xp_orb {
                     rt_set_bridge_xp_orb_event(rt_decode_xp_orb_event())
                 }
+                rt_load_bridge_event_hit(hook_bit, ev_ctx)
                 true
             } else {
                 rt_set_bridge_current_event(ev_ctx)
@@ -12371,6 +12391,7 @@ priv fn rt_dispatch_boxed(
             if is_xp_orb {
                 rt_set_bridge_xp_orb_event(.None)
             }
+            rt_clear_bridge_event_hit()
             rt_set_bridge_current_event(marrow.event_context_empty())
             out_flags = out_flags | flush_bridge_outputs(mut core_sl[0u64], frame_addr)
             rt_box_put<RuntimeCore>(ch, move core_bx)
@@ -12384,6 +12405,32 @@ priv fn rt_dispatch_boxed(
         let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
         out_flags = out_flags | rt_dispatch_ext_hook_with_core(mut core_sl[0u64], frame_addr, ext_id, ext_bit)
         rt_box_put<RuntimeCore>(ch, move core_bx)
+        dyn_dispatched = true
+    } else if hook_bit == wire.HOOK_LOOT_MODIFY {
+        let want_dyn: bool = {
+            let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move core_bx)
+            let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+            if has_subscribed_dyn_mods_with(core_sl[0u64], hook_bit) {
+                let frame_player: u64 = wire.get_u64_le(core_sl[0u64].frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+                let ev_ctx: marrow.EventContext = rt_event_from_frame(core_sl[0u64].frame.bytes, hook_bit, frame_player)
+                sync_bridge_from_core(mut core_sl[0u64], true, false, frame_addr)
+                rt_set_bridge_current_event(ev_ctx)
+                rt_set_bridge_in_loot_modify(true)
+                true
+            } else {
+                false
+            }
+        }
+        if want_dyn {
+            out_flags = out_flags | rt_dispatch_dyn_boxed(ch, domain, frame_addr, hook_bit, false)
+            let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+            rt_set_bridge_in_loot_modify(false)
+            rt_set_bridge_current_event(marrow.event_context_empty())
+            out_flags = out_flags | flush_bridge_outputs(mut core_sl[0u64], frame_addr)
+            rt_box_put<RuntimeCore>(ch, move core_bx)
+        }
         dyn_dispatched = true
     } else if hook_bit == wire.HOOK_CLIENT_COMMAND {
         let want_dyn: bool = {
@@ -13741,6 +13788,12 @@ priv fn apply_config_inner(
         }
     } else if key == CFG_BLOCK_FACTS_REGION {
         return if rt_apply_block_facts_region(mut core, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_BLOCK_EXTRA_REGION {
+        return if rt_apply_block_extra_region(mut core, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_EVENT_HIT_REGION {
+        return if rt_apply_event_hit_region(val) { 0i32 } else { -2i32 }
+    } else if key == CFG_LOOT_MAILBOX_REGION {
+        return if rt_apply_loot_mailbox_region(val) { 0i32 } else { -2i32 }
     } else if key == CFG_BLOCK_APPEARANCE_REGION {
         return if rt_apply_block_appearance_region(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_BIOME_TINTS_REGION {
@@ -14320,6 +14373,9 @@ priv fn rt_set_config_apply_locked(
         && key != CFG_MRHI_ARENA_REGION
         && key != CFG_SHADER_BLOCK_STATES_REGION
         && key != CFG_BLOCK_FACTS_REGION
+        && key != CFG_BLOCK_EXTRA_REGION
+        && key != CFG_EVENT_HIT_REGION
+        && key != CFG_LOOT_MAILBOX_REGION
         && key != CFG_BLOCK_APPEARANCE_REGION
         && key != CFG_BIOME_TINTS_REGION
         && key != CFG_TOOL_TABLE_REGION

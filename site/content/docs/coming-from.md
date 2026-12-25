@@ -11,7 +11,7 @@ description: Rosetta-stone concept search and side-by-side comparison across 16 
 | [NeoForge](coming-from-neoforge.md) | Loaders | DeferredRegister, IEventBus, DataComponentType, PayloadRegistrar | ContentPackBuilder, typed hooks, ComponentPatch, net | 26.4.1 |
 | [Fabric](coming-from-fabric.md) | Loaders | fabric.mod.json, ModInitializer, 81,000-droplet Transfer API | marrow.blood, on_init, resource.Inventory (81,000/bucket) | 26.4.1 |
 | [Forge 1.7.10](coming-from-forge-1710.md) | Loaders | TileEntity, OreDictionary, GuiContainer, SimpleNetworkWrapper | WorldPool, datapack MTAG CSR, kit_vanilla, net | 26.4.1 |
-| [Mixin](coming-from-mixin.md) | Loaders | @Mixin, @Inject, @Redirect, @Accessor, refmap.json | wire (49 hooks), ClassFileHooker, Mc264Hooks | 26.4.1 |
+| [Mixin](coming-from-mixin.md) | Loaders | @Mixin, @Inject, @Redirect, @Accessor, refmap.json | wire (50 hooks), ClassFileHooker, Mc264Hooks | 26.4.1 |
 | [Architectury](coming-from-architectury.md) | Loaders | common/ + fabric/ + neoforge/ split, @ExpectPlatform | Single package.blood + marrow.blood (mc: \[...\]) | 26.4.1 |
 | [ModularUI2](coming-from-modularui.md) | UI & Content | ModularPanel, CRTP widgets, GuiTextures, string sync keys | layout.LayoutScope, kit_vanilla, theme, net.SyncSchema | 26.4.1 |
 | [Cloth Config](coming-from-cloth-config.md) | UI & Content | @Config, ModConfigSpec, TOML/JSON5, ConfigBuilder | bcfg, content.CfgSchema, BCFS sync, kit_studio | 26.4.1 |
@@ -46,7 +46,7 @@ Search a class, annotation or API you know to find its Marrow equivalent.
 | `TileEntity.updateEntity()` | Forge 1.7.10 | [world_pool.WorldPool + GridManager](coming-from-forge-1710.md) | `world_pool / graph` |
 | `OreDictionary` | Forge 1.7.10 | [datapack MTAG CSR](coming-from-forge-1710.md) | `datapack` |
 | `SimpleNetworkWrapper` | Forge 1.7.10 | [net.ScreenSession + BitWriter](coming-from-forge-1710.md) | `net` |
-| `@Mixin` | Mixin | [Typed hook (0..45) / ClassFileHooker](coming-from-mixin.md) | `wire / host` |
+| `@Mixin` | Mixin | [Typed hook (0..47) / ClassFileHooker](coming-from-mixin.md) | `wire / host` |
 | `@Inject (cancellable)` | Mixin | [Core.cancel_event() on veto hooks](coming-from-mixin.md) | `marrow` |
 | `@Accessor / @Invoker` | Mixin | [needs { ... } + caps: \[...\]](coming-from-mixin.md) | `marrow` |
 | `refmap.json` | Mixin | [None (unobfuscated 26.4.1)](coming-from-mixin.md) | `host` |

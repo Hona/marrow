@@ -58,6 +58,7 @@ public final class DedicatedServerTest {
         "Mc264AgentDriver",
         "Mc264Atmosphere",
         "Mc264BlockAppearance",
+        "Mc264BlockOpsClient",
         "Mc264ClientRecipes",
         "Mc264ClientRegistrySwap",
         "Mc264ContainerScreen",

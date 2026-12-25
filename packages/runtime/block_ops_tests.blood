@@ -1,0 +1,94 @@
+namespace runtime
+
+priv fn bot_build_named_mtag(kind_code: u64, name: str, member: u64) -> Vec<u8> {
+    let th: u64 = std.hash.xxh64(name, 0u64)
+    let raw_nm: [u8] = name
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(RT_MTAG_MAGIC)
+    out.push_u32_le(RT_MTAG_VERSION)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    let k: u64 = 0u64
+    while k < 6u64 {
+        out.push_u32_le(if k <= kind_code { 0u32 } else { 1u32 })
+        k += 1u64
+    }
+    out.push_u32_le(RT_MTAG_FLAG_NAMES)
+    out.push_u32_le(0u32)
+    out.push_u64_le(th)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u64_le(member)
+    out.push_u32_le(0u32)
+    out.push_u32_le(raw_nm.len().to_u32())
+    out.push_bytes(raw_nm)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "block_ops_bridge_host_only_keys_mtag_names_and_loot_mailbox" {
+    assert rt_is_host_only_cfg_key(CFG_HOST_SYNC_CALL)
+    assert rt_is_host_only_cfg_key(CFG_BLOCK_EXTRA_REGION)
+    assert rt_is_host_only_cfg_key(CFG_EVENT_HIT_REGION)
+    assert rt_is_host_only_cfg_key(CFG_LOOT_MAILBOX_REGION)
+
+    let oak: u64 = std.hash.xxh64("minecraft:oak_planks", 0u64)
+    let mt: Vec<u8> = bot_build_named_mtag(1u64, "minecraft:planks", oak)
+    assert rt_mtag_has_kind(mt.view_of(), 1u64, std.hash.xxh64("minecraft:planks", 0u64), oak)
+    assert rt_mtag_lookup_name(mt.view_of(), 1u64, std.hash.xxh64("minecraft:planks", 0u64)) == .Some("minecraft:planks")
+    let names: Vec<str> = Vec.new<str>()
+    rt_mtag_collect_names(mt.view_of(), 1u64, .Some(oak), mut names)
+    assert names.len() == 1u64 && names[0u64] == "minecraft:planks"
+    let miss: Vec<str> = Vec.new<str>()
+    rt_mtag_collect_names(mt.view_of(), 1u64, .Some(0xDEADu64), mut miss)
+    assert miss.len() == 0u64
+
+    provide { sys.SysC, RtC } {
+        let b: HostBridge = HostBridge.new()
+        // MWM1_OP_BREAK_PROGRESS_SET apply & clear
+        let rec: [u8; 28] = [0u8; 28]
+        wire.put_u32_le(mut rec, 0u64, MWM1_MAGIC)
+        wire.put_u32_le(mut rec, 4u64, MWM1_OP_BREAK_PROGRESS_SET)
+        wire.put_u32_le(mut rec, 8u64, 1u32)
+        wire.put_i32_le(mut rec, 12u64, 5i32)
+        wire.put_i32_le(mut rec, 16u64, 64i32)
+        wire.put_i32_le(mut rec, 20u64, -7i32)
+        wire.put_f32_le(mut rec, 24u64, 0.4f32)
+        assert rt_world_meta_apply_record(mut b.world_meta, rec)
+        assert rt_world_meta_break_progress(b.world_meta) == .Some((5i32, 64i32, -7i32, 0.4f32))
+        b.is_server_hook = true
+        assert rtw_break_progress(mut b).is_none()
+        b.is_server_hook = false
+        assert rtw_break_progress(mut b) == .Some((5i32, 64i32, -7i32, 0.4f32))
+
+        // MLM1 loot mailbox round-trip
+        let mb: u64 = sys.SysC.msys_mem_alloc_zero(LOOT_MAILBOX_BYTES)
+        assert mb != 0u64
+        defer sys.SysC.msys_mem_free(mb)
+        let hdr: [u8; 96] = [0u8; 96]
+        wire.put_u32_le(mut hdr, 0u64, MLM1_MAGIC)
+        wire.put_u32_le(mut hdr, 4u64, MLM1_VERSION)
+        let ci: marrow.LootContextInfo = marrow.loot_context_info_empty()
+        ci.table_hash = 0xCAFEu64
+        ci.tool_fortune = 3u16
+        ci.stack_count = 1u16
+        assert marrow.encode_loot_context_info(mut hdr[8u64..88u64], ci)
+        sys.SysC.msys_mem_write(mb, hdr)
+        let st_buf: [u8; 16] = [0u8; 16]
+        assert marrow.encode_loot_stack(mut st_buf, marrow.LootStack { item_hash: oak, count: 2u32, meta_id: 0u32 })
+        sys.SysC.msys_mem_write(mb + 96u64, st_buf)
+
+        b.loot_mailbox_addr = mb
+        b.in_loot_modify = false
+        assert rtw_loot_info(b).is_none()
+        b.in_loot_modify = true
+        let .Some(got_ci) = rtw_loot_info(b) else { assert false; return }
+        assert got_ci.table_hash == 0xCAFEu64 && got_ci.tool_fortune == 3u16
+        let got_st: [marrow.LootStack; 4] = [marrow.loot_stack_empty(); 4]
+        assert rtw_loot_stacks(b, mut got_st) == 1u32
+        assert got_st[0u64].item_hash == oak && got_st[0u64].count == 2u32
+        assert rtw_loot_edit(mut b, marrow.LootEdit { op: marrow.LOOT_EDIT_ADD, count: 5u32, meta_id: 0u32, flags: 0u32, a_hash: oak, b_hash: 0u64 })
+        let cnt_b: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(mb + 88u64, mut cnt_b)
+        assert wire.get_u32_le(cnt_b, 0u64) == 1u32
+    }
+}

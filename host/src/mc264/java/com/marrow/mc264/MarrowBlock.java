@@ -1028,20 +1028,28 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             return InteractionResult.PASS;
         }
         int flags = (player != null && player.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
-        int rc = runtime.onBlockEvent(
-            level.isClientSide(),
-            false,
-            HostAbi.EV_BLOCK_INTERACT,
-            player != null ? player.getId() : 0L,
-            Mc264Adapter.dimensionId(level),
-            pos.getX(), pos.getY(), pos.getZ(),
-            hit.getDirection().get3DDataValue(),
-            state != null ? state : this,
-            0,
-            player != null && player.isShiftKeyDown(),
-            ItemStack.EMPTY,
-            flags
-        );
+        HostCoreRuntime.EventHitSnapshot prevHit = level.isClientSide() ? null : Mc264BlockOps.stageHit(runtime, pos, hit);
+        int rc;
+        try {
+            rc = runtime.onBlockEvent(
+                level.isClientSide(),
+                false,
+                HostAbi.EV_BLOCK_INTERACT,
+                player != null ? player.getId() : 0L,
+                Mc264Adapter.dimensionId(level),
+                pos.getX(), pos.getY(), pos.getZ(),
+                hit.getDirection().get3DDataValue(),
+                state != null ? state : this,
+                0,
+                player != null && player.isShiftKeyDown(),
+                ItemStack.EMPTY,
+                flags
+            );
+        } finally {
+            if (!level.isClientSide()) {
+                runtime.popEventHit(prevHit);
+            }
+        }
         if ((rc & INTERACT_CANCEL_MASK) != 0) {
             if (!level.isClientSide() && player != null) {
                 runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());
@@ -1069,20 +1077,28 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         }
         int handOrdinal = hand.ordinal();
         int flags = (player != null && player.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
-        int rc = runtime.onBlockEvent(
-            level.isClientSide(),
-            false,
-            HostAbi.EV_BLOCK_INTERACT,
-            player != null ? player.getId() : 0L,
-            Mc264Adapter.dimensionId(level),
-            pos.getX(), pos.getY(), pos.getZ(),
-            hit.getDirection().get3DDataValue(),
-            state != null ? state : this,
-            handOrdinal,
-            player != null && player.isShiftKeyDown(),
-            stack,
-            flags
-        );
+        HostCoreRuntime.EventHitSnapshot prevHit = level.isClientSide() ? null : Mc264BlockOps.stageHit(runtime, pos, hit);
+        int rc;
+        try {
+            rc = runtime.onBlockEvent(
+                level.isClientSide(),
+                false,
+                HostAbi.EV_BLOCK_INTERACT,
+                player != null ? player.getId() : 0L,
+                Mc264Adapter.dimensionId(level),
+                pos.getX(), pos.getY(), pos.getZ(),
+                hit.getDirection().get3DDataValue(),
+                state != null ? state : this,
+                handOrdinal,
+                player != null && player.isShiftKeyDown(),
+                stack,
+                flags
+            );
+        } finally {
+            if (!level.isClientSide()) {
+                runtime.popEventHit(prevHit);
+            }
+        }
         if ((rc & INTERACT_CANCEL_MASK) != 0) {
             if (!level.isClientSide() && player != null) {
                 long gt = level.getGameTime();

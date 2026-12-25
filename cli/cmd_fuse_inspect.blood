@@ -1550,6 +1550,7 @@ priv fn fuse_mtag_push_range(
     mem_base: u64,
     mut keys: Vec<FuseMtagKey>,
     mut pairs: Vec<FuseMtagPair>,
+    mut names: Map<u64, str>,
 ) {
     let i: u64 = start
     while i < end {
@@ -1558,6 +1559,11 @@ priv fn fuse_mtag_push_range(
         let m_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
         let m_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
         keys.push(FuseMtagKey { kind: kind, tag_hash: th })
+        if !names.contains(th) {
+            if datapack.mtag_tag_name_at(raw, i) is .Some(nm) {
+                names.insert(th, move nm)
+            }
+        }
         let j: u64 = 0u64
         while j < m_len {
             let mv: u64 = std.bytes.load_u64_le(raw, mem_base + (m_off + j) * 8u64)
@@ -1571,6 +1577,7 @@ priv fn fuse_mtag_push_range(
 priv fn fuse_merge_mtag(inputs: Vec<Vec<u8>>) -> Vec<u8> {
     let keys: Vec<FuseMtagKey> = Vec.new<FuseMtagKey>()
     let pairs: Vec<FuseMtagPair> = Vec.new<FuseMtagPair>()
+    let names: Map<u64, str> = Map.new<u64, str>()
     let flags: u32 = 0u32
     let nonempty_n: u64 = 0u64
     let first_nonempty: u64 = 0u64
@@ -1598,13 +1605,13 @@ priv fn fuse_merge_mtag(inputs: Vec<Vec<u8>>) -> Vec<u8> {
                 while k < datapack.MTAG_KIND_COUNT {
                     let ks: u64 = std.bytes.load_u32_le(raw, 16u64 + k * 4u64).to_u64()
                     let ke: u64 = std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64()
-                    fuse_mtag_push_range(raw, k.to_u8(), ks, ke, mem_base, mut keys, mut pairs)
+                    fuse_mtag_push_range(raw, k.to_u8(), ks, ke, mem_base, mut keys, mut pairs, mut names)
                     k += 1u64
                 }
                 if (rflags & datapack.MTAG_FLAG_CUSTOM) != 0u32 {
                     let cs: u64 = std.bytes.load_u32_le(raw, 36u64).to_u64()
                     let ce: u64 = std.bytes.load_u32_le(raw, 44u64).to_u64()
-                    fuse_mtag_push_range(raw, FUSE_MTAG_CUSTOM_KIND, cs, ce, mem_base, mut keys, mut pairs)
+                    fuse_mtag_push_range(raw, FUSE_MTAG_CUSTOM_KIND, cs, ce, mem_base, mut keys, mut pairs, mut names)
                 }
             }
         }
@@ -1668,14 +1675,32 @@ priv fn fuse_merge_mtag(inputs: Vec<Vec<u8>>) -> Vec<u8> {
     }
     kind_offs[5u64] = acc
     let has_custom: bool = kind_counts[5u64] > 0u32
-    let out_flags: u32 = if has_custom {
+    let base_flags: u32 = if has_custom {
         flags | datapack.MTAG_FLAG_CUSTOM
     } else {
         flags & (0xFFFF_FFFFu32 ^ datapack.MTAG_FLAG_CUSTOM)
     }
+    let name_pool_bytes: u64 = 0u64
+    let has_names: bool = false
+    let nki: u64 = 0u64
+    while nki < tag_n {
+        if names.lookup(uniq_keys[nki].tag_hash) is .Some(nm) {
+            if nm.len() > 0u64 {
+                has_names = true
+                name_pool_bytes += nm.len()
+            }
+        }
+        nki += 1u64
+    }
+    let out_flags: u32 = if has_names {
+        base_flags | datapack.MTAG_FLAG_NAMES
+    } else {
+        base_flags & (0xFFFF_FFFFu32 ^ datapack.MTAG_FLAG_NAMES)
+    }
     let custom_end: u32 = if has_custom { tag_n.to_u32() } else { 0u32 }
+    let names_trailer: u64 = if has_names { tag_n * 8u64 + name_pool_bytes } else { 0u64 }
 
-    let total: u64 = datapack.MTAG_HEADER_BYTES + tag_n * datapack.MTAG_DEF_BYTES + mem_n * 8u64
+    let total: u64 = datapack.MTAG_HEADER_BYTES + tag_n * datapack.MTAG_DEF_BYTES + mem_n * 8u64 + names_trailer
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
     out.push_u32_le(datapack.MTAG_MAGIC)
     out.push_u32_le(datapack.MTAG_VERSION)
@@ -1706,6 +1731,29 @@ priv fn fuse_merge_mtag(inputs: Vec<Vec<u8>>) -> Vec<u8> {
     while pi < mem_n {
         out.push_u64_le(uniq_pairs[pi].member)
         pi += 1u64
+    }
+    if has_names {
+        let cur_off: u64 = 0u64
+        let si: u64 = 0u64
+        while si < tag_n {
+            let nlen: u64 = match names.lookup(uniq_keys[si].tag_hash) {
+                .Some(nm) => nm.len(),
+                .None => 0u64,
+            }
+            out.push_u32_le(cur_off.to_u32())
+            out.push_u32_le(nlen.to_u32())
+            cur_off += nlen
+            si += 1u64
+        }
+        let npi: u64 = 0u64
+        while npi < tag_n {
+            if names.lookup(uniq_keys[npi].tag_hash) is .Some(nm) {
+                if nm.len() > 0u64 {
+                    out.push_str(nm)
+                }
+            }
+            npi += 1u64
+        }
     }
     std.bytes.Bytes.into_vec(move out)
 }

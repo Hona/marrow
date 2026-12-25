@@ -221,6 +221,9 @@ priv fn as_cg_cmd_wired_mask(schema: AbiSchema) -> u64 {
     if !as_cg_has_cmd(schema, "CMD_PLAYER_OP", CMD_PLAYER_OP) && additive_cmd_host_status(CMD_PLAYER_OP) == .Some(.Wired) {
         mask = mask | (1u64 << CMD_PLAYER_OP.to_u64())
     }
+    if !as_cg_has_cmd(schema, "CMD_DROP_BLOCK_LOOT", CMD_DROP_BLOCK_LOOT) && additive_cmd_host_status(CMD_DROP_BLOCK_LOOT) == .Some(.Wired) {
+        mask = mask | (1u64 << CMD_DROP_BLOCK_LOOT.to_u64())
+    }
     mask
 }
 
@@ -257,6 +260,9 @@ priv fn as_cg_cmd_domain_mask(schema: AbiSchema, domain: AbiDomain) -> u64 {
         }
         if !as_cg_has_cmd(schema, "CMD_PLAYER_OP", CMD_PLAYER_OP) {
             mask = mask | (1u64 << CMD_PLAYER_OP.to_u64())
+        }
+        if !as_cg_has_cmd(schema, "CMD_DROP_BLOCK_LOOT", CMD_DROP_BLOCK_LOOT) {
+            mask = mask | (1u64 << CMD_DROP_BLOCK_LOOT.to_u64())
         }
     }
     mask
@@ -569,6 +575,7 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
     as_cg_blood_const_u32_dec(mut out, "CMD_PLAYER_XP mode: signed raw experience points.", "PLAYER_XP_MODE_POINTS", PLAYER_XP_MODE_POINTS)
     as_cg_blood_const_u32_dec(mut out, "CMD_PLAYER_XP mode: signed experience levels.", "PLAYER_XP_MODE_LEVELS", PLAYER_XP_MODE_LEVELS)
     as_cg_blood_const_u64_dec(mut out, "Exact byte size of one CMD_SERVER_SOUND (opcode 44) payload.", "CMD_SERVER_SOUND_BYTES", CMD_SERVER_SOUND_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Exact byte size of one CMD_DROP_BLOCK_LOOT (opcode 46) payload.", "CMD_DROP_BLOCK_LOOT_BYTES", CMD_DROP_BLOCK_LOOT_BYTES)
     as_cg_blood_const_u64_dec(mut out, "Minimum header byte size of one CMD_PLAYER_OP (opcode 45) payload.", "CMD_PLAYER_OP_MIN_BYTES", CMD_PLAYER_OP_MIN_BYTES)
     as_cg_blood_const_u32_dec(mut out, "std140 binding slot for BonePaletteUbo.", "BONE_PALETTE_UBO_BINDING", BONE_PALETTE_UBO_BINDING)
     as_cg_blood_const_u32_dec(mut out, "std140 binding slot for BloodUbo.", "BLOOD_UBO_BINDING", BLOOD_UBO_BINDING)
@@ -794,6 +801,12 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
         out.push_u64(EV_ACTION_STATE.to_u64())
         out.push_str("u16\n")
     }
+    if !as_cg_has_event(schema, "EV_BLOCK_ATTACK", EV_BLOCK_ATTACK) {
+        out.push_str("/// [Server, 16 B] Server left-click block attack event (START_DESTROY_BLOCK; opcode 25, additive).\n")
+        out.push_str("pub const EV_BLOCK_ATTACK: u16 = ")
+        out.push_u64(EV_BLOCK_ATTACK.to_u64())
+        out.push_str("u16\n")
+    }
 
     // Commands
     out.push_str("\n// CmdHeader.opcode discriminants\n")
@@ -857,6 +870,12 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_str("/// [Server, min 8 B] 8+ B: sub_op:u16@0, flags:u16@2, player_id:u32@4, body@8 (opcode 45, additive).\n")
             out.push_str("pub const CMD_PLAYER_OP: u16 = ")
             out.push_u64(CMD_PLAYER_OP.to_u64())
+            out.push_str("u16\n")
+        }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_DROP_BLOCK_LOOT", CMD_DROP_BLOCK_LOOT) {
+            out.push_str("/// [Server, min 48 B] 48 B: dim:i32@0, x:i32@4, y:i32@8, z:i32@12, state_id:u32@16, player_id:u32@20, tool_slot:u16@24, reserved:u16@26, subtract_count:u32@28, subtract_item_hash:u64@32, flags:u32@40, reserved2:u32@44 (opcode 46, additive).\n")
+            out.push_str("pub const CMD_DROP_BLOCK_LOOT: u16 = ")
+            out.push_u64(CMD_DROP_BLOCK_LOOT.to_u64())
             out.push_str("u16\n")
         }
         out.push_str("/// [")
@@ -1043,6 +1062,13 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             as_cg_push_blood_cap_expr(mut out, ABI_CAP_WORLD_WRITE)
             out.push_str(",\n")
         }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_DROP_BLOCK_LOOT", CMD_DROP_BLOCK_LOOT) {
+            out.push_str("        ")
+            out.push_u64(CMD_DROP_BLOCK_LOOT.to_u64())
+            out.push_str("u16 => ")
+            as_cg_push_blood_cap_expr(mut out, ABI_CAP_WORLD_WRITE)
+            out.push_str(",\n")
+        }
         out.push_str("        ")
         if schema.cmds[i].opcode == 0xFFFFu16 {
             out.push_str("0xFFFFu16")
@@ -1127,6 +1153,13 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_u64(CMD_PLAYER_OP.to_u64())
             out.push_str("u16 => ")
             out.push_u64(CMD_PLAYER_OP_MIN_BYTES)
+            out.push_str("u16,\n")
+        }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_DROP_BLOCK_LOOT", CMD_DROP_BLOCK_LOOT) {
+            out.push_str("        ")
+            out.push_u64(CMD_DROP_BLOCK_LOOT.to_u64())
+            out.push_str("u16 => ")
+            out.push_u64(CMD_DROP_BLOCK_LOOT_BYTES)
             out.push_str("u16,\n")
         }
         out.push_str("        ")
@@ -1294,6 +1327,7 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     as_cg_java_int_dec(mut out, "CMD_PLAYER_XP mode: signed raw experience points.", "PLAYER_XP_MODE_POINTS", PLAYER_XP_MODE_POINTS.to_u64())
     as_cg_java_int_dec(mut out, "CMD_PLAYER_XP mode: signed experience levels.", "PLAYER_XP_MODE_LEVELS", PLAYER_XP_MODE_LEVELS.to_u64())
     as_cg_java_int_dec(mut out, "Exact byte size of one CMD_SERVER_SOUND (opcode 44) payload.", "CMD_SERVER_SOUND_BYTES", CMD_SERVER_SOUND_BYTES)
+    as_cg_java_int_dec(mut out, "Exact byte size of one CMD_DROP_BLOCK_LOOT (opcode 46) payload.", "CMD_DROP_BLOCK_LOOT_BYTES", CMD_DROP_BLOCK_LOOT_BYTES)
     as_cg_java_int_dec(mut out, "Minimum header byte size of one CMD_PLAYER_OP (opcode 45) payload.", "CMD_PLAYER_OP_MIN_BYTES", CMD_PLAYER_OP_MIN_BYTES)
     as_cg_java_int_dec(mut out, "std140 binding slot for BonePaletteUbo.", "BONE_PALETTE_UBO_BINDING", BONE_PALETTE_UBO_BINDING.to_u64())
     as_cg_java_int_dec(mut out, "std140 binding slot for BloodUbo.", "BLOOD_UBO_BINDING", BLOOD_UBO_BINDING.to_u64())
@@ -1484,6 +1518,9 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     if !as_cg_has_event(schema, "EV_ACTION_STATE", EV_ACTION_STATE) {
         as_cg_java_int_dec(mut out, "Logical action and local player view-angle snapshot (a=raw_action_mask, b=yaw_f32_bits, c=pitch_f32_bits; opcode 24, additive).", "EV_ACTION_STATE", EV_ACTION_STATE.to_u64())
     }
+    if !as_cg_has_event(schema, "EV_BLOCK_ATTACK", EV_BLOCK_ATTACK) {
+        as_cg_java_int_dec(mut out, "Server left-click block attack event (START_DESTROY_BLOCK; opcode 25, additive).", "EV_BLOCK_ATTACK", EV_BLOCK_ATTACK.to_u64())
+    }
 
     // Commands
     out.push_str("\n    // CmdHeader.opcode discriminants\n")
@@ -1523,6 +1560,9 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
             }
             if !as_cg_has_cmd(schema, "CMD_PLAYER_OP", CMD_PLAYER_OP) {
                 as_cg_java_int_dec(mut out, "8+ B: sub_op:u16@0, flags:u16@2, player_id:u32@4, body@8 (opcode 45, additive).", "CMD_PLAYER_OP", CMD_PLAYER_OP.to_u64())
+            }
+            if !as_cg_has_cmd(schema, "CMD_DROP_BLOCK_LOOT", CMD_DROP_BLOCK_LOOT) {
+                as_cg_java_int_dec(mut out, "48 B: dim:i32@0, x:i32@4, y:i32@8, z:i32@12, state_id:u32@16, player_id:u32@20, tool_slot:u16@24, reserved:u16@26, subtract_count:u32@28, subtract_item_hash:u64@32, flags:u32@40, reserved2:u32@44 (opcode 46, additive).", "CMD_DROP_BLOCK_LOOT", CMD_DROP_BLOCK_LOOT.to_u64())
             }
         }
         as_cg_push_java_doc(mut out, schema.cmds[i].doc)
@@ -1693,6 +1733,11 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
                 out.push_str("            case ")
                 out.push_u64(CMD_PLAYER_OP.to_u64())
                 out.push_str(": return CMD_PLAYER_OP_MIN_BYTES;\n")
+            }
+            if !as_cg_has_cmd(schema, "CMD_DROP_BLOCK_LOOT", CMD_DROP_BLOCK_LOOT) {
+                out.push_str("            case ")
+                out.push_u64(CMD_DROP_BLOCK_LOOT.to_u64())
+                out.push_str(": return CMD_DROP_BLOCK_LOOT_BYTES;\n")
             }
         }
         out.push_str("            case ")
