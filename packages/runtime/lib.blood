@@ -6314,17 +6314,19 @@ priv fn flush_bridge_outputs(
         b_sl37[0u64].screen_meta.clear_focus_pending = false
     }
     let bridge_marrow_screen: bool = rt_bridge_has_marrow_screen(b_sl37[0u64])
-    b_sl37[0u64].is_server_hook = false
     let flush_dom: u32 = RtC.mrt_active_domain()
     if flush_dom < 2u32 {
         core.world_borrow_mask = core.world_borrow_mask & (~(1u8 << flush_dom.to_u8()))
     }
     rt_commit_live_world_to_core(mut core, mut b_sl37[0u64])
+    // Flush pending slot clears before resetting is_server_hook so side-gated
+    // flushes (rt_wearables_flush_pending) drain only the active hook's side.
     rt_wearables_flush_pending(mut b_sl37[0u64])
     rt_client_vfx_flush_pending(mut b_sl37[0u64])
     rt_client_media_flush_pending(mut b_sl37[0u64])
     rt_rwe_flush_pending(mut b_sl37[0u64])
     rt_block_policy_flush_pending(mut b_sl37[0u64])
+    b_sl37[0u64].is_server_hook = false
     let sb_traps: Vec<ServicePendingTrap> = rt_sb_take_pending_traps(mut b_sl37[0u64])
     let sb_now_ns: u64 = b_sl37[0u64].time_ns
     let bridge_dirty_saves: bool = b_sl37[0u64].world_borrowed
