@@ -1160,6 +1160,8 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert Ui.client_message_next(0u64, mut hb) is .None
                         assert Ui.boss_bar(0u32, mut hb) is .None
                         assert Ui.sidebar_line(0u32, mut hb) is .None
+                        assert Ui.player_tab_entry(0u32, mut hb) is .None
+                        assert Ui.player_tab_text(PLAYER_TAB_HEADER, mut hb) == 0u32
                         assert Ui.tokens() == theme.vanilla_light()
                         assert !Ui.hit_test(r0)
                         assert Ui.text_edit("e", "keep", "", 8u32, r0, 0u8).value == "keep"

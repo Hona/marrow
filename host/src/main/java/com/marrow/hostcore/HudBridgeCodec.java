@@ -20,7 +20,7 @@ public final class HudBridgeCodec {
     public static final int MHD1_MAGIC = 0x3144_484D;
     /** Common {@code MHD1} header size ({@code magic: u32, op: u32}). */
     public static final int MHD1_HEADER_BYTES = 8;
-    /** {@code MHD1} opcode: clear messages, boss bars, and sidebar ({@code 8 B}). */
+    /** {@code MHD1} opcode: clear messages, boss bars, sidebar, and player tab ({@code 8 B}). */
     public static final int MHD1_OP_CLEAR = 0;
     /** {@code MHD1} opcode: append one displayed client message ({@code 40 + text_len B}). */
     public static final int MHD1_OP_MESSAGE = 1;
@@ -32,6 +32,10 @@ public final class HudBridgeCodec {
     public static final int MHD1_OP_SERVER_ADDRESS = 4;
     /** {@code MHD1} opcode: replace active vanilla sign/book editor screen state ({@code 32 B}). */
     public static final int MHD1_OP_SCREEN_EDITOR = 5;
+    /** {@code MHD1} opcode: replace the player tab list snapshot ({@code 12 + sum(24 + text_len) B}). */
+    public static final int MHD1_OP_PLAYER_TAB = 6;
+    /** {@code MHD1} opcode: replace the player tab header and footer ({@code 16 + header_len + footer_len B}). */
+    public static final int MHD1_OP_PLAYER_TAB_TEXT = 7;
     /** Exact byte size of one {@link #MHD1_OP_SCREEN_EDITOR} record. */
     public static final int MHD1_SCREEN_EDITOR_BYTES = 32;
     /** {@link #MHD1_OP_SCREEN_EDITOR} kind: no vanilla sign or book editor screen is open. */
@@ -114,6 +118,16 @@ public final class HudBridgeCodec {
     public static final int SIDEBAR_MAX_LINES = 16;
     /** Maximum plain UTF-8 bytes retained per sidebar line. */
     public static final int SIDEBAR_MAX_LINE_BYTES = 512;
+    /** Maximum entries encoded in one {@link #MHD1_OP_PLAYER_TAB} snapshot ({@code PlayerTabOverlay} shows 80). */
+    public static final int PLAYER_TAB_MAX_ENTRIES = 80;
+    /** Maximum plain UTF-8 bytes retained per player tab entry. */
+    public static final int PLAYER_TAB_MAX_ENTRY_BYTES = 512;
+    /** Maximum plain UTF-8 bytes retained for the player tab header, and for the footer. */
+    public static final int PLAYER_TAB_MAX_TEXT_BYTES = 4_096;
+    /** Fixed per-entry header byte size in {@link #MHD1_OP_PLAYER_TAB} snapshots. */
+    public static final int MHD1_PLAYER_TAB_ENTRY_HEADER_BYTES = 24;
+    /** Fixed header byte size of {@link #MHD1_OP_PLAYER_TAB_TEXT}. */
+    public static final int MHD1_PLAYER_TAB_TEXT_HEADER_BYTES = 16;
     /** Maximum UTF-8 bytes retained for the connected remote server address. */
     public static final int SERVER_ADDRESS_MAX_BYTES = 512;
     /** Maximum byte size of one {@link #MHD1_OP_SERVER_ADDRESS} record ({@code 12 + 512}). */
@@ -127,8 +141,11 @@ public final class HudBridgeCodec {
     /** Maximum byte size of one {@link #MHD1_OP_SIDEBAR} record ({@code 12 + 16 * 520}). */
     public static final int MHD1_SIDEBAR_MAX_BYTES =
         MHD1_LIST_HEADER_BYTES + SIDEBAR_MAX_LINES * (MHD1_ENTRY_HEADER_BYTES + SIDEBAR_MAX_LINE_BYTES);
-    /** Maximum byte size of any {@code MHD1} record ({@code 16652 B}). */
-    public static final int MHD1_MAX_RECORD_BYTES = MHD1_BOSS_BARS_MAX_BYTES;
+    /** Maximum byte size of one {@link #MHD1_OP_PLAYER_TAB} record ({@code 12 + 80 * 536}). */
+    public static final int MHD1_PLAYER_TAB_MAX_BYTES = MHD1_LIST_HEADER_BYTES
+        + PLAYER_TAB_MAX_ENTRIES * (MHD1_PLAYER_TAB_ENTRY_HEADER_BYTES + PLAYER_TAB_MAX_ENTRY_BYTES);
+    /** Maximum byte size of any {@code MHD1} record ({@code 42892 B}). */
+    public static final int MHD1_MAX_RECORD_BYTES = MHD1_PLAYER_TAB_MAX_BYTES;
 
     /** Little-endian magic {@code "MBC1"} ({@code 0x3143424D}) for block-change mirror records. */
     public static final int MBC1_MAGIC = 0x3143_424D;
@@ -146,6 +163,9 @@ public final class HudBridgeCodec {
 
     /** One scoreboard sidebar line passed to {@link #encodeSidebar}. */
     public record SidebarEntry(String text, int score) {}
+
+    /** One player tab entry passed to {@link #encodePlayerTab}. */
+    public record PlayerTabEntry(long uuidHi, long uuidLo, int ping, String text) {}
 
     private HudBridgeCodec() {}
 
@@ -304,6 +324,70 @@ public final class HudBridgeCodec {
         putLe32(dst, off + 4, MHD1_OP_SIDEBAR);
         putLe32(dst, off + 8, count);
         return pos - off;
+    }
+
+    /**
+     * Encodes an {@link #MHD1_OP_PLAYER_TAB} snapshot (up to {@link #PLAYER_TAB_MAX_ENTRIES} entries)
+     * into {@code dst} at {@code off}, clamping each entry's text to {@link #PLAYER_TAB_MAX_ENTRY_BYTES}
+     * on a UTF-8 boundary. Returns bytes written, or {@code 0} if {@code dst} is too small.
+     */
+    public static int encodePlayerTab(byte[] dst, int off, List<PlayerTabEntry> entries) {
+        if (dst == null || off < 0 || dst.length - off < MHD1_LIST_HEADER_BYTES) {
+            return 0;
+        }
+        int count = entries == null ? 0 : Math.min(entries.size(), PLAYER_TAB_MAX_ENTRIES);
+        int pos = off + MHD1_LIST_HEADER_BYTES;
+        for (int i = 0; i < count; i++) {
+            PlayerTabEntry e = entries.get(i);
+            String text = (e != null && e.text() != null) ? e.text() : "";
+            byte[] raw = text.isEmpty() ? new byte[0] : text.getBytes(StandardCharsets.UTF_8);
+            int tlen = utf8TruncateLen(raw, PLAYER_TAB_MAX_ENTRY_BYTES);
+            if (dst.length - pos < MHD1_PLAYER_TAB_ENTRY_HEADER_BYTES + tlen) {
+                return 0;
+            }
+            putLe64(dst, pos, e != null ? e.uuidHi() : 0L);
+            putLe64(dst, pos + 8, e != null ? e.uuidLo() : 0L);
+            putLe32(dst, pos + 16, e != null ? e.ping() : 0);
+            putLe32(dst, pos + 20, tlen);
+            if (tlen > 0) {
+                System.arraycopy(raw, 0, dst, pos + MHD1_PLAYER_TAB_ENTRY_HEADER_BYTES, tlen);
+            }
+            pos += MHD1_PLAYER_TAB_ENTRY_HEADER_BYTES + tlen;
+        }
+        putLe32(dst, off, MHD1_MAGIC);
+        putLe32(dst, off + 4, MHD1_OP_PLAYER_TAB);
+        putLe32(dst, off + 8, count);
+        return pos - off;
+    }
+
+    /**
+     * Encodes an {@link #MHD1_OP_PLAYER_TAB_TEXT} record into {@code dst} at {@code off}, clamping
+     * {@code header} and {@code footer} to {@link #PLAYER_TAB_MAX_TEXT_BYTES} each on a UTF-8 boundary.
+     * Returns bytes written, or {@code 0} if {@code dst} is too small.
+     */
+    public static int encodePlayerTabText(byte[] dst, int off, String header, String footer) {
+        if (dst == null || off < 0 || dst.length - off < MHD1_PLAYER_TAB_TEXT_HEADER_BYTES) {
+            return 0;
+        }
+        byte[] head = (header == null || header.isEmpty()) ? new byte[0] : header.getBytes(StandardCharsets.UTF_8);
+        byte[] foot = (footer == null || footer.isEmpty()) ? new byte[0] : footer.getBytes(StandardCharsets.UTF_8);
+        int hlen = utf8TruncateLen(head, PLAYER_TAB_MAX_TEXT_BYTES);
+        int flen = utf8TruncateLen(foot, PLAYER_TAB_MAX_TEXT_BYTES);
+        int total = MHD1_PLAYER_TAB_TEXT_HEADER_BYTES + hlen + flen;
+        if (dst.length - off < total) {
+            return 0;
+        }
+        putLe32(dst, off, MHD1_MAGIC);
+        putLe32(dst, off + 4, MHD1_OP_PLAYER_TAB_TEXT);
+        putLe32(dst, off + 8, hlen);
+        putLe32(dst, off + 12, flen);
+        if (hlen > 0) {
+            System.arraycopy(head, 0, dst, off + MHD1_PLAYER_TAB_TEXT_HEADER_BYTES, hlen);
+        }
+        if (flen > 0) {
+            System.arraycopy(foot, 0, dst, off + MHD1_PLAYER_TAB_TEXT_HEADER_BYTES + hlen, flen);
+        }
+        return total;
     }
 
     /** Returns {@code true} when {@code s} contains any ISO control character ({@code U+0000..U+001F} or {@code U+007F..U+009F}). */

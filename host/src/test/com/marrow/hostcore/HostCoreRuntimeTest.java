@@ -6425,7 +6425,7 @@ public final class HostCoreRuntimeTest {
 
     private static void testIssue314WorldMetaAndServerAddress(Path tmp) throws Exception {
         // 1. HudBridgeCodec.encodeServerAddress (MHD1_OP_SERVER_ADDRESS = 4).
-        checkEq(16652, HudBridgeCodec.MHD1_MAX_RECORD_BYTES, "i314: MHD1_MAX_RECORD_BYTES unchanged");
+        checkEq(42892, HudBridgeCodec.MHD1_MAX_RECORD_BYTES, "i314: MHD1_MAX_RECORD_BYTES");
         checkEq(524, HudBridgeCodec.MHD1_SERVER_ADDRESS_MAX_BYTES, "i314: server addr max record 524 B");
         byte[] hbuf = new byte[HudBridgeCodec.MHD1_SERVER_ADDRESS_MAX_BYTES];
         checkEq(0, HudBridgeCodec.encodeServerAddress(new byte[11], 0, ""), "i314: short addr buf rejected");

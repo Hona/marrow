@@ -226,6 +226,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /** Null on a dedicated server, whose jar has no renderer to link against. */
     private final RenderpearlWorldBridge worldBridge;
     private final Mc264ClientRecipes clientRecipes;
+    private final Mc264PlayerTab playerTab;
     // Lazily constructed on the client so dedicated servers never load Renderpearl classes.
     private volatile com.marrow.mc264.bloodstream.BloodstreamEngine bloodstream;
     private volatile Mc264LodRenderer lodRenderer;
@@ -688,6 +689,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.audio = new MarrowOpenAlAudio(this.runtime);
         this.worldBridge = this.runtime.isDedicatedServer() ? null : new RenderpearlWorldBridge();
         this.clientRecipes = this.runtime.isDedicatedServer() ? null : new Mc264ClientRecipes();
+        this.playerTab = this.runtime.isDedicatedServer() ? null : new Mc264PlayerTab();
         this.acts = new WorldActs(this.runtime);
         this.bulkNet = new Mc264BulkNet(this.runtime);
         this.worldQuery = new Mc264WorldQuery(this.runtime);
@@ -986,6 +988,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         clientEntityExtras.resetLocal();
         if (clientRecipes != null) {
             clientRecipes.resetLocal();
+        }
+        if (playerTab != null) {
+            playerTab.clear();
         }
         watchedRedstone.clear();
         runtime.clearEmittedRedstone();
@@ -6808,7 +6813,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         menuDataSlots.keySet().removeIf(k -> k != activeMenu && k != invMenu);
     }
 
-    private static String plainHudText(Component component) {
+    static String plainHudText(Component component) {
         if (component == null) {
             return "";
         }
@@ -6894,6 +6899,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return;
         }
+        if (ad.playerTab != null) {
+            ad.playerTab.clear();
+        }
         ad.resetHudMirrorLocal();
         Mc264ScreenText.reset();
         Mc264ContainerScreen.reset();
@@ -6957,6 +6965,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /** Tail hook on {@code ClientPacketListener.handleTabListCustomisation}. */
+    public static void onPlayerTabText(net.minecraft.network.protocol.game.ClientboundTabListPacket packet) {
+        Mc264Adapter ad = active;
+        if (ad != null && ad.playerTab != null && packet != null) {
+            ad.playerTab.setText(packet.header(), packet.footer());
+        }
+    }
+
+    /** Tail hook on {@code ClientPacketListener} handlers that change the player list or a team. */
+    public static void onPlayerTabChanged() {
+        Mc264Adapter ad = active;
+        if (ad != null && ad.playerTab != null) {
+            ad.playerTab.markListDirty();
+        }
+    }
+
     private void resetHudMirrorLocal() {
         pendingChatSender = null;
         trackedBossBars.clear();
@@ -6970,6 +6994,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastServerAddrNonEmpty = false;
         lastServerAddrSnapLen = 0;
         lastServerAddrSnapHash = 0L;
+        if (playerTab != null) {
+            playerTab.resetSent();
+        }
         if (!runtime.isDedicatedServer()) {
             Mc264ScreenText.resetPublished();
         }
@@ -7123,7 +7150,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private void syncHudMirror(Minecraft mc) {
         pendingChatSender = null;
         if (!runtime.isHudMirrorActive()) {
-            if (lastBossBarsNonEmpty || lastSidebarNonEmpty || lastServerAddrNonEmpty || !trackedBossBars.isEmpty()) {
+            if (lastBossBarsNonEmpty || lastSidebarNonEmpty || lastServerAddrNonEmpty || !trackedBossBars.isEmpty()
+                || (playerTab != null && playerTab.hasSent())) {
                 resetHudMirrorLocal();
                 runtime.clearHudMirror();
             }
@@ -7133,6 +7161,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         syncBossBarsMirror();
         syncSidebarMirror(mc);
         syncServerAddressMirror(mc);
+        if (playerTab != null && playerTab.isDirty()) {
+            playerTab.sync(mc, runtime, ensureHudSnapBuf());
+        }
         Mc264ScreenText.syncMirror(mc, runtime, marrowScreenOpen);
     }
 
@@ -7405,6 +7436,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.syncScreenOpenFlag(mc);
         ad.localCrosshair = CrosshairSnapshot.NONE;
         ad.clientSenses.clear();
+        if (ad.playerTab != null) {
+            ad.playerTab.clear();
+        }
         ad.resetHudMirrorLocal();
         Mc264ScreenText.reset();
         Mc264ContainerScreen.reset();
@@ -7498,6 +7532,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.lastClientLevel = null;
         ad.clientSenses.clear();
+        if (ad.playerTab != null) {
+            ad.playerTab.clear();
+        }
         ad.resetHudMirrorLocal();
         ad.resetClientWorldMetaLocal();
         ad.clientBlockAcks.resetAll();
@@ -9328,6 +9365,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     || hadClientMeta
                     || ad.chunkIngestQueue.emittedColumnCount() > 0
                     || ad.chunkIngestQueue.pendingUnloadCount() > 0)) {
+                if (ad.playerTab != null) {
+                    ad.playerTab.clear();
+                }
                 ad.resetHudMirrorLocal();
                 Mc264ScreenText.reset();
                 Mc264ContainerScreen.reset();
@@ -9337,6 +9377,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.drainChunkUnloadsOnly();
             }
         } else if (newLevel != prev) {
+            if (ad.playerTab != null) {
+                ad.playerTab.markListDirty();
+            }
             if (!mc.isLocalServer() && !mc.hasSingleplayerServer() && ad.server == null
                 && ad.runtime.isInitialized()) {
                 ad.publishStaticRegistryIdsIfNeeded();

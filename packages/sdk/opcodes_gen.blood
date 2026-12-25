@@ -239,6 +239,10 @@ pub const OP_UI_MENU_TITLE: u32 = 0x053Bu32
 pub const OP_UI_MENU_TITLE_KEY: u32 = 0x053Cu32
 /// Generated SDK vtable opcode for `OP_UI_SET_SCREEN_MENU_META`.
 pub const OP_UI_SET_SCREEN_MENU_META: u32 = 0x053Du32
+/// Generated SDK vtable opcode for `OP_UI_PLAYER_TAB_ENTRY`.
+pub const OP_UI_PLAYER_TAB_ENTRY: u32 = 0x053Eu32
+/// Generated SDK vtable opcode for `OP_UI_PLAYER_TAB_TEXT`.
+pub const OP_UI_PLAYER_TAB_TEXT: u32 = 0x053Fu32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -607,17 +611,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 298u32
+pub const SDK_OP_COUNT: u32 = 300u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xBFABA0E1EF51CD97u64
+pub const SDK_SCHEMA_HASH: u64 = 0x114D896AC5F8569Cu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[23,13,3,14,4,61,39,60,32,5,6,9,8,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[23,13,3,14,4,63,39,60,32,5,6,9,8,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x114D896AC5F8569Cu64 => true,
         0xBFABA0E1EF51CD97u64 => true,
         0x42900D432C123407u64 => true,
         0x5FFF3E4893EE68DAu64 => true,
@@ -675,7 +680,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 3u32,
         3u32 => 14u32,
         4u32 => 4u32,
-        5u32 => 61u32,
+        5u32 => 63u32,
         6u32 => 39u32,
         7u32 => 60u32,
         8u32 => 32u32,

@@ -2900,6 +2900,72 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         let req: Vec<u8> = w.into_vec()
         bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_SET_SCREEN_MENU_META, req.view_of())
     }
+    fn player_tab_entry(index: u32, mut text: [u8]) -> Option<(u32, i32, u64, u64)> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let hard: u64 = PLAYER_TAB_MAX_ENTRY_BYTES.to_u64()
+        let capped: u64 = if text.len() < hard { text.len() } else { hard }
+        let max_bytes: u64 = bmod_clamp_items(capped, 29u64, 1u64)
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, index)
+        wire.put_u32_le(mut req, 4u64, max_bytes.to_u32())
+        let need: u64 = 29u64 + max_bytes
+        let resp: [u8; 541] = [0u8; 541]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_PLAYER_TAB_ENTRY, req, mut resp[0u64..need]) else {
+            return .None
+        }
+        if n < 29u64 || resp[0u64] != 1u8 {
+            return .None
+        }
+        let copied: u64 = wire.get_u32_le(resp, 25u64).to_u64()
+        if copied > n - 29u64 {
+            return .None
+        }
+        let _w: u64 = copy_bytes_into(resp[29u64..(29u64 + copied)], mut text)
+        .Some((
+            wire.get_u32_le(resp, 1u64),
+            wire.get_i32_le(resp, 5u64),
+            wire.get_u64_le(resp, 9u64),
+            wire.get_u64_le(resp, 17u64),
+        ))
+    }
+    fn player_tab_text(kind: u8, mut text: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || kind > PLAYER_TAB_FOOTER {
+            return 0u32
+        }
+        let hard: u64 = PLAYER_TAB_MAX_TEXT_BYTES.to_u64()
+        let capped: u64 = if text.len() < hard { text.len() } else { hard }
+        let max_bytes: u64 = bmod_clamp_items(capped, 8u64, 1u64)
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, kind.to_u32())
+        wire.put_u32_le(mut req, 4u64, max_bytes.to_u32())
+        let need: u64 = 8u64 + max_bytes
+        if max_bytes <= 512u64 {
+            let resp: [u8; 520] = [0u8; 520]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_PLAYER_TAB_TEXT, req, mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_player_tab_text(resp[0u64..n], mut text)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_PLAYER_TAB_TEXT, req, mut resp.view_of_mut()) else {
+            return 0u32
+        }
+        bmod_decode_player_tab_text(resp.view_of()[0u64..n], mut text)
+    }
+}
+
+priv fn bmod_decode_player_tab_text(resp: [u8], mut text: [u8]) -> u32 {
+    if resp.len() < 8u64 {
+        return 0u32
+    }
+    let copied: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+    if copied > resp.len() - 8u64 {
+        return 0u32
+    }
+    let _w: u64 = copy_bytes_into(resp[8u64..(8u64 + copied)], mut text)
+    wire.get_u32_le(resp, 0u64)
 }
 
 /// Per-call entry cap for `BmodUiLayer.recipes` (`4 + 2046 * 32 = 65476 B <= 64 KiB`).
