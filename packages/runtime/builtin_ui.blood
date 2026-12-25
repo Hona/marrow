@@ -257,6 +257,7 @@ priv fn rt_builtin_ui_request_close(mut core: RuntimeCore) -> bool needs { sys.S
     core.builtin_screen = 0u16
     core.typed_chars.clear()
     core.typed_keys.clear()
+    core.typed_keys_repeat_mask = 0u64
     core.keys_tapped_frame = [0u64; 8]
     core.keys_tapped_tick = [0u64; 8]
     let shown_now: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
@@ -288,6 +289,7 @@ priv fn rt_builtin_ui_sync_from_bridge(mut core: RuntimeCore, frame_addr: u64) n
         core.builtin_screen = 0u16
         core.typed_chars.clear()
         core.typed_keys.clear()
+        core.typed_keys_repeat_mask = 0u64
         core.keys_tapped_frame = [0u64; 8]
         core.keys_tapped_tick = [0u64; 8]
         let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_sl[0u64])
@@ -343,6 +345,7 @@ priv fn rt_builtin_ui_tick(mut core: RuntimeCore, frame_addr: u64) -> u32 needs 
             core.builtin_screen = 0u16
             core.typed_chars.clear()
             core.typed_keys.clear()
+            core.typed_keys_repeat_mask = 0u64
             core.keys_tapped_frame = [0u64; 8]
             core.keys_tapped_tick = [0u64; 8]
             let shown_now: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
@@ -404,9 +407,13 @@ priv fn rt_builtin_ui_draw(
         }
         let tki: u64 = 0u64
         while tki < core.typed_keys.len() {
-            ui.push_key_input(mut ctx, core.typed_keys[tki])
+            let is_rep: bool = tki < 64u64 && ((core.typed_keys_repeat_mask >> tki) & 1u64) != 0u64
+            ui.push_key_input_ex(mut ctx, core.typed_keys[tki], is_rep)
             tki += 1u64
         }
+    }
+    if core.builtin_screen != 0u16 {
+        ui.set_focus_nav_enabled(mut ctx, true)
     }
     let prev_owner: str = ctx.owner_mod.clone()
     ui.set_owner_mod(mut ctx, "marrow")

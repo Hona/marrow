@@ -2191,7 +2191,22 @@ pub fn item_slot(
     r: marrow.Rect,
     dark: bool,
 ) -> SlotEvent {
-    item_slot_impl(mut ctx, id, item_key, amount, durability01, cooldown01, r, dark, false, "")
+    item_slot_impl(mut ctx, id, item_key, amount, durability01, cooldown01, r, dark, false, "", true)
+}
+
+/// Variant of `item_slot` with an explicit `focusable` flag for `Tab` order.
+pub fn item_slot_ex(
+    mut ctx: UiContext,
+    id: str,
+    item_key: u64,
+    amount: i64,
+    durability01: f32,
+    cooldown01: f32,
+    r: marrow.Rect,
+    dark: bool,
+    focusable: bool,
+) -> SlotEvent {
+    item_slot_impl(mut ctx, id, item_key, amount, durability01, cooldown01, r, dark, false, "", focusable)
 }
 
 priv fn item_slot_impl(
@@ -2205,6 +2220,7 @@ priv fn item_slot_impl(
     dark: bool,
     has_label: bool,
     label_override: str,
+    focusable: bool,
 ) -> SlotEvent {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
@@ -2215,8 +2231,9 @@ priv fn item_slot_impl(
             ctx.hovered_ingredient = item_key
         }
     }
+    let fs: FocusState = step_focus_raw(mut ctx, id, full_id, sr, hovered, true, focusable)
     let injected: bool = consume_click_raw(mut ctx, full_id)
-    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected || fs.activated
     let right_clicked: bool = hovered && ctx.mouse_right_clicked
     let shift_clicked: bool = (clicked || right_clicked) && ctx.shift_down
     let held: bool = hovered && ctx.mouse_down
@@ -2239,6 +2256,9 @@ priv fn item_slot_impl(
             let veil: u32 = if dark { COLOR_SLOT_HOVER_DARK } else { COLOR_SLOT_HOVER_LIGHT }
             rect_fill(mut ctx, inner, veil, 0u8)
         }
+        if fs.focused {
+            draw_focus_outline(mut ctx, sr)
+        }
     }
 
     let lbl: str = if has_label {
@@ -2255,7 +2275,7 @@ priv fn item_slot_impl(
         lbl,
         amount.to_f32(),
         clicked,
-        held,
+        fs.focused || held,
         sr,
     )
 

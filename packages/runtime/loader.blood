@@ -6118,13 +6118,14 @@ priv fn svc_dispatch_ui_bytes_aux(
         let raw_inter: marrow.Interaction = if enabled {
             ui.sense(mut ctx, id, role, label, rect)
         } else {
+            let _fs: ui.FocusState = ui.step_focus(mut ctx, id, rect, false, false, false)
             ui.push_ui_node(mut ctx, id, role, label, value, checked, false, false, rect)
             marrow.interaction_none()
         }
         if ctx.nodes.len() > prev_n {
             let last: u64 = ctx.nodes.len() - 1u64
-            let node_checked: bool = if role == marrow.UiRole.Toggle && raw_inter.clicked {
-                !checked
+            let node_checked: bool = if role == marrow.UiRole.Toggle {
+                if raw_inter.clicked { !checked } else { checked }
             } else {
                 checked || raw_inter.clicked || raw_inter.focused
             }

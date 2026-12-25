@@ -1364,3 +1364,61 @@ test "mod_list_view_ex renders rev tags badges rollback read_only and clamped bo
     assert mod_list_view_ex(mut ctx, th, "wb.empty", std.Vec.view_of(empty), "", area, ModListViewOpts.default()) == ModListActionEx.None
     assert_valid_sharp_instances(mut ctx)
 }
+
+priv fn st_has_rgba(mut ctx: ui.UiContext, color: u32) -> bool {
+    ui.assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let word: u32 = prim.read_u32_le(raw, i * ui.UI_INSTANCE_BYTES + 24u64) ?? 0u32
+        if ui.unpack_rgba_le(word) == color {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "kit_studio tab focus walks bevel button checkbox row item and tab bar" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let th: StudioTheme = StudioTheme.dark()
+    let rb: layout.Rect = layout.rect(10.0f32, 10.0f32, 70.0f32, 20.0f32)
+    let rr: layout.Rect = layout.rect(10.0f32, 56.0f32, 120.0f32, 18.0f32)
+    let rt: layout.Rect = layout.rect(10.0f32, 82.0f32, 120.0f32, 18.0f32)
+    let labels: [str; 2] = ["One", "Two"]
+
+    let want: [str; 5] = ["bb", "cb", "rw", "tb.0", "tb.1"]
+    let i: u64 = 0u64
+    while i < want.len() {
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.push_key_input(mut ctx, marrow.KEY_TAB)
+        let _ = bevel_button(mut ctx, th, "bb", "Run", rb)
+        let _ = bevel_button_ex(mut ctx, th, "bb_nf", "Skip", layout.rect(90.0f32, 10.0f32, 50.0f32, 20.0f32), false)
+        let _ = checkbox(mut ctx, th, "cb", false, 10.0f32, 36.0f32)
+        let _ = checkbox_ex(mut ctx, th, "cb_nf", false, 30.0f32, 36.0f32, false)
+        let _ = row_item(mut ctx, th, "rw", "Alpha", "1", false, 0u32, rr)
+        let _ = tab_bar(mut ctx, th, "tb", labels, 0u32, rt)
+        assert ctx.focused_id == want[i]
+        assert st_has_rgba(mut ctx, th.tokens.border_focus)
+        assert_valid_sharp_instances(mut ctx)
+        i += 1u64
+    }
+
+    // Enter activates focused tab_bar entry tb.1; Space toggles checkbox and presses bevel_button.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.push_key_input(mut ctx, marrow.KEY_ENTER)
+    assert tab_bar(mut ctx, th, "tb", labels, 0u32, rt) == 1u32
+
+    ctx.focused_id = "cb"
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.push_key_input(mut ctx, marrow.KEY_SPACE)
+    assert checkbox(mut ctx, th, "cb", false, 10.0f32, 36.0f32)
+    assert ctx.nodes[0u64].focused
+
+    ctx.focused_id = "bb"
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.push_key_input(mut ctx, marrow.KEY_SPACE)
+    assert bevel_button(mut ctx, th, "bb", "Run", rb)
+    assert ctx.nodes[0u64].focused
+}

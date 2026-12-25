@@ -303,7 +303,7 @@ pub fn checkbox_sdk(
     if next {
         sdk_draw_pixel_checkmark(r.x, r.y, th.tokens.success)
     }
-    if inter.hovered {
+    if inter.hovered || inter.focused {
         sdk_frame_1px(r, th.tokens.border_focus)
     } else if is_high_contrast(th) {
         sdk_frame_1px(r, th.tokens.border_outer)
@@ -333,7 +333,9 @@ pub fn bevel_button_sdk(
         }
         let tint: u32 = if inter.held { SDK_BTN_PRESSED_TINT } else { COL_WHITE }
         marrow.Ui.nine_slice(spr, mr, 1.0f32, false, tint)
-        if is_high_contrast(th) {
+        if inter.focused {
+            sdk_frame_1px(sr, th.tokens.border_focus)
+        } else if is_high_contrast(th) {
             let rim: u32 = if inter.hovered { th.tokens.border_focus } else { th.tokens.border_outer }
             sdk_frame_1px(sr, rim)
         }
@@ -587,14 +589,25 @@ pub fn row_item_sdk(
     if !layout.rect_is_empty(sr) {
         if active {
             sdk_fill_sharp(sr.x, sr.y, sr.w, sr.h, th.tokens.surface_3)
-            let rim: u32 = if is_high_contrast(th) { th.tokens.border_outer } else { COL_ROW_ACTIVE_RIM }
+            let rim: u32 = if inter.focused {
+                th.tokens.border_focus
+            } else if is_high_contrast(th) {
+                th.tokens.border_outer
+            } else {
+                COL_ROW_ACTIVE_RIM
+            }
             sdk_frame_1px(sr, rim)
             if sr.w >= 4.0f32 && sr.h > 2.0f32 {
                 sdk_fill_sharp(sr.x + 1.0f32, sr.y + 1.0f32, 2.0f32, sr.h - 2.0f32, th.tokens.accent)
             }
-        } else if inter.hovered {
-            let hbg: u32 = if is_high_contrast(th) { th.tokens.surface_2 } else { COL_ROW_HOVER }
-            sdk_fill_sharp(sr.x, sr.y, sr.w, sr.h, hbg)
+        } else {
+            if inter.hovered {
+                let hbg: u32 = if is_high_contrast(th) { th.tokens.surface_2 } else { COL_ROW_HOVER }
+                sdk_fill_sharp(sr.x, sr.y, sr.w, sr.h, hbg)
+            }
+            if inter.focused {
+                sdk_frame_1px(sr, th.tokens.border_focus)
+            }
         }
         let has_dot: bool = (dot_rgba & 0xFFu32) != 0u32
         let text_y: f32 = sr.y + floor_f32((sr.h - sdk_line_h()) * 0.5f32)
@@ -648,6 +661,7 @@ pub fn tab_bar_sdk(
     }
 
     let hovered_idx: i32 = -1i32
+    let focused_idx: i32 = -1i32
     let i: u64 = 0u64
     let cur_x: f32 = sr.x
     while i < n {
@@ -664,6 +678,9 @@ pub fn tab_bar_sdk(
         )
         if inter.hovered {
             hovered_idx = i.to_i32()
+        }
+        if inter.focused {
+            focused_idx = i.to_i32()
         }
         if inter.clicked {
             next_active = i.to_u32()
@@ -699,7 +716,9 @@ pub fn tab_bar_sdk(
                 COL_TAB_OFF_TINT
             }
             marrow.Ui.nine_slice(theme.SPR_TAB_TOP_OFF, to_mrect(tr), 1.0f32, false, tint)
-            if hc {
+            if i.to_i32() == focused_idx {
+                sdk_frame_1px(tr, th.tokens.border_focus)
+            } else if hc {
                 let rim: u32 = if is_hov { th.tokens.border_focus } else { th.tokens.border_inner }
                 sdk_frame_1px(tr, rim)
             }
@@ -719,7 +738,9 @@ pub fn tab_bar_sdk(
     if !layout.rect_is_empty(active_rect) {
         let on_tint: u32 = if hc { COL_HC_TAB_ON_TINT } else { COL_TAB_ON_TINT }
         marrow.Ui.nine_slice(theme.SPR_TAB_TOP_ON, to_mrect(active_rect), 1.0f32, false, on_tint)
-        if hc {
+        if next_active.to_i32() == focused_idx {
+            sdk_frame_1px(active_rect, th.tokens.border_focus)
+        } else if hc {
             sdk_frame_1px(active_rect, th.tokens.border_outer)
             if active_rect.w > 2.0f32 {
                 sdk_fill_sharp(

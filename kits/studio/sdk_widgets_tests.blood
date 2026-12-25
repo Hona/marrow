@@ -425,3 +425,59 @@ test "sdk_studio_non_finite_rects_and_huge_sparkline_width" {
         }
     })
 }
+
+priv fn stest_count_focus_frames(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, color: u32) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.surfaces.len() {
+            let (_, _, sty): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+            if sty.rgba1 == color && sty.border_half_px == 2u8 && sty.radius_px == 0u8 {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        count
+    })
+}
+
+test "kit_studio sdk widgets emit 1px sharp focus outline only when focused" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let th: StudioTheme = StudioTheme.dark()
+    let r: layout.Rect = layout.rect(10.0f32, 10.0f32, 80.0f32, 20.0f32)
+    let labels: [str; 2] = ["One", "Two"]
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = 500.0f32
+        st.pointer_y = 500.0f32
+        st.focused_id = ""
+    })
+    provide { marrow.SimHost(s) } {
+        let _ = bevel_button_sdk(th, "bb", "Run", r)
+        let _ = checkbox_sdk(th, "cb", false, 10.0f32, 40.0f32)
+        let _ = row_item_sdk(th, "rw", "Alpha", "1", false, 0u32, r)
+        let _ = tab_bar_sdk(th, "tb", labels, 0u32, layout.rect(10.0f32, 60.0f32, 120.0f32, 18.0f32))
+    }
+    assert stest_count_focus_frames(s, th.tokens.border_focus) == 0u64
+
+    let ids: [str; 5] = ["bb", "cb", "rw", "tb.0", "tb.1"]
+    let i: u64 = 0u64
+    while i < ids.len() {
+        marrow.sim_advance_frame(s)
+        let target: str = ids[i].clone()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.pointer_x = 500.0f32
+            st.pointer_y = 500.0f32
+            st.focused_id = target.clone()
+        })
+        provide { marrow.SimHost(s) } {
+            let _ = bevel_button_sdk(th, "bb", "Run", r)
+            let _ = checkbox_sdk(th, "cb", false, 10.0f32, 40.0f32)
+            let _ = row_item_sdk(th, "rw", "Alpha", "1", false, 0u32, r)
+            let _ = tab_bar_sdk(th, "tb", labels, 0u32, layout.rect(10.0f32, 60.0f32, 120.0f32, 18.0f32))
+        }
+        assert stest_count_focus_frames(s, th.tokens.border_focus) == 1u64
+        i += 1u64
+    }
+}
