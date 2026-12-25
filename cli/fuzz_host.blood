@@ -67,6 +67,7 @@ priv const FH_MIRROR_BYTES: u64 = 1008u64
 priv const FH_RING_CAP: u64 = 65536u64
 priv const FH_PORT_RING_CAP: u64 = 16384u64
 priv const FH_ENTITY_MIRROR_CAP: u64 = 16384u64
+priv const FH_COMPONENT_DELTA_CAP: u64 = 262144u64
 priv const FH_CHUNK_INGEST_CAP: u64 = 16384u64
 priv const FH_RING_PREFIX_BYTES: u64 = 4u64
 priv const FH_RING_REC_UNIT_BYTES: u64 = 44u64
@@ -123,6 +124,11 @@ priv const FH_TARGET_B_Z: i32 = 2i32
 priv const FH_META_PICK_DMG: u32 = 1u32
 priv const FH_META_PICK_ENCH: u32 = 2u32
 priv const FH_META_INGOT_NAME: u32 = 3u32
+priv const FH_JVM_META_ID_MIN: u32 = 1u32
+priv const FH_JVM_META_ID_MAX: u32 = 0x7FFF_FFFFu32
+priv const FH_UNRESOLVED_CID_BASE: u32 = 0x8000_0000u32
+priv const FH_MAX_EPISODE_PATCHES: u64 = 0x7FFF_FFFFu64
+priv const FH_MAX_SEEN_JVM_IDS_PER_PATCH: u64 = 256u64
 
 priv const FH_MEM1_MAGIC: u32 = 0x314D_454Du32
 priv const FH_MEM1_FLAG_BEGIN_TICK_CLEAR: u16 = 1u16 << 0u16
@@ -1238,6 +1244,27 @@ priv fn fh_ring_discard_all(ring_addr: u64) needs { sys.SysC } {
     sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, head)
 }
 
+/// Discards all unread records in a `DualSpscRing`, returning `true` when data (or corrupt
+/// cursor drift) was cleared, matching `HostCoreRuntime.clearComponentDeltaRing`.
+priv fn fh_ring_clear_had_data(ring_addr: u64) -> bool needs { sys.SysC } {
+    if ring_addr == 0u64 { return false }
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    let used: u64 = fh_u64_wrap_sub(head, tail)
+    if used == 0u64 {
+        return false
+    }
+    if used <= cap {
+        sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, head)
+        return true
+    }
+    if !fuzz_ring_init(ring_addr, cap) {
+        sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, head)
+    }
+    true
+}
+
 priv fn fh_ring_push_event(ring_addr: u64, kind: u16, mods: u16, a: i32, b: i32, c: u32) -> bool needs { sys.SysC } {
     let rec: [u8; 16] = [0u8; 16]
     wire.put_u16_le(mut rec, 0u64, kind)
@@ -1353,6 +1380,22 @@ pub struct FuzzPlacedTarget {
     pub self_drop_count: u8
 }
 
+/// Saved host-owned item state captured across a `SaveAndReload` `meta_id` clear.
+///
+/// Non-zero, non-`META_ID_INVALID` `meta_id` values stored inside this snapshot are
+/// episode-stable canonical `MCP1` content IDs rather than live session `meta_id`s.
+pub struct FuzzReloadSnapshot {
+    /// Previously live `meta_id`s cleared from the fake host table (sorted ascending).
+    pub evicted_meta_ids: Vec<u32>
+    priv slots: [FuzzSlot; 41]
+    priv carried: FuzzSlot
+    priv dropped: storage.MassLedger
+    priv external_ports: storage.MassLedger
+    priv stateful_self_drops: Vec<(u64, u32)>
+    priv surviving_cids: Vec<(u32, u32)>
+    priv neighbor_was_active: bool
+}
+
 /// Pure-Blood, zero-FFI `Mc264Adapter`-faithful command validator and mass oracle.
 /// Shared by the live `FuzzHost` and `marrow fuzz --self-test` fixtures.
 pub struct FuzzValidator {
@@ -1380,18 +1423,40 @@ pub struct FuzzValidator {
     pub screen_dirty: bool
     /// `true` if any `CMD_OPEN_SCREEN` with the open flag arrived during the current probe.
     pub saw_open_screen: bool
-    /// Interned `meta_id`s accepted by the host (JVM-range canaries + `CMD_COMPONENT_INTERN`).
+    /// Live interned `meta_id`s accepted by the host in the current world session.
     pub interned_meta: Set<u32>
-    /// `meta_id`s newly interned by a mod during the current episode.
+    /// Live `meta_id`s bound to mod-created (non-host-seeded) canonical `MCP1` patches.
     pub mod_interned_meta: Set<u32>
-    /// Host-seeded non-zero `meta_id`s (JVM-range canaries, `META_ID_INVALID`, and `initial_inv` metas).
-    priv seeded_meta: Set<u32>
+    /// Monotonic epoch incremented whenever the live intern table is cleared (matches `HostCoreRuntime.componentBridgeEpoch`).
+    pub component_epoch: u64
+    /// Next JVM-range `meta_id` cursor, reset to `1` (`JVM_META_ID_MIN`) on world clear/reload.
+    pub next_jvm_meta_id: u32
+    /// Live `meta_id` -> episode-stable canonical `MCP1` content ID (`1..=patch_blobs.len()`).
+    priv meta_to_cid: Map<u32, u32>
+    /// Episode-stable content ID -> live JVM-range `meta_id` (`1..=0x7FFF_FFFF`).
+    priv cid_to_jvm: Map<u32, u32>
+    /// Episode-stable content ID -> live Blood-range `meta_id` (`0x8000_0000..=0xFFFF_FFFE`).
+    priv cid_to_blood: Map<u32, u32>
+    /// Total canonical `MCP1` payload bytes across live `interned_meta` entries.
+    priv live_meta_bytes: u64
+    /// Episode-stable canonical `MCP1` patch bytes indexed by `cid - 1`.
+    priv patch_blobs: Vec<Vec<u8>>
+    /// `XXH64(blob, 0)` for each entry in `patch_blobs`.
+    priv patch_hashes: Vec<u64>
+    /// `true` when `patch_blobs[cid - 1]` was host-seeded (canary `1..=3` or `initial_inv`).
+    priv patch_seeded: Vec<bool>
+    /// First-seen `meta_id` for each `cid`, used for human-readable `FuzzDeltaRow` labels.
+    priv patch_display_meta: Vec<u32>
+    /// Bounded history of JVM-range `meta_id`s previously assigned to each `cid` in this episode.
+    priv patch_seen_jvm_ids: Vec<Vec<u32>>
+    /// Fast-path `XXH64 -> first cid` index (always verified with exact byte equality).
+    priv patch_hash_index: Map<u64, u32>
     /// Pre-seeded canonical `MCP1` patch bytes for JVM-range canary `meta_id`s `1..=3`.
     pub canary_patches: Vec<(u32, Vec<u8>)>
     /// `meta_id`s poisoned by a malformed `CMD_COMPONENT_INTERN` in the current drain batch.
     priv poisoned_meta: Set<u32>
     priv poison_all_meta: bool
-    /// Starting canary multiset (strictly disjoint from `self_block_hashes`).
+    /// Starting canary multiset keyed by canonical `MCP1` content ID (disjoint from `self_block_hashes`).
     pub start_canaries: storage.MassLedger
     /// Dropped canary items (from `CMD_DROP_ITEMS`, `CMD_DROP_ITEM`, and overflow).
     pub dropped_canaries: storage.MassLedger
@@ -1489,7 +1554,18 @@ pub fn FuzzValidator.new() -> FuzzValidator {
         saw_open_screen: false,
         interned_meta: Set.new<u32>(),
         mod_interned_meta: Set.new<u32>(),
-        seeded_meta: Set.new<u32>(),
+        component_epoch: 0u64,
+        next_jvm_meta_id: FH_JVM_META_ID_MIN,
+        meta_to_cid: Map.new<u32, u32>(),
+        cid_to_jvm: Map.new<u32, u32>(),
+        cid_to_blood: Map.new<u32, u32>(),
+        live_meta_bytes: 0u64,
+        patch_blobs: Vec.new<Vec<u8>>(),
+        patch_hashes: Vec.new<u64>(),
+        patch_seeded: Vec.new<bool>(),
+        patch_display_meta: Vec.new<u32>(),
+        patch_seen_jvm_ids: Vec.new<Vec<u32>>(),
+        patch_hash_index: Map.new<u64, u32>(),
         canary_patches: fh_build_canary_patches(),
         poisoned_meta: Set.new<u32>(),
         poison_all_meta: false,
@@ -1581,7 +1657,510 @@ priv fn fh_record_rejection(mut v: FuzzValidator, msg: str) {
     }
 }
 
-/// Resets per-episode state while preserving the registered item catalog and monotonic `inv_gen`.
+@budget(max_heap_allocs: 0)
+priv fn fh_is_jvm_meta_id(meta_id: u32) -> bool {
+    meta_id >= FH_JVM_META_ID_MIN && meta_id <= FH_JVM_META_ID_MAX
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fh_is_blood_meta_id(meta_id: u32) -> bool {
+    meta_id >= component.BLOOD_META_ID_MIN && meta_id <= component.BLOOD_META_ID_MAX
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fh_is_valid_nonempty_mcp1(raw: [u8]) -> bool {
+    raw.len() > 0u64
+        && !component.is_empty_canonical_patch(raw)
+        && component.is_valid_canonical_patch(raw)
+}
+
+priv fn fh_build_synthetic_seed_patch(meta_id: u32) -> Vec<u8> {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let raw: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut raw, 0u64, meta_id)
+    component.ComponentPatch.set_key(mut p, "marrow_fuzz:seed_meta", raw)
+    component.encode_patch(p)
+}
+
+priv fn fh_sort_u32(mut xs: Vec<u32>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let key: u32 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn fh_sort_u32_pairs(mut xs: Vec<(u32, u32)>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let key: (u32, u32) = xs[i]
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: (u32, u32) = xs[j - 1u64]
+            if prev.0 > key.0 || (prev.0 == key.0 && prev.1 > key.1) {
+                xs[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn fh_find_cid_by_bytes(v: FuzzValidator, canonical: [u8], hash: u64) -> Option<u32> {
+    let .Some(first_cid) = v.patch_hash_index.lookup(hash) else {
+        return .None
+    }
+    let first_idx: u64 = first_cid.to_u64() - 1u64
+    if std.bytes.eq(v.patch_blobs[first_idx].view_of(), canonical) {
+        return .Some(first_cid)
+    }
+    // Exact fallback on XXH64 collision so distinct MCP1 bytes never coalesce.
+    let i: u64 = 0u64
+    while i < v.patch_blobs.len() {
+        if i != first_idx && v.patch_hashes[i] == hash && std.bytes.eq(v.patch_blobs[i].view_of(), canonical) {
+            return .Some((i + 1u64).to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fh_register_patch(
+    mut v: FuzzValidator,
+    canonical: [u8],
+    hash: u64,
+    seeded: bool,
+    display_meta: u32,
+) -> Option<u32> {
+    if fh_find_cid_by_bytes(v, canonical, hash) is .Some(cid) {
+        if seeded {
+            v.patch_seeded[cid.to_u64() - 1u64] = true
+        }
+        return .Some(cid)
+    }
+    if v.patch_blobs.len() >= FH_MAX_EPISODE_PATCHES {
+        return .None
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(canonical.len())
+    let i: u64 = 0u64
+    while i < canonical.len() {
+        copy.push(canonical[i])
+        i += 1u64
+    }
+    let cid: u32 = (v.patch_blobs.len() + 1u64).to_u32()
+    v.patch_blobs.push(move copy)
+    v.patch_hashes.push(hash)
+    v.patch_seeded.push(seeded)
+    v.patch_display_meta.push(display_meta)
+    v.patch_seen_jvm_ids.push(Vec.new<u32>())
+    if !v.patch_hash_index.contains(hash) {
+        v.patch_hash_index.insert(hash, cid)
+    }
+    .Some(cid)
+}
+
+priv fn fh_has_seen_jvm_id(v: FuzzValidator, cid: u32, meta_id: u32) -> bool {
+    if cid == 0u32 || cid.to_u64() > v.patch_seen_jvm_ids.len() {
+        return false
+    }
+    let seen: [u32] = v.patch_seen_jvm_ids[cid.to_u64() - 1u64].view_of()
+    let i: u64 = 0u64
+    while i < seen.len() {
+        if seen[i] == meta_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fh_record_seen_jvm_id(mut v: FuzzValidator, cid: u32, meta_id: u32) {
+    if !fh_is_jvm_meta_id(meta_id) || cid == 0u32 || cid.to_u64() > v.patch_seen_jvm_ids.len() {
+        return
+    }
+    if fh_has_seen_jvm_id(v, cid, meta_id) {
+        return
+    }
+    let idx: u64 = cid.to_u64() - 1u64
+    let n: u64 = v.patch_seen_jvm_ids[idx].len()
+    if n >= FH_MAX_SEEN_JVM_IDS_PER_PATCH {
+        let i: u64 = 1u64
+        while i < n {
+            v.patch_seen_jvm_ids[idx][i - 1u64] = v.patch_seen_jvm_ids[idx][i]
+            i += 1u64
+        }
+        v.patch_seen_jvm_ids[idx][n - 1u64] = meta_id
+    } else {
+        v.patch_seen_jvm_ids[idx].push(meta_id)
+    }
+}
+
+priv fn fh_bind_live_meta(mut v: FuzzValidator, meta_id: u32, cid: u32, byte_len: u64) {
+    let _im: bool = v.interned_meta.insert(meta_id)
+    v.meta_to_cid.insert(meta_id, cid)
+    if fh_is_blood_meta_id(meta_id) {
+        v.cid_to_blood.insert(cid, meta_id)
+    } else {
+        v.cid_to_jvm.insert(cid, meta_id)
+        fh_record_seen_jvm_id(mut v, cid, meta_id)
+        if meta_id >= v.next_jvm_meta_id && meta_id < FH_JVM_META_ID_MAX {
+            v.next_jvm_meta_id = meta_id + 1u32
+        }
+    }
+    v.live_meta_bytes = std.u64.saturating_add(v.live_meta_bytes, byte_len)
+    if !v.patch_seeded[cid.to_u64() - 1u64] {
+        let _mm: bool = v.mod_interned_meta.insert(meta_id)
+    }
+}
+
+/// Inserts `(meta_id, canonical)` into the live session table using `ComponentInternBridge.insertWithId`
+/// rules: rejects sentinels and empty/non-canonical `MCP1`, accepts idempotent `(meta_id, bytes)`,
+/// rejects pinned ID conflicts and same-range or JVM-over-Blood content conflicts, allows one
+/// Blood-range ID to alias an unaliased JVM-range entry with identical bytes, and enforces default
+/// entry and byte bounds.
+priv fn fh_insert_meta_with_id(
+    mut v: FuzzValidator,
+    meta_id: u32,
+    canonical: [u8],
+    hash: u64,
+    seeded: bool,
+) -> bool {
+    if meta_id == 0u32 || meta_id == storage.META_ID_INVALID {
+        return false
+    }
+    if !fh_is_valid_nonempty_mcp1(canonical) {
+        return false
+    }
+    if v.meta_to_cid.lookup(meta_id) is .Some(existing_cid) {
+        let idx: u64 = existing_cid.to_u64() - 1u64
+        return v.patch_hashes[idx] == hash && std.bytes.eq(v.patch_blobs[idx].view_of(), canonical)
+    }
+    let existing_cid_opt: Option<u32> = fh_find_cid_by_bytes(v, canonical, hash)
+    if existing_cid_opt is .Some(cid) {
+        let has_jvm: bool = v.cid_to_jvm.contains(cid)
+        let has_blood: bool = v.cid_to_blood.contains(cid)
+        if fh_is_blood_meta_id(meta_id) {
+            if has_blood {
+                return false
+            }
+        } else if has_jvm || has_blood {
+            return false
+        }
+    }
+    let plen: u64 = canonical.len()
+    if v.interned_meta.len() >= component.DEFAULT_MAX_ENTRIES
+        || plen > component.DEFAULT_MAX_BYTES
+        || component.DEFAULT_MAX_BYTES - v.live_meta_bytes < plen
+    {
+        return false
+    }
+    let cid_opt: Option<u32> = match existing_cid_opt {
+        .Some(c) => {
+            if seeded {
+                v.patch_seeded[c.to_u64() - 1u64] = true
+            }
+            .Some(c)
+        },
+        .None => fh_register_patch(mut v, canonical, hash, seeded, meta_id),
+    }
+    let .Some(cid) = cid_opt else {
+        return false
+    }
+    fh_bind_live_meta(mut v, meta_id, cid, plen)
+    true
+}
+
+priv fn fh_meta_is_blood_alias_of_jvm(v: FuzzValidator, meta_id: u32) -> bool {
+    if !fh_is_blood_meta_id(meta_id) {
+        return false
+    }
+    match v.meta_to_cid.lookup(meta_id) {
+        .Some(cid) => v.cid_to_jvm.contains(cid),
+        .None => false,
+    }
+}
+
+priv fn fh_clear_live_meta(mut v: FuzzValidator) -> Vec<u32> {
+    let evicted: Vec<u32> = FuzzValidator.live_meta_ids_sorted(v)
+    v.interned_meta.clear()
+    v.mod_interned_meta.clear()
+    v.meta_to_cid.clear()
+    v.cid_to_jvm.clear()
+    v.cid_to_blood.clear()
+    v.live_meta_bytes = 0u64
+    v.next_jvm_meta_id = FH_JVM_META_ID_MIN
+    v.poisoned_meta.clear()
+    v.poison_all_meta = false
+    v.component_epoch = std.u64.saturating_add(v.component_epoch, 1u64)
+    evicted
+}
+
+/// Maps a live `meta_id` to its episode-stable canonical `MCP1` ledger key.
+/// Unknown/stale non-zero IDs map into `0x8000_0000..=0xFFFF_FFFE`, strictly disjoint from
+/// `0`, `META_ID_INVALID`, and every valid content ID in `1..=0x7FFF_FFFF`.
+priv fn fh_canonical_meta_key(v: FuzzValidator, meta_id: u32) -> u32 {
+    if meta_id == 0u32 || meta_id == storage.META_ID_INVALID {
+        return meta_id
+    }
+    match v.meta_to_cid.lookup(meta_id) {
+        .Some(cid) => cid,
+        .None => FH_UNRESOLVED_CID_BASE + (meta_id % FH_JVM_META_ID_MAX),
+    }
+}
+
+priv fn fh_cid_is_valid(v: FuzzValidator, key: u32) -> bool {
+    key >= 1u32 && key < FH_UNRESOLVED_CID_BASE && key.to_u64() <= v.patch_blobs.len()
+}
+
+priv fn fh_cid_is_mod_created(v: FuzzValidator, key: u32) -> bool {
+    fh_cid_is_valid(v, key) && !v.patch_seeded[key.to_u64() - 1u64]
+}
+
+priv fn fh_display_meta_for_key(v: FuzzValidator, key: u32) -> u32 {
+    if fh_cid_is_valid(v, key) {
+        v.patch_display_meta[key.to_u64() - 1u64]
+    } else {
+        key
+    }
+}
+
+/// Returns all currently live `meta_id`s sorted ascending.
+pub fn FuzzValidator.live_meta_ids_sorted(v: FuzzValidator) -> Vec<u32> {
+    let items: [u32] = v.interned_meta.items_view()
+    let out: Vec<u32> = Vec.with_capacity<u32>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(items[i])
+        i += 1u64
+    }
+    fh_sort_u32(mut out)
+    out
+}
+
+priv fn fh_record_surviving_cid(mut out: Vec<(u32, u32)>, prev_meta: u32, cid: u32) {
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i].1 == cid {
+            if prev_meta < out[i].0 {
+                out[i] = (prev_meta, cid)
+            }
+            return
+        }
+        i += 1u64
+    }
+    out.push((prev_meta, cid))
+}
+
+priv fn fh_snapshot_slot_meta(v: FuzzValidator, st: FuzzSlot, mut surviving: Vec<(u32, u32)>) -> FuzzSlot {
+    if FuzzSlot.is_empty(st) {
+        return FuzzSlot.empty()
+    }
+    let key: u32 = fh_canonical_meta_key(v, st.meta_id)
+    if fh_cid_is_valid(v, key) {
+        fh_record_surviving_cid(mut surviving, st.meta_id, key)
+    }
+    FuzzSlot { item_hash: st.item_hash, count: st.count, max_stack: st.max_stack, meta_id: key }
+}
+
+priv fn fh_snapshot_ledger_meta(
+    v: FuzzValidator,
+    src: storage.MassLedger,
+    mut surviving: Vec<(u32, u32)>,
+) -> storage.MassLedger {
+    let out: storage.MassLedger = storage.MassLedger.with_capacity(src.entries.len())
+    if src.overflowed {
+        out.overflowed = true
+    }
+    let i: u64 = 0u64
+    while i < src.entries.len() {
+        let e: storage.MassEntry = src.entries[i]
+        let key: u32 = fh_canonical_meta_key(v, e.meta_id)
+        if fh_cid_is_valid(v, key) {
+            fh_record_surviving_cid(mut surviving, e.meta_id, key)
+        }
+        storage.MassLedger.add(mut out, e.item_hash, key, e.count)
+        i += 1u64
+    }
+    out
+}
+
+priv fn fh_alloc_shifted_jvm_id(v: FuzzValidator, cid: u32) -> u32 {
+    // Search from JVM_META_ID_MIN (1) for the lowest unused ID not previously assigned to this
+    // patch, so reloads both rotate IDs starting at 1 (exposing transmutation) and never hand a
+    // patch back its own stale pre-reload meta_id (even when only one stateful item survives).
+    let cand: u32 = FH_JVM_META_ID_MIN
+    let searching: bool = true
+    while searching {
+        if !v.interned_meta.contains(cand) && !fh_has_seen_jvm_id(v, cid, cand) {
+            return cand
+        }
+        if cand == FH_JVM_META_ID_MAX {
+            searching = false
+        } else {
+            cand += 1u32
+        }
+    }
+    let fb: u32 = FH_JVM_META_ID_MIN
+    let fb_searching: bool = true
+    while fb_searching {
+        if !v.interned_meta.contains(fb) {
+            return fb
+        }
+        if fb == FH_JVM_META_ID_MAX {
+            fb_searching = false
+        } else {
+            fb += 1u32
+        }
+    }
+    storage.META_ID_INVALID
+}
+
+priv fn fh_resolve_reloaded_meta(v: FuzzValidator, saved_key: u32) -> u32 {
+    if saved_key == 0u32 || saved_key == storage.META_ID_INVALID {
+        return saved_key
+    }
+    if v.cid_to_jvm.lookup(saved_key) is .Some(jid) {
+        return jid
+    }
+    if v.cid_to_blood.lookup(saved_key) is .Some(bid) {
+        return bid
+    }
+    saved_key
+}
+
+/// Begins a `SaveAndReload` world-close transition matching `HostCoreRuntime.stopServerInternal`:
+/// snapshots host-owned items by canonical `MCP1` content ID, clears all live interned `meta_id`s
+/// and batch poisoning, resets `next_jvm_meta_id` to `1` (`JVM_META_ID_MIN`), and bumps
+/// `component_epoch`. Call `FuzzValidator.finish_world_reload` after `HOOK_WORLD_LOAD` commands drain.
+pub fn FuzzValidator.begin_world_reload(mut v: FuzzValidator) -> FuzzReloadSnapshot {
+    let surviving: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let saved_slots: [FuzzSlot; 41] = [FuzzSlot.empty(); 41]
+    let i: u64 = 0u64
+    while i < FUZZ_PLAYER_INV_SLOTS {
+        saved_slots[i] = fh_snapshot_slot_meta(v, v.slots[i], mut surviving)
+        i += 1u64
+    }
+    let saved_carried: FuzzSlot = fh_snapshot_slot_meta(v, v.carried, mut surviving)
+    let saved_dropped: storage.MassLedger = fh_snapshot_ledger_meta(v, v.dropped_canaries, mut surviving)
+    let saved_ports: storage.MassLedger = fh_snapshot_ledger_meta(v, v.external_ports, mut surviving)
+    let saved_self: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(v.stateful_self_drops.len())
+    let si: u64 = 0u64
+    while si < v.stateful_self_drops.len() {
+        let (bh, mid): (u64, u32) = v.stateful_self_drops[si]
+        let key: u32 = fh_canonical_meta_key(v, mid)
+        if fh_cid_is_valid(v, key) {
+            fh_record_surviving_cid(mut surviving, mid, key)
+        }
+        saved_self.push((bh, key))
+        si += 1u64
+    }
+    let neighbor_was_active: bool = v.neighbor_active
+    v.slots = [FuzzSlot.empty(); 41]
+    v.carried = FuzzSlot.empty()
+    storage.MassLedger.clear(mut v.dropped_canaries)
+    storage.MassLedger.clear(mut v.external_ports)
+    v.stateful_self_drops.clear()
+    v.neighbor_active = false
+    let evicted: Vec<u32> = fh_clear_live_meta(mut v)
+    FuzzReloadSnapshot {
+        evicted_meta_ids: move evicted,
+        slots: saved_slots,
+        carried: saved_carried,
+        dropped: move saved_dropped,
+        external_ports: move saved_ports,
+        stateful_self_drops: move saved_self,
+        surviving_cids: move surviving,
+        neighbor_was_active,
+    }
+}
+
+/// Completes a `SaveAndReload` transition by re-interning saved host-owned stateful items.
+///
+/// Reuses a Blood-range `meta_id` when a mod already re-interned identical canonical `MCP1` bytes
+/// during `HOOK_WORLD_LOAD` (matching `ComponentInternBridge.internCanonical`); otherwise assigns
+/// a fresh, rotated JVM-range `meta_id` starting from `1` (`JVM_META_ID_MIN`) that avoids IDs
+/// previously held by the same patch. Returns newly assigned JVM-range `meta_id`s sorted ascending
+/// for `MCD1` publication.
+pub fn FuzzValidator.finish_world_reload(mut v: FuzzValidator, move snap: FuzzReloadSnapshot) -> Vec<u32> {
+    let surviving: Vec<(u32, u32)> = std.mem.replace<Vec<(u32, u32)>>(mut snap.surviving_cids, Vec.new<(u32, u32)>())
+    fh_sort_u32_pairs(mut surviving)
+    let published: Vec<u32> = Vec.with_capacity<u32>(surviving.len())
+    let n: u64 = surviving.len()
+    let k: u64 = 0u64
+    while k < n {
+        let idx: u64 = if n >= 2u64 { (k + 1u64) % n } else { k }
+        let cid: u32 = surviving[idx].1
+        if !v.cid_to_jvm.contains(cid) && !v.cid_to_blood.contains(cid) && fh_cid_is_valid(v, cid) {
+            let plen: u64 = v.patch_blobs[cid.to_u64() - 1u64].len()
+            if v.interned_meta.len() < component.DEFAULT_MAX_ENTRIES
+                && plen <= component.DEFAULT_MAX_BYTES
+                && component.DEFAULT_MAX_BYTES - v.live_meta_bytes >= plen
+            {
+                let assigned: u32 = fh_alloc_shifted_jvm_id(v, cid)
+                if assigned != storage.META_ID_INVALID {
+                    fh_bind_live_meta(mut v, assigned, cid, plen)
+                    published.push(assigned)
+                }
+            }
+        }
+        k += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < FUZZ_PLAYER_INV_SLOTS {
+        let st: FuzzSlot = snap.slots[i]
+        if !FuzzSlot.is_empty(st) {
+            let mid: u32 = fh_resolve_reloaded_meta(v, st.meta_id)
+            v.slots[i] = FuzzSlot { item_hash: st.item_hash, count: st.count, max_stack: st.max_stack, meta_id: mid }
+        }
+        i += 1u64
+    }
+    if !FuzzSlot.is_empty(snap.carried) {
+        let c: FuzzSlot = snap.carried
+        let mid: u32 = fh_resolve_reloaded_meta(v, c.meta_id)
+        v.carried = FuzzSlot { item_hash: c.item_hash, count: c.count, max_stack: c.max_stack, meta_id: mid }
+    }
+    if snap.dropped.overflowed {
+        v.dropped_canaries.overflowed = true
+    }
+    let di: u64 = 0u64
+    while di < snap.dropped.entries.len() {
+        let e: storage.MassEntry = snap.dropped.entries[di]
+        storage.MassLedger.add(mut v.dropped_canaries, e.item_hash, fh_resolve_reloaded_meta(v, e.meta_id), e.count)
+        di += 1u64
+    }
+    if snap.external_ports.overflowed {
+        v.external_ports.overflowed = true
+    }
+    let ei: u64 = 0u64
+    while ei < snap.external_ports.entries.len() {
+        let e: storage.MassEntry = snap.external_ports.entries[ei]
+        storage.MassLedger.add(mut v.external_ports, e.item_hash, fh_resolve_reloaded_meta(v, e.meta_id), e.count)
+        ei += 1u64
+    }
+    let si: u64 = 0u64
+    while si < snap.stateful_self_drops.len() {
+        let (bh, key): (u64, u32) = snap.stateful_self_drops[si]
+        v.stateful_self_drops.push((bh, fh_resolve_reloaded_meta(v, key)))
+        si += 1u64
+    }
+    v.neighbor_active = snap.neighbor_was_active
+    v.need_republish = true
+    fh_sort_u32(mut published)
+    published
+}
+
+/// Resets per-episode state while preserving the registered item catalog, monotonic `inv_gen`,
+/// and monotonic `component_epoch`.
 pub fn FuzzValidator.reset_episode(mut v: FuzzValidator, initial_inv: [FuzzInvEntry], self_hashes: [u64]) {
     v.slots = [FuzzSlot.empty(); 41]
     v.carried = FuzzSlot.empty()
@@ -1592,18 +2171,22 @@ pub fn FuzzValidator.reset_episode(mut v: FuzzValidator, initial_inv: [FuzzInvEn
     v.active_screen_id = 0u16
     v.screen_dirty = false
     v.saw_open_screen = false
-    v.interned_meta.clear()
-    v.mod_interned_meta.clear()
-    v.seeded_meta.clear()
-    let _m1: bool = v.interned_meta.insert(FH_META_PICK_DMG)
-    let _m2: bool = v.interned_meta.insert(FH_META_PICK_ENCH)
-    let _m3: bool = v.interned_meta.insert(FH_META_INGOT_NAME)
-    let _s1: bool = v.seeded_meta.insert(FH_META_PICK_DMG)
-    let _s2: bool = v.seeded_meta.insert(FH_META_PICK_ENCH)
-    let _s3: bool = v.seeded_meta.insert(FH_META_INGOT_NAME)
-    let _si: bool = v.seeded_meta.insert(storage.META_ID_INVALID)
-    v.poisoned_meta.clear()
-    v.poison_all_meta = false
+    let _ev: Vec<u32> = fh_clear_live_meta(mut v)
+    v.patch_blobs.clear()
+    v.patch_hashes.clear()
+    v.patch_seeded.clear()
+    v.patch_display_meta.clear()
+    v.patch_seen_jvm_ids.clear()
+    v.patch_hash_index.clear()
+    // Seed canonical canary patches 1..=3 first so their content IDs match FH_META_* (1..=3).
+    let ci: u64 = 0u64
+    while ci < v.canary_patches.len() {
+        let cmid: u32 = v.canary_patches[ci].0
+        let cblob: Vec<u8> = v.canary_patches[ci].1.clone()
+        let chash: u64 = std.hash.xxh64(cblob.view_of(), 0u64)
+        let _ok: bool = fh_insert_meta_with_id(mut v, cmid, cblob.view_of(), chash, true)
+        ci += 1u64
+    }
     storage.MassLedger.clear(mut v.start_canaries)
     storage.MassLedger.clear(mut v.dropped_canaries)
     storage.MassLedger.clear(mut v.external_ports)
@@ -1641,18 +2224,19 @@ pub fn FuzzValidator.reset_episode(mut v: FuzzValidator, initial_inv: [FuzzInvEn
             FuzzValidator.register_item(mut v, e.item, e.item_hash, e.max_stack, false)
             let ms: i32 = FuzzValidator.item_max_stack(v, e.item_hash) ?? 64i32
             let cnt: i32 = if e.count > ms { ms } else { e.count }
-            if e.meta_id != 0u32 {
-                let _sm: bool = v.seeded_meta.insert(e.meta_id)
-                if e.meta_id != storage.META_ID_INVALID {
-                    let _im: bool = v.interned_meta.insert(e.meta_id)
-                }
+            if e.meta_id != 0u32 && e.meta_id != storage.META_ID_INVALID && !v.meta_to_cid.contains(e.meta_id) {
+                let syn: Vec<u8> = fh_build_synthetic_seed_patch(e.meta_id)
+                let sh: u64 = std.hash.xxh64(syn.view_of(), 0u64)
+                let _ok: bool = fh_insert_meta_with_id(mut v, e.meta_id, syn.view_of(), sh, true)
             }
             let prev: FuzzSlot = v.slots[sidx]
             if !FuzzSlot.is_empty(prev) {
-                storage.MassLedger.sub(mut v.start_canaries, prev.item_hash, prev.meta_id, prev.count.to_i64())
+                let prev_key: u32 = fh_canonical_meta_key(v, prev.meta_id)
+                storage.MassLedger.sub(mut v.start_canaries, prev.item_hash, prev_key, prev.count.to_i64())
             }
             v.slots[sidx] = FuzzSlot { item_hash: e.item_hash, count: cnt, max_stack: ms, meta_id: e.meta_id }
-            storage.MassLedger.add(mut v.start_canaries, e.item_hash, e.meta_id, cnt.to_i64())
+            let cur_key: u32 = fh_canonical_meta_key(v, e.meta_id)
+            storage.MassLedger.add(mut v.start_canaries, e.item_hash, cur_key, cnt.to_i64())
         }
         i += 1u64
     }
@@ -1793,14 +2377,10 @@ pub fn FuzzValidator.apply_cmd(mut v: FuzzValidator, is_server: bool, opcode: u1
             fh_record_rejection(mut v, "CMD_COMPONENT_HASH_MISMATCH")
             return false
         }
-        if meta_id == 0u32 || meta_id == storage.META_ID_INVALID {
+        if !fh_insert_meta_with_id(mut v, meta_id, comp_bytes, actual_hash, false) {
             let _p: bool = v.poisoned_meta.insert(meta_id)
             fh_record_rejection(mut v, "CMD_COMPONENT_INTERN_REJECTED")
             return false
-        }
-        let _i1: bool = v.interned_meta.insert(meta_id)
-        if !v.seeded_meta.contains(meta_id) {
-            let _i2: bool = v.mod_interned_meta.insert(meta_id)
         }
         return true
     }
@@ -2236,25 +2816,35 @@ priv fn fh_is_target_pos(v: FuzzValidator, dim: i32, x: i32, y: i32, z: i32) -> 
         || (x == v.target_b.x && y == v.target_b.y && z == v.target_b.z)
 }
 
-/// Builds the current outside-machine canary `MassLedger` (`player_inv + carried + dropped + external_ports + external port_bus`).
+/// Builds the current outside-machine canary `MassLedger` (`player_inv + carried + dropped + external_ports + external port_bus`),
+/// keyed by episode-stable canonical `MCP1` content ID so re-interned identical patches match across `SaveAndReload`.
 pub fn FuzzValidator.outside_canary_ledger(v: FuzzValidator, port_bus: [FuzzPortBusEntry]) -> storage.MassLedger {
-    let l: storage.MassLedger = storage.MassLedger.clone_ledger(v.dropped_canaries)
+    let l: storage.MassLedger = storage.MassLedger.with_capacity(v.dropped_canaries.entries.len() + 16u64)
+    if v.dropped_canaries.overflowed || v.external_ports.overflowed {
+        l.overflowed = true
+    }
+    let di: u64 = 0u64
+    while di < v.dropped_canaries.entries.len() {
+        let e: storage.MassEntry = v.dropped_canaries.entries[di]
+        storage.MassLedger.add(mut l, e.item_hash, fh_canonical_meta_key(v, e.meta_id), e.count)
+        di += 1u64
+    }
     let i: u64 = 0u64
     while i < FUZZ_PLAYER_INV_SLOTS {
         let s: FuzzSlot = v.slots[i]
         if !FuzzSlot.is_empty(s) && !v.self_block_hashes.contains(s.item_hash) {
-            storage.MassLedger.add(mut l, s.item_hash, s.meta_id, s.count.to_i64())
+            storage.MassLedger.add(mut l, s.item_hash, fh_canonical_meta_key(v, s.meta_id), s.count.to_i64())
         }
         i += 1u64
     }
     if !FuzzSlot.is_empty(v.carried) && !v.self_block_hashes.contains(v.carried.item_hash) {
-        storage.MassLedger.add(mut l, v.carried.item_hash, v.carried.meta_id, v.carried.count.to_i64())
+        storage.MassLedger.add(mut l, v.carried.item_hash, fh_canonical_meta_key(v, v.carried.meta_id), v.carried.count.to_i64())
     }
     let ei: u64 = 0u64
     while ei < v.external_ports.entries.len() {
         let e: storage.MassEntry = v.external_ports.entries[ei]
         if !v.self_block_hashes.contains(e.item_hash) {
-            storage.MassLedger.add(mut l, e.item_hash, e.meta_id, e.count)
+            storage.MassLedger.add(mut l, e.item_hash, fh_canonical_meta_key(v, e.meta_id), e.count)
         }
         ei += 1u64
     }
@@ -2266,7 +2856,7 @@ pub fn FuzzValidator.outside_canary_ledger(v: FuzzValidator, port_bus: [FuzzPort
         if !fh_is_target_pos(v, pe.dim, pe.x, pe.y, pe.z) {
             let ci: storage.CanonicalItem = storage.Id28Canonicalizer.resolve(v.canon, pe.resource_hash, pe.meta_id)
             if ci.item_hash != 0u64 && !v.self_block_hashes.contains(ci.item_hash) {
-                storage.MassLedger.add(mut l, ci.item_hash, ci.meta_id, pe.amount)
+                storage.MassLedger.add(mut l, ci.item_hash, fh_canonical_meta_key(v, ci.meta_id), pe.amount)
             }
         }
         pi += 1u64
@@ -2282,7 +2872,7 @@ priv fn fh_label_deltas(v: FuzzValidator, deltas: [storage.MassDelta]) -> Vec<Fu
         out.push(FuzzDeltaRow {
             item: FuzzValidator.item_name(v, d.item_hash),
             item_hash: d.item_hash,
-            meta_id: d.meta_id,
+            meta_id: fh_display_meta_for_key(v, d.meta_id),
             expected: d.expected,
             actual: d.actual,
         })
@@ -2323,9 +2913,9 @@ pub fn FuzzValidator.check_mid_episode(v: FuzzValidator, mode: FuzzOracleMode) -
 }
 
 /// Returns `true` when every `MassDelta` in a sorted `MetaLoss` report represents a mod-owned
-/// `TBL_ITEM` shifting strictly between `meta_id == 0` and freshly `CMD_COMPONENT_INTERN`'d IDs
-/// in `v.mod_interned_meta` (never touching vanilla canaries or host-seeded `meta_id != 0` items),
-/// with each `item_hash`'s total count strictly conserved.
+/// `TBL_ITEM` shifting strictly between `meta_id == 0` and mod-created `CMD_COMPONENT_INTERN`
+/// canonical `MCP1` patches (never touching vanilla canaries, host-seeded patches, or unresolved
+/// stale `meta_id`s), with each `item_hash`'s total count strictly conserved.
 priv fn fh_is_benign_mod_meta_shift(v: FuzzValidator, deltas: [storage.MassDelta]) -> bool {
     if deltas.len() == 0u64 {
         return false
@@ -2344,10 +2934,7 @@ priv fn fh_is_benign_mod_meta_shift(v: FuzzValidator, deltas: [storage.MassDelta
                 return false
             }
             let is_plain: bool = d.meta_id == 0u32
-            let is_fresh_mod: bool = d.meta_id != 0u32
-                && d.meta_id != storage.META_ID_INVALID
-                && v.mod_interned_meta.contains(d.meta_id)
-                && !v.seeded_meta.contains(d.meta_id)
+            let is_fresh_mod: bool = fh_cid_is_mod_created(v, d.meta_id)
             if !is_plain && !is_fresh_mod {
                 return false
             }
@@ -2829,6 +3416,7 @@ pub struct FuzzHost {
     priv item_details: u64
     priv port_mirror: u64
     priv entity_mirror: u64
+    priv component_delta: u64
     priv chunk_ingest: u64
     priv packet_arena: u64
     priv player_inv: u64
@@ -2913,6 +3501,7 @@ pub fn FuzzHost.close(mut h: FuzzHost) needs { sys.SysC } {
         let _cm: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.player_item_details_ring", "")
         let _cp: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.port_mirror_ring", "")
         let _ce: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.entity_mirror_ring", "")
+        let _cd: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.component_delta_ring", "")
         sys.SysC.msys_rt_shutdown(h.rt)
         h.initialized = false
     } else if h.frame != 0u64 {
@@ -2931,6 +3520,7 @@ pub fn FuzzHost.close(mut h: FuzzHost) needs { sys.SysC } {
     fh_free_if_nonzero(h.item_details)
     fh_free_if_nonzero(h.port_mirror)
     fh_free_if_nonzero(h.entity_mirror)
+    fh_free_if_nonzero(h.component_delta)
     fh_free_if_nonzero(h.chunk_ingest)
     fh_free_if_nonzero(h.packet_arena)
     fh_free_if_nonzero(h.player_inv)
@@ -2943,6 +3533,7 @@ pub fn FuzzHost.close(mut h: FuzzHost) needs { sys.SysC } {
     h.item_details = 0u64
     h.port_mirror = 0u64
     h.entity_mirror = 0u64
+    h.component_delta = 0u64
     h.chunk_ingest = 0u64
     h.packet_arena = 0u64
     h.player_inv = 0u64
@@ -2986,6 +3577,7 @@ pub fn FuzzHost.open(
         item_details: 0u64,
         port_mirror: 0u64,
         entity_mirror: 0u64,
+        component_delta: 0u64,
         chunk_ingest: 0u64,
         packet_arena: 0u64,
         player_inv: 0u64,
@@ -3040,6 +3632,7 @@ pub fn FuzzHost.open(
     let ring_bytes: u64 = wire.RING_HEADER_BYTES + FH_RING_CAP
     let port_bytes: u64 = wire.RING_HEADER_BYTES + FH_PORT_RING_CAP
     let entity_bytes: u64 = wire.RING_HEADER_BYTES + FH_ENTITY_MIRROR_CAP
+    let comp_delta_bytes: u64 = wire.RING_HEADER_BYTES + FH_COMPONENT_DELTA_CAP
     let chunk_bytes: u64 = wire.RING_HEADER_BYTES + FH_CHUNK_INGEST_CAP
     h.frame = sys.SysC.msys_mem_alloc_zero(wire.HOST_FRAME_BYTES)
     h.client_event = sys.SysC.msys_mem_alloc_zero(ring_bytes)
@@ -3050,6 +3643,7 @@ pub fn FuzzHost.open(
     h.item_details = sys.SysC.msys_mem_alloc_zero(ring_bytes)
     h.port_mirror = sys.SysC.msys_mem_alloc_zero(port_bytes)
     h.entity_mirror = sys.SysC.msys_mem_alloc_zero(entity_bytes)
+    h.component_delta = sys.SysC.msys_mem_alloc_zero(comp_delta_bytes)
     h.chunk_ingest = sys.SysC.msys_mem_alloc_zero(chunk_bytes)
     h.packet_arena = sys.SysC.msys_mem_alloc_zero(wire.PACKET_ARENA_BYTES)
     h.player_inv = sys.SysC.msys_mem_alloc_zero(FH_MIRROR_BYTES)
@@ -3057,8 +3651,8 @@ pub fn FuzzHost.open(
     if h.frame == 0u64 || h.client_event == 0u64 || h.server_event == 0u64
         || h.client_cmd == 0u64 || h.server_cmd == 0u64 || h.diag == 0u64
         || h.item_details == 0u64 || h.port_mirror == 0u64
-        || h.entity_mirror == 0u64 || h.chunk_ingest == 0u64
-        || h.packet_arena == 0u64 || h.player_inv == 0u64
+        || h.entity_mirror == 0u64 || h.component_delta == 0u64
+        || h.chunk_ingest == 0u64 || h.packet_arena == 0u64 || h.player_inv == 0u64
     {
         FuzzHost.close(mut h)
         return .Err("failed to allocate off-heap HostFrame and SPSC rings")
@@ -3072,6 +3666,7 @@ pub fn FuzzHost.open(
         || !fuzz_ring_init(h.item_details, FH_RING_CAP)
         || !fuzz_ring_init(h.port_mirror, FH_PORT_RING_CAP)
         || !fuzz_ring_init(h.entity_mirror, FH_ENTITY_MIRROR_CAP)
+        || !fuzz_ring_init(h.component_delta, FH_COMPONENT_DELTA_CAP)
         || !fuzz_ring_init(h.chunk_ingest, FH_CHUNK_INGEST_CAP)
     {
         FuzzHost.close(mut h)
@@ -3142,6 +3737,11 @@ pub fn FuzzHost.open(
     let _mid: i32 = sys.SysC.msys_rt_set_config(rt, 0u64, "marrow.player_item_details_ring", "${h.item_details}:${ring_bytes}")
     let _pm: i32 = sys.SysC.msys_rt_set_config(rt, 0u64, "marrow.port_mirror_ring", "${h.port_mirror}:${port_bytes}")
     let _em: i32 = sys.SysC.msys_rt_set_config(rt, 0u64, "marrow.entity_mirror_ring", "${h.entity_mirror}:${entity_bytes}")
+    let cd_rc: i32 = sys.SysC.msys_rt_set_config(rt, 0u64, "marrow.component_delta_ring", "${h.component_delta}:${comp_delta_bytes}")
+    if cd_rc < 0i32 {
+        FuzzHost.close(mut h)
+        return .Err("marrow_set_config(marrow.component_delta_ring) failed (rc=${cd_rc})")
+    }
     sys.SysC.msys_rt_on_resize(rt, h.frame, FH_FB_W, FH_FB_H)
 
     // Probe QUERY_PORT_BUS_JSON (31) gracefully (returns <= 0 when absent).
@@ -3359,20 +3959,118 @@ priv fn fh_push_mid1_clear_owner(ring: u64, owner: u64) needs { sys.SysC } {
     let _ok: bool = fuzz_ring_push(ring, rec)
 }
 
-priv fn fh_push_mid1_slot(ring: u64, owner: u64, slot: u32, st: FuzzSlot) needs { sys.SysC } {
+priv fn fh_push_mcd1_intern(ring: u64, meta_id: u32, canonical: [u8]) -> bool needs { sys.SysC } {
+    if ring == 0u64 || canonical.len() == 0u64 || canonical.len() > component.DELTA_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let frame: Vec<u8> = Vec.filled<u8>(component.DELTA_HEADER_BYTES + canonical.len(), 0u8)
+    let wrote: u64 = component.encode_intern_delta(meta_id, canonical, mut frame.view_of_mut())
+    if wrote != frame.len() {
+        return false
+    }
+    fuzz_ring_push(ring, frame.view_of())
+}
+
+priv fn fh_push_mcd1_evict(ring: u64, meta_id: u32) -> bool needs { sys.SysC } {
+    if ring == 0u64 {
+        return false
+    }
+    let frame: [u8; 24] = [0u8; 24]
+    if component.encode_evict_delta(meta_id, mut frame) != component.DELTA_HEADER_BYTES {
+        return false
+    }
+    fuzz_ring_push(ring, frame)
+}
+
+priv fn fh_publish_mcd1_evicts(ring: u64, ids: [u32]) -> u64 needs { sys.SysC } {
+    if ring == 0u64 {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if !fh_push_mcd1_evict(ring, ids[i]) {
+            break
+        }
+        pushed += 1u64
+        i += 1u64
+    }
+    pushed
+}
+
+priv fn fh_push_mcd1_for_meta(ring: u64, mut v: FuzzValidator, meta_id: u32) -> bool needs { sys.SysC } {
+    if ring == 0u64 {
+        return false
+    }
+    let .Some(cid) = v.meta_to_cid.lookup(meta_id) else {
+        return false
+    }
+    if !fh_cid_is_valid(v, cid) {
+        return false
+    }
+    let ok: bool = fh_push_mcd1_intern(ring, meta_id, v.patch_blobs[cid.to_u64() - 1u64].view_of())
+    if !ok {
+        fh_record_rejection(mut v, "COMPONENT_DELTA_RING_FULL")
+    }
+    ok
+}
+
+priv fn fh_publish_mcd1_ids(ring: u64, mut v: FuzzValidator, ids: [u32]) -> u64 needs { sys.SysC } {
+    if ring == 0u64 {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if fh_push_mcd1_for_meta(ring, mut v, ids[i]) {
+            pushed += 1u64
+        }
+        i += 1u64
+    }
+    pushed
+}
+
+priv fn fh_publish_all_mcd1(ring: u64, mut v: FuzzValidator) -> u64 needs { sys.SysC } {
+    if ring == 0u64 {
+        return 0u64
+    }
+    let ids: Vec<u32> = FuzzValidator.live_meta_ids_sorted(v)
+    let pushed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let mid: u32 = ids[i]
+        // Runtime's local ComponentInternTable is bijective; skip Blood aliases when the JVM ID is live.
+        if !fh_meta_is_blood_alias_of_jvm(v, mid) && fh_push_mcd1_for_meta(ring, mut v, mid) {
+            pushed += 1u64
+        }
+        i += 1u64
+    }
+    pushed
+}
+
+priv fn fh_notify_component_reset(rt: u64, epoch: u64) needs { sys.SysC } {
+    if rt == 0u64 {
+        return
+    }
+    let payload: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut payload, 0u64, epoch)
+    let _rc: i32 = sys.SysC.msys_rt_set_config(rt, 0u64, "marrow.ctl.component_reset", payload)
+}
+
+priv fn fh_push_mid1_slot(ring: u64, owner: u64, slot: u32, st: FuzzSlot, canon_id: u32) needs { sys.SysC } {
     if FuzzSlot.is_empty(st) { return }
-    let dmg: u32 = if st.meta_id == FH_META_PICK_DMG { 42u32 } else if st.meta_id == FH_META_PICK_ENCH { 100u32 } else { 0u32 }
-    let max_dmg: u32 = if st.meta_id == FH_META_PICK_DMG || st.meta_id == FH_META_PICK_ENCH { 1561u32 } else { 0u32 }
-    let flags: u32 = if st.meta_id == FH_META_INGOT_NAME {
+    let dmg: u32 = if canon_id == FH_META_PICK_DMG { 42u32 } else if canon_id == FH_META_PICK_ENCH { 100u32 } else { 0u32 }
+    let max_dmg: u32 = if canon_id == FH_META_PICK_DMG || canon_id == FH_META_PICK_ENCH { 1561u32 } else { 0u32 }
+    let flags: u32 = if canon_id == FH_META_INGOT_NAME {
         FH_MID1_FLAG_CUSTOM_NAME
-    } else if st.meta_id == FH_META_PICK_ENCH {
+    } else if canon_id == FH_META_PICK_ENCH {
         FH_MID1_FLAG_GLINT | FH_MID1_FLAG_HAS_OTHER
     } else if st.meta_id != 0u32 {
         FH_MID1_FLAG_HAS_OTHER
     } else {
         0u32
     }
-    let cname: str = if st.meta_id == FH_META_INGOT_NAME { "canary" } else { "" }
+    let cname: str = if canon_id == FH_META_INGOT_NAME { "canary" } else { "" }
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(60u64 + cname.len())
     b.push_u32_le(FH_MID1_MAGIC)
     b.push_byte(FH_MID1_VERSION)
@@ -3416,12 +4114,12 @@ priv fn fh_publish_inventory(mut h: FuzzHost) needs { sys.SysC } {
     while i < FUZZ_PLAYER_INV_SLOTS {
         let st: FuzzSlot = h.val.slots[i]
         if !FuzzSlot.is_empty(st) && (st.max_stack != 64i32 || st.meta_id != 0u32) {
-            fh_push_mid1_slot(h.item_details, FUZZ_PLAYER_EID, i.to_u32(), st)
+            fh_push_mid1_slot(h.item_details, FUZZ_PLAYER_EID, i.to_u32(), st, fh_canonical_meta_key(h.val, st.meta_id))
         }
         i += 1u64
     }
     if !FuzzSlot.is_empty(h.val.carried) && (h.val.carried.max_stack != 64i32 || h.val.carried.meta_id != 0u32) {
-        fh_push_mid1_slot(h.item_details, FUZZ_PLAYER_EID, 41u32, h.val.carried)
+        fh_push_mid1_slot(h.item_details, FUZZ_PLAYER_EID, 41u32, h.val.carried, fh_canonical_meta_key(h.val, h.val.carried.meta_id))
     }
     h.val.need_republish = false
 }
@@ -3433,7 +4131,16 @@ priv fn fh_drain_one_cmd_ring(mut h: FuzzHost, ring_addr: u64, is_server: bool) 
         let .Some((op, fl, plen)) = popped else { break }
         n += 1u32
         let take: u64 = if plen.to_u64() < h.cmd_scratch.len() { plen.to_u64() } else { h.cmd_scratch.len() }
-        let _ok: bool = FuzzValidator.apply_cmd(mut h.val, is_server, op, fl, h.cmd_scratch.view_of()[0u64..take])
+        let is_intern: bool = is_server && op == wire.CMD_COMPONENT_INTERN && take >= 16u64
+        let intern_mid: u32 = if is_intern { wire.get_u32_le(h.cmd_scratch.view_of(), 0u64) } else { 0u32 }
+        let was_live: bool = is_intern && h.val.interned_meta.contains(intern_mid)
+        let ok: bool = FuzzValidator.apply_cmd(mut h.val, is_server, op, fl, h.cmd_scratch.view_of()[0u64..take])
+        // FuzzHost does not install marrow.ctl.host_query_fn, so mirror newly accepted non-alias
+        // CMD_COMPONENT_INTERN entries into MCD1 so WorldRead.component_read can serve them on
+        // subsequent HOOK_WORLD_SAVE passes.
+        if ok && is_intern && !was_live && !fh_meta_is_blood_alias_of_jvm(h.val, intern_mid) {
+            let _pub: bool = fh_push_mcd1_for_meta(h.component_delta, mut h.val, intern_mid)
+        }
     }
 }
 
@@ -4039,6 +4746,11 @@ priv fn fh_load_fresh_empty_world(mut h: FuzzHost) -> bool needs { sys.SysC, std
     fh_ring_discard_all(h.item_details)
     fh_ring_discard_all(h.port_mirror)
     fh_ring_discard_all(h.entity_mirror)
+    let had_comp_ring: bool = fh_ring_clear_had_data(h.component_delta)
+    let evicted_comp: Vec<u32> = fh_clear_live_meta(mut h.val)
+    if evicted_comp.len() > 0u64 || had_comp_ring {
+        fh_notify_component_reset(h.rt, h.val.component_epoch)
+    }
     fh_ring_discard_all(h.chunk_ingest)
     fh_packet_discard_half(h.packet_arena + wire.PACKET_C2S_OFF)
     fh_packet_discard_half(h.packet_arena + wire.PACKET_S2C_OFF)
@@ -4148,6 +4860,7 @@ pub fn FuzzHost.discover_target_blocks(
         return FuzzDiscoveryResult { targets: Vec.new<FuzzBlockInfo>(), trapped_block: .Some("<world_load>") }
     }
     FuzzValidator.reset_episode(mut h.val, empty_inv, empty_sh)
+    let _pub_disc: u64 = fh_publish_all_mcd1(h.component_delta, mut h.val)
     fh_join_player(mut h)
     fh_drain_rings(mut h)
     if fh_check_trapped(mut h) {
@@ -4285,6 +4998,25 @@ priv fn fh_publish_neighbor_port(mut h: FuzzHost, face: u8, item_hash: u64, meta
     wire.put_u32_le(mut rec, 56u64, meta_id)
     wire.put_u32_le(mut rec, 60u64, (h.val.neighbor_gen & 0xFFFF_FFFFu64).to_u32())
     let _ok: bool = fuzz_ring_push(h.port_mirror, rec)
+}
+
+priv fn fh_republish_neighbor_port(mut h: FuzzHost) needs { sys.SysC } {
+    let pub_h: u64 = 0u64
+    let pub_m: u32 = 0u32
+    let pub_a: i64 = 0i64
+    let ei: u64 = 0u64
+    while ei < h.val.external_ports.entries.len() {
+        let e: storage.MassEntry = h.val.external_ports.entries[ei]
+        if e.count > 0i64 {
+            pub_h = e.item_hash
+            pub_m = e.meta_id
+            pub_a = e.count
+            break
+        }
+        ei += 1u64
+    }
+    let face: u8 = h.val.neighbor_face
+    fh_publish_neighbor_port(mut h, face, pub_h, pub_m, pub_a)
 }
 
 priv fn fh_jei_util_item_key(sel: u32) -> u64 {
@@ -4618,15 +5350,39 @@ priv fn fh_exec_step(mut h: FuzzHost, ep: FuzzEpisode, st: FuzzStep) needs { sys
             h.active_target_owner = ""
             fh_sync_screen_to_runtime(mut h)
             h.last_ui = FuzzUiTree.empty()
+            // Match HostCoreRuntime.stopServerInternal -> clearComponentInterns (without HOOK_SHUTDOWN):
+            // clear interned meta_ids, reset cursor to JVM_META_ID_MIN, discard stale mirror/delta
+            // frames, notify marrow.ctl.component_reset, and emit MCD1 eviction tombstones before
+            // any post-reload definition frame.
+            let had_comp_ring: bool = fh_ring_clear_had_data(h.component_delta)
+            let snap: FuzzReloadSnapshot = FuzzValidator.begin_world_reload(mut h.val)
+            if snap.evicted_meta_ids.len() > 0u64 || had_comp_ring {
+                fh_notify_component_reset(h.rt, h.val.component_epoch)
+            }
+            let evict_rec_bytes: u64 = FH_RING_PREFIX_BYTES + component.DELTA_HEADER_BYTES
+            if snap.evicted_meta_ids.len() <= (FH_COMPONENT_DELTA_CAP / 2u64) / evict_rec_bytes {
+                let _ev: u64 = fh_publish_mcd1_evicts(h.component_delta, snap.evicted_meta_ids.view_of())
+            }
+            fh_ring_discard_all(h.item_details)
+            fh_ring_discard_all(h.port_mirror)
+            fh_ring_discard_all(h.entity_mirror)
             fh_ring_discard_all(h.chunk_ingest)
             fh_mem_write_u64(h.frame + wire.HF_MAIN_CHUNK_BUF_ADDR, 0u64)
             let _ld: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_LOAD)
             fh_mem_write_u64(h.frame + wire.HF_MAIN_CHUNK_BUF_ADDR, h.chunk_ingest)
+            // Drain HOOK_WORLD_LOAD commands while the table is empty so stale meta_ids fail closed
+            // and mods re-interning saved MCP1 bytes register before saved host items re-intern.
+            fh_drain_rings(mut h)
+            let published: Vec<u32> = FuzzValidator.finish_world_reload(mut h.val, move snap)
+            let _pub: u64 = fh_publish_mcd1_ids(h.component_delta, mut h.val, published.view_of())
             fh_publish_arena_chunks(mut h)
             // Clear both keys_tapped_tick and keys_tapped_frame across reload (matches fh_load_fresh_empty_world).
             let _ct: u32 = fh_dispatch(mut h, wire.HOOK_CLIENT_TICK)
             let _fe: u32 = fh_dispatch(mut h, wire.HOOK_FRAME_END)
             fh_drain_rings(mut h)
+            if h.val.neighbor_active {
+                fh_republish_neighbor_port(mut h)
+            }
             fh_join_player(mut h)
         },
         .NetC2s => {
@@ -4756,6 +5512,7 @@ pub fn FuzzHost.run_episode(
     }
 
     FuzzValidator.reset_episode(mut h.val, ep.initial_inv.view_of(), self_hashes.view_of())
+    let _pub_ep: u64 = fh_publish_all_mcd1(h.component_delta, mut h.val)
     fh_join_player(mut h)
     fh_drain_rings(mut h)
 

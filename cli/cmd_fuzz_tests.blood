@@ -32,6 +32,32 @@ priv fn fzt_make_drop_items_1(key_bits: u64, amount: i64) -> [u8; 32] {
     p
 }
 
+priv fn fzt_make_mcp1(key: str, val: [u8]) -> Vec<u8> {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, key, val)
+    component.encode_patch(p)
+}
+
+priv fn fzt_meta_patch_bytes(v: FuzzValidator, meta_id: u32) -> Option<Vec<u8>> {
+    if meta_id == 0u32 || meta_id == storage.META_ID_INVALID {
+        return .None
+    }
+    let .Some(cid) = v.meta_to_cid.lookup(meta_id) else {
+        return .None
+    }
+    if !fh_cid_is_valid(v, cid) {
+        return .None
+    }
+    .Some(v.patch_blobs[cid.to_u64() - 1u64].clone())
+}
+
+priv fn fzt_reload_meta_ids(mut v: FuzzValidator) -> (Vec<u32>, Vec<u32>) {
+    let snap: FuzzReloadSnapshot = FuzzValidator.begin_world_reload(mut v)
+    let evicted: Vec<u32> = snap.evicted_meta_ids.clone()
+    let published: Vec<u32> = FuzzValidator.finish_world_reload(mut v, move snap)
+    (move evicted, move published)
+}
+
 priv fn fzt_make_intern(meta_id: u32, codec_flags: u32, blob: [u8], bad_hash: bool) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + blob.len())
     b.push_u32_le(meta_id)
@@ -40,6 +66,27 @@ priv fn fzt_make_intern(meta_id: u32, codec_flags: u32, blob: [u8], bad_hash: bo
     b.push_u64_le(if bad_hash { h ^ 1u64 } else { h })
     b.push_bytes(blob)
     std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn fzt_ring_pop_raw(ring_addr: u64) -> Option<Vec<u8>> needs { sys.SysC } {
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    let avail: u64 = fh_u64_wrap_sub(head, tail)
+    if avail < FH_RING_PREFIX_BYTES || avail > cap {
+        return .None
+    }
+    let data_base: u64 = ring_addr + wire.RING_HEADER_BYTES
+    let pfx: [u8; 4] = [0u8; 4]
+    let p: u64 = fh_ring_read_wrapped(data_base, cap, tail & (cap - 1u64), mut pfx)
+    let rlen: u64 = wire.get_u32_le(pfx, 0u64).to_u64()
+    if FH_RING_PREFIX_BYTES + rlen > avail {
+        return .None
+    }
+    let out: Vec<u8> = Vec.filled<u8>(rlen, 0u8)
+    let _end: u64 = fh_ring_read_wrapped(data_base, cap, p, mut out.view_of_mut())
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, fh_u64_wrap_add(tail, FH_RING_PREFIX_BYTES + rlen))
+    .Some(move out)
 }
 
 priv fn fzt_has_rej(rejs: [str], needle: str) -> bool {
@@ -174,12 +221,17 @@ test "cmd_fuzz_pos64_and_canary_invariants" {
     }
     assert saw_inv_meta && saw_ca && saw_cb
 
-    // Pre-seeded MCP1 canary patches are non-empty.
+    // Pre-seeded MCP1 canary patches are non-empty and strictly canonical.
     let v: FuzzValidator = FuzzValidator.new()
     assert v.canary_patches.len() == 3u64
-    assert v.canary_patches[0u64].1.len() > 0u64
-    assert v.canary_patches[1u64].1.len() > 0u64
-    assert v.canary_patches[2u64].1.len() > 0u64
+    let cpi: u64 = 0u64
+    while cpi < 3u64 {
+        let raw: [u8] = v.canary_patches[cpi].1.view_of()
+        assert raw.len() > component.PATCH_HEADER_BYTES
+        assert !component.is_empty_canonical_patch(raw)
+        assert component.is_valid_canonical_patch(raw)
+        cpi += 1u64
+    }
 }
 
 test "cmd_fuzz_validator_mc264_rules_and_leave" {
@@ -228,7 +280,8 @@ test "cmd_fuzz_validator_mc264_rules_and_leave" {
     assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, bad_id.view_of())
 
     FuzzValidator.begin_drain_batch(mut v)
-    let good_ci: Vec<u8> = fzt_make_intern(0x8000_0055u32, 0u32, "mcp1-blob", false)
+    let good_blob: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "mcp1-blob")
+    let good_ci: Vec<u8> = fzt_make_intern(0x8000_0055u32, 0u32, good_blob.view_of(), false)
     assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, good_ci.view_of())
     assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 10i32, iron, FUZZ_PLAYER_EID, 0x8000_0055u32))
     assert v.slots[0u64].count == 10i32 && v.slots[0u64].meta_id == 0x8000_0055u32
@@ -321,7 +374,8 @@ test "cmd_fuzz_self_drop_and_retain_on_break_oracle" {
     // Simulate iron moved inside the chest (not yet drained).
     v.slots[0u64] = FuzzSlot.empty()
     v.in_block_break = true
-    let ci: Vec<u8> = fzt_make_intern(0x8000_0001u32, 0u32, "chest-nbt", false)
+    let chest_blob: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "chest-nbt")
+    let ci: Vec<u8> = fzt_make_intern(0x8000_0001u32, 0u32, chest_blob.view_of(), false)
     assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci.view_of())
     let sb: [u8; 20] = [0u8; 20]
     wire.put_i32_le(mut sb, 0u64, 0i32)
@@ -690,7 +744,8 @@ test "cmd_fuzz_mod_interned_meta_shift_and_conduit_self_drop" {
     // 1. Mod-owned item 0 -> freshly interned 0xA000_0000: Ok under Auto, MetaLoss under Strict.
     let inv_h: [FuzzInvEntry; 1] = [FuzzInvEntry { slot: 16u8, item: "laserio:card_holder", item_hash: holder, count: 1i32, max_stack: 1i32, meta_id: 0u32 }]
     FuzzValidator.reset_episode(mut v, inv_h, empty_sh)
-    let ci: Vec<u8> = fzt_make_intern(0xA000_0000u32, 0u32, "holder-active", false)
+    let holder_blob: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "holder-active")
+    let ci: Vec<u8> = fzt_make_intern(0xA000_0000u32, 0u32, holder_blob.view_of(), false)
     assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci.view_of())
     assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(16i32, 1i32, holder, FUZZ_PLAYER_EID, 0xA000_0000u32))
     assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
@@ -706,8 +761,11 @@ test "cmd_fuzz_mod_interned_meta_shift_and_conduit_self_drop" {
     // 3. Host-seeded meta_id != 0 on a mod item stripped to 0 (even if re-interned) still fails under Auto.
     let inv_s: [FuzzInvEntry; 1] = [FuzzInvEntry { slot: 16u8, item: "laserio:card_holder", item_hash: holder, count: 1i32, max_stack: 1i32, meta_id: 3u32 }]
     FuzzValidator.reset_episode(mut v, inv_s, empty_sh)
-    let ci_seed: Vec<u8> = fzt_make_intern(3u32, 0u32, "re-intern", false)
+    let seed3_blob: Vec<u8> = v.canary_patches[2u64].1.clone()
+    let ci_seed: Vec<u8> = fzt_make_intern(3u32, 0u32, seed3_blob.view_of(), false)
     assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci_seed.view_of())
+    let ci_seed_alias: Vec<u8> = fzt_make_intern(0x8000_0003u32, 0u32, seed3_blob.view_of(), false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci_seed_alias.view_of())
     assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(16i32, 1i32, holder, FUZZ_PLAYER_EID, 0u32))
     assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .MetaLoss
 
@@ -863,5 +921,455 @@ test "cmd_fuzz_mem1_chunk_ingest_jut_and_cold_verify_helpers" {
         assert !fh_has_stale_msav_tmp(tmp.path())
         assert fs_write_text(pjoin(sd, "mod.msav.tmp"), "stuck")
         assert fh_has_stale_msav_tmp(tmp.path())
+    }
+}
+
+test "cmd_fuzz_component_intern_mcp1_validation_and_aliasing" {
+    let v: FuzzValidator = FuzzValidator.new()
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    let cobble: u64 = std.hash.xxh64("minecraft:cobblestone", 0u64)
+    let empty_sh: [u64; 0] = []
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+    let inv: [FuzzInvEntry; 2] = [
+        FuzzInvEntry { slot: 0u8, item: "minecraft:iron_ingot", item_hash: iron, count: 2i32, max_stack: 64i32, meta_id: FH_META_INGOT_NAME },
+        FuzzInvEntry { slot: 1u8, item: "minecraft:cobblestone", item_hash: cobble, count: 4i32, max_stack: 64i32, meta_id: 0u32 },
+    ]
+    FuzzValidator.reset_episode(mut v, inv, empty_sh)
+
+    let empty_raw: [u8; 0] = []
+    let empty_mcp1: Vec<u8> = component.empty_patch_bytes()
+    let alpha: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "alpha")
+    let beta: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "beta")
+    let canary3: Vec<u8> = v.canary_patches[2u64].1.clone()
+
+    // 1. Reject 0-byte, empty 12-byte MCP1, raw non-MCP1, bad version, trailing byte, and bad key hash.
+    let c_zero: Vec<u8> = fzt_make_intern(0x8000_0010u32, 0u32, empty_raw, false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_zero.view_of())
+    let c_empty: Vec<u8> = fzt_make_intern(0x8000_0011u32, 0u32, empty_mcp1.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_empty.view_of())
+    let c_junk: Vec<u8> = fzt_make_intern(0x8000_0012u32, 0u32, "mcp1-blob", false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_junk.view_of())
+
+    let bad_ver: Vec<u8> = alpha.clone()
+    bad_ver[4u64] = 2u8
+    let c_ver: Vec<u8> = fzt_make_intern(0x8000_0013u32, 0u32, bad_ver.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_ver.view_of())
+
+    let bad_trail: Vec<u8> = alpha.clone()
+    bad_trail.push(0u8)
+    let c_trail: Vec<u8> = fzt_make_intern(0x8000_0014u32, 0u32, bad_trail.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_trail.view_of())
+
+    let bad_kh: Vec<u8> = alpha.clone()
+    bad_kh[12u64] = bad_kh[12u64] ^ 1u8
+    let c_kh: Vec<u8> = fzt_make_intern(0x8000_0015u32, 0u32, bad_kh.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_kh.view_of())
+
+    // Sentinel IDs 0 and META_ID_INVALID rejected even with valid MCP1.
+    let c_id0: Vec<u8> = fzt_make_intern(0u32, 0u32, alpha.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_id0.view_of())
+    let c_inv: Vec<u8> = fzt_make_intern(storage.META_ID_INVALID, 0u32, alpha.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_inv.view_of())
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_COMPONENT_INTERN_REJECTED")
+    assert !v.interned_meta.contains(0x8000_0010u32)
+    assert !v.interned_meta.contains(0x8000_0012u32)
+
+    // 2. Conflicting bytes on a live pinned meta_id are rejected and poison it for the current batch.
+    FuzzValidator.begin_drain_batch(mut v)
+    let c_conflict3: Vec<u8> = fzt_make_intern(FH_META_INGOT_NAME, 0u32, alpha.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_conflict3.view_of())
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(2i32, 1i32, iron, FUZZ_PLAYER_EID, FH_META_INGOT_NAME))
+    // Next batch clears poisoning; idempotent re-insert of identical bytes succeeds.
+    FuzzValidator.begin_drain_batch(mut v)
+    let c_same3: Vec<u8> = fzt_make_intern(FH_META_INGOT_NAME, 0u32, canary3.view_of(), false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_same3.view_of())
+    assert !v.mod_interned_meta.contains(FH_META_INGOT_NAME)
+
+    // 3. Same-range and JVM-over-Blood content conflicts fail closed.
+    let c_jvm_dup: Vec<u8> = fzt_make_intern(99u32, 0u32, canary3.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_jvm_dup.view_of())
+
+    let c_alpha: Vec<u8> = fzt_make_intern(0x8000_0020u32, 0u32, alpha.view_of(), false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_alpha.view_of())
+    assert v.mod_interned_meta.contains(0x8000_0020u32)
+    assert !fh_meta_is_blood_alias_of_jvm(v, 0x8000_0020u32)
+    let c_alpha_conflict: Vec<u8> = fzt_make_intern(0x8000_0020u32, 0u32, beta.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_alpha_conflict.view_of())
+    let c_blood_dup: Vec<u8> = fzt_make_intern(0x8000_0021u32, 0u32, alpha.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_blood_dup.view_of())
+    let c_jvm_over_blood: Vec<u8> = fzt_make_intern(100u32, 0u32, alpha.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_jvm_over_blood.view_of())
+
+    // 4. Exactly one Blood-range ID may alias a live JVM-range entry with identical MCP1 bytes,
+    // and re-interning a host-seeded canary does not set saw_stateful_container_drop.
+    FuzzValidator.begin_drain_batch(mut v)
+    let c_alias1: Vec<u8> = fzt_make_intern(0xE4B0_0000u32, 0u32, canary3.view_of(), false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_alias1.view_of())
+    assert fh_meta_is_blood_alias_of_jvm(v, 0xE4B0_0000u32)
+    assert !v.mod_interned_meta.contains(0xE4B0_0000u32)
+    let c_alias2: Vec<u8> = fzt_make_intern(0xE4B0_0001u32, 0u32, canary3.view_of(), false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, c_alias2.view_of())
+
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 2i32, iron, FUZZ_PLAYER_EID, 0xE4B0_0000u32))
+    assert !v.saw_stateful_container_drop
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .Ok
+    // A missing cobblestone is still reported as Void (not masked as RetainedUnrecovered).
+    v.slots[1u64] = FuzzSlot.empty()
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Void
+}
+
+test "cmd_fuzz_save_and_reload_meta_clear_rotate_and_conservation" {
+    let v: FuzzValidator = FuzzValidator.new()
+    let pick: u64 = std.hash.xxh64("minecraft:diamond_pickaxe", 0u64)
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    let paper: u64 = std.hash.xxh64("minecraft:paper", 0u64)
+    let holder: u64 = std.hash.xxh64("laserio:card_holder", 0u64)
+    let chest: u64 = std.hash.xxh64("mod:chest", 0u64)
+    FuzzValidator.register_item(mut v, "laserio:card_holder", holder, 1i32, true)
+    FuzzValidator.register_item(mut v, "mod:chest", chest, 64i32, true)
+    let empty_sh: [u64; 0] = []
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+    let p_dmg: Vec<u8> = v.canary_patches[0u64].1.clone()
+    let p_ench: Vec<u8> = v.canary_patches[1u64].1.clone()
+    let p_name: Vec<u8> = v.canary_patches[2u64].1.clone()
+
+    // 1. All 3 canaries survive across 3 consecutive reloads: rotated starting at JVM_META_ID_MIN (1),
+    // never reusing a patch's own earlier ID, conserving canonical MCP1 under Auto and Strict.
+    let inv3: [FuzzInvEntry; 3] = [
+        FuzzInvEntry { slot: 5u8, item: "minecraft:diamond_pickaxe", item_hash: pick, count: 1i32, max_stack: 1i32, meta_id: FH_META_PICK_DMG },
+        FuzzInvEntry { slot: 6u8, item: "minecraft:diamond_pickaxe", item_hash: pick, count: 1i32, max_stack: 1i32, meta_id: FH_META_PICK_ENCH },
+        FuzzInvEntry { slot: 7u8, item: "minecraft:iron_ingot", item_hash: iron, count: 5i32, max_stack: 64i32, meta_id: FH_META_INGOT_NAME },
+    ]
+    FuzzValidator.reset_episode(mut v, inv3, empty_sh)
+    let ep0: u64 = v.component_epoch
+    let (ev1, pub1): (Vec<u32>, Vec<u32>) = fzt_reload_meta_ids(mut v)
+    assert v.component_epoch == ep0 + 1u64
+    assert ev1.len() == 3u64 && ev1[0u64] == 1u32 && ev1[1u64] == 2u32 && ev1[2u64] == 3u32
+    assert pub1.len() == 3u64 && pub1[0u64] == 1u32 && pub1[1u64] == 2u32 && pub1[2u64] == 3u32
+    let r1_a: u32 = v.slots[5u64].meta_id
+    let r1_b: u32 = v.slots[6u64].meta_id
+    let r1_c: u32 = v.slots[7u64].meta_id
+    assert r1_a == 3u32 && r1_b == 1u32 && r1_c == 2u32
+    assert std.bytes.eq((fzt_meta_patch_bytes(v, r1_a) ?? Vec.new<u8>()).view_of(), p_dmg.view_of())
+    assert std.bytes.eq((fzt_meta_patch_bytes(v, r1_b) ?? Vec.new<u8>()).view_of(), p_ench.view_of())
+    assert std.bytes.eq((fzt_meta_patch_bytes(v, r1_c) ?? Vec.new<u8>()).view_of(), p_name.view_of())
+    assert FuzzValidator.check_mid_episode(v, .Strict) is .None
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .Ok
+
+    let (_ev2, pub2): (Vec<u32>, Vec<u32>) = fzt_reload_meta_ids(mut v)
+    assert v.component_epoch == ep0 + 2u64
+    assert pub2.len() == 3u64 && pub2[0u64] == 1u32 && pub2[1u64] == 2u32 && pub2[2u64] == 3u32
+    let r2_a: u32 = v.slots[5u64].meta_id
+    let r2_b: u32 = v.slots[6u64].meta_id
+    let r2_c: u32 = v.slots[7u64].meta_id
+    assert r2_a == 2u32 && r2_b == 3u32 && r2_c == 1u32
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .Ok
+
+    // Reload 3 exhausts {1, 2, 3} for every patch and shifts cleanly to {4, 5, 6}.
+    let (_ev3, pub3): (Vec<u32>, Vec<u32>) = fzt_reload_meta_ids(mut v)
+    assert v.component_epoch == ep0 + 3u64
+    assert pub3.len() == 3u64 && pub3[0u64] == 4u32 && pub3[1u64] == 5u32 && pub3[2u64] == 6u32
+    assert !v.interned_meta.contains(1u32) && !v.interned_meta.contains(2u32) && !v.interned_meta.contains(3u32)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .Ok
+
+    // 2. Single surviving stateful item (k = 1, old meta_id = 1) shifts to 2; stale 1 is rejected.
+    let inv1: [FuzzInvEntry; 1] = [
+        FuzzInvEntry { slot: 0u8, item: "minecraft:iron_ingot", item_hash: iron, count: 4i32, max_stack: 64i32, meta_id: FH_META_PICK_DMG },
+    ]
+    let ep_before_reset: u64 = v.component_epoch
+    FuzzValidator.reset_episode(mut v, inv1, empty_sh)
+    assert v.component_epoch > ep_before_reset
+    v.slots[0u64].count = 2i32 // 2 held inside a machine
+    let (_ev_s, pub_s): (Vec<u32>, Vec<u32>) = fzt_reload_meta_ids(mut v)
+    assert pub_s.len() == 1u64 && pub_s[0u64] == 2u32
+    assert v.slots[0u64].meta_id == 2u32
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(1i32, 2i32, iron, FUZZ_PLAYER_EID, 1u32))
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_SET_PLAYER_SLOT_UNKNOWN_META")
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Void
+
+    // 3. Zero surviving stateful items (k = 0): table empties, cursor resets to JVM_META_ID_MIN (1),
+    // and both stale JVM and stale Blood meta_ids fail closed.
+    FuzzValidator.reset_episode(mut v, inv1, empty_sh)
+    let custom_b: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "mod-temp")
+    let ci_b: Vec<u8> = fzt_make_intern(0x8000_0042u32, 0u32, custom_b.view_of(), false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci_b.view_of())
+    v.slots[0u64] = FuzzSlot.empty()
+    let (ev_z, pub_z): (Vec<u32>, Vec<u32>) = fzt_reload_meta_ids(mut v)
+    assert ev_z.len() == 4u64 && ev_z[3u64] == 0x8000_0042u32
+    assert pub_z.len() == 0u64
+    assert v.interned_meta.len() == 0u64
+    assert v.next_jvm_meta_id == FH_JVM_META_ID_MIN
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 4i32, iron, FUZZ_PLAYER_EID, 1u32))
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 4i32, iron, FUZZ_PLAYER_EID, 0x8000_0042u32))
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Void
+
+    // 4. Stale meta_id replay after rotation catches component transmutation immediately.
+    let inv_picks: [FuzzInvEntry; 2] = [
+        FuzzInvEntry { slot: 5u8, item: "minecraft:diamond_pickaxe", item_hash: pick, count: 1i32, max_stack: 1i32, meta_id: FH_META_PICK_DMG },
+        FuzzInvEntry { slot: 6u8, item: "minecraft:diamond_pickaxe", item_hash: pick, count: 1i32, max_stack: 1i32, meta_id: FH_META_PICK_ENCH },
+    ]
+    FuzzValidator.reset_episode(mut v, inv_picks, empty_sh)
+    v.slots[5u64] = FuzzSlot.empty() // mod holds PICK_DMG (old meta_id = 1)
+    let (_ev_t, pub_t): (Vec<u32>, Vec<u32>) = fzt_reload_meta_ids(mut v)
+    assert pub_t.len() == 1u64 && pub_t[0u64] == 1u32
+    assert v.slots[6u64].meta_id == 1u32 // meta_id 1 now refers to PICK_ENCH
+    // Buggy mod replays stale meta_id 1 -> produces a second PICK_ENCH instead of PICK_DMG.
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(5i32, 1i32, pick, FUZZ_PLAYER_EID, 1u32))
+    let .Some((mid_k, mid_d)) = FuzzValidator.check_mid_episode(v, .Auto) else { assert false; return }
+    assert mid_k == .MetaLoss && mid_d.len() == 2u64
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .MetaLoss
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .MetaLoss
+
+    // 5. Two-phase reload: mod persists MCP1 and re-interns during HOOK_WORLD_LOAD (matching ember).
+    let inv_em: [FuzzInvEntry; 2] = [
+        FuzzInvEntry { slot: 5u8, item: "minecraft:diamond_pickaxe", item_hash: pick, count: 1i32, max_stack: 1i32, meta_id: FH_META_PICK_DMG },
+        FuzzInvEntry { slot: 7u8, item: "minecraft:iron_ingot", item_hash: iron, count: 5i32, max_stack: 64i32, meta_id: FH_META_INGOT_NAME },
+    ]
+    FuzzValidator.reset_episode(mut v, inv_em, empty_sh)
+    v.slots[5u64] = FuzzSlot.empty() // 1x PICK_DMG inside mod
+    v.slots[7u64].count = 3i32       // 2x INGOT_NAME inside mod, 3x in player inventory
+    // Poison batch before reload to verify begin_world_reload clears it.
+    let bad_short: [u8; 2] = [0u8, 0u8]
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, bad_short)
+    FuzzValidator.finish_player_leave(mut v)
+    let snap: FuzzReloadSnapshot = FuzzValidator.begin_world_reload(mut v)
+    assert v.interned_meta.len() == 0u64 && v.next_jvm_meta_id == FH_JVM_META_ID_MIN
+    assert snap.evicted_meta_ids.len() == 3u64
+    // Stale drop during HOOK_WORLD_LOAD fails closed.
+    let stale_drop: u64 = storage.pack_folded_item_key(pick, FH_META_PICK_DMG).bits
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(stale_drop, 1i64))
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_DROP_ITEMS_UNKNOWN_META")
+    // Valid re-intern + drop during HOOK_WORLD_LOAD.
+    let re_name: Vec<u8> = fzt_make_intern(0xE4B0_0000u32, 0u32, p_name.view_of(), false)
+    let re_dmg: Vec<u8> = fzt_make_intern(0xE4B0_0001u32, 0u32, p_dmg.view_of(), false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, re_name.view_of())
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, re_dmg.view_of())
+    let fresh_drop: u64 = storage.pack_folded_item_key(pick, 0xE4B0_0001u32).bits
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(fresh_drop, 1i64))
+    let pub_em: Vec<u32> = FuzzValidator.finish_world_reload(mut v, move snap)
+    // Slot 7 reuses 0xE4B0_0000 (matching ComponentInternBridge.internCanonical).
+    assert pub_em.len() == 0u64
+    assert v.slots[7u64].meta_id == 0xE4B0_0000u32 && v.slots[7u64].count == 3i32
+    v.player_joined = true
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 2i32, iron, FUZZ_PLAYER_EID, 0xE4B0_0000u32))
+    assert !v.saw_stateful_container_drop
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .Ok
+
+    // 6. Lazy re-intern AFTER finish_world_reload aliases the freshly assigned JVM-range ID.
+    FuzzValidator.reset_episode(mut v, inv_em, empty_sh)
+    v.slots[7u64].count = 3i32 // 2x INGOT_NAME inside mod
+    let (_ev_l, _pub_l): (Vec<u32>, Vec<u32>) = fzt_reload_meta_ids(mut v)
+    let jvm_name: u32 = v.slots[7u64].meta_id
+    assert fh_is_jvm_meta_id(jvm_name) && jvm_name != FH_META_INGOT_NAME
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, re_name.view_of())
+    assert fh_meta_is_blood_alias_of_jvm(v, 0xE4B0_0000u32)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 2i32, iron, FUZZ_PLAYER_EID, 0xE4B0_0000u32))
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .Ok
+
+    // 7. Drops, external_ports, stateful_self_drops, META_ID_INVALID, custom seed meta_id 77,
+    // mod-created meta shift across reload, and stale external port_bus meta_id.
+    let inv_mix: [FuzzInvEntry; 4] = [
+        FuzzInvEntry { slot: 0u8, item: "minecraft:iron_ingot", item_hash: iron, count: 6i32, max_stack: 64i32, meta_id: FH_META_INGOT_NAME },
+        FuzzInvEntry { slot: 1u8, item: "minecraft:paper", item_hash: paper, count: 1i32, max_stack: 64i32, meta_id: storage.META_ID_INVALID },
+        FuzzInvEntry { slot: 2u8, item: "minecraft:diamond_pickaxe", item_hash: pick, count: 1i32, max_stack: 1i32, meta_id: 77u32 },
+        FuzzInvEntry { slot: 3u8, item: "laserio:card_holder", item_hash: holder, count: 1i32, max_stack: 1i32, meta_id: 0u32 },
+    ]
+    let sh_chest: [u64; 1] = [chest]
+    FuzzValidator.reset_episode(mut v, inv_mix, sh_chest)
+    let p77: Vec<u8> = fzt_meta_patch_bytes(v, 77u32) ?? Vec.new<u8>()
+    assert fh_is_valid_nonempty_mcp1(p77.view_of())
+    // Split iron: 2 in slot 0, 2 in dropped_canaries, 2 in external_ports.
+    v.slots[0u64].count = 2i32
+    storage.MassLedger.add(mut v.dropped_canaries, iron, FH_META_INGOT_NAME, 2i64)
+    storage.MassLedger.add(mut v.external_ports, iron, FH_META_INGOT_NAME, 2i64)
+    v.neighbor_active = true
+    // Shift mod-owned card_holder 0 -> 0xA000_0000 and record a stateful self-drop.
+    let h_blob: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "holder-v1")
+    let ci_h: Vec<u8> = fzt_make_intern(0xA000_0000u32, 0u32, h_blob.view_of(), false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci_h.view_of())
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(3i32, 1i32, holder, FUZZ_PLAYER_EID, 0xA000_0000u32))
+    let ch_blob: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "chest-state")
+    let ci_ch: Vec<u8> = fzt_make_intern(0x8000_0077u32, 0u32, ch_blob.view_of(), false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci_ch.view_of())
+    v.stateful_self_drops.push((chest, 0x8000_0077u32))
+
+    let (_ev_m, _pub_m): (Vec<u32>, Vec<u32>) = fzt_reload_meta_ids(mut v)
+    assert v.neighbor_active
+    let new_iron_m: u32 = v.slots[0u64].meta_id
+    assert fh_is_jvm_meta_id(new_iron_m) && new_iron_m != FH_META_INGOT_NAME
+    assert storage.MassLedger.get(v.dropped_canaries, iron, new_iron_m) == 2i64
+    assert storage.MassLedger.get(v.external_ports, iron, new_iron_m) == 2i64
+    assert v.slots[1u64].meta_id == storage.META_ID_INVALID
+    let new_77: u32 = v.slots[2u64].meta_id
+    assert fh_is_jvm_meta_id(new_77) && new_77 != 77u32
+    assert std.bytes.eq((fzt_meta_patch_bytes(v, new_77) ?? Vec.new<u8>()).view_of(), p77.view_of())
+    let new_holder_m: u32 = v.slots[3u64].meta_id
+    assert fh_is_jvm_meta_id(new_holder_m) && !v.interned_meta.contains(0xA000_0000u32)
+    assert v.mod_interned_meta.contains(new_holder_m)
+    assert v.stateful_self_drops.len() == 1u64
+    let new_ch_m: u32 = v.stateful_self_drops[0u64].1
+    assert fh_is_jvm_meta_id(new_ch_m) && !v.interned_meta.contains(0x8000_0077u32)
+    assert std.bytes.eq((fzt_meta_patch_bytes(v, new_ch_m) ?? Vec.new<u8>()).view_of(), ch_blob.view_of())
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .MetaLoss
+
+    // 8. Stale uninterned meta_id = 3 in external port_bus must NOT collide with canonical cid = 3,
+    // and unresolved 0x7FFF_FFFF must NOT collide with META_ID_INVALID.
+    let inv_pb: [FuzzInvEntry; 1] = [
+        FuzzInvEntry { slot: 0u8, item: "minecraft:iron_ingot", item_hash: iron, count: 1i32, max_stack: 64i32, meta_id: FH_META_INGOT_NAME },
+    ]
+    FuzzValidator.reset_episode(mut v, inv_pb, empty_sh)
+    v.slots[0u64] = FuzzSlot.empty()
+    let (_ev_pb, _pub_pb): (Vec<u32>, Vec<u32>) = fzt_reload_meta_ids(mut v)
+    assert !v.interned_meta.contains(FH_META_INGOT_NAME)
+    let stale_pb: [FuzzPortBusEntry; 1] = [FuzzPortBusEntry {
+        dim: 0i32, x: 10i32, y: 64i32, z: 10i32, access: 3u8,
+        resource_hash: iron, meta_id: FH_META_INGOT_NAME, amount: 1i64,
+    }]
+    assert FuzzValidator.check_final(v, .Auto, stale_pb).0 == .MetaLoss
+    let hi_key: u32 = fh_canonical_meta_key(v, FH_JVM_META_ID_MAX)
+    assert hi_key != storage.META_ID_INVALID && hi_key >= FH_UNRESOLVED_CID_BASE
+}
+
+test "cmd_fuzz_mcd1_delta_ring_publish_evict_and_mid1_after_reload" {
+    assert FH_COMPONENT_DELTA_CAP == 262144u64
+    assert (FH_COMPONENT_DELTA_CAP & (FH_COMPONENT_DELTA_CAP - 1u64)) == 0u64
+
+    provide { sys.SysC } {
+        let cap: u64 = 4096u64
+        let ring: u64 = sys.SysC.msys_mem_alloc_zero(wire.RING_HEADER_BYTES + cap)
+        assert ring != 0u64
+        defer sys.SysC.msys_mem_free(ring)
+        assert fuzz_ring_init(ring, cap)
+
+        // Null/sentinel/invalid-MCP1 guards.
+        let good: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "ok")
+        let empty_mcp1: Vec<u8> = component.empty_patch_bytes()
+        assert !fh_push_mcd1_intern(0u64, 1u32, good.view_of())
+        assert !fh_push_mcd1_intern(ring, 0u32, good.view_of())
+        assert !fh_push_mcd1_intern(ring, storage.META_ID_INVALID, good.view_of())
+        assert !fh_push_mcd1_intern(ring, 1u32, empty_mcp1.view_of())
+        assert !fh_push_mcd1_intern(ring, 1u32, "not-mcp1")
+        assert !fh_push_mcd1_evict(0u64, 1u32)
+        assert !fh_push_mcd1_evict(ring, 0u32)
+        assert !fh_push_mcd1_evict(ring, storage.META_ID_INVALID)
+
+        // fh_ring_clear_had_data: empty, populated, and corrupt cursor drift (used > cap).
+        assert !fh_ring_clear_had_data(0u64)
+        assert !fh_ring_clear_had_data(ring)
+        assert fh_push_mcd1_evict(ring, 1u32)
+        assert fh_ring_clear_had_data(ring)
+        assert !fh_ring_clear_had_data(ring)
+        sys.SysC.msys_atomic_store_u64_rel(ring + wire.RING_OFF_TAIL, 0u64)
+        sys.SysC.msys_atomic_store_u64_rel(ring + wire.RING_OFF_HEAD, cap + 64u64)
+        assert fh_ring_clear_had_data(ring)
+        assert fh_mem_read_u64(ring + wire.RING_OFF_HEAD) == 0u64
+        assert fh_mem_read_u64(ring + wire.RING_OFF_TAIL) == 0u64
+
+        // Publish seeded canaries (1..=3) + custom initial_inv meta_id 77 into MCD1 and apply to a peer table.
+        let v: FuzzValidator = FuzzValidator.new()
+        let pick: u64 = std.hash.xxh64("minecraft:diamond_pickaxe", 0u64)
+        let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+        let inv: [FuzzInvEntry; 3] = [
+            FuzzInvEntry { slot: 5u8, item: "minecraft:diamond_pickaxe", item_hash: pick, count: 1i32, max_stack: 1i32, meta_id: FH_META_PICK_DMG },
+            FuzzInvEntry { slot: 7u8, item: "minecraft:iron_ingot", item_hash: iron, count: 3i32, max_stack: 64i32, meta_id: FH_META_INGOT_NAME },
+            FuzzInvEntry { slot: 8u8, item: "minecraft:diamond_pickaxe", item_hash: pick, count: 1i32, max_stack: 1i32, meta_id: 77u32 },
+        ]
+        let empty_sh: [u64; 0] = []
+        FuzzValidator.reset_episode(mut v, inv, empty_sh)
+        let p_dmg: Vec<u8> = v.canary_patches[0u64].1.clone()
+        let p_name: Vec<u8> = v.canary_patches[2u64].1.clone()
+        let p_77: Vec<u8> = fzt_meta_patch_bytes(v, 77u32) ?? Vec.new<u8>()
+
+        // Add a Blood alias of canary 3; fh_publish_all_mcd1 skips it to keep the bijective peer clean.
+        let ci_alias: Vec<u8> = fzt_make_intern(0xE4B0_0000u32, 0u32, p_name.view_of(), false)
+        assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci_alias.view_of())
+        assert fh_publish_all_mcd1(ring, mut v) == 4u64
+
+        let peer: component.ComponentInternTable = component.ComponentInternTable.new()
+        let init_frames: u64 = 0u64
+        let draining: bool = true
+        while draining {
+            match fzt_ring_pop_raw(ring) {
+                .Some(rec) => {
+                    assert component.decode_intern_delta(rec.view_of()).is_some()
+                    assert component.ComponentInternTable.apply_intern_delta(mut peer, rec.view_of()).is_some()
+                    init_frames += 1u64
+                },
+                .None => { draining = false },
+            }
+        }
+        assert init_frames == 4u64
+        assert component.ComponentInternTable.len(peer) == 4u64
+        let .Some((_h1, b1)) = component.ComponentInternTable.lookup_owned(peer, FH_META_PICK_DMG) else { assert false; return }
+        assert std.bytes.eq(b1.view_of(), p_dmg.view_of())
+        let .Some((_h77, b77)) = component.ComponentInternTable.lookup_owned(peer, 77u32) else { assert false; return }
+        assert std.bytes.eq(b77.view_of(), p_77.view_of())
+
+        // Remove slot 8 (77) into a machine, reload, and push EVICT tombstones strictly before new INSERTs.
+        v.slots[8u64] = FuzzSlot.empty()
+        let (evicted, published): (Vec<u32>, Vec<u32>) = fzt_reload_meta_ids(mut v)
+        assert evicted.len() == 5u64
+        assert published.len() == 2u64
+        let new_dmg: u32 = v.slots[5u64].meta_id
+        let new_name: u32 = v.slots[7u64].meta_id
+        assert new_name == 1u32 && new_dmg == 2u32
+
+        assert fh_publish_mcd1_evicts(ring, evicted.view_of()) == 5u64
+        assert fh_publish_mcd1_ids(ring, mut v, published.view_of()) == 2u64
+
+        // Apply directly onto the UN-RESET peer: tombstones clear old IDs/content before rotated inserts.
+        let ev_seen: u64 = 0u64
+        let ins_seen: u64 = 0u64
+        let draining2: bool = true
+        while draining2 {
+            match fzt_ring_pop_raw(ring) {
+                .Some(rec) => {
+                    if component.decode_evict_delta(rec.view_of()) is .Some(eid) {
+                        assert ins_seen == 0u64
+                        assert rec.len() == component.DELTA_HEADER_BYTES
+                        assert wire.get_u16_le(rec.view_of(), 6u64) == component.DELTA_FLAG_EVICT
+                        assert eid == evicted[ev_seen]
+                        ev_seen += 1u64
+                    } else {
+                        assert component.decode_intern_delta(rec.view_of()).is_some()
+                        ins_seen += 1u64
+                    }
+                    assert component.ComponentInternTable.apply_intern_delta(mut peer, rec.view_of()).is_some()
+                },
+                .None => { draining2 = false },
+            }
+        }
+        assert ev_seen == 5u64 && ins_seen == 2u64
+        assert component.ComponentInternTable.len(peer) == 2u64
+        assert !component.ComponentInternTable.contains(peer, 3u32)
+        assert !component.ComponentInternTable.contains(peer, 77u32)
+        let .Some((_hn, bn)) = component.ComponentInternTable.lookup_owned(peer, new_name) else { assert false; return }
+        assert std.bytes.eq(bn.view_of(), p_name.view_of())
+        let .Some((_hd, bd)) = component.ComponentInternTable.lookup_owned(peer, new_dmg) else { assert false; return }
+        assert std.bytes.eq(bd.view_of(), p_dmg.view_of())
+
+        // MID1 item details follow canonical MCP1 identity after meta_id rotation (not raw numeric ID).
+        fh_push_mid1_slot(ring, FUZZ_PLAYER_EID, 5u32, v.slots[5u64], fh_canonical_meta_key(v, new_dmg))
+        fh_push_mid1_slot(ring, FUZZ_PLAYER_EID, 7u32, v.slots[7u64], fh_canonical_meta_key(v, new_name))
+        let .Some(m_dmg) = fzt_ring_pop_raw(ring) else { assert false; return }
+        assert wire.get_u32_le(m_dmg.view_of(), 24u64) == 42u32
+        assert wire.get_u32_le(m_dmg.view_of(), 28u64) == 1561u32
+        let .Some(m_name) = fzt_ring_pop_raw(ring) else { assert false; return }
+        assert wire.get_u32_le(m_name.view_of(), 24u64) == 0u32
+        assert wire.get_u32_le(m_name.view_of(), 32u64) == FH_MID1_FLAG_CUSTOM_NAME
+        assert wire.get_u16_le(m_name.view_of(), 52u64) == 6u16
+        assert std.bytes.eq(m_name.view_of()[60u64..66u64], "canary")
+
+        // Ring-full MCD1 publish records COMPONENT_DELTA_RING_FULL instead of failing silently.
+        let tiny_cap: u64 = 32u64
+        let tiny: u64 = sys.SysC.msys_mem_alloc_zero(wire.RING_HEADER_BYTES + tiny_cap)
+        assert tiny != 0u64
+        defer sys.SysC.msys_mem_free(tiny)
+        assert fuzz_ring_init(tiny, tiny_cap)
+        assert !fh_push_mcd1_for_meta(tiny, mut v, new_dmg)
+        assert fzt_has_rej(v.rejections.view_of(), "COMPONENT_DELTA_RING_FULL")
     }
 }
