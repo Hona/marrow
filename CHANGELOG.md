@@ -2,6 +2,85 @@
 
 What changed in Marrow, newest first.
 
+## 2026-12-26 v0.3.11
+
+### Highlights
+
+- **18.1x Faster Cold `marrow fuse` Asset Ingestion**: You can now fuse large modpacks much faster because `marrow fuse` walks, reads, scans, and hashes mod assets and data in one bounded-parallel pass with byte-identical `.clot` and lockfile output. On the 46-mod pack measured in `#953` (33,547 files, 34,176 assets, Windows 11), `assets_data` dropped from `185.7 s` to `10.2 s` cold (`18.1x`) and from `2,310.9 ms` to `462.4 ms` warm (`5.0x`). ([#953](https://github.com/MarrowMC/marrow/pull/953))
+- **Per-Mod Screen Isolation**: Your mods can now pick any `u16` `screen_id` without colliding with another mod's `Ui.gui_screen_id()` checks or closing another mod's open screen across singleplayer, LAN, dedicated servers, and `SimHost`. Existing compiled ABI v4 mods keep loading unchanged, while multiplayer clients and servers should update together for `marrow:screen` `MSC1` v2. ([#956](https://github.com/MarrowMC/marrow/pull/956))
+- **Live Block Reads and Real Rollback in `on_block_place`**: You can now read the newly placed block state with `WorldRead.get_block` and `WorldRead.get_blocks` inside `on_block_place` instead of seeing stale air. Calling `Core.cancel_event()` inside `on_block_place` now restores every changed block state on Minecraft `26.4.1`, keeps the player's held stack in Survival without duping in Creative, and resyncs the client. ([#957](https://github.com/MarrowMC/marrow/pull/957), [#968](https://github.com/MarrowMC/marrow/pull/968))
+- **SDK v3 Grows from 721 to 725 Opcodes (Zero Breaking `.bmod` ABI Changes)**: `ABI_SCHEMA_HASH` stays `0x85489C13272F9C82` (`EXT_HOOK_COUNT = 18`), and `SDK_SCHEMA_HASH = 0x47C895948F105D80` keeps all `113` prior additive ABI v4 hashes compatible (`114` total, including `v0.3.10`). You can now query fluid textures and flags with `Data.fluid_texture` and `Data.fluid_flags`, persist config edits right away with `Save.cfg_flush`, and check live window focus with `Input.window_focused`. ([#967](https://github.com/MarrowMC/marrow/pull/967), [#971](https://github.com/MarrowMC/marrow/pull/971), [#987](https://github.com/MarrowMC/marrow/pull/987))
+- **Conditional Recipes, Server `.clot` Updates, and Fail-Fast E2E Runs**: You can now gate vanilla and `marrow:*` recipes on populated item tags with `marrow:tag_not_empty`, and update dedicated-server `mods/<id>.clot` files directly with `marrow update --apply`. You can also stop E2E scenarios on the first failed prerequisite with `"required": true` or `--fail-fast` in `marrow e2e` and `marrow mc-driver`. ([#955](https://github.com/MarrowMC/marrow/pull/955), [#976](https://github.com/MarrowMC/marrow/pull/976), [#991](https://github.com/MarrowMC/marrow/pull/991))
+
+### Breaking changes
+
+- **`marrow:screen` `MSC1` bumped to v2 and `Ui.gui_screen_id()` scoped per owning mod**: `MSC1` frames are now `proto_ver = 2` (`36 B`, carrying `owner_mod_hash = xxh64(mod_id, 0)` on open) and reject legacy `28 B` v1 frames, so update both clients and servers to `v0.3.11` for remote mod screens and pair `marrow-agent-core.jar` with the `v0.3.11` native runtime (internal `SUB_SCREEN` and `MSN1_SERVER_SCREEN` widened from `24 B` to `32 B`). `Ui.gui_screen_id()` now returns `0` to non-owning mods (reserved `0xFF00..=0xFFFF` built-in screens stay visible to all mods, and `Ui.gui_screen_open()` still returns `true`); overlays that inspect another mod's slot-bearing `MarrowScreen` should match `(MenuInfo.menu_type_hash, container_id)`. `BMOD_ABI_VERSION` stays `4`, `NET_ABI_VERSION` stays `1`, and existing compiled ABI v4 `.bmod`/`.clot` binaries keep loading unchanged. ([#956](https://github.com/MarrowMC/marrow/pull/956))
+
+### Core & Runtime
+
+#### Bug fixes
+
+- Scope `Ui.gui_screen_id()`, `Ui.close_local_screen()`, `WorldWrite.close_screen()`, screen stack entries, and `VirtualMenuState` to the owning mod slot and `xxh64(mod_id, 0)` hash (including `SimHost` parity), fail closed on unknown or zero remote owner hashes in `MSC1` v2, and prune or close orphaned screens when a mod unloads, reloads, disables, or enters quarantine. ([#956](https://github.com/MarrowMC/marrow/pull/956))
+- Deduplicate passive `MarrowBlock` redstone mirror publishes (skipping unpowered and unchanged states), coalesce temporary full-ring bursts in a bounded 65,536-position queue instead of dropping updates with `REDSTONE_MIRROR_RING_FULL`, and drain the redstone mirror ring on every `HOOK_SERVER_TICK`. ([#965](https://github.com/MarrowMC/marrow/pull/965))
+
+### SDK
+
+#### Improvements
+
+- Add client-only `Input.window_focused() -> bool` (`OP_INPUT_WINDOW_FOCUSED = 0x011B`, `.Input`) plus `SimHost` `sim_set_window_focused` (default `true`), carried in `HF_CURSOR_GRABBED` bit 1 and already `false` on the first `HOOK_INPUT`, frame, or `.ClientTick` that sees SDL3 focus-loss key or button releases. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#981](https://github.com/MarrowMC/marrow/issues/981). ([#987](https://github.com/MarrowMC/marrow/pull/987))
+- Add `Save.cfg_flush() -> bool` (`OP_SAVE_CFG_FLUSH = 0x0906`) on client and server hooks to atomically write the calling mod's dirty `Save.cfg_set` bucket right away instead of waiting for the 2-second autosave debounce, with a 1-second per-mod rate limit and a zero-allocation `true` no-op when clean. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#963](https://github.com/MarrowMC/marrow/issues/963). ([#971](https://github.com/MarrowMC/marrow/pull/971))
+- Add `Data.fluid_texture` (`OP_DATA_FLUID_TEXTURE = 0x0A11`) and `Data.fluid_flags` (`OP_DATA_FLUID_FLAGS = 0x0A12`) with `FLUID_FLAG_NO_TINT`, `FLUID_FLAG_TRANSLUCENT`, `FLUID_FLAG_INVERTED_FLOW`, vanilla water/lava defaults, and `SimHost` helpers (`sim_set_fluid_texture`, `sim_set_fluid_flags`) to expose `MFLX` `still_tex`, `flow_tex`, and flags without changing `FluidInfo` or `Data.fluid_tint`. ([#967](https://github.com/MarrowMC/marrow/pull/967))
+
+#### Bug fixes
+
+- Resolve live-shaped `player_entity(player_id)` and active `SPAWN_KIND_FINALIZE` handles to their backing entity across `SimHost` and offline runtime `entity_*` reads, writes, and `sim_set_entity_*` helpers (matching live `26.4.1`). Thanks [@G9Pedro](https://github.com/G9Pedro) for [#972](https://github.com/MarrowMC/marrow/issues/972). ([#980](https://github.com/MarrowMC/marrow/pull/980))
+- Validate `minecraft:*` `MCP1` component payloads in `SimHost` and offline runtime mode (`sim_mcp1_payloads_valid`, zero-allocation), failing closed with `META_ID_INVALID` on payloads the live `26.4.1` host refuses such as unnamed-root `TAG_Compound` values. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#973](https://github.com/MarrowMC/marrow/issues/973). ([#979](https://github.com/MarrowMC/marrow/pull/979))
+
+### Host
+
+#### Improvements
+
+- Add the standalone `marrow:tag_not_empty` recipe load condition inside root `"marrow:conditions"` for vanilla and `marrow:*` recipe JSON on Minecraft `26.4.1`, silently skipping recipes with missing or empty item tags (no empty-ingredient warnings or `unloaded_server_data` penalty) across startup, `/reload`, and stacked `marrow_layers/<k>`. ([#955](https://github.com/MarrowMC/marrow/pull/955))
+
+#### Bug fixes
+
+- Flush dirty server chunk sections (including queued face-adjacent sections and `u32` state IDs above `65535`) to `ChunkIngestRing` and drain them before subscribed block hooks run so `WorldRead.get_block` and `WorldRead.get_blocks` return the live placed block state inside `on_block_place`, and document the `EventContext.block_state_id` contract for mod-registered vs vanilla blocks. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#948](https://github.com/MarrowMC/marrow/issues/948). ([#957](https://github.com/MarrowMC/marrow/pull/957))
+- Roll back `BlockItem.place` when `Core.cancel_event()` is called inside `on_block_place` on `26.4.1`, restoring replaced blocks, multi-block companion halves, and neighbor shape updates, keeping the player's held stack in Survival without duping in Creative, syncing the chunk mirror, and resyncing the client. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#954](https://github.com/MarrowMC/marrow/issues/954). ([#968](https://github.com/MarrowMC/marrow/pull/968))
+- Keep `Audio.stream_open` streams opened on the title screen alive across the pre-load disconnect when joining a singleplayer or multiplayer world, and stop `clearComponentInterns` from wiping `MAM1_OP_RESET_ALL` so real disconnects reliably invalidate native stream handles. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#978](https://github.com/MarrowMC/marrow/issues/978). ([#986](https://github.com/MarrowMC/marrow/pull/986))
+- Drain queued native mod logs on world save, server stop, disconnect, and shutdown, and order Log4j 2's shutdown hook after server shutdown so final `on_world_save` and `HOOK_SHUTDOWN` `Core.log` lines reach `logs/latest.log` and the console. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#944](https://github.com/MarrowMC/marrow/issues/944). ([#952](https://github.com/MarrowMC/marrow/pull/952))
+- Isolate integrated-server `VCAT` item catalog builds from `Render thread` `CreativeModeTabs` rebuilds using an immutable, monotonically sequenced tab snapshot to prevent singleplayer join races. ([#966](https://github.com/MarrowMC/marrow/pull/966))
+- Validate `MCRT` criterion trigger tables and `conditions` fields (`player`, `item`, `slot`, `tag`) fail-closed in `VirtualPackV2`, warn with slot/mod/file labels on malformed tables, and name the offending component or predicate key (and missing `MCRT` registration) in rejected advancement diagnostics. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#984](https://github.com/MarrowMC/marrow/issues/984). ([#990](https://github.com/MarrowMC/marrow/pull/990))
+- Quietly skip `TBL_STATE_PROP` (`MBSP`) entries that exactly match a block's built-in `BlockDef.state_bits` property instead of logging `MCNT_STATE_PROP_SKIP`, while still warning on real conflicts with the conflicting `STATE_*` flag named. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#985](https://github.com/MarrowMC/marrow/issues/985). ([#989](https://github.com/MarrowMC/marrow/pull/989))
+- Suppress the spurious `Requested post effect does not exist: minecraft:end_of_frame` warning on world join and resource reload when no pack provides `end_of_frame.json`, while keeping custom `end_of_frame.json` packs and all other post-effect warnings intact. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#983](https://github.com/MarrowMC/marrow/issues/983). ([#988](https://github.com/MarrowMC/marrow/pull/988))
+
+### Renderer
+
+#### Improvements
+
+- Resolve nested `MFLX` sprite IDs directly in `Ui.sprite` and the MRHI fluid-icon rasterizer, and crop vertical animated fluid strips to frame 0 so custom-textured, untinted fluids render cleanly. ([#967](https://github.com/MarrowMC/marrow/pull/967))
+
+### CLI & Installers
+
+#### Improvements
+
+- Parallelize and fuse `marrow fuse` asset, data, and built-in resource pack ingestion into one deterministic pass (reusing `DirEntry.kind`, streaming `--compile` lockfile BLAKE3 digests inline, narrowing recipe preflight and blockstate checks, and recording full phase timings). On the 46-mod pack in `#953` (33,547 files, 34,176 assets, Windows 11), `assets_data` fell from `185,717.1 ms` to `10,235.6 ms` cold (`18.1x`, wall `187,743.5 ms` to `11,930.1 ms`, `15.7x`) and from `2,310.9 ms` to `462.4 ms` warm median (`5.0x`, `n = 3`, wall `3,396.2 ms` to `624.1 ms`, `5.4x`) with byte-identical outputs. ([#953](https://github.com/MarrowMC/marrow/pull/953))
+- Add optional boolean `"required"` metadata on E2E scenario steps and assertions (rejecting non-booleans at load time with exit code `2`) and `--fail-fast` to `marrow e2e` and `marrow mc-driver`, skipping remaining steps and relaunches on failure while still running the first authenticated shutdown `quit` step and reporting `skipped` and `aborted_at` in JSON output. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#982](https://github.com/MarrowMC/marrow/issues/982). ([#991](https://github.com/MarrowMC/marrow/pull/991))
+
+#### Bug fixes
+
+- Stage verified `mods/<id>.clot` files atomically on dedicated servers and standalone instances during `marrow update --apply` (plus `marrow add` and `marrow sync`), print the dependency-ordered `-Dmarrow.clot=` line, and detect and repair same-version locked mods missing a compatible `clot-<target>` layer instead of reporting `everything is up to date`. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#969](https://github.com/MarrowMC/marrow/issues/969) and [#970](https://github.com/MarrowMC/marrow/issues/970). ([#976](https://github.com/MarrowMC/marrow/pull/976))
+- Skip the `java_stack_guard` warning in `marrow doctor` and `-XX:+AlwaysPreTouchStacks` in `marrow mc-driver` and `launcher` on Windows Microsoft Build of OpenJDK `25.0.5.1+` (including updated Mojang `java-runtime-epsilon` `25.0.5.1+`), where `JDK-8394484` is patched; keep failing closed on other or unverified Windows JDK 25 builds and keep the 256 KiB read-only stack probe in `marrow.dll` on all Windows JDKs. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#975](https://github.com/MarrowMC/marrow/issues/975). ([#977](https://github.com/MarrowMC/marrow/pull/977))
+- Merge colliding `assets/<ns>/atlases/*.json` `"sources"` arrays in deterministic load order (deduplicating exact canonical entries by keeping the last occurrence) across `marrow fuse`, `--merge-clot`, `--assets-dir`, and multi-slot `VirtualPackV2` instead of dropping later mods. ([#964](https://github.com/MarrowMC/marrow/pull/964))
+- Drain `HOOK_LIVING_DEATH` slots via the `MSE1` server-event mailbox during fault-free `marrow fuzz` teardown so co-mounted wearable mods no longer trigger false-positive `void` failures while real voids, metadata loss, and dupes still fail. ([#974](https://github.com/MarrowMC/marrow/pull/974))
+
+### Site & Docs
+
+#### Bug fixes
+
+- Sync the `Files` permission label on `marrowmc.com` to `Read mod config & read/write mod exports` (and update the `CAP_FILES` doc comment), and require a valid `.marrow` archive plus an allowed HTTPS release URL for the first version on `/submit` before copying JSON or opening a PR. ([#962](https://github.com/MarrowMC/marrow/pull/962))
+
+**Full Changelog**: https://github.com/MarrowMC/marrow/compare/v0.3.10...v0.3.11
+
 ## 2026-12-26 v0.3.10
 
 ### Highlights
