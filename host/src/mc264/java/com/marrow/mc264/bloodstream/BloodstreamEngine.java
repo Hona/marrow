@@ -1314,12 +1314,14 @@ public final class BloodstreamEngine implements AutoCloseable {
             encoder.copyTextureToTexture(targets.opaqueDepthTex, targets.waterDepthTex, 0, 0, 0, 0, 0, w, h);
 
             // 6a-depth: frontmost visible water depth into waterDepthTex (respects waterMask).
+            // Uses depth-only water_depth.frag (no color attachment); bind only its declared uniforms.
             try (RenderPass pass = encoder.createRenderPass(targets.waterDepthDesc)) {
-                drawTransTerrain(
-                    pass, pipelines.waterDepthOnly, BloodstreamPipelines.TRANS_PASS_WATER_DEPTH,
-                    frameUbo, lightsUbo, matLutView, blockAtlasView, atlasSampler,
-                    targets.opaqueDepthView, cloudCurrView, volFogCurrView, voxelView,
-                    waterMaskView, halfDepthView, seqIb, seqIt, maxIndirect, nonZeroFirstInst);
+                pass.setPipeline(pipelines.waterDepthOnly);
+                pass.setUniform("u0", frameUbo);
+                pass.setUniform("u3", matLutView, targets.nearestClamp);
+                pass.setUniform("u13", waterMaskView, targets.nearestClamp);
+                pushWaterPc(pass, BloodstreamPipelines.TRANS_PASS_WATER_DEPTH);
+                transBatch.draw(pass, "u2", seqIb, seqIt, maxIndirect, nonZeroFirstInst);
             }
 
             // 6a-behind: distant LOD translucents + non-water translucents strictly behind water.
@@ -1637,11 +1639,15 @@ public final class BloodstreamEngine implements AutoCloseable {
         pass.setUniform("u12", noise.noise(), targets.linearRepeat);
         pass.setUniform("u13", maskOrWaterDepthView, targets.nearestClamp);
         pass.setUniform("u14", halfDepthView, targets.nearestClamp);
+        pushWaterPc(pass, passMode);
+        transBatch.draw(pass, "u2", seqIb, seqIt, maxIndirect, nonZeroFirstInst);
+    }
+
+    private void pushWaterPc(RenderPass pass, int passMode) {
         waterPc.clear();
         waterPc.putInt(passMode).putInt(0).putInt(0).putInt(0);
         waterPc.flip();
         pass.pushConstants(waterPc);
-        transBatch.draw(pass, "u2", seqIb, seqIt, maxIndirect, nonZeroFirstInst);
     }
 
     private void prepareMainTerrainBatches(

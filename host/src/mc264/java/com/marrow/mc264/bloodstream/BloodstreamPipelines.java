@@ -280,12 +280,16 @@ final class BloodstreamPipelines implements AutoCloseable {
                     CHUNK_VBS, CHUNK_ATTRIBS, waterUnis,
                     WATER_PC_BYTES, DS_OPAQUE, true, CT_1_TRANSLUCENT,
                     PrimitiveTopology.QUADS, targets.hdrTranslucentSubpass);
+                // Dedicated minimal depth-only fragment shader (waterMask discard only, no BsFrame,
+                // BsLights, SSR, or color output). Compiling full water.frag with color writes off
+                // crashes NVIDIA's nvgpucomp64.dll in vkCreateGraphicsPipelines (#418).
                 waterDepthOnly = compile(
                     device, "bs:water_depth",
-                    waterVertSpv, waterFragSpv,
-                    CHUNK_VBS, CHUNK_ATTRIBS, waterUnis,
-                    WATER_PC_BYTES, DS_OPAQUE, true, CT_1_NONE,
-                    PrimitiveTopology.QUADS, targets.hdrTranslucentSubpass);
+                    waterVertSpv, BloodstreamSpirv.waterDepthFrag(),
+                    CHUNK_VBS, CHUNK_ATTRIBS,
+                    List.of(ubo("u0", 0), texel("u2", 2), tex("u3", 3), tex("u13", 13)),
+                    WATER_PC_BYTES, DS_OPAQUE, true, CT_EMPTY,
+                    PrimitiveTopology.QUADS, targets.waterDepthSubpass);
 
                 taa = compileFullscreen(
                     device, "bs:taa", fsVert, BloodstreamSpirv.taaFrag(),

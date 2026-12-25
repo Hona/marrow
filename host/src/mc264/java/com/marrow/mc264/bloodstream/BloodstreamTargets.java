@@ -67,6 +67,9 @@ final class BloodstreamTargets implements AutoCloseable {
     final RenderPassLayout hdrTranslucentLayout = RenderPassLayout.simple(
         "bs_hdr_translucent", GpuFormat.RG11B10_FLOAT, GpuFormat.D32_FLOAT);
     final RenderPassLayout.Subpass hdrTranslucentSubpass = hdrTranslucentLayout.subpass(0);
+    // Dedicated depth-only layout (distinct from shadowLayout, whose subpass is identity-checked).
+    final RenderPassLayout waterDepthLayout = RenderPassLayout.simple("bs_water_depth", GpuFormat.D32_FLOAT);
+    final RenderPassLayout.Subpass waterDepthSubpass = waterDepthLayout.subpass(0);
 
     final RenderPassLayout bloomLayout = RenderPassLayout.simple("bs_bloom", GpuFormat.RG11B10_FLOAT);
     final RenderPassLayout exposureLayout = RenderPassLayout.simple("bs_exposure", GpuFormat.R16_FLOAT);
@@ -367,8 +370,7 @@ final class BloodstreamTargets implements AutoCloseable {
                 "bs_water_depth", RT_SAMPLE_COPY, GpuFormat.D32_FLOAT, width, height, 1, 1);
             waterDepthView = device.createTextureView(waterDepthTex);
             RenderPassDescriptor.Builder b = RenderPassDescriptor.builder(
-                () -> "bs:water_depth", hdrTranslucentLayout);
-            b.withAttachment(hdrSceneView);
+                () -> "bs:water_depth", waterDepthLayout);
             b.withAttachment(waterDepthView);
             waterDepthDesc = b.build();
         }
