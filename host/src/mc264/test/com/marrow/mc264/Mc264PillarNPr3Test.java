@@ -375,6 +375,13 @@ public final class Mc264PillarNPr3Test {
         } finally {
             Mc264HeldCanvas.reset();
         }
+
+        // #849: reset anvil EditBox cursor/displayPos before shrinking maxLength below current length.
+        check(Mc264HeldCanvas.shouldResetAnvilCursor(113, 50), "113 -> 50 resets cursor");
+        check(Mc264HeldCanvas.shouldResetAnvilCursor(51, 50), "51 -> 50 resets cursor");
+        check(!Mc264HeldCanvas.shouldResetAnvilCursor(50, 50), "50 -> 50 keeps cursor");
+        check(!Mc264HeldCanvas.shouldResetAnvilCursor(12, 128), "12 -> 128 keeps cursor");
+        check(!Mc264HeldCanvas.shouldResetAnvilCursor(0, 50), "0 -> 50 keeps cursor");
     }
 
     private static void testPotionColorOverridesAndAnvil() {
