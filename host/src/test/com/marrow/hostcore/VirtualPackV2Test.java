@@ -4931,8 +4931,14 @@ public final class VirtualPackV2Test {
         checkEq(1 << 13, ChunkIngestBridge.FLAG_REASON_LIGHT_ONLY, "FLAG_REASON_LIGHT_ONLY");
         checkEq(1 << 14, ChunkIngestBridge.FLAG_REASON_BIOME_ONLY, "FLAG_REASON_BIOME_ONLY");
         checkEq(1 << 15, ChunkIngestBridge.FLAG_COLUMN_END, "FLAG_COLUMN_END");
+        checkEq(4, ChunkIngestBridge.OP_UNIFORM_U32, "OP_UNIFORM_U32");
+        checkEq(5, ChunkIngestBridge.OP_INDIRECT_PALETTED_U32, "OP_INDIRECT_PALETTED_U32");
         checkEq(9, ChunkIngestBridge.MIN_DIRECT_BPE, "MIN_DIRECT_BPE");
-        checkEq(16, ChunkIngestBridge.MAX_DIRECT_BPE, "MAX_DIRECT_BPE");
+        checkEq(32, ChunkIngestBridge.MAX_DIRECT_BPE, "MAX_DIRECT_BPE");
+        checkEq(2048, ChunkIngestBridge.MAX_DIRECT_LONG_COUNT, "MAX_DIRECT_LONG_COUNT");
+        checkEq(20768, ChunkIngestBridge.MAX_RECORD_BYTES, "MAX_RECORD_BYTES");
+        checkEq(40, ChunkIngestBridge.computeRecordBytes(ChunkIngestBridge.OP_UNIFORM_U32, 1, 0, 0), "uniform u32 bytes");
+        checkEq(32 + 24 + 2048, ChunkIngestBridge.computeRecordBytes(ChunkIngestBridge.OP_INDIRECT_PALETTED_U32, 5, 256, 0), "indirect u32 odd pal bytes");
         checkEq(4096, ChunkIngestBridge.LEGACY_LSB_BYTES, "LEGACY_LSB_BYTES");
         checkEq(2048, ChunkIngestBridge.LEGACY_MSB_BYTES, "LEGACY_MSB_BYTES");
         checkEq(2048, ChunkIngestBridge.LEGACY_META_BYTES, "LEGACY_META_BYTES");
@@ -5047,12 +5053,14 @@ public final class VirtualPackV2Test {
         byte[] sky = patternBytes(2048, 0x55);
         byte[] blk = patternBytes(2048, 0xC3);
 
-        // Verify requiredLongCount and opModeForBpe across all valid bpe values (0..16, matches ingest.blood).
+        // Verify requiredLongCount and opModeForBpe across all valid bpe values (0..32, matches ingest.blood).
         int[] expectedLongs = {
             0, 64, 128, 196, 256, 342, 410, 456, 512,
-            586, 683, 820, 820, 1024, 1024, 1024, 1024
+            586, 683, 820, 820, 1024, 1024, 1024, 1024,
+            1366, 1366, 1366, 1366, 1366,
+            2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048
         };
-        for (int bpe = 0; bpe <= 16; bpe++) {
+        for (int bpe = 0; bpe <= 32; bpe++) {
             checkEq(expectedLongs[bpe], ChunkIngestBridge.requiredLongCount(bpe), "requiredLongCount bpe=" + bpe);
             int expectedOp = bpe == 0
                 ? ChunkIngestBridge.OP_UNIFORM
@@ -5116,20 +5124,60 @@ public final class VirtualPackV2Test {
             }
         }
 
-        // Direct bpe = 9..16 with sky + block light nibbles.
-        for (int bpe = 9; bpe <= 16; bpe++) {
+        // Wide u32 uniform (OP_UNIFORM_U32) and indirect palette (OP_INDIRECT_PALETTED_U32, odd/even padding).
+        int[] wideUniforms = { 65536, 67088, 70000, 131072, Integer.MAX_VALUE, 0xFFFF_FFFE };
+        int[] unpacked32 = new int[ChunkIngestBridge.SECTION_VOLUME];
+        for (int st : wideUniforms) {
+            ChunkIngestBridge.resetRing(ring);
+            ring.putInt(ChunkIngestBridge.RING_HEADER_BYTES + 36L, 0xDEADBEEF);
+            check(ChunkIngestBridge.writeUniform(ring, 0, 1, 2, 3, 77, true, st, 15, 0, null, null, null), "writeUniform u32 " + st);
+            checkEq(40L, ChunkIngestBridge.head(ring), "uniform u32 stays 40 B");
+            checkEq(0, ring.getInt(ChunkIngestBridge.RING_HEADER_BYTES + 36L), "uniform u32 zero-pads trailing 4 B");
+            check(ChunkIngestBridge.readSection(ring, out), "read uniform u32");
+            checkEq(ChunkIngestBridge.OP_UNIFORM_U32, out.opMode, "uniform u32 op");
+            check(out.isUniform() && out.hasU32Palette(), "uniform u32 accessors");
+            checkEq(st, out.paletteU32[0], "uniform u32 state");
+            checkEq(ChunkIngestBridge.SECTION_VOLUME, ChunkIngestBridge.unpackStatesU32(out, unpacked32), "uniform u32 nonAir");
+            checkEq(st, unpacked32[4095], "uniform u32 unpacked");
+        }
+        ChunkIngestBridge.resetRing(ring);
+        ring.putInt(ChunkIngestBridge.RING_HEADER_BYTES + 32L + 12L, 0xCAFEBABE);
+        int[] pal3 = { 0, 65536, 131072 };
+        long[] longs2 = new long[ChunkIngestBridge.requiredLongCount(2)];
+        longs2[0] = (1L << 2) | (2L << 4) | (3L << 6); // idx 3 OOB -> 0
+        int[] bio64 = new int[ChunkIngestBridge.BIOME_COUNT];
+        bio64[63] = 0x12345678;
+        int wFlags = ChunkIngestBridge.packFlags(false, true, true, 0, 0, true);
+        check(ChunkIngestBridge.writeSectionU32(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED_U32, 2, wFlags, 0, -1, 4, 2, 88, pal3, longs2, sky, blk, bio64), "write indirect u32 odd");
+        checkEq(0, ring.getInt(ChunkIngestBridge.RING_HEADER_BYTES + 32L + 12L), "indirect u32 odd palette zero-padded");
+        check(ChunkIngestBridge.readSection(ring, out), "read indirect u32 odd");
+        checkEq(ChunkIngestBridge.OP_INDIRECT_PALETTED_U32, out.opMode, "indirect u32 op");
+        check(out.hasU32Palette() && !out.isUniform(), "indirect u32 accessors");
+        checkEq(2, ChunkIngestBridge.unpackStatesU32(out, unpacked32), "indirect u32 nonAir");
+        checkEq(0, unpacked32[0], "indirect u32 v0");
+        checkEq(65536, unpacked32[1], "indirect u32 v1");
+        checkEq(131072, unpacked32[2], "indirect u32 v2");
+        checkEq(0, unpacked32[3], "indirect u32 oob -> 0");
+        checkEq(0x12345678, out.biomes[63], "indirect u32 biome");
+
+        // Direct bpe = 9..32 with sky + block light nibbles (and biomes at bpe = 32 for exact MAX_RECORD_BYTES).
+        for (int bpe = 9; bpe <= 32; bpe++) {
             int lc = ChunkIngestBridge.requiredLongCount(bpe);
             long[] longs = new long[lc];
             for (int i = 0; i < lc; i++) {
                 longs[i] = 0x7FFF00017FFF0000L ^ ((long) i * 31L) ^ bpe;
             }
-            int flags = ChunkIngestBridge.packFlags(false, true, true, 15, 15, false);
-            check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe, flags, 1, 9, -2, -9, 200 + bpe, null, longs, sky, blk, null), "write direct bpe=" + bpe);
+            boolean withBio = bpe == 32;
+            int flags = ChunkIngestBridge.packFlags(false, true, true, 15, 15, withBio);
+            check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe, flags, 1, 9, -2, -9, 200 + bpe, null, longs, sky, blk, withBio ? bio64 : null), "write direct bpe=" + bpe);
             check(ChunkIngestBridge.readSection(ring, out), "read direct bpe=" + bpe);
             checkEq(ChunkIngestBridge.OP_DIRECT_GLOBAL, out.opMode, "direct op");
             checkEq(bpe, out.bpe, "direct bpe");
             checkEq(0, out.paletteLen, "direct palLen");
             checkEq(lc, out.longCount, "direct longCount");
+            if (withBio) {
+                checkEq(ChunkIngestBridge.MAX_RECORD_BYTES, out.totalBytes, "direct bpe=32 max record bytes");
+            }
             for (int i = 0; i < lc; i++) {
                 if (out.longs[i] != longs[i]) {
                     throw new AssertionError("direct longs mismatch at bpe=" + bpe + " i=" + i);
@@ -5268,14 +5316,38 @@ public final class VirtualPackV2Test {
             @Override public void run() { ChunkIngestBridge.allocateRing(backend, 100L); }
         }, "non-power-of-two capacity");
         expectIae(new Runnable() {
-            @Override public void run() { ChunkIngestBridge.requiredLongCount(17); }
-        }, "bpe 17 unsupported");
+            @Override public void run() { ChunkIngestBridge.requiredLongCount(33); }
+        }, "bpe 33 unsupported");
         expectIae(new Runnable() {
             @Override public void run() { ChunkIngestBridge.requiredLongCount(-1); }
         }, "bpe -1 unsupported");
         expectIae(new Runnable() {
-            @Override public void run() { ChunkIngestBridge.opModeForBpe(17); }
-        }, "opModeForBpe 17 unsupported");
+            @Override public void run() { ChunkIngestBridge.opModeForBpe(33); }
+        }, "opModeForBpe 33 unsupported");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSectionU32(ring, ChunkIngestBridge.OP_UNIFORM_U32, 0, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB, 0, 0, 0, 0, 1, new int[] { 65536 }, null, null, null, null); }
+        }, "FLAG_LEGACY_HAS_MSB on uniform u32");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSectionU32(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED_U32, 4, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB, 0, 0, 0, 0, 1, new int[] { 65536 }, new long[256], null, null, null); }
+        }, "FLAG_LEGACY_HAS_MSB on indirect u32");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM_U32, 0, 0, 0, 0, 0, 0, 1, onePal, null, null, null, null); }
+        }, "short[] writeSection rejects OP_UNIFORM_U32");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSectionU32(ring, ChunkIngestBridge.OP_UNIFORM, 0, 0, 0, 0, 0, 0, 1, new int[] { 65536 }, null, null, null, null); }
+        }, "writeSectionU32 rejects >65535 on OP_UNIFORM");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSectionU32(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, 1, 0, 0, 0, 0, 0, 1, new int[] { 0, 70000 }, new long[64], null, null, null); }
+        }, "writeSectionU32 rejects >65535 on OP_INDIRECT_PALETTED");
+        final ChunkIngestBridge.SectionRecord wideRec = ChunkIngestBridge.SectionRecord.preallocated();
+        check(ChunkIngestBridge.writeUniform(ring, 0, 0, 0, 0, 1, false, 65536, 0, 0, null, null, null), "write wide for u16 unpack guard");
+        check(ChunkIngestBridge.readSection(ring, wideRec), "read wide for u16 unpack guard");
+        final short[] sentinel16 = new short[ChunkIngestBridge.SECTION_VOLUME];
+        Arrays.fill(sentinel16, (short) 0x5A5A);
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.unpackStates(wideRec, sentinel16); }
+        }, "unpackStates short[] rejects >65535");
+        checkEq(0x5A5A, sentinel16[0] & 0xFFFF, "unpackStates short[] leaves buffer untouched on overflow");
         expectIae(new Runnable() {
             @Override public void run() { ChunkIngestBridge.packFlags(false, false, false, 16, 0, false); }
         }, "skyFill 16");

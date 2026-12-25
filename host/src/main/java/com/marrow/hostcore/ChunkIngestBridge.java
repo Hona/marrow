@@ -21,7 +21,8 @@ import java.util.Objects;
  * <ul>
  *   <li>{@code 0x00 total_bytes: u32 LE} ({@code 0xFFFFFFFF} wrap marker)</li>
  *   <li>{@code 0x04 op_mode: u8} ({@code 0=UNIFORM, 1=INDIRECT_PALETTED,
- *       2=DIRECT_GLOBAL, 3=LEGACY_1710_SPLIT, 0xFE=UNLOAD_COLUMN, 0xFF=UNLOAD_SECTION})</li>
+ *       2=DIRECT_GLOBAL, 3=LEGACY_1710_SPLIT, 4=UNIFORM_U32, 5=INDIRECT_PALETTED_U32,
+ *       0xFE=UNLOAD_COLUMN, 0xFF=UNLOAD_SECTION})</li>
  *   <li>{@code 0x05 bpe: u8}</li>
  *   <li>{@code 0x06 flags: u16 LE} (bit 0 {@code PLAYER_EDIT}, bit 1 {@code HAS_SKY_ARRAY},
  *       bit 2 {@code HAS_BLOCK_ARRAY}, bit 3 {@code LEGACY_HAS_MSB}, bits 4..7 sky fill,
@@ -36,8 +37,11 @@ import java.util.Objects;
  * </ul>
  *
  * <p>Payload starting at {@code 0x20} (all sections little-endian):
- * for paletted and direct modes, {@code u16[palette_len]} (zero-padded to an 8-byte boundary)
- * followed by {@code u64[long_count]}; for {@code OP_LEGACY_1710_SPLIT}, {@code 4096 B} LSB,
+ * for {@code OP_UNIFORM} / {@code OP_INDIRECT_PALETTED}, {@code u16[palette_len]} (zero-padded
+ * to an 8-byte boundary); for {@code OP_UNIFORM_U32} / {@code OP_INDIRECT_PALETTED_U32},
+ * {@code u32[palette_len]} (zero-padded to an 8-byte boundary); followed by
+ * {@code u64[long_count]} (with {@code OP_DIRECT_GLOBAL} using {@code palette_len = 0} and
+ * {@code bpe = 9..32}); for {@code OP_LEGACY_1710_SPLIT}, {@code 4096 B} LSB,
  * optional {@code 2048 B} MSB (when {@code FLAG_LEGACY_HAS_MSB} is set), and {@code 2048 B}
  * metadata nibbles. All data modes are followed by an optional {@code 2048 B} sky light nibble
  * array, optional {@code 2048 B} block light nibble array, and optional {@code 64 x u32}
@@ -91,6 +95,8 @@ public final class ChunkIngestBridge {
     public static final int OP_INDIRECT_PALETTED = 1;
     public static final int OP_DIRECT_GLOBAL = 2;
     public static final int OP_LEGACY_1710_SPLIT = 3;
+    public static final int OP_UNIFORM_U32 = 4;
+    public static final int OP_INDIRECT_PALETTED_U32 = 5;
     public static final int OP_UNLOAD_COLUMN = 0xFE;
     public static final int OP_UNLOAD_SECTION = 0xFF;
 
@@ -143,10 +149,16 @@ public final class ChunkIngestBridge {
     public static final int BIOME_ARRAY_BYTES = BIOME_COUNT * 4;
     public static final int MAX_INDIRECT_BPE = 8;
     public static final int MIN_DIRECT_BPE = 9;
-    public static final int MAX_DIRECT_BPE = 16;
+    public static final int MAX_DIRECT_BPE = 32;
     public static final int DIRECT_BPE_15 = 15;
     public static final int DIRECT_BPE_16 = 16;
+    public static final int DIRECT_BPE_32 = 32;
     public static final int DIRECT_LONG_COUNT = 1024;
+    /** Maximum {@code SimpleBitStorage} {@code long[]} length for 4,096 voxels ({@code bpe = 22..32}). */
+    public static final int MAX_DIRECT_LONG_COUNT = 2048;
+    /** Maximum canonical {@code ChunkIngestRecord} byte length ({@code 20,768 B}). */
+    public static final int MAX_RECORD_BYTES =
+        RECORD_HEADER_BYTES + (MAX_DIRECT_LONG_COUNT * 8) + (LIGHT_ARRAY_BYTES * 2) + BIOME_ARRAY_BYTES;
     public static final int MAX_INDIRECT_PALETTE_LEN = 256;
     public static final int MAX_U16 = 0xFFFF;
     public static final int MAX_LIGHT_FILL = 15;
@@ -174,6 +186,7 @@ public final class ChunkIngestBridge {
     private static final int[] VIS_PAIR_ROW_OFF = new int[] { 0, 5, 9, 12, 14, 15 };
 
     private static final short[] EMPTY_SHORTS = new short[0];
+    private static final int[] EMPTY_INTS = new int[0];
     private static final long[] EMPTY_LONGS = new long[0];
 
     private ChunkIngestBridge() {}
@@ -199,6 +212,8 @@ public final class ChunkIngestBridge {
         public int longCount;
         public int generation;
         public short[] palette = EMPTY_SHORTS;
+        /** Unsigned 32-bit palette entries populated by {@link #readSection} for all uniform and indirect modes. */
+        public int[] paletteU32 = EMPTY_INTS;
         public long[] longs = EMPTY_LONGS;
         public byte[] legacyLsb;
         public byte[] legacyMsb;
@@ -210,11 +225,12 @@ public final class ChunkIngestBridge {
         /** Creates an empty record whose backing arrays grow lazily on demand. */
         public SectionRecord() {}
 
-        /** Creates a record pre-sized for full indirect, direct, and legacy 1.7.10 sections plus light and biomes. */
+        /** Creates a record pre-sized for full indirect, direct (up to 32 bpe), and legacy 1.7.10 sections plus light and biomes. */
         public static SectionRecord preallocated() {
             SectionRecord rec = new SectionRecord();
             rec.palette = new short[MAX_INDIRECT_PALETTE_LEN];
-            rec.longs = new long[DIRECT_LONG_COUNT];
+            rec.paletteU32 = new int[MAX_INDIRECT_PALETTE_LEN];
+            rec.longs = new long[MAX_DIRECT_LONG_COUNT];
             rec.legacyLsb = new byte[LEGACY_LSB_BYTES];
             rec.legacyMsb = new byte[LEGACY_MSB_BYTES];
             rec.legacyMeta = new byte[LEGACY_META_BYTES];
@@ -279,6 +295,16 @@ public final class ChunkIngestBridge {
             return opMode == OP_UNLOAD_SECTION || opMode == OP_UNLOAD_COLUMN;
         }
 
+        /** Returns {@code true} if this record is {@link #OP_UNIFORM} or {@link #OP_UNIFORM_U32}. */
+        public boolean isUniform() {
+            return opMode == OP_UNIFORM || opMode == OP_UNIFORM_U32;
+        }
+
+        /** Returns {@code true} if this record carries a {@code u32} palette ({@link #OP_UNIFORM_U32} or {@link #OP_INDIRECT_PALETTED_U32}). */
+        public boolean hasU32Palette() {
+            return isU32PaletteOp(opMode);
+        }
+
         /**
          * Zeroes any already-allocated payload backing arrays without releasing them so
          * reused records never leak stale voxel, light, or biome bytes across unloads.
@@ -286,6 +312,9 @@ public final class ChunkIngestBridge {
         public void clearPayloads() {
             if (palette != null && palette.length > 0) {
                 Arrays.fill(palette, (short) 0);
+            }
+            if (paletteU32 != null && paletteU32.length > 0) {
+                Arrays.fill(paletteU32, 0);
             }
             if (longs != null && longs.length > 0) {
                 Arrays.fill(longs, 0L);
@@ -329,6 +358,12 @@ public final class ChunkIngestBridge {
         void ensurePalette(int len) {
             if (palette == null || palette.length < len) {
                 palette = len == 0 ? EMPTY_SHORTS : new short[len];
+            }
+        }
+
+        void ensurePaletteU32(int len) {
+            if (paletteU32 == null || paletteU32.length < len) {
+                paletteU32 = len == 0 ? EMPTY_INTS : new int[len];
             }
         }
 
@@ -559,13 +594,20 @@ public final class ChunkIngestBridge {
             || opMode == OP_INDIRECT_PALETTED
             || opMode == OP_DIRECT_GLOBAL
             || opMode == OP_LEGACY_1710_SPLIT
+            || opMode == OP_UNIFORM_U32
+            || opMode == OP_INDIRECT_PALETTED_U32
             || opMode == OP_UNLOAD_COLUMN
             || opMode == OP_UNLOAD_SECTION;
     }
 
+    /** Returns {@code true} if {@code opMode} encodes {@code u32} LE palette entries. */
+    public static boolean isU32PaletteOp(int opMode) {
+        return opMode == OP_UNIFORM_U32 || opMode == OP_INDIRECT_PALETTED_U32;
+    }
+
     /**
      * Returns the exact {@code SimpleBitStorage} non-spanning {@code long[]} length for a
-     * 4,096-voxel section at {@code bpe} ({@code 0..16}), matching
+     * 4,096-voxel section at {@code bpe} ({@code 0..32}), matching
      * {@code packages/engine/chunk/ingest.blood}.
      */
     public static int requiredLongCount(int bpe) {
@@ -579,7 +621,7 @@ public final class ChunkIngestBridge {
         throw new IllegalArgumentException("Unsupported bitsPerEntry: " + bpe);
     }
 
-    /** Returns the canonical {@code op_mode} for {@code bpe} ({@code 0}, {@code 1..8}, or {@code 9..16}). */
+    /** Returns the canonical compact {@code op_mode} for {@code bpe} ({@code 0}, {@code 1..8}, or {@code 9..32}). */
     public static int opModeForBpe(int bpe) {
         if (bpe == 0) {
             return OP_UNIFORM;
@@ -599,6 +641,14 @@ public final class ChunkIngestBridge {
             throw new IllegalArgumentException("paletteLen out of u16 range: " + paletteLen);
         }
         return align8(paletteLen * 2);
+    }
+
+    /** Returns the 8-byte-padded byte length of {@code u32[paletteLen]}. */
+    public static int palettePaddedBytesU32(int paletteLen) {
+        if (paletteLen < 0 || paletteLen > MAX_U16) {
+            throw new IllegalArgumentException("paletteLen out of u16 range: " + paletteLen);
+        }
+        return align8(paletteLen * 4);
     }
 
     /**
@@ -635,14 +685,18 @@ public final class ChunkIngestBridge {
             if ((flags & FLAG_LEGACY_HAS_MSB) != 0) {
                 throw new IllegalArgumentException("FLAG_LEGACY_HAS_MSB is only valid for OP_LEGACY_1710_SPLIT");
             }
-            body = palettePaddedBytes(paletteLen) + (longCount * 8);
+            int palBytes = isU32PaletteOp(opMode)
+                ? palettePaddedBytesU32(paletteLen)
+                : palettePaddedBytes(paletteLen);
+            body = palBytes + (longCount * 8);
         }
         return RECORD_HEADER_BYTES + body + optionalTailBytes(flags);
     }
 
     /**
-     * Computes the exact 8-byte-aligned {@code total_bytes} of one non-legacy
-     * {@code ChunkIngestRecord}. For {@link #OP_LEGACY_1710_SPLIT}, call
+     * Computes the exact 8-byte-aligned {@code total_bytes} of one compact {@code u16}-palette
+     * or direct {@code ChunkIngestRecord}. For {@link #OP_LEGACY_1710_SPLIT},
+     * {@link #OP_UNIFORM_U32}, or {@link #OP_INDIRECT_PALETTED_U32}, call
      * {@link #computeRecordBytes(int, int, int, int)}.
      */
     public static int computeRecordBytes(int paletteLen, int longCount, int flags) {
@@ -756,7 +810,36 @@ public final class ChunkIngestBridge {
         );
     }
 
-    /** Convenience helper for an {@link #OP_UNIFORM} single-valued section ({@code stateIdU16} in {@code 0..65535}). */
+    /** Convenience overload writing the full lengths of a {@code u32} {@code palette} and {@code longs}. */
+    public static boolean writeSectionU32(
+        OffHeapRegion ring,
+        int opMode,
+        int bpe,
+        int flags,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        int[] palette,
+        long[] longs,
+        byte[] skyLight2048,
+        byte[] blockLight2048,
+        int[] biomes64
+    ) {
+        int palLen = palette != null ? palette.length : 0;
+        int lngLen = longs != null ? longs.length : 0;
+        return writeSectionU32(
+            ring, opMode, bpe, flags, dim, sx, sy, sz, generation,
+            palette, palLen, longs, lngLen, skyLight2048, blockLight2048, biomes64
+        );
+    }
+
+    /**
+     * Convenience helper for a single-valued section with an unsigned 32-bit {@code stateId}.
+     * Emits compact {@link #OP_UNIFORM} when {@code stateId} fits in {@code 0..65535}, or
+     * {@link #OP_UNIFORM_U32} when above {@code 65535} (both occupy an 8-byte aligned body).
+     */
     public static boolean writeUniform(
         OffHeapRegion ring,
         int dim,
@@ -765,7 +848,7 @@ public final class ChunkIngestBridge {
         int sz,
         int generation,
         boolean playerEdit,
-        int stateIdU16,
+        int stateId,
         int skyFill,
         int blockFill,
         byte[] skyLight2048,
@@ -773,12 +856,16 @@ public final class ChunkIngestBridge {
         int[] biomes64
     ) {
         return writeUniform(
-            ring, dim, sx, sy, sz, generation, playerEdit, stateIdU16,
+            ring, dim, sx, sy, sz, generation, playerEdit, stateId,
             skyFill, blockFill, skyLight2048, blockLight2048, biomes64, 0
         );
     }
 
-    /** Enqueues an {@link #OP_UNIFORM} section record with optional {@link #FLAG_META_MASK} bits. */
+    /**
+     * Enqueues a single-valued section record ({@link #OP_UNIFORM} for {@code 0..65535},
+     * {@link #OP_UNIFORM_U32} for unsigned {@code stateId > 65535}) with optional
+     * {@link #FLAG_META_MASK} bits.
+     */
     public static boolean writeUniform(
         OffHeapRegion ring,
         int dim,
@@ -787,7 +874,7 @@ public final class ChunkIngestBridge {
         int sz,
         int generation,
         boolean playerEdit,
-        int stateIdU16,
+        int stateId,
         int skyFill,
         int blockFill,
         byte[] skyLight2048,
@@ -795,9 +882,7 @@ public final class ChunkIngestBridge {
         int[] biomes64,
         int extraFlags
     ) {
-        if (stateIdU16 < 0 || stateIdU16 > MAX_U16) {
-            throw new IllegalArgumentException("stateIdU16 out of range [0, 65535]: " + stateIdU16);
-        }
+        int opMode = (stateId & ~MAX_U16) == 0 ? OP_UNIFORM : OP_UNIFORM_U32;
         int flags = packFlags(
             playerEdit,
             skyLight2048 != null,
@@ -808,8 +893,8 @@ public final class ChunkIngestBridge {
             extraFlags
         );
         return writeRecord(
-            ring, OP_UNIFORM, 0, flags, dim, sx, sy, sz, generation,
-            null, 1, true, stateIdU16, null, 0, null, null, null,
+            ring, opMode, 0, flags, dim, sx, sy, sz, generation,
+            null, null, 1, true, stateId, null, 0, null, null, null,
             skyLight2048, blockLight2048, biomes64
         );
     }
@@ -842,27 +927,32 @@ public final class ChunkIngestBridge {
     }
 
     /**
-     * Reusable, zero-allocation section encoder that packs 4,096 unsigned 16-bit block-state IDs
-     * (in canonical {@code YZX} order) into {@link #OP_UNIFORM}, {@link #OP_INDIRECT_PALETTED}
-     * ({@code bpe = 1..8}), or {@link #OP_DIRECT_GLOBAL} ({@code bpe = 16}) and writes the record
-     * only when {@link #hasSpace(OffHeapRegion, int)} succeeds. Not thread-safe; callers must
-     * serialize access to both the encoder and the single-producer ring.
+     * Reusable, zero-allocation section encoder that packs 4,096 unsigned 16-bit or 32-bit
+     * block-state IDs (in canonical {@code YZX} order) into compact {@link #OP_UNIFORM},
+     * {@link #OP_INDIRECT_PALETTED} ({@code bpe = 1..8}), or {@link #OP_DIRECT_GLOBAL}
+     * ({@code bpe = 16}) when every state fits in {@code 0..65535}, and widens automatically to
+     * {@link #OP_UNIFORM_U32}, {@link #OP_INDIRECT_PALETTED_U32}, or {@link #OP_DIRECT_GLOBAL}
+     * ({@code bpe = 17..32}) when any state exceeds {@code 65535}. Writes the record only when
+     * {@link #hasSpace(OffHeapRegion, int)} succeeds. Not thread-safe; callers must serialize
+     * access to both the encoder and the single-producer ring.
      */
     public static final class SectionEncoder {
         private static final int HASH_SIZE = 512;
         private static final int HASH_MASK = HASH_SIZE - 1;
 
         private final short[] palette = new short[MAX_INDIRECT_PALETTE_LEN];
+        private final int[] paletteU32 = new int[MAX_INDIRECT_PALETTE_LEN];
         private final int[] hashTable = new int[HASH_SIZE];
         private final byte[] indices = new byte[SECTION_VOLUME];
-        private final long[] longs = new long[DIRECT_LONG_COUNT];
+        private final long[] longs = new long[MAX_DIRECT_LONG_COUNT];
 
         /** Creates a preallocated reusable section encoder. */
         public SectionEncoder() {}
 
         /**
-         * Writes an {@link #OP_UNIFORM} section record if {@code ring} currently has contiguous
-         * space for it, without incrementing {@link #RING_OFF_DROPPED} when full.
+         * Writes a uniform section record ({@link #OP_UNIFORM} or {@link #OP_UNIFORM_U32}) if
+         * {@code ring} currently has contiguous space for it, without incrementing
+         * {@link #RING_OFF_DROPPED} when full.
          */
         public boolean writeUniformIfFits(
             OffHeapRegion ring,
@@ -872,7 +962,7 @@ public final class ChunkIngestBridge {
             int sz,
             int generation,
             boolean playerEdit,
-            int stateIdU16,
+            int stateId,
             int skyFill,
             int blockFill,
             byte[] skyLight2048,
@@ -880,14 +970,14 @@ public final class ChunkIngestBridge {
             int[] biomes64
         ) {
             return writeUniformIfFits(
-                ring, dim, sx, sy, sz, generation, playerEdit, stateIdU16,
+                ring, dim, sx, sy, sz, generation, playerEdit, stateId,
                 skyFill, blockFill, skyLight2048, blockLight2048, biomes64, 0
             );
         }
 
         /**
-         * Writes an {@link #OP_UNIFORM} section record with optional {@link #FLAG_META_MASK} bits
-         * if {@code ring} currently has contiguous space for it.
+         * Writes a uniform section record ({@link #OP_UNIFORM} or {@link #OP_UNIFORM_U32}) with
+         * optional {@link #FLAG_META_MASK} bits if {@code ring} currently has contiguous space.
          */
         public boolean writeUniformIfFits(
             OffHeapRegion ring,
@@ -897,7 +987,7 @@ public final class ChunkIngestBridge {
             int sz,
             int generation,
             boolean playerEdit,
-            int stateIdU16,
+            int stateId,
             int skyFill,
             int blockFill,
             byte[] skyLight2048,
@@ -905,6 +995,7 @@ public final class ChunkIngestBridge {
             int[] biomes64,
             int extraFlags
         ) {
+            int opMode = (stateId & ~MAX_U16) == 0 ? OP_UNIFORM : OP_UNIFORM_U32;
             int flags = packFlags(
                 playerEdit,
                 skyLight2048 != null,
@@ -914,12 +1005,12 @@ public final class ChunkIngestBridge {
                 biomes64 != null,
                 extraFlags
             );
-            int totalBytes = computeRecordBytes(OP_UNIFORM, 1, 0, flags);
+            int totalBytes = computeRecordBytes(opMode, 1, 0, flags);
             if (!hasSpace(ring, totalBytes)) {
                 return false;
             }
             return writeUniform(
-                ring, dim, sx, sy, sz, generation, playerEdit, stateIdU16,
+                ring, dim, sx, sy, sz, generation, playerEdit, stateId,
                 skyFill, blockFill, skyLight2048, blockLight2048, biomes64, extraFlags
             );
         }
@@ -1080,6 +1171,198 @@ public final class ChunkIngestBridge {
                 null, 0, words, DIRECT_LONG_COUNT, skyLight2048, blockLight2048, biomes64
             );
         }
+
+        /**
+         * Encodes {@code states4096} (4,096 unsigned {@code u32} state IDs ordered by
+         * {@code (y << 8) | (z << 4) | x}) and writes the canonical record into {@code ring} if
+         * contiguous space is available. Keeps the compact {@code u16} wire modes when every state
+         * is {@code <= 65535}, and widens losslessly for states above {@code 65535}. Returns
+         * {@code false} without incrementing {@link #RING_OFF_DROPPED} when {@code ring} is full.
+         */
+        public boolean encodeAndWriteIfFits(
+            OffHeapRegion ring,
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            int generation,
+            boolean playerEdit,
+            int[] states4096,
+            int skyFill,
+            int blockFill,
+            byte[] skyLight2048,
+            byte[] blockLight2048,
+            int[] biomes64
+        ) {
+            return encodeAndWriteIfFits(
+                ring, dim, sx, sy, sz, generation, playerEdit, states4096,
+                skyFill, blockFill, skyLight2048, blockLight2048, biomes64, 0
+            );
+        }
+
+        /**
+         * Encodes 4,096 unsigned {@code u32} state IDs with optional {@link #FLAG_META_MASK} bits
+         * and writes the canonical record into {@code ring} if contiguous space is available.
+         */
+        public boolean encodeAndWriteIfFits(
+            OffHeapRegion ring,
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            int generation,
+            boolean playerEdit,
+            int[] states4096,
+            int skyFill,
+            int blockFill,
+            byte[] skyLight2048,
+            byte[] blockLight2048,
+            int[] biomes64,
+            int extraFlags
+        ) {
+            if (states4096 == null || states4096.length < SECTION_VOLUME) {
+                throw new IllegalArgumentException("states4096 must have length >= " + SECTION_VOLUME);
+            }
+            int flags = packFlags(
+                playerEdit,
+                skyLight2048 != null,
+                blockLight2048 != null,
+                skyFill,
+                blockFill,
+                biomes64 != null,
+                extraFlags
+            );
+
+            int[] ht = this.hashTable;
+            int[] pal = this.paletteU32;
+            byte[] idxBuf = this.indices;
+            Arrays.fill(ht, -1);
+
+            int palLen = 0;
+            int orAll = 0;
+            boolean hasLast = false;
+            int lastState = 0;
+            int lastPalIdx = 0;
+            int directAt = -1;
+            for (int i = 0; i < SECTION_VOLUME; i++) {
+                int st = states4096[i];
+                if (hasLast && st == lastState) {
+                    idxBuf[i] = (byte) lastPalIdx;
+                    continue;
+                }
+                orAll |= st;
+                int slot = (st * 0x9E3779B1) >>> 23;
+                int found = -1;
+                for (;;) {
+                    int entry = ht[slot];
+                    if (entry < 0) {
+                        break;
+                    }
+                    if (pal[entry] == st) {
+                        found = entry;
+                        break;
+                    }
+                    slot = (slot + 1) & HASH_MASK;
+                }
+                if (found < 0) {
+                    if (palLen >= MAX_INDIRECT_PALETTE_LEN) {
+                        directAt = i + 1;
+                        break;
+                    }
+                    found = palLen++;
+                    pal[found] = st;
+                    ht[slot] = found;
+                }
+                idxBuf[i] = (byte) found;
+                hasLast = true;
+                lastState = st;
+                lastPalIdx = found;
+            }
+
+            if (directAt < 0 && palLen == 1) {
+                int st0 = pal[0];
+                int opMode = (st0 & ~MAX_U16) == 0 ? OP_UNIFORM : OP_UNIFORM_U32;
+                int totalBytes = computeRecordBytes(opMode, 1, 0, flags);
+                if (!hasSpace(ring, totalBytes)) {
+                    return false;
+                }
+                return writeUniform(
+                    ring, dim, sx, sy, sz, generation, playerEdit, st0,
+                    skyFill, blockFill, skyLight2048, blockLight2048, biomes64, extraFlags
+                );
+            }
+
+            long[] words = this.longs;
+            if (directAt < 0) {
+                int bpe = 32 - Integer.numberOfLeadingZeros(palLen - 1);
+                int longCount = requiredLongCount(bpe);
+                int opMode = (orAll & ~MAX_U16) == 0 ? OP_INDIRECT_PALETTED : OP_INDIRECT_PALETTED_U32;
+                int totalBytes = computeRecordBytes(opMode, palLen, longCount, flags);
+                if (!hasSpace(ring, totalBytes)) {
+                    return false;
+                }
+                int epl = 64 / bpe;
+                int idx = 0;
+                for (int wi = 0; wi < longCount; wi++) {
+                    long word = 0L;
+                    int shift = 0;
+                    for (int lane = 0; lane < epl && idx < SECTION_VOLUME; lane++) {
+                        word |= (idxBuf[idx++] & 0xFFL) << shift;
+                        shift += bpe;
+                    }
+                    words[wi] = word;
+                }
+                return writeSectionU32(
+                    ring, opMode, bpe, flags, dim, sx, sy, sz, generation,
+                    pal, palLen, words, longCount, skyLight2048, blockLight2048, biomes64
+                );
+            }
+
+            for (int i = directAt; i < SECTION_VOLUME; i++) {
+                orAll |= states4096[i];
+            }
+            if ((orAll & ~MAX_U16) == 0) {
+                int totalBytes = computeRecordBytes(OP_DIRECT_GLOBAL, 0, DIRECT_LONG_COUNT, flags);
+                if (!hasSpace(ring, totalBytes)) {
+                    return false;
+                }
+                int idx = 0;
+                for (int wi = 0; wi < DIRECT_LONG_COUNT; wi++) {
+                    long s0 = states4096[idx] & 0xFFFFL;
+                    long s1 = states4096[idx + 1] & 0xFFFFL;
+                    long s2 = states4096[idx + 2] & 0xFFFFL;
+                    long s3 = states4096[idx + 3] & 0xFFFFL;
+                    words[wi] = s0 | (s1 << 16) | (s2 << 32) | (s3 << 48);
+                    idx += 4;
+                }
+                return writeSection(
+                    ring, OP_DIRECT_GLOBAL, DIRECT_BPE_16, flags, dim, sx, sy, sz, generation,
+                    null, 0, words, DIRECT_LONG_COUNT, skyLight2048, blockLight2048, biomes64
+                );
+            }
+
+            int bpe = 32 - Integer.numberOfLeadingZeros(orAll);
+            int longCount = requiredLongCount(bpe);
+            int totalBytes = computeRecordBytes(OP_DIRECT_GLOBAL, 0, longCount, flags);
+            if (!hasSpace(ring, totalBytes)) {
+                return false;
+            }
+            int epl = 64 / bpe;
+            int idx = 0;
+            for (int wi = 0; wi < longCount; wi++) {
+                long word = 0L;
+                int shift = 0;
+                for (int lane = 0; lane < epl && idx < SECTION_VOLUME; lane++) {
+                    word |= (states4096[idx++] & 0xFFFF_FFFFL) << shift;
+                    shift += bpe;
+                }
+                words[wi] = word;
+            }
+            return writeSection(
+                ring, OP_DIRECT_GLOBAL, bpe, flags, dim, sx, sy, sz, generation,
+                null, 0, words, longCount, skyLight2048, blockLight2048, biomes64
+            );
+        }
     }
 
     /**
@@ -1126,7 +1409,7 @@ public final class ChunkIngestBridge {
         }
         return writeRecord(
             ring, OP_LEGACY_1710_SPLIT, 0, flags, dim, sx, sy, sz, generation,
-            null, 0, false, 0, null, 0, lsb4096, msb2048, meta2048, skyLight2048, blockLight2048, biomes64
+            null, null, 0, false, 0, null, 0, lsb4096, msb2048, meta2048, skyLight2048, blockLight2048, biomes64
         );
     }
 
@@ -1134,10 +1417,12 @@ public final class ChunkIngestBridge {
      * Serializes one {@code ChunkIngestRecord} directly into {@code ring} without intermediate
      * heap allocations (producer thread only).
      *
-     * <p>For {@link #OP_LEGACY_1710_SPLIT}, requires {@code bpe = 0}, {@code paletteLen = 0},
-     * and {@code longCount = 0}, emitting a zero-filled {@code 6,144 B} (or {@code 8,192 B} when
-     * {@link #FLAG_LEGACY_HAS_MSB} is set) split body; call {@link #writeLegacy1710Section} to
-     * populate actual LSB, MSB, and metadata arrays.
+     * <p>For {@link #OP_UNIFORM_U32} and {@link #OP_INDIRECT_PALETTED_U32}, call
+     * {@link #writeSectionU32} (or {@link #writeUniform}). For {@link #OP_LEGACY_1710_SPLIT},
+     * requires {@code bpe = 0}, {@code paletteLen = 0}, and {@code longCount = 0}, emitting a
+     * zero-filled {@code 6,144 B} (or {@code 8,192 B} when {@link #FLAG_LEGACY_HAS_MSB} is set)
+     * split body; call {@link #writeLegacy1710Section} to populate actual LSB, MSB, and metadata
+     * arrays.
      *
      * <p>Returns {@code true} on success after publishing the updated {@code head} cursor with
      * release ordering. Returns {@code false} and increments {@link #RING_OFF_DROPPED} without
@@ -1166,7 +1451,41 @@ public final class ChunkIngestBridge {
     ) {
         return writeRecord(
             ring, opMode, bpe, flags, dim, sx, sy, sz, generation,
-            palette, paletteLen, false, 0, longs, longCount, null, null, null,
+            palette, null, paletteLen, false, 0, longs, longCount, null, null, null,
+            skyLight2048, blockLight2048, biomes64
+        );
+    }
+
+    /**
+     * Serializes one {@code ChunkIngestRecord} using an unsigned 32-bit {@code int[]} palette
+     * without intermediate heap allocations (producer thread only).
+     *
+     * <p>Supports {@link #OP_UNIFORM_U32} and {@link #OP_INDIRECT_PALETTED_U32} for full unsigned
+     * 32-bit state IDs, as well as {@link #OP_UNIFORM} and {@link #OP_INDIRECT_PALETTED} (rejecting
+     * any palette entry above {@code 65535} with {@link IllegalArgumentException}), plus
+     * {@link #OP_DIRECT_GLOBAL} ({@code bpe = 9..32}, {@code paletteLen = 0}) and unload modes.
+     */
+    public static boolean writeSectionU32(
+        OffHeapRegion ring,
+        int opMode,
+        int bpe,
+        int flags,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        int[] palette,
+        int paletteLen,
+        long[] longs,
+        int longCount,
+        byte[] skyLight2048,
+        byte[] blockLight2048,
+        int[] biomes64
+    ) {
+        return writeRecord(
+            ring, opMode, bpe, flags, dim, sx, sy, sz, generation,
+            null, palette, paletteLen, false, 0, longs, longCount, null, null, null,
             skyLight2048, blockLight2048, biomes64
         );
     }
@@ -1182,6 +1501,7 @@ public final class ChunkIngestBridge {
         int sz,
         int generation,
         short[] palette,
+        int[] paletteU32,
         int paletteLen,
         boolean useInlineUniform,
         int inlineUniformState,
@@ -1196,7 +1516,7 @@ public final class ChunkIngestBridge {
     ) {
         long cap = readValidatedCapacity(ring);
         validateWriteArgs(
-            opMode, bpe, flags, palette, paletteLen, useInlineUniform, longs, longCount,
+            opMode, bpe, flags, palette, paletteU32, paletteLen, useInlineUniform, longs, longCount,
             skyLight2048, blockLight2048, biomes64
         );
 
@@ -1276,21 +1596,43 @@ public final class ChunkIngestBridge {
             }
             cursor += LEGACY_META_BYTES;
         } else if (useInlineUniform) {
-            ring.putShort(cursor, (short) inlineUniformState);
-            ring.putShort(cursor + 2L, (short) 0);
+            if (opMode == OP_UNIFORM_U32) {
+                ring.putInt(cursor, inlineUniformState);
+            } else {
+                ring.putShort(cursor, (short) inlineUniformState);
+                ring.putShort(cursor + 2L, (short) 0);
+            }
             ring.putInt(cursor + 4L, 0);
             cursor += 8L;
         } else {
-            int palRawBytes = paletteLen * 2;
-            int palPadBytes = align8(palRawBytes);
-            for (int i = 0; i < paletteLen; i++) {
-                ring.putShort(cursor, palette[i]);
-                cursor += 2L;
-            }
-            int padZeroShorts = (palPadBytes - palRawBytes) >>> 1;
-            for (int i = 0; i < padZeroShorts; i++) {
-                ring.putShort(cursor, (short) 0);
-                cursor += 2L;
+            if (isU32PaletteOp(opMode)) {
+                for (int i = 0; i < paletteLen; i++) {
+                    ring.putInt(cursor, paletteU32[i]);
+                    cursor += 4L;
+                }
+                if ((paletteLen & 1) != 0) {
+                    ring.putInt(cursor, 0);
+                    cursor += 4L;
+                }
+            } else {
+                int palRawBytes = paletteLen * 2;
+                int palPadBytes = align8(palRawBytes);
+                if (paletteU32 != null) {
+                    for (int i = 0; i < paletteLen; i++) {
+                        ring.putShort(cursor, (short) paletteU32[i]);
+                        cursor += 2L;
+                    }
+                } else {
+                    for (int i = 0; i < paletteLen; i++) {
+                        ring.putShort(cursor, palette[i]);
+                        cursor += 2L;
+                    }
+                }
+                int padZeroShorts = (palPadBytes - palRawBytes) >>> 1;
+                for (int i = 0; i < padZeroShorts; i++) {
+                    ring.putShort(cursor, (short) 0);
+                    cursor += 2L;
+                }
             }
             for (int i = 0; i < longCount; i++) {
                 ring.putLong(cursor, longs[i]);
@@ -1416,7 +1758,11 @@ public final class ChunkIngestBridge {
             );
         }
 
-        out.ensurePalette(paletteLen);
+        boolean isU32Pal = isU32PaletteOp(opMode);
+        if (!isU32Pal) {
+            out.ensurePalette(paletteLen);
+        }
+        out.ensurePaletteU32(paletteLen);
         out.ensureLongs(longCount);
         boolean isLegacy = opMode == OP_LEGACY_1710_SPLIT;
         boolean hasLegacyMsb = (flags & FLAG_LEGACY_HAS_MSB) != 0;
@@ -1451,12 +1797,26 @@ public final class ChunkIngestBridge {
             ring.getBytes(cursor, out.legacyMeta, 0, LEGACY_META_BYTES);
             cursor += LEGACY_META_BYTES;
         } else {
-            short[] dstPal = out.palette;
-            for (int i = 0; i < paletteLen; i++) {
-                dstPal[i] = ring.getShort(cursor);
-                cursor += 2L;
+            int[] dstPal32 = out.paletteU32;
+            if (isU32Pal) {
+                for (int i = 0; i < paletteLen; i++) {
+                    dstPal32[i] = ring.getInt(cursor);
+                    cursor += 4L;
+                }
+                if (out.palette != null && out.palette.length > 0) {
+                    Arrays.fill(out.palette, 0, Math.min(paletteLen, out.palette.length), (short) 0);
+                }
+                cursor = base + REC_OFF_PAYLOAD + palettePaddedBytesU32(paletteLen);
+            } else {
+                short[] dstPal = out.palette;
+                for (int i = 0; i < paletteLen; i++) {
+                    short v = ring.getShort(cursor);
+                    dstPal[i] = v;
+                    dstPal32[i] = v & MAX_U16;
+                    cursor += 2L;
+                }
+                cursor = base + REC_OFF_PAYLOAD + palettePaddedBytes(paletteLen);
             }
-            cursor = base + REC_OFF_PAYLOAD + palettePaddedBytes(paletteLen);
             long[] dstLongs = out.longs;
             for (int i = 0; i < longCount; i++) {
                 dstLongs[i] = ring.getLong(cursor);
@@ -1531,11 +1891,11 @@ public final class ChunkIngestBridge {
      * Unpacks all 4,096 voxels of {@code rec} into {@code outStates4096[0..4095]} in canonical
      * {@code YZX} order without heap allocations, matching {@code packages/engine/chunk/ingest.blood}.
      *
-     * <p>Supports {@link #OP_UNIFORM}, {@link #OP_INDIRECT_PALETTED} ({@code 1..8} bpe non-spanning
-     * {@code SimpleBitStorage}, out-of-range palette indices map to {@code 0}),
-     * {@link #OP_DIRECT_GLOBAL} ({@code 9..16} bpe), {@link #OP_LEGACY_1710_SPLIT}
-     * ({@code (msb << 12) | (lsb << 4) | meta}), and {@link #OP_UNLOAD_SECTION} /
-     * {@link #OP_UNLOAD_COLUMN} (zero-fills all 4,096 entries to air).
+     * <p>Supports all canonical {@code OP_*} modes when every state ID fits in {@code 0..65535}.
+     * Fails closed with {@link IllegalArgumentException} without mutating {@code outStates4096} if
+     * a {@link #OP_UNIFORM_U32}, {@link #OP_INDIRECT_PALETTED_U32}, or {@link #OP_DIRECT_GLOBAL}
+     * ({@code bpe > 16}) record contains a state ID above {@code 65535}; use
+     * {@link #unpackStatesU32(SectionRecord, int[])} for lossless {@code u32} unpacking.
      *
      * @return count of non-zero (non-air) voxel entries ({@code 0..4096})
      */
@@ -1564,18 +1924,46 @@ public final class ChunkIngestBridge {
                 Arrays.fill(outStates4096, 0, SECTION_VOLUME, st);
                 return st == 0 ? 0 : SECTION_VOLUME;
             }
-            case OP_INDIRECT_PALETTED: {
-                if (rec.palette == null || rec.palette.length < rec.paletteLen) {
+            case OP_UNIFORM_U32: {
+                if (rec.paletteU32 == null || rec.paletteU32.length < 1) {
+                    throw new IllegalArgumentException("OP_UNIFORM_U32 paletteU32 array missing");
+                }
+                int raw = rec.paletteU32[0];
+                if ((raw & ~MAX_U16) != 0) {
+                    throw new IllegalArgumentException(
+                        "OP_UNIFORM_U32 state ID exceeds u16: " + Integer.toUnsignedString(raw)
+                    );
+                }
+                short st = (short) raw;
+                Arrays.fill(outStates4096, 0, SECTION_VOLUME, st);
+                return st == 0 ? 0 : SECTION_VOLUME;
+            }
+            case OP_INDIRECT_PALETTED:
+            case OP_INDIRECT_PALETTED_U32: {
+                boolean wide = rec.opMode == OP_INDIRECT_PALETTED_U32;
+                int palLen = rec.paletteLen;
+                short[] pal = rec.palette;
+                int[] pal32 = rec.paletteU32;
+                if (wide) {
+                    if (pal32 == null || pal32.length < palLen) {
+                        throw new IllegalArgumentException("OP_INDIRECT_PALETTED_U32 paletteU32 shorter than paletteLen");
+                    }
+                    for (int i = 0; i < palLen; i++) {
+                        if ((pal32[i] & ~MAX_U16) != 0) {
+                            throw new IllegalArgumentException(
+                                "OP_INDIRECT_PALETTED_U32 state ID exceeds u16: " + Integer.toUnsignedString(pal32[i])
+                            );
+                        }
+                    }
+                } else if (pal == null || pal.length < palLen) {
                     throw new IllegalArgumentException("OP_INDIRECT_PALETTED palette shorter than paletteLen");
                 }
                 if (rec.longs == null || rec.longs.length < rec.longCount) {
-                    throw new IllegalArgumentException("OP_INDIRECT_PALETTED longs shorter than longCount");
+                    throw new IllegalArgumentException("Indirect paletted longs shorter than longCount");
                 }
                 int bpe = rec.bpe;
                 int epl = 64 / bpe;
                 long mask = (1L << bpe) - 1L;
-                int palLen = rec.paletteLen;
-                short[] pal = rec.palette;
                 long[] words = rec.longs;
                 int fullLongs = SECTION_VOLUME / epl;
                 int rem = SECTION_VOLUME - fullLongs * epl;
@@ -1585,7 +1973,7 @@ public final class ChunkIngestBridge {
                     long word = words[wi];
                     for (int lane = 0; lane < epl; lane++) {
                         int pi = (int) (word & mask);
-                        short st = pi < palLen ? pal[pi] : (short) 0;
+                        short st = pi < palLen ? (wide ? (short) pal32[pi] : pal[pi]) : (short) 0;
                         outStates4096[idx++] = st;
                         if (st != 0) {
                             nonAir++;
@@ -1597,7 +1985,7 @@ public final class ChunkIngestBridge {
                     long tail = words[fullLongs];
                     for (int lane = 0; lane < rem; lane++) {
                         int pi = (int) (tail & mask);
-                        short st = pi < palLen ? pal[pi] : (short) 0;
+                        short st = pi < palLen ? (wide ? (short) pal32[pi] : pal[pi]) : (short) 0;
                         outStates4096[idx++] = st;
                         if (st != 0) {
                             nonAir++;
@@ -1617,6 +2005,28 @@ public final class ChunkIngestBridge {
                 long[] words = rec.longs;
                 int fullLongs = SECTION_VOLUME / epl;
                 int rem = SECTION_VOLUME - fullLongs * epl;
+                if (bpe > DIRECT_BPE_16) {
+                    for (int wi = 0; wi < fullLongs; wi++) {
+                        long word = words[wi];
+                        for (int lane = 0; lane < epl; lane++) {
+                            long v = word & mask;
+                            if (v > MAX_U16) {
+                                throw new IllegalArgumentException("OP_DIRECT_GLOBAL state ID exceeds u16: " + v);
+                            }
+                            word >>>= bpe;
+                        }
+                    }
+                    if (rem > 0) {
+                        long tail = words[fullLongs];
+                        for (int lane = 0; lane < rem; lane++) {
+                            long v = tail & mask;
+                            if (v > MAX_U16) {
+                                throw new IllegalArgumentException("OP_DIRECT_GLOBAL state ID exceeds u16: " + v);
+                            }
+                            tail >>>= bpe;
+                        }
+                    }
+                }
                 int idx = 0;
                 int nonAir = 0;
                 for (int wi = 0; wi < fullLongs; wi++) {
@@ -1666,6 +2076,171 @@ public final class ChunkIngestBridge {
                     int metaB = meta[pair] & 0xFF;
                     short s0 = (short) (((msbB & 0x0F) << 12) | (lsb0 << 4) | (metaB & 0x0F));
                     short s1 = (short) ((((msbB >>> 4) & 0x0F) << 12) | (lsb1 << 4) | ((metaB >>> 4) & 0x0F));
+                    outStates4096[i0] = s0;
+                    outStates4096[i0 + 1] = s1;
+                    if (s0 != 0) {
+                        nonAir++;
+                    }
+                    if (s1 != 0) {
+                        nonAir++;
+                    }
+                }
+                return nonAir;
+            }
+            default:
+                throw new IllegalArgumentException("Unsupported opMode: " + rec.opMode);
+        }
+    }
+
+    /**
+     * Unpacks all 4,096 voxels of {@code rec} losslessly as unsigned 32-bit state IDs into
+     * {@code outStates4096[0..4095]} in canonical {@code YZX} order without heap allocations,
+     * matching {@code chunk.ingest_decode_into_u32}.
+     *
+     * @return count of non-zero (non-air) voxel entries ({@code 0..4096})
+     */
+    public static int unpackStatesU32(SectionRecord rec, int[] outStates4096) {
+        Objects.requireNonNull(rec, "rec");
+        if (outStates4096 == null || outStates4096.length < SECTION_VOLUME) {
+            throw new IllegalArgumentException("outStates4096 must have length >= " + SECTION_VOLUME);
+        }
+        if (!isValidRecordHeader(rec.opMode, rec.bpe, rec.flags, rec.paletteLen, rec.longCount)) {
+            throw new IllegalArgumentException(
+                "Invalid SectionRecord header: opMode=" + rec.opMode
+                    + " bpe=" + rec.bpe + " flags=0x" + Integer.toHexString(rec.flags)
+                    + " paletteLen=" + rec.paletteLen + " longCount=" + rec.longCount
+            );
+        }
+        switch (rec.opMode) {
+            case OP_UNLOAD_SECTION:
+            case OP_UNLOAD_COLUMN:
+                Arrays.fill(outStates4096, 0, SECTION_VOLUME, 0);
+                return 0;
+            case OP_UNIFORM: {
+                if (rec.palette == null || rec.palette.length < 1) {
+                    throw new IllegalArgumentException("OP_UNIFORM palette array missing");
+                }
+                int st = rec.palette[0] & MAX_U16;
+                Arrays.fill(outStates4096, 0, SECTION_VOLUME, st);
+                return st == 0 ? 0 : SECTION_VOLUME;
+            }
+            case OP_UNIFORM_U32: {
+                if (rec.paletteU32 == null || rec.paletteU32.length < 1) {
+                    throw new IllegalArgumentException("OP_UNIFORM_U32 paletteU32 array missing");
+                }
+                int st = rec.paletteU32[0];
+                Arrays.fill(outStates4096, 0, SECTION_VOLUME, st);
+                return st == 0 ? 0 : SECTION_VOLUME;
+            }
+            case OP_INDIRECT_PALETTED:
+            case OP_INDIRECT_PALETTED_U32: {
+                boolean wide = rec.opMode == OP_INDIRECT_PALETTED_U32;
+                int palLen = rec.paletteLen;
+                short[] pal = rec.palette;
+                int[] pal32 = rec.paletteU32;
+                if (wide) {
+                    if (pal32 == null || pal32.length < palLen) {
+                        throw new IllegalArgumentException("OP_INDIRECT_PALETTED_U32 paletteU32 shorter than paletteLen");
+                    }
+                } else if (pal == null || pal.length < palLen) {
+                    throw new IllegalArgumentException("OP_INDIRECT_PALETTED palette shorter than paletteLen");
+                }
+                if (rec.longs == null || rec.longs.length < rec.longCount) {
+                    throw new IllegalArgumentException("Indirect paletted longs shorter than longCount");
+                }
+                int bpe = rec.bpe;
+                int epl = 64 / bpe;
+                long mask = (1L << bpe) - 1L;
+                long[] words = rec.longs;
+                int fullLongs = SECTION_VOLUME / epl;
+                int rem = SECTION_VOLUME - fullLongs * epl;
+                int idx = 0;
+                int nonAir = 0;
+                for (int wi = 0; wi < fullLongs; wi++) {
+                    long word = words[wi];
+                    for (int lane = 0; lane < epl; lane++) {
+                        int pi = (int) (word & mask);
+                        int st = pi < palLen ? (wide ? pal32[pi] : (pal[pi] & MAX_U16)) : 0;
+                        outStates4096[idx++] = st;
+                        if (st != 0) {
+                            nonAir++;
+                        }
+                        word >>>= bpe;
+                    }
+                }
+                if (rem > 0) {
+                    long tail = words[fullLongs];
+                    for (int lane = 0; lane < rem; lane++) {
+                        int pi = (int) (tail & mask);
+                        int st = pi < palLen ? (wide ? pal32[pi] : (pal[pi] & MAX_U16)) : 0;
+                        outStates4096[idx++] = st;
+                        if (st != 0) {
+                            nonAir++;
+                        }
+                        tail >>>= bpe;
+                    }
+                }
+                return nonAir;
+            }
+            case OP_DIRECT_GLOBAL: {
+                if (rec.longs == null || rec.longs.length < rec.longCount) {
+                    throw new IllegalArgumentException("OP_DIRECT_GLOBAL longs shorter than longCount");
+                }
+                int bpe = rec.bpe;
+                int epl = 64 / bpe;
+                long mask = (1L << bpe) - 1L;
+                long[] words = rec.longs;
+                int fullLongs = SECTION_VOLUME / epl;
+                int rem = SECTION_VOLUME - fullLongs * epl;
+                int idx = 0;
+                int nonAir = 0;
+                for (int wi = 0; wi < fullLongs; wi++) {
+                    long word = words[wi];
+                    for (int lane = 0; lane < epl; lane++) {
+                        int st = (int) (word & mask);
+                        outStates4096[idx++] = st;
+                        if (st != 0) {
+                            nonAir++;
+                        }
+                        word >>>= bpe;
+                    }
+                }
+                if (rem > 0) {
+                    long tail = words[fullLongs];
+                    for (int lane = 0; lane < rem; lane++) {
+                        int st = (int) (tail & mask);
+                        outStates4096[idx++] = st;
+                        if (st != 0) {
+                            nonAir++;
+                        }
+                        tail >>>= bpe;
+                    }
+                }
+                return nonAir;
+            }
+            case OP_LEGACY_1710_SPLIT: {
+                boolean hasMsb = rec.hasLegacyMsb();
+                if (rec.legacyLsb == null || rec.legacyLsb.length < LEGACY_LSB_BYTES) {
+                    throw new IllegalArgumentException("OP_LEGACY_1710_SPLIT legacyLsb missing or short");
+                }
+                if (hasMsb && (rec.legacyMsb == null || rec.legacyMsb.length < LEGACY_MSB_BYTES)) {
+                    throw new IllegalArgumentException("OP_LEGACY_1710_SPLIT legacyMsb missing or short");
+                }
+                if (rec.legacyMeta == null || rec.legacyMeta.length < LEGACY_META_BYTES) {
+                    throw new IllegalArgumentException("OP_LEGACY_1710_SPLIT legacyMeta missing or short");
+                }
+                byte[] lsb = rec.legacyLsb;
+                byte[] msb = hasMsb ? rec.legacyMsb : null;
+                byte[] meta = rec.legacyMeta;
+                int nonAir = 0;
+                for (int pair = 0; pair < LEGACY_META_BYTES; pair++) {
+                    int i0 = pair << 1;
+                    int lsb0 = lsb[i0] & 0xFF;
+                    int lsb1 = lsb[i0 + 1] & 0xFF;
+                    int msbB = msb != null ? (msb[pair] & 0xFF) : 0;
+                    int metaB = meta[pair] & 0xFF;
+                    int s0 = ((msbB & 0x0F) << 12) | (lsb0 << 4) | (metaB & 0x0F);
+                    int s1 = (((msbB >>> 4) & 0x0F) << 12) | (lsb1 << 4) | ((metaB >>> 4) & 0x0F);
                     outStates4096[i0] = s0;
                     outStates4096[i0 + 1] = s1;
                     if (s0 != 0) {
@@ -1994,6 +2569,7 @@ public final class ChunkIngestBridge {
         int bpe,
         int flags,
         short[] palette,
+        int[] paletteU32,
         int paletteLen,
         boolean useInlineUniform,
         long[] longs,
@@ -2021,8 +2597,28 @@ public final class ChunkIngestBridge {
                     + " paletteLen=" + paletteLen + " longCount=" + longCount
             );
         }
-        if (paletteLen > 0 && !useInlineUniform && (palette == null || palette.length < paletteLen)) {
-            throw new IllegalArgumentException("palette array is null or shorter than paletteLen=" + paletteLen);
+        if (paletteLen > 0 && !useInlineUniform) {
+            if (isU32PaletteOp(opMode)) {
+                if (paletteU32 == null || paletteU32.length < paletteLen) {
+                    throw new IllegalArgumentException(
+                        "u32 palette array is null or shorter than paletteLen=" + paletteLen
+                    );
+                }
+            } else if (paletteU32 != null) {
+                if (paletteU32.length < paletteLen) {
+                    throw new IllegalArgumentException("palette array is shorter than paletteLen=" + paletteLen);
+                }
+                for (int i = 0; i < paletteLen; i++) {
+                    if ((paletteU32[i] & ~MAX_U16) != 0) {
+                        throw new IllegalArgumentException(
+                            "palette[" + i + "] exceeds u16 for opMode=" + opMode + ": "
+                                + Integer.toUnsignedString(paletteU32[i])
+                        );
+                    }
+                }
+            } else if (palette == null || palette.length < paletteLen) {
+                throw new IllegalArgumentException("palette array is null or shorter than paletteLen=" + paletteLen);
+            }
         }
         if (longCount > 0 && (longs == null || longs.length < longCount)) {
             throw new IllegalArgumentException("longs array is null or shorter than longCount=" + longCount);
@@ -2044,11 +2640,13 @@ public final class ChunkIngestBridge {
         }
         switch (opMode) {
             case OP_UNIFORM:
+            case OP_UNIFORM_U32:
                 return (flags & FLAG_LEGACY_HAS_MSB) == 0
                     && bpe == 0
                     && paletteLen == 1
                     && longCount == 0;
             case OP_INDIRECT_PALETTED:
+            case OP_INDIRECT_PALETTED_U32:
                 return (flags & FLAG_LEGACY_HAS_MSB) == 0
                     && bpe >= 1
                     && bpe <= MAX_INDIRECT_BPE

@@ -162,13 +162,19 @@ test "ring cursor offsets match HostAbi.java" {
 }
 
 test "SimpleBitStorage word count is ceil(4096 / floor(64 / bpe)) for every bpe" {
-    let words: [u16; 18] = [
+    let words: [u16; 34] = [
         0u16, 64u16, 128u16, 196u16, 256u16, 342u16, 410u16, 456u16, 512u16,
-        586u16, 683u16, 820u16, 820u16, 1024u16, 1024u16, 1024u16, 1024u16, 0u16,
+        586u16, 683u16, 820u16, 820u16, 1024u16, 1024u16, 1024u16, 1024u16,
+        1366u16, 1366u16, 1366u16, 1366u16, 1366u16,
+        2048u16, 2048u16, 2048u16, 2048u16, 2048u16, 2048u16, 2048u16, 2048u16, 2048u16, 2048u16, 2048u16,
+        0u16,
     ]
-    for bpe in 0..18u64 {
+    for bpe in 0..34u64 {
         assert ingest_simple_bit_storage_longs(bpe.to_u8()) == words[bpe]
     }
+    assert INGEST_MAX_DIRECT_BPE == 32u8
+    assert INGEST_MAX_LONG_COUNT == 2048u16
+    assert INGEST_MAX_RECORD_BYTES == 20768u64
 }
 
 test "uniform and unload records replace the whole interior and leave the halo alone" {
@@ -380,7 +386,7 @@ test "header fields that do not fit the op mode are rejected with the matching e
         (INGEST_OP_INDIRECT_PALETTED, 4u8, 0u16, 5u16, 257u16, .InvalidLongCount),
         (INGEST_OP_DIRECT_GLOBAL, 16u8, msb, 0u16, 1024u16, .InvalidFlags),
         (INGEST_OP_DIRECT_GLOBAL, 8u8, 0u16, 0u16, 512u16, .InvalidBpe),
-        (INGEST_OP_DIRECT_GLOBAL, 17u8, 0u16, 0u16, 0u16, .InvalidBpe),
+        (INGEST_OP_DIRECT_GLOBAL, 33u8, 0u16, 0u16, 0u16, .InvalidBpe),
         (INGEST_OP_DIRECT_GLOBAL, 16u8, 0u16, 1u16, 1024u16, .InvalidPaletteLen),
         (INGEST_OP_DIRECT_GLOBAL, 16u8, 0u16, 0u16, 512u16, .InvalidLongCount),
         (INGEST_OP_LEGACY_1710_SPLIT, 12u8, 0u16, 0u16, 0u16, .InvalidBpe),
@@ -755,4 +761,153 @@ test "decoding every op mode and popping the ring never allocate" {
     let biomes: [u32; 64] = [0u32; 64]
     let ring: Vec<u8> = ring_with_cursors(128u64, 0u64, 0u64)
     assert decode_and_pop_without_allocating(mut ring.view_of_mut(), records, mut pad, mut biomes) == 16u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_u32_without_allocating(
+    rec: [u8],
+    mut states: [u32],
+    mut sky: [u8],
+    mut blk: [u8],
+    mut biomes: [u32],
+) -> Result<ChunkIngestRecord, IngestError> {
+    ingest_decode_into_u32(rec, mut states, mut sky, mut blk, mut biomes)
+}
+
+test "u32 uniform, indirect palette, and direct bpe 17..32 decode losslessly and fail closed on u16 PaddedSection" {
+    let msb: u16 = INGEST_FLAG_LEGACY_HAS_MSB
+    let bad_wide: [(u8, u8, u16, u16, u16, IngestError); 12] = [
+        (INGEST_OP_UNIFORM_U32, 0u8, msb, 1u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNIFORM_U32, 1u8, 0u16, 1u16, 0u16, .InvalidBpe),
+        (INGEST_OP_UNIFORM_U32, 0u8, 0u16, 0u16, 0u16, .InvalidPaletteLen),
+        (INGEST_OP_UNIFORM_U32, 0u8, 0u16, 2u16, 0u16, .InvalidPaletteLen),
+        (INGEST_OP_UNIFORM_U32, 0u8, 0u16, 1u16, 1u16, .InvalidLongCount),
+        (INGEST_OP_INDIRECT_PALETTED_U32, 4u8, msb, 5u16, 256u16, .InvalidFlags),
+        (INGEST_OP_INDIRECT_PALETTED_U32, 0u8, 0u16, 1u16, 0u16, .InvalidBpe),
+        (INGEST_OP_INDIRECT_PALETTED_U32, 9u8, 0u16, 256u16, 586u16, .InvalidBpe),
+        (INGEST_OP_INDIRECT_PALETTED_U32, 4u8, 0u16, 0u16, 256u16, .InvalidPaletteLen),
+        (INGEST_OP_INDIRECT_PALETTED_U32, 1u8, 0u16, 3u16, 64u16, .InvalidPaletteLen),
+        (INGEST_OP_INDIRECT_PALETTED_U32, 4u8, 0u16, 5u16, 255u16, .InvalidLongCount),
+        (INGEST_OP_DIRECT_GLOBAL, 17u8, 0u16, 0u16, 1024u16, .InvalidLongCount),
+    ]
+    for c in bad_wide {
+        assert ingest_expected_bytes(c.0, c.1, c.2, c.3, c.4) == .Err(c.5)
+    }
+    let extras: u16 = INGEST_FLAG_HAS_SKY_ARRAY | INGEST_FLAG_HAS_BLOCK_ARRAY | INGEST_FLAG_HAS_BIOMES_64
+    assert ingest_expected_bytes(INGEST_OP_UNIFORM_U32, 0u8, 0u16, 1u16, 0u16) == .Ok(40u64)
+    assert ingest_expected_bytes(INGEST_OP_INDIRECT_PALETTED_U32, 4u8, 0u16, 5u16, 256u16) == .Ok(32u64 + 24u64 + 2048u64)
+    assert ingest_expected_bytes(INGEST_OP_INDIRECT_PALETTED_U32, 4u8, 0u16, 4u16, 256u16) == .Ok(32u64 + 16u64 + 2048u64)
+    assert ingest_expected_bytes(INGEST_OP_DIRECT_GLOBAL, 17u8, 0u16, 0u16, 1366u16) == .Ok(32u64 + 1366u64 * 8u64)
+    assert ingest_expected_bytes(INGEST_OP_DIRECT_GLOBAL, 32u8, extras, 0u16, 2048u16) == .Ok(INGEST_MAX_RECORD_BYTES)
+
+    let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let blk: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let biomes: [u32; 64] = [0xDEAD_BEEFu32; 64]
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill(mut pad, 0x1234u16, 5u8, 6u8)
+
+    // 1. UNIFORM_U32 (67088) decodes losslessly in u32 and fails closed atomically on PaddedSection.
+    let uni_flags: u16 = (13u16 << INGEST_FLAG_SKY_FILL_SHIFT) | (4u16 << INGEST_FLAG_BLOCK_FILL_SHIFT)
+    let uni_rec: Vec<u8> = blank_record(ChunkIngestRecord {
+        total_bytes: 40u32, op_mode: INGEST_OP_UNIFORM_U32, flags: uni_flags, generation: 11u32, ..uniform_header()
+    })
+    assert prim.write_u32_le(mut uni_rec.view_of_mut(), 32u64, 67088u32)
+    let .Ok(uh) = decode_u32_without_allocating(
+        uni_rec.view_of(), mut states.view_of_mut(), mut sky.view_of_mut(), mut blk.view_of_mut(), mut biomes,
+    ) else { assert false; return }
+    assert uh.is_uniform() && uh.has_u32_palette() && !uh.is_unload()
+    assert states[0u64] == 67088u32 && states[4095u64] == 67088u32
+    assert sky[0u64] == 0xDDu8 && blk[2047u64] == 0x44u8
+    assert ingest_decode_into_padded(uni_rec.view_of(), mut pad, mut biomes) == .Err(.StateIdOverflow)
+    assert_interior_filled(pad, 0x1234u16, 5u8, 6u8)
+
+    // UNIFORM_U32 holding a value <= 65535 still decodes cleanly into PaddedSection.
+    let uni_small: Vec<u8> = uni_rec.clone()
+    assert prim.write_u32_le(mut uni_small.view_of_mut(), 32u64, 65535u32)
+    assert ingest_decode_into_padded(uni_small.view_of(), mut pad, mut biomes) is .Ok(_)
+    assert_interior_filled(pad, 65535u16, 4u8, 13u8)
+    padded_section_fill(mut pad, 0x1234u16, 5u8, 6u8)
+
+    // 2. INDIRECT_PALETTED_U32 (bpe=4, odd palette_len=5 -> 24 B padded) with OOB idx -> 0 and full extras.
+    let ind_tot: u32 = (32u64 + 24u64 + 256u64 * 8u64 + 2048u64 + 2048u64 + 256u64).to_u32()
+    let ind_rec: Vec<u8> = blank_record(ChunkIngestRecord {
+        total_bytes: ind_tot, op_mode: INGEST_OP_INDIRECT_PALETTED_U32, bpe: 4u8, flags: extras,
+        palette_len: 5u16, long_count: 256u16, generation: 12u32, ..uniform_header()
+    })
+    let pal5: [u32; 5] = [0u32, 65536u32, 70000u32, 131072u32, 0xFFFF_FFFEu32]
+    for pi in 0..5u64 {
+        assert prim.write_u32_le(mut ind_rec.view_of_mut(), 32u64 + pi * 4u64, pal5[pi])
+    }
+    // Voxels 0..5: indices 0, 1, 2, 3, 4, 7 (OOB -> 0).
+    assert prim.write_u64_le(mut ind_rec.view_of_mut(), 56u64, 0x0000_0000_0074_3210u64)
+    let ind_sky_off: u64 = 56u64 + 2048u64
+    let ind_blk_off: u64 = ind_sky_off + 2048u64
+    let ind_bio_off: u64 = ind_blk_off + 2048u64
+    ind_rec[ind_sky_off] = 0xABu8
+    ind_rec[ind_blk_off + 2047u64] = 0xCDu8
+    assert prim.write_u32_le(mut ind_rec.view_of_mut(), ind_bio_off + 63u64 * 4u64, 0x1234_5678u32)
+    let .Ok(ih) = decode_u32_without_allocating(
+        ind_rec.view_of(), mut states.view_of_mut(), mut sky.view_of_mut(), mut blk.view_of_mut(), mut biomes,
+    ) else { assert false; return }
+    assert ih.has_u32_palette() && !ih.is_uniform()
+    assert states[0u64] == 0u32
+    assert states[1u64] == 65536u32
+    assert states[2u64] == 70000u32
+    assert states[3u64] == 131072u32
+    assert states[4u64] == 0xFFFF_FFFEu32
+    assert states[5u64] == 0u32
+    assert sky[0u64] == 0xABu8 && blk[2047u64] == 0xCDu8 && biomes[63u64] == 0x1234_5678u32
+    biomes[0u64] = 0xCAFE_0001u32
+    assert ingest_decode_into_padded(ind_rec.view_of(), mut pad, mut biomes) == .Err(.StateIdOverflow)
+    assert_interior_filled(pad, 0x1234u16, 5u8, 6u8)
+    assert biomes[0u64] == 0xCAFE_0001u32
+
+    // 3. DIRECT_GLOBAL across bpe = 17, 18, 21, 22, 32 (including tail voxel 4095 and max 20,768 B record).
+    let bpes: [u8; 5] = [17u8, 18u8, 21u8, 22u8, 32u8]
+    for bpe in bpes {
+        let lc: u16 = ingest_simple_bit_storage_longs(bpe)
+        let fl: u16 = if bpe == 32u8 { extras } else { 0u16 }
+        let .Ok(tot) = ingest_expected_bytes(INGEST_OP_DIRECT_GLOBAL, bpe, fl, 0u16, lc) else { assert false; return }
+        let drec: Vec<u8> = blank_record(ChunkIngestRecord {
+            total_bytes: tot.to_u32(), op_mode: INGEST_OP_DIRECT_GLOBAL, bpe: bpe, flags: fl,
+            palette_len: 0u16, long_count: lc, generation: 20u32 + bpe.to_u32(), ..uniform_header()
+        })
+        let bu: u64 = bpe.to_u64()
+        let epl: u64 = 64u64 / bu
+        let mask: u64 = (1u64 << bu) - 1u64
+        let v0: u64 = 65536u64 & mask
+        let v1: u64 = if bpe >= 18u8 { 131072u64 } else { 70000u64 }
+        let vlast: u64 = if bpe == 32u8 { 0xFFFF_FFFEu64 } else { mask }
+        assert prim.write_u64_le(mut drec.view_of_mut(), 32u64, v0 | (v1 << bu))
+        let last_wi: u64 = 4095u64 / epl
+        let last_lane: u64 = 4095u64 - last_wi * epl
+        assert prim.write_u64_le(mut drec.view_of_mut(), 32u64 + last_wi * 8u64, vlast << (last_lane * bu))
+        assert decode_u32_without_allocating(
+            drec.view_of(), mut states.view_of_mut(), mut sky.view_of_mut(), mut blk.view_of_mut(), mut biomes,
+        ) is .Ok(_)
+        assert states[0u64] == v0.to_u32()
+        assert states[1u64] == v1.to_u32()
+        assert states[4095u64] == vlast.to_u32()
+        // Tail-only overflow also fails closed without mutating PaddedSection.
+        assert prim.write_u64_le(mut drec.view_of_mut(), 32u64, 1u64)
+        assert ingest_decode_into_padded(drec.view_of(), mut pad, mut biomes) == .Err(.StateIdOverflow)
+        assert_interior_filled(pad, 0x1234u16, 5u8, 6u8)
+    }
+
+    // 4. Undersized destination buffers and unload zeroing on ingest_decode_into_u32.
+    let short_st: [u32; 4] = [9u32; 4]
+    let short_lt: [u8; 4] = [9u8; 4]
+    let empty_lt: [u8; 0] = []
+    let empty_lt2: [u8; 0] = []
+    let empty_bio: [u32; 0] = []
+    assert ingest_decode_into_u32(uni_rec.view_of(), mut short_st, mut empty_lt, mut empty_lt2, mut empty_bio) == .Err(.InvalidDestination)
+    assert ingest_decode_into_u32(uni_rec.view_of(), mut states.view_of_mut(), mut short_lt, mut empty_lt2, mut empty_bio) == .Err(.InvalidDestination)
+    let short_bio: [u32; 8] = [1u32; 8]
+    assert ingest_decode_into_u32(ind_rec.view_of(), mut states.view_of_mut(), mut empty_lt, mut empty_lt2, mut short_bio) == .Err(.BiomesBufferTooSmall)
+    let unl: Vec<u8> = unload_record(INGEST_OP_UNLOAD_SECTION, 99u32)
+    assert decode_u32_without_allocating(
+        unl.view_of(), mut states.view_of_mut(), mut sky.view_of_mut(), mut blk.view_of_mut(), mut biomes,
+    ) is .Ok(_)
+    assert states[0u64] == 0u32 && states[4095u64] == 0u32 && sky[0u64] == 0u8 && blk[2047u64] == 0u8
 }

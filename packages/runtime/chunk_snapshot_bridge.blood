@@ -623,7 +623,7 @@ priv fn drain_chunk_ingest_ring_tracked(
         return 0u32
     }
     let queue_terrain: bool = forward_terrain && rt_gl_aux_terrain_ingest_ready()
-    let rec_buf: [u8; 16384] = [0u8; 16384]
+    let rec_buf: [u8; 20768] = [0u8; 20768]
     let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
     let pal_indices: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)

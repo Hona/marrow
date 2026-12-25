@@ -331,12 +331,14 @@ priv fn rt_terrain_pending_count() -> u64 needs { RtC } {
 
 priv const ING_HDR_BYTES: u64 = 32u64
 priv const ING_WRAP_MARKER: u32 = 0xFFFF_FFFFu32
-priv const ING_MAX_REC_BYTES: u64 = 16_384u64
+priv const ING_MAX_REC_BYTES: u64 = 20_768u64
 priv const ING_MAX_RING_CAP: u64 = 1u64 << 30u64
 priv const ING_OP_UNIFORM: u8 = 0u8
 priv const ING_OP_INDIRECT: u8 = 1u8
 priv const ING_OP_DIRECT: u8 = 2u8
 priv const ING_OP_LEGACY_1710: u8 = 3u8
+priv const ING_OP_UNIFORM_U32: u8 = 4u8
+priv const ING_OP_INDIRECT_U32: u8 = 5u8
 priv const ING_OP_UNLOAD_COL: u8 = 0xFEu8
 priv const ING_OP_UNLOAD_SEC: u8 = 0xFFu8
 priv const ING_FLAG_PLAYER_EDIT: u16 = 1u16 << 0u16
@@ -355,7 +357,7 @@ priv fn ing_align8(n: u64) -> u64 {
 }
 
 priv fn ing_bit_storage_longs(bpe: u8) -> u16 {
-    if bpe == 0u8 || bpe > 16u8 {
+    if bpe == 0u8 || bpe > 32u8 {
         return 0u16
     }
     let epl: u64 = 64u64 / bpe.to_u64()
@@ -373,12 +375,12 @@ priv fn ing_expected_record_len(op_mode: u8, bpe: u8, flags: u16, pal_len: u16, 
         return ING_HDR_BYTES
     }
     let body: u64 = 0u64
-    if op_mode == ING_OP_UNIFORM {
+    if op_mode == ING_OP_UNIFORM || op_mode == ING_OP_UNIFORM_U32 {
         if (flags & ING_FLAG_LEGACY_MSB) != 0u16 || bpe != 0u8 || pal_len != 1u16 || long_cnt != 0u16 {
             return 0u64
         }
         body = 8u64
-    } else if op_mode == ING_OP_INDIRECT {
+    } else if op_mode == ING_OP_INDIRECT || op_mode == ING_OP_INDIRECT_U32 {
         if (flags & ING_FLAG_LEGACY_MSB) != 0u16 || bpe == 0u8 || bpe > 8u8 {
             return 0u64
         }
@@ -389,9 +391,10 @@ priv fn ing_expected_record_len(op_mode: u8, bpe: u8, flags: u16, pal_len: u16, 
         if long_cnt != ing_bit_storage_longs(bpe) {
             return 0u64
         }
-        body = ing_align8(pal_len.to_u64() * 2u64) + long_cnt.to_u64() * 8u64
+        let entry_bytes: u64 = if op_mode == ING_OP_INDIRECT_U32 { 4u64 } else { 2u64 }
+        body = ing_align8(pal_len.to_u64() * entry_bytes) + long_cnt.to_u64() * 8u64
     } else if op_mode == ING_OP_DIRECT {
-        if (flags & ING_FLAG_LEGACY_MSB) != 0u16 || bpe < 9u8 || bpe > 16u8 || pal_len != 0u16 {
+        if (flags & ING_FLAG_LEGACY_MSB) != 0u16 || bpe < 9u8 || bpe > 32u8 || pal_len != 0u16 {
             return 0u64
         }
         if long_cnt != ing_bit_storage_longs(bpe) {
@@ -680,13 +683,22 @@ priv fn ing_apply_record(
     if op_mode == ING_OP_UNIFORM {
         uni_st = wire.get_u16_le(buf, cur).to_u32()
         cur += 8u64
-    } else if op_mode == ING_OP_INDIRECT {
+    } else if op_mode == ING_OP_UNIFORM_U32 {
+        uni_st = wire.get_u32_le(buf, cur)
+        cur += 8u64
+    } else if op_mode == ING_OP_INDIRECT || op_mode == ING_OP_INDIRECT_U32 {
+        let wide: bool = op_mode == ING_OP_INDIRECT_U32
         let pi: u64 = 0u64
         while pi < pn {
-            lut[pi] = wire.get_u16_le(buf, cur + (pi << 1u64)).to_u32()
+            lut[pi] = if wide {
+                wire.get_u32_le(buf, cur + (pi << 2u64))
+            } else {
+                wire.get_u16_le(buf, cur + (pi << 1u64)).to_u32()
+            }
             pi += 1u64
         }
-        cur += ing_align8(pn * 2u64)
+        let entry_bytes: u64 = if wide { 4u64 } else { 2u64 }
+        cur += ing_align8(pn * entry_bytes)
         let bpe_u: u64 = bpe.to_u64()
         let epl: u64 = 64u64 / bpe_u
         let mask: u64 = (1u64 << bpe_u) - 1u64
@@ -795,7 +807,7 @@ priv fn ing_apply_record(
     }
     let empty_opaque: [u64; 0] = []
     let empty_biomes: [u32; 0] = []
-    let loaded: bool = if op_mode == ING_OP_UNIFORM {
+    let loaded: bool = if op_mode == ING_OP_UNIFORM || op_mode == ING_OP_UNIFORM_U32 {
         if has_biomes {
             world_mirror.load_section_uniform(mut cm, dim, sx, sy, sz, uni_st, blk, sky, biomes, empty_opaque)
         } else {
@@ -849,7 +861,7 @@ priv fn ing_ring_read_next_record(
     head: u64,
     mut tail: u64,
     mut wrapped: bool,
-    mut rec_buf: [u8; 16384],
+    mut rec_buf: [u8; 20768],
 ) -> u64 needs { sys.SysC } {
     while tail < head {
         let avail: u64 = head - tail
@@ -900,7 +912,7 @@ priv fn drain_chunk_ingest_ring_inner(
         return 0u32
     }
     let queue_terrain: bool = forward_terrain && rt_gl_aux_terrain_ingest_ready()
-    let rec_buf: [u8; 16384] = [0u8; 16384]
+    let rec_buf: [u8; 20768] = [0u8; 20768]
     let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
     let pal_indices: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
@@ -967,7 +979,7 @@ pub fn drain_chunk_ingest_ring(
     if !ok {
         return 0u32
     }
-    let rec_buf: [u8; 16384] = [0u8; 16384]
+    let rec_buf: [u8; 20768] = [0u8; 20768]
     let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
     let pal_indices: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)

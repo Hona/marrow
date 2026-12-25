@@ -190,3 +190,73 @@ test "issue_361_encode_column_mcs1_tiers_alternating_light_and_zero_alloc" {
     assert (wire.get_u16_le(hdr_nl, 6u64) & wire.MCS1_FLAG_LIGHT_CORRECT) == 0u16
     assert (wire.get_u16_le(hdr_nl, 6u64) & wire.MCS1_FLAG_FROM_LOADED) != 0u16
 }
+
+test "issue_674_chunk_mirror_preserves_u32_states_across_tiers_and_mcs1" {
+    let cm: ChunkMirror = ChunkMirror.new()
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let empty_u64: [u64; 0] = []
+
+    // Uniform (sy=0): 65536, then set_block promotes to PAL4 with 131072.
+    assert load_section_uniform(mut cm, 0i32, 1i32, 0i32, -1i32, 65536u32, empty_u8, empty_u8, empty_u32, empty_u64)
+    assert get_block(cm, 0i32, 16i32, 0i32, -16i32) == 65536u32
+    ensure_spare_pages(mut cm, 2u64)
+    assert set_block(mut cm, 0i32, 17i32, 0i32, -16i32, 131072u32)
+    assert get_block(cm, 0i32, 16i32, 0i32, -16i32) == 65536u32
+    assert get_block(cm, 0i32, 17i32, 0i32, -16i32) == 131072u32
+
+    // PAL8 (sy=1): 20 distinct states spanning 0, 65536, 67088, 70000, 131072, 0x7FFF_FFFF.
+    let pal20: [u32; 20] = [0u32; 20]
+    let pi: u64 = 0u64
+    while pi < 20u64 {
+        pal20[pi] = 65536u32 + (pi.to_u32() * 1000u32)
+        pi += 1u64
+    }
+    pal20[0u64] = 0u32
+    pal20[1u64] = 65536u32
+    pal20[2u64] = 67088u32
+    pal20[3u64] = 70000u32
+    pal20[4u64] = 131072u32
+    pal20[19u64] = 0x7FFF_FFFFu32
+    let idx: Vec<u8> = Vec.filled<u8>(SECTION_VOL, 0u8)
+    let vi: u64 = 0u64
+    while vi < SECTION_VOL {
+        idx[vi] = (vi % 20u64).to_u8()
+        vi += 1u64
+    }
+    assert load_section_paletted(mut cm, 0i32, 1i32, 1i32, -1i32, pal20, idx.view_of(), empty_u8, empty_u8, empty_u32, empty_u64)
+    assert get_block(cm, 0i32, 17i32, 16i32, -16i32) == 65536u32
+    assert get_block(cm, 0i32, 18i32, 16i32, -16i32) == 67088u32
+    assert get_block(cm, 0i32, 19i32, 16i32, -16i32) == 70000u32
+    assert get_block(cm, 0i32, 20i32, 16i32, -16i32) == 131072u32
+    assert get_block(cm, 0i32, 19i32, 16i32, -15i32) == 0x7FFF_FFFFu32
+
+    // Dense (sy=2): 300 distinct u32 states starting at 65536 plus 0x7FFF_FFFF and 0xFFFF_FFFE.
+    let dense: Vec<u32> = Vec.filled<u32>(SECTION_VOL, 0u32)
+    let di: u64 = 0u64
+    while di < SECTION_VOL {
+        dense[di] = 65536u32 + (di % 300u64).to_u32() * 257u32
+        di += 1u64
+    }
+    dense[4094u64] = 0x7FFF_FFFFu32
+    dense[4095u64] = 0xFFFF_FFFEu32
+    assert load_section(mut cm, 0i32, 1i32, 2i32, -1i32, dense.view_of(), empty_u8, empty_u8, empty_u32, empty_u64)
+    assert get_block(cm, 0i32, 16i32, 32i32, -16i32) == 65536u32
+    assert get_block(cm, 0i32, 30i32, 47i32, -1i32) == 0x7FFF_FFFFu32
+    assert get_block(cm, 0i32, 31i32, 47i32, -1i32) == 0xFFFF_FFFEu32
+
+    let box_out: [u32; 4] = [0u32; 4]
+    assert get_blocks(cm, 0i32, 16i32, 16i32, -16i32, 4u32, 1u32, 1u32, mut box_out) == 4u32
+    assert box_out[0u64] == 0u32 && box_out[1u64] == 65536u32 && box_out[2u64] == 67088u32 && box_out[3u64] == 70000u32
+
+    // Encode MCS1 and verify PAL4 palette header entries hold full u32 values.
+    let probe: [u8; 0] = []
+    let need: i64 = wm_t_encode_zero_alloc(cm, 0i32, 1i32, -1i32, true, true, mut probe)
+    assert need > 16384i64
+    let snap: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    assert wm_t_encode_zero_alloc(cm, 0i32, 1i32, -1i32, true, true, mut snap.view_of_mut()) == need
+    let sv = snap.view_of()
+    assert sv[34u64] == wire.MCS1_MODE_PAL4
+    assert wire.get_u32_le(sv, 40u64) == 65536u32
+    assert wire.get_u32_le(sv, 44u64) == 131072u32
+}

@@ -1765,10 +1765,12 @@ priv fn rt_terrain_decode_light_biomes(
     let flags: u16 = wire.get_u16_le(buf, 6u64)
     let pal_len: u16 = wire.get_u16_le(buf, 24u64)
     let long_cnt: u16 = wire.get_u16_le(buf, 26u64)
-    let body: u64 = if op_mode == ING_OP_UNIFORM {
+    let body: u64 = if op_mode == ING_OP_UNIFORM || op_mode == ING_OP_UNIFORM_U32 {
         8u64
     } else if op_mode == ING_OP_INDIRECT {
         ing_align8(pal_len.to_u64() * 2u64) + long_cnt.to_u64() * 8u64
+    } else if op_mode == ING_OP_INDIRECT_U32 {
+        ing_align8(pal_len.to_u64() * 4u64) + long_cnt.to_u64() * 8u64
     } else if op_mode == ING_OP_DIRECT {
         long_cnt.to_u64() * 8u64
     } else if op_mode == ING_OP_LEGACY_1710 {
@@ -2084,7 +2086,9 @@ priv fn rt_gl_aux_terrain_enqueue_record(buf: [u8]) needs { RtC } {
         return
     }
     if op_mode != ING_OP_UNIFORM
+        && op_mode != ING_OP_UNIFORM_U32
         && op_mode != ING_OP_INDIRECT
+        && op_mode != ING_OP_INDIRECT_U32
         && op_mode != ING_OP_DIRECT
         && op_mode != ING_OP_LEGACY_1710
     {
@@ -2206,7 +2210,12 @@ priv fn rt_gl_aux_terrain_apply_record_to_pipe(
             empty_u16,
             immediate,
         )
-    } else if op_mode == ING_OP_UNIFORM || op_mode == ING_OP_INDIRECT || op_mode == ING_OP_DIRECT {
+    } else if op_mode == ING_OP_UNIFORM
+        || op_mode == ING_OP_UNIFORM_U32
+        || op_mode == ING_OP_INDIRECT
+        || op_mode == ING_OP_INDIRECT_U32
+        || op_mode == ING_OP_DIRECT
+    {
         let has_sky: bool = (flags & ING_FLAG_SKY_ARR) != 0u16
         let has_blk: bool = (flags & ING_FLAG_BLK_ARR) != 0u16
         let has_biomes: bool = (flags & ING_FLAG_BIOMES) != 0u16
@@ -2219,10 +2228,15 @@ priv fn rt_gl_aux_terrain_apply_record_to_pipe(
         let blk_in: [u8] = if has_blk { blk_2048 } else { empty_u8 }
         let sky_in: [u8] = if has_sky { sky_2048 } else { empty_u8 }
         let biome_in: [u32] = if has_biomes { biomes_64 } else { empty_u32 }
-        if op_mode == ING_OP_UNIFORM {
+        if op_mode == ING_OP_UNIFORM || op_mode == ING_OP_UNIFORM_U32 {
             if pal_u16.len() >= 1u64 {
                 let empty_u64: [u64; 0] = []
-                pal_u16[0u64] = wire.get_u16_le(buf, ING_HDR_BYTES)
+                let raw_st: u32 = if op_mode == ING_OP_UNIFORM_U32 {
+                    wire.get_u32_le(buf, ING_HDR_BYTES)
+                } else {
+                    wire.get_u16_le(buf, ING_HDR_BYTES).to_u32()
+                }
+                pal_u16[0u64] = if raw_st > 0xFFFFu32 { 0u16 } else { raw_st.to_u16() }
                 let _gen: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
                     mut tp,
                     dim,
@@ -2241,16 +2255,23 @@ priv fn rt_gl_aux_terrain_apply_record_to_pipe(
                     immediate,
                 )
             }
-        } else if op_mode == ING_OP_INDIRECT {
+        } else if op_mode == ING_OP_INDIRECT || op_mode == ING_OP_INDIRECT_U32 {
             let pn: u64 = pal_len.to_u64()
             let ln: u64 = long_cnt.to_u64()
+            let wide: bool = op_mode == ING_OP_INDIRECT_U32
             if pn <= pal_u16.len() && ln <= data_u64.len() {
                 let pi: u64 = 0u64
                 while pi < pn {
-                    pal_u16[pi] = wire.get_u16_le(buf, ING_HDR_BYTES + (pi << 1u64))
+                    let raw_st: u32 = if wide {
+                        wire.get_u32_le(buf, ING_HDR_BYTES + (pi << 2u64))
+                    } else {
+                        wire.get_u16_le(buf, ING_HDR_BYTES + (pi << 1u64)).to_u32()
+                    }
+                    pal_u16[pi] = if raw_st > 0xFFFFu32 { 0u16 } else { raw_st.to_u16() }
                     pi += 1u64
                 }
-                let data_off: u64 = ING_HDR_BYTES + ing_align8(pn * 2u64)
+                let entry_bytes: u64 = if wide { 4u64 } else { 2u64 }
+                let data_off: u64 = ING_HDR_BYTES + ing_align8(pn * entry_bytes)
                 let wi: u64 = 0u64
                 while wi < ln {
                     data_u64[wi] = wire.get_u64_le(buf, data_off + (wi << 3u64))

@@ -5026,6 +5026,77 @@ public final class Mc264HooksTest {
             ChunkIngestBridge.unpackStates(rec, unpacked);
             check(java.util.Arrays.equals(states, unpacked), "direct states round-trip n=" + n);
         }
+        // SectionEncoder int[] (u32) round-trips: stays compact for <= 65535, widens losslessly for > 65535 (#674).
+        int[] states32 = new int[ChunkIngestBridge.SECTION_VOLUME];
+        int[] unpacked32 = new int[ChunkIngestBridge.SECTION_VOLUME];
+        java.util.Arrays.fill(states32, 0xFFFF);
+        check(enc.encodeAndWriteIfFits(ring, 0, 0, 0, 0, 600, false, states32, 15, 0, null, null, null),
+            "encode int[] compact uniform");
+        check(ChunkIngestBridge.readSection(ring, rec) && rec.opMode == ChunkIngestBridge.OP_UNIFORM,
+            "int[] <=65535 uniform stays OP_UNIFORM");
+        for (int i = 0; i < states32.length; i++) {
+            states32[i] = (i % 5) * 1000;
+        }
+        check(enc.encodeAndWriteIfFits(ring, 0, 0, 0, 0, 601, false, states32, 15, 0, null, null, null),
+            "encode int[] compact indirect");
+        check(ChunkIngestBridge.readSection(ring, rec) && rec.opMode == ChunkIngestBridge.OP_INDIRECT_PALETTED,
+            "int[] <=65535 indirect stays OP_INDIRECT_PALETTED");
+        for (int i = 0; i < states32.length; i++) {
+            states32[i] = i % 260;
+        }
+        check(enc.encodeAndWriteIfFits(ring, 0, 0, 0, 0, 602, false, states32, 15, 0, null, null, null),
+            "encode int[] compact direct");
+        check(ChunkIngestBridge.readSection(ring, rec)
+                && rec.opMode == ChunkIngestBridge.OP_DIRECT_GLOBAL && rec.bpe == 16 && rec.longCount == 1024,
+            "int[] <=65535 direct stays bpe=16");
+
+        for (int st : new int[] { 65536, 67088, 70000, 131072, Integer.MAX_VALUE }) {
+            java.util.Arrays.fill(states32, st);
+            check(enc.encodeAndWriteIfFits(ring, 0, 1, 2, 3, 610, false, states32, 14, 2, null, null, null),
+                "encode u32 uniform st=" + st);
+            check(ChunkIngestBridge.readSection(ring, rec), "read u32 uniform st=" + st);
+            check(rec.opMode == ChunkIngestBridge.OP_UNIFORM_U32 && rec.totalBytes == 40,
+                "u32 uniform op/size st=" + st);
+            check(ChunkIngestBridge.unpackStatesU32(rec, unpacked32) == ChunkIngestBridge.SECTION_VOLUME,
+                "u32 uniform nonAir st=" + st);
+            check(java.util.Arrays.equals(states32, unpacked32), "u32 uniform round-trip st=" + st);
+        }
+
+        for (int n : new int[] { 2, 3, 5, 16, 17, 256 }) {
+            for (int i = 0; i < states32.length; i++) {
+                int p = i % n;
+                states32[i] = p == 0 ? 0 : (p == 1 ? 65536 : (p == 2 ? 70000 : (p == n - 1 ? 131072 : 67088 + p)));
+            }
+            check(enc.encodeAndWriteIfFits(ring, 0, 2, 3, 4, 620 + n, true, states32, 0, 0, sky, blk, biomes),
+                "encode u32 indirect n=" + n);
+            check(ChunkIngestBridge.readSection(ring, rec), "read u32 indirect n=" + n);
+            check(rec.opMode == ChunkIngestBridge.OP_INDIRECT_PALETTED_U32 && rec.paletteLen == n,
+                "u32 indirect op/palLen n=" + n);
+            ChunkIngestBridge.unpackStatesU32(rec, unpacked32);
+            check(java.util.Arrays.equals(states32, unpacked32), "u32 indirect round-trip n=" + n);
+        }
+
+        // Direct global >256 distinct states, with the widest state at index 4095 (after palette overflow break).
+        int[][] directWideCases = {
+            { 65536, 17, 1366 },
+            { 70000, 17, 1366 },
+            { 131072, 18, 1366 },
+            { Integer.MAX_VALUE, 31, 2048 },
+            { 0x8000_0001, 32, 2048 },
+        };
+        for (int[] dc : directWideCases) {
+            for (int i = 0; i < states32.length; i++) {
+                states32[i] = i % 300;
+            }
+            states32[4095] = dc[0];
+            check(enc.encodeAndWriteIfFits(ring, 0, 3, 4, 5, 700 + dc[1], false, states32, 0, 0, sky, blk, biomes),
+                "encode u32 direct max=" + Integer.toUnsignedString(dc[0]));
+            check(ChunkIngestBridge.readSection(ring, rec), "read u32 direct bpe=" + dc[1]);
+            check(rec.opMode == ChunkIngestBridge.OP_DIRECT_GLOBAL && rec.bpe == dc[1] && rec.longCount == dc[2],
+                "u32 direct op/bpe/longs want bpe=" + dc[1] + " got " + rec.bpe + "/" + rec.longCount);
+            ChunkIngestBridge.unpackStatesU32(rec, unpacked32);
+            check(java.util.Arrays.equals(states32, unpacked32), "u32 direct round-trip bpe=" + dc[1]);
+        }
         check(ChunkIngestBridge.dropped(ring) == 0L, "zero drops on encoder round-trips");
 
         // hasSpace wrap-around and full-ring backpressure without incrementing dropped.

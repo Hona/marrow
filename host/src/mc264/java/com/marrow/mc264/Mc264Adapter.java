@@ -813,11 +813,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private long lastDispatchedVisEpoch;
     // Scratch buffers below are only accessed inside chunkIngestQueue.drain (serialized by its drainLock).
     private final ChunkIngestBridge.SectionEncoder chunkEncoder = new ChunkIngestBridge.SectionEncoder();
-    private final short[] chunkStatesScratch = new short[ChunkIngestBridge.SECTION_VOLUME];
+    private final int[] chunkStatesScratch = new int[ChunkIngestBridge.SECTION_VOLUME];
     private final byte[] chunkSkyScratch = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
     private final int[] chunkBiomesScratch = new int[ChunkIngestBridge.BIOME_COUNT];
     private volatile ClientLevel lastClientLevel;
-    private volatile boolean warnedChunkStateOverflow;
     private volatile boolean warnedChunkQueueOverflow;
     private static final int MAX_PENDING_CHUNK_GEN = 8_192;
     private static final int MAX_DEFERRED_CHUNK_GEN_WRITES = 65_536;
@@ -12358,7 +12357,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
 
-        // 3. Block states (global u16 Block.getId, with all isAir() variants mapped to 0 so
+        // 3. Block states (global u32 Block.getId, with all isAir() variants mapped to 0 so
         // cave_air and void_air never act as opaque blockers in WorldRead.raycast or sees_sky).
         boolean ok;
         if (section.hasOnlyAir() && !(hasAnyMarrowAir && section.maybeHas(IS_MARROW_AIR))) {
@@ -12368,9 +12367,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             );
         } else {
             PalettedContainer<BlockState> states = section.getStates();
-            short[] dst = this.chunkStatesScratch;
+            int[] dst = this.chunkStatesScratch;
             BlockState lastState = null;
-            short lastId = 0;
+            int lastId = 0;
             int idx = 0;
             for (int y = 0; y < 16; y++) {
                 for (int z = 0; z < 16; z++) {
@@ -12378,23 +12377,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         BlockState st = states.get(x, y, z);
                         if (st != lastState) {
                             lastState = st;
-                            if (isCollapsedAir(st)) {
-                                lastId = 0;
-                            } else {
-                                int rawId = Block.getId(st);
-                                if (rawId < 0 || rawId > ChunkIngestBridge.MAX_U16) {
-                                    if (!warnedChunkStateOverflow) {
-                                        warnedChunkStateOverflow = true;
-                                        runtime.diagnostics().warn(
-                                            "CHUNK_STATE_ID_OVERFLOW",
-                                            "BlockState ID " + rawId + " exceeds u16 ChunkIngestRing range; encoding as 0"
-                                        );
-                                    }
-                                    lastId = 0;
-                                } else {
-                                    lastId = (short) rawId;
-                                }
-                            }
+                            lastId = isCollapsedAir(st) ? 0 : Math.max(0, Block.getId(st));
                         }
                         dst[idx++] = lastId;
                     }

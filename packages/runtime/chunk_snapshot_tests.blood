@@ -481,3 +481,214 @@ test "issue_361_rt_dispatch_ingest_grace_expiry_world_load_and_shutdown" {
         rt_slot_put<HostBridge>(bh2, move b2)
     }
 }
+
+test "issue_674_chunk_ingest_u32_states_world_read_set_block_and_mcs1" {
+    provide { sys.SysC, RtC } {
+        let cap: u64 = 65536u64
+        let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert ring_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(ring_addr)
+        defer RtC.mrt_free(f_addr)
+        cs361_init_ingest_ring(ring_addr, cap)
+
+        // sy=0: ING_OP_UNIFORM_U32 (65536).
+        let r0: Vec<u8> = Vec.filled<u8>(40u64, 0u8)
+        let b0v = r0.view_of_mut()
+        wire.put_u32_le(mut b0v, 0u64, 40u32)
+        b0v[4u64] = ING_OP_UNIFORM_U32
+        wire.put_u16_le(mut b0v, 6u64, 15u16 << 4u16)
+        wire.put_i32_le(mut b0v, 8u64, 0i32)
+        wire.put_i32_le(mut b0v, 12u64, 2i32)
+        wire.put_i32_le(mut b0v, 16u64, 0i32)
+        wire.put_i32_le(mut b0v, 20u64, -1i32)
+        wire.put_u16_le(mut b0v, 24u64, 1u16)
+        wire.put_u32_le(mut b0v, 28u64, 1u32)
+        wire.put_u32_le(mut b0v, 32u64, 65536u32)
+        assert test_push_ingest_rec(ring_addr, r0.view_of())
+
+        // sy=1: ING_OP_INDIRECT_U32 (bpe=4, odd pal_len=5 -> 24 B padded, OOB idx 6 -> 0, biomes).
+        let l4: u16 = ing_bit_storage_longs(4u8)
+        let t1: u64 = 32u64 + 24u64 + l4.to_u64() * 8u64 + 256u64
+        let r1: Vec<u8> = Vec.filled<u8>(t1, 0u8)
+        let b1v = r1.view_of_mut()
+        wire.put_u32_le(mut b1v, 0u64, t1.to_u32())
+        b1v[4u64] = ING_OP_INDIRECT_U32
+        b1v[5u64] = 4u8
+        wire.put_u16_le(mut b1v, 6u64, ING_FLAG_BIOMES)
+        wire.put_i32_le(mut b1v, 12u64, 2i32)
+        wire.put_i32_le(mut b1v, 16u64, 1i32)
+        wire.put_i32_le(mut b1v, 20u64, -1i32)
+        wire.put_u16_le(mut b1v, 24u64, 5u16)
+        wire.put_u16_le(mut b1v, 26u64, l4)
+        wire.put_u32_le(mut b1v, 28u64, 2u32)
+        let pal5: [u32; 5] = [0u32, 65535u32, 65536u32, 67088u32, 131072u32]
+        let pi: u64 = 0u64
+        while pi < 5u64 {
+            wire.put_u32_le(mut b1v, 32u64 + pi * 4u64, pal5[pi])
+            pi += 1u64
+        }
+        wire.put_u64_le(mut b1v, 56u64, 0x0000_0000_0064_3210u64)
+        let bio1_off: u64 = 56u64 + l4.to_u64() * 8u64
+        wire.put_u32_le(mut b1v, bio1_off, 77u32)
+        assert test_push_ingest_rec(ring_addr, r1.view_of())
+
+        // sy=2: ING_OP_INDIRECT_U32 (bpe=2, pal_len=3 -> 16 B padded, no OOB -> paletted fast path).
+        let l2: u16 = ing_bit_storage_longs(2u8)
+        let t2: u64 = 32u64 + 16u64 + l2.to_u64() * 8u64
+        let r2: Vec<u8> = Vec.filled<u8>(t2, 0u8)
+        let b2v = r2.view_of_mut()
+        wire.put_u32_le(mut b2v, 0u64, t2.to_u32())
+        b2v[4u64] = ING_OP_INDIRECT_U32
+        b2v[5u64] = 2u8
+        wire.put_i32_le(mut b2v, 12u64, 2i32)
+        wire.put_i32_le(mut b2v, 16u64, 2i32)
+        wire.put_i32_le(mut b2v, 20u64, -1i32)
+        wire.put_u16_le(mut b2v, 24u64, 3u16)
+        wire.put_u16_le(mut b2v, 26u64, l2)
+        wire.put_u32_le(mut b2v, 28u64, 3u32)
+        wire.put_u32_le(mut b2v, 32u64, 0u32)
+        wire.put_u32_le(mut b2v, 36u64, 70000u32)
+        wire.put_u32_le(mut b2v, 40u64, 131072u32)
+        // voxel 0 = 0, voxel 1 = 1 (70000), voxel 2 = 2 (131072).
+        wire.put_u64_le(mut b2v, 48u64, (1u64 << 2u64) | (2u64 << 4u64))
+        assert test_push_ingest_rec(ring_addr, r2.view_of())
+
+        // sy=3: ING_OP_DIRECT (bpe=17, 1366 longs, epl=3, tail voxel 4095 at word 1365 lane 0).
+        let l17: u16 = ing_bit_storage_longs(17u8)
+        assert l17 == 1366u16
+        let t3: u64 = 32u64 + l17.to_u64() * 8u64
+        let r3: Vec<u8> = Vec.filled<u8>(t3, 0u8)
+        let b3v = r3.view_of_mut()
+        wire.put_u32_le(mut b3v, 0u64, t3.to_u32())
+        b3v[4u64] = ING_OP_DIRECT
+        b3v[5u64] = 17u8
+        wire.put_i32_le(mut b3v, 12u64, 2i32)
+        wire.put_i32_le(mut b3v, 16u64, 3i32)
+        wire.put_i32_le(mut b3v, 20u64, -1i32)
+        wire.put_u16_le(mut b3v, 26u64, l17)
+        wire.put_u32_le(mut b3v, 28u64, 4u32)
+        wire.put_u64_le(mut b3v, 32u64, 65536u64 | (67088u64 << 17u64) | (70000u64 << 34u64))
+        wire.put_u64_le(mut b3v, 32u64 + 1365u64 * 8u64, 131071u64)
+        assert test_push_ingest_rec(ring_addr, r3.view_of())
+
+        // sy=4: ING_OP_DIRECT (bpe=32, 2048 longs + sky + blk + biomes = exact ING_MAX_REC_BYTES 20,768 B, >256 distinct).
+        let l32: u16 = ing_bit_storage_longs(32u8)
+        assert l32 == 2048u16
+        let t4: u64 = 32u64 + l32.to_u64() * 8u64 + 2048u64 + 2048u64 + 256u64
+        assert t4 == ING_MAX_REC_BYTES && t4 == 20768u64
+        let r4: Vec<u8> = Vec.filled<u8>(t4, 0u8)
+        let b4v = r4.view_of_mut()
+        wire.put_u32_le(mut b4v, 0u64, t4.to_u32())
+        b4v[4u64] = ING_OP_DIRECT
+        b4v[5u64] = 32u8
+        wire.put_u16_le(mut b4v, 6u64, ING_FLAG_SKY_ARR | ING_FLAG_BLK_ARR | ING_FLAG_BIOMES | ING_FLAG_COLUMN_END)
+        wire.put_i32_le(mut b4v, 12u64, 2i32)
+        wire.put_i32_le(mut b4v, 16u64, 4i32)
+        wire.put_i32_le(mut b4v, 20u64, -1i32)
+        wire.put_u16_le(mut b4v, 26u64, l32)
+        wire.put_u32_le(mut b4v, 28u64, 5u32)
+        let wi: u64 = 0u64
+        while wi < 2048u64 {
+            let s0: u64 = 131072u64 + ((wi * 2u64) % 300u64)
+            let s1: u64 = if wi == 2047u64 { 0x7FFF_FFFFu64 } else { 131072u64 + ((wi * 2u64 + 1u64) % 300u64) }
+            wire.put_u64_le(mut b4v, 32u64 + wi * 8u64, s0 | (s1 << 32u64))
+            wi += 1u64
+        }
+        b4v[32u64 + 16384u64] = 0x9Au8
+        b4v[32u64 + 16384u64 + 2048u64] = 0x56u8
+        wire.put_u32_le(mut b4v, 32u64 + 16384u64 + 4096u64, 55u32)
+        assert test_push_ingest_rec(ring_addr, r4.view_of())
+
+        // Drain via tracked ingest path into a live HostBridge and verify WorldRead + WorldWrite + MCS1.
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let br: HostBridge = HostBridge.new()
+        br.frame_addr = f_addr
+        br.world_borrowed = true
+        br.world_mirror.chunks = world_mirror.ChunkMirror.new()
+        let ut: bool = false
+        let no_anchors: [world_mirror.SectionKey; 0] = []
+        let warns: Vec<str> = Vec.new<str>()
+        assert drain_chunk_ingest_ring_tracked(
+            mut br.world_mirror.chunks, mut br.chunk_events, true, ring_addr, 16u32, false, mut ut, no_anchors, 0u64, mut warns,
+        ) == 5u32
+        assert warns.len() == 0u64
+
+        let bh: u64 = rt_slot_new_local<HostBridge>(move br)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        // WorldRead.get_block / get_blocks across all 5 sections (cx=2 -> x=32..47, cz=-1 -> z=-16..-1).
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.get_block(0i32, 32i32, 0i32, -16i32) == 65536u32
+            assert marrow.WorldRead.get_block(0i32, 47i32, 15i32, -1i32) == 65536u32
+            let row: [u32; 6] = [0u32; 6]
+            assert marrow.WorldRead.get_blocks(0i32, 32i32, 16i32, -16i32, 6u32, 1u32, 1u32, mut row) == 6u32
+            assert row[0u64] == 0u32 && row[1u64] == 65535u32 && row[2u64] == 65536u32
+            assert row[3u64] == 67088u32 && row[4u64] == 131072u32 && row[5u64] == 0u32
+            assert marrow.WorldRead.get_block(0i32, 33i32, 32i32, -16i32) == 70000u32
+            assert marrow.WorldRead.get_block(0i32, 34i32, 32i32, -16i32) == 131072u32
+            assert marrow.WorldRead.get_block(0i32, 32i32, 48i32, -16i32) == 65536u32
+            assert marrow.WorldRead.get_block(0i32, 33i32, 48i32, -16i32) == 67088u32
+            assert marrow.WorldRead.get_block(0i32, 34i32, 48i32, -16i32) == 70000u32
+            assert marrow.WorldRead.get_block(0i32, 47i32, 63i32, -1i32) == 131071u32
+            assert marrow.WorldRead.get_block(0i32, 32i32, 64i32, -16i32) == 131072u32
+            assert marrow.WorldRead.get_block(0i32, 47i32, 79i32, -1i32) == 0x7FFF_FFFFu32
+        }
+
+        // WorldWrite.set_block with > 65535 state ID updates the mirrored section cleanly.
+        provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_block(0i32, 33i32, 0i32, -16i32, 200000u32)
+        }
+
+        // MCS1 column snapshot preserves every u32 state, light nibble, and biome.
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.get_block(0i32, 33i32, 0i32, -16i32) == 200000u32
+            let e0: [u8; 0] = []
+            let need: i64 = marrow.WorldRead.chunk_snapshot(0i32, 2i32, -1i32, 0u32, mut e0)
+            assert need > 16384i64
+            let snap: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+            assert marrow.WorldRead.chunk_snapshot(0i32, 2i32, -1i32, 0u32, mut snap.view_of_mut()) == need
+            let .Ok(rd) = marrow.Mcs1Reader.open(snap.view_of()) else { assert false; return }
+            assert rd.header.section_count == 5u16
+            let .Some(s0) = rd.find_section(snap.view_of(), 0i16) else { assert false; return }
+            assert s0.state_at(snap.view_of(), 0u32, 0u32, 0u32) == .Some(65536u32)
+            assert s0.state_at(snap.view_of(), 1u32, 0u32, 0u32) == .Some(200000u32)
+            let .Some(s1) = rd.find_section(snap.view_of(), 1i16) else { assert false; return }
+            assert s1.state_at(snap.view_of(), 3u32, 0u32, 0u32) == .Some(67088u32)
+            assert s1.state_at(snap.view_of(), 4u32, 0u32, 0u32) == .Some(131072u32)
+            assert s1.biome_at(snap.view_of(), 0u32, 0u32, 0u32) == .Some(77u32)
+            let .Some(s2) = rd.find_section(snap.view_of(), 2i16) else { assert false; return }
+            assert s2.state_at(snap.view_of(), 1u32, 0u32, 0u32) == .Some(70000u32)
+            assert s2.state_at(snap.view_of(), 2u32, 0u32, 0u32) == .Some(131072u32)
+            let .Some(s3) = rd.find_section(snap.view_of(), 3i16) else { assert false; return }
+            assert s3.state_at(snap.view_of(), 15u32, 15u32, 15u32) == .Some(131071u32)
+            let .Some(s4) = rd.find_section(snap.view_of(), 4i16) else { assert false; return }
+            assert s4.state_at(snap.view_of(), 0u32, 0u32, 0u32) == .Some(131072u32)
+            assert s4.state_at(snap.view_of(), 15u32, 15u32, 15u32) == .Some(0x7FFF_FFFFu32)
+            assert s4.sky_light_at(snap.view_of(), 0u32, 0u32, 0u32) == 0x0Au8
+            assert s4.block_light_at(snap.view_of(), 1u32, 0u32, 0u32) == 0x05u8
+            assert s4.biome_at(snap.view_of(), 0u32, 0u32, 0u32) == .Some(55u32)
+        }
+
+        // Public drain_chunk_ingest_ring also accepts 20,768 B max record and rejects malformed wide headers.
+        cs361_init_ingest_ring(ring_addr, cap)
+        let cm2: world_mirror.ChunkMirror = world_mirror.ChunkMirror.new()
+        assert test_push_ingest_rec(ring_addr, r4.view_of())
+        assert drain_chunk_ingest_ring(mut cm2, ring_addr, 4u32) == 1u32
+        assert world_mirror.get_block(cm2, 0i32, 47i32, 79i32, -1i32) == 0x7FFF_FFFFu32
+
+        let bad_msb: Vec<u8> = r0.clone()
+        wire.put_u16_le(mut bad_msb.view_of_mut(), 6u64, ING_FLAG_LEGACY_MSB)
+        assert test_push_ingest_rec(ring_addr, bad_msb.view_of())
+        let tail_before: u64 = raw_read_u64(ring_addr + wire.RING_OFF_TAIL)
+        assert drain_chunk_ingest_ring(mut cm2, ring_addr, 4u32) == 0u32
+        assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == tail_before
+
+        assert ing_expected_record_len(ING_OP_DIRECT, 33u8, 0u16, 0u16, 2048u16) == 0u64
+        assert ing_expected_record_len(ING_OP_INDIRECT_U32, 4u8, 0u16, 5u16, 256u16) == 32u64 + 24u64 + 2048u64
+    }
+}
