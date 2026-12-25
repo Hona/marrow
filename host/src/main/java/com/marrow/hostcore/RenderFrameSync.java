@@ -62,7 +62,7 @@ public final class RenderFrameSync {
     public static final float DEFAULT_FOV_SCALE = 1.0f;
     public static final float MIN_FOV_DEG = 1.0f;
     public static final float MAX_FOV_DEG = 179.0f;
-    public static final float MIN_FOV_SCALE = 0.05f;
+    public static final float MIN_FOV_SCALE = 0.01f;
     public static final float MAX_FOV_SCALE = 4.0f;
     public static final float MIN_PITCH_DEG = -90.0f;
     public static final float MAX_PITCH_DEG = 90.0f;

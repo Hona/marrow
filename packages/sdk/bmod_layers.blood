@@ -3129,7 +3129,7 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         bmod_call_void(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_CAMERA, req)
     }
     fn set_fov(scale: f32) {
-        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !fov_scale_valid(scale) {
             return
         }
         let req: [u8; 4] = [0u8; 4]
@@ -3458,6 +3458,30 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
             return rendered_sections_meta_empty()
         }
         decode_rendered_sections_resp(resp.view_of()[0u64..n], mut out)
+    }
+    fn camera_state() -> CameraState {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return camera_state_empty() }
+        let empty: [u8; 0] = []
+        let out: [u8; 16] = [0u8; 16]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_GPU, OP_GPU_CAMERA_STATE, empty, mut out) else {
+            return camera_state_empty()
+        }
+        decode_camera_state(out[0u64..n]) ?? camera_state_empty()
+    }
+    fn set_smooth_camera_override(mode: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }
+        let req: [u8; 1] = [mode]
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_SMOOTH_CAMERA, req)
+    }
+    fn set_hand_hidden(hidden: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let req: [u8; 1] = [if hidden { 1u8 } else { 0u8 }]
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_HAND_HIDDEN, req)
+    }
+    fn set_block_outline_hidden(hidden: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let req: [u8; 1] = [if hidden { 1u8 } else { 0u8 }]
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_BLOCK_OUTLINE_HIDDEN, req)
     }
 }
 

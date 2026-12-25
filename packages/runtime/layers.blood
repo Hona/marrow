@@ -703,15 +703,8 @@ priv layer RuntimeGpu(h: u64): RtGpu needs { sys.SysC } {
         let b_bx33: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx33)
         let b_sl33: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx33)
-        let prev_scale: f32 = b_sl33[0u64].out_fov_scale
-        let valid: bool = std.f32.is_finite(scale) && scale > 0.0f32
-        let changed: bool = scale.to_bits() != prev_scale.to_bits()
-        let non_unit: bool = valid && scale.to_bits() != 1.0f32.to_bits()
-        b_sl33[0u64].out_fov_scale = scale
-        b_sl33[0u64].fov_dirty = true
-        if valid && (changed || non_unit) {
-            b_sl33[0u64].out_flags = b_sl33[0u64].out_flags | wire.OUT_CAMERA_OVERRIDE
-        }
+        let slot: u32 = b_sl33[0u64].sim.active_mod_slot.to_u32()
+        let _ok: bool = rt_cam_set_fov(mut b_sl33[0u64], slot, scale)
     }
     fn set_camera(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
         let b_bx34: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

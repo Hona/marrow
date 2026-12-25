@@ -788,8 +788,13 @@ priv fn mrhi_pack_instance_push(inst: marrow.MeshInstance, eff_flags: u32) -> [u
     wire.put_u32_le(mut out, 84u64, (inst.uv_rect[1u64].to_f32() / 65535.0f32).to_bits())
     wire.put_u32_le(mut out, 88u64, (inst.uv_rect[2u64].to_f32() / 65535.0f32).to_bits())
     wire.put_u32_le(mut out, 92u64, (inst.uv_rect[3u64].to_f32() / 65535.0f32).to_bits())
-    // uvec4 flagsPad: .x = effective MESH_FLAG_* bitmask; .yzw reserved (0).
+    // uvec4 flagsPad: .x = effective MESH_FLAG_* bitmask; .y = packed light_mat[0..3]; .zw reserved (0).
+    let lm: u32 = inst.light_mat[0u64].to_u32()
+        | (inst.light_mat[1u64].to_u32() << 8u32)
+        | (inst.light_mat[2u64].to_u32() << 16u32)
+        | (inst.light_mat[3u64].to_u32() << 24u32)
     wire.put_u32_le(mut out, 96u64, eff_flags)
+    wire.put_u32_le(mut out, 100u64, lm)
     out
 }
 
@@ -901,6 +906,8 @@ priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, fov_deg: f32, 
         if n > 0u64 {
             let vv: Vec<u8> = Vec.with_capacity<u8>(n * 96u64)
             let iv: Vec<u32> = Vec.with_capacity<u32>(n * 6u64)
+            let xv: Vec<u8> = Vec.new<u8>()
+            let xi: Vec<u32> = Vec.new<u32>()
             let si: u64 = 0u64
             while si < n {
                 let sg: marrow.BeamSegment = calls[ci].segments[si]
@@ -924,17 +931,33 @@ priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, fov_deg: f32, 
                         let u: f32 = t + std.f32.max(std.f32.max(2.0f32, math.v3_len(a) * 0.5f32) / len, 0.03125f32)
                         let e: f32 = 1.0f32
                         if u < 0.999f32 && extra > 0u64 { e = u; extra -= 1u64 }
-                        mrhi_put_px_line(mut vv, mut iv, a, math.v3_lerp(p0, p1, e), mrhi_lerp_rgba(sg.rgba_start, sg.rgba_end, t), mrhi_lerp_rgba(sg.rgba_start, sg.rgba_end, e), half, look)
+                        let b_pt: math.V3 = math.v3_lerp(p0, p1, e)
+                        let ca: u32 = mrhi_lerp_rgba(sg.rgba_start, sg.rgba_end, t)
+                        let cb: u32 = mrhi_lerp_rgba(sg.rgba_start, sg.rgba_end, e)
+                        if (sg.uv_flags[0u64] & marrow.BEAM_NO_DEPTH) != 0u16 {
+                            mrhi_put_px_line(mut xv, mut xi, a, b_pt, ca, cb, half, look)
+                        } else {
+                            mrhi_put_px_line(mut vv, mut iv, a, b_pt, ca, cb, half, look)
+                        }
                         t = e
                     }
                 } else {
                     let off: math.V3 = math.v3_scale(side, if sg.width > 0.002f32 { sg.width * 0.5f32 } else { 0.015f32 })
-                    mrhi_put_beam_quad(mut vv, mut iv, p0, p1, off, off, sg.rgba_start, sg.rgba_end)
+                    if (sg.uv_flags[0u64] & marrow.BEAM_NO_DEPTH) != 0u16 {
+                        mrhi_put_beam_quad(mut xv, mut xi, p0, p1, off, off, sg.rgba_start, sg.rgba_end)
+                    } else {
+                        mrhi_put_beam_quad(mut vv, mut iv, p0, p1, off, off, sg.rgba_start, sg.rgba_end)
+                    }
                 }
                 si += 1u64
             }
-            let mat: u32 = if calls[ci].additive { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
-            let _ok: bool = marrow.SimGpuVfxState.push_vfx(mut vfx, mat, 0u32, vv.view_of(), iv.view_of())
+            if !vv.is_empty() {
+                let mat: u32 = if calls[ci].additive { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
+                let _ok: bool = marrow.SimGpuVfxState.push_vfx(mut vfx, mat, 0u32, vv.view_of(), iv.view_of())
+            }
+            if !xv.is_empty() {
+                let _okx: bool = marrow.SimGpuVfxState.push_vfx(mut vfx, marrow.GPU_MAT_VFX_XRAY, 0u32, xv.view_of(), xi.view_of())
+            }
         }
         ci += 1u64
     }
@@ -1597,7 +1620,13 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     mrhi_drain_uploads(mut b_sl3[0u64])
 
     // 2. Fold beams and particles into the single coalesced 24 B VFX stream.
-    let fov: f32 = b_sl3[0u64].fov_deg
+    let base_fov: f32 = b_sl3[0u64].fov_deg
+    let fs: f32 = marrow.fov_scale_clamp(b_sl3[0u64].out_fov_scale)
+    let fov: f32 = if std.f32.is_finite(base_fov) && base_fov > 0.0f32 {
+        std.f32.max(1.0f32, std.f32.min(179.0f32, base_fov * fs))
+    } else {
+        base_fov
+    }
     let look: math.V3 = mrhi_look_dir(b_sl3[0u64].cam_yaw, b_sl3[0u64].cam_pitch)
     let want_cap: u64 = if b_sl3[0u64].mrhi_arena_addr != 0u64 { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
     let extra: u64 = mrhi_split_budget(b_sl3[0u64], want_cap)

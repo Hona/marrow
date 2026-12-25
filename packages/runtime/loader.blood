@@ -5288,10 +5288,7 @@ priv fn svc_dispatch_gpu(
         provide { RuntimeGpu(bh) } { RtGpu.set_camera(active, pos.x, pos.y, pos.z, yaw, pitch) }
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_GPU_SET_FOV {
-        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let .Some(scale) = marrow.decode_f32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
-        provide { RuntimeGpu(bh) } { RtGpu.set_fov(scale) }
-        abi_vtable.SVC_ERR_OK
+        rt_svc_dispatch_gpu_cam(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_GPU_TEX_DESTROY {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(tex_id) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -5632,6 +5629,12 @@ priv fn svc_dispatch_gpu(
         || op == marrow.OP_GPU_RENDERED_SECTIONS
     {
         rt_svc_dispatch_gpu_atmo(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_GPU_CAMERA_STATE
+        || op == marrow.OP_GPU_SET_SMOOTH_CAMERA
+        || op == marrow.OP_GPU_SET_HAND_HIDDEN
+        || op == marrow.OP_GPU_SET_BLOCK_OUTLINE_HIDDEN
+    {
+        rt_svc_dispatch_gpu_cam(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

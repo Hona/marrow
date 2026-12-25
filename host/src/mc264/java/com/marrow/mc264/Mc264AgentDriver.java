@@ -656,6 +656,18 @@ final class Mc264AgentDriver {
         sb.append("],\"gui_scale\":").append(guiScale);
         sb.append(",\"dropped_text_input_chars\":").append(droppedTextInputChars);
         sb.append(",\"synth_queue_len\":").append(queueLen);
+        net.minecraft.client.Camera mainCam = mc.gameRenderer != null ? mc.gameRenderer.mainCamera() : null;
+        sb.append(",\"smooth_camera\":").append(mc.options != null && mc.options.smoothCamera);
+        sb.append(",\"fov_option\":").append(mc.options != null && mc.options.fov() != null ? mc.options.fov().get().intValue() : 70);
+        sb.append(",\"camera_fov_deg\":");
+        Mc264ServerState.appendFinite(sb, (mainCam != null && mainCam.isInitialized()) ? mainCam.getFov() : 0.0);
+        sb.append(",\"fov_scale\":");
+        Mc264ServerState.appendFinite(sb, runtime.renderFrameSync().getFovScale());
+        sb.append(",\"hand_hidden\":").append(Mc264Adapter.shouldHideFirstPersonHand());
+        sb.append(",\"block_outline_hidden\":").append(Mc264Adapter.shouldSuppressBlockOutline());
+        sb.append(",\"camera_type\":");
+        HostCoreRuntime.appendJsonString(sb,
+            (mc.options != null && mc.options.getCameraType() != null) ? mc.options.getCameraType().name() : "FIRST_PERSON");
         sb.append(",\"crosshair\":");
         appendCrosshair(sb, mc);
         sb.append(",\"creative\":");

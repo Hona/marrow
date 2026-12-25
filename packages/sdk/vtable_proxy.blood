@@ -3352,7 +3352,15 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn set_fov(scale: f32) {
-        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.fov_scale = scale })
+        if !fov_scale_valid(scale) {
+            return
+        }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if sim_camera_ctrl_set_fov(mut st.cam_ctrl, slot, scale) {
+                st.fov_scale = sim_camera_ctrl_fov(st.cam_ctrl)
+            }
+        })
     }
     fn tex_destroy(tex_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
@@ -3705,6 +3713,44 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             i += 1u64
         }
         meta
+    }
+    fn camera_state() -> CameraState {
+        std.sync.Shared.with_mutex<SimState, CameraState>(s, |mut st: SimState| -> CameraState {
+            sim_camera_state_snapshot(st)
+        })
+    }
+    fn set_smooth_camera_override(mode: u8) -> bool {
+        if !smooth_camera_mode_valid(mode) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if !sim_camera_ctrl_set_smooth(mut st.cam_ctrl, slot, mode) {
+                return false
+            }
+            st.smooth_camera_override = sim_camera_ctrl_smooth(st.cam_ctrl)
+            true
+        })
+    }
+    fn set_hand_hidden(hidden: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if !sim_camera_ctrl_set_hand_hidden(mut st.cam_ctrl, slot, hidden) {
+                return false
+            }
+            st.hand_hidden = sim_camera_ctrl_hand_hidden(st.cam_ctrl)
+            true
+        })
+    }
+    fn set_block_outline_hidden(hidden: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if !sim_camera_ctrl_set_outline_hidden(mut st.cam_ctrl, slot, hidden) {
+                return false
+            }
+            st.block_outline_hidden = sim_camera_ctrl_outline_hidden(st.cam_ctrl)
+            true
+        })
     }
 
     // --- 7: WorldRead ---

@@ -1194,7 +1194,7 @@ test "mrhi v32 packs 112B push constants with uv_rect and ORed flags and orders 
             let u1: f32 = wire.get_f32_le(buf, p + 88u64)
             let v1: f32 = wire.get_f32_le(buf, p + 92u64)
             let fl: u32 = wire.get_u32_le(buf, p + 96u64)
-            assert wire.get_u32_le(buf, p + 100u64) == 0u32
+            assert wire.get_u32_le(buf, p + 100u64) == 0xFF00_F0F0u32
             assert wire.get_u32_le(buf, p + 104u64) == 0u32
             assert wire.get_u32_le(buf, p + 108u64) == 0u32
             if tx == 10.0f32 {

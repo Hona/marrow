@@ -1720,8 +1720,20 @@ pub struct SimState {
     pub viewport_w: i32
     /// Simulated framebuffer height in pixels (defaults to `1080`).
     pub viewport_h: i32
-    /// Last FOV scale set via `Gpu.set_fov` (defaults to `1.0`).
+    /// Composed FOV scale set via `Gpu.set_fov` (defaults to `1.0`).
     pub fov_scale: f32
+    /// Simulated unscaled camera state returned by `Gpu.camera_state`.
+    pub camera_state: CameraState
+    /// Simulated user `Options.smoothCamera` setting prior to mod overrides.
+    pub user_smooth_camera: bool
+    /// Composed `SMOOTH_CAMERA_*` override mode set via `Gpu.set_smooth_camera_override`.
+    pub smooth_camera_override: u8
+    /// Whether any simulated mod slot currently hides the first-person hand (`Gpu.set_hand_hidden`).
+    pub hand_hidden: bool
+    /// Whether any simulated mod slot currently suppresses the vanilla block outline (`Gpu.set_block_outline_hidden`).
+    pub block_outline_hidden: bool
+    /// Per-slot camera override accumulator backing `SimHost`'s `Gpu` camera controls.
+    pub cam_ctrl: SimCameraCtrl
     /// Whether detached camera override is currently active.
     pub camera_active: bool
     /// Last detached camera world-space position set via `Gpu.set_camera`.
@@ -2401,6 +2413,12 @@ pub fn SimState.new() -> SimState {
         viewport_w: 1920i32
         viewport_h: 1080i32
         fov_scale: 1.0f32
+        camera_state: camera_state_default_sim()
+        user_smooth_camera: false
+        smooth_camera_override: SMOOTH_CAMERA_INHERIT
+        hand_hidden: false
+        block_outline_hidden: false
+        cam_ctrl: sim_camera_ctrl_new()
         camera_active: false
         camera_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         camera_yaw: 0.0f32

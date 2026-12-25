@@ -2524,6 +2524,10 @@ public final class RenderpearlTerrainAccel {
                 applyPortalWarp(proj, player, opts);
             }
         }
+        float fovPs = Mc264Adapter.activeProjectionScale();
+        if (Float.floatToIntBits(fovPs) != Float.floatToIntBits(1.0f)) {
+            proj.scaleLocal(fovPs, fovPs, 1.0f);
+        }
         proj.mul(modelView, outMvp);
     }
 

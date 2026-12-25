@@ -17,8 +17,31 @@ pub const PARTICLE_INSTANCE_BYTES: u64 = 32u64
 /// Particle blend mode selecting additive HDR blending (matches `gpu.PARTICLE_BLEND_ADDITIVE`).
 pub const PARTICLE_BLEND_ADDITIVE: u32 = 2u32
 
-/// `MeshInstance.meta[2]` flag disabling directional/block shading (fullbright).
+/// `MeshInstance.meta[2]` bit 0: enable 4-bone linear-blend skinning via the bone palette.
+pub const MESH_FLAG_SKINNED: u16 = 1u16 << 0u16
+
+/// `MeshInstance.meta[2]` bit 1: orient instance as a full spherical camera-facing billboard.
+pub const MESH_FLAG_BILLBOARD: u16 = 1u16 << 1u16
+
+/// `MeshInstance.meta[2]` bit 2: orient instance as a Y-axis-locked cylindrical billboard.
+pub const MESH_FLAG_BILLBOARD_Y: u16 = 1u16 << 2u16
+
+/// `MeshInstance.meta[2]` bit 3: discard fragments with `albedo.a < 0.1` (alpha-tested cutout).
+pub const MESH_FLAG_CUTOUT: u16 = 1u16 << 3u16
+
+/// `MeshInstance.meta[2]` bit 4: disable directional and dynamic point-light normal shading.
 pub const MESH_FLAG_UNSHADED: u16 = 1u16 << 4u16
+
+/// `MeshInstance.meta[2]` bit 5: route instance into the alpha-blended translucent pass (depth write off).
+pub const MESH_FLAG_TRANSLUCENT: u16 = 1u16 << 5u16
+
+/// `MeshInstance.meta[2]` bit 6: with `MESH_FLAG_TRANSLUCENT`, select premultiplied alpha blending.
+pub const MESH_FLAG_PREMULTIPLIED: u16 = 1u16 << 6u16
+
+/// `MeshInstance.meta[2]` bit 7: modulate shading by `MeshInstance.light_mat` world light
+/// (`[block_light, sky_light, emissive_q3_5, ao]`, with `block_light`/`sky_light` in `0..=240`
+/// via `pack_mesh_light`). May be combined with `MESH_FLAG_UNSHADED` for flat world-lit labels.
+pub const MESH_FLAG_WORLD_LIT: u16 = 1u16 << 7u16
 
 /// `BeamSegment.uv_flags[0]` mode interpreting `width` in world blocks.
 pub const BEAM_WORLD_WIDTH: u16 = 0u16
@@ -31,6 +54,16 @@ pub const BEAM_XRAY_DASH: u16 = 1u16 << 1u16
 
 /// `BeamSegment.uv_flags[0]` flag selecting additive HDR beam blending.
 pub const BEAM_ADDITIVE_HDR: u16 = 1u16 << 2u16
+
+/// `BeamSegment.uv_flags[0]` flag disabling depth testing so lines and beams draw through walls.
+pub const BEAM_NO_DEPTH: u16 = 1u16 << 3u16
+
+/// Packs a Minecraft `0..=15` block or sky light level into a `MeshInstance.light_mat` byte (`0..=240`).
+@budget(max_heap_allocs: 0)
+pub fn pack_mesh_light(level: u8) -> u8 {
+    let clamped: u8 = if level > 15u8 { 15u8 } else { level }
+    clamped * 16u8
+}
 
 priv const SDK_MAX_PREALLOC_BEAMS: u64 = 2_097_152u64
 

@@ -1436,7 +1436,13 @@ pub shareable service Gpu {
     fn particles_draw(blend: u8, instances_32b: [u8]) -> bool
     /// Enables or disables a detached camera override at world pose `(x, y, z, yaw, pitch)`.
     fn set_camera(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32)
-    /// Sets the multiplicative field-of-view scale for the current frame (`1.0` is neutral).
+    /// Sets the calling mod's multiplicative linear-degree world FOV scale (`1.0` clears; clamped to
+    /// `FOV_SCALE_MIN..=FOV_SCALE_MAX`, effective FOV `clamp(base_fov * scale, 1.0, 179.0)`).
+    ///
+    /// Rejects `NaN`, infinities, and non-positive values without mutating state. Composed
+    /// multiplicatively across active mods, leaves the 3D HUD/viewmodel (`hud_fov_deg`) unscaled,
+    /// and auto-resets on mod disable, reload, unload, quarantine, disconnect, or shutdown.
+    /// Use `fov_scale_for_tangent(state.fov_deg, tan_scale)` for optical focal-length zoom.
     fn set_fov(scale: f32)
     /// Destroys a previously created GPU texture handle `tex_id`; returns `true` if removed.
     fn tex_destroy(tex_id: u32) -> bool
@@ -1536,6 +1542,27 @@ pub shareable service Gpu {
     /// when section `min_section_y + b` is compiled and fully faded in (columns outside the active
     /// `128 x 128` window yield `0`). Pass an empty `out` slice to query metadata and `epoch` only.
     fn rendered_sections(origin_cx: i32, origin_cz: i32, sx: u32, sz: u32, mut out: [u64]) -> RenderedSectionsMeta
+    /// Returns the live unscaled camera FOV, perspective (`CAMERA_TYPE_*`), and cinematic
+    /// smooth-camera state (`CAMERA_FLAG_*`).
+    fn camera_state() -> CameraState
+    /// Sets the calling mod's cinematic smooth-camera override (`SMOOTH_CAMERA_INHERIT`,
+    /// `SMOOTH_CAMERA_FORCE_ON`, or `SMOOTH_CAMERA_FORCE_OFF`).
+    ///
+    /// The host saves the player's prior `Options.smoothCamera` value when the first override
+    /// activates and restores it when all overrides clear or on mod disable, reload, unload,
+    /// quarantine, disconnect, or shutdown. Returns `false` for invalid modes (`> 2`) or denial.
+    fn set_smooth_camera_override(mode: u8) -> bool
+    /// Requests hiding the first-person hands and held items while preserving screen effects
+    /// (fire, water, in-wall), the 2D HUD, and third-person rendering.
+    ///
+    /// OR-composed across active mods and auto-cleared on mod disable, reload, unload, quarantine,
+    /// disconnect, or shutdown.
+    fn set_hand_hidden(hidden: bool) -> bool
+    /// Requests suppressing the vanilla single-block target selection outline.
+    ///
+    /// OR-composed across active mods and auto-cleared on mod disable, reload, unload, quarantine,
+    /// disconnect, or shutdown.
+    fn set_block_outline_hidden(hidden: bool) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
