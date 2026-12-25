@@ -3730,3 +3730,242 @@ test "include_c_tags defaults to false, parses across sides, round-trips, and re
     assert explain_of(dup) == "duplicate Mod field 'include_c_tags' at line 1"
     assert explain_of("Mod { id: \"x\", version: \"1.0.0\", bogus: 1 }").contains("include_c_tags")
 }
+
+@budget(max_heap_allocs: 0)
+priv fn kb_validators_zero_alloc_probe() -> u32 {
+    let count: u32 = 0u32
+    let k: u32 = 0u32
+    while k <= 600u32 {
+        if is_valid_keybind_glfw_key(k.to_u16()) {
+            count += 1u32
+        }
+        k += 1u32
+    }
+    if !is_valid_keybind_id("jade:show_overlay") { return 0u32 }
+    if is_valid_keybind_id("minecraft:jump") { return 0u32 }
+    if is_valid_keybind_id("marrow:debug") { return 0u32 }
+    if !is_valid_keybind_category("key.category.jade.jade") { return 0u32 }
+    if !is_valid_keybind_category("key.categories.misc") { return 0u32 }
+    if !is_valid_keybind_category("minecraft:misc") { return 0u32 }
+    if is_valid_keybind_category("key.category.") { return 0u32 }
+    if !is_valid_keybind_default_key(.Mouse, 5u16) { return 0u32 }
+    if is_valid_keybind_default_key(.Mouse, 0u16) { return 0u32 }
+    if is_valid_keybind_default_key(.Mouse, 33u16) { return 0u32 }
+    if !is_reserved_keybind_namespace("minecraft") || !is_reserved_keybind_namespace("marrow") { return 0u32 }
+    if is_reserved_keybind_namespace("jade") { return 0u32 }
+    count
+}
+
+test "manifest keybind validators are zero-alloc and match GLFW-to-SDL3 domain" {
+    // 117 GLFW keys mapped by InputDpiNormalizer.glfwToSdlScancode + 0 (unbound) = 118.
+    assert kb_validators_zero_alloc_probe() == 118u32
+    assert is_valid_keybind_glfw_key(0u16)
+    assert is_valid_keybind_glfw_key(32u16)
+    assert is_valid_keybind_glfw_key(65u16)
+    assert is_valid_keybind_glfw_key(256u16)
+    assert is_valid_keybind_glfw_key(313u16)
+    assert is_valid_keybind_glfw_key(320u16)
+    assert is_valid_keybind_glfw_key(321u16)
+    assert is_valid_keybind_glfw_key(340u16)
+    assert is_valid_keybind_glfw_key(348u16)
+    // Unmapped GLFW / SDL scancode values fail closed instead of silently becoming unbound.
+    assert !is_valid_keybind_glfw_key(4u16)
+    assert !is_valid_keybind_glfw_key(98u16)
+    assert !is_valid_keybind_glfw_key(161u16)
+    assert !is_valid_keybind_glfw_key(162u16)
+    assert !is_valid_keybind_glfw_key(314u16)
+    assert !is_valid_keybind_glfw_key(349u16)
+    assert !is_valid_keybind_glfw_key(65535u16)
+
+    assert keybind_mapping_name("jade:config") == "key.jade.config"
+    assert keybind_mapping_name("jade:hud/toggle") == "key.jade.hud.toggle"
+    assert keybind_mapping_name("jade:hud.toggle") == "key.jade.hud.toggle"
+    assert keybind_mapping_name("bad") == ""
+    assert keybind_mapping_name(":a") == ""
+    assert keybind_mapping_name("a:") == ""
+
+    let .Some((ns, path)) = split_keybind_id("jade:hud/toggle") else { assert false; return }
+    assert ns == "jade" && path == "hud/toggle"
+    assert split_keybind_id("minecraft:jump").is_none()
+
+    assert keybind_key_type_from_name(".Keyboard") == .Some(.Keyboard)
+    assert keybind_key_type_from_name("Mouse") == .Some(.Mouse)
+    assert keybind_key_type_from_name("Gamepad").is_none()
+    assert keybind_context_from_name(".InGame") == .Some(.InGame)
+    assert keybind_context_from_name("Gui") == .Some(.Gui)
+    assert keybind_context_from_name(".Universal") == .Some(.Universal)
+    assert keybind_context_from_name("Any") == .Some(.Any)
+    assert keybind_context_from_name("Ingame").is_none()
+    assert keybind_mod_from_name(".Shift") == .Some(KEYBIND_MOD_SHIFT)
+    assert keybind_mod_from_name("Ctrl") == .Some(KEYBIND_MOD_CTRL)
+    assert keybind_mod_from_name(".Alt") == .Some(KEYBIND_MOD_ALT)
+    assert keybind_mod_from_name("Super") == .Some(KEYBIND_MOD_SUPER)
+    assert keybind_mod_from_name("Meta").is_none()
+
+    // Direct validate_keybind_spec rejects bogus mod_mask bits and modifiers on unbound keys.
+    assert !validate_keybind_spec(KeybindSpec {
+        id: "jade:a", category: "jade:main", default_key: 65u16, mod_mask: 0x10u16,
+    })
+    assert !validate_keybind_spec(KeybindSpec {
+        id: "jade:a", category: "jade:main", default_key: 0u16, mod_mask: KEYBIND_MOD_SHIFT,
+    })
+    assert validate_keybind_spec(KeybindSpec {
+        id: "jade:a", category: "jade:main", default_key: 0u16, mod_mask: 0u16,
+    })
+}
+
+test "manifest keybinds parse, clone, format round-trip, and enforce strict bounds" {
+    let plain: ModManifest = parse_manifest("Mod { id: \"plain\", version: \"0.1.0\", side: .Client }")?
+    assert plain.keybinds.is_empty() && clone_manifest(plain).keybinds.is_empty()
+    assert !format_manifest(plain).contains("keybinds")
+
+    // Empty keybinds list is allowed on .Server (same as client_config: []).
+    let srv_empty: ModManifest = parse_manifest("Mod { id: \"srv\", version: \"0.1.0\", side: .Server, keybinds: [] }")?
+    assert srv_empty.keybinds.is_empty()
+    assert !format_manifest(srv_empty).contains("keybinds")
+
+    // Jade-style bindings + mouse button (reversed field order) + modifier chord + all contexts.
+    let src: str = "Mod {\n  id: \"jade\"\n  version: \"0.1.0\"\n  side: .Client\n  mc: [\"26.4.1\"]\n  caps: [.Input, .Hud]\n  hooks: [.Init, .ClientTick]\n  keybinds: [\n    Keybind { id: \"jade:config\", category: \"key.category.jade.jade\", default_key: 320 },\n    Keybind { id: \"jade:show_overlay\", category: \"key.categories.jade\", default_key: 321, context: .InGame },\n    Keybind { id: \"jade:show_details\", category: \"jade:jade\", default_key: 340, context: .Universal },\n    Keybind { id: \"jade:profile_1\", category: \"jade\" },\n    Keybind { id: \"jade:profile_2\", category: \"minecraft:misc\", default_key: 0, key_type: .Keyboard, mods: [] },\n    Keybind { id: \"jade:hud/pin\", category: \"key.category.jade\", default_key: 0x47, mods: [.Ctrl, .Shift, .Alt, .Super], context: .Gui },\n    Keybind { id: \"jade:ping\", category: \"pingwheel.name\", default_key: 5, key_type: .Mouse, mods: [.Alt], context: .Any },\n  ]\n}\n"
+    let m: ModManifest = parse_manifest(src)?
+    assert m.keybinds.len() == 7u64
+    assert m.keybinds[0u64].id == "jade:config" && m.keybinds[0u64].default_key == 320u16 && m.keybinds[0u64].context == .InGame && m.keybinds[0u64].key_type == .Keyboard
+    assert m.keybinds[1u64].default_key == 321u16
+    assert m.keybinds[2u64].default_key == 340u16 && m.keybinds[2u64].context == .Universal
+    assert m.keybinds[3u64].default_key == 0u16 && m.keybinds[3u64].mod_mask == 0u16
+    assert m.keybinds[4u64].default_key == 0u16 && m.keybinds[4u64].category == "minecraft:misc"
+    assert m.keybinds[5u64].default_key == 71u16 && m.keybinds[5u64].mod_mask == KEYBIND_MOD_MASK && m.keybinds[5u64].context == .Gui
+    assert m.keybinds[6u64].default_key == 5u16 && m.keybinds[6u64].key_type == .Mouse && m.keybinds[6u64].mod_mask == KEYBIND_MOD_ALT && m.keybinds[6u64].context == .Any
+
+    let mc: ModManifest = clone_manifest(m)
+    let fmt: str = format_manifest(mc)
+    let rt: ModManifest = parse_manifest(fmt)?
+    assert rt.keybinds.len() == m.keybinds.len()
+    let ri: u64 = 0u64
+    while ri < m.keybinds.len() {
+        assert rt.keybinds[ri].id == m.keybinds[ri].id
+        assert rt.keybinds[ri].category == m.keybinds[ri].category
+        assert rt.keybinds[ri].default_key == m.keybinds[ri].default_key
+        assert rt.keybinds[ri].mod_mask == m.keybinds[ri].mod_mask
+        assert rt.keybinds[ri].context == m.keybinds[ri].context
+        assert rt.keybinds[ri].key_type == m.keybinds[ri].key_type
+        ri += 1u64
+    }
+    assert format_manifest(rt) == fmt
+
+    // Allowed on .Both and Library.
+    let both: ModManifest = parse_manifest("Mod { id: \"b\", version: \"1.0.0\", side: .Both, keybinds: [Keybind { id: \"b:k\", category: \"misc\", default_key: 65 }] }")?
+    assert both.keybinds.len() == 1u64
+    let lib: ModManifest = parse_manifest("Library { id: \"l\", version: \"1.0.0\", keybinds: [Keybind { id: \"l:k\", category: \"misc\" }] }")?
+    assert lib.keybinds.len() == 1u64
+
+    // Exact count bound: 256 allowed, 257 rejected.
+    let max_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    max_b.push_str("Mod { id: \"ok\", version: \"1.0.0\", keybinds: [")
+    let bi: u64 = 0u64
+    while bi < KEYBIND_MAX_PER_MOD {
+        if bi > 0u64 { max_b.push_str(", ") }
+        max_b.push_str("Keybind { id: \"ok:k")
+        max_b.push_u64(bi)
+        max_b.push_str("\", category: \"misc\" }")
+        bi += 1u64
+    }
+    let over_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    over_b.push_bytes(max_b.view_of())
+    over_b.push_str(", Keybind { id: \"ok:k256\", category: \"misc\" }] }")
+    max_b.push_str("] }")
+    assert parse_manifest(finish_utf8(max_b))?.keybinds.len() == KEYBIND_MAX_PER_MOD
+    let over_src: str = finish_utf8(over_b)
+    assert parse_err_of(over_src) is .Some(ManifestError.Syntax { .. })
+    assert explain_of(over_src).contains("exceeds maximum of 256")
+
+    // Exact ns (64), path (128), and category (128) length bounds.
+    let ns64_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let p128_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let li: u64 = 0u64
+    while li < 64u64 { ns64_b.push_byte('a'); li += 1u64 }
+    li = 0u64
+    while li < 128u64 { p128_b.push_byte('b'); li += 1u64 }
+    let ns64: str = finish_utf8(ns64_b)
+    let p128: str = finish_utf8(p128_b)
+    assert is_valid_keybind_id("${ns64}:${p128}")
+    assert !is_valid_keybind_id("${ns64}a:b")
+    assert !is_valid_keybind_id("a:${p128}b")
+    assert is_valid_keybind_category(p128)
+    assert !is_valid_keybind_category("${p128}b")
+
+    // Invalid declarations all fail closed.
+    let bad: Vec<str> = [
+        // Wrong shapes / headings / duplicates
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: \"x:a\" }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [\"x:a\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Command { id: \"x:a\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [{ id: \"x:a\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [], keybinds: [] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", id: \"x:b\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", bogus: 1 }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\" }, Keybind { id: \"x:a\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a/b\", category: \"misc\" }, Keybind { id: \"x:a.b\", category: \"misc\" }] }",
+        // Invalid or reserved IDs
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"bare\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \":a\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a:b\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"X:a\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:A\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x/y:a\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:../a\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a//b\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a/.b\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:.a\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a.\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a/\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a=b\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a b\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"minecraft:jump\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"marrow:toggle\", category: \"misc\" }] }",
+        // Invalid categories
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"key.category.\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"key.category..a\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"key.category.a.\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"key.category.a/b.c\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"key.categories.\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"key.categories.a:b\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \":misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"x:\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"x:a:b\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"Jade\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"my cat\" }] }",
+        // Invalid key codes, key types, modifiers, contexts
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", default_key: -1 }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", default_key: 4 }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", default_key: 161 }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", default_key: 314 }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", default_key: 999 }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", default_key: 70000 }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", default_key: \"65\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", key_type: .Mouse }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", key_type: .Mouse, default_key: 0 }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", key_type: .Mouse, default_key: 33 }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", key_type: .Gamepad, default_key: 1 }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", default_key: 65, mods: [.Meta] }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", default_key: 65, mods: [.Shift, .Shift] }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", default_key: 0, mods: [.Shift] }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", mods: [.Ctrl] }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\", context: .TextInput }] }",
+        // .Server rejected in both field orders
+        "Mod { id: \"x\", version: \"1.0.0\", side: .Server, keybinds: [Keybind { id: \"x:a\", category: \"misc\" }] }",
+        "Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a\", category: \"misc\" }], side: .Server }",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert parse_err_of(bad[i]).is_some()
+        i += 1u64
+    }
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", side: .Server, keybinds: [Keybind { id: \"x:a\", category: \"misc\" }] }") == "keybinds cannot be declared on side: .Server at line 1"
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a/b\", category: \"misc\" }, Keybind { id: \"x:a.b\", category: \"misc\" }] }").contains("key.x.a.b")
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", bogus: 1 }").contains("keybinds")
+}

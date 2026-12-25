@@ -891,6 +891,218 @@ priv fn parse_commands_list(src: str, mut pos: u64, mut line: u32, collect: bool
     out
 }
 
+priv fn parse_keybind_mods_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> u16 fails { ManifestError } {
+    expect_byte(src, mut pos, line, '[')?
+    let mask: u16 = 0u16
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+        if src.byte(pos) == ']' { pos += 1u64; break }
+        let il: u32 = line
+        let v: str = read_dot_variant(src, mut pos, il)?
+        let .Some(bit) = keybind_mod_from_name(v) else {
+            if collect { detail = "unknown Keybind modifier '.${v}' at line ${il} (valid: .Shift, .Ctrl, .Alt, .Super)" }
+            fail ManifestError.Syntax { line: il }
+        }
+        if (mask & bit) != 0u16 {
+            if collect { detail = "duplicate Keybind modifier '.${v}' at line ${il}" }
+            fail ManifestError.Syntax { line: il }
+        }
+        mask = mask | bit
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    mask
+}
+
+priv fn parse_keybinds_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> Vec<KeybindSpec> fails { ManifestError } {
+    expect_byte(src, mut pos, line, '[')?
+    let out: Vec<KeybindSpec> = []
+    let seen_ids: Set<str> = Set.new<str>()
+    let seen_names: Set<str> = Set.new<str>()
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+        if src.byte(pos) == ']' { pos += 1u64; break }
+        let cl: u32 = line
+        if out.len() >= KEYBIND_MAX_PER_MOD {
+            if collect { detail = "keybinds exceeds maximum of ${KEYBIND_MAX_PER_MOD} entries at line ${cl}" }
+            fail ManifestError.Syntax { line: cl }
+        }
+        let head: str = read_ident(src, mut pos)
+        if head != "Keybind" {
+            if collect { detail = "unexpected keybinds entry '${head}' at line ${cl} (expected Keybind { ... })" }
+            fail ManifestError.Syntax { line: cl }
+        }
+        skip_trivia(src, mut pos, mut line)
+        expect_byte(src, mut pos, line, '{')?
+        let kb_id: str = ""
+        let kb_cat: str = ""
+        let raw_key: u64 = 0u64
+        let mod_mask: u16 = 0u16
+        let ctx: KeybindContext = KeybindContext.InGame
+        let key_type: KeybindKeyType = KeybindKeyType.Keyboard
+        let has_id: bool = false
+        let has_cat: bool = false
+        let has_key: bool = false
+        let has_mods: bool = false
+        let has_ctx: bool = false
+        let has_type: bool = false
+        let key_line: u32 = cl
+        let mods_line: u32 = cl
+        loop {
+            skip_trivia(src, mut pos, mut line)
+            if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+            if src.byte(pos) == '}' { pos += 1u64; break }
+            let kl: u32 = line
+            let k: str = read_ident(src, mut pos)
+            skip_trivia(src, mut pos, mut line)
+            expect_byte(src, mut pos, line, ':')?
+            skip_trivia(src, mut pos, mut line)
+            if k == "id" {
+                if has_id { fail_dup_field(collect, mut detail, "Keybind", "id", kl)? }
+                kb_id = read_string(src, mut pos, line)?
+                has_id = true
+            } else if k == "category" {
+                if has_cat { fail_dup_field(collect, mut detail, "Keybind", "category", kl)? }
+                kb_cat = read_string(src, mut pos, line)?
+                has_cat = true
+            } else if k == "default_key" {
+                if has_key { fail_dup_field(collect, mut detail, "Keybind", "default_key", kl)? }
+                raw_key = read_u64_lit(src, mut pos, kl)?
+                has_key = true
+                key_line = kl
+            } else if k == "key_type" {
+                if has_type { fail_dup_field(collect, mut detail, "Keybind", "key_type", kl)? }
+                let v: str = read_dot_variant(src, mut pos, kl)?
+                let .Some(kt) = keybind_key_type_from_name(v) else {
+                    if collect { detail = "unknown Keybind key_type '.${v}' at line ${kl} (valid: .Keyboard, .Mouse)" }
+                    fail ManifestError.Syntax { line: kl }
+                }
+                key_type = kt
+                has_type = true
+            } else if k == "mods" {
+                if has_mods { fail_dup_field(collect, mut detail, "Keybind", "mods", kl)? }
+                mod_mask = parse_keybind_mods_list(src, mut pos, mut line, collect, mut detail)?
+                has_mods = true
+                mods_line = kl
+            } else if k == "context" {
+                if has_ctx { fail_dup_field(collect, mut detail, "Keybind", "context", kl)? }
+                let v: str = read_dot_variant(src, mut pos, kl)?
+                let .Some(kc) = keybind_context_from_name(v) else {
+                    if collect { detail = "unknown Keybind context '.${v}' at line ${kl} (valid: .InGame, .Gui, .Universal, .Any)" }
+                    fail ManifestError.Syntax { line: kl }
+                }
+                ctx = kc
+                has_ctx = true
+            } else {
+                if collect { detail = "unknown Keybind field '${k}' at line ${kl} (valid: ${VALID_KEYBIND_FIELDS})" }
+                fail ManifestError.Syntax { line: kl }
+            }
+            consume_opt_comma(src, mut pos, mut line)
+        }
+        if !has_id || kb_id.len() == 0u64 {
+            if collect { detail = "missing required Keybind field 'id' at line ${cl}" }
+            fail ManifestError.MissingField { line: cl }
+        }
+        if !is_valid_keybind_id(kb_id) {
+            if collect { detail = "invalid Keybind id '${kb_id}' at line ${cl} (expected lowercase <ns>:<path>, ns 1..=64 and not minecraft/marrow, path 1..=128)" }
+            fail ManifestError.Syntax { line: cl }
+        }
+        if !has_cat || kb_cat.len() == 0u64 {
+            if collect { detail = "missing required Keybind field 'category' at line ${cl}" }
+            fail ManifestError.MissingField { line: cl }
+        }
+        if !is_valid_keybind_category(kb_cat) {
+            if collect { detail = "invalid Keybind category '${kb_cat}' at line ${cl} (expected lowercase key.category.<ns>.<path>, key.categories.<name>, <ns>:<path>, or bare name, 1..=128 bytes)" }
+            fail ManifestError.Syntax { line: cl }
+        }
+        if key_type is KeybindKeyType.Mouse {
+            if raw_key < 1u64 || raw_key > KEYBIND_MAX_MOUSE_BUTTON.to_u64() {
+                if collect { detail = "Keybind default_key must be 1..=${KEYBIND_MAX_MOUSE_BUTTON} for key_type: .Mouse at line ${key_line}" }
+                fail ManifestError.Syntax { line: key_line }
+            }
+        } else {
+            if raw_key > 0xFFFFu64 || !is_valid_keybind_glfw_key(raw_key.to_u16()) {
+                if collect { detail = "invalid Keybind default_key ${raw_key} for key_type: .Keyboard at line ${key_line} (expected 0 for unbound or a supported GLFW keycode)" }
+                fail ManifestError.Syntax { line: key_line }
+            }
+            if raw_key == 0u64 && mod_mask != 0u16 {
+                if collect { detail = "unbound Keybind (default_key: 0) cannot declare modifiers in 'mods' at line ${mods_line}" }
+                fail ManifestError.Syntax { line: mods_line }
+            }
+        }
+        if !seen_ids.insert(kb_id.clone()) {
+            if collect { detail = "duplicate Keybind id '${kb_id}' at line ${cl}" }
+            fail ManifestError.Syntax { line: cl }
+        }
+        let mname: str = keybind_mapping_name(kb_id)
+        if !seen_names.insert(mname.clone()) {
+            if collect { detail = "Keybind id '${kb_id}' collides with an earlier keybind on translation key '${mname}' at line ${cl}" }
+            fail ManifestError.Syntax { line: cl }
+        }
+        out.push(KeybindSpec {
+            id: move kb_id
+            category: move kb_cat
+            default_key: raw_key.to_u16()
+            mod_mask: mod_mask
+            context: ctx
+            key_type: key_type
+        })
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    out
+}
+
+priv fn push_keybinds_list(mut b: std.bytes.Bytes, xs: Vec<KeybindSpec>) {
+    b.push_str("[\n")
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let kb: view KeybindSpec = xs[i]
+        b.push_str("        Keybind { id: ")
+        push_quoted_str(mut b, kb.id)
+        b.push_str(", category: ")
+        push_quoted_str(mut b, kb.category)
+        if kb.key_type != KeybindKeyType.Keyboard {
+            b.push_str(", key_type: .")
+            b.push_str(keybind_key_type_name(kb.key_type))
+        }
+        if kb.default_key != 0u16 || kb.key_type != KeybindKeyType.Keyboard {
+            b.push_str(", default_key: ")
+            b.push_u64(kb.default_key.to_u64())
+        }
+        if kb.mod_mask != 0u16 {
+            b.push_str(", mods: [")
+            let first: bool = true
+            if (kb.mod_mask & KEYBIND_MOD_SHIFT) != 0u16 {
+                b.push_str(".Shift")
+                first = false
+            }
+            if (kb.mod_mask & KEYBIND_MOD_CTRL) != 0u16 {
+                if !first { b.push_str(", ") }
+                b.push_str(".Ctrl")
+                first = false
+            }
+            if (kb.mod_mask & KEYBIND_MOD_ALT) != 0u16 {
+                if !first { b.push_str(", ") }
+                b.push_str(".Alt")
+                first = false
+            }
+            if (kb.mod_mask & KEYBIND_MOD_SUPER) != 0u16 {
+                if !first { b.push_str(", ") }
+                b.push_str(".Super")
+            }
+            b.push_byte(']')
+        }
+        if kb.context != KeybindContext.InGame {
+            b.push_str(", context: .")
+            b.push_str(keybind_context_name(kb.context))
+        }
+        b.push_str(" },\n")
+        i += 1u64
+    }
+    b.push_str("    ]")
+}
+
 priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> DepSpec fails { ManifestError } {
     let dep_line: u32 = line
     let head: str = read_ident(src, mut pos)
@@ -1093,6 +1305,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let raw_commands: Vec<(CommandSpec, bool, u32)> = []
     let client_config: Vec<str> = []
     let include_c_tags: bool = false
+    let keybinds: Vec<KeybindSpec> = []
 
     let has_id: bool = false
     let has_name: bool = false
@@ -1131,9 +1344,11 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let has_commands: bool = false
     let has_client_config: bool = false
     let has_include_c_tags: bool = false
+    let has_keybinds: bool = false
     let terrain_preview_line: u32 = start_line
     let config_screen_line: u32 = start_line
     let client_config_line: u32 = start_line
+    let keybinds_line: u32 = start_line
 
     let id_line: u32 = start_line
     let version_line: u32 = start_line
@@ -1456,6 +1671,11 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             }
             include_c_tags = word == "true"
             has_include_c_tags = true
+        } else if key == "keybinds" {
+            if has_keybinds { fail_dup_field(collect, mut detail, head, "keybinds", field_line)? }
+            keybinds = parse_keybinds_list(src, mut pos, mut line, collect, mut detail)?
+            has_keybinds = true
+            keybinds_line = field_line
         } else {
             if collect {
                 detail = "unknown ${head} field '${key}' at line ${field_line} (valid: ${VALID_MOD_FIELDS})"
@@ -1557,6 +1777,10 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             cci += 1u64
         }
     }
+    if keybinds.len() > 0u64 && (side is Side.Server) {
+        if collect { detail = "keybinds cannot be declared on side: .Server at line ${keybinds_line}" }
+        fail ManifestError.Syntax { line: keybinds_line }
+    }
     let commands: Vec<CommandSpec> = Vec.with_capacity<CommandSpec>(raw_commands.len())
     let rci: u64 = 0u64
     while rci < raw_commands.len() {
@@ -1623,6 +1847,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
         commands: move commands
         client_config: move client_config
         include_c_tags: include_c_tags
+        keybinds: move keybinds
     }
 }
 
@@ -1704,6 +1929,10 @@ pub fn format_manifest(m: ModManifest) -> str {
     if m.include_c_tags {
         b.push_str("\n    include_c_tags: true")
     }
+    if m.keybinds.len() > 0u64 {
+        b.push_str("\n    keybinds: ")
+        push_keybinds_list(mut b, m.keybinds)
+    }
     b.push_str("\n}\n")
     finish_utf8(b)
 }
@@ -1712,7 +1941,8 @@ priv const VALID_HEADINGS: str = "Mod, Library, Kit, Pack"
 priv const VALID_SIDE_VARIANTS: str = ".Client, .Server, .Both"
 priv const VALID_KIND_VARIANTS: str = ".Mod, .Library, .Kit, .Pack"
 priv const VALID_DEP_FIELDS: str = "id, req"
-priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces, commands, client_config, include_c_tags"
+priv const VALID_KEYBIND_FIELDS: str = "id, category, default_key, key_type, mods, context"
+priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces, commands, client_config, include_c_tags, keybinds"
 priv const MAX_ERROR_SNIPPET_LEN: u64 = 120u64
 
 priv fn strip_outer_brackets(s: str) -> str {

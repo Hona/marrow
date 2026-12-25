@@ -154,6 +154,8 @@ pub struct ModManifest {
     pub client_config: Vec<str> = []
     /// `true` when `marrow fuse` should seed built-in conventional `c:*` tags even without `data/` references.
     pub include_c_tags: bool = false
+    /// Optional declarative native keybinds compiled statically into `MCNT` `TBL_KEYBIND` (including under `--no-export-content`).
+    pub keybinds: Vec<KeybindSpec> = []
 }
 
 /// Errors produced while parsing or resolving Marrow mod manifests.
@@ -411,6 +413,7 @@ pub fn clone_manifest(m: ModManifest) -> ModManifest {
         commands: clone_command_vec(m.commands)
         client_config: clone_str_vec(m.client_config)
         include_c_tags: m.include_c_tags
+        keybinds: clone_keybind_vec(m.keybinds)
     }
 }
 

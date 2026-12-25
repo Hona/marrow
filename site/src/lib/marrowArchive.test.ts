@@ -482,6 +482,7 @@ describe("parseMarrowManifest", () => {
       commands: '[Command { name: "demo", aliases: ["dm"], side: .Client, perm_level: 0u32, executable: true, children: ["status", Literal { name: "set", perm_level: 0x2, children: [Arg { name: "pct", kind: .Int, min: -10, max: 200, suggestions: ["50", "100"], executable: true }, Arg { name: "ratio", kind: .Double, min: 0.0, max: 1.5 }, Arg { name: "msg", kind: .Greedy, children: [] }] }] }]',
       client_config: '["volume", "key.talk", "a/b"]',
       include_c_tags: "true",
+      keybinds: '[Keybind { id: "demo:config", category: "key.category.demo.main", default_key: 320, mods: [.Shift], context: .Universal }, Keybind { id: "demo:ping", category: "misc", key_type: .Mouse, default_key: 5 }]',
     };
     expect(Object.keys(sampleValues).sort()).toEqual([...validFields].sort());
 
@@ -605,6 +606,80 @@ describe("parseMarrowManifest", () => {
       const res = parseMarrowManifest(src);
       expect(res.ok, `expected failure for: ${src.slice(0, 100)}`).toBe(false);
     }
+  });
+
+  test("validates declarative keybinds field", () => {
+    const maxKbs = Array.from({ length: 256 }, (_, i) => `Keybind { id: "ok:k${i}", category: "misc" }`).join(", ");
+    const tooManyKbs = `${maxKbs}, Keybind { id: "ok:k256", category: "misc" }`;
+    const ns64 = "a".repeat(64);
+    const p128 = "b".repeat(128);
+
+    const good = [
+      'Mod { id: "ok" version: "0.1.0" side: .Server keybinds: [] }',
+      'Mod { id: "jade" version: "0.1.0" side: .Client keybinds: [Keybind { id: "jade:config", category: "key.category.jade.jade", default_key: 320 }, Keybind { id: "jade:overlay", category: "key.categories.jade", default_key: 321, context: .InGame }, Keybind { id: "jade:details", category: "jade:jade", default_key: 340, context: .Universal }, Keybind { id: "jade:profile_1", category: "minecraft:misc" }, Keybind { id: "jade:hud/pin", category: "key.category.jade", default_key: 0x47, mods: [.Shift, .Ctrl, .Alt, .Super], context: .Gui }, Keybind { id: "jade:ping", category: "pingwheel.name", default_key: 5, key_type: .Mouse, mods: [.Alt], context: .Any }] }',
+      `Mod { id: "ok" version: "0.1.0" keybinds: [${maxKbs}] }`,
+      `Mod { id: "ok" version: "0.1.0" keybinds: [Keybind { id: "${ns64}:${p128}", category: "${p128}" }] }`,
+      'Library { id: "lib" version: "0.1.0" keybinds: [Keybind { id: "lib:k", category: "misc", default_key: 0u32 }] }',
+    ];
+    for (const src of good) {
+      const res = parseMarrowManifest(src);
+      expect(res.ok, res.ok ? "" : `${res.error} for ${src.slice(0, 100)}`).toBe(true);
+    }
+
+    const bad = [
+      'Mod { id: "x" version: "0.1.0" keybinds: "x:a" }',
+      'Mod { id: "x" version: "0.1.0" keybinds: ["x:a"] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Command { id: "x:a", category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", id: "x:b", category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", extra: 1 }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc" }, Keybind { id: "x:a", category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a/b", category: "misc" }, Keybind { id: "x:a.b", category: "misc" }] }',
+      `Mod { id: "x" version: "0.1.0" keybinds: [${tooManyKbs}] }`,
+      `Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "${ns64}a:b", category: "misc" }] }`,
+      `Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "a:${p128}b", category: "misc" }] }`,
+      `Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "a:b", category: "${p128}b" }] }`,
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "bare", category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "X:a", category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:../a", category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a=b", category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "minecraft:jump", category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "marrow:toggle", category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "key.category." }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "key.category.a/b.c" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "key.categories." }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "x:a:b" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "Jade" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", default_key: -1 }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", default_key: 4 }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", default_key: 161 }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", default_key: 314 }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", default_key: 999 }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", key_type: .Mouse }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", key_type: .Mouse, default_key: 0 }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", key_type: .Mouse, default_key: 33 }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", key_type: .Gamepad, default_key: 1 }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", default_key: 65, mods: [.Meta] }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", default_key: 65, mods: [.Shift, .Shift] }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", default_key: 0, mods: [.Shift] }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", context: .TextInput }] }',
+      'Mod { id: "x" version: "0.1.0" side: .Server keybinds: [Keybind { id: "x:a", category: "misc" }] }',
+      'Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc" }] side: .Server }',
+    ];
+    for (const src of bad) {
+      const res = parseMarrowManifest(src);
+      expect(res.ok, `expected failure for: ${src.slice(0, 100)}`).toBe(false);
+    }
+
+    // Exact GLFW-to-SDL3 key count: 117 mapped keys + 0 (unbound) = 118.
+    let accepted = 0;
+    for (let k = 0; k <= 400; k++) {
+      if (parseMarrowManifest(`Mod { id: "x" version: "0.1.0" keybinds: [Keybind { id: "x:a", category: "misc", default_key: ${k} }] }`).ok) {
+        accepted++;
+      }
+    }
+    expect(accepted).toBe(118);
   });
 });
 

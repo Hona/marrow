@@ -510,7 +510,7 @@ function parseBool(cur: Cursor, key: string, fieldLine: number): boolean {
   return word === "true";
 }
 
-// Mirrors packages/core/manifest/parser.blood, client_cfg.blood, and commands.blood.
+// Mirrors packages/core/manifest/parser.blood, client_cfg.blood, commands.blood, and keybinds.blood.
 const VALID_MANIFEST_BADGES = new Set(["library", "deprecated", "modpack"]);
 const MCFG_MAX_KEYS_PER_MOD = 1024;
 const MCFG_MAX_KEY_BYTES = 1024;
@@ -1198,6 +1198,273 @@ function validateCommandSpec(cmd: ParsedCommandSpec, side: RegistryModSide): boo
   return true;
 }
 
+// Mirrors packages/core/manifest/keybinds.blood.
+const KEYBIND_MAX_PER_MOD = 256;
+const KEYBIND_MAX_NS_BYTES = 64;
+const KEYBIND_MAX_PATH_BYTES = 128;
+const KEYBIND_MAX_ID_BYTES = 193;
+const KEYBIND_MAX_CATEGORY_BYTES = 128;
+const KEYBIND_MAX_MOUSE_BUTTON = 32;
+const KEYBIND_VALID_FIELDS = "id, category, default_key, key_type, mods, context";
+const KEYBIND_KEY_TYPES = new Set(["Keyboard", "Mouse"]);
+const KEYBIND_CONTEXTS = new Set(["InGame", "Gui", "Universal", "Any"]);
+const KEYBIND_MODS = new Set(["Shift", "Ctrl", "Alt", "Super"]);
+
+function isValidKeybindPart(s: string, maxLen: number, allowSlash: boolean): boolean {
+  if (s.length === 0 || s.length > maxLen) return false;
+  let prevSep = true;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0x2e || (allowSlash && c === 0x2f)) {
+      if (prevSep) return false;
+      prevSep = true;
+    } else if (
+      (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x30 && c <= 0x39) ||
+      c === 0x5f ||
+      c === 0x2d
+    ) {
+      prevSep = false;
+    } else {
+      return false;
+    }
+  }
+  return !prevSep;
+}
+
+function isValidKeybindId(id: string): boolean {
+  if (id.length === 0 || id.length > KEYBIND_MAX_ID_BYTES) return false;
+  const colon = id.indexOf(":");
+  if (colon <= 0 || colon + 1 >= id.length) return false;
+  const ns = id.slice(0, colon);
+  const path = id.slice(colon + 1);
+  if (!isValidKeybindPart(ns, KEYBIND_MAX_NS_BYTES, false)) return false;
+  if (ns === "minecraft" || ns === "marrow") return false;
+  return isValidKeybindPart(path, KEYBIND_MAX_PATH_BYTES, true);
+}
+
+function isValidKeybindCategory(category: string): boolean {
+  if (category.length === 0 || category.length > KEYBIND_MAX_CATEGORY_BYTES) return false;
+  if (category.startsWith("key.category.")) {
+    const rest = category.slice("key.category.".length);
+    const dot = rest.indexOf(".");
+    if (dot >= 0) {
+      return (
+        isValidKeybindPart(rest.slice(0, dot), KEYBIND_MAX_NS_BYTES, false) &&
+        isValidKeybindPart(rest.slice(dot + 1), KEYBIND_MAX_CATEGORY_BYTES, true)
+      );
+    }
+    return isValidKeybindPart(rest, KEYBIND_MAX_CATEGORY_BYTES, true);
+  }
+  if (category.startsWith("key.categories.")) {
+    return isValidKeybindPart(category.slice("key.categories.".length), KEYBIND_MAX_CATEGORY_BYTES, true);
+  }
+  const colon = category.indexOf(":");
+  if (colon >= 0) {
+    return (
+      isValidKeybindPart(category.slice(0, colon), KEYBIND_MAX_NS_BYTES, false) &&
+      isValidKeybindPart(category.slice(colon + 1), KEYBIND_MAX_CATEGORY_BYTES, true)
+    );
+  }
+  return isValidKeybindPart(category, KEYBIND_MAX_CATEGORY_BYTES, true);
+}
+
+function isValidKeybindGlfwKey(key: bigint): boolean {
+  if (key < 0n || key > 348n) return false;
+  const k = Number(key);
+  return (
+    k === 0 ||
+    k === 32 ||
+    k === 39 ||
+    (k >= 44 && k <= 57) ||
+    k === 59 ||
+    k === 61 ||
+    (k >= 65 && k <= 90) ||
+    (k >= 91 && k <= 93) ||
+    k === 96 ||
+    (k >= 256 && k <= 269) ||
+    (k >= 280 && k <= 284) ||
+    (k >= 290 && k <= 313) ||
+    (k >= 320 && k <= 336) ||
+    (k >= 340 && k <= 348)
+  );
+}
+
+function keybindMappingName(id: string): string {
+  const colon = id.indexOf(":");
+  if (colon <= 0 || colon + 1 >= id.length) return "";
+  return `key.${id.slice(0, colon)}.${id.slice(colon + 1).replaceAll("/", ".")}`;
+}
+
+function parseKeybindModsList(cur: Cursor): number {
+  cur.expect("[");
+  const seen = new Set<string>();
+  while (true) {
+    cur.skipTrivia();
+    if (cur.eof) throw new ParseError(`unterminated Keybind mods list at line ${cur.line}`, cur.line);
+    if (cur.peek() === "]") {
+      cur.pos++;
+      return seen.size;
+    }
+    const iLine = cur.line;
+    const v = cur.readDotVariant();
+    if (!KEYBIND_MODS.has(v)) {
+      throw new ParseError(
+        `unknown Keybind modifier '.${v}' at line ${iLine} (valid: .Shift, .Ctrl, .Alt, .Super)`,
+        iLine
+      );
+    }
+    if (seen.has(v)) {
+      throw new ParseError(`duplicate Keybind modifier '.${v}' at line ${iLine}`, iLine);
+    }
+    seen.add(v);
+    cur.consumeOptComma();
+  }
+}
+
+function parseKeybindsList(cur: Cursor): number {
+  cur.expect("[");
+  let count = 0;
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  while (true) {
+    cur.skipTrivia();
+    if (cur.eof) throw new ParseError(`unterminated keybinds list at line ${cur.line}`, cur.line);
+    if (cur.peek() === "]") {
+      cur.pos++;
+      return count;
+    }
+    const cLine = cur.line;
+    if (count >= KEYBIND_MAX_PER_MOD) {
+      throw new ParseError(
+        `keybinds exceeds maximum of ${KEYBIND_MAX_PER_MOD} entries at line ${cLine}`,
+        cLine
+      );
+    }
+    const head = cur.readIdent();
+    if (head !== "Keybind") {
+      throw new ParseError(
+        `unexpected keybinds entry '${head}' at line ${cLine} (expected Keybind { ... })`,
+        cLine
+      );
+    }
+    cur.skipTrivia();
+    cur.expect("{");
+    const seen = new Set<string>();
+    let kbId = "";
+    let kbCat = "";
+    let rawKey = 0n;
+    let modCount = 0;
+    let keyType = "Keyboard";
+    let keyLine = cLine;
+    let modsLine = cLine;
+    while (true) {
+      cur.skipTrivia();
+      if (cur.eof) throw new ParseError(`unterminated Keybind block at line ${cur.line}`, cur.line);
+      if (cur.peek() === "}") {
+        cur.pos++;
+        break;
+      }
+      const kLine = cur.line;
+      const k = cur.readIdent();
+      cur.skipTrivia();
+      cur.expect(":");
+      cur.skipTrivia();
+      if (seen.has(k)) {
+        throw new ParseError(`duplicate Keybind field '${k}' at line ${kLine}`, kLine);
+      }
+      if (k === "id") {
+        kbId = cur.readString();
+      } else if (k === "category") {
+        kbCat = cur.readString();
+      } else if (k === "default_key") {
+        rawKey = readU64Lit(cur, kLine);
+        keyLine = kLine;
+      } else if (k === "key_type") {
+        const v = cur.readDotVariant();
+        if (!KEYBIND_KEY_TYPES.has(v)) {
+          throw new ParseError(
+            `unknown Keybind key_type '.${v}' at line ${kLine} (valid: .Keyboard, .Mouse)`,
+            kLine
+          );
+        }
+        keyType = v;
+      } else if (k === "mods") {
+        modCount = parseKeybindModsList(cur);
+        modsLine = kLine;
+      } else if (k === "context") {
+        const v = cur.readDotVariant();
+        if (!KEYBIND_CONTEXTS.has(v)) {
+          throw new ParseError(
+            `unknown Keybind context '.${v}' at line ${kLine} (valid: .InGame, .Gui, .Universal, .Any)`,
+            kLine
+          );
+        }
+      } else {
+        throw new ParseError(
+          `unknown Keybind field '${k}' at line ${kLine} (valid: ${KEYBIND_VALID_FIELDS})`,
+          kLine
+        );
+      }
+      seen.add(k);
+      cur.consumeOptComma();
+    }
+    if (!seen.has("id") || !kbId) {
+      throw new ParseError(`missing required Keybind field 'id' at line ${cLine}`, cLine);
+    }
+    if (!isValidKeybindId(kbId)) {
+      throw new ParseError(
+        `invalid Keybind id '${kbId}' at line ${cLine} (expected lowercase <ns>:<path>, ns 1..=64 and not minecraft/marrow, path 1..=128)`,
+        cLine
+      );
+    }
+    if (!seen.has("category") || !kbCat) {
+      throw new ParseError(`missing required Keybind field 'category' at line ${cLine}`, cLine);
+    }
+    if (!isValidKeybindCategory(kbCat)) {
+      throw new ParseError(
+        `invalid Keybind category '${kbCat}' at line ${cLine} (expected lowercase key.category.<ns>.<path>, key.categories.<name>, <ns>:<path>, or bare name, 1..=128 bytes)`,
+        cLine
+      );
+    }
+    if (keyType === "Mouse") {
+      if (rawKey < 1n || rawKey > BigInt(KEYBIND_MAX_MOUSE_BUTTON)) {
+        throw new ParseError(
+          `Keybind default_key must be 1..=${KEYBIND_MAX_MOUSE_BUTTON} for key_type: .Mouse at line ${keyLine}`,
+          keyLine
+        );
+      }
+    } else {
+      if (!isValidKeybindGlfwKey(rawKey)) {
+        throw new ParseError(
+          `invalid Keybind default_key ${rawKey} for key_type: .Keyboard at line ${keyLine} (expected 0 for unbound or a supported GLFW keycode)`,
+          keyLine
+        );
+      }
+      if (rawKey === 0n && modCount > 0) {
+        throw new ParseError(
+          `unbound Keybind (default_key: 0) cannot declare modifiers in 'mods' at line ${modsLine}`,
+          modsLine
+        );
+      }
+    }
+    if (seenIds.has(kbId)) {
+      throw new ParseError(`duplicate Keybind id '${kbId}' at line ${cLine}`, cLine);
+    }
+    seenIds.add(kbId);
+    const mname = keybindMappingName(kbId);
+    if (seenNames.has(mname)) {
+      throw new ParseError(
+        `Keybind id '${kbId}' collides with an earlier keybind on translation key '${mname}' at line ${cLine}`,
+        cLine
+      );
+    }
+    seenNames.add(mname);
+    count++;
+    cur.consumeOptComma();
+  }
+}
+
 /**
  * Parses a declarative `marrow.blood` manifest literal without executing code.
  */
@@ -1243,6 +1510,7 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
     let providesConfigFor: string[] = [];
     let clientConfig: string[] = [];
     let rawCommands: ParsedCommandSpec[] = [];
+    let keybindCount = 0;
 
     const seen = new Set<string>();
     let idLine = startLine;
@@ -1251,6 +1519,7 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
     let terrainPreviewLine = startLine;
     let configScreenLine = startLine;
     let clientConfigLine = startLine;
+    let keybindsLine = startLine;
 
     while (true) {
       cur.skipTrivia();
@@ -1416,6 +1685,10 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
           clientConfig = parseClientConfig(cur, fieldLine);
           clientConfigLine = fieldLine;
           break;
+        case "keybinds":
+          keybindCount = parseKeybindsList(cur);
+          keybindsLine = fieldLine;
+          break;
         default:
           throw new ParseError(`unknown ${head} field '${key}' at line ${fieldLine}`, fieldLine);
       }
@@ -1495,6 +1768,12 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
           );
         }
       }
+    }
+    if (keybindCount > 0 && side === "server") {
+      throw new ParseError(
+        `keybinds cannot be declared on side: .Server at line ${keybindsLine}`,
+        keybindsLine
+      );
     }
     for (const cmd of rawCommands) {
       const cside: RegistryModSide = cmd.explicitSide
