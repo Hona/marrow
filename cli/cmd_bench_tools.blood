@@ -657,9 +657,9 @@ pub fn cmd_audit_mods_entry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
 /// Dependency entry syntax emitted inside generated `marrow.blood` manifests.
 @derive(Copy, Eq)
 pub enum Gen200DepFormat {
-    /// Emit `Dep { id: "...", req: "^0.1.0" },`.
+    /// Emit `Dep { id: "...", req: ">=0.1.0" },`.
     Dep,
-    /// Emit `DepSpec { id: "...", req: "^0.1.0" },`.
+    /// Emit `DepSpec { id: "...", req: ">=0.1.0" },`.
     Spec,
     /// Emit `"...",`.
     String,
@@ -703,7 +703,7 @@ pub struct Gen200Mod {
     pub caps: Vec<str>,
     /// Declared hook literals.
     pub hooks: Vec<str>,
-    /// Sorted, deduplicated dependency mod IDs (each with req `^0.1.0`).
+    /// Sorted, deduplicated dependency mod IDs (each with req `>=0.1.0`).
     pub dep_ids: Vec<str>,
     /// Number of generated recipe JSON files (`6` for `content_recipe`, else `0`).
     pub recipe_count: u32,
@@ -1606,7 +1606,7 @@ pub fn format_gen_200_index_json(
                 }
                 b.push_str("        {\n          \"id\": ")
                 json_push_str(mut b, m.dep_ids[di])
-                b.push_str(",\n          \"req\": \"^0.1.0\"\n        }")
+                b.push_str(",\n          \"req\": \">=0.1.0\"\n        }")
                 di += 1u64
             }
             b.push_str("\n      ]")
@@ -1923,6 +1923,8 @@ test "cli_gen_200_mods_plan_matches_oracle_and_writes_disk" {
         assert idx_txt.contains("\"schema_version\": \"marrow.synth_pack/1\"")
         assert idx_txt.contains("\"seed_hex\": \"0x2A\"")
         assert idx_txt.contains("\"dep_format\": \"spec\"")
+        assert idx_txt.contains("\"req\": \">=0.1.0\"")
+        assert !idx_txt.contains("\"req\": \"^0.1.0\"")
         assert idx_txt.contains("\"total_files_written\": 38")
         assert idx_txt.contains("\"total_recipes\": 12")
         assert idx_txt.contains("\"total_lang_keys\": 24")
