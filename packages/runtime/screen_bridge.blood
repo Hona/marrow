@@ -212,6 +212,9 @@ pub struct ScreenMetaState {
     pub accept_mod_drop: bool
     /// `true` when a stack push/pop occurred and `flush_bridge_outputs` should clear UI focus/clicks.
     pub clear_focus_pending: bool
+    /// `true` when a stack pop occurred mid-`HOOK_HUD_2D` so the resumed `active_screen_owner`
+    /// stays reported as suspended until the current `HOOK_HUD_2D` flushes.
+    pub pop_suspend_pending: bool
     /// Start timestamp of the current safe-host-action rate-limit window.
     pub rate_window_start_ns: u64
     /// Count of safe host actions accepted in the current window.
@@ -258,6 +261,7 @@ pub fn rt_screen_meta_state_new() -> ScreenMetaState {
         last_sent_cursor: marrow.CURSOR_DEFAULT,
         accept_mod_drop: false,
         clear_focus_pending: false,
+        pop_suspend_pending: false,
         rate_window_start_ns: 0u64,
         rate_window_count: 0u32,
     }
@@ -271,6 +275,7 @@ pub fn rt_screen_stack_reset(mut st: ScreenMetaState) {
     st.active_screen_flags = 0u16
     st.has_vanilla_parent = false
     st.suspended_for_vanilla_child = false
+    st.pop_suspend_pending = false
     st.accept_mod_drop = false
     st.requested_cursor = marrow.CURSOR_DEFAULT
 }
@@ -787,6 +792,7 @@ pub fn rt_end_screen_lifecycle() -> bool needs { sys.SysC, RtC } {
         b_sl[0u64].screen_meta.active_screen_flags = rfl.to_u16()
         b_sl[0u64].screen_meta.has_vanilla_parent = has_parent && (rfl & marrow.SCREEN_REPLACE_RETURN_TO_PARENT) != 0u32
         b_sl[0u64].screen_meta.suspended_for_vanilla_child = false
+        b_sl[0u64].screen_meta.pop_suspend_pending = false
         b_sl[0u64].screen_meta.clear_focus_pending = true
         b_sl[0u64].out_flags = (b_sl[0u64].out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
         return true
@@ -842,6 +848,7 @@ pub fn rt_drain_screen_notifies_if_bound(mut b: HostBridge) -> u32 needs { sys.S
                 b.screen_meta.active_screen_flags = flags
                 b.screen_meta.has_vanilla_parent = true
                 b.screen_meta.suspended_for_vanilla_child = false
+                b.screen_meta.pop_suspend_pending = false
                 b.screen_meta.clear_focus_pending = true
             }
             if action_id != 0u32 && b.screen_meta.pending_clicks.len() < MAX_PENDING_MENU_CLICKS {
@@ -972,6 +979,7 @@ pub fn rtw_open_local_screen_ex(
         b.screen_meta.active_screen_flags = flags.to_u16()
         b.screen_meta.open_config_opened = true
         b.screen_meta.open_config_pushed = true
+        b.screen_meta.pop_suspend_pending = false
         b.screen_meta.accept_mod_drop = false
         b.screen_meta.clear_focus_pending = true
         if !rt_bridge_uses_live_world(b) {
@@ -1030,6 +1038,7 @@ pub fn rtw_open_local_screen_ex(
     b.screen_meta.active_screen_flags = flags.to_u16()
     b.screen_meta.has_vanilla_parent = over_vanilla_menu
     b.screen_meta.suspended_for_vanilla_child = false
+    b.screen_meta.pop_suspend_pending = false
     b.screen_meta.accept_mod_drop = false
     if b.screen_meta.in_open_config {
         b.screen_meta.open_config_opened = true
@@ -1055,12 +1064,66 @@ pub fn rtw_pop_local_screen_stack(mut b: HostBridge) -> bool {
     b.screen_meta.active_screen_flags = top.flags
     b.screen_meta.accept_mod_drop = false
     b.screen_meta.clear_focus_pending = true
+    if !b.is_server_hook && b.active_hook_id == rt_hook_arg_to_diag_id(wire.HOOK_HUD_2D) {
+        b.screen_meta.pop_suspend_pending = true
+    }
+    rt_pending_ui_focus_clear(mut b)
     if !rt_bridge_uses_live_world(b) {
         b.sim.gui_screen_open = true
         b.sim.gui_screen_id = top.screen_id.to_u32()
     }
     b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
     true
+}
+
+/// Clears focus, active drag, and same-frame pointer/keyboard input edges on `ctx`
+/// after a local screen stack transition so a resumed or newly opened screen cannot
+/// consume the closing or opening input in the same `HOOK_HUD_2D` pass.
+@budget(max_heap_allocs: 0)
+priv fn rt_clear_ui_ctx_on_screen_transition(mut ctx: ui.UiContext) {
+    ctx.mouse_clicked = false
+    ctx.mouse_right_clicked = false
+    ctx.mouse_double_clicked = false
+    ctx.double_clicked = false
+    ctx.mouse_released = false
+    ctx.right_released = false
+    ctx.mouse_down = false
+    ctx.scroll_x = 0.0f32
+    ctx.scroll_y = 0.0f32
+    ctx.active_id = ""
+    let c_cap: u64 = ctx.char_queue.len()
+    let c_raw: u64 = ctx.char_count.to_u64()
+    let c_n: u64 = if c_raw > c_cap { c_cap } else { c_raw }
+    let ci: u64 = 0u64
+    while ci < c_n {
+        ctx.char_queue[ci] = 0u32
+        ci += 1u64
+    }
+    ctx.char_count = 0u16
+    let k_cap: u64 = ctx.key_queue.len()
+    let k_raw: u64 = ctx.key_count.to_u64()
+    let k_n: u64 = if k_raw > k_cap { k_cap } else { k_raw }
+    let ki: u64 = 0u64
+    while ki < k_n {
+        ctx.key_queue[ki] = 0u32
+        ki += 1u64
+    }
+    ctx.key_count = 0u8
+    ui.reset_double_click(mut ctx)
+    ui.clear_drag_payload(mut ctx)
+    ui.clear_focus(mut ctx)
+}
+
+/// Applies `rt_clear_ui_ctx_on_screen_transition` to `uh` when non-zero.
+/// Caller must not already hold `uh` (or `bh`, to preserve box-take order) taken.
+priv fn rt_clear_ui_handle_on_screen_transition(uh: u64) {
+    if uh == 0u64 {
+        return
+    }
+    let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+    rt_clear_ui_ctx_on_screen_transition(mut ctx_sl[0u64])
+    rt_box_put<ui.UiContext>(uh, move ctx_bx)
 }
 
 priv fn rt_caller_owns_active_screen(b: HostBridge, mod_slot: u32) -> bool {
@@ -1530,6 +1593,12 @@ priv fn svc_dispatch_ui_screen_meta(
             return abi_vtable.SVC_ERR_DENIED
         }
         let susp: bool = b_sl[0u64].screen_meta.suspended_for_vanilla_child
+        if !susp
+            && b_sl[0u64].screen_meta.pop_suspend_pending
+            && b_sl[0u64].screen_meta.active_screen_owner == mod_slot
+        {
+            susp = true
+        }
         if !susp {
             let i: u64 = 0u64
             while i < b_sl[0u64].screen_meta.stack.len() {

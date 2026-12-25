@@ -5510,6 +5510,7 @@ priv fn rt_finish_escape_press(
             let b_bx34: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_sl34: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx34)
             if !had_builtin && rtw_pop_local_screen_stack(mut b_sl34[0u64]) {
+                b_sl34[0u64].screen_meta.clear_focus_pending = false
                 popped = true
             } else {
                 closed = rtw_close_screen(mut b_sl34[0u64])
@@ -5523,7 +5524,7 @@ priv fn rt_finish_escape_press(
         extra_flags = wire.OUT_GRAB_CURSOR
     }
     if popped {
-        rt_clear_ui_focus()
+        rt_clear_ui_handle_on_screen_transition(ui_handle())
         core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
         core.mouse_clicked = false
         core.mouse_right_clicked = false
@@ -6322,6 +6323,9 @@ priv fn flush_bridge_outputs(
         let _bc_n: u32 = rt_drain_block_change_if_bound(mut b_sl37[0u64])
     }
     let _wm_n: u32 = rt_drain_world_meta_if_bound(mut b_sl37[0u64])
+    if !defer_client_out && !is_srv_flush {
+        b_sl37[0u64].screen_meta.pop_suspend_pending = false
+    }
     let bridge_clear_focus: bool = !defer_client_out && b_sl37[0u64].screen_meta.clear_focus_pending
     if bridge_clear_focus {
         b_sl37[0u64].screen_meta.clear_focus_pending = false
@@ -6349,7 +6353,7 @@ priv fn flush_bridge_outputs(
         rt_sb_apply_pending_traps(mut core, sb_traps, sb_now_ns, frame_addr)
     }
     if bridge_clear_focus {
-        rt_clear_ui_focus()
+        rt_clear_ui_handle_on_screen_transition(ui_handle())
         core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
         core.mouse_clicked = false
         core.mouse_right_clicked = false
@@ -12927,6 +12931,7 @@ priv fn rt_dispatch_boxed(
             let b_cur_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_cur_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_cur_bx)
             b_cur_sl[0u64].screen_meta.requested_cursor = marrow.CURSOR_DEFAULT
+            b_cur_sl[0u64].screen_meta.pop_suspend_pending = false
             rt_box_put<HostBridge>(bh, move b_cur_bx)
         }
         let hud_ph: RtHudPhase = {
