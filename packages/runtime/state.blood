@@ -295,10 +295,10 @@ pub const NET_TARGET_TRACKING: u32 = 0x8000_0000u32
 pub const NET_TARGET_SKIP_LOCAL: u32 = 0x8000_0001u32
 
 /// Maximum wire byte length of a Minecraft 26.4.1 `ServerboundCustomPayloadPacket` payload.
-pub const NET_C2S_MAX_WIRE_BYTES: u64 = 32767u64
+pub const NET_C2S_MAX_WIRE_BYTES: u64 = wire.NET_PAYLOAD_MAX_C2S_BYTES
 
-/// Maximum `Net.send_server` body byte length after the 16-byte `marrow:raw` envelope header.
-pub const NET_C2S_MAX_PAYLOAD_BYTES: u64 = 32751u64
+/// Maximum `Net.send_server` body byte length after the `marrow:raw` envelope header.
+pub const NET_C2S_MAX_PAYLOAD_BYTES: u64 = wire.NET_C2S_MAX_PAYLOAD_BYTES
 
 /// Sentinel `active_mod_slot` value when no explicit slot index is latched on `HostBridge`.
 pub const NO_ACTIVE_MOD_SLOT: u32 = 0xFFFF_FFFFu32

@@ -43,6 +43,10 @@ pub const NET_CHANNEL_XRAY: str = "marrow:xray"
 pub const NET_PAYLOAD_MAX_S2C_BYTES: u64 = 1048576u64
 /// Maximum client-to-server custom-payload frame size in bytes (`32,767 B`).
 pub const NET_PAYLOAD_MAX_C2S_BYTES: u64 = 32767u64
+/// Byte length of the `marrow:raw` envelope header prepended to a client-to-server payload (`16`).
+pub const NET_C2S_RAW_ENVELOPE_BYTES: u64 = 16u64
+/// Maximum `Net.send_server` body byte length after the `marrow:raw` envelope header (`32,751 B`).
+pub const NET_C2S_MAX_PAYLOAD_BYTES: u64 = NET_PAYLOAD_MAX_C2S_BYTES - NET_C2S_RAW_ENVELOPE_BYTES
 
 /// Little-endian `"MPS1"` magic word for `marrow:pack_sync` frames.
 pub const MPS1_MAGIC: u32 = 0x3153_504Du32

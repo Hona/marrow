@@ -661,3 +661,19 @@ test "SimFaultConfig fails next, skipped, and every matching write without mutat
         assert st.save_dirty
     })
 }
+
+test "SimHost refuses a send_server payload that the game would refuse" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let ch: u64 = channel_hash("test:c2s-limit")
+    let exact: Vec<u8> = Vec.filled<u8>(wire.NET_C2S_MAX_PAYLOAD_BYTES, 0x5Au8)
+    let over: Vec<u8> = Vec.filled<u8>(wire.NET_C2S_MAX_PAYLOAD_BYTES + 1u64, 0xABu8)
+    let huge: Vec<u8> = Vec.filled<u8>(wire.PACKET_MAX_PAYLOAD_BYTES, 0x11u8)
+    provide { SimHost(s) } {
+        assert Net.send_server(ch, exact.view_of())
+        assert !Net.send_server(ch, over.view_of())
+        assert !Net.send_server(ch, huge.view_of())
+    }
+    let sent: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.sent.len() })
+    assert sent == 1u64
+}
