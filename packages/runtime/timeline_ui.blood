@@ -1,0 +1,1690 @@
+namespace runtime
+
+// Built-in Timeline and offline Catch-Up screen (`SCREEN_TIMELINE = 0xFF02`).
+//
+// Follows `site/docs/specs/DESIGN_BIBLE.md`: strictly achromatic neutral-deepslate
+// `StudioTheme` from `builtin_ui.blood`, `0px` radius on every rectangle,
+// integer-snapped logical GUI coordinates, stepped 1px notched panel corners,
+// crisp 1-2px bevels, recessed inset wells with flat borderless rows and chunky
+// pixel scrollbars, beveled stone tabs, at most one crimson primary CTA per view,
+// and hard 1px drop shadows.
+//
+// All mutating simulation operations are queued as UTF-8 JSON actions for
+// `QUERY_TIMELINE_ACTION` (`28`) and executed on the server thread by the host.
+// `HOOK_HUD_2D` never invokes `HOOK_WORLD_SAVE`, `step_ff`, `run_forecast`, or
+// `restore` directly.
+
+/// Tab index for the offline Catch-Up and fast-forward view.
+pub const TL_TAB_CATCHUP: u8 = 0u8
+
+/// Tab index for the in-memory Snapshot Timeline and rewind view.
+pub const TL_TAB_TIMELINE: u8 = 1u8
+
+/// Preset tick count for 15 minutes at 20 TPS.
+pub const TL_PRESET_15M_TICKS: u64 = 18_000u64
+
+/// Preset tick count for 1 hour at 20 TPS.
+pub const TL_PRESET_1H_TICKS: u64 = 72_000u64
+
+/// Preset tick count for 4 hours at 20 TPS.
+pub const TL_PRESET_4H_TICKS: u64 = 288_000u64
+
+/// Default forecast input duration in ticks (1 minute at 20 TPS).
+pub const TL_DEFAULT_FORECAST_TICKS: u64 = 1_200u64
+
+/// One-line scope note displayed on the Timeline tab.
+pub const TL_REWIND_CAVEAT: str = "Rewinds mod state, Marrow blocks, synced containers, and player inventory; vanilla terrain stays as-is."
+
+// Neutral-deepslate bevel and state colors matching `DESIGN_BIBLE.md` Section 3 & 6b.
+priv const TL_COL_SHADOW: u32 = 0x0000008Cu32
+priv const TL_COL_BTN_HI: u32 = 0x5C5C5CFFu32
+priv const TL_COL_BTN_LO: u32 = 0x1A1A1AFFu32
+priv const TL_COL_BTN_DISABLED: u32 = 0x282828FFu32
+priv const TL_COL_BTN_DISABLED_HI: u32 = 0x333333FFu32
+priv const TL_COL_BTN_DISABLED_LO: u32 = 0x181818FFu32
+priv const TL_COL_BTN_SEL: u32 = 0x404040FFu32
+priv const TL_COL_BTN_SEL_HI: u32 = 0x646464FFu32
+priv const TL_COL_RED_HI: u32 = 0xEA5269FFu32
+priv const TL_COL_RED_LO: u32 = 0x610C19FFu32
+priv const TL_COL_TAB_IDLE: u32 = 0x1B1B1BFFu32
+priv const TL_COL_TAB_HOVER: u32 = 0x2A2A2AFFu32
+priv const TL_COL_ROW_HOVER: u32 = 0x242424FFu32
+priv const TL_COL_ROW_SEL: u32 = 0x343434FFu32
+priv const TL_COL_ROW_ALT: u32 = 0x181818FFu32
+priv const TL_COL_INPUT_HOVER: u32 = 0x787878FFu32
+priv const TL_COL_SCROLL_TRACK: u32 = 0x0E0E0EFFu32
+priv const TL_COL_SCROLL_THUMB: u32 = 0x4A4A4AFFu32
+priv const TL_COL_SCROLL_HI: u32 = 0x787878FFu32
+priv const TL_COL_SCROLL_LO: u32 = 0x242424FFu32
+priv const TL_COL_INK_WHITE: u32 = 0xFFFFFFFFu32
+priv const TL_COL_PROG_FILL: u32 = 0x6BD586FFu32
+priv const TL_COL_PROG_HI: u32 = 0x9BE8AEFFu32
+priv const TL_COL_PROG_LO: u32 = 0x3C8A50FFu32
+
+priv const TL_PANEL_MAX_W: f32 = 408.0f32
+priv const TL_PANEL_MAX_H: f32 = 256.0f32
+priv const TL_PANEL_PAD: f32 = 8.0f32
+priv const TL_SCROLL_W: f32 = 6.0f32
+priv const TL_FONT_H: f32 = 8.0f32
+priv const TL_SNAP_ROW_H: f32 = 13.0f32
+priv const TL_DELTA_ROW_H: f32 = 11.0f32
+priv const TL_MAX_LABEL_CHARS: u32 = 64u32
+priv const TL_MAX_FORECAST_CHARS: u32 = 16u32
+
+/// Persistent per-session UI state for the built-in `0xFF02` Timeline screen.
+/// Stored inside `TimelineBox` (`SLOT_TIMELINE = 9`) so closed screens cost zero bytes.
+pub struct TimelineUiState {
+    /// Active tab (`TL_TAB_CATCHUP` or `TL_TAB_TIMELINE`).
+    pub active_tab: u8
+    /// Currently selected fast-forward / catch-up tick count.
+    pub selected_ticks: u64
+    /// When `true`, disables `TIMELINE_QUIET_WINDOW` steady-state early exit.
+    pub exact: bool
+    /// Currently selected snapshot ID in the Timeline list (`0` when none).
+    pub selected_snap_id: u64
+    /// Snapshot ID armed for inline 2-click rewind confirmation (`0` when disarmed).
+    pub confirm_rewind_id: u64
+    /// First visible row index in the snapshot list well.
+    pub snap_scroll: u64
+    /// First visible row index in the receipt resource-delta well.
+    pub receipt_scroll: u64
+    /// `true` once `tl.forecast.input` has been seeded with its default value.
+    pub forecast_seeded: bool
+    /// Short transient status or validation message shown inline.
+    pub status_msg: str
+    /// `true` when `status_msg` represents a validation or queue error.
+    pub status_is_err: bool
+}
+
+/// Constructs the default `TimelineUiState` anchored on the `Catch-Up` tab.
+pub fn TimelineUiState.new() -> TimelineUiState {
+    TimelineUiState {
+        active_tab: TL_TAB_CATCHUP,
+        selected_ticks: TL_PRESET_15M_TICKS,
+        exact: false,
+        selected_snap_id: 0u64,
+        confirm_rewind_id: 0u64,
+        snap_scroll: 0u64,
+        receipt_scroll: 0u64,
+        forecast_seeded: false,
+        status_msg: "",
+        status_is_err: false,
+    }
+}
+
+/// Resets world-scoped selection, confirmation, scroll, and status fields in `st`.
+pub fn TimelineUiState.reset_world(mut st: TimelineUiState) {
+    st.selected_snap_id = 0u64
+    st.confirm_rewind_id = 0u64
+    st.snap_scroll = 0u64
+    st.receipt_scroll = 0u64
+    st.status_msg = ""
+    st.status_is_err = false
+}
+
+// -----------------------------------------------------------------------------
+// Pure formatting, duration parsing, and Q28 JSON action encoding
+// -----------------------------------------------------------------------------
+
+priv fn tl_ui_bytes_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+/// Strips ASCII control characters, trims surrounding whitespace, and clamps
+/// `raw` to `TIMELINE_MAX_LABEL_BYTES` on a valid UTF-8 boundary.
+pub fn rt_timeline_sanitize_label(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    let src: [u8] = trimmed
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        if src.len() < TIMELINE_MAX_LABEL_BYTES { src.len() } else { TIMELINE_MAX_LABEL_BYTES },
+    )
+    let i: u64 = 0u64
+    while i < src.len() {
+        let c: u8 = src[i]
+        if c >= 0x20u8 && c != 0x7Fu8 {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    let clean: str = tl_ui_bytes_str(out)
+    if clean.len() <= TIMELINE_MAX_LABEL_BYTES {
+        clean
+    } else {
+        let cut: u64 = prim.utf8_clamp_boundary(clean, TIMELINE_MAX_LABEL_BYTES)
+        clean[0u64..cut].clone()
+    }
+}
+
+/// Parses a tick count or compact duration string (`"1200"`, `"1200t"`, `"30s"`,
+/// `"10m"`, `"1h"`, `"8h"`) into ticks in `1..=TIMELINE_MAX_TICKS`.
+pub fn rt_timeline_parse_duration_ticks(raw: str) -> Option<u64> {
+    let s: str = raw.trim()
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return .None
+    }
+    let last: u8 = bytes[n - 1u64]
+    let mult: u64 = 1u64
+    let num_end: u64 = n
+    if last == 't' || last == 'T' {
+        mult = 1u64
+        num_end = n - 1u64
+    } else if last == 's' || last == 'S' {
+        mult = 20u64
+        num_end = n - 1u64
+    } else if last == 'm' || last == 'M' {
+        mult = 1_200u64
+        num_end = n - 1u64
+    } else if last == 'h' || last == 'H' {
+        mult = 72_000u64
+        num_end = n - 1u64
+    }
+    if num_end == 0u64 {
+        return .None
+    }
+    let num_part: str = s[0u64..num_end].trim()
+    let .Some(val) = tl_parse_u64_strict(num_part) else {
+        return .None
+    }
+    if val == 0u64 {
+        return .None
+    }
+    let total: u64 = std.u64.saturating_mul(val, mult)
+    if total == 0u64 || total > TIMELINE_MAX_TICKS {
+        return .None
+    }
+    .Some(total)
+}
+
+/// Encodes a `snapshot` action payload for `QUERY_TIMELINE_ACTION` (`28`).
+pub fn rt_timeline_encode_snapshot_action(label: str) -> str {
+    let clean: str = rt_timeline_sanitize_label(label)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + clean.len())
+    out.push_str("{\"op\":\"snapshot\",\"label\":")
+    json_push_str(mut out, clean)
+    out.push_byte('}')
+    tl_ui_bytes_str(out)
+}
+
+/// Encodes a `rewind` action payload for `QUERY_TIMELINE_ACTION` (`28`).
+pub fn rt_timeline_encode_rewind_action(id: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("{\"op\":\"rewind\",\"id\":")
+    out.push_u64(id)
+    out.push_byte('}')
+    tl_ui_bytes_str(out)
+}
+
+/// Encodes a tick-bounded simulation action (`catchup_start`, `catchup_preview`,
+/// `forecast`, or `ff`) for `QUERY_TIMELINE_ACTION` (`28`).
+pub fn rt_timeline_encode_sim_action(op: str, ticks: u64, max_ms: u64, exact: bool) -> str {
+    let clamped: u64 = if ticks == 0u64 {
+        1u64
+    } else if ticks > TIMELINE_MAX_TICKS {
+        TIMELINE_MAX_TICKS
+    } else {
+        ticks
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("{\"op\":")
+    json_push_str(mut out, op)
+    out.push_str(",\"ticks\":")
+    out.push_u64(clamped)
+    out.push_str(",\"max_ms\":")
+    out.push_u64(max_ms)
+    out.push_str(",\"exact\":")
+    out.push_str(if exact { "true" } else { "false" })
+    out.push_byte('}')
+    tl_ui_bytes_str(out)
+}
+
+/// Encodes a parameterless timeline action (`catchup_skip` or `cancel`) for `QUERY_TIMELINE_ACTION` (`28`).
+pub fn rt_timeline_encode_simple_action(op: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("{\"op\":")
+    json_push_str(mut out, op)
+    out.push_byte('}')
+    tl_ui_bytes_str(out)
+}
+
+priv fn tl_ui_fmt_duration_secs(secs: u64) -> str {
+    if secs < 60u64 {
+        return "${secs}s"
+    }
+    let mins: u64 = secs / 60u64
+    let rem_s: u64 = secs % 60u64
+    if mins < 60u64 {
+        return if rem_s == 0u64 { "${mins}m" } else { "${mins}m ${rem_s}s" }
+    }
+    let hrs: u64 = mins / 60u64
+    let rem_m: u64 = mins % 60u64
+    if hrs < 48u64 {
+        return if rem_m == 0u64 { "${hrs}h" } else { "${hrs}h ${rem_m}m" }
+    }
+    let days: u64 = hrs / 24u64
+    let rem_h: u64 = hrs % 24u64
+    if rem_h == 0u64 { "${days}d" } else { "${days}d ${rem_h}h" }
+}
+
+priv fn tl_ui_fmt_ticks_short(ticks: u64) -> str {
+    if ticks < 20u64 {
+        return "${ticks}t"
+    }
+    tl_ui_fmt_duration_secs(ticks / 20u64)
+}
+
+priv fn tl_ui_fmt_age(cur_tick: u64, snap_tick: u64) -> str {
+    if cur_tick == snap_tick {
+        return "now"
+    }
+    if cur_tick > snap_tick {
+        let dt: u64 = cur_tick - snap_tick
+        if dt < 20u64 {
+            return "now"
+        }
+        let d: str = tl_ui_fmt_duration_secs(dt / 20u64)
+        return "${d} ago"
+    }
+    let ahead: u64 = snap_tick - cur_tick
+    if ahead < 20u64 {
+        return "+${ahead}t"
+    }
+    let d: str = tl_ui_fmt_duration_secs(ahead / 20u64)
+    "+${d}"
+}
+
+priv fn tl_ui_fmt_bytes(n: u64) -> str {
+    if n < 1024u64 {
+        return "${n} B"
+    }
+    if n < 1_048_576u64 {
+        let tenths: u64 = (n * 10u64) / 1024u64
+        let whole: u64 = tenths / 10u64
+        let frac: u64 = tenths % 10u64
+        return "${whole}.${frac} KB"
+    }
+    let tenths: u64 = std.u64.saturating_mul(n, 10u64) / 1_048_576u64
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    "${whole}.${frac} MB"
+}
+
+priv fn tl_ui_fmt_ms(ns: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let whole: u64 = ns / TL_NS_PER_MS
+    let frac: u64 = (ns % TL_NS_PER_MS) / 10_000u64
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 10u64 { out.push_byte('0') }
+    out.push_u64(frac)
+    out.push_str(" ms")
+    tl_ui_bytes_str(out)
+}
+
+priv fn tl_ui_fmt_speedup(ticks_run: u64, wall_ns: u64) -> str {
+    if ticks_run == 0u64 {
+        return "0.0x"
+    }
+    if wall_ns == 0u64 {
+        return "--"
+    }
+    let sim_ns: u64 = std.u64.saturating_mul(ticks_run, TL_NS_PER_TICK)
+    let tenths: u64 = std.u64.saturating_mul(sim_ns, 10u64) / wall_ns
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    if whole >= 100u64 {
+        "${whole}x"
+    } else {
+        "${whole}.${frac}x"
+    }
+}
+
+priv fn tl_ui_fmt_signed(v: i64, unit: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
+    if v > 0i64 {
+        out.push_byte('+')
+    }
+    out.push_i64(v)
+    if unit.len() > 0u64 {
+        out.push_str(unit)
+    }
+    tl_ui_bytes_str(out)
+}
+
+priv fn tl_ui_fmt_hex8(v: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        out.push_byte(digits[(v >> shift) & 0xFu64])
+        i += 1u64
+    }
+    tl_ui_bytes_str(out)
+}
+
+priv fn tl_ui_domain_name(domain: u8) -> str {
+    if domain == 0u8 {
+        "Item"
+    } else if domain == 1u8 {
+        "Fluid"
+    } else if domain == 2u8 {
+        "Energy"
+    } else if domain == 3u8 {
+        "Chem"
+    } else {
+        "Res"
+    }
+}
+
+priv fn tl_ui_domain_unit(domain: u8) -> str {
+    if domain == 1u8 || domain == 3u8 {
+        " mB"
+    } else if domain == 2u8 {
+        " FE"
+    } else {
+        ""
+    }
+}
+
+priv fn tl_ui_stop_color(reason: str) -> u32 {
+    if reason == "completed" {
+        BUILTIN_COL_STATUS_OK
+    } else if reason == "steady_state_idle" || reason == "budget_ms" {
+        BUILTIN_COL_STATUS_WARN
+    } else if reason == "mod_trap" {
+        BUILTIN_COL_STATUS_ERR
+    } else {
+        BUILTIN_COL_INK_SECONDARY
+    }
+}
+
+priv fn tl_ui_stop_label(reason: str) -> str {
+    if reason == "completed" {
+        "Done"
+    } else if reason == "steady_state_idle" {
+        "Idle (steady)"
+    } else if reason == "budget_ms" {
+        "Time limit"
+    } else if reason == "mod_trap" {
+        "Mod trap"
+    } else if reason == "cancelled" {
+        "Cancelled"
+    } else {
+        reason.clone()
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Integer-snapped, 0px-radius neutral-deepslate drawing primitives
+// -----------------------------------------------------------------------------
+
+priv fn tl_ui_floor(v: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        return 0.0f32
+    }
+    let r: f32 = std.f32.floor(v)
+    if r == 0.0f32 { 0.0f32 } else { r }
+}
+
+priv fn tl_ui_min(a: f32, b: f32) -> f32 {
+    if a <= b { a } else { b }
+}
+
+priv fn tl_ui_max(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn tl_ui_fill(mut ctx: ui.UiContext, x: f32, y: f32, w: f32, h: f32, rgba: u32) {
+    if !(w > 0.0f32) || !(h > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    ui.rect_fill(
+        mut ctx,
+        marrow.Rect { x: tl_ui_floor(x), y: tl_ui_floor(y), w: tl_ui_floor(w), h: tl_ui_floor(h) },
+        rgba,
+        0u8,
+    )
+}
+
+priv fn tl_ui_frame1(mut ctx: ui.UiContext, r: marrow.Rect, rgba: u32) {
+    if !(r.w >= 1.0f32) || !(r.h >= 1.0f32) {
+        return
+    }
+    tl_ui_fill(mut ctx, r.x, r.y, r.w, 1.0f32, rgba)
+    if r.h > 1.0f32 {
+        tl_ui_fill(mut ctx, r.x, r.y + r.h - 1.0f32, r.w, 1.0f32, rgba)
+    }
+    if r.h > 2.0f32 {
+        tl_ui_fill(mut ctx, r.x, r.y + 1.0f32, 1.0f32, r.h - 2.0f32, rgba)
+        if r.w > 1.0f32 {
+            tl_ui_fill(mut ctx, r.x + r.w - 1.0f32, r.y + 1.0f32, 1.0f32, r.h - 2.0f32, rgba)
+        }
+    }
+}
+
+priv fn tl_ui_bevel1(mut ctx: ui.UiContext, x: f32, y: f32, w: f32, h: f32, face: u32, tl: u32, br: u32) {
+    if !(w >= 1.0f32) || !(h >= 1.0f32) {
+        return
+    }
+    tl_ui_fill(mut ctx, x, y, w, h, face)
+    tl_ui_fill(mut ctx, x, y, w, 1.0f32, tl)
+    if h > 2.0f32 {
+        tl_ui_fill(mut ctx, x, y + 1.0f32, 1.0f32, h - 2.0f32, tl)
+    }
+    if h > 1.0f32 {
+        tl_ui_fill(mut ctx, x, y + h - 1.0f32, w, 1.0f32, br)
+    }
+    if w > 1.0f32 && h > 2.0f32 {
+        tl_ui_fill(mut ctx, x + w - 1.0f32, y + 1.0f32, 1.0f32, h - 2.0f32, br)
+    }
+}
+
+/// Draws a raised neutral-deepslate panel with a 1px `#060606` outline,
+/// stepped 1px notched corners, 2px top-left/bottom-right bevels, and a
+/// directional down-right drop shadow.
+priv fn tl_ui_draw_panel(mut ctx: ui.UiContext, th: kit_studio.StudioTheme, r: marrow.Rect) {
+    let x: f32 = tl_ui_floor(r.x)
+    let y: f32 = tl_ui_floor(r.y)
+    let w: f32 = tl_ui_floor(r.w)
+    let h: f32 = tl_ui_floor(r.h)
+    if w < 8.0f32 || h < 8.0f32 {
+        return
+    }
+    // Directional down-right shadow (top-left light source).
+    tl_ui_fill(mut ctx, x + 4.0f32, y + 4.0f32, w, h, TL_COL_SHADOW)
+
+    // Stepped 1px notched outer outline.
+    let out_col: u32 = th.tokens.border_outer
+    tl_ui_fill(mut ctx, x + 1.0f32, y, w - 2.0f32, 1.0f32, out_col)
+    tl_ui_fill(mut ctx, x + 1.0f32, y + h - 1.0f32, w - 2.0f32, 1.0f32, out_col)
+    tl_ui_fill(mut ctx, x, y + 1.0f32, 1.0f32, h - 2.0f32, out_col)
+    tl_ui_fill(mut ctx, x + w - 1.0f32, y + 1.0f32, 1.0f32, h - 2.0f32, out_col)
+
+    // Panel face and crisp 2px 9-slice bevel (TL highlight, BR shadow).
+    tl_ui_fill(mut ctx, x + 1.0f32, y + 1.0f32, w - 2.0f32, h - 2.0f32, th.tokens.surface_bg)
+    tl_ui_fill(mut ctx, x + 1.0f32, y + 1.0f32, w - 3.0f32, 2.0f32, th.tokens.bevel_light)
+    tl_ui_fill(mut ctx, x + 1.0f32, y + 1.0f32, 2.0f32, h - 3.0f32, th.tokens.bevel_light)
+    tl_ui_fill(mut ctx, x + 2.0f32, y + h - 3.0f32, w - 3.0f32, 2.0f32, th.tokens.bevel_dark)
+    tl_ui_fill(mut ctx, x + w - 3.0f32, y + 2.0f32, 2.0f32, h - 3.0f32, th.tokens.bevel_dark)
+}
+
+priv fn tl_ui_text(mut ctx: ui.UiContext, s: str, x: f32, y: f32, rgba: u32) {
+    if s.len() == 0u64 || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    ui.draw_rich_text(mut ctx, s, tl_ui_floor(x), tl_ui_floor(y), 1.0f32, rgba, true)
+}
+
+priv fn tl_ui_truncate(ctx: ui.UiContext, s: str, max_w: f32) -> str {
+    if !(max_w > 0.0f32) || s.len() == 0u64 {
+        return ""
+    }
+    if ui.measure_text_ctx(ctx, s, 1.0f32) <= max_w {
+        return s.clone()
+    }
+    let raw: [u8] = s
+    let ell_w: f32 = ui.measure_text_ctx(ctx, "..", 1.0f32)
+    let use_ell: bool = max_w > ell_w
+    let budget: f32 = if use_ell { max_w - ell_w } else { max_w }
+    let pos: u64 = 0u64
+    let used: f32 = 0.0f32
+    while pos < raw.len() {
+        let (slot, step): (u32, u64) = ui.decode_utf8_glyph(raw, pos)
+        if step == 0u64 {
+            break
+        }
+        let adv: f32 = ui.glyph_advance_ctx(ctx, slot)
+        if used + adv > budget {
+            break
+        }
+        used += adv
+        pos += step
+    }
+    if !use_ell {
+        return s[0u64..pos].clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pos + 2u64)
+    out.push_str(s[0u64..pos])
+    out.push_str("..")
+    tl_ui_bytes_str(out)
+}
+
+/// Draws a chunky Minecraft beveled button and emits its semantic `UiRole.Button` node.
+/// Supports secondary stone, selected toggle, single primary crimson CTA, and disabled states.
+priv fn tl_ui_button(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    id: str,
+    label: str,
+    r: marrow.Rect,
+    enabled: bool,
+    primary: bool,
+    selected: bool,
+) -> bool {
+    let sr: marrow.Rect = marrow.Rect {
+        x: tl_ui_floor(r.x),
+        y: tl_ui_floor(r.y),
+        w: tl_ui_floor(r.w),
+        h: tl_ui_floor(r.h),
+    }
+    let hovered: bool = enabled && ui.is_hovered(ctx, sr)
+    if ui.is_hovered(ctx, sr) {
+        ui.set_capture_mouse(mut ctx, true)
+    }
+    let injected: bool = ui.consume_click(mut ctx, id)
+    let clicked: bool = enabled && ((hovered && ctx.mouse_clicked) || injected)
+    let pressed: bool = hovered && ctx.mouse_down
+
+    if sr.w >= 4.0f32 && sr.h >= 4.0f32 {
+        let outer: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
+        let (face, hi, lo, ink): (u32, u32, u32, u32) = if !enabled {
+            (TL_COL_BTN_DISABLED, TL_COL_BTN_DISABLED_HI, TL_COL_BTN_DISABLED_LO, th.tokens.text_muted)
+        } else if primary {
+            let f: u32 = if hovered { th.tokens.accent_hover } else { th.tokens.accent }
+            (f, TL_COL_RED_HI, TL_COL_RED_LO, TL_COL_INK_WHITE)
+        } else if selected {
+            let f: u32 = if hovered { th.tokens.surface_3 } else { TL_COL_BTN_SEL }
+            (f, TL_COL_BTN_SEL_HI, TL_COL_BTN_LO, TL_COL_INK_WHITE)
+        } else {
+            let f: u32 = if hovered { th.tokens.surface_3 } else { th.tokens.surface_2 }
+            (f, TL_COL_BTN_HI, TL_COL_BTN_LO, th.tokens.text_primary)
+        }
+        tl_ui_frame1(mut ctx, sr, outer)
+        let tl_c: u32 = if pressed { lo } else { hi }
+        let br_c: u32 = if pressed { hi } else { lo }
+        tl_ui_bevel1(mut ctx, sr.x + 1.0f32, sr.y + 1.0f32, sr.w - 2.0f32, sr.h - 2.0f32, face, tl_c, br_c)
+        if label.len() > 0u64 && sr.w > 6.0f32 {
+            let fit: str = tl_ui_truncate(ctx, label, sr.w - 6.0f32)
+            let tw: f32 = ui.measure_text_ctx(ctx, fit, 1.0f32)
+            let tx: f32 = sr.x + tl_ui_floor((sr.w - tw) * 0.5f32)
+            let ty: f32 = sr.y + tl_ui_floor((sr.h - TL_FONT_H) * 0.5f32) + (if pressed { 1.0f32 } else { 0.0f32 })
+            tl_ui_text(mut ctx, fit, tx, ty, ink)
+        }
+    }
+
+    ui.push_ui_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Button,
+        label,
+        if selected { 1.0f32 } else { 0.0f32 },
+        selected,
+        enabled,
+        pressed,
+        sr,
+    )
+    clicked
+}
+
+/// Draws a beveled stone navigation tab (physically fused at its bottom edge when active).
+priv fn tl_ui_tab(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    id: str,
+    label: str,
+    r: marrow.Rect,
+    active: bool,
+) -> bool {
+    let sr: marrow.Rect = marrow.Rect {
+        x: tl_ui_floor(r.x),
+        y: tl_ui_floor(r.y),
+        w: tl_ui_floor(r.w),
+        h: tl_ui_floor(r.h),
+    }
+    let hovered: bool = ui.is_hovered(ctx, sr)
+    if hovered {
+        ui.set_capture_mouse(mut ctx, true)
+    }
+    let injected: bool = ui.consume_click(mut ctx, id)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+
+    if sr.w >= 6.0f32 && sr.h >= 6.0f32 {
+        let dy: f32 = if active { 0.0f32 } else { 2.0f32 }
+        let ty0: f32 = sr.y + dy
+        let th0: f32 = sr.h - dy
+        let outer: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
+        let face: u32 = if active {
+            th.tokens.surface_2
+        } else if hovered {
+            TL_COL_TAB_HOVER
+        } else {
+            TL_COL_TAB_IDLE
+        }
+        let hi: u32 = if active { TL_COL_BTN_HI } else { th.tokens.bevel_light }
+        let lo: u32 = if active { TL_COL_BTN_LO } else { th.tokens.bevel_dark }
+        // Top, left, right outline (active tab drops down over the seam).
+        tl_ui_fill(mut ctx, sr.x + 1.0f32, ty0, sr.w - 2.0f32, 1.0f32, outer)
+        tl_ui_fill(mut ctx, sr.x, ty0 + 1.0f32, 1.0f32, th0 - 1.0f32, outer)
+        tl_ui_fill(mut ctx, sr.x + sr.w - 1.0f32, ty0 + 1.0f32, 1.0f32, th0 - 1.0f32, outer)
+        tl_ui_fill(mut ctx, sr.x + 1.0f32, ty0 + 1.0f32, sr.w - 2.0f32, th0 - 1.0f32, face)
+        tl_ui_fill(mut ctx, sr.x + 1.0f32, ty0 + 1.0f32, sr.w - 2.0f32, 1.0f32, hi)
+        tl_ui_fill(mut ctx, sr.x + 1.0f32, ty0 + 1.0f32, 1.0f32, th0 - 1.0f32, hi)
+        tl_ui_fill(mut ctx, sr.x + sr.w - 2.0f32, ty0 + 2.0f32, 1.0f32, th0 - 2.0f32, lo)
+        if !active {
+            tl_ui_fill(mut ctx, sr.x, sr.y + sr.h - 1.0f32, sr.w, 1.0f32, th.tokens.border_outer)
+        }
+        let ink: u32 = if active {
+            TL_COL_INK_WHITE
+        } else if hovered {
+            th.tokens.text_primary
+        } else {
+            th.tokens.text_secondary
+        }
+        let fit: str = tl_ui_truncate(ctx, label, sr.w - 8.0f32)
+        let tw: f32 = ui.measure_text_ctx(ctx, fit, 1.0f32)
+        let tx: f32 = sr.x + tl_ui_floor((sr.w - tw) * 0.5f32)
+        let ty: f32 = ty0 + tl_ui_floor((th0 - TL_FONT_H) * 0.5f32) + 1.0f32
+        tl_ui_text(mut ctx, fit, tx, ty, ink)
+    }
+
+    ui.push_ui_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Tab,
+        label,
+        if active { 1.0f32 } else { 0.0f32 },
+        active,
+        true,
+        hovered && ctx.mouse_down,
+        sr,
+    )
+    clicked
+}
+
+/// Draws a neutral-deepslate single-line `EditBox` backed by `ui.draw_text_field_ex`.
+priv fn tl_ui_text_field(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    id: str,
+    r: marrow.Rect,
+    placeholder: str,
+    max_chars: u32,
+) -> ui.TextFieldEvent {
+    let sr: marrow.Rect = marrow.Rect {
+        x: tl_ui_floor(r.x),
+        y: tl_ui_floor(r.y),
+        w: tl_ui_floor(r.w),
+        h: tl_ui_floor(r.h),
+    }
+    tl_ui_fill(mut ctx, sr.x, sr.y, sr.w, sr.h, th.tokens.surface_1)
+    let inner: marrow.Rect = marrow.Rect {
+        x: sr.x + 3.0f32,
+        y: sr.y + 1.0f32,
+        w: tl_ui_max(sr.w - 6.0f32, 0.0f32),
+        h: tl_ui_max(sr.h - 2.0f32, 0.0f32),
+    }
+    let ev: ui.TextFieldEvent = ui.draw_text_field_ex(mut ctx, id, inner, placeholder, max_chars, false, true)
+    let outer_hov: bool = ev.hovered || ui.is_hovered(ctx, sr)
+    if outer_hov {
+        ui.set_capture_mouse(mut ctx, true)
+    }
+    let border_col: u32 = if ev.focused {
+        th.tokens.border_focus
+    } else if outer_hov {
+        TL_COL_INPUT_HOVER
+    } else {
+        th.tokens.border_inner
+    }
+    tl_ui_frame1(mut ctx, sr, border_col)
+    ev
+}
+
+/// Applies mouse-wheel and click/drag scrolling on a recessed well and draws a chunky
+/// neutral-deepslate pixel scrollbar when `total > visible`. Returns the clamped offset.
+priv fn tl_ui_scroll_well(
+    mut ctx: ui.UiContext,
+    well_r: marrow.Rect,
+    track_r: marrow.Rect,
+    offset: u64,
+    visible: u64,
+    total: u64,
+) -> u64 {
+    if visible == 0u64 || total <= visible {
+        return 0u64
+    }
+    let max_off: u64 = total - visible
+    let cur: u64 = if offset > max_off { max_off } else { offset }
+    if ui.is_hovered(ctx, well_r) && ctx.scroll_y != 0.0f32 && std.f32.is_finite(ctx.scroll_y) {
+        if ctx.scroll_y > 0.0f32 {
+            let step: u64 = if ctx.scroll_y >= 2.0f32 { 3u64 } else { 1u64 }
+            cur = if cur > step { cur - step } else { 0u64 }
+        } else {
+            let step: u64 = if ctx.scroll_y <= -2.0f32 { 3u64 } else { 1u64 }
+            let next: u64 = std.u64.saturating_add(cur, step)
+            cur = if next > max_off { max_off } else { next }
+        }
+    }
+
+    let tx: f32 = tl_ui_floor(track_r.x)
+    let ty: f32 = tl_ui_floor(track_r.y)
+    let tw: f32 = tl_ui_floor(track_r.w)
+    let th: f32 = tl_ui_floor(track_r.h)
+    if tw >= 4.0f32 && th >= 8.0f32 {
+        let ratio: f32 = visible.to_f32() / total.to_f32()
+        let min_thumb: f32 = tl_ui_min(10.0f32, th)
+        let thumb_h: f32 = tl_ui_max(min_thumb, tl_ui_floor(th * ratio))
+        let travel: f32 = tl_ui_max(th - thumb_h, 0.0f32)
+        if ui.is_hovered(ctx, track_r) && ctx.mouse_down && travel > 0.0f32 {
+            let rel: f32 = (ctx.mouse_y - ty - thumb_h * 0.5f32) / travel
+            let clamped_rel: f32 = if rel <= 0.0f32 { 0.0f32 } else if rel >= 1.0f32 { 1.0f32 } else { rel }
+            let picked: u64 = std.f32.round(clamped_rel * max_off.to_f32()).to_u64()
+            cur = if picked > max_off { max_off } else { picked }
+        }
+        let thumb_y: f32 = if travel > 0.0f32 {
+            ty + tl_ui_floor(travel * (cur.to_f32() / max_off.to_f32()))
+        } else {
+            ty
+        }
+        tl_ui_fill(mut ctx, tx, ty, tw, th, TL_COL_SCROLL_TRACK)
+        tl_ui_bevel1(mut ctx, tx, thumb_y, tw, thumb_h, TL_COL_SCROLL_THUMB, TL_COL_SCROLL_HI, TL_COL_SCROLL_LO)
+    }
+    cur
+}
+
+/// Closes `SCREEN_TIMELINE` safely from inside `HOOK_HUD_2D` where `SLOT_UI` is
+/// already taken by the caller (so `rt_clear_ui_focus()` must NOT be called).
+priv fn tl_ui_close_screen_in_draw(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+) needs { sys.SysC, RtC } {
+    core.pending_builtin_screen = 0u16
+    if core.builtin_screen != SCREEN_TIMELINE {
+        return
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let owns_bridge: bool = rt_bridge_has_marrow_screen(b_sl[0u64])
+            && b_sl[0u64].active_screen_id == SCREEN_TIMELINE.to_u32()
+        let ok: bool = if owns_bridge {
+            rtw_close_screen(mut b_sl[0u64])
+        } else {
+            true
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if !ok {
+            return
+        }
+    }
+    core.builtin_screen = 0u16
+    // Ensure HOOK_HUD_2D emits OUT_GRAB_CURSOR even when closed on its very first rendered frame.
+    core.prev_builtin_screen_open = true
+    let shown_now: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, shown_now & (~RT_MC_SCREEN_MARROW))
+    ui.clear_focus(mut ctx)
+    core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+    rt_release_focused_captured_keys(mut core)
+    if core.initialized {
+        rt_refresh_active_hooks_mask(mut core, core.frame_addr)
+    }
+}
+
+priv fn tl_ui_enqueue(mut tl: TimelineBox, move json: str, is_cancel: bool, ok_msg: str) -> bool {
+    if tl_queue_action_json(mut tl, move json, is_cancel) {
+        tl.ui.status_msg = ok_msg.clone()
+        tl.ui.status_is_err = false
+        true
+    } else {
+        tl.ui.status_msg = "Action queue full; wait a tick."
+        tl.ui.status_is_err = true
+        false
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Receipt & Catch-Up tab
+// -----------------------------------------------------------------------------
+
+priv struct TlDeltaLine {
+    pub left: str
+    pub right: str
+    pub color: u32
+}
+
+priv fn tl_ui_collect_delta_lines(r: LastReceipt) -> Vec<TlDeltaLine> {
+    let lines: Vec<TlDeltaLine> = Vec.new<TlDeltaLine>()
+    if r.delta_items != 0i64 {
+        lines.push(TlDeltaLine {
+            left: "Total items",
+            right: tl_ui_fmt_signed(r.delta_items, ""),
+            color: if r.delta_items > 0i64 { BUILTIN_COL_STATUS_OK } else { BUILTIN_COL_STATUS_ERR },
+        })
+    }
+    if r.delta_fluid_mb != 0i64 {
+        lines.push(TlDeltaLine {
+            left: "Total fluid",
+            right: tl_ui_fmt_signed(r.delta_fluid_mb, " mB"),
+            color: if r.delta_fluid_mb > 0i64 { BUILTIN_COL_STATUS_OK } else { BUILTIN_COL_STATUS_ERR },
+        })
+    }
+    if r.delta_energy_fe != 0i64 {
+        lines.push(TlDeltaLine {
+            left: "Total energy",
+            right: tl_ui_fmt_signed(r.delta_energy_fe, " FE"),
+            color: if r.delta_energy_fe > 0i64 { BUILTIN_COL_STATUS_OK } else { BUILTIN_COL_STATUS_ERR },
+        })
+    }
+    if r.delta_chem_mb != 0i64 {
+        lines.push(TlDeltaLine {
+            left: "Total chemical",
+            right: tl_ui_fmt_signed(r.delta_chem_mb, " mB"),
+            color: if r.delta_chem_mb > 0i64 { BUILTIN_COL_STATUS_OK } else { BUILTIN_COL_STATUS_ERR },
+        })
+    }
+    if r.dropped_items > 0u64 {
+        lines.push(TlDeltaLine {
+            left: "Dropped items",
+            right: "${r.dropped_items}",
+            color: BUILTIN_COL_STATUS_WARN,
+        })
+    }
+    let i: u64 = 0u64
+    while i < r.port_deltas.len() {
+        let d: TimelinePortDelta = r.port_deltas[i]
+        let src: str = if d.source == TL_SRC_PORT_BUS { "bus" } else { "chest" }
+        let dom: str = tl_ui_domain_name(d.domain)
+        let hx: str = tl_ui_fmt_hex8(d.resource_hash)
+        let left: str = if d.meta_id != 0u32 {
+            "${dom} ${hx}#${d.meta_id} (${src})"
+        } else {
+            "${dom} ${hx} (${src})"
+        }
+        let unit: str = tl_ui_domain_unit(d.domain)
+        let right: str = tl_ui_fmt_signed(d.delta, unit)
+        let col: u32 = if d.delta > 0i64 {
+            BUILTIN_COL_STATUS_OK
+        } else if d.delta < 0i64 {
+            BUILTIN_COL_STATUS_ERR
+        } else {
+            BUILTIN_COL_INK_MUTED
+        }
+        lines.push(TlDeltaLine { left: move left, right: move right, color: col })
+        i += 1u64
+    }
+    lines
+}
+
+priv fn tl_ui_draw_progress(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    r: marrow.Rect,
+    tl: TimelineBox,
+    pending_flush: u64,
+) {
+    let sr: marrow.Rect = marrow.Rect {
+        x: tl_ui_floor(r.x),
+        y: tl_ui_floor(r.y),
+        w: tl_ui_floor(r.w),
+        h: tl_ui_floor(r.h),
+    }
+    kit_studio.recessed_well(mut ctx, th, layout.rect(sr.x, sr.y, sr.w, sr.h))
+    let (frac, label, fill_c, hi_c, lo_c): (f32, str, u32, u32, u32) = match tl.active_job {
+        .Some(j) => {
+            let f: f32 = if j.ticks_requested > 0u64 {
+                let raw: f32 = j.ticks_run.to_f32() / j.ticks_requested.to_f32()
+                if raw > 1.0f32 { 1.0f32 } else if raw < 0.0f32 { 0.0f32 } else { raw }
+            } else {
+                0.0f32
+            }
+            let pct: u64 = if j.ticks_requested > 0u64 {
+                std.u64.saturating_mul(j.ticks_run, 100u64) / j.ticks_requested
+            } else {
+                0u64
+            }
+            let ms: str = tl_ui_fmt_ms(j.elapsed_ns)
+            let lbl: str = "Running ${j.ticks_run}/${j.ticks_requested} t (${pct}%) · ${ms}"
+            (f, move lbl, TL_COL_PROG_FILL, TL_COL_PROG_HI, TL_COL_PROG_LO)
+        },
+        .None => {
+            if pending_flush > 0u64 {
+                (1.0f32, "Applying ${pending_flush} world changes..", BUILTIN_COL_STATUS_WARN, 0xFCE6A8FFu32, 0x8F7228FFu32)
+            } else {
+                match tl.last_receipt {
+                    .Some(rc) => {
+                        let f: f32 = if rc.ticks_requested > 0u64 {
+                            let raw: f32 = rc.ticks_run.to_f32() / rc.ticks_requested.to_f32()
+                            if raw > 1.0f32 { 1.0f32 } else { raw }
+                        } else {
+                            0.0f32
+                        }
+                        let sl: str = tl_ui_stop_label(rc.stop_reason)
+                        let lbl: str = "${sl}: ${rc.ticks_run}/${rc.ticks_requested} t"
+                        let fc: u32 = if rc.stop_reason == "mod_trap" { BUILTIN_COL_STATUS_ERR } else { 0x3D6E4BFFu32 }
+                        let hc: u32 = if rc.stop_reason == "mod_trap" { 0xF7A09EFFu32 } else { 0x5B9B6DFFu32 }
+                        let lc: u32 = if rc.stop_reason == "mod_trap" { 0x7A2B29FFu32 } else { 0x23422CFFu32 }
+                        (f, move lbl, fc, hc, lc)
+                    },
+                    .None => (0.0f32, "Ready", 0u32, 0u32, 0u32),
+                }
+            }
+        },
+    }
+    let inner_w: f32 = tl_ui_max(sr.w - 2.0f32, 0.0f32)
+    let inner_h: f32 = tl_ui_max(sr.h - 2.0f32, 0.0f32)
+    if frac > 0.0f32 && inner_w >= 2.0f32 && inner_h >= 2.0f32 && fill_c != 0u32 {
+        let fw: f32 = tl_ui_max(1.0f32, tl_ui_floor(inner_w * frac))
+        tl_ui_bevel1(mut ctx, sr.x + 1.0f32, sr.y + 1.0f32, fw, inner_h, fill_c, hi_c, lo_c)
+    }
+    let fit: str = tl_ui_truncate(ctx, label, tl_ui_max(sr.w - 8.0f32, 0.0f32))
+    let tw: f32 = ui.measure_text_ctx(ctx, fit, 1.0f32)
+    let tx: f32 = sr.x + tl_ui_floor((sr.w - tw) * 0.5f32)
+    let ty: f32 = sr.y + tl_ui_floor((sr.h - TL_FONT_H) * 0.5f32)
+    tl_ui_text(mut ctx, fit, tx, ty, th.tokens.text_primary)
+
+    ui.push_ui_node(
+        mut ctx,
+        "tl.progress",
+        marrow.UiRole.Text,
+        label,
+        frac,
+        tl.active_job.is_some(),
+        true,
+        false,
+        sr,
+    )
+}
+
+priv fn tl_ui_draw_receipt_well(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    r: marrow.Rect,
+    mut tl: TimelineBox,
+) {
+    let sr: marrow.Rect = marrow.Rect {
+        x: tl_ui_floor(r.x),
+        y: tl_ui_floor(r.y),
+        w: tl_ui_floor(r.w),
+        h: tl_ui_floor(r.h),
+    }
+    kit_studio.recessed_well(mut ctx, th, layout.rect(sr.x, sr.y, sr.w, sr.h))
+    if sr.w < 16.0f32 || sr.h < 16.0f32 {
+        ui.push_ui_node(mut ctx, "tl.receipt", marrow.UiRole.Panel, "", 0.0f32, false, true, false, sr)
+        return
+    }
+
+    let ix: f32 = sr.x + 4.0f32
+    let iy: f32 = sr.y + 3.0f32
+    let iw: f32 = sr.w - 8.0f32
+    let ih: f32 = sr.h - 6.0f32
+
+    let node_label: str = ""
+    let next_scroll: u64 = tl.ui.receipt_scroll
+    match tl.last_receipt {
+        .None => {
+            node_label = "No simulation receipt yet"
+            let hint: str = tl_ui_truncate(ctx, "No run yet. Choose a duration, then click Simulate or Preview.", iw)
+            tl_ui_text(mut ctx, hint, ix, iy + tl_ui_floor((ih - TL_FONT_H) * 0.5f32), th.tokens.text_muted)
+            next_scroll = 0u64
+        },
+        .Some(rc) => {
+            let kind_lbl: str = if rc.kind == "forecast" {
+                "Preview (dry run)"
+            } else if rc.kind == "catchup" {
+                "Catch-Up"
+            } else {
+                "Fast-Forward"
+            }
+            let ms_s: str = tl_ui_fmt_ms(rc.wall_ns)
+            let spd_s: str = tl_ui_fmt_speedup(rc.ticks_run, rc.wall_ns)
+            let stop_s: str = tl_ui_stop_label(rc.stop_reason)
+            let line1: str = "${kind_lbl} · ${rc.ticks_run} t · ${ms_s} · ${spd_s}"
+            let stv_s: str = match rc.first_starved_tick {
+                .Some(t) => "t=${t}",
+                .None => "--",
+            }
+            let ful_s: str = match rc.first_full_tick {
+                .Some(t) => "t=${t}",
+                .None => "--",
+            }
+            let line2: str = "Coalesced: ${rc.coalesced_cmds} · Starved: ${stv_s} · Full: ${ful_s}"
+            node_label = "${rc.kind}:${rc.ticks_run}:${rc.stop_reason}:${spd_s}"
+
+            let clip_hdr: marrow.Rect = marrow.Rect { x: sr.x + 1.0f32, y: sr.y + 1.0f32, w: sr.w - 2.0f32, h: sr.h - 2.0f32 }
+            let _ch: u8 = ui.push_clip(mut ctx, clip_hdr)
+            let stop_w: f32 = ui.measure_text_ctx(ctx, stop_s, 1.0f32)
+            let l1_max: f32 = tl_ui_max(iw - stop_w - 6.0f32, 0.0f32)
+            tl_ui_text(mut ctx, tl_ui_truncate(ctx, line1, l1_max), ix, iy, th.tokens.text_primary)
+            if iw > stop_w + 16.0f32 {
+                tl_ui_text(mut ctx, stop_s, ix + iw - stop_w, iy, tl_ui_stop_color(rc.stop_reason))
+            }
+            if ih >= 22.0f32 {
+                tl_ui_text(mut ctx, tl_ui_truncate(ctx, line2, iw), ix, iy + 11.0f32, th.tokens.text_secondary)
+            }
+            ui.pop_clip(mut ctx)
+
+            let list_y: f32 = iy + 23.0f32
+            let list_h: f32 = sr.y + sr.h - 2.0f32 - list_y
+            if list_h >= TL_DELTA_ROW_H {
+                tl_ui_fill(mut ctx, sr.x + 2.0f32, list_y - 2.0f32, sr.w - 4.0f32, 1.0f32, th.tokens.bevel_dark)
+                let rows: Vec<TlDeltaLine> = tl_ui_collect_delta_lines(rc)
+                let total: u64 = rows.len()
+                if total == 0u64 {
+                    tl_ui_text(mut ctx, "No net resource changes recorded.", ix, list_y + 2.0f32, th.tokens.text_muted)
+                    next_scroll = 0u64
+                } else {
+                    let vis: u64 = tl_ui_floor(list_h / TL_DELTA_ROW_H).to_u64()
+                    let vis_eff: u64 = if vis == 0u64 { 1u64 } else { vis }
+                    let need_sb: bool = total > vis_eff
+                    let track_r: marrow.Rect = marrow.Rect {
+                        x: sr.x + sr.w - 2.0f32 - TL_SCROLL_W,
+                        y: list_y,
+                        w: TL_SCROLL_W,
+                        h: list_h,
+                    }
+                    let well_r: marrow.Rect = marrow.Rect { x: sr.x, y: list_y, w: sr.w, h: list_h }
+                    next_scroll = tl_ui_scroll_well(mut ctx, well_r, track_r, tl.ui.receipt_scroll, vis_eff, total)
+                    let row_w: f32 = if need_sb { iw - TL_SCROLL_W - 2.0f32 } else { iw }
+                    let _cl: u8 = ui.push_clip(mut ctx, marrow.Rect { x: sr.x + 2.0f32, y: list_y, w: row_w + 4.0f32, h: list_h })
+                    let ri: u64 = 0u64
+                    while ri < vis_eff && next_scroll + ri < total {
+                        let idx: u64 = next_scroll + ri
+                        let ry: f32 = list_y + ri.to_f32() * TL_DELTA_ROW_H
+                        if (idx & 1u64) == 1u64 {
+                            tl_ui_fill(mut ctx, sr.x + 2.0f32, ry, row_w + 4.0f32, TL_DELTA_ROW_H, TL_COL_ROW_ALT)
+                        }
+                        let rw: f32 = ui.measure_text_ctx(ctx, rows[idx].right, 1.0f32)
+                        let lw: f32 = tl_ui_max(row_w - rw - 6.0f32, 0.0f32)
+                        tl_ui_text(mut ctx, tl_ui_truncate(ctx, rows[idx].left, lw), ix, ry + 1.0f32, th.tokens.text_secondary)
+                        tl_ui_text(mut ctx, rows[idx].right, ix + row_w - rw, ry + 1.0f32, rows[idx].color)
+                        ri += 1u64
+                    }
+                    ui.pop_clip(mut ctx)
+                }
+            }
+        },
+    }
+    tl.ui.receipt_scroll = next_scroll
+    ui.push_ui_node(mut ctx, "tl.receipt", marrow.UiRole.Panel, node_label, 0.0f32, false, true, false, sr)
+}
+
+/// Draws the `Catch-Up` tab body. Returns `true` when the screen should close (on `Skip`).
+priv fn tl_ui_draw_catchup_tab(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    body: marrow.Rect,
+    mut tl: TimelineBox,
+    pending_flush: u64,
+    can_mutate: bool,
+) -> bool {
+    let bx: f32 = body.x
+    let bw: f32 = body.w
+    let cy: f32 = body.y
+    let running: bool = tl.active_job.is_some()
+    let busy: bool = running || pending_flush > 0u64
+
+    let has_pending: bool = false
+    let pending_ticks: u64 = 0u64
+    let pending_elapsed_ms: u64 = 0u64
+    let pending_capped: bool = false
+    let pending_ph_changed: bool = false
+    if tl.pending_catchup is .Some(pc) {
+        has_pending = true
+        pending_ticks = pc.ticks
+        pending_elapsed_ms = pc.elapsed_ms
+        pending_capped = pc.capped
+        pending_ph_changed = pc.pack_hash_changed
+    }
+
+    let max_preset_ticks: u64 = if has_pending && pending_ticks > 0u64 {
+        pending_ticks
+    } else {
+        TIMELINE_MAX_TICKS
+    }
+    if tl.ui.selected_ticks == 0u64 || tl.ui.selected_ticks > TIMELINE_MAX_TICKS {
+        tl.ui.selected_ticks = if has_pending && pending_ticks > 0u64 { pending_ticks } else { TL_PRESET_15M_TICKS }
+    }
+
+    // 1. Offline elapsed / manual fast-forward summary line.
+    let (sum_text, sum_col): (str, u32) = if has_pending {
+        let off_s: str = tl_ui_fmt_duration_secs(pending_elapsed_ms / 1_000u64)
+        let cap_s: str = if pending_capped { " (capped 8h)" } else { "" }
+        if pending_ph_changed {
+            ("Away ${off_s} · ${pending_ticks} t${cap_s} · Pack changed since save", BUILTIN_COL_STATUS_WARN)
+        } else {
+            ("Welcome back! Away ${off_s} · ${pending_ticks} ticks ready${cap_s}", th.tokens.text_primary)
+        }
+    } else {
+        let sel_s: str = tl_ui_fmt_ticks_short(tl.ui.selected_ticks)
+        ("Fast-forward factory · Selected: ${sel_s} (${tl.ui.selected_ticks} t)", th.tokens.text_secondary)
+    }
+    tl_ui_text(mut ctx, tl_ui_truncate(ctx, sum_text, bw), bx, cy, sum_col)
+    cy += 12.0f32
+
+    // 2. Preset row: 15m | 1h | 4h | Max + blocky Exact checkbox.
+    let row_h: f32 = 16.0f32
+    let gap: f32 = 4.0f32
+    let exact_lbl: str = "Exact"
+    let exact_w: f32 = kit_studio.CHECKBOX_SIZE + 4.0f32 + ui.measure_text_ctx(ctx, exact_lbl, 1.0f32) + 2.0f32
+    let presets_w: f32 = tl_ui_max(bw - exact_w - gap, 80.0f32)
+    let pw: f32 = tl_ui_floor((presets_w - gap * 3.0f32) * 0.25f32)
+    let p_en: bool = !busy && can_mutate
+
+    let p0: marrow.Rect = marrow.Rect { x: bx, y: cy, w: pw, h: row_h }
+    let p1: marrow.Rect = marrow.Rect { x: bx + (pw + gap), y: cy, w: pw, h: row_h }
+    let p2: marrow.Rect = marrow.Rect { x: bx + (pw + gap) * 2.0f32, y: cy, w: pw, h: row_h }
+    let p3_x: f32 = bx + (pw + gap) * 3.0f32
+    let p3: marrow.Rect = marrow.Rect { x: p3_x, y: cy, w: tl_ui_max(bx + presets_w - p3_x, 16.0f32), h: row_h }
+
+    let max_lbl: str = if has_pending { "Max" } else { "Max (8h)" }
+    if tl_ui_button(mut ctx, th, "tl.preset.15m", "15m", p0, p_en, false, tl.ui.selected_ticks == TL_PRESET_15M_TICKS) {
+        tl.ui.selected_ticks = TL_PRESET_15M_TICKS
+    }
+    if tl_ui_button(mut ctx, th, "tl.preset.1h", "1h", p1, p_en, false, tl.ui.selected_ticks == TL_PRESET_1H_TICKS) {
+        tl.ui.selected_ticks = TL_PRESET_1H_TICKS
+    }
+    if tl_ui_button(mut ctx, th, "tl.preset.4h", "4h", p2, p_en, false, tl.ui.selected_ticks == TL_PRESET_4H_TICKS) {
+        tl.ui.selected_ticks = TL_PRESET_4H_TICKS
+    }
+    let max_sel: bool = tl.ui.selected_ticks == max_preset_ticks
+        && max_preset_ticks != TL_PRESET_15M_TICKS
+        && max_preset_ticks != TL_PRESET_1H_TICKS
+        && max_preset_ticks != TL_PRESET_4H_TICKS
+    if tl_ui_button(mut ctx, th, "tl.preset.max", max_lbl, p3, p_en, false, max_sel) {
+        tl.ui.selected_ticks = max_preset_ticks
+    }
+
+    let cbx: f32 = bx + bw - exact_w + 2.0f32
+    let cby: f32 = cy + tl_ui_floor((row_h - kit_studio.CHECKBOX_SIZE) * 0.5f32)
+    let next_exact: bool = kit_studio.checkbox(mut ctx, th, "tl.exact", tl.ui.exact, cbx, cby)
+    if p_en {
+        tl.ui.exact = next_exact
+    }
+    tl_ui_text(
+        mut ctx,
+        exact_lbl,
+        cbx + kit_studio.CHECKBOX_SIZE + 4.0f32,
+        cy + tl_ui_floor((row_h - TL_FONT_H) * 0.5f32),
+        if p_en { th.tokens.text_secondary } else { th.tokens.text_muted },
+    )
+    cy += row_h + 5.0f32
+
+    // 3. Action button row: Simulate | Preview | Apply | Skip | Cancel (at most one crimson CTA).
+    let has_forecast: bool = false
+    let fc_ticks: u64 = tl.ui.selected_ticks
+    let fc_exact: bool = tl.ui.exact
+    if tl.last_receipt is .Some(rc) {
+        if rc.kind == "forecast" && rc.ticks_requested > 0u64 {
+            has_forecast = true
+            fc_ticks = rc.ticks_requested
+            fc_exact = rc.exact
+        }
+    }
+    let act_h: f32 = 18.0f32
+    let avail: f32 = tl_ui_max(bw - gap * 4.0f32, 100.0f32)
+    let w_sim: f32 = tl_ui_floor(avail * 0.26f32)
+    let w_prv: f32 = tl_ui_floor(avail * 0.22f32)
+    let w_app: f32 = tl_ui_floor(avail * 0.17f32)
+    let w_skp: f32 = tl_ui_floor(avail * 0.16f32)
+    let w_can: f32 = tl_ui_max(avail - w_sim - w_prv - w_app - w_skp, 16.0f32)
+
+    let ax: f32 = bx
+    let r_sim: marrow.Rect = marrow.Rect { x: ax, y: cy, w: w_sim, h: act_h }
+    ax += w_sim + gap
+    let r_prv: marrow.Rect = marrow.Rect { x: ax, y: cy, w: w_prv, h: act_h }
+    ax += w_prv + gap
+    let r_app: marrow.Rect = marrow.Rect { x: ax, y: cy, w: w_app, h: act_h }
+    ax += w_app + gap
+    let r_skp: marrow.Rect = marrow.Rect { x: ax, y: cy, w: w_skp, h: act_h }
+    ax += w_skp + gap
+    let r_can: marrow.Rect = marrow.Rect { x: ax, y: cy, w: w_can, h: act_h }
+
+    let sim_en: bool = !busy && can_mutate
+    let app_en: bool = !busy && can_mutate && has_forecast
+    let skp_en: bool = !busy && can_mutate && has_pending
+    let can_en: bool = running && can_mutate
+
+    let sim_primary: bool = sim_en && !app_en
+    let app_primary: bool = app_en
+    let can_primary: bool = can_en
+
+    let want_close: bool = false
+    if tl_ui_button(mut ctx, th, "tl.simulate", "Simulate", r_sim, sim_en, sim_primary, false) {
+        let op: str = if has_pending { "catchup_start" } else { "ff" }
+        let msg: str = rt_timeline_encode_sim_action(op, tl.ui.selected_ticks, TIMELINE_DEFAULT_FF_MAX_MS, tl.ui.exact)
+        let _ok: bool = tl_ui_enqueue(mut tl, move msg, false, "Queued simulation.")
+    }
+    if tl_ui_button(mut ctx, th, "tl.preview", "Preview", r_prv, sim_en, false, false) {
+        let op: str = if has_pending { "catchup_preview" } else { "forecast" }
+        let msg: str = rt_timeline_encode_sim_action(op, tl.ui.selected_ticks, TIMELINE_DEFAULT_FORECAST_MAX_MS, tl.ui.exact)
+        let _ok: bool = tl_ui_enqueue(mut tl, move msg, false, "Queued dry-run preview.")
+    }
+    if tl_ui_button(mut ctx, th, "tl.apply", "Apply", r_app, app_en, app_primary, false) {
+        let op: str = if has_pending { "catchup_start" } else { "ff" }
+        let msg: str = rt_timeline_encode_sim_action(op, fc_ticks, TIMELINE_DEFAULT_FF_MAX_MS, fc_exact)
+        let _ok: bool = tl_ui_enqueue(mut tl, move msg, false, "Applying previewed run.")
+    }
+    if tl_ui_button(mut ctx, th, "tl.skip", "Skip", r_skp, skp_en, false, false) {
+        let msg: str = rt_timeline_encode_simple_action("catchup_skip")
+        if tl_ui_enqueue(mut tl, move msg, false, "Skipped offline catch-up.") {
+            want_close = true
+        }
+    }
+    if tl_ui_button(mut ctx, th, "tl.cancel", "Cancel", r_can, can_en, can_primary, false) {
+        let msg: str = rt_timeline_encode_simple_action("cancel")
+        let _ok: bool = tl_ui_enqueue(mut tl, move msg, true, "Cancelling run..")
+    }
+    cy += act_h + 5.0f32
+
+    // 4. Chunky pixel progress bar.
+    let prog_h: f32 = 14.0f32
+    tl_ui_draw_progress(mut ctx, th, marrow.Rect { x: bx, y: cy, w: bw, h: prog_h }, tl, pending_flush)
+    cy += prog_h + 5.0f32
+
+    // 5. Recessed receipt well (fills remaining height, reserving 10px for status when present).
+    let footer_h: f32 = if !can_mutate || tl.ui.status_msg.len() > 0u64 { 11.0f32 } else { 0.0f32 }
+    let rec_h: f32 = tl_ui_max(body.y + body.h - cy - footer_h, 24.0f32)
+    tl_ui_draw_receipt_well(mut ctx, th, marrow.Rect { x: bx, y: cy, w: bw, h: rec_h }, mut tl)
+
+    if footer_h > 0.0f32 {
+        let fy: f32 = body.y + body.h - TL_FONT_H
+        if !can_mutate {
+            tl_ui_text(mut ctx, tl_ui_truncate(ctx, "Singleplayer only. Remote and LAN worlds cannot fast-forward here.", bw), bx, fy, BUILTIN_COL_STATUS_WARN)
+        } else {
+            let col: u32 = if tl.ui.status_is_err { BUILTIN_COL_STATUS_ERR } else { th.tokens.text_muted }
+            tl_ui_text(mut ctx, tl_ui_truncate(ctx, tl.ui.status_msg, bw), bx, fy, col)
+        }
+    }
+    want_close
+}
+
+// -----------------------------------------------------------------------------
+// Timeline tab (snapshots, 2-click rewind, forecast input, caveat)
+// -----------------------------------------------------------------------------
+
+priv fn tl_ui_has_snap_id(store: SnapshotStore, id: u64) -> bool {
+    if id == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < store.items.len() {
+        if store.items[i].id == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tl_ui_draw_timeline_tab(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    body: marrow.Rect,
+    mut tl: TimelineBox,
+    cur_tick: u64,
+    pending_flush: u64,
+    can_mutate: bool,
+) {
+    let bx: f32 = body.x
+    let bw: f32 = body.w
+    let cy: f32 = body.y
+    let gap: f32 = 4.0f32
+    let busy: bool = tl.active_job.is_some() || pending_flush > 0u64
+    let en: bool = !busy && can_mutate
+
+    // 1. Snapshot creation row: label text_field + [Snapshot] button.
+    let top_h: f32 = 16.0f32
+    let snap_btn_w: f32 = 76.0f32
+    let lbl_w: f32 = tl_ui_max(bw - snap_btn_w - gap, 40.0f32)
+    let lbl_ev: ui.TextFieldEvent = tl_ui_text_field(
+        mut ctx,
+        th,
+        "tl.snap.label",
+        marrow.Rect { x: bx, y: cy, w: lbl_w, h: top_h },
+        "Snapshot label (optional)",
+        TL_MAX_LABEL_CHARS,
+    )
+    let snap_clicked: bool = tl_ui_button(
+        mut ctx,
+        th,
+        "tl.snap.new",
+        "Snapshot",
+        marrow.Rect { x: bx + lbl_w + gap, y: cy, w: snap_btn_w, h: top_h },
+        en,
+        false,
+        false,
+    )
+    if en && (snap_clicked || lbl_ev.submitted) {
+        let msg: str = rt_timeline_encode_snapshot_action(lbl_ev.text)
+        if tl_ui_enqueue(mut tl, move msg, false, "Queued snapshot.") {
+            ui.text_field_set_text(mut ctx, "tl.snap.label", "")
+            tl.ui.confirm_rewind_id = 0u64
+        }
+    }
+    cy += top_h + 4.0f32
+
+    // 2. Snapshot count & memory header.
+    let count: u64 = tl.snapshots.items.len()
+    let used_s: str = tl_ui_fmt_bytes(tl.snapshots.total_bytes)
+    let cap_s: str = tl_ui_fmt_bytes(tl.snapshots.cap_bytes)
+    let hdr_s: str = "Snapshots ${count}/${tl.snapshots.max_slots} · ${used_s} / ${cap_s}"
+    tl_ui_text(mut ctx, tl_ui_truncate(ctx, hdr_s, bw), bx, cy, th.tokens.text_secondary)
+    cy += 11.0f32
+
+    // Keep selection & 2-click confirm aligned with live ring entries.
+    if !tl_ui_has_snap_id(tl.snapshots, tl.ui.selected_snap_id) {
+        tl.ui.selected_snap_id = if count > 0u64 { tl.snapshots.items[count - 1u64].id } else { 0u64 }
+        tl.ui.confirm_rewind_id = 0u64
+    }
+    if tl.ui.confirm_rewind_id != 0u64 && tl.ui.confirm_rewind_id != tl.ui.selected_snap_id {
+        tl.ui.confirm_rewind_id = 0u64
+    }
+
+    // Reserve bottom rows: controls (18px) + status/receipt line (10px) + caveat (10px or 19px).
+    let caveat_fits_one: bool = ui.measure_text_ctx(ctx, TL_REWIND_CAVEAT, 1.0f32) <= bw
+    let caveat_h: f32 = if caveat_fits_one { 10.0f32 } else { 19.0f32 }
+    let ctrl_h: f32 = 17.0f32
+    let status_h: f32 = 11.0f32
+    let bottom_need: f32 = 4.0f32 + ctrl_h + 3.0f32 + status_h + caveat_h
+    let well_h: f32 = tl_ui_max(body.y + body.h - cy - bottom_need, 28.0f32)
+    let well_r: marrow.Rect = marrow.Rect { x: bx, y: cy, w: bw, h: well_h }
+
+    // 3. Recessed scrollable 32-slot snapshot list well (newest first).
+    kit_studio.recessed_well(mut ctx, th, layout.rect(well_r.x, well_r.y, well_r.w, well_r.h))
+    let inner_y: f32 = well_r.y + 2.0f32
+    let inner_h: f32 = tl_ui_max(well_r.h - 4.0f32, 0.0f32)
+    if count == 0u64 {
+        let empty_s: str = tl_ui_truncate(ctx, "No snapshots yet. Click Snapshot to save a restore point.", bw - 10.0f32)
+        tl_ui_text(mut ctx, empty_s, bx + 5.0f32, inner_y + tl_ui_floor((inner_h - TL_FONT_H) * 0.5f32), th.tokens.text_muted)
+        tl.ui.snap_scroll = 0u64
+    } else {
+        let vis: u64 = tl_ui_floor(inner_h / TL_SNAP_ROW_H).to_u64()
+        let vis_eff: u64 = if vis == 0u64 { 1u64 } else { vis }
+        let need_sb: bool = count > vis_eff
+        let track_r: marrow.Rect = marrow.Rect {
+            x: well_r.x + well_r.w - 2.0f32 - TL_SCROLL_W,
+            y: inner_y,
+            w: TL_SCROLL_W,
+            h: inner_h,
+        }
+        tl.ui.snap_scroll = tl_ui_scroll_well(mut ctx, well_r, track_r, tl.ui.snap_scroll, vis_eff, count)
+        let row_x: f32 = well_r.x + 2.0f32
+        let row_w: f32 = tl_ui_max(well_r.w - 4.0f32 - (if need_sb { TL_SCROLL_W + 2.0f32 } else { 0.0f32 }), 16.0f32)
+        let _cl: u8 = ui.push_clip(mut ctx, marrow.Rect { x: row_x, y: inner_y, w: row_w, h: inner_h })
+        let ri: u64 = 0u64
+        while ri < vis_eff && tl.ui.snap_scroll + ri < count {
+            let disp_idx: u64 = tl.ui.snap_scroll + ri
+            let store_idx: u64 = count - 1u64 - disp_idx
+            let sid: u64 = tl.snapshots.items[store_idx].id
+            let stick: u64 = tl.snapshots.items[store_idx].tick
+            let sbytes: u64 = tl.snapshots.items[store_idx].total_bytes
+            let slbl: str = if tl.snapshots.items[store_idx].label.len() > 0u64 {
+                tl.snapshots.items[store_idx].label.clone()
+            } else {
+                "Snapshot"
+            }
+            let ry: f32 = inner_y + ri.to_f32() * TL_SNAP_ROW_H
+            let rr: marrow.Rect = marrow.Rect { x: row_x, y: ry, w: row_w, h: TL_SNAP_ROW_H }
+            let nid: str = "tl.snaps.${sid}"
+            let hov: bool = ui.is_hovered(ctx, rr)
+            if hov {
+                ui.set_capture_mouse(mut ctx, true)
+            }
+            let inj: bool = ui.consume_click(mut ctx, nid)
+            if (hov && ctx.mouse_clicked) || inj {
+                if tl.ui.selected_snap_id != sid {
+                    tl.ui.confirm_rewind_id = 0u64
+                }
+                tl.ui.selected_snap_id = sid
+            }
+            let sel: bool = tl.ui.selected_snap_id == sid
+            if sel {
+                tl_ui_fill(mut ctx, row_x, ry, row_w, TL_SNAP_ROW_H, TL_COL_ROW_SEL)
+                tl_ui_fill(mut ctx, row_x, ry, 2.0f32, TL_SNAP_ROW_H, th.tokens.border_focus)
+            } else if hov {
+                tl_ui_fill(mut ctx, row_x, ry, row_w, TL_SNAP_ROW_H, TL_COL_ROW_HOVER)
+            } else if (disp_idx & 1u64) == 1u64 {
+                tl_ui_fill(mut ctx, row_x, ry, row_w, TL_SNAP_ROW_H, TL_COL_ROW_ALT)
+            }
+
+            let age_s: str = tl_ui_fmt_age(cur_tick, stick)
+            let sz_s: str = tl_ui_fmt_bytes(sbytes)
+            let meta_s: str = "t=${stick} · ${age_s} · ${sz_s}"
+            let left_s: str = "#${sid} ${slbl}"
+            let meta_w: f32 = ui.measure_text_ctx(ctx, meta_s, 1.0f32)
+            let text_y: f32 = ry + tl_ui_floor((TL_SNAP_ROW_H - TL_FONT_H) * 0.5f32)
+            let left_max: f32 = tl_ui_max(row_w - meta_w - 12.0f32, 24.0f32)
+            tl_ui_text(
+                mut ctx,
+                tl_ui_truncate(ctx, left_s, left_max),
+                row_x + 5.0f32,
+                text_y,
+                if sel { TL_COL_INK_WHITE } else { th.tokens.text_primary },
+            )
+            if row_w > meta_w + 36.0f32 {
+                tl_ui_text(mut ctx, meta_s, row_x + row_w - meta_w - 3.0f32, text_y, th.tokens.text_muted)
+            }
+            let node_lbl: str = "${left_s} · ${meta_s}"
+            ui.push_ui_node(mut ctx, nid, marrow.UiRole.Button, node_lbl, sid.to_f32(), sel, true, hov && ctx.mouse_down, rr)
+            ri += 1u64
+        }
+        ui.pop_clip(mut ctx)
+    }
+    cy += well_h + 4.0f32
+
+    // 4. Controls row: [Rewind / Confirm #id?] + forecast input + [Forecast].
+    let rew_w: f32 = 104.0f32
+    let fc_btn_w: f32 = 68.0f32
+    let fc_in_w: f32 = tl_ui_max(bw - rew_w - fc_btn_w - gap * 2.0f32, 40.0f32)
+    let sel_id: u64 = tl.ui.selected_snap_id
+    let rew_en: bool = en && sel_id != 0u64
+    let armed: bool = rew_en && tl.ui.confirm_rewind_id == sel_id
+    let rew_lbl: str = if armed {
+        "Confirm #${sel_id}?"
+    } else if sel_id != 0u64 {
+        "Rewind #${sel_id}"
+    } else {
+        "Rewind"
+    }
+    if tl_ui_button(mut ctx, th, "tl.rewind", rew_lbl, marrow.Rect { x: bx, y: cy, w: rew_w, h: ctrl_h }, rew_en, armed, false) {
+        if armed {
+            let msg: str = rt_timeline_encode_rewind_action(sel_id)
+            if tl_ui_enqueue(mut tl, move msg, false, "Queued rewind to #${sel_id}.") {
+                tl.ui.confirm_rewind_id = 0u64
+            }
+        } else {
+            tl.ui.confirm_rewind_id = sel_id
+            tl.ui.status_msg = "Click Confirm #${sel_id}? again to rewind."
+            tl.ui.status_is_err = false
+        }
+    }
+
+    if !tl.ui.forecast_seeded {
+        ui.text_field_set_text(mut ctx, "tl.forecast.input", "1200")
+        tl.ui.forecast_seeded = true
+    }
+    let fc_in_x: f32 = bx + rew_w + gap
+    let fc_ev: ui.TextFieldEvent = tl_ui_text_field(
+        mut ctx,
+        th,
+        "tl.forecast.input",
+        marrow.Rect { x: fc_in_x, y: cy, w: fc_in_w, h: ctrl_h },
+        "1200 or 10m",
+        TL_MAX_FORECAST_CHARS,
+    )
+    let fc_clicked: bool = tl_ui_button(
+        mut ctx,
+        th,
+        "tl.forecast.run",
+        "Forecast",
+        marrow.Rect { x: fc_in_x + fc_in_w + gap, y: cy, w: fc_btn_w, h: ctrl_h },
+        en,
+        false,
+        false,
+    )
+    if en && (fc_clicked || fc_ev.submitted) {
+        tl.ui.confirm_rewind_id = 0u64
+        match rt_timeline_parse_duration_ticks(fc_ev.text) {
+            .Some(ticks) => {
+                let msg: str = rt_timeline_encode_sim_action("forecast", ticks, TIMELINE_DEFAULT_FORECAST_MAX_MS, tl.ui.exact)
+                let _ok: bool = tl_ui_enqueue(mut tl, move msg, false, "Queued forecast (${ticks} t). See Catch-Up for full receipt.")
+            },
+            .None => {
+                tl.ui.status_msg = "Enter ticks (1..576000) or 30s / 10m / 1h."
+                tl.ui.status_is_err = true
+            },
+        }
+    }
+    cy += ctrl_h + 3.0f32
+
+    // 5. Status / compact latest-receipt line.
+    let (st_txt, st_col): (str, u32) = if !can_mutate {
+        ("Singleplayer only. Remote and LAN worlds cannot rewind here.", BUILTIN_COL_STATUS_WARN)
+    } else if tl.ui.status_msg.len() > 0u64 {
+        (tl.ui.status_msg.clone(), if tl.ui.status_is_err { BUILTIN_COL_STATUS_ERR } else { th.tokens.text_secondary })
+    } else {
+        match tl.last_receipt {
+            .Some(rc) => {
+                let spd: str = tl_ui_fmt_speedup(rc.ticks_run, rc.wall_ns)
+                let sl: str = tl_ui_stop_label(rc.stop_reason)
+                ("Last ${rc.kind}: ${rc.ticks_run} t · ${spd} · ${sl}", tl_ui_stop_color(rc.stop_reason))
+            },
+            .None => ("", th.tokens.text_muted),
+        }
+    }
+    if st_txt.len() > 0u64 {
+        tl_ui_text(mut ctx, tl_ui_truncate(ctx, st_txt, bw), bx, cy, st_col)
+    }
+    cy += status_h
+
+    // 6. Vanilla-chunk scope caveat (1 line when wide enough, clean 2-line split on narrow GUI scales).
+    if caveat_fits_one {
+        tl_ui_text(mut ctx, TL_REWIND_CAVEAT, bx, cy, th.tokens.text_muted)
+    } else {
+        let c1: str = "Rewinds mod state, Marrow blocks, synced containers,"
+        let c2: str = "and player inventory; vanilla terrain stays as-is."
+        tl_ui_text(mut ctx, tl_ui_truncate(ctx, c1, bw), bx, cy, th.tokens.text_muted)
+        tl_ui_text(mut ctx, tl_ui_truncate(ctx, c2, bw), bx, cy + 9.0f32, th.tokens.text_muted)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Entry point invoked from `builtin_ui.blood` `[SECTION: SIM]`
+// -----------------------------------------------------------------------------
+
+/// Renders the built-in `0xFF02` Catch-Up and Timeline modal screen under
+/// `owner_mod = "marrow"`. Caller must gate on `core.builtin_screen == SCREEN_TIMELINE && !hud_hidden`.
+priv fn rt_timeline_ui_draw(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    log_w: f32,
+    log_h: f32,
+) needs { sys.SysC, RtC } {
+    if !std.f32.is_finite(log_w) || !std.f32.is_finite(log_h)
+        || log_w < 120.0f32 || log_h < 96.0f32
+        || (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32
+    {
+        return
+    }
+    let th: kit_studio.StudioTheme = builtin_studio_theme()
+    let prev_tokens: theme.ThemeTokens = ctx.active_tokens
+    ctx.active_tokens = th.tokens
+
+    // Flat modal backdrop (no blur, matching Minecraft menu dim).
+    tl_ui_fill(mut ctx, 0.0f32, 0.0f32, log_w, log_h, BUILTIN_COL_BACKDROP)
+    ui.set_capture_mouse(mut ctx, true)
+
+    let pw: f32 = tl_ui_floor(tl_ui_min(TL_PANEL_MAX_W, log_w - 16.0f32))
+    let ph: f32 = tl_ui_floor(tl_ui_min(TL_PANEL_MAX_H, log_h - 12.0f32))
+    let px: f32 = tl_ui_floor((log_w - pw) * 0.5f32)
+    let py: f32 = tl_ui_floor((log_h - ph) * 0.5f32)
+    let panel_r: marrow.Rect = marrow.Rect { x: px, y: py, w: pw, h: ph }
+
+    tl_ui_draw_panel(mut ctx, th, panel_r)
+    ui.push_ui_node(mut ctx, "tl.panel", marrow.UiRole.Panel, "Timeline", 0.0f32, false, true, false, panel_r)
+
+    let ix: f32 = px + TL_PANEL_PAD
+    let iw: f32 = tl_ui_max(pw - TL_PANEL_PAD * 2.0f32, 32.0f32)
+    let hy: f32 = py + 6.0f32
+    let tab_h: f32 = 16.0f32
+
+    let pending_flush: u64 = rt_sim_sink_pending_count()
+    let cur_tick: u64 = tl_read_server_tick(core)
+    let is_remote: bool = {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let rem: bool = b_sl[0u64].mod_cfg.remote_session
+            rt_box_put<HostBridge>(bh, move b_bx)
+            rem
+        } else {
+            false
+        }
+    }
+    let can_mutate: bool = core.local_singleplayer && !is_remote
+
+    let want_close: bool = false
+    let h: u64 = tl_ensure_slot()
+    {
+        let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+        let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+
+        // Header: beveled stone tabs (`Catch-Up` | `Timeline`), title, and `[X]` close button.
+        let tab_w: f32 = 72.0f32
+        let r_t0: marrow.Rect = marrow.Rect { x: ix, y: hy, w: tab_w, h: tab_h }
+        let r_t1: marrow.Rect = marrow.Rect { x: ix + tab_w + 4.0f32, y: hy, w: tab_w, h: tab_h }
+        let close_sz: f32 = 14.0f32
+        let r_close: marrow.Rect = marrow.Rect { x: ix + iw - close_sz, y: hy, w: close_sz, h: close_sz }
+
+        // Seam line behind tabs.
+        tl_ui_fill(mut ctx, px + 3.0f32, hy + tab_h - 1.0f32, pw - 6.0f32, 1.0f32, th.tokens.border_outer)
+        tl_ui_fill(mut ctx, px + 3.0f32, hy + tab_h, pw - 6.0f32, 1.0f32, th.tokens.bevel_light)
+
+        if tl_ui_tab(mut ctx, th, "tl.tab.catchup", "Catch-Up", r_t0, sl[0u64].ui.active_tab == TL_TAB_CATCHUP) {
+            if sl[0u64].ui.active_tab != TL_TAB_CATCHUP {
+                sl[0u64].ui.active_tab = TL_TAB_CATCHUP
+                sl[0u64].ui.confirm_rewind_id = 0u64
+                ui.clear_focus(mut ctx)
+            }
+        }
+        if tl_ui_tab(mut ctx, th, "tl.tab.timeline", "Timeline", r_t1, sl[0u64].ui.active_tab == TL_TAB_TIMELINE) {
+            if sl[0u64].ui.active_tab != TL_TAB_TIMELINE {
+                sl[0u64].ui.active_tab = TL_TAB_TIMELINE
+                sl[0u64].ui.confirm_rewind_id = 0u64
+                ui.clear_focus(mut ctx)
+            }
+        }
+
+        let title_x: f32 = r_t1.x + r_t1.w + 8.0f32
+        let title_avail: f32 = r_close.x - 6.0f32 - title_x
+        if title_avail >= 48.0f32 {
+            let tick_s: str = "Tick ${cur_tick}"
+            let tw: f32 = ui.measure_text_ctx(ctx, tick_s, 1.0f32)
+            if tw <= title_avail {
+                tl_ui_text(mut ctx, tick_s, r_close.x - 6.0f32 - tw, hy + 3.0f32, th.tokens.text_muted)
+            }
+        }
+
+        if tl_ui_button(mut ctx, th, "tl.close", "X", r_close, true, false, false) {
+            want_close = true
+        }
+
+        let body_y: f32 = hy + tab_h + 6.0f32
+        let body_h: f32 = tl_ui_max(py + ph - 6.0f32 - body_y, 24.0f32)
+        let body: marrow.Rect = marrow.Rect { x: ix, y: body_y, w: iw, h: body_h }
+
+        if sl[0u64].ui.active_tab == TL_TAB_TIMELINE {
+            tl_ui_draw_timeline_tab(mut ctx, th, body, mut sl[0u64], cur_tick, pending_flush, can_mutate)
+        } else {
+            if tl_ui_draw_catchup_tab(mut ctx, th, body, mut sl[0u64], pending_flush, can_mutate) {
+                want_close = true
+            }
+        }
+        rt_box_put<TimelineBox>(h, move bx)
+    }
+
+    ctx.active_tokens = prev_tokens
+    if want_close {
+        tl_ui_close_screen_in_draw(mut core, mut ctx)
+    }
+}
