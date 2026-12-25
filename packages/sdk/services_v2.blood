@@ -1011,6 +1011,24 @@ pub shareable service Net {
     /// instead of `.WorldWrite`. Same wire contract as `WorldWrite.send_player_message`; calling from
     /// a client hook fails with `SVC_ERR_DENIED`.
     fn send_system_message(player_id: u32, kind: u8, text: str) -> bool
+    /// Non-destructively peeks the oldest queued reliable payload for `channel` into `out` without
+    /// consuming it, scanning past unrelated channels (matching `Net.recv`). Copies
+    /// `min(payload_len, out.len())` prefix bytes and returns `NetPeekMeta` (including a non-zero
+    /// `seq` snapshot token for `Net.recv_seq`), or `.None` when empty or during non-live
+    /// simulation (`Forecast` / `Coalesce`).
+    fn peek(channel: u64, mut out: [u8]) -> Option<NetPeekMeta>
+    /// Non-destructively peeks the `index`-th (`0`-based, `0..NET_PEEK_MAX_SCAN`) queued reliable
+    /// payload for `channel` into `out` without consuming it, so an unclaimed head frame on a
+    /// shared channel never blocks inspecting later frames. Returns `.None` when fewer than
+    /// `index + 1` frames match, `index >= NET_PEEK_MAX_SCAN`, or during non-live simulation.
+    fn peek_at(channel: u64, index: u32, mut out: [u8]) -> Option<NetPeekMeta>
+    /// Consumes the exact queued reliable payload for `channel` identified by `seq` (from
+    /// `Net.peek` or `Net.peek_at`) into `out`, returning `.Some((sender_id, payload_len))` and
+    /// copying `min(payload_len, out.len())` bytes (pass an empty `out` slice to drop the frame).
+    /// Returns `.None` without modifying the queue if `seq` is `0`, stale (another frame was
+    /// popped, dropped, or reset on the same side since peeking), mismatched, or during non-live
+    /// simulation.
+    fn recv_seq(channel: u64, seq: u64, mut out: [u8]) -> Option<(u32, u32)>
 }
 
 /// Service `4` (`abi_vtable.SVC_ADMIN`): privileged host command execution, weather,
@@ -3169,6 +3187,12 @@ pub shareable service WorldRead {
     /// copying `min(total, out.len())` bytes (empty `out` probes the required size). Returns `total`
     /// (`24..=1024`) when online, `0` when unknown/offline or nil UUID, or `-1` when unavailable.
     fn player_team(uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64
+    /// Returns the Marrow mod screen or vanilla container menu currently open for `player_id` on
+    /// the server, or `.None` when the player has no menu open (only `inventoryMenu`), is offline,
+    /// or is unknown. Cleared on menu close, death, respawn, disconnect, owning-mod unload, and
+    /// `HOOK_WORLD_LOAD`. Zero-allocation on the read path; server-only on live hosts (calling
+    /// from a client hook fails with `SVC_ERR_DENIED`).
+    fn player_open_menu(player_id: u32) -> Option<PlayerOpenMenu>
     /// Returns the active `RedstoneWireEvent` while executing `on_redstone_wire()` (`.RedstoneWire`),
     /// copying up to `min(prefetch_out.len(), prefetch_count * 8)` bytes of the inline `5x5x5`
     /// `RedstoneCell` prefetch (centered at `(x, y, z)`, indexed by `rwe_box_index`, `prim.FACE_*` nibbles).

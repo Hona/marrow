@@ -90,6 +90,9 @@ priv fn rt_net_normalize_recv(is_server_hook: bool, got: Option<(u32, u32)>) -> 
 /// (`wire.RING_LIMIT_OFF != 0`), skips packets not addressed to the local player without
 /// modifying `RING_READ_OFF` or copying their bytes into `out`.
 pub fn rt_net_peek_head(b: HostBridge, mut out: [u8]) -> Option<(u64, u32, u32)> needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return .None
+    }
     let arena: u64 = b.packet_arena_addr
     if arena == 0u64 {
         return .None
@@ -113,6 +116,9 @@ pub fn rt_net_peek(
     mut out: [u8],
     scan: bool,
 ) -> Option<(u32, u32)> needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return .None
+    }
     let arena: u64 = b.packet_arena_addr
     if arena == 0u64 {
         return .None
@@ -121,6 +127,79 @@ pub fn rt_net_peek(
     let off: u64 = if is_srv { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
     let me: u32 = if is_srv { 0u32 } else { rt_net_local_sender_id(b) }
     let got: Option<(u32, u32)> = raw_packet_peek_channel_filtered(arena + off, channel, scan, !is_srv, me, mut out)
+    rt_net_normalize_recv(is_srv, got)
+}
+
+/// Non-destructively peeks the `index`-th (`0`-based, `< marrow.NET_PEEK_MAX_SCAN`) queued frame
+/// for `channel` in the active `PacketArena` half-ring without allocating or advancing
+/// `RING_READ_OFF`. Returns `.None` during non-live simulation (`sim_cmd_mode != SIM_CMD_LIVE`).
+/// Enforces the same LAN S2C target filter as `rt_net_recv_with_flags`.
+@budget(max_heap_allocs: 0)
+pub fn rt_net_peek_at(
+    b: HostBridge,
+    channel: u64,
+    index: u32,
+    mut out: [u8],
+) -> Option<marrow.NetPeekMeta> needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE || index >= marrow.NET_PEEK_MAX_SCAN {
+        return .None
+    }
+    let arena: u64 = b.packet_arena_addr
+    if arena == 0u64 {
+        return .None
+    }
+    let is_srv: bool = b.is_server_hook
+    let off: u64 = if is_srv { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+    let me: u32 = if is_srv { 0u32 } else { rt_net_local_sender_id(b) }
+    let .Some(meta) = raw_packet_peek_channel_at_filtered(
+        arena + off,
+        channel,
+        index,
+        b.net_ring_epoch,
+        !is_srv,
+        me,
+        mut out,
+    ) else {
+        return .None
+    }
+    .Some(marrow.NetPeekMeta {
+        sender_id: rt_net_normalize_sender(is_srv, meta.sender_id),
+        payload_len: meta.payload_len,
+        copied_len: meta.copied_len,
+        seq: meta.seq,
+    })
+}
+
+/// Consumes the exact queued frame for `channel` matching `seq` (from `rt_net_peek_at`) from the
+/// active `PacketArena` half-ring without allocating, preserving the FIFO order of all other
+/// frames. Returns `.None` without mutating the ring if `seq` is `0`, stale, mismatched, or when
+/// `sim_cmd_mode != SIM_CMD_LIVE`.
+@budget(max_heap_allocs: 0)
+pub fn rt_net_recv_seq(
+    b: HostBridge,
+    channel: u64,
+    seq: u64,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE || seq == 0u64 {
+        return .None
+    }
+    let arena: u64 = b.packet_arena_addr
+    if arena == 0u64 {
+        return .None
+    }
+    let is_srv: bool = b.is_server_hook
+    let off: u64 = if is_srv { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+    let me: u32 = if is_srv { 0u32 } else { rt_net_local_sender_id(b) }
+    let got: Option<(u32, u32)> = raw_packet_pop_channel_seq_filtered(
+        arena + off,
+        channel,
+        seq,
+        b.net_ring_epoch,
+        !is_srv,
+        me,
+        mut out,
+    )
     rt_net_normalize_recv(is_srv, got)
 }
 

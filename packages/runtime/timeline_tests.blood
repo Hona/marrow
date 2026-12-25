@@ -1900,7 +1900,7 @@ priv fn mrt_tlt_sync_spy(op: i32, _in_addr: u64, in_len: i32, out_addr: u64, out
             sys.SysC.msys_mem_write(out_addr, r)
             return 4i32
         }
-        if op_u == SYNC_OP_PLAYER_TEAM || op_u == SYNC_OP_DEBUG_ENTRIES_SNAPSHOT {
+        if op_u == SYNC_OP_PLAYER_TEAM || op_u == SYNC_OP_PLAYER_OPEN_MENU || op_u == SYNC_OP_DEBUG_ENTRIES_SNAPSHOT {
             return 0i32
         }
         if op_u == SYNC_OP_ATTR_VALUE && out_cap >= 9i32 {
@@ -1993,7 +1993,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 42] = [
+        let read_ops: [u32; 43] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2009,6 +2009,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_WORLD_BORDER,
             SYNC_OP_PLAYER_ITEM_COOLDOWN,
             SYNC_OP_PLAYER_TEAM,
+            SYNC_OP_PLAYER_OPEN_MENU,
             HC_BLOCK_PLACEMENT_STATE,
             HC_BLOCK_TOOL_CHECK,
             HC_PORT_INFO,

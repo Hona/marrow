@@ -17,6 +17,7 @@ import com.marrow.hostcore.Xxh64;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.JsonOps;
 import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -48,6 +49,7 @@ import net.minecraft.server.permissions.Permissions;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.stats.StatFormatter;
 import net.minecraft.stats.Stats;
+import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.effect.MobEffect;
@@ -56,7 +58,9 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.food.FoodData;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.PlayerEnderChestContainer;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -64,6 +68,7 @@ import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.item.component.TooltipDisplay;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.gamerules.GameRule;
 import net.minecraft.world.level.gamerules.GameRuleTypeVisitor;
@@ -92,6 +97,13 @@ public final class Mc264PlayerOps {
     private final IdentityHashMap<PlayerEnderChestContainer, Long> enderChestOwners = new IdentityHashMap<>();
     private final Long2LongOpenHashMap enderChestRevs = new Long2LongOpenHashMap();
     private final Long2LongOpenHashMap publishedEnderChestRevs = new Long2LongOpenHashMap();
+    private final Int2ObjectOpenHashMap<OpenMenuEntry> openMenus = new Int2ObjectOpenHashMap<>();
+    private boolean pendingUseValid;
+    private int pendingUsePlayerId;
+    private int pendingUseDim;
+    private int pendingUseX;
+    private int pendingUseY;
+    private int pendingUseZ;
     private final Long2ObjectOpenHashMap<Block> blocksByHash = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<Identifier> customStatsByHash = new Long2ObjectOpenHashMap<>();
     private final ArrayList<RuleEntry> ruleScratch = new ArrayList<>(64);
@@ -396,7 +408,12 @@ public final class Mc264PlayerOps {
         if (player == null) {
             return;
         }
-        long eid = Mc264Adapter.liveEntityId(player.getId());
+        int pid = player.getId();
+        openMenus.remove(pid);
+        if (pendingUseValid && pendingUsePlayerId == pid) {
+            endUseItemOn();
+        }
+        long eid = Mc264Adapter.liveEntityId(pid);
         PlayerEnderChestContainer ec = player.getEnderChestInventory();
         if (ec != null) {
             enderChestOwners.remove(ec);
@@ -419,11 +436,215 @@ public final class Mc264PlayerOps {
         publishedEnderChestRevs.clear();
     }
 
+    /** Reusable per-player server-side vanilla container menu state (server thread only). */
+    private static final class OpenMenuEntry {
+        boolean vanillaOpen;
+        boolean hasPos;
+        int containerId;
+        int vanillaGen;
+        int menuSeq;
+        int dim;
+        int x;
+        int y;
+        int z;
+    }
+
+    private static int nextMenuSeq(int cur) {
+        int next = cur + 1;
+        return next == 0 ? 1 : next;
+    }
+
+    private static int nextVanillaGen(int cur) {
+        return (cur <= 0 || cur >= 0x7FFF_FFFF) ? 1 : cur + 1;
+    }
+
+    private OpenMenuEntry getOrCreateOpenMenu(int playerId) {
+        OpenMenuEntry e = openMenus.get(playerId);
+        if (e == null) {
+            e = new OpenMenuEntry();
+            openMenus.put(playerId, e);
+        }
+        return e;
+    }
+
+    /** Scopes the clicked block position across a single vanilla {@code ServerPlayerGameMode.useItemOn}. */
+    void beginUseItemOn(int playerId, int dim, int x, int y, int z) {
+        pendingUseValid = true;
+        pendingUsePlayerId = playerId;
+        pendingUseDim = dim;
+        pendingUseX = x;
+        pendingUseY = y;
+        pendingUseZ = z;
+    }
+
+    /** Clears any scoped {@code useItemOn} block position when {@code useItemOn} exits. */
+    void endUseItemOn() {
+        pendingUseValid = false;
+        pendingUsePlayerId = 0;
+    }
+
+    /** Records a newly initialized non-inventory vanilla {@code AbstractContainerMenu} for {@code player}. */
+    void onInitMenu(ServerPlayer player, AbstractContainerMenu menu) {
+        if (player == null || menu == null || menu == player.inventoryMenu) {
+            return;
+        }
+        int pid = player.getId();
+        boolean hasPos = false;
+        int dim = player.level() != null ? Mc264Adapter.dimensionId(player.level()) : 0;
+        int x = 0;
+        int y = 0;
+        int z = 0;
+        Inventory inv = player.getInventory();
+        Container ender = player.getEnderChestInventory();
+        Container lastSeen = null;
+        for (int i = 0, n = menu.slots.size(); i < n; i++) {
+            Slot slot = menu.slots.get(i);
+            if (slot == null) {
+                continue;
+            }
+            Container sc = slot.container;
+            if (sc == null || sc == lastSeen || sc == inv || sc == ender) {
+                continue;
+            }
+            lastSeen = sc;
+            if (sc instanceof BlockEntity be && !be.isRemoved() && be.getLevel() instanceof ServerLevel sl) {
+                BlockPos bp = be.getBlockPos();
+                if (bp != null) {
+                    hasPos = true;
+                    dim = Mc264Adapter.dimensionId(sl);
+                    x = bp.getX();
+                    y = bp.getY();
+                    z = bp.getZ();
+                    break;
+                }
+            }
+        }
+        if (!hasPos && pendingUseValid && pendingUsePlayerId == pid) {
+            hasPos = true;
+            dim = pendingUseDim;
+            x = pendingUseX;
+            y = pendingUseY;
+            z = pendingUseZ;
+        }
+        recordVanillaMenuOpen(pid, menu.containerId, hasPos, dim, x, y, z);
+    }
+
+    /** Package-private core of {@link #onInitMenu} for direct unit testing without a live server. */
+    void recordVanillaMenuOpen(int playerId, int containerId, boolean hasPos, int dim, int x, int y, int z) {
+        OpenMenuEntry e = getOrCreateOpenMenu(playerId);
+        e.vanillaOpen = true;
+        e.hasPos = hasPos;
+        e.containerId = containerId & 0xFFFF;
+        e.vanillaGen = nextVanillaGen(e.vanillaGen);
+        e.menuSeq = nextMenuSeq(e.menuSeq);
+        e.dim = dim;
+        e.x = hasPos ? x : 0;
+        e.y = hasPos ? y : 0;
+        e.z = hasPos ? z : 0;
+    }
+
+    /** Clears a player's active vanilla container menu and bumps their invalidation sequence. */
+    void onCloseContainer(ServerPlayer player) {
+        if (player == null) {
+            return;
+        }
+        recordMenuClosed(player.getId());
+    }
+
+    /** Package-private core of {@link #onCloseContainer} and {@link #onPlayerDie}. */
+    void recordMenuClosed(int playerId) {
+        OpenMenuEntry e = getOrCreateOpenMenu(playerId);
+        e.vanillaOpen = false;
+        e.hasPos = false;
+        e.containerId = 0;
+        e.dim = 0;
+        e.x = 0;
+        e.y = 0;
+        e.z = 0;
+        e.menuSeq = nextMenuSeq(e.menuSeq);
+    }
+
+    /** Invalidates any tracked open menu when {@code player} dies. */
+    void onPlayerDie(ServerPlayer player) {
+        if (player == null) {
+            return;
+        }
+        recordMenuClosed(player.getId());
+    }
+
+    /** Clears the old player's tracked menu and invalidates the respawned player's menu state. */
+    void onPlayerRespawn(ServerPlayer newPlayer, ServerPlayer oldPlayer) {
+        if (oldPlayer != null && (newPlayer == null || oldPlayer.getId() != newPlayer.getId())) {
+            int oldId = oldPlayer.getId();
+            openMenus.remove(oldId);
+            if (pendingUseValid && pendingUsePlayerId == oldId) {
+                endUseItemOn();
+            }
+        }
+        if (newPlayer != null) {
+            recordMenuClosed(newPlayer.getId());
+        }
+    }
+
+    /** Clears all tracked per-player open-menu entries across a world load. */
+    void onWorldLoad() {
+        openMenus.clear();
+        endUseItemOn();
+    }
+
+    /** Strictly read-only, zero-allocation handler for {@link PlayerOpsCodec#SYNC_OP_PLAYER_OPEN_MENU}. */
+    private int syncPlayerOpenMenu(MinecraftServer srv, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != PlayerOpsCodec.PLAYER_OPEN_MENU_REQ_BYTES
+            || outCap < PlayerOpsCodec.PLAYER_OPEN_MENU_RESP_BYTES) {
+            return -1;
+        }
+        int mcId = PlayerOpsCodec.le32(in, 0);
+        ServerPlayer sp = findPlayerByMcId(srv, mcId);
+        if (sp == null || sp.isRemoved()) {
+            return 0;
+        }
+        AbstractContainerMenu menu = sp.containerMenu;
+        boolean liveVanilla = menu != null && menu != sp.inventoryMenu;
+        int liveCid = liveVanilla ? (menu.containerId & 0xFFFF) : 0;
+        int fallbackDim = (liveVanilla && sp.level() != null) ? Mc264Adapter.dimensionId(sp.level()) : 0;
+        return encodeTrackedOpenMenu(sp.getId(), liveVanilla, liveCid, fallbackDim, out, outCap);
+    }
+
+    /** Package-private read-only encoder shared with {@link #syncPlayerOpenMenu}. */
+    int encodeTrackedOpenMenu(
+        int playerId,
+        boolean liveVanilla,
+        int liveContainerId,
+        int fallbackDim,
+        byte[] out,
+        int outCap
+    ) {
+        OpenMenuEntry e = openMenus.get(playerId);
+        int menuSeq = e != null ? e.menuSeq : 0;
+        if (!liveVanilla) {
+            return PlayerOpsCodec.encodePlayerOpenMenu(out, 0, outCap, 0, 0, 0, menuSeq, 0, 0, 0, 0);
+        }
+        int cid = liveContainerId & 0xFFFF;
+        if (e != null && e.vanillaOpen && e.containerId == cid) {
+            int flags = PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_VANILLA_OPEN
+                | (e.hasPos ? PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_HAS_POS : 0);
+            return PlayerOpsCodec.encodePlayerOpenMenu(
+                out, 0, outCap, flags, e.containerId, e.vanillaGen, menuSeq, e.dim, e.x, e.y, e.z
+            );
+        }
+        return PlayerOpsCodec.encodePlayerOpenMenu(
+            out, 0, outCap, PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_VANILLA_OPEN,
+            cid, 1, menuSeq, fallbackDim, 0, 0, 0
+        );
+    }
+
     /** Clears all server-scoped state on server stop. */
     void onServerStop() {
         resetPublishedMeta();
         enderChestOwners.clear();
         enderChestRevs.clear();
+        openMenus.clear();
+        endUseItemOn();
     }
 
     /** Clears static hooks when the adapter detaches. */
@@ -1001,6 +1222,8 @@ public final class Mc264PlayerOps {
                 syncDamagePlayerItem(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_ENDER_CHEST_SLOTS ->
                 syncEnderChestSlots(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_PLAYER_OPEN_MENU ->
+                syncPlayerOpenMenu(srv, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_XP_ORB_GET,
                  PlayerOpsCodec.SYNC_OP_XP_ORB_SET,
                  PlayerOpsCodec.SYNC_OP_ENTITY_DATA_GET,

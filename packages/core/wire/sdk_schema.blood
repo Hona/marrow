@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 594 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 598 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(594u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(598u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 41u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -129,7 +129,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 2u32, name: "OP_ASSETS_LOCALIZE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 3u32, name: "OP_ASSETS_ASSET_EXISTS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 4u32, name: "OP_ASSETS_READ_ASSET_RANGE", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 3u32, name: "Net", side: .Common, cap_bit: 1u64 << 3u64, op_count: 19u32 })
+    svcs.push(SdkServiceSpec { id: 3u32, name: "Net", side: .Common, cap_bit: 1u64 << 3u64, op_count: 22u32 })
     ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 1u32, name: "OP_NET_SEND_SERVER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 2u32, name: "OP_NET_SEND_PLAYER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 3u32, name: "OP_NET_SEND_TRACKING", wire_rev: 1u32 })
@@ -149,6 +149,9 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 17u32, name: "OP_NET_RECV_LOSSY", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 18u32, name: "OP_NET_LOSSY_TRANSPORT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 19u32, name: "OP_NET_SEND_SYSTEM_MESSAGE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 20u32, name: "OP_NET_PEEK", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 21u32, name: "OP_NET_PEEK_AT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 22u32, name: "OP_NET_RECV_SEQ", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 4u32, name: "Admin", side: .Server, cap_bit: 1u64 << 4u64, op_count: 4u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 1u32, name: "OP_ADMIN_EXEC_CMD", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 2u32, name: "OP_ADMIN_SET_WEATHER", wire_rev: 1u32 })
@@ -346,7 +349,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 66u32, name: "OP_GPU_SET_WEATHER_SUPPRESS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 67u32, name: "OP_GPU_SET_PARTICLE_TINT_RULE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 68u32, name: "OP_GPU_SET_CLIENT_PARTICLE_WIND", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 133u32 })
+    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 134u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 3u32, name: "OP_WR_RAYCAST", wire_rev: 1u32 })
@@ -480,6 +483,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 131u32, name: "OP_WR_REDSTONE_WIRE_PROBE_BOX", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 132u32, name: "OP_WR_REDSTONE_WIRE_PROBE_BATCH", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 133u32, name: "OP_WR_MATCH_COOKING", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 134u32, name: "OP_WR_PLAYER_OPEN_MENU", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 114u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX", wire_rev: 1u32 })
@@ -853,6 +857,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
         out.push(cur)
     }
     // 556-opcode ABI v4 snapshot (17 services, #662 composable terrain shader hooks and bindings).
+    // 594-opcode ABI v4 snapshot (17 services, #718 weather suppression, particle tint/wind, BlockState world draw, MapColor).
+    let p594_counts: [u32; 17] = [41u32, 26u32, 4u32, 19u32, 4u32, 122u32, 68u32, 133u32, 114u32, 5u32, 14u32, 14u32, 9u32, 6u32, 5u32, 2u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p594_counts) is .Some(h594) {
+        if !out.contains(h594) {
+            out.push(h594)
+        }
+    }
     // 591-opcode ABI v4 snapshot (17 services, #713 MEXT, MobRenderer, plain-entity ops, cooking, loot).
     let p591_counts: [u32; 17] = [41u32, 26u32, 4u32, 19u32, 4u32, 122u32, 65u32, 133u32, 114u32, 5u32, 14u32, 14u32, 9u32, 6u32, 5u32, 2u32, 8u32]
     if sdk_schema_hash_prefix(schema, p591_counts) is .Some(h591) {
@@ -1482,7 +1493,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(594u32)
+    assert validate_sdk_schema(schema) == .Ok(598u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -1822,7 +1833,12 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_GPU_SET_WEATHER_SUPPRESS: u32 = 0x0642u32")
     assert emitted.contains("pub const OP_GPU_SET_PARTICLE_TINT_RULE: u32 = 0x0643u32")
     assert emitted.contains("pub const OP_GPU_SET_CLIENT_PARTICLE_WIND: u32 = 0x0644u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 594u32")
+    assert emitted.contains("pub const OP_NET_PEEK: u32 = 0x0314u32")
+    assert emitted.contains("pub const OP_NET_PEEK_AT: u32 = 0x0315u32")
+    assert emitted.contains("pub const OP_NET_RECV_SEQ: u32 = 0x0316u32")
+    assert emitted.contains("pub const OP_WR_PLAYER_OPEN_MENU: u32 = 0x0786u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 598u32")
+    assert emitted.contains("0x2CEA475E2679A569u64 => true,")
     assert emitted.contains("0x5DA1D58D981A7FFFu64 => true,")
     assert emitted.contains("0x0E4611153AE9B44Au64 => true,")
     assert emitted.contains("0x32DE21984CBE9946u64 => true,")

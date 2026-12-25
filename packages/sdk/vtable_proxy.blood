@@ -3444,6 +3444,93 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_send_player_message_locked(mut st, player_id, kind, msg)
         })
     }
+    fn peek(channel: u64, mut out: [u8]) -> Option<NetPeekMeta> {
+        let want: u64 = out.len()
+        if want <= 256u64 {
+            let (meta, buf): (Option<NetPeekMeta>, [u8; 256]) = std.sync.Shared.with_mutex<SimState, (Option<NetPeekMeta>, [u8; 256])>(
+                s,
+                |mut st: SimState| -> (Option<NetPeekMeta>, [u8; 256]) {
+                    let tmp: [u8; 256] = [0u8; 256]
+                    let m: Option<NetPeekMeta> = sim_peek_at_locked(st, channel, 0u32, mut tmp[0u64..want])
+                    (m, tmp)
+                },
+            )
+            if meta is .Some(m) {
+                let cn: u64 = m.copied_len.to_u64()
+                if cn > 0u64 {
+                    let _: u64 = copy_bytes_into(buf[0u64..cn], mut out)
+                }
+                return .Some(m)
+            }
+            return .None
+        }
+        let got: Option<(NetPeekMeta, Vec<u8>)> = std.sync.Shared.with_mutex<SimState, Option<(NetPeekMeta, Vec<u8>)>>(
+            s,
+            |mut st: SimState| -> Option<(NetPeekMeta, Vec<u8>)> {
+                sim_peek_at_vec_locked(st, channel, 0u32, want)
+            },
+        )
+        if got is .Some((m, data)) {
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            .Some(m)
+        } else {
+            .None
+        }
+    }
+    fn peek_at(channel: u64, index: u32, mut out: [u8]) -> Option<NetPeekMeta> {
+        if index >= NET_PEEK_MAX_SCAN {
+            return .None
+        }
+        let want: u64 = out.len()
+        if want <= 256u64 {
+            let (meta, buf): (Option<NetPeekMeta>, [u8; 256]) = std.sync.Shared.with_mutex<SimState, (Option<NetPeekMeta>, [u8; 256])>(
+                s,
+                |mut st: SimState| -> (Option<NetPeekMeta>, [u8; 256]) {
+                    let tmp: [u8; 256] = [0u8; 256]
+                    let m: Option<NetPeekMeta> = sim_peek_at_locked(st, channel, index, mut tmp[0u64..want])
+                    (m, tmp)
+                },
+            )
+            if meta is .Some(m) {
+                let cn: u64 = m.copied_len.to_u64()
+                if cn > 0u64 {
+                    let _: u64 = copy_bytes_into(buf[0u64..cn], mut out)
+                }
+                return .Some(m)
+            }
+            return .None
+        }
+        let got: Option<(NetPeekMeta, Vec<u8>)> = std.sync.Shared.with_mutex<SimState, Option<(NetPeekMeta, Vec<u8>)>>(
+            s,
+            |mut st: SimState| -> Option<(NetPeekMeta, Vec<u8>)> {
+                sim_peek_at_vec_locked(st, channel, index, want)
+            },
+        )
+        if got is .Some((m, data)) {
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            .Some(m)
+        } else {
+            .None
+        }
+    }
+    fn recv_seq(channel: u64, seq: u64, mut out: [u8]) -> Option<(u32, u32)> {
+        if seq == 0u64 {
+            return .None
+        }
+        let got: Option<(u32, Vec<u8>)> = std.sync.Shared.with_mutex<SimState, Option<(u32, Vec<u8>)>>(
+            s,
+            |mut st: SimState| -> Option<(u32, Vec<u8>)> {
+                sim_recv_seq_locked(mut st, channel, seq)
+            },
+        )
+        if got is .Some((sender_id, data)) {
+            let total: u32 = data.len().to_u32()
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            .Some((sender_id, total))
+        } else {
+            .None
+        }
+    }
 
     // --- 4: Admin ---
     fn exec_cmd(text: str) {
@@ -5765,6 +5852,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         total
     }
+    fn player_open_menu(player_id: u32) -> Option<PlayerOpenMenu> {
+        std.sync.Shared.with_mutex<SimState, Option<PlayerOpenMenu>>(
+            s,
+            |mut st: SimState| -> Option<PlayerOpenMenu> {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+                    return .None
+                }
+                sim_player_open_menu_locked(st, player_id)
+            },
+        )
+    }
     fn player_team(uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64 {
         let (total, buf): (i64, [u8; 1024]) = std.sync.Shared.with_mutex<SimState, (i64, [u8; 1024])>(
             s,
@@ -6761,7 +6859,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let .Some(idx) = find_player_idx(st, player_id) else {
                 return false
             }
-            st.players[idx].open_screen = .Some((screen_id, dim, x, y, z))
+            let owner_hash: u64 = sim_active_mod_hash_locked(st)
+            let _rec: bool = sim_record_open_menu_locked(mut st, player_id, owner_hash, screen_id, false, true, dim, x, y, z)
+            let _keep_idx: u64 = idx
             st.screens.push(ScreenEvent { player_id, screen_id, dim, x, y, z, opened: true })
             st.gui_screen_open = true
             st.gui_screen_id = screen_id.to_u32()
@@ -8470,8 +8570,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.screen_meta.requested_cursor = kind
         })
     }
-    fn close_screen(_player_id: u32) -> bool {
+    fn close_screen(player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_clear_open_menu_locked(mut st, player_id)
             st.gui_screen_open = false
             st.gui_screen_id = 0u32
             st.cursor_grabbed = true

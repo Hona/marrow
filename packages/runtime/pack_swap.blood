@@ -2390,6 +2390,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         b_sl[0u64].marrow_screen_open = false
         b_sl[0u64].marrow_screen_host_acked = false
         b_sl[0u64].active_screen_id = 0u32
+        rt_open_menu_clear_all(mut b_sl[0u64].open_menus)
         b_sl[0u64].is_server_hook = false
         b_sl[0u64].server_tick = 0u64
         b_sl[0u64].sim_cmd_mode = SIM_CMD_LIVE

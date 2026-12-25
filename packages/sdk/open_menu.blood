@@ -1,0 +1,500 @@
+namespace marrow
+
+// Public types, zero-allocation wire codecs, and `SimHost` helpers for:
+//   - `Net.peek` (`OP_NET_PEEK`), `Net.peek_at` (`OP_NET_PEEK_AT`), `Net.recv_seq` (`OP_NET_RECV_SEQ`)
+//   - `WorldRead.player_open_menu` (`OP_WR_PLAYER_OPEN_MENU`)
+
+/// Exclusive upper bound on the 0-based `index` accepted by `Net.peek_at` (`0..NET_PEEK_MAX_SCAN`).
+pub const NET_PEEK_MAX_SCAN: u32 = 256u32
+/// Fixed request byte size for `OP_NET_PEEK` (`channel: u64, max_bytes: u32`).
+pub const NET_PEEK_REQ_WIRE_BYTES: u64 = 12u64
+/// Fixed request byte size for `OP_NET_PEEK_AT` (`channel: u64, max_bytes: u32, index: u32`).
+pub const NET_PEEK_AT_REQ_WIRE_BYTES: u64 = 16u64
+/// Fixed present-response header byte size for `OP_NET_PEEK` and `OP_NET_PEEK_AT`
+/// (`tag: u8, sender_id: u32, payload_len: u32, copied_len: u32, seq: u64`).
+pub const NET_PEEK_RESP_HDR_BYTES: u64 = 21u64
+/// Fixed request byte size for `OP_NET_RECV_SEQ` (`channel: u64, seq: u64, max_bytes: u32`).
+pub const NET_RECV_SEQ_REQ_WIRE_BYTES: u64 = 20u64
+/// Fixed present-response header byte size for `OP_NET_RECV` and `OP_NET_RECV_SEQ`
+/// (`tag: u8, sender_id: u32, payload_len: u32, copied_len: u32`).
+pub const NET_RECV_RESP_HDR_BYTES: u64 = 13u64
+
+/// Fixed encoded byte size of one `PlayerOpenMenu` record (without the 1-byte presence tag).
+pub const PLAYER_OPEN_MENU_WIRE_BYTES: u64 = 32u64
+/// Maximum vtable response byte size of `OP_WR_PLAYER_OPEN_MENU` (`1` tag byte + `32` record bytes).
+pub const PLAYER_OPEN_MENU_RESP_BYTES: u64 = 33u64
+/// `PlayerOpenMenu` wire flag bit 0: open menu is a vanilla server-side `AbstractContainerMenu`.
+pub const PLAYER_OPEN_MENU_FLAG_VANILLA: u8 = 1u8
+/// `PlayerOpenMenu` wire flag bit 1: `(dim, x, y, z)` carries a backing block position.
+pub const PLAYER_OPEN_MENU_FLAG_HAS_POS: u8 = 2u8
+/// Bitmask of all valid `PlayerOpenMenu` wire flag bits.
+pub const PLAYER_OPEN_MENU_FLAG_MASK: u8 = 3u8
+/// Fixed request byte size for the internal read-only `SYNC_OP_PLAYER_OPEN_MENU` host upcall (`mc_id: u32`).
+pub const PLAYER_OPEN_MENU_SYNC_REQ_BYTES: u64 = 4u64
+/// Fixed response byte size for the internal read-only `SYNC_OP_PLAYER_OPEN_MENU` host upcall.
+pub const PLAYER_OPEN_MENU_SYNC_RESP_BYTES: u64 = 28u64
+
+priv const NET_PEEK_SEQ_GEN_MOD: u64 = 0xF_FFFF_FFFFu64
+priv const NET_PEEK_SEQ_OFF_MASK: u64 = 0xF_FFFFu64
+priv const OPEN_MENU_GEN_MAX: u32 = 0x7FFF_FFFFu32
+
+/// Metadata returned by `Net.peek` and `Net.peek_at` for a queued reliable frame.
+@derive(Copy, Eq)
+pub struct NetPeekMeta {
+    /// Sender player entity ID on server hooks (`0` on client hooks for broadcast/tracking frames).
+    pub sender_id: u32
+    /// Original untruncated payload byte length in the receive queue.
+    pub payload_len: u32
+    /// Number of prefix bytes copied into the caller's `out` slice.
+    pub copied_len: u32
+    /// Non-zero opaque snapshot token identifying this frame for `Net.recv_seq`.
+    /// Newly pushed tail frames keep it valid; any pop, drop, or world reset on the same side
+    /// invalidates earlier tokens so `Net.recv_seq` never consumes the wrong frame.
+    pub seq: u64
+}
+
+/// Server-side snapshot of the Marrow mod screen or vanilla container menu a player has open.
+@derive(Copy, Eq)
+pub struct PlayerOpenMenu {
+    /// `xxh64(mod_id, 0)` of the mod that opened this Marrow screen, or `0` for a vanilla container
+    /// or unnamed mod slot.
+    pub owner_mod_hash: u64
+    /// Mod `screen_id` for a Marrow screen, or vanilla `containerId & 0xFFFF` for a vanilla container.
+    pub screen_id: u16
+    /// `true` when the player has a vanilla `AbstractContainerMenu` open (other than `inventoryMenu`).
+    pub is_vanilla_container: bool
+    /// `true` when `(dim, x, y, z)` names a target block position; `false` for portable or entity
+    /// vanilla menus (such as a portable Ender Chest, villager, or mount).
+    pub has_pos: bool
+    /// Dimension ID associated with the open menu (or the player's dimension when `has_pos` is `false`).
+    pub dim: i32
+    /// Target block X coordinate (`0` when `has_pos` is `false`).
+    pub x: i32
+    /// Target block Y coordinate (`0` when `has_pos` is `false`).
+    pub y: i32
+    /// Target block Z coordinate (`0` when `has_pos` is `false`).
+    pub z: i32
+    /// Non-zero session generation token that changes whenever a player opens a new menu.
+    /// Compare with `==` or `!=`; do not assume consecutive integers across menu kinds.
+    pub session_gen: u32
+}
+
+/// Packs a non-zero `NetPeekMeta.seq` snapshot token from a world `epoch`, monotonic `read_gen`,
+/// and 20-bit relative frame offset `rel_off`.
+@budget(max_heap_allocs: 0)
+pub fn net_pack_peek_seq(epoch: u8, read_gen: u64, rel_off: u64) -> u64 {
+    let r_tag: u64 = (read_gen % NET_PEEK_SEQ_GEN_MOD) + 1u64
+    (epoch.to_u64() << 56u64) | (r_tag << 20u64) | (rel_off & NET_PEEK_SEQ_OFF_MASK)
+}
+
+/// Encodes an `OP_NET_PEEK` / `OP_NET_PEEK_AT` response into `dst` without allocating.
+/// Returns the byte count written (`1` when absent, `21 + payload.len()` when present), or `0`
+/// if `dst` is too small or `meta` is invalid (`seq == 0` or `payload.len() > payload_len`).
+@budget(max_heap_allocs: 0)
+pub fn encode_net_peek_resp_into(meta: Option<NetPeekMeta>, payload: [u8], mut dst: [u8]) -> u64 {
+    let .Some(m) = meta else {
+        if dst.len() < 1u64 {
+            return 0u64
+        }
+        dst[0u64] = 0u8
+        return 1u64
+    }
+    let cn: u64 = payload.len()
+    if m.seq == 0u64 || cn > m.payload_len.to_u64() || dst.len() < NET_PEEK_RESP_HDR_BYTES + cn {
+        return 0u64
+    }
+    dst[0u64] = 1u8
+    wire.put_u32_le(mut dst, 1u64, m.sender_id)
+    wire.put_u32_le(mut dst, 5u64, m.payload_len)
+    wire.put_u32_le(mut dst, 9u64, cn.to_u32())
+    wire.put_u64_le(mut dst, 13u64, m.seq)
+    if cn > 0u64 {
+        let _w: u64 = copy_bytes_into(payload, mut dst[NET_PEEK_RESP_HDR_BYTES..(NET_PEEK_RESP_HDR_BYTES + cn)])
+    }
+    NET_PEEK_RESP_HDR_BYTES + cn
+}
+
+/// Decodes an `OP_NET_PEEK` / `OP_NET_PEEK_AT` response into `out` without allocating.
+/// Returns `.None` on malformed input, `.Some(.None)` when the queue had no matching frame,
+/// or `.Some(.Some(meta))` with `meta.copied_len` set to the bytes written into `out`.
+@budget(max_heap_allocs: 0)
+pub fn decode_net_peek_resp_into(src: [u8], mut out: [u8]) -> Option<Option<NetPeekMeta>> {
+    if src.len() == 0u64 {
+        return .None
+    }
+    let tag: u8 = src[0u64]
+    if tag == 0u8 {
+        if src.len() == 1u64 {
+            return .Some(.None)
+        }
+        return .None
+    }
+    if tag != 1u8 || src.len() < NET_PEEK_RESP_HDR_BYTES {
+        return .None
+    }
+    let sender_id: u32 = wire.get_u32_le(src, 1u64)
+    let payload_len: u32 = wire.get_u32_le(src, 5u64)
+    let chunk_len: u32 = wire.get_u32_le(src, 9u64)
+    let seq: u64 = wire.get_u64_le(src, 13u64)
+    let cu: u64 = chunk_len.to_u64()
+    if seq == 0u64 || chunk_len > payload_len || src.len() != NET_PEEK_RESP_HDR_BYTES + cu {
+        return .None
+    }
+    let copied: u64 = if cu > 0u64 && out.len() > 0u64 {
+        copy_bytes_into(src[NET_PEEK_RESP_HDR_BYTES..(NET_PEEK_RESP_HDR_BYTES + cu)], mut out)
+    } else {
+        0u64
+    }
+    .Some(.Some(NetPeekMeta {
+        sender_id,
+        payload_len,
+        copied_len: copied.to_u32(),
+        seq,
+    }))
+}
+
+/// Encodes an `OP_NET_RECV` / `OP_NET_RECV_SEQ` response into `dst` without allocating.
+/// Returns the byte count written (`1` when absent, `13 + payload.len()` when present), or `0`
+/// if `dst` is too small or `payload.len() > total_len`.
+@budget(max_heap_allocs: 0)
+pub fn encode_net_recv_resp_into(msg: Option<(u32, u32)>, payload: [u8], mut dst: [u8]) -> u64 {
+    let .Some((sender_id, total_len)) = msg else {
+        if dst.len() < 1u64 {
+            return 0u64
+        }
+        dst[0u64] = 0u8
+        return 1u64
+    }
+    let cn: u64 = payload.len()
+    if cn > total_len.to_u64() || dst.len() < NET_RECV_RESP_HDR_BYTES + cn {
+        return 0u64
+    }
+    dst[0u64] = 1u8
+    wire.put_u32_le(mut dst, 1u64, sender_id)
+    wire.put_u32_le(mut dst, 5u64, total_len)
+    wire.put_u32_le(mut dst, 9u64, cn.to_u32())
+    if cn > 0u64 {
+        let _w: u64 = copy_bytes_into(payload, mut dst[NET_RECV_RESP_HDR_BYTES..(NET_RECV_RESP_HDR_BYTES + cn)])
+    }
+    NET_RECV_RESP_HDR_BYTES + cn
+}
+
+/// Encodes one 32-byte `PlayerOpenMenu` record into `dst` without allocating.
+/// Returns `false` if `dst.len() < PLAYER_OPEN_MENU_WIRE_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_open_menu(menu: PlayerOpenMenu, mut dst: [u8]) -> bool {
+    if dst.len() < PLAYER_OPEN_MENU_WIRE_BYTES {
+        return false
+    }
+    let flags: u8 = (if menu.is_vanilla_container { PLAYER_OPEN_MENU_FLAG_VANILLA } else { 0u8 })
+        | (if menu.has_pos { PLAYER_OPEN_MENU_FLAG_HAS_POS } else { 0u8 })
+    wire.put_u64_le(mut dst, 0u64, menu.owner_mod_hash)
+    wire.put_u16_le(mut dst, 8u64, menu.screen_id)
+    dst[10u64] = flags
+    dst[11u64] = 0u8
+    wire.put_u32_le(mut dst, 12u64, menu.session_gen)
+    wire.put_i32_le(mut dst, 16u64, menu.dim)
+    wire.put_i32_le(mut dst, 20u64, menu.x)
+    wire.put_i32_le(mut dst, 24u64, menu.y)
+    wire.put_i32_le(mut dst, 28u64, menu.z)
+    true
+}
+
+/// Decodes one exact 32-byte `PlayerOpenMenu` record without allocating.
+/// Rejects wrong lengths, unknown flag bits, non-zero reserved padding, or `session_gen == 0`.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_open_menu(src: [u8]) -> Option<PlayerOpenMenu> {
+    if src.len() != PLAYER_OPEN_MENU_WIRE_BYTES {
+        return .None
+    }
+    let flags: u8 = src[10u64]
+    if (flags & (~PLAYER_OPEN_MENU_FLAG_MASK)) != 0u8 || src[11u64] != 0u8 {
+        return .None
+    }
+    let session_gen: u32 = wire.get_u32_le(src, 12u64)
+    if session_gen == 0u32 {
+        return .None
+    }
+    .Some(PlayerOpenMenu {
+        owner_mod_hash: wire.get_u64_le(src, 0u64),
+        screen_id: wire.get_u16_le(src, 8u64),
+        is_vanilla_container: (flags & PLAYER_OPEN_MENU_FLAG_VANILLA) != 0u8,
+        has_pos: (flags & PLAYER_OPEN_MENU_FLAG_HAS_POS) != 0u8,
+        dim: wire.get_i32_le(src, 16u64),
+        x: wire.get_i32_le(src, 20u64),
+        y: wire.get_i32_le(src, 24u64),
+        z: wire.get_i32_le(src, 28u64),
+        session_gen,
+    })
+}
+
+/// Encodes an `OP_WR_PLAYER_OPEN_MENU` response (`1` byte when absent, `33` bytes when present).
+/// Returns the byte count written, or `0` when `dst` is too small or `session_gen == 0`.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_open_menu_resp(menu: Option<PlayerOpenMenu>, mut dst: [u8]) -> u64 {
+    let .Some(m) = menu else {
+        if dst.len() < 1u64 {
+            return 0u64
+        }
+        dst[0u64] = 0u8
+        return 1u64
+    }
+    if m.session_gen == 0u32 || dst.len() < PLAYER_OPEN_MENU_RESP_BYTES {
+        return 0u64
+    }
+    dst[0u64] = 1u8
+    if !encode_player_open_menu(m, mut dst[1u64..PLAYER_OPEN_MENU_RESP_BYTES]) {
+        return 0u64
+    }
+    PLAYER_OPEN_MENU_RESP_BYTES
+}
+
+/// Decodes an `OP_WR_PLAYER_OPEN_MENU` response without allocating.
+/// Returns `.None` on malformed input, `.Some(.None)` when no menu is open, or `.Some(.Some(menu))`.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_open_menu_resp(src: [u8]) -> Option<Option<PlayerOpenMenu>> {
+    if src.len() == 0u64 {
+        return .None
+    }
+    if src[0u64] == 0u8 {
+        if src.len() == 1u64 {
+            return .Some(.None)
+        }
+        return .None
+    }
+    if src[0u64] != 1u8 || src.len() != PLAYER_OPEN_MENU_RESP_BYTES {
+        return .None
+    }
+    match decode_player_open_menu(src[1u64..PLAYER_OPEN_MENU_RESP_BYTES]) {
+        .Some(m) => .Some(.Some(m)),
+        .None => .None,
+    }
+}
+
+/// Returns `xxh64(mod_id, 0)` for `st.active_mod_slot`, or `0` when no mod ID is registered for it.
+@budget(max_heap_allocs: 0)
+pub fn sim_active_mod_hash_locked(st: SimState) -> u64 {
+    let idx: u64 = st.active_mod_slot.to_u64()
+    if idx < st.mod_ids.len() && st.mod_ids[idx].len() > 0u64 {
+        return std.hash.xxh64(st.mod_ids[idx], 0u64)
+    }
+    0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_alloc_open_menu_gen_locked(mut st: SimState) -> u32 {
+    let g: u32 = if st.next_open_menu_gen == 0u32 || st.next_open_menu_gen > OPEN_MENU_GEN_MAX {
+        1u32
+    } else {
+        st.next_open_menu_gen
+    }
+    st.next_open_menu_gen = if g >= OPEN_MENU_GEN_MAX { 1u32 } else { g + 1u32 }
+    g
+}
+
+/// Records an open menu for `player_id` on a locked `SimState` with a fresh non-zero `session_gen`.
+@budget(max_heap_allocs: 0)
+pub fn sim_record_open_menu_locked(
+    mut st: SimState,
+    player_id: u32,
+    owner_mod_hash: u64,
+    screen_id: u16,
+    is_vanilla_container: bool,
+    has_pos: bool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    let .Some(idx) = find_player_idx(st, player_id) else {
+        return false
+    }
+    let gen: u32 = sim_alloc_open_menu_gen_locked(mut st)
+    st.players[idx].open_menu = .Some(PlayerOpenMenu {
+        owner_mod_hash: if is_vanilla_container { 0u64 } else { owner_mod_hash },
+        screen_id,
+        is_vanilla_container,
+        has_pos,
+        dim,
+        x: if has_pos { x } else { 0i32 },
+        y: if has_pos { y } else { 0i32 },
+        z: if has_pos { z } else { 0i32 },
+        session_gen: gen,
+    })
+    if is_vanilla_container {
+        st.players[idx].open_screen = .None
+    } else {
+        st.players[idx].open_screen = .Some((screen_id, dim, x, y, z))
+    }
+    true
+}
+
+/// Clears any tracked open menu and `open_screen` for `player_id` on a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_clear_open_menu_locked(mut st: SimState, player_id: u32) {
+    if find_player_idx(st, player_id) is .Some(idx) {
+        st.players[idx].open_menu = .None
+        st.players[idx].open_screen = .None
+    }
+}
+
+/// Clears all tracked open menus and `open_screen` entries across every player on a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_clear_all_open_menus_locked(mut st: SimState) {
+    let i: u64 = 0u64
+    while i < st.players.len() {
+        st.players[i].open_menu = .None
+        st.players[i].open_screen = .None
+        i += 1u64
+    }
+}
+
+/// Reads the tracked `PlayerOpenMenu` for `player_id` on a locked `SimState` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_open_menu_locked(st: SimState, player_id: u32) -> Option<PlayerOpenMenu> {
+    let .Some(idx) = find_player_idx(st, player_id) else {
+        return .None
+    }
+    st.players[idx].open_menu
+}
+
+/// Sets or clears the simulated `PlayerOpenMenu` for `player_id` in `SimHost`.
+/// Returns `false` when `player_id` is absent or `menu` has `session_gen == 0`.
+pub fn sim_set_player_open_menu(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    menu: Option<PlayerOpenMenu>,
+) -> bool {
+    if menu is .Some(m) {
+        if m.session_gen == 0u32 {
+            return false
+        }
+    }
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let .Some(idx) = find_player_idx(st, player_id) else {
+            return false
+        }
+        st.players[idx].open_menu = menu
+        match menu {
+            .Some(m) => {
+                if m.is_vanilla_container {
+                    st.players[idx].open_screen = .None
+                } else {
+                    st.players[idx].open_screen = .Some((m.screen_id, m.dim, m.x, m.y, m.z))
+                }
+            },
+            .None => {
+                st.players[idx].open_screen = .None
+            },
+        }
+        true
+    })
+}
+
+/// Clears all simulated open menus across every player in `SimHost` (for example on world load).
+pub fn sim_clear_all_open_menus(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_clear_all_open_menus_locked(mut st)
+    })
+}
+
+/// Registers `mod_id` at `mod_slot` in `SimState.mod_ids` so `WorldWrite.open_screen` records
+/// `xxh64(mod_id, 0)` as `PlayerOpenMenu.owner_mod_hash` in multi-mod `SimHost` tests.
+pub fn sim_set_mod_slot_id(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    mod_slot: u16,
+    mod_id: str,
+) {
+    let owned: str = mod_id.clone()
+    let idx: u64 = mod_slot.to_u64()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        while st.mod_ids.len() <= idx {
+            st.mod_ids.push("")
+        }
+        st.mod_ids[idx] = owned.clone()
+    })
+}
+
+/// Non-destructively peeks the `index`-th (`0`-based, `< NET_PEEK_MAX_SCAN`) queued frame for
+/// `channel` in `st.inbox`, copying up to `out.len()` prefix bytes without allocating.
+@budget(max_heap_allocs: 0)
+pub fn sim_peek_at_locked(st: SimState, channel: u64, index: u32, mut out: [u8]) -> Option<NetPeekMeta> {
+    if index >= NET_PEEK_MAX_SCAN {
+        return .None
+    }
+    let seen: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = st.inbox.len()
+    while i < n {
+        if st.inbox[i].0 == channel {
+            if seen == index {
+                if i > NET_PEEK_SEQ_OFF_MASK {
+                    return .None
+                }
+                let sender_id: u32 = st.inbox[i].1
+                let total: u64 = st.inbox[i].2.len()
+                let copied: u64 = copy_bytes_into(st.inbox[i].2.view_of(), mut out)
+                return .Some(NetPeekMeta {
+                    sender_id,
+                    payload_len: total.to_u32(),
+                    copied_len: copied.to_u32(),
+                    seq: net_pack_peek_seq(0u8, st.inbox_pop_gen, i),
+                })
+            }
+            seen += 1u32
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sim_peek_at_vec_locked(st: SimState, channel: u64, index: u32, max_bytes: u64) -> Option<(NetPeekMeta, Vec<u8>)> {
+    if index >= NET_PEEK_MAX_SCAN {
+        return .None
+    }
+    let seen: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = st.inbox.len()
+    while i < n {
+        if st.inbox[i].0 == channel {
+            if seen == index {
+                if i > NET_PEEK_SEQ_OFF_MASK {
+                    return .None
+                }
+                let sender_id: u32 = st.inbox[i].1
+                let total: u64 = st.inbox[i].2.len()
+                let cn: u64 = if total < max_bytes { total } else { max_bytes }
+                let copy: Vec<u8> = copy_slice_to_vec(st.inbox[i].2.view_of()[0u64..cn])
+                let meta: NetPeekMeta = NetPeekMeta {
+                    sender_id,
+                    payload_len: total.to_u32(),
+                    copied_len: cn.to_u32(),
+                    seq: net_pack_peek_seq(0u8, st.inbox_pop_gen, i),
+                }
+                return .Some((meta, move copy))
+            }
+            seen += 1u32
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Removes and returns the queued frame in `st.inbox` matching `(channel, seq)`, or `.None` when
+/// `seq` is `0`, stale (any frame was popped since peeking), or does not match `channel`.
+pub fn sim_recv_seq_locked(mut st: SimState, channel: u64, seq: u64) -> Option<(u32, Vec<u8>)> {
+    if seq == 0u64 {
+        return .None
+    }
+    let idx: u64 = seq & NET_PEEK_SEQ_OFF_MASK
+    if idx >= st.inbox.len() {
+        return .None
+    }
+    if net_pack_peek_seq(0u8, st.inbox_pop_gen, idx) != seq {
+        return .None
+    }
+    if st.inbox[idx].0 != channel {
+        return .None
+    }
+    sim_inbox_remove_at_locked(mut st, idx)
+}

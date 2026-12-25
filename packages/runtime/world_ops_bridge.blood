@@ -467,7 +467,7 @@ pub fn rtw_open_vanilla_menu(mut b: HostBridge, player_id: u32, kind: u8) -> boo
         if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return false
         }
-        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+        let .Some((eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
             return false
         }
         let req: [u8; 8] = [0u8; 8]
@@ -475,7 +475,11 @@ pub fn rtw_open_vanilla_menu(mut b: HostBridge, player_id: u32, kind: u8) -> boo
         req[4u64] = kind
         let resp: [u8; 1] = [0u8; 1]
         let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_OPEN_VANILLA_MENU, req, mut resp)
-        return rc == 1i32 && resp[0u64] == 1u8
+        let ok: bool = rc == 1i32 && resp[0u64] == 1u8
+        if ok {
+            rt_open_menu_clear_player(mut b.open_menus, eid)
+        }
+        return ok
     }
     marrow.sim_open_vanilla_menu_locked(mut b.sim, player_id, kind)
 }

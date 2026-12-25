@@ -2662,12 +2662,13 @@ priv fn rt_mirror_remove_left_player(mut core: RuntimeCore, left_eid: u64) needs
     if left_eid == 0u64 {
         return
     }
-    if core.world_borrowed_to_bridge {
-        let bh: u64 = bridge_handle()
-        if bh != 0u64 {
-            let b_bx11: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
-            defer rt_box_put<HostBridge>(bh, move b_bx11)
-            let b_sl11: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx11)
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx11: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx11)
+        let b_sl11: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx11)
+        rt_open_menu_clear_player(mut b_sl11[0u64].open_menus, left_eid)
+        if core.world_borrowed_to_bridge {
             let _rm: bool = world_mirror.remove_player(mut b_sl11[0u64].world_mirror.players, left_eid)
             return
         }
@@ -3251,6 +3252,10 @@ priv fn rt_reset_live_world_mirror(mut core: RuntimeCore, bh: u64) needs { RtC }
         b_sl17[0u64].local_player_entity_id = 0u64
         b_sl17[0u64].inv = RtInvState.new()
         b_sl17[0u64].active_screen_id = 0u32
+        rt_open_menu_clear_all(mut b_sl17[0u64].open_menus)
+        marrow.sim_clear_all_open_menus_locked(mut b_sl17[0u64].sim)
+        let prev_ep: u8 = b_sl17[0u64].net_ring_epoch
+        b_sl17[0u64].net_ring_epoch = if prev_ep == 255u8 { 0u8 } else { prev_ep + 1u8 }
         b_sl17[0u64].marrow_screen_open = false
         b_sl17[0u64].marrow_screen_host_acked = false
         b_sl17[0u64].screen_open = false
@@ -3288,6 +3293,10 @@ priv fn rt_sync_bridge_screen_from_frame(mut b: HostBridge, shown: u32, is_clien
                 b.marrow_screen_open = false
                 b.marrow_screen_host_acked = false
                 b.active_screen_id = 0u32
+                if b.local_player_entity_id != 0u64 && (b.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+                    let local_eid: u64 = b.local_player_entity_id
+                    rt_open_menu_clear_player(mut b.open_menus, local_eid)
+                }
                 b.sim.gui_screen_open = false
                 b.sim.gui_screen_id = 0u32
                 rt_screen_stack_reset(mut b.screen_meta)

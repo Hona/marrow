@@ -232,6 +232,7 @@ pub fn rt_menu_close_local(mut b: HostBridge) {
 /// Drops all queued `MenuWrite` actions owned by `slot`, preserving FIFO order of remaining items.
 /// Returns the number of dropped actions.
 pub fn rt_menu_actions_drop_slot(mut b: HostBridge, slot: u32) -> u32 {
+    rt_open_menu_clear_slot(mut b.open_menus, slot)
     let v_dropped: u32 = 0u32
     if b.menu.virt.pending.len() > 0u64 {
         let vw: u64 = 0u64

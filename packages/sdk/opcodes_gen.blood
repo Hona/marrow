@@ -183,6 +183,12 @@ pub const OP_NET_RECV_LOSSY: u32 = 0x0311u32
 pub const OP_NET_LOSSY_TRANSPORT: u32 = 0x0312u32
 /// Generated SDK vtable opcode for `OP_NET_SEND_SYSTEM_MESSAGE`.
 pub const OP_NET_SEND_SYSTEM_MESSAGE: u32 = 0x0313u32
+/// Generated SDK vtable opcode for `OP_NET_PEEK`.
+pub const OP_NET_PEEK: u32 = 0x0314u32
+/// Generated SDK vtable opcode for `OP_NET_PEEK_AT`.
+pub const OP_NET_PEEK_AT: u32 = 0x0315u32
+/// Generated SDK vtable opcode for `OP_NET_RECV_SEQ`.
+pub const OP_NET_RECV_SEQ: u32 = 0x0316u32
 /// Generated SDK vtable opcode for `OP_ADMIN_EXEC_CMD`.
 pub const OP_ADMIN_EXEC_CMD: u32 = 0x0401u32
 /// Generated SDK vtable opcode for `OP_ADMIN_SET_WEATHER`.
@@ -837,6 +843,8 @@ pub const OP_WR_REDSTONE_WIRE_PROBE_BOX: u32 = 0x0783u32
 pub const OP_WR_REDSTONE_WIRE_PROBE_BATCH: u32 = 0x0784u32
 /// Generated SDK vtable opcode for `OP_WR_MATCH_COOKING`.
 pub const OP_WR_MATCH_COOKING: u32 = 0x0785u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_OPEN_MENU`.
+pub const OP_WR_PLAYER_OPEN_MENU: u32 = 0x0786u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -1199,17 +1207,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 594u32
+pub const SDK_OP_COUNT: u32 = 598u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x2CEA475E2679A569u64
+pub const SDK_SCHEMA_HASH: u64 = 0x1BF4995AFEA99998u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,19,4,122,68,133,114,5,14,14,9,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,122,68,134,114,5,14,14,9,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x1BF4995AFEA99998u64 => true,
         0x2CEA475E2679A569u64 => true,
         0x5DA1D58D981A7FFFu64 => true,
         0x0E4611153AE9B44Au64 => true,
@@ -1306,11 +1315,11 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         0u32 => 41u32,
         1u32 => 26u32,
         2u32 => 4u32,
-        3u32 => 19u32,
+        3u32 => 22u32,
         4u32 => 4u32,
         5u32 => 122u32,
         6u32 => 68u32,
-        7u32 => 133u32,
+        7u32 => 134u32,
         8u32 => 114u32,
         9u32 => 5u32,
         10u32 => 14u32,

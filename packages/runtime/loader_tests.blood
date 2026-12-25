@@ -684,7 +684,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 594u32
+        assert total_ops == 598u32
 
         // Contiguous Core opcodes through OP_CORE_NOTE_SIM_ACTIVITY (0x0029) and bounds check at 0x002A.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -836,7 +836,10 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_SEND_SYSTEM_MESSAGE) == abi_vtable.SVC_BIT_NET
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_CAMERA_MATRICES) == abi_vtable.SVC_BIT_GPU
         assert required_cap_for_op(abi_vtable.SVC_UI, 0x057Bu32) == 0u64
-        assert required_cap_for_op(abi_vtable.SVC_NET, 0x0314u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_PEEK) == abi_vtable.SVC_BIT_NET
+        assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_PEEK_AT) == abi_vtable.SVC_BIT_NET
+        assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_RECV_SEQ) == abi_vtable.SVC_BIT_NET
+        assert required_cap_for_op(abi_vtable.SVC_NET, 0x0317u32) == 0u64
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_DETACHED_CAMERA) == abi_vtable.SVC_BIT_GPU
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_LIGHTMAP_BRIGHTNESS) == abi_vtable.SVC_BIT_GPU
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_WEATHER_SUPPRESS) == abi_vtable.SVC_BIT_GPU
@@ -956,7 +959,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_REDSTONE_WIRE_PROBE_BOX) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_REDSTONE_WIRE_PROBE_BATCH) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_MATCH_COOKING) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0786u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_OPEN_MENU) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0787u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_LOOT_EDIT (0x0839) and bounds check at 0x083A.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)

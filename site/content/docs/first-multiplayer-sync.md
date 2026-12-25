@@ -299,6 +299,14 @@ marrow drive shot --stage ui -o sync-rejected.png
 
 The server increments the counter only when ScreenTable.validate_click passes every check.
 
+## Shared C2S channels (`Net.peek` and `WorldRead.player_open_menu`) {#shared-channels}
+
+When multiple mods share one reliable C2S channel such as `marrow:recipe_transfer` or `marrow:ghost_set`, do not blindly call `Net.recv`. `Net.recv` pops the oldest frame on the channel, which can steal another mod's packet on a multiplayer server.
+
+- **Inspect without popping:** Call `Net.peek(channel, mut out)` for the oldest frame, or `Net.peek_at(channel, index, mut out)` (`0..NET_PEEK_MAX_SCAN`, `256`) to scan past frames meant for another mod or left unclaimed. Both copy up to `out.len()` prefix bytes and return `Option<NetPeekMeta>` (`sender_id`, `payload_len`, `copied_len`, `seq`). Both return `.None` during non-live `Forecast` and `Coalesce` ticks.
+- **Check who owns the sender's open menu:** Call `WorldRead.player_open_menu(meta.sender_id)` (server-only, zero-allocation) to read `Option<PlayerOpenMenu>` (`owner_mod_hash`, `screen_id`, `is_vanilla_container`, `has_pos`, `dim`, `x`, `y`, `z`, `session_gen`). The runtime and host clear it on menu close, death, respawn, disconnect, owning-mod unload, and `HOOK_WORLD_LOAD`.
+- **Consume only your frame:** Call `Net.recv_seq(channel, meta.seq, mut buf)` (pass an empty `buf` to drop a frame). Newly pushed tail frames keep `meta.seq` valid, while any pop, drop, or world reset on the same side invalidates older tokens so `recv_seq` returns `.None` instead of popping the wrong packet. When `recv_seq` returns `.Some`, keep the same `index` to inspect the frame that shifted down; otherwise increment `index` when skipping or restart from `0` after a stale token.
+
 ## Large paced transfers (`marrow:bulk`)
 
 For multi-megabyte payloads such as distant terrain, use the bulk methods on `marrow.Net` instead of `send_player` or `send_server`. Both sides opt in per channel with `Net.bulk_subscribe(channel, true)` and check `Net.peer_has_channel(player_id, channel)` (`0` on the client means the server). Vanilla peers and peers without the mod never receive bulk frames.

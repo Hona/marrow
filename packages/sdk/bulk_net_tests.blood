@@ -75,7 +75,7 @@ test "issue_369_bulk_net_codecs_and_share_eval_zero_alloc" {
     assert OP_NET_LINK_STATS == 0x030Cu32
     assert OP_NET_BULK_POLICY == 0x030Du32
     assert OP_NET_SHARE_ALLOWED == 0x030Eu32
-    assert op_count_for_service(abi_vtable.SVC_NET) == 18u32
+    assert op_count_for_service(abi_vtable.SVC_NET) == 22u32
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0x0169688CC992D764u64)
     assert is_compatible_sdk_schema_hash(0xA948C1F3E0C4EE92u64)

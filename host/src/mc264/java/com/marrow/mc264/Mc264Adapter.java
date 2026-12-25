@@ -10790,6 +10790,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
         ad.worldIdentity.onServerLoadLevel(srv, ad.runtime);
         ad.worldQuery.onServerLoadLevel(srv);
+        ad.playerOps.onWorldLoad();
         boolean worldLoaded = false;
         try {
             ad.runtime.onWorldLoad(worldDir);
@@ -14610,6 +14611,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         if (gameType == GameType.SPECTATOR) {
+            beginVanillaUseItemOn(ad, player, sl, pos);
             return null;
         }
         BlockState state = sl.getBlockState(pos);
@@ -14624,6 +14626,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return useFirst;
         }
         if ((ad.runtime.activeHooksMask() & HostAbi.HOOK_BLOCK_INTERACT) == 0L) {
+            beginVanillaUseItemOn(ad, player, sl, pos);
             return null;
         }
         if (block instanceof MarrowBlockBases.MarrowBlockRef) {
@@ -14634,6 +14637,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             boolean heldIsMarrow = stack != null
                 && (stack.getItem() instanceof MarrowItem || stack.getItem() instanceof MarrowBlockItem);
             if (!player.isSecondaryUseActive() || !hasAnyHandItem || heldIsMarrow) {
+                beginVanillaUseItemOn(ad, player, sl, pos);
                 return null;
             }
         }
@@ -14674,7 +14678,38 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             resendInteractState(player, sl, pos, face);
             return InteractionResult.SUCCESS_SERVER;
         }
+        beginVanillaUseItemOn(ad, player, sl, pos);
         return null;
+    }
+
+    private static void beginVanillaUseItemOn(Mc264Adapter ad, ServerPlayer player, ServerLevel sl, BlockPos pos) {
+        if (pos != null && isOnServerThread(sl)) {
+            ad.playerOps.beginUseItemOn(player.getId(), dimensionId(sl), pos.getX(), pos.getY(), pos.getZ());
+        }
+    }
+
+    /** Exit hook on {@code ServerPlayerGameMode.useItemOn} clearing the scoped open-menu block hint. */
+    public static void onAfterUseItemOn() {
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.playerOps.endUseItemOn();
+        }
+    }
+
+    /** Tail hook on {@code ServerPlayer.initMenu(AbstractContainerMenu)} for {@code WorldRead.player_open_menu}. */
+    public static void onServerPlayerInitMenu(ServerPlayer player, AbstractContainerMenu menu) {
+        Mc264Adapter ad = active;
+        if (ad != null && player != null) {
+            ad.playerOps.onInitMenu(player, menu);
+        }
+    }
+
+    /** Tail hook on {@code ServerPlayer.doCloseContainer()} for {@code WorldRead.player_open_menu}. */
+    public static void onServerPlayerCloseContainer(ServerPlayer player) {
+        Mc264Adapter ad = active;
+        if (ad != null && player != null) {
+            ad.playerOps.onCloseContainer(player);
+        }
     }
 
     /**
@@ -14889,6 +14924,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || player == null) {
             return;
         }
+        ad.playerOps.onPlayerDie(player);
         if (returnCarriedInventoryMenuItem(player, true, true)) {
             AbstractContainerMenu menu = player.containerMenu;
             if (menu != null && player.connection != null) {
@@ -15075,6 +15111,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (oldEid != newEid) {
             ad.runtime.playerInvSync().registerPlayer(newEid);
         }
+        ad.playerOps.onPlayerRespawn(newPlayer, oldPlayer);
         Mc264EntityInspect.onPlayerRespawn(ad, newPlayer, oldPlayer, keepEverything);
         if (!ad.runtime.hasActiveExtHooks()) {
             return newPlayer;

@@ -1525,6 +1525,8 @@ pub struct SimPlayer {
     pub active_effects: Vec<ActiveEffect>
     /// Currently open screen `(screen_id, dim, x, y, z)`, if any.
     pub open_screen: Option<(u16, i32, i32, i32, i32)>
+    /// Currently open Marrow screen or vanilla container menu returned by `WorldRead.player_open_menu`.
+    pub open_menu: Option<PlayerOpenMenu>
     /// Backing entity handle inside `SimState.entities` (or `ai.ENTITY_NULL`).
     pub entity_id: ai.EntityId
 }
@@ -1568,6 +1570,7 @@ pub fn SimPlayer.new(id: u32, dim: i32, pos: Vec3d, entity_id: ai.EntityId) -> S
         vitals: .None
         active_effects: []
         open_screen: .None
+        open_menu: .None
         entity_id
     }
 }
@@ -1744,6 +1747,10 @@ pub struct SimState {
     pub sent: Vec<SentPacket>
     /// Queued inbound packets `(channel, sender_id, payload)` read via `Host.recv`.
     pub inbox: Vec<(u64, u32, Vec<u8>)>
+    /// Monotonic pop counter bumped whenever a frame is removed from `inbox` (invalidates prior `NetPeekMeta.seq`).
+    pub inbox_pop_gen: u64
+    /// Next non-zero `PlayerOpenMenu.session_gen` assigned by `SimHost` (`1..=0x7FFF_FFFF`).
+    pub next_open_menu_gen: u32
     /// When `true`, `Host.send_*` also echoes packets into `inbox` with sender ID `0`.
     pub loopback: bool
     /// Simulated key-value string configuration store.
@@ -2647,6 +2654,8 @@ pub fn SimState.new() -> SimState {
         commands: Vec.new<str>()
         sent: Vec.new<SentPacket>()
         inbox: Vec.new<(u64, u32, Vec<u8>)>()
+        inbox_pop_gen: 0u64
+        next_open_menu_gen: 1u32
         loopback: false
         config: Map.new<str, str>()
         assets: Map.new<u64, Vec<u8>>()
@@ -3959,18 +3968,9 @@ priv fn send_packet_locked(mut st: SimState, target: PacketTarget, channel: u64,
     true
 }
 
-priv fn sim_recv_locked(mut st: SimState, channel: u64) -> Option<(u32, Vec<u8>)> {
+priv fn sim_inbox_remove_at_locked(mut st: SimState, found: u64) -> Option<(u32, Vec<u8>)> {
     let n: u64 = st.inbox.len()
-    let found: u64 = n
-    let i: u64 = 0u64
-    while i < n {
-        if st.inbox[i].0 == channel {
-            found = i
-            break
-        }
-        i += 1u64
-    }
-    if found == n {
+    if found >= n {
         return .None
     }
     let old: Vec<(u64, u32, Vec<u8>)> = std.mem.replace(mut st.inbox, Vec.with_capacity<(u64, u32, Vec<u8>)>(n - 1u64))
@@ -3994,7 +3994,24 @@ priv fn sim_recv_locked(mut st: SimState, channel: u64) -> Option<(u32, Vec<u8>)
             st.inbox.push(move pkt)
         }
     }
+    if hit.is_some() {
+        st.inbox_pop_gen = if st.inbox_pop_gen == std.u64.MAX { 0u64 } else { st.inbox_pop_gen + 1u64 }
+    }
     hit
+}
+
+priv fn sim_recv_locked(mut st: SimState, channel: u64) -> Option<(u32, Vec<u8>)> {
+    let n: u64 = st.inbox.len()
+    let found: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if st.inbox[i].0 == channel {
+            found = i
+            break
+        }
+        i += 1u64
+    }
+    sim_inbox_remove_at_locked(mut st, found)
 }
 
 priv fn effective_key_mods(st: SimState) -> u8 {
