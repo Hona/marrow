@@ -1457,7 +1457,7 @@ public final class VirtualPackV2 {
         Set<String> contentBlocks = extractContentBlockIds(mcnt, source);
         Set<String> contentEntities = extractContentEntityIds(mcnt, source);
         Set<String> contentParticles = extractContentParticleIds(mcnt, source);
-        Set<String> contentTriggers = extractContentTriggerIds(mcnt);
+        Set<String> contentTriggers = extractContentTriggerIds(mcnt, source);
         McntDefs.EnchantmentDef[] contentEnchantments =
             isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt, source) : null;
         Map<String, McntDefs.BlockDef> contentBlockDefs =
@@ -1529,7 +1529,7 @@ public final class VirtualPackV2 {
         Set<String> contentBlocks = extractContentBlockIds(mcnt, source);
         Set<String> contentEntities = extractContentEntityIds(mcnt, source);
         Set<String> contentParticles = extractContentParticleIds(mcnt, source);
-        Set<String> contentTriggers = extractContentTriggerIds(mcnt);
+        Set<String> contentTriggers = extractContentTriggerIds(mcnt, source);
         McntDefs.EnchantmentDef[] contentEnchantments =
             isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt, source) : null;
         Map<String, McntDefs.BlockDef> contentBlockDefs =
@@ -1592,7 +1592,7 @@ public final class VirtualPackV2 {
             Set<String> contentBlocks = extractContentBlockIds(mcnt, source);
             Set<String> contentEntities = extractContentEntityIds(mcnt, source);
             Set<String> contentParticles = extractContentParticleIds(mcnt, source);
-            Set<String> contentTriggers = extractContentTriggerIds(mcnt);
+            Set<String> contentTriggers = extractContentTriggerIds(mcnt, source);
             McntDefs.EnchantmentDef[] contentEnchantments =
                 isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt, source) : null;
             Map<String, McntDefs.BlockDef> contentBlockDefs =
@@ -6844,10 +6844,11 @@ public final class VirtualPackV2 {
         return ids.isEmpty() ? null : Collections.unmodifiableSet(ids);
     }
 
-    private static Set<String> extractContentTriggerIds(byte[] mcnt) {
+    private static Set<String> extractContentTriggerIds(byte[] mcnt, Supplier<String> source) {
         if (mcnt == null || mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
             return null;
         }
+        // Non-MCNT payloads (including valid MTAG v1) carry no MCRT table; block table reports invalid headers.
         if (Xxh64.le32(mcnt, 0) != McntDefs.MCNT_MAGIC) {
             return null;
         }
@@ -6858,6 +6859,7 @@ public final class VirtualPackV2 {
         try {
             defs = McntDefs.parseCriterionTriggers(mcnt);
         } catch (IllegalArgumentException e) {
+            warnMalformedMcnt("criterion trigger table", source, e.getMessage());
             return null;
         }
         if (defs.length == 0) {
@@ -6866,7 +6868,8 @@ public final class VirtualPackV2 {
         HashSet<String> ids = new HashSet<String>(defs.length * 2);
         for (int i = 0; i < defs.length; i++) {
             String id = defs[i].id();
-            if (id != null && !id.isEmpty() && id.indexOf(':') > 0) {
+            if (id != null && id.indexOf(':') > 0
+                && isValidMcResourceLocation(id) && !isLoaderNamespaced(id)) {
                 ids.add(id);
             }
         }
@@ -7295,16 +7298,20 @@ public final class VirtualPackV2 {
         return false;
     }
 
-    private static boolean hasNonMinecraftMapKey(JsonObj obj) {
+    private static String firstNonMinecraftMapKey(JsonObj obj) {
         if (obj == null || obj.fields.isEmpty()) {
-            return false;
+            return null;
         }
         for (String key : obj.fields.keySet()) {
             if (isNonMinecraftNamespaced(key)) {
-                return true;
+                return key;
             }
         }
-        return false;
+        return null;
+    }
+
+    private static boolean hasNonMinecraftMapKey(JsonObj obj) {
+        return firstNonMinecraftMapKey(obj) != null;
     }
 
     private static boolean isUnknownModItem(
@@ -7907,8 +7914,10 @@ public final class VirtualPackV2 {
                 if (isUnknownModItem(iconItem, mcVersion, knownItemIds, knownItemNamespaces)) {
                     return "display.icon: references unregistered item '" + iconItem + "'";
                 }
-                if (hasNonMinecraftMapKey(icon.getObject("components"))) {
-                    return "display.icon.components: uses non-vanilla component key";
+                String badIconComp = firstNonMinecraftMapKey(icon.getObject("components"));
+                if (badIconComp != null) {
+                    return "display.icon.components: uses non-vanilla component key '"
+                        + sanitizeShortLabel(badIconComp) + "'";
                 }
             }
         }
@@ -7921,10 +7930,27 @@ public final class VirtualPackV2 {
                 }
                 JsonObj crit = (JsonObj) critVal;
                 String trigger = crit.getString("trigger");
-                if (isNonMinecraftNamespaced(trigger) && !hasKnownTrigger(triggerSlots, trigger)) {
-                    return "criteria." + e.getKey() + ": unsupported trigger '" + trigger + "'";
+                boolean isMcrtTrigger = false;
+                if (isNonMinecraftNamespaced(trigger)) {
+                    boolean canUseMcrt = mcVersion >= HostAbi.MC_26_4_1 && !isLoaderNamespaced(trigger);
+                    if (canUseMcrt && hasKnownTrigger(triggerSlots, trigger)) {
+                        isMcrtTrigger = true;
+                    } else if (canUseMcrt) {
+                        return "criteria." + e.getKey() + ": unsupported trigger '"
+                            + sanitizeShortLabel(trigger) + "' (not registered in MCNT MCRT)";
+                    } else {
+                        return "criteria." + e.getKey() + ": unsupported trigger '"
+                            + sanitizeShortLabel(trigger) + "'";
+                    }
                 }
-                JsonObj conditions = crit.getObject("conditions");
+                JsonVal rawConditions = crit.get("conditions");
+                if (isMcrtTrigger && rawConditions != null) {
+                    String mcrtReason = mcrtConditionsSkipReason(trigger, rawConditions);
+                    if (mcrtReason != null) {
+                        return "criteria." + e.getKey() + ": " + mcrtReason;
+                    }
+                }
+                JsonObj conditions = rawConditions instanceof JsonObj ? (JsonObj) rawConditions : null;
                 if (conditions != null) {
                     String r = advancementConditionSkipReason(
                         conditions, "conditions", false, mcVersion,
@@ -7934,6 +7960,44 @@ public final class VirtualPackV2 {
                         return "criteria." + e.getKey() + ": " + r;
                     }
                 }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Validates {@code conditions} on an {@code MCRT}-registered custom criterion trigger against
+     * {@code MarrowCriterionTrigger.Instance.CODEC} ({@code player}, {@code item}, {@code slot},
+     * {@code tag}) so unsupported upstream filter keys cannot be silently ignored at decode time.
+     */
+    private static String mcrtConditionsSkipReason(String trigger, JsonVal rawConditions) {
+        String label = sanitizeShortLabel(trigger);
+        if (!(rawConditions instanceof JsonObj)) {
+            return "MCRT trigger '" + label + "' conditions must be a JSON object";
+        }
+        JsonObj conditions = (JsonObj) rawConditions;
+        for (Map.Entry<String, JsonVal> ce : conditions.fields.entrySet()) {
+            String key = ce.getKey();
+            JsonVal val = ce.getValue();
+            if ("slot".equals(key) || "tag".equals(key)) {
+                if (!(val instanceof JsonStr)) {
+                    return "MCRT trigger '" + label + "' condition field '" + key + "' must be a string";
+                }
+            } else if ("item".equals(key)) {
+                if (!(val instanceof JsonObj)) {
+                    return "MCRT trigger '" + label + "' condition field 'item' must be a JSON object";
+                }
+            } else if ("player".equals(key)) {
+                boolean ok = (val instanceof JsonObj)
+                    || (val instanceof JsonArr)
+                    || (val instanceof JsonStr && isValidMcResourceLocation(((JsonStr) val).value));
+                if (!ok) {
+                    return "MCRT trigger '" + label
+                        + "' condition field 'player' must be a predicate object, valid ID, or legacy list";
+                }
+            } else {
+                return "MCRT trigger '" + label + "' does not support condition field '"
+                    + sanitizeShortLabel(key) + "' (allowed: player, item, slot, tag)";
             }
         }
         return null;
@@ -8009,9 +8073,13 @@ public final class VirtualPackV2 {
             } else if (isNonMinecraftNamespaced(type)) {
                 return "unsupported condition type '" + type + "'";
             }
-            if (hasNonMinecraftMapKey(obj.getObject("predicates"))
-                || hasNonMinecraftMapKey(obj.getObject("components"))) {
-                return "uses non-vanilla component or predicate key";
+            String badCompOrPred = firstNonMinecraftMapKey(obj.getObject("predicates"));
+            if (badCompOrPred == null) {
+                badCompOrPred = firstNonMinecraftMapKey(obj.getObject("components"));
+            }
+            if (badCompOrPred != null) {
+                return "uses non-vanilla component or predicate key '"
+                    + sanitizeShortLabel(badCompOrPred) + "'";
             }
             String condOrType = !inEntityPredicate ? normalizeResourceId(type != null ? type : cond) : null;
             boolean isEntityProps = "minecraft:entity_properties".equals(condOrType);

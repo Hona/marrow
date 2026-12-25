@@ -99,6 +99,7 @@ public final class VirtualPackV2Test {
             testIssue897InlineMarrowPlacementModifiers();
             testIssue914BiomeModifiersAndLoaderNamespaces();
             testIssue945MarrowRecipeConditions();
+            testIssue984McrtTriggerValidationAndAdvancementDiagnostics();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -11536,6 +11537,359 @@ public final class VirtualPackV2Test {
         check(unloaded.containsKey("data/mymod/advancement/bad_cond.json"), "i945: bad advancement recorded");
         check(unloaded.containsKey("data/mymod/loot_table/bad_cond.json"), "i945: bad loot_table recorded");
         check(unloaded.containsKey("data/minecraft/recipe/override_bad.json"), "i945: bad minecraft recipe recorded");
+    }
+
+    private static void testIssue984McrtTriggerValidationAndAdvancementDiagnostics() throws Exception {
+        String alloyAdv = "{\"criteria\":{\"upgrade\":{\"trigger\":\"mekanism:alloy_upgrade\"}}}";
+        String teleporterAdv = "{\"criteria\":{\"teleporter\":{\"trigger\":\"minecraft:inventory_changed\","
+            + "\"conditions\":{\"items\":[{\"items\":\"mekanism:teleporter\"}]}},"
+            + "\"teleport\":{\"trigger\":\"mekanism:teleport\"}},"
+            + "\"requirements\":[[\"teleporter\"],[\"teleport\"]]}";
+        String portableTpAdv = "{\"parent\":\"mekanism:teleporter\",\"criteria\":{\"portable_teleporter\":{"
+            + "\"trigger\":\"minecraft:inventory_changed\","
+            + "\"conditions\":{\"items\":[{\"items\":\"mekanism:portable_teleporter\"}]}}}}";
+        String taggedCfgAdv = "{\"criteria\":{\"copy\":{\"trigger\":\"mekanism:configuration_card\","
+            + "\"conditions\":{\"tag\":\"copy\"}},\"paste\":{\"trigger\":\"mekanism:configuration_card\","
+            + "\"conditions\":{\"tag\":\"paste\"}}},\"requirements\":[[\"copy\"],[\"paste\"]]}";
+        String fullValidMcrtAdv = "{\"criteria\":{\"equip\":{\"trigger\":\"mekanism:alloy_upgrade\","
+            + "\"conditions\":{\"player\":{\"type\":\"minecraft:random_chance\",\"chance\":1.0},"
+            + "\"item\":{\"items\":\"minecraft:elytra\"},\"slot\":\"cape\",\"tag\":\"v1\"}}}}";
+        String playerRefMcrtAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:alloy_upgrade\","
+            + "\"conditions\":{\"player\":\"mekanism:is_ready\"}}}}";
+        String playerLegacyMcrtAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:alloy_upgrade\","
+            + "\"conditions\":{\"player\":[{\"condition\":\"minecraft:entity_properties\","
+            + "\"entity\":\"this\",\"predicate\":{\"type\":\"minecraft:player\"}}]}}}}";
+        String emptyCondMcrtAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:alloy_upgrade\",\"conditions\":{}}}}";
+        String robitCleanAdv = "{\"display\":{\"icon\":{\"id\":\"mekanism:robit\",\"count\":1},"
+            + "\"title\":{\"translate\":\"t\"},\"description\":{\"translate\":\"d\"}},"
+            + "\"criteria\":{\"change_skin\":{\"trigger\":\"mekanism:change_robit_skin\"}}}";
+
+        // Upstream Mekanism shapes with unsupported MCRT condition fields or non-vanilla components/predicates.
+        String rawCfgAdv = "{\"criteria\":{\"copy\":{\"trigger\":\"mekanism:configuration_card\","
+            + "\"conditions\":{\"copy\":true}}}}";
+        String rawDamageAdv = "{\"criteria\":{\"death\":{\"trigger\":\"mekanism:damage\","
+            + "\"conditions\":{\"damage\":\"mekanism:laser\",\"killed\":true}}}}";
+        String rawSpsAdv = "{\"criteria\":{\"experiment\":{\"trigger\":\"mekanism:sps_experiment\","
+            + "\"conditions\":{\"type\":\"#c:creepers\"}}}}";
+        String rawGaugeAdv = "{\"criteria\":{\"use_dropper\":{\"trigger\":\"mekanism:use_gauge_dropper\","
+            + "\"conditions\":{\"action\":\"any\"}}}}";
+        String badSlotTypeAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:alloy_upgrade\","
+            + "\"conditions\":{\"slot\":1}}}}";
+        String badTagTypeAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:alloy_upgrade\","
+            + "\"conditions\":{\"tag\":true}}}}";
+        String badItemTypeAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:alloy_upgrade\","
+            + "\"conditions\":{\"item\":\"minecraft:stick\"}}}}";
+        String badPlayerRefAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:alloy_upgrade\","
+            + "\"conditions\":{\"player\":\"BadNs:x\"}}}}";
+        String badCondArrAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:alloy_upgrade\","
+            + "\"conditions\":[]}}}";
+        String badItemPredMcrtAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:alloy_upgrade\","
+            + "\"conditions\":{\"item\":{\"predicates\":{\"mekanism:full_canteen\":{}}}}}}}";
+        String robitSkinAdv = "{\"display\":{\"icon\":{\"id\":\"mekanism:robit\",\"count\":1,"
+            + "\"components\":{\"mekanism:robit_skin\":\"mekanism:trans\"}},"
+            + "\"title\":{\"translate\":\"t\"},\"description\":{\"translate\":\"d\"}},"
+            + "\"criteria\":{\"change_skin\":{\"trigger\":\"mekanism:change_robit_skin\"}}}";
+        String fullCanteenAdv = "{\"criteria\":{\"full_canteen\":{\"trigger\":\"minecraft:inventory_changed\","
+            + "\"conditions\":{\"items\":[{\"predicates\":{\"mekanism:full_canteen\":{}}}]}}}}";
+        String maxedSuitAdv = "{\"criteria\":{\"maxed_gear\":{\"trigger\":\"minecraft:inventory_changed\","
+            + "\"conditions\":{\"items\":[{\"predicates\":{\"mekanism:maxed_module_container\":"
+            + "{\"item\":\"mekanism:mekasuit_helmet\"}}}]}}}}";
+        String compKeyAdv = "{\"criteria\":{\"c\":{\"trigger\":\"minecraft:inventory_changed\","
+            + "\"conditions\":{\"items\":[{\"components\":{\"mekanism:energy\":10}}]}}}}";
+        String badUpperTrigAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:BadUpper\"}}}";
+        String badColonTrigAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:a:b\"}}}";
+        String loaderTrigAdv = "{\"criteria\":{\"c\":{\"trigger\":\"neoforge:custom_trigger\"}}}";
+        String unregTrigAdv = "{\"criteria\":{\"c\":{\"trigger\":\"mekanism:unregistered\"}}}";
+        String nfBiomeMod = "{\"type\":\"neoforge:add_features\",\"biomes\":\"#mekanism:spawn_ores\","
+            + "\"features\":\"mekanism:salt\",\"step\":\"underground_ores\"}";
+        String mekOreCf = "{\"type\":\"mekanism:ore\",\"config\":{\"ore_type\":{\"type\":\"osmium\",\"index\":1},"
+            + "\"targets\":[]}}";
+        String mekDisablePf = "{\"feature\":\"mekanism:ore_osmium_middle\",\"placement\":["
+            + "{\"type\":\"mekanism:disableable\",\"retro_gen\":false}]}";
+
+        VfsSection vfs = buildVfs(
+            entry("data/mekanism/advancement/alloy_upgrading.json", alloyAdv),
+            entry("data/mekanism/advancement/teleporter.json", teleporterAdv),
+            entry("data/mekanism/advancement/portable_teleporter.json", portableTpAdv),
+            entry("data/mekanism/advancement/cfg_tagged.json", taggedCfgAdv),
+            entry("data/mekanism/advancement/mcrt_full.json", fullValidMcrtAdv),
+            entry("data/mekanism/advancement/mcrt_player_ref.json", playerRefMcrtAdv),
+            entry("data/mekanism/advancement/mcrt_player_legacy.json", playerLegacyMcrtAdv),
+            entry("data/mekanism/advancement/mcrt_empty_cond.json", emptyCondMcrtAdv),
+            entry("data/mekanism/advancement/robit_clean.json", robitCleanAdv),
+            entry("data/mekanism/advancement/configuration_copying.json", rawCfgAdv),
+            entry("data/mekanism/advancement/laser_death.json", rawDamageAdv),
+            entry("data/mekanism/advancement/sps_experiment_creeper.json", rawSpsAdv),
+            entry("data/mekanism/advancement/cleaning_gauges.json", rawGaugeAdv),
+            entry("data/mekanism/advancement/bad_slot.json", badSlotTypeAdv),
+            entry("data/mekanism/advancement/bad_tag.json", badTagTypeAdv),
+            entry("data/mekanism/advancement/bad_item.json", badItemTypeAdv),
+            entry("data/mekanism/advancement/bad_player_ref.json", badPlayerRefAdv),
+            entry("data/mekanism/advancement/bad_cond_arr.json", badCondArrAdv),
+            entry("data/mekanism/advancement/bad_item_pred.json", badItemPredMcrtAdv),
+            entry("data/mekanism/advancement/robit_aesthetics.json", robitSkinAdv),
+            entry("data/mekanism/advancement/full_canteen.json", fullCanteenAdv),
+            entry("data/mekanism/advancement/upgraded_mekasuit.json", maxedSuitAdv),
+            entry("data/mekanism/advancement/comp_key.json", compKeyAdv),
+            entry("data/mekanism/advancement/bad_upper_trig.json", badUpperTrigAdv),
+            entry("data/mekanism/advancement/bad_colon_trig.json", badColonTrigAdv),
+            entry("data/mekanism/advancement/loader_trig.json", loaderTrigAdv),
+            entry("data/mekanism/advancement/unreg_trig.json", unregTrigAdv),
+            entry("data/mekanism/neoforge/biome_modifier/salt.json", nfBiomeMod),
+            entry("data/mekanism/worldgen/configured_feature/ore_osmium_middle.json", mekOreCf),
+            entry("data/mekanism/worldgen/placed_feature/ore_osmium_middle.json", mekDisablePf),
+            entry("marrow_layers/1/data/mekanism/advancement/layer_ok.json", alloyAdv),
+            entry("marrow_layers/1/data/mekanism/advancement/layer_bad_cond.json", rawDamageAdv)
+        );
+
+        // 1. Without MCRT: unregistered triggers clarify missing MCNT MCRT registration, component/predicate
+        //    keys are named, portable_teleporter cascades, and NeoForge/custom-codec entries stay rejected.
+        VirtualPackV2 vpNoMcrt = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpNoMcrt.mountSlot(0, vfs.vfs, vfs.arena);
+        Map<String, String> u0 = vpNoMcrt.unloadedServerData();
+        checkEq("criteria.upgrade: unsupported trigger 'mekanism:alloy_upgrade' (not registered in MCNT MCRT)",
+            u0.get("data/mekanism/advancement/alloy_upgrading.json"),
+            "i984: unregistered trigger notes missing MCNT MCRT");
+        checkEq("criteria.c: unsupported trigger 'neoforge:custom_trigger'",
+            u0.get("data/mekanism/advancement/loader_trig.json"),
+            "i984: loader-namespaced trigger does not suggest MCRT");
+        checkEq("parent advancement 'mekanism:teleporter' was not loaded",
+            u0.get("data/mekanism/advancement/portable_teleporter.json"),
+            "i984: portable_teleporter cascades when teleporter is unloaded");
+        checkEq("display.icon.components: uses non-vanilla component key 'mekanism:robit_skin'",
+            u0.get("data/mekanism/advancement/robit_aesthetics.json"),
+            "i984: display.icon.components names offending key");
+        checkEq("criteria.full_canteen: uses non-vanilla component or predicate key 'mekanism:full_canteen'",
+            u0.get("data/mekanism/advancement/full_canteen.json"),
+            "i984: predicates names mekanism:full_canteen");
+        checkEq("criteria.maxed_gear: uses non-vanilla component or predicate key 'mekanism:maxed_module_container'",
+            u0.get("data/mekanism/advancement/upgraded_mekasuit.json"),
+            "i984: predicates names mekanism:maxed_module_container");
+        checkEq("criteria.c: uses non-vanilla component or predicate key 'mekanism:energy'",
+            u0.get("data/mekanism/advancement/comp_key.json"),
+            "i984: condition components names offending key");
+        check(u0.containsKey("data/mekanism/neoforge/biome_modifier/salt.json"),
+            "i984: neoforge biome_modifier stays rejected");
+        check(u0.containsKey("data/mekanism/worldgen/configured_feature/ore_osmium_middle.json"),
+            "i984: mekanism:ore stays rejected");
+        check(u0.containsKey("data/mekanism/worldgen/placed_feature/ore_osmium_middle.json"),
+            "i984: mekanism:disableable stays rejected");
+
+        // 2. With MCRT (including invalid & loader-namespaced IDs to prove filtering): valid triggers load
+        //    and unlock portable_teleporter; unsupported condition fields fail closed instead of dropping filters.
+        byte[] mcrtMcnt = buildMcntWithTriggers(
+            "mekanism:alloy_upgrade",
+            "mekanism:teleport",
+            "mekanism:configuration_card",
+            "mekanism:damage",
+            "mekanism:sps_experiment",
+            "mekanism:use_gauge_dropper",
+            "mekanism:change_robit_skin",
+            "mekanism:BadUpper",
+            "mekanism:a:b",
+            "neoforge:custom_trigger"
+        );
+        byte[] mcrtOnlyImg = buildClotImageWithModsAndContent(new String[] { "mekanism" }, mcrtMcnt);
+
+        String mountLog = captureStdout(() -> vpNoMcrt.mountClotImage(1, mcrtOnlyImg, true));
+        checkEq("", mountLog, "i984: valid MCRT (with zero TBL_PARTICLE) emits zero warnings");
+        Map<String, String> u1 = vpNoMcrt.unloadedServerData();
+        for (String ok : new String[] {
+            "alloy_upgrading", "teleporter", "portable_teleporter", "cfg_tagged",
+            "mcrt_full", "mcrt_player_ref", "mcrt_player_legacy", "mcrt_empty_cond", "robit_clean"
+        }) {
+            check(vpNoMcrt.getResource(true, "mekanism", "advancement/" + ok + ".json") != null,
+                "i984: MCRT accepts " + ok + " (unloaded=" + u1.get("data/mekanism/advancement/" + ok + ".json") + ")");
+        }
+        String legacyRewritten = new String(
+            vpNoMcrt.getResource(true, "mekanism", "advancement/mcrt_player_legacy.json"), StandardCharsets.UTF_8);
+        check(legacyRewritten.contains("\"type\":\"minecraft:entity_properties\""),
+            "i984: MCRT legacy player condition list is normalized for 26.4.1");
+        checkStr(alloyAdv, vpNoMcrt.getExtraDataLayerResource(1, "mekanism", "advancement/layer_ok.json"),
+            "i984: layer 1 MCRT advancement accepted");
+        check(vpNoMcrt.getExtraDataLayerResource(1, "mekanism", "advancement/layer_bad_cond.json") == null,
+            "i984: layer 1 MCRT advancement with unsupported condition field rejected");
+
+        check(u1.get("data/mekanism/advancement/configuration_copying.json")
+            .contains("does not support condition field 'copy'"),
+            "i984: MCRT rejects copy field: " + u1.get("data/mekanism/advancement/configuration_copying.json"));
+        check(u1.get("data/mekanism/advancement/laser_death.json")
+            .contains("does not support condition field 'damage'"),
+            "i984: MCRT rejects damage field");
+        check(u1.get("data/mekanism/advancement/sps_experiment_creeper.json")
+            .contains("does not support condition field 'type'"),
+            "i984: MCRT rejects type field");
+        check(u1.get("data/mekanism/advancement/cleaning_gauges.json")
+            .contains("does not support condition field 'action'"),
+            "i984: MCRT rejects action field");
+        for (String bad : new String[] {
+            "bad_slot", "bad_tag", "bad_item", "bad_player_ref", "bad_cond_arr", "bad_item_pred",
+            "robit_aesthetics", "full_canteen", "upgraded_mekasuit", "comp_key",
+            "bad_upper_trig", "bad_colon_trig", "loader_trig", "unreg_trig"
+        }) {
+            check(!vpNoMcrt.resourceExists(true, "mekanism", "advancement/" + bad + ".json"),
+                "i984: rejects " + bad);
+        }
+        check(u1.get("data/mekanism/advancement/robit_aesthetics.json").contains("'mekanism:robit_skin'"),
+            "i984: robit_aesthetics still rejected for icon component even when trigger is registered");
+        check(u1.get("data/mekanism/advancement/bad_item_pred.json").contains("'mekanism:full_canteen'"),
+            "i984: MCRT item predicate still rejects non-vanilla predicate key");
+
+        // Unmounting MCRT slot re-rejects teleporter and cascades portable_teleporter again.
+        vpNoMcrt.unmountSlot(1);
+        check(vpNoMcrt.getResource(true, "mekanism", "advancement/teleporter.json") == null,
+            "i984: unmounting MCRT slot rejects teleporter");
+        check(vpNoMcrt.getResource(true, "mekanism", "advancement/portable_teleporter.json") == null,
+            "i984: unmounting MCRT slot cascades portable_teleporter");
+
+        // 3. mountClotFile, off-heap mountSlot, valid MTAG v1, malformed MCRT warnings (#736), and pre-26.4.1.
+        VfsSection miniVfs = buildVfs(entry("data/mekanism/advancement/alloy_upgrading.json", alloyAdv));
+        Map<Long, long[]> largeTags = new LinkedHashMap<>();
+        Map<Long, String> largeNames = new LinkedHashMap<>();
+        for (int t = 0; t < 6; t++) {
+            String name = "tagonly:trig_" + t;
+            long th = Xxh64.hash(name);
+            long[] members = new long[18];
+            for (int m = 0; m < members.length; m++) {
+                members[m] = Xxh64.hash("minecraft:stone_" + t + "_" + m);
+            }
+            largeTags.put(th, members);
+            largeNames.put(th, name);
+        }
+        byte[] largeMtag = HostCoreRuntime.encodeMtagV1Named(largeTags, null, null, null, null, largeNames);
+
+        Path tmpDir = Files.createTempDirectory("marrow-vpack-i984-");
+        try {
+            Path mcrtFile = tmpDir.resolve("mekanism-0.0.7.clot");
+            Files.write(mcrtFile, mcrtOnlyImg);
+            Path mcrtFullFile = tmpDir.resolve("mekanism-full.clot");
+            Files.write(mcrtFullFile, buildClotImageWithMcnt(miniVfs.vfs, miniVfs.count, miniVfs.arena, mcrtMcnt));
+
+            VirtualPackV2 vpFile = new VirtualPackV2(HostAbi.MC_26_4_1);
+            vpFile.mountClotFile(0, mcrtFile);
+            vpFile.mountSlot(1, miniVfs.vfs, miniVfs.arena);
+            checkStr(alloyAdv, vpFile.getResource(true, "mekanism", "advancement/alloy_upgrading.json"),
+                "i984: mountClotFile MCNT-only registers MCRT triggers");
+
+            VirtualPackV2 vpFileFull = new VirtualPackV2(HostAbi.MC_26_4_1);
+            vpFileFull.mountClotFile(0, mcrtFullFile);
+            checkStr(alloyAdv, vpFileFull.getResource(true, "mekanism", "advancement/alloy_upgrading.json"),
+                "i984: mountClotFile with VFS registers MCRT triggers");
+
+            byte[] badFlags = buildMcntWithTriggers("mekanism:alloy_upgrade");
+            int badFlagsOff = Xxh64.le32(badFlags, McntDefs.MCNT_MCRT_DIR_EXT_OFF);
+            Xxh64.putLe32(badFlags, badFlagsOff + McntDefs.MCRT_HEADER_BYTES + 16, 1);
+            byte[] badMagic = buildMcntWithTriggers("mekanism:alloy_upgrade");
+            int badMagicOff = Xxh64.le32(badMagic, McntDefs.MCNT_MCRT_DIR_EXT_OFF);
+            Xxh64.putLe32(badMagic, badMagicOff, 0x44414221);
+            Path badFile = tmpDir.resolve("badtrig-0.1.0.clot");
+            Files.write(badFile, buildClotImageWithModsAndContent(new String[] { "badtrig" }, badMagic));
+
+            try (java.lang.foreign.Arena backing = java.lang.foreign.Arena.ofShared()) {
+                java.lang.foreign.MemorySegment okSeg = backing.allocate(mcrtMcnt.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    mcrtMcnt, 0, okSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, mcrtMcnt.length);
+                java.lang.foreign.MemorySegment vfsSeg = backing.allocate(miniVfs.vfs.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    miniVfs.vfs, 0, vfsSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, miniVfs.vfs.length);
+                java.lang.foreign.MemorySegment arenaSeg = backing.allocate(miniVfs.arena.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    miniVfs.arena, 0, arenaSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, miniVfs.arena.length);
+                java.lang.foreign.MemorySegment badSeg = backing.allocate(badFlags.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    badFlags, 0, badSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, badFlags.length);
+                OffHeapRegion okReg = FfmNativeBackend.wrapReadOnly(okSeg.address(), mcrtMcnt.length, backing);
+                OffHeapRegion vfsReg = FfmNativeBackend.wrapReadOnly(vfsSeg.address(), miniVfs.vfs.length, backing);
+                OffHeapRegion arenaReg = FfmNativeBackend.wrapReadOnly(arenaSeg.address(), miniVfs.arena.length, backing);
+                OffHeapRegion badReg = FfmNativeBackend.wrapReadOnly(badSeg.address(), badFlags.length, backing);
+
+                VirtualPackV2 vpOff = new VirtualPackV2(HostAbi.MC_26_4_1);
+                String mtagLog = captureStdout(() -> {
+                    vpOff.mountClotImage(0, buildClotImageWithModsAndContent(new String[] { "tagonly" }, largeMtag), true);
+                    vpOff.mountSlot(1, vfsReg, arenaReg, okReg, null, mcrtFile);
+                });
+                checkEq("", mtagLog, "i984: MTAG v1 + off-heap MCRT emit zero warnings");
+                checkStr(alloyAdv, vpOff.getResource(true, "mekanism", "advancement/alloy_upgrading.json"),
+                    "i984: off-heap mountSlot with VFS registers MCRT triggers");
+                vpOff.close();
+
+                VirtualPackV2 vpBad = new VirtualPackV2(HostAbi.MC_26_4_1);
+                String badLog = captureStdout(() -> {
+                    vpBad.mountClotImage(
+                        2, buildClotImageWithModsAndContent(new String[] { "alpha", "beta" }, badFlags), true);
+                    vpBad.mountClotFile(4, badFile);
+                    vpBad.mountSlot(6, null, null, badReg, null, badFile);
+                    vpBad.mountSlot(8, miniVfs.vfs, miniVfs.arena);
+                });
+                check(badLog.contains("ignoring malformed MCNT criterion trigger table (slot 2, mods [alpha, beta]):"),
+                    "i984: malformed MCRT image warning names slot and mods: " + badLog);
+                check(badLog.contains("ignoring malformed MCNT criterion trigger table (slot 4, mod badtrig, badtrig-0.1.0.clot):"),
+                    "i984: malformed MCRT file warning names slot, mod, and file: " + badLog);
+                check(badLog.contains("ignoring malformed MCNT criterion trigger table (slot 6, mod badtrig, badtrig-0.1.0.clot):"),
+                    "i984: malformed MCRT off-heap warning names slot, mod, and file: " + badLog);
+                check(!badLog.contains(tmpDir.toString()),
+                    "i984: malformed MCRT warning omits parent path: " + badLog);
+                check(vpBad.getResource(true, "mekanism", "advancement/alloy_upgrading.json") == null,
+                    "i984: malformed MCRT fails closed");
+                vpBad.close();
+            }
+
+            for (int oldVer : new int[] { HostAbi.MC_1_21_1, HostAbi.MC_26_1_2 }) {
+                VirtualPackV2 vpOld = new VirtualPackV2(oldVer);
+                vpOld.mountClotImage(0, mcrtOnlyImg, true);
+                vpOld.mountSlot(1, miniVfs.vfs, miniVfs.arena);
+                check(vpOld.getResource(true, "mekanism", "advancement/alloy_upgrading.json") == null,
+                    "i984: pre-26.4.1 (" + oldVer + ") rejects MCRT trigger");
+                checkEq("criteria.upgrade: unsupported trigger 'mekanism:alloy_upgrade'",
+                    vpOld.unloadedServerData().get("data/mekanism/advancement/alloy_upgrading.json"),
+                    "i984: pre-26.4.1 (" + oldVer + ") keeps plain unsupported trigger reason");
+            }
+        } finally {
+            deleteTreeQuiet(tmpDir);
+        }
+    }
+
+    private static byte[] buildMcntWithTriggers(String... triggerIds) {
+        String[] sorted = triggerIds.clone();
+        Arrays.sort(sorted, (a, b) -> Long.compareUnsigned(Xxh64.hash(a), Xxh64.hash(b)));
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[sorted.length];
+        int[] lens = new int[sorted.length];
+        for (int i = 0; i < sorted.length; i++) {
+            byte[] b = sorted[i].getBytes(StandardCharsets.UTF_8);
+            offs[i] = pool.size();
+            lens[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int poolOff = McntDefs.MCNT_HEADER_AND_DIR_BYTES;
+        int mcrtOff = (poolOff + poolBytes.length + 7) & ~7;
+        int total = mcrtOff + McntDefs.MCRT_HEADER_BYTES + sorted.length * McntDefs.STRIDE_CRITERION_TRIGGER;
+        byte[] mcnt = new byte[total];
+        Xxh64.putLe32(mcnt, 0, McntDefs.MCNT_MAGIC);
+        Xxh64.putLe32(mcnt, 4, McntDefs.MCNT_VERSION);
+        Xxh64.putLe32(mcnt, 8, McntDefs.MCNT_FLAG_CRITERION_TRIGGERS);
+        Xxh64.putLe32(mcnt, 12, McntDefs.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(mcnt, 16, total);
+        Xxh64.putLe32(mcnt, 24, poolOff);
+        Xxh64.putLe32(mcnt, 28, poolBytes.length);
+        int blkDir = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_BLOCK * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, blkDir + 8, McntDefs.STRIDE_BLOCK);
+        int itemDir = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, itemDir + 8, ItemDef88.STRIDE);
+        Xxh64.putLe32(mcnt, McntDefs.MCNT_MCRT_DIR_EXT_OFF, mcrtOff);
+        System.arraycopy(poolBytes, 0, mcnt, poolOff, poolBytes.length);
+        Xxh64.putLe32(mcnt, mcrtOff, McntDefs.MCRT_MAGIC);
+        Xxh64.putLe32(mcnt, mcrtOff + 4, sorted.length);
+        Xxh64.putLe32(mcnt, mcrtOff + 8, McntDefs.STRIDE_CRITERION_TRIGGER);
+        Xxh64.putLe32(mcnt, mcrtOff + 12, McntDefs.MCRT_VERSION);
+        for (int i = 0; i < sorted.length; i++) {
+            int rec = mcrtOff + McntDefs.MCRT_HEADER_BYTES + i * McntDefs.STRIDE_CRITERION_TRIGGER;
+            HostCoreRuntime.putLe64(mcnt, rec, Xxh64.hash(sorted[i]));
+            Xxh64.putLe32(mcnt, rec + 8, offs[i]);
+            Xxh64.putLe32(mcnt, rec + 12, lens[i]);
+        }
+        return mcnt;
     }
 
     @FunctionalInterface
