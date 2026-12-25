@@ -1723,6 +1723,17 @@ priv fn rt_reset_mod_log_rates(mut core: RuntimeCore) {
     core.mod_log_has_suppressed = false
 }
 
+@budget(max_heap_allocs: 0)
+priv fn rt_mod_log_bucket_sent(entry: ModLogRateEntry, level: u8) -> u32 {
+    if level == DIAG_SEV_INFO {
+        entry.sent_info
+    } else if level == DIAG_SEV_WARN {
+        entry.sent_warn
+    } else {
+        entry.sent_error
+    }
+}
+
 priv fn rt_reset_mod_log_rate_for(mut core: RuntimeCore, mod_id: str) {
     if mod_id.is_empty() || core.mod_log_rates.is_empty() {
         return
@@ -1733,7 +1744,9 @@ priv fn rt_reset_mod_log_rate_for(mut core: RuntimeCore, mod_id: str) {
         if core.mod_log_rates[i].mod_id == clean_id {
             let had_sup: bool = core.mod_log_rates[i].suppressed > 0u64
             core.mod_log_rates[i].window_start_ns = 0u64
-            core.mod_log_rates[i].sent = 0u32
+            core.mod_log_rates[i].sent_info = 0u32
+            core.mod_log_rates[i].sent_warn = 0u32
+            core.mod_log_rates[i].sent_error = 0u32
             core.mod_log_rates[i].suppressed = 0u64
             if had_sup {
                 rt_recompute_mod_log_has_suppressed(mut core)
@@ -1788,7 +1801,9 @@ priv fn rt_flush_expired_mod_log_summaries_at(
                 }
                 if cleared {
                     core.mod_log_rates[i].suppressed = 0u64
-                    core.mod_log_rates[i].sent = 0u32
+                    core.mod_log_rates[i].sent_info = 0u32
+                    core.mod_log_rates[i].sent_warn = 0u32
+                    core.mod_log_rates[i].sent_error = 0u32
                     core.mod_log_rates[i].window_start_ns = now_ns
                 } else {
                     still_sup = true
@@ -1815,7 +1830,9 @@ priv fn rt_find_or_insert_mod_log_rate(mut core: RuntimeCore, clean_id: str, now
         core.mod_log_rates.push(ModLogRateEntry {
             mod_id: clean_id.clone(),
             window_start_ns: now_ns,
-            sent: 0u32,
+            sent_info: 0u32,
+            sent_warn: 0u32,
+            sent_error: 0u32,
             suppressed: 0u64,
         })
         return n
@@ -1838,7 +1855,9 @@ priv fn rt_find_or_insert_mod_log_rate(mut core: RuntimeCore, clean_id: str, now
     core.mod_log_rates[evict] = ModLogRateEntry {
         mod_id: clean_id.clone(),
         window_start_ns: now_ns,
-        sent: 0u32,
+        sent_info: 0u32,
+        sent_warn: 0u32,
+        sent_error: 0u32,
         suppressed: 0u64,
     }
     if evict_has_sup {
@@ -1865,9 +1884,11 @@ priv fn rt_forward_mod_log_at(
     let clean_id: str = rt_sanitize_mod_log_id(mod_id)
     let idx: u64 = rt_find_or_insert_mod_log_rate(mut core, clean_id, now_ns)
     let ws: u64 = core.mod_log_rates[idx].window_start_ns
-    let sent: u32 = core.mod_log_rates[idx].sent
+    let s_info: u32 = core.mod_log_rates[idx].sent_info
+    let s_warn: u32 = core.mod_log_rates[idx].sent_warn
+    let s_err: u32 = core.mod_log_rates[idx].sent_error
     let sup: u64 = core.mod_log_rates[idx].suppressed
-    if sent == 0u32 && sup == 0u64 {
+    if s_info == 0u32 && s_warn == 0u32 && s_err == 0u32 && sup == 0u64 {
         core.mod_log_rates[idx].window_start_ns = now_ns
     } else if now_ns >= ws && now_ns - ws >= MOD_LOG_RATE_WINDOW_NS {
         if sup > 0u64 {
@@ -1879,15 +1900,23 @@ priv fn rt_forward_mod_log_at(
             }
         }
         core.mod_log_rates[idx].window_start_ns = now_ns
-        core.mod_log_rates[idx].sent = 0u32
+        core.mod_log_rates[idx].sent_info = 0u32
+        core.mod_log_rates[idx].sent_warn = 0u32
+        core.mod_log_rates[idx].sent_error = 0u32
     }
-    if core.mod_log_rates[idx].sent >= MOD_LOG_MAX_PER_WINDOW {
+    if rt_mod_log_bucket_sent(core.mod_log_rates[idx], level) >= MOD_LOG_MAX_PER_WINDOW {
         core.mod_log_rates[idx].suppressed = std.u64.saturating_add(core.mod_log_rates[idx].suppressed, 1u64)
         core.mod_log_has_suppressed = true
         return
     }
     if rt_push_mod_log_record(diag_addr, level, clean_id, clean_msg) {
-        core.mod_log_rates[idx].sent += 1u32
+        if level == DIAG_SEV_INFO {
+            core.mod_log_rates[idx].sent_info += 1u32
+        } else if level == DIAG_SEV_WARN {
+            core.mod_log_rates[idx].sent_warn += 1u32
+        } else {
+            core.mod_log_rates[idx].sent_error += 1u32
+        }
     } else {
         core.mod_log_rates[idx].suppressed = std.u64.saturating_add(core.mod_log_rates[idx].suppressed, 1u64)
         core.mod_log_has_suppressed = true

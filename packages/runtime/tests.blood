@@ -15071,7 +15071,9 @@ test "issue 354: log.level filters MOD_LOG before rate limit and keeps agent log
             assert warn_seen == 5u32
             assert !wcore.mod_log_has_suppressed
             assert wcore.mod_log_rates.len() == 1u64
-            assert wcore.mod_log_rates[0u64].sent == 5u32
+            assert wcore.mod_log_rates[0u64].sent_info == 0u32
+            assert wcore.mod_log_rates[0u64].sent_warn == 5u32
+            assert wcore.mod_log_rates[0u64].sent_error == 0u32
             assert wcore.mod_log_rates[0u64].suppressed == 0u64
             // Rollover emits no suppressed summary.
             flush_pending_logs_vec_at(mut wcore, empty, dg, t0 + MOD_LOG_RATE_WINDOW_NS)
@@ -15207,6 +15209,242 @@ test "issue 354: log.level filters MOD_LOG before rate limit and keeps agent log
             assert c_sl2[0u64].mod_log_min_level == DIAG_SEV_INFO
             rt_box_put<RuntimeCore>(ch, move c_bx2)
             assert wire.ABI_SCHEMA_HASH == 0x8548_9C13_272F_9C82u64
+        }
+    }
+}
+
+test "issue 354: MOD_LOG gives INFO, WARN, and ERROR separate per-mod rate-limit buckets" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        {
+            let dg: u64 = test_glue_alloc_dual_ring(16384u64)
+            defer RtC.mrt_free(dg)
+            let core: RuntimeCore = RuntimeCore.new()
+            let empty: Vec<PendingLog> = Vec.new<PendingLog>()
+            let t0: u64 = 20_000_000_000u64
+
+            // 1. Default log.level=info: 100 INFO then WARN and ERROR in the same window.
+            //    Both WARN and ERROR are emitted, and only the 80 excess INFO lines are suppressed.
+            let b1: Vec<PendingLog> = Vec.new<PendingLog>()
+            let i: u32 = 0u32
+            while i < 100u32 {
+                b1.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "logprobe", msg: "i${i}", diag_emitted: false })
+                i += 1u32
+            }
+            b1.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "logprobe", msg: "important warn", diag_emitted: false })
+            b1.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "logprobe", msg: "important error", diag_emitted: false })
+            flush_pending_logs_vec_at(mut core, b1, dg, t0)
+
+            let info_seen: u32 = 0u32
+            while info_seen < MOD_LOG_MAX_PER_WINDOW {
+                let .Some((sev, _, code, msg)) = test_pop_diag_record_large(dg) else { assert false; return }
+                assert sev == DIAG_SEV_INFO && code == DIAG_MOD_LOG && msg == "logprobe\ti${info_seen}"
+                info_seen += 1u32
+            }
+            let .Some((ws, _, wc, wm)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert ws == DIAG_SEV_WARN && wc == DIAG_MOD_LOG && wm == "logprobe\timportant warn"
+            let .Some((es, _, ec, em)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert es == DIAG_SEV_ERROR && ec == DIAG_MOD_LOG && em == "logprobe\timportant error"
+            assert test_pop_diag_record_large(dg) is .None
+
+            assert core.mod_log_rates.len() == 1u64
+            assert core.mod_log_rates[0u64].sent_info == MOD_LOG_MAX_PER_WINDOW
+            assert core.mod_log_rates[0u64].sent_warn == 1u32
+            assert core.mod_log_rates[0u64].sent_error == 1u32
+            assert core.mod_log_rates[0u64].suppressed == 80u64
+            assert core.mod_log_has_suppressed
+            assert core.agent.logs.len() == 102u64
+
+            flush_pending_logs_vec_at(mut core, empty, dg, t0 + MOD_LOG_RATE_WINDOW_NS - 1u64)
+            assert test_pop_diag_record_large(dg) is .None
+            assert core.mod_log_has_suppressed
+
+            let t1: u64 = t0 + MOD_LOG_RATE_WINDOW_NS
+            flush_pending_logs_vec_at(mut core, empty, dg, t1)
+            let .Some((ss, _, sc, sm)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert ss == DIAG_SEV_WARN && sc == DIAG_MOD_LOG
+            assert sm == "logprobe\t(suppressed 80 log lines in the last second)"
+            assert test_pop_diag_record_large(dg) is .None
+            assert !core.mod_log_has_suppressed
+            assert core.mod_log_rates[0u64].sent_info == 0u32
+            assert core.mod_log_rates[0u64].sent_warn == 0u32
+            assert core.mod_log_rates[0u64].sent_error == 0u32
+            assert core.mod_log_rates[0u64].suppressed == 0u64
+
+            // 2. A mid-window WARN with suppressed == 0 must not slide window_start_ns forward.
+            let b2: Vec<PendingLog> = Vec.new<PendingLog>()
+            let j: u32 = 0u32
+            while j < MOD_LOG_MAX_PER_WINDOW {
+                b2.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "logprobe", msg: "p${j}", diag_emitted: false })
+                j += 1u32
+            }
+            flush_pending_logs_vec_at(mut core, b2, dg, t1)
+            while test_pop_diag_record_large(dg) is .Some(_) {}
+            assert core.mod_log_rates[0u64].window_start_ns == t1
+            assert core.mod_log_rates[0u64].suppressed == 0u64
+            rt_forward_mod_log_at(mut core, dg, DIAG_SEV_WARN, "logprobe", "mid", t1 + 500_000_000u64)
+            let .Some((ms, _, _, mm)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert ms == DIAG_SEV_WARN && mm == "logprobe\tmid"
+            assert core.mod_log_rates[0u64].window_start_ns == t1
+            // Still inside [t1, t1 + 1s): INFO is capped.
+            rt_forward_mod_log_at(mut core, dg, DIAG_SEV_INFO, "logprobe", "late", t1 + MOD_LOG_RATE_WINDOW_NS - 1u64)
+            assert test_pop_diag_record_large(dg) is .None
+            // At t1 + 1s (not t1 + 1.5s): window rolls over and emits summary + new INFO.
+            let t2: u64 = t1 + MOD_LOG_RATE_WINDOW_NS
+            rt_forward_mod_log_at(mut core, dg, DIAG_SEV_INFO, "logprobe", "fresh", t2)
+            let .Some((rs1, _, _, rm1)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert rs1 == DIAG_SEV_WARN && rm1 == "logprobe\t(suppressed 1 log line in the last second)"
+            let .Some((rs2, _, _, rm2)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert rs2 == DIAG_SEV_INFO && rm2 == "logprobe\tfresh"
+            assert test_pop_diag_record_large(dg) is .None
+            assert !core.mod_log_has_suppressed
+
+            // 3. WARN flood is capped at 20/s and does not starve a subsequent ERROR.
+            let t3: u64 = t2 + MOD_LOG_RATE_WINDOW_NS
+            let b3: Vec<PendingLog> = Vec.new<PendingLog>()
+            let wi: u32 = 0u32
+            while wi < 100u32 {
+                b3.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "logprobe", msg: "w${wi}", diag_emitted: false })
+                wi += 1u32
+            }
+            b3.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "logprobe", msg: "after-warns", diag_emitted: false })
+            flush_pending_logs_vec_at(mut core, b3, dg, t3)
+            let w_seen: u32 = 0u32
+            let e_seen: u32 = 0u32
+            while test_pop_diag_record_large(dg) is .Some((sev, _, _, msg)) {
+                if sev == DIAG_SEV_WARN {
+                    w_seen += 1u32
+                } else if sev == DIAG_SEV_ERROR {
+                    assert msg == "logprobe\tafter-warns"
+                    e_seen += 1u32
+                }
+            }
+            assert w_seen == MOD_LOG_MAX_PER_WINDOW && e_seen == 1u32
+            let t4: u64 = t3 + MOD_LOG_RATE_WINDOW_NS
+            flush_pending_logs_vec_at(mut core, empty, dg, t4)
+            let .Some((ws3, _, _, wm3)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert ws3 == DIAG_SEV_WARN && wm3 == "logprobe\t(suppressed 80 log lines in the last second)"
+            assert test_pop_diag_record_large(dg) is .None
+
+            // 4. ERROR flood and mixed INFO/WARN/ERROR flood stay capped with exact suppressed counts.
+            let b4: Vec<PendingLog> = Vec.new<PendingLog>()
+            let ei: u32 = 0u32
+            while ei < 100u32 {
+                b4.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "logprobe", msg: "e${ei}", diag_emitted: false })
+                ei += 1u32
+            }
+            flush_pending_logs_vec_at(mut core, b4, dg, t4)
+            let e4_seen: u32 = 0u32
+            while test_pop_diag_record_large(dg) is .Some((sev, _, _, _)) {
+                assert sev == DIAG_SEV_ERROR
+                e4_seen += 1u32
+            }
+            assert e4_seen == MOD_LOG_MAX_PER_WINDOW
+            let t5: u64 = t4 + MOD_LOG_RATE_WINDOW_NS
+            flush_pending_logs_vec_at(mut core, empty, dg, t5)
+            let .Some((es4, _, _, em4)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert es4 == DIAG_SEV_WARN && em4 == "logprobe\t(suppressed 80 log lines in the last second)"
+            assert test_pop_diag_record_large(dg) is .None
+
+            let b5: Vec<PendingLog> = Vec.new<PendingLog>()
+            let mi: u32 = 0u32
+            while mi < 30u32 {
+                b5.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "logprobe", msg: "mi${mi}", diag_emitted: false })
+                mi += 1u32
+            }
+            let mw: u32 = 0u32
+            while mw < 50u32 {
+                b5.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "logprobe", msg: "mw${mw}", diag_emitted: false })
+                b5.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "logprobe", msg: "me${mw}", diag_emitted: false })
+                mw += 1u32
+            }
+            flush_pending_logs_vec_at(mut core, b5, dg, t5)
+            let m_info: u32 = 0u32
+            let m_warn: u32 = 0u32
+            let m_err: u32 = 0u32
+            while test_pop_diag_record_large(dg) is .Some((sev, _, _, _)) {
+                if sev == DIAG_SEV_INFO { m_info += 1u32 }
+                if sev == DIAG_SEV_WARN { m_warn += 1u32 }
+                if sev == DIAG_SEV_ERROR { m_err += 1u32 }
+            }
+            assert m_info == MOD_LOG_MAX_PER_WINDOW
+            assert m_warn == MOD_LOG_MAX_PER_WINDOW
+            assert m_err == MOD_LOG_MAX_PER_WINDOW
+            // Direct rt_forward_mod_log_at rollover flushes combined 10 + 30 + 30 = 70 and resets all buckets.
+            let t6: u64 = t5 + MOD_LOG_RATE_WINDOW_NS
+            rt_forward_mod_log_at(mut core, dg, DIAG_SEV_WARN, "logprobe", "next-warn", t6)
+            let .Some((ms5, _, _, mm5)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert ms5 == DIAG_SEV_WARN && mm5 == "logprobe\t(suppressed 70 log lines in the last second)"
+            let .Some((ms6, _, _, mm6)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert ms6 == DIAG_SEV_WARN && mm6 == "logprobe\tnext-warn"
+            assert test_pop_diag_record_large(dg) is .None
+            assert core.mod_log_rates[0u64].sent_info == 0u32
+            assert core.mod_log_rates[0u64].sent_warn == 1u32
+            assert core.mod_log_rates[0u64].sent_error == 0u32
+            assert !core.mod_log_has_suppressed
+
+            // 5. Per-mod reload reset clears WARN and ERROR buckets as well as INFO and suppressed.
+            let b6: Vec<PendingLog> = Vec.new<PendingLog>()
+            let ri: u32 = 0u32
+            while ri < 25u32 {
+                b6.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "logprobe", msg: "rw${ri}", diag_emitted: false })
+                b6.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "logprobe", msg: "re${ri}", diag_emitted: false })
+                ri += 1u32
+            }
+            flush_pending_logs_vec_at(mut core, b6, dg, t6)
+            while test_pop_diag_record_large(dg) is .Some(_) {}
+            assert core.mod_log_has_suppressed
+            rt_reset_mod_log_rate_for(mut core, "logprobe")
+            assert !core.mod_log_has_suppressed
+            rt_forward_mod_log_at(mut core, dg, DIAG_SEV_WARN, "logprobe", "post-reload-w", t6 + 10u64)
+            rt_forward_mod_log_at(mut core, dg, DIAG_SEV_ERROR, "logprobe", "post-reload-e", t6 + 10u64)
+            let .Some((pr1s, _, _, pr1m)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert pr1s == DIAG_SEV_WARN && pr1m == "logprobe\tpost-reload-w"
+            let .Some((pr2s, _, _, pr2m)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert pr2s == DIAG_SEV_ERROR && pr2m == "logprobe\tpost-reload-e"
+            assert test_pop_diag_record_large(dg) is .None
+
+            // 6. log.level=warn: 100 hidden INFO + 100 WARN + 1 ERROR emits 20 WARN + 1 ERROR, suppresses 80.
+            let wcore: RuntimeCore = RuntimeCore.new()
+            assert apply_config_inner(mut wcore, 0u64, CFG_LOG_LEVEL.clone(), "warn") == 0i32
+            let bw: Vec<PendingLog> = Vec.new<PendingLog>()
+            let k: u32 = 0u32
+            while k < 100u32 {
+                bw.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "logprobe", msg: "hi${k}", diag_emitted: false })
+                bw.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "logprobe", msg: "hw${k}", diag_emitted: false })
+                k += 1u32
+            }
+            bw.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "logprobe", msg: "he0", diag_emitted: false })
+            flush_pending_logs_vec_at(mut wcore, bw, dg, t0)
+            let ww: u32 = 0u32
+            let we: u32 = 0u32
+            while test_pop_diag_record_large(dg) is .Some((sev, _, _, _)) {
+                assert sev != DIAG_SEV_INFO
+                if sev == DIAG_SEV_WARN { ww += 1u32 }
+                if sev == DIAG_SEV_ERROR { we += 1u32 }
+            }
+            assert ww == MOD_LOG_MAX_PER_WINDOW && we == 1u32
+            assert wcore.mod_log_rates[0u64].sent_info == 0u32
+            flush_pending_logs_vec_at(mut wcore, empty, dg, t0 + MOD_LOG_RATE_WINDOW_NS)
+            let .Some((wss, _, _, wsm)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert wss == DIAG_SEV_WARN && wsm == "logprobe\t(suppressed 80 log lines in the last second)"
+            assert test_pop_diag_record_large(dg) is .None
+
+            // 7. log.level=off: 100 INFO + WARN + ERROR emits nothing and allocates no slot.
+            let ocore: RuntimeCore = RuntimeCore.new()
+            assert apply_config_inner(mut ocore, 0u64, CFG_LOG_LEVEL.clone(), "off") == 0i32
+            let bo: Vec<PendingLog> = Vec.new<PendingLog>()
+            let oi: u32 = 0u32
+            while oi < 100u32 {
+                bo.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "logprobe", msg: "oi${oi}", diag_emitted: false })
+                oi += 1u32
+            }
+            bo.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "logprobe", msg: "ow", diag_emitted: false })
+            bo.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "logprobe", msg: "oe", diag_emitted: false })
+            flush_pending_logs_vec_at(mut ocore, bo, dg, t0)
+            assert test_pop_diag_record_large(dg) is .None
+            assert ocore.mod_log_rates.is_empty()
+            assert !ocore.mod_log_has_suppressed
+            assert ocore.agent.logs.len() == 102u64
         }
     }
 }
