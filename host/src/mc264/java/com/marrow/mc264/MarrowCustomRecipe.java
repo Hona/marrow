@@ -168,7 +168,7 @@ public final class MarrowCustomRecipe extends CustomRecipe {
             if (reqElem != null) {
                 reqNonEmpty = ops.getBooleanValue(reqElem).result().orElse(false);
             }
-            if (reqNonEmpty && keyElem != null && hasEmptyOrMissingTag(ops, keyElem)) {
+            if (reqNonEmpty && patElem != null && keyElem != null && hasMissingTag(ops, keyElem)) {
                 return DataResult.success(Optional.of(DecodedPattern.SKIPPED));
             }
             DataResult<ShapedRecipePattern.Data> dataRes = ShapedRecipePattern.Data.MAP_CODEC.decode(ops, input);
@@ -187,11 +187,12 @@ public final class MarrowCustomRecipe extends CustomRecipe {
         }
     };
 
-    private static <T> boolean hasEmptyOrMissingTag(DynamicOps<T> ops, T keyElem) {
+    private static <T> boolean hasMissingTag(DynamicOps<T> ops, T keyElem) {
         Optional<MapLike<T>> mapOpt = ops.getMap(keyElem).result();
         if (mapOpt.isEmpty()) {
             return false;
         }
+        boolean missing = false;
         var entries = mapOpt.get().entries().toList();
         for (var pair : entries) {
             T val = pair.getSecond();
@@ -203,25 +204,26 @@ public final class MarrowCustomRecipe extends CustomRecipe {
             if (!raw.startsWith("#")) {
                 continue;
             }
-            // Keep malformed tag identifiers failing loudly instead of silently skipping.
+            // Keep malformed tag identifiers failing loudly instead of silently skipping,
+            // regardless of key order relative to any missing tag.
             if (Identifier.tryParse(raw.substring(1)) == null) {
                 return false;
             }
             DataResult<HolderSet<Item>> hsRes = Ingredient.NON_AIR_HOLDER_SET_CODEC.parse(ops, val);
             if (hsRes.isError()) {
-                return true;
+                missing = true;
+                continue;
             }
             HolderSet<Item> hs = hsRes.result().orElse(null);
-            if (hs == null) {
-                return true;
-            }
-            if (!(hs instanceof HolderSet.Named<?> named) || named.isBound()) {
-                if (hs.size() == 0) {
-                    return true;
-                }
+            // Keep ShapedDisplay for any resolved HolderSet.Named, even if isBound() && size() == 0:
+            // during ReloadableServerRegistries.reload, PendingTags.apply() has not run yet, so a
+            // Named tag is either unbound or (when reused from frozenTags) still holds stale
+            // pre-apply contents. isDisabledByEmptyTag() checks bound Named tags dynamically.
+            if (hs == null || (!(hs instanceof HolderSet.Named<?>) && hs.size() == 0)) {
+                missing = true;
             }
         }
-        return false;
+        return missing;
     }
 
     /** Shrinks leading/trailing blank rows and columns to match {@code ShapedRecipePattern.shrink}. */
@@ -376,8 +378,12 @@ public final class MarrowCustomRecipe extends CustomRecipe {
         StreamCodec.of(
             (buf, rec) -> {
                 Identifier.STREAM_CODEC.encode(buf, rec.recipeId);
-                buf.writeBoolean(rec.disabled);
-                ShapedDisplay d = rec.shapedDisplay;
+                // Collapse bound-empty require_non_empty_tags recipes to disabled/no-display so
+                // Ingredient.OPTIONAL_CONTENTS_STREAM_CODEC cannot turn a size-0 tag into an empty
+                // slot and silently re-enable the recipe on decode.
+                boolean disabledNow = rec.isDisabledByEmptyTag();
+                buf.writeBoolean(disabledNow);
+                ShapedDisplay d = disabledNow ? null : rec.shapedDisplay;
                 buf.writeBoolean(d != null);
                 if (d != null) {
                     CraftingBookCategory.STREAM_CODEC.encode(buf, d.category());
@@ -463,11 +469,13 @@ public final class MarrowCustomRecipe extends CustomRecipe {
     }
 
     private static final ThreadLocal<CachedEval> LAST_EVAL = new ThreadLocal<>();
+    private static final HolderSet<?>[] NO_TAG_SETS = new HolderSet<?>[0];
 
     private final Identifier recipeId;
     private final long recipeHash;
     private final ShapedDisplay shapedDisplay;
     private final boolean disabled;
+    private final HolderSet<?>[] patternTagSets;
     private volatile PlacementInfo cachedPlacement;
 
     public MarrowCustomRecipe(Identifier recipeId) {
@@ -484,6 +492,84 @@ public final class MarrowCustomRecipe extends CustomRecipe {
         this.recipeHash = Xxh64.hash(recipeId.toString());
         this.shapedDisplay = shapedDisplay;
         this.disabled = disabled;
+        this.patternTagSets = collectPatternTagSets(shapedDisplay);
+    }
+
+    /**
+     * Returns the backing {@link HolderSet} of a 26.4.1 {@link Ingredient} without reading tag
+     * contents or using reflection. {@link Ingredient#display()} directly wraps the backing set in
+     * {@link SlotDisplay.TagSlotDisplay}.
+     */
+    static HolderSet<Item> ingredientHolderSet(Ingredient ingredient) {
+        if (ingredient != null && ingredient.display() instanceof SlotDisplay.TagSlotDisplay tsd) {
+            return tsd.tag();
+        }
+        return null;
+    }
+
+    /**
+     * Returns {@code true} only when {@code hs} is bound (or not a {@link HolderSet.Named}) and
+     * empty. Unbound {@link HolderSet.Named} tags return {@code false} so callers running before
+     * {@code PendingTags.apply()} (such as {@code RecipeManager.<init>}) do not throw.
+     */
+    static boolean isHolderSetBoundAndEmpty(HolderSet<?> hs) {
+        if (hs == null) {
+            return false;
+        }
+        if (hs instanceof HolderSet.Named<?> named && !named.isBound()) {
+            return false;
+        }
+        return hs.size() == 0;
+    }
+
+    private static HolderSet<?>[] collectPatternTagSets(ShapedDisplay display) {
+        if (display == null) {
+            return NO_TAG_SETS;
+        }
+        ArrayList<HolderSet<?>> found = null;
+        for (Optional<Ingredient> opt : display.pattern().ingredients()) {
+            if (opt.isEmpty()) {
+                continue;
+            }
+            HolderSet<Item> hs = ingredientHolderSet(opt.get());
+            if (hs == null || (hs instanceof HolderSet.Direct<?> && hs.size() > 0)) {
+                continue;
+            }
+            if (found == null) {
+                found = new ArrayList<>(4);
+            }
+            boolean dup = false;
+            for (int i = 0; i < found.size(); i++) {
+                if (found.get(i) == hs) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                found.add(hs);
+            }
+        }
+        return found == null ? NO_TAG_SETS : found.toArray(NO_TAG_SETS);
+    }
+
+    private boolean hasUnboundTag() {
+        for (HolderSet<?> hs : patternTagSets) {
+            if (hs instanceof HolderSet.Named<?> named && !named.isBound()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when crafting evaluation must fail closed: either the recipe is disabled
+     * by a missing/empty required tag, or it requires non-empty tags that are not bound yet.
+     */
+    boolean isInactiveForCrafting() {
+        if (isDisabledByEmptyTag()) {
+            return true;
+        }
+        return shapedDisplay != null && shapedDisplay.requireNonEmptyTags() && hasUnboundTag();
     }
 
     /** Registers {@code marrow:custom_crafting} into {@link BuiltInRegistries#RECIPE_SERIALIZER} once before freeze. */
@@ -502,14 +588,23 @@ public final class MarrowCustomRecipe extends CustomRecipe {
         return recipeHash;
     }
 
-    /** Returns {@code true} when this recipe was skipped due to {@code require_non_empty_tags}. */
+    /**
+     * Returns {@code true} when this recipe is disabled due to {@code require_non_empty_tags}.
+     *
+     * <p>Unbound {@link HolderSet.Named} tags are treated as not yet empty so callers running
+     * before {@code ReloadableServerResources.updateComponentsAndStaticRegistryTags()} (such as
+     * {@code RecipeManager.<init>}) do not throw and keep the recipe eligible for
+     * {@code learnableRecipes}. Nothing is cached, so once tags bind this reflects the live bound
+     * contents (including during {@code RecipeManager.finalizeRecipeLoading} and
+     * {@code ServerRecipeBook.addRecipes}).
+     */
     public boolean isDisabledByEmptyTag() {
         if (disabled) {
             return true;
         }
         if (shapedDisplay != null && shapedDisplay.requireNonEmptyTags()) {
-            for (Optional<Ingredient> opt : shapedDisplay.pattern().ingredients()) {
-                if (opt.isPresent() && opt.get().isEmpty()) {
+            for (HolderSet<?> hs : patternTagSets) {
+                if (isHolderSetBoundAndEmpty(hs)) {
                     return true;
                 }
             }
@@ -554,13 +649,15 @@ public final class MarrowCustomRecipe extends CustomRecipe {
 
     @Override
     public PlacementInfo placementInfo() {
-        if (!hasShapedDisplay()) {
+        if (!hasShapedDisplay() || hasUnboundTag()) {
             return PlacementInfo.NOT_PLACEABLE;
         }
         PlacementInfo pi = this.cachedPlacement;
         if (pi == null) {
             pi = PlacementInfo.createFromOptionals(shapedDisplay.pattern().ingredients());
-            this.cachedPlacement = pi;
+            if (!pi.isImpossibleToPlace()) {
+                this.cachedPlacement = pi;
+            }
         }
         return pi;
     }
@@ -610,7 +707,7 @@ public final class MarrowCustomRecipe extends CustomRecipe {
 
     @Override
     public boolean matches(CraftingInput input, Level level) {
-        if (level == null || level.isClientSide() || input == null || input.isEmpty() || isDisabledByEmptyTag()) {
+        if (level == null || level.isClientSide() || input == null || input.isEmpty() || isInactiveForCrafting()) {
             return false;
         }
         CachedEval ev = evaluate(input);
@@ -619,7 +716,7 @@ public final class MarrowCustomRecipe extends CustomRecipe {
 
     @Override
     public ItemStack assemble(CraftingInput input) {
-        if (input == null || input.isEmpty() || isDisabledByEmptyTag()) {
+        if (input == null || input.isEmpty() || isInactiveForCrafting()) {
             return ItemStack.EMPTY;
         }
         CachedEval ev = evaluate(input);
@@ -630,6 +727,9 @@ public final class MarrowCustomRecipe extends CustomRecipe {
     public NonNullList<ItemStack> getRemainingItems(CraftingInput input) {
         if (input == null || input.isEmpty()) {
             return NonNullList.create();
+        }
+        if (isInactiveForCrafting()) {
+            return CraftingRecipe.defaultCraftingReminder(input);
         }
         CachedEval ev = evaluate(input);
         if (ev == null || !ev.hasRemainders() || ev.remainders().length != input.size()) {

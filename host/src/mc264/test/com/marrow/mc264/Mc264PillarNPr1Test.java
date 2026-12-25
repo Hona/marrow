@@ -12,6 +12,7 @@ import com.marrow.hostcore.HostQueryCodec;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.Lifecycle;
 import io.netty.buffer.Unpooled;
 import java.io.InputStream;
 import java.lang.classfile.ClassFile;
@@ -27,28 +28,52 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.HolderSet;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.RegistrationInfo;
+import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.packs.PackLocationInfo;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.PathPackResources;
+import net.minecraft.server.packs.repository.PackSource;
+import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.stats.ServerRecipeBook;
+import net.minecraft.tags.TagKey;
+import net.minecraft.tags.TagLoader;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemStackLinkedSet;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.DyedItemColor;
+import net.minecraft.world.item.crafting.CraftingInput;
+import net.minecraft.world.item.crafting.Recipe;
+import net.minecraft.world.item.crafting.RecipeHolder;
+import net.minecraft.world.item.crafting.RecipeManager;
+import net.minecraft.world.item.crafting.display.RecipeDisplayEntry;
 import net.minecraft.world.item.crafting.display.ShapedCraftingRecipeDisplay;
 import net.minecraft.world.item.crafting.display.SlotDisplay;
 
@@ -100,6 +125,7 @@ public final class Mc264PillarNPr1Test {
         testCodecAndMoveFlags();
         testNamespaces();
         testCreativeVariantsUnboundGuardBytecode();
+        testCustomRecipeUnboundTagGuardBytecode();
         testSyncComponentInternBlood();
         if (hasBootstrapRuntimeDeps()) {
             BootstrapRunner.run();
@@ -166,6 +192,61 @@ public final class Mc264PillarNPr1Test {
             "com/marrow/mc264/Mc264CreativeVariants$StackEntry.class", "resolve");
         check(resolveInv.contains("com/marrow/mc264/Mc264CreativeVariants.areItemComponentsBound"),
             "StackEntry.resolve guards on areItemComponentsBound");
+    }
+
+    /** Runs on compile-only CP as well as full runtime CP to guard issue #867 wiring and zero reflection. */
+    private static void testCustomRecipeUnboundTagGuardBytecode() throws Exception {
+        String mcr = "com/marrow/mc264/MarrowCustomRecipe.class";
+        Set<String> disabledInv = methodInvokes(mcr, "isDisabledByEmptyTag");
+        check(!disabledInv.contains("net/minecraft/world/item/crafting/Ingredient.isEmpty"),
+            "isDisabledByEmptyTag does not call Ingredient.isEmpty directly");
+        check(disabledInv.contains("com/marrow/mc264/MarrowCustomRecipe.isHolderSetBoundAndEmpty"),
+            "isDisabledByEmptyTag delegates to isHolderSetBoundAndEmpty");
+
+        Set<String> boundEmptyInv = methodInvokes(mcr, "isHolderSetBoundAndEmpty");
+        check(boundEmptyInv.contains("net/minecraft/core/HolderSet$Named.isBound"),
+            "isHolderSetBoundAndEmpty checks HolderSet.Named.isBound before size()");
+
+        Set<String> hsInv = methodInvokes(mcr, "ingredientHolderSet");
+        check(hsInv.contains("net/minecraft/world/item/crafting/Ingredient.display"),
+            "ingredientHolderSet uses Ingredient.display()");
+        check(hsInv.contains("net/minecraft/world/item/crafting/display/SlotDisplay$TagSlotDisplay.tag"),
+            "ingredientHolderSet reads SlotDisplay.TagSlotDisplay.tag()");
+
+        Set<String> placeInv = methodInvokes(mcr, "placementInfo");
+        check(placeInv.contains("com/marrow/mc264/MarrowCustomRecipe.hasUnboundTag"),
+            "placementInfo guards on hasUnboundTag before createFromOptionals");
+
+        Set<String> ingDisplayInv = methodInvokes("net/minecraft/world/item/crafting/Ingredient.class", "display");
+        check(ingDisplayInv.contains("net/minecraft/world/item/crafting/display/SlotDisplay$TagSlotDisplay.<init>"),
+            "26.4.1 Ingredient.display() wraps backing HolderSet in TagSlotDisplay");
+
+        Set<String> craftOpsInv = methodInvokes("com/marrow/mc264/Mc264CraftBlockOps.class", "hcMatchCrafting");
+        check(craftOpsInv.contains("com/marrow/mc264/MarrowCustomRecipe.isInactiveForCrafting"),
+            "Mc264CraftBlockOps.hcMatchCrafting skips inactive custom recipes");
+
+        byte[] bytes;
+        try (InputStream is = Mc264PillarNPr1Test.class.getClassLoader().getResourceAsStream(mcr)) {
+            check(is != null, "MarrowCustomRecipe.class present");
+            bytes = is.readAllBytes();
+        }
+        ClassModel cm = ClassFile.of().parse(bytes);
+        List<String> reflectCalls = new ArrayList<>();
+        for (MethodModel mm : cm.methods()) {
+            mm.code().ifPresent(code -> {
+                for (CodeElement el : code) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        String name = inv.name().stringValue();
+                        if (owner.startsWith("java/lang/reflect/")
+                            || ("java/lang/Class".equals(owner) && name.startsWith("getDeclared"))) {
+                            reflectCalls.add(owner + "." + name);
+                        }
+                    }
+                }
+            });
+        }
+        check(reflectCalls.isEmpty(), "MarrowCustomRecipe uses zero reflection (found " + reflectCalls + ")");
     }
 
     private static Set<String> methodInvokes(String resource, String methodName) throws Exception {
@@ -506,6 +587,310 @@ public final class Mc264PillarNPr1Test {
                     + "\"result\":{\"id\":\"minecraft:stick\"}}");
             check(MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, strictTag).isError(),
                 "missing tag still fails when require_non_empty_tags=false");
+
+            // 4. Issue #867: require_non_empty_tags when tags exist in PendingTags (unbound during
+            // RecipeManager.<init>), across empty/missing/populated/nested/optional tags, /reload,
+            // mod-namespaced items, and pre-bound frozenTags reused across prepareTagReload.
+            testRequireNonEmptyTagsLifecycle(regs);
+        }
+
+        private static void writeItemTag(Path packRoot, String ns, String path, String json) throws Exception {
+            Path file = packRoot.resolve("data").resolve(ns).resolve("tags").resolve("item").resolve(path + ".json");
+            Files.createDirectories(file.getParent());
+            Files.writeString(file, json, StandardCharsets.UTF_8);
+        }
+
+        private static MarrowCustomRecipe parseTagRecipe(
+            RegistryOps<JsonElement> ops, String id, String tagSpec
+        ) {
+            JsonElement json = JsonParser.parseString(
+                "{\"id\":\"" + id + "\",\"require_non_empty_tags\":true,"
+                    + "\"pattern\":[\"I\"],\"key\":{\"I\":\"" + tagSpec + "\"},"
+                    + "\"result\":{\"id\":\"minecraft:stick\"}}");
+            return MarrowCustomRecipe.MAP_CODEC.codec().parse(ops, json).getOrThrow();
+        }
+
+        private static MarrowCustomRecipe parseTwoTagRecipe(
+            RegistryOps<JsonElement> ops, String id, String tagA, String tagB
+        ) {
+            JsonElement json = JsonParser.parseString(
+                "{\"id\":\"" + id + "\",\"require_non_empty_tags\":true,"
+                    + "\"pattern\":[\"AB\"],\"key\":{\"A\":\"" + tagA + "\",\"B\":\"" + tagB + "\"},"
+                    + "\"result\":{\"id\":\"minecraft:stick\"}}");
+            return MarrowCustomRecipe.MAP_CODEC.codec().parse(ops, json).getOrThrow();
+        }
+
+        private static ResourceKey<Recipe<?>> recipeKey(String id) {
+            return ResourceKey.create(Registries.RECIPE, Identifier.parse(id));
+        }
+
+        private static HolderLookup.Provider withRecipes(
+            HolderLookup.Provider base, Map<String, MarrowCustomRecipe> recipes
+        ) {
+            MappedRegistry<Recipe<?>> recipeReg = new MappedRegistry<>(Registries.RECIPE, Lifecycle.stable());
+            for (Map.Entry<String, MarrowCustomRecipe> e : recipes.entrySet()) {
+                recipeReg.register(recipeKey(e.getKey()), e.getValue(), RegistrationInfo.BUILT_IN);
+            }
+            recipeReg.freeze();
+            return HolderLookup.Provider.create(Stream.concat(base.listRegistries(), Stream.of(recipeReg)));
+        }
+
+        private static int countDisplays(RecipeManager rm, String id) {
+            List<RecipeDisplayEntry> out = new ArrayList<>();
+            rm.listDisplaysForRecipe(recipeKey(id), out::add);
+            return out.size();
+        }
+
+        private static void assertRecipeActive(RecipeManager rm, MarrowCustomRecipe rec, String id, String label) {
+            check(!rec.isDisabledByEmptyTag(), label + " not disabled");
+            check(!rec.isInactiveForCrafting(), label + " active for crafting");
+            check(rec.hasShapedDisplay(), label + " hasShapedDisplay");
+            check(!rec.isSpecial(), label + " not special");
+            check(rec.showNotification(), label + " showNotification");
+            check(!rec.placementInfo().isImpossibleToPlace(), label + " placeable");
+            checkEq(1, rec.display().size(), label + " display size 1");
+            checkEq(1, countDisplays(rm, id), label + " RecipeManager display count 1");
+        }
+
+        private static void assertRecipeDisabled(RecipeManager rm, MarrowCustomRecipe rec, String id, String label) {
+            check(rec.isDisabledByEmptyTag(), label + " disabled");
+            check(rec.isInactiveForCrafting(), label + " inactive for crafting");
+            check(!rec.hasShapedDisplay(), label + " no shaped display");
+            check(rec.isSpecial(), label + " special");
+            check(!rec.showNotification(), label + " no notification");
+            check(rec.placementInfo().isImpossibleToPlace(), label + " not placeable");
+            check(rec.display().isEmpty(), label + " empty display");
+            checkEq(0, countDisplays(rm, id), label + " RecipeManager display count 0");
+        }
+
+        private static List<Registry.PendingTags<?>> loadPendingFromDir(
+            Path packDir, String packId, RegistryAccess regs
+        ) {
+            PackLocationInfo info = new PackLocationInfo(packId, Component.literal(packId), PackSource.WORLD, Optional.empty());
+            try (MultiPackResourceManager rm = new MultiPackResourceManager(
+                PackType.SERVER_DATA, List.of(new PathPackResources(info, packDir))
+            )) {
+                return TagLoader.loadTagsForExistingRegistries(rm, regs);
+            }
+        }
+
+        private static void testRequireNonEmptyTagsLifecycle(RegistryAccess.Frozen regs) throws Exception {
+            Path pack1 = Files.createTempDirectory("marrow-pn1-tags1-");
+            Path pack2 = Files.createTempDirectory("marrow-pn1-tags2-");
+            Path modPack = Files.createTempDirectory("marrow-pn1-modtags-");
+            try {
+                // Initial world-load tag set: populated, empty, optional-only, optional-mixed, nested.
+                writeItemTag(pack1, "c", "ingots/bronze", "{\"values\":[\"minecraft:copper_ingot\"]}");
+                writeItemTag(pack1, "c", "ingots/empty_tin", "{\"values\":[]}");
+                writeItemTag(pack1, "c", "ingots/optional_missing_only",
+                    "{\"values\":[{\"id\":\"missingmod:tin_ingot\",\"required\":false},"
+                        + "{\"id\":\"#c:ingots/missing_nested\",\"required\":false}]}");
+                writeItemTag(pack1, "c", "ingots/optional_mixed",
+                    "{\"values\":[{\"id\":\"missingmod:bronze_ingot\",\"required\":false},"
+                        + "{\"id\":\"minecraft:gold_ingot\",\"required\":false}]}");
+                writeItemTag(pack1, "c", "ingots/nested_populated",
+                    "{\"values\":[\"#c:ingots/bronze\"]}");
+                writeItemTag(pack1, "c", "ingots/nested_empty",
+                    "{\"values\":[\"#c:ingots/empty_tin\"]}");
+                writeItemTag(pack1, "c", "ingots/nested_missing_required",
+                    "{\"values\":[\"#c:ingots/does_not_exist\"]}");
+
+                // Exact WorldLoader / ReloadableServerResources order: load pending tags, decode recipes,
+                // construct RecipeManager BEFORE PendingTags.apply(), then apply() and finalizeRecipeLoading().
+                List<Registry.PendingTags<?>> pending1 = loadPendingFromDir(pack1, "test-pack-1", regs);
+                HolderLookup.Provider pendingLookup1 = HolderLookup.Provider.create(
+                    TagLoader.buildUpdatedLookups(regs, pending1).stream());
+                TagKey<Item> bronzeKey = TagKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("c", "ingots/bronze"));
+                TagKey<Item> emptyTinKey = TagKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("c", "ingots/empty_tin"));
+                HolderSet.Named<Item> bronzeNamed1 = pendingLookup1.lookupOrThrow(Registries.ITEM).get(bronzeKey).orElseThrow();
+                check(!bronzeNamed1.isBound(), "pending #c:ingots/bronze starts unbound before apply()");
+
+                RegistryOps<JsonElement> ops1 = RegistryOps.create(JsonOps.INSTANCE, pendingLookup1);
+
+                Map<String, MarrowCustomRecipe> recs1 = new LinkedHashMap<>();
+                recs1.put("ironjetpacks:bronze", parseTagRecipe(ops1, "ironjetpacks:bronze", "#c:ingots/bronze"));
+                recs1.put("ironjetpacks:empty_tin", parseTagRecipe(ops1, "ironjetpacks:empty_tin", "#c:ingots/empty_tin"));
+                recs1.put("ironjetpacks:opt_missing", parseTagRecipe(ops1, "ironjetpacks:opt_missing", "#c:ingots/optional_missing_only"));
+                recs1.put("ironjetpacks:opt_mixed", parseTagRecipe(ops1, "ironjetpacks:opt_mixed", "#c:ingots/optional_mixed"));
+                recs1.put("ironjetpacks:nested_ok", parseTagRecipe(ops1, "ironjetpacks:nested_ok", "#c:ingots/nested_populated"));
+                recs1.put("ironjetpacks:nested_empty", parseTagRecipe(ops1, "ironjetpacks:nested_empty", "#c:ingots/nested_empty"));
+                recs1.put("ironjetpacks:nested_req_missing", parseTagRecipe(ops1, "ironjetpacks:nested_req_missing", "#c:ingots/nested_missing_required"));
+                recs1.put("ironjetpacks:missing_lead", parseTagRecipe(ops1, "ironjetpacks:missing_lead", "#c:ingots/missing_lead"));
+                recs1.put("ironjetpacks:multi_ok", parseTwoTagRecipe(ops1, "ironjetpacks:multi_ok", "#c:ingots/bronze", "#c:ingots/nested_populated"));
+                recs1.put("ironjetpacks:multi_empty", parseTwoTagRecipe(ops1, "ironjetpacks:multi_empty", "#c:ingots/bronze", "#c:ingots/empty_tin"));
+                recs1.put("ironjetpacks:multi_missing", parseTwoTagRecipe(ops1, "ironjetpacks:multi_missing", "#c:ingots/bronze", "#c:ingots/missing_lead"));
+
+                // Must NOT throw IllegalStateException: Trying to access unbound tag.
+                RecipeManager rm1 = new RecipeManager(withRecipes(pendingLookup1, recs1));
+
+                // Malformed tag IDs and missing pattern must still fail loudly (order-independent).
+                JsonElement badAfterMissing = JsonParser.parseString(
+                    "{\"id\":\"t:bad_tag\",\"require_non_empty_tags\":true,\"pattern\":[\"AB\"],"
+                        + "\"key\":{\"A\":\"#c:ingots/missing_lead\",\"B\":\"#c:BAD TAG!\"},"
+                        + "\"result\":{\"id\":\"minecraft:stick\"}}");
+                check(MarrowCustomRecipe.MAP_CODEC.codec().parse(ops1, badAfterMissing).isError(),
+                    "malformed tag ID after missing tag still fails");
+                JsonElement missingPatWithMissingTag = JsonParser.parseString(
+                    "{\"id\":\"t:no_pat\",\"require_non_empty_tags\":true,"
+                        + "\"key\":{\"I\":\"#c:ingots/missing_lead\"},"
+                        + "\"result\":{\"id\":\"minecraft:stick\"}}");
+                check(MarrowCustomRecipe.MAP_CODEC.codec().parse(ops1, missingPatWithMissingTag).isError(),
+                    "missing pattern with missing tag still fails");
+                Set<ResourceKey<Recipe<?>>> learnable1 = new HashSet<>();
+                for (RecipeHolder<?> h : rm1.getLearnableRecipes()) {
+                    learnable1.add(h.id());
+                }
+                check(learnable1.contains(recipeKey("ironjetpacks:bronze")), "unbound bronze kept in learnableRecipes");
+                check(learnable1.contains(recipeKey("ironjetpacks:nested_ok")), "unbound nested_ok kept in learnableRecipes");
+                check(learnable1.contains(recipeKey("ironjetpacks:opt_mixed")), "unbound opt_mixed kept in learnableRecipes");
+                check(!learnable1.contains(recipeKey("ironjetpacks:missing_lead")), "missing_lead excluded from learnableRecipes");
+                check(!learnable1.contains(recipeKey("ironjetpacks:nested_req_missing")), "nested_req_missing excluded from learnableRecipes");
+
+                // Pre-bind calls on placementInfo(), display(), assemble(), getRemainingItems() must not throw
+                // or poison cachedPlacement, and crafting evaluation fails closed while unbound.
+                check(!MarrowCustomRecipe.isHolderSetBoundAndEmpty(null), "null HolderSet not bound-empty");
+                check(MarrowCustomRecipe.ingredientHolderSet(null) == null, "null Ingredient has null HolderSet");
+                check(!MarrowCustomRecipe.isHolderSetBoundAndEmpty(bronzeNamed1), "unbound Named not bound-empty");
+                MarrowCustomRecipe bronze1 = recs1.get("ironjetpacks:bronze");
+                check(bronze1.isInactiveForCrafting(), "pre-bind require_non_empty_tags is inactive for crafting");
+                check(bronze1.placementInfo().isImpossibleToPlace(), "pre-bind placementInfo returns NOT_PLACEABLE");
+                checkEq(1, bronze1.display().size(), "pre-bind display() succeeds without reading tag contents");
+                CraftingInput sampleInput = CraftingInput.of(1, 1, List.of(new ItemStack(Items.COPPER_INGOT)));
+                check(bronze1.assemble(sampleInput).isEmpty(), "pre-bind assemble fails closed");
+                checkEq(1, bronze1.getRemainingItems(sampleInput).size(), "pre-bind getRemainingItems returns default reminder");
+
+                // Bind tags (mirrors ReloadableServerResources.updateComponentsAndStaticRegistryTags)
+                // and finalize recipes (mirrors MinecraftServer.<init> / reloadResources).
+                pending1.forEach(Registry.PendingTags::apply);
+                check(bronzeNamed1.isBound() && bronzeNamed1.size() == 1, "bronze tag bound with 1 item");
+                rm1.finalizeRecipeLoading(FeatureFlags.DEFAULT_FLAGS);
+
+                assertRecipeActive(rm1, recs1.get("ironjetpacks:bronze"), "ironjetpacks:bronze", "bronze");
+                assertRecipeActive(rm1, recs1.get("ironjetpacks:opt_mixed"), "ironjetpacks:opt_mixed", "opt_mixed");
+                assertRecipeActive(rm1, recs1.get("ironjetpacks:nested_ok"), "ironjetpacks:nested_ok", "nested_ok");
+                assertRecipeActive(rm1, recs1.get("ironjetpacks:multi_ok"), "ironjetpacks:multi_ok", "multi_ok");
+
+                List<String> disabledIds1 = List.of(
+                    "ironjetpacks:empty_tin",
+                    "ironjetpacks:opt_missing",
+                    "ironjetpacks:nested_empty",
+                    "ironjetpacks:nested_req_missing",
+                    "ironjetpacks:missing_lead",
+                    "ironjetpacks:multi_empty",
+                    "ironjetpacks:multi_missing"
+                );
+                for (String id : disabledIds1) {
+                    assertRecipeDisabled(rm1, recs1.get(id), id, id);
+                }
+
+                // ServerRecipeBook.addRecipes re-checks isSpecial(), so empty-tag entries present in
+                // learnableRecipes are never awarded or sent to players on /recipe give @s *.
+                List<RecipeHolder<?>> disabledLearnable = rm1.getLearnableRecipes().stream()
+                    .filter(h -> disabledIds1.contains(h.id().identifier().toString()))
+                    .toList();
+                check(!disabledLearnable.isEmpty(), "empty-tag recipes were captured pre-bind in learnableRecipes");
+                ServerRecipeBook book = new ServerRecipeBook(rm1::listDisplaysForRecipe);
+                checkEq(0, book.addRecipes(disabledLearnable, null), "ServerRecipeBook skips bound-empty recipes");
+
+                // STREAM_CODEC round-trip preserves both active and bound-empty disabled states
+                // (Ingredient.OPTIONAL_CONTENTS_STREAM_CODEC must not turn an empty tag into an empty slot).
+                RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), regs);
+                try {
+                    MarrowCustomRecipe.STREAM_CODEC.encode(buf, bronze1);
+                    MarrowCustomRecipe netBronze = MarrowCustomRecipe.STREAM_CODEC.decode(buf);
+                    check(!netBronze.isDisabledByEmptyTag() && netBronze.hasShapedDisplay(),
+                        "STREAM_CODEC preserves active tag recipe");
+
+                    buf.clear();
+                    MarrowCustomRecipe.STREAM_CODEC.encode(buf, recs1.get("ironjetpacks:empty_tin"));
+                    MarrowCustomRecipe netEmpty = MarrowCustomRecipe.STREAM_CODEC.decode(buf);
+                    check(netEmpty.isDisabledByEmptyTag() && netEmpty.isSpecial() && !netEmpty.hasShapedDisplay(),
+                        "STREAM_CODEC preserves bound-empty disabled recipe");
+                } finally {
+                    buf.release();
+                }
+
+                // MAP_CODEC round-trip on bound registry preserves active and bound-empty states.
+                RegistryOps<JsonElement> boundOps = RegistryOps.create(JsonOps.INSTANCE, regs);
+                JsonElement encBronze = MarrowCustomRecipe.MAP_CODEC.codec().encodeStart(boundOps, bronze1).getOrThrow();
+                MarrowCustomRecipe decBronze = MarrowCustomRecipe.MAP_CODEC.codec().parse(boundOps, encBronze).getOrThrow();
+                check(!decBronze.isDisabledByEmptyTag() && decBronze.hasShapedDisplay(), "MAP_CODEC keeps active tag recipe");
+                JsonElement encEmpty = MarrowCustomRecipe.MAP_CODEC.codec()
+                    .encodeStart(boundOps, recs1.get("ironjetpacks:empty_tin")).getOrThrow();
+                MarrowCustomRecipe decEmpty = MarrowCustomRecipe.MAP_CODEC.codec().parse(boundOps, encEmpty).getOrThrow();
+                check(decEmpty.isDisabledByEmptyTag() && decEmpty.isSpecial(), "MAP_CODEC keeps bound-empty disabled recipe");
+
+                // Simulate /reload: bronze becomes empty, empty_tin becomes populated, missing_lead appears,
+                // optional_mixed is removed.
+                writeItemTag(pack2, "c", "ingots/bronze", "{\"values\":[]}");
+                writeItemTag(pack2, "c", "ingots/empty_tin", "{\"values\":[\"minecraft:iron_ingot\"]}");
+                writeItemTag(pack2, "c", "ingots/missing_lead", "{\"values\":[\"minecraft:iron_ingot\"]}");
+
+                List<Registry.PendingTags<?>> pending2 = loadPendingFromDir(pack2, "test-pack-2", regs);
+                HolderLookup.Provider pendingLookup2 = HolderLookup.Provider.create(
+                    TagLoader.buildUpdatedLookups(regs, pending2).stream());
+                check(!pendingLookup2.lookupOrThrow(Registries.ITEM).get(bronzeKey).orElseThrow().isBound(),
+                    "reload pending #c:ingots/bronze starts unbound");
+                check(!pendingLookup2.lookupOrThrow(Registries.ITEM).get(emptyTinKey).orElseThrow().isBound(),
+                    "reload pending #c:ingots/empty_tin starts unbound");
+
+                RegistryOps<JsonElement> ops2 = RegistryOps.create(JsonOps.INSTANCE, pendingLookup2);
+                Map<String, MarrowCustomRecipe> recs2 = new LinkedHashMap<>();
+                recs2.put("ironjetpacks:bronze", parseTagRecipe(ops2, "ironjetpacks:bronze", "#c:ingots/bronze"));
+                recs2.put("ironjetpacks:empty_tin", parseTagRecipe(ops2, "ironjetpacks:empty_tin", "#c:ingots/empty_tin"));
+                recs2.put("ironjetpacks:missing_lead", parseTagRecipe(ops2, "ironjetpacks:missing_lead", "#c:ingots/missing_lead"));
+                recs2.put("ironjetpacks:opt_mixed", parseTagRecipe(ops2, "ironjetpacks:opt_mixed", "#c:ingots/optional_mixed"));
+
+                RecipeManager rm2 = new RecipeManager(withRecipes(pendingLookup2, recs2));
+                pending2.forEach(Registry.PendingTags::apply);
+                rm2.finalizeRecipeLoading(FeatureFlags.DEFAULT_FLAGS);
+
+                assertRecipeDisabled(rm2, recs2.get("ironjetpacks:bronze"), "ironjetpacks:bronze", "reload bronze->empty");
+                assertRecipeActive(rm2, recs2.get("ironjetpacks:empty_tin"), "ironjetpacks:empty_tin", "reload empty_tin->populated");
+                assertRecipeActive(rm2, recs2.get("ironjetpacks:missing_lead"), "ironjetpacks:missing_lead", "reload missing_lead->populated");
+                assertRecipeDisabled(rm2, recs2.get("ironjetpacks:opt_mixed"), "ironjetpacks:opt_mixed", "reload opt_mixed->missing");
+
+                // Mod-namespaced item (mekanism:ingot_bronze) and a pre-bound empty frozenTags HolderSet.Named
+                // reused by prepareTagReload (must NOT be permanently discarded at decode time).
+                MappedRegistry<Item> modItemReg = new MappedRegistry<>(Registries.ITEM, Lifecycle.stable());
+                modItemReg.register(
+                    ResourceKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("mekanism", "ingot_bronze")),
+                    Items.COPPER_INGOT,
+                    RegistrationInfo.BUILT_IN);
+                TagKey<Item> frozenBronzeKey = TagKey.create(
+                    Registries.ITEM, Identifier.fromNamespaceAndPath("c", "ingots/frozen_bronze"));
+                HolderSet.Named<Item> frozenNamed = modItemReg.createRegistrationLookup().getOrThrow(frozenBronzeKey);
+                modItemReg.bindAllTagsToEmpty();
+                modItemReg.freeze();
+                check(frozenNamed.isBound() && frozenNamed.size() == 0, "frozenTags entry starts bound and empty");
+
+                writeItemTag(modPack, "c", "ingots/bronze", "{\"values\":[\"mekanism:ingot_bronze\"]}");
+                writeItemTag(modPack, "c", "ingots/frozen_bronze", "{\"values\":[\"#c:ingots/bronze\"]}");
+                RegistryAccess.Frozen modRegs = new RegistryAccess.ImmutableRegistryAccess(List.of(modItemReg)).freeze();
+                List<Registry.PendingTags<?>> modPending = loadPendingFromDir(modPack, "mod-pack", modRegs);
+                HolderLookup.Provider modLookup = HolderLookup.Provider.create(
+                    TagLoader.buildUpdatedLookups(modRegs, modPending).stream());
+                check(modLookup.lookupOrThrow(Registries.ITEM).get(frozenBronzeKey).orElseThrow() == frozenNamed,
+                    "prepareTagReload reuses frozenTags HolderSet.Named");
+                check(!modLookup.lookupOrThrow(Registries.ITEM).get(bronzeKey).orElseThrow().isBound(),
+                    "mod-item #c:ingots/bronze starts unbound");
+
+                RegistryOps<JsonElement> modOps = RegistryOps.create(JsonOps.INSTANCE, modLookup);
+                Map<String, MarrowCustomRecipe> modRecs = new LinkedHashMap<>();
+                modRecs.put("ironjetpacks:mod_bronze", parseTagRecipe(modOps, "ironjetpacks:mod_bronze", "#c:ingots/bronze"));
+                modRecs.put("ironjetpacks:frozen_bronze", parseTagRecipe(modOps, "ironjetpacks:frozen_bronze", "#c:ingots/frozen_bronze"));
+
+                RecipeManager modRm = new RecipeManager(withRecipes(modLookup, modRecs));
+                modPending.forEach(Registry.PendingTags::apply);
+                modRm.finalizeRecipeLoading(FeatureFlags.DEFAULT_FLAGS);
+
+                assertRecipeActive(modRm, modRecs.get("ironjetpacks:mod_bronze"), "ironjetpacks:mod_bronze", "mod_bronze");
+                assertRecipeActive(modRm, modRecs.get("ironjetpacks:frozen_bronze"), "ironjetpacks:frozen_bronze", "frozen_bronze");
+            } finally {
+                deleteTree(pack1);
+                deleteTree(pack2);
+                deleteTree(modPack);
+            }
         }
 
         private static void testEarlyCreativeTabBeforeAndAfterBind() throws Exception {

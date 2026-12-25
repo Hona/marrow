@@ -605,7 +605,7 @@ public final class Mc264CraftBlockOps {
         int count = 0;
         if (maxH > 0) {
             for (RecipeHolder<?> holder : srv.getRecipeManager().getRecipes()) {
-                if (holder.value() instanceof MarrowCustomRecipe mcr) {
+                if (holder.value() instanceof MarrowCustomRecipe mcr && !mcr.isInactiveForCrafting()) {
                     HostCallCodec.putLe64(out, 8 + count * 8, mcr.recipeHash());
                     count++;
                     if (count >= maxH) break;
