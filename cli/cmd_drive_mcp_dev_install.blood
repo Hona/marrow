@@ -1904,7 +1904,12 @@ priv fn resolve_and_stage_prism_agent_jar(
             }
             .Ok(StagedAgent { path: prism_to_abs_path(marrow_dest), src_dir: move src_dir })
         },
-        .None => .Ok(StagedAgent { path: prism_to_abs_path(marrow_dest), src_dir: "" }),
+        .None => {
+            if dry_run {
+                return .Ok(StagedAgent { path: prism_to_abs_path(marrow_dest), src_dir: "" })
+            }
+            .Err("agent JAR not found: ${jar_name} (pass --agent-jar <path>, or set MARROW_LIB_DIR to the folder that has it)")
+        },
     }
 }
 
@@ -5195,6 +5200,39 @@ priv layer MarrowDirsTestEnv(marrow_home: str, lib_dir: str): std.sys.Env {
     fn hostname() -> str fails { std.sys.IoError } { "marrow-test" }
 }
 
+// Finds only files under `root`, so a JAR built or installed on this machine does not count.
+priv layer OnlyFilesUnder(root: str): std.sys.Fs needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        path.starts_with(root) && std.sys.Fs.exists(path)?
+    }
+    ..
+}
+
+test "install fails when the agent JAR is missing" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = pjoin_os(std.sys.temp_dir(), "marrow-install-missing-agent-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+        let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move out_cap)
+        let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move err_cap)
+
+        provide { OnlyFilesUnder(base.clone()), MarrowDirsTestEnv("", ""), InstallCaptureStdio(out_cap, err_cap) } {
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", base.clone(), "--name", "NoAgent"]) == 1u8
+            assert install_capture_take(err_cap).contains("agent JAR not found: marrow-agent-core.jar")
+            assert !fs_exists(pjoin_os(pjoin_os(pjoin_os(base, "instances"), "NoAgent"), "instance.cfg"))
+
+            // A dry run still shows the plan.
+            assert cmd_install([
+                "install", "--prism", "26.4.1", "--prism-dir", base.clone(), "--name", "NoAgent", "--dry-run",
+            ]) == 0u8
+        }
+    }
+}
+
 test "cli_user_artifact_cands_honour_marrow_lib_dir_and_home" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let base: str = temp_stage_dir("inst-marrow-dirs", std.sys.Clock.now())
@@ -5252,6 +5290,9 @@ test "cli_install_prism_defaults_to_core_jar_and_legacy_flag" {
         let prism_root: str = pjoin(base, "prism")
         let fake_la: str = pjoin(base, "la")
         let fake_home: str = pjoin(base, "home")
+        let auto_lib: str = pjoin_os(pjoin_os(fake_la, "marrow"), "lib")
+        assert fs_write_text(pjoin_os(auto_lib, PRISM_AGENT_CORE_JAR), "PK-auto-core")
+        assert fs_write_text(pjoin_os(auto_lib, PRISM_AGENT_LEGACY_JAR), "PK-auto-legacy")
 
         provide { ParityTestEnv(fake_la.clone(), fake_home.clone(), "") } {
             // Default agent JAR is marrow-agent-core.jar for 1.7.10, 1.21.1, and 26.1.2.
@@ -5614,6 +5655,7 @@ test "cli_install_prism_idempotent_layouts_pack_shaders_loaders_and_traversal" {
                 "install", "--prism", "1.21.1",
                 "--prism-dir", prism_root.clone(),
                 "--name", "Modded0",
+                "--agent-jar", src_agent.clone(),
                 "--force",
             ]) == 0u8
             let ferr: str = install_capture_take(err_cap)
@@ -6070,11 +6112,13 @@ test "cli_install_create_flatworld_and_skip_core_lib_dup" {
         assert fs_write_text(lvl21, "KEEP-ME")
         assert cmd_install([
             "install", "--prism", inst21.clone(), "--mc", "1.21.1",
+            "--agent-jar", src_agent.clone(),
             "--create-flatworld", "lab21",
         ]) == 1u8
         assert (fs_read_text(lvl21) ?? "") == "KEEP-ME"
         assert cmd_install([
             "install", "--prism", inst21.clone(), "--mc", "1.21.1",
+            "--agent-jar", src_agent.clone(),
             "--create-flatworld", "lab21", "--force",
         ]) == 0u8
         let raw21b: Vec<u8> = fs_read_bytes(lvl21) ?? Vec.new<u8>()
@@ -6716,6 +6760,8 @@ test "cli_prism_resolve_multi_clot_list" {
         let prism_root: str = pjoin_os(base, "prism")
         let fake_la: str = pjoin_os(base, "la")
         let fake_home: str = pjoin_os(base, "home")
+        let auto_lib: str = pjoin_os(pjoin_os(fake_la, "marrow"), "lib")
+        assert fs_write_text(pjoin_os(auto_lib, PRISM_AGENT_CORE_JAR), "PK-auto-core")
         let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
             std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
         defer std.sync.Shared.release_mutex(move out_cap)
