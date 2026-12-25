@@ -383,6 +383,9 @@ pub fn verify_source_archive_bytes(
     expected_version: str,
     opts: SandboxOptions,
 ) -> Result<(manifest.ModManifest, SandboxPkg), str> {
+    if opts.allow_files {
+        return .Err("remote source mod verification never permits --allow-files (.Files is forbidden)")
+    }
     let .Some(want_b3) = sync_normalize_hex(expected_blake3_hex, 64u64) else {
         return .Err("invalid expected source blake3 digest (expected 64 hex characters)")
     }
@@ -413,7 +416,12 @@ pub fn verify_source_archive_bytes(
             return .Err(move msg)
         },
     }
-    let vs: Vec<SandboxViolation> = check_marrow_archive_bytes_sandbox(raw, "source.marrow", opts)
+    let always_denied_src: u64 = man.caps_mask & (manifest.CAP_MIC | manifest.CAP_FILES)
+    if always_denied_src != 0u64 {
+        return .Err("source mod declares forbidden sandbox capability ${manifest.format_caps(always_denied_src)}")
+    }
+    let remote_opts: SandboxOptions = SandboxOptions { allow_input_write: opts.allow_input_write, allow_files: false }
+    let vs: Vec<SandboxViolation> = check_marrow_archive_bytes_sandbox(raw, "source.marrow", remote_opts)
     if !vs.is_empty() {
         return .Err("source .marrow sandbox check failed: ${src_format_violations_brief(vs)}")
     }
@@ -1003,7 +1011,7 @@ priv fn run_sync_compile_source(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio, 
             return 1u8
         },
     }
-    let sb_opts: SandboxOptions = SandboxOptions { allow_input_write: opts.allow_input_write }
+    let sb_opts: SandboxOptions = SandboxOptions { allow_input_write: opts.allow_input_write, allow_files: false }
     let (man, pkg): (manifest.ModManifest, SandboxPkg) = match verify_source_archive_bytes(
         src_raw.view_of(),
         want_b3,
@@ -1187,6 +1195,7 @@ priv fn run_sync_compile_source(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio, 
         no_vessel_patches: true
         sandbox: true
         allow_input_write: opts.allow_input_write
+        allow_files: false
     }
     let sdk_arg: str = if opts.has_sdk_dir { opts.sdk_dir.clone() } else { "" }
     let fused: FuseRunResult = fuse_compile_mods_dir_with_outputs_and_db(

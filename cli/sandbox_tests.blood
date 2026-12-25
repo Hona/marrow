@@ -380,7 +380,12 @@ pub fn f() { let _a = b"${"; let _x = std.rt.env_at(0u64); let _b = b"}" }
 test "cli_sandbox_caps_policy" {
     let base: manifest.ModManifest = manifest.parse_manifest("Mod { id: \"m\", version: \"0.1.0\", mc: [\"26.4.1\"] }")?
     let def_opts: SandboxOptions = sandbox_options_default()
+    assert !def_opts.allow_input_write && !def_opts.allow_files
     let iw_opts: SandboxOptions = SandboxOptions { allow_input_write: true }
+    assert !iw_opts.allow_files
+    let files_opts: SandboxOptions = SandboxOptions { allow_files: true }
+    assert !files_opts.allow_input_write
+    let both_opts: SandboxOptions = SandboxOptions { allow_input_write: true, allow_files: true }
 
     let m_ok: manifest.ModManifest = manifest.clone_manifest(base)
     m_ok.caps_mask = manifest.CAP_WORKBENCH_DEFAULT_MASK
@@ -393,13 +398,12 @@ test "cli_sandbox_caps_policy" {
     check_sandbox_manifest_caps(m_cache, "marrow.blood", def_opts, mut v_cache)
     assert v_cache.len() == 0u64
 
-    let always_bad: [u64; 7] = [
+    let always_bad: [u64; 6] = [
         manifest.CAP_HOST,
         manifest.CAP_FS,
         manifest.CAP_NET_RAW,
         manifest.CAP_PROCESS,
         manifest.CAP_MIC,
-        manifest.CAP_FILES,
         1u64 << 30u32,
     ]
     let i: u64 = 0u64
@@ -412,23 +416,80 @@ test "cli_sandbox_caps_policy" {
         let v2: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
         check_sandbox_manifest_caps(mb, "marrow.blood", iw_opts, mut v2)
         assert sb_test_has_rule(v2, "forbidden_cap")
+        let v3: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+        check_sandbox_manifest_caps(mb, "marrow.blood", files_opts, mut v3)
+        assert sb_test_has_rule(v3, "forbidden_cap")
+        let v4: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+        check_sandbox_manifest_caps(mb, "marrow.blood", both_opts, mut v4)
+        assert sb_test_has_rule(v4, "forbidden_cap")
         i += 1u64
     }
 
     let m_allow: manifest.ModManifest = manifest.clone_manifest(base)
     m_allow.allow_caps = manifest.CAP_FS
     let va: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
-    check_sandbox_manifest_caps(m_allow, "marrow.blood", iw_opts, mut va)
+    check_sandbox_manifest_caps(m_allow, "marrow.blood", both_opts, mut va)
     assert sb_test_has_rule(va, "forbidden_cap")
+
+    let m_allow_files: manifest.ModManifest = manifest.clone_manifest(base)
+    m_allow_files.allow_caps = manifest.CAP_FILES
+    let vaf: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_allow_files, "marrow.blood", both_opts, mut vaf)
+    assert sb_test_has_rule(vaf, "forbidden_cap")
 
     let m_iw: manifest.ModManifest = manifest.clone_manifest(base)
     m_iw.caps_mask = manifest.CAP_INPUT_WRITE | manifest.CAP_MENU_WRITE
     let viw_no: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
     check_sandbox_manifest_caps(m_iw, "marrow.blood", def_opts, mut viw_no)
     assert sb_test_has_rule(viw_no, "sensitive_cap")
+    let viw_files_only: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_iw, "marrow.blood", files_opts, mut viw_files_only)
+    assert sb_test_has_rule(viw_files_only, "sensitive_cap")
     let viw_yes: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
     check_sandbox_manifest_caps(m_iw, "marrow.blood", iw_opts, mut viw_yes)
     assert viw_yes.len() == 0u64
+
+    let m_files: manifest.ModManifest = manifest.clone_manifest(base)
+    m_files.caps_mask = manifest.CAP_FILES
+    let vf_no: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_files, "marrow.blood", def_opts, mut vf_no)
+    assert vf_no.len() == 1u64
+    assert sb_test_has_rule(vf_no, "sensitive_cap")
+    assert !sb_test_has_rule(vf_no, "forbidden_cap")
+    assert vf_no[0u64].message.contains("pass --allow-files to permit")
+    let vf_iw_only: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_files, "marrow.blood", iw_opts, mut vf_iw_only)
+    assert sb_test_has_rule(vf_iw_only, "sensitive_cap")
+    let vf_yes: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_files, "marrow.blood", files_opts, mut vf_yes)
+    assert vf_yes.len() == 0u64
+    let vf_both: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_files, "marrow.blood", both_opts, mut vf_both)
+    assert vf_both.len() == 0u64
+
+    let m_files_iw: manifest.ModManifest = manifest.clone_manifest(base)
+    m_files_iw.caps_mask = manifest.CAP_FILES | manifest.CAP_INPUT_WRITE
+    let vfi_f: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_files_iw, "marrow.blood", files_opts, mut vfi_f)
+    assert vfi_f.len() == 1u64 && vfi_f[0u64].message.contains("--allow-input-write")
+    let vfi_i: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_files_iw, "marrow.blood", iw_opts, mut vfi_i)
+    assert vfi_i.len() == 1u64 && vfi_i[0u64].message.contains("--allow-files")
+    let vfi_b: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_files_iw, "marrow.blood", both_opts, mut vfi_b)
+    assert vfi_b.len() == 0u64
+
+    let m_files_fs: manifest.ModManifest = manifest.clone_manifest(base)
+    m_files_fs.caps_mask = manifest.CAP_FILES | manifest.CAP_FS
+    let vffs: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_files_fs, "marrow.blood", both_opts, mut vffs)
+    assert sb_test_has_rule(vffs, "forbidden_cap")
+
+    let m_files_mic: manifest.ModManifest = manifest.clone_manifest(base)
+    m_files_mic.caps_mask = manifest.CAP_FILES | manifest.CAP_MIC
+    let vfm: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_files_mic, "marrow.blood", both_opts, mut vfm)
+    assert sb_test_has_rule(vfm, "forbidden_cap")
 }
 
 test "cli_sandbox_new_empty_check_fuse_and_archives" {
@@ -662,6 +723,230 @@ test "cli_sandbox_new_empty_check_fuse_and_archives" {
         assert fs_write_bytes(p_ok_z, w_az.finish().view_of())
         assert cmd_check(["check", p_ok_z, "--sandbox"]) == 0u8
         let _ = install_capture_take(out_cap)
+    }
+}
+
+test "cli_sandbox_allow_files_check_and_fuse" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let scratch: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-sb-files") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert scratch.len() > 0u64
+        defer { fs_remove_tree_quiet(scratch) }
+
+        let out_dir: str = pjoin(scratch, "out")
+        assert fs_mkdir_all(out_dir)
+
+        // 1. Help text documents --allow-files for both check and fuse.
+        assert cmd_check(["check", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("[--allow-files]")
+        assert cmd_fuse(["fuse", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("[--allow-files]")
+
+        // 2. Clean `.Files` mod fixture.
+        let files_mod: str = pjoin(scratch, "files-mod")
+        assert cmd_new(["new", "files-mod", "--empty", "--dir", files_mod.clone()]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let files_man: str = "Mod { id: \"files-mod\" version: \"0.1.0\" sdk: \"^${wire.MARROW_VERSION}\" side: .Client mc: [\"26.4.1\"] caps: [.Files] hooks: [.Init] deps: [] }\n"
+        assert fs_write_text(pjoin(files_mod, "marrow.blood"), files_man)
+        let files_pkg: str = fs_read_text(pjoin(files_mod, "package.blood")) ?? ""
+        let files_lib: str = fs_read_text(pjoin(files_mod, "lib.blood")) ?? ""
+
+        // 3. `--allow-files` requires `--sandbox` and respects existing fuse conflicts.
+        assert cmd_check(["check", files_mod.clone(), "--allow-files"]) == 2u8
+        assert install_capture_take(err_cap).contains("--allow-files requires --sandbox")
+        assert cmd_check(["check", files_mod.clone(), "--allow-files", "--json"]) == 2u8
+        let req_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(req_json.trim()) && req_json.contains("--allow-files requires --sandbox")
+        assert cmd_fuse(["fuse", files_mod.clone(), "-o", pjoin(out_dir, "x.clot"), "--allow-files"]) == 2u8
+        assert install_capture_take(err_cap).contains("--allow-files requires --sandbox")
+        assert cmd_fuse(["fuse", files_mod.clone(), "-o", pjoin(out_dir, "x.clot"), "--sandbox", "--allow-files", "--allow-host-caps"]) == 2u8
+        assert install_capture_take(err_cap).contains("--allow-host-caps")
+        assert cmd_fuse(["fuse", "--c-tags-only", "-o", pjoin(out_dir, "x.clot"), "--sandbox", "--allow-files"]) == 2u8
+        assert install_capture_take(err_cap).contains("--c-tags-only")
+
+        // 4. Default `--sandbox` (and `--allow-input-write` alone) rejects `.Files`; `--allow-files` permits it.
+        assert cmd_check(["check", files_mod.clone(), "--sandbox"]) == 1u8
+        let chk_err: str = install_capture_take(err_cap)
+        assert chk_err.contains("[sensitive_cap]") && chk_err.contains("pass --allow-files to permit")
+
+        assert cmd_check(["check", files_mod.clone(), "--sandbox", "--json"]) == 1u8
+        let chk_fail_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(chk_fail_json.trim())
+        assert chk_fail_json.contains("\"ok\":false") && chk_fail_json.contains("sensitive_cap") && chk_fail_json.contains("--allow-files")
+
+        assert cmd_check(["check", files_mod.clone(), "--sandbox", "--allow-input-write"]) == 1u8
+        assert install_capture_take(err_cap).contains("pass --allow-files to permit")
+
+        assert cmd_check(["check", files_mod.clone(), "--sandbox", "--allow-files"]) == 0u8
+        assert install_capture_take(out_cap).contains("ok: sandbox verified (0 violations)")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert cmd_check(["check", files_mod.clone(), "--sandbox", "--allow-files", "--json"]) == 0u8
+        let chk_ok_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(chk_ok_json.trim())
+        assert chk_ok_json.contains("\"sandbox\":{\"ok\":true,\"violations\":0,\"items\":[]}")
+
+        let files_clot: str = pjoin(out_dir, "files.clot")
+        assert cmd_fuse(["fuse", files_mod.clone(), "-o", files_clot.clone(), "--sandbox"]) == 1u8
+        let fuse_err: str = install_capture_take(err_cap)
+        assert fuse_err.contains("sandbox check failed") && fuse_err.contains("pass --allow-files to permit")
+        assert !fs_exists(files_clot)
+
+        assert cmd_fuse(["fuse", files_mod.clone(), "-o", files_clot.clone(), "--sandbox", "--allow-input-write"]) == 1u8
+        assert install_capture_take(err_cap).contains("pass --allow-files to permit")
+
+        assert cmd_fuse(["fuse", files_mod.clone(), "-o", files_clot.clone(), "--sandbox", "--allow-files"]) == 0u8
+        let _ = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert fs_exists(files_clot)
+
+        // 5. Workbench still denies `.Files` as a forbidden policy rule.
+        let wb_res: WbCheckResult = wb_check_mod_dir(files_mod, "files-mod", true)
+        assert !wb_res.ok && wb_res.has_forbidden_policy
+
+        // 6. `.marrow` archive check honors `--allow-files` while keeping syntax scanning strict.
+        let w_files: zip.ZipWriter = zip.ZipWriter.new()
+        w_files.add_file("marrow.blood", files_man, true)?
+        w_files.add_file("package.blood", files_pkg, true)?
+        w_files.add_file("lib.blood", files_lib, true)?
+        let p_files_m: str = pjoin(scratch, "files.marrow")
+        assert fs_write_bytes(p_files_m, w_files.finish().view_of())
+        assert cmd_check(["check", p_files_m.clone(), "--sandbox"]) == 1u8
+        assert install_capture_take(err_cap).contains("pass --allow-files to permit")
+        assert cmd_check(["check", p_files_m.clone(), "--sandbox", "--allow-input-write"]) == 1u8
+        let _ = install_capture_take(err_cap)
+        assert cmd_check(["check", p_files_m, "--sandbox", "--allow-files", "--json"]) == 0u8
+        assert install_capture_take(out_cap).contains("\"ok\":true")
+
+        let w_files_bad: zip.ZipWriter = zip.ZipWriter.new()
+        w_files_bad.add_file("marrow.blood", files_man, false)?
+        w_files_bad.add_file("package.blood", files_pkg, false)?
+        w_files_bad.add_file("lib.blood", "namespace files_mod\npub fn on_init() needs { std.sys.Fs } {}\n", false)?
+        let p_files_bad_m: str = pjoin(scratch, "files-bad.marrow")
+        assert fs_write_bytes(p_files_bad_m, w_files_bad.finish().view_of())
+        assert cmd_check(["check", p_files_bad_m, "--sandbox", "--allow-files", "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("forbidden_syntax")
+
+        // 7. `.Files` + `.InputWrite` requires both opt-in flags in check and fuse.
+        let combo_mod: str = pjoin(scratch, "combo-mod")
+        assert cmd_new(["new", "combo-mod", "--empty", "--dir", combo_mod.clone()]) == 0u8
+        let _ = install_capture_take(out_cap)
+        assert fs_write_text(
+            pjoin(combo_mod, "marrow.blood"),
+            "Mod { id: \"combo-mod\" version: \"0.1.0\" sdk: \"^${wire.MARROW_VERSION}\" side: .Client mc: [\"26.4.1\"] caps: [.Files, .InputWrite] hooks: [.Init] deps: [] }\n",
+        )
+        assert cmd_check(["check", combo_mod.clone(), "--sandbox", "--allow-files"]) == 1u8
+        assert install_capture_take(err_cap).contains("--allow-input-write")
+        assert cmd_fuse(["fuse", combo_mod.clone(), "-o", pjoin(out_dir, "combo.clot"), "--sandbox", "--allow-files"]) == 1u8
+        assert install_capture_take(err_cap).contains("--allow-input-write")
+        assert cmd_check(["check", combo_mod.clone(), "--sandbox", "--allow-files", "--allow-input-write"]) == 0u8
+        let _ = install_capture_take(out_cap)
+        assert cmd_fuse(["fuse", combo_mod.clone(), "-o", pjoin(out_dir, "combo.clot"), "--sandbox", "--allow-files", "--allow-input-write"]) == 0u8
+        let _ = install_capture_take(out_cap)
+
+        // 8. `--allow-files` never bypasses forbidden syntax (std.sys.Fs, std.os, std.Unsafe, extern).
+        let bad_libs: [str; 4] = [
+            "namespace files_mod\npub fn on_init() needs { std.sys.Fs } {}\n",
+            "namespace files_mod\npub fn on_init() needs { std.os.Libc } {}\n",
+            "namespace files_mod\npub fn on_init() needs { std.Unsafe } {}\n",
+            "namespace files_mod\nextern fn puts()\npub fn on_init() {}\n",
+        ]
+        let li: u64 = 0u64
+        while li < bad_libs.len() {
+            assert fs_write_text(pjoin(files_mod, "lib.blood"), bad_libs[li])
+            assert cmd_check(["check", files_mod.clone(), "--sandbox", "--allow-files", "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("forbidden_syntax")
+            assert cmd_fuse(["fuse", files_mod.clone(), "-o", pjoin(out_dir, "bad_lib_${li}.clot"), "--sandbox", "--allow-files"]) == 1u8
+            let be: str = install_capture_take(err_cap)
+            assert be.contains("sandbox check failed") && be.contains("forbidden_syntax")
+            li += 1u64
+        }
+        assert fs_write_text(pjoin(files_mod, "lib.blood"), files_lib)
+
+        // 9. `--allow-files` never bypasses `package.blood` dep/caps allowlists.
+        assert fs_write_text(
+            pjoin(files_mod, "package.blood"),
+            "Package { name: \"files_mod\" caps: [] unloaded: [\"marrow.blood\"] deps: [Dep { name: \"sys\", caps: [] }] }\n",
+        )
+        assert cmd_check(["check", files_mod.clone(), "--sandbox", "--allow-files", "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("pkg_forbidden_dep")
+        assert cmd_fuse(["fuse", files_mod.clone(), "-o", pjoin(out_dir, "bad_dep.clot"), "--sandbox", "--allow-files"]) == 1u8
+        assert install_capture_take(err_cap).contains("pkg_forbidden_dep")
+
+        assert fs_write_text(
+            pjoin(files_mod, "package.blood"),
+            "Package { name: \"files_mod\" caps: [.Fs] unloaded: [\"marrow.blood\"] deps: [Dep { name: \"marrow\", caps: [] }] }\n",
+        )
+        assert cmd_check(["check", files_mod.clone(), "--sandbox", "--allow-files", "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("pkg_caps")
+        assert cmd_fuse(["fuse", files_mod.clone(), "-o", pjoin(out_dir, "bad_pkg_cap.clot"), "--sandbox", "--allow-files"]) == 1u8
+        assert install_capture_take(err_cap).contains("pkg_caps")
+        assert fs_write_text(pjoin(files_mod, "package.blood"), files_pkg)
+
+        // 10. `--allow-files` never bypasses `.Fs`, `.Mic`, `.Host`, `.NetRaw`, `.Process`, or `allow_caps`.
+        let bad_caps: [str; 5] = [".Fs", ".Mic", ".Host", ".NetRaw", ".Process"]
+        let ci: u64 = 0u64
+        while ci < bad_caps.len() {
+            assert fs_write_text(
+                pjoin(files_mod, "marrow.blood"),
+                "Mod { id: \"files-mod\" version: \"0.1.0\" sdk: \"^${wire.MARROW_VERSION}\" side: .Client mc: [\"26.4.1\"] caps: [.Files, ${bad_caps[ci]}] hooks: [.Init] deps: [] }\n",
+            )
+            assert cmd_check(["check", files_mod.clone(), "--sandbox", "--allow-files", "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("forbidden_cap")
+            assert cmd_fuse(["fuse", files_mod.clone(), "-o", pjoin(out_dir, "bad_cap_${ci}.clot"), "--sandbox", "--allow-files"]) == 1u8
+            let ce: str = install_capture_take(err_cap)
+            assert ce.contains("sandbox check failed") && ce.contains("forbidden_cap")
+            ci += 1u64
+        }
+        assert fs_write_text(
+            pjoin(files_mod, "marrow.blood"),
+            "Mod { id: \"files-mod\" version: \"0.1.0\" sdk: \"^${wire.MARROW_VERSION}\" side: .Client mc: [\"26.4.1\"] caps: [.Files] allow_caps: [.Fs] hooks: [.Init] deps: [] }\n",
+        )
+        assert cmd_check(["check", files_mod.clone(), "--sandbox", "--allow-files", "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("forbidden_cap")
+        assert cmd_fuse(["fuse", files_mod.clone(), "-o", pjoin(out_dir, "bad_allow.clot"), "--sandbox", "--allow-files"]) == 1u8
+        assert install_capture_take(err_cap).contains("forbidden_cap")
+
+        // 11. `marrow fuse --compile --sandbox` forwards `--allow-files` to the compile-path sandbox gate
+        // (uses an incompatible `sdk:` version so passing the gate stops at `check_sdk_compat` without spawning `blood`).
+        let fake_sdk: str = pjoin(scratch, "fake-sdk")
+        let rels: Vec<str> = sdk_stage_rel_dirs()
+        let ri: u64 = 0u64
+        while ri < rels.len() {
+            assert fs_write_text(pjoin(pjoin(fake_sdk, rels[ri]), "package.blood"), "Package { name: \"core_${ri}\" caps: [] }\n")
+            ri += 1u64
+        }
+        assert fs_write_text(
+            pjoin(files_mod, "marrow.blood"),
+            "Mod { id: \"files-mod\" version: \"0.1.0\" sdk: \"^99.0.0\" side: .Client mc: [\"26.4.1\"] caps: [.Files] hooks: [.Init] deps: [] }\n",
+        )
+        assert cmd_fuse(["fuse", "--compile", files_mod.clone(), "--sdk", fake_sdk.clone(), "-o", pjoin(out_dir, "c1.clot"), "--sandbox"]) == 1u8
+        let c_deny: str = install_capture_take(err_cap)
+        assert c_deny.contains("sandbox check failed") && c_deny.contains("pass --allow-files to permit")
+
+        assert cmd_fuse(["fuse", "--compile", files_mod.clone(), "--sdk", fake_sdk.clone(), "-o", pjoin(out_dir, "c2.clot"), "--sandbox", "--allow-files"]) == 1u8
+        let c_pass_gate: str = install_capture_take(err_cap)
+        assert !c_pass_gate.contains("sandbox check failed") && c_pass_gate.contains("99.0.0")
+
+        assert fs_write_text(pjoin(files_mod, "lib.blood"), "namespace files_mod\npub fn on_init() needs { std.sys.Fs } {}\n")
+        assert cmd_fuse(["fuse", "--compile", files_mod.clone(), "--sdk", fake_sdk, "-o", pjoin(out_dir, "c3.clot"), "--sandbox", "--allow-files"]) == 1u8
+        let c_sysfs: str = install_capture_take(err_cap)
+        assert c_sysfs.contains("sandbox check failed") && c_sysfs.contains("forbidden_syntax")
     }
 }
 

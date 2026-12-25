@@ -1272,9 +1272,18 @@ test "reg_sync_source_archive_security_and_extraction" {
     while ci < bad_caps.len() {
         let bm: str = "Mod {\n    id: \"demo-src\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [${bad_caps[ci]}]\n    hooks: []\n    deps: []\n}\n"
         let z: Vec<u8> = rs_test_make_marrow(bm, ok_pkg, ok_lib)
-        assert verify_source_archive_bytes(z.view_of(), rs_test_b3(z.view_of()), "", "", SandboxOptions { allow_input_write: true }) is .Err
+        assert verify_source_archive_bytes(z.view_of(), rs_test_b3(z.view_of()), "", "", SandboxOptions { allow_input_write: true, allow_files: false }) is .Err
+        assert verify_source_archive_bytes(z.view_of(), rs_test_b3(z.view_of()), "", "", SandboxOptions { allow_input_write: true, allow_files: true }) is .Err
+        if bad_caps[ci] == ".Files" {
+            match verify_source_archive_bytes(z.view_of(), rs_test_b3(z.view_of()), "", "", SandboxOptions { allow_input_write: true, allow_files: false }) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.contains("forbidden sandbox capability") && !error.contains("--allow-files"),
+            }
+        }
         ci += 1u64
     }
+    // Remote source-mod verification rejects `allow_files: true` even on a clean archive.
+    assert verify_source_archive_bytes(good.view_of(), good_b3, "demo-src", "0.1.0", SandboxOptions { allow_files: true }) is .Err
     let iw_man: str = "Mod {\n    id: \"demo-src\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [.InputWrite]\n    hooks: []\n    deps: []\n}\n"
     let iw_z: Vec<u8> = rs_test_make_marrow(iw_man, ok_pkg, ok_lib)
     assert verify_source_archive_bytes(iw_z.view_of(), rs_test_b3(iw_z.view_of()), "", "", def_opts) is .Err
@@ -1413,6 +1422,16 @@ test "reg_sync_source_cli_gates_and_plan" {
         assert install_capture_take(out_cap).contains("--allow-source-mods")
         assert cmd_sync(["sync", "--compile-source", good_p.clone(), "--blake3", good_b3.clone(), "--allow-source-mods", "--allow-pc-access", "--json"]) == 2u8
         assert install_capture_take(out_cap).contains("--allow-pc-access")
+        assert cmd_sync(["sync", "--compile-source", good_p.clone(), "--blake3", good_b3.clone(), "--allow-source-mods", "--allow-files", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--allow-files")
+        let files_src_man: str = "Mod {\n    id: \"demo-src\"\n    name: \"Demo\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: [.Files]\n    hooks: []\n    deps: []\n}\n"
+        let files_src: Vec<u8> = rs_test_make_marrow(files_src_man, ok_pkg, ok_lib)
+        let files_src_b3: str = rs_test_b3(files_src.view_of())
+        let files_src_p: str = pjoin_os(root, "files-src.marrow")
+        assert fs_write_bytes(files_src_p, files_src.view_of())
+        assert cmd_sync(["sync", "--compile-source", files_src_p, "--blake3", files_src_b3, "--allow-source-mods", "--json"]) == 1u8
+        let files_src_out: str = install_capture_take(out_cap)
+        assert files_src_out.contains("forbidden sandbox capability") && !files_src_out.contains("--allow-files")
         assert cmd_sync(["sync", "--compile-source", good_p.clone(), "--blake3", good_b3.clone(), "--allow-source-mods", "--assets", good_p.clone(), "--json"]) == 2u8
         assert install_capture_take(out_cap).contains("--assets-blake3")
 
