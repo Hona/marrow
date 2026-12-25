@@ -37,10 +37,13 @@ import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.CollisionGetter;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.BonemealableBlock;
 import net.minecraft.world.level.block.CropBlock;
 import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.InfestedBlock;
+import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -223,6 +226,20 @@ final class Mc264BlockFacts {
         return sb.toString();
     }
 
+    /**
+     * Same answer as {@link Block#isExceptionForConnection} without its {@code #minecraft:shulker_boxes} lookup.
+     * A dedicated server builds the block facts before tags are bound, and the lookup throws there.
+     */
+    static boolean isExceptionForConnection(Block block) {
+        return block instanceof LeavesBlock
+            || block instanceof ShulkerBoxBlock
+            || block == Blocks.BARRIER
+            || block == Blocks.CARVED_PUMPKIN
+            || block == Blocks.JACK_O_LANTERN
+            || block == Blocks.MELON
+            || block == Blocks.PUMPKIN;
+    }
+
     /** Builds an {@code MBF1} v1 snapshot covering all entries of {@link Block#BLOCK_STATE_REGISTRY}. */
     static byte[] buildMbf1(Map<Integer, Block> registeredBlocksByDefId, boolean fluidTagsBound) {
         int stateCount = Block.BLOCK_STATE_REGISTRY.size();
@@ -316,7 +333,7 @@ final class Mc264BlockFacts {
             if (state.isAir()) {
                 flags |= BlockFactsCodec.BLOCK_AIR;
             }
-            if (Block.isExceptionForConnection(state)) {
+            if (isExceptionForConnection(block)) {
                 flags |= BlockFactsCodec.BLOCK_CONNECT_EXCEPTION;
             }
             try {
