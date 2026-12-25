@@ -34,9 +34,21 @@ public final class Mc264Hooks {
     public static final String WORLD_QUERY = "com/marrow/mc264/Mc264WorldQuery";
     public static final String WORLDGEN_ADDITIONS = "com/marrow/mc264/Mc264WorldgenAdditions";
     public static final String PARTICLES = "com/marrow/mc264/Mc264Particles";
+    public static final String REGISTRY_SWAP = "com/marrow/mc264/Mc264RegistrySwap";
+    public static final String CLIENT_REGISTRY_SWAP = "com/marrow/mc264/Mc264ClientRegistrySwap";
+    public static final String IFACE_REGISTRY_RESET = "com/marrow/bridge/MarrowRegistryReset";
+    public static final String IFACE_ID_MAPPER_RESET = "com/marrow/bridge/MarrowIdMapperReset";
+    public static final String IFACE_LIST_RESET = "com/marrow/bridge/MarrowListReset";
+    public static final String IFACE_STAT_TYPE_RESET = "com/marrow/bridge/MarrowStatTypeReset";
+    public static final String CREATIVE_RESET = "com/marrow/bridge/MarrowCreativeReset";
 
     public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
+    public static final String CLS_MAPPED_REGISTRY = "net/minecraft/core/MappedRegistry";
+    public static final String CLS_ID_MAPPER = "net/minecraft/core/IdMapper";
+    public static final String CLS_DATA_COMPONENT_INITIALIZERS =
+        "net/minecraft/core/component/DataComponentInitializers";
+    public static final String CLS_STAT_TYPE = "net/minecraft/stats/StatType";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
     public static final String CLS_MINECRAFT = "net/minecraft/client/Minecraft";
     public static final String CLS_OPTIONS = "net/minecraft/client/Options";
@@ -190,6 +202,14 @@ public final class Mc264Hooks {
         + "ZLnet/minecraft/client/renderer/chunk/ChunkSectionsToRender;ZZ)V";
 
     public static final String DESC_CONTAINER_CHANGED = "(Lnet/minecraft/world/Container;)V";
+
+    public static final String DESC_TRUNCATE_REGISTRY_BACKING =
+        "(ILjava/lang/Object;Ljava/lang/Object;Ljava/util/Map;Ljava/util/Map;"
+        + "Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;Ljava/util/Set;)V";
+    public static final String DESC_TRUNCATE_ID_MAPPER_BACKING = "(ILjava/util/List;Ljava/lang/Object;)V";
+    public static final String DESC_TRUNCATE_LIST = "(Ljava/util/List;I)V";
+    public static final String DESC_COPY_IDENTITY_KEY_SET = "(Ljava/util/Map;)Ljava/util/Set;";
+    public static final String DESC_PRUNE_STAT_TYPE_MAP = "(Lnet/minecraft/core/Registry;Ljava/util/Map;)I";
 
     private static Hook containerDirtyTail(String methodName, String methodDesc) {
         return Hook.tail(methodName, methodDesc, ADAPTER, "onContainerBlockEntityChanged",
@@ -937,6 +957,13 @@ public final class Mc264Hooks {
             Hook.tail(
                 "bootstrap",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
+                CLIENT_REGISTRY_SWAP, "captureVanillaParticleProvidersOnce",
+                "(Lnet/minecraft/core/WritableRegistry;Ljava/util/Map;)V",
+                Arg.aload(0),
+                Arg.staticField(CLS_PARTICLE_RESOURCES, "SPRITE_SETS", "Ljava/util/Map;")),
+            Hook.tail(
+                "bootstrap",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
                 PARTICLES, "onRegisterParticleProviders",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 Arg.aload(0))
@@ -1112,6 +1139,11 @@ public final class Mc264Hooks {
     static {
         java.util.Set<String> srv = new java.util.LinkedHashSet<>(COMMON_HOOKS.keySet());
         srv.add(CLS_PACK_REPOSITORY);
+        srv.add(CLS_MAPPED_REGISTRY);
+        srv.add(CLS_ID_MAPPER);
+        srv.add(CLS_DATA_COMPONENT_INITIALIZERS);
+        srv.add(CLS_STAT_TYPE);
+        srv.add(CLS_CREATIVE_MODE_TABS);
         SERVER_TARGETS = Set.copyOf(srv);
 
         java.util.Set<String> cli = new java.util.LinkedHashSet<>(srv);
@@ -1244,6 +1276,21 @@ public final class Mc264Hooks {
         if (CLS_PACK_REPOSITORY.equals(internalName)) {
             return patchPackRepositoryInit(classBytes, DESC_PACK_REPO_INIT, HostAbi.MC_26_4_1, resolver);
         }
+        if (CLS_MAPPED_REGISTRY.equals(internalName)) {
+            return patchMappedRegistry(classBytes, resolver);
+        }
+        if (CLS_ID_MAPPER.equals(internalName)) {
+            return patchIdMapper(classBytes, resolver);
+        }
+        if (CLS_DATA_COMPONENT_INITIALIZERS.equals(internalName)) {
+            return patchDataComponentInitializers(classBytes, resolver);
+        }
+        if (CLS_STAT_TYPE.equals(internalName)) {
+            return patchStatType(classBytes, resolver);
+        }
+        if (CLS_CREATIVE_MODE_TABS.equals(internalName)) {
+            return patchCreativeModeTabs(classBytes, resolver);
+        }
         if (!dedicatedServer && CLS_ABSTRACT_CONTAINER_SCREEN.equals(internalName)) {
             return patchAbstractContainerScreenAccess(classBytes, resolver);
         }
@@ -1263,9 +1310,14 @@ public final class Mc264Hooks {
             return next != null ? next : patched;
         }
         if (!dedicatedServer && CLS_CREATIVE_SCREEN.equals(internalName)) {
-            byte[] base = patched != null ? patched : classBytes;
-            byte[] next = patchCreativeScreenAccess(base, resolver);
-            return next != null ? next : patched;
+            byte[] cur = patched != null ? patched : classBytes;
+            byte[] access = patchCreativeScreenAccess(cur, resolver);
+            if (access != null) {
+                cur = access;
+                patched = access;
+            }
+            byte[] reset = patchCreativeModeInventoryScreen(cur, resolver);
+            return reset != null ? reset : patched;
         }
         return patched;
     }
@@ -1690,5 +1742,467 @@ public final class Mc264Hooks {
         return cf.transformClass(model, java.lang.classfile.ClassTransform.transformingMethodBodies(
             mm -> "<init>".equals(mm.methodName().stringValue()) && initDesc.equals(mm.methodType().stringValue()),
             prepend));
+    }
+
+    // -----------------------------------------------------------------------
+    // Zero-reflection registry hot-swap interface and resetter injection
+    // -----------------------------------------------------------------------
+
+    private static final int ACC_PUBLIC_SYNTHETIC =
+        java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+    private static final int ACC_PUBLIC_STATIC_SYNTHETIC =
+        ACC_PUBLIC_SYNTHETIC | java.lang.classfile.ClassFile.ACC_STATIC;
+
+    private static java.lang.classfile.ClassModel parseAndRequireFields(
+        byte[] classBytes,
+        ClassHierarchyResolver resolver,
+        String... nameDescPairs
+    ) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassModel model = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff)).parse(classBytes);
+        java.util.Set<String> present = new java.util.HashSet<>();
+        for (java.lang.classfile.FieldModel fm : model.fields()) {
+            present.add(fm.fieldName().stringValue() + ":" + fm.fieldType().stringValue());
+        }
+        for (int i = 0; i + 1 < nameDescPairs.length; i += 2) {
+            String key = nameDescPairs[i] + ":" + nameDescPairs[i + 1];
+            if (!present.contains(key)) {
+                throw new IllegalArgumentException(
+                    "Missing required field " + model.thisClass().asInternalName() + "." + key);
+            }
+        }
+        return model;
+    }
+
+    private static void requireMethod(java.lang.classfile.ClassModel model, String name, String desc) {
+        for (java.lang.classfile.MethodModel mm : model.methods()) {
+            if (name.equals(mm.methodName().stringValue()) && desc.equals(mm.methodType().stringValue())) {
+                return;
+            }
+        }
+        throw new IllegalArgumentException(
+            "Missing required method " + model.thisClass().asInternalName() + "." + name + desc);
+    }
+
+    /** Injects {@code MarrowRegistryReset} onto {@code net.minecraft.core.MappedRegistry}. */
+    static byte[] patchMappedRegistry(byte[] classBytes, ClassHierarchyResolver resolver) {
+        java.lang.classfile.ClassModel model = parseAndRequireFields(
+            classBytes, resolver,
+            "byId", "Lit/unimi/dsi/fastutil/objects/ObjectList;",
+            "toId", "Lit/unimi/dsi/fastutil/objects/Reference2IntMap;",
+            "byLocation", "Ljava/util/Map;",
+            "byKey", "Ljava/util/Map;",
+            "byValue", "Ljava/util/Map;",
+            "registrationInfos", "Ljava/util/Map;",
+            "registryLifecycle", "Lcom/mojang/serialization/Lifecycle;",
+            "frozenTags", "Ljava/util/Map;",
+            "allTags", "Lnet/minecraft/core/MappedRegistry$TagSet;",
+            "componentLookup", "Lnet/minecraft/core/component/DataComponentLookup;",
+            "frozen", "Z",
+            "unregisteredIntrusiveHolders", "Ljava/util/Map;"
+        );
+        requireMethod(model, "refreshTagsInHolders", "()V");
+
+        var cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_MAPPED_REGISTRY);
+        var cdObjList = java.lang.constant.ClassDesc.ofInternalName("it/unimi/dsi/fastutil/objects/ObjectList");
+        var cdRef2Int = java.lang.constant.ClassDesc.ofInternalName("it/unimi/dsi/fastutil/objects/Reference2IntMap");
+        var cdMap = java.lang.constant.ConstantDescs.CD_Map;
+        var cdList = java.lang.constant.ConstantDescs.CD_List;
+        var cdCollection = java.lang.constant.ConstantDescs.CD_Collection;
+        var cdIterator = java.lang.constant.ClassDesc.ofInternalName("java/util/Iterator");
+        var cdIdentityMap = java.lang.constant.ClassDesc.ofInternalName("java/util/IdentityHashMap");
+        var cdLifecycle = java.lang.constant.ClassDesc.ofInternalName("com/mojang/serialization/Lifecycle");
+        var cdTagSet = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/core/MappedRegistry$TagSet");
+        var cdNamed = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/core/HolderSet$Named");
+        var cdCompLookup = java.lang.constant.ClassDesc.ofInternalName(
+            "net/minecraft/core/component/DataComponentLookup");
+        var cdSwap = java.lang.constant.ClassDesc.ofInternalName(REGISTRY_SWAP);
+        var mtdVoid = java.lang.constant.ConstantDescs.MTD_void;
+        var mtdBool = java.lang.constant.MethodTypeDesc.ofDescriptor("()Z");
+
+        List<ClassFileHooker.MethodSpec> methods = List.of(
+            new ClassFileHooker.MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$isIntrusive", "()Z", cb -> {
+                var isNull = cb.newLabel();
+                cb.aload(0);
+                cb.getfield(cdSelf, "unregisteredIntrusiveHolders", cdMap);
+                cb.ifnull(isNull);
+                cb.iconst_1();
+                cb.ireturn();
+                cb.labelBinding(isNull);
+                cb.iconst_0();
+                cb.ireturn();
+            }),
+            new ClassFileHooker.MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$isFrozen", "()Z", cb -> {
+                cb.aload(0);
+                cb.getfield(cdSelf, "frozen", java.lang.constant.ConstantDescs.CD_boolean);
+                cb.ireturn();
+            }),
+            new ClassFileHooker.MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$lifecycle", "()Ljava/lang/Object;", cb -> {
+                cb.aload(0);
+                cb.getfield(cdSelf, "registryLifecycle", cdLifecycle);
+                cb.areturn();
+            }),
+            new ClassFileHooker.MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$frozenTagKeys", "()Ljava/util/Set;", cb -> {
+                cb.aload(0);
+                cb.getfield(cdSelf, "frozenTags", cdMap);
+                cb.invokestatic(cdSwap, "copyIdentityKeySet",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_COPY_IDENTITY_KEY_SET));
+                cb.areturn();
+            }),
+            new ClassFileHooker.MethodSpec(
+                ACC_PUBLIC_SYNTHETIC, "marrow$captureBoundTags", "()Ljava/lang/Object;", cb -> {
+                    var unbound = cb.newLabel();
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "allTags", cdTagSet);
+                    cb.astore(1);
+                    cb.aload(1);
+                    cb.ifnull(unbound);
+                    cb.aload(1);
+                    cb.invokeinterface(cdTagSet, "isBound", mtdBool);
+                    cb.ifeq(unbound);
+                    cb.aload(1);
+                    cb.areturn();
+                    cb.labelBinding(unbound);
+                    cb.aconst_null();
+                    cb.areturn();
+                }),
+            new ClassFileHooker.MethodSpec(
+                ACC_PUBLIC_SYNTHETIC, "marrow$restoreBoundTags", "(Ljava/lang/Object;)V", cb -> {
+                    var done = cb.newLabel();
+                    cb.aload(1);
+                    cb.ifnull(done);
+                    cb.aload(0);
+                    cb.aload(1);
+                    cb.checkcast(cdTagSet);
+                    cb.putfield(cdSelf, "allTags", cdTagSet);
+                    cb.aload(0);
+                    cb.invokevirtual(cdSelf, "refreshTagsInHolders", mtdVoid);
+                    cb.labelBinding(done);
+                    cb.return_();
+                }),
+            new ClassFileHooker.MethodSpec(
+                ACC_PUBLIC_SYNTHETIC, "marrow$bindUnboundFrozenTagsToEmpty", "()V", cb -> {
+                    var loop = cb.newLabel();
+                    var done = cb.newLabel();
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "frozenTags", cdMap);
+                    cb.invokeinterface(cdMap, "values",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/util/Collection;"));
+                    cb.invokeinterface(cdCollection, "iterator",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/util/Iterator;"));
+                    cb.astore(1);
+                    cb.labelBinding(loop);
+                    cb.aload(1);
+                    cb.invokeinterface(cdIterator, "hasNext", mtdBool);
+                    cb.ifeq(done);
+                    cb.aload(1);
+                    cb.invokeinterface(cdIterator, "next",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Object;"));
+                    cb.checkcast(cdNamed);
+                    cb.astore(2);
+                    cb.aload(2);
+                    cb.invokevirtual(cdNamed, "isBound", mtdBool);
+                    cb.ifne(loop);
+                    cb.aload(2);
+                    cb.invokestatic(cdList, "of",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/util/List;"), true);
+                    cb.invokevirtual(cdNamed, "bind",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/util/List;)V"));
+                    cb.goto_(loop);
+                    cb.labelBinding(done);
+                    cb.return_();
+                }),
+            new ClassFileHooker.MethodSpec(
+                ACC_PUBLIC_SYNTHETIC, "marrow$rebuildComponentLookup", "()V", cb -> {
+                    cb.aload(0);
+                    cb.new_(cdCompLookup);
+                    cb.dup();
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "byId", cdObjList);
+                    cb.invokespecial(cdCompLookup, "<init>",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Iterable;)V"));
+                    cb.putfield(cdSelf, "componentLookup", cdCompLookup);
+                    cb.return_();
+                }),
+            new ClassFileHooker.MethodSpec(
+                ACC_PUBLIC_SYNTHETIC,
+                "marrow$revertAndUnfreeze",
+                "(IZLjava/lang/Object;Ljava/util/Set;)V",
+                cb -> {
+                    // Validate keepCount and truncate backing collections before clearing frozen state.
+                    cb.iload(1);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "byId", cdObjList);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "toId", cdRef2Int);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "byLocation", cdMap);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "byKey", cdMap);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "byValue", cdMap);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "registrationInfos", cdMap);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "frozenTags", cdMap);
+                    cb.aload(4);
+                    cb.invokestatic(cdSwap, "truncateRegistryBacking",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_TRUNCATE_REGISTRY_BACKING));
+
+                    cb.aload(0);
+                    cb.iconst_0();
+                    cb.putfield(cdSelf, "frozen", java.lang.constant.ConstantDescs.CD_boolean);
+                    cb.aload(0);
+                    cb.aconst_null();
+                    cb.putfield(cdSelf, "componentLookup", cdCompLookup);
+                    cb.aload(0);
+                    cb.invokestatic(cdTagSet, "unbound",
+                        java.lang.constant.MethodTypeDesc.of(cdTagSet), true);
+                    cb.putfield(cdSelf, "allTags", cdTagSet);
+
+                    var skipLc = cb.newLabel();
+                    cb.aload(3);
+                    cb.ifnull(skipLc);
+                    cb.aload(0);
+                    cb.aload(3);
+                    cb.checkcast(cdLifecycle);
+                    cb.putfield(cdSelf, "registryLifecycle", cdLifecycle);
+                    cb.labelBinding(skipLc);
+
+                    var nonIntrusive = cb.newLabel();
+                    var done = cb.newLabel();
+                    cb.iload(2);
+                    cb.ifeq(nonIntrusive);
+                    cb.aload(0);
+                    cb.new_(cdIdentityMap);
+                    cb.dup();
+                    cb.invokespecial(cdIdentityMap, "<init>", mtdVoid);
+                    cb.putfield(cdSelf, "unregisteredIntrusiveHolders", cdMap);
+                    cb.goto_(done);
+                    cb.labelBinding(nonIntrusive);
+                    cb.aload(0);
+                    cb.aconst_null();
+                    cb.putfield(cdSelf, "unregisteredIntrusiveHolders", cdMap);
+                    cb.labelBinding(done);
+                    cb.return_();
+                })
+        );
+        return ClassFileHooker.apply(
+            classBytes, List.of(), List.of(), List.of(IFACE_REGISTRY_RESET), methods,
+            ClassFileHooker.offlineResolver(resolver));
+    }
+
+    /** Injects {@code MarrowIdMapperReset} onto {@code net.minecraft.core.IdMapper}. */
+    static byte[] patchIdMapper(byte[] classBytes, ClassHierarchyResolver resolver) {
+        parseAndRequireFields(
+            classBytes, resolver,
+            "nextId", "I",
+            "tToId", "Lit/unimi/dsi/fastutil/objects/Reference2IntMap;",
+            "idToT", "Ljava/util/List;"
+        );
+        var cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_ID_MAPPER);
+        var cdList = java.lang.constant.ConstantDescs.CD_List;
+        var cdRef2Int = java.lang.constant.ClassDesc.ofInternalName("it/unimi/dsi/fastutil/objects/Reference2IntMap");
+        var cdSwap = java.lang.constant.ClassDesc.ofInternalName(REGISTRY_SWAP);
+        List<ClassFileHooker.MethodSpec> methods = List.of(
+            new ClassFileHooker.MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$backingSize", "()I", cb -> {
+                cb.aload(0);
+                cb.getfield(cdSelf, "idToT", cdList);
+                cb.invokeinterface(cdList, "size", java.lang.constant.MethodTypeDesc.ofDescriptor("()I"));
+                cb.ireturn();
+            }),
+            new ClassFileHooker.MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$truncate", "(I)V", cb -> {
+                cb.iload(1);
+                cb.aload(0);
+                cb.getfield(cdSelf, "idToT", cdList);
+                cb.aload(0);
+                cb.getfield(cdSelf, "tToId", cdRef2Int);
+                cb.invokestatic(cdSwap, "truncateIdMapperBacking",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_TRUNCATE_ID_MAPPER_BACKING));
+                cb.aload(0);
+                cb.iload(1);
+                cb.putfield(cdSelf, "nextId", java.lang.constant.ConstantDescs.CD_int);
+                cb.return_();
+            })
+        );
+        return ClassFileHooker.apply(
+            classBytes, List.of(), List.of(), List.of(IFACE_ID_MAPPER_RESET), methods,
+            ClassFileHooker.offlineResolver(resolver));
+    }
+
+    /** Injects {@code MarrowListReset} onto {@code net.minecraft.core.component.DataComponentInitializers}. */
+    static byte[] patchDataComponentInitializers(byte[] classBytes, ClassHierarchyResolver resolver) {
+        parseAndRequireFields(classBytes, resolver, "initializers", "Ljava/util/List;");
+        var cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_DATA_COMPONENT_INITIALIZERS);
+        var cdList = java.lang.constant.ConstantDescs.CD_List;
+        var cdSwap = java.lang.constant.ClassDesc.ofInternalName(REGISTRY_SWAP);
+        List<ClassFileHooker.MethodSpec> methods = List.of(
+            new ClassFileHooker.MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$size", "()I", cb -> {
+                cb.aload(0);
+                cb.getfield(cdSelf, "initializers", cdList);
+                cb.invokeinterface(cdList, "size", java.lang.constant.MethodTypeDesc.ofDescriptor("()I"));
+                cb.ireturn();
+            }),
+            new ClassFileHooker.MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$truncate", "(I)V", cb -> {
+                cb.aload(0);
+                cb.getfield(cdSelf, "initializers", cdList);
+                cb.iload(1);
+                cb.invokestatic(cdSwap, "truncateList",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_TRUNCATE_LIST));
+                cb.return_();
+            })
+        );
+        return ClassFileHooker.apply(
+            classBytes, List.of(), List.of(), List.of(IFACE_LIST_RESET), methods,
+            ClassFileHooker.offlineResolver(resolver));
+    }
+
+    /** Injects {@code MarrowStatTypeReset} onto {@code net.minecraft.stats.StatType}. */
+    static byte[] patchStatType(byte[] classBytes, ClassHierarchyResolver resolver) {
+        parseAndRequireFields(
+            classBytes, resolver,
+            "registry", "Lnet/minecraft/core/Registry;",
+            "map", "Ljava/util/Map;"
+        );
+        var cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_STAT_TYPE);
+        var cdReg = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/core/Registry");
+        var cdMap = java.lang.constant.ConstantDescs.CD_Map;
+        var cdSwap = java.lang.constant.ClassDesc.ofInternalName(REGISTRY_SWAP);
+        List<ClassFileHooker.MethodSpec> methods = List.of(
+            new ClassFileHooker.MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$pruneUnregistered", "()I", cb -> {
+                cb.aload(0);
+                cb.getfield(cdSelf, "registry", cdReg);
+                cb.aload(0);
+                cb.getfield(cdSelf, "map", cdMap);
+                cb.invokestatic(cdSwap, "pruneStatTypeMap",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_PRUNE_STAT_TYPE_MAP));
+                cb.ireturn();
+            })
+        );
+        return ClassFileHooker.apply(
+            classBytes, List.of(), List.of(), List.of(IFACE_STAT_TYPE_RESET), methods,
+            ClassFileHooker.offlineResolver(resolver));
+    }
+
+    /**
+     * Adds {@code marrow$clearCachedParameters()} to {@code CreativeModeTabs} and registers it
+     * with {@code MarrowCreativeReset} at the end of {@code <clinit>}.
+     */
+    static byte[] patchCreativeModeTabs(byte[] classBytes, ClassHierarchyResolver resolver) {
+        java.lang.classfile.ClassModel model = parseAndRequireFields(
+            classBytes, resolver,
+            "CACHED_PARAMETERS", "Lnet/minecraft/world/item/CreativeModeTab$ItemDisplayParameters;"
+        );
+        requireMethod(model, "<clinit>", "()V");
+        var cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_CREATIVE_MODE_TABS);
+        var cdParams = java.lang.constant.ClassDesc.ofInternalName(
+            "net/minecraft/world/item/CreativeModeTab$ItemDisplayParameters");
+        return patchStaticResetter(
+            classBytes,
+            cdSelf,
+            "marrow$clearCachedParameters",
+            "registerTabsResetter",
+            cb -> {
+                cb.aconst_null();
+                cb.putstatic(cdSelf, "CACHED_PARAMETERS", cdParams);
+                cb.return_();
+            },
+            resolver
+        );
+    }
+
+    /**
+     * Adds {@code marrow$resetStaticState()} to client-only {@code CreativeModeInventoryScreen}
+     * (resetting {@code selectedTab} to {@code CreativeModeTabs.getDefaultTab()} and clearing
+     * {@code CONTAINER}) and registers it with {@code MarrowCreativeReset} at the end of
+     * {@code <clinit>}.
+     */
+    static byte[] patchCreativeModeInventoryScreen(byte[] classBytes, ClassHierarchyResolver resolver) {
+        java.lang.classfile.ClassModel model = parseAndRequireFields(
+            classBytes, resolver,
+            "selectedTab", "Lnet/minecraft/world/item/CreativeModeTab;",
+            "CONTAINER", "Lnet/minecraft/world/SimpleContainer;"
+        );
+        requireMethod(model, "<clinit>", "()V");
+        var cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_CREATIVE_SCREEN);
+        var cdTabs = java.lang.constant.ClassDesc.ofInternalName(CLS_CREATIVE_MODE_TABS);
+        var cdTab = java.lang.constant.ClassDesc.ofInternalName(CLS_CREATIVE_MODE_TAB);
+        var cdContainer = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/SimpleContainer");
+        return patchStaticResetter(
+            classBytes,
+            cdSelf,
+            "marrow$resetStaticState",
+            "registerScreenResetter",
+            cb -> {
+                cb.invokestatic(cdTabs, "getDefaultTab", java.lang.constant.MethodTypeDesc.of(cdTab));
+                cb.putstatic(cdSelf, "selectedTab", cdTab);
+                cb.getstatic(cdSelf, "CONTAINER", cdContainer);
+                cb.invokevirtual(cdContainer, "clearContent", java.lang.constant.ConstantDescs.MTD_void);
+                cb.return_();
+            },
+            resolver
+        );
+    }
+
+    private static byte[] patchStaticResetter(
+        byte[] classBytes,
+        java.lang.constant.ClassDesc cdOwner,
+        String resetMethodName,
+        String registerMethodName,
+        java.util.function.Consumer<java.lang.classfile.CodeBuilder> body,
+        ClassHierarchyResolver resolver
+    ) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        byte[] withMethod = ClassFileHooker.apply(
+            classBytes,
+            List.of(),
+            List.of(),
+            List.of(),
+            List.of(new ClassFileHooker.MethodSpec(ACC_PUBLIC_STATIC_SYNTHETIC, resetMethodName, "()V", body)),
+            eff
+        );
+        if (withMethod == null) {
+            return null;
+        }
+        var mtdVoid = java.lang.constant.ConstantDescs.MTD_void;
+        var bsm = java.lang.constant.MethodHandleDesc.ofMethod(
+            java.lang.constant.DirectMethodHandleDesc.Kind.STATIC,
+            java.lang.constant.ClassDesc.ofInternalName("java/lang/invoke/LambdaMetafactory"),
+            "metafactory",
+            java.lang.constant.MethodTypeDesc.ofDescriptor(
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                    + "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"
+                    + "Ljava/lang/invoke/CallSite;")
+        );
+        var impl = java.lang.constant.MethodHandleDesc.ofMethod(
+            java.lang.constant.DirectMethodHandleDesc.Kind.STATIC,
+            cdOwner,
+            resetMethodName,
+            mtdVoid
+        );
+        var indy = java.lang.constant.DynamicCallSiteDesc.of(
+            bsm,
+            "run",
+            java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Runnable;"),
+            mtdVoid,
+            impl,
+            mtdVoid
+        );
+        var cdReset = java.lang.constant.ClassDesc.ofInternalName(CREATIVE_RESET);
+        var mtdReg = java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Runnable;)V");
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(withMethod);
+        java.lang.classfile.CodeTransform append = (cb, el) -> {
+            if (el instanceof java.lang.classfile.instruction.ReturnInstruction) {
+                cb.invokedynamic(indy);
+                cb.invokestatic(cdReset, registerMethodName, mtdReg);
+            }
+            cb.with(el);
+        };
+        return cf.transformClass(model, java.lang.classfile.ClassTransform.transformingMethodBodies(
+            mm -> "<clinit>".equals(mm.methodName().stringValue()) && "()V".equals(mm.methodType().stringValue()),
+            append));
     }
 }

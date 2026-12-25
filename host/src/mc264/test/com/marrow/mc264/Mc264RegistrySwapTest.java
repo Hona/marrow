@@ -1,0 +1,1587 @@
+package com.marrow.mc264;
+
+import com.marrow.bridge.MarrowCreativeReset;
+import com.marrow.bridge.MarrowIdMapperReset;
+import com.marrow.bridge.MarrowListReset;
+import com.marrow.bridge.MarrowRegistryReset;
+import com.marrow.bridge.MarrowStatTypeReset;
+import com.marrow.hostcore.ClassFileHooker;
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.ItemDef88;
+import com.marrow.hostcore.Mc264Hooks;
+import com.marrow.hostcore.McntDefs;
+import com.marrow.hostcore.Msh2ShapeReader;
+import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.Xxh64;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.classfile.ClassHierarchyResolver;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
+import java.util.zip.CRC32;
+import net.minecraft.SharedConstants;
+import net.minecraft.client.core.registries.BuiltInClientRegistries;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.Registry;
+import net.minecraft.core.component.DataComponentInitializers;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.data.registries.VanillaRegistries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.stats.Stats;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.TagKey;
+import net.minecraft.tags.TagLoader;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.CreativeModeTabs;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.shapes.VoxelShape;
+
+/**
+ * Direct-typed Minecraft {@code 26.4.1} integration tests for {@link Mc264RegistrySwap} and
+ * {@link Mc264ClientRegistrySwap} running under the real {@code -javaagent:marrow-agent-core.jar}
+ * {@code premain} transformer (without launching the Minecraft game client).
+ *
+ * <p>Skips cleanly when {@code MARROW_MC264_CP} is a compile-only classpath without Minecraft's
+ * runtime dependencies (matching {@link Mc264StackSerializerTest}). Pass the full runtime library
+ * classpath via {@code MARROW_MC264_RUNTIME_CP} to execute {@link Bootstrap}.
+ */
+public final class Mc264RegistrySwapTest {
+    private static final String CHILD_FLAG = "--agent-child";
+    private static final String[] REQUIRED_RUNTIME_RESOURCES = {
+        "org/slf4j/LoggerFactory.class",
+        "com/mojang/logging/LogUtils.class",
+        "org/apache/logging/log4j/LogManager.class",
+        "org/apache/commons/lang3/StringUtils.class",
+        "com/mojang/authlib/GameProfile.class"
+    };
+
+    private Mc264RegistrySwapTest() {}
+
+    private static boolean hasBootstrapRuntimeDeps() {
+        ClassLoader cl = Mc264RegistrySwapTest.class.getClassLoader();
+        for (String res : REQUIRED_RUNTIME_RESOURCES) {
+            if (cl.getResource(res) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Path findAgentJar() {
+        Path direct = Path.of("host", "build", "marrow-agent-core.jar");
+        if (Files.isRegularFile(direct)) {
+            return direct.toAbsolutePath();
+        }
+        String cp = System.getProperty("java.class.path", "");
+        for (String entry : cp.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+            if (entry.endsWith("marrow-agent-core.jar")) {
+                Path p = Path.of(entry);
+                if (Files.isRegularFile(p)) {
+                    return p.toAbsolutePath();
+                }
+            }
+        }
+        return null;
+    }
+
+    public static void main(String[] args) throws Exception {
+        boolean isChild = args.length > 0 && CHILD_FLAG.equals(args[0]);
+        if (!hasBootstrapRuntimeDeps()) {
+            System.out.println(
+                "[Mc264RegistrySwapTest] SKIPPED: compile-only MARROW_MC264_CP "
+                    + "(set MARROW_MC264_RUNTIME_CP for Bootstrap)"
+            );
+            return;
+        }
+        if (isChild) {
+            int passed = Runner.runAll();
+            System.out.println("[Mc264RegistrySwapTest] PASS (" + passed + " checks)");
+            return;
+        }
+        Path agentJar = findAgentJar();
+        if (agentJar == null) {
+            throw new IllegalStateException("marrow-agent-core.jar not found for -javaagent test run");
+        }
+        boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        Path javaBinDir = Path.of(System.getProperty("java.home"), "bin");
+        Path javaBin = javaBinDir.resolve(isWin ? "java.exe" : "java");
+        if (isWin) {
+            Path javaw = javaBinDir.resolve("javaw.exe");
+            if (Files.isRegularFile(javaw)) {
+                javaBin = javaw;
+            }
+        }
+        Path tmpGameDir = Files.createTempDirectory("marrow-reg-swap-test-");
+        Path childLog = tmpGameDir.resolve("child.log");
+        try {
+            List<String> cmd = new ArrayList<>();
+            cmd.add(javaBin.toString());
+            cmd.add("--enable-native-access=ALL-UNNAMED");
+            cmd.add("-ea");
+            cmd.add("-Dmarrow.mc=26.4.1");
+            cmd.add("-Dmarrow.headless=true");
+            cmd.add("-Dmarrow.agent=false");
+            cmd.add("-Dmarrow.server=false");
+            cmd.add("-Dmarrow.metal=false");
+            cmd.add("-Dmarrow.gamedir=" + tmpGameDir.toAbsolutePath());
+            cmd.add("-javaagent:" + agentJar);
+            String rawCp = System.getProperty("java.class.path", "");
+            List<String> absCp = new ArrayList<>();
+            for (String entry : rawCp.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+                if (!entry.isEmpty()) {
+                    absCp.add(Path.of(entry).toAbsolutePath().toString());
+                }
+            }
+            cmd.add("-cp");
+            cmd.add(String.join(File.pathSeparator, absCp));
+            cmd.add(Mc264RegistrySwapTest.class.getName());
+            cmd.add(CHILD_FLAG);
+
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.directory(tmpGameDir.toFile());
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(childLog.toFile());
+            pb.environment().put("ALSOFT_DRIVERS", "null");
+            Process proc = pb.start();
+            boolean finished = proc.waitFor(180, TimeUnit.SECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                proc.waitFor(10, TimeUnit.SECONDS);
+                String partial = Files.isRegularFile(childLog)
+                    ? Files.readString(childLog, StandardCharsets.UTF_8) : "";
+                throw new AssertionError("Mc264RegistrySwapTest child JVM timed out. Output:\n" + partial);
+            }
+            String output = Files.isRegularFile(childLog)
+                ? Files.readString(childLog, StandardCharsets.UTF_8) : "";
+            int exit = proc.exitValue();
+            if (exit != 0) {
+                throw new AssertionError(
+                    "Mc264RegistrySwapTest child JVM exited with " + exit + ". Output:\n" + output);
+            }
+            for (String line : output.split("\\R")) {
+                int idx = line.indexOf("[Mc264RegistrySwapTest]");
+                if (idx >= 0) {
+                    System.out.println(line.substring(idx));
+                }
+            }
+            if (!output.contains("[Mc264RegistrySwapTest] PASS (")) {
+                throw new AssertionError("Missing PASS marker in child JVM output:\n" + output);
+            }
+        } finally {
+            deleteTree(tmpGameDir);
+        }
+    }
+
+    private static void deleteTree(Path root) {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(root)) {
+            for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        } catch (IOException ignored) {
+            // Best-effort temp cleanup.
+        }
+    }
+
+    /** Isolated holder so {@code main} can skip before verifying or initializing Minecraft classes. */
+    private static final class Runner {
+        private static int checks;
+
+        private Runner() {}
+
+        private static void check(boolean cond, String msg) {
+            checks++;
+            if (!cond) {
+                throw new AssertionError("FAIL: " + msg);
+            }
+        }
+
+        private static void checkEq(Object expected, Object actual, String msg) {
+            checks++;
+            if (!Objects.equals(expected, actual)) {
+                throw new AssertionError("FAIL: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
+            }
+        }
+
+        static int runAll() throws Exception {
+            testFullClasspathVerify();
+            testCanonicalContentHash();
+
+            Mc264Adapter adapter = Mc264Adapter.active();
+            check(adapter != null, "HostCoreAgent installed active Mc264Adapter");
+            HostCoreRuntime runtime = adapter.runtime();
+
+            // 1. Bootstrap shared registries, then client registries (BuiltinRegistryBuilder.bootStrap runs twice).
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+
+            check(Mc264RegistrySwap.isInstrumented(), "shared registries carry premain reset interfaces");
+            check(Stats.BLOCK_MINED instanceof MarrowStatTypeReset, "StatType implements MarrowStatTypeReset");
+            check(MarrowCreativeReset.hasTabsResetter(), "CreativeModeTabs registered static resetter");
+
+            Mc264RegistrySwap.VanillaSnapshot snap = Mc264RegistrySwap.vanillaSnapshot();
+            check(snap != null, "vanilla snapshot captured before first freeze");
+            check(snap.block().intrusive(), "BLOCK snapshot is intrusive");
+            check(snap.item().intrusive(), "ITEM snapshot is intrusive");
+            check(snap.entityType().intrusive(), "ENTITY_TYPE snapshot is intrusive");
+            check(!snap.mobEffect().intrusive(), "MOB_EFFECT snapshot is non-intrusive");
+            check(!snap.soundEvent().intrusive(), "SOUND_EVENT snapshot is non-intrusive");
+            check(!snap.particleType().intrusive(), "PARTICLE_TYPE snapshot is non-intrusive");
+            check(!snap.creativeModeTab().intrusive(), "CREATIVE_MODE_TAB snapshot is non-intrusive");
+            check(Mc264RegistrySwap.captureVanillaSnapshotOnce() == snap,
+                "captureVanillaSnapshotOnce is idempotent");
+
+            // Second BuiltinRegistryBuilder.bootStrap() call (client registries).
+            BuiltInClientRegistries.bootStrap();
+            check(Mc264RegistrySwap.vanillaSnapshot() == snap,
+                "client bootStrap does not overwrite shared vanilla snapshot");
+            Mc264RegistrySwap.RegistrySnapshot erSnap = Mc264ClientRegistrySwap.vanillaEntityRendererSnapshot();
+            check(erSnap != null, "ENTITY_RENDERER vanilla snapshot captured");
+            check(!erSnap.intrusive(), "ENTITY_RENDERER snapshot is non-intrusive");
+            Mc264RegistrySwap.RegistrySnapshot ppSnap = Mc264ClientRegistrySwap.vanillaParticleProviderSnapshot();
+            check(ppSnap != null, "PARTICLE_PROVIDER vanilla snapshot captured");
+            check(!ppSnap.intrusive(), "PARTICLE_PROVIDER snapshot is non-intrusive");
+
+            // Initialize CreativeModeInventoryScreen to verify its <clinit> registers the screen resetter.
+            Class.forName(
+                "net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen",
+                true,
+                Runner.class.getClassLoader()
+            );
+            check(MarrowCreativeReset.hasScreenResetter(),
+                "CreativeModeInventoryScreen registered static resetter");
+            check(MarrowCreativeReset.resetScreenState(), "resetScreenState executes cleanly");
+
+            int vBlocks = BuiltInRegistries.BLOCK.size();
+            int vItems = BuiltInRegistries.ITEM.size();
+            int vEntities = BuiltInRegistries.ENTITY_TYPE.size();
+            int vSounds = BuiltInRegistries.SOUND_EVENT.size();
+            int vTabs = BuiltInRegistries.CREATIVE_MODE_TAB.size();
+            int vRenderers = BuiltInClientRegistries.ENTITY_RENDERER.size();
+            int vStates = Block.BLOCK_STATE_REGISTRY.size();
+            int vDci = ((MarrowListReset) (Object) BuiltInRegistries.DATA_COMPONENT_INITIALIZERS).marrow$size();
+            int vByBlock = Item.BY_BLOCK.size();
+            int vEffects = BuiltInRegistries.MOB_EFFECT.size();
+            int vParticles = BuiltInRegistries.PARTICLE_TYPE.size();
+            int vPartProviders = BuiltInClientRegistries.PARTICLE_PROVIDER.size();
+            checkEq(vEffects, snap.mobEffect().count(), "vanilla MOB_EFFECT count");
+            checkEq(vParticles, snap.particleType().count(), "vanilla PARTICLE_TYPE count");
+            checkEq(vPartProviders, ppSnap.count(), "vanilla PARTICLE_PROVIDER count");
+
+            checkEq(vBlocks, snap.block().count(), "vanilla BLOCK count");
+            checkEq(vItems, snap.item().count(), "vanilla ITEM count");
+            checkEq(vEntities, snap.entityType().count(), "vanilla ENTITY_TYPE count");
+            checkEq(vSounds, snap.soundEvent().count(), "vanilla SOUND_EVENT count");
+            checkEq(vTabs, snap.creativeModeTab().count(), "vanilla CREATIVE_MODE_TAB count");
+            checkEq(vRenderers, erSnap.count(), "vanilla ENTITY_RENDERER count");
+            checkEq(vStates, snap.blockStateCount(), "vanilla BLOCK_STATE_REGISTRY count");
+            checkEq(vDci, snap.dataComponentInitializerCount(), "vanilla DATA_COMPONENT_INITIALIZERS count");
+            checkEq(vByBlock, snap.byBlockKeys().size(), "vanilla Item.BY_BLOCK count");
+            checkEq(0L, Mc264RegistrySwap.computeRegistryIdDigest(), "vanilla registry_id_digest is 0");
+            check(!Mc264RegistrySwap.isAppendModeDirty(), "appendModeDirty starts false");
+
+            // Check palette-bit boundary helper directly.
+            check(!Mc264RegistrySwap.crossesPaletteBitBoundary(32767, 32768), "32767 -> 32768 stays 15 bits");
+            check(Mc264RegistrySwap.crossesPaletteBitBoundary(32768, 32769), "32768 -> 32769 crosses to 16 bits");
+
+            // Build Pack A and Pack B with IDENTICAL table sizes to catch any .size()-only cache bug.
+            byte[] packA = new McntBuilder()
+                .block("packa:smelter", McntDefs.STATE_FACING | McntDefs.STATE_LIT) // 4 * 2 = 8 states
+                .block("packa:crate", 0)                                            // 1 state
+                .blockItem("packa:smelter", 0, 0)
+                .plainItem("packa:ingot", 64, 0)
+                .toolItem("packa:pickaxe", 250, 2, 8.0f, 0)                         // delayedComponent(TOOL)
+                .entity("packa:drone")
+                .sound("packa:hum", 0.0f, 0)
+                .tab("packa:main", "Pack A", 2, 0)
+                .build();
+
+            byte[] packB = new McntBuilder()
+                .block("packb:kiln", McntDefs.STATE_FACING | McntDefs.STATE_LIT)    // same 8 states
+                .block("packb:barrel", 0)                                           // same 1 state
+                .blockItem("packb:kiln", 0, 0)
+                .plainItem("packb:gear", 64, 0)
+                .toolItem("packb:pickaxe", 400, 3, 10.0f, 0)                        // delayedComponent(TOOL)
+                .entity("packb:bot")
+                .sound("packb:beep", 16.0f, McntDefs.SOUND_FLAG_FIXED_RANGE)
+                .tab("packb:main", "Pack B", 2, 0)
+                .build();
+
+            HolderLookup.Provider worldLookup = VanillaRegistries.createWorldLookup();
+            HolderLookup.Provider reloadableLookup = VanillaRegistries.createReloadableLookup(worldLookup);
+            // Omit optional PAINTING_VARIANT and INSTRUMENT whose synthetic VanillaRegistries holders lack bound tags.
+            HolderLookup.Provider tabLookup = HolderLookup.Provider.create(
+                reloadableLookup.listRegistries().filter(
+                    r -> !r.key().equals(Registries.PAINTING_VARIANT) && !r.key().equals(Registries.INSTRUMENT)));
+
+            // 2. vanilla -> Pack A
+            long epoch0 = runtime.packEpoch();
+            runtime.loadContentDefs(packA);
+            Mc264RegistrySwap.FullRebuildResult resA = Mc264ClientRegistrySwap.fullRebuild(adapter);
+            checkEq(8, resA.registeredCount(), "Pack A registered 8 entries");
+            check(resA.registryIdDigest() != 0L, "Pack A digest non-zero");
+            check(resA.packEpoch() > epoch0, "Pack A bumped packEpoch");
+            check(!Mc264RegistrySwap.isAppendModeDirty(), "fullRebuild keeps appendModeDirty false");
+            long digestA = resA.registryIdDigest();
+
+            checkEq(vBlocks + 2, BuiltInRegistries.BLOCK.size(), "Pack A BLOCK size");
+            checkEq(vStates + 9, Block.BLOCK_STATE_REGISTRY.size(), "Pack A BLOCK_STATE_REGISTRY size");
+            checkEq(vItems + 3, BuiltInRegistries.ITEM.size(), "Pack A ITEM size");
+            checkEq(vDci + 3, ((MarrowListReset) (Object) BuiltInRegistries.DATA_COMPONENT_INITIALIZERS).marrow$size(),
+                "Pack A DCI size");
+            checkEq(vByBlock + 1, Item.BY_BLOCK.size(), "Pack A BY_BLOCK size");
+            checkEq(vEntities + 1, BuiltInRegistries.ENTITY_TYPE.size(), "Pack A ENTITY_TYPE size");
+            checkEq(vSounds + 1, BuiltInRegistries.SOUND_EVENT.size(), "Pack A SOUND_EVENT size");
+            checkEq(vTabs + 1, BuiltInRegistries.CREATIVE_MODE_TAB.size(), "Pack A CREATIVE_MODE_TAB size");
+            checkEq(vRenderers + 1, BuiltInClientRegistries.ENTITY_RENDERER.size(), "Pack A ENTITY_RENDERER size");
+            check(BuiltInClientRegistries.ENTITY_RENDERER.containsKey(Identifier.parse("packa:drone")),
+                "Pack A drone renderer registered");
+            check(((MarrowRegistryReset) (Object) BuiltInRegistries.BLOCK).marrow$isFrozen(),
+                "BLOCK frozen after fullRebuild");
+            check(((MarrowRegistryReset) (Object) BuiltInRegistries.SOUND_EVENT).marrow$isFrozen(),
+                "SOUND_EVENT frozen after fullRebuild");
+            check(((MarrowRegistryReset) (Object) BuiltInClientRegistries.ENTITY_RENDERER).marrow$isFrozen(),
+                "ENTITY_RENDERER frozen after fullRebuild");
+
+            Block smelterA = BuiltInRegistries.BLOCK.getValue(Identifier.parse("packa:smelter"));
+            Item ingotA = BuiltInRegistries.ITEM.getValue(Identifier.parse("packa:ingot"));
+            Item pickaxeA = BuiltInRegistries.ITEM.getValue(Identifier.parse("packa:pickaxe"));
+            EntityType<?> droneA = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse("packa:drone"));
+            SoundEvent humA = BuiltInRegistries.SOUND_EVENT.getValue(Identifier.parse("packa:hum"));
+            BlockState smelterAState = smelterA.defaultBlockState();
+            int smelterAId = BuiltInRegistries.BLOCK.getId(smelterA);
+            int smelterAStateId = Block.BLOCK_STATE_REGISTRY.getId(smelterAState);
+            int pickaxeAId = BuiltInRegistries.ITEM.getId(pickaxeA);
+            int droneAId = BuiltInRegistries.ENTITY_TYPE.getId(droneA);
+            int humAId = BuiltInRegistries.SOUND_EVENT.getId(humA);
+
+            // Confirm fullRebuild did NOT prematurely bind Item.components().
+            boolean unboundBeforeApply = false;
+            try {
+                pickaxeA.components();
+            } catch (NullPointerException expected) {
+                unboundBeforeApply = true;
+            }
+            check(unboundBeforeApply, "fullRebuild leaves new Item.components() unbound until component sync");
+
+            // Simulate RegistryDataCollector.updateComponents / ReloadableServerResources.
+            applyAllPendingComponents(reloadableLookup);
+            check(pickaxeA.components().get(DataComponents.TOOL) != null,
+                "Pack A delayedComponent(TOOL) bound on packa:pickaxe");
+
+            // Warm adapter caches, StatType caches, and CreativeModeTabs.CACHED_PARAMETERS.
+            check(adapter.resolveItemByHash(Xxh64.hash("packa:ingot")) == ingotA, "Pack A item cache hit");
+            check(adapter.resolveSoundByHash(Xxh64.hash("packa:hum")) == humA, "Pack A sound cache hit");
+            Stats.BLOCK_MINED.get(Blocks.STONE);
+            Stats.BLOCK_MINED.get(smelterA);
+            Stats.ITEM_USED.get(pickaxeA);
+            Stats.ENTITY_KILLED.get(droneA);
+            check(Stats.BLOCK_MINED.contains(smelterA), "StatType cached smelterA");
+            check(CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup),
+                "CreativeModeTabs builds Pack A tabs");
+            check(!CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup),
+                "CreativeModeTabs caches parameters on repeat call");
+
+            // 3. Pack A -> Pack B (identical registry sizes!)
+            runtime.loadContentDefs(packB);
+            Mc264RegistrySwap.FullRebuildResult resB = Mc264ClientRegistrySwap.fullRebuild(adapter);
+            checkEq(8, resB.registeredCount(), "Pack B registered 8 entries");
+            check(resB.registryIdDigest() != 0L && resB.registryIdDigest() != digestA,
+                "Pack B digest differs from Pack A");
+            check(resB.packEpoch() > resA.packEpoch(), "Pack B bumped packEpoch");
+            checkEq(3, resB.prunedStats(), "Pack A stats pruned (block + item + entity)");
+            check(!Stats.BLOCK_MINED.contains(smelterA), "smelterA pruned from BLOCK_MINED");
+            check(!Stats.ITEM_USED.contains(pickaxeA), "pickaxeA pruned from ITEM_USED");
+            check(!Stats.ENTITY_KILLED.contains(droneA), "droneA pruned from ENTITY_KILLED");
+            check(Stats.BLOCK_MINED.contains(Blocks.STONE), "vanilla STONE stat retained");
+
+            check(!BuiltInRegistries.BLOCK.containsKey(Identifier.parse("packa:smelter")), "packa:smelter removed");
+            check(!BuiltInRegistries.ITEM.containsKey(Identifier.parse("packa:pickaxe")), "packa:pickaxe removed");
+            check(!BuiltInRegistries.ENTITY_TYPE.containsKey(Identifier.parse("packa:drone")), "packa:drone removed");
+            check(!BuiltInRegistries.SOUND_EVENT.containsKey(Identifier.parse("packa:hum")), "packa:hum removed");
+            check(!BuiltInRegistries.CREATIVE_MODE_TAB.containsKey(Identifier.parse("packa:main")),
+                "packa:main tab removed");
+            check(!BuiltInClientRegistries.ENTITY_RENDERER.containsKey(Identifier.parse("packa:drone")),
+                "packa:drone renderer removed");
+            check(BuiltInClientRegistries.ENTITY_RENDERER.containsKey(Identifier.parse("packb:bot")),
+                "packb:bot renderer registered");
+            check(!Item.BY_BLOCK.containsKey(smelterA), "smelterA removed from Item.BY_BLOCK");
+            checkEq(-1, Block.BLOCK_STATE_REGISTRY.getId(smelterAState),
+                "old smelterA BlockState removed from BLOCK_STATE_REGISTRY");
+            check(BuiltInRegistries.BLOCK.getResourceKey(smelterA).isEmpty(),
+                "old smelterA identity removed from BLOCK.byValue");
+            checkEq(vDci + 3, ((MarrowListReset) (Object) BuiltInRegistries.DATA_COMPONENT_INITIALIZERS).marrow$size(),
+                "Pack B DCI truncated and repopulated without accumulating Pack A");
+
+            // Same-size cache invalidation proof (packEpoch-keyed, not .size()-keyed).
+            Item gearB = BuiltInRegistries.ITEM.getValue(Identifier.parse("packb:gear"));
+            SoundEvent beepB = BuiltInRegistries.SOUND_EVENT.getValue(Identifier.parse("packb:beep"));
+            check(adapter.resolveItemByHash(Xxh64.hash("packa:ingot")) == null,
+                "stale packa:ingot evicted despite identical ITEM.size()");
+            check(adapter.resolveItemByHash(Xxh64.hash("packb:gear")) == gearB,
+                "packb:gear resolved despite identical ITEM.size()");
+            check(adapter.resolveSoundByHash(Xxh64.hash("packa:hum")) == null,
+                "stale packa:hum evicted despite identical SOUND_EVENT.size()");
+            check(adapter.resolveSoundByHash(Xxh64.hash("packb:beep")) == beepB,
+                "packb:beep resolved despite identical SOUND_EVENT.size()");
+
+            // DATA_COMPONENT_INITIALIZERS.build must NOT crash on removed Pack A items.
+            applyAllPendingComponents(reloadableLookup);
+            Item pickaxeB = BuiltInRegistries.ITEM.getValue(Identifier.parse("packb:pickaxe"));
+            check(pickaxeB.components().get(DataComponents.TOOL) != null,
+                "Pack B delayedComponent(TOOL) bound cleanly after removing Pack A");
+            check(CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup),
+                "CreativeModeTabs.CACHED_PARAMETERS was cleared on fullRebuild");
+
+            // 4. Pack B -> vanilla (0 mod entries, exact original sizes & digest 0)
+            runtime.clearContentDefs();
+            Mc264RegistrySwap.FullRebuildResult resV = Mc264ClientRegistrySwap.fullRebuild(adapter);
+            checkEq(0, resV.registeredCount(), "vanilla rebuild registered 0 entries");
+            checkEq(0L, resV.registryIdDigest(), "vanilla rebuild digest is 0");
+            assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
+                "after Pack B -> vanilla");
+            applyAllPendingComponents(reloadableLookup);
+
+            // 5. vanilla -> Pack A (exact identical registry_id_digest and numeric IDs!)
+            runtime.loadContentDefs(packA);
+            Mc264RegistrySwap.FullRebuildResult resA2 = Mc264ClientRegistrySwap.fullRebuild(adapter);
+            checkEq(digestA, resA2.registryIdDigest(), "Pack A rebuild produces identical registry_id_digest");
+            MarrowBlock smelterA2 = (MarrowBlock) BuiltInRegistries.BLOCK.getValue(Identifier.parse("packa:smelter"));
+            MarrowBlock crateA2 = (MarrowBlock) BuiltInRegistries.BLOCK.getValue(Identifier.parse("packa:crate"));
+            Item pickaxeA2 = BuiltInRegistries.ITEM.getValue(Identifier.parse("packa:pickaxe"));
+            EntityType<?> droneA2 = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse("packa:drone"));
+            SoundEvent humA2 = BuiltInRegistries.SOUND_EVENT.getValue(Identifier.parse("packa:hum"));
+            check(smelterA2 != smelterA, "Pack A rebuild creates fresh Block instance");
+            checkEq(smelterAId, BuiltInRegistries.BLOCK.getId(smelterA2), "smelter numeric ID matches");
+            checkEq(smelterAStateId, Block.BLOCK_STATE_REGISTRY.getId(smelterA2.defaultBlockState()),
+                "smelter default BlockState ID matches");
+            checkEq(pickaxeAId, BuiltInRegistries.ITEM.getId(pickaxeA2), "pickaxe numeric ID matches");
+            checkEq(droneAId, BuiltInRegistries.ENTITY_TYPE.getId(droneA2), "drone numeric ID matches");
+            checkEq(humAId, BuiltInRegistries.SOUND_EVENT.getId(humA2), "hum numeric ID matches");
+            int droneRendererId = BuiltInClientRegistries.ENTITY_RENDERER.getId(
+                BuiltInClientRegistries.ENTITY_RENDERER.getValue(Identifier.parse("packa:drone")));
+
+            // Record every Pack A BlockState ID and wireDefId before appendContent.
+            int smelterWireDef = smelterA2.wireDefId();
+            int crateWireDef = crateA2.wireDefId();
+            List<BlockState> smelterStates = smelterA2.getStateDefinition().getPossibleStates();
+            int[] smelterStateIds = new int[smelterStates.size()];
+            for (int i = 0; i < smelterStates.size(); i++) {
+                smelterStateIds[i] = Block.BLOCK_STATE_REGISTRY.getId(smelterStates.get(i));
+            }
+            int crateStateId = Block.BLOCK_STATE_REGISTRY.getId(crateA2.defaultBlockState());
+
+            // Bind live tags (both a vanilla tag and a custom datapack tag) and components.
+            applyAllPendingComponents(reloadableLookup);
+            TagKey<Block> customTag = TagKey.create(Registries.BLOCK, Identifier.parse("packa:machines"));
+            Holder<Block> stoneHolder = BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.STONE);
+            Holder<Block> smelterHolder = BuiltInRegistries.BLOCK.wrapAsHolder(smelterA2);
+            BuiltInRegistries.BLOCK.prepareTagReload(new TagLoader.LoadResult<>(
+                Registries.BLOCK,
+                Map.of(
+                    BlockTags.MINEABLE_WITH_PICKAXE, List.of(stoneHolder, smelterHolder),
+                    customTag, List.of(smelterHolder)
+                )
+            )).apply();
+            check(smelterHolder.is(BlockTags.MINEABLE_WITH_PICKAXE), "live vanilla tag bound before append");
+            check(smelterHolder.is(customTag), "live custom tag bound before append");
+
+            // 6. appendContent happy path: skip existing packa:crate, add grapple:* with MSH2 shape + tool + entity + sound + tab.
+            byte[] grappleMsh2 = buildSingleBoxMsh2(1, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE,
+                8, 0, 8, 56, 32, 56); // half-height inset box on slot-local block index 1 (grapple:anchor)
+            byte[] grappleR1 = new McntBuilder()
+                .block("packa:crate", 0)                        // local 0: already registered, same state_bits -> skip
+                .block("grapple:anchor", McntDefs.STATE_FACING) // local 1: new, 4 states -> global defId 2
+                .blockItem("grapple:anchor", 1, 0)              // local 0: paired by id
+                .toolItem("grapple:hook", 128, 2, 6.0f, 0)      // local 1: delayedComponent(TOOL)
+                .entity("grapple:bolt")
+                .sound("grapple:zip", 0.0f, 0)
+                .tab("grapple:tab", "Grapple", 1, 0)            // icon = local item 1 (grapple:hook)
+                .msh2(grappleMsh2)
+                .build();
+
+            Mc264RegistrySwap.SlotContent grappleSlot1 = Mc264RegistrySwap.parseMcnt(grappleR1);
+            check(grappleSlot1.shapes() != null && grappleSlot1.shapes().hasAnyShape(1),
+                "parseMcnt extracts embedded MSH2 shapes");
+            long preAppendEpoch = runtime.packEpoch();
+            Mc264RegistrySwap.AppendResult app1 = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                grappleSlot1,
+                List.of("grapple:old_removed", "grapple:hook"),
+                null,
+                reloadableLookup
+            );
+            check(app1.ok() && !app1.needsRestart(), "appendContent r1 succeeded: " + app1.reason());
+            checkEq(1, app1.addedBlocks(), "appendContent r1 added 1 block (skipped packa:crate)");
+            checkEq(4, app1.addedBlockStates(), "appendContent r1 added 4 block states");
+            checkEq(2, app1.addedItems(), "appendContent r1 added 2 items");
+            checkEq(1, app1.addedEntities(), "appendContent r1 added 1 entity");
+            checkEq(1, app1.addedSounds(), "appendContent r1 added 1 sound");
+            checkEq(1, app1.addedTabs(), "appendContent r1 added 1 tab");
+            checkEq(List.of("grapple:old_removed"), app1.retainedIds(), "removed ID reported in retainedIds");
+            check(app1.packEpoch() > preAppendEpoch, "appendContent bumped packEpoch");
+            check(Mc264RegistrySwap.isAppendModeDirty(), "appendContent set appendModeDirty = true");
+
+            // Existing Pack A instances, wireDefIds, and BlockState IDs are 100% unchanged.
+            check(BuiltInRegistries.BLOCK.getValue(Identifier.parse("packa:smelter")) == smelterA2,
+                "smelter instance preserved across append");
+            check(BuiltInRegistries.BLOCK.getValue(Identifier.parse("packa:crate")) == crateA2,
+                "crate instance preserved across append");
+            checkEq(smelterWireDef, smelterA2.wireDefId(), "smelter wireDefId preserved");
+            checkEq(crateWireDef, crateA2.wireDefId(), "crate wireDefId preserved");
+            checkEq(smelterAId, BuiltInRegistries.BLOCK.getId(smelterA2), "smelter numeric ID preserved");
+            for (int i = 0; i < smelterStates.size(); i++) {
+                checkEq(smelterStateIds[i], Block.BLOCK_STATE_REGISTRY.getId(smelterStates.get(i)),
+                    "smelter BlockState[" + i + "] ID preserved");
+            }
+            checkEq(crateStateId, Block.BLOCK_STATE_REGISTRY.getId(crateA2.defaultBlockState()),
+                "crate BlockState ID preserved");
+
+            // New block defId, remapped MSH2 shape, and paired BlockItem.
+            MarrowBlock anchor = (MarrowBlock) BuiltInRegistries.BLOCK.getValue(Identifier.parse("grapple:anchor"));
+            checkEq(2, anchor.defId(), "grapple:anchor assigned next defId 2");
+            checkEq(3, anchor.wireDefId(), "grapple:anchor wireDefId is 3");
+            VoxelShape anchorShape = anchor.defaultBlockState().getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            check(!Block.isShapeFullBlock(anchorShape) && Math.abs(anchorShape.max(net.minecraft.core.Direction.Axis.Y) - 0.5) < 1e-6,
+                "grapple:anchor MSH2 shape remapped from localIdx 1 to defId 2");
+            Item anchorItem = BuiltInRegistries.ITEM.getValue(Identifier.parse("grapple:anchor"));
+            check(Item.BY_BLOCK.get(anchor) == anchorItem, "grapple:anchor paired in Item.BY_BLOCK");
+
+            // New tool item has PendingComponents bound and ITEM.componentLookup() refreshed.
+            Item hook = BuiltInRegistries.ITEM.getValue(Identifier.parse("grapple:hook"));
+            check(hook.components().get(DataComponents.TOOL) != null,
+                "appendContent bound delayedComponent(TOOL) on grapple:hook");
+            boolean inLookup = BuiltInRegistries.ITEM.componentLookup().findAll(DataComponents.TOOL).stream()
+                .anyMatch(h -> h.value() == hook);
+            check(inLookup, "ITEM.componentLookup() refreshed to include grapple:hook");
+
+            // Live tags preserved across unfreeze/freeze.
+            check(stoneHolder.is(BlockTags.MINEABLE_WITH_PICKAXE), "STONE kept live MINEABLE_WITH_PICKAXE tag");
+            check(smelterHolder.is(BlockTags.MINEABLE_WITH_PICKAXE), "smelter kept live MINEABLE_WITH_PICKAXE tag");
+            check(smelterHolder.is(customTag), "smelter kept live custom tag");
+            check(BuiltInRegistries.BLOCK.get(customTag).isPresent()
+                    && BuiltInRegistries.BLOCK.get(customTag).get().size() == 1,
+                "BLOCK.get(customTag) preserved after append");
+            Holder<Block> anchorHolder = BuiltInRegistries.BLOCK.wrapAsHolder(anchor);
+            check(!anchorHolder.is(customTag), "new anchor block starts without custom tag");
+
+            // Client ENTITY_RENDERER preserved existing ID and registered new entity.
+            check(BuiltInClientRegistries.ENTITY_RENDERER.containsKey(Identifier.parse("grapple:bolt")),
+                "grapple:bolt renderer appended");
+            checkEq(droneRendererId,
+                BuiltInClientRegistries.ENTITY_RENDERER.getId(
+                    BuiltInClientRegistries.ENTITY_RENDERER.getValue(Identifier.parse("packa:drone"))),
+                "packa:drone renderer ID preserved");
+
+            // 6b. appendContent r2: merge new item into existing grapple:tab + cross-ref block_id by id_hash.
+            byte[] grappleR2 = new McntBuilder()
+                .block("grapple:anchor", McntDefs.STATE_FACING) // local 0: existing
+                .blockItem("grapple:anchor_kit", 0, 0)          // different ID, resolves block_id=0 -> grapple:anchor
+                .plainItem("grapple:hook_v2", 1, 0)             // joins existing grapple:tab
+                .tab("grapple:tab", "Grapple", 1, 0)            // existing tab
+                .build();
+            Mc264RegistrySwap.AppendResult app2 = Mc264ClientRegistrySwap.appendContent(
+                adapter, Mc264RegistrySwap.parseMcnt(grappleR2), grappleSlot1.allIds(), null, reloadableLookup);
+            check(app2.ok() && !app2.needsRestart(), "appendContent r2 succeeded: " + app2.reason());
+            checkEq(0, app2.addedBlocks(), "r2 added 0 blocks");
+            checkEq(2, app2.addedItems(), "r2 added 2 items");
+            checkEq(0, app2.addedTabs(), "r2 reused existing grapple:tab");
+            check(app2.retainedIds().contains("grapple:hook"), "r2 reported omitted grapple:hook as retained");
+            Item anchorKit = BuiltInRegistries.ITEM.getValue(Identifier.parse("grapple:anchor_kit"));
+            check(anchorKit instanceof MarrowBlockItem mbi && mbi.getBlock() == anchor,
+                "grapple:anchor_kit resolved block_id by id_hash to existing grapple:anchor");
+            check(CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup),
+                "CreativeModeTabs rebuilds after appendContent r2");
+            CreativeModeTab grappleTab = BuiltInRegistries.CREATIVE_MODE_TAB.getValue(Identifier.parse("grapple:tab"));
+            Item hookV2 = BuiltInRegistries.ITEM.getValue(Identifier.parse("grapple:hook_v2"));
+            boolean tabHasHookV2 = grappleTab.getDisplayItems().stream()
+                .map(ItemStack::getItem).anyMatch(it -> it == hookV2);
+            check(tabHasHookV2, "existing grapple:tab includes newly appended grapple:hook_v2");
+
+            // 7. appendContent fail-closed on state_bits change.
+            int blocksBeforeFail = BuiltInRegistries.BLOCK.size();
+            int statesBeforeFail = Block.BLOCK_STATE_REGISTRY.size();
+            long epochBeforeFail = runtime.packEpoch();
+            byte[] badStateBits = new McntBuilder()
+                .block("grapple:should_not_exist", 0)
+                .block("packa:smelter", McntDefs.STATE_FACING_6) // changed from STATE_FACING | STATE_LIT
+                .build();
+            Mc264RegistrySwap.AppendResult failBits = Mc264ClientRegistrySwap.appendContent(
+                adapter, Mc264RegistrySwap.parseMcnt(badStateBits), List.of(), null, reloadableLookup);
+            check(!failBits.ok() && failBits.needsRestart(), "state_bits change fails closed with needsRestart=true");
+            checkEq(blocksBeforeFail, BuiltInRegistries.BLOCK.size(), "BLOCK unchanged after state_bits reject");
+            checkEq(statesBeforeFail, Block.BLOCK_STATE_REGISTRY.size(),
+                "BLOCK_STATE_REGISTRY unchanged after state_bits reject");
+            checkEq(epochBeforeFail, runtime.packEpoch(), "packEpoch unchanged after state_bits reject");
+            check(!BuiltInRegistries.BLOCK.containsKey(Identifier.parse("grapple:should_not_exist")),
+                "sibling block not registered on state_bits reject");
+
+            // 8. appendContent fail-closed on Mth.ceillog2 palette-bit boundary crossing.
+            int oldBits = Mth.ceillog2(statesBeforeFail);
+            int limit = 1 << oldBits;
+            int needed = (limit - statesBeforeFail) + 1;
+            int allStateBits = McntDefs.STATE_FACING_6 | McntDefs.STATE_LIT | McntDefs.STATE_TIER
+                | McntDefs.STATE_AXIS | McntDefs.STATE_OPEN | McntDefs.STATE_POWERED
+                | McntDefs.STATE_WATERLOGGED | McntDefs.STATE_ACTIVE; // 6*2*4*3*2*2*2*2 = 2304 states/block
+            int perBlock = 2304;
+            int blockCountNeeded = (needed + perBlock - 1) / perBlock;
+            McntBuilder overflowBuilder = new McntBuilder();
+            for (int i = 0; i < blockCountNeeded; i++) {
+                overflowBuilder.block("overflow:b" + i, allStateBits);
+            }
+            Mc264RegistrySwap.SlotContent overflowSlot = Mc264RegistrySwap.parseMcnt(overflowBuilder.build());
+            checkEq(perBlock, Mc264RegistrySwap.expectedStateCount(overflowSlot.blocks()[0]),
+                "expectedStateCount matches 2304 for all stateBits");
+            check(Mth.ceillog2(statesBeforeFail + blockCountNeeded * perBlock) > oldBits,
+                "overflow slot genuinely crosses ceillog2 boundary");
+            Mc264RegistrySwap.AppendResult failPalette = Mc264ClientRegistrySwap.appendContent(
+                adapter, overflowSlot, List.of(), null, reloadableLookup);
+            check(!failPalette.ok() && failPalette.needsRestart(),
+                "palette-bit crossing fails closed with needsRestart=true");
+            checkEq(blocksBeforeFail, BuiltInRegistries.BLOCK.size(), "BLOCK unchanged after palette reject");
+            checkEq(statesBeforeFail, Block.BLOCK_STATE_REGISTRY.size(),
+                "BLOCK_STATE_REGISTRY unchanged after palette reject");
+            checkEq(epochBeforeFail, runtime.packEpoch(), "packEpoch unchanged after palette reject");
+            check(!BuiltInRegistries.BLOCK.containsKey(Identifier.parse("overflow:b0")),
+                "overflow:b0 not registered on palette reject");
+
+            // 9. Disconnect restore: fullRebuild back to vanilla clears appendModeDirty and restores exact sizes.
+            runtime.clearContentDefs();
+            Mc264RegistrySwap.FullRebuildResult resRestore = Mc264ClientRegistrySwap.fullRebuild(adapter);
+            check(!Mc264RegistrySwap.isAppendModeDirty(), "fullRebuild clears appendModeDirty");
+            checkEq(0L, resRestore.registryIdDigest(), "restored vanilla digest is 0");
+            assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
+                "after append -> vanilla restore");
+            checkEq(vStates, ((MarrowIdMapperReset) (Object) Block.BLOCK_STATE_REGISTRY).marrow$backingSize(),
+                "IdMapper backing size matches vanilla after restore");
+
+            // 9b. appendContent with targetDefId < localIdx (vanilla block skipped at localIdx 0) remaps MSH2 shape.
+            byte[] remapMsh2 = buildSingleBoxMsh2(1, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE,
+                0, 0, 0, 64, 16, 64); // quarter-height (0.25) box at localIdx 1
+            byte[] remapPack = new McntBuilder()
+                .block("minecraft:stone", 0) // local 0: existing vanilla block (1 state) -> skipped
+                .block("remap:quarter", 0)   // local 1: assigned global defId 0 (< localIdx 1)
+                .msh2(remapMsh2)
+                .build();
+            Mc264RegistrySwap.AppendResult appRemap = Mc264ClientRegistrySwap.appendContent(
+                adapter, Mc264RegistrySwap.parseMcnt(remapPack), List.of(), null, reloadableLookup);
+            check(appRemap.ok() && appRemap.addedBlocks() == 1, "remap append succeeded");
+            MarrowBlock quarter = (MarrowBlock) BuiltInRegistries.BLOCK.getValue(Identifier.parse("remap:quarter"));
+            checkEq(0, quarter.defId(), "remap:quarter assigned defId 0 (< localIdx 1)");
+            VoxelShape qShape = quarter.defaultBlockState().getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            check(Math.abs(qShape.max(net.minecraft.core.Direction.Axis.Y) - 0.25) < 1e-6,
+                "MSH2 shape remapped accurately when targetDefId < localIdx");
+
+            // 9c. appendContent with MBLB BLOCK_BASE_SLAB matches expectedStateCount and rejects base-kind change.
+            McntDefs.BlockDef slabDef = new McntDefs.BlockDef(
+                0, "remap:slab", Xxh64.hash("remap:slab"), 2.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0, 0, McntDefs.BLK_OPAQUE, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_SLAB, 0, ""));
+            int expectedSlabStates = Mc264RegistrySwap.expectedStateCount(slabDef);
+            Mc264RegistrySwap.AppendResult appSlab = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { slabDef }, null, null, null, null, null, false),
+                List.of(), null, reloadableLookup);
+            check(appSlab.ok() && appSlab.addedBlocks() == 1, "slab append succeeded");
+            checkEq(expectedSlabStates, appSlab.addedBlockStates(), "slab added exact expectedStateCount states");
+            McntDefs.BlockDef changedBase = new McntDefs.BlockDef(
+                0, "remap:quarter", Xxh64.hash("remap:quarter"), 2.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0, 0, McntDefs.BLK_OPAQUE, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_SLAB, 0, ""));
+            Mc264RegistrySwap.AppendResult failBase = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { changedBase }, null, null, null, null, null, false),
+                List.of(), null, reloadableLookup);
+            check(!failBase.ok() && failBase.needsRestart(), "base-kind change fails closed with needsRestart=true");
+
+            // 9d. MBSP + STATE_DOUBLE_HALF state counting, rebaseBlockDef preservation, and compat guards.
+            McntDefs.StatePropDef mossyProp = new McntDefs.StatePropDef(
+                0, "ext:mossy", "mossy", Xxh64.hash("ext:mossy"), McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            McntDefs.StatePropDef ageProp = new McntDefs.StatePropDef(
+                1, "ext:age", "age", Xxh64.hash("ext:age"), McntDefs.PROP_INT, 2, 3, 0, 0, List.of());
+            McntDefs.StatePropDef modeProp = new McntDefs.StatePropDef(
+                2, "ext:mode", "mode", Xxh64.hash("ext:mode"), McntDefs.PROP_ENUM, 2, 3, 0, 0,
+                List.of("idle", "run", "halt"));
+            McntDefs.StatePropDef dupHalfProp = new McntDefs.StatePropDef(
+                3, "ext:half", "half", Xxh64.hash("ext:half"), McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            // STATE_DOUBLE_HALF (2) * mossy (2) * age (3) * mode (3) = 36 (dupHalf skipped because "half" is used).
+            McntDefs.BlockDef waystoneDef = new McntDefs.BlockDef(
+                0, "ext:waystone", Xxh64.hash("ext:waystone"), 3.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0, McntDefs.STATE_DOUBLE_HALF, McntDefs.BLK_OPAQUE | McntDefs.BLK_DOUBLE_TALL,
+                0, 0, 0, McntDefs.BlockBase.NONE, List.of(mossyProp, ageProp, modeProp, dupHalfProp));
+            checkEq(36, Mc264RegistrySwap.expectedStateCount(waystoneDef),
+                "expectedStateCount includes STATE_DOUBLE_HALF + MBSP and skips duplicate half");
+            // nextBlockDefId is currently 2 (remap:quarter=0, remap:slab=1), so rebaseBlockDef runs with newDefId != 0.
+            Mc264RegistrySwap.AppendResult appWay = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { waystoneDef }, null, null, null, null, null, true),
+                List.of(), null, reloadableLookup);
+            check(appWay.ok() && appWay.addedBlocks() == 1, "MBSP block append succeeded: " + appWay.reason());
+            checkEq(36, appWay.addedBlockStates(), "rebaseBlockDef preserved MBSP stateProps (36 states)");
+            Block waystoneBlk = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:waystone"));
+            check(waystoneBlk.getStateDefinition().getProperty("mossy") != null
+                    && waystoneBlk.getStateDefinition().getProperty("age") != null
+                    && waystoneBlk.getStateDefinition().getProperty("mode") != null
+                    && waystoneBlk.getStateDefinition().getProperty("half") != null,
+                "rebased MBSP block exposes all custom properties + half");
+
+            // Identical MBSP props with shifted slot-local propIdx must be accepted (skipped, no restart).
+            McntDefs.StatePropDef mossyShifted = new McntDefs.StatePropDef(
+                9, "ext:mossy", "mossy", Xxh64.hash("ext:mossy"), McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            McntDefs.BlockDef waystoneShifted = new McntDefs.BlockDef(
+                0, "ext:waystone", Xxh64.hash("ext:waystone"), 3.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0, McntDefs.STATE_DOUBLE_HALF, McntDefs.BLK_OPAQUE | McntDefs.BLK_DOUBLE_TALL,
+                0, 0, 0, McntDefs.BlockBase.NONE, List.of(mossyShifted, ageProp, modeProp, dupHalfProp));
+            Mc264RegistrySwap.AppendResult appWaySame = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { waystoneShifted }, null, null, null, null, null, true),
+                List.of(), null, reloadableLookup);
+            check(appWaySame.ok() && !appWaySame.needsRestart() && appWaySame.addedBlocks() == 0,
+                "unchanged MBSP props with shifted propIdx skipped cleanly");
+
+            // Changed MBSP stateProps fails closed with needsRestart=true.
+            McntDefs.BlockDef waystoneChangedProps = new McntDefs.BlockDef(
+                0, "ext:waystone", Xxh64.hash("ext:waystone"), 3.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0, McntDefs.STATE_DOUBLE_HALF, McntDefs.BLK_OPAQUE | McntDefs.BLK_DOUBLE_TALL,
+                0, 0, 0, McntDefs.BlockBase.NONE, List.of(mossyProp, ageProp));
+            Mc264RegistrySwap.AppendResult failProps = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { waystoneChangedProps }, null, null, null, null, null, true),
+                List.of(), null, reloadableLookup);
+            check(!failProps.ok() && failProps.needsRestart(), "MBSP stateProps change returns needsRestart=true");
+
+            // Changed BLK_DOUBLE_TALL fails closed with needsRestart=true.
+            McntDefs.BlockDef waystoneChangedTall = new McntDefs.BlockDef(
+                0, "ext:waystone", Xxh64.hash("ext:waystone"), 3.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0, McntDefs.STATE_DOUBLE_HALF, McntDefs.BLK_OPAQUE,
+                0, 0, 0, McntDefs.BlockBase.NONE, List.of(mossyProp, ageProp, modeProp, dupHalfProp));
+            Mc264RegistrySwap.AppendResult failTall = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { waystoneChangedTall }, null, null, null, null, null, true),
+                List.of(), null, reloadableLookup);
+            check(!failTall.ok() && failTall.needsRestart(), "BLK_DOUBLE_TALL change returns needsRestart=true");
+
+            // Huge MBSP product (256^4) saturates cleanly and fails closed on palette-bit guard.
+            McntDefs.BlockDef mbspHuge = new McntDefs.BlockDef(
+                0, "ext:huge", Xxh64.hash("ext:huge"), 1.0f, 1.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0, 0, McntDefs.BLK_OPAQUE, 0, 0, 0, McntDefs.BlockBase.NONE,
+                List.of(
+                    new McntDefs.StatePropDef(0, "ext:p0", "p0", 1L, McntDefs.PROP_INT, 8, 256, 0, 0, List.of()),
+                    new McntDefs.StatePropDef(1, "ext:p1", "p1", 2L, McntDefs.PROP_INT, 8, 256, 0, 0, List.of()),
+                    new McntDefs.StatePropDef(2, "ext:p2", "p2", 3L, McntDefs.PROP_INT, 8, 256, 0, 0, List.of()),
+                    new McntDefs.StatePropDef(3, "ext:p3", "p3", 4L, McntDefs.PROP_INT, 8, 256, 0, 0, List.of())
+                ));
+            checkEq(Integer.MAX_VALUE, Mc264RegistrySwap.expectedStateCount(mbspHuge),
+                "expectedStateCount saturates on MBSP overflow");
+            Mc264RegistrySwap.AppendResult failHuge = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { mbspHuge }, null, null, null, null, null, true),
+                List.of(), null, reloadableLookup);
+            check(!failHuge.ok() && failHuge.needsRestart(), "MBSP overflow caught by palette-bit guard");
+
+            // 9e. MITM item metadata parsed by parseMcnt and applied in appendContent.
+            byte[] mitmPack = new McntBuilder()
+                .toolItem("ext:wrench", 100, 2, 5.0f, McntDefs.CREATIVE_TAB_HIDDEN)
+                .itemMeta(0, "minecraft:iron_ingot", "", "")
+                .build();
+            Mc264RegistrySwap.SlotContent mitmSlot = Mc264RegistrySwap.parseMcnt(mitmPack);
+            check(mitmSlot.itemMeta().containsKey(0)
+                    && "minecraft:iron_ingot".equals(mitmSlot.itemMeta().get(0).repairIngredient()),
+                "parseMcnt decodes slot-local MITM itemMeta");
+            Mc264RegistrySwap.AppendResult appMitm = Mc264ClientRegistrySwap.appendContent(
+                adapter, mitmSlot, List.of(), null, reloadableLookup);
+            check(appMitm.ok() && appMitm.addedItems() == 1, "MITM item append succeeded");
+            Item wrench = BuiltInRegistries.ITEM.getValue(Identifier.parse("ext:wrench"));
+            check(wrench.components().get(DataComponents.REPAIRABLE) != null,
+                "appendContent applied slot-local MITM repairIngredient via registerItemDef");
+
+            // 9f. MBSP header flag + fail-closed querySlotContent (bounds + unbound backend).
+            byte[] mbspRaw = new McntBuilder().build();
+            mbspRaw[8] |= (byte) McntDefs.MCNT_FLAG_BLOCK_STATE_PROPS;
+            check(Mc264RegistrySwap.parseMcnt(mbspRaw).hasMbsp(), "parseMcnt preserves MBSP header flag");
+            boolean badSlotThrew = false;
+            try {
+                Mc264RegistrySwap.querySlotContent(runtime, 256);
+            } catch (IllegalArgumentException expected) {
+                badSlotThrew = true;
+            }
+            check(badSlotThrew, "querySlotContent rejects slot > 255");
+            if (runtime.backend() == null || !runtime.backend().isBound()) {
+                boolean unboundThrew = false;
+                try {
+                    Mc264RegistrySwap.querySlotContent(runtime, 0);
+                } catch (IllegalStateException expected) {
+                    unboundThrew = true;
+                }
+                check(unboundThrew, "querySlotContent fails closed when native backend is unbound");
+            }
+
+            // 10. vanillaCreativeTabItems: stays out of creativeTabItems and resets on fullRebuild.
+            Identifier buildingBlocksId = Identifier.parse("minecraft:building_blocks");
+            CreativeModeTab buildingBlocksTab = BuiltInRegistries.CREATIVE_MODE_TAB.getValue(buildingBlocksId);
+            byte[] vanillaTabPack = new McntBuilder()
+                .plainItem("vtab:brick", 64, 0)
+                .tab("minecraft:building_blocks", "Building Blocks", 0, 0)
+                .build();
+            runtime.loadContentDefs(vanillaTabPack);
+            Mc264ClientRegistrySwap.fullRebuild(adapter);
+            applyAllPendingComponents(reloadableLookup);
+            Item vtabBrick = BuiltInRegistries.ITEM.getValue(Identifier.parse("vtab:brick"));
+            List<Item> vtabList = adapter.vanillaCreativeTabItemsFor(buildingBlocksId);
+            check(vtabList != null && vtabList.contains(vtabBrick),
+                "fullRebuild records vanilla-tab item in vanillaCreativeTabItems");
+            check(!adapter.hasModCreativeTabItems(buildingBlocksTab),
+                "fullRebuild does not duplicate vanilla-tab item into creativeTabItems");
+            // Append a second item into the same vanilla tab.
+            byte[] vanillaTabAppend = new McntBuilder()
+                .plainItem("vtab:tile", 64, 0)
+                .tab("minecraft:building_blocks", "Building Blocks", 0, 0)
+                .build();
+            Mc264RegistrySwap.AppendResult appVtab = Mc264ClientRegistrySwap.appendContent(
+                adapter, Mc264RegistrySwap.parseMcnt(vanillaTabAppend), List.of(), null, reloadableLookup);
+            check(appVtab.ok() && appVtab.addedTabs() == 0 && appVtab.addedItems() == 1,
+                "appendContent adds item to existing vanilla tab without creating a tab");
+            check(adapter.vanillaCreativeTabItemsFor(buildingBlocksId).size() == 2
+                    && !adapter.hasModCreativeTabItems(buildingBlocksTab),
+                "appendContent keeps vanilla-tab items strictly in vanillaCreativeTabItems");
+            // Full rebuild back to vanilla clears vanillaCreativeTabItems.
+            runtime.clearContentDefs();
+            Mc264ClientRegistrySwap.fullRebuild(adapter);
+            check(adapter.vanillaCreativeTabItemsFor(buildingBlocksId) == null,
+                "fullRebuild clears vanillaCreativeTabItems");
+            assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
+                "after vanillaCreativeTabItems reset");
+
+            // 11. fullRebuild rollback on exception (shared registration failure AND afterSharedRebuild failure).
+            // Seed Pack A + appendModeDirty + StatType + CACHED_PARAMETERS + ENTITY_RENDERER first.
+            runtime.loadContentDefs(packA);
+            Mc264ClientRegistrySwap.fullRebuild(adapter);
+            applyAllPendingComponents(reloadableLookup);
+            Block seededSmelter = BuiltInRegistries.BLOCK.getValue(Identifier.parse("packa:smelter"));
+            Stats.BLOCK_MINED.get(seededSmelter);
+            Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                Mc264RegistrySwap.parseMcnt(new McntBuilder().plainItem("seed:extra", 1, McntDefs.CREATIVE_TAB_HIDDEN).build()),
+                List.of(), null, reloadableLookup);
+            check(Mc264RegistrySwap.isAppendModeDirty(), "appendModeDirty seeded true before failed fullRebuild");
+            check(CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup),
+                "CACHED_PARAMETERS warmed before failed fullRebuild");
+            long epochPreBadRebuild = runtime.packEpoch();
+
+            // bad:first registers in pass 0; bad:stairs references minecraft:stone_stairs and throws in pass 1.
+            byte[] badStairsPack = new McntBuilder()
+                .block("bad:first", 0)
+                .block("bad:stairs", 0)
+                .stairsBase(1, "minecraft:stone_stairs")
+                .build();
+            runtime.loadContentDefs(badStairsPack);
+            boolean badRebuildThrew = false;
+            try {
+                Mc264ClientRegistrySwap.fullRebuild(adapter);
+            } catch (IllegalStateException expected) {
+                badRebuildThrew = true;
+            }
+            check(badRebuildThrew, "fullRebuild throws on invalid stairs base");
+            assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
+                "after failed shared fullRebuild rollback");
+            assertAllSixFrozen("after failed shared fullRebuild rollback");
+            check(!Mc264RegistrySwap.isAppendModeDirty(), "failed fullRebuild clears appendModeDirty");
+            check(!Stats.BLOCK_MINED.contains(seededSmelter), "failed fullRebuild prunes stale StatType entries");
+            check(runtime.packEpoch() > epochPreBadRebuild, "failed fullRebuild bumps packEpoch");
+            check(CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup),
+                "failed fullRebuild clears CreativeModeTabs.CACHED_PARAMETERS");
+
+            // 11b. afterSharedRebuild throwing rolls back shared AND client registries (no split-brain).
+            runtime.loadContentDefs(packA);
+            long epochPreHookFail = runtime.packEpoch();
+            boolean hookFailThrew = false;
+            try {
+                Mc264RegistrySwap.fullRebuild(
+                    adapter,
+                    () -> {
+                        Mc264ClientRegistrySwap.resetClient(adapter);
+                        throw new IllegalStateException("synthetic client reset failure");
+                    },
+                    Mc264ClientRegistrySwap::resetClientToVanilla
+                );
+            } catch (IllegalStateException expected) {
+                hookFailThrew = true;
+            }
+            check(hookFailThrew, "fullRebuild propagates afterSharedRebuild failure");
+            assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
+                "after failed afterSharedRebuild rollback");
+            assertAllSixFrozen("after failed afterSharedRebuild rollback");
+            check(runtime.packEpoch() > epochPreHookFail, "afterSharedRebuild rollback bumps packEpoch");
+            runtime.clearContentDefs();
+
+            // 12. appendContent rollback when componentLookupProvider throws (and when onNewEntities throws).
+            TagKey<Block> rbTag = TagKey.create(Registries.BLOCK, Identifier.parse("rb:keep"));
+            BuiltInRegistries.BLOCK.prepareTagReload(new TagLoader.LoadResult<>(
+                Registries.BLOCK, Map.of(rbTag, List.of(stoneHolder))
+            )).apply();
+            HolderLookup.Provider throwingLookup = new HolderLookup.Provider() {
+                @Override
+                public Stream<ResourceKey<? extends Registry<?>>> listRegistryKeys() {
+                    throw new IllegalStateException("synthetic component lookup failure");
+                }
+
+                @Override
+                public <T> Optional<? extends HolderLookup.RegistryLookup<T>> lookup(
+                    ResourceKey<? extends Registry<? extends T>> key
+                ) {
+                    throw new IllegalStateException("synthetic component lookup failure");
+                }
+            };
+            byte[] rbSlotBytes = new McntBuilder()
+                .block("rb:blk", McntDefs.STATE_LIT)
+                .blockItem("rb:blk", 0, 0)
+                .plainItem("rb:vitem", 16, 1)
+                .entity("rb:ent")
+                .sound("rb:snd", 0.0f, 0)
+                .tab("rb:tab", "RB", 0, 0)
+                .tab("minecraft:building_blocks", "Building Blocks", 1, 0)
+                .build();
+            Mc264RegistrySwap.SlotContent rbSlot = Mc264RegistrySwap.parseMcnt(rbSlotBytes);
+            long epochPreRb = runtime.packEpoch();
+            boolean compFailThrew = false;
+            try {
+                Mc264ClientRegistrySwap.appendContent(adapter, rbSlot, List.of(), null, throwingLookup);
+            } catch (IllegalStateException expected) {
+                compFailThrew = true;
+            }
+            check(compFailThrew, "appendContent propagates componentLookupProvider failure");
+            assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
+                "after appendContent componentLookupProvider rollback");
+            assertAllSixFrozen("after appendContent componentLookupProvider rollback");
+            check(!Mc264RegistrySwap.isAppendModeDirty(), "appendModeDirty stays false after append rollback");
+            checkEq(epochPreRb, runtime.packEpoch(), "packEpoch unchanged after append rollback");
+            check(adapter.vanillaCreativeTabItemsFor(buildingBlocksId) == null,
+                "vanillaCreativeTabItems restored after append rollback");
+            check(stoneHolder.is(rbTag), "live tags preserved after append rollback");
+
+            // 12b. appendContent rollback when onNewEntities throws.
+            boolean entCbThrew = false;
+            try {
+                Mc264RegistrySwap.appendContent(
+                    adapter, rbSlot, List.of(), null, reloadableLookup,
+                    ents -> { throw new IllegalStateException("synthetic entity renderer failure"); });
+            } catch (IllegalStateException expected) {
+                entCbThrew = true;
+            }
+            check(entCbThrew, "appendContent propagates onNewEntities failure");
+            assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
+                "after appendContent onNewEntities rollback");
+            assertAllSixFrozen("after appendContent onNewEntities rollback");
+            check(!Mc264RegistrySwap.isAppendModeDirty(), "appendModeDirty stays false after onNewEntities rollback");
+            checkEq(epochPreRb, runtime.packEpoch(), "packEpoch unchanged after onNewEntities rollback");
+
+            // 13. appendContent rejects dedicated-server runtime even when server == null.
+            Path dedDir = Files.createTempDirectory("marrow-reg-swap-ded-");
+            HostCoreRuntime dedRt = new HostCoreRuntime(
+                NativeBackend.create(), dedDir, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                Mc264Adapter dedAdapter = new Mc264Adapter(dedRt);
+                Mc264RegistrySwap.AppendResult dedRes = Mc264RegistrySwap.appendContent(
+                    dedAdapter, rbSlot, null, reloadableLookup);
+                check(!dedRes.ok() && !dedRes.needsRestart(),
+                    "appendContent rejects dedicated-server runtime when server == null");
+            } finally {
+                dedRt.shutdown();
+                deleteTree(dedDir);
+            }
+
+            // 13b. fullRebuild with TBL_EFFECT + TBL_PARTICLE (and client PARTICLE_PROVIDER) swaps and digests cleanly.
+            byte[] fxPackA = new McntBuilder()
+                .effect("fxa:glow", 0x00FFAA00, 0, false)
+                .particle("fxa:spark", 0xFFFFAAFF, 0.2f, -0.01f, 30, McntDefs.PART_FLAG_FULLBRIGHT)
+                .build();
+            byte[] fxPackB = new McntBuilder()
+                .effect("fxb:chill", 0x0000AAFF, 1, false)
+                .particle("fxb:ember", 0xFF5500FF, 0.15f, 0.02f, 20, 0)
+                .build();
+            runtime.loadContentDefs(fxPackA);
+            Mc264RegistrySwap.FullRebuildResult resFxA = Mc264ClientRegistrySwap.fullRebuild(adapter);
+            checkEq(2, resFxA.registeredCount(), "fxPackA registered effect + particle");
+            check(resFxA.registryIdDigest() != 0L, "effect/particle-only pack has non-zero registry_id_digest");
+            checkEq(vEffects + 1, BuiltInRegistries.MOB_EFFECT.size(), "fxPackA MOB_EFFECT size");
+            checkEq(vParticles + 1, BuiltInRegistries.PARTICLE_TYPE.size(), "fxPackA PARTICLE_TYPE size");
+            checkEq(vPartProviders + 1, BuiltInClientRegistries.PARTICLE_PROVIDER.size(),
+                "fxPackA PARTICLE_PROVIDER size");
+            check(BuiltInRegistries.MOB_EFFECT.containsKey(Identifier.parse("fxa:glow")), "fxa:glow registered");
+            check(BuiltInRegistries.PARTICLE_TYPE.containsKey(Identifier.parse("fxa:spark")), "fxa:spark registered");
+            check(BuiltInClientRegistries.PARTICLE_PROVIDER.containsKey(Identifier.parse("fxa:spark")),
+                "fxa:spark provider registered");
+            checkEq(1, Mc264Adapter.registeredParticleEntries().size(), "fxPackA registeredParticles tracked");
+            assertAllSixFrozen("after fxPackA fullRebuild");
+
+            runtime.loadContentDefs(fxPackB);
+            Mc264RegistrySwap.FullRebuildResult resFxB = Mc264ClientRegistrySwap.fullRebuild(adapter);
+            check(resFxB.registryIdDigest() != 0L && resFxB.registryIdDigest() != resFxA.registryIdDigest(),
+                "fxPackB digest differs from fxPackA");
+            check(!BuiltInRegistries.MOB_EFFECT.containsKey(Identifier.parse("fxa:glow"))
+                    && BuiltInRegistries.MOB_EFFECT.containsKey(Identifier.parse("fxb:chill")),
+                "MOB_EFFECT swapped fxa:glow -> fxb:chill");
+            check(!BuiltInRegistries.PARTICLE_TYPE.containsKey(Identifier.parse("fxa:spark"))
+                    && BuiltInRegistries.PARTICLE_TYPE.containsKey(Identifier.parse("fxb:ember")),
+                "PARTICLE_TYPE swapped fxa:spark -> fxb:ember");
+            check(!BuiltInClientRegistries.PARTICLE_PROVIDER.containsKey(Identifier.parse("fxa:spark"))
+                    && BuiltInClientRegistries.PARTICLE_PROVIDER.containsKey(Identifier.parse("fxb:ember")),
+                "PARTICLE_PROVIDER swapped fxa:spark -> fxb:ember");
+            checkEq(1, Mc264Adapter.registeredParticleEntries().size(), "fxPackB replaced registeredParticles");
+
+            runtime.clearContentDefs();
+            Mc264RegistrySwap.FullRebuildResult resFxV = Mc264ClientRegistrySwap.fullRebuild(adapter);
+            checkEq(0L, resFxV.registryIdDigest(), "digest returns to 0 after clearing effects and particles");
+            checkEq(vEffects, BuiltInRegistries.MOB_EFFECT.size(), "MOB_EFFECT restored to vanilla");
+            checkEq(vParticles, BuiltInRegistries.PARTICLE_TYPE.size(), "PARTICLE_TYPE restored to vanilla");
+            checkEq(vPartProviders, BuiltInClientRegistries.PARTICLE_PROVIDER.size(),
+                "PARTICLE_PROVIDER restored to vanilla");
+            check(Mc264Adapter.registeredParticleEntries().isEmpty(), "registeredParticles cleared on vanilla restore");
+
+            // 14. revertAndUnfreeze rejects wrong key and count < vanillaCount; invalid keepCount stays frozen.
+            boolean wrongKeyThrew = false;
+            try {
+                Mc264RegistrySwap.revertAndUnfreeze(BuiltInRegistries.BLOCK, snap.item());
+            } catch (IllegalArgumentException expected) {
+                wrongKeyThrew = true;
+            }
+            check(wrongKeyThrew, "revertAndUnfreeze rejects mismatched registry key");
+            boolean belowVanillaThrew = false;
+            try {
+                Mc264RegistrySwap.RegistrySnapshot tooSmall = new Mc264RegistrySwap.RegistrySnapshot(
+                    snap.block().key(), snap.block().count() - 1, true, snap.block().lifecycle(),
+                    snap.block().frozenTagKeys());
+                Mc264RegistrySwap.revertAndUnfreeze(BuiltInRegistries.BLOCK, tooSmall);
+            } catch (IllegalArgumentException expected) {
+                belowVanillaThrew = true;
+            }
+            check(belowVanillaThrew, "revertAndUnfreeze rejects BLOCK count < vanillaCount");
+            boolean belowVanillaErThrew = false;
+            try {
+                Mc264RegistrySwap.RegistrySnapshot tooSmallEr = new Mc264RegistrySwap.RegistrySnapshot(
+                    erSnap.key(), erSnap.count() - 1, false, erSnap.lifecycle(), erSnap.frozenTagKeys());
+                Mc264RegistrySwap.revertAndUnfreeze(BuiltInClientRegistries.ENTITY_RENDERER, tooSmallEr);
+            } catch (IllegalArgumentException expected) {
+                belowVanillaErThrew = true;
+            }
+            check(belowVanillaErThrew, "revertAndUnfreeze rejects ENTITY_RENDERER count < vanillaCount");
+            boolean badKeepThrew = false;
+            try {
+                ((MarrowRegistryReset) (Object) BuiltInRegistries.BLOCK)
+                    .marrow$revertAndUnfreeze(vBlocks + 1, true, null, null);
+            } catch (IllegalArgumentException expected) {
+                badKeepThrew = true;
+            }
+            check(badKeepThrew, "marrow$revertAndUnfreeze rejects keepCount > size");
+            assertAllSixFrozen("after rejected revertAndUnfreeze calls");
+            assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
+                "after rejected revertAndUnfreeze calls");
+
+            return checks;
+        }
+
+        private static void testFullClasspathVerify() throws IOException {
+            ClassLoader cl = Runner.class.getClassLoader();
+            ClassHierarchyResolver resolver = ClassFileHooker.resolverFor(cl);
+            List<String> common = List.of(
+                Mc264Hooks.CLS_MAPPED_REGISTRY,
+                Mc264Hooks.CLS_ID_MAPPER,
+                Mc264Hooks.CLS_DATA_COMPONENT_INITIALIZERS,
+                Mc264Hooks.CLS_STAT_TYPE,
+                Mc264Hooks.CLS_CREATIVE_MODE_TABS
+            );
+            for (String internal : common) {
+                byte[] raw = readResource(cl, internal + ".class");
+                for (boolean ded : new boolean[] { false, true }) {
+                    byte[] patched = Mc264Hooks.patchClass(internal, raw, ded, resolver);
+                    check(patched != null, "patched " + internal + " (ded=" + ded + ")");
+                    List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
+                    check(errs.isEmpty(),
+                        "0 ClassFile.verify errors on " + internal + " (ded=" + ded + "): " + errs);
+                }
+            }
+            byte[] screenRaw = readResource(cl, Mc264Hooks.CLS_CREATIVE_SCREEN + ".class");
+            byte[] screenPatched = Mc264Hooks.patchClass(Mc264Hooks.CLS_CREATIVE_SCREEN, screenRaw, false, resolver);
+            check(screenPatched != null, "patched CreativeModeInventoryScreen (client)");
+            List<VerifyError> screenErrs = ClassFileHooker.verify(screenPatched, resolver);
+            check(screenErrs.isEmpty(),
+                "0 ClassFile.verify errors on CreativeModeInventoryScreen: " + screenErrs);
+            byte[] prRaw = readResource(cl, Mc264Hooks.CLS_PARTICLE_RESOURCES + ".class");
+            byte[] prPatched = Mc264Hooks.patchClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, prRaw, false, resolver);
+            check(prPatched != null, "patched ParticleResources (client)");
+            List<VerifyError> prErrs = ClassFileHooker.verify(prPatched, resolver);
+            check(prErrs.isEmpty(), "0 ClassFile.verify errors on ParticleResources: " + prErrs);
+        }
+
+        private static byte[] readResource(ClassLoader cl, String res) throws IOException {
+            try (InputStream in = cl.getResourceAsStream(res)) {
+                if (in == null) {
+                    throw new IOException("Missing classpath resource: " + res);
+                }
+                return in.readAllBytes();
+            }
+        }
+
+        private static void testCanonicalContentHash() {
+            checkEq(0L, Mc264RegistrySwap.computeCanonicalContentHash(List.of(), new byte[0]),
+                "empty canonical_content_hash is 0");
+            checkEq(0L, Mc264RegistrySwap.computeCanonicalContentHash(null, null),
+                "null canonical_content_hash is 0");
+            byte[] mcnt = "MCNT-sample".getBytes(StandardCharsets.UTF_8);
+            var a = new Mc264RegistrySwap.ModIdVersion("alpha", "1.0.0");
+            var b = new Mc264RegistrySwap.ModIdVersion("beta", "2.3.4");
+            long h1 = Mc264RegistrySwap.computeCanonicalContentHash(List.of(a, b), mcnt);
+            long h2 = Mc264RegistrySwap.computeCanonicalContentHash(List.of(b, a), mcnt);
+            check(h1 != 0L && h1 == h2, "canonical_content_hash is independent of mod order");
+            long hVer = Mc264RegistrySwap.computeCanonicalContentHash(
+                List.of(a, new Mc264RegistrySwap.ModIdVersion("beta", "2.3.5")), mcnt);
+            check(hVer != h1, "canonical_content_hash changes on version change");
+            long hMcnt = Mc264RegistrySwap.computeCanonicalContentHash(
+                List.of(a, b), "MCNT-other".getBytes(StandardCharsets.UTF_8));
+            check(hMcnt != h1, "canonical_content_hash changes on MCNT change");
+            long hSplit1 = Mc264RegistrySwap.computeCanonicalContentHash(
+                List.of(new Mc264RegistrySwap.ModIdVersion("ab", "c")), null);
+            long hSplit2 = Mc264RegistrySwap.computeCanonicalContentHash(
+                List.of(new Mc264RegistrySwap.ModIdVersion("a", "bc")), null);
+            check(hSplit1 != hSplit2, "canonical_content_hash avoids id/version boundary collision");
+        }
+
+        private static void applyAllPendingComponents(HolderLookup.Provider lookup) {
+            for (DataComponentInitializers.PendingComponents<?> pending
+                : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(lookup)) {
+                pending.apply();
+            }
+        }
+
+        private static void assertAllSixFrozen(String label) {
+            check(((MarrowRegistryReset) (Object) BuiltInRegistries.BLOCK).marrow$isFrozen(),
+                "BLOCK frozen " + label);
+            check(((MarrowRegistryReset) (Object) BuiltInRegistries.ITEM).marrow$isFrozen(),
+                "ITEM frozen " + label);
+            check(((MarrowRegistryReset) (Object) BuiltInRegistries.ENTITY_TYPE).marrow$isFrozen(),
+                "ENTITY_TYPE frozen " + label);
+            check(((MarrowRegistryReset) (Object) BuiltInRegistries.SOUND_EVENT).marrow$isFrozen(),
+                "SOUND_EVENT frozen " + label);
+            check(((MarrowRegistryReset) (Object) BuiltInRegistries.CREATIVE_MODE_TAB).marrow$isFrozen(),
+                "CREATIVE_MODE_TAB frozen " + label);
+            check(((MarrowRegistryReset) (Object) BuiltInRegistries.MOB_EFFECT).marrow$isFrozen(),
+                "MOB_EFFECT frozen " + label);
+            check(((MarrowRegistryReset) (Object) BuiltInRegistries.PARTICLE_TYPE).marrow$isFrozen(),
+                "PARTICLE_TYPE frozen " + label);
+            check(((MarrowRegistryReset) (Object) BuiltInClientRegistries.ENTITY_RENDERER).marrow$isFrozen(),
+                "ENTITY_RENDERER frozen " + label);
+            check(((MarrowRegistryReset) (Object) BuiltInClientRegistries.PARTICLE_PROVIDER).marrow$isFrozen(),
+                "PARTICLE_PROVIDER frozen " + label);
+        }
+
+        private static void assertExactVanillaSizes(
+            int vBlocks, int vItems, int vEntities, int vSounds, int vTabs,
+            int vRenderers, int vStates, int vDci, int vByBlock, String label
+        ) {
+            checkEq(vBlocks, BuiltInRegistries.BLOCK.size(), "BLOCK size " + label);
+            checkEq(vItems, BuiltInRegistries.ITEM.size(), "ITEM size " + label);
+            checkEq(vEntities, BuiltInRegistries.ENTITY_TYPE.size(), "ENTITY_TYPE size " + label);
+            checkEq(vSounds, BuiltInRegistries.SOUND_EVENT.size(), "SOUND_EVENT size " + label);
+            checkEq(vTabs, BuiltInRegistries.CREATIVE_MODE_TAB.size(), "CREATIVE_MODE_TAB size " + label);
+            checkEq(vRenderers, BuiltInClientRegistries.ENTITY_RENDERER.size(), "ENTITY_RENDERER size " + label);
+            checkEq(vStates, Block.BLOCK_STATE_REGISTRY.size(), "BLOCK_STATE_REGISTRY size " + label);
+            checkEq(vDci, ((MarrowListReset) (Object) BuiltInRegistries.DATA_COMPONENT_INITIALIZERS).marrow$size(),
+                "DCI size " + label);
+            checkEq(vByBlock, Item.BY_BLOCK.size(), "Item.BY_BLOCK size " + label);
+            Mc264RegistrySwap.VanillaSnapshot vs = Mc264RegistrySwap.vanillaSnapshot();
+            checkEq(vs.mobEffect().count(), BuiltInRegistries.MOB_EFFECT.size(), "MOB_EFFECT size " + label);
+            checkEq(vs.particleType().count(), BuiltInRegistries.PARTICLE_TYPE.size(), "PARTICLE_TYPE size " + label);
+            Mc264RegistrySwap.RegistrySnapshot pps = Mc264ClientRegistrySwap.vanillaParticleProviderSnapshot();
+            checkEq(pps.count(), BuiltInClientRegistries.PARTICLE_PROVIDER.size(), "PARTICLE_PROVIDER size " + label);
+        }
+
+        private static byte[] buildSingleBoxMsh2(
+            int blockIdx, int stateKey, int channel,
+            int minX, int minY, int minZ, int maxX, int maxY, int maxZ
+        ) {
+            int poolOff = Msh2ShapeReader.HEADER_BYTES + Msh2ShapeReader.INDEX_ENTRY_BYTES;
+            int crcOff = poolOff + Msh2ShapeReader.BOX_BYTES;
+            byte[] buf = new byte[crcOff + Msh2ShapeReader.CRC_BYTES];
+            ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+            bb.putInt(0, Msh2ShapeReader.MAGIC);
+            bb.putShort(4, (short) Msh2ShapeReader.VERSION);
+            bb.putShort(6, (short) 0);
+            bb.putInt(8, 1);
+            bb.putInt(12, 1);
+            int rec = Msh2ShapeReader.HEADER_BYTES;
+            bb.putInt(rec, blockIdx);
+            bb.putShort(rec + 4, (short) stateKey);
+            bb.put(rec + 6, (byte) channel);
+            bb.put(rec + 7, (byte) 0);
+            bb.putInt(rec + 8, 0);
+            bb.putInt(rec + 12, 1);
+            bb.putShort(poolOff, (short) minX);
+            bb.putShort(poolOff + 2, (short) minY);
+            bb.putShort(poolOff + 4, (short) minZ);
+            bb.putShort(poolOff + 6, (short) maxX);
+            bb.putShort(poolOff + 8, (short) maxY);
+            bb.putShort(poolOff + 10, (short) maxZ);
+            CRC32 crc = new CRC32();
+            crc.update(buf, 0, crcOff);
+            bb.putInt(crcOff, (int) crc.getValue());
+            return buf;
+        }
+    }
+
+    /** Minimal {@code MCNT} v1 binary encoder for test packs. */
+    private static final class McntBuilder {
+        private record Blk(String id, int stateBits) {}
+        private record Itm(String id, int maxStack, int durability, int category, int harvestTier,
+                           float miningSpeed, int blockId, int tabId) {}
+        private record Ent(String id) {}
+        private record Eff(String id, int color, int category, boolean instant) {}
+        private record Snd(String id, float range, int flags) {}
+        private record Prt(String id, int colorRgba, float size, float gravity, int lifetime, int flags) {}
+        private record Tab(String id, String title, int iconItemId, int sortOrder) {}
+        private record Base(int blockIdx, int kind, String of) {}
+        private record Meta(int itemIdx, String repair, String asset, String sound) {}
+
+        private final List<Blk> blocks = new ArrayList<>();
+        private final List<Itm> items = new ArrayList<>();
+        private final List<Ent> entities = new ArrayList<>();
+        private final List<Eff> effects = new ArrayList<>();
+        private final List<Snd> sounds = new ArrayList<>();
+        private final List<Prt> particles = new ArrayList<>();
+        private final List<Tab> tabs = new ArrayList<>();
+        private final List<Base> bases = new ArrayList<>();
+        private final List<Meta> metas = new ArrayList<>();
+        private byte[] msh2;
+
+        McntBuilder block(String id, int stateBits) {
+            blocks.add(new Blk(id, stateBits));
+            return this;
+        }
+
+        McntBuilder plainItem(String id, int maxStack, int tabId) {
+            items.add(new Itm(id, maxStack, 0, ItemDef88.ITEM_PLAIN, 0, 0.0f, -1, tabId));
+            return this;
+        }
+
+        McntBuilder blockItem(String id, int blockId, int tabId) {
+            items.add(new Itm(id, 64, 0, ItemDef88.ITEM_BLOCK_ITEM, 0, 0.0f, blockId, tabId));
+            return this;
+        }
+
+        McntBuilder toolItem(String id, int durability, int harvestTier, float miningSpeed, int tabId) {
+            items.add(new Itm(id, 1, durability, ItemDef88.ITEM_TOOL, harvestTier, miningSpeed, -1, tabId));
+            return this;
+        }
+
+        McntBuilder entity(String id) {
+            entities.add(new Ent(id));
+            return this;
+        }
+
+        McntBuilder effect(String id, int color, int category, boolean instant) {
+            effects.add(new Eff(id, color, category, instant));
+            return this;
+        }
+
+        McntBuilder sound(String id, float range, int flags) {
+            sounds.add(new Snd(id, range, flags));
+            return this;
+        }
+
+        McntBuilder particle(String id, int colorRgba, float size, float gravity, int lifetime, int flags) {
+            particles.add(new Prt(id, colorRgba, size, gravity, lifetime, flags));
+            return this;
+        }
+
+        McntBuilder tab(String id, String title, int iconItemId, int sortOrder) {
+            tabs.add(new Tab(id, title, iconItemId, sortOrder));
+            return this;
+        }
+
+        McntBuilder msh2(byte[] msh2Bytes) {
+            this.msh2 = msh2Bytes;
+            return this;
+        }
+
+        McntBuilder stairsBase(int blockIdx, String of) {
+            bases.add(new Base(blockIdx, McntDefs.BLOCK_BASE_STAIRS, of));
+            return this;
+        }
+
+        McntBuilder itemMeta(int itemIdx, String repair, String asset, String sound) {
+            metas.add(new Meta(itemIdx, repair, asset, sound));
+            return this;
+        }
+
+        byte[] build() {
+            ByteArrayOutputStream pool = new ByteArrayOutputStream();
+            int cursor = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+            int blkOff = cursor;
+            cursor += blocks.size() * McntDefs.STRIDE_BLOCK;
+            int itmOff = cursor;
+            cursor += items.size() * ItemDef88.STRIDE;
+            int entOff = cursor;
+            cursor += entities.size() * McntDefs.STRIDE_ENTITY;
+            int effOff = cursor;
+            cursor += effects.size() * McntDefs.STRIDE_EFFECT;
+            int sndOff = cursor;
+            cursor += sounds.size() * McntDefs.STRIDE_SOUND;
+            int prtOff = cursor;
+            cursor += particles.size() * McntDefs.STRIDE_PARTICLE;
+            int tabOff = cursor;
+            cursor += tabs.size() * McntDefs.STRIDE_CREATIVE_TAB;
+            int poolOff = cursor;
+
+            int[][] blkStr = new int[blocks.size()][];
+            for (int i = 0; i < blocks.size(); i++) blkStr[i] = addStr(pool, blocks.get(i).id());
+            int[][] itmStr = new int[items.size()][];
+            for (int i = 0; i < items.size(); i++) itmStr[i] = addStr(pool, items.get(i).id());
+            int[][] entStr = new int[entities.size()][];
+            for (int i = 0; i < entities.size(); i++) entStr[i] = addStr(pool, entities.get(i).id());
+            int[][] effStr = new int[effects.size()][];
+            for (int i = 0; i < effects.size(); i++) effStr[i] = addStr(pool, effects.get(i).id());
+            int[][] sndStr = new int[sounds.size()][];
+            for (int i = 0; i < sounds.size(); i++) sndStr[i] = addStr(pool, sounds.get(i).id());
+            int[][] prtStr = new int[particles.size()][];
+            for (int i = 0; i < particles.size(); i++) prtStr[i] = addStr(pool, particles.get(i).id());
+            int[][] tabIdStr = new int[tabs.size()][];
+            int[][] tabTitleStr = new int[tabs.size()][];
+            for (int i = 0; i < tabs.size(); i++) {
+                tabIdStr[i] = addStr(pool, tabs.get(i).id());
+                tabTitleStr[i] = addStr(pool, tabs.get(i).title());
+            }
+
+            int[][] baseOfStr = new int[bases.size()][];
+            for (int i = 0; i < bases.size(); i++) baseOfStr[i] = addStr(pool, bases.get(i).of());
+            int[][] metaRepStr = new int[metas.size()][];
+            int[][] metaAstStr = new int[metas.size()][];
+            int[][] metaSndStr = new int[metas.size()][];
+            for (int i = 0; i < metas.size(); i++) {
+                metaRepStr[i] = addStr(pool, metas.get(i).repair());
+                metaAstStr[i] = addStr(pool, metas.get(i).asset());
+                metaSndStr[i] = addStr(pool, metas.get(i).sound());
+            }
+
+            byte[] poolBytes = pool.toByteArray();
+            int total = poolOff + poolBytes.length;
+            int msh2Off = 0;
+            int mblbOff = 0;
+            int mitmOff = 0;
+            int flags = 0;
+            if (msh2 != null && msh2.length > 0) {
+                msh2Off = (total + 7) & ~7;
+                total = msh2Off + msh2.length;
+                flags |= Msh2ShapeReader.MCNT_FLAG_BLOCK_SHAPES_V2;
+            }
+            if (!bases.isEmpty()) {
+                mblbOff = (total + 7) & ~7;
+                total = mblbOff + McntDefs.MBLB_HEADER_BYTES + bases.size() * McntDefs.STRIDE_BLOCK_BASE;
+                flags |= McntDefs.MCNT_FLAG_BLOCK_BASES;
+            }
+            if (!metas.isEmpty()) {
+                mitmOff = (total + 7) & ~7;
+                total = mitmOff + McntDefs.MITM_HEADER_BYTES + metas.size() * McntDefs.STRIDE_ITEM_META;
+                flags |= McntDefs.MCNT_FLAG_ITEM_META;
+            }
+
+            ByteBuffer bb = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN);
+            bb.putInt(0, ItemDef88.MCNT_MAGIC);
+            bb.putInt(4, ItemDef88.MCNT_VERSION);
+            bb.putInt(8, flags);
+            bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+            bb.putLong(16, total);
+            bb.putInt(24, poolOff);
+            bb.putInt(28, poolBytes.length);
+
+            putDir(bb, McntDefs.TBL_BLOCK, blkOff, blocks.size(), McntDefs.STRIDE_BLOCK, 0);
+            putDir(bb, ItemDef88.TBL_ITEM, itmOff, items.size(), ItemDef88.STRIDE, msh2Off);
+            putDir(bb, McntDefs.TBL_FLUID, 0, 0, 0, mblbOff);
+            putDir(bb, McntDefs.TBL_CHEMICAL, 0, 0, 0, mitmOff);
+            putDir(bb, McntDefs.TBL_ENTITY, entOff, entities.size(), McntDefs.STRIDE_ENTITY, 0);
+            putDir(bb, McntDefs.TBL_EFFECT, effOff, effects.size(), McntDefs.STRIDE_EFFECT, 0);
+            putDir(bb, McntDefs.TBL_SOUND, sndOff, sounds.size(), McntDefs.STRIDE_SOUND, 0);
+            putDir(bb, McntDefs.TBL_PARTICLE, prtOff, particles.size(), McntDefs.STRIDE_PARTICLE, 0);
+            putDir(bb, McntDefs.TBL_CREATIVE_TAB, tabOff, tabs.size(), McntDefs.STRIDE_CREATIVE_TAB, 0);
+            putDir(bb, McntDefs.TBL_KEYBIND, 0, 0, McntDefs.STRIDE_KEYBIND, 0);
+
+            for (int i = 0; i < blocks.size(); i++) {
+                Blk b = blocks.get(i);
+                int at = blkOff + i * McntDefs.STRIDE_BLOCK;
+                bb.putLong(at, Xxh64.hash(b.id()));
+                bb.putInt(at + 8, blkStr[i][0]);
+                bb.putInt(at + 12, blkStr[i][1]);
+                bb.putFloat(at + 16, 2.0f);
+                bb.putFloat(at + 20, 6.0f);
+                bb.putShort(at + 30, (short) b.stateBits());
+                bb.putInt(at + 32, McntDefs.BLK_OPAQUE);
+            }
+            for (int i = 0; i < items.size(); i++) {
+                Itm it = items.get(i);
+                int at = itmOff + i * ItemDef88.STRIDE;
+                bb.putLong(at + ItemDef88.OFF_ID_HASH, Xxh64.hash(it.id()));
+                bb.putInt(at + ItemDef88.OFF_NAME_OFF, itmStr[i][0]);
+                bb.putInt(at + ItemDef88.OFF_NAME_LEN, itmStr[i][1]);
+                bb.putShort(at + ItemDef88.OFF_MAX_STACK, (short) it.maxStack());
+                bb.putInt(at + ItemDef88.OFF_DURABILITY, it.durability());
+                bb.put(at + ItemDef88.OFF_CATEGORY, (byte) it.category());
+                bb.put(at + ItemDef88.OFF_HARVEST_TIER, (byte) it.harvestTier());
+                bb.putFloat(at + ItemDef88.OFF_MINING_SPEED, it.miningSpeed());
+                bb.putInt(at + ItemDef88.OFF_BLOCK_ID, it.blockId());
+                bb.putInt(at + ItemDef88.OFF_TAB_ID, it.tabId());
+            }
+            for (int i = 0; i < entities.size(); i++) {
+                Ent e = entities.get(i);
+                int at = entOff + i * McntDefs.STRIDE_ENTITY;
+                bb.putLong(at, Xxh64.hash(e.id()));
+                bb.putInt(at + 8, entStr[i][0]);
+                bb.putInt(at + 12, entStr[i][1]);
+                bb.putFloat(at + 16, 0.8f);
+                bb.putFloat(at + 20, 0.8f);
+                bb.putFloat(at + 28, 20.0f);
+                bb.putInt(at + 48, McntDefs.ENT_SUMMONABLE | McntDefs.ENT_SAVEABLE);
+            }
+            for (int i = 0; i < effects.size(); i++) {
+                Eff ef = effects.get(i);
+                int at = effOff + i * McntDefs.STRIDE_EFFECT;
+                bb.putLong(at, Xxh64.hash(ef.id()));
+                bb.putInt(at + 8, effStr[i][0]);
+                bb.putInt(at + 12, effStr[i][1]);
+                bb.putInt(at + 16, ef.color());
+                bb.put(at + 20, (byte) ef.category());
+                bb.put(at + 21, (byte) (ef.instant() ? 1 : 0));
+            }
+            for (int i = 0; i < particles.size(); i++) {
+                Prt p = particles.get(i);
+                int at = prtOff + i * McntDefs.STRIDE_PARTICLE;
+                bb.putLong(at, Xxh64.hash(p.id()));
+                bb.putInt(at + 8, prtStr[i][0]);
+                bb.putInt(at + 12, prtStr[i][1]);
+                bb.putInt(at + 16, p.colorRgba());
+                bb.putFloat(at + 20, p.size());
+                bb.putFloat(at + 24, p.gravity());
+                bb.putShort(at + 28, (short) p.lifetime());
+                bb.putInt(at + 32, 0);
+                bb.putInt(at + 36, p.flags());
+            }
+            for (int i = 0; i < sounds.size(); i++) {
+                Snd s = sounds.get(i);
+                int at = sndOff + i * McntDefs.STRIDE_SOUND;
+                bb.putLong(at, Xxh64.hash(s.id()));
+                bb.putInt(at + 8, sndStr[i][0]);
+                bb.putInt(at + 12, sndStr[i][1]);
+                bb.putFloat(at + 24, 1.0f);
+                bb.putFloat(at + 28, 1.0f);
+                bb.putFloat(at + 32, s.range());
+                bb.putInt(at + 36, s.flags());
+            }
+            for (int i = 0; i < tabs.size(); i++) {
+                Tab t = tabs.get(i);
+                int at = tabOff + i * McntDefs.STRIDE_CREATIVE_TAB;
+                bb.putLong(at, Xxh64.hash(t.id()));
+                bb.putInt(at + 8, tabIdStr[i][0]);
+                bb.putInt(at + 12, tabIdStr[i][1]);
+                bb.putInt(at + 16, tabTitleStr[i][0]);
+                bb.putInt(at + 20, tabTitleStr[i][1]);
+                bb.putInt(at + 24, t.iconItemId());
+                bb.putShort(at + 28, (short) t.sortOrder());
+            }
+            bb.position(poolOff);
+            bb.put(poolBytes);
+            if (msh2Off > 0) {
+                bb.position(msh2Off);
+                bb.put(msh2);
+            }
+            if (mblbOff > 0) {
+                bb.putInt(mblbOff, McntDefs.MBLB_MAGIC);
+                bb.putInt(mblbOff + 4, bases.size());
+                bb.putInt(mblbOff + 8, McntDefs.STRIDE_BLOCK_BASE);
+                bb.putInt(mblbOff + 12, McntDefs.MBLB_VERSION);
+                for (int i = 0; i < bases.size(); i++) {
+                    Base b = bases.get(i);
+                    int rec = mblbOff + McntDefs.MBLB_HEADER_BYTES + i * McntDefs.STRIDE_BLOCK_BASE;
+                    bb.putInt(rec, b.blockIdx());
+                    bb.put(rec + 4, (byte) b.kind());
+                    bb.put(rec + 5, (byte) 0);
+                    bb.putShort(rec + 6, (short) 0);
+                    bb.putInt(rec + 8, baseOfStr[i][0]);
+                    bb.putInt(rec + 12, baseOfStr[i][1]);
+                }
+            }
+            if (mitmOff > 0) {
+                bb.putInt(mitmOff, McntDefs.MITM_MAGIC);
+                bb.putInt(mitmOff + 4, metas.size());
+                bb.putInt(mitmOff + 8, McntDefs.STRIDE_ITEM_META);
+                bb.putInt(mitmOff + 12, McntDefs.MITM_VERSION);
+                for (int i = 0; i < metas.size(); i++) {
+                    Meta m = metas.get(i);
+                    int rec = mitmOff + McntDefs.MITM_HEADER_BYTES + i * McntDefs.STRIDE_ITEM_META;
+                    bb.putInt(rec, m.itemIdx());
+                    bb.putInt(rec + 4, 0);
+                    bb.putInt(rec + 8, metaRepStr[i][0]);
+                    bb.putInt(rec + 12, metaRepStr[i][1]);
+                    bb.putInt(rec + 16, metaAstStr[i][0]);
+                    bb.putInt(rec + 20, metaAstStr[i][1]);
+                    bb.putInt(rec + 24, metaSndStr[i][0]);
+                    bb.putInt(rec + 28, metaSndStr[i][1]);
+                }
+            }
+            return bb.array();
+        }
+
+        private static void putDir(ByteBuffer bb, int tbl, int off, int count, int stride, int ext) {
+            int d = ItemDef88.MCNT_HEADER_BYTES + tbl * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+            bb.putInt(d, count > 0 ? off : 0);
+            bb.putInt(d + 4, count);
+            bb.putInt(d + 8, stride);
+            bb.putInt(d + 12, ext);
+        }
+
+        private static int[] addStr(ByteArrayOutputStream pool, String s) {
+            if (s == null || s.isEmpty()) {
+                return new int[] { 0, 0 };
+            }
+            byte[] b = s.getBytes(StandardCharsets.UTF_8);
+            int off = pool.size();
+            pool.write(b, 0, b.length);
+            return new int[] { off, b.length };
+        }
+    }
+}

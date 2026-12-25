@@ -59,6 +59,7 @@ public final class DedicatedServerTest {
         "Mc264Atmosphere",
         "Mc264BlockAppearance",
         "Mc264ClientRecipes",
+        "Mc264ClientRegistrySwap",
         "Mc264ContainerScreen",
         "Mc264LodRenderer",
         "Mc264Particles",
@@ -206,6 +207,20 @@ public final class DedicatedServerTest {
                 throw new AssertionError("Mc264Hooks must target container class on dedicated server: " + containerCls);
             }
         }
+        for (String swapCls : List.of(
+            Mc264Hooks.CLS_MAPPED_REGISTRY,
+            Mc264Hooks.CLS_ID_MAPPER,
+            Mc264Hooks.CLS_DATA_COMPONENT_INITIALIZERS,
+            Mc264Hooks.CLS_STAT_TYPE,
+            Mc264Hooks.CLS_CREATIVE_MODE_TABS
+        )) {
+            if (!serverTargets.contains(swapCls)) {
+                throw new AssertionError("Mc264Hooks must target registry-swap class on dedicated server: " + swapCls);
+            }
+        }
+        if (serverTargets.contains(Mc264Hooks.CLS_CREATIVE_SCREEN)) {
+            throw new AssertionError("Mc264Hooks must not target CreativeModeInventoryScreen on dedicated server");
+        }
         if (!Mc264RenderAccelHooks.targetClasses(true).isEmpty()) {
             throw new AssertionError("Mc264RenderAccelHooks must not target any class on a dedicated server");
         }
@@ -256,6 +271,10 @@ public final class DedicatedServerTest {
                 Object wi = wiCls.getConstructor().newInstance();
                 if (wiCls.getMethod("tracker").invoke(wi) == null) {
                     throw new AssertionError("Mc264WorldIdentity.tracker must be non-null on dedicated server");
+                }
+                Class<?> swapCls = Class.forName("com.marrow.mc264.Mc264RegistrySwap", true, serverLoader);
+                if (swapCls.getMethod("vanillaSnapshot").invoke(null) != null) {
+                    throw new AssertionError("Mc264RegistrySwap.vanillaSnapshot must start null on dedicated server");
                 }
                 Class<?> adCls = Class.forName("com.marrow.mc264.Mc264Adapter", true, serverLoader);
                 Object adapter = adCls.getConstructor(rtCls).newInstance(rt);
