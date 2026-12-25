@@ -684,7 +684,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 567u32
+        assert total_ops == 574u32
 
         // Contiguous Core opcodes through OP_CORE_DEV_EMIT (0x0028) and bounds check at 0x0029.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -826,7 +826,15 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_SLOT_META_EX) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_CREATIVE_ORDER) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_MOUNT_ENTITY) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0577u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_PLAYER_HEAD) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_PUSH_POSE) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_POP_POSE) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_ITEM_EX) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_SEND_SYSTEM_MESSAGE) == abi_vtable.SVC_BIT_NET
+        assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_CAMERA_MATRICES) == abi_vtable.SVC_BIT_GPU
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x057Bu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_NET, 0x0314u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_GPU, 0x0640u32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_BLOCK_PLACEMENT_STATE (0x075A) and bounds check at 0x075B.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -933,9 +941,10 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_DEATH_EVENT_TEXT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_WORLD_BORDER) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_ITEM_COOLDOWN) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_TEAM) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_HEIGHTMAP_Y) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_CLIENT_BLOCK_EVENTS) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0781u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0782u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_LOOT_EDIT (0x0839) and bounds check at 0x083A.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -16310,7 +16319,7 @@ test "issue_338_runtime_raycast_shapes_mbf1_and_vtable" {
             assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 4.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, marrow.RAYCAST_COLLISION).get()?.z == 13i32
             assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 4.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, marrow.RAYCAST_OUTLINE).get()?.z == 12i32
             // Invalid flags / non-positive dist.
-            assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 0.5f64, y: 65.25f64, z: 9.5f64 }, fwd, 8.0f32, 8u32) is .None
+            assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 0.5f64, y: 65.25f64, z: 9.5f64 }, fwd, 8.0f32, 16u32) is .None
             assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 0.5f64, y: 65.25f64, z: 9.5f64 }, fwd, 0.0f32, marrow.RAYCAST_COLLISION) is .None
         }
 
@@ -16331,7 +16340,7 @@ test "issue_338_runtime_raycast_shapes_mbf1_and_vtable" {
         assert dh.x == 2i32 && dh.z == 12i32 && dh.block_id == 4u32 && dh.face == prim.FACE_NORTH && dh.dist == 2.625f32
 
         // Invalid flag bits rejected with SVC_ERR_BAD_ARG.
-        assert marrow.encode_raycast_shapes_req(mut req, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, 8u32)
+        assert marrow.encode_raycast_shapes_req(mut req, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, 16u32)
         sys.SysC.msys_mem_write(in_addr, req)
         assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, sflags, 0u64, 0u32, marrow.OP_WR_RAYCAST_SHAPES, in_addr, 60u32, out_addr, 53u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
         assert marrow.encode_raycast_shapes_req(mut req, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, 0x8000_0000u32)

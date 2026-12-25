@@ -5751,6 +5751,21 @@ priv fn svc_decode_item_rect_req(src: [u8]) -> Option<(str, marrow.ItemView, mar
     .Some((move id, move stack, rect))
 }
 
+priv fn svc_decode_item_ex_req(src: [u8]) -> Option<(str, marrow.ItemView, marrow.Rect, u32, u8)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(id) = svc_take_str(mut r) else { return .None }
+    let .Some(stack) = svc_take_item_view(mut r) else { return .None }
+    let .Some(rect) = svc_take_rect(mut r) else { return .None }
+    let .Some(tint_rgba) = r.read_u32_le() else { return .None }
+    let .Some(flags) = r.read_u8() else { return .None }
+    let .Some(pad0) = r.read_u8() else { return .None }
+    let .Some(pad1) = r.read_u16_le() else { return .None }
+    if r.remaining() != 0u64 || pad0 != 0u8 || pad1 != 0u16 || (flags & (~marrow.UI_ITEM_FLAG_MASK)) != 0u8 {
+        return .None
+    }
+    .Some((move id, move stack, rect, tint_rgba, flags))
+}
+
 priv fn svc_slot_ex(
     mut ctx: ui.UiContext,
     id: str,
@@ -5970,6 +5985,14 @@ priv fn svc_dispatch_ui_bytes_aux(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         ui.item(mut ctx, id, stack, r)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_ITEM_EX {
+        let .Some((id, stack, r, tint_rgba, _flags)) = svc_decode_item_ex_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if (tint_rgba & 0xFFu32) != 0u32 && hp_rect_finite(r) && r.w > 0.0f32 && r.h > 0.0f32 {
+            ui.item(mut ctx, id, stack, r)
+        }
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_UI_REGION {
         let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
@@ -6882,6 +6905,7 @@ priv fn svc_dispatch_gpu(
     {
         rt_svc_dispatch_gpu_atmo(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_GPU_CAMERA_STATE
+        || op == marrow.OP_GPU_CAMERA_MATRICES
         || op == marrow.OP_GPU_SET_SMOOTH_CAMERA
         || op == marrow.OP_GPU_SET_HAND_HIDDEN
         || op == marrow.OP_GPU_SET_BLOCK_OUTLINE_HIDDEN
@@ -7650,7 +7674,9 @@ priv fn svc_dispatch_world_read(
         svc_wr_entity_spawn(bh, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_PLAYER_MENU_INFO && op <= marrow.OP_WR_PLAYER_MENU_SLOTS {
         svc_wr_menu_ex(bh, op, in_bytes, out_ptr, out_cap)
-    } else if op >= marrow.OP_WR_DEATH_EVENT_TEXT && op <= marrow.OP_WR_PLAYER_ITEM_COOLDOWN {
+    } else if (op >= marrow.OP_WR_DEATH_EVENT_TEXT && op <= marrow.OP_WR_PLAYER_ITEM_COOLDOWN)
+        || op == marrow.OP_WR_PLAYER_TEAM
+    {
         svc_wr_world_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_PORT_SLOT_COUNT && op <= marrow.OP_WR_PORT_SLOTS_QUERY {
         svc_wr_port_be_ops(bh, op, in_bytes, out_ptr, out_cap)
@@ -9008,7 +9034,9 @@ priv fn svc_dispatch_decoded(
     } else if svc_id == abi_vtable.SVC_ASSETS {
         svc_dispatch_assets(bh, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_NET {
-        if op >= marrow.OP_NET_SEND_LOSSY_SERVER {
+        if op == marrow.OP_NET_SEND_SYSTEM_MESSAGE {
+            svc_dispatch_send_player_message(bh, in_bytes, out_ptr, out_cap)
+        } else if op >= marrow.OP_NET_SEND_LOSSY_SERVER {
             svc_dispatch_net_lossy(bh, op, in_bytes, out_ptr, out_cap)
         } else if op >= marrow.OP_NET_BULK_SUBSCRIBE {
             svc_dispatch_net_bulk(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
@@ -9055,6 +9083,9 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_SET_HUD_INSET
             || op == marrow.OP_UI_PLAY_CLIENT_SOUND
             || op == marrow.OP_UI_ADD_CLIENT_MESSAGE
+            || op == marrow.OP_UI_PLAYER_HEAD
+            || op == marrow.OP_UI_PUSH_POSE
+            || op == marrow.OP_UI_POP_POSE
             || op == marrow.OP_UI_HOVERED_TOOLTIP
             || op == marrow.OP_UI_ADD_TOOLTIP_LINE
             || (op >= marrow.OP_UI_TOOLTIP_CONTEXT && op <= marrow.OP_UI_TOOLTIP_SHOW_ITEM)
@@ -9072,6 +9103,9 @@ priv fn svc_dispatch_decoded(
                 || op == marrow.OP_UI_SET_HUD_INSET
                 || op == marrow.OP_UI_PLAY_CLIENT_SOUND
                 || op == marrow.OP_UI_ADD_CLIENT_MESSAGE
+                || op == marrow.OP_UI_PLAYER_HEAD
+                || op == marrow.OP_UI_PUSH_POSE
+                || op == marrow.OP_UI_POP_POSE
             {
                 svc_dispatch_ui_hud_phase(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_MENU_INFO
@@ -9202,7 +9236,7 @@ priv fn svc_dispatch_decoded(
         if op == marrow.OP_UI_DISPLAY_ITEM_ACTIVATION {
             return svc_ui_display_item_activation(bh, in_bytes, out_ptr, out_cap)
         }
-        if (op == marrow.OP_UI_SET_SCREEN_MENU_META || op == marrow.OP_UI_SPRITE_EX || op == marrow.OP_UI_TEXT_EDIT_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_SPANS) && bh != 0u64 {
+        if (op == marrow.OP_UI_SET_SCREEN_MENU_META || op == marrow.OP_UI_SPRITE_EX || op == marrow.OP_UI_ITEM_EX || op == marrow.OP_UI_TEXT_EDIT_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_SPANS) && bh != 0u64 {
             let b_chk_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_chk_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_chk_bx)
             let is_srv: bool = b_chk_sl[0u64].is_server_hook
@@ -9241,6 +9275,12 @@ priv fn svc_dispatch_decoded(
                     return abi_vtable.SVC_ERR_BAD_ARG
                 }
                 rt_hud_phase_emit_item(bh, stack, r)
+                return abi_vtable.SVC_ERR_OK
+            } else if op == marrow.OP_UI_ITEM_EX {
+                let .Some((_id, stack, r, tint_rgba, flags)) = svc_decode_item_ex_req(in_bytes) else {
+                    return abi_vtable.SVC_ERR_BAD_ARG
+                }
+                rt_hud_phase_emit_item_ex(bh, stack, r, tint_rgba, flags)
                 return abi_vtable.SVC_ERR_OK
             } else if op == marrow.OP_UI_PUSH_CLIP {
                 if in_bytes.len() != marrow.RECT_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }

@@ -408,6 +408,19 @@ final class Mc264BlockFacts {
                 varies = true;
                 outlineBoxes = EMPTY_BOXES;
             }
+            try {
+                VoxelShape vis = state.getVisualShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, CollisionContext.empty());
+                if (vis == null || vis.isEmpty()) {
+                    flags |= BlockFactsCodec.BLOCK_VISUAL_EMPTY;
+                } else if (vis != shape) {
+                    float[] visBoxes = shapeToBoxes(vis, shapeCache);
+                    if (!Arrays.equals(visBoxes, boxes) && Arrays.equals(visBoxes, outlineBoxes)) {
+                        flags |= BlockFactsCodec.BLOCK_VISUAL_OUTLINE;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Context-dependent visual shape; fall back to collision shape.
+            }
             if (varies) {
                 flags |= BlockFactsCodec.BLOCK_SHAPE_VARIES;
             }

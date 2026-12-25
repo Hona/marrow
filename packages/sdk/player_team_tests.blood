@@ -1,0 +1,255 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn pw_t_zero_alloc_codecs() -> bool {
+    let info: PlayerTeamInfo = PlayerTeamInfo {
+        team_name_hash: 0x1122_3344_5566_7788u64,
+        color_rgb: 0x0055_FFFFu32,
+        flags: PLAYER_TEAM_FLAG_ONLINE | PLAYER_TEAM_FLAG_HAS_TEAM | PLAYER_TEAM_FLAG_HAS_COLOR,
+        team_name: "aqua",
+        prefix: "§b[A] ",
+        suffix: "§r!",
+        formatted_name: "§b[A] Steve§r!",
+    }
+    let empty: [u8; 0] = []
+    let need: i64 = encode_player_team(mut empty, info)
+    if need <= 24i64 { return false }
+    let buf: [u8; 256] = [0u8; 256]
+    if encode_player_team(mut buf, info) != need { return false }
+
+    let hbuf: [u8; 40] = [0u8; 40]
+    let dst: Rect = Rect { x: 4.0f32, y: 8.0f32, w: 16.0f32, h: 16.0f32 }
+    if !encode_ui_player_head_req(mut hbuf, 1u64, 2u64, dst, 0xFFFF_FF80u32, PLAYER_HEAD_FLAG_HAT | PLAYER_HEAD_FLAG_DEFAULT_FALLBACK) {
+        return false
+    }
+    let .Some((hi, lo, _dr, ti, fl)) = decode_ui_player_head_req(hbuf) else { return false }
+    if hi != 1u64 || lo != 2u64 || ti != 0xFFFF_FF80u32 || fl != (PLAYER_HEAD_FLAG_HAT | PLAYER_HEAD_FLAG_DEFAULT_FALLBACK) {
+        return false
+    }
+    if encode_ui_player_head_req(mut hbuf, 1u64, 2u64, dst, 0xFFFF_FFFFu32, 0x80u8) {
+        return false
+    }
+
+    let pbuf: [u8; 20] = [0u8; 20]
+    if !encode_ui_push_pose_req(mut pbuf, 10.0f32, 20.0f32, 1.5f32, 2.0f32, 0.7853982f32) {
+        return false
+    }
+    let .Some((tx, ty, sx, sy, rot)) = decode_ui_push_pose_req(pbuf) else { return false }
+    if tx != 10.0f32 || ty != 20.0f32 || sx != 1.5f32 || sy != 2.0f32 || rot != 0.7853982f32 {
+        return false
+    }
+
+    let m: CameraMatrices = camera_matrices_empty()
+    m.cam_pos = Vec3d { x: 1.5f64, y: 65.62f64, z: -3.25f64 }
+    m.view[0u64] = 1.0f32
+    m.view[5u64] = 1.0f32
+    m.view[10u64] = 1.0f32
+    m.view[15u64] = 1.0f32
+    m.proj[0u64] = 1.75f32
+    m.proj[15u64] = 1.0f32
+    m.partial_tick = 0.5f32
+    m.flags = CAM_MAT_VALID | CAM_MAT_HAS_BOB
+    let mbuf: [u8; 160] = [0u8; 160]
+    if !encode_camera_matrices(mut mbuf, m) { return false }
+    let .Some(dm) = decode_camera_matrices(mbuf) else { return false }
+    dm.cam_pos.x == 1.5f64 && dm.proj[0u64] == 1.75f32 && dm.partial_tick == 0.5f32 && dm.flags == (CAM_MAT_VALID | CAM_MAT_HAS_BOB)
+}
+
+test "pillar_k_pw_codecs_and_validation" {
+    assert pw_t_zero_alloc_codecs()
+
+    let info: PlayerTeamInfo = PlayerTeamInfo {
+        team_name_hash: 0xDEAD_BEEF_CAFE_0001u64,
+        color_rgb: 0x0012_3456u32,
+        flags: PLAYER_TEAM_FLAG_ONLINE | PLAYER_TEAM_FLAG_HAS_TEAM | PLAYER_TEAM_FLAG_HAS_COLOR | PLAYER_TEAM_FLAG_ALLOW_FRIENDLY_FIRE,
+        team_name: "red_squad",
+        prefix: "§#123456[R] ",
+        suffix: "§7*",
+        formatted_name: "§#123456[R] Alex§7*",
+    }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n: i64 = encode_player_team(mut buf, info)
+    assert n > 24i64
+    let .Some(dec) = decode_player_team(buf[0u64..n.to_u64()]) else {
+        assert false
+        return
+    }
+    assert dec.team_name_hash == info.team_name_hash
+    assert dec.color_rgb == 0x0012_3456u32
+    assert dec.flags == info.flags
+    assert dec.team_name == "red_squad"
+    assert dec.prefix == "§#123456[R] "
+    assert dec.suffix == "§7*"
+    assert dec.formatted_name == "§#123456[R] Alex§7*"
+
+    // Truncated and invalid-UTF-8 and unknown-flag payloads fail closed.
+    assert decode_player_team(buf[0u64..(n.to_u64() - 1u64)]) is .None
+    let bad: [u8; 1024] = buf
+    bad[24u64] = 0xFFu8
+    assert decode_player_team(bad[0u64..n.to_u64()]) is .None
+    let bad_fl: [u8; 1024] = buf
+    wire.put_u32_le(mut bad_fl, 12u64, 1u32 << 7u32)
+    assert decode_player_team(bad_fl[0u64..n.to_u64()]) is .None
+
+    // Non-finite / zero-scale pose args and non-finite camera matrices rejected.
+    let nanf: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    assert !ui_pose_args_valid(nanf, 0.0f32, 1.0f32, 1.0f32, 0.0f32)
+    assert !ui_pose_args_valid(0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    assert !ui_pose_args_valid(0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    assert ui_pose_args_valid(1.0f32, -2.0f32, -1.0f32, 2.0f32, 3.14f32)
+    let bm: CameraMatrices = camera_matrices_empty()
+    bm.flags = CAM_MAT_VALID
+    bm.proj[3u64] = nanf
+    let mb: [u8; 160] = [0u8; 160]
+    assert !encode_camera_matrices(mut mb, bm)
+}
+
+test "pillar_k_pw_sim_host_teams_hud_matrices_net_and_raycast" {
+    let s = sim_new()
+    defer sim_close(move s)
+
+    let hi: u64 = 0x0102_0304_0506_0708u64
+    let lo: u64 = 0x1112_1314_1516_1718u64
+    let tinfo: PlayerTeamInfo = PlayerTeamInfo {
+        team_name_hash: 0x99u64,
+        color_rgb: 0x00FF_5555u32,
+        flags: PLAYER_TEAM_FLAG_ONLINE | PLAYER_TEAM_FLAG_HAS_TEAM | PLAYER_TEAM_FLAG_HAS_COLOR,
+        team_name: "crimson",
+        prefix: "§c",
+        suffix: "",
+        formatted_name: "§cSteve",
+    }
+    sim_set_player_team(s, hi, lo, .Some(tinfo))
+
+    let cm: CameraMatrices = camera_matrices_empty()
+    cm.cam_pos = Vec3d { x: 10.0f64, y: 70.0f64, z: 20.0f64 }
+    cm.view[0u64] = 1.0f32
+    cm.proj[0u64] = 2.0f32
+    cm.partial_tick = 0.25f32
+    cm.flags = CAM_MAT_VALID | CAM_MAT_HAS_WARP
+    sim_set_camera_matrices(s, .Some(cm))
+
+    // Set up glass (BLOCK_VISUAL_EMPTY), mud (BLOCK_VISUAL_OUTLINE), and a far stone block at z = 1200 (> 512).
+    let cube: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let low: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.875f32, 1.0f32]
+    sim_register_block_state(s, 10u32, "minecraft:glass", true, BLOCK_VISUAL_EMPTY, 0.3f32, cube)
+    sim_register_block_state(s, 11u32, "minecraft:stone", true, BLOCK_NEEDS_TOOL, 1.5f32, cube)
+    sim_register_block_state(s, 12u32, "minecraft:mud", true, BLOCK_VISUAL_OUTLINE, 0.5f32, low)
+    sim_set_block_outline_boxes(s, 12u32, cube)
+
+    provide { SimHost(s) } {
+        WorldWrite.set_block(0i32, 0i32, 64i32, 5i32, 10u32)
+        WorldWrite.set_block(0i32, 0i32, 64i32, 10i32, 11u32)
+        WorldWrite.set_block(0i32, 2i32, 64i32, 5i32, 12u32)
+        WorldWrite.set_block(0i32, 4i32, 64i32, 1200i32, 11u32)
+        WorldWrite.set_block(0i32, 6i32, 64i32, 4200i32, 11u32)
+        // player_team probe, read, offline, nil
+        let probe: [u8; 0] = []
+        let need: i64 = WorldRead.player_team(hi, lo, mut probe)
+        assert need > 24i64
+        let out: [u8; 256] = [0u8; 256]
+        assert WorldRead.player_team(hi, lo, mut out) == need
+        let .Some(got) = decode_player_team(out[0u64..need.to_u64()]) else {
+            assert false
+            return
+        }
+        assert got.team_name == "crimson" && got.formatted_name == "§cSteve"
+        assert WorldRead.player_team(0u64, 0u64, mut out) == 0i64
+        assert WorldRead.player_team(999u64, 1u64, mut out) == 0i64
+
+        // camera_matrices
+        let .Some(gm) = Gpu.camera_matrices() else {
+            assert false
+            return
+        }
+        assert gm.cam_pos.y == 70.0f64 && gm.proj[0u64] == 2.0f32
+
+        // push_pose outside HOOK_HUD_PHASE returns false
+        assert !Ui.push_pose(1.0f32, 2.0f32, 1.0f32, 1.0f32, 0.5f32)
+        // player_head rejects nil UUID and bad dst
+        assert !Ui.player_head(0u64, 0u64, Rect { x: 0.0f32, y: 0.0f32, w: 8.0f32, h: 8.0f32 }, 0xFFFF_FFFFu32, 0u8)
+        assert !Ui.player_head(hi, lo, Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 8.0f32 }, 0xFFFF_FFFFu32, 0u8)
+        assert Ui.player_head(hi, lo, Rect { x: 2.0f32, y: 3.0f32, w: 16.0f32, h: 16.0f32 }, 0xFFFF_FF80u32, PLAYER_HEAD_FLAG_HAT)
+
+        // Net.send_system_message (without WorldWrite!)
+        assert Net.send_system_message(LOCAL_PLAYER_ID, MSG_KIND_SYSTEM, "Ping channel set")
+        assert !Net.send_system_message(LOCAL_PLAYER_ID, MSG_KIND_CHAT, "nope")
+
+        // RAYCAST_VISUAL skips glass (z=5) and hits stone (z=10); COLLISION hits glass (z=5).
+        let fwd: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+        let hc: BlockHit = WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 }, fwd, 20.0f32, RAYCAST_COLLISION).get()?
+        assert hc.z == 5i32
+        let hv: BlockHit = WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 }, fwd, 20.0f32, RAYCAST_VISUAL).get()?
+        assert hv.z == 10i32
+
+        // BLOCK_VISUAL_OUTLINE: ray at y=64.95 misses 0.875 collision box, hits 1.0 visual/outline box.
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 2.5f64, y: 64.95f64, z: 0.5f64 }, fwd, 20.0f32, RAYCAST_COLLISION) is .None
+        let hm: BlockHit = WorldRead.raycast_shapes(0i32, Vec3d { x: 2.5f64, y: 64.95f64, z: 0.5f64 }, fwd, 20.0f32, RAYCAST_VISUAL).get()?
+        assert hm.z == 5i32
+
+        // Distance cap raised from 512 to 4096 (hits 1200, clamps 5000 -> 4096 so misses 4200).
+        let hfar: BlockHit = WorldRead.raycast_shapes(0i32, Vec3d { x: 4.5f64, y: 64.5f64, z: 0.5f64 }, fwd, 2048.0f32, RAYCAST_VISUAL).get()?
+        assert hfar.z == 1200i32
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 6.5f64, y: 64.5f64, z: 0.5f64 }, fwd, 5000.0f32, RAYCAST_VISUAL) is .None
+    }
+
+    // Inside HOOK_HUD_PHASE: push_pose caps at 16, pop_pose underflow is a no-op, item_ex records tint/flags.
+    sim_set_hud_phase_context(s, .Some(HudPhaseContext {
+        phase: HUD_PHASE_POST_HUD, flags: 0u8, gui_width: 640i32, gui_height: 360i32, gui_ticks: 1i32,
+        x: 0i32, y: 0i32, row_height: 0i32, regen_heart_index: -1i32, health: 20i32, display_health: 20i32,
+        absorption: 0i32, vehicle_max_hearts: 0i32, max_health: 20.0f32, partial_tick: 0.0f32,
+    }))
+    provide { SimHost(s) } {
+        let i: u32 = 0u32
+        while i < UI_MAX_POSE_DEPTH {
+            assert Ui.push_pose(1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.1f32)
+            i += 1u32
+        }
+        assert !Ui.push_pose(1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.1f32)
+        Ui.pop_pose()
+        assert Ui.push_pose(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32)
+        let iv: ItemView = item_view_empty()
+        iv.id = "minecraft:diamond"
+        iv.count = 4u32
+        Ui.item_ex("p", iv, Rect { x: 10.0f32, y: 10.0f32, w: 32.0f32, h: 32.0f32 }, 0xFFFF_FF80u32, UI_ITEM_FLAG_EXACT_SIZE | UI_ITEM_FLAG_NO_DECORATIONS | UI_ITEM_FLAG_NO_POP)
+    }
+
+    sim_clear_player_teams(s)
+    provide { SimHost(s) } {
+        let out: [u8; 64] = [0u8; 64]
+        assert WorldRead.player_team(hi, lo, mut out) == 0i64
+    }
+    assert BLOCK_VISUAL_EMPTY == (1u32 << 26u32)
+    assert BLOCK_VISUAL_OUTLINE == (1u32 << 27u32)
+}
+
+test "pillar_k_pw_content_mouse_keybind_roundtrip_and_validation" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    content.ContentPackBuilder.add_mouse_keybind(mut b, "pingwheel", "ping_location", "pingwheel.name", 5u16, 0u16, content.KEYCTX_INGAME)
+    let .Ok(raw) = content.ContentPackBuilder.finish_checked(move b) else {
+        assert false
+        return
+    }
+    let .Some(kb) = content.keybind_at(raw.view_of(), 0u32) else {
+        assert false
+        return
+    }
+    assert kb.key_type == content.KEYTYPE_MOUSE
+    assert kb.default_key == 5u16
+    assert kb.context == content.KEYCTX_INGAME
+
+    let b0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    content.ContentPackBuilder.add_mouse_keybind(mut b0, "pingwheel", "bad0", "cat", 0u16, 0u16, content.KEYCTX_INGAME)
+    assert content.ContentPackBuilder.finish_checked(move b0) is .Err { .. }
+
+    let b33: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    content.ContentPackBuilder.add_mouse_keybind(mut b33, "pingwheel", "bad33", "cat", 33u16, 0u16, content.KEYCTX_INGAME)
+    assert content.ContentPackBuilder.finish_checked(move b33) is .Err { .. }
+
+    let bt: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    content.ContentPackBuilder.add_keybind(mut bt, "pingwheel", "badt", "cat", content.KeybindDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32,
+        default_key: 65u16, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: 2u8,
+    })
+    assert content.ContentPackBuilder.finish_checked(move bt) is .Err { .. }
+}

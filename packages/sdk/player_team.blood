@@ -1,0 +1,267 @@
+namespace marrow
+
+// Vanilla scoreboard `PlayerTeam` query wire codec and `SimHost` support
+// for `WorldRead.player_team` (`OP_WR_PLAYER_TEAM`).
+
+/// Fixed header byte size of an encoded `WorldRead.player_team` payload (`24` bytes).
+pub const PLAYER_TEAM_HDR_BYTES: u64 = 24u64
+/// Maximum total encoded byte size of a `WorldRead.player_team` payload (`1024` bytes).
+pub const PLAYER_TEAM_MAX_BYTES: u64 = 1024u64
+/// Maximum UTF-8 byte length of `PlayerTeamInfo.team_name` (`128` bytes).
+pub const PLAYER_TEAM_MAX_NAME_BYTES: u64 = 128u64
+/// Maximum UTF-8 byte length of `PlayerTeamInfo.prefix` (`256` bytes).
+pub const PLAYER_TEAM_MAX_PREFIX_BYTES: u64 = 256u64
+/// Maximum UTF-8 byte length of `PlayerTeamInfo.suffix` (`256` bytes).
+pub const PLAYER_TEAM_MAX_SUFFIX_BYTES: u64 = 256u64
+/// Maximum UTF-8 byte length of `PlayerTeamInfo.formatted_name` (`360` bytes).
+pub const PLAYER_TEAM_MAX_FORMATTED_BYTES: u64 = 360u64
+
+/// `PlayerTeamInfo.flags` bit 0: player is currently online/known on the querying side.
+pub const PLAYER_TEAM_FLAG_ONLINE: u32 = 1u32 << 0u32
+/// `PlayerTeamInfo.flags` bit 1: player currently belongs to a vanilla scoreboard `PlayerTeam`.
+pub const PLAYER_TEAM_FLAG_HAS_TEAM: u32 = 1u32 << 1u32
+/// `PlayerTeamInfo.flags` bit 2: the player's team has an explicit `TeamColor` (`color_rgb` is set).
+pub const PLAYER_TEAM_FLAG_HAS_COLOR: u32 = 1u32 << 2u32
+/// `PlayerTeamInfo.flags` bit 3: `PlayerTeam.isAllowFriendlyFire()` is `true`.
+pub const PLAYER_TEAM_FLAG_ALLOW_FRIENDLY_FIRE: u32 = 1u32 << 3u32
+/// Bitmask of all valid `PlayerTeamInfo.flags` bits.
+pub const PLAYER_TEAM_FLAG_MASK: u32 =
+    PLAYER_TEAM_FLAG_ONLINE
+    | PLAYER_TEAM_FLAG_HAS_TEAM
+    | PLAYER_TEAM_FLAG_HAS_COLOR
+    | PLAYER_TEAM_FLAG_ALLOW_FRIENDLY_FIRE
+
+/// Decoded vanilla scoreboard `PlayerTeam` snapshot for one online player UUID.
+///
+/// `prefix`, `suffix`, and `formatted_name` use `§` legacy codes and `§#RRGGBB` hex colors
+/// compatible with `GLYPH_FLAG_RICH` and `HOOK_HUD_PHASE` text rendering.
+pub struct PlayerTeamInfo {
+    /// `xxh64(team_name, 0)`, or `0` when the player has no team.
+    pub team_name_hash: u64
+    /// `0x00RRGGBB` from `TeamColor.rgb()`, or `0x00FFFFFF` when the team has no explicit color.
+    pub color_rgb: u32
+    /// Bitmask of `PLAYER_TEAM_FLAG_*`.
+    pub flags: u32
+    /// Raw scoreboard team name (`PlayerTeam.getName()`), or `""` when on no team.
+    pub team_name: str
+    /// Formatted team prefix (`PlayerTeam.getPlayerPrefix()`), or `""`.
+    pub prefix: str
+    /// Formatted team suffix (`PlayerTeam.getPlayerSuffix()`), or `""`.
+    pub suffix: str
+    /// Formatted display name (`PlayerTeam.formatNameForTeam(team, name)`).
+    pub formatted_name: str
+}
+
+/// One simulated `(uuid_hi, uuid_lo) -> PlayerTeamInfo` record stored in `SimState`.
+pub struct SimPlayerTeamEntry {
+    /// Most-significant 64 bits of the player UUID.
+    pub uuid_hi: u64
+    /// Least-significant 64 bits of the player UUID.
+    pub uuid_lo: u64
+    /// Snapshot returned by `WorldRead.player_team`.
+    pub info: PlayerTeamInfo
+}
+
+/// Returns a deep clone of `info`.
+pub fn player_team_info_clone(info: PlayerTeamInfo) -> PlayerTeamInfo {
+    PlayerTeamInfo {
+        team_name_hash: info.team_name_hash,
+        color_rgb: info.color_rgb,
+        flags: info.flags,
+        team_name: info.team_name.clone(),
+        prefix: info.prefix.clone(),
+        suffix: info.suffix.clone(),
+        formatted_name: info.formatted_name.clone(),
+    }
+}
+
+/// Encodes `info` into `out` using the 24-byte LE header + 4 UTF-8 slices layout.
+///
+/// Copies `min(total, out.len())` bytes (so an empty `out` probes the required size) and returns
+/// `total` (`24..=1024`), or `-1` when `flags` has unknown bits or any field exceeds its cap.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_team(mut out: [u8], info: PlayerTeamInfo) -> i64 {
+    if (info.flags & (~PLAYER_TEAM_FLAG_MASK)) != 0u32 {
+        return -1i64
+    }
+    let nb: [u8] = info.team_name
+    let pb: [u8] = info.prefix
+    let sb: [u8] = info.suffix
+    let fb: [u8] = info.formatted_name
+    if nb.len() > PLAYER_TEAM_MAX_NAME_BYTES
+        || pb.len() > PLAYER_TEAM_MAX_PREFIX_BYTES
+        || sb.len() > PLAYER_TEAM_MAX_SUFFIX_BYTES
+        || fb.len() > PLAYER_TEAM_MAX_FORMATTED_BYTES
+    {
+        return -1i64
+    }
+    let total: u64 = PLAYER_TEAM_HDR_BYTES + nb.len() + pb.len() + sb.len() + fb.len()
+    if total > PLAYER_TEAM_MAX_BYTES {
+        return -1i64
+    }
+    if out.len() == 0u64 {
+        return total.to_i64()
+    }
+    let tmp: [u8; 1024] = [0u8; 1024]
+    let has_team: bool = (info.flags & PLAYER_TEAM_FLAG_HAS_TEAM) != 0u32
+    let has_color: bool = (info.flags & PLAYER_TEAM_FLAG_HAS_COLOR) != 0u32
+    let th: u64 = if has_team { info.team_name_hash } else { 0u64 }
+    let rgb: u32 = if has_color { info.color_rgb & 0x00FF_FFFFu32 } else { 0x00FF_FFFFu32 }
+    wire.put_u64_le(mut tmp, 0u64, th)
+    wire.put_u32_le(mut tmp, 8u64, rgb)
+    wire.put_u32_le(mut tmp, 12u64, info.flags)
+    wire.put_u16_le(mut tmp, 16u64, nb.len().to_u16())
+    wire.put_u16_le(mut tmp, 18u64, pb.len().to_u16())
+    wire.put_u16_le(mut tmp, 20u64, sb.len().to_u16())
+    wire.put_u16_le(mut tmp, 22u64, fb.len().to_u16())
+    let pos: u64 = PLAYER_TEAM_HDR_BYTES
+    let i: u64 = 0u64
+    while i < nb.len() {
+        tmp[pos + i] = nb[i]
+        i += 1u64
+    }
+    pos += nb.len()
+    i = 0u64
+    while i < pb.len() {
+        tmp[pos + i] = pb[i]
+        i += 1u64
+    }
+    pos += pb.len()
+    i = 0u64
+    while i < sb.len() {
+        tmp[pos + i] = sb[i]
+        i += 1u64
+    }
+    pos += sb.len()
+    i = 0u64
+    while i < fb.len() {
+        tmp[pos + i] = fb[i]
+        i += 1u64
+    }
+    let copy_n: u64 = if out.len() < total { out.len() } else { total }
+    i = 0u64
+    while i < copy_n {
+        out[i] = tmp[i]
+        i += 1u64
+    }
+    total.to_i64()
+}
+
+/// Decodes a `WorldRead.player_team` payload from `src`, returning `.None` if truncated,
+/// oversized, carrying unknown flag bits, or containing invalid UTF-8.
+pub fn decode_player_team(src: [u8]) -> Option<PlayerTeamInfo> {
+    if src.len() < PLAYER_TEAM_HDR_BYTES || src.len() > PLAYER_TEAM_MAX_BYTES {
+        return .None
+    }
+    let team_name_hash: u64 = wire.get_u64_le(src, 0u64)
+    let color_rgb: u32 = wire.get_u32_le(src, 8u64)
+    let flags: u32 = wire.get_u32_le(src, 12u64)
+    if (flags & (~PLAYER_TEAM_FLAG_MASK)) != 0u32 || (color_rgb & 0xFF00_0000u32) != 0u32 {
+        return .None
+    }
+    let nlen: u64 = wire.get_u16_le(src, 16u64).to_u64()
+    let plen: u64 = wire.get_u16_le(src, 18u64).to_u64()
+    let slen: u64 = wire.get_u16_le(src, 20u64).to_u64()
+    let flen: u64 = wire.get_u16_le(src, 22u64).to_u64()
+    if nlen > PLAYER_TEAM_MAX_NAME_BYTES
+        || plen > PLAYER_TEAM_MAX_PREFIX_BYTES
+        || slen > PLAYER_TEAM_MAX_SUFFIX_BYTES
+        || flen > PLAYER_TEAM_MAX_FORMATTED_BYTES
+    {
+        return .None
+    }
+    let total: u64 = PLAYER_TEAM_HDR_BYTES + nlen + plen + slen + flen
+    if total > src.len() || total > PLAYER_TEAM_MAX_BYTES {
+        return .None
+    }
+    let p0: u64 = PLAYER_TEAM_HDR_BYTES
+    let p1: u64 = p0 + nlen
+    let p2: u64 = p1 + plen
+    let p3: u64 = p2 + slen
+    let p4: u64 = p3 + flen
+    let team_name: str = std.text.from_utf8_slice(src[p0..p1]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let prefix: str = std.text.from_utf8_slice(src[p1..p2]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let suffix: str = std.text.from_utf8_slice(src[p2..p3]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let formatted_name: str = std.text.from_utf8_slice(src[p3..p4]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(PlayerTeamInfo {
+        team_name_hash,
+        color_rgb,
+        flags,
+        team_name: move team_name,
+        prefix: move prefix,
+        suffix: move suffix,
+        formatted_name: move formatted_name,
+    })
+}
+
+/// Reads the simulated `PlayerTeamInfo` for `(uuid_hi, uuid_lo)` from a locked `SimState`.
+/// Returns `0` when absent/offline or nil UUID, `>= 24` when present, or `-1` on invalid entry.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_team_locked(st: SimState, uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64 {
+    if uuid_hi == 0u64 && uuid_lo == 0u64 {
+        return 0i64
+    }
+    let i: u64 = 0u64
+    while i < st.player_teams.len() {
+        if st.player_teams[i].uuid_hi == uuid_hi && st.player_teams[i].uuid_lo == uuid_lo {
+            return encode_player_team(mut out, st.player_teams[i].info)
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Sets or removes the simulated `PlayerTeamInfo` returned by `WorldRead.player_team` for `(uuid_hi, uuid_lo)`.
+pub fn sim_set_player_team(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    info: Option<PlayerTeamInfo>,
+) {
+    if uuid_hi == 0u64 && uuid_lo == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.player_teams.len() {
+            if st.player_teams[i].uuid_hi == uuid_hi && st.player_teams[i].uuid_lo == uuid_lo {
+                match info {
+                    .Some(v) => {
+                        st.player_teams[i].info = player_team_info_clone(v)
+                    },
+                    .None => {
+                        try {
+                            let _removed: SimPlayerTeamEntry = st.player_teams.remove(i)?
+                        } catch {
+                            std.NotFound { .. } => {},
+                        }
+                    },
+                }
+                return
+            }
+            i += 1u64
+        }
+        if info is .Some(v) {
+            st.player_teams.push(SimPlayerTeamEntry {
+                uuid_hi,
+                uuid_lo,
+                info: player_team_info_clone(v),
+            })
+        }
+    })
+}
+
+/// Clears all simulated `PlayerTeamInfo` entries from `s`.
+pub fn sim_clear_player_teams(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.player_teams.clear()
+    })
+}

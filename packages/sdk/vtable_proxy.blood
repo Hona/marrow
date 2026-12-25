@@ -3419,6 +3419,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_lossy_transport_locked(st.lossy_net, player_id)
         })
     }
+    fn send_system_message(player_id: u32, kind: u8, text: str) -> bool {
+        let msg: str = text.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_send_player_message_locked(mut st, player_id, kind, msg)
+        })
+    }
 
     // --- 4: Admin ---
     fn exec_cmd(text: str) {
@@ -4303,6 +4309,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn camera_state() -> CameraState {
         std.sync.Shared.with_mutex<SimState, CameraState>(s, |mut st: SimState| -> CameraState {
             sim_camera_state_snapshot(st)
+        })
+    }
+    fn camera_matrices() -> Option<CameraMatrices> {
+        std.sync.Shared.with_mutex<SimState, Option<CameraMatrices>>(s, |mut st: SimState| -> Option<CameraMatrices> {
+            st.camera_matrices
         })
     }
     fn set_smooth_camera_override(mode: u8) -> bool {
@@ -5676,6 +5687,22 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         if total > 0i64 {
             let n: u64 = if total.to_u64() < 512u64 { total.to_u64() } else { 512u64 }
             let _w: u64 = copy_bytes_into(buf[0u64..n], mut out)
+        }
+        total
+    }
+    fn player_team(uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64 {
+        let (total, buf): (i64, [u8; 1024]) = std.sync.Shared.with_mutex<SimState, (i64, [u8; 1024])>(
+            s,
+            |mut st: SimState| -> (i64, [u8; 1024]) {
+                let tmp: [u8; 1024] = [0u8; 1024]
+                let n: i64 = sim_player_team_locked(st, uuid_hi, uuid_lo, mut tmp)
+                (n, tmp)
+            },
+        )
+        if total > 0i64 && out.len() > 0u64 {
+            let tu: u64 = total.to_u64()
+            let cn: u64 = if tu < out.len() { tu } else { out.len() }
+            let _: u64 = copy_bytes_into(buf[0u64..cn], mut out[0u64..cn])
         }
         total
     }
@@ -7987,6 +8014,76 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn menu_mount_entity() -> Option<ai.EntityId> {
         std.sync.Shared.with_mutex<SimState, Option<ai.EntityId>>(s, |mut st: SimState| -> Option<ai.EntityId> {
             st.wearables.mount_entity
+        })
+    }
+    fn player_head(uuid_hi: u64, uuid_lo: u64, dst: Rect, tint_rgba: u32, flags: u8) -> bool {
+        if (uuid_hi == 0u64 && uuid_lo == 0u64) || (flags & (~PLAYER_HEAD_FLAG_MASK)) != 0u8 {
+            return false
+        }
+        if !rect_is_finite(dst) || !(dst.w > 0.0f32) || !(dst.h > 0.0f32) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            st.player_head_draws.push(PlayerHeadDraw { uuid_hi, uuid_lo, dst, tint_rgba, flags })
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_PLAYER_HEAD, flags,
+                    key: uuid_hi ^ uuid_lo, rect: dst, rgba: tint_rgba,
+                })
+            }
+            true
+        })
+    }
+    fn push_pose(tx: f32, ty: f32, sx: f32, sy: f32, rot_rad: f32) -> bool {
+        if !ui_pose_args_valid(tx, ty, sx, sy, rot_rad) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let .Some(pc) = st.hud_phase_ctx else { return false }
+            if st.hud_pose_depth >= UI_MAX_POSE_DEPTH { return false }
+            st.hud_pose_depth += 1u32
+            st.hud_phase_draws.push(HudPhaseDraw {
+                phase: pc.phase, kind: HUD_PHASE_DRAW_PUSH_POSE, flags: 0u8,
+                key: rot_rad.to_bits().to_u64(),
+                rect: Rect { x: tx, y: ty, w: sx, h: sy },
+                rgba: 0u32,
+            })
+            true
+        })
+    }
+    fn pop_pose() {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            if st.hud_pose_depth == 0u32 { return }
+            st.hud_pose_depth -= 1u32
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_POP_POSE, flags: 0u8,
+                    key: 0u64, rect: Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }, rgba: 0u32,
+                })
+            }
+        })
+    }
+    fn item_ex(id: str, stack: ItemView, r: Rect, tint_rgba: u32, flags: u8) {
+        if (flags & (~UI_ITEM_FLAG_MASK)) != 0u8 || !rect_is_finite(r) || !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+            return
+        }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return }
+            if (tint_rgba & 0xFFu32) == 0u32 { return }
+            st.item_draws.push(ItemDraw {
+                id: id.clone()
+                stack: item_view_clone(stack)
+                bounds: r
+                layer: st.current_layer
+            })
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_ITEM_EX, flags,
+                    key: stack.key, rect: r, rgba: tint_rgba,
+                })
+            }
         })
     }
     fn client_option_int_set(opt_id: u32, val: i32) -> bool {
@@ -11819,6 +11916,7 @@ pub fn sim_set_hud_phase_context(
 ) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.hud_phase_ctx = ctx
+        st.hud_pose_depth = 0u32
     })
 }
 

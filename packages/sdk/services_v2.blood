@@ -983,6 +983,12 @@ pub shareable service Net {
     /// Returns the active lossy transport for `player_id` (`0` on the client means the connected
     /// server): `NET_TRANSPORT_NONE` (`0`), `NET_TRANSPORT_TCP` (`1`), or `NET_TRANSPORT_UDP` (`2`).
     fn lossy_transport(player_id: u32) -> u8
+    /// Server-only: sends a system chat or actionbar message (`MSG_KIND_SYSTEM` or `MSG_KIND_ACTIONBAR`,
+    /// optionally OR-ed with `MSG_FLAG_JSON` or `MSG_FLAG_TRANSLATABLE`) to `player_id` (or the
+    /// dedicated-server console when `player_id == LOCAL_PLAYER_ID` and `MSG_KIND_SYSTEM`) using `.Net`
+    /// instead of `.WorldWrite`. Same wire contract as `WorldWrite.send_player_message`; calling from
+    /// a client hook fails with `SVC_ERR_DENIED`.
+    fn send_system_message(player_id: u32, kind: u8, text: str) -> bool
 }
 
 /// Service `4` (`abi_vtable.SVC_ADMIN`): privileged host command execution, weather,
@@ -1515,6 +1521,27 @@ pub shareable service Ui {
     /// Returns the mounted `LivingEntity` handle when an `AbstractMountInventoryScreen`
     /// (such as `HorseInventoryScreen`) is currently open, or `.None`.
     fn menu_mount_entity() -> Option<ai.EntityId>
+    /// Draws a 2D 8x8 player skin face (via Minecraft `PlayerFaceExtractor`) scaled into `dst`
+    /// during `HOOK_HUD_PHASE` (`MHP1`), tinted by `tint_rgba` (`0xRRGGBBAA`) with
+    /// `PLAYER_HEAD_FLAG_*` (`HAT`, `UPSIDE_DOWN`, `DEFAULT_FALLBACK`). Returns `false` on a nil
+    /// UUID, unknown flags, non-finite or non-positive `dst`, outside `HOOK_HUD_PHASE`, or when the
+    /// `MHP1` stream is full. Client-only; denied on `.Server` hooks.
+    fn player_head(uuid_hi: u64, uuid_lo: u64, dst: Rect, tint_rgba: u32, flags: u8) -> bool
+    /// Pushes a 2D affine transform (`translate(tx, ty)`, then `rotate(rot_rad)`, then
+    /// `scale(sx, sy)`) onto the active `HOOK_HUD_PHASE` (`MHP1`) pose stack (capped at
+    /// `UI_MAX_POSE_DEPTH` = `16` per mod slot, auto-balanced on slot return and rolled back on
+    /// trap). Returns `false` for non-finite arguments, `sx == 0.0 || sy == 0.0`, depth overflow, or
+    /// outside `HOOK_HUD_PHASE`. Client-only; denied on `.Server` hooks.
+    fn push_pose(tx: f32, ty: f32, sx: f32, sy: f32, rot_rad: f32) -> bool
+    /// Pops the innermost 2D transform pushed by `Ui.push_pose` in the current mod slot's
+    /// `HOOK_HUD_PHASE` dispatch. No-op when no pose is open or outside `HOOK_HUD_PHASE`.
+    fn pop_pose()
+    /// Draws an item stack inside `r` during `HOOK_HUD_PHASE` (`MHP1`) with an explicit
+    /// `0xRRGGBBAA` `tint_rgba` (including alpha translucency such as `0.5`) and `UI_ITEM_FLAG_*`
+    /// (`EXACT_SIZE` to bypass the `>= 18x18 -> 16x16` slot clamp, `NO_DECORATIONS`, `NO_POP`).
+    /// Outside `HOOK_HUD_PHASE`, falls back to `Ui.item` when a `UiContext` is active and alpha is
+    /// non-zero. Client-only; denied on `.Server` hooks.
+    fn item_ex(id: str, stack: ItemView, r: Rect, tint_rgba: u32, flags: u8)
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -2531,6 +2558,11 @@ pub shareable service Gpu {
     /// Submits a batch of tightly packed 32-byte billboard particle instances bound to `tex_id`
     /// (`0` selects the built-in white texture, matching `particles_draw`).
     fn particles_draw_textured(blend: u8, tex_id: u32, instances_32b: [u8]) -> bool
+    /// Returns the exact per-frame camera world position and column-major 4x4 view/projection
+    /// matrices (including `CameraOffset` roll, `bobHurt`, `bobView`, portal/nausea warp, and active
+    /// `Gpu.set_fov` zoom), synced on `Camera.extractRenderState` and immediately before
+    /// `HOOK_HUD_PHASE`. Returns `.None` when not in a world or before the first camera extract.
+    fn camera_matrices() -> Option<CameraMatrices>
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -3079,6 +3111,12 @@ pub shareable service WorldRead {
     /// Copies up to `min(out.len(), CLIENT_BLK_POLL_MAX)` client-side block attack, local destroy, and
     /// integrated-server leaf-decay events with `seq > after_seq` from the bounded 256-entry ring. Client-only.
     fn client_block_events(after_seq: u64, mut out: [ClientBlockEvent]) -> u32
+    /// Queries the vanilla scoreboard `PlayerTeam` for an online player UUID on either `.Server` or
+    /// `.Client` (including remote online players outside entity-tracking range). Writes the
+    /// encoded 24-byte header + 4 UTF-8 slices into `out` (decode with `marrow.decode_player_team`),
+    /// copying `min(total, out.len())` bytes (empty `out` probes the required size). Returns `total`
+    /// (`24..=1024`) when online, `0` when unknown/offline or nil UUID, or `-1` when unavailable.
+    fn player_team(uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64
     /// Returns the mirrored vanilla container slot count at `(dim, x, y, z, face)`, or `0` if absent.
     fn port_slot_count(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u32
     /// Returns live vanilla container port metadata (slot count, sided, double-chest canonical pos, generation).
@@ -3451,8 +3489,10 @@ pub const RAYCAST_OUTLINE: u32 = 1u32
 pub const RAYCAST_HIT_FLUIDS: u32 = 2u32
 /// `WorldRead.raycast_shapes` flag bit 2: hit only fluid source states (`BLOCK_FLUID_SOURCE`, matching `ClipContext.Fluid.SOURCE_ONLY`).
 pub const RAYCAST_FLUID_SOURCE_ONLY: u32 = 4u32
-/// Bitmask of all valid `WorldRead.raycast_shapes` flag bits (`RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS | RAYCAST_FLUID_SOURCE_ONLY`).
-pub const RAYCAST_VALID_MASK: u32 = 7u32
+/// `WorldRead.raycast_shapes` flag bit 3: select visual shapes (`ClipContext.Block.VISUAL`), skipping `BLOCK_VISUAL_EMPTY` states (glass, panes, iron bars, powder snow) and using outline boxes for `BLOCK_VISUAL_OUTLINE` states (fences, mud, soul sand, snow layers). Takes precedence over `RAYCAST_OUTLINE` when both are set.
+pub const RAYCAST_VISUAL: u32 = 8u32
+/// Bitmask of all valid `WorldRead.raycast_shapes` flag bits (`RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS | RAYCAST_FLUID_SOURCE_ONLY | RAYCAST_VISUAL`).
+pub const RAYCAST_VALID_MASK: u32 = 15u32
 
 /// `ItemDetails.flags` bit 0: stack has an explicit custom name (`DataComponents.CUSTOM_NAME`).
 pub const ITEM_FLAG_CUSTOM_NAME: u32 = 1u32
@@ -3669,6 +3709,10 @@ pub const BLOCK_CONNECT_EXCEPTION: u32 = 1u32 << 23u32
 pub const BLOCK_SOLID_RENDER: u32 = 1u32 << 24u32
 /// `BlockFacts.flags` bit 25: `BlockState.isAir()` is `true`.
 pub const BLOCK_AIR: u32 = 1u32 << 25u32
+/// `BlockFacts.flags` bit 26: `BlockState.getVisualShape` is empty (glass, stained glass, panes, iron bars, powder snow).
+pub const BLOCK_VISUAL_EMPTY: u32 = 1u32 << 26u32
+/// `BlockFacts.flags` bit 27: `BlockState.getVisualShape` is non-empty, differs from collision, and matches the outline shape (fences, mud, soul sand, snow layers).
+pub const BLOCK_VISUAL_OUTLINE: u32 = 1u32 << 27u32
 
 /// Sentinel block-state ID written by `WorldRead.get_blocks` for unloaded sections or coordinates outside build height.
 pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32

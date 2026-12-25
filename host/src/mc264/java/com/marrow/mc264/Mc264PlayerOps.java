@@ -974,6 +974,9 @@ public final class Mc264PlayerOps {
         byte[] out,
         int outCap
     ) {
+        if (op == PlayerOpsCodec.SYNC_OP_PLAYER_TEAM) {
+            return Mc264Teams.handleSyncCall(srv, adapter, in, inLen, out, outCap);
+        }
         if (srv == null || !srv.isSameThread()) {
             return -1;
         }

@@ -1,0 +1,214 @@
+namespace runtime
+
+test "pillar_k_pw_mhp1_pose_balance_rollback_head_and_item_ex" {
+    provide { sys.SysC, RtC } {
+        let ph_addr: u64 = RtC.mrt_alloc_zero(HUD_PHASE_REGION_BYTES)
+        let in_addr: u64 = RtC.mrt_alloc_zero(2048u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(2048u64)
+        assert ph_addr != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(ph_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let nb: HostBridge = HostBridge.new()
+        nb.hud_phase.phase_addr = ph_addr
+        nb.hud_phase.phase_len = HUD_PHASE_REGION_BYTES
+        nb.hud_phase.current_ctx = .Some(marrow.HudPhaseContext {
+            phase: marrow.HUD_PHASE_POST_HUD, flags: 0u8, gui_width: 640i32, gui_height: 360i32, gui_ticks: 5i32,
+            x: 0i32, y: 0i32, row_height: 0i32, regen_heart_index: -1i32, health: 20i32, display_health: 20i32,
+            absorption: 0i32, vehicle_max_hearts: 0i32, max_health: 20.0f32, partial_tick: 0.0f32,
+        })
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let ui_svc: u32 = abi_vtable.SVC_UI
+        let ui_cap: u64 = abi_vtable.SVC_BIT_UI
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        // Capability denial on all 4 new Ui ops.
+        let preq: [u8; 20] = [0u8; 20]
+        assert marrow.encode_ui_push_pose_req(mut preq, 10.0f32, 20.0f32, 1.0f32, 1.0f32, 0.785f32)
+        sys.SysC.msys_mem_write(in_addr, preq)
+        assert svc_dispatch_with_handles(ui_svc, 0u64, fl, 0u64, 1u32, marrow.OP_UI_PUSH_POSE, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ui_svc, 0u64, fl, 0u64, 1u32, marrow.OP_UI_POP_POSE, in_addr, 0u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ui_svc, 0u64, fl, 0u64, 1u32, marrow.OP_UI_PLAYER_HEAD, in_addr, 40u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ui_svc, 0u64, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, 0u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Slot 1: push 2 poses + player_head + item_ex, forget to pop -> leave_slot(false) auto-balances 2 POP_POSEs!
+        rt_hud_phase_enter_slot()
+        let b1: [u8; 1] = [0u8; 1]
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_PUSH_POSE, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut b1)
+        assert b1[0u64] == 1u8
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_PUSH_POSE, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == 1i32
+
+        let hreq: [u8; 40] = [0u8; 40]
+        assert marrow.encode_ui_player_head_req(mut hreq, 11u64, 22u64, marrow.Rect { x: 0.0f32, y: 0.0f32, w: 8.0f32, h: 8.0f32 }, 0xFFFF_FF80u32, marrow.PLAYER_HEAD_FLAG_HAT)
+        sys.SysC.msys_mem_write(in_addr, hreq)
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_PLAYER_HEAD, in_addr, 40u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut b1)
+        assert b1[0u64] == 1u8
+
+        let iv: marrow.ItemView = marrow.item_view_empty()
+        iv.id = "minecraft:apple"
+        iv.count = 3u32
+        rt_hud_phase_emit_item_ex(bh, iv, marrow.Rect { x: 5.0f32, y: 6.0f32, w: 32.0f32, h: 32.0f32 }, 0xFFFF_FF80u32, marrow.UI_ITEM_FLAG_EXACT_SIZE | marrow.UI_ITEM_FLAG_NO_DECORATIONS)
+
+        rt_hud_phase_leave_slot(false)
+
+        let after1: HostBridge = rt_slot_take<HostBridge>(bh)
+        let saved_bytes: u64 = after1.hud_phase.stream_bytes
+        let saved_count: u32 = after1.hud_phase.stream_count
+        assert after1.hud_phase.slot_pose_depth == 0u32
+        // 2*PUSH_POSE(28) + HEAD(44) + ITEM_EX(60+15) + 2*POP_POSE(8) = 56 + 44 + 75 + 16 = 191
+        assert saved_count == 6u32
+        assert saved_bytes == 191u64
+        rt_slot_put<HostBridge>(bh, move after1)
+
+        // Verify trailing two records are MHP_CMD_POP_POSE.
+        let tail: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(ph_addr + MHP1_STREAM_DATA_OFF + 175u64, mut tail)
+        assert tail[0u64] == MHP_CMD_POP_POSE && tail[8u64] == MHP_CMD_POP_POSE
+
+        // Slot 2: push 16 poses (17th rejected), then trap -> rolled back cleanly to slot 1's cursor!
+        rt_hud_phase_enter_slot()
+        sys.SysC.msys_mem_write(in_addr, preq)
+        let i: u32 = 0u32
+        while i < MHP_MAX_POSE_DEPTH {
+            assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 2u32, marrow.OP_UI_PUSH_POSE, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == 1i32
+            sys.SysC.msys_mem_copy(out_addr, mut b1)
+            assert b1[0u64] == 1u8
+            i += 1u32
+        }
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 2u32, marrow.OP_UI_PUSH_POSE, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut b1)
+        assert b1[0u64] == 0u8
+        rt_hud_phase_leave_slot(true)
+
+        let after2: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert after2.hud_phase.stream_bytes == saved_bytes
+        assert after2.hud_phase.stream_count == saved_count
+        assert after2.hud_phase.slot_pose_depth == 0u32
+        // Server-hook denial on Ui ops.
+        after2.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move after2)
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_PUSH_POSE, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_POP_POSE, in_addr, 0u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_PLAYER_HEAD, in_addr, 40u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, 0u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+test "pillar_k_pw_camera_matrices_team_and_net_system_message_dispatch" {
+    provide { sys.SysC, RtC } {
+        let meta_cap: u64 = 4096u64
+        let meta_len: u64 = dual_ring_total_bytes(meta_cap)
+        let meta_addr: u64 = RtC.mrt_alloc_zero(meta_len)
+        let in_addr: u64 = RtC.mrt_alloc_zero(2048u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(2048u64)
+        defer RtC.mrt_free(meta_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        assert dual_ring_init(meta_addr, meta_cap)
+
+        let b: HostBridge = HostBridge.new()
+        let meta_cfg: str = "${meta_addr}:${meta_len}"
+        b.config.insert(CFG_GPU_META_RING.clone(), meta_cfg.clone())
+        rt_lod_refresh_cfg_key(mut b, CFG_GPU_META_RING, meta_cfg)
+        b.sim.player_teams.push(marrow.SimPlayerTeamEntry {
+            uuid_hi: 7u64,
+            uuid_lo: 9u64,
+            info: marrow.PlayerTeamInfo {
+                team_name_hash: 42u64,
+                color_rgb: 0x0055_FF55u32,
+                flags: marrow.PLAYER_TEAM_FLAG_ONLINE | marrow.PLAYER_TEAM_FLAG_HAS_TEAM | marrow.PLAYER_TEAM_FLAG_HAS_COLOR,
+                team_name: "green",
+                prefix: "§a",
+                suffix: "",
+                formatted_name: "§aAlex",
+            },
+        })
+
+        // Push in-world CameraState + CameraMatrices onto MGM1.
+        let srec: [u8; 24] = [0u8; 24]
+        let in_w: marrow.CameraState = marrow.CameraState {
+            fov_deg: 70.0f32, option_fov_deg: 70.0f32, hud_fov_deg: 70.0f32,
+            camera_type: marrow.CAMERA_TYPE_FIRST_PERSON,
+            flags: marrow.CAMERA_FLAG_INITIALIZED | marrow.CAMERA_FLAG_IN_WORLD,
+            pad: 0u16,
+        }
+        assert rt_mgm1_encode_camera_state(mut srec, in_w)
+        assert dual_ring_push(meta_addr, srec)
+
+        let cm: marrow.CameraMatrices = marrow.camera_matrices_empty()
+        cm.cam_pos = marrow.Vec3d { x: 3.0f64, y: 66.0f64, z: -4.0f64 }
+        cm.proj[0u64] = 2.5f32
+        cm.partial_tick = 0.5f32
+        cm.flags = marrow.CAM_MAT_VALID | marrow.CAM_MAT_HAS_BOB
+        let mrec: [u8; 168] = [0u8; 168]
+        assert rt_mgm1_encode_camera_matrices(mut mrec, cm)
+        assert dual_ring_push(meta_addr, mrec)
+
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        // OP_GPU_CAMERA_MATRICES: denied without cap, ok with cap, cleared on disconnect.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 1u32, marrow.OP_GPU_CAMERA_MATRICES, in_addr, 0u32, out_addr, 161u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_CAMERA_MATRICES, in_addr, 0u32, out_addr, 160u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_CAMERA_MATRICES, in_addr, 0u32, out_addr, 161u32, 0u64, bh) == 161i32
+        let mout: [u8; 161] = [0u8; 161]
+        sys.SysC.msys_mem_copy(out_addr, mut mout)
+        assert mout[0u64] == 1u8
+        let .Some(dm) = marrow.decode_camera_matrices(mout[1u64..161u64]) else {
+            assert false
+            return
+        }
+        assert dm.proj[0u64] == 2.5f32 && dm.cam_pos.x == 3.0f64
+
+        // Disconnect clears cached matrices.
+        let out_w: marrow.CameraState = in_w
+        out_w.flags = 0u8
+        assert rt_mgm1_encode_camera_state(mut srec, out_w)
+        assert dual_ring_push(meta_addr, srec)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_CAMERA_MATRICES, in_addr, 0u32, out_addr, 161u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut mout[0u64..1u64])
+        assert mout[0u64] == 0u8
+
+        // OP_WR_PLAYER_TEAM: denied without cap, probe (want=0), full read.
+        let treq: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut treq, 0u64, 7u64)
+        wire.put_u64_le(mut treq, 8u64, 9u64)
+        wire.put_u32_le(mut treq, 16u64, 0u32)
+        sys.SysC.msys_mem_write(in_addr, treq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, fl, 0u64, 1u32, marrow.OP_WR_PLAYER_TEAM, in_addr, 20u32, out_addr, 12u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, fl, 0u64, 1u32, marrow.OP_WR_PLAYER_TEAM, in_addr, 20u32, out_addr, 12u32, 0u64, bh) == 12i32
+        let thdr: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(out_addr, mut thdr)
+        let total: i64 = wire.get_i64_le(thdr, 0u64)
+        assert total > 24i64 && wire.get_u32_le(thdr, 8u64) == 0u32
+
+        // OP_NET_SEND_SYSTEM_MESSAGE: denied without .Net, works with .Net (no .WorldWrite!), rejects bad UTF-8.
+        let nreq: [u8; 10] = [0u8; 10]
+        wire.put_u32_le(mut nreq, 0u64, marrow.LOCAL_PLAYER_ID)
+        nreq[4u64] = marrow.MSG_KIND_SYSTEM
+        wire.put_u16_le(mut nreq, 6u64, 2u16)
+        nreq[8u64] = 104u8
+        nreq[9u64] = 105u8
+        sys.SysC.msys_mem_write(in_addr, nreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, 0u64, fl, 0u64, 1u32, marrow.OP_NET_SEND_SYSTEM_MESSAGE, in_addr, 10u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, 1u32, marrow.OP_NET_SEND_SYSTEM_MESSAGE, in_addr, 10u32, out_addr, 1u32, 0u64, bh) == 1i32
+        nreq[8u64] = 0xFFu8
+        sys.SysC.msys_mem_write(in_addr, nreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, 1u32, marrow.OP_NET_SEND_SYSTEM_MESSAGE, in_addr, 10u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+    }
+}

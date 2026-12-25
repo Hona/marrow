@@ -14,7 +14,7 @@ priv const SIM_WORLD_MAX_Y: i32 = 319i32
 priv const SIM_DEFAULT_INV_SLOTS: u64 = 41u64
 priv const SIM_DEFAULT_SLOT_LIMIT: i64 = 64i64
 priv const SIM_MAX_FILL_BLOCKS: i64 = 262144i64
-priv const SIM_MAX_RAYCAST_DIST: f64 = 512.0f64
+priv const SIM_MAX_RAYCAST_DIST: f64 = 4096.0f64
 priv const SIM_RAY_MAX_ORIGIN: f64 = 1.0e9f64
 priv const SIM_RAY_INF: f64 = 1.0e30f64
 priv const SIM_MAT_LUT_CAP: u64 = 4095u64
@@ -1812,6 +1812,10 @@ pub struct SimState {
     pub fov_scale: f32
     /// Simulated unscaled camera state returned by `Gpu.camera_state`.
     pub camera_state: CameraState
+    /// Simulated per-frame camera view/projection matrices returned by `Gpu.camera_matrices`.
+    pub camera_matrices: Option<CameraMatrices>
+    /// Simulated vanilla scoreboard `PlayerTeam` entries keyed by UUID for `WorldRead.player_team`.
+    pub player_teams: Vec<SimPlayerTeamEntry>
     /// Simulated user `Options.smoothCamera` setting prior to mod overrides.
     pub user_smooth_camera: bool
     /// Composed `SMOOTH_CAMERA_*` override mode set via `Gpu.set_smooth_camera_override`.
@@ -2084,6 +2088,10 @@ pub struct SimState {
     pub hud_insets: [i32; 3]
     /// Phase-tagged UI draws recorded while `hud_phase_ctx` is `.Some(...)`.
     pub hud_phase_draws: Vec<HudPhaseDraw>
+    /// Recorded `Ui.player_head` calls on `SimHost`.
+    pub player_head_draws: Vec<PlayerHeadDraw>
+    /// Current simulated `Ui.push_pose` nesting depth (`0..=UI_MAX_POSE_DEPTH`).
+    pub hud_pose_depth: u32
     /// Local-only client messages recorded via `Ui.add_client_message`.
     pub local_messages: Vec<LocalClientMessage>
     /// Active simulated `DebugKeyEvent` returned by `Input.debug_key_event()`.
@@ -2654,6 +2662,8 @@ pub fn SimState.new() -> SimState {
         viewport_h: 1080i32
         fov_scale: 1.0f32
         camera_state: camera_state_default_sim()
+        camera_matrices: .None
+        player_teams: Vec.new<SimPlayerTeamEntry>()
         user_smooth_camera: false
         smooth_camera_override: SMOOTH_CAMERA_INHERIT
         hand_hidden: false
@@ -2789,6 +2799,8 @@ pub fn SimState.new() -> SimState {
         hud_suppress_mask: 0u32
         hud_insets: [0i32; 3]
         hud_phase_draws: Vec.new<HudPhaseDraw>()
+        player_head_draws: Vec.new<PlayerHeadDraw>()
+        hud_pose_depth: 0u32
         local_messages: Vec.new<LocalClientMessage>()
         current_debug_key_event: .None
         debug_overlay_state: .None
@@ -3603,6 +3615,7 @@ priv fn sim_test_voxel_shape(
     st: SimState,
     blk: u32,
     use_outline: bool,
+    use_visual: bool,
     hit_fluids: bool,
     fluid_source_only: bool,
     lox: f64,
@@ -3624,7 +3637,9 @@ priv fn sim_test_voxel_shape(
     if (facts.flags & BLOCK_KNOWN) == 0u32 {
         return .Some((default_t, default_face))
     }
-    let shape_hit: Option<(f64, u8)> = if use_outline {
+    let shape_hit: Option<(f64, u8)> = if use_visual && (facts.flags & BLOCK_VISUAL_EMPTY) != 0u32 {
+        .None
+    } else if (use_visual && (facts.flags & BLOCK_VISUAL_OUTLINE) != 0u32) || (!use_visual && use_outline) {
         match st.block_outline_spans.lookup(sid) {
             .Some((ofb, obc)) => sim_test_box_pool(st.block_outline_boxes.view_of(), ofb, obc, lox, loy, loz, dx, dy, dz, max_t),
             .None => sim_test_box_pool(st.block_boxes.view_of(), facts.first_box, facts.box_count, lox, loy, loz, dx, dy, dz, max_t),
@@ -3695,6 +3710,7 @@ pub fn sim_raycast_shapes_locked(
     }
     let limit: f64 = if max_dist.to_f64() > SIM_MAX_RAYCAST_DIST { SIM_MAX_RAYCAST_DIST } else { max_dist.to_f64() }
     let use_outline: bool = (flags & RAYCAST_OUTLINE) != 0u32
+    let use_visual: bool = (flags & RAYCAST_VISUAL) != 0u32
     let hit_fluids: bool = (flags & RAYCAST_HIT_FLUIDS) != 0u32
     let fluid_source_only: bool = (flags & RAYCAST_FLUID_SOURCE_ONLY) != 0u32
 
@@ -3707,7 +3723,7 @@ pub fn sim_raycast_shapes_locked(
         let lox: f64 = origin.x - bx.to_f64()
         let loy: f64 = origin.y - by.to_f64()
         let loz: f64 = origin.z - bz.to_f64()
-        if sim_test_voxel_shape(st, start_blk, use_outline, hit_fluids, fluid_source_only, lox, loy, loz, dx, dy, dz, limit, 0.0f64, prim.FACE_NONE) is .Some((ht, hf)) {
+        if sim_test_voxel_shape(st, start_blk, use_outline, use_visual, hit_fluids, fluid_source_only, lox, loy, loz, dx, dy, dz, limit, 0.0f64, prim.FACE_NONE) is .Some((ht, hf)) {
             let hp: Vec3d = Vec3d { x: origin.x + dx * ht, y: origin.y + dy * ht, z: origin.z + dz * ht }
             return .Some(BlockHit { dim, x: bx, y: by, z: bz, face: hf, block_id: start_blk, hit_pos: hp, dist: ht.to_f32() })
         }
@@ -3744,7 +3760,7 @@ pub fn sim_raycast_shapes_locked(
     }
 
     let steps: u32 = 0u32
-    while steps < 2048u32 {
+    while steps < 16384u32 {
         let t: f64 = 0.0f64
         let face: u8 = prim.FACE_NONE
         if t_max_x <= t_max_y && t_max_x <= t_max_z {
@@ -3771,7 +3787,7 @@ pub fn sim_raycast_shapes_locked(
             let lox: f64 = origin.x - bx.to_f64()
             let loy: f64 = origin.y - by.to_f64()
             let loz: f64 = origin.z - bz.to_f64()
-            if sim_test_voxel_shape(st, blk, use_outline, hit_fluids, fluid_source_only, lox, loy, loz, dx, dy, dz, limit, t, face) is .Some((ht, hf)) {
+            if sim_test_voxel_shape(st, blk, use_outline, use_visual, hit_fluids, fluid_source_only, lox, loy, loz, dx, dy, dz, limit, t, face) is .Some((ht, hf)) {
                 let hp: Vec3d = Vec3d { x: origin.x + dx * ht, y: origin.y + dy * ht, z: origin.z + dz * ht }
                 return .Some(BlockHit { dim, x: bx, y: by, z: bz, face: hf, block_id: blk, hit_pos: hp, dist: ht.to_f32() })
             }
@@ -5353,6 +5369,8 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.dirty_chunks.clear()
         st.sprite_draws.clear()
         st.hud_phase_draws.clear()
+        st.player_head_draws.clear()
+        st.hud_pose_depth = 0u32
         st.nine_slice_draws.clear()
         st.tiled_draws.clear()
         st.submitted_inputs = Set.new<str>()

@@ -28,6 +28,131 @@ pub const SPRITE_TRANSFORM_MASK: u8 = 0x0Fu8
 pub const UI_SPRITE_EX_REQ_WIRE_BYTES: u64 = 48u64
 
 // ---------------------------------------------------------------------------
+// Player skin head, 2D pose stack, and extended item flags (`MHP1`)
+// ---------------------------------------------------------------------------
+
+/// `Ui.player_head` flag bit 0: draw the outer 8x8 hat/overlay skin layer.
+pub const PLAYER_HEAD_FLAG_HAT: u8 = 1u8 << 0u8
+/// `Ui.player_head` flag bit 1: draw the face upside down (Dinnerbone/Grumm).
+pub const PLAYER_HEAD_FLAG_UPSIDE_DOWN: u8 = 1u8 << 1u8
+/// `Ui.player_head` flag bit 2: fall back to `DefaultPlayerSkin.get(uuid)` when no online `PlayerInfo` skin is cached.
+pub const PLAYER_HEAD_FLAG_DEFAULT_FALLBACK: u8 = 1u8 << 2u8
+/// Bitmask of all valid `Ui.player_head` flag bits.
+pub const PLAYER_HEAD_FLAG_MASK: u8 =
+    PLAYER_HEAD_FLAG_HAT | PLAYER_HEAD_FLAG_UPSIDE_DOWN | PLAYER_HEAD_FLAG_DEFAULT_FALLBACK
+/// Fixed wire byte length of an `OP_UI_PLAYER_HEAD` request (`16 B` UUID + `16 B` dst + `4 B` tint + `1 B` flags + `3 B` pad).
+pub const UI_PLAYER_HEAD_REQ_WIRE_BYTES: u64 = 40u64
+
+/// Maximum nested `Ui.push_pose` depth per mod slot inside a single `HOOK_HUD_PHASE` dispatch.
+pub const UI_MAX_POSE_DEPTH: u32 = 16u32
+/// Fixed wire byte length of an `OP_UI_PUSH_POSE` request (`tx, ty, sx, sy, rot_rad: f32`).
+pub const UI_PUSH_POSE_REQ_WIRE_BYTES: u64 = 20u64
+
+/// `Ui.item_ex` flag bit 0: scale the 16x16 item to the exact `r.w x r.h` rectangle without clamping `>= 18x18` back to centered `16x16`.
+pub const UI_ITEM_FLAG_EXACT_SIZE: u8 = 1u8 << 0u8
+/// `Ui.item_ex` flag bit 1: omit vanilla `itemDecorations` (stack count, durability bar, cooldown overlay).
+pub const UI_ITEM_FLAG_NO_DECORATIONS: u8 = 1u8 << 1u8
+/// `Ui.item_ex` flag bit 2: omit the local-player inventory pickup `popTime` squeeze animation.
+pub const UI_ITEM_FLAG_NO_POP: u8 = 1u8 << 2u8
+/// Bitmask of all valid `Ui.item_ex` flag bits.
+pub const UI_ITEM_FLAG_MASK: u8 =
+    UI_ITEM_FLAG_EXACT_SIZE | UI_ITEM_FLAG_NO_DECORATIONS | UI_ITEM_FLAG_NO_POP
+
+/// Encodes a 40-byte `OP_UI_PLAYER_HEAD` request into `out`.
+@budget(max_heap_allocs: 0)
+pub fn encode_ui_player_head_req(
+    mut out: [u8],
+    uuid_hi: u64,
+    uuid_lo: u64,
+    dst: Rect,
+    tint_rgba: u32,
+    flags: u8,
+) -> bool {
+    if out.len() < UI_PLAYER_HEAD_REQ_WIRE_BYTES || (flags & (~PLAYER_HEAD_FLAG_MASK)) != 0u8 {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, uuid_hi)
+    wire.put_u64_le(mut out, 8u64, uuid_lo)
+    wire.put_u32_le(mut out, 16u64, dst.x.to_bits())
+    wire.put_u32_le(mut out, 20u64, dst.y.to_bits())
+    wire.put_u32_le(mut out, 24u64, dst.w.to_bits())
+    wire.put_u32_le(mut out, 28u64, dst.h.to_bits())
+    wire.put_u32_le(mut out, 32u64, tint_rgba)
+    out[36u64] = flags
+    out[37u64] = 0u8
+    out[38u64] = 0u8
+    out[39u64] = 0u8
+    true
+}
+
+/// Decodes a 40-byte `OP_UI_PLAYER_HEAD` request from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_ui_player_head_req(src: [u8]) -> Option<(u64, u64, Rect, u32, u8)> {
+    if src.len() != UI_PLAYER_HEAD_REQ_WIRE_BYTES {
+        return .None
+    }
+    let flags: u8 = src[36u64]
+    if (flags & (~PLAYER_HEAD_FLAG_MASK)) != 0u8
+        || src[37u64] != 0u8
+        || src[38u64] != 0u8
+        || src[39u64] != 0u8
+    {
+        return .None
+    }
+    let hi: u64 = wire.get_u64_le(src, 0u64)
+    let lo: u64 = wire.get_u64_le(src, 8u64)
+    let dst: Rect = Rect {
+        x: std.f32.from_bits(wire.get_u32_le(src, 16u64)),
+        y: std.f32.from_bits(wire.get_u32_le(src, 20u64)),
+        w: std.f32.from_bits(wire.get_u32_le(src, 24u64)),
+        h: std.f32.from_bits(wire.get_u32_le(src, 28u64)),
+    }
+    let tint: u32 = wire.get_u32_le(src, 32u64)
+    .Some((hi, lo, dst, tint, flags))
+}
+
+/// Returns `true` when `(tx, ty, sx, sy, rot_rad)` are all finite and `sx != 0.0 && sy != 0.0`.
+@budget(max_heap_allocs: 0)
+pub fn ui_pose_args_valid(tx: f32, ty: f32, sx: f32, sy: f32, rot_rad: f32) -> bool {
+    std.f32.is_finite(tx)
+        && std.f32.is_finite(ty)
+        && std.f32.is_finite(sx)
+        && std.f32.is_finite(sy)
+        && std.f32.is_finite(rot_rad)
+        && sx != 0.0f32
+        && sy != 0.0f32
+}
+
+/// Encodes a 20-byte `OP_UI_PUSH_POSE` request into `out`.
+@budget(max_heap_allocs: 0)
+pub fn encode_ui_push_pose_req(mut out: [u8], tx: f32, ty: f32, sx: f32, sy: f32, rot_rad: f32) -> bool {
+    if out.len() < UI_PUSH_POSE_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, tx.to_bits())
+    wire.put_u32_le(mut out, 4u64, ty.to_bits())
+    wire.put_u32_le(mut out, 8u64, sx.to_bits())
+    wire.put_u32_le(mut out, 12u64, sy.to_bits())
+    wire.put_u32_le(mut out, 16u64, rot_rad.to_bits())
+    true
+}
+
+/// Decodes a 20-byte `OP_UI_PUSH_POSE` request from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_ui_push_pose_req(src: [u8]) -> Option<(f32, f32, f32, f32, f32)> {
+    if src.len() != UI_PUSH_POSE_REQ_WIRE_BYTES {
+        return .None
+    }
+    .Some((
+        std.f32.from_bits(wire.get_u32_le(src, 0u64)),
+        std.f32.from_bits(wire.get_u32_le(src, 4u64)),
+        std.f32.from_bits(wire.get_u32_le(src, 8u64)),
+        std.f32.from_bits(wire.get_u32_le(src, 12u64)),
+        std.f32.from_bits(wire.get_u32_le(src, 16u64)),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // HUD extraction phases (`HOOK_HUD_PHASE` / `Ui.hud_phase_context`)
 // ---------------------------------------------------------------------------
 
@@ -690,6 +815,29 @@ pub const HUD_PHASE_DRAW_ITEM: u8 = 3u8
 pub const HUD_PHASE_DRAW_PUSH_CLIP: u8 = 4u8
 /// Draw-command kind recorded for `Ui.pop_clip` during `HOOK_HUD_PHASE`.
 pub const HUD_PHASE_DRAW_POP_CLIP: u8 = 5u8
+/// Draw-command kind recorded for `Ui.player_head` during `HOOK_HUD_PHASE`.
+pub const HUD_PHASE_DRAW_PLAYER_HEAD: u8 = 6u8
+/// Draw-command kind recorded for `Ui.push_pose` during `HOOK_HUD_PHASE`.
+pub const HUD_PHASE_DRAW_PUSH_POSE: u8 = 7u8
+/// Draw-command kind recorded for `Ui.pop_pose` during `HOOK_HUD_PHASE`.
+pub const HUD_PHASE_DRAW_POP_POSE: u8 = 8u8
+/// Draw-command kind recorded for `Ui.item_ex` during `HOOK_HUD_PHASE`.
+pub const HUD_PHASE_DRAW_ITEM_EX: u8 = 9u8
+
+/// Recorded `Ui.player_head` call captured on `SimHost`.
+@derive(Copy)
+pub struct PlayerHeadDraw {
+    /// Most-significant 64 bits of the player UUID.
+    pub uuid_hi: u64
+    /// Least-significant 64 bits of the player UUID.
+    pub uuid_lo: u64
+    /// Destination rectangle in GUI pixels.
+    pub dst: Rect
+    /// Tint color in canonical `0xRRGGBBAA` order.
+    pub tint_rgba: u32
+    /// `PLAYER_HEAD_FLAG_*` bitmask.
+    pub flags: u8
+}
 
 /// Recorded phase-tagged draw emitted while `SimState.hud_phase_ctx` is `.Some(...)`.
 @derive(Copy)

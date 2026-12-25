@@ -207,7 +207,7 @@ pub fn is_allowed_level_event(event_id: u32) -> bool {
 test "fluid_block_ops_codecs_flags_and_simhost" {
     assert PLAYER_FLAG_LEFT_HANDED == (1u32 << 14u32)
     assert COMBAT_FLAG_ITEM_ENTITY == (1u32 << 8u32)
-    assert RAYCAST_FLUID_SOURCE_ONLY == 4u32 && RAYCAST_VALID_MASK == 7u32
+    assert RAYCAST_FLUID_SOURCE_ONLY == 4u32 && RAYCAST_VISUAL == 8u32 && RAYCAST_VALID_MASK == 15u32
     assert TOOL_CHECK_FAST_TOOL == 16u32
     assert tool_check_damage_per_block(TOOL_CHECK_KNOWN | TOOL_CHECK_FAST_TOOL | (2u32 << TOOL_CHECK_DAMAGE_SHIFT)) == 2u32
     assert PARTICLE_FLAG_BLOCK == (1u32 << 2u32)

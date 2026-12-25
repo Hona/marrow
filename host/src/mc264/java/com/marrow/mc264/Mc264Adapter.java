@@ -6499,15 +6499,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 REGISTERED_KEY_MAPPINGS.put(Long.valueOf(kd.idHash()), existing);
                 continue;
             }
-            int sdlKey = InputConstants.UNKNOWN.getValue();
-            if (kd.defaultKey() != 0) {
-                int mapped = com.marrow.hostcore.InputDpiNormalizer.glfwToSdlScancode(kd.defaultKey());
-                if (mapped > 0) {
-                    sdlKey = mapped;
-                }
-            }
             KeyMapping.Category cat = resolveKeyCategory(kd.id(), kd.category());
-            KeyMapping km = new KeyMapping(name, sdlKey, cat);
+            KeyMapping km;
+            if (kd.keyType() == McntDefs.KEYTYPE_MOUSE) {
+                km = new KeyMapping(name, InputConstants.Type.MOUSE, kd.defaultKey(), cat);
+            } else {
+                int sdlKey = InputConstants.UNKNOWN.getValue();
+                if (kd.defaultKey() != 0) {
+                    int mapped = com.marrow.hostcore.InputDpiNormalizer.glfwToSdlScancode(kd.defaultKey());
+                    if (mapped > 0) {
+                        sdlKey = mapped;
+                    }
+                }
+                km = new KeyMapping(name, sdlKey, cat);
+            }
             REGISTERED_KEY_MAPPINGS.put(Long.valueOf(kd.idHash()), km);
             added.add(km);
         }
@@ -9580,6 +9585,24 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 camOps.onCameraExtract(state);
             }
             ad.worldBridge.applyCameraOffset(state);
+            if (camOps != null) {
+                camOps.syncMatrices(ad.client, ad.runtime, state);
+            }
+        }
+    }
+
+    /** Refreshes {@code HostFrame} camera pose and {@code MGM1_OP_CAMERA_MATRICES} right before {@code HUD_PHASE_PRE_HUD}. */
+    void syncCameraForHud(Minecraft mc) {
+        if (mc == null || runtime == null || runtime.isDedicatedServer()) {
+            return;
+        }
+        if (worldBridge != null) {
+            worldBridge.syncCamera(mc, runtime.renderFrameSync());
+            runtime.flushRenderToHostFrame();
+        }
+        Mc264CameraOps camOps = this.cameraOps;
+        if (camOps != null) {
+            camOps.syncMatrices(mc, runtime, null);
         }
     }
 
