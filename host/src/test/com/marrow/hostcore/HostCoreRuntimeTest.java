@@ -512,6 +512,9 @@ public final class HostCoreRuntimeTest {
         volatile byte[] agentProbeBlocksResponse;
         volatile long agentProbeBlocksOverrideStatus = Long.MIN_VALUE;
         final AtomicInteger agentProbeBlocksQueries = new AtomicInteger();
+        volatile byte[] agentDigTargetResponse;
+        volatile long agentDigTargetOverrideStatus = Long.MIN_VALUE;
+        final AtomicInteger agentDigTargetQueries = new AtomicInteger();
         volatile byte[] agentAssetReloadResponse;
         final AtomicInteger agentAssetReloadQueries = new AtomicInteger();
         volatile byte[] shaderBlockEntityLutResponse;
@@ -708,6 +711,22 @@ public final class HostCoreRuntimeTest {
                     return ov;
                 }
                 byte[] resp = agentProbeBlocksResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                HeapRegion dst = regions.get(Long.valueOf(outAddr));
+                if (dst != null && outCap >= resp.length) {
+                    dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
+            }
+            if (kind == HostCoreRuntime.QUERY_AGENT_DIG_TARGET) {
+                agentDigTargetQueries.incrementAndGet();
+                long ov = agentDigTargetOverrideStatus;
+                if (ov != Long.MIN_VALUE) {
+                    return ov;
+                }
+                byte[] resp = agentDigTargetResponse;
                 if (resp == null) {
                     return 0L;
                 }
@@ -5702,6 +5721,9 @@ public final class HostCoreRuntimeTest {
             int offCfg = offBackend.setConfigCalls.get();
             check(!offRt.publishClientStateJson("{\"ready\":true}"), "agent-off skips client state publish");
             check(!offRt.publishServerStateJson("{\"tick\":1}"), "agent-off skips server state publish");
+            check(offRt.pollAgentDigTarget() == null, "agent-off dig target poll returns null");
+            checkEq(0, offBackend.agentDigTargetQueries.get(), "agent-off issues zero dig target queries");
+            check(!offRt.publishAgentDigState(1L, 0, 0, 64, 2, 10), "agent-off skips dig state publish");
             checkEq(offCfg, offBackend.setConfigCalls.get(), "agent-off issues zero state setConfig calls");
         } finally {
             offRt.shutdown();
@@ -5770,6 +5792,67 @@ public final class HostCoreRuntimeTest {
             int afterSrvStop = onBackend.setConfigCalls.get();
             check(onRt.publishServerStateJson(sSnap), "server state republishes after onServerStop");
             checkEq(afterSrvStop + 1, onBackend.setConfigCalls.get(), "onServerStop clears server state dedup cache");
+
+            // 4c. QUERY_AGENT_DIG_TARGET (34) and CFG_AGENT_DIG_STATE ("agent.dig_state") (#632).
+            checkEq(34L, HostCoreRuntime.QUERY_AGENT_DIG_TARGET, "QUERY_AGENT_DIG_TARGET opcode");
+            checkEq(16, HostCoreRuntime.AGENT_DIG_TARGET_BYTES, "AGENT_DIG_TARGET_BYTES");
+            check(HostCoreRuntime.decodeAgentDigTarget(null, 16) == null, "null dig target rejected");
+            check(HostCoreRuntime.decodeAgentDigTarget(new byte[12], 12) == null, "short dig target rejected");
+            check(HostCoreRuntime.decodeAgentDigTarget(new byte[16], 16) == null, "zero jobId dig target rejected");
+
+            check(onRt.pollAgentDigTarget() == null, "idle dig target returns null");
+            onBackend.agentDigTargetOverrideStatus = -4L;
+            check(onRt.pollAgentDigTarget() == null, "busy -4 dig target returns null");
+            onBackend.agentDigTargetOverrideStatus = 12L;
+            check(onRt.pollAgentDigTarget() == null, "short status dig target returns null");
+            onBackend.agentDigTargetOverrideStatus = 17L;
+            check(onRt.pollAgentDigTarget() == null, "long status dig target returns null");
+            onBackend.agentDigTargetOverrideStatus = Long.MIN_VALUE;
+
+            byte[] oobDig = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(7).putInt(30_000_001).putInt(64).putInt(0).array();
+            onBackend.agentDigTargetResponse = oobDig;
+            check(onRt.pollAgentDigTarget() == null, "out-of-range dig target rejected");
+
+            byte[] okDig = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(0x8000_0001).putInt(-128).putInt(-59).putInt(256).array();
+            onBackend.agentDigTargetResponse = okDig;
+            HostCoreRuntime.DigTarget dt = onRt.pollAgentDigTarget();
+            check(new HostCoreRuntime.DigTarget(0x8000_0001L, -128, -59, 256).equals(dt), "unsigned jobId and signed coords decoded");
+
+            int digCfg0 = onBackend.setConfigCalls.get();
+            check(!onRt.publishAgentDigState(0L, 0, 0, 64, 0, 1), "jobId 0 rejected");
+            check(!onRt.publishAgentDigState(0x1_0000_0000L, 0, 0, 64, 0, 1), "jobId > u32 rejected");
+            check(!onRt.publishAgentDigState(1L, 0, 0, 64, 0, -1), "negative stateId rejected");
+            check(!onRt.publishAgentDigState(1L, 0, 0, 2048, 0, 1), "out-of-range y rejected");
+            checkEq(digCfg0, onBackend.setConfigCalls.get(), "invalid dig state skips setConfig");
+
+            check(onRt.publishAgentDigState(0x8000_0001L, -1, -128, -59, 256, 42), "first dig state publish");
+            checkEq("2147483649,-1,-128,-59,256,42", onBackend.configs.get(HostCoreRuntime.CFG_AGENT_DIG_STATE), "dig state formatted");
+            int digCfg1 = onBackend.setConfigCalls.get();
+            check(onRt.publishAgentDigState(0x8000_0001L, -1, -128, -59, 256, 42), "duplicate dig state returns true");
+            checkEq(digCfg1, onBackend.setConfigCalls.get(), "duplicate dig state skips setConfig");
+
+            // New jobId at the exact same pos and state must not be deduplicated.
+            check(onRt.publishAgentDigState(0x8000_0002L, -1, -128, -59, 256, 42), "new jobId publishes");
+            checkEq(digCfg1 + 1, onBackend.setConfigCalls.get(), "new jobId forwards setConfig");
+            // Dimension change and state change forward; rejection is retried.
+            check(onRt.publishAgentDigState(0x8000_0002L, 0, -128, -59, 256, 42), "new dim publishes");
+            onBackend.rejectConfigKey = HostCoreRuntime.CFG_AGENT_DIG_STATE;
+            check(!onRt.publishAgentDigState(0x8000_0002L, 0, -128, -59, 256, 0), "rejected dig state returns false");
+            onBackend.rejectConfigKey = null;
+            check(onRt.publishAgentDigState(0x8000_0002L, 0, -128, -59, 256, 0), "retry after rejection succeeds");
+            checkEq("2147483650,0,-128,-59,256,0", onBackend.configs.get(HostCoreRuntime.CFG_AGENT_DIG_STATE), "updated dig state stored");
+
+            onRt.onServerStop();
+            int digAfterStop = onBackend.setConfigCalls.get();
+            check(onRt.publishAgentDigState(0x8000_0002L, 0, -128, -59, 256, 0), "dig state republishes after onServerStop");
+            checkEq(digAfterStop + 1, onBackend.setConfigCalls.get(), "onServerStop clears dig state dedup cache");
+
+            onRt.onDisconnect();
+            int digAfterDisc = onBackend.setConfigCalls.get();
+            check(onRt.publishAgentDigState(0x8000_0002L, 0, -128, -59, 256, 0), "dig state republishes after onDisconnect");
+            checkEq(digAfterDisc + 1, onBackend.setConfigCalls.get(), "onDisconnect clears dig state dedup cache");
         } finally {
             onRt.shutdown();
         }

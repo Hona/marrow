@@ -1762,6 +1762,8 @@ pub struct RuntimeCore {
     pub bot_input: wire.InputWriteCmd
     /// Previous tick `HF_TARGET_BLOCK_ID` for falling-edge dig completion detection.
     pub prev_target_block_id: u32
+    /// Active `bot.JobKind.Dig` target baseline and latest host-reported `agent.dig_state` sample.
+    pub bot_dig_watch: BotDigWatch
     /// Monotonic nanosecond timestamp captured at `HOOK_FRAME_BEGIN` (`0` when unset).
     pub frame_begin_ns: u64
     /// Live dimension-aware chunk, entity, player, and port mirror (zero `SimState`).
@@ -2890,6 +2892,57 @@ pub fn rt_input_write_turn(mut b: HostBridge, slot: u32, dyaw: f32, dpitch: f32)
 /// No held action, click or turn.
 pub const NO_INPUT: wire.InputWriteCmd = wire.InputWriteCmd { hold_mask: 0u32, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 }
 
+/// Tracks the active `bot.JobKind.Dig` job's baseline block state and latest host-reported
+/// `agent.dig_state` sample so completion follows the job's own `(dim, x, y, z)`.
+@derive(Copy, Eq)
+pub struct BotDigWatch {
+    /// Active `Dig` `job_id` owning the recorded baseline (`0` when none).
+    pub job_id: u32
+    /// Dimension ID where the baseline was recorded.
+    pub dim: i32
+    /// Target block X coordinate of the tracked `Dig` job.
+    pub x: i32
+    /// Target block Y coordinate of the tracked `Dig` job.
+    pub y: i32
+    /// Target block Z coordinate of the tracked `Dig` job.
+    pub z: i32
+    /// `true` once a non-air baseline block-state ID has been recorded for `(job_id, dim, x, y, z)`.
+    pub has_base: bool
+    /// Baseline non-air block-state ID observed when digging started.
+    pub base_state: u32
+    /// `job_id` of the latest host-reported `agent.dig_state` sample (`0` when none).
+    pub host_job_id: u32
+    /// Dimension ID of the latest host-reported `agent.dig_state` sample.
+    pub host_dim: i32
+    /// Block X coordinate of the latest host-reported `agent.dig_state` sample.
+    pub host_x: i32
+    /// Block Y coordinate of the latest host-reported `agent.dig_state` sample.
+    pub host_y: i32
+    /// Block Z coordinate of the latest host-reported `agent.dig_state` sample.
+    pub host_z: i32
+    /// Block-state ID (`0` for air) of the latest host-reported `agent.dig_state` sample.
+    pub host_state: u32
+}
+
+/// Returns an empty `BotDigWatch` with no recorded baseline or host sample.
+pub fn BotDigWatch.empty() -> BotDigWatch {
+    BotDigWatch {
+        job_id: 0u32,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        has_base: false,
+        base_state: 0u32,
+        host_job_id: 0u32,
+        host_dim: 0i32,
+        host_x: 0i32,
+        host_y: 0i32,
+        host_z: 0i32,
+        host_state: 0u32,
+    }
+}
+
 /// Flushes effective mod-held and bot-held logical actions, queued one-shot clicks, and accumulated view turn
 /// deltas as a single `16 B` `wire.CMD_INPUT_WRITE` on the client command ring when dirty.
 ///
@@ -3196,6 +3249,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         bot_hotbar_key: 0u32,
         bot_input: NO_INPUT,
         prev_target_block_id: 0u32,
+        bot_dig_watch: BotDigWatch.empty(),
         frame_begin_ns: 0u64,
         world_mirror: world_mirror.WorldMirror.new(),
         components: component.ComponentInternTable.new(),

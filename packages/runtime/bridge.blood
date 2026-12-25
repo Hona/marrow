@@ -1972,43 +1972,210 @@ priv fn apply_virtual_key(mut core: RuntimeCore, code: u32, down: bool) {
     }
 }
 
-const BOT_ACT_ATTACK: u32 = 1u32 << 7u32
-const BOT_ACT_USE: u32 = 1u32 << 8u32
-const BOT_ACT_HOTBAR_SHIFT: u32 = 9u32
+priv const BOT_ACT_ATTACK: u32 = 1u32 << marrow.ACTION_ATTACK
+priv const BOT_ACT_USE: u32 = 1u32 << marrow.ACTION_USE
+priv const BOT_ACT_HOTBAR_SHIFT: u32 = marrow.ACTION_HOTBAR_1
 // Minecraft reads these from the press itself, the movement keys only from being held.
-const BOT_CLICK_ACTIONS: u32 = BOT_ACT_ATTACK | BOT_ACT_USE | (0x1FFu32 << BOT_ACT_HOTBAR_SHIFT)
+priv const BOT_CLICK_ACTIONS: u32 = BOT_ACT_ATTACK | BOT_ACT_USE | (0x1FFu32 << BOT_ACT_HOTBAR_SHIFT)
 
 // The held actions, bits in the host's action order.
-fn bot_hold_mask(vi: bot.VirtualInput) -> u32 {
+priv fn bot_hold_mask(vi: bot.VirtualInput) -> u32 {
     let hotbar: u32 = if vi.hotbar_slot >= 0i8 && vi.hotbar_slot <= 8i8 { 1u32 << (BOT_ACT_HOTBAR_SHIFT + vi.hotbar_slot.to_u32()) } else { 0u32 }
     hotbar
-        | (if vi.forward { 1u32 } else { 0u32 })
-        | (if vi.back { 2u32 } else { 0u32 })
-        | (if vi.left { 4u32 } else { 0u32 })
-        | (if vi.right { 8u32 } else { 0u32 })
-        | (if vi.jump { 16u32 } else { 0u32 })
-        | (if vi.sneak { 32u32 } else { 0u32 })
-        | (if vi.sprint { 64u32 } else { 0u32 })
+        | (if vi.forward { 1u32 << marrow.ACTION_FORWARD } else { 0u32 })
+        | (if vi.back { 1u32 << marrow.ACTION_BACK } else { 0u32 })
+        | (if vi.left { 1u32 << marrow.ACTION_LEFT } else { 0u32 })
+        | (if vi.right { 1u32 << marrow.ACTION_RIGHT } else { 0u32 })
+        | (if vi.jump { 1u32 << marrow.ACTION_JUMP } else { 0u32 })
+        | (if vi.sneak { 1u32 << marrow.ACTION_SNEAK } else { 0u32 })
+        | (if vi.sprint { 1u32 << marrow.ACTION_SPRINT } else { 0u32 })
         | (if vi.attack_hold { BOT_ACT_ATTACK } else { 0u32 })
         | (if vi.use_hold { BOT_ACT_USE } else { 0u32 })
 }
 
 // Moves the bot's input to the bridge, which sends it to the host. Clicks and turns are handed over once.
-fn rt_take_bot_input(mut core: RuntimeCore, mut b: HostBridge) {
+priv fn rt_take_bot_input(mut core: RuntimeCore, mut b: HostBridge) {
     let n: wire.InputWriteCmd = core.bot_input
+    let prev_y: f32 = if std.f32.is_finite(b.bot_input.delta_yaw) { b.bot_input.delta_yaw } else { 0.0f32 }
+    let prev_p: f32 = if std.f32.is_finite(b.bot_input.delta_pitch) { b.bot_input.delta_pitch } else { 0.0f32 }
+    let sy: f32 = prev_y + n.delta_yaw
+    let sp: f32 = prev_p + n.delta_pitch
     b.bot_input = wire.InputWriteCmd {
         hold_mask: n.hold_mask,
         click_mask: b.bot_input.click_mask | n.click_mask,
-        delta_yaw: b.bot_input.delta_yaw + n.delta_yaw,
-        delta_pitch: b.bot_input.delta_pitch + n.delta_pitch,
+        delta_yaw: if std.f32.is_finite(sy) { sy } else { prev_y },
+        delta_pitch: if std.f32.is_finite(sp) { sp } else { prev_p },
     }
     core.bot_input = wire.InputWriteCmd { hold_mask: n.hold_mask, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 }
+}
+
+priv fn parse_i32_strict(s: str) -> Option<i32> {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let raw: [u8] = s
+    let start: u64 = if raw[0u64] == '-' { 1u64 } else { 0u64 }
+    if start >= n {
+        return .None
+    }
+    let i: u64 = start
+    while i < n {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1u64
+    }
+    let v: i64 = try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+// Parses `""` (clear) or `"<job_id>,<dim>,<x>,<y>,<z>,<state_id>"` from `agent.dig_state`.
+priv fn rt_apply_agent_dig_state(mut core: RuntimeCore, val: str) -> bool {
+    let n: u64 = val.len()
+    if n == 0u64 {
+        core.bot_dig_watch.host_job_id = 0u32
+        core.bot_dig_watch.host_state = 0u32
+        return true
+    }
+    if n > 96u64 {
+        return false
+    }
+    let raw: [u8] = val
+    let commas: [u64; 5] = [0u64; 5]
+    let ci: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == ',' {
+            if ci >= 5u64 {
+                return false
+            }
+            commas[ci] = i
+            ci += 1u64
+        } else if c != '-' && (c < '0' || c > '9') {
+            return false
+        }
+        i += 1u64
+    }
+    if ci != 5u64 {
+        return false
+    }
+    let .Some(job_id) = parse_u32_strict(val[0u64..commas[0u64]]) else { return false }
+    if job_id == 0u32 {
+        return false
+    }
+    let .Some(dim) = parse_i32_strict(val[(commas[0u64] + 1u64)..commas[1u64]]) else { return false }
+    let .Some(bx) = parse_i32_strict(val[(commas[1u64] + 1u64)..commas[2u64]]) else { return false }
+    let .Some(by) = parse_i32_strict(val[(commas[2u64] + 1u64)..commas[3u64]]) else { return false }
+    let .Some(bz) = parse_i32_strict(val[(commas[3u64] + 1u64)..commas[4u64]]) else { return false }
+    let .Some(state_id) = parse_u32_strict(val[(commas[4u64] + 1u64)..n]) else { return false }
+    if state_id == world_mirror.BLOCK_UNLOADED {
+        return false
+    }
+    core.bot_dig_watch.host_job_id = job_id
+    core.bot_dig_watch.host_dim = dim
+    core.bot_dig_watch.host_x = bx
+    core.bot_dig_watch.host_y = by
+    core.bot_dig_watch.host_z = bz
+    core.bot_dig_watch.host_state = state_id
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sample_chunk_mirror_block(
+    cm: world_mirror.ChunkMirror,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<u32> {
+    let sx: i32 = world_mirror.coord_to_section(x)
+    let sy: i32 = world_mirror.coord_to_section(y)
+    let sz: i32 = world_mirror.coord_to_section(z)
+    if !world_mirror.is_section_loaded(cm, dim, sx, sy, sz) {
+        return .None
+    }
+    .Some(world_mirror.get_block(cm, dim, x, y, z))
+}
+
+// Checks whether the active `Dig` job's own `(dim, x, y, z)` is air or changed from its baseline.
+// Prefers the matching host-reported `agent.dig_state` sample, then a loaded `WorldMirror` section,
+// and falls back to `HF_TARGET_BLOCK_ID` falling edge only when neither source has sampled the job.
+@budget(max_heap_allocs: 0)
+priv fn eval_bot_dig_broken(
+    mut core: RuntimeCore,
+    borrowed_mirror_state: Option<u32>,
+    hf_falling_edge: bool,
+) -> bool {
+    let .Some((job_id, bx, by, bz)) = bot.active_dig_target(core.agent.bot_ctrl) else {
+        core.bot_dig_watch.job_id = 0u32
+        core.bot_dig_watch.has_base = false
+        core.bot_dig_watch.base_state = 0u32
+        return hf_falling_edge
+    }
+    let dim: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
+    if core.bot_dig_watch.job_id != job_id
+        || core.bot_dig_watch.dim != dim
+        || core.bot_dig_watch.x != bx
+        || core.bot_dig_watch.y != by
+        || core.bot_dig_watch.z != bz
+    {
+        core.bot_dig_watch.job_id = job_id
+        core.bot_dig_watch.dim = dim
+        core.bot_dig_watch.x = bx
+        core.bot_dig_watch.y = by
+        core.bot_dig_watch.z = bz
+        core.bot_dig_watch.has_base = false
+        core.bot_dig_watch.base_state = 0u32
+    }
+    let sample: Option<u32> = if core.bot_dig_watch.host_job_id == job_id
+        && core.bot_dig_watch.host_dim == dim
+        && core.bot_dig_watch.host_x == bx
+        && core.bot_dig_watch.host_y == by
+        && core.bot_dig_watch.host_z == bz
+    {
+        .Some(core.bot_dig_watch.host_state)
+    } else if core.world_borrowed_to_bridge {
+        borrowed_mirror_state
+    } else {
+        sample_chunk_mirror_block(core.world_mirror.chunks, dim, bx, by, bz)
+    }
+    let .Some(state_id) = sample else {
+        return !core.bot_dig_watch.has_base && hf_falling_edge
+    }
+    if state_id == 0u32 {
+        return true
+    }
+    if !core.bot_dig_watch.has_base {
+        core.bot_dig_watch.has_base = true
+        core.bot_dig_watch.base_state = state_id
+        return false
+    }
+    state_id != core.bot_dig_watch.base_state
 }
 
 /// Advances `core.agent.bot_ctrl` by one tick using the live `BotPose` from
 /// `core.frame` and writes `VirtualInput` key bitmap bits, mouse attack/use flags,
 /// modifier mask, and gaze yaw/pitch into `HostFrame` with zero OS cursor steal.
 pub fn step_bot_controller(mut core: RuntimeCore, frame_addr: u64) -> u32 needs { sys.SysC } {
+    step_bot_controller_with_mirror(mut core, frame_addr, .None)
+}
+
+priv fn step_bot_controller_with_mirror(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+    borrowed_mirror_state: Option<u32>,
+) -> u32 needs { sys.SysC } {
     if core.client_tick < std.u64.MAX {
         core.client_tick += 1u64
     }
@@ -2016,14 +2183,18 @@ pub fn step_bot_controller(mut core: RuntimeCore, frame_addr: u64) -> u32 needs 
     let tick: u64 = if srv_tick > core.client_tick { srv_tick } else { core.client_tick }
 
     let cur_target: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TARGET_BLOCK_ID)
-    let block_broken: bool = core.prev_target_block_id != 0u32 && cur_target == 0u32
+    let hf_falling_edge: bool = core.prev_target_block_id != 0u32 && cur_target == 0u32
     core.prev_target_block_id = cur_target
 
     let had_work: bool = !bot.is_idle(core.agent.bot_ctrl)
         || bot.queued_count(core.agent.bot_ctrl) > 0u32
     if !had_work && !core.bot_driving {
+        if core.bot_dig_watch.job_id != 0u32 || core.bot_dig_watch.host_job_id != 0u32 {
+            core.bot_dig_watch = BotDigWatch.empty()
+        }
         return 0u32
     }
+    let block_broken: bool = eval_bot_dig_broken(mut core, borrowed_mirror_state, hf_falling_edge)
 
     let raw_cx: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
     let raw_cy: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
@@ -2063,12 +2234,34 @@ pub fn step_bot_controller(mut core: RuntimeCore, frame_addr: u64) -> u32 needs 
         in_water: in_water,
     }
     let vi: bot.VirtualInput = bot.step_tick(mut core.agent.bot_ctrl, pose, block_broken, tick)
+    if bot.active_dig_target(core.agent.bot_ctrl) is .None {
+        let finished_id: u32 = core.bot_dig_watch.job_id
+        if finished_id != 0u32 {
+            core.bot_dig_watch.job_id = 0u32
+            core.bot_dig_watch.has_base = false
+            core.bot_dig_watch.base_state = 0u32
+            if core.bot_dig_watch.host_job_id == finished_id {
+                core.bot_dig_watch.host_job_id = 0u32
+                core.bot_dig_watch.host_state = 0u32
+            }
+        }
+    }
     let hold: u32 = bot_hold_mask(vi)
+    let raw_dyaw: f32 = if vi.set_angles && std.f32.is_finite(vi.yaw) {
+        bot.wrap_deg(vi.yaw - yaw)
+    } else {
+        0.0f32
+    }
+    let raw_dpitch: f32 = if vi.set_angles && std.f32.is_finite(vi.pitch) {
+        math.clamp_f32(vi.pitch, -90.0f32, 90.0f32) - pitch
+    } else {
+        0.0f32
+    }
     core.bot_input = wire.InputWriteCmd {
         hold_mask: hold,
-        click_mask: hold & ~core.bot_input.hold_mask & BOT_CLICK_ACTIONS,
-        delta_yaw: if vi.set_angles { bot.wrap_deg(vi.yaw - yaw) } else { 0.0f32 },
-        delta_pitch: if vi.set_angles { math.clamp_f32(vi.pitch, -90.0f32, 90.0f32) - pitch } else { 0.0f32 },
+        click_mask: core.bot_input.click_mask | (hold & ~core.bot_input.hold_mask & BOT_CLICK_ACTIONS),
+        delta_yaw: if std.f32.is_finite(raw_dyaw) { raw_dyaw } else { 0.0f32 },
+        delta_pitch: if std.f32.is_finite(raw_dpitch) { raw_dpitch } else { 0.0f32 },
     }
 
     if core.bot_hotbar_key != 0u32 {

@@ -1351,6 +1351,10 @@ public final class HostCoreRuntime {
     public static final int CLOT_SLOT_SPANS_BYTES = 96;
     /** Additive {@code marrow_query} opcode returning the frame's packed {@code MTL1} dynamic item tooltip lines ({@code runtime.QUERY_TOOLTIP_LINES}). */
     public static final long QUERY_TOOLTIP_LINES = 33L;
+    /** Additive {@code marrow_query} opcode returning the 16-byte LE active agent {@code dig} target ({@code runtime.QUERY_AGENT_DIG_TARGET}). */
+    public static final long QUERY_AGENT_DIG_TARGET = 34L;
+    /** Exact byte length of one {@link #QUERY_AGENT_DIG_TARGET} payload ({@code job_id: u32, x: i32, y: i32, z: i32}). */
+    public static final int AGENT_DIG_TARGET_BYTES = 16;
 
     /** Host-only control-key prefix dispatched via {@code marrow_set_config}. */
     public static final String CTL_PREFIX = "marrow.ctl.";
@@ -1622,12 +1626,19 @@ public final class HostCoreRuntime {
     public static final String CFG_AGENT_SERVER_STATE_JSON = "agent.server_state_json";
     /** Config key enabling host-driven synthetic input routing for {@code POST /act}. */
     public static final String CFG_AGENT_HOST_SYNTH_INPUT = "agent.host_synth_input";
+    /** Config key reporting the active agent {@code dig} job's sampled block-state ID ({@code "jobId,dim,x,y,z,stateId"}). */
+    public static final String CFG_AGENT_DIG_STATE = "agent.dig_state";
     private volatile String lastPublishedWorldProbeJson;
     private volatile String lastPublishedClientStateJson;
     private volatile String lastPublishedServerStateJson;
+    private volatile DigStateSample lastPublishedDigState;
+    private final byte[] digTargetScratch = new byte[AGENT_DIG_TARGET_BYTES];
 
     /** One requested {@code (dim, x, y, z)} block position sampled for the agent's {@code GET /state}. */
     public record ProbeBlockPos(int dim, int x, int y, int z) {}
+    /** Active agent {@code dig} job target returned by {@link #QUERY_AGENT_DIG_TARGET}. */
+    public record DigTarget(long jobId, int x, int y, int z) {}
+    private record DigStateSample(long jobId, int dim, int x, int y, int z, int stateId) {}
     static final String CFG_SHADER_MSFU_REGION = "shader.msfu_region";
     static final int MSFU_REGION_HEADER_BYTES = 8;
     private OffHeapRegion shaderMsfuRegion;
@@ -6822,6 +6833,7 @@ public final class HostCoreRuntime {
         }
         lastPublishedWorldProbeJson = null;
         lastPublishedServerStateJson = null;
+        lastPublishedDigState = null;
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
         clearAllHandledItemUseOn();
@@ -6933,6 +6945,7 @@ public final class HostCoreRuntime {
         this.lastPublishedWorldProbeJson = null;
         this.lastPublishedClientStateJson = null;
         this.lastPublishedServerStateJson = null;
+        this.lastPublishedDigState = null;
         this.blockEntityLutListener = null;
         this.blockEntityLutBytesScratch = null;
         this.blockEntityLutScratch = null;
@@ -10995,6 +11008,86 @@ public final class HostCoreRuntime {
         }
         if (setConfig(CFG_AGENT_SERVER_STATE_JSON, safe) == 0) {
             lastPublishedServerStateJson = safe;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Decodes a packed 16-byte little-endian {@link #QUERY_AGENT_DIG_TARGET} payload into a
+     * validated {@link DigTarget}, or returns {@code null} when empty, malformed, {@code jobId == 0},
+     * or outside supported block-probe bounds.
+     */
+    public static DigTarget decodeAgentDigTarget(byte[] raw, int len) {
+        if (raw == null || len != AGENT_DIG_TARGET_BYTES || raw.length < AGENT_DIG_TARGET_BYTES) {
+            return null;
+        }
+        long jobId = Integer.toUnsignedLong(readLe32(raw, 0));
+        if (jobId == 0L) {
+            return null;
+        }
+        int x = readLe32(raw, 4);
+        int y = readLe32(raw, 8);
+        int z = readLe32(raw, 12);
+        if (!isValidProbeCoord(x, y, z)) {
+            return null;
+        }
+        return new DigTarget(jobId, x, y, z);
+    }
+
+    /**
+     * Polls the native agent's currently active {@code dig} job target in one native call without
+     * allocating when idle. Returns {@code null} when the agent is disabled, unbound, uninitialized,
+     * no {@code dig} job is active, transiently busy, or the payload is invalid.
+     */
+    public DigTarget pollAgentDigTarget() {
+        if (!agentEnabled || !initialized || !backend.isBound()) {
+            return null;
+        }
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            ensureOffHeapAddressesBound();
+        }
+        synchronized (queryLock) {
+            if (queryBuf.byteSize() < AGENT_DIG_TARGET_BYTES) {
+                queryBuf = backend.allocAligned(AGENT_DIG_TARGET_BYTES, HostAbi.ALIGNMENT);
+            }
+            if (queryBuf.address() == 0L) {
+                return null;
+            }
+            long got = backend.query(QUERY_AGENT_DIG_TARGET, 0L, queryBuf.address(), AGENT_DIG_TARGET_BYTES);
+            if (got != AGENT_DIG_TARGET_BYTES) {
+                return null;
+            }
+            queryBuf.getBytes(0L, digTargetScratch, 0, AGENT_DIG_TARGET_BYTES);
+            return decodeAgentDigTarget(digTargetScratch, AGENT_DIG_TARGET_BYTES);
+        }
+    }
+
+    /**
+     * Publishes the sampled block-state ID ({@code 0} for air) at the active {@code dig} job's
+     * {@code (dim, x, y, z)} via {@value #CFG_AGENT_DIG_STATE}, gated on {@link #isAgentEnabled()}
+     * and deduplicated per {@code (jobId, dim, x, y, z, stateId)} without allocating on repeats.
+     */
+    public boolean publishAgentDigState(long jobId, int dim, int x, int y, int z, int stateId) {
+        if (!agentEnabled || !backend.isBound()) {
+            return false;
+        }
+        if (jobId <= 0L || jobId > 0xFFFF_FFFFL || stateId < 0 || !isValidProbeCoord(x, y, z)) {
+            return false;
+        }
+        DigStateSample prev = lastPublishedDigState;
+        if (prev != null
+            && prev.jobId() == jobId
+            && prev.dim() == dim
+            && prev.x() == x
+            && prev.y() == y
+            && prev.z() == z
+            && prev.stateId() == stateId) {
+            return true;
+        }
+        String val = jobId + "," + dim + "," + x + "," + y + "," + z + "," + stateId;
+        if (setConfig(CFG_AGENT_DIG_STATE, val) == 0) {
+            lastPublishedDigState = new DigStateSample(jobId, dim, x, y, z, stateId);
             return true;
         }
         return false;

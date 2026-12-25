@@ -926,6 +926,351 @@ test "bot_controller_writes_and_releases_host_frame_virtual_input" {
     }
 }
 
+test "bot_dig_completes_from_world_mirror_with_solid_block_behind" {
+    provide { sys.SysC, RtC } {
+        let core: RuntimeCore = RuntimeCore.new()
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS, 0.5f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 8u64, 65.62f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 16u64, 0.5f64)
+        wire.put_i32_le(mut core.frame.bytes, wire.HF_DIMENSION_ID, 0i32)
+
+        // Section (0, 4, 0) covers y = 64..79; fill with stone (1), put dirt (10) at (0, 65, 2)
+        // with solid stone (1) directly behind it at (0, 65, 3).
+        let empty_u8: [u8; 0] = []
+        let empty_u32: [u32; 0] = []
+        let empty_u64: [u64; 0] = []
+        assert world_mirror.load_section_uniform(
+            mut core.world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 1u32,
+            empty_u8, empty_u8, empty_u32, empty_u64,
+        )
+        assert world_mirror.set_block(mut core.world_mirror.chunks, 0i32, 0i32, 65i32, 2i32, 10u32)
+        wire.put_u32_le(mut core.frame.bytes, wire.HF_TARGET_BLOCK_ID, 10u32)
+
+        // (a) Target breaks to air while crosshair hits solid stone (1) behind it (never 0).
+        let j1: u32 = bot.enqueue_dig(mut core.agent.bot_ctrl, 0i32, 65i32, 2i32, mesh.FACE_NORTH, 5u32, 100u32)
+        assert j1 > 0u32
+        // Tick 1: aim only.
+        let _f1: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) == 0u32
+        // Tick 2: records baseline 10 and begins holding attack.
+        let _f2: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) != 0u32
+        assert bot.job_result(core.agent.bot_ctrl, j1) is .None
+        // Tick 3: HF_TARGET_BLOCK_ID drops 10 -> 0 while (0, 65, 2) is still 10; must keep digging.
+        wire.put_u32_le(mut core.frame.bytes, wire.HF_TARGET_BLOCK_ID, 0u32)
+        let _f3: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) != 0u32
+        assert bot.job_result(core.agent.bot_ctrl, j1) is .None
+        // Tick 4: target breaks to air (0), block behind stays 1, crosshair stays non-zero (1).
+        wire.put_u32_le(mut core.frame.bytes, wire.HF_TARGET_BLOCK_ID, 1u32)
+        assert world_mirror.set_block(mut core.world_mirror.chunks, 0i32, 0i32, 65i32, 2i32, 0u32)
+        assert world_mirror.get_block(core.world_mirror.chunks, 0i32, 0i32, 65i32, 3i32) == 1u32
+        let _f4: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) == 0u32
+        let .Some(r1) = bot.job_result(core.agent.bot_ctrl, j1) else { assert false; return }
+        assert r1.state == .Succeeded && r1.reason == "broken" && r1.elapsed_ticks == 3u32
+
+        // Target already air finishes cleanly on the first press tick without holding attack.
+        let j2: u32 = bot.enqueue_dig(mut core.agent.bot_ctrl, 0i32, 65i32, 2i32, mesh.FACE_NORTH, 5u32, 100u32)
+        let _f5: u32 = step_bot_controller(mut core, 0u64)
+        let _f6: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) == 0u32
+        let .Some(r2) = bot.job_result(core.agent.bot_ctrl, j2) else { assert false; return }
+        assert r2.state == .Succeeded && r2.reason == "broken" && r2.elapsed_ticks == 1u32
+
+        // Target replaced by water/different non-zero block state (10 -> 34) finishes broken.
+        assert world_mirror.set_block(mut core.world_mirror.chunks, 0i32, 0i32, 65i32, 2i32, 10u32)
+        let j3: u32 = bot.enqueue_dig(mut core.agent.bot_ctrl, 0i32, 65i32, 2i32, mesh.FACE_NORTH, 5u32, 100u32)
+        let _f7: u32 = step_bot_controller(mut core, 0u64)
+        let _f8: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) != 0u32
+        assert world_mirror.set_block(mut core.world_mirror.chunks, 0i32, 0i32, 65i32, 2i32, 34u32)
+        let _f9: u32 = step_bot_controller(mut core, 0u64)
+        let .Some(r3) = bot.job_result(core.agent.bot_ctrl, j3) else { assert false; return }
+        assert r3.state == .Succeeded && r3.reason == "broken" && r3.elapsed_ticks == 2u32
+
+        // Borrowed WorldMirror path uses the caller-supplied bridge sample instead of core's empty mirror.
+        core.world_borrowed_to_bridge = true
+        let j4: u32 = bot.enqueue_dig(mut core.agent.bot_ctrl, 0i32, 65i32, 2i32, mesh.FACE_NORTH, 5u32, 100u32)
+        let _f10: u32 = step_bot_controller_with_mirror(mut core, 0u64, .Some(50u32))
+        let _f11: u32 = step_bot_controller_with_mirror(mut core, 0u64, .Some(50u32))
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) != 0u32
+        let _f12: u32 = step_bot_controller_with_mirror(mut core, 0u64, .Some(0u32))
+        let .Some(r4) = bot.job_result(core.agent.bot_ctrl, j4) else { assert false; return }
+        assert r4.state == .Succeeded && r4.reason == "broken" && r4.elapsed_ticks == 2u32
+    }
+}
+
+test "bot_dig_completes_from_host_dig_state_without_world_read" {
+    provide { sys.SysC, RtC } {
+        let core: RuntimeCore = RuntimeCore.new()
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS, 0.5f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 8u64, 65.62f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 16u64, 0.5f64)
+        wire.put_i32_le(mut core.frame.bytes, wire.HF_DIMENSION_ID, 0i32)
+        // HF_TARGET_BLOCK_ID stays 0 and WorldMirror is completely empty (no .WorldRead mod).
+        wire.put_u32_le(mut core.frame.bytes, wire.HF_TARGET_BLOCK_ID, 0u32)
+
+        // (e) agent.dig_state never triggers mod config reload.
+        assert !rt_cfg_would_change(CFG_AGENT_DIG_STATE, "1,0,0,65,2,42")
+        assert !rt_cfg_would_change(CFG_AGENT_DIG_STATE, "")
+
+        // Strict parser rejects malformed payloads and accepts valid/clear payloads.
+        let bad_vals: [str; 11] = [
+            "0,0,0,65,2,42",
+            "1,0,0,65,2",
+            "1,0,0,65,2,42,9",
+            " 1,0,0,65,2,42",
+            "1,+0,0,65,2,42",
+            "1,-,0,65,2,42",
+            "1,0,0,65,2,-1",
+            "1,0,0,65,2,4294967295",
+            "4294967296,0,0,65,2,1",
+            "1,2147483648,0,65,2,1",
+            "1,0,0,65,2,abc",
+        ]
+        for bv in bad_vals {
+            assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), bv.clone()) == -2i32
+        }
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "2147483649,-1,-128,-64,256,70000") == 0i32
+        assert core.bot_dig_watch.host_job_id == 2_147_483_649u32
+        assert core.bot_dig_watch.host_dim == -1i32 && core.bot_dig_watch.host_state == 70_000u32
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "") == 0i32
+        assert core.bot_dig_watch.host_job_id == 0u32
+
+        // (b) Host-reported state change finishes dig well before 100-tick timeout;
+        // mismatched job/dim/pos samples are ignored.
+        let j1: u32 = bot.enqueue_dig(mut core.agent.bot_ctrl, 0i32, 65i32, 2i32, mesh.FACE_NORTH, 5u32, 100u32)
+        let _a1: u32 = step_bot_controller(mut core, 0u64)
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j1},0,0,65,2,42") == 0i32
+        let _a2: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) != 0u32
+        // Wrong job_id, wrong dim, and wrong coord with state=0 must not complete j1.
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j1 + 1u32},0,0,65,2,0") == 0i32
+        let _a3: u32 = step_bot_controller(mut core, 0u64)
+        assert bot.job_result(core.agent.bot_ctrl, j1) is .None
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j1},-1,0,65,2,0") == 0i32
+        let _a4: u32 = step_bot_controller(mut core, 0u64)
+        assert bot.job_result(core.agent.bot_ctrl, j1) is .None
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j1},0,0,65,3,0") == 0i32
+        let _a5: u32 = step_bot_controller(mut core, 0u64)
+        assert bot.job_result(core.agent.bot_ctrl, j1) is .None
+        // Matching sample changes 42 -> 0 -> finishes broken.
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j1},0,0,65,2,0") == 0i32
+        let _a6: u32 = step_bot_controller(mut core, 0u64)
+        let .Some(r1) = bot.job_result(core.agent.bot_ctrl, j1) else { assert false; return }
+        assert r1.state == .Succeeded && r1.reason == "broken" && r1.elapsed_ticks == 5u32
+
+        // (d) Consecutive dig job at the exact same (0, 65, 2) does not inherit j1's baseline (42)
+        // or j1's stale air sample (0).
+        let j2: u32 = bot.enqueue_dig(mut core.agent.bot_ctrl, 0i32, 65i32, 2i32, mesh.FACE_NORTH, 5u32, 100u32)
+        let _b1: u32 = step_bot_controller(mut core, 0u64)
+        // Even if a stale j1=0 sample is re-sent, j2 ignores it.
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j1},0,0,65,2,0") == 0i32
+        let _b2: u32 = step_bot_controller(mut core, 0u64)
+        assert bot.job_result(core.agent.bot_ctrl, j2) is .None
+        // j2 observes a different solid block (55 != 42) and must record 55 as its own baseline.
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j2},0,0,65,2,55") == 0i32
+        let _b3: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) != 0u32
+        assert bot.job_result(core.agent.bot_ctrl, j2) is .None
+        // Replaced by water (34) -> finishes broken.
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j2},0,0,65,2,34") == 0i32
+        let _b4: u32 = step_bot_controller(mut core, 0u64)
+        let .Some(r2) = bot.job_result(core.agent.bot_ctrl, j2) else { assert false; return }
+        assert r2.state == .Succeeded && r2.reason == "broken" && r2.elapsed_ticks == 3u32
+
+        // (c) Unchanged target stays digging until timeout.
+        let j3: u32 = bot.enqueue_dig(mut core.agent.bot_ctrl, 0i32, 65i32, 2i32, mesh.FACE_NORTH, 2u32, 4u32)
+        let _c0: u32 = step_bot_controller(mut core, 0u64)
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j3},0,0,65,2,88") == 0i32
+        for _ti in 0..3u64 {
+            let _ct: u32 = step_bot_controller(mut core, 0u64)
+            assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) != 0u32
+            assert bot.job_result(core.agent.bot_ctrl, j3) is .None
+        }
+        let _cend: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) == 0u32
+        let .Some(r3) = bot.job_result(core.agent.bot_ctrl, j3) else { assert false; return }
+        assert r3.state == .TimedOut && r3.reason == "timeout" && r3.elapsed_ticks == 4u32
+
+        // Dimension change resets the baseline instead of treating a new dimension's block as broken.
+        let j4: u32 = bot.enqueue_dig(mut core.agent.bot_ctrl, 0i32, 65i32, 2i32, mesh.FACE_NORTH, 5u32, 100u32)
+        let _d0: u32 = step_bot_controller(mut core, 0u64)
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j4},0,0,65,2,42") == 0i32
+        let _d1: u32 = step_bot_controller(mut core, 0u64)
+        assert bot.job_result(core.agent.bot_ctrl, j4) is .None
+        wire.put_i32_le(mut core.frame.bytes, wire.HF_DIMENSION_ID, -1i32)
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j4},-1,0,65,2,77") == 0i32
+        let _d2: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) != 0u32
+        assert bot.job_result(core.agent.bot_ctrl, j4) is .None
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j4},-1,0,65,2,0") == 0i32
+        let _d3: u32 = step_bot_controller(mut core, 0u64)
+        let .Some(r4) = bot.job_result(core.agent.bot_ctrl, j4) else { assert false; return }
+        assert r4.state == .Succeeded && r4.reason == "broken"
+
+        // Target already air via host sample finishes cleanly without pressing attack.
+        let j5: u32 = bot.enqueue_dig(mut core.agent.bot_ctrl, 0i32, 65i32, 2i32, mesh.FACE_NORTH, 5u32, 100u32)
+        let _e0: u32 = step_bot_controller(mut core, 0u64)
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_DIG_STATE.clone(), "${j5},-1,0,65,2,0") == 0i32
+        let _e1: u32 = step_bot_controller(mut core, 0u64)
+        assert (core.bot_input.hold_mask & BOT_ACT_ATTACK) == 0u32
+        let .Some(r5) = bot.job_result(core.agent.bot_ctrl, j5) else { assert false; return }
+        assert r5.state == .Succeeded && r5.reason == "broken" && r5.elapsed_ticks == 1u32
+
+        // Standalone fallback: HF_TARGET_BLOCK_ID falling edge still completes dig when unsampled.
+        wire.put_u32_le(mut core.frame.bytes, wire.HF_TARGET_BLOCK_ID, 42u32)
+        let j6: u32 = bot.enqueue_dig(mut core.agent.bot_ctrl, 0i32, 65i32, 2i32, mesh.FACE_NORTH, 5u32, 100u32)
+        let _g0: u32 = step_bot_controller(mut core, 0u64)
+        let _g1: u32 = step_bot_controller(mut core, 0u64)
+        assert bot.job_result(core.agent.bot_ctrl, j6) is .None
+        wire.put_u32_le(mut core.frame.bytes, wire.HF_TARGET_BLOCK_ID, 0u32)
+        let _g2: u32 = step_bot_controller(mut core, 0u64)
+        let .Some(r6) = bot.job_result(core.agent.bot_ctrl, j6) else { assert false; return }
+        assert r6.state == .Succeeded && r6.reason == "broken" && r6.elapsed_ticks == 2u32
+    }
+}
+
+test "bot_dig_query_dispatch_and_input_polish" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        // 1. click_mask accumulates (OR) across ticks before rt_take_bot_input, and non-finite
+        // turn deltas are dropped in both step_bot_controller and rt_take_bot_input.
+        {
+            let core: RuntimeCore = RuntimeCore.new()
+            let br: HostBridge = HostBridge.new()
+            wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS, 0.5f64)
+            wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 8u64, 65.62f64)
+            wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 16u64, 0.5f64)
+            let _ja: u32 = bot.enqueue_attack(mut core.agent.bot_ctrl, 0.5f64, 65.62f64, 5.0f64, 1u32)
+            let _ju: u32 = bot.enqueue_use(mut core.agent.bot_ctrl, 1u32)
+            let _s0: u32 = step_bot_controller(mut core, 0u64)
+            let _s1: u32 = step_bot_controller(mut core, 0u64)
+            assert (core.bot_input.click_mask & BOT_ACT_ATTACK) != 0u32
+            let _s2: u32 = step_bot_controller(mut core, 0u64)
+            assert core.bot_input.click_mask == (BOT_ACT_ATTACK | BOT_ACT_USE)
+            let _s3: u32 = step_bot_controller(mut core, 0u64)
+            assert core.bot_input.hold_mask == 0u32
+            assert core.bot_input.click_mask == (BOT_ACT_ATTACK | BOT_ACT_USE)
+
+            br.bot_input = wire.InputWriteCmd { hold_mask: 0u32, click_mask: 0u32, delta_yaw: 12.0f32, delta_pitch: -3.0f32 }
+            core.bot_input.delta_yaw = std.f32.NAN
+            core.bot_input.delta_pitch = std.f32.INFINITY
+            rt_take_bot_input(mut core, mut br)
+            assert br.bot_input.click_mask == (BOT_ACT_ATTACK | BOT_ACT_USE)
+            assert br.bot_input.delta_yaw == 12.0f32 && br.bot_input.delta_pitch == -3.0f32
+            assert core.bot_input == NO_INPUT
+
+            // Overflowing sum and non-finite previous delta stay finite.
+            br.bot_input.delta_yaw = std.f32.MAX
+            br.bot_input.delta_pitch = std.f32.NAN
+            core.bot_input.delta_yaw = std.f32.MAX
+            core.bot_input.delta_pitch = 4.0f32
+            rt_take_bot_input(mut core, mut br)
+            assert std.f32.is_finite(br.bot_input.delta_yaw) && br.bot_input.delta_yaw == std.f32.MAX
+            assert br.bot_input.delta_pitch == 4.0f32
+
+            // Non-finite camera angles in HostFrame still yield finite bot_input deltas.
+            wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_YAW, std.f32.NAN)
+            wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_PITCH, std.f32.NEG_INFINITY)
+            let _jl: u32 = bot.enqueue_look(mut core.agent.bot_ctrl, 5.0f64, 65.62f64, 0.5f64, 0.0f32, 5u32)
+            let _s4: u32 = step_bot_controller(mut core, 0u64)
+            assert std.f32.is_finite(core.bot_input.delta_yaw)
+            assert std.f32.is_finite(core.bot_input.delta_pitch)
+        }
+
+        // 2. rt_init clears bridge.bot_input, QUERY_AGENT_DIG_TARGET exports 16-byte LE target,
+        // and HOOK_CLIENT_TICK emits CMD_INPUT_WRITE with zero .InputWrite mods loaded.
+        let cc: u64 = test_glue_alloc_dual_ring(2048u64)
+        let sc: u64 = test_glue_alloc_dual_ring(2048u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let q_addr: u64 = RtC.mrt_alloc_zero(QUERY_AGENT_DIG_TARGET_BYTES)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(q_addr)
+
+        rt_shutdown()
+        ensure_slots()
+        let bh_pre: u64 = bridge_handle()
+        {
+            let bp: HostBridge = rt_slot_take<HostBridge>(bh_pre)
+            bp.bot_input = wire.InputWriteCmd { hold_mask: 1u32, click_mask: BOT_ACT_ATTACK, delta_yaw: 9.0f32, delta_pitch: -2.0f32 }
+            rt_slot_put<HostBridge>(bh_pre, move bp)
+        }
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+        let pos_buf: [u8; 24] = [0u8; 24]
+        wire.put_f64_le(mut pos_buf, 0u64, -0.5f64)
+        wire.put_f64_le(mut pos_buf, 8u64, -58.38f64)
+        wire.put_f64_le(mut pos_buf, 16u64, 0.5f64)
+        sys.SysC.msys_mem_write(f_addr + wire.HF_CAM_POS, pos_buf)
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+        {
+            let bp: HostBridge = rt_slot_take<HostBridge>(bridge_handle())
+            assert bp.bot_input == NO_INPUT
+            rt_slot_put<HostBridge>(bridge_handle(), move bp)
+        }
+
+        assert rt_query(QUERY_AGENT_DIG_TARGET, 0u64, 0u64, 0u64) == 0i64
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let jid: u32 = {
+            let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            let id: u32 = bot.enqueue_dig(mut c0.agent.bot_ctrl, -1i32, -59i32, 2i32, mesh.FACE_NORTH, 5u32, 100u32)
+            rt_slot_put<RuntimeCore>(ch, move c0)
+            id
+        }
+        assert jid > 0u32
+
+        // Tick 1: aim tick activates dig job and sets OUT_MOVEMENT_OVERRIDE.
+        let out1: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        assert (out1 & wire.OUT_MOVEMENT_OVERRIDE) != 0u32
+        assert rt_query(QUERY_AGENT_DIG_TARGET, 0u64, 0u64, 0u64) == 16i64
+        assert rt_query(QUERY_AGENT_DIG_TARGET, 0u64, q_addr, 16u64) == 16i64
+        let qbuf: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(q_addr, mut qbuf)
+        assert wire.get_u32_le(qbuf, 0u64) == jid
+        assert wire.get_i32_le(qbuf, 4u64) == -1i32
+        assert wire.get_i32_le(qbuf, 8u64) == -59i32
+        assert wire.get_i32_le(qbuf, 12u64) == 2i32
+
+        // Drain tick 1's aim CMD_INPUT_WRITE.
+        let cbuf: [u8; 32] = [0u8; 32]
+        let _d1: Option<(u16, u16, u32)> = dual_ring_cmd_pop(cc, mut cbuf)
+
+        // Tick 2: host reports solid block 42; runtime emits CMD_INPUT_WRITE holding+clicking attack
+        // with zero .InputWrite mods loaded.
+        assert test_set_cfg(0u64, CFG_AGENT_DIG_STATE, "${jid},0,-1,-59,2,42") == 0i32
+        let out2: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        assert (out2 & wire.OUT_MOVEMENT_OVERRIDE) != 0u32
+        let .Some((op2, _fl2, n2)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
+        assert op2 == wire.CMD_INPUT_WRITE && n2 == 16u32
+        let .Some(iw2) = wire.decode_cmd_input_write(cbuf[0u64..16u64]) else { assert false; return }
+        assert iw2.hold_mask == BOT_ACT_ATTACK && iw2.click_mask == BOT_ACT_ATTACK
+
+        // Tick 3: host reports air (0); dig finishes broken, releases attack, and clears query.
+        assert test_set_cfg(0u64, CFG_AGENT_DIG_STATE, "${jid},0,-1,-59,2,0") == 0i32
+        let _out3: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        assert rt_query(QUERY_AGENT_DIG_TARGET, 0u64, 0u64, 0u64) == 0i64
+        let .Some((op3, _fl3, n3)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
+        assert op3 == wire.CMD_INPUT_WRITE && n3 == 16u32
+        let .Some(iw3) = wire.decode_cmd_input_write(cbuf[0u64..16u64]) else { assert false; return }
+        assert iw3.hold_mask == 0u32
+        {
+            let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            let .Some(res) = bot.job_result(c1.agent.bot_ctrl, jid) else {
+                rt_slot_put<RuntimeCore>(ch, move c1)
+                assert false
+                return
+            }
+            assert res.state == .Succeeded && res.reason == "broken" && res.elapsed_ticks == 2u32
+            rt_slot_put<RuntimeCore>(ch, move c1)
+        }
+    }
+}
+
 test "trace_ring_inactive_and_active_spans" {
     provide { sys.SysC } {
         let core: RuntimeCore = RuntimeCore.new()
@@ -13795,6 +14140,7 @@ test "mc264_agent_host_synth_input_and_state_telemetry" {
             assert !rt_cfg_would_change(CFG_AGENT_SERVER_STATE_JSON, "{\"tick\":1}")
             assert !rt_cfg_would_change(CFG_AGENT_HOST_SYNTH_INPUT, "true")
             assert !rt_cfg_would_change(CFG_AGENT_WORLD_PROBE_JSON, "{\"blocks\":[]}")
+            assert !rt_cfg_would_change(CFG_AGENT_DIG_STATE, "1,0,0,64,2,10")
 
             let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
             let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)

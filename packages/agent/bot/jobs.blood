@@ -547,6 +547,16 @@ pub fn active_job_kind(b: BotController) -> JobKind {
     if b.has_active { b.active.kind } else { .Idle }
 }
 
+/// Returns `(job_id, bx, by, bz)` for the currently active `Dig` job, or `.None` when no `Dig`
+/// job is running.
+pub fn active_dig_target(b: BotController) -> Option<(u32, i32, i32, i32)> {
+    if b.has_active && b.active.kind == .Dig {
+        .Some((b.active.job_id, b.active.bx, b.active.by, b.active.bz))
+    } else {
+        .None
+    }
+}
+
 /// Returns the number of pending jobs waiting in the FIFO queue.
 pub fn queued_count(b: BotController) -> u32 {
     b.queue.len().to_u32()
