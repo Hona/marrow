@@ -92,3 +92,277 @@ test "block_ops_bridge_host_only_keys_mtag_names_and_loot_mailbox" {
         assert wire.get_u32_le(cnt_b, 0u64) == 1u32
     }
 }
+
+priv fn bot_build_mtag_raw(kind_code: u64, tag_hash: u64, members: [u64]) -> Vec<u8> {
+    let mem_n: u32 = members.len().to_u32()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64 + 16u64 + members.len() * 8u64)
+    out.push_u32_le(RT_MTAG_MAGIC)
+    out.push_u32_le(RT_MTAG_VERSION)
+    out.push_u32_le(1u32)
+    out.push_u32_le(mem_n)
+    let k: u64 = 0u64
+    while k < 6u64 {
+        out.push_u32_le(if k <= kind_code { 0u32 } else { 1u32 })
+        k += 1u64
+    }
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(tag_hash)
+    out.push_u32_le(0u32)
+    out.push_u32_le(mem_n)
+    let i: u64 = 0u64
+    while i < members.len() {
+        out.push_u64_le(members[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bot_svc_tag_entries_zero_alloc(bh: u64, req: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    svc_data_tag_entries(bh, req, out_ptr, out_cap)
+}
+
+test "issue_784_data_tag_entries_mtag_vanilla_hex_merge_and_zero_alloc" {
+    provide { sys.SysC, RtC } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_ok: u32 = 12u32
+        let slot_no: u32 = 13u32
+        let caps_ok: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_DATA
+        RtC.mrt_slot_caps_set(slot_ok, caps_ok, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_ok, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_no, 0u64, 0u32)
+        }
+        let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0u64,
+            mod_slot: slot_ok,
+            granted_caps: caps_ok,
+        }
+
+        let tag_iron: u64 = content.id_hash_full("c:raw_materials/iron")
+        let tag_empty: u64 = content.id_hash_full("c:dusts/coal")
+        let tag_absent: u64 = content.id_hash_full("c:gems/missing")
+        let tag_biome: u64 = content.id_hash_full("minecraft:is_forest")
+        let h1: u64 = 0x0000_0000_0000_0010u64
+        let h2: u64 = 0x0000_0000_0000_0200u64
+        let h3: u64 = 0x8000_0000_0000_0005u64
+        let h4: u64 = 0xFFFF_FFFF_FFFF_FF00u64
+        let h5: u64 = 0xFFFF_FFFF_FFFF_FFF0u64
+
+        // Slot 0: unnamed MTAG in SECT_CONTENT_DEFS (h1, h3).
+        let mt0: Vec<u8> = bot_build_mtag_raw(1u64, tag_iron, [h1, h3])
+        let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.set_section_bytes(mut cb0, pack.SECT_CONTENT_DEFS, 1u32, mt0.view_of())
+        let c0: Vec<u8> = pack.ClotBuilder.finish(move cb0)
+        let a0: u64 = test_alloc_copy(c0.view_of())
+        defer RtC.mrt_free(a0)
+
+        // Slot 1: named MTAG in SECT_CONTENT_DEFS (extra_content_packs) with overlapping h3.
+        let mt1: Vec<u8> = bot_build_named_mtag(1u64, "c:raw_materials/iron", h3)
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.set_section_bytes(mut cb1, pack.SECT_CONTENT_DEFS, 1u32, mt1.view_of())
+        let c1: Vec<u8> = pack.ClotBuilder.finish(move cb1)
+        let a1: u64 = test_alloc_copy(c1.view_of())
+        defer RtC.mrt_free(a1)
+
+        // Slot 2: unnamed MTAG in SECT_BIN_TABLES FourCC MTAG (h2, h4).
+        let mt2: Vec<u8> = bot_build_mtag_raw(1u64, tag_iron, [h2, h4])
+        let c2: Vec<u8> = lt_build_bin_tables_clot(RT_MTAG_MAGIC, mt2.view_of(), 0u32, "")
+        let a2: u64 = test_alloc_copy(c2.view_of())
+        defer RtC.mrt_free(a2)
+
+        // Slot 3: empty MTAG tag (0 members) and Slot 4: biome tag (kind 4).
+        let no_mems: [u64; 0] = []
+        let mt_empty: Vec<u8> = bot_build_mtag_raw(1u64, tag_empty, no_mems)
+        let c3: Vec<u8> = lt_build_bin_tables_clot(RT_MTAG_MAGIC, mt_empty.view_of(), 0u32, "")
+        let a3: u64 = test_alloc_copy(c3.view_of())
+        defer RtC.mrt_free(a3)
+
+        let mt_biome: Vec<u8> = bot_build_mtag_raw(4u64, tag_biome, [h2])
+        let c4: Vec<u8> = lt_build_bin_tables_clot(RT_MTAG_MAGIC, mt_biome.view_of(), 0u32, "")
+        let a4: u64 = test_alloc_copy(c4.view_of())
+        defer RtC.mrt_free(a4)
+
+        // Live host-exported vanilla MTAG via ui.vanilla_tags_mtag_hex (h1 dup + h5).
+        let mt_van: Vec<u8> = bot_build_mtag_raw(1u64, tag_iron, [h1, h5])
+        let van_hex: str = lst_to_lower_hex(mt_van.view_of())
+
+        let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs.clot_addrs[0u64] = a0
+        bs.clot_lens[0u64] = c0.len()
+        bs.clot_addrs[1u64] = a1
+        bs.clot_lens[1u64] = c1.len()
+        bs.clot_addrs[2u64] = a2
+        bs.clot_lens[2u64] = c2.len()
+        bs.clot_addrs[3u64] = a3
+        bs.clot_lens[3u64] = c3.len()
+        bs.clot_addrs[4u64] = a4
+        bs.clot_lens[4u64] = c4.len()
+        bs.config.insert(CFG_VANILLA_TAGS_MTAG_HEX.clone(), move van_hex)
+        bs.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move bs)
+
+        // Client hook: merged, deduplicated, strictly ascending unsigned u64.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Data = marrow.BmodDataLayer(ctx) } {
+                let probe: [u64; 0] = []
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tag_iron, mut probe) == 5i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tag_empty, mut probe) == 0i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tag_absent, mut probe) == 0i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_BLOCK, tag_iron, mut probe) == 0i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_BIOME, tag_biome, mut probe) == 1i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_COUNT, tag_iron, mut probe) == -1i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, 0u64, mut probe) == -1i64
+
+                let got: [u64; 8] = [0x9999u64; 8]
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tag_iron, mut got) == 5i64
+                assert got[0u64] == h1 && got[1u64] == h2 && got[2u64] == h3 && got[3u64] == h4 && got[4u64] == h5
+                assert got[5u64] == 0x9999u64
+
+                let part: [u64; 3] = [0u64; 3]
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tag_iron, mut part) == 5i64
+                assert part[0u64] == h1 && part[1u64] == h2 && part[2u64] == h3
+            }
+        }
+
+        // Steady-state zero-alloc check for empty probe, 1-source fast path, and multi-source k-way merge
+        // (including unchanged ui.vanilla_tags_mtag_hex sync).
+        let raw_out: u64 = RtC.mrt_alloc_zero(128u64)
+        assert raw_out != 0u64
+        defer RtC.mrt_free(raw_out)
+        let req_probe: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_probe, marrow.TAG_KIND_ITEM, 0u32, 0u32, tag_iron)
+        assert bot_svc_tag_entries_zero_alloc(bh, req_probe, raw_out, 20u32) == 20i32
+        let req_merge: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_merge, marrow.TAG_KIND_ITEM, 1u32, 3u32, tag_iron)
+        assert bot_svc_tag_entries_zero_alloc(bh, req_merge, raw_out, 128u32) == 44i32
+        let req_one: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_one, marrow.TAG_KIND_BIOME, 0u32, 4u32, tag_biome)
+        assert bot_svc_tag_entries_zero_alloc(bh, req_one, raw_out, 128u32) == 28i32
+        let req_miss: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_miss, marrow.TAG_KIND_ITEM, 0u32, 4u32, tag_absent)
+        assert bot_svc_tag_entries_zero_alloc(bh, req_miss, raw_out, 128u32) == 20i32
+
+        // Raw arg validation, invalid kind/hash reply, and missing-cap denial.
+        let hdr1: [u8; 20] = [0u8; 20]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_TAG_ENTRIES, req_probe, mut hdr1) == 20i32
+        let stamp1: u64 = wire.get_u64_le(hdr1, 8u64)
+        assert stamp1 != 0u64 && wire.get_i64_le(hdr1, 0u64) == 5i64
+        let out4: [u8; 4] = [0u8; 4]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_TAG_ENTRIES, [0u8; 16], mut hdr1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_TAG_ENTRIES, req_probe, mut out4) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_data_tag_entries(bh, req_probe, 0u64, 64u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_no, marrow.OP_DATA_TAG_ENTRIES, req_probe, mut hdr1) == abi_vtable.SVC_ERR_DENIED
+        let req_bad_k: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_bad_k, marrow.TAG_KIND_COUNT, 0u32, 0u32, tag_iron)
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_TAG_ENTRIES, req_bad_k, mut hdr1) == 20i32
+        assert wire.get_i64_le(hdr1, 0u64) == -1i64
+        let req_bad_h: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_bad_h, marrow.TAG_KIND_ITEM, 0u32, 0u32, 0u64)
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_TAG_ENTRIES, req_bad_h, mut hdr1) == 20i32
+        assert wire.get_i64_le(hdr1, 0u64) == -1i64
+
+        // Server hook + dedicated server (SdkSide.Common), and clearing vanilla MTAG drops h5 & changes stamp.
+        let bs2: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs2.is_server_hook = true
+        bs2.host_flags = wire.HOST_FLAG_SERVER
+        bs2.config.insert(CFG_VANILLA_TAGS_MTAG_HEX.clone(), "")
+        rt_slot_put<HostBridge>(bh, move bs2)
+
+        let hdr2: [u8; 20] = [0u8; 20]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_TAG_ENTRIES, req_probe, mut hdr2) == 20i32
+        let stamp2: u64 = wire.get_u64_le(hdr2, 8u64)
+        assert wire.get_i64_le(hdr2, 0u64) == 4i64 && stamp2 != 0u64 && stamp2 != stamp1
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Data = marrow.BmodDataLayer(ctx) } {
+                let got4: [u64; 4] = [0u64; 4]
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tag_iron, mut got4) == 4i64
+                assert got4[0u64] == h1 && got4[1u64] == h2 && got4[2u64] == h3 && got4[3u64] == h4
+            }
+        }
+
+        // Multi-chunk (> 512 entries) merged across 2 MTAG tables, plus unsorted/dup/zero, corrupt MTAG,
+        // > 32 sources overflow, and b.sim parity with identical stamp.
+        let tag_big: u64 = content.id_hash_full("demo:many")
+        let evens: Vec<u64> = Vec.with_capacity<u64>(300u64)
+        let odds: Vec<u64> = Vec.with_capacity<u64>(300u64)
+        let mi: u64 = 0u64
+        while mi < 600u64 {
+            if (mi & 1u64) == 0u64 {
+                evens.push(0x10_000u64 + mi)
+            } else {
+                odds.push(0x10_000u64 + mi)
+            }
+            mi += 1u64
+        }
+        let tag_unsorted: u64 = content.id_hash_full("demo:unsorted")
+        let tag_many_src: u64 = content.id_hash_full("demo:many_src")
+        let tag_sim: u64 = content.id_hash_full("demo:sim_only")
+        let bs3: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs3.clot_mtag_tables.push(bot_build_mtag_raw(1u64, tag_big, evens.view_of()))
+        bs3.clot_mtag_tables.push(bot_build_mtag_raw(1u64, tag_big, odds.view_of()))
+        bs3.clot_mtag_tables.push(bot_build_mtag_raw(1u64, tag_unsorted, [h4, 0u64, h1, h3, h2, h1]))
+        bs3.clot_mtag_tables.push(Vec.filled<u8>(12u64, 0xAAu8))
+        let si: u64 = 0u64
+        while si < 35u64 {
+            let one: [u64; 1] = [0x5000u64 + (34u64 - si)]
+            bs3.clot_mtag_tables.push(bot_build_mtag_raw(2u64, tag_many_src, one))
+            si += 1u64
+        }
+        let tset: Set<u64> = Set.new<u64>()
+        let _: bool = tset.insert(h3)
+        let _: bool = tset.insert(h1)
+        bs3.sim.tag_hashes.push(tag_sim)
+        bs3.sim.tag_members.push(move tset)
+        let nm_mems: Vec<u64> = Vec.new<u64>()
+        nm_mems.push(h1)
+        bs3.sim.block_ops.named_tags.push(marrow.SimNamedTag {
+            kind: marrow.TAG_KIND_ITEM, tag_hash: tag_sim, name: "demo:sim_only", members: move nm_mems,
+        })
+        rt_slot_put<HostBridge>(bh, move bs3)
+
+        // Unsorted fallback over the same {h1, h2, h3, h4} set produces the exact same stamp as k-way merge.
+        let req_uns: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_uns, marrow.TAG_KIND_ITEM, 0u32, 0u32, tag_unsorted)
+        let hdr_uns: [u8; 20] = [0u8; 20]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_TAG_ENTRIES, req_uns, mut hdr_uns) == 20i32
+        assert wire.get_i64_le(hdr_uns, 0u64) == 4i64
+        assert wire.get_u64_le(hdr_uns, 8u64) == stamp2
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Data = marrow.BmodDataLayer(ctx) } {
+                let big_got: [u64; 600] = [0u64; 600]
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tag_big, mut big_got) == 600i64
+                let bi: u64 = 0u64
+                while bi < 600u64 {
+                    assert big_got[bi] == 0x10_000u64 + bi
+                    bi += 1u64
+                }
+                let ms_got: [u64; 40] = [0u64; 40]
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_FLUID, tag_many_src, mut ms_got) == 35i64
+                let k: u64 = 0u64
+                while k < 35u64 {
+                    assert ms_got[k] == 0x5000u64 + k
+                    k += 1u64
+                }
+                let sim_got: [u64; 4] = [0u64; 4]
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tag_sim, mut sim_got) == 2i64
+                assert sim_got[0u64] == h1 && sim_got[1u64] == h3
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_BLOCK, tag_sim, mut sim_got) == 1i64
+                assert sim_got[0u64] == h3
+            }
+        }
+    }
+}

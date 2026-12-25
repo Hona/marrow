@@ -6,6 +6,7 @@ namespace runtime
 //   - `MLM1` v1 `HOOK_LOOT_MODIFY` 16 KiB mailbox (`marrow.loot_mailbox_region`)
 //   - Synchronous FFM host-call trampoline (`marrow.host_sync_call`)
 //   - `MTAG_FLAG_NAMES` tag string enumeration (`Data.tag_ids`, `tag_name`, `entry_tags`)
+//   - `MTAG` reverse member lookup (`Data.tag_entries`)
 //   - `Core.event_hit`, `WorldRead` block-ops, and `WorldWrite` loot/placement dispatch.
 
 /// Native config key carrying `"<addr>:<len>"` of the retained `MBX1` v1 extended block metadata region.
@@ -1008,4 +1009,473 @@ priv fn svc_data_tag_strings(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out
         return svc_reply_files_chunk(out_ptr, out_cap, total.to_i64(), stamp, empty)
     }
     svc_reply_files_chunk(out_ptr, out_cap, total.to_i64(), stamp, data.view_of()[offset..(offset + clen)])
+}
+
+priv const RT_TAG_ENTRIES_MAX_STACK_SRCS: u64 = 32u64
+priv const RT_TAG_ENTRIES_STAGE_U64: u64 = 512u64
+priv const RT_TAG_ENTRIES_STAMP_SEED: u64 = 0xCBF2_9CE4_8422_2325u64
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rt_tag_entries_stamp_mix(acc: u64, v: u64) -> u64 {
+    let x: u64 = (acc ^ v) * 0x1000_0000_01B3u64
+    x ^ (x >> 29u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_tag_entries_stamp_finish(acc: u64, total: u64) -> u64 {
+    rt_tag_entries_stamp_mix(acc, total) | 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_source_count(b: HostBridge) -> u64 {
+    2u64 + b.extra_content_packs.len() + b.clot_mtag_tables.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_source_find_span(b: HostBridge, src_id: u64, kind_code: u64, tag_hash: u64) -> Option<(u64, u64)> {
+    if src_id == 0u64 {
+        return rt_mtag_find_member_span(b.vanilla_mtag.view_of(), kind_code, tag_hash)
+    }
+    if src_id == 1u64 {
+        return rt_mtag_find_member_span(b.sim.content_pack.view_of(), kind_code, tag_hash)
+    }
+    let extra_n: u64 = b.extra_content_packs.len()
+    if src_id < 2u64 + extra_n {
+        return rt_mtag_find_member_span(b.extra_content_packs[src_id - 2u64].view_of(), kind_code, tag_hash)
+    }
+    let ci: u64 = src_id - 2u64 - extra_n
+    if ci < b.clot_mtag_tables.len() {
+        return rt_mtag_find_member_span(b.clot_mtag_tables[ci].view_of(), kind_code, tag_hash)
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_source_load_u64(b: HostBridge, src_id: u64, byte_off: u64) -> u64 {
+    if src_id == 0u64 {
+        return std.bytes.load_u64_le(b.vanilla_mtag.view_of(), byte_off)
+    }
+    if src_id == 1u64 {
+        return std.bytes.load_u64_le(b.sim.content_pack.view_of(), byte_off)
+    }
+    let extra_n: u64 = b.extra_content_packs.len()
+    if src_id < 2u64 + extra_n {
+        return std.bytes.load_u64_le(b.extra_content_packs[src_id - 2u64].view_of(), byte_off)
+    }
+    std.bytes.load_u64_le(b.clot_mtag_tables[src_id - 2u64 - extra_n].view_of(), byte_off)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_span_scan_raw(raw: [u8], byte_start: u64, m_len: u64) -> (bool, bool, u64) {
+    let non_dec: bool = true
+    let strict_nz: bool = true
+    let acc: u64 = RT_TAG_ENTRIES_STAMP_SEED
+    let prev: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m_len {
+        let v: u64 = std.bytes.load_u64_le(raw, byte_start + i * 8u64)
+        if v == 0u64 {
+            strict_nz = false
+        }
+        if i > 0u64 {
+            if v < prev {
+                non_dec = false
+                strict_nz = false
+                break
+            }
+            if v == prev {
+                strict_nz = false
+            }
+        }
+        if strict_nz {
+            acc = rt_tag_entries_stamp_mix(acc, v)
+        }
+        prev = v
+        i += 1u64
+    }
+    (non_dec, strict_nz, acc)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_source_scan(b: HostBridge, src_id: u64, byte_start: u64, m_len: u64) -> (bool, bool, u64) {
+    if src_id == 0u64 {
+        return rt_mtag_span_scan_raw(b.vanilla_mtag.view_of(), byte_start, m_len)
+    }
+    if src_id == 1u64 {
+        return rt_mtag_span_scan_raw(b.sim.content_pack.view_of(), byte_start, m_len)
+    }
+    let extra_n: u64 = b.extra_content_packs.len()
+    if src_id < 2u64 + extra_n {
+        return rt_mtag_span_scan_raw(b.extra_content_packs[src_id - 2u64].view_of(), byte_start, m_len)
+    }
+    rt_mtag_span_scan_raw(b.clot_mtag_tables[src_id - 2u64 - extra_n].view_of(), byte_start, m_len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_source_reply_slice(
+    b: HostBridge,
+    src_id: u64,
+    out_ptr: u64,
+    out_cap: u32,
+    total: i64,
+    stamp: u64,
+    p0: u64,
+    p1: u64,
+) -> i32 needs { sys.SysC } {
+    if src_id == 0u64 {
+        return svc_reply_files_chunk(out_ptr, out_cap, total, stamp, b.vanilla_mtag.view_of()[p0..p1])
+    }
+    if src_id == 1u64 {
+        return svc_reply_files_chunk(out_ptr, out_cap, total, stamp, b.sim.content_pack.view_of()[p0..p1])
+    }
+    let extra_n: u64 = b.extra_content_packs.len()
+    if src_id < 2u64 + extra_n {
+        return svc_reply_files_chunk(out_ptr, out_cap, total, stamp, b.extra_content_packs[src_id - 2u64].view_of()[p0..p1])
+    }
+    svc_reply_files_chunk(out_ptr, out_cap, total, stamp, b.clot_mtag_tables[src_id - 2u64 - extra_n].view_of()[p0..p1])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_sim_named_tag_owns_member(st: marrow.SimState, tag_hash: u64, member: u64) -> bool {
+    let i: u64 = 0u64
+    while i < st.block_ops.named_tags.len() {
+        if st.block_ops.named_tags[i].tag_hash == tag_hash && st.block_ops.named_tags[i].members.contains(member) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_sim_has_tag_entries(st: marrow.SimState, kind: u8, tag_hash: u64) -> bool {
+    let i: u64 = 0u64
+    while i < st.block_ops.named_tags.len() {
+        if st.block_ops.named_tags[i].kind == kind
+            && st.block_ops.named_tags[i].tag_hash == tag_hash
+            && st.block_ops.named_tags[i].members.len() > 0u64
+        {
+            return true
+        }
+        i += 1u64
+    }
+    if rt_find_tag_idx(st, tag_hash) is .Some(idx) {
+        if idx < st.tag_members.len() && st.tag_members[idx].len() > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_tag_entries_write_hdr(out_ptr: u64, total: i64, stamp: u64, payload_bytes: u64) needs { sys.SysC } {
+    let hdr: [u8; 20] = [0u8; 20]
+    wire.put_i64_le(mut hdr, 0u64, total)
+    wire.put_u64_le(mut hdr, 8u64, stamp)
+    wire.put_u32_le(mut hdr, 16u64, payload_bytes.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtw_reply_tag_entries_kway(
+    b: HostBridge,
+    src_count: u64,
+    src_ids: [u64; 32],
+    src_off: [u64; 32],
+    src_len: [u64; 32],
+    offset: u64,
+    want: u64,
+    out_ptr: u64,
+) -> i32 needs { sys.SysC } {
+    let hdr_len: u64 = marrow.REGISTRY_IDS_WIRE_RESP_HDR_BYTES
+    let src_cur: [u64; 32] = [0u64; 32]
+    let src_val: [u64; 32] = [0u64; 32]
+    let src_alive: [bool; 32] = [false; 32]
+    let si: u64 = 0u64
+    while si < src_count {
+        let cur: u64 = 0u64
+        let len: u64 = src_len[si]
+        let alive: bool = false
+        let val: u64 = 0u64
+        while cur < len {
+            let v: u64 = rt_mtag_source_load_u64(b, src_ids[si], src_off[si] + cur * 8u64)
+            cur += 1u64
+            if v != 0u64 {
+                val = v
+                alive = true
+                break
+            }
+        }
+        src_cur[si] = cur
+        src_val[si] = val
+        src_alive[si] = alive
+        si += 1u64
+    }
+    let stage: [u8; 4096] = [0u8; 4096]
+    let stage_n: u64 = 0u64
+    let flushed: u64 = 0u64
+    let copied: u64 = 0u64
+    let total: u64 = 0u64
+    let acc: u64 = RT_TAG_ENTRIES_STAMP_SEED
+    let merging: bool = true
+    while merging {
+        let have_min: bool = false
+        let min_v: u64 = 0u64
+        let s: u64 = 0u64
+        while s < src_count {
+            if src_alive[s] && (!have_min || src_val[s] < min_v) {
+                min_v = src_val[s]
+                have_min = true
+            }
+            s += 1u64
+        }
+        if !have_min {
+            merging = false
+        } else {
+            let a: u64 = 0u64
+            while a < src_count {
+                if src_alive[a] && src_val[a] == min_v {
+                    let cur: u64 = src_cur[a]
+                    let len: u64 = src_len[a]
+                    let next_alive: bool = false
+                    let next_v: u64 = 0u64
+                    while cur < len {
+                        let v: u64 = rt_mtag_source_load_u64(b, src_ids[a], src_off[a] + cur * 8u64)
+                        cur += 1u64
+                        if v > min_v {
+                            next_v = v
+                            next_alive = true
+                            break
+                        }
+                    }
+                    src_cur[a] = cur
+                    src_val[a] = next_v
+                    src_alive[a] = next_alive
+                }
+                a += 1u64
+            }
+            acc = rt_tag_entries_stamp_mix(acc, min_v)
+            if total >= offset && copied < want {
+                wire.put_u64_le(mut stage, stage_n * 8u64, min_v)
+                stage_n += 1u64
+                copied += 1u64
+                if stage_n == RT_TAG_ENTRIES_STAGE_U64 {
+                    let bytes: u64 = stage_n * 8u64
+                    sys.SysC.msys_mem_write(out_ptr + hdr_len + flushed, stage[0u64..bytes])
+                    flushed += bytes
+                    stage_n = 0u64
+                }
+            }
+            total += 1u64
+        }
+    }
+    if stage_n > 0u64 {
+        let bytes: u64 = stage_n * 8u64
+        sys.SysC.msys_mem_write(out_ptr + hdr_len + flushed, stage[0u64..bytes])
+    }
+    let payload_bytes: u64 = copied * 8u64
+    let stamp: u64 = rt_tag_entries_stamp_finish(acc, total)
+    rt_tag_entries_write_hdr(out_ptr, total.to_i64(), stamp, payload_bytes)
+    (hdr_len + payload_bytes).to_i32()
+}
+
+priv fn rtw_reply_tag_entries_sorted_vec(
+    b: HostBridge,
+    kind: u8,
+    tag_hash: u64,
+    offset: u64,
+    want: u64,
+    out_ptr: u64,
+) -> i32 needs { sys.SysC } {
+    let hdr_len: u64 = marrow.REGISTRY_IDS_WIRE_RESP_HDR_BYTES
+    let kc: u64 = kind.to_u64()
+    let vals: Vec<u64> = Vec.new<u64>()
+    let total_srcs: u64 = rt_mtag_source_count(b)
+    let si: u64 = 0u64
+    while si < total_srcs {
+        if rt_mtag_source_find_span(b, si, kc, tag_hash) is .Some((byte_start, m_len)) {
+            let j: u64 = 0u64
+            while j < m_len {
+                let v: u64 = rt_mtag_source_load_u64(b, si, byte_start + j * 8u64)
+                if v != 0u64 {
+                    vals.push(v)
+                }
+                j += 1u64
+            }
+        }
+        si += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < b.sim.block_ops.named_tags.len() {
+        if b.sim.block_ops.named_tags[ni].kind == kind && b.sim.block_ops.named_tags[ni].tag_hash == tag_hash {
+            let mems: [u64] = b.sim.block_ops.named_tags[ni].members.view_of()
+            let j: u64 = 0u64
+            while j < mems.len() {
+                if mems[j] != 0u64 {
+                    vals.push(mems[j])
+                }
+                j += 1u64
+            }
+        }
+        ni += 1u64
+    }
+    if rt_find_tag_idx(b.sim, tag_hash) is .Some(idx) {
+        if idx < b.sim.tag_members.len() {
+            let items: [u64] = b.sim.tag_members[idx].items_view()
+            let j: u64 = 0u64
+            while j < items.len() {
+                let m: u64 = items[j]
+                if m != 0u64 && !rt_sim_named_tag_owns_member(b.sim, tag_hash, m) {
+                    vals.push(m)
+                }
+                j += 1u64
+            }
+        }
+    }
+    if vals.len() > 1u64 {
+        std.slice.sort_u64(mut vals.view_of_mut())
+    }
+    let stage: [u8; 4096] = [0u8; 4096]
+    let stage_n: u64 = 0u64
+    let flushed: u64 = 0u64
+    let copied: u64 = 0u64
+    let total: u64 = 0u64
+    let acc: u64 = RT_TAG_ENTRIES_STAMP_SEED
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let v: u64 = vals[i]
+        if i == 0u64 || v != vals[i - 1u64] {
+            acc = rt_tag_entries_stamp_mix(acc, v)
+            if total >= offset && copied < want {
+                wire.put_u64_le(mut stage, stage_n * 8u64, v)
+                stage_n += 1u64
+                copied += 1u64
+                if stage_n == RT_TAG_ENTRIES_STAGE_U64 {
+                    let bytes: u64 = stage_n * 8u64
+                    sys.SysC.msys_mem_write(out_ptr + hdr_len + flushed, stage[0u64..bytes])
+                    flushed += bytes
+                    stage_n = 0u64
+                }
+            }
+            total += 1u64
+        }
+        i += 1u64
+    }
+    if stage_n > 0u64 {
+        let bytes: u64 = stage_n * 8u64
+        sys.SysC.msys_mem_write(out_ptr + hdr_len + flushed, stage[0u64..bytes])
+    }
+    let payload_bytes: u64 = copied * 8u64
+    let stamp: u64 = rt_tag_entries_stamp_finish(acc, total)
+    rt_tag_entries_write_hdr(out_ptr, total.to_i64(), stamp, payload_bytes)
+    (hdr_len + payload_bytes).to_i32()
+}
+
+priv fn rtw_reply_tag_entries(
+    b: HostBridge,
+    kind: u8,
+    tag_hash: u64,
+    offset: u64,
+    want: u64,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    let kc: u64 = kind.to_u64()
+    let has_sim: bool = rt_sim_has_tag_entries(b.sim, kind, tag_hash)
+    if has_sim {
+        return rtw_reply_tag_entries_sorted_vec(b, kind, tag_hash, offset, want, out_ptr)
+    }
+    let src_ids: [u64; 32] = [0u64; 32]
+    let src_off: [u64; 32] = [0u64; 32]
+    let src_len: [u64; 32] = [0u64; 32]
+    let src_count: u64 = 0u64
+    let overflow: bool = false
+    let any_unsorted: bool = false
+    let first_strict_nz: bool = false
+    let first_acc: u64 = RT_TAG_ENTRIES_STAMP_SEED
+    let total_srcs: u64 = rt_mtag_source_count(b)
+    let si: u64 = 0u64
+    while si < total_srcs {
+        if rt_mtag_source_find_span(b, si, kc, tag_hash) is .Some((byte_start, m_len)) {
+            if m_len > 0u64 {
+                if src_count >= RT_TAG_ENTRIES_MAX_STACK_SRCS {
+                    overflow = true
+                    break
+                }
+                let (non_dec, strict_nz, acc): (bool, bool, u64) = rt_mtag_source_scan(b, si, byte_start, m_len)
+                if !non_dec {
+                    any_unsorted = true
+                    break
+                }
+                if src_count == 0u64 {
+                    first_strict_nz = strict_nz
+                    first_acc = acc
+                }
+                src_ids[src_count] = si
+                src_off[src_count] = byte_start
+                src_len[src_count] = m_len
+                src_count += 1u64
+            }
+        }
+        si += 1u64
+    }
+    if overflow || any_unsorted {
+        return rtw_reply_tag_entries_sorted_vec(b, kind, tag_hash, offset, want, out_ptr)
+    }
+    let empty: [u8; 0] = []
+    if src_count == 0u64 {
+        let stamp: u64 = rt_tag_entries_stamp_finish(RT_TAG_ENTRIES_STAMP_SEED, 0u64)
+        return svc_reply_files_chunk(out_ptr, out_cap, 0i64, stamp, empty)
+    }
+    if src_count == 1u64 && first_strict_nz {
+        let total: u64 = src_len[0u64]
+        let stamp: u64 = rt_tag_entries_stamp_finish(first_acc, total)
+        let clen: u64 = if offset >= total {
+            0u64
+        } else if total - offset < want {
+            total - offset
+        } else {
+            want
+        }
+        if clen == 0u64 {
+            return svc_reply_files_chunk(out_ptr, out_cap, total.to_i64(), stamp, empty)
+        }
+        let p0: u64 = src_off[0u64] + offset * 8u64
+        let p1: u64 = p0 + clen * 8u64
+        return rt_mtag_source_reply_slice(b, src_ids[0u64], out_ptr, out_cap, total.to_i64(), stamp, p0, p1)
+    }
+    rtw_reply_tag_entries_kway(b, src_count, src_ids, src_off, src_len, offset, want, out_ptr)
+}
+
+priv fn svc_data_tag_entries(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != marrow.TAG_ENTRIES_REQ_WIRE_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let .Some((kind, offset_u32, max_u32, tag_hash)) = marrow.decode_tag_entries_req(in_bytes) else {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr_len: u64 = marrow.REGISTRY_IDS_WIRE_RESP_HDR_BYTES
+    if out_cap.to_u64() < hdr_len {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let empty: [u8; 0] = []
+    if kind >= marrow.TAG_KIND_COUNT || tag_hash == 0u64 {
+        return svc_reply_files_chunk(out_ptr, out_cap, marrow.REGISTRY_IDS_ERR_NOT_FOUND, 0u64, empty)
+    }
+    let fit_entries: u64 = (out_cap.to_u64() - hdr_len) / 8u64
+    let want0: u64 = if max_u32.to_u64() < fit_entries { max_u32.to_u64() } else { fit_entries }
+    let want: u64 = if want0 < marrow.TAG_ENTRIES_WIRE_MAX_CHUNK { want0 } else { marrow.TAG_ENTRIES_WIRE_MAX_CHUNK }
+    if out_ptr > std.u64.MAX - (hdr_len + want * 8u64) {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    sync_bridge_content_pack(mut b_sl[0u64])
+    rtw_sync_vanilla_mtag(mut b_sl[0u64])
+    rtw_reply_tag_entries(b_sl[0u64], kind, tag_hash, offset_u32.to_u64(), want, out_ptr, out_cap)
 }

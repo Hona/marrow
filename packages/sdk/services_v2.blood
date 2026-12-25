@@ -5308,6 +5308,20 @@ pub shareable service Data {
     /// Copies sorted, deduplicated UTF-8 `"ns:path\n"` names of every named tag of `kind`
     /// containing `entry_hash` into `out` and returns the total byte length, or `-1` on error.
     fn entry_tags(kind: u8, entry_hash: u64, mut out: [u8]) -> i64
+    /// Copies canonical `xxh64("ns:path", 0)` member hashes for `(kind, tag_hash)`
+    /// (`TAG_KIND_*`, `0..=4`) into `out` in strictly ascending unsigned `u64` order, merged and
+    /// deduplicated across mounted `.clot` `MTAG` tables (named and unnamed) and the
+    /// host-published vanilla `MTAG` table on live runs, or `sim_add_named_tag` and kind-less
+    /// `sim_add_tag` entries on `SimHost`.
+    ///
+    /// Copies up to `out.len()` entries and returns the total unique member count (`0` for an
+    /// empty or absent tag). Passing an empty `out` acts as a zero-allocation sizing and
+    /// non-empty probe. Over the `.bmod` vtable, large tags transfer in bounded stack-buffered
+    /// chunks with a snapshot stamp check and one automatic retry from offset `0`. Returns `-1`
+    /// (`REGISTRY_IDS_ERR_NOT_FOUND`) when `kind >= TAG_KIND_COUNT`, `tag_hash == 0`, access is
+    /// denied, or a reply is malformed, or `-2` (`REGISTRY_IDS_ERR_CHANGED`) if the snapshot
+    /// changes again mid-transfer (`out` may then hold partial entries).
+    fn tag_entries(kind: u8, tag_hash: u64, mut out: [u64]) -> i64
     /// Writes one packed `MobCategory` + flags byte per `BuiltInRegistries.ENTITY_TYPE` entry, aligned 1:1 with `Data.registry_ids("minecraft:entity_type")`. Empty `out` probes total count; `-1` when unavailable.
     fn entity_type_categories(mut out: [u8]) -> i64
     /// Returns the 24-bit `0x00RRGGBB` tint color for `fluid_hash` from mounted `MCNT` `TBL_FLUID` or vanilla water (`0x3F76E4`) / lava (`0xFFFFFF`).
