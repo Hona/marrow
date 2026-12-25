@@ -1754,7 +1754,7 @@ test "block_entities and entities round-trip byte-for-byte across sponge v2, v3,
     assert mdec.block_entities[0u64].x == 3i32 && mdec.block_entities[0u64].y == 0i32 && mdec.block_entities[0u64].z == 2i32
     assert std.bytes.eq(mdec.block_entities[0u64].nbt_bytes.view_of(), chest_bytes.view_of())
     assert mdec.entities.len() == 1u64
-    assert mdec.entities[0u64].x == 2.5f64 && mdec.entities[0u64].y == 1.0f64 && mdec.entities[0u64].z == 2.5f64
+    assert mdec.entities[0u64].x == 3.5f64 && mdec.entities[0u64].y == 1.0f64 && mdec.entities[0u64].z == 3.5f64
     assert std.bytes.eq(mdec.entities[0u64].nbt_bytes.view_of(), stand_bytes.view_of())
 
     // 9. Malformed BlockEntities / Entities / nbt tags are rejected with BadBlockData.
@@ -1818,6 +1818,28 @@ priv fn build_mutf8_nul_compound() -> Vec<u8> {
     b.push_bytes([0xC2u8, 0xA7u8, 0x61u8, 0xC0u8, 0x80u8, 0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB4u8, 0xA5u8])
     b.push_byte(nbt.TAG_END)
     b.into_vec()
+}
+
+test "a litematic entity is placed from the first corner of its region" {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = doc.put_int(doc.root, "Version", 6i32)
+    let meta: u32 = doc.new_compound()
+    put_xyz(mut doc, meta, "EnclosingSize", 2i32, 2i32, 2i32)
+    let _: bool = doc.put_child(doc.root, "Metadata", meta)
+    let areas: u32 = doc.new_compound()
+    add_litematic_area(mut doc, areas, "A", 1i32, 0i32, 1i32, -2i32, 2i32, -2i32, 2u32, [0i64])
+    let area: u32 = doc.get_field(areas, "A") ?? nbt.NO_NODE
+    let list: u32 = doc.new_list(nbt.TAG_COMPOUND)
+    let ent: u32 = doc.new_compound()
+    write_double_triple_list(mut doc, ent, "Pos", -0.5f64, 1.0f64, -0.5f64)
+    let _: u32 = doc.put_string(ent, "id", "minecraft:armor_stand")
+    let _: bool = doc.list_push(list, ent)
+    let _: bool = doc.put_child(area, "Entities", list)
+    let _: bool = doc.put_child(doc.root, "Regions", areas)
+    let s: Schematic = decode_litematic_doc(doc, 64u64)?
+    assert s.entities.len() == 1u64
+    assert s.entities[0u64].x == 0.5f64
+    assert s.entities[0u64].z == 0.5f64
 }
 
 test "audit_mutf8_nul_symmetry_and_count_mismatch" {
