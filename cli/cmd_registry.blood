@@ -403,6 +403,22 @@ priv fn is_newer_marrow(a: str, b: str) -> bool {
     semver.compare(va, vb) > 0i32
 }
 
+/// Returns `true` when mod version `candidate` is strictly newer than `current`.
+/// Uses SemVer precedence when either parses, and `candidate != current` only when neither parses.
+priv fn is_newer_mod_version(candidate: str, current: str) -> bool {
+    if candidate == current {
+        return false
+    }
+    let vc: Result<semver.Version, semver.SemverError> = try semver.parse_version(candidate)
+    let vb: Result<semver.Version, semver.SemverError> = try semver.parse_version(current)
+    match (vc, vb) {
+        (.Ok { value: a }, .Ok { value: b }) => semver.compare(a, b) > 0i32,
+        (.Ok { .. }, .Err { .. }) => true,
+        (.Err { .. }, .Ok { .. }) => false,
+        (.Err { .. }, .Err { .. }) => true,
+    }
+}
+
 /// Selects the layers of a mod version applicable to the current host and runtime schema.
 ///
 /// Keeps all non-`clot-*` layers (`code`, `assets`, `lang`, `audio`, `overrides`) in order.
@@ -475,13 +491,23 @@ pub fn select_layers_for_host(
     out
 }
 
-/// Selects the layers `marrow play` installs for one mod version on the target host.
+priv fn has_any_clot_layer(layers: [RegLayer]) -> bool {
+    let i: u64 = 0u64
+    while i < layers.len() {
+        if is_clot_layer_kind(layers[i].kind) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Shared compatibility check and diagnostic for `play`, `add`, and `update`.
 ///
 /// Reuses `select_layers_for_host` and fails closed when no compatible `clot-<target>`
 /// layer matches `host_clot_kind`, `ABI_VTABLE_VERSION`, and `want_sdk_hash` (or a
-/// compatible `SDK1` prefix). Drops redundant `code` and `assets` layers because
-/// prebuilt `.clot` images already bundle compiled code and assets.
-pub fn select_play_layers_for_host(
+/// compatible `SDK1` prefix). Keeps non-`clot-*` layers alongside the chosen `.clot`.
+priv fn select_required_clot_layers_for_host(
     mod_id: str,
     mod_version: str,
     layers: [RegLayer],
@@ -490,7 +516,7 @@ pub fn select_play_layers_for_host(
     want_sdk_hash: u64,
 ) -> Result<Vec<RegLayer>, str> {
     let .Some(target_kind) = host_clot_kind else {
-        return .Err("mod '${mod_id}@${mod_version}' has no compatible prebuilt .clot layer: unsupported host target (no clot-* target for this OS/CPU); build from source with 'marrow add ${mod_id}@${mod_version}' and 'marrow fuse --compile'")
+        return .Err("mod '${mod_id}@${mod_version}' has no compatible prebuilt .clot layer: unsupported host target (no clot-* target for this OS/CPU); build from source with 'marrow fuse --compile'")
     }
     let selected: Vec<RegLayer> = select_layers_for_host(
         layers,
@@ -498,16 +524,7 @@ pub fn select_play_layers_for_host(
         .Some(target_kind.clone()),
         want_sdk_hash,
     )
-    let has_clot: bool = false
-    let si: u64 = 0u64
-    while si < selected.len() {
-        if is_clot_layer_kind(selected[si].kind) {
-            has_clot = true
-            break
-        }
-        si += 1u64
-    }
-    if !has_clot {
+    if !has_any_clot_layer(selected.view_of()) {
         let target_seen: u64 = 0u64
         let li: u64 = 0u64
         while li < layers.len() {
@@ -523,7 +540,35 @@ pub fn select_play_layers_for_host(
         } else {
             "none published for ${target_kind}"
         }
-        return .Err("mod '${mod_id}@${mod_version}' has no compatible ${target_kind} layer for ABI v${abi_ver} / SDK schema ${want_hex} (${detail}); update Marrow or the mod, or build from source with 'marrow add ${mod_id}@${mod_version}' and 'marrow fuse --compile'")
+        return .Err("mod '${mod_id}@${mod_version}' has no compatible ${target_kind} layer for ABI v${abi_ver} / SDK schema ${want_hex} (${detail}); update Marrow or the mod, or build from source with 'marrow fuse --compile'")
+    }
+    .Ok(move selected)
+}
+
+/// Selects the layers `marrow play` installs for one mod version on the target host.
+///
+/// Reuses `select_layers_for_host` and fails closed when no compatible `clot-<target>`
+/// layer matches `host_clot_kind`, `ABI_VTABLE_VERSION`, and `want_sdk_hash` (or a
+/// compatible `SDK1` prefix). Drops redundant `code` and `assets` layers because
+/// prebuilt `.clot` images already bundle compiled code and assets.
+pub fn select_play_layers_for_host(
+    mod_id: str,
+    mod_version: str,
+    layers: [RegLayer],
+    version_sdk_hash: str,
+    host_clot_kind: Option<str>,
+    want_sdk_hash: u64,
+) -> Result<Vec<RegLayer>, str> {
+    let selected: Vec<RegLayer> = match select_required_clot_layers_for_host(
+        mod_id,
+        mod_version,
+        layers,
+        version_sdk_hash,
+        host_clot_kind,
+        want_sdk_hash,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
     }
     let out: Vec<RegLayer> = Vec.with_capacity<RegLayer>(selected.len())
     let i: u64 = 0u64
@@ -1680,7 +1725,33 @@ priv fn check_pc_access_gate(mods: [LockedStoreMod], allow_pc: bool) -> Result<(
     .Ok(())
 }
 
+priv fn reg_json_push_warnings(mut b: std.bytes.Bytes, warnings: [str]) {
+    if warnings.is_empty() {
+        return
+    }
+    b.push_str(",\"warnings\":[")
+    let i: u64 = 0u64
+    while i < warnings.len() {
+        if i > 0u64 { b.push_byte(',') }
+        json_push_str(mut b, warnings[i])
+        i += 1u64
+    }
+    b.push_byte(']')
+}
+
 priv fn print_plan_result(as_json: bool, action: str, instance_dir: str, plan_only: bool, plan: InstallPlan) needs { std.sys.Stdio } {
+    let empty: Vec<str> = Vec.new<str>()
+    print_plan_result_with_warnings(as_json, action, instance_dir, plan_only, plan, empty.view_of())
+}
+
+priv fn print_plan_result_with_warnings(
+    as_json: bool,
+    action: str,
+    instance_dir: str,
+    plan_only: bool,
+    plan: InstallPlan,
+    warnings: [str],
+) needs { std.sys.Stdio } {
     if as_json {
         let b: std.bytes.Bytes = std.bytes.Bytes.new()
         b.push_str("{\"ok\":true,\"action\":")
@@ -1718,9 +1789,16 @@ priv fn print_plan_result(as_json: bool, action: str, instance_dir: str, plan_on
             b.push_byte('}')
             i += 1u64
         }
-        b.push_str("]}")
+        b.push_byte(']')
+        reg_json_push_warnings(mut b, warnings)
+        b.push_byte('}')
         out_line(bytes_to_str_lossy(b))
         return
+    }
+    let wi: u64 = 0u64
+    while wi < warnings.len() {
+        out_line("note: ${warnings[wi]}")
+        wi += 1u64
     }
     let verb: str = if plan_only { "plan" } else { "ready" }
     out_line("${action} (${verb}): ${plan.mods_reused} of ${plan.mods_total} mods already on your PC; ${plan.reused_count} layers reused (${plan.reused_bytes} B), ${plan.download_count} to download (${plan.download_bytes} B)")
@@ -1770,6 +1848,182 @@ priv fn save_lock(instance_dir: str, lock: StoreLock) -> Result<(), str> needs {
     .Ok(())
 }
 
+priv struct SkippedModVersion {
+    priv id: str
+    priv version: str
+    priv reason: str
+}
+
+priv struct ResolvedModSpec {
+    priv locked: LockedStoreMod
+    priv skipped: Vec<SkippedModVersion>
+    priv source_only: bool
+}
+
+priv fn format_skipped_note(skipped: [SkippedModVersion], action_phrase: str) -> str {
+    let extra: str = if skipped.len() > 1u64 {
+        let more: u64 = skipped.len() - 1u64
+        " (and ${more} other)"
+    } else {
+        ""
+    }
+    "skipped ${skipped[0u64].id}@${skipped[0u64].version}${extra}, ${action_phrase}: ${skipped[0u64].reason}"
+}
+
+priv fn select_mod_version_layers(
+    mod_id: str,
+    v: RegModVersion,
+    host_clot_kind: Option<str>,
+    want_sdk_hash: u64,
+    for_play: bool,
+    require_clot: bool,
+) -> Result<Vec<RegLayer>, str> {
+    if for_play {
+        return select_play_layers_for_host(
+            mod_id,
+            v.version,
+            v.layers.view_of(),
+            v.sdk_schema_hash,
+            host_clot_kind,
+            want_sdk_hash,
+        )
+    }
+    if require_clot || has_any_clot_layer(v.layers.view_of()) {
+        return select_required_clot_layers_for_host(
+            mod_id,
+            v.version,
+            v.layers.view_of(),
+            v.sdk_schema_hash,
+            host_clot_kind,
+            want_sdk_hash,
+        )
+    }
+    .Ok(select_layers_for_host(
+        v.layers.view_of(),
+        v.sdk_schema_hash,
+        host_clot_kind,
+        want_sdk_hash,
+    ))
+}
+
+/// Resolves a pinned or unpinned mod version for `host_clot_kind` and `want_sdk_hash`.
+///
+/// Unpinned resolution picks the newest non-yanked release for `PLAY_SUPPORTED_MC` that has a
+/// compatible `clot-<target>` layer, recording newer skipped releases in `skipped`. A mod whose
+/// non-yanked releases for `PLAY_SUPPORTED_MC` ship zero `clot-*` layers (or an explicitly pinned
+/// version with zero `clot-*` layers) stays installable as source-only when `for_play` is `false`.
+priv fn resolve_mod_for_host(
+    m: RegMod,
+    wanted_ver: str,
+    host_clot_kind: Option<str>,
+    want_sdk_hash: u64,
+    for_play: bool,
+) -> Result<ResolvedModSpec, str> {
+    if m.versions.is_empty() {
+        return .Err("mod '${m.id}' has no published releases yet")
+    }
+    if wanted_ver.len() > 0u64 {
+        let v: RegModVersion = match pick_mod_version(m, wanted_ver) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(error),
+        }
+        if v.yanked {
+            return .Err("mod '${m.id}@${v.version}' is yanked; choose another version")
+        }
+        if v.mc != PLAY_SUPPORTED_MC {
+            return .Err("mod '${m.id}@${v.version}' is made for Minecraft '${v.mc}', not '${PLAY_SUPPORTED_MC}'")
+        }
+        let source_only: bool = !for_play && !has_any_clot_layer(v.layers.view_of())
+        let selected: Vec<RegLayer> = match select_mod_version_layers(
+            m.id,
+            v,
+            host_clot_kind,
+            want_sdk_hash,
+            for_play,
+            false,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(error),
+        }
+        return .Ok(ResolvedModSpec {
+            locked: LockedStoreMod {
+                id: m.id.clone()
+                version: v.version.clone()
+                needs_pc_access: v.needs_pc_access
+                layers: move selected
+            }
+            skipped: Vec.new<SkippedModVersion>()
+            source_only
+        })
+    }
+
+    let mod_ships_clot: bool = false
+    let ci: u64 = 0u64
+    while ci < m.versions.len() {
+        if !m.versions[ci].yanked
+            && m.versions[ci].mc == PLAY_SUPPORTED_MC
+            && has_any_clot_layer(m.versions[ci].layers.view_of())
+        {
+            mod_ships_clot = true
+            break
+        }
+        ci += 1u64
+    }
+    let require_clot: bool = for_play || mod_ships_clot
+
+    // Walk newest to oldest (registry order is newest last).
+    let other_mc_idx: Option<u64> = .None
+    let skipped: Vec<SkippedModVersion> = Vec.new<SkippedModVersion>()
+    let i: u64 = m.versions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if m.versions[i].yanked {
+            continue
+        }
+        if m.versions[i].mc != PLAY_SUPPORTED_MC {
+            if other_mc_idx is .None {
+                other_mc_idx = .Some(i)
+            }
+            continue
+        }
+        match select_mod_version_layers(
+            m.id,
+            m.versions[i],
+            host_clot_kind,
+            want_sdk_hash,
+            for_play,
+            require_clot,
+        ) {
+            .Ok { value: selected } => {
+                return .Ok(ResolvedModSpec {
+                    locked: LockedStoreMod {
+                        id: m.id.clone()
+                        version: m.versions[i].version.clone()
+                        needs_pc_access: m.versions[i].needs_pc_access
+                        layers: move selected
+                    }
+                    skipped: move skipped
+                    source_only: !require_clot
+                })
+            },
+            .Err { error } => {
+                skipped.push(SkippedModVersion {
+                    id: m.id.clone()
+                    version: m.versions[i].version.clone()
+                    reason: move error
+                })
+            },
+        }
+    }
+    if !skipped.is_empty() {
+        return .Err(skipped[0u64].reason.clone())
+    }
+    if other_mc_idx is .Some(idx) {
+        return .Err("mod '${m.id}@${m.versions[idx].version}' is made for Minecraft '${m.versions[idx].mc}', not '${PLAY_SUPPORTED_MC}'")
+    }
+    .Err("all published versions of '${m.id}' are yanked")
+}
+
 priv fn resolve_mod_spec_inner(
     home: str,
     registry: str,
@@ -1777,7 +2031,7 @@ priv fn resolve_mod_spec_inner(
     wanted_ver: str,
     offline: bool,
     for_play: bool,
-) -> Result<LockedStoreMod, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+) -> Result<ResolvedModSpec, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let raw: Vec<u8> = match fetch_registry_json(home, registry, "mods", id, offline) {
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
@@ -1789,43 +2043,8 @@ priv fn resolve_mod_spec_inner(
     if m.id != id {
         return .Err("registry mod 'mods/${id}.json' declares mismatched id '${m.id}'")
     }
-    let v: RegModVersion = match pick_mod_version(m, wanted_ver) {
-        .Ok { value } => move value,
-        .Err { error } => return .Err(error),
-    }
-    if v.yanked {
-        return .Err("mod '${id}@${v.version}' is yanked; choose another version")
-    }
-    if v.mc != PLAY_SUPPORTED_MC {
-        return .Err("mod '${id}@${v.version}' is made for Minecraft '${v.mc}', not '${PLAY_SUPPORTED_MC}'")
-    }
     let host_kind: Option<str> = host_clot_layer_kind_for(host_os(), host_cpu())
-    let selected: Vec<RegLayer> = if for_play {
-        match select_play_layers_for_host(
-            m.id,
-            v.version,
-            v.layers.view_of(),
-            v.sdk_schema_hash,
-            host_kind,
-            marrow.SDK_SCHEMA_HASH,
-        ) {
-            .Ok { value } => move value,
-            .Err { error } => return .Err(error),
-        }
-    } else {
-        select_layers_for_host(
-            v.layers.view_of(),
-            v.sdk_schema_hash,
-            host_kind,
-            marrow.SDK_SCHEMA_HASH,
-        )
-    }
-    .Ok(LockedStoreMod {
-        id: m.id.clone()
-        version: v.version.clone()
-        needs_pc_access: v.needs_pc_access
-        layers: move selected
-    })
+    resolve_mod_for_host(m, wanted_ver, host_kind, marrow.SDK_SCHEMA_HASH, for_play)
 }
 
 priv fn resolve_mod_spec(
@@ -1835,7 +2054,10 @@ priv fn resolve_mod_spec(
     wanted_ver: str,
     offline: bool,
 ) -> Result<LockedStoreMod, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    resolve_mod_spec_inner(home, registry, id, wanted_ver, offline, false)
+    match resolve_mod_spec_inner(home, registry, id, wanted_ver, offline, false) {
+        .Ok { value } => .Ok(clone_locked_mod(value.locked)),
+        .Err { error } => .Err(error),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2344,6 +2566,8 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     let inst: str = if opts.instance.len() > 0u64 { opts.instance.clone() } else { "." }
     let resolved: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
+    let warnings: Vec<str> = Vec.new<str>()
+    let source_notes: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < opts.positional.len() {
         let raw_spec: str = opts.positional[i].clone()
@@ -2360,8 +2584,16 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
             .Ok { value } => value,
             .Err { error } => { cli_err_out(opts.as_json, error); return 2u8 },
         }
-        match resolve_mod_spec(home, opts.registry, id, ver, opts.offline) {
-            .Ok { value } => resolved.push(move value),
+        match resolve_mod_spec_inner(home, opts.registry, id, ver, opts.offline, false) {
+            .Ok { value } => {
+                if !value.skipped.is_empty() {
+                    warnings.push(format_skipped_note(value.skipped.view_of(), "picked ${value.locked.version}"))
+                }
+                if value.source_only {
+                    source_notes.push("mod '${value.locked.id}@${value.locked.version}' is source-only (no prebuilt .clot layers); build from source with 'marrow fuse --compile'")
+                }
+                resolved.push(clone_locked_mod(value.locked))
+            },
             .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
         }
         i += 1u64
@@ -2371,7 +2603,14 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     let plan: InstallPlan = build_install_plan(home, resolved.view_of())
     if opts.plan_only {
-        print_plan_result(opts.as_json, "add", inst, true, plan)
+        print_plan_result_with_warnings(opts.as_json, "add", inst, true, plan, warnings.view_of())
+        if !opts.as_json {
+            let ni: u64 = 0u64
+            while ni < source_notes.len() {
+                out_line("note: ${source_notes[ni]}")
+                ni += 1u64
+            }
+        }
         return 0u8
     }
     if check_pc_access_gate(resolved.view_of(), opts.allow_pc) is .Err { error } {
@@ -2399,8 +2638,13 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         .Ok { value } => move value,
         .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
     }
-    print_plan_result(opts.as_json, "add", inst, false, plan)
+    print_plan_result_with_warnings(opts.as_json, "add", inst, false, plan, warnings.view_of())
     if !opts.as_json {
+        let ni: u64 = 0u64
+        while ni < source_notes.len() {
+            out_line("note: ${source_notes[ni]}")
+            ni += 1u64
+        }
         out_line(linked)
     }
     0u8
@@ -2927,7 +3171,7 @@ priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let i: u64 = 0u64
     while i < pv.mods.len() {
         match resolve_mod_spec_inner(home, opts.registry, pv.mods[i].id, pv.mods[i].version, opts.offline, true) {
-            .Ok { value } => resolved.push(move value),
+            .Ok { value } => resolved.push(clone_locked_mod(value.locked)),
             .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
         }
         i += 1u64
@@ -3339,18 +3583,40 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     }
     let updates: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
     let from_vers: Vec<str> = Vec.new<str>()
+    let warnings: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < lock.mods.len() {
         let cur_id: str = lock.mods[i].id.clone()
         let cur_ver: str = lock.mods[i].version.clone()
         let wanted: bool = opts.positional.is_empty() || opts.positional.contains(cur_id)
         if wanted {
-            match resolve_mod_spec(home, opts.registry, cur_id, "", opts.offline) {
+            match resolve_mod_spec_inner(home, opts.registry, cur_id, "", opts.offline, false) {
                 .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
                 .Ok { value } => {
-                    if value.version != cur_ver {
+                    let is_upgrade: bool = is_newer_mod_version(value.locked.version, cur_ver)
+                    let newer_skipped: Vec<SkippedModVersion> = Vec.new<SkippedModVersion>()
+                    let si: u64 = 0u64
+                    while si < value.skipped.len() {
+                        if is_newer_mod_version(value.skipped[si].version, cur_ver) {
+                            newer_skipped.push(SkippedModVersion {
+                                id: value.skipped[si].id.clone()
+                                version: value.skipped[si].version.clone()
+                                reason: value.skipped[si].reason.clone()
+                            })
+                        }
+                        si += 1u64
+                    }
+                    if !newer_skipped.is_empty() {
+                        let action_phrase: str = if is_upgrade {
+                            "picked ${value.locked.version}"
+                        } else {
+                            "keeping ${cur_ver}"
+                        }
+                        warnings.push(format_skipped_note(newer_skipped.view_of(), action_phrase))
+                    }
+                    if is_upgrade {
                         from_vers.push(move cur_ver)
-                        updates.push(move value)
+                        updates.push(clone_locked_mod(value.locked))
                     }
                 },
             }
@@ -3405,15 +3671,27 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             b.push_byte('}')
             k += 1u64
         }
-        b.push_str("]}")
+        b.push_byte(']')
+        reg_json_push_warnings(mut b, warnings.view_of())
+        b.push_byte('}')
         out_line(bytes_to_str_lossy(b))
     } else if updates.is_empty() {
+        let wi: u64 = 0u64
+        while wi < warnings.len() {
+            out_line("note: ${warnings[wi]}")
+            wi += 1u64
+        }
         out_line("everything is up to date")
     } else {
         let k: u64 = 0u64
         while k < updates.len() {
             out_line("  ${updates[k].id}: ${from_vers[k]} -> ${updates[k].version}")
             k += 1u64
+        }
+        let wi: u64 = 0u64
+        while wi < warnings.len() {
+            out_line("note: ${warnings[wi]}")
+            wi += 1u64
         }
         if applied {
             out_line("updated ${updates.len()} mod(s)")

@@ -1185,3 +1185,513 @@ test "registry, tree, and cache commands print json errors for unknown flags wit
         assert_json_err_output(e2e_test_take(cap), "--bogus")
     }
 }
+
+priv fn reg_test_layer(kind: str, b3: str, sdk_hex: str, bmod_abi: u32, mver: str) -> RegLayer {
+    RegLayer {
+        kind: kind.clone()
+        blake3: b3.clone()
+        size: 384u64
+        sdk_schema_hash: sdk_hex.clone()
+        sdk_op_counts: []
+        bmod_abi
+        marrow_version: mver.clone()
+        urls: ["files/layer.bin"]
+    }
+}
+
+priv fn reg_test_ver(ver: str, mc: str, yanked: bool, sdk_hex: str, move layers: Vec<RegLayer>) -> RegModVersion {
+    RegModVersion {
+        version: ver.clone()
+        mc: mc.clone()
+        yanked
+        needs_pc_access: false
+        caps: []
+        caps_declared: false
+        sdk_schema_hash: sdk_hex.clone()
+        layers: move layers
+    }
+}
+
+priv fn reg_test_has_layer_kind(layers: [RegLayer], kind: str) -> bool {
+    let i: u64 = 0u64
+    while i < layers.len() {
+        if layers[i].kind == kind {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "resolve_mod_for_host picks compatible clot layers and preserves source-only mods" {
+    let b_code: str = "1111111111111111111111111111111111111111111111111111111111111111"
+    let b_art: str = "2222222222222222222222222222222222222222222222222222222222222222"
+    let b_036: str = "3333333333333333333333333333333333333333333333333333333333333333"
+    let b_037: str = "4444444444444444444444444444444444444444444444444444444444444444"
+    let b_mac: str = "5555555555555555555555555555555555555555555555555555555555555555"
+    let b_lin: str = "6666666666666666666666666666666666666666666666666666666666666666"
+
+    let h_036: u64 = 0xA4A2_86F2_EE2B_EE32u64
+    let h_037: u64 = 0x0FDF_12AB_58B9_DC26u64
+    let s_036: str = format_sdk_schema_hash(h_036)
+    let s_037: str = format_sdk_schema_hash(h_037)
+    let abi4: u32 = abi_vtable.ABI_VTABLE_VERSION
+    assert marrow.is_compatible_sdk_schema_hash(h_036)
+    assert marrow.is_compatible_sdk_schema_hash(h_037)
+
+    // 1. SemVer comparison helper prevents downgrades.
+    assert is_newer_mod_version("0.0.5", "0.0.4")
+    assert is_newer_mod_version("0.0.10", "0.0.9")
+    assert !is_newer_mod_version("0.0.4", "0.0.5")
+    assert !is_newer_mod_version("0.0.4", "0.0.4")
+
+    // 2. Simulating Marrow 0.3.6 on Windows x64: jei 0.0.5 has only 0.3.7 clots; 0.0.4 has 0.3.6 + 0.3.7.
+    let jei_v5_layers: Vec<RegLayer> = [
+        reg_test_layer("code", b_code, "", 0u32, ""),
+        reg_test_layer("assets", b_art, "", 0u32, ""),
+        reg_test_layer("clot-linux-x86_64", b_lin, s_037, abi4, "0.3.7"),
+        reg_test_layer("clot-windows-x86_64", b_037, s_037, abi4, "0.3.7"),
+    ]
+    let jei: RegMod = RegMod {
+        id: "jei"
+        name: "JEI"
+        needs_pc_access: false
+        caps: []
+        versions: [
+            reg_test_ver("0.0.4", "26.4.1", false, s_036, [
+                reg_test_layer("code", b_code, "", 0u32, ""),
+                reg_test_layer("assets", b_art, "", 0u32, ""),
+                reg_test_layer("clot-windows-x86_64", b_036, s_036, abi4, "0.3.6"),
+                reg_test_layer("clot-linux-x86_64", b_lin, s_036, abi4, "0.3.6"),
+                reg_test_layer("clot-macos-arm64", b_mac, s_036, abi4, "0.3.6"),
+                reg_test_layer("clot-windows-x86_64", b_037, s_037, abi4, "0.3.7"),
+            ]),
+            reg_test_ver("0.0.5", "26.4.1", false, s_037, clone_reg_layers(jei_v5_layers.view_of())),
+        ]
+    }
+    let play_err_036: str = match select_play_layers_for_host("jei", "0.0.5", jei_v5_layers.view_of(), s_037, .Some("clot-windows-x86_64"), h_036) {
+        .Ok { .. } => "",
+        .Err { error } => move error,
+    }
+    assert play_err_036.contains("has no compatible clot-windows-x86_64 layer")
+    assert play_err_036.contains("found 1 incompatible clot-windows-x86_64 layer(s)")
+    assert play_err_036.contains("update Marrow or the mod")
+    assert !play_err_036.contains("marrow add jei@0.0.5")
+
+    match resolve_mod_for_host(jei, "", .Some("clot-windows-x86_64"), h_036, false) {
+        .Ok { value } => {
+            assert value.locked.version == "0.0.4"
+            assert !value.source_only
+            assert value.locked.layers.len() == 3u64
+            assert value.locked.layers[2u64].kind == "clot-windows-x86_64"
+            assert value.locked.layers[2u64].blake3 == b_036
+            assert value.skipped.len() == 1u64
+            assert value.skipped[0u64].version == "0.0.5"
+            assert value.skipped[0u64].reason == play_err_036
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Pinned jei@0.0.5 on 0.3.6 fails closed with the exact play diagnostic even though 0.0.4 fits.
+    match resolve_mod_for_host(jei, "0.0.5", .Some("clot-windows-x86_64"), h_036, false) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == play_err_036,
+    }
+
+    // 3. Wrong-OS-only clot on macos-arm64 (live schema): 0.0.5 lacks macos-arm64, falls back to 0.0.4 (via 0.3.6 ABI v4 compat).
+    match resolve_mod_for_host(jei, "", .Some("clot-macos-arm64"), marrow.SDK_SCHEMA_HASH, false) {
+        .Ok { value } => {
+            assert value.locked.version == "0.0.4"
+            assert reg_test_has_layer_kind(value.locked.layers.view_of(), "clot-macos-arm64")
+            assert value.skipped.len() == 1u64
+            assert value.skipped[0u64].version == "0.0.5"
+            assert value.skipped[0u64].reason.contains("none published for clot-macos-arm64")
+        },
+        .Err { .. } => assert false,
+    }
+
+    // 4. Unpinned when ONLY 0.0.5 (0.3.7 clot) exists on 0.3.6 -> fails closed with exact play diagnostic.
+    let only_037: RegMod = RegMod {
+        id: "jei"
+        name: "JEI"
+        needs_pc_access: false
+        caps: []
+        versions: [reg_test_ver("0.0.5", "26.4.1", false, s_037, clone_reg_layers(jei_v5_layers.view_of()))]
+    }
+    match resolve_mod_for_host(only_037, "", .Some("clot-windows-x86_64"), h_036, false) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == play_err_036,
+    }
+
+    // 5. Wrong-OS-only with no older fallback (arcana-like on macos-arm64) -> fails closed with play diagnostic.
+    let play_err_mac: str = match select_play_layers_for_host("jei", "0.0.5", jei_v5_layers.view_of(), s_037, .Some("clot-macos-arm64"), marrow.SDK_SCHEMA_HASH) {
+        .Ok { .. } => "",
+        .Err { error } => move error,
+    }
+    match resolve_mod_for_host(only_037, "", .Some("clot-macos-arm64"), marrow.SDK_SCHEMA_HASH, false) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error == play_err_mac
+            assert error.contains("has no compatible clot-macos-arm64 layer")
+            assert error.contains("none published for clot-macos-arm64")
+        },
+    }
+
+    // 6. ABI v4 compatible_sdk_schema_hashes + bmod_abi check + dynamic SDK1 prefix on live schema.
+    let c171: Vec<u32> = [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 20u32, 27u32, 5u32, 5u32, 3u32, 4u32]
+    let .Some(h171) = wire.sdk_schema_hash_prefix(wire.canonical_sdk_schema(), c171.view_of()) else { assert false; return }
+    assert !marrow.is_compatible_sdk_schema_hash(h171)
+    let dyn_layer: RegLayer = RegLayer {
+        kind: "clot-windows-x86_64"
+        blake3: b_036.clone()
+        size: 384u64
+        sdk_schema_hash: format_sdk_schema_hash(h171)
+        sdk_op_counts: move c171
+        bmod_abi: abi4
+        marrow_version: "0.3.4-pre"
+        urls: ["files/dyn.clot"]
+    }
+    let abi_mod: RegMod = RegMod {
+        id: "echo"
+        name: "Echo"
+        needs_pc_access: false
+        caps: []
+        versions: [
+            reg_test_ver("0.0.1", "26.4.1", false, s_036, [
+                reg_test_layer("code", b_code, "", 0u32, ""),
+                reg_test_layer("clot-windows-x86_64", b_036, s_036, abi4, "0.3.6"),
+            ]),
+            reg_test_ver("0.0.2", "26.4.1", false, s_036, [
+                reg_test_layer("code", b_code, "", 0u32, ""),
+                reg_test_layer("clot-windows-x86_64", b_037, s_036, 3u32, "0.3.6"),
+            ]),
+        ]
+    }
+    match resolve_mod_for_host(abi_mod, "", .Some("clot-windows-x86_64"), marrow.SDK_SCHEMA_HASH, false) {
+        .Ok { value } => {
+            assert value.locked.version == "0.0.1"
+            assert reg_test_has_layer_kind(value.locked.layers.view_of(), "clot-windows-x86_64")
+            assert value.skipped.len() == 1u64 && value.skipped[0u64].version == "0.0.2"
+        },
+        .Err { .. } => assert false,
+    }
+    let dyn_mod: RegMod = RegMod {
+        id: "dynmod"
+        name: "Dyn"
+        needs_pc_access: false
+        caps: []
+        versions: [reg_test_ver("0.0.1", "26.4.1", false, "", [move dyn_layer])]
+    }
+    match resolve_mod_for_host(dyn_mod, "", .Some("clot-windows-x86_64"), marrow.SDK_SCHEMA_HASH, false) {
+        .Ok { value } => assert value.locked.version == "0.0.1" && value.skipped.is_empty(),
+        .Err { .. } => assert false,
+    }
+
+    // 7. Unsupported host target rejects prebuilt mods but keeps pure source-only mods installable.
+    match resolve_mod_for_host(jei, "", .None, marrow.SDK_SCHEMA_HASH, false) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("unsupported host target"),
+    }
+    let src_mod: RegMod = RegMod {
+        id: "pure"
+        name: "Pure"
+        needs_pc_access: false
+        caps: []
+        versions: [reg_test_ver("0.1.0", "26.4.1", false, "", [reg_test_layer("code", b_code, "", 0u32, "")])]
+    }
+    match resolve_mod_for_host(src_mod, "", .None, marrow.SDK_SCHEMA_HASH, false) {
+        .Ok { value } => assert value.locked.version == "0.1.0" && value.source_only && value.skipped.is_empty(),
+        .Err { .. } => assert false,
+    }
+    match resolve_mod_for_host(src_mod, "", .Some("clot-windows-x86_64"), marrow.SDK_SCHEMA_HASH, true) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("none published for clot-windows-x86_64"),
+    }
+
+    // 8. Mixed releases: newer unbuilt source-only release is skipped unpinned, still installable when pinned;
+    //    older source-only release is not silently picked when a newer prebuilt release is incompatible.
+    let pending_ci: RegMod = RegMod {
+        id: "pending"
+        name: "Pending"
+        needs_pc_access: false
+        caps: []
+        versions: [
+            reg_test_ver("0.0.4", "26.4.1", false, s_036, [
+                reg_test_layer("code", b_code, "", 0u32, ""),
+                reg_test_layer("clot-windows-x86_64", b_036, s_036, abi4, "0.3.6"),
+            ]),
+            reg_test_ver("0.0.5", "26.4.1", false, "", [
+                reg_test_layer("code", b_code, "", 0u32, ""),
+            ]),
+        ]
+    }
+    match resolve_mod_for_host(pending_ci, "", .Some("clot-windows-x86_64"), h_036, false) {
+        .Ok { value } => {
+            assert value.locked.version == "0.0.4"
+            assert value.skipped.len() == 1u64 && value.skipped[0u64].version == "0.0.5"
+        },
+        .Err { .. } => assert false,
+    }
+    match resolve_mod_for_host(pending_ci, "0.0.5", .Some("clot-windows-x86_64"), h_036, false) {
+        .Ok { value } => assert value.locked.version == "0.0.5" && value.source_only,
+        .Err { .. } => assert false,
+    }
+    let old_src: RegMod = RegMod {
+        id: "oldsrc"
+        name: "OldSrc"
+        needs_pc_access: false
+        caps: []
+        versions: [
+            reg_test_ver("0.0.1", "26.4.1", false, "", [reg_test_layer("code", b_code, "", 0u32, "")]),
+            reg_test_ver("0.0.2", "26.4.1", false, s_037, [
+                reg_test_layer("code", b_code, "", 0u32, ""),
+                reg_test_layer("clot-windows-x86_64", b_037, s_037, abi4, "0.3.7"),
+            ]),
+        ]
+    }
+    match resolve_mod_for_host(old_src, "", .Some("clot-windows-x86_64"), h_036, false) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("oldsrc@0.0.2") && error.contains("has no compatible clot-windows-x86_64 layer"),
+    }
+    match resolve_mod_for_host(old_src, "0.0.1", .Some("clot-windows-x86_64"), h_036, false) {
+        .Ok { value } => assert value.locked.version == "0.0.1" && value.source_only,
+        .Err { .. } => assert false,
+    }
+
+    // 9. Multiple skipped newer releases summarize cleanly into one line.
+    let multi: RegMod = RegMod {
+        id: "multi"
+        name: "Multi"
+        needs_pc_access: false
+        caps: []
+        versions: [
+            reg_test_ver("0.0.4", "26.4.1", false, s_036, [reg_test_layer("clot-windows-x86_64", b_036, s_036, abi4, "0.3.6")]),
+            reg_test_ver("0.0.5", "26.4.1", false, s_037, [reg_test_layer("clot-windows-x86_64", b_037, s_037, abi4, "0.3.7")]),
+            reg_test_ver("0.0.6", "26.4.1", false, s_037, [reg_test_layer("clot-windows-x86_64", b_037, s_037, abi4, "0.3.7")]),
+        ]
+    }
+    match resolve_mod_for_host(multi, "", .Some("clot-windows-x86_64"), h_036, false) {
+        .Ok { value } => {
+            assert value.locked.version == "0.0.4"
+            assert value.skipped.len() == 2u64
+            let note: str = format_skipped_note(value.skipped.view_of(), "picked 0.0.4")
+            assert note.contains("skipped multi@0.0.6 (and 1 other), picked 0.0.4:")
+            assert note.contains("has no compatible clot-windows-x86_64 layer")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "add and update skip incompatible clot versions and fail closed when none fit" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+
+    provide {
+        InstallCaptureStdio(out_cap, err_cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-reg-compat-645") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+
+        let src_dir: str = pjoin_os(root, "src")
+        let reg: str = pjoin_os(root, "reg")
+        let mods_dir: str = pjoin_os(reg, "mods")
+        let files_dir: str = pjoin_os(reg, "files")
+        let home: str = pjoin_os(root, "home")
+        assert fs_mkdir_all(src_dir)
+        assert fs_mkdir_all(mods_dir)
+        assert fs_mkdir_all(files_dir)
+
+        assert fs_write_text(pjoin_os(src_dir, "marrow.blood"), "Mod {\n    id: \"sample\"\n    name: \"Sample\"\n    version: \"0.0.4\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        let packed: Vec<PackedLayer> = match pack_mod_layers(src_dir, files_dir) {
+            .Ok { value } => move value,
+            .Err { error } => { assert error == ""; Vec.new<PackedLayer>() },
+        }
+        assert packed.len() == 1u64
+        let code_layer: str = "{\"kind\":\"code\",\"blake3\":\"${packed[0u64].blake3}\",\"size\":${packed[0u64].size},\"urls\":[\"files/${packed[0u64].file}\"]}"
+
+        // Pure source-only mod stays installable on every host (including unsupported clot targets).
+        assert fs_write_text(pjoin_os(mods_dir, "srcmod.json"), "{\"schema\":1,\"id\":\"srcmod\",\"name\":\"SrcMod\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[${code_layer}]}]}")
+        let inst_src: str = pjoin_os(root, "inst-src")
+        assert cmd_add(["add", "srcmod", "--instance", inst_src.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let src_out: str = install_capture_take(out_cap)
+        assert src_out.contains("source-only")
+        let lock_src: str = fs_read_text(pjoin_os(inst_src, STORE_LOCK_FILENAME)) ?? ""
+        assert lock_src.contains("\"version\":\"0.1.0\"") && lock_src.contains("\"kind\":\"code\"")
+
+        let .Some(host_kind) = host_clot_layer_kind_for(host_os(), host_cpu()) else {
+            return
+        }
+        let other_kind: str = if host_kind == "clot-linux-x86_64" { "clot-windows-x86_64" } else { "clot-linux-x86_64" }
+
+        let (c4_bytes, c4_b3) = reg_test_make_clot("jei", "0.0.4")
+        let (c5_bytes, c5_b3) = reg_test_make_clot("jei", "0.0.5")
+        assert fs_write_bytes(pjoin_os(files_dir, "jei-0.0.4.clot"), c4_bytes.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "jei-0.0.5.clot"), c5_bytes.view_of())
+
+        let want_hash: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH)
+        let compat_036_hash: str = format_sdk_schema_hash(0xA4A2_86F2_EE2B_EE32u64)
+        let future_hash: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH ^ 1u64)
+        let abi_ver: u32 = abi_vtable.ABI_VTABLE_VERSION
+        let missing_b3: str = "9999999999999999999999999999999999999999999999999999999999999999"
+
+        let v4_ok: str = "{\"version\":\"0.0.4\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${host_kind}\",\"blake3\":\"${c4_b3}\",\"size\":${c4_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"marrow_version\":\"0.3.6\",\"urls\":[\"files/jei-0.0.4.clot\"]}]}"
+        let v5_bad: str = "{\"version\":\"0.0.5\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${host_kind}\",\"blake3\":\"${missing_b3}\",\"size\":512,\"sdk_schema_hash\":\"${future_hash}\",\"bmod_abi\":${abi_ver},\"marrow_version\":\"0.3.99\",\"urls\":[\"files/missing.clot\"]}]}"
+        let v5_ok: str = "{\"version\":\"0.0.5\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${host_kind}\",\"blake3\":\"${c5_b3}\",\"size\":${c5_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"marrow_version\":\"0.3.7\",\"urls\":[\"files/jei-0.0.5.clot\"]}]}"
+        let v6_bad: str = "{\"version\":\"0.0.6\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${host_kind}\",\"blake3\":\"${missing_b3}\",\"size\":512,\"sdk_schema_hash\":\"${future_hash}\",\"bmod_abi\":${abi_ver},\"marrow_version\":\"0.3.99\",\"urls\":[\"files/missing.clot\"]}]}"
+
+        assert fs_write_text(pjoin_os(mods_dir, "jei.json"), "{\"schema\":1,\"id\":\"jei\",\"name\":\"JEI\",\"versions\":[${v4_ok},${v5_bad}]}")
+        assert fs_write_text(pjoin_os(mods_dir, "onlynew.json"), "{\"schema\":1,\"id\":\"onlynew\",\"name\":\"OnlyNew\",\"versions\":[${v5_bad}]}")
+        assert fs_write_text(pjoin_os(mods_dir, "compat036.json"), "{\"schema\":1,\"id\":\"compat036\",\"name\":\"Compat036\",\"versions\":[{\"version\":\"0.0.1\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${host_kind}\",\"blake3\":\"${c4_b3}\",\"size\":${c4_bytes.len()},\"sdk_schema_hash\":\"${compat_036_hash}\",\"bmod_abi\":${abi_ver},\"marrow_version\":\"0.3.6\",\"urls\":[\"files/jei-0.0.4.clot\"]}]}]}")
+        assert fs_write_text(pjoin_os(mods_dir, "otheros.json"), "{\"schema\":1,\"id\":\"otheros\",\"name\":\"OtherOs\",\"versions\":[{\"version\":\"0.0.1\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${other_kind}\",\"blake3\":\"${missing_b3}\",\"size\":512,\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/other.clot\"]}]}]}")
+        assert fs_write_text(pjoin_os(mods_dir, "osfallback.json"), "{\"schema\":1,\"id\":\"osfallback\",\"name\":\"OsFallback\",\"versions\":[${v4_ok},{\"version\":\"0.0.5\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${other_kind}\",\"blake3\":\"${missing_b3}\",\"size\":512,\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/other.clot\"]}]}]}")
+        let want_diag: str = "has no compatible ${host_kind} layer"
+
+        // 1. Unpinned add --plan --json skips 0.0.5, picks 0.0.4, emits valid single-line JSON with warnings.
+        let inst_jei: str = pjoin_os(root, "inst-jei")
+        assert cmd_add(["add", "jei", "--plan", "--json", "--instance", inst_jei.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let plan_json: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        assert plan_json.starts_with("{\"ok\":true,")
+        assert plan_json.contains(c4_b3) && !plan_json.contains(missing_b3)
+        assert plan_json.contains("\"warnings\":[\"skipped jei@0.0.5, picked 0.0.4:")
+        assert plan_json.contains(want_diag)
+        let pj_ok: bool = try { std.json.Cursor.new(plan_json).field("warnings")?.kind()? == .Array } catch { std.json.Bad { .. } => false }
+        assert pj_ok
+        assert !fs_exists(pjoin_os(inst_jei, STORE_LOCK_FILENAME))
+
+        // 2. Unpinned add (plain text) installs 0.0.4 with clot-<host> and prints a 1-line skip note.
+        assert cmd_add(["add", "jei", "--instance", inst_jei.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let add_txt: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        assert add_txt.contains("note: skipped jei@0.0.5, picked 0.0.4:")
+        assert add_txt.contains(want_diag)
+        assert add_txt.contains("update Marrow or the mod")
+        let lock_v4: str = fs_read_text(pjoin_os(inst_jei, STORE_LOCK_FILENAME)) ?? ""
+        assert lock_v4.contains("\"version\":\"0.0.4\"")
+        assert !lock_v4.contains("\"version\":\"0.0.5\"")
+        assert lock_v4.contains(host_kind) && lock_v4.contains(c4_b3)
+
+        // 3. Unpinned add with NO compatible version fails closed (plain text and --json) and writes no lock.
+        let inst_fail: str = pjoin_os(root, "inst-fail")
+        assert cmd_add(["add", "onlynew", "--instance", inst_fail.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(out_cap) == ""
+        let fail_err: str = install_capture_take(err_cap)
+        assert fail_err.contains("onlynew@0.0.5") && fail_err.contains(want_diag) && fail_err.contains("update Marrow or the mod")
+        assert !fs_exists(pjoin_os(inst_fail, STORE_LOCK_FILENAME))
+
+        assert cmd_add(["add", "onlynew", "--json", "--instance", inst_fail.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        let fail_json: str = install_capture_take(out_cap)
+        assert fail_json.starts_with("{\"ok\":false,\"error\":") && fail_json.contains(want_diag)
+        assert !fs_exists(pjoin_os(inst_fail, STORE_LOCK_FILENAME))
+
+        // 4. Pinned add jei@0.0.5 fails closed (even though 0.0.4 fits) and does not create or overwrite lock.
+        assert cmd_add(["add", "jei@0.0.5", "--instance", inst_fail.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        let pin_err: str = install_capture_take(err_cap)
+        assert pin_err.contains("jei@0.0.5") && pin_err.contains(want_diag) && pin_err.contains("update Marrow or the mod")
+        assert !fs_exists(pjoin_os(inst_fail, STORE_LOCK_FILENAME))
+
+        assert cmd_add(["add", "jei@0.0.5", "--json", "--instance", inst_jei.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(out_cap).contains(want_diag)
+        assert (fs_read_text(pjoin_os(inst_jei, STORE_LOCK_FILENAME)) ?? "") == lock_v4
+
+        // 5. ABI v4 historical compatible SDK_SCHEMA_HASH (0.3.6 clot on current Marrow) is accepted.
+        let inst_036: str = pjoin_os(root, "inst-036")
+        assert cmd_add(["add", "compat036", "--json", "--instance", inst_036.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let out_036: str = install_capture_take(out_cap)
+        assert out_036.starts_with("{\"ok\":true,") && !out_036.contains("\"warnings\"")
+        let lock_036: str = fs_read_text(pjoin_os(inst_036, STORE_LOCK_FILENAME)) ?? ""
+        assert lock_036.contains(host_kind) && lock_036.contains(compat_036_hash)
+
+        // 6. Wrong-OS-only clot fails closed without fallback, and falls back to older version when present.
+        assert cmd_add(["add", "otheros", "--instance", inst_fail.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        let os_err: str = install_capture_take(err_cap)
+        assert os_err.contains(want_diag) && os_err.contains("none published for ${host_kind}")
+        assert !fs_exists(pjoin_os(inst_fail, STORE_LOCK_FILENAME))
+
+        let inst_osfb: str = pjoin_os(root, "inst-osfb")
+        assert cmd_add(["add", "osfallback", "--instance", inst_osfb.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let osfb_out: str = install_capture_take(out_cap)
+        assert osfb_out.contains("skipped osfallback@0.0.5, picked 0.0.4:")
+        assert osfb_out.contains("none published for ${host_kind}")
+        let lock_osfb: str = fs_read_text(pjoin_os(inst_osfb, STORE_LOCK_FILENAME)) ?? ""
+        assert lock_osfb.contains("\"version\":\"0.0.4\"") && lock_osfb.contains(host_kind)
+
+        // 7. update: installed 0.0.4, registry has 0.0.5 (incompatible) -> stays on 0.0.4 and reports skipped 0.0.5.
+        assert cmd_update(["update", "--instance", inst_jei.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let upd_txt: str = install_capture_take(out_cap)
+        assert upd_txt.contains("note: skipped jei@0.0.5, keeping 0.0.4:")
+        assert upd_txt.contains(want_diag)
+        assert upd_txt.contains("everything is up to date")
+
+        assert cmd_update(["update", "--apply", "--json", "--instance", inst_jei.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let upd_json: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        assert upd_json.contains("\"updates\":[]")
+        assert upd_json.contains("\"warnings\":[\"skipped jei@0.0.5, keeping 0.0.4:")
+        assert upd_json.contains(want_diag)
+        let uj_ok: bool = try { std.json.Cursor.new(upd_json).field("warnings")?.kind()? == .Array } catch { std.json.Bad { .. } => false }
+        assert uj_ok
+        assert (fs_read_text(pjoin_os(inst_jei, STORE_LOCK_FILENAME)) ?? "") == lock_v4
+
+        // 8. update: 0.0.4 installed, 0.0.5 compatible, 0.0.6 incompatible -> updates to 0.0.5 and reports skipped 0.0.6.
+        assert fs_write_text(pjoin_os(mods_dir, "jei.json"), "{\"schema\":1,\"id\":\"jei\",\"name\":\"JEI\",\"versions\":[${v4_ok},${v5_ok},${v6_bad}]}")
+        assert cmd_update(["update", "--json", "--instance", inst_jei.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let upd_plan: str = install_capture_take(out_cap)
+        assert upd_plan.contains("\"applied\":false")
+        assert upd_plan.contains("\"to\":\"0.0.5\"")
+        assert upd_plan.contains("skipped jei@0.0.6, picked 0.0.5:")
+        assert (fs_read_text(pjoin_os(inst_jei, STORE_LOCK_FILENAME)) ?? "") == lock_v4
+
+        assert cmd_update(["update", "--apply", "--instance", inst_jei.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let upd_apply: str = install_capture_take(out_cap)
+        assert upd_apply.contains("jei: 0.0.4 -> 0.0.5")
+        assert upd_apply.contains("note: skipped jei@0.0.6, picked 0.0.5:")
+        assert upd_apply.contains(want_diag)
+        let lock_v5: str = fs_read_text(pjoin_os(inst_jei, STORE_LOCK_FILENAME)) ?? ""
+        assert lock_v5.contains("\"version\":\"0.0.5\"") && lock_v5.contains(c5_b3)
+        assert !lock_v5.contains("\"version\":\"0.0.6\"")
+
+        // 9. update does not silently downgrade when an already-locked version is newer than the newest compatible release.
+        let inst_newer: str = pjoin_os(root, "inst-newer")
+        assert save_lock(inst_newer, StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod {
+                id: "jei"
+                version: "0.0.6"
+                needs_pc_access: false
+                layers: [reg_test_layer("code", packed[0u64].blake3, "", 0u32, "")]
+            }]
+        }) is .Ok
+        let lock_v6_before: str = fs_read_text(pjoin_os(inst_newer, STORE_LOCK_FILENAME)) ?? ""
+        assert cmd_update(["update", "--apply", "--json", "--instance", inst_newer.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let upd_nodown: str = install_capture_take(out_cap)
+        assert upd_nodown.contains("\"updates\":[]")
+        assert !upd_nodown.contains("\"warnings\"")
+        assert (fs_read_text(pjoin_os(inst_newer, STORE_LOCK_FILENAME)) ?? "") == lock_v6_before
+
+        // 10. update rejects id@ver cleanly (only bare mod ids are supported) and leaves lock untouched.
+        assert cmd_update(["update", "jei@0.0.6", "--apply", "--json", "--instance", inst_jei.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(out_cap).starts_with("{\"ok\":false,\"error\":")
+        assert (fs_read_text(pjoin_os(inst_jei, STORE_LOCK_FILENAME)) ?? "") == lock_v5
+
+        // 11. update fails closed and leaves lock untouched when no compatible version remains in the registry.
+        assert fs_write_text(pjoin_os(mods_dir, "jei.json"), "{\"schema\":1,\"id\":\"jei\",\"name\":\"JEI\",\"versions\":[${v6_bad}]}")
+        assert cmd_update(["update", "--apply", "--instance", inst_jei.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        let upd_none_err: str = install_capture_take(err_cap)
+        assert upd_none_err.contains("jei@0.0.6") && upd_none_err.contains(want_diag)
+        assert (fs_read_text(pjoin_os(inst_jei, STORE_LOCK_FILENAME)) ?? "") == lock_v5
+    }
+}
