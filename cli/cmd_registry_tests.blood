@@ -233,6 +233,35 @@ test "registry_pack_install_reuse_update_and_gc" {
     }
 }
 
+test "pack ships the notice and copying files of a mod" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-pack-notice") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+        let src: str = pjoin_os(root, "src")
+        assert fs_write_text(pjoin_os(src, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    mc: [\"26.4.1\"]\n}\n")
+        assert fs_write_text(pjoin_os(src, "package.blood"), "Package {\n    name: \"demo\"\n    caps: []\n}\n")
+        assert fs_write_text(pjoin_os(src, "lib.blood"), "namespace demo\n")
+        assert fs_write_text(pjoin_os(src, "NOTICE"), "notice")
+        assert fs_write_text(pjoin_os(src, "COPYING.txt"), "copying")
+        let out: str = pjoin_os(root, "out")
+        assert pack_mod_layers(src, out) is .Ok
+        let raw: Vec<u8> = fs_read_bytes(pjoin_os(out, "demo-0.1.0.marrow")) ?? Vec.new<u8>()
+        let arch: zip.ZipArchive = zip.open_zip(raw.view_of(), 64u32, 1_048_576u64)?
+        let found: u32 = 0u32
+        for e in arch.entries {
+            let name: [u8] = zip.entry_name(raw.view_of(), e)
+            if std.bytes.eq(name, "NOTICE") || std.bytes.eq(name, "COPYING.txt") {
+                found += 1u32
+            }
+        }
+        assert found == 2u32
+    }
+}
+
 test "registry_clot_url_schema_and_selection" {
     assert is_clot_layer_kind("clot-windows-x86_64")
     assert is_clot_layer_kind("clot-linux-x86_64")
