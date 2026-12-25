@@ -1438,6 +1438,8 @@ pub struct RuntimeCore {
     pub beams_alpha: gpu.BeamRenderer
     /// This frame's lights of `Gpu.light_draw`, packed for `QUERY_LIGHTS`.
     pub lights: Vec<u8>
+    /// This frame's dynamic `Ui.add_tooltip_line` lines, packed as `MTL1` for `QUERY_TOOLTIP_LINES`.
+    pub tooltip_lines_wire: Vec<u8>
     /// Depth-tested instanced 3D mesh renderer flushed on `HOOK_WORLD_RENDER_INSTANCED`.
     pub meshes: gpu.MeshRenderer
     /// Batched 3D billboard particle renderer flushed on `HOOK_WORLD_RENDER_INSTANCED`.
@@ -2751,6 +2753,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         beams: gpu.BeamRenderer.new(),
         beams_alpha: gpu.BeamRenderer.new(),
         lights: Vec.new<u8>(),
+        tooltip_lines_wire: Vec.new<u8>(),
         meshes: gpu.MeshRenderer.new(),
         particles: gpu.ParticleRenderer.new(),
         particle_cutout: Vec.new<u8>(),

@@ -126,3 +126,160 @@ test "MSH2_MAX_STATE_KEY supports 12-bit state keys up to 4095" {
     assert msh2_lookup(raw.view_of(), 0u32, 4095u16).is_some()
     assert msh2_lookup(raw.view_of(), 0u32, 128u16).is_none()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn im_t_mttp_lookup_zero_alloc(v: ContentPackView, raw: [u8], idx: u32) -> u8 {
+    let .Some(sp) = v.item_tooltips(raw, idx) else { return 0u8 }
+    let .Some(_first) = v.item_tooltip_at(raw, sp, 0u8) else { return 0u8 }
+    sp.line_count
+}
+
+test "mcnt MTTP static item tooltips round-trip, bounds, validation, and merge" {
+    // Plain item pack omits MTTP flag and bytes (100% compatible with existing .clot packs).
+    let bp: ContentPackBuilder = ContentPackBuilder.new()
+    bp.add_item("demo", "plain", im_t_item(ITEM_PLAIN, ARMOR_NONE))
+    let plain: Vec<u8> = bp.finish()
+    assert (wire.get_u32_le(plain.view_of(), 8u64) & CONTENT_FLAG_ITEM_TOOLTIPS) == 0u32
+    assert wire.get_u32_le(plain.view_of(), CONTENT_HEADER_BYTES + TBL_EFFECT * 16u64 + 12u64) == 0u32
+    let .Ok(vp) = ContentPackView.open(plain.view_of()) else { assert false; return }
+    assert vp.item_tooltip_entry_count() == 0u32
+    assert vp.item_tooltips(plain.view_of(), 0u32).is_none()
+
+    // Clearing staged tooltips with [] also omits MTTP.
+    let bc: ContentPackBuilder = ContentPackBuilder.new()
+    bc.add_item("demo", "cleared", im_t_item(ITEM_PLAIN, ARMOR_NONE))
+    assert bc.add_item_tooltip("demo", "cleared", "tooltip.demo.temp")
+    let no_keys: [str; 0] = []
+    assert bc.set_item_tooltips("demo", "cleared", no_keys)
+    let cleared: Vec<u8> = bc.finish()
+    assert (wire.get_u32_le(cleared.view_of(), 8u64) & CONTENT_FLAG_ITEM_TOOLTIPS) == 0u32
+
+    // Key validation rejects empty, >256 B, invalid UTF-8, and ASCII/C1 ISO control chars.
+    assert !item_tooltip_key_valid("")
+    assert item_tooltip_key_valid("tooltip.wand.desc")
+    assert item_tooltip_key_valid("tooltip.café.1")
+    let bad_utf8: [u8; 2] = [0xC3u8, 0x28u8]
+    assert !item_tooltip_key_valid(bad_utf8)
+    let bad_nul: [u8; 3] = [0x61u8, 0x00u8, 0x62u8]
+    assert !item_tooltip_key_valid(bad_nul)
+    let bad_nl: [u8; 3] = [0x61u8, 0x0Au8, 0x62u8]
+    assert !item_tooltip_key_valid(bad_nl)
+    let bad_del: [u8; 2] = [0x61u8, 0x7Fu8]
+    assert !item_tooltip_key_valid(bad_del)
+    let bad_c1: [u8; 2] = [0xC2u8, 0x85u8]
+    assert !item_tooltip_key_valid(bad_c1)
+    let key256: Vec<u8> = Vec.filled<u8>(256u64, 0x61u8)
+    let key257: Vec<u8> = Vec.filled<u8>(257u64, 0x61u8)
+    assert item_tooltip_key_valid(key256.view_of())
+    assert !item_tooltip_key_valid(key257.view_of())
+
+    // Pack 1: interleaved adds (exercises non-tail relocation), MITM + MCST coexistence, and 16-line cap.
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_item("wand", "iron_wand", im_t_item(ITEM_TOOL, ARMOR_NONE))
+    b1.add_item("wand", "chisel", im_t_item(ITEM_TOOL, ARMOR_NONE))
+    b1.add_item("wand", "plain_stick", im_t_item(ITEM_PLAIN, ARMOR_NONE))
+    assert b1.set_item_repairable("wand", "iron_wand", "#minecraft:iron_tool_materials")
+    b1.add_custom_stat("wand", "blocks_placed", STAT_FMT_DEFAULT)
+    assert !b1.add_item_tooltip("wand", "missing", "tooltip.missing")
+    assert !b1.add_item_tooltip("wand", "iron_wand", "")
+    assert !b1.add_item_tooltip("wand", "iron_wand", "bad\nkey")
+    assert !b1.add_item_tooltip_styled("wand", "iron_wand", "tooltip.bad", 0x0100_0000u32, 0u8)
+    assert !b1.add_item_tooltip_styled("wand", "iron_wand", "tooltip.bad", 0u32, 0x20u8)
+    assert b1.add_item_tooltip("wand", "iron_wand", "tooltip.wand.line1")
+    assert b1.set_item_tooltips("wand", "chisel", ["tooltip.chisel.engrave", "tooltip.chisel.hint"])
+    // Interleaved append to iron_wand after chisel was pushed into the pool.
+    assert b1.add_item_tooltip_styled(
+        "wand", "iron_wand", "tooltip.wand.line2", 0x55FFFFu32,
+        ITEM_TOOLTIP_FLAG_ITALIC | ITEM_TOOLTIP_FLAG_BOLD,
+    )
+    assert b1.add_item_tooltip_styled(
+        "wand", "iron_wand", "tooltip.wand.black", 0u32,
+        ITEM_TOOLTIP_FLAG_HAS_COLOR | ITEM_TOOLTIP_FLAG_UNDERLINED | ITEM_TOOLTIP_FLAG_STRIKETHROUGH,
+    )
+    // Failed set_item_tooltips must not wipe existing lines.
+    assert !b1.set_item_tooltips("wand", "chisel", ["ok", ""])
+
+    let r1: Vec<u8> = b1.finish()
+    let flags1: u32 = wire.get_u32_le(r1.view_of(), 8u64)
+    assert (flags1 & CONTENT_FLAG_ITEM_TOOLTIPS) != 0u32
+    assert (flags1 & CONTENT_FLAG_ITEM_META) != 0u32
+    assert (flags1 & CONTENT_FLAG_CUSTOM_STATS) != 0u32
+    let .Ok(v1) = ContentPackView.open(r1.view_of()) else { assert false; return }
+    assert v1.item_tooltip_entry_count() == 2u32
+
+    // Corruption checks on MTTP header, entries, and lines.
+    let mttp_off: u64 = wire.get_u32_le(r1.view_of(), CONTENT_HEADER_BYTES + TBL_EFFECT * 16u64 + 12u64).to_u64()
+    assert (mttp_off & 7u64) == 0u64
+    let bm: Vec<u8> = r1.clone()
+    wire.put_u32_le(mut bm.view_of_mut(), mttp_off, 0xDEAD_BEEFu32)
+    assert ContentPackView.open_fast(bm.view_of()) is .Err(.BadMagic)
+    let bs: Vec<u8> = r1.clone()
+    wire.put_u32_le(mut bs.view_of_mut(), mttp_off + 8u64, 12u32)
+    assert ContentPackView.open_fast(bs.view_of()) is .Err(.BadStride)
+    let bv: Vec<u8> = r1.clone()
+    wire.put_u32_le(mut bv.view_of_mut(), mttp_off + 12u64, 2u32)
+    assert ContentPackView.open_fast(bv.view_of()) is .Err(.BadVersion)
+    let br: Vec<u8> = r1.clone()
+    br[mttp_off + ITEM_TOOLTIP_HEADER_BYTES + 7u64] = 1u8
+    assert ContentPackView.open_fast(br.view_of()) is .Err(.MalformedPacket)
+    let lines_off: u64 = mttp_off + ITEM_TOOLTIP_HEADER_BYTES + 2u64 * STRIDE_ITEM_TOOLTIP_ENTRY.to_u64()
+    let bcol: Vec<u8> = r1.clone()
+    wire.put_u32_le(mut bcol.view_of_mut(), lines_off + 8u64, 0xFF00_0000u32)
+    assert ContentPackView.open_fast(bcol.view_of()) is .Err(.MalformedPacket)
+    let bfl: Vec<u8> = r1.clone()
+    bfl[lines_off + 12u64] = 0x80u8
+    assert ContentPackView.open_fast(bfl.view_of()) is .Err(.MalformedPacket)
+    let bpad: Vec<u8> = r1.clone()
+    bpad[lines_off + 13u64] = 1u8
+    assert ContentPackView.open_fast(bpad.view_of()) is .Err(.MalformedPacket)
+    let bgap: Vec<u8> = r1.clone()
+    wire.put_u16_le(mut bgap.view_of_mut(), mttp_off + ITEM_TOOLTIP_HEADER_BYTES + 4u64, 1u16)
+    assert ContentPackView.open_fast(bgap.view_of()) is .Err(.TableOutOfBounds)
+    let bu: Vec<u8> = r1.clone()
+    wire.put_u32_le(mut bu.view_of_mut(), mttp_off + ITEM_TOOLTIP_HEADER_BYTES + 8u64, 0u32)
+    assert ContentPackView.open_fast(bu.view_of()) is .Err(.TableOutOfBounds)
+
+    // Pack 2: 16-line cap enforcement + strict merge with Pack 1.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_item("fd", "skillet", im_t_item(ITEM_TOOL, ARMOR_NONE))
+    let i: u64 = 0u64
+    while i < MAX_ITEM_TOOLTIP_LINES {
+        assert b2.add_item_tooltip("fd", "skillet", "tooltip.fd.skillet.${i}")
+        i += 1u64
+    }
+    assert !b2.add_item_tooltip("fd", "skillet", "tooltip.fd.skillet.overflow")
+    let r2: Vec<u8> = b2.finish()
+
+    let .Ok(merged) = merge_content_packs_strict([r1, r2]) else { assert false; return }
+    let mr: [u8] = merged.view_of()
+    let .Ok(vm) = ContentPackView.open(mr) else { assert false; return }
+    assert vm.item_tooltip_entry_count() == 3u32
+
+    let .Some(wi) = find_index(mr, TBL_ITEM, id_hash("wand", "iron_wand")) else { assert false; return }
+    assert im_t_mttp_lookup_zero_alloc(vm, mr, wi) == 3u8
+    let .Some(ws) = vm.item_tooltips(mr, wi) else { assert false; return }
+    let .Some(wl0) = vm.item_tooltip_at(mr, ws, 0u8) else { assert false; return }
+    let .Some(wl1) = vm.item_tooltip_at(mr, ws, 1u8) else { assert false; return }
+    let .Some(wl2) = vm.item_tooltip_at(mr, ws, 2u8) else { assert false; return }
+    assert vm.item_tooltip_at(mr, ws, 3u8).is_none()
+    assert im_t_str(vm, mr, wl0.key_off, wl0.key_len) == "tooltip.wand.line1" && wl0.color_rgb == 0u32 && wl0.flags == 0u8
+    assert im_t_str(vm, mr, wl1.key_off, wl1.key_len) == "tooltip.wand.line2" && wl1.color_rgb == 0x55FFFFu32
+    assert wl1.flags == (ITEM_TOOLTIP_FLAG_ITALIC | ITEM_TOOLTIP_FLAG_BOLD)
+    assert im_t_str(vm, mr, wl2.key_off, wl2.key_len) == "tooltip.wand.black" && wl2.color_rgb == 0u32
+    assert wl2.flags == (ITEM_TOOLTIP_FLAG_HAS_COLOR | ITEM_TOOLTIP_FLAG_UNDERLINED | ITEM_TOOLTIP_FLAG_STRIKETHROUGH)
+
+    let .Some(ci) = find_index(mr, TBL_ITEM, id_hash("wand", "chisel")) else { assert false; return }
+    let .Some(cs) = vm.item_tooltips(mr, ci) else { assert false; return }
+    assert cs.line_count == 2u8
+    let .Some(cl0) = vm.item_tooltip_at(mr, cs, 0u8) else { assert false; return }
+    assert im_t_str(vm, mr, cl0.key_off, cl0.key_len) == "tooltip.chisel.engrave"
+
+    let .Some(pi) = find_index(mr, TBL_ITEM, id_hash("wand", "plain_stick")) else { assert false; return }
+    assert vm.item_tooltips(mr, pi).is_none()
+
+    let .Some(si) = find_index(mr, TBL_ITEM, id_hash("fd", "skillet")) else { assert false; return }
+    let .Some(ss) = vm.item_tooltips(mr, si) else { assert false; return }
+    assert ss.line_count == 16u8
+    let .Some(sl15) = vm.item_tooltip_at(mr, ss, 15u8) else { assert false; return }
+    assert im_t_str(vm, mr, sl15.key_off, sl15.key_len) == "tooltip.fd.skillet.15"
+}

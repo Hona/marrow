@@ -1029,6 +1029,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             CreativeTabPages.reset();
             Mc264ScreenText.reset();
             Mc264ContainerScreen.reset();
+            Mc264ItemTooltips.reset();
             Mc264BlockAppearance.reset();
             Mc264EntityPose.reset();
         }
@@ -5663,7 +5664,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Map<Long, Item> itemsByHash,
         Map<Long, EntityType<MarrowEntity>> entitiesByHash,
         Set<Long> soundsByHash,
-        Map<Long, CreativeModeTab> tabsByHash
+        Map<Long, CreativeModeTab> tabsByHash,
+        Map<Item, Component[]> staticItemTooltips
     ) {}
 
     private void stopActiveSoundVoices() {
@@ -5711,7 +5713,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             new HashMap<>(registeredItemsByHash),
             new HashMap<>(registeredEntitiesByHash),
             new HashSet<>(registeredSoundsByHash),
-            new HashMap<>(registeredTabsByHash)
+            new HashMap<>(registeredTabsByHash),
+            runtime.isDedicatedServer() ? Map.of() : Mc264ItemTooltips.snapshotStaticTooltips()
         );
     }
 
@@ -5747,6 +5750,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         registeredSoundsByHash.addAll(cp.soundsByHash());
         registeredTabsByHash.clear();
         registeredTabsByHash.putAll(cp.tabsByHash());
+        if (!runtime.isDedicatedServer()) {
+            Mc264ItemTooltips.restoreStaticTooltips(cp.staticItemTooltips());
+        }
     }
 
     /** Clears all registry-derived lookup and published-region caches while keeping live-world state intact. */
@@ -5788,6 +5794,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         contentRegistered = false;
         registeredBlocksByDefId.clear();
         registeredItemsByDefId.clear();
+        if (!runtime.isDedicatedServer()) {
+            Mc264ItemTooltips.clearStaticTooltips();
+        }
         registeredEntitiesByDefId.clear();
         registeredEntityDefsByType.clear();
         registeredParticles.clear();
@@ -5914,6 +5923,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     continue;
                 }
                 Item regItem = Mc264ItemProps.registerModItem(it, parsed, byId, byDefId, runtime);
+                if (!runtime.isDedicatedServer()) {
+                    Mc264ItemTooltips.setStaticTooltips(regItem, runtime.itemTooltips(it.defId));
+                }
                 registeredItemsByDefId.put(it.defId, regItem);
                 itemsByDefId.put(it.defId, regItem);
                 registeredItemsByHash.put(Mc264RegistrySwap.effectiveHash(it.idHash, it.id), regItem);
@@ -6085,6 +6097,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     synchronized Item registerItemDef(ItemDef88 it, Identifier parsed, Block paired, McntDefs.ItemMeta meta) {
+        return registerItemDef(it, parsed, paired, meta, List.of());
+    }
+
+    synchronized Item registerItemDef(
+        ItemDef88 it,
+        Identifier parsed,
+        Block paired,
+        McntDefs.ItemMeta meta,
+        List<McntDefs.ItemTooltipLine> tooltips
+    ) {
         Item.Properties props = Mc264ItemProps.buildItemProperties(it, meta, runtime.diagnostics());
         Item regItem;
         if (paired instanceof net.minecraft.world.level.block.DoorBlock) {
@@ -6099,6 +6121,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             regItem = registerBlockItem(it.defId, it.flags, it.id, paired, props);
         } else {
             regItem = registerItem(it.defId, it.flags, it.id, props);
+        }
+        if (!runtime.isDedicatedServer()) {
+            Mc264ItemTooltips.setStaticTooltips(regItem, tooltips);
         }
         registeredItemsByHash.put(Mc264RegistrySwap.effectiveHash(it.idHash, it.id), regItem);
         nextItemDefId = Math.max(nextItemDefId, it.defId + 1);
@@ -7599,6 +7624,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264ScreenText.reset();
         Mc264ContainerScreen.reset();
         Mc264HudPhases.reset();
+        Mc264ItemTooltips.reset();
         ad.runtime.clearHudMirror();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
@@ -8145,6 +8171,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264ScreenText.reset();
         Mc264ContainerScreen.reset();
         Mc264HudPhases.reset();
+        Mc264ItemTooltips.reset();
         ad.runtime.clearHudMirror();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
@@ -8259,6 +8286,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         CreativeTabPages.reset();
         Mc264ScreenText.reset();
         Mc264ContainerScreen.reset();
+        Mc264ItemTooltips.reset();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
         ad.releaseClientMenuSlotMeta();
@@ -8859,6 +8887,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      * F1 HUD hiding is checked via {@code gui.hud.isHidden()}.
      */
     public static void onGuiExtract(Gui gui, boolean renderLevel, boolean renderGui) {
+        Mc264ItemTooltips.endGuiExtract();
         Mc264Adapter ad = active;
         if (ad == null) {
             return;
@@ -8877,6 +8906,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.runtime.isMenuMetaMirrorActive() && Mc264ContainerScreen.isContainerScreenOpen(mc)) {
                 ad.syncMenuMirror(mc);
             }
+            boolean hadTooltipTarget = Mc264ItemTooltips.syncTargetBeforeHud(ad, mc, ad.runtime);
             ad.runtime.flushInputToHostFrame();
             float pt = (mc != null && mc.getDeltaTracker() != null)
                 ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
@@ -8885,10 +8915,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             // Ignore negative re-entrancy sentinel (RT_DISPATCH_ERR_REENTRANT = 0x8000_0000)
             // so a skipped frame never drops active SDL3 text input or drawer cursor ownership.
             if (flags >= 0) {
+                Mc264ItemTooltips.pullLinesAfterHud(ad.runtime, hadTooltipTarget);
                 ad.syncTextInput(mc, (flags & HostAbi.OUT_TEXT_INPUT) != 0);
                 ad.syncCursorGrab(mc, flags);
             }
         } else {
+            Mc264ItemTooltips.onHudSkipped(ad.runtime);
             ad.syncTextInput(mc, false);
             ad.syncCursorGrab(mc, 0);
         }
@@ -10185,6 +10217,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.resetHudMirrorLocal();
                 Mc264ScreenText.reset();
                 Mc264ContainerScreen.reset();
+                Mc264ItemTooltips.reset();
                 ad.lastMenuInstance = null;
                 ad.runtime.onDisconnect();
                 ad.chunkIngestQueue.unloadAllTracked();

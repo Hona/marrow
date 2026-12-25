@@ -920,6 +920,8 @@ priv layer VtestFracUi(
     fn set_hud_inset(target: u8, offset_px: i32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.set_hud_inset(target, offset_px) } }
     fn play_client_sound(sound_hash: u64, source: u8, volume: f32, pitch: f32, relative: bool, pos: marrow.Vec3d) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.play_client_sound(sound_hash, source, volume, pitch, relative, pos) } }
     fn add_client_message(text: str, kind: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.add_client_message(text, kind) } }
+    fn hovered_tooltip() -> Option<marrow.HoveredTooltip> { provide { marrow.SimHost(s) } { marrow.Ui.hovered_tooltip() } }
+    fn add_tooltip_line(text: str, color_rgb: u32, flags: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.add_tooltip_line(text, color_rgb, flags) } }
 }
 
 priv fn vtest_assert_sharp_nine_slices(st: marrow.SimState, max_x: f32, max_y: f32) {
@@ -1254,6 +1256,8 @@ priv layer VtestClipUi(
     fn set_hud_inset(target: u8, offset_px: i32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.set_hud_inset(target, offset_px) } }
     fn play_client_sound(sound_hash: u64, source: u8, volume: f32, pitch: f32, relative: bool, pos: marrow.Vec3d) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.play_client_sound(sound_hash, source, volume, pitch, relative, pos) } }
     fn add_client_message(text: str, kind: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.add_client_message(text, kind) } }
+    fn hovered_tooltip() -> Option<marrow.HoveredTooltip> { provide { marrow.SimHost(s) } { marrow.Ui.hovered_tooltip() } }
+    fn add_tooltip_line(text: str, color_rgb: u32, flags: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.add_tooltip_line(text, color_rgb, flags) } }
 }
 
 priv fn vtest_assert_tooltip_clipped_before_pop(tr: std.sync.Shared<std.sync.Mutex<VtestClipTrace>>, expected: marrow.Rect) {

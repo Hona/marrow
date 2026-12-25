@@ -6201,13 +6201,35 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 45, "expected 45 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 87,
-            "expected 87 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 88,
+            "expected 88 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 88,
-            "expected 88 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 89,
+            "expected 89 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 89, "expected 89 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 90, "expected 90 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
+            "base client targets ItemStack");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
+            "dedicated server skips ItemStack");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ITEM_STACK, false, false, false).stream().anyMatch(h ->
+            h.methodName().equals("addDetailsToTooltip")
+                && h.point() == ClassFileHooker.Point.AFTER_INVOKE
+                && h.targetOwner().equals(Mc264Hooks.ITEM_TOOLTIPS)
+                && h.targetName().equals("onAfterAppendHoverText")),
+            "client hooks ItemStack.addDetailsToTooltip after appendHoverText");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ITEM_STACK, false, false, false).stream().anyMatch(h ->
+            h.methodName().equals("addDetailsToTooltip")
+                && h.point() == ClassFileHooker.Point.BEFORE_INVOKE
+                && h.targetOwner().equals(Mc264Hooks.ITEM_TOOLTIPS)
+                && h.targetName().equals("onBeforeAdvancedTooltip")),
+            "client hooks ItemStack.addDetailsToTooltip before TooltipFlag.isAdvanced");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_GUI, false, false, false).stream().anyMatch(h ->
+            h.methodName().equals("extractRenderState")
+                && h.point() == ClassFileHooker.Point.HEAD
+                && h.targetOwner().equals(Mc264Hooks.ITEM_TOOLTIPS)
+                && h.targetName().equals("onGuiExtractHead")),
+            "client hooks Gui.extractRenderState HEAD with onGuiExtractHead");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
@@ -6421,6 +6443,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264ContainerScreen: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.HUD_PHASES.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264HudPhases: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.ITEM_TOOLTIPS.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264ItemTooltips: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
                 check(!"clampToastRightX".equals(h.targetName()),
@@ -7476,6 +7500,14 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 ToastManager.extractRenderState filters guiWidth() immediately");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ToastManager");
+                    } else if (Mc264Hooks.CLS_ITEM_STACK.equals(internal)) {
+                        var invs = methodInvokes(patched, "addDetailsToTooltip", Mc264Hooks.DESC_ADD_DETAILS_TO_TOOLTIP);
+                        check(invs.contains(Mc264Hooks.ITEM_TOOLTIPS + ".onAfterAppendHoverText"),
+                            "patched 26.4.1 ItemStack.addDetailsToTooltip calls onAfterAppendHoverText");
+                        check(invs.contains(Mc264Hooks.ITEM_TOOLTIPS + ".onBeforeAdvancedTooltip"),
+                            "patched 26.4.1 ItemStack.addDetailsToTooltip calls onBeforeAdvancedTooltip");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ItemStack");
                     }
                     List<String[]> containerSigs = CONTAINER_MIRROR_HOOKS.get(internal);
                     if (containerSigs != null) {

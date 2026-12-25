@@ -91,6 +91,11 @@ pub const QUERY_LIGHTS: u64 = 20u64
 /// Additive `marrow_query` kind (`HostCoreRuntime.QUERY_AGENT_ASSET_RELOAD`) returning and claiming
 /// the next queued `POST /assets/reload` request, or `0` when none is ready.
 pub const QUERY_AGENT_ASSET_RELOAD: u64 = 21u64
+
+/// Additive `marrow_query` kind (`HostCoreRuntime.QUERY_TOOLTIP_LINES`) returning the packed `MTL1`
+/// dynamic item tooltip lines queued via `Ui.add_tooltip_line` during the last `HOOK_HUD_2D` frame
+/// (`0` bytes when empty).
+pub const QUERY_TOOLTIP_LINES: u64 = 33u64
 // Additive QUERY_* opcodes 22..32 are exported from ctl_router.blood (same namespace runtime).
 
 priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
@@ -5471,6 +5476,7 @@ priv fn drain_agent_actions(
                     rt_input_write_clear_slot(mut tb_sl35[0u64], slot)
                     let _md: u32 = rt_menu_actions_drop_slot(mut tb_sl35[0u64], slot)
                     let _ld: u32 = rt_lights_drop_slot(mut tb_sl35[0u64], slot)
+                    let _td: u32 = rt_tooltip_drop_slot(mut tb_sl35[0u64], slot)
                     let _ad: u32 = rt_audio_close_slot(mut tb_sl35[0u64], slot)
                     let _lodd: u32 = rt_lod_clear_slot(mut tb_sl35[0u64], slot)
                     rt_acts_cancel_slot(mut tb_sl35[0u64], slot)
@@ -5787,6 +5793,7 @@ priv fn flush_bridge_outputs(
             let _md: u32 = rt_menu_actions_drop_slot(mut b_sl37[0u64], toggles[mti].0)
             let _std: u32 = rt_screen_text_drop_slot(mut b_sl37[0u64], toggles[mti].0)
             let _ld: u32 = rt_lights_drop_slot(mut b_sl37[0u64], toggles[mti].0)
+            let _td: u32 = rt_tooltip_drop_slot(mut b_sl37[0u64], toggles[mti].0)
             let _ad: u32 = rt_audio_close_slot(mut b_sl37[0u64], toggles[mti].0)
             let _lodd: u32 = rt_lod_clear_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_acts_cancel_slot(mut b_sl37[0u64], toggles[mti].0)
@@ -5903,6 +5910,7 @@ priv fn flush_bridge_outputs(
                 rt_input_write_clear_slot(mut tb_sl38[0u64], s)
                 let _md: u32 = rt_menu_actions_drop_slot(mut tb_sl38[0u64], s)
                 let _ld: u32 = rt_lights_drop_slot(mut tb_sl38[0u64], s)
+                let _td: u32 = rt_tooltip_drop_slot(mut tb_sl38[0u64], s)
                 let _ad: u32 = rt_audio_close_slot(mut tb_sl38[0u64], s)
                 let _lodd: u32 = rt_lod_clear_slot(mut tb_sl38[0u64], s)
                 rt_acts_cancel_slot(mut tb_sl38[0u64], s)
@@ -10034,6 +10042,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams)
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams_alpha)
     core_sl56[0u64].lights.clear()
+    core_sl56[0u64].tooltip_lines_wire.clear()
     gpu.MeshRenderer.clear(mut core_sl56[0u64].meshes)
     clear_particle_queues(mut core_sl56[0u64])
     core_sl56[0u64].particles.staging.clear()
@@ -10361,6 +10370,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     }
     gpu.sh_clear_block_state_registry(mut core_sl59[0u64].shader_host)
     core_sl59[0u64].lights.clear()
+    core_sl59[0u64].tooltip_lines_wire.clear()
     clear_particle_queues(mut core_sl59[0u64])
     let _jp_detached: u32 = job_pool_shutdown(JOB_POOL_SHUTDOWN_WAIT_MS)
     worker_pool_shutdown()
@@ -11094,6 +11104,7 @@ priv fn rt_dispatch_frame_begin_core(
     t_start: u64,
 ) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
     core.lights.clear()
+    core.tooltip_lines_wire.clear()
     rt_reset_gbuffer_frame_flags()
     write_terrain_draw_pass_mask(mut core, frame_addr, 0u32)
     rt_gl_aux_reset_terrain_frame()
@@ -11534,8 +11545,10 @@ priv fn rt_dispatch_hud_pre(
         rt_box_put<ui.UiContext>(uh, move ctx_begin_bx66)
         write_right_excl_x(mut core, frame_addr, 0i32)
         rt_sync_bridge_pose_and_screen(core, true)
+        core.tooltip_lines_wire.clear()
         let b_tm_bx67: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_tm_sl67: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_tm_bx67)
+        rt_hud_clear_tooltip_lines(mut b_tm_sl67[0u64].hud)
         let _synced_h1: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_tm_sl67[0u64], frame_addr, false)
         if core.shader_prev_drawer_open && !rt_shader_drawer_open(core) {
             out_flags = (out_flags & (~wire.OUT_UNGRAB_CURSOR)) | wire.OUT_GRAB_CURSOR
@@ -11579,9 +11592,12 @@ priv fn rt_dispatch_hud_pre(
     if !hud_hidden {
         rt_gl_aux_stage_missing_icons(core, mut ctx_begin_sl68[0u64])
     }
+    core.tooltip_lines_wire.clear()
     if bh != 0u64 {
         let b_vm_pre_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_vm_pre_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_vm_pre_bx)
+        rt_hud_clear_tooltip_lines(mut b_vm_pre_sl[0u64].hud)
+        let _tt_sync: u32 = rt_sync_hud_mirror_from_bridge(mut b_vm_pre_sl[0u64])
         rt_virt_menu_begin_hud(mut b_vm_pre_sl[0u64], mut ctx_begin_sl68[0u64])
         rt_box_put<HostBridge>(bh, move b_vm_pre_bx)
     }
@@ -11655,6 +11671,7 @@ priv fn rt_dispatch_hud_post(
             let b_vm_post_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_vm_post_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_vm_post_bx)
             rt_virt_menu_end_hud(mut b_vm_post_sl[0u64], mut ctx_cur_sl70[0u64])
+            rt_tooltip_lines_pack_and_clear(mut b_vm_post_sl[0u64].hud, mut core.tooltip_lines_wire)
             rt_box_put<HostBridge>(bh, move b_vm_post_bx)
         }
         if core.builtin_screen != 0u16 || core.xray_enabled || core.wb_toast_active {
@@ -13041,6 +13058,8 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         }
     } else if kind == QUERY_LIGHTS {
         write_query_bytes(core_sl79[0u64].lights.view_of(), out_ptr, out_len)
+    } else if kind == QUERY_TOOLTIP_LINES {
+        write_query_bytes(core_sl79[0u64].tooltip_lines_wire.view_of(), out_ptr, out_len)
     } else if kind == QUERY_AGENT_PROBE_BLOCKS {
         let need: u64 = agent.probe_blocks_byte_len(core_sl79[0u64].agent)
         if need == 0u64 {

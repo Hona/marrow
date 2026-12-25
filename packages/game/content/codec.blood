@@ -13,6 +13,7 @@ priv const MCNT_MBLB_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_FLUID * MCNT_
 priv const MCNT_MSET_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_ENTITY * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MCNT_MITM_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_CHEMICAL * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MCNT_MCST_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_ADVANCEMENT * MCNT_DIR_ENTRY_BYTES + 12u64
+priv const MCNT_MTTP_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_EFFECT * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MBSP_MAX_BLOCK_PROPS: u64 = 255u64
 priv const MBSP_INDEX_BYTES: u64 = 4u64
 priv const MCNT_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
@@ -139,6 +140,37 @@ priv struct CustomStatEntry {
     pub def: CustomStatDef
 }
 
+@derive(Copy, Eq)
+priv struct ItemTooltipStagedLine {
+    pub key_sid: u32
+    pub color_rgb: u32
+    pub flags: u8
+}
+
+@derive(Copy, Eq)
+priv struct ItemTooltipLink {
+    pub item_seq: u64
+    pub first_line: u64
+    pub line_count: u64
+}
+
+@derive(Copy, Eq)
+priv struct MttpBuildEntry {
+    pub item_idx: u32
+    pub line_start: u16
+    pub line_count: u8
+}
+
+/// Contiguous slice `(line_start, line_count)` inside an `MCNT` trailing `MTTP` line pool
+/// describing the static translatable tooltip lines declared for one sorted `TBL_ITEM` record.
+@derive(Copy, Eq)
+pub struct ItemTooltipSpan {
+    /// Zero-based start offset inside the `MTTP` `ItemTooltipLine` pool.
+    pub line_start: u16
+    /// Number of declared static tooltip lines (`1..=16`).
+    pub line_count: u8
+}
+
 /// Deterministic builder that packs all 16 content definition tables (sorted by `id_hash`)
 /// and a deduplicated, canonically ordered UTF-8 string pool into one `MCNT` v1 byte blob.
 pub struct ContentPackBuilder {
@@ -174,6 +206,8 @@ pub struct ContentPackBuilder {
     priv item_extra_effects: Vec<ItemExtraEffectStaged>
     priv item_bars: Vec<ItemBarStaged>
     priv item_tab_placements: Vec<ItemTabStaged>
+    priv item_tooltip_links: Vec<ItemTooltipLink>
+    priv item_tooltip_pool: Vec<ItemTooltipStagedLine>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -203,6 +237,7 @@ pub struct ContentPackView {
     priv custom_stats: TableSpan
     priv item_extras: MitxSpan
     priv item_display: MitdSpan
+    priv item_tooltips: MttpSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +452,8 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         item_extra_effects: Vec.new<ItemExtraEffectStaged>()
         item_bars: Vec.new<ItemBarStaged>()
         item_tab_placements: Vec.new<ItemTabStaged>()
+        item_tooltip_links: Vec.new<ItemTooltipLink>()
+        item_tooltip_pool: Vec.new<ItemTooltipStagedLine>()
     }
 }
 
@@ -917,6 +954,173 @@ pub fn ContentPackBuilder.set_item_armor_material(
         return true
     }
     false
+}
+
+priv fn find_item_tooltip_link(b: ContentPackBuilder, seq: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < b.item_tooltip_links.len() {
+        if b.item_tooltip_links[i].item_seq == seq {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn stage_item_tooltip_line(
+    mut b: ContentPackBuilder,
+    seq: u64,
+    key: str,
+    color_rgb: u32,
+    flags: u8,
+) -> bool {
+    if color_rgb > ITEM_TOOLTIP_COLOR_MAX || (flags & (ITEM_TOOLTIP_FLAG_MASK ^ 0xFFu8)) != 0u8 {
+        return false
+    }
+    let kb: [u8] = key
+    if !item_tooltip_key_valid(kb) {
+        return false
+    }
+    if find_item_tooltip_link(b, seq) is .Some(li) {
+        let cur: ItemTooltipLink = b.item_tooltip_links[li]
+        if cur.line_count >= MAX_ITEM_TOOLTIP_LINES {
+            return false
+        }
+        let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, key)
+        let staged: ItemTooltipStagedLine = ItemTooltipStagedLine {
+            key_sid: sid
+            color_rgb: color_rgb
+            flags: flags
+        }
+        let pool_len: u64 = b.item_tooltip_pool.len()
+        if cur.line_count == 0u64 {
+            b.item_tooltip_pool.push(staged)
+            b.item_tooltip_links[li] = ItemTooltipLink {
+                item_seq: seq
+                first_line: pool_len
+                line_count: 1u64
+            }
+        } else if cur.first_line + cur.line_count == pool_len {
+            b.item_tooltip_pool.push(staged)
+            b.item_tooltip_links[li].line_count = cur.line_count + 1u64
+        } else {
+            let new_first: u64 = pool_len
+            let k: u64 = 0u64
+            while k < cur.line_count {
+                let prev: ItemTooltipStagedLine = b.item_tooltip_pool[cur.first_line + k]
+                b.item_tooltip_pool.push(prev)
+                k += 1u64
+            }
+            b.item_tooltip_pool.push(staged)
+            b.item_tooltip_links[li] = ItemTooltipLink {
+                item_seq: seq
+                first_line: new_first
+                line_count: cur.line_count + 1u64
+            }
+        }
+        return true
+    }
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, key)
+    let first: u64 = b.item_tooltip_pool.len()
+    b.item_tooltip_pool.push(ItemTooltipStagedLine {
+        key_sid: sid
+        color_rgb: color_rgb
+        flags: flags
+    })
+    b.item_tooltip_links.push(ItemTooltipLink {
+        item_seq: seq
+        first_line: first
+        line_count: 1u64
+    })
+    true
+}
+
+/// Replaces the static tooltip translation keys on the most recently added item matching
+/// `(ns, path)`, emitted in the optional trailing `MTTP` table on build with default vanilla gray
+/// styling. Passing an empty slice clears any previously staged tooltip lines for that item.
+///
+/// Static tooltip lines are rendered via `Component.translatable(key)` with zero per-frame cost
+/// and never mutate `minecraft:lore`, so stacks still stack with crafted ones. Returns `false`
+/// without mutating `b` when no matching item exists, `keys.len() > MAX_ITEM_TOOLTIP_LINES`, or
+/// any key fails `item_tooltip_key_valid`.
+pub fn ContentPackBuilder.set_item_tooltips(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    keys: [str],
+) -> bool {
+    if keys.len() > MAX_ITEM_TOOLTIP_LINES {
+        return false
+    }
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let kb: [u8] = keys[ki]
+        if !item_tooltip_key_valid(kb) {
+            return false
+        }
+        ki += 1u64
+    }
+    let .Some(seq) = find_latest_item_seq(b, ns, path) else {
+        return false
+    }
+    let first: u64 = b.item_tooltip_pool.len()
+    ki = 0u64
+    while ki < keys.len() {
+        let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, keys[ki])
+        b.item_tooltip_pool.push(ItemTooltipStagedLine {
+            key_sid: sid
+            color_rgb: 0u32
+            flags: 0u8
+        })
+        ki += 1u64
+    }
+    let lnk: ItemTooltipLink = ItemTooltipLink {
+        item_seq: seq
+        first_line: if keys.len() == 0u64 { 0u64 } else { first }
+        line_count: keys.len()
+    }
+    if find_item_tooltip_link(b, seq) is .Some(li) {
+        b.item_tooltip_links[li] = lnk
+    } else if keys.len() > 0u64 {
+        b.item_tooltip_links.push(lnk)
+    }
+    true
+}
+
+/// Appends one default-gray static tooltip translation key to the most recently added item
+/// matching `(ns, path)`, emitted in the optional trailing `MTTP` table on build.
+///
+/// Returns `false` without mutating `b` when no matching item exists, `key` fails
+/// `item_tooltip_key_valid`, or the item already has `MAX_ITEM_TOOLTIP_LINES` lines.
+pub fn ContentPackBuilder.add_item_tooltip(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    key: str,
+) -> bool {
+    ContentPackBuilder.add_item_tooltip_styled(mut b, ns, path, key, 0u32, 0u8)
+}
+
+/// Appends one styled static tooltip translation key to the most recently added item matching
+/// `(ns, path)`, emitted in the optional trailing `MTTP` table on build.
+///
+/// `color_rgb` is a 24-bit `0x00RRGGBB` value (`0` without `ITEM_TOOLTIP_FLAG_HAS_COLOR` uses
+/// vanilla gray; set `ITEM_TOOLTIP_FLAG_HAS_COLOR` for explicit `0x000000` black). `flags` is a
+/// bitmask of `ITEM_TOOLTIP_FLAG_*`. Returns `false` without mutating `b` on unknown item,
+/// invalid key, out-of-range color, unknown flags, or when the item already has
+/// `MAX_ITEM_TOOLTIP_LINES` lines.
+pub fn ContentPackBuilder.add_item_tooltip_styled(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    key: str,
+    color_rgb: u32,
+    flags: u8,
+) -> bool {
+    let .Some(seq) = find_latest_item_seq(b, ns, path) else {
+        return false
+    }
+    stage_item_tooltip_line(mut b, seq, key, color_rgb, flags)
 }
 
 /// Adds a `FluidDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
@@ -2508,6 +2712,95 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         .Err { error } => return .Err(error),
         .Ok { value } => value,
     }
+    // 3j. Append optional trailing MTTP static item tooltip CSR table (TBL_EFFECT dir +12).
+    let mttp_off: u32 = 0u32
+    let tt_link_n: u64 = b.item_tooltip_links.len()
+    if tt_link_n > 0u64 && item_len > 0u64 {
+        let tt_by_seq: Vec<u64> = Vec.filled<u64>(item_len, 0u64)
+        let tli: u64 = 0u64
+        while tli < tt_link_n {
+            let sq: u64 = b.item_tooltip_links[tli].item_seq
+            if sq < item_len {
+                tt_by_seq[sq] = tli + 1u64
+            }
+            tli += 1u64
+        }
+        let mttp_entries: Vec<MttpBuildEntry> = Vec.new<MttpBuildEntry>()
+        let mttp_lines: Vec<ItemTooltipLine> = Vec.new<ItemTooltipLine>()
+        let ii: u64 = 0u64
+        while ii < item_len {
+            let slot: u64 = tt_by_seq[b.items[ii].seq]
+            if slot > 0u64 {
+                let lnk: ItemTooltipLink = b.item_tooltip_links[slot - 1u64]
+                if lnk.line_count > 0u64 {
+                    if lnk.line_count > MAX_ITEM_TOOLTIP_LINES
+                        || lnk.line_count > ITEM_TOOLTIP_MAX_TOTAL - mttp_lines.len()
+                    {
+                        return .Err(.TableOutOfBounds)
+                    }
+                    let start: u16 = mttp_lines.len().to_u16()
+                    let ki: u64 = 0u64
+                    while ki < lnk.line_count {
+                        let sl: ItemTooltipStagedLine = b.item_tooltip_pool[lnk.first_line + ki]
+                        let sp: StrSpan = resolve_span(spans, sl.key_sid)
+                        if sp.len == 0u32
+                            || sp.len.to_u64() > MAX_ITEM_TOOLTIP_KEY_BYTES
+                            || sl.color_rgb > ITEM_TOOLTIP_COLOR_MAX
+                            || (sl.flags & (ITEM_TOOLTIP_FLAG_MASK ^ 0xFFu8)) != 0u8
+                        {
+                            return .Err(.MalformedPacket)
+                        }
+                        mttp_lines.push(ItemTooltipLine {
+                            key_off: sp.off
+                            key_len: sp.len
+                            color_rgb: sl.color_rgb
+                            flags: sl.flags
+                        })
+                        ki += 1u64
+                    }
+                    mttp_entries.push(MttpBuildEntry {
+                        item_idx: ii.to_u32()
+                        line_start: start
+                        line_count: lnk.line_count.to_u8()
+                    })
+                }
+            }
+            ii += 1u64
+        }
+        if mttp_entries.len() > 0u64 {
+            pad_8(mut out)
+            if out.len() > MCNT_U32_MAX_U64 {
+                return .Err(.TableOutOfBounds)
+            }
+            mttp_off = out.len().to_u32()
+            out.push_u32_le(ITEM_TOOLTIP_MAGIC)
+            out.push_u32_le(mttp_entries.len().to_u32())
+            out.push_u32_le(STRIDE_ITEM_TOOLTIP_ENTRY)
+            out.push_u32_le(ITEM_TOOLTIP_VERSION)
+            out.push_u32_le(mttp_lines.len().to_u32())
+            out.push_u32_le(STRIDE_ITEM_TOOLTIP_LINE)
+            let ei: u64 = 0u64
+            while ei < mttp_entries.len() {
+                let me: MttpBuildEntry = mttp_entries[ei]
+                out.push_u32_le(me.item_idx)
+                out.push_u16_le(me.line_start)
+                out.push_byte(me.line_count)
+                out.push_byte(0u8)
+                ei += 1u64
+            }
+            let li: u64 = 0u64
+            while li < mttp_lines.len() {
+                let ln: ItemTooltipLine = mttp_lines[li]
+                out.push_u32_le(ln.key_off)
+                out.push_u32_le(ln.key_len)
+                out.push_u32_le(ln.color_rgb)
+                out.push_byte(ln.flags)
+                out.push_byte(0u8)
+                out.push_u16_le(0u16)
+                li += 1u64
+            }
+        }
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
@@ -2521,6 +2814,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     if mcst_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_CUSTOM_STATS }
     if mitx_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ITEM_EXTRAS }
     if mitd_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ITEM_DISPLAY }
+    if mttp_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ITEM_TOOLTIPS }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
     out.put_u32_le(8u64, header_flags)
@@ -2542,6 +2836,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             mitm_off
         } else if i == TBL_ENTITY {
             mset_off
+        } else if i == TBL_EFFECT {
+            mttp_off
         } else if i == TBL_ADVANCEMENT {
             mcst_off
         } else if i == TBL_ENCHANTMENT {
@@ -2758,6 +3054,7 @@ priv struct TrailingSpans {
     pub mcst: TableSpan
     pub mitx: MitxSpan
     pub mitd: MitdSpan
+    pub mttp: MttpSpan
 }
 
 @derive(Copy, Eq)
@@ -2767,6 +3064,15 @@ priv struct MsetSpan {
     pub len: u64
     pub entry_count: u64
     pub seat_count: u64
+}
+
+@derive(Copy, Eq)
+priv struct MttpSpan {
+    pub present: bool
+    pub off: u64
+    pub len: u64
+    pub entry_count: u64
+    pub line_count: u64
 }
 
 priv fn is_minecraft_ns_id(full_id: [u8]) -> bool {
@@ -2969,6 +3275,52 @@ priv fn validate_mcst_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, 
     .Ok((ext_off, end_off, TableSpan { off: entries_off, count: entry_count, stride: s64 }))
 }
 
+priv fn validate_mttp_header(raw: [u8], layout: DirLayout) -> Result<MttpSpan, ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MTTP_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & MCNT_ALIGN_MASK) != 0u64
+        || ext_off > layout.total
+        || ITEM_TOOLTIP_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != ITEM_TOOLTIP_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let entry_count: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let entry_stride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    let version: u32 = wire.get_u32_le(raw, ext_off + 12u64)
+    let line_count: u64 = wire.get_u32_le(raw, ext_off + 16u64).to_u64()
+    let line_stride: u32 = wire.get_u32_le(raw, ext_off + 20u64)
+    if entry_stride != STRIDE_ITEM_TOOLTIP_ENTRY || line_stride != STRIDE_ITEM_TOOLTIP_LINE {
+        return .Err(.BadStride)
+    }
+    if version != ITEM_TOOLTIP_VERSION {
+        return .Err(.BadVersion)
+    }
+    let rem: u64 = layout.total - ext_off - ITEM_TOOLTIP_HEADER_BYTES
+    let es: u64 = STRIDE_ITEM_TOOLTIP_ENTRY.to_u64()
+    let ls: u64 = STRIDE_ITEM_TOOLTIP_LINE.to_u64()
+    if entry_count > layout.tab_cnt[TBL_ITEM]
+        || line_count > ITEM_TOOLTIP_MAX_TOTAL
+        || entry_count > rem / es
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    let entries_bytes: u64 = entry_count * es
+    if line_count > (rem - entries_bytes) / ls {
+        return .Err(.TableOutOfBounds)
+    }
+    let mttp_len: u64 = ITEM_TOOLTIP_HEADER_BYTES + entries_bytes + line_count * ls
+    .Ok(MttpSpan {
+        present: true
+        off: ext_off
+        len: mttp_len
+        entry_count: entry_count
+        line_count: line_count
+    })
+}
+
 priv fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
     a0 < b1 && b0 < a1
 }
@@ -3100,6 +3452,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
     let has_mcst: bool = (layout.flags & CONTENT_FLAG_CUSTOM_STATS) != 0u32
     let has_mitx: bool = (layout.flags & CONTENT_FLAG_ITEM_EXTRAS) != 0u32
     let has_mitd: bool = (layout.flags & CONTENT_FLAG_ITEM_DISPLAY) != 0u32
+    let has_mttp: bool = (layout.flags & CONTENT_FLAG_ITEM_TOOLTIPS) != 0u32
     let mshp_off: u64 = 0u64
     let mshp_end: u64 = 0u64
     let mshp: TableSpan = empty_span()
@@ -3283,6 +3636,41 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             return .Err(.TableOutOfBounds)
         }
     }
+    let mttp: MttpSpan = MttpSpan { present: false, off: 0u64, len: 0u64, entry_count: 0u64, line_count: 0u64 }
+    if has_mttp {
+        match validate_mttp_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { mttp = value },
+        }
+        let mttp_end: u64 = mttp.off + mttp.len
+        if has_mshp && ranges_overlap(mshp_off, mshp_end, mttp.off, mttp_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, mttp.off, mttp_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mbsp.present && ranges_overlap(mbsp.off, mbsp.off + mbsp.len, mttp.off, mttp_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if has_mblb && ranges_overlap(mblb_off, mblb_end, mttp.off, mttp_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mset.present && ranges_overlap(mset.off, mset.off + mset.len, mttp.off, mttp_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if has_mitm && ranges_overlap(mitm_off, mitm_end, mttp.off, mttp_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if has_mcst && ranges_overlap(mcst_off, mcst_end, mttp.off, mttp_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mitx.present && ranges_overlap(mitx.off, mitx.off + mitx.len, mttp.off, mttp_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mitd.present && ranges_overlap(mitd.off, mitd.off + mitd.len, mttp.off, mttp_end) {
+            return .Err(.TableOutOfBounds)
+        }
+    }
     .Ok(TrailingSpans {
         has_mshp: has_mshp
         mshp_off: mshp_off
@@ -3305,6 +3693,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
         mcst: mcst
         mitx: mitx
         mitd: mitd
+        mttp: mttp
     })
 }
 
@@ -3469,6 +3858,77 @@ priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans
             .Err { error } => return .Err(error),
             .Ok { value } => { let _ = value },
         }
+    }
+    if tr.mttp.present {
+        match validate_mttp_body(raw, layout, tr.mttp) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_mttp_body(raw: [u8], layout: DirLayout, span: MttpSpan) -> Result<(), ContentError> {
+    let item_count: u64 = layout.tab_cnt[TBL_ITEM]
+    let entries_off: u64 = span.off + ITEM_TOOLTIP_HEADER_BYTES
+    let es: u64 = STRIDE_ITEM_TOOLTIP_ENTRY.to_u64()
+    let prev_item: u64 = 0u64
+    let next_line: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.entry_count {
+        let rec: u64 = entries_off + i * es
+        let cur_item: u64 = wire.get_u32_le(raw, rec).to_u64()
+        if cur_item >= item_count || (i > 0u64 && cur_item <= prev_item) {
+            return .Err(.TableOutOfBounds)
+        }
+        let l_start: u64 = wire.get_u16_le(raw, rec + 4u64).to_u64()
+        let l_cnt: u64 = raw[rec + 6u64].to_u64()
+        let rsvd: u8 = raw[rec + 7u64]
+        if rsvd != 0u8 {
+            return .Err(.MalformedPacket)
+        }
+        if l_cnt == 0u64 || l_cnt > MAX_ITEM_TOOLTIP_LINES {
+            return .Err(.TableOutOfBounds)
+        }
+        if l_start != next_line || l_cnt > span.line_count - next_line {
+            return .Err(.TableOutOfBounds)
+        }
+        next_line += l_cnt
+        prev_item = cur_item
+        i += 1u64
+    }
+    if next_line != span.line_count {
+        return .Err(.TableOutOfBounds)
+    }
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let lines_off: u64 = entries_off + span.entry_count * es
+    let ls: u64 = STRIDE_ITEM_TOOLTIP_LINE.to_u64()
+    let li: u64 = 0u64
+    while li < span.line_count {
+        let at: u64 = lines_off + li * ls
+        let koff: u64 = wire.get_u32_le(raw, at).to_u64()
+        let klen: u64 = wire.get_u32_le(raw, at + 4u64).to_u64()
+        if klen == 0u64 || klen > MAX_ITEM_TOOLTIP_KEY_BYTES {
+            return .Err(.MalformedPacket)
+        }
+        match check_pool_span(raw, po, pl, koff, klen) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+        if !item_tooltip_key_valid(raw[(po + koff)..(po + koff + klen)]) {
+            return .Err(.MalformedPacket)
+        }
+        let color_rgb: u32 = wire.get_u32_le(raw, at + 8u64)
+        let flags: u8 = raw[at + 12u64]
+        if color_rgb > ITEM_TOOLTIP_COLOR_MAX
+            || (flags & (ITEM_TOOLTIP_FLAG_MASK ^ 0xFFu8)) != 0u8
+            || raw[at + 13u64] != 0u8
+            || wire.get_u16_le(raw, at + 14u64) != 0u16
+        {
+            return .Err(.MalformedPacket)
+        }
+        li += 1u64
     }
     .Ok(())
 }
@@ -3801,6 +4261,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         custom_stats: trailing.mcst
         item_extras: trailing.mitx
         item_display: trailing.mitd
+        item_tooltips: trailing.mttp
     }
 }
 
@@ -5035,5 +5496,83 @@ pub fn ContentPackView.custom_stat_at(v: ContentPackView, raw: [u8], idx: u32) -
         name_off: wire.get_u32_le(raw, at + 8u64),
         name_len: wire.get_u32_le(raw, at + 12u64),
         formatter: raw[at + 16u64],
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup_mttp_entry(raw: [u8], span: MttpSpan, item_idx: u32) -> Option<ItemTooltipSpan> {
+    let entries_off: u64 = span.off + ITEM_TOOLTIP_HEADER_BYTES
+    let stride: u64 = STRIDE_ITEM_TOOLTIP_ENTRY.to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = span.entry_count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let rec: u64 = entries_off + mid * stride
+        let cur: u32 = wire.get_u32_le(raw, rec)
+        if cur < item_idx {
+            lo = mid + 1u64
+        } else if cur > item_idx {
+            hi = mid
+        } else {
+            return .Some(ItemTooltipSpan {
+                line_start: wire.get_u16_le(raw, rec + 4u64)
+                line_count: raw[rec + 6u64]
+            })
+        }
+    }
+    .None
+}
+
+/// Returns the number of items with static tooltip entries in this view's optional trailing `MTTP` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_tooltip_entry_count(v: ContentPackView) -> u32 {
+    if !v.item_tooltips.present { 0u32 } else { v.item_tooltips.entry_count.to_u32() }
+}
+
+/// Looks up the static tooltip span for sorted `TBL_ITEM` index `item_idx` in `O(log N)` with zero
+/// heap allocations, or `.None` when the item declares no static tooltip lines.
+///
+/// `raw` must be the blob `v` was opened from.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_tooltips(
+    v: ContentPackView,
+    raw: [u8],
+    item_idx: u32,
+) -> Option<ItemTooltipSpan> {
+    if !v.item_tooltips.present || raw.len() < v.total_bytes {
+        return .None
+    }
+    lookup_mttp_entry(raw, v.item_tooltips, item_idx)
+}
+
+/// Decodes the `index`-th `ItemTooltipLine` of `span` in `O(1)` with zero heap allocations, or
+/// `.None` when out of range.
+///
+/// `raw` must be the blob `v` was opened from.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_tooltip_at(
+    v: ContentPackView,
+    raw: [u8],
+    span: ItemTooltipSpan,
+    index: u8,
+) -> Option<ItemTooltipLine> {
+    if !v.item_tooltips.present || raw.len() < v.total_bytes || index >= span.line_count {
+        return .None
+    }
+    let idx: u64 = span.line_start.to_u64() + index.to_u64()
+    if idx >= v.item_tooltips.line_count {
+        return .None
+    }
+    let lines_off: u64 = v.item_tooltips.off + ITEM_TOOLTIP_HEADER_BYTES
+        + v.item_tooltips.entry_count * STRIDE_ITEM_TOOLTIP_ENTRY.to_u64()
+    let at: u64 = lines_off + idx * STRIDE_ITEM_TOOLTIP_LINE.to_u64()
+    if at + STRIDE_ITEM_TOOLTIP_LINE.to_u64() > raw.len() {
+        return .None
+    }
+    .Some(ItemTooltipLine {
+        key_off: wire.get_u32_le(raw, at)
+        key_len: wire.get_u32_le(raw, at + 4u64)
+        color_rgb: wire.get_u32_le(raw, at + 8u64)
+        flags: raw[at + 12u64]
     })
 }

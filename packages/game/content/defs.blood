@@ -497,6 +497,47 @@ pub struct ItemMetaEntry {
     pub equip_sound_len: u32
 }
 
+/// One static, translatable item tooltip line stored in the optional trailing `MTTP` v1 table.
+///
+/// Rendered on the client via `Component.translatable(key)` without modifying `minecraft:lore`,
+/// so items with static tooltips still stack with freshly crafted stacks.
+@derive(Copy, Eq)
+pub struct ItemTooltipLine {
+    /// String-pool byte offset of the UTF-8 translation key.
+    pub key_off: u32
+    /// String-pool byte length of the UTF-8 translation key (`1..=MAX_ITEM_TOOLTIP_KEY_BYTES`).
+    pub key_len: u32
+    /// 24-bit RGB color (`0x00RRGGBB`); `0` without `ITEM_TOOLTIP_FLAG_HAS_COLOR` uses vanilla gray.
+    pub color_rgb: u32
+    /// Style bitmask (`ITEM_TOOLTIP_FLAG_*`).
+    pub flags: u8
+}
+
+/// Returns `true` when `key` is a valid non-empty UTF-8 static tooltip translation key of at most
+/// `MAX_ITEM_TOOLTIP_KEY_BYTES` bytes with no ISO control characters (`U+0000..U+001F`, `U+007F..U+009F`).
+@budget(max_heap_allocs: 0)
+pub fn item_tooltip_key_valid(key: [u8]) -> bool {
+    let n: u64 = key.len()
+    if n == 0u64 || n > MAX_ITEM_TOOLTIP_KEY_BYTES || !std.bytes.is_valid_utf8(key) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = key[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+        if b == 0xC2u8 && i + 1u64 < n {
+            let b1: u8 = key[i + 1u64]
+            if b1 >= 0x80u8 && b1 <= 0x9Fu8 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
 /// Optional vanilla Minecraft block behaviour class backing a `BlockDef`.
 ///
 /// Stored in the additive trailing `MBLB` subtable of `MCNT` v1 so existing `BlockDef`

@@ -6410,6 +6410,46 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn hovered_tooltip() -> Option<HoveredTooltip> {
+        std.sync.Shared.with_mutex<SimState, Option<HoveredTooltip>>(s, |mut st: SimState| -> Option<HoveredTooltip> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return .None
+            }
+            st.hud.hovered_tooltip
+        })
+    }
+    fn add_tooltip_line(text: str, color_rgb: u32, flags: u32) -> bool {
+        let raw: [u8] = text
+        if !tooltip_line_valid(raw, color_rgb, flags) {
+            return false
+        }
+        let owned: str = text.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return false
+            }
+            let .Some(t) = st.hud.hovered_tooltip else {
+                return false
+            }
+            if t.seq == 0u64 {
+                return false
+            }
+            let n: u64 = owned.len()
+            if st.hud.tooltip_lines.len() >= TOOLTIP_MAX_LINES.to_u64()
+                || st.hud.tooltip_line_bytes > TOOLTIP_MAX_TOTAL_BYTES.to_u64()
+                || n > TOOLTIP_MAX_TOTAL_BYTES.to_u64() - st.hud.tooltip_line_bytes
+            {
+                return false
+            }
+            st.hud.tooltip_lines.push(SimTooltipLine {
+                text: move owned
+                color_rgb: color_rgb
+                flags: flags
+            })
+            st.hud.tooltip_line_bytes += n
+            true
+        })
+    }
     fn close_screen(_player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.gui_screen_open = false
@@ -8257,6 +8297,67 @@ pub fn sim_clear_player_tab(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     })
 }
 
+/// Sets the simulated active hovered item tooltip target returned by `Ui.hovered_tooltip` on `s`.
+/// Clears previously queued `tooltip_lines` when `target.seq` changes. Returns `false` if `target`
+/// is invalid (`seq == 0`, `item_hash == 0`, `count == 0`, `slot < -1`, or unknown `flags`).
+pub fn sim_set_hovered_tooltip(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    target: HoveredTooltip,
+) -> bool {
+    if target.seq == 0u64
+        || target.item_hash == 0u64
+        || target.count == 0u32
+        || target.slot < -1i32
+        || (target.flags & (~TOOLTIP_CTX_FLAG_MASK)) != 0u32
+    {
+        return false
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let prev_seq: u64 = if st.hud.hovered_tooltip is .Some(p) { p.seq } else { 0u64 }
+        if prev_seq != target.seq {
+            st.hud.tooltip_lines.clear()
+            st.hud.tooltip_line_bytes = 0u64
+        }
+        st.hud.hovered_tooltip = .Some(target)
+    })
+    true
+}
+
+/// Clears the simulated hovered item tooltip target and any queued tooltip lines on `s`.
+pub fn sim_clear_hovered_tooltip(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud.hovered_tooltip = .None
+        st.hud.tooltip_lines.clear()
+        st.hud.tooltip_line_bytes = 0u64
+    })
+}
+
+/// Clears simulated dynamic tooltip lines queued for the current frame while keeping the hovered target.
+pub fn sim_clear_tooltip_lines(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud.tooltip_lines.clear()
+        st.hud.tooltip_line_bytes = 0u64
+    })
+}
+
+/// Returns a cloned copy of the dynamic tooltip lines queued via `Ui.add_tooltip_line` in the current frame.
+pub fn sim_tooltip_lines(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimTooltipLine> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimTooltipLine>>(s, |mut st: SimState| -> Vec<SimTooltipLine> {
+        let n: u64 = st.hud.tooltip_lines.len()
+        let out: Vec<SimTooltipLine> = Vec.with_capacity<SimTooltipLine>(n)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(SimTooltipLine {
+                text: st.hud.tooltip_lines[i].text.clone()
+                color_rgb: st.hud.tooltip_lines[i].color_rgb
+                flags: st.hud.tooltip_lines[i].flags
+            })
+            i += 1u64
+        }
+        out
+    })
+}
+
 /// Clears simulated client messages, boss bars, sidebar lines, and the player tab list on `s` (as on disconnect),
 /// keeping `next_msg_seq` monotonically increasing so existing mod cursors stay valid.
 pub fn sim_clear_client_hud(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
@@ -8269,6 +8370,9 @@ pub fn sim_clear_client_hud(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.hud.player_tab.clear()
         st.hud.player_tab_header.clear()
         st.hud.player_tab_footer.clear()
+        st.hud.hovered_tooltip = .None
+        st.hud.tooltip_lines.clear()
+        st.hud.tooltip_line_bytes = 0u64
         st.hud.server_address.clear()
         st.hud.sign_editor = .None
         st.hud.book_editor_open = false

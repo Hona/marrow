@@ -665,7 +665,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 359u32
+        assert total_ops == 361u32
 
         // Contiguous Core opcodes through OP_CORE_TERRAIN_PREVIEW_CONFIG (0x0017) and bounds check at 0x0018.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -706,7 +706,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_SPREAD) == au_bit
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, 0x0D07u32) == 0u64
 
-        // Contiguous Ui opcodes through OP_UI_ADD_CLIENT_MESSAGE (0x0549) and bounds check at 0x054A.
+        // Contiguous Ui opcodes through OP_UI_ADD_TOOLTIP_LINE (0x054B) and bounds check at 0x054C.
         let ui_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_UI)
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CLIENT_MESSAGE_NEXT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOSS_BAR) == ui_bit
@@ -737,7 +737,9 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SET_HUD_INSET) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_PLAY_CLIENT_SOUND) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_ADD_CLIENT_MESSAGE) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x054Au32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_HOVERED_TOOLTIP) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_ADD_TOOLTIP_LINE) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x054Cu32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_TERRAIN_PREVIEW_INFO (0x073C) and bounds check at 0x073D.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -14106,6 +14108,229 @@ test "player_tab_mirror_and_vtable" {
 @budget(max_heap_allocs: 0)
 priv fn lt_tab_reapply_no_alloc(mut st: HudMirrorState, rec: [u8]) -> bool {
     rt_hud_apply_record(mut st, rec)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_tooltip_pack_empty_no_alloc(mut st: HudMirrorState, mut out: Vec<u8>) {
+    rt_tooltip_lines_pack_and_clear(mut st, mut out)
+}
+
+test "issue_480_tooltip_mirror_vtable_and_query" {
+    provide { sys.SysC, RtC } {
+        let hm_cap: u64 = 16384u64
+        let hm_len: u64 = dual_ring_total_bytes(hm_cap)
+        let hm_addr: u64 = RtC.mrt_alloc_zero(hm_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert hm_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(hm_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(hm_addr, hm_cap)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = f_addr
+        b0.config.insert(CFG_HUD_MIRROR_RING.clone(), "${hm_addr}:${hm_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+        let slot_a: u32 = 21u32
+        let slot_b: u32 = 22u32
+        let slot_c: u32 = 23u32
+        let slot_nocap: u32 = 24u32
+        let slot_iw: u32 = 25u32
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+        RtC.mrt_slot_caps_set(slot_a, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_c, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_iw, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT_WRITE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_c, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_iw, 0u64, 0u32)
+        }
+        let ctx_a: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_a, granted_caps: caps,
+        }
+        let ctx_b: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_b, granted_caps: caps,
+        }
+        let ctx_c: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_c, granted_caps: caps,
+        }
+
+        // 1. Denied without .Hud (including .InputWrite-only), bad arg length, and undersized reply.
+        let req0: [u8; 0] = []
+        let req4: [u8; 4] = [0u8; 4]
+        let req12: [u8; 12] = [0u8; 12]
+        let out64: [u8; 64] = [0u8; 64]
+        let out48: [u8; 48] = [0u8; 48]
+        let out0: [u8; 0] = []
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_nocap, marrow.OP_UI_HOVERED_TOOLTIP, req0, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_nocap, marrow.OP_UI_ADD_TOOLTIP_LINE, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_iw, marrow.OP_UI_HOVERED_TOOLTIP, req0, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_iw, marrow.OP_UI_ADD_TOOLTIP_LINE, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_HOVERED_TOOLTIP, req4, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_HOVERED_TOOLTIP, req0, mut out48) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_ADD_TOOLTIP_LINE, req4, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_ADD_TOOLTIP_LINE, req12, mut out0) == abi_vtable.SVC_ERR_TOO_SMALL
+        let bad_len_req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut bad_len_req, 8u64, 5u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_ADD_TOOLTIP_LINE, bad_len_req, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // 2. Publish MHD1_OP_TOOLTIP_TARGET (plus malformed records that must be ignored).
+        let target: marrow.HoveredTooltip = marrow.HoveredTooltip {
+            seq: 11u64
+            item_hash: prim.id_hash_full("minecraft:apple")
+            ns_hash: prim.id_hash_full("minecraft")
+            count: 5u32
+            damage: 0u32
+            max_damage: 0u32
+            meta_id: 0u32
+            slot: 2i32
+            flags: marrow.TOOLTIP_CTX_SHIFT | marrow.TOOLTIP_CTX_ADVANCED
+        }
+        let rec: [u8; 56] = [0u8; 56]
+        wire.put_u32_le(mut rec, 0u64, MHD1_MAGIC)
+        wire.put_u32_le(mut rec, 4u64, MHD1_OP_TOOLTIP_TARGET)
+        assert marrow.encode_hovered_tooltip(mut rec[8u64..56u64], target)
+        assert dual_ring_push(hm_addr, rec)
+        let bad_rec: [u8; 56] = rec
+        wire.put_u32_le(mut bad_rec, 52u64, 0x80u32)
+        assert dual_ring_push(hm_addr, bad_rec)
+        let bad_clr: [u8; 56] = [0u8; 56]
+        wire.put_u32_le(mut bad_clr, 0u64, MHD1_MAGIC)
+        wire.put_u32_le(mut bad_clr, 4u64, MHD1_OP_TOOLTIP_TARGET)
+        wire.put_u32_le(mut bad_clr, 32u64, 1u32) // non-zero count on seq=0 clear
+        assert dual_ring_push(hm_addr, bad_clr)
+
+        // 3. Multi-mod accumulation through BmodUiLayer, 256-byte boundary (> SVC_IN_STACK_BYTES), and 257-byte reject.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx_a) } {
+                assert marrow.Ui.hovered_tooltip() == .Some(target)
+                assert marrow.tooltip_line_colored("Nutrition: +4", 0xFFAA00u32)
+            }
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx_b) } {
+                assert marrow.tooltip_key("tooltip.jei.mod_name")
+                assert marrow.Ui.add_tooltip_line("", 0u32, 0u32)
+            }
+        }
+        // Raw 256-byte line (268-byte request > 256-byte stack fast path) succeeds; 257-byte line returns false.
+        let req268: [u8; 268] = [0x61u8; 268]
+        wire.put_u32_le(mut req268, 0u64, 0u32)
+        wire.put_u32_le(mut req268, 4u64, 0u32)
+        wire.put_u32_le(mut req268, 8u64, 256u32)
+        let out1: [u8; 1] = [0u8; 1]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_ADD_TOOLTIP_LINE, req268, mut out1) == 1i32
+        assert out1[0u64] == 1u8
+        let req269: [u8; 269] = [0x61u8; 269]
+        wire.put_u32_le(mut req269, 0u64, 0u32)
+        wire.put_u32_le(mut req269, 4u64, 0u32)
+        wire.put_u32_le(mut req269, 8u64, 257u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_ADD_TOOLTIP_LINE, req269, mut out1) == 1i32
+        assert out1[0u64] == 0u8
+        // Raw invalid UTF-8 and control byte return false.
+        let bad_utf: [u8; 13] = [0u8; 13]
+        wire.put_u32_le(mut bad_utf, 8u64, 1u32)
+        bad_utf[12u64] = 0xFFu8
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_ADD_TOOLTIP_LINE, bad_utf, mut out1) == 1i32
+        assert out1[0u64] == 0u8
+
+        // 4. Dropping slot_a compacts slot_b's lines cleanly; packing produces valid MTL1 and clears queue.
+        let packed: Vec<u8> = Vec.new<u8>()
+        let b_pk: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_tooltip_drop_slot(mut b_pk, slot_a) == 2u32
+        assert b_pk.hud.tooltip_lines.len() == 2u64
+        rt_tooltip_lines_pack_and_clear(mut b_pk.hud, mut packed)
+        assert b_pk.hud.tooltip_lines.len() == 0u64 && b_pk.hud.tooltip_line_live_bytes == 0u64
+        rt_slot_put<HostBridge>(bh, move b_pk)
+        let key_len: u64 = 20u64 // "tooltip.jei.mod_name"
+        assert packed.len() == MTL1_HEADER_BYTES + 2u64 * MTL1_LINE_HEADER_BYTES + key_len
+        assert wire.get_u32_le(packed.view_of(), 0u64) == MTL1_MAGIC
+        assert wire.get_u32_le(packed.view_of(), 4u64) == 2u32
+        assert wire.get_u64_le(packed.view_of(), 8u64) == 11u64
+        assert wire.get_u32_le(packed.view_of(), 20u64) == marrow.TOOLTIP_LINE_TRANSLATABLE
+        assert wire.get_u32_le(packed.view_of(), 24u64) == key_len.to_u32()
+        assert std.bytes.eq(packed.view_of()[28u64..(28u64 + key_len)], "tooltip.jei.mod_name")
+        assert wire.get_u32_le(packed.view_of(), 28u64 + key_len + 8u64) == 0u32
+
+        // 5. Per-mod cap (16) and total cap (32) across 3 mods.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx_a) } {
+                let i: u32 = 0u32
+                while i < marrow.TOOLTIP_MAX_LINES_PER_MOD {
+                    assert marrow.tooltip_line("a")
+                    i += 1u32
+                }
+                assert !marrow.tooltip_line("a-over")
+            }
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx_b) } {
+                let i: u32 = 0u32
+                while i < marrow.TOOLTIP_MAX_LINES_PER_MOD {
+                    assert marrow.tooltip_line("b")
+                    i += 1u32
+                }
+                assert !marrow.tooltip_line("b-over")
+            }
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx_c) } {
+                assert !marrow.tooltip_line("c-total-full")
+            }
+        }
+
+        // 6. Total UTF-8 byte cap (4096 = 16 * 256).
+        let b_cl: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_hud_clear_tooltip_lines(mut b_cl.hud)
+        let big256: Vec<u8> = Vec.filled<u8>(256u64, 0x7Au8)
+        let bi: u32 = 0u32
+        while bi < 16u32 {
+            assert rt_tooltip_add_line(mut b_cl.hud, slot_a, 0u32, 0u32, big256.view_of())
+            bi += 1u32
+        }
+        assert !rt_tooltip_add_line(mut b_cl.hud, slot_b, 0u32, 0u32, "x")
+        rt_hud_clear_tooltip_lines(mut b_cl.hud)
+        // Empty pack is zero-alloc.
+        let empty_out: Vec<u8> = Vec.new<u8>()
+        lt_tooltip_pack_empty_no_alloc(mut b_cl.hud, mut empty_out)
+        assert empty_out.len() == 0u64
+        rt_slot_put<HostBridge>(bh, move b_cl)
+
+        // 7. Dedicated server returns .None / false; .Server hook returns SVC_ERR_DENIED (including >256 B req).
+        raw_write_u32(f_addr + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx_a) } {
+                assert marrow.Ui.hovered_tooltip() is .None
+                assert !marrow.tooltip_line("srv")
+            }
+        }
+        raw_write_u32(f_addr + wire.HF_HOST_FLAGS, 0u32)
+        let b_sh: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_sh.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b_sh)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_HOVERED_TOOLTIP, req0, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_ADD_TOOLTIP_LINE, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_ADD_TOOLTIP_LINE, req268, mut out1) == abi_vtable.SVC_ERR_DENIED
+        let b_ch: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_ch.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move b_ch)
+
+        // 8. Clear sentinel (seq=0, slot=-1) clears target and pending lines.
+        let clr56: [u8; 56] = [0u8; 56]
+        wire.put_u32_le(mut clr56, 0u64, MHD1_MAGIC)
+        wire.put_u32_le(mut clr56, 4u64, MHD1_OP_TOOLTIP_TARGET)
+        wire.put_i32_le(mut clr56, 48u64, -1i32)
+        assert dual_ring_push(hm_addr, clr56)
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx_a) } {
+                assert marrow.Ui.hovered_tooltip() is .None
+                assert !marrow.tooltip_line("after-clear")
+            }
+        }
+    }
 }
 
 test "issue_255_player_and_menu_item_details_rings_and_vtable" {

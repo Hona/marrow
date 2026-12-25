@@ -25,6 +25,18 @@ pub const MHD1_OP_SCREEN_EDITOR: u32 = 5u32
 pub const MHD1_OP_PLAYER_TAB: u32 = 6u32
 /// `MHD1` opcode: replace the player tab header and footer (`16 + header_len + footer_len B`).
 pub const MHD1_OP_PLAYER_TAB_TEXT: u32 = 7u32
+/// `MHD1` opcode: replace or clear the active hovered item tooltip target (`56 B`; `seq == 0` clears).
+pub const MHD1_OP_TOOLTIP_TARGET: u32 = 8u32
+/// Exact byte size of one `MHD1_OP_TOOLTIP_TARGET` record (`8 + 48` bytes).
+pub const MHD1_TOOLTIP_TARGET_BYTES: u64 = 56u64
+/// Four-byte little-endian magic `"MTL1"` (`0x314C544D`) for packed `QUERY_TOOLTIP_LINES` payloads.
+pub const MTL1_MAGIC: u32 = 0x314C_544Du32
+/// Fixed header byte size of one `MTL1` payload (`magic: u32, line_count: u32, target_seq: u64`).
+pub const MTL1_HEADER_BYTES: u64 = 16u64
+/// Fixed per-line header byte size inside an `MTL1` payload (`color_rgb: u32, flags: u32, text_len: u32`).
+pub const MTL1_LINE_HEADER_BYTES: u64 = 12u64
+/// Maximum byte size of one `MTL1` payload (`16 + 32 * 12 + 4096` = `4496`).
+pub const MTL1_MAX_BYTES: u64 = 4496u64
 /// Exact byte size of one `MHD1_OP_SCREEN_EDITOR` record.
 pub const MHD1_SCREEN_EDITOR_BYTES: u64 = 32u64
 /// `ScreenEditorState.kind`: no vanilla sign or book editor screen is open.
@@ -164,6 +176,21 @@ pub struct PendingScreenText {
     pub text_len: u32
 }
 
+/// One validated, mod-slot-tagged dynamic tooltip line queued via `Ui.add_tooltip_line` for the current frame.
+@derive(Copy, Eq)
+pub struct HudTooltipLine {
+    /// Owning dynamic mod slot (`0..MAX_MOD_SLOTS`).
+    pub mod_slot: u32
+    /// 24-bit RGB color (`0x00RRGGBB`); `0` without `TOOLTIP_LINE_HAS_COLOR` uses vanilla gray.
+    pub color_rgb: u32
+    /// Bitmask of `marrow.TOOLTIP_LINE_*` flags.
+    pub flags: u32
+    /// Byte offset into `HudMirrorState.tooltip_line_bytes`.
+    pub text_off: u32
+    /// Valid UTF-8 payload byte length (`0..=marrow.TOOLTIP_MAX_LINE_BYTES`).
+    pub text_len: u32
+}
+
 /// Mirrored client HUD read state (bounded message ring, boss bars, sidebar lines, and vanilla text editor state).
 pub struct HudMirrorState {
     /// Circular backing buffer of retained client messages (capped at `marrow.CLIENT_MESSAGE_RING_CAP`).
@@ -196,6 +223,14 @@ pub struct HudMirrorState {
     pub pending_text_live_bytes: u64
     /// Set when `MHD1_OP_CLEAR` is applied so `rt_drain_hud_mirror_if_bound` resets per-slot HUD controls.
     pub saw_clear: bool
+    /// Currently mirrored hovered item tooltip target (`MHD1_OP_TOOLTIP_TARGET`).
+    pub tooltip_target: Option<marrow.HoveredTooltip>
+    /// Dynamic tooltip lines queued via `Ui.add_tooltip_line` in the active `HOOK_HUD_2D` frame.
+    pub tooltip_lines: Vec<HudTooltipLine>
+    /// Flat UTF-8 payload storage referenced by `tooltip_lines` (capacity reused across frames).
+    pub tooltip_line_bytes: Vec<u8>
+    /// Sum of `text_len` across live `tooltip_lines` (capped at `marrow.TOOLTIP_MAX_TOTAL_BYTES`).
+    pub tooltip_line_live_bytes: u64
 }
 
 /// Bounded circular ring of mirrored `marrow.BlockChange` records (capped at `marrow.BLOCK_CHANGE_RING_CAP`).
@@ -226,6 +261,10 @@ pub fn rt_hud_state_new() -> HudMirrorState {
         pending_text_bytes: Vec.new<u8>(),
         pending_text_live_bytes: 0u64,
         saw_clear: false,
+        tooltip_target: .None,
+        tooltip_lines: Vec.new<HudTooltipLine>(),
+        tooltip_line_bytes: Vec.new<u8>(),
+        tooltip_line_live_bytes: 0u64,
     }
 }
 
@@ -249,6 +288,7 @@ pub fn rt_hud_clear_local(mut b: HostBridge) {
     b.hud.server_address.clear()
     b.hud.editor = rt_screen_editor_none()
     rt_hud_clear_pending_text(mut b.hud)
+    rt_hud_clear_tooltip_all(mut b.hud)
 }
 
 @budget(max_heap_allocs: 0)
@@ -264,6 +304,170 @@ priv fn rt_hud_clear_pending_text(mut st: HudMirrorState) {
     st.pending_text.clear()
     st.pending_text_bytes.clear()
     st.pending_text_live_bytes = 0u64
+}
+
+/// Clears dynamic tooltip lines queued for the current frame while preserving `tooltip_target`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_clear_tooltip_lines(mut st: HudMirrorState) {
+    st.tooltip_lines.clear()
+    st.tooltip_line_bytes.clear()
+    st.tooltip_line_live_bytes = 0u64
+}
+
+/// Clears the mirrored hovered tooltip target and any queued dynamic tooltip lines.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_clear_tooltip_all(mut st: HudMirrorState) {
+    st.tooltip_target = .None
+    rt_hud_clear_tooltip_lines(mut st)
+}
+
+/// Appends one validated dynamic tooltip line owned by `mod_slot` for the active `tooltip_target`.
+///
+/// Enforces `TOOLTIP_MAX_LINES`, `TOOLTIP_MAX_LINES_PER_MOD`, `TOOLTIP_MAX_LINE_BYTES`, and
+/// `TOOLTIP_MAX_TOTAL_BYTES`, returning `false` without mutating `st` when rejected.
+pub fn rt_tooltip_add_line(
+    mut st: HudMirrorState,
+    mod_slot: u32,
+    color_rgb: u32,
+    flags: u32,
+    text: [u8],
+) -> bool {
+    let .Some(target) = st.tooltip_target else {
+        return false
+    }
+    if target.seq == 0u64 || !marrow.tooltip_line_valid(text, color_rgb, flags) {
+        return false
+    }
+    let count: u64 = st.tooltip_lines.len()
+    let n: u64 = text.len()
+    let max_total: u64 = marrow.TOOLTIP_MAX_TOTAL_BYTES.to_u64()
+    if count >= marrow.TOOLTIP_MAX_LINES.to_u64()
+        || st.tooltip_line_live_bytes > max_total
+        || n > max_total - st.tooltip_line_live_bytes
+    {
+        return false
+    }
+    let own: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        if st.tooltip_lines[i].mod_slot == mod_slot {
+            own += 1u64
+        }
+        i += 1u64
+    }
+    if own >= marrow.TOOLTIP_MAX_LINES_PER_MOD.to_u64() {
+        return false
+    }
+    let off: u64 = st.tooltip_line_bytes.len()
+    if n > max_total - off {
+        return false
+    }
+    let bi: u64 = 0u64
+    while bi < n {
+        st.tooltip_line_bytes.push(text[bi])
+        bi += 1u64
+    }
+    st.tooltip_lines.push(HudTooltipLine {
+        mod_slot,
+        color_rgb,
+        flags,
+        text_off: off.to_u32(),
+        text_len: n.to_u32(),
+    })
+    st.tooltip_line_live_bytes += n
+    true
+}
+
+/// Drops any queued dynamic tooltip lines owned by `slot` and compacts the backing UTF-8 buffer.
+pub fn rt_tooltip_drop_slot(mut b: HostBridge, slot: u32) -> u32 {
+    let n: u64 = b.hud.tooltip_lines.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    let dropped: u32 = 0u32
+    let write_idx: u64 = 0u64
+    let write_off: u64 = 0u64
+    let read_idx: u64 = 0u64
+    while read_idx < n {
+        let e: HudTooltipLine = b.hud.tooltip_lines[read_idx]
+        if e.mod_slot == slot {
+            dropped += 1u32
+        } else {
+            let src_off: u64 = e.text_off.to_u64()
+            let len: u64 = e.text_len.to_u64()
+            if src_off != write_off {
+                let k: u64 = 0u64
+                while k < len {
+                    let ch: u8 = b.hud.tooltip_line_bytes[src_off + k]
+                    b.hud.tooltip_line_bytes[write_off + k] = ch
+                    k += 1u64
+                }
+            }
+            let kept: HudTooltipLine = HudTooltipLine {
+                mod_slot: e.mod_slot,
+                color_rgb: e.color_rgb,
+                flags: e.flags,
+                text_off: write_off.to_u32(),
+                text_len: e.text_len,
+            }
+            b.hud.tooltip_lines[write_idx] = kept
+            write_idx += 1u64
+            write_off += len
+        }
+        read_idx += 1u64
+    }
+    if dropped > 0u32 {
+        b.hud.tooltip_lines.truncate(write_idx)
+        b.hud.tooltip_line_bytes.truncate(write_off)
+        b.hud.tooltip_line_live_bytes = write_off
+    }
+    dropped
+}
+
+/// Packs `st.tooltip_lines` into `out` as an `MTL1` payload for `QUERY_TOOLTIP_LINES` and clears
+/// the per-frame queue. Leaves `out` empty (zero heap allocations) when no lines are queued or no
+/// tooltip target is active.
+pub fn rt_tooltip_lines_pack_and_clear(mut st: HudMirrorState, mut out: Vec<u8>) {
+    out.clear()
+    let count: u64 = st.tooltip_lines.len()
+    if count == 0u64 {
+        if st.tooltip_line_bytes.len() > 0u64 || st.tooltip_line_live_bytes > 0u64 {
+            rt_hud_clear_tooltip_lines(mut st)
+        }
+        return
+    }
+    let .Some(target) = st.tooltip_target else {
+        rt_hud_clear_tooltip_lines(mut st)
+        return
+    }
+    if target.seq == 0u64 || count > marrow.TOOLTIP_MAX_LINES.to_u64() {
+        rt_hud_clear_tooltip_lines(mut st)
+        return
+    }
+    let need: u64 = MTL1_HEADER_BYTES + count * MTL1_LINE_HEADER_BYTES + st.tooltip_line_live_bytes
+    if need > MTL1_MAX_BYTES {
+        rt_hud_clear_tooltip_lines(mut st)
+        return
+    }
+    prim.push_u32_le(mut out, MTL1_MAGIC)
+    prim.push_u32_le(mut out, count.to_u32())
+    prim.push_u64_le(mut out, target.seq)
+    let i: u64 = 0u64
+    while i < count {
+        let e: HudTooltipLine = st.tooltip_lines[i]
+        prim.push_u32_le(mut out, e.color_rgb)
+        prim.push_u32_le(mut out, e.flags)
+        prim.push_u32_le(mut out, e.text_len)
+        let off: u64 = e.text_off.to_u64()
+        let len: u64 = e.text_len.to_u64()
+        let k: u64 = 0u64
+        while k < len {
+            out.push(st.tooltip_line_bytes[off + k])
+            k += 1u64
+        }
+        i += 1u64
+    }
+    rt_hud_clear_tooltip_lines(mut st)
 }
 
 /// Clears all queued `InputWrite` sign/book editor actions on `b` without altering `b.hud.editor`.
@@ -763,6 +967,7 @@ pub fn rt_hud_apply_record(mut st: HudMirrorState, src: [u8]) -> bool {
         st.editor = rt_screen_editor_none()
         rt_hud_clear_pending_text(mut st)
         st.saw_clear = true
+        rt_hud_clear_tooltip_all(mut st)
         return true
     }
     if op == MHD1_OP_MESSAGE {
@@ -1047,6 +1252,39 @@ pub fn rt_hud_apply_record(mut st: HudMirrorState, src: [u8]) -> bool {
             y,
             z,
         }
+        return true
+    }
+    if op == MHD1_OP_TOOLTIP_TARGET {
+        if src.len() != MHD1_TOOLTIP_TARGET_BYTES {
+            return false
+        }
+        let seq: u64 = wire.get_u64_le(src, 8u64)
+        if seq == 0u64 {
+            // Clear sentinel: all remaining payload fields must be zero (slot is 0 or -1).
+            let ih: u64 = wire.get_u64_le(src, 16u64)
+            let nh: u64 = wire.get_u64_le(src, 24u64)
+            let cnt: u32 = wire.get_u32_le(src, 32u64)
+            let dmg: u32 = wire.get_u32_le(src, 36u64)
+            let mdmg: u32 = wire.get_u32_le(src, 40u64)
+            let mid: u32 = wire.get_u32_le(src, 44u64)
+            let sl: i32 = wire.get_i32_le(src, 48u64)
+            let fl: u32 = wire.get_u32_le(src, 52u64)
+            if ih != 0u64 || nh != 0u64 || cnt != 0u32 || dmg != 0u32 || mdmg != 0u32
+                || mid != 0u32 || (sl != -1i32 && sl != 0i32) || fl != 0u32
+            {
+                return false
+            }
+            rt_hud_clear_tooltip_all(mut st)
+            return true
+        }
+        let .Some(rec) = marrow.decode_hovered_tooltip(src[8u64..MHD1_TOOLTIP_TARGET_BYTES]) else {
+            return false
+        }
+        let prev_seq: u64 = if st.tooltip_target is .Some(p) { p.seq } else { 0u64 }
+        if prev_seq != rec.seq {
+            rt_hud_clear_tooltip_lines(mut st)
+        }
+        st.tooltip_target = .Some(rec)
         return true
     }
     false

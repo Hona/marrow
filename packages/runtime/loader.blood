@@ -8316,6 +8316,8 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_SET_HUD_INSET
             || op == marrow.OP_UI_PLAY_CLIENT_SOUND
             || op == marrow.OP_UI_ADD_CLIENT_MESSAGE
+            || op == marrow.OP_UI_HOVERED_TOOLTIP
+            || op == marrow.OP_UI_ADD_TOOLTIP_LINE
         {
             if bh == 0u64 {
                 return abi_vtable.SVC_ERR_UNSUPPORTED
@@ -8352,8 +8354,10 @@ priv fn svc_dispatch_decoded(
                 || op == marrow.OP_UI_BOOK_EDITOR
                 || op == marrow.OP_UI_PLAYER_TAB_ENTRY
                 || op == marrow.OP_UI_PLAYER_TAB_TEXT
+                || op == marrow.OP_UI_HOVERED_TOOLTIP
+                || op == marrow.OP_UI_ADD_TOOLTIP_LINE
             {
-                svc_dispatch_ui_hud(bh, op, in_bytes, out_ptr, out_cap)
+                svc_dispatch_ui_hud(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_RECIPES_REVISION
                 || op == marrow.OP_UI_RECIPES
                 || op == marrow.OP_UI_RECIPE_INGREDIENT
@@ -8728,6 +8732,7 @@ priv fn svc_dispatch_ui_recipes(
 
 priv fn svc_dispatch_ui_hud(
     bh: u64,
+    mod_slot: u32,
     op: u32,
     in_bytes: [u8],
     out_ptr: u64,
@@ -8942,6 +8947,53 @@ priv fn svc_dispatch_ui_hud(
         wire.put_u32_le(mut hdr, 0u64, text.len().to_u32())
         wire.put_u32_le(mut hdr, 4u64, copied.to_u32())
         svc_reply_hdr_payload(out_ptr, out_cap, hdr, text[0u64..copied])
+    } else if op == marrow.OP_UI_HOVERED_TOOLTIP {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 49u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        let _s: u32 = rt_sync_hud_mirror_from_bridge(mut b_sl[0u64])
+        let .Some(t) = b_sl[0u64].hud.tooltip_target else {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        let resp: [u8; 49] = [0u8; 49]
+        resp[0u64] = 1u8
+        if !marrow.encode_hovered_tooltip(mut resp[1u64..49u64], t) {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        svc_reply_bytes(out_ptr, out_cap, resp)
+    } else if op == marrow.OP_UI_ADD_TOOLTIP_LINE {
+        if in_bytes.len() < marrow.TOOLTIP_ADD_REQ_HDR_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let color_rgb: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let flags: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let tlen: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        if tlen > in_bytes.len() - marrow.TOOLTIP_ADD_REQ_HDR_BYTES
+            || marrow.TOOLTIP_ADD_REQ_HDR_BYTES + tlen != in_bytes.len()
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let _s: u32 = rt_sync_hud_mirror_from_bridge(mut b_sl[0u64])
+        let text: [u8] = in_bytes[marrow.TOOLTIP_ADD_REQ_HDR_BYTES..(marrow.TOOLTIP_ADD_REQ_HDR_BYTES + tlen)]
+        let ok: bool = rt_tooltip_add_line(mut b_sl[0u64].hud, mod_slot, color_rgb, flags, text)
+        svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -10232,6 +10284,32 @@ priv fn svc_dispatch_with_handles_aux(
             marrow.CHAT_MAX_BYTES
         }
         if decl > max_n {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+    }
+    if svc_id == abi_vtable.SVC_UI && op == marrow.OP_UI_ADD_TOOLTIP_LINE {
+        let hdr: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+        let decl: u64 = wire.get_u32_le(hdr, 8u64).to_u64()
+        if decl > in_len.to_u64() - marrow.TOOLTIP_ADD_REQ_HDR_BYTES
+            || marrow.TOOLTIP_ADD_REQ_HDR_BYTES + decl != in_len.to_u64()
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if bh == 0u64 {
+            return abi_vtable.SVC_ERR_UNSUPPORTED
+        }
+        let b_tt_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_tt_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_tt_bx)
+        let is_srv: bool = b_tt_sl[0u64].is_server_hook
+        rt_box_put<HostBridge>(bh, move b_tt_bx)
+        if is_srv {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if decl > marrow.TOOLTIP_MAX_LINE_BYTES.to_u64() {
             return svc_reply_bool(out_ptr, out_cap, false)
         }
     }

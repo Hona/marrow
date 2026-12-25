@@ -227,3 +227,70 @@ test "QUERY_LIGHTS strips LIGHT_JOIN across mod owners through rt_lights_take" {
         assert ((rt_lights_test_bits(rv, 3u64) & marrow.LIGHT_TAPER_MASK) >> marrow.LIGHT_TAPER_SHIFT) == 255u32
     }
 }
+
+test "QUERY_TOOLTIP_LINES returns packed MTL1 and clears on next HUD frame, FRAME_BEGIN, or shutdown" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        assert rt_query(QUERY_TOOLTIP_LINES, 0u64, 0u64, 0u64) == 0i64
+
+        // Stage a packed MTL1 payload via rt_tooltip_lines_pack_and_clear, read via rt_query.
+        let st: HudMirrorState = rt_hud_state_new()
+        st.tooltip_target = .Some(marrow.HoveredTooltip {
+            seq: 5u64
+            item_hash: prim.id_hash_full("ember:blade")
+            ns_hash: prim.id_hash_full("ember")
+            count: 1u32
+            damage: 0u32
+            max_damage: 100u32
+            meta_id: 0u32
+            slot: 0i32
+            flags: marrow.TOOLTIP_CTX_SHIFT
+        })
+        assert rt_tooltip_add_line(mut st, 0u32, 0x55FFFFu32, 0u32, "Hi")
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        rt_tooltip_lines_pack_and_clear(mut st, mut c0.tooltip_lines_wire)
+        let want: u64 = c0.tooltip_lines_wire.len()
+        rt_slot_put<RuntimeCore>(ch, move c0)
+        assert want == MTL1_HEADER_BYTES + MTL1_LINE_HEADER_BYTES + 2u64
+        assert rt_query(QUERY_TOOLTIP_LINES, 0u64, 0u64, 0u64) == want.to_i64()
+
+        let out_addr: u64 = RtC.mrt_alloc_zero(want)
+        defer RtC.mrt_free(out_addr)
+        assert rt_query(QUERY_TOOLTIP_LINES, 0u64, out_addr, want) == want.to_i64()
+        let got: [u8; 30] = [0u8; 30]
+        sys.SysC.msys_mem_copy(out_addr, mut got)
+        assert wire.get_u32_le(got, 0u64) == MTL1_MAGIC
+        assert wire.get_u64_le(got, 8u64) == 5u64
+
+        // Next HOOK_HUD_2D clears it when no mod emits lines.
+        let _h0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert rt_query(QUERY_TOOLTIP_LINES, 0u64, 0u64, 0u64) == 0i64
+
+        // HOOK_FRAME_BEGIN also clears it.
+        assert rt_tooltip_add_line(mut st, 0u32, 0u32, 0u32, "X")
+        let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        rt_tooltip_lines_pack_and_clear(mut st, mut c1.tooltip_lines_wire)
+        rt_slot_put<RuntimeCore>(ch, move c1)
+        assert rt_query(QUERY_TOOLTIP_LINES, 0u64, 0u64, 0u64) > 0i64
+        let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert rt_query(QUERY_TOOLTIP_LINES, 0u64, 0u64, 0u64) == 0i64
+
+        // Shutdown clears it.
+        assert rt_tooltip_add_line(mut st, 0u32, 0u32, 0u32, "Y")
+        let c2: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        rt_tooltip_lines_pack_and_clear(mut st, mut c2.tooltip_lines_wire)
+        rt_slot_put<RuntimeCore>(ch, move c2)
+        rt_shutdown()
+        assert rt_query(QUERY_TOOLTIP_LINES, 0u64, 0u64, 0u64) == 0i64
+    }
+}

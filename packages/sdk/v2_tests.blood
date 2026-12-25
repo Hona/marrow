@@ -3108,6 +3108,121 @@ test "player_tab_sim_host" {
     sim_close(move s)
 }
 
+test "issue_480_hovered_tooltip_and_add_tooltip_line_sim_host" {
+    // Wire codec round-trip and validation.
+    let t: HoveredTooltip = HoveredTooltip {
+        seq: 7u64
+        item_hash: prim.id_hash_full("ember:blade")
+        ns_hash: prim.id_hash_full("ember")
+        count: 3u32
+        damage: 12u32
+        max_damage: 1561u32
+        meta_id: 99u32
+        slot: 4i32
+        flags: TOOLTIP_CTX_SHIFT | TOOLTIP_CTX_ADVANCED | TOOLTIP_CTX_HAS_CUSTOM_DATA
+    }
+    let buf: [u8; 48] = [0u8; 48]
+    let short: [u8; 47] = [0u8; 47]
+    assert !encode_hovered_tooltip(mut short, t)
+    assert encode_hovered_tooltip(mut buf, t)
+    assert decode_hovered_tooltip(buf) == .Some(t)
+    assert decode_hovered_tooltip(short) is .None
+    let bad_t: HoveredTooltip = t
+    bad_t.flags = 0x40u32
+    assert !encode_hovered_tooltip(mut buf, bad_t)
+    bad_t = t
+    bad_t.slot = -2i32
+    assert !encode_hovered_tooltip(mut buf, bad_t)
+    bad_t = t
+    bad_t.slot = -1i32
+    assert encode_hovered_tooltip(mut buf, bad_t)
+    assert decode_hovered_tooltip(buf) == .Some(bad_t)
+
+    // Line validation: empty literal ok (spacer), empty translatable rejected, control/UTF-8/color/flags rejected.
+    assert tooltip_line_valid("", 0u32, 0u32)
+    assert !tooltip_line_valid("", 0u32, TOOLTIP_LINE_TRANSLATABLE)
+    assert tooltip_line_valid("Energy: 1,200 / 5,000 FE", 0x55FFFFu32, TOOLTIP_LINE_BOLD)
+    assert !tooltip_line_valid("a\nb", 0u32, 0u32)
+    assert !tooltip_line_valid("ok", 0x0100_0000u32, 0u32)
+    assert !tooltip_line_valid("ok", 0u32, 0x40u32)
+    let bad_c1: [u8; 2] = [0xC2u8, 0x9Bu8]
+    assert !tooltip_line_valid(bad_c1, 0u32, 0u32)
+    let bad_utf8: [u8; 1] = [0xFFu8]
+    assert !tooltip_line_valid(bad_utf8, 0u32, 0u32)
+    let b256: Vec<u8> = Vec.filled<u8>(256u64, 0x78u8)
+    let b257: Vec<u8> = Vec.filled<u8>(257u64, 0x78u8)
+    assert tooltip_line_valid(b256.view_of(), 0u32, 0u32)
+    assert !tooltip_line_valid(b257.view_of(), 0u32, 0u32)
+
+    // SimHost behavior: empty by default, rejects lines with no target, accumulates, clears on frame advance/seq/disconnect.
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    provide { SimHost(s) } {
+        assert Ui.hovered_tooltip() is .None
+        assert !tooltip_line("ignored")
+    }
+    assert !sim_set_hovered_tooltip(s, hovered_tooltip_empty())
+    assert sim_set_hovered_tooltip(s, t)
+    provide { SimHost(s) } {
+        let .Some(got) = Ui.hovered_tooltip() else { assert false; return }
+        assert got == t
+        assert (got.flags & TOOLTIP_CTX_SHIFT) != 0u32
+        assert tooltip_line("Hold Shift active")
+        assert tooltip_line_colored("Black", 0u32)
+        assert tooltip_key("tooltip.ember.blade.extra")
+        assert tooltip_key_colored("tooltip.ember.blade.warn", 0xFF5555u32)
+        assert Ui.add_tooltip_line("", 0u32, 0u32)
+        assert !tooltip_key("")
+    }
+    let lines: Vec<SimTooltipLine> = sim_tooltip_lines(s)
+    assert lines.len() == 5u64
+    assert lines[0u64].text == "Hold Shift active" && lines[0u64].flags == 0u32
+    assert lines[1u64].color_rgb == 0u32 && lines[1u64].flags == TOOLTIP_LINE_HAS_COLOR
+    assert lines[2u64].flags == TOOLTIP_LINE_TRANSLATABLE
+    assert lines[3u64].color_rgb == 0xFF5555u32 && lines[3u64].flags == (TOOLTIP_LINE_TRANSLATABLE | TOOLTIP_LINE_HAS_COLOR)
+    assert lines[4u64].text == ""
+
+    // Frame advance clears queued lines while keeping hovered target.
+    sim_advance_frame(s)
+    assert sim_tooltip_lines(s).len() == 0u64
+    provide { SimHost(s) } {
+        assert Ui.hovered_tooltip() == .Some(t)
+        let i: u32 = 0u32
+        while i < TOOLTIP_MAX_LINES {
+            assert tooltip_line("line")
+            i += 1u32
+        }
+        assert !tooltip_line("over-cap")
+    }
+    assert sim_tooltip_lines(s).len() == TOOLTIP_MAX_LINES.to_u64()
+
+    // Changing target seq clears prior lines.
+    let t2: HoveredTooltip = t
+    t2.seq = 8u64
+    t2.item_hash = prim.id_hash_full("minecraft:apple")
+    t2.ns_hash = prim.id_hash_full("minecraft")
+    assert sim_set_hovered_tooltip(s, t2)
+    assert sim_tooltip_lines(s).len() == 0u64
+
+    // Missing SVC_BIT_UI denies both ops.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE
+    })
+    provide { SimHost(s) } {
+        assert Ui.hovered_tooltip() is .None
+        assert !tooltip_line("denied")
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+
+    // Disconnect clears both target and lines.
+    provide { SimHost(s) } { assert tooltip_line("before-dc") }
+    sim_clear_client_hud(s)
+    assert sim_tooltip_lines(s).len() == 0u64
+    provide { SimHost(s) } { assert Ui.hovered_tooltip() is .None }
+    sim_close(move s)
+}
+
 test "issue_255_item_details_codecs_and_sim_host" {
     let d: ItemDetails = ItemDetails {
         max_stack: 1u32
@@ -4230,7 +4345,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 359u32
+    assert SDK_OP_COUNT == 361u32
+    assert is_compatible_sdk_schema_hash(0x84B13AFB4911845Fu64)
     assert is_compatible_sdk_schema_hash(0x2995F92DEA182809u64)
     assert is_compatible_sdk_schema_hash(0x25691876300EC79Du64)
     assert is_compatible_sdk_schema_hash(0xBED1F86FF0461F28u64)

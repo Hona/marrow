@@ -63,6 +63,7 @@ public final class DedicatedServerTest {
         "Mc264ContainerScreen",
         "Mc264EntityPose",
         "Mc264HudPhases",
+        "Mc264ItemTooltips",
         "Mc264LodRenderer",
         "Mc264Particles",
         "Mc264PlayerTab",

@@ -25,6 +25,7 @@ public final class Mc264Hooks {
     public static final String SCREEN_TEXT = "com/marrow/mc264/Mc264ScreenText";
     public static final String CONTAINER_SCREEN = "com/marrow/mc264/Mc264ContainerScreen";
     public static final String HUD_PHASES = "com/marrow/mc264/Mc264HudPhases";
+    public static final String ITEM_TOOLTIPS = "com/marrow/mc264/Mc264ItemTooltips";
     public static final String CONTAINER_SCREEN_ACCESS = "com/marrow/hostcore/ContainerScreenAccess";
     public static final String CREATIVE_SCREEN_ACCESS = "com/marrow/hostcore/CreativeScreenAccess";
     public static final String PLAYER_TAB_ACCESS = "com/marrow/hostcore/PlayerTabAccess";
@@ -147,6 +148,15 @@ public final class Mc264Hooks {
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
     public static final String CLS_PARTICLE_RESOURCES = "net/minecraft/client/particle/ParticleResources";
+    public static final String CLS_ITEM = "net/minecraft/world/item/Item";
+    public static final String CLS_ITEM_STACK = "net/minecraft/world/item/ItemStack";
+    public static final String CLS_TOOLTIP_FLAG = "net/minecraft/world/item/TooltipFlag";
+    public static final String DESC_ADD_DETAILS_TO_TOOLTIP =
+        "(Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/item/component/TooltipDisplay;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;Ljava/util/function/Consumer;)V";
+    public static final String DESC_APPEND_HOVER_TEXT =
+        "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/item/component/TooltipDisplay;Ljava/util/function/Consumer;Lnet/minecraft/world/item/TooltipFlag;)V";
+    public static final String DESC_ITEM_TOOLTIP_HOOK =
+        "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/component/TooltipDisplay;Lnet/minecraft/world/item/TooltipFlag;Ljava/util/function/Consumer;)V";
     public static final String CLS_CREATIVE_MODE_TAB = "net/minecraft/world/item/CreativeModeTab";
     public static final String CLS_CREATIVE_MODE_TABS = "net/minecraft/world/item/CreativeModeTabs";
     public static final String CLS_SCREEN = "net/minecraft/client/gui/screens/Screen";
@@ -975,9 +985,25 @@ public final class Mc264Hooks {
                 Arg.THIS)
         )),
         Map.entry(CLS_GUI, List.of(
+            Hook.head("extractRenderState", "(Lnet/minecraft/client/DeltaTracker;ZZ)V",
+                ITEM_TOOLTIPS, "onGuiExtractHead", "()V"),
             Hook.tail("extractRenderState", "(Lnet/minecraft/client/DeltaTracker;ZZ)V",
                 ADAPTER, "onGuiExtract", "(Lnet/minecraft/client/gui/Gui;ZZ)V",
                 Arg.THIS, Arg.iload(2), Arg.iload(3))
+        )),
+        Map.entry(CLS_ITEM_STACK, List.of(
+            // Static MTTP translation-key lines go right after Item.appendHoverText (below item name).
+            Hook.afterInvoke(
+                "addDetailsToTooltip", DESC_ADD_DETAILS_TO_TOOLTIP,
+                InvokeMatch.first(CLS_ITEM, "appendHoverText", DESC_APPEND_HOVER_TEXT),
+                ITEM_TOOLTIPS, "onAfterAppendHoverText", DESC_ITEM_TOOLTIP_HOOK,
+                Arg.THIS, Arg.aload(2), Arg.aload(4), Arg.aload(5)),
+            // Dynamic per-frame lines go right before F3+H advanced durability / ID / component count.
+            Hook.beforeInvoke(
+                "addDetailsToTooltip", DESC_ADD_DETAILS_TO_TOOLTIP,
+                InvokeMatch.first(CLS_TOOLTIP_FLAG, "isAdvanced", "()Z"),
+                ITEM_TOOLTIPS, "onBeforeAdvancedTooltip", DESC_ITEM_TOOLTIP_HOOK,
+                Arg.THIS, Arg.aload(2), Arg.aload(4), Arg.aload(5))
         )),
         Map.entry(CLS_HUD, List.of(
             Hook.tail("setOverlayMessage", "(Lnet/minecraft/network/chat/Component;Z)V",
