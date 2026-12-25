@@ -9692,6 +9692,15 @@ pub fn compute_active_caps(
                 if (gc & abi_vtable.SVC_BIT_UI) != 0u64 {
                     caps = caps | wire.ABI_CAP_HUD
                 }
+                if (gc & abi_vtable.SVC_BIT_AUDIO) != 0u64 {
+                    caps = caps | wire.ABI_CAP_AUDIO
+                }
+                if (gc & abi_vtable.SVC_BIT_MIC) != 0u64 {
+                    caps = caps | wire.ABI_CAP_MIC
+                }
+                if (gc & abi_vtable.SVC_BIT_MENU_WRITE) != 0u64 {
+                    caps = caps | wire.ABI_CAP_MENU_WRITE
+                }
             }
         } else if loader_slot_parent(core.loader, i).is_none()
             && core.agent.mod_enabled[idx]
@@ -9707,6 +9716,15 @@ pub fn compute_active_caps(
             }
             if (mc & manifest.CAP_HUD) != 0u64 {
                 caps = caps | wire.ABI_CAP_HUD
+            }
+            if (mc & manifest.CAP_AUDIO) != 0u64 {
+                caps = caps | wire.ABI_CAP_AUDIO
+            }
+            if (mc & manifest.CAP_MIC) != 0u64 {
+                caps = caps | wire.ABI_CAP_MIC
+            }
+            if (mc & manifest.CAP_MENU_WRITE) != 0u64 {
+                caps = caps | wire.ABI_CAP_MENU_WRITE
             }
         }
         i += 1u32

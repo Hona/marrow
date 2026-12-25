@@ -7777,7 +7777,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void syncMenuMirror(Minecraft mc) {
-        AbstractContainerMenu menu = openClientMenu(mc);
+        AbstractContainerMenu menu = runtime.isMenuMetaMirrorActive() ? openClientMenu(mc) : null;
         AbstractContainerMenu invMenu = (mc != null && mc.player != null) ? mc.player.inventoryMenu : null;
         pruneMenuDataSlots(menu, invMenu);
         if (menu == null) {
@@ -7878,7 +7878,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private int drainMenuActions(Minecraft mc, int maxActions) {
-        if (mc == null || !mc.isSameThread() || maxActions <= 0) {
+        if (mc == null || !mc.isSameThread() || maxActions <= 0 || !runtime.isMenuMetaMirrorActive()) {
+            return 0;
+        }
+        if (runtime.menuActionRingAddress() == 0L) {
             return 0;
         }
         int limit = Math.min(maxActions, MENU_MAX_ACTIONS_PER_TICK);

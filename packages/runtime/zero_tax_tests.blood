@@ -518,3 +518,36 @@ test "rt_copy_host_frame_for_hook_copies_only_needed_slices" {
         assert core.frame.bytes[wire.HF_STATUS_DATA + wire.STATUS_MAX_BYTES - 1u64] == 0xA5u8
     }
 }
+
+test "the audio, mic and menu write bits are set only while an enabled mod may use them" {
+    let core: RuntimeCore = RuntimeCore.new()
+    let none: Vec<ModMeta> = Vec.new<ModMeta>()
+    let granted: [u64; 3] = [abi_vtable.SVC_BIT_AUDIO, abi_vtable.SVC_BIT_MIC, abi_vtable.SVC_BIT_MENU_WRITE]
+    let declared: [u64; 3] = [manifest.CAP_AUDIO, manifest.CAP_MIC, manifest.CAP_MENU_WRITE]
+    let active: [u64; 3] = [wire.ABI_CAP_AUDIO, wire.ABI_CAP_MIC, wire.ABI_CAP_MENU_WRITE]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        // A loaded mod library.
+        core.loader.slots[0u64].active = true
+        core.loader.slots[0u64].enabled = true
+        core.loader.slots[0u64].granted_caps = granted[i]
+        assert compute_active_caps(core, none) == active[i]
+        core.loader.slots[0u64].quarantined = true
+        assert compute_active_caps(core, none) == 0u64
+        core.loader.slots[0u64].quarantined = false
+        core.loader.slots[0u64].enabled = false
+        assert compute_active_caps(core, none) == 0u64
+        core.loader.slots[0u64].active = false
+
+        // A mod that is only known by its manifest.
+        let metas: Vec<ModMeta> = [
+            ModMeta { slot: 0u32, id: "root", caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 },
+            ModMeta { slot: 1u32, id: "meta", caps_mask: declared[i], hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 },
+        ]
+        core.agent.mod_enabled[1u64] = true
+        assert compute_active_caps(core, metas) == active[i]
+        core.agent.mod_enabled[1u64] = false
+        assert compute_active_caps(core, metas) == 0u64
+        i += 1u64
+    }
+}
