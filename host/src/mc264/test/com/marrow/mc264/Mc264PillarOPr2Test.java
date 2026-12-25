@@ -1,11 +1,26 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCallCodec;
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.OffHeapRegion;
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
+import java.lang.classfile.CodeElement;
 import java.lang.classfile.MethodModel;
+import java.lang.classfile.instruction.InvokeInstruction;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.function.LongToIntFunction;
+import java.util.stream.Stream;
 
 /**
  * Compile-classpath unit tests for Pillar O PR 2: sync-op constants, validation helpers,
@@ -22,7 +37,7 @@ public final class Mc264PillarOPr2Test {
         if (!cond) throw new AssertionError("[Mc264PillarOPr2Test] " + msg);
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         for (int op = HostCallCodec.HC_BLOCK_TOOL_CHECK_FOR; op <= HostCallCodec.HC_FLUID_PLACE_BLOCK; op++) {
             check(HostCallCodec.isHostCallOp(op), "isHostCallOp " + op);
         }
@@ -77,8 +92,177 @@ public final class Mc264PillarOPr2Test {
             && out[0] == HostCallCodec.FLUID_PLACE_FAILED, "fluid_place null adapter");
         check(Mc264FluidWorldOps.handleHostCall(null, HostCallCodec.HC_FLUID_PICKUP_BLOCK, new byte[20], 20, out, 64) == 24
             && HostCallCodec.getLe32(out, 0) == 0, "fluid_pickup null adapter");
+        check(!Mc264FakePlayer.isSyntheticPlayer(null), "null is not synthetic player");
+        check(cm.interfaces().stream().anyMatch(
+            i -> "com/marrow/mc264/Mc264FakePlayer$SynthAccess".equals(i.asInternalName())),
+            "MarrowSyntheticPlayer implements SynthAccess");
+        testIssue855RefreshActingPlayerGuards();
         Mc264FakePlayer.reset();
 
         System.out.println("[Mc264PillarOPr2Test] PASS (" + checks + " checks)");
+    }
+
+    private static List<String> invokedNames(ClassModel cm, String methodName) {
+        List<String> out = new ArrayList<>();
+        for (MethodModel mm : cm.methods()) {
+            if (!methodName.equals(mm.methodName().stringValue()) || mm.code().isEmpty()) {
+                continue;
+            }
+            for (CodeElement ce : mm.code().get()) {
+                if (ce instanceof InvokeInstruction ii) {
+                    out.add(ii.name().stringValue());
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void testIssue855RefreshActingPlayerGuards() throws Exception {
+        // Bytecode contract on Mc264Adapter (runs on compile-only 18-JAR MARROW_MC264_CP).
+        byte[] adapterBytes;
+        try (InputStream in = Mc264PillarOPr2Test.class.getClassLoader()
+                .getResourceAsStream("com/marrow/mc264/Mc264Adapter.class")) {
+            check(in != null, "i855: Mc264Adapter.class present");
+            adapterBytes = in.readAllBytes();
+        }
+        ClassModel adapter = ClassFile.of().parse(adapterBytes);
+
+        List<String> refreshCalls = invokedNames(adapter, "refreshActingPlayer");
+        int rSynth = refreshCalls.indexOf("isSyntheticPlayer");
+        int rGate = refreshCalls.indexOf("shouldRefreshActingPlayer");
+        int rStream = refreshCalls.indexOf("streamJoinedPlayer");
+        check(rSynth >= 0 && rGate > rSynth && rStream > rGate,
+            "i855: refreshActingPlayer checks isSyntheticPlayer and shouldRefreshActingPlayer before streamJoinedPlayer: "
+                + refreshCalls);
+
+        List<String> useOnCalls = invokedNames(adapter, "onBeforeUseItemOn");
+        check(useOnCalls.contains("refreshActingPlayer") && !useOnCalls.contains("streamJoinedPlayer"),
+            "i855: onBeforeUseItemOn routes through refreshActingPlayer");
+
+        List<String> streamCalls = invokedNames(adapter, "streamJoinedPlayer");
+        int sSynth = streamCalls.indexOf("isSyntheticPlayer");
+        int sPub = streamCalls.indexOf("publishEntityMirror");
+        int sRepub = streamCalls.indexOf("forceRepublishServerPlayerInventory");
+        check(sSynth >= 0 && sPub > sSynth && sRepub > sSynth,
+            "i855: streamJoinedPlayer guards isSyntheticPlayer before mirroring");
+
+        List<String> repubCalls = invokedNames(adapter, "forceRepublishServerPlayerInventory");
+        int fSynth = repubCalls.indexOf("isSyntheticPlayer");
+        int fSync = repubCalls.indexOf("syncSinglePlayer");
+        int fInv = repubCalls.indexOf("publishPlayerInventory");
+        check(fSynth >= 0 && fSync > fSynth && fInv > fSynth,
+            "i855: forceRepublishServerPlayerInventory guards isSyntheticPlayer before publishing");
+
+        // Runtime gate behavior against a real HostCoreRuntime (dedicated-server mode).
+        check(!Mc264Adapter.shouldRefreshActingPlayer(null, false), "i855: null runtime rejected");
+        check(!Mc264Adapter.shouldRefreshActingPlayer(null, true), "i855: null runtime + synth rejected");
+        Mc264Adapter.refreshActingPlayer(null);
+
+        Path tmp = Files.createTempDirectory("marrow-i855-");
+        StubBackend be = new StubBackend(NativeBackend.create());
+        HostCoreRuntime rt = new HostCoreRuntime(be, tmp, HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(rt.init(0L), "i855: runtime init");
+            check(!Mc264Adapter.shouldRefreshActingPlayer(rt, false), "i855: inactive mirror rejected");
+
+            OffHeapRegion fr = rt.hostFrame();
+            fr.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_COMMAND_EXEC | HostAbi.HOOK_ITEM_ACTION);
+            fr.putInt(0x1FCL, (int) HostAbi.CAP_WORLD_READ); // HostCoreRuntime.HF_ACTIVE_CAPS_MASK
+            rt.syncHooksMask();
+            check(rt.isEntityMirrorActive(), "i855: entity mirror active");
+            check(Mc264Adapter.shouldRefreshActingPlayer(rt, false), "i855: real player allowed outside dispatch");
+            check(!Mc264Adapter.shouldRefreshActingPlayer(rt, true), "i855: synthetic player skipped outside dispatch");
+
+            boolean[] sawDispatch = { false };
+            boolean[] sawHostCall = { false };
+            rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                sawHostCall[0] = true;
+                check(rt.isInHostCall(), "i855: inside host call");
+                check(!Mc264Adapter.shouldRefreshActingPlayer(rt, false), "i855: real player skipped in host call");
+                check(!Mc264Adapter.shouldRefreshActingPlayer(rt, true), "i855: synthetic player skipped in host call");
+                return 0;
+            });
+            check(be.boundSyncHandler != null, "i855: host sync handler bound");
+
+            // Standalone host call (no native dispatch).
+            check(be.boundSyncHandler.onHostSyncCall(
+                HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, new byte[0], 0, new byte[32], 32) == 0,
+                "i855: standalone host call rc");
+            check(sawHostCall[0], "i855: standalone host call ran");
+            check(Mc264Adapter.shouldRefreshActingPlayer(rt, false), "i855: real player restored after host call");
+
+            // Native dispatch + nested host call.
+            sawHostCall[0] = false;
+            be.onDispatch = hookBit -> {
+                sawDispatch[0] = true;
+                check(rt.isInNativeDispatch(), "i855: inside native dispatch");
+                check(!Mc264Adapter.shouldRefreshActingPlayer(rt, false), "i855: real player skipped in dispatch");
+                check(!Mc264Adapter.shouldRefreshActingPlayer(rt, true), "i855: synthetic player skipped in dispatch");
+                return be.boundSyncHandler.onHostSyncCall(
+                    HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, new byte[0], 0, new byte[32], 32);
+            };
+            rt.dispatchCommandExec(1L, 4, "probe");
+            check(sawDispatch[0] && sawHostCall[0], "i855: nested dispatch and host call ran");
+            check(Mc264Adapter.shouldRefreshActingPlayer(rt, false), "i855: real player restored after dispatch");
+            check(!Mc264Adapter.shouldRefreshActingPlayer(rt, true), "i855: synthetic player still skipped after dispatch");
+        } finally {
+            rt.shutdown();
+            try (Stream<Path> walk = Files.walk(tmp)) {
+                walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (IOException ignored) {
+                        // Best-effort temp cleanup on Windows.
+                    }
+                });
+            }
+        }
+    }
+
+    private static final class StubBackend implements NativeBackend {
+        private final NativeBackend delegate;
+        LongToIntFunction onDispatch = hookBit -> 0;
+        HostSyncCallHandler boundSyncHandler;
+
+        StubBackend(NativeBackend delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override public String backendName() { return delegate.backendName(); }
+        @Override public long hostCapBit() { return delegate.hostCapBit(); }
+        @Override public boolean bind(String absDllPath) { return true; }
+        @Override public boolean isBound() { return true; }
+        @Override public OffHeapRegion allocAligned(long bytes, long align) {
+            return delegate.allocAligned(bytes, align);
+        }
+        @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+        @Override public int init(long frameAddr, long glLoaderAddr) { return 0; }
+        @Override public void shutdown() {}
+        @Override public long bindHostSyncCall(HostSyncCallHandler handler) {
+            this.boundSyncHandler = handler;
+            return handler != null ? 0x51C0_0000L : 0L;
+        }
+        @Override public int dispatch(long frameAddr, long hookBit) {
+            return onDispatch.applyAsInt(hookBit);
+        }
+        @Override public int pollControl(long frameAddr) { return 0; }
+        @Override public void onResize(long frameAddr, int width, int height) {}
+        @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+        @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+        @Override public int setConfig(long flags, String key, String val) { return 0; }
+        @Override public long query(long kind, long arg, long outAddr, long outCap) {
+            if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH && outAddr != 0L && outCap >= 8L) {
+                delegate.storeLongRelease(outAddr, HostAbi.ABI_SCHEMA_HASH);
+                return 8L;
+            }
+            return -1L;
+        }
+        @Override public int threadEnter() { return 0; }
+        @Override public void threadLeave() {}
+        @Override public int lastTrap() { return 0; }
+        @Override public void releaseFence() { delegate.releaseFence(); }
+        @Override public void acquireFence() { delegate.acquireFence(); }
+        @Override public long loadLongAcquire(long addr) { return delegate.loadLongAcquire(addr); }
+        @Override public void storeLongRelease(long addr, long value) { delegate.storeLongRelease(addr, value); }
     }
 }

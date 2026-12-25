@@ -2587,10 +2587,24 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /**
+     * Returns {@code true} when an acting server player's mirror snapshot may be refreshed before
+     * hook dispatch. Skips synthetic players and calls made while native dispatch or a synchronous
+     * host call is active on the calling thread.
+     */
+    static boolean shouldRefreshActingPlayer(HostCoreRuntime runtime, boolean syntheticPlayer) {
+        return runtime != null
+            && !syntheticPlayer
+            && runtime.isEntityMirrorActive()
+            && !runtime.isInNativeDispatch()
+            && !runtime.isInHostCall();
+    }
+
     /** Refreshes the acting server player's XP, vitals, inventory, and item details before item-action dispatch. */
     static void refreshActingPlayer(Player player) {
         Mc264Adapter ad = active;
-        if (ad != null && player instanceof ServerPlayer sp && ad.runtime.isEntityMirrorActive()) {
+        if (ad != null && player instanceof ServerPlayer sp
+            && shouldRefreshActingPlayer(ad.runtime, Mc264FakePlayer.isSyntheticPlayer(sp))) {
             ad.streamJoinedPlayer(sp);
         }
     }
@@ -2600,6 +2614,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void streamJoinedPlayer(ServerPlayer player) {
+        if (player == null || Mc264FakePlayer.isSyntheticPlayer(player)) {
+            return;
+        }
         List<ServerPlayer> joined = List.of(player);
         int tick = ++mirrorTick;
         publishEntityMirror(joined, new ArrayList<>(), mirrorBatchBuf, tick, null, null,
@@ -3930,6 +3947,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     void forceRepublishServerPlayerInventory(ServerPlayer sp, long eid) {
+        if (sp == null || Mc264FakePlayer.isSyntheticPlayer(sp)) {
+            return;
+        }
         Long key = Long.valueOf(eid);
         serverPlayerInvHashes.remove(key);
         encodePlayerInventory(sp, serverInvBuf, 0, serverPlayerMetaSlots(eid));
@@ -14968,9 +14988,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 return null;
             }
         }
-        if (ad.runtime.isEntityMirrorActive()) {
-            ad.streamJoinedPlayer(player);
-        }
+        refreshActingPlayer(player);
         Identifier blockId = BuiltInRegistries.BLOCK.getKey(block);
         long blockHash = blockId != null ? Xxh64.hash(blockId.toString()) : 0L;
         int flags = player.isCreative() ? WorldEventGate.EV_FLAG_CREATIVE : 0;
