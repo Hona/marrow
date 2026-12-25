@@ -2,6 +2,130 @@
 
 What changed in Marrow, newest first.
 
+## 2026-12-25 v0.3.8
+
+### Highlights
+
+- **SDK v3 Grows from 414 to 567 Opcodes**: You can now build full-featured standalone content, storage, utility, and client mods on Minecraft `26.4.1` with custom flowing fluids (`TBL_FLUID`/`MFLX`), 3D bone-attached wearables, live attributes and traits, `marrow:custom_crafting` with shaped recipe-book display, `MBLX` block extras, sign `BlockBase`s, `PortBus` hopper bridges, and cross-mod service IPC (`SDK_SCHEMA_HASH = 0xEFD215AE648041DD`, keeping 69 prior additive ABI v4 hashes compatible). ([#591](https://github.com/MarrowMC/marrow/pull/591), [#595](https://github.com/MarrowMC/marrow/pull/595), [#623](https://github.com/MarrowMC/marrow/pull/623), [#624](https://github.com/MarrowMC/marrow/pull/624), [#642](https://github.com/MarrowMC/marrow/pull/642), [#656](https://github.com/MarrowMC/marrow/pull/656))
+- **Declarative Brigadier Commands, Mod Catalog, and Built-In Resource Packs**: You can declare server and client Brigadier command trees (`MCMD` v1), rich `MCAT` mod metadata with `has_config_screen` and menu buttons, and toggleable `resourcepacks/<pack_id>/` overlays (`optional`, `default_enabled`, or `always_enabled`, with `only_loaded_namespaces` for zero-warning cross-mod compat packs). ([#608](https://github.com/MarrowMC/marrow/pull/608), [#614](https://github.com/MarrowMC/marrow/pull/614), [#665](https://github.com/MarrowMC/marrow/pull/665))
+- **Client Particles, Biome Climate, and Composable Terrain Shaders**: Client-only mods can now spawn and filter particles without `WorldWrite` (`Gpu.spawn_client_particle`, `Gpu.set_particle_filter`), query heightmaps, blended biome climate, and block tints, read bounded client damage and block-event rings, stream GPU texture and UBO updates with `post_pass_ex`, and hook terrain shaders with opt-in quad subdivision. ([#652](https://github.com/MarrowMC/marrow/pull/652), [#659](https://github.com/MarrowMC/marrow/pull/659), [#662](https://github.com/MarrowMC/marrow/pull/662), [#666](https://github.com/MarrowMC/marrow/pull/666))
+- **Up to 1,024 Mods and Native Mod Workbench**: Packs can now load up to `1,024` mod and `.clot` slots (up from `256`), and you can iterate live with `marrow dev --workbench`, the native `0xFF01` Mod Workbench screen, `Core.dev_emit`, and `GET /dev-events`. ([#594](https://github.com/MarrowMC/marrow/pull/594), [#601](https://github.com/MarrowMC/marrow/pull/601), [#609](https://github.com/MarrowMC/marrow/pull/609), [#625](https://github.com/MarrowMC/marrow/pull/625))
+- **Safer Deaths, Commands, and Container Ops**: Server hooks now apply every queued command, death-drop suppression prevents duplicate drops, `SYNC_OP` ranges are guarded against collisions, and `marrow add` and `marrow update` pick compatible `.clot` layers for your installed runtime. ([#612](https://github.com/MarrowMC/marrow/pull/612), [#626](https://github.com/MarrowMC/marrow/pull/626), [#651](https://github.com/MarrowMC/marrow/pull/651))
+
+### Breaking changes
+
+- **Host-runtime `ABI_SCHEMA_HASH` updated**: `ABI_SCHEMA_HASH` moved from `0xDB550342981E9415` to `0x85489C13272F9C82` for the new host-frame hooks. Always pair `marrow-agent-core.jar` and the native runtime library from `v0.3.8`. `BMOD_ABI_VERSION` remains `4`, and all 69 earlier additive ABI v4 `SDK_SCHEMA_HASH` values (including `v0.3.7`) remain accepted. ([#547](https://github.com/MarrowMC/marrow/pull/547), [#548](https://github.com/MarrowMC/marrow/pull/548), [#576](https://github.com/MarrowMC/marrow/pull/576), [#608](https://github.com/MarrowMC/marrow/pull/608))
+
+### Core & Runtime
+
+#### Improvements
+
+- Raise the mod and `.clot` slot cap from `256` to `1,024`. ([#601](https://github.com/MarrowMC/marrow/pull/601))
+- Add domain state handles, `Assets.read_asset_range`, and stateful `on_job` background workers. ([#620](https://github.com/MarrowMC/marrow/pull/620))
+- Add the native `0xFF01` Mod Workbench screen, job toasts, same-pack config scope, timeline commands, and remote xray wiring. ([#593](https://github.com/MarrowMC/marrow/pull/593), [#594](https://github.com/MarrowMC/marrow/pull/594))
+- Add a steady `.AudioTick` hook for audio-driven mods. ([#582](https://github.com/MarrowMC/marrow/pull/582))
+- Keep declared `client_config` keys across servers. ([#661](https://github.com/MarrowMC/marrow/pull/661))
+- Scale the chunk mirror cap, pool biome and opaque planes, and collapse repeated `CHUNK_MIRROR_FULL` diagnostics. ([#634](https://github.com/MarrowMC/marrow/pull/634))
+- Support `§#RRGGBB` hex color codes alongside `§x` in text styling and measurement. ([#656](https://github.com/MarrowMC/marrow/pull/656))
+- Stop planning graph routes once the output buffer is full. Thanks [@G9Pedro](https://github.com/G9Pedro). ([#575](https://github.com/MarrowMC/marrow/pull/575))
+
+#### Bug fixes
+
+- Apply every server command emitted during a single hook dispatch, and bound chunk-generation drain on stop. Thanks [@OneNoted](https://github.com/OneNoted) for `#626`. ([#626](https://github.com/MarrowMC/marrow/pull/626), [#630](https://github.com/MarrowMC/marrow/pull/630))
+- Resolve a `SYNC_OP` ID collision (guarded by `SyncOpRegistryTest`), fix a death-drop duplication path, and snapshot the tool before break durability runs for loot drops. ([#612](https://github.com/MarrowMC/marrow/pull/612))
+- Propagate `Render` and `Net` capabilities in `compute_active_caps`, and include `HOOK_LIVING_DEATH` and `HOOK_ENTITY_INTERACT` in the server domain mask and `DomainCallCtx`. ([#611](https://github.com/MarrowMC/marrow/pull/611), [#627](https://github.com/MarrowMC/marrow/pull/627))
+- Skip `HOOK_CONFIG_RELOAD` on startup font uploads (including `ui.mc_jar_path`), and guard 16-seat packing. ([#615](https://github.com/MarrowMC/marrow/pull/615), [#656](https://github.com/MarrowMC/marrow/pull/656))
+- Handle valid `MTAG` v1 tables in slot 10 `SECT_CONTENT_DEFS`. ([#629](https://github.com/MarrowMC/marrow/pull/629))
+- Deliver agent bot actions to the game on `26.4.1`, and detect `Act.dig` completion at the target block. Thanks [@G9Pedro](https://github.com/G9Pedro) for `#633`. ([#633](https://github.com/MarrowMC/marrow/pull/633), [#643](https://github.com/MarrowMC/marrow/pull/643))
+- Probe empty filtered container slots before insert, and mirror transient entity ID aliases. ([#577](https://github.com/MarrowMC/marrow/pull/577), [#578](https://github.com/MarrowMC/marrow/pull/578))
+- Isolate `/transfer` `world_dir` and clean up pack-sync, workbench, and disconnect state. ([#658](https://github.com/MarrowMC/marrow/pull/658))
+- Wrap client command arguments, isolate built-in modals, and snapshot dropped items on rewind. ([#650](https://github.com/MarrowMC/marrow/pull/650))
+- Preserve shaped `MRC2` cell counts in mixed merges and per-cell OR-slots, and require one item per cell from the compact recipe graph. Thanks [@rielreal](https://github.com/rielreal) for `#589`. ([#589](https://github.com/MarrowMC/marrow/pull/589), [#606](https://github.com/MarrowMC/marrow/pull/606))
+- Allow beta Marrow builds to accept mods targeting their release, and allow fusing mods with beta versions. Thanks [@rielreal](https://github.com/rielreal). ([#568](https://github.com/MarrowMC/marrow/pull/568), [#586](https://github.com/MarrowMC/marrow/pull/586))
+- Default campfire recipes without `cookingtime` to `100` ticks, and keep imported brewing and special recipes in the folder Minecraft reads. Thanks [@rielreal](https://github.com/rielreal). ([#567](https://github.com/MarrowMC/marrow/pull/567), [#571](https://github.com/MarrowMC/marrow/pull/571))
+- Place Litematica entities from the first corner of their region, and end incoming Bedrock keyframe segments at `pre`. Thanks [@rielreal](https://github.com/rielreal). ([#569](https://github.com/MarrowMC/marrow/pull/569), [#570](https://github.com/MarrowMC/marrow/pull/570))
+
+### SDK
+
+#### Improvements
+
+- Add cross-mod service IPC (`Core.service_call`), stacked data resources, vanilla-item `useItem` dispatch, entity tracking, and custom `GameRule` registration. ([#591](https://github.com/MarrowMC/marrow/pull/591))
+- Add `marrow:custom_crafting` (with optional shaped `pattern`/`key`/`result` display for the recipe book and recipe viewers), `match_crafting`, `MBLX` block extras, `.BlockEvent`, dispenser hooks, mining overrides, and standing, wall, and hanging sign `BlockBase`s. ([#623](https://github.com/MarrowMC/marrow/pull/623), [#656](https://github.com/MarrowMC/marrow/pull/656))
+- Add `TBL_FLUID` and `MFLX` custom flowing fluids, `MarrowPlainEntity` non-living entities, `ItemEntity` hurt events, `set_block_flags`, `level_event`, `set_block_imitate`, `TOOL_CHECK_FAST_TOOL`, `PLAYER_FLAG_LEFT_HANDED`, and `.ClientBlockBreak`. ([#642](https://github.com/MarrowMC/marrow/pull/642))
+- Add 3D bone-attached wearables, cosmetic armor overrides, live `AttributeInstance` reads and modifiers, wearable traits (including Fortune and Looting bonuses), `MCRT` custom advancement triggers, mount-entity menus, and `.Dispense`. ([#624](https://github.com/MarrowMC/marrow/pull/624))
+- Add block-entity inspection, atomic `storage_transfer_ex`, sided redstone, `BLK_HAS_COMPARATOR`, `.PortIo`, and the `PortBus` vanilla hopper bridge. ([#595](https://github.com/MarrowMC/marrow/pull/595))
+- Add `WorldWrite.open_vanilla_menu` (Ender Chest), `WorldWrite.component_set_container` (native `minecraft:container`), `MITX_FLAG_NO_REEQUIP_ANIM`, `EQUIPPABLE` and fire-immunity toggles on `item_set_default_components`, and `marrow.event_is_plain_item_use`. ([#656](https://github.com/MarrowMC/marrow/pull/656))
+- Add `HOOK_LIVING_DEATH`, `HOOK_ENTITY_INTERACT`, `HOOK_ENTITY_SPAWN`, `entity_type_categories`, `MENB` thrown items, `ATTACK_KNOCKBACK`, `fluid_tint`, `jigsaw_pool_add`, entity inspection, particles, `BlockSoundSet`, and `ItemEntity` ops. ([#547](https://github.com/MarrowMC/marrow/pull/547), [#576](https://github.com/MarrowMC/marrow/pull/576))
+- Add `WorldRead.death_event_text`, `world_border`, SNBT spawn and component ops, item cooldowns, runtime item overrides, block shape overrides, and active/spawn-protection/End-platform block guards. ([#628](https://github.com/MarrowMC/marrow/pull/628))
+- Add vanilla `HOOK_BLOCK_PLACE`, `block_state_prop`, `beehive_info`, mob navigation, and anger and bee ops. ([#618](https://github.com/MarrowMC/marrow/pull/618))
+- Add `MCAT` mod catalog metadata, `HOOK_SCREEN_LIFECYCLE`, vanilla menu buttons, safe host actions, and declarative server and client Brigadier commands (`MCMD` v1). ([#608](https://github.com/MarrowMC/marrow/pull/608), [#614](https://github.com/MarrowMC/marrow/pull/614))
+- Add F3 debug-screen integration (`DEBUG_SCREEN_ENTRY`, telemetry, target, `HOOK_DEBUG_KEY`), extended container menu metadata, creative ordering, server menu ops, and `HUD_PHASE_CONTAINER_WIDGETS`. ([#548](https://github.com/MarrowMC/marrow/pull/548), [#622](https://github.com/MarrowMC/marrow/pull/622))
+- Add `WorldRead.heightmap_y`, `biome_climate_at`, `block_tint_at`, `entity_visual_meta`, `item_attribute_modifier`, `client_damage_events`, `client_block_events`, entity and block-fact flags, pause flags, and read-only `CLIENT_OPT_PARTICLES`, `CLIENT_OPT_BIOME_BLEND_RADIUS`, and `CLIENT_OPT_HIDE_LIGHTNING_FLASHES`. ([#656](https://github.com/MarrowMC/marrow/pull/656), [#666](https://github.com/MarrowMC/marrow/pull/666), [#667](https://github.com/MarrowMC/marrow/pull/667))
+- Add `Tab` focus and `Enter`/`Space` activation for UI buttons, options, and slots. ([#655](https://github.com/MarrowMC/marrow/pull/655))
+- Add `only`, `never`, and `drops` block-tag filters to `Act.dig`, `Core.dev_emit` with `GET /dev-events` (`stream=1` NDJSON), and `local_msg` on `POST /act`. ([#617](https://github.com/MarrowMC/marrow/pull/617), [#625](https://github.com/MarrowMC/marrow/pull/625), [#644](https://github.com/MarrowMC/marrow/pull/644))
+- Add `BlockExtras.desc_key` for custom block description keys. ([#664](https://github.com/MarrowMC/marrow/pull/664))
+
+#### Bug fixes
+
+- Make `SimHost` ignore action keys and view turns while a screen is open. Thanks [@G9Pedro](https://github.com/G9Pedro). ([#579](https://github.com/MarrowMC/marrow/pull/579))
+- Render accented, Greek, and Cyrillic letters in mod UIs instead of question marks, keep obfuscated text at its measured width, and share flex grow and shrink space from the flex basis. Thanks [@rielreal](https://github.com/rielreal). ([#565](https://github.com/MarrowMC/marrow/pull/565), [#587](https://github.com/MarrowMC/marrow/pull/587), [#603](https://github.com/MarrowMC/marrow/pull/603))
+
+### Host
+
+#### Improvements
+
+- Register built-in mod `resourcepacks/<pack_id>/` entries in `PackRepository` with `optional`, `default_enabled`, and `always_enabled` activation, `only_loaded_namespaces` filtering, persisted opt-out in `.marrow/seen-resourcepacks.txt`, and `Ui.sprite` cache invalidation on reload. ([#665](https://github.com/MarrowMC/marrow/pull/665))
+- Invalidate cached client data resources on `F3+T` resource-pack reload and disconnect, and make `/time set` idempotent on `26.4.1`. ([#656](https://github.com/MarrowMC/marrow/pull/656))
+
+#### Bug fixes
+
+- Register standing, wall, and hanging sign items consistently on boot and hot-join, serve aliased sign GUI `.png` textures in `VirtualPackV2`, sync default sign text colors before opening `SignEditScreen`, and preserve `26.1+` object-form model textures (`force_translucent`). ([#660](https://github.com/MarrowMC/marrow/pull/660))
+- Remap stacked worldgen layers and fix E2E host edge cases. ([#635](https://github.com/MarrowMC/marrow/pull/635))
+- Keep riders seated in the mod-assigned seat on every client, deliver entity right-clicks once without disturbing the held item, and suppress off-hand entity interact with `PASS` before the hook-mask check. Thanks [@rielreal](https://github.com/rielreal) for `#583` and `#604`. ([#583](https://github.com/MarrowMC/marrow/pull/583), [#604](https://github.com/MarrowMC/marrow/pull/604), [#605](https://github.com/MarrowMC/marrow/pull/605))
+- Preserve flags, durability bars, and hooks on door and double-high items. Thanks [@rielreal](https://github.com/rielreal). ([#584](https://github.com/MarrowMC/marrow/pull/584))
+- Evict force-loaded chunks last from a full chunk mirror, and stop block events in two dimensions from canceling each other. Thanks [@rielreal](https://github.com/rielreal). ([#572](https://github.com/MarrowMC/marrow/pull/572), [#585](https://github.com/MarrowMC/marrow/pull/585))
+
+### Renderer
+
+#### Improvements
+
+- Add client-only `Gpu.spawn_client_particle`, `Gpu.set_particle_filter`, `Gpu.poll_intercepted_particles`, `Gpu.particles_draw_textured`, `TBL_PARTICLE` render flags, and `minecraft:particle_type` registry lookup. ([#666](https://github.com/MarrowMC/marrow/pull/666))
+- Add streaming GPU texture and UBO updates, `post_pass_ex`, and GPU resource sharing. ([#652](https://github.com/MarrowMC/marrow/pull/652))
+- Add composable terrain shader hooks, terrain-pass bindings, opt-in sprite-aware terrain quad subdivision, and per-face material metadata in `packedData2.z`. ([#646](https://github.com/MarrowMC/marrow/pull/646), [#659](https://github.com/MarrowMC/marrow/pull/659), [#662](https://github.com/MarrowMC/marrow/pull/662))
+- Add `Gpu.world_text_draw_outlined` and `POSE_PART_ROOT`. ([#613](https://github.com/MarrowMC/marrow/pull/613))
+
+#### Bug fixes
+
+- Keep lights without options working when the options shader is absent. Thanks [@G9Pedro](https://github.com/G9Pedro). ([#574](https://github.com/MarrowMC/marrow/pull/574))
+
+### CLI & Installers
+
+#### Improvements
+
+- Pack, sandbox-check, fuse, and merge built-in `resourcepacks/<pack_id>/` directories (skipping them during Blood compile staging), and add `"Missing block model:"` to E2E `--strict-logs`. ([#665](https://github.com/MarrowMC/marrow/pull/665))
+- Add `marrow dev --workbench`, auto-load, and the `grapple` example mod, plus `local_msg` in `marrow drive` and `mod`/`all` filters on `mc_logs` in `marrow mcp`. ([#609](https://github.com/MarrowMC/marrow/pull/609), [#610](https://github.com/MarrowMC/marrow/pull/610), [#617](https://github.com/MarrowMC/marrow/pull/617))
+- Reject unknown E2E step keys, add `hover_node`, preserve `mc-driver` crash diagnostics (`-XX:ErrorFile` and `stdout.log`), and rework the Marrow logo generator. ([#599](https://github.com/MarrowMC/marrow/pull/599), [#622](https://github.com/MarrowMC/marrow/pull/622), [#653](https://github.com/MarrowMC/marrow/pull/653))
+
+#### Bug fixes
+
+- Pick compatible `.clot` layers in `marrow add` and `marrow update`. ([#651](https://github.com/MarrowMC/marrow/pull/651))
+- Merge colliding `lang/*.json` files during fuse, and skip spurious missing-`MCNT` warnings on `villager_trade` tags. ([#660](https://github.com/MarrowMC/marrow/pull/660), [#664](https://github.com/MarrowMC/marrow/pull/664))
+- Fail `marrow install` when the agent JAR is missing. Thanks [@G9Pedro](https://github.com/G9Pedro). ([#580](https://github.com/MarrowMC/marrow/pull/580))
+- Print JSON errors for invalid flags with `--json` in six more commands, make `gen-pack` and `gen-200-mods` emit mods that fuse (with `>=0.1.0` dep req), and keep PNG textures that contain trailing bytes after `IEND`. Thanks [@rielreal](https://github.com/rielreal) for `#566`, `#588`, and `#590`. ([#566](https://github.com/MarrowMC/marrow/pull/566), [#588](https://github.com/MarrowMC/marrow/pull/588), [#590](https://github.com/MarrowMC/marrow/pull/590), [#607](https://github.com/MarrowMC/marrow/pull/607))
+
+### Site & Docs
+
+#### Improvements
+
+- Clarify upstream-import versus registry licenses and validate SPDX identifiers on `/submit`. ([#621](https://github.com/MarrowMC/marrow/pull/621))
+- Add playtest E2E scenarios `06` to `09` with `26.4.1` goldens and docs, and link the ecosystem and repository boundaries guide. ([#619](https://github.com/MarrowMC/marrow/pull/619), [#636](https://github.com/MarrowMC/marrow/pull/636))
+
+#### Bug fixes
+
+- Preserve shaders and unknown mods in shared pack links, and auto-reload once on stale lazy chunks after a deploy. ([#600](https://github.com/MarrowMC/marrow/pull/600), [#616](https://github.com/MarrowMC/marrow/pull/616))
+
+**Full Changelog**: https://github.com/MarrowMC/marrow/compare/v0.3.7...v0.3.8
+
 ## 2026-12-25 v0.3.7
 
 ### Highlights
