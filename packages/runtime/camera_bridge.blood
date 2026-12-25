@@ -608,6 +608,7 @@ pub fn rt_svc_dispatch_gpu_cam(
         let .Some((active, pos, yaw, pitch)) = marrow.decode_set_camera_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
+        if mod_slot >= MAX_MOD_SLOTS { return abi_vtable.SVC_ERR_BAD_ARG }
         let spec: marrow.DetachedCameraSpec = marrow.detached_camera_spec_from_pose(active, pos.x, pos.y, pos.z, yaw, pitch)
         if marrow.detached_camera_spec_valid(spec) && !rt_cam_set_detached(mut b_sl[0u64], mod_slot, spec) {
             return abi_vtable.SVC_ERR_BAD_ARG

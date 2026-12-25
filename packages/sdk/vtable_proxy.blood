@@ -9826,7 +9826,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if !sim_camera_ctrl_set_input_capture(mut st.cam_ctrl, slot, flags) {
                 return false
             }
-            st.player_input_capture = sim_camera_ctrl_input_capture(st.cam_ctrl)
+            let prev_cap: u32 = st.player_input_capture
+            let next_cap: u32 = sim_camera_ctrl_input_capture(st.cam_ctrl)
+            st.player_input_capture = next_cap
+            if (prev_cap & INPUT_CAP_LOOK) != 0u32 && (next_cap & INPUT_CAP_LOOK) == 0u32 {
+                st.captured_look_yaw = 0.0f32
+                st.captured_look_pitch = 0.0f32
+            }
             true
         })
     }

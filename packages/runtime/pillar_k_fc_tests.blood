@@ -85,7 +85,7 @@ test "pillar_k_fc_detached_camera_lightmap_input_cap_and_auto_reset" {
         sys.SysC.msys_mem_copy(out_addr, mut lout)
         assert wire.get_f32_le(lout, 0u64) == 0.0f32 && wire.get_f32_le(lout, 4u64) == 0.0f32
 
-        // A look that nobody took is gone once the capture ends.
+        // A look that nobody took is gone once the capture ends, and late records arriving while off are dropped.
         assert rt_mgm1_encode_captured_look(mut lrec, 9.0f32, 9.0f32)
         assert dual_ring_push(meta_addr, lrec)
         for cap in [0u32, marrow.INPUT_CAP_MOVEMENT | marrow.INPUT_CAP_LOOK] {
@@ -97,10 +97,28 @@ test "pillar_k_fc_detached_camera_lightmap_input_cap_and_auto_reset" {
             sys.SysC.msys_mem_write(in_addr, f4)
             assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT_WRITE, abi_vtable.SVC_BIT_INPUT_WRITE, fl, 0u64, 1u32, marrow.OP_INPUT_WRITE_SET_PLAYER_INPUT_CAPTURE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == 1i32
             assert dual_ring_cmd_pop(cc, mut pkt) is .Some
+            if cap == 0u32 {
+                assert rt_mgm1_encode_captured_look(mut lrec, -7.0f32, 3.0f32)
+                assert dual_ring_push(meta_addr, lrec)
+            }
         }
         assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT, abi_vtable.SVC_BIT_INPUT, fl, 0u64, 1u32, marrow.OP_INPUT_TAKE_CAPTURED_LOOK, in_addr, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
         sys.SysC.msys_mem_copy(out_addr, mut lout)
         assert wire.get_f32_le(lout, 0u64) == 0.0f32 && wire.get_f32_le(lout, 4u64) == 0.0f32
+
+        // Invalid OP_GPU_SET_CAMERA poses (out-of-range coord, NaN, +/-Inf pitch) are ignored without emitting or trapping,
+        // while an out-of-range mod_slot still returns SVC_ERR_BAD_ARG.
+        let creq: [u8; 36] = [0u8; 36]
+        let pinf: f32 = std.f32.from_bits(0x7F80_0000u32)
+        let ninf: f32 = std.f32.from_bits(0xFF80_0000u32)
+        let nanf: f32 = std.f32.from_bits(0x7FC0_0000u32)
+        for (bx_c, bp_c) in [(1.0e20f64, 0.0f32), (0.0f64, pinf), (0.0f64, ninf), (0.0f64, nanf)] {
+            assert marrow.encode_set_camera_req(mut creq, true, bx_c, 64.0f64, 0.0f64, 0.0f32, bp_c)
+            sys.SysC.msys_mem_write(in_addr, creq)
+            assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_CAMERA, in_addr, 36u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_OK
+            assert dual_ring_cmd_pop(cc, mut pkt) is .None
+        }
+        assert rt_svc_dispatch_gpu_cam(bh, MAX_MOD_SLOTS, marrow.OP_GPU_SET_CAMERA, creq, out_addr, 0u32) == abi_vtable.SVC_ERR_BAD_ARG
         assert marrow.encode_detached_camera_spec(mut sreq, sp)
         sys.SysC.msys_mem_write(in_addr, sreq)
 

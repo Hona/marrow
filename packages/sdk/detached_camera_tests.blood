@@ -46,8 +46,26 @@ test "pillar_k_fc_codecs_and_validation" {
     assert detached_camera_spec_valid(far)
     far.z = 1.0e20f64
     assert !detached_camera_spec_valid(far)
+    far.z = CAMERA_COORD_MAX + 1.0f64
+    assert !detached_camera_spec_valid(far)
     far.z = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
     assert !detached_camera_spec_valid(far)
+    far.z = std.f64.from_bits(0xFFF8_0000_0000_0000u64)
+    assert !detached_camera_spec_valid(far)
+    far.z = std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+    assert !detached_camera_spec_valid(far)
+    far.z = std.f64.from_bits(0xFFF0_0000_0000_0000u64)
+    assert !detached_camera_spec_valid(far)
+    far.z = 0.0f64
+    far.prev_x = -(CAMERA_COORD_MAX + 1.0f64)
+    assert !detached_camera_spec_valid(far)
+    // Non-finite pitch in the shorthand pose stays invalid instead of clamping to +/-90.
+    let ninf: f32 = std.f32.from_bits(0xFF80_0000u32)
+    assert !detached_camera_spec_valid(detached_camera_spec_from_pose(true, 0.0f64, 64.0f64, 0.0f64, 0.0f32, pinf))
+    assert !detached_camera_spec_valid(detached_camera_spec_from_pose(true, 0.0f64, 64.0f64, 0.0f64, 0.0f32, ninf))
+    assert !detached_camera_spec_valid(detached_camera_spec_from_pose(true, 0.0f64, 64.0f64, 0.0f64, 0.0f32, nanf))
+    // Disabling the camera stays valid even if stale non-finite pose values are passed.
+    assert detached_camera_spec_valid(detached_camera_spec_from_pose(false, 1.0e20f64, 0.0f64, 0.0f64, nanf, pinf))
     // The short form hides what belongs to the first person.
     assert (far.flags & CAM_DETACH_LOCK_FIRST_PERSON) != 0u32
         && (far.flags & CAM_DETACH_DISABLE_SMART_CULL) != 0u32
@@ -114,7 +132,25 @@ test "pillar_k_fc_sim_host_per_slot_composition_and_auto_reset" {
         let (dy2, dp2) = Input.take_captured_look()
         assert dy2 == 0.0f32 && dp2 == 0.0f32
         assert camera_state_respawn_seq(Gpu.camera_state()) == 0u16
+        // Ending INPUT_CAP_LOOK drops unread captured look in SimHost, matching runtime.
+        assert InputWrite.set_player_input_capture(INPUT_CAP_LOOK)
     }
+    sim_push_captured_look(s, 6.0f32, -4.0f32)
+    provide { SimHost(s) } {
+        assert InputWrite.set_player_input_capture(0u32)
+        let (dy3, dp3) = Input.take_captured_look()
+        assert dy3 == 0.0f32 && dp3 == 0.0f32
+        // Non-finite pitch is ignored by Gpu.set_camera without activating or mutating state.
+        Gpu.set_camera(true, 1.0f64, 64.0f64, 2.0f64, 0.0f32, std.f32.from_bits(0x7F80_0000u32))
+        Gpu.set_camera(true, 1.0f64, 64.0f64, 2.0f64, 0.0f32, std.f32.from_bits(0xFF80_0000u32))
+        assert InputWrite.set_player_input_capture(INPUT_CAP_LOOK)
+    }
+    sim_push_captured_look(s, 2.0f32, 3.0f32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert !st.camera_active
+        sim_camera_clear_slot(mut st, 2u32)
+        assert st.captured_look_yaw == 0.0f32 && st.captured_look_pitch == 0.0f32
+    })
 }
 
 @budget(max_heap_allocs: 0)
