@@ -249,7 +249,33 @@ public final class HostAssetsCodec {
 
     /** Returns {@code true} for fluid still/flow strip texture paths that should crop to frame 0. */
     public static boolean isAnimatedFluidPath(String path) {
-        return path != null && (path.endsWith("_still.png") || path.endsWith("_flow.png"));
+        if (path == null || !path.endsWith(PNG_SUFFIX)) {
+            return false;
+        }
+        return path.endsWith("_still.png")
+            || path.endsWith("_flow.png")
+            || path.endsWith("_flowing.png")
+            || path.endsWith("/still.png")
+            || path.endsWith("/flow.png")
+            || path.endsWith("/flowing.png");
+    }
+
+    /**
+     * Converts an atlas sprite path (for example {@code "block/fluid/molten/ore/iron/still"})
+     * into its {@code ResourceManager} PNG path ({@code "textures/block/fluid/molten/ore/iron/still.png"}).
+     * Returns {@code null} when {@code spritePath} is null, empty, or contains {@code ".."}.
+     */
+    public static String spritePathToTexturePath(String spritePath) {
+        if (spritePath == null || spritePath.isEmpty() || spritePath.contains("..")) {
+            return null;
+        }
+        if (spritePath.startsWith("textures/") && spritePath.endsWith(PNG_SUFFIX)) {
+            return spritePath;
+        }
+        if (spritePath.endsWith(PNG_SUFFIX)) {
+            return "textures/" + spritePath;
+        }
+        return "textures/" + spritePath + PNG_SUFFIX;
     }
 
     /** Returns {@code true} when {@code buf} has valid {@code MSPR} v1 header framing and exact length. */

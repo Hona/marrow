@@ -2,6 +2,7 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.HostAssetsCodec;
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.McntDefs;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -11,6 +12,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.language.LanguageManager;
 import net.minecraft.locale.DeprecatedTranslationsInfo;
@@ -197,6 +199,9 @@ final class Mc264HostAssets {
         // Priority 2: fluid still/flow block textures across all namespaces (first frame).
         appendResources(rt, builder, skippedOversize,
             rm.listResources("textures/block", id -> HostAssetsCodec.isAnimatedFluidPath(id.getPath())));
+        // Priority 2b: explicit MFLX still_tex/flow_tex sprites with custom names (first frame).
+        appendResources(rt, builder, skippedOversize,
+            collectMflxFluidSprites(rt.fluidDefs(), rm), HostAssetsCodec.MSPR_FLAG_FIRST_FRAME);
         // Priority 3: dedicated fluid textures across all namespaces.
         appendResources(rt, builder, skippedOversize,
             rm.listResources("textures/fluid", id -> id.getPath().endsWith(".png")));
@@ -222,11 +227,74 @@ final class Mc264HostAssets {
         return rt.publishHostSpritesRegion(builder.build());
     }
 
+    /** Collects non-empty {@code MFLX} {@code still_tex}/{@code flow_tex} sprite IDs as {@code ns:textures/...png}. */
+    static List<String> mflxFluidTextureIds(McntDefs.FluidDef[] defs) {
+        if (defs == null || defs.length == 0) {
+            return List.of();
+        }
+        ArrayList<String> out = new ArrayList<>();
+        for (McntDefs.FluidDef fd : defs) {
+            if (fd == null || fd.extras() == null) {
+                continue;
+            }
+            addMflxTextureId(out, fd.extras().stillTex());
+            addMflxTextureId(out, fd.extras().flowTex());
+        }
+        return out;
+    }
+
+    private static void addMflxTextureId(List<String> out, String spriteId) {
+        if (spriteId == null || spriteId.isEmpty()) {
+            return;
+        }
+        int colon = spriteId.indexOf(':');
+        if (colon <= 0 || colon + 1 >= spriteId.length()) {
+            return;
+        }
+        String ns = spriteId.substring(0, colon);
+        String texPath = HostAssetsCodec.spritePathToTexturePath(spriteId.substring(colon + 1));
+        if (texPath != null) {
+            out.add(ns + ":" + texPath);
+        }
+    }
+
+    private static Map<Identifier, Resource> collectMflxFluidSprites(
+        McntDefs.FluidDef[] defs,
+        ResourceManager rm
+    ) {
+        List<String> ids = mflxFluidTextureIds(defs);
+        if (ids.isEmpty() || rm == null) {
+            return Map.of();
+        }
+        HashMap<Identifier, Resource> found = new HashMap<>();
+        for (String raw : ids) {
+            Identifier id = Identifier.tryParse(raw);
+            if (id == null || found.containsKey(id)) {
+                continue;
+            }
+            Optional<Resource> res = rm.getResource(id);
+            if (res.isPresent()) {
+                found.put(id, res.get());
+            }
+        }
+        return found;
+    }
+
     private static void appendResources(
         HostCoreRuntime rt,
         HostAssetsCodec.SpriteBundleBuilder builder,
         int[] skippedOversize,
         Map<Identifier, Resource> found
+    ) {
+        appendResources(rt, builder, skippedOversize, found, 0);
+    }
+
+    private static void appendResources(
+        HostCoreRuntime rt,
+        HostAssetsCodec.SpriteBundleBuilder builder,
+        int[] skippedOversize,
+        Map<Identifier, Resource> found,
+        int extraFlags
     ) {
         if (found == null || found.isEmpty()) {
             return;
@@ -256,7 +324,7 @@ final class Mc264HostAssets {
             if (bytes.length == 0) {
                 continue;
             }
-            int flags = 0;
+            int flags = extraFlags;
             String path = id.getPath();
             if (HostAssetsCodec.isAnimatedFluidPath(path)) {
                 flags |= HostAssetsCodec.MSPR_FLAG_FIRST_FRAME;

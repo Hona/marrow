@@ -3134,7 +3134,9 @@ priv const MRHI_VANILLA_LAVA_RGBA: u32 = 0xE86A_17FFu32
 priv struct MrhiFluidIconSpec {
     priv ns: str,
     priv path: str,
+    priv still_tex: str,
     priv color_rgba: u32,
+    priv no_tint: bool,
     priv style: u8,
 }
 
@@ -3150,16 +3152,36 @@ priv fn mrhi_chem_style(kind: u8) -> u8 {
     }
 }
 
-priv fn mrhi_make_fluid_spec(raw: [u8], name_off: u32, name_len: u32, color_rgba: u32, style: u8) -> Option<MrhiFluidIconSpec> {
+priv fn mrhi_make_fluid_spec(
+    raw: [u8],
+    fluid_hash: u64,
+    name_off: u32,
+    name_len: u32,
+    color_rgba: u32,
+    style: u8,
+) -> Option<MrhiFluidIconSpec> {
     let view: content.ContentPackView = match content.ContentPackView.open_fast(raw) {
         .Ok { value } => value,
         .Err { .. } => return .None,
     }
+    let still_tex: str = ""
+    let no_tint: bool = false
+    if fluid_hash != 0u64 {
+        if view.find_fluid_extras(raw, fluid_hash) is .Some(ex) {
+            no_tint = (ex.flags & content.MFLX_NO_TINT) != 0u32
+            if ex.still_len > 0u32 && ex.still_len.to_u64() <= marrow.FLUID_TEXTURE_MAX_BYTES {
+                let sb: [u8] = view.read_str(raw, ex.still_off, ex.still_len)
+                if sb.len() == ex.still_len.to_u64() {
+                    still_tex = std.text.from_utf8_slice(sb) catch { std.Malformed { .. } => "" }
+                }
+            }
+        }
+    }
     let full: [u8] = content.ContentPackView.read_str(view, raw, name_off, name_len)
     if content.split_content_id(full) is .Some((ns, path)) {
-        .Some(MrhiFluidIconSpec { ns: move ns, path: move path, color_rgba: color_rgba, style: style })
+        .Some(MrhiFluidIconSpec { ns: move ns, path: move path, still_tex: move still_tex, color_rgba, no_tint, style })
     } else {
-        .Some(MrhiFluidIconSpec { ns: "", path: "", color_rgba: color_rgba, style: style })
+        .Some(MrhiFluidIconSpec { ns: "", path: "", still_tex: move still_tex, color_rgba, no_tint, style })
     }
 }
 
@@ -3185,10 +3207,10 @@ priv fn mrhi_find_fluid_or_chem_exact(raw: [u8], key: u64) -> Option<MrhiFluidIc
     }
     if content.find_fluid(raw, key) is .Some(fd) {
         let st: u8 = if fd.is_gas { MRHI_FLUID_STYLE_GAS } else { MRHI_FLUID_STYLE_LIQUID }
-        return mrhi_make_fluid_spec(raw, fd.name_off, fd.name_len, fd.color_rgba, st)
+        return mrhi_make_fluid_spec(raw, fd.id_hash, fd.name_off, fd.name_len, fd.color_rgba, st)
     }
     if content.find_chemical(raw, key) is .Some(cd) {
-        return mrhi_make_fluid_spec(raw, cd.name_off, cd.name_len, cd.color_rgba, mrhi_chem_style(cd.kind))
+        return mrhi_make_fluid_spec(raw, 0u64, cd.name_off, cd.name_len, cd.color_rgba, mrhi_chem_style(cd.kind))
     }
     .None
 }
@@ -3208,7 +3230,7 @@ priv fn mrhi_find_fluid_or_chem_folded(raw: [u8], res_kind: u8, id28: u64) -> Op
             if content.fluid_at(raw, i) is .Some(fd) {
                 if content.canonical_fold_id28(fd.id_hash).to_u64() == id28 {
                     let st: u8 = if fd.is_gas { MRHI_FLUID_STYLE_GAS } else { MRHI_FLUID_STYLE_LIQUID }
-                    return mrhi_make_fluid_spec(raw, fd.name_off, fd.name_len, fd.color_rgba, st)
+                    return mrhi_make_fluid_spec(raw, fd.id_hash, fd.name_off, fd.name_len, fd.color_rgba, st)
                 }
             }
             i += 1u32
@@ -3219,7 +3241,7 @@ priv fn mrhi_find_fluid_or_chem_folded(raw: [u8], res_kind: u8, id28: u64) -> Op
         while i < n {
             if content.chemical_at(raw, i) is .Some(cd) {
                 if content.canonical_fold_id28(cd.id_hash).to_u64() == id28 {
-                    return mrhi_make_fluid_spec(raw, cd.name_off, cd.name_len, cd.color_rgba, mrhi_chem_style(cd.kind))
+                    return mrhi_make_fluid_spec(raw, 0u64, cd.name_off, cd.name_len, cd.color_rgba, mrhi_chem_style(cd.kind))
                 }
             }
             i += 1u32
@@ -3244,11 +3266,11 @@ priv fn mrhi_lookup_fluid_or_chem(b: HostBridge, key: u64) -> Option<MrhiFluidIc
     }
     let h_water: u64 = std.hash.xxh64("minecraft:water", 0u64)
     if key == h_water {
-        return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "water", color_rgba: MRHI_VANILLA_WATER_RGBA, style: MRHI_FLUID_STYLE_LIQUID })
+        return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "water", still_tex: "", color_rgba: MRHI_VANILLA_WATER_RGBA, no_tint: false, style: MRHI_FLUID_STYLE_LIQUID })
     }
     let h_lava: u64 = std.hash.xxh64("minecraft:lava", 0u64)
     if key == h_lava {
-        return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "lava", color_rgba: MRHI_VANILLA_LAVA_RGBA, style: MRHI_FLUID_STYLE_LIQUID })
+        return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "lava", still_tex: "", color_rgba: MRHI_VANILLA_LAVA_RGBA, no_tint: true, style: MRHI_FLUID_STYLE_LIQUID })
     }
     if content.canonical_from_resource_key_bridge(key) is .Some(ck) {
         if ck.kind == content.RES_KIND_FLUID || ck.kind == content.RES_KIND_CHEMICAL {
@@ -3264,10 +3286,10 @@ priv fn mrhi_lookup_fluid_or_chem(b: HostBridge, key: u64) -> Option<MrhiFluidIc
             }
             if ck.kind == content.RES_KIND_FLUID {
                 if content.canonical_fold_id28(h_water).to_u64() == ck.id_hash {
-                    return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "water", color_rgba: MRHI_VANILLA_WATER_RGBA, style: MRHI_FLUID_STYLE_LIQUID })
+                    return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "water", still_tex: "", color_rgba: MRHI_VANILLA_WATER_RGBA, no_tint: false, style: MRHI_FLUID_STYLE_LIQUID })
                 }
                 if content.canonical_fold_id28(h_lava).to_u64() == ck.id_hash {
-                    return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "lava", color_rgba: MRHI_VANILLA_LAVA_RGBA, style: MRHI_FLUID_STYLE_LIQUID })
+                    return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "lava", still_tex: "", color_rgba: MRHI_VANILLA_LAVA_RGBA, no_tint: true, style: MRHI_FLUID_STYLE_LIQUID })
                 }
             }
         }
@@ -3450,7 +3472,14 @@ priv fn mrhi_try_vfs_fluid_icon(b: HostBridge, spec: MrhiFluidIconSpec) -> Optio
         return .None
     }
     let pb: [u8] = spec.path
-    let col: u32 = spec.color_rgba
+    let col: u32 = if spec.no_tint { 0u32 } else { spec.color_rgba }
+    if spec.still_tex.len() > 0u64 {
+        if content.split_content_id(spec.still_tex) is .Some((sns, spath)) {
+            if mrhi_try_vfs_fluid_cand(b, sns, "", spath, ".png", col, false) is .Some(px) {
+                return .Some(move px)
+            }
+        }
+    }
     if spec.style == MRHI_FLUID_STYLE_INFUSE {
         if mrhi_try_vfs_fluid_cand(b, spec.ns, "infuse_type/", pb, ".png", col, false) is .Some(px) { return .Some(move px) }
         if mrhi_try_vfs_fluid_cand(b, spec.ns, "infuse_type/", "base", ".png", col, true) is .Some(px) { return .Some(move px) }

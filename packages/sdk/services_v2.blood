@@ -5783,6 +5783,25 @@ pub shareable service Data {
     /// Returns `FluidInfo` (source block state, bucket, fill/empty/vaporize sounds, density, viscosity,
     /// temperature in mK, luminosity, `is_gas`, and rarity) for any registered vanilla or `TBL_FLUID` modded fluid. Common.
     fn fluid_info(fluid_hash: u64) -> Option<FluidInfo>
+    /// Copies the UTF-8 atlas sprite ID (`"ns:path"`, such as `"tconstruct:block/fluid/molten/ore/iron/still"`
+    /// or `"minecraft:block/water_still"`) for `fluid_hash` into `out`, selecting `MFLX` `flow_tex` when
+    /// `flowing` is `true` and `still_tex` when `false`.
+    ///
+    /// Searches mounted `MCNT` `TBL_FLUID`/`MFLX` packs (across all mounted `.clot` slots) and vanilla
+    /// `water`/`flowing_water`/`lava`/`flowing_lava` (`FLUID_TEX_*`). Copies up to `out.len()` bytes and
+    /// returns the full UTF-8 byte length (pass an empty `out` to probe size without trapping). Returns `0`
+    /// for a known `TBL_FLUID` whose `MFLX` texture is unset, or `-1` when `fluid_hash` is `0`/unknown,
+    /// exceeds `FLUID_TEXTURE_MAX_BYTES` (`1024`), is denied, or returns a malformed reply. Returned
+    /// `block/` and `fluid/` sprite IDs can be hashed directly with `prim.id_hash_full` for `Ui.sprite`,
+    /// which crops vertical animated fluid strips to frame 0. Common.
+    fn fluid_texture(fluid_hash: u64, flowing: bool, mut out: [u8]) -> i64
+    /// Returns the `MFLX` flag bitmask (`content.MFLX_*`, including `FLUID_FLAG_NO_TINT`,
+    /// `FLUID_FLAG_TRANSLUCENT`, and `FLUID_FLAG_INVERTED_FLOW`) for `fluid_hash` from mounted `MCNT`
+    /// `TBL_FLUID`/`MFLX` packs (`.Some(0)` when a modded fluid has no `MFLX` record) or vanilla
+    /// water (`FLUID_FLAGS_WATER`) / lava (`FLUID_FLAGS_LAVA`). Returns `.None` when unknown or denied.
+    /// When `(flags & FLUID_FLAG_NO_TINT) != 0`, draw the fluid sprite untinted (`0xFFFFFFFF`) instead of
+    /// multiplying by `Data.fluid_tint`. Common.
+    fn fluid_flags(fluid_hash: u64) -> Option<u32>
     /// Returns the monotonic server datapack revision counter (`0` before first load, incremented
     /// on initial server load and on every `/reload`).
     fn data_revision() -> u64

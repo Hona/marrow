@@ -109,3 +109,170 @@ test "HOOK_ENTITY_SPAWN MSE1 decode, client denial, cancel WorldWrite gate, and 
         assert wout[0u64] == 1u8 && wire.get_u32_le(wout, 1u64) == 0x003F_76E4u32
     }
 }
+
+test "issue_961 OP_DATA_FLUID_TEXTURE and OP_DATA_FLUID_FLAGS across multi-clot, vanilla, and client hook" {
+    provide { sys.SysC, RtC } {
+        // Pack 0: plain TBL_FLUID without MFLX + fluid with MFLX and empty flow_tex.
+        let p0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        p0.add_fluid("demo", "plain_oil", content.FluidDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+            color_rgba: 0x1122_33FFu32, density: 900i32, viscosity: 1500u32, temp_mk: 300_000u32,
+            luminosity: 0u8, is_gas: false, flags: 0u32, block_id: 0u32, bucket_id: 0u32,
+            tex_still_id: 0u32, tex_flow_id: 0u32,
+        })
+        p0.add_fluid("tconstruct", "beetroot_soup", content.FluidDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+            color_rgba: 0x8416_0DFFu32, density: 1200i32, viscosity: 1200u32, temp_mk: 400_000u32,
+            luminosity: 0u8, is_gas: false, flags: 0u32, block_id: 0u32, bucket_id: 0u32,
+            tex_still_id: 0u32, tex_flow_id: 0u32,
+        })
+        let soup_ex: content.FluidExtras = content.fluid_extras_default()
+        soup_ex.still_tex = "tconstruct:block/fluid/food/stew/still"
+        soup_ex.flags = content.MFLX_REPLACEABLE
+        p0.set_fluid_extras("tconstruct", "beetroot_soup", soup_ex)
+        let .Ok(mcnt0) = content.ContentPackBuilder.finish_checked(move p0) else { assert false; return }
+
+        // Pack 1 (extra .clot slot): untinted custom-textured molten_iron.
+        let p1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        p1.add_fluid("tconstruct", "molten_iron", content.FluidDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+            color_rgba: 0xFFFF_FFFFu32, density: 2000i32, viscosity: 10_000u32, temp_mk: 1_100_000u32,
+            luminosity: 12u8, is_gas: false, flags: 0u32, block_id: 0u32, bucket_id: 0u32,
+            tex_still_id: 0u32, tex_flow_id: 0u32,
+        })
+        let iron_ex: content.FluidExtras = content.fluid_extras_default()
+        iron_ex.still_tex = "tconstruct:block/fluid/molten/ore/iron/still"
+        iron_ex.flow_tex = "tconstruct:block/fluid/molten/ore/iron/flowing"
+        iron_ex.flags = content.MFLX_REPLACEABLE | content.MFLX_NO_TINT | content.MFLX_ENTITY_INSIDE_EVENT
+        p1.set_fluid_extras("tconstruct", "molten_iron", iron_ex)
+        let .Ok(mcnt1) = content.ContentPackBuilder.finish_checked(move p1) else { assert false; return }
+
+        let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.set_section_bytes(mut cb0, pack.SECT_CONTENT_DEFS, 2u32, mcnt0.view_of())
+        let c0: Vec<u8> = cb0.finish()
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.set_section_bytes(mut cb1, pack.SECT_CONTENT_DEFS, 1u32, mcnt1.view_of())
+        let c1: Vec<u8> = cb1.finish()
+        let a0: u64 = test_alloc_copy(c0.view_of())
+        let a1: u64 = test_alloc_copy(c1.view_of())
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(256u64)
+        defer {
+            RtC.mrt_free(a0)
+            RtC.mrt_free(a1)
+            sys.SysC.msys_mem_free(out_addr)
+        }
+
+        // Client hook (is_server_hook = false) must be allowed because Data is Common.
+        let b0: HostBridge = HostBridge.new()
+        b0.is_headless_sim = false
+        b0.is_server_hook = false
+        b0.clot_addrs[0u64] = a0
+        b0.clot_lens[0u64] = c0.len()
+        b0.clot_addrs[1u64] = a1
+        b0.clot_lens[1u64] = c1.len()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        defer { let _drop: HostBridge = rt_slot_take<HostBridge>(bh) }
+
+        let h_iron: u64 = marrow.channel_hash("tconstruct:molten_iron")
+        let h_soup: u64 = marrow.channel_hash("tconstruct:beetroot_soup")
+        let h_oil: u64 = marrow.channel_hash("demo:plain_oil")
+        let h_water: u64 = marrow.channel_hash("minecraft:water")
+        let h_lava: u64 = marrow.channel_hash("minecraft:lava")
+        let h_empty: u64 = marrow.channel_hash("minecraft:empty")
+
+        let req: [u8; 16] = [0u8; 16]
+        let rbuf: [u8; 128] = [0u8; 128]
+
+        // Extra-slot molten_iron still_tex & flow_tex.
+        let want_still: str = "tconstruct:block/fluid/molten/ore/iron/still"
+        let want_flow: str = "tconstruct:block/fluid/molten/ore/iron/flowing"
+        assert marrow.encode_fluid_texture_req(mut req, h_iron, false, 100u32)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 112u32) == (12u64 + want_still.len()).to_i32()
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf)
+        assert wire.get_i64_le(rbuf, 0u64) == want_still.len().to_i64()
+        assert wire.get_u32_le(rbuf, 8u64) == want_still.len().to_u32()
+        assert std.bytes.eq(rbuf[12u64..(12u64 + want_still.len())], want_still)
+
+        assert marrow.encode_fluid_texture_req(mut req, h_iron, true, 100u32)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 112u32) == (12u64 + want_flow.len()).to_i32()
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf)
+        assert std.bytes.eq(rbuf[12u64..(12u64 + want_flow.len())], want_flow)
+
+        // Empty sizing probe (max_bytes = 0) and short buffer (max_bytes = 10) return full length cleanly.
+        assert marrow.encode_fluid_texture_req(mut req, h_iron, false, 0u32)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf[0u64..12u64])
+        assert wire.get_i64_le(rbuf, 0u64) == want_still.len().to_i64()
+        assert wire.get_u32_le(rbuf, 8u64) == 0u32
+
+        assert marrow.encode_fluid_texture_req(mut req, h_iron, false, 10u32)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 22u32) == 22i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf[0u64..22u64])
+        assert wire.get_i64_le(rbuf, 0u64) == want_still.len().to_i64()
+        assert wire.get_u32_le(rbuf, 8u64) == 10u32
+        assert std.bytes.eq(rbuf[12u64..22u64], "tconstruct")
+
+        // Known fluid with unset flow_tex or no MFLX returns total = 0; unknown returns -1.
+        assert marrow.encode_fluid_texture_req(mut req, h_soup, true, 64u32)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 76u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf[0u64..12u64])
+        assert wire.get_i64_le(rbuf, 0u64) == 0i64 && wire.get_u32_le(rbuf, 8u64) == 0u32
+
+        assert marrow.encode_fluid_texture_req(mut req, h_oil, false, 64u32)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 76u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf[0u64..12u64])
+        assert wire.get_i64_le(rbuf, 0u64) == 0i64
+
+        assert marrow.encode_fluid_texture_req(mut req, h_empty, false, 64u32)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 76u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf[0u64..12u64])
+        assert wire.get_i64_le(rbuf, 0u64) == -1i64
+
+        // Vanilla water/lava defaults.
+        assert marrow.encode_fluid_texture_req(mut req, h_water, true, 64u32)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 76u32) == (12u64 + marrow.FLUID_TEX_WATER_FLOW.len()).to_i32()
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf)
+        assert std.bytes.eq(rbuf[12u64..(12u64 + marrow.FLUID_TEX_WATER_FLOW.len())], marrow.FLUID_TEX_WATER_FLOW)
+
+        // Bad-arg and too-small guards for OP_DATA_FLUID_TEXTURE.
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req[0u64..8u64], out_addr, 76u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 75u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        req[8u64] = 2u8
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 76u32) == abi_vtable.SVC_ERR_BAD_ARG
+        req[8u64] = 0u8
+        req[9u64] = 1u8
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_TEXTURE, req, out_addr, 76u32) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // OP_DATA_FLUID_FLAGS: modded with MFLX_NO_TINT, tinted, no MFLX, vanilla, unknown, bad args.
+        let freq: [u8; 8] = [0u8; 8]
+        let fout: [u8; 5] = [0u8; 5]
+        wire.put_u64_le(mut freq, 0u64, h_iron)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_FLAGS, freq, out_addr, 5u32) == 5i32
+        sys.SysC.msys_mem_copy(out_addr, mut fout)
+        assert fout[0u64] == 1u8
+        assert wire.get_u32_le(fout, 1u64) == (content.MFLX_REPLACEABLE | content.MFLX_NO_TINT | content.MFLX_ENTITY_INSIDE_EVENT)
+
+        wire.put_u64_le(mut freq, 0u64, h_soup)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_FLAGS, freq, out_addr, 5u32) == 5i32
+        sys.SysC.msys_mem_copy(out_addr, mut fout)
+        assert fout[0u64] == 1u8 && wire.get_u32_le(fout, 1u64) == content.MFLX_REPLACEABLE
+
+        wire.put_u64_le(mut freq, 0u64, h_oil)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_FLAGS, freq, out_addr, 5u32) == 5i32
+        sys.SysC.msys_mem_copy(out_addr, mut fout)
+        assert fout[0u64] == 1u8 && wire.get_u32_le(fout, 1u64) == 0u32
+
+        wire.put_u64_le(mut freq, 0u64, h_lava)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_FLAGS, freq, out_addr, 5u32) == 5i32
+        sys.SysC.msys_mem_copy(out_addr, mut fout)
+        assert fout[0u64] == 1u8 && wire.get_u32_le(fout, 1u64) == marrow.FLUID_FLAGS_LAVA
+
+        wire.put_u64_le(mut freq, 0u64, h_empty)
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_FLAGS, freq, out_addr, 5u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut fout[0u64..1u64])
+        assert fout[0u64] == 0u8
+
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_FLAGS, freq[0u64..4u64], out_addr, 5u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_FLAGS, freq, out_addr, 4u32) == abi_vtable.SVC_ERR_TOO_SMALL
+    }
+}

@@ -10852,6 +10852,27 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn fluid_info(fluid_hash: u64) -> Option<FluidInfo> {
         std.sync.Shared.with_mutex<SimState, Option<FluidInfo>>(s, |mut st: SimState| -> Option<FluidInfo> { sim_fluid_info_locked(st.world_telemetry, fluid_hash) })
     }
+    fn fluid_texture(fluid_hash: u64, flowing: bool, mut out: [u8]) -> i64 {
+        if fluid_hash == 0u64 { return REGISTRY_IDS_ERR_NOT_FOUND }
+        let want: u64 = if out.len() < FLUID_TEXTURE_MAX_BYTES { out.len() } else { FLUID_TEXTURE_MAX_BYTES }
+        let (rc, staged): (i64, SimBytesBuf) = std.sync.Shared.with_mutex<SimState, (i64, SimBytesBuf)>(s, |mut st: SimState| -> (i64, SimBytesBuf) {
+            let tmp: [u8; 1024] = [0u8; 1024]
+            let r: i64 = sim_fluid_texture_locked(st, fluid_hash, flowing, mut tmp[0u64..want])
+            if r <= 0i64 {
+                return (r, SimBytesBuf.Missing)
+            }
+            let take: u64 = if r.to_u64() < want { r.to_u64() } else { want }
+            (r, sim_stage_bytes(tmp[0u64..take], take))
+        })
+        if rc > 0i64 {
+            let _ = sim_finish_bytes_i64(move staged, mut out)
+        }
+        rc
+    }
+    fn fluid_flags(fluid_hash: u64) -> Option<u32> {
+        if fluid_hash == 0u64 { return .None }
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> { sim_fluid_flags_locked(st, fluid_hash) })
+    }
 
     // --- 11: InputWrite ---
     fn action_set_held(action: u32, held: bool) {

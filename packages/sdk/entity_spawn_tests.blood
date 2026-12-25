@@ -265,3 +265,223 @@ test "issue_787_sim_host_resolves_finalize_spawn_event_entity_id" {
         assert WorldRead.entity_uuid(spawn_event_entity_id(ev_cow)) == .Some((900u64, 901u64))
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn es961_fluid_tex_codec_zero_alloc(raw_mcnt: [u8], h_iron: u64) -> bool {
+    let req: [u8; 16] = [0u8; 16]
+    if !encode_fluid_texture_req(mut req, h_iron, true, 64u32) { return false }
+    let .Some((dh, dfl, dmax)) = decode_fluid_texture_req(req) else { return false }
+    if dh != h_iron || !dfl || dmax != 64u32 { return false }
+    let buf: [u8; 64] = [0u8; 64]
+    let .Some(n) = mcnt_fluid_texture_copy(raw_mcnt, h_iron, false, mut buf) else { return false }
+    if n != 44i64 { return false }
+    if !std.bytes.eq(buf[0u64..44u64], "tconstruct:block/fluid/molten/ore/iron/still") { return false }
+    let .Some(fl) = mcnt_fluid_flags(raw_mcnt, h_iron) else { return false }
+    if (fl & FLUID_FLAG_NO_TINT) == 0u32 { return false }
+    let .Some(wn) = vanilla_fluid_texture_copy(channel_hash("minecraft:water"), false, mut buf) else { return false }
+    if wn != 27i64 { return false }
+    vanilla_fluid_flags(channel_hash("minecraft:lava")) == .Some(FLUID_FLAGS_LAVA)
+}
+
+priv layer Es961MockInvoker(mode: u8): VtableInvoker {
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_DATA { return abi_vtable.SVC_ERR_UNKNOWN_OP }
+        if op == OP_DATA_FLUID_TEXTURE {
+            let .Some((_fh, flowing, req_max)) = decode_fluid_texture_req(in_bytes) else {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            if mode == 1u8 {
+                // Malformed: claims total=10, copied=2 when caller requested 64.
+                wire.put_i64_le(mut out_buf, 0u64, 10i64)
+                wire.put_u32_le(mut out_buf, 8u64, 2u32)
+                return 14i32
+            }
+            if mode == 2u8 {
+                // Oversized total > FLUID_TEXTURE_MAX_BYTES.
+                wire.put_i64_le(mut out_buf, 0u64, 2048i64)
+                wire.put_u32_le(mut out_buf, 8u64, 0u32)
+                return 12i32
+            }
+            let src: [u8] = if flowing { "demo:block/goo_flowing" } else { "demo:block/goo_still" }
+            let want: u64 = req_max.to_u64()
+            let cp: u64 = if src.len() < want { src.len() } else { want }
+            wire.put_i64_le(mut out_buf, 0u64, src.len().to_i64())
+            wire.put_u32_le(mut out_buf, 8u64, cp.to_u32())
+            let _w: u64 = copy_bytes_into(src[0u64..cp], mut out_buf[12u64..(12u64 + cp)])
+            return (12u64 + cp).to_i32()
+        }
+        if op == OP_DATA_FLUID_FLAGS {
+            if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            if mode == 1u8 {
+                out_buf[0u64] = 0u8
+                return 1i32
+            }
+            out_buf[0u64] = 1u8
+            wire.put_u32_le(mut out_buf, 1u64, FLUID_FLAG_NO_TINT | FLUID_FLAG_TRANSLUCENT)
+            return 5i32
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+}
+
+test "issue_961 Data.fluid_texture and Data.fluid_flags codec, SimHost, and BmodDataLayer" {
+    assert FLUID_FLAG_NO_TINT == content.MFLX_NO_TINT
+    assert FLUID_FLAG_TRANSLUCENT == content.MFLX_TRANSLUCENT
+    assert FLUID_FLAG_INVERTED_FLOW == content.MFLX_INVERTED_FLOW
+    assert (FLUID_FLAGS_WATER & FLUID_FLAG_NO_TINT) == 0u32
+    assert (FLUID_FLAGS_LAVA & FLUID_FLAG_NO_TINT) != 0u32
+
+    // Request codec rejects short, long, invalid flowing byte, and non-zero reserved bytes.
+    let short_req: [u8; 15] = [0u8; 15]
+    assert !encode_fluid_texture_req(mut short_req, 1u64, false, 0u32)
+    assert decode_fluid_texture_req(short_req).is_none()
+    let long_req: [u8; 17] = [0u8; 17]
+    assert decode_fluid_texture_req(long_req).is_none()
+    let bad_req: [u8; 16] = [0u8; 16]
+    bad_req[8u64] = 2u8
+    assert decode_fluid_texture_req(bad_req).is_none()
+    bad_req[8u64] = 0u8
+    bad_req[11u64] = 1u8
+    assert decode_fluid_texture_req(bad_req).is_none()
+
+    // Build MCNT with untinted molten_iron, tinted stew (unset flow_tex), and plain oil (no MFLX).
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    b.add_fluid("tconstruct", "molten_iron", content.FluidDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        color_rgba: 0xFFFF_FFFFu32, density: 2000i32, viscosity: 10_000u32, temp_mk: 1_100_000u32,
+        luminosity: 12u8, is_gas: false, flags: 0u32, block_id: 0u32, bucket_id: 0u32,
+        tex_still_id: 0u32, tex_flow_id: 0u32,
+    })
+    let ex_iron: content.FluidExtras = content.fluid_extras_default()
+    ex_iron.still_tex = "tconstruct:block/fluid/molten/ore/iron/still"
+    ex_iron.flow_tex = "tconstruct:block/fluid/molten/ore/iron/flowing"
+    ex_iron.flags = content.MFLX_NO_TINT | content.MFLX_REPLACEABLE
+    b.set_fluid_extras("tconstruct", "molten_iron", ex_iron)
+
+    b.add_fluid("tconstruct", "beetroot_soup", content.FluidDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        color_rgba: 0x8416_0DFFu32, density: 1200i32, viscosity: 1200u32, temp_mk: 400_000u32,
+        luminosity: 0u8, is_gas: false, flags: 0u32, block_id: 0u32, bucket_id: 0u32,
+        tex_still_id: 0u32, tex_flow_id: 0u32,
+    })
+    let ex_soup: content.FluidExtras = content.fluid_extras_default()
+    ex_soup.still_tex = "tconstruct:block/fluid/food/stew/still"
+    b.set_fluid_extras("tconstruct", "beetroot_soup", ex_soup)
+
+    b.add_fluid("demo", "oil", content.FluidDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        color_rgba: 0x1122_33FFu32, density: 900i32, viscosity: 1200u32, temp_mk: 300_000u32,
+        luminosity: 0u8, is_gas: false, flags: 0u32, block_id: 0u32, bucket_id: 0u32,
+        tex_still_id: 0u32, tex_flow_id: 0u32,
+    })
+    let .Ok(mcnt) = content.ContentPackBuilder.finish_checked(move b) else { assert false; return }
+
+    let h_iron: u64 = channel_hash("tconstruct:molten_iron")
+    let h_soup: u64 = channel_hash("tconstruct:beetroot_soup")
+    let h_oil: u64 = channel_hash("demo:oil")
+    let h_water: u64 = channel_hash("minecraft:water")
+    let h_fwater: u64 = channel_hash("minecraft:flowing_water")
+    let h_lava: u64 = channel_hash("minecraft:lava")
+    let h_flava: u64 = channel_hash("minecraft:flowing_lava")
+    let h_empty: u64 = channel_hash("minecraft:empty")
+    assert es961_fluid_tex_codec_zero_alloc(mcnt.view_of(), h_iron)
+
+    let s = sim_new()
+    defer sim_close(move s)
+    sim_set_content_pack(s, move mcnt)
+
+    provide { SimHost(s) } {
+        let buf: [u8; 128] = [0u8; 128]
+        let empty: [u8; 0] = []
+        let tiny: [u8; 10] = [0u8; 10]
+
+        // Vanilla defaults.
+        let nw: i64 = Data.fluid_texture(h_water, false, mut buf)
+        assert nw == FLUID_TEX_WATER_STILL.len().to_i64() && std.bytes.eq(buf[0u64..nw.to_u64()], FLUID_TEX_WATER_STILL)
+        let nwf: i64 = Data.fluid_texture(h_fwater, true, mut buf)
+        assert nwf == FLUID_TEX_WATER_FLOW.len().to_i64() && std.bytes.eq(buf[0u64..nwf.to_u64()], FLUID_TEX_WATER_FLOW)
+        let nl: i64 = Data.fluid_texture(h_lava, false, mut buf)
+        assert nl == FLUID_TEX_LAVA_STILL.len().to_i64() && std.bytes.eq(buf[0u64..nl.to_u64()], FLUID_TEX_LAVA_STILL)
+        let nlf: i64 = Data.fluid_texture(h_flava, true, mut buf)
+        assert nlf == FLUID_TEX_LAVA_FLOW.len().to_i64() && std.bytes.eq(buf[0u64..nlf.to_u64()], FLUID_TEX_LAVA_FLOW)
+        assert Data.fluid_flags(h_water) == .Some(FLUID_FLAGS_WATER)
+        assert Data.fluid_flags(h_lava) == .Some(FLUID_FLAGS_LAVA)
+
+        // Unknown and zero hashes.
+        assert Data.fluid_texture(h_empty, false, mut buf) == -1i64
+        assert Data.fluid_texture(0u64, false, mut buf) == -1i64
+        assert Data.fluid_flags(h_empty).is_none()
+        assert Data.fluid_flags(0u64).is_none()
+
+        // MCNT + MFLX lookups, sizing probe, and short buffer without trapping.
+        assert Data.fluid_texture(h_iron, false, mut empty) == 44i64
+        assert Data.fluid_texture(h_iron, false, mut tiny) == 44i64
+        assert std.bytes.eq(tiny, "tconstruct")
+        let ni: i64 = Data.fluid_texture(h_iron, true, mut buf)
+        assert ni == 46i64 && std.bytes.eq(buf[0u64..46u64], "tconstruct:block/fluid/molten/ore/iron/flowing")
+        assert Data.fluid_flags(h_iron) == .Some(content.MFLX_NO_TINT | content.MFLX_REPLACEABLE)
+
+        let ns: i64 = Data.fluid_texture(h_soup, false, mut buf)
+        assert ns == 38i64 && std.bytes.eq(buf[0u64..38u64], "tconstruct:block/fluid/food/stew/still")
+        assert Data.fluid_texture(h_soup, true, mut buf) == 0i64
+        assert Data.fluid_flags(h_soup) == .Some(0u32)
+        assert Data.fluid_texture(h_oil, false, mut buf) == 0i64
+        assert Data.fluid_flags(h_oil) == .Some(0u32)
+    }
+
+    // SimHost overrides (including oversized > 1024 rejection and flag masking).
+    let huge_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1025u64)
+    let hi: u64 = 0u64
+    while hi < 1025u64 { huge_b.push_byte('a'); hi += 1u64 }
+    let huge_s: str = huge_b.to_str() catch { std.Malformed { .. } => "" }
+    sim_set_fluid_texture(s, h_oil, "demo:block/oil_custom_still", huge_s)
+    sim_set_fluid_flags(s, h_oil, FLUID_FLAG_NO_TINT | (1u32 << 31u32))
+    provide { SimHost(s) } {
+        let buf: [u8; 64] = [0u8; 64]
+        let no: i64 = Data.fluid_texture(h_oil, false, mut buf)
+        assert no == 27i64 && std.bytes.eq(buf[0u64..27u64], "demo:block/oil_custom_still")
+        assert Data.fluid_texture(h_oil, true, mut buf) == -1i64
+        assert Data.fluid_flags(h_oil) == .Some(FLUID_FLAG_NO_TINT)
+    }
+
+    // BmodDataLayer proxy: happy path, probe, short buffer, denied cap, and malformed replies.
+    let ctx_ok: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 1u64, host_ctx: 1u64, mod_slot: 0u32,
+        granted_caps: abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA),
+    }
+    let ctx_no: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 1u64, host_ctx: 1u64, mod_slot: 0u32, granted_caps: 0u64,
+    }
+    provide { Es961MockInvoker(0u8) } {
+        provide { marrow.Data = BmodDataLayer(ctx_ok) } {
+            let buf: [u8; 64] = [0u8; 64]
+            let empty: [u8; 0] = []
+            let tiny: [u8; 4] = [0u8; 4]
+            assert Data.fluid_texture(0u64, false, mut buf) == -1i64
+            assert Data.fluid_texture(h_oil, false, mut empty) == 20i64
+            assert Data.fluid_texture(h_oil, false, mut tiny) == 20i64 && std.bytes.eq(tiny, "demo")
+            assert Data.fluid_texture(h_oil, true, mut buf) == 22i64 && std.bytes.eq(buf[0u64..22u64], "demo:block/goo_flowing")
+            assert Data.fluid_flags(0u64).is_none()
+            assert Data.fluid_flags(h_oil) == .Some(FLUID_FLAG_NO_TINT | FLUID_FLAG_TRANSLUCENT)
+        }
+        provide { marrow.Data = BmodDataLayer(ctx_no) } {
+            let buf: [u8; 64] = [0u8; 64]
+            assert Data.fluid_texture(h_oil, false, mut buf) == -1i64
+            assert Data.fluid_flags(h_oil).is_none()
+        }
+    }
+    provide { Es961MockInvoker(1u8) } {
+        provide { marrow.Data = BmodDataLayer(ctx_ok) } {
+            let buf: [u8; 64] = [0u8; 64]
+            assert Data.fluid_texture(h_oil, false, mut buf) == -1i64
+            assert Data.fluid_flags(h_oil).is_none()
+        }
+    }
+    provide { Es961MockInvoker(2u8) } {
+        provide { marrow.Data = BmodDataLayer(ctx_ok) } {
+            let buf: [u8; 64] = [0u8; 64]
+            assert Data.fluid_texture(h_oil, false, mut buf) == -1i64
+        }
+    }
+}

@@ -387,6 +387,29 @@ pub fn ContentPackView.fluid_extras_at(v: ContentPackView, raw: [u8], idx: u32) 
     .Some(decode_mflx_at(raw, v.fluid_extras.off + i * v.fluid_extras.stride))
 }
 
+/// Looks up a `FluidExtrasEntry` by `fluid_hash` in `O(log N)` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.find_fluid_extras(v: ContentPackView, raw: [u8], fluid_hash: u64) -> Option<FluidExtrasEntry> {
+    if fluid_hash == 0u64 || v.fluid_extras.count == 0u64 || raw.len() < v.total_bytes { return .None }
+    if lower_bound_hash(raw, v.fluid_extras, fluid_hash) is .Some(i) {
+        let d: FluidExtrasEntry = decode_mflx_at(raw, v.fluid_extras.off + i.to_u64() * v.fluid_extras.stride)
+        if !mflx_fields_valid(d) { return .None }
+        return .Some(d)
+    }
+    .None
+}
+
+/// Looks up a `FluidExtrasEntry` by `fluid_hash` in a raw `MCNT` buffer in `O(log N)` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn find_fluid_extras(raw: [u8], fluid_hash: u64) -> Option<FluidExtrasEntry> {
+    if fluid_hash == 0u64 { return .None }
+    let v: ContentPackView = match ContentPackView.open_fast(raw) {
+        .Ok { value } => value,
+        .Err { .. } => return .None,
+    }
+    v.find_fluid_extras(raw, fluid_hash)
+}
+
 test "mflx_fluid_extras_roundtrip_and_merge" {
     assert MCNT_MFLX_DIR_EXT_OFF == 0x0CCu64
     let b1: ContentPackBuilder = ContentPackBuilder.new()
@@ -420,6 +443,22 @@ test "mflx_fluid_extras_roundtrip_and_merge" {
     let .Ok(merged) = merge_content_packs_strict([move raw1, move raw2]) else { assert false; return }
     let .Ok(vm) = ContentPackView.open(merged.view_of()) else { assert false; return }
     assert vm.fluid_extras_count() == 2u32
+    let h_thatch: u64 = id_hash("decorative_blocks", "thatch")
+    let h_oil: u64 = id_hash("demo", "oil")
+    let .Some(ft) = vm.find_fluid_extras(merged.view_of(), h_thatch) else { assert false; return }
+    assert (ft.flags & MFLX_NO_TINT) != 0u32
+    assert std.bytes.eq(vm.read_str(merged.view_of(), ft.flow_off, ft.flow_len), "decorative_blocks:block/thatch_flowing")
+    let .Some(fo) = find_fluid_extras(merged.view_of(), h_oil) else { assert false; return }
+    assert fo.still_len == 0u32 && fo.flow_len == 0u32 && fo.flags == 0u32
+    assert find_fluid_extras(merged.view_of(), id_hash("demo", "missing")).is_none()
+    assert find_fluid_extras(merged.view_of(), 0u64).is_none()
+    assert vm.find_fluid_extras(merged.view_of()[0u64..(merged.len() - 1u64)], h_thatch).is_none()
+    // Corrupt MFLX flags bit above MFLX_FLAGS_MASK is rejected by find_fluid_extras.
+    let corrupt: Vec<u8> = merged.clone()
+    let c_off: u64 = vm.fluid_extras.off + 48u64
+    let c_hash: u64 = wire.get_u64_le(corrupt.view_of(), vm.fluid_extras.off)
+    wire.put_u32_le(mut corrupt.view_of_mut(), c_off, 1u32 << 30u32)
+    assert find_fluid_extras(corrupt.view_of(), c_hash).is_none()
 
     let bad: ContentPackBuilder = ContentPackBuilder.new()
     let bex: FluidExtras = fluid_extras_default()
