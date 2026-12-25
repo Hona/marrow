@@ -167,7 +167,7 @@ try {
         $BsShaderSrc = Join-Path $SrcDir "mc264\shaders\bs"
         $BsShaderDst = Join-Path $AgentClasses "META-INF\marrow\shaders\bs"
         New-Item -ItemType Directory -Force -Path $BsShaderDst | Out-Null
-        foreach ($sf in @("bs_common.glsl", "bs_terrain.glsl", "terrain_gbuf.vert", "terrain_gbuf_solid.frag", "terrain_gbuf_cutout.frag", "shadow_terrain.vert", "shadow_terrain_solid.vert")) {
+        foreach ($sf in @("bs_common.glsl", "bs_terrain.glsl", "terrain_gbuf.vert", "terrain_gbuf_solid.frag", "terrain_gbuf_cutout.frag", "shadow_terrain.vert", "shadow_terrain_solid.vert", "shadow_cutout.frag")) {
             Copy-Item -LiteralPath (Join-Path $BsShaderSrc $sf) -Destination (Join-Path $BsShaderDst $sf) -Force
         }
         Write-Output "[build-core] compiled com.marrow.mc264 ($($Mc264Src.Count) files)"

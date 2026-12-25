@@ -58,8 +58,8 @@ import org.lwjgl.util.shaderc.Shaderc;
  *   <li>Vanilla {@code core/terrain.{vsh,fsh}} (after {@link TerrainShaderAccel} so compact
  *       64-byte quads, pre-multiplied MVP, and fast sampling remain active).</li>
  *   <li>Bloodstream v2 {@code terrain_gbuf.vert}, {@code terrain_gbuf_{solid,cutout}.frag},
- *       {@code shadow_terrain.vert}, and {@code shadow_terrain_solid.vert} (lazily recompiled
- *       only when at least one hook is active).</li>
+ *       {@code shadow_terrain.vert}, {@code shadow_terrain_solid.vert}, and
+ *       {@code shadow_cutout.frag} (lazily recompiled only when at least one hook is active).</li>
  * </ol>
  *
  * <p>When no terrain hook is present, every hook point short-circuits on a single volatile read
@@ -82,8 +82,10 @@ public final class TerrainShaderHooks {
 
     /** Required entry function name inside {@code terrain_hook.vsh}. */
     public static final String VERTEX_ENTRY = "marrow_terrain_vertex";
-    /** Required entry function name inside {@code terrain_hook.fsh}. */
+    /** Post-sample entry function name inside {@code terrain_hook.fsh}. */
     public static final String FRAGMENT_ENTRY = "marrow_terrain_fragment";
+    /** Optional pre-sample UV entry function name inside {@code terrain_hook.fsh}. */
+    public static final String UV_ENTRY = "marrow_terrain_uv";
 
     /** Matches {@code marrow.GPU_BIND_NONE}. */
     public static final int BIND_NONE = 0;
@@ -144,6 +146,22 @@ public final class TerrainShaderHooks {
         };
         """;
 
+    /** Canonical GLSL definition of {@code MarrowTerrainUv} shared across vanilla and Bloodstream v2. */
+    public static final String GLSL_UV_STRUCT = """
+        struct MarrowTerrainUv {
+            vec2 uv0;
+            vec4 uvBounds;
+            vec2 atlasSize;
+            vec3 localPos;
+            vec3 blockOffsetPos;
+            ivec3 chunkPos;
+            uint matBits;
+            uint auxBits;
+            float gameTime;
+            bool isCutout;
+        };
+        """;
+
     /** Canonical GLSL definition of {@code MarrowTerrainFrag} shared across vanilla and Bloodstream v2. */
     public static final String GLSL_FRAG_STRUCT = """
         struct MarrowTerrainFrag {
@@ -188,11 +206,33 @@ public final class TerrainShaderHooks {
         layout(location = 11) flat out uvec2 marrowThMeta;
         """;
 
+    private static final String VANILLA_VSH_UV_BOUNDS_VARYING =
+        "layout(location = 11) flat out vec4 marrowThUvBounds;\n";
+
+    private static final String VANILLA_FSH_UV_BOUNDS_VARYING =
+        "layout(location = 11) flat in vec4 marrowThUvBounds;\n";
+
     private static final String BS_FSH_VARYINGS = """
         layout(location = 8) in vec3 marrowThLocalPos;
         layout(location = 9) flat in vec3 marrowThBlockOff;
         layout(location = 10) flat in ivec3 marrowThChunkPos;
         layout(location = 11) flat in uvec2 marrowThMeta;
+        """;
+
+    private static final String BS_SHADOW_VSH_VARYINGS = """
+        layout(location = 3) out vec3 marrowThLocalPos;
+        layout(location = 4) flat out vec3 marrowThBlockOff;
+        layout(location = 5) flat out ivec3 marrowThChunkPos;
+        layout(location = 6) flat out uvec2 marrowThMeta;
+        layout(location = 7) flat out vec4 marrowThUvBounds;
+        """;
+
+    private static final String BS_SHADOW_FSH_VARYINGS = """
+        layout(location = 3) in vec3 marrowThLocalPos;
+        layout(location = 4) flat in vec3 marrowThBlockOff;
+        layout(location = 5) flat in ivec3 marrowThChunkPos;
+        layout(location = 6) flat in uvec2 marrowThMeta;
+        layout(location = 7) flat in vec4 marrowThUvBounds;
         """;
 
     private static final String VANILLA_NORMAL_HELPER_STD = """
@@ -242,6 +282,139 @@ public final class TerrainShaderHooks {
                 }
             }
             return l2 > 1e-12 ? nRaw * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
+        }
+        """;
+
+    private static final String VANILLA_UV_BOUNDS_HELPER_STD = """
+        vec4 marrowThComputeUvBounds(usamplerBuffer vb, ivec2 offsets, uvec4 pd1, uvec4 pd2) {
+            int bBase = offsets.y + int(pd2.y) * PER_BAKED_FACE_INCREMENT;
+            int i1 = bBase + PER_BAKED_FACE_VERTEX_INCREMENT;
+            int i2 = bBase + 2 * PER_BAKED_FACE_VERTEX_INCREMENT;
+            int i3 = bBase + 3 * PER_BAKED_FACE_VERTEX_INCREMENT;
+            vec2 t0 = vec2(uintBitsToFloat(texelFetch(vb, bBase).w), uintBitsToFloat(texelFetch(vb, bBase + 1).r));
+            vec2 t1 = vec2(uintBitsToFloat(texelFetch(vb, i1).w), uintBitsToFloat(texelFetch(vb, i1 + 1).r));
+            vec2 t2 = vec2(uintBitsToFloat(texelFetch(vb, i2).w), uintBitsToFloat(texelFetch(vb, i2 + 1).r));
+            vec2 t3 = vec2(uintBitsToFloat(texelFetch(vb, i3).w), uintBitsToFloat(texelFetch(vb, i3 + 1).r));
+            return vec4(min(min(t0, t1), min(t2, t3)), max(max(t0, t1), max(t2, t3)));
+        }
+        """;
+
+    private static final String VANILLA_UV_BOUNDS_HELPER_COMPACT = """
+        vec4 marrowThComputeUvBounds(usamplerBuffer vb, ivec2 offsets, uvec4 pd1, uvec4 pd2) {
+            uint shortIdx = (pd1.x >> 24u) | ((pd1.y & 0xFFu) << 8u);
+            int qIdx = (shortIdx != 0xFFFFu) ? int(shortIdx) : int(pd2.y);
+            int bBase = offsets.y + (qIdx << 2);
+            vec2 t0 = uintBitsToFloat(texelFetch(vb, bBase).zw);
+            vec2 t1 = uintBitsToFloat(texelFetch(vb, bBase + 1).zw);
+            vec2 t2 = uintBitsToFloat(texelFetch(vb, bBase + 2).zw);
+            vec2 t3 = uintBitsToFloat(texelFetch(vb, bBase + 3).zw);
+            return vec4(min(min(t0, t1), min(t2, t3)), max(max(t0, t1), max(t2, t3)));
+        }
+        """;
+
+    private static final String GLSL_CLAMP_UV_HELPER = """
+        vec2 marrowThClampUv(vec2 uv, vec2 origUv, vec4 uvBounds, vec2 atlasSize) {
+            vec2 bMin = min(uvBounds.xy, uvBounds.zw);
+            vec2 bMax = max(uvBounds.xy, uvBounds.zw);
+            vec2 mid = 0.5 * (bMin + bMax);
+            vec2 halfPx = 0.5 / max(atlasSize, vec2(1.0));
+            vec2 lo = min(bMin + halfPx, mid);
+            vec2 hi = max(bMax - halfPx, mid);
+            vec2 safe = vec2(
+                (isnan(uv.x) || isinf(uv.x)) ? origUv.x : uv.x,
+                (isnan(uv.y) || isinf(uv.y)) ? origUv.y : uv.y
+            );
+            vec2 clamped = clamp(safe, lo, hi);
+            return vec2(uv.x == origUv.x ? origUv.x : clamped.x, uv.y == origUv.y ? origUv.y : clamped.y);
+        }
+        """;
+
+    private static final String VANILLA_UV_SAMPLE_HELPERS_STD = """
+        vec4 marrowThSampleNearestStd(sampler2D source, vec2 uv, vec2 pixelSize, vec2 du, vec2 dv) {
+            vec2 texelScreenSize = max(sqrt(du * du + dv * dv), vec2(1e-10));
+            return sampleNearest(source, uv, pixelSize, du, dv, texelScreenSize);
+        }
+        vec4 marrowThSampleRGSSStd(sampler2D source, vec2 uv, vec2 pixelSize, vec2 du, vec2 dv) {
+            vec2 texelScreenSize = max(sqrt(du * du + dv * dv), vec2(1e-10));
+            float maxTexelSize = max(texelScreenSize.x, texelScreenSize.y);
+            float minPixelSize = min(pixelSize.x, pixelSize.y);
+            float blendFactor = smoothstep(minPixelSize, minPixelSize * 2.0, maxTexelSize);
+            float duLength = length(du);
+            float dvLength = length(dv);
+            float effectiveDerivative = sqrt(min(duLength, dvLength) * max(duLength, dvLength));
+            float mipLevelExact = max(0.0, log2(max(effectiveDerivative, 1e-20) / minPixelSize));
+            float mipLevelLow = floor(mipLevelExact);
+            float mipLevelHigh = mipLevelLow + 1.0;
+            float mipBlend = fract(mipLevelExact);
+            const vec2 offsets[4] = vec2[](
+                vec2(0.125, 0.375),
+                vec2(-0.125, -0.375),
+                vec2(0.375, -0.125),
+                vec2(-0.375, 0.125)
+            );
+            vec4 rgssColorLow = vec4(0.0);
+            vec4 rgssColorHigh = vec4(0.0);
+            for (int i = 0; i < 4; ++i) {
+                vec2 sampleUV = uv + offsets[i] * pixelSize;
+                rgssColorLow += textureLod(source, sampleUV, mipLevelLow);
+                rgssColorHigh += textureLod(source, sampleUV, mipLevelHigh);
+            }
+            vec4 rgssColor = mix(rgssColorLow * 0.25, rgssColorHigh * 0.25, mipBlend);
+            vec4 nearestColor = sampleNearest(source, uv, pixelSize, du, dv, texelScreenSize);
+            return mix(nearestColor, rgssColor, blendFactor);
+        }
+        """;
+
+    private static final String VANILLA_UV_SAMPLE_HELPERS_FAST = """
+        #ifdef MARROW_FAST_TEXTURE_SAMPLING
+        vec4 marrowThSampleNearestFast(sampler2D source, vec2 uv, vec2 texSize, vec2 pixelSize, vec2 du, vec2 dv) {
+            vec2 invTexelScreenSize = inversesqrt(max(du * du + dv * dv, vec2(1e-20)));
+            return marrowSampleNearestInv(source, uv, texSize, pixelSize, du, dv, invTexelScreenSize);
+        }
+        vec4 marrowThSampleRGSSFast(sampler2D source, vec2 uv, vec2 texSize, vec2 pixelSize, vec2 du, vec2 dv) {
+            vec2 lenSq = du * du + dv * dv;
+            float maxLenSq = max(lenSq.x, lenSq.y);
+            float minPixelSize = min(pixelSize.x, pixelSize.y);
+            if (maxLenSq <= minPixelSize * minPixelSize) {
+                return marrowSampleNearestInv(source, uv, texSize, pixelSize, du, dv, inversesqrt(max(lenSq, vec2(1e-20))));
+            }
+            float maxTexelSize = sqrt(maxLenSq);
+            float blendFactor = smoothstep(minPixelSize, minPixelSize * 2.0, maxTexelSize);
+            if (blendFactor <= 0.0) {
+                return marrowSampleNearestInv(source, uv, texSize, pixelSize, du, dv, inversesqrt(max(lenSq, vec2(1e-20))));
+            }
+            float duLength = length(du);
+            float dvLength = length(dv);
+            float effectiveDerivative = sqrt(duLength * dvLength);
+            float mipLevelExact = max(0.0, log2(max(effectiveDerivative, 1e-20) / minPixelSize));
+            const vec2 offsets[4] = vec2[](
+                vec2(0.125, 0.375),
+                vec2(-0.125, -0.375),
+                vec2(0.375, -0.125),
+                vec2(-0.375, 0.125)
+            );
+            vec4 rgssColor = vec4(0.0);
+            for (int i = 0; i < 4; ++i) {
+                rgssColor += textureLod(source, uv + offsets[i] * pixelSize, mipLevelExact);
+            }
+            rgssColor *= 0.25;
+            if (blendFactor >= 1.0) {
+                return rgssColor;
+            }
+            vec4 nearestColor = marrowSampleNearestInv(source, uv, texSize, pixelSize, du, dv, inversesqrt(max(lenSq, vec2(1e-20))));
+            return mix(nearestColor, rgssColor, blendFactor);
+        }
+        #endif
+        """;
+
+    private static final String BS_UV_SAMPLE_HELPER = """
+        vec4 marrowThSampleAtlasCrisp(sampler2D atlas, vec2 uv, vec2 pixelSize, vec2 du, vec2 dv) {
+            vec2 texelScreenSize = max(sqrt(du * du + dv * dv), vec2(1e-7));
+            vec2 uvTexel = uv / pixelSize;
+            vec2 center = floor(uvTexel + 0.5) - 0.5;
+            vec2 off = uvTexel - center;
+            off = clamp((off - 0.5) * pixelSize / texelScreenSize + 0.5, vec2(0.0), vec2(1.0));
+            return textureGrad(atlas, (center + off) * pixelSize, du, dv);
         }
         """;
 
@@ -329,6 +502,7 @@ public final class TerrainShaderHooks {
         String modId,
         ShaderType stage,
         String entryFn,
+        String uvEntryFn,
         String vanillaGlsl,
         String bloodstreamGlsl,
         boolean needsNormal,
@@ -337,6 +511,16 @@ public final class TerrainShaderHooks {
     ) {
         public ResolvedSnippet {
             bindings = List.copyOf(bindings);
+        }
+
+        /** Returns {@code true} when this snippet defines {@code marrow_terrain_vertex} or {@code marrow_terrain_fragment}. */
+        public boolean hasPrimaryEntry() {
+            return entryFn != null;
+        }
+
+        /** Returns {@code true} when this fragment snippet defines {@code marrow_terrain_uv}. */
+        public boolean hasUvEntry() {
+            return uvEntryFn != null;
         }
     }
 
@@ -380,6 +564,7 @@ public final class TerrainShaderHooks {
         byte[] gbufCutoutFragSpv,
         byte[] shadowSolidVertSpv,
         byte[] shadowCutoutVertSpv,
+        byte[] shadowCutoutFragSpv,
         List<Diagnostic> diagnostics
     ) {
         public BloodstreamCompiled {
@@ -400,9 +585,11 @@ public final class TerrainShaderHooks {
         private final long generation;
         private final List<ResolvedSnippet> vertexHooks;
         private final List<ResolvedSnippet> fragmentHooks;
+        private final List<ResolvedSnippet> uvHooks;
         private final List<GlobalBinding> bindings;
         private final List<Diagnostic> diagnostics;
         private final List<String> modIds;
+        private final boolean hasPostFragmentHooks;
         private final boolean needsNormal;
         private final boolean fragMayDiscard;
         private final boolean hasUboBinding;
@@ -434,11 +621,17 @@ public final class TerrainShaderHooks {
                 mods.add(s.modId());
                 if (s.needsNormal()) norm = true;
             }
+            List<ResolvedSnippet> uvs = new ArrayList<>();
+            boolean postFrag = false;
             for (ResolvedSnippet s : this.fragmentHooks) {
                 mods.add(s.modId());
+                if (s.hasUvEntry()) uvs.add(s);
+                if (s.hasPrimaryEntry()) postFrag = true;
                 if (s.needsNormal()) norm = true;
                 if (s.mayDiscard()) disc = true;
             }
+            this.uvHooks = List.copyOf(uvs);
+            this.hasPostFragmentHooks = postFrag;
             this.modIds = List.copyOf(mods);
             this.needsNormal = norm;
             this.fragMayDiscard = disc;
@@ -471,8 +664,12 @@ public final class TerrainShaderHooks {
         public boolean isEmpty() { return vertexHooks.isEmpty() && fragmentHooks.isEmpty(); }
         /** Returns {@code true} when at least one vertex hook is active. */
         public boolean hasVertexHooks() { return !vertexHooks.isEmpty(); }
-        /** Returns {@code true} when at least one fragment hook is active. */
+        /** Returns {@code true} when at least one fragment-stage snippet (UV or post-sample) is active. */
         public boolean hasFragmentHooks() { return !fragmentHooks.isEmpty(); }
+        /** Returns {@code true} when at least one {@code marrow_terrain_uv} hook is active. */
+        public boolean hasUvHooks() { return !uvHooks.isEmpty(); }
+        /** Returns {@code true} when at least one post-sample {@code marrow_terrain_fragment} hook is active. */
+        public boolean hasPostFragmentHooks() { return hasPostFragmentHooks; }
         /** Returns {@code true} when any active hook references {@code normal}. */
         public boolean needsNormal() { return needsNormal; }
         /** Returns {@code true} when any active fragment hook references {@code discard} or {@code discardFrag}. */
@@ -483,8 +680,10 @@ public final class TerrainShaderHooks {
         public boolean hasTextureBinding() { return hasTextureBinding; }
         /** Active vertex hooks in deterministic topological pack order. */
         public List<ResolvedSnippet> vertexHooks() { return vertexHooks; }
-        /** Active fragment hooks in deterministic topological pack order. */
+        /** Active fragment-stage snippets (UV, post-sample, or both) in deterministic topological pack order. */
         public List<ResolvedSnippet> fragmentHooks() { return fragmentHooks; }
+        /** Active fragment-stage snippets defining {@code marrow_terrain_uv}, in topological pack order. */
+        public List<ResolvedSnippet> uvHooks() { return uvHooks; }
         /** Assigned global {@code set = 0} custom terrain bindings. */
         public List<GlobalBinding> bindings() { return bindings; }
         /** Diagnostics recorded while building this plan. */
@@ -642,26 +841,38 @@ public final class TerrainShaderHooks {
 
         // Pre-check vanilla core/terrain anchors so a resource-pack override of terrain.vsh cannot
         // leave terrain.fsh with unmatched extra varyings (regardless of loadShader iteration order).
-        plan.vanillaVshCompatible = probeVanillaAnchor(rm, Ids.TERRAIN_VSH_LOC, true);
-        plan.vanillaFshCompatible = probeVanillaAnchor(rm, Ids.TERRAIN_FSH_LOC, false);
+        plan.vanillaVshCompatible = probeVanillaAnchor(rm, Ids.TERRAIN_VSH_LOC, true, false, false);
+        plan.vanillaFshCompatible = probeVanillaAnchor(
+            rm, Ids.TERRAIN_FSH_LOC, false, plan.hasUvHooks(), plan.hasPostFragmentHooks());
         if (!plan.vanillaVshCompatible) {
             emitDiag(new Diagnostic("TERRAIN_HOOK_FALLBACK", "marrow", "assets/minecraft/shaders/core/terrain.vsh",
                 "custom core/terrain.vsh is missing decodeVertex anchor; skipping vanilla terrain hooks"));
         } else if (plan.hasFragmentHooks() && !plan.vanillaFshCompatible) {
+            String missing = plan.hasUvHooks() && plan.hasPostFragmentHooks()
+                ? "atlas-sample or ALPHA_CUTOUT"
+                : (plan.hasUvHooks() ? "atlas-sample" : "ALPHA_CUTOUT");
             emitDiag(new Diagnostic("TERRAIN_HOOK_FALLBACK", "marrow", "assets/minecraft/shaders/core/terrain.fsh",
-                "custom core/terrain.fsh is missing ALPHA_CUTOUT anchor; skipping vanilla fragment hooks"));
+                "custom core/terrain.fsh is missing " + missing + " anchor; skipping vanilla fragment hooks"));
         }
 
         registerPlan(plan);
         RELOAD_PLAN.set(plan);
     }
 
-    private static boolean probeVanillaAnchor(ResourceManager rm, Identifier loc, boolean isVertex) {
+    private static boolean probeVanillaAnchor(
+        ResourceManager rm,
+        Identifier loc,
+        boolean isVertex,
+        boolean requireUvAnchor,
+        boolean requireFragAnchor
+    ) {
         try {
             Optional<Resource> opt = rm.getResource(loc);
             if (opt.isEmpty()) return false;
             String src = normalizeLf(opt.get().readAllAsString());
-            return isVertex ? hasVanillaVertexAnchors(src) : hasVanillaFragmentAnchors(src);
+            return isVertex
+                ? hasVanillaVertexAnchors(src)
+                : hasVanillaFragmentAnchors(src, requireUvAnchor, requireFragAnchor);
         } catch (IOException | RuntimeException ex) {
             return false;
         }
@@ -1018,11 +1229,16 @@ public final class TerrainShaderHooks {
             }
         }
 
-        String entryFn = "marrow_th_" + idx + (stage == ShaderType.VERTEX ? "_vertex" : "_fragment");
+        String entryFn = parsed.hasEntryDef
+            ? "marrow_th_" + idx + (stage == ShaderType.VERTEX ? "_vertex" : "_fragment")
+            : null;
+        String uvEntryFn = (stage == ShaderType.FRAGMENT && parsed.hasUvEntryDef)
+            ? "marrow_th_" + idx + "_uv"
+            : null;
         String vanillaGlsl = emitSnippet(parsed, idx, stage, localToGlobal, false);
         String bsGlsl = emitSnippet(parsed, idx, stage, localToGlobal, true);
         ResolvedSnippet candidate = new ResolvedSnippet(
-            idx, modId, stage, entryFn, vanillaGlsl, bsGlsl,
+            idx, modId, stage, entryFn, uvEntryFn, vanillaGlsl, bsGlsl,
             parsed.needsNormal, parsed.mayDiscard, parsed.bindings
         );
 
@@ -1068,18 +1284,48 @@ public final class TerrainShaderHooks {
             sb.append("    gl_Position = vec4(v.localPos + v.normal * 0.001 + vec3(v.uv0, v.uv2.x) * 0.001, v.color.a);\n");
             sb.append("}\n");
         } else {
+            boolean anyUv = false;
+            boolean anyFrag = false;
+            for (ResolvedSnippet s : snippets) {
+                if (s.hasUvEntry()) anyUv = true;
+                if (s.hasPrimaryEntry()) anyFrag = true;
+            }
             sb.append("layout(location = 0) out vec4 marrowThHarnessOut;\n");
+            if (anyUv) {
+                sb.append(GLSL_UV_STRUCT);
+            }
             sb.append(GLSL_FRAG_STRUCT);
             for (ResolvedSnippet s : snippets) {
                 sb.append(glsl450 ? s.bloodstreamGlsl() : s.vanillaGlsl()).append('\n');
             }
             sb.append("void main() {\n");
-            sb.append("    MarrowTerrainFrag f = MarrowTerrainFrag(vec4(1.0), vec2(0.0), vec2(0.0), vec3(0.0), vec3(0.0), ivec3(0), ivec3(0), vec3(0.0, 1.0, 0.0), 0u, 0u, 0.0, false, false);\n");
-            for (ResolvedSnippet s : snippets) {
-                sb.append("    ").append(s.entryFn()).append("(f);\n");
+            if (!anyUv) {
+                sb.append("    MarrowTerrainFrag f = MarrowTerrainFrag(vec4(1.0), vec2(0.0), vec2(0.0), vec3(0.0), vec3(0.0), ivec3(0), ivec3(0), vec3(0.0, 1.0, 0.0), 0u, 0u, 0.0, false, false);\n");
+                for (ResolvedSnippet s : snippets) {
+                    sb.append("    ").append(s.entryFn()).append("(f);\n");
+                }
+                sb.append("    if (f.discardFrag) { discard; }\n");
+                sb.append("    marrowThHarnessOut = f.color + vec4(f.normal * 0.001, 0.0);\n");
+            } else {
+                sb.append("    MarrowTerrainUv u = MarrowTerrainUv(vec2(0.25), vec4(0.0, 0.0, 1.0, 1.0), vec2(256.0), vec3(0.0), vec3(0.0), ivec3(0), 0u, 0u, 0.0, false);\n");
+                for (ResolvedSnippet s : snippets) {
+                    if (s.hasUvEntry()) {
+                        sb.append("    ").append(s.uvEntryFn()).append("(u);\n");
+                    }
+                }
+                if (anyFrag) {
+                    sb.append("    MarrowTerrainFrag f = MarrowTerrainFrag(vec4(1.0), u.uv0, vec2(0.0), vec3(0.0), vec3(0.0), ivec3(0), ivec3(0), vec3(0.0, 1.0, 0.0), 0u, 0u, 0.0, false, false);\n");
+                    for (ResolvedSnippet s : snippets) {
+                        if (s.hasPrimaryEntry()) {
+                            sb.append("    ").append(s.entryFn()).append("(f);\n");
+                        }
+                    }
+                    sb.append("    if (f.discardFrag) { discard; }\n");
+                    sb.append("    marrowThHarnessOut = f.color + vec4(f.normal * 0.001, 0.0) + vec4(u.uv0 * 0.001, 0.0, 0.0);\n");
+                } else {
+                    sb.append("    marrowThHarnessOut = vec4(u.uv0, 0.0, 1.0);\n");
+                }
             }
-            sb.append("    if (f.discardFrag) { discard; }\n");
-            sb.append("    marrowThHarnessOut = f.color + vec4(f.normal * 0.001, 0.0);\n");
             sb.append("}\n");
         }
         return sb.toString();
@@ -1150,11 +1396,35 @@ public final class TerrainShaderHooks {
         return mainIdx >= 0 && source.indexOf(VANILLA_VSH_DECODE_ANCHOR, mainIdx) >= 0;
     }
 
-    /** Returns {@code true} when {@code source} contains the required {@code core/terrain.fsh} anchors. */
+    /** Returns {@code true} when {@code source} contains the required post-sample {@code core/terrain.fsh} anchors. */
     public static boolean hasVanillaFragmentAnchors(String source) {
+        return hasVanillaFragmentAnchors(source, false, true);
+    }
+
+    /**
+     * Returns {@code true} when {@code source} contains the required {@code core/terrain.fsh}
+     * anchors for the requested pre-sample UV and/or post-sample fragment hook stages.
+     */
+    public static boolean hasVanillaFragmentAnchors(String source, boolean requireUvAnchor, boolean requireFragAnchor) {
         if (source == null) return false;
-        int mainIdx = source.indexOf(VANILLA_MAIN_ANCHOR);
-        return mainIdx >= 0 && source.indexOf(VANILLA_FSH_CUTOUT_ANCHOR, mainIdx) >= 0;
+        String norm = normalizeLf(source);
+        int mainIdx = norm.indexOf(VANILLA_MAIN_ANCHOR);
+        if (mainIdx < 0) return false;
+        int searchFrom = mainIdx;
+        if (requireUvAnchor) {
+            int fastIdx = norm.indexOf(TerrainShaderAccel.FAST_FSH_SAMPLE, mainIdx);
+            if (fastIdx >= 0) {
+                searchFrom = fastIdx + TerrainShaderAccel.FAST_FSH_SAMPLE.length();
+            } else {
+                int stdIdx = norm.indexOf(TerrainShaderAccel.VANILLA_FSH_SAMPLE, mainIdx);
+                if (stdIdx < 0) return false;
+                searchFrom = stdIdx + TerrainShaderAccel.VANILLA_FSH_SAMPLE.length();
+            }
+        }
+        if (requireFragAnchor && norm.indexOf(VANILLA_FSH_CUTOUT_ANCHOR, searchFrom) < 0) {
+            return false;
+        }
+        return true;
     }
 
     /** Pure composition of {@code plan} into vanilla (or {@link TerrainShaderAccel}-rewritten) {@code core/terrain.vsh}. */
@@ -1174,12 +1444,19 @@ public final class TerrainShaderHooks {
         if (decIdx < 0) return source;
 
         boolean compact = norm.contains(TerrainShaderAccel.COMPACT_QUAD_MARKER);
+        boolean emitUvBounds = emitFragVaryings && plan.hasUvHooks();
         StringBuilder decls = new StringBuilder(1024);
         if (emitFragVaryings) {
             decls.append(VANILLA_VSH_VARYINGS);
+            if (emitUvBounds) {
+                decls.append(VANILLA_VSH_UV_BOUNDS_VARYING);
+            }
         }
         if (plan.needsNormal()) {
             decls.append(compact ? VANILLA_NORMAL_HELPER_COMPACT : VANILLA_NORMAL_HELPER_STD);
+        }
+        if (emitUvBounds) {
+            decls.append(compact ? VANILLA_UV_BOUNDS_HELPER_COMPACT : VANILLA_UV_BOUNDS_HELPER_STD);
         }
         if (plan.hasVertexHooks()) {
             decls.append(GLSL_VERTEX_STRUCT);
@@ -1221,6 +1498,9 @@ public final class TerrainShaderHooks {
             body.append("    marrowThUv2 = vertexData.UV2;\n");
             body.append("    marrowThNormal = marrowThNorm;\n");
             body.append("    marrowThMeta = marrowThPd2.zw;\n");
+            if (emitUvBounds) {
+                body.append("    marrowThUvBounds = marrowThComputeUvBounds(TerrainVertexBuffer, BufferStartOffsets, marrowThPd1, marrowThPd2);\n");
+            }
         }
 
         int afterDec = decIdx + VANILLA_VSH_DECODE_ANCHOR.length();
@@ -1242,41 +1522,127 @@ public final class TerrainShaderHooks {
         String norm = normalizeLf(source);
         int mainIdx = norm.indexOf(VANILLA_MAIN_ANCHOR);
         if (mainIdx < 0) return source;
-        int cutIdx = norm.indexOf(VANILLA_FSH_CUTOUT_ANCHOR, mainIdx);
-        if (cutIdx < 0) return source;
+
+        boolean hasUv = plan.hasUvHooks();
+        boolean hasFrag = plan.hasPostFragmentHooks();
+        int sampleIdx = -1;
+        int sampleEnd = -1;
+        boolean isFastSample = false;
+        if (hasUv) {
+            // Check FAST_FSH_SAMPLE first because its #else branch contains VANILLA_FSH_SAMPLE.
+            int fastIdx = norm.indexOf(TerrainShaderAccel.FAST_FSH_SAMPLE, mainIdx);
+            if (fastIdx >= 0) {
+                sampleIdx = fastIdx;
+                sampleEnd = fastIdx + TerrainShaderAccel.FAST_FSH_SAMPLE.length();
+                isFastSample = true;
+            } else {
+                int stdIdx = norm.indexOf(TerrainShaderAccel.VANILLA_FSH_SAMPLE, mainIdx);
+                if (stdIdx < 0) return source;
+                sampleIdx = stdIdx;
+                sampleEnd = stdIdx + TerrainShaderAccel.VANILLA_FSH_SAMPLE.length();
+            }
+        }
+        int cutIdx = -1;
+        if (hasFrag) {
+            cutIdx = norm.indexOf(VANILLA_FSH_CUTOUT_ANCHOR, hasUv ? sampleEnd : mainIdx);
+            if (cutIdx < 0) return source;
+        }
 
         StringBuilder decls = new StringBuilder(1024);
         decls.append(VANILLA_FSH_VARYINGS);
+        if (hasUv) {
+            decls.append(VANILLA_FSH_UV_BOUNDS_VARYING);
+            decls.append(GLSL_UV_STRUCT);
+        }
         decls.append(GLSL_FRAG_STRUCT);
+        if (hasUv) {
+            decls.append(GLSL_CLAMP_UV_HELPER);
+            decls.append(VANILLA_UV_SAMPLE_HELPERS_STD);
+            if (isFastSample) {
+                decls.append(VANILLA_UV_SAMPLE_HELPERS_FAST);
+            }
+        }
         appendHookDecls(decls, plan.fragmentHooks(), false);
-        decls.append("void marrow_run_terrain_fragment(inout MarrowTerrainFrag f) {\n");
-        for (ResolvedSnippet s : plan.fragmentHooks()) {
-            decls.append("    ").append(s.entryFn()).append("(f);\n");
+        if (hasUv) {
+            appendRunUvFn(decls, plan.uvHooks());
         }
-        decls.append("}\n\n");
-
-        StringBuilder body = new StringBuilder(512);
-        body.append("    #ifdef ALPHA_CUTOUT\n");
-        body.append("    bool marrowThIsCutout = true;\n");
-        body.append("    #else\n");
-        body.append("    bool marrowThIsCutout = false;\n");
-        body.append("    #endif\n");
-        body.append("    MarrowTerrainFrag marrowThF = MarrowTerrainFrag(\n");
-        body.append("        color, texCoord0, marrowThUv2, marrowThLocalPos, marrowThBlockOff,\n");
-        body.append("        marrowThChunkPos, CameraBlockPos, marrowThNormal, marrowThMeta.x, marrowThMeta.y,\n");
-        body.append("        GameTime * 1200.0, marrowThIsCutout, false);\n");
-        body.append("    marrow_run_terrain_fragment(marrowThF);\n");
-        body.append("    color = marrowThF.color;\n");
-        if (plan.fragMayDiscard()) {
-            body.append("    if (marrowThF.discardFrag) {\n        discard;\n    }\n");
+        if (hasFrag) {
+            decls.append("void marrow_run_terrain_fragment(inout MarrowTerrainFrag f) {\n");
+            for (ResolvedSnippet s : plan.fragmentHooks()) {
+                if (s.hasPrimaryEntry()) {
+                    decls.append("    ").append(s.entryFn()).append("(f);\n");
+                }
+            }
+            decls.append("}\n\n");
         }
 
-        StringBuilder out = new StringBuilder(norm.length() + decls.length() + body.length() + 96);
+        StringBuilder uvBody = null;
+        if (hasUv) {
+            uvBody = new StringBuilder(1024);
+            uvBody.append("vec2 marrowThDu = dFdx(texCoord0);\n");
+            uvBody.append("    vec2 marrowThDv = dFdy(texCoord0);\n");
+            uvBody.append("    vec2 marrowThAtlasSize = max(vec2(textureSize(Sampler0, 0)), vec2(1.0));\n");
+            uvBody.append("    #ifdef ALPHA_CUTOUT\n");
+            uvBody.append("    bool marrowThIsCutout = true;\n");
+            uvBody.append("    #else\n");
+            uvBody.append("    bool marrowThIsCutout = false;\n");
+            uvBody.append("    #endif\n");
+            uvBody.append("    MarrowTerrainUv marrowThU = MarrowTerrainUv(\n");
+            uvBody.append("        texCoord0, marrowThUvBounds, marrowThAtlasSize, marrowThLocalPos, marrowThBlockOff,\n");
+            uvBody.append("        marrowThChunkPos, marrowThMeta.x, marrowThMeta.y, GameTime * 1200.0, marrowThIsCutout);\n");
+            uvBody.append("    marrow_run_terrain_uv(marrowThU);\n");
+            uvBody.append("    vec2 marrowThUv = marrowThClampUv(marrowThU.uv0, texCoord0, marrowThUvBounds, marrowThAtlasSize);\n");
+            if (isFastSample) {
+                uvBody.append("    #ifdef MARROW_FAST_TEXTURE_SAMPLING\n");
+                uvBody.append("    vec2 marrowTexSize = vec2(TextureSize);\n");
+                uvBody.append("    vec2 marrowPixelSize = 1.0f / marrowTexSize;\n");
+                uvBody.append("    vec4 color = (UseRgss == 1 ? marrowThSampleRGSSFast(Sampler0, marrowThUv, marrowTexSize, marrowPixelSize, marrowThDu, marrowThDv) : marrowThSampleNearestFast(Sampler0, marrowThUv, marrowTexSize, marrowPixelSize, marrowThDu, marrowThDv)) * vertexColor;\n");
+                uvBody.append("    #else\n");
+                uvBody.append("    vec4 color = (UseRgss == 1 ? marrowThSampleRGSSStd(Sampler0, marrowThUv, 1.0f / vec2(TextureSize), marrowThDu, marrowThDv) : marrowThSampleNearestStd(Sampler0, marrowThUv, 1.0f / vec2(TextureSize), marrowThDu, marrowThDv)) * vertexColor;\n");
+                uvBody.append("    #endif");
+            } else {
+                uvBody.append("    vec4 color = (UseRgss == 1 ? marrowThSampleRGSSStd(Sampler0, marrowThUv, 1.0f / vec2(TextureSize), marrowThDu, marrowThDv) : marrowThSampleNearestStd(Sampler0, marrowThUv, 1.0f / vec2(TextureSize), marrowThDu, marrowThDv)) * vertexColor;");
+            }
+        }
+
+        StringBuilder body = null;
+        if (hasFrag) {
+            body = new StringBuilder(512);
+            if (!hasUv) {
+                body.append("    #ifdef ALPHA_CUTOUT\n");
+                body.append("    bool marrowThIsCutout = true;\n");
+                body.append("    #else\n");
+                body.append("    bool marrowThIsCutout = false;\n");
+                body.append("    #endif\n");
+            }
+            String uvExpr = hasUv ? "marrowThUv" : "texCoord0";
+            body.append("    MarrowTerrainFrag marrowThF = MarrowTerrainFrag(\n");
+            body.append("        color, ").append(uvExpr).append(", marrowThUv2, marrowThLocalPos, marrowThBlockOff,\n");
+            body.append("        marrowThChunkPos, CameraBlockPos, marrowThNormal, marrowThMeta.x, marrowThMeta.y,\n");
+            body.append("        GameTime * 1200.0, marrowThIsCutout, false);\n");
+            body.append("    marrow_run_terrain_fragment(marrowThF);\n");
+            body.append("    color = marrowThF.color;\n");
+            if (plan.fragMayDiscard()) {
+                body.append("    if (marrowThF.discardFrag) {\n        discard;\n    }\n");
+            }
+        }
+
+        int extraLen = decls.length() + (uvBody != null ? uvBody.length() : 0) + (body != null ? body.length() : 0) + 96;
+        StringBuilder out = new StringBuilder(norm.length() + extraLen);
         out.append(norm, 0, mainIdx);
         out.append(decls);
-        out.append(norm, mainIdx, cutIdx);
-        out.append(body);
-        out.append(norm, cutIdx, norm.length());
+        int cursor = mainIdx;
+        if (uvBody != null) {
+            out.append(norm, cursor, sampleIdx);
+            out.append(uvBody);
+            cursor = sampleEnd;
+        }
+        if (body != null) {
+            out.append(norm, cursor, cutIdx);
+            out.append(body);
+            cursor = cutIdx;
+        }
+        out.append(norm, cursor, norm.length());
         if (plan.fragMayDiscard()) {
             out.append('\n').append(NO_EARLY_Z_MARKER);
         }
@@ -1288,7 +1654,7 @@ public final class TerrainShaderHooks {
     // Bloodstream v2 terrain GLSL 450 composition (lazy on reload when active)
     // -------------------------------------------------------------------------
 
-    /** Loads the 7 bundled Bloodstream v2 terrain GLSL sources from {@link #BS_SHADER_RESOURCE_ROOT}. */
+    /** Loads the 8 bundled Bloodstream v2 terrain GLSL sources from {@link #BS_SHADER_RESOURCE_ROOT}. */
     public static Map<String, String> loadBundledBloodstreamSources() throws IOException {
         Map<String, String> cached = cachedBsSources;
         if (cached != null) {
@@ -1301,7 +1667,8 @@ public final class TerrainShaderHooks {
             "terrain_gbuf_solid.frag",
             "terrain_gbuf_cutout.frag",
             "shadow_terrain.vert",
-            "shadow_terrain_solid.vert"
+            "shadow_terrain_solid.vert",
+            "shadow_cutout.frag"
         };
         Map<String, String> map = new HashMap<>(names.length * 2);
         for (String name : names) {
@@ -1422,36 +1789,78 @@ public final class TerrainShaderHooks {
         if (mainIdx < 0 || aIdx < 0) {
             throw new ShaderCompileException("Missing composition anchor in Bloodstream " + file);
         }
+        boolean hasUv = plan.hasUvHooks();
+        boolean hasFrag = plan.hasPostFragmentHooks();
         StringBuilder decls = new StringBuilder(1024);
         decls.append(BS_FSH_VARYINGS);
+        if (hasUv) {
+            decls.append(GLSL_UV_STRUCT);
+        }
         decls.append(GLSL_FRAG_STRUCT);
+        if (hasUv) {
+            decls.append(GLSL_CLAMP_UV_HELPER);
+            decls.append(BS_UV_SAMPLE_HELPER);
+        }
         appendHookDecls(decls, plan.fragmentHooks(), true);
-        decls.append("void marrow_run_terrain_fragment(inout MarrowTerrainFrag f) {\n");
-        for (ResolvedSnippet s : plan.fragmentHooks()) {
-            decls.append("    ").append(s.entryFn()).append("(f);\n");
+        if (hasUv) {
+            appendRunUvFn(decls, plan.uvHooks());
         }
-        decls.append("}\n\n");
+        if (hasFrag) {
+            decls.append("void marrow_run_terrain_fragment(inout MarrowTerrainFrag f) {\n");
+            for (ResolvedSnippet s : plan.fragmentHooks()) {
+                if (s.hasPrimaryEntry()) {
+                    decls.append("    ").append(s.entryFn()).append("(f);\n");
+                }
+            }
+            decls.append("}\n\n");
+        }
 
+        String uvExpr = hasUv ? "marrowThUv" : "vUv";
         StringBuilder repl = new StringBuilder(512);
-        repl.append("    vec4 tex = bsSampleAtlasCrisp(u3, vUv, px);\n");
-        repl.append("    MarrowTerrainFrag marrowThF = MarrowTerrainFrag(\n");
-        repl.append("        vec4(tex.rgb * vTintAo.rgb, tex.a), vUv, vLight * (240.0 / 255.0),\n");
-        repl.append("        marrowThLocalPos, marrowThBlockOff, marrowThChunkPos, bs.camBlockPos.xyz,\n");
-        repl.append("        vGeoNormal, marrowThMeta.x, marrowThMeta.y, bsTime(), ")
-            .append(isCutout ? "true" : "false").append(", false);\n");
-        repl.append("    marrow_run_terrain_fragment(marrowThF);\n");
-        if (isCutout) {
-            repl.append("    if (marrowThF.discardFrag || marrowThF.color.a < 0.5) {\n        discard;\n    }\n");
-        } else if (plan.fragMayDiscard()) {
-            repl.append("    if (marrowThF.discardFrag) {\n        discard;\n    }\n");
+        if (hasUv) {
+            repl.append("    vec2 marrowThDu = dFdx(vUv);\n");
+            repl.append("    vec2 marrowThDv = dFdy(vUv);\n");
+            repl.append("    vec2 marrowThAtlasSize = max(vec2(textureSize(u3, 0)), vec2(1.0));\n");
+            repl.append("    MarrowTerrainUv marrowThU = MarrowTerrainUv(\n");
+            repl.append("        vUv, vUvBounds, marrowThAtlasSize, marrowThLocalPos, marrowThBlockOff,\n");
+            repl.append("        marrowThChunkPos, marrowThMeta.x, marrowThMeta.y, bsTime(), ")
+                .append(isCutout ? "true" : "false").append(");\n");
+            repl.append("    marrow_run_terrain_uv(marrowThU);\n");
+            repl.append("    vec2 marrowThUv = marrowThClampUv(marrowThU.uv0, vUv, vUvBounds, marrowThAtlasSize);\n");
+            repl.append("    vec4 tex = marrowThSampleAtlasCrisp(u3, marrowThUv, px, marrowThDu, marrowThDv);\n");
+        } else {
+            repl.append("    vec4 tex = bsSampleAtlasCrisp(u3, vUv, px);\n");
         }
-        repl.append("    vec2 marrowThLight = clamp(marrowThF.uv2 * (255.0 / 240.0), vec2(0.0), vec2(1.0));\n");
-        repl.append("    bsEncodeTerrainGbuf(\n");
-        repl.append("        u3, marrowThF.color, vUv, px, vec4(1.0, 1.0, 1.0, vTintAo.a), marrowThLight, vWorldRel,\n");
-        repl.append("        marrowThF.normal, vTangent, vUvBounds, vMatData,\n");
-        repl.append(isCutout ? "        true, gl_FrontFacing,\n" : "        false, true,\n");
-        repl.append("        outGbuf0, outGbuf1, outGbuf2, outGbuf3\n");
-        repl.append("    );");
+        if (hasFrag) {
+            repl.append("    MarrowTerrainFrag marrowThF = MarrowTerrainFrag(\n");
+            repl.append("        vec4(tex.rgb * vTintAo.rgb, tex.a), ").append(uvExpr).append(", vLight * (240.0 / 255.0),\n");
+            repl.append("        marrowThLocalPos, marrowThBlockOff, marrowThChunkPos, bs.camBlockPos.xyz,\n");
+            repl.append("        vGeoNormal, marrowThMeta.x, marrowThMeta.y, bsTime(), ")
+                .append(isCutout ? "true" : "false").append(", false);\n");
+            repl.append("    marrow_run_terrain_fragment(marrowThF);\n");
+            if (isCutout) {
+                repl.append("    if (marrowThF.discardFrag || marrowThF.color.a < 0.5) {\n        discard;\n    }\n");
+            } else if (plan.fragMayDiscard()) {
+                repl.append("    if (marrowThF.discardFrag) {\n        discard;\n    }\n");
+            }
+            repl.append("    vec2 marrowThLight = clamp(marrowThF.uv2 * (255.0 / 240.0), vec2(0.0), vec2(1.0));\n");
+            repl.append("    bsEncodeTerrainGbuf(\n");
+            repl.append("        u3, marrowThF.color, ").append(uvExpr).append(", px, vec4(1.0, 1.0, 1.0, vTintAo.a), marrowThLight, vWorldRel,\n");
+            repl.append("        marrowThF.normal, vTangent, vUvBounds, vMatData,\n");
+            repl.append(isCutout ? "        true, gl_FrontFacing,\n" : "        false, true,\n");
+            repl.append("        outGbuf0, outGbuf1, outGbuf2, outGbuf3\n");
+            repl.append("    );");
+        } else {
+            if (isCutout) {
+                repl.append("    if (tex.a < 0.5) {\n        discard;\n    }\n");
+            }
+            repl.append("    bsEncodeTerrainGbuf(\n");
+            repl.append("        u3, tex, ").append(uvExpr).append(", px, vTintAo, vLight, vWorldRel,\n");
+            repl.append("        vGeoNormal, vTangent, vUvBounds, vMatData,\n");
+            repl.append(isCutout ? "        true, gl_FrontFacing,\n" : "        false, true,\n");
+            repl.append("        outGbuf0, outGbuf1, outGbuf2, outGbuf3\n");
+            repl.append("    );");
+        }
         return base.substring(0, mainIdx) + decls + base.substring(mainIdx, aIdx)
             + repl + base.substring(aIdx + anchor.length());
     }
@@ -1460,7 +1869,7 @@ public final class TerrainShaderHooks {
     public static String composeBloodstreamShadowCutoutVertex(Map<String, String> sources, Plan plan)
         throws ShaderCompileException {
         String base = inlineBloodstreamIncludes(sources.get("shadow_terrain.vert"), sources);
-        if (plan == null || !plan.hasVertexHooks()) return base;
+        if (plan == null || (!plan.hasVertexHooks() && !plan.hasUvHooks())) return base;
         String anchor = "    vec3 worldRel = tv.localPos + vec3(ChunkPosition - bs.camBlockPos.xyz) + bs.camOffset.xyz;\n"
             + "    worldRel += bsEvalTerrainWave(matId, ChunkPosition, tv.blockBase, tv.bakedPos, tv.geoNormal, length(worldRel));";
         int mainIdx = base.lastIndexOf(VANILLA_MAIN_ANCHOR);
@@ -1468,31 +1877,120 @@ public final class TerrainShaderHooks {
         if (mainIdx < 0 || aIdx < 0) {
             throw new ShaderCompileException("Missing composition anchor in Bloodstream shadow_terrain.vert");
         }
+        boolean hasVert = plan.hasVertexHooks();
+        boolean hasUv = plan.hasUvHooks();
         StringBuilder decls = new StringBuilder(1024);
-        decls.append(GLSL_VERTEX_STRUCT);
-        appendHookDecls(decls, plan.vertexHooks(), true);
-        decls.append("void marrow_run_terrain_vertex(inout MarrowTerrainVertex v) {\n");
-        for (ResolvedSnippet s : plan.vertexHooks()) {
-            decls.append("    ").append(s.entryFn()).append("(v);\n");
+        if (hasUv) {
+            decls.append(BS_SHADOW_VSH_VARYINGS);
         }
-        decls.append("}\n\n");
+        if (hasVert) {
+            decls.append(GLSL_VERTEX_STRUCT);
+            appendHookDecls(decls, plan.vertexHooks(), true);
+            decls.append("void marrow_run_terrain_vertex(inout MarrowTerrainVertex v) {\n");
+            for (ResolvedSnippet s : plan.vertexHooks()) {
+                decls.append("    ").append(s.entryFn()).append("(v);\n");
+            }
+            decls.append("}\n\n");
+        }
 
-        String repl = """
-                uvec4 marrowThPd2 = texelFetch(u1, BufferStartOffsets.x + (gl_VertexIndex >> 2) * BS_PER_FACE_INCREMENT + 1);
-                MarrowTerrainVertex marrowThV = MarrowTerrainVertex(
-                    tv.blockBase, tv.localPos, ChunkPosition, bs.camBlockPos.xyz, bs.camOffset.xyz,
-                    tv.uv, tv.light * (240.0 / 255.0), vec4(tv.tint, 1.0), tv.geoNormal,
-                    marrowThPd2.z, marrowThPd2.w, gl_VertexIndex & 3, bsTime(), true, false);
-                marrow_run_terrain_vertex(marrowThV);
-                tv.uv = marrowThV.uv0;
-                tv.tint = marrowThV.color.rgb;
-                tv.geoNormal = safeNormalize(marrowThV.normal, tv.geoNormal);
-                vec3 worldRel = marrowThV.localPos + vec3(ChunkPosition - bs.camBlockPos.xyz) + bs.camOffset.xyz;
-                if (!marrowThV.replaceWave) {
-                    worldRel += bsEvalTerrainWave(matId, ChunkPosition, tv.blockBase, tv.bakedPos, tv.geoNormal, length(worldRel));
-                }""";
+        String repl;
+        if (!hasUv) {
+            repl = """
+                    uvec4 marrowThPd2 = texelFetch(u1, BufferStartOffsets.x + (gl_VertexIndex >> 2) * BS_PER_FACE_INCREMENT + 1);
+                    MarrowTerrainVertex marrowThV = MarrowTerrainVertex(
+                        tv.blockBase, tv.localPos, ChunkPosition, bs.camBlockPos.xyz, bs.camOffset.xyz,
+                        tv.uv, tv.light * (240.0 / 255.0), vec4(tv.tint, 1.0), tv.geoNormal,
+                        marrowThPd2.z, marrowThPd2.w, gl_VertexIndex & 3, bsTime(), true, false);
+                    marrow_run_terrain_vertex(marrowThV);
+                    tv.uv = marrowThV.uv0;
+                    tv.tint = marrowThV.color.rgb;
+                    tv.geoNormal = safeNormalize(marrowThV.normal, tv.geoNormal);
+                    vec3 worldRel = marrowThV.localPos + vec3(ChunkPosition - bs.camBlockPos.xyz) + bs.camOffset.xyz;
+                    if (!marrowThV.replaceWave) {
+                        worldRel += bsEvalTerrainWave(matId, ChunkPosition, tv.blockBase, tv.bakedPos, tv.geoNormal, length(worldRel));
+                    }""";
+        } else {
+            StringBuilder rb = new StringBuilder(512);
+            rb.append("    uvec4 marrowThPd2 = texelFetch(u1, BufferStartOffsets.x + (gl_VertexIndex >> 2) * BS_PER_FACE_INCREMENT + 1);\n");
+            rb.append("    vec3 marrowThLocal = tv.localPos;\n");
+            rb.append("    bool marrowThReplaceWave = false;\n");
+            if (hasVert) {
+                rb.append("    MarrowTerrainVertex marrowThV = MarrowTerrainVertex(\n");
+                rb.append("        tv.blockBase, tv.localPos, ChunkPosition, bs.camBlockPos.xyz, bs.camOffset.xyz,\n");
+                rb.append("        tv.uv, tv.light * (240.0 / 255.0), vec4(tv.tint, 1.0), tv.geoNormal,\n");
+                rb.append("        marrowThPd2.z, marrowThPd2.w, gl_VertexIndex & 3, bsTime(), true, false);\n");
+                rb.append("    marrow_run_terrain_vertex(marrowThV);\n");
+                rb.append("    marrowThLocal = marrowThV.localPos;\n");
+                rb.append("    marrowThReplaceWave = marrowThV.replaceWave;\n");
+                rb.append("    tv.uv = marrowThV.uv0;\n");
+                rb.append("    tv.tint = marrowThV.color.rgb;\n");
+                rb.append("    tv.geoNormal = safeNormalize(marrowThV.normal, tv.geoNormal);\n");
+            }
+            rb.append("    vec3 worldRel = marrowThLocal + vec3(ChunkPosition - bs.camBlockPos.xyz) + bs.camOffset.xyz;\n");
+            rb.append("    if (!marrowThReplaceWave) {\n");
+            rb.append("        worldRel += bsEvalTerrainWave(matId, ChunkPosition, tv.blockBase, tv.bakedPos, tv.geoNormal, length(worldRel));\n");
+            rb.append("    }\n");
+            rb.append("    marrowThLocalPos = marrowThLocal;\n");
+            rb.append("    marrowThBlockOff = tv.blockBase;\n");
+            rb.append("    marrowThChunkPos = ChunkPosition;\n");
+            rb.append("    marrowThMeta = marrowThPd2.zw;\n");
+            rb.append("    marrowThUvBounds = vec4(tv.uvMin, tv.uvMax);");
+            repl = rb.toString();
+        }
         return base.substring(0, mainIdx) + decls + base.substring(mainIdx, aIdx)
             + repl + base.substring(aIdx + anchor.length());
+    }
+
+    /** Composes {@code plan}'s UV hooks into Bloodstream v2's {@code shadow_cutout.frag} (cutout shadows). */
+    public static String composeBloodstreamShadowCutoutFragment(Map<String, String> sources, Plan plan)
+        throws ShaderCompileException {
+        String raw = sources.get("shadow_cutout.frag");
+        String common = sources.get("bs_common.glsl");
+        if (raw == null || common == null) {
+            throw new ShaderCompileException("Missing Bloodstream shadow_cutout.frag or bs_common.glsl");
+        }
+        String base = normalizeLf(raw);
+        if (plan == null || !plan.hasUvHooks()) return base;
+
+        String verAnchor = "#version 450\n";
+        String anchor = "    if (texture(u3, vUv).a < 0.5) {\n        discard;\n    }";
+        int verIdx = base.indexOf(verAnchor);
+        int mainIdx = base.lastIndexOf(VANILLA_MAIN_ANCHOR);
+        int aIdx = mainIdx >= 0 ? base.indexOf(anchor, mainIdx) : -1;
+        if (verIdx < 0 || mainIdx < 0 || aIdx < 0) {
+            throw new ShaderCompileException("Missing composition anchor in Bloodstream shadow_cutout.frag");
+        }
+        int afterVer = verIdx + verAnchor.length();
+
+        StringBuilder decls = new StringBuilder(1024);
+        decls.append(BS_SHADOW_FSH_VARYINGS);
+        decls.append(GLSL_UV_STRUCT);
+        // Include MarrowTerrainFrag so combined UV+fragment snippets compile cleanly (only _uv is called).
+        decls.append(GLSL_FRAG_STRUCT);
+        decls.append(GLSL_CLAMP_UV_HELPER);
+        appendHookDecls(decls, plan.uvHooks(), true);
+        appendRunUvFn(decls, plan.uvHooks());
+
+        String repl = """
+                vec2 marrowThDu = dFdx(vUv);
+                vec2 marrowThDv = dFdy(vUv);
+                vec2 marrowThAtlasSize = max(vec2(textureSize(u3, 0)), vec2(1.0));
+                MarrowTerrainUv marrowThU = MarrowTerrainUv(
+                    vUv, marrowThUvBounds, marrowThAtlasSize, marrowThLocalPos, marrowThBlockOff,
+                    marrowThChunkPos, marrowThMeta.x, marrowThMeta.y, bsTime(), true);
+                marrow_run_terrain_uv(marrowThU);
+                vec2 marrowThUv = marrowThClampUv(marrowThU.uv0, vUv, marrowThUvBounds, marrowThAtlasSize);
+                if (textureGrad(u3, marrowThUv, marrowThDu, marrowThDv).a < 0.5) {
+                    discard;
+                }""";
+        return base.substring(0, afterVer)
+            + "#define BS_FRAGMENT_STAGE\n"
+            + normalizeLf(common) + "\n"
+            + base.substring(afterVer, mainIdx)
+            + decls
+            + base.substring(mainIdx, aIdx)
+            + repl
+            + base.substring(aIdx + anchor.length());
     }
 
     /** Composes {@code plan} into Bloodstream v2's {@code shadow_terrain_solid.vert} (solid shadows). */
@@ -1534,7 +2032,7 @@ public final class TerrainShaderHooks {
      */
     public static BloodstreamCompiled compileBloodstreamShaders(Plan plan, Path cacheDir) {
         if (plan == null || plan.isEmpty()) {
-            return new BloodstreamCompiled(Plan.EMPTY, null, null, null, null, null, List.of());
+            return new BloodstreamCompiled(Plan.EMPTY, null, null, null, null, null, null, List.of());
         }
         Map<String, String> sources;
         try {
@@ -1542,7 +2040,7 @@ public final class TerrainShaderHooks {
         } catch (IOException ex) {
             Diagnostic d = new Diagnostic("BS_TERRAIN_HOOK_FALLBACK", "marrow", BS_SHADER_RESOURCE_ROOT,
                 "failed to load bundled Bloodstream terrain shaders: " + ex.getMessage());
-            return new BloodstreamCompiled(Plan.EMPTY, null, null, null, null, null, List.of(d));
+            return new BloodstreamCompiled(Plan.EMPTY, null, null, null, null, null, null, List.of(d));
         }
         Glsl450Compiler compiler = (label, stage, glsl) ->
             BloodstreamShaderc.compileSingle(label, stage, glsl, cacheDir, BloodstreamShaderc.TargetEnv.VULKAN_1_0);
@@ -1559,7 +2057,7 @@ public final class TerrainShaderHooks {
         Glsl450Compiler compiler
     ) {
         if (plan == null || plan.isEmpty()) {
-            return new BloodstreamCompiled(Plan.EMPTY, null, null, null, null, null, List.of());
+            return new BloodstreamCompiled(Plan.EMPTY, null, null, null, null, null, null, List.of());
         }
         List<Diagnostic> diags = new ArrayList<>();
         try {
@@ -1600,14 +2098,14 @@ public final class TerrainShaderHooks {
                     diags.add(new Diagnostic("BS_TERRAIN_HOOK_FALLBACK", String.join(",", plan.modIds()), "",
                         firstErr.getMessage()));
                 }
-                return new BloodstreamCompiled(Plan.EMPTY, null, null, null, null, null, diags);
+                return new BloodstreamCompiled(Plan.EMPTY, null, null, null, null, null, null, diags);
             }
             try {
                 return compileBloodstreamExact(eff, sources, compiler, diags);
             } catch (ShaderCompileException | RuntimeException | LinkageError ex) {
                 diags.add(new Diagnostic("BS_TERRAIN_HOOK_FALLBACK", String.join(",", eff.modIds()), "",
                     ex.getMessage()));
-                return new BloodstreamCompiled(Plan.EMPTY, null, null, null, null, null, diags);
+                return new BloodstreamCompiled(Plan.EMPTY, null, null, null, null, null, null, diags);
             }
         }
     }
@@ -1632,16 +2130,24 @@ public final class TerrainShaderHooks {
         }
         byte[] shadowSolidVert = null;
         byte[] shadowCutoutVert = null;
+        byte[] shadowCutoutFrag = null;
         if (plan.hasVertexHooks()) {
             shadowSolidVert = compiler.compile(
                 "bs:shadow_terrain_solid_hooked.vert", ShaderType.VERTEX,
                 composeBloodstreamShadowSolidVertex(sources, plan));
+        }
+        if (plan.hasVertexHooks() || plan.hasUvHooks()) {
             shadowCutoutVert = compiler.compile(
                 "bs:shadow_terrain_hooked.vert", ShaderType.VERTEX,
                 composeBloodstreamShadowCutoutVertex(sources, plan));
         }
+        if (plan.hasUvHooks()) {
+            shadowCutoutFrag = compiler.compile(
+                "bs:shadow_cutout_hooked.frag", ShaderType.FRAGMENT,
+                composeBloodstreamShadowCutoutFragment(sources, plan));
+        }
         return new BloodstreamCompiled(plan, gbufVert, gbufSolidFrag, gbufCutoutFrag,
-            shadowSolidVert, shadowCutoutVert, diags);
+            shadowSolidVert, shadowCutoutVert, shadowCutoutFrag, diags);
     }
 
     private static void appendHookDecls(StringBuilder sb, List<ResolvedSnippet> hooks, boolean bloodstream) {
@@ -1649,6 +2155,25 @@ public final class TerrainShaderHooks {
             sb.append("// --- marrow terrain hook: ").append(s.modId()).append(" ---\n");
             sb.append(bloodstream ? s.bloodstreamGlsl() : s.vanillaGlsl()).append('\n');
         }
+    }
+
+    private static void appendRunUvFn(StringBuilder sb, List<ResolvedSnippet> uvHooks) {
+        sb.append("void marrow_run_terrain_uv(inout MarrowTerrainUv u) {\n");
+        if (uvHooks.size() == 1) {
+            sb.append("    ").append(uvHooks.get(0).uvEntryFn()).append("(u);\n");
+        } else {
+            // Restore read-only fields between composed hooks so only uv0 propagates.
+            sb.append("    MarrowTerrainUv marrowThBase = u;\n");
+            for (int i = 0; i < uvHooks.size(); i++) {
+                if (i > 0) {
+                    sb.append("    vec2 marrowThNextUv").append(i).append(" = u.uv0;\n");
+                    sb.append("    u = marrowThBase;\n");
+                    sb.append("    u.uv0 = marrowThNextUv").append(i).append(";\n");
+                }
+                sb.append("    ").append(uvHooks.get(i).uvEntryFn()).append("(u);\n");
+            }
+        }
+        sb.append("}\n\n");
     }
 
     private static void emitDiag(Diagnostic d) {
@@ -1691,6 +2216,8 @@ public final class TerrainShaderHooks {
         final Set<String> samplerNames;
         final Map<String, Integer> samplerSlotByName;
         final LinkedHashSet<String> definedMacros;
+        final boolean hasEntryDef;
+        final boolean hasUvEntryDef;
         final boolean needsNormal;
         final boolean mayDiscard;
 
@@ -1704,6 +2231,8 @@ public final class TerrainShaderHooks {
             Set<String> samplerNames,
             Map<String, Integer> samplerSlotByName,
             LinkedHashSet<String> definedMacros,
+            boolean hasEntryDef,
+            boolean hasUvEntryDef,
             boolean needsNormal,
             boolean mayDiscard
         ) {
@@ -1716,6 +2245,8 @@ public final class TerrainShaderHooks {
             this.samplerNames = samplerNames;
             this.samplerSlotByName = samplerSlotByName;
             this.definedMacros = definedMacros;
+            this.hasEntryDef = hasEntryDef;
+            this.hasUvEntryDef = hasUvEntryDef;
             this.needsNormal = needsNormal;
             this.mayDiscard = mayDiscard;
         }
@@ -1990,6 +2521,7 @@ public final class TerrainShaderHooks {
         Set<String> samplerNames = new HashSet<>();
         Map<String, Integer> samplerSlotByName = new HashMap<>();
         boolean hasEntryDef = false;
+        boolean hasUvEntryDef = false;
         int curPpDepth = 0;
 
         int i = 0;
@@ -2124,13 +2656,17 @@ public final class TerrainShaderHooks {
             if (afterName < n && "(".equals(toks.get(afterName).text)) {
                 int closeP = findMatching(toks, afterName, "(", ")");
                 int afterP = nextSig(toks, closeP + 1);
-                if (otherEntry.equals(declName)) {
+                if (otherEntry.equals(declName) || (stage == ShaderType.VERTEX && UV_ENTRY.equals(declName))) {
                     throw new ShaderCompileException("line " + toks.get(k).line
-                        + ": '" + otherEntry + "' belongs in the other shader stage");
+                        + ": '" + declName + "' belongs in the other shader stage");
                 }
                 if (requiredEntry.equals(declName)) {
                     if (afterP < n && "{".equals(toks.get(afterP).text)) {
                         hasEntryDef = true;
+                    }
+                } else if (stage == ShaderType.FRAGMENT && UV_ENTRY.equals(declName)) {
+                    if (afterP < n && "{".equals(toks.get(afterP).text)) {
+                        hasUvEntryDef = true;
                     }
                 } else {
                     if (isReservedIdent(declName)) {
@@ -2159,12 +2695,18 @@ public final class TerrainShaderHooks {
             }
         }
 
-        if (!hasEntryDef) {
-            throw new ShaderCompileException("missing required entry function 'void " + requiredEntry + "(...)'");
+        if (stage == ShaderType.VERTEX) {
+            if (!hasEntryDef) {
+                throw new ShaderCompileException("missing required entry function 'void " + VERTEX_ENTRY + "(...)'");
+            }
+        } else if (!hasEntryDef && !hasUvEntryDef) {
+            throw new ShaderCompileException("missing required entry function 'void " + FRAGMENT_ENTRY
+                + "(...)' or 'void " + UV_ENTRY + "(...)'");
         }
         return new ParsedSnippet(
             toks, bindings, bindSpans, fieldBlocks, structNames, topSymbols,
-            samplerNames, samplerSlotByName, definedMacros, needsNormal, mayDiscard
+            samplerNames, samplerSlotByName, definedMacros, hasEntryDef, hasUvEntryDef,
+            needsNormal, mayDiscard
         );
     }
 
@@ -2272,6 +2814,7 @@ public final class TerrainShaderHooks {
         String prefix = "marrow_th_" + idx + "_";
         String requiredEntry = stage == ShaderType.VERTEX ? VERTEX_ENTRY : FRAGMENT_ENTRY;
         String renamedEntry = prefix + (stage == ShaderType.VERTEX ? "vertex" : "fragment");
+        String renamedUvEntry = stage == ShaderType.FRAGMENT ? prefix + "uv" : null;
 
         Map<Integer, BindSpan> spanByStart = new HashMap<>();
         for (BindSpan bs : parsed.bindSpans) {
@@ -2324,7 +2867,7 @@ public final class TerrainShaderHooks {
                 continue;
             }
             if (t.kind == TokKind.PP) {
-                sb.append(rewriteDefineBody(t.text, parsed, prefix, requiredEntry, renamedEntry, localToGlobal));
+                sb.append(rewriteDefineBody(t.text, parsed, prefix, requiredEntry, renamedEntry, renamedUvEntry, localToGlobal));
                 i++;
                 continue;
             }
@@ -2356,7 +2899,7 @@ public final class TerrainShaderHooks {
                     sb.append(t.text);
                 } else if (t.kind == TokKind.IDENT) {
                     if (fieldBracketDepth > 0) {
-                        sb.append(renameIdent(t.text, prevSig, parsed, prefix, requiredEntry, renamedEntry, localToGlobal));
+                        sb.append(renameIdent(t.text, prevSig, parsed, prefix, requiredEntry, renamedEntry, renamedUvEntry, localToGlobal));
                     } else if (fieldExpectType) {
                         if (PRECISION_QUALS.contains(t.text)) {
                             sb.append(t.text);
@@ -2376,7 +2919,7 @@ public final class TerrainShaderHooks {
             }
 
             if (t.kind == TokKind.IDENT) {
-                sb.append(renameIdent(t.text, prevSig, parsed, prefix, requiredEntry, renamedEntry, localToGlobal));
+                sb.append(renameIdent(t.text, prevSig, parsed, prefix, requiredEntry, renamedEntry, renamedUvEntry, localToGlobal));
             } else {
                 sb.append(t.text);
             }
@@ -2400,6 +2943,7 @@ public final class TerrainShaderHooks {
         String prefix,
         String requiredEntry,
         String renamedEntry,
+        String renamedUvEntry,
         int[] localToGlobal
     ) {
         if (".".equals(prevSig)) {
@@ -2407,6 +2951,9 @@ public final class TerrainShaderHooks {
         }
         if (requiredEntry.equals(ident)) {
             return renamedEntry;
+        }
+        if (renamedUvEntry != null && UV_ENTRY.equals(ident)) {
+            return renamedUvEntry;
         }
         if (parsed.samplerNames.contains(ident)) {
             Integer slot = parsed.samplerSlotByName.get(ident);
@@ -2426,6 +2973,7 @@ public final class TerrainShaderHooks {
         String prefix,
         String requiredEntry,
         String renamedEntry,
+        String renamedUvEntry,
         int[] localToGlobal
     ) {
         if (!"define".equals(ppDirectiveName(pp))) {
@@ -2448,7 +2996,7 @@ public final class TerrainShaderHooks {
                 int start = i++;
                 while (i < pp.length() && isIdentPart(pp.charAt(i))) i++;
                 String id = pp.substring(start, i);
-                out.append(renameIdent(id, prev, parsed, prefix, requiredEntry, renamedEntry, localToGlobal));
+                out.append(renameIdent(id, prev, parsed, prefix, requiredEntry, renamedEntry, renamedUvEntry, localToGlobal));
                 prev = id;
             } else {
                 out.append(c);

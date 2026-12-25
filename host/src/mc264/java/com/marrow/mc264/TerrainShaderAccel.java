@@ -238,11 +238,11 @@ public final class TerrainShaderAccel {
         #endif
         """;
 
-    private static final String VANILLA_FSH_SAMPLE =
+    static final String VANILLA_FSH_SAMPLE =
         "vec4 color = (UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0f / TextureSize) "
             + ": sampleNearest(Sampler0, texCoord0, 1.0f / TextureSize)) * vertexColor;";
 
-    private static final String FAST_FSH_SAMPLE = """
+    static final String FAST_FSH_SAMPLE = """
         #ifdef MARROW_FAST_TEXTURE_SAMPLING
             vec2 marrowTexSize = vec2(TextureSize);
             vec2 marrowPixelSize = 1.0f / marrowTexSize;
