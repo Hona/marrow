@@ -189,6 +189,20 @@ public final class PlayerOpsCodec {
     public static final int SYNC_OP_COMPONENT_SET_CONTAINER = 29;
     /** Query vanilla scoreboard {@code PlayerTeam} for an online player UUID (server + client). */
     public static final int SYNC_OP_PLAYER_TEAM = 30;
+    /** Read-only query for a {@code ServerPlayer}'s active vanilla container menu and menu invalidation sequence. */
+    public static final int SYNC_OP_PLAYER_OPEN_MENU = 31;
+
+    /** Exact request byte size of {@link #SYNC_OP_PLAYER_OPEN_MENU} ({@code mc_id: u32}). */
+    public static final int PLAYER_OPEN_MENU_REQ_BYTES = 4;
+    /** Exact response byte size of {@link #SYNC_OP_PLAYER_OPEN_MENU} when the player is online. */
+    public static final int PLAYER_OPEN_MENU_RESP_BYTES = 28;
+    /** {@link #SYNC_OP_PLAYER_OPEN_MENU} flag bit 0: player has a non-inventory vanilla container menu open. */
+    public static final int PLAYER_OPEN_MENU_FLAG_VANILLA_OPEN = 1;
+    /** {@link #SYNC_OP_PLAYER_OPEN_MENU} flag bit 1: {@code (dim, x, y, z)} carries a backing block position. */
+    public static final int PLAYER_OPEN_MENU_FLAG_HAS_POS = 1 << 1;
+    /** Bitmask of all valid {@link #SYNC_OP_PLAYER_OPEN_MENU} flag bits. */
+    public static final int PLAYER_OPEN_MENU_FLAG_MASK =
+        PLAYER_OPEN_MENU_FLAG_VANILLA_OPEN | PLAYER_OPEN_MENU_FLAG_HAS_POS;
 
     /** Fixed header byte size of a {@link #SYNC_OP_PLAYER_TEAM} response. */
     public static final int PLAYER_TEAM_HDR_BYTES = 24;
@@ -491,6 +505,44 @@ public final class PlayerOpsCodec {
         if (slen > 0) { System.arraycopy(sb, 0, dst, p, slen); p += slen; }
         if (flen > 0) { System.arraycopy(fb, 0, dst, p, flen); }
         return total;
+    }
+
+    /**
+     * Encodes one 28-byte {@link #SYNC_OP_PLAYER_OPEN_MENU} response into {@code dst[off..off+cap)}.
+     * Layout (little-endian): {@code flags:u16, container_id:u16, vanilla_gen:u32, menu_seq:u32,
+     * dim:i32, x:i32, y:i32, z:i32}. Returns {@link #PLAYER_OPEN_MENU_RESP_BYTES}, or {@code -1}
+     * if {@code dst}/{@code cap} is too small or {@code flags} contains unknown bits.
+     */
+    public static int encodePlayerOpenMenu(
+        byte[] dst,
+        int off,
+        int cap,
+        int flags,
+        int containerId,
+        int vanillaGen,
+        int menuSeq,
+        int dim,
+        int x,
+        int y,
+        int z
+    ) {
+        if (dst == null || off < 0 || cap < PLAYER_OPEN_MENU_RESP_BYTES || off > dst.length - cap
+            || (flags & ~PLAYER_OPEN_MENU_FLAG_MASK) != 0) {
+            return -1;
+        }
+        boolean vanillaOpen = (flags & PLAYER_OPEN_MENU_FLAG_VANILLA_OPEN) != 0;
+        boolean hasPos = vanillaOpen && (flags & PLAYER_OPEN_MENU_FLAG_HAS_POS) != 0;
+        int normFlags = (vanillaOpen ? PLAYER_OPEN_MENU_FLAG_VANILLA_OPEN : 0)
+            | (hasPos ? PLAYER_OPEN_MENU_FLAG_HAS_POS : 0);
+        putLe16(dst, off, normFlags);
+        putLe16(dst, off + 2, vanillaOpen ? (containerId & 0xFFFF) : 0);
+        putLe32(dst, off + 4, vanillaOpen ? (vanillaGen & 0x7FFF_FFFF) : 0);
+        putLe32(dst, off + 8, menuSeq);
+        putLe32(dst, off + 12, vanillaOpen ? dim : 0);
+        putLe32(dst, off + 16, hasPos ? x : 0);
+        putLe32(dst, off + 20, hasPos ? y : 0);
+        putLe32(dst, off + 24, hasPos ? z : 0);
+        return PLAYER_OPEN_MENU_RESP_BYTES;
     }
 
     private static byte[] utf8Bytes(String s) {

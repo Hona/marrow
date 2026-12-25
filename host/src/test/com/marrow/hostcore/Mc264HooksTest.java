@@ -3703,7 +3703,19 @@ public final class Mc264HooksTest {
             cb.withMethodBody("die",
                 MethodTypeDesc.ofDescriptor("(Lnet/minecraft/world/damagesource/DamageSource;)V"),
                 pub, c -> c.return_());
+            cb.withMethodBody("initMenu",
+                MethodTypeDesc.ofDescriptor("(Lnet/minecraft/world/inventory/AbstractContainerMenu;)V"),
+                ClassFile.ACC_PRIVATE, c -> c.return_());
+            cb.withMethodBody("doCloseContainer",
+                MethodTypeDesc.of(ConstantDescs.CD_void),
+                pub, c -> c.return_());
         }));
+        map.putIfAbsent("net.minecraft.world.inventory.AbstractContainerMenu", cf.build(
+            ClassDesc.ofInternalName("net/minecraft/world/inventory/AbstractContainerMenu"), cb -> {
+                cb.withFlags(pub);
+                cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void), pub, c ->
+                    c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void)).return_());
+            }));
         ClassDesc cdDamageSource = ClassDesc.ofInternalName("net/minecraft/world/damagesource/DamageSource");
         map.put("net.minecraft.world.damagesource.DamageSource", cf.build(cdDamageSource, cb -> {
             cb.withFlags(pub);
@@ -7883,6 +7895,21 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.FINALLY
                 && hook.targetName().equals("onAfterPlayerDeath")),
             "server hooks ServerPlayer.die exit (FINALLY) with onAfterPlayerDeath");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER, true).stream().anyMatch(hook ->
+            hook.methodName().equals("initMenu")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetName().equals("onServerPlayerInitMenu")),
+            "server hooks ServerPlayer.initMenu tail with onServerPlayerInitMenu");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER, true).stream().anyMatch(hook ->
+            hook.methodName().equals("doCloseContainer")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetName().equals("onServerPlayerCloseContainer")),
+            "server hooks ServerPlayer.doCloseContainer tail with onServerPlayerCloseContainer");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE, true).stream().anyMatch(hook ->
+            hook.methodName().equals("useItemOn")
+                && hook.point() == ClassFileHooker.Point.FINALLY
+                && hook.targetName().equals("onAfterUseItemOn")),
+            "server hooks ServerPlayerGameMode.useItemOn exit (FINALLY) with onAfterUseItemOn");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_LIVING_ENTITY, true).stream().anyMatch(hook ->
             hook.methodName().equals("dropAllDeathLoot")
                 && hook.point() == ClassFileHooker.Point.HEAD_VETO
@@ -8454,6 +8481,13 @@ public final class Mc264HooksTest {
                                 && dieInv.contains(Mc264Hooks.ADAPTER + ".onPlayerDeath")
                                 && dieInv.contains(Mc264Hooks.ADAPTER + ".onAfterPlayerDeath"),
                             "patched 26.4.1 ServerPlayer.die calls onServerPlayerDie, onPlayerDeath, and onAfterPlayerDeath");
+                        check(methodInvokes(patched, "initMenu",
+                                "(Lnet/minecraft/world/inventory/AbstractContainerMenu;)V")
+                                .contains(Mc264Hooks.ADAPTER + ".onServerPlayerInitMenu"),
+                            "patched 26.4.1 ServerPlayer.initMenu calls onServerPlayerInitMenu");
+                        check(methodInvokes(patched, "doCloseContainer", "()V")
+                                .contains(Mc264Hooks.ADAPTER + ".onServerPlayerCloseContainer"),
+                            "patched 26.4.1 ServerPlayer.doCloseContainer calls onServerPlayerCloseContainer");
                     } else if (Mc264Hooks.CLS_DEDICATED_SERVER.equals(internal)) {
                         check(methodInvokes(patched, "isUnderSpawnProtection",
                                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)Z")
@@ -8479,8 +8513,9 @@ public final class Mc264HooksTest {
                         check(hasCatchAll, "patched 26.4.1 destroyBlock installs catch-all FINALLY handler");
                         Set<String> uioInv = methodInvokes(patched, "useItemOn",
                             "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;");
-                        check(uioInv.contains(Mc264Hooks.ADAPTER + ".onBeforeUseItemOn"),
-                            "patched 26.4.1 ServerPlayerGameMode.useItemOn calls onBeforeUseItemOn");
+                        check(uioInv.contains(Mc264Hooks.ADAPTER + ".onBeforeUseItemOn")
+                                && uioInv.contains(Mc264Hooks.ADAPTER + ".onAfterUseItemOn"),
+                            "patched 26.4.1 ServerPlayerGameMode.useItemOn brackets with onBefore/onAfterUseItemOn");
                         Set<String> uiInv = methodInvokes(patched, "useItem",
                             "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;");
                         check(uiInv.contains(Mc264Hooks.ADAPTER + ".onBeforeUseItem"),

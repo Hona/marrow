@@ -785,6 +785,11 @@ pub fn sim_open_vanilla_menu_locked(mut st: SimState, player_id: u32, kind: u8) 
             return false
         }
     }
+    let p_dim: i32 = match find_player_idx(st, player_id) {
+        .Some(pi) => st.players[pi].dim,
+        .None => 0i32,
+    }
+    let _rec: bool = sim_record_open_menu_locked(mut st, player_id, 0u64, kind.to_u16(), true, false, p_dim, 0i32, 0i32, 0i32)
     st.world_ops.opened_vanilla_menus.push((player_id, kind))
     true
 }

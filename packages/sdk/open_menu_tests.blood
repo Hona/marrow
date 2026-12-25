@@ -1,0 +1,336 @@
+namespace marrow
+
+// Unit, SimHost, and Bmod proxy tests for `Net.peek`, `Net.peek_at`, `Net.recv_seq`,
+// and `WorldRead.player_open_menu` (#677).
+
+@budget(max_heap_allocs: 0)
+priv fn om677_zero_alloc_codecs() -> bool {
+    // net_pack_peek_seq is always non-zero, including at 0 and the 36-bit wrap boundary.
+    if net_pack_peek_seq(0u8, 0u64, 0u64) == 0u64 { return false }
+    if net_pack_peek_seq(0u8, 0xF_FFFF_FFFFu64, 0u64) == 0u64 { return false }
+    if net_pack_peek_seq(0u8, 0xF_FFFF_FFFEu64, 0u64) == 0u64 { return false }
+    if net_pack_peek_seq(1u8, 5u64, 2u64) == net_pack_peek_seq(0u8, 5u64, 2u64) { return false }
+    if net_pack_peek_seq(0u8, 5u64, 2u64) == net_pack_peek_seq(0u8, 6u64, 2u64) { return false }
+    if net_pack_peek_seq(0u8, 5u64, 2u64) == net_pack_peek_seq(0u8, 5u64, 3u64) { return false }
+
+    // NetPeekMeta response round-trip (absent, present, prefix truncation, malformed).
+    let buf: [u8; 64] = [0u8; 64]
+    let out: [u8; 8] = [0u8; 8]
+    if encode_net_peek_resp_into(.None, "", mut buf) != 1u64 { return false }
+    if decode_net_peek_resp_into(buf[0u64..1u64], mut out) != .Some(.None) { return false }
+    if decode_net_peek_resp_into(buf[0u64..2u64], mut out).is_some() { return false }
+    if decode_net_peek_resp_into(buf[0u64..0u64], mut out).is_some() { return false }
+
+    let seq: u64 = net_pack_peek_seq(3u8, 12u64, 7u64)
+    let meta: NetPeekMeta = NetPeekMeta { sender_id: 42u32, payload_len: 10u32, copied_len: 4u32, seq }
+    if encode_net_peek_resp_into(.Some(meta), "abcd", mut buf[0u64..24u64]) != 0u64 { return false }
+    let bad_seq: NetPeekMeta = NetPeekMeta { sender_id: 42u32, payload_len: 10u32, copied_len: 4u32, seq: 0u64 }
+    if encode_net_peek_resp_into(.Some(bad_seq), "abcd", mut buf) != 0u64 { return false }
+    let bad_len: NetPeekMeta = NetPeekMeta { sender_id: 42u32, payload_len: 2u32, copied_len: 4u32, seq }
+    if encode_net_peek_resp_into(.Some(bad_len), "abcd", mut buf) != 0u64 { return false }
+
+    let n: u64 = encode_net_peek_resp_into(.Some(meta), "abcd", mut buf)
+    if n != 25u64 { return false }
+    let tiny: [u8; 2] = [0u8; 2]
+    let .Some(.Some(dm)) = decode_net_peek_resp_into(buf[0u64..n], mut tiny) else { return false }
+    if dm.sender_id != 42u32 || dm.payload_len != 10u32 || dm.copied_len != 2u32 || dm.seq != seq { return false }
+    if !std.bytes.eq(tiny, "ab") { return false }
+    // Trailing byte, truncated byte, zero seq, chunk_len > payload_len, bad tag.
+    if decode_net_peek_resp_into(buf[0u64..26u64], mut out).is_some() { return false }
+    if decode_net_peek_resp_into(buf[0u64..24u64], mut out).is_some() { return false }
+    wire.put_u64_le(mut buf, 13u64, 0u64)
+    if decode_net_peek_resp_into(buf[0u64..n], mut out).is_some() { return false }
+    wire.put_u64_le(mut buf, 13u64, seq)
+    wire.put_u32_le(mut buf, 5u64, 3u32)
+    if decode_net_peek_resp_into(buf[0u64..n], mut out).is_some() { return false }
+    buf[0u64] = 2u8
+    if decode_net_peek_resp_into(buf[0u64..n], mut out).is_some() { return false }
+
+    // encode_net_recv_resp_into.
+    if encode_net_recv_resp_into(.None, "", mut buf) != 1u64 { return false }
+    if encode_net_recv_resp_into(.Some((9u32, 5u32)), "hi", mut buf) != 15u64 { return false }
+    if encode_net_recv_resp_into(.Some((9u32, 1u32)), "hi", mut buf) != 0u64 { return false }
+
+    // PlayerOpenMenu 32-byte record and 33-byte response round-trip + validation.
+    let pm: PlayerOpenMenu = PlayerOpenMenu {
+        owner_mod_hash: 0x1122_3344_5566_7788u64,
+        screen_id: 0x1234u16,
+        is_vanilla_container: false,
+        has_pos: true,
+        dim: -1i32,
+        x: -100i32,
+        y: 64i32,
+        z: 250i32,
+        session_gen: 7u32,
+    }
+    let rbuf: [u8; 33] = [0u8; 33]
+    if encode_player_open_menu_resp(.None, mut rbuf) != 1u64 { return false }
+    if decode_player_open_menu_resp(rbuf[0u64..1u64]) != .Some(.None) { return false }
+    if decode_player_open_menu_resp(rbuf[0u64..2u64]).is_some() { return false }
+    if encode_player_open_menu_resp(.Some(pm), mut rbuf[0u64..32u64]) != 0u64 { return false }
+    if encode_player_open_menu_resp(.Some(pm), mut rbuf) != 33u64 { return false }
+    if decode_player_open_menu_resp(rbuf) != .Some(.Some(pm)) { return false }
+    // Unknown flag, non-zero reserved byte, session_gen == 0, bad tag.
+    rbuf[11u64] = 4u8
+    if decode_player_open_menu_resp(rbuf).is_some() { return false }
+    rbuf[11u64] = PLAYER_OPEN_MENU_FLAG_HAS_POS
+    rbuf[12u64] = 1u8
+    if decode_player_open_menu_resp(rbuf).is_some() { return false }
+    rbuf[12u64] = 0u8
+    wire.put_u32_le(mut rbuf, 13u64, 0u32)
+    if decode_player_open_menu_resp(rbuf).is_some() { return false }
+    let pm0: PlayerOpenMenu = PlayerOpenMenu {
+        owner_mod_hash: 0u64, screen_id: 1u16, is_vanilla_container: true, has_pos: false,
+        dim: 0i32, x: 0i32, y: 0i32, z: 0i32, session_gen: 0u32,
+    }
+    if encode_player_open_menu_resp(.Some(pm0), mut rbuf) != 0u64 { return false }
+    true
+}
+
+test "issue_677_open_menu_and_net_peek_codecs_zero_alloc" {
+    assert om677_zero_alloc_codecs()
+}
+
+priv fn om677_drain_sim_mod(ch: u64, owner_hash: u64, want_vanilla: bool, mut tags: Vec<u8>) needs { Net, WorldRead } {
+    let idx: u32 = 0u32
+    let hdr: [u8; 8] = [0u8; 8]
+    let full: [u8; 64] = [0u8; 64]
+    while idx < NET_PEEK_MAX_SCAN {
+        let .Some(meta) = Net.peek_at(ch, idx, mut hdr) else { break }
+        let mine: bool = match WorldRead.player_open_menu(meta.sender_id) {
+            .Some(om) => if want_vanilla {
+                om.is_vanilla_container
+            } else {
+                !om.is_vanilla_container && om.owner_mod_hash == owner_hash
+            },
+            .None => false,
+        }
+        if mine {
+            let .Some((_sid, len)) = Net.recv_seq(ch, meta.seq, mut full) else {
+                idx = 0u32
+                continue
+            }
+            if len > 0u32 {
+                tags.push(full[0u64])
+            }
+        } else {
+            idx += 1u32
+        }
+    }
+}
+
+test "issue_677_sim_host_two_players_two_mods_shared_c2s_and_open_menu" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = std.sync.Shared.new_mutex<SimState>(SimState.new())
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    let _ea: ai.EntityId = sim_add_player(s, 11u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let _eb: ai.EntityId = sim_add_player(s, 22u32, -1i32, Vec3d { x: 4.0f64, y: 64.0f64, z: 4.0f64 })
+    let _ec: ai.EntityId = sim_add_player(s, 33u32, 0i32, Vec3d { x: 8.0f64, y: 64.0f64, z: 8.0f64 })
+    sim_set_mod_slot_id(s, 1u16, "laserio")
+    sim_set_mod_slot_id(s, 2u16, "jei")
+    let h_laser: u64 = std.hash.xxh64("laserio", 0u64)
+
+    // Player 11 opens a laserio screen; player 22 opens a vanilla crafting table; player 33 has none.
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert WorldWrite.open_screen(11u32, 7u16, 0i32, 10i32, 64i32, 12i32)
+    }
+    assert !sim_set_player_open_menu(s, 22u32, .Some(PlayerOpenMenu {
+        owner_mod_hash: 0u64, screen_id: 3u16, is_vanilla_container: true, has_pos: true,
+        dim: -1i32, x: 1i32, y: 2i32, z: 3i32, session_gen: 0u32,
+    }))
+    assert sim_set_player_open_menu(s, 22u32, .Some(PlayerOpenMenu {
+        owner_mod_hash: 0u64, screen_id: 3u16, is_vanilla_container: true, has_pos: true,
+        dim: -1i32, x: 1i32, y: 2i32, z: 3i32, session_gen: 55u32,
+    }))
+
+    let ch_ghost: u64 = channel_hash("marrow:ghost_set")
+    let ch_xfer: u64 = channel_hash("marrow:recipe_transfer")
+    sim_push_packet(s, ch_ghost, 33u32, "C-unclaimed")
+    sim_push_packet(s, ch_ghost, 22u32, "B-vanilla-1")
+    sim_push_packet(s, ch_ghost, 11u32, "A-laser-1")
+    sim_push_packet(s, ch_xfer, 22u32, "Y-vanilla-xfer")
+    sim_push_packet(s, ch_xfer, 11u32, "X-laser-xfer")
+
+    let head_seq: u64 = 0u64
+    provide { SimHost(s) } {
+        let pfx: [u8; 3] = [0u8; 3]
+        let .Some(hm) = Net.peek(ch_ghost, mut pfx) else { assert false; return }
+        assert hm.sender_id == 33u32 && hm.payload_len == 11u32 && hm.copied_len == 3u32
+        assert std.bytes.eq(pfx, "C-u")
+        head_seq = hm.seq
+        assert Net.peek_at(ch_ghost, NET_PEEK_MAX_SCAN, mut pfx) is .None
+        assert Net.recv_seq(ch_ghost, 0u64, mut pfx) is .None
+        assert Net.recv_seq(ch_xfer, head_seq, mut pfx) is .None
+    }
+
+    // Pushing a tail packet preserves head_seq.
+    sim_push_packet(s, ch_ghost, 22u32, "D-vanilla-2")
+    provide { SimHost(s) } {
+        let empty: [u8; 0] = []
+        let .Some(hm2) = Net.peek(ch_ghost, mut empty) else { assert false; return }
+        assert hm2.seq == head_seq && hm2.copied_len == 0u32 && hm2.payload_len == 11u32
+
+        let laser_g: Vec<u8> = Vec.new<u8>()
+        let laser_x: Vec<u8> = Vec.new<u8>()
+        om677_drain_sim_mod(ch_ghost, h_laser, false, mut laser_g)
+        om677_drain_sim_mod(ch_xfer, h_laser, false, mut laser_x)
+        assert laser_g.len() == 1u64 && laser_g[0u64] == 'A'
+        assert laser_x.len() == 1u64 && laser_x[0u64] == 'X'
+
+        // Stale seq fails closed after pop.
+        assert Net.recv_seq(ch_ghost, head_seq, mut empty) is .None
+
+        let jei_g: Vec<u8> = Vec.new<u8>()
+        let jei_x: Vec<u8> = Vec.new<u8>()
+        om677_drain_sim_mod(ch_ghost, 0u64, true, mut jei_g)
+        om677_drain_sim_mod(ch_xfer, 0u64, true, mut jei_x)
+        assert jei_g.len() == 2u64 && jei_g[0u64] == 'B' && jei_g[1u64] == 'D'
+        assert jei_x.len() == 1u64 && jei_x[0u64] == 'Y'
+
+        // Drop unclaimed C frame.
+        let .Some(cm) = Net.peek(ch_ghost, mut empty) else { assert false; return }
+        assert cm.sender_id == 33u32
+        assert Net.recv_seq(ch_ghost, cm.seq, mut empty) == .Some((33u32, 11u32))
+        assert Net.peek(ch_ghost, mut empty) is .None
+
+        // open_vanilla_menu replaces player 11's Marrow screen with a vanilla container and new gen.
+        let .Some(before11) = WorldRead.player_open_menu(11u32) else { assert false; return }
+        assert before11.owner_mod_hash == h_laser && !before11.is_vanilla_container
+        assert WorldWrite.open_vanilla_menu(11u32, VANILLA_MENU_ENDER_CHEST)
+        let .Some(after11) = WorldRead.player_open_menu(11u32) else { assert false; return }
+        assert after11.is_vanilla_container && !after11.has_pos && after11.owner_mod_hash == 0u64
+        assert after11.session_gen != before11.session_gen
+
+        // close_screen(11) clears 11 only.
+        assert WorldWrite.close_screen(11u32)
+        assert WorldRead.player_open_menu(11u32) is .None
+        assert WorldRead.player_open_menu(22u32).is_some()
+    }
+
+    // > 256 B SimHost peek spill path.
+    let big: Vec<u8> = Vec.filled<u8>(300u64, 0x77u8)
+    sim_push_packet(s, ch_ghost, 11u32, big.view_of())
+    provide { SimHost(s) } {
+        let bout: Vec<u8> = Vec.filled<u8>(300u64, 0u8)
+        let .Some(bm) = Net.peek(ch_ghost, mut bout.view_of_mut()) else { assert false; return }
+        assert bm.payload_len == 300u32 && bm.copied_len == 300u32 && bout[299u64] == 0x77u8
+    }
+
+    sim_clear_all_open_menus(s)
+    provide { SimHost(s) } {
+        assert WorldRead.player_open_menu(22u32) is .None
+    }
+}
+
+priv struct Om677MockState {
+    priv calls: u32
+    priv mode: u32 // 0=ok, 1=empty, 2=malformed
+}
+
+priv layer Om677MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Om677MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let mode: u32 = std.sync.Shared.with_mutex<Om677MockState, u32>(ms, |mut st: Om677MockState| -> u32 {
+            st.calls += 1u32
+            st.mode
+        })
+        if mode == 1u32 {
+            out_buf[0u64] = 0u8
+            return 1i32
+        }
+        if mode == 2u32 {
+            out_buf[0u64] = 9u8
+            return 1i32
+        }
+        if svc_id == abi_vtable.SVC_NET && (op == OP_NET_PEEK || op == OP_NET_PEEK_AT) {
+            let want: u64 = if op == OP_NET_PEEK { 12u64 } else { 16u64 }
+            if in_bytes.len() != want { return abi_vtable.SVC_ERR_BAD_ARG }
+            let idx: u32 = if op == OP_NET_PEEK_AT { wire.get_u32_le(in_bytes, 12u64) } else { 0u32 }
+            let m: NetPeekMeta = NetPeekMeta {
+                sender_id: 50u32 + idx,
+                payload_len: 3u32,
+                copied_len: 3u32,
+                seq: net_pack_peek_seq(0u8, 1u64, idx.to_u64()),
+            }
+            let n: u64 = encode_net_peek_resp_into(.Some(m), "xyz", mut out_buf)
+            return if n == 0u64 { abi_vtable.SVC_ERR_TOO_SMALL } else { n.to_i32() }
+        }
+        if svc_id == abi_vtable.SVC_NET && op == OP_NET_RECV_SEQ {
+            if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let n: u64 = encode_net_recv_resp_into(.Some((51u32, 3u32)), "xyz", mut out_buf)
+            return if n == 0u64 { abi_vtable.SVC_ERR_TOO_SMALL } else { n.to_i32() }
+        }
+        if svc_id == abi_vtable.SVC_WORLD_READ && op == OP_WR_PLAYER_OPEN_MENU {
+            if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+            let pm: PlayerOpenMenu = PlayerOpenMenu {
+                owner_mod_hash: 0xABCDu64,
+                screen_id: pid.to_u16(),
+                is_vanilla_container: false,
+                has_pos: true,
+                dim: 0i32,
+                x: 1i32,
+                y: 2i32,
+                z: 3i32,
+                session_gen: 9u32,
+            }
+            let n: u64 = encode_player_open_menu_resp(.Some(pm), mut out_buf)
+            return if n == 0u64 { abi_vtable.SVC_ERR_TOO_SMALL } else { n.to_i32() }
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn om677_bmod_zero_alloc(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide { Net = BmodNetLayer(ctx), WorldRead = BmodWorldReadLayer(ctx) } {
+        let out: [u8; 16] = [0u8; 16]
+        let .Some(m0) = Net.peek(0x1234u64, mut out) else { return false }
+        if m0.sender_id != 50u32 || m0.copied_len != 3u32 || !std.bytes.eq(out[0u64..3u64], "xyz") { return false }
+        let .Some(m1) = Net.peek_at(0x1234u64, 1u32, mut out) else { return false }
+        if m1.sender_id != 51u32 { return false }
+        if Net.recv_seq(0x1234u64, m1.seq, mut out) != .Some((51u32, 3u32)) { return false }
+        let .Some(pm) = WorldRead.player_open_menu(51u32) else { return false }
+        pm.owner_mod_hash == 0xABCDu64 && pm.screen_id == 51u16 && pm.session_gen == 9u32
+    }
+}
+
+test "issue_677_bmod_layers_wire_and_zero_alloc" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_NET | abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms: std.sync.Shared<std.sync.Mutex<Om677MockState>> = std.sync.Shared.new_mutex<Om677MockState>(
+        Om677MockState { calls: 0u32, mode: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<Om677MockState>(move ms)
+    provide { VtableInvoker = Om677MockInvoker(ms) } {
+        assert om677_bmod_zero_alloc(ctx)
+        // Short-circuit checks do not invoke the host.
+        let c0: u32 = std.sync.Shared.with_mutex<Om677MockState, u32>(ms, |mut st: Om677MockState| -> u32 { st.calls })
+        provide { Net = BmodNetLayer(ctx) } {
+            let out: [u8; 8] = [0u8; 8]
+            assert Net.peek_at(1u64, NET_PEEK_MAX_SCAN, mut out) is .None
+            assert Net.recv_seq(1u64, 0u64, mut out) is .None
+        }
+        provide { Net = BmodNetLayer(ctx_no), WorldRead = BmodWorldReadLayer(ctx_no) } {
+            let out: [u8; 8] = [0u8; 8]
+            assert Net.peek(1u64, mut out) is .None
+            assert Net.peek_at(1u64, 0u32, mut out) is .None
+            assert Net.recv_seq(1u64, 1u64, mut out) is .None
+            assert WorldRead.player_open_menu(1u32) is .None
+        }
+        let c1: u32 = std.sync.Shared.with_mutex<Om677MockState, u32>(ms, |mut st: Om677MockState| -> u32 { st.calls })
+        assert c0 == c1
+        // Empty and malformed responses return .None.
+        for mode in 1u32..=2u32 {
+            std.sync.Shared.with_mutex<Om677MockState, ()>(ms, |mut st: Om677MockState| { st.mode = mode })
+            provide { Net = BmodNetLayer(ctx), WorldRead = BmodWorldReadLayer(ctx) } {
+                let out: [u8; 8] = [0u8; 8]
+                assert Net.peek(1u64, mut out) is .None
+                assert Net.peek_at(1u64, 0u32, mut out) is .None
+                assert Net.recv_seq(1u64, 1u64, mut out) is .None
+                assert WorldRead.player_open_menu(1u32) is .None
+            }
+        }
+    }
+}

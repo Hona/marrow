@@ -1,0 +1,520 @@
+namespace runtime
+
+// Server-side per-player open-menu tracking (`WorldRead.player_open_menu`,
+// `OP_WR_PLAYER_OPEN_MENU`) and vtable dispatchers for `Net.peek`, `Net.peek_at`,
+// and `Net.recv_seq` (`OP_NET_PEEK`, `OP_NET_PEEK_AT`, `OP_NET_RECV_SEQ`).
+//
+// `SYNC_OP_PLAYER_OPEN_MENU` (31) lives in `PlayerOpsCodec`'s reserved 1..49 range
+// and is strictly read-only on the JVM host (never mutates world or player state).
+
+/// Read-only synchronous host upcall opcode: query a `ServerPlayer`'s active vanilla container
+/// menu and monotonic menu invalidation sequence (`PlayerOpsCodec.SYNC_OP_PLAYER_OPEN_MENU`).
+pub const SYNC_OP_PLAYER_OPEN_MENU: u32 = 31u32
+/// High bit tagged onto vanilla-container `PlayerOpenMenu.session_gen` values on live hosts so
+/// they stay disjoint from Marrow-screen generations (`1..=0x7FFF_FFFF`).
+pub const RT_OPEN_MENU_VANILLA_GEN_BIT: u32 = 0x8000_0000u32
+/// Hard cap on tracked per-player Marrow open-menu entries on `HostBridge`.
+pub const RT_OPEN_MENU_MAX_ENTRIES: u64 = 4096u64
+
+priv const RT_OPEN_MENU_GEN_MAX: u32 = 0x7FFF_FFFFu32
+
+/// One server-side tracked Marrow mod screen opened for a player via `WorldWrite.open_screen`.
+@derive(Copy, Eq)
+pub struct RtPlayerOpenMenu {
+    /// Resolved player entity ID (64-bit `liveEntityId` or raw 32-bit ID).
+    pub player_eid: u64
+    /// Owning mod slot index (`NO_ACTIVE_MOD_SLOT` when opened outside a mod slot).
+    pub owner_slot: u32
+    /// `xxh64(mod_id, 0)` of the owning mod (`0` when unnamed).
+    pub owner_mod_hash: u64
+    /// Mod-defined `screen_id`.
+    pub screen_id: u16
+    /// Target dimension ID.
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+    /// Non-zero session generation (`1..=0x7FFF_FFFF`).
+    pub session_gen: u32
+    /// Host `menu_seq` snapshot observed when this Marrow screen was opened (`0` when offline).
+    pub host_menu_seq: u32
+}
+
+/// Flat per-player server-side Marrow open-menu table stored on `HostBridge`.
+pub struct RtOpenMenuTable {
+    /// Active per-player Marrow screen entries (at most one per player entity ID).
+    pub entries: Vec<RtPlayerOpenMenu>
+    /// Next non-zero Marrow-screen `session_gen` (`1..=0x7FFF_FFFF`).
+    pub next_gen: u32
+}
+
+/// Creates an empty `RtOpenMenuTable`.
+pub fn RtOpenMenuTable.new() -> RtOpenMenuTable {
+    RtOpenMenuTable {
+        entries: Vec.new<RtPlayerOpenMenu>(),
+        next_gen: 1u32,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct RtHostOpenMenu {
+    priv online: bool
+    priv vanilla_open: bool
+    priv has_pos: bool
+    priv container_id: u16
+    priv vanilla_gen: u32
+    priv menu_seq: u32
+    priv dim: i32
+    priv x: i32
+    priv y: i32
+    priv z: i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_open_menu_eid_matches(a: u64, b: u64) -> bool {
+    if a == 0u64 || b == 0u64 {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    let la: u64 = a & 0xFFFF_FFFFu64
+    la != 0u64 && la == (b & 0xFFFF_FFFFu64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_open_menu_alloc_gen(mut t: RtOpenMenuTable) -> u32 {
+    let g: u32 = if t.next_gen == 0u32 || t.next_gen > RT_OPEN_MENU_GEN_MAX {
+        1u32
+    } else {
+        t.next_gen
+    }
+    t.next_gen = if g >= RT_OPEN_MENU_GEN_MAX { 1u32 } else { g + 1u32 }
+    g
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_open_menu_find_idx(t: RtOpenMenuTable, player_eid: u64) -> Option<u64> {
+    if player_eid == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let n: u64 = t.entries.len()
+    while i < n {
+        if rt_open_menu_eid_matches(t.entries[i].player_eid, player_eid) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_open_menu_swap_remove(mut t: RtOpenMenuTable, idx: u64) {
+    let n: u64 = t.entries.len()
+    if idx >= n {
+        return
+    }
+    let last: u64 = n - 1u64
+    if idx != last {
+        t.entries[idx] = t.entries[last]
+    }
+    let _pop: Option<RtPlayerOpenMenu> = try { .Some(t.entries.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Resolves `xxh64(mod_id, 0)` for `mod_slot` from `HostBridge`, or `0` when unnamed.
+@budget(max_heap_allocs: 0)
+pub fn rt_open_menu_resolve_mod_hash(b: HostBridge, mod_slot: u32) -> u64 {
+    if mod_slot == NO_ACTIVE_MOD_SLOT {
+        return 0u64
+    }
+    let su: u64 = mod_slot.to_u64()
+    if su < b.mod_ids.len() && b.mod_ids[su].len() > 0u64 {
+        return std.hash.xxh64(b.mod_ids[su], 0u64)
+    }
+    if svc_find_mod_meta_idx(b.mods, mod_slot) is .Some(mi) {
+        if b.mods[mi].id.len() > 0u64 {
+            return std.hash.xxh64(b.mods[mi].id, 0u64)
+        }
+    }
+    0u64
+}
+
+/// Issues the strictly read-only `SYNC_OP_PLAYER_OPEN_MENU` host upcall for `mc_id`.
+/// Returns `.None` on error or malformed reply, or `.Some(RtHostOpenMenu)` with `online = false`
+/// when the player is absent or removed on the JVM.
+@budget(max_heap_allocs: 0)
+priv fn rt_open_menu_query_host(b: HostBridge, mc_id: u32) -> Option<RtHostOpenMenu> needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 || mc_id == 0u32 {
+        return .None
+    }
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut req, 0u64, mc_id)
+    let resp: [u8; 28] = [0u8; 28]
+    let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_PLAYER_OPEN_MENU, req, mut resp)
+    if rc == 0i32 {
+        return .Some(RtHostOpenMenu {
+            online: false,
+            vanilla_open: false,
+            has_pos: false,
+            container_id: 0u16,
+            vanilla_gen: 0u32,
+            menu_seq: 0u32,
+            dim: 0i32,
+            x: 0i32,
+            y: 0i32,
+            z: 0i32,
+        })
+    }
+    if rc != marrow.PLAYER_OPEN_MENU_SYNC_RESP_BYTES.to_i32() {
+        return .None
+    }
+    let flags: u16 = wire.get_u16_le(resp, 0u64)
+    let mask: u16 = marrow.PLAYER_OPEN_MENU_FLAG_MASK.to_u16()
+    if (flags & (~mask)) != 0u16 {
+        return .None
+    }
+    let vanilla_open: bool = (flags & marrow.PLAYER_OPEN_MENU_FLAG_VANILLA.to_u16()) != 0u16
+    let has_pos: bool = vanilla_open && (flags & marrow.PLAYER_OPEN_MENU_FLAG_HAS_POS.to_u16()) != 0u16
+    .Some(RtHostOpenMenu {
+        online: true,
+        vanilla_open,
+        has_pos,
+        container_id: wire.get_u16_le(resp, 2u64),
+        vanilla_gen: wire.get_u32_le(resp, 4u64),
+        menu_seq: wire.get_u32_le(resp, 8u64),
+        dim: wire.get_i32_le(resp, 12u64),
+        x: wire.get_i32_le(resp, 16u64),
+        y: wire.get_i32_le(resp, 20u64),
+        z: wire.get_i32_le(resp, 24u64),
+    })
+}
+
+/// Records a Marrow mod screen opened for `player_eid` by `mod_slot` in live mode.
+/// No-op during non-live simulation (`Forecast` / `Coalesce`) or when `player_eid == 0`.
+pub fn rt_open_menu_record(
+    mut b: HostBridge,
+    mod_slot: u32,
+    player_eid: u64,
+    screen_id: u16,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE || player_eid == 0u64 {
+        return
+    }
+    let owner_mod_hash: u64 = rt_open_menu_resolve_mod_hash(b, mod_slot)
+    let mc_id: u32 = (player_eid & 0xFFFF_FFFFu64).to_u32()
+    let host_menu_seq: u32 = if b.is_server_hook && b.host_sync_call_fn != 0u64 && mc_id != 0u32 {
+        match rt_open_menu_query_host(b, mc_id) {
+            .Some(hm) => if hm.online { hm.menu_seq } else { 0u32 },
+            .None => 0u32,
+        }
+    } else {
+        0u32
+    }
+    let gen: u32 = rt_open_menu_alloc_gen(mut b.open_menus)
+    let rec: RtPlayerOpenMenu = RtPlayerOpenMenu {
+        player_eid,
+        owner_slot: mod_slot,
+        owner_mod_hash,
+        screen_id,
+        dim,
+        x,
+        y,
+        z,
+        session_gen: gen,
+        host_menu_seq,
+    }
+    if rt_open_menu_find_idx(b.open_menus, player_eid) is .Some(idx) {
+        b.open_menus.entries[idx] = rec
+        return
+    }
+    if b.open_menus.entries.len() >= RT_OPEN_MENU_MAX_ENTRIES {
+        b.open_menus.entries[0u64] = rec
+        return
+    }
+    b.open_menus.entries.push(rec)
+}
+
+/// Clears any tracked Marrow open-menu entry for `player_eid` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn rt_open_menu_clear_player(mut t: RtOpenMenuTable, player_eid: u64) {
+    if player_eid == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if rt_open_menu_eid_matches(t.entries[i].player_eid, player_eid) {
+            rt_open_menu_swap_remove(mut t, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Clears all tracked Marrow open-menu entries owned by `owner_slot` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn rt_open_menu_clear_slot(mut t: RtOpenMenuTable, owner_slot: u32) {
+    if owner_slot == NO_ACTIVE_MOD_SLOT {
+        return
+    }
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].owner_slot == owner_slot {
+            rt_open_menu_swap_remove(mut t, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Clears all tracked Marrow open-menu entries without allocating.
+@budget(max_heap_allocs: 0)
+pub fn rt_open_menu_clear_all(mut t: RtOpenMenuTable) {
+    t.entries.clear()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_open_menu_to_sdk(e: RtPlayerOpenMenu) -> marrow.PlayerOpenMenu {
+    marrow.PlayerOpenMenu {
+        owner_mod_hash: e.owner_mod_hash,
+        screen_id: e.screen_id,
+        is_vanilla_container: false,
+        has_pos: true,
+        dim: e.dim,
+        x: e.x,
+        y: e.y,
+        z: e.z,
+        session_gen: e.session_gen,
+    }
+}
+
+/// Runtime implementation of `WorldRead.player_open_menu` (server-only on live hosts, zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn rtw_player_open_menu(mut b: HostBridge, player_id: u32) -> Option<marrow.PlayerOpenMenu> needs { sys.SysC } {
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_player_open_menu_locked(b.sim, player_id)
+    }
+    if !b.is_server_hook {
+        return .None
+    }
+    let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+    if eid == 0u64 {
+        return .None
+    }
+    let mc_id: u32 = (eid & 0xFFFF_FFFFu64).to_u32()
+    let found_idx: Option<u64> = rt_open_menu_find_idx(b.open_menus, eid)
+    if b.host_sync_call_fn == 0u64 {
+        if !world_mirror.player_exists(b.world_mirror.players, eid) {
+            if found_idx.is_some() && b.sim_cmd_mode == SIM_CMD_LIVE {
+                rt_open_menu_clear_player(mut b.open_menus, eid)
+            }
+            return .None
+        }
+        return match found_idx {
+            .Some(idx) => .Some(rt_open_menu_to_sdk(b.open_menus.entries[idx])),
+            .None => .None,
+        }
+    }
+    let .Some(hm) = rt_open_menu_query_host(b, mc_id) else {
+        return .None
+    }
+    if !hm.online {
+        if found_idx.is_some() && b.sim_cmd_mode == SIM_CMD_LIVE {
+            rt_open_menu_clear_player(mut b.open_menus, eid)
+        }
+        return .None
+    }
+    if found_idx is .Some(idx) {
+        let e: RtPlayerOpenMenu = b.open_menus.entries[idx]
+        if e.host_menu_seq == hm.menu_seq {
+            return .Some(rt_open_menu_to_sdk(e))
+        }
+        if b.sim_cmd_mode == SIM_CMD_LIVE {
+            rt_open_menu_swap_remove(mut b.open_menus, idx)
+        }
+    }
+    if hm.vanilla_open {
+        let raw_g: u32 = hm.vanilla_gen & RT_OPEN_MENU_GEN_MAX
+        let vg: u32 = if raw_g == 0u32 { 1u32 } else { raw_g }
+        return .Some(marrow.PlayerOpenMenu {
+            owner_mod_hash: 0u64,
+            screen_id: hm.container_id,
+            is_vanilla_container: true,
+            has_pos: hm.has_pos,
+            dim: hm.dim,
+            x: if hm.has_pos { hm.x } else { 0i32 },
+            y: if hm.has_pos { hm.y } else { 0i32 },
+            z: if hm.has_pos { hm.z } else { 0i32 },
+            session_gen: RT_OPEN_MENU_VANILLA_GEN_BIT | vg,
+        })
+    }
+    .None
+}
+
+/// Vtable dispatcher for `OP_WR_PLAYER_OPEN_MENU` (server-only on live hosts, zero-alloc).
+pub fn svc_wr_player_open_menu(
+    bh: u64,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if in_bytes.len() != 4u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap.to_u64() < marrow.PLAYER_OPEN_MENU_RESP_BYTES {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let player_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let got: Option<marrow.PlayerOpenMenu> = rtw_player_open_menu(mut b_sl[0u64], player_id)
+    rt_box_put<HostBridge>(bh, move b_bx)
+    let resp: [u8; 33] = [0u8; 33]
+    let n: u64 = marrow.encode_player_open_menu_resp(got, mut resp)
+    if n == 0u64 {
+        resp[0u64] = 0u8
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..1u64])
+    }
+    svc_reply_bytes(out_ptr, out_cap, resp[0u64..n])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svc_write_net_peek_hdr(meta: Option<marrow.NetPeekMeta>, mut resp: [u8]) -> u64 {
+    let .Some(m) = meta else {
+        resp[0u64] = 0u8
+        return 1u64
+    }
+    resp[0u64] = 1u8
+    wire.put_u32_le(mut resp, 1u64, m.sender_id)
+    wire.put_u32_le(mut resp, 5u64, m.payload_len)
+    wire.put_u32_le(mut resp, 9u64, m.copied_len)
+    wire.put_u64_le(mut resp, 13u64, m.seq)
+    marrow.NET_PEEK_RESP_HDR_BYTES + m.copied_len.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svc_write_net_recv_hdr(got: Option<(u32, u32)>, cap: u64, mut resp: [u8]) -> u64 {
+    let .Some((sender_id, total_len)) = got else {
+        resp[0u64] = 0u8
+        return 1u64
+    }
+    let tu: u64 = total_len.to_u64()
+    let cn: u64 = if tu < cap { tu } else { cap }
+    resp[0u64] = 1u8
+    wire.put_u32_le(mut resp, 1u64, sender_id)
+    wire.put_u32_le(mut resp, 5u64, total_len)
+    wire.put_u32_le(mut resp, 9u64, cn.to_u32())
+    marrow.NET_RECV_RESP_HDR_BYTES + cn
+}
+
+/// Vtable dispatcher for `OP_NET_PEEK`, `OP_NET_PEEK_AT`, and `OP_NET_RECV_SEQ`.
+/// Uses a stack buffer (zero heap allocations) when `max_bytes <= 256`.
+pub fn svc_dispatch_net_peek(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_NET_PEEK || op == marrow.OP_NET_PEEK_AT {
+        let want_len: u64 = if op == marrow.OP_NET_PEEK {
+            marrow.NET_PEEK_REQ_WIRE_BYTES
+        } else {
+            marrow.NET_PEEK_AT_REQ_WIRE_BYTES
+        }
+        if in_bytes.len() != want_len {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let channel: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let index: u32 = if op == marrow.OP_NET_PEEK_AT { wire.get_u32_le(in_bytes, 12u64) } else { 0u32 }
+        let hdr: u64 = marrow.NET_PEEK_RESP_HDR_BYTES
+        let hard: u64 = marrow.BMOD_MAX_RESP_BYTES - hdr
+        let cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        if out_cap.to_u64() < hdr + cap {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if index >= marrow.NET_PEEK_MAX_SCAN {
+            let none_b: [u8; 1] = [0u8]
+            return svc_reply_bytes(out_ptr, out_cap, none_b)
+        }
+        if cap <= 256u64 {
+            let resp: [u8; 277] = [0u8; 277]
+            let meta: Option<marrow.NetPeekMeta> = {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                defer rt_box_put<HostBridge>(bh, move b_bx)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                rt_net_peek_at(b_sl[0u64], channel, index, mut resp[hdr..(hdr + cap)])
+            }
+            let n: u64 = svc_write_net_peek_hdr(meta, mut resp)
+            return svc_reply_bytes(out_ptr, out_cap, resp[0u64..n])
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(hdr + cap, 0u8)
+        let meta: Option<marrow.NetPeekMeta> = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let rm: [u8] = resp.view_of_mut()
+            rt_net_peek_at(b_sl[0u64], channel, index, mut rm[hdr..(hdr + cap)])
+        }
+        let n: u64 = svc_write_net_peek_hdr(meta, mut resp.view_of_mut())
+        return svc_reply_bytes(out_ptr, out_cap, resp.view_of()[0u64..n])
+    }
+    if op == marrow.OP_NET_RECV_SEQ {
+        if in_bytes.len() != marrow.NET_RECV_SEQ_REQ_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let channel: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let seq: u64 = wire.get_u64_le(in_bytes, 8u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 16u64)
+        let hdr: u64 = marrow.NET_RECV_RESP_HDR_BYTES
+        let hard: u64 = marrow.BMOD_MAX_RESP_BYTES - hdr
+        let cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        if out_cap.to_u64() < hdr + cap {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if seq == 0u64 {
+            let none_b: [u8; 1] = [0u8]
+            return svc_reply_bytes(out_ptr, out_cap, none_b)
+        }
+        if cap <= 256u64 {
+            let resp: [u8; 269] = [0u8; 269]
+            let got: Option<(u32, u32)> = {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                defer rt_box_put<HostBridge>(bh, move b_bx)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                rt_net_recv_seq(b_sl[0u64], channel, seq, mut resp[hdr..(hdr + cap)])
+            }
+            let n: u64 = svc_write_net_recv_hdr(got, cap, mut resp)
+            return svc_reply_bytes(out_ptr, out_cap, resp[0u64..n])
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(hdr + cap, 0u8)
+        let got: Option<(u32, u32)> = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let rm: [u8] = resp.view_of_mut()
+            rt_net_recv_seq(b_sl[0u64], channel, seq, mut rm[hdr..(hdr + cap)])
+        }
+        let n: u64 = svc_write_net_recv_hdr(got, cap, mut resp.view_of_mut())
+        return svc_reply_bytes(out_ptr, out_cap, resp.view_of()[0u64..n])
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}

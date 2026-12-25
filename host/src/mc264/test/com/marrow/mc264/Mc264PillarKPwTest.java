@@ -136,10 +136,57 @@ public final class Mc264PillarKPwTest {
         Mc264HudPhases.onGuiRenderStateReset();
     }
 
+    private static void testPlayerOpenMenuTracker() {
+        Mc264PlayerOps ops = new Mc264PlayerOps(null);
+        byte[] out = new byte[PlayerOpsCodec.PLAYER_OPEN_MENU_RESP_BYTES];
+
+        // Unknown player with no vanilla menu returns closed (menuSeq = 0).
+        check(ops.encodeTrackedOpenMenu(10, false, 0, 0, out, out.length) == 28, "initial closed len");
+        check(PlayerOpsCodec.le16(out, 0) == 0 && PlayerOpsCodec.le32(out, 8) == 0, "initial closed seq=0");
+
+        // Two players track independent vanilla menus, positions, gens, and menuSeqs.
+        ops.recordVanillaMenuOpen(10, 3, true, -1, 12, 64, -8);
+        ops.recordVanillaMenuOpen(20, 4, false, 0, 99, 99, 99);
+        check(ops.encodeTrackedOpenMenu(10, true, 3, 0, out, out.length) == 28, "p10 open len");
+        check(PlayerOpsCodec.le16(out, 0) == 3, "p10 vanilla+has_pos");
+        check(PlayerOpsCodec.le16(out, 2) == 3, "p10 cid");
+        check(PlayerOpsCodec.le32(out, 4) == 1, "p10 gen=1");
+        check(PlayerOpsCodec.le32(out, 8) == 1, "p10 seq=1");
+        check(PlayerOpsCodec.le32(out, 12) == -1 && PlayerOpsCodec.le32(out, 16) == 12
+            && PlayerOpsCodec.le32(out, 20) == 64 && PlayerOpsCodec.le32(out, 24) == -8, "p10 pos");
+
+        check(ops.encodeTrackedOpenMenu(20, true, 4, 0, out, out.length) == 28, "p20 open len");
+        check(PlayerOpsCodec.le16(out, 0) == PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_VANILLA_OPEN, "p20 no pos");
+        check(PlayerOpsCodec.le32(out, 16) == 0 && PlayerOpsCodec.le32(out, 20) == 0, "p20 pos zeroed");
+
+        // Closing p10 clears vanillaOpen and bumps menuSeq without affecting p20.
+        ops.recordMenuClosed(10);
+        check(ops.encodeTrackedOpenMenu(10, false, 0, 0, out, out.length) == 28, "p10 closed len");
+        check(PlayerOpsCodec.le16(out, 0) == 0 && PlayerOpsCodec.le32(out, 8) == 2, "p10 closed seq=2");
+        check(ops.encodeTrackedOpenMenu(20, true, 4, 0, out, out.length) == 28, "p20 still open");
+        check(PlayerOpsCodec.le16(out, 0) == 1 && PlayerOpsCodec.le32(out, 8) == 1, "p20 seq untouched");
+
+        // Re-opening p10 increments vanillaGen and menuSeq; untracked live container falls back cleanly.
+        ops.recordVanillaMenuOpen(10, 3, true, 0, 1, 2, 3);
+        check(ops.encodeTrackedOpenMenu(10, true, 3, 0, out, out.length) == 28, "p10 reopen len");
+        check(PlayerOpsCodec.le32(out, 4) == 2 && PlayerOpsCodec.le32(out, 8) == 3, "p10 gen=2 seq=3");
+        check(ops.encodeTrackedOpenMenu(10, true, 99, 1, out, out.length) == 28, "untracked cid len");
+        check(PlayerOpsCodec.le16(out, 0) == 1 && PlayerOpsCodec.le16(out, 2) == 99
+            && PlayerOpsCodec.le32(out, 12) == 1, "untracked cid fallback");
+
+        // onWorldLoad clears all tracked entries; handleSyncCall rejects null server.
+        ops.onWorldLoad();
+        check(ops.encodeTrackedOpenMenu(10, false, 0, 0, out, out.length) == 28, "post worldLoad len");
+        check(PlayerOpsCodec.le32(out, 8) == 0, "post worldLoad seq=0");
+        check(ops.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_PLAYER_OPEN_MENU, new byte[4], 4, out, out.length) == -1,
+            "null server rejected");
+    }
+
     public static void main(String[] args) {
         testPlayerTeamCodecAndFormatting();
         testCameraMatricesAndEffects();
         testMouseKeybindAndVisualFlags();
+        testPlayerOpenMenuTracker();
         System.out.println("[Mc264PillarKPwTest] PASS (" + checks + " checks)");
     }
 }

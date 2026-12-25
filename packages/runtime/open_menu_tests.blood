@@ -1,0 +1,605 @@
+namespace runtime
+
+// Tests for `Net.peek`, `Net.peek_at`, `Net.recv_seq`, and `WorldRead.player_open_menu` (#677).
+
+priv const OMT_SYNC_SPY_SLOT: u32 = 15u32
+
+priv shareable extern service OmtSyncSpySym {
+    @c_symbol("mrt_omt_sync_spy")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+// 36-byte spy control block:
+//   0..4:  mode (0 = offline rc=0, 1 = return 28B payload at 8..36, 2 = error rc=-1, 3 = short rc=10)
+//   4..8:  call_count: u32
+//   8..36: 28-byte SYNC_OP_PLAYER_OPEN_MENU response (flags:u16, cid:u16, vgen:u32, seq:u32, dim,x,y,z:i32)
+//   36..40: last_mc_id: u32
+@c_fn("mrt_omt_sync_spy")
+priv fn mrt_omt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC, RtC } {
+        let base: u64 = RtC.mrt_slot_get(OMT_SYNC_SPY_SLOT)
+        if base == 0u64 || op != SYNC_OP_PLAYER_OPEN_MENU.to_i32() || in_len != 4i32 || in_addr == 0u64 {
+            return -1i32
+        }
+        let ctrl: [u8; 40] = [0u8; 40]
+        sys.SysC.msys_mem_copy(base, mut ctrl)
+        let mode: u32 = wire.get_u32_le(ctrl, 0u64)
+        let calls: u32 = wire.get_u32_le(ctrl, 4u64)
+        wire.put_u32_le(mut ctrl, 4u64, calls + 1u32)
+        let in_b: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(in_addr, mut in_b)
+        let mc_id: u32 = wire.get_u32_le(in_b, 0u64)
+        wire.put_u32_le(mut ctrl, 36u64, mc_id)
+        sys.SysC.msys_mem_write(base, ctrl)
+        if mode == 0u32 {
+            return 0i32
+        }
+        if mode == 2u32 {
+            return -1i32
+        }
+        if mode == 3u32 {
+            return 10i32
+        }
+        if out_addr == 0u64 || out_cap < 28i32 {
+            return -1i32
+        }
+        sys.SysC.msys_mem_write(out_addr, ctrl[8u64..36u64])
+        28i32
+    }
+}
+
+priv fn omt_set_spy(
+    base: u64,
+    mode: u32,
+    flags: u16,
+    cid: u16,
+    vgen: u32,
+    seq: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) needs { sys.SysC } {
+    let ctrl: [u8; 40] = [0u8; 40]
+    sys.SysC.msys_mem_copy(base, mut ctrl)
+    wire.put_u32_le(mut ctrl, 0u64, mode)
+    wire.put_u16_le(mut ctrl, 8u64, flags)
+    wire.put_u16_le(mut ctrl, 10u64, cid)
+    wire.put_u32_le(mut ctrl, 12u64, vgen)
+    wire.put_u32_le(mut ctrl, 16u64, seq)
+    wire.put_i32_le(mut ctrl, 20u64, dim)
+    wire.put_i32_le(mut ctrl, 24u64, x)
+    wire.put_i32_le(mut ctrl, 28u64, y)
+    wire.put_i32_le(mut ctrl, 32u64, z)
+    sys.SysC.msys_mem_write(base, ctrl)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn omt_zero_alloc_peek_and_query(
+    mut b: HostBridge,
+    ch: u64,
+    player_id: u32,
+    mut out: [u8],
+) -> (Option<marrow.NetPeekMeta>, Option<marrow.PlayerOpenMenu>) needs { sys.SysC } {
+    let pk: Option<marrow.NetPeekMeta> = rt_net_peek_at(b, ch, 0u32, mut out)
+    let om: Option<marrow.PlayerOpenMenu> = rtw_player_open_menu(mut b, player_id)
+    (pk, om)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn omt_zero_alloc_recv_seq(
+    b: HostBridge,
+    ch: u64,
+    seq: u64,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    rt_net_recv_seq(b, ch, seq, mut out)
+}
+
+priv fn omt_call_peek_at(
+    bh: u64,
+    slot: u32,
+    in_addr: u64,
+    out_addr: u64,
+    ch: u64,
+    index: u32,
+    mut out: [u8],
+) -> Option<marrow.NetPeekMeta> needs { sys.SysC } {
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut req, 0u64, ch)
+    wire.put_u32_le(mut req, 8u64, out.len().to_u32())
+    wire.put_u32_le(mut req, 12u64, index)
+    sys.SysC.msys_mem_write(in_addr, req)
+    let cap: u32 = (21u64 + out.len()).to_u32()
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_NET,
+        abi_vtable.SVC_BIT_NET,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_NET_PEEK_AT,
+        in_addr,
+        16u32,
+        out_addr,
+        cap,
+        0u64,
+        bh,
+    )
+    if rc <= 0i32 {
+        return .None
+    }
+    let resp: [u8; 277] = [0u8; 277]
+    let n: u64 = rc.to_u64()
+    sys.SysC.msys_mem_copy(out_addr, mut resp[0u64..n])
+    match marrow.decode_net_peek_resp_into(resp[0u64..n], mut out) {
+        .Some(m) => m,
+        .None => .None,
+    }
+}
+
+priv fn omt_call_recv_seq(
+    bh: u64,
+    slot: u32,
+    in_addr: u64,
+    out_addr: u64,
+    ch: u64,
+    seq: u64,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_u64_le(mut req, 0u64, ch)
+    wire.put_u64_le(mut req, 8u64, seq)
+    wire.put_u32_le(mut req, 16u64, out.len().to_u32())
+    sys.SysC.msys_mem_write(in_addr, req)
+    let cap: u32 = (13u64 + out.len()).to_u32()
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_NET,
+        abi_vtable.SVC_BIT_NET,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_NET_RECV_SEQ,
+        in_addr,
+        20u32,
+        out_addr,
+        cap,
+        0u64,
+        bh,
+    )
+    if rc <= 1i32 {
+        return .None
+    }
+    let resp: [u8; 269] = [0u8; 269]
+    let n: u64 = rc.to_u64()
+    sys.SysC.msys_mem_copy(out_addr, mut resp[0u64..n])
+    if resp[0u64] != 1u8 || n < 13u64 {
+        return .None
+    }
+    let sid: u32 = wire.get_u32_le(resp, 1u64)
+    let total: u32 = wire.get_u32_le(resp, 5u64)
+    let cn: u64 = wire.get_u32_le(resp, 9u64).to_u64()
+    let i: u64 = 0u64
+    while i < cn && i < out.len() {
+        out[i] = resp[13u64 + i]
+        i += 1u64
+    }
+    .Some((sid, total))
+}
+
+priv fn omt_call_open_menu(
+    bh: u64,
+    slot: u32,
+    in_addr: u64,
+    out_addr: u64,
+    player_id: u32,
+) -> Option<marrow.PlayerOpenMenu> needs { sys.SysC } {
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut req, 0u64, player_id)
+    sys.SysC.msys_mem_write(in_addr, req)
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_WORLD_READ,
+        abi_vtable.SVC_BIT_WORLD_READ,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_WR_PLAYER_OPEN_MENU,
+        in_addr,
+        4u32,
+        out_addr,
+        33u32,
+        0u64,
+        bh,
+    )
+    if rc <= 0i32 {
+        return .None
+    }
+    let resp: [u8; 33] = [0u8; 33]
+    let n: u64 = rc.to_u64()
+    sys.SysC.msys_mem_copy(out_addr, mut resp[0u64..n])
+    match marrow.decode_player_open_menu_resp(resp[0u64..n]) {
+        .Some(m) => m,
+        .None => .None,
+    }
+}
+
+priv fn omt_drain_owned_for_mod(
+    bh: u64,
+    slot: u32,
+    owner_hash: u64,
+    in_addr: u64,
+    out_addr: u64,
+    ch: u64,
+    mut got_tags: Vec<u8>,
+) needs { sys.SysC } {
+    let idx: u32 = 0u32
+    let hdr: [u8; 16] = [0u8; 16]
+    let full: [u8; 64] = [0u8; 64]
+    while idx < marrow.NET_PEEK_MAX_SCAN {
+        let .Some(meta) = omt_call_peek_at(bh, slot, in_addr, out_addr, ch, idx, mut hdr) else {
+            break
+        }
+        let mine: bool = match omt_call_open_menu(bh, slot, in_addr, out_addr, meta.sender_id) {
+            .Some(om) => !om.is_vanilla_container && om.owner_mod_hash == owner_hash,
+            .None => false,
+        }
+        if mine {
+            let .Some((_sid, len)) = omt_call_recv_seq(bh, slot, in_addr, out_addr, ch, meta.seq, mut full) else {
+                idx = 0u32
+                continue
+            }
+            if len > 0u32 {
+                got_tags.push(full[0u64])
+            }
+        } else {
+            idx += 1u32
+        }
+    }
+}
+
+test "issue_677_runtime_shared_c2s_two_players_two_mods_and_guards" {
+    provide { sys.SysC, RtC } {
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        let in_addr: u64 = RtC.mrt_alloc_zero(1024u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(1024u64)
+        assert arena != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let nb: HostBridge = HostBridge.new()
+        nb.packet_arena_addr = arena
+        nb.world_borrowed = true
+        nb.is_server_hook = true
+        let slot_laser: u32 = 1u32
+        let slot_mek: u32 = 2u32
+        rt_slot_mod_id_set(mut nb, slot_laser, "laserio")
+        rt_slot_mod_id_set(mut nb, slot_mek, "mekanism")
+        let h_laser: u64 = std.hash.xxh64("laserio", 0u64)
+        let h_mek: u64 = std.hash.xxh64("mekanism", 0u64)
+
+        let eid_a: u64 = (1u64 << 32u64) | 101u64
+        let eid_b: u64 = (1u64 << 32u64) | 202u64
+        let eid_c: u64 = (1u64 << 32u64) | 303u64
+        assert world_mirror.upsert_player_pose(mut nb.world_mirror.players, eid_a, 1u64, 1u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert world_mirror.upsert_player_pose(mut nb.world_mirror.players, eid_b, 2u64, 2u64, 5.0f64, 64.0f64, 5.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert world_mirror.upsert_player_pose(mut nb.world_mirror.players, eid_c, 3u64, 3u64, 9.0f64, 64.0f64, 9.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+        // Capability denial, bad-arg, and too-small checks on all 4 new opcodes.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, 0u64, fl, 0u64, slot_laser, marrow.OP_NET_PEEK, in_addr, 12u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, 0u64, fl, 0u64, slot_laser, marrow.OP_NET_PEEK_AT, in_addr, 16u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, 0u64, fl, 0u64, slot_laser, marrow.OP_NET_RECV_SEQ, in_addr, 20u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, fl, 0u64, slot_laser, marrow.OP_WR_PLAYER_OPEN_MENU, in_addr, 4u32, out_addr, 33u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, slot_laser, marrow.OP_NET_PEEK, in_addr, 11u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, slot_laser, marrow.OP_NET_PEEK_AT, in_addr, 12u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, slot_laser, marrow.OP_NET_RECV_SEQ, in_addr, 16u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, fl, 0u64, slot_laser, marrow.OP_WR_PLAYER_OPEN_MENU, in_addr, 8u32, out_addr, 33u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let zero_req: [u8; 20] = [0u8; 20]
+        sys.SysC.msys_mem_write(in_addr, zero_req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, slot_laser, marrow.OP_NET_PEEK, in_addr, 12u32, out_addr, 20u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, slot_laser, marrow.OP_NET_RECV_SEQ, in_addr, 20u32, out_addr, 12u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, fl, 0u64, slot_laser, marrow.OP_WR_PLAYER_OPEN_MENU, in_addr, 4u32, out_addr, 32u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Open screens via OP_WW_OPEN_SCREEN for player A (laserio) and player B (mekanism).
+        let os_a: [u8; 24] = [0u8; 24]
+        assert marrow.encode_open_screen_req(mut os_a, 101u32, 11u16, 0i32, 10i32, 64i32, 20i32)
+        sys.SysC.msys_mem_write(in_addr, os_a)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, fl, 0u64, slot_laser, marrow.OP_WW_OPEN_SCREEN, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == 1i32
+        let os_b: [u8; 24] = [0u8; 24]
+        assert marrow.encode_open_screen_req(mut os_b, 202u32, 22u16, -1i32, -5i32, 70i32, 30i32)
+        sys.SysC.msys_mem_write(in_addr, os_b)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, fl, 0u64, slot_mek, marrow.OP_WW_OPEN_SCREEN, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == 1i32
+
+        let .Some(ma) = omt_call_open_menu(bh, slot_laser, in_addr, out_addr, 101u32) else { assert false; return }
+        let .Some(mb) = omt_call_open_menu(bh, slot_mek, in_addr, out_addr, 202u32) else { assert false; return }
+        assert ma.owner_mod_hash == h_laser && ma.screen_id == 11u16 && !ma.is_vanilla_container && ma.has_pos && ma.x == 10i32
+        assert mb.owner_mod_hash == h_mek && mb.screen_id == 22u16 && mb.dim == -1i32 && mb.x == -5i32 && mb.session_gen != ma.session_gen
+        assert omt_call_open_menu(bh, slot_laser, in_addr, out_addr, 303u32) is .None
+
+        // Position C2S ring near the wrap boundary and interleave ghost_set, recipe_transfer, and other.
+        let c2s: u64 = arena + wire.PACKET_C2S_OFF
+        let near_end: u64 = wire.PACKET_RING_DATA_BYTES - 40u64
+        sys.SysC.msys_atomic_store_u64_rel(c2s + wire.RING_READ_OFF, near_end)
+        sys.SysC.msys_atomic_store_u64_rel(c2s + wire.RING_WRITE_OFF, near_end)
+
+        let ch_ghost: u64 = marrow.channel_hash("marrow:ghost_set")
+        let ch_xfer: u64 = marrow.channel_hash("marrow:recipe_transfer")
+        let ch_other: u64 = marrow.channel_hash("other:keep")
+        assert raw_packet_push(c2s, ch_other, 101u32, "O-keep")
+        assert raw_packet_push(c2s, ch_ghost, 303u32, "C-unclaimed-head")
+        assert raw_packet_push(c2s, ch_ghost, 202u32, "B-mek-1")
+        assert raw_packet_push(c2s, ch_xfer, 202u32, "Y-mek-xfer")
+        assert raw_packet_push(c2s, ch_ghost, 101u32, "A-laser-1")
+        assert raw_packet_push(c2s, ch_xfer, 101u32, "X-laser-xfer")
+        assert raw_packet_push(c2s, ch_ghost, 202u32, "D-mek-2")
+
+        // OP_NET_PEEK inspects oldest ghost_set (C) without moving RING_READ_OFF.
+        let pk_req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut pk_req, 0u64, ch_ghost)
+        wire.put_u32_le(mut pk_req, 8u64, 4u32)
+        sys.SysC.msys_mem_write(in_addr, pk_req)
+        let pk_rc: i32 = svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, slot_laser, marrow.OP_NET_PEEK, in_addr, 12u32, out_addr, 25u32, 0u64, bh)
+        assert pk_rc == 25i32
+        let pk_raw: [u8; 25] = [0u8; 25]
+        sys.SysC.msys_mem_copy(out_addr, mut pk_raw)
+        let pfx: [u8; 4] = [0u8; 4]
+        let .Some(.Some(head_meta)) = marrow.decode_net_peek_resp_into(pk_raw, mut pfx) else { assert false; return }
+        assert head_meta.sender_id == 303u32 && head_meta.payload_len == 16u32 && head_meta.copied_len == 4u32
+        assert std.bytes.eq(pfx, "C-un")
+        assert sys.SysC.msys_atomic_load_u64_acq(c2s + wire.RING_READ_OFF) == near_end
+
+        // Forged mid-payload seq, wrong-channel seq, and seq == 0 fail closed.
+        let tmp: [u8; 32] = [0u8; 32]
+        let forged_mid: u64 = marrow.net_pack_peek_seq(0u8, near_end >> 3u64, 1u64)
+        assert omt_call_recv_seq(bh, slot_laser, in_addr, out_addr, ch_ghost, forged_mid, mut tmp) is .None
+        assert omt_call_recv_seq(bh, slot_laser, in_addr, out_addr, ch_xfer, head_meta.seq, mut tmp) is .None
+        assert omt_call_recv_seq(bh, slot_laser, in_addr, out_addr, ch_ghost, 0u64, mut tmp) is .None
+        assert omt_call_peek_at(bh, slot_laser, in_addr, out_addr, ch_ghost, marrow.NET_PEEK_MAX_SCAN, mut tmp) is .None
+
+        // Non-live sim_cmd_mode (FORECAST & COALESCE) hides peek/recv_seq and protects open_menus.
+        if true {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim_cmd_mode = SIM_CMD_FORECAST
+            assert rt_net_peek_head(b_sl[0u64], mut tmp) is .None
+            assert rt_net_peek(b_sl[0u64], ch_ghost, mut tmp, true) is .None
+            assert rt_net_peek_at(b_sl[0u64], ch_ghost, 0u32, mut tmp) is .None
+            assert rt_net_recv_seq(b_sl[0u64], ch_ghost, head_meta.seq, mut tmp) is .None
+            rt_open_menu_record(mut b_sl[0u64], slot_mek, eid_a, 99u16, 0i32, 0i32, 0i32, 0i32)
+            b_sl[0u64].sim_cmd_mode = SIM_CMD_COALESCE
+            assert rt_net_peek_at(b_sl[0u64], ch_ghost, 0u32, mut tmp) is .None
+            assert rt_net_recv_seq(b_sl[0u64], ch_ghost, head_meta.seq, mut tmp) is .None
+            b_sl[0u64].sim_cmd_mode = SIM_CMD_LIVE
+            // Zero-alloc check on peek + player_open_menu.
+            let (zpk, zom) = omt_zero_alloc_peek_and_query(mut b_sl[0u64], ch_ghost, 101u32, mut tmp)
+            assert zpk.is_some() && zom == .Some(ma)
+            // Client-hook denial on OP_WR_PLAYER_OPEN_MENU.
+            b_sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, fl, 0u64, slot_laser, marrow.OP_WR_PLAYER_OPEN_MENU, in_addr, 4u32, out_addr, 33u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        if true {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Pushing a new tail frame keeps head_meta.seq valid.
+        assert raw_packet_push(c2s, ch_ghost, 101u32, "E-laser-2")
+        let .Some(head_again) = omt_call_peek_at(bh, slot_laser, in_addr, out_addr, ch_ghost, 0u32, mut tmp) else { assert false; return }
+        assert head_again.seq == head_meta.seq
+
+        // Mod 1 (laserio) drains only player A's frames across both shared channels.
+        let laser_ghost: Vec<u8> = Vec.new<u8>()
+        let laser_xfer: Vec<u8> = Vec.new<u8>()
+        omt_drain_owned_for_mod(bh, slot_laser, h_laser, in_addr, out_addr, ch_ghost, mut laser_ghost)
+        omt_drain_owned_for_mod(bh, slot_laser, h_laser, in_addr, out_addr, ch_xfer, mut laser_xfer)
+        assert laser_ghost.len() == 2u64 && laser_ghost[0u64] == 'A' && laser_ghost[1u64] == 'E'
+        assert laser_xfer.len() == 1u64 && laser_xfer[0u64] == 'X'
+
+        // Prior head_meta.seq is now stale after pops and must fail closed.
+        assert omt_call_recv_seq(bh, slot_laser, in_addr, out_addr, ch_ghost, head_meta.seq, mut tmp) is .None
+
+        // Mod 2 (mekanism) drains only player B's frames across both shared channels.
+        let mek_ghost: Vec<u8> = Vec.new<u8>()
+        let mek_xfer: Vec<u8> = Vec.new<u8>()
+        omt_drain_owned_for_mod(bh, slot_mek, h_mek, in_addr, out_addr, ch_ghost, mut mek_ghost)
+        omt_drain_owned_for_mod(bh, slot_mek, h_mek, in_addr, out_addr, ch_xfer, mut mek_xfer)
+        assert mek_ghost.len() == 2u64 && mek_ghost[0u64] == 'B' && mek_ghost[1u64] == 'D'
+        assert mek_xfer.len() == 1u64 && mek_xfer[0u64] == 'Y'
+
+        // Unrelated channel and unclaimed C frame are both intact; drop C with empty out slice.
+        let .Some(c_meta) = omt_call_peek_at(bh, slot_laser, in_addr, out_addr, ch_ghost, 0u32, mut tmp) else { assert false; return }
+        assert c_meta.sender_id == 303u32 && c_meta.payload_len == 16u32
+        if true {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let empty: [u8; 0] = []
+            assert omt_zero_alloc_recv_seq(b_sl[0u64], ch_ghost, c_meta.seq, mut empty) == .Some((303u32, 16u32))
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert raw_packet_pop_channel(c2s, ch_other, mut tmp) == .Some((101u32, 6u32))
+        assert std.bytes.eq(tmp[0u64..6u64], "O-keep")
+        assert raw_packet_peek_head(c2s, mut tmp) is .None
+
+        // > 256 B spill path for OP_NET_PEEK and OP_NET_RECV_SEQ.
+        let big: Vec<u8> = Vec.filled<u8>(300u64, 0x5Au8)
+        assert raw_packet_push(c2s, ch_ghost, 101u32, big.view_of())
+        wire.put_u64_le(mut pk_req, 0u64, ch_ghost)
+        wire.put_u32_le(mut pk_req, 8u64, 300u32)
+        sys.SysC.msys_mem_write(in_addr, pk_req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, slot_laser, marrow.OP_NET_PEEK, in_addr, 12u32, out_addr, 321u32, 0u64, bh) == 321i32
+        let big_resp: Vec<u8> = Vec.filled<u8>(321u64, 0u8)
+        sys.SysC.msys_mem_copy(out_addr, mut big_resp.view_of_mut())
+        let big_out: Vec<u8> = Vec.filled<u8>(300u64, 0u8)
+        let .Some(.Some(big_m)) = marrow.decode_net_peek_resp_into(big_resp.view_of(), mut big_out.view_of_mut()) else { assert false; return }
+        assert big_m.payload_len == 300u32 && big_m.copied_len == 300u32 && big_out[299u64] == 0x5Au8
+        let rs_req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut rs_req, 0u64, ch_ghost)
+        wire.put_u64_le(mut rs_req, 8u64, big_m.seq)
+        wire.put_u32_le(mut rs_req, 16u64, 300u32)
+        sys.SysC.msys_mem_write(in_addr, rs_req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, slot_laser, marrow.OP_NET_RECV_SEQ, in_addr, 20u32, out_addr, 313u32, 0u64, bh) == 313i32
+
+        // OP_WW_CLOSE_SCREEN clears player A only; dropping slot_mek clears player B.
+        let cs_req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut cs_req, 0u64, 101u32)
+        sys.SysC.msys_mem_write(in_addr, cs_req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, fl, 0u64, slot_laser, marrow.OP_WW_CLOSE_SCREEN, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == 1i32
+        assert omt_call_open_menu(bh, slot_laser, in_addr, out_addr, 101u32) is .None
+        assert omt_call_open_menu(bh, slot_mek, in_addr, out_addr, 202u32) == .Some(mb)
+        if true {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let _d: u32 = rt_menu_actions_drop_slot(mut b_sl[0u64], slot_mek)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert omt_call_open_menu(bh, slot_mek, in_addr, out_addr, 202u32) is .None
+    }
+}
+
+test "issue_677_runtime_lan_s2c_isolation_and_host_sync_open_menu_lifecycle" {
+    provide { sys.SysC, RtC, OmtSyncSpySym } {
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(40u64)
+        assert arena != 0u64 && spy_mem != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(spy_mem)
+        let saved_slot: u64 = RtC.mrt_slot_get(OMT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(OMT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(OMT_SYNC_SPY_SLOT, saved_slot)
+
+        // 1. LAN S2C isolation: foreign frame at offset 0 cannot be peeked or popped via forged seq.
+        let s2c: u64 = arena + wire.PACKET_S2C_OFF
+        let ch: u64 = marrow.channel_hash("marrow:shared_s2c")
+        assert raw_packet_push(s2c, ch, 8u32, "SECRET88")
+        assert raw_packet_push(s2c, ch, 7u32, "MINE77")
+        let w: u64 = sys.SysC.msys_atomic_load_u64_acq(s2c + wire.RING_WRITE_OFF)
+        sys.SysC.msys_atomic_store_u64_rel(s2c + wire.RING_LIMIT_OFF, w + 1u64)
+
+        let b: HostBridge = HostBridge.new()
+        b.packet_arena_addr = arena
+        b.is_server_hook = false
+        b.local_player_entity_id = (1u64 << 32u64) | 7u64
+        let buf: [u8; 16] = [0u8; 16]
+        let .Some(m0) = rt_net_peek_at(b, ch, 0u32, mut buf) else { assert false; return }
+        assert m0.sender_id == 7u32 && m0.payload_len == 6u32 && std.bytes.eq(buf[0u64..6u64], "MINE77")
+        assert rt_net_peek_at(b, ch, 1u32, mut buf) is .None
+        let forged_foreign: u64 = marrow.net_pack_peek_seq(b.net_ring_epoch, 0u64, 0u64)
+        assert rt_net_recv_seq(b, ch, forged_foreign, mut buf) is .None
+        // Epoch bump invalidates m0.seq.
+        b.net_ring_epoch = 1u8
+        assert rt_net_recv_seq(b, ch, m0.seq, mut buf) is .None
+        b.net_ring_epoch = 0u8
+        assert rt_net_recv_seq(b, ch, m0.seq, mut buf) == .Some((7u32, 6u32))
+
+        // 2. Host SYNC_OP_PLAYER_OPEN_MENU read-only lifecycle & invalidation.
+        let spy_fn: u64 = std.ffi.CFn.raw(OmtSyncSpySym.entry())
+        assert spy_fn != 0u64
+        assert rt_host_sync_op_is_read_only(SYNC_OP_PLAYER_OPEN_MENU)
+        assert !rt_host_sync_op_is_mutating(SYNC_OP_PLAYER_OPEN_MENU)
+
+        b.world_borrowed = true
+        b.is_server_hook = true
+        b.host_sync_call_fn = spy_fn
+        rt_slot_mod_id_set(mut b, 3u32, "laserio")
+        let h_laser: u64 = std.hash.xxh64("laserio", 0u64)
+        let eid: u64 = (1u64 << 32u64) | 7u64
+
+        // Open Marrow screen while host menu_seq == 5 (no vanilla menu).
+        omt_set_spy(spy_mem, 1u32, 0u16, 0u16, 0u32, 5u32, 0i32, 0i32, 0i32, 0i32)
+        rt_open_menu_record(mut b, 3u32, eid, 42u16, 0i32, 1i32, 2i32, 3i32)
+        let .Some(mm) = rtw_player_open_menu(mut b, 7u32) else { assert false; return }
+        assert mm.owner_mod_hash == h_laser && mm.screen_id == 42u16 && !mm.is_vanilla_container && mm.session_gen == 1u32
+
+        // During FORECAST, host reporting vanilla menu (seq=6) is visible without evicting live entry.
+        omt_set_spy(spy_mem, 1u32, 3u16, 9u16, 1u32, 6u32, -1i32, 10i32, 64i32, -20i32)
+        b.sim_cmd_mode = SIM_CMD_FORECAST
+        let .Some(vm_fc) = rtw_player_open_menu(mut b, 7u32) else { assert false; return }
+        assert vm_fc.is_vanilla_container && vm_fc.has_pos && vm_fc.screen_id == 9u16
+        assert vm_fc.session_gen == (RT_OPEN_MENU_VANILLA_GEN_BIT | 1u32) && vm_fc.session_gen != mm.session_gen
+        assert b.open_menus.entries.len() == 1u64
+
+        // In LIVE mode, vanilla menu (seq=6) supersedes and evicts the stale Marrow entry.
+        b.sim_cmd_mode = SIM_CMD_LIVE
+        let .Some(vm) = rtw_player_open_menu(mut b, 7u32) else { assert false; return }
+        assert vm == vm_fc && vm.dim == -1i32 && vm.x == 10i32 && vm.y == 64i32 && vm.z == -20i32
+        assert b.open_menus.entries.len() == 0u64
+
+        // Closing the vanilla menu (seq=7) returns .None (never resurrects laserio screen 42).
+        omt_set_spy(spy_mem, 1u32, 0u16, 0u16, 0u32, 7u32, 0i32, 0i32, 0i32, 0i32)
+        assert rtw_player_open_menu(mut b, 7u32) is .None
+
+        // Error, short reply, and unknown flag bits fail closed; offline (rc=0) clears stale entry.
+        rt_open_menu_record(mut b, 3u32, eid, 43u16, 0i32, 4i32, 5i32, 6i32)
+        omt_set_spy(spy_mem, 2u32, 0u16, 0u16, 0u32, 7u32, 0i32, 0i32, 0i32, 0i32)
+        assert rtw_player_open_menu(mut b, 7u32) is .None
+        omt_set_spy(spy_mem, 3u32, 0u16, 0u16, 0u32, 7u32, 0i32, 0i32, 0i32, 0i32)
+        assert rtw_player_open_menu(mut b, 7u32) is .None
+        omt_set_spy(spy_mem, 1u32, 4u16, 0u16, 0u32, 7u32, 0i32, 0i32, 0i32, 0i32)
+        assert rtw_player_open_menu(mut b, 7u32) is .None
+        omt_set_spy(spy_mem, 0u32, 0u16, 0u16, 0u32, 0u32, 0i32, 0i32, 0i32, 0i32)
+        assert rtw_player_open_menu(mut b, 7u32) is .None
+        assert b.open_menus.entries.len() == 0u64
+
+        // Local client 1 -> 0 MarrowScreen drop clears local player's entry (not on dedicated server).
+        b.host_sync_call_fn = 0u64
+        rt_open_menu_record(mut b, 3u32, eid, 44u16, 0i32, 0i32, 0i32, 0i32)
+        b.marrow_screen_open = true
+        b.marrow_screen_host_acked = true
+        b.active_screen_id = 44u32
+        b.host_flags = wire.HOST_FLAG_SERVER
+        rt_sync_bridge_screen_from_frame(mut b, 0u32, true)
+        assert b.open_menus.entries.len() == 1u64
+        b.host_flags = 0u32
+        b.marrow_screen_open = true
+        b.marrow_screen_host_acked = true
+        b.active_screen_id = 44u32
+        rt_sync_bridge_screen_from_frame(mut b, 0u32, true)
+        assert b.open_menus.entries.len() == 0u64
+
+        // Disconnect (rt_mirror_remove_left_player) and world reset (rt_reset_live_world_mirror).
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let eid2: u64 = (1u64 << 32u64) | 8u64
+        rt_open_menu_record(mut b, 3u32, eid, 45u16, 0i32, 0i32, 0i32, 0i32)
+        rt_open_menu_record(mut b, 3u32, eid2, 46u16, 0i32, 0i32, 0i32, 0i32)
+        b.net_ring_epoch = 255u8
+        rt_slot_put<HostBridge>(bh, move b)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        rt_mirror_remove_left_player(mut core, eid)
+        if true {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].open_menus.entries.len() == 1u64
+            assert b_sl[0u64].open_menus.entries[0u64].player_eid == eid2
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        rt_reset_live_world_mirror(mut core, bh)
+        if true {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].open_menus.entries.len() == 0u64
+            assert b_sl[0u64].net_ring_epoch == 0u8
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}

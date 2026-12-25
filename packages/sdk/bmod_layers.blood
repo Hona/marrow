@@ -2715,6 +2715,86 @@ pub layer BmodNetLayer(ctx: VtableCallCtx): Net needs { VtableInvoker } {
         let _: u64 = copy_bytes_into(raw, mut rv[8u64..(8u64 + n)])
         bmod_call_bool(ctx, abi_vtable.SVC_NET, OP_NET_SEND_SYSTEM_MESSAGE, req.view_of())
     }
+    fn peek(channel: u64, mut out: [u8]) -> Option<NetPeekMeta> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return .None
+        }
+        let max_bytes: u64 = bmod_clamp_items(out.len(), NET_PEEK_RESP_HDR_BYTES, 1u64)
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, channel)
+        wire.put_u32_le(mut req, 8u64, max_bytes.to_u32())
+        let need: u64 = NET_PEEK_RESP_HDR_BYTES + max_bytes
+        if max_bytes <= 256u64 {
+            let resp: [u8; 277] = [0u8; 277]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_PEEK, req, mut resp[0u64..need]) else {
+                return .None
+            }
+            return match decode_net_peek_resp_into(resp[0u64..n], mut out) {
+                .Some(m) => m,
+                .None => .None,
+            }
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_PEEK, req, mut resp.view_of_mut()) else {
+            return .None
+        }
+        match decode_net_peek_resp_into(resp.view_of()[0u64..n], mut out) {
+            .Some(m) => m,
+            .None => .None,
+        }
+    }
+    fn peek_at(channel: u64, index: u32, mut out: [u8]) -> Option<NetPeekMeta> {
+        if index >= NET_PEEK_MAX_SCAN || !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return .None
+        }
+        let max_bytes: u64 = bmod_clamp_items(out.len(), NET_PEEK_RESP_HDR_BYTES, 1u64)
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, channel)
+        wire.put_u32_le(mut req, 8u64, max_bytes.to_u32())
+        wire.put_u32_le(mut req, 12u64, index)
+        let need: u64 = NET_PEEK_RESP_HDR_BYTES + max_bytes
+        if max_bytes <= 256u64 {
+            let resp: [u8; 277] = [0u8; 277]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_PEEK_AT, req, mut resp[0u64..need]) else {
+                return .None
+            }
+            return match decode_net_peek_resp_into(resp[0u64..n], mut out) {
+                .Some(m) => m,
+                .None => .None,
+            }
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_PEEK_AT, req, mut resp.view_of_mut()) else {
+            return .None
+        }
+        match decode_net_peek_resp_into(resp.view_of()[0u64..n], mut out) {
+            .Some(m) => m,
+            .None => .None,
+        }
+    }
+    fn recv_seq(channel: u64, seq: u64, mut out: [u8]) -> Option<(u32, u32)> {
+        if seq == 0u64 || !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return .None
+        }
+        let max_bytes: u64 = bmod_clamp_items(out.len(), NET_RECV_RESP_HDR_BYTES, 1u64)
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, channel)
+        wire.put_u64_le(mut req, 8u64, seq)
+        wire.put_u32_le(mut req, 16u64, max_bytes.to_u32())
+        let need: u64 = NET_RECV_RESP_HDR_BYTES + max_bytes
+        if max_bytes <= 256u64 {
+            let resp: [u8; 269] = [0u8; 269]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_RECV_SEQ, req, mut resp[0u64..need]) else {
+                return .None
+            }
+            return bmod_decode_net_recv_slice(resp[0u64..n], mut out)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_RECV_SEQ, req, mut resp.view_of_mut()) else {
+            return .None
+        }
+        bmod_decode_net_recv_slice(resp.view_of()[0u64..n], mut out)
+    }
 }
 
 priv fn bmod_decode_bulk_event_list(src: [u8], max_out: u64, mut out: [BulkEvent]) -> u32 {
@@ -7147,6 +7227,17 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let bits: u32 = bmod_call_u32(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_ITEM_COOLDOWN, req)
         let pct: f32 = f32.from_bits(bits)
         if !std.f32.is_finite(pct) || pct < 0.0f32 { 0.0f32 } else if pct > 1.0f32 { 1.0f32 } else { pct }
+    }
+    fn player_open_menu(player_id: u32) -> Option<PlayerOpenMenu> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        let resp: [u8; 33] = [0u8; 33]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_OPEN_MENU, req, mut resp) else { return .None }
+        match decode_player_open_menu_resp(resp[0u64..n]) {
+            .Some(m) => m,
+            .None => .None,
+        }
     }
     fn living_death_event() -> Option<LivingDeathEvent> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }

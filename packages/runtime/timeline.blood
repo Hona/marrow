@@ -1159,9 +1159,16 @@ pub fn rt_timeline_restore_with(
     rt_sim_sink_replay_undo(mut core.world_mirror, false)
     rt_sim_sink_clear()
 
-    // Always clear PortBus before HOOK_WORLD_LOAD (never replay post-save PortBus).
+    // Always clear PortBus and per-player open menus before HOOK_WORLD_LOAD.
     rt_clear_bridge_port_bus()
     rt_port_telem_reset()
+    let bh_pre: u64 = bridge_handle()
+    if bh_pre != 0u64 {
+        let b_pre_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_pre)
+        let b_pre_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_pre_bx)
+        rt_open_menu_clear_all(mut b_pre_sl[0u64].open_menus)
+        rt_box_put<HostBridge>(bh_pre, move b_pre_bx)
+    }
 
     let frame_addr: u64 = core.frame_addr
     tl_write_frame_ticks(mut core, frame_addr, snap_tick, snap_wt)

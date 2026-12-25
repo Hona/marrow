@@ -1147,6 +1147,10 @@ pub struct HostBridge {
     /// Identifier of the currently open GUI screen (`0` when closed or when screen ID `0` is open;
     /// inspect `marrow_screen_open` to distinguish).
     pub active_screen_id: u32
+    /// Per-player server-side Marrow mod screen sessions for `WorldRead.player_open_menu`.
+    pub open_menus: RtOpenMenuTable
+    /// Wrapping epoch mixed into `NetPeekMeta.seq` and bumped on world reset.
+    pub net_ring_epoch: u8
     /// Cached byte length of `ui.vanilla_catalog_vcat_hex` already hydrated into `item_id_names`.
     pub vcat_item_names_len: u64
     /// Cached `xxh64` digest of `ui.vanilla_catalog_vcat_hex` already hydrated into `item_id_names`.
@@ -2148,6 +2152,8 @@ pub fn HostBridge.new() -> HostBridge {
         marrow_screen_open: false,
         marrow_screen_host_acked: false,
         active_screen_id: 0u32,
+        open_menus: RtOpenMenuTable.new(),
+        net_ring_epoch: 0u8,
         vcat_item_names_len: 0u64,
         vcat_item_names_hash: 0u64,
         port_mirror_ring_addr: 0u64,
@@ -4846,11 +4852,12 @@ pub fn raw_packet_readable_end(half_addr: u64) -> u64 needs { sys.SysC } {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn raw_packet_scan_find(
+priv fn raw_packet_scan_find_nth(
     half_addr: u64,
     want_any: bool,
     want_channel: u64,
     scan_all: bool,
+    skip: u32,
     filter_s2c: bool,
     local_id: u32,
 ) -> Option<PacketScanHit> needs { sys.SysC } {
@@ -4872,6 +4879,7 @@ priv fn raw_packet_scan_find(
     let hdr: [u8; 16] = [0u8; 16]
     let cur: u64 = r0
     let guard: u32 = 0u32
+    let seen: u32 = 0u32
     while cur < w && guard < 8192u32 {
         guard += 1u32
         let avail: u64 = w - cur
@@ -4892,15 +4900,18 @@ priv fn raw_packet_scan_find(
         }
         if !check_target || raw_packet_target_is_local(local_id, sender) {
             if want_any || ch == want_channel {
-                return .Some(PacketScanHit {
-                    start_r: r0,
-                    match_cur: cur,
-                    step: step,
-                    channel: ch,
-                    sender: sender,
-                    plen: plen_u32,
-                    limited: limited,
-                })
+                if seen == skip {
+                    return .Some(PacketScanHit {
+                        start_r: r0,
+                        match_cur: cur,
+                        step: step,
+                        channel: ch,
+                        sender: sender,
+                        plen: plen_u32,
+                        limited: limited,
+                    })
+                }
+                seen += 1u32
             }
             if !scan_all {
                 return .None
@@ -4909,6 +4920,18 @@ priv fn raw_packet_scan_find(
         cur += step
     }
     .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_scan_find(
+    half_addr: u64,
+    want_any: bool,
+    want_channel: u64,
+    scan_all: bool,
+    filter_s2c: bool,
+    local_id: u32,
+) -> Option<PacketScanHit> needs { sys.SysC } {
+    raw_packet_scan_find_nth(half_addr, want_any, want_channel, scan_all, 0u32, filter_s2c, local_id)
 }
 
 @budget(max_heap_allocs: 0)
@@ -4987,6 +5010,114 @@ priv fn raw_packet_peek_channel_filtered(
     }
     raw_packet_copy_hit(half_addr, hit, mut out)
     .Some((hit.sender, hit.plen))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_peek_channel_at_filtered(
+    half_addr: u64,
+    want_channel: u64,
+    index: u32,
+    epoch: u8,
+    filter_s2c: bool,
+    local_id: u32,
+    mut out: [u8],
+) -> Option<marrow.NetPeekMeta> needs { sys.SysC } {
+    if index >= marrow.NET_PEEK_MAX_SCAN {
+        return .None
+    }
+    let .Some(hit) = raw_packet_scan_find_nth(half_addr, false, want_channel, true, index, filter_s2c, local_id) else {
+        return .None
+    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
+    let plen: u64 = hit.plen.to_u64()
+    let copied: u64 = if plen < out.len() { plen } else { out.len() }
+    let rel_qwords: u64 = (hit.match_cur - hit.start_r) >> 3u64
+    let seq: u64 = marrow.net_pack_peek_seq(epoch, hit.start_r >> 3u64, rel_qwords)
+    .Some(marrow.NetPeekMeta {
+        sender_id: hit.sender,
+        payload_len: hit.plen,
+        copied_len: copied.to_u32(),
+        seq,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_pop_channel_seq_filtered(
+    half_addr: u64,
+    want_channel: u64,
+    seq: u64,
+    epoch: u8,
+    filter_s2c: bool,
+    local_id: u32,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    if seq == 0u64 || !legacy_ring_valid_addr(half_addr, wire.PACKET_HALF_BYTES) {
+        return .None
+    }
+    let data_bytes: u64 = wire.PACKET_RING_DATA_BYTES
+    let r0: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_READ_OFF)
+    let (w, limited): (u64, bool) = raw_packet_readable_bound(half_addr)
+    if w < r0 || (r0 & 7u64) != 0u64 || (w & 7u64) != 0u64 {
+        return .None
+    }
+    let total: u64 = w - r0
+    if total == 0u64 || total > data_bytes {
+        return .None
+    }
+    let rel_qwords: u64 = seq & 0xF_FFFFu64
+    if marrow.net_pack_peek_seq(epoch, r0 >> 3u64, rel_qwords) != seq {
+        return .None
+    }
+    let rel_bytes: u64 = rel_qwords << 3u64
+    if rel_bytes >= total {
+        return .None
+    }
+    let target_cur: u64 = r0 + rel_bytes
+    let check_target: bool = filter_s2c && limited
+    let data_base: u64 = half_addr + wire.RING_DATA_OFF
+    let hdr: [u8; 16] = [0u8; 16]
+    let cur: u64 = r0
+    let guard: u32 = 0u32
+    // Walk framed headers from r0 so a forged mid-payload offset can never match.
+    while cur <= target_cur && cur < w && guard < 8192u32 {
+        guard += 1u32
+        let avail: u64 = w - cur
+        if avail < wire.PACKET_HEADER_BYTES {
+            return .None
+        }
+        let _hp: u64 = legacy_ring_read_bytes(data_base, data_bytes, cur % data_bytes, mut hdr)
+        let ch: u64 = wire.get_u64_le(hdr, 0u64)
+        let sender: u32 = wire.get_u32_le(hdr, 8u64)
+        let plen_u32: u32 = wire.get_u32_le(hdr, 12u64)
+        let plen: u64 = plen_u32.to_u64()
+        if plen > wire.PACKET_MAX_PAYLOAD_BYTES {
+            return .None
+        }
+        let step: u64 = wire.PACKET_HEADER_BYTES + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+        if step > avail {
+            return .None
+        }
+        if cur == target_cur {
+            if ch != want_channel {
+                return .None
+            }
+            if check_target && !raw_packet_target_is_local(local_id, sender) {
+                return .None
+            }
+            let hit: PacketScanHit = PacketScanHit {
+                start_r: r0,
+                match_cur: cur,
+                step,
+                channel: ch,
+                sender,
+                plen: plen_u32,
+                limited,
+            }
+            return .Some(raw_packet_pop_hit(half_addr, hit, mut out))
+        }
+        cur += step
+    }
+    .None
 }
 
 @budget(max_heap_allocs: 0)

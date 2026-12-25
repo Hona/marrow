@@ -1014,6 +1014,20 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/damagesource/DamageSource;)V",
                 ADAPTER, "onAfterPlayerDeath",
                 "(Lnet/minecraft/server/level/ServerPlayer;)V",
+                Arg.THIS),
+            // Track per-player open vanilla container menus (openMenu, openHorseInventory,
+            // openNautilusInventory) and closes for WorldRead.player_open_menu.
+            Hook.tail(
+                "initMenu",
+                "(Lnet/minecraft/world/inventory/AbstractContainerMenu;)V",
+                ADAPTER, "onServerPlayerInitMenu",
+                "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/inventory/AbstractContainerMenu;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail(
+                "doCloseContainer",
+                "()V",
+                ADAPTER, "onServerPlayerCloseContainer",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V",
                 Arg.THIS)
         )),
         Map.entry(CLS_SERVER_PLAYER_GAME_MODE, List.of(
@@ -1043,6 +1057,11 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;Lnet/minecraft/world/level/GameType;)Lnet/minecraft/world/InteractionResult;",
                 Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4), Arg.aload(5),
                 Arg.field(CLS_SERVER_PLAYER_GAME_MODE, "gameModeForPlayer", "Lnet/minecraft/world/level/GameType;")),
+            Hook.exit(
+                "useItemOn",
+                "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
+                ADAPTER, "onAfterUseItemOn",
+                "()V"),
             // Suppress back-to-back client-predicted useItem packets after a handled useItemOn.
             Hook.headOverrideRef(
                 "useItem",

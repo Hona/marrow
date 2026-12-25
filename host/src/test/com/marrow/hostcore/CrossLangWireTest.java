@@ -180,6 +180,7 @@ public final class CrossLangWireTest {
             verifyContract9PackSyncWire(ioDir);
             verifyContract10ModSlotCapParity(repoRoot, ioDir);
             verifyContract11ClientOptionParity(repoRoot);
+            verifyContract12PlayerOpenMenuParity(repoRoot);
         } finally {
             try {
                 backend.shutdown();
@@ -1794,6 +1795,67 @@ public final class CrossLangWireTest {
             String src = new String(Files.readAllBytes(repoRoot.resolve(rel)), StandardCharsets.UTF_8);
             check(src.contains(needle), "C9 " + rel + " contains '" + needle + "'");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Contract 12: PLAYER_OPEN_MENU_* parity (Blood sdk/open_menu.blood <-> Java PlayerOpsCodec)
+    // -------------------------------------------------------------------------
+
+    private static void verifyContract12PlayerOpenMenuParity(Path repoRoot) throws Exception {
+        System.out.println("[C12] PLAYER_OPEN_MENU_* parity (Blood sdk/open_menu.blood <-> Java PlayerOpsCodec)");
+        String src = new String(
+            Files.readAllBytes(repoRoot.resolve("packages/sdk/open_menu.blood")),
+            StandardCharsets.UTF_8
+        );
+        Map<String, Integer> bloodConsts = new HashMap<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("(?m)^pub const (PLAYER_OPEN_MENU_[A-Z0-9_]+):\\s*u(?:8|16|32|64)\\s*=\\s*(\\d+)u(?:8|16|32|64)\\s*$")
+            .matcher(src);
+        while (m.find()) {
+            bloodConsts.put(m.group(1), Integer.valueOf(Integer.parseInt(m.group(2))));
+        }
+        checkEq(PlayerOpsCodec.PLAYER_OPEN_MENU_REQ_BYTES,
+            bloodConsts.getOrDefault("PLAYER_OPEN_MENU_SYNC_REQ_BYTES", -1).longValue(),
+            "C12 PLAYER_OPEN_MENU_SYNC_REQ_BYTES");
+        checkEq(PlayerOpsCodec.PLAYER_OPEN_MENU_RESP_BYTES,
+            bloodConsts.getOrDefault("PLAYER_OPEN_MENU_SYNC_RESP_BYTES", -1).longValue(),
+            "C12 PLAYER_OPEN_MENU_SYNC_RESP_BYTES");
+        checkEq(PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_VANILLA_OPEN,
+            bloodConsts.getOrDefault("PLAYER_OPEN_MENU_FLAG_VANILLA", -1).longValue(),
+            "C12 PLAYER_OPEN_MENU_FLAG_VANILLA");
+        checkEq(PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_HAS_POS,
+            bloodConsts.getOrDefault("PLAYER_OPEN_MENU_FLAG_HAS_POS", -1).longValue(),
+            "C12 PLAYER_OPEN_MENU_FLAG_HAS_POS");
+        checkEq(PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_MASK,
+            bloodConsts.getOrDefault("PLAYER_OPEN_MENU_FLAG_MASK", -1).longValue(),
+            "C12 PLAYER_OPEN_MENU_FLAG_MASK");
+
+        // Verify PlayerOpsCodec.encodePlayerOpenMenu exact 28-byte LE layout and edge cases.
+        byte[] buf = new byte[PlayerOpsCodec.PLAYER_OPEN_MENU_RESP_BYTES];
+        checkEq(-1L, PlayerOpsCodec.encodePlayerOpenMenu(buf, 0, 27, 0, 0, 0, 0, 0, 0, 0, 0), "C12 short cap");
+        checkEq(-1L, PlayerOpsCodec.encodePlayerOpenMenu(buf, 0, 28, 4, 0, 0, 0, 0, 0, 0, 0), "C12 unknown flag");
+        int n = PlayerOpsCodec.encodePlayerOpenMenu(
+            buf, 0, 28,
+            PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_VANILLA_OPEN | PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_HAS_POS,
+            7, 0x8000_0005, 42, -1, 120, -16, 300
+        );
+        checkEq(28L, n, "C12 encoded len");
+        checkEq(3L, PlayerOpsCodec.le16(buf, 0), "C12 flags");
+        checkEq(7L, PlayerOpsCodec.le16(buf, 2), "C12 containerId");
+        checkEq(5L, PlayerOpsCodec.le32(buf, 4), "C12 vanillaGen masked to 31 bits");
+        checkEq(42L, PlayerOpsCodec.le32(buf, 8), "C12 menuSeq");
+        checkEq(-1L, PlayerOpsCodec.le32(buf, 12), "C12 dim");
+        checkEq(120L, PlayerOpsCodec.le32(buf, 16), "C12 x");
+        checkEq(-16L, PlayerOpsCodec.le32(buf, 20), "C12 y");
+        checkEq(300L, PlayerOpsCodec.le32(buf, 24), "C12 z");
+        // When vanillaOpen is false, HAS_POS and container/pos fields normalize to 0 while menuSeq stays.
+        checkEq(28L, PlayerOpsCodec.encodePlayerOpenMenu(
+            buf, 0, 28, PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_HAS_POS, 9, 3, 99, 1, 5, 6, 7), "C12 closed len");
+        checkEq(0L, PlayerOpsCodec.le16(buf, 0), "C12 closed flags");
+        checkEq(0L, PlayerOpsCodec.le16(buf, 2), "C12 closed cid");
+        checkEq(0L, PlayerOpsCodec.le32(buf, 4), "C12 closed gen");
+        checkEq(99L, PlayerOpsCodec.le32(buf, 8), "C12 closed menuSeq");
+        checkEq(0L, PlayerOpsCodec.le32(buf, 16), "C12 closed x");
     }
 
     // -------------------------------------------------------------------------

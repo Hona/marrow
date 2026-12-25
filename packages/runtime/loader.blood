@@ -7715,6 +7715,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_entity_spawn(bh, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_PLAYER_MENU_INFO && op <= marrow.OP_WR_PLAYER_MENU_SLOTS {
         svc_wr_menu_ex(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_PLAYER_OPEN_MENU {
+        svc_wr_player_open_menu(bh, in_bytes, out_ptr, out_cap)
     } else if (op >= marrow.OP_WR_DEATH_EVENT_TEXT && op <= marrow.OP_WR_PLAYER_ITEM_COOLDOWN)
         || op == marrow.OP_WR_PLAYER_TEAM
     {
@@ -8391,9 +8393,10 @@ priv fn svc_dispatch_world_write(
         let .Some((player_id, screen_id, dim, x, y, z)) = marrow.decode_open_screen_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let ok: bool = provide { RuntimeWorld(bh) } {
-            RtWorld.open_screen(player_id, screen_id, dim, x, y, z)
-        }
+        let b_bx_os: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl_os: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_os)
+        let ok: bool = rtw_open_screen_for(mut b_sl_os[0u64], mod_slot, player_id, screen_id, dim, x, y, z)
+        rt_box_put<HostBridge>(bh, move b_bx_os)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_PORT_REGISTER {
         if in_bytes.len() != marrow.PORT_REGISTER_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -9079,7 +9082,9 @@ priv fn svc_dispatch_decoded(
     } else if svc_id == abi_vtable.SVC_ASSETS {
         svc_dispatch_assets(bh, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_NET {
-        if op == marrow.OP_NET_SEND_SYSTEM_MESSAGE {
+        if op == marrow.OP_NET_PEEK || op == marrow.OP_NET_PEEK_AT || op == marrow.OP_NET_RECV_SEQ {
+            svc_dispatch_net_peek(bh, op, in_bytes, out_ptr, out_cap)
+        } else if op == marrow.OP_NET_SEND_SYSTEM_MESSAGE {
             svc_dispatch_send_player_message(bh, in_bytes, out_ptr, out_cap)
         } else if op >= marrow.OP_NET_SEND_LOSSY_SERVER {
             svc_dispatch_net_lossy(bh, op, in_bytes, out_ptr, out_cap)

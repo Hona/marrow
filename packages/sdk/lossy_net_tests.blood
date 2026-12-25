@@ -58,7 +58,7 @@ test "issue_452_lossy_net_opcodes_and_codecs_zero_alloc" {
     assert OP_NET_SEND_LOSSY_PLAYER == 0x0310u32
     assert OP_NET_RECV_LOSSY == 0x0311u32
     assert OP_NET_LOSSY_TRANSPORT == 0x0312u32
-    assert op_count_for_service(abi_vtable.SVC_NET) == 18u32
+    assert op_count_for_service(abi_vtable.SVC_NET) == 22u32
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0x2995F92DEA182809u64)
     assert is_compatible_sdk_schema_hash(0xBED1F86FF0461F28u64)
