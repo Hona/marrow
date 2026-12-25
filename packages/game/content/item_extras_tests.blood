@@ -213,7 +213,7 @@ test "MITX_FLAG_NO_REEQUIP_ANIM round-trips and rejects bit 12" {
     let bad: ContentPackBuilder = ContentPackBuilder.new()
     bad.add_item("inmis", "bad_bag", mitx_test_item())
     let bex: ItemExtras = item_extras_empty()
-    bex.flags = 1u32 << 12u32
+    bex.flags = 1u32 << 15u32
     assert bad.set_item_extras("inmis", "bad_bag", bex)
     assert bad.finish_checked() is .Err(.MalformedPacket)
 }

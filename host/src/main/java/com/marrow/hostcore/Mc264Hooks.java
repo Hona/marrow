@@ -75,6 +75,8 @@ public final class Mc264Hooks {
     public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
     public static final String ITEM_DISPLAY = "com/marrow/mc264/Mc264ItemDisplay";
     public static final String SPAWN_HOOKS = "com/marrow/mc264/Mc264SpawnHooks";
+    public static final String ENTITY_TRAITS = "com/marrow/mc264/Mc264EntityTraits";
+    public static final String ENTITY_TRAITS_CLIENT = "com/marrow/mc264/Mc264EntityTraitsClient";
     public static final String BLOCK_OPS = "com/marrow/mc264/Mc264BlockOps";
     public static final String BLOCK_OPS_CLIENT = "com/marrow/mc264/Mc264BlockOpsClient";
     public static final String TOOLTIP_BRIDGE = "com/marrow/mc264/Mc264TooltipBridge";
@@ -236,6 +238,19 @@ public final class Mc264Hooks {
     public static final String CLS_PATROL_SPAWNER = "net/minecraft/world/level/levelgen/PatrolSpawner";
     public static final String CLS_VILLAGE_SIEGE = "net/minecraft/world/entity/ai/village/VillageSiege";
     public static final String CLS_SUMMON_COMMAND = "net/minecraft/server/commands/SummonCommand";
+    public static final String CLS_ENCHANTMENT_HELPER = "net/minecraft/world/item/enchantment/EnchantmentHelper";
+    public static final String CLS_LOOT_RANDOM_CHANCE_ENCHANTED =
+        "net/minecraft/world/level/storage/loot/predicates/LootItemRandomChanceWithEnchantedBonusCondition";
+    public static final String CLS_VILLAGER = "net/minecraft/world/entity/npc/villager/Villager";
+    public static final String CLS_CREEPER = "net/minecraft/world/entity/monster/Creeper";
+    public static final String CLS_NEAREST_ATTACKABLE_TARGET_GOAL =
+        "net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal";
+    public static final String CLS_HURT_BY_TARGET_GOAL =
+        "net/minecraft/world/entity/ai/goal/target/HurtByTargetGoal";
+    public static final String CLS_PHANTOM_SWEEP_GOAL =
+        "net/minecraft/world/entity/monster/Phantom$PhantomSweepAttackGoal";
+    public static final String CLS_SPEAR_ANIMATIONS =
+        "net/minecraft/client/model/effects/SpearAnimations";
     public static final String DESC_MOB_FINALIZE_SPAWN =
         "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/DifficultyInstance;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/world/entity/SpawnGroupData;)Lnet/minecraft/world/entity/SpawnGroupData;";
     public static final String DESC_ON_MOB_FINALIZE_SPAWN =
@@ -637,7 +652,85 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/entity/LivingEntity;DZZ[D)Z",
                 ATTRIBUTES, "filterIsLookingAtMe",
                 "(ZLnet/minecraft/world/entity/LivingEntity;)Z",
-                Arg.aload(1))
+                Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "canStandOnFluid",
+                "(Lnet/minecraft/world/level/material/FluidState;)Z",
+                ENTITY_TRAITS, "filterCanStandOnFluid",
+                "(ZLnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/level/material/FluidState;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "getLiquidCollisionShape",
+                "()Lnet/minecraft/world/phys/shapes/VoxelShape;",
+                ENTITY_TRAITS, "filterLiquidCollisionShape",
+                "(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+                Arg.THIS),
+            Hook.tailFilterReturn(
+                "shouldTravelInFluid",
+                "(Lnet/minecraft/world/level/material/FluidState;)Z",
+                ENTITY_TRAITS, "filterShouldTravelInFluid",
+                "(ZLnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/level/material/FluidState;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.headVeto(
+                "travel",
+                "(Lnet/minecraft/world/phys/Vec3;)V",
+                ENTITY_TRAITS, "onLivingTravelAirSwim",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/phys/Vec3;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.redirectInvoke(
+                "travelInAir",
+                "(Lnet/minecraft/world/phys/Vec3;)V",
+                InvokeMatch.first("net/minecraft/world/level/block/Block", "getFriction", "()F"),
+                ENTITY_TRAITS, "getBlockFriction",
+                "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/entity/LivingEntity;)F",
+                Arg.THIS),
+            Hook.redirectInvoke(
+                "travelInWater",
+                "(Lnet/minecraft/world/phys/Vec3;DZD)V",
+                InvokeMatch.first(CLS_LIVING_ENTITY, "moveRelative", "(FLnet/minecraft/world/phys/Vec3;)V"),
+                ENTITY_TRAITS, "onWaterMoveRelative",
+                "(Lnet/minecraft/world/entity/LivingEntity;FLnet/minecraft/world/phys/Vec3;)V"),
+            Hook.redirectInvoke(
+                "jumpInLiquid",
+                "(Ljava/util/List;)V",
+                InvokeMatch.first(CLS_LIVING_ENTITY, "addDeltaMovement", "(DDD)V"),
+                ENTITY_TRAITS, "onJumpInLiquid",
+                "(Lnet/minecraft/world/entity/LivingEntity;DDD)V"),
+            Hook.redirectInvoke(
+                "dropExperience",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/Entity;)V",
+                InvokeMatch.first("net/minecraft/world/entity/ExperienceOrb", "award",
+                    "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/phys/Vec3;I)V"),
+                ENTITY_TRAITS, "onDropExperienceAward",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/phys/Vec3;ILnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/entity/Entity;)V",
+                Arg.THIS, Arg.aload(2)),
+            Hook.redirectInvoke(
+                "tickEffects",
+                "()V",
+                InvokeMatch.all("net/minecraft/world/level/Level", "addParticle",
+                    "(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V"),
+                ENTITY_TRAITS, "onEffectAddParticle",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/particles/ParticleOptions;DDDDDDLnet/minecraft/world/entity/LivingEntity;)V",
+                Arg.THIS),
+            Hook.tailFilterReturn(
+                "hurtServer",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+                ENTITY_TRAITS, "onAfterHurtServer",
+                "(ZLnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.THIS),
+            Hook.tail(
+                "handleDamageEvent",
+                "(Lnet/minecraft/world/damagesource/DamageSource;)V",
+                ENTITY_TRAITS, "onAfterHandleDamageEvent",
+                "(Lnet/minecraft/world/entity/LivingEntity;)V",
+                Arg.THIS),
+            Hook.beforeInvoke(
+                "actuallyHurt",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)V",
+                InvokeMatch.first(CLS_LIVING_ENTITY, "setHealth", "(F)V"),
+                ENTITY_TRAITS, "onLivingActuallyHurt",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
         )),
         Map.entry(CLS_PIGLIN_AI, List.of(
             Hook.tailFilterReturn(
@@ -701,6 +794,82 @@ public final class Mc264Hooks {
                     "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/LivingEntity;)I"),
                 ATTRIBUTES, "getLootingEnchantmentLevel",
                 "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/LivingEntity;)I")
+        )),
+        Map.entry(CLS_LOOT_RANDOM_CHANCE_ENCHANTED, List.of(
+            Hook.redirectInvoke(
+                "test",
+                "(Lnet/minecraft/world/level/storage/loot/LootContext;)Z",
+                InvokeMatch.first(
+                    CLS_ENCHANTMENT_HELPER,
+                    "getEnchantmentLevel",
+                    "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/LivingEntity;)I"),
+                ATTRIBUTES, "getLootingEnchantmentLevel",
+                "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/LivingEntity;)I")
+        )),
+        Map.entry(CLS_ENCHANTMENT_HELPER, List.of(
+            Hook.tailFilterReturn(
+                "getFishingLuckBonus",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/Entity;)I",
+                ENTITY_TRAITS, "filterFishingLuck",
+                "(ILnet/minecraft/world/entity/Entity;)I",
+                Arg.aload(2)),
+            Hook.tailFilterReturn(
+                "getFishingTimeReduction",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/Entity;)F",
+                ENTITY_TRAITS, "filterFishingTimeReduction",
+                "(FLnet/minecraft/world/entity/Entity;)F",
+                Arg.aload(2))
+        )),
+        Map.entry(CLS_VILLAGER, List.of(
+            Hook.redirectInvoke(
+                "updateSpecialPrices",
+                "(Lnet/minecraft/world/entity/player/Player;)V",
+                InvokeMatch.first(CLS_VILLAGER, "getPlayerReputation", "(Lnet/minecraft/world/entity/player/Player;)I"),
+                ENTITY_TRAITS, "getVillagerReputation",
+                "(Lnet/minecraft/world/entity/npc/villager/Villager;Lnet/minecraft/world/entity/player/Player;)I")
+        )),
+        Map.entry(CLS_CREEPER, List.of(
+            Hook.tail(
+                "registerGoals", "()V",
+                ENTITY_TRAITS, "onCreeperRegisterGoals",
+                "(Lnet/minecraft/world/entity/monster/Creeper;)V",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_NEAREST_ATTACKABLE_TARGET_GOAL, List.of(
+            Hook.tailFilterReturn(
+                "canUse", "()Z",
+                ENTITY_TRAITS, "filterCreeperNearestTarget",
+                "(ZLnet/minecraft/world/entity/Mob;Lnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.field(CLS_NEAREST_ATTACKABLE_TARGET_GOAL, "mob", "Lnet/minecraft/world/entity/Mob;"),
+                Arg.field(CLS_NEAREST_ATTACKABLE_TARGET_GOAL, "target", "Lnet/minecraft/world/entity/LivingEntity;"))
+        )),
+        Map.entry(CLS_HURT_BY_TARGET_GOAL, List.of(
+            Hook.tailFilterReturn(
+                "canUse", "()Z",
+                ENTITY_TRAITS, "filterCreeperHurtByTarget",
+                "(ZLnet/minecraft/world/entity/Mob;)Z",
+                Arg.field(CLS_HURT_BY_TARGET_GOAL, "mob", "Lnet/minecraft/world/entity/Mob;"))
+        )),
+        Map.entry(CLS_PHANTOM_SWEEP_GOAL, List.of(
+            Hook.tailFilterReturn(
+                "canContinueToUse", "()Z",
+                ENTITY_TRAITS, "filterPhantomSweep",
+                "(ZLnet/minecraft/world/entity/monster/Phantom;)Z",
+                Arg.field(CLS_PHANTOM_SWEEP_GOAL, "this$0", "Lnet/minecraft/world/entity/monster/Phantom;"))
+        )),
+        Map.entry(CLS_ITEM_STACK, List.of(
+            Hook.tailFilterReturn(
+                "getUseDuration",
+                "(Lnet/minecraft/world/entity/LivingEntity;)I",
+                ENTITY_TRAITS, "filterUseDuration",
+                "(ILnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/LivingEntity;)I",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "processDurabilityChange",
+                "(ILnet/minecraft/server/level/ServerLevel;Lnet/minecraft/server/level/ServerPlayer;)I",
+                ENTITY_TRAITS, "filterDurabilityChange",
+                "(ILnet/minecraft/world/item/ItemStack;)I",
+                Arg.THIS)
         )),
         // Enforce ITEM_NO_CONTAINER_NEST (including hopper insertion) and ITEM_NO_CONTAINER_WHEN_META.
         Map.entry(CLS_SHULKER_BOX_SLOT, List.of(
@@ -965,7 +1134,12 @@ public final class Mc264Hooks {
                 InvokeMatch.first(CLS_ENTITY_TYPE, "canSerialize", "()Z"),
                 ADAPTER, "canEntityAcceptServerRider",
                 "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/entity/Entity;)Z",
-                Arg.aload(1))
+                Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "isInRain", "()Z",
+                ENTITY_TRAITS, "filterIsInRain",
+                "(ZLnet/minecraft/world/entity/Entity;)Z",
+                Arg.THIS)
         )),
         Map.entry(CLS_SERVER_ENTITY, List.of(
             Hook.tail(
@@ -1180,7 +1354,31 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/InteractionResult;",
                 ENTITY_INSPECT, "onPlayerInteractOn",
                 "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/InteractionResult;",
-                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.aload(3))
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.aload(3)),
+            Hook.tail(
+                "updateSwimming", "()V",
+                ENTITY_TRAITS, "onPlayerUpdateSwimming",
+                "(Lnet/minecraft/world/entity/player/Player;)V",
+                Arg.THIS),
+            Hook.redirectInvoke(
+                "getDestroySpeed",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)F",
+                InvokeMatch.first(CLS_PLAYER, "isEyeInFluid", "(Lnet/minecraft/tags/TagKey;)Z"),
+                ENTITY_TRAITS, "filterDestroySpeedEyeInFluid",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/tags/TagKey;)Z"),
+            Hook.tailFilterReturn(
+                "hasCorrectToolForDrops",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                ENTITY_TRAITS, "filterHasCorrectToolForDrops",
+                "(ZLnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.beforeInvoke(
+                "actuallyHurt",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)V",
+                InvokeMatch.first(CLS_PLAYER, "setHealth", "(F)V"),
+                ENTITY_TRAITS, "onLivingActuallyHurt",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
         )),
         Map.entry(CLS_SIMPLE_CONTAINER, List.of(
             Hook.tail(
@@ -1270,7 +1468,13 @@ public final class Mc264Hooks {
                 InvokeMatch.all("net/minecraft/server/level/ServerPlayer", "sendBuildLimitMessage", "(ZI)V"),
                 BLOCK_EXTRAS, "onSendBuildLimitMessage",
                 "(Lnet/minecraft/server/level/ServerPlayer;ZILnet/minecraft/network/protocol/game/ServerboundUseItemOnPacket;)V",
-                Arg.aload(1))
+                Arg.aload(1)),
+            Hook.tail(
+                "handleMovePlayer",
+                "(Lnet/minecraft/network/protocol/game/ServerboundMovePlayerPacket;)V",
+                ENTITY_TRAITS, "onAfterHandleMovePlayer",
+                "(Lnet/minecraft/server/network/ServerGamePacketListenerImpl;)V",
+                Arg.THIS)
         )),
         Map.entry(CLS_CONNECTION, List.of(
             // Track Connection -> Netty Channel weakly without reflection (Connection.channel is private).
@@ -1733,7 +1937,21 @@ public final class Mc264Hooks {
                 ADAPTER, "onWorldPost",
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lorg/joml/Matrix4f;)V",
                 Arg.aload(5), Arg.aload(6)),
-            Hook.tail("render", "()V", ADAPTER, "onFrameEnd", "()V")
+            Hook.tail("render", "()V", ADAPTER, "onFrameEnd", "()V"),
+            Hook.tailFilterReturn(
+                "nightVisionScale",
+                "(Lnet/minecraft/world/entity/LivingEntity;F)F",
+                ENTITY_TRAITS_CLIENT, "filterNightVisionScale",
+                "(FLnet/minecraft/world/entity/LivingEntity;F)F",
+                Arg.aload(0), Arg.fload(1))
+        )),
+        Map.entry(CLS_SPEAR_ANIMATIONS, List.of(
+            Hook.headVeto(
+                "thirdPersonHandUse",
+                "(Lnet/minecraft/client/model/geom/ModelPart;Lnet/minecraft/client/model/geom/ModelPart;Lnet/minecraft/world/entity/HumanoidArm;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/client/renderer/entity/state/HumanoidRenderState;)V",
+                ENTITY_TRAITS_CLIENT, "onSpearThirdPersonHandUse",
+                "(Lnet/minecraft/client/model/geom/ModelPart;Lnet/minecraft/client/model/geom/ModelPart;Lnet/minecraft/world/entity/HumanoidArm;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/client/renderer/entity/state/HumanoidRenderState;)Z",
+                Arg.aload(0), Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4))
         )),
         Map.entry(CLS_FIRST_PERSON_HANDS, List.of(
             Hook.head("submitHandsWithItems",
@@ -2717,25 +2935,28 @@ public final class Mc264Hooks {
             return List.of();
         }
         List<Hook> common = COMMON_HOOKS.get(internalName);
-        if (common != null) {
-            return common;
-        }
         if (dedicatedServer) {
-            return List.of();
+            return common != null ? common : List.of();
         }
         List<Hook> base = CLIENT_HOOKS.get(internalName);
         List<Hook> agent = agentEnabled ? AGENT_CLIENT_HOOKS.get(internalName) : null;
         List<Hook> hlAgent = (agentEnabled && headless) ? HEADLESS_AGENT_CLIENT_HOOKS.get(internalName) : null;
-        if (agent == null && hlAgent == null) {
+        if (common == null && agent == null && hlAgent == null) {
             return base != null ? base : List.of();
         }
-        if (base == null && hlAgent == null) {
+        if (base == null && agent == null && hlAgent == null) {
+            return common;
+        }
+        if (common == null && base == null && hlAgent == null) {
             return agent;
         }
-        if (base == null && agent == null) {
+        if (common == null && base == null && agent == null) {
             return hlAgent;
         }
         java.util.List<Hook> merged = new java.util.ArrayList<>();
+        if (common != null) {
+            merged.addAll(common);
+        }
         if (base != null) {
             merged.addAll(base);
         }
@@ -2888,6 +3109,11 @@ public final class Mc264Hooks {
                 List.of(new ClassFileHooker.MethodInvoker("setValue", "(I)V", "marrow$setValue")),
                 resolver
             );
+            return next != null ? next : patched;
+        }
+        if (!dedicatedServer && CLS_FIRST_PERSON_HANDS.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchFirstPersonHandsShieldCheck(base, resolver);
             return next != null ? next : patched;
         }
         if (!dedicatedServer && CLS_LEVEL_RENDERER.equals(internalName)) {
@@ -3576,6 +3802,47 @@ public final class Mc264Hooks {
                     c -> c.aload(0).getfield(cdSelf, "mount", cdLiving).areturn());
             }
         });
+    }
+
+    /**
+     * Replaces {@code instanceof ShieldItem} inside
+     * {@code FirstPersonHandsAndItemsRenderer.submitArmWithItem} with
+     * {@code Mc264EntityTraitsClient.isShieldOrNoBlockTransform(Object)} for
+     * {@code MITX_FLAG_NO_BLOCK_TRANSFORM}.
+     */
+    static byte[] patchFirstPersonHandsShieldCheck(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel cm = cf.parse(classBytes);
+        boolean[] changed = { false };
+        java.lang.constant.ClassDesc owner = java.lang.constant.ClassDesc.ofInternalName(ENTITY_TRAITS_CLIENT);
+        java.lang.constant.MethodTypeDesc mtd = java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Z");
+        byte[] out = cf.transformClass(cm, (cb, el) -> {
+            if (el instanceof java.lang.classfile.MethodModel mm
+                && "submitArmWithItem".equals(mm.methodName().stringValue())
+                && mm.code().isPresent()) {
+                cb.transformMethod(mm, (mb, mel) -> {
+                    if (mel instanceof java.lang.classfile.CodeModel code) {
+                        mb.transformCode(code, (codeB, cel) -> {
+                            if (cel instanceof java.lang.classfile.instruction.TypeCheckInstruction tci
+                                && tci.opcode() == java.lang.classfile.Opcode.INSTANCEOF
+                                && "net/minecraft/world/item/ShieldItem".equals(tci.type().asInternalName())) {
+                                codeB.invokestatic(owner, "isShieldOrNoBlockTransform", mtd);
+                                changed[0] = true;
+                                return;
+                            }
+                            codeB.with(cel);
+                        });
+                        return;
+                    }
+                    mb.with(mel);
+                });
+                return;
+            }
+            cb.with(el);
+        });
+        return changed[0] ? out : null;
     }
 
     /** Implements {@link EntityRenderStateAccess} with a synthetic {@code int marrow$entityId} field. */

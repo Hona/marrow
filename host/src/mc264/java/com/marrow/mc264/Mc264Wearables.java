@@ -143,6 +143,7 @@ public final class Mc264Wearables {
     }
 
     static void reset() {
+        Mc264EntityTraits.resetRemoteClient();
         STATES.clear();
         activeEntityCount = 0;
         lastParentScreen = new WeakReference<>(null);

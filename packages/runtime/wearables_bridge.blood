@@ -37,6 +37,8 @@ pub const SYNC_OP_TRIGGER_CRITERION: u32 = 311u32
 pub const SYNC_OP_ATTRS_CLEAR_SLOT: u32 = 312u32
 /// Host sync opcode: stage the replacement stack for the active `.Dispense` hook.
 pub const SYNC_OP_DISPENSE_SET_RESULT: u32 = 313u32
+/// Host sync opcode: set or clear a mod slot's per-entity wearable stat scalar (`TRAIT_STAT_*`).
+pub const SYNC_OP_ENTITY_TRAIT_SCALAR_SET: u32 = 314u32
 
 priv const WEARABLES_SLOT_WORDS: u64 = 16u64
 priv const WEARABLES_MAX_TRACKED_SLOTS: u32 = 1024u32
@@ -153,7 +155,8 @@ pub fn rt_is_wr_wearables_op(op: u32) -> bool {
 /// Returns `true` when `op` is one of the PR 2 `WorldWrite` attribute/trait/equip/trigger/dispense opcodes.
 @budget(max_heap_allocs: 0)
 pub fn rt_is_ww_wearables_op(op: u32) -> bool {
-    op >= marrow.OP_WW_ENTITY_ATTR_MOD_SET && op <= marrow.OP_WW_DISPENSE_SET_RESULT
+    (op >= marrow.OP_WW_ENTITY_ATTR_MOD_SET && op <= marrow.OP_WW_DISPENSE_SET_RESULT)
+        || op == marrow.OP_WW_ENTITY_SET_TRAIT_SCALAR
 }
 
 priv fn wb_call_bool_prefixed(ctx: HostSyncCtx, sync_op: u32, mod_slot: u32, in_bytes: [u8]) -> bool needs { sys.SysC } {
@@ -291,6 +294,19 @@ priv fn rt_dispatch_ww_wearables(bh: u64, mod_slot: u32, op: u32, in_bytes: [u8]
     if op == marrow.OP_WW_ENTITY_SET_TRAITS {
         if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let ok: bool = wb_call_bool_prefixed(ctx, SYNC_OP_ENTITY_TRAITS_SET, mod_slot, in_bytes)
+        if ok { wb_mark_slot(bh, mod_slot, true) }
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_ENTITY_SET_TRAIT_SCALAR {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let stat: u16 = wire.get_u16_le(in_bytes, 8u64)
+        let pad: u16 = wire.get_u16_le(in_bytes, 10u64)
+        let val: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 12u64))
+        if pad != 0u16 || !marrow.trait_scalar_args_ok(eid, stat, val) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = wb_call_bool_prefixed(ctx, SYNC_OP_ENTITY_TRAIT_SCALAR_SET, mod_slot, in_bytes)
         if ok { wb_mark_slot(bh, mod_slot, true) }
         return svc_reply_bool(out_ptr, out_cap, ok)
     }

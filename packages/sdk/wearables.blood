@@ -192,8 +192,55 @@ pub const TRAIT_FORCE_FREEZE: u32 = 1u32 << 5u32
 pub const TRAIT_GAZE_DISGUISED: u32 = 1u32 << 6u32
 /// Wearable trait bit 7: `LivingEntity.canGlide` returns `true` while airborne, unmounted, and without Levitation.
 pub const TRAIT_CAN_GLIDE: u32 = 1u32 << 7u32
+/// Wearable trait bit 8: `LivingEntity.canStandOnFluid` returns `true` for `#minecraft:water`.
+pub const TRAIT_WALK_ON_WATER: u32 = 1u32 << 8u32
+/// Wearable trait bit 9: `LivingEntity.canStandOnFluid` returns `true` for `#minecraft:lava`.
+pub const TRAIT_WALK_ON_LAVA: u32 = 1u32 << 9u32
+/// Wearable trait bit 10: `LivingEntity.canStandOnFluid` returns `true` for any non-empty fluid.
+pub const TRAIT_WALK_ON_ALL_FLUIDS: u32 = 1u32 << 10u32
+/// Wearable trait bit 11: enables mid-air swimming in `Pose.SWIMMING` and clears server fly-kick floating.
+pub const TRAIT_SWIM_IN_AIR: u32 = 1u32 << 11u32
+/// Wearable trait bit 12: disables water swimming/buoyancy so the wearer walks on the seabed, and skips submerged mining penalty.
+pub const TRAIT_SINK_IN_WATER: u32 = 1u32 << 12u32
+/// Wearable trait bit 13: `Entity.isInRain` returns `false`.
+pub const TRAIT_NO_RAIN: u32 = 1u32 << 13u32
+/// Wearable trait bit 14: clears `ServerGamePacketListenerImpl.clientIsFloating` to prevent fly-kick.
+pub const TRAIT_ALLOW_FLOATING: u32 = 1u32 << 14u32
+/// Wearable trait bit 15: suppresses ambient/status-effect particles in `LivingEntity.tickEffects`.
+pub const TRAIT_HIDE_EFFECT_PARTICLES: u32 = 1u32 << 15u32
+/// Wearable trait bit 16: creepers flee within 6 blocks and skip targeting this entity.
+pub const TRAIT_REPEL_CREEPERS: u32 = 1u32 << 16u32
+/// Wearable trait bit 17: swooping phantoms abort within 16 blocks and play the classic cat hiss sound.
+pub const TRAIT_REPEL_PHANTOMS: u32 = 1u32 << 17u32
+/// Wearable trait bit 18: skips the `isEyeInFluid(WATER)` submerged mining-speed penalty in `Player.getDestroySpeed`.
+pub const TRAIT_NO_WATER_MINE_PENALTY: u32 = 1u32 << 18u32
 /// Bitmask of all valid `TRAIT_*` bits.
-pub const TRAIT_MASK: u32 = 0xFFu32
+pub const TRAIT_MASK: u32 = (1u32 << 19u32) - 1u32
+
+/// `WorldWrite.entity_set_trait_scalar` stat: swim speed multiplier (default `1.0`, multiplicative, `[0, 16]`).
+pub const TRAIT_STAT_SWIM_SPEED_MULT: u16 = 1u16
+/// `WorldWrite.entity_set_trait_scalar` stat: ice slip resistance (default `0.0`, additive, `[0, 1]`; lerps friction to `0.6`).
+pub const TRAIT_STAT_ICE_SLIP_RESISTANCE: u16 = 2u16
+/// `WorldWrite.entity_set_trait_scalar` stat: eating speed multiplier (default `1.0`, multiplicative, `[0.05, 64]`).
+pub const TRAIT_STAT_EATING_SPEED_MULT: u16 = 3u16
+/// `WorldWrite.entity_set_trait_scalar` stat: drinking speed multiplier (default `1.0`, multiplicative, `[0.05, 64]`).
+pub const TRAIT_STAT_DRINKING_SPEED_MULT: u16 = 4u16
+/// `WorldWrite.entity_set_trait_scalar` stat: bonus post-hit invulnerability ticks (default `0.0`, additive, `[-20, 200]`).
+pub const TRAIT_STAT_BONUS_INVULN_TICKS: u16 = 5u16
+/// `WorldWrite.entity_set_trait_scalar` stat: bonus villager reputation in `updateSpecialPrices` (default `0.0`, additive, `[-1000, 1000]`).
+pub const TRAIT_STAT_VILLAGER_REPUTATION: u16 = 6u16
+/// `WorldWrite.entity_set_trait_scalar` stat: bonus fishing luck (default `0.0`, additive, `[-100, 100]`).
+pub const TRAIT_STAT_FISHING_LUCK: u16 = 7u16
+/// `WorldWrite.entity_set_trait_scalar` stat: bonus fishing lure levels (`+5s` each, capped at `25s`; default `0.0`, additive, `[0, 20]`).
+pub const TRAIT_STAT_FISHING_LURE: u16 = 8u16
+/// `WorldWrite.entity_set_trait_scalar` stat: XP drop multiplier for non-player kills (default `1.0`, multiplicative, `[0, 64]`).
+pub const TRAIT_STAT_XP_DROP_MULT: u16 = 9u16
+/// `WorldWrite.entity_set_trait_scalar` stat: minimum harvest tier (`0=none, 1=wood, 2=stone, 3=iron, 4=diamond, 5=netherite`; max across mods).
+pub const TRAIT_STAT_BASE_HARVEST_TIER: u16 = 10u16
+/// `WorldWrite.entity_set_trait_scalar` stat: flicker-free `GameRenderer.nightVisionScale` (`0.0` = vanilla, `(0, 1]` max across mods).
+pub const TRAIT_STAT_NIGHT_VISION_SCALE: u16 = 11u16
+/// Highest valid `TRAIT_STAT_*` identifier.
+pub const TRAIT_STAT_MAX: u16 = 11u16
 
 // ---------------------------------------------------------------------------
 // Server-side `.Dispense` extended hook (`MDS1`, `EXT_HOOK_ID_DISPENSE = 8`)

@@ -76,6 +76,7 @@ public final class DedicatedServerTest {
         "Mc264DetachedCamera",
         "Mc264FluidsClient",
         "Mc264MobRenderer",
+        "Mc264EntityTraitsClient",
         "Mc264Wearables",
         "Mc264HudPhases",
         "Mc264ItemTooltips",

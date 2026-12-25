@@ -75,7 +75,7 @@ public final class Mc264BuilderOpsTest {
         checkEq(4, PlayerOpsCodec.ITEM_RT_ALLOW_CONTAINER_NEST, "ITEM_RT_ALLOW");
         checkEq(8, PlayerOpsCodec.ITEM_RT_DENY_CONTAINER_NEST, "ITEM_RT_DENY");
         checkEq(16, PlayerOpsCodec.ITEM_RT_RESET_CONTAINER_NEST, "ITEM_RT_RESET");
-        checkEq(31, PlayerOpsCodec.ITEM_RT_MASK, "ITEM_RT_MASK");
+        checkEq(127, PlayerOpsCodec.ITEM_RT_MASK, "ITEM_RT_MASK");
         checkEq(1 << 21, ItemDetailsCodec.FLAG_NO_CONTAINER_NEST, "FLAG_NO_CONTAINER_NEST");
         checkEq(0x003F_FFFF, ItemDetailsCodec.FLAG_MASK, "ItemDetails FLAG_MASK");
 

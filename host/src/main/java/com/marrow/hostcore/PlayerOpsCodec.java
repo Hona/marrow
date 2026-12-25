@@ -265,7 +265,13 @@ public final class PlayerOpsCodec {
     public static final int ITEM_RT_RESET_CONTAINER_NEST = 1 << 4;
     public static final int ITEM_RT_CONTAINER_NEST_MASK =
         ITEM_RT_ALLOW_CONTAINER_NEST | ITEM_RT_DENY_CONTAINER_NEST | ITEM_RT_RESET_CONTAINER_NEST;
-    public static final int ITEM_RT_MASK = ITEM_RT_USE_DURATION | ITEM_RT_ENABLED | ITEM_RT_CONTAINER_NEST_MASK;
+    /** Enable indestructible-at-1-durability clamping at runtime. */
+    public static final int ITEM_RT_INDESTRUCTIBLE_ON = 1 << 5;
+    /** Disable runtime indestructible-at-1-durability clamping. */
+    public static final int ITEM_RT_INDESTRUCTIBLE_OFF = 1 << 6;
+    public static final int ITEM_RT_MASK =
+        ITEM_RT_USE_DURATION | ITEM_RT_ENABLED | ITEM_RT_CONTAINER_NEST_MASK
+            | ITEM_RT_INDESTRUCTIBLE_ON | ITEM_RT_INDESTRUCTIBLE_OFF;
     /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 0: override {@code MAX_STACK_SIZE}. */
     public static final int ITEM_DEFAULT_MAX_STACK = 1;
     /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 1: override {@code FOOD}. */

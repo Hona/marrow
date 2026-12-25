@@ -5975,6 +5975,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_match_cooking(b_sl[0u64], dim, kind, item_hash, meta_id)
     }
+    fn combat_damage_extra() -> Option<marrow.CombatDamageExtra> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_combat_damage_extra(b_sl[0u64])
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -7689,6 +7695,32 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_item_set_enchant_filter(mut b_sl[0u64], item_hash, denied_enchant_hashes, flags)
+    }
+    fn entity_set_trait_scalar(entity: ai.EntityId, stat: u16, value: f32) -> bool {
+        if !marrow.trait_scalar_args_ok(entity, stat, value) { return false }
+        let ctx: HostSyncCtx = rt_host_sync_ctx_take(h)
+        if ctx.fn_addr == 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+            defer rt_box_put<HostBridge>(h, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            return marrow.sim_entity_set_trait_scalar_locked(mut b_sl[0u64].sim, entity, stat, value)
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u16_le(mut req, 8u64, stat)
+        wire.put_u32_le(mut req, 12u64, value.to_bits())
+        let ok: bool = wb_call_bool_prefixed(ctx, SYNC_OP_ENTITY_TRAIT_SCALAR_SET, 0u32, req)
+        if ok { wb_mark_slot(h, 0u32, true) }
+        ok
+    }
+    fn item_set_default_components_snbt(item_hash: u64, snbt: str) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        let ok: bool = rtw_item_set_default_components_snbt(mut b_sl[0u64], slot, item_hash, snbt)
+        rt_box_put<HostBridge>(h, move b_bx)
+        if ok && snbt.len() > 0u64 { wb_mark_slot(h, slot, true) }
+        ok
     }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)

@@ -134,6 +134,7 @@ public final class Mc264WorldOps {
 
     private static final Object OVERRIDE_LOCK = new Object();
     private static final Map<Item, DataComponentMap> ORIGINAL_ITEM_COMPONENTS = new IdentityHashMap<>();
+    private static final Map<Integer, Set<Item>> SNBT_ITEMS_BY_SLOT = new java.util.HashMap<>();
     private static final Set<Item> MODIFIED_RUNTIME_ITEMS = ConcurrentHashMap.newKeySet();
     private static final Set<MarrowBlock> MODIFIED_SHAPE_BLOCKS = ConcurrentHashMap.newKeySet();
 
@@ -244,6 +245,7 @@ public final class Mc264WorldOps {
                 }
             }
             ORIGINAL_ITEM_COMPONENTS.clear();
+            SNBT_ITEMS_BY_SLOT.clear();
         }
         for (Item item : MODIFIED_RUNTIME_ITEMS) {
             if (item instanceof MarrowItem mi) {
@@ -523,8 +525,10 @@ public final class Mc264WorldOps {
         int enabledByte = in[13] & 0xFF;
         int pad = PlayerOpsCodec.le16(in, 14);
         int nestBits = mask & PlayerOpsCodec.ITEM_RT_CONTAINER_NEST_MASK;
+        int indBoth = PlayerOpsCodec.ITEM_RT_INDESTRUCTIBLE_ON | PlayerOpsCodec.ITEM_RT_INDESTRUCTIBLE_OFF;
         if (pad != 0 || itemHash == 0L || (mask & ~PlayerOpsCodec.ITEM_RT_MASK) != 0 || enabledByte > 1
-            || (nestBits != 0 && (nestBits & (nestBits - 1)) != 0)) {
+            || (nestBits != 0 && (nestBits & (nestBits - 1)) != 0)
+            || (mask & indBoth) == indBoth) {
             out[0] = 0;
             return 1;
         }
@@ -723,6 +727,135 @@ public final class Mc264WorldOps {
                 b.set(DataComponents.DAMAGE_RESISTANT, null);
             }
             ref.bindComponents(b.build());
+            return true;
+        }
+    }
+
+    /** Restores default {@link DataComponentMap} overrides applied via SNBT by {@code modSlot}. */
+    static void clearDefaultComponentOverridesForSlot(int modSlot) {
+        synchronized (OVERRIDE_LOCK) {
+            Set<Item> items = SNBT_ITEMS_BY_SLOT.remove(Integer.valueOf(modSlot));
+            if (items == null || items.isEmpty()) return;
+            for (Item item : items) {
+                DataComponentMap orig = ORIGINAL_ITEM_COMPONENTS.remove(item);
+                if (orig != null) {
+                    try {
+                        Holder.Reference<Item> ref = itemHolder(item);
+                        if (ref != null && ref.isBound()) {
+                            ref.bindComponents(orig);
+                        }
+                    } catch (RuntimeException ignored) {
+                        // Best-effort restore on mod unload/quarantine.
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Handles {@link com.marrow.hostcore.CombatEntityCodec#SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS_SNBT}:
+     * merges a bounded SNBT {@link DataComponentPatch} onto an item's default {@link DataComponentMap}
+     * (or restores original defaults when {@code snbt} is empty).
+     */
+    static int syncItemSetDefaultComponentsSnbt(
+        MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap
+    ) {
+        if (in == null || out == null || inLen < 16 || outCap < 1) {
+            return -2;
+        }
+        int modSlot = PlayerOpsCodec.le32(in, 0);
+        long itemHash = PlayerOpsCodec.le64(in, 4);
+        int snbtLen = PlayerOpsCodec.le32(in, 12);
+        if (srv == null || !srv.isSameThread() || adapter == null || itemHash == 0L
+            || snbtLen < 0 || snbtLen > PlayerOpsCodec.SNBT_MAX_BYTES || 16 + snbtLen != inLen) {
+            out[0] = 0;
+            return 1;
+        }
+        Item item = adapter.resolveItemByHash(itemHash);
+        if (item == null || item == Items.AIR) {
+            out[0] = 0;
+            return 1;
+        }
+        boolean ok = applyItemDefaultComponentsSnbt(modSlot, item, in, 16, snbtLen, srv.registryAccess());
+        out[0] = (byte) (ok ? 1 : 0);
+        return 1;
+    }
+
+    static boolean applyItemDefaultComponentsSnbt(
+        int modSlot, Item item, byte[] buf, int off, int len, HolderLookup.Provider registries
+    ) {
+        if (item == null || item == Items.AIR || registries == null) {
+            return false;
+        }
+        Holder.Reference<Item> ref = itemHolder(item);
+        if (ref == null || !ref.isBound() || !ref.areComponentsBound()) {
+            return false;
+        }
+        if (len == 0) {
+            synchronized (OVERRIDE_LOCK) {
+                DataComponentMap orig = ORIGINAL_ITEM_COMPONENTS.remove(item);
+                if (orig != null) {
+                    ref.bindComponents(orig);
+                }
+                Set<Item> owned = SNBT_ITEMS_BY_SLOT.get(Integer.valueOf(modSlot));
+                if (owned != null) {
+                    owned.remove(item);
+                    if (owned.isEmpty()) SNBT_ITEMS_BY_SLOT.remove(Integer.valueOf(modSlot));
+                }
+            }
+            return true;
+        }
+        CompoundTag parsed = parseBoundedSnbt(buf, off, len);
+        if (parsed == null || !validateComponentPatchTag(parsed)) {
+            return false;
+        }
+        if (parsed.isEmpty()) {
+            return true;
+        }
+        RegistryOps<Tag> ops = RegistryOps.create(NbtOps.INSTANCE, registries);
+        DataComponentPatch patch = DataComponentPatch.CODEC.parse(ops, parsed).result().orElse(null);
+        if (patch == null) {
+            return false;
+        }
+        CustomData cd = patch.split().added().get(DataComponents.CUSTOM_DATA);
+        if (cd != null && containsMarrowWrapperKey(cd.copyTag())) {
+            return false;
+        }
+        synchronized (OVERRIDE_LOCK) {
+            DataComponentMap current = ref.components();
+            net.minecraft.core.component.PatchedDataComponentMap patched =
+                net.minecraft.core.component.PatchedDataComponentMap.fromPatch(current, patch);
+            DataComponentMap.Builder b = DataComponentMap.builder().addAll(patched);
+            Integer maxDmg = patched.get(DataComponents.MAX_DAMAGE);
+            Integer maxStack = patched.get(DataComponents.MAX_STACK_SIZE);
+            if (maxDmg != null) {
+                if (maxDmg.intValue() <= 0 || (maxStack != null && maxStack.intValue() > 1)) {
+                    return false;
+                }
+                if (!patched.has(DataComponents.DAMAGE)) {
+                    b.set(DataComponents.DAMAGE, Integer.valueOf(0));
+                }
+            }
+            DataComponentMap next = b.build();
+            boolean hadOrig = ORIGINAL_ITEM_COMPONENTS.containsKey(item);
+            if (!hadOrig) {
+                ORIGINAL_ITEM_COMPONENTS.put(item, current);
+            }
+            ref.bindComponents(next);
+            try {
+                if (ItemStack.validateStrict(new ItemStack(ref, 1)).error().isPresent()) {
+                    ref.bindComponents(current);
+                    if (!hadOrig) ORIGINAL_ITEM_COMPONENTS.remove(item);
+                    return false;
+                }
+            } catch (RuntimeException ex) {
+                ref.bindComponents(current);
+                if (!hadOrig) ORIGINAL_ITEM_COMPONENTS.remove(item);
+                return false;
+            }
+            SNBT_ITEMS_BY_SLOT
+                .computeIfAbsent(Integer.valueOf(modSlot), k -> java.util.Collections.newSetFromMap(new IdentityHashMap<>()))
+                .add(item);
             return true;
         }
     }

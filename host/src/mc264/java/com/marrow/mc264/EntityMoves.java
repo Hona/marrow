@@ -173,7 +173,7 @@ public final class EntityMoves {
             return null;
         }
         int traits = TRAITS.get(entity.getClass());
-        if ((traits & STANDS_ON_FLUID) != 0 || entity instanceof AbstractMinecart) {
+        if ((traits & STANDS_ON_FLUID) != 0 || Mc264EntityTraits.hasFluidWalkTrait(entity) || entity instanceof AbstractMinecart) {
             return null;
         }
         float step = entity.maxUpStep();

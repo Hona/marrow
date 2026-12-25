@@ -1552,7 +1552,8 @@ public final class McntDefs {
         LossyNetTransport.CHANNEL,
         PackSyncCodec.CHANNEL_PACK_SYNC,
         PackSyncCodec.CHANNEL_CFG_SYNC,
-        PackSyncCodec.CHANNEL_XRAY
+        PackSyncCodec.CHANNEL_XRAY,
+        WearablesCodec.CHANNEL_TRAITS
     );
 
     private static final ConcurrentHashMap<Integer, ItemDef88> ITEM_DEFS = new ConcurrentHashMap<>();

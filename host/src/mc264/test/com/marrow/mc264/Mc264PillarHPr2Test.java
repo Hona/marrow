@@ -197,7 +197,7 @@ public final class Mc264PillarHPr2Test {
         try {
             check(Mc264Attributes.setTraitsForTest(1, 50, WearablesCodec.TRAIT_PIGLIN_SAFE, 0, 2, 1), "set slot 1 traits");
             check(Mc264Attributes.setTraitsForTest(2, 50, WearablesCodec.TRAIT_DENY_PIGLIN, 0, 1, 3), "set slot 2 traits");
-            check(!Mc264Attributes.setTraitsForTest(1, 50, 0x100, 0, 0, 0), "reject unknown trait bit");
+            check(!Mc264Attributes.setTraitsForTest(1, 50, 1 << 19, 0, 0, 0), "reject unknown trait bit");
             check(Mc264Attributes.activeTraitCount() == 1, "one tracked entity");
             Mc264Attributes.clearTraitsForSlot(1);
             check(Mc264Attributes.activeTraitCount() == 1, "still tracked while slot 2 active");

@@ -2751,6 +2751,9 @@ priv fn rt_event_from_frame(
             if std.f32.is_finite(dmg) {
                 ctx.damage = dmg
             }
+            if frame_bytes.len() >= wire.HF_COMBAT_LOOT_DROPS + 8u64 && frame_bytes[wire.HF_COMBAT_LOOT_DROP_COUNT] >= 2u8 {
+                ctx.block_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_DROPS)
+            }
         }
         let mb_pos64: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_POS64)
         if mb_pos64 != 0u64 || is_block_item_action {
@@ -8104,6 +8107,11 @@ priv fn rt_dispatch_ext_hook_with_core(
     } else if ext_id == wire.EXT_HOOK_ID_CLIENT_BLOCK_BREAK {
         match marrow.decode_client_block_break_event(mbox) {
             .Some(ev) => .Some(marrow.client_block_break_event_context(ev)),
+            .None => .None,
+        }
+    } else if ext_id == wire.EXT_HOOK_ID_LIVING_DAMAGED {
+        match marrow.decode_living_damaged_event(mbox) {
+            .Some(ev) => .Some(marrow.living_damaged_event_context(ev)),
             .None => .None,
         }
     } else {

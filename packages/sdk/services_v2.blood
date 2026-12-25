@@ -3282,6 +3282,9 @@ pub shareable service WorldRead {
     /// Matches a single input stack against the live server `RecipeManager` for cooking recipe `kind`
     /// (`COOKING_SMELTING`, `COOKING_BLASTING`, `COOKING_SMOKING`, or `COOKING_CAMPFIRE`). Server-only.
     fn match_cooking(dim: i32, kind: u8, item_hash: u64, meta_id: u32) -> Option<CookingMatch>
+    /// Returns the separate `damage_type_hash` and `direct_entity` for the active `HOOK_COMBAT_DAMAGE`
+    /// dispatch (even when a weapon item overwrites `CombatEventInfo.weapon_hash`), or `.None` outside that hook.
+    fn combat_damage_extra() -> Option<CombatDamageExtra>
     /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
     /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64>
@@ -4874,6 +4877,14 @@ pub shareable service WorldWrite {
     /// `ENCH_FILTER_MAX_HASHES = 64`) on a Marrow-registered item using `ENCH_DENY_PRIMARY` and/or
     /// `ENCH_DENY_SUPPORTED`. Cleared automatically on server stop. Server-only.
     fn item_set_enchant_filter(item_hash: u64, denied_enchant_hashes: [u64], flags: u32) -> bool
+    /// Sets (or clears when equal to `trait_stat_default(stat)`) this mod slot's per-entity wearable
+    /// stat scalar (`TRAIT_STAT_*`). Merged across mods, synced S2C to remote clients, and auto-cleared
+    /// on mod disable, quarantine, unload, entity removal, disconnect, and shutdown.
+    fn entity_set_trait_scalar(entity: ai.EntityId, stat: u16, value: f32) -> bool
+    /// Merges a bounded SNBT `DataComponentPatch` onto `item_hash`'s default `DataComponentMap`
+    /// (for example `blocks_attacks`, `piercing_weapon`, `death_protection`, `equippable`, `max_damage`).
+    /// Pass `""` to restore the original defaults; automatically restored on mod clear and server stop.
+    fn item_set_default_components_snbt(item_hash: u64, snbt: str) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

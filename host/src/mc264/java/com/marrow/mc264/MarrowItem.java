@@ -38,6 +38,10 @@ public class MarrowItem extends Item {
     /** 0 = static default, 1 = force allow, 2 = force deny. */
     private volatile byte containerNestOverride;
     private volatile boolean noReequipAnim;
+    private volatile boolean noBlockTransform;
+    private volatile boolean uprightSpearHold;
+    private volatile boolean defaultIndestructibleAtOne;
+    private volatile int indestructibleOverride = -1;
     private long cachedItemHash;
 
     void setNoReequipAnim(boolean noReequipAnim) {
@@ -47,6 +51,22 @@ public class MarrowItem extends Item {
     /** Returns {@code true} when {@code MITX_FLAG_NO_REEQUIP_ANIM} suppresses same-item re-equip bob. */
     public boolean isNoReequipAnim() {
         return this.noReequipAnim;
+    }
+
+    void setExtraRenderAndDurabilityFlags(boolean noBlockTransform, boolean uprightSpearHold, boolean indestructibleAtOne) {
+        this.noBlockTransform = noBlockTransform;
+        this.uprightSpearHold = uprightSpearHold;
+        this.defaultIndestructibleAtOne = indestructibleAtOne;
+        if (indestructibleAtOne) {
+            Mc264EntityTraits.noteIndestructibleItemRegistered();
+        }
+    }
+
+    boolean isNoBlockTransform() { return this.noBlockTransform; }
+    boolean isUprightSpearHold() { return this.uprightSpearHold; }
+    boolean isIndestructibleAtOne() {
+        int ov = this.indestructibleOverride;
+        return ov >= 0 ? ov != 0 : this.defaultIndestructibleAtOne;
     }
 
     public MarrowItem(int defId, Item.Properties properties, HostCoreRuntime runtime) {
@@ -213,12 +233,19 @@ public class MarrowItem extends Item {
         } else if ((mask & com.marrow.hostcore.PlayerOpsCodec.ITEM_RT_RESET_CONTAINER_NEST) != 0) {
             this.containerNestOverride = 0;
         }
+        if ((mask & com.marrow.hostcore.PlayerOpsCodec.ITEM_RT_INDESTRUCTIBLE_ON) != 0) {
+            this.indestructibleOverride = 1;
+            Mc264EntityTraits.noteIndestructibleItemRegistered();
+        } else if ((mask & com.marrow.hostcore.PlayerOpsCodec.ITEM_RT_INDESTRUCTIBLE_OFF) != 0) {
+            this.indestructibleOverride = 0;
+        }
     }
 
     void resetRuntimeProps() {
         this.useDurationOverride = -1;
         this.runtimeEnabled = true;
         this.containerNestOverride = 0;
+        this.indestructibleOverride = -1;
     }
 
     @Override

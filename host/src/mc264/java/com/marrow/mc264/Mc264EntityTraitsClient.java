@@ -1,0 +1,81 @@
+package com.marrow.mc264;
+
+import net.minecraft.client.model.geom.ModelPart;
+import net.minecraft.client.renderer.entity.state.HumanoidRenderState;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.HumanoidArm;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ShieldItem;
+
+/**
+ * Client-only hook targets for {@code TRAIT_STAT_NIGHT_VISION_SCALE},
+ * {@code MITX_FLAG_NO_BLOCK_TRANSFORM}, and {@code MITX_FLAG_UPRIGHT_SPEAR_HOLD}.
+ *
+ * <p>Listed in {@code DedicatedServerTest.CLIENT_ONLY_ADAPTER_CLASSES}.
+ */
+public final class Mc264EntityTraitsClient {
+    private static final int NV_FADE_START_TICKS = 12 * 20;
+    private static final int NV_FADE_END_TICKS = 11 * 20;
+    private static final float UPRIGHT_SPEAR_X_ROT = -((float) Math.PI * 0.5f) + 0.8f;
+
+    private Mc264EntityTraitsClient() {}
+
+    /**
+     * {@code GameRenderer.nightVisionScale(LivingEntity, float)} tailFilterReturn.
+     * Eliminates vanilla's sub-10s flicker when {@code TRAIT_STAT_NIGHT_VISION_SCALE > 0},
+     * smoothly lerping from {@code 1.0} at 12s remaining down to {@code scale} at {@code <= 11s}.
+     */
+    public static float filterNightVisionScale(float orig, LivingEntity entity, float partialTick) {
+        Mc264EntityTraits.MergedScalars sc = Mc264EntityTraits.scalarsOf(entity);
+        if (sc == null || sc.nightVisionScale() <= 0.0f || entity == null) {
+            return orig;
+        }
+        MobEffectInstance inst = entity.getEffect(MobEffects.NIGHT_VISION);
+        if (inst == null || inst.isInfiniteDuration()) {
+            return orig;
+        }
+        return computeNightVisionScale(orig, inst.getDuration() - partialTick, sc.nightVisionScale());
+    }
+
+    static float computeNightVisionScale(float orig, float remainingTicks, float targetScale) {
+        if (targetScale <= 0.0f || remainingTicks > NV_FADE_START_TICKS) {
+            return orig;
+        }
+        if (remainingTicks <= NV_FADE_END_TICKS) {
+            return targetScale;
+        }
+        float t = (remainingTicks - NV_FADE_END_TICKS) / (float) (NV_FADE_START_TICKS - NV_FADE_END_TICKS);
+        return targetScale + (1.0f - targetScale) * Math.clamp(t, 0.0f, 1.0f);
+    }
+
+    /**
+     * Replaces {@code instanceof ShieldItem} inside
+     * {@code FirstPersonHandsAndItemsRenderer.submitArmWithItem} so items carrying
+     * {@code MITX_FLAG_NO_BLOCK_TRANSFORM} skip the extra non-shield blocking transform.
+     */
+    public static boolean isShieldOrNoBlockTransform(Object item) {
+        if (item instanceof ShieldItem) return true;
+        if (item instanceof MarrowItem mi) return mi.isNoBlockTransform();
+        if (item instanceof MarrowBlockItem mbi) return mbi.isNoBlockTransform();
+        return false;
+    }
+
+    /**
+     * {@code SpearAnimations.thirdPersonHandUse} headVeto keeping items carrying
+     * {@code MITX_FLAG_UPRIGHT_SPEAR_HOLD} at an upright rest angle instead of pitching with the head.
+     */
+    public static boolean onSpearThirdPersonHandUse(
+        ModelPart arm, ModelPart head, HumanoidArm side, ItemStack stack, HumanoidRenderState state
+    ) {
+        if (arm == null || stack == null || stack.isEmpty()) return false;
+        boolean upright = (stack.getItem() instanceof MarrowItem mi && mi.isUprightSpearHold())
+            || (stack.getItem() instanceof MarrowBlockItem mbi && mbi.isUprightSpearHold());
+        if (!upright) return false;
+        int dir = side == HumanoidArm.RIGHT ? 1 : -1;
+        arm.yRot = -0.1f * dir;
+        arm.xRot = UPRIGHT_SPEAR_X_ROT;
+        return true;
+    }
+}

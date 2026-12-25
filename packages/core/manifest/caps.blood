@@ -191,7 +191,7 @@ pub const HOOK_ENTITY_SPAWN: u64 = 1u64 << 54u64
 pub const HOOK_SCREEN_LIFECYCLE: u64 = 1u64 << 55u64
 
 /// Number of assigned extended hooks dispatched through `wire.BMOD_OP_EXT_HOOK` (0 canonical `HOOK_*` bits).
-pub const EXT_HOOK_COUNT: u32 = 10u32
+pub const EXT_HOOK_COUNT: u32 = 11u32
 /// Extended hook bit `0`: server-side player death (`on_player_death(ev: marrow.PlayerDeathEvent)`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = wire.EXT_HOOK_PLAYER_DEATH
 /// Extended hook bit `1`: server-side player respawn (`on_player_respawn(ev: marrow.PlayerRespawnEvent)`).
@@ -212,10 +212,12 @@ pub const EXT_HOOK_DISPENSE: u64 = wire.EXT_HOOK_DISPENSE
 pub const EXT_HOOK_CLIENT_BLOCK_BREAK: u64 = wire.EXT_HOOK_CLIENT_BLOCK_BREAK
 /// Extended hook bit `9`: server-side batched vanilla redstone wire evaluator (`on_redstone_wire()`).
 pub const EXT_HOOK_REDSTONE_WIRE: u64 = wire.EXT_HOOK_REDSTONE_WIRE
+/// Extended hook bit `10`: server-side post-mitigation living damage (`on_living_damaged(ev: marrow.LivingDamagedEvent)`).
+pub const EXT_HOOK_LIVING_DAMAGED: u64 = wire.EXT_HOOK_LIVING_DAMAGED
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = wire.EXT_HOOK_VALID_MASK
 /// Extended hook bits whose canonical domain is `.Server`.
-pub const EXT_HOOK_SERVER_MASK: u64 = EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK | EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT | EXT_HOOK_DISPENSE | EXT_HOOK_REDSTONE_WIRE
+pub const EXT_HOOK_SERVER_MASK: u64 = EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK | EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT | EXT_HOOK_DISPENSE | EXT_HOOK_REDSTONE_WIRE | EXT_HOOK_LIVING_DAMAGED
 /// Extended hook bits whose canonical domain is `.Client`.
 pub const EXT_HOOK_CLIENT_MASK: u64 = EXT_HOOK_CLIENT_BLOCK_BREAK
 
@@ -375,6 +377,8 @@ pub fn ext_hook_from_name(name: str) -> Option<u64> {
         .Some(EXT_HOOK_CLIENT_BLOCK_BREAK)
     } else if bytes_eq(key, "RedstoneWire") {
         .Some(EXT_HOOK_REDSTONE_WIRE)
+    } else if bytes_eq(key, "LivingDamaged") {
+        .Some(EXT_HOOK_LIVING_DAMAGED)
     } else {
         .None
     }
@@ -393,6 +397,7 @@ pub fn ext_hook_name(bit: u32) -> str {
         7u32 => "Dispense",
         8u32 => "ClientBlockBreak",
         9u32 => "RedstoneWire",
+        10u32 => "LivingDamaged",
         _ => "",
     }
 }
@@ -410,6 +415,7 @@ pub fn ext_hook_fn_name(bit: u32) -> str {
         7u32 => "on_dispense",
         8u32 => "on_client_block_break",
         9u32 => "on_redstone_wire",
+        10u32 => "on_living_damaged",
         _ => "",
     }
 }
@@ -427,6 +433,7 @@ pub fn ext_hook_param_sig(bit: u32) -> str {
         7u32 => "ev: marrow.DispenseEvent",
         8u32 => "ev: marrow.ClientBlockBreakEvent",
         9u32 => "",
+        10u32 => "ev: marrow.LivingDamagedEvent",
         _ => "",
     }
 }
@@ -444,6 +451,7 @@ pub fn ext_hook_required_caps(bit: u32) -> u64 {
         7u32 => CAP_WORLD_WRITE,
         8u32 => CAP_WORLD_READ,
         9u32 => CAP_WORLD_WRITE,
+        10u32 => CAP_WORLD_READ,
         _ => 0u64,
     }
 }
@@ -451,7 +459,7 @@ pub fn ext_hook_required_caps(bit: u32) -> u64 {
 /// Returns the bitmask of extended hooks dispatched by the live host for packed Minecraft version `mc_code`.
 pub fn host_dispatched_ext_hooks_mask(mc_code: u32) -> u64 {
     if mc_code == wire.MC_26_4_1 {
-        EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK | EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT | EXT_HOOK_DISPENSE | EXT_HOOK_CLIENT_BLOCK_BREAK | EXT_HOOK_REDSTONE_WIRE
+        EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK | EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT | EXT_HOOK_DISPENSE | EXT_HOOK_CLIENT_BLOCK_BREAK | EXT_HOOK_REDSTONE_WIRE | EXT_HOOK_LIVING_DAMAGED
     } else {
         0u64
     }
