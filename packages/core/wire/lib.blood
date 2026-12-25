@@ -10,7 +10,7 @@ namespace wire
 // ---------------------------------------------------------------------------
 
 /// Deterministic XXH64 fingerprint of the Marrow ABI layout (must match Java `HostAbi.ABI_SCHEMA_HASH`).
-pub const ABI_SCHEMA_HASH: u64 = 0x515D98B858FDC86Du64
+pub const ABI_SCHEMA_HASH: u64 = 0xDB550342981E9415u64
 
 /// Canonical Marrow Core/SDK/CLI SemVer string (single source of truth; see `site/docs/specs/VERSIONING.md`).
 pub const MARROW_VERSION: str = "0.3.6"
@@ -1272,7 +1272,7 @@ pub const OUT_MENU_CONTINUE: u32 = 1u32 << 14u32
 // ---------------------------------------------------------------------------
 
 /// Number of active canonical `HOOK_*` bits (`0..49`: `0..39` core, `40..44` Vessel, `45` client command, `46` screen mouse, `47` HUD phase, `48` XP orb, `49` block attack).
-pub const HOOK_ACTIVE_COUNT: u64 = 50u64
+pub const HOOK_ACTIVE_COUNT: u64 = 51u64
 
 /// Total number of hook dispatch table slots in `.clot` `SECT_HOOK_TABLES` (`0..63`).
 pub const HOOK_SLOT_COUNT: u64 = 64u64
@@ -1425,6 +1425,9 @@ pub const HOOK_XP_ORB: u64 = 1u64 << 48u64
 
 /// Server hook fired on left-click block (`START_DESTROY_BLOCK`, bit `49`); set `OUT_CANCEL_EVENT` to veto mining or Creative break.
 pub const HOOK_BLOCK_ATTACK: u64 = 1u64 << 49u64
+
+/// Client hook fired when building a visible vanilla item tooltip or resolving a dynamic Marrow item name (bit `50`).
+pub const HOOK_ITEM_TOOLTIP: u64 = 1u64 << 50u64
 
 // ---------------------------------------------------------------------------
 // EventRecord.kind discriminants (EventRing, 1..23)
@@ -3139,13 +3142,14 @@ test "checks core ABI constants and HostFrame layout" {
     assert HOOK_HUD_PHASE == (1u64 << 47u64)
     assert HOOK_XP_ORB == (1u64 << 48u64)
     assert HOOK_BLOCK_ATTACK == (1u64 << 49u64)
-    assert HOOK_ACTIVE_COUNT == 50u64 && HOOK_SLOT_COUNT == 64u64
+    assert HOOK_ITEM_TOOLTIP == (1u64 << 50u64)
+    assert HOOK_ACTIVE_COUNT == 51u64 && HOOK_SLOT_COUNT == 64u64
     assert EV_KEY == 1u16 && EV_CHUNK_LOAD == 9u16 && EV_LOOT_ROLL == 23u16
     assert CMD_SET_BLOCK == 1u16 && CMD_NET_SEND == 7u16 && CMD_ADD_STAT == 23u16
     assert CMD_STORAGE_TRANSFER == 24u16 && CMD_SELECT_HOTBAR == 25u16
     assert CMD_SET_PLAYER_SLOT == 26u16 && CMD_MARK_SECTION_DIRTY == 31u16 && CMD_WRAP == 0xFFFFu16
     assert BMOD_OP_ABI_VER == 0u64 && BMOD_OP_HOOKS_MASK == 6u64 && BMOD_OP_EXPORT_VTBL == 7u64
-    assert ABI_SCHEMA_HASH == 0x515D98B858FDC86Du64
+    assert ABI_SCHEMA_HASH == 0xDB550342981E9415u64
     assert QUERY_BOOT_US == 1u64 && QUERY_UI_TREE_JSON == 6u64 && QUERY_CMD_TREE == 12u64 && QUERY_ABI_SCHEMA_HASH == 13u64 && QUERY_SHADER_STATE == 14u64 && QUERY_SHADER_STAGE_FBOS == 15u64 && QUERY_SHADER_PACK_META == 16u64 && QUERY_SHADER_BLOCK_ENTITY_LUT == 17u64
     assert SHADER_PACK_META_BYTES == 16u64 && MC_ENTITY_UNMAPPED == 0u16
     assert CMD_SYNTH_MOUSE == 36u16 && CMD_SYNTH_MOUSE_BYTES == 16u64
@@ -4167,6 +4171,9 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
     assert HOOK_BLOCK_ATTACK == (1u64 << 49u64)
     assert (seen_hooks & HOOK_BLOCK_ATTACK) == 0u64
     seen_hooks = seen_hooks | HOOK_BLOCK_ATTACK
+    assert HOOK_ITEM_TOOLTIP == (1u64 << 50u64)
+    assert (seen_hooks & HOOK_ITEM_TOOLTIP) == 0u64
+    seen_hooks = seen_hooks | HOOK_ITEM_TOOLTIP
     assert seen_hooks == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
 
     let outs: [u32; 13] = [

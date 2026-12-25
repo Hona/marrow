@@ -6770,6 +6770,81 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let _ = st.text_edit_spans.insert(key.clone(), move copied)
         })
     }
+    fn tooltip_context() -> Option<TooltipContext> {
+        std.sync.Shared.with_mutex<SimState, Option<TooltipContext>>(s, |mut st: SimState| -> Option<TooltipContext> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return .None }
+            st.tooltip.active_ctx
+        })
+    }
+    fn tooltip_suppress(mask: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_tooltip_suppress_locked(mut st, mask)
+        })
+    }
+    fn tooltip_add_line(text: str, rgba: u32, flags: u8) -> bool {
+        let t: str = text.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_tooltip_add_line_locked(mut st, t, rgba, flags)
+        })
+    }
+    fn tooltip_add_component(width: u16, height: u16, cmds: [u8]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim_tooltip_add_component_locked(mut st, width, height, cmds)
+        })
+    }
+    fn tooltip_set_name(text: str, rgba: u32, flags: u8) -> bool {
+        let t: str = text.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_tooltip_set_name_locked(mut st, t, rgba, flags)
+        })
+    }
+    fn tooltip_placed_rect(slot_tag: u32) -> Option<TooltipPlacement> {
+        std.sync.Shared.with_mutex<SimState, Option<TooltipPlacement>>(s, |mut st: SimState| -> Option<TooltipPlacement> {
+            sim_tooltip_placed_rect_locked(st, slot_tag)
+        })
+    }
+    fn tooltip_lock_slot(container_id: i32, slot_index: i32, anchor_x: i32, anchor_y: i32, use_slot_rect: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_tooltip_lock_slot_locked(mut st, container_id, slot_index, anchor_x, anchor_y, use_slot_rect)
+        })
+    }
+    fn item_tooltip_lines(item_hash: u64, meta_id: u32, mut out: [u8]) -> i64 {
+        let cap: u64 = if out.len() < TOOLTIP_MAX_QUERY_BYTES { out.len() } else { TOOLTIP_MAX_QUERY_BYTES }
+        if cap <= 256u64 {
+            let (tmp, rc): ([u8; 256], i64) = std.sync.Shared.with_mutex<SimState, ([u8; 256], i64)>(
+                s,
+                |mut st: SimState| -> ([u8; 256], i64) {
+                    let buf: [u8; 256] = [0u8; 256]
+                    let n: i64 = sim_item_tooltip_lines_locked(st, item_hash, meta_id, mut buf[0u64..cap])
+                    (buf, n)
+                },
+            )
+            if rc >= 0i64 && cap > 0u64 {
+                let ncopy: u64 = if rc.to_u64() < cap { rc.to_u64() } else { cap }
+                let _: u64 = copy_bytes_into(tmp[0u64..ncopy], mut out[0u64..ncopy])
+            }
+            return rc
+        }
+        let (tmp, rc): (Vec<u8>, i64) = std.sync.Shared.with_mutex<SimState, (Vec<u8>, i64)>(
+            s,
+            |mut st: SimState| -> (Vec<u8>, i64) {
+                let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+                let n: i64 = sim_item_tooltip_lines_locked(st, item_hash, meta_id, mut buf.view_of_mut())
+                (buf, n)
+            },
+        )
+        if rc >= 0i64 {
+            let ncopy: u64 = if rc.to_u64() < cap { rc.to_u64() } else { cap }
+            let tv: [u8] = tmp.view_of()
+            let _: u64 = copy_bytes_into(tv[0u64..ncopy], mut out[0u64..ncopy])
+        }
+        rc
+    }
+    fn tooltip_show_item(item_hash: u64, meta_id: u32, count: u32, x: i32, y: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_tooltip_show_item_locked(mut st, item_hash, meta_id, count, x, y)
+        })
+    }
     fn close_screen(_player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.gui_screen_open = false
@@ -7133,6 +7208,21 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
         }
         total.to_u32()
+    }
+    fn item_stack_click_context() -> Option<ItemStackClickContext> {
+        std.sync.Shared.with_mutex<SimState, Option<ItemStackClickContext>>(s, |mut st: SimState| -> Option<ItemStackClickContext> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return .None }
+            st.tooltip.stack_click_ctx
+        })
+    }
+    fn item_stack_click_set_result(self_item_hash: u64, self_meta_id: u32, self_count: u32, other_item_hash: u64, other_meta_id: u32, other_count: u32) -> bool {
+        let r: ItemStackClickResult = ItemStackClickResult {
+            self_item_hash: self_item_hash, self_meta_id: self_meta_id, self_count: self_count,
+            other_item_hash: other_item_hash, other_meta_id: other_meta_id, other_count: other_count,
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_item_stack_click_set_result_locked(mut st, r)
+        })
     }
 
     // --- 9: Save ---

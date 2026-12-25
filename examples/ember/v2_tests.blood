@@ -3380,6 +3380,8 @@ priv layer V2tGatedCloseWorldWrite(
     fn container_publish_slot(dim: i32, x: i32, y: i32, z: i32, spec: marrow.PublishedSlotSpec) -> marrow.PublishedSlotResult { provide { marrow.SimHost(s) } { marrow.WorldWrite.container_publish_slot(dim, x, y, z, spec) } }
     fn container_unpublish(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.container_unpublish(dim, x, y, z, slot) } }
     fn container_drain_deltas(mut out: [marrow.PublishedSlotDelta]) -> u32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.container_drain_deltas(mut out) } }
+    fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> { provide { marrow.SimHost(s) } { marrow.WorldWrite.item_stack_click_context() } }
+    fn item_stack_click_set_result(self_item_hash: u64, self_meta_id: u32, self_count: u32, other_item_hash: u64, other_meta_id: u32, other_count: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.item_stack_click_set_result(self_item_hash, self_meta_id, self_count, other_item_hash, other_meta_id, other_count) } }
 }
 
 priv fn v2t_forge_interact_event(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> marrow.EventContext {

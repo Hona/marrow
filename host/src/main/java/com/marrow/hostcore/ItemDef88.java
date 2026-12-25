@@ -130,6 +130,8 @@ public final class ItemDef88 {
     public static final int ITEM_USE_FIRST = 1 << 8;
     /** Attaches {@code DataComponents.TOOL} with {@code canDestroyBlocksInCreative = false}. */
     public static final int ITEM_NO_CREATIVE_BREAK = 1 << 9;
+    /** Item cannot be placed inside vanilla container items when its {@code DataComponentPatch} is non-empty. */
+    public static final int ITEM_NO_CONTAINER_WHEN_META = 1 << 10;
 
     private static final int MAX_ITEMS = 1_000_000;
 

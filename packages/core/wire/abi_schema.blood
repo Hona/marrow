@@ -1375,6 +1375,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
     match as_expect_hook(schema, "HOOK_HUD_PHASE", HOOK_HUD_PHASE) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_XP_ORB", HOOK_XP_ORB) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_BLOCK_ATTACK", HOOK_BLOCK_ATTACK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_ITEM_TOOLTIP", HOOK_ITEM_TOOLTIP) { .Err(e) => return .Err(e), .Ok(()) => {} }
 
     // All 23 existing EV_* discriminants.
     match as_expect_event(schema, "EV_KEY", EV_KEY) { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -2053,6 +2054,7 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 47u8, "HOOK_HUD_PHASE", "", "on_hud_phase", .Client, ABI_CAP_HUD, .Wired, "Client hook fired at vanilla HUD and debug-overlay extraction phases to draw inside GuiGraphicsExtractor strata.")
     as_push_h(mut h, 48u8, "HOOK_XP_ORB", "", "on_xp_orb", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired on ExperienceOrb spawn-merge, merge, player pickup, tracking start, and tracking end; set OUT_CANCEL_EVENT to veto.")
     as_push_h(mut h, 49u8, "HOOK_BLOCK_ATTACK", "", "on_block_attack", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired on left-click block (START_DESTROY_BLOCK); set OUT_CANCEL_EVENT to veto.")
+    as_push_h(mut h, 50u8, "HOOK_ITEM_TOOLTIP", "", "on_item_tooltip", .Client, ABI_CAP_HUD, .Wired, "Client hook fired when building a visible vanilla item tooltip or resolving a dynamic Marrow item name.")
     h
 }
 

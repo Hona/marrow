@@ -684,7 +684,7 @@ public final class HostCoreRuntime {
     public static final long QUERY_ABI_SCHEMA_HASH = 13L;
 
     /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
-    public static final long COMPILED_ABI_SCHEMA_HASH = 0x515D98B858FDC86DL;
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0xDB550342981E9415L;
 
     /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
     public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;
@@ -1090,6 +1090,7 @@ public final class HostCoreRuntime {
     private final ThreadLocal<int[]> clientCommandGuard = ThreadLocal.withInitial(() -> new int[1]);
     private final RetainedRegion screenMouseRegion = new RetainedRegion(CFG_SCREEN_MOUSE_REGION, "SCREEN_MOUSE");
     private final ThreadLocal<int[]> screenMouseGuard = ThreadLocal.withInitial(() -> new int[1]);
+    private final ThreadLocal<int[]> itemTooltipGuard = ThreadLocal.withInitial(() -> new int[1]);
     private final byte[] screenMouseScratch = new byte[SCREEN_MOUSE_MAILBOX_BYTES];
     private final RetainedRegion hudStateRegion = new RetainedRegion(CFG_HUD_STATE_REGION, "HUD_STATE");
     private final RetainedRegion hudPhaseRegion = new RetainedRegion(CFG_HUD_PHASE_REGION, "HUD_PHASE");
@@ -1560,8 +1561,13 @@ public final class HostCoreRuntime {
     public static final int EV_FLAG_ITEM_USE_TICK = 1 << 8;
     /** {@code EventContext.flags} bit 9 marking a release-using {@link HostAbi#HOOK_ITEM_ACTION}. */
     public static final int EV_FLAG_ITEM_RELEASE_USE = 1 << 9;
+    /** {@code EventContext.flags} bit 11 marking an {@code overrideOtherStackedOnMe} {@link HostAbi#HOOK_ITEM_ACTION}. */
+    public static final int EV_FLAG_ITEM_STACK_ON_ME = 1 << 11;
+    /** {@code EventContext.flags} bit 12 marking an {@code overrideStackedOnOther} {@link HostAbi#HOOK_ITEM_ACTION}. */
+    public static final int EV_FLAG_ITEM_STACK_ON_OTHER = 1 << 12;
     private static final int EV_FLAG_ITEM_USE_MASK =
-        EV_FLAG_ITEM_FINISH_USE | EV_FLAG_ITEM_USE_TICK | EV_FLAG_ITEM_RELEASE_USE;
+        EV_FLAG_ITEM_FINISH_USE | EV_FLAG_ITEM_USE_TICK | EV_FLAG_ITEM_RELEASE_USE
+            | EV_FLAG_ITEM_STACK_ON_ME | EV_FLAG_ITEM_STACK_ON_OTHER;
     private volatile HostQueryCodec.Handler hostQueryHandler;
     private volatile boolean hostQueryPublished;
     /** EventRecord.mods bit 5 (after face:3 | hand:1 | sneaking:1) for creative-mode EV_BLOCK_BREAK. */
@@ -7999,6 +8005,55 @@ public final class HostCoreRuntime {
         }
         drainServerCommandsForActor(playerEntityId);
         return (out & (HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT)) != 0;
+    }
+
+    /**
+     * Dispatches client-only {@link HostAbi#HOOK_ITEM_TOOLTIP} with {@code (itemHash, count, metaId)}
+     * in {@code HF_HELD_STACK} and {@code flags} in {@code HF_INTERACT_FLAGS}, saving and restoring
+     * prior frame values. Skips on dedicated servers, when unsubscribed, or on same-thread re-entry.
+     */
+    public int dispatchItemTooltip(long itemHash, int count, int metaId, int flags) {
+        if (shutdownDone || dedicatedServer || !initialized || itemHash == 0L
+            || (activeHooksMask & HostAbi.HOOK_ITEM_TOOLTIP) == 0L) {
+            return 0;
+        }
+        int[] depth = itemTooltipGuard.get();
+        if (depth[0] > 0) {
+            return 0;
+        }
+        depth[0]++;
+        try {
+            synchronized (eventContextLock) {
+                OffHeapRegion frame = this.hostFrame;
+                if (shutdownDone || !initialized || frame == null
+                    || (activeHooksMask & HostAbi.HOOK_ITEM_TOOLTIP) == 0L) {
+                    return 0;
+                }
+                int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+                int prevFlags = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+                long prevHeldHash = frame.getLong(HostAbi.HF_HELD_STACK);
+                int prevHeldCount = frame.getInt(HostAbi.HF_HELD_STACK + 8L);
+                int prevHeldMeta = frame.getInt(HostAbi.HF_HELD_STACK + 12L);
+                try {
+                    if (clientDimensionSet) {
+                        frame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
+                    }
+                    frame.putInt(HostAbi.HF_INTERACT_FLAGS, flags & HostQueryCodec.TT_FLAG_MASK);
+                    frame.putLong(HostAbi.HF_HELD_STACK, itemHash);
+                    frame.putInt(HostAbi.HF_HELD_STACK + 8L, Math.max(0, count));
+                    frame.putInt(HostAbi.HF_HELD_STACK + 12L, metaId);
+                    return dispatchIfActive(HostAbi.HOOK_ITEM_TOOLTIP);
+                } finally {
+                    frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+                    frame.putInt(HostAbi.HF_INTERACT_FLAGS, prevFlags);
+                    frame.putLong(HostAbi.HF_HELD_STACK, prevHeldHash);
+                    frame.putInt(HostAbi.HF_HELD_STACK + 8L, prevHeldCount);
+                    frame.putInt(HostAbi.HF_HELD_STACK + 12L, prevHeldMeta);
+                }
+            }
+        } finally {
+            depth[0]--;
+        }
     }
 
     /** Installs or clears the synchronous host-query handler for native item/tooltip queries. */

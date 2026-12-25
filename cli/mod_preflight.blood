@@ -858,6 +858,21 @@ test "cli_mod_preflight_hook_caps_and_examples" {
         mpf_write_case(d_hp_ok, ".Hud", ".HudPhase", "namespace demo\npub fn on_hud_phase() needs { marrow.Core, marrow.Ui } {}\n")
         assert check_mod_dir_manifest_hooks(d_hp_ok) is .Ok
 
+        // 9e. .ItemTooltip requires .Hud and rejects missing gate; passes with .Hud and on_item_tooltip().
+        let d_it_miss: str = pjoin(base, "missing-item-tooltip-gate")
+        mpf_write_case(d_it_miss, "", ".ItemTooltip", "namespace demo\npub fn on_item_tooltip() needs { marrow.Core } {}\n")
+        match check_mod_dir_manifest_hooks(d_it_miss) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("marrow.blood")
+                assert error.contains(".ItemTooltip")
+                assert error.contains(".Hud")
+            },
+        }
+        let d_it_ok: str = pjoin(base, "item-tooltip-ok")
+        mpf_write_case(d_it_ok, ".Hud", ".ItemTooltip", "namespace demo\npub fn on_item_tooltip() needs { marrow.Core, marrow.Ui } {}\n")
+        assert check_mod_dir_manifest_hooks(d_it_ok) is .Ok
+
         // 9c. has_jobs: true validates on_job presence, 2-arg arity, and JobCtx-only needs.
         let d_j_miss: str = pjoin(base, "jobs-missing")
         mpf_write_case(d_j_miss, "", "", "namespace demo\npub fn helper() {}\n")

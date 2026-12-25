@@ -1061,7 +1061,7 @@ public final class InputDpiSyncTest {
         eq(HostAbi.CMD_INPUT_WRITE_OFF_DELTA_YAW, 8, "CMD_INPUT_WRITE_OFF_DELTA_YAW");
         eq(HostAbi.CMD_INPUT_WRITE_OFF_DELTA_PITCH, 12, "CMD_INPUT_WRITE_OFF_DELTA_PITCH");
         eq(HostAbi.cmdMinPayloadBytes(HostAbi.CMD_INPUT_WRITE), 16, "cmdMinPayloadBytes(CMD_INPUT_WRITE)");
-        eq(HostAbi.ABI_SCHEMA_HASH, 0x515D98B858FDC86DL, "ABI_SCHEMA_HASH preserved");
+        eq(HostAbi.ABI_SCHEMA_HASH, 0xDB550342981E9415L, "ABI_SCHEMA_HASH preserved");
     }
 
     private static void testCreativeStateJsonAndDriverWiring() throws IOException {

@@ -2593,6 +2593,8 @@ priv fn rt_event_from_frame(
             | marrow.EV_FLAG_ITEM_FINISH_USE
             | marrow.EV_FLAG_ITEM_USE_TICK
             | marrow.EV_FLAG_ITEM_RELEASE_USE
+            | marrow.EV_FLAG_ITEM_STACK_ON_ME
+            | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
         let is_block_item_action: bool = hook_bit == wire.HOOK_ITEM_ACTION
             && (ctx.flags & item_use_sub) == 0u32
             && ctx.face != 255u8
@@ -2643,6 +2645,14 @@ priv fn rt_event_from_frame(
         ctx.z = if cz >= -134_217_728i32 && cz <= 134_217_727i32 { cz * 16i32 } else { 0i32 }
     } else if hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || hook_bit == wire.HOOK_HUD_PHASE {
         ctx.flags = 0u32
+        ctx.hand = 0u8
+        ctx.block_state_id = 0u32
+    } else if hook_bit == wire.HOOK_ITEM_TOOLTIP {
+        if frame_bytes.len() >= wire.HF_HELD_STACK + 16u64 {
+            ctx.item_hash = wire.get_u64_le(frame_bytes, wire.HF_HELD_STACK)
+            ctx.meta_id = wire.get_u32_le(frame_bytes, wire.HF_HELD_STACK + 12u64)
+        }
+        ctx.flags = wire.get_u32_le(frame_bytes, wire.HF_INTERACT_FLAGS)
         ctx.hand = 0u8
         ctx.block_state_id = 0u32
     } else if hook_bit == wire.HOOK_EFFECT_TICK {
@@ -2924,7 +2934,7 @@ priv fn rt_server_domain_in_command_exec() -> bool needs { RtC } {
 
 priv fn rt_hide_status_len_for_hook(hook_bit: u64, frame_addr: u64) -> u32 needs { sys.SysC, RtC } {
     // HOOK_CLIENT_COMMAND and HOOK_SCREEN_MOUSE read their own off-heap mailboxes and never touch HF_STATUS_LEN.
-    if hook_bit == wire.HOOK_COMMAND_EXEC || hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || hook_bit == wire.HOOK_HUD_PHASE || frame_addr == 0u64 {
+    if hook_bit == wire.HOOK_COMMAND_EXEC || hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || hook_bit == wire.HOOK_HUD_PHASE || hook_bit == wire.HOOK_ITEM_TOOLTIP || frame_addr == 0u64 {
         return 0u32
     }
     // Never zero HF_STATUS_LEN from a concurrent client hook while the server domain is inside
@@ -6684,6 +6694,8 @@ priv fn dispatch_dynamic_mods_mode(
             if trapped {
                 if hook_bit == wire.HOOK_SCREEN_MOUSE {
                     rt_menu_actions_drop_slot_boxed(slot_u)
+                } else if hook_bit == wire.HOOK_ITEM_ACTION {
+                    rt_clear_stack_click_on_trap()
                 }
                 let mid: str = resolve_dynamic_mod_label(core, slot_u)
                 let msg: str = cbuf_to_str(trap_buf)
@@ -7215,6 +7227,8 @@ priv fn rt_dyn_finish_slot_boxed(
     if trapped {
         if hook_bit == wire.HOOK_SCREEN_MOUSE {
             rt_menu_actions_drop_slot_boxed(slot_u)
+        } else if hook_bit == wire.HOOK_ITEM_ACTION {
+            rt_clear_stack_click_on_trap()
         }
         let mid: str = resolve_dynamic_mod_label(core_sl[0u64], slot_u)
         let msg: str = cbuf_to_str(trap_buf)
@@ -12607,6 +12621,37 @@ priv fn rt_dispatch_boxed(
         }
         if want_flush {
             rt_end_hud_phase()
+            let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+            out_flags = out_flags | flush_bridge_outputs(mut core_sl[0u64], frame_addr)
+            rt_box_put<RuntimeCore>(ch, move core_bx)
+        }
+        dyn_dispatched = true
+    } else if hook_bit == wire.HOOK_ITEM_TOOLTIP {
+        let want_dyn: bool = {
+            let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move core_bx)
+            let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+            if ((core_sl[0u64].host_flags | live_flags) & wire.HOST_FLAG_SERVER) == 0u32 {
+                if has_subscribed_dyn_mods_with(core_sl[0u64], hook_bit) {
+                    let frame_player: u64 = wire.get_u64_le(core_sl[0u64].frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+                    let ev_ctx: marrow.EventContext = rt_event_from_frame(core_sl[0u64].frame.bytes, hook_bit, frame_player)
+                    sync_bridge_from_core(mut core_sl[0u64], false, false, frame_addr)
+                    rt_set_bridge_current_event(ev_ctx)
+                    rt_set_in_item_tooltip(true)
+                    true
+                } else {
+                    rt_set_in_item_tooltip(false)
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        if want_dyn {
+            out_flags = out_flags | rt_dispatch_dyn_boxed(ch, domain, frame_addr, hook_bit, false)
+            rt_set_in_item_tooltip(false)
+            rt_set_bridge_current_event(marrow.event_context_empty())
             let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
             let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
             out_flags = out_flags | flush_bridge_outputs(mut core_sl[0u64], frame_addr)

@@ -4341,6 +4341,20 @@ priv fn loader_fill_event_from_frame(
         ev.block_state_id = 0u32
         return ev
     }
+    if hook_id == loader_hook_bit_id(wire.HOOK_ITEM_TOOLTIP) {
+        let ent: u64 = if bridge_player_entity != 0u64 {
+            bridge_player_entity
+        } else {
+            raw_read_u64(frame_addr + wire.HF_LOCAL_PLAYER_ENTITY)
+        }
+        ev.player_id = (ent & BMOD_U32_MAX_U64).to_u32()
+        ev.item_hash = raw_read_u64(frame_addr + wire.HF_HELD_STACK)
+        ev.meta_id = raw_read_u32(frame_addr + wire.HF_HELD_STACK + 12u64)
+        ev.flags = raw_read_u32(frame_addr + wire.HF_INTERACT_FLAGS)
+        ev.hand = 0u8
+        ev.block_state_id = 0u32
+        return ev
+    }
     if ev.flags == 0u32 {
         ev.flags = raw_read_u32(frame_addr + wire.HF_INTERACT_FLAGS)
     }
@@ -8217,6 +8231,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_block_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WW_COMPARATOR_SET && op <= marrow.OP_WW_CONTAINER_DRAIN_DELTAS {
         svc_ww_container_ops(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WW_ITEM_STACK_CLICK_CONTEXT || op == marrow.OP_WW_ITEM_STACK_CLICK_SET_RESULT {
+        svc_ww_stack_click(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8606,6 +8622,7 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_ADD_CLIENT_MESSAGE
             || op == marrow.OP_UI_HOVERED_TOOLTIP
             || op == marrow.OP_UI_ADD_TOOLTIP_LINE
+            || (op >= marrow.OP_UI_TOOLTIP_CONTEXT && op <= marrow.OP_UI_TOOLTIP_SHOW_ITEM)
         {
             if bh == 0u64 {
                 return abi_vtable.SVC_ERR_UNSUPPORTED
@@ -8655,6 +8672,8 @@ priv fn svc_dispatch_decoded(
                 || op == marrow.OP_UI_COMPONENT_INTERN_CLIENT
             {
                 svc_ui_item_comp(bh, op, in_bytes, out_ptr, out_cap)
+            } else if op >= marrow.OP_UI_TOOLTIP_CONTEXT && op <= marrow.OP_UI_TOOLTIP_SHOW_ITEM {
+                svc_ui_tooltip(bh, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_OPEN_LOCAL_SCREEN {
                 if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
                 if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }

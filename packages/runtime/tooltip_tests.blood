@@ -1,0 +1,109 @@
+namespace runtime
+
+test "tooltip_and_stack_click_vtable_gates_and_bounds" {
+    provide { sys.SysC, RtC, std.sys.Host } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let slot_ok: u32 = 242u32
+        let slot_no: u32 = 243u32
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_WORLD_WRITE
+        RtC.mrt_slot_caps_set(slot_ok, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+
+        let in_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        assert in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let prev_fn: u64 = sys.SysC.msys_host_query_get_fn()
+        sys.SysC.msys_host_query_set_fn(0u64)
+        defer sys.SysC.msys_host_query_set_fn(prev_fn)
+
+        // Missing capability is denied for all 9 Ui tooltip ops and 2 WorldWrite stack-click ops.
+        let op: u32 = marrow.OP_UI_TOOLTIP_CONTEXT
+        while op <= marrow.OP_UI_TOOLTIP_SHOW_ITEM {
+            assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_no, op, in_addr, 0u32, out_addr, 128u32) == abi_vtable.SVC_ERR_DENIED
+            op += 1u32
+        }
+        assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot_no, marrow.OP_WW_ITEM_STACK_CLICK_CONTEXT, in_addr, 0u32, out_addr, 128u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot_no, marrow.OP_WW_ITEM_STACK_CLICK_SET_RESULT, in_addr, 32u32, out_addr, 128u32) == abi_vtable.SVC_ERR_DENIED
+
+        // Server hook denies all client-only Ui tooltip ops.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].frame_addr = 0u64
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].in_item_tooltip = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        op = marrow.OP_UI_TOOLTIP_CONTEXT
+        while op <= marrow.OP_UI_TOOLTIP_SHOW_ITEM {
+            assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, op, in_addr, 0u32, out_addr, 128u32) == abi_vtable.SVC_ERR_DENIED
+            op += 1u32
+        }
+
+        // Client hook: bad args, too-small output, and clean empty/false replies without host query fn.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+            b_sl[0u64].in_item_tooltip = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, marrow.OP_UI_TOOLTIP_CONTEXT, in_addr, 4u32, out_addr, 128u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, marrow.OP_UI_TOOLTIP_CONTEXT, in_addr, 0u32, out_addr, 16u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, marrow.OP_UI_TOOLTIP_CONTEXT, in_addr, 0u32, out_addr, 64u32) == 1i32
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, marrow.OP_UI_TOOLTIP_SUPPRESS, in_addr, 4u32, out_addr, 1u32) == 1i32
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, marrow.OP_UI_TOOLTIP_ADD_LINE, in_addr, 3u32, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, marrow.OP_UI_TOOLTIP_ADD_COMPONENT, in_addr, 8u32, out_addr, 4u32) == 4i32
+        assert raw_read_u32(out_addr) == 0u32
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, marrow.OP_UI_TOOLTIP_PLACED_RECT, in_addr, 4u32, out_addr, 33u32) == 1i32
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, marrow.OP_UI_TOOLTIP_LOCK_SLOT, in_addr, 20u32, out_addr, 1u32) == 1i32
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, marrow.OP_UI_ITEM_TOOLTIP_LINES, in_addr, 16u32, out_addr, 64u32) == 4i32
+        assert raw_read_u32(out_addr) == 0xFFFF_FFFFu32
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot_ok, marrow.OP_UI_TOOLTIP_SHOW_ITEM, in_addr, 24u32, out_addr, 1u32) == 1i32
+
+        // Live-world client hook denies server-only stack-click ops.
+        let fake_frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert fake_frame != 0u64
+        defer RtC.mrt_free(fake_frame)
+        let prev_sim: bool = false
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            prev_sim = b_sl[0u64].is_headless_sim
+            b_sl[0u64].is_headless_sim = false
+            b_sl[0u64].frame_addr = fake_frame
+            b_sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot_ok, marrow.OP_WW_ITEM_STACK_CLICK_CONTEXT, in_addr, 0u32, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot_ok, marrow.OP_WW_ITEM_STACK_CLICK_SET_RESULT, in_addr, 32u32, out_addr, 4u32) == abi_vtable.SVC_ERR_DENIED
+
+        // Live-world server hook accepts valid shapes and rejects bad args.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot_ok, marrow.OP_WW_ITEM_STACK_CLICK_CONTEXT, in_addr, 0u32, out_addr, 49u32) == 1i32
+        assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot_ok, marrow.OP_WW_ITEM_STACK_CLICK_SET_RESULT, in_addr, 16u32, out_addr, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot_ok, marrow.OP_WW_ITEM_STACK_CLICK_SET_RESULT, in_addr, 32u32, out_addr, 4u32) == 1i32
+
+        // Restore bridge state.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_headless_sim = prev_sim
+            b_sl[0u64].frame_addr = 0u64
+            b_sl[0u64].is_server_hook = false
+            b_sl[0u64].in_item_tooltip = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        RtC.mrt_slot_caps_set(slot_ok, 0u64, 0u32)
+        RtC.mrt_slot_caps_set(slot_no, 0u64, 0u32)
+    }
+}

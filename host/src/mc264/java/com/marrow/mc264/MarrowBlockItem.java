@@ -7,13 +7,17 @@ import com.marrow.hostcore.ItemDisplay;
 import com.marrow.hostcore.Xxh64;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.SlotAccess;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.ClickAction;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -111,6 +115,37 @@ public class MarrowBlockItem extends BlockItem {
     @Override
     public boolean canFitInsideContainerItems() {
         return canNestInContainers;
+    }
+
+    @Override
+    public Component getName(ItemStack stack) {
+        Component dyn = Mc264ItemComponents.resolveDynamicName(runtime, stack, itemHash());
+        return dyn != null ? dyn : super.getName(stack);
+    }
+
+    @Override
+    public boolean overrideOtherStackedOnMe(
+        ItemStack self,
+        ItemStack other,
+        Slot slot,
+        ClickAction action,
+        Player player,
+        SlotAccess carriedAccess
+    ) {
+        return Mc264ItemComponents.dispatchStackClick(
+            runtime, self, other, slot, action, player, carriedAccess, itemHash(), true);
+    }
+
+    @Override
+    public boolean overrideStackedOnOther(
+        ItemStack self,
+        Slot slot,
+        ClickAction action,
+        Player player
+    ) {
+        ItemStack other = slot != null ? slot.getItem() : ItemStack.EMPTY;
+        return Mc264ItemComponents.dispatchStackClick(
+            runtime, self, other, slot, action, player, null, itemHash(), false);
     }
 
     @Override

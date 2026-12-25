@@ -1,0 +1,1530 @@
+namespace marrow
+
+// Unified vanilla item tooltip hook (`HOOK_ITEM_TOOLTIP`, bit 50), dynamic item
+// display-name override, embedded `ClientTooltipComponent` replay command
+// stream, tooltip slot locking, arbitrary `(item_hash, meta_id)` tooltip-line
+// queries, and server-authoritative bundle-style slot stacking on
+// `HOOK_ITEM_ACTION` (`EV_FLAG_ITEM_STACK_ON_ME` / `EV_FLAG_ITEM_STACK_ON_OTHER`).
+
+// ---------------------------------------------------------------------------
+// Tooltip constants and limits
+// ---------------------------------------------------------------------------
+
+/// `TooltipContext.kind`: building or extracting a visible vanilla item tooltip.
+pub const TOOLTIP_KIND_LINES: u8 = 0u8
+/// `TooltipContext.kind`: resolving a dynamic display name for a Marrow item (`Item.getName`).
+pub const TOOLTIP_KIND_NAME: u8 = 1u8
+
+/// `TooltipContext.flags` bit 0: Shift is held on the client.
+pub const TOOLTIP_FLAG_SHIFT: u32 = 1u32 << 0u32
+/// `TooltipContext.flags` bit 1: Control is held on the client.
+pub const TOOLTIP_FLAG_CTRL: u32 = 1u32 << 1u32
+/// `TooltipContext.flags` bit 2: Alt is held on the client.
+pub const TOOLTIP_FLAG_ALT: u32 = 1u32 << 2u32
+/// `TooltipContext.flags` bit 3: `TooltipFlag.isAdvanced()` (`F3+H`) is enabled.
+pub const TOOLTIP_FLAG_ADVANCED: u32 = 1u32 << 3u32
+/// `TooltipContext.flags` bit 4: `TooltipFlag.isCreative()` is set.
+pub const TOOLTIP_FLAG_CREATIVE: u32 = 1u32 << 4u32
+/// `TooltipContext.flags` bit 5: stack's `minecraft:tooltip_display` has `hide_tooltip = true`.
+pub const TOOLTIP_FLAG_HIDE_TOOLTIP: u32 = 1u32 << 5u32
+/// `TooltipContext.flags` bit 6: tooltip originated from a container `SlotWidget`.
+pub const TOOLTIP_FLAG_FROM_SLOT_WIDGET: u32 = 1u32 << 6u32
+/// `TooltipContext.flags` bit 7: tooltip was triggered by keyboard focus rather than mouse hover.
+pub const TOOLTIP_FLAG_KEYBOARD_FOCUS: u32 = 1u32 << 7u32
+/// `TooltipContext.flags` bit 8: tooltip is pinned by `Ui.tooltip_lock_slot`.
+pub const TOOLTIP_FLAG_LOCKED: u32 = 1u32 << 8u32
+/// `TooltipContext.flags` bit 9: tooltip was requested by `Ui.tooltip_show_item`.
+pub const TOOLTIP_FLAG_SHOW_ITEM: u32 = 1u32 << 9u32
+/// Bitmask of all defined `TOOLTIP_FLAG_*` bits.
+pub const TOOLTIP_FLAG_MASK: u32 = 0x03FFu32
+
+/// `Ui.tooltip_suppress` bit 0: hide vanilla `minecraft:container` lines (`ItemContainerContents`).
+pub const TOOLTIP_SUPPRESS_CONTAINER: u32 = 1u32 << 0u32
+/// `Ui.tooltip_suppress` bit 1: hide vanilla `minecraft:lore` lines (`ItemLore`).
+pub const TOOLTIP_SUPPRESS_LORE: u32 = 1u32 << 1u32
+/// `Ui.tooltip_suppress` bit 2: hide vanilla `ItemStack.getTooltipImage()` (for example bundle preview).
+pub const TOOLTIP_SUPPRESS_IMAGE: u32 = 1u32 << 2u32
+/// `Ui.tooltip_suppress` bit 3: suppress the entire vanilla item tooltip for this stack.
+pub const TOOLTIP_SUPPRESS_ALL: u32 = 1u32 << 3u32
+/// `Ui.tooltip_suppress` bit 4: hide vanilla `minecraft:container_loot` (`"???????"`) line.
+pub const TOOLTIP_SUPPRESS_CONTAINER_LOOT: u32 = 1u32 << 4u32
+/// Bitmask of all defined `TOOLTIP_SUPPRESS_*` bits.
+pub const TOOLTIP_SUPPRESS_MASK: u32 = 0x001Fu32
+
+/// Line/name style flag bit 0: bold text.
+pub const TOOLTIP_STYLE_BOLD: u8 = 1u8 << 0u8
+/// Line/name style flag bit 1: italic text.
+pub const TOOLTIP_STYLE_ITALIC: u8 = 1u8 << 1u8
+/// Line/name style flag bit 2: underlined text.
+pub const TOOLTIP_STYLE_UNDERLINE: u8 = 1u8 << 2u8
+/// Line/name style flag bit 3: strikethrough text.
+pub const TOOLTIP_STYLE_STRIKETHROUGH: u8 = 1u8 << 3u8
+/// Line/name style flag bit 4: obfuscated text.
+pub const TOOLTIP_STYLE_OBFUSCATED: u8 = 1u8 << 4u8
+/// `Ui.tooltip_add_line` / `Ui.tooltip_set_name` flag bit 5: interpret `text` as a translation key.
+pub const TOOLTIP_STYLE_TRANSLATABLE: u8 = 1u8 << 5u8
+/// `Ui.tooltip_add_line` flag bit 6: insert immediately after the title line (index 1) instead of appending.
+pub const TOOLTIP_STYLE_AFTER_TITLE: u8 = 1u8 << 6u8
+/// Bitmask of all defined `TOOLTIP_STYLE_*` formatting bits.
+pub const TOOLTIP_STYLE_MASK: u8 = 0x1Fu8
+/// Bitmask of all defined `Ui.tooltip_add_line` flag bits.
+pub const TOOLTIP_HOOK_LINE_FLAG_MASK: u8 = 0x7Fu8
+/// Bitmask of all defined `Ui.tooltip_set_name` flag bits.
+pub const TOOLTIP_NAME_FLAG_MASK: u8 = 0x3Fu8
+
+/// `Ui.item_tooltip_lines` header flag bit 0: one or more trailing lines were omitted to fit bounds.
+pub const TOOLTIP_LINES_TRUNCATED: u16 = 1u16 << 0u16
+/// Error code returned by `Ui.item_tooltip_lines` when the item/meta is unknown, unavailable, or denied.
+pub const TOOLTIP_ERR_NOT_FOUND: i64 = -1i64
+
+/// Maximum mod-added lines per item tooltip (`64`).
+pub const TOOLTIP_HOOK_MAX_LINES: u32 = 64u32
+/// Maximum UTF-8 byte length of a single `Ui.tooltip_add_line` string (`512`).
+pub const TOOLTIP_HOOK_MAX_LINE_BYTES: u64 = 512u64
+/// Maximum combined UTF-8 bytes of all mod-added lines in one tooltip (`16384`).
+pub const TOOLTIP_MAX_TOTAL_LINE_BYTES: u64 = 16384u64
+/// Maximum UTF-8 byte length of a `Ui.tooltip_set_name` override (`256`).
+pub const TOOLTIP_MAX_NAME_BYTES: u64 = 256u64
+/// Maximum embedded `ClientTooltipComponent` blocks (including `(0, 0)` trackers) per tooltip (`16`).
+pub const TOOLTIP_MAX_COMPONENTS: u32 = 16u32
+/// Maximum width or height in GUI pixels of one embedded tooltip component (`1024`).
+pub const TOOLTIP_MAX_COMP_DIM: u16 = 1024u16
+/// Maximum replay commands inside one embedded tooltip component (`256`).
+pub const TOOLTIP_MAX_COMP_CMDS: u32 = 256u32
+/// Maximum encoded replay command bytes in one embedded tooltip component (`16384`).
+pub const TOOLTIP_MAX_COMP_BYTES: u64 = 16384u64
+/// Maximum combined encoded replay command bytes across all components in one tooltip (`65536`).
+pub const TOOLTIP_MAX_TOTAL_COMP_BYTES: u64 = 65536u64
+/// Maximum UTF-8 byte length of a texture or GUI-sprite `Identifier` in a tooltip command (`256`).
+pub const TOOLTIP_MAX_ID_BYTES: u64 = 256u64
+/// Maximum UTF-8 byte length of a custom item-count overlay label in `TOOLTIP_CMD_ITEM` (`64`).
+pub const TOOLTIP_MAX_ITEM_LABEL_BYTES: u64 = 64u64
+/// Maximum lines returned by `Ui.item_tooltip_lines` (`64`).
+pub const TOOLTIP_MAX_QUERY_LINES: u32 = 64u32
+/// Maximum encoded bytes returned by `Ui.item_tooltip_lines` (`16384`).
+pub const TOOLTIP_MAX_QUERY_BYTES: u64 = 16384u64
+/// Minimum allowed text scale in `TOOLTIP_CMD_TEXT` (`0.25`).
+pub const TOOLTIP_TEXT_SCALE_MIN: f32 = 0.25f32
+/// Maximum allowed text scale in `TOOLTIP_CMD_TEXT` (`4.0`).
+pub const TOOLTIP_TEXT_SCALE_MAX: f32 = 4.0f32
+
+/// Embedded tooltip replay command: solid filled rectangle (`13` bytes).
+pub const TOOLTIP_CMD_FILL: u8 = 1u8
+/// Embedded tooltip replay command: textured UV-region blit (`31 + id_len` bytes).
+pub const TOOLTIP_CMD_BLIT_TEX: u8 = 2u8
+/// Embedded tooltip replay command: GUI atlas sprite blit (`15 + id_len` bytes).
+pub const TOOLTIP_CMD_BLIT_SPRITE: u8 = 3u8
+/// Embedded tooltip replay command: rendered item stack icon (`24 + lbl_len` bytes).
+pub const TOOLTIP_CMD_ITEM: u8 = 4u8
+/// Embedded tooltip replay command: scaled styled text (`16 + txt_len` bytes).
+pub const TOOLTIP_CMD_TEXT: u8 = 5u8
+
+/// `TOOLTIP_CMD_ITEM` flag bit 0: draw durability/custom bar and count (or override label).
+pub const TOOLTIP_ITEM_DECORATIONS: u8 = 1u8 << 0u8
+/// Bitmask of all defined `TOOLTIP_CMD_ITEM` flags.
+pub const TOOLTIP_ITEM_FLAG_MASK: u8 = 0x01u8
+
+/// `TOOLTIP_CMD_TEXT` flag bit 0: draw a 1px drop shadow behind the text.
+pub const TOOLTIP_TEXT_SHADOW: u8 = 1u8 << 0u8
+/// `TOOLTIP_CMD_TEXT` flag bit 1: horizontally center text around `x`.
+pub const TOOLTIP_TEXT_CENTERED: u8 = 1u8 << 1u8
+/// `TOOLTIP_CMD_TEXT` flag bit 2: interpret text as a translation key.
+pub const TOOLTIP_TEXT_TRANSLATABLE: u8 = 1u8 << 2u8
+/// Bitmask of all defined `TOOLTIP_CMD_TEXT` flags.
+pub const TOOLTIP_TEXT_FLAG_MASK: u8 = 0x07u8
+
+/// Fixed little-endian wire size of `TooltipContext` (`56` bytes).
+pub const TOOLTIP_CONTEXT_WIRE_BYTES: u64 = 56u64
+/// Fixed little-endian wire size of `TooltipPlacement` (`32` bytes).
+pub const TOOLTIP_PLACEMENT_WIRE_BYTES: u64 = 32u64
+/// Fixed little-endian wire size of `Ui.tooltip_lock_slot` request (`20` bytes).
+pub const TOOLTIP_LOCK_REQ_WIRE_BYTES: u64 = 20u64
+/// Fixed little-endian wire size of `Ui.tooltip_show_item` request (`24` bytes).
+pub const TOOLTIP_SHOW_REQ_WIRE_BYTES: u64 = 24u64
+/// Fixed little-endian header size of `Ui.tooltip_add_line` / `Ui.tooltip_set_name` request (`8` bytes).
+pub const TOOLTIP_TEXT_REQ_HDR_BYTES: u64 = 8u64
+/// Fixed little-endian header size of `Ui.tooltip_add_component` request (`8` bytes).
+pub const TOOLTIP_COMP_REQ_HDR_BYTES: u64 = 8u64
+/// Fixed little-endian header size of an encoded `Ui.item_tooltip_lines` stream (`4` bytes).
+pub const TOOLTIP_LINES_HDR_BYTES: u64 = 4u64
+/// Fixed little-endian header size of one line record in `Ui.item_tooltip_lines` (`8` bytes).
+pub const TOOLTIP_LINE_REC_HDR_BYTES: u64 = 8u64
+
+// ---------------------------------------------------------------------------
+// Bundle-style slot-stacking constants (`HOOK_ITEM_ACTION`)
+// ---------------------------------------------------------------------------
+
+/// `ItemStackClickContext.kind`: cursor stack was clicked onto this Marrow item in a slot (`overrideOtherStackedOnMe`).
+pub const STACK_CLICK_ON_ME: u8 = 0u8
+/// `ItemStackClickContext.kind`: this carried Marrow item was clicked onto a slot (`overrideStackedOnOther`).
+pub const STACK_CLICK_ON_OTHER: u8 = 1u8
+
+/// `ItemStackClickContext.action`: primary (left) click (`ClickAction.PRIMARY`).
+pub const CLICK_ACTION_PRIMARY: u8 = 0u8
+/// `ItemStackClickContext.action`: secondary (right) click (`ClickAction.SECONDARY`).
+pub const CLICK_ACTION_SECONDARY: u8 = 1u8
+
+/// `ItemStackClickContext.flags` bit 0: `slot.allowModification(player)` is `true`.
+pub const STACK_CLICK_FLAG_ALLOW_MOD: u16 = 1u16 << 0u16
+/// `ItemStackClickContext.flags` bit 1: clicking player is in creative mode.
+pub const STACK_CLICK_FLAG_CREATIVE: u16 = 1u16 << 1u16
+/// `ItemStackClickContext.flags` bit 2: `self` lives in `slot` (`STACK_CLICK_ON_ME`); clear when `self` is carried.
+pub const STACK_CLICK_FLAG_SELF_IN_SLOT: u16 = 1u16 << 2u16
+/// Bitmask of all defined `STACK_CLICK_FLAG_*` bits.
+pub const STACK_CLICK_FLAG_MASK: u16 = 0x0007u16
+
+/// Fixed little-endian wire size of `ItemStackClickContext` (`48` bytes).
+pub const STACK_CLICK_CTX_WIRE_BYTES: u64 = 48u64
+/// Fixed little-endian wire size of `WorldWrite.item_stack_click_set_result` request (`32` bytes).
+pub const STACK_CLICK_RESULT_WIRE_BYTES: u64 = 32u64
+
+// ---------------------------------------------------------------------------
+// Public data structures
+// ---------------------------------------------------------------------------
+
+/// Active item tooltip or dynamic-name context returned by `Ui.tooltip_context()` during `HOOK_ITEM_TOOLTIP`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct TooltipContext {
+    /// Canonical `xxh64("ns:path", 0)` item registry key.
+    pub item_hash: u64
+    /// Lazily interned `MCP1` metadata ID (`0` when empty patch, `META_ID_INVALID` when invalid).
+    pub meta_id: u32
+    /// Stack count (`>= 1`).
+    pub count: u32
+    /// Bitmask of `TOOLTIP_FLAG_*` bits.
+    pub flags: u32
+    /// Open `AbstractContainerMenu.containerId`, or `-1` when not from a container slot.
+    pub container_id: i32
+    /// Zero-based `Slot.index` inside the open menu, or `-1` when not from a container slot.
+    pub slot_index: i32
+    /// `SlotWidget` left X in scaled GUI pixels (`0` when not from a slot).
+    pub slot_x: i32
+    /// `SlotWidget` top Y in scaled GUI pixels (`0` when not from a slot).
+    pub slot_y: i32
+    /// `SlotWidget` width in scaled GUI pixels (`0` when not from a slot).
+    pub slot_w: i32
+    /// `SlotWidget` height in scaled GUI pixels (`0` when not from a slot).
+    pub slot_h: i32
+    /// Active cursor X in scaled GUI pixels.
+    pub mouse_x: i32
+    /// Active cursor Y in scaled GUI pixels.
+    pub mouse_y: i32
+    /// Sub-event discriminant: `TOOLTIP_KIND_LINES` (`0`) or `TOOLTIP_KIND_NAME` (`1`).
+    pub kind: u8
+    /// Reserved alignment padding; always `0`.
+    pub pad0: u8
+    /// Reserved alignment padding; always `0`.
+    pub pad1: u16
+}
+
+/// Exact same-frame positioned vanilla tooltip content box and embedded component rectangle
+/// (scaled GUI pixels, matching `TooltipRenderUtil.extractTooltipBackground` and `ClientTooltipComponent.extractImage`).
+@repr(C)
+@derive(Copy, Eq)
+pub struct TooltipPlacement {
+    /// Positioned tooltip inner content left X.
+    pub tooltip_x: i32
+    /// Positioned tooltip inner content top Y.
+    pub tooltip_y: i32
+    /// Positioned tooltip inner content width (excluding vanilla's outer 3px padding and 1px frame).
+    pub tooltip_w: i32
+    /// Positioned tooltip inner content height (excluding vanilla's outer 3px padding and 1px frame).
+    pub tooltip_h: i32
+    /// Embedded component left X (equals `tooltip_x` for `slot_tag == 0` and `(0, 0)` trackers).
+    pub image_x: i32
+    /// Embedded component top Y (equals `tooltip_y` for `slot_tag == 0` and `(0, 0)` trackers).
+    pub image_y: i32
+    /// Embedded component width (`0` for `slot_tag == 0` and `(0, 0)` trackers).
+    pub image_w: i32
+    /// Embedded component height (`0` for `slot_tag == 0` and `(0, 0)` trackers).
+    pub image_h: i32
+}
+
+/// Server-side context for a bundle-style slot-stacking `HOOK_ITEM_ACTION`
+/// (`EV_FLAG_ITEM_STACK_ON_ME` or `EV_FLAG_ITEM_STACK_ON_OTHER`).
+@repr(C)
+@derive(Copy, Eq)
+pub struct ItemStackClickContext {
+    /// Canonical `xxh64("ns:path", 0)` of the Marrow item whose `override*` fired.
+    pub self_item_hash: u64
+    /// Interned `MCP1` `meta_id` of `self`.
+    pub self_meta_id: u32
+    /// Stack count of `self`.
+    pub self_count: u32
+    /// Canonical `xxh64("ns:path", 0)` of the other stack (`0` when empty).
+    pub other_item_hash: u64
+    /// Interned `MCP1` `meta_id` of `other` (`0` when empty).
+    pub other_meta_id: u32
+    /// Stack count of `other` (`0` when empty).
+    pub other_count: u32
+    /// Entity ID of the clicking server player.
+    pub player_id: u32
+    /// Open `AbstractContainerMenu.containerId`.
+    pub container_id: i32
+    /// Zero-based `Slot.index` in the open menu.
+    pub slot_index: i32
+    /// `STACK_CLICK_ON_ME` (`0`) or `STACK_CLICK_ON_OTHER` (`1`).
+    pub kind: u8
+    /// `CLICK_ACTION_PRIMARY` (`0`) or `CLICK_ACTION_SECONDARY` (`1`).
+    pub action: u8
+    /// Bitmask of `STACK_CLICK_FLAG_*` bits.
+    pub flags: u16
+}
+
+/// Updated `(self, other)` stacks staged by `WorldWrite.item_stack_click_set_result`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct ItemStackClickResult {
+    /// Replacement `self` item hash (`0` for empty).
+    pub self_item_hash: u64
+    /// Replacement `self` `meta_id` (`0` for empty patch).
+    pub self_meta_id: u32
+    /// Replacement `self` stack count (`0` for empty).
+    pub self_count: u32
+    /// Replacement `other` item hash (`0` for empty).
+    pub other_item_hash: u64
+    /// Replacement `other` `meta_id` (`0` for empty patch).
+    pub other_meta_id: u32
+    /// Replacement `other` stack count (`0` for empty).
+    pub other_count: u32
+}
+
+/// Zero-copy view of one decoded line inside a `Ui.item_tooltip_lines` buffer.
+@derive(Copy, Eq)
+pub struct TooltipLineSpan {
+    /// Primary packed `0xRRGGBBAA` line color (`0` when inherited/default).
+    pub rgba: u32
+    /// Bitmask of `TOOLTIP_STYLE_*` bits.
+    pub style_flags: u8
+    /// Byte offset of the UTF-8 line text inside the encoded buffer.
+    pub text_off: u64
+    /// Byte length of the UTF-8 line text inside the encoded buffer.
+    pub text_len: u64
+}
+
+/// Zero-copy decoded view of one command inside a `Ui.tooltip_add_component` command buffer.
+/// String payloads (texture/sprite ID, item count label, or text) are referenced via `(str_off, str_len)`.
+@derive(Copy, Eq)
+pub struct TooltipCmdView {
+    /// Command opcode (`TOOLTIP_CMD_*`).
+    pub op: u8
+    /// Command-specific flags (`TOOLTIP_ITEM_*` or `TOOLTIP_TEXT_*`).
+    pub flags: u8
+    /// Relative X offset in GUI pixels (`-32768..=32767`).
+    pub x: i32
+    /// Relative Y offset in GUI pixels (`-32768..=32767`).
+    pub y: i32
+    /// Destination width in GUI pixels (for fill/blit/sprite).
+    pub w: u16
+    /// Destination height in GUI pixels (for fill/blit/sprite).
+    pub h: u16
+    /// Source UV region width in texels (for `TOOLTIP_CMD_BLIT_TEX`).
+    pub src_w: u16
+    /// Source UV region height in texels (for `TOOLTIP_CMD_BLIT_TEX`).
+    pub src_h: u16
+    /// Full texture width in texels (for `TOOLTIP_CMD_BLIT_TEX`).
+    pub tex_w: u16
+    /// Full texture height in texels (for `TOOLTIP_CMD_BLIT_TEX`).
+    pub tex_h: u16
+    /// Source U coordinate in texels (for `TOOLTIP_CMD_BLIT_TEX`).
+    pub u: f32
+    /// Source V coordinate in texels (for `TOOLTIP_CMD_BLIT_TEX`).
+    pub v: f32
+    /// Text scale factor in `[0.25, 4.0]` (for `TOOLTIP_CMD_TEXT`).
+    pub scale: f32
+    /// Packed `0xRRGGBBAA` color or tint multiplier.
+    pub rgba: u32
+    /// Canonical item hash (for `TOOLTIP_CMD_ITEM`).
+    pub item_hash: u64
+    /// Interned `MCP1` `meta_id` (for `TOOLTIP_CMD_ITEM`).
+    pub meta_id: u32
+    /// Item stack count (for `TOOLTIP_CMD_ITEM`).
+    pub count: u32
+    /// Byte offset of the trailing UTF-8 payload inside the command buffer.
+    pub str_off: u64
+    /// Byte length of the trailing UTF-8 payload inside the command buffer.
+    pub str_len: u64
+}
+
+/// Returns a zeroed `TooltipContext` with `container_id = -1` and `slot_index = -1`.
+@budget(max_heap_allocs: 0)
+pub fn tooltip_context_empty() -> TooltipContext {
+    TooltipContext {
+        item_hash: 0u64,
+        meta_id: 0u32,
+        count: 0u32,
+        flags: 0u32,
+        container_id: -1i32,
+        slot_index: -1i32,
+        slot_x: 0i32,
+        slot_y: 0i32,
+        slot_w: 0i32,
+        slot_h: 0i32,
+        mouse_x: 0i32,
+        mouse_y: 0i32,
+        kind: TOOLTIP_KIND_LINES,
+        pad0: 0u8,
+        pad1: 0u16,
+    }
+}
+
+/// Returns a zeroed `TooltipPlacement`.
+@budget(max_heap_allocs: 0)
+pub fn tooltip_placement_empty() -> TooltipPlacement {
+    TooltipPlacement {
+        tooltip_x: 0i32,
+        tooltip_y: 0i32,
+        tooltip_w: 0i32,
+        tooltip_h: 0i32,
+        image_x: 0i32,
+        image_y: 0i32,
+        image_w: 0i32,
+        image_h: 0i32,
+    }
+}
+
+/// Returns a zeroed `ItemStackClickContext` with `container_id = -1` and `slot_index = -1`.
+@budget(max_heap_allocs: 0)
+pub fn item_stack_click_context_empty() -> ItemStackClickContext {
+    ItemStackClickContext {
+        self_item_hash: 0u64,
+        self_meta_id: 0u32,
+        self_count: 0u32,
+        other_item_hash: 0u64,
+        other_meta_id: 0u32,
+        other_count: 0u32,
+        player_id: 0u32,
+        container_id: -1i32,
+        slot_index: -1i32,
+        kind: STACK_CLICK_ON_ME,
+        action: CLICK_ACTION_PRIMARY,
+        flags: 0u16,
+    }
+}
+
+/// Reserves a blank `(width, height)` `ClientTooltipComponent` spacer inside the active vanilla
+/// item tooltip and returns its per-frame `slot_tag` (`>= 1`, or `0` on failure).
+/// Passing `(0, 0)` attaches a zero-size tracker without adding extra vanilla line spacing,
+/// so `Ui.tooltip_placed_rect(slot_tag)` still reports the exact tooltip rectangle for `OUTSIDE*` overlays.
+pub fn tooltip_reserve_image(width: u16, height: u16) -> u32 needs { Ui } {
+    let empty: [u8; 0] = []
+    Ui.tooltip_add_component(width, height, empty)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation wire codecs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn tt_pack_i16(v: i32) -> Option<u16> {
+    if v < -32768i32 || v > 32767i32 {
+        return .None
+    }
+    if v < 0i32 {
+        .Some((v + 65536i32).to_u16())
+    } else {
+        .Some(v.to_u16())
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tt_unpack_i16(b: [u8], at: u64) -> i32 {
+    let u: u16 = wire.get_u16_le(b, at)
+    if u >= 32768u16 {
+        u.to_i32() - 65536i32
+    } else {
+        u.to_i32()
+    }
+}
+
+/// Encodes `TooltipContext` (`56` bytes LE) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_tooltip_context(mut dst: [u8], c: TooltipContext) -> bool {
+    if dst.len() < TOOLTIP_CONTEXT_WIRE_BYTES {
+        return false
+    }
+    if c.kind != TOOLTIP_KIND_LINES && c.kind != TOOLTIP_KIND_NAME {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, c.item_hash)
+    wire.put_u32_le(mut dst, 8u64, c.meta_id)
+    wire.put_u32_le(mut dst, 12u64, c.count)
+    wire.put_u32_le(mut dst, 16u64, c.flags & TOOLTIP_FLAG_MASK)
+    wire.put_i32_le(mut dst, 20u64, c.container_id)
+    wire.put_i32_le(mut dst, 24u64, c.slot_index)
+    wire.put_i32_le(mut dst, 28u64, c.slot_x)
+    wire.put_i32_le(mut dst, 32u64, c.slot_y)
+    wire.put_i32_le(mut dst, 36u64, c.slot_w)
+    wire.put_i32_le(mut dst, 40u64, c.slot_h)
+    wire.put_i32_le(mut dst, 44u64, c.mouse_x)
+    wire.put_i32_le(mut dst, 48u64, c.mouse_y)
+    dst[52u64] = c.kind
+    dst[53u64] = 0u8
+    wire.put_u16_le(mut dst, 54u64, 0u16)
+    true
+}
+
+/// Decodes a `TooltipContext` (`56` bytes LE) from `src`, or `.None` if truncated or invalid.
+@budget(max_heap_allocs: 0)
+pub fn decode_tooltip_context(src: [u8]) -> Option<TooltipContext> {
+    if src.len() < TOOLTIP_CONTEXT_WIRE_BYTES {
+        return .None
+    }
+    let kind: u8 = src[52u64]
+    if kind != TOOLTIP_KIND_LINES && kind != TOOLTIP_KIND_NAME {
+        return .None
+    }
+    .Some(TooltipContext {
+        item_hash: wire.get_u64_le(src, 0u64),
+        meta_id: wire.get_u32_le(src, 8u64),
+        count: wire.get_u32_le(src, 12u64),
+        flags: wire.get_u32_le(src, 16u64) & TOOLTIP_FLAG_MASK,
+        container_id: wire.get_i32_le(src, 20u64),
+        slot_index: wire.get_i32_le(src, 24u64),
+        slot_x: wire.get_i32_le(src, 28u64),
+        slot_y: wire.get_i32_le(src, 32u64),
+        slot_w: wire.get_i32_le(src, 36u64),
+        slot_h: wire.get_i32_le(src, 40u64),
+        mouse_x: wire.get_i32_le(src, 44u64),
+        mouse_y: wire.get_i32_le(src, 48u64),
+        kind: kind,
+        pad0: 0u8,
+        pad1: 0u16,
+    })
+}
+
+/// Encodes `TooltipPlacement` (`32` bytes LE) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_tooltip_placement(mut dst: [u8], p: TooltipPlacement) -> bool {
+    if dst.len() < TOOLTIP_PLACEMENT_WIRE_BYTES {
+        return false
+    }
+    wire.put_i32_le(mut dst, 0u64, p.tooltip_x)
+    wire.put_i32_le(mut dst, 4u64, p.tooltip_y)
+    wire.put_i32_le(mut dst, 8u64, p.tooltip_w)
+    wire.put_i32_le(mut dst, 12u64, p.tooltip_h)
+    wire.put_i32_le(mut dst, 16u64, p.image_x)
+    wire.put_i32_le(mut dst, 20u64, p.image_y)
+    wire.put_i32_le(mut dst, 24u64, p.image_w)
+    wire.put_i32_le(mut dst, 28u64, p.image_h)
+    true
+}
+
+/// Decodes a `TooltipPlacement` (`32` bytes LE) from `src`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_tooltip_placement(src: [u8]) -> Option<TooltipPlacement> {
+    if src.len() < TOOLTIP_PLACEMENT_WIRE_BYTES {
+        return .None
+    }
+    .Some(TooltipPlacement {
+        tooltip_x: wire.get_i32_le(src, 0u64),
+        tooltip_y: wire.get_i32_le(src, 4u64),
+        tooltip_w: wire.get_i32_le(src, 8u64),
+        tooltip_h: wire.get_i32_le(src, 12u64),
+        image_x: wire.get_i32_le(src, 16u64),
+        image_y: wire.get_i32_le(src, 20u64),
+        image_w: wire.get_i32_le(src, 24u64),
+        image_h: wire.get_i32_le(src, 28u64),
+    })
+}
+
+/// Encodes a `Ui.tooltip_lock_slot` request (`20` bytes LE) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_tooltip_lock_req(
+    mut dst: [u8],
+    container_id: i32,
+    slot_index: i32,
+    anchor_x: i32,
+    anchor_y: i32,
+    use_slot_rect: bool,
+) -> bool {
+    if dst.len() < TOOLTIP_LOCK_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_i32_le(mut dst, 0u64, container_id)
+    wire.put_i32_le(mut dst, 4u64, slot_index)
+    wire.put_i32_le(mut dst, 8u64, anchor_x)
+    wire.put_i32_le(mut dst, 12u64, anchor_y)
+    wire.put_u32_le(mut dst, 16u64, if use_slot_rect { 1u32 } else { 0u32 })
+    true
+}
+
+/// Encodes a `Ui.tooltip_show_item` request (`24` bytes LE) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_tooltip_show_req(
+    mut dst: [u8],
+    item_hash: u64,
+    meta_id: u32,
+    count: u32,
+    x: i32,
+    y: i32,
+) -> bool {
+    if dst.len() < TOOLTIP_SHOW_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, item_hash)
+    wire.put_u32_le(mut dst, 8u64, meta_id)
+    wire.put_u32_le(mut dst, 12u64, count)
+    wire.put_i32_le(mut dst, 16u64, x)
+    wire.put_i32_le(mut dst, 20u64, y)
+    true
+}
+
+/// Encodes `ItemStackClickContext` (`48` bytes LE) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_item_stack_click_context(mut dst: [u8], c: ItemStackClickContext) -> bool {
+    if dst.len() < STACK_CLICK_CTX_WIRE_BYTES {
+        return false
+    }
+    if (c.kind != STACK_CLICK_ON_ME && c.kind != STACK_CLICK_ON_OTHER)
+        || (c.action != CLICK_ACTION_PRIMARY && c.action != CLICK_ACTION_SECONDARY)
+    {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, c.self_item_hash)
+    wire.put_u32_le(mut dst, 8u64, c.self_meta_id)
+    wire.put_u32_le(mut dst, 12u64, c.self_count)
+    wire.put_u64_le(mut dst, 16u64, c.other_item_hash)
+    wire.put_u32_le(mut dst, 24u64, c.other_meta_id)
+    wire.put_u32_le(mut dst, 28u64, c.other_count)
+    wire.put_u32_le(mut dst, 32u64, c.player_id)
+    wire.put_i32_le(mut dst, 36u64, c.container_id)
+    wire.put_i32_le(mut dst, 40u64, c.slot_index)
+    dst[44u64] = c.kind
+    dst[45u64] = c.action
+    wire.put_u16_le(mut dst, 46u64, c.flags & STACK_CLICK_FLAG_MASK)
+    true
+}
+
+/// Decodes an `ItemStackClickContext` (`48` bytes LE) from `src`, or `.None` if truncated or invalid.
+@budget(max_heap_allocs: 0)
+pub fn decode_item_stack_click_context(src: [u8]) -> Option<ItemStackClickContext> {
+    if src.len() < STACK_CLICK_CTX_WIRE_BYTES {
+        return .None
+    }
+    let kind: u8 = src[44u64]
+    let action: u8 = src[45u64]
+    if (kind != STACK_CLICK_ON_ME && kind != STACK_CLICK_ON_OTHER)
+        || (action != CLICK_ACTION_PRIMARY && action != CLICK_ACTION_SECONDARY)
+    {
+        return .None
+    }
+    .Some(ItemStackClickContext {
+        self_item_hash: wire.get_u64_le(src, 0u64),
+        self_meta_id: wire.get_u32_le(src, 8u64),
+        self_count: wire.get_u32_le(src, 12u64),
+        other_item_hash: wire.get_u64_le(src, 16u64),
+        other_meta_id: wire.get_u32_le(src, 24u64),
+        other_count: wire.get_u32_le(src, 28u64),
+        player_id: wire.get_u32_le(src, 32u64),
+        container_id: wire.get_i32_le(src, 36u64),
+        slot_index: wire.get_i32_le(src, 40u64),
+        kind: kind,
+        action: action,
+        flags: wire.get_u16_le(src, 46u64) & STACK_CLICK_FLAG_MASK,
+    })
+}
+
+/// Returns `true` when `(item_hash, meta_id, count)` is a canonical empty or non-empty stack tuple.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_stack_click_tuple(item_hash: u64, meta_id: u32, count: u32) -> bool {
+    if item_hash == 0u64 || count == 0u32 {
+        return item_hash == 0u64 && count == 0u32 && meta_id == META_ID_EMPTY
+    }
+    meta_id != META_ID_INVALID && count <= 99u32
+}
+
+/// Encodes `ItemStackClickResult` (`32` bytes LE) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_item_stack_click_result(mut dst: [u8], r: ItemStackClickResult) -> bool {
+    if dst.len() < STACK_CLICK_RESULT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, r.self_item_hash)
+    wire.put_u32_le(mut dst, 8u64, r.self_meta_id)
+    wire.put_u32_le(mut dst, 12u64, r.self_count)
+    wire.put_u64_le(mut dst, 16u64, r.other_item_hash)
+    wire.put_u32_le(mut dst, 24u64, r.other_meta_id)
+    wire.put_u32_le(mut dst, 28u64, r.other_count)
+    true
+}
+
+/// Decodes an `ItemStackClickResult` (`32` bytes LE) from `src`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_item_stack_click_result(src: [u8]) -> Option<ItemStackClickResult> {
+    if src.len() < STACK_CLICK_RESULT_WIRE_BYTES {
+        return .None
+    }
+    .Some(ItemStackClickResult {
+        self_item_hash: wire.get_u64_le(src, 0u64),
+        self_meta_id: wire.get_u32_le(src, 8u64),
+        self_count: wire.get_u32_le(src, 12u64),
+        other_item_hash: wire.get_u64_le(src, 16u64),
+        other_meta_id: wire.get_u32_le(src, 24u64),
+        other_count: wire.get_u32_le(src, 28u64),
+    })
+}
+
+/// Decodes the 4-byte header `(line_count, flags)` of a `Ui.item_tooltip_lines` buffer.
+@budget(max_heap_allocs: 0)
+pub fn decode_tooltip_lines_header(src: [u8]) -> Option<(u16, u16)> {
+    if src.len() < TOOLTIP_LINES_HDR_BYTES {
+        return .None
+    }
+    .Some((wire.get_u16_le(src, 0u64), wire.get_u16_le(src, 2u64)))
+}
+
+/// Decodes one line record starting at `off` (initially `TOOLTIP_LINES_HDR_BYTES = 4`)
+/// and returns `(span, next_off)`, or `.None` if truncated or invalid UTF-8.
+@budget(max_heap_allocs: 0)
+pub fn decode_tooltip_line_at(src: [u8], off: u64) -> Option<(TooltipLineSpan, u64)> {
+    if off > src.len() || src.len() - off < TOOLTIP_LINE_REC_HDR_BYTES {
+        return .None
+    }
+    let rgba: u32 = wire.get_u32_le(src, off)
+    let flags: u8 = src[off + 4u64] & TOOLTIP_STYLE_MASK
+    let tlen: u64 = wire.get_u16_le(src, off + 6u64).to_u64()
+    let toff: u64 = off + TOOLTIP_LINE_REC_HDR_BYTES
+    if tlen > src.len() - toff || tlen > TOOLTIP_HOOK_MAX_LINE_BYTES {
+        return .None
+    }
+    if !std.bytes.is_valid_utf8(src[toff..(toff + tlen)]) {
+        return .None
+    }
+    .Some((TooltipLineSpan { rgba: rgba, style_flags: flags, text_off: toff, text_len: tlen }, toff + tlen))
+}
+
+/// Decodes one embedded tooltip replay command at `off` and returns `(view, next_off)`,
+/// or `.None` when truncated, malformed, non-finite, or containing invalid UTF-8.
+@budget(max_heap_allocs: 0)
+pub fn decode_tooltip_cmd_at(cmds: [u8], off: u64) -> Option<(TooltipCmdView, u64)> {
+    if off >= cmds.len() {
+        return .None
+    }
+    let rem: u64 = cmds.len() - off
+    let op: u8 = cmds[off]
+    if op == TOOLTIP_CMD_FILL {
+        if rem < 13u64 { return .None }
+        let x: i32 = tt_unpack_i16(cmds, off + 1u64)
+        let y: i32 = tt_unpack_i16(cmds, off + 3u64)
+        let w: u16 = wire.get_u16_le(cmds, off + 5u64)
+        let h: u16 = wire.get_u16_le(cmds, off + 7u64)
+        if w > TOOLTIP_MAX_COMP_DIM || h > TOOLTIP_MAX_COMP_DIM { return .None }
+        let rgba: u32 = wire.get_u32_le(cmds, off + 9u64)
+        return .Some((TooltipCmdView {
+            op: op, flags: 0u8, x: x, y: y, w: w, h: h,
+            src_w: 0u16, src_h: 0u16, tex_w: 0u16, tex_h: 0u16,
+            u: 0.0f32, v: 0.0f32, scale: 1.0f32, rgba: rgba,
+            item_hash: 0u64, meta_id: 0u32, count: 0u32,
+            str_off: 0u64, str_len: 0u64,
+        }, off + 13u64))
+    }
+    if op == TOOLTIP_CMD_BLIT_TEX {
+        if rem < 31u64 { return .None }
+        let x: i32 = tt_unpack_i16(cmds, off + 1u64)
+        let y: i32 = tt_unpack_i16(cmds, off + 3u64)
+        let w: u16 = wire.get_u16_le(cmds, off + 5u64)
+        let h: u16 = wire.get_u16_le(cmds, off + 7u64)
+        let u: f32 = wire.get_f32_le(cmds, off + 9u64)
+        let v: f32 = wire.get_f32_le(cmds, off + 13u64)
+        let src_w: u16 = wire.get_u16_le(cmds, off + 17u64)
+        let src_h: u16 = wire.get_u16_le(cmds, off + 19u64)
+        let tex_w: u16 = wire.get_u16_le(cmds, off + 21u64)
+        let tex_h: u16 = wire.get_u16_le(cmds, off + 23u64)
+        let rgba: u32 = wire.get_u32_le(cmds, off + 25u64)
+        let id_len: u64 = wire.get_u16_le(cmds, off + 29u64).to_u64()
+        if w > TOOLTIP_MAX_COMP_DIM || h > TOOLTIP_MAX_COMP_DIM || tex_w == 0u16 || tex_h == 0u16 {
+            return .None
+        }
+        if !std.f32.is_finite(u) || !std.f32.is_finite(v) { return .None }
+        if id_len == 0u64 || id_len > TOOLTIP_MAX_ID_BYTES || id_len > rem - 31u64 { return .None }
+        let soff: u64 = off + 31u64
+        if !std.bytes.is_valid_utf8(cmds[soff..(soff + id_len)]) { return .None }
+        return .Some((TooltipCmdView {
+            op: op, flags: 0u8, x: x, y: y, w: w, h: h,
+            src_w: src_w, src_h: src_h, tex_w: tex_w, tex_h: tex_h,
+            u: u, v: v, scale: 1.0f32, rgba: rgba,
+            item_hash: 0u64, meta_id: 0u32, count: 0u32,
+            str_off: soff, str_len: id_len,
+        }, soff + id_len))
+    }
+    if op == TOOLTIP_CMD_BLIT_SPRITE {
+        if rem < 15u64 { return .None }
+        let x: i32 = tt_unpack_i16(cmds, off + 1u64)
+        let y: i32 = tt_unpack_i16(cmds, off + 3u64)
+        let w: u16 = wire.get_u16_le(cmds, off + 5u64)
+        let h: u16 = wire.get_u16_le(cmds, off + 7u64)
+        let rgba: u32 = wire.get_u32_le(cmds, off + 9u64)
+        let id_len: u64 = wire.get_u16_le(cmds, off + 13u64).to_u64()
+        if w > TOOLTIP_MAX_COMP_DIM || h > TOOLTIP_MAX_COMP_DIM { return .None }
+        if id_len == 0u64 || id_len > TOOLTIP_MAX_ID_BYTES || id_len > rem - 15u64 { return .None }
+        let soff: u64 = off + 15u64
+        if !std.bytes.is_valid_utf8(cmds[soff..(soff + id_len)]) { return .None }
+        return .Some((TooltipCmdView {
+            op: op, flags: 0u8, x: x, y: y, w: w, h: h,
+            src_w: w, src_h: h, tex_w: 0u16, tex_h: 0u16,
+            u: 0.0f32, v: 0.0f32, scale: 1.0f32, rgba: rgba,
+            item_hash: 0u64, meta_id: 0u32, count: 0u32,
+            str_off: soff, str_len: id_len,
+        }, soff + id_len))
+    }
+    if op == TOOLTIP_CMD_ITEM {
+        if rem < 24u64 { return .None }
+        let flags: u8 = cmds[off + 1u64]
+        if (flags & (~TOOLTIP_ITEM_FLAG_MASK)) != 0u8 { return .None }
+        let x: i32 = tt_unpack_i16(cmds, off + 2u64)
+        let y: i32 = tt_unpack_i16(cmds, off + 4u64)
+        let item_hash: u64 = wire.get_u64_le(cmds, off + 6u64)
+        let meta_id: u32 = wire.get_u32_le(cmds, off + 14u64)
+        let count: u32 = wire.get_u32_le(cmds, off + 18u64)
+        let lbl_len: u64 = wire.get_u16_le(cmds, off + 22u64).to_u64()
+        if item_hash == 0u64 || meta_id == META_ID_INVALID || count == 0u32 { return .None }
+        if lbl_len > TOOLTIP_MAX_ITEM_LABEL_BYTES || lbl_len > rem - 24u64 { return .None }
+        let soff: u64 = off + 24u64
+        if lbl_len > 0u64 && !std.bytes.is_valid_utf8(cmds[soff..(soff + lbl_len)]) { return .None }
+        return .Some((TooltipCmdView {
+            op: op, flags: flags, x: x, y: y, w: 16u16, h: 16u16,
+            src_w: 0u16, src_h: 0u16, tex_w: 0u16, tex_h: 0u16,
+            u: 0.0f32, v: 0.0f32, scale: 1.0f32, rgba: 0xFFFF_FFFFu32,
+            item_hash: item_hash, meta_id: meta_id, count: count,
+            str_off: soff, str_len: lbl_len,
+        }, soff + lbl_len))
+    }
+    if op == TOOLTIP_CMD_TEXT {
+        if rem < 16u64 { return .None }
+        let flags: u8 = cmds[off + 1u64]
+        if (flags & (~TOOLTIP_TEXT_FLAG_MASK)) != 0u8 { return .None }
+        let x: i32 = tt_unpack_i16(cmds, off + 2u64)
+        let y: i32 = tt_unpack_i16(cmds, off + 4u64)
+        let scale: f32 = wire.get_f32_le(cmds, off + 6u64)
+        if !std.f32.is_finite(scale) || scale < TOOLTIP_TEXT_SCALE_MIN || scale > TOOLTIP_TEXT_SCALE_MAX {
+            return .None
+        }
+        let rgba: u32 = wire.get_u32_le(cmds, off + 10u64)
+        let tlen: u64 = wire.get_u16_le(cmds, off + 14u64).to_u64()
+        if tlen > TOOLTIP_HOOK_MAX_LINE_BYTES || tlen > rem - 16u64 { return .None }
+        let soff: u64 = off + 16u64
+        if tlen > 0u64 && !std.bytes.is_valid_utf8(cmds[soff..(soff + tlen)]) { return .None }
+        return .Some((TooltipCmdView {
+            op: op, flags: flags, x: x, y: y, w: 0u16, h: 0u16,
+            src_w: 0u16, src_h: 0u16, tex_w: 0u16, tex_h: 0u16,
+            u: 0.0f32, v: 0.0f32, scale: scale, rgba: rgba,
+            item_hash: 0u64, meta_id: 0u32, count: 0u32,
+            str_off: soff, str_len: tlen,
+        }, soff + tlen))
+    }
+    .None
+}
+
+/// Validates an entire embedded tooltip replay command stream against all size, count, and UTF-8 bounds.
+@budget(max_heap_allocs: 0)
+pub fn validate_tooltip_cmds(cmds: [u8]) -> bool {
+    if cmds.len() > TOOLTIP_MAX_COMP_BYTES {
+        return false
+    }
+    let off: u64 = 0u64
+    let count: u32 = 0u32
+    while off < cmds.len() {
+        if count >= TOOLTIP_MAX_COMP_CMDS {
+            return false
+        }
+        let .Some((_, next)) = decode_tooltip_cmd_at(cmds, off) else {
+            return false
+        }
+        off = next
+        count += 1u32
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// TooltipCmdBuilder
+// ---------------------------------------------------------------------------
+
+/// Bounded builder for `Ui.tooltip_add_component` replay command buffers.
+pub struct TooltipCmdBuilder {
+    /// Encoded little-endian command bytes.
+    pub buf: Vec<u8>
+    /// Number of commands appended so far.
+    pub count: u32
+}
+
+priv fn tt_push_slice(mut buf: Vec<u8>, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        buf.push(src[i])
+        i += 1u64
+    }
+}
+
+/// Creates an empty `TooltipCmdBuilder`.
+pub fn tooltip_cmd_builder_new() -> TooltipCmdBuilder {
+    TooltipCmdBuilder { buf: [], count: 0u32 }
+}
+
+/// Clears all recorded commands while retaining buffer capacity.
+pub fn tooltip_cmd_clear(mut b: TooltipCmdBuilder) {
+    b.buf.clear()
+    b.count = 0u32
+}
+
+/// Appends a solid filled rectangle (`0xRRGGBBAA`) relative to the embedded component origin.
+pub fn tooltip_cmd_fill(mut b: TooltipCmdBuilder, x: i32, y: i32, w: u16, h: u16, rgba: u32) -> bool {
+    let .Some(px) = tt_pack_i16(x) else { return false }
+    let .Some(py) = tt_pack_i16(y) else { return false }
+    if w > TOOLTIP_MAX_COMP_DIM || h > TOOLTIP_MAX_COMP_DIM { return false }
+    if b.count >= TOOLTIP_MAX_COMP_CMDS || b.buf.len() + 13u64 > TOOLTIP_MAX_COMP_BYTES { return false }
+    let hdr: [u8; 13] = [0u8; 13]
+    hdr[0u64] = TOOLTIP_CMD_FILL
+    wire.put_u16_le(mut hdr, 1u64, px)
+    wire.put_u16_le(mut hdr, 3u64, py)
+    wire.put_u16_le(mut hdr, 5u64, w)
+    wire.put_u16_le(mut hdr, 7u64, h)
+    wire.put_u32_le(mut hdr, 9u64, rgba)
+    tt_push_slice(mut b.buf, hdr)
+    b.count += 1u32
+    true
+}
+
+/// Appends a textured UV-region blit (`texture_id` like `"ns:textures/gui/foo.png"`, `rgba` tint `0xRRGGBBAA`).
+pub fn tooltip_cmd_blit_tex_region(
+    mut b: TooltipCmdBuilder,
+    texture_id: str,
+    x: i32,
+    y: i32,
+    w: u16,
+    h: u16,
+    u: f32,
+    v: f32,
+    src_w: u16,
+    src_h: u16,
+    tex_w: u16,
+    tex_h: u16,
+    rgba: u32,
+) -> bool {
+    let .Some(px) = tt_pack_i16(x) else { return false }
+    let .Some(py) = tt_pack_i16(y) else { return false }
+    let idb: [u8] = texture_id
+    if idb.len() == 0u64 || idb.len() > TOOLTIP_MAX_ID_BYTES { return false }
+    if w > TOOLTIP_MAX_COMP_DIM || h > TOOLTIP_MAX_COMP_DIM || tex_w == 0u16 || tex_h == 0u16 { return false }
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) { return false }
+    if b.count >= TOOLTIP_MAX_COMP_CMDS || b.buf.len() + 31u64 + idb.len() > TOOLTIP_MAX_COMP_BYTES { return false }
+    let hdr: [u8; 31] = [0u8; 31]
+    hdr[0u64] = TOOLTIP_CMD_BLIT_TEX
+    wire.put_u16_le(mut hdr, 1u64, px)
+    wire.put_u16_le(mut hdr, 3u64, py)
+    wire.put_u16_le(mut hdr, 5u64, w)
+    wire.put_u16_le(mut hdr, 7u64, h)
+    wire.put_f32_le(mut hdr, 9u64, u)
+    wire.put_f32_le(mut hdr, 13u64, v)
+    wire.put_u16_le(mut hdr, 17u64, src_w)
+    wire.put_u16_le(mut hdr, 19u64, src_h)
+    wire.put_u16_le(mut hdr, 21u64, tex_w)
+    wire.put_u16_le(mut hdr, 23u64, tex_h)
+    wire.put_u32_le(mut hdr, 25u64, rgba)
+    wire.put_u16_le(mut hdr, 29u64, idb.len().to_u16())
+    tt_push_slice(mut b.buf, hdr)
+    tt_push_slice(mut b.buf, idb)
+    b.count += 1u32
+    true
+}
+
+/// Appends a 1:1 textured blit (`src_w = w`, `src_h = h`, `rgba` tint `0xRRGGBBAA`).
+pub fn tooltip_cmd_blit_tex(
+    mut b: TooltipCmdBuilder,
+    texture_id: str,
+    x: i32,
+    y: i32,
+    w: u16,
+    h: u16,
+    u: f32,
+    v: f32,
+    tex_w: u16,
+    tex_h: u16,
+    rgba: u32,
+) -> bool {
+    tooltip_cmd_blit_tex_region(mut b, texture_id, x, y, w, h, u, v, w, h, tex_w, tex_h, rgba)
+}
+
+/// Appends a GUI atlas sprite blit (for example `"minecraft:hud/food_full"`, `rgba` tint `0xRRGGBBAA`).
+pub fn tooltip_cmd_blit_sprite(
+    mut b: TooltipCmdBuilder,
+    sprite_id: str,
+    x: i32,
+    y: i32,
+    w: u16,
+    h: u16,
+    rgba: u32,
+) -> bool {
+    let .Some(px) = tt_pack_i16(x) else { return false }
+    let .Some(py) = tt_pack_i16(y) else { return false }
+    let idb: [u8] = sprite_id
+    if idb.len() == 0u64 || idb.len() > TOOLTIP_MAX_ID_BYTES { return false }
+    if w > TOOLTIP_MAX_COMP_DIM || h > TOOLTIP_MAX_COMP_DIM { return false }
+    if b.count >= TOOLTIP_MAX_COMP_CMDS || b.buf.len() + 15u64 + idb.len() > TOOLTIP_MAX_COMP_BYTES { return false }
+    let hdr: [u8; 15] = [0u8; 15]
+    hdr[0u64] = TOOLTIP_CMD_BLIT_SPRITE
+    wire.put_u16_le(mut hdr, 1u64, px)
+    wire.put_u16_le(mut hdr, 3u64, py)
+    wire.put_u16_le(mut hdr, 5u64, w)
+    wire.put_u16_le(mut hdr, 7u64, h)
+    wire.put_u32_le(mut hdr, 9u64, rgba)
+    wire.put_u16_le(mut hdr, 13u64, idb.len().to_u16())
+    tt_push_slice(mut b.buf, hdr)
+    tt_push_slice(mut b.buf, idb)
+    b.count += 1u32
+    true
+}
+
+/// Appends a rendered 16x16 item icon with optional decorations and custom count overlay label.
+pub fn tooltip_cmd_item_labeled(
+    mut b: TooltipCmdBuilder,
+    x: i32,
+    y: i32,
+    item_hash: u64,
+    meta_id: u32,
+    count: u32,
+    decorations: bool,
+    label: str,
+) -> bool {
+    let .Some(px) = tt_pack_i16(x) else { return false }
+    let .Some(py) = tt_pack_i16(y) else { return false }
+    let lb: [u8] = label
+    if item_hash == 0u64 || meta_id == META_ID_INVALID || count == 0u32 { return false }
+    if lb.len() > TOOLTIP_MAX_ITEM_LABEL_BYTES { return false }
+    if b.count >= TOOLTIP_MAX_COMP_CMDS || b.buf.len() + 24u64 + lb.len() > TOOLTIP_MAX_COMP_BYTES { return false }
+    let hdr: [u8; 24] = [0u8; 24]
+    hdr[0u64] = TOOLTIP_CMD_ITEM
+    hdr[1u64] = if decorations { TOOLTIP_ITEM_DECORATIONS } else { 0u8 }
+    wire.put_u16_le(mut hdr, 2u64, px)
+    wire.put_u16_le(mut hdr, 4u64, py)
+    wire.put_u64_le(mut hdr, 6u64, item_hash)
+    wire.put_u32_le(mut hdr, 14u64, meta_id)
+    wire.put_u32_le(mut hdr, 18u64, count)
+    wire.put_u16_le(mut hdr, 22u64, lb.len().to_u16())
+    tt_push_slice(mut b.buf, hdr)
+    if lb.len() > 0u64 {
+        tt_push_slice(mut b.buf, lb)
+    }
+    b.count += 1u32
+    true
+}
+
+/// Appends a rendered 16x16 item icon with vanilla count and durability/custom bar decorations.
+pub fn tooltip_cmd_item(
+    mut b: TooltipCmdBuilder,
+    x: i32,
+    y: i32,
+    item_hash: u64,
+    meta_id: u32,
+    count: u32,
+) -> bool {
+    tooltip_cmd_item_labeled(mut b, x, y, item_hash, meta_id, count, true, "")
+}
+
+/// Appends scaled styled text (`scale` in `[0.25, 4.0]`, for example `0.75f32`, `rgba` `0xRRGGBBAA`,
+/// `flags` from `TOOLTIP_TEXT_*`). Supports legacy `§` formatting codes and `§#RRGGBB`.
+pub fn tooltip_cmd_text(
+    mut b: TooltipCmdBuilder,
+    x: i32,
+    y: i32,
+    scale: f32,
+    rgba: u32,
+    flags: u8,
+    text: str,
+) -> bool {
+    let .Some(px) = tt_pack_i16(x) else { return false }
+    let .Some(py) = tt_pack_i16(y) else { return false }
+    if (flags & (~TOOLTIP_TEXT_FLAG_MASK)) != 0u8 { return false }
+    if !std.f32.is_finite(scale) || scale < TOOLTIP_TEXT_SCALE_MIN || scale > TOOLTIP_TEXT_SCALE_MAX {
+        return false
+    }
+    let tb: [u8] = text
+    if tb.len() > TOOLTIP_HOOK_MAX_LINE_BYTES { return false }
+    if b.count >= TOOLTIP_MAX_COMP_CMDS || b.buf.len() + 16u64 + tb.len() > TOOLTIP_MAX_COMP_BYTES { return false }
+    let hdr: [u8; 16] = [0u8; 16]
+    hdr[0u64] = TOOLTIP_CMD_TEXT
+    hdr[1u64] = flags
+    wire.put_u16_le(mut hdr, 2u64, px)
+    wire.put_u16_le(mut hdr, 4u64, py)
+    wire.put_f32_le(mut hdr, 6u64, scale)
+    wire.put_u32_le(mut hdr, 10u64, rgba)
+    wire.put_u16_le(mut hdr, 14u64, tb.len().to_u16())
+    tt_push_slice(mut b.buf, hdr)
+    if tb.len() > 0u64 {
+        tt_push_slice(mut b.buf, tb)
+    }
+    b.count += 1u32
+    true
+}
+
+// ---------------------------------------------------------------------------
+// SimHost deterministic state & helpers
+// ---------------------------------------------------------------------------
+
+/// One recorded `Ui.tooltip_add_line` or `Ui.tooltip_set_name` entry in `SimHost`.
+pub struct SimTooltipHookLine {
+    /// UTF-8 line text (or translation key when `TOOLTIP_STYLE_TRANSLATABLE` is set).
+    pub text: str
+    /// Packed `0xRRGGBBAA` base color (`0` inherits default).
+    pub rgba: u32
+    /// Bitmask of `TOOLTIP_STYLE_*` / `TOOLTIP_LINE_*` flags.
+    pub flags: u8
+}
+
+/// One recorded `Ui.tooltip_add_component` entry in `SimHost`.
+pub struct SimTooltipComponent {
+    /// Assigned per-frame `slot_tag` (`>= 1`).
+    pub slot_tag: u32
+    /// Reserved width in GUI pixels.
+    pub width: u16
+    /// Reserved height in GUI pixels.
+    pub height: u16
+    /// Validated replay command bytes.
+    pub cmds: Vec<u8>
+}
+
+/// Recorded `Ui.tooltip_lock_slot` state in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimTooltipLock {
+    /// Whether a slot tooltip lock is active.
+    pub active: bool
+    /// Locked `container_id`.
+    pub container_id: i32
+    /// Locked `slot_index` (`-1` when unlocked).
+    pub slot_index: i32
+    /// Pinned anchor X in GUI pixels.
+    pub anchor_x: i32
+    /// Pinned anchor Y in GUI pixels.
+    pub anchor_y: i32
+    /// Whether to position with `BelowOrAboveWidgetTooltipPositioner(slot_rect)`.
+    pub use_slot_rect: bool
+}
+
+/// Recorded `Ui.tooltip_show_item` request in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimTooltipShowReq {
+    /// Requested item hash.
+    pub item_hash: u64
+    /// Requested `meta_id`.
+    pub meta_id: u32
+    /// Requested stack count.
+    pub count: u32
+    /// Requested anchor X in GUI pixels.
+    pub x: i32
+    /// Requested anchor Y in GUI pixels.
+    pub y: i32
+}
+
+/// One injected `(slot_tag, TooltipPlacement)` record in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimTooltipPlacementEntry {
+    /// Component `slot_tag` (`0` for the active tooltip rect).
+    pub slot_tag: u32
+    /// Positioned rectangle.
+    pub placement: TooltipPlacement
+}
+
+/// One injected `(item_hash, meta_id)` encoded tooltip-lines fixture in `SimHost`.
+pub struct SimTooltipLinesFixture {
+    /// Canonical item hash.
+    pub item_hash: u64
+    /// Interned `meta_id`.
+    pub meta_id: u32
+    /// Encoded `Ui.item_tooltip_lines` payload (4-byte header + line records).
+    pub encoded: Vec<u8>
+}
+
+/// Deterministic in-memory state backing `HOOK_ITEM_TOOLTIP` and bundle-style slot stacking in `SimHost`.
+pub struct SimTooltipState {
+    /// Active `TooltipContext` during a simulated `HOOK_ITEM_TOOLTIP`, or `.None`.
+    pub active_ctx: Option<TooltipContext>
+    /// Accumulated `TOOLTIP_SUPPRESS_*` mask for the active tooltip.
+    pub suppress_mask: u32
+    /// Lines appended via `Ui.tooltip_add_line`.
+    pub lines: Vec<SimTooltipHookLine>
+    /// Total UTF-8 bytes across `lines`.
+    pub total_line_bytes: u64
+    /// Embedded components added via `Ui.tooltip_add_component`.
+    pub components: Vec<SimTooltipComponent>
+    /// Total command bytes across `components`.
+    pub total_comp_bytes: u64
+    /// Next `slot_tag` issued by `Ui.tooltip_add_component` (starts at `1`).
+    pub next_slot_tag: u32
+    /// Dynamic name override set via `Ui.tooltip_set_name`.
+    pub override_name: Option<SimTooltipHookLine>
+    /// Injected `TooltipPlacement` entries returned by `Ui.tooltip_placed_rect`.
+    pub placements: Vec<SimTooltipPlacementEntry>
+    /// Current `Ui.tooltip_lock_slot` state.
+    pub lock: SimTooltipLock
+    /// Most recent `Ui.tooltip_show_item` request, if any.
+    pub show_req: Option<SimTooltipShowReq>
+    /// Injected `Ui.item_tooltip_lines` fixtures.
+    pub fixtures: Vec<SimTooltipLinesFixture>
+    /// Active `ItemStackClickContext` during a simulated slot-stacking `HOOK_ITEM_ACTION`, or `.None`.
+    pub stack_click_ctx: Option<ItemStackClickContext>
+    /// Staged `ItemStackClickResult` from `WorldWrite.item_stack_click_set_result`, or `.None`.
+    pub stack_click_result: Option<ItemStackClickResult>
+}
+
+/// Creates a fresh empty `SimTooltipState`.
+pub fn sim_tooltip_state_new() -> SimTooltipState {
+    SimTooltipState {
+        active_ctx: .None,
+        suppress_mask: 0u32,
+        lines: [],
+        total_line_bytes: 0u64,
+        components: [],
+        total_comp_bytes: 0u64,
+        next_slot_tag: 1u32,
+        override_name: .None,
+        placements: [],
+        lock: SimTooltipLock {
+            active: false, container_id: -1i32, slot_index: -1i32,
+            anchor_x: 0i32, anchor_y: 0i32, use_slot_rect: false,
+        },
+        show_req: .None,
+        fixtures: [],
+        stack_click_ctx: .None,
+        stack_click_result: .None,
+    }
+}
+
+/// Encodes a slice of `SimTooltipHookLine` entries into the `Ui.item_tooltip_lines` wire format.
+pub fn encode_tooltip_lines(lines: [SimTooltipHookLine]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(TOOLTIP_LINES_HDR_BYTES, 0u8)
+    let count: u16 = 0u16
+    let flags: u16 = 0u16
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if count.to_u32() >= TOOLTIP_MAX_QUERY_LINES {
+            flags = flags | TOOLTIP_LINES_TRUNCATED
+            break
+        }
+        let tb: [u8] = lines[i].text
+        if tb.len() > TOOLTIP_HOOK_MAX_LINE_BYTES || out.len() + TOOLTIP_LINE_REC_HDR_BYTES + tb.len() > TOOLTIP_MAX_QUERY_BYTES {
+            flags = flags | TOOLTIP_LINES_TRUNCATED
+            break
+        }
+        let hdr: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut hdr, 0u64, lines[i].rgba)
+        hdr[4u64] = lines[i].flags & TOOLTIP_STYLE_MASK
+        hdr[5u64] = 0u8
+        wire.put_u16_le(mut hdr, 6u64, tb.len().to_u16())
+        tt_push_slice(mut out, hdr)
+        if tb.len() > 0u64 {
+            tt_push_slice(mut out, tb)
+        }
+        count += 1u16
+        i += 1u64
+    }
+    let ov: [u8] = out.view_of_mut()
+    wire.put_u16_le(mut ov, 0u64, count)
+    wire.put_u16_le(mut ov, 2u64, flags)
+    out
+}
+
+/// Copies the longest complete-line prefix of an encoded `Ui.item_tooltip_lines` stream into `out`,
+/// setting `TOOLTIP_LINES_TRUNCATED` if any line did not fit. Returns the full encoded byte length.
+@budget(max_heap_allocs: 0)
+pub fn copy_tooltip_lines_prefix(src: [u8], mut out: [u8]) -> i64 {
+    let .Some((total_lines, src_flags)) = decode_tooltip_lines_header(src) else {
+        return TOOLTIP_ERR_NOT_FOUND
+    }
+    let full: i64 = src.len().to_i64()
+    if out.len() < TOOLTIP_LINES_HDR_BYTES {
+        return full
+    }
+    let off: u64 = TOOLTIP_LINES_HDR_BYTES
+    let kept: u16 = 0u16
+    let flags: u16 = src_flags
+    while kept < total_lines {
+        let .Some((_, next)) = decode_tooltip_line_at(src, off) else {
+            return TOOLTIP_ERR_NOT_FOUND
+        }
+        if next > out.len() {
+            flags = flags | TOOLTIP_LINES_TRUNCATED
+            break
+        }
+        let _: u64 = copy_bytes_into(src[off..next], mut out[off..next])
+        off = next
+        kept += 1u16
+    }
+    wire.put_u16_le(mut out, 0u64, kept)
+    wire.put_u16_le(mut out, 2u64, flags)
+    full
+}
+
+/// Begins (or clears with `.None`) a simulated `HOOK_ITEM_TOOLTIP` session, resetting recorded outputs.
+pub fn sim_set_tooltip_context(mut st: SimState, ctx: Option<TooltipContext>) {
+    st.tooltip.active_ctx = ctx
+    st.tooltip.suppress_mask = 0u32
+    st.tooltip.lines.clear()
+    st.tooltip.total_line_bytes = 0u64
+    st.tooltip.components.clear()
+    st.tooltip.total_comp_bytes = 0u64
+    st.tooltip.override_name = .None
+}
+
+/// Injects or replaces a `TooltipPlacement` for `slot_tag` in `SimHost`.
+pub fn sim_set_tooltip_placement(mut st: SimState, slot_tag: u32, p: TooltipPlacement) {
+    let i: u64 = 0u64
+    while i < st.tooltip.placements.len() {
+        if st.tooltip.placements[i].slot_tag == slot_tag {
+            st.tooltip.placements[i].placement = p
+            return
+        }
+        i += 1u64
+    }
+    st.tooltip.placements.push(SimTooltipPlacementEntry { slot_tag: slot_tag, placement: p })
+}
+
+/// Injects or replaces a `Ui.item_tooltip_lines` fixture for `(item_hash, meta_id)` in `SimHost`.
+pub fn sim_set_item_tooltip_lines(mut st: SimState, item_hash: u64, meta_id: u32, lines: [SimTooltipHookLine]) {
+    let enc: Vec<u8> = encode_tooltip_lines(lines)
+    let i: u64 = 0u64
+    while i < st.tooltip.fixtures.len() {
+        if st.tooltip.fixtures[i].item_hash == item_hash && st.tooltip.fixtures[i].meta_id == meta_id {
+            st.tooltip.fixtures[i].encoded = move enc
+            return
+        }
+        i += 1u64
+    }
+    st.tooltip.fixtures.push(SimTooltipLinesFixture { item_hash: item_hash, meta_id: meta_id, encoded: move enc })
+}
+
+/// Begins (or clears with `.None`) a simulated slot-stacking `HOOK_ITEM_ACTION` session in `SimHost`.
+pub fn sim_set_item_stack_click(mut st: SimState, ctx: Option<ItemStackClickContext>) {
+    st.tooltip.stack_click_ctx = ctx
+    st.tooltip.stack_click_result = .None
+}
+
+priv fn sim_tooltip_suppress_locked(mut st: SimState, mask: u32) -> bool {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+    if (mask & (~TOOLTIP_SUPPRESS_MASK)) != 0u32 { return false }
+    let .Some(c) = st.tooltip.active_ctx else { return false }
+    if c.kind != TOOLTIP_KIND_LINES { return false }
+    st.tooltip.suppress_mask = st.tooltip.suppress_mask | mask
+    true
+}
+
+priv fn sim_tooltip_add_line_locked(mut st: SimState, text: str, rgba: u32, flags: u8) -> bool {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+    if (flags & (~TOOLTIP_HOOK_LINE_FLAG_MASK)) != 0u8 { return false }
+    let .Some(c) = st.tooltip.active_ctx else { return false }
+    if c.kind != TOOLTIP_KIND_LINES { return false }
+    let tb: [u8] = text
+    if tb.len() > TOOLTIP_HOOK_MAX_LINE_BYTES { return false }
+    if st.tooltip.lines.len() >= TOOLTIP_HOOK_MAX_LINES.to_u64() { return false }
+    if st.tooltip.total_line_bytes + tb.len() > TOOLTIP_MAX_TOTAL_LINE_BYTES { return false }
+    st.tooltip.total_line_bytes += tb.len()
+    st.tooltip.lines.push(SimTooltipHookLine { text: text.clone(), rgba: rgba, flags: flags })
+    true
+}
+
+priv fn sim_tooltip_add_component_locked(mut st: SimState, width: u16, height: u16, cmds: [u8]) -> u32 {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return 0u32 }
+    let .Some(c) = st.tooltip.active_ctx else { return 0u32 }
+    if c.kind != TOOLTIP_KIND_LINES { return 0u32 }
+    if width > TOOLTIP_MAX_COMP_DIM || height > TOOLTIP_MAX_COMP_DIM { return 0u32 }
+    if st.tooltip.components.len() >= TOOLTIP_MAX_COMPONENTS.to_u64() { return 0u32 }
+    if st.tooltip.total_comp_bytes + cmds.len() > TOOLTIP_MAX_TOTAL_COMP_BYTES { return 0u32 }
+    if !validate_tooltip_cmds(cmds) { return 0u32 }
+    let tag: u32 = if st.tooltip.next_slot_tag == 0u32 { 1u32 } else { st.tooltip.next_slot_tag }
+    st.tooltip.next_slot_tag = tag + 1u32
+    st.tooltip.total_comp_bytes += cmds.len()
+    st.tooltip.components.push(SimTooltipComponent {
+        slot_tag: tag, width: width, height: height, cmds: copy_slice_to_vec(cmds),
+    })
+    tag
+}
+
+priv fn sim_tooltip_set_name_locked(mut st: SimState, text: str, rgba: u32, flags: u8) -> bool {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+    if (flags & (~TOOLTIP_NAME_FLAG_MASK)) != 0u8 { return false }
+    if st.tooltip.active_ctx.is_none() { return false }
+    let tb: [u8] = text
+    if tb.len() == 0u64 || tb.len() > TOOLTIP_MAX_NAME_BYTES { return false }
+    st.tooltip.override_name = .Some(SimTooltipHookLine { text: text.clone(), rgba: rgba, flags: flags })
+    true
+}
+
+priv fn sim_tooltip_placed_rect_locked(st: SimState, slot_tag: u32) -> Option<TooltipPlacement> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < st.tooltip.placements.len() {
+        if st.tooltip.placements[i].slot_tag == slot_tag {
+            return .Some(st.tooltip.placements[i].placement)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sim_tooltip_lock_slot_locked(
+    mut st: SimState,
+    container_id: i32,
+    slot_index: i32,
+    anchor_x: i32,
+    anchor_y: i32,
+    use_slot_rect: bool,
+) -> bool {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+    if slot_index < 0i32 {
+        st.tooltip.lock = SimTooltipLock {
+            active: false, container_id: -1i32, slot_index: -1i32,
+            anchor_x: 0i32, anchor_y: 0i32, use_slot_rect: false,
+        }
+        return true
+    }
+    if container_id < 0i32 { return false }
+    st.tooltip.lock = SimTooltipLock {
+        active: true, container_id: container_id, slot_index: slot_index,
+        anchor_x: anchor_x, anchor_y: anchor_y, use_slot_rect: use_slot_rect,
+    }
+    true
+}
+
+priv fn sim_item_tooltip_lines_locked(st: SimState, item_hash: u64, meta_id: u32, mut out: [u8]) -> i64 {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return TOOLTIP_ERR_NOT_FOUND }
+    if item_hash == 0u64 || meta_id == META_ID_INVALID { return TOOLTIP_ERR_NOT_FOUND }
+    let i: u64 = 0u64
+    while i < st.tooltip.fixtures.len() {
+        if st.tooltip.fixtures[i].item_hash == item_hash && st.tooltip.fixtures[i].meta_id == meta_id {
+            return copy_tooltip_lines_prefix(st.tooltip.fixtures[i].encoded.view_of(), mut out)
+        }
+        i += 1u64
+    }
+    TOOLTIP_ERR_NOT_FOUND
+}
+
+priv fn sim_tooltip_show_item_locked(
+    mut st: SimState,
+    item_hash: u64,
+    meta_id: u32,
+    count: u32,
+    x: i32,
+    y: i32,
+) -> bool {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+    if item_hash == 0u64 || meta_id == META_ID_INVALID || count == 0u32 { return false }
+    st.tooltip.show_req = .Some(SimTooltipShowReq {
+        item_hash: item_hash, meta_id: meta_id, count: count, x: x, y: y,
+    })
+    true
+}
+
+priv fn sim_item_stack_click_set_result_locked(mut st: SimState, r: ItemStackClickResult) -> bool {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+    let .Some(c) = st.tooltip.stack_click_ctx else { return false }
+    if (c.flags & STACK_CLICK_FLAG_ALLOW_MOD) == 0u16 { return false }
+    if !is_valid_stack_click_tuple(r.self_item_hash, r.self_meta_id, r.self_count) { return false }
+    if !is_valid_stack_click_tuple(r.other_item_hash, r.other_meta_id, r.other_count) { return false }
+    st.tooltip.stack_click_result = .Some(r)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Bmod vtable proxy helpers
+// ---------------------------------------------------------------------------
+
+priv fn bmod_call_tooltip_text(
+    ctx: VtableCallCtx,
+    op: u32,
+    text: str,
+    rgba: u32,
+    flags: u8,
+    max_bytes: u64,
+    flag_mask: u8,
+    allow_empty: bool,
+) -> bool needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+    if (flags & (~flag_mask)) != 0u8 { return false }
+    let tb: [u8] = text
+    if (!allow_empty && tb.len() == 0u64) || tb.len() > max_bytes { return false }
+    let req: [u8; 520] = [0u8; 520]
+    let total: u64 = TOOLTIP_TEXT_REQ_HDR_BYTES + tb.len()
+    wire.put_u32_le(mut req, 0u64, rgba)
+    req[4u64] = flags
+    req[5u64] = 0u8
+    wire.put_u16_le(mut req, 6u64, tb.len().to_u16())
+    if tb.len() > 0u64 {
+        let _: u64 = copy_bytes_into(tb, mut req[TOOLTIP_TEXT_REQ_HDR_BYTES..total])
+    }
+    bmod_call_bool(ctx, abi_vtable.SVC_UI, op, req[0u64..total])
+}
+
+priv fn bmod_call_tooltip_add_component(
+    ctx: VtableCallCtx,
+    width: u16,
+    height: u16,
+    cmds: [u8],
+) -> u32 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return 0u32 }
+    if width > TOOLTIP_MAX_COMP_DIM || height > TOOLTIP_MAX_COMP_DIM || cmds.len() > TOOLTIP_MAX_COMP_BYTES {
+        return 0u32
+    }
+    let total: u64 = TOOLTIP_COMP_REQ_HDR_BYTES + cmds.len()
+    if total <= 256u64 {
+        let req: [u8; 256] = [0u8; 256]
+        wire.put_u16_le(mut req, 0u64, width)
+        wire.put_u16_le(mut req, 2u64, height)
+        wire.put_u32_le(mut req, 4u64, cmds.len().to_u32())
+        if cmds.len() > 0u64 {
+            let _: u64 = copy_bytes_into(cmds, mut req[TOOLTIP_COMP_REQ_HDR_BYTES..total])
+        }
+        return bmod_call_u32_or(ctx, abi_vtable.SVC_UI, OP_UI_TOOLTIP_ADD_COMPONENT, req[0u64..total], 0u32)
+    }
+    let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let rv: [u8] = req.view_of_mut()
+    wire.put_u16_le(mut rv, 0u64, width)
+    wire.put_u16_le(mut rv, 2u64, height)
+    wire.put_u32_le(mut rv, 4u64, cmds.len().to_u32())
+    let _: u64 = copy_bytes_into(cmds, mut rv[TOOLTIP_COMP_REQ_HDR_BYTES..total])
+    bmod_call_u32_or(ctx, abi_vtable.SVC_UI, OP_UI_TOOLTIP_ADD_COMPONENT, req.view_of(), 0u32)
+}
+
+priv fn bmod_call_item_tooltip_lines(
+    ctx: VtableCallCtx,
+    item_hash: u64,
+    meta_id: u32,
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_UI) || item_hash == 0u64 || meta_id == META_ID_INVALID {
+        return TOOLTIP_ERR_NOT_FOUND
+    }
+    let want: u64 = if out.len() < TOOLTIP_MAX_QUERY_BYTES { out.len() } else { TOOLTIP_MAX_QUERY_BYTES }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, meta_id)
+    wire.put_u32_le(mut req, 12u64, want.to_u32())
+    let rcap: u64 = 4u64 + want
+    if rcap <= 512u64 {
+        let resp: [u8; 512] = [0u8; 512]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_ITEM_TOOLTIP_LINES, req, mut resp[0u64..rcap]) else {
+            return TOOLTIP_ERR_NOT_FOUND
+        }
+        if n < 4u64 { return TOOLTIP_ERR_NOT_FOUND }
+        let full: u32 = wire.get_u32_le(resp, 0u64)
+        if full == 0xFFFF_FFFFu32 { return TOOLTIP_ERR_NOT_FOUND }
+        let copied: u64 = n - 4u64
+        if copied > 0u64 && copied <= out.len() {
+            let _: u64 = copy_bytes_into(resp[4u64..n], mut out[0u64..copied])
+        }
+        return full.to_i64()
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(rcap, 0u8)
+    let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_ITEM_TOOLTIP_LINES, req, mut resp.view_of_mut()) else {
+        return TOOLTIP_ERR_NOT_FOUND
+    }
+    if n < 4u64 { return TOOLTIP_ERR_NOT_FOUND }
+    let rv: [u8] = resp.view_of()
+    let full: u32 = wire.get_u32_le(rv, 0u64)
+    if full == 0xFFFF_FFFFu32 { return TOOLTIP_ERR_NOT_FOUND }
+    let copied: u64 = n - 4u64
+    if copied > 0u64 && copied <= out.len() {
+        let _: u64 = copy_bytes_into(rv[4u64..n], mut out[0u64..copied])
+    }
+    full.to_i64()
+}

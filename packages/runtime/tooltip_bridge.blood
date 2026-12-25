@@ -1,0 +1,312 @@
+namespace runtime
+
+// Synchronous FFM host-query bridge for:
+//   - `HOOK_ITEM_TOOLTIP` client-only `Ui` opcodes (`0x054F..0x0557`, `HQ 14..22`)
+//   - Server-authoritative bundle-style slot stacking on `HOOK_ITEM_ACTION` (`0x083E..0x083F`, `HQ 23..24`)
+//
+// Reuses `marrow.ctl.host_query_fn` (`sys.SysC.msys_host_query_call*`) with zero
+// new C ABI exports and zero extra off-heap mailboxes.
+
+/// Synchronous host-query opcode: read active 56-byte `TooltipContext`.
+pub const HQ_TOOLTIP_CONTEXT: u32 = 14u32
+/// Synchronous host-query opcode: OR `TOOLTIP_SUPPRESS_*` bits into the active tooltip.
+pub const HQ_TOOLTIP_SUPPRESS: u32 = 15u32
+/// Synchronous host-query opcode: append a styled line to the active tooltip.
+pub const HQ_TOOLTIP_ADD_LINE: u32 = 16u32
+/// Synchronous host-query opcode: add an embedded `ClientTooltipComponent` (or `(0, 0)` tracker).
+pub const HQ_TOOLTIP_ADD_COMPONENT: u32 = 17u32
+/// Synchronous host-query opcode: set the dynamic display name override for the active tooltip/name query.
+pub const HQ_TOOLTIP_SET_NAME: u32 = 18u32
+/// Synchronous host-query opcode: read 32-byte `TooltipPlacement` for `slot_tag`.
+pub const HQ_TOOLTIP_PLACED_RECT: u32 = 19u32
+/// Synchronous host-query opcode: lock or unlock a container slot's vanilla tooltip.
+pub const HQ_TOOLTIP_LOCK_SLOT: u32 = 20u32
+/// Synchronous host-query opcode: query encoded vanilla tooltip lines for `(item_hash, meta_id)`.
+pub const HQ_ITEM_TOOLTIP_LINES: u32 = 21u32
+/// Synchronous host-query opcode: queue a one-shot vanilla item tooltip for `(item_hash, meta_id, count, x, y)`.
+pub const HQ_TOOLTIP_SHOW_ITEM: u32 = 22u32
+/// Synchronous host-query opcode: read active 48-byte `ItemStackClickContext`.
+pub const HQ_ITEM_STACK_CLICK_CONTEXT: u32 = 23u32
+/// Synchronous host-query opcode: stage (32 bytes) or clear (0 bytes) `ItemStackClickResult`.
+pub const HQ_ITEM_STACK_CLICK_SET_RESULT: u32 = 24u32
+
+priv fn rt_set_in_item_tooltip(active: bool) needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].in_item_tooltip = active
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn rt_clear_stack_click_on_trap() needs { sys.SysC } {
+    if sys.SysC.msys_host_query_get_fn() == 0u64 {
+        return
+    }
+    let empty: [u8; 0] = []
+    let resp: [u8; 1] = [0u8; 1]
+    let _: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_STACK_CLICK_SET_RESULT, empty, mut resp)
+}
+
+priv fn rt_tooltip_ui_state(bh: u64) -> (bool, bool) needs { sys.SysC } {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let denied: bool = b_sl[0u64].is_server_hook || svc_recipes_is_dedicated_server(b_sl[0u64])
+    let in_tt: bool = b_sl[0u64].in_item_tooltip
+    rt_box_put<HostBridge>(bh, move b_bx)
+    (denied, in_tt)
+}
+
+priv fn rt_tooltip_call_bool(hq_op: u32, in_bytes: [u8]) -> bool needs { sys.SysC } {
+    if sys.SysC.msys_host_query_get_fn() == 0u64 {
+        return false
+    }
+    let resp: [u8; 1] = [0u8; 1]
+    let rc: i64 = sys.SysC.msys_host_query_call(hq_op, in_bytes, mut resp)
+    rc == 1i64 && resp[0u64] == 1u8
+}
+
+priv fn svc_ui_tooltip(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let (denied, in_tt): (bool, bool) = rt_tooltip_ui_state(bh)
+    if denied {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_UI_TOOLTIP_CONTEXT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 57u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let out: [u8; 57] = [0u8; 57]
+        if !in_tt || sys.SysC.msys_host_query_get_fn() == 0u64 {
+            return svc_reply_bytes(out_ptr, out_cap, out[0u64..1u64])
+        }
+        let empty: [u8; 0] = []
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_TOOLTIP_CONTEXT, empty, mut out[1u64..57u64])
+        if rc != 56i64 {
+            out[0u64] = 0u8
+            return svc_reply_bytes(out_ptr, out_cap, out[0u64..1u64])
+        }
+        out[0u64] = 1u8
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if op == marrow.OP_UI_TOOLTIP_SUPPRESS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let mask: u32 = wire.get_u32_le(in_bytes, 0u64)
+        if !in_tt || (mask & (~marrow.TOOLTIP_SUPPRESS_MASK)) != 0u32 {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        return svc_reply_bool(out_ptr, out_cap, rt_tooltip_call_bool(HQ_TOOLTIP_SUPPRESS, in_bytes))
+    }
+    if op == marrow.OP_UI_TOOLTIP_ADD_LINE || op == marrow.OP_UI_TOOLTIP_SET_NAME {
+        if in_bytes.len() < marrow.TOOLTIP_TEXT_REQ_HDR_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let flags: u8 = in_bytes[4u64]
+        let tlen: u64 = wire.get_u16_le(in_bytes, 6u64).to_u64()
+        if marrow.TOOLTIP_TEXT_REQ_HDR_BYTES + tlen != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let is_name: bool = op == marrow.OP_UI_TOOLTIP_SET_NAME
+        let max_b: u64 = if is_name { marrow.TOOLTIP_MAX_NAME_BYTES } else { marrow.TOOLTIP_HOOK_MAX_LINE_BYTES }
+        let fmask: u8 = if is_name { marrow.TOOLTIP_NAME_FLAG_MASK } else { marrow.TOOLTIP_HOOK_LINE_FLAG_MASK }
+        if !in_tt || (flags & (~fmask)) != 0u8 || tlen > max_b || (is_name && tlen == 0u64) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if tlen > 0u64 && !std.bytes.is_valid_utf8(in_bytes[marrow.TOOLTIP_TEXT_REQ_HDR_BYTES..in_bytes.len()]) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let hq: u32 = if is_name { HQ_TOOLTIP_SET_NAME } else { HQ_TOOLTIP_ADD_LINE }
+        return svc_reply_bool(out_ptr, out_cap, rt_tooltip_call_bool(hq, in_bytes))
+    }
+    if op == marrow.OP_UI_TOOLTIP_ADD_COMPONENT {
+        if in_bytes.len() < marrow.TOOLTIP_COMP_REQ_HDR_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let w: u16 = wire.get_u16_le(in_bytes, 0u64)
+        let h: u16 = wire.get_u16_le(in_bytes, 2u64)
+        let clen: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        if marrow.TOOLTIP_COMP_REQ_HDR_BYTES + clen != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if !in_tt || w > marrow.TOOLTIP_MAX_COMP_DIM || h > marrow.TOOLTIP_MAX_COMP_DIM {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        if !marrow.validate_tooltip_cmds(in_bytes[marrow.TOOLTIP_COMP_REQ_HDR_BYTES..in_bytes.len()]) {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        if sys.SysC.msys_host_query_get_fn() == 0u64 {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        let resp: [u8; 4] = [0u8; 4]
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_TOOLTIP_ADD_COMPONENT, in_bytes, mut resp)
+        let tag: u32 = if rc == 4i64 { wire.get_u32_le(resp, 0u64) } else { 0u32 }
+        return svc_reply_u32(out_ptr, out_cap, tag)
+    }
+    if op == marrow.OP_UI_TOOLTIP_PLACED_RECT {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 33u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let out: [u8; 33] = [0u8; 33]
+        if sys.SysC.msys_host_query_get_fn() == 0u64 {
+            return svc_reply_bytes(out_ptr, out_cap, out[0u64..1u64])
+        }
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_TOOLTIP_PLACED_RECT, in_bytes, mut out[1u64..33u64])
+        if rc != 32i64 {
+            out[0u64] = 0u8
+            return svc_reply_bytes(out_ptr, out_cap, out[0u64..1u64])
+        }
+        out[0u64] = 1u8
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if op == marrow.OP_UI_TOOLTIP_LOCK_SLOT {
+        if in_bytes.len() != marrow.TOOLTIP_LOCK_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return svc_reply_bool(out_ptr, out_cap, rt_tooltip_call_bool(HQ_TOOLTIP_LOCK_SLOT, in_bytes))
+    }
+    if op == marrow.OP_UI_ITEM_TOOLTIP_LINES {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let item_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID || sys.SysC.msys_host_query_get_fn() == 0u64 {
+            return svc_reply_u32(out_ptr, out_cap, 0xFFFF_FFFFu32)
+        }
+        let fit: u64 = out_cap.to_u64() - 4u64
+        let want0: u64 = if req_max < fit { req_max } else { fit }
+        let want: u64 = if want0 < marrow.TOOLTIP_MAX_QUERY_BYTES { want0 } else { marrow.TOOLTIP_MAX_QUERY_BYTES }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        wire.put_u32_le(mut req, 12u64, want.to_u32())
+        let rcap: u32 = (4u64 + want).to_u32()
+        let rc: i64 = sys.SysC.msys_host_query_call_raw(HQ_ITEM_TOOLTIP_LINES, req, out_ptr, rcap)
+        if rc < 4i64 || rc > rcap.to_i64() {
+            return svc_reply_u32(out_ptr, out_cap, 0xFFFF_FFFFu32)
+        }
+        return rc.to_i32()
+    }
+    if op == marrow.OP_UI_TOOLTIP_SHOW_ITEM {
+        if in_bytes.len() != marrow.TOOLTIP_SHOW_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let item_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let count: u32 = wire.get_u32_le(in_bytes, 12u64)
+        if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID || count == 0u32 {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        return svc_reply_bool(out_ptr, out_cap, rt_tooltip_call_bool(HQ_TOOLTIP_SHOW_ITEM, in_bytes))
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn rtw_item_stack_click_context(bh: u64) -> Option<marrow.ItemStackClickContext> needs { sys.SysC } {
+    if bh == 0u64 || sys.SysC.msys_host_query_get_fn() == 0u64 {
+        return .None
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let denied: bool = rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if denied {
+        return .None
+    }
+    let empty: [u8; 0] = []
+    let resp: [u8; 48] = [0u8; 48]
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_STACK_CLICK_CONTEXT, empty, mut resp)
+    if rc != 48i64 {
+        return .None
+    }
+    marrow.decode_item_stack_click_context(resp)
+}
+
+priv fn rtw_item_stack_click_set_result(
+    bh: u64,
+    self_item_hash: u64,
+    self_meta_id: u32,
+    self_count: u32,
+    other_item_hash: u64,
+    other_meta_id: u32,
+    other_count: u32,
+) -> bool needs { sys.SysC } {
+    if bh == 0u64 || sys.SysC.msys_host_query_get_fn() == 0u64 {
+        return false
+    }
+    if !marrow.is_valid_stack_click_tuple(self_item_hash, self_meta_id, self_count)
+        || !marrow.is_valid_stack_click_tuple(other_item_hash, other_meta_id, other_count)
+    {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let denied: bool = rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if denied {
+        return false
+    }
+    let req: [u8; 32] = [0u8; 32]
+    let r: marrow.ItemStackClickResult = marrow.ItemStackClickResult {
+        self_item_hash: self_item_hash, self_meta_id: self_meta_id, self_count: self_count,
+        other_item_hash: other_item_hash, other_meta_id: other_meta_id, other_count: other_count,
+    }
+    if !marrow.encode_item_stack_click_result(mut req, r) {
+        return false
+    }
+    rt_tooltip_call_bool(HQ_ITEM_STACK_CLICK_SET_RESULT, req)
+}
+
+priv fn svc_ww_stack_click(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let denied: bool = rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if denied {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_WW_ITEM_STACK_CLICK_CONTEXT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 49u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let out: [u8; 49] = [0u8; 49]
+        if sys.SysC.msys_host_query_get_fn() == 0u64 {
+            return svc_reply_bytes(out_ptr, out_cap, out[0u64..1u64])
+        }
+        let empty: [u8; 0] = []
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_STACK_CLICK_CONTEXT, empty, mut out[1u64..49u64])
+        if rc != 48i64 {
+            out[0u64] = 0u8
+            return svc_reply_bytes(out_ptr, out_cap, out[0u64..1u64])
+        }
+        out[0u64] = 1u8
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if op == marrow.OP_WW_ITEM_STACK_CLICK_SET_RESULT {
+        if in_bytes.len() != marrow.STACK_CLICK_RESULT_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let .Some(r) = marrow.decode_item_stack_click_result(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if !marrow.is_valid_stack_click_tuple(r.self_item_hash, r.self_meta_id, r.self_count)
+            || !marrow.is_valid_stack_click_tuple(r.other_item_hash, r.other_meta_id, r.other_count)
+        {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        return svc_reply_bool(out_ptr, out_cap, rt_tooltip_call_bool(HQ_ITEM_STACK_CLICK_SET_RESULT, in_bytes))
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}

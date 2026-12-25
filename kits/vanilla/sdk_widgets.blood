@@ -1524,6 +1524,65 @@ pub fn mc_tooltip_sdk(id: str, title_rich: str, lines: [str]) needs { marrow.Ui 
     sdk_tooltip_impl(id, title_rich, text.COLOR_WHITE, lines, text.COLOR_GRAY, SDK_HC_DEFAULT_BORDER, false)
 }
 
+/// Queries vanilla `marrow.Ui.item_tooltip_lines(item_hash, meta_id)` and renders a Minecraft-native
+/// post-GUI tooltip (for `MarrowScreen` and JEI-style overlays) with optional trailing `extra_lines`.
+/// Returns `false` without drawing when the item or `meta_id` is unavailable.
+pub fn mc_item_tooltip_sdk(
+    id: str,
+    item_hash: u64,
+    meta_id: u32,
+    extra_lines: [str],
+    mod_name: str,
+) -> bool needs { marrow.Ui } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let full: i64 = marrow.Ui.item_tooltip_lines(item_hash, meta_id, mut buf.view_of_mut())
+    if full < 4i64 {
+        return false
+    }
+    if full.to_u64() > buf.len() && full.to_u64() <= marrow.TOOLTIP_MAX_QUERY_BYTES {
+        buf = Vec.filled<u8>(full.to_u64(), 0u8)
+        if marrow.Ui.item_tooltip_lines(item_hash, meta_id, mut buf.view_of_mut()) < 4i64 {
+            return false
+        }
+    }
+    let bv: [u8] = buf.view_of()
+    let .Some((cnt, _)) = marrow.decode_tooltip_lines_header(bv) else { return false }
+    if cnt == 0u16 {
+        return false
+    }
+    let title: str = ""
+    let lore: Vec<str> = []
+    let cols: Vec<u32> = []
+    let off: u64 = marrow.TOOLTIP_LINES_HDR_BYTES
+    let i: u16 = 0u16
+    while i < cnt {
+        let .Some((sp, next)) = marrow.decode_tooltip_line_at(bv, off) else { break }
+        let sb: Vec<u8> = Vec.with_capacity<u8>(sp.text_len)
+        let si: u64 = 0u64
+        while si < sp.text_len {
+            sb.push(bv[sp.text_off + si])
+            si += 1u64
+        }
+        let s: str = std.text.from_utf8(sb) ?? ""
+        if i == 0u16 {
+            title = s
+        } else {
+            lore.push(s)
+            cols.push(if sp.rgba != 0u32 { sp.rgba } else { text.COLOR_GRAY })
+        }
+        off = next
+        i += 1u16
+    }
+    let ei: u64 = 0u64
+    while ei < extra_lines.len() {
+        lore.push(extra_lines[ei].clone())
+        cols.push(text.COLOR_GRAY)
+        ei += 1u64
+    }
+    draw_mc_tooltip_sdk(id, title, lore.view_of(), cols.view_of(), mod_name)
+    true
+}
+
 /// Emits a pointer-anchored Minecraft tooltip respecting `th`'s high-contrast inner
 /// focus border when `th.mode == ThemeMode.HighContrast`.
 pub fn mc_tooltip_themed_sdk(

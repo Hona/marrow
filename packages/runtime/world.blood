@@ -6772,6 +6772,12 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let mod_slot: u32 = b_sl[0u64].active_mod_slot
         rtw_container_drain_deltas_for(mut b_sl[0u64], mod_slot, mut out)
     }
+    fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
+        rtw_item_stack_click_context(h)
+    }
+    fn item_stack_click_set_result(self_item_hash: u64, self_meta_id: u32, self_count: u32, other_item_hash: u64, other_meta_id: u32, other_count: u32) -> bool {
+        rtw_item_stack_click_set_result(h, self_item_hash, self_meta_id, self_count, other_item_hash, other_meta_id, other_count)
+    }
 }
 
 priv fn rtw_cfg_key_has_mod_prefix(mod_raw: [u8], key_raw: [u8]) -> bool {

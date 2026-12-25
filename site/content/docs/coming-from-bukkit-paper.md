@@ -18,7 +18,7 @@ Marrow preserves that crisp, server-friendly workflow with `side: .Server` in `m
 |---|---|---|
 | plugin.yml / paper-plugin.yml | `marrow.blood` (`side: .Server` or `.Both`) | Declares explicit `caps` and `hooks`; validated before launch. |
 | JavaPlugin (onEnable / onDisable) | Plain `on_init` / `on_shutdown` functions | No base class inheritance or reflection plugin loader. |
-| Listener + @EventHandler | `hooks: [...]` (`HOOK_BLOCK_INTERACT`, etc.) | Static dispatch across 50 typed hooks; crashing mods are quarantined. |
+| Listener + @EventHandler | `hooks: [...]` (`HOOK_BLOCK_INTERACT`, etc.) | Static dispatch across 51 typed hooks; crashing mods are quarantined. |
 | CommandExecutor + TabCompleter | `cmd.CmdTree` + `HOOK_COMMAND_EXEC` | Brigadier-style typed parser with selectors, ranges, `min_perm`, and `cmd.suggest`. |
 | BukkitScheduler.runTaskTimer | `HOOK_SERVER_TICK` (`on_server_tick`) | Deterministic 20 Hz tick counter with no hidden thread races. |
 | InventoryHolder + InventoryClickEvent | `storage.PlayerInvMirror` + `apply_container_click` | Exact `doClick` solver emitting `InvDelta` (or native `marrow.WorldWrite.open_screen` UI on `.Both`). |
