@@ -9,7 +9,8 @@ A task is **not done** until all applicable items below pass against the real co
 5. **Docs & receipts:** Keep `///` doc comments directly above every `pub` item (no blank line between doc and item) for `site/scripts/gen_docs.ts`. Never fabricate benchmark numbers; record `null` or `pending` until measured on hardware.
 
 ## Stop-and-Log Dogfooding Ledgers
-- **Marrow bugs, missing SDK/host/E2E primitives, or API friction:** Do **not** build fragile workarounds or fake stubs. Log the exact issue in `site/docs/ledgers/BLOCKERS.md` (next `BLK-XXX` ID) and stop cleanly so Marrow core can fix it first.
+- **File GitHub issues for any feedback:** We have full control over Marrow's future, any mild API annoyance, missing feature, bug, perf issue, missing docs, ANY feedback - PLEASE quickly file a GitHub issue for tracking, then continue with your current task. File in `MarrowMC/marrow` (or the owning `MarrowMC/*` repo) following `.github/ISSUE_TEMPLATE/*.yml` after a quick duplicate check; report security bugs privately per `CONTRIBUTING.md`.
+- **Hard blockers (no fragile workarounds):** Do **not** build fragile workarounds or fake stubs. If a Marrow bug or missing SDK/host/E2E primitive blocks your current task, file a GitHub issue, log the exact issue in `site/docs/ledgers/BLOCKERS.md` (next `BLK-XXX` ID), and stop cleanly so Marrow core can fix it first.
 - **Blood language, compiler, runtime, or stdlib issues:** Whenever you work around a Blood bug, quirk, or missing feature, append it to `site/docs/ledgers/BLOOD_FEEDBACK.md` (next `BLD-XXX` ID) with exact toolchain version, symptom, workaround, and desired fix.
 
 ## Writing Style
