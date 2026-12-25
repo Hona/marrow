@@ -1962,7 +1962,10 @@ test "add and update skip incompatible clot versions and fail closed when none f
                 id: "jei"
                 version: "0.0.6"
                 needs_pc_access: false
-                layers: [reg_test_layer("code", packed[0u64].blake3, "", 0u32, "")]
+                layers: [
+                    reg_test_layer("code", packed[0u64].blake3, "", 0u32, ""),
+                    reg_test_layer(host_kind, c5_b3, want_hash, abi_ver, "0.3.7"),
+                ]
             }]
         }) is .Ok
         let lock_v6_before: str = fs_read_text(pjoin_os(inst_newer, STORE_LOCK_FILENAME)) ?? ""
@@ -1971,6 +1974,31 @@ test "add and update skip incompatible clot versions and fail closed when none f
         assert upd_nodown.contains("\"updates\":[]")
         assert !upd_nodown.contains("\"warnings\"")
         assert (fs_read_text(pjoin_os(inst_newer, STORE_LOCK_FILENAME)) ?? "") == lock_v6_before
+
+        // 9b. When that newer locked version also lacks a compatible .clot layer, still do not downgrade,
+        // but warn loudly instead of reporting "everything is up to date" (#970).
+        let inst_newer_nc: str = pjoin_os(root, "inst-newer-noclot")
+        assert save_lock(inst_newer_nc, StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod {
+                id: "jei"
+                version: "0.0.6"
+                needs_pc_access: false
+                layers: [reg_test_layer("code", packed[0u64].blake3, "", 0u32, "")]
+            }]
+        }) is .Ok
+        let lock_v6_nc_before: str = fs_read_text(pjoin_os(inst_newer_nc, STORE_LOCK_FILENAME)) ?? ""
+        assert cmd_update(["update", "--apply", "--json", "--instance", inst_newer_nc.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let upd_nc_json: str = install_capture_take(out_cap)
+        assert upd_nc_json.contains("\"updates\":[]")
+        assert upd_nc_json.contains("\"warnings\"")
+        assert upd_nc_json.contains("jei@0.0.6") && upd_nc_json.contains("not downgrading automatically")
+        assert upd_nc_json.contains("marrow add jei@0.0.5")
+        assert (fs_read_text(pjoin_os(inst_newer_nc, STORE_LOCK_FILENAME)) ?? "") == lock_v6_nc_before
+        assert cmd_update(["update", "--instance", inst_newer_nc.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let upd_nc_txt: str = install_capture_take(out_cap)
+        assert !upd_nc_txt.contains("everything is up to date")
+        assert upd_nc_txt.contains("no updates available (1 mod(s) have no compatible .clot layer)")
 
         // 10. update rejects id@ver cleanly (only bare mod ids are supported) and leaves lock untouched.
         assert cmd_update(["update", "jei@0.0.6", "--apply", "--json", "--instance", inst_jei.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
@@ -2406,5 +2434,583 @@ test "registry_add_and_play_resolve_transitive_deps" {
         assert cmd_add(["add", "uses-evil", "--instance", play_fail.clone(), "--home", evil_home, "--registry", reg.clone()]) == 1u8
         let _evil_err: str = install_capture_take(err_cap)
         assert !fs_exists(pjoin_os(play_fail, STORE_LOCK_FILENAME))
+    }
+}
+
+test "update_apply_stages_clots_on_standalone_server_issue_969" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+
+    provide {
+        InstallCaptureStdio(out_cap, err_cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let .Some(host_kind) = host_clot_layer_kind_for(host_os(), host_cpu()) else {
+            return
+        }
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-reg-969") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer fs_remove_tree_quiet(root)
+
+        let src_dir: str = pjoin_os(root, "src")
+        let reg: str = pjoin_os(root, "reg")
+        let reg_mods: str = pjoin_os(reg, "mods")
+        let reg_packs: str = pjoin_os(reg, "packs")
+        let files_dir: str = pjoin_os(reg, "files")
+        let home: str = pjoin_os(root, "home")
+        assert fs_mkdir_all(src_dir)
+        assert fs_mkdir_all(reg_mods)
+        assert fs_mkdir_all(reg_packs)
+        assert fs_mkdir_all(files_dir)
+
+        assert fs_write_text(pjoin_os(src_dir, "marrow.blood"), "Mod {\n    id: \"sample\"\n    name: \"Sample\"\n    version: \"0.0.1\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        let .Ok(packed) = pack_mod_layers(src_dir, files_dir) else { assert false; return }
+        let code_layer: str = "{\"kind\":\"code\",\"blake3\":\"${packed[0u64].blake3}\",\"size\":${packed[0u64].size},\"urls\":[\"files/${packed[0u64].file}\"]}"
+
+        let want_hash: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH)
+        let abi_ver: u32 = abi_vtable.ABI_VTABLE_VERSION
+        let sep: str = if is_win() { ";" } else { ":" }
+
+        let (j4_bytes, j4_b3) = reg_test_make_clot("jei", "0.0.4")
+        let (j5_bytes, j5_b3) = reg_test_make_clot("jei", "0.0.5")
+        let (v1_bytes, v1_b3) = reg_test_make_clot("vessel", "0.0.1")
+        let (v2_bytes, v2_b3) = reg_test_make_clot("vessel", "0.0.2")
+        let (cl_bytes, cl_b3) = reg_test_make_clot("clumps", "0.1.0")
+        assert j4_b3 != j5_b3 && v1_b3 != v2_b3
+        assert fs_write_bytes(pjoin_os(files_dir, "jei-0.0.4.clot"), j4_bytes.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "jei-0.0.5.clot"), j5_bytes.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "vessel-0.0.1.clot"), v1_bytes.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "vessel-0.0.2.clot"), v2_bytes.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "clumps-0.1.0.clot"), cl_bytes.view_of())
+
+        let j4_ver: str = "{\"version\":\"0.0.4\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${host_kind}\",\"blake3\":\"${j4_b3}\",\"size\":${j4_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/jei-0.0.4.clot\"]}]}"
+        let j5_ver: str = "{\"version\":\"0.0.5\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${host_kind}\",\"blake3\":\"${j5_b3}\",\"size\":${j5_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/jei-0.0.5.clot\"]}]}"
+        let v1_ver: str = "{\"version\":\"0.0.1\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${host_kind}\",\"blake3\":\"${v1_b3}\",\"size\":${v1_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/vessel-0.0.1.clot\"]}]}"
+        let v2_ver: str = "{\"version\":\"0.0.2\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${host_kind}\",\"blake3\":\"${v2_b3}\",\"size\":${v2_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/vessel-0.0.2.clot\"]}]}"
+        let cl_ver: str = "{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[${code_layer},{\"kind\":\"${host_kind}\",\"blake3\":\"${cl_b3}\",\"size\":${cl_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/clumps-0.1.0.clot\"]}]}"
+
+        assert fs_write_text(pjoin_os(reg_mods, "jei.json"), "{\"schema\":1,\"id\":\"jei\",\"name\":\"JEI\",\"versions\":[${j4_ver}]}")
+        assert fs_write_text(pjoin_os(reg_mods, "vessel.json"), "{\"schema\":1,\"id\":\"vessel\",\"name\":\"Vessel\",\"versions\":[${v1_ver}]}")
+        assert fs_write_text(pjoin_os(reg_mods, "clumps.json"), "{\"schema\":1,\"id\":\"clumps\",\"name\":\"Clumps\",\"versions\":[${cl_ver}]}")
+        assert fs_write_text(pjoin_os(reg_packs, "starter.json"), "{\"schema\":1,\"id\":\"starter\",\"name\":\"Starter\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.0.5\",\"mc\":\"26.4.1\",\"mods\":[{\"id\":\"jei\",\"version\":\"0.0.4\"},{\"id\":\"vessel\",\"version\":\"0.0.1\"}]}]}")
+
+        // 1. Simulate dedicated server initialized via `marrow play starter@0.0.5 --instance srv`,
+        //    plus an extra mod added via `marrow add clumps` and an unmanaged custom .clot.
+        let srv: str = pjoin_os(root, "srv")
+        let srv_mods: str = pjoin_os(srv, "mods")
+        let s_clumps: str = pjoin_os(srv_mods, "clumps.clot")
+        let s_jei: str = pjoin_os(srv_mods, "jei.clot")
+        let s_vessel: str = pjoin_os(srv_mods, "vessel.clot")
+        let s_custom: str = pjoin_os(srv_mods, "custom-local.clot")
+
+        assert cmd_play(["play", "starter@0.0.5", "--instance", srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let _play_out: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        assert std.bytes.eq((fs_read_bytes(s_jei) ?? Vec.new<u8>()).view_of(), j4_bytes.view_of())
+
+        assert cmd_add(["add", "clumps", "--instance", srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let add_out: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        assert std.bytes.eq((fs_read_bytes(s_clumps) ?? Vec.new<u8>()).view_of(), cl_bytes.view_of())
+        let exp_clot: str = "${prism_fwd_slashes(prism_to_abs_path(s_clumps))}${sep}${prism_fwd_slashes(prism_to_abs_path(s_jei))}${sep}${prism_fwd_slashes(prism_to_abs_path(s_vessel))}"
+        assert add_out.contains("staged 3 .clot file(s)")
+        assert add_out.contains("-Dmarrow.clot=${exp_clot}")
+
+        let custom_data: str = "unmanaged-custom-clot-bytes"
+        assert fs_write_text(s_custom, custom_data)
+
+        // 2. Publish jei 0.0.5. Dry-run leaves lock and mods/jei.clot untouched.
+        assert fs_write_text(pjoin_os(reg_mods, "jei.json"), "{\"schema\":1,\"id\":\"jei\",\"name\":\"JEI\",\"versions\":[${j4_ver},${j5_ver}]}")
+        let lock_before: str = fs_read_text(pjoin_os(srv, STORE_LOCK_FILENAME)) ?? ""
+        assert cmd_update(["update", "jei", "--instance", srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let dry_out: str = install_capture_take(out_cap)
+        assert dry_out.contains("jei: 0.0.4 -> 0.0.5")
+        assert std.bytes.eq((fs_read_bytes(s_jei) ?? Vec.new<u8>()).view_of(), j4_bytes.view_of())
+        assert (fs_read_text(pjoin_os(srv, STORE_LOCK_FILENAME)) ?? "") == lock_before
+
+        // 3. `marrow update jei --apply` atomically replaces mods/jei.clot, keeps clumps/vessel/custom, and prints -Dmarrow.clot=.
+        assert cmd_update(["update", "jei", "--apply", "--instance", srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let upd_out: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        assert upd_out.contains("jei: 0.0.4 -> 0.0.5")
+        assert upd_out.contains("updated 1 mod(s)")
+        assert upd_out.contains("staged 3 .clot file(s)")
+        assert upd_out.contains("-Dmarrow.clot=${exp_clot}")
+        assert !upd_out.contains("not a PrismLauncher instance")
+        assert std.bytes.eq((fs_read_bytes(s_jei) ?? Vec.new<u8>()).view_of(), j5_bytes.view_of())
+        assert std.bytes.eq((fs_read_bytes(s_vessel) ?? Vec.new<u8>()).view_of(), v1_bytes.view_of())
+        assert std.bytes.eq((fs_read_bytes(s_clumps) ?? Vec.new<u8>()).view_of(), cl_bytes.view_of())
+        assert (fs_read_text(s_custom) ?? "") == custom_data
+        let .Some(sl_raw) = fs_read_bytes(pjoin_os(srv, STORE_LOCK_FILENAME)) else { assert false; return }
+        let .Ok(sl) = parse_store_lock(sl_raw.view_of()) else { assert false; return }
+        assert sl.mods.len() == 3u64
+        assert sl.mods[0u64].id == "clumps" && sl.mods[0u64].version == "0.1.0"
+        assert sl.mods[1u64].id == "jei" && sl.mods[1u64].version == "0.0.5"
+        assert sl.mods[2u64].id == "vessel" && sl.mods[2u64].version == "0.0.1"
+
+        // 4. `--json` update also stages and exposes `reason`, `clot`, and `staged_clots`.
+        assert fs_write_text(pjoin_os(reg_mods, "vessel.json"), "{\"schema\":1,\"id\":\"vessel\",\"name\":\"Vessel\",\"versions\":[${v1_ver},${v2_ver}]}")
+        assert cmd_update(["update", "vessel", "--apply", "--json", "--instance", srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let vj: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        assert vj.contains("\"reason\":\"upgrade\"")
+        let vj_clot: str = try { std.json.Cursor.new(vj).field("clot")?.as_str()? } catch { std.json.Bad { .. } => "" }
+        assert vj_clot == exp_clot
+        let vj_arr_ok: bool = try { std.json.Cursor.new(vj).field("staged_clots")?.kind()? == .Array } catch { std.json.Bad { .. } => false }
+        assert vj_arr_ok
+        assert std.bytes.eq((fs_read_bytes(s_vessel) ?? Vec.new<u8>()).view_of(), v2_bytes.view_of())
+
+        // 5. Recovery from prior split-brain (lock says jei 0.0.5, mods/jei.clot is still 0.0.4).
+        assert fs_write_bytes(s_jei, j4_bytes.view_of())
+        assert cmd_update(["update", "jei", "--instance", srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let stale_dry: str = install_capture_take(out_cap)
+        assert !stale_dry.contains("everything is up to date")
+        assert stale_dry.contains("out of sync") && stale_dry.contains("jei@0.0.5")
+        assert std.bytes.eq((fs_read_bytes(s_jei) ?? Vec.new<u8>()).view_of(), j4_bytes.view_of())
+
+        assert cmd_update(["update", "jei", "--apply", "--instance", srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let stale_fix: str = install_capture_take(out_cap)
+        assert !stale_fix.contains("everything is up to date")
+        assert stale_fix.contains("re-staged 1 out-of-date .clot file(s)")
+        assert stale_fix.contains("-Dmarrow.clot=${exp_clot}")
+        assert std.bytes.eq((fs_read_bytes(s_jei) ?? Vec.new<u8>()).view_of(), j5_bytes.view_of())
+
+        // Same recovery via --json and via `marrow sync` after deleting a staged .clot.
+        assert fs_write_bytes(s_jei, j4_bytes.view_of())
+        assert cmd_update(["update", "jei", "--apply", "--json", "--instance", srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let stale_json: str = install_capture_take(out_cap)
+        assert stale_json.contains("\"updates\":[]") && stale_json.contains("\"restaged\":1")
+        assert std.bytes.eq((fs_read_bytes(s_jei) ?? Vec.new<u8>()).view_of(), j5_bytes.view_of())
+
+        fs_remove_quiet(s_jei)
+        assert cmd_sync(["sync", "--instance", srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let sync_out: str = install_capture_take(out_cap)
+        assert sync_out.contains("staged 3 .clot file(s)")
+        assert std.bytes.eq((fs_read_bytes(s_jei) ?? Vec.new<u8>()).view_of(), j5_bytes.view_of())
+
+        assert cmd_update(["update", "--instance", srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("everything is up to date")
+
+        // 6. Server marker (server.properties) without pre-existing mods/ creates mods/ and stages.
+        let srv_marker: str = pjoin_os(root, "srv-marker")
+        assert fs_mkdir_all(srv_marker)
+        assert fs_write_text(pjoin_os(srv_marker, "server.properties"), "motd=test\n")
+        assert cmd_add(["add", "jei@0.0.5", "--instance", srv_marker.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("-Dmarrow.clot=")
+        assert std.bytes.eq((fs_read_bytes(pjoin_os(pjoin_os(srv_marker, "mods"), "jei.clot")) ?? Vec.new<u8>()).view_of(), j5_bytes.view_of())
+
+        // 7. Plain lockfile-only dir and unmanaged Prism dir do not create/stage <inst>/mods/jei.clot.
+        let plain: str = pjoin_os(root, "plain")
+        assert cmd_add(["add", "jei@0.0.5", "--instance", plain.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("no .clot files were staged")
+        assert !fs_exists(pjoin_os(plain, "mods"))
+
+        let unm_prism: str = pjoin_os(root, "unmanaged-prism")
+        assert fs_mkdir_all(pjoin_os(unm_prism, "mods"))
+        assert fs_write_text(pjoin_os(unm_prism, "instance.cfg"), "[General]\nname=Plain\n")
+        assert cmd_add(["add", "jei@0.0.5", "--instance", unm_prism.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("not a PrismLauncher instance made by `marrow install`")
+        assert !fs_exists(pjoin_os(pjoin_os(unm_prism, "mods"), "jei.clot"))
+
+        // 8. Fail-closed staging: mods is a regular file, junction/symlink, non-regular target, or tampered CAS blob.
+        let j4_lock: StoreLock = StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod {
+                id: "jei"
+                version: "0.0.4"
+                needs_pc_access: false
+                layers: [RegLayer {
+                    kind: host_kind.clone()
+                    blake3: j4_b3.clone()
+                    size: j4_bytes.len()
+                    sdk_schema_hash: want_hash.clone()
+                    sdk_op_counts: []
+                    bmod_abi: abi_ver
+                    marrow_version: ""
+                    urls: ["files/jei-0.0.4.clot"]
+                }]
+            }]
+        }
+
+        // 8a. mods is a regular file.
+        let bad_file_srv: str = pjoin_os(root, "bad-file-srv")
+        assert save_lock(bad_file_srv, j4_lock) is .Ok
+        let j4_lock_txt: str = fs_read_text(pjoin_os(bad_file_srv, STORE_LOCK_FILENAME)) ?? ""
+        assert fs_write_text(pjoin_os(bad_file_srv, "mods"), "not-a-dir")
+        assert cmd_update(["update", "jei", "--apply", "--instance", bad_file_srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("not a regular directory")
+        assert (fs_read_text(pjoin_os(bad_file_srv, STORE_LOCK_FILENAME)) ?? "") == j4_lock_txt
+
+        // 8b. mods is a Windows junction / POSIX symlink pointing outside.
+        let outside: str = pjoin_os(root, "outside")
+        assert fs_mkdir_all(outside)
+        let sym_srv: str = pjoin_os(root, "sym-srv")
+        assert save_lock(sym_srv, j4_lock) is .Ok
+        let sym_mods: str = pjoin_os(sym_srv, "mods")
+        let made_link: bool = if is_win() {
+            dwt_run_link_cmd("cmd", ["/c", "mklink", "/J", dwt_to_win_path(sym_mods), dwt_to_win_path(outside)])
+        } else {
+            dwt_run_link_cmd("ln", ["-s", outside.clone(), sym_mods.clone()])
+        }
+        assert made_link
+        if made_link {
+            defer {
+                if is_win() {
+                    let _ = dwt_run_link_cmd("cmd", ["/c", "rmdir", dwt_to_win_path(sym_mods)])
+                } else {
+                    let _ = dwt_run_link_cmd("rm", ["-f", sym_mods.clone()])
+                }
+            }
+            assert cmd_update(["update", "jei", "--apply", "--instance", sym_srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+            let sym_err: str = install_capture_take(err_cap)
+            assert sym_err.contains("symlinked") || sym_err.contains("junction") || sym_err.contains("redirected")
+            assert !fs_exists(pjoin_os(outside, "jei.clot"))
+            assert (fs_read_text(pjoin_os(sym_srv, STORE_LOCK_FILENAME)) ?? "") == j4_lock_txt
+        }
+
+        // 8c. mods/jei.clot is a directory (non-regular target).
+        let dir_tgt_srv: str = pjoin_os(root, "dir-tgt-srv")
+        assert save_lock(dir_tgt_srv, j4_lock) is .Ok
+        assert fs_mkdir_all(pjoin_os(pjoin_os(dir_tgt_srv, "mods"), "jei.clot"))
+        assert cmd_update(["update", "jei", "--apply", "--instance", dir_tgt_srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("non-regular .clot target")
+        assert (fs_read_text(pjoin_os(dir_tgt_srv, STORE_LOCK_FILENAME)) ?? "") == j4_lock_txt
+
+        // 8d. mods/jei.clot is a file symlink (where std.sys.Fs.symlink is permitted).
+        let file_sym_srv: str = pjoin_os(root, "file-sym-srv")
+        assert save_lock(file_sym_srv, j4_lock) is .Ok
+        assert fs_mkdir_all(pjoin_os(file_sym_srv, "mods"))
+        let victim: str = pjoin_os(outside, "victim.clot")
+        assert fs_write_text(victim, "keep-victim")
+        let sym_file: str = pjoin_os(pjoin_os(file_sym_srv, "mods"), "jei.clot")
+        let made_fsym: bool = try {
+            std.sys.Fs.symlink(victim, sym_file)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if made_fsym {
+            assert cmd_update(["update", "jei", "--apply", "--instance", file_sym_srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+            assert install_capture_take(err_cap).contains("symlinked .clot target")
+            assert (fs_read_text(victim) ?? "") == "keep-victim"
+            assert (fs_read_text(pjoin_os(file_sym_srv, STORE_LOCK_FILENAME)) ?? "") == j4_lock_txt
+            fs_remove_quiet(sym_file)
+        }
+
+        // 8e. Tampered same-size cached .clot fails closed without overwriting mods/jei.clot or lock.
+        let tamp_home: str = pjoin_os(root, "tamp-home")
+        let tamp_srv: str = pjoin_os(root, "tamp-srv")
+        assert save_lock(tamp_srv, j4_lock) is .Ok
+        let tamp_jei: str = pjoin_os(pjoin_os(tamp_srv, "mods"), "jei.clot")
+        assert fs_write_bytes(tamp_jei, j4_bytes.view_of())
+        let .Ok(j5_cas) = layer_store_path(tamp_home, j5_b3) else { assert false; return }
+        let corrupt: Vec<u8> = j5_bytes.clone()
+        corrupt[0u64] = corrupt[0u64] ^ 0xFFu8
+        assert fs_write_bytes(j5_cas, corrupt.view_of())
+        assert cmd_update(["update", "jei", "--apply", "--instance", tamp_srv.clone(), "--home", tamp_home, "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("corrupt or tampered")
+        assert std.bytes.eq((fs_read_bytes(tamp_jei) ?? Vec.new<u8>()).view_of(), j4_bytes.view_of())
+        assert (fs_read_text(pjoin_os(tamp_srv, STORE_LOCK_FILENAME)) ?? "") == j4_lock_txt
+
+        // 8f. Traversal and Windows-reserved mod IDs are refused by stage_play_clots.
+        let bad_mods: Vec<LockedStoreMod> = [LockedStoreMod {
+            id: "../evil"
+            version: "0.0.5"
+            needs_pc_access: false
+            layers: [reg_test_layer(host_kind, j5_b3, want_hash, abi_ver, "")]
+        }]
+        assert stage_play_clots(home, srv_mods, bad_mods.view_of()) is .Err
+        let con_mods: Vec<LockedStoreMod> = [LockedStoreMod {
+            id: "con"
+            version: "0.0.5"
+            needs_pc_access: false
+            layers: [reg_test_layer(host_kind, j5_b3, want_hash, abi_ver, "")]
+        }]
+        assert stage_play_clots(home, srv_mods, con_mods.view_of()) is .Err
+
+        // 9. MCAT.deps ordering keeps dependencies before dependents in -Dmarrow.clot= (#879 interaction).
+        let ad_src: str = pjoin_os(root, "alpha-dep-src")
+        assert fs_mkdir_all(ad_src)
+        assert fs_write_text(pjoin_os(ad_src, "marrow.blood"), "Mod {\n    id: \"alpha-dep\"\n    name: \"AlphaDep\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: [Dep { id: \"zeta-dep\", req: \"^0.1.0\" }]\n}\n")
+        let ext_opts: FuseExtraOptions = fuse_extra_opts_empty()
+        ext_opts.allow_external_deps = true
+        let ad_run: FuseRunResult = fuse_mods_from_dir_with_opts(ad_src, "", "26.4.1", false, false, ext_opts)
+        assert ad_run.summary.err.len() == 0u64
+        let ad_b3: str = fmt_hex_bytes(std.hash.blake3(ad_run.summary.image.view_of()))
+        let (zd_bytes, zd_b3) = reg_test_make_clot("zeta-dep", "0.1.0")
+        assert fs_write_bytes(pjoin_os(files_dir, "alpha-dep.clot"), ad_run.summary.image.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "zeta-dep.clot"), zd_bytes.view_of())
+        assert fs_write_text(pjoin_os(reg_mods, "zeta-dep.json"), "{\"schema\":1,\"id\":\"zeta-dep\",\"name\":\"ZetaDep\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[{\"kind\":\"${host_kind}\",\"blake3\":\"${zd_b3}\",\"size\":${zd_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/zeta-dep.clot\"]}]}]}")
+        assert fs_write_text(pjoin_os(reg_mods, "alpha-dep.json"), "{\"schema\":1,\"id\":\"alpha-dep\",\"name\":\"AlphaDep\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"deps\":[{\"id\":\"zeta-dep\",\"req\":\"^0.1.0\"}],\"layers\":[{\"kind\":\"${host_kind}\",\"blake3\":\"${ad_b3}\",\"size\":${ad_run.summary.image.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/alpha-dep.clot\"]}]}]}")
+        let dep_srv: str = pjoin_os(root, "dep-srv")
+        assert fs_mkdir_all(pjoin_os(dep_srv, "mods"))
+        assert cmd_add(["add", "alpha-dep", "--instance", dep_srv.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let dep_out: str = install_capture_take(out_cap)
+        let zp: u64 = try { dep_out.find("zeta-dep.clot")? } catch { NotFound { .. } => std.u64.MAX }
+        let ap: u64 = try { dep_out.find("alpha-dep.clot")? } catch { NotFound { .. } => std.u64.MAX }
+        assert zp < ap && ap < std.u64.MAX
+    }
+}
+
+test "update_repairs_missing_and_incompatible_clot_layers_issue_970" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+
+    provide {
+        InstallCaptureStdio(out_cap, err_cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-reg-970") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer fs_remove_tree_quiet(root)
+
+        let src_dir: str = pjoin_os(root, "src")
+        let reg: str = pjoin_os(root, "reg")
+        let reg_mods: str = pjoin_os(reg, "mods")
+        let files_dir: str = pjoin_os(reg, "files")
+        let home: str = pjoin_os(root, "home")
+        assert fs_mkdir_all(src_dir)
+        assert fs_mkdir_all(reg_mods)
+        assert fs_mkdir_all(files_dir)
+
+        assert fs_write_text(pjoin_os(src_dir, "marrow.blood"), "Mod {\n    id: \"sample\"\n    name: \"Sample\"\n    version: \"0.0.5\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        let .Ok(packed) = pack_mod_layers(src_dir, files_dir) else { assert false; return }
+        let code_b3: str = packed[0u64].blake3.clone()
+        let code_sz: u64 = packed[0u64].size
+        let code_url: str = "files/${packed[0u64].file}"
+        let code_json: str = "{\"kind\":\"code\",\"blake3\":\"${code_b3}\",\"size\":${code_sz},\"urls\":[\"${code_url}\"]}"
+        let code_reg_layer: RegLayer = RegLayer {
+            kind: "code"
+            blake3: code_b3.clone()
+            size: code_sz
+            sdk_schema_hash: ""
+            sdk_op_counts: []
+            bmod_abi: 0u32
+            marrow_version: ""
+            urls: [code_url.clone()]
+        }
+
+        // 1. Source-only locked mod never silently prints "everything is up to date".
+        assert fs_write_text(pjoin_os(reg_mods, "srcmod.json"), "{\"schema\":1,\"id\":\"srcmod\",\"name\":\"SrcMod\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[${code_json}]}]}")
+        let inst_src: str = pjoin_os(root, "inst-src")
+        assert save_lock(inst_src, StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod { id: "srcmod", version: "0.1.0", needs_pc_access: false, layers: [clone_reg_layer(code_reg_layer)] }]
+        }) is .Ok
+        assert cmd_update(["update", "--instance", inst_src.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let src_txt: str = install_capture_take(out_cap)
+        assert !src_txt.contains("everything is up to date")
+        assert src_txt.contains("source-only") && src_txt.contains("no updates available (1 mod(s) have no compatible .clot layer)")
+        assert cmd_update(["update", "--apply", "--json", "--instance", inst_src.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let src_json: str = install_capture_take(out_cap)
+        assert src_json.contains("\"updates\":[]") && src_json.contains("\"warnings\"") && src_json.contains("source-only")
+
+        let .Some(host_kind) = host_clot_layer_kind_for(host_os(), host_cpu()) else {
+            return
+        }
+        let other_kind: str = if host_kind == "clot-linux-x86_64" { "clot-windows-x86_64" } else { "clot-linux-x86_64" }
+        let want_hash: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH)
+        let compat_036_hash: str = format_sdk_schema_hash(0xA4A2_86F2_EE2B_EE32u64)
+        let future_hash: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH ^ 1u64)
+        let abi_ver: u32 = abi_vtable.ABI_VTABLE_VERSION
+        let missing_b3: str = "9999999999999999999999999999999999999999999999999999999999999999"
+
+        let (j4_bytes, j4_b3) = reg_test_make_clot("jei", "0.0.4")
+        let (j5_bytes, j5_b3) = reg_test_make_clot("jei", "0.0.5")
+        assert fs_write_bytes(pjoin_os(files_dir, "jei-0.0.4.clot"), j4_bytes.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "jei-0.0.5.clot"), j5_bytes.view_of())
+
+        let j4_clot_json: str = "{\"kind\":\"${host_kind}\",\"blake3\":\"${j4_b3}\",\"size\":${j4_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/jei-0.0.4.clot\"]}"
+        let j5_clot_json: str = "{\"kind\":\"${host_kind}\",\"blake3\":\"${j5_b3}\",\"size\":${j5_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/jei-0.0.5.clot\"]}"
+        let j6_bad_json: str = "{\"kind\":\"${host_kind}\",\"blake3\":\"${missing_b3}\",\"size\":512,\"sdk_schema_hash\":\"${future_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/missing.clot\"]}"
+
+        assert fs_write_text(
+            pjoin_os(reg_mods, "jei.json"),
+            "{\"schema\":1,\"id\":\"jei\",\"name\":\"JEI\",\"versions\":[{\"version\":\"0.0.5\",\"mc\":\"26.4.1\",\"layers\":[${code_json},${j5_clot_json}]},{\"version\":\"0.0.6\",\"mc\":\"26.4.1\",\"layers\":[${code_json},${j6_bad_json}]}]}",
+        )
+
+        let code_only_jei: StoreLock = StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod { id: "jei", version: "0.0.5", needs_pc_access: false, layers: [clone_reg_layer(code_reg_layer)] }]
+        }
+
+        // 2. Exact #970 repro: jei@0.0.5 locked with [code] only; registry has compatible clot-<host> for 0.0.5 (and incompat 0.0.6).
+        let inst_970: str = pjoin_os(root, "inst-970")
+        assert save_lock(inst_970, code_only_jei) is .Ok
+        let before_970: str = fs_read_text(pjoin_os(inst_970, STORE_LOCK_FILENAME)) ?? ""
+
+        assert cmd_update(["update", "jei", "--instance", inst_970.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let dry_txt: str = install_capture_take(out_cap)
+        assert !dry_txt.contains("everything is up to date")
+        assert dry_txt.contains("jei: 0.0.5 (add missing ${host_kind} layer)")
+        assert dry_txt.contains("skipped jei@0.0.6, keeping 0.0.5:")
+        assert dry_txt.contains("1 update(s) available")
+        assert (fs_read_text(pjoin_os(inst_970, STORE_LOCK_FILENAME)) ?? "") == before_970
+
+        assert cmd_update(["update", "jei", "--json", "--instance", inst_970.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let dry_json: str = install_capture_take(out_cap)
+        assert dry_json.contains("\"applied\":false")
+        assert dry_json.contains("\"from\":\"0.0.5\"") && dry_json.contains("\"to\":\"0.0.5\"")
+        assert dry_json.contains("\"reason\":\"missing_clot\"")
+        assert (fs_read_text(pjoin_os(inst_970, STORE_LOCK_FILENAME)) ?? "") == before_970
+
+        assert cmd_update(["update", "jei", "--apply", "--json", "--instance", inst_970.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let app_json: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        assert app_json.contains("\"applied\":true") && app_json.contains("\"reason\":\"missing_clot\"")
+        let after_970: str = fs_read_text(pjoin_os(inst_970, STORE_LOCK_FILENAME)) ?? ""
+        assert after_970.contains(host_kind) && after_970.contains(j5_b3) && after_970.contains("\"version\":\"0.0.5\"")
+
+        // Re-running after repair is now up to date.
+        assert cmd_update(["update", "jei", "--instance", inst_970.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("everything is up to date")
+
+        // 3. Same-version incompatible .clot (wrong OS and incompatible SDK schema) is replaced.
+        let inst_wrong_os: str = pjoin_os(root, "inst-wrong-os")
+        assert save_lock(inst_wrong_os, StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod {
+                id: "jei"
+                version: "0.0.5"
+                needs_pc_access: false
+                layers: [clone_reg_layer(code_reg_layer), reg_test_layer(other_kind, missing_b3, want_hash, abi_ver, "")]
+            }]
+        }) is .Ok
+        assert cmd_update(["update", "jei", "--apply", "--instance", inst_wrong_os.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let wo_txt: str = install_capture_take(out_cap)
+        assert wo_txt.contains("replace incompatible .clot with ${host_kind} layer")
+        let wo_lock: str = fs_read_text(pjoin_os(inst_wrong_os, STORE_LOCK_FILENAME)) ?? ""
+        assert wo_lock.contains(host_kind) && wo_lock.contains(j5_b3) && !wo_lock.contains(other_kind)
+
+        let inst_bad_sdk: str = pjoin_os(root, "inst-bad-sdk")
+        assert save_lock(inst_bad_sdk, StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod {
+                id: "jei"
+                version: "0.0.5"
+                needs_pc_access: false
+                layers: [clone_reg_layer(code_reg_layer), reg_test_layer(host_kind, missing_b3, future_hash, abi_ver, "")]
+            }]
+        }) is .Ok
+        assert cmd_update(["update", "jei", "--apply", "--json", "--instance", inst_bad_sdk.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("\"reason\":\"incompatible_clot\"")
+        let bs_lock: str = fs_read_text(pjoin_os(inst_bad_sdk, STORE_LOCK_FILENAME)) ?? ""
+        assert bs_lock.contains(j5_b3) && !bs_lock.contains(missing_b3)
+
+        // 4. Combined #969 + #970: repairing a missing .clot on a dedicated server also stages mods/jei.clot.
+        let srv_970: str = pjoin_os(root, "srv-970")
+        assert save_lock(srv_970, code_only_jei) is .Ok
+        assert fs_write_text(pjoin_os(srv_970, "server.jar"), "PK-server")
+        assert cmd_update(["update", "jei", "--apply", "--instance", srv_970.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let s970_out: str = install_capture_take(out_cap)
+        assert s970_out.contains("add missing ${host_kind} layer")
+        assert s970_out.contains("staged 1 .clot file(s)") && s970_out.contains("-Dmarrow.clot=")
+        assert std.bytes.eq((fs_read_bytes(pjoin_os(pjoin_os(srv_970, "mods"), "jei.clot")) ?? Vec.new<u8>()).view_of(), j5_bytes.view_of())
+
+        // 5. Repairing a missing .clot on a managed PrismLauncher instance stages and updates instance.cfg.
+        let p_970: str = pjoin_os(root, "prism-970")
+        assert save_lock(p_970, code_only_jei) is .Ok
+        assert fs_mkdir_all(pjoin_os(p_970, "minecraft"))
+        assert fs_write_text(pjoin_os(p_970, "instance.cfg"), "[General]\nConfigVersion=1.3\nname=P970\nOverrideJavaArgs=true\nJvmArgs=-Dmarrow.mc=26.4.1\n")
+        assert fs_write_text(pjoin_os(pjoin_os(p_970, "patches"), "com.marrow.agent.json"), "{}")
+        assert cmd_update(["update", "jei", "--apply", "--instance", p_970.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("linked 1 mod(s)")
+        let p_staged: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(p_970, "minecraft"), "marrow"), "mods"), "jei.clot")
+        assert std.bytes.eq((fs_read_bytes(p_staged) ?? Vec.new<u8>()).view_of(), j5_bytes.view_of())
+        assert prism_extract_existing_clot(fs_read_text(pjoin_os(p_970, "instance.cfg")) ?? "").contains("jei.clot")
+
+        // 6. Already-compatible historical SDK_SCHEMA_HASH .clot at the same version is not churned.
+        assert fs_write_text(pjoin_os(reg_mods, "compat.json"), "{\"schema\":1,\"id\":\"compat\",\"name\":\"Compat\",\"versions\":[{\"version\":\"0.0.5\",\"mc\":\"26.4.1\",\"layers\":[${code_json},${j5_clot_json}]}]}")
+        let inst_compat: str = pjoin_os(root, "inst-compat")
+        assert save_lock(inst_compat, StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod {
+                id: "compat"
+                version: "0.0.5"
+                needs_pc_access: false
+                layers: [clone_reg_layer(code_reg_layer), reg_test_layer(host_kind, j4_b3, compat_036_hash, abi_ver, "0.3.6")]
+            }]
+        }) is .Ok
+        let compat_before: str = fs_read_text(pjoin_os(inst_compat, STORE_LOCK_FILENAME)) ?? ""
+        assert cmd_update(["update", "--apply", "--instance", inst_compat.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("everything is up to date")
+        assert (fs_read_text(pjoin_os(inst_compat, STORE_LOCK_FILENAME)) ?? "") == compat_before
+
+        // 7. Yanked same-version release is never installed during repair and never silently downgraded.
+        assert fs_write_text(
+            pjoin_os(reg_mods, "yankmod.json"),
+            "{\"schema\":1,\"id\":\"yankmod\",\"name\":\"YankMod\",\"versions\":[{\"version\":\"0.0.4\",\"mc\":\"26.4.1\",\"layers\":[${code_json},${j4_clot_json}]},{\"version\":\"0.0.5\",\"mc\":\"26.4.1\",\"yanked\":true,\"layers\":[${code_json},${j5_clot_json}]}]}",
+        )
+        let inst_yank: str = pjoin_os(root, "inst-yank")
+        assert save_lock(inst_yank, StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod { id: "yankmod", version: "0.0.5", needs_pc_access: false, layers: [clone_reg_layer(code_reg_layer)] }]
+        }) is .Ok
+        let yank_before: str = fs_read_text(pjoin_os(inst_yank, STORE_LOCK_FILENAME)) ?? ""
+        assert cmd_update(["update", "--apply", "--instance", inst_yank.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let yank_out: str = install_capture_take(out_cap)
+        assert !yank_out.contains("everything is up to date")
+        assert yank_out.contains("marrow add yankmod@0.0.4")
+        assert (fs_read_text(pjoin_os(inst_yank, STORE_LOCK_FILENAME)) ?? "") == yank_before
+
+        // 8. PC-access gate, untrusted URL, and tampered same-size cached .clot stay enforced on repair.
+        assert fs_write_text(pjoin_os(reg_mods, "pcmod.json"), "{\"schema\":1,\"id\":\"pcmod\",\"name\":\"PcMod\",\"needs_pc_access\":true,\"versions\":[{\"version\":\"0.0.5\",\"mc\":\"26.4.1\",\"layers\":[${code_json},${j5_clot_json}]}]}")
+        let inst_pc: str = pjoin_os(root, "inst-pc")
+        assert save_lock(inst_pc, StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod { id: "pcmod", version: "0.0.5", needs_pc_access: false, layers: [clone_reg_layer(code_reg_layer)] }]
+        }) is .Ok
+        let pc_before: str = fs_read_text(pjoin_os(inst_pc, STORE_LOCK_FILENAME)) ?? ""
+        assert cmd_update(["update", "--apply", "--instance", inst_pc.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("--allow-pc-access")
+        assert (fs_read_text(pjoin_os(inst_pc, STORE_LOCK_FILENAME)) ?? "") == pc_before
+        assert cmd_update(["update", "--apply", "--allow-pc-access", "--instance", inst_pc.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let _pc_ok: str = install_capture_take(out_cap)
+        assert (fs_read_text(pjoin_os(inst_pc, STORE_LOCK_FILENAME)) ?? "").contains(j5_b3)
+
+        assert fs_write_text(pjoin_os(reg_mods, "evilmod.json"), "{\"schema\":1,\"id\":\"evilmod\",\"name\":\"EvilMod\",\"versions\":[{\"version\":\"0.0.5\",\"mc\":\"26.4.1\",\"layers\":[${code_json},{\"kind\":\"${host_kind}\",\"blake3\":\"${missing_b3}\",\"size\":512,\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"https://github.com/evil/repo/releases/download/v1/evil.clot\"]}]}]}")
+        let inst_evil: str = pjoin_os(root, "inst-evil")
+        assert save_lock(inst_evil, StoreLock {
+            mc: "26.4.1"
+            mods: [LockedStoreMod { id: "evilmod", version: "0.0.5", needs_pc_access: false, layers: [clone_reg_layer(code_reg_layer)] }]
+        }) is .Ok
+        let evil_before: str = fs_read_text(pjoin_os(inst_evil, STORE_LOCK_FILENAME)) ?? ""
+        assert cmd_update(["update", "--apply", "--instance", inst_evil.clone(), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("untrusted clot download URL")
+        assert (fs_read_text(pjoin_os(inst_evil, STORE_LOCK_FILENAME)) ?? "") == evil_before
+
+        let tamp_home: str = pjoin_os(root, "tamp-home")
+        let .Ok(j5_cas) = layer_store_path(tamp_home, j5_b3) else { assert false; return }
+        let bad_bytes: Vec<u8> = j5_bytes.clone()
+        bad_bytes[1u64] = bad_bytes[1u64] ^ 0xFFu8
+        assert fs_write_bytes(j5_cas, bad_bytes.view_of())
+        let inst_tamp: str = pjoin_os(root, "inst-tamp")
+        assert save_lock(inst_tamp, code_only_jei) is .Ok
+        let tamp_before: str = fs_read_text(pjoin_os(inst_tamp, STORE_LOCK_FILENAME)) ?? ""
+        assert cmd_update(["update", "--apply", "--instance", inst_tamp.clone(), "--home", tamp_home, "--registry", reg.clone()]) == 1u8
+        assert install_capture_take(err_cap).contains("corrupt or tampered")
+        assert (fs_read_text(pjoin_os(inst_tamp, STORE_LOCK_FILENAME)) ?? "") == tamp_before
     }
 }
