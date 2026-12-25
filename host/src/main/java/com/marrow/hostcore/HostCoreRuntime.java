@@ -687,8 +687,19 @@ public final class HostCoreRuntime {
         public static final EffectApplyOutcome UNCHANGED = new EffectApplyOutcome(false, false, 0, 0);
         public static final EffectApplyOutcome CANCELLED = new EffectApplyOutcome(true, false, 0, 0);
     }
-    /** Custom output returned by {@link #dispatchAnvilEval} when a mod calls {@code WorldWrite.anvil_set_result}. */
-    public record AnvilEvalResult(long itemHash, int metaId, int count, int xpCost, int materialCost) {}
+    /**
+     * Outcome returned by {@link #dispatchAnvilEval} when a mod calls {@code WorldWrite.anvil_set_result}
+     * or vetoes the anvil output via {@code Core.cancel_event()} or an empty {@code anvil_set_result}.
+     */
+    public record AnvilEvalResult(long itemHash, int metaId, int count, int xpCost, int materialCost) {
+        /** Canonical veto sentinel that clears the anvil output slot and resets costs to {@code 0}. */
+        public static final AnvilEvalResult VETO = new AnvilEvalResult(0L, 0, 0, 0, 0);
+
+        /** Returns {@code true} when this result explicitly vetoes and clears the anvil output. */
+        public boolean isVeto() {
+            return itemHash == 0L && metaId == 0 && count == 0 && xpCost == 0 && materialCost == 0;
+        }
+    }
     private static final ThreadLocal<AnvilEvalResult[]> ACTIVE_ANVIL_RESULT = new ThreadLocal<>();
     /** 1-based extended hook ID for server-side {@code .ExplosionDetonate} ({@code on_explosion_detonate}). */
     public static final int EXT_HOOK_ID_EXPLOSION_DETONATE = 16;
@@ -9719,7 +9730,9 @@ public final class HostCoreRuntime {
 
     /**
      * Dispatches the server-side {@code .AnvilEval} extended hook ({@link #EXT_HOOK_ID_ANVIL_EVAL},
-     * {@code MAV1}, 184 B). Returns the custom {@link AnvilEvalResult}, or {@code null} to pass to vanilla.
+     * {@code MAV1}, 184 B). Returns {@link AnvilEvalResult#VETO} when cancelled via
+     * {@code Core.cancel_event()} or explicitly cleared with an empty {@code anvil_set_result},
+     * a custom {@link AnvilEvalResult} when overridden, or {@code null} to pass to vanilla.
      */
     public AnvilEvalResult dispatchAnvilEval(
         int playerId, long playerActorId, int dim,
@@ -9774,7 +9787,13 @@ public final class HostCoreRuntime {
             }
         }
         drainServerCommandsForActor(playerActorId);
-        return out >= 0 ? box[0] : null;
+        if (out < 0) {
+            return null;
+        }
+        if ((out & HostAbi.OUT_CANCEL_EVENT) != 0) {
+            return AnvilEvalResult.VETO;
+        }
+        return box[0];
     }
 
     /**
@@ -9842,11 +9861,21 @@ public final class HostCoreRuntime {
         }
     }
 
-    /** Records a custom output during an active {@link #dispatchAnvilEval} on the calling thread. */
+    /**
+     * Records a custom output or explicit {@link AnvilEvalResult#VETO} during an active
+     * {@link #dispatchAnvilEval} on the calling thread. A veto is sticky for the dispatch and
+     * cannot be replaced by a later non-veto override.
+     */
     public static boolean setActiveAnvilResult(AnvilEvalResult res) {
         AnvilEvalResult[] box = ACTIVE_ANVIL_RESULT.get();
         if (box == null || res == null) return false;
-        box[0] = res;
+        if (res.isVeto()) {
+            box[0] = AnvilEvalResult.VETO;
+            return true;
+        }
+        if (box[0] == null || !box[0].isVeto()) {
+            box[0] = res;
+        }
         return true;
     }
 

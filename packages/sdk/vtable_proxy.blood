@@ -10073,13 +10073,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn anvil_set_result(result: StackHandle, xp_cost: i32, material_cost: i32) -> bool {
-        let meta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
-        if result.key.bits == 0u64 || result.amount <= 0i64 || meta == META_ID_INVALID || xp_cost < 0i32 || material_cost < 0i32 {
+        if !anvil_result_args_valid(result, xp_cost, material_cost) {
             return false
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            st.entity_combat.last_anvil_result = .Some(SimAnvilResult { result, xp_cost, material_cost })
-            true
+            sim_anvil_set_result_locked(mut st, result, xp_cost, material_cost)
         })
     }
     fn entity_set_size(entity: ai.EntityId, size: i32, reset_health: bool) -> bool {

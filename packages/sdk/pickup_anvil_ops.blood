@@ -125,7 +125,11 @@ pub fn item_pickup_event_context(ev: ItemPickupEvent) -> EventContext {
 /// Typed server-side event passed to `pub fn on_anvil_eval(ev: marrow.AnvilEvalEvent)`.
 ///
 /// Call `WorldWrite.anvil_set_result(result, xp_cost, material_cost)` to supply a custom
-/// anvil output and skip vanilla `AnvilMenu.createResult`; omit it to pass to vanilla.
+/// anvil output and skip vanilla `AnvilMenu.createResult`. Call `Core.cancel_event()` (or
+/// `WorldWrite.anvil_set_result(marrow.stack_handle_empty(), 0i32, 0i32)`) to veto and clear
+/// the output (`resultSlots[0] = EMPTY`, `cost = 0`, `repairItemCountCost = 0`), skipping
+/// vanilla in both Survival and Creative. A veto is sticky for the dispatch and overrides any
+/// earlier or later custom output from another mod. Omit both calls to pass to vanilla.
 @derive(Copy)
 pub struct AnvilEvalEvent {
     /// Player using the anvil.
@@ -309,15 +313,93 @@ pub fn encode_potion_info(p: PotionInfo, mut dst: [u8]) -> bool {
     true
 }
 
-/// Simulated `WorldWrite.anvil_set_result` record.
+/// Simulated `WorldWrite.anvil_set_result` record (an empty stack with zero costs is a veto).
 @derive(Copy)
 pub struct SimAnvilResult {
-    /// Output stack.
+    /// Output stack (`stack_handle_empty()` when vetoed).
     pub result: StackHandle
-    /// XP level cost.
+    /// XP level cost (`0` when vetoed).
     pub xp_cost: i32
-    /// Right-slot material items consumed (`0` = consume whole/1 per vanilla).
+    /// Right-slot material items consumed (`0` = consume whole/1 per vanilla, or `0` when vetoed).
     pub material_cost: i32
+}
+
+/// Returns `true` when `(result, xp_cost, material_cost)` is the canonical explicit veto
+/// sentinel for `WorldWrite.anvil_set_result` (`stack_handle_empty()`, `0`, `0`).
+@budget(max_heap_allocs: 0)
+pub fn anvil_result_is_veto(result: StackHandle, xp_cost: i32, material_cost: i32) -> bool {
+    let meta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
+    result.key.bits == 0u64 && meta == META_ID_EMPTY && result.amount == 0i64
+        && xp_cost == 0i32 && material_cost == 0i32
+}
+
+/// Returns `true` when `(result, xp_cost, material_cost)` is valid for
+/// `WorldWrite.anvil_set_result` (either a non-empty stack with valid `meta_id` and
+/// non-negative costs, or the canonical empty veto sentinel).
+@budget(max_heap_allocs: 0)
+pub fn anvil_result_args_valid(result: StackHandle, xp_cost: i32, material_cost: i32) -> bool {
+    if anvil_result_is_veto(result, xp_cost, material_cost) {
+        return true
+    }
+    let meta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
+    result.key.bits != 0u64 && result.amount > 0i64 && meta != META_ID_INVALID
+        && xp_cost >= 0i32 && material_cost >= 0i32
+}
+
+/// Returns `true` when a `SimAnvilResult` represents an explicit veto that clears anvil output.
+@budget(max_heap_allocs: 0)
+pub fn sim_anvil_result_is_veto(r: SimAnvilResult) -> bool {
+    anvil_result_is_veto(r.result, r.xp_cost, r.material_cost)
+}
+
+/// Locked `SimHost` handler for `WorldWrite.anvil_set_result`.
+///
+/// Matches live host precedence: an explicit veto (`stack_handle_empty()`, `0`, `0`) stays
+/// sticky until `sim_clear_anvil_result` and cannot be replaced by a later non-veto override.
+@budget(max_heap_allocs: 0)
+pub fn sim_anvil_set_result_locked(
+    mut st: SimState, result: StackHandle, xp_cost: i32, material_cost: i32,
+) -> bool {
+    if !anvil_result_args_valid(result, xp_cost, material_cost) {
+        return false
+    }
+    if anvil_result_is_veto(result, xp_cost, material_cost) {
+        st.entity_combat.last_anvil_result = .Some(SimAnvilResult {
+            result: stack_handle_empty(), xp_cost: 0i32, material_cost: 0i32,
+        })
+        return true
+    }
+    let already_vetoed: bool = match st.entity_combat.last_anvil_result {
+        .Some(prev) => sim_anvil_result_is_veto(prev),
+        .None => false,
+    }
+    if !already_vetoed {
+        st.entity_combat.last_anvil_result = .Some(SimAnvilResult { result, xp_cost, material_cost })
+    }
+    true
+}
+
+/// Returns the effective simulated `.AnvilEval` outcome in `SimHost`, honoring
+/// `Core.cancel_event()` (as an empty veto record) ahead of `last_anvil_result`.
+/// Returns `.None` when the dispatch passed through to vanilla.
+pub fn sim_last_anvil_result(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<SimAnvilResult> {
+    std.sync.Shared.with_mutex<SimState, Option<SimAnvilResult>>(s, |mut st: SimState| -> Option<SimAnvilResult> {
+        if st.event_cancelled {
+            return .Some(SimAnvilResult {
+                result: stack_handle_empty(), xp_cost: 0i32, material_cost: 0i32,
+            })
+        }
+        st.entity_combat.last_anvil_result
+    })
+}
+
+/// Clears the simulated `.AnvilEval` result and resets `SimState.event_cancelled`
+/// between simulated dispatches.
+pub fn sim_clear_anvil_result(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.entity_combat.last_anvil_result = .None
+        st.event_cancelled = false
+    })
 }
 
 /// Sets the simulated `PlayerUseState` in `SimHost`.

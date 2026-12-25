@@ -10940,12 +10940,10 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_PICKUP_SET_CONSUMED, req)
     }
     fn anvil_set_result(result: StackHandle, xp_cost: i32, material_cost: i32) -> bool {
-        let meta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
-        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || result.key.bits == 0u64 || result.amount <= 0i64
-            || meta == META_ID_INVALID || xp_cost < 0i32 || material_cost < 0i32
-        {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !anvil_result_args_valid(result, xp_cost, material_cost) {
             return false
         }
+        let meta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
         let req: [u8; 24] = [0u8; 24]
         wire.put_u64_le(mut req, 0u64, result.key.bits)
         wire.put_u32_le(mut req, 8u64, meta)

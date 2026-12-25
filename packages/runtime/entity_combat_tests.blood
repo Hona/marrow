@@ -327,3 +327,114 @@ test "entity_combat_pr3_cap_denial_and_armor_pierce_mailbox" {
         assert f32.from_bits(wire.get_u32_le(got, 0u64)) == 0.5f32
     }
 }
+
+priv fn ec_encode_anvil_req(ih: u64, meta: u32, count: u32, xp: i32, mat: i32) -> [u8; 24] {
+    let req: [u8; 24] = [0u8; 24]
+    wire.put_u64_le(mut req, 0u64, ih)
+    wire.put_u32_le(mut req, 8u64, meta)
+    wire.put_u32_le(mut req, 12u64, count)
+    wire.put_i32_le(mut req, 16u64, xp)
+    wire.put_i32_le(mut req, 20u64, mat)
+    req
+}
+
+test "issue_901_anvil_set_result_vtable_veto_and_precedence" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = RtC.mrt_alloc_zero(64u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert in_addr != 0u64 && out_addr != 0u64 && frame_addr != 0u64
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        defer RtC.mrt_free(frame_addr)
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let nb: HostBridge = HostBridge.new()
+        nb.frame_addr = 0u64
+        nb.world_borrowed = false
+        nb.is_headless_sim = true
+        nb.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let ww: u32 = abi_vtable.SVC_WORLD_WRITE
+        let ww_cap: u64 = abi_vtable.SVC_BIT_WORLD_WRITE
+        let op: u32 = marrow.OP_WW_ANVIL_SET_RESULT
+
+        // 1. Cap denial, short input, and too-small output buffer.
+        let veto_req: [u8; 24] = ec_encode_anvil_req(0u64, 0u32, 0u32, 0i32, 0i32)
+        sys.SysC.msys_mem_write(in_addr, veto_req)
+        assert svc_dispatch_with_handles(ww, 0u64, fl, 0u64, 1u32, op, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, op, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, op, in_addr, 24u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 2. Malformed empty/zero-count/invalid-meta/non-zero-cost tuples return SVC_ERR_BAD_ARG.
+        let bad_reqs: [[u8; 24]; 8] = [
+            ec_encode_anvil_req(0u64, 0u32, 1u32, 0i32, 0i32),
+            ec_encode_anvil_req(0x1234u64, 0u32, 0u32, 0i32, 0i32),
+            ec_encode_anvil_req(0u64, 5u32, 0u32, 0i32, 0i32),
+            ec_encode_anvil_req(0u64, marrow.META_ID_INVALID, 0u32, 0i32, 0i32),
+            ec_encode_anvil_req(0u64, 0u32, 0u32, 1i32, 0i32),
+            ec_encode_anvil_req(0u64, 0u32, 0u32, 0i32, 1i32),
+            ec_encode_anvil_req(0u64, 0u32, 0u32, -1i32, 0i32),
+            ec_encode_anvil_req(0x1234u64, marrow.META_ID_INVALID, 1u32, 0i32, 0i32),
+        ]
+        let bi: u64 = 0u64
+        while bi < bad_reqs.len() {
+            sys.SysC.msys_mem_write(in_addr, bad_reqs[bi])
+            assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, op, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+            bi += 1u64
+        }
+
+        // 3. Override -> canonical veto -> override: veto replaces override and stays sticky.
+        let ov_req: [u8; 24] = ec_encode_anvil_req(0xABCDu64, 3u32, 1u32, 4i32, 2i32)
+        let resp: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_write(in_addr, ov_req)
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, op, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut resp)
+        assert resp[0u64] == 1u8
+
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        let .Some(r1) = b1.sim.entity_combat.last_anvil_result else { assert false; rt_slot_put<HostBridge>(bh, move b1); return }
+        assert !marrow.sim_anvil_result_is_veto(r1) && r1.result.key.bits == 0xABCDu64 && r1.xp_cost == 4i32 && r1.material_cost == 2i32
+        rt_slot_put<HostBridge>(bh, move b1)
+
+        sys.SysC.msys_mem_write(in_addr, veto_req)
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, op, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut resp)
+        assert resp[0u64] == 1u8
+
+        sys.SysC.msys_mem_write(in_addr, ov_req)
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, op, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut resp)
+        assert resp[0u64] == 1u8
+
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        let .Some(r2) = b2.sim.entity_combat.last_anvil_result else { assert false; rt_slot_put<HostBridge>(bh, move b2); return }
+        assert marrow.sim_anvil_result_is_veto(r2)
+
+        // 4. Live-world client hook is denied even for canonical veto; live server hook without sync fn returns false.
+        b2.frame_addr = frame_addr
+        b2.world_borrowed = true
+        b2.is_headless_sim = false
+        b2.is_server_hook = false
+        b2.host_sync_call_fn = 0u64
+        rt_slot_put<HostBridge>(bh, move b2)
+        sys.SysC.msys_mem_write(in_addr, veto_req)
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, op, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        b3.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b3)
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, op, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut resp)
+        assert resp[0u64] == 0u8
+    }
+}
