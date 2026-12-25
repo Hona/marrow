@@ -38,7 +38,8 @@ marrow mc-driver --mc 26.4.1 --clot <all6.clot> --scenario-dir tests/e2e/scenari
 
 ### Playtest Step, Assertion, and Gate Extensions
 
-- `click_node`: fetches `GET /tree`, matches a visible node by `id`, `id_prefix`, or `id_suffix`, and sends a real `POST /act` `click` at `(x + w/2, y + h/2)` with `space: "gui"` (never `ui.inject_click` by `id`). Accepts `button` (`0|1|2` or `left|right|middle`), `action`, `mods`, and `hold_ticks`.
+- `click_node`: fetches `GET /tree`, matches a visible node by `id`, `id_prefix`, or `id_suffix`, and sends a real `POST /act` `click` at `(x + w/2, y + h/2)` with `space: "gui"` (never `ui.inject_click` by `id`). Accepts `button` (`0|1|2` or `left|right|middle`), `action`, `mods`, `hold_ticks`, and `timeout_ms`.
+- `hover_node`: fetches `GET /tree`, matches a visible node with the same `id`, `id_prefix`, and `id_suffix` rules and errors as `click_node`, and sends a real `POST /act` `mouse_move` to `(x + w/2, y + h/2)` with `space: "gui"` without pressing or releasing any mouse button. Accepts optional `timeout_ms`.
 - `tree_absent`: asserts no visible `/tree` node matches `id`, `id_prefix`, `id_suffix`, or `owner_mod`.
 - `wait_state`: polls `GET /state` until a dotted `field` (including numeric array indices and `null`) satisfies `op` (`==`, `!=`, `>=`, `<=`, `>`, `<`, `null`) within `timeout_ms` (default `5000`, `poll_ms` default `50`).
 - `state_near`: asserts `|actual - expected| <= epsilon` on a numeric dotted `/state` field.
@@ -52,6 +53,8 @@ marrow mc-driver --mc 26.4.1 --clot <all6.clot> --scenario-dir tests/e2e/scenari
 ## Schema & Protocol Contract
 
 Every HTTP step in `preamble`, `steps`, and `reload_steps` follows the `tests/e2e/parity_cases.json` shape (`method`, `path`, optional `body`, `save`, `requires`) plus optional runner metadata (`phase`, `note`, `auth`, `headers`, `expect_status`, `expect_content_type`, `expect_json`, `max_503`, `expect_exit_code`, `max_exit_ms`). `expect_json` works on every route that replies with JSON; `/screenshot` rejects it.
+
+Every step and assertion in `preamble`, `steps`, `reload_steps`, and `assertions` rejects unknown keys at load time with `unknown key '<key>'` (naming the step path and type). Common metadata keys `phase`, `note`, and `requires` are accepted on every step and assertion. `ring_counters` and `conduit_state` are dynamic property-map assertions whose extra keys are validated and checked against `/state` (or `/bench`), failing if missing; `POST /act`, `POST /config`, and `POST /wait` `body` payloads keep their route-level validation.
 
 - **Allowed `POST /act` verbs (43 total):** the 16 core verbs in `packages/agent/agent/lib.blood` (`parse_action_bytes`, including `local_msg` for strictly local client-only `system`/`debug`/`actionbar` messages that are never sent to the server) plus the 27 bot/world verbs (including the `type` alias for `type_text`) delegated to `packages/agent/agent/bot_media.blood` (`handle_bot_media_action` and `dispatch_world_act`), cross-checked by `mp_valid_act_verbs` in `cli/cmd_mod_parity.blood`.
   - Because the HTTP protocol exposes no literal `mouse` or `char` verb, `hostcore_smoke.json` exercises mouse input with `look` and `click`, and char/text input with `type_text`.
