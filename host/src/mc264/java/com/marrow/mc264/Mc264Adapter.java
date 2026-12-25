@@ -430,6 +430,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return ad != null ? ad.runtime.diagnostics() : null;
     }
 
+    static HostCoreRuntime activeRuntime() {
+        Mc264Adapter ad = active;
+        return ad != null ? ad.runtime : null;
+    }
+
     static com.marrow.hostcore.VirtualPackV2 activeVirtualPack() {
         Mc264Adapter ad = active;
         return ad != null ? ad.runtime.getVirtualPack() : null;
@@ -3095,7 +3100,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 int defId = wireDefId - 1;
                 EntityType<MarrowEntity> type = registeredEntitiesByDefId.get(defId);
                 if (type == null) {
-                    yield false;
+                    yield Mc264ThrownItem.spawnAt(lvl, defId, x, y, z);
                 }
                 McntDefs.EntityDef ed = registeredEntityDefsByType.get(type);
                 MarrowEntity ent = ed != null
@@ -6709,6 +6714,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         vanillaCreativeTabItems.clear();
         creativeTabPlacements.clear();
         hasAnyMarrowAir = false;
+        Mc264ThrownItem.reset();
+        Mc264SpawnHooks.resetCache();
         registeredBlockDefsByHash.clear();
         registeredBlocksByHash.clear();
         registeredItemsByHash.clear();
@@ -6807,6 +6814,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 registered++;
             }
         }
+        Mc264ThrownItem.indexDispenseItems(runtime.entityDefs());
         HashMap<Integer, Item> itemsByDefId = new HashMap<>(Math.max(16, items.length * 2));
         ArrayList<RegisteredModItem> registeredModItems = new ArrayList<>(items.length);
         // Register items without craft_remainder first so mod-item remainders resolve regardless of order.
@@ -6854,7 +6862,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
                 continue;
             }
-            registerEntityDef(ed, parsed);
+            if (ed.base != null && ed.base.isThrownItem()) {
+                Mc264ThrownItem.register(ed, parsed);
+                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
+            } else {
+                registerEntityDef(ed, parsed);
+            }
             registered++;
         }
         registered += registerLoadedEffects(runtime.effectDefs());
@@ -7416,7 +7429,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     void registerAllEntityRenderers(WritableRegistry<EntityRendererProvider<?>> registry) {
-        if (registry == null || registeredEntitiesByDefId.isEmpty()) {
+        if (registry == null) {
+            return;
+        }
+        Mc264ThrownItem.ClientRenderers.registerAll(registry);
+        if (registeredEntitiesByDefId.isEmpty()) {
             return;
         }
         ArrayList<Integer> ids = new ArrayList<>(registeredEntitiesByDefId.keySet());
@@ -7467,6 +7484,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 Registry.register(registry, key, newNoopEntityRendererProvider());
             }
         }
+        Mc264ThrownItem.ClientRenderers.registerAll(registry);
     }
 
     /** Tail hook for {@code Bootstrap.wrapStreams()} flushing buffered pre-bootstrap logs into {@code latest.log}. */

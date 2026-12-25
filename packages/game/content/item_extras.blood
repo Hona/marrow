@@ -68,8 +68,10 @@ pub const MITX_FLAG_HAS_WEAPON_DAMAGE: u32 = 1u32 << 7u32
 pub const MITX_FLAG_NO_CONTAINER_NEST: u32 = 1u32 << 8u32
 /// `ItemExtras.flags` bit 9: mark `DataComponents.EQUIPPABLE` as unswappable on right-click.
 pub const MITX_FLAG_EQUIP_UNSWAPPABLE: u32 = 1u32 << 9u32
+/// `ItemExtras.flags` bit 10: apply `attack_knockback_milli / 1000.0` as an `Attributes.ATTACK_KNOCKBACK` mainhand modifier (for example `-100` for `-0.1`).
+pub const MITX_FLAG_HAS_ATTACK_KNOCKBACK: u32 = 1u32 << 10u32
 /// Bitmask of all defined `MITX_FLAG_*` bits.
-pub const MITX_FLAGS_MASK: u32 = (1u32 << 10u32) - 1u32
+pub const MITX_FLAGS_MASK: u32 = (1u32 << 11u32) - 1u32
 
 /// `ItemExtraEffect.flags` bit 0: ambient mob effect particles (beacon-style).
 pub const MITX_EFF_AMBIENT: u8 = 1u8 << 0u8
@@ -164,6 +166,8 @@ pub struct ItemExtras {
     pub tool_damage_per_block: u8
     /// `Weapon.itemDamagePerAttack` when `MITX_FLAG_HAS_WEAPON_DAMAGE` is set.
     pub weapon_damage_per_attack: u8
+    /// Signed `Attributes.ATTACK_KNOCKBACK` mainhand delta in milli-units (`-100` = `-0.1`) when `MITX_FLAG_HAS_ATTACK_KNOCKBACK` is set.
+    pub attack_knockback_milli: i16
     /// `DataComponents.USE_REMAINDER` item ID (`"ns:path"`, empty when absent).
     pub use_remainder: str
     /// Crafting remainder item ID (`"ns:path"`, empty when absent).
@@ -200,6 +204,7 @@ pub fn item_extras_empty() -> ItemExtras {
         villager_food: 0u8
         tool_damage_per_block: 0u8
         weapon_damage_per_attack: 0u8
+        attack_knockback_milli: 0i16
         use_remainder: ""
         craft_remainder: ""
         repair_id: ""
@@ -226,6 +231,7 @@ pub fn item_extras_is_empty(ex: ItemExtras) -> bool {
         && ex.villager_food == 0u8
         && ex.tool_damage_per_block == 0u8
         && ex.weapon_damage_per_attack == 0u8
+        && ex.attack_knockback_milli == 0i16
         && ex.use_remainder.is_empty()
         && ex.craft_remainder.is_empty()
         && ex.repair_id.is_empty()
@@ -268,6 +274,8 @@ pub struct ItemExtrasEntry {
     pub stew_eff_count: u8
     /// Start index inside the `MITX` effect pool.
     pub effect_start: u16
+    /// Signed `Attributes.ATTACK_KNOCKBACK` delta in milli-units when `MITX_FLAG_HAS_ATTACK_KNOCKBACK` is set (`0` otherwise).
+    pub attack_knockback_milli: i16
     /// String-pool offsets for the 9 optional string fields.
     pub str_off: [u32; 9]
     /// String-pool byte lengths for the 9 optional string fields.
@@ -313,6 +321,7 @@ priv struct ItemExtrasStaged {
     pub villager_food: u8
     pub tool_damage_per_block: u8
     pub weapon_damage_per_attack: u8
+    pub attack_knockback_milli: i16
     pub sids: [u32; 9]
     pub first_eff: u64
     pub consume_eff_count: u64
@@ -363,6 +372,7 @@ priv fn stage_item_extras(mut b: ContentPackBuilder, seq: u64, ex: ItemExtras) {
             villager_food: 0u8
             tool_damage_per_block: 0u8
             weapon_damage_per_attack: 0u8
+            attack_knockback_milli: 0i16
             sids: [EMPTY_STR_ID; 9]
             first_eff: 0u64
             consume_eff_count: 0u64
@@ -418,6 +428,7 @@ priv fn stage_item_extras(mut b: ContentPackBuilder, seq: u64, ex: ItemExtras) {
         villager_food: ex.villager_food
         tool_damage_per_block: ex.tool_damage_per_block
         weapon_damage_per_attack: ex.weapon_damage_per_attack
+        attack_knockback_milli: ex.attack_knockback_milli
         sids: sids
         first_eff: first_eff
         consume_eff_count: ex.consume_effects.len()
@@ -441,6 +452,11 @@ pub fn ContentPackBuilder.set_item_extras(
     false
 }
 
+
+@budget(max_heap_allocs: 0)
+priv fn mitx_u16_to_i16(u: u16) -> i16 {
+    if u >= 0x8000u16 { (u.to_i32() - 65536i32).to_i16() } else { u.to_i16() }
+}
 
 priv fn mitx_is_valid_id(raw: [u8]) -> bool {
     is_valid_block_id(raw)
@@ -642,7 +658,8 @@ priv fn append_mitx_table(
         out.push_byte(me.consume_eff_count)
         out.push_byte(me.stew_eff_count)
         out.push_u16_le(me.effect_start)
-        out.push_u16_le(0u16)
+        let kb_raw: u16 = if (st.flags & MITX_FLAG_HAS_ATTACK_KNOCKBACK) != 0u32 { (st.attack_knockback_milli.to_i32() & 0xFFFFi32).to_u16() } else { 0u16 }
+        out.push_u16_le(kb_raw)
         let fi: u64 = 0u64
         while fi < MITX_STR_COUNT {
             let sid: u32 = st.sids[fi]
@@ -743,7 +760,8 @@ priv fn validate_mitx_body(raw: [u8], layout: DirLayout, span: MitxSpan) -> Resu
         let s_cnt: u64 = raw[rec + 27u64].to_u64()
         let e_start: u64 = wire.get_u16_le(raw, rec + 28u64).to_u64()
         let rsv: u16 = wire.get_u16_le(raw, rec + 30u64)
-        if rsv != 0u16 || !mitx_validate_scalars(flags, csec, compost, anim, c_cnt, s_cnt) {
+        let has_kb: bool = (flags & MITX_FLAG_HAS_ATTACK_KNOCKBACK) != 0u32
+        if (!has_kb && rsv != 0u16) || !mitx_validate_scalars(flags, csec, compost, anim, c_cnt, s_cnt) {
             return .Err(.MalformedPacket)
         }
         let tot_eff: u64 = c_cnt + s_cnt
@@ -827,6 +845,7 @@ priv fn decode_mitx_entry(raw: [u8], rec: u64) -> ItemExtrasEntry {
         consume_eff_count: raw[rec + 26u64]
         stew_eff_count: raw[rec + 27u64]
         effect_start: wire.get_u16_le(raw, rec + 28u64)
+        attack_knockback_milli: mitx_u16_to_i16(wire.get_u16_le(raw, rec + 30u64))
         str_off: so
         str_len: sl
     }
@@ -949,6 +968,7 @@ pub fn ContentPackView.decode_item_extras(v: ContentPackView, raw: [u8], entry: 
         villager_food: entry.villager_food
         tool_damage_per_block: entry.tool_damage_per_block
         weapon_damage_per_attack: entry.weapon_damage_per_attack
+        attack_knockback_milli: entry.attack_knockback_milli
         use_remainder: mitx_pool_str(v, raw, entry.str_off[0u64], entry.str_len[0u64])
         craft_remainder: mitx_pool_str(v, raw, entry.str_off[1u64], entry.str_len[1u64])
         repair_id: mitx_pool_str(v, raw, entry.str_off[2u64], entry.str_len[2u64])

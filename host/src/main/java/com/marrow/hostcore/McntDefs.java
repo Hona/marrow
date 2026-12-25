@@ -1949,6 +1949,7 @@ public final class McntDefs {
         if ((headerFlags & MCNT_FLAG_ENTITY_SEATS) != 0) {
             applyEntitySeatsTable(mcntRaw, out);
         }
+        EntityBase.applyFromMcnt(mcntRaw, out);
         return out;
     }
 
@@ -2585,6 +2586,8 @@ public final class McntDefs {
         public final int modelId;
         public final List<EntitySeat> seats;
         public final boolean noSneakDismount;
+        /** Optional trailing {@code MENB} v1 entity-base specification (never {@code null}). */
+        public final EntityBase base;
 
         /** Constructs an immutable {@code EntityDef} with no declared seats. */
         public EntityDef(
@@ -2631,6 +2634,33 @@ public final class McntDefs {
                 int modelId,
                 List<EntitySeat> seats,
                 boolean noSneakDismount) {
+            this(defId, id, idHash, nameOff, nameLen, width, height, eyeHeight, maxHp, moveSpeed,
+                    attackDmg, armor, trackingRange, updateInterval, spawnGroup, flags, modelId,
+                    seats, noSneakDismount, EntityBase.NONE);
+        }
+
+        /** Constructs an immutable {@code EntityDef} with optional seats and {@code MENB} entity base. */
+        public EntityDef(
+                int defId,
+                String id,
+                long idHash,
+                int nameOff,
+                int nameLen,
+                float width,
+                float height,
+                float eyeHeight,
+                float maxHp,
+                float moveSpeed,
+                float attackDmg,
+                float armor,
+                int trackingRange,
+                int updateInterval,
+                int spawnGroup,
+                int flags,
+                int modelId,
+                List<EntitySeat> seats,
+                boolean noSneakDismount,
+                EntityBase base) {
             this.defId = defId;
             this.id = id == null ? "" : id;
             this.idHash = idHash;
@@ -2654,6 +2684,7 @@ public final class McntDefs {
             }
             this.seats = copy;
             this.noSneakDismount = noSneakDismount || (flags & ENT_NO_SNEAK_DISMOUNT) != 0;
+            this.base = base == null ? EntityBase.NONE : base;
         }
 
         /** Returns a copy of this {@code EntityDef} with {@code seats} and {@code noSneakDismount} attached. */
@@ -2661,7 +2692,16 @@ public final class McntDefs {
             return new EntityDef(
                     defId, id, idHash, nameOff, nameLen, width, height, eyeHeight, maxHp, moveSpeed,
                     attackDmg, armor, trackingRange, updateInterval, spawnGroup, flags, modelId,
-                    newSeats, newNoSneakDismount);
+                    newSeats, newNoSneakDismount, base);
+        }
+
+        /** Returns a copy of this {@code EntityDef} with {@code newBase} attached. */
+        public EntityDef withBase(EntityBase newBase) {
+            EntityBase b = newBase == null ? EntityBase.NONE : newBase;
+            return this.base == b ? this : new EntityDef(
+                    defId, id, idHash, nameOff, nameLen, width, height, eyeHeight, maxHp, moveSpeed,
+                    attackDmg, armor, trackingRange, updateInterval, spawnGroup, flags, modelId,
+                    seats, noSneakDismount, b);
         }
 
         @Override

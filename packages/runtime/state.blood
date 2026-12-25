@@ -1051,6 +1051,8 @@ pub struct HostBridge {
     pub current_living_death_event: Option<marrow.LivingDeathEvent>
     /// Active `EntityInteractEvent` decoded from `CFG_SERVER_EVENT_REGION` during `HOOK_ENTITY_INTERACT`.
     pub current_entity_interact_event: Option<marrow.EntityInteractEvent>
+    /// Active `EntitySpawnEvent` decoded from `CFG_SERVER_EVENT_REGION` during `HOOK_ENTITY_SPAWN` (`.None` otherwise).
+    pub current_entity_spawn_event: Option<marrow.EntitySpawnEvent>
     /// Cached off-heap address of the reusable `MSE1` server-event mailbox (`0` when unset).
     pub server_event_mailbox_addr: u64
     /// Cached byte length of the reusable `MSE1` server-event mailbox (`0` when unset).
@@ -1302,6 +1304,8 @@ pub struct DomainCallCtx {
     pub current_combat_info: marrow.CombatEventInfo
     /// Active `XpOrbEvent` for the parked domain (`.None` outside `HOOK_XP_ORB`).
     pub current_xp_orb_event: Option<marrow.XpOrbEvent>
+    /// Active `EntitySpawnEvent` for the parked domain (`.None` outside `HOOK_ENTITY_SPAWN`).
+    pub current_entity_spawn_event: Option<marrow.EntitySpawnEvent>
     /// Accumulated `wire.OUT_*` flags belonging strictly to the parked domain.
     pub out_flags: u32
     /// Active dimension ID for the parked domain.
@@ -1323,6 +1327,7 @@ pub fn DomainCallCtx.new() -> DomainCallCtx {
         in_combat_damage: false,
         current_combat_info: marrow.combat_event_info_empty(),
         current_xp_orb_event: .None,
+        current_entity_spawn_event: .None,
         out_flags: 0u32,
         dim: 0i32,
         frame_addr: 0u64,
@@ -1340,6 +1345,7 @@ priv fn rt_bridge_swap_parked_ctx(mut b: HostBridge, idx: u64) {
     std.mem.swap<bool>(mut b.in_combat_damage, mut b.parked_ctx[idx].in_combat_damage)
     std.mem.swap<marrow.CombatEventInfo>(mut b.current_combat_info, mut b.parked_ctx[idx].current_combat_info)
     std.mem.swap<Option<marrow.XpOrbEvent>>(mut b.current_xp_orb_event, mut b.parked_ctx[idx].current_xp_orb_event)
+    std.mem.swap<Option<marrow.EntitySpawnEvent>>(mut b.current_entity_spawn_event, mut b.parked_ctx[idx].current_entity_spawn_event)
     std.mem.swap<u32>(mut b.out_flags, mut b.parked_ctx[idx].out_flags)
     std.mem.swap<i32>(mut b.dim, mut b.parked_ctx[idx].dim)
     std.mem.swap<u64>(mut b.frame_addr, mut b.parked_ctx[idx].frame_addr)
@@ -1396,6 +1402,7 @@ priv fn rt_bridge_reset_alt_ctx(mut ctx: DomainCallCtx, is_srv: bool, dim: i32, 
     ctx.in_combat_damage = false
     ctx.current_combat_info = marrow.combat_event_info_empty()
     ctx.current_xp_orb_event = .None
+    ctx.current_entity_spawn_event = .None
     ctx.out_flags = 0u32
     ctx.dim = dim
     ctx.frame_addr = frame_addr
@@ -2020,6 +2027,7 @@ pub fn HostBridge.new() -> HostBridge {
         current_xp_orb_event: .None,
         current_living_death_event: .None,
         current_entity_interact_event: .None,
+        current_entity_spawn_event: .None,
         server_event_mailbox_addr: 0u64,
         server_event_mailbox_len: 0u64,
         menu_continue_requested: false,

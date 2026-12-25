@@ -261,6 +261,7 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
             }
             case HostQueryCodec.OP_ITEM_STACK_CLICK_CONTEXT -> handleStackClickContext(in, out);
             case HostQueryCodec.OP_ITEM_STACK_CLICK_SET_RESULT -> handleStackClickSetResult(in, out);
+            case HostQueryCodec.OP_ENTITY_TYPE_CATEGORIES -> Mc264SpawnHooks.handleEntityTypeCategoriesQuery(in, out);
             default -> HostQueryCodec.ERR_NOT_FOUND;
         };
     }

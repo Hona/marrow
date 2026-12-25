@@ -58,6 +58,7 @@ public final class Mc264Hooks {
     public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
     public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
     public static final String ITEM_DISPLAY = "com/marrow/mc264/Mc264ItemDisplay";
+    public static final String SPAWN_HOOKS = "com/marrow/mc264/Mc264SpawnHooks";
     public static final String BLOCK_OPS = "com/marrow/mc264/Mc264BlockOps";
     public static final String BLOCK_OPS_CLIENT = "com/marrow/mc264/Mc264BlockOpsClient";
     public static final String TOOLTIP_BRIDGE = "com/marrow/mc264/Mc264TooltipBridge";
@@ -168,6 +169,14 @@ public final class Mc264Hooks {
     public static final String CLS_EXPERIENCE_ORB = "net/minecraft/world/entity/ExperienceOrb";
     public static final String CLS_SIMPLE_CONTAINER = "net/minecraft/world/SimpleContainer";
     public static final String CLS_ANVIL_MENU = "net/minecraft/world/inventory/AnvilMenu";
+    public static final String CLS_NATURAL_SPAWNER = "net/minecraft/world/level/NaturalSpawner";
+    public static final String CLS_BASE_SPAWNER = "net/minecraft/world/level/BaseSpawner";
+    public static final String CLS_SPAWN_UTIL = "net/minecraft/util/SpawnUtil";
+    public static final String CLS_ZOMBIE = "net/minecraft/world/entity/monster/zombie/Zombie";
+    public static final String CLS_TRIAL_SPAWNER = "net/minecraft/world/level/block/entity/trialspawner/TrialSpawner";
+    public static final String CLS_PHANTOM_SPAWNER = "net/minecraft/world/level/levelgen/PhantomSpawner";
+    public static final String CLS_PATROL_SPAWNER = "net/minecraft/world/level/levelgen/PatrolSpawner";
+    public static final String CLS_VILLAGE_SIEGE = "net/minecraft/world/entity/ai/village/VillageSiege";
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
     public static final String CLS_PARTICLE_RESOURCES = "net/minecraft/client/particle/ParticleResources";
@@ -525,6 +534,96 @@ public final class Mc264Hooks {
                 ITEM_COMPONENTS, "isBlockedFromContainer", "(Lnet/minecraft/world/item/ItemStack;)Z",
                 Arg.aload(2))
         )),
+        // Zero-tax HOOK_ENTITY_SPAWN interception across natural, chunk-gen, spawner, utility,
+        // reinforcement, trial spawner, phantom, and patrol spawn sites (EntityType.spawn is below).
+        Map.entry(CLS_NATURAL_SPAWNER, List.of(
+            Hook.redirectInvoke(
+                "isValidPositionForMob",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/Mob;D)Z",
+                InvokeMatch.first(
+                    "net/minecraft/world/entity/Mob",
+                    "checkSpawnRules",
+                    "(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;)Z"),
+                SPAWN_HOOKS, "onMobCheckSpawnRules",
+                "(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;)Z"),
+            Hook.redirectInvoke(
+                "spawnMobsForChunkGeneration",
+                "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/util/RandomSource;)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/entity/Mob",
+                    "checkSpawnRules",
+                    "(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;)Z"),
+                SPAWN_HOOKS, "onChunkGenCheckSpawnRules",
+                "(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;)Z")
+        )),
+        Map.entry(CLS_BASE_SPAWNER, List.of(
+            Hook.redirectInvoke(
+                "serverTick",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/entity/Mob",
+                    "checkSpawnObstruction",
+                    "(Lnet/minecraft/world/level/LevelReader;)Z"),
+                SPAWN_HOOKS, "onBaseSpawnerCheckObstruction",
+                "(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/LevelReader;)Z")
+        )),
+        Map.entry(CLS_SPAWN_UTIL, List.of(
+            Hook.redirectInvoke(
+                "trySpawnMob",
+                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;IIILnet/minecraft/util/SpawnUtil$Strategy;Z)Ljava/util/Optional;",
+                InvokeMatch.first(
+                    "net/minecraft/world/entity/Mob",
+                    "checkSpawnRules",
+                    "(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;)Z"),
+                SPAWN_HOOKS, "onMobCheckSpawnRules",
+                "(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;)Z")
+        )),
+        Map.entry(CLS_ZOMBIE, List.of(
+            Hook.redirectInvoke(
+                "hurtServer",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+                InvokeMatch.first(
+                    "net/minecraft/world/entity/SpawnPlacements",
+                    "checkSpawnRules",
+                    "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z"),
+                SPAWN_HOOKS, "onSpawnPlacementsCheck",
+                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z")
+        )),
+        Map.entry(CLS_TRIAL_SPAWNER, List.of(
+            Hook.redirectInvoke(
+                "spawnMob",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)Ljava/util/Optional;",
+                InvokeMatch.first(
+                    "net/minecraft/world/entity/SpawnPlacements",
+                    "checkSpawnRules",
+                    "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z"),
+                SPAWN_HOOKS, "onSpawnPlacementsCheck",
+                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z")
+        )),
+        Map.entry(CLS_PHANTOM_SPAWNER, List.of(
+            Hook.redirectInvoke(
+                "tick",
+                "(Lnet/minecraft/server/level/ServerLevel;Z)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/NaturalSpawner",
+                    "isValidEmptySpawnBlock",
+                    "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;Lnet/minecraft/world/entity/EntityType;)Z"),
+                SPAWN_HOOKS, "onPhantomCheckBlock",
+                "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/server/level/ServerPlayer;)Z",
+                Arg.aload(5))
+        )),
+        Map.entry(CLS_PATROL_SPAWNER, List.of(
+            Hook.redirectInvoke(
+                "spawnPatrolMember",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;Z)Z",
+                InvokeMatch.first(
+                    "net/minecraft/world/entity/monster/PatrollingMonster",
+                    "checkPatrollingMonsterSpawnRules",
+                    "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z"),
+                SPAWN_HOOKS, "onPatrolCheckRules",
+                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;Z)Z",
+                Arg.iload(4))
+        )),
         // Ore features write straight into the sections; "/place feature" runs one in a live level.
         Map.entry(CLS_ORE_FEATURE, List.of(
             Hook.head("place",
@@ -571,7 +670,13 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/EntitySpawnRequest;)Lnet/minecraft/world/entity/Entity;",
                 ADAPTER, "onEntityTypeCreate",
                 "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/EntitySpawnRequest;)Lnet/minecraft/world/entity/Entity;",
-                Arg.aload(2))
+                Arg.aload(2)),
+            Hook.headVeto(
+                "spawn",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/PostSpawnProcessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/EntitySpawnReason;ZZ)Lnet/minecraft/world/entity/Entity;",
+                SPAWN_HOOKS, "shouldVetoEntityTypeSpawn",
+                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/EntitySpawnReason;)Z",
+                Arg.THIS, Arg.aload(1), Arg.aload(3), Arg.aload(4))
         )),
         Map.entry(CLS_SERVER_ENTITY_CALLBACKS, List.of(
             Hook.head("onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V",
@@ -1822,6 +1927,7 @@ public final class Mc264Hooks {
         srv.add(CLS_CREATIVE_MODE_TABS);
         srv.add(CLS_FOOD_DATA);
         srv.add(CLS_ANVIL_MENU);
+        srv.add(CLS_VILLAGE_SIEGE);
         SERVER_TARGETS = Set.copyOf(srv);
 
         java.util.Set<String> cli = new java.util.LinkedHashSet<>(srv);
@@ -1995,6 +2101,9 @@ public final class Mc264Hooks {
         }
         if (CLS_ANVIL_MENU.equals(internalName)) {
             return patchAnvilMenu(classBytes, resolver);
+        }
+        if (CLS_VILLAGE_SIEGE.equals(internalName)) {
+            return patchVillageSiege(classBytes, resolver);
         }
         if (CLS_FOOD_DATA.equals(internalName)) {
             return ClassFileHooker.implementFieldAccessors(
@@ -2521,6 +2630,57 @@ public final class Mc264Hooks {
                 }
             }
         ));
+    }
+
+    /**
+     * Filters the {@code Vec3} returned by private {@code VillageSiege.findRandomSpawnPos} inside
+     * {@code tryToSetupSiege(ServerLevel)Z} through {@code Mc264SpawnHooks.filterVillageSiegePos}
+     * with zero reflection and without widening {@code findRandomSpawnPos}.
+     */
+    static byte[] patchVillageSiege(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        String setupDesc = "(Lnet/minecraft/server/level/ServerLevel;)Z";
+        String findDesc = "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/Vec3;";
+        requireMethod(model, "tryToSetupSiege", setupDesc);
+        for (java.lang.classfile.MethodModel mm : model.methods()) {
+            if ("tryToSetupSiege".equals(mm.methodName().stringValue())
+                && setupDesc.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                        && SPAWN_HOOKS.equals(inv.owner().asInternalName())
+                        && "filterVillageSiegePos".equals(inv.name().stringValue())) {
+                        return null;
+                    }
+                }
+            }
+        }
+        var cdHooks = java.lang.constant.ClassDesc.ofInternalName(SPAWN_HOOKS);
+        var mtdFilter = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/server/level/ServerLevel;)Lnet/minecraft/world/phys/Vec3;");
+        boolean[] matched = new boolean[1];
+        byte[] out = cf.transformClass(model, java.lang.classfile.ClassTransform.transformingMethodBodies(
+            mm -> "tryToSetupSiege".equals(mm.methodName().stringValue())
+                && setupDesc.equals(mm.methodType().stringValue()),
+            (cb, ce) -> {
+                cb.with(ce);
+                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                    && CLS_VILLAGE_SIEGE.equals(inv.owner().asInternalName())
+                    && "findRandomSpawnPos".equals(inv.name().stringValue())
+                    && findDesc.equals(inv.type().stringValue())) {
+                    cb.aload(1).invokestatic(cdHooks, "filterVillageSiegePos", mtdFilter);
+                    matched[0] = true;
+                }
+            }
+        ));
+        if (!matched[0]) {
+            throw new IllegalArgumentException(
+                "Missing VillageSiege.findRandomSpawnPos call inside tryToSetupSiege");
+        }
+        return out;
     }
 
     /** Implements {@link PlayerTabAccess} on {@code PlayerTabOverlay} with zero reflection. */

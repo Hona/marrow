@@ -143,10 +143,139 @@ public final class Mc264WorldgenAdditions {
 
     private Mc264WorldgenAdditions() {}
 
+    private record RuntimePoolAddition(
+        Identifier poolId,
+        Identifier templateId,
+        int weight,
+        StructureTemplatePool.Projection projection,
+        long groupHash,
+        int minPerStructure,
+        int maxPerStructure
+    ) {}
+
+    private static final List<RuntimePoolAddition> RUNTIME_ADDITIONS =
+        Collections.synchronizedList(new ArrayList<>());
+
+    /** Handles {@link com.marrow.hostcore.PlayerOpsCodec#SUB_JIGSAW_POOL_ADD} ({@code 28 + pool + tmpl B}). */
+    static boolean handleJigsawPoolAdd(
+        MinecraftServer server,
+        byte[] payload,
+        int offset,
+        int length,
+        HostDiagRing diag
+    ) {
+        if (server == null || payload == null || length < com.marrow.hostcore.PlayerOpsCodec.JIGSAW_POOL_ADD_HDR_BYTES) {
+            return false;
+        }
+        long groupHash = com.marrow.hostcore.PlayerOpsCodec.le64(payload, offset + 8);
+        int weight = com.marrow.hostcore.PlayerOpsCodec.le16(payload, offset + 16);
+        int proj = payload[offset + 18] & 0xFF;
+        int minCap = payload[offset + 19] & 0xFF;
+        int maxCap = payload[offset + 20] & 0xFF;
+        int rsv1 = payload[offset + 21] & 0xFF;
+        int poolLen = com.marrow.hostcore.PlayerOpsCodec.le16(payload, offset + 22);
+        int tmplLen = com.marrow.hostcore.PlayerOpsCodec.le16(payload, offset + 24);
+        int rsv2 = com.marrow.hostcore.PlayerOpsCodec.le16(payload, offset + 26);
+        int hdr = com.marrow.hostcore.PlayerOpsCodec.JIGSAW_POOL_ADD_HDR_BYTES;
+        if (rsv1 != 0 || rsv2 != 0 || poolLen <= 0 || poolLen > 256 || tmplLen <= 0 || tmplLen > 256
+            || hdr + poolLen + tmplLen != length) {
+            return false;
+        }
+        String poolId = new String(payload, offset + hdr, poolLen, StandardCharsets.UTF_8);
+        String tmplId = new String(payload, offset + hdr + poolLen, tmplLen, StandardCharsets.UTF_8);
+        return addRuntimePoolAddition(server.registryAccess(), poolId, tmplId, weight, proj, groupHash, minCap, maxCap, diag);
+    }
+
+    /**
+     * Appends a single-pool template entry at runtime (for {@code .bcfg}-configured weights via
+     * {@code WorldWrite.jigsaw_pool_add}), updating {@link #activeSnapshot} and retaining the entry
+     * for datapack reloads until {@link #reset()}.
+     */
+    public static synchronized boolean addRuntimePoolAddition(
+        RegistryAccess registries,
+        String poolIdStr,
+        String templateIdStr,
+        int weight,
+        int projectionCode,
+        long groupHash,
+        int minPerStructure,
+        int maxPerStructure,
+        HostDiagRing diag
+    ) {
+        if (registries == null || weight < 1 || weight > MAX_POOL_WEIGHT
+            || projectionCode < 0 || projectionCode > 1
+            || minPerStructure < 0 || maxPerStructure > MAX_GROUP_CAP || minPerStructure > maxPerStructure) {
+            return false;
+        }
+        Identifier poolId = Identifier.tryParse(poolIdStr);
+        Identifier tmplId = Identifier.tryParse(templateIdStr);
+        if (poolId == null || tmplId == null) {
+            return false;
+        }
+        StructureTemplatePool.Projection proj = projectionCode == 1
+            ? StructureTemplatePool.Projection.TERRAIN_MATCHING
+            : StructureTemplatePool.Projection.RIGID;
+        RuntimePoolAddition add = new RuntimePoolAddition(
+            poolId, tmplId, weight, proj, groupHash, minPerStructure, maxPerStructure);
+        if (RUNTIME_ADDITIONS.contains(add)) {
+            return true;
+        }
+        if (RUNTIME_ADDITIONS.size() >= 1024) {
+            warn(diag, "WG_POOL_LIMIT", "Runtime jigsaw_pool_add cap (1024) reached");
+            return false;
+        }
+        boolean ok = applyOneRuntimeAddition(registries, add, diag);
+        if (ok) {
+            RUNTIME_ADDITIONS.add(add);
+        }
+        return ok;
+    }
+
+    private static boolean applyOneRuntimeAddition(
+        RegistryAccess registries,
+        RuntimePoolAddition add,
+        HostDiagRing diag
+    ) {
+        Optional<Registry<StructureTemplatePool>> poolRegOpt = registries.lookup(Registries.TEMPLATE_POOL);
+        if (poolRegOpt.isEmpty()) {
+            return false;
+        }
+        Optional<Holder.Reference<StructureTemplatePool>> targetOpt =
+            poolRegOpt.get().get(ResourceKey.create(Registries.TEMPLATE_POOL, add.poolId()));
+        if (targetOpt.isEmpty() || !targetOpt.get().isBound()) {
+            logMissing(diag, true, "WG_POOL_MISSING", "runtime jigsaw_pool_add: unknown pool '" + add.poolId() + "'");
+            return false;
+        }
+        StructureTemplatePool target = targetOpt.get().value();
+        StructurePoolElement element = StructurePoolElement.single(add.templateId().toString()).apply(add.projection());
+        if (!appendPoolElement(target, element, add.weight())) {
+            warn(diag, "WG_POOL_APPEND_FAIL", "runtime jigsaw_pool_add: failed appending to '" + add.poolId() + "'");
+            return false;
+        }
+        Snapshot prev = activeSnapshot;
+        IdentityHashMap<StructureTemplatePool, List<Pair<StructurePoolElement, Integer>>> raw =
+            prev != null ? new IdentityHashMap<>(prev.rawTemplates()) : new IdentityHashMap<>();
+        IdentityHashMap<StructureProcessorList, List<StructureProcessor>> procs =
+            prev != null ? new IdentityHashMap<>(prev.processors()) : new IdentityHashMap<>();
+        IdentityHashMap<StructurePoolElement, GroupCap> groups =
+            prev != null ? new IdentityHashMap<>(prev.elementGroups()) : new IdentityHashMap<>();
+        List<Pair<StructurePoolElement, Integer>> list = new ArrayList<>(
+            raw.containsKey(target) ? raw.get(target) : target.getTemplates());
+        list.add(Pair.of(element, Integer.valueOf(add.weight())));
+        raw.put(target, Collections.unmodifiableList(list));
+        if (add.groupHash() != 0L) {
+            String gid = "marrow:g_" + Long.toHexString(add.groupHash());
+            groups.put(element, new GroupCap(gid, add.minPerStructure(), add.maxPerStructure()));
+        }
+        activeSnapshot = new Snapshot(raw, procs, groups);
+        return true;
+    }
+
     /** Clears active return-filter snapshots and per-structure group caps on server stop. */
     public static void reset() {
         activeSnapshot = null;
         lastAppliedAccess = new WeakReference<>(null);
+        RUNTIME_ADDITIONS.clear();
         ACTIVE_ROLLS.remove();
     }
 
@@ -229,6 +358,17 @@ public final class Mc264WorldgenAdditions {
         Snapshot snap = new Snapshot(rawFinal, procFinal, elemGroups);
         activeSnapshot = snap.isEmpty() ? null : snap;
         lastAppliedAccess = new WeakReference<>(registries);
+        if (!RUNTIME_ADDITIONS.isEmpty()) {
+            List<RuntimePoolAddition> copy;
+            synchronized (RUNTIME_ADDITIONS) {
+                copy = new ArrayList<>(RUNTIME_ADDITIONS);
+            }
+            for (RuntimePoolAddition add : copy) {
+                if (applyOneRuntimeAddition(registries, add, diag)) {
+                    counts[0]++;
+                }
+            }
+        }
 
         ApplyResult res = new ApplyResult(counts[0], counts[1], groupDefs.size(), counts[2]);
         if (diag != null && (res.poolEntriesAdded() > 0 || res.processorsAdded() > 0)) {

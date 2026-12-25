@@ -1,0 +1,87 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn es_roundtrip_zero_alloc(ev: EntitySpawnEvent) -> bool {
+    let buf: [u8; 48] = [0u8; 48]
+    if !encode_entity_spawn_event(ev, mut buf) {
+        return false
+    }
+    if decode_entity_spawn_event(buf) is .Some(got) {
+        got == ev
+    } else {
+        false
+    }
+}
+
+test "EntitySpawnEvent 48B codec, SimHost spawn/categories/fluid_tint/projectile/jigsaw" {
+    let ev: EntitySpawnEvent = EntitySpawnEvent {
+        kind: SPAWN_KIND_PHANTOM
+        reason: SPAWN_REASON_NATURAL
+        category: MOB_CAT_MONSTER
+        flags: SPAWN_FLAG_CHUNK_GEN
+        dim: -1i32
+        player_id: 42u32
+        pad: 0u32
+        entity_type_hash: channel_hash("minecraft:phantom")
+        x: 12.5f64
+        y: 90.0f64
+        z: -33.25f64
+    }
+    assert es_roundtrip_zero_alloc(ev)
+
+    let bad: [u8; 48] = [0u8; 48]
+    bad[0u64] = SPAWN_KIND_MAX + 1u8
+    assert decode_entity_spawn_event(bad) is .None
+    bad[0u64] = 0u8
+    bad[1u64] = SPAWN_REASON_MAX + 1u8
+    assert decode_entity_spawn_event(bad) is .None
+    bad[1u64] = 0u8
+    bad[2u64] = MOB_CAT_MAX + 1u8
+    assert decode_entity_spawn_event(bad) is .None
+    bad[2u64] = 0u8
+    wire.put_u64_le(mut bad, 24u64, 0x7FF8_0000_0000_0000u64) // NaN
+    assert decode_entity_spawn_event(bad) is .None
+
+    let s = sim_new()
+    defer sim_close(move s)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_spawn_event() is .None
+        let probe: [u8; 0] = []
+        assert Data.entity_type_categories(mut probe) == -1i64
+        assert Data.fluid_tint(channel_hash("minecraft:water")) == .Some(0x003F_76E4u32)
+        assert Data.fluid_tint(channel_hash("minecraft:flowing_water")) == .Some(0x003F_76E4u32)
+        assert Data.fluid_tint(channel_hash("minecraft:lava")) == .Some(0x00FF_FFFFu32)
+        assert Data.fluid_tint(channel_hash("minecraft:empty")) is .None
+    }
+
+    sim_set_entity_spawn_event(s, .Some(ev))
+    let cats: [u8; 3] = [
+        MOB_CAT_MONSTER | ENT_CAT_FLAG_CAN_SUMMON,
+        MOB_CAT_CREATURE | ENT_CAT_FLAG_FRIENDLY | ENT_CAT_FLAG_PERSISTENT | ENT_CAT_FLAG_CAN_SUMMON,
+        MOB_CAT_MONSTER | ENT_CAT_FLAG_CAN_SUMMON | ENT_CAT_FLAG_FIRE_IMMUNE,
+    ]
+    sim_set_entity_type_categories(s, cats)
+    sim_set_fluid_tint(s, channel_hash("demo:oil"), 0xFF112233u32)
+
+    provide { SimHost(s) } {
+        assert WorldRead.entity_spawn_event() == .Some(ev)
+        let empty: [u8; 0] = []
+        assert Data.entity_type_categories(mut empty) == 3i64
+        let out: [u8; 2] = [0u8; 2]
+        assert Data.entity_type_categories(mut out) == 3i64
+        assert out[0u64] == cats[0u64] && out[1u64] == cats[1u64]
+        assert Data.fluid_tint(channel_hash("demo:oil")) == .Some(0x0011_2233u32)
+
+        let pos: Vec3d = Vec3d { x: 1.0f64, y: 65.0f64, z: 2.0f64 }
+        assert WorldWrite.spawn_projectile(0u32, 7u32, 0i32, pos, 90.0f32, -10.0f32, 1.5f32, 1.0f32)
+        assert !WorldWrite.spawn_projectile(0u32, 7u32, 0i32, pos, 0.0f32, 0.0f32, -1.0f32, 0.0f32)
+        assert WorldWrite.jigsaw_pool_add("minecraft:village/plains/houses", "fw:waystone", 2u16, JIGSAW_PROJ_RIGID, 99u64, 1u8, 1u8)
+        assert !WorldWrite.jigsaw_pool_add("minecraft:village/plains/houses", "fw:waystone", 0u16, JIGSAW_PROJ_RIGID, 0u64, 0u8, 0u8)
+        assert !WorldWrite.jigsaw_pool_add("minecraft:village/plains/houses", "fw:waystone", 151u16, JIGSAW_PROJ_RIGID, 0u64, 0u8, 0u8)
+        assert !WorldWrite.jigsaw_pool_add("minecraft:village/plains/houses", "fw:waystone", 2u16, JIGSAW_PROJ_RIGID, 1u64, 3u8, 1u8)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        assert st.spawn.projectiles.len() == 1u64
+        assert st.spawn.jigsaw_additions.len() == 1u64
+    })
+}

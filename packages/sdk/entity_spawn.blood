@@ -1,0 +1,380 @@
+namespace marrow
+
+// `HOOK_ENTITY_SPAWN` event payload, `EntitySpawnReason` / `MobCategory` constants,
+// `Data.entity_type_categories` bit layout, `Data.fluid_tint` defaults,
+// `WorldWrite.spawn_projectile` / `WorldWrite.jigsaw_pool_add` wire codecs, and `SimHost` state.
+
+/// Exact wire byte size of one `EntitySpawnEvent` payload inside `MSE1` (`48` bytes).
+pub const ENTITY_SPAWN_EVENT_WIRE_BYTES: u64 = 48u64
+
+/// `EntitySpawnEvent.kind`: standard mob/entity spawn check (`NaturalSpawner`, `BaseSpawner`, `SpawnUtil`, `Zombie`, `TrialSpawner`, `EntityType.spawn`).
+pub const SPAWN_KIND_CHECK: u8 = 0u8
+/// `EntitySpawnEvent.kind`: insomnia phantom spawn check (`PhantomSpawner.tick`; `player_id` is the target player).
+pub const SPAWN_KIND_PHANTOM: u8 = 1u8
+/// `EntitySpawnEvent.kind`: pillager patrol member spawn check (`PatrolSpawner.spawnPatrolMember`).
+pub const SPAWN_KIND_PATROL: u8 = 2u8
+/// `EntitySpawnEvent.kind`: zombie village siege setup check (`VillageSiege.tryToSetupSiege`).
+pub const SPAWN_KIND_VILLAGE_SIEGE: u8 = 3u8
+/// Highest valid `SPAWN_KIND_*` value.
+pub const SPAWN_KIND_MAX: u8 = 3u8
+
+/// `EntitySpawnReason.NATURAL` (`0`).
+pub const SPAWN_REASON_NATURAL: u8 = 0u8
+/// `EntitySpawnReason.CHUNK_GENERATION` (`1`).
+pub const SPAWN_REASON_CHUNK_GENERATION: u8 = 1u8
+/// `EntitySpawnReason.SPAWNER` (`2`).
+pub const SPAWN_REASON_SPAWNER: u8 = 2u8
+/// `EntitySpawnReason.STRUCTURE` (`3`).
+pub const SPAWN_REASON_STRUCTURE: u8 = 3u8
+/// `EntitySpawnReason.BREEDING` (`4`).
+pub const SPAWN_REASON_BREEDING: u8 = 4u8
+/// `EntitySpawnReason.MOB_SUMMONED` (`5`).
+pub const SPAWN_REASON_MOB_SUMMONED: u8 = 5u8
+/// `EntitySpawnReason.JOCKEY` (`6`).
+pub const SPAWN_REASON_JOCKEY: u8 = 6u8
+/// `EntitySpawnReason.EVENT` (`7`).
+pub const SPAWN_REASON_EVENT: u8 = 7u8
+/// `EntitySpawnReason.CONVERSION` (`8`).
+pub const SPAWN_REASON_CONVERSION: u8 = 8u8
+/// `EntitySpawnReason.REINFORCEMENT` (`9`).
+pub const SPAWN_REASON_REINFORCEMENT: u8 = 9u8
+/// `EntitySpawnReason.TRIGGERED` (`10`).
+pub const SPAWN_REASON_TRIGGERED: u8 = 10u8
+/// `EntitySpawnReason.BUCKET` (`11`).
+pub const SPAWN_REASON_BUCKET: u8 = 11u8
+/// `EntitySpawnReason.SPAWN_ITEM_USE` (`12`).
+pub const SPAWN_REASON_SPAWN_ITEM_USE: u8 = 12u8
+/// `EntitySpawnReason.COMMAND` (`13`).
+pub const SPAWN_REASON_COMMAND: u8 = 13u8
+/// `EntitySpawnReason.DISPENSER` (`14`).
+pub const SPAWN_REASON_DISPENSER: u8 = 14u8
+/// `EntitySpawnReason.PATROL` (`15`).
+pub const SPAWN_REASON_PATROL: u8 = 15u8
+/// `EntitySpawnReason.TRIAL_SPAWNER` (`16`).
+pub const SPAWN_REASON_TRIAL_SPAWNER: u8 = 16u8
+/// `EntitySpawnReason.LOAD` (`17`).
+pub const SPAWN_REASON_LOAD: u8 = 17u8
+/// `EntitySpawnReason.DIMENSION_TRAVEL` (`18`).
+pub const SPAWN_REASON_DIMENSION_TRAVEL: u8 = 18u8
+/// Highest valid `SPAWN_REASON_*` ordinal in Minecraft `26.4.1`.
+pub const SPAWN_REASON_MAX: u8 = 18u8
+
+/// `MobCategory.MONSTER` (`0`, hostile).
+pub const MOB_CAT_MONSTER: u8 = 0u8
+/// `MobCategory.CREATURE` (`1`, friendly, persistent).
+pub const MOB_CAT_CREATURE: u8 = 1u8
+/// `MobCategory.AMBIENT` (`2`, friendly).
+pub const MOB_CAT_AMBIENT: u8 = 2u8
+/// `MobCategory.AXOLOTLS` (`3`, friendly).
+pub const MOB_CAT_AXOLOTLS: u8 = 3u8
+/// `MobCategory.UNDERGROUND_WATER_CREATURE` (`4`, friendly).
+pub const MOB_CAT_UNDERGROUND_WATER_CREATURE: u8 = 4u8
+/// `MobCategory.WATER_CREATURE` (`5`, friendly).
+pub const MOB_CAT_WATER_CREATURE: u8 = 5u8
+/// `MobCategory.WATER_AMBIENT` (`6`, friendly).
+pub const MOB_CAT_WATER_AMBIENT: u8 = 6u8
+/// `MobCategory.MISC` (`7`, friendly, persistent).
+pub const MOB_CAT_MISC: u8 = 7u8
+/// Highest valid `MOB_CAT_*` ordinal in Minecraft `26.4.1`.
+pub const MOB_CAT_MAX: u8 = 7u8
+
+/// `EntitySpawnEvent.flags` bit 0: patrol member is the patrol leader (`SPAWN_KIND_PATROL`).
+pub const SPAWN_FLAG_PATROL_LEADER: u8 = 1u8 << 0u8
+/// `EntitySpawnEvent.flags` bit 1: reserved for an earlier mod's explicit allow.
+pub const SPAWN_FLAG_ALLOWED: u8 = 1u8 << 1u8
+/// `EntitySpawnEvent.flags` bit 2: an earlier mod already cancelled this spawn via `Core.cancel_event()`.
+pub const SPAWN_FLAG_CANCELLED: u8 = 1u8 << 2u8
+/// `EntitySpawnEvent.flags` bit 3: `MobCategory.isFriendly()` is `true`.
+pub const SPAWN_FLAG_FRIENDLY: u8 = 1u8 << 3u8
+/// `EntitySpawnEvent.flags` bit 4: `MobCategory.isPersistent()` is `true`.
+pub const SPAWN_FLAG_PERSISTENT: u8 = 1u8 << 4u8
+/// `EntitySpawnEvent.flags` bit 5: fired during `NaturalSpawner.spawnMobsForChunkGeneration` (may run on a worker thread).
+pub const SPAWN_FLAG_CHUNK_GEN: u8 = 1u8 << 5u8
+/// Bitmask of all defined `SPAWN_FLAG_*` bits.
+pub const SPAWN_FLAGS_MASK: u8 = 0x3Fu8
+
+/// `Data.entity_type_categories` low-nibble mask for `MobCategory.ordinal()` (`0..=7`).
+pub const ENT_CAT_ORDINAL_MASK: u8 = 0x0Fu8
+/// `Data.entity_type_categories` bit 4: `MobCategory.isFriendly()`.
+pub const ENT_CAT_FLAG_FRIENDLY: u8 = 1u8 << 4u8
+/// `Data.entity_type_categories` bit 5: `MobCategory.isPersistent()`.
+pub const ENT_CAT_FLAG_PERSISTENT: u8 = 1u8 << 5u8
+/// `Data.entity_type_categories` bit 6: `EntityType.canSummon()`.
+pub const ENT_CAT_FLAG_CAN_SUMMON: u8 = 1u8 << 6u8
+/// `Data.entity_type_categories` bit 7: `EntityType.fireImmune()`.
+pub const ENT_CAT_FLAG_FIRE_IMMUNE: u8 = 1u8 << 7u8
+/// Maximum bytes returned by `Data.entity_type_categories` (`65536`).
+pub const ENTITY_TYPE_CATEGORIES_MAX_BYTES: u64 = 65536u64
+
+/// Default vanilla `minecraft:water` / `minecraft:flowing_water` 24-bit RGB tint (`0x003F76E4`).
+pub const FLUID_TINT_WATER_RGB: u32 = 0x003F_76E4u32
+/// Default vanilla `minecraft:lava` / `minecraft:flowing_lava` 24-bit RGB tint (`0x00FFFFFF`).
+pub const FLUID_TINT_LAVA_RGB: u32 = 0x00FF_FFFFu32
+
+/// `WorldWrite.jigsaw_pool_add` projection: `StructureTemplatePool.Projection.RIGID` (`0`).
+pub const JIGSAW_PROJ_RIGID: u8 = 0u8
+/// `WorldWrite.jigsaw_pool_add` projection: `StructureTemplatePool.Projection.TERRAIN_MATCHING` (`1`).
+pub const JIGSAW_PROJ_TERRAIN_MATCHING: u8 = 1u8
+/// Maximum weight accepted by `WorldWrite.jigsaw_pool_add` (`150`, matching vanilla `StructureTemplatePool`).
+pub const JIGSAW_MAX_WEIGHT: u16 = 150u16
+/// Maximum UTF-8 byte length of `pool_id` or `template_id` in `WorldWrite.jigsaw_pool_add` (`256`).
+pub const JIGSAW_ID_MAX_BYTES: u64 = 256u64
+
+/// Exact wire byte size of an `OP_WW_SPAWN_PROJECTILE` vtable request (`52` bytes).
+pub const SPAWN_PROJECTILE_REQ_BYTES: u64 = 52u64
+/// Fixed header byte size of an `OP_WW_JIGSAW_POOL_ADD` vtable request (`20` bytes + `pool_id` + `template_id`).
+pub const JIGSAW_POOL_ADD_HDR_BYTES: u64 = 20u64
+
+/// Active `HOOK_ENTITY_SPAWN` event payload returned by `WorldRead.entity_spawn_event` (`48` bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct EntitySpawnEvent {
+    /// Sub-event discriminant (`SPAWN_KIND_*`).
+    pub kind: u8
+    /// `EntitySpawnReason` ordinal (`SPAWN_REASON_*`, `0..=18`).
+    pub reason: u8
+    /// `MobCategory` ordinal (`MOB_CAT_*`, `0..=7`).
+    pub category: u8
+    /// Bitmask of `SPAWN_FLAG_*` flags.
+    pub flags: u8
+    /// Dimension identifier (`0` Overworld, `-1` Nether, `1` End, or custom).
+    pub dim: i32
+    /// Target `ServerPlayer` entity ID for `SPAWN_KIND_PHANTOM`, otherwise `0`.
+    pub player_id: u32
+    /// Reserved padding (`0`).
+    pub pad: u32
+    /// `xxh64("ns:path", 0)` of the spawning `EntityType`.
+    pub entity_type_hash: u64
+    /// Exact candidate spawn X coordinate.
+    pub x: f64
+    /// Exact candidate spawn Y coordinate.
+    pub y: f64
+    /// Exact candidate spawn Z coordinate.
+    pub z: f64
+}
+
+/// Encodes `ev` into the first `48` bytes of `dst` in canonical little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_spawn_event(ev: EntitySpawnEvent, mut dst: [u8]) -> bool {
+    if dst.len() < ENTITY_SPAWN_EVENT_WIRE_BYTES
+        || ev.kind > SPAWN_KIND_MAX
+        || ev.reason > SPAWN_REASON_MAX
+        || ev.category > MOB_CAT_MAX
+    {
+        return false
+    }
+    dst[0u64] = ev.kind
+    dst[1u64] = ev.reason
+    dst[2u64] = ev.category
+    dst[3u64] = ev.flags & SPAWN_FLAGS_MASK
+    wire.put_i32_le(mut dst, 4u64, ev.dim)
+    wire.put_u32_le(mut dst, 8u64, ev.player_id)
+    wire.put_u32_le(mut dst, 12u64, 0u32)
+    wire.put_u64_le(mut dst, 16u64, ev.entity_type_hash)
+    let sx: f64 = if std.f64.is_finite(ev.x) { ev.x } else { 0.0f64 }
+    let sy: f64 = if std.f64.is_finite(ev.y) { ev.y } else { 0.0f64 }
+    let sz: f64 = if std.f64.is_finite(ev.z) { ev.z } else { 0.0f64 }
+    wire.put_u64_le(mut dst, 24u64, sx.to_bits())
+    wire.put_u64_le(mut dst, 32u64, sy.to_bits())
+    wire.put_u64_le(mut dst, 40u64, sz.to_bits())
+    true
+}
+
+/// Decodes a 48-byte little-endian `EntitySpawnEvent`, returning `.None` when malformed.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_spawn_event(src: [u8]) -> Option<EntitySpawnEvent> {
+    if src.len() < ENTITY_SPAWN_EVENT_WIRE_BYTES {
+        return .None
+    }
+    let kind: u8 = src[0u64]
+    let reason: u8 = src[1u64]
+    let cat: u8 = src[2u64]
+    let flags: u8 = src[3u64]
+    if kind > SPAWN_KIND_MAX || reason > SPAWN_REASON_MAX || cat > MOB_CAT_MAX {
+        return .None
+    }
+    let x: f64 = f64.from_bits(wire.get_u64_le(src, 24u64))
+    let y: f64 = f64.from_bits(wire.get_u64_le(src, 32u64))
+    let z: f64 = f64.from_bits(wire.get_u64_le(src, 40u64))
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return .None
+    }
+    .Some(EntitySpawnEvent {
+        kind: kind
+        reason: reason
+        category: cat
+        flags: flags & SPAWN_FLAGS_MASK
+        dim: wire.get_i32_le(src, 4u64)
+        player_id: wire.get_u32_le(src, 8u64)
+        pad: 0u32
+        entity_type_hash: wire.get_u64_le(src, 16u64)
+        x: x
+        y: y
+        z: z
+    })
+}
+
+/// Returns the default vanilla 24-bit RGB tint for `minecraft:water`, `flowing_water`, `lava`, or `flowing_lava`.
+@budget(max_heap_allocs: 0)
+pub fn vanilla_fluid_tint(fluid_hash: u64) -> Option<u32> {
+    if fluid_hash == channel_hash("minecraft:water") || fluid_hash == channel_hash("minecraft:flowing_water") {
+        .Some(FLUID_TINT_WATER_RGB)
+    } else if fluid_hash == channel_hash("minecraft:lava") || fluid_hash == channel_hash("minecraft:flowing_lava") {
+        .Some(FLUID_TINT_LAVA_RGB)
+    } else {
+        .None
+    }
+}
+
+/// Validates and encodes a 52-byte `OP_WW_SPAWN_PROJECTILE` request.
+@budget(max_heap_allocs: 0)
+pub fn encode_spawn_projectile_req(
+    mut dst: [u8],
+    def_id: u32,
+    owner_id: u32,
+    dim: i32,
+    pos: Vec3d,
+    yaw: f32,
+    pitch: f32,
+    speed: f32,
+    inaccuracy: f32,
+) -> bool {
+    if dst.len() < SPAWN_PROJECTILE_REQ_BYTES
+        || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+        || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch)
+        || !std.f32.is_finite(speed) || speed < 0.0f32
+        || !std.f32.is_finite(inaccuracy) || inaccuracy < 0.0f32
+    {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, def_id)
+    wire.put_u32_le(mut dst, 4u64, owner_id)
+    wire.put_i32_le(mut dst, 8u64, dim)
+    wire.put_u64_le(mut dst, 12u64, pos.x.to_bits())
+    wire.put_u64_le(mut dst, 20u64, pos.y.to_bits())
+    wire.put_u64_le(mut dst, 28u64, pos.z.to_bits())
+    wire.put_u32_le(mut dst, 36u64, yaw.to_bits())
+    wire.put_u32_le(mut dst, 40u64, pitch.to_bits())
+    wire.put_u32_le(mut dst, 44u64, speed.to_bits())
+    wire.put_u32_le(mut dst, 48u64, inaccuracy.to_bits())
+    true
+}
+
+/// Returns `true` when `jigsaw_pool_add` arguments satisfy bounds and projection rules.
+@budget(max_heap_allocs: 0)
+pub fn jigsaw_pool_add_args_ok(
+    pool_id: str,
+    template_id: str,
+    weight: u16,
+    projection: u8,
+    min_per_structure: u8,
+    max_per_structure: u8,
+) -> bool {
+    let pl: u64 = pool_id.len()
+    let tl: u64 = template_id.len()
+    pl > 0u64 && pl <= JIGSAW_ID_MAX_BYTES
+        && tl > 0u64 && tl <= JIGSAW_ID_MAX_BYTES
+        && weight >= 1u16 && weight <= JIGSAW_MAX_WEIGHT
+        && projection <= JIGSAW_PROJ_TERRAIN_MATCHING
+        && min_per_structure <= max_per_structure
+}
+
+/// Recorded `WorldWrite.spawn_projectile` call in `SimHost`.
+@derive(Copy)
+pub struct SimProjectileSpawn {
+    /// Zero-based `TBL_ENTITY` definition ID.
+    pub def_id: u32
+    /// Owner entity ID (`0` when unowned).
+    pub owner_id: u32
+    /// Target dimension ID.
+    pub dim: i32
+    /// Spawn world position.
+    pub pos: Vec3d
+    /// Launch yaw in degrees.
+    pub yaw: f32
+    /// Launch pitch in degrees.
+    pub pitch: f32
+    /// Launch speed in blocks/tick.
+    pub speed: f32
+    /// Launch spread inaccuracy.
+    pub inaccuracy: f32
+}
+
+/// Recorded `WorldWrite.jigsaw_pool_add` call in `SimHost`.
+pub struct SimJigsawPoolAddition {
+    /// Target `StructureTemplatePool` identifier (`"ns:path"`).
+    pub pool_id: str
+    /// Single-pool structure template identifier (`"ns:path"`).
+    pub template_id: str
+    /// Entry weight (`1..=150`).
+    pub weight: u16
+    /// Projection (`JIGSAW_PROJ_RIGID` or `JIGSAW_PROJ_TERRAIN_MATCHING`).
+    pub projection: u8
+    /// Optional per-structure cap group hash (`0` = uncapped).
+    pub group_hash: u64
+    /// Minimum rolled cap when `group_hash != 0`.
+    pub min_per_structure: u8
+    /// Maximum rolled cap when `group_hash != 0`.
+    pub max_per_structure: u8
+}
+
+/// Simulated state backing `HOOK_ENTITY_SPAWN`, `Data.entity_type_categories`, `Data.fluid_tint`,
+/// `WorldWrite.spawn_projectile`, and `WorldWrite.jigsaw_pool_add`.
+pub struct SimSpawnState {
+    /// Active simulated `HOOK_ENTITY_SPAWN` event.
+    pub current_event: Option<EntitySpawnEvent>
+    /// Packed `Data.entity_type_categories` snapshot (`.None` returns `-1`).
+    pub entity_type_categories: Option<Vec<u8>>
+    /// Custom `fluid_hash -> 0x00RRGGBB` overrides for `Data.fluid_tint`.
+    pub fluid_tints: Map<u64, u32>
+    /// Recorded `WorldWrite.spawn_projectile` calls.
+    pub projectiles: Vec<SimProjectileSpawn>
+    /// Recorded `WorldWrite.jigsaw_pool_add` calls.
+    pub jigsaw_additions: Vec<SimJigsawPoolAddition>
+}
+
+/// Creates an empty `SimSpawnState`.
+pub fn SimSpawnState.new() -> SimSpawnState {
+    SimSpawnState {
+        current_event: .None
+        entity_type_categories: .None
+        fluid_tints: Map.new<u64, u32>()
+        projectiles: Vec.new<SimProjectileSpawn>()
+        jigsaw_additions: Vec.new<SimJigsawPoolAddition>()
+    }
+}
+
+/// Sets or clears the active simulated `HOOK_ENTITY_SPAWN` event on `s`.
+pub fn sim_set_entity_spawn_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: Option<EntitySpawnEvent>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.spawn.current_event = ev
+    })
+}
+
+/// Sets the simulated `Data.entity_type_categories` packed-byte table on `s`.
+pub fn sim_set_entity_type_categories(s: std.sync.Shared<std.sync.Mutex<SimState>>, bytes: [u8]) {
+    let copied: Vec<u8> = copy_slice_to_vec(bytes)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.spawn.entity_type_categories = .Some(move copied)
+    })
+}
+
+/// Registers a simulated 24-bit RGB `Data.fluid_tint` override for `fluid_hash` on `s`.
+pub fn sim_set_fluid_tint(s: std.sync.Shared<std.sync.Mutex<SimState>>, fluid_hash: u64, rgb: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.spawn.fluid_tints.insert(fluid_hash, rgb & 0x00FF_FFFFu32)
+    })
+}
+
+/// Resolves `Data.fluid_tint` against a locked `SimState` (override -> mounted `MCNT` -> vanilla water/lava).
+pub fn sim_fluid_tint_locked(st: SimState, fluid_hash: u64) -> Option<u32> {
+    if st.spawn.fluid_tints.lookup(fluid_hash) is .Some(rgb) {
+        return .Some(rgb & 0x00FF_FFFFu32)
+    }
+    if st.content_pack.len() > 0u64 {
+        if content.find_fluid(st.content_pack.view_of(), fluid_hash) is .Some(fd) {
+            return .Some((fd.color_rgba >> 8u32) & 0x00FF_FFFFu32)
+        }
+    }
+    vanilla_fluid_tint(fluid_hash)
+}

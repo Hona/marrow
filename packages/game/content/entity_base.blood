@@ -1,0 +1,344 @@
+namespace content
+
+// Optional trailing `MENB` v1 entity-base table for `MCNT` v1.
+//
+// Keeps `STRIDE_ENTITY = 56` unchanged and emits zero bytes when no entity declares
+// a non-default vanilla entity base. Stored at the 8-byte-aligned offset written to
+// `TBL_BIOME` directory entry `+12` (`0xEC`) when `CONTENT_FLAG_ENTITY_BASES`
+// (`1 << 12`) is set in the `MCNT` header flags.
+//
+// Header (16 B, LE):
+//   0..4   magic         u32  "MENB" (0x424E454D)
+//   4..6   version       u16  1
+//   6..8   entry_stride  u16  40
+//   8..12  entry_count   u32  sparse entries sorted strictly ascending by entity_idx
+//   12..16 reserved      u32  0 (must be 0)
+//
+// Entry (40 B, LE):
+//   0..4   entity_idx            u32
+//   4      kind                  u8   ENT_BASE_* (1 = THROWN_ITEM)
+//   5      break_particle_count  u8   0..=64 (ItemParticleOption burst on hit)
+//   6      flags                 u8   ENT_BASE_FLAG_*
+//   7      reserved              u8   0 (must be 0)
+//   8..12  hit_damage            f32  finite >= 0.0 (0.0 still calls hurtServer for aggro/knockback/advancements)
+//   12..16 gravity               f32  finite >= 0.0 (0.0 uses vanilla 0.03 unless NO_GRAVITY is set)
+//   16..20 render_scale          f32  finite >= 0.0 (0.0 uses default 1.0)
+//   20..24 reserved2             u32  0 (must be 0)
+//   24..32 default_item_hash     u64  xxh64("ns:path", 0), required non-zero for ENT_BASE_THROWN_ITEM
+//   32..40 hit_sound_hash        u64  xxh64("ns:path", 0), 0 = silent
+
+/// `MENB` directory-entry extension offset (`TBL_BIOME` `+12`, byte `0xEC`).
+priv const MCNT_MENB_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_BIOME * MCNT_DIR_ENTRY_BYTES + 12u64
+
+/// `EntityBaseDef.kind`: default `MarrowEntity` (`PathfinderMob`); never emitted in `MENB`.
+pub const ENT_BASE_NONE: u8 = 0u8
+/// `EntityBaseDef.kind`: vanilla `ThrowableItemProjectile` rendered with `ThrownItemRenderer`.
+pub const ENT_BASE_THROWN_ITEM: u8 = 1u8
+/// Highest valid `ENT_BASE_*` kind.
+pub const ENT_BASE_MAX: u8 = 1u8
+
+/// `EntityBaseDef.flags` bit 0: render the thrown item at full brightness (`ThrownItemRenderer(..., fullBright=true)`).
+pub const ENT_BASE_FLAG_FULL_BRIGHT: u8 = 1u8 << 0u8
+/// `EntityBaseDef.flags` bit 1: do not auto-bind `ProjectileItem` / `DEFAULT_PROJECTILE` dispenser behavior on `default_item_hash`.
+pub const ENT_BASE_FLAG_NO_DISPENSE: u8 = 1u8 << 1u8
+/// `EntityBaseDef.flags` bit 2: force `0.0` gravity instead of falling back to vanilla `0.03`.
+pub const ENT_BASE_FLAG_NO_GRAVITY: u8 = 1u8 << 2u8
+/// Bitmask of all defined `ENT_BASE_FLAG_*` bits.
+pub const ENT_BASE_FLAGS_MASK: u8 = 7u8
+
+/// Maximum `ItemParticleOption` burst count emitted when a thrown item hits (`64`).
+pub const ENT_BASE_MAX_BREAK_PARTICLES: u8 = 64u8
+
+/// Declarative vanilla entity-base specification stored in `MENB` v1.
+@derive(Copy, Eq)
+pub struct EntityBaseDef {
+    /// Entity base kind (`ENT_BASE_*`).
+    pub kind: u8
+    /// Number of `ItemParticleOption` splatter particles spawned on impact (`0..=64`).
+    pub break_particle_count: u8
+    /// Behavior flags (`ENT_BASE_FLAG_*`).
+    pub flags: u8
+    /// Impact damage passed to `Entity.hurtServer` via `damageSources().thrown(this, owner)` (`>= 0.0`).
+    pub hit_damage: f32
+    /// Custom gravity in blocks/tick^2 (`0.0` uses vanilla `0.03` unless `ENT_BASE_FLAG_NO_GRAVITY` is set).
+    pub gravity: f32
+    /// `ThrownItemRenderer` visual scale (`0.0` uses default `1.0`).
+    pub render_scale: f32
+    /// `xxh64("ns:path", 0)` of the default rendered item (and auto-bound `ProjectileItem` when declared in the pack).
+    pub default_item_hash: u64
+    /// `xxh64("ns:path", 0)` of the impact `SoundEvent` (`0` for silent).
+    pub hit_sound_hash: u64
+}
+
+/// Returns an empty `EntityBaseDef` (`ENT_BASE_NONE`, clears any previously staged base).
+pub fn entity_base_none() -> EntityBaseDef {
+    EntityBaseDef {
+        kind: ENT_BASE_NONE
+        break_particle_count: 0u8
+        flags: 0u8
+        hit_damage: 0.0f32
+        gravity: 0.0f32
+        render_scale: 0.0f32
+        default_item_hash: 0u64
+        hit_sound_hash: 0u64
+    }
+}
+
+@derive(Copy)
+priv struct EntityBaseStaged {
+    pub entity_seq: u64
+    pub base: EntityBaseDef
+}
+
+@derive(Copy)
+priv struct MenbBuildEntry {
+    pub entity_idx: u32
+    pub base: EntityBaseDef
+}
+
+priv fn find_latest_entity_seq(b: ContentPackBuilder, ns: str, path: str) -> Option<u64> {
+    let h: u64 = id_hash(ns, path)
+    let rem: u64 = b.entities.len()
+    while rem > 0u64 {
+        rem -= 1u64
+        if b.entities[rem].def.id_hash == h {
+            let sid: u64 = b.entities[rem].def.name_off.to_u64()
+            if sid < b.pool_strs.len() && str_eq_full_id(b.pool_strs[sid], ns, path) {
+                return .Some(rem)
+            }
+        }
+    }
+    .None
+}
+
+priv fn stage_entity_base(mut b: ContentPackBuilder, seq: u64, base: EntityBaseDef) {
+    b.entity_bases.push(EntityBaseStaged { entity_seq: seq, base: base })
+}
+
+/// Sets or clears the `MENB` v1 entity base on the most recently added `EntityDef` matching
+/// `ns:path`. Passing `entity_base_none()` clears it. Returns `true` when found.
+pub fn ContentPackBuilder.set_entity_base(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    base: EntityBaseDef,
+) -> bool {
+    if find_latest_entity_seq(b, ns, path) is .Some(seq) {
+        stage_entity_base(mut b, seq, base)
+        return true
+    }
+    false
+}
+
+/// Configures the most recently added `EntityDef` matching `ns:path` as a `ThrowableItemProjectile`
+/// (`ENT_BASE_THROWN_ITEM`) rendered with `ThrownItemRenderer` and auto-bound as a `ProjectileItem`
+/// for dispensers when `default_item_hash` matches a Marrow-registered item.
+pub fn ContentPackBuilder.set_entity_thrown_item(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    default_item_hash: u64,
+    hit_damage: f32,
+    hit_sound_hash: u64,
+    break_particle_count: u8,
+    gravity: f32,
+) -> bool {
+    b.set_entity_base(ns, path, EntityBaseDef {
+        kind: ENT_BASE_THROWN_ITEM
+        break_particle_count: break_particle_count
+        flags: 0u8
+        hit_damage: hit_damage
+        gravity: gravity
+        render_scale: 1.0f32
+        default_item_hash: default_item_hash
+        hit_sound_hash: hit_sound_hash
+    })
+}
+
+priv fn menb_validate_def(d: EntityBaseDef) -> bool {
+    if d.kind == ENT_BASE_NONE || d.kind > ENT_BASE_MAX {
+        return false
+    }
+    if d.break_particle_count > ENT_BASE_MAX_BREAK_PARTICLES {
+        return false
+    }
+    if (d.flags & (~ENT_BASE_FLAGS_MASK)) != 0u8 {
+        return false
+    }
+    if !std.f32.is_finite(d.hit_damage) || d.hit_damage < 0.0f32 {
+        return false
+    }
+    if !std.f32.is_finite(d.gravity) || d.gravity < 0.0f32 {
+        return false
+    }
+    if !std.f32.is_finite(d.render_scale) || d.render_scale < 0.0f32 || d.render_scale > 16.0f32 {
+        return false
+    }
+    if d.kind == ENT_BASE_THROWN_ITEM && d.default_item_hash == 0u64 {
+        return false
+    }
+    true
+}
+
+priv fn append_menb_table(b: ContentPackBuilder, mut out: std.bytes.Bytes) -> Result<u32, ContentError> {
+    let ent_len: u64 = b.entities.len()
+    let n: u64 = b.entity_bases.len()
+    if ent_len == 0u64 || n == 0u64 {
+        return .Ok(0u32)
+    }
+    let latest: Vec<u64> = Vec.filled<u64>(ent_len, 0u64)
+    let i: u64 = 0u64
+    while i < n {
+        let sq: u64 = b.entity_bases[i].entity_seq
+        if sq < ent_len {
+            latest[sq] = i + 1u64
+        }
+        i += 1u64
+    }
+    let entries: Vec<MenbBuildEntry> = Vec.new<MenbBuildEntry>()
+    let ei: u64 = 0u64
+    while ei < ent_len {
+        let slot: u64 = latest[b.entities[ei].seq]
+        if slot > 0u64 {
+            let d: EntityBaseDef = b.entity_bases[slot - 1u64].base
+            if d.kind != ENT_BASE_NONE {
+                if !menb_validate_def(d) {
+                    return .Err(.MalformedPacket)
+                }
+                entries.push(MenbBuildEntry { entity_idx: ei.to_u32(), base: d })
+            }
+        }
+        ei += 1u64
+    }
+    if entries.is_empty() {
+        return .Ok(0u32)
+    }
+    pad_8(mut out)
+    if out.len() > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let off: u32 = out.len().to_u32()
+    out.push_u32_le(ENTITY_BASE_MAGIC)
+    out.push_u16_le(ENTITY_BASE_VERSION)
+    out.push_u16_le(STRIDE_ENTITY_BASE)
+    out.push_u32_le(entries.len().to_u32())
+    out.push_u32_le(0u32)
+    let mi: u64 = 0u64
+    while mi < entries.len() {
+        let me: MenbBuildEntry = entries[mi]
+        out.push_u32_le(me.entity_idx)
+        out.push_byte(me.base.kind)
+        out.push_byte(me.base.break_particle_count)
+        out.push_byte(me.base.flags)
+        out.push_byte(0u8)
+        out.push_u32_le(me.base.hit_damage.to_bits())
+        out.push_u32_le(me.base.gravity.to_bits())
+        out.push_u32_le(me.base.render_scale.to_bits())
+        out.push_u32_le(0u32)
+        out.push_u64_le(me.base.default_item_hash)
+        out.push_u64_le(me.base.hit_sound_hash)
+        mi += 1u64
+    }
+    .Ok(off)
+}
+
+priv fn validate_menb_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, TableSpan), ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MENB_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & 7u64) != 0u64
+        || ext_off > layout.total
+        || ENTITY_BASE_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != ENTITY_BASE_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if wire.get_u16_le(raw, ext_off + 4u64) != ENTITY_BASE_VERSION {
+        return .Err(.BadVersion)
+    }
+    if wire.get_u16_le(raw, ext_off + 6u64) != STRIDE_ENTITY_BASE {
+        return .Err(.BadStride)
+    }
+    let count: u64 = wire.get_u32_le(raw, ext_off + 8u64).to_u64()
+    if wire.get_u32_le(raw, ext_off + 12u64) != 0u32 {
+        return .Err(.MalformedPacket)
+    }
+    if count > layout.tab_cnt[TBL_ENTITY] {
+        return .Err(.TableOutOfBounds)
+    }
+    let stride: u64 = STRIDE_ENTITY_BASE.to_u64()
+    let rem: u64 = layout.total - ext_off - ENTITY_BASE_HEADER_BYTES
+    if count > rem / stride {
+        return .Err(.TableOutOfBounds)
+    }
+    let entries_off: u64 = ext_off + ENTITY_BASE_HEADER_BYTES
+    let end: u64 = entries_off + count * stride
+    .Ok((ext_off, end, TableSpan { off: entries_off, count: count, stride: stride }))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_menb_def(raw: [u8], rec: u64) -> EntityBaseDef {
+    EntityBaseDef {
+        kind: raw[rec + 4u64]
+        break_particle_count: raw[rec + 5u64]
+        flags: raw[rec + 6u64]
+        hit_damage: f32.from_bits(wire.get_u32_le(raw, rec + 8u64))
+        gravity: f32.from_bits(wire.get_u32_le(raw, rec + 12u64))
+        render_scale: f32.from_bits(wire.get_u32_le(raw, rec + 16u64))
+        default_item_hash: wire.get_u64_le(raw, rec + 24u64)
+        hit_sound_hash: wire.get_u64_le(raw, rec + 32u64)
+    }
+}
+
+priv fn validate_menb_body(raw: [u8], layout: DirLayout, span: TableSpan) -> Result<(), ContentError> {
+    let ent_cnt: u64 = layout.tab_cnt[TBL_ENTITY]
+    let prev_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.count {
+        let rec: u64 = span.off + i * span.stride
+        let idx: u64 = wire.get_u32_le(raw, rec).to_u64()
+        if idx >= ent_cnt || (i > 0u64 && idx <= prev_idx) {
+            return .Err(.TableOutOfBounds)
+        }
+        prev_idx = idx
+        if raw[rec + 7u64] != 0u8 || wire.get_u32_le(raw, rec + 20u64) != 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        if !menb_validate_def(decode_menb_def(raw, rec)) {
+            return .Err(.MalformedPacket)
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Returns the number of sparse `MENB` entity-base records in this pack (`0` when absent).
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.entity_base_count(v: ContentPackView) -> u32 {
+    v.entity_bases.count.to_u32()
+}
+
+/// Looks up the optional `MENB` `EntityBaseDef` for sorted `TBL_ENTITY` index `entity_idx`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.entity_base(v: ContentPackView, raw: [u8], entity_idx: u32) -> Option<EntityBaseDef> {
+    if v.entity_bases.count == 0u64 || raw.len() < v.total_bytes {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = v.entity_bases.count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let rec: u64 = v.entity_bases.off + mid * v.entity_bases.stride
+        let cur: u32 = wire.get_u32_le(raw, rec)
+        if cur == entity_idx {
+            return .Some(decode_menb_def(raw, rec))
+        }
+        if cur < entity_idx {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}

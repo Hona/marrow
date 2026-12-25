@@ -93,6 +93,10 @@ public final class HostQueryCodec {
     public static final int OP_DATA_LIST_RESOURCES = 25;
     /** Read one stacked {@code ResourceManager} resource layer {@code (domain, id, stack_index)} (chunked, 20-byte header). */
     public static final int OP_DATA_READ_RESOURCE = 26;
+    /** Read packed {@code MobCategory} + flags bytes for {@code BuiltInRegistries.ENTITY_TYPE} (4-byte total header). */
+    public static final int OP_ENTITY_TYPE_CATEGORIES = 27;
+    /** Maximum entries returned by {@link #OP_ENTITY_TYPE_CATEGORIES}. */
+    public static final int MAX_ENTITY_TYPE_CATEGORIES = 65_536;
 
     /** Tooltip & slot-stacking wire sizes and limits matching {@code packages/sdk/tooltip.blood}. */
     public static final int TOOLTIP_CONTEXT_BYTES = 56;

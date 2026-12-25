@@ -6002,6 +6002,14 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if ai.EntityId.is_null(entity) { return -2i64 }
         bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_DATA_GET, entity.bits, mut out, -2i64)
     }
+    fn entity_spawn_event() -> Option<EntitySpawnEvent> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 0] = []
+        let resp: [u8; 49] = [0u8; 49]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_SPAWN_EVENT, req, mut resp) else { return .None }
+        if n < 49u64 || resp[0u64] != 1u8 { return .None }
+        decode_entity_spawn_event(resp[1u64..49u64])
+    }
     fn living_death_event() -> Option<LivingDeathEvent> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
         let req: [u8; 0] = []
@@ -7536,6 +7544,33 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u64_le(mut req, 24u64, pos.z.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SPAWN_XP_ORB, req)
     }
+    fn spawn_projectile(def_id: u32, owner_id: u32, dim: i32, pos: Vec3d, yaw: f32, pitch: f32, speed: f32, inaccuracy: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 52] = [0u8; 52]
+        if !encode_spawn_projectile_req(mut req, def_id, owner_id, dim, pos, yaw, pitch, speed, inaccuracy) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SPAWN_PROJECTILE, req)
+    }
+    fn jigsaw_pool_add(pool_id: str, template_id: str, weight: u16, projection: u8, group_hash: u64, min_per_structure: u8, max_per_structure: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !jigsaw_pool_add_args_ok(pool_id, template_id, weight, projection, min_per_structure, max_per_structure) { return false }
+        let pb: [u8] = pool_id
+        let tb: [u8] = template_id
+        let total: u64 = JIGSAW_POOL_ADD_HDR_BYTES + pb.len() + tb.len()
+        let req: [u8; 532] = [0u8; 532]
+        wire.put_u64_le(mut req, 0u64, group_hash)
+        wire.put_u16_le(mut req, 8u64, weight)
+        req[10u64] = projection
+        req[11u64] = min_per_structure
+        req[12u64] = max_per_structure
+        req[13u64] = 0u8
+        wire.put_u16_le(mut req, 14u64, pb.len().to_u16())
+        wire.put_u16_le(mut req, 16u64, tb.len().to_u16())
+        wire.put_u16_le(mut req, 18u64, 0u16)
+        let i: u64 = 0u64
+        while i < pb.len() { req[JIGSAW_POOL_ADD_HDR_BYTES + i] = pb[i]; i += 1u64 }
+        let j: u64 = 0u64
+        while j < tb.len() { req[JIGSAW_POOL_ADD_HDR_BYTES + pb.len() + j] = tb[j]; j += 1u64 }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_JIGSAW_POOL_ADD, req[0u64..total])
+    }
     fn spawn_particle(dim: i32, particle_hash: u64, pos: Vec3d, delta: Vec3d, speed: f32, count: u32, extra: u64, flags: u32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
             || count > PARTICLE_MAX_COUNT
@@ -7982,6 +8017,18 @@ pub layer BmodDataLayer(ctx: VtableCallCtx): Data needs { VtableInvoker } {
     fn entry_tags(kind: u8, entry_hash: u64, mut out: [u8]) -> i64 {
         if kind >= TAG_KIND_COUNT || entry_hash == 0u64 { return REGISTRY_IDS_ERR_NOT_FOUND }
         bmod_call_tag_lines_chunked(ctx, OP_DATA_ENTRY_TAGS, kind, entry_hash, mut out)
+    }
+    fn entity_type_categories(mut out: [u8]) -> i64 {
+        bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_DATA, OP_DATA_ENTITY_TYPE_CATEGORIES, 0u64, mut out, -1i64)
+    }
+    fn fluid_tint(fluid_hash: u64) -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_DATA) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, fluid_hash)
+        let out: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_FLUID_TINT, req, mut out) else { return .None }
+        if n < 5u64 || out[0u64] != 1u8 { return .None }
+        decode_u32_resp(out[1u64..5u64])
     }
     fn data_revision() -> u64 {
         if !bmod_can_call(ctx, abi_vtable.SVC_DATA) {

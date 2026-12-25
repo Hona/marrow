@@ -49,7 +49,8 @@ public final class ItemExtras {
     public static final int FLAG_HAS_WEAPON_DAMAGE = 1 << 7;
     public static final int FLAG_NO_CONTAINER_NEST = 1 << 8;
     public static final int FLAG_EQUIP_UNSWAPPABLE = 1 << 9;
-    public static final int FLAGS_MASK = (1 << 10) - 1;
+    public static final int FLAG_HAS_ATTACK_KNOCKBACK = 1 << 10;
+    public static final int FLAGS_MASK = (1 << 11) - 1;
 
     public static final int EFF_AMBIENT = 1 << 0;
     public static final int EFF_HIDE_PARTICLES = 1 << 1;
@@ -100,6 +101,8 @@ public final class ItemExtras {
     public final int villagerFood;
     public final int toolDamagePerBlock;
     public final int weaponDamagePerAttack;
+    /** Signed {@code Attributes.ATTACK_KNOCKBACK} delta in milli-units when {@link #FLAG_HAS_ATTACK_KNOCKBACK} is set. */
+    public final int attackKnockbackMilli;
     public final String useRemainder;
     public final String craftRemainder;
     public final String repairId;
@@ -134,6 +137,35 @@ public final class ItemExtras {
         List<Effect> consumeEffects,
         List<Effect> stewEffects
     ) {
+        this(flags, consumeSeconds, fuelBurnTicks, continuousUseTicks, compostChanceBps, useAnim,
+            villagerFood, toolDamagePerBlock, weaponDamagePerAttack, 0,
+            useRemainder, craftRemainder, repairId, mineableTag, blockId, dispenseBehavior,
+            equipAsset, equipSound, descKey, consumeEffects, stewEffects);
+    }
+
+    public ItemExtras(
+        int flags,
+        float consumeSeconds,
+        int fuelBurnTicks,
+        int continuousUseTicks,
+        int compostChanceBps,
+        int useAnim,
+        int villagerFood,
+        int toolDamagePerBlock,
+        int weaponDamagePerAttack,
+        int attackKnockbackMilli,
+        String useRemainder,
+        String craftRemainder,
+        String repairId,
+        String mineableTag,
+        String blockId,
+        String dispenseBehavior,
+        String equipAsset,
+        String equipSound,
+        String descKey,
+        List<Effect> consumeEffects,
+        List<Effect> stewEffects
+    ) {
         this.flags = flags;
         this.consumeSeconds = consumeSeconds;
         this.fuelBurnTicks = fuelBurnTicks;
@@ -143,6 +175,7 @@ public final class ItemExtras {
         this.villagerFood = villagerFood;
         this.toolDamagePerBlock = toolDamagePerBlock;
         this.weaponDamagePerAttack = weaponDamagePerAttack;
+        this.attackKnockbackMilli = attackKnockbackMilli;
         this.useRemainder = useRemainder == null ? "" : useRemainder;
         this.craftRemainder = craftRemainder == null ? "" : craftRemainder;
         this.repairId = repairId == null ? "" : repairId;
@@ -250,7 +283,9 @@ public final class ItemExtras {
             int sCnt = mcntRaw[rec + 27] & 0xFF;
             int eStart = le16u(mcntRaw, rec + 28);
             int rsv = le16u(mcntRaw, rec + 30);
-            if (rsv != 0
+            boolean hasKb = (flags & FLAG_HAS_ATTACK_KNOCKBACK) != 0;
+            int kbMilli = hasKb ? (short) rsv : 0;
+            if ((!hasKb && rsv != 0)
                 || (flags & ~FLAGS_MASK) != 0
                 || !Float.isFinite(consumeSec) || consumeSec < 0.0f
                 || !isValidCompostBps(compostBps)
@@ -307,7 +342,7 @@ public final class ItemExtras {
             int idx = (int) idxL;
             items[idx] = items[idx].withExtras(new ItemExtras(
                 flags, consumeSec, fuelTicks, contTicks, compostBps, useAnim, villagerFood,
-                toolDmg, weaponDmg,
+                toolDmg, weaponDmg, kbMilli,
                 strs[0], strs[1], strs[2], strs[3], strs[4], strs[5], strs[6], strs[7], strs[8],
                 cEffs, sEffs
             ));

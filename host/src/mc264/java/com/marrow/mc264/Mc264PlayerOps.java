@@ -634,6 +634,12 @@ public final class Mc264PlayerOps {
         if (subOp == PlayerOpsCodec.SUB_ENTITY_KNOCKBACK) {
             return adapter.entityInspect().handleEntityKnockback(srv, adapter, payload, offset, length);
         }
+        if (subOp == PlayerOpsCodec.SUB_SPAWN_PROJECTILE) {
+            return Mc264ThrownItem.handleSpawnProjectile(srv, adapter, payload, offset, length);
+        }
+        if (subOp == PlayerOpsCodec.SUB_JIGSAW_POOL_ADD) {
+            return Mc264WorldgenAdditions.handleJigsawPoolAdd(srv, payload, offset, length, Mc264Adapter.activeDiagnostics());
+        }
         ServerPlayer sp = findPlayerByMcId(srv, mcId);
         if (sp == null) {
             // Player disconnected between hook emission and drain; treat as consumed.

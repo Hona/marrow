@@ -2107,7 +2107,7 @@ public final class Mc264RegistrySwap {
             it.attackSpeed, it.miningSpeed, it.armorDefense, it.armorToughness, it.knockbackRes,
             it.nutrition, it.reserved54, it.saturation, it.flags, it.energyCap,
             newBlockId, it.modelId, newTabId, it.reserved84
-        );
+        ).withExtras(it.extras).withDisplay(it.display);
     }
 
     private static McntDefs.EntityDef rebaseEntityDef(McntDefs.EntityDef ed, int newDefId) {
@@ -2117,7 +2117,7 @@ public final class Mc264RegistrySwap {
         return new McntDefs.EntityDef(
             newDefId, ed.id, ed.idHash, ed.nameOff, ed.nameLen, ed.width, ed.height, ed.eyeHeight,
             ed.maxHp, ed.moveSpeed, ed.attackDmg, ed.armor, ed.trackingRange, ed.updateInterval,
-            ed.spawnGroup, ed.flags, ed.modelId, ed.seats, ed.noSneakDismount
+            ed.spawnGroup, ed.flags, ed.modelId, ed.seats, ed.noSneakDismount, ed.base
         );
     }
 

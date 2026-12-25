@@ -354,6 +354,7 @@ test "domain_lock_hook_classification_and_reentry_guards" {
     assert rt_hook_domain(wire.HOOK_COMMAND_EXEC) == MRT_DOMAIN_SERVER
     assert rt_hook_domain(wire.HOOK_CHUNK_NOISE) == MRT_DOMAIN_SERVER
     assert rt_hook_domain(wire.HOOK_XP_ORB) == MRT_DOMAIN_SERVER
+    assert rt_hook_domain(wire.HOOK_ENTITY_SPAWN) == MRT_DOMAIN_SERVER
 
     assert rt_hook_domain(wire.HOOK_INIT) == MRT_DOMAIN_EXCLUSIVE
     assert rt_hook_domain(wire.HOOK_SHUTDOWN) == MRT_DOMAIN_EXCLUSIVE
