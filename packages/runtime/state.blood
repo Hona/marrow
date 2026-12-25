@@ -1401,6 +1401,9 @@ pub struct HostBridge {
     pub sim_sink_handle: u64
     /// Outbound command routing mode (`SIM_CMD_LIVE`, `SIM_CMD_COALESCE`, or `SIM_CMD_FORECAST`).
     pub sim_cmd_mode: u8
+    /// `true` once a mod called `Core.note_sim_activity` on a server hook during the current
+    /// world session outside `SIM_CMD_FORECAST` (persisted as `has_sim_activity` in `timeline.bcfg`).
+    pub session_sim_activity: bool
     /// Wrapping counter of `Core.note_sim_activity` pulses recorded on server hooks while
     /// `sim_cmd_mode != SIM_CMD_LIVE` (reset to `0` on `rt_sim_sink_enter` / `rt_sim_sink_leave`).
     pub sim_activity_seq: u64
@@ -2337,6 +2340,7 @@ pub fn HostBridge.new() -> HostBridge {
         server_tick: 0u64,
         sim_sink_handle: 0u64,
         sim_cmd_mode: SIM_CMD_LIVE,
+        session_sim_activity: false,
         sim_activity_seq: 0u64,
         port_telem_enabled: false,
         port_telem_handle: 0u64,
@@ -2354,16 +2358,27 @@ pub fn HostBridge.new() -> HostBridge {
 }
 
 /// Records one mod-reported internal simulation activity pulse on `b`.
-/// No-op in `SIM_CMD_LIVE` (single `u8` branch) and outside server hooks.
-/// Wraps from `std.u64.MAX` to `0` so `cur != prev` checks never stall on saturation.
+/// No-op outside server hooks. In `SIM_CMD_LIVE` and `SIM_CMD_COALESCE`, latches
+/// `session_sim_activity` for the current world session so singleplayer saves mark
+/// `timeline.bcfg` eligible for offline catch-up; `SIM_CMD_FORECAST` stays isolated.
+/// Increments `sim_activity_seq` only when `sim_cmd_mode != SIM_CMD_LIVE`, wrapping
+/// from `std.u64.MAX` to `0` so `cur != prev` checks never stall on saturation.
 @budget(max_heap_allocs: 0)
 pub fn rt_bridge_note_sim_activity(mut b: HostBridge) {
-    if b.sim_cmd_mode != SIM_CMD_LIVE && b.is_server_hook {
-        b.sim_activity_seq = if b.sim_activity_seq == std.u64.MAX {
-            0u64
-        } else {
-            b.sim_activity_seq + 1u64
-        }
+    if !b.is_server_hook {
+        return
+    }
+    if b.sim_cmd_mode == SIM_CMD_LIVE {
+        b.session_sim_activity = true
+        return
+    }
+    if b.sim_cmd_mode == SIM_CMD_COALESCE {
+        b.session_sim_activity = true
+    }
+    b.sim_activity_seq = if b.sim_activity_seq == std.u64.MAX {
+        0u64
+    } else {
+        b.sim_activity_seq + 1u64
     }
 }
 

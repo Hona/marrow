@@ -1095,6 +1095,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_slot_mod_ids_reset_all(mut b_sl7[0u64])
     rt_input_write_clear_all(mut b_sl7[0u64])
     world_mirror.PortBus.clear(mut b_sl7[0u64].port_bus)
+    b_sl7[0u64].session_sim_activity = false
     rt_pending_chunk_forces_clear(mut b_sl7[0u64])
     let di: u64 = 0u64
     while di < b_sl7[0u64].sim.dims.len() {
@@ -11613,8 +11614,9 @@ priv fn rt_dispatch_core_dev_emit(
 }
 
 /// Dispatches `OP_CORE_NOTE_SIM_ACTIVITY` (`0x0029`) with zero heap allocation
-/// before the generic `in_len > 256` heap spill. Increments
-/// `HostBridge.sim_activity_seq` only during non-live simulation on a server hook.
+/// before the generic `in_len > 256` heap spill. On server hooks, latches
+/// `HostBridge.session_sim_activity` outside `SIM_CMD_FORECAST` and increments
+/// `HostBridge.sim_activity_seq` only during non-live simulation.
 @budget(max_heap_allocs: 0)
 priv fn rt_dispatch_core_note_sim_activity(bh: u64, in_len: u32) -> i32 {
     if bh == 0u64 {
