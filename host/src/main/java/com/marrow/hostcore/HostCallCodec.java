@@ -235,7 +235,8 @@ public final class HostCallCodec {
     public static final int SYNTH_ACT_REQ_BYTES = 128;
     public static final int SYNTH_MAX_OVERFLOW = 40;
     public static final int DMG_EX_AS_PLAYER = 1 << 0;
-    public static final int DMG_EX_FLAGS_MASK = DMG_EX_AS_PLAYER;
+    public static final int DMG_EX_SUPPRESS_DROPS = 1 << 1;
+    public static final int DMG_EX_FLAGS_MASK = DMG_EX_AS_PLAYER | DMG_EX_SUPPRESS_DROPS;
     public static final int DMG_EX_MAX_LOOTING = 10;
     public static final int ENTITY_TP_KEEP_VELOCITY = 1 << 0;
     public static final int ENTITY_TP_FLAGS_MASK = ENTITY_TP_KEEP_VELOCITY;

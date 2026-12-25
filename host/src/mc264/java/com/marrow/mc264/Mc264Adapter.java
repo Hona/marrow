@@ -15578,11 +15578,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /**
      * Head-veto hook on {@code LivingEntity.dropAllDeathLoot(ServerLevel, DamageSource)}.
      * Skips vanilla item and XP drops when {@link #onPlayerDeath} latched
-     * {@link HostAbi#OUT_SUPPRESS_VANILLA_DROPS}, clearing the corpse without altering {@code Player.score}.
+     * {@link HostAbi#OUT_SUPPRESS_VANILLA_DROPS} (clearing the player corpse without altering
+     * {@code Player.score}), or when a non-player {@link LivingEntity} dies inside a synchronous
+     * {@code WorldWrite.apply_damage_ex} call with {@code HostCallCodec.DMG_EX_SUPPRESS_DROPS}.
      */
     public static boolean shouldSuppressDeathLoot(LivingEntity entity) {
         if (!(entity instanceof ServerPlayer sp)) {
-            return false;
+            return Mc264FakePlayer.isDeathLootSuppressed(entity);
         }
         java.util.ArrayDeque<ServerPlayer> q = SUPPRESSED_DEATH_LOOT.get();
         if (q.isEmpty() || !q.contains(sp)) {

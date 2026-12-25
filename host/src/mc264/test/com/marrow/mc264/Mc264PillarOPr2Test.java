@@ -76,7 +76,25 @@ public final class Mc264PillarOPr2Test {
         check(HostCallCodec.SYNTH_ACT_REQ_BYTES == 128, "SYNTH_ACT_REQ_BYTES == 128");
         check(HostCallCodec.SYNTH_MAX_OVERFLOW == 40, "SYNTH_MAX_OVERFLOW == 40");
         check(HostCallCodec.SYNTH_FLAGS_MASK == 0x3F, "SYNTH_FLAGS_MASK == 0x3F");
-        check(HostCallCodec.DMG_EX_AS_PLAYER == 1 && HostCallCodec.DMG_EX_MAX_LOOTING == 10, "DMG_EX");
+        check(HostCallCodec.DMG_EX_AS_PLAYER == 1
+            && HostCallCodec.DMG_EX_SUPPRESS_DROPS == 2
+            && HostCallCodec.DMG_EX_FLAGS_MASK == (HostCallCodec.DMG_EX_AS_PLAYER | HostCallCodec.DMG_EX_SUPPRESS_DROPS)
+            && HostCallCodec.DMG_EX_MAX_LOOTING == 10, "DMG_EX");
+        check(Mc264FakePlayer.isValidDamageExArgs(1L, 0.0f, 0), "dmg_ex valid 0");
+        check(Mc264FakePlayer.isValidDamageExArgs(1L, 5.0f, HostCallCodec.DMG_EX_AS_PLAYER), "dmg_ex valid as_player");
+        check(Mc264FakePlayer.isValidDamageExArgs(1L, 5.0f, HostCallCodec.DMG_EX_SUPPRESS_DROPS), "dmg_ex valid suppress_drops");
+        check(Mc264FakePlayer.isValidDamageExArgs(1L, 5.0f,
+            HostCallCodec.DMG_EX_AS_PLAYER | HostCallCodec.DMG_EX_SUPPRESS_DROPS), "dmg_ex valid combined");
+        check(!Mc264FakePlayer.isValidDamageExArgs(0L, 5.0f, 0), "dmg_ex reject null target");
+        check(!Mc264FakePlayer.isValidDamageExArgs(1L, -0.1f, 0), "dmg_ex reject negative");
+        check(!Mc264FakePlayer.isValidDamageExArgs(1L, Float.NaN, 0), "dmg_ex reject NaN");
+        check(!Mc264FakePlayer.isValidDamageExArgs(1L, Float.POSITIVE_INFINITY, 0), "dmg_ex reject Inf");
+        check(!Mc264FakePlayer.isValidDamageExArgs(1L, 5.0f, 1 << 2), "dmg_ex reject unknown bit 2");
+        check(!Mc264FakePlayer.isValidDamageExArgs(1L, 5.0f, 0x8000_0000), "dmg_ex reject sign bit");
+        check(!Mc264FakePlayer.pushSuppressDeathLoot(null), "dmg_ex push null");
+        Mc264FakePlayer.popSuppressDeathLoot(null);
+        check(!Mc264FakePlayer.isDeathLootSuppressed(null), "dmg_ex null not suppressed");
+        check(!Mc264Adapter.shouldSuppressDeathLoot(null), "shouldSuppressDeathLoot null");
         check(HostCallCodec.FLUID_PLACE_FLAGS_MASK == 7, "FLUID_PLACE_FLAGS_MASK");
 
         check(Mc264FakePlayer.isValidSynthKindAndFlags(1, 0x3F, 5, 40), "valid synth args");
@@ -131,6 +149,7 @@ public final class Mc264PillarOPr2Test {
         testIssue855RefreshActingPlayerGuards();
         testIssue859SynthGuardPreChecks();
         testIssue859SynthGuardBytecode();
+        testIssue927SuppressDropsBytecode();
         if (hasRuntimeDeps()) {
             Issue859RuntimeChecks.run();
         } else {
@@ -395,15 +414,17 @@ public final class Mc264PillarOPr2Test {
         }
         ClassModel fp = ClassFile.of().parse(fpBytes);
 
-        int tlFields = 0;
+        Set<String> tlNames = new HashSet<>();
         for (FieldModel fm : fp.fields()) {
             if ("Ljava/lang/ThreadLocal;".equals(fm.fieldType().stringValue())) {
-                tlFields++;
-                check("IN_SYNTH".equals(fm.fieldName().stringValue()),
-                    "i859: unexpected ThreadLocal field " + fm.fieldName().stringValue());
+                String name = fm.fieldName().stringValue();
+                check("IN_SYNTH".equals(name) || "SUPPRESSED_DMG_EX_DROPS".equals(name),
+                    "i859: unexpected ThreadLocal field " + name);
+                tlNames.add(name);
             }
         }
-        check(tlFields == 1, "i859: exactly one ThreadLocal field (IN_SYNTH)");
+        check(tlNames.equals(Set.of("IN_SYNTH", "SUPPRESSED_DMG_EX_DROPS")),
+            "i859: expected exact ThreadLocal fields IN_SYNTH and SUPPRESSED_DMG_EX_DROPS, got " + tlNames);
 
         MethodModel target = null;
         for (MethodModel mm : fp.methods()) {
@@ -431,6 +452,10 @@ public final class Mc264PillarOPr2Test {
         boolean sawBooleanFalse = false;
         for (int i = 0; i < insns.size(); i++) {
             Instruction insn = insns.get(i);
+            if (insn instanceof FieldInstruction fi
+                && "SUPPRESSED_DMG_EX_DROPS".equals(fi.name().stringValue())) {
+                check(false, "i859: hcSyntheticPlayerAct must not touch SUPPRESSED_DMG_EX_DROPS");
+            }
             if (insn instanceof FieldInstruction fi
                 && "java/lang/Boolean".equals(fi.owner().asInternalName())
                 && "FALSE".equals(fi.name().stringValue())) {
@@ -730,6 +755,79 @@ public final class Mc264PillarOPr2Test {
                 }
                 super.clearContent();
             }
+        }
+
+        private static final class StubDamageSources extends net.minecraft.world.damagesource.DamageSources {
+            StubDamageSources() {
+                super(null);
+            }
+
+            @Override
+            public net.minecraft.world.damagesource.DamageSource generic() {
+                return null;
+            }
+
+            @Override
+            public net.minecraft.world.damagesource.DamageSource playerAttack(net.minecraft.world.entity.player.Player player) {
+                return null;
+            }
+        }
+
+        private static final class StubLiving extends net.minecraft.world.entity.LivingEntity {
+            int hurtCalls;
+            net.minecraft.world.entity.player.Player lastPlayer;
+            Runnable onHurt;
+
+            StubLiving() {
+                super(null, null);
+            }
+
+            @Override
+            public net.minecraft.world.entity.HumanoidArm getMainArm() {
+                return net.minecraft.world.entity.HumanoidArm.RIGHT;
+            }
+
+            @Override
+            public void setLastHurtByPlayer(net.minecraft.world.entity.player.Player player, int ticks) {
+                this.lastPlayer = player;
+            }
+
+            @Override
+            public boolean hurtServer(
+                net.minecraft.server.level.ServerLevel level,
+                net.minecraft.world.damagesource.DamageSource source,
+                float amount
+            ) {
+                hurtCalls++;
+                if (onHurt != null) {
+                    onHurt.run();
+                }
+                return true;
+            }
+        }
+
+        private static StubLiving makeLiving(
+            Method alloc, Object unsafe, StubLevel level, int id, net.minecraft.core.BlockPos pos
+        ) throws Exception {
+            StubLiving le = (StubLiving) alloc.invoke(unsafe, StubLiving.class);
+            setField(le, net.minecraft.world.entity.Entity.class, "id", id);
+            setField(le, net.minecraft.world.entity.Entity.class, "level", level);
+            setField(le, net.minecraft.world.entity.Entity.class, "position",
+                new net.minecraft.world.phys.Vec3(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5));
+            setField(le, net.minecraft.world.entity.Entity.class, "blockPosition", pos);
+            setField(le, net.minecraft.world.entity.Entity.class, "removalReason", null);
+            return le;
+        }
+
+        private static byte[] dmgExReq(long targetBits, float amount, int flags, int looting) {
+            byte[] req = new byte[36];
+            HostCallCodec.putLe64(req, 0, targetBits);
+            HostCallCodec.putLe64(req, 8, 0L);
+            HostCallCodec.putLe64(req, 16, 0L);
+            HostCallCodec.putLe32(req, 24, Float.floatToRawIntBits(amount));
+            HostCallCodec.putLe32(req, 28, flags);
+            req[32] = (byte) looting;
+            return req;
         }
 
         private static final class StubTarget extends net.minecraft.world.entity.Marker {
@@ -1163,6 +1261,100 @@ public final class Mc264PillarOPr2Test {
                     "i859: outer call completes with CONSUMED");
                 check(!Mc264FakePlayer.isInSyntheticAction(), "i859: outer call clears IN_SYNTH");
                 check(synth.getInventory().isEmpty(), "i859: outer call clears synth inventory");
+
+                // --- Issue #927: DMG_EX_SUPPRESS_DROPS on HC_APPLY_DAMAGE_EX ---
+                StubDamageSources stubDs = (StubDamageSources) alloc.invoke(unsafe, StubDamageSources.class);
+                setField(overworld, net.minecraft.world.level.Level.class, "damageSources", stubDs);
+                StubLiving mobA = makeLiving(alloc, unsafe, overworld, 201, okPos);
+                StubLiving mobB = makeLiving(alloc, unsafe, overworld, 202, okPos);
+                overworld.entities.put(201, mobA);
+                overworld.entities.put(202, mobB);
+
+                // Players are never suppressed by DMG_EX_SUPPRESS_DROPS.
+                check(!Mc264FakePlayer.pushSuppressDeathLoot(synth), "i927: push rejects ServerPlayer");
+                check(!Mc264FakePlayer.isDeathLootSuppressed(synth), "i927: ServerPlayer not suppressed");
+                check(!Mc264Adapter.shouldSuppressDeathLoot(synth), "i927: shouldSuppressDeathLoot(ServerPlayer) false");
+
+                // Without DMG_EX_SUPPRESS_DROPS, drops stay enabled.
+                byte[] dmgOut = new byte[8];
+                mobA.onHurt = () -> {
+                    check(!Mc264Adapter.shouldSuppressDeathLoot(mobA), "i927: flags=0 does not suppress mobA");
+                    check(!Mc264Adapter.shouldSuppressDeathLoot(mobB), "i927: flags=0 does not suppress mobB");
+                };
+                int dRc = Mc264FakePlayer.handleHostCall(
+                    adapter, HostCallCodec.HC_APPLY_DAMAGE_EX, dmgExReq(201L, 5.0f, 0, 0), 36, dmgOut, dmgOut.length);
+                check(dRc == 1 && dmgOut[0] == 1 && mobA.hurtCalls == 1, "i927: flags=0 hurt ok");
+
+                // With DMG_EX_SUPPRESS_DROPS, only mobA is suppressed during hurtServer, including nested calls.
+                mobA.onHurt = () -> {
+                    check(Mc264Adapter.shouldSuppressDeathLoot(mobA), "i927: mobA suppressed inside hurtServer");
+                    check(!Mc264Adapter.shouldSuppressDeathLoot(mobB), "i927: bystander mobB not suppressed");
+
+                    // Nested hit on mobB without flag does not suppress mobB and keeps mobA suppressed.
+                    mobB.onHurt = () -> {
+                        check(Mc264Adapter.shouldSuppressDeathLoot(mobA), "i927: mobA stays suppressed in nested mobB hit");
+                        check(!Mc264Adapter.shouldSuppressDeathLoot(mobB), "i927: nested mobB flags=0 not suppressed");
+                    };
+                    byte[] innerOut = new byte[8];
+                    int bRc = Mc264FakePlayer.handleHostCall(
+                        adapter, HostCallCodec.HC_APPLY_DAMAGE_EX, dmgExReq(202L, 2.0f, 0, 0), 36, innerOut, innerOut.length);
+                    check(bRc == 1 && innerOut[0] == 1, "i927: nested mobB hurt ok");
+                    mobB.onHurt = null;
+
+                    // Nested hit on mobA with flag keeps outer suppression active after inner pops.
+                    mobA.onHurt = () -> check(Mc264Adapter.shouldSuppressDeathLoot(mobA), "i927: nested mobA suppressed");
+                    int aRc = Mc264FakePlayer.handleHostCall(
+                        adapter, HostCallCodec.HC_APPLY_DAMAGE_EX,
+                        dmgExReq(201L, 2.0f, HostCallCodec.DMG_EX_SUPPRESS_DROPS, 0), 36, innerOut, innerOut.length);
+                    check(aRc == 1 && innerOut[0] == 1, "i927: nested mobA hurt ok");
+                    check(Mc264Adapter.shouldSuppressDeathLoot(mobA), "i927: outer mobA still suppressed after inner pop");
+                };
+                dRc = Mc264FakePlayer.handleHostCall(
+                    adapter, HostCallCodec.HC_APPLY_DAMAGE_EX,
+                    dmgExReq(201L, 20.0f, HostCallCodec.DMG_EX_SUPPRESS_DROPS, 0), 36, dmgOut, dmgOut.length);
+                check(dRc == 1 && dmgOut[0] == 1 && mobA.hurtCalls == 3 && mobB.hurtCalls == 1,
+                    "i927: suppress_drops hurt + nested ok");
+                check(!Mc264Adapter.shouldSuppressDeathLoot(mobA), "i927: mobA cleared after outer return");
+
+                // Combined DMG_EX_AS_PLAYER | DMG_EX_SUPPRESS_DROPS attributes to synth and suppresses drops.
+                mobA.lastPlayer = null;
+                mobA.onHurt = () -> check(Mc264Adapter.shouldSuppressDeathLoot(mobA), "i927: combined suppresses mobA");
+                dRc = Mc264FakePlayer.handleHostCall(
+                    adapter, HostCallCodec.HC_APPLY_DAMAGE_EX,
+                    dmgExReq(201L, 10.0f, HostCallCodec.DMG_EX_AS_PLAYER | HostCallCodec.DMG_EX_SUPPRESS_DROPS, 0),
+                    36, dmgOut, dmgOut.length);
+                check(dRc == 1 && dmgOut[0] == 1 && mobA.lastPlayer == synth, "i927: combined sets lastPlayer=synth");
+                check(!Mc264Adapter.shouldSuppressDeathLoot(mobA), "i927: combined clears suppression");
+                check(synth.getInventory().isEmpty(), "i927: combined keeps synth inventory empty");
+
+                // Exception thrown inside hurtServer still clears suppression in finally.
+                mobA.onHurt = () -> {
+                    check(Mc264Adapter.shouldSuppressDeathLoot(mobA), "i927: suppressed before throw");
+                    throw new IllegalStateException("simulated hurtServer failure");
+                };
+                boolean caughtHurt = false;
+                try {
+                    Mc264FakePlayer.handleHostCall(
+                        adapter, HostCallCodec.HC_APPLY_DAMAGE_EX,
+                        dmgExReq(201L, 10.0f, HostCallCodec.DMG_EX_SUPPRESS_DROPS, 0), 36, dmgOut, dmgOut.length);
+                } catch (IllegalStateException expected) {
+                    caughtHurt = true;
+                }
+                mobA.onHurt = null;
+                check(caughtHurt, "i927: hurtServer throw propagates");
+                check(!Mc264Adapter.shouldSuppressDeathLoot(mobA), "i927: hurtServer throw clears suppression");
+
+                // Unknown flag bit fails closed without calling hurtServer.
+                int beforeBad = mobA.hurtCalls;
+                dRc = Mc264FakePlayer.handleHostCall(
+                    adapter, HostCallCodec.HC_APPLY_DAMAGE_EX, dmgExReq(201L, 5.0f, 1 << 2, 0), 36, dmgOut, dmgOut.length);
+                check(dRc == 1 && dmgOut[0] == 0 && mobA.hurtCalls == beforeBad, "i927: unknown flag rejected");
+
+                // reset() clears any latched suppression entry.
+                check(Mc264FakePlayer.pushSuppressDeathLoot(mobA), "i927: push mobA before reset");
+                check(Mc264FakePlayer.isDeathLootSuppressed(mobA), "i927: mobA latched before reset");
+                Mc264FakePlayer.reset();
+                check(!Mc264FakePlayer.isDeathLootSuppressed(mobA), "i927: reset clears latched suppression");
             } finally {
                 Mc264FakePlayer.reset();
                 rt.shutdown();
@@ -1192,6 +1384,39 @@ public final class Mc264PillarOPr2Test {
             }
         }
         return out;
+    }
+
+    private static void testIssue927SuppressDropsBytecode() throws Exception {
+        ClassLoader cl = Mc264PillarOPr2Test.class.getClassLoader();
+        ClassModel fp;
+        try (InputStream in = cl.getResourceAsStream("com/marrow/mc264/Mc264FakePlayer.class")) {
+            check(in != null, "i927: Mc264FakePlayer.class present");
+            fp = ClassFile.of().parse(in.readAllBytes());
+        }
+        List<String> hcCalls = invokedNames(fp, "hcApplyDamageEx");
+        int pushIdx = hcCalls.indexOf("pushSuppressDeathLoot");
+        int hurtIdx = hcCalls.indexOf("hurtServer");
+        int popIdx = hcCalls.indexOf("popSuppressDeathLoot");
+        int clearIdx = hcCalls.indexOf("clearSynthInventory");
+        check(pushIdx >= 0 && hurtIdx > pushIdx && popIdx > hurtIdx,
+            "i927: hcApplyDamageEx wraps hurtServer with push/popSuppressDeathLoot: " + hcCalls);
+        check(clearIdx < 0 || popIdx < clearIdx,
+            "i927: hcApplyDamageEx pops suppression before clearSynthInventory: " + hcCalls);
+        long popCount = hcCalls.stream().filter("popSuppressDeathLoot"::equals).count();
+        check(popCount >= 2, "i927: hcApplyDamageEx pops suppression on both normal and exceptional exits: " + hcCalls);
+        check(invokedNames(fp, "popSuppressDeathLoot").contains("remove"),
+            "i927: popSuppressDeathLoot removes empty ThreadLocal");
+        long resetRemoves = invokedNames(fp, "reset").stream().filter("remove"::equals).count();
+        check(resetRemoves >= 2, "i927: reset removes both IN_SYNTH and SUPPRESSED_DMG_EX_DROPS ThreadLocals");
+
+        ClassModel ad;
+        try (InputStream in = cl.getResourceAsStream("com/marrow/mc264/Mc264Adapter.class")) {
+            check(in != null, "i927: Mc264Adapter.class present");
+            ad = ClassFile.of().parse(in.readAllBytes());
+        }
+        List<String> supCalls = invokedNames(ad, "shouldSuppressDeathLoot");
+        check(supCalls.contains("isDeathLootSuppressed"),
+            "i927: Mc264Adapter.shouldSuppressDeathLoot delegates non-players to isDeathLootSuppressed");
     }
 
     private static void testIssue855RefreshActingPlayerGuards() throws Exception {

@@ -5431,7 +5431,13 @@ pub shareable service WorldWrite {
     /// Deals `amount` damage of `damage_type` (`0` defaults to `player_attack` when attributed to a
     /// player, else `generic`) to `target`. With `DMG_EX_AS_PLAYER` and `attacker == ai.ENTITY_NULL`,
     /// attributes the hit to the cached offline synthetic `ServerPlayer` for `LAST_DAMAGE_PLAYER` loot
-    /// and XP orbs. `looting_level` (`0..=10`) applies synthetic `minecraft:looting`. Server-only.
+    /// and XP orbs. With `DMG_EX_SUPPRESS_DROPS`, skips vanilla death item drops and XP orbs
+    /// (`LivingEntity.dropAllDeathLoot`) when this hit kills a non-player `LivingEntity`, preserving
+    /// normal death sound, animation, and other mods' death hooks (use this after capturing drops via
+    /// `roll_loot_table` and `entity_xp_reward`). Runs synchronously on the server thread, so the
+    /// calling mod's own `on_living_death` and `on_combat_damage` hooks will not re-enter during the
+    /// call (unlike queued `WorldWrite.apply_damage`). `looting_level` (`0..=10`) applies synthetic
+    /// `minecraft:looting`. Server-only.
     fn apply_damage_ex(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId, flags: u32, looting_level: u8) -> bool
     /// Atomically inserts (`signed_delta > 0`) or extracts (`signed_delta < 0`) `(item_hash, meta_id)`
     /// in `player_id`'s 27-slot Ender Chest (`0..=26` or `STORAGE_SLOT_ANY`), preserving full `MCP1`

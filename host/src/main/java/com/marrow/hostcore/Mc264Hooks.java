@@ -815,7 +815,7 @@ public final class Mc264Hooks {
                 BIOME_CLIMATE, "onLivingHandleDamageEvent",
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/damagesource/DamageSource;)V",
                 Arg.THIS, Arg.aload(1)),
-            // Skip vanilla item/XP drops when onPlayerDeath set OUT_SUPPRESS_VANILLA_DROPS.
+            // Skip vanilla item/XP drops for OUT_SUPPRESS_VANILLA_DROPS or DMG_EX_SUPPRESS_DROPS.
             Hook.headVeto(
                 "dropAllDeathLoot",
                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;)V",
