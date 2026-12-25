@@ -178,6 +178,7 @@ public final class CrossLangWireTest {
             verifyContract7SynthMouseAndShaderState(ioDir, fx);
             verifyContract9PackSyncWire(ioDir);
             verifyContract10ModSlotCapParity(repoRoot, ioDir);
+            verifyContract11ClientOptionParity(repoRoot);
         } finally {
             try {
                 backend.shutdown();
@@ -1643,6 +1644,49 @@ public final class CrossLangWireTest {
             String src = new String(Files.readAllBytes(repoRoot.resolve(rel)), StandardCharsets.UTF_8);
             check(src.contains(needle), "C9 " + rel + " contains '" + needle + "'");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Contract 11: CLIENT_OPT_* parity (Blood sdk/debug_screen.blood <-> Java DebugScreenCodec)
+    // -------------------------------------------------------------------------
+
+    private static void verifyContract11ClientOptionParity(Path repoRoot) throws Exception {
+        System.out.println("[C11] CLIENT_OPT_* parity (Blood sdk/debug_screen.blood <-> Java DebugScreenCodec)");
+        String src = new String(
+            Files.readAllBytes(repoRoot.resolve("packages/sdk/debug_screen.blood")),
+            StandardCharsets.UTF_8
+        );
+        Map<String, Integer> bloodOpts = new HashMap<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("(?m)^pub const CLIENT_OPT_([A-Z0-9_]+):\\s*u32\\s*=\\s*(\\d+)u32\\s*$")
+            .matcher(src);
+        while (m.find()) {
+            String name = m.group(1);
+            int val = Integer.parseInt(m.group(2));
+            check(bloodOpts.put(name, Integer.valueOf(val)) == null, "C11 duplicate Blood CLIENT_OPT_" + name);
+        }
+        Map<String, Integer> javaOpts = new HashMap<>();
+        for (java.lang.reflect.Field f : DebugScreenCodec.class.getFields()) {
+            int mod = f.getModifiers();
+            if (java.lang.reflect.Modifier.isStatic(mod)
+                && java.lang.reflect.Modifier.isFinal(mod)
+                && f.getType() == int.class
+                && f.getName().startsWith("OPT_")) {
+                javaOpts.put(f.getName().substring(4), Integer.valueOf(f.getInt(null)));
+            }
+        }
+        checkEq(5L, bloodOpts.size(), "C11 Blood CLIENT_OPT_* count");
+        checkEq(bloodOpts.size(), javaOpts.size(), "C11 Java DebugScreenCodec.OPT_* count");
+        for (Map.Entry<String, Integer> e : bloodOpts.entrySet()) {
+            Integer jv = javaOpts.get(e.getKey());
+            check(jv != null, "C11 Java missing DebugScreenCodec.OPT_" + e.getKey());
+            if (jv != null) {
+                checkEq(e.getValue().longValue(), jv.longValue(), "C11 OPT_" + e.getKey());
+            }
+        }
+        checkEq(5L, DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, "C11 OPT_HIDE_LIGHTNING_FLASHES == 5");
+        check(!DebugScreenCodec.isWritableClientOption(DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES),
+            "C11 OPT_HIDE_LIGHTNING_FLASHES is read-only");
     }
 
     // -------------------------------------------------------------------------

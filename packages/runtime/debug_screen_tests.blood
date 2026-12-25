@@ -97,6 +97,10 @@ test "rt_debug_screen_caps_deferred_queue_and_redaction" {
                 assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_PARTICLES) == .Some(marrow.PARTICLE_STATUS_MINIMAL)
                 assert marrow.Ui.client_option_int_set(marrow.CLIENT_OPT_BIOME_BLEND_RADIUS, -1i32)
                 assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_BIOME_BLEND_RADIUS) == .Some(0i32)
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(0i32)
+                assert !marrow.Ui.client_option_int_set(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES, 1i32)
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(0i32)
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_BIOME_BLEND_RADIUS) == .Some(0i32)
             }
         }
 
@@ -125,13 +129,66 @@ test "rt_debug_screen_caps_deferred_queue_and_redaction" {
         // Denied without CAP_HUD / CAP_INPUT.
         assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_none, marrow.OP_UI_DEBUG_OVERLAY_STATE, 0u64, 0u32, out_s, 33u32) == abi_vtable.SVC_ERR_DENIED
         assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, s_none, marrow.OP_INPUT_DEBUG_KEY_EVENT, 0u64, 0u32, out_s, 13u32) == abi_vtable.SVC_ERR_DENIED
-        // Server hook denial.
+        // CLIENT_OPT_HIDE_LIGHTNING_FLASHES: toggle to 1, verify read, and verify raw vtable SET
+        // is refused both offline and with a non-zero sentinel host_sync_call_fn (never invoked).
+        let b_hlf: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_hlf.sim.client_opt_hide_lightning_flashes = 1i32
+        b_hlf.sim.client_opt_biome_blend = 5i32
+        rt_slot_put<HostBridge>(bh, move b_hlf)
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vf) } {
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(1i32)
+                assert !marrow.Ui.client_option_int_set(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES, 0i32)
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(1i32)
+            }
+        }
+        let hlf_set: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut hlf_set, 0u64, marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES)
+        wire.put_i32_le(mut hlf_set, 4u64, 0i32)
+        sys.SysC.msys_mem_write(in_s, hlf_set)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_none, marrow.OP_UI_CLIENT_OPTION_INT_GET, in_s, 4u32, out_s, 5u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_none, marrow.OP_UI_CLIENT_OPTION_INT_SET, in_s, 8u32, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_hud, marrow.OP_UI_CLIENT_OPTION_INT_SET, in_s, 8u32, out_s, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        let out1: [u8; 1] = [0xFFu8]
+        sys.SysC.msys_mem_write(out_s, out1)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_hud, marrow.OP_UI_CLIENT_OPTION_INT_SET, in_s, 8u32, out_s, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_s, mut out1)
+        assert out1[0u64] == 0u8
+        let b_hlf2: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_hlf2.sim.client_opt_hide_lightning_flashes == 1i32
+        assert b_hlf2.sim.client_opt_biome_blend == 5i32
+        b_hlf2.host_sync_call_fn = 0xDEADu64
+        rt_slot_put<HostBridge>(bh, move b_hlf2)
+        out1[0u64] = 0xFFu8
+        sys.SysC.msys_mem_write(out_s, out1)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_hud, marrow.OP_UI_CLIENT_OPTION_INT_SET, in_s, 8u32, out_s, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_s, mut out1)
+        assert out1[0u64] == 0u8
+        // Live frame with unbound host_sync_call_fn fails closed (.None) instead of returning a fake 0.
+        let b_hlf3: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_hlf3.host_sync_call_fn = 0u64
+        b_hlf3.frame_addr = 0x1000u64
+        rt_slot_put<HostBridge>(bh, move b_hlf3)
+        let out5: [u8; 5] = [0xFFu8; 5]
+        sys.SysC.msys_mem_write(out_s, out5)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_hud, marrow.OP_UI_CLIENT_OPTION_INT_GET, in_s, 4u32, out_s, 5u32) == 5i32
+        sys.SysC.msys_mem_copy(out_s, mut out5)
+        assert out5[0u64] == 0u8
+        // Server hook denial and dedicated-server denial.
         let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        b2.frame_addr = 0u64
         b2.is_server_hook = true
         rt_slot_put<HostBridge>(bh, move b2)
         assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_full, marrow.OP_UI_DEBUG_TELEMETRY, in_s, 4u32, out_s, 64u32) == abi_vtable.SVC_ERR_DENIED
         assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_full, marrow.OP_UI_CLIENT_OPTION_INT_GET, in_s, 4u32, out_s, 5u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_full, marrow.OP_UI_CLIENT_OPTION_INT_SET, in_s, 8u32, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
         assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, s_full, marrow.OP_INPUT_DEBUG_KEY_EVENT, 0u64, 0u32, out_s, 13u32) == abi_vtable.SVC_ERR_DENIED
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        b3.is_server_hook = false
+        b3.host_flags = wire.HOST_FLAG_SERVER
+        rt_slot_put<HostBridge>(bh, move b3)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_full, marrow.OP_UI_CLIENT_OPTION_INT_GET, in_s, 4u32, out_s, 5u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_full, marrow.OP_UI_CLIENT_OPTION_INT_SET, in_s, 8u32, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
     }
 }
 
@@ -199,5 +256,234 @@ test "rt_debug_key_hook_dispatch_cancel_and_mailbox_clear" {
         assert st.seen_slots.len() == 1u64 && st.seen_slots[0u64] == s0
         assert st.seen_key == marrow.KEY_M && st.seen_mods == marrow.MOD_CTRL
         std.hot.box_put<DkTestState>(sh, move st)
+    }
+}
+
+priv struct HlfInitObs {
+    priv probe_in_init: bool
+    priv init_calls: u32
+    priv seen_slot: u32
+    priv seen_caps: u64
+    priv seen_sync_fn: u64
+    priv init_get_before: Option<i32>
+    priv init_set_ok: bool
+    priv init_get_after: Option<i32>
+    priv in_s: u64
+    priv out_s: u64
+}
+
+priv layer HlfSwapDyn(oh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_dyn_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { 0i32 }
+    fn call(_dyn_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op == wire.BMOD_OP_ABI_VER {
+            if a0 == 1u64 {
+                return (marrow.SDK_SCHEMA_HASH & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
+            }
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op == wire.BMOD_OP_EXPORT_VTBL {
+            let hdr: [u8; 88] = pst_make_header(
+                0u64,
+                manifest.caps_to_svc_mask(manifest.CAP_HUD),
+                std.hash.xxh64("arcana", 0u64),
+                false,
+            )
+            sys.SysC.msys_mem_write(a0, hdr)
+            return abi_vtable.BMOD_HEADER_BYTES.to_i64()
+        }
+        if op == wire.BMOD_OP_INIT {
+            let slot: u32 = raw_read_u32(a1 + abi_vtable.VTABLE_OFF_MOD_SLOT)
+            let caps_b: [u8; 8] = [0u8; 8]
+            sys.SysC.msys_mem_copy(a1 + abi_vtable.VTABLE_OFF_GRANTED_CAPS, mut caps_b)
+            let caps: u64 = wire.get_u64_le(caps_b, 0u64)
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let sfn: u64 = b_sl[0u64].host_sync_call_fn
+            rt_box_put<HostBridge>(bh, move b_bx)
+
+            let st0: HlfInitObs = std.hot.box_take<HlfInitObs>(oh)
+            let do_probe: bool = st0.probe_in_init
+            let in_s: u64 = st0.in_s
+            let out_s: u64 = st0.out_s
+            std.hot.box_put<HlfInitObs>(oh, move st0)
+
+            let g0: Option<i32> = .None
+            let sok: bool = false
+            let g1: Option<i32> = .None
+            if do_probe {
+                let vctx: marrow.VtableCallCtx = lt_mock_vctx(slot, caps)
+                provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+                    provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                        g0 = marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES)
+                        sok = marrow.Ui.client_option_int_set(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES, 0i32)
+                        g1 = marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES)
+                    }
+                }
+            }
+
+            let st1: HlfInitObs = std.hot.box_take<HlfInitObs>(oh)
+            st1.init_calls += 1u32
+            st1.seen_slot = slot
+            st1.seen_caps = caps
+            st1.seen_sync_fn = sfn
+            st1.init_get_before = g0
+            st1.init_set_ok = sok
+            st1.init_get_after = g1
+            std.hot.box_put<HlfInitObs>(oh, move st1)
+            return 0i64
+        }
+        0i64
+    }
+    fn retire_slot(_dyn_slot: u32) -> str { "" }
+}
+
+test "rt_hide_lightning_flashes_pre_init_and_remote_pack_swap" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_hlf_swap_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let rcfg: str = path_join(gdir, ".marrow/servers/srv/config")
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let in_s: u64 = RtC.mrt_alloc_zero(64u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(64u64)
+        let oh: u64 = std.hot.box_new<HlfInitObs>(HlfInitObs {
+            probe_in_init: false,
+            init_calls: 0u32,
+            seen_slot: 0u32,
+            seen_caps: 0u64,
+            seen_sync_fn: 0u64,
+            init_get_before: .None,
+            init_set_ok: true,
+            init_get_after: .None,
+            in_s,
+            out_s,
+        })
+        defer {
+            rt_shutdown()
+            let _d: HlfInitObs = std.hot.box_take<HlfInitObs>(oh)
+            RtC.mrt_free(in_s)
+            RtC.mrt_free(out_s)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        pst_make_dir(rcfg)
+        let mmet: Vec<u8> = pst_default_mmet()
+        let p_arc: str = path_join(gdir, "arcana.clot")
+        let arc_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "arcana", caps_mask: manifest.CAP_HUD, hooks_mask: 0u64 }]
+        let empty: [u8; 0] = []
+        pst_write_file(p_arc, pst_build_clot(arc_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "hlf-arcana", empty, false).view_of())
+
+        // 1. CFG_HOST_SYNC_CALL published before rt_init survives rt_init and remote pack.swap_commit.
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        assert test_set_cfg(0u64, CFG_HOST_SYNC_CALL, "4096") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        let bh: u64 = bridge_handle()
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].host_sync_call_fn == 4096u64
+            c_sl[0u64].game_dir = gdir.clone()
+            c_sl[0u64].loader.shadow_dir = path_join(gdir, ".marrow/shadow")
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].host_sync_call_fn == 4096u64
+            b_sl[0u64].game_dir = gdir.clone()
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        let j_rem: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\"],\"local_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false}]}"
+        provide { HlfSwapDyn(oh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_rem, pst_ample_budget()) == CTL_OK
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":1}") == CTL_OK
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let obs1: HlfInitObs = std.hot.box_take<HlfInitObs>(oh)
+            assert obs1.init_calls == 1u32
+            assert obs1.seen_sync_fn == 4096u64
+            assert (obs1.seen_caps & abi_vtable.SVC_BIT_UI) != 0u64
+            obs1.probe_in_init = true
+            std.hot.box_put<HlfInitObs>(oh, move obs1)
+        }
+
+        // 2. Server-pushed mod (local_mod_ids: []) reads 1 during BMOD_OP_INIT before frame 1,
+        //    cannot turn it off, and sees subsequent option toggles on the next read.
+        assert test_set_cfg(0u64, CFG_HOST_SYNC_CALL, "") == 0i32
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim.client_opt_hide_lightning_flashes = 1i32
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        provide { HlfSwapDyn(oh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_rem, pst_ample_budget()) == CTL_OK
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":2}") == CTL_OK
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let rem_slot: u32 = 0u32
+        let rem_caps: u64 = 0u64
+        {
+            let obs2: HlfInitObs = std.hot.box_take<HlfInitObs>(oh)
+            assert obs2.init_calls == 2u32
+            assert obs2.init_get_before == .Some(1i32)
+            assert !obs2.init_set_ok
+            assert obs2.init_get_after == .Some(1i32)
+            rem_slot = obs2.seen_slot
+            rem_caps = obs2.seen_caps
+            std.hot.box_put<HlfInitObs>(oh, move obs2)
+        }
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].mod_cfg.remote_session
+            assert b_sl[0u64].mod_cfg.local_mod_ids.len() == 0u64
+            b_sl[0u64].sim.client_opt_hide_lightning_flashes = 0i32
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        let rvctx: marrow.VtableCallCtx = lt_mock_vctx(rem_slot, rem_caps)
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(rvctx) } {
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(0i32)
+                assert !marrow.Ui.client_option_int_set(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES, 1i32)
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(0i32)
+            }
+        }
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim.client_opt_hide_lightning_flashes = 1i32
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(rvctx) } {
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(1i32)
+            }
+        }
+
+        // 3. Shutdown clears simulated option state back to 0.
+        rt_shutdown()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].sim.client_opt_hide_lightning_flashes == 0i32
+            assert b_sl[0u64].host_sync_call_fn == 0u64
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
     }
 }

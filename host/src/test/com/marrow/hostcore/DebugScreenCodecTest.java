@@ -47,6 +47,28 @@ public final class DebugScreenCodecTest {
         check(!DebugScreenCodec.isValidEntryFlags(DebugScreenCodec.ENTRY_FLAG_PREFER_LEFT | DebugScreenCodec.ENTRY_FLAG_PREFER_RIGHT), "both sides rejected");
         check(!DebugScreenCodec.isValidEntryFlags(0x10), "reserved flag rejected");
 
+        checkEq(1, DebugScreenCodec.OPT_RENDER_DISTANCE, "OPT_RENDER_DISTANCE");
+        checkEq(2, DebugScreenCodec.OPT_SIMULATION_DISTANCE, "OPT_SIMULATION_DISTANCE");
+        checkEq(3, DebugScreenCodec.OPT_PARTICLES, "OPT_PARTICLES");
+        checkEq(4, DebugScreenCodec.OPT_BIOME_BLEND_RADIUS, "OPT_BIOME_BLEND_RADIUS");
+        checkEq(5, DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, "OPT_HIDE_LIGHTNING_FLASHES");
+        for (int id = 1; id <= 5; id++) {
+            check(DebugScreenCodec.isKnownClientOption(id), "known client opt " + id);
+        }
+        check(!DebugScreenCodec.isKnownClientOption(0), "opt 0 unknown");
+        check(!DebugScreenCodec.isKnownClientOption(6), "opt 6 unknown");
+        check(!DebugScreenCodec.isKnownClientOption(-1), "opt -1 unknown");
+        check(!DebugScreenCodec.isKnownClientOption(99), "opt 99 unknown");
+        for (int id = 1; id <= 4; id++) {
+            check(DebugScreenCodec.isWritableClientOption(id), "writable client opt " + id);
+        }
+        check(!DebugScreenCodec.isWritableClientOption(DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES),
+            "OPT_HIDE_LIGHTNING_FLASHES is read-only");
+        check(!DebugScreenCodec.isWritableClientOption(0), "opt 0 not writable");
+        check(!DebugScreenCodec.isWritableClientOption(6), "opt 6 not writable");
+        check(!DebugScreenCodec.isWritableClientOption(-1), "opt -1 not writable");
+        check(!DebugScreenCodec.isWritableClientOption(99), "opt 99 not writable");
+
         int[] ch = new int[4];
         check(DebugScreenCodec.parseSoundChannels("3/247 static + 1/8 streaming", ch), "parse sound");
         checkEq(3, ch[0], "u1");

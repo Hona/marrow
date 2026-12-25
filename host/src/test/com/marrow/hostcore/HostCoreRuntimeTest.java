@@ -89,6 +89,7 @@ public final class HostCoreRuntimeTest {
             testIssue476EntityEventHookAndDamageLimit(tmp);
             testHudPhaseAndStateRegions(tmp);
             testDebugKeyHook(tmp);
+            testIssue663HideLightningFlashesSyncCall(tmp);
             testIssue453AudioTickPumpAndOffThreadC2s(tmp);
             testIssue454PlayerDeathAndRespawnExtHooks(tmp);
             testServerEventMailboxAndXpOrbHook(tmp);
@@ -528,6 +529,8 @@ public final class HostCoreRuntimeTest {
         volatile Runnable onDispatch;
         volatile java.util.function.LongBinaryOperator onDispatchHook;
         volatile Runnable onInit;
+        volatile int nextInitRc;
+        volatile HostSyncCallHandler boundSyncHandler;
         volatile Runnable onMmapClot;
         volatile Runnable onPollControl;
         volatile Runnable onShutdown;
@@ -560,7 +563,11 @@ public final class HostCoreRuntimeTest {
             if (cb != null) {
                 cb.run();
             }
-            return 0;
+            return nextInitRc;
+        }
+        @Override public long bindHostSyncCall(HostSyncCallHandler handler) {
+            this.boundSyncHandler = handler;
+            return handler != null ? 0x51C0_0000L : 0L;
         }
         @Override public void shutdown() {
             Runnable cb = onShutdown;
@@ -3526,6 +3533,154 @@ public final class HostCoreRuntimeTest {
             checkEq(0, mbAfter.getInt(8L), "dk: key cleared after dispatch");
             rt.shutdown();
             check(rt.debugKeyRegionForTest() == null, "dk: mailbox cleared on shutdown");
+        }
+    }
+
+    private static void testIssue663HideLightningFlashesSyncCall(Path tmp) throws Exception {
+        // 1. Client publishes CFG_HOST_SYNC_CALL before backend.init so on_init can read the live
+        //    option before frame 1; toggles show on the next read; writes are refused before the adapter.
+        {
+            MockBackend be = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, tmp.resolve("i663-cli"), HostAbi.MC_26_4_1, true, false, false
+            );
+            AtomicInteger hideFlashes = new AtomicInteger(1);
+            AtomicInteger renderDist = new AtomicInteger(12);
+            AtomicInteger setCallsSeen = new AtomicInteger();
+            rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                if (op == DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_GET && inLen == 4 && outCap >= 4) {
+                    int id = Xxh64.le32(in, 0);
+                    if (id == DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES) {
+                        int v = hideFlashes.get();
+                        out[0] = (byte) v;
+                        out[1] = 0;
+                        out[2] = 0;
+                        out[3] = 0;
+                        return 4;
+                    }
+                    return -1;
+                }
+                if (op == DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET && inLen == 8 && outCap >= 1) {
+                    setCallsSeen.incrementAndGet();
+                    int id = Xxh64.le32(in, 0);
+                    if (id == DebugScreenCodec.OPT_RENDER_DISTANCE) {
+                        renderDist.set(Xxh64.le32(in, 4));
+                        out[0] = 1;
+                        return 1;
+                    }
+                    // Even a buggy adapter would mutate here; HostCoreRuntime must block it first.
+                    hideFlashes.set(Xxh64.le32(in, 4));
+                    out[0] = 1;
+                    return 1;
+                }
+                return -1;
+            });
+
+            byte[] getReq = new byte[] { (byte) DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, 0, 0, 0 };
+            byte[] setOff = new byte[] { (byte) DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, 0, 0, 0, 0, 0, 0, 0 };
+            byte[] setOn = new byte[] { (byte) DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, 0, 0, 0, 1, 0, 0, 0 };
+            int[] initObserved = new int[] { -1, -1, -1 };
+            be.onInit = () -> {
+                String cfg = be.configs.get(HostCoreRuntime.CFG_HOST_SYNC_CALL);
+                checkEq(Long.toUnsignedString(0x51C0_0000L), cfg, "i663: sync call published before backend.init");
+                NativeBackend.HostSyncCallHandler h = be.boundSyncHandler;
+                check(h != null, "i663: sync handler bound during backend.init");
+                byte[] out4 = new byte[4];
+                if (h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_GET, getReq, 4, out4, 4) == 4) {
+                    initObserved[0] = Xxh64.le32(out4, 0);
+                }
+                byte[] out1 = new byte[] { (byte) 0x7F };
+                initObserved[1] = h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET, setOff, 8, out1, 1);
+                initObserved[2] = out1[0];
+            };
+
+            check(rt.init(0L), "i663: client init");
+            checkEq(1, initObserved[0], "i663: on_init reads enabled (1) before frame 1");
+            checkEq(1, initObserved[1], "i663: on_init set reply len");
+            checkEq(0, initObserved[2], "i663: on_init set refused (false)");
+            checkEq(0, setCallsSeen.get(), "i663: adapter never called for read-only set");
+            checkEq(1, hideFlashes.get(), "i663: option unchanged after refused set");
+            long syncPubCount = be.configOrder.stream()
+                .filter(HostCoreRuntime.CFG_HOST_SYNC_CALL::equals).count();
+            checkEq(1L, syncPubCount, "i663: sync call published once on init");
+
+            NativeBackend.HostSyncCallHandler h = be.boundSyncHandler;
+            byte[] out4 = new byte[4];
+            byte[] out1 = new byte[1];
+            hideFlashes.set(0);
+            checkEq(4, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_GET, getReq, 4, out4, 4),
+                "i663: get after toggle off");
+            checkEq(0, Xxh64.le32(out4, 0), "i663: reads 0 immediately after toggle off");
+            out1[0] = 1;
+            checkEq(1, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET, setOn, 8, out1, 1),
+                "i663: set 1 reply len");
+            checkEq(0, out1[0], "i663: set 1 refused");
+            checkEq(0, hideFlashes.get(), "i663: stays 0 after refused set 1");
+            checkEq(0, setCallsSeen.get(), "i663: adapter still not called");
+            checkEq(-1, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET, setOn, 4, out1, 1),
+                "i663: short set payload rejected");
+            checkEq(-1, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET, setOn, 8, out1, 0),
+                "i663: zero outCap rejected");
+
+            hideFlashes.set(1);
+            checkEq(4, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_GET, getReq, 4, out4, 4),
+                "i663: get after toggle on");
+            checkEq(1, Xxh64.le32(out4, 0), "i663: reads 1 immediately after toggle on");
+
+            // Writable option still reaches adapter handler.
+            byte[] setRd = new byte[] { (byte) DebugScreenCodec.OPT_RENDER_DISTANCE, 0, 0, 0, 16, 0, 0, 0 };
+            checkEq(1, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET, setRd, 8, out1, 1),
+                "i663: writable set reply len");
+            checkEq(1, out1[0], "i663: writable set accepted");
+            checkEq(16, renderDist.get(), "i663: render distance updated");
+            checkEq(1, setCallsSeen.get(), "i663: adapter called once for writable option");
+
+            rt.shutdown();
+            check(be.boundSyncHandler == null, "i663: unbound on shutdown");
+            checkEq("", be.configs.get(HostCoreRuntime.CFG_HOST_SYNC_CALL), "i663: cfg cleared on shutdown");
+        }
+
+        // 2. Dedicated server denies both GET and SET before invoking the adapter handler.
+        {
+            MockBackend be = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, tmp.resolve("i663-srv"), HostAbi.MC_26_4_1, true, false, true
+            );
+            AtomicInteger calls = new AtomicInteger();
+            rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                calls.incrementAndGet();
+                return 4;
+            });
+            check(rt.init(0L), "i663: server init");
+            NativeBackend.HostSyncCallHandler h = be.boundSyncHandler;
+            byte[] getReq = new byte[] { (byte) DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, 0, 0, 0 };
+            byte[] setReq = new byte[] { (byte) DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, 0, 0, 0, 0, 0, 0, 0 };
+            checkEq(-1, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_GET, getReq, 4, new byte[4], 4),
+                "i663: dedicated server denies GET");
+            checkEq(-1, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET, setReq, 8, new byte[1], 1),
+                "i663: dedicated server denies SET");
+            checkEq(0, calls.get(), "i663: dedicated server never invokes adapter handler");
+            rt.shutdown();
+        }
+
+        // 3. Failed backend.init unbinds and clears pre-published CFG_HOST_SYNC_CALL.
+        {
+            MockBackend be = new MockBackend();
+            be.nextInitRc = -7;
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, tmp.resolve("i663-fail"), HostAbi.MC_26_4_1, true, false, false
+            );
+            rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> -1);
+            boolean threw = false;
+            try {
+                rt.init(0L);
+            } catch (IllegalStateException expected) {
+                threw = true;
+            }
+            check(threw, "i663: failed init throws");
+            check(be.boundSyncHandler == null, "i663: failed init unbinds sync handler");
+            checkEq("", be.configs.get(HostCoreRuntime.CFG_HOST_SYNC_CALL), "i663: failed init clears cfg");
+            rt.shutdown();
         }
     }
 
