@@ -336,6 +336,22 @@ public final class WorldEventGate {
         return insertDedupSlot(serverTick, eventKind, playerEntityId, dimId, blockPos64, defId);
     }
 
+    /**
+     * Releases the per-tick dedup reservation for a cancelled and rolled-back
+     * {@link #EV_BLOCK_PLACE} so a subsequent placement attempt at the same
+     * {@code (serverTick, playerEntityId, dimId, blockPos64)} (for example a
+     * same-tick double-click or off-hand packet) is dispatched and can be
+     * vetoed again instead of silently returning {@code 0}.
+     */
+    public boolean releaseBlockPlaceDedup(long serverTick, long playerEntityId, int dimId, long blockPos64) {
+        int slot = findDedupSlot(serverTick, EV_BLOCK_PLACE, playerEntityId, dimId, blockPos64);
+        if (slot < 0) {
+            return false;
+        }
+        releaseReservation(slot, ringSeq[slot], false);
+        return true;
+    }
+
     private void releaseReservation(int slot, long expectedSeq, boolean upgraded) {
         if (slot >= filled || !ringOccupied[slot] || ringSeq[slot] != expectedSeq) {
             return;

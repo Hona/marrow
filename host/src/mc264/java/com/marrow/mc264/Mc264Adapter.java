@@ -204,6 +204,7 @@ import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.DoubleHighBlockItem;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -216,8 +217,16 @@ import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.AbstractBedBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.DoublePlantBlock;
+import net.minecraft.world.level.block.DriedGhastBlock;
 import net.minecraft.world.level.block.GameMasterBlock;
+import net.minecraft.world.level.block.MossyCarpetBlock;
+import net.minecraft.world.level.block.SignBlock;
+import net.minecraft.world.level.block.WitherSkullBlock;
+import net.minecraft.world.level.block.WitherWallSkullBlock;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -1292,6 +1301,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.clearDefaultNetC2sSender(defaultNetC2sSender);
         runtime.setPackSourceWrapper(null);
         runtime.setBlockEventMirrorFlusher(null);
+        clearCurrentThreadBlockItemPlaceScopes();
         runtime.setHeldItemHashResolver(null);
         runtime.clearAllHandledItemUseOn();
         runtime.setComponentSerializer(null);
@@ -15551,14 +15561,358 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     /**
+     * Flags used when restoring captured block states on a cancelled {@link HostAbi#EV_BLOCK_PLACE}:
+     * notify watching clients ({@link Block#UPDATE_CLIENTS}) while skipping neighbor updates,
+     * shape updates, item drops, {@code BlockEntity.preRemoveSideEffects} (preventing container
+     * spill/dupe on {@code +NBT} blocks), and {@code BlockState.onPlace}.
+     */
+    static final int BLOCK_PLACE_ROLLBACK_FLAGS = Block.UPDATE_CLIENTS | Block.UPDATE_SKIP_ALL_SIDEEFFECTS;
+
+    /** Upper bound on distinct block positions recorded during one {@code BlockItem.place} call. */
+    private static final int MAX_BLOCK_PLACE_CAPTURE_ENTRIES = 4096;
+
+    /**
+     * Count of active server-thread {@link BlockPlaceScope} instances currently capturing
+     * {@code LevelChunk.setBlockState} writes. Keeps {@link #onBeforeLevelChunkSetBlock} a single
+     * volatile load outside active {@code BlockItem.place} calls.
+     */
+    private static final AtomicInteger ACTIVE_PLACE_CAPTURES = new AtomicInteger();
+
+    private static final ThreadLocal<BlockPlaceScopeStack> PLACE_SCOPES =
+        ThreadLocal.withInitial(BlockPlaceScopeStack::new);
+
+    private static final class BlockPlaceEntry {
+        final BlockPos pos;
+        final BlockState prevState;
+        BlockState postState;
+
+        BlockPlaceEntry(BlockPos pos, BlockState prevState) {
+            this.pos = pos;
+            this.prevState = prevState;
+        }
+    }
+
+    private static final class BlockPlaceScope {
+        final BlockPlaceScope prev;
+        final int depth;
+        final Mc264Adapter adapter;
+        final ServerLevel level;
+        final BlockPos pos;
+        final LinkedHashMap<BlockPos, BlockPlaceEntry> entries = new LinkedHashMap<>();
+        boolean capturing;
+        boolean cancelled;
+        boolean rolledBack;
+        long actorId;
+
+        BlockPlaceScope(
+            BlockPlaceScope prev,
+            int depth,
+            Mc264Adapter adapter,
+            ServerLevel level,
+            BlockPos pos
+        ) {
+            this.prev = prev;
+            this.depth = depth;
+            this.adapter = adapter;
+            this.level = level;
+            this.pos = pos;
+            this.capturing = true;
+        }
+
+        void recordBefore(BlockPos rawPos, BlockState prevState) {
+            if (rawPos == null || prevState == null || entries.size() >= MAX_BLOCK_PLACE_CAPTURE_ENTRIES) {
+                return;
+            }
+            if (!entries.containsKey(rawPos)) {
+                BlockPos imm = rawPos.immutable();
+                entries.put(imm, new BlockPlaceEntry(imm, prevState));
+            }
+        }
+
+        void stopCapturing() {
+            if (capturing) {
+                capturing = false;
+                ACTIVE_PLACE_CAPTURES.decrementAndGet();
+            }
+        }
+    }
+
+    private static final class BlockPlaceScopeStack {
+        int depth;
+        BlockPlaceScope top;
+    }
+
+    private static void popPlaceScope(BlockPlaceScopeStack stack) {
+        BlockPlaceScope scope = stack.top;
+        if (scope != null) {
+            scope.stopCapturing();
+            stack.top = scope.prev;
+        }
+    }
+
+    private static void clearCurrentThreadBlockItemPlaceScopes() {
+        BlockPlaceScopeStack stack = PLACE_SCOPES.get();
+        while (stack.top != null) {
+            popPlaceScope(stack);
+        }
+        stack.depth = 0;
+    }
+
+    /** Returns {@code true} while the current thread is capturing a {@code BlockItem.place} mutation. */
+    static boolean isCapturingBlockItemPlace() {
+        if (ACTIVE_PLACE_CAPTURES.get() == 0) {
+            return false;
+        }
+        BlockPlaceScope top = PLACE_SCOPES.get().top;
+        return top != null && top.capturing;
+    }
+
+    /** Head hook on {@code BlockItem.place(BlockPlaceContext)} paired 1:1 with {@link #onExitBlockItemPlace()}. */
+    public static void onEnterBlockItemPlace() {
+        PLACE_SCOPES.get().depth++;
+    }
+
+    /** Exit ({@code finally}) hook on {@code BlockItem.place(BlockPlaceContext)} closing any scope at this depth. */
+    public static void onExitBlockItemPlace() {
+        BlockPlaceScopeStack stack = PLACE_SCOPES.get();
+        int d = stack.depth;
+        if (d <= 0) {
+            return;
+        }
+        while (stack.top != null && stack.top.depth >= d) {
+            popPlaceScope(stack);
+        }
+        stack.depth = d - 1;
+    }
+
+    /**
+     * Hook right before {@code BlockItem.placeBlock(BlockPlaceContext, BlockState)} inside
+     * {@code BlockItem.place}. Opens a rollback snapshot scope on the server thread when
+     * {@link HostAbi#HOOK_BLOCK_PLACE} is active and dispatch is synchronous (not inside a host
+     * call or native dispatch, where {@link HostCoreRuntime#onBlockEvent} defers or skips).
+     */
+    public static void onBeforeBlockItemPlaceBlock(
+        BlockItem item,
+        BlockPlaceContext placeCtx,
+        BlockState placementState
+    ) {
+        Mc264Adapter ad = active;
+        if (ad == null || placeCtx == null || placementState == null) {
+            return;
+        }
+        HostCoreRuntime rt = ad.runtime;
+        if ((rt.activeHooksMask() & HostAbi.HOOK_BLOCK_PLACE) == 0L
+            || rt.isInHostCall()
+            || rt.isInNativeDispatch()) {
+            return;
+        }
+        if (!(placeCtx.getLevel() instanceof ServerLevel sl) || !isOnServerThread(sl)) {
+            return;
+        }
+        BlockPos rawPos = placeCtx.getClickedPos();
+        if (rawPos == null || !sl.isInValidBounds(rawPos)) {
+            return;
+        }
+        BlockPlaceScopeStack stack = PLACE_SCOPES.get();
+        if (stack.depth <= 0) {
+            return;
+        }
+        BlockPos pos = rawPos.immutable();
+        BlockPlaceScope scope = new BlockPlaceScope(stack.top, stack.depth, ad, sl, pos);
+        scope.recordBefore(pos, sl.getBlockState(pos));
+        Block blk = placementState.getBlock();
+        if (item instanceof DoubleHighBlockItem
+            || item instanceof Mc264ItemProps.DoubleHighMarrowBlockItem
+            || blk instanceof DoorBlock
+            || blk instanceof DoublePlantBlock
+            || blk instanceof MossyCarpetBlock) {
+            BlockPos above = pos.above();
+            if (sl.isInValidBounds(above)) {
+                scope.recordBefore(above, sl.getBlockState(above));
+            }
+        } else if (blk instanceof AbstractBedBlock && placementState.hasProperty(AbstractBedBlock.FACING)) {
+            BlockPos head = pos.relative(placementState.getValue(AbstractBedBlock.FACING));
+            if (sl.isInValidBounds(head)) {
+                scope.recordBefore(head, sl.getBlockState(head));
+            }
+        }
+        stack.top = scope;
+        ACTIVE_PLACE_CAPTURES.incrementAndGet();
+    }
+
+    /**
+     * Hook right before {@code LevelChunkSection.setBlockState} inside
+     * {@code LevelChunk.setBlockState}. Records the original state of every block mutated during
+     * an active {@code BlockItem.place} (companion halves, replaced tall-plant halves, and
+     * neighbor shape updates such as double chests, fences, walls, stairs, and snowy grass).
+     */
+    public static void onBeforeLevelChunkSetBlock(LevelChunk chunk, BlockPos pos, BlockState newState) {
+        if (ACTIVE_PLACE_CAPTURES.get() == 0) {
+            return;
+        }
+        if (chunk == null || pos == null || newState == null || chunk.isEmpty()) {
+            return;
+        }
+        BlockPlaceScope scope = PLACE_SCOPES.get().top;
+        if (scope == null || !scope.capturing || chunk.getLevel() != scope.level) {
+            return;
+        }
+        BlockState prev = chunk.getBlockState(pos);
+        if (prev != newState) {
+            scope.recordBefore(pos, prev);
+        }
+    }
+
+    /**
+     * Stops capturing placement mutations and snapshots each captured position's post-placement
+     * state right before dispatching {@link HostAbi#EV_BLOCK_PLACE}, so {@code WorldWrite.set_block}
+     * commands executed by the hook are neither captured nor overwritten on rollback.
+     */
+    static void freezeBlockItemPlaceCapture(Level level, BlockPos pos) {
+        if (ACTIVE_PLACE_CAPTURES.get() == 0 || level == null || pos == null) {
+            return;
+        }
+        BlockPlaceScopeStack stack = PLACE_SCOPES.get();
+        BlockPlaceScope scope = stack.top;
+        if (scope == null || !scope.capturing || scope.depth != stack.depth
+            || scope.level != level || !scope.pos.equals(pos)) {
+            return;
+        }
+        scope.stopCapturing();
+        for (BlockPlaceEntry entry : scope.entries.values()) {
+            entry.postState = scope.level.getBlockState(entry.pos);
+        }
+    }
+
+    /**
+     * Marks the innermost {@code BlockItem.place} scope matching {@code (level, pos)} as cancelled.
+     * Returns {@code true} when a matching scope was marked.
+     */
+    static boolean markBlockItemPlaceCancelled(Level level, BlockPos pos, long actorId) {
+        if (level == null || pos == null) {
+            return false;
+        }
+        BlockPlaceScopeStack stack = PLACE_SCOPES.get();
+        BlockPlaceScope scope = stack.top;
+        if (scope == null || scope.depth != stack.depth
+            || scope.level != level || !scope.pos.equals(pos)) {
+            return false;
+        }
+        scope.cancelled = true;
+        scope.actorId = actorId;
+        return true;
+    }
+
+    /**
+     * Returns {@code true} when the active {@code BlockItem.place} frame on the current thread was
+     * cancelled by {@link HostAbi#HOOK_BLOCK_PLACE}, causing {@code BlockItem.place} to return
+     * {@link InteractionResult#FAIL} before criteria, sound, game event, and {@code ItemStack.consume}.
+     */
+    public static boolean isCurrentBlockItemPlaceCancelled() {
+        BlockPlaceScopeStack stack = PLACE_SCOPES.get();
+        BlockPlaceScope scope = stack.top;
+        return scope != null && scope.depth == stack.depth && scope.cancelled;
+    }
+
+    /**
+     * Vanilla blocks whose {@code setPlacedBy} has irreversible non-block side effects (opening a
+     * sign editor, spawning a Wither, or playing a placement sound) without adding a companion
+     * block state that {@code on_block_place} needs to inspect.
+     */
+    private static boolean shouldDeferVanillaSetPlacedBy(Block block) {
+        return block instanceof SignBlock
+            || block instanceof WitherSkullBlock
+            || block instanceof WitherWallSkullBlock
+            || block instanceof DriedGhastBlock;
+    }
+
+    private static void rollbackIfCurrentBlockItemPlaceCancelled(
+        ServerLevel sl,
+        BlockPos pos,
+        LivingEntity placer,
+        BlockPlaceContext ctx
+    ) {
+        BlockPlaceScopeStack stack = PLACE_SCOPES.get();
+        BlockPlaceScope scope = stack.top;
+        if (scope == null || scope.depth != stack.depth || !scope.cancelled || scope.rolledBack
+            || scope.level != sl || !scope.pos.equals(pos)) {
+            return;
+        }
+        scope.rolledBack = true;
+        scope.stopCapturing();
+        Mc264Adapter ad = scope.adapter;
+        HostCoreRuntime rt = ad.runtime;
+        int dim = dimensionId(sl);
+        ArrayList<BlockPlaceEntry> list = new ArrayList<>(scope.entries.values());
+        boolean anyRestored = false;
+        rt.enterBlockPlaceRollback();
+        try {
+            for (int i = list.size() - 1; i >= 0; i--) {
+                BlockPlaceEntry entry = list.get(i);
+                BlockPos ep = entry.pos;
+                BlockState prev = entry.prevState;
+                BlockState cur = sl.getBlockState(ep);
+                if (cur == prev) {
+                    continue;
+                }
+                if (entry.postState != null && cur != entry.postState) {
+                    // Preserve explicit block writes performed by the hook itself.
+                    continue;
+                }
+                if (cur.getBlock() instanceof MarrowBlockBases.MarrowBlockRef && !prev.is(cur.getBlock())) {
+                    if (cur.getBlock() instanceof MarrowBlock mb) {
+                        mb.clearHostStateOnRollback(sl, ep);
+                    } else {
+                        Mc264CollisionPolicy.clearPos(sl, dim, ep);
+                    }
+                }
+                if (sl.setBlock(ep, prev, BLOCK_PLACE_ROLLBACK_FLAGS)) {
+                    anyRestored = true;
+                    if (prev.getBlock() instanceof MarrowBlock && rt.isWorldReadActive()) {
+                        rt.publishRedstoneSignalIfChanged(
+                            dim, ep.getX(), ep.getY(), ep.getZ(), sl.getBestOwnOrNeighbourSignal(ep)
+                        );
+                    }
+                    markServerSectionDirty(sl, ep);
+                }
+            }
+        } finally {
+            rt.exitBlockPlaceRollback();
+        }
+        long pos64 = WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ());
+        rt.releaseCancelledBlockPlace(scope.actorId, dim, pos64);
+        if (anyRestored && rt.isWorldReadActive() && !rt.isInHostCall() && !rt.isInNativeDispatch()) {
+            ad.flushMirrorBeforeBlockEvent(HostAbi.EV_BLOCK_PLACE, dim, pos64);
+        }
+        if (placer instanceof ServerPlayer sp && sp.connection != null) {
+            for (int i = 0; i < list.size(); i++) {
+                BlockPos ep = list.get(i).pos;
+                sp.connection.send(new ClientboundBlockUpdatePacket(ep, sl.getBlockState(ep)));
+            }
+            if (ctx != null && ctx.getClickedPos() != null && !scope.entries.containsKey(ctx.getClickedPos())) {
+                BlockPos clicked = ctx.getClickedPos();
+                sp.connection.send(new ClientboundBlockUpdatePacket(clicked, sl.getBlockState(clicked)));
+            }
+            if (sp.inventoryMenu != null) {
+                sp.inventoryMenu.sendAllDataToRemote();
+            }
+            if (sp.containerMenu != null && sp.containerMenu != sp.inventoryMenu) {
+                sp.containerMenu.sendAllDataToRemote();
+            }
+        }
+    }
+
+    /**
      * Redirect hook on {@code Block.setPlacedBy} inside {@code BlockItem.place(BlockPlaceContext)}.
      * Invokes {@code block.setPlacedBy} first so {@link MarrowBlock} and {@link MarrowBlockBases}
      * fire their own {@link HostAbi#EV_BLOCK_PLACE} (with {@code wireDefId >= 1}) and companion
-     * halves are placed, then dispatches {@link HostAbi#HOOK_BLOCK_PLACE} for vanilla blocks on the
-     * server thread (zero-tax gated on {@code activeHooksMask() & HOOK_BLOCK_PLACE}). Runs after
-     * {@code updateBlockStateFromTag} and {@code updateBlockEntityComponents} and before
+     * halves are placed (deferring only vanilla {@code setPlacedBy} overrides with irreversible
+     * non-block side effects), then dispatches {@link HostAbi#HOOK_BLOCK_PLACE} for vanilla blocks
+     * on the server thread (zero-tax gated on {@code activeHooksMask() & HOOK_BLOCK_PLACE}). Runs
+     * after {@code updateBlockStateFromTag} and {@code updateBlockEntityComponents} and before
      * {@code ItemStack.consume}, keeping {@code defId == 0} in {@link WorldEventGate} while
-     * passing the explicit {@code blockHash} and numeric {@code Block.getId(state)}.
+     * passing the explicit {@code blockHash} and numeric {@code Block.getId(state)}. When a hook
+     * sets {@link HostAbi#OUT_CANCEL_EVENT}, restores captured block states and resyncs the client.
      */
     public static void onBlockItemSetPlacedBy(
         Block block,
@@ -15569,20 +15923,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ItemStack stack,
         BlockPlaceContext ctx
     ) {
-        block.setPlacedBy(level, pos, state, placer, stack);
-        if (!(level instanceof ServerLevel sl) || pos == null || state == null || state.isAir()) {
+        if (block instanceof MarrowBlockBases.MarrowBlockRef) {
+            block.setPlacedBy(level, pos, state, placer, stack);
+            if (level instanceof ServerLevel sl && pos != null) {
+                rollbackIfCurrentBlockItemPlaceCancelled(sl, pos, placer, ctx);
+            }
             return;
         }
         Mc264Adapter ad = active;
-        if (ad == null || (ad.runtime.activeHooksMask() & HostAbi.HOOK_BLOCK_PLACE) == 0L) {
+        if (!(level instanceof ServerLevel sl) || pos == null || state == null || state.isAir()
+            || ad == null || (ad.runtime.activeHooksMask() & HostAbi.HOOK_BLOCK_PLACE) == 0L
+            || !isOnServerThread(sl)) {
+            block.setPlacedBy(level, pos, state, placer, stack);
             return;
         }
-        if (block instanceof MarrowBlockBases.MarrowBlockRef) {
-            return;
+        boolean defer = shouldDeferVanillaSetPlacedBy(block);
+        if (!defer) {
+            block.setPlacedBy(level, pos, state, placer, stack);
         }
-        if (!isOnServerThread(sl)) {
-            return;
-        }
+        freezeBlockItemPlaceCapture(sl, pos);
         Identifier blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock());
         long blockHash = blockId != null ? Xxh64.hash(blockId.toString()) : 0L;
         int stateId = Block.getId(state);
@@ -15591,11 +15950,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             : MarrowBlock.resolveStateFacing(state);
         int handOrdinal = (ctx != null && ctx.getHand() != null) ? ctx.getHand().ordinal() : 0;
         int flags = (placer instanceof Player p && p.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
-        ad.runtime.onBlockEvent(
+        long actorId = placer != null ? placer.getId() : 0L;
+        int rc = ad.runtime.onBlockEvent(
             false,
             false,
             HostAbi.EV_BLOCK_PLACE,
-            placer != null ? placer.getId() : 0L,
+            actorId,
             dimensionId(sl),
             pos.getX(), pos.getY(), pos.getZ(),
             face,
@@ -15607,6 +15967,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             blockHash,
             stateId > 0 ? stateId : 0
         );
+        if (HostCoreRuntime.isEventCancelled(rc) && markBlockItemPlaceCancelled(sl, pos, actorId)) {
+            rollbackIfCurrentBlockItemPlaceCancelled(sl, pos, placer, ctx);
+            return;
+        }
+        if (defer && sl.getBlockState(pos).is(block)) {
+            block.setPlacedBy(level, pos, state, placer, stack);
+        }
     }
 
     /**

@@ -122,6 +122,7 @@ public final class HostCoreRuntimeTest {
             testIssue944WorldSaveAndServerStopDrainModLogs(tmp);
             testIssue948BlockEventMirrorFlushAndIngestLock(tmp);
             testIssue960RedstoneMirrorDedupCoalesceAndDefer(tmp);
+            testIssue954BlockPlaceCancelRollbackAndDedup(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -16171,6 +16172,163 @@ public final class HostCoreRuntimeTest {
             } finally {
                 rt.shutdown();
             }
+        }
+    }
+
+    private static void testIssue954BlockPlaceCancelRollbackAndDedup(Path tmp) throws Exception {
+        // 1. isEventCancelled accepts only positive outFlags carrying OUT_CANCEL_EVENT.
+        check(!HostCoreRuntime.isEventCancelled(0), "i954: 0 is not cancelled");
+        check(!HostCoreRuntime.isEventCancelled(HostAbi.OUT_CANCEL_INTERACT), "i954: OUT_CANCEL_INTERACT alone is not cancelled");
+        check(!HostCoreRuntime.isEventCancelled(HostAbi.OUT_SUPPRESS_VANILLA_DROPS), "i954: SUPPRESS_DROPS is not cancelled");
+        check(!HostCoreRuntime.isEventCancelled(-1), "i954: negative trap -1 is not cancelled");
+        check(!HostCoreRuntime.isEventCancelled(-3), "i954: negative trap -3 is not cancelled");
+        check(!HostCoreRuntime.isEventCancelled(Integer.MIN_VALUE), "i954: MIN_VALUE is not cancelled");
+        check(!HostCoreRuntime.isEventCancelled(Integer.MIN_VALUE | HostAbi.OUT_CANCEL_EVENT),
+            "i954: negative value with bit 0 is not cancelled");
+        check(HostCoreRuntime.isEventCancelled(HostAbi.OUT_CANCEL_EVENT), "i954: OUT_CANCEL_EVENT is cancelled");
+        check(HostCoreRuntime.isEventCancelled(HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_DIRTY_CHUNKS),
+            "i954: combined OUT_CANCEL_EVENT is cancelled");
+
+        Path gd = Files.createDirectories(tmp.resolve("i954-place-cancel"));
+        MockBackend be = new MockBackend();
+        be.hooksMask = HostAbi.HOOK_BLOCK_PLACE | HostAbi.HOOK_BLOCK_BREAK | HostAbi.HOOK_SERVER_TICK;
+        HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(rt.init(0L), "i954: init");
+            OffHeapRegion frame = rt.hostFrame();
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, be.hooksMask);
+            rt.syncHooksMask();
+            rt.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
+                @Override public int resolveDefId(Object obj) { return "vanilla".equals(obj) ? 0 : 7; }
+                @Override public int resolveStateMeta(Object obj) { return "vanilla".equals(obj) ? 0 : 3; }
+            });
+
+            final int[] placeCalls = new int[1];
+            final int[] breakCalls = new int[1];
+            final int[] seenInteractFlags = new int[1];
+            final int[] placeRc = { HostAbi.OUT_CANCEL_EVENT };
+            be.onDispatchHook = (fa, hb) -> {
+                if (hb == HostAbi.HOOK_BLOCK_PLACE) {
+                    placeCalls[0]++;
+                    seenInteractFlags[0] = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+                    return placeRc[0];
+                }
+                if (hb == HostAbi.HOOK_BLOCK_BREAK) {
+                    breakCalls[0]++;
+                    return 0;
+                }
+                return 0;
+            };
+
+            // 2. Vanilla and mod EV_BLOCK_PLACE propagate OUT_CANCEL_EVENT and strip EV_FLAG_COMMITTED.
+            long cobbleHash = Xxh64.hash("minecraft:cobblestone");
+            long vPos = WorldEventGate.packBlockPos(10, 64, 10);
+            int rcV1 = rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 42L, 0, 10, 64, 10, 1,
+                "vanilla", 0, false, null, WorldEventGate.EV_FLAG_CREATIVE | WorldEventGate.EV_FLAG_COMMITTED,
+                cobbleHash, 14);
+            check(HostCoreRuntime.isEventCancelled(rcV1), "i954: vanilla EV_BLOCK_PLACE returns OUT_CANCEL_EVENT");
+            checkEq(1, placeCalls[0], "i954: vanilla PLACE dispatched once");
+            checkEq(WorldEventGate.EV_FLAG_CREATIVE, seenInteractFlags[0],
+                "i954: EV_FLAG_COMMITTED remains stripped on EV_BLOCK_PLACE");
+
+            // 3. Same-tick duplicate is deduped until releaseCancelledBlockPlace frees the slot.
+            int rcVDup = rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 42L, 0, 10, 64, 10, 1,
+                "vanilla", 1, false, null, 0, cobbleHash, 14);
+            checkEq(0, rcVDup, "i954: same-tick duplicate deduped before release");
+            checkEq(1, placeCalls[0], "i954: duplicate did not dispatch");
+            check(!rt.releaseCancelledBlockPlace(99L, 0, vPos), "i954: wrong player does not release");
+            check(!rt.releaseCancelledBlockPlace(42L, -1, vPos), "i954: wrong dim does not release");
+            check(!rt.releaseCancelledBlockPlace(42L, 0, WorldEventGate.packBlockPos(11, 64, 10)),
+                "i954: wrong pos does not release");
+            check(rt.releaseCancelledBlockPlace(42L, 0, vPos), "i954: matching vanilla slot released");
+            check(!rt.releaseCancelledBlockPlace(42L, 0, vPos), "i954: second release returns false");
+
+            int rcV2 = rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 42L, 0, 10, 64, 10, 1,
+                "vanilla", 1, false, null, 0, cobbleHash, 14);
+            check(HostCoreRuntime.isEventCancelled(rcV2), "i954: same-tick retry after release is vetoed again");
+            checkEq(2, placeCalls[0], "i954: retry dispatched");
+
+            long mPos = WorldEventGate.packBlockPos(12, 64, 10);
+            int rcM1 = rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 42L, 0, 12, 64, 10, 1,
+                "modblk", 0, false, null, 0);
+            check(HostCoreRuntime.isEventCancelled(rcM1), "i954: mod EV_BLOCK_PLACE returns OUT_CANCEL_EVENT");
+            check(rt.releaseCancelledBlockPlace(42L, 0, mPos), "i954: matching mod slot released");
+            int rcM2 = rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 42L, 0, 12, 64, 10, 1,
+                "modblk", 0, false, null, 0);
+            check(HostCoreRuntime.isEventCancelled(rcM2), "i954: mod same-tick retry vetoed again");
+            checkEq(4, placeCalls[0], "i954: mod retry dispatched");
+
+            // Drain serverEvent ring before checking rollback suppression.
+            byte[] evBuf = new byte[64];
+            while (rt.rings().serverEvent.tryPop(evBuf, 0, evBuf.length) > 0) {
+                // drained
+            }
+
+            // 4. Rollback scope suppresses passive EV_BLOCK_BREAK on both overloads, supports nesting,
+            //    does not suppress active EV_BLOCK_BREAK, and resets on tick boundary.
+            check(!rt.isInBlockPlaceRollback(), "i954: initially not in rollback");
+            rt.exitBlockPlaceRollback(); // no-op when inactive
+            check(!rt.isInBlockPlaceRollback(), "i954: extra exit stays inactive");
+            rt.enterBlockPlaceRollback();
+            rt.enterBlockPlaceRollback();
+            check(rt.isInBlockPlaceRollback(), "i954: nested rollback active");
+            checkEq(0, rt.onBlockEvent(false, true, HostAbi.EV_BLOCK_BREAK, 0L, 0, 10, 64, 10, 0,
+                "modblk", 0, false, null), "i954: passive break (obj overload) suppressed");
+            checkEq(0, rt.onBlockEvent(false, true, HostAbi.EV_BLOCK_BREAK, 0L, 0, 10, 64, 10, 0,
+                "vanilla", 0, false, null, WorldEventGate.EV_FLAG_COMMITTED, cobbleHash),
+                "i954: passive vanilla BE break suppressed");
+            checkEq(0, rt.onBlockEvent(false, true, HostAbi.EV_BLOCK_BREAK, 0L, 0,
+                WorldEventGate.packBlockPos(13, 64, 10), 0, 7, 3, 0, false, null),
+                "i954: passive break (defId overload) suppressed");
+            checkEq(0, breakCalls[0], "i954: no HOOK_BLOCK_BREAK dispatched during rollback");
+            check(rt.rings().serverEvent.peekLength() < 0, "i954: no passive EV_BLOCK_BREAK pushed to ring");
+
+            // Active (non-passive) break is unaffected.
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 42L, 0, 14, 64, 10, 0,
+                "modblk", 0, false, null);
+            checkEq(1, breakCalls[0], "i954: active EV_BLOCK_BREAK still dispatches");
+
+            rt.exitBlockPlaceRollback();
+            check(rt.isInBlockPlaceRollback(), "i954: still in outer rollback after 1 exit");
+            rt.exitBlockPlaceRollback();
+            check(!rt.isInBlockPlaceRollback(), "i954: exited outer rollback");
+
+            rt.onBlockEvent(false, true, HostAbi.EV_BLOCK_BREAK, 0L, 0, 15, 64, 10, 0,
+                "modblk", 0, false, null);
+            checkEq(2, breakCalls[0], "i954: passive EV_BLOCK_BREAK resumes after rollback");
+
+            rt.enterBlockPlaceRollback();
+            rt.onServerTick(new Object());
+            check(!rt.isInBlockPlaceRollback(), "i954: onServerTick resets stale rollback depth");
+
+            // 5. Inside isInHostCall(): EV_BLOCK_PLACE defers and returns 0; passive EV_BLOCK_BREAK
+            //    during rollback is dropped immediately rather than deferred.
+            int placesBeforeHc = placeCalls[0];
+            int breaksBeforeHc = breakCalls[0];
+            rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                check(rt.isInHostCall(), "i954: inside host call");
+                int defRc = rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 42L, 0, 20, 64, 10, 1,
+                    "vanilla", 0, false, null, 0, cobbleHash, 14);
+                checkEq(0, defRc, "i954: deferred EV_BLOCK_PLACE returns 0");
+                check(!HostCoreRuntime.isEventCancelled(defRc), "i954: deferred EV_BLOCK_PLACE is not cancelled");
+                rt.enterBlockPlaceRollback();
+                try {
+                    checkEq(0, rt.onBlockEvent(false, true, HostAbi.EV_BLOCK_BREAK, 0L, 0, 20, 64, 10, 0,
+                        "modblk", 0, false, null), "i954: rollback passive break dropped inside host call");
+                } finally {
+                    rt.exitBlockPlaceRollback();
+                }
+                return 0;
+            });
+            checkEq(0, be.boundSyncHandler.onHostSyncCall(
+                HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, new byte[0], 0, new byte[16], 16),
+                "i954: host call returned 0");
+            checkEq(placesBeforeHc, placeCalls[0], "i954: EV_BLOCK_PLACE not dispatched during host call");
+            rt.onServerTick(new Object());
+            checkEq(placesBeforeHc + 1, placeCalls[0], "i954: deferred EV_BLOCK_PLACE drained after host call");
+            checkEq(breaksBeforeHc, breakCalls[0], "i954: rollback passive break was not deferred");
+        } finally {
+            rt.shutdown();
         }
     }
 

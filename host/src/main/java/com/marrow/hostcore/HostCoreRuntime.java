@@ -1918,6 +1918,7 @@ public final class HostCoreRuntime {
             return new DestroyDropGuard();
         }
     };
+    private final ThreadLocal<int[]> blockPlaceRollbackDepth = ThreadLocal.withInitial(() -> new int[1]);
     private volatile boolean modernPatchBridgeBound;
     private volatile ComponentInternBridge.StackSerializer<?> componentSerializer;
 
@@ -7005,6 +7006,9 @@ public final class HostCoreRuntime {
         Object heldStack,
         int extraFlags
     ) {
+        if (!isClientSide && fromPassiveRemoval && eventKind == HostAbi.EV_BLOCK_BREAK && isInBlockPlaceRollback()) {
+            return 0;
+        }
         if (!isClientSide && isInHostCall()) {
             final long explicitHash = pendingBlockEventHash.get()[0];
             final int explicitStateId = pendingBlockEventStateId.get()[0];
@@ -7145,6 +7149,9 @@ public final class HostCoreRuntime {
         Object heldStack,
         int extraFlags
     ) {
+        if (!isClientSide && fromPassiveRemoval && eventKind == HostAbi.EV_BLOCK_BREAK && isInBlockPlaceRollback()) {
+            return 0;
+        }
         return worldEventGate.fireWithDefId(
             blockEventSink,
             isClientSide,
@@ -7641,6 +7648,7 @@ public final class HostCoreRuntime {
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
         destroyDropGuard.remove();
+        blockPlaceRollbackDepth.remove();
         clearAllHandledItemUseOn();
         activeServerCommandActor.remove();
         deferredPostDispatch.get().clear();
@@ -15209,7 +15217,7 @@ public final class HostCoreRuntime {
         }
     }
 
-    /** Clears all scoped block-destroy guards on the current thread at a tick or world boundary. */
+    /** Clears all scoped block-destroy and block-place rollback guards on the current thread at a tick or world boundary. */
     public void resetPlayerDestroyScopesOnTick() {
         DestroyDropGuard g = destroyDropGuard.get();
         if (g.depth > 0) {
@@ -15218,6 +15226,47 @@ public final class HostCoreRuntime {
             g.depth = 0;
         }
         g.overflowDepth = 0;
+        blockPlaceRollbackDepth.get()[0] = 0;
+    }
+
+    /**
+     * Returns {@code true} when {@code outFlags} is a non-error dispatch result carrying
+     * {@link HostAbi#OUT_CANCEL_EVENT}. Negative values are native error/trap codes and never
+     * count as a cancellation.
+     */
+    public static boolean isEventCancelled(int outFlags) {
+        return outFlags > 0 && (outFlags & HostAbi.OUT_CANCEL_EVENT) != 0;
+    }
+
+    /**
+     * Enters a thread-local scope suppressing spurious passive {@link HostAbi#EV_BLOCK_BREAK}
+     * notifications while restoring blocks for a cancelled {@link HostAbi#EV_BLOCK_PLACE}.
+     * Always pair with {@link #exitBlockPlaceRollback()} in a {@code finally} block.
+     */
+    public void enterBlockPlaceRollback() {
+        blockPlaceRollbackDepth.get()[0]++;
+    }
+
+    /** Exits the innermost thread-local block-place rollback scope (no-op when inactive). */
+    public void exitBlockPlaceRollback() {
+        int[] d = blockPlaceRollbackDepth.get();
+        if (d[0] > 0) {
+            d[0]--;
+        }
+    }
+
+    /** Returns {@code true} while the current thread is rolling back a cancelled block placement. */
+    public boolean isInBlockPlaceRollback() {
+        return blockPlaceRollbackDepth.get()[0] > 0;
+    }
+
+    /**
+     * Releases the current tick's {@link WorldEventGate} dedup slot for a cancelled and
+     * rolled-back {@link HostAbi#EV_BLOCK_PLACE} so a same-tick retry at the same position is
+     * dispatched again instead of bypassing {@link HostAbi#HOOK_BLOCK_PLACE}.
+     */
+    public boolean releaseCancelledBlockPlace(long playerEntityId, int dimId, long blockPos64) {
+        return worldEventGate.releaseBlockPlaceDedup(serverTickCount, playerEntityId, dimId, blockPos64);
     }
     private static final int USE_ON_SLOT_OFFHAND_USE_ON = 2;
     private static final int USE_ON_SLOT_OFFHAND_USE_ITEM = 3;

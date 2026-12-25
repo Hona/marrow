@@ -3304,6 +3304,58 @@ public final class Mc264HooksTest {
                         "com/marrow/mc264/Mc264Adapter.markServerSectionDirty",
                         "com/marrow/hostcore/HostCoreRuntime.onBlockEvent"),
                     "Mc264BlockOps.onBeforeRemoveBlockEntity marks server section dirty before onBlockEvent (#948)");
+                check(methodInvokes(blockOpsBytes, "onBeforeRemoveBlockEntity",
+                        "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;)V")
+                        .contains("com/marrow/hostcore/HostCoreRuntime.isInBlockPlaceRollback"),
+                    "Mc264BlockOps.onBeforeRemoveBlockEntity skips rollback removals (#954)");
+            }
+            // #954: Mc264Adapter, MarrowBlock, and MarrowBlockBases wire block-place cancel rollback.
+            ClassModel adm = ClassFile.of().parse(adapterBytes);
+            boolean hasIsCancelled = adm.methods().stream().anyMatch(mm ->
+                "isCurrentBlockItemPlaceCancelled".equals(mm.methodName().stringValue())
+                    && "()Z".equals(mm.methodType().stringValue())
+                    && mm.flags().has(java.lang.reflect.AccessFlag.PUBLIC)
+                    && mm.flags().has(java.lang.reflect.AccessFlag.STATIC));
+            check(hasIsCancelled, "Mc264Adapter exposes public static isCurrentBlockItemPlaceCancelled()Z (#954)");
+            Set<String> rbInv = methodInvokes(adapterBytes, "rollbackIfCurrentBlockItemPlaceCancelled",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/context/BlockPlaceContext;)V");
+            check(rbInv.contains("com/marrow/hostcore/HostCoreRuntime.enterBlockPlaceRollback")
+                    && rbInv.contains("com/marrow/hostcore/HostCoreRuntime.exitBlockPlaceRollback")
+                    && rbInv.contains("com/marrow/mc264/Mc264Adapter.markServerSectionDirty")
+                    && rbInv.contains("com/marrow/hostcore/HostCoreRuntime.releaseCancelledBlockPlace")
+                    && rbInv.contains("com/marrow/mc264/Mc264Adapter.flushMirrorBeforeBlockEvent")
+                    && rbInv.contains("net/minecraft/network/protocol/game/ClientboundBlockUpdatePacket.<init>")
+                    && rbInv.contains("net/minecraft/world/inventory/InventoryMenu.sendAllDataToRemote"),
+                "Mc264Adapter.rollbackIfCurrentBlockItemPlaceCancelled restores, syncs mirror, releases dedup, and resyncs client (#954)");
+            if (Files.isRegularFile(blockClass)) {
+                byte[] blockBytes = Files.readAllBytes(blockClass);
+                String spbDesc = "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;)V";
+                check(invokesBefore(blockBytes, "setPlacedBy", spbDesc,
+                        "com/marrow/mc264/Mc264Adapter.freezeBlockItemPlaceCapture",
+                        "com/marrow/hostcore/HostCoreRuntime.onBlockEvent")
+                        && invokesBefore(blockBytes, "setPlacedBy", spbDesc,
+                            "com/marrow/hostcore/HostCoreRuntime.onBlockEvent",
+                            "com/marrow/mc264/Mc264Adapter.markBlockItemPlaceCancelled"),
+                    "MarrowBlock.setPlacedBy freezes capture before onBlockEvent and records cancel after (#954)");
+                check(methodInvokes(blockBytes, "affectNeighborsAfterRemoval",
+                        "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Z)V")
+                        .contains("com/marrow/hostcore/HostCoreRuntime.isInBlockPlaceRollback"),
+                    "MarrowBlock.affectNeighborsAfterRemoval guards EV_BLOCK_BREAK on rollback (#954)");
+            }
+            if (Files.isRegularFile(basesClass)) {
+                byte[] basesBytes = Files.readAllBytes(basesClass);
+                String fpDesc = "(Lcom/marrow/hostcore/HostCoreRuntime;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;)Z";
+                check(invokesBefore(basesBytes, "firePlaced", fpDesc,
+                        "com/marrow/mc264/Mc264Adapter.freezeBlockItemPlaceCapture",
+                        "com/marrow/hostcore/HostCoreRuntime.onBlockEvent")
+                        && invokesBefore(basesBytes, "firePlaced", fpDesc,
+                            "com/marrow/hostcore/HostCoreRuntime.onBlockEvent",
+                            "com/marrow/mc264/Mc264Adapter.markBlockItemPlaceCancelled"),
+                    "MarrowBlockBases.firePlaced freezes capture before onBlockEvent and records cancel after (#954)");
+                check(methodInvokes(basesBytes, "fireRemoved",
+                        "(Lcom/marrow/hostcore/HostCoreRuntime;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)V")
+                        .contains("com/marrow/hostcore/HostCoreRuntime.isInBlockPlaceRollback"),
+                    "MarrowBlockBases.fireRemoved guards EV_BLOCK_BREAK on rollback (#954)");
             }
         }
 
@@ -6972,6 +7024,318 @@ public final class Mc264HooksTest {
             label + " furnace slot 0 with null level fires hook safely without calling vanilla setChanged");
     }
 
+    private static void testRealBlockItemPlaceExecution(byte[] patchedBlockItem, String label) throws Exception {
+        String placeDesc = "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;";
+        java.lang.classfile.MethodModel realPlace = null;
+        for (java.lang.classfile.MethodModel mm : ClassFile.of().parse(patchedBlockItem).methods()) {
+            if ("place".equals(mm.methodName().stringValue()) && placeDesc.equals(mm.methodType().stringValue())) {
+                realPlace = mm;
+                break;
+            }
+        }
+        check(realPlace != null, label + " patched 26.4.1 BlockItem has place(BlockPlaceContext)");
+        final java.lang.classfile.MethodModel placeModel = realPlace;
+
+        int pub = ClassFile.ACC_PUBLIC;
+        int pubStat = pub | ClassFile.ACC_STATIC;
+        int pubIface = pub | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT;
+        ClassFile cf = ClassFile.of();
+        Map<String, byte[]> map = new java.util.HashMap<>();
+        java.util.function.BiConsumer<String, byte[]> put = (in, b) -> map.put(in.replace('/', '.'), b);
+
+        String iRes = "net/minecraft/world/InteractionResult";
+        String iFail = "net/minecraft/world/InteractionResult$Fail";
+        String iSucc = "net/minecraft/world/InteractionResult$Success";
+        String iFlags = "net/minecraft/world/flag/FeatureFlagSet";
+        String iBlock = "net/minecraft/world/level/block/Block";
+        String iState = "net/minecraft/world/level/block/state/BlockState";
+        String iSounds = "net/minecraft/world/level/block/sounds/BlockSoundSet";
+        String iPos = "net/minecraft/core/BlockPos";
+        String iHolder = "net/minecraft/core/Holder";
+        String iHolderRef = "net/minecraft/core/Holder$Reference";
+        String iSoundSrc = "net/minecraft/sounds/SoundSource";
+        String iReader = "net/minecraft/world/level/LevelReader";
+        String iLevel = "net/minecraft/world/level/Level";
+        String iEntity = "net/minecraft/world/entity/Entity";
+        String iLiving = "net/minecraft/world/entity/LivingEntity";
+        String iPlayer = "net/minecraft/world/entity/player/Player";
+        String iSrvPlayer = "net/minecraft/server/level/ServerPlayer";
+        String iItemInst = "net/minecraft/world/item/ItemInstance";
+        String iStack = "net/minecraft/world/item/ItemStack";
+        String iCtx = "net/minecraft/world/item/context/BlockPlaceContext";
+        String iTrig = "net/minecraft/advancements/triggers/ItemUsedOnLocationTrigger";
+        String iCrit = "net/minecraft/advancements/triggers/CriteriaTriggers";
+        String iGe = "net/minecraft/world/level/gameevent/GameEvent";
+        String iGeCtx = "net/minecraft/world/level/gameevent/GameEvent$Context";
+        String iBi = Mc264Hooks.CLS_BLOCK_ITEM;
+        String iAd = Mc264Hooks.ADAPTER;
+
+        ClassDesc cdObj = ConstantDescs.CD_Object;
+        ClassDesc cdRes = ClassDesc.ofInternalName(iRes);
+        ClassDesc cdFail = ClassDesc.ofInternalName(iFail);
+        ClassDesc cdSucc = ClassDesc.ofInternalName(iSucc);
+        ClassDesc cdFlags = ClassDesc.ofInternalName(iFlags);
+        ClassDesc cdBlock = ClassDesc.ofInternalName(iBlock);
+        ClassDesc cdState = ClassDesc.ofInternalName(iState);
+        ClassDesc cdSounds = ClassDesc.ofInternalName(iSounds);
+        ClassDesc cdPos = ClassDesc.ofInternalName(iPos);
+        ClassDesc cdHolder = ClassDesc.ofInternalName(iHolder);
+        ClassDesc cdHolderRef = ClassDesc.ofInternalName(iHolderRef);
+        ClassDesc cdSoundSrc = ClassDesc.ofInternalName(iSoundSrc);
+        ClassDesc cdReader = ClassDesc.ofInternalName(iReader);
+        ClassDesc cdLevel = ClassDesc.ofInternalName(iLevel);
+        ClassDesc cdEntity = ClassDesc.ofInternalName(iEntity);
+        ClassDesc cdLiving = ClassDesc.ofInternalName(iLiving);
+        ClassDesc cdPlayer = ClassDesc.ofInternalName(iPlayer);
+        ClassDesc cdSrvPlayer = ClassDesc.ofInternalName(iSrvPlayer);
+        ClassDesc cdItemInst = ClassDesc.ofInternalName(iItemInst);
+        ClassDesc cdStack = ClassDesc.ofInternalName(iStack);
+        ClassDesc cdCtx = ClassDesc.ofInternalName(iCtx);
+        ClassDesc cdTrig = ClassDesc.ofInternalName(iTrig);
+        ClassDesc cdCrit = ClassDesc.ofInternalName(iCrit);
+        ClassDesc cdGe = ClassDesc.ofInternalName(iGe);
+        ClassDesc cdGeCtx = ClassDesc.ofInternalName(iGeCtx);
+        ClassDesc cdBi = ClassDesc.ofInternalName(iBi);
+        ClassDesc cdAd = ClassDesc.ofInternalName(iAd);
+        MethodTypeDesc mtdVoid = MethodTypeDesc.of(ConstantDescs.CD_void);
+
+        put.accept(iRes, cf.build(cdRes, cb -> {
+            cb.withFlags(pubIface);
+            cb.withField("FAIL", cdFail, pubStat | ClassFile.ACC_FINAL);
+            cb.withField("SUCCESS", cdSucc, pubStat | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<clinit>", mtdVoid, ClassFile.ACC_STATIC, c -> c
+                .new_(cdFail).dup().invokespecial(cdFail, "<init>", mtdVoid).putstatic(cdRes, "FAIL", cdFail)
+                .new_(cdSucc).dup().invokespecial(cdSucc, "<init>", mtdVoid).putstatic(cdRes, "SUCCESS", cdSucc)
+                .return_());
+        }));
+        for (String[] pair : new String[][] { { iFail, iRes }, { iSucc, iRes }, { iHolderRef, iHolder } }) {
+            ClassDesc cd = ClassDesc.ofInternalName(pair[0]);
+            put.accept(pair[0], cf.build(cd, cb -> cb.withFlags(pub)
+                .withInterfaceSymbols(ClassDesc.ofInternalName(pair[1]))
+                .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_())));
+        }
+        for (String iface : new String[] { iHolder, iReader, iItemInst }) {
+            put.accept(iface, cf.build(ClassDesc.ofInternalName(iface), cb -> cb.withFlags(pubIface)));
+        }
+        for (String plain : new String[] { iFlags, iPos }) {
+            ClassDesc cd = ClassDesc.ofInternalName(plain);
+            put.accept(plain, cf.build(cd, cb -> cb.withFlags(pub)
+                .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_())));
+        }
+        put.accept(iSoundSrc, cf.build(cdSoundSrc, cb -> cb.withFlags(pub)
+            .withField("BLOCKS", cdSoundSrc, pubStat)
+            .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_())));
+        put.accept(iSounds, cf.build(cdSounds, cb -> cb.withFlags(pub)
+            .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_())
+            .withMethodBody("volume", MethodTypeDesc.of(ConstantDescs.CD_float), pub, c -> c.fconst_1().freturn())
+            .withMethodBody("pitch", MethodTypeDesc.of(ConstantDescs.CD_float), pub, c -> c.fconst_1().freturn())));
+        put.accept(iBlock, cf.build(cdBlock, cb -> cb.withFlags(pub)
+            .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_())
+            .withMethodBody("isEnabled", MethodTypeDesc.of(ConstantDescs.CD_boolean, cdFlags), pub, c -> c.iconst_1().ireturn())));
+        put.accept(iState, cf.build(cdState, cb -> cb.withFlags(pub)
+            .withField("block", cdBlock, pub)
+            .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_())
+            .withMethodBody("getBlock", MethodTypeDesc.of(cdBlock), pub, c -> c.aload(0).getfield(cdState, "block", cdBlock).areturn())
+            .withMethodBody("is", MethodTypeDesc.of(ConstantDescs.CD_boolean, cdObj), pub, c -> {
+                var eq = c.newLabel();
+                c.aload(0).getfield(cdState, "block", cdBlock).aload(1).if_acmpeq(eq).iconst_0().ireturn().labelBinding(eq).iconst_1().ireturn();
+            })
+            .withMethodBody("getSounds", MethodTypeDesc.of(cdSounds, cdReader), pub, c ->
+                c.new_(cdSounds).dup().invokespecial(cdSounds, "<init>", mtdVoid).areturn())));
+        String[][] chain = { { iEntity, "java/lang/Object" }, { iLiving, iEntity }, { iPlayer, iLiving }, { iSrvPlayer, iPlayer } };
+        for (String[] pair : chain) {
+            ClassDesc cd = ClassDesc.ofInternalName(pair[0]);
+            ClassDesc sup = ClassDesc.ofInternalName(pair[1]);
+            put.accept(pair[0], cf.build(cd, cb -> cb.withFlags(pub).withSuperclass(sup)
+                .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(sup, "<init>", mtdVoid).return_())));
+        }
+        put.accept(iStack, cf.build(cdStack, cb -> cb.withFlags(pub).withInterfaceSymbols(cdItemInst)
+            .withField("count", ConstantDescs.CD_int, pub)
+            .withField("consumes", ConstantDescs.CD_int, pub)
+            .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_())
+            .withMethodBody("consume", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int, cdLiving), pub, c -> c
+                .aload(0).dup().getfield(cdStack, "count", ConstantDescs.CD_int).iload(1).isub().putfield(cdStack, "count", ConstantDescs.CD_int)
+                .aload(0).dup().getfield(cdStack, "consumes", ConstantDescs.CD_int).iconst_1().iadd().putfield(cdStack, "consumes", ConstantDescs.CD_int)
+                .return_())));
+        put.accept(iGeCtx, cf.build(cdGeCtx, cb -> cb.withFlags(pub)
+            .withMethodBody("of", MethodTypeDesc.of(cdGeCtx, cdEntity, cdState), pubStat, c -> c.aconst_null().areturn())));
+        put.accept(iGe, cf.build(cdGe, cb -> cb.withFlags(pub)
+            .withField("BLOCK_PLACE", cdHolderRef, pubStat)));
+        put.accept(iLevel, cf.build(cdLevel, cb -> cb.withFlags(pub).withInterfaceSymbols(cdReader)
+            .withField("state", cdState, pub)
+            .withField("sounds", ConstantDescs.CD_int, pub)
+            .withField("gameEvents", ConstantDescs.CD_int, pub)
+            .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_())
+            .withMethodBody("enabledFeatures", MethodTypeDesc.of(cdFlags), pub, c -> c.aconst_null().areturn())
+            .withMethodBody("getBlockState", MethodTypeDesc.of(cdState, cdPos), pub, c -> c.aload(0).getfield(cdLevel, "state", cdState).areturn())
+            .withMethodBody("playSound", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntity, cdPos, cdHolder, cdSoundSrc, ConstantDescs.CD_float, ConstantDescs.CD_float), pub, c -> c
+                .aload(0).dup().getfield(cdLevel, "sounds", ConstantDescs.CD_int).iconst_1().iadd().putfield(cdLevel, "sounds", ConstantDescs.CD_int).return_())
+            .withMethodBody("gameEvent", MethodTypeDesc.of(ConstantDescs.CD_void, cdHolder, cdPos, cdGeCtx), pub, c -> c
+                .aload(0).dup().getfield(cdLevel, "gameEvents", ConstantDescs.CD_int).iconst_1().iadd().putfield(cdLevel, "gameEvents", ConstantDescs.CD_int).return_())));
+        put.accept(iTrig, cf.build(cdTrig, cb -> cb.withFlags(pub)
+            .withField("triggers", ConstantDescs.CD_int, pub)
+            .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_())
+            .withMethodBody("trigger", MethodTypeDesc.of(ConstantDescs.CD_void, cdSrvPlayer, cdPos, cdItemInst), pub, c -> c
+                .aload(0).dup().getfield(cdTrig, "triggers", ConstantDescs.CD_int).iconst_1().iadd().putfield(cdTrig, "triggers", ConstantDescs.CD_int).return_())));
+        put.accept(iCrit, cf.build(cdCrit, cb -> cb.withFlags(pub)
+            .withField("PLACED_BLOCK", cdTrig, pubStat)
+            .withMethodBody("<clinit>", mtdVoid, ClassFile.ACC_STATIC, c -> c
+                .new_(cdTrig).dup().invokespecial(cdTrig, "<init>", mtdVoid).putstatic(cdCrit, "PLACED_BLOCK", cdTrig).return_())));
+        put.accept(iCtx, cf.build(cdCtx, cb -> cb.withFlags(pub)
+            .withField("canPlace", ConstantDescs.CD_boolean, pub)
+            .withField("level", cdLevel, pub)
+            .withField("pos", cdPos, pub)
+            .withField("player", cdPlayer, pub)
+            .withField("stack", cdStack, pub)
+            .withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_())
+            .withMethodBody("canPlace", MethodTypeDesc.of(ConstantDescs.CD_boolean), pub, c -> c.aload(0).getfield(cdCtx, "canPlace", ConstantDescs.CD_boolean).ireturn())
+            .withMethodBody("getLevel", MethodTypeDesc.of(cdLevel), pub, c -> c.aload(0).getfield(cdCtx, "level", cdLevel).areturn())
+            .withMethodBody("getClickedPos", MethodTypeDesc.of(cdPos), pub, c -> c.aload(0).getfield(cdCtx, "pos", cdPos).areturn())
+            .withMethodBody("getPlayer", MethodTypeDesc.of(cdPlayer), pub, c -> c.aload(0).getfield(cdCtx, "player", cdPlayer).areturn())
+            .withMethodBody("getItemInHand", MethodTypeDesc.of(cdStack), pub, c -> c.aload(0).getfield(cdCtx, "stack", cdStack).areturn())));
+        ClassDesc cdIse = ClassDesc.ofInternalName("java/lang/IllegalStateException");
+        put.accept(iAd, cf.build(cdAd, cb -> cb.withFlags(pub)
+            .withField("enters", ConstantDescs.CD_int, pubStat)
+            .withField("exits", ConstantDescs.CD_int, pubStat)
+            .withField("befores", ConstantDescs.CD_int, pubStat)
+            .withField("setPlaced", ConstantDescs.CD_int, pubStat)
+            .withField("cancel", ConstantDescs.CD_boolean, pubStat)
+            .withField("throwInSetPlaced", ConstantDescs.CD_boolean, pubStat)
+            .withField("seenBeforeCtx", cdObj, pubStat)
+            .withField("seenBeforeState", cdObj, pubStat)
+            .withMethodBody("onEnterBlockItemPlace", mtdVoid, pubStat, c -> c
+                .getstatic(cdAd, "enters", ConstantDescs.CD_int).iconst_1().iadd().putstatic(cdAd, "enters", ConstantDescs.CD_int).return_())
+            .withMethodBody("onExitBlockItemPlace", mtdVoid, pubStat, c -> c
+                .getstatic(cdAd, "exits", ConstantDescs.CD_int).iconst_1().iadd().putstatic(cdAd, "exits", ConstantDescs.CD_int).return_())
+            .withMethodBody("onBeforeBlockItemPlaceBlock", MethodTypeDesc.of(ConstantDescs.CD_void, cdBi, cdCtx, cdState), pubStat, c -> c
+                .getstatic(cdAd, "befores", ConstantDescs.CD_int).iconst_1().iadd().putstatic(cdAd, "befores", ConstantDescs.CD_int)
+                .aload(1).putstatic(cdAd, "seenBeforeCtx", cdObj)
+                .aload(2).putstatic(cdAd, "seenBeforeState", cdObj)
+                .return_())
+            .withMethodBody("onBlockItemSetPlacedBy", MethodTypeDesc.of(ConstantDescs.CD_void, cdBlock, cdLevel, cdPos, cdState, cdLiving, cdStack, cdCtx), pubStat, c -> {
+                var ok = c.newLabel();
+                c.getstatic(cdAd, "setPlaced", ConstantDescs.CD_int).iconst_1().iadd().putstatic(cdAd, "setPlaced", ConstantDescs.CD_int)
+                    .getstatic(cdAd, "throwInSetPlaced", ConstantDescs.CD_boolean).ifeq(ok)
+                    .new_(cdIse).dup().ldc("boom").invokespecial(cdIse, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String)).athrow()
+                    .labelBinding(ok).return_();
+            })
+            .withMethodBody("isCurrentBlockItemPlaceCancelled", MethodTypeDesc.of(ConstantDescs.CD_boolean), pubStat, c -> c
+                .getstatic(cdAd, "cancel", ConstantDescs.CD_boolean).ireturn())));
+
+        ClassFile cfRes = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolverForByteMap(map)));
+        put.accept(iBi, cfRes.build(cdBi, cb -> {
+            cb.withFlags(pub);
+            cb.withField("block", cdBlock, pub);
+            cb.withField("updatedCtx", cdCtx, pub);
+            cb.withField("placementState", cdState, pub);
+            cb.withField("placeOk", ConstantDescs.CD_boolean, pub);
+            cb.withMethodBody("<init>", mtdVoid, pub, c -> c.aload(0).invokespecial(cdObj, "<init>", mtdVoid).return_());
+            cb.withMethodBody("getBlock", MethodTypeDesc.of(cdBlock), pub, c -> c.aload(0).getfield(cdBi, "block", cdBlock).areturn());
+            cb.withMethodBody("updatePlacementContext", MethodTypeDesc.of(cdCtx, cdCtx), pub, c -> c.aload(0).getfield(cdBi, "updatedCtx", cdCtx).areturn());
+            cb.withMethodBody("getPlacementState", MethodTypeDesc.of(cdState, cdCtx), pub, c -> c.aload(0).getfield(cdBi, "placementState", cdState).areturn());
+            cb.withMethodBody("placeBlock", MethodTypeDesc.of(ConstantDescs.CD_boolean, cdCtx, cdState), pub, c -> c.aload(0).getfield(cdBi, "placeOk", ConstantDescs.CD_boolean).ireturn());
+            cb.withMethodBody("getPlaceSound", MethodTypeDesc.of(cdHolder, cdSounds), pub, c ->
+                c.new_(cdHolderRef).dup().invokespecial(cdHolderRef, "<init>", mtdVoid).areturn());
+            cb.withMethodBody("updateBlockStateFromTag", MethodTypeDesc.of(cdState, cdPos, cdLevel, cdStack, cdState), pubStat, c -> c.aload(3).areturn());
+            cb.withMethodBody("updateCustomBlockEntityTag", MethodTypeDesc.of(ConstantDescs.CD_boolean, cdLevel, cdPlayer, cdPos, cdStack), pubStat, c -> c.iconst_0().ireturn());
+            cb.withMethodBody("updateBlockEntityComponents", MethodTypeDesc.of(ConstantDescs.CD_void, cdLevel, cdPos, cdStack), pubStat, c -> c.return_());
+            cb.transformMethod(placeModel, java.lang.classfile.MethodTransform.ACCEPT_ALL);
+        }));
+
+        ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+        Class<?> cRes = cl.loadClass(iRes.replace('/', '.'));
+        Object failObj = cRes.getField("FAIL").get(null);
+        Object succObj = cRes.getField("SUCCESS").get(null);
+        Class<?> cAd = cl.loadClass(iAd.replace('/', '.'));
+        Class<?> cBi = cl.loadClass(iBi.replace('/', '.'));
+        Class<?> cCtx = cl.loadClass(iCtx.replace('/', '.'));
+        Class<?> cLvl = cl.loadClass(iLevel.replace('/', '.'));
+        Class<?> cStk = cl.loadClass(iStack.replace('/', '.'));
+        Class<?> cSt = cl.loadClass(iState.replace('/', '.'));
+        Object trig = cl.loadClass(iCrit.replace('/', '.')).getField("PLACED_BLOCK").get(null);
+        Object blk = cl.loadClass(iBlock.replace('/', '.')).getConstructor().newInstance();
+        Object st = cSt.getConstructor().newInstance();
+        cSt.getField("block").set(st, blk);
+        Object pos = cl.loadClass(iPos.replace('/', '.')).getConstructor().newInstance();
+        Object sp = cl.loadClass(iSrvPlayer.replace('/', '.')).getConstructor().newInstance();
+        Object lvl = cLvl.getConstructor().newInstance();
+        cLvl.getField("state").set(lvl, st);
+        Object stk = cStk.getConstructor().newInstance();
+        Object origCtx = cCtx.getConstructor().newInstance();
+        Object updCtx = cCtx.getConstructor().newInstance();
+        for (Object cx : new Object[] { origCtx, updCtx }) {
+            cCtx.getField("canPlace").setBoolean(cx, true);
+            cCtx.getField("level").set(cx, lvl);
+            cCtx.getField("pos").set(cx, pos);
+            cCtx.getField("player").set(cx, sp);
+            cCtx.getField("stack").set(cx, stk);
+        }
+        Object bi = cBi.getConstructor().newInstance();
+        cBi.getField("block").set(bi, blk);
+        cBi.getField("updatedCtx").set(bi, updCtx);
+        cBi.getField("placementState").set(bi, st);
+        cBi.getField("placeOk").setBoolean(bi, true);
+        java.lang.reflect.Method mPlace = cBi.getMethod("place", cCtx);
+
+        // A. Cancelled: returns FAIL, skips criteria/sound/gameEvent/consume, balances enter/exit,
+        //    and passes updatedCtx (local 2) + placementState (local 3) to onBeforeBlockItemPlaceBlock.
+        cStk.getField("count").setInt(stk, 5);
+        cAd.getField("cancel").setBoolean(null, true);
+        check(mPlace.invoke(bi, origCtx) == failObj, label + " cancelled place returns FAIL");
+        check(cAd.getField("enters").getInt(null) == 1 && cAd.getField("exits").getInt(null) == 1,
+            label + " cancelled place balances enter/exit");
+        check(cAd.getField("befores").getInt(null) == 1 && cAd.getField("setPlaced").getInt(null) == 1,
+            label + " cancelled place calls beforePlaceBlock and setPlacedBy once");
+        check(cAd.getField("seenBeforeCtx").get(null) == updCtx
+                && cAd.getField("seenBeforeState").get(null) == st,
+            label + " onBeforeBlockItemPlaceBlock receives updated BlockPlaceContext and placementState");
+        check(trig.getClass().getField("triggers").getInt(trig) == 0, label + " cancelled skips PLACED_BLOCK trigger");
+        check(cLvl.getField("sounds").getInt(lvl) == 0, label + " cancelled skips playSound");
+        check(cLvl.getField("gameEvents").getInt(lvl) == 0, label + " cancelled skips GameEvent.BLOCK_PLACE");
+        check(cStk.getField("consumes").getInt(stk) == 0 && cStk.getField("count").getInt(stk) == 5,
+            label + " cancelled skips ItemStack.consume (5 stays 5)");
+
+        // B. Allowed: returns SUCCESS, runs criteria/sound/gameEvent/consume, balances enter/exit.
+        cAd.getField("cancel").setBoolean(null, false);
+        check(mPlace.invoke(bi, origCtx) == succObj, label + " allowed place returns SUCCESS");
+        check(cAd.getField("enters").getInt(null) == 2 && cAd.getField("exits").getInt(null) == 2,
+            label + " allowed place balances enter/exit");
+        check(trig.getClass().getField("triggers").getInt(trig) == 1
+                && cLvl.getField("sounds").getInt(lvl) == 1
+                && cLvl.getField("gameEvents").getInt(lvl) == 1
+                && cStk.getField("consumes").getInt(stk) == 1
+                && cStk.getField("count").getInt(stk) == 4,
+            label + " allowed place runs criteria/sound/gameEvent/consume (5 -> 4)");
+
+        // C. Early return before placeBlock (canPlace == false).
+        cCtx.getField("canPlace").setBoolean(origCtx, false);
+        check(mPlace.invoke(bi, origCtx) == failObj, label + " canPlace=false returns FAIL");
+        check(cAd.getField("enters").getInt(null) == 3 && cAd.getField("exits").getInt(null) == 3
+                && cAd.getField("befores").getInt(null) == 2,
+            label + " early return balances enter/exit without calling beforePlaceBlock");
+        cCtx.getField("canPlace").setBoolean(origCtx, true);
+
+        // D. placeBlock returns false.
+        cBi.getField("placeOk").setBoolean(bi, false);
+        check(mPlace.invoke(bi, origCtx) == failObj, label + " placeBlock=false returns FAIL");
+        check(cAd.getField("enters").getInt(null) == 4 && cAd.getField("exits").getInt(null) == 4
+                && cAd.getField("befores").getInt(null) == 3 && cAd.getField("setPlaced").getInt(null) == 2,
+            label + " placeBlock=false balances enter/exit");
+        cBi.getField("placeOk").setBoolean(bi, true);
+
+        // E. Exception thrown in onBlockItemSetPlacedBy still runs FINALLY onExitBlockItemPlace.
+        cAd.getField("throwInSetPlaced").setBoolean(null, true);
+        boolean threw = false;
+        try {
+            mPlace.invoke(bi, origCtx);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            threw = ite.getCause() instanceof IllegalStateException;
+        }
+        check(threw && cAd.getField("enters").getInt(null) == 5 && cAd.getField("exits").getInt(null) == 5
+                && cStk.getField("count").getInt(stk) == 4,
+            label + " exception in setPlacedBy balances enter/exit without consuming stack");
+    }
+
     private static void testRealFurnaceSetItemExecution(byte[] patchedFurnace, String label) throws Exception {
         java.lang.classfile.MethodModel realSetItem = null;
         for (java.lang.classfile.MethodModel mm : ClassFile.of().parse(patchedFurnace).methods()) {
@@ -8362,6 +8726,12 @@ public final class Mc264HooksTest {
                 "LevelChunk.setUnsavedListener tail hook present (dedi=" + dedi + ")");
             check(lcHooks.stream().anyMatch(h ->
                 h.methodName().equals("setBlockState")
+                    && h.point() == ClassFileHooker.Point.BEFORE_INVOKE
+                    && h.targetOwner().equals(Mc264Hooks.ADAPTER)
+                    && h.targetName().equals("onBeforeLevelChunkSetBlock")),
+                "LevelChunk.setBlockState snapshots before section write (dedi=" + dedi + ")");
+            check(lcHooks.stream().anyMatch(h ->
+                h.methodName().equals("setBlockState")
                     && h.point() == ClassFileHooker.Point.AFTER_INVOKE
                     && h.targetName().equals("onBlockSet")),
                 "LevelChunk.setBlockState reports the block right after the section (dedi=" + dedi + ")");
@@ -8427,12 +8797,49 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.FINALLY
                 && hook.targetName().equals("onAfterDestroyBlock")),
             "server hooks ServerPlayerGameMode.destroyBlock exit (FINALLY)");
-        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_BLOCK_ITEM, true).stream().anyMatch(hook ->
-            hook.methodName().equals("place")
-                && hook.point() == ClassFileHooker.Point.REDIRECT_INVOKE
-                && hook.targetOwner().equals(Mc264Hooks.ADAPTER)
-                && hook.targetName().equals("onBlockItemSetPlacedBy")),
-            "server hooks BlockItem.place redirectInvoke on Block.setPlacedBy");
+        for (boolean dedi : new boolean[] { true, false }) {
+            List<ClassFileHooker.Hook> biHooks = Mc264Hooks.hooksFor(Mc264Hooks.CLS_BLOCK_ITEM, dedi);
+            check(biHooks.stream().anyMatch(hook ->
+                hook.methodName().equals("place")
+                    && hook.point() == ClassFileHooker.Point.HEAD
+                    && hook.targetOwner().equals(Mc264Hooks.ADAPTER)
+                    && hook.targetName().equals("onEnterBlockItemPlace")),
+                "BlockItem.place HEAD onEnterBlockItemPlace (dedi=" + dedi + ")");
+            check(biHooks.stream().anyMatch(hook ->
+                hook.methodName().equals("place")
+                    && hook.point() == ClassFileHooker.Point.BEFORE_INVOKE
+                    && hook.targetOwner().equals(Mc264Hooks.ADAPTER)
+                    && hook.targetName().equals("onBeforeBlockItemPlaceBlock")),
+                "BlockItem.place BEFORE_INVOKE onBeforeBlockItemPlaceBlock (dedi=" + dedi + ")");
+            check(biHooks.stream().anyMatch(hook ->
+                hook.methodName().equals("place")
+                    && hook.point() == ClassFileHooker.Point.REDIRECT_INVOKE
+                    && hook.targetOwner().equals(Mc264Hooks.ADAPTER)
+                    && hook.targetName().equals("onBlockItemSetPlacedBy")),
+                "BlockItem.place redirectInvoke on Block.setPlacedBy (dedi=" + dedi + ")");
+            check(biHooks.stream().anyMatch(hook ->
+                hook.methodName().equals("place")
+                    && hook.point() == ClassFileHooker.Point.FINALLY
+                    && hook.targetOwner().equals(Mc264Hooks.ADAPTER)
+                    && hook.targetName().equals("onExitBlockItemPlace")),
+                "BlockItem.place FINALLY onExitBlockItemPlace (dedi=" + dedi + ")");
+        }
+        // patchBlockItemPlaceCancel fails closed when Block.setPlacedBy is absent.
+        {
+            byte[] noSpb = ClassFile.of().build(ClassDesc.ofInternalName(Mc264Hooks.CLS_BLOCK_ITEM), cb ->
+                cb.withFlags(ClassFile.ACC_PUBLIC).withMethodBody(
+                    "place",
+                    MethodTypeDesc.ofDescriptor("(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;"),
+                    ClassFile.ACC_PUBLIC,
+                    c -> c.aconst_null().areturn()));
+            boolean threw = false;
+            try {
+                Mc264Hooks.patchBlockItemPlaceCancel(noSpb, null);
+            } catch (IllegalArgumentException expected) {
+                threw = true;
+            }
+            check(threw, "patchBlockItemPlaceCancel rejects BlockItem.place without Block.setPlacedBy");
+        }
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER, true).stream().anyMatch(hook ->
             hook.methodName().equals("die")
                 && hook.point() == ClassFileHooker.Point.HEAD
@@ -9325,11 +9732,33 @@ public final class Mc264HooksTest {
                         check(uiInv.contains(Mc264Hooks.ADAPTER + ".onBeforeUseItem"),
                             "patched 26.4.1 ServerPlayerGameMode.useItem calls onBeforeUseItem");
                     } else if (Mc264Hooks.CLS_BLOCK_ITEM.equals(internal)) {
-                        Set<String> placeInv = methodInvokes(patched, "place",
-                            "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;");
+                        String placeDesc = "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;";
+                        Set<String> placeInv = methodInvokes(patched, "place", placeDesc);
                         check(placeInv.contains(Mc264Hooks.ADAPTER + ".onBlockItemSetPlacedBy")
                                 && !placeInv.contains("net/minecraft/world/level/block/Block.setPlacedBy"),
                             "patched 26.4.1 BlockItem.place redirects Block.setPlacedBy to onBlockItemSetPlacedBy");
+                        check(invokesBefore(patched, "place", placeDesc,
+                                Mc264Hooks.ADAPTER + ".onEnterBlockItemPlace",
+                                Mc264Hooks.ADAPTER + ".onBeforeBlockItemPlaceBlock")
+                                && invokesBefore(patched, "place", placeDesc,
+                                    Mc264Hooks.ADAPTER + ".onBeforeBlockItemPlaceBlock",
+                                    Mc264Hooks.CLS_BLOCK_ITEM + ".placeBlock")
+                                && invokesBefore(patched, "place", placeDesc,
+                                    Mc264Hooks.CLS_BLOCK_ITEM + ".placeBlock",
+                                    Mc264Hooks.ADAPTER + ".onBlockItemSetPlacedBy")
+                                && invokesBefore(patched, "place", placeDesc,
+                                    Mc264Hooks.ADAPTER + ".onBlockItemSetPlacedBy",
+                                    Mc264Hooks.ADAPTER + ".isCurrentBlockItemPlaceCancelled")
+                                && invokesBefore(patched, "place", placeDesc,
+                                    Mc264Hooks.ADAPTER + ".isCurrentBlockItemPlaceCancelled",
+                                    "net/minecraft/advancements/triggers/ItemUsedOnLocationTrigger.trigger")
+                                && invokesBefore(patched, "place", placeDesc,
+                                    Mc264Hooks.ADAPTER + ".isCurrentBlockItemPlaceCancelled",
+                                    "net/minecraft/world/item/ItemStack.consume"),
+                            "patched 26.4.1 BlockItem.place orders enter/before/placeBlock/setPlacedBy/cancel/consume (#954)");
+                        check(Mc264Hooks.patchBlockItemPlaceCancel(patched, resolver) == null,
+                            "patchBlockItemPlaceCancel is idempotent on already-patched 26.4.1 BlockItem");
+                        testRealBlockItemPlaceExecution(patched, "real-26.4.1(client)");
                     } else if (Mc264Hooks.CLS_SERVER_MAIN.equals(internal) || Mc264Hooks.CLS_CLIENT_MAIN.equals(internal)) {
                         Set<String> mainInv = methodInvokes(patched, "main", "([Ljava/lang/String;)V");
                         check(mainInv.contains(Mc264Hooks.AGENT_BOOT + ".addGameShutdownHook")
@@ -9408,6 +9837,14 @@ public final class Mc264HooksTest {
                         check(promotedCalls == 1, "patched LevelChunk ProtoChunk <init> calls onLevelChunkPromoted once, got " + promotedCalls);
                         check(otherInitPromotedCalls == 0, "other LevelChunk constructors skip onLevelChunkPromoted, got " + otherInitPromotedCalls);
                         check(unsavedCalls == 1, "patched LevelChunk.setUnsavedListener calls onLevelChunkUnsavedListenerSet once, got " + unsavedCalls);
+                        String sbsDesc = "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Lnet/minecraft/world/level/block/state/BlockState;";
+                        check(invokesBefore(patched, "setBlockState", sbsDesc,
+                                Mc264Hooks.ADAPTER + ".onBeforeLevelChunkSetBlock",
+                                "net/minecraft/world/level/chunk/LevelChunkSection.setBlockState")
+                                && invokesBefore(patched, "setBlockState", sbsDesc,
+                                    "net/minecraft/world/level/chunk/LevelChunkSection.setBlockState",
+                                    "com/marrow/mc264/EntityMoves.onBlockSet"),
+                            "patched 26.4.1 LevelChunk.setBlockState orders onBeforeLevelChunkSetBlock < section.setBlockState < onBlockSet (#954)");
                     } else if (Mc264Hooks.CLS_CREATIVE_SCREEN.equals(internal)) {
                         ClassModel crModel = ClassFile.of().parse(patched);
                         check(crModel.interfaces().stream()
@@ -10346,6 +10783,9 @@ public final class Mc264HooksTest {
                             if (Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY.equals(internal)) {
                                 testRealFurnaceSetItemExecution(srvPatched, "real-26.4.1(server)");
                             }
+                        }
+                        if (Mc264Hooks.CLS_BLOCK_ITEM.equals(internal)) {
+                            testRealBlockItemPlaceExecution(srvPatched, "real-26.4.1(server)");
                         }
                     }
                     verified++;
