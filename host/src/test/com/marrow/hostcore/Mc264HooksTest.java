@@ -8264,6 +8264,9 @@ public final class Mc264HooksTest {
                         check(prInv.contains(Mc264Hooks.CLIENT_REGISTRY_SWAP + ".captureVanillaParticleProvidersOnce")
                                 && prInv.contains(Mc264Hooks.PARTICLES + ".onRegisterParticleProviders"),
                             "patched 26.4.1 ParticleResources.bootstrap snapshots vanilla and calls onRegisterParticleProviders");
+                        Set<String> prInitInv = methodInvokes(patched, "<init>", "()V");
+                        check(prInitInv.contains(Mc264Hooks.CLIENT_REGISTRY_SWAP + ".onParticleResourcesInit"),
+                            "patched 26.4.1 ParticleResources.<init> calls onParticleResourcesInit");
                     } else if (Mc264Hooks.CLS_LIVING_ENTITY.equals(internal)) {
                         check(methodInvokes(patched, "hurtServer",
                                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z")
@@ -9271,7 +9274,21 @@ public final class Mc264HooksTest {
             )) {
                 check(swapExported.contains(sig), "Mc264RegistrySwap exports public static " + sig);
             }
-            for (Path p : List.of(swapClass, classesRoot.resolve("com/marrow/mc264/Mc264ClientRegistrySwap.class"))) {
+            Path clientSwapClass = classesRoot.resolve(Mc264Hooks.CLIENT_REGISTRY_SWAP + ".class");
+            check(Files.isRegularFile(clientSwapClass), "compiled Mc264ClientRegistrySwap.class exists");
+            ClassModel csm = ClassFile.of().parse(Files.readAllBytes(clientSwapClass));
+            Set<String> clientSwapExported = new java.util.HashSet<>();
+            for (java.lang.classfile.MethodModel mm : csm.methods()) {
+                if (mm.flags().has(java.lang.reflect.AccessFlag.PUBLIC)
+                    && mm.flags().has(java.lang.reflect.AccessFlag.STATIC)) {
+                    clientSwapExported.add(mm.methodName().stringValue() + mm.methodType().stringValue());
+                }
+            }
+            check(clientSwapExported.contains("captureVanillaParticleProvidersOnce(Lnet/minecraft/core/WritableRegistry;Ljava/util/Map;)V"),
+                "Mc264ClientRegistrySwap exports captureVanillaParticleProvidersOnce");
+            check(clientSwapExported.contains("onParticleResourcesInit(Ljava/util/Map;)V"),
+                "Mc264ClientRegistrySwap exports onParticleResourcesInit");
+            for (Path p : List.of(swapClass, clientSwapClass)) {
                 check(Files.isRegularFile(p), "compiled swap class exists: " + p.getFileName());
                 ClassModel pm = ClassFile.of().parse(Files.readAllBytes(p));
                 for (java.lang.classfile.constantpool.PoolEntry pe : pm.constantPool()) {

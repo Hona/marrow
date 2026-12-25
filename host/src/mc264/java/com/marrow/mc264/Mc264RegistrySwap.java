@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +47,7 @@ import net.minecraft.core.HolderLookup;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.Registry;
 import net.minecraft.core.component.DataComponentInitializers;
+import net.minecraft.core.particles.ParticleType;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
@@ -53,6 +55,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.stats.StatType;
 import net.minecraft.util.Mth;
+import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.Block;
@@ -75,16 +78,19 @@ import net.minecraft.world.level.block.state.BlockState;
  *       order, binds tags to empty, and re-freezes. Never calls {@code Item.components()} or
  *       builds {@code VCAT}.</li>
  *   <li>{@link #appendContent} unfreezes only registries receiving brand-new {@code id_hash}
- *       entries with zero truncation (preserving every existing {@code wireDefId()} and
- *       {@code BlockState} numeric ID), fails closed before mutating on {@code state_bits} /
- *       block-base changes or {@link Mth#ceillog2(int)} palette-bit boundary crossings, saves and
- *       restores live {@code allTags} across {@code freeze()}, and binds
- *       {@link DataComponentInitializers.PendingComponents} for newly appended entries.</li>
+ *       entries across all seven shared registries with zero truncation (preserving every existing
+ *       {@code wireDefId()} and {@code BlockState} numeric ID), fails closed before mutating on
+ *       {@code state_bits} / block-base changes, incompatible {@code TBL_EFFECT} /
+ *       {@code TBL_PARTICLE} edits or non-Marrow conflicts, or {@link Mth#ceillog2(int)}
+ *       palette-bit boundary crossings, saves and restores live {@code allTags} across
+ *       {@code freeze()}, and binds {@link DataComponentInitializers.PendingComponents} for newly
+ *       appended entries.</li>
  * </ul>
  *
  * <p>Contains zero {@code net.minecraft.client.*} references. Client-only
- * {@code BuiltInClientRegistries.ENTITY_RENDERER}, {@code CreativeModeInventoryScreen}, and
- * {@code CreativeTabPages} handling lives in {@link Mc264ClientRegistrySwap}.
+ * {@code BuiltInClientRegistries.ENTITY_RENDERER}, {@code BuiltInClientRegistries.PARTICLE_PROVIDER},
+ * {@code ParticleResources}, {@code CreativeModeInventoryScreen}, and {@code CreativeTabPages}
+ * handling lives in {@link Mc264ClientRegistrySwap}.
  */
 public final class Mc264RegistrySwap {
     private static final long APPEND_BARRIER_TIMEOUT_MS = 30_000L;
@@ -162,7 +168,9 @@ public final class Mc264RegistrySwap {
         McntDefs.BlockDef[] blocks,
         ItemDef88[] items,
         McntDefs.EntityDef[] entities,
+        McntDefs.EffectDef[] effects,
         McntDefs.SoundDef[] sounds,
+        McntDefs.ParticleDef[] particles,
         McntDefs.CreativeTabDef[] creativeTabs,
         Msh2ShapeReader shapes,
         boolean hasMbsp,
@@ -174,7 +182,9 @@ public final class Mc264RegistrySwap {
             new McntDefs.BlockDef[0],
             new ItemDef88[0],
             new McntDefs.EntityDef[0],
+            new McntDefs.EffectDef[0],
             new McntDefs.SoundDef[0],
+            new McntDefs.ParticleDef[0],
             new McntDefs.CreativeTabDef[0],
             null,
             false,
@@ -186,13 +196,30 @@ public final class Mc264RegistrySwap {
             blocks = blocks == null ? new McntDefs.BlockDef[0] : blocks.clone();
             items = items == null ? new ItemDef88[0] : items.clone();
             entities = entities == null ? new McntDefs.EntityDef[0] : entities.clone();
+            effects = effects == null ? new McntDefs.EffectDef[0] : effects.clone();
             sounds = sounds == null ? new McntDefs.SoundDef[0] : sounds.clone();
+            particles = particles == null ? new McntDefs.ParticleDef[0] : particles.clone();
             creativeTabs = creativeTabs == null ? new McntDefs.CreativeTabDef[0] : creativeTabs.clone();
             itemMeta = itemMeta == null ? Map.of() : Map.copyOf(itemMeta);
             itemTooltips = itemTooltips == null ? Map.of() : Map.copyOf(itemTooltips);
         }
 
-        /** Convenience constructor without {@code MTTP} static item tooltips. */
+        /** Convenience constructor without {@code TBL_EFFECT} or {@code TBL_PARTICLE} tables. */
+        public SlotContent(
+            McntDefs.BlockDef[] blocks,
+            ItemDef88[] items,
+            McntDefs.EntityDef[] entities,
+            McntDefs.SoundDef[] sounds,
+            McntDefs.CreativeTabDef[] creativeTabs,
+            Msh2ShapeReader shapes,
+            boolean hasMbsp,
+            Map<Integer, McntDefs.ItemMeta> itemMeta,
+            Map<Integer, List<McntDefs.ItemTooltipLine>> itemTooltips
+        ) {
+            this(blocks, items, entities, null, sounds, null, creativeTabs, shapes, hasMbsp, itemMeta, itemTooltips);
+        }
+
+        /** Convenience constructor without effects, particles, or {@code MTTP} static item tooltips. */
         public SlotContent(
             McntDefs.BlockDef[] blocks,
             ItemDef88[] items,
@@ -206,7 +233,7 @@ public final class Mc264RegistrySwap {
             this(blocks, items, entities, sounds, creativeTabs, shapes, hasMbsp, itemMeta, Map.of());
         }
 
-        /** Convenience constructor without {@code MITM} item metadata. */
+        /** Convenience constructor without effects, particles, or {@code MITM} item metadata. */
         public SlotContent(
             McntDefs.BlockDef[] blocks,
             ItemDef88[] items,
@@ -219,16 +246,18 @@ public final class Mc264RegistrySwap {
             this(blocks, items, entities, sounds, creativeTabs, shapes, hasMbsp, Map.of());
         }
 
-        /** Returns {@code true} when all five registry tables are empty. */
+        /** Returns {@code true} when all seven registry tables are empty. */
         public boolean isEmpty() {
             return blocks.length == 0
                 && items.length == 0
                 && entities.length == 0
+                && effects.length == 0
                 && sounds.length == 0
+                && particles.length == 0
                 && creativeTabs.length == 0;
         }
 
-        /** Returns the set of all declared {@code namespace:path} IDs across all five tables. */
+        /** Returns the set of all declared {@code namespace:path} IDs across all seven tables. */
         public Set<String> allIds() {
             LinkedHashSet<String> out = new LinkedHashSet<>();
             for (McntDefs.BlockDef b : blocks) {
@@ -246,9 +275,19 @@ public final class Mc264RegistrySwap {
                     out.add(e.id);
                 }
             }
+            for (McntDefs.EffectDef ef : effects) {
+                if (!ef.id.isEmpty()) {
+                    out.add(ef.id);
+                }
+            }
             for (McntDefs.SoundDef s : sounds) {
                 if (!s.id().isEmpty()) {
                     out.add(s.id());
+                }
+            }
+            for (McntDefs.ParticleDef p : particles) {
+                if (!p.id().isEmpty()) {
+                    out.add(p.id());
                 }
             }
             for (McntDefs.CreativeTabDef t : creativeTabs) {
@@ -268,11 +307,14 @@ public final class Mc264RegistrySwap {
         int addedBlocks,
         int addedItems,
         int addedEntities,
+        int addedEffects,
         int addedSounds,
+        int addedParticles,
         int addedTabs,
         int addedBlockStates,
         List<String> retainedIds,
         List<EntityType<MarrowEntity>> newEntities,
+        List<ParticleType<?>> newParticles,
         long packEpoch,
         long registryIdDigest
     ) {
@@ -280,16 +322,18 @@ public final class Mc264RegistrySwap {
             reason = reason == null ? "" : reason;
             retainedIds = retainedIds == null ? List.of() : List.copyOf(retainedIds);
             newEntities = newEntities == null ? List.of() : List.copyOf(newEntities);
+            newParticles = newParticles == null ? List.of() : List.copyOf(newParticles);
         }
 
-        /** Total number of newly registered entries across all five shared registries. */
+        /** Total number of newly registered entries across all seven shared registries. */
         public int totalAdded() {
-            return addedBlocks + addedItems + addedEntities + addedSounds + addedTabs;
+            return addedBlocks + addedItems + addedEntities + addedEffects + addedSounds + addedParticles + addedTabs;
         }
 
         static AppendResult rejected(boolean needsRestart, String reason, List<String> retainedIds, long packEpoch) {
             return new AppendResult(
-                false, needsRestart, reason, 0, 0, 0, 0, 0, 0, retainedIds, List.of(), packEpoch,
+                false, needsRestart, reason, 0, 0, 0, 0, 0, 0, 0, 0,
+                retainedIds, List.of(), List.of(), packEpoch,
                 vanillaSnapshot != null ? computeRegistryIdDigest() : 0L
             );
         }
@@ -678,13 +722,16 @@ public final class Mc264RegistrySwap {
         McntDefs.BlockDef[] blocks = McntDefs.decodeBlocksFromMcnt(mcntRaw, 0);
         ItemDef88[] items = ItemDef88.decodeTableFromMcnt(mcntRaw, 0);
         McntDefs.EntityDef[] entities = McntDefs.parseEntities(mcntRaw, 0);
+        McntDefs.EffectDef[] effects = McntDefs.parseEffects(mcntRaw, 0);
         McntDefs.SoundDef[] sounds = McntDefs.parseSounds(mcntRaw, 0);
+        McntDefs.ParticleDef[] particles = McntDefs.parseParticles(mcntRaw, 0);
         McntDefs.CreativeTabDef[] tabs = McntDefs.parseCreativeTabs(mcntRaw, 0);
         Msh2ShapeReader shapes = Msh2ShapeReader.parseAllFromMcnt(mcntRaw);
         Map<Integer, McntDefs.ItemMeta> itemMeta = McntDefs.parseItemMeta(mcntRaw, items.length, 0);
         Map<Integer, List<McntDefs.ItemTooltipLine>> itemTooltips = McntDefs.parseItemTooltips(mcntRaw, items.length, 0);
         boolean hasMbsp = (flags & McntDefs.MCNT_FLAG_BLOCK_STATE_PROPS) != 0;
-        return new SlotContent(blocks, items, entities, sounds, tabs, shapes, hasMbsp, itemMeta, itemTooltips);
+        return new SlotContent(
+            blocks, items, entities, effects, sounds, particles, tabs, shapes, hasMbsp, itemMeta, itemTooltips);
     }
 
     /**
@@ -899,6 +946,25 @@ public final class Mc264RegistrySwap {
         HolderLookup.Provider componentLookupProvider,
         Consumer<List<EntityType<MarrowEntity>>> onNewEntities
     ) {
+        return appendContent(
+            adapter, slot, previousSlotIds, server, componentLookupProvider, onNewEntities, null, null);
+    }
+
+    /**
+     * Full {@link #appendContent} overload accepting optional client callbacks for newly appended
+     * entities and particles plus an optional {@code onRollback} hook invoked inside the isolated
+     * rollback boundary if any step (including a later callback) throws.
+     */
+    public static AppendResult appendContent(
+        Mc264Adapter adapter,
+        SlotContent slot,
+        Collection<String> previousSlotIds,
+        MinecraftServer server,
+        HolderLookup.Provider componentLookupProvider,
+        Consumer<List<EntityType<MarrowEntity>>> onNewEntities,
+        Consumer<Map<ParticleType<?>, McntDefs.ParticleDef>> onNewParticles,
+        Runnable onRollback
+    ) {
         Objects.requireNonNull(adapter, "adapter");
         SlotContent effectiveSlot = slot == null ? SlotContent.EMPTY : slot;
         List<String> retained = computeRetainedIds(previousSlotIds, effectiveSlot);
@@ -924,14 +990,16 @@ public final class Mc264RegistrySwap {
                 HolderLookup.Provider p = componentLookupProvider != null
                     ? componentLookupProvider
                     : server.registryAccess();
-                return appendContentLocked(adapter, effectiveSlot, retained, p, onNewEntities);
+                return appendContentLocked(
+                    adapter, effectiveSlot, retained, p, onNewEntities, onNewParticles, onRollback);
             });
             return awaitAppendBarrier(adapter, server, future, state, retained);
         }
         HolderLookup.Provider provider = componentLookupProvider != null
             ? componentLookupProvider
             : (server != null ? server.registryAccess() : null);
-        return appendContentLocked(adapter, effectiveSlot, retained, provider, onNewEntities);
+        return appendContentLocked(
+            adapter, effectiveSlot, retained, provider, onNewEntities, onNewParticles, onRollback);
     }
 
     private static String validateAppendServer(Mc264Adapter adapter, MinecraftServer server) {
@@ -1033,14 +1101,18 @@ public final class Mc264RegistrySwap {
     private record PendingBlock(int localIdx, McntDefs.BlockDef rebased, Identifier id, long hash) {}
     private record PendingItem(int localIdx, ItemDef88 raw, int assignedDefId, Identifier id, long hash) {}
     private record PendingEntity(McntDefs.EntityDef rebased, Identifier id, long hash) {}
+    private record PendingEffect(McntDefs.EffectDef rebased, Identifier id, long hash) {}
     private record PendingSound(McntDefs.SoundDef rebased, Identifier id, long hash) {}
+    private record PendingParticle(McntDefs.ParticleDef rebased, Identifier id, long hash) {}
 
     private static AppendResult appendContentLocked(
         Mc264Adapter adapter,
         SlotContent slot,
         List<String> retainedIds,
         HolderLookup.Provider componentLookupProvider,
-        Consumer<List<EntityType<MarrowEntity>>> onNewEntities
+        Consumer<List<EntityType<MarrowEntity>>> onNewEntities,
+        Consumer<Map<ParticleType<?>, McntDefs.ParticleDef>> onNewParticles,
+        Runnable onRollback
     ) {
         VanillaSnapshot snap = requireVanillaSnapshot();
         synchronized (SWAP_LOCK) {
@@ -1183,6 +1255,34 @@ public final class Mc264RegistrySwap {
                 pendingEntities.add(new PendingEntity(rebaseEntityDef(ed, nextEntityDef++), parsed, hash));
             }
 
+            McntDefs.EffectDef[] slotEffects = slot.effects();
+            HashSet<Long> seenEffectHashes = new HashSet<>();
+            ArrayList<PendingEffect> pendingEffects = new ArrayList<>();
+            int nextEffectDef = checkpoint.nextEffectDefId();
+            for (McntDefs.EffectDef ed : slotEffects) {
+                Identifier parsed = Identifier.tryParse(ed.id);
+                if (parsed == null) {
+                    adapter.runtime().diagnostics().warn("MCNT_EFFECT_ID", "Skipping invalid effect ID: " + ed.id);
+                    continue;
+                }
+                long hash = effectiveHash(ed.idHash, ed.id);
+                if (!seenEffectHashes.add(hash)) {
+                    continue;
+                }
+                McntDefs.EffectDef prev = adapter.registeredEffectDefByHash(hash);
+                MobEffect existing = BuiltInRegistries.MOB_EFFECT.containsKey(parsed)
+                    ? BuiltInRegistries.MOB_EFFECT.getValue(parsed)
+                    : null;
+                if (prev != null || existing != null) {
+                    String mismatch = checkExistingEffectCompat(ed, prev, existing);
+                    if (mismatch != null) {
+                        return AppendResult.rejected(true, mismatch, retainedIds, currentEpoch);
+                    }
+                    continue;
+                }
+                pendingEffects.add(new PendingEffect(rebaseEffectDef(ed, nextEffectDef++), parsed, hash));
+            }
+
             McntDefs.SoundDef[] slotSounds = slot.sounds();
             HashSet<Long> seenSoundHashes = new HashSet<>();
             ArrayList<PendingSound> pendingSounds = new ArrayList<>();
@@ -1201,6 +1301,45 @@ public final class Mc264RegistrySwap {
                     continue;
                 }
                 pendingSounds.add(new PendingSound(rebaseSoundDef(sd, nextSoundDef++), parsed, hash));
+            }
+
+            McntDefs.ParticleDef[] slotParticles = slot.particles();
+            HashSet<Long> seenParticleHashes = new HashSet<>();
+            ArrayList<PendingParticle> pendingParticles = new ArrayList<>();
+            ArrayList<PendingParticle> skippedConfigParticles = new ArrayList<>();
+            ArrayList<McntDefs.ParticleDef> allNewParticleDefs = new ArrayList<>();
+            int nextParticleDef = checkpoint.nextParticleDefId();
+            for (McntDefs.ParticleDef pd : slotParticles) {
+                Identifier parsed = Identifier.tryParse(pd.id());
+                if (parsed == null) {
+                    adapter.runtime().diagnostics().warn("MCNT_PARTICLE_ID", "Skipping invalid particle ID: " + pd.id());
+                    continue;
+                }
+                long hash = effectiveHash(pd.idHash(), pd.id());
+                if (!seenParticleHashes.add(hash)) {
+                    continue;
+                }
+                McntDefs.ParticleDef prev = adapter.registeredParticleDefByHash(hash);
+                ParticleType<?> existing = BuiltInRegistries.PARTICLE_TYPE.containsKey(parsed)
+                    ? BuiltInRegistries.PARTICLE_TYPE.getValue(parsed)
+                    : null;
+                if (prev != null || existing != null) {
+                    if (prev == null && existing != null) {
+                        prev = adapter.registeredParticleDef(existing);
+                    }
+                    String mismatch = checkExistingParticleCompat(pd, prev);
+                    if (mismatch != null) {
+                        return AppendResult.rejected(true, mismatch, retainedIds, currentEpoch);
+                    }
+                    continue;
+                }
+                McntDefs.ParticleDef rebased = rebaseParticleDef(pd, nextParticleDef++);
+                allNewParticleDefs.add(rebased);
+                if (adapter.isParticleConfigDisabled(rebased, parsed)) {
+                    skippedConfigParticles.add(new PendingParticle(rebased, parsed, hash));
+                } else {
+                    pendingParticles.add(new PendingParticle(rebased, parsed, hash));
+                }
             }
 
             McntDefs.CreativeTabDef[] slotTabs = slot.creativeTabs();
@@ -1242,7 +1381,14 @@ public final class Mc264RegistrySwap {
             boolean needTabUnfreeze = hasNewTab || needFallbackTab;
 
             if (pendingBlocks.isEmpty() && pendingItems.isEmpty() && pendingEntities.isEmpty()
-                && pendingSounds.isEmpty() && !needTabUnfreeze) {
+                && pendingEffects.isEmpty() && pendingSounds.isEmpty() && pendingParticles.isEmpty()
+                && !needTabUnfreeze) {
+                if (!skippedConfigParticles.isEmpty()) {
+                    for (PendingParticle pp : skippedConfigParticles) {
+                        adapter.recordSkippedParticleDef(pp.rebased(), pp.hash());
+                    }
+                    adapter.runtime().appendParticleDefs(allNewParticleDefs.toArray(new McntDefs.ParticleDef[0]));
+                }
                 long epoch = currentEpoch;
                 if (!retainedIds.isEmpty()) {
                     appendModeDirty = true;
@@ -1250,7 +1396,8 @@ public final class Mc264RegistrySwap {
                     adapter.invalidateRegistryCachesForAppend();
                 }
                 return new AppendResult(
-                    true, false, "", 0, 0, 0, 0, 0, 0, retainedIds, List.of(), epoch, computeRegistryIdDigest()
+                    true, false, "", 0, 0, 0, 0, 0, 0, 0, 0,
+                    retainedIds, List.of(), List.of(), epoch, computeRegistryIdDigest()
                 );
             }
 
@@ -1258,41 +1405,56 @@ public final class Mc264RegistrySwap {
             int preBlockCount = BuiltInRegistries.BLOCK.size();
             int preItemCount = BuiltInRegistries.ITEM.size();
             int preEntityCount = BuiltInRegistries.ENTITY_TYPE.size();
+            int preEffectCount = BuiltInRegistries.MOB_EFFECT.size();
             int preSoundCount = BuiltInRegistries.SOUND_EVENT.size();
+            int preParticleCount = BuiltInRegistries.PARTICLE_TYPE.size();
             int preTabCount = BuiltInRegistries.CREATIVE_MODE_TAB.size();
             int preStateBacking = requireIdMapperReset(Block.BLOCK_STATE_REGISTRY).marrow$backingSize();
             int preDciCount = requireListReset(BuiltInRegistries.DATA_COMPONENT_INITIALIZERS).marrow$size();
             Object preBlockLc = requireRegistryReset(BuiltInRegistries.BLOCK).marrow$lifecycle();
             Object preItemLc = requireRegistryReset(BuiltInRegistries.ITEM).marrow$lifecycle();
             Object preEntityLc = requireRegistryReset(BuiltInRegistries.ENTITY_TYPE).marrow$lifecycle();
+            Object preEffectLc = requireRegistryReset(BuiltInRegistries.MOB_EFFECT).marrow$lifecycle();
             Object preSoundLc = requireRegistryReset(BuiltInRegistries.SOUND_EVENT).marrow$lifecycle();
+            Object preParticleLc = requireRegistryReset(BuiltInRegistries.PARTICLE_TYPE).marrow$lifecycle();
             Object preTabLc = requireRegistryReset(BuiltInRegistries.CREATIVE_MODE_TAB).marrow$lifecycle();
             Set<?> preBlockFrozenTags = requireRegistryReset(BuiltInRegistries.BLOCK).marrow$frozenTagKeys();
             Set<?> preItemFrozenTags = requireRegistryReset(BuiltInRegistries.ITEM).marrow$frozenTagKeys();
             Set<?> preEntityFrozenTags = requireRegistryReset(BuiltInRegistries.ENTITY_TYPE).marrow$frozenTagKeys();
+            Set<?> preEffectFrozenTags = requireRegistryReset(BuiltInRegistries.MOB_EFFECT).marrow$frozenTagKeys();
             Set<?> preSoundFrozenTags = requireRegistryReset(BuiltInRegistries.SOUND_EVENT).marrow$frozenTagKeys();
+            Set<?> preParticleFrozenTags = requireRegistryReset(BuiltInRegistries.PARTICLE_TYPE).marrow$frozenTagKeys();
             Set<?> preTabFrozenTags = requireRegistryReset(BuiltInRegistries.CREATIVE_MODE_TAB).marrow$frozenTagKeys();
 
             boolean needBlockUnfreeze = !pendingBlocks.isEmpty();
             boolean needItemUnfreeze = !pendingItems.isEmpty();
             boolean needEntityUnfreeze = !pendingEntities.isEmpty();
+            boolean needEffectUnfreeze = !pendingEffects.isEmpty();
             boolean needSoundUnfreeze = !pendingSounds.isEmpty();
+            boolean needParticleUnfreeze = !pendingParticles.isEmpty();
 
             boolean unfrozeBlock = false;
             boolean unfrozeItem = false;
             boolean unfrozeEntity = false;
+            boolean unfrozeEffect = false;
             boolean unfrozeSound = false;
+            boolean unfrozeParticle = false;
             boolean unfrozeTab = false;
             Object savedBlockTags = null;
             Object savedItemTags = null;
             Object savedEntityTags = null;
+            Object savedEffectTags = null;
             Object savedSoundTags = null;
+            Object savedParticleTags = null;
             Object savedTabTags = null;
 
             ArrayList<Block> addedBlocks = new ArrayList<>(pendingBlocks.size());
             ArrayList<Item> addedItems = new ArrayList<>(pendingItems.size());
             ArrayList<ItemDef88> addedItemDefs = new ArrayList<>(pendingItems.size());
             ArrayList<EntityType<MarrowEntity>> addedEntities = new ArrayList<>(pendingEntities.size());
+            ArrayList<McntDefs.EffectDef> addedEffectDefs = new ArrayList<>(pendingEffects.size());
+            LinkedHashMap<ParticleType<?>, McntDefs.ParticleDef> addedParticles =
+                new LinkedHashMap<>(Math.max(4, pendingParticles.size() * 2));
             IdentityHashMap<Block, Item> prevByBlock = new IdentityHashMap<>();
             Set<Object> newValues = Collections.newSetFromMap(new IdentityHashMap<>());
             int addedSounds = 0;
@@ -1311,9 +1473,18 @@ public final class Mc264RegistrySwap {
                     savedEntityTags = unfreezeForAppend(BuiltInRegistries.ENTITY_TYPE, snap.entityType().intrusive());
                     unfrozeEntity = true;
                 }
+                if (needEffectUnfreeze) {
+                    savedEffectTags = unfreezeForAppend(BuiltInRegistries.MOB_EFFECT, snap.mobEffect().intrusive());
+                    unfrozeEffect = true;
+                }
                 if (needSoundUnfreeze) {
                     savedSoundTags = unfreezeForAppend(BuiltInRegistries.SOUND_EVENT, snap.soundEvent().intrusive());
                     unfrozeSound = true;
+                }
+                if (needParticleUnfreeze) {
+                    savedParticleTags = unfreezeForAppend(
+                        BuiltInRegistries.PARTICLE_TYPE, snap.particleType().intrusive());
+                    unfrozeParticle = true;
                 }
                 if (needTabUnfreeze) {
                     savedTabTags = unfreezeForAppend(
@@ -1354,6 +1525,13 @@ public final class Mc264RegistrySwap {
                     if (existing != null) {
                         itemsByLocalIdx.put(i, existing);
                     }
+                }
+
+                // 4b2. Mob effects (before items so item consumable/potion lookups see new effects).
+                for (PendingEffect pe : pendingEffects) {
+                    MobEffect effect = adapter.registerEffectDef(pe.rebased(), pe.id());
+                    addedEffectDefs.add(pe.rebased());
+                    newValues.add(effect);
                 }
 
                 // 4c. Items: resolve paired block_id by id_hash; keep slot-local tab_id for tab resolution below.
@@ -1409,6 +1587,16 @@ public final class Mc264RegistrySwap {
                     addedSounds = adapter.registerLoadedSounds(soundArr);
                 }
 
+                // 4e2. Particles (plus config-gated-off skips recorded inside the checkpoint).
+                for (PendingParticle pp : pendingParticles) {
+                    ParticleType<?> type = adapter.registerParticleDef(pp.rebased(), pp.id());
+                    addedParticles.put(type, pp.rebased());
+                    newValues.add(type);
+                }
+                for (PendingParticle pp : skippedConfigParticles) {
+                    adapter.recordSkippedParticleDef(pp.rebased(), pp.hash());
+                }
+
                 // 4f. Creative tabs: resolve icon_item_id and tab_id by id_hash via slot-local indices.
                 if (slotTabs.length > 0 || !newModItems.isEmpty()) {
                     int nextTabDef = checkpoint.nextTabDefId();
@@ -1456,8 +1644,14 @@ public final class Mc264RegistrySwap {
                 if (unfrozeEntity) {
                     freezeAfterAppend(BuiltInRegistries.ENTITY_TYPE, savedEntityTags);
                 }
+                if (unfrozeEffect) {
+                    freezeAfterAppend(BuiltInRegistries.MOB_EFFECT, savedEffectTags);
+                }
                 if (unfrozeSound) {
                     freezeAfterAppend(BuiltInRegistries.SOUND_EVENT, savedSoundTags);
+                }
+                if (unfrozeParticle) {
+                    freezeAfterAppend(BuiltInRegistries.PARTICLE_TYPE, savedParticleTags);
                 }
                 if (unfrozeTab) {
                     freezeAfterAppend(BuiltInRegistries.CREATIVE_MODE_TAB, savedTabTags);
@@ -1494,14 +1688,23 @@ public final class Mc264RegistrySwap {
                 if (unfrozeEntity) {
                     refreshComponentLookup(BuiltInRegistries.ENTITY_TYPE);
                 }
+                if (unfrozeEffect) {
+                    refreshComponentLookup(BuiltInRegistries.MOB_EFFECT);
+                }
                 if (unfrozeSound) {
                     refreshComponentLookup(BuiltInRegistries.SOUND_EVENT);
+                }
+                if (unfrozeParticle) {
+                    refreshComponentLookup(BuiltInRegistries.PARTICLE_TYPE);
                 }
                 if (unfrozeTab) {
                     refreshComponentLookup(BuiltInRegistries.CREATIVE_MODE_TAB);
                 }
                 if (!addedEntities.isEmpty() && onNewEntities != null) {
                     onNewEntities.accept(List.copyOf(addedEntities));
+                }
+                if (!addedParticles.isEmpty() && onNewParticles != null) {
+                    onNewParticles.accept(Collections.unmodifiableMap(new LinkedHashMap<>(addedParticles)));
                 }
             } catch (RuntimeException | Error failure) {
                 runRollbackStep(failure, () -> {
@@ -1536,21 +1739,34 @@ public final class Mc264RegistrySwap {
                         failure, BuiltInRegistries.ENTITY_TYPE, preEntityCount,
                         snap.entityType().intrusive(), preEntityLc, preEntityFrozenTags, savedEntityTags);
                 }
+                if (unfrozeEffect) {
+                    rollbackAppendRegistry(
+                        failure, BuiltInRegistries.MOB_EFFECT, preEffectCount,
+                        snap.mobEffect().intrusive(), preEffectLc, preEffectFrozenTags, savedEffectTags);
+                }
                 if (unfrozeSound) {
                     rollbackAppendRegistry(
                         failure, BuiltInRegistries.SOUND_EVENT, preSoundCount,
                         snap.soundEvent().intrusive(), preSoundLc, preSoundFrozenTags, savedSoundTags);
+                }
+                if (unfrozeParticle) {
+                    rollbackAppendRegistry(
+                        failure, BuiltInRegistries.PARTICLE_TYPE, preParticleCount,
+                        snap.particleType().intrusive(), preParticleLc, preParticleFrozenTags, savedParticleTags);
                 }
                 if (unfrozeTab) {
                     rollbackAppendRegistry(
                         failure, BuiltInRegistries.CREATIVE_MODE_TAB, preTabCount,
                         snap.creativeModeTab().intrusive(), preTabLc, preTabFrozenTags, savedTabTags);
                 }
+                if (onRollback != null) {
+                    runRollbackStep(failure, onRollback);
+                }
                 runRollbackStep(failure, () -> adapter.restoreAppendCheckpoint(checkpoint));
                 throw failure;
             }
 
-            // Publish newly appended ItemDef88 metadata into HostCoreRuntime / McntDefs.
+            // Publish newly appended ItemDef88, EffectDef, and ParticleDef metadata into HostCoreRuntime.
             if (!addedItemDefs.isEmpty()) {
                 int baseDef = checkpoint.nextItemDefId();
                 ItemDef88[] relative = new ItemDef88[addedItemDefs.size()];
@@ -1559,13 +1775,21 @@ public final class Mc264RegistrySwap {
                 }
                 adapter.runtime().loadItemDefs(relative, baseDef);
             }
+            if (!addedEffectDefs.isEmpty()) {
+                adapter.runtime().appendEffectDefs(addedEffectDefs.toArray(new McntDefs.EffectDef[0]));
+                adapter.refreshAlwaysEatEffects();
+            }
+            if (!allNewParticleDefs.isEmpty()) {
+                adapter.runtime().appendParticleDefs(allNewParticleDefs.toArray(new McntDefs.ParticleDef[0]));
+            }
 
             if (!addedItems.isEmpty() || addedTabs > 0) {
                 MarrowCreativeReset.resetTabsCache();
             }
 
             int addedStates = Block.BLOCK_STATE_REGISTRY.size() - oldStateCount;
-            int totalAdded = addedBlocks.size() + addedItems.size() + addedEntities.size() + addedSounds + addedTabs;
+            int totalAdded = addedBlocks.size() + addedItems.size() + addedEntities.size()
+                + addedEffectDefs.size() + addedSounds + addedParticles.size() + addedTabs;
             long epoch = currentEpoch;
             if (totalAdded > 0 || !retainedIds.isEmpty()) {
                 appendModeDirty = true;
@@ -1574,8 +1798,10 @@ public final class Mc264RegistrySwap {
             }
             return new AppendResult(
                 true, false, "",
-                addedBlocks.size(), addedItems.size(), addedEntities.size(), addedSounds, addedTabs,
-                addedStates, retainedIds, addedEntities, epoch, computeRegistryIdDigest()
+                addedBlocks.size(), addedItems.size(), addedEntities.size(),
+                addedEffectDefs.size(), addedSounds, addedParticles.size(), addedTabs,
+                addedStates, retainedIds, addedEntities, List.copyOf(addedParticles.keySet()),
+                epoch, computeRegistryIdDigest()
             );
         }
     }
@@ -1591,7 +1817,9 @@ public final class Mc264RegistrySwap {
             if (key.equals(Registries.ITEM)
                 || key.equals(Registries.BLOCK)
                 || key.equals(Registries.ENTITY_TYPE)
+                || key.equals(Registries.MOB_EFFECT)
                 || key.equals(Registries.SOUND_EVENT)
+                || key.equals(Registries.PARTICLE_TYPE)
                 || key.equals(Registries.CREATIVE_MODE_TAB)) {
                 applyMatching(pending, newValues);
             }
@@ -1695,6 +1923,89 @@ public final class Mc264RegistrySwap {
             }
         }
         return true;
+    }
+
+    private static String checkExistingEffectCompat(
+        McntDefs.EffectDef incoming,
+        McntDefs.EffectDef prev,
+        MobEffect existing
+    ) {
+        if (existing != null && !(existing instanceof MarrowMobEffect)) {
+            return "Status effect '" + incoming.id + "' conflicts with existing non-Marrow effect";
+        }
+        McntDefs.EffectDef baseline = prev;
+        if (baseline == null && existing instanceof MarrowMobEffect mme) {
+            baseline = mme.def();
+        }
+        if (baseline == null) {
+            return "Status effect '" + incoming.id + "' conflicts with existing non-Marrow effect";
+        }
+        return checkEffectDefCompat(baseline, incoming);
+    }
+
+    static String checkEffectDefCompat(McntDefs.EffectDef prev, McntDefs.EffectDef incoming) {
+        if (!prev.id.equals(incoming.id)) {
+            return "Status effect '" + incoming.id + "' hash collides with existing '" + prev.id + "'";
+        }
+        if (prev.category != incoming.category) {
+            return "Status effect '" + incoming.id + "' changed category from "
+                + prev.category + " to " + incoming.category;
+        }
+        if (prev.colorRgba != incoming.colorRgba) {
+            return "Status effect '" + incoming.id + "' changed color_rgba from 0x"
+                + Integer.toHexString(prev.colorRgba) + " to 0x" + Integer.toHexString(incoming.colorRgba);
+        }
+        if (prev.isInstant != incoming.isInstant) {
+            return "Status effect '" + incoming.id + "' changed is_instant from "
+                + prev.isInstant + " to " + incoming.isInstant;
+        }
+        if (prev.tickInterval != incoming.tickInterval) {
+            return "Status effect '" + incoming.id + "' changed tick_interval from "
+                + prev.tickInterval + " to " + incoming.tickInterval;
+        }
+        if (prev.flags != incoming.flags) {
+            return "Status effect '" + incoming.id + "' changed flags from 0x"
+                + Integer.toHexString(prev.flags) + " to 0x" + Integer.toHexString(incoming.flags);
+        }
+        return null;
+    }
+
+    private static String checkExistingParticleCompat(McntDefs.ParticleDef incoming, McntDefs.ParticleDef prev) {
+        if (prev == null) {
+            return "Particle type '" + incoming.id() + "' conflicts with existing non-Marrow particle";
+        }
+        return checkParticleDefCompat(prev, incoming);
+    }
+
+    static String checkParticleDefCompat(McntDefs.ParticleDef prev, McntDefs.ParticleDef incoming) {
+        if (!prev.id().equals(incoming.id())) {
+            return "Particle type '" + incoming.id() + "' hash collides with existing '" + prev.id() + "'";
+        }
+        if (prev.flags() != incoming.flags()) {
+            return "Particle type '" + incoming.id() + "' changed flags from 0x"
+                + Integer.toHexString(prev.flags()) + " to 0x" + Integer.toHexString(incoming.flags());
+        }
+        if (prev.colorRgba() != incoming.colorRgba()) {
+            return "Particle type '" + incoming.id() + "' changed color_rgba from 0x"
+                + Integer.toHexString(prev.colorRgba()) + " to 0x" + Integer.toHexString(incoming.colorRgba());
+        }
+        if (Float.compare(prev.size(), incoming.size()) != 0) {
+            return "Particle type '" + incoming.id() + "' changed size from "
+                + prev.size() + " to " + incoming.size();
+        }
+        if (Float.compare(prev.gravity(), incoming.gravity()) != 0) {
+            return "Particle type '" + incoming.id() + "' changed gravity from "
+                + prev.gravity() + " to " + incoming.gravity();
+        }
+        if (prev.lifetimeTicks() != incoming.lifetimeTicks()) {
+            return "Particle type '" + incoming.id() + "' changed lifetime_ticks from "
+                + prev.lifetimeTicks() + " to " + incoming.lifetimeTicks();
+        }
+        if (prev.texId() != incoming.texId()) {
+            return "Particle type '" + incoming.id() + "' changed tex_id from "
+                + prev.texId() + " to " + incoming.texId();
+        }
+        return null;
     }
 
     private static List<String> computeRetainedIds(Collection<String> previousSlotIds, SlotContent slot) {
@@ -2132,12 +2443,32 @@ public final class Mc264RegistrySwap {
         );
     }
 
+    private static McntDefs.EffectDef rebaseEffectDef(McntDefs.EffectDef ed, int newDefId) {
+        if (ed.defId == newDefId) {
+            return ed;
+        }
+        return new McntDefs.EffectDef(
+            newDefId, ed.id, ed.idHash, ed.nameOff, ed.nameLen,
+            ed.colorRgba, ed.category, ed.isInstant, ed.tickInterval, ed.flags
+        );
+    }
+
     private static McntDefs.SoundDef rebaseSoundDef(McntDefs.SoundDef sd, int newDefId) {
         if (sd.defId() == newDefId) {
             return sd;
         }
         return new McntDefs.SoundDef(
             newDefId, sd.id(), sd.idHash(), sd.subtitle(), sd.volume(), sd.pitch(), sd.range(), sd.flags()
+        );
+    }
+
+    private static McntDefs.ParticleDef rebaseParticleDef(McntDefs.ParticleDef pd, int newDefId) {
+        if (pd.defId() == newDefId) {
+            return pd;
+        }
+        return new McntDefs.ParticleDef(
+            newDefId, pd.id(), pd.idHash(), pd.colorRgba(), pd.size(),
+            pd.gravity(), pd.lifetimeTicks(), pd.texId(), pd.flags()
         );
     }
 

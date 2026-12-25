@@ -111,9 +111,13 @@ public final class Mc264EntityInspect {
         this.navPathsThisTick = 0;
     }
 
-    void reset() {
+    void invalidateParticleCache() {
         this.particleByHash64 = null;
         this.particleRegistrySize = -1;
+    }
+
+    void reset() {
+        invalidateParticleCache();
         this.navPathsThisTick = 0;
     }
 

@@ -6809,12 +6809,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ConcurrentHashMap<Long, Block> registeredBlocksByHash = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Item> registeredItemsByHash = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, EntityType<MarrowEntity>> registeredEntitiesByHash = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, McntDefs.EffectDef> registeredEffectDefsByHash = new ConcurrentHashMap<>();
     private final Set<Long> registeredSoundsByHash = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Long, McntDefs.ParticleDef> registeredParticleDefsByHash = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, CreativeModeTab> registeredTabsByHash = new ConcurrentHashMap<>();
     private int nextBlockDefId;
     private int nextItemDefId;
     private int nextEntityDefId;
+    private int nextEffectDefId;
     private int nextSoundDefId;
+    private int nextParticleDefId;
     private int nextTabDefId;
 
     record RegisteredModItem(ItemDef88 def, Item item) {}
@@ -6823,12 +6827,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int nextBlockDefId,
         int nextItemDefId,
         int nextEntityDefId,
+        int nextEffectDefId,
         int nextSoundDefId,
+        int nextParticleDefId,
         int nextTabDefId,
         Map<Integer, Block> blocksByDefId,
         Map<Integer, Item> itemsByDefId,
         Map<Integer, EntityType<MarrowEntity>> entitiesByDefId,
         Map<EntityType<?>, McntDefs.EntityDef> entityDefsByType,
+        Map<ParticleType<?>, McntDefs.ParticleDef> particlesByType,
         Map<CreativeModeTab, List<Item>> tabItems,
         Map<Identifier, List<Item>> vanillaTabItems,
         Map<Identifier, List<Mc264ItemDisplay.PlacedItem>> tabPlacements,
@@ -6836,7 +6843,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Map<Long, Block> blocksByHash,
         Map<Long, Item> itemsByHash,
         Map<Long, EntityType<MarrowEntity>> entitiesByHash,
+        Map<Long, McntDefs.EffectDef> effectDefsByHash,
         Set<Long> soundsByHash,
+        Map<Long, McntDefs.ParticleDef> particleDefsByHash,
         Map<Long, CreativeModeTab> tabsByHash,
         Map<Item, Component[]> staticItemTooltips
     ) {}
@@ -6861,7 +6870,26 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     McntDefs.BlockDef registeredBlockDefByHash(long hash) { return registeredBlockDefsByHash.get(hash); }
     Item registeredItemByHash(long hash) { return registeredItemsByHash.get(hash); }
     EntityType<MarrowEntity> registeredEntityByHash(long hash) { return registeredEntitiesByHash.get(hash); }
+    McntDefs.EffectDef registeredEffectDefByHash(long hash) { return registeredEffectDefsByHash.get(hash); }
     boolean hasRegisteredSoundHash(long hash) { return registeredSoundsByHash.contains(hash); }
+    McntDefs.ParticleDef registeredParticleDefByHash(long hash) { return registeredParticleDefsByHash.get(hash); }
+    McntDefs.ParticleDef registeredParticleDef(ParticleType<?> type) {
+        return type != null ? registeredParticles.get(type) : null;
+    }
+    boolean isParticleConfigDisabled(McntDefs.ParticleDef pd, Identifier parsed) {
+        return (pd.flags() & McntDefs.PART_FLAG_CONFIG_GATED) != 0
+            && Mc264BiomeClimate.isParticleRegistrationDisabled(runtime.gameDir(), parsed.getNamespace());
+    }
+    synchronized void recordSkippedParticleDef(McntDefs.ParticleDef pd, long hash) {
+        registeredParticleDefsByHash.putIfAbsent(hash, pd);
+        nextParticleDefId = Math.max(nextParticleDefId, pd.defId() + 1);
+    }
+    void refreshAlwaysEatEffects() {
+        playerOps.refreshAlwaysEatEffects(runtime.effectDefs());
+    }
+    boolean hasAlwaysEatEffect(Identifier id) {
+        return playerOps.hasAlwaysEatEffect(id);
+    }
     CreativeModeTab registeredTabByHash(long hash) { return registeredTabsByHash.get(hash); }
     List<Item> vanillaCreativeTabItemsFor(Identifier id) { return vanillaCreativeTabItems.get(id); }
     boolean hasModCreativeTabItems(CreativeModeTab tab) { return tab != null && creativeTabItems.containsKey(tab); }
@@ -6870,14 +6898,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int nb = Math.max(nextBlockDefId, runtime.blockDefs().length);
         int ni = Math.max(nextItemDefId, runtime.itemDefs().length);
         int ne = Math.max(nextEntityDefId, runtime.entityDefs().length);
+        int nf = Math.max(nextEffectDefId, runtime.effectDefs().length);
         int ns = Math.max(nextSoundDefId, runtime.soundDefs().length);
+        int np = Math.max(nextParticleDefId, runtime.particleDefs().length);
         int nt = Math.max(nextTabDefId, runtime.creativeTabDefs().length);
+        Map<ParticleType<?>, McntDefs.ParticleDef> particlesSnap;
+        synchronized (registeredParticles) {
+            particlesSnap = new LinkedHashMap<>(registeredParticles);
+        }
         return new AppendCheckpoint(
-            nb, ni, ne, ns, nt,
+            nb, ni, ne, nf, ns, np, nt,
             new HashMap<>(registeredBlocksByDefId),
             new HashMap<>(registeredItemsByDefId),
             new HashMap<>(registeredEntitiesByDefId),
             new HashMap<>(registeredEntityDefsByType),
+            particlesSnap,
             new HashMap<>(creativeTabItems),
             new HashMap<>(vanillaCreativeTabItems),
             new HashMap<>(creativeTabPlacements),
@@ -6885,7 +6920,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             new HashMap<>(registeredBlocksByHash),
             new HashMap<>(registeredItemsByHash),
             new HashMap<>(registeredEntitiesByHash),
+            new HashMap<>(registeredEffectDefsByHash),
             new HashSet<>(registeredSoundsByHash),
+            new HashMap<>(registeredParticleDefsByHash),
             new HashMap<>(registeredTabsByHash),
             runtime.isDedicatedServer() ? Map.of() : Mc264ItemTooltips.snapshotStaticTooltips()
         );
@@ -6895,7 +6932,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         nextBlockDefId = cp.nextBlockDefId();
         nextItemDefId = cp.nextItemDefId();
         nextEntityDefId = cp.nextEntityDefId();
+        nextEffectDefId = cp.nextEffectDefId();
         nextSoundDefId = cp.nextSoundDefId();
+        nextParticleDefId = cp.nextParticleDefId();
         nextTabDefId = cp.nextTabDefId();
         registeredBlocksByDefId.clear();
         registeredBlocksByDefId.putAll(cp.blocksByDefId());
@@ -6905,6 +6944,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         registeredEntitiesByDefId.putAll(cp.entitiesByDefId());
         registeredEntityDefsByType.clear();
         registeredEntityDefsByType.putAll(cp.entityDefsByType());
+        synchronized (registeredParticles) {
+            registeredParticles.clear();
+            registeredParticles.putAll(cp.particlesByType());
+        }
         creativeTabItems.clear();
         creativeTabItems.putAll(cp.tabItems());
         vanillaCreativeTabItems.clear();
@@ -6919,8 +6962,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         registeredItemsByHash.putAll(cp.itemsByHash());
         registeredEntitiesByHash.clear();
         registeredEntitiesByHash.putAll(cp.entitiesByHash());
+        registeredEffectDefsByHash.clear();
+        registeredEffectDefsByHash.putAll(cp.effectDefsByHash());
         registeredSoundsByHash.clear();
         registeredSoundsByHash.addAll(cp.soundsByHash());
+        registeredParticleDefsByHash.clear();
+        registeredParticleDefsByHash.putAll(cp.particleDefsByHash());
         registeredTabsByHash.clear();
         registeredTabsByHash.putAll(cp.tabsByHash());
         if (!runtime.isDedicatedServer()) {
@@ -6945,6 +6992,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         particleByHash32 = null;
         particleIndexRegistrySize = -1;
         particleIndexPackEpoch = -1L;
+        entityInspect.invalidateParticleCache();
         clearPatchMetaCache();
         lastTagsServer = null;
         lastTagsClientLevel = null;
@@ -6985,13 +7033,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         registeredBlocksByHash.clear();
         registeredItemsByHash.clear();
         registeredEntitiesByHash.clear();
+        registeredEffectDefsByHash.clear();
         registeredSoundsByHash.clear();
+        registeredParticleDefsByHash.clear();
         registeredTabsByHash.clear();
         nextBlockDefId = 0;
         nextItemDefId = 0;
         nextEntityDefId = 0;
+        nextEffectDefId = 0;
         nextSoundDefId = 0;
+        nextParticleDefId = 0;
         nextTabDefId = 0;
+        playerOps.refreshAlwaysEatEffects(null);
         transientAliases.clear(true);
         transientAliasFullWarned = false;
         serverPlayerOverflow.reset();
@@ -7141,11 +7194,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             registered++;
         }
-        registered += registerLoadedEffects(runtime.effectDefs());
+        McntDefs.EffectDef[] effects = runtime.effectDefs();
+        nextEffectDefId = Math.max(nextEffectDefId, effects.length);
+        registered += registerLoadedEffects(effects);
         McntDefs.SoundDef[] sounds = runtime.soundDefs();
         nextSoundDefId = Math.max(nextSoundDefId, sounds.length);
         registered += registerLoadedSounds(sounds);
-        registered += registerLoadedParticles(runtime.particleDefs());
+        McntDefs.ParticleDef[] particles = runtime.particleDefs();
+        nextParticleDefId = Math.max(nextParticleDefId, particles.length);
+        registered += registerLoadedParticles(particles);
         registered += playerOps.registerCustomStats(runtime.customStatDefs());
         registered += playerOps.registerGameRules(runtime.gameRuleDefs());
         registered += attributes.registerCriterionTriggers(runtime.criterionTriggerDefs());
@@ -7165,13 +7222,26 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 continue;
             }
             if (BuiltInRegistries.MOB_EFFECT.containsKey(parsed)) {
+                MobEffect existing = BuiltInRegistries.MOB_EFFECT.getValue(parsed);
+                if (existing instanceof MarrowMobEffect mme) {
+                    registeredEffectDefsByHash.putIfAbsent(
+                        Mc264RegistrySwap.effectiveHash(ed.idHash, ed.id), mme.def());
+                }
+                nextEffectDefId = Math.max(nextEffectDefId, ed.defId + 1);
                 continue;
             }
-            ResourceKey<MobEffect> key = ResourceKey.create(Registries.MOB_EFFECT, parsed);
-            Registry.register(BuiltInRegistries.MOB_EFFECT, key, new MarrowMobEffect(ed));
+            registerEffectDef(ed, parsed);
             count++;
         }
         return count;
+    }
+
+    synchronized MobEffect registerEffectDef(McntDefs.EffectDef ed, Identifier parsed) {
+        ResourceKey<MobEffect> key = ResourceKey.create(Registries.MOB_EFFECT, parsed);
+        MobEffect effect = Registry.register(BuiltInRegistries.MOB_EFFECT, key, new MarrowMobEffect(ed));
+        registeredEffectDefsByHash.put(Mc264RegistrySwap.effectiveHash(ed.idHash, ed.id), ed);
+        nextEffectDefId = Math.max(nextEffectDefId, ed.defId + 1);
+        return effect;
     }
 
     private int registerLoadedParticles(McntDefs.ParticleDef[] particles) {
@@ -7182,22 +7252,36 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 runtime.diagnostics().warn("MCNT_PARTICLE_ID", "Skipping invalid particle ID: " + pd.id());
                 continue;
             }
+            long hash = Mc264RegistrySwap.effectiveHash(pd.idHash(), pd.id());
             if (BuiltInRegistries.PARTICLE_TYPE.containsKey(parsed)) {
+                ParticleType<?> existing = BuiltInRegistries.PARTICLE_TYPE.getValue(parsed);
+                McntDefs.ParticleDef existingDef = existing != null ? registeredParticles.get(existing) : null;
+                if (existingDef != null) {
+                    registeredParticleDefsByHash.putIfAbsent(hash, existingDef);
+                }
+                nextParticleDefId = Math.max(nextParticleDefId, pd.defId() + 1);
                 continue;
             }
-            if ((pd.flags() & McntDefs.PART_FLAG_CONFIG_GATED) != 0
-                && Mc264BiomeClimate.isParticleRegistrationDisabled(runtime.gameDir(), parsed.getNamespace())) {
+            if (isParticleConfigDisabled(pd, parsed)) {
+                recordSkippedParticleDef(pd, hash);
                 continue;
             }
-            ResourceKey<ParticleType<?>> key = ResourceKey.create(Registries.PARTICLE_TYPE, parsed);
-            ParticleType<?> created = (pd.flags() & McntDefs.PART_FLAG_BLOCK_STATE) != 0
-                ? new Mc264BiomeClimate.MarrowBlockParticleType(pd.overrideLimiter())
-                : new MarrowParticleType(pd.overrideLimiter());
-            ParticleType<?> type = Registry.register(BuiltInRegistries.PARTICLE_TYPE, key, created);
-            registeredParticles.put(type, pd);
+            registerParticleDef(pd, parsed);
             count++;
         }
         return count;
+    }
+
+    synchronized ParticleType<?> registerParticleDef(McntDefs.ParticleDef pd, Identifier parsed) {
+        ResourceKey<ParticleType<?>> key = ResourceKey.create(Registries.PARTICLE_TYPE, parsed);
+        ParticleType<?> created = (pd.flags() & McntDefs.PART_FLAG_BLOCK_STATE) != 0
+            ? new Mc264BiomeClimate.MarrowBlockParticleType(pd.overrideLimiter())
+            : new MarrowParticleType(pd.overrideLimiter());
+        ParticleType<?> type = Registry.register(BuiltInRegistries.PARTICLE_TYPE, key, created);
+        registeredParticles.put(type, pd);
+        registeredParticleDefsByHash.put(Mc264RegistrySwap.effectiveHash(pd.idHash(), pd.id()), pd);
+        nextParticleDefId = Math.max(nextParticleDefId, pd.defId() + 1);
+        return type;
     }
 
     synchronized Block registerBlockDef(

@@ -2164,7 +2164,13 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 PARTICLES, "onRegisterParticleProviders",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
-                Arg.aload(0))
+                Arg.aload(0)),
+            Hook.tail(
+                "<init>",
+                "()V",
+                CLIENT_REGISTRY_SWAP, "onParticleResourcesInit",
+                "(Ljava/util/Map;)V",
+                Arg.field(CLS_PARTICLE_RESOURCES, "providers", "Ljava/util/Map;"))
         )),
         Map.entry(CLS_WINDOW, List.of(
             Hook.head(

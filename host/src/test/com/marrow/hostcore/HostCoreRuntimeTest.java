@@ -12368,8 +12368,39 @@ public final class HostCoreRuntimeTest {
             // Also test loadContentDefsFromMountedClots clearing pre-existing effects when no MCNT present.
             rt.loadContentDefs(buildMcntWithEffects(new String[] { "demo:glow" }, new long[] { Xxh64.hash("demo:glow") }));
             checkEq(1, rt.effectDefs().length, "effect loaded");
+            rt.appendEffectDefs(new McntDefs.EffectDef[] {
+                new McntDefs.EffectDef(1, "demo:dash", Xxh64.hash("demo:dash"), 0, 0,
+                    0x112233FF, McntDefs.EFF_BENEFICIAL, false, 10, McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT)
+            });
+            rt.appendEffectDefs(null);
+            rt.appendEffectDefs(new McntDefs.EffectDef[0]);
+            checkEq(2, rt.effectDefs().length, "appendEffectDefs preserves existing slot and appends");
+            checkEq("demo:glow", rt.effectDefs()[0].id, "appendEffectDefs keeps slot 0");
+            checkEq("demo:dash", rt.effectDefs()[1].id, "appendEffectDefs places new effect at slot 1");
+            rt.appendParticleDefs(new McntDefs.ParticleDef[] {
+                new McntDefs.ParticleDef(0, "demo:spark", Xxh64.hash("demo:spark"),
+                    0xFFFFFFFF, 0.2f, 0.0f, 20, 0, McntDefs.PART_FLAG_FULLBRIGHT)
+            });
+            rt.appendParticleDefs(null);
+            checkEq(1, rt.particleDefs().length, "appendParticleDefs appends particle");
+            checkEq("demo:spark", rt.particleDefs()[0].id(), "appendParticleDefs keeps id");
+            boolean nullEffRejected = false;
+            try {
+                rt.appendEffectDefs(new McntDefs.EffectDef[] { null });
+            } catch (NullPointerException expected) {
+                nullEffRejected = true;
+            }
+            check(nullEffRejected && rt.effectDefs().length == 2, "appendEffectDefs rejects null entry atomically");
+            boolean nullPrtRejected = false;
+            try {
+                rt.appendParticleDefs(new McntDefs.ParticleDef[] { null });
+            } catch (NullPointerException expected) {
+                nullPrtRejected = true;
+            }
+            check(nullPrtRejected && rt.particleDefs().length == 1, "appendParticleDefs rejects null entry atomically");
             rt.loadContentDefsFromMountedClots();
             checkEq(0, rt.effectDefs().length, "loadContentDefsFromMountedClots clears stale effectDefs when no MCNT");
+            checkEq(0, rt.particleDefs().length, "loadContentDefsFromMountedClots clears stale particleDefs when no MCNT");
 
             // Non-empty baseline recorded on fresh runtime and kept immutable.
             HostCoreRuntime rtBase = new HostCoreRuntime(new MockBackend(), dir.resolve("game2"), HostAbi.MC_26_4_1, true, false, false);

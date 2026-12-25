@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.VirtualPackV2;
@@ -7,6 +8,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
+import java.util.List;
 import java.util.Map;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockColors;
@@ -48,11 +50,13 @@ public final class Mc264Particles {
 
     private static final VarHandle VH_SPRITE_SETS;
     private static final MethodHandle MH_NEW_MUTABLE_SPRITE_SET;
+    private static final MethodHandle MH_REBIND_SPRITE_SET;
     private static final Throwable HANDLE_INIT_ERROR;
 
     static {
         VarHandle spriteSets = null;
         MethodHandle newSpriteSet = null;
+        MethodHandle rebindSpriteSet = null;
         Throwable err = null;
         try {
             MethodHandles.Lookup self = MethodHandles.lookup();
@@ -64,11 +68,13 @@ public final class Mc264Particles {
                 ParticleResources.class.getClassLoader());
             MethodHandles.Lookup msLookup = MethodHandles.privateLookupIn(mutableCls, self);
             newSpriteSet = msLookup.findConstructor(mutableCls, MethodType.methodType(void.class));
+            rebindSpriteSet = msLookup.findVirtual(mutableCls, "rebind", MethodType.methodType(void.class, List.class));
         } catch (ReflectiveOperationException | RuntimeException e) {
             err = e;
         }
         VH_SPRITE_SETS = spriteSets;
         MH_NEW_MUTABLE_SPRITE_SET = newSpriteSet;
+        MH_REBIND_SPRITE_SET = rebindSpriteSet;
         HANDLE_INIT_ERROR = err;
     }
 
@@ -79,19 +85,40 @@ public final class Mc264Particles {
      * {@link ParticleProvider} (and {@code SPRITE_SETS} slot when {@code assets/<ns>/particles/<path>.json}
      * exists) for every {@code TBL_PARTICLE} registered by {@link Mc264Adapter}.
      */
-    @SuppressWarnings("unchecked")
     public static void onRegisterParticleProviders(WritableRegistry<ParticleProvider<?>> registry) {
-        if (registry == null) {
+        registerParticleProvidersFor(
+            registry,
+            Mc264Adapter.registeredParticleEntries(),
+            Mc264Adapter.activeDiagnostics(),
+            Mc264Adapter.activeVirtualPack(),
+            false
+        );
+    }
+
+    /**
+     * Registers a distinct {@link ParticleProvider} for each entry in {@code entries} not already
+     * present in {@code registry}. Every allocated {@code MutableSpriteSet} is pre-bound to an
+     * empty list so spawning before {@code ParticleResources.reload} completes returns {@code null}
+     * instead of throwing {@link NullPointerException}.
+     *
+     * <p>When {@code alwaysAllocateSpriteSet} is {@code true} (mid-world {@code APPEND_ONLY} loads,
+     * where {@code VirtualPackV2} mounts the staged {@code .clot} after registry append), a
+     * {@code SPRITE_SETS} slot is always allocated so the subsequent
+     * {@code Minecraft.reloadResourcePacks()} binds {@code assets/<ns>/particles/<path>.json}.
+     */
+    @SuppressWarnings("unchecked")
+    static void registerParticleProvidersFor(
+        WritableRegistry<ParticleProvider<?>> registry,
+        Map<ParticleType<?>, McntDefs.ParticleDef> entries,
+        HostDiagRing diag,
+        VirtualPackV2 vpack,
+        boolean alwaysAllocateSpriteSet
+    ) {
+        if (registry == null || entries == null || entries.isEmpty()) {
             return;
         }
-        Map<ParticleType<?>, McntDefs.ParticleDef> entries = Mc264Adapter.registeredParticleEntries();
-        if (entries.isEmpty()) {
-            return;
-        }
-        HostDiagRing diag = Mc264Adapter.activeDiagnostics();
-        VirtualPackV2 vpack = Mc264Adapter.activeVirtualPack();
         Map<Object, Object> spriteSets = null;
-        if (VH_SPRITE_SETS != null && MH_NEW_MUTABLE_SPRITE_SET != null) {
+        if (handlesReady()) {
             spriteSets = (Map<Object, Object>) VH_SPRITE_SETS.get();
         } else if (diag != null) {
             diag.warn("MCNT_PARTICLE_HANDLE_FAIL",
@@ -101,6 +128,9 @@ public final class Mc264Particles {
         for (Map.Entry<ParticleType<?>, McntDefs.ParticleDef> e : entries.entrySet()) {
             ParticleType<?> type = e.getKey();
             McntDefs.ParticleDef def = e.getValue();
+            if (type == null || def == null) {
+                continue;
+            }
             Identifier id = BuiltInRegistries.PARTICLE_TYPE.getKey(type);
             if (id == null) {
                 continue;
@@ -109,12 +139,13 @@ public final class Mc264Particles {
             if (registry.containsKey(key)) {
                 continue;
             }
-            boolean hasDesc = vpack != null
-                && vpack.resourceExists(false, id.getNamespace(), "particles/" + id.getPath() + ".json");
+            boolean hasDesc = alwaysAllocateSpriteSet || (vpack != null
+                && vpack.resourceExists(false, id.getNamespace(), "particles/" + id.getPath() + ".json"));
             SpriteSet spriteSet = null;
             if (hasDesc && spriteSets != null) {
                 try {
                     Object created = MH_NEW_MUTABLE_SPRITE_SET.invoke();
+                    MH_REBIND_SPRITE_SET.invoke(created, List.of());
                     spriteSets.put(key, created);
                     spriteSet = (SpriteSet) created;
                 } catch (Throwable t) {
@@ -133,9 +164,32 @@ public final class Mc264Particles {
         }
     }
 
+    /**
+     * Emits {@code MCNT_PARTICLE_NO_SPRITES} warnings for newly appended particles whose mounted
+     * {@link VirtualPackV2} still lacks {@code assets/<ns>/particles/<path>.json}.
+     */
+    static void warnMissingParticleDescriptions(HostCoreRuntime runtime, List<ParticleType<?>> types) {
+        if (runtime == null || types == null || types.isEmpty()) {
+            return;
+        }
+        HostDiagRing diag = runtime.diagnostics();
+        VirtualPackV2 vpack = runtime.getVirtualPack();
+        if (diag == null || vpack == null) {
+            return;
+        }
+        for (ParticleType<?> type : types) {
+            Identifier id = type != null ? BuiltInRegistries.PARTICLE_TYPE.getKey(type) : null;
+            if (id != null && !vpack.resourceExists(false, id.getNamespace(), "particles/" + id.getPath() + ".json")) {
+                diag.warn("MCNT_PARTICLE_NO_SPRITES",
+                    "Missing assets/" + id.getNamespace() + "/particles/" + id.getPath()
+                        + ".json for TBL_PARTICLE " + id + "; provider stays empty until supplied");
+            }
+        }
+    }
+
     /** Returns {@code true} when {@code ParticleResources} private handles resolved cleanly. */
     static boolean handlesReady() {
-        return VH_SPRITE_SETS != null && MH_NEW_MUTABLE_SPRITE_SET != null;
+        return VH_SPRITE_SETS != null && MH_NEW_MUTABLE_SPRITE_SET != null && MH_REBIND_SPRITE_SET != null;
     }
 
     private static final class MarrowSpriteParticleProvider<T extends ParticleOptions> implements ParticleProvider<T> {

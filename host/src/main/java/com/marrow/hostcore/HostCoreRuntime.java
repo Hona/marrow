@@ -5995,6 +5995,42 @@ public final class HostCoreRuntime {
         return (int) next;
     }
 
+    /**
+     * Appends newly registered, already-rebased {@link McntDefs.EffectDef} entries to
+     * {@link #effectDefs()} without clearing or shifting existing {@code defId} slots.
+     */
+    public synchronized void appendEffectDefs(McntDefs.EffectDef[] defs) {
+        if (defs == null || defs.length == 0) {
+            return;
+        }
+        for (int i = 0; i < defs.length; i++) {
+            Objects.requireNonNull(defs[i], "effectDef[" + i + "]");
+        }
+        McntDefs.EffectDef[] prev = this.effectDefs;
+        McntDefs.EffectDef[] merged = java.util.Arrays.copyOf(prev, prev.length + defs.length);
+        System.arraycopy(defs, 0, merged, prev.length, defs.length);
+        this.effectDefs = merged;
+        this.hasContentDefs = true;
+    }
+
+    /**
+     * Appends newly registered, already-rebased {@link McntDefs.ParticleDef} entries to
+     * {@link #particleDefs()} without clearing or shifting existing {@code defId} slots.
+     */
+    public synchronized void appendParticleDefs(McntDefs.ParticleDef[] defs) {
+        if (defs == null || defs.length == 0) {
+            return;
+        }
+        for (int i = 0; i < defs.length; i++) {
+            Objects.requireNonNull(defs[i], "particleDef[" + i + "]");
+        }
+        McntDefs.ParticleDef[] prev = this.particleDefs;
+        McntDefs.ParticleDef[] merged = java.util.Arrays.copyOf(prev, prev.length + defs.length);
+        System.arraycopy(defs, 0, merged, prev.length, defs.length);
+        this.particleDefs = merged;
+        this.hasContentDefs = true;
+    }
+
     private synchronized void installItemDefs(ItemDef88[] defs, boolean clearExisting) {
         if (clearExisting) {
             McntDefs.clearItemDefs();

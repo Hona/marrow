@@ -36,12 +36,17 @@ import java.util.stream.Stream;
 import java.util.zip.CRC32;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.core.registries.BuiltInClientRegistries;
+import net.minecraft.client.core.registries.ClientRegistries;
+import net.minecraft.client.particle.ParticleProvider;
+import net.minecraft.client.particle.ParticleResources;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.Registry;
 import net.minecraft.core.component.DataComponentInitializers;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.particles.ParticleType;
+import net.minecraft.core.particles.SimpleParticleType;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
@@ -54,6 +59,7 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.tags.TagLoader;
 import net.minecraft.util.Mth;
+import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.item.CreativeModeTab;
@@ -1034,10 +1040,25 @@ public final class Mc264RegistrySwapTest {
             check(runtime.packEpoch() > epochPreHookFail, "afterSharedRebuild rollback bumps packEpoch");
             runtime.clearContentDefs();
 
-            // 12. appendContent rollback when componentLookupProvider throws (and when onNewEntities throws).
+            // 12. appendContent rollback when componentLookupProvider, onNewEntities, or onNewParticles throws.
+            ParticleResources liveParticleResources = new ParticleResources();
+            int vSpriteSets = Mc264ClientRegistrySwap.particleSpriteSetCount();
+            check(vSpriteSets > 0, "vanilla ParticleResources.SPRITE_SETS captured");
             TagKey<Block> rbTag = TagKey.create(Registries.BLOCK, Identifier.parse("rb:keep"));
             BuiltInRegistries.BLOCK.prepareTagReload(new TagLoader.LoadResult<>(
                 Registries.BLOCK, Map.of(rbTag, List.of(stoneHolder))
+            )).apply();
+            Holder<MobEffect> speedHolder = BuiltInRegistries.MOB_EFFECT
+                .get(Identifier.parse("minecraft:speed")).orElseThrow();
+            TagKey<MobEffect> rbEffTag = TagKey.create(Registries.MOB_EFFECT, Identifier.parse("rb:keep_eff"));
+            BuiltInRegistries.MOB_EFFECT.prepareTagReload(new TagLoader.LoadResult<>(
+                Registries.MOB_EFFECT, Map.of(rbEffTag, List.of(speedHolder))
+            )).apply();
+            Holder<ParticleType<?>> flameHolder = BuiltInRegistries.PARTICLE_TYPE
+                .get(Identifier.parse("minecraft:flame")).orElseThrow();
+            TagKey<ParticleType<?>> rbPrtTag = TagKey.create(Registries.PARTICLE_TYPE, Identifier.parse("rb:keep_prt"));
+            BuiltInRegistries.PARTICLE_TYPE.prepareTagReload(new TagLoader.LoadResult<>(
+                Registries.PARTICLE_TYPE, Map.of(rbPrtTag, List.of(flameHolder))
             )).apply();
             HolderLookup.Provider throwingLookup = new HolderLookup.Provider() {
                 @Override
@@ -1057,11 +1078,15 @@ public final class Mc264RegistrySwapTest {
                 .blockItem("rb:blk", 0, 0)
                 .plainItem("rb:vitem", 16, 1)
                 .entity("rb:ent")
+                .effect("rb:eff", 0x112233FF, McntDefs.EFF_BENEFICIAL, false, 20, McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT)
                 .sound("rb:snd", 0.0f, 0)
+                .particle("rb:prt", 0x445566FF, 0.25f, 0.0f, 15, McntDefs.PART_FLAG_FULLBRIGHT)
                 .tab("rb:tab", "RB", 0, 0)
                 .tab("minecraft:building_blocks", "Building Blocks", 1, 0)
                 .build();
             Mc264RegistrySwap.SlotContent rbSlot = Mc264RegistrySwap.parseMcnt(rbSlotBytes);
+            ResourceKey<ParticleProvider<?>> rbPrtKey =
+                ResourceKey.create(ClientRegistries.PARTICLE_PROVIDER, Identifier.parse("rb:prt"));
             long epochPreRb = runtime.packEpoch();
             boolean compFailThrew = false;
             try {
@@ -1077,7 +1102,17 @@ public final class Mc264RegistrySwapTest {
             checkEq(epochPreRb, runtime.packEpoch(), "packEpoch unchanged after append rollback");
             check(adapter.vanillaCreativeTabItemsFor(buildingBlocksId) == null,
                 "vanillaCreativeTabItems restored after append rollback");
-            check(stoneHolder.is(rbTag), "live tags preserved after append rollback");
+            checkEq(0, runtime.effectDefs().length, "runtime.effectDefs unchanged after append rollback");
+            checkEq(0, runtime.particleDefs().length, "runtime.particleDefs unchanged after append rollback");
+            check(Mc264Adapter.registeredParticleEntries().isEmpty(),
+                "registeredParticles restored after append rollback");
+            check(!adapter.hasAlwaysEatEffect(Identifier.parse("rb:eff")),
+                "alwaysEatEffects unchanged after append rollback");
+            checkEq(vSpriteSets, Mc264ClientRegistrySwap.particleSpriteSetCount(),
+                "SPRITE_SETS unchanged after append rollback");
+            check(stoneHolder.is(rbTag), "live BLOCK tags preserved after append rollback");
+            check(speedHolder.is(rbEffTag), "live MOB_EFFECT tags preserved after append rollback");
+            check(flameHolder.is(rbPrtTag), "live PARTICLE_TYPE tags preserved after append rollback");
 
             // 12b. appendContent rollback when onNewEntities throws.
             boolean entCbThrew = false;
@@ -1094,6 +1129,52 @@ public final class Mc264RegistrySwapTest {
             assertAllSixFrozen("after appendContent onNewEntities rollback");
             check(!Mc264RegistrySwap.isAppendModeDirty(), "appendModeDirty stays false after onNewEntities rollback");
             checkEq(epochPreRb, runtime.packEpoch(), "packEpoch unchanged after onNewEntities rollback");
+            check(Mc264Adapter.registeredParticleEntries().isEmpty(),
+                "registeredParticles restored after onNewEntities rollback");
+            checkEq(0, runtime.effectDefs().length, "effectDefs unchanged after onNewEntities rollback");
+            checkEq(0, runtime.particleDefs().length, "particleDefs unchanged after onNewEntities rollback");
+
+            // 12c. appendContent rollback when onNewParticles throws AFTER ENTITY_RENDERER and
+            // PARTICLE_PROVIDER / SPRITE_SETS / ParticleResources.providers were appended.
+            boolean prtCbThrew = false;
+            Runnable[] testRbs = new Runnable[2];
+            SimpleParticleType[] capturedRbPrt = new SimpleParticleType[1];
+            try {
+                Mc264RegistrySwap.appendContent(
+                    adapter, rbSlot, List.of(), null, reloadableLookup,
+                    ents -> testRbs[0] = Mc264ClientRegistrySwap.appendEntityRenderersWithRollback(adapter, ents),
+                    prts -> {
+                        testRbs[1] = Mc264ClientRegistrySwap.appendParticleProvidersWithRollback(adapter, prts);
+                        capturedRbPrt[0] = (SimpleParticleType) prts.keySet().iterator().next();
+                        check(Mc264ClientRegistrySwap.hasParticleSpriteSet(rbPrtKey),
+                            "SPRITE_SETS populated before synthetic failure");
+                        check(liveParticleResources.getProvider(capturedRbPrt[0]) != null,
+                            "ParticleResources.providers populated before synthetic failure");
+                        throw new IllegalStateException("synthetic particle provider failure");
+                    },
+                    () -> Mc264ClientRegistrySwap.runClientRollbacks(testRbs));
+            } catch (IllegalStateException expected) {
+                prtCbThrew = true;
+            }
+            check(prtCbThrew, "appendContent propagates onNewParticles failure");
+            assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
+                "after appendContent onNewParticles rollback");
+            assertAllSixFrozen("after appendContent onNewParticles rollback");
+            check(!Mc264ClientRegistrySwap.hasParticleSpriteSet(rbPrtKey)
+                    && Mc264ClientRegistrySwap.particleSpriteSetCount() == vSpriteSets,
+                "SPRITE_SETS rolled back after onNewParticles failure");
+            check(capturedRbPrt[0] != null && liveParticleResources.getProvider(capturedRbPrt[0]) == null,
+                "ParticleResources.providers rolled back after onNewParticles failure");
+            check(Mc264Adapter.registeredParticleEntries().isEmpty(),
+                "registeredParticles restored after onNewParticles rollback");
+            check(adapter.registeredEffectDefByHash(Xxh64.hash("rb:eff")) == null,
+                "registeredEffectDefsByHash restored after onNewParticles rollback");
+            check(adapter.registeredParticleDefByHash(Xxh64.hash("rb:prt")) == null,
+                "registeredParticleDefsByHash restored after onNewParticles rollback");
+            check(!Mc264RegistrySwap.isAppendModeDirty(), "appendModeDirty stays false after onNewParticles rollback");
+            checkEq(epochPreRb, runtime.packEpoch(), "packEpoch unchanged after onNewParticles rollback");
+            check(speedHolder.is(rbEffTag), "live MOB_EFFECT tags preserved after onNewParticles rollback");
+            check(flameHolder.is(rbPrtTag), "live PARTICLE_TYPE tags preserved after onNewParticles rollback");
 
             // 13. appendContent rejects dedicated-server runtime even when server == null.
             Path dedDir = Files.createTempDirectory("marrow-reg-swap-ded-");
@@ -1157,6 +1238,205 @@ public final class Mc264RegistrySwapTest {
             checkEq(vPartProviders, BuiltInClientRegistries.PARTICLE_PROVIDER.size(),
                 "PARTICLE_PROVIDER restored to vanilla");
             check(Mc264Adapter.registeredParticleEntries().isEmpty(), "registeredParticles cleared on vanilla restore");
+
+            // 13c. Mid-world APPEND_ONLY with TBL_EFFECT + TBL_PARTICLE (happy path, live tags,
+            // ParticleResources lookup, pre-bound empty MutableSpriteSet, retainedIds, fail-closed
+            // edits/conflicts, and PART_FLAG_CONFIG_GATED).
+            runtime.loadContentDefs(fxPackA);
+            Mc264RegistrySwap.FullRebuildResult resFxSeed = Mc264ClientRegistrySwap.fullRebuild(adapter);
+            MobEffect glowEff = BuiltInRegistries.MOB_EFFECT.getValue(Identifier.parse("fxa:glow"));
+            SimpleParticleType sparkPrt =
+                (SimpleParticleType) BuiltInRegistries.PARTICLE_TYPE.getValue(Identifier.parse("fxa:spark"));
+            int glowNumId = BuiltInRegistries.MOB_EFFECT.getId(glowEff);
+            int sparkNumId = BuiltInRegistries.PARTICLE_TYPE.getId(sparkPrt);
+            int sparkProvNumId = BuiltInClientRegistries.PARTICLE_PROVIDER.getId(
+                BuiltInClientRegistries.PARTICLE_PROVIDER.getValue(Identifier.parse("fxa:spark")));
+            check(liveParticleResources.getProvider(sparkPrt) != null,
+                "fullRebuild syncs live ParticleResources.providers for fxa:spark");
+
+            Holder<MobEffect> glowHolder = BuiltInRegistries.MOB_EFFECT.wrapAsHolder(glowEff);
+            TagKey<MobEffect> liveEffTag = TagKey.create(Registries.MOB_EFFECT, Identifier.parse("fxa:buffs"));
+            BuiltInRegistries.MOB_EFFECT.prepareTagReload(new TagLoader.LoadResult<>(
+                Registries.MOB_EFFECT, Map.of(liveEffTag, List.of(glowHolder))
+            )).apply();
+            Holder<ParticleType<?>> sparkHolder = BuiltInRegistries.PARTICLE_TYPE.wrapAsHolder(sparkPrt);
+            TagKey<ParticleType<?>> livePrtTag = TagKey.create(Registries.PARTICLE_TYPE, Identifier.parse("fxa:sparks"));
+            BuiltInRegistries.PARTICLE_TYPE.prepareTagReload(new TagLoader.LoadResult<>(
+                Registries.PARTICLE_TYPE, Map.of(livePrtTag, List.of(sparkHolder))
+            )).apply();
+
+            int preAppSpriteSets = Mc264ClientRegistrySwap.particleSpriteSetCount();
+            long preFxEpoch = runtime.packEpoch();
+            byte[] fxApp1Bytes = new McntBuilder()
+                .effect("fxa:glow", 0x00FFAA00, 0, false)
+                .effect("fxc:feast", 0x22CC44FF, McntDefs.EFF_BENEFICIAL, false, 10, McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT)
+                .particle("fxa:spark", 0xFFFFAAFF, 0.2f, -0.01f, 30, McntDefs.PART_FLAG_FULLBRIGHT)
+                .particle("fxc:mote", 0x88EEFFFF, 0.12f, -0.02f, 24, McntDefs.PART_FLAG_FULLBRIGHT)
+                .particle("fxc:chip", 0xFFFFFFFF, 0.1f, 0.5f, 16, McntDefs.PART_FLAG_BLOCK_STATE)
+                .build();
+            Mc264RegistrySwap.SlotContent fxApp1Slot = Mc264RegistrySwap.parseMcnt(fxApp1Bytes);
+            Mc264RegistrySwap.AppendResult fxApp1 = Mc264ClientRegistrySwap.appendContent(
+                adapter, fxApp1Slot, List.of(), null, reloadableLookup);
+            check(fxApp1.ok() && !fxApp1.needsRestart(), "fxApp1 succeeded: " + fxApp1.reason());
+            checkEq(1, fxApp1.addedEffects(), "fxApp1 added 1 effect (skipped identical fxa:glow)");
+            checkEq(2, fxApp1.addedParticles(), "fxApp1 added 2 particles (skipped identical fxa:spark)");
+            checkEq(3, fxApp1.totalAdded(), "fxApp1 totalAdded is 3");
+            checkEq(2, fxApp1.newParticles().size(), "fxApp1 reports 2 newParticles");
+            check(fxApp1.packEpoch() > preFxEpoch, "fxApp1 bumped packEpoch");
+            check(fxApp1.registryIdDigest() != resFxSeed.registryIdDigest(), "fxApp1 updated registryIdDigest");
+            check(Mc264RegistrySwap.isAppendModeDirty(), "fxApp1 set appendModeDirty");
+            assertAllSixFrozen("after fxApp1 appendContent");
+
+            // Existing numeric IDs and live bound tags preserved.
+            checkEq(glowNumId, BuiltInRegistries.MOB_EFFECT.getId(glowEff), "fxa:glow numeric ID preserved");
+            checkEq(sparkNumId, BuiltInRegistries.PARTICLE_TYPE.getId(sparkPrt), "fxa:spark numeric ID preserved");
+            checkEq(sparkProvNumId, BuiltInClientRegistries.PARTICLE_PROVIDER.getId(
+                BuiltInClientRegistries.PARTICLE_PROVIDER.getValue(Identifier.parse("fxa:spark"))),
+                "fxa:spark provider numeric ID preserved");
+            check(glowHolder.is(liveEffTag), "live MOB_EFFECT tag preserved across append");
+            check(sparkHolder.is(livePrtTag), "live PARTICLE_TYPE tag preserved across append");
+
+            // Rebased defIds, runtime tables, and EFF_FLAG_ALLOW_ALWAYS_EAT refreshed.
+            MobEffect feastEff = BuiltInRegistries.MOB_EFFECT.getValue(Identifier.parse("fxc:feast"));
+            check(feastEff instanceof MarrowMobEffect mme && mme.def().defId == 1,
+                "fxc:feast registered as MarrowMobEffect with rebased defId=1");
+            checkEq(2, runtime.effectDefs().length, "runtime.effectDefs includes appended effect");
+            checkEq("fxa:glow", runtime.effectDefs()[0].id, "runtime.effectDefs[0] stays fxa:glow");
+            checkEq("fxc:feast", runtime.effectDefs()[1].id, "runtime.effectDefs[1] is fxc:feast");
+            checkEq(1, runtime.effectDefs()[1].defId, "runtime.effectDefs[1].defId is 1");
+            check(adapter.hasAlwaysEatEffect(Identifier.parse("fxc:feast")),
+                "appendContent refreshed EFF_FLAG_ALLOW_ALWAYS_EAT for fxc:feast");
+            checkEq(3, runtime.particleDefs().length, "runtime.particleDefs includes appended particles");
+            checkEq(1, runtime.particleDefs()[1].defId(), "runtime.particleDefs[1].defId is 1");
+            checkEq(2, runtime.particleDefs()[2].defId(), "runtime.particleDefs[2].defId is 2");
+
+            // Client PARTICLE_PROVIDER, SPRITE_SETS, live ParticleResources.providers, and NPE-safe empty SpriteSet.
+            SimpleParticleType motePrt =
+                (SimpleParticleType) BuiltInRegistries.PARTICLE_TYPE.getValue(Identifier.parse("fxc:mote"));
+            ParticleType<?> chipPrt = BuiltInRegistries.PARTICLE_TYPE.getValue(Identifier.parse("fxc:chip"));
+            int chipNumId = BuiltInRegistries.PARTICLE_TYPE.getId(chipPrt);
+            check(chipPrt instanceof Mc264BiomeClimate.MarrowBlockParticleType,
+                "fxc:chip registered as MarrowBlockParticleType");
+            ResourceKey<ParticleProvider<?>> moteKey =
+                ResourceKey.create(ClientRegistries.PARTICLE_PROVIDER, Identifier.parse("fxc:mote"));
+            ResourceKey<ParticleProvider<?>> chipKey =
+                ResourceKey.create(ClientRegistries.PARTICLE_PROVIDER, Identifier.parse("fxc:chip"));
+            check(Mc264ClientRegistrySwap.hasParticleSpriteSet(moteKey)
+                    && Mc264ClientRegistrySwap.hasParticleSpriteSet(chipKey),
+                "SPRITE_SETS slots pre-allocated for appended particles before VirtualPackV2 mount");
+            checkEq(preAppSpriteSets + 2, Mc264ClientRegistrySwap.particleSpriteSetCount(),
+                "SPRITE_SETS grew by 2");
+            ParticleProvider<SimpleParticleType> moteProv = liveParticleResources.getProvider(motePrt);
+            check(moteProv != null && moteProv == BuiltInClientRegistries.PARTICLE_PROVIDER.getValue(moteKey),
+                "live ParticleResources.getProvider returns newly appended fxc:mote provider");
+            check(moteProv.createParticle(motePrt, null, 0, 0, 0, 0, 0, 0, null) == null,
+                "pre-reload createParticle returns null safely without NPE");
+
+            // Dropping fxc:chip in r2 retains its ID as a tombstone without renumbering.
+            byte[] fxApp2Bytes = new McntBuilder()
+                .effect("fxa:glow", 0x00FFAA00, 0, false)
+                .effect("fxc:feast", 0x22CC44FF, McntDefs.EFF_BENEFICIAL, false, 10, McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT)
+                .particle("fxa:spark", 0xFFFFAAFF, 0.2f, -0.01f, 30, McntDefs.PART_FLAG_FULLBRIGHT)
+                .particle("fxc:mote", 0x88EEFFFF, 0.12f, -0.02f, 24, McntDefs.PART_FLAG_FULLBRIGHT)
+                .build();
+            Mc264RegistrySwap.AppendResult fxApp2 = Mc264ClientRegistrySwap.appendContent(
+                adapter, Mc264RegistrySwap.parseMcnt(fxApp2Bytes), fxApp1Slot.allIds(), null, reloadableLookup);
+            check(fxApp2.ok() && fxApp2.totalAdded() == 0, "fxApp2 unchanged/drop succeeded with 0 added");
+            checkEq(List.of("fxc:chip"), fxApp2.retainedIds(), "fxApp2 reports dropped fxc:chip in retainedIds");
+            checkEq(chipNumId, BuiltInRegistries.PARTICLE_TYPE.getId(chipPrt), "retained fxc:chip keeps numeric ID");
+
+            // Fail-closed (needsRestart=true, zero mutation) on incompatible edits and vanilla conflicts.
+            long epochBeforeReject = runtime.packEpoch();
+            long digestBeforeReject = Mc264RegistrySwap.computeRegistryIdDigest();
+            int effSizeBefore = BuiltInRegistries.MOB_EFFECT.size();
+            int prtSizeBefore = BuiltInRegistries.PARTICLE_TYPE.size();
+            int ppSizeBefore = BuiltInClientRegistries.PARTICLE_PROVIDER.size();
+            List<byte[]> badFxPacks = List.of(
+                new McntBuilder()
+                    .effect("fxd:never", 0x010203FF, 0, false)
+                    .effect("fxc:feast", 0x22CC44FF, McntDefs.EFF_HARMFUL, false, 10, McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT)
+                    .build(),
+                new McntBuilder()
+                    .effect("fxc:feast", 0x99CC44FF, McntDefs.EFF_BENEFICIAL, false, 10, McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT)
+                    .build(),
+                new McntBuilder()
+                    .effect("fxc:feast", 0x22CC44FF, McntDefs.EFF_BENEFICIAL, true, 10, McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT)
+                    .build(),
+                new McntBuilder()
+                    .effect("fxc:feast", 0x22CC44FF, McntDefs.EFF_BENEFICIAL, false, 5, McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT)
+                    .build(),
+                new McntBuilder()
+                    .effect("fxc:feast", 0x22CC44FF, McntDefs.EFF_BENEFICIAL, false, 10, 0)
+                    .build(),
+                new McntBuilder()
+                    .particle("fxd:never_p", 0xFFFFFFFF, 0.1f, 0.0f, 10, 0)
+                    .particle("fxc:mote", 0x88EEFFFF, 0.12f, -0.02f, 24, McntDefs.PART_FLAG_BLOCK_STATE)
+                    .build(),
+                new McntBuilder()
+                    .particle("fxc:mote", 0x88EEFFFF, 0.5f, -0.02f, 24, McntDefs.PART_FLAG_FULLBRIGHT)
+                    .build(),
+                new McntBuilder()
+                    .effect("minecraft:speed", 0x00FF00FF, McntDefs.EFF_BENEFICIAL, false)
+                    .build(),
+                new McntBuilder()
+                    .particle("minecraft:flame", 0xFF8800FF, 0.1f, 0.0f, 20, 0)
+                    .build()
+            );
+            for (int bi = 0; bi < badFxPacks.size(); bi++) {
+                Mc264RegistrySwap.AppendResult rej = Mc264ClientRegistrySwap.appendContent(
+                    adapter, Mc264RegistrySwap.parseMcnt(badFxPacks.get(bi)), List.of(), null, reloadableLookup);
+                check(!rej.ok() && rej.needsRestart(),
+                    "badFxPacks[" + bi + "] rejected with needsRestart=true: " + rej.reason());
+            }
+            checkEq(effSizeBefore, BuiltInRegistries.MOB_EFFECT.size(), "MOB_EFFECT unchanged after rejected edits");
+            checkEq(prtSizeBefore, BuiltInRegistries.PARTICLE_TYPE.size(), "PARTICLE_TYPE unchanged after rejected edits");
+            checkEq(ppSizeBefore, BuiltInClientRegistries.PARTICLE_PROVIDER.size(),
+                "PARTICLE_PROVIDER unchanged after rejected edits");
+            checkEq(epochBeforeReject, runtime.packEpoch(), "packEpoch unchanged after rejected edits");
+            checkEq(digestBeforeReject, Mc264RegistrySwap.computeRegistryIdDigest(),
+                "digest unchanged after rejected edits");
+            checkEq(2, runtime.effectDefs().length, "runtime.effectDefs unchanged after rejected edits");
+            checkEq(3, runtime.particleDefs().length, "runtime.particleDefs unchanged after rejected edits");
+
+            // PART_FLAG_CONFIG_GATED respects config/<ns>.bcfg registerParticles = false.
+            Path cfgDir = runtime.gameDir().resolve("config");
+            Files.createDirectories(cfgDir);
+            Files.writeString(cfgDir.resolve("fxgated.bcfg"), "registerParticles = false\n", StandardCharsets.UTF_8);
+            byte[] gatedBytes = new McntBuilder()
+                .particle("fxgated:dust", 0xCCCCCCFF, 0.1f, 0.0f, 10, McntDefs.PART_FLAG_CONFIG_GATED)
+                .build();
+            Mc264RegistrySwap.AppendResult gatedRes = Mc264ClientRegistrySwap.appendContent(
+                adapter, Mc264RegistrySwap.parseMcnt(gatedBytes), List.of(), null, reloadableLookup);
+            check(gatedRes.ok() && gatedRes.addedParticles() == 0, "config-gated particle skipped cleanly");
+            check(!BuiltInRegistries.PARTICLE_TYPE.containsKey(Identifier.parse("fxgated:dust")),
+                "config-gated particle not added to PARTICLE_TYPE");
+            checkEq(4, runtime.particleDefs().length, "config-gated particle defId slot tracked in runtime");
+            Mc264RegistrySwap.AppendResult gatedAgain = Mc264ClientRegistrySwap.appendContent(
+                adapter, Mc264RegistrySwap.parseMcnt(gatedBytes), List.of(), null, reloadableLookup);
+            check(gatedAgain.ok() && gatedAgain.addedParticles() == 0, "identical config-gated re-append succeeds");
+            byte[] gatedEdited = new McntBuilder()
+                .particle("fxgated:dust", 0xCCCCCCFF, 0.1f, 0.0f, 10, 0)
+                .build();
+            Mc264RegistrySwap.AppendResult gatedRej = Mc264ClientRegistrySwap.appendContent(
+                adapter, Mc264RegistrySwap.parseMcnt(gatedEdited), List.of(), null, reloadableLookup);
+            check(!gatedRej.ok() && gatedRej.needsRestart(),
+                "removing PART_FLAG_CONFIG_GATED on existing particle requires restart");
+
+            // Restore cleanly to vanilla.
+            runtime.clearContentDefs();
+            Mc264RegistrySwap.FullRebuildResult resFxClean = Mc264ClientRegistrySwap.fullRebuild(adapter);
+            checkEq(0L, resFxClean.registryIdDigest(), "digest 0 after restoring from fxApp1");
+            check(!Mc264RegistrySwap.isAppendModeDirty(), "appendModeDirty cleared after fxApp1 restore");
+            checkEq(vSpriteSets, Mc264ClientRegistrySwap.particleSpriteSetCount(),
+                "SPRITE_SETS restored to vanilla after fxApp1");
+            check(liveParticleResources.getProvider(motePrt) == null
+                    && liveParticleResources.getProvider(sparkPrt) == null,
+                "live ParticleResources.providers pruned on vanilla restore");
+            check(!adapter.hasAlwaysEatEffect(Identifier.parse("fxc:feast")),
+                "alwaysEatEffects cleared on vanilla restore");
+            assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
+                "after fxApp1 vanilla restore");
+            assertAllSixFrozen("after fxApp1 vanilla restore");
 
             // 14. revertAndUnfreeze rejects wrong key and count < vanillaCount; invalid keepCount stays frozen.
             boolean wrongKeyThrew = false;
@@ -1354,7 +1634,7 @@ public final class Mc264RegistrySwapTest {
         private record Itm(String id, int maxStack, int durability, int category, int harvestTier,
                            float miningSpeed, int blockId, int tabId) {}
         private record Ent(String id) {}
-        private record Eff(String id, int color, int category, boolean instant) {}
+        private record Eff(String id, int color, int category, boolean instant, int tickInterval, int flags) {}
         private record Snd(String id, float range, int flags) {}
         private record Prt(String id, int colorRgba, float size, float gravity, int lifetime, int flags) {}
         private record Tab(String id, String title, int iconItemId, int sortOrder) {}
@@ -1398,7 +1678,11 @@ public final class Mc264RegistrySwapTest {
         }
 
         McntBuilder effect(String id, int color, int category, boolean instant) {
-            effects.add(new Eff(id, color, category, instant));
+            return effect(id, color, category, instant, 0, 0);
+        }
+
+        McntBuilder effect(String id, int color, int category, boolean instant, int tickInterval, int flags) {
+            effects.add(new Eff(id, color, category, instant, tickInterval, flags));
             return this;
         }
 
@@ -1568,6 +1852,8 @@ public final class Mc264RegistrySwapTest {
                 bb.putInt(at + 16, ef.color());
                 bb.put(at + 20, (byte) ef.category());
                 bb.put(at + 21, (byte) (ef.instant() ? 1 : 0));
+                bb.putInt(at + 24, ef.tickInterval());
+                bb.putInt(at + 28, ef.flags());
             }
             for (int i = 0; i < particles.size(); i++) {
                 Prt p = particles.get(i);
