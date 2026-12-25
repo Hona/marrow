@@ -354,7 +354,7 @@ test "actual_glyph_width and bitmap_glyph_advance match minecraft mojangles" {
     }
     let g_sp: GlyphEntry = match lookup_glyph(fs.atlas, 32u32) {
         .Some(g) => g,
-        .None => { assert false; GlyphEntry { codepoint: 0u32, page: 0u16, u0: 0u16, v0: 0u16, u1: 0u16, v1: 0u16, w: 0u16, h: 0u16, ascent: 0i16, advance: 0u16 } },
+        .None => { assert false; GlyphEntry { codepoint: 0u32, page: 0u16, u0: 0u16, v0: 0u16, u1: 0u16, v1: 0u16, w: 0u16, h: 0u16, height: 0u16, ascent: 0i16, advance: 0u16 } },
     }
     assert g_sp.advance == 4u16
     assert lookup_glyph(fs.atlas, 0u32) is .None

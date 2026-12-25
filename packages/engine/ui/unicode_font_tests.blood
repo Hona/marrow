@@ -710,3 +710,135 @@ test "obfuscated text keeps its width on the paged unicode atlas" {
         }
     }
 }
+
+priv fn make_synthetic_ascii_128() -> Vec<u8> {
+    let px: Vec<u8> = Vec.filled<u8>(128u64 * 128u64 * 4u64, 0u8)
+    let ch: u32 = 33u32
+    while ch <= 126u32 {
+        let col: u64 = (ch & 15u32).to_u64()
+        let row: u64 = (ch >> 4u32).to_u64()
+        let rm: u64 = (ch % 6u32).to_u64()
+        let off: u64 = ((row * 8u64 + 3u64) * 128u64 + (col * 8u64 + rm)) * 4u64
+        px[off] = 255u8
+        px[off + 1u64] = 255u8
+        px[off + 2u64] = 255u8
+        px[off + 3u64] = 255u8
+        ch += 1u32
+    }
+    px
+}
+
+priv fn ascii_row_json(row: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('"')
+    let col: u32 = 0u32
+    while col < 16u32 {
+        let ch: u32 = row * 16u32 + col
+        if ch >= 32u32 && ch <= 126u32 {
+            if ch == 34u32 || ch == 92u32 {
+                b.push_byte('\\')
+            }
+            b.push_byte(ch.to_u8())
+        } else {
+            b.push_str("\\u0000")
+        }
+        col += 1u32
+    }
+    b.push_byte('"')
+    finish_utf8(b)
+}
+
+priv fn make_vanilla_include_default_json() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"providers\":[{\"type\":\"bitmap\",\"file\":\"minecraft:font/nonlatin_european.png\",\"ascent\":7,\"chars\":[\"\\u039a\\u041f\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\"]},{\"type\":\"bitmap\",\"file\":\"minecraft:font/accented.png\",\"height\":12,\"ascent\":10,\"chars\":[\"\\u0159\\u017e\\u016f\\u00c5\\u00f6\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\"]},{\"type\":\"bitmap\",\"file\":\"minecraft:font/ascii.png\",\"ascent\":7,\"chars\":[")
+    let r: u32 = 0u32
+    while r < 16u32 {
+        if r > 0u32 {
+            b.push_byte(',')
+        }
+        b.push_str(ascii_row_json(r))
+        r += 1u32
+    }
+    b.push_str("]}]}")
+    finish_utf8(b)
+}
+
+test "paged unicode atlas matches legacy ascii width, height, baseline, section codes, bold, and text field caret" {
+    let ascii_px: Vec<u8> = make_synthetic_ascii_128()
+    let nl_px: Vec<u8> = Vec.filled<u8>(128u64 * 8u64 * 4u64, 0u8)
+    uf_set_px(mut nl_px, 128i32, 4i32, 3i32, 255u8)
+    uf_set_px(mut nl_px, 128i32, 13i32, 3i32, 255u8)
+    let acc_px: Vec<u8> = Vec.filled<u8>(144u64 * 12u64 * 4u64, 0u8)
+    uf_set_px(mut acc_px, 144i32, 4i32, 5i32, 255u8)
+    uf_set_px(mut acc_px, 144i32, 13i32, 5i32, 255u8)
+    uf_set_px(mut acc_px, 144i32, 22i32, 5i32, 255u8)
+    uf_set_px(mut acc_px, 144i32, 31i32, 5i32, 255u8)
+    uf_set_px(mut acc_px, 144i32, 40i32, 5i32, 255u8)
+
+    let ctx_old: UiContext = UiContext.new()
+    assert load_mc_font_ascii(mut ctx_old, ascii_px.view_of(), 128u32, 128u32)
+
+    let ctx_new: UiContext = UiContext.new()
+    assert load_mc_font_ascii(mut ctx_new, ascii_px.view_of(), 128u32, 128u32)
+    let inc_json: str = make_vanilla_include_default_json()
+    let inc_b: [u8] = inc_json
+    register_font_json(mut ctx_new.font_bridge, "minecraft:include/default", inc_b)?
+    let def_json: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"},{\"type\":\"reference\",\"id\":\"minecraft:include/default\",\"filter\":{\"uniform\":false}},{\"type\":\"reference\",\"id\":\"minecraft:include/unifont\"}]}"
+    let def_b: [u8] = def_json
+    let _ = load_default_json_partial(mut ctx_new.font_bridge, def_b)?
+    let _ = load_bitmap_provider_by_file(mut ctx_new.font_bridge, "minecraft:font/nonlatin_european.png", nl_px.view_of(), 128i32, 8i32)?
+    let _ = load_bitmap_provider_by_file(mut ctx_new.font_bridge, "minecraft:font/accented.png", acc_px.view_of(), 144i32, 12i32)?
+    let _ = load_bitmap_provider_by_file(mut ctx_new.font_bridge, "minecraft:font/ascii.png", ascii_px.view_of(), 128i32, 128i32)?
+    let _ = ensure_tofu_fallback(mut ctx_new.font_bridge)?
+    ctx_new.use_unicode_atlas = true
+
+    let ch: u32 = 32u32
+    while ch <= 126u32 {
+        let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+        sb.push_byte(ch.to_u8())
+        let one: str = finish_utf8(sb)
+        assert measure_text_ctx(ctx_new, one, 1.0f32) == measure_text_ctx(ctx_old, one, 1.0f32)
+        assert measure_text_styled_ctx(ctx_new, one, 1.0f32, marrow.GLYPH_FLAG_BOLD) == measure_text_styled_ctx(ctx_old, one, 1.0f32, marrow.GLYPH_FLAG_BOLD)
+        ch += 1u32
+    }
+
+    begin_frame(mut ctx_old, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    glyph_run(mut ctx_old, "a", "A b!", 10.0f32, 20.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+    assemble_layers_48(mut ctx_old)
+
+    begin_frame(mut ctx_new, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    glyph_run(mut ctx_new, "a", "A b!", 10.0f32, 20.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+    assemble_layers_48(mut ctx_new)
+    assert ctx_new.inst_count_48 == ctx_old.inst_count_48
+    let r_old: [u8] = ctx_old.inst_bytes_48.view_of()
+    let r_new: [u8] = ctx_new.inst_bytes_48.view_of()
+    let gi: u64 = 0u64
+    while gi < ctx_old.inst_count_48.to_u64() {
+        let off: u64 = gi * UI_INSTANCE_48_BYTES
+        assert wire.get_f32_le(r_new, off) == wire.get_f32_le(r_old, off)
+        assert wire.get_f32_le(r_new, off + 4u64) == wire.get_f32_le(r_old, off + 4u64)
+        assert wire.get_f32_le(r_new, off + 12u64) == wire.get_f32_le(r_old, off + 12u64)
+        gi += 1u64
+    }
+
+    begin_frame(mut ctx_new, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    glyph_run(mut ctx_new, "acc", "A\u{0159}\u{039A}\u{041F}", 10.0f32, 20.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+    assemble_layers_48(mut ctx_new)
+    assert ctx_new.inst_count_48 == 4u32
+    let ra: [u8] = ctx_new.inst_bytes_48.view_of()
+    assert wire.get_f32_le(ra, 1u64 * UI_INSTANCE_48_BYTES + 4u64) == 17.0f32
+    assert wire.get_f32_le(ra, 1u64 * UI_INSTANCE_48_BYTES + 12u64) == 12.0f32
+    assert wire.get_f32_le(ra, 2u64 * UI_INSTANCE_48_BYTES + 4u64) == 20.0f32
+    assert wire.get_f32_le(ra, 2u64 * UI_INSTANCE_48_BYTES + 12u64) == 8.0f32
+
+    assert measure_text_ctx(ctx_new, "\u{00A7}cHi", 1.0f32) > measure_text_ctx(ctx_new, "Hi", 1.0f32)
+    assert measure_text_styled_ctx(ctx_new, "\u{00A7}cHi", 1.0f32, marrow.GLYPH_FLAG_RICH) == measure_text_ctx(ctx_old, "Hi", 1.0f32)
+
+    let tf_box: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 200.0f32, h: 20.0f32 }
+    text_field_set_text(mut ctx_new, "f", "\u{00A7}cA\u{0159}")
+    begin_frame(mut ctx_new, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, true, true, 0.0f32)
+    let ev_tf: TextFieldEvent = draw_text_field(mut ctx_new, "f", tf_box, "", 32u32)
+    assert ev_tf.focused
+    let want_prefix_w: f32 = measure_text_ctx(ctx_new, "\u{00A7}cA\u{0159}", 1.0f32)
+    assert want_prefix_w > measure_text_ctx(ctx_new, "A\u{0159}", 1.0f32)
+}

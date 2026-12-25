@@ -300,9 +300,6 @@ pub fn measure_text_ctx(ctx: UiContext, s: str, scale: f32) -> f32 {
     if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
         return 0.0f32
     }
-    if ctx.use_unicode_atlas {
-        return measure_utf8(ctx.font_bridge, s, false).to_f32() * scale
-    }
     let raw: [u8] = s
     let max_w: f32 = 0.0f32
     let cur_w: f32 = 0.0f32
@@ -318,9 +315,9 @@ pub fn measure_text_ctx(ctx: UiContext, s: str, scale: f32) -> f32 {
         } else if b == 13u8 {
             i += 1u64
         } else {
-            let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
-            cur_w += glyph_advance_ctx(ctx, slot)
-            i += if step > 0u64 { step } else { 1u64 }
+            let (adv, step): (f32, u64) = ctx_glyph_advance_at(ctx, raw, i)
+            cur_w += adv
+            i += step
         }
     }
     if cur_w > max_w {

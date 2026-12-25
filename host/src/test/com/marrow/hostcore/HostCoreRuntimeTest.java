@@ -108,6 +108,7 @@ public final class HostCoreRuntimeTest {
             testIssue411ConcurrentServerTickAndChunkGenDoNotStallClient(tmp);
             testIssue411ReentrantDispatchSkipsEventContextLock(tmp);
             testDevClotConfinementSingleSlotMountAndNotices(tmp);
+            testStreamMinecraftFontsIncludesAccentedSheet(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -12714,6 +12715,66 @@ public final class HostCoreRuntimeTest {
             check(!rt.isAppendModeDirty(), "appendModeDirty initially false");
             rt.setAppendModeDirty(true);
             check(rt.isAppendModeDirty(), "appendModeDirty set");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static void testStreamMinecraftFontsIncludesAccentedSheet(Path tmp) throws Exception {
+        Path jar1 = tmp.resolve("mc-fonts-full.jar");
+        byte[] asciiBytes = new byte[] { (byte) 0x89, 0x50, 0x4E, 0x47, 1 };
+        byte[] nonlatinBytes = new byte[] { (byte) 0x89, 0x50, 0x4E, 0x47, 2 };
+        byte[] accentedBytes = new byte[] { (byte) 0x89, 0x50, 0x4E, 0x47, 3 };
+        byte[] incBytes = "{\"providers\":[]}".getBytes(StandardCharsets.UTF_8);
+        byte[] defBytes = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}".getBytes(StandardCharsets.UTF_8);
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(jar1))) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("assets/minecraft/textures/font/ascii.png"));
+            zos.write(asciiBytes);
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("assets/minecraft/textures/font/nonlatin_european.png"));
+            zos.write(nonlatinBytes);
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("assets/minecraft/textures/font/accented.png"));
+            zos.write(accentedBytes);
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("assets/minecraft/font/include/default.json"));
+            zos.write(incBytes);
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("assets/minecraft/font/default.json"));
+            zos.write(defBytes);
+            zos.closeEntry();
+        }
+        Path jar2 = tmp.resolve("mc-fonts-no-accented.jar");
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(jar2))) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("assets/minecraft/textures/font/ascii.png"));
+            zos.write(asciiBytes);
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("assets/minecraft/textures/font/nonlatin_european.png"));
+            zos.write(nonlatinBytes);
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("assets/minecraft/font/include/default.json"));
+            zos.write(incBytes);
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("assets/minecraft/font/default.json"));
+            zos.write(defBytes);
+            zos.closeEntry();
+        }
+
+        MockBackend backend = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("fonts-acc"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            rt.init(0L);
+            backend.configs.clear();
+            int first = rt.streamMinecraftFonts(null, null, jar1);
+            check(first >= 4, "streamMinecraftFonts uploads ascii, nonlatin, accented, default.json, jar path");
+            check(backend.configs.containsKey(HostCoreRuntime.CFG_MC_FONT_ACCENTED_HEX), "accented.png streamed");
+            check(backend.configs.get(HostCoreRuntime.CFG_MC_FONT_ACCENTED_HEX).length() == accentedBytes.length * 2,
+                "accented hex length matches bytes");
+            int second = rt.streamMinecraftFonts(null, null, jar1);
+            checkEq(0, second, "unchanged jar deduplicates accented and other font uploads");
+            int cleared = rt.streamMinecraftFonts(null, null, jar2);
+            check(cleared >= 1, "missing accented.png clears stale config");
+            checkEq("", backend.configs.get(HostCoreRuntime.CFG_MC_FONT_ACCENTED_HEX), "accented config cleared");
         } finally {
             rt.shutdown();
         }

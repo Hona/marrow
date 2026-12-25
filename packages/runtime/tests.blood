@@ -14399,3 +14399,106 @@ test "issue 354: log.level filters MOD_LOG before rate limit and keeps agent log
         }
     }
 }
+
+test "vanilla default json with missing space and unifont enables paged unicode atlas and accented sheet" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let uh: u64 = ui_handle()
+        let prev_ctx: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        let core: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let prev_json: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_default_json, Vec.new<u8>())
+        let prev_ascii: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_ascii_rgba, Vec.new<u8>())
+        let prev_ascii_w: u32 = core.mc_font_ascii_w
+        let prev_ascii_h: u32 = core.mc_font_ascii_h
+        let prev_nl: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_nonlatin_rgba, Vec.new<u8>())
+        let prev_nl_w: u32 = core.mc_font_nonlatin_w
+        let prev_nl_h: u32 = core.mc_font_nonlatin_h
+        let prev_acc: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_accented_rgba, Vec.new<u8>())
+        let prev_acc_w: u32 = core.mc_font_accented_w
+        let prev_acc_h: u32 = core.mc_font_accented_h
+        let prev_inc: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_include_default_json, Vec.new<u8>())
+        core.mc_font_ascii_w = 0u32
+        core.mc_font_ascii_h = 0u32
+        core.mc_font_nonlatin_w = 0u32
+        core.mc_font_nonlatin_h = 0u32
+        core.mc_font_accented_w = 0u32
+        core.mc_font_accented_h = 0u32
+
+        let ascii_px: Vec<u8> = Vec.filled<u8>(128u64 * 128u64 * 4u64, 0u8)
+        let a_off: u64 = (34u64 * 128u64 + 10u64) * 4u64
+        ascii_px[a_off + 3u64] = 255u8
+        let ascii_png: Vec<u8> = image.encode_png_rgba8_compressed(128u32, 128u32, ascii_px.view_of(), false)
+        let ascii_hex: str = test_encode_hex(ascii_png.view_of(), false)
+
+        let nl_px: Vec<u8> = Vec.filled<u8>(128u64 * 72u64 * 4u64, 0u8)
+        let nl_off: u64 = (2u64 * 128u64 + 2u64) * 4u64
+        nl_px[nl_off + 3u64] = 255u8
+        let nl_png: Vec<u8> = image.encode_png_rgba8_compressed(128u32, 72u32, nl_px.view_of(), false)
+        let nl_hex: str = test_encode_hex(nl_png.view_of(), false)
+
+        let acc_px: Vec<u8> = Vec.filled<u8>(144u64 * 12u64 * 4u64, 0u8)
+        let acc_off: u64 = (5u64 * 144u64 + 4u64) * 4u64
+        acc_px[acc_off + 3u64] = 255u8
+        let acc_png: Vec<u8> = image.encode_png_rgba8_compressed(144u32, 12u32, acc_px.view_of(), false)
+        let acc_hex: str = test_encode_hex(acc_png.view_of(), false)
+
+        let inc_json: str = "{\"providers\":[{\"type\":\"bitmap\",\"file\":\"minecraft:font/nonlatin_european.png\",\"ascent\":7,\"chars\":[\"\\u041f\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\"]},{\"type\":\"bitmap\",\"file\":\"minecraft:font/accented.png\",\"height\":12,\"ascent\":10,\"chars\":[\"\\u0159\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\"]},{\"type\":\"bitmap\",\"file\":\"minecraft:font/ascii.png\",\"ascent\":7,\"chars\":[\"\\u0000\\u0000\",\"\\u0000\\u0000\",\"\\u0000\\u0000\",\"\\u0000\\u0000\",\"\\u0000A\"]}]}"
+        let inc_b: [u8] = inc_json
+        let inc_hex: str = test_encode_hex(inc_b, false)
+        let def_json: str = "{\n    \"providers\": [\n        {\n            \"type\": \"reference\",\n            \"id\": \"minecraft:include/space\"\n        },\n        {\n            \"type\": \"reference\",\n            \"id\": \"minecraft:include/default\",\n            \"filter\": {\n                \"uniform\": false\n            }\n        },\n        {\n            \"type\": \"reference\",\n            \"id\": \"minecraft:include/unifont\"\n        }\n    ]\n}\n"
+        let def_b: [u8] = def_json
+        let def_hex: str = test_encode_hex(def_b, false)
+
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_ascii_hex", ascii_hex.clone()) == 0i32
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_nonlatin_hex", nl_hex.clone()) == 0i32
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_accented_hex", acc_hex.clone()) == 0i32
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_include_default_json_hex", inc_hex.clone()) == 0i32
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json_hex", def_hex.clone()) == 0i32
+
+        let ctx1: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx1.use_unicode_atlas
+        assert ui.lookup_glyph_uv(ctx1.font_bridge, 0x041Fu32) is .Some(_)
+        assert ui.lookup_glyph_uv(ctx1.font_bridge, 0x0159u32) is .Some(_)
+        let pages1: u64 = ui.font_atlas_page_count(ctx1.font_bridge.system.atlas)
+        let dirty1: u32 = ui.font_dirty_mask(ctx1.font_bridge)
+        rt_slot_put<ui.UiContext>(uh, move ctx1)
+
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json_hex", def_hex.clone()) == 0i32
+        let ctx2: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx2.use_unicode_atlas
+        assert ui.font_atlas_page_count(ctx2.font_bridge.system.atlas) == pages1
+        assert ui.font_dirty_mask(ctx2.font_bridge) == dirty1
+        rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        apply_pending_mc_fonts(core)
+        let ctx3: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx3.use_unicode_atlas
+        assert ui.lookup_glyph_uv(ctx3.font_bridge, 0x0159u32) is .Some(_)
+        rt_slot_put<ui.UiContext>(uh, move ctx3)
+
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_accented_hex", "zz") == -2i32
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_accented_hex", "") == 0i32
+        let ctx4: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx4.use_unicode_atlas
+        assert ui.lookup_glyph_uv(ctx4.font_bridge, 0x0159u32) is .None
+        rt_slot_put<ui.UiContext>(uh, move prev_ctx)
+
+        core.mc_font_default_json = move prev_json
+        core.mc_font_include_default_json = move prev_inc
+        core.mc_font_ascii_rgba = move prev_ascii
+        core.mc_font_ascii_w = prev_ascii_w
+        core.mc_font_ascii_h = prev_ascii_h
+        core.mc_font_nonlatin_rgba = move prev_nl
+        core.mc_font_nonlatin_w = prev_nl_w
+        core.mc_font_nonlatin_h = prev_nl_h
+        core.mc_font_accented_rgba = move prev_acc
+        core.mc_font_accented_w = prev_acc_w
+        core.mc_font_accented_h = prev_acc_h
+        rt_slot_put<RuntimeCore>(ch, move core)
+    }
+}

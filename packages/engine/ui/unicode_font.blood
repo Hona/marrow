@@ -31,6 +31,8 @@ pub struct GlyphUv {
     pub w: u16
     /// Packed glyph height in texels (`0` for invisible space glyphs).
     pub h: u16
+    /// Logical rendered height in GUI pixels (`0` for invisible space glyphs).
+    pub height: u16
     /// Vertical baseline offset in logical pixels.
     pub ascent: i16
     /// Horizontal advance in logical pixels (excluding bold `+1px`).
@@ -72,6 +74,7 @@ priv fn glyph_entry_to_uv(g: font.GlyphEntry, found: bool) -> GlyphUv {
         v1: g.v1
         w: g.w
         h: g.h
+        height: g.height
         ascent: g.ascent
         advance: g.advance
         found: found
@@ -120,14 +123,7 @@ priv fn remove_font_defs_before(mut bridge: UiFontBridge, target_norm: str, end_
     }
 }
 
-/// Parses `json_bytes` as `bridge.root_id` (`"minecraft:default"`), resolves all active
-/// `reference` providers, stages a fresh glyph atlas with all `space` provider advances,
-/// swaps it in atomically (marking prior allocated pages dirty), replaces any earlier
-/// `bridge.root_id` definition, and returns the number of flattened active providers.
-///
-/// Leaves `bridge.system.defs`, `bridge.system.providers`, `bridge.system.atlas`, and
-/// `bridge.dirty_mask` unchanged if parsing, reference resolution, or space insertion fails.
-pub fn load_default_json(mut bridge: UiFontBridge, json_bytes: [u8]) -> u32 fails { font.McFontError } {
+priv fn load_default_json_impl(mut bridge: UiFontBridge, json_bytes: [u8], skip_missing: bool) -> u32 fails { font.McFontError } {
     let def: font.McFontDef = font.parse_mc_font_json(json_bytes)?
     let prev_len: u64 = bridge.system.defs.len()
     bridge.system.defs.push(font.NamedFontDef {
@@ -135,11 +131,19 @@ pub fn load_default_json(mut bridge: UiFontBridge, json_bytes: [u8]) -> u32 fail
         def: move def
     })
     let staged_res = try {
-        let resolved: Vec<font.McFontProvider> = font.resolve_font_def(
-            bridge.root_id,
-            bridge.system.defs.view_of(),
-            bridge.system.opts,
-        )?
+        let resolved: Vec<font.McFontProvider> = if skip_missing {
+            font.resolve_font_def_partial(
+                bridge.root_id,
+                bridge.system.defs.view_of(),
+                bridge.system.opts,
+            )?
+        } else {
+            font.resolve_font_def(
+                bridge.root_id,
+                bridge.system.defs.view_of(),
+                bridge.system.opts,
+            )?
+        }
         let staged_atlas: font.FontAtlasPages = font.new_font_atlas_pages()
         font.apply_space_providers(mut staged_atlas, resolved.view_of())?
         (move resolved, move staged_atlas)
@@ -162,6 +166,23 @@ pub fn load_default_json(mut bridge: UiFontBridge, json_bytes: [u8]) -> u32 fail
             bridge.system.providers.len().to_u32()
         },
     }
+}
+
+/// Parses `json_bytes` as `bridge.root_id` (`"minecraft:default"`), resolves all active
+/// `reference` providers, stages a fresh glyph atlas with all `space` provider advances,
+/// swaps it in atomically (marking prior allocated pages dirty), replaces any earlier
+/// `bridge.root_id` definition, and returns the number of flattened active providers.
+///
+/// Leaves `bridge.system.defs`, `bridge.system.providers`, `bridge.system.atlas`, and
+/// `bridge.dirty_mask` unchanged if parsing, reference resolution, or space insertion fails.
+pub fn load_default_json(mut bridge: UiFontBridge, json_bytes: [u8]) -> u32 fails { font.McFontError } {
+    load_default_json_impl(mut bridge, json_bytes, false)?
+}
+
+/// Parses `json_bytes` as `bridge.root_id` like `load_default_json`, skipping unregistered
+/// child `reference` providers while still failing on cycles, limits, or invalid JSON.
+pub fn load_default_json_partial(mut bridge: UiFontBridge, json_bytes: [u8]) -> u32 fails { font.McFontError } {
+    load_default_json_impl(mut bridge, json_bytes, true)?
 }
 
 /// Validates that `json_bytes` parses as a Minecraft font descriptor containing at least

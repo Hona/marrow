@@ -1659,6 +1659,14 @@ pub struct RuntimeCore {
     pub mc_font_nonlatin_h: u32
     /// Pending decoded Minecraft `nonlatin_european.png` RGBA8 pixels applied after `ascii.png`.
     pub mc_font_nonlatin_rgba: Vec<u8>
+    /// Pending decoded Minecraft `accented.png` font sheet width in texels (`0` when unset).
+    pub mc_font_accented_w: u32
+    /// Pending decoded Minecraft `accented.png` font sheet height in texels (`0` when unset).
+    pub mc_font_accented_h: u32
+    /// Pending decoded Minecraft `accented.png` RGBA8 pixels packed into the paged Unicode atlas.
+    pub mc_font_accented_rgba: Vec<u8>
+    /// Pending Minecraft `assets/minecraft/font/include/default.json` UTF-8 bytes staged for `UiContext`.
+    pub mc_font_include_default_json: Vec<u8>
     /// Pending Minecraft `assets/minecraft/font/default.json` UTF-8 bytes staged for `UiContext`.
     pub mc_font_default_json: Vec<u8>
     /// Read-only path to the user's Minecraft client `.jar` for vanilla item icon lookup.
@@ -2986,6 +2994,10 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         mc_font_nonlatin_w: 0u32,
         mc_font_nonlatin_h: 0u32,
         mc_font_nonlatin_rgba: Vec.new<u8>(),
+        mc_font_accented_w: 0u32,
+        mc_font_accented_h: 0u32,
+        mc_font_accented_rgba: Vec.new<u8>(),
+        mc_font_include_default_json: Vec.new<u8>(),
         mc_font_default_json: Vec.new<u8>(),
         mc_jar_path: "",
         ui_icons_dirty: false,
