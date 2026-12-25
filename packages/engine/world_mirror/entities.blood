@@ -1106,7 +1106,8 @@ pub const MEM1_MAGIC: u32 = 0x314D_454Du32
 /// `MEM1` header flag bit 0: clear `EntityMirror` before applying this batch's entities.
 pub const MEM1_FLAG_BEGIN_TICK_CLEAR: u16 = 1u16 << 0u16
 
-/// `MEM1` header flag bit 1: remove mirrored players absent from this batch's player list.
+/// `MEM1` header flag bit 1: finish the tick's player snapshot and remove mirrored players absent
+/// from the batch (or from all same-tick batches since `MEM1_FLAG_BEGIN_TICK_CLEAR`).
 pub const MEM1_FLAG_COMMIT_PLAYERS: u16 = 1u16 << 1u16
 
 /// `MEM1` header flag bit 2: trailing passenger-link section (`link_count: u32` + `link_count * 16 B`
@@ -1765,14 +1766,21 @@ pub fn decode_entity_mirror_batch(
         }
         return .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })
     }
-    if (flags & MEM1_FLAG_BEGIN_TICK_CLEAR) != 0u16 {
+    let begin_clear: bool = (flags & MEM1_FLAG_BEGIN_TICK_CLEAR) != 0u16
+    let commit_players: bool = (flags & MEM1_FLAG_COMMIT_PLAYERS) != 0u16
+    if begin_clear {
         // Keep delta-tracked EEX1 extras across per-tick MEM1 snapshots; reads gate on live
         // entity membership, EEX1 removes despawned IDs, and clear_entities_all wipes both.
         clear_entities_snapshot(mut em)
+        player_begin_commit(mut pm, tick)
+    } else if commit_players && !player_commit_matches(pm, tick) {
+        player_begin_commit(mut pm, tick)
     }
-    let player_eids: [u64; 256] = [0u64; 256]
-    let seen_players: [u64; 256] = [0u64; 256]
-    let seen_count: u64 = 0u64
+    let track_seen: bool = player_commit_matches(pm, tick)
+    // One 64 KiB MEM1 frame fits at most (65536 - 16) / 64 = 1023 player pose records (16 * 64 = 1024 bits).
+    let accepted: [u64; 16] = [0u64; 16]
+    let deferred_full: [u64; 16] = [0u64; 16]
+    let has_deferred: bool = false
     let cur: u64 = MEM1_HEADER_BYTES
     let pi: u64 = 0u64
     while pi < pc {
@@ -1788,37 +1796,57 @@ pub fn decode_entity_mirror_batch(
         let selected_slot: u8 = raw[cur + 60u64]
         let game_mode: u8 = raw[cur + 61u64]
         let input_bits: u8 = raw[cur + 62u64] & RIDER_INPUT_MASK
-        if upsert_player_pose(mut pm, eid, uuid_hi, uuid_lo, x, y, z, yaw, pitch, dim, selected_slot, game_mode) {
+        let word: u64 = pi >> 6u64
+        let bit: u64 = 1u64 << (pi & 63u64)
+        if commit_players
+            && eid != 0u64
+            && pm.count >= MAX_PLAYERS
+            && !player_exists(pm, eid)
+            && player_pose_finite(x, y, z, yaw, pitch)
+        {
+            // Defer until stale players are swept so a same-tick leave+join at MAX_PLAYERS fits cleanly.
+            deferred_full[word] = deferred_full[word] | bit
+            has_deferred = true
+        } else if upsert_player_pose(mut pm, eid, uuid_hi, uuid_lo, x, y, z, yaw, pitch, dim, selected_slot, game_mode) {
             let _ib: bool = set_player_input_bits(mut pm, eid, input_bits)
-            player_eids[pi] = eid
-            if seen_count < MAX_PLAYERS {
-                seen_players[seen_count] = eid
-                seen_count += 1u64
+            accepted[word] = accepted[word] | bit
+            if track_seen {
+                player_mark_seen(mut pm, eid)
             }
         }
         cur += MEM1_PLAYER_BYTES
         pi += 1u64
     }
-    if (flags & MEM1_FLAG_COMMIT_PLAYERS) != 0u16 {
-        let existing: [u64; 256] = [0u64; 256]
-        let ex_n: u64 = list_player_ids(pm, mut existing).to_u64()
-        let ei: u64 = 0u64
-        while ei < ex_n {
-            let pid: u64 = existing[ei]
-            let keep: bool = false
-            let si: u64 = 0u64
-            while si < seen_count {
-                if seen_players[si] == pid {
-                    keep = true
-                    break
+    if commit_players {
+        player_finish_commit(mut pm)
+        if has_deferred {
+            let di: u64 = 0u64
+            while di < pc {
+                let word: u64 = di >> 6u64
+                let bit: u64 = 1u64 << (di & 63u64)
+                if (deferred_full[word] & bit) != 0u64 {
+                    let at: u64 = MEM1_HEADER_BYTES + di * MEM1_PLAYER_BYTES
+                    let eid: u64 = wire.get_u64_le(raw, at + 0u64)
+                    let uuid_hi: u64 = wire.get_u64_le(raw, at + 8u64)
+                    let uuid_lo: u64 = wire.get_u64_le(raw, at + 16u64)
+                    let x: f64 = wire.get_f64_le(raw, at + 24u64)
+                    let y: f64 = wire.get_f64_le(raw, at + 32u64)
+                    let z: f64 = wire.get_f64_le(raw, at + 40u64)
+                    let yaw: f32 = wire.get_f32_le(raw, at + 48u64)
+                    let pitch: f32 = wire.get_f32_le(raw, at + 52u64)
+                    let dim: i32 = wire.get_i32_le(raw, at + 56u64)
+                    let selected_slot: u8 = raw[at + 60u64]
+                    let game_mode: u8 = raw[at + 61u64]
+                    let input_bits: u8 = raw[at + 62u64] & RIDER_INPUT_MASK
+                    if upsert_player_pose(mut pm, eid, uuid_hi, uuid_lo, x, y, z, yaw, pitch, dim, selected_slot, game_mode) {
+                        let _ib: bool = set_player_input_bits(mut pm, eid, input_bits)
+                        accepted[word] = accepted[word] | bit
+                    }
                 }
-                si += 1u64
+                di += 1u64
             }
-            if !keep {
-                let _rm: bool = remove_player(mut pm, pid)
-            }
-            ei += 1u64
         }
+        player_note_commit_done(mut pm)
     }
     let ki: u64 = 0u64
     while ki < ec {
@@ -1862,8 +1890,8 @@ pub fn decode_entity_mirror_batch(
     if has_xp {
         let xi: u64 = 0u64
         while xi < pc {
-            let eid: u64 = player_eids[xi]
-            if eid != 0u64 {
+            if (accepted[xi >> 6u64] & (1u64 << (xi & 63u64))) != 0u64 {
+                let eid: u64 = wire.get_u64_le(raw, MEM1_HEADER_BYTES + xi * MEM1_PLAYER_BYTES)
                 let xp_lvl: i32 = wire.get_i32_le(raw, cur + 0u64)
                 let xp_prog: f32 = wire.get_f32_le(raw, cur + 4u64)
                 let xp_tot: i32 = wire.get_i32_le(raw, cur + 8u64)
@@ -1895,8 +1923,8 @@ pub fn decode_entity_mirror_batch(
         let ni: u64 = 0u64
         while ni < pc {
             let nlen: u64 = raw[cur].to_u64()
-            let eid: u64 = player_eids[ni]
-            if eid != 0u64 {
+            if (accepted[ni >> 6u64] & (1u64 << (ni & 63u64))) != 0u64 {
+                let eid: u64 = wire.get_u64_le(raw, MEM1_HEADER_BYTES + ni * MEM1_PLAYER_BYTES)
                 let _name_ok: bool = set_player_name_bytes(mut pm, eid, raw[cur + 1u64..cur + 1u64 + nlen])
             }
             cur += 1u64 + nlen

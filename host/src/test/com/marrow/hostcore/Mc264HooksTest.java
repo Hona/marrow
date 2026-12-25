@@ -6528,7 +6528,7 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENTITY_RENDERERS, false), "client targets EntityRenderers");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENTITY_RENDERERS, true), "dedicated server skips EntityRenderers");
         check("marrow.entity_mirror_ring".equals(HostCoreRuntime.CFG_ENTITY_MIRROR_RING), "entity mirror config key");
-        check(HostCoreRuntime.ENTITY_MIRROR_RING_CAPACITY == 512L * 1024L, "entity mirror ring capacity is 512 KiB");
+        check(HostCoreRuntime.ENTITY_MIRROR_RING_CAPACITY == 2L * 1024L * 1024L, "entity mirror ring capacity is 2 MiB");
         check("minecraft:speed".equals(HostCoreRuntime.canonicalVanillaEffectId(1)), "canonicalVanillaEffectId(1)");
         check(HostCoreRuntime.canonicalVanillaEffectId(0) == null, "canonicalVanillaEffectId(0) is null");
         McntDefs.EnchantmentDef enc = new McntDefs.EnchantmentDef(0, "marrow:test", 1L, 0, 11, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0);

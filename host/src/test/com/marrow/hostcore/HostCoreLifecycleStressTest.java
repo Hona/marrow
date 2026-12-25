@@ -707,7 +707,7 @@ public final class HostCoreLifecycleStressTest {
         }
         checkEq(patchCount + bloodCount, bridge.size(), "p5 total interned entries");
 
-        // Populate all 256 players x 42 slots in PlayerInvSync.
+        // Populate all MAX_PLAYERS players x 42 slots in PlayerInvSync.
         PlayerInvSync inv = new PlayerInvSync();
         check(!inv.registerPlayer(0L), "p5 entityId 0 rejected");
         for (int p = 1; p <= PlayerInvSync.MAX_PLAYERS; p++) {
@@ -716,8 +716,8 @@ public final class HostCoreLifecycleStressTest {
                 "p5 upsert player " + p
             );
         }
-        checkEq(PlayerInvSync.MAX_PLAYERS, inv.playerCount(), "p5 256 players tracked");
-        check(!inv.registerPlayer(257L), "p5 257th player rejected");
+        checkEq(PlayerInvSync.MAX_PLAYERS, inv.playerCount(), "p5 MAX_PLAYERS tracked");
+        check(!inv.registerPlayer(PlayerInvSync.MAX_PLAYERS + 1L), "p5 (MAX_PLAYERS+1)th player rejected");
 
         for (int p = 1; p <= PlayerInvSync.MAX_PLAYERS; p++) {
             final int pid = p;
@@ -749,7 +749,7 @@ public final class HostCoreLifecycleStressTest {
             checkEq(gen1, inv.getInvGen(pid), "p5 invGen unchanged on no-op p=" + p);
         }
 
-        // Full 256 x 42 snapshot encode/decode round-trip.
+        // Full MAX_PLAYERS x 42 snapshot encode/decode round-trip.
         PlayerInvSync mirror = new PlayerInvSync();
         byte[] snap = new byte[PlayerInvSync.PLAYER_SNAPSHOT_FULL_BYTES];
         for (int p = 1; p <= PlayerInvSync.MAX_PLAYERS; p++) {

@@ -1733,6 +1733,10 @@ pub shareable service WorldRead {
     /// Convert a returned non-zero ID with `player_entity` to pass it to `entity_get`,
     /// `entity_uuid`, `entity_custom_name`, `entity_item`, or `entity_item_details` (and use
     /// `entity_player_id` for the inverse).
+    /// Live sessions mirror up to `1,024` simultaneous players (`world_mirror.MAX_PLAYERS` /
+    /// `PlayerInvSync.MAX_PLAYERS`, growing on demand from `64`). When more players are present,
+    /// extras are omitted from the mirror and the host logs an edge-triggered `PLAYER_MIRROR_FULL`
+    /// warning on overflow start, new peak, and recovery.
     fn player_list(mut out: [u32]) -> u32
     /// Returns the `StackHandle` in `slot` of `player_id`'s inventory, or `stack_handle_empty()` if invalid.
     fn player_slot_get(player_id: u32, slot: u16) -> StackHandle

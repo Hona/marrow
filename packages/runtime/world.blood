@@ -1115,15 +1115,7 @@ priv fn rtw_player_list(b: HostBridge, mut out: [u32]) -> u32 {
         return 0u32
     }
     if rt_bridge_uses_live_world(b) {
-        let raw_ids: [u64; 256] = [0u64; 256]
-        let got: u32 = world_mirror.list_player_ids(b.world_mirror.players, mut raw_ids)
-        let limit: u64 = if got.to_u64() < out.len() { got.to_u64() } else { out.len() }
-        let i: u64 = 0u64
-        while i < limit {
-            out[i] = (raw_ids[i] & 0xFFFF_FFFFu64).to_u32()
-            i += 1u64
-        }
-        limit.to_u32()
+        world_mirror.list_player_ids_u32(b.world_mirror.players, mut out)
     } else {
         let n: u64 = if b.sim.players.len() < out.len() { b.sim.players.len() } else { out.len() }
         let i: u64 = 0u64
@@ -1560,6 +1552,14 @@ pub fn rt_sync_entity_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.S
         b.entity_mirror_ring_len,
         RT_ENTITY_MIRROR_DRAIN_MAX,
     )
+    let diag_addr: u64 = if b.diag_ring_addr != 0u64 {
+        b.diag_ring_addr
+    } else if b.frame_addr != 0u64 {
+        raw_read_u64(b.frame_addr + wire.HF_DIAG_RING_ADDR)
+    } else {
+        0u64
+    }
+    rt_emit_player_mirror_overflow(mut b.world_mirror.players, diag_addr)
     if applied == 0u32
         && b.diag_ring_addr != 0u64
         && dual_ring_peek_len(b.entity_mirror_ring_addr) == DUAL_RING_CORRUPT
@@ -1573,6 +1573,34 @@ pub fn rt_sync_entity_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.S
         )
     }
     applied
+}
+
+/// Emits an edge-triggered `PLAYER_MIRROR_FULL` `WARN` diagnostic onto `diag_ring_addr` when
+/// `pm` starts dropping players past `world_mirror.MAX_PLAYERS`, hits a higher single-poll drop
+/// peak, or recovers back within capacity. Leaves pending transitions unconsumed when `diag_ring_addr == 0`.
+pub fn rt_emit_player_mirror_overflow(
+    mut pm: world_mirror.PlayerMirror,
+    diag_ring_addr: u64,
+) needs { sys.SysC } {
+    if diag_ring_addr == 0u64 {
+        return
+    }
+    let cap: u64 = world_mirror.MAX_PLAYERS
+    match world_mirror.poll_player_overflow(mut pm) {
+        .None => {},
+        .Started { dropped_now, total_dropped, last_entity_id } => {
+            let msg: str = "PlayerMirror is full (${world_mirror.player_count(pm)}/${cap} players, MAX_PLAYERS=${cap}); dropped ${dropped_now} incoming player(s) (lastEntityId=${last_entity_id}, totalDropped=${total_dropped}); omitted players are invisible to mods"
+            let _d: bool = dual_ring_diag_push(diag_ring_addr, DIAG_SEV_WARN, DIAG_NO_MOD_SLOT, "PLAYER_MIRROR_FULL", msg)
+        },
+        .NewPeak { peak_dropped, episode_dropped, total_dropped, last_entity_id } => {
+            let msg: str = "PlayerMirror is full (MAX_PLAYERS=${cap}); new peak of ${peak_dropped} dropped player(s) in one sync (lastEntityId=${last_entity_id}, episodeDropped=${episode_dropped}, totalDropped=${total_dropped})"
+            let _d: bool = dual_ring_diag_push(diag_ring_addr, DIAG_SEV_WARN, DIAG_NO_MOD_SLOT, "PLAYER_MIRROR_FULL", msg)
+        },
+        .Recovered { count, episode_dropped, total_dropped } => {
+            let msg: str = "PlayerMirror recovered (${count}/${cap} players mirrored, episodeDropped=${episode_dropped}, totalDropped=${total_dropped})"
+            let _d: bool = dual_ring_diag_push(diag_ring_addr, DIAG_SEV_WARN, DIAG_NO_MOD_SLOT, "PLAYER_MIRROR_FULL", msg)
+        },
+    }
 }
 
 /// Drains up to `max_records` `MID1` player item-details records from `ring_addr` into `pm`.

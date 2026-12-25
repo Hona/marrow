@@ -62,8 +62,8 @@ pub const DIM_BOUNDS_FLAG_SPAWN_PROT_ACTIVE: u32 = 1u32
 pub const MWM1_ENDER_CHEST_REV_BYTES: u64 = 24u64
 /// Maximum total mirrored `GameRule` entries across all dimensions.
 pub const GAME_RULES_MAX_TOTAL: u64 = 8192u64
-/// Maximum mirrored per-player Ender Chest revision entries.
-pub const ENDER_CHEST_REV_MAX_PLAYERS: u64 = 256u64
+/// Maximum mirrored per-player Ender Chest revision entries (matches `world_mirror.MAX_PLAYERS`).
+pub const ENDER_CHEST_REV_MAX_PLAYERS: u64 = world_mirror.MAX_PLAYERS
 
 /// One mirrored per-dimension `GameRule` value inside `WorldMetaState`.
 @derive(Copy, Eq)

@@ -331,7 +331,7 @@ pub struct WorldMirror {
     pub chunks: ChunkMirror
     /// Entity mirror indexed by `entity_id` with a 16-block spatial hash grid.
     pub entities: EntityMirror
-    /// Isolated per-`entity_id` player mirror supporting up to `MAX_PLAYERS` (`256`) players.
+    /// Isolated per-`entity_id` player mirror supporting up to `MAX_PLAYERS` (`1024`) players.
     pub players: PlayerMirror
     /// Flat descriptor arena of exposed block-entity item, fluid, and energy ports.
     pub ports: PortMirrorArena

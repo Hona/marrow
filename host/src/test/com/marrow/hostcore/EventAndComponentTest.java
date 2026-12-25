@@ -51,7 +51,7 @@ public final class EventAndComponentTest {
     }
 
     public static void main(String[] args) {
-        HostSuite.expectHostErrors("synthetic native shutdown failure");
+        HostSuite.expectHostErrors("synthetic native shutdown failure", PlayerInvSync.DIAG_PLAYER_MIRROR_FULL);
         testWorldEventGateTripleFireAndDefId();
         testWorldEventGateDefIdUpgradeAndDedup();
         testWorldEventGateNonPlacementNoUpgrade();
@@ -3195,7 +3195,9 @@ public final class EventAndComponentTest {
     // -----------------------------------------------------------------------
 
     private static void testPlayerInvSyncConstantsAndCapacity() {
-        eq(PlayerInvSync.MAX_PLAYERS, 256, "MAX_PLAYERS == 256");
+        eq(PlayerInvSync.DEFAULT_PLAYER_CAP, 64, "DEFAULT_PLAYER_CAP == 64");
+        eq(PlayerInvSync.MAX_PLAYERS, 1024, "MAX_PLAYERS == 1024");
+        check("PLAYER_MIRROR_FULL".equals(PlayerInvSync.DIAG_PLAYER_MIRROR_FULL), "DIAG_PLAYER_MIRROR_FULL");
         eq(PlayerInvSync.PLAYER_INV_SLOTS, 41, "PLAYER_INV_SLOTS == 41");
         eq(PlayerInvSync.PLAYER_CARRIED_SLOT, 41, "PLAYER_CARRIED_SLOT == 41");
         eq(PlayerInvSync.PLAYER_TOTAL_SLOTS, 42, "PLAYER_TOTAL_SLOTS == 42");
@@ -3204,33 +3206,97 @@ public final class EventAndComponentTest {
         eq(PlayerInvSync.PLAYER_SNAPSHOT_HEADER_BYTES, 136, "PLAYER_SNAPSHOT_HEADER_BYTES == 136");
         eq(PlayerInvSync.PLAYER_SNAPSHOT_FULL_BYTES, 1144, "PLAYER_SNAPSHOT_FULL_BYTES == 1144");
 
+        HostDiagRing diag = new HostDiagRing(64, 0L);
         PlayerInvSync sync = new PlayerInvSync();
+        sync.setDiagnostics(diag);
+        eq(sync.capacity(), PlayerInvSync.DEFAULT_PLAYER_CAP, "starts at DEFAULT_PLAYER_CAP");
         check(!sync.registerPlayer(0L), "entityId 0 rejected");
         check(!sync.upsertPlayer(1L, 0, 0, "p", 0, Double.NaN, 0, 0, 0, 0, 0, 0), "NaN pose rejected");
         check(!sync.upsertPlayer(1L, 0, 0, "p", 0, 0, Double.POSITIVE_INFINITY, 0, 0, 0, 0, 0), "Inf pose rejected");
         check(!sync.upsertPlayer(1L, 0, 0, "p", 0, 0, 0, 0, Float.NaN, 0, 0, 0), "NaN yaw rejected");
 
-        // Fill all 256 players using full 64-bit IDs including negative signed longs.
-        for (int i = 0; i < 256; i++) {
+        // Fill all MAX_PLAYERS using full 64-bit IDs including negative signed longs; verify grow-on-demand.
+        int max = PlayerInvSync.MAX_PLAYERS;
+        for (int i = 0; i < max; i++) {
             long id = (i % 2 == 0) ? (0x1000_0000_0000_0000L + i + 1L) : (0x8000_0000_0000_0000L + i + 1L);
             check(sync.registerPlayer(id), "register player #" + i);
+            if (i + 1 == PlayerInvSync.DEFAULT_PLAYER_CAP) {
+                eq(sync.capacity(), PlayerInvSync.DEFAULT_PLAYER_CAP, "no growth at 64 players");
+            } else if (i == PlayerInvSync.DEFAULT_PLAYER_CAP) {
+                eq(sync.capacity(), PlayerInvSync.DEFAULT_PLAYER_CAP * 2, "doubles to 128 at 65th player");
+            }
         }
-        eq(sync.playerCount(), 256, "256 players registered");
-        check(!sync.registerPlayer(999_999L), "257th player rejected");
+        eq(sync.playerCount(), max, "MAX_PLAYERS registered");
+        eq(sync.capacity(), max, "capacity capped at MAX_PLAYERS");
+        eq(diag.snapshot().size(), 0, "no warning at exact MAX_PLAYERS");
+        check(!sync.isOverflowing(), "not overflowing at exact MAX_PLAYERS");
 
-        // Remove one and verify a new player can take the freed slot.
+        // Overflow emits PLAYER_MIRROR_FULL WARN once; repeated rejections stay silent until recovery.
+        check(!sync.registerPlayer(999_999L), "1025th player rejected");
+        check(!sync.registerPlayer(1_000_000L), "1026th player rejected");
+        check(!sync.upsertPlayer(1_000_001L, 0, 0, "x", 0, 0, 64, 0, 0, 0, 0, 0), "1027th upsert rejected");
+        check(sync.isOverflowing(), "overflowing latched");
+        eq(sync.droppedCount(), 3L, "droppedCount == 3");
+        java.util.List<HostDiagRing.Entry> snap1 = diag.snapshot();
+        eq(snap1.size(), 1, "exactly one PLAYER_MIRROR_FULL on repeated rejections");
+        check(snap1.get(0).severity() == HostDiagRing.Severity.WARN, "overflow severity is WARN");
+        check(PlayerInvSync.DIAG_PLAYER_MIRROR_FULL.equals(snap1.get(0).code()), "overflow code");
+        check(snap1.get(0).message().contains("1024/1024"), "overflow message names cap");
+
+        // Remove one and verify recovery summary + replacement player.
         long victim = 0x1000_0000_0000_0001L;
         check(sync.removePlayer(victim), "remove player 0");
         check(!sync.hasPlayer(victim), "removed player absent");
-        eq(sync.playerCount(), 255, "255 players remain");
+        eq(sync.playerCount(), max - 1, "MAX_PLAYERS - 1 remain");
+        check(!sync.isOverflowing(), "overflow cleared after remove");
+        java.util.List<HostDiagRing.Entry> snap2 = diag.snapshot();
+        eq(snap2.size(), 2, "recovery summary emitted once");
+        check(snap2.get(1).message().contains("recovered") && snap2.get(1).message().contains("rejected=3"),
+            "recovery summary includes rejected count");
         check(sync.registerPlayer(999_999L), "replacement player accepted");
-        eq(sync.playerCount(), 256, "256 players again");
+        eq(sync.playerCount(), max, "MAX_PLAYERS again");
 
-        // Dimension clear and clearAll.
+        // Re-overflow then clearAll resets latch without emitting recovery.
+        check(!sync.registerPlayer(1_000_002L), "re-overflow rejected");
+        eq(diag.snapshot().size(), 3, "re-overflow warns again after recovery");
         sync.upsertPlayer(999_999L, 0, 0, "nether", -1, 0, 0, 0, 0, 0, 0, 0);
         eq(sync.clearPlayersDim(-1), 1, "clearPlayersDim(-1) removed 1");
+        eq(diag.snapshot().size(), 4, "clearPlayersDim recovery emitted");
         sync.clearAll();
         eq(sync.playerCount(), 0, "clearAll emptied mirror");
+        check(!sync.isOverflowing(), "clearAll clears overflow latch");
+
+        // OverflowTracker: edge-triggered start, quiet steady/lower, new peak, recovery at exact MAX_PLAYERS, reset.
+        HostDiagRing tdiag = new HostDiagRing(64, 0L);
+        PlayerInvSync.OverflowTracker tracker = new PlayerInvSync.OverflowTracker("server");
+        eq(tracker.observe(-5, tdiag), 0, "negative count clamped to 0");
+        eq(tracker.observe(max, tdiag), max, "exact MAX_PLAYERS accepted");
+        eq(tdiag.snapshot().size(), 0, "no warning at MAX_PLAYERS");
+        eq(tracker.observe(max + 3, tdiag), max, "overflow clamped to MAX_PLAYERS");
+        check(tracker.isOverflowing() && tracker.peakObserved() == max + 3 && tracker.overflowTicks() == 1L,
+            "tracker start state");
+        eq(tracker.observe(max + 3, tdiag), max, "steady overflow clamped");
+        eq(tracker.observe(max + 1, tdiag), max, "lower overflow clamped");
+        eq(tdiag.snapshot().size(), 1, "steady/lower overflow produces no per-tick spam");
+        eq(tracker.observe(max + 10, tdiag), max, "new peak clamped");
+        eq(tdiag.snapshot().size(), 2, "new peak emits second WARN");
+        check(tdiag.snapshot().get(1).message().contains("new peak " + (max + 10)), "new peak message");
+        eq(tracker.observe(max, tdiag), max, "drop back to exact MAX_PLAYERS");
+        check(!tracker.isOverflowing() && tracker.peakObserved() == 0 && tracker.overflowTicks() == 0L,
+            "tracker cleared on recovery");
+        eq(tdiag.snapshot().size(), 3, "recovery emits summary");
+        check(tdiag.snapshot().get(2).message().contains("peak=" + (max + 10))
+            && tdiag.snapshot().get(2).message().contains("peakOmitted=10")
+            && tdiag.snapshot().get(2).message().contains("overflowTicks=4"), "recovery summary fields");
+        eq(tracker.observe(max - 10, tdiag), max - 10, "below cap stays quiet");
+        eq(tdiag.snapshot().size(), 3, "no duplicate recovery");
+        eq(tracker.observe(max + 2, null), max, "null diag ring safe");
+        check(tracker.isOverflowing(), "overflow tracked with null diag");
+        tracker.reset();
+        check(!tracker.isOverflowing() && tracker.peakObserved() == 0 && tracker.overflowTicks() == 0L,
+            "reset clears tracker");
+        eq(tracker.observe(0, tdiag), 0, "post-reset zero stays quiet");
+        eq(tdiag.snapshot().size(), 3, "reset suppresses stale recovery");
     }
 
     private static void testPlayerInvSyncSnapshotByteParityAndRoundTrip() {

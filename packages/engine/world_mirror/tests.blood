@@ -1698,12 +1698,17 @@ test "player snapshot and player slot sync exact byte offsets and overflow rejec
     }
 }
 
-test "256 player indexing isolation churn and meta_id across all 42 slots" {
+test "MAX_PLAYERS indexing grow-on-demand isolation churn and meta_id across all 42 slots" {
+    assert DEFAULT_PLAYER_CAP == 64u64 && MAX_PLAYERS == 1024u64
     let pm: PlayerMirror = PlayerMirror.new()
-    // Use colliding low bits (multiples of 512) plus u64::MAX to stress open addressing.
+    assert player_capacity(pm) == DEFAULT_PLAYER_CAP
+    assert player_dropped_count(pm) == 0u64
+    let last_idx: u64 = MAX_PLAYERS - 1u64
+    let half: u64 = MAX_PLAYERS / 2u64
+    // Use colliding low bits (multiples of 2048) plus u64::MAX to stress open addressing across rehashes.
     let i: u64 = 0u64
     while i < MAX_PLAYERS {
-        let eid: u64 = if i == 255u64 { std.u64.MAX } else { (i + 1u64) * 512u64 + 7u64 }
+        let eid: u64 = if i == last_idx { std.u64.MAX } else { (i + 1u64) * 2048u64 + 7u64 }
         let p: MirroredPlayer = mirrored_player_new(eid, i + 10u64, i + 100u64, "Runner")
         let s: u64 = 0u64
         while s < PLAYER_TOTAL_SLOTS {
@@ -1716,11 +1721,18 @@ test "256 player indexing isolation churn and meta_id across all 42 slots" {
             s += 1u64
         }
         assert upsert_player(mut pm, p)
+        if i + 1u64 == DEFAULT_PLAYER_CAP {
+            assert player_capacity(pm) == DEFAULT_PLAYER_CAP
+        } else if i == DEFAULT_PLAYER_CAP {
+            assert player_capacity(pm) == DEFAULT_PLAYER_CAP * 2u64
+        }
         i += 1u64
     }
     assert player_count(pm) == MAX_PLAYERS
+    assert player_capacity(pm) == MAX_PLAYERS
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.None
 
-    // 257th player rejected via upsert, inv snapshot, and full snapshot without corrupting existing state.
+    // (MAX_PLAYERS + 1)th player rejected via upsert, inv snapshot, and full snapshot without corrupting state.
     let overflow_id: u64 = 0xCAFE_0000_0000_0007u64
     assert !upsert_player(mut pm, mirrored_player_new(overflow_id, 1u64, 2u64, "Extra"))
     let raw_inv: [u8; 1008] = [0u8; 1008]
@@ -1729,19 +1741,34 @@ test "256 player indexing isolation churn and meta_id across all 42 slots" {
     assert encode_player_snapshot(mirrored_player_new(overflow_id, 1u64, 2u64, "Extra"), false, mut raw_snap) == 136u64
     assert !decode_player_snapshot(mut pm, raw_snap)
     assert player_count(pm) == MAX_PLAYERS && !player_exists(pm, overflow_id)
+    assert player_dropped_count(pm) == 3u64
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.Started {
+        dropped_now: 3u64,
+        total_dropped: 3u64,
+        last_entity_id: overflow_id,
+    }
+    // Same or smaller drop count in the next poll stays quiet (no per-tick spam).
+    assert !upsert_player(mut pm, mirrored_player_new(overflow_id, 1u64, 2u64, "Extra"))
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.None
 
-    // Remove all 128 even-indexed players and confirm all 128 odd players retain exact slots 0, 20, 40, 41.
+    // Remove all even-indexed players and confirm all odd players retain exact slots 0, 20, 40, 41.
     i = 0u64
     while i < MAX_PLAYERS {
-        let eid: u64 = if i == 255u64 { std.u64.MAX } else { (i + 1u64) * 512u64 + 7u64 }
+        let eid: u64 = if i == last_idx { std.u64.MAX } else { (i + 1u64) * 2048u64 + 7u64 }
         assert remove_player(mut pm, eid)
         i += 2u64
     }
-    assert player_count(pm) == 128u64
+    assert player_count(pm) == half
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.Recovered {
+        count: half,
+        episode_dropped: 4u64,
+        total_dropped: 4u64,
+    }
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.None
 
     i = 1u64
     while i < MAX_PLAYERS {
-        let eid: u64 = if i == 255u64 { std.u64.MAX } else { (i + 1u64) * 512u64 + 7u64 }
+        let eid: u64 = if i == last_idx { std.u64.MAX } else { (i + 1u64) * 2048u64 + 7u64 }
         let check_slots: [u8; 4] = [0u8, 20u8, 40u8, 41u8]
         let ci: u64 = 0u64
         while ci < 4u64 {
@@ -1756,17 +1783,172 @@ test "256 player indexing isolation churn and meta_id across all 42 slots" {
         i += 2u64
     }
 
-    // Re-insert 128 brand-new players back up to 256 and confirm u64::MAX player is still untouched.
+    // Re-insert half brand-new players back up to MAX_PLAYERS and confirm u64::MAX player is untouched.
     let k: u64 = 0u64
-    while k < 128u64 {
-        let nid: u64 = 0x4000_0000_0000_0000u64 + k * 512u64 + 7u64
+    while k < half {
+        let nid: u64 = 0x4000_0000_0000_0000u64 + k * 2048u64 + 7u64
         assert upsert_player(mut pm, mirrored_player_new(nid, k, k, "New"))
         k += 1u64
     }
     assert player_count(pm) == MAX_PLAYERS
     let last_carried = get_player_carried(pm, std.u64.MAX).get()?
-    assert last_carried.item_hash == 256u64 * 1000u64 + 42u64
-    assert last_carried.meta_id == (0x8000_0000u32 | ((255u32 << 8u32) | 41u32))
+    assert last_carried.item_hash == MAX_PLAYERS * 1000u64 + 42u64
+    assert last_carried.meta_id == (0x8000_0000u32 | ((last_idx.to_u32() << 8u32) | 41u32))
+}
+
+priv fn i477_encode_player_batch(
+    mut buf: [u8],
+    flags: u16,
+    tick: u32,
+    start_id: u64,
+    count: u64,
+    with_xp_names: bool,
+) -> u64 {
+    let fl: u16 = if with_xp_names && count > 0u64 {
+        flags | MEM1_FLAG_HAS_PLAYER_XP | MEM1_FLAG_HAS_PLAYER_NAMES
+    } else {
+        flags
+    }
+    assert encode_entity_mirror_header(mut buf, 0u64, fl, count.to_u16(), 0u32, tick)
+    let pos: u64 = MEM1_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let id: u64 = start_id + i
+        let eid: u64 = (1u64 << 32u64) | id
+        assert encode_entity_mirror_player(
+            mut buf, pos, eid, id, id + 10000u64,
+            id.to_f64(), 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL,
+        )
+        pos += MEM1_PLAYER_BYTES
+        i += 1u64
+    }
+    if with_xp_names && count > 0u64 {
+        i = 0u64
+        while i < count {
+            let id: u64 = start_id + i
+            wire.put_i32_le(mut buf, pos, id.to_i32())
+            wire.put_f32_le(mut buf, pos + 4u64, 0.5f32)
+            wire.put_i32_le(mut buf, pos + 8u64, (id * 10u64).to_i32())
+            pos += MEM1_PLAYER_XP_BYTES
+            i += 1u64
+        }
+        i = 0u64
+        while i < count {
+            let id: u64 = start_id + i
+            let w: u64 = encode_entity_mirror_player_name(mut buf, pos, "P${id}")
+            assert w > 0u64
+            pos += w
+            i += 1u64
+        }
+    }
+    pos
+}
+
+priv fn i477_send_snapshot(
+    mut em: EntityMirror,
+    mut pm: PlayerMirror,
+    mut buf: Vec<u8>,
+    tick: u32,
+    start_id: u64,
+    total: u64,
+    with_xp_names: bool,
+) {
+    let per_batch: u64 = 435u64
+    let sent: u64 = 0u64
+    let first: bool = true
+    while first || sent < total {
+        let rem: u64 = total - sent
+        let n: u64 = if rem < per_batch { rem } else { per_batch }
+        let fl: u16 = 0u16
+        if first {
+            fl = fl | MEM1_FLAG_BEGIN_TICK_CLEAR
+        }
+        if sent + n >= total {
+            fl = fl | MEM1_FLAG_COMMIT_PLAYERS
+        }
+        let len: u64 = i477_encode_player_batch(mut buf.view_of_mut(), fl, tick, start_id + sent, n, with_xp_names)
+        assert len <= MEM1_MAX_BATCH_BYTES
+        assert decode_entity_mirror_batch(mut em, mut pm, buf.view_of()[0u64..len]).is_some()
+        sent += n
+        first = false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn i477_probe_steady_state_zero_alloc(mut pm: PlayerMirror, mut out32: [u32]) -> u32 {
+    let ok: bool = upsert_player_pose(
+        mut pm, (1u64 << 32u64) | 1024u64, 1024u64, 11024u64,
+        12.5f64, 65.0f64, -3.0f64, 10.0f32, 0.0f32, 0i32, 2u8, GAME_MODE_SURVIVAL,
+    )
+    if !ok {
+        return 0u32
+    }
+    let _ev: PlayerOverflowEvent = poll_player_overflow(mut pm)
+    list_player_ids_u32(pm, mut out32)
+}
+
+test "issue 477 multi-batch MEM1 1024 players, same-tick swap, incomplete tick, and overflow events" {
+    let em: EntityMirror = EntityMirror.new()
+    let pm: PlayerMirror = PlayerMirror.new()
+    let buf: Vec<u8> = Vec.filled<u8>(MEM1_MAX_BATCH_BYTES, 0u8)
+
+    // Seed a stale player that must be swept once the 3-batch commit finishes.
+    let stale: u64 = (1u64 << 32u64) | 99999u64
+    assert ensure_player_inv_entry(mut pm, stale)
+
+    // 1. 1024 players across 3 batches (435 + 435 + 154) with XP and names.
+    i477_send_snapshot(mut em, mut pm, mut buf, 1u32, 1u64, MAX_PLAYERS, true)
+    assert player_count(pm) == MAX_PLAYERS
+    assert !player_exists(pm, stale)
+    assert player_dropped_count(pm) == 0u64
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.None
+    let p257 = get_player(pm, (1u64 << 32u64) | 257u64).get()?
+    assert p257.xp_level == 257i32 && player_name_str(p257) == "P257"
+    let p1024 = get_player(pm, (1u64 << 32u64) | 1024u64).get()?
+    assert p1024.xp_level == 1024i32 && player_name_str(p1024) == "P1024"
+
+    // Steady-state update + list_player_ids_u32 + poll_player_overflow allocate zero bytes.
+    let out32: Vec<u32> = Vec.filled<u32>(MAX_PLAYERS, 0u32)
+    assert i477_probe_steady_state_zero_alloc(mut pm, mut out32.view_of_mut()) == MAX_PLAYERS.to_u32()
+
+    // 2. Incomplete tick (batch 1 only, ring-full abort before COMMIT_PLAYERS) must not evict players.
+    let part_len: u64 = i477_encode_player_batch(mut buf.view_of_mut(), MEM1_FLAG_BEGIN_TICK_CLEAR, 2u32, 1u64, 435u64, false)
+    assert decode_entity_mirror_batch(mut em, mut pm, buf.view_of()[0u64..part_len]).is_some()
+    assert player_count(pm) == MAX_PLAYERS
+
+    // 3. Same-tick leave+join at MAX_PLAYERS (player 1 leaves, player 1025 joins in commit batch): 0 drops.
+    i477_send_snapshot(mut em, mut pm, mut buf, 3u32, 2u64, MAX_PLAYERS, true)
+    assert player_count(pm) == MAX_PLAYERS
+    assert !player_exists(pm, (1u64 << 32u64) | 1u64)
+    let p1025 = get_player(pm, (1u64 << 32u64) | 1025u64).get()?
+    assert p1025.xp_level == 1025i32 && player_name_str(p1025) == "P1025"
+    assert player_dropped_count(pm) == 0u64
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.None
+
+    // 4. Edge-triggered overflow: 1026 (start, +2) -> 1026 (quiet) -> 1030 (new peak, +6) -> 1024 (recovered).
+    i477_send_snapshot(mut em, mut pm, mut buf, 4u32, 2u64, MAX_PLAYERS + 2u64, false)
+    assert player_count(pm) == MAX_PLAYERS
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.Started {
+        dropped_now: 2u64,
+        total_dropped: 2u64,
+        last_entity_id: (1u64 << 32u64) | (MAX_PLAYERS + 3u64),
+    }
+    i477_send_snapshot(mut em, mut pm, mut buf, 5u32, 2u64, MAX_PLAYERS + 2u64, false)
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.None
+    i477_send_snapshot(mut em, mut pm, mut buf, 6u32, 2u64, MAX_PLAYERS + 6u64, false)
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.NewPeak {
+        peak_dropped: 6u64,
+        episode_dropped: 10u64,
+        total_dropped: 10u64,
+        last_entity_id: (1u64 << 32u64) | (MAX_PLAYERS + 7u64),
+    }
+    i477_send_snapshot(mut em, mut pm, mut buf, 7u32, 2u64, MAX_PLAYERS, false)
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.Recovered {
+        count: MAX_PLAYERS,
+        episode_dropped: 10u64,
+        total_dropped: 10u64,
+    }
+    assert poll_player_overflow(mut pm) == PlayerOverflowEvent.None
 }
 test "intersect_ray_aabb rejects non-finite ray inputs and negative max_t" {
     let unit: SubBox = sub_box(0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64)

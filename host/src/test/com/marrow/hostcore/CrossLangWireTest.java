@@ -968,6 +968,8 @@ public final class CrossLangWireTest {
         checkEq(meta[14] & 0xFF, PortMirrorContainer.PORT_DIR_BOTH, "C2 PORT_DIR_BOTH");
         checkEq(le32(meta, 15), PortMirrorContainer.PORT_SLOT_FILTERED, "C2 PORT_SLOT_FILTERED");
         checkEq(le32(meta, 19), PortMirrorContainer.PORT_SLOT_LOCKED, "C2 PORT_SLOT_LOCKED");
+        checkEq(le64(meta, 23), PlayerInvSync.MAX_PLAYERS, "C2 MAX_PLAYERS");
+        checkEq(le64(meta, 31), PlayerInvSync.DEFAULT_PLAYER_CAP, "C2 DEFAULT_PLAYER_CAP");
 
         byte[] bloodSlots = Files.readAllBytes(ioDir.resolve("c2_slots_blood.bin"));
         byte[] rtSlots = Files.readAllBytes(ioDir.resolve("c2_slots_rt.bin"));
@@ -1924,6 +1926,8 @@ public final class CrossLangWireTest {
         s.append("    c2m.push(world_mirror.PORT_DIR_BOTH)\n");
         s.append("    prim.push_u32_le(mut c2m, world_mirror.PORT_SLOT_FILTERED)\n");
         s.append("    prim.push_u32_le(mut c2m, world_mirror.PORT_SLOT_LOCKED)\n");
+        s.append("    prim.push_u64_le(mut c2m, world_mirror.MAX_PLAYERS)\n");
+        s.append("    prim.push_u64_le(mut c2m, world_mirror.DEFAULT_PLAYER_CAP)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c2_meta.bin\", c2m.view_of())?\n");
 
         s.append("    let sb: Vec<u8> = Vec.filled<u8>(160u64, 0u8)\n");

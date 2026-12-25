@@ -65,7 +65,6 @@ import net.minecraft.world.item.enchantment.ItemEnchantments;
  * tick retries automatically.
  */
 final class Mc264ItemDetails {
-    private static final int MAX_PLAYERS = 256;
     private static final int MENU_MAX_SLOTS = 512;
     /** Maximum emitted SNBT container nesting depth (matches {@code Mc264StackSerializer.MAX_NBT_DEPTH}). */
     static final int MAX_CUSTOM_DATA_DEPTH = 64;
@@ -804,6 +803,8 @@ final class Mc264ItemDetails {
         private final HashMap<Long, ItemStack[]> tracked = new HashMap<>();
         private final HashSet<Long> seen = new HashSet<>();
         private final EncodeScratch scratch = new EncodeScratch();
+        private final PlayerInvSync.OverflowTracker overflowTracker =
+            new PlayerInvSync.OverflowTracker("item-details");
         private Language lastLanguage;
         private boolean pendingClearAll;
 
@@ -845,7 +846,7 @@ final class Mc264ItemDetails {
                 return;
             }
             seen.clear();
-            int pCount = players != null ? Math.min(players.size(), MAX_PLAYERS) : 0;
+            int pCount = overflowTracker.observe(players != null ? players.size() : 0, runtime.diagnostics());
             for (int i = 0; i < pCount; i++) {
                 Player p = players.get(i);
                 if (p == null) {
@@ -972,6 +973,7 @@ final class Mc264ItemDetails {
             seen.clear();
             lastLanguage = null;
             pendingClearAll = false;
+            overflowTracker.reset();
         }
     }
 
