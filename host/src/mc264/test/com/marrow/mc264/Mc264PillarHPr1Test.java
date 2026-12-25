@@ -257,7 +257,7 @@ public final class Mc264PillarHPr1Test {
         check(ItemDetailsCodec.FLAG_DEATH_PROTECTION == (1 << 18), "FLAG_DEATH_PROTECTION");
         check(ItemDetailsCodec.FLAG_PREVENT_ARMOR_CHANGE == (1 << 19), "FLAG_PREVENT_ARMOR_CHANGE");
         check(ItemDetailsCodec.FLAG_PREVENT_EQUIPMENT_DROP == (1 << 20), "FLAG_PREVENT_EQUIPMENT_DROP");
-        check(ItemDetailsCodec.FLAG_MASK == 0x001F_FFFF, "FLAG_MASK");
+        check(ItemDetailsCodec.FLAG_MASK == 0x003F_FFFF, "FLAG_MASK");
     }
 
     private static void testStackedResourceManagerAndQueries() {

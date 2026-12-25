@@ -11199,6 +11199,15 @@ priv fn svc_dispatch_with_handles_aux(
     if svc_id == abi_vtable.SVC_WORLD_WRITE && rt_is_ww_rwe_op(op) {
         return rt_dispatch_ww_rwe_raw(bh, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
+    if svc_id == abi_vtable.SVC_UI && rt_is_ui_builder_op(op) {
+        return rt_dispatch_ui_builder_raw(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_WORLD_READ && rt_is_wr_builder_op(op) {
+        return rt_dispatch_wr_builder_raw(bh, granted_caps, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_WORLD_WRITE && rt_is_ww_builder_op(op) {
+        return rt_dispatch_ww_builder_raw(bh, granted_caps, op, in_ptr, in_len, out_ptr, out_cap)
+    }
     let has_saved_mod: bool = false
     let prev_mod_slot: u32 = NO_ACTIVE_MOD_SLOT
     let prev_mod_id: Option<str> = .None

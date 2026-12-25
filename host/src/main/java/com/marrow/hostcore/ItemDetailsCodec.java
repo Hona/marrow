@@ -91,8 +91,10 @@ public final class ItemDetailsCodec {
     public static final int FLAG_PREVENT_ARMOR_CHANGE = 1 << 19;
     /** {@code ItemDetails.flags} bit 20: stack carries an enchantment with {@code PREVENT_EQUIPMENT_DROP}. */
     public static final int FLAG_PREVENT_EQUIPMENT_DROP = 1 << 20;
+    /** {@code ItemDetails.flags} bit 21: stack cannot be placed inside container items. */
+    public static final int FLAG_NO_CONTAINER_NEST = 1 << 21;
     /** Bitmask of all defined {@code FLAG_*} bits (including {@link #FLAG_EQUIP_SLOT_MASK}). */
-    public static final int FLAG_MASK = 0x001F_FFFF;
+    public static final int FLAG_MASK = 0x003F_FFFF;
 
     /** Maximum enchantments encoded per stack ({@code 64}). */
     public static final int MAX_ENCHANTMENTS = 64;

@@ -3007,6 +3007,133 @@ priv fn md_write_run_artifacts(
     }
 }
 
+/// Returns the last `max_lines` non-empty trimmed lines of `text` joined by `" | "`.
+pub fn mc_driver_log_file_tail(text: str, max_lines: u64) -> str {
+    if max_lines == 0u64 || text.len() == 0u64 {
+        return ""
+    }
+    let kept: Vec<str> = Vec.new<str>()
+    for raw in text.split("\n") {
+        let line: str = raw.trim()
+        if line.len() > 0u64 {
+            kept.push(line)
+        }
+    }
+    if kept.len() == 0u64 {
+        return ""
+    }
+    let start: u64 = if kept.len() > max_lines { kept.len() - max_lines } else { 0u64 }
+    let out: str = ""
+    let i: u64 = start
+    while i < kept.len() {
+        if i > start { out.push(" | ") }
+        let ln: str = kept[i].clone()
+        if ln.len() > 240u64 {
+            let cut: u64 = prim.utf8_clamp_boundary(ln, 240u64)
+            out.push(ln[0u64..cut])
+            out.push("...")
+        } else {
+            out.push(ln)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Formats the early-abort message when the spawned Minecraft JVM exits mid-scenario.
+pub fn mc_driver_format_child_died(pid: u64, skipped: u64, log_tail: str) -> str {
+    let base: str = "Minecraft JVM (pid=${pid}) exited unexpectedly mid-scenario; aborted ${skipped} remaining step(s)"
+    if log_tail.len() > 0u64 {
+        "${base} | log tail: ${log_tail}"
+    } else {
+        base
+    }
+}
+
+priv fn md_dead_child_log_tail(game_dir: str) -> str needs { std.sys.Fs } {
+    if game_dir.len() == 0u64 {
+        return ""
+    }
+    let latest: str = pjoin(pjoin(game_dir, "logs"), "latest.log")
+    if fs_read_text(latest) is .Some(t) {
+        let tail: str = mc_driver_log_file_tail(t, 8u64)
+        if tail.len() > 0u64 { return "latest.log: ${tail}" }
+    }
+    let stdout_p: str = pjoin(game_dir, "stdout.log")
+    if fs_read_text(stdout_p) is .Some(t) {
+        let tail: str = mc_driver_log_file_tail(t, 8u64)
+        if tail.len() > 0u64 { return "stdout.log: ${tail}" }
+    }
+    let stderr_p: str = pjoin(game_dir, "stderr.log")
+    if fs_read_text(stderr_p) is .Some(t) {
+        let tail: str = mc_driver_log_file_tail(t, 8u64)
+        if tail.len() > 0u64 { return "stderr.log: ${tail}" }
+    }
+    ""
+}
+
+priv fn md_record_child_died(
+    skipped: u64,
+    mut st: E2eRunState,
+    mut idx: u64,
+    mut failures: Vec<str>,
+    mut results: Vec<E2eStepResult>,
+) needs { std.sys.Fs } {
+    st.child_died = true
+    let tail: str = md_dead_child_log_tail(st.game_dir)
+    let msg: str = mc_driver_format_child_died(st.child_pid, skipped, tail)
+    failures.push("#${idx} child_died: ${msg}")
+    results.push(E2eStepResult {
+        index: idx,
+        kind: "process_exit",
+        label: "child_died",
+        ok: false,
+        status: 0u32,
+        elapsed_ms: 0u64,
+        detail: move msg,
+    })
+    idx += 1u64
+}
+
+priv fn md_exec_wait_state_watched(
+    sc: E2eScenario,
+    step: E2eStep,
+    idx: u64,
+    ctrl: ControlInfo,
+    out_dir: str,
+    timeout_ms: u64,
+    mut st: E2eRunState,
+) -> E2eStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let total_ms: u64 = if step.timeout_ms > 0u64 { step.timeout_ms } else { E2E_DEFAULT_WAIT_STATE_TIMEOUT_MS }
+    if st.child_pid == 0u64 || st.quit_sent || total_ms <= 1000u64 {
+        return e2e_exec_one_step(sc, step, idx, ctrl, out_dir, timeout_ms, mut st)
+    }
+    let t0: u64 = std.sys.Clock.now()
+    let slice_step: E2eStep = step.clone()
+    while true {
+        let elapsed: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
+        let rem: u64 = if total_ms > elapsed { total_ms - elapsed } else { 0u64 }
+        let chunk: u64 = if rem > 1000u64 { 1000u64 } else if rem > 0u64 { rem } else { 1u64 }
+        slice_step.timeout_ms = chunk
+        let r: E2eStepResult = e2e_exec_one_step(sc, slice_step, idx, ctrl, out_dir, timeout_ms, mut st)
+        if r.ok {
+            r.elapsed_ms = e2e_elapsed_ms(t0, std.sys.Clock.now())
+            return r
+        }
+        if !bab_pid_is_alive(st.child_pid) {
+            r.elapsed_ms = e2e_elapsed_ms(t0, std.sys.Clock.now())
+            r.detail = "wait_state aborted after ${r.elapsed_ms} ms: child JVM pid=${st.child_pid} exited (${r.detail})"
+            return r
+        }
+        let now_el: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
+        if now_el >= total_ms {
+            r.elapsed_ms = now_el
+            return r
+        }
+    }
+    e2e_exec_one_step(sc, step, idx, ctrl, out_dir, timeout_ms, mut st)
+}
+
 priv fn md_exec_step_list_collect(
     sc: E2eScenario,
     steps: [E2eStep],
@@ -3018,11 +3145,23 @@ priv fn md_exec_step_list_collect(
     mut passed: u64,
     mut failures: Vec<str>,
     mut results: Vec<E2eStepResult>,
-) needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
     let i: u64 = 0u64
     while i < steps.len() {
-        let r: E2eStepResult = e2e_exec_one_step(sc, steps[i], idx, ctrl, out_dir, timeout_ms, mut st)
-        if r.ok {
+        if st.child_died {
+            break
+        }
+        if st.child_pid != 0u64 && !st.quit_sent && !bab_pid_is_alive(st.child_pid) {
+            md_record_child_died(steps.len() - i, mut st, mut idx, mut failures, mut results)
+            break
+        }
+        let r: E2eStepResult = if steps[i].kind is .WaitState {
+            md_exec_wait_state_watched(sc, steps[i], idx, ctrl, out_dir, timeout_ms, mut st)
+        } else {
+            e2e_exec_one_step(sc, steps[i], idx, ctrl, out_dir, timeout_ms, mut st)
+        }
+        let step_ok: bool = r.ok
+        if step_ok {
             passed += 1u64
         } else {
             failures.push(md_step_failure(steps[i], r))
@@ -3030,6 +3169,10 @@ priv fn md_exec_step_list_collect(
         results.push(move r)
         idx += 1u64
         i += 1u64
+        if !step_ok && st.child_pid != 0u64 && !st.quit_sent && !bab_pid_is_alive(st.child_pid) {
+            md_record_child_died(steps.len() - i, mut st, mut idx, mut failures, mut results)
+            break
+        }
     }
 }
 
@@ -3264,6 +3407,7 @@ priv fn md_run_scenarios_live(
             continue
         }
         let st: E2eRunState = e2e_new_run_state(plan.game_dir)
+        st.child_pid = child1.pid().to_u64()
         let want_sl: bool = sc.strict_logs || opts.strict_logs
         st.strict_logs = want_sl
         let idx: u64 = 0u64
@@ -3286,7 +3430,7 @@ priv fn md_run_scenarios_live(
 
         md_exec_step_list_collect(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
         md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
-        if !st.quit_sent && sc.forbidden_log_patterns.len() > 0u64 {
+        if !st.quit_sent && !st.child_died && sc.forbidden_log_patterns.len() > 0u64 {
             let lt0: u64 = std.sys.Clock.now()
             let fl_res: Result<(), str> = provide { E2eSysRawHttp } {
                 e2e_check_forbidden_logs_before_quit(ctrl1, ptimeout, sc.forbidden_log_patterns.view_of(), mut st)
@@ -3299,9 +3443,9 @@ priv fn md_run_scenarios_live(
         }
         md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
         if want_sl {
-            md_run_strict_logs_check(sc, ctrl1, timeout_ms, true, "strict_logs", mut st, mut idx, mut passed, mut failures, mut results)
+            md_run_strict_logs_check(sc, ctrl1, timeout_ms, !st.child_died, "strict_logs", mut st, mut idx, mut passed, mut failures, mut results)
         }
-        if st.quit_sent {
+        if st.quit_sent || st.child_died {
             jvm_quit_early = true
         }
         e2e_append_keyframes(mut all_keyframes, st.keyframes.view_of())
@@ -3311,7 +3455,7 @@ priv fn md_run_scenarios_live(
         let detail: str = if ok {
             "${passed}/${passed} checks passed (shared_jvm=true)"
         } else {
-            let (fs, fl) = md_failure_context(results.view_of(), ctrl1, timeout_ms, !st.quit_sent)
+            let (fs, fl) = md_failure_context(results.view_of(), ctrl1, timeout_ms, !st.quit_sent && !st.child_died)
             md_with_failure_context(md_checks_summary(passed, failures.view_of()), fs, fl)
         }
         rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, el, detail))
@@ -3352,6 +3496,7 @@ priv fn md_run_scenarios_live(
 
     let needs_relaunch: bool = extra.relaunch.has_relaunch || extra.reload_steps.len() > 0u64
     let st: E2eRunState = e2e_new_run_state(plan.game_dir)
+    st.child_pid = child1.pid().to_u64()
     let want_sl: bool = sc.strict_logs || opts.strict_logs
     st.strict_logs = want_sl
     let idx: u64 = 0u64
@@ -3376,21 +3521,24 @@ priv fn md_run_scenarios_live(
     md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
 
     let fail_logs: str = ""
-    if failures.len() > 0u64 && !st.quit_sent {
+    if failures.len() > 0u64 && !st.quit_sent && !st.child_died {
         let (_, fl) = md_failure_context(results.view_of(), ctrl1, timeout_ms, true)
         fail_logs = move fl
     }
-    if !st.quit_sent {
+    if !st.quit_sent && !st.child_died {
         md_auto_quit(sc, ctrl1, timeout_ms, mut st, mut idx, mut failures)
     }
     let (exit1, exit1_ms) = md_wait_or_kill_child(move child1, self_pid, MC_DRIVER_QUIT_WAIT_MS)
     st.quit_exit_code = exit1
     st.quit_exit_ms = .Some(exit1_ms)
+    st.child_pid = 0u64
     if exit1 != .Some(0i64) {
-        let emsg: str = match exit1 {
+        let tail1: str = if st.child_died { "" } else { md_dead_child_log_tail(plan.game_dir) }
+        let base1: str = match exit1 {
             .Some(c) => "launch_1 exited with code ${c}",
             .None => "launch_1 did not exit cleanly; killed process tree",
         }
+        let emsg: str = if tail1.len() > 0u64 { "${base1} | log tail: ${tail1}" } else { base1 }
         failures.push(emsg.clone())
         results.push(E2eStepResult { index: idx, kind: "process_exit", label: "launch_1_exit", ok: false, status: 0u32, elapsed_ms: exit1_ms, detail: move emsg })
         idx += 1u64
@@ -3434,6 +3582,8 @@ priv fn md_run_scenarios_live(
             .Ok(child2) => {
                 match md_wait_for_scenario_start(plan, child2.pid().to_u64(), opts.timeout_sec) {
                     .Ok(ctrl2) => {
+                        st.child_pid = child2.pid().to_u64()
+                        st.child_died = false
                         st.registered_probes.clear()
                         st.state_dirty = true
                         st.tree_dirty = true
@@ -3445,16 +3595,17 @@ priv fn md_run_scenarios_live(
                         e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes2)
                         md_preregister_probes(ctrl2, ptimeout1, probes2.view_of(), mut st)
                         md_exec_step_list_collect(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
-                        if failures.len() > 0u64 && !st.quit_sent && fail_logs.len() == 0u64 {
+                        if failures.len() > 0u64 && !st.quit_sent && !st.child_died && fail_logs.len() == 0u64 {
                             let (_, fl2) = md_failure_context(results.view_of(), ctrl2, timeout_ms, true)
                             fail_logs = move fl2
                         }
-                        if !st.quit_sent {
+                        if !st.quit_sent && !st.child_died {
                             md_auto_quit(sc, ctrl2, timeout_ms, mut st, mut idx, mut failures)
                         }
                         let (exit2, exit2_ms) = md_wait_or_kill_child(move child2, self_pid, MC_DRIVER_QUIT_WAIT_MS)
                         st.quit_exit_code = exit2
                         st.quit_exit_ms = .Some(exit2_ms)
+                        st.child_pid = 0u64
                         if exit2 != .Some(0i64) {
                             let emsg2: str = match exit2 {
                                 .Some(c) => "launch_2 exited with code ${c}",

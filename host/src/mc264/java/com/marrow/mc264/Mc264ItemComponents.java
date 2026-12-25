@@ -1575,13 +1575,18 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
         }
         Item item = stack.getItem();
         int flags;
+        byte nestOv;
         if (item instanceof MarrowItem mi) {
             flags = mi.itemFlags();
+            nestOv = mi.containerNestOverride();
         } else if (item instanceof MarrowBlockItem mbi) {
             flags = mbi.itemFlags();
+            nestOv = mbi.containerNestOverride();
         } else {
             return false;
         }
+        if (nestOv == 1) return false;
+        if (nestOv == 2) return true;
         return isBlockedFromContainerFlags(flags, item.canFitInsideContainerItems(), !stack.getComponentsPatch().isEmpty());
     }
 

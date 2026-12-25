@@ -764,6 +764,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int SDL_SCANCODE_LIMIT = 512;
 
     private volatile boolean marrowScreenOpen;
+
+    /** Returns {@code true} when a mod-owned {@code MarrowScreen} is currently active and not suspended. */
+    boolean isMarrowScreenOpen() {
+        return marrowScreenOpen && !suspendedForVanillaChild;
+    }
     private volatile int activeMarrowScreenId;
     private volatile boolean suspendedForVanillaChild;
     private volatile int pendingOpenScreenFlags;
@@ -1298,8 +1303,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264ScreenHooks.reset();
             Mc264Wearables.reset();
             Mc264ClientParticles.reset();
+            Mc264Clipboard.reset();
         }
         Mc264RedstoneWire.reset();
+        Mc264BlockEntityNbt.reset();
         runtime.clearMenuActionRing();
         lastMenuInstance = null;
         marrowScreenOpen = false;
@@ -13358,6 +13365,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.attributes.reset();
             Mc264BlockExtras.reset();
             Mc264RedstoneWire.reset();
+            Mc264BlockEntityNbt.reset();
             EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();

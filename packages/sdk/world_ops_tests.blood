@@ -53,7 +53,7 @@ priv fn wo_check_zero_alloc_codecs() {
     assert item_runtime_props_args_ok(1u64, ITEM_RT_USE_DURATION, -1i32)
     assert !item_runtime_props_args_ok(1u64, ITEM_RT_USE_DURATION, -2i32)
     assert !item_runtime_props_args_ok(1u64, ITEM_RT_USE_DURATION, 72001i32)
-    assert !item_runtime_props_args_ok(1u64, 4u8, 0i32)
+    assert !item_runtime_props_args_ok(1u64, 32u8, 0i32)
     assert item_default_components_args_ok(1u64, ITEM_DEFAULT_MAX_STACK | ITEM_DEFAULT_FOOD, 16u8, 14i32, 21.0f32)
     assert !item_default_components_args_ok(1u64, ITEM_DEFAULT_MAX_STACK, 0u8, 0i32, 0.0f32)
     assert !item_default_components_args_ok(1u64, ITEM_DEFAULT_MAX_STACK, 100u8, 0i32, 0.0f32)

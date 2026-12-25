@@ -1137,6 +1137,16 @@ pub shareable service Ui {
     fn gui_screen_id() -> u32
     /// Copies `text` (up to `CLIPBOARD_MAX_BYTES` valid UTF-8 bytes) to the system clipboard.
     fn set_clipboard(_text: str) -> bool
+    /// Reads UTF-8 bytes from the system clipboard starting at `offset` into `out` (up to
+    /// `CLIPBOARD_LARGE_MAX_BYTES = 2 MiB`), returning the total UTF-8 byte length (`0` when empty;
+    /// pass an empty `out` to probe). Requires both `.Hud` and `.Input`, and is only permitted on
+    /// the client render thread while a mod-owned `MarrowScreen` is active (returns `-1` when
+    /// denied/unavailable, `-2` when oversized). Uses a per-frame snapshot so chunked reads stay consistent.
+    fn get_clipboard(offset: u32, mut out: [u8]) -> i64
+    /// Copies `text` (up to `CLIPBOARD_LARGE_MAX_BYTES = 2 MiB` valid UTF-8 bytes) to the system
+    /// clipboard on the client render thread via chunked sync transfer (preserving the `16 KiB` cap
+    /// on `set_clipboard`).
+    fn set_clipboard_large(text: str) -> bool
     /// Sends `text` as the local player, as if typed into the chat box: spaces are collapsed, and a leading `/` runs
     /// the rest as a command with the player's own permissions. The game signs it.
     /// Returns `false` for a line `chat_sendable` rejects or when `CHAT_MAX_PENDING` lines are waiting. `true` means
@@ -3205,6 +3215,23 @@ pub shareable service WorldRead {
     /// Probes up to `RWE_PROBE_BATCH_MAX_CELLS = 4096` `BlockPos.asLong()` positions into `out` as 8-byte
     /// `RedstoneCell` snapshots (`prim.FACE_*` nibbles). Server-only; returns cell count or `-1`.
     fn redstone_wire_probe_batch(dim: i32, packed_pos: [u64], mut out: [u8]) -> i64
+    /// Serializes the `BlockEntity` at `(dim, x, y, z)` as uncompressed named-root binary NBT
+    /// (`NbtIo.write`, capped at `BE_NBT_MAX_BYTES = 2 MiB`) into `out`, returning total byte length
+    /// (pass an empty `out` to probe). `BE_NBT_INCLUDE_COMPONENTS` uses `saveWithoutMetadata`;
+    /// otherwise `saveCustomOnly`. Server-only; fails closed on `onlyOpCanSetNbt()` unless
+    /// `BE_NBT_ALLOW_OPERATOR` is set and the caller holds `.Host`. Returns `-1` (missing/unloaded/denied),
+    /// `-2` (oversized), or `-3` (changed mid-chunk).
+    fn block_entity_nbt(dim: i32, x: i32, y: i32, z: i32, flags: u32, mut out: [u8]) -> i64
+    /// Checks `state.canSurvive(level, pos)` and `EnvironmentAttributes.WATER_EVAPORATES` at
+    /// `(dim, x, y, z)` for `state_id`, returning a `BLOCK_CHECK_*` bitmask (`0` when unavailable,
+    /// out of bounds, or unknown `state_id`). Common (client and server).
+    fn block_can_survive(dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32
+    /// Applies `state.mirror(mirror).rotate(rotation)` (`BLOCK_ROT_*`, `BLOCK_MIRROR_*`) and returns
+    /// the resulting block-state ID, or `0` on invalid input. Common (client and server).
+    fn block_state_transform(state_id: u32, rotation: u8, mirror: u8) -> u32
+    /// Evaluates `Block.updateFromNeighbourShapes(state, level, pos)` at a loaded `(dim, x, y, z)`
+    /// and returns the resulting block-state ID, or `0` when unloaded or invalid. Common.
+    fn block_update_shape(dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32
     /// Returns the mirrored vanilla container slot count at `(dim, x, y, z, face)`, or `0` if absent.
     fn port_slot_count(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u32
     /// Returns live vanilla container port metadata (slot count, sided, double-chest canonical pos, generation).
@@ -3643,8 +3670,10 @@ pub const ITEM_FLAG_DEATH_PROTECTION: u32 = 1u32 << 18u32
 pub const ITEM_FLAG_PREVENT_ARMOR_CHANGE: u32 = 1u32 << 19u32
 /// `ItemDetails.flags` bit 20: stack carries an enchantment with `PREVENT_EQUIPMENT_DROP`.
 pub const ITEM_FLAG_PREVENT_EQUIPMENT_DROP: u32 = 1u32 << 20u32
+/// `ItemDetails.flags` bit 21: stack cannot be placed inside container items (shulker boxes, bundles, drawers).
+pub const ITEM_FLAG_NO_CONTAINER_NEST: u32 = 1u32 << 21u32
 /// Bitmask of all defined `ITEM_FLAG_*` bits (including `ITEM_FLAG_EQUIP_SLOT_MASK`).
-pub const ITEM_FLAG_MASK: u32 = 0x001F_FFFFu32
+pub const ITEM_FLAG_MASK: u32 = 0x003F_FFFFu32
 
 /// Extracts the 3-bit `ITEM_EQUIP_*` slot code from `ItemDetails.flags`.
 @budget(max_heap_allocs: 0)
@@ -4829,6 +4858,22 @@ pub shareable service WorldWrite {
     /// Sets (or clears when `item_hash == 0`) the synced, persisted `ItemStack` returned by
     /// `MarrowPlainEntity.getPickResult()` on middle-click pick-block.
     fn entity_set_pick_item(entity_id: u64, item_hash: u64, meta_id: u32) -> bool
+    /// Loads uncompressed named-root binary NBT (`1..=BE_NBT_MAX_BYTES`, `NbtAccounter(2 MiB, 64)`)
+    /// into the existing `BlockEntity` at `(dim, x, y, z)`, validating any `id` tag against the
+    /// target `BlockEntityType` and stripping `id`/`x`/`y`/`z`. Uses `loadWithComponents` when
+    /// `BE_NBT_INCLUDE_COMPONENTS` is set, else `loadCustomOnly`, then calls `setChanged()` and
+    /// `sendBlockUpdated`. Server-only; fails closed on `onlyOpCanSetNbt()` unless
+    /// `BE_NBT_ALLOW_OPERATOR` is set and the caller holds `.Host`.
+    fn set_block_entity_nbt(dim: i32, x: i32, y: i32, z: i32, flags: u32, nbt_bytes: [u8]) -> bool
+    /// Synchronously rolls `Block.getDrops` for `state_id` (`0` reads the live block at `pos`) with a
+    /// snapshotted `(tool_item_hash, tool_meta_id)` and `ROLL_LOOT_*` flags, without mutating the
+    /// world or spawning items. Interns non-empty component patches on returned stacks and writes up
+    /// to `min(out.len(), LOOT_MAX_STACKS)` entries, returning the count written. Server-only.
+    fn roll_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_item_hash: u64, tool_meta_id: u32, flags: u32, mut out: [LootStack]) -> u32
+    /// Sets or clears (empty slice or `flags == 0`) a per-item denied enchantment list (up to
+    /// `ENCH_FILTER_MAX_HASHES = 64`) on a Marrow-registered item using `ENCH_DENY_PRIMARY` and/or
+    /// `ENCH_DENY_SUPPORTED`. Cleared automatically on server stop. Server-only.
+    fn item_set_enchant_filter(item_hash: u64, denied_enchant_hashes: [u64], flags: u32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

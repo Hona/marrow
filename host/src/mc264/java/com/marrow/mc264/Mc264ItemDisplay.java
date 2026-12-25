@@ -208,13 +208,33 @@ public final class Mc264ItemDisplay {
         if (span == null) {
             return null;
         }
-        if (span[1] == 4) {
-            return Long.valueOf(le32(raw, span[0]));
+        return decodeNumericPayload(raw, span[0], span[1]);
+    }
+
+    /**
+     * Decodes a 4-byte {@code i32}, 8-byte {@code i64}, or canonical 9-byte tagged
+     * {@code marrow:energy} ({@code [nbt_tag: u8, val: i64 LE]}, {@code TAG_BYTE=1..TAG_LONG=4})
+     * {@code MCP1} payload, matching {@code component.decode_energy_i64}.
+     */
+    static Long decodeNumericPayload(byte[] raw, int off, int len) {
+        if (raw == null || off < 0 || len < 0 || len > raw.length - off) {
+            return null;
         }
-        if (span[1] == 8) {
-            long lo = le32(raw, span[0]) & 0xFFFF_FFFFL;
-            long hi = le32(raw, span[0] + 4) & 0xFFFF_FFFFL;
+        if (len == 4) {
+            return Long.valueOf(le32(raw, off));
+        }
+        if (len == 8) {
+            long lo = le32(raw, off) & 0xFFFF_FFFFL;
+            long hi = le32(raw, off + 4) & 0xFFFF_FFFFL;
             return Long.valueOf(lo | (hi << 32));
+        }
+        if (len == 9) {
+            int nbtTag = raw[off] & 0xFF;
+            if (nbtTag >= 1 && nbtTag <= 4) {
+                long lo = le32(raw, off + 1) & 0xFFFF_FFFFL;
+                long hi = le32(raw, off + 5) & 0xFFFF_FFFFL;
+                return Long.valueOf(lo | (hi << 32));
+            }
         }
         return null;
     }

@@ -47,8 +47,16 @@ pub const ITEM_USE_DURATION_MAX_TICKS: i32 = 72000i32
 pub const ITEM_RT_USE_DURATION: u8 = 1u8
 /// `WorldWrite.item_set_runtime_props` mask bit 1: update `Item.isEnabled`.
 pub const ITEM_RT_ENABLED: u8 = 2u8
+/// `WorldWrite.item_set_runtime_props` mask bit 2: force `canFitInsideContainerItems() == true`, overriding static `ITEM_NO_CONTAINER_NEST` / `ITEM_NO_CONTAINER_WHEN_META`.
+pub const ITEM_RT_ALLOW_CONTAINER_NEST: u8 = 1u8 << 2u8
+/// `WorldWrite.item_set_runtime_props` mask bit 3: force `canFitInsideContainerItems() == false` (mutually exclusive with `ALLOW`/`RESET`).
+pub const ITEM_RT_DENY_CONTAINER_NEST: u8 = 1u8 << 3u8
+/// `WorldWrite.item_set_runtime_props` mask bit 4: restore the static `ItemDef` / `MITX` container-nesting default (mutually exclusive with `ALLOW`/`DENY`).
+pub const ITEM_RT_RESET_CONTAINER_NEST: u8 = 1u8 << 4u8
+/// Bitmask of the 3 mutually exclusive runtime container-nesting bits.
+pub const ITEM_RT_CONTAINER_NEST_MASK: u8 = ITEM_RT_ALLOW_CONTAINER_NEST | ITEM_RT_DENY_CONTAINER_NEST | ITEM_RT_RESET_CONTAINER_NEST
 /// Bitmask of all valid `ITEM_RT_*` bits (`0` resets all runtime overrides on the item).
-pub const ITEM_RT_MASK: u8 = 3u8
+pub const ITEM_RT_MASK: u8 = ITEM_RT_USE_DURATION | ITEM_RT_ENABLED | ITEM_RT_CONTAINER_NEST_MASK
 
 /// `WorldWrite.item_set_default_components` mask bit 0: override default `minecraft:max_stack_size` (`1..=99`).
 pub const ITEM_DEFAULT_MAX_STACK: u8 = 1u8
@@ -303,6 +311,10 @@ pub fn item_runtime_props_args_ok(item_hash: u64, mask: u8, use_duration_ticks: 
     if item_hash == 0u64 || (mask & (~ITEM_RT_MASK)) != 0u8 {
         return false
     }
+    let nest: u8 = mask & ITEM_RT_CONTAINER_NEST_MASK
+    if nest != 0u8 && (nest & (nest - 1u8)) != 0u8 {
+        return false
+    }
     if (mask & ITEM_RT_USE_DURATION) != 0u8 {
         if use_duration_ticks < -1i32 || use_duration_ticks > ITEM_USE_DURATION_MAX_TICKS {
             return false
@@ -406,6 +418,8 @@ pub struct SimItemRuntimeProps {
     pub use_duration_ticks: i32
     /// Whether `Item.isEnabled` returns `true`.
     pub enabled: bool
+    /// Runtime container-nesting override (`0` default, `1` allow, `2` deny).
+    pub container_nest_override: u8
 }
 
 /// Simulated default-component overrides set via `WorldWrite.item_set_default_components`.
@@ -670,12 +684,19 @@ pub fn sim_item_set_runtime_props_locked(
         return true
     }
     let cur: SimItemRuntimeProps = st.world_ops.item_runtime_props.lookup(item_hash)
-        ?? SimItemRuntimeProps { use_duration_ticks: -1i32, enabled: true }
+        ?? SimItemRuntimeProps { use_duration_ticks: -1i32, enabled: true, container_nest_override: 0u8 }
     if (mask & ITEM_RT_USE_DURATION) != 0u8 {
         cur.use_duration_ticks = use_duration_ticks
     }
     if (mask & ITEM_RT_ENABLED) != 0u8 {
         cur.enabled = enabled
+    }
+    if (mask & ITEM_RT_ALLOW_CONTAINER_NEST) != 0u8 {
+        cur.container_nest_override = 1u8
+    } else if (mask & ITEM_RT_DENY_CONTAINER_NEST) != 0u8 {
+        cur.container_nest_override = 2u8
+    } else if (mask & ITEM_RT_RESET_CONTAINER_NEST) != 0u8 {
+        cur.container_nest_override = 0u8
     }
     st.world_ops.item_runtime_props.insert(item_hash, cur)
     true

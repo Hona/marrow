@@ -410,6 +410,8 @@ priv struct E2eRunState {
     pub keyframes: Vec<E2eKeyframe>
     pub strict_logs: bool
     pub registered_probes: Vec<(i32, i32, i32, i32)>
+    pub child_pid: u64
+    pub child_died: bool
 }
 
 // ---------------------------------------------------------------------------
@@ -527,6 +529,8 @@ priv fn e2e_new_run_state(game_dir: str) -> E2eRunState {
         keyframes: Vec.new<E2eKeyframe>(),
         strict_logs: false,
         registered_probes: Vec.new<(i32, i32, i32, i32)>(),
+        child_pid: 0u64,
+        child_died: false,
     }
 }
 

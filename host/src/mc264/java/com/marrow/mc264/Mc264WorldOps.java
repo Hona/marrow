@@ -522,7 +522,9 @@ public final class Mc264WorldOps {
         int mask = in[12] & 0xFF;
         int enabledByte = in[13] & 0xFF;
         int pad = PlayerOpsCodec.le16(in, 14);
-        if (pad != 0 || itemHash == 0L || (mask & ~PlayerOpsCodec.ITEM_RT_MASK) != 0 || enabledByte > 1) {
+        int nestBits = mask & PlayerOpsCodec.ITEM_RT_CONTAINER_NEST_MASK;
+        if (pad != 0 || itemHash == 0L || (mask & ~PlayerOpsCodec.ITEM_RT_MASK) != 0 || enabledByte > 1
+            || (nestBits != 0 && (nestBits & (nestBits - 1)) != 0)) {
             out[0] = 0;
             return 1;
         }

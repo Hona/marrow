@@ -199,7 +199,7 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 76] = [
+    let ops: [u32; 85] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -282,6 +282,17 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         HC_REDSTONE_WIRE_PROBE_BOX,
         HC_REDSTONE_WIRE_PROBE_BATCH,
         HC_REDSTONE_WIRE_SET_MODE,
+        // 123..129: BE NBT, block queries, roll_block_loot, enchant filter (HostCallCodec 100..199)
+        HC_BLOCK_ENTITY_NBT_GET,
+        HC_BLOCK_ENTITY_NBT_SET,
+        HC_BLOCK_CAN_SURVIVE,
+        HC_BLOCK_STATE_TRANSFORM,
+        HC_BLOCK_UPDATE_SHAPE,
+        HC_ROLL_BLOCK_LOOT,
+        HC_ITEM_SET_ENCHANT_FILTER,
+        // 211..212: client-only clipboard get/set_large (DebugScreenCodec 200..299)
+        SYNC_OP_CLIPBOARD_GET,
+        SYNC_OP_CLIPBOARD_SET,
     ]
     for i in 0u64..ops.len() {
         assert ops[i] > 0u32

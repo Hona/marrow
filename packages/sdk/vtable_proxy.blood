@@ -2648,6 +2648,41 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn get_clipboard(offset: u32, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let off: u64 = offset.to_u64()
+        let (total, cp): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(
+            s,
+            |mut st: SimState| -> (i64, Vec<u8>) {
+                if !st.builder_ops.allow_clipboard_read {
+                    return (CLIPBOARD_ERR_DENIED, Vec.new<u8>())
+                }
+                let raw: [u8] = st.clipboard
+                if raw.len() > CLIPBOARD_LARGE_MAX_BYTES {
+                    return (CLIPBOARD_ERR_TOO_LARGE, Vec.new<u8>())
+                }
+                let avail: u64 = if off < raw.len() { raw.len() - off } else { 0u64 }
+                let n: u64 = if cap < avail { cap } else { avail }
+                let v: Vec<u8> = Vec.with_capacity<u8>(n)
+                let i: u64 = 0u64
+                while i < n { v.push(raw[off + i]); i += 1u64 }
+                (raw.len().to_i64(), move v)
+            },
+        )
+        let i: u64 = 0u64
+        while i < cp.len() && i < cap { out[i] = cp[i]; i += 1u64 }
+        total
+    }
+    fn set_clipboard_large(text: str) -> bool {
+        let raw: [u8] = text
+        if raw.len() > CLIPBOARD_LARGE_MAX_BYTES || !std.bytes.is_valid_utf8(raw) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.clipboard = text.clone()
+            true
+        })
+    }
     fn send_chat(text: str) -> bool {
         if !chat_sendable(text) {
             return false
@@ -6146,6 +6181,38 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         rc
     }
+    fn block_entity_nbt(dim: i32, x: i32, y: i32, z: i32, flags: u32, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let (rc, buf): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(
+            s,
+            |mut st: SimState| -> (i64, Vec<u8>) {
+                let allow_op: bool = (st.host_caps_mask & abi_vtable.SVC_BIT_ADMIN) != 0u64
+                sim_be_nbt_get_locked(st.builder_ops, dim, x, y, z, flags, allow_op, cap)
+            },
+        )
+        let i: u64 = 0u64
+        while i < buf.len() && i < cap { out[i] = buf[i]; i += 1u64 }
+        rc
+    }
+    fn block_can_survive(dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim_block_can_survive_locked(st.builder_ops, dim, x, y, z, state_id)
+        })
+    }
+    fn block_state_transform(state_id: u32, rotation: u8, mirror: u8) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim_block_state_transform_locked(st.builder_ops, state_id, rotation, mirror)
+        })
+    }
+    fn block_update_shape(dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> u32 {
+        let _d: i32 = dim
+        let _x: i32 = x
+        let _y: i32 = y
+        let _z: i32 = z
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            st.builder_ops.shape_updates.lookup(state_id) ?? state_id
+        })
+    }
 
     fn saved_regions_req(dim: i32) -> u64 {
         std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
@@ -9269,6 +9336,35 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn entity_set_pick_item(entity_id: u64, item_hash: u64, meta_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_entity_set_pick_item_locked(mut st, entity_id, item_hash, meta_id)
+        })
+    }
+    fn set_block_entity_nbt(dim: i32, x: i32, y: i32, z: i32, flags: u32, nbt_bytes: [u8]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let allow_op: bool = (st.host_caps_mask & abi_vtable.SVC_BIT_ADMIN) != 0u64
+            sim_be_nbt_set_locked(mut st.builder_ops, dim, x, y, z, flags, allow_op, nbt_bytes)
+        })
+    }
+    fn roll_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_item_hash: u64, tool_meta_id: u32, flags: u32, mut out: [LootStack]) -> u32 {
+        let _d: i32 = dim
+        let _x: i32 = x
+        let _y: i32 = y
+        let _z: i32 = z
+        let _p: u32 = player_id
+        let _t: u64 = tool_item_hash
+        let cap: u64 = out.len()
+        let items: Vec<LootStack> = std.sync.Shared.with_mutex<SimState, Vec<LootStack>>(
+            s,
+            |mut st: SimState| -> Vec<LootStack> {
+                sim_roll_block_loot_locked(st.builder_ops, state_id, tool_meta_id, flags, cap)
+            },
+        )
+        let i: u64 = 0u64
+        while i < items.len() && i < cap { out[i] = items[i]; i += 1u64 }
+        items.len().to_u32()
+    }
+    fn item_set_enchant_filter(item_hash: u64, denied_enchant_hashes: [u64], flags: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_item_set_enchant_filter_locked(mut st.builder_ops, item_hash, denied_enchant_hashes, flags)
         })
     }
 

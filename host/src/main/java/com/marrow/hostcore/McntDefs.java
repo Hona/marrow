@@ -219,7 +219,8 @@ public final class McntDefs {
     public static final int MBLX_PROJECTILE_HIT_EVENT = 1 << 15;
     public static final int MBLX_NEIGHBOR_EVENT = 1 << 16;
     public static final int MBLX_INSTRUMENT_BASS = 1 << 17;
-    public static final int MBLX_FLAGS_MASK = (1 << 18) - 1;
+    public static final int MBLX_FULL_SHADE_BRIGHTNESS = 1 << 18;
+    public static final int MBLX_FLAGS_MASK = (1 << 19) - 1;
     public static final int PUSH_DEFAULT = 0;
     public static final int PUSH_PULL = 1;
     public static final int PUSH_POPPED = 2;

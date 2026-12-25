@@ -1223,8 +1223,32 @@ public final class HostCoreRuntime {
         new ConcurrentHashMap<RedstonePos, Long>();
     private final ConcurrentHashMap<RedstonePos, Integer> modItemPorts =
         new ConcurrentHashMap<RedstonePos, Integer>();
-    /** Runtime per-block-type {@code MarrowBlock.getDestroyProgress} override. */
-    public record BlockMiningOverride(float hardness, int minToolTier, int minPermLevel, boolean hasTier, boolean hasPerm) {}
+    /** Creative-mode break behavior for {@link BlockMiningOverride}: vanilla instant break. */
+    public static final int CREATIVE_BREAK = 0;
+    /** Creative-mode break behavior for {@link BlockMiningOverride}: survival-speed hold-to-mine. */
+    public static final int CREATIVE_MINE = 1;
+    /** Creative-mode break behavior for {@link BlockMiningOverride}: cannot break (progress clamped to 0). */
+    public static final int CREATIVE_NO_BREAK = 2;
+    /** Runtime per-block-type {@code MarrowBlock.getDestroyProgress} and Creative mining override. */
+    public record BlockMiningOverride(
+        float hardness,
+        int minToolTier,
+        int minPermLevel,
+        boolean hasTier,
+        boolean hasPerm,
+        int creativeFrontMode,
+        int creativeSideMode,
+        boolean keepHardness
+    ) {
+        public BlockMiningOverride(float hardness, int minToolTier, int minPermLevel, boolean hasTier, boolean hasPerm) {
+            this(hardness, minToolTier, minPermLevel, hasTier, hasPerm, CREATIVE_BREAK, CREATIVE_BREAK, false);
+        }
+
+        public boolean hasCreativeMode() {
+            return creativeFrontMode != CREATIVE_BREAK || creativeSideMode != CREATIVE_BREAK;
+        }
+    }
+    private volatile int creativeMiningOverrideCount;
     /** Runtime per-position {@code MarrowBlock.getDestroyProgress} override. */
     public record PosMiningOverride(float speedMult, int minPermLevel, boolean hasPerm) {}
     private final ConcurrentHashMap<Long, BlockMiningOverride> blockMiningOverrides = new ConcurrentHashMap<>();
@@ -7302,6 +7326,8 @@ public final class HostCoreRuntime {
         modItemPorts.clear();
         this.pendingClearServerCmdAux = true;
         posMiningOverrides.clear();
+        blockMiningOverrides.clear();
+        creativeMiningOverrideCount = 0;
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
@@ -7416,6 +7442,7 @@ public final class HostCoreRuntime {
         modItemPorts.clear();
         posMiningOverrides.clear();
         blockMiningOverrides.clear();
+        creativeMiningOverrideCount = 0;
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
         blockExtraRegion.clearOnShutdown();
@@ -16895,6 +16922,16 @@ public final class HostCoreRuntime {
         if (blockHash == 0L) return;
         if (ov == null) blockMiningOverrides.remove(blockHash);
         else blockMiningOverrides.put(blockHash, ov);
+        int cnt = 0;
+        for (BlockMiningOverride cur : blockMiningOverrides.values()) {
+            if (cur.hasCreativeMode()) cnt++;
+        }
+        this.creativeMiningOverrideCount = cnt;
+    }
+
+    /** Returns {@code true} when at least one {@link BlockMiningOverride} sets a Creative mining mode. */
+    public boolean hasCreativeMiningOverrides() {
+        return this.creativeMiningOverrideCount > 0;
     }
 
     /** Returns the runtime per-block-type mining override for {@code blockHash}, or {@code null}. */

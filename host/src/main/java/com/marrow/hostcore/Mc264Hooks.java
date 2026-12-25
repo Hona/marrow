@@ -38,6 +38,7 @@ public final class Mc264Hooks {
     public static final String ATTRIBUTES = "com/marrow/mc264/Mc264Attributes";
     public static final String BLOCK_EXTRAS = "com/marrow/mc264/Mc264BlockExtras";
     public static final String REDSTONE_WIRE = "com/marrow/mc264/Mc264RedstoneWire";
+    public static final String BLOCK_ENTITY_NBT = "com/marrow/mc264/Mc264BlockEntityNbt";
     public static final String FLUIDS_CLIENT = "com/marrow/mc264/Mc264FluidsClient";
     public static final String MOUNT_SCREEN_ACCESS = "com/marrow/hostcore/MountScreenAccess";
     public static final String KEYBINDS = "com/marrow/mc264/Mc264Keybinds";
@@ -170,6 +171,7 @@ public final class Mc264Hooks {
     public static final String CLS_REDSTONE_WIRE_BLOCK = "net/minecraft/world/level/block/RedstoneWireBlock";
     public static final String CLS_EXPERIMENTAL_REDSTONE_UTILS =
         "net/minecraft/world/level/redstone/ExperimentalRedstoneUtils";
+    public static final String CLS_ENCHANTMENT = "net/minecraft/world/item/enchantment/Enchantment";
     public static final String CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY =
         "net/minecraft/world/level/block/entity/ChiseledBookShelfBlockEntity";
     public static final String CLS_LIST_BACKED_CONTAINER =
@@ -1395,6 +1397,26 @@ public final class Mc264Hooks {
                 REDSTONE_WIRE, "filterInitialOrientation",
                 "(Lnet/minecraft/world/level/redstone/Orientation;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/Direction;)Lnet/minecraft/world/level/redstone/Orientation;",
                 Arg.aload(0), Arg.aload(1))
+        )),
+        Map.entry(CLS_ENCHANTMENT, List.of(
+            Hook.headVeto(
+                "isPrimaryItem",
+                "(Lnet/minecraft/world/item/ItemStack;)Z",
+                BLOCK_ENTITY_NBT, "shouldDenyPrimaryEnchant",
+                "(Lnet/minecraft/world/item/enchantment/Enchantment;Lnet/minecraft/world/item/ItemStack;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.headVeto(
+                "isSupportedItem",
+                "(Lnet/minecraft/world/item/ItemStack;)Z",
+                BLOCK_ENTITY_NBT, "shouldDenySupportedEnchant",
+                "(Lnet/minecraft/world/item/enchantment/Enchantment;Lnet/minecraft/world/item/ItemStack;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.headVeto(
+                "canEnchant",
+                "(Lnet/minecraft/world/item/ItemStack;)Z",
+                BLOCK_ENTITY_NBT, "shouldDenySupportedEnchant",
+                "(Lnet/minecraft/world/item/enchantment/Enchantment;Lnet/minecraft/world/item/ItemStack;)Z",
+                Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_CREATIVE_MODE_TAB, List.of(
             Hook.tail(
@@ -2843,6 +2865,16 @@ public final class Mc264Hooks {
             return null;
         }
         byte[] patched = ClassFileHooker.apply(classBytes, hooks, List.of(), resolver);
+        if (CLS_SERVER_PLAYER_GAME_MODE.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchCreativeInstabuild(base, resolver, false);
+            return next != null ? next : patched;
+        }
+        if (!dedicatedServer && CLS_MULTI_PLAYER_GAME_MODE.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchCreativeInstabuild(base, resolver, true);
+            return next != null ? next : patched;
+        }
         if (CLS_EXPERIENCE_ORB.equals(internalName)) {
             byte[] base = patched != null ? patched : classBytes;
             byte[] next = ClassFileHooker.implementFieldAccessors(
@@ -4539,5 +4571,68 @@ public final class Mc264Hooks {
                 code.exceptionCatchAll(tryStart, tryEnd, handler);
             }
         };
+    }
+
+    /**
+     * Idempotently filters {@code getfield Abilities.instabuild:Z} inside
+     * {@code MultiPlayerGameMode.{startDestroyBlock,continueDestroyBlock}} (client) and
+     * {@code ServerPlayerGameMode.handleBlockBreakAction} (server) so {@code MarrowBlock}
+     * {@code MINING_FLAG_CREATIVE_{MINE,NO_BREAK}_{FRONT,SIDE}} overrides enter survival-speed
+     * mining (or zero-progress hold) instead of instant Creative break.
+     */
+    private static byte[] patchCreativeInstabuild(byte[] classBytes, ClassHierarchyResolver resolver, boolean client) {
+        java.lang.classfile.ClassFile cf = resolver != null
+            ? java.lang.classfile.ClassFile.of(java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(resolver))
+            : java.lang.classfile.ClassFile.of();
+        java.lang.classfile.ClassModel cm = cf.parse(classBytes);
+        String targetOwner = client ? BLOCK_OPS_CLIENT : BLOCK_OPS;
+        String targetDesc = client
+            ? "(ZLnet/minecraft/client/Minecraft;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Z"
+            : "(ZLnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Z";
+        var cdTarget = java.lang.constant.ClassDesc.ofInternalName(targetOwner);
+        var mtdTarget = java.lang.constant.MethodTypeDesc.ofDescriptor(targetDesc);
+        var cdSelf = java.lang.constant.ClassDesc.ofInternalName(client ? CLS_MULTI_PLAYER_GAME_MODE : CLS_SERVER_PLAYER_GAME_MODE);
+        var cdField = java.lang.constant.ClassDesc.ofInternalName(
+            client ? "net/minecraft/client/Minecraft" : "net/minecraft/server/level/ServerLevel");
+        String fieldName = client ? "minecraft" : "level";
+        int dirSlot = client ? 2 : 3;
+        boolean[] changed = { false };
+        byte[] out = cf.transformClass(cm, (cb, ce) -> {
+            if (ce instanceof java.lang.classfile.MethodModel mm) {
+                String name = mm.methodName().stringValue();
+                String desc = mm.methodType().stringValue();
+                boolean want = client
+                    ? (("startDestroyBlock".equals(name) || "continueDestroyBlock".equals(name))
+                        && "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Z".equals(desc))
+                    : ("handleBlockBreakAction".equals(name)
+                        && "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/network/protocol/game/ServerboundPlayerActionPacket$Action;Lnet/minecraft/core/Direction;II)V".equals(desc));
+                if (want) {
+                    boolean already = mm.code().map(c -> c.elementStream().anyMatch(el ->
+                        el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                            && targetOwner.equals(inv.owner().asInternalName())
+                            && "filterCreativeInstabuild".equals(inv.name().stringValue()))).orElse(false);
+                    if (!already) {
+                        cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode((code, el) -> {
+                            code.with(el);
+                            if (el instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                && fi.opcode() == java.lang.classfile.Opcode.GETFIELD
+                                && "net/minecraft/world/entity/player/Abilities".equals(fi.owner().asInternalName())
+                                && "instabuild".equals(fi.name().stringValue())
+                                && "Z".equals(fi.type().stringValue())) {
+                                code.aload(0);
+                                code.getfield(cdSelf, fieldName, cdField);
+                                code.aload(1);
+                                code.aload(dirSlot);
+                                code.invokestatic(cdTarget, "filterCreativeInstabuild", mtdTarget);
+                                changed[0] = true;
+                            }
+                        }));
+                        return;
+                    }
+                }
+            }
+            cb.with(ce);
+        });
+        return changed[0] ? out : null;
     }
 }

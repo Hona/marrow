@@ -264,6 +264,26 @@ public final class Mc264BlockOps {
         int maxBuildHeight,
         int sequence
     ) {
+        if (action == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK) {
+            Mc264Adapter adStop = Mc264Adapter.activeAdapter();
+            if (adStop != null && level != null && player != null && pos != null
+                && player.getAbilities().instabuild && adStop.runtime().hasCreativeMiningOverrides()
+                && level.isInWorldBounds(pos) && level.hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
+                BlockState st = level.getBlockState(pos);
+                int mode = Mc264CraftBlockOps.creativeBreakMode(adStop.runtime(), st, dir);
+                if (mode == HostCoreRuntime.CREATIVE_NO_BREAK) {
+                    if (player.connection != null) {
+                        player.connection.send(new ClientboundBlockUpdatePacket(pos, st));
+                        player.connection.ackBlockChangesUpTo(sequence);
+                    }
+                    return true;
+                }
+                if (mode == HostCoreRuntime.CREATIVE_MINE) {
+                    Mc264CraftBlockOps.setActiveMineFace(pos, dir);
+                }
+            }
+            return false;
+        }
         if (action != ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
             return false;
         }
@@ -1348,6 +1368,30 @@ public final class Mc264BlockOps {
             | (dmgPerBlock << HostCallCodec.TOOL_CHECK_DAMAGE_SHIFT);
         HostCallCodec.putLe32(out, 0, mask);
         return 4;
+    }
+
+    /** Filters {@code Abilities.instabuild} in {@code ServerPlayerGameMode.handleBlockBreakAction}. */
+    public static boolean filterCreativeInstabuild(boolean original, ServerLevel level, BlockPos pos, Direction dir) {
+        if (!original || level == null || pos == null || dir == null) return original;
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        if (ad == null) return true;
+        HostCoreRuntime rt = ad.runtime();
+        if (rt == null || !rt.hasCreativeMiningOverrides()) return true;
+        BlockState state = level.getBlockState(pos);
+        int mode = Mc264CraftBlockOps.creativeBreakMode(rt, state, dir);
+        if (mode != HostCoreRuntime.CREATIVE_BREAK) {
+            Mc264CraftBlockOps.setActiveMineFace(pos, dir);
+            return false;
+        }
+        return true;
+    }
+
+    /** Returns the active client level's {@link RegistryAccess} when on a client, or {@code null}. */
+    static RegistryAccess clientRegistryAccess() {
+        ClientLookup cl = clientLookup;
+        if (cl == null) return null;
+        Player p = cl.localPlayer();
+        return p != null ? p.registryAccess() : null;
     }
 
     static Level resolveLevelForCurrentThread(Mc264Adapter ad, int dim) {

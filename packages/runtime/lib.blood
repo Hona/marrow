@@ -10330,6 +10330,10 @@ priv fn poll_control_inner(
         agent.ASSET_RELOAD_MODE_UNSUPPORTED
     }
     let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        core.gpu.wrap_fbo = saved_wrap
+        return 0i32
+    }
     let ctx_bx55: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
     let ctx_sl55: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx55)
     let handled: u32 = poll_agent_control(mut core, mut ctx_sl55[0u64])
@@ -15463,6 +15467,9 @@ priv fn rt_set_config_apply_locked(
         return (-1i32, false)
     }
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    if ch == 0u64 {
+        return (-1i32, false)
+    }
     let core_bx89: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
     defer rt_box_put<RuntimeCore>(ch, move core_bx89)
     let core_sl89: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx89)

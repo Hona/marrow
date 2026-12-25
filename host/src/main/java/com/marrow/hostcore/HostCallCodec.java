@@ -22,8 +22,8 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire; 123..199 reserved)
-    //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options; 211..299 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter; 130..199 reserved)
+    //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..313 attrs/traits/equip/trigger/dispense; 314..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr; 414..499 reserved)
     //   500..599 CombatEntityCodec  (500 match_cooking; 501..599 reserved for entity/combat/projectile/brewing ops)
@@ -52,6 +52,34 @@ public final class HostCallCodec {
     public static final int HC_REDSTONE_WIRE_PROBE_BOX = 120;
     public static final int HC_REDSTONE_WIRE_PROBE_BATCH = 121;
     public static final int HC_REDSTONE_WIRE_SET_MODE = 122;
+    public static final int HC_BLOCK_ENTITY_NBT_GET = 123;
+    public static final int HC_BLOCK_ENTITY_NBT_SET = 124;
+    public static final int HC_BLOCK_CAN_SURVIVE = 125;
+    public static final int HC_BLOCK_STATE_TRANSFORM = 126;
+    public static final int HC_BLOCK_UPDATE_SHAPE = 127;
+    public static final int HC_ROLL_BLOCK_LOOT = 128;
+    public static final int HC_ITEM_SET_ENCHANT_FILTER = 129;
+
+    // --- BE NBT, block-state queries, roll_block_loot, and enchant-filter constants ---
+    public static final int BE_NBT_MAX_BYTES = 2_097_152;
+    public static final int BE_NBT_INCLUDE_COMPONENTS = 1 << 0;
+    public static final int BE_NBT_ALLOW_OPERATOR = 1 << 1;
+    public static final int BE_NBT_FLAGS_MASK = BE_NBT_INCLUDE_COMPONENTS | BE_NBT_ALLOW_OPERATOR;
+    public static final long BE_NBT_ERR_UNAVAILABLE = -1L;
+    public static final long BE_NBT_ERR_TOO_LARGE = -2L;
+    public static final long BE_NBT_ERR_CHANGED = -3L;
+    public static final int BLOCK_CHECK_IN_BOUNDS = 1 << 0;
+    public static final int BLOCK_CHECK_LOADED = 1 << 1;
+    public static final int BLOCK_CHECK_CAN_SURVIVE = 1 << 2;
+    public static final int BLOCK_CHECK_WATER_EVAPORATES = 1 << 3;
+    public static final int ROLL_LOOT_INCLUDE_BE = 1 << 0;
+    public static final int ROLL_LOOT_FORCE_SILK_TOUCH = 1 << 1;
+    public static final int ROLL_LOOT_IGNORE_GAMERULE = 1 << 2;
+    public static final int ROLL_LOOT_FLAGS_MASK = ROLL_LOOT_INCLUDE_BE | ROLL_LOOT_FORCE_SILK_TOUCH | ROLL_LOOT_IGNORE_GAMERULE;
+    public static final int ENCH_DENY_PRIMARY = 1 << 0;
+    public static final int ENCH_DENY_SUPPORTED = 1 << 1;
+    public static final int ENCH_DENY_FLAGS_MASK = ENCH_DENY_PRIMARY | ENCH_DENY_SUPPORTED;
+    public static final int ENCH_FILTER_MAX_HASHES = 64;
 
     // --- RWE1 v1 shared 256 KiB off-heap buffer (.RedstoneWire, EXT_HOOK_ID_REDSTONE_WIRE = 10) ---
     /** Little-endian {@code "RWE1"} magic for the shared 256 KiB redstone wire buffer. */
@@ -147,7 +175,17 @@ public final class HostCallCodec {
     public static final int MINING_FLAG_CLEAR = 1 << 0;
     public static final int MINING_FLAG_SET_TIER = 1 << 1;
     public static final int MINING_FLAG_SET_PERM = 1 << 2;
-    public static final int MINING_FLAGS_MASK = MINING_FLAG_CLEAR | MINING_FLAG_SET_TIER | MINING_FLAG_SET_PERM;
+    public static final int MINING_FLAG_CREATIVE_MINE_FRONT = 1 << 3;
+    public static final int MINING_FLAG_CREATIVE_MINE_SIDE = 1 << 4;
+    public static final int MINING_FLAG_CREATIVE_NO_BREAK_FRONT = 1 << 5;
+    public static final int MINING_FLAG_CREATIVE_NO_BREAK_SIDE = 1 << 6;
+    public static final int MINING_FLAG_KEEP_HARDNESS = 1 << 7;
+    public static final int MINING_FLAG_BLOCK_ONLY_MASK =
+        MINING_FLAG_CREATIVE_MINE_FRONT | MINING_FLAG_CREATIVE_MINE_SIDE
+        | MINING_FLAG_CREATIVE_NO_BREAK_FRONT | MINING_FLAG_CREATIVE_NO_BREAK_SIDE
+        | MINING_FLAG_KEEP_HARDNESS;
+    public static final int MINING_FLAGS_MASK =
+        MINING_FLAG_CLEAR | MINING_FLAG_SET_TIER | MINING_FLAG_SET_PERM | MINING_FLAG_BLOCK_ONLY_MASK;
 
     /** Returns {@code true} when {@code op} falls in the {@code 100..199} {@link HostCallCodec} range. */
     public static boolean isHostCallOp(int op) {

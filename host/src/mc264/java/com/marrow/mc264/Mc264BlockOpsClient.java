@@ -51,6 +51,22 @@ public final class Mc264BlockOpsClient {
         });
     }
 
+    /** Filters {@code Abilities.instabuild} in {@code MultiPlayerGameMode.{startDestroyBlock,continueDestroyBlock}}. */
+    public static boolean filterCreativeInstabuild(boolean original, Minecraft mc, BlockPos pos, net.minecraft.core.Direction dir) {
+        if (!original || mc == null || mc.level == null || pos == null || dir == null) return original;
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        if (ad == null) return true;
+        HostCoreRuntime rt = ad.runtime();
+        if (rt == null || !rt.hasCreativeMiningOverrides()) return true;
+        BlockState state = mc.level.getBlockState(pos);
+        int mode = Mc264CraftBlockOps.creativeBreakMode(rt, state, dir);
+        if (mode != HostCoreRuntime.CREATIVE_BREAK) {
+            Mc264CraftBlockOps.setActiveMineFace(pos, dir);
+            return false;
+        }
+        return true;
+    }
+
     /**
      * Head-veto hook on {@code MultiPlayerGameMode.destroyBlock(BlockPos)}.
      * When a Creative player left-clicks a {@code MarrowBlockRef} while {@link HostAbi#HOOK_BLOCK_ATTACK}
