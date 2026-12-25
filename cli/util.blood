@@ -566,7 +566,7 @@ pub fn sdk_stage_rel_dirs() -> Vec<str> {
     ]
 }
 
-/// Returns `true` when fuse staging omits `rel` from a mod's root `assets/`, `data/`, or `resourcepacks/` trees.
+/// Returns `true` when mod workspace staging omits `rel` from a mod's root `assets/`, `data/`, or `resourcepacks/` trees.
 /// Blood sources under those folders are always kept because `package.blood` may list them.
 pub fn fuse_stage_skip_mod_rel(rel: str) -> bool {
     if !(rel.starts_with("assets/") || rel.starts_with("data/") || rel.starts_with("resourcepacks/")) {
@@ -1188,6 +1188,88 @@ priv fn stage_check_declared_deps(
     .Ok(())
 }
 
+priv fn stage_is_asset_root_name(name: str) -> bool {
+    name == "assets" || name == "data" || name == "resourcepacks"
+}
+
+/// Returns `true` when `rel` is a non-`.blood` file under the mod's root
+/// `assets/`, `data/`, or `resourcepacks/` tree, or under the matching tree
+/// of a declared inner path-dependency package in `inner_rels`.
+priv fn stage_skip_mod_asset_rel(rel: str, inner_rels: Vec<str>) -> bool {
+    if fuse_stage_skip_mod_rel(rel) {
+        return true
+    }
+    let rel_raw: [u8] = rel
+    let i: u64 = 0u64
+    while i < inner_rels.len() {
+        let ir: str = inner_rels[i]
+        let ilen: u64 = ir.len()
+        if ilen > 0u64 && rel.len() > ilen + 1u64 && rel.byte(ilen) == '/' {
+            let ir_raw: [u8] = ir
+            let prefix_ok: bool = if is_win() {
+                prim.ascii_eq_ignore_case(rel_raw[0u64..ilen], ir_raw)
+            } else {
+                std.bytes.eq(rel_raw[0u64..ilen], ir_raw)
+            }
+            if prefix_ok && fuse_stage_skip_mod_rel(rel[(ilen + 1u64)..rel.len()]) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Collects candidate relative paths under `base_dir` for workspace staging.
+/// Skips top-level `build/`, `target/`, and `dist/` trees without descending,
+/// avoids per-file `stat` calls on `FileKind.File` entries, and when
+/// `skip_mod_assets` is `true` skips non-`.blood` regular files inside
+/// `assets/`, `data/`, and `resourcepacks/` (at the mod root and any declared
+/// inner package root) while still descending so `.blood` sources remain kept.
+priv fn stage_collect_files_rec(
+    base_dir: str,
+    rel_prefix: str,
+    skip_mod_assets: bool,
+    in_asset_tree: bool,
+    inner_rels: Vec<str>,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let cur: str = if rel_prefix.len() == 0u64 { base_dir.clone() } else { pjoin(base_dir, rel_prefix) }
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(cur)
+    let at_pkg_root: bool = rel_prefix.len() == 0u64 || stage_inner_rel_matches(inner_rels, rel_prefix)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let kind: std.sys.FileKind = entries[i].kind
+        if entries[i].name.len() > 0u64 && entries[i].name.byte(0u64) != '.' {
+            let skip_asset_file: bool = if skip_mod_assets && in_asset_tree && kind == std.sys.FileKind.File {
+                let nm_raw: [u8] = entries[i].name
+                !prim.has_ext_ci(nm_raw, ".blood")
+            } else {
+                false
+            }
+            if !skip_asset_file {
+                let nm: str = entries[i].name.clone()
+                let rel: str = if rel_prefix.len() == 0u64 { nm.clone() } else { pjoin(rel_prefix, nm) }
+                if !(rel_prefix.len() == 0u64 && is_excluded_build_dir_rel(rel)) {
+                    let is_dir: bool = if kind == std.sys.FileKind.File {
+                        false
+                    } else {
+                        fs_is_dir(pjoin(base_dir, rel))
+                    }
+                    if is_dir {
+                        let child_in_asset: bool = in_asset_tree
+                            || (skip_mod_assets && at_pkg_root && stage_is_asset_root_name(nm))
+                        stage_collect_files_rec(base_dir, rel, skip_mod_assets, child_in_asset, inner_rels, mut out)
+                    } else {
+                        out.push(move rel)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
 priv fn stage_copy_package_dir(
     src_pkg_dir: str,
     dst_pkg_dir: str,
@@ -1195,16 +1277,17 @@ priv fn stage_copy_package_dir(
     src_member_rel: str,
     pkg_src_override: str,
     skip_tests: bool,
+    skip_mod_assets: bool,
     pkg_label: str,
     inner_rels: Vec<str>,
 ) -> Result<(), str> needs { std.sys.Fs } {
     let files: Vec<str> = Vec.new<str>()
-    collect_files_rec(src_pkg_dir, "", mut files)
-    let fuse_mod: bool = skip_tests && dst_member_rel.starts_with("mods/")
+    stage_collect_files_rec(src_pkg_dir, "", skip_mod_assets, false, inner_rels, mut files)
+    files.sort()
     let fi: u64 = 0u64
     while fi < files.len() {
         let frel: str = files[fi]
-        let skip: bool = (fuse_mod && fuse_stage_skip_mod_rel(frel))
+        let skip: bool = (skip_mod_assets && stage_skip_mod_asset_rel(frel, inner_rels))
             || is_excluded_build_dir_rel(frel)
             || (skip_tests && is_sdk_test_file(frel))
         if !skip {
@@ -1348,6 +1431,7 @@ priv fn stage_sdk_and_mods_workspace_impl(
     sdk_root: str,
     mod_dirs: Vec<str>,
     skip_mod_tests: bool,
+    skip_mod_assets: bool,
 ) -> Result<StagedWorkspace, str> needs { std.sys.Fs } {
     if !is_sdk_root(sdk_root) {
         return .Err("invalid SDK root '${sdk_root}': expected packages/sdk/package.blood")
@@ -1535,7 +1619,7 @@ priv fn stage_sdk_and_mods_workspace_impl(
         let src_pkg_dir: str = pjoin(sdk_root, rel)
         let dst_member: str = pjoin("sdk", rel)
         let dst_pkg_dir: str = pjoin(stage_dir, dst_member)
-        match stage_copy_package_dir(src_pkg_dir, dst_pkg_dir, dst_member, rel, sdk_pkg_srcs[csi], true, rel, no_inner) {
+        match stage_copy_package_dir(src_pkg_dir, dst_pkg_dir, dst_member, rel, sdk_pkg_srcs[csi], true, false, rel, no_inner) {
             .Ok { .. } => (),
             .Err { error } => return .Err(move error),
         }
@@ -1576,7 +1660,7 @@ priv fn stage_sdk_and_mods_workspace_impl(
             }
             let dst_member: str = pjoin("sdk", erel)
             let dst_pkg_dir: str = pjoin(stage_dir, dst_member)
-            match stage_copy_package_dir(src_pkg_dir, dst_pkg_dir, dst_member, erel, extra_pkg_src, true, erel, no_inner) {
+            match stage_copy_package_dir(src_pkg_dir, dst_pkg_dir, dst_member, erel, extra_pkg_src, true, false, erel, no_inner) {
                 .Ok { .. } => (),
                 .Err { error } => return .Err(move error),
             }
@@ -1623,7 +1707,7 @@ priv fn stage_sdk_and_mods_workspace_impl(
             inner_rels.push(pm.inner[iri].rel.clone())
             iri += 1u64
         }
-        match stage_copy_package_dir(pm.dir, dst_mod_dir, member_rel, pm.src_member_rel, pm.pkg_src, skip_mod_tests, pm.pkg_name, inner_rels) {
+        match stage_copy_package_dir(pm.dir, dst_mod_dir, member_rel, pm.src_member_rel, pm.pkg_src, skip_mod_tests, skip_mod_assets, pm.pkg_name, inner_rels) {
             .Ok { .. } => (),
             .Err { error } => return .Err(move error),
         }
@@ -1652,27 +1736,27 @@ priv fn stage_sdk_and_mods_workspace_impl(
 /// Copies the minimal transitive Marrow SDK packages (omitting SDK test files),
 /// any additional transitive workspace dependencies declared by `mod_dirs` when
 /// `sdk_root` contains `workspace.blood`, and each user mod directory in
-/// `mod_dirs` (retaining mod test files) into a single checkout directory,
-/// rewrites `unloaded` entries to workspace-relative paths, and emits
-/// `stage_dir/workspace.blood`.
+/// `mod_dirs` (retaining mod test files while skipping non-`.blood` files under
+/// `assets/`, `data/`, and `resourcepacks/` at each mod and declared inner
+/// package root) into a single checkout directory, rewrites `unloaded` entries
+/// to workspace-relative paths, and emits `stage_dir/workspace.blood`.
 pub fn stage_sdk_and_mods_workspace(
     stage_dir: str,
     sdk_root: str,
     mod_dirs: Vec<str>,
 ) -> Result<StagedWorkspace, str> needs { std.sys.Fs } {
-    stage_sdk_and_mods_workspace_impl(stage_dir, sdk_root, mod_dirs, false)
+    stage_sdk_and_mods_workspace_impl(stage_dir, sdk_root, mod_dirs, false, true)
 }
 
-/// Like `stage_sdk_and_mods_workspace`, but skips user mod test files
-/// (`tests.blood`, `*_tests.blood`, `*_test.blood`, `*_spec.blood`) and
-/// non-`.blood` files under each mod's root `assets/` and `data/` trees so
+/// Like `stage_sdk_and_mods_workspace`, but also skips user mod test files
+/// (`tests.blood`, `*_tests.blood`, `*_test.blood`, `*_spec.blood`) so
 /// `marrow fuse --compile` builds only runtime sources.
 pub fn stage_sdk_and_mods_workspace_for_fuse(
     stage_dir: str,
     sdk_root: str,
     mod_dirs: Vec<str>,
 ) -> Result<StagedWorkspace, str> needs { std.sys.Fs } {
-    stage_sdk_and_mods_workspace_impl(stage_dir, sdk_root, mod_dirs, true)
+    stage_sdk_and_mods_workspace_impl(stage_dir, sdk_root, mod_dirs, true, true)
 }
 
 priv fn compute_mod_dir_blake3_hex(mod_dir: str) -> str needs { std.sys.Fs } {
@@ -2846,7 +2930,8 @@ test "util_stage_transitive_bfs_cycles_and_skip_mod_tests" {
             .Err { .. } => assert false,
         }
 
-        // 2. Test staging retains mod test files while still staging transitive deps and skipping their tests.
+        // 2. Test/check staging retains mod test files and `.blood` sources, while skipping
+        //    non-`.blood` pack assets and transitive SDK dependency tests.
         let test_stage: str = pjoin(base, "test_stage")
         match stage_sdk_and_mods_workspace(test_stage, ws, [mod_dir.clone()]) {
             .Ok { value } => {
@@ -2855,8 +2940,8 @@ test "util_stage_transitive_bfs_cycles_and_skip_mod_tests" {
                 assert fs_exists(pjoin(test_stage, "mods/demo_mod/assets_tests.blood"))
                 assert fs_exists(pjoin(test_stage, "mods/demo_mod/data/tables.blood"))
                 assert fs_exists(pjoin(test_stage, "mods/demo_mod/assets/demo/script.blood"))
-                assert fs_exists(pjoin(test_stage, "mods/demo_mod/data/tables/rows.json"))
-                assert fs_exists(pjoin(test_stage, "mods/demo_mod/assets/demo/a.json"))
+                assert !fs_exists(pjoin(test_stage, "mods/demo_mod/data/tables/rows.json"))
+                assert !fs_exists(pjoin(test_stage, "mods/demo_mod/assets/demo/a.json"))
                 assert !fs_exists(pjoin(test_stage, "sdk/packages/extra/a/extra_tests.blood"))
             },
             .Err { .. } => assert false,
@@ -3330,6 +3415,167 @@ test "util_stage_inner_path_deps_safety" {
                 .Ok { .. } => assert false,
                 .Err { error } => assert error.contains("symlink"),
             }
+        }
+    }
+}
+
+test "util_stage_skips_mod_assets_and_keeps_sources_and_subpackages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-util-skip-assets-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let sdk: str = pjoin(base, "sdk")
+        let rels: Vec<str> = sdk_stage_rel_dirs()
+        let i: u64 = 0u64
+        while i < rels.len() {
+            let pdir: str = pjoin(sdk, rels[i])
+            let pname: str = if rels[i] == "packages/sdk" { "marrow" } else { "p_${i}" }
+            assert fs_write_text(pjoin(pdir, "package.blood"), "Package { name: \"${pname}\" caps: [] }\n")
+            assert fs_write_text(pjoin(pdir, "lib.blood"), "namespace ${pname}\n")
+            assert fs_write_text(pjoin(pdir, "tests.blood"), "namespace ${pname}\n")
+            i += 1u64
+        }
+
+        // Main mod with root assets/data/resourcepacks, non-asset files, excluded build dirs,
+        // and two declared inner path-dep subpackages (`codec` and `mods/submod`).
+        let main_mod: str = pjoin(base, "main_mod")
+        assert fs_write_text(
+            pjoin(main_mod, "package.blood"),
+            "Package {\n    name: \"main_mod\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: [\n        Dep { name: \"marrow\", caps: [] },\n        Dep { name: \"dep_mod\", caps: [] },\n        Dep { name: \"codec\", source: .Path { path: \"codec\" }, caps: [] },\n        Dep { name: \"submod\", source: .Path { path: \"mods/submod\" }, caps: [] },\n    ]\n}\n",
+        )
+        assert fs_write_text(pjoin(main_mod, "marrow.blood"), "Mod { id: \"main_mod\" }\n")
+        assert fs_write_text(pjoin(main_mod, "lib.blood"), "namespace main_mod\n")
+        assert fs_write_text(pjoin(main_mod, "tests.blood"), "namespace main_mod\n")
+        assert fs_write_text(pjoin(main_mod, "package.lock"), "lock = 1\n")
+        assert fs_write_text(pjoin(main_mod, "c/helper.c"), "int h(void) { return 0; }\n")
+        assert fs_write_text(pjoin(main_mod, "c/helper.h"), "#define H 0\n")
+        assert fs_write_text(pjoin(main_mod, "tables/data/rows.json"), "{}\n")
+        assert fs_write_text(pjoin(main_mod, "assets/main_mod/textures/icon.png"), "PNG")
+        assert fs_write_text(pjoin(main_mod, "assets/main_mod/lang/en_us.json"), "{}")
+        assert fs_write_text(pjoin(main_mod, "assets/main_mod/script.blood"), "namespace main_mod\n")
+        assert fs_write_text(pjoin(main_mod, "data/main_mod/recipe/r.json"), "{}")
+        assert fs_write_text(pjoin(main_mod, "data/tables.BLOOD"), "namespace main_mod\n")
+        assert fs_write_text(pjoin(main_mod, "resourcepacks/compat/pack.mcmeta"), "{}")
+        assert fs_write_text(pjoin(main_mod, "resourcepacks/compat/assets/main_mod/x.png"), "PNG")
+        assert fs_write_text(pjoin(main_mod, "resourcepacks/compat/script.blood"), "namespace main_mod\n")
+        assert fs_write_text(pjoin(main_mod, "build/stale.blood"), "namespace main_mod\n")
+        assert fs_write_text(pjoin(main_mod, "TARGET/stale.blood"), "namespace main_mod\n")
+        assert fs_write_text(pjoin(main_mod, "dist/stale.blood"), "namespace main_mod\n")
+
+        // Inner subpackage `codec`.
+        assert fs_write_text(
+            pjoin(main_mod, "codec/package.blood"),
+            "Package { name: \"codec\" caps: [] deps: [] }\n",
+        )
+        assert fs_write_text(pjoin(main_mod, "codec/lib.blood"), "namespace codec\n")
+        assert fs_write_text(pjoin(main_mod, "codec/tests.blood"), "namespace codec\n")
+        assert fs_write_text(pjoin(main_mod, "codec/assets/codec/a.png"), "PNG")
+        assert fs_write_text(pjoin(main_mod, "codec/data/codec/r.json"), "{}")
+        assert fs_write_text(pjoin(main_mod, "codec/data/defs.blood"), "namespace codec\n")
+
+        // Nested inner subpackage `mods/submod`.
+        assert fs_write_text(
+            pjoin(main_mod, "mods/submod/package.blood"),
+            "Package { name: \"submod\" caps: [] unloaded: [\"marrow.blood\"] deps: [] }\n",
+        )
+        assert fs_write_text(pjoin(main_mod, "mods/submod/marrow.blood"), "Mod { id: \"submod\" }\n")
+        assert fs_write_text(pjoin(main_mod, "mods/submod/lib.blood"), "namespace submod\n")
+        assert fs_write_text(pjoin(main_mod, "mods/submod/tests.blood"), "namespace submod\n")
+        assert fs_write_text(pjoin(main_mod, "mods/submod/assets/submod/s.png"), "PNG")
+        assert fs_write_text(pjoin(main_mod, "mods/submod/data/submod/s.json"), "{}")
+        assert fs_write_text(pjoin(main_mod, "mods/submod/resourcepacks/rp/pack.mcmeta"), "{}")
+        assert fs_write_text(pjoin(main_mod, "mods/submod/assets/submod/keep.blood"), "namespace submod\n")
+
+        // Sibling dependency mod staged alongside `main_mod` (as `marrow test` does).
+        let dep_mod: str = pjoin(base, "dep_mod")
+        assert fs_write_text(
+            pjoin(dep_mod, "package.blood"),
+            "Package { name: \"dep_mod\" caps: [] unloaded: [\"marrow.blood\"] deps: [Dep { name: \"marrow\", caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(dep_mod, "marrow.blood"), "Mod { id: \"dep_mod\" }\n")
+        assert fs_write_text(pjoin(dep_mod, "lib.blood"), "namespace dep_mod\n")
+        assert fs_write_text(pjoin(dep_mod, "tests.blood"), "namespace dep_mod\n")
+        assert fs_write_text(pjoin(dep_mod, "assets/dep_mod/textures/d.png"), "PNG")
+        assert fs_write_text(pjoin(dep_mod, "data/dep_mod/tags/item/t.json"), "{}")
+
+        // Default `stage_sdk_and_mods_workspace` (used by `marrow test` and `marrow check --blood`).
+        let st: str = pjoin(base, "stage_default")
+        match stage_sdk_and_mods_workspace(st, sdk, [main_mod.clone(), dep_mod.clone()]) {
+            .Ok(staged) => {
+                assert str_vec_contains(staged.members, "mods/main_mod")
+                assert str_vec_contains(staged.members, "mods/main_mod/codec")
+                assert str_vec_contains(staged.members, "mods/main_mod/mods/submod")
+                assert str_vec_contains(staged.members, "mods/dep_mod")
+
+                // Kept root sources, manifests, lockfile, C helpers, non-root data, and `.blood` in pack trees.
+                assert fs_exists(pjoin(st, "mods/main_mod/package.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/marrow.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/lib.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/tests.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/package.lock"))
+                assert fs_exists(pjoin(st, "mods/main_mod/c/helper.c"))
+                assert fs_exists(pjoin(st, "mods/main_mod/c/helper.h"))
+                assert fs_exists(pjoin(st, "mods/main_mod/tables/data/rows.json"))
+                assert fs_exists(pjoin(st, "mods/main_mod/assets/main_mod/script.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/data/tables.BLOOD"))
+                assert fs_exists(pjoin(st, "mods/main_mod/resourcepacks/compat/script.blood"))
+                let mpkg: str = fs_read_text(pjoin(st, "mods/main_mod/package.blood")) ?? ""
+                assert mpkg.contains("\"mods/main_mod/marrow.blood\"")
+
+                // Skipped root non-`.blood` pack assets and excluded build output dirs.
+                assert !fs_exists(pjoin(st, "mods/main_mod/assets/main_mod/textures/icon.png"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/assets/main_mod/lang/en_us.json"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/data/main_mod/recipe/r.json"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/resourcepacks/compat/pack.mcmeta"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/resourcepacks/compat/assets/main_mod/x.png"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/build/stale.blood"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/TARGET/stale.blood"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/dist/stale.blood"))
+
+                // Inner subpackages keep sources, manifests, tests, and `.blood` files; skip non-`.blood` pack assets.
+                assert fs_exists(pjoin(st, "mods/main_mod/codec/package.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/codec/lib.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/codec/tests.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/codec/data/defs.blood"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/codec/assets/codec/a.png"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/codec/data/codec/r.json"))
+
+                assert fs_exists(pjoin(st, "mods/main_mod/mods/submod/package.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/mods/submod/marrow.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/mods/submod/lib.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/mods/submod/tests.blood"))
+                assert fs_exists(pjoin(st, "mods/main_mod/mods/submod/assets/submod/keep.blood"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/mods/submod/assets/submod/s.png"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/mods/submod/data/submod/s.json"))
+                assert !fs_exists(pjoin(st, "mods/main_mod/mods/submod/resourcepacks/rp/pack.mcmeta"))
+                let spkg: str = fs_read_text(pjoin(st, "mods/main_mod/mods/submod/package.blood")) ?? ""
+                assert spkg.contains("\"mods/main_mod/mods/submod/marrow.blood\"")
+
+                // Sibling dependency mod keeps sources/manifest/tests and skips non-`.blood` pack assets.
+                assert fs_exists(pjoin(st, "mods/dep_mod/package.blood"))
+                assert fs_exists(pjoin(st, "mods/dep_mod/marrow.blood"))
+                assert fs_exists(pjoin(st, "mods/dep_mod/lib.blood"))
+                assert fs_exists(pjoin(st, "mods/dep_mod/tests.blood"))
+                assert !fs_exists(pjoin(st, "mods/dep_mod/assets/dep_mod/textures/d.png"))
+                assert !fs_exists(pjoin(st, "mods/dep_mod/data/dep_mod/tags/item/t.json"))
+            },
+            .Err { .. } => assert false,
+        }
+
+        // `skip_mod_assets` stays decoupled from `skip_mod_tests`.
+        let st_with_assets: str = pjoin(base, "stage_with_assets")
+        match stage_sdk_and_mods_workspace_impl(st_with_assets, sdk, [main_mod, dep_mod], false, false) {
+            .Ok { .. } => {
+                assert fs_exists(pjoin(st_with_assets, "mods/main_mod/tests.blood"))
+                assert fs_exists(pjoin(st_with_assets, "mods/main_mod/assets/main_mod/textures/icon.png"))
+                assert fs_exists(pjoin(st_with_assets, "mods/main_mod/data/main_mod/recipe/r.json"))
+                assert fs_exists(pjoin(st_with_assets, "mods/main_mod/resourcepacks/compat/pack.mcmeta"))
+                assert fs_exists(pjoin(st_with_assets, "mods/main_mod/mods/submod/assets/submod/s.png"))
+                assert fs_exists(pjoin(st_with_assets, "mods/dep_mod/assets/dep_mod/textures/d.png"))
+                assert !fs_exists(pjoin(st_with_assets, "mods/main_mod/build/stale.blood"))
+            },
+            .Err { .. } => assert false,
         }
     }
 }
