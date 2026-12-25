@@ -1599,6 +1599,7 @@ public final class Mc264RegistrySwap {
                     newValues.add(regItem);
                     newModItems.add(new Mc264Adapter.RegisteredModItem(rebased, regItem));
                 }
+                Mc264ItemProps.resolveDeferredCraftRemainders(adapter.runtime().diagnostics());
 
                 // 4e. Sounds.
                 if (!pendingSounds.isEmpty()) {

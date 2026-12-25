@@ -76,7 +76,50 @@ public final class Mc264ItemProps {
     static final double PLAYER_BASE_ATTACK_DAMAGE = 1.0d;
     private static final float SWORD_COBWEB_SPEED = 15.0f;
 
+    private record PendingCraftRemainder(Item item, String ownerId, Identifier remainderId) {}
+    private static final java.util.List<PendingCraftRemainder> PENDING_CRAFT_REMAINDERS =
+        new java.util.ArrayList<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Item, net.minecraft.world.item.ItemStackTemplate>
+        RESOLVED_CRAFT_REMAINDERS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile boolean hasResolvedCraftRemainders;
+
     private Mc264ItemProps() {
+    }
+
+    /**
+     * {@code tailFilterReturn} on {@code Item.getCraftingRemainder()} resolving self- and
+     * forward-referencing {@code MITX.craft_remainder} entries with zero reflection.
+     */
+    public static net.minecraft.world.item.ItemStackTemplate filterCraftingRemainder(
+        net.minecraft.world.item.ItemStackTemplate orig,
+        Item self
+    ) {
+        if (orig != null || !hasResolvedCraftRemainders || self == null) {
+            return orig;
+        }
+        return RESOLVED_CRAFT_REMAINDERS.get(self);
+    }
+
+    /** Resolves any queued self- or forward-referencing {@code MITX.craft_remainder} entries. */
+    static void resolveDeferredCraftRemainders(HostDiagRing diag) {
+        java.util.List<PendingCraftRemainder> batch;
+        synchronized (PENDING_CRAFT_REMAINDERS) {
+            if (PENDING_CRAFT_REMAINDERS.isEmpty()) return;
+            batch = new java.util.ArrayList<>(PENDING_CRAFT_REMAINDERS);
+            PENDING_CRAFT_REMAINDERS.clear();
+        }
+        for (PendingCraftRemainder p : batch) {
+            if (BuiltInRegistries.ITEM.containsKey(p.remainderId())) {
+                Item rem = BuiltInRegistries.ITEM.getValue(p.remainderId());
+                if (rem != null && rem != Items.AIR) {
+                    RESOLVED_CRAFT_REMAINDERS.put(p.item(), new net.minecraft.world.item.ItemStackTemplate(rem));
+                    hasResolvedCraftRemainders = true;
+                }
+            } else if (diag != null) {
+                diag.warn("MITX_CRAFT_REMAINDER",
+                    "Item " + p.ownerId() + " references unknown craft_remainder " + p.remainderId());
+            }
+        }
     }
 
     static final class DoubleHighMarrowBlockItem extends MarrowBlockItem {
@@ -199,6 +242,25 @@ public final class Mc264ItemProps {
             if (ex.hasFlag(ItemExtras.FLAG_LECTERN_BOOK)) {
                 Mc264Lectern.registerLecternBook(reg);
             }
+            if (!ex.craftRemainder.isEmpty() && reg.getCraftingRemainder() == null) {
+                Identifier crId = Identifier.tryParse(ex.craftRemainder);
+                if (crId != null) {
+                    if (crId.equals(parsed)) {
+                        RESOLVED_CRAFT_REMAINDERS.put(reg, new net.minecraft.world.item.ItemStackTemplate(reg));
+                        hasResolvedCraftRemainders = true;
+                    } else if (BuiltInRegistries.ITEM.containsKey(crId)) {
+                        Item rem = BuiltInRegistries.ITEM.getValue(crId);
+                        if (rem != null && rem != Items.AIR) {
+                            RESOLVED_CRAFT_REMAINDERS.put(reg, new net.minecraft.world.item.ItemStackTemplate(rem));
+                            hasResolvedCraftRemainders = true;
+                        }
+                    } else {
+                        synchronized (PENDING_CRAFT_REMAINDERS) {
+                            PENDING_CRAFT_REMAINDERS.add(new PendingCraftRemainder(reg, it.id, crId));
+                        }
+                    }
+                }
+            }
             if (runtime != null) {
                 long effHash = Mc264RegistrySwap.effectiveHash(it.idHash, it.id);
                 com.marrow.hostcore.McntExtDir.ItemExt2Def ext2 = runtime.itemExt2(effHash);
@@ -312,7 +374,7 @@ public final class Mc264ItemProps {
                         effHash, it.flags, ext2,
                         ex.hasFlag(ItemExtras.FLAG_EXPLICIT_START_USE),
                         ex.hasFlag(ItemExtras.FLAG_CAN_SWEEP),
-                        props, runtime));
+                        bar, props, runtime));
             }
             if (ext2.itemBase() == com.marrow.hostcore.McntExtDir.ITEM_BASE_CROSSBOW) {
                 props.component(DataComponents.CHARGED_PROJECTILES,
@@ -323,7 +385,17 @@ public final class Mc264ItemProps {
                         effHash, it.flags, ext2,
                         ex.hasFlag(ItemExtras.FLAG_EXPLICIT_START_USE),
                         ex.hasFlag(ItemExtras.FLAG_CAN_SWEEP),
-                        props, runtime));
+                        bar, props, runtime));
+            }
+            if (ext2.itemBase() == com.marrow.hostcore.McntExtDir.ITEM_BASE_FISHING_ROD) {
+                return net.minecraft.core.Registry.register(
+                    BuiltInRegistries.ITEM, key,
+                    new MarrowRangedItems.MarrowFishingRodItem(effHash, bar, props, runtime));
+            }
+            if (ext2.itemBase() == com.marrow.hostcore.McntExtDir.ITEM_BASE_SHEARS) {
+                return net.minecraft.core.Registry.register(
+                    BuiltInRegistries.ITEM, key,
+                    new MarrowRangedItems.MarrowShearsItem(effHash, it.flags, bar, props, runtime));
             }
         }
         com.marrow.hostcore.McntExtDir.SmithingTemplateDef smt =
@@ -429,14 +501,18 @@ public final class Mc264ItemProps {
         }
         if (!ex.craftRemainder.isEmpty()) {
             Identifier crId = Identifier.tryParse(ex.craftRemainder);
-            if (crId != null && BuiltInRegistries.ITEM.containsKey(crId)) {
+            if (crId == null) {
+                if (diag != null) {
+                    diag.warn("MITX_CRAFT_REMAINDER", "Item " + it.id + " has invalid craft_remainder " + ex.craftRemainder);
+                }
+            } else if (BuiltInRegistries.ITEM.containsKey(crId)) {
                 Item rem = BuiltInRegistries.ITEM.getValue(crId);
                 if (rem != null && rem != Items.AIR) {
                     props.craftRemainder(rem);
                 }
-            } else if (diag != null) {
-                diag.warn("MITX_CRAFT_REMAINDER", "Item " + it.id + " references unknown craft_remainder " + ex.craftRemainder);
             }
+            // Self- and forward-referencing craft_remainder IDs resolve in registerResolvedItem /
+            // resolveDeferredCraftRemainders once the registration pass finishes.
         } else if (it.category == ItemDef88.ITEM_BUCKET && clampedStack == 1) {
             props.craftRemainder(Items.BUCKET);
         }
@@ -533,9 +609,14 @@ public final class Mc264ItemProps {
             );
         }
 
+        boolean hasExplicitTransformer = false;
+        boolean isShearsBase = false;
         if (runtime != null) {
             long effHash = Mc264RegistrySwap.effectiveHash(it.idHash, it.id);
             com.marrow.hostcore.McntExtDir.ItemExt2Def ext2 = runtime.itemExt2(effHash);
+            if (ext2 != null) {
+                isShearsBase = ext2.itemBase() == com.marrow.hostcore.McntExtDir.ITEM_BASE_SHEARS;
+            }
             if (ext2 != null) {
                 if (ext2.disableBlockingSecs() > 0.0f) {
                     int dmgPerAtk = ex.hasFlag(ItemExtras.FLAG_HAS_WEAPON_DAMAGE)
@@ -556,6 +637,7 @@ public final class Mc264ItemProps {
                             java.util.Optional.of(net.minecraft.sounds.SoundEvents.SHIELD_BREAK)));
                 }
                 if (!ext2.blockTransformerId().isEmpty()) {
+                    hasExplicitTransformer = true;
                     Identifier btId = Identifier.tryParse(ext2.blockTransformerId());
                     if (btId != null) {
                         props.delayedHolderComponent(
@@ -616,7 +698,7 @@ public final class Mc264ItemProps {
                     diag.warn("MITX_MINEABLE_TAG", "Item " + it.id + " has invalid mineable_tag " + ex.mineableTag);
                 }
             } else if (isTool) {
-                if (isShearsPath(path)) {
+                if (isShearsPath(path) || isShearsBase) {
                     props.delayedComponent(DataComponents.TOOL, registries -> {
                         Tool base = ShearsItem.createToolProperties(registries);
                         return canBreakInCreative
@@ -638,6 +720,30 @@ public final class Mc264ItemProps {
                     registries -> createSwordToolComponent(registries, speed, dmgPerBlock)
                 );
                 attachedTool = true;
+            }
+        }
+        if (isShearsBase && !attachedTool) {
+            props.delayedComponent(DataComponents.TOOL, registries -> {
+                Tool base = ShearsItem.createToolProperties(registries);
+                return canBreakInCreative
+                    ? base
+                    : new Tool(base.rules(), base.defaultMiningSpeed(), base.damagePerBlock(), false);
+            });
+            attachedTool = true;
+        }
+        if (isTool && !hasExplicitTransformer) {
+            if (isAxePath(path)) {
+                props.delayedHolderComponent(
+                    DataComponents.BLOCK_TRANSFORMER,
+                    net.minecraft.world.item.component.BlockTransformers.AXE);
+            } else if (matchesToolKind(path, "shovel")) {
+                props.delayedHolderComponent(
+                    DataComponents.BLOCK_TRANSFORMER,
+                    net.minecraft.world.item.component.BlockTransformers.SHOVEL);
+            } else if (matchesToolKind(path, "hoe")) {
+                props.delayedHolderComponent(
+                    DataComponents.BLOCK_TRANSFORMER,
+                    net.minecraft.world.item.component.BlockTransformers.HOE);
             }
         }
         if (!canBreakInCreative && !attachedTool) {

@@ -581,8 +581,10 @@ priv fn validate_mext_header(raw: [u8], layout: DirLayout) -> Result<MextSpans, 
                     .Ok { value } => { spans.has_mprj = true; spans.mprj = value },
                 }
             } else if tag == ITEM_EXT2_MAGIC {
-                if e_ver.to_u32() != ITEM_EXT2_VERSION { return .Err(.BadVersion) }
-                match validate_fixed_subtable_header(raw, e_off, e_len, ITEM_EXT2_MAGIC, STRIDE_ITEM_EXT2, ITEM_EXT2_VERSION, ITEM_EXT2_MAX_COUNT) {
+                let mv: u32 = e_ver.to_u32()
+                if mv != ITEM_EXT2_VERSION && mv != ITEM_EXT2_VERSION_V2 { return .Err(.BadVersion) }
+                let ms: u32 = if mv == ITEM_EXT2_VERSION_V2 { STRIDE_ITEM_EXT2_V2 } else { STRIDE_ITEM_EXT2 }
+                match validate_fixed_subtable_header(raw, e_off, e_len, ITEM_EXT2_MAGIC, ms, mv, ITEM_EXT2_MAX_COUNT) {
                     .Err { error } => return .Err(error),
                     .Ok { value } => { spans.has_mit2 = true; spans.mit2 = value },
                 }

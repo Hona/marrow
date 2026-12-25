@@ -229,10 +229,74 @@ public final class Mc264WorldOps {
         }
     }
 
+    /**
+     * {@code afterInvoke} hook inside {@code ItemStack.applyDamage} right after {@code Consumer.accept(copy)}.
+     * Dispatches {@link HostCoreRuntime#EV_FLAG_ITEM_BROKEN} on {@code HOOK_ITEM_ACTION} for Marrow items
+     * with the pre-shrink copy's interned {@code meta_id}.
+     */
+    public static void onItemBroken(ItemStack brokenCopy, ServerPlayer sp) {
+        if (sp == null || brokenCopy == null || brokenCopy.isEmpty() || sp.level().isClientSide()) {
+            return;
+        }
+        Item item = brokenCopy.getItem();
+        long itemHash;
+        if (item instanceof MarrowItem mi) {
+            itemHash = mi.itemHash();
+        } else if (item instanceof MarrowBlockItem mbi) {
+            itemHash = mbi.itemHash();
+        } else if (item instanceof MarrowRangedItems.HashedMarrowItem hmi) {
+            itemHash = hmi.marrowItemHash();
+        } else {
+            return;
+        }
+        if (itemHash == 0L) {
+            return;
+        }
+        Mc264Adapter ad = Mc264Adapter.active();
+        if (ad == null) {
+            return;
+        }
+        HostCoreRuntime runtime = ad.runtime();
+        if (runtime == null || runtime.isInNativeDispatch()
+            || (runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) == 0L) {
+            return;
+        }
+        int metaId = ComponentInternBridge.META_ID_EMPTY;
+        if (!brokenCopy.getComponentsPatch().isEmpty()) {
+            // ItemStack.applyDamage sets damage >= maxDamage before copying; clamp a scratch copy to
+            // maxDamage - 1 so ItemStack component validation preserves custom_data / MCP1 / enchants.
+            ItemStack toIntern = brokenCopy;
+            int maxDmg = brokenCopy.getMaxDamage();
+            if (brokenCopy.isDamageableItem() && maxDmg > 0 && brokenCopy.getDamageValue() >= maxDmg) {
+                toIntern = brokenCopy.copy();
+                toIntern.setDamageValue(maxDmg - 1);
+            }
+            if (!toIntern.getComponentsPatch().isEmpty()) {
+                metaId = ad.internItemStackMeta(toIntern);
+            }
+        }
+        BlockPos pos = sp.blockPosition();
+        Mc264Adapter.refreshActingPlayer(sp);
+        runtime.dispatchItemUseLifecycle(
+            sp.getId(),
+            Mc264Adapter.dimensionId(sp.level()),
+            pos.getX(), pos.getY(), pos.getZ(),
+            0,
+            sp.isShiftKeyDown(),
+            sp.isCreative(),
+            itemHash,
+            brokenCopy.getCount(),
+            metaId,
+            HostCoreRuntime.EV_FLAG_ITEM_BROKEN,
+            0
+        );
+    }
+
     // ---- Cleanup / reversible restore ----
 
     /** Restores all runtime item default-component overrides, item runtime props, and block shape overrides. */
     static void resetAll() {
+        Mc264CropQueryOps.reset();
         synchronized (OVERRIDE_LOCK) {
             for (Map.Entry<Item, DataComponentMap> e : ORIGINAL_ITEM_COMPONENTS.entrySet()) {
                 try {

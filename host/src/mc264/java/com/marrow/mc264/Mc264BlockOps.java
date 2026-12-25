@@ -1029,7 +1029,7 @@ public final class Mc264BlockOps {
     }
 
     private static int classifyPlantKind(Block b) {
-        if (b instanceof CropBlock) return HostCallCodec.PLANT_CROP;
+        if (b instanceof CropBlock || Mc264CraftBlockOps.isMarrowCrop(b)) return HostCallCodec.PLANT_CROP;
         if (b instanceof CocoaBlock) return HostCallCodec.PLANT_COCOA;
         if (b instanceof NetherWartBlock) return HostCallCodec.PLANT_NETHER_WART;
         if (b instanceof SugarCaneBlock) return HostCallCodec.PLANT_SUGAR_CANE;
@@ -1068,6 +1068,20 @@ public final class Mc264BlockOps {
                     if (s0 != null && s0.getBlock() == crop) {
                         replantSid = Block.getId(s0);
                     }
+                }
+            } else if (Mc264CraftBlockOps.isMarrowCrop(b)) {
+                IntegerProperty ageProp = Mc264CraftBlockOps.findAgeProperty(st);
+                if (ageProp != null) {
+                    age = st.getValue(ageProp).intValue();
+                    int minVal = ageProp.getPossibleValues().getFirst().intValue();
+                    maxAge = ageProp.getPossibleValues().getLast().intValue();
+                    mature = age >= maxAge;
+                    replantSid = Block.getId(st.setValue(ageProp, Integer.valueOf(minVal)));
+                } else {
+                    age = 0;
+                    maxAge = 0;
+                    mature = true;
+                    replantSid = sid;
                 }
             } else if (b instanceof CocoaBlock) {
                 age = st.getValue(CocoaBlock.AGE);

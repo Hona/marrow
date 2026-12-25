@@ -1,0 +1,579 @@
+namespace marrow
+
+// SDK types, zero-allocation wire codecs, and SimHost state for:
+//   - `Gpu.world_entity_draw` (`OP_GPU_WORLD_ENTITY_DRAW = 0x0654`)
+//   - `WorldRead.item_fuel_info` (`OP_WR_ITEM_FUEL_INFO = 0x0794`)
+//   - `WorldRead.enchantment_check` (`OP_WR_ENCHANTMENT_CHECK = 0x0795`)
+//   - `WorldRead.item_craft_props` (`OP_WR_ITEM_CRAFT_PROPS = 0x0796`)
+//   - `WorldRead.match_stonecutting` (`OP_WR_MATCH_STONECUTTING = 0x0797`)
+//   - `WorldWrite.random_tick_block` (`OP_WW_RANDOM_TICK_BLOCK = 0x088D`)
+//   - `WorldWrite.apply_bonemeal_ex` (`OP_WW_APPLY_BONEMEAL_EX = 0x088E`)
+
+/// `WorldWrite.apply_bonemeal_ex` flag: skip `BonemealableBlock.isBonemealSuccess` RNG gate.
+pub const BONEMEAL_FORCE_SUCCESS: u32 = 1u32 << 0u32
+/// `WorldWrite.apply_bonemeal_ex` flag: immediately invoke `TreeGrower.growTree` on `SaplingBlock`.
+pub const BONEMEAL_GROW_TREE: u32 = 1u32 << 1u32
+/// `WorldWrite.apply_bonemeal_ex` flag: allow `MarrowBlock` targets (queued outside native dispatch).
+pub const BONEMEAL_ALLOW_MARROW: u32 = 1u32 << 2u32
+/// Bitmask of all valid `WorldWrite.apply_bonemeal_ex` flags.
+pub const BONEMEAL_FLAGS_MASK: u32 = BONEMEAL_FORCE_SUCCESS | BONEMEAL_GROW_TREE | BONEMEAL_ALLOW_MARROW
+
+/// Fixed wire header byte size for `WorldRead.item_craft_props` responses.
+pub const ITEM_CRAFT_PROPS_HDR_BYTES: u64 = 48u64
+/// Maximum repair item hashes returned in one `WorldRead.item_craft_props` call.
+pub const ITEM_CRAFT_PROPS_MAX_REPAIR: u64 = 256u64
+/// Maximum `StackHandle` outputs returned in one `WorldRead.match_stonecutting` call.
+pub const MATCH_STONECUTTING_MAX_OUT: u64 = 128u64
+
+/// Fixed wire byte size of one `WorldEntityInstance` record (`48` bytes).
+pub const WORLD_ENTITY_INSTANCE_BYTES: u64 = 48u64
+/// Maximum `Gpu.world_entity_draw` instances accepted per rendered frame across all mod slots.
+pub const WORLD_ENTITY_MAX_PER_FRAME: u64 = 256u64
+/// `WorldEntityInstance.flags` bit 0: fit inside a block-sized spawner cage via `SpawnerRenderer.submitEntityInSpawner` (`pos` is the block origin).
+pub const WORLD_ENTITY_FLAG_SPAWNER_FIT: u32 = 1u32 << 0u32
+/// `WorldEntityInstance.flags` bit 1: render with full-bright light instead of sampled world light.
+pub const WORLD_ENTITY_FLAG_FULLBRIGHT: u32 = 1u32 << 1u32
+/// Bitmask of all valid `WorldEntityInstance.flags` bits.
+pub const WORLD_ENTITY_FLAGS_MASK: u32 = WORLD_ENTITY_FLAG_SPAWNER_FIT | WORLD_ENTITY_FLAG_FULLBRIGHT
+/// Maximum finite `WorldEntityInstance.scale`.
+pub const WORLD_ENTITY_MAX_SCALE: f32 = 64.0f32
+
+/// Resolved `DataComponents.COOKING_FUEL` burn properties and crafting remainder for an item stack.
+@derive(Copy, Eq)
+pub struct FuelInfo {
+    /// Resolved furnace burn duration in ticks (`> 0`).
+    pub burn_ticks: i32
+    /// Resolved furnace cooking speed multiplier (default `1.0`).
+    pub speed_mult: f32
+    /// `xxh64("ns:path", 0)` of `Item.getCraftingRemainder()`, or `0` when absent.
+    pub remainder_hash: u64
+    /// Interned `meta_id` of the crafting remainder (`0` when empty).
+    pub remainder_meta_id: u32
+}
+
+/// Live `Registries.ENCHANTMENT` applicability and compatibility result for an item stack.
+@derive(Copy, Eq)
+pub struct EnchantCheck {
+    /// `Enchantment.canEnchant(stack)` against the live enchantment definition.
+    pub can_enchant: bool
+    /// `true` when `Enchantment.areCompatible` holds against every other enchantment on the stack.
+    pub compatible: bool
+    /// `Enchantment.getMaxLevel()` clamped to `0..=255`.
+    pub max_level: u8
+    /// Existing level of the queried enchantment on the stack (`0` when absent, clamped to `0..=255`).
+    pub current_level: u8
+}
+
+/// Live `COOKING_FUEL`, `COMPOSTABLE`, `REPAIRABLE`, and `Item.getCraftingRemainder()` summary for an item stack.
+@derive(Copy, Eq)
+pub struct ItemCraftProps {
+    /// Resolved furnace burn duration in ticks (`0` when not a fuel).
+    pub fuel_burn_ticks: u32
+    /// Resolved furnace speed multiplier scaled by `1000` (`0` when not a fuel, `1000` = `1.0x`).
+    pub fuel_speed_x1000: u32
+    /// Steady-state compost layer-increase chance in basis points (`0..=10000`, `0` when absent).
+    pub compost_chance_bps: u16
+    /// Stack count of `Item.getCraftingRemainder()` (`0` when absent).
+    pub craft_remainder_count: u16
+    /// Interned `meta_id` of `Item.getCraftingRemainder()` (`0` when empty).
+    pub craft_remainder_meta_id: u32
+    /// `xxh64("ns:path", 0)` of `Item.getCraftingRemainder()`, or `0` when absent.
+    pub craft_remainder_hash: u64
+    /// `xxh64("ns:path", 0)` of the `Repairable.items()` tag when it is a named tag, or `0`.
+    pub repair_tag_hash: u64
+    /// Total number of repair items in `Repairable.items()` (may exceed `repair_out.len()`).
+    pub repair_count: u32
+}
+
+/// One in-world 3D miniature entity submission for `Gpu.world_entity_draw` (`48` bytes on the wire).
+@derive(Copy, Eq)
+pub struct WorldEntityInstance {
+    /// `xxh64("ns:path", 0)` of the `EntityType` (`minecraft:player` is ignored).
+    pub type_hash: u64
+    /// World-space `[x, y, z]` position (block origin when `WORLD_ENTITY_FLAG_SPAWNER_FIT` is set).
+    pub pos: [f64; 3]
+    /// Yaw rotation in degrees around `+Y` (spin angle for `WORLD_ENTITY_FLAG_SPAWNER_FIT`).
+    pub yaw_deg: f32
+    /// Pitch rotation in degrees around `+X` (ignored when `WORLD_ENTITY_FLAG_SPAWNER_FIT` is set).
+    pub pitch_deg: f32
+    /// Uniform scale multiplier in `(0.0, 64.0]` (`1.0` matches vanilla spawner fit when `SPAWNER_FIT` is set).
+    pub scale: f32
+    /// `WORLD_ENTITY_FLAG_*` bitmask.
+    pub flags: u32
+}
+
+/// Convenience helper returning `DataComponents.COMPOSTABLE` steady-state chance in `0..=10000` bps (`0` when absent).
+pub fn item_compost_chance_bps(item_hash: u64, meta_id: u32) -> u16 needs { WorldRead } {
+    let empty: [u64; 0] = []
+    match WorldRead.item_craft_props(item_hash, meta_id, mut empty) {
+        .Some(p) => p.compost_chance_bps,
+        .None => 0u16,
+    }
+}
+
+/// Returns `true` when `inst` has valid finite coordinates, rotation, scale, and flags.
+@budget(max_heap_allocs: 0)
+pub fn world_entity_instance_valid(inst: WorldEntityInstance) -> bool {
+    inst.type_hash != 0u64
+        && std.f64.is_finite(inst.pos[0u64])
+        && std.f64.is_finite(inst.pos[1u64])
+        && std.f64.is_finite(inst.pos[2u64])
+        && std.f32.is_finite(inst.yaw_deg)
+        && std.f32.is_finite(inst.pitch_deg)
+        && std.f32.is_finite(inst.scale)
+        && inst.scale > 0.0f32
+        && inst.scale <= WORLD_ENTITY_MAX_SCALE
+        && (inst.flags & (~WORLD_ENTITY_FLAGS_MASK)) == 0u32
+}
+
+/// Encodes one `WorldEntityInstance` (`48` bytes) into `dst` at `off`.
+@budget(max_heap_allocs: 0)
+pub fn encode_world_entity_instance(mut dst: [u8], off: u64, inst: WorldEntityInstance) -> bool {
+    if off + WORLD_ENTITY_INSTANCE_BYTES > dst.len() || !world_entity_instance_valid(inst) {
+        return false
+    }
+    wire.put_u64_le(mut dst, off, inst.type_hash)
+    wire.put_u64_le(mut dst, off + 8u64, inst.pos[0u64].to_bits())
+    wire.put_u64_le(mut dst, off + 16u64, inst.pos[1u64].to_bits())
+    wire.put_u64_le(mut dst, off + 24u64, inst.pos[2u64].to_bits())
+    wire.put_u32_le(mut dst, off + 32u64, inst.yaw_deg.to_bits())
+    wire.put_u32_le(mut dst, off + 36u64, inst.pitch_deg.to_bits())
+    wire.put_u32_le(mut dst, off + 40u64, inst.scale.to_bits())
+    wire.put_u32_le(mut dst, off + 44u64, inst.flags)
+    true
+}
+
+/// Decodes one `WorldEntityInstance` (`48` bytes) from `src` at `off`, returning `.None` if invalid.
+@budget(max_heap_allocs: 0)
+pub fn decode_world_entity_instance(src: [u8], off: u64) -> Option<WorldEntityInstance> {
+    if off + WORLD_ENTITY_INSTANCE_BYTES > src.len() { return .None }
+    let inst: WorldEntityInstance = WorldEntityInstance {
+        type_hash: wire.get_u64_le(src, off),
+        pos: [
+            f64.from_bits(wire.get_u64_le(src, off + 8u64)),
+            f64.from_bits(wire.get_u64_le(src, off + 16u64)),
+            f64.from_bits(wire.get_u64_le(src, off + 24u64)),
+        ],
+        yaw_deg: f32.from_bits(wire.get_u32_le(src, off + 32u64)),
+        pitch_deg: f32.from_bits(wire.get_u32_le(src, off + 36u64)),
+        scale: f32.from_bits(wire.get_u32_le(src, off + 40u64)),
+        flags: wire.get_u32_le(src, off + 44u64),
+    }
+    if world_entity_instance_valid(inst) { .Some(inst) } else { .None }
+}
+
+/// Encodes an `Option<FuelInfo>` into a `24`-byte response buffer.
+@budget(max_heap_allocs: 0)
+pub fn encode_fuel_info_resp(mut dst: [u8], info: Option<FuelInfo>) -> bool {
+    if dst.len() < 24u64 { return false }
+    let i: u64 = 0u64
+    while i < 24u64 { dst[i] = 0u8; i += 1u64 }
+    if info is .Some(f) {
+        if f.burn_ticks > 0i32 && std.f32.is_finite(f.speed_mult) && f.speed_mult > 0.0f32 {
+            dst[0u64] = 1u8
+            wire.put_i32_le(mut dst, 4u64, f.burn_ticks)
+            wire.put_u32_le(mut dst, 8u64, f.speed_mult.to_bits())
+            wire.put_u32_le(mut dst, 12u64, f.remainder_meta_id)
+            wire.put_u64_le(mut dst, 16u64, f.remainder_hash)
+        }
+    }
+    true
+}
+
+/// Decodes a `24`-byte `WorldRead.item_fuel_info` response.
+@budget(max_heap_allocs: 0)
+pub fn decode_fuel_info_resp(src: [u8]) -> Option<FuelInfo> {
+    if src.len() < 24u64 || src[0u64] != 1u8 { return .None }
+    let burn: i32 = wire.get_i32_le(src, 4u64)
+    let sp: f32 = f32.from_bits(wire.get_u32_le(src, 8u64))
+    if burn <= 0i32 || !std.f32.is_finite(sp) || sp <= 0.0f32 { return .None }
+    .Some(FuelInfo {
+        burn_ticks: burn,
+        speed_mult: sp,
+        remainder_hash: wire.get_u64_le(src, 16u64),
+        remainder_meta_id: wire.get_u32_le(src, 12u64),
+    })
+}
+
+/// Encodes an `Option<EnchantCheck>` into a `4`-byte response buffer.
+@budget(max_heap_allocs: 0)
+pub fn encode_enchant_check_resp(mut dst: [u8], chk: Option<EnchantCheck>) -> bool {
+    if dst.len() < 4u64 { return false }
+    dst[0u64] = 0u8; dst[1u64] = 0u8; dst[2u64] = 0u8; dst[3u64] = 0u8
+    if chk is .Some(c) {
+        dst[0u64] = 1u8
+        let fl: u8 = (if c.can_enchant { 1u8 } else { 0u8 }) | (if c.compatible { 2u8 } else { 0u8 })
+        dst[1u64] = fl
+        dst[2u64] = c.max_level
+        dst[3u64] = c.current_level
+    }
+    true
+}
+
+/// Decodes a `4`-byte `WorldRead.enchantment_check` response.
+@budget(max_heap_allocs: 0)
+pub fn decode_enchant_check_resp(src: [u8]) -> Option<EnchantCheck> {
+    if src.len() < 4u64 || src[0u64] != 1u8 { return .None }
+    let fl: u8 = src[1u64]
+    .Some(EnchantCheck {
+        can_enchant: (fl & 1u8) != 0u8,
+        compatible: (fl & 2u8) != 0u8,
+        max_level: src[2u64],
+        current_level: src[3u64],
+    })
+}
+
+/// Encodes an `Option<ItemCraftProps>` plus up to `repairs.len()` repair hashes into `dst`, returning bytes written.
+@budget(max_heap_allocs: 0)
+pub fn encode_item_craft_props_resp(mut dst: [u8], props: Option<ItemCraftProps>, repairs: [u64]) -> u64 {
+    if dst.len() < ITEM_CRAFT_PROPS_HDR_BYTES { return 0u64 }
+    let i: u64 = 0u64
+    while i < ITEM_CRAFT_PROPS_HDR_BYTES { dst[i] = 0u8; i += 1u64 }
+    let .Some(p) = props else { return ITEM_CRAFT_PROPS_HDR_BYTES }
+    let max_fit: u64 = (dst.len() - ITEM_CRAFT_PROPS_HDR_BYTES) / 8u64
+    let n0: u64 = if repairs.len() < max_fit { repairs.len() } else { max_fit }
+    let n: u64 = if n0 < ITEM_CRAFT_PROPS_MAX_REPAIR { n0 } else { ITEM_CRAFT_PROPS_MAX_REPAIR }
+    let bps: u16 = if p.compost_chance_bps > 10000u16 { 10000u16 } else { p.compost_chance_bps }
+    dst[0u64] = 1u8
+    wire.put_u32_le(mut dst, 4u64, p.fuel_burn_ticks)
+    wire.put_u32_le(mut dst, 8u64, p.fuel_speed_x1000)
+    wire.put_u16_le(mut dst, 12u64, bps)
+    wire.put_u16_le(mut dst, 14u64, p.craft_remainder_count)
+    wire.put_u32_le(mut dst, 16u64, p.craft_remainder_meta_id)
+    wire.put_u32_le(mut dst, 20u64, p.repair_count)
+    wire.put_u64_le(mut dst, 24u64, p.craft_remainder_hash)
+    wire.put_u64_le(mut dst, 32u64, p.repair_tag_hash)
+    wire.put_u32_le(mut dst, 40u64, n.to_u32())
+    let k: u64 = 0u64
+    while k < n {
+        wire.put_u64_le(mut dst, ITEM_CRAFT_PROPS_HDR_BYTES + k * 8u64, repairs[k])
+        k += 1u64
+    }
+    ITEM_CRAFT_PROPS_HDR_BYTES + n * 8u64
+}
+
+/// Decodes a `WorldRead.item_craft_props` response, copying up to `repair_out.len()` repair hashes.
+@budget(max_heap_allocs: 0)
+pub fn decode_item_craft_props_resp(src: [u8], mut repair_out: [u64]) -> Option<ItemCraftProps> {
+    if src.len() < ITEM_CRAFT_PROPS_HDR_BYTES || src[0u64] != 1u8 { return .None }
+    let written: u64 = wire.get_u32_le(src, 40u64).to_u64()
+    if written > ITEM_CRAFT_PROPS_MAX_REPAIR || src.len() < ITEM_CRAFT_PROPS_HDR_BYTES + written * 8u64 {
+        return .None
+    }
+    let cn: u64 = if written < repair_out.len() { written } else { repair_out.len() }
+    let k: u64 = 0u64
+    while k < cn {
+        repair_out[k] = wire.get_u64_le(src, ITEM_CRAFT_PROPS_HDR_BYTES + k * 8u64)
+        k += 1u64
+    }
+    let raw_bps: u16 = wire.get_u16_le(src, 12u64)
+    .Some(ItemCraftProps {
+        fuel_burn_ticks: wire.get_u32_le(src, 4u64),
+        fuel_speed_x1000: wire.get_u32_le(src, 8u64),
+        compost_chance_bps: if raw_bps > 10000u16 { 10000u16 } else { raw_bps },
+        craft_remainder_count: wire.get_u16_le(src, 14u64),
+        craft_remainder_meta_id: wire.get_u32_le(src, 16u64),
+        repair_count: wire.get_u32_le(src, 20u64),
+        craft_remainder_hash: wire.get_u64_le(src, 24u64),
+        repair_tag_hash: wire.get_u64_le(src, 32u64),
+    })
+}
+
+/// Decodes a `WorldRead.match_stonecutting` response, returning total matching recipe count.
+@budget(max_heap_allocs: 0)
+pub fn decode_match_stonecutting_resp(src: [u8], mut out: [StackHandle]) -> u32 {
+    if src.len() < 8u64 { return 0u32 }
+    let total: u32 = wire.get_u32_le(src, 0u64)
+    let written: u64 = wire.get_u32_le(src, 4u64).to_u64()
+    if written > MATCH_STONECUTTING_MAX_OUT || src.len() < 8u64 + written * 16u64 {
+        return 0u32
+    }
+    let cn: u64 = if written < out.len() { written } else { out.len() }
+    let i: u64 = 0u64
+    while i < cn {
+        let off: u64 = 8u64 + i * 16u64
+        out[i] = decode_craft_stack(src[off..(off + 16u64)])
+        i += 1u64
+    }
+    total
+}
+
+// ---- SimHost state & helpers ----
+
+/// Simulated `EnchantCheck` entry keyed by `(item_hash, meta_id, ench_hash)`.
+@derive(Copy, Eq)
+pub struct SimEnchantCheckEntry {
+    /// Item `xxh64`.
+    pub item_hash: u64
+    /// Component `meta_id`.
+    pub meta_id: u32
+    /// Enchantment `xxh64`.
+    pub ench_hash: u64
+    /// Returned `EnchantCheck`.
+    pub check: EnchantCheck
+}
+
+/// Simulated `ItemCraftProps` entry keyed by `(item_hash, meta_id)`.
+pub struct SimItemCraftPropsEntry {
+    /// Item `xxh64`.
+    pub item_hash: u64
+    /// Component `meta_id`.
+    pub meta_id: u32
+    /// Returned `ItemCraftProps`.
+    pub props: ItemCraftProps
+    /// Repair item hashes copied into `repair_out`.
+    pub repairs: Vec<u64>
+}
+
+/// Simulated `match_stonecutting` entry keyed by `item_hash`.
+pub struct SimStonecuttingEntry {
+    /// Input item `xxh64`.
+    pub item_hash: u64
+    /// Ordered matching output stacks.
+    pub outputs: Vec<StackHandle>
+}
+
+/// Recorded `WorldWrite.random_tick_block` or `apply_bonemeal_ex` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimCropOpRecord {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// `BONEMEAL_*` flags (`0` for `random_tick_block`).
+    pub flags: u32
+    /// `true` for `apply_bonemeal_ex`, `false` for `random_tick_block`.
+    pub is_bonemeal: bool
+}
+
+/// Deterministic in-memory `SimHost` state for crop, item-query, stonecutting, and world-entity ops.
+pub struct SimCropQueryState {
+    /// Simulated `FuelInfo` keyed by `item_hash`.
+    pub fuels: Map<u64, FuelInfo>
+    /// Simulated `EnchantCheck` records.
+    pub enchants: Vec<SimEnchantCheckEntry>
+    /// Simulated `ItemCraftProps` records.
+    pub craft_props: Vec<SimItemCraftPropsEntry>
+    /// Simulated stonecutting recipe outputs.
+    pub stonecutting: Vec<SimStonecuttingEntry>
+    /// Recorded `random_tick_block` and `apply_bonemeal_ex` calls.
+    pub crop_ops: Vec<SimCropOpRecord>
+    /// Recorded `Gpu.world_entity_draw` instances for the current simulated frame.
+    pub world_entities: Vec<WorldEntityInstance>
+}
+
+/// Returns an empty `SimCropQueryState`.
+pub fn sim_crop_query_state_new() -> SimCropQueryState {
+    SimCropQueryState {
+        fuels: Map.new<u64, FuelInfo>(),
+        enchants: Vec.new<SimEnchantCheckEntry>(),
+        craft_props: Vec.new<SimItemCraftPropsEntry>(),
+        stonecutting: Vec.new<SimStonecuttingEntry>(),
+        crop_ops: Vec.new<SimCropOpRecord>(),
+        world_entities: Vec.new<WorldEntityInstance>(),
+    }
+}
+
+/// Registers a simulated `FuelInfo` for `item_hash` on `s`.
+pub fn sim_set_item_fuel(s: std.sync.Shared<std.sync.Mutex<SimState>>, item_hash: u64, info: FuelInfo) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.crop_query.fuels.insert(item_hash, info)
+    })
+}
+
+/// Registers a simulated `EnchantCheck` for `(item_hash, meta_id, ench_hash)` on `s`.
+pub fn sim_set_enchantment_check(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    item_hash: u64,
+    meta_id: u32,
+    ench_hash: u64,
+    chk: EnchantCheck,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.crop_query.enchants.len() {
+            if st.crop_query.enchants[i].item_hash == item_hash
+                && st.crop_query.enchants[i].meta_id == meta_id
+                && st.crop_query.enchants[i].ench_hash == ench_hash
+            {
+                st.crop_query.enchants[i].check = chk
+                return
+            }
+            i += 1u64
+        }
+        st.crop_query.enchants.push(SimEnchantCheckEntry {
+            item_hash: item_hash, meta_id: meta_id, ench_hash: ench_hash, check: chk,
+        })
+    })
+}
+
+/// Registers a simulated `ItemCraftProps` and repair item list for `(item_hash, meta_id)` on `s`.
+pub fn sim_set_item_craft_props(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    item_hash: u64,
+    meta_id: u32,
+    props: ItemCraftProps,
+    repairs: [u64],
+) {
+    let rv: Vec<u64> = Vec.with_capacity<u64>(repairs.len())
+    let k: u64 = 0u64
+    while k < repairs.len() { rv.push(repairs[k]); k += 1u64 }
+    let norm: ItemCraftProps = props
+    if norm.repair_count == 0u32 && repairs.len() > 0u64 {
+        norm.repair_count = repairs.len().to_u32()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.crop_query.craft_props.len() {
+            if st.crop_query.craft_props[i].item_hash == item_hash
+                && st.crop_query.craft_props[i].meta_id == meta_id
+            {
+                st.crop_query.craft_props[i].props = norm
+                st.crop_query.craft_props[i].repairs = move rv
+                return
+            }
+            i += 1u64
+        }
+        st.crop_query.craft_props.push(SimItemCraftPropsEntry {
+            item_hash: item_hash, meta_id: meta_id, props: norm, repairs: move rv,
+        })
+    })
+}
+
+/// Registers simulated `match_stonecutting` outputs for `item_hash` on `s`.
+pub fn sim_set_stonecutting(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    item_hash: u64,
+    outputs: [StackHandle],
+) {
+    let ov: Vec<StackHandle> = Vec.with_capacity<StackHandle>(outputs.len())
+    let k: u64 = 0u64
+    while k < outputs.len() { ov.push(outputs[k]); k += 1u64 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.crop_query.stonecutting.len() {
+            if st.crop_query.stonecutting[i].item_hash == item_hash {
+                st.crop_query.stonecutting[i].outputs = move ov
+                return
+            }
+            i += 1u64
+        }
+        st.crop_query.stonecutting.push(SimStonecuttingEntry {
+            item_hash: item_hash, outputs: move ov,
+        })
+    })
+}
+
+/// Locked `SimCropQueryState` lookup for `WorldRead.item_fuel_info`.
+pub fn sim_item_fuel_info_locked(cq: SimCropQueryState, item_hash: u64, meta_id: u32) -> Option<FuelInfo> {
+    if item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+    match cq.fuels.get_view(item_hash) {
+        .Some(f) => if f.burn_ticks > 0i32 {
+            .Some(FuelInfo {
+                burn_ticks: f.burn_ticks,
+                speed_mult: f.speed_mult,
+                remainder_hash: f.remainder_hash,
+                remainder_meta_id: f.remainder_meta_id,
+            })
+        } else { .None },
+        .None => .None,
+    }
+}
+
+/// Locked `SimCropQueryState` lookup for `WorldRead.enchantment_check`.
+pub fn sim_enchantment_check_locked(cq: SimCropQueryState, item_hash: u64, meta_id: u32, ench_hash: u64) -> Option<EnchantCheck> {
+    if item_hash == 0u64 || ench_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+    let i: u64 = 0u64
+    while i < cq.enchants.len() {
+        let e: SimEnchantCheckEntry = cq.enchants[i]
+        if e.item_hash == item_hash && e.meta_id == meta_id && e.ench_hash == ench_hash {
+            return .Some(e.check)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Locked `SimCropQueryState` lookup for `WorldRead.item_craft_props`.
+pub fn sim_item_craft_props_locked(
+    cq: SimCropQueryState,
+    item_hash: u64,
+    meta_id: u32,
+    mut repair_out: [u64],
+) -> Option<ItemCraftProps> {
+    if item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+    let i: u64 = 0u64
+    while i < cq.craft_props.len() {
+        if cq.craft_props[i].item_hash == item_hash && cq.craft_props[i].meta_id == meta_id {
+            let rv: [u64] = cq.craft_props[i].repairs.view_of()
+            let cn0: u64 = if rv.len() < repair_out.len() { rv.len() } else { repair_out.len() }
+            let cn: u64 = if cn0 < ITEM_CRAFT_PROPS_MAX_REPAIR { cn0 } else { ITEM_CRAFT_PROPS_MAX_REPAIR }
+            let k: u64 = 0u64
+            while k < cn { repair_out[k] = rv[k]; k += 1u64 }
+            return .Some(cq.craft_props[i].props)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Locked `SimCropQueryState` lookup for `WorldRead.match_stonecutting`.
+pub fn sim_match_stonecutting_locked(
+    cq: SimCropQueryState,
+    item_hash: u64,
+    meta_id: u32,
+    start: u32,
+    mut out: [StackHandle],
+) -> u32 {
+    if item_hash == 0u64 || meta_id == META_ID_INVALID { return 0u32 }
+    let i: u64 = 0u64
+    while i < cq.stonecutting.len() {
+        if cq.stonecutting[i].item_hash == item_hash {
+            let ov: [StackHandle] = cq.stonecutting[i].outputs.view_of()
+            let total: u64 = ov.len()
+            let s: u64 = start.to_u64()
+            let cap: u64 = if out.len() < MATCH_STONECUTTING_MAX_OUT { out.len() } else { MATCH_STONECUTTING_MAX_OUT }
+            let w: u64 = 0u64
+            while s + w < total && w < cap {
+                out[w] = ov[s + w]
+                w += 1u64
+            }
+            return total.to_u32()
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Locked `SimCropQueryState` recording for `Gpu.world_entity_draw`.
+pub fn sim_world_entity_draw_locked(mut cq: SimCropQueryState, instances: [WorldEntityInstance]) -> u32 {
+    let accepted: u32 = 0u32
+    let i: u64 = 0u64
+    while i < instances.len() && cq.world_entities.len() < WORLD_ENTITY_MAX_PER_FRAME {
+        if world_entity_instance_valid(instances[i]) {
+            cq.world_entities.push(instances[i])
+            accepted += 1u32
+        }
+        i += 1u64
+    }
+    accepted
+}
+
+/// Locked `SimCropQueryState` recording for `random_tick_block` and `apply_bonemeal_ex`.
+pub fn sim_record_crop_op_locked(
+    mut cq: SimCropQueryState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    flags: u32,
+    is_bonemeal: bool,
+) -> bool {
+    if is_bonemeal && (flags & (~BONEMEAL_FLAGS_MASK)) != 0u32 { return false }
+    cq.crop_ops.push(SimCropOpRecord { dim: dim, x: x, y: y, z: z, flags: flags, is_bonemeal: is_bonemeal })
+    true
+}

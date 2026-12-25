@@ -1,0 +1,372 @@
+namespace runtime
+
+// Runtime bridge for Pillar O PR 3 crop, item-query, stonecutting, and world-entity opcodes:
+//   - `WorldRead.item_fuel_info` (`HC_ITEM_FUEL_INFO = 145`, read-only, Server)
+//   - `WorldRead.enchantment_check` (`HC_ENCHANTMENT_CHECK = 146`, read-only, Common)
+//   - `WorldRead.item_craft_props` (`HC_ITEM_CRAFT_PROPS = 147`, read-only, Common)
+//   - `WorldRead.match_stonecutting` (`HC_MATCH_STONECUTTING = 148`, read-only, Server)
+//   - `WorldWrite.random_tick_block` (`HC_RANDOM_TICK_BLOCK = 149`, mutating, Server)
+//   - `WorldWrite.apply_bonemeal_ex` (`HC_APPLY_BONEMEAL_EX = 150`, mutating, Server)
+//   - `Gpu.world_entity_draw` (`SYNC_OP_WORLD_ENTITY_DRAW = 422`, mutating, Client)
+
+/// Host sync opcode: resolve `DataComponents.COOKING_FUEL` burn ticks, speed multiplier, and remainder.
+pub const HC_ITEM_FUEL_INFO: u32 = 145u32
+/// Host sync opcode: evaluate `Enchantment.canEnchant`, `areCompatible`, `getMaxLevel`, and current level.
+pub const HC_ENCHANTMENT_CHECK: u32 = 146u32
+/// Host sync opcode: query live `COOKING_FUEL`, `COMPOSTABLE`, `REPAIRABLE`, and `getCraftingRemainder`.
+pub const HC_ITEM_CRAFT_PROPS: u32 = 147u32
+/// Host sync opcode: query all matching `RecipeType.STONECUTTING` outputs sorted by recipe ID.
+pub const HC_MATCH_STONECUTTING: u32 = 148u32
+/// Host sync opcode: invoke (or queue for `MarrowBlock`) `BlockStateBase.randomTick`.
+pub const HC_RANDOM_TICK_BLOCK: u32 = 149u32
+/// Host sync opcode: extended `apply_bonemeal_ex` (`FORCE_SUCCESS`, `GROW_TREE`, `ALLOW_MARROW`).
+pub const HC_APPLY_BONEMEAL_EX: u32 = 150u32
+/// Host sync opcode: queue batched in-world 3D miniature entity draws for the current frame.
+pub const SYNC_OP_WORLD_ENTITY_DRAW: u32 = 422u32
+
+/// Returns `true` when `op` is a PR 3 `WorldRead` crop/item-query opcode.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_wr_crop_query_op(op: u32) -> bool {
+    op >= marrow.OP_WR_ITEM_FUEL_INFO && op <= marrow.OP_WR_MATCH_STONECUTTING
+}
+
+/// Returns `true` when `op` is a PR 3 `WorldWrite` crop-growth opcode.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_ww_crop_query_op(op: u32) -> bool {
+    op == marrow.OP_WW_RANDOM_TICK_BLOCK || op == marrow.OP_WW_APPLY_BONEMEAL_EX
+}
+
+priv fn rtw_item_fuel_info(b: HostBridge, dim: i32, item_hash: u64, meta_id: u32) -> Option<marrow.FuelInfo> needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return .None }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return .None }
+        return marrow.sim_item_fuel_info_locked(b.sim.crop_query, item_hash, meta_id)
+    }
+    if !b.is_server_hook { return .None }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_u32_le(mut req, 4u64, meta_id)
+    wire.put_u64_le(mut req, 8u64, item_hash)
+    let out: [u8; 24] = [0u8; 24]
+    let rc: i32 = rt_host_sync_call_read(b, HC_ITEM_FUEL_INFO, req, mut out)
+    if rc < 24i32 { return .None }
+    marrow.decode_fuel_info_resp(out)
+}
+
+priv fn rtw_enchantment_check(b: HostBridge, item_hash: u64, meta_id: u32, ench_hash: u64) -> Option<marrow.EnchantCheck> needs { sys.SysC } {
+    if item_hash == 0u64 || ench_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return .None }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return .None }
+        return marrow.sim_enchantment_check_locked(b.sim.crop_query, item_hash, meta_id, ench_hash)
+    }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u64_le(mut req, 8u64, ench_hash)
+    wire.put_u32_le(mut req, 16u64, meta_id)
+    let out: [u8; 4] = [0u8; 4]
+    let rc: i32 = rt_host_sync_call_read(b, HC_ENCHANTMENT_CHECK, req, mut out)
+    if rc < 4i32 { return .None }
+    marrow.decode_enchant_check_resp(out)
+}
+
+priv fn rtw_item_craft_props(
+    b: HostBridge,
+    item_hash: u64,
+    meta_id: u32,
+    mut repair_out: [u64],
+) -> Option<marrow.ItemCraftProps> needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return .None }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return .None }
+        return marrow.sim_item_craft_props_locked(b.sim.crop_query, item_hash, meta_id, mut repair_out)
+    }
+    let mr: u64 = if repair_out.len() < marrow.ITEM_CRAFT_PROPS_MAX_REPAIR { repair_out.len() } else { marrow.ITEM_CRAFT_PROPS_MAX_REPAIR }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, meta_id)
+    wire.put_u32_le(mut req, 12u64, mr.to_u32())
+    let resp: [u8; 2096] = [0u8; 2096]
+    let cap: u64 = marrow.ITEM_CRAFT_PROPS_HDR_BYTES + mr * 8u64
+    let rc: i32 = rt_host_sync_call_read(b, HC_ITEM_CRAFT_PROPS, req, mut resp[0u64..cap])
+    if rc < marrow.ITEM_CRAFT_PROPS_HDR_BYTES.to_i32() { return .None }
+    marrow.decode_item_craft_props_resp(resp[0u64..rc.to_u64()], mut repair_out)
+}
+
+priv fn rtw_match_stonecutting(
+    b: HostBridge,
+    dim: i32,
+    item_hash: u64,
+    meta_id: u32,
+    start: u32,
+    mut out: [marrow.StackHandle],
+) -> u32 needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return 0u32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        return marrow.sim_match_stonecutting_locked(b.sim.crop_query, item_hash, meta_id, start, mut out)
+    }
+    if !b.is_server_hook { return 0u32 }
+    let mo: u64 = if out.len() < marrow.MATCH_STONECUTTING_MAX_OUT { out.len() } else { marrow.MATCH_STONECUTTING_MAX_OUT }
+    let req: [u8; 24] = [0u8; 24]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_u32_le(mut req, 4u64, meta_id)
+    wire.put_u64_le(mut req, 8u64, item_hash)
+    wire.put_u32_le(mut req, 16u64, start)
+    wire.put_u32_le(mut req, 20u64, mo.to_u32())
+    let resp: [u8; 2056] = [0u8; 2056]
+    let cap: u64 = 8u64 + mo * 16u64
+    let rc: i32 = rt_host_sync_call_read(b, HC_MATCH_STONECUTTING, req, mut resp[0u64..cap])
+    if rc < 8i32 { return 0u32 }
+    marrow.decode_match_stonecutting_resp(resp[0u64..rc.to_u64()], mut out)
+}
+
+priv fn rtw_random_tick_block(mut b: HostBridge, slot: u32, dim: i32, x: i32, y: i32, z: i32) -> bool needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_record_crop_op_locked(mut b.sim.crop_query, dim, x, y, z, 0u32, false)
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u32_le(mut req, 16u64, slot)
+    let out: [u8; 1] = [0u8; 1]
+    rt_host_sync_call_mut(b, HC_RANDOM_TICK_BLOCK, req, mut out) == 1i32 && out[0u64] == 1u8
+}
+
+priv fn rtw_apply_bonemeal_ex(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, flags: u32) -> bool needs { sys.SysC } {
+    if (flags & (~marrow.BONEMEAL_FLAGS_MASK)) != 0u32 { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_record_crop_op_locked(mut b.sim.crop_query, dim, x, y, z, flags, true)
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u32_le(mut req, 16u64, flags)
+    let out: [u8; 1] = [0u8; 1]
+    rt_host_sync_call_mut(b, HC_APPLY_BONEMEAL_EX, req, mut out) == 1i32 && out[0u64] == 1u8
+}
+
+/// Raw-pointer dispatcher for PR 3 `WorldRead` crop/item-query opcodes.
+pub fn rt_dispatch_wr_crop_query_raw(
+    bh: u64,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if op == marrow.OP_WR_ITEM_FUEL_INFO {
+        if out_cap < 24u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 16u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let info: Option<marrow.FuelInfo> = rtw_item_fuel_info(
+            b_sl[0u64], wire.get_i32_le(req, 0u64), wire.get_u64_le(req, 8u64), wire.get_u32_le(req, 4u64))
+        let out: [u8; 24] = [0u8; 24]
+        let _ok: bool = marrow.encode_fuel_info_resp(mut out, info)
+        sys.SysC.msys_mem_write(out_ptr, out)
+        return 24i32
+    }
+    if op == marrow.OP_WR_ENCHANTMENT_CHECK {
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 20u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 20] = [0u8; 20]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let chk: Option<marrow.EnchantCheck> = rtw_enchantment_check(
+            b_sl[0u64], wire.get_u64_le(req, 0u64), wire.get_u32_le(req, 16u64), wire.get_u64_le(req, 8u64))
+        let out: [u8; 4] = [0u8; 4]
+        let _ok: bool = marrow.encode_enchant_check_resp(mut out, chk)
+        sys.SysC.msys_mem_write(out_ptr, out)
+        return 4i32
+    }
+    if op == marrow.OP_WR_ITEM_CRAFT_PROPS {
+        if out_cap < marrow.ITEM_CRAFT_PROPS_HDR_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 16u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let ih: u64 = wire.get_u64_le(req, 0u64)
+        let mid: u32 = wire.get_u32_le(req, 8u64)
+        let req_mr: u64 = wire.get_u32_le(req, 12u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - marrow.ITEM_CRAFT_PROPS_HDR_BYTES) / 8u64
+        let mr0: u64 = if req_mr < fit { req_mr } else { fit }
+        let mr: u64 = if mr0 < marrow.ITEM_CRAFT_PROPS_MAX_REPAIR { mr0 } else { marrow.ITEM_CRAFT_PROPS_MAX_REPAIR }
+        let resp: [u8; 2096] = [0u8; 2096]
+        if b_sl[0u64].host_sync_call_fn == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) {
+                sys.SysC.msys_mem_write(out_ptr, resp[0u64..48u64])
+                return 48i32
+            }
+            let rbuf: [u64; 256] = [0u64; 256]
+            let p: Option<marrow.ItemCraftProps> = marrow.sim_item_craft_props_locked(
+                b_sl[0u64].sim.crop_query, ih, mid, mut rbuf[0u64..mr])
+            let cnt: u64 = match p {
+                .Some(pv) => if pv.repair_count.to_u64() < mr { pv.repair_count.to_u64() } else { mr },
+                .None => 0u64,
+            }
+            let wn: u64 = marrow.encode_item_craft_props_resp(mut resp, p, rbuf[0u64..cnt])
+            sys.SysC.msys_mem_write(out_ptr, resp[0u64..wn])
+            return wn.to_i32()
+        }
+        wire.put_u32_le(mut req, 12u64, mr.to_u32())
+        let cap: u64 = marrow.ITEM_CRAFT_PROPS_HDR_BYTES + mr * 8u64
+        let rc: i32 = rt_host_sync_call_read(b_sl[0u64], HC_ITEM_CRAFT_PROPS, req, mut resp[0u64..cap])
+        if rc < 48i32 {
+            let z: [u8; 48] = [0u8; 48]
+            sys.SysC.msys_mem_write(out_ptr, z)
+            return 48i32
+        }
+        let wn: u64 = if rc.to_u64() <= cap { rc.to_u64() } else { 48u64 }
+        sys.SysC.msys_mem_write(out_ptr, resp[0u64..wn])
+        return wn.to_i32()
+    }
+    // OP_WR_MATCH_STONECUTTING
+    if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if in_len != 24u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let req: [u8; 24] = [0u8; 24]
+    sys.SysC.msys_mem_copy(in_ptr, mut req)
+    let mid: u32 = wire.get_u32_le(req, 4u64)
+    let ih: u64 = wire.get_u64_le(req, 8u64)
+    let start: u32 = wire.get_u32_le(req, 16u64)
+    let req_mo: u64 = wire.get_u32_le(req, 20u64).to_u64()
+    let fit: u64 = (out_cap.to_u64() - 8u64) / 16u64
+    let mo0: u64 = if req_mo < fit { req_mo } else { fit }
+    let mo: u64 = if mo0 < marrow.MATCH_STONECUTTING_MAX_OUT { mo0 } else { marrow.MATCH_STONECUTTING_MAX_OUT }
+    let resp: [u8; 2056] = [0u8; 2056]
+    if b_sl[0u64].host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b_sl[0u64]) {
+            sys.SysC.msys_mem_write(out_ptr, resp[0u64..8u64])
+            return 8i32
+        }
+        let sbuf: [marrow.StackHandle; 128] = [marrow.stack_handle_empty(); 128]
+        let total: u32 = marrow.sim_match_stonecutting_locked(
+            b_sl[0u64].sim.crop_query, ih, mid, start, mut sbuf[0u64..mo])
+        let rem: u64 = if start.to_u64() < total.to_u64() { total.to_u64() - start.to_u64() } else { 0u64 }
+        let wn_cnt: u64 = if rem < mo { rem } else { mo }
+        wire.put_u32_le(mut resp, 0u64, total)
+        wire.put_u32_le(mut resp, 4u64, wn_cnt.to_u32())
+        let i: u64 = 0u64
+        while i < wn_cnt {
+            let off: u64 = 8u64 + i * 16u64
+            let _e: bool = marrow.encode_craft_stack(mut resp[off..(off + 16u64)], sbuf[i])
+            i += 1u64
+        }
+        let wn: u64 = 8u64 + wn_cnt * 16u64
+        sys.SysC.msys_mem_write(out_ptr, resp[0u64..wn])
+        return wn.to_i32()
+    }
+    if !b_sl[0u64].is_server_hook {
+        sys.SysC.msys_mem_write(out_ptr, resp[0u64..8u64])
+        return 8i32
+    }
+    wire.put_u32_le(mut req, 20u64, mo.to_u32())
+    let cap: u64 = 8u64 + mo * 16u64
+    let rc: i32 = rt_host_sync_call_read(b_sl[0u64], HC_MATCH_STONECUTTING, req, mut resp[0u64..cap])
+    if rc < 8i32 {
+        let z: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_write(out_ptr, z)
+        return 8i32
+    }
+    let wn: u64 = if rc.to_u64() <= cap { rc.to_u64() } else { 8u64 }
+    sys.SysC.msys_mem_write(out_ptr, resp[0u64..wn])
+    wn.to_i32()
+}
+
+/// Raw-pointer dispatcher for PR 3 `WorldWrite` crop-growth opcodes.
+pub fn rt_dispatch_ww_crop_query_raw(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if op == marrow.OP_WW_RANDOM_TICK_BLOCK {
+        if in_len != 16u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let ok: bool = rtw_random_tick_block(
+            mut b_sl[0u64], mod_slot,
+            wire.get_i32_le(req, 0u64), wire.get_i32_le(req, 4u64),
+            wire.get_i32_le(req, 8u64), wire.get_i32_le(req, 12u64))
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    // OP_WW_APPLY_BONEMEAL_EX
+    if in_len != 20u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let req: [u8; 20] = [0u8; 20]
+    sys.SysC.msys_mem_copy(in_ptr, mut req)
+    let flags: u32 = wire.get_u32_le(req, 16u64)
+    if (flags & (~marrow.BONEMEAL_FLAGS_MASK)) != 0u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let ok: bool = rtw_apply_bonemeal_ex(
+        mut b_sl[0u64],
+        wire.get_i32_le(req, 0u64), wire.get_i32_le(req, 4u64),
+        wire.get_i32_le(req, 8u64), wire.get_i32_le(req, 12u64), flags)
+    svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+}
+
+/// Raw-pointer dispatcher for `OP_GPU_WORLD_ENTITY_DRAW` (`SYNC_OP_WORLD_ENTITY_DRAW = 422`).
+pub fn rt_dispatch_gpu_world_entity_draw_raw(
+    bh: u64,
+    mod_slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let il: u64 = in_len.to_u64()
+    if il == 0u64 { return bp_reply_u32(out_ptr, out_cap, 0u32) }
+    let stride: u64 = marrow.WORLD_ENTITY_INSTANCE_BYTES
+    if in_ptr == 0u64 || (il % stride) != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let count: u64 = il / stride
+    if count > marrow.WORLD_ENTITY_MAX_PER_FRAME { return abi_vtable.SVC_ERR_BAD_ARG }
+    let buf: Vec<u8> = Vec.filled<u8>(8u64 + il, 0u8)
+    let bm: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut bm, 0u64, mod_slot)
+    wire.put_u32_le(mut bm, 4u64, count.to_u32())
+    sys.SysC.msys_mem_copy(in_ptr, mut bm[8u64..(8u64 + il)])
+    if b_sl[0u64].host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b_sl[0u64]) { return bp_reply_u32(out_ptr, out_cap, 0u32) }
+        let bv: [u8] = buf.view_of()
+        let acc: u32 = 0u32
+        let i: u64 = 0u64
+        while i < count {
+            if marrow.decode_world_entity_instance(bv, 8u64 + i * stride) is .Some(inst) {
+                acc += marrow.sim_world_entity_draw_locked(mut b_sl[0u64].sim.crop_query, [inst])
+            }
+            i += 1u64
+        }
+        return bp_reply_u32(out_ptr, out_cap, acc)
+    }
+    if !rt_host_sync_mut_allowed(b_sl[0u64]) { return bp_reply_u32(out_ptr, out_cap, 0u32) }
+    let out: [u8; 4] = [0u8; 4]
+    let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_WORLD_ENTITY_DRAW, buf.view_of(), mut out)
+    let n: u32 = if rc == 4i32 { wire.get_u32_le(out, 0u64) } else { 0u32 }
+    bp_reply_u32(out_ptr, out_cap, n)
+}

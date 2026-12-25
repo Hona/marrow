@@ -182,6 +182,8 @@ public final class Mc264Hooks {
     public static final String CLS_KEYBOARD = "net/minecraft/client/KeyboardHandler";
     public static final String CLS_MOUSE = "net/minecraft/client/MouseHandler";
     public static final String WORLD_OPS = "com/marrow/mc264/Mc264WorldOps";
+    public static final String ITEM_PROPS = "com/marrow/mc264/Mc264ItemProps";
+    public static final String RANGED_ITEMS = "com/marrow/mc264/MarrowRangedItems";
     public static final String BIOME_CLIMATE = "com/marrow/mc264/Mc264BiomeClimate";
     public static final String CLIENT_PARTICLES = "com/marrow/mc264/Mc264ClientParticles";
     public static final String WEATHER_CTRL = "com/marrow/mc264/Mc264WeatherControl";
@@ -331,6 +333,16 @@ public final class Mc264Hooks {
     public static final String CLS_ITEM = "net/minecraft/world/item/Item";
     public static final String CLS_BLOCK_ITEM = "net/minecraft/world/item/BlockItem";
     public static final String CLS_ITEM_STACK = "net/minecraft/world/item/ItemStack";
+    public static final String CLS_CROSSBOW_ITEM = "net/minecraft/world/item/CrossbowItem";
+    public static final String CLS_FISHING_HOOK = "net/minecraft/world/entity/projectile/FishingHook";
+    public static final String CLS_SHEEP = "net/minecraft/world/entity/animal/sheep/Sheep";
+    public static final String CLS_MUSHROOM_COW = "net/minecraft/world/entity/animal/cow/MushroomCow";
+    public static final String CLS_SNOW_GOLEM = "net/minecraft/world/entity/animal/golem/SnowGolem";
+    public static final String CLS_BOGGED = "net/minecraft/world/entity/monster/skeleton/Bogged";
+    public static final String CLS_PUMPKIN_BLOCK = "net/minecraft/world/level/block/PumpkinBlock";
+    public static final String CLS_BEEHIVE_BLOCK = "net/minecraft/world/level/block/BeehiveBlock";
+    public static final String CLS_TRIP_WIRE_BLOCK = "net/minecraft/world/level/block/TripWireBlock";
+    public static final String CLS_MATCH_TOOL = "net/minecraft/world/level/storage/loot/predicates/MatchTool";
     public static final String CLS_TOOLTIP_FLAG = "net/minecraft/world/item/TooltipFlag";
     public static final String DESC_ADD_DETAILS_TO_TOOLTIP =
         "(Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/item/component/TooltipDisplay;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;Ljava/util/function/Consumer;)V";
@@ -1028,7 +1040,14 @@ public final class Mc264Hooks {
                 "(ILnet/minecraft/server/level/ServerLevel;Lnet/minecraft/server/level/ServerPlayer;)I",
                 ENTITY_TRAITS, "filterDurabilityChange",
                 "(ILnet/minecraft/world/item/ItemStack;)I",
-                Arg.THIS)
+                Arg.THIS),
+            Hook.afterInvoke(
+                "applyDamage",
+                "(ILnet/minecraft/server/level/ServerPlayer;Ljava/util/function/Consumer;)V",
+                InvokeMatch.first("java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V"),
+                WORLD_OPS, "onItemBroken",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/server/level/ServerPlayer;)V",
+                Arg.aload(4), Arg.aload(2))
         )),
         // Enforce ITEM_NO_CONTAINER_NEST (including hopper insertion) and ITEM_NO_CONTAINER_WHEN_META.
         Map.entry(CLS_SHULKER_BOX_SLOT, List.of(
@@ -2003,7 +2022,13 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/level/Explosion;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;)Ljava/util/Optional;",
                 COLLISION_POLICY, "filterExplosionResistance",
                 "(Ljava/util/Optional;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;)Ljava/util/Optional;",
-                Arg.aload(2), Arg.aload(3), Arg.aload(4), Arg.aload(5))
+                Arg.aload(2), Arg.aload(3), Arg.aload(4), Arg.aload(5)),
+            Hook.tailFilterReturn(
+                "shouldBlockExplode",
+                "(Lnet/minecraft/world/level/Explosion;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;F)Z",
+                COLLISION_POLICY, "filterShouldBlockExplode",
+                "(ZLnet/minecraft/world/level/block/state/BlockState;)Z",
+                Arg.aload(4))
         )),
         Map.entry(CLS_WITHER_SKULL, List.of(
             Hook.tailFilterReturn(
@@ -2068,6 +2093,100 @@ public final class Mc264Hooks {
                 BLOCK_LIFECYCLE, "filterVegetationMayPlaceOn",
                 "(ZLnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Z",
                 Arg.aload(1), Arg.aload(2), Arg.aload(3))
+        )),
+        // Self- and forward-referencing MITX craft_remainder (zero reflection).
+        Map.entry(CLS_ITEM, List.of(
+            Hook.tailFilterReturn(
+                "getCraftingRemainder",
+                "()Lnet/minecraft/world/item/ItemStackTemplate;",
+                ITEM_PROPS, "filterCraftingRemainder",
+                "(Lnet/minecraft/world/item/ItemStackTemplate;Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/item/ItemStackTemplate;",
+                Arg.THIS)
+        )),
+        // MIT2 v2 crossbow draw_speed_mult / draw_ticks scaling.
+        Map.entry(CLS_CROSSBOW_ITEM, List.of(
+            Hook.tailFilterReturn(
+                "getChargeDuration",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/LivingEntity;)I",
+                RANGED_ITEMS, "filterCrossbowChargeDuration",
+                "(ILnet/minecraft/world/item/ItemStack;)I",
+                Arg.aload(0))
+        )),
+        // ITEM_BASE_FISHING_ROD and ITEM_BASE_SHEARS vanilla identity-check redirects.
+        Map.entry(CLS_FISHING_HOOK, List.of(
+            Hook.redirectInvoke(
+                "shouldStopFishing",
+                "(Lnet/minecraft/world/entity/player/Player;)Z",
+                InvokeMatch.all(CLS_ITEM_STACK, "is", "(Ljava/lang/Object;)Z"),
+                RANGED_ITEMS, "isFishingRodOrItem",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/lang/Object;)Z")
+        )),
+        Map.entry(CLS_SHEEP, List.of(
+            Hook.redirectInvoke(
+                "mobInteract",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;",
+                InvokeMatch.all(CLS_ITEM_STACK, "is", "(Ljava/lang/Object;)Z"),
+                RANGED_ITEMS, "isShearsOrItem",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/lang/Object;)Z")
+        )),
+        Map.entry(CLS_MUSHROOM_COW, List.of(
+            Hook.redirectInvoke(
+                "mobInteract",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;",
+                InvokeMatch.all(CLS_ITEM_STACK, "is", "(Ljava/lang/Object;)Z"),
+                RANGED_ITEMS, "isShearsOrItem",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/lang/Object;)Z")
+        )),
+        Map.entry(CLS_SNOW_GOLEM, List.of(
+            Hook.redirectInvoke(
+                "mobInteract",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;",
+                InvokeMatch.all(CLS_ITEM_STACK, "is", "(Ljava/lang/Object;)Z"),
+                RANGED_ITEMS, "isShearsOrItem",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/lang/Object;)Z")
+        )),
+        Map.entry(CLS_BOGGED, List.of(
+            Hook.redirectInvoke(
+                "mobInteract",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;",
+                InvokeMatch.all(CLS_ITEM_STACK, "is", "(Ljava/lang/Object;)Z"),
+                RANGED_ITEMS, "isShearsOrItem",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/lang/Object;)Z")
+        )),
+        Map.entry(CLS_PUMPKIN_BLOCK, List.of(
+            Hook.redirectInvoke(
+                "useItemOn",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
+                InvokeMatch.all(CLS_ITEM_STACK, "is", "(Ljava/lang/Object;)Z"),
+                RANGED_ITEMS, "isShearsOrItem",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/lang/Object;)Z")
+        )),
+        Map.entry(CLS_BEEHIVE_BLOCK, List.of(
+            Hook.redirectInvoke(
+                "useItemOn",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
+                InvokeMatch.all(CLS_ITEM_STACK, "is", "(Ljava/lang/Object;)Z"),
+                RANGED_ITEMS, "isShearsOrItem",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/lang/Object;)Z")
+        )),
+        Map.entry(CLS_TRIP_WIRE_BLOCK, List.of(
+            Hook.redirectInvoke(
+                "playerWillDestroy",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/player/Player;)Lnet/minecraft/world/level/block/state/BlockState;",
+                InvokeMatch.all(CLS_ITEM_STACK, "is", "(Ljava/lang/Object;)Z"),
+                RANGED_ITEMS, "isShearsOrItem",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/lang/Object;)Z")
+        )),
+        Map.entry(CLS_MATCH_TOOL, List.of(
+            Hook.redirectInvoke(
+                "test",
+                "(Lnet/minecraft/world/level/storage/loot/LootContext;)Z",
+                InvokeMatch.first(
+                    "net/minecraft/advancements/predicates/ItemPredicate",
+                    "test",
+                    "(Lnet/minecraft/world/item/ItemInstance;)Z"),
+                RANGED_ITEMS, "testMatchToolPredicate",
+                "(Lnet/minecraft/advancements/predicates/ItemPredicate;Lnet/minecraft/world/item/ItemInstance;)Z")
         ))
     );
 

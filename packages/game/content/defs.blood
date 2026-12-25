@@ -111,6 +111,10 @@ pub const BLK_UNBREAKABLE_WHEN_ACTIVE: u32 = 1u32 << 18u32
 pub const BLK_BYPASS_SPAWN_PROTECTION: u32 = 1u32 << 19u32
 /// Block flag: prevents `EndPlatformFeature.createEndPlatform` from destroying or overwriting this block.
 pub const BLK_PROTECT_FROM_END_PLATFORM: u32 = 1u32 << 20u32
+/// Block flag: classify this block as a crop (`PLANT_CROP` / `BLOCK_CROP` / `MAT_CROP`, reading integer property `"age"`).
+pub const BLK_CROP: u32 = 1u32 << 21u32
+/// Block flag: block cannot be destroyed or dropped by explosions (`shouldBlockExplode -> false`, `dropFromExplosion -> false`).
+pub const BLK_EXPLOSION_IMMUNE: u32 = 1u32 << 22u32
 
 /// `BlockDef.state_bits`: block carries a horizontal `facing` state property (`NORTH..EAST`).
 pub const STATE_FACING: u16 = 1u16 << 0u16

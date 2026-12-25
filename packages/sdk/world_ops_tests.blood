@@ -78,6 +78,7 @@ test "world_ops zero-alloc codecs, SNBT depth bounds, and SimHost round-trips" {
     defer sim_close(move sim)
 
     assert EV_FLAG_ITEM_CRAFTED == (1u32 << 13u32)
+    assert EV_FLAG_ITEM_BROKEN == (1u32 << 14u32)
     provide { SimHost(sim) } {
         let out: [u8; 64] = [0u8; 64]
         assert WorldRead.death_event_text(DEATH_TEXT_PLAIN, mut out) == -1i64
@@ -247,7 +248,7 @@ test "world_ops zero-alloc codecs, SNBT depth bounds, and SimHost round-trips" {
             damage: 0.0f32, block_hash: 0u64, item_hash: bag_h,
         }
         assert event_is_plain_item_use(ev)
-        let subs: [u32; 8] = [
+        let subs: [u32; 9] = [
             EV_FLAG_ENTITY_INTERACT,
             EV_FLAG_ITEM_FINISH_USE,
             EV_FLAG_ITEM_USE_TICK,
@@ -256,6 +257,7 @@ test "world_ops zero-alloc codecs, SNBT depth bounds, and SimHost round-trips" {
             EV_FLAG_ITEM_STACK_ON_ME,
             EV_FLAG_ITEM_STACK_ON_OTHER,
             EV_FLAG_ITEM_CRAFTED,
+            EV_FLAG_ITEM_BROKEN,
         ]
         for sf in subs {
             ev.flags = sf

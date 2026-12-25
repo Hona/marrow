@@ -526,6 +526,17 @@ public final class TerrainMaterialClassifier {
             return pack(MAT_CROP, commonFlags(state, getter, pos),
                 0, 1, 0, normalizeGrowth(crop.getAge(state), crop.getMaxAge()));
         }
+        if (Mc264CraftBlockOps.isMarrowCrop(block)) {
+            net.minecraft.world.level.block.state.properties.IntegerProperty ageProp =
+                Mc264CraftBlockOps.findAgeProperty(state);
+            int growth = MAX_GROWTH;
+            if (ageProp != null) {
+                int age = state.getValue(ageProp).intValue();
+                int maxAge = ageProp.getPossibleValues().getLast().intValue();
+                growth = maxAge > 0 ? normalizeGrowth(age, maxAge) : MAX_GROWTH;
+            }
+            return pack(MAT_CROP, commonFlags(state, getter, pos), 0, 1, 0, growth);
+        }
         if (block instanceof StemBlock) {
             return pack(MAT_CROP, commonFlags(state, getter, pos),
                 0, 1, 0, normalizeGrowth(state.getValue(StemBlock.AGE), StemBlock.MAX_AGE));

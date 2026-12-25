@@ -188,6 +188,11 @@ public final class MarrowArrowEntity extends AbstractArrow implements ItemSuppli
         }
     }
 
+    /** Returns the tracked base damage before any per-hit override. */
+    double trackedBaseDamage() {
+        return this.trackedBaseDamage;
+    }
+
     @Override
     public void setBaseDamage(double dmg) {
         if (Double.isFinite(dmg) && dmg >= 0.0d) {

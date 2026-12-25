@@ -42,7 +42,7 @@ public final class Mc264PillarMPr4Test {
         check(CombatEntityCodec.isCombatEntitySyncOp(510), "510 in range");
         check(McntDefs.EFF_FLAG_PREVENT_TELEPORT == 2, "EFF_FLAG_PREVENT_TELEPORT");
         check(McntDefs.BLOCK_BASE_SKULL == 16 && McntDefs.BLOCK_BASE_WALL_SKULL == 17, "skull base ids");
-        check(McntExtDir.ITEM_BASE_SMITHING_TEMPLATE == 4 && McntExtDir.ITEM_BASE_MAX == 4, "ITEM_BASE_SMITHING_TEMPLATE");
+        check(McntExtDir.ITEM_BASE_SMITHING_TEMPLATE == 4 && McntExtDir.ITEM_BASE_MAX == 6, "ITEM_BASE_SMITHING_TEMPLATE");
         check(McntExtDir.MSKL_MAGIC == 0x4C4B_534D && McntExtDir.STRIDE_SKULL_DEF == 40, "MSKL");
         check(McntExtDir.MSMT_MAGIC == 0x544D_534D && McntExtDir.STRIDE_SMITHING_TMPL == 56, "MSMT");
 

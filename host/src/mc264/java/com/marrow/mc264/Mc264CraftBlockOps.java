@@ -50,14 +50,43 @@ import net.minecraft.world.level.material.PushReaction;
  * {@link DispenserBlock} target interception, and {@link MarrowBlock} runtime mining overrides.
  */
 public final class Mc264CraftBlockOps {
-    private static final int MAX_CUSTOM_RECIPE_HASHES = 32;
+    static final int MAX_CUSTOM_RECIPE_HASHES = 255;
     private static final ConcurrentHashMap<Block, Integer> FIRE_ODDS = new ConcurrentHashMap<>();
     private static final Set<Block> CAMPFIRE_SMOKE_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<Block> CROP_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<Block> EXPLOSION_IMMUNE_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static volatile boolean hasExplosionImmuneBlocks;
     private static final Set<Block> DISPENSER_TARGET_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final ConcurrentHashMap<Block, Long> BLOCK_HASHES = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Block, String> BLOCK_DESC_KEYS = new ConcurrentHashMap<>();
 
     private Mc264CraftBlockOps() {}
+
+    /** Returns {@code true} when {@code block} was registered with {@link McntDefs#BLK_CROP}. */
+    static boolean isMarrowCrop(Block block) {
+        if (block == null) return false;
+        if (block instanceof MarrowBlock mb && mb.isCropFlag()) return true;
+        return !CROP_BLOCKS.isEmpty() && CROP_BLOCKS.contains(block);
+    }
+
+    /** Returns the {@code IntegerProperty} named {@code "age"} on {@code state}, or {@code null}. */
+    static net.minecraft.world.level.block.state.properties.IntegerProperty findAgeProperty(BlockState state) {
+        if (state == null) return null;
+        for (net.minecraft.world.level.block.state.properties.Property<?> p : state.getProperties()) {
+            if ("age".equals(p.getName())
+                && p instanceof net.minecraft.world.level.block.state.properties.IntegerProperty ip) {
+                return ip;
+            }
+        }
+        return null;
+    }
+
+    /** Returns {@code true} when {@code block} was registered with {@link McntDefs#BLK_EXPLOSION_IMMUNE}. */
+    static boolean isExplosionImmune(Block block) {
+        if (block == null) return false;
+        if (block instanceof MarrowBlock mb && mb.isExplosionImmuneFlag()) return true;
+        return hasExplosionImmuneBlocks && EXPLOSION_IMMUNE_BLOCKS.contains(block);
+    }
 
     static int handleHostCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {
         return switch (op) {
@@ -117,6 +146,7 @@ public final class Mc264CraftBlockOps {
         if (ex.hasFlag(McntDefs.MBLX_NO_MOB_SPAWN)) {
             props.isValidSpawn((s, w, p, t) -> false);
         }
+
         if (ex.hasFlag(McntDefs.MBLX_LIGHT_FROM_PROP)) {
             props.lightLevel(state -> {
                 if (state.hasProperty(BlockStateProperties.LIT)
@@ -180,6 +210,18 @@ public final class Mc264CraftBlockOps {
             CAMPFIRE_SMOKE_BLOCKS.add(blk);
         } else {
             CAMPFIRE_SMOKE_BLOCKS.remove(blk);
+        }
+        if ((bd.flags() & McntDefs.BLK_CROP) != 0) {
+            CROP_BLOCKS.add(blk);
+        } else {
+            CROP_BLOCKS.remove(blk);
+        }
+        if ((bd.flags() & McntDefs.BLK_EXPLOSION_IMMUNE) != 0) {
+            EXPLOSION_IMMUNE_BLOCKS.add(blk);
+            hasExplosionImmuneBlocks = true;
+        } else {
+            EXPLOSION_IMMUNE_BLOCKS.remove(blk);
+            hasExplosionImmuneBlocks = !EXPLOSION_IMMUNE_BLOCKS.isEmpty();
         }
         if (ex != null && !ex.descKey().isEmpty()) {
             BLOCK_DESC_KEYS.put(blk, ex.descKey());

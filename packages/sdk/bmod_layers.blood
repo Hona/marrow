@@ -5385,6 +5385,25 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_ITEM_FRAME_CANVAS, req)
     }
+    fn world_entity_draw(instances: [WorldEntityInstance]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || instances.len() == 0u64 { return 0u32 }
+        let cap: u64 = if instances.len() < WORLD_ENTITY_MAX_PER_FRAME { instances.len() } else { WORLD_ENTITY_MAX_PER_FRAME }
+        let buf: Vec<u8> = Vec.filled<u8>(cap * WORLD_ENTITY_INSTANCE_BYTES, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < instances.len() && n < cap {
+            if encode_world_entity_instance(mut bm, n * WORLD_ENTITY_INSTANCE_BYTES, instances[i]) {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        if n == 0u64 { return 0u32 }
+        let bv: [u8] = buf.view_of()
+        let out: [u8; 4] = [0u8; 4]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_GPU, OP_GPU_WORLD_ENTITY_DRAW, bv[0u64..(n * WORLD_ENTITY_INSTANCE_BYTES)], mut out)
+        if rc == 4i32 { wire.get_u32_le(out, 0u64) } else { 0u32 }
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }
         let req: [u8; 1] = [mode]
@@ -7231,6 +7250,54 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let out: [u8; 8] = [0u8; 8]
         let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_FLUID_TO_BLOCK, req, mut out)
         if rc >= 8i32 && wire.get_u32_le(out, 0u64) == 1u32 { .Some(wire.get_u32_le(out, 4u64)) } else { .None }
+    }
+    fn item_fuel_info(dim: i32, item_hash: u64, meta_id: u32) -> Option<FuelInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_u32_le(mut req, 4u64, meta_id)
+        wire.put_u64_le(mut req, 8u64, item_hash)
+        let out: [u8; 24] = [0u8; 24]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_FUEL_INFO, req, mut out)
+        if rc < 24i32 { .None } else { decode_fuel_info_resp(out) }
+    }
+    fn enchantment_check(item_hash: u64, meta_id: u32, ench_hash: u64) -> Option<EnchantCheck> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || ench_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u64_le(mut req, 8u64, ench_hash)
+        wire.put_u32_le(mut req, 16u64, meta_id)
+        let out: [u8; 4] = [0u8; 4]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENCHANTMENT_CHECK, req, mut out)
+        if rc < 4i32 { .None } else { decode_enchant_check_resp(out) }
+    }
+    fn item_craft_props(item_hash: u64, meta_id: u32, mut repair_out: [u64]) -> Option<ItemCraftProps> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+        let mr: u64 = if repair_out.len() < ITEM_CRAFT_PROPS_MAX_REPAIR { repair_out.len() } else { ITEM_CRAFT_PROPS_MAX_REPAIR }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        wire.put_u32_le(mut req, 12u64, mr.to_u32())
+        let out: [u8; 2096] = [0u8; 2096]
+        let cap: u64 = ITEM_CRAFT_PROPS_HDR_BYTES + mr * 8u64
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_CRAFT_PROPS, req, mut out[0u64..cap])
+        if rc < ITEM_CRAFT_PROPS_HDR_BYTES.to_i32() { return .None }
+        decode_item_craft_props_resp(out[0u64..rc.to_u64()], mut repair_out)
+    }
+    fn match_stonecutting(dim: i32, item_hash: u64, meta_id: u32, start: u32, mut out: [StackHandle]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID { return 0u32 }
+        let mo: u64 = if out.len() < MATCH_STONECUTTING_MAX_OUT { out.len() } else { MATCH_STONECUTTING_MAX_OUT }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_u32_le(mut req, 4u64, meta_id)
+        wire.put_u64_le(mut req, 8u64, item_hash)
+        wire.put_u32_le(mut req, 16u64, start)
+        wire.put_u32_le(mut req, 20u64, mo.to_u32())
+        let resp: [u8; 2056] = [0u8; 2056]
+        let cap: u64 = 8u64 + mo * 16u64
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_MATCH_STONECUTTING, req, mut resp[0u64..cap])
+        if rc < 8i32 { return 0u32 }
+        decode_match_stonecutting_resp(resp[0u64..rc.to_u64()], mut out)
     }
     fn potion_id(potion_hash: u64) -> Option<str> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || potion_hash == 0u64 { return .None }
@@ -10680,6 +10747,25 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             bucket_item_hash: wire.get_u64_le(out, 16u64),
             amount_mb: wire.get_u32_le(out, 4u64),
         })
+    }
+    fn random_tick_block(dim: i32, x: i32, y: i32, z: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_RANDOM_TICK_BLOCK, req)
+    }
+    fn apply_bonemeal_ex(dim: i32, x: i32, y: i32, z: i32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || (flags & (~BONEMEAL_FLAGS_MASK)) != 0u32 { return false }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, flags)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_APPLY_BONEMEAL_EX, req)
     }
     fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || fluid_hash == 0u64 || (flags & (~FLUID_PLACE_FLAGS_MASK)) != 0u32 {

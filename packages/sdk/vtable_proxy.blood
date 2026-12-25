@@ -4651,6 +4651,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_item_frame_canvas_locked(mut st.media_extras, slot, item_hash, meta_id, tex_id, frame_tex_id, flags)
         })
     }
+    fn world_entity_draw(instances: [WorldEntityInstance]) -> u32 {
+        if instances.len() == 0u64 { return 0u32 }
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return 0u32 }
+            sim_world_entity_draw_locked(mut st.crop_query, instances)
+        })
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !smooth_camera_mode_valid(mode) {
             return false
@@ -6907,6 +6914,59 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return .None }
             sim_fluid_to_block_locked(st.automation, fluid_hash)
         })
+    }
+    fn item_fuel_info(dim: i32, item_hash: u64, meta_id: u32) -> Option<FuelInfo> {
+        let _d: i32 = dim
+        std.sync.Shared.with_mutex<SimState, Option<FuelInfo>>(s, |mut st: SimState| -> Option<FuelInfo> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return .None }
+            sim_item_fuel_info_locked(st.crop_query, item_hash, meta_id)
+        })
+    }
+    fn enchantment_check(item_hash: u64, meta_id: u32, ench_hash: u64) -> Option<EnchantCheck> {
+        std.sync.Shared.with_mutex<SimState, Option<EnchantCheck>>(s, |mut st: SimState| -> Option<EnchantCheck> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return .None }
+            sim_enchantment_check_locked(st.crop_query, item_hash, meta_id, ench_hash)
+        })
+    }
+    fn item_craft_props(item_hash: u64, meta_id: u32, mut repair_out: [u64]) -> Option<ItemCraftProps> {
+        let want: u64 = if repair_out.len() < ITEM_CRAFT_PROPS_MAX_REPAIR { repair_out.len() } else { ITEM_CRAFT_PROPS_MAX_REPAIR }
+        let res: (Option<ItemCraftProps>, Vec<u64>) = std.sync.Shared.with_mutex<SimState, (Option<ItemCraftProps>, Vec<u64>)>(
+            s, |mut st: SimState| -> (Option<ItemCraftProps>, Vec<u64>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+                    return (.None, Vec.new<u64>())
+                }
+                let tmp: Vec<u64> = Vec.filled<u64>(want, 0u64)
+                let tm: [u64] = tmp.view_of_mut()
+                let p: Option<ItemCraftProps> = sim_item_craft_props_locked(st.crop_query, item_hash, meta_id, mut tm)
+                (p, move tmp)
+            })
+        if res.0 is .Some(p) {
+            let cnt: u64 = if p.repair_count.to_u64() < want { p.repair_count.to_u64() } else { want }
+            let rv: [u64] = res.1.view_of()
+            let i: u64 = 0u64
+            while i < cnt && i < rv.len() { repair_out[i] = rv[i]; i += 1u64 }
+        }
+        res.0
+    }
+    fn match_stonecutting(dim: i32, item_hash: u64, meta_id: u32, start: u32, mut out: [StackHandle]) -> u32 {
+        let _d: i32 = dim
+        let want: u64 = if out.len() < MATCH_STONECUTTING_MAX_OUT { out.len() } else { MATCH_STONECUTTING_MAX_OUT }
+        let res: (u32, Vec<StackHandle>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<StackHandle>)>(
+            s, |mut st: SimState| -> (u32, Vec<StackHandle>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+                    return (0u32, Vec.new<StackHandle>())
+                }
+                let tmp: Vec<StackHandle> = Vec.filled<StackHandle>(want, stack_handle_empty())
+                let tm: [StackHandle] = tmp.view_of_mut()
+                let total: u32 = sim_match_stonecutting_locked(st.crop_query, item_hash, meta_id, start, mut tm)
+                (total, move tmp)
+            })
+        let rem: u64 = if start.to_u64() < res.0.to_u64() { res.0.to_u64() - start.to_u64() } else { 0u64 }
+        let cnt: u64 = if rem < want { rem } else { want }
+        let sv: [StackHandle] = res.1.view_of()
+        let i: u64 = 0u64
+        while i < cnt && i < sv.len() { out[i] = sv[i]; i += 1u64 }
+        res.0
     }
     fn potion_id(potion_hash: u64) -> Option<str> {
         if potion_hash == 0u64 { return .None }
@@ -9892,6 +9952,21 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 i += 1u64
             }
             .None
+        })
+    }
+    fn random_tick_block(dim: i32, x: i32, y: i32, z: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            if get_block_locked(st, dim, x, y, z) == 0u32 { return false }
+            sim_record_crop_op_locked(mut st.crop_query, dim, x, y, z, 0u32, false)
+        })
+    }
+    fn apply_bonemeal_ex(dim: i32, x: i32, y: i32, z: i32, flags: u32) -> bool {
+        if (flags & (~BONEMEAL_FLAGS_MASK)) != 0u32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            if get_block_locked(st, dim, x, y, z) == 0u32 { return false }
+            sim_record_crop_op_locked(mut st.crop_query, dim, x, y, z, flags, true)
         })
     }
     fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {

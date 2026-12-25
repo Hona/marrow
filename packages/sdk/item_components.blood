@@ -983,9 +983,11 @@ priv fn sim_intern_canonical_locked(mut st: SimState, mcp1: [u8], max_bytes: u64
     let i: u64 = 0u64
     while i < keys.len() {
         let k: u32 = keys[i]
-        if st.interned_components.get_view(k) is .Some(existing) {
-            if std.bytes.eq(existing.view_of(), mcp1) {
-                return k
+        if !st.world_ops.interned_snbt.contains(k) {
+            if st.interned_components.get_view(k) is .Some(existing) {
+                if std.bytes.eq(existing.view_of(), mcp1) {
+                    return k
+                }
             }
         }
         i += 1u64
@@ -1016,6 +1018,20 @@ priv fn sim_component_merge_locked(mut st: SimState, base_meta_id: u32, overlay:
     }
     let .Some(merged) = merged_opt else {
         return META_ID_INVALID
+    }
+    if base_meta_id != META_ID_EMPTY {
+        if st.world_ops.interned_snbt.contains(base_meta_id) {
+            let id: u32 = st.world_ops.next_snbt_meta_id
+            if id >= 0x7FFF_FFFFu32 { return META_ID_INVALID }
+            let owned_snbt: str = match st.world_ops.interned_snbt.get_view(base_meta_id) {
+                .Some(sv) => sv.to_owned(),
+                .None => "",
+            }
+            st.world_ops.next_snbt_meta_id = id + 1u32
+            st.interned_components.insert(id, move merged)
+            st.world_ops.interned_snbt.insert(id, move owned_snbt)
+            return id
+        }
     }
     sim_intern_canonical_locked(mut st, merged.view_of(), COMPONENT_MAX_PATCH_BYTES)
 }

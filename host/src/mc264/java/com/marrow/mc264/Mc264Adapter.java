@@ -6841,6 +6841,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static BlockBehaviour.Properties buildBlockProperties(McntDefs.BlockDef bd, boolean emptyMsh2Collision) {
         float hardness = Float.isFinite(bd.hardness()) ? bd.hardness() : 1.5f;
         float blastRes = Float.isFinite(bd.blastRes()) && bd.blastRes() >= 0.0f ? bd.blastRes() : Math.max(0.0f, hardness);
+        if ((bd.flags() & McntDefs.BLK_EXPLOSION_IMMUNE) != 0) {
+            blastRes = Math.max(blastRes, 3_600_000.0f);
+        }
         BlockBehaviour.Properties props = BlockBehaviour.Properties.of()
             .strength(hardness, blastRes)
             .sound(resolveBlockSound(bd.sound()));
@@ -7334,6 +7337,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 registeredModItems.add(new RegisteredModItem(it, regItem));
                 registered++;
             }
+            Mc264ItemProps.resolveDeferredCraftRemainders(runtime.diagnostics());
         }
         McntDefs.EffectDef[] effects = runtime.effectDefs();
         nextEffectDefId = Math.max(nextEffectDefId, effects.length);
@@ -13472,6 +13476,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.lossyNet.onServerTickAfter(srv);
             ad.worldQuery.onServerTickAfter(srv);
             ad.xraySync.onServerTick(srv, ad.runtime);
+            Mc264CropQueryOps.drainDeferred(ad, srv);
             ad.syncServerWorldProbes();
             if (ad.runtime.isAgentEnabled()) {
                 Mc264ServerState.publish(srv, ad.runtime, ad::lookupItemStackMeta);
