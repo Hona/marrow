@@ -651,40 +651,897 @@ pub fn sim_spawn_entity_nbt_locked(mut st: SimState, dim: i32, pos: Vec3d, type_
     id
 }
 
-/// Locked `SimState` implementation of `WorldWrite.component_intern_snbt`.
-pub fn sim_component_intern_snbt_locked(mut st: SimState, base_meta_id: u32, kind: u8, snbt: str) -> u32 {
+priv struct SimSnbtEntry {
+    pub key: str
+    pub removed: bool
+    pub val: str
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_is_snbt_unquoted(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '+'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_skip_ws(raw: [u8], start: u64) -> u64 {
+    let pos: u64 = start
+    while pos < raw.len() && wo_is_ascii_ws(raw[pos]) {
+        pos += 1u64
+    }
+    pos
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_is_marrow_data_key(k: str) -> bool {
+    k == "marrow:mcp1"
+        || k == "marrow_mcp1"
+        || k == "marrow_rs_mcp1"
+        || k == "marrow_eio_mcp1"
+        || k == "marrow_lio_mcp1"
+        || k == "marrow_mek_mcp1"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_is_forbidden_entity_id(norm: str) -> bool {
+    norm == "minecraft:player"
+        || norm == "minecraft:command_block_minecart"
+        || norm == "minecraft:spawner_minecart"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_is_forbidden_block_entity_id(norm: str) -> bool {
+    norm == "minecraft:command_block"
+        || norm == "minecraft:repeating_command_block"
+        || norm == "minecraft:chain_command_block"
+        || norm == "minecraft:structure_block"
+        || norm == "minecraft:jigsaw"
+        || norm == "minecraft:test_block"
+        || norm == "minecraft:test_instance_block"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_is_id_ns_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_is_valid_component_key(key: str) -> bool {
+    let raw: [u8] = key
+    if raw.is_empty() || raw.len() > SIM_MCP1_MAX_KEY || wo_is_marrow_data_key(key) {
+        return false
+    }
+    let seen_colon: bool = false
+    let colon_pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == ':' {
+            if seen_colon || i == 0u64 || i + 1u64 == raw.len() {
+                return false
+            }
+            seen_colon = true
+            colon_pos = i
+        } else if !seen_colon {
+            if !wo_is_id_ns_byte(b) {
+                return false
+            }
+        } else if !wo_is_id_ns_byte(b) && b != '/' {
+            return false
+        }
+        i += 1u64
+    }
+    seen_colon && colon_pos > 0u64
+}
+
+priv fn wo_normalize_mc_id(raw: str) -> str {
+    if raw.contains(":") {
+        return raw.clone()
+    }
+    let out: str = "minecraft:"
+    out.push(raw)
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+        i += 1u64
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn wo_parse_snbt_atom(raw: [u8], start: u64) -> Option<(str, u64)> {
+    if start >= raw.len() {
+        return .None
+    }
+    let first: u8 = raw[start]
+    if first == '"' || first == '\'' {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = start + 1u64
+        while i < raw.len() {
+            let c: u8 = raw[i]
+            if c == first {
+                let s: str = match try std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) {
+                    .Ok(v) => move v,
+                    .Err(_) => return .None,
+                }
+                return .Some((move s, i + 1u64))
+            }
+            if c == '\\' {
+                if i + 1u64 >= raw.len() {
+                    return .None
+                }
+                let esc: u8 = raw[i + 1u64]
+                if esc == '\\' || esc == '"' || esc == '\'' {
+                    out.push_byte(esc)
+                } else if esc == 'n' {
+                    out.push_byte(0x0Au8)
+                } else if esc == 'r' {
+                    out.push_byte(0x0Du8)
+                } else if esc == 't' {
+                    out.push_byte(0x09u8)
+                } else if esc == 'b' {
+                    out.push_byte(0x08u8)
+                } else if esc == 'f' {
+                    out.push_byte(0x0Cu8)
+                } else {
+                    return .None
+                }
+                i += 2u64
+            } else {
+                out.push_byte(c)
+                i += 1u64
+            }
+        }
+        return .None
+    }
+    let end: u64 = start
+    while end < raw.len() && wo_is_snbt_unquoted(raw[end]) {
+        end += 1u64
+    }
+    if end == start {
+        return .None
+    }
+    let s: str = match try std.text.from_utf8_slice(raw[start..end]) {
+        .Ok(v) => move v,
+        .Err(_) => return .None,
+    }
+    .Some((move s, end))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_scan_snbt_value(raw: [u8], start: u64, base_depth: u32, max_depth: u32) -> Option<u64> {
+    if start >= raw.len() {
+        return .None
+    }
+    let first: u8 = raw[start]
+    if first == '"' || first == '\'' {
+        let i: u64 = start + 1u64
+        let escape: bool = false
+        while i < raw.len() {
+            let c: u8 = raw[i]
+            if escape {
+                escape = false
+            } else if c == '\\' {
+                escape = true
+            } else if c == first {
+                return .Some(i + 1u64)
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    if first == '{' || first == '[' {
+        if base_depth >= max_depth {
+            return .None
+        }
+        let expect: [u8; 33] = [0u8; 33]
+        expect[0u64] = if first == '{' { '}' } else { ']' }
+        let sp: u64 = 1u64
+        let quote: u8 = 0u8
+        let escape: bool = false
+        let i: u64 = start + 1u64
+        while i < raw.len() {
+            let c: u8 = raw[i]
+            if quote != 0u8 {
+                if escape {
+                    escape = false
+                } else if c == '\\' {
+                    escape = true
+                } else if c == quote {
+                    quote = 0u8
+                }
+            } else if c == '"' || c == '\'' {
+                quote = c
+            } else if c == '{' || c == '[' {
+                if base_depth + sp.to_u32() >= max_depth || sp >= 33u64 {
+                    return .None
+                }
+                expect[sp] = if c == '{' { '}' } else { ']' }
+                sp += 1u64
+            } else if c == '}' || c == ']' {
+                if sp == 0u64 || expect[sp - 1u64] != c {
+                    return .None
+                }
+                sp -= 1u64
+                if sp == 0u64 {
+                    return .Some(i + 1u64)
+                }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let end: u64 = start
+    while end < raw.len() && wo_is_snbt_unquoted(raw[end]) {
+        end += 1u64
+    }
+    if end == start {
+        return .None
+    }
+    .Some(end)
+}
+
+priv fn wo_parse_snbt_compound(raw: [u8], base_depth: u32, max_depth: u32) -> Option<Vec<(str, str)>> {
+    let pos: u64 = wo_skip_ws(raw, 0u64)
+    if pos >= raw.len() || raw[pos] != '{' || base_depth >= max_depth {
+        return .None
+    }
+    let inner_depth: u32 = base_depth + 1u32
+    pos = wo_skip_ws(raw, pos + 1u64)
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    if pos < raw.len() && raw[pos] == '}' {
+        if wo_skip_ws(raw, pos + 1u64) != raw.len() {
+            return .None
+        }
+        return .Some(move out)
+    }
+    while pos < raw.len() {
+        if out.len() >= SNBT_MAX_NODES.to_u64() {
+            return .None
+        }
+        let .Some((key, after_key)) = wo_parse_snbt_atom(raw, pos) else {
+            return .None
+        }
+        pos = wo_skip_ws(raw, after_key)
+        if pos >= raw.len() || raw[pos] != ':' {
+            return .None
+        }
+        pos = wo_skip_ws(raw, pos + 1u64)
+        let .Some(val_end) = wo_scan_snbt_value(raw, pos, inner_depth, max_depth) else {
+            return .None
+        }
+        let val: str = match try std.text.from_utf8_slice(raw[pos..val_end]) {
+            .Ok(v) => move v,
+            .Err(_) => return .None,
+        }
+        out.push((move key, move val))
+        pos = wo_skip_ws(raw, val_end)
+        if pos >= raw.len() {
+            return .None
+        }
+        if raw[pos] == '}' {
+            if wo_skip_ws(raw, pos + 1u64) != raw.len() {
+                return .None
+            }
+            return .Some(move out)
+        }
+        if raw[pos] != ',' {
+            return .None
+        }
+        pos = wo_skip_ws(raw, pos + 1u64)
+        if pos < raw.len() && raw[pos] == '}' {
+            if wo_skip_ws(raw, pos + 1u64) != raw.len() {
+                return .None
+            }
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+priv fn wo_upsert_snbt_entry(mut entries: Vec<SimSnbtEntry>, move item: SimSnbtEntry) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let c: i32 = wo_cmp_bytes(entries[i].key, item.key)
+        if c == 0i32 {
+            entries[i] = move item
+            return
+        }
+        if c > 0i32 {
+            break
+        }
+        i += 1u64
+    }
+    let next: Vec<SimSnbtEntry> = Vec.with_capacity<SimSnbtEntry>(entries.len() + 1u64)
+    let j: u64 = 0u64
+    while j < i {
+        next.push(SimSnbtEntry {
+            key: entries[j].key.clone(),
+            removed: entries[j].removed,
+            val: entries[j].val.clone(),
+        })
+        j += 1u64
+    }
+    next.push(move item)
+    while j < entries.len() {
+        next.push(SimSnbtEntry {
+            key: entries[j].key.clone(),
+            removed: entries[j].removed,
+            val: entries[j].val.clone(),
+        })
+        j += 1u64
+    }
+    entries = move next
+}
+
+priv fn wo_remove_snbt_entry(mut entries: Vec<SimSnbtEntry>, key: str) {
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == key {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        return
+    }
+    let next: Vec<SimSnbtEntry> = Vec.with_capacity<SimSnbtEntry>(entries.len() - 1u64)
+    let j: u64 = 0u64
+    while j < entries.len() {
+        if j != i {
+            next.push(SimSnbtEntry {
+                key: entries[j].key.clone(),
+                removed: entries[j].removed,
+                val: entries[j].val.clone(),
+            })
+        }
+        j += 1u64
+    }
+    entries = move next
+}
+
+priv fn wo_compound_id_forbidden(val: str, is_entity: bool) -> bool {
+    let raw: [u8] = val
+    if raw.is_empty() || raw[0u64] != '{' {
+        return false
+    }
+    let .Some(fields) = wo_parse_snbt_compound(raw, 1u32, SNBT_MAX_DEPTH) else {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].0 == "id" {
+            let vraw: [u8] = fields[i].1
+            if !vraw.is_empty() && vraw[0u64] != '{' && vraw[0u64] != '[' {
+                let .Some((id_str, end)) = wo_parse_snbt_atom(vraw, 0u64) else {
+                    return true
+                }
+                if end == vraw.len() && !id_str.is_empty() {
+                    let norm: str = wo_normalize_mc_id(id_str)
+                    if is_entity {
+                        if wo_is_forbidden_entity_id(norm) {
+                            return true
+                        }
+                    } else if wo_is_forbidden_block_entity_id(norm) {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn wo_parse_snbt_overlay(kind: u8, trimmed: str) -> Option<Vec<SimSnbtEntry>> {
+    if trimmed.is_empty() {
+        return .Some(Vec.new<SimSnbtEntry>())
+    }
+    let .Some(raw_entries) = wo_parse_snbt_compound(trimmed, 0u32, SNBT_MAX_DEPTH) else {
+        return .None
+    }
+    if raw_entries.is_empty() {
+        return .Some(Vec.new<SimSnbtEntry>())
+    }
+    let out: Vec<SimSnbtEntry> = Vec.new<SimSnbtEntry>()
+    if kind == SNBT_ITEM_CUSTOM_DATA {
+        let i: u64 = 0u64
+        while i < raw_entries.len() {
+            if wo_is_marrow_data_key(raw_entries[i].0) {
+                return .None
+            }
+            i += 1u64
+        }
+        out.push(SimSnbtEntry {
+            key: "minecraft:custom_data",
+            removed: false,
+            val: trimmed.clone(),
+        })
+        return .Some(move out)
+    }
+    let i: u64 = 0u64
+    while i < raw_entries.len() {
+        let raw_k: str = raw_entries[i].0.clone()
+        let val: str = raw_entries[i].1.clone()
+        let removed: bool = raw_k.starts_with("!")
+        let norm: str = if removed {
+            if raw_k.len() <= 1u64 {
+                return .None
+            }
+            let stripped: str = raw_k[1u64..raw_k.len()].clone()
+            wo_normalize_mc_id(stripped)
+        } else {
+            if raw_k.is_empty() {
+                return .None
+            }
+            wo_normalize_mc_id(raw_k)
+        }
+        if !wo_is_valid_component_key(norm) {
+            return .None
+        }
+        if removed {
+            let .Some(sub) = wo_parse_snbt_compound(val, 1u32, SNBT_MAX_DEPTH) else {
+                return .None
+            }
+            if !sub.is_empty() {
+                return .None
+            }
+        } else if norm == "minecraft:custom_data" {
+            let .Some(cd) = wo_parse_snbt_compound(val, 1u32, SNBT_MAX_DEPTH) else {
+                return .None
+            }
+            let ci: u64 = 0u64
+            while ci < cd.len() {
+                if wo_is_marrow_data_key(cd[ci].0) {
+                    return .None
+                }
+                ci += 1u64
+            }
+        } else if norm == "minecraft:block_entity_data" {
+            if wo_compound_id_forbidden(val, false) {
+                return .None
+            }
+        } else if norm == "minecraft:entity_data" {
+            if wo_compound_id_forbidden(val, true) {
+                return .None
+            }
+        }
+        wo_upsert_snbt_entry(mut out, SimSnbtEntry {
+            key: move norm,
+            removed: removed,
+            val: move val,
+        })
+        if out.len() > SIM_MCP1_MAX_ENTRIES.to_u64() {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+priv fn wo_format_snbt_entries(entries: [SimSnbtEntry]) -> str {
+    if entries.is_empty() {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte('"')
+        prim.json_escape_into(mut out, entries[i].key)
+        out.push_byte('"')
+        out.push_byte(':')
+        out.push_str(entries[i].val)
+        i += 1u64
+    }
+    out.push_byte('}')
+    match try std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) {
+        .Ok(s) => move s,
+        .Err(_) => "",
+    }
+}
+
+priv fn wo_parse_stored_snbt(stored: str) -> Option<Vec<SimSnbtEntry>> {
+    if stored.is_empty() {
+        return .Some(Vec.new<SimSnbtEntry>())
+    }
+    // Stored SNBT wraps SNBT_ITEM_CUSTOM_DATA inside one outer `minecraft:custom_data` compound.
+    let .Some(raw_entries) = wo_parse_snbt_compound(stored, 0u32, SNBT_MAX_DEPTH + 1u32) else {
+        return .None
+    }
+    let out: Vec<SimSnbtEntry> = Vec.new<SimSnbtEntry>()
+    let i: u64 = 0u64
+    while i < raw_entries.len() {
+        let norm: str = wo_normalize_mc_id(raw_entries[i].0)
+        wo_upsert_snbt_entry(mut out, SimSnbtEntry {
+            key: move norm,
+            removed: false,
+            val: raw_entries[i].1.clone(),
+        })
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_overlay_has_present_key(overlay: [SimSnbtEntry], key_bytes: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < overlay.len() {
+        if !overlay[i].removed && std.bytes.eq(overlay[i].key, key_bytes) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_overlay_touches_key(overlay: [SimSnbtEntry], key: str) -> bool {
+    let i: u64 = 0u64
+    while i < overlay.len() {
+        if overlay[i].key == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_overlay_touches_hash(overlay: [SimSnbtEntry], key_hash: u64) -> bool {
+    let i: u64 = 0u64
+    while i < overlay.len() {
+        if std.hash.xxh64(overlay[i].key, 0u64) == key_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn wo_apply_snbt_to_mcp1(base: [u8], overlay: [SimSnbtEntry], max_bytes: u64) -> Option<Vec<u8>> {
+    if !sim_mcp1_is_valid(base, COMPONENT_MAX_PATCH_BYTES) {
+        return .None
+    }
+    // Drop base MCP1 entries replaced by present SNBT keys so stale values or tombstones never leak.
+    let bc: u32 = wire.get_u32_le(base, 8u64)
+    let stripped: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len())
+    stripped.push_u32_le(SIM_MCP1_MAGIC)
+    stripped.push_u16_le(1u16)
+    stripped.push_u16_le(0u16)
+    stripped.push_u32_le(0u32)
+    let kept: u32 = 0u32
+    let pos: u64 = SIM_MCP1_HDR
+    let bi: u32 = 0u32
+    while bi < bc {
+        let kl: u64 = wire.get_u16_le(base, pos + 8u64).to_u64()
+        let pl: u64 = wire.get_u32_le(base, pos + 12u64).to_u64()
+        let el: u64 = SIM_MCP1_EHDR + kl + pl
+        let ks: [u8] = base[pos + SIM_MCP1_EHDR..pos + SIM_MCP1_EHDR + kl]
+        if !wo_overlay_has_present_key(overlay, ks) {
+            stripped.push_bytes(base[pos..pos + el])
+            kept += 1u32
+        }
+        pos += el
+        bi += 1u32
+    }
+    stripped.put_u32_le(8u64, kept)
+    let stripped_vec: Vec<u8> = std.bytes.Bytes.into_vec(move stripped)
+
+    // Encode `!key` removals as canonical MCP1 tombstones sorted by (xxh64(key), key_bytes).
+    let rem_idx: Vec<u64> = Vec.new<u64>()
+    let oi: u64 = 0u64
+    while oi < overlay.len() {
+        if overlay[oi].removed {
+            rem_idx.push(oi)
+        }
+        oi += 1u64
+    }
+    if rem_idx.is_empty() {
+        if stripped_vec.len() > max_bytes {
+            return .None
+        }
+        return .Some(move stripped_vec)
+    }
+    let si: u64 = 1u64
+    while si < rem_idx.len() {
+        let cur: u64 = rem_idx[si]
+        let cur_h: u64 = std.hash.xxh64(overlay[cur].key, 0u64)
+        let j: u64 = si
+        while j > 0u64 {
+            let prev: u64 = rem_idx[j - 1u64]
+            let prev_h: u64 = std.hash.xxh64(overlay[prev].key, 0u64)
+            if sim_mcp1_cmp_key(prev_h, overlay[prev].key, cur_h, overlay[cur].key) <= 0i32 {
+                break
+            }
+            rem_idx[j] = prev
+            j -= 1u64
+        }
+        rem_idx[j] = cur
+        si += 1u64
+    }
+    let rem: std.bytes.Bytes = std.bytes.Bytes.new()
+    rem.push_u32_le(SIM_MCP1_MAGIC)
+    rem.push_u16_le(1u16)
+    rem.push_u16_le(0u16)
+    rem.push_u32_le(rem_idx.len().to_u32())
+    let ri: u64 = 0u64
+    while ri < rem_idx.len() {
+        let kb: [u8] = overlay[rem_idx[ri]].key
+        if SIM_MCP1_EHDR + kb.len() > COMPONENT_MAX_PATCH_BYTES - rem.len() {
+            return .None
+        }
+        rem.push_u64_le(std.hash.xxh64(kb, 0u64))
+        rem.push_u16_le(kb.len().to_u16())
+        rem.push_byte(1u8)
+        rem.push_byte(0u8)
+        rem.push_u32_le(0u32)
+        rem.push_bytes(kb)
+        ri += 1u64
+    }
+    let .Some(merged) = sim_mcp1_merge(stripped_vec.view_of(), rem.view_of()) else {
+        return .None
+    }
+    if merged.len() > max_bytes {
+        return .None
+    }
+    .Some(move merged)
+}
+
+priv fn wo_strip_mcp1_keys_from_snbt(stored: str, overlay_mcp1: [u8]) -> Option<(str, u64)> {
+    let .Some(entries) = wo_parse_stored_snbt(stored) else {
+        return .None
+    }
+    let oc: u32 = wire.get_u32_le(overlay_mcp1, 8u64)
+    if oc == 0u32 {
+        let cnt: u64 = entries.len()
+        return .Some((wo_format_snbt_entries(entries.view_of()), cnt))
+    }
+    let pos: u64 = SIM_MCP1_HDR
+    let oi: u32 = 0u32
+    while oi < oc {
+        let kl: u64 = wire.get_u16_le(overlay_mcp1, pos + 8u64).to_u64()
+        let pl: u64 = wire.get_u32_le(overlay_mcp1, pos + 12u64).to_u64()
+        let ks: [u8] = overlay_mcp1[pos + SIM_MCP1_EHDR..pos + SIM_MCP1_EHDR + kl]
+        match try std.text.from_utf8_slice(ks) {
+            .Ok(kstr) => wo_remove_snbt_entry(mut entries, kstr),
+            .Err(_) => {},
+        }
+        pos += SIM_MCP1_EHDR + kl + pl
+        oi += 1u32
+    }
+    let cnt: u64 = entries.len()
+    .Some((wo_format_snbt_entries(entries.view_of()), cnt))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_find_snbt_pair_locked(st: SimState, mcp1: [u8], snbt: str) -> Option<u32> {
+    let keys: [u32] = st.world_ops.interned_snbt.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: u32 = keys[i]
+        if !st.item_comp.containers.contains(k) && !sim_has_comp_override(st, k) {
+            if st.world_ops.interned_snbt.get_view(k) is .Some(sv) {
+                if std.bytes.eq(sv, snbt) {
+                    if st.interned_components.get_view(k) is .Some(existing) {
+                        if std.bytes.eq(existing.view_of(), mcp1) {
+                            return .Some(k)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sim_intern_snbt_pair_locked(
+    mut st: SimState,
+    move merged_mcp1: Vec<u8>,
+    move merged_snbt: str,
+    max_bytes: u64,
+) -> u32 {
+    if merged_snbt.is_empty() {
+        return sim_intern_canonical_locked(mut st, merged_mcp1.view_of(), max_bytes)
+    }
+    if merged_mcp1.len() > max_bytes || merged_snbt.len() > max_bytes {
+        return META_ID_INVALID
+    }
+    if sim_find_snbt_pair_locked(st, merged_mcp1.view_of(), merged_snbt) is .Some(existing) {
+        return existing
+    }
+    let id: u32 = sim_alloc_world_ops_meta_id(mut st)
+    if id == META_ID_INVALID {
+        return META_ID_INVALID
+    }
+    st.interned_components.insert(id, move merged_mcp1)
+    st.world_ops.interned_snbt.insert(id, move merged_snbt)
+    id
+}
+
+priv fn sim_clone_item_container_locked(st: SimState, meta_id: u32) -> Option<SimItemContainer> {
+    let .Some(cv) = st.item_comp.containers.get_view(meta_id) else {
+        return .None
+    }
+    let slots: Vec<ContainerSlot> = Vec.with_capacity<ContainerSlot>(cv.slots.len())
+    let i: u64 = 0u64
+    while i < cv.slots.len() {
+        slots.push(cv.slots[i])
+        i += 1u64
+    }
+    .Some(SimItemContainer {
+        info: cv.info,
+        slots: move slots,
+        loot_table: cv.loot_table.clone(),
+    })
+}
+
+priv fn sim_component_intern_snbt_bounded_locked(
+    mut st: SimState,
+    base_meta_id: u32,
+    kind: u8,
+    snbt: str,
+    max_bytes: u64,
+) -> u32 {
     if base_meta_id == META_ID_INVALID
         || (kind != SNBT_ITEM_CUSTOM_DATA && kind != SNBT_ITEM_COMPONENTS)
-        || !snbt_lexical_bounds_ok(snbt) {
+        || !snbt_lexical_bounds_ok(snbt)
+    {
         return META_ID_INVALID
     }
     let trimmed: str = snbt.trim().clone()
-    if trimmed.is_empty() || trimmed == "{}" {
+    let .Some(overlay) = wo_parse_snbt_overlay(kind, trimmed) else {
+        return META_ID_INVALID
+    }
+    if overlay.is_empty() {
         return base_meta_id
     }
-    if trimmed.contains("marrow:mcp1") {
-        return META_ID_INVALID
-    }
-    let id: u32 = st.world_ops.next_snbt_meta_id
-    if id >= 0x7FFF_FFFFu32 {
-        return META_ID_INVALID
-    }
-    st.world_ops.next_snbt_meta_id = id + 1u32
-    let base_copy: Vec<u8> = if base_meta_id != META_ID_EMPTY {
+    let had_mcp1: bool = false
+    let base_mcp1: Vec<u8> = if base_meta_id == META_ID_EMPTY {
+        let emp: [u8; 12] = empty_mcp1_patch()
+        copy_slice_to_vec(emp)
+    } else {
         match st.interned_components.get_view(base_meta_id) {
-            .Some(b) => copy_slice_to_vec(b.view_of()),
+            .Some(b) => {
+                if !sim_mcp1_is_valid(b.view_of(), COMPONENT_MAX_PATCH_BYTES) {
+                    return META_ID_INVALID
+                }
+                had_mcp1 = true
+                copy_slice_to_vec(b.view_of())
+            },
             .None => {
                 let emp: [u8; 12] = empty_mcp1_patch()
                 copy_slice_to_vec(emp)
             },
         }
-    } else {
-        let emp: [u8; 12] = empty_mcp1_patch()
-        copy_slice_to_vec(emp)
     }
-    st.interned_components.insert(id, move base_copy)
-    st.world_ops.interned_snbt.insert(id, move trimmed)
+    let base_snbt_opt: Option<str> = if base_meta_id == META_ID_EMPTY {
+        .None
+    } else {
+        match st.world_ops.interned_snbt.get_view(base_meta_id) {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        }
+    }
+    let had_cont: bool = base_meta_id != META_ID_EMPTY && st.item_comp.containers.contains(base_meta_id)
+    let orig_overrides: u64 = if base_meta_id == META_ID_EMPTY {
+        0u64
+    } else {
+        sim_count_comp_overrides(st, base_meta_id)
+    }
+    if base_meta_id != META_ID_EMPTY && !had_mcp1 && base_snbt_opt.is_none() && !had_cont && orig_overrides == 0u64 {
+        return META_ID_INVALID
+    }
+    let .Some(merged_mcp1) = wo_apply_snbt_to_mcp1(base_mcp1.view_of(), overlay.view_of(), max_bytes) else {
+        return META_ID_INVALID
+    }
+    let snbt_entries: Vec<SimSnbtEntry> = match base_snbt_opt {
+        .Some(bs) => {
+            let .Some(parsed) = wo_parse_stored_snbt(bs) else {
+                return META_ID_INVALID
+            }
+            move parsed
+        },
+        .None => Vec.new<SimSnbtEntry>(),
+    }
+    let oi: u64 = 0u64
+    while oi < overlay.len() {
+        if overlay[oi].removed {
+            wo_remove_snbt_entry(mut snbt_entries, overlay[oi].key)
+        } else {
+            wo_upsert_snbt_entry(mut snbt_entries, SimSnbtEntry {
+                key: overlay[oi].key.clone(),
+                removed: false,
+                val: overlay[oi].val.clone(),
+            })
+        }
+        oi += 1u64
+    }
+    let mcp1_count: u64 = wire.get_u32_le(merged_mcp1.view_of(), 8u64).to_u64()
+    if mcp1_count + snbt_entries.len() > SIM_MCP1_MAX_ENTRIES.to_u64() {
+        return META_ID_INVALID
+    }
+    let merged_snbt: str = wo_format_snbt_entries(snbt_entries.view_of())
+    if merged_snbt.len() > max_bytes {
+        return META_ID_INVALID
+    }
+    let keep_cont: bool = had_cont && !wo_overlay_touches_key(overlay.view_of(), "minecraft:container")
+    let kept_overrides: Vec<(u64, Vec<u8>)> = Vec.new<(u64, Vec<u8>)>()
+    if orig_overrides > 0u64 {
+        let ci: u64 = 0u64
+        while ci < st.item_comp.comp_overrides.len() {
+            if st.item_comp.comp_overrides[ci].meta_id == base_meta_id {
+                let ch: u64 = st.item_comp.comp_overrides[ci].component_hash
+                if !wo_overlay_touches_hash(overlay.view_of(), ch) {
+                    kept_overrides.push((ch, copy_slice_to_vec(st.item_comp.comp_overrides[ci].bytes.view_of())))
+                }
+            }
+            ci += 1u64
+        }
+    }
+    if !keep_cont && kept_overrides.is_empty() {
+        return sim_intern_snbt_pair_locked(mut st, move merged_mcp1, move merged_snbt, max_bytes)
+    }
+    let same_snbt: bool = match st.world_ops.interned_snbt.get_view(base_meta_id) {
+        .Some(sv) => std.bytes.eq(sv, merged_snbt),
+        .None => merged_snbt.is_empty(),
+    }
+    if had_mcp1
+        && keep_cont == had_cont
+        && kept_overrides.len() == orig_overrides
+        && same_snbt
+        && std.bytes.eq(base_mcp1.view_of(), merged_mcp1.view_of())
+    {
+        return base_meta_id
+    }
+    let cloned_cont: Option<SimItemContainer> = if keep_cont {
+        sim_clone_item_container_locked(st, base_meta_id)
+    } else {
+        .None
+    }
+    let id: u32 = sim_alloc_world_ops_meta_id(mut st)
+    if id == META_ID_INVALID {
+        return META_ID_INVALID
+    }
+    st.interned_components.insert(id, move merged_mcp1)
+    if !merged_snbt.is_empty() {
+        st.world_ops.interned_snbt.insert(id, move merged_snbt)
+    }
+    if cloned_cont is .Some(cc) {
+        st.item_comp.containers.insert(id, move cc)
+    }
+    let ki: u64 = 0u64
+    while ki < kept_overrides.len() {
+        st.item_comp.comp_overrides.push(SimComponentOverride {
+            meta_id: id,
+            component_hash: kept_overrides[ki].0,
+            bytes: copy_slice_to_vec(kept_overrides[ki].1.view_of()),
+        })
+        ki += 1u64
+    }
     id
+}
+
+/// Locked `SimState` implementation of `WorldWrite.component_intern_snbt`.
+pub fn sim_component_intern_snbt_locked(mut st: SimState, base_meta_id: u32, kind: u8, snbt: str) -> u32 {
+    sim_component_intern_snbt_bounded_locked(mut st, base_meta_id, kind, snbt, COMPONENT_MAX_PATCH_BYTES)
 }
 
 /// Locked `SimState` implementation of `WorldWrite.item_set_runtime_props`.

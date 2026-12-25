@@ -265,3 +265,324 @@ test "world_ops zero-alloc codecs, SNBT depth bounds, and SimHost round-trips" {
         }
     }
 }
+
+priv fn wo_make_single_mcp1(key: str, payload: [u8]) -> Vec<u8> {
+    let kb: [u8] = key
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + 16u64 + kb.len() + payload.len())
+    out.push_u32_le(0x3150_434Du32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(1u32)
+    out.push_u64_le(std.hash.xxh64(kb, 0u64))
+    out.push_u16_le(kb.len().to_u16())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(kb)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "component_intern_snbt preserves base MCP1 entries and matches live parity" {
+    let sim = sim_new()
+    defer sim_close(move sim)
+
+    let h_pages: u64 = std.hash.xxh64("marrow:page_count", 0u64)
+    let h_tag: u64 = std.hash.xxh64("exposure:album_id", 0u64)
+    let h_name: u64 = std.hash.xxh64("minecraft:custom_name", 0u64)
+    let h_cd: u64 = std.hash.xxh64("minecraft:custom_data", 0u64)
+    let h_lore: u64 = std.hash.xxh64("minecraft:lore", 0u64)
+    let h_ovr: u64 = std.hash.xxh64("exposure:signed", 0u64)
+
+    let p_pages3: Vec<u8> = wo_make_single_mcp1("marrow:page_count", [3u8, 0u8])
+    let p_pages4: Vec<u8> = wo_make_single_mcp1("marrow:page_count", [4u8, 0u8])
+    let p_tag: Vec<u8> = wo_make_single_mcp1("exposure:album_id", [0xAAu8, 0xBBu8, 0xCCu8])
+    let p_name_old: Vec<u8> = wo_make_single_mcp1("minecraft:custom_name", "Old")
+    let p_name_v3: Vec<u8> = wo_make_single_mcp1("minecraft:custom_name", "V3")
+    let p_cd_old: Vec<u8> = wo_make_single_mcp1("minecraft:custom_data", [0x0Au8, 0u8, 0u8, 0u8])
+    let p_lore: Vec<u8> = wo_make_single_mcp1("minecraft:lore", [0u8])
+
+    // Seed 0x7000_0001 directly to verify synthetic SNBT ID allocation skips occupied IDs.
+    sim_set_component_bytes(sim, 0x7000_0001u32, 0u64, p_tag.view_of())
+    // Seed a malformed MCP1 blob to verify fail-closed validation.
+    sim_set_component_bytes(sim, 77u32, 0u64, [1u8, 2u8, 3u8])
+    // Seed a single-component override without an interned_components entry.
+    sim_set_component_bytes(sim, 88u32, h_ovr, [1u8])
+    sim_set_component_bytes(sim, 88u32, h_name, "Seeded")
+
+    let deep32: str = ""
+    for _ in 0u32..31u32 { deep32.push("{a:") }
+    deep32.push("{}")
+    for _ in 0u32..31u32 { deep32.push("}") }
+
+    let saved_snbt_id: u32 = 0u32
+    provide { SimHost(sim) } {
+        let buf: [u8; 256] = [0u8; 256]
+
+        // Issue #851 repro: component_merge followed by component_intern_snbt preserves base MCP1.
+        let m1: u32 = WorldWrite.component_merge(0u32, p_pages3.view_of())
+        assert m1 != META_ID_EMPTY && m1 != META_ID_INVALID
+        let m2: u32 = WorldWrite.component_intern_snbt(
+            m1,
+            SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:custom_model_data\":{floats:[0.0f]}}",
+        )
+        assert m2 != META_ID_EMPTY && m2 != META_ID_INVALID && m2 != m1 && m2 != 0x7000_0001u32
+        assert WorldRead.component_read(m2, h_pages, mut buf) == 2i64
+        assert buf[0u64] == 3u8 && buf[1u64] == 0u8
+        // Pre-seeded 0x7000_0001 was not overwritten.
+        assert WorldRead.component_read(0x7000_0001u32, h_tag, mut buf) == 3i64
+        assert buf[0u64] == 0xAAu8 && buf[2u64] == 0xCCu8
+
+        // Full MCP1 blob remains canonical and identical to m1 when SNBT touches a disjoint key.
+        let full_n: i64 = WorldRead.component_read(m2, 0u64, mut buf)
+        assert full_n == p_pages3.len().to_i64()
+        assert sim_mcp1_is_valid(buf[0u64..full_n.to_u64()], COMPONENT_MAX_PATCH_BYTES)
+
+        // Deduplication and canonical key-order / implicit minecraft: normalization.
+        let m2_dup: u32 = WorldWrite.component_intern_snbt(
+            m1,
+            SNBT_ITEM_COMPONENTS,
+            "  { custom_model_data : {floats:[0.0f]} }  ",
+        )
+        assert m2_dup == m2
+        assert WorldWrite.component_merge(m2, empty_mcp1_patch()) == m2
+
+        let ord_a: u32 = WorldWrite.component_intern_snbt(
+            m1,
+            SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:dyed_color\":255,\"minecraft:custom_model_data\":{floats:[0.0f]}}",
+        )
+        let ord_b: u32 = WorldWrite.component_intern_snbt(
+            m1,
+            SNBT_ITEM_COMPONENTS,
+            "{custom_model_data:{floats:[0.0f]},dyed_color:255}",
+        )
+        assert ord_a == ord_b && ord_a != m2
+
+        // Chaining multiple component_intern_snbt calls preserves base MCP1 and earlier SNBT keys.
+        let m3: u32 = WorldWrite.component_intern_snbt(m2, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":255}")
+        assert m3 == ord_a
+        let m4: u32 = WorldWrite.component_intern_snbt(
+            m3,
+            SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:custom_model_data\":{floats:[1.0f]}}",
+        )
+        assert m4 != m3 && m4 != META_ID_INVALID
+        let m4_direct: u32 = WorldWrite.component_intern_snbt(
+            m1,
+            SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:custom_model_data\":{floats:[1.0f]},\"minecraft:dyed_color\":255}",
+        )
+        assert m4 == m4_direct
+        assert WorldRead.component_read(m4, h_pages, mut buf) == 2i64
+        assert buf[0u64] == 3u8
+
+        // Subsequent component_merge updates/adds MCP1 entries without dropping SNBT or mutating m4.
+        let m5: u32 = WorldWrite.component_merge(m4, p_pages4.view_of())
+        let m6: u32 = WorldWrite.component_merge(m5, p_tag.view_of())
+        assert m5 != META_ID_INVALID && m6 != META_ID_INVALID && m5 != m4
+        assert WorldRead.component_read(m6, h_pages, mut buf) == 2i64 && buf[0u64] == 4u8
+        assert WorldRead.component_read(m6, h_tag, mut buf) == 3i64 && buf[1u64] == 0xBBu8
+        assert WorldRead.component_read(m4, h_pages, mut buf) == 2i64 && buf[0u64] == 3u8
+        let m6_snbt_kept: u32 = WorldWrite.component_intern_snbt(
+            m6,
+            SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:dyed_color\":255}",
+        )
+        assert m6_snbt_kept == m6
+
+        // base_meta_id == 0: SNBT_ITEM_CUSTOM_DATA matches SNBT_ITEM_COMPONENTS custom_data and replaces prior custom_data.
+        let cd1: u32 = WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, "{a:1}")
+        let cd1_cmp: u32 = WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:custom_data\":{a:1}}")
+        assert cd1 != META_ID_EMPTY && cd1 != META_ID_INVALID && cd1 == cd1_cmp
+        assert WorldRead.component_read(cd1, 0u64, mut buf) == 12i64
+        let cd2: u32 = WorldWrite.component_intern_snbt(cd1, SNBT_ITEM_CUSTOM_DATA, "{b:2}")
+        let cd2_fresh: u32 = WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, "{b:2}")
+        assert cd2 == cd2_fresh && cd2 != cd1
+        let cd_merged: u32 = WorldWrite.component_merge(cd2, p_pages3.view_of())
+        assert cd_merged != META_ID_INVALID && WorldRead.component_read(cd_merged, h_pages, mut buf) == 2i64
+
+        // Overriding an existing MCP1 key via SNBT drops the stale MCP1 value while keeping siblings.
+        let with_name: u32 = WorldWrite.component_merge(m1, p_name_old.view_of())
+        let with_name_cd: u32 = WorldWrite.component_merge(with_name, p_cd_old.view_of())
+        let ov_name: u32 = WorldWrite.component_intern_snbt(
+            with_name,
+            SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:custom_name\":\"New\"}",
+        )
+        let ov_name_fresh: u32 = WorldWrite.component_intern_snbt(
+            m1,
+            SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:custom_name\":\"New\"}",
+        )
+        assert ov_name == ov_name_fresh
+        assert WorldRead.component_read(ov_name, h_name, mut buf) == COMPONENT_READ_ERR_NOT_FOUND
+        assert WorldRead.component_read(ov_name, h_pages, mut buf) == 2i64 && buf[0u64] == 3u8
+        let ov_cd: u32 = WorldWrite.component_intern_snbt(with_name_cd, SNBT_ITEM_CUSTOM_DATA, "{tier:5}")
+        assert WorldRead.component_read(ov_cd, h_cd, mut buf) == COMPONENT_READ_ERR_NOT_FOUND
+        assert WorldRead.component_read(ov_cd, h_name, mut buf) == 3i64
+        assert WorldRead.component_read(ov_cd, h_pages, mut buf) == 2i64
+
+        // Overriding an SNBT key via component_merge drops the superseded SNBT entry and dedups with pure MCP1.
+        let back_mcp1: u32 = WorldWrite.component_merge(ov_name, p_name_v3.view_of())
+        let pure_mcp1: u32 = WorldWrite.component_merge(m1, p_name_v3.view_of())
+        assert back_mcp1 == pure_mcp1
+        assert WorldRead.component_read(back_mcp1, h_name, mut buf) == 2i64
+        assert std.bytes.eq(buf[0u64..2u64], "V3")
+
+        // Removal (`!key:{}`) emits canonical MCP1 tombstones, preserves untouched entries, and can be re-set.
+        let with_name_lore: u32 = WorldWrite.component_merge(with_name, p_lore.view_of())
+        let rem_id: u32 = WorldWrite.component_intern_snbt(
+            with_name_lore,
+            SNBT_ITEM_COMPONENTS,
+            "{\"!minecraft:custom_name\":{},\"!lore\":{  }}",
+        )
+        assert rem_id != META_ID_EMPTY && rem_id != META_ID_INVALID
+        assert WorldRead.component_read(rem_id, h_name, mut buf) == COMPONENT_READ_ERR_NOT_FOUND
+        assert WorldRead.component_read(rem_id, h_lore, mut buf) == COMPONENT_READ_ERR_NOT_FOUND
+        assert WorldRead.component_read(rem_id, h_pages, mut buf) == 2i64 && buf[0u64] == 3u8
+        let rem_n: i64 = WorldRead.component_read(rem_id, 0u64, mut buf)
+        assert rem_n > 12i64 && sim_mcp1_is_valid(buf[0u64..rem_n.to_u64()], COMPONENT_MAX_PATCH_BYTES)
+        assert wire.get_u32_le(buf, 8u64) == 3u32
+        let rem_only: u32 = WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{\"!minecraft:custom_name\":{}}")
+        assert rem_only != META_ID_EMPTY && rem_only != META_ID_INVALID
+        let reset_after_rem: u32 = WorldWrite.component_intern_snbt(
+            rem_only,
+            SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:custom_name\":\"New\"}",
+        )
+        assert reset_after_rem == WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:custom_name\":\"New\"}")
+        let rem_snbt: u32 = WorldWrite.component_intern_snbt(m2, SNBT_ITEM_COMPONENTS, "{\"!custom_model_data\":{}}")
+        let rem_snbt_direct: u32 = WorldWrite.component_intern_snbt(m1, SNBT_ITEM_COMPONENTS, "{\"!minecraft:custom_model_data\":{}}")
+        assert rem_snbt == rem_snbt_direct
+        assert WorldRead.component_read(rem_snbt, h_pages, mut buf) == 2i64
+
+        // Empty and whitespace-only SNBT returns base_meta_id (matching live Mc264WorldOps.internSnbt).
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "") == 0u32
+        assert WorldWrite.component_intern_snbt(m1, SNBT_ITEM_COMPONENTS, "   ") == m1
+        assert WorldWrite.component_intern_snbt(m1, SNBT_ITEM_COMPONENTS, " { \t\n } ") == m1
+        assert WorldWrite.component_intern_snbt(0x1234_5678u32, SNBT_ITEM_CUSTOM_DATA, "{}") == 0x1234_5678u32
+        assert WorldWrite.component_intern_snbt(META_ID_INVALID, SNBT_ITEM_CUSTOM_DATA, "{}") == META_ID_INVALID
+
+        // Unknown, invalid, and malformed-MCP1 base_meta_id fail closed without burning IDs.
+        assert WorldWrite.component_intern(0x8000_0055u32, [0x4Du8, 0x43u8, 0x50u8, 0x31u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8])
+        let next_before: u32 = std.sync.Shared.with_mutex<SimState, u32>(sim, |mut st: SimState| -> u32 {
+            st.world_ops.next_snbt_meta_id
+        })
+        assert WorldWrite.component_intern_snbt(META_ID_INVALID, SNBT_ITEM_CUSTOM_DATA, "{k:1}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0x1234_5678u32, SNBT_ITEM_CUSTOM_DATA, "{k:1}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(9999u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":1}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(77u32, SNBT_ITEM_CUSTOM_DATA, "{k:1}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0x8000_0055u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":1}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0u32, 2u8, "{k:1}") == META_ID_INVALID
+
+        // Malformed SNBT and invalid component keys fail closed.
+        let bad_snbt: [str; 10] = [
+            "{foo:}", "{foo}", "{}{}", "{a:1}{b:2}", "{a:[1}",
+            "{a:{1]}", "{,}", "{a:1,,b:2}", "{a:1 b:2}", "{:1}",
+        ]
+        for bs in bad_snbt {
+            assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, bs) == META_ID_INVALID
+        }
+        let bad_comp: [str; 7] = [
+            "{\"!\":{}}",
+            "{\"!minecraft:custom_name\":1}",
+            "{\"!minecraft:custom_name\":{a:1}}",
+            "{\"BAD\":1}",
+            "{\":x\":1}",
+            "{\"a:\":1}",
+            "{\"a:b:c\":1}",
+        ]
+        for bc in bad_comp {
+            assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, bc) == META_ID_INVALID
+        }
+
+        // Reserved Marrow wrapper keys and forbidden BE/entity IDs fail closed.
+        let reserved: [str; 6] = [
+            "{\"marrow:mcp1\":1}",
+            "{marrow_mcp1:1}",
+            "{marrow_rs_mcp1:1}",
+            "{marrow_eio_mcp1:1}",
+            "{marrow_lio_mcp1:1}",
+            "{marrow_mek_mcp1:1}",
+        ]
+        for rk in reserved {
+            assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, rk) == META_ID_INVALID
+        }
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:custom_data\":{\"marrow:mcp1\":1}}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{custom_data:{marrow_mcp1:1}}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:custom_data\":123}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:block_entity_data\":{id:\"minecraft:command_block\"}}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{block_entity_data:{id:jigsaw}}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:entity_data\":{id:\"player\"}}") == META_ID_INVALID
+        let next_after: u32 = std.sync.Shared.with_mutex<SimState, u32>(sim, |mut st: SimState| -> u32 {
+            st.world_ops.next_snbt_meta_id
+        })
+        assert next_after == next_before
+
+        // Non-reserved custom_data key, trailing comma, typed array, and allowed entity_data succeed.
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:custom_data\":{marrow_other_mcp1:\"ok\",}}") != META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, "{arr:[I;1,2],s:'hi'}") != META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:entity_data\":{id:\"minecraft:pig\"}}") != META_ID_INVALID
+
+        // Depth-32 SNBT_ITEM_CUSTOM_DATA remains chainable after wrapping in stored SNBT.
+        let d1: u32 = WorldWrite.component_intern_snbt(m1, SNBT_ITEM_CUSTOM_DATA, deep32)
+        assert d1 != META_ID_INVALID
+        let d2: u32 = WorldWrite.component_intern_snbt(d1, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":7}")
+        assert d2 != META_ID_INVALID && WorldRead.component_read(d2, h_pages, mut buf) == 2i64
+
+        // Container snapshot and single-component overrides survive unrelated SNBT and drop when touched.
+        let cs: ContainerSlot = container_slot_empty()
+        cs.slot = 0u16
+        cs.count = 4u32
+        cs.item_hash = std.hash.xxh64("minecraft:diamond", 0u64)
+        let cm: u32 = WorldWrite.component_set_container(m1, [cs])
+        let cm_snbt: u32 = WorldWrite.component_intern_snbt(cm, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":9}")
+        assert cm_snbt != META_ID_INVALID && cm_snbt != cm
+        assert WorldRead.component_read(cm_snbt, h_pages, mut buf) == 2i64
+        assert WorldRead.item_container_info(cm_snbt) is .Some(ci) && ci.non_empty_count == 1u32
+        assert WorldWrite.component_intern_snbt(cm_snbt, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":9}") == cm_snbt
+        let cm_merged: u32 = WorldWrite.component_merge(cm_snbt, p_pages4.view_of())
+        assert WorldRead.item_container_info(cm_merged) is .Some(ci2) && ci2.non_empty_count == 1u32
+        assert WorldRead.component_read(cm_merged, h_pages, mut buf) == 2i64 && buf[0u64] == 4u8
+        let cm_no_cont: u32 = WorldWrite.component_intern_snbt(cm_snbt, SNBT_ITEM_COMPONENTS, "{\"!minecraft:container\":{}}")
+        assert cm_no_cont != META_ID_INVALID && WorldRead.item_container_info(cm_no_cont) is .None
+        assert WorldRead.component_read(cm_no_cont, h_pages, mut buf) == 2i64
+
+        let ovr_id: u32 = WorldWrite.component_intern_snbt(88u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:custom_name\":\"Replaced\"}")
+        assert ovr_id != META_ID_INVALID
+        assert WorldRead.component_read(ovr_id, h_ovr, mut buf) == 1i64 && buf[0u64] == 1u8
+        assert WorldRead.component_read(ovr_id, h_name, mut buf) == COMPONENT_READ_ERR_NOT_FOUND
+
+        // Client intern preserves base MCP1 and enforces CLIENT_COMPONENT_INTERN_MAX_BYTES (256 KiB).
+        let cl_ok: u32 = Ui.component_intern_snbt_client(m1, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":12}")
+        assert cl_ok != META_ID_INVALID && WorldRead.component_read(cl_ok, h_pages, mut buf) == 2i64
+        let big_payload: Vec<u8> = Vec.filled<u8>(CLIENT_COMPONENT_INTERN_MAX_BYTES, 0x5Au8)
+        let big_patch: Vec<u8> = wo_make_single_mcp1("exposure:raw_blob", big_payload.view_of())
+        let big_id: u32 = WorldWrite.component_merge(0u32, big_patch.view_of())
+        assert big_id != META_ID_INVALID
+        assert Ui.component_intern_snbt_client(big_id, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":12}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(big_id, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":12}") != META_ID_INVALID
+
+        saved_snbt_id = m2
+    }
+
+    // WorldWrite capability denial fails closed.
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE
+    })
+    provide { SimHost(sim) } {
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, "{k:1}") == META_ID_INVALID
+        assert Ui.component_intern_snbt_client(0u32, SNBT_ITEM_CUSTOM_DATA, "{k:1}") == META_ID_INVALID
+    }
+
+    // sim_clear_interned_components also clears interned_snbt so cleared IDs fail closed.
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+    sim_clear_interned_components(sim)
+    provide { SimHost(sim) } {
+        assert WorldWrite.component_intern_snbt(saved_snbt_id, SNBT_ITEM_CUSTOM_DATA, "{k:1}") == META_ID_INVALID
+    }
+}
