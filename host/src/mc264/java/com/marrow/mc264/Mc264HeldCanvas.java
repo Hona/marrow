@@ -576,8 +576,18 @@ public final class Mc264HeldCanvas {
         }
         EditBox box = acc.marrow$getNameBox();
         if (box != null) {
-            box.setMaxLength(Mc264ItemDisplay.maxAnvilNameLen(stack));
+            int maxLen = Mc264ItemDisplay.maxAnvilNameLen(stack);
+            if (shouldResetAnvilCursor(box.getValue().length(), maxLen)) {
+                // EditBox.setMaxLength truncates value and calls updateTextPosition() without
+                // clamping displayPos; reset cursor and scroll offset first (#849).
+                box.moveCursorToStart(false);
+            }
+            box.setMaxLength(maxLen);
         }
+    }
+
+    static boolean shouldResetAnvilCursor(int currentLen, int maxLen) {
+        return currentLen > maxLen;
     }
 
     // ---- TextureManager pool helpers ----
