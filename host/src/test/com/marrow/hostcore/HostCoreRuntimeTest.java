@@ -98,6 +98,7 @@ public final class HostCoreRuntimeTest {
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testIssue342ShaderZipErrorDiagnostics(tmp);
             testIssue354ModLogsAndHostWarnOutput(tmp);
+            testIssue470ChunkMirrorMaxSectionsAndOverflow(tmp);
             testChunkGenEntityTickAndWorldSeed(tmp);
             testSurvivalBlockInteractAndSaveLifecycle(tmp);
             testComponentSerializerBindingAndEpoch(tmp);
@@ -6442,6 +6443,215 @@ public final class HostCoreRuntimeTest {
         }
 
         checkEq(0x85489C13272F9C82L, HostAbi.ABI_SCHEMA_HASH, "i342: ABI_SCHEMA_HASH preserved");
+    }
+
+    private static void testIssue470ChunkMirrorMaxSectionsAndOverflow(Path tmp) throws Exception {
+        Path dir = Files.createDirectories(tmp.resolve("i470"));
+        String prevProp = System.getProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS);
+        java.io.PrintStream origErr = System.err;
+        try {
+            System.clearProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS);
+
+            // 1. Defaults: 131,072 on client, 524,288 on dedicated server, forwarded before backend.init().
+            for (boolean isServer : new boolean[] { false, true }) {
+                int expected = isServer
+                    ? ChunkIngestQueue.DEFAULT_SERVER_MAX_MIRROR_SECTIONS
+                    : ChunkIngestQueue.DEFAULT_MAX_MIRROR_SECTIONS;
+                MockBackend b = new MockBackend();
+                final String[] seenAtInit = new String[1];
+                b.onInit = () -> seenAtInit[0] = b.configs.get(HostCoreRuntime.CFG_CHUNK_MIRROR_MAX_SECTIONS);
+                HostCoreRuntime rt = new HostCoreRuntime(
+                    b, dir.resolve(isServer ? "def-srv" : "def-cli"), HostAbi.MC_26_4_1, true, false, isServer);
+                try {
+                    checkEq(expected, rt.chunkMirrorMaxSections(), "i470: default cap server=" + isServer);
+                    check(rt.init(0L), "i470: init succeeds server=" + isServer);
+                    checkEq(Integer.toString(expected), seenAtInit[0],
+                        "i470: default forwarded before backend.init server=" + isServer);
+                    checkEq(0, countDiag(rt.diagnostics(), "IGNORED_PROPERTY"), "i470: no IGNORED_PROPERTY");
+                } finally {
+                    rt.shutdown();
+                }
+            }
+
+            // 2. -Dmarrow.chunk_mirror.max_sections forwarded before backend.init() without forwardSystemProperties().
+            System.setProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS, " 262144 ");
+            MockBackend bSys = new MockBackend();
+            final String[] seenSys = new String[1];
+            bSys.onInit = () -> seenSys[0] = bSys.configs.get(HostCoreRuntime.CFG_CHUNK_MIRROR_MAX_SECTIONS);
+            HostCoreRuntime rtSys = new HostCoreRuntime(
+                bSys, dir.resolve("sys-prop"), HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rtSys.init(0L), "i470: sys-prop init succeeds");
+                checkEq(262_144, rtSys.chunkMirrorMaxSections(), "i470: sys-prop updates runtime budget");
+                checkEq("262144", seenSys[0], "i470: sys-prop forwarded before backend.init");
+                checkEq(0, countDiag(rtSys.diagnostics(), "IGNORED_PROPERTY"), "i470: sys-prop no IGNORED_PROPERTY");
+            } finally {
+                rtSys.shutdown();
+            }
+
+            // 3. Explicit forwardSystemProperties(props) wins over System.getProperty and accepts exact bounds.
+            String[][] valids = new String[][] {
+                { "1024", "1024" },
+                { " 300000 ", "300000" },
+                { "2097152", "2097152" }
+            };
+            for (int i = 0; i < valids.length; i++) {
+                MockBackend b = new MockBackend();
+                final String[] seen = new String[1];
+                b.onInit = () -> seen[0] = b.configs.get(HostCoreRuntime.CFG_CHUNK_MIRROR_MAX_SECTIONS);
+                HostCoreRuntime rt = new HostCoreRuntime(
+                    b, dir.resolve("valid-" + i), HostAbi.MC_26_4_1, true, false, true);
+                try {
+                    java.util.Properties p = new java.util.Properties();
+                    p.setProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS, valids[i][0]);
+                    rt.forwardSystemProperties(p);
+                    checkEq(valids[i][1], b.configs.get(HostCoreRuntime.CFG_CHUNK_MIRROR_MAX_SECTIONS),
+                        "i470: forwarded valid " + valids[i][0]);
+                    checkEq(Integer.parseInt(valids[i][1]), rt.chunkMirrorMaxSections(),
+                        "i470: runtime budget matches " + valids[i][0]);
+                    check(rt.init(0L), "i470: valid init " + i);
+                    checkEq(valids[i][1], seen[0], "i470: explicit value preserved across init " + i);
+                    checkEq(0, countDiag(rt.diagnostics(), "IGNORED_PROPERTY"), "i470: valid no IGNORED_PROPERTY");
+                    checkEq(0, countDiag(rt.diagnostics(), "CONFIG_BAD_CHUNK_MIRROR_MAX_SECTIONS"),
+                        "i470: valid no CONFIG_BAD_CHUNK_MIRROR_MAX_SECTIONS");
+                } finally {
+                    rt.shutdown();
+                }
+            }
+            System.clearProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS);
+
+            // 4. Invalid and out-of-range values are rejected once (no IGNORED_PROPERTY, default forwarded on init).
+            String[] bads = new String[] {
+                "", "   ", "-1", "+1024", "0", "1023", "2097153", "999999999999", "abc", "2048a"
+            };
+            for (int i = 0; i < bads.length; i++) {
+                System.setProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS, bads[i]);
+                MockBackend b = new MockBackend();
+                final String[] seen = new String[1];
+                b.onInit = () -> seen[0] = b.configs.get(HostCoreRuntime.CFG_CHUNK_MIRROR_MAX_SECTIONS);
+                HostCoreRuntime rt = new HostCoreRuntime(
+                    b, dir.resolve("bad-" + i), HostAbi.MC_26_4_1, true, false, true);
+                ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+                System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+                try {
+                    java.util.Properties p = new java.util.Properties();
+                    p.setProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS, bads[i]);
+                    rt.forwardSystemProperties(p);
+                    check(!b.configs.containsKey(HostCoreRuntime.CFG_CHUNK_MIRROR_MAX_SECTIONS),
+                        "i470: invalid value not forwarded: " + bads[i]);
+                    checkEq(ChunkIngestQueue.DEFAULT_SERVER_MAX_MIRROR_SECTIONS, rt.chunkMirrorMaxSections(),
+                        "i470: default kept on invalid: " + bads[i]);
+                    check(rt.init(0L), "i470: init still succeeds after invalid " + i);
+                    checkEq("524288", seen[0], "i470: default forwarded on init after invalid " + i);
+                } finally {
+                    System.setErr(origErr);
+                    rt.shutdown();
+                    System.clearProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS);
+                }
+                String errText = errBuf.toString(StandardCharsets.UTF_8);
+                checkEq(1, countDiag(rt.diagnostics(), "CONFIG_BAD_CHUNK_MIRROR_MAX_SECTIONS"),
+                    "i470: single CONFIG_BAD_CHUNK_MIRROR_MAX_SECTIONS for " + bads[i]);
+                checkEq(1, countOccurrences(errText, "CONFIG_BAD_CHUNK_MIRROR_MAX_SECTIONS"),
+                    "i470: single stderr line for " + bads[i] + ": " + errText);
+                checkEq(0, countDiag(rt.diagnostics(), "IGNORED_PROPERTY"),
+                    "i470: no IGNORED_PROPERTY for invalid " + bads[i]);
+            }
+
+            // 5. Typo in marrow.chunk_mirror.* emits IGNORED_PROPERTY and is not forwarded.
+            MockBackend bTypo = new MockBackend();
+            HostCoreRuntime rtTypo = new HostCoreRuntime(
+                bTypo, dir.resolve("typo"), HostAbi.MC_26_4_1, true, false, false);
+            ByteArrayOutputStream typoErr = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(typoErr, true, StandardCharsets.UTF_8));
+            try {
+                java.util.Properties p = new java.util.Properties();
+                p.setProperty("marrow.chunk_mirror.max_section", "262144");
+                rtTypo.forwardSystemProperties(p);
+                check(!bTypo.configs.containsKey("chunk_mirror.max_section"), "i470: typo not forwarded");
+                checkEq(1, countDiag(rtTypo.diagnostics(), "IGNORED_PROPERTY"), "i470: typo triggers IGNORED_PROPERTY");
+            } finally {
+                System.setErr(origErr);
+                rtTypo.shutdown();
+            }
+
+            // 6. ChunkIngestQueue.OverflowTracker: edge-triggered start + quiet burst + recovery summary + resets.
+            HostDiagRing diag = new HostDiagRing(64, 0L);
+            ChunkIngestQueue.OverflowTracker tracker = new ChunkIngestQueue.OverflowTracker();
+            check(!tracker.observe(524_288, 100, 0, 0L, 0L, diag), "i470-ot: idle");
+            // Burst-only deferred columns (no eviction or budget-deferral event) do not trigger CHUNK_MIRROR_FULL.
+            check(!tracker.observe(524_288, 100, 12, 0L, 0L, diag), "i470-ot: pending-burst only stays idle");
+            checkEq(0, countDiag(diag, ChunkIngestQueue.DIAG_CHUNK_MIRROR_FULL), "i470-ot: 0 diags while idle");
+
+            // Episode 1 starts: 1 warning with actual budget (524288).
+            check(tracker.observe(524_288, 524_288, 3, 2L, 1L, diag), "i470-ot: ep1 starts");
+            checkEq(1, countDiag(diag, ChunkIngestQueue.DIAG_CHUNK_MIRROR_FULL), "i470-ot: 1 start diag");
+            String startMsg = diag.snapshot().get(0).message();
+            check(startMsg.contains("524288-section budget") && startMsg.contains("force-loaded last")
+                && startMsg.contains("-Dmarrow.chunk_mirror.max_sections"), "i470-ot: start msg: " + startMsg);
+
+            // 200 more drains with rising evictions/deferrals stay completely silent.
+            for (int d = 1; d <= 200; d++) {
+                check(tracker.observe(524_288, 524_288, d, 2L + d * 10L, 1L + d * 5L, diag), "i470-ot: ep1 active");
+            }
+            // Steady drain with no new events but deferred columns still held stays silent and active.
+            check(tracker.observe(524_288, 524_288, 1, 2002L, 1001L, diag), "i470-ot: ep1 held");
+            checkEq(1, countDiag(diag, ChunkIngestQueue.DIAG_CHUNK_MIRROR_FULL), "i470-ot: no spam during burst");
+            checkEq(200, tracker.peakDeferredColumns(), "i470-ot: peak deferred tracked");
+            checkEq(202L, tracker.overflowDrains(), "i470-ot: overflow drains tracked");
+
+            // Recovery once deferredColumns == 0 and no new events.
+            check(!tracker.observe(524_288, 400_000, 0, 2002L, 1001L, diag), "i470-ot: ep1 recovers");
+            checkEq(2, countDiag(diag, ChunkIngestQueue.DIAG_CHUNK_MIRROR_FULL), "i470-ot: 1 recovery diag");
+            String recMsg = diag.snapshot().get(1).message();
+            check(recMsg.contains("Chunk mirror recovered: 400000/524288")
+                && recMsg.contains("episodeEvictedColumns=2002")
+                && recMsg.contains("episodeDeferredColumns=1001")
+                && recMsg.contains("peakDeferredColumns=200")
+                && recMsg.contains("overflowDrains=202"), "i470-ot: recovery msg: " + recMsg);
+            check(!tracker.observe(524_288, 400_000, 0, 2002L, 1001L, diag), "i470-ot: stays idle");
+            checkEq(2, countDiag(diag, ChunkIngestQueue.DIAG_CHUNK_MIRROR_FULL), "i470-ot: no repeat recovery");
+
+            // Episode 2 reports only its own delta.
+            check(tracker.observe(524_288, 524_288, 4, 2005L, 1002L, diag), "i470-ot: ep2 starts");
+            check(!tracker.observe(524_288, 500_000, 0, 2005L, 1002L, diag), "i470-ot: ep2 recovers");
+            checkEq(4, countDiag(diag, ChunkIngestQueue.DIAG_CHUNK_MIRROR_FULL), "i470-ot: ep2 start+recovery");
+            String rec2 = diag.snapshot().get(3).message();
+            check(rec2.contains("episodeEvictedColumns=3") && rec2.contains("episodeDeferredColumns=1")
+                && rec2.contains("totalEvictedColumns=2005"), "i470-ot: ep2 delta msg: " + rec2);
+
+            // reset() clears active episode silently without emitting recovery.
+            check(tracker.observe(524_288, 524_288, 2, 2006L, 1002L, diag), "i470-ot: ep3 starts");
+            tracker.reset();
+            check(!tracker.isOverflowing() && tracker.peakDeferredColumns() == 0 && tracker.overflowDrains() == 0L,
+                "i470-ot: reset clears state");
+            check(!tracker.observe(524_288, 0, 0, 0L, 0L, diag), "i470-ot: idle after reset");
+            checkEq(5, countDiag(diag, ChunkIngestQueue.DIAG_CHUNK_MIRROR_FULL), "i470-ot: no recovery on reset");
+
+            // resetEpisode(queue) clears active episode silently without re-triggering on prior cumulative counts.
+            ChunkIngestQueue q = new ChunkIngestQueue(16, 16, 2);
+            NativeBackend nb = NativeBackend.create();
+            OffHeapRegion ring = ChunkIngestBridge.allocateRing(nb, 16_384L);
+            ChunkIngestBridge.SectionEncoder enc = new ChunkIngestBridge.SectionEncoder();
+            q.enqueueColumnLoad(0, 0, 0, 0, 1);
+            q.enqueueColumnLoad(0, 10, 0, 0, 1);
+            q.drain(ring, 16, 16, List.of(), (r, d, sx, sy, sz, g, pe) ->
+                enc.writeUniformIfFits(r, d, sx, sy, sz, g, pe, 1, 15, 0, null, null, null)
+                    ? ChunkIngestQueue.WriteOutcome.WRITTEN
+                    : ChunkIngestQueue.WriteOutcome.RING_FULL);
+            check(tracker.observe(q, diag), "i470-ot: queue ep starts");
+            q.unloadAllTracked();
+            tracker.resetEpisode(q);
+            check(!tracker.isOverflowing(), "i470-ot: resetEpisode clears overflowing");
+            check(!tracker.observe(q, diag), "i470-ot: resetEpisode does not re-trigger on old counters");
+            checkEq(6, countDiag(diag, ChunkIngestQueue.DIAG_CHUNK_MIRROR_FULL), "i470-ot: no spurious diag");
+        } finally {
+            System.setErr(origErr);
+            if (prevProp != null) {
+                System.setProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS, prevProp);
+            } else {
+                System.clearProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS);
+            }
+        }
     }
 
     private static void testIssue354ModLogsAndHostWarnOutput(Path tmp) throws Exception {

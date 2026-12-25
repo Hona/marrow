@@ -695,6 +695,8 @@ pub const MOD_LOG_MAX_MSG_BYTES: u64 = 1024u64
 pub const MOD_LOG_RING_RESERVE_BYTES: u64 = 4096u64
 /// Config key forwarded by the host from `-Dmarrow.log.level` (`info|warn|error|off`).
 pub const CFG_LOG_LEVEL: str = "log.level"
+/// Config key forwarded by the host from `-Dmarrow.chunk_mirror.max_sections` (`1024..=2097152`).
+pub const CFG_CHUNK_MIRROR_MAX_SECTIONS: str = "chunk_mirror.max_sections"
 /// Numeric `mod_log_min_level` threshold disabling all `MOD_LOG` forwarding (`off`).
 pub const MOD_LOG_LEVEL_OFF: u8 = 3u8
 
@@ -1602,6 +1604,8 @@ pub struct RuntimeCore {
     pub host_svc_caps_mask: u64
     /// `true` when `CFG_HOST_SVC_CAPS_MASK` was explicitly set by the host adapter.
     pub host_svc_caps_explicit: bool
+    /// `true` when `CFG_CHUNK_MIRROR_MAX_SECTIONS` was explicitly set by the host adapter.
+    pub chunk_mirror_max_explicit: bool
     /// Host-registered synchronous FFM upcall address (`0` when unbound; never exposed to mods).
     pub host_sync_call_fn: u64
     /// Absolute path to the Minecraft game directory.
@@ -3104,6 +3108,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         host_flags: 0u32,
         host_svc_caps_mask: abi_vtable.SVC_ALL_MASK,
         host_svc_caps_explicit: false,
+        chunk_mirror_max_explicit: false,
         host_sync_call_fn: 0u64,
         game_dir: "",
         world_dir: "",

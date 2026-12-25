@@ -3117,7 +3117,7 @@ test "chunk mirror grows lazily past 16384 sections up to MAX_SECTIONS 131072" {
     assert section_max_capacity(cm) == 131072u64
     let init_stats: ChunkStorageStats = chunk_storage_stats(cm)
     assert init_stats.state_bytes_allocated == 378_096u64
-    assert init_stats.total_bytes_allocated == 497_840u64
+    assert init_stats.total_bytes_allocated == 464_752u64
 
     let empty_u8: [u8; 0] = []
     let empty_u32: [u32; 0] = []
@@ -3175,7 +3175,7 @@ test "chunk mirror grows lazily past 16384 sections up to MAX_SECTIONS 131072" {
     assert st.state_bytes_used == 3_500u64 * 2113u64 + 490u64 * 5122u64 + 10u64 * 16384u64
     assert st.state_bytes_used == 10_069_120u64
     assert st.state_bytes_allocated == 12_096_060u64
-    assert st.total_bytes_allocated == 39_850_684u64
+    assert st.total_bytes_allocated == 18_695_100u64
     // Spot-check sections past the old 16,384 limit.
     assert is_section_loaded(cm, 0i32, 0i32, 1i32, 70i32)
     assert get_block(cm, 0i32, 2i32, 16i32, 70i32 * 16i32) == 3u32
@@ -5312,4 +5312,404 @@ test "issue_534_entity_alias_cap_and_overflow" {
     assert resolve_entity_id(em, t_over) == l_over
     clear_entity_aliases_all(mut em)
     assert entity_alias_count(em) == 0u64
+}
+
+test "chunk mirror configurable max_sections bounds, lazy growth, and lowering" {
+    assert MAX_SECTIONS == 131_072u64
+    assert DEFAULT_SERVER_MAX_SECTIONS == 524_288u64
+    assert MIN_CONFIGURABLE_SECTIONS == 1_024u64
+    assert MAX_CONFIGURABLE_SECTIONS == 2_097_152u64
+
+    // Server-sized mirror starts at 64 slots with zero extra RAM over ChunkMirror.new().
+    let srv: ChunkMirror = ChunkMirror.with_max_sections(DEFAULT_SERVER_MAX_SECTIONS)
+    assert section_capacity(srv) == DEFAULT_SECTION_CAP
+    assert section_max_capacity(srv) == DEFAULT_SERVER_MAX_SECTIONS
+    assert chunk_storage_stats(srv).total_bytes_allocated == 464_752u64
+
+    // with_max_sections clamps to 1..=MAX_CONFIGURABLE_SECTIONS without pre-allocating the cap.
+    let tiny: ChunkMirror = ChunkMirror.with_max_sections(0u64)
+    assert section_max_capacity(tiny) == 1u64
+    assert section_capacity(tiny) == 1u64
+    let small: ChunkMirror = ChunkMirror.with_max_sections(12u64)
+    assert section_max_capacity(small) == 12u64
+    assert section_capacity(small) == 12u64
+    let huge: ChunkMirror = ChunkMirror.with_max_sections(MAX_CONFIGURABLE_SECTIONS + 999u64)
+    assert section_max_capacity(huge) == MAX_CONFIGURABLE_SECTIONS
+    assert section_capacity(huge) == DEFAULT_SECTION_CAP
+
+    // set_max_sections validates MIN_CONFIGURABLE_SECTIONS..=MAX_CONFIGURABLE_SECTIONS.
+    let cm: ChunkMirror = ChunkMirror.new()
+    assert !set_max_sections(mut cm, 0u64)
+    assert !set_max_sections(mut cm, MIN_CONFIGURABLE_SECTIONS - 1u64)
+    assert !set_max_sections(mut cm, MAX_CONFIGURABLE_SECTIONS + 1u64)
+    assert !set_max_sections(mut cm, std.u64.MAX)
+    assert section_max_capacity(cm) == MAX_SECTIONS
+
+    assert set_max_sections(mut cm, MAX_CONFIGURABLE_SECTIONS)
+    assert section_max_capacity(cm) == MAX_CONFIGURABLE_SECTIONS
+    assert section_capacity(cm) == DEFAULT_SECTION_CAP
+    assert set_max_sections(mut cm, 2_048u64)
+    assert section_max_capacity(cm) == 2_048u64
+
+    // Load 1,030 sections (slot_cap grows to 2,048), then lower cap to 1,024.
+    let i: i32 = 0i32
+    while i < 1_030i32 {
+        assert load_section_empty(mut cm, DIM_OVERWORLD, i, 0i32, 0i32, 15u8)
+        i += 1i32
+    }
+    assert section_count(cm) == 1_030u64
+    assert section_capacity(cm) == 2_048u64
+    assert set_max_sections(mut cm, MIN_CONFIGURABLE_SECTIONS)
+    assert section_max_capacity(cm) == 1_024u64
+    // New section is rejected while count >= max_sections even though slot_cap is 2,048.
+    assert !load_section_empty(mut cm, DIM_OVERWORLD, 5_000i32, 0i32, 0i32, 15u8)
+
+    // Updating existing sections (including promoting uniform -> pal4, biome, opaque) stays safe.
+    let empty_u8: [u8; 0] = []
+    let empty_u64: [u64; 0] = []
+    let pal: [u32; 2] = [0u32, 7u32]
+    let idx: Vec<u8> = Vec.filled<u8>(SECTION_VOL, 0u8)
+    idx[3u64] = 1u8
+    let bio: Vec<u32> = Vec.filled<u32>(SECTION_BIOME_COUNT, 4u32)
+    bio[1u64] = 9u32
+    assert load_section_paletted(mut cm, DIM_OVERWORLD, 0i32, 0i32, 0i32, pal, idx.view_of(), empty_u8, empty_u8, bio.view_of(), empty_u64)
+    assert get_block(cm, DIM_OVERWORLD, 3i32, 0i32, 0i32) == 7u32
+    assert is_opaque_at(cm, DIM_OVERWORLD, 3i32, 0i32, 0i32)
+    assert biome_at(cm, DIM_OVERWORLD, 4i32, 0i32, 0i32) == 9u32
+
+    // Unloading 7 sections drops count to 1,023, allowing exactly one new section.
+    let u: i32 = 1_023i32
+    while u < 1_030i32 {
+        assert unload_section(mut cm, DIM_OVERWORLD, u, 0i32, 0i32)
+        u += 1i32
+    }
+    assert section_count(cm) == 1_023u64
+    assert load_section_empty(mut cm, DIM_OVERWORLD, 5_000i32, 0i32, 0i32, 0u8)
+    assert section_count(cm) == 1_024u64
+    assert !load_section_empty(mut cm, DIM_OVERWORLD, 5_001i32, 0i32, 0i32, 0u8)
+    assert chunk_check_invariants(cm)
+}
+
+test "chunk mirror server default holds 13 spread-out players with mixed terrain and air" {
+    let cm: ChunkMirror = ChunkMirror.with_max_sections(DEFAULT_SERVER_MAX_SECTIONS)
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let empty_u64: [u64; 0] = []
+    let sky15: Vec<u8> = Vec.filled<u8>(SECTION_LIGHT_BYTES, 0xFFu8)
+    let sky0: Vec<u8> = Vec.filled<u8>(SECTION_LIGHT_BYTES, 0x00u8)
+    let bio_buf: Vec<u32> = Vec.filled<u32>(SECTION_BIOME_COUNT, 0u32)
+
+    // 13 disjoint 21x21 Overworld regions (VD 10) x 24 sections = 137,592 sections,
+    // spanning negative and positive coordinates, with half solid/cave-air and half sky-air.
+    let player_idx: i32 = 0i32
+    while player_idx < 13i32 {
+        let origin_x: i32 = (player_idx - 6i32) * 200i32
+        let origin_z: i32 = if (player_idx & 1i32) == 0i32 { 300i32 } else { -300i32 }
+        let p_biome: u32 = (10i32 + player_idx).to_u32()
+        let bi: u64 = 0u64
+        while bi < SECTION_BIOME_COUNT {
+            bio_buf[bi] = p_biome
+            bi += 1u64
+        }
+        let dx: i32 = -10i32
+        while dx <= 10i32 {
+            let dz: i32 = -10i32
+            while dz <= 10i32 {
+                let sx: i32 = origin_x + dx
+                let sz: i32 = origin_z + dz
+                let corner: bool = (dx == -10i32 && dz == -10i32) || (dx == 10i32 && dz == 10i32) || (dx == 0i32 && dz == 0i32)
+                let sy: i32 = -4i32
+                while sy < 20i32 {
+                    if sy == 0i32 {
+                        // Underground cave air: state 0, sky light 0, block light 0.
+                        if corner {
+                            assert load_section_uniform(mut cm, DIM_OVERWORLD, sx, sy, sz, 0u32, empty_u8, sky0.view_of(), bio_buf.view_of(), empty_u64)
+                        } else {
+                            assert load_section_empty(mut cm, DIM_OVERWORLD, sx, sy, sz, 0u8)
+                        }
+                    } else if sy < 8i32 {
+                        let st_id: u32 = if sy < 0i32 { 3u32 } else { 1u32 }
+                        if corner {
+                            assert load_section_uniform(mut cm, DIM_OVERWORLD, sx, sy, sz, st_id, empty_u8, empty_u8, bio_buf.view_of(), empty_u64)
+                        } else {
+                            assert load_section_uniform(mut cm, DIM_OVERWORLD, sx, sy, sz, st_id, empty_u8, empty_u8, empty_u32, empty_u64)
+                        }
+                    } else {
+                        // Sky air: state 0, sky light 15, block light 0.
+                        if corner {
+                            assert load_section_uniform(mut cm, DIM_OVERWORLD, sx, sy, sz, 0u32, empty_u8, sky15.view_of(), bio_buf.view_of(), empty_u64)
+                        } else {
+                            assert load_section_empty(mut cm, DIM_OVERWORLD, sx, sy, sz, 15u8)
+                        }
+                    }
+                    sy += 1i32
+                }
+                dz += 1i32
+            }
+            dx += 1i32
+        }
+        player_idx += 1i32
+    }
+
+    // Plus one distant base column (+24 sections -> 137,616 total).
+    let bsy: i32 = -4i32
+    while bsy < 20i32 {
+        assert load_section_uniform(mut cm, DIM_OVERWORLD, 50_000i32, bsy, -50_000i32, 42u32, empty_u8, empty_u8, empty_u32, empty_u64)
+        bsy += 1i32
+    }
+
+    assert section_count(cm) == 137_616u64
+    assert column_count(cm) == 5_734u64
+    // Grew lazily to 262,144 (not eagerly to 524,288), at exactly 134 B/slot + 456,176 B spares.
+    assert section_capacity(cm) == 262_144u64
+    let st: ChunkStorageStats = chunk_storage_stats(cm)
+    assert st.uniform_sections == 137_616u64
+    assert st.state_bytes_used == 0u64
+    assert st.total_bytes_allocated == 262_144u64 * 134u64 + 456_176u64
+
+    // Spot-check every player's center and corners for exact block, light, biome, and opacity.
+    let chk: i32 = 0i32
+    while chk < 13i32 {
+        let ox: i32 = (chk - 6i32) * 200i32
+        let oz: i32 = if (chk & 1i32) == 0i32 { 300i32 } else { -300i32 }
+        let wx: i32 = (ox - 10i32) * 16i32 + 5i32
+        let wz: i32 = (oz - 10i32) * 16i32 + 9i32
+        let want_bio: u32 = (10i32 + chk).to_u32()
+        assert is_section_loaded(cm, DIM_OVERWORLD, ox + 10i32, 19i32, oz + 10i32)
+        // sy = -4 (deepslate)
+        assert get_block(cm, DIM_OVERWORLD, wx, -60i32, wz) == 3u32
+        assert is_opaque_at(cm, DIM_OVERWORLD, wx, -60i32, wz)
+        assert sky_light_at(cm, DIM_OVERWORLD, wx, -60i32, wz) == 0u8
+        assert biome_at(cm, DIM_OVERWORLD, wx, -60i32, wz) == want_bio
+        // sy = 0 (cave air, sky = 0)
+        assert get_block(cm, DIM_OVERWORLD, wx, 4i32, wz) == 0u32
+        assert !is_opaque_at(cm, DIM_OVERWORLD, wx, 4i32, wz)
+        assert sky_light_at(cm, DIM_OVERWORLD, wx, 4i32, wz) == 0u8
+        assert block_light_at(cm, DIM_OVERWORLD, wx, 4i32, wz) == 0u8
+        assert biome_at(cm, DIM_OVERWORLD, wx, 4i32, wz) == want_bio
+        // sy = 15 (sky air, sky = 15)
+        assert get_block(cm, DIM_OVERWORLD, wx, 240i32, wz) == 0u32
+        assert !is_opaque_at(cm, DIM_OVERWORLD, wx, 240i32, wz)
+        assert sky_light_at(cm, DIM_OVERWORLD, wx, 240i32, wz) == 15u8
+        assert biome_at(cm, DIM_OVERWORLD, wx, 240i32, wz) == want_bio
+        chk += 1i32
+    }
+    assert get_block(cm, DIM_OVERWORLD, 50_000i32 * 16i32, 0i32, -50_000i32 * 16i32) == 42u32
+    assert chunk_check_invariants(cm)
+}
+
+test "chunk mirror pooled biome and opaque parity across air, edits, MCS1, and unload" {
+    let cm: ChunkMirror = ChunkMirror.new()
+    let empty_u8: [u8; 0] = []
+    let empty_u64: [u64; 0] = []
+    let sky15: Vec<u8> = Vec.filled<u8>(SECTION_LIGHT_BYTES, 0xFFu8)
+    let sky0: Vec<u8> = Vec.filled<u8>(SECTION_LIGHT_BYTES, 0x00u8)
+    let cx: i32 = -3i32
+    let cz: i32 = 7i32
+    let bx0: i32 = cx * 16i32
+    let bz0: i32 = cz * 16i32
+
+    // sy = -4: uniform solid, sky=0, blk=0, uniform biome 42.
+    let bio42: Vec<u32> = Vec.filled<u32>(SECTION_BIOME_COUNT, 42u32)
+    assert load_section_uniform(mut cm, DIM_OVERWORLD, cx, -4i32, cz, 7u32, empty_u8, sky0.view_of(), bio42.view_of(), empty_u64)
+
+    // sy = -2: cave air, sky=0, blk=0, uniform biome 55.
+    let bio55: Vec<u32> = Vec.filled<u32>(SECTION_BIOME_COUNT, 55u32)
+    assert load_section_uniform(mut cm, DIM_OVERWORLD, cx, -2i32, cz, 0u32, empty_u8, sky0.view_of(), bio55.view_of(), empty_u64)
+
+    // sy = 0: air with non-uniform sky & block light, uniform biome 12.
+    let mix_sky: Vec<u8> = Vec.filled<u8>(SECTION_LIGHT_BYTES, 0u8)
+    let mix_blk: Vec<u8> = Vec.filled<u8>(SECTION_LIGHT_BYTES, 0u8)
+    nibble_set(mut mix_sky.view_of_mut(), chunk.section_idx(2u32, 3u32, 4u32), 11u8)
+    nibble_set(mut mix_blk.view_of_mut(), chunk.section_idx(5u32, 6u32, 7u32), 14u8)
+    let bio12: Vec<u32> = Vec.filled<u32>(SECTION_BIOME_COUNT, 12u32)
+    assert load_section_uniform(mut cm, DIM_OVERWORLD, cx, 0i32, cz, 0u32, mix_blk.view_of(), mix_sky.view_of(), bio12.view_of(), empty_u64)
+
+    // sy = 2: sky air with sky=15, blk=0, non-uniform 64-cell biomes.
+    let bio_mix: Vec<u32> = Vec.filled<u32>(SECTION_BIOME_COUNT, 0u32)
+    let bi: u64 = 0u64
+    while bi < SECTION_BIOME_COUNT {
+        bio_mix[bi] = (100u64 + bi).to_u32()
+        bi += 1u64
+    }
+    assert load_section_uniform(mut cm, DIM_OVERWORLD, cx, 2i32, cz, 0u32, empty_u8, sky15.view_of(), bio_mix.view_of(), empty_u64)
+
+    // sy = 4: sky air, sky=15, blk=0, uniform biome 19.
+    let bio19: Vec<u32> = Vec.filled<u32>(SECTION_BIOME_COUNT, 19u32)
+    assert load_section_uniform(mut cm, DIM_OVERWORLD, cx, 4i32, cz, 0u32, empty_u8, sky15.view_of(), bio19.view_of(), empty_u64)
+
+    // sy = 6: mixed solid (2 non-air states, 0 air) -> uniform all-opaque, 0 opaque page bytes.
+    let pal_solid: [u32; 2] = [10u32, 11u32]
+    let idx_solid: Vec<u8> = Vec.filled<u8>(SECTION_VOL, 0u8)
+    idx_solid[100u64] = 1u8
+    assert load_section_paletted(mut cm, DIM_OVERWORLD, cx, 6i32, cz, pal_solid, idx_solid.view_of(), empty_u8, sky0.view_of(), bio42.view_of(), empty_u64)
+
+    // sy = 8: air with explicit custom non-uniform opaque bitset (voxel 0 set).
+    let custom_op: Vec<u64> = Vec.filled<u64>(SECTION_OPAQUE_WORDS, 0u64)
+    custom_op[0u64] = 1u64
+    assert load_section_uniform(mut cm, DIM_OVERWORLD, cx, 8i32, cz, 0u32, empty_u8, sky15.view_of(), bio19.view_of(), custom_op.view_of())
+
+    // Only sy=2 holds a biome page and only sy=8 holds an opaque page.
+    assert cm.biome_page_alloc - cm.free_biome_len == 1u64
+    assert cm.opaque_page_alloc - cm.free_opaque_len == 1u64
+
+    // Exact point reads and get_blocks (loaded air = 0, unloaded sy=1 = BLOCK_UNLOADED).
+    assert is_section_loaded(cm, DIM_OVERWORLD, cx, -2i32, cz)
+    assert !is_section_loaded(cm, DIM_OVERWORLD, cx, 1i32, cz)
+    let box_out: [u32; 2] = [123u32, 123u32]
+    assert get_blocks(cm, DIM_OVERWORLD, bx0, 15i32, bz0, 1u32, 2u32, 1u32, mut box_out) == 2u32
+    assert box_out[0u64] == 0u32
+    assert box_out[1u64] == BLOCK_UNLOADED
+
+    assert sky_light_at(cm, DIM_OVERWORLD, bx0, -32i32, bz0) == 0u8
+    assert biome_at(cm, DIM_OVERWORLD, bx0, -32i32, bz0) == 55u32
+    assert sky_light_at(cm, DIM_OVERWORLD, bx0 + 2i32, 3i32, bz0 + 4i32) == 11u8
+    assert sky_light_at(cm, DIM_OVERWORLD, bx0, 0i32, bz0) == 0u8
+    assert block_light_at(cm, DIM_OVERWORLD, bx0 + 5i32, 6i32, bz0 + 7i32) == 14u8
+    assert block_light_at(cm, DIM_OVERWORLD, bx0, 0i32, bz0) == 0u8
+    assert biome_at(cm, DIM_OVERWORLD, bx0 + 12i32, 32i32 + 12i32, bz0 + 12i32) == 163u32
+    assert biome_at(cm, DIM_OVERWORLD, bx0, 32i32, bz0) == 100u32
+    assert sky_light_at(cm, DIM_OVERWORLD, bx0, 64i32, bz0) == 15u8
+    assert biome_at(cm, DIM_OVERWORLD, bx0, 64i32, bz0) == 19u32
+    assert is_opaque_at(cm, DIM_OVERWORLD, bx0, -64i32, bz0)
+    assert !is_opaque_at(cm, DIM_OVERWORLD, bx0, -32i32, bz0)
+    assert is_opaque_at(cm, DIM_OVERWORLD, bx0, 96i32, bz0)
+    assert is_opaque_at(cm, DIM_OVERWORLD, bx0, 128i32, bz0)
+    assert !is_opaque_at(cm, DIM_OVERWORLD, bx0 + 1i32, 128i32, bz0)
+    assert !sees_sky(cm, DIM_OVERWORLD, bx0, 64i32, bz0, 120i32)
+    assert sees_sky(cm, DIM_OVERWORLD, bx0, 64i32, bz0, 95i32)
+
+    let op_out: [u64; 64] = [0u64; 64]
+    assert copy_section_opaque(cm, DIM_OVERWORLD, cx, 6i32, cz, mut op_out)
+    assert op_out[0u64] == 0xFFFF_FFFF_FFFF_FFFFu64 && op_out[63u64] == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert copy_section_opaque(cm, DIM_OVERWORLD, cx, 4i32, cz, mut op_out)
+    assert op_out[0u64] == 0u64 && op_out[63u64] == 0u64
+    let .Some(copied_mix) = copy_section(cm, DIM_OVERWORLD, cx, 2i32, cz) else { assert false; return }
+    assert copied_mix.biomes[0u64] == 100u32 && copied_mix.biomes[63u64] == 163u32
+    assert copied_mix.sky_light[0u64] == 0xFFu8 && copied_mix.opaque[0u64] == 0u64
+
+    // Verify canonical MCS1 encoding of the first 5 sections (sy = -4, -2, 0, 2, 4).
+    let probe: [u8; 0] = []
+    let hdr_flags: u16 = wire.MCS1_FLAG_FROM_LOADED | wire.MCS1_FLAG_LIGHT_CORRECT
+    let need: i64 = encode_column_mcs1(cm, DIM_OVERWORLD, cx, cz, hdr_flags, false, false, wire.MCS1_STATUS_FULL, wire.MCS1_ACCURACY_EXACT_LOADED, mut probe)
+    assert need > 32i64
+    let mcs: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    assert encode_column_mcs1(cm, DIM_OVERWORLD, cx, cz, hdr_flags, false, false, wire.MCS1_STATUS_FULL, wire.MCS1_ACCURACY_EXACT_LOADED, mut mcs.view_of_mut()) == need
+    let mv = mcs.view_of()
+    assert wire.get_u16_le(mv, 22u64) == 7u16
+    let uni_bio_flags: u8 = wire.MCS1_SEC_HAS_BIOMES | wire.MCS1_SEC_UNIFORM_BIOME
+    // sy = -4 at offset 32: 8 hdr + 4 state + 4 biome = 16 B.
+    let p0: u64 = 32u64
+    assert wire.mcs1_u16_to_i16(wire.get_u16_le(mv, p0)) == -4i16
+    assert mv[p0 + 3u64] == uni_bio_flags && mv[p0 + 4u64] == 0u8 && mv[p0 + 5u64] == 0u8
+    assert wire.get_u32_le(mv, p0 + 8u64) == 7u32 && wire.get_u32_le(mv, p0 + 12u64) == 42u32
+    // sy = -2 (cave air, sky=0) at offset 48: 16 B.
+    let p1: u64 = p0 + 16u64
+    assert wire.mcs1_u16_to_i16(wire.get_u16_le(mv, p1)) == -2i16
+    assert mv[p1 + 3u64] == uni_bio_flags && mv[p1 + 4u64] == 0u8 && mv[p1 + 5u64] == 0u8
+    assert wire.get_u32_le(mv, p1 + 8u64) == 0u32 && wire.get_u32_le(mv, p1 + 12u64) == 55u32
+    // sy = 0 (non-uniform sky + block light, uniform biome 12): 8 + 4 + 2048 + 2048 + 4 = 4112 B.
+    let p2: u64 = p1 + 16u64
+    assert wire.mcs1_u16_to_i16(wire.get_u16_le(mv, p2)) == 0i16
+    assert mv[p2 + 3u64] == (wire.MCS1_SEC_HAS_SKY | wire.MCS1_SEC_HAS_BLOCK | uni_bio_flags)
+    assert wire.get_u32_le(mv, p2 + 12u64 + 4096u64) == 12u32
+    // sy = 2 (sky=15, non-uniform biomes): 8 + 4 + 256 = 268 B.
+    let p3: u64 = p2 + 4112u64
+    assert wire.mcs1_u16_to_i16(wire.get_u16_le(mv, p3)) == 2i16
+    assert mv[p3 + 3u64] == wire.MCS1_SEC_HAS_BIOMES && mv[p3 + 4u64] == 15u8
+    assert wire.get_u32_le(mv, p3 + 12u64) == 100u32 && wire.get_u32_le(mv, p3 + 12u64 + 63u64 * 4u64) == 163u32
+    // sy = 4 (sky=15, uniform biome 19): 16 B.
+    let p4: u64 = p3 + 268u64
+    assert wire.mcs1_u16_to_i16(wire.get_u16_le(mv, p4)) == 4i16
+    assert mv[p4 + 3u64] == uni_bio_flags && mv[p4 + 4u64] == 15u8
+    assert wire.get_u32_le(mv, p4 + 12u64) == 19u32
+
+    // Overwrite sky air sy=4 with a block, back to air, and reload as uniform air.
+    assert set_block(mut cm, DIM_OVERWORLD, bx0 + 1i32, 65i32, bz0 + 2i32, 88u32)
+    assert get_block(cm, DIM_OVERWORLD, bx0 + 1i32, 65i32, bz0 + 2i32) == 88u32
+    assert is_opaque_at(cm, DIM_OVERWORLD, bx0 + 1i32, 65i32, bz0 + 2i32)
+    assert !is_opaque_at(cm, DIM_OVERWORLD, bx0, 65i32, bz0)
+    assert set_block(mut cm, DIM_OVERWORLD, bx0 + 1i32, 65i32, bz0 + 2i32, 0u32)
+    assert get_block(cm, DIM_OVERWORLD, bx0 + 1i32, 65i32, bz0 + 2i32) == 0u32
+    assert !is_opaque_at(cm, DIM_OVERWORLD, bx0 + 1i32, 65i32, bz0 + 2i32)
+    assert load_section_uniform(mut cm, DIM_OVERWORLD, cx, 4i32, cz, 0u32, empty_u8, sky15.view_of(), bio19.view_of(), empty_u64)
+    assert cm.opaque_page_alloc - cm.free_opaque_len == 1u64
+
+    // Promote sy=4 biome to a page, then revert the single cell back to 19 -> MCS1 still emits UNIFORM_BIOME.
+    assert set_biome_at(mut cm, DIM_OVERWORLD, bx0, 64i32, bz0, 77u32)
+    assert biome_at(cm, DIM_OVERWORLD, bx0, 64i32, bz0) == 77u32
+    assert biome_at(cm, DIM_OVERWORLD, bx0 + 8i32, 64i32, bz0) == 19u32
+    assert cm.biome_page_alloc - cm.free_biome_len == 2u64
+    assert set_biome_at(mut cm, DIM_OVERWORLD, bx0, 64i32, bz0, 19u32)
+    let need2: i64 = encode_column_mcs1(cm, DIM_OVERWORLD, cx, cz, hdr_flags, false, false, wire.MCS1_STATUS_FULL, wire.MCS1_ACCURACY_EXACT_LOADED, mut probe)
+    assert need2 == need
+
+    // Unload column and confirm all pooled biome and opaque pages are recycled.
+    assert unload_column(mut cm, DIM_OVERWORLD, cx, cz) is .Some(_)
+    assert section_count(cm) == 0u64
+    assert !is_section_loaded(cm, DIM_OVERWORLD, cx, 4i32, cz)
+    assert cm.biome_page_alloc == cm.free_biome_len
+    assert cm.opaque_page_alloc == cm.free_opaque_len
+    assert chunk_check_invariants(cm)
+
+    // Atomicity: exhausting spare opaque pages makes set_block return false without mutating block state.
+    let atom: ChunkMirror = ChunkMirror.new()
+    let ai: i32 = 0i32
+    while ai < 20i32 {
+        assert load_section_empty(mut atom, DIM_OVERWORLD, ai, 0i32, 0i32, 15u8)
+        ai += 1i32
+    }
+    let ei: i32 = 0i32
+    while ei < 16i32 {
+        assert set_block_with_opacity(mut atom, DIM_OVERWORLD, ei * 16i32, 0i32, 0i32, 0u32, true)
+        ei += 1i32
+    }
+    assert !set_block(mut atom, DIM_OVERWORLD, 16i32 * 16i32, 0i32, 0i32, 99u32)
+    assert get_block(atom, DIM_OVERWORLD, 16i32 * 16i32, 0i32, 0i32) == 0u32
+    assert !is_opaque_at(atom, DIM_OVERWORLD, 16i32 * 16i32, 0i32, 0i32)
+    assert chunk_check_invariants(atom)
+}
+
+test "chunk mirror overflow episode lifecycle and clear_all_chunks reset" {
+    let cm: ChunkMirror = ChunkMirror.with_capacity(2u64)
+    let anchors: [SectionKey; 1] = [SectionKey { dim: 0i32, sx: 0i32, sy: 0i32, sz: 0i32 }]
+    assert !section_overflow_active(cm)
+    assert finish_overflow_episode(mut cm) is .None
+
+    assert load_section_empty(mut cm, 0i32, 0i32, 0i32, 0i32, 15u8)
+    assert load_section_empty(mut cm, 0i32, 10i32, 0i32, 0i32, 15u8)
+    assert evict_farthest_for(mut cm, SectionKey { dim: 0i32, sx: 1i32, sy: 0i32, sz: 0i32 }, anchors) is .Some(_)
+    assert load_section_empty(mut cm, 0i32, 1i32, 0i32, 0i32, 15u8)
+
+    assert begin_overflow_episode(mut cm, true)
+    assert section_overflow_active(cm)
+    // Repeated drops/evictions in the same episode stay quiet, and staying full does not finish it.
+    record_section_dropped(mut cm)
+    assert !begin_overflow_episode(mut cm, false)
+    record_section_dropped(mut cm)
+    assert !begin_overflow_episode(mut cm, false)
+    assert finish_overflow_episode(mut cm) is .None
+
+    // Dropping below max_sections closes the episode with exact counts.
+    assert unload_section(mut cm, 0i32, 1i32, 0i32, 0i32)
+    let .Some((ep_ev1, ep_dr1)) = finish_overflow_episode(mut cm) else { assert false; return }
+    assert ep_ev1 == 1u64 && ep_dr1 == 2u64
+    assert !section_overflow_active(cm)
+    assert finish_overflow_episode(mut cm) is .None
+
+    // Second episode counts only its own delta.
+    assert load_section_empty(mut cm, 0i32, 2i32, 0i32, 0i32, 15u8)
+    record_section_dropped(mut cm)
+    assert begin_overflow_episode(mut cm, false)
+    assert unload_section(mut cm, 0i32, 2i32, 0i32, 0i32)
+    let .Some((ep_ev2, ep_dr2)) = finish_overflow_episode(mut cm) else { assert false; return }
+    assert ep_ev2 == 0u64 && ep_dr2 == 1u64
+
+    // clear_all_chunks clears an active episode without returning a recovery.
+    assert load_section_empty(mut cm, 0i32, 3i32, 0i32, 0i32, 15u8)
+    record_section_dropped(mut cm)
+    assert begin_overflow_episode(mut cm, false)
+    clear_all_chunks(mut cm)
+    assert !section_overflow_active(cm)
+    assert finish_overflow_episode(mut cm) is .None
 }

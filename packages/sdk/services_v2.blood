@@ -2406,7 +2406,15 @@ pub shareable service Gpu {
 pub shareable service WorldRead {
     /// Returns the numeric block state ID at `(x, y, z)` in `dim` (`0` for air/unset).
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32
-    /// Returns `true` when chunk `(cx, cz)` in `dim` is currently loaded or force-loaded.
+    /// Returns `true` when chunk `(cx, cz)` in `dim` is currently resident in Marrow's chunk mirror.
+    ///
+    /// On a live host, loaded and force-loaded chunks stay mirrored up to the section budget
+    /// (`131,072` on clients/singleplayer, `524,288` on dedicated servers, configurable to
+    /// `1,024..=2,097,152` via `-Dmarrow.chunk_mirror.max_sections=<N>`). When the mirror is full,
+    /// the host holds back the farthest columns (force-loaded columns last), emits
+    /// `CHUNK_MIRROR_FULL`, and re-sends them when room opens or a player returns; held-back
+    /// columns return `false` here (distinguishing "loaded but not mirrored" from "unloaded" is
+    /// left to a future additive SDK query).
     fn is_loaded(dim: i32, cx: i32, cz: i32) -> bool
     /// Casts a voxel ray from `origin` along `dir` up to `max_dist` blocks in `dim` against
     /// mirrored collision shapes (equivalent to `raycast_shapes(..., RAYCAST_COLLISION)`).

@@ -28,12 +28,38 @@ public final class ChunkIngestQueue {
     /** Default cap on queued column-unload coordinates. */
     public static final int DEFAULT_MAX_PENDING_UNLOADS = 16_384;
 
+    /** JVM system property overriding the resident chunk-mirror section budget. */
+    public static final String PROP_MAX_MIRROR_SECTIONS = "marrow.chunk_mirror.max_sections";
+
+    /** Diagnostic code emitted when the chunk mirror enters or recovers from a full-budget episode. */
+    public static final String DIAG_CHUNK_MIRROR_FULL = "CHUNK_MIRROR_FULL";
+
     /**
-     * Default resident section budget matching native {@code world_mirror.MAX_SECTIONS}. Columns
-     * beyond this budget are evicted farthest-from-player and kept in a deferred set so they are
-     * re-sent automatically when room opens or a player returns.
+     * Default resident section budget for clients and singleplayer, matching native
+     * {@code world_mirror.MAX_SECTIONS}. Columns beyond this budget are evicted farthest from any
+     * player (force-loaded columns last) and kept in a deferred set so they are re-sent
+     * automatically when room opens or a player returns.
      */
     public static final int DEFAULT_MAX_MIRROR_SECTIONS = 131_072;
+
+    /**
+     * Default resident section budget for dedicated servers, matching native
+     * {@code world_mirror.DEFAULT_SERVER_MAX_SECTIONS} (roughly 49 spread-out Overworld players at
+     * view distance 10). Native storage starts at 64 slots and grows on demand.
+     */
+    public static final int DEFAULT_SERVER_MAX_MIRROR_SECTIONS = 524_288;
+
+    /**
+     * Minimum section budget accepted by {@link #PROP_MAX_MIRROR_SECTIONS}, matching native
+     * {@code world_mirror.MIN_CONFIGURABLE_SECTIONS}.
+     */
+    public static final int MIN_CONFIGURABLE_MIRROR_SECTIONS = 1_024;
+
+    /**
+     * Maximum section budget accepted by {@link #PROP_MAX_MIRROR_SECTIONS}, matching native
+     * {@code world_mirror.MAX_CONFIGURABLE_SECTIONS}.
+     */
+    public static final int MAX_CONFIGURABLE_MIRROR_SECTIONS = 2_097_152;
 
     /** Default maximum section records encoded and pushed per tick drain. */
     public static final int DEFAULT_MAX_SECTIONS_PER_DRAIN = 512;
@@ -104,7 +130,7 @@ public final class ChunkIngestQueue {
 
     private final int maxPendingSections;
     private final int maxPendingUnloads;
-    private final int maxMirrorSections;
+    private volatile int maxMirrorSections;
     private final Object drainLock = new Object();
 
     // Guarded by `this`.
@@ -153,6 +179,224 @@ public final class ChunkIngestQueue {
         this.maxPendingSections = maxPendingSections;
         this.maxPendingUnloads = maxPendingUnloads;
         this.maxMirrorSections = maxMirrorSections;
+    }
+
+    /**
+     * Creates a queue sized for {@code maxMirrorSections}, scaling pending load and unload caps so
+     * larger dedicated-server budgets do not spuriously overflow on initial backfill or full unload.
+     */
+    public static ChunkIngestQueue forMirrorBudget(int maxMirrorSections) {
+        if (maxMirrorSections <= 0) {
+            throw new IllegalArgumentException("maxMirrorSections must be > 0: " + maxMirrorSections);
+        }
+        int pendingSections = Math.max(DEFAULT_MAX_PENDING_SECTIONS, maxMirrorSections);
+        int pendingUnloads = Math.max(DEFAULT_MAX_PENDING_UNLOADS, maxMirrorSections / 8);
+        return new ChunkIngestQueue(pendingSections, pendingUnloads, maxMirrorSections);
+    }
+
+    /** Returns the default resident section budget for a dedicated server or client/singleplayer host. */
+    public static int defaultMaxMirrorSections(boolean dedicatedServer) {
+        return dedicatedServer ? DEFAULT_SERVER_MAX_MIRROR_SECTIONS : DEFAULT_MAX_MIRROR_SECTIONS;
+    }
+
+    /**
+     * Parses a strict unsigned decimal {@link #PROP_MAX_MIRROR_SECTIONS} value in
+     * {@code [MIN_CONFIGURABLE_MIRROR_SECTIONS, MAX_CONFIGURABLE_MIRROR_SECTIONS]}, returning
+     * {@code -1} when {@code raw} is null, malformed, or out of range.
+     */
+    public static int parseMaxMirrorSections(String raw) {
+        if (raw == null) {
+            return -1;
+        }
+        String s = raw.trim();
+        if (s.isEmpty()) {
+            return -1;
+        }
+        int value = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+            int digit = c - '0';
+            if (value > (MAX_CONFIGURABLE_MIRROR_SECTIONS - digit) / 10) {
+                return -1;
+            }
+            value = value * 10 + digit;
+        }
+        return value < MIN_CONFIGURABLE_MIRROR_SECTIONS ? -1 : value;
+    }
+
+    /**
+     * Edge-triggered reporter for {@link #DIAG_CHUNK_MIRROR_FULL} budget pressure episodes.
+     *
+     * <p>Emits one {@code WARN} diagnostic when eviction or deferral begins, stays silent across
+     * repeated evictions and deferrals while pressure remains active (new events or deferred
+     * columns still waiting), and emits one recovery summary once all deferred columns clear with
+     * no new eviction or deferral.
+     */
+    public static final class OverflowTracker {
+        private volatile boolean overflowing;
+        private long lastEvicted;
+        private long lastDeferredEvents;
+        private long episodeStartEvicted;
+        private long episodeStartDeferredEvents;
+        private int peakDeferredColumns;
+        private long overflowDrains;
+
+        /** Creates an idle overflow tracker. */
+        public OverflowTracker() {}
+
+        /**
+         * Observes {@code queue}'s current budget snapshot and emits an edge-triggered
+         * {@link #DIAG_CHUNK_MIRROR_FULL} {@code WARN} diagnostic to {@code diag} (when non-null)
+         * on episode start or recovery.
+         *
+         * @return {@code true} while an overflow episode is active after this observation.
+         */
+        public boolean observe(ChunkIngestQueue queue, HostDiagRing diag) {
+            Objects.requireNonNull(queue, "queue");
+            int budget;
+            int resident;
+            int deferredCols;
+            long evicted;
+            long deferredEv;
+            synchronized (queue) {
+                budget = queue.maxMirrorSections;
+                resident = queue.emittedSections;
+                deferredCols = queue.deferredColumns.size();
+                evicted = queue.evictedColumns;
+                deferredEv = queue.deferredEvents;
+            }
+            return observe(budget, resident, deferredCols, evicted, deferredEv, diag);
+        }
+
+        /**
+         * Observes an explicit budget snapshot and emits an edge-triggered
+         * {@link #DIAG_CHUNK_MIRROR_FULL} {@code WARN} diagnostic on episode start or recovery.
+         *
+         * @return {@code true} while an overflow episode is active after this observation.
+         */
+        public synchronized boolean observe(
+            int budget,
+            int residentSections,
+            int deferredColumns,
+            long evictedTotal,
+            long deferredEventsTotal,
+            HostDiagRing diag
+        ) {
+            long ev = Math.max(0L, evictedTotal);
+            long defEv = Math.max(0L, deferredEventsTotal);
+            int defCols = Math.max(0, deferredColumns);
+            if (ev < lastEvicted || defEv < lastDeferredEvents) {
+                reset();
+            }
+            boolean newPressure = ev > lastEvicted || defEv > lastDeferredEvents;
+            if (!overflowing) {
+                if (!newPressure) {
+                    return false;
+                }
+                overflowing = true;
+                episodeStartEvicted = lastEvicted;
+                episodeStartDeferredEvents = lastDeferredEvents;
+                lastEvicted = ev;
+                lastDeferredEvents = defEv;
+                peakDeferredColumns = defCols;
+                overflowDrains = 1L;
+                if (diag != null) {
+                    diag.warn(
+                        DIAG_CHUNK_MIRROR_FULL,
+                        "Chunk mirror reached its " + budget
+                            + "-section budget (resident=" + residentSections
+                            + ", evictedColumns=" + ev
+                            + ", deferredColumns=" + defCols
+                            + "); farthest columns are held (force-loaded last) and re-sent when room opens"
+                            + " or a player returns (raise with -D" + PROP_MAX_MIRROR_SECTIONS + "=<N>)"
+                    );
+                }
+                return true;
+            }
+            if (newPressure || defCols > 0) {
+                lastEvicted = ev;
+                lastDeferredEvents = defEv;
+                if (defCols > peakDeferredColumns) {
+                    peakDeferredColumns = defCols;
+                }
+                if (overflowDrains < Long.MAX_VALUE) {
+                    overflowDrains++;
+                }
+                return true;
+            }
+            long epEvicted = ev - episodeStartEvicted;
+            long epDeferred = defEv - episodeStartDeferredEvents;
+            int peak = peakDeferredColumns;
+            long drains = overflowDrains;
+            overflowing = false;
+            peakDeferredColumns = 0;
+            overflowDrains = 0L;
+            if (diag != null) {
+                diag.warn(
+                    DIAG_CHUNK_MIRROR_FULL,
+                    "Chunk mirror recovered: " + residentSections + "/" + budget
+                        + " sections resident (episodeEvictedColumns=" + epEvicted
+                        + ", episodeDeferredColumns=" + epDeferred
+                        + ", peakDeferredColumns=" + peak
+                        + ", overflowDrains=" + drains
+                        + ", totalEvictedColumns=" + ev + ")"
+                );
+            }
+            return false;
+        }
+
+        /** Returns {@code true} while an overflow episode is active. */
+        public boolean isOverflowing() {
+            return overflowing;
+        }
+
+        /** Returns the peak deferred column count during the active episode, or {@code 0} when idle. */
+        public synchronized int peakDeferredColumns() {
+            return peakDeferredColumns;
+        }
+
+        /** Returns the number of overflowing observations during the active episode, or {@code 0} when idle. */
+        public synchronized long overflowDrains() {
+            return overflowDrains;
+        }
+
+        /**
+         * Clears an active episode without emitting a recovery diagnostic while preserving
+         * {@code queue}'s cumulative counters as the new baseline (for disconnect or server stop
+         * after {@link ChunkIngestQueue#unloadAllTracked()}).
+         */
+        public void resetEpisode(ChunkIngestQueue queue) {
+            Objects.requireNonNull(queue, "queue");
+            long ev;
+            long defEv;
+            synchronized (queue) {
+                ev = queue.evictedColumns;
+                defEv = queue.deferredEvents;
+            }
+            synchronized (this) {
+                overflowing = false;
+                lastEvicted = ev;
+                lastDeferredEvents = defEv;
+                episodeStartEvicted = ev;
+                episodeStartDeferredEvents = defEv;
+                peakDeferredColumns = 0;
+                overflowDrains = 0L;
+            }
+        }
+
+        /** Clears active episode state and counter baselines without emitting a recovery diagnostic. */
+        public synchronized void reset() {
+            overflowing = false;
+            lastEvicted = 0L;
+            lastDeferredEvents = 0L;
+            episodeStartEvicted = 0L;
+            episodeStartDeferredEvents = 0L;
+            peakDeferredColumns = 0;
+            overflowDrains = 0L;
+        }
     }
 
     private static long packRange(int minSy, int maxSy) {
@@ -1420,6 +1664,24 @@ public final class ChunkIngestQueue {
     /** Returns the cumulative count of unload enqueues rejected because the queue was full. */
     public synchronized long overflowedUnloads() {
         return overflowedUnloads;
+    }
+
+    /** Returns the configured resident mirror section budget. */
+    public int maxMirrorSections() {
+        return maxMirrorSections;
+    }
+
+    /**
+     * Updates the resident mirror section budget without dropping already-emitted columns.
+     *
+     * <p>Raising the budget lets subsequent drains re-admit deferred columns; lowering it stops
+     * admitting new columns until unloads or evictions bring resident sections within budget.
+     */
+    public synchronized void setMaxMirrorSections(int maxMirrorSections) {
+        if (maxMirrorSections <= 0) {
+            throw new IllegalArgumentException("maxMirrorSections must be > 0: " + maxMirrorSections);
+        }
+        this.maxMirrorSections = maxMirrorSections;
     }
 
     /** Returns the total section count reserved by currently emitted columns. */

@@ -939,6 +939,14 @@ public final class Mc264HostSpineTest {
             HostCoreRuntime rt = new HostCoreRuntime(backend, tmp, HostAbi.MC_26_4_1, true, false, true);
             Mc264Adapter adapter = new Mc264Adapter(rt);
             try {
+                check(adapter.chunkMirrorBudget() == com.marrow.hostcore.ChunkIngestQueue.DEFAULT_SERVER_MAX_MIRROR_SECTIONS,
+                    "dedicated-server adapter defaults to 524,288-section mirror budget");
+                java.util.Properties capProps = new java.util.Properties();
+                capProps.setProperty(com.marrow.hostcore.ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS, "262144");
+                rt.forwardSystemProperties(capProps);
+                adapter.syncChunkMirrorBudget();
+                check(adapter.chunkMirrorBudget() == 262_144, "adapter syncs chunkMirrorBudget from runtime");
+
                 com.marrow.hostcore.ChunkIngestQueue q = new com.marrow.hostcore.ChunkIngestQueue(64, 16, 4);
                 OffHeapRegion ring = com.marrow.hostcore.ChunkIngestBridge.allocateRing(backend, 16_384L);
                 com.marrow.hostcore.ChunkIngestBridge.SectionEncoder enc = new com.marrow.hostcore.ChunkIngestBridge.SectionEncoder();
@@ -954,6 +962,14 @@ public final class Mc264HostSpineTest {
                 check(countDiag(rt.diagnostics(), "CHUNK_MIRROR_FULL") == 0, "no CHUNK_MIRROR_FULL before check");
                 adapter.warnIfChunkMirrorBudgetHit(q);
                 check(countDiag(rt.diagnostics(), "CHUNK_MIRROR_FULL") == 1, "CHUNK_MIRROR_FULL emitted when mirror full with forced column");
+                // Repeated checks while still overflowing stay silent; clearing deferred emits one recovery.
+                adapter.warnIfChunkMirrorBudgetHit(q);
+                check(countDiag(rt.diagnostics(), "CHUNK_MIRROR_FULL") == 1, "CHUNK_MIRROR_FULL stays quiet during active episode");
+                q.enqueueColumnUnload(0, 1, 0);
+                adapter.warnIfChunkMirrorBudgetHit(q);
+                check(countDiag(rt.diagnostics(), "CHUNK_MIRROR_FULL") == 2, "CHUNK_MIRROR_FULL emits recovery summary when deferred clears");
+                adapter.warnIfChunkMirrorBudgetHit(q);
+                check(countDiag(rt.diagnostics(), "CHUNK_MIRROR_FULL") == 2, "CHUNK_MIRROR_FULL stays quiet after recovery");
             } finally {
                 rt.shutdown();
                 try (Stream<Path> walk = Files.walk(tmp)) {

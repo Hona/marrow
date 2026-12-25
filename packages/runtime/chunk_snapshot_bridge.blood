@@ -619,6 +619,7 @@ priv fn drain_chunk_ingest_ring_tracked(
     unloaded_terrain = false
     let (ok, cap, head, tail): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, max_records)
     if !ok {
+        ing_maybe_emit_full_recovery(mut cm, diag_ring_addr, mut warn_logs)
         return 0u32
     }
     let queue_terrain: bool = forward_terrain && rt_gl_aux_terrain_ingest_ready()
@@ -632,6 +633,7 @@ priv fn drain_chunk_ingest_ring_tracked(
     let consumed: u32 = 0u32
     let applied: u32 = 0u32
     let wrapped: bool = false
+    let saw_overflow: bool = false
     let last_dropped: Option<world_mirror.SectionKey> = .None
     while consumed < max_records && tail < head {
         let rec_len: u64 = ing_ring_read_next_record(ring_addr, cap, head, mut tail, mut wrapped, mut rec_buf)
@@ -683,22 +685,8 @@ priv fn drain_chunk_ingest_ring_tracked(
             break
         }
         if res.outcome == ING_OUT_EVICTED || res.outcome == ING_OUT_DROPPED {
-            let was_ev: bool = res.outcome == ING_OUT_EVICTED
-            let ev_cnt: u64 = world_mirror.section_evicted_count(cm)
-            let dr_cnt: u64 = world_mirror.section_dropped_count(cm)
-            if ing_should_warn_full(ev_cnt, dr_cnt, was_ev) {
-                let msg: str = ing_format_full_warning(cm, res)
-                if diag_ring_addr != 0u64 {
-                    let _d: bool = dual_ring_diag_push(
-                        diag_ring_addr,
-                        DIAG_SEV_WARN,
-                        DIAG_NO_MOD_SLOT,
-                        "CHUNK_MIRROR_FULL",
-                        msg,
-                    )
-                }
-                warn_logs.push(move msg)
-            }
+            saw_overflow = true
+            ing_record_full_event(mut cm, res, diag_ring_addr, mut warn_logs)
         }
         if res.outcome != ING_OUT_DROPPED {
             if track_events {
@@ -755,6 +743,9 @@ priv fn drain_chunk_ingest_ring_tracked(
         sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
         consumed += 1u32
     }
+    if !saw_overflow {
+        ing_maybe_emit_full_recovery(mut cm, diag_ring_addr, mut warn_logs)
+    }
     if track_events && batch.len() > 0u64 {
         rt_batch_flush_chunk_events(mut ev_state, batch.view_of())
     }
@@ -774,6 +765,7 @@ priv fn rt_drain_chunk_ingest_for_dispatch(
     let (ok, _c, _h, _t): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, max_records)
     if !ok {
         unloaded_terrain = false
+        ing_maybe_emit_full_recovery(mut cm, diag_ring_addr, mut warn_logs)
         return 0u32
     }
     let bh: u64 = bridge_handle()

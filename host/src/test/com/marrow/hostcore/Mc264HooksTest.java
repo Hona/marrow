@@ -5114,6 +5114,46 @@ public final class Mc264HooksTest {
         // Default caps cover full vanilla RD 32 (65 * 65 * 24 = 101,400 sections) and match world_mirror.MAX_SECTIONS.
         check(ChunkIngestQueue.DEFAULT_MAX_PENDING_SECTIONS == 131_072, "default max pending sections == 131,072");
         check(ChunkIngestQueue.DEFAULT_MAX_MIRROR_SECTIONS == 131_072, "default max mirror sections == 131,072");
+        check(ChunkIngestQueue.DEFAULT_SERVER_MAX_MIRROR_SECTIONS == 524_288, "default server max mirror sections == 524,288");
+        check(ChunkIngestQueue.MIN_CONFIGURABLE_MIRROR_SECTIONS == 1_024, "min configurable mirror sections == 1,024");
+        check(ChunkIngestQueue.MAX_CONFIGURABLE_MIRROR_SECTIONS == 2_097_152, "max configurable mirror sections == 2,097,152");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(false) == 131_072, "client default == 131,072");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(true) == 524_288, "server default == 524,288");
+
+        // Dedicated-server budget admits 13 spread-out Overworld players at VD 10 (137,592 sections)
+        // without overflowing pendingLoads, deferring columns, or needing eviction anchors.
+        ChunkIngestQueue srvQ = ChunkIngestQueue.forMirrorBudget(ChunkIngestQueue.DEFAULT_SERVER_MAX_MIRROR_SECTIONS);
+        check(srvQ.maxMirrorSections() == 524_288, "forMirrorBudget preserves server cap");
+        for (int p = 0; p < 13; p++) {
+            int ox = (p - 6) * 200;
+            for (int dx = -10; dx <= 10; dx++) {
+                for (int dz = -10; dz <= 10; dz++) {
+                    check(srvQ.enqueueColumnLoad(0, ox + dx, dz, -4, 19), "enqueue 13-player column");
+                }
+            }
+        }
+        check(srvQ.loadedColumnCount() == 13 * 441, "13-player loaded columns == 5,733");
+        check(srvQ.pendingSectionCount() == 137_592, "13-player pending sections == 137,592");
+        check(srvQ.overflowedSections() == 0L, "13-player zero overflowed sections");
+        check(srvQ.deferredColumnCount() == 0, "13-player zero deferred columns");
+        check(!srvQ.needsAnchors(), "13-player does not trigger eviction anchors on server default");
+        srvQ.reset();
+
+        // Raising setMaxMirrorSections allows deferred columns to re-admit on the next drain.
+        ChunkIngestQueue growQ = new ChunkIngestQueue(64, 16, 2);
+        OffHeapRegion growRing = ChunkIngestBridge.allocateRing(backend, 16_384L);
+        ChunkIngestQueue.SectionWriter growWriter = (r, dim, sx, sy, sz, gen, edit) ->
+            enc.writeUniformIfFits(r, dim, sx, sy, sz, gen, edit, 1, 15, 0, null, null, null)
+                ? ChunkIngestQueue.WriteOutcome.WRITTEN
+                : ChunkIngestQueue.WriteOutcome.RING_FULL;
+        growQ.enqueueColumnLoad(0, 0, 0, 0, 1);
+        growQ.enqueueColumnLoad(0, 5, 0, 0, 1);
+        growQ.drain(growRing, 16, 16, List.of(), growWriter);
+        check(growQ.emittedSectionCount() == 2 && growQ.deferredColumnCount() == 1, "second column deferred at cap 2");
+        growQ.setMaxMirrorSections(4);
+        check(growQ.maxMirrorSections() == 4, "setMaxMirrorSections updates cap");
+        growQ.drain(growRing, 16, 16, List.of(), growWriter);
+        check(growQ.emittedSectionCount() == 4 && growQ.deferredColumnCount() == 0, "deferred column re-admitted after raising cap");
 
         // Mirror budget: fill to cap, move away until start area is evicted, move back with NO block edits,
         // and verify every start-area section is re-sent and readable again without ever exceeding the cap.

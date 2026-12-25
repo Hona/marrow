@@ -4836,14 +4836,6 @@ priv fn test_pop_diag_code_msg(dg_addr: u64) -> Option<(u8, str, str)> needs { s
 test "chunk_ingest_ring_full_mirror_evicts_farthest_drops_and_warns" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
         {
-            // Rate-limit policy: first eviction, first drop, then every 1,024 total overflow events.
-            assert ing_should_warn_full(1u64, 0u64, true)
-            assert !ing_should_warn_full(2u64, 0u64, true)
-            assert ing_should_warn_full(2u64, 1u64, false)
-            assert !ing_should_warn_full(2u64, 2u64, false)
-            assert !ing_should_warn_full(512u64, 511u64, false)
-            assert ing_should_warn_full(512u64, 512u64, false)
-
             let cap: u64 = 65_536u64
             let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
             defer RtC.mrt_free(ring_addr)
@@ -4884,17 +4876,17 @@ test "chunk_ingest_ring_full_mirror_evicts_farthest_drops_and_warns" {
             assert world_mirror.section_dropped_count(cm) == 0u64
             let .Some((sev1, code1, msg1)) = test_pop_diag_code_msg(dg_addr) else { assert false; return }
             assert sev1 == DIAG_SEV_WARN && code1 == "CHUNK_MIRROR_FULL"
-            assert msg1.contains("3/3") && msg1.contains("MAX_SECTIONS=131072") && msg1.contains("evicted farthest section (0,20,0,0)")
+            assert msg1.contains("3/3") && msg1.contains("evicted farthest section (0,20,0,0)")
+            assert msg1.contains("-Dmarrow.chunk_mirror.max_sections")
 
-            // Farther section sx=50 is dropped, NOT counted as applied, advances tail, and emits CHUNK_MIRROR_FULL (dropped).
+            // Farther section sx=50 is dropped, NOT counted as applied, advances tail, and is
+            // suppressed inside the already-active CHUNK_MIRROR_FULL episode.
             assert test_push_ingest_rec(ring_addr, test_build_uniform_ingest_rec(0i32, 50i32, 0i32, 0i32, 99u16, 15u8, 0u8).view_of())
             assert drain_chunk_ingest_ring_inner(mut cm, ring_addr, 16u32, false, mut unloaded_t, anchors, dg_addr, mut warns) == 0u32
             assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
             assert !world_mirror.is_section_loaded(cm, 0i32, 50i32, 0i32, 0i32)
             assert world_mirror.section_dropped_count(cm) == 1u64
-            let .Some((sev2, code2, msg2)) = test_pop_diag_code_msg(dg_addr) else { assert false; return }
-            assert sev2 == DIAG_SEV_WARN && code2 == "CHUNK_MIRROR_FULL"
-            assert msg2.contains("dropped incoming section (0,50,0,0)")
+            assert test_pop_diag_code_msg(dg_addr) is .None
 
             // 10 more farther sections are suppressed by rate limiting, and do not wedge a following unload + load.
             let fi: i32 = 0i32
@@ -4918,11 +4910,59 @@ test "chunk_ingest_ring_full_mirror_evicts_farthest_drops_and_warns" {
             assert world_mirror.get_block(cm, -1i32, 16i32, 80i32, 16i32) == 66u32
             assert world_mirror.section_evicted_count(cm) == 2u64
 
+            assert test_pop_diag_code_msg(dg_addr) is .None
+
             // Public drain_chunk_ingest_ring (no anchors) drops on a full mirror without counting as applied.
             assert test_push_ingest_rec(ring_addr, test_build_uniform_ingest_rec(-1i32, 2i32, 5i32, 1i32, 55u16, 0u8, 0u8).view_of())
             assert drain_chunk_ingest_ring(mut cm, ring_addr, 16u32) == 0u32
             assert world_mirror.section_dropped_count(cm) == 12u64
             assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
+
+            // 1,050 more drops across batches stay completely silent (no 1,024-event periodic spam).
+            let bi: i32 = 0i32
+            while bi < 21i32 {
+                let bj: i32 = 0i32
+                while bj < 50i32 {
+                    let sx_far: i32 = 500i32 + bi * 50i32 + bj
+                    assert test_push_ingest_rec(ring_addr, test_build_uniform_ingest_rec(0i32, sx_far, 0i32, 0i32, 12u16, 15u8, 0u8).view_of())
+                    bj += 1i32
+                }
+                assert drain_chunk_ingest_ring_inner(mut cm, ring_addr, 64u32, false, mut unloaded_t, nether_anchors, dg_addr, mut warns) == 0u32
+                bi += 1i32
+            }
+            assert world_mirror.section_dropped_count(cm) == 1062u64
+            assert test_pop_diag_code_msg(dg_addr) is .None
+
+            // Empty drain while still 3/3 does not emit a premature recovery (no flapping).
+            assert drain_chunk_ingest_ring_inner(mut cm, ring_addr, 16u32, false, mut unloaded_t, nether_anchors, dg_addr, mut warns) == 0u32
+            assert test_pop_diag_code_msg(dg_addr) is .None
+
+            // Unloading below cap emits exactly one recovery summary with episode totals.
+            assert test_push_ingest_rec(ring_addr, test_build_unload_ingest_rec(ING_OP_UNLOAD_SEC, 0i32, 2i32, 0i32, 0i32).view_of())
+            assert drain_chunk_ingest_ring_inner(mut cm, ring_addr, 16u32, false, mut unloaded_t, nether_anchors, dg_addr, mut warns) == 1u32
+            let .Some((sev_r1, code_r1, msg_r1)) = test_pop_diag_code_msg(dg_addr) else { assert false; return }
+            assert sev_r1 == DIAG_SEV_WARN && code_r1 == "CHUNK_MIRROR_FULL"
+            assert msg_r1.contains("ChunkMirror recovered (2/3 sections; episode_evicted=2, episode_dropped=1062, evicted=2, dropped=1062)")
+            assert test_pop_diag_code_msg(dg_addr) is .None
+
+            // Subsequent empty drain stays silent.
+            assert drain_chunk_ingest_ring_inner(mut cm, ring_addr, 16u32, false, mut unloaded_t, nether_anchors, dg_addr, mut warns) == 0u32
+            assert test_pop_diag_code_msg(dg_addr) is .None
+
+            // Second episode starting with a drop emits one drop warning, then a delta recovery summary.
+            assert test_push_ingest_rec(ring_addr, test_build_uniform_ingest_rec(0i32, 2i32, 0i32, 0i32, 41u16, 15u8, 0u8).view_of())
+            assert drain_chunk_ingest_ring_inner(mut cm, ring_addr, 16u32, false, mut unloaded_t, nether_anchors, dg_addr, mut warns) == 1u32
+            assert test_pop_diag_code_msg(dg_addr) is .None
+            assert test_push_ingest_rec(ring_addr, test_build_uniform_ingest_rec(0i32, 9999i32, 0i32, 0i32, 42u16, 15u8, 0u8).view_of())
+            assert drain_chunk_ingest_ring_inner(mut cm, ring_addr, 16u32, false, mut unloaded_t, nether_anchors, dg_addr, mut warns) == 0u32
+            let .Some((sev2, code2, msg2)) = test_pop_diag_code_msg(dg_addr) else { assert false; return }
+            assert sev2 == DIAG_SEV_WARN && code2 == "CHUNK_MIRROR_FULL"
+            assert msg2.contains("dropped incoming section (0,9999,0,0)")
+            assert test_push_ingest_rec(ring_addr, test_build_unload_ingest_rec(ING_OP_UNLOAD_SEC, 0i32, 2i32, 0i32, 0i32).view_of())
+            assert drain_chunk_ingest_ring_inner(mut cm, ring_addr, 16u32, false, mut unloaded_t, nether_anchors, dg_addr, mut warns) == 1u32
+            let .Some((sev_r2, code_r2, msg_r2)) = test_pop_diag_code_msg(dg_addr) else { assert false; return }
+            assert sev_r2 == DIAG_SEV_WARN && code_r2 == "CHUNK_MIRROR_FULL"
+            assert msg_r2.contains("episode_evicted=0, episode_dropped=1, evicted=2, dropped=1063")
 
             // INDIRECT_PALETTED with an out-of-range index >= pal_len still maps that voxel safely to air (0).
             let longs4: u16 = ing_bit_storage_longs(4u8)
@@ -4987,6 +5027,94 @@ test "chunk_ingest_ring_full_mirror_evicts_farthest_drops_and_warns" {
             rt_slot_put<RuntimeCore>(ch, move c1)
             let .Some((sev3, code3, msg3)) = test_pop_diag_code_msg(dg_addr) else { assert false; return }
             assert sev3 == DIAG_SEV_WARN && code3 == "CHUNK_MIRROR_FULL" && msg3.contains("evicted farthest section (0,0,0,0)")
+            // Unloading via live rt_dispatch emits the tracked-path recovery summary.
+            assert test_push_ingest_rec(ring_addr, test_build_unload_ingest_rec(ING_OP_UNLOAD_SEC, -1i32, 2i32, 4i32, 2i32).view_of())
+            let _of2: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let .Some((sev4, code4, msg4)) = test_pop_diag_code_msg(dg_addr) else { assert false; return }
+            assert sev4 == DIAG_SEV_WARN && code4 == "CHUNK_MIRROR_FULL"
+            assert msg4.contains("ChunkMirror recovered (0/1 sections; episode_evicted=1, episode_dropped=0")
+        }
+    }
+}
+
+test "chunk_mirror_max_sections_config_validation_and_server_default" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        assert !rt_cfg_would_change(CFG_CHUNK_MIRROR_MAX_SECTIONS, "262144")
+        assert !rt_cfg_would_change(CFG_CHUNK_MIRROR_MAX_SECTIONS, "1024")
+
+        let dir: str = test_temp_subdir("rt-cm-cap")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+
+        // 1. Client/singleplayer default is 131,072.
+        rt_shutdown()
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        {
+            let bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move bx)
+            let sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut bx)
+            assert world_mirror.section_max_capacity(sl[0u64].world_mirror.chunks) == world_mirror.MAX_SECTIONS
+            assert !sl[0u64].chunk_mirror_max_explicit
+            // Invalid and out-of-range values are rejected with -2 without changing the cap.
+            let bads: [str; 10] = ["", "   ", "-1", "+1024", "0", "1023", "2097153", "999999999999", "abc", "1024x"]
+            let bi: u64 = 0u64
+            while bi < bads.len() {
+                assert apply_config_inner(mut sl[0u64], 0u64, CFG_CHUNK_MIRROR_MAX_SECTIONS.clone(), bads[bi].clone()) == -2i32
+                assert world_mirror.section_max_capacity(sl[0u64].world_mirror.chunks) == world_mirror.MAX_SECTIONS
+                assert !sl[0u64].chunk_mirror_max_explicit
+                bi += 1u64
+            }
+            // Valid boundaries and trimmed values apply without eager allocation.
+            let cap_before: u64 = world_mirror.section_capacity(sl[0u64].world_mirror.chunks)
+            assert apply_config_inner(mut sl[0u64], 0u64, CFG_CHUNK_MIRROR_MAX_SECTIONS.clone(), "1024") == 0i32
+            assert world_mirror.section_max_capacity(sl[0u64].world_mirror.chunks) == 1_024u64
+            assert apply_config_inner(mut sl[0u64], 0u64, CFG_CHUNK_MIRROR_MAX_SECTIONS.clone(), " 262144 ") == 0i32
+            assert world_mirror.section_max_capacity(sl[0u64].world_mirror.chunks) == 262_144u64
+            assert apply_config_inner(mut sl[0u64], 0u64, CFG_CHUNK_MIRROR_MAX_SECTIONS.clone(), "2097152") == 0i32
+            assert world_mirror.section_max_capacity(sl[0u64].world_mirror.chunks) == 2_097_152u64
+            assert world_mirror.section_capacity(sl[0u64].world_mirror.chunks) == cap_before
+            assert sl[0u64].chunk_mirror_max_explicit
+        }
+
+        // 2. Shutdown resets explicit flag and cap to MAX_SECTIONS; dedicated server defaults to 524,288.
+        rt_shutdown()
+        {
+            let bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move bx)
+            let sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut bx)
+            assert !sl[0u64].chunk_mirror_max_explicit
+            assert world_mirror.section_max_capacity(sl[0u64].world_mirror.chunks) == world_mirror.MAX_SECTIONS
+        }
+        let srv_flags: u32 = wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SERVER
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, srv_flags)
+        assert test_set_cfg(srv_flags.to_u64(), "game_dir", dir) == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        {
+            let bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move bx)
+            let sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut bx)
+            assert world_mirror.section_max_capacity(sl[0u64].world_mirror.chunks) == world_mirror.DEFAULT_SERVER_MAX_SECTIONS
+        }
+
+        // 3. Explicit pre-init chunk_mirror.max_sections overrides the dedicated server default.
+        rt_shutdown()
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, srv_flags)
+        assert test_set_cfg(srv_flags.to_u64(), "game_dir", dir) == 0i32
+        assert test_set_cfg(0u64, CFG_CHUNK_MIRROR_MAX_SECTIONS, "300000") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+        {
+            let bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move bx)
+            let sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut bx)
+            assert world_mirror.section_max_capacity(sl[0u64].world_mirror.chunks) == 300_000u64
+            assert sl[0u64].chunk_mirror_max_explicit
         }
     }
 }
