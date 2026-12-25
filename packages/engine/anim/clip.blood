@@ -599,7 +599,13 @@ priv fn parse_vec3_or_scale(c: std.json.Cursor, kind: ChannelKind) -> (f32, f32,
     }
 }
 
-priv fn parse_keyframe_obj(c: std.json.Cursor, kind: ChannelKind) -> ((f32, f32, f32), InterpMode) fails { AnimError } {
+priv struct KeyframeObj {
+    incoming: Option<(f32, f32, f32)>
+    value: (f32, f32, f32)
+    interp: InterpMode
+}
+
+priv fn parse_keyframe_obj(c: std.json.Cursor, kind: ChannelKind) -> KeyframeObj fails { AnimError } {
     let it: std.json.Cursor = c
     let has_post: bool = false
     let post: (f32, f32, f32) = (0.0f32, 0.0f32, 0.0f32)
@@ -637,9 +643,9 @@ priv fn parse_keyframe_obj(c: std.json.Cursor, kind: ChannelKind) -> ((f32, f32,
         }
     }
     if has_post {
-        (post, interp)
+        KeyframeObj { incoming: if has_pre { .Some(pre) } else { .None }, value: post, interp: interp }
     } else if has_pre {
-        (pre, interp)
+        KeyframeObj { incoming: .None, value: pre, interp: interp }
     } else {
         fail AnimError.MissingField { offset: c.offset() }
     }
@@ -722,19 +728,23 @@ priv fn parse_channel(
                         let ts_s: str = field_key(f)?
                         let ts: f32 = parse_timestamp(ts_s, f.value.offset())?
                         let vk: std.json.Kind = cursor_kind(f.value)?
-                        let decoded: ((f32, f32, f32), InterpMode) = match vk {
+                        let decoded: KeyframeObj = match vk {
                             .Object => parse_keyframe_obj(f.value, kind)?,
-                            .Array => (parse_vec3_array(f.value)?, InterpMode.Linear),
-                            .Number => (parse_vec3_or_scale(f.value, kind)?, InterpMode.Linear),
+                            .Array => KeyframeObj { incoming: .None, value: parse_vec3_array(f.value)?, interp: InterpMode.Linear },
+                            .Number => KeyframeObj { incoming: .None, value: parse_vec3_or_scale(f.value, kind)?, interp: InterpMode.Linear },
                             _ => fail AnimError.InvalidType { offset: f.value.offset() },
                         }
-                        let v: (f32, f32, f32) = scale_channel(decoded.0, factor)
+                        if ts > 0.0f32 && decoded.incoming is .Some(raw_pre) {
+                            let pre: (f32, f32, f32) = scale_channel(raw_pre, factor)
+                            keyframes.push(Keyframe { time_s: ts, x: pre.0, y: pre.1, z: pre.2, interp: decoded.interp })
+                        }
+                        let v: (f32, f32, f32) = scale_channel(decoded.value, factor)
                         keyframes.push(Keyframe {
                             time_s: ts
                             x: v.0
                             y: v.1
                             z: v.2
-                            interp: decoded.1
+                            interp: decoded.interp
                         })
                     },
                 }
