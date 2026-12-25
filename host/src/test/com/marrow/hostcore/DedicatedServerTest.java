@@ -441,7 +441,30 @@ public final class DedicatedServerTest {
                         throw new AssertionError("Mc264BulkNet on dedicated server must have serverScheduler only");
                     }
                     onContainerChanged.invokeWithArguments(new Object[] { null });
-                    iface.getMethod("uninstall").invoke(adapter);
+                    // Queue a MOD_LOG record and verify Mc264Adapter.uninstall drains it before shutdown.
+                    Class<?> sevCls = Class.forName("com.marrow.hostcore.HostDiagRing$Severity", true, serverLoader);
+                    Object infoSev = sevCls.getField("INFO").get(null);
+                    byte[] modLogRec = (byte[]) rtCls.getMethod(
+                        "encodeNativeDiagRecord", sevCls, int.class, String.class, String.class
+                    ).invoke(null, infoSev, -1, "MOD_LOG", "dedmod\tuninstall-drain");
+                    Object ringsObj = rtCls.getMethod("rings").invoke(rt);
+                    Object diagRingObj = ringsObj.getClass().getField("diag").get(ringsObj);
+                    if (!Boolean.TRUE.equals(diagRingObj.getClass().getMethod("tryPush", byte[].class)
+                        .invoke(diagRingObj, (Object) modLogRec))) {
+                        throw new AssertionError("Failed pushing MOD_LOG into dedicated-server diag ring");
+                    }
+                    java.io.PrintStream prevOut = System.out;
+                    java.io.ByteArrayOutputStream capOut = new java.io.ByteArrayOutputStream();
+                    System.setOut(new java.io.PrintStream(capOut, true, java.nio.charset.StandardCharsets.UTF_8));
+                    try {
+                        iface.getMethod("uninstall").invoke(adapter);
+                    } finally {
+                        System.setOut(prevOut);
+                    }
+                    String drained = capOut.toString(java.nio.charset.StandardCharsets.UTF_8);
+                    if (!drained.contains("[Marrow/dedmod INFO] uninstall-drain")) {
+                        throw new AssertionError("Mc264Adapter.uninstall must drain pending MOD_LOG, got: " + drained);
+                    }
                     onContainerChanged.invokeWithArguments(new Object[] { null });
                 } catch (Throwable t) {
                     throw new AssertionError("onContainerBlockEntityChanged failed on dedicated server", t);

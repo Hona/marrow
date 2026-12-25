@@ -2202,6 +2202,20 @@ public final class HostCoreLifecycleStressTest {
             { "beforeGameHook", "exit: cleanup" },
             { "shutdownFirst", "exit: cleanup", "exit: save installed=false" },
             { "directRunThenShutdown", "exit: save installed=true", "exit: cleanup", "exit: removed=true" },
+            { "postHookOrder", "exit: save installed=true", "exit: cleanup", "exit: post-log-close" },
+            { "postHookGameThrows", "exit: save installed=true", "exit: ueh same=true provoked",
+                "exit: cleanup", "exit: post-log-close" },
+            { "postHookRemove", "exit: removed1=true", "exit: removed2=false",
+                "exit: save installed=true", "exit: cleanup", "exit: post-kept" },
+            { "postHookValidation", "exit: pnull=NullPointerException",
+                "exit: pdup=IllegalArgumentException: Hook previously registered",
+                "exit: pcross=IllegalArgumentException: Hook previously registered",
+                "exit: palive=IllegalArgumentException: Hook already running",
+                "exit: pself=IllegalArgumentException: Hook previously registered",
+                "exit: pduringAdd=IllegalStateException: Shutdown in progress",
+                "exit: pduringRem=IllegalStateException: Shutdown in progress",
+                "exit: save installed=true", "exit: cleanup", "exit: post-log-close" },
+            { "postHookShutdownFirst", "exit: cleanup", "exit: post-log-close" },
         };
         String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String cp = System.getProperty("java.class.path");
@@ -2308,6 +2322,28 @@ public final class HostCoreLifecycleStressTest {
             }, "server");
             server.setDaemon(true);
             server.start();
+            Thread postHook = null;
+            if ("postHookOrder".equals(mode) || "postHookGameThrows".equals(mode)
+                || "postHookValidation".equals(mode) || "postHookShutdownFirst".equals(mode)) {
+                // Register the post-cleanup hook before the game hook, matching Log4j 2 init order.
+                postHook = new Thread(() -> System.out.println("exit: post-log-close"), "log4j-shutdown");
+                HostCoreAgent.Boot.addPostShutdownHook(Runtime.getRuntime(), postHook);
+            }
+            if ("postHookRemove".equals(mode)) {
+                Thread dropped = new Thread(() -> System.out.println("exit: post-dropped"), "log4j-old");
+                HostCoreAgent.Boot.addPostShutdownHook(Runtime.getRuntime(), dropped);
+                System.out.println("exit: removed1="
+                    + HostCoreAgent.Boot.removePostShutdownHook(Runtime.getRuntime(), dropped));
+                System.out.println("exit: removed2="
+                    + HostCoreAgent.Boot.removePostShutdownHook(Runtime.getRuntime(), dropped));
+                HostCoreAgent.Boot.addPostShutdownHook(
+                    Runtime.getRuntime(), new Thread(() -> System.out.println("exit: post-kept"), "log4j-new"));
+            }
+            if ("postHookShutdownFirst".equals(mode)) {
+                HostCoreAgent.Boot.shutdown();
+                System.exit(0);
+            }
+            final Thread postHookRef = postHook;
             if (!"beforeGameHook".equals(mode)) {
                 ClassLoader markerLoader = new ClassLoader(loader) {};
                 Thread gameHook = new Thread("game shutdown") {
@@ -2331,13 +2367,26 @@ public final class HostCoreLifecycleStressTest {
                                 throw new AssertionError(e);
                             }
                         }
+                        if ("postHookValidation".equals(mode)) {
+                            try {
+                                HostCoreAgent.Boot.addPostShutdownHook(
+                                    Runtime.getRuntime(), new Thread(() -> {}));
+                            } catch (IllegalStateException e) {
+                                System.out.println("exit: pduringAdd=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                            }
+                            try {
+                                HostCoreAgent.Boot.removePostShutdownHook(Runtime.getRuntime(), postHookRef);
+                            } catch (IllegalStateException e) {
+                                System.out.println("exit: pduringRem=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                            }
+                        }
                         stop.countDown();
                         try {
                             server.join();
                         } catch (InterruptedException e) {
                             throw new AssertionError(e);
                         }
-                        if ("gameHookThrows".equals(mode)) {
+                        if ("gameHookThrows".equals(mode) || "postHookGameThrows".equals(mode)) {
                             throw new IllegalStateException("provoked");
                         }
                         if ("gameHookError".equals(mode)) {
@@ -2370,6 +2419,33 @@ public final class HostCoreLifecycleStressTest {
                     } catch (IllegalArgumentException e) {
                         System.out.println("exit: self=" + e.getClass().getSimpleName() + ": " + e.getMessage());
                     }
+                }
+            }
+            if ("postHookValidation".equals(mode)) {
+                try {
+                    HostCoreAgent.Boot.addPostShutdownHook(Runtime.getRuntime(), null);
+                } catch (NullPointerException e) {
+                    System.out.println("exit: pnull=" + e.getClass().getSimpleName());
+                }
+                try {
+                    HostCoreAgent.Boot.addPostShutdownHook(Runtime.getRuntime(), postHookRef);
+                } catch (IllegalArgumentException e) {
+                    System.out.println("exit: pdup=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                }
+                try {
+                    HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), postHookRef);
+                } catch (IllegalArgumentException e) {
+                    System.out.println("exit: pcross=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                }
+                try {
+                    HostCoreAgent.Boot.addPostShutdownHook(Runtime.getRuntime(), server);
+                } catch (IllegalArgumentException e) {
+                    System.out.println("exit: palive=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                }
+                try {
+                    HostCoreAgent.Boot.addPostShutdownHook(Runtime.getRuntime(), ownHook);
+                } catch (IllegalArgumentException e) {
+                    System.out.println("exit: pself=" + e.getClass().getSimpleName() + ": " + e.getMessage());
                 }
             }
             if ("ownHookStays".equals(mode)) {

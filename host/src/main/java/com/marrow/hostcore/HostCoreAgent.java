@@ -74,8 +74,12 @@ public final class HostCoreAgent {
     private static final String EMBEDDED_BRIDGE_RESOURCE = "/META-INF/" + BRIDGE_JAR_NAME;
     private static final String BRIDGE_CLASS_NAME = "com.marrow.bridge.MarrowBridge";
     private static final String BOOT_CLASS_NAME = "com.marrow.hostcore.HostCoreAgent$Boot";
+    private static final String BOOT_INTERNAL_NAME = "com/marrow/hostcore/HostCoreAgent$Boot";
     private static final byte[] EMPTY_BYTES = new byte[0];
 
+    /** Internal JVM name of Log4j 2's default JVM shutdown callback registry. */
+    public static final String LOG4J_SHUTDOWN_REGISTRY_INTERNAL_NAME =
+        "org/apache/logging/log4j/core/util/DefaultShutdownCallbackRegistry";
     /** Internal JVM name of LWJGL 3's GLFW entry-point class. */
     public static final String GLFW_INTERNAL_NAME = "org/lwjgl/glfw/GLFW";
     /** Internal JVM name of LWJGL 3's SDL3 video/window entry-point class. */
@@ -128,6 +132,18 @@ public final class HostCoreAgent {
     private static final int GLFW_FOCUS_ON_SHOW = 0x0002000C;
     private static final int GLFW_CURSOR_DISABLED = 0x00034003;
     private static final List<ClassFileHooker.Hook> HEADLESS_GLFW_HOOKS = buildHeadlessGlfwHooks();
+    private static final List<ClassFileHooker.Hook> LOG4J_SHUTDOWN_HOOKS = List.of(
+        ClassFileHooker.Hook.redirectInvoke(
+            "addShutdownHook", "(Ljava/lang/Thread;)V",
+            ClassFileHooker.InvokeMatch.first("java/lang/Runtime", "addShutdownHook", "(Ljava/lang/Thread;)V"),
+            BOOT_INTERNAL_NAME, "addPostShutdownHook", "(Ljava/lang/Runtime;Ljava/lang/Thread;)V"
+        ),
+        ClassFileHooker.Hook.redirectInvoke(
+            "removeShutdownHook", "()V",
+            ClassFileHooker.InvokeMatch.first("java/lang/Runtime", "removeShutdownHook", "(Ljava/lang/Thread;)Z"),
+            BOOT_INTERNAL_NAME, "removePostShutdownHook", "(Ljava/lang/Runtime;Ljava/lang/Thread;)Z"
+        )
+    );
     private static final AtomicLong PREMAIN_NS = new AtomicLong();
 
     /** Returns the monotonic {@code System.nanoTime()} captured at agent {@code premain}, or {@code 0L} if unset. */
@@ -186,6 +202,25 @@ public final class HostCoreAgent {
             return null;
         }
         return ClassFileHooker.apply(classfileBuffer, HEADLESS_GLFW_HOOKS, List.of(), ClassFileHooker.offlineResolver(null));
+    }
+
+    /**
+     * Patches Log4j 2's {@code DefaultShutdownCallbackRegistry} so its JVM shutdown hook runs
+     * after Minecraft's shutdown hook and Marrow's runtime cleanup have finished draining logs.
+     *
+     * <p>Without this ordering, {@code SIGTERM} and {@code SIGINT} start Log4j 2's shutdown hook
+     * concurrently with server shutdown and close {@code logs/latest.log} and console appenders
+     * before the final {@code HOOK_WORLD_SAVE} and {@code HOOK_SHUTDOWN} log lines are written.
+     *
+     * @return patched classfile bytes, or {@code null} when input is {@code null}
+     */
+    public static byte[] patchLog4jShutdownRegistry(byte[] classfileBuffer, ClassLoader loader) {
+        if (classfileBuffer == null) {
+            return null;
+        }
+        ClassHierarchyResolver resolver = ClassFileHooker.offlineResolver(
+            loader != null ? ClassFileHooker.resolverFor(loader) : null);
+        return ClassFileHooker.apply(classfileBuffer, LOG4J_SHUTDOWN_HOOKS, List.of(), resolver);
     }
 
     /** Returns {@code true} when {@code internalName} is an SDL3 class patched in headless mode. */
@@ -997,8 +1032,8 @@ public final class HostCoreAgent {
     }
 
     /**
-     * Lightweight {@link ClassFileTransformer} applying headless SDL3 and GLFW hooks
-     * via JDK 25 {@link java.lang.classfile} and {@link ClassFileHooker}.
+     * Lightweight {@link ClassFileTransformer} applying Log4j 2 shutdown-hook ordering and
+     * headless SDL3/GLFW hooks via JDK 25 {@link java.lang.classfile} and {@link ClassFileHooker}.
      */
     public static final class CoreClassTransformer implements ClassFileTransformer {
         private final boolean headless;
@@ -1076,7 +1111,9 @@ public final class HostCoreAgent {
         }
 
         public boolean mayTransformClass(String internalName) {
-            return !isExcludedClass(internalName) && headless && isHeadlessTargetClass(internalName);
+            return !isExcludedClass(internalName)
+                && (LOG4J_SHUTDOWN_REGISTRY_INTERNAL_NAME.equals(internalName)
+                    || (headless && isHeadlessTargetClass(internalName)));
         }
 
         @Override
@@ -1087,7 +1124,28 @@ public final class HostCoreAgent {
             ProtectionDomain protectionDomain,
             byte[] classfileBuffer
         ) {
-            if (className == null || classfileBuffer == null || isExcludedClass(className) || !headless) {
+            if (className == null || classfileBuffer == null || isExcludedClass(className)) {
+                return null;
+            }
+            if (LOG4J_SHUTDOWN_REGISTRY_INTERNAL_NAME.equals(className)) {
+                try {
+                    byte[] patched = patchLog4jShutdownRegistry(classfileBuffer, loader);
+                    if (patched == null) {
+                        skippedCount.incrementAndGet();
+                        return null;
+                    }
+                    transformedCount.incrementAndGet();
+                    return patched;
+                } catch (Throwable t) {
+                    errorCount.incrementAndGet();
+                    diag.error("TRANSFORM_ERROR", "Failed transforming " + className + ": " + t);
+                    if (t instanceof VirtualMachineError vme) {
+                        throw vme;
+                    }
+                    return null;
+                }
+            }
+            if (!headless) {
                 return null;
             }
             if (isHeadlessSdlClass(className)) {
@@ -2261,17 +2319,43 @@ public final class HostCoreAgent {
         public static synchronized void addGameShutdownHook(Runtime jvm, Thread gameHook) {
             Objects.requireNonNull(jvm, "jvm");
             ExitHook ownHook = activeShutdownHook;
-            if (ownHook == null || gameHook == null || gameHook.isAlive() || !ownHook.tryAdd(gameHook)) {
+            if (ownHook == null || gameHook == null || gameHook.isAlive() || !ownHook.tryAdd(gameHook, false)) {
                 jvm.addShutdownHook(gameHook);
             }
+        }
+
+        /**
+         * Registers a JVM shutdown hook (such as Log4j 2's {@code DefaultShutdownCallbackRegistry})
+         * so it runs after Minecraft's shutdown hook and Marrow's cleanup finish draining logs.
+         */
+        public static synchronized void addPostShutdownHook(Runtime jvm, Thread hook) {
+            Objects.requireNonNull(jvm, "jvm");
+            ExitHook ownHook = activeShutdownHook;
+            if (ownHook == null || hook == null || hook.isAlive() || !ownHook.tryAdd(hook, true)) {
+                jvm.addShutdownHook(hook);
+            }
+        }
+
+        /**
+         * Unregisters a hook previously passed to {@link #addPostShutdownHook(Runtime, Thread)},
+         * delegating to {@link Runtime#removeShutdownHook(Thread)} when not held by Marrow's hook.
+         */
+        public static synchronized boolean removePostShutdownHook(Runtime jvm, Thread hook) {
+            Objects.requireNonNull(jvm, "jvm");
+            ExitHook ownHook = activeShutdownHook;
+            if (ownHook != null && hook != null && ownHook.tryRemovePost(hook)) {
+                return true;
+            }
+            return jvm.removeShutdownHook(hook);
         }
 
         private static final class ExitHook extends Thread {
             // Private lock (never `this`, which Thread.start/join use). Lock order:
             // Boot.class -> ExitHook.lock -> ApplicationShutdownHooks.class.
-            // Never held while starting or joining game hooks or running cleanup.
+            // Never held while starting or joining hooks or running cleanup.
             private final Object lock = new Object();
             private final List<Thread> gameHooks = new ArrayList<>(1);
+            private final List<Thread> postHooks = new ArrayList<>(1);
             private final Runnable cleanup;
             private boolean closed;
 
@@ -2280,85 +2364,124 @@ public final class HostCoreAgent {
                 this.cleanup = cleanup;
             }
 
-            boolean tryAdd(Thread hook) {
+            boolean tryAdd(Thread hook, boolean post) {
                 synchronized (lock) {
                     if (closed || getState() != State.NEW) {
                         return false;
                     }
-                    if (hook == this) {
+                    if (hook == this || containsIdentity(gameHooks, hook) || containsIdentity(postHooks, hook)) {
                         throw new IllegalArgumentException("Hook previously registered");
                     }
-                    for (int i = 0; i < gameHooks.size(); i++) {
-                        if (gameHooks.get(i) == hook) {
-                            throw new IllegalArgumentException("Hook previously registered");
-                        }
-                    }
-                    gameHooks.add(hook);
+                    (post ? postHooks : gameHooks).add(hook);
                     return true;
                 }
+            }
+
+            boolean tryRemovePost(Thread hook) {
+                synchronized (lock) {
+                    if (closed || getState() != State.NEW) {
+                        return false;
+                    }
+                    for (int i = 0; i < postHooks.size(); i++) {
+                        if (postHooks.get(i) == hook) {
+                            postHooks.remove(i);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+
+            private static boolean containsIdentity(List<Thread> list, Thread target) {
+                for (int i = 0; i < list.size(); i++) {
+                    if (list.get(i) == target) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            private static void handBackLocked(Runtime jvm, List<Thread> list, String kind) {
+                while (!list.isEmpty()) {
+                    Thread next = list.get(0);
+                    try {
+                        jvm.addShutdownHook(next);
+                    } catch (IllegalArgumentException alreadyActive) {
+                        System.err.println("[Marrow] Skipped re-registering " + kind + " shutdown hook: " + alreadyActive);
+                    }
+                    // Remove only after addShutdownHook returns (not on IllegalStateException)
+                    // so a concurrent JVM shutdown runs each hook exactly once.
+                    list.remove(0);
+                }
+            }
+
+            private static List<Thread> takeLocked(List<Thread> list) {
+                if (list.isEmpty()) {
+                    return List.of();
+                }
+                List<Thread> copy = new ArrayList<>(list);
+                list.clear();
+                return copy;
+            }
+
+            private static boolean startAndJoinAll(List<Thread> hooks, boolean interrupted) {
+                for (int i = 0; i < hooks.size(); i++) {
+                    Thread hook = hooks.get(i);
+                    try {
+                        hook.start();
+                    } catch (IllegalThreadStateException alreadyStarted) {
+                        // Match ApplicationShutdownHooks when a hook was started elsewhere.
+                    } catch (RejectedExecutionException rejected) {
+                        if (!hook.isVirtual()) {
+                            throw rejected;
+                        }
+                    }
+                }
+                for (int i = 0; i < hooks.size(); i++) {
+                    Thread hook = hooks.get(i);
+                    while (true) {
+                        try {
+                            hook.join();
+                            break;
+                        } catch (InterruptedException e) {
+                            interrupted = true;
+                        }
+                    }
+                }
+                return interrupted;
             }
 
             void detachTo(Runtime jvm) {
                 synchronized (lock) {
                     closed = true;
-                    while (!gameHooks.isEmpty()) {
-                        Thread next = gameHooks.get(0);
-                        try {
-                            jvm.addShutdownHook(next);
-                        } catch (IllegalArgumentException alreadyActive) {
-                            System.err.println("[Marrow] Skipped re-registering game shutdown hook: " + alreadyActive);
-                        }
-                        // Remove only after addShutdownHook returns (not on IllegalStateException)
-                        // so a concurrent JVM shutdown runs each hook exactly once.
-                        gameHooks.remove(0);
-                    }
+                    handBackLocked(jvm, gameHooks, "game");
+                    handBackLocked(jvm, postHooks, "post-cleanup");
                 }
                 jvm.removeShutdownHook(this);
             }
 
             @Override
             public void run() {
-                List<Thread> hooks;
+                List<Thread> pre;
+                List<Thread> post;
                 synchronized (lock) {
                     closed = true;
-                    if (gameHooks.isEmpty()) {
-                        hooks = List.of();
-                    } else {
-                        hooks = new ArrayList<>(gameHooks);
-                        gameHooks.clear();
-                    }
+                    pre = takeLocked(gameHooks);
+                    post = takeLocked(postHooks);
                 }
                 boolean interrupted = false;
                 try {
-                    for (int i = 0; i < hooks.size(); i++) {
-                        Thread hook = hooks.get(i);
-                        try {
-                            hook.start();
-                        } catch (IllegalThreadStateException alreadyStarted) {
-                            // Match ApplicationShutdownHooks when a hook was started elsewhere.
-                        } catch (RejectedExecutionException rejected) {
-                            if (!hook.isVirtual()) {
-                                throw rejected;
-                            }
-                        }
-                    }
-                    for (int i = 0; i < hooks.size(); i++) {
-                        Thread hook = hooks.get(i);
-                        while (true) {
-                            try {
-                                hook.join();
-                                break;
-                            } catch (InterruptedException e) {
-                                interrupted = true;
-                            }
-                        }
-                    }
+                    interrupted = startAndJoinAll(pre, interrupted);
                 } finally {
                     try {
                         cleanup.run();
                     } finally {
-                        if (interrupted) {
-                            Thread.currentThread().interrupt();
+                        try {
+                            interrupted = startAndJoinAll(post, interrupted);
+                        } finally {
+                            if (interrupted) {
+                                Thread.currentThread().interrupt();
+                            }
                         }
                     }
                 }

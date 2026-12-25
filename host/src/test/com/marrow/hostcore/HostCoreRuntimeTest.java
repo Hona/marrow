@@ -119,6 +119,7 @@ public final class HostCoreRuntimeTest {
             testIssue855DeferRingPublishDuringDispatchAndHostCall(tmp);
             testIssue901AnvilEvalVetoAndPrecedence(tmp);
             testIssue903DeferredPostDispatchIterativeAndUnlocked(tmp);
+            testIssue944WorldSaveAndServerStopDrainModLogs(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -15312,6 +15313,393 @@ public final class HostCoreRuntimeTest {
         }
     }
 
+    private static void testIssue944WorldSaveAndServerStopDrainModLogs(Path tmp) throws Exception {
+        Path dir = Files.createDirectories(tmp.resolve("i944"));
+        java.io.PrintStream prevOut = System.out;
+        java.io.PrintStream prevErr = System.err;
+        String prevLevel = System.getProperty(HostDiagRing.PROP_LOG_LEVEL);
+        try {
+            System.clearProperty(HostDiagRing.PROP_LOG_LEVEL);
+
+            // 1. Dedicated server (agentEnabled=false): onWorldSave drains MOD_LOG (including lines
+            //    queued by server commands drained during the save) immediately before onServerStop
+            //    or shutdown, and onServerStop(dir, false) drains trailing records without re-saving.
+            {
+                Path gd = Files.createDirectories(dir.resolve("ded-stop"));
+                Path worldDir = Files.createDirectories(gd.resolve("world")).toAbsolutePath();
+                MockBackend be = new MockBackend();
+                be.hooksMask = HostAbi.HOOK_WORLD_SAVE | HostAbi.HOOK_SHUTDOWN;
+                HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+                AtomicInteger saves = new AtomicInteger();
+                ByteArrayOutputStream liveOut = new ByteArrayOutputStream();
+                ByteArrayOutputStream liveErr = new ByteArrayOutputStream();
+                ByteArrayOutputStream lateOut = new ByteArrayOutputStream();
+                ByteArrayOutputStream lateErr = new ByteArrayOutputStream();
+                try {
+                    check(rt.ensureServerInitialized(), "i944/ded: init");
+                    rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                        @Override
+                        public boolean onServerCommand(int op, int fl, byte[] p, int off, int len) {
+                            if (op == HostAbi.CMD_EXEC) {
+                                check(rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                                    HostDiagRing.Severity.INFO, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                                    "savemod\tfrom-save-cmd")), "i944/ded: push cmd log");
+                            }
+                            return true;
+                        }
+                    });
+                    be.onDispatchHook = (fa, hb) -> {
+                        if (hb == HostAbi.HOOK_WORLD_SAVE) {
+                            int n = saves.incrementAndGet();
+                            check(rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                                HostDiagRing.Severity.INFO, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                                "savemod\tsave-info-" + n)), "i944/ded: push save info");
+                            check(rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                                HostDiagRing.Severity.WARN, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                                "savemod\tsave-warn-" + n)), "i944/ded: push save warn");
+                            check(rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                                HostDiagRing.Severity.ERROR, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                                "savemod\tsave-err-" + n)), "i944/ded: push save err");
+                            byte[] cmd = new byte[] { 'o', 'k' };
+                            check(rt.rings().serverCmd.tryPush(
+                                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EXEC, 0, cmd, 0, cmd.length)),
+                                "i944/ded: push CMD_EXEC");
+                        } else if (hb == HostAbi.HOOK_SHUTDOWN) {
+                            check(rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                                HostDiagRing.Severity.INFO, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                                "savemod\tshutdown-info")), "i944/ded: push shutdown info");
+                        }
+                        return 0;
+                    };
+                    long recBefore = rt.diagnostics().totalRecorded();
+                    System.setOut(new java.io.PrintStream(liveOut, true, StandardCharsets.UTF_8));
+                    System.setErr(new java.io.PrintStream(liveErr, true, StandardCharsets.UTF_8));
+                    rt.onWorldSave(worldDir);
+                    checkEq(1, saves.get(), "i944/ded: HOOK_WORLD_SAVE ran once");
+                    check(rt.rings().diag.peekLength() < 0, "i944/ded: diag ring empty after onWorldSave");
+                    checkEq(recBefore, rt.diagnostics().totalRecorded(), "i944/ded: MOD_LOG skips HostDiagRing");
+                    String outAfterSave = liveOut.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                    String errAfterSave = liveErr.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                    checkEq(1, countOccurrences(outAfterSave, "[Marrow/savemod INFO] save-info-1\n"),
+                        "i944/ded: save INFO emitted before stop/shutdown");
+                    checkEq(1, countOccurrences(outAfterSave, "[Marrow/savemod INFO] from-save-cmd\n"),
+                        "i944/ded: save command INFO emitted before stop/shutdown");
+                    checkEq(1, countOccurrences(errAfterSave, "[Marrow/savemod WARN] save-warn-1\n"),
+                        "i944/ded: save WARN emitted before stop/shutdown");
+                    checkEq(1, countOccurrences(errAfterSave, "[Marrow/savemod ERROR] save-err-1\n"),
+                        "i944/ded: save ERROR emitted before stop/shutdown");
+
+                    // Trailing log queued between saveAllChunks and stopServer exit (flushSave=false).
+                    check(rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.WARN, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                        "savemod\tpost-save-stop")), "i944/ded: push trailing stop log");
+                    rt.onServerStop(worldDir, false);
+                    checkEq(1, saves.get(), "i944/ded: onServerStop(false) does not double-save");
+                    check(rt.rings().diag.peekLength() < 0, "i944/ded: diag ring empty after onServerStop");
+                    String errAfterStop = liveErr.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                    checkEq(1, countOccurrences(errAfterStop, "[Marrow/savemod WARN] post-save-stop\n"),
+                        "i944/ded: trailing WARN emitted during onServerStop");
+
+                    // Swap streams to simulate shutdown() running later: save lines must not repeat,
+                    // and HOOK_SHUTDOWN lines still drain in shutdown().
+                    System.setOut(new java.io.PrintStream(lateOut, true, StandardCharsets.UTF_8));
+                    System.setErr(new java.io.PrintStream(lateErr, true, StandardCharsets.UTF_8));
+                    rt.shutdown();
+                    String lateOutText = lateOut.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                    String lateErrText = lateErr.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                    checkEq(0, countOccurrences(lateOutText, "save-info-1"), "i944/ded: save INFO not delayed");
+                    checkEq(0, countOccurrences(lateErrText, "save-err-1"), "i944/ded: save ERROR not delayed");
+                    checkEq(1, countOccurrences(lateOutText, "[Marrow/savemod INFO] shutdown-info\n"),
+                        "i944/ded: HOOK_SHUTDOWN INFO drained in shutdown");
+                } finally {
+                    System.setOut(prevOut);
+                    System.setErr(prevErr);
+                    rt.shutdown();
+                }
+            }
+
+            // 2. Dedicated server flushSave=true path (when saveAllChunks did not run) and
+            //    failure path (HOOK_WORLD_SAVE throws after emitting an ERROR MOD_LOG).
+            {
+                Path gd = Files.createDirectories(dir.resolve("ded-flush-and-throw"));
+                Path worldDir = Files.createDirectories(gd.resolve("world")).toAbsolutePath();
+                MockBackend be = new MockBackend();
+                be.hooksMask = HostAbi.HOOK_WORLD_SAVE;
+                HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+                AtomicBoolean shouldThrow = new AtomicBoolean(false);
+                ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+                ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+                try {
+                    check(rt.ensureServerInitialized(), "i944/flush: init");
+                    be.onDispatchHook = (fa, hb) -> {
+                        if (hb == HostAbi.HOOK_WORLD_SAVE) {
+                            if (shouldThrow.get()) {
+                                rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                                    HostDiagRing.Severity.ERROR, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                                    "savemod\tsave-failed-before-throw"));
+                                throw new IllegalStateException("simulated save failure");
+                            }
+                            rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                                HostDiagRing.Severity.INFO, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                                "savemod\tflush-on-stop"));
+                        }
+                        return 0;
+                    };
+                    System.setOut(new java.io.PrintStream(outBuf, true, StandardCharsets.UTF_8));
+                    System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+                    rt.onServerStop(worldDir, true);
+                    checkEq(1, countOccurrences(
+                        outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+                        "[Marrow/savemod INFO] flush-on-stop\n"),
+                        "i944/flush: onServerStop(true) drains save MOD_LOG immediately");
+
+                    shouldThrow.set(true);
+                    boolean threw = false;
+                    try {
+                        rt.onWorldSave(worldDir);
+                    } catch (IllegalStateException expected) {
+                        threw = true;
+                    }
+                    check(threw, "i944/throw: onWorldSave propagates unexpected exception");
+                    check(rt.rings().diag.peekLength() < 0, "i944/throw: diag ring drained in finally");
+                    checkEq(1, countOccurrences(
+                        errBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+                        "[Marrow/savemod ERROR] save-failed-before-throw\n"),
+                        "i944/throw: ERROR MOD_LOG still emitted when save throws");
+                } finally {
+                    System.setOut(prevOut);
+                    System.setErr(prevErr);
+                    rt.shutdown();
+                }
+            }
+
+            // 3. Integrated server (dedicatedServer=false, agentEnabled=false): onWorldSave,
+            //    onServerStop, and onDisconnect drain immediately without waiting for any tick.
+            {
+                Path gd = Files.createDirectories(dir.resolve("integrated"));
+                Path spDir = Files.createDirectories(gd.resolve("sp")).toAbsolutePath();
+                Path remDir = Files.createDirectories(gd.resolve("remote")).toAbsolutePath();
+                MockBackend be = new MockBackend();
+                be.hooksMask = HostAbi.HOOK_WORLD_SAVE;
+                HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, false);
+                AtomicInteger saves = new AtomicInteger();
+                ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+                ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+                try {
+                    check(rt.init(0L), "i944/int: init");
+                    be.onDispatchHook = (fa, hb) -> {
+                        if (hb == HostAbi.HOOK_WORLD_SAVE) {
+                            int n = saves.incrementAndGet();
+                            rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                                HostDiagRing.Severity.INFO, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                                "spmod\tsave-" + n));
+                        }
+                        return 0;
+                    };
+                    System.setOut(new java.io.PrintStream(outBuf, true, StandardCharsets.UTF_8));
+                    System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+                    rt.onWorldSave(spDir);
+                    checkEq(1, countOccurrences(
+                        outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+                        "[Marrow/spmod INFO] save-1\n"),
+                        "i944/int: onWorldSave drains without onClientTick/onServerTick");
+                    rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.INFO, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                        "spmod\tstop-tail"));
+                    rt.onServerStop(spDir, false);
+                    checkEq(1, countOccurrences(
+                        outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+                        "[Marrow/spmod INFO] stop-tail\n"),
+                        "i944/int: onServerStop drains trailing MOD_LOG");
+                    rt.onWorldLoad(remDir);
+                    rt.onDisconnect();
+                    checkEq(1, countOccurrences(
+                        outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+                        "[Marrow/spmod INFO] save-2\n"),
+                        "i944/int: onDisconnect drains remote-save MOD_LOG");
+                } finally {
+                    System.setOut(prevOut);
+                    System.setErr(prevErr);
+                    rt.shutdown();
+                }
+            }
+
+            // 4. Multi-pass drain (> 1024 records in a single save and in shutdown).
+            {
+                Path gd = Files.createDirectories(dir.resolve("multipass"));
+                Path worldDir = Files.createDirectories(gd.resolve("world")).toAbsolutePath();
+                MockBackend be = new MockBackend();
+                be.hooksMask = HostAbi.HOOK_WORLD_SAVE | HostAbi.HOOK_SHUTDOWN;
+                HostCoreRuntime rt = new HostCoreRuntime(
+                    be, gd, HostAbi.MC_26_4_1, true, false, true,
+                    65_536L, 65_536L, 131_072L, new HostDiagRing());
+                final int batch = 1_100;
+                ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+                ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+                try {
+                    check(rt.ensureServerInitialized(), "i944/mp: init");
+                    be.onDispatchHook = (fa, hb) -> {
+                        String tag = hb == HostAbi.HOOK_WORLD_SAVE ? "sv" : (hb == HostAbi.HOOK_SHUTDOWN ? "sd" : null);
+                        if (tag != null) {
+                            for (int i = 0; i < batch; i++) {
+                                check(rt.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                                    HostDiagRing.Severity.INFO, -1, HostCoreRuntime.DIAG_MOD_LOG,
+                                    "m\t" + tag + "-" + i)), "i944/mp: push " + tag + "-" + i);
+                            }
+                        }
+                        return 0;
+                    };
+                    System.setOut(new java.io.PrintStream(outBuf, true, StandardCharsets.UTF_8));
+                    System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+                    rt.onWorldSave(worldDir);
+                    check(rt.rings().diag.peekLength() < 0, "i944/mp: all 1100 save records drained");
+                    String svOut = outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                    checkEq(1, countOccurrences(svOut, "[Marrow/m INFO] sv-0\n"), "i944/mp: first save line");
+                    checkEq(1, countOccurrences(svOut, "[Marrow/m INFO] sv-" + (batch - 1) + "\n"),
+                        "i944/mp: last save line beyond 1024");
+                    outBuf.reset();
+                    rt.shutdown();
+                    check(rt.rings().diag.peekLength() < 0, "i944/mp: all 1100 shutdown records drained");
+                    String sdOut = outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                    checkEq(1, countOccurrences(sdOut, "[Marrow/m INFO] sd-" + (batch - 1) + "\n"),
+                        "i944/mp: last shutdown line beyond 1024");
+                } finally {
+                    System.setOut(prevOut);
+                    System.setErr(prevErr);
+                    rt.shutdown();
+                }
+            }
+
+            // 5. CoreClassTransformer redirects Log4j 2 DefaultShutdownCallbackRegistry's
+            //    addShutdownHook/removeShutdownHook in all (headless, dedicatedServer) modes,
+            //    and refuses to half-patch a class missing removeShutdownHook.
+            {
+                String target = HostCoreAgent.LOG4J_SHUTDOWN_REGISTRY_INTERNAL_NAME;
+                for (boolean headless : new boolean[] { false, true }) {
+                    for (boolean ded : new boolean[] { false, true }) {
+                        HostCoreAgent.CoreClassTransformer tx =
+                            new HostCoreAgent.CoreClassTransformer(headless, ded, new HostDiagRing(16, 0L));
+                        check(tx.mayTransformClass(target),
+                            "i944/log4j: mayTransformClass headless=" + headless + " ded=" + ded);
+                    }
+                }
+                java.lang.constant.ClassDesc selfCd = java.lang.constant.ClassDesc.ofInternalName(target);
+                java.lang.constant.ClassDesc refCd = java.lang.constant.ClassDesc.ofInternalName("java/lang/ref/Reference");
+                java.lang.constant.ClassDesc weakCd = java.lang.constant.ClassDesc.ofInternalName("java/lang/ref/WeakReference");
+                java.lang.constant.ClassDesc rtCd = java.lang.constant.ClassDesc.ofInternalName("java/lang/Runtime");
+                java.lang.constant.ClassDesc thCd = java.lang.constant.ClassDesc.ofInternalName("java/lang/Thread");
+                java.lang.constant.ClassDesc objCd = java.lang.constant.ClassDesc.ofInternalName("java/lang/Object");
+                java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of();
+                byte[] synth = cf.build(selfCd, cb -> {
+                    cb.withFlags(java.lang.classfile.ClassFile.ACC_PUBLIC);
+                    cb.withField("shutdownHookRef", refCd, java.lang.classfile.ClassFile.ACC_PRIVATE);
+                    cb.withMethodBody("<init>", java.lang.constant.MethodTypeDesc.ofDescriptor("()V"),
+                        java.lang.classfile.ClassFile.ACC_PUBLIC, xb -> {
+                            xb.aload(0);
+                            xb.invokespecial(objCd, "<init>", java.lang.constant.MethodTypeDesc.ofDescriptor("()V"));
+                            xb.return_();
+                        });
+                    cb.withMethodBody("addShutdownHook",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Thread;)V"),
+                        java.lang.classfile.ClassFile.ACC_PRIVATE, xb -> {
+                            xb.aload(0);
+                            xb.new_(weakCd);
+                            xb.dup();
+                            xb.aload(1);
+                            xb.invokespecial(weakCd, "<init>",
+                                java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)V"));
+                            xb.putfield(selfCd, "shutdownHookRef", refCd);
+                            xb.invokestatic(rtCd, "getRuntime",
+                                java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Runtime;"));
+                            xb.aload(1);
+                            xb.invokevirtual(rtCd, "addShutdownHook",
+                                java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Thread;)V"));
+                            xb.return_();
+                        });
+                    cb.withMethodBody("removeShutdownHook",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("()V"),
+                        java.lang.classfile.ClassFile.ACC_PRIVATE, xb -> {
+                            xb.aload(0);
+                            xb.getfield(selfCd, "shutdownHookRef", refCd);
+                            xb.invokevirtual(refCd, "get",
+                                java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Object;"));
+                            xb.checkcast(thCd);
+                            xb.astore(1);
+                            xb.aload(1);
+                            xb.ifThen(java.lang.classfile.Opcode.IFNONNULL, tb -> {
+                                tb.invokestatic(rtCd, "getRuntime",
+                                    java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Runtime;"));
+                                tb.aload(1);
+                                tb.invokevirtual(rtCd, "removeShutdownHook",
+                                    java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Thread;)Z"));
+                                tb.pop();
+                            });
+                            xb.return_();
+                        });
+                });
+                HostDiagRing txDiag = new HostDiagRing(16, 0L);
+                HostCoreAgent.CoreClassTransformer dedTx =
+                    new HostCoreAgent.CoreClassTransformer(false, true, txDiag);
+                byte[] patched = dedTx.transform(
+                    HostCoreAgent.class.getClassLoader(), target, null, null, synth);
+                check(patched != null, "i944/log4j: patched bytes returned in non-headless dedicated mode");
+                checkEq(0, cf.verify(patched).size(), "i944/log4j: patched bytecode verifies cleanly");
+                checkEq(1L, dedTx.transformedCount(), "i944/log4j: transformedCount incremented");
+                checkEq(0L, dedTx.errorCount(), "i944/log4j: zero transform errors");
+                Set<String> calls = new java.util.HashSet<String>();
+                for (java.lang.classfile.MethodModel mm : cf.parse(patched).methods()) {
+                    if (mm.code().isEmpty()) continue;
+                    for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                        if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                            calls.add(ii.owner().asInternalName() + "." + ii.name().stringValue()
+                                + ii.typeSymbol().descriptorString());
+                        }
+                    }
+                }
+                check(calls.contains(
+                    "com/marrow/hostcore/HostCoreAgent$Boot.addPostShutdownHook(Ljava/lang/Runtime;Ljava/lang/Thread;)V"),
+                    "i944/log4j: addShutdownHook redirected to addPostShutdownHook");
+                check(calls.contains(
+                    "com/marrow/hostcore/HostCoreAgent$Boot.removePostShutdownHook(Ljava/lang/Runtime;Ljava/lang/Thread;)Z"),
+                    "i944/log4j: removeShutdownHook redirected to removePostShutdownHook");
+                check(!calls.contains("java/lang/Runtime.addShutdownHook(Ljava/lang/Thread;)V"),
+                    "i944/log4j: no direct Runtime.addShutdownHook left");
+                check(!calls.contains("java/lang/Runtime.removeShutdownHook(Ljava/lang/Thread;)Z"),
+                    "i944/log4j: no direct Runtime.removeShutdownHook left");
+
+                // Missing removeShutdownHook fails atomically (returns null, logs TRANSFORM_ERROR).
+                byte[] incomplete = cf.build(selfCd, cb -> {
+                    cb.withFlags(java.lang.classfile.ClassFile.ACC_PUBLIC);
+                    cb.withMethodBody("addShutdownHook",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Thread;)V"),
+                        java.lang.classfile.ClassFile.ACC_PRIVATE, xb -> {
+                            xb.invokestatic(rtCd, "getRuntime",
+                                java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Runtime;"));
+                            xb.aload(1);
+                            xb.invokevirtual(rtCd, "addShutdownHook",
+                                java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Thread;)V"));
+                            xb.return_();
+                        });
+                });
+                HostDiagRing badDiag = new HostDiagRing(16, 0L);
+                HostCoreAgent.CoreClassTransformer badTx =
+                    new HostCoreAgent.CoreClassTransformer(false, true, badDiag);
+                check(badTx.transform(HostCoreAgent.class.getClassLoader(), target, null, null, incomplete) == null,
+                    "i944/log4j: incomplete registry not half-patched");
+                checkEq(1L, badTx.errorCount(), "i944/log4j: incomplete registry increments errorCount");
+                check(hasDiag(badDiag, HostDiagRing.Severity.ERROR, "TRANSFORM_ERROR"),
+                    "i944/log4j: incomplete registry records TRANSFORM_ERROR");
+            }
+        } finally {
+            System.setOut(prevOut);
+            System.setErr(prevErr);
+            if (prevLevel == null) {
+                System.clearProperty(HostDiagRing.PROP_LOG_LEVEL);
+            } else {
+                System.setProperty(HostDiagRing.PROP_LOG_LEVEL, prevLevel);
+            }
+        }
+    }
     private static void deleteRecursive(Path root) throws IOException {
         if (root == null || !Files.exists(root)) return;
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {

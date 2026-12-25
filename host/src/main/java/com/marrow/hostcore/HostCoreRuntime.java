@@ -7283,14 +7283,21 @@ public final class HostCoreRuntime {
                 lastPublishedClientStateJson = null;
             }
         }
-        int out = dispatchIfActive(HostAbi.HOOK_WORLD_SAVE);
-        drainServerCommands();
-        if (dir != null && Files.isDirectory(dir)) {
-            try {
-                VersionPolicy.writeWorldLock(dir, this.mcVersion, this.requiredPackHash, activeClotPaths());
-            } catch (IOException e) {
-                diagRing.warn("WORLD_LOCK_WRITE_FAIL", "Failed writing .marrow/pack.lock.json in " + dir + ": " + e.getMessage());
+        int out = 0;
+        try {
+            out = dispatchIfActive(HostAbi.HOOK_WORLD_SAVE);
+            drainServerCommands();
+            if (dir != null && Files.isDirectory(dir)) {
+                try {
+                    VersionPolicy.writeWorldLock(dir, this.mcVersion, this.requiredPackHash, activeClotPaths());
+                } catch (IOException e) {
+                    diagRing.warn("WORLD_LOCK_WRITE_FAIL", "Failed writing .marrow/pack.lock.json in " + dir + ": " + e.getMessage());
+                }
             }
+        } finally {
+            // Drain MOD_LOG and native diagnostics immediately so the final save during server stop
+            // reaches logs/latest.log and the console without waiting for another tick or JVM exit.
+            drainAllNativeDiag();
         }
         return out;
     }
@@ -7348,8 +7355,15 @@ public final class HostCoreRuntime {
      * during shutdown. Server commands that still wait are dropped.
      */
     public void onServerStop(Path targetWorldDir, boolean flushSave) {
-        stopServerInternal(true, targetWorldDir, flushSave);
-        discardServerCommands();
+        try {
+            stopServerInternal(true, targetWorldDir, flushSave);
+        } finally {
+            try {
+                discardServerCommands();
+            } finally {
+                drainAllNativeDiag();
+            }
+        }
     }
 
     /**
@@ -7359,8 +7373,15 @@ public final class HostCoreRuntime {
      */
     public void onDisconnect() {
         this.pendingOldLightingChunkRebuild.set(false);
-        stopServerInternal(false, null, true);
-        clearWorldFramePose();
+        try {
+            stopServerInternal(false, null, true);
+        } finally {
+            try {
+                clearWorldFramePose();
+            } finally {
+                drainAllNativeDiag();
+            }
+        }
     }
 
     /**
@@ -7707,7 +7728,7 @@ public final class HostCoreRuntime {
             this.pendingClearBatchMetaPoison = true;
         }
         componentBridgeEpoch.incrementAndGet();
-        drainNativeDiag();
+        drainAllNativeDiag();
         if (bridgeInstalled) {
             uninstallFromBridge();
         }
@@ -7727,7 +7748,7 @@ public final class HostCoreRuntime {
                     throw (VirtualMachineError) t;
                 }
             }
-            drainNativeDiag();
+            drainAllNativeDiag();
         } finally {
             diagRing.flushPreBootstrapLogs();
         }
@@ -12039,6 +12060,25 @@ public final class HostCoreRuntime {
                 publishedDiagJson = json;
             }
         }
+    }
+
+    /**
+     * Drains all currently queued native diagnostic and {@code MOD_LOG} records in bounded
+     * {@link #drainNativeDiag()} passes so save, stop, and shutdown boundaries do not leave
+     * records behind when more than {@value #MAX_DRAIN_PER_CALL} entries are queued.
+     */
+    public int drainAllNativeDiag() {
+        long maxRecords = Math.max(1L, diagRingCap / 4L);
+        int maxPasses = (int) Math.max(1L, Math.min(64L, (maxRecords + MAX_DRAIN_PER_CALL - 1L) / MAX_DRAIN_PER_CALL));
+        int total = 0;
+        for (int pass = 0; pass < maxPasses; pass++) {
+            int drained = drainNativeDiag();
+            total += drained;
+            if (drained < MAX_DRAIN_PER_CALL) {
+                break;
+            }
+        }
+        return total;
     }
 
     /** Drains structured diagnostic records emitted by native code into {@link #diagnostics()}. */
