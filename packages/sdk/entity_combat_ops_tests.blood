@@ -140,7 +140,7 @@ priv fn mld1_zero_alloc_probe() -> bool {
 test "pillar_m_pr2_traits_scalars_snbt_and_living_damaged" {
     assert TRAIT_WALK_ON_WATER == (1u32 << 8u32)
     assert TRAIT_NO_WATER_MINE_PENALTY == (1u32 << 18u32)
-    assert TRAIT_MASK == ((1u32 << 19u32) - 1u32)
+    assert TRAIT_MASK == ((1u32 << 21u32) - 1u32)
     assert TRAIT_STAT_SWIM_SPEED_MULT == 1u16 && TRAIT_STAT_NIGHT_VISION_SCALE == 11u16
     assert trait_stat_default(TRAIT_STAT_SWIM_SPEED_MULT) == 1.0f32
     assert trait_stat_default(TRAIT_STAT_ICE_SLIP_RESISTANCE) == 0.0f32

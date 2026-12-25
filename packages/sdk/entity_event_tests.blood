@@ -20,11 +20,11 @@ priv fn check_entity_event_helpers_zero_alloc() -> bool {
     if entity_event_entity(other) != ai.ENTITY_NULL { return false }
     if entity_event_def_id(other) != 0u32 { return false }
 
-    // Out-of-range kinds (0 and 5..=15) normalize to 0.
+    // Out-of-range kinds (0 and 6..=15) normalize to 0.
     let bad0: EventContext = entity_event_context(0u32, eid, 5u32, 0i32, 0i32, 0i32, 0i32, 0u32)
-    let bad5: EventContext = entity_event_context(5u32, eid, 5u32, 0i32, 0i32, 0i32, 0i32, 0u32)
+    let bad6: EventContext = entity_event_context(6u32, eid, 5u32, 0i32, 0i32, 0i32, 0i32, 0u32)
     let bad_raw: EventContext = EventContext { flags: 0x0Fu32 << 24u32, ..ev }
-    if entity_event_kind(bad0) != 0u32 || entity_event_kind(bad5) != 0u32 || entity_event_kind(bad_raw) != 0u32 {
+    if entity_event_kind(bad0) != 0u32 || entity_event_kind(bad6) != 0u32 || entity_event_kind(bad_raw) != 0u32 {
         return false
     }
     if entity_event_entity(bad_raw) != ai.ENTITY_NULL || entity_event_def_id(bad_raw) != 0u32 {
@@ -41,6 +41,7 @@ test "entity_event_helpers_and_constants_zero_alloc" {
     assert ENTITY_EVENT_DEATH == 2u32
     assert ENTITY_EVENT_REMOVED == 3u32
     assert ENTITY_EVENT_LOADED == 4u32
+    assert ENTITY_EVENT_ITEM_IN_FLUID == 5u32
     assert ENTITY_EVENT_MAX_DAMAGES_PER_DRAIN == 16u32
     assert check_entity_event_helpers_zero_alloc()
 

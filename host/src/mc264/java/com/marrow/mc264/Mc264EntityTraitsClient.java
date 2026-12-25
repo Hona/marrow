@@ -120,4 +120,36 @@ public final class Mc264EntityTraitsClient {
         Mc264PickupAnvil.putLe64(out, 12, ih);
         return respLen;
     }
+
+    /** Returns {@code true} when the local client player currently carries {@code TRAIT_PHASE_WALLS}. */
+    static boolean isLocalPlayerPhasing() {
+        if (!Mc264EntityTraits.hasAnyPhasingEntity()) return false;
+        net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+        net.minecraft.client.player.LocalPlayer lp = mc != null ? mc.player : null;
+        return lp != null && Mc264EntityTraits.hasPhaseWallsTrait(lp);
+    }
+
+    /**
+     * Client-only {@code TAIL} hook on {@code GuiGraphicsExtractor.itemBar(ItemStack, int, int)}.
+     * Draws an optional {@code MITD} v2 {@code BAR_FLAG_SECONDARY_ROW} fill bar at {@code y + 11}
+     * when the primary bar is visible, or {@code y + 13} otherwise.
+     */
+    public static void onItemBarTail(
+        net.minecraft.client.gui.GuiGraphicsExtractor gfx, ItemStack stack, int x, int y
+    ) {
+        if (!Mc264ItemDisplay.hasAnySecondaryBar() || gfx == null || stack == null || stack.isEmpty()) {
+            return;
+        }
+        com.marrow.hostcore.ItemDisplay.BarDef sec = Mc264ItemDisplay.secondaryBarOf(stack.getItem());
+        if (sec == null || sec.visMode() == com.marrow.hostcore.ItemDisplay.BAR_VIS_NONE
+            || !Mc264ItemDisplay.isBarVisible(stack, sec)) {
+            return;
+        }
+        int bx = x + 2;
+        int by = stack.isBarVisible() ? y + 11 : y + 13;
+        int w = Mc264ItemDisplay.getBarWidth(stack, sec);
+        int rgb = Mc264ItemDisplay.getBarColor(stack, sec);
+        gfx.fill(net.minecraft.client.gui.GuiPipeline.DEFAULT, bx, by, bx + 13, by + 2, 0xFF00_0000);
+        gfx.fill(net.minecraft.client.gui.GuiPipeline.DEFAULT, bx, by, bx + w, by + 1, 0xFF00_0000 | (rgb & 0x00FF_FFFF));
+    }
 }

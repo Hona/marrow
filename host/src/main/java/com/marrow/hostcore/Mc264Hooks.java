@@ -92,6 +92,7 @@ public final class Mc264Hooks {
     public static final String SPAWN_HOOKS = "com/marrow/mc264/Mc264SpawnHooks";
     public static final String ENTITY_TRAITS = "com/marrow/mc264/Mc264EntityTraits";
     public static final String ENTITY_TRAITS_CLIENT = "com/marrow/mc264/Mc264EntityTraitsClient";
+    public static final String ENTITY_CONTROL = "com/marrow/mc264/Mc264EntityControl";
     public static final String PROJECTILES = "com/marrow/mc264/Mc264Projectiles";
     public static final String CUSTOM_BREWING = "com/marrow/mc264/MarrowCustomBrewingRecipe";
     public static final String PICKUP_ANVIL = "com/marrow/mc264/Mc264PickupAnvil";
@@ -296,6 +297,7 @@ public final class Mc264Hooks {
     public static final String CLS_ENTITY_TYPE = "net/minecraft/world/entity/EntityType";
     public static final String CLS_ENTITY_STORAGE = "net/minecraft/world/level/chunk/storage/EntityStorage";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
+    public static final String CLS_MOB = "net/minecraft/world/entity/Mob";
     public static final String CLS_PIGLIN_AI = "net/minecraft/world/entity/monster/piglin/PiglinAi";
     public static final String CLS_POWDER_SNOW_BLOCK = "net/minecraft/world/level/block/PowderSnowBlock";
     public static final String CLS_ITEM_ENTITY = "net/minecraft/world/entity/item/ItemEntity";
@@ -657,7 +659,13 @@ public final class Mc264Hooks {
         Map.entry(CLS_ABSTRACT_FURNACE_BLOCK_ENTITY, List.of(
             // Vanilla only calls setChanged() on slot 0 when the item/components change; fuel (1),
             // output (2), and same-item slot-0 count changes skip it (furnace, blast furnace, smoker).
-            containerDirtyTail("setItem", "(ILnet/minecraft/world/item/ItemStack;)V")
+            containerDirtyTail("setItem", "(ILnet/minecraft/world/item/ItemStack;)V"),
+            Hook.headVeto(
+                "consumeFuel",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/NonNullList;Lnet/minecraft/world/item/ItemStack;)V",
+                ENTITY_CONTROL, "onFurnaceConsumeFuel",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/NonNullList;Lnet/minecraft/world/item/ItemStack;)Z",
+                Arg.aload(0), Arg.aload(1), Arg.aload(2), Arg.aload(3))
         )),
         Map.entry(CLS_HOPPER_BLOCK_ENTITY, List.of(
             // Both overrides bypass BaseContainerBlockEntity and never call setChanged().
@@ -910,6 +918,19 @@ public final class Mc264Hooks {
                     "(Lnet/minecraft/world/item/ItemStack;)Z"),
                 PICKUP_ANVIL, "onItemEntityInventoryAdd",
                 "(Lnet/minecraft/world/entity/player/Inventory;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/item/ItemEntity;Lnet/minecraft/world/entity/player/Player;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail(
+                "tick", "()V",
+                ENTITY_CONTROL, "onItemEntityTick",
+                "(Lnet/minecraft/world/entity/item/ItemEntity;)V",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_MOB, List.of(
+            Hook.headVeto(
+                "setTarget",
+                "(Lnet/minecraft/world/entity/LivingEntity;)V",
+                ENTITY_CONTROL, "shouldVetoMobSetTarget",
+                "(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/entity/LivingEntity;)Z",
                 Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_ABSTRACT_ARROW, List.of(
@@ -1566,6 +1587,11 @@ public final class Mc264Hooks {
                 ENTITY_TRAITS, "filterIsInRain",
                 "(ZLnet/minecraft/world/entity/Entity;)Z",
                 Arg.THIS),
+            Hook.headVeto(
+                "isInWall", "()Z",
+                ENTITY_TRAITS, "shouldSkipInWall",
+                "(Lnet/minecraft/world/entity/Entity;)Z",
+                Arg.THIS),
             Hook.redirectInvoke(
                 "checkFallDamage",
                 "(ZLnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;)V",
@@ -1804,6 +1830,18 @@ public final class Mc264Hooks {
                 InvokeMatch.first(CLS_PLAYER, "isEyeInFluid", "(Lnet/minecraft/tags/TagKey;)Z"),
                 ENTITY_TRAITS, "filterDestroySpeedEyeInFluid",
                 "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/tags/TagKey;)Z"),
+            Hook.redirectInvoke(
+                "getDestroySpeed",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)F",
+                InvokeMatch.first(CLS_PLAYER, "onGround", "()Z"),
+                ENTITY_TRAITS, "filterDestroySpeedOnGround",
+                "(Lnet/minecraft/world/entity/player/Player;)Z"),
+            Hook.tailFilterReturn(
+                "getDestroySpeed",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)F",
+                ENTITY_TRAITS, "filterDestroySpeed",
+                "(FLnet/minecraft/world/entity/player/Player;)F",
+                Arg.THIS),
             Hook.tailFilterReturn(
                 "hasCorrectToolForDrops",
                 "(Lnet/minecraft/world/level/block/state/BlockState;)Z",
@@ -2170,7 +2208,18 @@ public final class Mc264Hooks {
                 BLOCK_EXTRAS, "hasLargeCollisionShape",
                 "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/CollisionGetter;Lnet/minecraft/core/BlockPos;)Z",
                 Arg.field(CLS_BLOCK_COLLISIONS, "collisionGetter", "Lnet/minecraft/world/level/CollisionGetter;"),
-                Arg.field(CLS_BLOCK_COLLISIONS, "pos", "Lnet/minecraft/core/BlockPos$MutableBlockPos;"))
+                Arg.field(CLS_BLOCK_COLLISIONS, "pos", "Lnet/minecraft/core/BlockPos$MutableBlockPos;")),
+            Hook.redirectInvoke(
+                "computeNext",
+                "()Ljava/lang/Object;",
+                InvokeMatch.first(
+                    "net/minecraft/world/phys/shapes/CollisionContext",
+                    "getCollisionShape",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/CollisionGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;"),
+                ENTITY_TRAITS, "filterPhaseCollisionShape",
+                "(Lnet/minecraft/world/phys/shapes/CollisionContext;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/CollisionGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/AABB;Z)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+                Arg.field(CLS_BLOCK_COLLISIONS, "box", "Lnet/minecraft/world/phys/AABB;"),
+                Arg.field(CLS_BLOCK_COLLISIONS, "onlySuffocatingBlocks", "Z"))
         )),
         Map.entry(CLS_EXPLOSION_DAMAGE_CALC, List.of(
             Hook.tailFilterReturn(
@@ -2203,7 +2252,14 @@ public final class Mc264Hooks {
                     "destroyBlock",
                     "(Lnet/minecraft/core/BlockPos;ZLnet/minecraft/world/entity/Entity;)Z"),
                 COLLISION_POLICY, "onWitherDestroyBlock",
-                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;ZLnet/minecraft/world/entity/Entity;)Z")
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;ZLnet/minecraft/world/entity/Entity;)Z"),
+            Hook.tail(
+                "<init>",
+                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V",
+                ENTITY_CONTROL, "onWitherBossInit",
+                "(Lnet/minecraft/world/entity/boss/wither/WitherBoss;Lnet/minecraft/server/level/ServerBossEvent;)V",
+                Arg.THIS,
+                Arg.field(CLS_WITHER_BOSS, "bossEvent", "Lnet/minecraft/server/level/ServerBossEvent;"))
         )),
         Map.entry(CLS_ENDER_DRAGON, List.of(
             Hook.redirectInvoke(
@@ -2240,6 +2296,12 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)I",
                 VIRTUAL_REDSTONE, "filterGetDirectSignal",
                 "(ILnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)I",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3)),
+            Hook.tailFilterReturn(
+                "getDestroyProgress",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)F",
+                ENTITY_CONTROL, "filterDestroyProgress",
+                "(FLnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)F",
                 Arg.aload(1), Arg.aload(2), Arg.aload(3))
         )),
         Map.entry(CLS_VEGETATION_BLOCK, List.of(
@@ -3681,7 +3743,13 @@ public final class Mc264Hooks {
                 Arg.aload(2)),
             Hook.head("extractDeferredElements", "()V",
                 TOOLTIP_BRIDGE, "onBeforeExtractDeferredElements", DESC_TOAST_EXTRACT,
-                Arg.THIS)
+                Arg.THIS),
+            Hook.tail(
+                "itemBar",
+                "(Lnet/minecraft/world/item/ItemStack;II)V",
+                ENTITY_TRAITS_CLIENT, "onItemBarTail",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/item/ItemStack;II)V",
+                Arg.THIS, Arg.aload(1), Arg.iload(2), Arg.iload(3))
         )),
         // Per-item premultiplied RGBA tint/alpha for MHP1 Ui.item_ex (zero-cost when untinted).
         Map.entry(CLS_GUI_RENDER_STATE, List.of(

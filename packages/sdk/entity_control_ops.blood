@@ -1,0 +1,381 @@
+namespace marrow
+
+// Entity SNBT snapshot (`WorldRead.entity_save_nbt`), `BlockEntityTicker` acceleration
+// (`WorldWrite.tick_block_entity`), per-slot entity control flags (`WorldWrite.entity_set_flags`),
+// general `Mob` target control & timed ignore veto (`WorldWrite.entity_set_target`),
+// air supply (`WorldWrite.entity_set_air_supply`), and per-player per-position break-speed
+// multipliers (`WorldWrite.player_set_break_speed_mult`).
+
+/// `WorldRead.entity_save_nbt` flag bit 0: remove `UUID` from the returned SNBT compound.
+pub const ENTITY_SAVE_STRIP_UUID: u32 = 1u32 << 0u32
+/// `WorldRead.entity_save_nbt` flag bit 1: remove `Pos`, `Motion`, `Rotation`, `fall_distance`, and `PortalCooldown`.
+pub const ENTITY_SAVE_STRIP_POS: u32 = 1u32 << 1u32
+/// `WorldRead.entity_save_nbt` flag bit 2: remove `Passengers` to prevent nested-passenger dupes.
+pub const ENTITY_SAVE_STRIP_PASSENGERS: u32 = 1u32 << 2u32
+/// `WorldRead.entity_save_nbt` flag bit 3: remove `Inventory`, `Items`, `equipment`, `HandItems`, and `ArmorItems`.
+pub const ENTITY_SAVE_STRIP_INVENTORY: u32 = 1u32 << 3u32
+/// `WorldRead.entity_save_nbt` flag bit 4: remove `active_effects` and `ActiveEffects`.
+pub const ENTITY_SAVE_STRIP_EFFECTS: u32 = 1u32 << 4u32
+/// Bitmask of all valid `ENTITY_SAVE_STRIP_*` flags.
+pub const ENTITY_SAVE_FLAGS_MASK: u32 = (1u32 << 5u32) - 1u32
+/// Maximum UTF-8 SNBT byte length returned by `WorldRead.entity_save_nbt` (`65536`).
+/// Note: `WorldWrite.spawn_entity_nbt` currently accepts up to `SNBT_MAX_BYTES` (`16384`).
+pub const ENTITY_SAVE_SNBT_MAX_BYTES: u64 = 65_536u64
+
+/// Maximum extra `BlockEntityTicker` ticks executed by a single `WorldWrite.tick_block_entity` call (`256`).
+pub const TICK_BE_MAX_PER_CALL: u16 = 256u16
+/// Global per-server-tick budget of extra `BlockEntityTicker` ticks across all mods (`8192`).
+pub const TICK_BE_MAX_PER_SERVER_TICK: u32 = 8_192u32
+
+/// `WorldWrite.entity_set_flags` bit 0: `Mob.setNoAi`.
+pub const ENT_CTRL_NO_AI: u32 = 1u32 << 0u32
+/// `WorldWrite.entity_set_flags` bit 1: `Entity.setNoGravity`.
+pub const ENT_CTRL_NO_GRAVITY: u32 = 1u32 << 1u32
+/// `WorldWrite.entity_set_flags` bit 2: `Entity.setSilent`.
+pub const ENT_CTRL_SILENT: u32 = 1u32 << 2u32
+/// `WorldWrite.entity_set_flags` bit 3: hide `WitherBoss.bossEvent` (`setVisible(false)`).
+pub const ENT_CTRL_HIDE_BOSS_BAR: u32 = 1u32 << 3u32
+/// Bitmask of all valid `ENT_CTRL_*` flags.
+pub const ENT_CTRL_FLAGS_MASK: u32 = (1u32 << 4u32) - 1u32
+
+/// Maximum `ignore_ticks` retained by `WorldWrite.entity_set_target` (`72000`, 1 hour; larger values clamp).
+pub const ENTITY_TARGET_IGNORE_MAX_TICKS: u32 = 72_000u32
+/// Maximum tracked mobs holding `WorldWrite.entity_set_target` ignore rules (`16384`).
+pub const ENTITY_TARGET_IGNORE_MAX_ENTRIES: u64 = 16_384u64
+
+/// Maximum break-speed multiplier accepted by `WorldWrite.player_set_break_speed_mult` and `TRAIT_STAT_BREAK_SPEED_MULT`.
+pub const BREAK_SPEED_MULT_MAX: f32 = 100_000.0f32
+
+/// Validates `WorldRead.entity_save_nbt` arguments.
+@budget(max_heap_allocs: 0)
+pub fn entity_save_nbt_args_ok(entity: ai.EntityId, flags: u32) -> bool {
+    entity.bits != 0u64 && (flags & (~ENTITY_SAVE_FLAGS_MASK)) == 0u32
+}
+
+/// Validates `WorldWrite.entity_set_flags` arguments (rejects null entity, unknown bits, and overlapping masks).
+@budget(max_heap_allocs: 0)
+pub fn entity_set_flags_args_ok(entity: ai.EntityId, set_mask: u32, clear_mask: u32) -> bool {
+    entity.bits != 0u64
+        && (set_mask & (~ENT_CTRL_FLAGS_MASK)) == 0u32
+        && (clear_mask & (~ENT_CTRL_FLAGS_MASK)) == 0u32
+        && (set_mask & clear_mask) == 0u32
+}
+
+/// Validates `WorldWrite.player_set_break_speed_mult` arguments.
+@budget(max_heap_allocs: 0)
+pub fn break_speed_mult_args_ok(player: ai.EntityId, mult: f32) -> bool {
+    player.bits != 0u64 && std.f32.is_finite(mult) && mult >= 0.0f32
+}
+
+/// Recorded `WorldWrite.tick_block_entity` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBeExtraTick {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Executed extra tick count (clamped to `TICK_BE_MAX_PER_CALL`).
+    pub extra_ticks: u16
+}
+
+/// One simulated per-`(owner_slot, entity_id)` `ENT_CTRL_*` contribution in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimEntityCtrlFlags {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Target entity ID bits.
+    pub entity_id: u64
+    /// Active `ENT_CTRL_*` mask owned by `owner_slot`.
+    pub mask: u32
+}
+
+/// One simulated `WorldWrite.entity_set_target` ignore rule in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimEntityTargetIgnore {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Mob entity ID bits.
+    pub mob_id: u64
+    /// Ignored entity ID bits (`0` = all targets).
+    pub ignored_id: u64
+    /// Remaining/requested ignore ticks (clamped to `ENTITY_TARGET_IGNORE_MAX_TICKS`).
+    pub ignore_ticks: u32
+}
+
+/// One simulated `WorldWrite.player_set_break_speed_mult` override in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBreakSpeedOverride {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Player entity ID bits.
+    pub player_id: u64
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Multiplier in `[0.0, BREAK_SPEED_MULT_MAX]`.
+    pub mult: f32
+}
+
+/// Simulated state for Pillar P PR 3 entity-control and block-entity acceleration ops.
+pub struct SimEntityControlState {
+    /// Stored UTF-8 SNBT snapshots keyed by `entity.bits`.
+    pub entity_nbt: Map<u64, str>
+    /// Recorded `tick_block_entity` executions.
+    pub be_extra_ticks: Vec<SimBeExtraTick>
+    /// Active per-slot `ENT_CTRL_*` contributions.
+    pub flags: Vec<SimEntityCtrlFlags>
+    /// Most recent explicit `Mob` target per `mob.bits` (`0` = cleared).
+    pub targets: Map<u64, u64>
+    /// Active timed `setTarget` ignore rules.
+    pub target_ignores: Vec<SimEntityTargetIgnore>
+    /// Simulated air supply ticks keyed by `entity.bits`.
+    pub air_supply: Map<u64, i32>
+    /// Active per-`(owner_slot, player_id)` per-position break-speed multipliers.
+    pub break_speeds: Vec<SimBreakSpeedOverride>
+}
+
+/// Constructs an empty `SimEntityControlState`.
+pub fn SimEntityControlState.new() -> SimEntityControlState {
+    SimEntityControlState {
+        entity_nbt: Map.new<u64, str>(),
+        be_extra_ticks: Vec.new<SimBeExtraTick>(),
+        flags: Vec.new<SimEntityCtrlFlags>(),
+        targets: Map.new<u64, u64>(),
+        target_ignores: Vec.new<SimEntityTargetIgnore>(),
+        air_supply: Map.new<u64, i32>(),
+        break_speeds: Vec.new<SimBreakSpeedOverride>(),
+    }
+}
+
+/// Seeds or clears a simulated entity SNBT snapshot returned by `WorldRead.entity_save_nbt`.
+pub fn sim_set_entity_nbt(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, snbt: str) {
+    if entity.bits == 0u64 { return }
+    let copy: str = snbt.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if copy.len() == 0u64 {
+            let _ = st.world_ops.entity_ctrl.entity_nbt.remove(entity.bits)
+        } else {
+            let _ = st.world_ops.entity_ctrl.entity_nbt.insert(entity.bits, copy.clone())
+        }
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.entity_save_nbt`.
+pub fn sim_entity_save_nbt_locked(st: SimState, entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64 {
+    if !entity_save_nbt_args_ok(entity, flags) {
+        return -1i64
+    }
+    let .Some(s) = st.world_ops.entity_ctrl.entity_nbt.lookup(entity.bits) else {
+        return -1i64
+    }
+    let raw: [u8] = s
+    if raw.len() > ENTITY_SAVE_SNBT_MAX_BYTES {
+        return -1i64
+    }
+    let n: u64 = if raw.len() < out.len() { raw.len() } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    raw.len().to_i64()
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.tick_block_entity`.
+pub fn sim_tick_block_entity_locked(mut st: SimState, dim: i32, x: i32, y: i32, z: i32, extra_ticks: u16) -> u16 {
+    if extra_ticks == 0u16 { return 0u16 }
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < st.port_be.block_entities.len() {
+        let be = st.port_be.block_entities[i]
+        if be.dim == dim && be.x == x && be.y == y && be.z == z {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found { return 0u16 }
+    let n: u16 = if extra_ticks > TICK_BE_MAX_PER_CALL { TICK_BE_MAX_PER_CALL } else { extra_ticks }
+    st.world_ops.entity_ctrl.be_extra_ticks.push(SimBeExtraTick { dim, x, y, z, extra_ticks: n })
+    n
+}
+
+priv fn sim_ec_merged_flags(ec: SimEntityControlState, eid: u64) -> u32 {
+    let m: u32 = 0u32
+    let i: u64 = 0u64
+    while i < ec.flags.len() {
+        if ec.flags[i].entity_id == eid {
+            m = m | ec.flags[i].mask
+        }
+        i += 1u64
+    }
+    m
+}
+
+/// Returns the merged simulated `ENT_CTRL_*` mask across all mod slots for `entity`.
+pub fn sim_entity_ctrl_flags(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        sim_ec_merged_flags(st.world_ops.entity_ctrl, entity.bits)
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.entity_set_flags`.
+pub fn sim_entity_set_flags_locked(
+    mut st: SimState,
+    slot: u32,
+    entity: ai.EntityId,
+    set_mask: u32,
+    clear_mask: u32,
+) -> bool {
+    if !entity_set_flags_args_ok(entity, set_mask, clear_mask) {
+        return false
+    }
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.world_ops.entity_ctrl.flags.len() {
+        let f: SimEntityCtrlFlags = st.world_ops.entity_ctrl.flags[i]
+        if f.owner_slot == slot && f.entity_id == entity.bits {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let prev: u32 = if found is .Some(idx) { st.world_ops.entity_ctrl.flags[idx].mask } else { 0u32 }
+    let next: u32 = (prev & (~clear_mask)) | set_mask
+    if found is .Some(idx) {
+        if next == 0u32 {
+            let _ = st.world_ops.entity_ctrl.flags.swap_remove(idx) ?? SimEntityCtrlFlags { owner_slot: 0u32, entity_id: 0u64, mask: 0u32 }
+        } else {
+            st.world_ops.entity_ctrl.flags[idx].mask = next
+        }
+    } else if next != 0u32 {
+        st.world_ops.entity_ctrl.flags.push(SimEntityCtrlFlags { owner_slot: slot, entity_id: entity.bits, mask: next })
+    }
+    let merged: u32 = sim_ec_merged_flags(st.world_ops.entity_ctrl, entity.bits)
+    if (merged & ENT_CTRL_NO_AI) != 0u32 {
+        let _ = st.ei.no_ai.insert(entity.bits)
+    } else if (clear_mask & ENT_CTRL_NO_AI) != 0u32 {
+        let _ = st.ei.no_ai.remove(entity.bits)
+    }
+    true
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.entity_set_target`.
+pub fn sim_entity_set_target_locked(
+    mut st: SimState,
+    slot: u32,
+    entity: ai.EntityId,
+    target: ai.EntityId,
+    ignore_entity: ai.EntityId,
+    ignore_ticks: u32,
+) -> bool {
+    if entity.bits == 0u64 || (target.bits != 0u64 && target.bits == entity.bits) {
+        return false
+    }
+    let _ = st.world_ops.entity_ctrl.targets.insert(entity.bits, target.bits)
+    let clamped: u32 = if ignore_ticks > ENTITY_TARGET_IGNORE_MAX_TICKS { ENTITY_TARGET_IGNORE_MAX_TICKS } else { ignore_ticks }
+    if clamped > 0u32 || ignore_entity.bits != 0u64 {
+        let i: u64 = 0u64
+        while i < st.world_ops.entity_ctrl.target_ignores.len() {
+            let r: SimEntityTargetIgnore = st.world_ops.entity_ctrl.target_ignores[i]
+            if r.owner_slot == slot && r.mob_id == entity.bits && r.ignored_id == ignore_entity.bits {
+                let _ = st.world_ops.entity_ctrl.target_ignores.swap_remove(i) ?? SimEntityTargetIgnore { owner_slot: 0u32, mob_id: 0u64, ignored_id: 0u64, ignore_ticks: 0u32 }
+            } else {
+                i += 1u64
+            }
+        }
+        if clamped > 0u32 {
+            st.world_ops.entity_ctrl.target_ignores.push(SimEntityTargetIgnore {
+                owner_slot: slot,
+                mob_id: entity.bits,
+                ignored_id: ignore_entity.bits,
+                ignore_ticks: clamped,
+            })
+        }
+    }
+    true
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.entity_set_air_supply` (clamped to `[0, 300]`).
+pub fn sim_entity_set_air_supply_locked(mut st: SimState, entity: ai.EntityId, air_ticks: i32) -> bool {
+    if entity.bits == 0u64 { return false }
+    let c: i32 = if air_ticks < 0i32 { 0i32 } else if air_ticks > 300i32 { 300i32 } else { air_ticks }
+    let _ = st.world_ops.entity_ctrl.air_supply.insert(entity.bits, c)
+    true
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.player_set_break_speed_mult`.
+pub fn sim_player_set_break_speed_mult_locked(
+    mut st: SimState,
+    slot: u32,
+    player: ai.EntityId,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    mult: f32,
+) -> bool {
+    if !break_speed_mult_args_ok(player, mult) { return false }
+    let c: f32 = if mult > BREAK_SPEED_MULT_MAX { BREAK_SPEED_MULT_MAX } else { mult }
+    let i: u64 = 0u64
+    while i < st.world_ops.entity_ctrl.break_speeds.len() {
+        let e: SimBreakSpeedOverride = st.world_ops.entity_ctrl.break_speeds[i]
+        if e.owner_slot == slot && e.player_id == player.bits {
+            let _ = st.world_ops.entity_ctrl.break_speeds.swap_remove(i) ?? SimBreakSpeedOverride { owner_slot: 0u32, player_id: 0u64, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, mult: 1.0f32 }
+        } else {
+            i += 1u64
+        }
+    }
+    if c != 1.0f32 {
+        st.world_ops.entity_ctrl.break_speeds.push(SimBreakSpeedOverride {
+            owner_slot: slot, player_id: player.bits, dim, x, y, z, mult: c,
+        })
+    }
+    true
+}
+
+/// Clears all simulated `ENT_CTRL_*` flags, `setTarget` ignore rules, and break-speed overrides owned by `slot`.
+pub fn sim_entity_control_clear_slot_locked(mut st: SimState, slot: u32) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.world_ops.entity_ctrl.flags.len() {
+        if st.world_ops.entity_ctrl.flags[i].owner_slot == slot {
+            let eid: u64 = st.world_ops.entity_ctrl.flags[i].entity_id
+            let _ = st.world_ops.entity_ctrl.flags.swap_remove(i) ?? SimEntityCtrlFlags { owner_slot: 0u32, entity_id: 0u64, mask: 0u32 }
+            if (sim_ec_merged_flags(st.world_ops.entity_ctrl, eid) & ENT_CTRL_NO_AI) == 0u32 {
+                let _ = st.ei.no_ai.remove(eid)
+            }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    i = 0u64
+    while i < st.world_ops.entity_ctrl.target_ignores.len() {
+        if st.world_ops.entity_ctrl.target_ignores[i].owner_slot == slot {
+            let _ = st.world_ops.entity_ctrl.target_ignores.swap_remove(i) ?? SimEntityTargetIgnore { owner_slot: 0u32, mob_id: 0u64, ignored_id: 0u64, ignore_ticks: 0u32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    i = 0u64
+    while i < st.world_ops.entity_ctrl.break_speeds.len() {
+        if st.world_ops.entity_ctrl.break_speeds[i].owner_slot == slot {
+            let _ = st.world_ops.entity_ctrl.break_speeds.swap_remove(i) ?? SimBreakSpeedOverride { owner_slot: 0u32, player_id: 0u64, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, mult: 1.0f32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}

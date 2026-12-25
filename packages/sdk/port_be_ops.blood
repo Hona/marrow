@@ -47,6 +47,8 @@ pub const BE_KIND_BEACON: u32 = 7u32
 pub const BE_FLAG_HAS_DETAIL: u32 = 1u32 << 0u32
 /// `BlockEntityInfo.flags`: kind-specific active bit (brewing, lit furnace, sedated hive, playing jukebox, active beacon beam).
 pub const BE_FLAG_ACTIVE: u32 = 1u32 << 1u32
+/// `BlockEntityInfo.flags` bit 2: the block entity exposes a non-null server `BlockEntityTicker` (eligible for `WorldWrite.tick_block_entity`).
+pub const BE_FLAG_HAS_TICKER: u32 = 1u32 << 2u32
 
 /// `PortIoRequest.op`: query total slot count and a page of `PortSlotView`s starting at `slot_start`.
 pub const PORT_IO_OP_QUERY: u8 = 1u8

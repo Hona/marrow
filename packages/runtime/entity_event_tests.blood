@@ -285,7 +285,7 @@ test "rt_entity_event_ext_hook_dispatch_validation_and_quarantine" {
         provide { EntityEventDyn(sh) } {
             assert rt_dispatch_inner(f_addr, dispatch_word) == 0u32
         }
-        raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 5u32 << 24u32)
+        raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 6u32 << 24u32)
         provide { EntityEventDyn(sh) } {
             assert rt_dispatch_inner(f_addr, dispatch_word) == 0u32
             assert rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | 99u64) == 0u32

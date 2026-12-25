@@ -3564,6 +3564,7 @@ public final class Mc264HooksTest {
             cb.withMethodBody("isShiftKeyDown", MethodTypeDesc.ofDescriptor("()Z"), pub, c ->
                 c.aload(0).getfield(cdEntity, "sneaking", ConstantDescs.CD_boolean).ireturn());
             cb.withMethodBody("isInRain", MethodTypeDesc.ofDescriptor("()Z"), pub, c -> c.iconst_0().ireturn());
+            cb.withMethodBody("isInWall", MethodTypeDesc.ofDescriptor("()Z"), pub, c -> c.iconst_0().ireturn());
             cb.withMethodBody("getGravity", MethodTypeDesc.ofDescriptor("()D"), pub | ClassFile.ACC_FINAL,
                 c -> c.dconst_0().dreturn());
             cb.withMethodBody("resetFallDistance", MethodTypeDesc.ofDescriptor("()V"), pub, c -> c.return_());
@@ -6753,6 +6754,10 @@ public final class Mc264HooksTest {
                     c.aload(0).invokevirtual(cdFurn, "setChanged", mVoid);
                     c.labelBinding(done).return_();
                 });
+                cb.withMethodBody("consumeFuel",
+                    MethodTypeDesc.ofDescriptor("(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/NonNullList;Lnet/minecraft/world/item/ItemStack;)V"),
+                    ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC,
+                    c -> c.return_());
             }));
             map.put(Mc264Hooks.CLS_HOPPER_BLOCK_ENTITY.replace('/', '.'), cf.build(cdHop, cb -> {
                 cb.withFlags(pub).withSuperclass(cdBase);
@@ -7570,17 +7575,17 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 133, "expected 133 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 134, "expected 134 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 222,
-            "expected 222 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 223,
+            "expected 223 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 223,
-            "expected 223 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 224,
+            "expected 224 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 224, "expected 224 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 225, "expected 225 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_HORSE, true), "server targets AbstractHorse");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, true), "server skips CreateBuffetWorldScreen$BiomeList");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, false), "client targets CreateBuffetWorldScreen$BiomeList");
@@ -7589,8 +7594,9 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_COLLISIONS, true), "server targets BlockCollisions");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_COLLISIONS, false, false, false),
             "base client targets BlockCollisions");
-        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_BLOCK_COLLISIONS, true).size() == 1,
-            "BlockCollisions has 1 common hook");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_BLOCK_COLLISIONS, true).size() == 2,
+            "BlockCollisions has 2 common hooks");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MOB, true), "server targets Mob");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_HORSE, true), "server targets AbstractHorse");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, false), "client targets EffectsInInventory");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, true), "server skips EffectsInInventory");

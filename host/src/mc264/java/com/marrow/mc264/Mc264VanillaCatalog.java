@@ -292,7 +292,8 @@ final class Mc264VanillaCatalog {
             if (in.length == 0) return null;
             return new ExportedRecipe(ridHash, TYPE_STONECUTTING, 6, 0, 0, 0, 0f, new long[][] { in }, null, outHash, outCount);
         }
-        if (disp instanceof SmithingRecipeDisplay d && rec instanceof SmithingTransformRecipe) {
+        if (disp instanceof SmithingRecipeDisplay d
+            && (rec instanceof SmithingTransformRecipe || rec instanceof MarrowCustomSmithingRecipe)) {
             long[] tpl = resolveAtoms(d.template(), ctx);
             long[] base = resolveAtoms(d.base(), ctx);
             long[] add = resolveAtoms(d.addition(), ctx);

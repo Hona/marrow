@@ -39,7 +39,7 @@ public final class Mc264PillarMPr2Test {
         // Constants and reserved channel.
         check(WearablesCodec.TRAIT_WALK_ON_WATER == (1 << 8), "TRAIT_WALK_ON_WATER");
         check(WearablesCodec.TRAIT_NO_WATER_MINE_PENALTY == (1 << 18), "TRAIT_NO_WATER_MINE_PENALTY");
-        check(WearablesCodec.TRAIT_MASK == ((1 << 19) - 1), "TRAIT_MASK");
+        check(WearablesCodec.TRAIT_MASK == ((1 << 21) - 1), "TRAIT_MASK");
         check(WearablesCodec.SYNC_OP_ENTITY_TRAIT_SCALAR_SET == 314, "SYNC_OP 314");
         check(WearablesCodec.isAttrSyncOp(314), "314 in attr sync op");
         check(CombatEntityCodec.SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS_SNBT == 501, "SYNC_OP 501");
@@ -49,7 +49,7 @@ public final class Mc264PillarMPr2Test {
         check(ItemExtras.FLAG_NO_BLOCK_TRANSFORM == (1 << 12), "FLAG_NO_BLOCK_TRANSFORM");
         check(ItemExtras.FLAG_UPRIGHT_SPEAR_HOLD == (1 << 13), "FLAG_UPRIGHT_SPEAR_HOLD");
         check(ItemExtras.FLAG_INDESTRUCTIBLE_AT_ONE == (1 << 14), "FLAG_INDESTRUCTIBLE_AT_ONE");
-        check(ItemExtras.FLAGS_MASK == ((1 << 19) - 1), "ItemExtras.FLAGS_MASK");
+        check(ItemExtras.FLAGS_MASK == ((1 << 21) - 1), "ItemExtras.FLAGS_MASK");
         check(PlayerOpsCodec.ITEM_RT_INDESTRUCTIBLE_ON == 32 && PlayerOpsCodec.ITEM_RT_INDESTRUCTIBLE_OFF == 64, "ITEM_RT_INDESTRUCTIBLE");
         check(HostCoreRuntime.EXT_HOOK_ID_LIVING_DAMAGED == 11, "EXT_HOOK_ID_LIVING_DAMAGED == 11");
         check(HostCoreRuntime.LIVING_DAMAGED_MAGIC == 0x3144_4C4D, "MLD1 magic");
@@ -61,7 +61,7 @@ public final class Mc264PillarMPr2Test {
         try {
             check(!Mc264EntityTraits.setScalar(1, 0, 1, 2.0f), "reject entity 0");
             check(!Mc264EntityTraits.setScalar(1, 42, 0, 2.0f), "reject stat 0");
-            check(!Mc264EntityTraits.setScalar(1, 42, 12, 2.0f), "reject stat 12");
+            check(!Mc264EntityTraits.setScalar(1, 42, WearablesCodec.TRAIT_STAT_MAX + 1, 2.0f), "reject stat > MAX");
             check(!Mc264EntityTraits.setScalar(1, 42, 1, Float.NaN), "reject NaN");
 
             // Slot 1 & slot 2 combine: swim mult (1.5 * 2.0 = 3.0), ice add (0.6 + 0.6 -> 1.0), tier max (2, 4 -> 4).

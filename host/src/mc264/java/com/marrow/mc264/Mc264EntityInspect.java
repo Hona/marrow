@@ -802,6 +802,12 @@ public final class Mc264EntityInspect {
         if (e.getPistonPushReaction() == net.minecraft.world.level.material.PushReaction.IGNORE_ENTITY) {
             flags |= ServerEventCodec.ED_FLAG_PISTON_IGNORE;
         }
+        if (e.isNoGravity()) {
+            flags |= ServerEventCodec.ED_FLAG_NO_GRAVITY;
+        }
+        if (e.isSilent()) {
+            flags |= ServerEventCodec.ED_FLAG_SILENT;
+        }
         if (e.isInWaterOrRain()) {
             flags |= ServerEventCodec.ED_FLAG_IN_WATER_OR_RAIN;
         }
@@ -838,8 +844,11 @@ public final class Mc264EntityInspect {
                 jumpStrength = safeF64(jmp.getValue());
             }
         }
-        if (e instanceof Mob) {
+        if (e instanceof Mob mob) {
             flags |= ServerEventCodec.ED_FLAG_MOB;
+            if (mob.isNoAi()) {
+                flags |= ServerEventCodec.ED_FLAG_NO_AI;
+            }
         }
         if (e instanceof AgeableMob am) {
             flags |= ServerEventCodec.ED_FLAG_AGEABLE;

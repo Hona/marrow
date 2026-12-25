@@ -84,6 +84,7 @@ pub fn rt_wearables_clear_slot(mut b: HostBridge, slot: u32) {
         b.wearables.active_server[w] = b.wearables.active_server[w] & (~bit)
         b.wearables.pending_clear_server[w] = b.wearables.pending_clear_server[w] | bit
     }
+    let _ec_rm: u32 = marrow.sim_entity_control_clear_slot_locked(mut b.sim, slot)
 }
 
 /// Flushes pending quarantined/unloaded slot clears on the matching client or server thread.

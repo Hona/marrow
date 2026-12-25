@@ -6157,6 +6157,13 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_match_stonecutting(b_sl[0u64], dim, item_hash, meta_id, start, mut out)
     }
+    fn entity_save_nbt(entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64 {
+        if h == 0u64 { return -1i64 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_save_nbt(b_sl[0u64], entity, flags, mut out)
+    }
     fn fluid_to_block(fluid_hash: u64) -> Option<u32> {
         if h == 0u64 { return .None }
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -8125,6 +8132,50 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         let slot: u32 = b_sl[0u64].active_mod_slot
         rtw_set_block_shape(mut b_sl[0u64], slot, dim, x, y, z, channel_mask, boxes, pick_item_hash)
+    }
+    fn tick_block_entity(dim: i32, x: i32, y: i32, z: i32, extra_ticks: u16) -> u16 {
+        if h == 0u64 { return 0u16 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_tick_block_entity(mut b_sl[0u64], dim, x, y, z, extra_ticks)
+    }
+    fn entity_set_flags(entity: ai.EntityId, set_mask: u32, clear_mask: u32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        let ok: bool = rtw_entity_set_flags(mut b_sl[0u64], slot, entity, set_mask, clear_mask)
+        rt_box_put<HostBridge>(h, move b_bx)
+        if ok && set_mask != 0u32 { wb_mark_slot(h, slot, true) }
+        ok
+    }
+    fn entity_set_target(entity: ai.EntityId, target: ai.EntityId, ignore_entity: ai.EntityId, ignore_ticks: u32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        let ok: bool = rtw_entity_set_target(mut b_sl[0u64], slot, entity, target, ignore_entity, ignore_ticks)
+        rt_box_put<HostBridge>(h, move b_bx)
+        if ok && ignore_ticks > 0u32 { wb_mark_slot(h, slot, true) }
+        ok
+    }
+    fn entity_set_air_supply(entity: ai.EntityId, air_ticks: i32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_set_air_supply(mut b_sl[0u64], entity, air_ticks)
+    }
+    fn player_set_break_speed_mult(player: ai.EntityId, dim: i32, x: i32, y: i32, z: i32, mult: f32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        let ok: bool = rtw_player_set_break_speed_mult(mut b_sl[0u64], slot, player, dim, x, y, z, mult)
+        rt_box_put<HostBridge>(h, move b_bx)
+        if ok && mult != 1.0f32 { wb_mark_slot(h, slot, true) }
+        ok
     }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)

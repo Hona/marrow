@@ -214,8 +214,12 @@ pub const TRAIT_REPEL_CREEPERS: u32 = 1u32 << 16u32
 pub const TRAIT_REPEL_PHANTOMS: u32 = 1u32 << 17u32
 /// Wearable trait bit 18: skips the `isEyeInFluid(WATER)` submerged mining-speed penalty in `Player.getDestroySpeed`.
 pub const TRAIT_NO_WATER_MINE_PENALTY: u32 = 1u32 << 18u32
+/// Wearable trait bit 19: horizontal wall phasing through breakable blocks outside `#marrow:phase_deny` / `#c:phase_deny`, retaining floor collision, disabling `isInWall`/suffocation, and hiding the in-block view overlay.
+pub const TRAIT_PHASE_WALLS: u32 = 1u32 << 19u32
+/// Wearable trait bit 20: skips vanilla's `/ 5.0` airborne (`!onGround()`) mining-speed penalty in `Player.getDestroySpeed`.
+pub const TRAIT_NO_AIR_MINE_PENALTY: u32 = 1u32 << 20u32
 /// Bitmask of all valid `TRAIT_*` bits.
-pub const TRAIT_MASK: u32 = (1u32 << 19u32) - 1u32
+pub const TRAIT_MASK: u32 = (1u32 << 21u32) - 1u32
 
 /// `WorldWrite.entity_set_trait_scalar` stat: swim speed multiplier (default `1.0`, multiplicative, `[0, 16]`).
 pub const TRAIT_STAT_SWIM_SPEED_MULT: u16 = 1u16
@@ -239,8 +243,12 @@ pub const TRAIT_STAT_XP_DROP_MULT: u16 = 9u16
 pub const TRAIT_STAT_BASE_HARVEST_TIER: u16 = 10u16
 /// `WorldWrite.entity_set_trait_scalar` stat: flicker-free `GameRenderer.nightVisionScale` (`0.0` = vanilla, `(0, 1]` max across mods).
 pub const TRAIT_STAT_NIGHT_VISION_SCALE: u16 = 11u16
+/// `WorldWrite.entity_set_trait_scalar` stat: multiplier on `Mob` `FOLLOW_RANGE` checked in `Mob.setTarget` (default `1.0`, multiplicative, `[0, 1]`).
+pub const TRAIT_STAT_MOB_DETECT_RANGE_MULT: u16 = 12u16
+/// `WorldWrite.entity_set_trait_scalar` stat: multiplier applied to `Player.getDestroySpeed` on server and synced client (default `1.0`, multiplicative, `[0, 100000]`).
+pub const TRAIT_STAT_BREAK_SPEED_MULT: u16 = 13u16
 /// Highest valid `TRAIT_STAT_*` identifier.
-pub const TRAIT_STAT_MAX: u16 = 11u16
+pub const TRAIT_STAT_MAX: u16 = 13u16
 
 // ---------------------------------------------------------------------------
 // Server-side `.Dispense` extended hook (`MDS1`, `EXT_HOOK_ID_DISPENSE = 8`)

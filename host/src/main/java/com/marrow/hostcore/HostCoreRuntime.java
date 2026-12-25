@@ -1960,6 +1960,14 @@ public final class HostCoreRuntime {
     public static final int ENTITY_EVENT_REMOVED = 3;
     /** {@code .EntityEvent} kind: {@code MarrowEntity} loaded from saved data or a chunk. */
     public static final int ENTITY_EVENT_LOADED = 4;
+    /** {@code .EntityEvent} kind: a {@code MITX_FLAG_ITEM_ENTITY_FLUID_EVENT} {@code ItemEntity} ticked in water or lava (every 5 ticks). */
+    public static final int ENTITY_EVENT_ITEM_IN_FLUID = 5;
+    /** {@code ENTITY_EVENT_ITEM_IN_FLUID} {@code def_id} bit 0: {@code ItemEntity.isInWater()}. */
+    public static final int ITEM_FLUID_FLAG_WATER = 1 << 0;
+    /** {@code ENTITY_EVENT_ITEM_IN_FLUID} {@code def_id} bit 1: {@code ItemEntity.isInLava()}. */
+    public static final int ITEM_FLUID_FLAG_LAVA = 1 << 1;
+    /** {@code ENTITY_EVENT_ITEM_IN_FLUID} {@code def_id} bit 2: {@code FluidState.isSource()} at {@code blockPosition()}. */
+    public static final int ITEM_FLUID_FLAG_SOURCE = 1 << 2;
     /** Maximum {@code CMD_APPLY_DAMAGE} records queued by {@code .EntityEvent} handlers per drain. */
     public static final int MAX_ENTITY_EVENT_DAMAGES_PER_DRAIN = 16;
     /** Diagnostic code emitted when an {@code .EntityEvent}-queued {@code CMD_APPLY_DAMAGE} is dropped. */
@@ -8909,7 +8917,7 @@ public final class HostCoreRuntime {
         boolean isHurt = kind == ENTITY_EVENT_HURT;
         boolean isDeath = kind == ENTITY_EVENT_DEATH;
         float safeAmount = isHurt && Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
-        if (kind < ENTITY_EVENT_HURT || kind > ENTITY_EVENT_LOADED || shutdownDone) {
+        if (kind < ENTITY_EVENT_HURT || kind > ENTITY_EVENT_ITEM_IN_FLUID || shutdownDone) {
             return safeAmount;
         }
         if (isInNativeDispatch()) {
@@ -8926,7 +8934,7 @@ public final class HostCoreRuntime {
         }
         boolean hasCombat = isHurt || isDeath;
         long mbActor = hasCombat ? attackerId : 0L;
-        long mbHash = hasCombat ? damageTypeHash : 0L;
+        long mbHash = (hasCombat || kind == ENTITY_EVENT_ITEM_IN_FLUID) ? damageTypeHash : 0L;
         int mbFlags = hasCombat ? (combatFlags & 0xFF) : 0;
         int mbPlayerId = hasCombat ? playerId : 0;
         int evFlags = (kind & 0x0F) << ENTITY_EVENT_KIND_SHIFT;

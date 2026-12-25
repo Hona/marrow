@@ -207,7 +207,7 @@ test "MITD rejects malformed builder inputs and tampered wire bytes" {
     assert ContentPackView.open(bad_magic.view_of()) is .Err(.BadMagic)
 
     let bad_ver: Vec<u8> = good.clone()
-    wire.put_u16_le(mut bad_ver, off + 4u64, 2u16)
+    wire.put_u16_le(mut bad_ver, off + 4u64, 3u16)
     mitd_rehash(mut bad_ver)
     assert ContentPackView.open(bad_ver.view_of()) is .Err(.BadVersion)
 
@@ -220,4 +220,54 @@ test "MITD rejects malformed builder inputs and tampered wire bytes" {
     wire.put_u32_le(mut bad_align, MCNT_MITD_DIR_EXT_OFF, (off + 4u64).to_u32())
     mitd_rehash(mut bad_align)
     assert ContentPackView.open(bad_align.view_of()) is .Err(.TableOutOfBounds)
+}
+
+test "mitd_v2_dual_bar_roundtrip_merge_and_v1_compat" {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_item("jdt", "time_wand", mitd_test_item(0u32))
+    assert b.set_item_bar("jdt", "time_wand", "jdt:fe", "", 100_000u32, BAR_VIS_ALWAYS, BAR_COLOR_FIXED_RGB, 0x00FF_3333u32, 0u8)
+    assert b.set_item_secondary_bar_def("jdt", "time_wand", ItemBarDef {
+        value_key: "jdt:fluid",
+        max_key: "jdt:fluid_max",
+        color_key: "",
+        default_max: 8000u64,
+        vis_mode: BAR_VIS_NON_EMPTY,
+        color_mode: BAR_COLOR_FIXED_RGB,
+        fixed_rgb: 0x0033_CCFFu32,
+        flags: 0u8,
+    })
+    let .Ok(raw) = b.finish_checked() else { assert false; return }
+    let rv: [u8] = raw.view_of()
+    let view: ContentPackView = match ContentPackView.open(rv) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert view.item_bar_count() == 2u32
+    let mitd_off: u64 = wire.get_u32_le(rv, CONTENT_HEADER_BYTES + TBL_CREATIVE_TAB * MCNT_DIR_ENTRY_BYTES + 12u64).to_u64()
+    assert wire.get_u16_le(rv, mitd_off + 4u64) == ITEM_DISPLAY_VERSION_V2
+    let .Some(pb) = view.item_bar(rv, 0u32) else { assert false; return }
+    let .Some(sb) = view.item_secondary_bar(rv, 0u32) else { assert false; return }
+    assert view.decode_item_bar(rv, pb).value_key == "jdt:fe"
+    assert view.decode_item_bar(rv, sb).value_key == "jdt:fluid"
+    assert (sb.flags & BAR_FLAG_SECONDARY_ROW) != 0u8
+
+    // Downgrading header to v1 while keeping BAR_FLAG_SECONDARY_ROW fails closed.
+    let bad_v1: Vec<u8> = raw.clone()
+    wire.put_u16_le(mut bad_v1, mitd_off + 4u64, 1u16)
+    mitd_rehash(mut bad_v1)
+    assert ContentPackView.open(bad_v1.view_of()) is .Err(_)
+
+    // Clearing the secondary bar drops back to MITD v1.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_item("jdt", "wand", mitd_test_item(0u32))
+    assert b2.set_item_bar("jdt", "wand", "jdt:fe", "", 100u32, BAR_VIS_ALWAYS, BAR_COLOR_FIXED_RGB, 0x00FF_0000u32, 0u8)
+    assert b2.set_item_secondary_bar_def("jdt", "wand", ItemBarDef {
+        value_key: "jdt:fluid", max_key: "", color_key: "", default_max: 100u64,
+        vis_mode: BAR_VIS_ALWAYS, color_mode: BAR_COLOR_FIXED_RGB, fixed_rgb: 0x0000_FFFFu32, flags: 0u8,
+    })
+    assert b2.set_item_secondary_bar_def("jdt", "wand", item_bar_empty())
+    let .Ok(raw2) = b2.finish_checked() else { assert false; return }
+    let rv2: [u8] = raw2.view_of()
+    let off2: u64 = wire.get_u32_le(rv2, CONTENT_HEADER_BYTES + TBL_CREATIVE_TAB * MCNT_DIR_ENTRY_BYTES + 12u64).to_u64()
+    assert wire.get_u16_le(rv2, off2 + 4u64) == ITEM_DISPLAY_VERSION
 }

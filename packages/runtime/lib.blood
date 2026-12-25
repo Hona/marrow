@@ -8057,7 +8057,7 @@ priv fn rt_entity_event_from_frame(frame_bytes: [u8]) -> Option<marrow.EventCont
     }
     let raw_flags: u32 = wire.get_u32_le(frame_bytes, wire.HF_INTERACT_FLAGS) & marrow.ENTITY_EVENT_KIND_MASK
     let kind: u32 = raw_flags >> marrow.ENTITY_EVENT_KIND_SHIFT
-    if kind < marrow.ENTITY_EVENT_HURT || kind > marrow.ENTITY_EVENT_LOADED {
+    if kind < marrow.ENTITY_EVENT_HURT || kind > marrow.ENTITY_EVENT_ITEM_IN_FLUID {
         return .None
     }
     let (mx, my, mz): (i32, i32, i32) = rt_unpack_pos64(wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_POS64))
@@ -8074,6 +8074,8 @@ priv fn rt_entity_event_from_frame(frame_bytes: [u8]) -> Option<marrow.EventCont
     if kind == marrow.ENTITY_EVENT_HURT {
         let dmg: f32 = wire.get_f32_le(frame_bytes, wire.HF_COMBAT_LOOT_IN_AMT)
         ctx.damage = if std.f32.is_finite(dmg) && dmg > 0.0f32 { dmg } else { 0.0f32 }
+    } else if kind == marrow.ENTITY_EVENT_ITEM_IN_FLUID {
+        ctx.item_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH)
     }
     .Some(ctx)
 }

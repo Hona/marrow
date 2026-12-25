@@ -163,6 +163,10 @@ priv fn copy_record(
             let bd: ItemBarDef = view.decode_item_bar(raw, ib)
             stage_item_bar(mut b, seq, bd)
         }
+        if view.item_secondary_bar(raw, idx) is .Some(sb) {
+            let sbd: ItemBarDef = view.decode_item_bar(raw, sb)
+            stage_item_bar_row(mut b, seq, sbd, true)
+        }
         let tps: Vec<ItemTabPlacement> = view.item_tab_placements_for(raw, idx)
         let tpi: u64 = 0u64
         while tpi < tps.len() {

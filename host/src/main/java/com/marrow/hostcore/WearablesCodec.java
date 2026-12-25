@@ -46,8 +46,12 @@ public final class WearablesCodec {
     public static final int MTR1_MAGIC = 0x3152_544D;
     public static final int MTR1_VERSION = 1;
     public static final int MTR1_FLAG_CLEAR = 1;
+    public static final int MTR1_FLAG_BREAK_POS = 1 << 1;
     public static final int MTR1_CLEAR_BYTES = 12;
-    public static final int MTR1_SET_BYTES = 40;
+    public static final int MTR1_BREAK_POS_BYTES = 36;
+    /** Prior {@code MTR1} set-frame length (before trailing {@code breakSpeedMult} float at +40). */
+    public static final int MTR1_SET_BYTES_V1 = 40;
+    public static final int MTR1_SET_BYTES = 44;
 
     public static boolean isClientSyncOp(int op) {
         return op >= SYNC_OP_CLIENT_BASE && op <= SYNC_OP_CLIENT_END;
@@ -129,9 +133,11 @@ public final class WearablesCodec {
     public static final int TRAIT_REPEL_CREEPERS = 1 << 16;
     public static final int TRAIT_REPEL_PHANTOMS = 1 << 17;
     public static final int TRAIT_NO_WATER_MINE_PENALTY = 1 << 18;
+    public static final int TRAIT_PHASE_WALLS = 1 << 19;
+    public static final int TRAIT_NO_AIR_MINE_PENALTY = 1 << 20;
     public static final int TRAIT_FLUID_WALK_MASK =
         TRAIT_WALK_ON_WATER | TRAIT_WALK_ON_LAVA | TRAIT_WALK_ON_ALL_FLUIDS;
-    public static final int TRAIT_MASK = (1 << 19) - 1;
+    public static final int TRAIT_MASK = (1 << 21) - 1;
 
     // --- Retained per-entity wearable stat scalars (WorldWrite.entity_set_trait_scalar) ---
     public static final int TRAIT_STAT_SWIM_SPEED_MULT = 1;
@@ -145,7 +151,9 @@ public final class WearablesCodec {
     public static final int TRAIT_STAT_XP_DROP_MULT = 9;
     public static final int TRAIT_STAT_BASE_HARVEST_TIER = 10;
     public static final int TRAIT_STAT_NIGHT_VISION_SCALE = 11;
-    public static final int TRAIT_STAT_MAX = 11;
+    public static final int TRAIT_STAT_MOB_DETECT_RANGE_MULT = 12;
+    public static final int TRAIT_STAT_BREAK_SPEED_MULT = 13;
+    public static final int TRAIT_STAT_MAX = 13;
 
     /** Returns the neutral default value for {@code stat} ({@code 1.0f} for multiplicative stats, {@code 0.0f} otherwise). */
     public static float traitStatDefault(int stat) {
@@ -153,7 +161,9 @@ public final class WearablesCodec {
             case TRAIT_STAT_SWIM_SPEED_MULT,
                  TRAIT_STAT_EATING_SPEED_MULT,
                  TRAIT_STAT_DRINKING_SPEED_MULT,
-                 TRAIT_STAT_XP_DROP_MULT -> 1.0f;
+                 TRAIT_STAT_XP_DROP_MULT,
+                 TRAIT_STAT_MOB_DETECT_RANGE_MULT,
+                 TRAIT_STAT_BREAK_SPEED_MULT -> 1.0f;
             default -> 0.0f;
         };
     }

@@ -27,8 +27,10 @@ public final class ItemDisplay {
 
     /** Little-endian {@code "MITD"} magic word ({@code 0x4454494D}). */
     public static final int MAGIC = 0x4454_494D;
-    /** Supported {@code MITD} format version ({@code 1}). */
+    /** Base {@code MITD} format version ({@code 1}: at most one primary bar per item). */
     public static final int VERSION = 1;
+    /** Extended {@code MITD} format version ({@code 2}: adds optional {@link #BAR_FLAG_SECONDARY_ROW} second bar per item). */
+    public static final int VERSION_V2 = 2;
     /** Fixed {@code MITD} header size in bytes ({@code 16}). */
     public static final int HEADER_BYTES = 16;
     /** Fixed {@code MITD} item-bar entry stride in bytes ({@code 48}). */
@@ -55,7 +57,9 @@ public final class ItemDisplay {
     public static final int BAR_FLAG_FOIL_WHEN_POSITIVE = 1 << 0;
     public static final int BAR_FLAG_USE_DAMAGE_REMAINING = 1 << 1;
     public static final int BAR_FLAG_ROUND_WIDTH = 1 << 2;
-    public static final int BAR_FLAGS_MASK = 7;
+    /** {@code MITD} v2: draw this bar on the secondary stacked row ({@code y + 11} when primary is visible, else {@code y + 13}). */
+    public static final int BAR_FLAG_SECONDARY_ROW = 1 << 3;
+    public static final int BAR_FLAGS_MASK = 15;
 
     public static final int TAB_PLACE_PARENT_ONLY = 1 << 0;
     public static final int TAB_PLACE_SEARCH_ONLY = 1 << 1;
@@ -85,6 +89,7 @@ public final class ItemDisplay {
         public boolean foilWhenPositive() { return (flags & BAR_FLAG_FOIL_WHEN_POSITIVE) != 0; }
         public boolean useDamageRemaining() { return (flags & BAR_FLAG_USE_DAMAGE_REMAINING) != 0; }
         public boolean roundWidth() { return (flags & BAR_FLAG_ROUND_WIDTH) != 0; }
+        public boolean secondaryRow() { return (flags & BAR_FLAG_SECONDARY_ROW) != 0; }
         /** Returns unsigned {@link #defaultMax} saturated to {@code [0, Long.MAX_VALUE]}. */
         public long defaultMaxSigned() { return defaultMax < 0L ? Long.MAX_VALUE : defaultMax; }
     }
@@ -100,19 +105,27 @@ public final class ItemDisplay {
         public boolean inSearchTab() { return (flags & TAB_PLACE_PARENT_ONLY) == 0; }
     }
 
-    /** Optional custom fill-bar / dynamic-foil rule, or {@code null}. */
+    /** Optional primary custom fill-bar / dynamic-foil rule, or {@code null}. */
     public final BarDef bar;
+    /** Optional {@code MITD} v2 secondary stacked fill-bar rule, or {@code null}. */
+    public final BarDef secondaryBar;
     /** Immutable ordered list of extra creative-tab placements (never {@code null}). */
     public final List<TabPlacement> tabPlacements;
 
     public ItemDisplay(BarDef bar, List<TabPlacement> tabPlacements) {
+        this(bar, null, tabPlacements);
+    }
+
+    public ItemDisplay(BarDef bar, BarDef secondaryBar, List<TabPlacement> tabPlacements) {
         this.bar = bar;
+        this.secondaryBar = secondaryBar;
         this.tabPlacements = (tabPlacements == null || tabPlacements.isEmpty())
             ? Collections.emptyList()
             : List.copyOf(tabPlacements);
     }
 
     public boolean hasBar() { return bar != null; }
+    public boolean hasSecondaryBar() { return secondaryBar != null; }
     public boolean hasTabPlacements() { return !tabPlacements.isEmpty(); }
 
     /**
@@ -149,7 +162,7 @@ public final class ItemDisplay {
             throw new IllegalArgumentException("invalid MCNT: bad MITD magic");
         }
         int version = le16u(mcntRaw, base + 4);
-        if (version != VERSION) {
+        if (version != VERSION && version != VERSION_V2) {
             throw new IllegalArgumentException("invalid MCNT: unsupported MITD version " + version);
         }
         if (le16u(mcntRaw, base + 6) != 0) {
@@ -157,7 +170,8 @@ public final class ItemDisplay {
         }
         long barCount = Integer.toUnsignedLong(Xxh64.le32(mcntRaw, base + 8));
         long tabCount = Integer.toUnsignedLong(Xxh64.le32(mcntRaw, base + 12));
-        if (barCount > items.length || tabCount > MAX_TOTAL_TAB_PLACEMENTS) {
+        long maxBars = version == VERSION_V2 ? (long) items.length * 2L : (long) items.length;
+        if (barCount > maxBars || tabCount > MAX_TOTAL_TAB_PLACEMENTS) {
             throw new IllegalArgumentException("invalid MCNT: MITD count out of bounds");
         }
         long rem = total - extOff - HEADER_BYTES;
@@ -171,17 +185,23 @@ public final class ItemDisplay {
 
         int barsOff = base + HEADER_BYTES;
         Map<Integer, BarDef> barsByIdx = barCount == 0 ? Collections.emptyMap() : new HashMap<>((int) barCount * 2);
-        long prevBarIdx = -1L;
+        Map<Integer, BarDef> secBarsByIdx = (barCount == 0 || version < VERSION_V2) ? Collections.emptyMap() : new HashMap<>();
+        long prevBarKey = -1L;
         for (int i = 0; i < (int) barCount; i++) {
             int rec = barsOff + i * BAR_STRIDE;
             long idxL = Integer.toUnsignedLong(Xxh64.le32(mcntRaw, rec));
-            if (idxL >= items.length || idxL <= prevBarIdx) {
-                throw new IllegalArgumentException("invalid MCNT: MITD bar item_idx out of bounds or unsorted: " + idxL);
-            }
-            prevBarIdx = idxL;
             int vis = mcntRaw[rec + 4] & 0xFF;
             int col = mcntRaw[rec + 5] & 0xFF;
             int flags = mcntRaw[rec + 6] & 0xFF;
+            boolean isSec = (flags & BAR_FLAG_SECONDARY_ROW) != 0;
+            if (isSec && version < VERSION_V2) {
+                throw new IllegalArgumentException("invalid MCNT: BAR_FLAG_SECONDARY_ROW requires MITD v2");
+            }
+            long barKey = (idxL << 1) | (isSec ? 1L : 0L);
+            if (idxL >= items.length || barKey <= prevBarKey) {
+                throw new IllegalArgumentException("invalid MCNT: MITD bar item_idx/row out of bounds or unsorted: " + idxL);
+            }
+            prevBarKey = barKey;
             int rsv1 = mcntRaw[rec + 7] & 0xFF;
             long defMax = le64(mcntRaw, rec + 8);
             int rgb = Xxh64.le32(mcntRaw, rec + 16);
@@ -202,7 +222,12 @@ public final class ItemDisplay {
                 || (!colorKey.isEmpty() && !isValidKey(colorKey))) {
                 throw new IllegalArgumentException("invalid MCNT: malformed MITD bar entry for item " + idxL);
             }
-            barsByIdx.put((int) idxL, new BarDef(vis, col, flags, defMax, rgb, valueKey, maxKey, colorKey));
+            BarDef def = new BarDef(vis, col, flags, defMax, rgb, valueKey, maxKey, colorKey);
+            if (isSec) {
+                secBarsByIdx.put((int) idxL, def);
+            } else {
+                barsByIdx.put((int) idxL, def);
+            }
         }
 
         int tabsOff = barsOff + (int) barBytes;
@@ -237,13 +262,19 @@ public final class ItemDisplay {
             tabsByIdx.computeIfAbsent((int) idxL, k -> new ArrayList<>()).add(new TabPlacement(tabId, afterId, flags));
         }
 
-        if (barsByIdx.isEmpty() && tabsByIdx.isEmpty()) {
+        if (barsByIdx.isEmpty() && secBarsByIdx.isEmpty() && tabsByIdx.isEmpty()) {
             return;
         }
         for (Map.Entry<Integer, BarDef> e : barsByIdx.entrySet()) {
             int idx = e.getKey();
+            BarDef sec = secBarsByIdx.isEmpty() ? null : secBarsByIdx.remove(idx);
             List<TabPlacement> tps = tabsByIdx.remove(idx);
-            items[idx] = items[idx].withDisplay(new ItemDisplay(e.getValue(), tps));
+            items[idx] = items[idx].withDisplay(new ItemDisplay(e.getValue(), sec, tps));
+        }
+        for (Map.Entry<Integer, BarDef> e : secBarsByIdx.entrySet()) {
+            int idx = e.getKey();
+            List<TabPlacement> tps = tabsByIdx.remove(idx);
+            items[idx] = items[idx].withDisplay(new ItemDisplay(null, e.getValue(), tps));
         }
         for (Map.Entry<Integer, List<TabPlacement>> e : tabsByIdx.entrySet()) {
             int idx = e.getKey();
