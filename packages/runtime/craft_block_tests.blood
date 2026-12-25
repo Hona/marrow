@@ -44,3 +44,413 @@ test "craft_block_bridge host-only cfg keys, CraftEval first-match, and BlockEve
     assert b.craft_block.bev_reply.flags == (marrow.BEV_REPLY_CANCEL | marrow.BEV_REPLY_SILENT)
     assert b.craft_block.bev_reply.damage == 2u32 && b.craft_block.bev_reply.shrink == 1u32
 }
+
+// Spare runtime slot (14) used only by the test-only `mrt_cbt_sync_spy` (saved/restored via defer).
+priv const CBT_SYNC_SPY_SLOT: u32 = 14u32
+priv const CBT_HASH_BASE: u64 = 0x9360_0000_0000_0000u64
+priv const CBT_MOD_SLOT: u32 = 77u32
+priv const CBT_CALLER_SLOT: u32 = 76u32
+
+// Spy control block (48 B):
+//   0..4   total_recipes: u32
+//   4..8   calls: u32
+//   8..12  first_out_cap: u32
+//  12..16  second_out_cap: u32
+//  16      first_req_flags: u8
+//  17      first_req_rsv: u8
+//  18      second_req_flags: u8
+//  19      second_req_rsv: u8
+//  20      vanilla_match: u8 (1 = return 168 B matched reply)
+//  21      left: u8
+//  22      top: u8
+//  23      tw: u8
+//  24      th: u8
+//  25..32  pad
+//  32..40  eval_calls: u64 (incremented by CbtCraftDyn)
+//  40..48  match_hash: u64 (0 = never match)
+priv shareable extern service CbtSyncSpySym {
+    @c_symbol("mrt_cbt_sync_spy")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+@c_fn("mrt_cbt_sync_spy")
+priv fn mrt_cbt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC, RtC } {
+        if op != HC_MATCH_CRAFTING.to_i32() || in_addr == 0u64 || in_len != 152i32 || out_addr == 0u64 || out_cap < 168i32 {
+            return -2i32
+        }
+        let ctl: u64 = RtC.mrt_slot_get(CBT_SYNC_SPY_SLOT)
+        if ctl == 0u64 { return -1i32 }
+        let st: [u8; 48] = [0u8; 48]
+        sys.SysC.msys_mem_copy(ctl, mut st)
+        let req_hdr: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_addr, mut req_hdr)
+        let req_flags: u8 = req_hdr[6u64]
+        let req_rsv: u8 = req_hdr[7u64]
+        let calls: u32 = wire.get_u32_le(st, 4u64)
+        if calls == 0u32 {
+            wire.put_u32_le(mut st, 8u64, out_cap.to_u32())
+            st[16u64] = req_flags
+            st[17u64] = req_rsv
+        } else if calls == 1u32 {
+            wire.put_u32_le(mut st, 12u64, out_cap.to_u32())
+            st[18u64] = req_flags
+            st[19u64] = req_rsv
+        }
+        wire.put_u32_le(mut st, 4u64, calls + 1u32)
+        sys.SysC.msys_mem_write(ctl, st)
+
+        if req_rsv != 0u8 { return -2i32 }
+        let vanilla_only: bool = (req_flags & MATCH_CRAFTING_REQ_VANILLA_ONLY) != 0u8
+        let custom_only: bool = (req_flags & MATCH_CRAFTING_REQ_CUSTOM_ONLY) != 0u8
+        if !custom_only && st[20u64] == 1u8 {
+            let m: [u8; 168] = [0u8; 168]
+            m[0u64] = 1u8
+            wire.put_u64_le(mut m, 8u64, 0xCAFEu64)
+            wire.put_u32_le(mut m, 16u64, 4u32)
+            sys.SysC.msys_mem_write(out_addr, m)
+            return 168i32
+        }
+        if vanilla_only {
+            let z: [u8; 16] = [0u8; 16]
+            sys.SysC.msys_mem_write(out_addr, z)
+            return 16i32
+        }
+        let total: u64 = wire.get_u32_le(st, 0u64).to_u64()
+        let buf_max: u64 = (out_cap.to_u64() - MATCH_CRAFTING_UNMATCHED_HDR_BYTES) / 8u64
+        let max_h: u64 = if buf_max < MATCH_CRAFTING_MAX_CUSTOM_RECIPES { buf_max } else { MATCH_CRAFTING_MAX_CUSTOM_RECIPES }
+        let written: u64 = if total < max_h { total } else { max_h }
+        let rflags: u8 = (if total > written { MATCH_CRAFTING_RESP_TRUNCATED } else { 0u8 })
+            | (if total > MATCH_CRAFTING_MAX_CUSTOM_RECIPES { MATCH_CRAFTING_RESP_CAP_EXCEEDED } else { 0u8 })
+        let hdr: [u8; 16] = [0u8; 16]
+        hdr[0u64] = 0u8
+        hdr[1u64] = rflags
+        if !custom_only {
+            hdr[2u64] = st[21u64]
+            hdr[3u64] = st[22u64]
+            hdr[4u64] = st[23u64]
+            hdr[5u64] = st[24u64]
+        }
+        wire.put_u16_le(mut hdr, 6u64, written.to_u16())
+        wire.put_u32_le(mut hdr, 8u64, total.to_u32())
+        wire.put_u32_le(mut hdr, 12u64, 0u32)
+        sys.SysC.msys_mem_write(out_addr, hdr)
+
+        let chunk: [u8; 512] = [0u8; 512]
+        let idx: u64 = 0u64
+        while idx < written {
+            let rem: u64 = written - idx
+            let batch: u64 = if rem < 64u64 { rem } else { 64u64 }
+            let j: u64 = 0u64
+            while j < batch {
+                wire.put_u64_le(mut chunk, j * 8u64, CBT_HASH_BASE + idx + j)
+                j += 1u64
+            }
+            sys.SysC.msys_mem_write(out_addr + MATCH_CRAFTING_UNMATCHED_HDR_BYTES + idx * 8u64, chunk[0u64..(batch * 8u64)])
+            idx += batch
+        }
+        (MATCH_CRAFTING_UNMATCHED_HDR_BYTES + written * 8u64).to_i32()
+    }
+}
+
+priv layer CbtCraftDyn(bh: u64, ctl: u64): LoaderDyn needs { sys.SysC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if op != wire.BMOD_OP_EXT_HOOK { return 0i64 }
+        let tail: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(ctl + 32u64, mut tail)
+        let evals: u64 = wire.get_u64_le(tail, 0u64)
+        let want: u64 = wire.get_u64_le(tail, 8u64)
+        wire.put_u64_le(mut tail, 0u64, evals + 1u64)
+        sys.SysC.msys_mem_write(ctl + 32u64, tail)
+
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if want != 0u64 && b_sl[0u64].craft_block.craft_recipe_hash == want {
+            let res: marrow.StackHandle = marrow.StackHandle {
+                key: resource.key_from_bits(0xBEEFu64),
+                amount: 3i64,
+                aux_val: 9u64,
+            }
+            let rem0: marrow.StackHandle = marrow.StackHandle {
+                key: resource.key_from_bits(0x5555u64),
+                amount: 1i64,
+                aux_val: 0u64,
+            }
+            let _ok: bool = rtw_set_craft_output(mut b_sl[0u64], res, [rem0])
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn cbt_reset_ctl(ctl: u64, total: u32, match_hash: u64, vanilla_match: bool) needs { sys.SysC } {
+    let st: [u8; 48] = [0u8; 48]
+    wire.put_u32_le(mut st, 0u64, total)
+    st[20u64] = if vanilla_match { 1u8 } else { 0u8 }
+    st[21u64] = 1u8 // left
+    st[22u64] = 2u8 // top
+    st[23u64] = 1u8 // tw
+    st[24u64] = 1u8 // th
+    wire.put_u64_le(mut st, 40u64, match_hash)
+    sys.SysC.msys_mem_write(ctl, st)
+}
+
+test "craft_block_bridge decodes u16/u32 HC_MATCH_CRAFTING unmatched headers and shared prefix" {
+    assert MATCH_CRAFTING_MAX_CUSTOM_RECIPES == 32_768u64
+    assert MATCH_CRAFTING_MAX_CUSTOM_RECIPES == MRB1_MAX_RECIPES
+    assert MATCH_CRAFTING_UNMATCHED_HDR_BYTES + MATCH_CRAFTING_MAX_CUSTOM_RECIPES * 8u64 <= 1024u64 * 1024u64
+
+    let buf: Vec<u8> = Vec.filled<u8>(16u64 + 32_769u64 * 8u64, 0u8)
+    let counts: [u64; 6] = [0u64, 255u64, 256u64, 320u64, 510u64, 32_768u64]
+    let ci: u64 = 0u64
+    while ci < counts.len() {
+        let cnt: u64 = counts[ci]
+        {
+            let bm: [u8] = buf.view_of_mut()
+            bm[0u64] = 0u8
+            bm[1u64] = 0u8
+            bm[2u64] = 1u8
+            bm[3u64] = 0u8
+            bm[4u64] = if cnt == 0u64 { 0u8 } else { 2u8 }
+            bm[5u64] = if cnt == 0u64 { 0u8 } else { 3u8 }
+            wire.put_u16_le(mut bm, 6u64, cnt.to_u16())
+            wire.put_u32_le(mut bm, 8u64, cnt.to_u32())
+            wire.put_u32_le(mut bm, 12u64, 0u32)
+        }
+        let rc: i32 = (16u64 + cnt * 8u64).to_i32()
+        let .Some(h) = rt_decode_match_crafting_unmatched_hdr(buf.view_of(), rc, 3u8, 3u8, true) else {
+            assert false
+            return
+        }
+        assert h.written == cnt && h.total == cnt && h.flags == 0u8
+        ci += 1u64
+    }
+
+    // Overflow total (40,000) with written clamped to 32,768 is accepted.
+    {
+        let bm: [u8] = buf.view_of_mut()
+        bm[1u64] = MATCH_CRAFTING_RESP_TRUNCATED | MATCH_CRAFTING_RESP_CAP_EXCEEDED
+        bm[4u64] = 0u8
+        bm[5u64] = 0u8
+        wire.put_u16_le(mut bm, 6u64, 32_768u16)
+        wire.put_u32_le(mut bm, 8u64, 40_000u32)
+    }
+    let max_rc: i32 = (16u64 + 32_768u64 * 8u64).to_i32()
+    // CUSTOM_ONLY retry allows zero tw/th; initial call rejects it when total > 0.
+    assert rt_decode_match_crafting_unmatched_hdr(buf.view_of(), max_rc, 3u8, 3u8, true).is_none()
+    let .Some(oh) = rt_decode_match_crafting_unmatched_hdr(buf.view_of(), max_rc, 3u8, 3u8, false) else {
+        assert false
+        return
+    }
+    assert oh.written == 32_768u64 && oh.total == 40_000u64
+
+    // Reject written > 32_768, short rc, rc > len, total < written, bad status/flag/reserved, bad bounds.
+    assert rt_decode_match_crafting_unmatched_hdr(buf.view_of(), 15i32, 3u8, 3u8, false).is_none()
+    assert rt_decode_match_crafting_unmatched_hdr(buf.view_of(), max_rc - 1i32, 3u8, 3u8, false).is_none()
+    assert rt_decode_match_crafting_unmatched_hdr(buf.view_of()[0u64..16u64], 24i32, 3u8, 3u8, false).is_none()
+    {
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u16_le(mut bm, 6u64, 32_769u16)
+        wire.put_u32_le(mut bm, 8u64, 32_769u32)
+    }
+    assert rt_decode_match_crafting_unmatched_hdr(buf.view_of(), (16u64 + 32_769u64 * 8u64).to_i32(), 3u8, 3u8, false).is_none()
+    {
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u16_le(mut bm, 6u64, 10u16)
+        wire.put_u32_le(mut bm, 8u64, 9u32)
+    }
+    assert rt_decode_match_crafting_unmatched_hdr(buf.view_of(), 96i32, 3u8, 3u8, false).is_none()
+    {
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bm, 8u64, 10u32)
+        bm[1u64] = 1u8 << 2u8
+    }
+    assert rt_decode_match_crafting_unmatched_hdr(buf.view_of(), 96i32, 3u8, 3u8, false).is_none()
+    {
+        let bm: [u8] = buf.view_of_mut()
+        bm[1u64] = 0u8
+        wire.put_u32_le(mut bm, 12u64, 1u32)
+    }
+    assert rt_decode_match_crafting_unmatched_hdr(buf.view_of(), 96i32, 3u8, 3u8, false).is_none()
+    {
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bm, 12u64, 0u32)
+        bm[0u64] = 1u8
+    }
+    assert rt_decode_match_crafting_unmatched_hdr(buf.view_of(), 96i32, 3u8, 3u8, false).is_none()
+    {
+        let bm: [u8] = buf.view_of_mut()
+        bm[0u64] = 0u8
+        bm[2u64] = 2u8
+        bm[3u64] = 0u8
+        bm[4u64] = 2u8
+        bm[5u64] = 1u8
+    }
+    assert rt_decode_match_crafting_unmatched_hdr(buf.view_of(), 96i32, 3u8, 3u8, true).is_none()
+
+    // Shared prefix helper.
+    let a: [u8; 24] = [0u8; 24]
+    let b: [u8; 32] = [0u8; 32]
+    wire.put_u64_le(mut a, 0u64, 10u64)
+    wire.put_u64_le(mut a, 8u64, 20u64)
+    wire.put_u64_le(mut a, 16u64, 30u64)
+    wire.put_u64_le(mut b, 0u64, 10u64)
+    wire.put_u64_le(mut b, 8u64, 20u64)
+    wire.put_u64_le(mut b, 16u64, 99u64)
+    wire.put_u64_le(mut b, 24u64, 40u64)
+    assert rt_match_crafting_shared_prefix(a, b, 3u64, 4u64) == 2u64
+    wire.put_u64_le(mut b, 16u64, 30u64)
+    assert rt_match_crafting_shared_prefix(a, b, 3u64, 4u64) == 3u64
+    assert rt_match_crafting_shared_prefix(a, b, 0u64, 4u64) == 0u64
+}
+
+test "craft_block_bridge match_crafting handles >255, >510 grow retry, and 32768 cap (#936)" {
+    provide { sys.SysC, RtC, CbtSyncSpySym } {
+        let ctl: u64 = RtC.mrt_alloc_zero(48u64)
+        let p_in: u64 = RtC.mrt_alloc_zero(152u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(168u64)
+        assert ctl != 0u64 && p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(ctl)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+
+        let saved_spy: u64 = RtC.mrt_slot_get(CBT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(CBT_SYNC_SPY_SLOT, ctl)
+        defer RtC.mrt_slot_set(CBT_SYNC_SPY_SLOT, saved_spy)
+
+        let saved_caps: u64 = RtC.mrt_slot_caps_get(CBT_MOD_SLOT)
+        let saved_flags: u32 = RtC.mrt_slot_flags_get(CBT_MOD_SLOT)
+        RtC.mrt_slot_caps_set(CBT_MOD_SLOT, abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(CBT_MOD_SLOT, saved_caps, saved_flags)
+
+        let spy_fn: u64 = std.ffi.CFn.raw(CbtSyncSpySym.entry())
+        assert spy_fn != 0u64
+
+        let b0: HostBridge = HostBridge.new()
+        b0.is_server_hook = true
+        b0.host_sync_call_fn = spy_fn
+        b0.craft_block.craft_targets.push(CraftEvalTarget {
+            mod_slot: CBT_MOD_SLOT,
+            dyn_slot: CBT_MOD_SLOT,
+            ext_a1: 0u64,
+            dual_domain: false,
+        })
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        // 3x3 request with dirty mod padding bytes in [6..8] and an item at (left=1, top=2) -> idx 7.
+        let req: [u8; 152] = [0u8; 152]
+        req[4u64] = 3u8
+        req[5u64] = 3u8
+        req[6u64] = 0xFFu8
+        req[7u64] = 0xEEu8
+        wire.put_u64_le(mut req, 8u64 + 7u64 * 16u64, 0x1111u64)
+        wire.put_u32_le(mut req, 8u64 + 7u64 * 16u64 + 8u64, 1u32)
+        sys.SysC.msys_mem_write(p_in, req)
+
+        provide { LoaderDyn = CbtCraftDyn(bh, ctl) } {
+            let st: [u8; 48] = [0u8; 48]
+            let out: [u8; 168] = [0u8; 168]
+
+            // 1. 320 recipes (> 255, fits 4 KiB fast path): matches index 319 in 1 sync call.
+            cbt_reset_ctl(ctl, 320u32, CBT_HASH_BASE + 319u64, false)
+            assert rt_svc_match_crafting_with_dyn(bh, CBT_CALLER_SLOT, p_in, p_out, 168u32, false) == .Some(168i32)
+            sys.SysC.msys_mem_copy(ctl, mut st)
+            sys.SysC.msys_mem_copy(p_out, mut out)
+            assert wire.get_u32_le(st, 4u64) == 1u32
+            assert wire.get_u32_le(st, 8u64) == 4096u32
+            assert st[16u64] == MATCH_CRAFTING_REQ_WILL_GROW && st[17u64] == 0u8
+            assert wire.get_u64_le(st, 32u64) == 320u64
+            assert out[0u64] == 1u8
+            assert wire.get_u64_le(out, 8u64) == 0xBEEFu64 && wire.get_u32_le(out, 16u64) == 3u32
+            // Remainder placed at (top=2)*3 + (left=1) = slot 7.
+            assert wire.get_u64_le(out, 24u64 + 7u64 * 16u64) == 0x5555u64
+
+            // 2. 600 recipes (> 510), early hit at index 5: no retry, 1 sync call.
+            cbt_reset_ctl(ctl, 600u32, CBT_HASH_BASE + 5u64, false)
+            assert rt_svc_match_crafting_with_dyn(bh, CBT_CALLER_SLOT, p_in, p_out, 168u32, false) == .Some(168i32)
+            sys.SysC.msys_mem_copy(ctl, mut st)
+            sys.SysC.msys_mem_copy(p_out, mut out)
+            assert wire.get_u32_le(st, 4u64) == 1u32
+            assert wire.get_u64_le(st, 32u64) == 6u64
+            assert out[0u64] == 1u8
+
+            // 3. 600 recipes (> 510), hit at index 599: grows once to 16 + 600*8, zero duplicate evals.
+            cbt_reset_ctl(ctl, 600u32, CBT_HASH_BASE + 599u64, false)
+            assert rt_svc_match_crafting_with_dyn(bh, CBT_CALLER_SLOT, p_in, p_out, 168u32, false) == .Some(168i32)
+            sys.SysC.msys_mem_copy(ctl, mut st)
+            sys.SysC.msys_mem_copy(p_out, mut out)
+            assert wire.get_u32_le(st, 4u64) == 2u32
+            assert wire.get_u32_le(st, 8u64) == 4096u32
+            assert wire.get_u32_le(st, 12u64) == (16u32 + 600u32 * 8u32)
+            assert st[16u64] == MATCH_CRAFTING_REQ_WILL_GROW && st[17u64] == 0u8
+            assert st[18u64] == MATCH_CRAFTING_REQ_CUSTOM_ONLY && st[19u64] == 0u8
+            assert wire.get_u64_le(st, 32u64) == 600u64
+            assert out[0u64] == 1u8
+            assert wire.get_u64_le(out, 24u64 + 7u64 * 16u64) == 0x5555u64
+
+            // 4. 600 recipes, no match: evaluates all 600 once and returns unmatched 168 B.
+            cbt_reset_ctl(ctl, 600u32, 0u64, false)
+            assert rt_svc_match_crafting_with_dyn(bh, CBT_CALLER_SLOT, p_in, p_out, 168u32, false) == .Some(168i32)
+            sys.SysC.msys_mem_copy(ctl, mut st)
+            sys.SysC.msys_mem_copy(p_out, mut out)
+            assert wire.get_u32_le(st, 4u64) == 2u32
+            assert wire.get_u64_le(st, 32u64) == 600u64
+            assert out[0u64] == 0u8
+
+            // 5. 32,800 recipes (> 32,768 hard cap): retry clamps to 16 + 32,768*8 = 262,160 B.
+            cbt_reset_ctl(ctl, 32_800u32, CBT_HASH_BASE + 32_767u64, false)
+            assert rt_svc_match_crafting_with_dyn(bh, CBT_CALLER_SLOT, p_in, p_out, 168u32, false) == .Some(168i32)
+            sys.SysC.msys_mem_copy(ctl, mut st)
+            sys.SysC.msys_mem_copy(p_out, mut out)
+            assert wire.get_u32_le(st, 4u64) == 2u32
+            assert wire.get_u32_le(st, 12u64) == (16u32 + 32_768u32 * 8u32)
+            assert wire.get_u64_le(st, 32u64) == 32_768u64
+            assert out[0u64] == 1u8
+
+            cbt_reset_ctl(ctl, 32_800u32, CBT_HASH_BASE + 32_768u64, false)
+            assert rt_svc_match_crafting_with_dyn(bh, CBT_CALLER_SLOT, p_in, p_out, 168u32, false) == .Some(168i32)
+            sys.SysC.msys_mem_copy(ctl, mut st)
+            sys.SysC.msys_mem_copy(p_out, mut out)
+            assert wire.get_u64_le(st, 32u64) == 32_768u64
+            assert out[0u64] == 0u8
+
+            // 6. Vanilla match short-circuits without invoking .CraftEval.
+            cbt_reset_ctl(ctl, 600u32, CBT_HASH_BASE, true)
+            assert rt_svc_match_crafting_with_dyn(bh, CBT_CALLER_SLOT, p_in, p_out, 168u32, false) == .Some(168i32)
+            sys.SysC.msys_mem_copy(ctl, mut st)
+            sys.SysC.msys_mem_copy(p_out, mut out)
+            assert wire.get_u32_le(st, 4u64) == 1u32
+            assert wire.get_u64_le(st, 32u64) == 0u64
+            assert out[0u64] == 1u8 && wire.get_u64_le(out, 8u64) == 0xCAFEu64
+
+            // 7. Vanilla-only callers overwrite dirty pad bytes with VANILLA_ONLY and 168 B out_cap.
+            cbt_reset_ctl(ctl, 600u32, 0u64, false)
+            assert svc_wr_craft_block_ops(bh, marrow.OP_WR_MATCH_CRAFTING, req, p_out, 168u32) == 168i32
+            sys.SysC.msys_mem_copy(ctl, mut st)
+            assert wire.get_u32_le(st, 4u64) == 1u32
+            assert wire.get_u32_le(st, 8u64) == 168u32
+            assert st[16u64] == MATCH_CRAFTING_REQ_VANILLA_ONLY && st[17u64] == 0u8
+
+            cbt_reset_ctl(ctl, 600u32, 0u64, false)
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                defer rt_box_put<HostBridge>(bh, move b_bx)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                let g: [marrow.StackHandle; 1] = [marrow.StackHandle {
+                    key: resource.key_from_bits(0x1111u64), amount: 1i64, aux_val: 0u64,
+                }]
+                let rems: [marrow.StackHandle; 1] = [marrow.stack_handle_empty()]
+                let r: marrow.StackHandle = rtw_match_crafting(b_sl[0u64], 0i32, 1u8, 1u8, g, mut rems)
+                assert r.key.bits == 0u64
+            }
+            sys.SysC.msys_mem_copy(ctl, mut st)
+            assert wire.get_u32_le(st, 4u64) == 1u32
+            assert wire.get_u32_le(st, 8u64) == 168u32
+            assert st[16u64] == MATCH_CRAFTING_REQ_VANILLA_ONLY && st[17u64] == 0u8
+        }
+    }
+}

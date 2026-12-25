@@ -6,6 +6,7 @@ import com.marrow.bridge.MarrowCreativeReset;
 import com.marrow.hostcore.ClientMediaCodec;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.HostQueryCodec;
@@ -222,8 +223,34 @@ public final class Mc264PillarNPr1Test {
             "26.4.1 Ingredient.display() wraps backing HolderSet in TagSlotDisplay");
 
         Set<String> craftOpsInv = methodInvokes("com/marrow/mc264/Mc264CraftBlockOps.class", "hcMatchCrafting");
-        check(craftOpsInv.contains("com/marrow/mc264/MarrowCustomRecipe.isInactiveForCrafting"),
-            "Mc264CraftBlockOps.hcMatchCrafting skips inactive custom recipes");
+        check(craftOpsInv.contains("com/marrow/mc264/Mc264CraftBlockOps.writeCustomRecipeHashes"),
+            "Mc264CraftBlockOps.hcMatchCrafting delegates custom hash collection to writeCustomRecipeHashes");
+        Set<String> writeHashesInv = methodInvokes("com/marrow/mc264/Mc264CraftBlockOps.class", "writeCustomRecipeHashes");
+        check(writeHashesInv.contains("com/marrow/mc264/MarrowCustomRecipe.isInactiveForCrafting"),
+            "Mc264CraftBlockOps.writeCustomRecipeHashes skips inactive custom recipes");
+        check(writeHashesInv.contains("com/marrow/mc264/Mc264CraftBlockOps.finishUnmatchedCustomReply"),
+            "Mc264CraftBlockOps.writeCustomRecipeHashes writes 16-byte header via finishUnmatchedCustomReply");
+        try (InputStream cboIs = Mc264PillarNPr1Test.class.getClassLoader()
+            .getResourceAsStream("com/marrow/mc264/Mc264CraftBlockOps.class")) {
+            check(cboIs != null, "Mc264CraftBlockOps.class present");
+            ClassModel cboCm = ClassFile.of().parse(cboIs.readAllBytes());
+            List<String> cboReflect = new ArrayList<>();
+            for (MethodModel mm : cboCm.methods()) {
+                mm.code().ifPresent(code -> {
+                    for (CodeElement el : code) {
+                        if (el instanceof InvokeInstruction inv) {
+                            String owner = inv.owner().asInternalName();
+                            String name = inv.name().stringValue();
+                            if (owner.startsWith("java/lang/reflect/")
+                                || ("java/lang/Class".equals(owner) && name.startsWith("getDeclared"))) {
+                                cboReflect.add(owner + "." + name);
+                            }
+                        }
+                    }
+                });
+            }
+            check(cboReflect.isEmpty(), "Mc264CraftBlockOps uses zero reflection (found " + cboReflect + ")");
+        }
 
         byte[] bytes;
         try (InputStream is = Mc264PillarNPr1Test.class.getClassLoader().getResourceAsStream(mcr)) {
@@ -592,6 +619,78 @@ public final class Mc264PillarNPr1Test {
             // RecipeManager.<init>), across empty/missing/populated/nested/optional tags, /reload,
             // mod-namespaced items, and pre-bound frozenTags reused across prepareTagReload.
             testRequireNonEmptyTagsLifecycle(regs);
+
+            // 5. Issue #936: HC_MATCH_CRAFTING collects > 255 and > 510 active MarrowCustomRecipe
+            // hashes from a real RecipeManager while skipping inactive empty-tag recipes.
+            testCustomRecipeHashCollectionAbove255(regs, jsonOps);
+        }
+
+        private static void testCustomRecipeHashCollectionAbove255(
+            HolderLookup.Provider regs, RegistryOps<JsonElement> jsonOps
+        ) {
+            int hdr = HostCallCodec.MATCH_CRAFTING_UNMATCHED_HDR_BYTES;
+            Map<String, MarrowCustomRecipe> recs = new LinkedHashMap<>();
+            Set<Long> expectedActive = new HashSet<>();
+            for (int i = 0; i < 600; i++) {
+                String id = "testpack:custom_craft_" + i;
+                MarrowCustomRecipe rec = new MarrowCustomRecipe(Identifier.parse(id));
+                recs.put(id, rec);
+                expectedActive.add(rec.recipeHash());
+            }
+            MarrowCustomRecipe inactiveA = parseTagRecipe(jsonOps, "testpack:inactive_a", "#c:ingots/missing_936_a");
+            MarrowCustomRecipe inactiveB = parseTagRecipe(jsonOps, "testpack:inactive_b", "#c:ingots/missing_936_b");
+            check(inactiveA.isInactiveForCrafting() && inactiveB.isInactiveForCrafting(),
+                "#936 inactive recipes disabled");
+            recs.put("testpack:inactive_a", inactiveA);
+            recs.put("testpack:inactive_b", inactiveB);
+
+            RecipeManager rm = new RecipeManager(withRecipes(regs, recs));
+            rm.finalizeRecipeLoading(FeatureFlags.DEFAULT_FLAGS);
+
+            HostDiagRing diag = new HostDiagRing(16, 5_000L, () -> 1_000L, () -> 1_000_000L);
+
+            // 4 KiB fast-path probe (willGrow=true): returns 510 of 600 active hashes without warning.
+            byte[] fast = new byte[4096];
+            int rcFast = Mc264CraftBlockOps.writeCustomRecipeHashes(
+                rm.getRecipes(), 1, 0, 2, 2, true, fast, fast.length, diag);
+            checkEq(4096, rcFast, "#936 4 KiB probe returns 4096 B");
+            checkEq(0, fast[0] & 0xFF, "#936 probe status=0");
+            checkEq(HostCallCodec.MATCH_CRAFTING_RESP_TRUNCATED, fast[1] & 0xFF, "#936 probe TRUNCATED");
+            checkEq(510, HostCallCodec.getLe16(fast, 6), "#936 probe written=510");
+            checkEq(600, HostCallCodec.getLe32(fast, 8), "#936 probe total=600");
+            check(diag.snapshot().isEmpty(), "#936 probe emits no warning");
+
+            // Grown retry (willGrow=false): returns all 600 active hashes, excluding both inactive ones.
+            byte[] full = new byte[hdr + 600 * 8];
+            int rcFull = Mc264CraftBlockOps.writeCustomRecipeHashes(
+                rm.getRecipes(), 0, 0, 0, 0, false, full, full.length, diag);
+            checkEq(full.length, rcFull, "#936 full retry returns 4816 B");
+            checkEq(0, full[1] & 0xFF, "#936 full retry flags=0");
+            checkEq(600, HostCallCodec.getLe16(full, 6), "#936 full retry written=600");
+            checkEq(600, HostCallCodec.getLe32(full, 8), "#936 full retry total=600");
+            Set<Long> seen = new HashSet<>();
+            for (int i = 0; i < 600; i++) {
+                seen.add(HostCallCodec.getLe64(full, hdr + i * 8));
+            }
+            checkEq(expectedActive, seen, "#936 all 600 active hashes returned, 0 inactive");
+            check(!seen.contains(inactiveA.recipeHash()) && !seen.contains(inactiveB.recipeHash()),
+                "#936 inactive hashes omitted");
+            // Prefix matches the 4 KiB probe so Blood skips re-evaluating the first 510 hashes.
+            check(Arrays.equals(fast, hdr, hdr + 510 * 8, full, hdr, hdr + 510 * 8),
+                "#936 probe and retry share identical 510-hash prefix");
+            check(diag.snapshot().isEmpty(), "#936 full retry emits no warning");
+
+            // Non-growing 2 KiB buffer: truncates at 254/600 and records MATCH_CRAFT_CUSTOM_CAP.
+            byte[] small = new byte[2048];
+            int rcSmall = Mc264CraftBlockOps.writeCustomRecipeHashes(
+                rm.getRecipes(), 0, 0, 1, 1, false, small, small.length, diag);
+            checkEq(2048, rcSmall, "#936 2 KiB non-grow returns 2048 B");
+            checkEq(254, HostCallCodec.getLe16(small, 6), "#936 2 KiB written=254");
+            checkEq(600, HostCallCodec.getLe32(small, 8), "#936 2 KiB total=600");
+            checkEq(HostCallCodec.MATCH_CRAFTING_RESP_TRUNCATED, small[1] & 0xFF, "#936 2 KiB TRUNCATED");
+            checkEq(1, diag.snapshot().size(), "#936 2 KiB non-grow emits warning");
+            checkEq(Mc264CraftBlockOps.DIAG_CUSTOM_RECIPE_CAP, diag.snapshot().get(0).code(),
+                "#936 warning code");
         }
 
         private static void writeItemTag(Path packRoot, String ns, String path, String json) throws Exception {
