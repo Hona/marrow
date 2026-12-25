@@ -229,8 +229,8 @@ pub fn rtw_player_ender_chest_slots(
         wire.put_u32_le(mut req, 4u64, want.to_u32())
         let resp: [u8; 872] = [0u8; 872]
         let cap: u64 = 8u64 + want * marrow.CONTAINER_SLOT_WIRE_BYTES
-        let rc: i32 = sys.SysC.msys_host_sync_call(
-            b.host_sync_call_fn,
+        let rc: i32 = rt_host_sync_call_read(
+            b,
             SYNC_OP_ENDER_CHEST_SLOTS,
             req,
             mut resp[0u64..cap],
@@ -449,7 +449,7 @@ pub fn rtw_damage_player_item(
         return marrow.item_damage_result_none()
     }
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return marrow.item_damage_result_none()
         }
         let .Some((eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
@@ -461,8 +461,8 @@ pub fn rtw_damage_player_item(
         wire.put_u16_le(mut req, 6u64, 0u16)
         wire.put_u32_le(mut req, 8u64, amount)
         let resp: [u8; 36] = [0u8; 36]
-        let rc: i32 = sys.SysC.msys_host_sync_call(
-            b.host_sync_call_fn,
+        let rc: i32 = rt_host_sync_call_mut(
+            b,
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             req,
             mut resp,

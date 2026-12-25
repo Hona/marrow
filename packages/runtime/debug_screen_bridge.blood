@@ -127,8 +127,11 @@ pub fn rt_debug_reset_shutdown(mut b: HostBridge) {
 /// Flushes deferred `DEBUG_SCREEN_ENTRY` registrations/facts and quarantined-slot clears on the client thread.
 /// Strictly a no-op (never invokes `host_sync_call_fn`) when nothing is pending.
 pub fn rt_debug_flush_pending(mut b: HostBridge) needs { sys.SysC } {
-    let fn_addr: u64 = b.host_sync_call_fn
-    if fn_addr == 0u64 || b.is_server_hook || (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+    if b.host_sync_call_fn == 0u64
+        || b.sim_cmd_mode != SIM_CMD_LIVE
+        || b.is_server_hook
+        || (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32
+    {
         return
     }
     let has_clears: bool = rt_slot_mask_any(b.debug_screen.pending_clear_slots)
@@ -145,7 +148,7 @@ pub fn rt_debug_flush_pending(mut b: HostBridge) needs { sys.SysC } {
                     if (mask & bit) != 0u64 {
                         let sl: u32 = (w * 64u64 + k).to_u32()
                         wire.put_u32_le(mut req, 0u64, sl)
-                        let _rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_DEBUG_CLEAR_SLOT, req, mut out)
+                        let _rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_DEBUG_CLEAR_SLOT, req, mut out)
                     }
                     k += 1u64
                 }
@@ -164,7 +167,7 @@ pub fn rt_debug_flush_pending(mut b: HostBridge) needs { sys.SysC } {
     let out1: [u8; 1] = [0u8; 1]
     let i: u64 = 0u64
     while i < ops.len() {
-        let _rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, ops[i].sync_op, ops[i].payload.view_of(), mut out1)
+        let _rc: i32 = rt_host_sync_call_mut(b, ops[i].sync_op, ops[i].payload.view_of(), mut out1)
         i += 1u64
     }
 }
@@ -316,7 +319,7 @@ priv fn dbg_reply_blob(out_ptr: u64, out_cap: u32, max_want: u64, total: i64, da
 }
 
 priv fn dbg_call_sync_blob(
-    fn_addr: u64,
+    ctx: HostSyncCtx,
     sync_op: u32,
     req: [u8],
     max_blob: u64,
@@ -328,11 +331,11 @@ priv fn dbg_call_sync_blob(
         return abi_vtable.SVC_ERR_TOO_SMALL
     }
     let empty: [u8; 0] = []
-    if fn_addr == 0u64 {
+    if ctx.fn_addr == 0u64 {
         return dbg_reply_blob(out_ptr, out_cap, max_want, -1i64, empty)
     }
     let buf: Vec<u8> = Vec.filled<u8>(max_blob, 0u8)
-    let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, sync_op, req, mut buf.view_of_mut())
+    let rc: i32 = rt_host_sync_call_read_ctx(ctx, sync_op, req, mut buf.view_of_mut())
     if rc < 0i32 {
         return dbg_reply_blob(out_ptr, out_cap, max_want, -1i64, empty)
     }
@@ -367,10 +370,14 @@ priv fn dbg_mark_slot_active(mut st: DebugScreenState, slot: u32) {
 }
 
 priv fn dbg_queue_or_call(mut b: HostBridge, slot: u32, sync_op: u32, move payload: Vec<u8>) -> bool needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
     if b.host_sync_call_fn != 0u64 {
         rt_debug_flush_pending(mut b)
         let out: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, sync_op, payload.view_of(), mut out)
+        let rc: i32 = rt_host_sync_call_mut(b, sync_op, payload.view_of(), mut out)
         return rc == 1i32 && out[0u64] == 1u8
     }
     // During on_init (before HostCoreRuntime publishes CFG_HOST_SYNC_CALL), queue for immediate flush.
@@ -415,7 +422,8 @@ pub fn rt_dispatch_ui_debug_svc(
     if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
         return abi_vtable.SVC_ERR_DENIED
     }
-    let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+    let ctx: HostSyncCtx = rt_host_sync_ctx(b_sl[0u64])
+    let fn_addr: u64 = ctx.fn_addr
     let offline: bool = b_sl[0u64].frame_addr == 0u64 && fn_addr == 0u64
 
     if op == marrow.OP_UI_DEBUG_OVERLAY_STATE {
@@ -431,7 +439,7 @@ pub fn rt_dispatch_ui_debug_svc(
         } else if fn_addr != 0u64 {
             let empty: [u8; 0] = []
             let raw: [u8; 32] = [0u8; 32]
-            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_DEBUG_OVERLAY_STATE, empty, mut raw)
+            let rc: i32 = rt_host_sync_call_read_ctx(ctx, SYNC_OP_DEBUG_OVERLAY_STATE, empty, mut raw)
             if rc == 32i32 && marrow.decode_debug_overlay_state(raw).is_some() {
                 out_buf[0u64] = 1u8
                 let i: u64 = 0u64
@@ -455,7 +463,7 @@ pub fn rt_dispatch_ui_debug_svc(
             return svc_reply_bool(out_ptr, out_cap, false)
         }
         let out1: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_DEBUG_OVERLAY_CONTROL, in_bytes, mut out1)
+        let rc: i32 = rt_host_sync_call_mut_ctx(ctx, SYNC_OP_DEBUG_OVERLAY_CONTROL, in_bytes, mut out1)
         svc_reply_bool(out_ptr, out_cap, rc == 1i32 && out1[0u64] == 1u8)
     } else if op == marrow.OP_UI_DEBUG_REGISTER_ENTRY {
         let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
@@ -533,7 +541,7 @@ pub fn rt_dispatch_ui_debug_svc(
         }
         rt_debug_flush_pending(mut b_sl[0u64])
         let req: [u8; 4] = [inc_v, 0u8, 0u8, 0u8]
-        dbg_call_sync_blob(fn_addr, SYNC_OP_DEBUG_ENTRIES_SNAPSHOT, req, marrow.MDE1_MAX_BYTES, max_want, out_ptr, out_cap)
+        dbg_call_sync_blob(ctx, SYNC_OP_DEBUG_ENTRIES_SNAPSHOT, req, marrow.MDE1_MAX_BYTES, max_want, out_ptr, out_cap)
     } else if op == marrow.OP_UI_DEBUG_TELEMETRY {
         if ilen != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let max_want: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
@@ -543,7 +551,7 @@ pub fn rt_dispatch_ui_debug_svc(
         }
         let has_wr: u8 = if (granted_caps & abi_vtable.SVC_BIT_WORLD_READ) != 0u64 { 1u8 } else { 0u8 }
         let req: [u8; 4] = [has_wr, 0u8, 0u8, 0u8]
-        dbg_call_sync_blob(fn_addr, SYNC_OP_DEBUG_TELEMETRY, req, marrow.MDT1_MAX_BYTES, max_want, out_ptr, out_cap)
+        dbg_call_sync_blob(ctx, SYNC_OP_DEBUG_TELEMETRY, req, marrow.MDT1_MAX_BYTES, max_want, out_ptr, out_cap)
     } else if op == marrow.OP_UI_DEBUG_TARGET {
         if ilen != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let raw_dist: f32 = wire.get_f32_le(in_bytes, 0u64)
@@ -573,7 +581,7 @@ pub fn rt_dispatch_ui_debug_svc(
         }
         let req: [u8; 4] = [0u8; 4]
         wire.put_u32_le(mut req, 0u64, dist.to_bits())
-        dbg_call_sync_blob(fn_addr, SYNC_OP_DEBUG_TARGET, req, marrow.MDG1_MAX_BYTES, max_want, out_ptr, out_cap)
+        dbg_call_sync_blob(ctx, SYNC_OP_DEBUG_TARGET, req, marrow.MDG1_MAX_BYTES, max_want, out_ptr, out_cap)
     } else if op == marrow.OP_UI_CLIENT_OPTION_INT_GET {
         if ilen != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let opt_id: u32 = wire.get_u32_le(in_bytes, 0u64)
@@ -598,7 +606,7 @@ pub fn rt_dispatch_ui_debug_svc(
             wire.put_i32_le(mut out_buf, 1u64, v)
         } else if fn_addr != 0u64 {
             let raw: [u8; 4] = [0u8; 4]
-            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_CLIENT_OPTION_INT_GET, in_bytes, mut raw)
+            let rc: i32 = rt_host_sync_call_read_ctx(ctx, SYNC_OP_CLIENT_OPTION_INT_GET, in_bytes, mut raw)
             if rc == 4i32 {
                 let rv: i32 = wire.get_i32_le(raw, 0u64)
                 if opt_id != marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES || rv == 0i32 || rv == 1i32 {
@@ -644,7 +652,7 @@ pub fn rt_dispatch_ui_debug_svc(
         wire.put_u32_le(mut req, 0u64, opt_id)
         wire.put_i32_le(mut req, 4u64, clamped)
         let out1: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_CLIENT_OPTION_INT_SET, req, mut out1)
+        let rc: i32 = rt_host_sync_call_mut_ctx(ctx, SYNC_OP_CLIENT_OPTION_INT_SET, req, mut out1)
         svc_reply_bool(out_ptr, out_cap, rc == 1i32 && out1[0u64] == 1u8)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP

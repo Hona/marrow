@@ -6130,25 +6130,25 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     }
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
         if h == 0u64 || ai.EntityId.is_null(entity) || attr_hash == 0u64 { return .None }
-        let fn_addr: u64 = wb_sync_fn(h)
-        if fn_addr == 0u64 { return .None }
+        let ctx: HostSyncCtx = rt_host_sync_ctx_take(h)
+        if ctx.fn_addr == 0u64 { return .None }
         let req: [u8; 16] = [0u8; 16]
         wire.put_u64_le(mut req, 0u64, entity.bits)
         wire.put_u64_le(mut req, 8u64, attr_hash)
         let resp: [u8; 9] = [0u8; 9]
-        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_ATTR_VALUE, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read_ctx(ctx, SYNC_OP_ATTR_VALUE, req, mut resp)
         if rc != 9i32 || resp[0u64] != 1u8 { return .None }
         let v: f64 = f64.from_bits(wire.get_u64_le(resp, 1u64))
         if v.is_finite() { .Some(v) } else { .None }
     }
     fn entity_equip_mask(entity: ai.EntityId) -> Option<u8> {
         if h == 0u64 || ai.EntityId.is_null(entity) { return .None }
-        let fn_addr: u64 = wb_sync_fn(h)
-        if fn_addr == 0u64 { return .None }
+        let ctx: HostSyncCtx = rt_host_sync_ctx_take(h)
+        if ctx.fn_addr == 0u64 { return .None }
         let req: [u8; 8] = [0u8; 8]
         wire.put_u64_le(mut req, 0u64, entity.bits)
         let resp: [u8; 2] = [0u8; 2]
-        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_ENTITY_EQUIP_MASK, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read_ctx(ctx, SYNC_OP_ENTITY_EQUIP_MASK, req, mut resp)
         if rc != 2i32 || resp[0u64] != 1u8 { return .None }
         .Some(resp[1u64])
     }
@@ -7658,7 +7658,12 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         {
             return false
         }
-        let fn_addr: u64 = wb_sync_fn(h)
+        let ctx: HostSyncCtx = rt_host_sync_ctx_take(h)
+        if ctx.fn_addr == 0u64 { return false }
+        if ctx.sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(ctx.sim_sink_handle)
+            return false
+        }
         let w: prim.ByteWriter = prim.ByteWriter.with_capacity(28u64 + idb.len())
         w.push_u64_le(entity.bits)
         w.push_u64_le(attr_hash)
@@ -7668,7 +7673,7 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         w.push_u16_le(idb.len().to_u16())
         w.push_bytes(idb)
         let req: Vec<u8> = w.into_vec()
-        let ok: bool = wb_call_bool_prefixed(fn_addr, SYNC_OP_ATTR_MOD_SET, 0u32, req.view_of())
+        let ok: bool = wb_call_bool_prefixed(ctx, SYNC_OP_ATTR_MOD_SET, 0u32, req.view_of())
         if ok && !permanent { wb_mark_slot(h, 0u32, true) }
         ok
     }
@@ -7679,14 +7684,19 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         {
             return false
         }
-        let fn_addr: u64 = wb_sync_fn(h)
+        let ctx: HostSyncCtx = rt_host_sync_ctx_take(h)
+        if ctx.fn_addr == 0u64 { return false }
+        if ctx.sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(ctx.sim_sink_handle)
+            return false
+        }
         let w: prim.ByteWriter = prim.ByteWriter.with_capacity(18u64 + idb.len())
         w.push_u64_le(entity.bits)
         w.push_u64_le(attr_hash)
         w.push_u16_le(idb.len().to_u16())
         w.push_bytes(idb)
         let req: Vec<u8> = w.into_vec()
-        wb_call_bool_prefixed(fn_addr, SYNC_OP_ATTR_MOD_REMOVE, 0u32, req.view_of())
+        wb_call_bool_prefixed(ctx, SYNC_OP_ATTR_MOD_REMOVE, 0u32, req.view_of())
     }
     fn entity_set_traits(entity: ai.EntityId, set_mask: u32, clear_mask: u32, fortune_bonus: i16, looting_bonus: i16) -> bool {
         if h == 0u64 || ai.EntityId.is_null(entity)
@@ -7694,7 +7704,7 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         {
             return false
         }
-        let fn_addr: u64 = wb_sync_fn(h)
+        let ctx: HostSyncCtx = rt_host_sync_ctx_take(h)
         let fb: u16 = if fortune_bonus < 0i16 { (fortune_bonus.to_i32() + 65536i32).to_u16() } else { fortune_bonus.to_u16() }
         let lb: u16 = if looting_bonus < 0i16 { (looting_bonus.to_i32() + 65536i32).to_u16() } else { looting_bonus.to_u16() }
         let req: [u8; 20] = [0u8; 20]
@@ -7703,14 +7713,14 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         wire.put_u32_le(mut req, 12u64, clear_mask)
         wire.put_u16_le(mut req, 16u64, fb)
         wire.put_u16_le(mut req, 18u64, lb)
-        let ok: bool = wb_call_bool_prefixed(fn_addr, SYNC_OP_ENTITY_TRAITS_SET, 0u32, req)
+        let ok: bool = wb_call_bool_prefixed(ctx, SYNC_OP_ENTITY_TRAITS_SET, 0u32, req)
         if ok { wb_mark_slot(h, 0u32, true) }
         ok
     }
     fn entity_equip_set(entity: ai.EntityId, equip_slot: u8, item_hash: u64, meta_id: u32, count: u32) -> bool {
         if h == 0u64 || ai.EntityId.is_null(entity) || equip_slot >= 8u8 || count > 99u32 { return false }
-        let fn_addr: u64 = wb_sync_fn(h)
-        if fn_addr == 0u64 { return false }
+        let ctx: HostSyncCtx = rt_host_sync_ctx_take(h)
+        if ctx.fn_addr == 0u64 { return false }
         let req: [u8; 28] = [0u8; 28]
         wire.put_u64_le(mut req, 0u64, entity.bits)
         req[8u64] = equip_slot
@@ -7718,14 +7728,18 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         wire.put_u64_le(mut req, 16u64, item_hash)
         wire.put_u32_le(mut req, 24u64, meta_id)
         let out: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_ENTITY_EQUIP_SET, req, mut out)
+        let rc: i32 = rt_host_sync_call_mut_ctx(ctx, SYNC_OP_ENTITY_EQUIP_SET, req, mut out)
         rc == 1i32 && out[0u64] == 1u8
     }
     fn trigger_criterion(player_id: u32, trigger_hash: u64, item_hash: u64, meta_id: u32, tag: str) -> bool {
         let tb: [u8] = tag
         if h == 0u64 || trigger_hash == 0u64 || tb.len() > marrow.WEARABLE_MAX_STR_BYTES { return false }
-        let fn_addr: u64 = wb_sync_fn(h)
-        if fn_addr == 0u64 { return false }
+        let ctx: HostSyncCtx = rt_host_sync_ctx_take(h)
+        if ctx.fn_addr == 0u64 { return false }
+        if ctx.sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(ctx.sim_sink_handle)
+            return false
+        }
         let w: prim.ByteWriter = prim.ByteWriter.with_capacity(26u64 + tb.len())
         w.push_u32_le(player_id)
         w.push_u64_le(trigger_hash)
@@ -7735,7 +7749,7 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         w.push_bytes(tb)
         let req: Vec<u8> = w.into_vec()
         let out: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_TRIGGER_CRITERION, req.view_of(), mut out)
+        let rc: i32 = rt_host_sync_call_mut_ctx(ctx, SYNC_OP_TRIGGER_CRITERION, req.view_of(), mut out)
         rc == 1i32 && out[0u64] == 1u8
     }
     fn set_block_flags(dim: i32, x: i32, y: i32, z: i32, state_id: u32, flags: u32) -> bool {
@@ -7747,7 +7761,7 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         wire.put_i32_le(mut req, 12u64, z)
         wire.put_u32_le(mut req, 16u64, state_id)
         wire.put_u32_le(mut req, 20u64, flags)
-        rtw_hc_bool(wb_sync_fn(h), HC_SET_BLOCK_FLAGS, req)
+        rtw_hc_bool(rt_host_sync_ctx_take(h), HC_SET_BLOCK_FLAGS, req)
     }
     fn level_event(dim: i32, event_id: u32, x: i32, y: i32, z: i32, data: u32) -> bool {
         if h == 0u64 || !marrow.is_allowed_level_event(event_id) { return false }
@@ -7758,7 +7772,7 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         wire.put_i32_le(mut req, 12u64, y)
         wire.put_i32_le(mut req, 16u64, z)
         wire.put_u32_le(mut req, 20u64, data)
-        rtw_hc_bool(wb_sync_fn(h), HC_LEVEL_EVENT, req)
+        rtw_hc_bool(rt_host_sync_ctx_take(h), HC_LEVEL_EVENT, req)
     }
     fn set_block_imitate(dim: i32, x: i32, y: i32, z: i32, state_id: u32, max_destroy_progress: f32, flags: u32) -> bool {
         if h == 0u64 || !max_destroy_progress.is_finite() || max_destroy_progress < 0.0f32
@@ -7774,18 +7788,18 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         wire.put_u32_le(mut req, 16u64, state_id)
         wire.put_u32_le(mut req, 20u64, max_destroy_progress.to_bits())
         wire.put_u32_le(mut req, 24u64, flags)
-        rtw_hc_bool(wb_sync_fn(h), HC_SET_BLOCK_IMITATE, req)
+        rtw_hc_bool(rt_host_sync_ctx_take(h), HC_SET_BLOCK_IMITATE, req)
     }
     fn dispense_set_result(item_hash: u64, meta_id: u32, count: u32) -> bool {
         if h == 0u64 || count > 99u32 { return false }
-        let fn_addr: u64 = wb_sync_fn(h)
-        if fn_addr == 0u64 { return false }
+        let ctx: HostSyncCtx = rt_host_sync_ctx_take(h)
+        if ctx.fn_addr == 0u64 { return false }
         let req: [u8; 16] = [0u8; 16]
         wire.put_u64_le(mut req, 0u64, item_hash)
         wire.put_u32_le(mut req, 8u64, meta_id)
         wire.put_u32_le(mut req, 12u64, count)
         let out: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_DISPENSE_SET_RESULT, req, mut out)
+        let rc: i32 = rt_host_sync_call_mut_ctx(ctx, SYNC_OP_DISPENSE_SET_RESULT, req, mut out)
         rc == 1i32 && out[0u64] == 1u8
     }
 }

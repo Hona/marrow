@@ -1094,7 +1094,7 @@ pub fn rt_sim_sink_intercept_cmd(
 }
 
 /// Zero-allocation increment of the suppressed-command counter for bypass paths
-/// (inventory, S2C packets, audio). No-ops when `h == 0`.
+/// (inventory, S2C packets, audio, mutating sync calls). No-ops when `h == 0`.
 @budget(max_heap_allocs: 0)
 pub fn rt_sim_sink_note_suppressed(h: u64) {
     if h == 0u64 {
@@ -1105,6 +1105,237 @@ pub fn rt_sim_sink_note_suppressed(h: u64) {
     sl[0u64].cmds_intercepted = std.u64.saturating_add(sl[0u64].cmds_intercepted, 1u64)
     sl[0u64].cmds_suppressed = std.u64.saturating_add(sl[0u64].cmds_suppressed, 1u64)
     rt_box_put<SimCmdSink>(h, move bx)
+}
+
+/// Snapshot of `HostBridge` synchronous upcall routing fields for callers that
+/// release `SLOT_BRIDGE` before invoking a `CFG_HOST_SYNC_CALL` upcall.
+@derive(Copy, Eq)
+priv struct HostSyncCtx {
+    pub fn_addr: u64
+    pub sim_sink_handle: u64
+    pub sim_cmd_mode: u8
+}
+
+/// Captures `HostSyncCtx` from a borrowed `HostBridge`.
+@budget(max_heap_allocs: 0)
+priv fn rt_host_sync_ctx(b: HostBridge) -> HostSyncCtx {
+    HostSyncCtx {
+        fn_addr: b.host_sync_call_fn,
+        sim_sink_handle: b.sim_sink_handle,
+        sim_cmd_mode: b.sim_cmd_mode,
+    }
+}
+
+/// Captures `HostSyncCtx` from an unborrowed `SLOT_BRIDGE` handle (`0` returns unbound).
+@budget(max_heap_allocs: 0)
+priv fn rt_host_sync_ctx_take(bh: u64) -> HostSyncCtx {
+    if bh == 0u64 {
+        return HostSyncCtx { fn_addr: 0u64, sim_sink_handle: 0u64, sim_cmd_mode: SIM_CMD_LIVE }
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let ctx: HostSyncCtx = rt_host_sync_ctx(b_sl[0u64])
+    rt_box_put<HostBridge>(bh, move b_bx)
+    ctx
+}
+
+/// Returns `true` only for `CFG_HOST_SYNC_CALL` opcodes verified to be read-only
+/// (no live JVM world, entity, inventory, option, filter, or queue-drain mutation).
+/// Unknown or newly added opcodes return `false` and fail closed.
+/// Paired with `rt_host_sync_op_is_mutating` and checked by `SyncOpRegistryTest`.
+@budget(max_heap_allocs: 0)
+priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
+    // 1..49: PlayerOpsCodec (15 read-only)
+    op == SYNC_OP_ENDER_CHEST_SLOTS
+        || op == SYNC_OP_XP_ORB_GET
+        || op == SYNC_OP_ENTITY_DATA_GET
+        || op == SYNC_OP_ENTITY_DETAILS
+        || op == SYNC_OP_ENTITY_EFFECTS
+        || op == SYNC_OP_ENTITY_DISPLAY_NAME
+        || op == SYNC_OP_USERNAME_FOR_UUID
+        || op == SYNC_OP_BLOCK_SOUNDS
+        || op == SYNC_OP_BEEHIVE_INFO
+        || op == SYNC_OP_ENTITY_ANGER
+        || op == SYNC_OP_BEE_INFO
+        || op == SYNC_OP_DEATH_EVENT_TEXT
+        || op == SYNC_OP_WORLD_BORDER
+        || op == SYNC_OP_PLAYER_ITEM_COOLDOWN
+        || op == SYNC_OP_PLAYER_TEAM
+        // 100..199: HostCallCodec (12 read-only)
+        || op == HC_BLOCK_PLACEMENT_STATE
+        || op == HC_BLOCK_TOOL_CHECK
+        || op == HC_PORT_INFO
+        || op == HC_CONTAINER_INFO
+        || op == HC_CONTAINER_SLOT_GET
+        || op == HC_CONTAINER_SLOT_NAME
+        || op == HC_BLOCK_ENTITY_INFO
+        || op == HC_BEACON_LEVEL
+        || op == HC_REDSTONE_SIGNAL
+        || op == HC_MATCH_CRAFTING
+        || op == HC_REDSTONE_WIRE_PROBE_BOX
+        || op == HC_REDSTONE_WIRE_PROBE_BATCH
+        // 200..299: DebugScreenCodec (5 read-only)
+        || op == SYNC_OP_DEBUG_OVERLAY_STATE
+        || op == SYNC_OP_DEBUG_ENTRIES_SNAPSHOT
+        || op == SYNC_OP_DEBUG_TELEMETRY
+        || op == SYNC_OP_DEBUG_TARGET
+        || op == SYNC_OP_CLIENT_OPTION_INT_GET
+        // 300..399: WearablesCodec (3 read-only)
+        || op == SYNC_OP_MENU_MOUNT_ENTITY
+        || op == SYNC_OP_ATTR_VALUE
+        || op == SYNC_OP_ENTITY_EQUIP_MASK
+        // 400..499: ClientVfxCodec (7 read-only; damage/block events are non-destructive afterSeq reads)
+        || op == SYNC_OP_BLOCK_TINT_AT
+        || op == SYNC_OP_CLIENT_DAMAGE_EVENTS
+        || op == SYNC_OP_CLIENT_BLOCK_EVENTS
+        || op == SYNC_OP_HEIGHTMAP_Y
+        || op == SYNC_OP_BIOME_CLIMATE_AT
+        || op == SYNC_OP_ENTITY_VISUAL_META
+        || op == SYNC_OP_ITEM_ATTRIBUTE_MODIFIER
+}
+
+/// Returns `true` for every `CFG_HOST_SYNC_CALL` opcode that mutates live JVM state
+/// (including component interning, slot clears, and destructive queue drains).
+/// Checked for exhaustiveness and disjointness against `rt_host_sync_op_is_read_only`
+/// by `SyncOpRegistryTest`.
+@budget(max_heap_allocs: 0)
+priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
+    // 1..49: PlayerOpsCodec (15 mutating)
+    op == SYNC_OP_DAMAGE_PLAYER_ITEM
+        || op == SYNC_OP_XP_ORB_SET
+        || op == SYNC_OP_ENTITY_DATA_SET
+        || op == SYNC_OP_ENTITY_ITEM_TAKE
+        || op == SYNC_OP_ENTITY_MOVE_TO
+        || op == SYNC_OP_ENTITY_STOP_NAV
+        || op == SYNC_OP_ENTITY_LOOK_AT
+        || op == SYNC_OP_ENTITY_SET_ANGER
+        || op == SYNC_OP_COMPONENT_INTERN_SNBT
+        || op == SYNC_OP_ITEM_SET_RUNTIME_PROPS
+        || op == SYNC_OP_ITEM_CRAFTED_SET_META
+        || op == SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS
+        || op == SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE
+        || op == SYNC_OP_OPEN_VANILLA_MENU
+        || op == SYNC_OP_COMPONENT_SET_CONTAINER
+        // 50..99: PublishedSlotTable (5 mutating)
+        || op == SYNC_OP_CONTAINER_PUBLISH_SLOT
+        || op == SYNC_OP_CONTAINER_UNPUBLISH
+        || op == SYNC_OP_CONTAINER_DRAIN_DELTAS
+        || op == SYNC_OP_CONTAINER_UNLOAD_OWNER
+        || op == SYNC_OP_CONTAINER_UNLOAD_ALL
+        // 100..199: HostCallCodec (10 mutating)
+        || op == HC_PLACE_BLOCK_AS
+        || op == HC_STORAGE_TRANSFER_EX
+        || op == HC_REDSTONE_SET_SIDED
+        || op == HC_MOD_ITEM_PORT_MARK
+        || op == HC_APPLY_BONEMEAL
+        || op == HC_SET_BLOCK_MINING
+        || op == HC_SET_BLOCK_FLAGS
+        || op == HC_LEVEL_EVENT
+        || op == HC_SET_BLOCK_IMITATE
+        || op == HC_REDSTONE_WIRE_SET_MODE
+        // 200..299: DebugScreenCodec (6 mutating)
+        || op == SYNC_OP_DEBUG_OVERLAY_CONTROL
+        || op == SYNC_OP_DEBUG_REGISTER_ENTRY
+        || op == SYNC_OP_DEBUG_SET_FACT
+        || op == SYNC_OP_DEBUG_CLEAR_ENTRY
+        || op == SYNC_OP_DEBUG_CLEAR_SLOT
+        || op == SYNC_OP_CLIENT_OPTION_INT_SET
+        // 300..399: WearablesCodec (11 mutating)
+        || op == SYNC_OP_ATTACHMENTS_SET
+        || op == SYNC_OP_EQUIP_OVERRIDE
+        || op == SYNC_OP_ATTACHMENTS_CLEAR
+        || op == SYNC_OP_WEARABLES_CLEAR_SLOT
+        || op == SYNC_OP_ATTR_MOD_SET
+        || op == SYNC_OP_ATTR_MOD_REMOVE
+        || op == SYNC_OP_ENTITY_TRAITS_SET
+        || op == SYNC_OP_ENTITY_EQUIP_SET
+        || op == SYNC_OP_TRIGGER_CRITERION
+        || op == SYNC_OP_ATTRS_CLEAR_SLOT
+        || op == SYNC_OP_DISPENSE_SET_RESULT
+        // 400..499: ClientVfxCodec (4 mutating; poll_intercepted drains the host queue)
+        || op == SYNC_OP_SPAWN_CLIENT_PARTICLE
+        || op == SYNC_OP_SET_PARTICLE_FILTER
+        || op == SYNC_OP_POLL_INTERCEPTED_PARTICLES
+        || op == SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT
+}
+
+/// Returns `true` when `b` has a bound sync-call target and is in `SIM_CMD_LIVE`.
+/// Records a suppressed command on `SimCmdSink` when bound and `b.sim_cmd_mode != SIM_CMD_LIVE`
+/// so callers can return early before allocating or syncing mirrors.
+@budget(max_heap_allocs: 0)
+priv fn rt_host_sync_mut_allowed(b: HostBridge) -> bool {
+    if b.host_sync_call_fn == 0u64 {
+        return false
+    }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
+    true
+}
+
+/// Single funnel for read-only `CFG_HOST_SYNC_CALL` upcalls using a captured `HostSyncCtx`.
+/// Rejects (`-1`) any opcode outside `rt_host_sync_op_is_read_only` in every mode so
+/// mutating or unclassified opcodes can never bypass `SimCmdSink` through this helper.
+@budget(max_heap_allocs: 0)
+priv fn rt_host_sync_call_read_ctx(
+    ctx: HostSyncCtx,
+    op: u32,
+    in_buf: [u8],
+    mut out_buf: [u8],
+) -> i32 needs { sys.SysC } {
+    if !rt_host_sync_op_is_read_only(op) {
+        if ctx.sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(ctx.sim_sink_handle)
+        }
+        return -1i32
+    }
+    if ctx.fn_addr == 0u64 {
+        return -1i32
+    }
+    sys.SysC.msys_host_sync_call(ctx.fn_addr, op, in_buf, mut out_buf)
+}
+
+/// Single funnel for mutating `CFG_HOST_SYNC_CALL` upcalls using a captured `HostSyncCtx`.
+/// Fails closed (`-1`) and increments `SimCmdSink` suppressed counters whenever
+/// `ctx.sim_cmd_mode != SIM_CMD_LIVE` (`SIM_CMD_COALESCE` or `SIM_CMD_FORECAST`).
+@budget(max_heap_allocs: 0)
+priv fn rt_host_sync_call_mut_ctx(
+    ctx: HostSyncCtx,
+    op: u32,
+    in_buf: [u8],
+    mut out_buf: [u8],
+) -> i32 needs { sys.SysC } {
+    if ctx.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(ctx.sim_sink_handle)
+        return -1i32
+    }
+    if ctx.fn_addr == 0u64 {
+        return -1i32
+    }
+    sys.SysC.msys_host_sync_call(ctx.fn_addr, op, in_buf, mut out_buf)
+}
+
+/// Invokes a read-only `CFG_HOST_SYNC_CALL` upcall on a borrowed `HostBridge`.
+@budget(max_heap_allocs: 0)
+priv fn rt_host_sync_call_read(
+    b: HostBridge,
+    op: u32,
+    in_buf: [u8],
+    mut out_buf: [u8],
+) -> i32 needs { sys.SysC } {
+    rt_host_sync_call_read_ctx(rt_host_sync_ctx(b), op, in_buf, mut out_buf)
+}
+
+/// Invokes a mutating `CFG_HOST_SYNC_CALL` upcall on a borrowed `HostBridge`.
+@budget(max_heap_allocs: 0)
+priv fn rt_host_sync_call_mut(
+    b: HostBridge,
+    op: u32,
+    in_buf: [u8],
+    mut out_buf: [u8],
+) -> i32 needs { sys.SysC } {
+    rt_host_sync_call_mut_ctx(rt_host_sync_ctx(b), op, in_buf, mut out_buf)
 }
 
 /// Records an in-place `world_mirror.ports` storage transfer mutation for `QUIET_WINDOW`

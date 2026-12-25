@@ -339,7 +339,7 @@ priv fn rtw_match_crafting(
         i += 1u64
     }
     let resp: [u8; 264] = [0u8; 264]
-    let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_MATCH_CRAFTING, req, mut resp)
+    let rc: i32 = rt_host_sync_call_read(b, HC_MATCH_CRAFTING, req, mut resp)
     if rc < 168i32 || resp[0u64] != 1u8 {
         return marrow.stack_handle_empty()
     }
@@ -422,7 +422,7 @@ priv fn rtw_apply_bonemeal(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> b
     wire.put_i32_le(mut req, 8u64, y)
     wire.put_i32_le(mut req, 12u64, z)
     let resp: [u8; 1] = [0u8; 1]
-    let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_APPLY_BONEMEAL, req, mut resp)
+    let rc: i32 = rt_host_sync_call_mut(b, HC_APPLY_BONEMEAL, req, mut resp)
     rc >= 1i32 && resp[0u64] == 1u8
 }
 
@@ -433,7 +433,7 @@ priv fn rtw_set_block_mining(b: HostBridge, ov: marrow.BlockMiningOverride) -> b
     let req: [u8; 32] = [0u8; 32]
     let _e: bool = marrow.encode_block_mining(mut req, ov)
     let resp: [u8; 1] = [0u8; 1]
-    let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_SET_BLOCK_MINING, req, mut resp)
+    let rc: i32 = rt_host_sync_call_mut(b, HC_SET_BLOCK_MINING, req, mut resp)
     rc >= 1i32 && resp[0u64] == 1u8
 }
 
@@ -461,7 +461,7 @@ priv fn svc_wr_craft_block_ops(
         let out: [u8; 168] = [0u8; 168]
         if b_sl[0u64].host_sync_call_fn != 0u64 && b_sl[0u64].is_server_hook {
             let resp: [u8; 264] = [0u8; 264]
-            let rc: i32 = sys.SysC.msys_host_sync_call(b_sl[0u64].host_sync_call_fn, HC_MATCH_CRAFTING, in_bytes, mut resp)
+            let rc: i32 = rt_host_sync_call_read(b_sl[0u64], HC_MATCH_CRAFTING, in_bytes, mut resp)
             if rc >= 168i32 && resp[0u64] == 1u8 {
                 let i: u64 = 0u64
                 while i < 168u64 { out[i] = resp[i]; i += 1u64 }
@@ -615,7 +615,7 @@ priv fn rt_try_svc_match_crafting(
     if in_ptr == 0u64 || in_len != marrow.MATCH_CRAFTING_REQ_WIRE_BYTES.to_u32() || out_cap < 168u32 {
         return .None
     }
-    let (hc_fn, is_srv, in_craft, has_targets, payload_ptr, targets): (u64, bool, bool, bool, u64, Vec<CraftEvalTarget>) = {
+    let (hc_ctx, is_srv, in_craft, has_targets, payload_ptr, targets): (HostSyncCtx, bool, bool, bool, u64, Vec<CraftEvalTarget>) = {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         defer rt_box_put<HostBridge>(bh, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
@@ -629,9 +629,9 @@ priv fn rt_try_svc_match_crafting(
             }
         }
         let pp: u64 = if b_sl[0u64].frame_addr != 0u64 { b_sl[0u64].frame_addr + wire.HF_COMBAT_LOOT_MAILBOX } else { 1u64 }
-        (b_sl[0u64].host_sync_call_fn, b_sl[0u64].is_server_hook, b_sl[0u64].craft_block.craft_active, ht, pp, move tv)
+        (rt_host_sync_ctx(b_sl[0u64]), b_sl[0u64].is_server_hook, b_sl[0u64].craft_block.craft_active, ht, pp, move tv)
     }
-    if !has_targets || !is_srv || in_craft || hc_fn == 0u64 {
+    if !has_targets || !is_srv || in_craft || hc_ctx.fn_addr == 0u64 {
         return .None
     }
     let req: [u8; 152] = [0u8; 152]
@@ -642,7 +642,7 @@ priv fn rt_try_svc_match_crafting(
         return .Some(abi_vtable.SVC_ERR_BAD_ARG)
     }
     let resp: [u8; 264] = [0u8; 264]
-    let rc: i32 = sys.SysC.msys_host_sync_call(hc_fn, HC_MATCH_CRAFTING, req, mut resp)
+    let rc: i32 = rt_host_sync_call_read_ctx(hc_ctx, HC_MATCH_CRAFTING, req, mut resp)
     let out: [u8; 168] = [0u8; 168]
     if rc >= 168i32 && resp[0u64] == 1u8 {
         let i: u64 = 0u64
