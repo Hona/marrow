@@ -853,8 +853,38 @@ priv fn mrhi_clamp_u8(v: f32) -> u32 {
 
 priv fn mrhi_align256(v: u64) -> u64 { ((v + 255u64) / 256u64) * 256u64 }
 
+/// Precomputed camera-to-world basis matching Minecraft `Camera.setRotation`
+/// (`rot_y(180 - yaw) * rot_x(-pitch)`): `+X` screen right, `+Y` screen up, `+Z` toward camera.
+@derive(Copy)
+priv struct MrhiBillboardBasis {
+    priv right: math.V3,
+    priv up: math.V3,
+    priv back: math.V3,
+}
+
+/// Builds a right-handed orthonormal billboard basis for Minecraft `yaw_deg` and `pitch_deg`.
+/// Non-finite angles default to `0`, and pitch is clamped to `[-90, 90]` to match `RenderFrameSync`.
 @budget(max_heap_allocs: 0)
-priv fn mrhi_pack_instance_push(inst: marrow.MeshInstance, eff_flags: u32) -> [u8; 112] {
+priv fn mrhi_billboard_basis(yaw_deg: f32, pitch_deg: f32) -> MrhiBillboardBasis {
+    let y_deg: f64 = if std.f32.is_finite(yaw_deg) { yaw_deg.to_f64() } else { 0.0f64 }
+    let p_raw: f32 = if std.f32.is_finite(pitch_deg) { pitch_deg } else { 0.0f32 }
+    let p_deg: f64 = std.f32.max(-90.0f32, std.f32.min(90.0f32, p_raw)).to_f64()
+    let d2r: f64 = std.f64.PI / 180.0f64
+    let yaw: f64 = y_deg * d2r
+    let pitch: f64 = p_deg * d2r
+    let sy: f64 = std.f64.sin(yaw)
+    let cy: f64 = std.f64.cos(yaw)
+    let sp: f64 = std.f64.sin(pitch)
+    let cp: f64 = std.f64.cos(pitch)
+    MrhiBillboardBasis {
+        right: math.v3((-cy).to_f32(), 0.0f32, (-sy).to_f32()),
+        up: math.v3((-sy * sp).to_f32(), cp.to_f32(), (cy * sp).to_f32()),
+        back: math.v3((sy * cp).to_f32(), sp.to_f32(), (-cy * cp).to_f32()),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_pack_instance_push(inst: marrow.MeshInstance, eff_flags: u32, bb: MrhiBillboardBasis) -> [u8; 112] {
     let qx: f32 = inst.quat[0u64]; let qy: f32 = inst.quat[1u64]
     let qz: f32 = inst.quat[2u64]; let qw: f32 = inst.quat[3u64]
     let sx: f32 = inst.rel_pos_sx[3u64]
@@ -868,6 +898,24 @@ priv fn mrhi_pack_instance_push(inst: marrow.MeshInstance, eff_flags: u32) -> [u
         2.0f32 * (xz + wy) * sz, 2.0f32 * (yz - wx) * sz, (1.0f32 - 2.0f32 * (xx + yy)) * sz, 0.0f32,
         inst.rel_pos_sx[0u64], inst.rel_pos_sx[1u64], inst.rel_pos_sx[2u64], 1.0f32,
     ]
+    let bb_mask: u32 = (gpu.MESH_FLAG_BILLBOARD | gpu.MESH_FLAG_BILLBOARD_Y).to_u32()
+    if (eff_flags & bb_mask) != 0u32 {
+        // Left-multiply the 3x3 local rotation*scale columns by the billboard basis, keeping translation.
+        let y_only: bool = (eff_flags & gpu.MESH_FLAG_BILLBOARD_Y.to_u32()) != 0u32
+        let r: math.V3 = bb.right
+        let u: math.V3 = if y_only { math.v3(0.0f32, 1.0f32, 0.0f32) } else { bb.up }
+        let b: math.V3 = if y_only { math.v3(-r.z, 0.0f32, r.x) } else { bb.back }
+        let col: u64 = 0u64
+        while col < 12u64 {
+            let cx: f32 = m[col]
+            let cy: f32 = m[col + 1u64]
+            let cz: f32 = m[col + 2u64]
+            m[col] = r.x * cx + u.x * cy + b.x * cz
+            m[col + 1u64] = r.y * cx + u.y * cy + b.y * cz
+            m[col + 2u64] = r.z * cx + u.z * cy + b.z * cz
+            col += 4u64
+        }
+    }
     let out: [u8; 112] = [0u8; 112]
     let i: u64 = 0u64
     while i < 16u64 { wire.put_u32_le(mut out, i * 4u64, m[i].to_bits()); i += 1u64 }
@@ -1290,6 +1338,7 @@ priv fn mrhi_emit_v32_pass(
     frame_sl: rhi.BufferSlice,
     bones_sl: rhi.BufferSlice,
     lights_sl: rhi.BufferSlice,
+    bb: MrhiBillboardBasis,
 ) -> bool {
     let bound_pipe: bool = false
     let mi: u64 = 0u64
@@ -1322,7 +1371,7 @@ priv fn mrhi_emit_v32_pass(
                             if !rhi.CmdWriter.set_index_buffer(mut w, mut out, ih, .Int) { return false }
                             bound_mesh = true
                         }
-                        let pc: [u8; 112] = mrhi_pack_instance_push(inst, eff_flags)
+                        let pc: [u8; 112] = mrhi_pack_instance_push(inst, eff_flags, bb)
                         if !rhi.CmdWriter.push_constants(mut w, mut out, pc) { return false }
                         if !rhi.CmdWriter.draw_indexed(mut w, mut out, ic, 1u32, 0u32, 0i32, 0u32) { return false }
                     }
@@ -1337,6 +1386,7 @@ priv fn mrhi_emit_v32_pass(
 
 /// Encodes queued 3D `Vertex32` meshes (ordered opaque, cutout, translucent), decals, VFX draws,
 /// lights, and bones into one coalesced `MRHI` v1 stream.
+/// Orients `MESH_FLAG_BILLBOARD` and `MESH_FLAG_BILLBOARD_Y` instances from `cam_yaw` and `cam_pitch` (degrees).
 /// Skips mesh and VFX draws bound to non-zero custom textures absent from `ready_textures`.
 /// Returns the byte length written (`0` if nothing is ready to emit or `out` is too small).
 pub fn build_mrhi_world_stream(
@@ -1350,6 +1400,8 @@ pub fn build_mrhi_world_stream(
     ready_textures: Set<u32>,
     width: u32,
     height: u32,
+    cam_yaw: f32,
+    cam_pitch: f32,
     mut out: [u8],
 ) -> u64 {
     let has_draws: bool = vfx.vfx_draws.len() > 0u64 || vfx.decals_64b.len() > 0u64 || mesh_draws.len() > 0u64
@@ -1504,9 +1556,10 @@ pub fn build_mrhi_world_stream(
     // 1. Vertex32 meshes (skinned + dynamically lit), ordered opaque -> cutout -> translucent.
     // Empty passes emit zero pipeline, UBO, texture, or buffer binds.
     if has_ready_mesh {
-        if !mrhi_emit_v32_pass(mut w, mut out, 0u32, rhi.MRHI_HANDLE_PIPE_V32_OPAQUE, mesh_draws, mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures, frame_sl, bones_sl, lights_sl) { return 0u64 }
-        if !mrhi_emit_v32_pass(mut w, mut out, 1u32, rhi.MRHI_HANDLE_PIPE_V32_CUTOUT, mesh_draws, mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures, frame_sl, bones_sl, lights_sl) { return 0u64 }
-        if !mrhi_emit_v32_pass(mut w, mut out, 2u32, rhi.MRHI_HANDLE_PIPE_V32_TRANSLUCENT, mesh_draws, mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures, frame_sl, bones_sl, lights_sl) { return 0u64 }
+        let bb: MrhiBillboardBasis = mrhi_billboard_basis(cam_yaw, cam_pitch)
+        if !mrhi_emit_v32_pass(mut w, mut out, 0u32, rhi.MRHI_HANDLE_PIPE_V32_OPAQUE, mesh_draws, mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures, frame_sl, bones_sl, lights_sl, bb) { return 0u64 }
+        if !mrhi_emit_v32_pass(mut w, mut out, 1u32, rhi.MRHI_HANDLE_PIPE_V32_CUTOUT, mesh_draws, mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures, frame_sl, bones_sl, lights_sl, bb) { return 0u64 }
+        if !mrhi_emit_v32_pass(mut w, mut out, 2u32, rhi.MRHI_HANDLE_PIPE_V32_TRANSLUCENT, mesh_draws, mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures, frame_sl, bones_sl, lights_sl, bb) { return 0u64 }
     }
 
     // 2. Dynamic decals, ribbons, beams, particles, and custom VFX.
@@ -1686,7 +1739,7 @@ pub fn build_mrhi_vfx_stream(
     let no_mt: Vec<marrow.MeshTexBind> = Vec.new<marrow.MeshTexBind>()
     let no_tf: Map<u32, u32> = Map.new<u32, u32>()
     let no_rt: Set<u32> = Set.new<u32>()
-    build_mrhi_world_stream(vfx, bones, no_md.view_of(), no_mi, no_mf, no_mt.view_of(), no_tf, no_rt, width, height, mut out)
+    build_mrhi_world_stream(vfx, bones, no_md.view_of(), no_mi, no_mf, no_mt.view_of(), no_tf, no_rt, width, height, 0.0f32, 0.0f32, mut out)
 }
 
 @budget(max_heap_allocs: 0)
@@ -2125,7 +2178,8 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
                     b_sl3[0u64].sim.mesh_draws.view_of(), b_sl3[0u64].mrhi_mesh_indices,
                     b_sl3[0u64].mrhi_mesh_flags, b_sl3[0u64].sim.mesh_textures.view_of(),
                     b_sl3[0u64].mrhi_tex_flags, b_sl3[0u64].mrhi_ready_textures,
-                    fbw.to_u32(), fbh.to_u32(), mut buf,
+                    fbw.to_u32(), fbh.to_u32(),
+                    b_sl3[0u64].cam_yaw, b_sl3[0u64].cam_pitch, mut buf,
                 )
                 if n >= rhi.MRHI_HEADER_BYTES {
                     let _ok: bool = mrhi_push_submit(mut b_sl3[0u64], 0u16, buf[0u64..n])

@@ -1093,7 +1093,7 @@ test "mrhi world stream selects sampler from TEX_FLAG_LINEAR and TEX_FLAG_REPEAT
     }
     let buf: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
     let n: u64 = build_mrhi_world_stream(
-        vfx, no_bones.view_of(), mesh_draws.view_of(), mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures, 1280u32, 720u32, mut buf,
+        vfx, no_bones.view_of(), mesh_draws.view_of(), mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures, 1280u32, 720u32, 0.0f32, 0.0f32, mut buf,
     )
     assert n > rhi.MRHI_HEADER_BYTES && (n & 7u64) == 0u64
 
@@ -1382,7 +1382,7 @@ test "mrhi v32 packs 112B push constants with uv_rect and ORed flags and orders 
     })
 
     let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
-    let n: u64 = build_mrhi_world_stream(vfx, no_bones.view_of(), draws.view_of(), indices, flags, binds, no_tf, ready, 1280u32, 720u32, mut buf)
+    let n: u64 = build_mrhi_world_stream(vfx, no_bones.view_of(), draws.view_of(), indices, flags, binds, no_tf, ready, 1280u32, 720u32, 0.0f32, 0.0f32, mut buf)
     assert n > rhi.MRHI_HEADER_BYTES && (n & 7u64) == 0u64
 
     let pipes: Vec<u64> = Vec.new<u64>()
@@ -1442,7 +1442,7 @@ test "mrhi v32 packs 112B push constants with uv_rect and ORed flags and orders 
         mesh_id: 2u32,
         instances: [mrhi_t_make_inst(1.0f32, [0u16, 0u16, 65535u16, 65535u16], 0xFFFF_FFFFu32, 0u16)],
     }]
-    let n2: u64 = build_mrhi_world_stream(vfx, no_bones.view_of(), only_cut, indices, flags, binds, no_tf, ready, 1280u32, 720u32, mut buf)
+    let n2: u64 = build_mrhi_world_stream(vfx, no_bones.view_of(), only_cut, indices, flags, binds, no_tf, ready, 1280u32, 720u32, 0.0f32, 0.0f32, mut buf)
     assert n2 > rhi.MRHI_HEADER_BYTES
     let pcnt: u32 = 0u32
     let c2: u64 = rhi.MRHI_HEADER_BYTES
@@ -1456,6 +1456,308 @@ test "mrhi v32 packs 112B push constants with uv_rect and ORed flags and orders 
         c2 += ((8u64 + plen + 7u64) / 8u64) * 8u64
     }
     assert pcnt == 1u32
+}
+
+priv fn mrhi_t_mat_col(buf: [u8], base: u64, col: u64) -> math.V3 {
+    let o: u64 = base + col * 16u64
+    math.v3(
+        wire.get_f32_le(buf, o),
+        wire.get_f32_le(buf, o + 4u64),
+        wire.get_f32_le(buf, o + 8u64),
+    )
+}
+
+priv fn mrhi_t_v3_near(a: math.V3, b: math.V3, eps: f32) -> bool {
+    std.f32.is_finite(a.x) && std.f32.is_finite(a.y) && std.f32.is_finite(a.z)
+        && std.f32.abs(a.x - b.x) <= eps
+        && std.f32.abs(a.y - b.y) <= eps
+        && std.f32.abs(a.z - b.z) <= eps
+}
+
+priv fn mrhi_t_mat_finite(buf: [u8], base: u64) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(wire.get_f32_le(buf, base + i * 4u64)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mrhi_t_assert_orthonormal_rh(c0: math.V3, c1: math.V3, c2: math.V3, eps: f32) {
+    assert std.f32.abs(math.v3_len(c0) - 1.0f32) <= eps
+    assert std.f32.abs(math.v3_len(c1) - 1.0f32) <= eps
+    assert std.f32.abs(math.v3_len(c2) - 1.0f32) <= eps
+    assert std.f32.abs(math.v3_dot(c0, c1)) <= eps
+    assert std.f32.abs(math.v3_dot(c1, c2)) <= eps
+    assert std.f32.abs(math.v3_dot(c0, c2)) <= eps
+    assert mrhi_t_v3_near(math.v3_cross(c0, c1), c2, eps)
+}
+
+test "mrhi v32 MESH_FLAG_BILLBOARD faces camera from all sides, above, below, and extreme pitch" {
+    let eps: f32 = 1.0e-5f32
+    let fl: u32 = gpu.MESH_FLAG_BILLBOARD.to_u32()
+    let inst: marrow.MeshInstance = marrow.MeshInstance.identity()
+    inst.meta[2u64] = marrow.MESH_FLAG_BILLBOARD
+
+    // 4 cardinal directions (Minecraft yaw: 0=South/+Z, 90=West/-X, 180=North/-Z, -90=East/+X).
+    let yaws: [f32; 4] = [0.0f32, 90.0f32, 180.0f32, -90.0f32]
+    let want_r: [math.V3; 4] = [
+        math.v3(-1.0f32, 0.0f32, 0.0f32),
+        math.v3(0.0f32, 0.0f32, -1.0f32),
+        math.v3(1.0f32, 0.0f32, 0.0f32),
+        math.v3(0.0f32, 0.0f32, 1.0f32),
+    ]
+    let want_b: [math.V3; 4] = [
+        math.v3(0.0f32, 0.0f32, -1.0f32),
+        math.v3(1.0f32, 0.0f32, 0.0f32),
+        math.v3(0.0f32, 0.0f32, 1.0f32),
+        math.v3(-1.0f32, 0.0f32, 0.0f32),
+    ]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let pc: [u8; 112] = mrhi_pack_instance_push(inst, fl, mrhi_billboard_basis(yaws[ci], 0.0f32))
+        assert mrhi_t_mat_finite(pc, 0u64)
+        let c0: math.V3 = mrhi_t_mat_col(pc, 0u64, 0u64)
+        let c1: math.V3 = mrhi_t_mat_col(pc, 0u64, 1u64)
+        let c2: math.V3 = mrhi_t_mat_col(pc, 0u64, 2u64)
+        assert mrhi_t_v3_near(c0, want_r[ci], eps)
+        assert mrhi_t_v3_near(c1, math.v3(0.0f32, 1.0f32, 0.0f32), eps)
+        assert mrhi_t_v3_near(c2, want_b[ci], eps)
+        mrhi_t_assert_orthonormal_rh(c0, c1, c2, eps)
+        ci += 1u64
+    }
+
+    // Above/below oblique angles and unwrapped yaw: local +Z always opposes camera look.
+    let poses: [(f32, f32); 6] = [
+        (0.0f32, 45.0f32),
+        (0.0f32, -45.0f32),
+        (180.0f32, 60.0f32),
+        (37.0f32, -30.0f32),
+        (-135.0f32, 75.0f32),
+        (725.0f32, -15.0f32),
+    ]
+    let pi: u64 = 0u64
+    while pi < 6u64 {
+        let (yw, pt): (f32, f32) = poses[pi]
+        let look: math.V3 = mrhi_look_dir(yw, pt)
+        let pc: [u8; 112] = mrhi_pack_instance_push(inst, fl, mrhi_billboard_basis(yw, pt))
+        assert mrhi_t_mat_finite(pc, 0u64)
+        let c0: math.V3 = mrhi_t_mat_col(pc, 0u64, 0u64)
+        let c1: math.V3 = mrhi_t_mat_col(pc, 0u64, 1u64)
+        let c2: math.V3 = mrhi_t_mat_col(pc, 0u64, 2u64)
+        assert std.f32.abs(c0.y) <= eps
+        assert mrhi_t_v3_near(c2, math.v3_scale(look, -1.0f32), eps)
+        // A +Z quad placed 5 blocks ahead of the camera has its normal pointing back at the eye.
+        let to_eye: math.V3 = math.v3_scale(look, -5.0f32)
+        assert math.v3_dot(c2, to_eye) > 4.999f32
+        mrhi_t_assert_orthonormal_rh(c0, c1, c2, eps)
+        pi += 1u64
+    }
+
+    // Degenerate straight-down (+90) and straight-up (-90) pitch: no NaN, stays orthonormal.
+    let down0: [u8; 112] = mrhi_pack_instance_push(inst, fl, mrhi_billboard_basis(0.0f32, 90.0f32))
+    assert mrhi_t_mat_finite(down0, 0u64)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(down0, 0u64, 0u64), math.v3(-1.0f32, 0.0f32, 0.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(down0, 0u64, 1u64), math.v3(0.0f32, 0.0f32, 1.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(down0, 0u64, 2u64), math.v3(0.0f32, 1.0f32, 0.0f32), eps)
+
+    let up0: [u8; 112] = mrhi_pack_instance_push(inst, fl, mrhi_billboard_basis(0.0f32, -90.0f32))
+    assert mrhi_t_mat_finite(up0, 0u64)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(up0, 0u64, 0u64), math.v3(-1.0f32, 0.0f32, 0.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(up0, 0u64, 1u64), math.v3(0.0f32, 0.0f32, -1.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(up0, 0u64, 2u64), math.v3(0.0f32, -1.0f32, 0.0f32), eps)
+
+    let down37: [u8; 112] = mrhi_pack_instance_push(inst, fl, mrhi_billboard_basis(37.0f32, 90.0f32))
+    assert mrhi_t_mat_finite(down37, 0u64)
+    mrhi_t_assert_orthonormal_rh(
+        mrhi_t_mat_col(down37, 0u64, 0u64),
+        mrhi_t_mat_col(down37, 0u64, 1u64),
+        mrhi_t_mat_col(down37, 0u64, 2u64),
+        eps,
+    )
+    assert mrhi_t_v3_near(mrhi_t_mat_col(down37, 0u64, 2u64), math.v3(0.0f32, 1.0f32, 0.0f32), eps)
+
+    // Out-of-range pitch clamps to [-90, 90]; non-finite yaw/pitch fall back cleanly to 0.
+    let over: [u8; 112] = mrhi_pack_instance_push(inst, fl, mrhi_billboard_basis(0.0f32, 135.0f32))
+    let under: [u8; 112] = mrhi_pack_instance_push(inst, fl, mrhi_billboard_basis(0.0f32, -135.0f32))
+    assert std.bytes.eq(over, down0) && std.bytes.eq(under, up0)
+
+    let base0: [u8; 112] = mrhi_pack_instance_push(inst, fl, mrhi_billboard_basis(0.0f32, 0.0f32))
+    let pos_inf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let neg_inf: f32 = std.f32.from_bits(0xFF80_0000u32)
+    let bad_nan: [u8; 112] = mrhi_pack_instance_push(inst, fl, mrhi_billboard_basis(std.f32.NAN, std.f32.NAN))
+    let bad_inf: [u8; 112] = mrhi_pack_instance_push(inst, fl, mrhi_billboard_basis(pos_inf, neg_inf))
+    assert mrhi_t_mat_finite(bad_nan, 0u64) && mrhi_t_mat_finite(bad_inf, 0u64)
+    assert std.bytes.eq(bad_nan, base0) && std.bytes.eq(bad_inf, base0)
+}
+
+test "mrhi v32 MESH_FLAG_BILLBOARD_Y locks Y axis and wins when both flags are set" {
+    let eps: f32 = 1.0e-5f32
+    let fl_y: u32 = gpu.MESH_FLAG_BILLBOARD_Y.to_u32()
+    let inst: marrow.MeshInstance = marrow.MeshInstance.identity()
+    inst.meta[2u64] = marrow.MESH_FLAG_BILLBOARD_Y
+
+    let yaws: [f32; 5] = [0.0f32, 90.0f32, 180.0f32, -90.0f32, 37.0f32]
+    let pitches: [f32; 6] = [0.0f32, 45.0f32, -45.0f32, 90.0f32, -90.0f32, std.f32.NAN]
+    let yi: u64 = 0u64
+    while yi < 5u64 {
+        let flat_back: math.V3 = math.v3_scale(mrhi_look_dir(yaws[yi], 0.0f32), -1.0f32)
+        let pi: u64 = 0u64
+        while pi < 6u64 {
+            let pc: [u8; 112] = mrhi_pack_instance_push(inst, fl_y, mrhi_billboard_basis(yaws[yi], pitches[pi]))
+            assert mrhi_t_mat_finite(pc, 0u64)
+            let c0: math.V3 = mrhi_t_mat_col(pc, 0u64, 0u64)
+            let c1: math.V3 = mrhi_t_mat_col(pc, 0u64, 1u64)
+            let c2: math.V3 = mrhi_t_mat_col(pc, 0u64, 2u64)
+            assert std.f32.abs(c0.y) <= eps
+            assert mrhi_t_v3_near(c1, math.v3(0.0f32, 1.0f32, 0.0f32), eps)
+            assert std.f32.abs(c2.y) <= eps
+            assert mrhi_t_v3_near(c2, flat_back, eps)
+            mrhi_t_assert_orthonormal_rh(c0, c1, c2, eps)
+            pi += 1u64
+        }
+        yi += 1u64
+    }
+
+    // Both bits set: Y-axis lock wins on the model matrix and both bits stay in flagsPad.x.
+    let fl_both: u32 = (gpu.MESH_FLAG_BILLBOARD | gpu.MESH_FLAG_BILLBOARD_Y).to_u32()
+    let bb: MrhiBillboardBasis = mrhi_billboard_basis(45.0f32, 60.0f32)
+    let pc_y: [u8; 112] = mrhi_pack_instance_push(inst, fl_y, bb)
+    let pc_both: [u8; 112] = mrhi_pack_instance_push(inst, fl_both, bb)
+    assert std.bytes.eq(pc_y[0u64..64u64], pc_both[0u64..64u64])
+    assert wire.get_u32_le(pc_both, 96u64) == fl_both
+}
+
+test "mrhi v32 billboards preserve scale, translation, local roll, and leave non-billboards unchanged" {
+    let eps: f32 = 1.0e-5f32
+    let bb: MrhiBillboardBasis = mrhi_billboard_basis(90.0f32, 30.0f32)
+    let scaled: marrow.MeshInstance = marrow.MeshInstance.identity()
+    scaled.rel_pos_sx = [12.5f32, -3.25f32, 7.75f32, 2.0f32]
+    scaled.scale_yz = [3.0f32, 0.5f32]
+
+    let pc_s: [u8; 112] = mrhi_pack_instance_push(scaled, gpu.MESH_FLAG_BILLBOARD.to_u32(), bb)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_s, 0u64, 0u64), math.v3_scale(bb.right, 2.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_s, 0u64, 1u64), math.v3_scale(bb.up, 3.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_s, 0u64, 2u64), math.v3_scale(bb.back, 0.5f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_s, 0u64, 3u64), math.v3(12.5f32, -3.25f32, 7.75f32), 0.0f32)
+    assert wire.get_f32_le(pc_s, 12u64) == 0.0f32 && wire.get_f32_le(pc_s, 28u64) == 0.0f32
+    assert wire.get_f32_le(pc_s, 44u64) == 0.0f32 && wire.get_f32_le(pc_s, 60u64) == 1.0f32
+
+    let pc_sy: [u8; 112] = mrhi_pack_instance_push(scaled, gpu.MESH_FLAG_BILLBOARD_Y.to_u32(), bb)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_sy, 0u64, 0u64), math.v3(0.0f32, 0.0f32, -2.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_sy, 0u64, 1u64), math.v3(0.0f32, 3.0f32, 0.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_sy, 0u64, 2u64), math.v3(0.5f32, 0.0f32, 0.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_sy, 0u64, 3u64), math.v3(12.5f32, -3.25f32, 7.75f32), 0.0f32)
+
+    // Negative scale sign stays intact.
+    let neg: marrow.MeshInstance = scaled
+    neg.rel_pos_sx[3u64] = -2.0f32
+    let pc_neg: [u8; 112] = mrhi_pack_instance_push(neg, gpu.MESH_FLAG_BILLBOARD.to_u32(), bb)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_neg, 0u64, 0u64), math.v3_scale(bb.right, -2.0f32), eps)
+
+    // Local +90 deg roll around +Z rotates inside the billboard plane while +Z still faces the camera.
+    let half_z: f32 = math.HALF_PI * 0.5f32
+    let rolled: marrow.MeshInstance = scaled
+    rolled.quat = [0.0f32, 0.0f32, std.f32.sin(half_z), std.f32.cos(half_z)]
+    let pc_roll: [u8; 112] = mrhi_pack_instance_push(rolled, gpu.MESH_FLAG_BILLBOARD.to_u32(), bb)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_roll, 0u64, 0u64), math.v3_scale(bb.up, 2.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_roll, 0u64, 1u64), math.v3_scale(bb.right, -3.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(pc_roll, 0u64, 2u64), math.v3_scale(bb.back, 0.5f32), eps)
+
+    // Zero quaternion acts as identity local rotation.
+    let zero_q: marrow.MeshInstance = scaled
+    zero_q.quat = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let pc_zq: [u8; 112] = mrhi_pack_instance_push(zero_q, gpu.MESH_FLAG_BILLBOARD.to_u32(), bb)
+    assert std.bytes.eq(pc_zq, pc_s)
+
+    // Non-billboard instances are bit-for-bit independent of camera yaw and pitch.
+    let plain: marrow.MeshInstance = scaled
+    plain.quat = [0.0f32, std.f32.sin(half_z * 0.5f32), 0.0f32, std.f32.cos(half_z * 0.5f32)]
+    let fl_plain: u32 = (gpu.MESH_FLAG_UNSHADED | gpu.MESH_FLAG_WORLD_LIT).to_u32()
+    let p0: [u8; 112] = mrhi_pack_instance_push(plain, fl_plain, mrhi_billboard_basis(0.0f32, 0.0f32))
+    let p1: [u8; 112] = mrhi_pack_instance_push(plain, fl_plain, bb)
+    let p2: [u8; 112] = mrhi_pack_instance_push(plain, fl_plain, mrhi_billboard_basis(180.0f32, -90.0f32))
+    assert std.bytes.eq(p0, p1) && std.bytes.eq(p0, p2)
+    let s45: f32 = std.f32.sin(half_z)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(p0, 0u64, 0u64), math.v3(2.0f32 * s45, 0.0f32, -2.0f32 * s45), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(p0, 0u64, 1u64), math.v3(0.0f32, 3.0f32, 0.0f32), eps)
+    assert mrhi_t_v3_near(mrhi_t_mat_col(p0, 0u64, 2u64), math.v3(0.5f32 * s45, 0.0f32, 0.5f32 * s45), eps)
+}
+
+test "mrhi rt_flush_mrhi_vfx passes camera yaw and pitch and honors upload-time billboard flags" {
+    provide { sys.SysC, RtC } {
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
+        assert cc != 0u64
+        defer RtC.mrt_free(cc)
+        assert dual_ring_init(cc, 65536u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.cam_yaw = 90.0f32
+        b0.cam_pitch = 30.0f32
+        let _ = b0.mrhi_mesh_indices.insert(1u32, 6u32)
+        let _ = b0.mrhi_mesh_indices.insert(2u32, 6u32)
+        let _ = b0.mrhi_mesh_flags.insert(1u32, gpu.MESH_FLAG_BILLBOARD.to_u32())
+        let _ = b0.mrhi_mesh_flags.insert(2u32, 0u32)
+        b0.sim.mesh_draws.push(marrow.MeshDrawCall {
+            mesh_id: 1u32,
+            instances: [mrhi_t_make_inst(1.0f32, [0u16, 0u16, 65535u16, 65535u16], 0xFFFF_FFFFu32, 0u16)],
+        })
+        b0.sim.mesh_draws.push(marrow.MeshDrawCall {
+            mesh_id: 2u32,
+            instances: [
+                mrhi_t_make_inst(2.0f32, [0u16, 0u16, 65535u16, 65535u16], 0xFFFF_FFFFu32, marrow.MESH_FLAG_BILLBOARD_Y),
+                mrhi_t_make_inst(3.0f32, [0u16, 0u16, 65535u16, 65535u16], 0xFFFF_FFFFu32, 0u16),
+            ],
+        })
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+
+        let eps: f32 = 1.0e-5f32
+        let out: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+        let saw_bb: bool = false
+        let saw_bby: bool = false
+        let saw_plain: bool = false
+        while dual_ring_cmd_pop(cc, mut out) is .Some((op, fl, len)) {
+            if op == wire.CMD_MRHI_SUBMIT && fl == 0u16 {
+                let n: u64 = len.to_u64()
+                let cur: u64 = rhi.MRHI_HEADER_BYTES
+                while cur < n {
+                    let cop: u16 = wire.get_u16_le(out, cur)
+                    let plen: u64 = wire.get_u32_le(out, cur + 4u64).to_u64()
+                    let p: u64 = cur + 8u64
+                    if cop == rhi.CMD_PUSH_CONSTANTS {
+                        assert plen == 112u64
+                        let tx: f32 = wire.get_f32_le(out, p + 48u64)
+                        let c1: math.V3 = mrhi_t_mat_col(out.view_of(), p, 1u64)
+                        let c2: math.V3 = mrhi_t_mat_col(out.view_of(), p, 2u64)
+                        if tx == 1.0f32 {
+                            // Upload-time MESH_FLAG_BILLBOARD at yaw=90, pitch=30: back = (cos 30, sin 30, 0).
+                            assert mrhi_t_v3_near(c2, math.v3(0.8660254f32, 0.5f32, 0.0f32), eps)
+                            saw_bb = true
+                        } else if tx == 2.0f32 {
+                            // Instance MESH_FLAG_BILLBOARD_Y at yaw=90, pitch=30: upright, back = (1, 0, 0).
+                            assert mrhi_t_v3_near(c1, math.v3(0.0f32, 1.0f32, 0.0f32), eps)
+                            assert mrhi_t_v3_near(c2, math.v3(1.0f32, 0.0f32, 0.0f32), eps)
+                            saw_bby = true
+                        } else if tx == 3.0f32 {
+                            // Unflagged instance keeps identity rotation.
+                            assert mrhi_t_v3_near(c1, math.v3(0.0f32, 1.0f32, 0.0f32), eps)
+                            assert mrhi_t_v3_near(c2, math.v3(0.0f32, 0.0f32, 1.0f32), eps)
+                            saw_plain = true
+                        }
+                    }
+                    cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
+                }
+            }
+        }
+        assert saw_bb && saw_bby && saw_plain
+    }
 }
 
 test "mrhi ready_textures gates mesh and vfx draws until final chunk and uses full 3 MiB budget" {
@@ -1523,10 +1825,10 @@ test "mrhi ready_textures gates mesh and vfx draws until final chunk and uses fu
         assert !sl[0u64].mrhi_ready_textures.contains(th)
 
         // All-unready draws emit 0 bytes (no empty render pass, no unready texture bind).
-        assert build_mrhi_world_stream(vfx_unready, no_bones.view_of(), unready_draws, indices, flags, binds, no_tf, sl[0u64].mrhi_ready_textures, 640u32, 480u32, mut sbuf) == 0u64
+        assert build_mrhi_world_stream(vfx_unready, no_bones.view_of(), unready_draws, indices, flags, binds, no_tf, sl[0u64].mrhi_ready_textures, 640u32, 480u32, 0.0f32, 0.0f32, mut sbuf) == 0u64
 
         // Mixed stream emits only the 2 white-textured draws and never references `th`.
-        let nm: u64 = build_mrhi_world_stream(vfx_mixed, no_bones.view_of(), mixed_draws, indices, flags, binds, no_tf, sl[0u64].mrhi_ready_textures, 640u32, 480u32, mut sbuf)
+        let nm: u64 = build_mrhi_world_stream(vfx_mixed, no_bones.view_of(), mixed_draws, indices, flags, binds, no_tf, sl[0u64].mrhi_ready_textures, 640u32, 480u32, 0.0f32, 0.0f32, mut sbuf)
         assert nm > rhi.MRHI_HEADER_BYTES
         let d0: u32 = 0u32
         let cur: u64 = rhi.MRHI_HEADER_BYTES
@@ -1548,7 +1850,7 @@ test "mrhi ready_textures gates mesh and vfx draws until final chunk and uses fu
         assert sl[0u64].mrhi_uploads.len() == 0u64
         assert sl[0u64].mrhi_ready_textures.contains(th)
 
-        let nr: u64 = build_mrhi_world_stream(vfx_unready, no_bones.view_of(), unready_draws, indices, flags, binds, no_tf, sl[0u64].mrhi_ready_textures, 640u32, 480u32, mut sbuf)
+        let nr: u64 = build_mrhi_world_stream(vfx_unready, no_bones.view_of(), unready_draws, indices, flags, binds, no_tf, sl[0u64].mrhi_ready_textures, 640u32, 480u32, 0.0f32, 0.0f32, mut sbuf)
         assert nr > rhi.MRHI_HEADER_BYTES
         let d1: u32 = 0u32
         let th_binds: u32 = 0u32

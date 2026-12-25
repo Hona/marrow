@@ -21,9 +21,13 @@ pub const PARTICLE_BLEND_ADDITIVE: u32 = 2u32
 pub const MESH_FLAG_SKINNED: u16 = 1u16 << 0u16
 
 /// `MeshInstance.meta[2]` bit 1: orient instance as a full spherical camera-facing billboard.
+/// Aligns local `+Z` toward the camera (`+X` screen right, `+Y` screen up) while keeping translation,
+/// scale, and `quat` as a local rotation (such as roll around `+Z`).
 pub const MESH_FLAG_BILLBOARD: u16 = 1u16 << 1u16
 
 /// `MeshInstance.meta[2]` bit 2: orient instance as a Y-axis-locked cylindrical billboard.
+/// Rotates only around world `+Y` so local `+Z` faces the camera horizontally while keeping
+/// translation, scale, and `quat` as a local rotation. Wins if both billboard flags are set.
 pub const MESH_FLAG_BILLBOARD_Y: u16 = 1u16 << 2u16
 
 /// `MeshInstance.meta[2]` bit 3: discard fragments with `albedo.a < 0.1` (alpha-tested cutout).
