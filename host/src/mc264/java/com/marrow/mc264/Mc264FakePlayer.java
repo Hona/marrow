@@ -124,6 +124,7 @@ public final class Mc264FakePlayer {
 
     /** Clears cached synthetic players and looting swords on server stop or adapter detach. */
     public static void reset() {
+        IN_SYNTH.remove();
         synchronized (BY_LEVEL) {
             BY_LEVEL.clear();
         }
@@ -135,6 +136,11 @@ public final class Mc264FakePlayer {
     /** Returns {@code true} when {@code entity} is a Marrow synthetic player. */
     public static boolean isSyntheticPlayer(Entity entity) {
         return entity instanceof SynthAccess;
+    }
+
+    /** Returns {@code true} while the current thread is executing {@code hcSyntheticPlayerAct}. */
+    static boolean isInSyntheticAction() {
+        return Boolean.TRUE.equals(IN_SYNTH.get());
     }
 
     static int handleHostCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {
@@ -477,7 +483,7 @@ public final class Mc264FakePlayer {
             return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_INVALID, 0, heldHash, heldCount, heldMeta);
         }
         MinecraftServer srv = ad != null ? ad.server() : null;
-        if (srv == null || !srv.isSameThread() || Boolean.TRUE.equals(IN_SYNTH.get())) {
+        if (srv == null || !srv.isSameThread() || isInSyntheticAction()) {
             return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_INVALID, 0, heldHash, heldCount, heldMeta);
         }
         ServerLevel sl = ad.levelForDim(dim);
@@ -511,172 +517,163 @@ public final class Mc264FakePlayer {
         ServerPlayer synth = getOrCreate(srv, sl);
         int maxFit = Math.min(maxOverflow, (outCap - 28) / 16);
 
-        IN_SYNTH.set(Boolean.TRUE);
         ArrayList<Map.Entry<Holder<Attribute>, AttributeModifier>> appliedMods = null;
         int status = HostCallCodec.SYNTH_STATUS_PASS;
         int placedSid = 0;
-        boolean threw = false;
         try {
-            clearSynthInventory(synth);
-            synth.setServerLevel(sl);
-            float clampedPitch = Math.clamp(pitch, -90.0f, 90.0f);
-            synth.setPos(ax, ay, az);
-            synth.setYRot(yaw);
-            synth.setYHeadRot(yaw);
-            synth.setYBodyRot(yaw);
-            synth.setXRot(clampedPitch);
-            synth.setOldPosAndRot();
-            synth.setDeltaMovement(Vec3.ZERO);
-            synth.setOnGround(true);
-            synth.resetFallDistance();
-            synth.setShiftKeyDown((flags & HostCallCodec.SYNTH_FLAG_SNEAKING) != 0);
-            synth.setSprinting(false);
-            synth.getInventory().setSelectedSlot(0);
-            synth.getInventory().setItem(0, held);
+            IN_SYNTH.set(Boolean.TRUE);
+            try {
+                clearSynthInventory(synth);
+                synth.setServerLevel(sl);
+                float clampedPitch = Math.clamp(pitch, -90.0f, 90.0f);
+                synth.setPos(ax, ay, az);
+                synth.setYRot(yaw);
+                synth.setYHeadRot(yaw);
+                synth.setYBodyRot(yaw);
+                synth.setXRot(clampedPitch);
+                synth.setOldPosAndRot();
+                synth.setDeltaMovement(Vec3.ZERO);
+                synth.setOnGround(true);
+                synth.resetFallDistance();
+                synth.setShiftKeyDown((flags & HostCallCodec.SYNTH_FLAG_SNEAKING) != 0);
+                synth.setSprinting(false);
+                synth.getInventory().setSelectedSlot(0);
+                synth.getInventory().setItem(0, held);
 
-            switch (kind) {
-                case HostCallCodec.SYNTH_ACT_USE_ON_BLOCK -> {
-                    BlockPos hitBp = new BlockPos(hitX, hitY, hitZ);
-                    if (!mayActAt(srv, sl, synth, owner, hitBp)) {
-                        return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
-                    }
-                    BlockState targetState = sl.getBlockState(hitBp);
-                    if (isOperatorOnlyBlock(sl, hitBp, targetState)) {
-                        return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
-                    }
-                    Direction dir = Direction.from3DDataValue(face);
-                    Vec3 hitVec = new Vec3(hx, hy, hz);
-                    boolean miss = (flags & HostCallCodec.SYNTH_FLAG_HIT_MISS) != 0;
-                    boolean inside = (flags & HostCallCodec.SYNTH_FLAG_HIT_INSIDE) != 0;
-                    BlockHitResult bhr = miss
-                        ? BlockHitResult.miss(hitVec, dir, hitBp)
-                        : new BlockHitResult(hitVec, dir, hitBp, inside);
-                    if ((flags & HostCallCodec.SYNTH_FLAG_BLOCK_ITEM_ONLY) != 0) {
-                        if (!(held.getItem() instanceof BlockItem bi)) {
-                            status = HostCallCodec.SYNTH_STATUS_PASS;
-                        } else {
-                            UseOnContext uoc = new UseOnContext(synth, InteractionHand.MAIN_HAND, bhr);
-                            BlockPlaceContext bpc = new BlockPlaceContext(uoc);
-                            BlockPos placePos = bpc.getClickedPos();
-                            if (!mayActAt(srv, sl, synth, owner, placePos)) {
-                                return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
-                            }
-                            if (sl.getBlockState(placePos).canBeReplaced(bpc)) {
-                                InteractionResult ir = bi.useOn(uoc);
-                                if (ir != null && ir.consumesAction()) {
-                                    status = HostCallCodec.SYNTH_STATUS_CONSUMED;
-                                    placedSid = Block.getId(sl.getBlockState(placePos));
-                                }
-                            }
-                        }
-                    } else {
-                        BlockPos adj = hitBp.relative(dir);
-                        if (held.getItem() instanceof BlockItem && !targetState.canBeReplaced()
-                            && !mayActAt(srv, sl, synth, owner, adj)) {
+                switch (kind) {
+                    case HostCallCodec.SYNTH_ACT_USE_ON_BLOCK -> {
+                        BlockPos hitBp = new BlockPos(hitX, hitY, hitZ);
+                        if (!mayActAt(srv, sl, synth, owner, hitBp)) {
                             return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
                         }
-                        InteractionResult ir = miss ? InteractionResult.PASS
-                            : synth.gameMode.useItemOn(synth, sl, synth.getMainHandItem(), InteractionHand.MAIN_HAND, bhr);
-                        if (ir != null && ir.consumesAction()) {
-                            status = HostCallCodec.SYNTH_STATUS_CONSUMED;
-                            placedSid = Block.getId(sl.getBlockState(hitBp));
-                        } else if ((flags & HostCallCodec.SYNTH_FLAG_FALLBACK_USE_ITEM) != 0) {
-                            ItemStack cur = synth.getMainHandItem();
-                            if (!cur.isEmpty()) {
-                                InteractionResult ir2 = synth.gameMode.useItem(synth, sl, cur, InteractionHand.MAIN_HAND);
-                                if (ir2 != null && ir2.consumesAction()) {
-                                    status = HostCallCodec.SYNTH_STATUS_CONSUMED;
+                        BlockState targetState = sl.getBlockState(hitBp);
+                        if (isOperatorOnlyBlock(sl, hitBp, targetState)) {
+                            return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
+                        }
+                        Direction dir = Direction.from3DDataValue(face);
+                        Vec3 hitVec = new Vec3(hx, hy, hz);
+                        boolean miss = (flags & HostCallCodec.SYNTH_FLAG_HIT_MISS) != 0;
+                        boolean inside = (flags & HostCallCodec.SYNTH_FLAG_HIT_INSIDE) != 0;
+                        BlockHitResult bhr = miss
+                            ? BlockHitResult.miss(hitVec, dir, hitBp)
+                            : new BlockHitResult(hitVec, dir, hitBp, inside);
+                        if ((flags & HostCallCodec.SYNTH_FLAG_BLOCK_ITEM_ONLY) != 0) {
+                            if (!(held.getItem() instanceof BlockItem bi)) {
+                                status = HostCallCodec.SYNTH_STATUS_PASS;
+                            } else {
+                                UseOnContext uoc = new UseOnContext(synth, InteractionHand.MAIN_HAND, bhr);
+                                BlockPlaceContext bpc = new BlockPlaceContext(uoc);
+                                BlockPos placePos = bpc.getClickedPos();
+                                if (!mayActAt(srv, sl, synth, owner, placePos)) {
+                                    return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
+                                }
+                                if (sl.getBlockState(placePos).canBeReplaced(bpc)) {
+                                    InteractionResult ir = bi.useOn(uoc);
+                                    if (ir != null && ir.consumesAction()) {
+                                        status = HostCallCodec.SYNTH_STATUS_CONSUMED;
+                                        placedSid = Block.getId(sl.getBlockState(placePos));
+                                    }
+                                }
+                            }
+                        } else {
+                            BlockPos adj = hitBp.relative(dir);
+                            if (held.getItem() instanceof BlockItem && !targetState.canBeReplaced()
+                                && !mayActAt(srv, sl, synth, owner, adj)) {
+                                return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
+                            }
+                            InteractionResult ir = miss ? InteractionResult.PASS
+                                : synth.gameMode.useItemOn(synth, sl, synth.getMainHandItem(), InteractionHand.MAIN_HAND, bhr);
+                            if (ir != null && ir.consumesAction()) {
+                                status = HostCallCodec.SYNTH_STATUS_CONSUMED;
+                                placedSid = Block.getId(sl.getBlockState(hitBp));
+                            } else if ((flags & HostCallCodec.SYNTH_FLAG_FALLBACK_USE_ITEM) != 0) {
+                                ItemStack cur = synth.getMainHandItem();
+                                if (!cur.isEmpty()) {
+                                    InteractionResult ir2 = synth.gameMode.useItem(synth, sl, cur, InteractionHand.MAIN_HAND);
+                                    if (ir2 != null && ir2.consumesAction()) {
+                                        status = HostCallCodec.SYNTH_STATUS_CONSUMED;
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                case HostCallCodec.SYNTH_ACT_USE_ITEM -> {
-                    if (sl.isInValidBounds(actorBp) && !mayActAt(srv, sl, synth, owner, actorBp)) {
-                        return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
+                    case HostCallCodec.SYNTH_ACT_USE_ITEM -> {
+                        if (sl.isInValidBounds(actorBp) && !mayActAt(srv, sl, synth, owner, actorBp)) {
+                            return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
+                        }
+                        ItemStack cur = synth.getMainHandItem();
+                        if (!cur.isEmpty()) {
+                            InteractionResult ir = synth.gameMode.useItem(synth, sl, cur, InteractionHand.MAIN_HAND);
+                            if (ir != null && ir.consumesAction()) {
+                                status = HostCallCodec.SYNTH_STATUS_CONSUMED;
+                            }
+                        }
                     }
-                    ItemStack cur = synth.getMainHandItem();
-                    if (!cur.isEmpty()) {
-                        InteractionResult ir = synth.gameMode.useItem(synth, sl, cur, InteractionHand.MAIN_HAND);
+                    case HostCallCodec.SYNTH_ACT_INTERACT_ENTITY -> {
+                        Entity target = ad.resolveTargetEntity(srv, targetBits, (int) targetBits);
+                        if (target == null || target.isRemoved() || target == synth || target.level() != sl) {
+                            return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_PASS, 0, heldHash, heldCount, heldMeta);
+                        }
+                        BlockPos tbp = target.blockPosition();
+                        if (!mayActAt(srv, sl, synth, owner, tbp)) {
+                            return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
+                        }
+                        InteractionResult ir = synth.interactOn(target, InteractionHand.MAIN_HAND, new Vec3(hx, hy, hz));
                         if (ir != null && ir.consumesAction()) {
                             status = HostCallCodec.SYNTH_STATUS_CONSUMED;
                         }
                     }
+                    case HostCallCodec.SYNTH_ACT_ATTACK_ENTITY -> {
+                        Entity target = ad.resolveTargetEntity(srv, targetBits, (int) targetBits);
+                        if (target == null || target.isRemoved() || target == synth || target.level() != sl
+                            || !target.isAttackable() || target.isSpectator()) {
+                            return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_PASS, 0, heldHash, heldCount, heldMeta);
+                        }
+                        BlockPos tbp = target.blockPosition();
+                        if (!sl.getWorldBorder().isWithinBounds(tbp) || !sl.hasChunk(tbp.getX() >> 4, tbp.getZ() >> 4)) {
+                            return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
+                        }
+                        if (!held.isEmpty()) {
+                            final ArrayList<Map.Entry<Holder<Attribute>, AttributeModifier>> mods = new ArrayList<>();
+                            appliedMods = mods;
+                            held.forEachModifier(EquipmentSlot.MAINHAND, (attr, mod) -> {
+                                AttributeInstance inst = synth.getAttributes().getInstance(attr);
+                                if (inst != null) {
+                                    inst.addOrUpdateTransientModifier(mod);
+                                    mods.add(Map.entry(attr, mod));
+                                }
+                            });
+                        }
+                        if ((flags & HostCallCodec.SYNTH_FLAG_FULL_COOLDOWN) != 0 && synth instanceof SynthAccess acc) {
+                            acc.marrow$setAttackStrengthTicker(1000);
+                        }
+                        float prevHp = target instanceof LivingEntity le ? le.getHealth() : -1.0f;
+                        int prevHurt = target instanceof LivingEntity le ? le.hurtTime : -1;
+                        synth.attack(target);
+                        boolean hit = !(target instanceof LivingEntity le)
+                            || le.getHealth() < prevHp || le.hurtTime != prevHurt || le.isDeadOrDying();
+                        status = hit ? HostCallCodec.SYNTH_STATUS_CONSUMED : HostCallCodec.SYNTH_STATUS_PASS;
+                    }
+                    default -> {
+                        return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_INVALID, 0, heldHash, heldCount, heldMeta);
+                    }
                 }
-                case HostCallCodec.SYNTH_ACT_INTERACT_ENTITY -> {
-                    Entity target = ad.resolveTargetEntity(srv, targetBits, (int) targetBits);
-                    if (target == null || target.isRemoved() || target == synth || target.level() != sl) {
-                        return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_PASS, 0, heldHash, heldCount, heldMeta);
-                    }
-                    BlockPos tbp = target.blockPosition();
-                    if (!mayActAt(srv, sl, synth, owner, tbp)) {
-                        return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
-                    }
-                    InteractionResult ir = synth.interactOn(target, InteractionHand.MAIN_HAND, new Vec3(hx, hy, hz));
-                    if (ir != null && ir.consumesAction()) {
-                        status = HostCallCodec.SYNTH_STATUS_CONSUMED;
-                    }
+            } catch (RuntimeException ex) {
+                if (ad.runtime() != null && ad.runtime().diagnostics() != null) {
+                    ad.runtime().diagnostics().warn("SYNTH_ACT_THREW",
+                        "synthetic_player_act kind=" + kind + " threw " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
                 }
-                case HostCallCodec.SYNTH_ACT_ATTACK_ENTITY -> {
-                    Entity target = ad.resolveTargetEntity(srv, targetBits, (int) targetBits);
-                    if (target == null || target.isRemoved() || target == synth || target.level() != sl
-                        || !target.isAttackable() || target.isSpectator()) {
-                        return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_PASS, 0, heldHash, heldCount, heldMeta);
+                return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_THREW, 0, heldHash, heldCount, heldMeta);
+            } finally {
+                if (appliedMods != null) {
+                    for (Map.Entry<Holder<Attribute>, AttributeModifier> e : appliedMods) {
+                        AttributeInstance inst = synth.getAttributes().getInstance(e.getKey());
+                        if (inst != null) inst.removeModifier(e.getValue().id());
                     }
-                    BlockPos tbp = target.blockPosition();
-                    if (!sl.getWorldBorder().isWithinBounds(tbp) || !sl.hasChunk(tbp.getX() >> 4, tbp.getZ() >> 4)) {
-                        return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_DENIED, 0, heldHash, heldCount, heldMeta);
-                    }
-                    if (!held.isEmpty()) {
-                        final ArrayList<Map.Entry<Holder<Attribute>, AttributeModifier>> mods = new ArrayList<>();
-                        held.forEachModifier(EquipmentSlot.MAINHAND, (attr, mod) -> {
-                            AttributeInstance inst = synth.getAttributes().getInstance(attr);
-                            if (inst != null) {
-                                inst.addOrUpdateTransientModifier(mod);
-                                mods.add(Map.entry(attr, mod));
-                            }
-                        });
-                        appliedMods = mods;
-                    }
-                    if ((flags & HostCallCodec.SYNTH_FLAG_FULL_COOLDOWN) != 0 && synth instanceof SynthAccess acc) {
-                        acc.marrow$setAttackStrengthTicker(1000);
-                    }
-                    float prevHp = target instanceof LivingEntity le ? le.getHealth() : -1.0f;
-                    int prevHurt = target instanceof LivingEntity le ? le.hurtTime : -1;
-                    synth.attack(target);
-                    boolean hit = !(target instanceof LivingEntity le)
-                        || le.getHealth() < prevHp || le.hurtTime != prevHurt || le.isDeadOrDying();
-                    status = hit ? HostCallCodec.SYNTH_STATUS_CONSUMED : HostCallCodec.SYNTH_STATUS_PASS;
-                }
-                default -> {
-                    return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_INVALID, 0, heldHash, heldCount, heldMeta);
-                }
-            }
-        } catch (RuntimeException ex) {
-            threw = true;
-            status = HostCallCodec.SYNTH_STATUS_THREW;
-            if (ad.runtime() != null && ad.runtime().diagnostics() != null) {
-                ad.runtime().diagnostics().warn("SYNTH_ACT_THREW",
-                    "synthetic_player_act kind=" + kind + " threw " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
-            }
-        } finally {
-            if (appliedMods != null) {
-                for (Map.Entry<Holder<Attribute>, AttributeModifier> e : appliedMods) {
-                    AttributeInstance inst = synth.getAttributes().getInstance(e.getKey());
-                    if (inst != null) inst.removeModifier(e.getValue().id());
                 }
             }
-            if (threw) {
-                clearSynthInventory(synth);
-                IN_SYNTH.set(Boolean.FALSE);
-            }
-        }
-        if (threw) {
-            return writeSynthReply(ad, out, outCap, HostCallCodec.SYNTH_STATUS_THREW, 0, heldHash, heldCount, heldMeta);
-        }
 
-        // Collect updated main hand (slot 0) and any overflow stacks (slots 1..35 + offhand + armor).
-        try {
+            // Collect updated main hand (slot 0) and any overflow stacks (slots 1..35 + offhand + armor).
             Inventory inv = synth.getInventory();
             ItemStack mainAfter = inv.getItem(0).copy();
             ArrayList<ItemStack> overflow = new ArrayList<>();
@@ -706,8 +703,11 @@ public final class Mc264FakePlayer {
             }
             return 28 + writeN * 16;
         } finally {
-            clearSynthInventory(synth);
-            IN_SYNTH.set(Boolean.FALSE);
+            try {
+                clearSynthInventory(synth);
+            } finally {
+                IN_SYNTH.remove();
+            }
         }
     }
 
