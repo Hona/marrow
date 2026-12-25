@@ -172,3 +172,92 @@ test "pillar_m_pr2_traits_scalars_snbt_and_living_damaged" {
     assert empty_ok
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn explode_codec_zero_alloc_probe() -> bool {
+    let by: ai.EntityId = ai.EntityId { bits: (0x8000_0000u64 << 32u64) | 17u64 }
+    let buf: [u8; 44] = [0u8; 44]
+    let flags: u32 = EXPLODE_BLOCKS | EXPLODE_FIRE | EXPLODE_DROPS
+    if !encode_explode_req(-1i32, -0.5f64, 64.25f64, 123.75f64, 4.0f32, flags, by, mut buf) {
+        return false
+    }
+    let .Some(got) = decode_explode_req(buf) else { return false }
+    got == SimExplosion { dim: -1i32, x: -0.5f64, y: 64.25f64, z: 123.75f64, power: 4.0f32, flags, by }
+}
+
+test "issue_733_worldwrite_explode_codec_bounds_and_simhost" {
+    assert EXPLODE_BLOCKS == 1u32
+    assert EXPLODE_FIRE == 2u32
+    assert EXPLODE_DROPS == 4u32
+    assert EXPLODE_FLAGS_MASK == (EXPLODE_BLOCKS | EXPLODE_FIRE | EXPLODE_DROPS)
+    assert EXPLODE_MAX_POWER == 32.0f32
+    assert EXPLODE_MAX_XZ == 30000000.0f64
+    assert EXPLODE_MAX_Y == 20000000.0f64
+    assert EXPLODE_REQ_BYTES == 44u64
+    assert EXPLODE_RESP_BYTES == 1u64
+    assert OP_WW_EXPLODE == 0x0878u32
+    assert explode_codec_zero_alloc_probe()
+
+    let nan64: f64 = f64.from_bits(0x7FF8_0000_0000_0000u64)
+    let inf64: f64 = f64.from_bits(0x7FF0_0000_0000_0000u64)
+    let ninf64: f64 = f64.from_bits(0xFFF0_0000_0000_0000u64)
+    let nan32: f32 = f32.from_bits(0x7FC0_0000u32)
+    let inf32: f32 = f32.from_bits(0x7F80_0000u32)
+
+    // Valid boundaries.
+    assert explode_args_ok(-EXPLODE_MAX_XZ, -EXPLODE_MAX_Y, -EXPLODE_MAX_XZ, 0.001f32, 0u32)
+    assert explode_args_ok(29999999.9f64, EXPLODE_MAX_Y, 29999999.9f64, EXPLODE_MAX_POWER, EXPLODE_FLAGS_MASK)
+    // Invalid coordinates.
+    assert !explode_args_ok(EXPLODE_MAX_XZ, 64.0f64, 0.0f64, 4.0f32, 0u32)
+    assert !explode_args_ok(-EXPLODE_MAX_XZ - 0.1f64, 64.0f64, 0.0f64, 4.0f32, 0u32)
+    assert !explode_args_ok(0.0f64, 64.0f64, EXPLODE_MAX_XZ, 4.0f32, 0u32)
+    assert !explode_args_ok(0.0f64, 64.0f64, -EXPLODE_MAX_XZ - 1.0f64, 4.0f32, 0u32)
+    assert !explode_args_ok(0.0f64, EXPLODE_MAX_Y + 1.0f64, 0.0f64, 4.0f32, 0u32)
+    assert !explode_args_ok(0.0f64, -EXPLODE_MAX_Y - 1.0f64, 0.0f64, 4.0f32, 0u32)
+    assert !explode_args_ok(nan64, 64.0f64, 0.0f64, 4.0f32, 0u32)
+    assert !explode_args_ok(0.0f64, inf64, 0.0f64, 4.0f32, 0u32)
+    assert !explode_args_ok(0.0f64, 64.0f64, ninf64, 4.0f32, 0u32)
+    // Invalid power and unknown flag bits.
+    assert !explode_args_ok(0.0f64, 64.0f64, 0.0f64, 0.0f32, 0u32)
+    assert !explode_args_ok(0.0f64, 64.0f64, 0.0f64, -1.0f32, 0u32)
+    assert !explode_args_ok(0.0f64, 64.0f64, 0.0f64, EXPLODE_MAX_POWER + 0.01f32, 0u32)
+    assert !explode_args_ok(0.0f64, 64.0f64, 0.0f64, nan32, 0u32)
+    assert !explode_args_ok(0.0f64, 64.0f64, 0.0f64, inf32, 0u32)
+    assert !explode_args_ok(0.0f64, 64.0f64, 0.0f64, 4.0f32, 8u32)
+    assert !explode_args_ok(0.0f64, 64.0f64, 0.0f64, 4.0f32, 0x8000_0000u32)
+
+    // Codec rejects short/long slices and malformed payloads.
+    let short_buf: [u8; 43] = [0u8; 43]
+    assert !encode_explode_req(0i32, 0.0f64, 64.0f64, 0.0f64, 4.0f32, 0u32, ai.ENTITY_NULL, mut short_buf)
+    assert decode_explode_req(short_buf) is .None
+    let long_buf: [u8; 45] = [0u8; 45]
+    assert decode_explode_req(long_buf) is .None
+    let bad_buf: [u8; 44] = [0u8; 44]
+    assert encode_explode_req(0i32, 1.0f64, 64.0f64, 2.0f64, 4.0f32, EXPLODE_BLOCKS, ai.ENTITY_NULL, mut bad_buf)
+    wire.put_u32_le(mut bad_buf, 32u64, 0x10u32)
+    assert decode_explode_req(bad_buf) is .None
+
+    // SimHost requires loaded or force-loaded center chunk (including negative floor coords).
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let blame: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
+    provide { SimHost(s) } {
+        assert !WorldWrite.explode(0i32, -0.5f64, 64.0f64, 15.9f64, 4.0f32, EXPLODE_BLOCKS, blame)
+    }
+    sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+    provide { SimHost(s) } {
+        // (-0.5, 15.9) is in chunk (-1, 0), not (0, 0).
+        assert !WorldWrite.explode(0i32, -0.5f64, 64.0f64, 15.9f64, 4.0f32, EXPLODE_BLOCKS, blame)
+        assert WorldWrite.explode(0i32, 0.5f64, 64.0f64, 15.9f64, 4.0f32, EXPLODE_BLOCKS | EXPLODE_DROPS, blame)
+        assert !WorldWrite.explode(0i32, 0.5f64, 64.0f64, 15.9f64, 33.0f32, 0u32, ai.ENTITY_NULL)
+        assert !WorldWrite.explode(0i32, 0.5f64, 64.0f64, 15.9f64, 4.0f32, 0x8u32, ai.ENTITY_NULL)
+        assert !WorldWrite.explode(1i32, 0.5f64, 64.0f64, 15.9f64, 4.0f32, 0u32, ai.ENTITY_NULL)
+        // Force-loaded negative chunk also succeeds.
+        assert WorldWrite.chunk_force(0i32, -1i32, 0i32, true)
+        assert WorldWrite.explode(0i32, -0.5f64, 64.0f64, 0.0f64, 2.5f32, EXPLODE_FIRE, ai.ENTITY_NULL)
+    }
+    let rec: Vec<SimExplosion> = sim_explosions(s)
+    assert rec.len() == 2u64
+    assert rec[0u64] == SimExplosion { dim: 0i32, x: 0.5f64, y: 64.0f64, z: 15.9f64, power: 4.0f32, flags: EXPLODE_BLOCKS | EXPLODE_DROPS, by: blame }
+    assert rec[1u64] == SimExplosion { dim: 0i32, x: -0.5f64, y: 64.0f64, z: 0.0f64, power: 2.5f32, flags: EXPLODE_FIRE, by: ai.ENTITY_NULL }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

@@ -117,6 +117,47 @@ public final class Mc264PillarMPr2Test {
             Mc264EntityTraits.resetRemoteClient();
             Mc264Attributes.clearAllTraitsForTest();
         }
+        // Issue #733: WorldWrite.explode (SYNC_OP_EXPLODE = 502) constants, validation, and interaction mapping.
+        check(CombatEntityCodec.SYNC_OP_EXPLODE == 502, "SYNC_OP_EXPLODE == 502");
+        check(CombatEntityCodec.isCombatEntitySyncOp(502), "502 in CombatEntityCodec range");
+        byte[] exReq = new byte[CombatEntityCodec.EXPLODE_REQ_BYTES];
+        byte[] exOut = new byte[1];
+        check(Mc264EntityCombat.handleSyncCall(null, null, CombatEntityCodec.SYNC_OP_EXPLODE, exReq, 43, exOut, 1) == -2, "explode short in");
+        check(Mc264EntityCombat.handleSyncCall(null, null, CombatEntityCodec.SYNC_OP_EXPLODE, exReq, 44, exOut, 0) == -2, "explode short out");
+        check(Mc264EntityCombat.handleSyncCall(null, null, CombatEntityCodec.SYNC_OP_EXPLODE, null, 44, exOut, 1) == -2, "explode null in");
+        exOut[0] = 9;
+        check(Mc264EntityCombat.handleSyncCall(null, null, CombatEntityCodec.SYNC_OP_EXPLODE, exReq, 44, exOut, 1) == 1 && exOut[0] == 0, "explode null server -> false");
+        check(!Mc264EntityCombat.isMobAttributed(null), "null source not mob");
+
+        int b = CombatEntityCodec.EXPLODE_BLOCKS;
+        int f = CombatEntityCodec.EXPLODE_FIRE;
+        int d = CombatEntityCodec.EXPLODE_DROPS;
+        check(Mc264EntityCombat.resolveExplosionMode(0, false, true) == Mc264EntityCombat.ExplosionMode.NONE, "no flags -> NONE");
+        check(Mc264EntityCombat.resolveExplosionMode(d | f, true, true) == Mc264EntityCombat.ExplosionMode.NONE, "drops without blocks -> NONE");
+        check(Mc264EntityCombat.resolveExplosionMode(b, false, true) == Mc264EntityCombat.ExplosionMode.BLOCK, "blocks non-mob -> BLOCK");
+        check(Mc264EntityCombat.resolveExplosionMode(b, false, false) == Mc264EntityCombat.ExplosionMode.BLOCK, "blocks non-mob ignores mobGriefing");
+        check(Mc264EntityCombat.resolveExplosionMode(b, true, true) == Mc264EntityCombat.ExplosionMode.MOB, "blocks mob + griefing -> MOB");
+        check(Mc264EntityCombat.resolveExplosionMode(b, true, false) == Mc264EntityCombat.ExplosionMode.MOB, "blocks mob + !griefing -> MOB (KEEP)");
+        check(Mc264EntityCombat.resolveExplosionMode(b | d, true, false) == Mc264EntityCombat.ExplosionMode.MOB, "blocks+drops mob + !griefing -> MOB (KEEP)");
+        check(Mc264EntityCombat.resolveExplosionMode(b | d, false, true) == Mc264EntityCombat.ExplosionMode.TNT, "blocks+drops non-mob -> TNT");
+        check(Mc264EntityCombat.resolveExplosionMode(b | d, true, true) == Mc264EntityCombat.ExplosionMode.TNT, "blocks+drops mob + griefing -> TNT");
+        if (Mc264PillarMPr2Test.class.getClassLoader().getResource("org/apache/commons/lang3/StringEscapeUtils.class") != null) {
+            check(Mc264EntityCombat.ExplosionMode.NONE.toVanilla() == net.minecraft.world.level.Level.ExplosionInteraction.NONE, "toVanilla NONE");
+            check(Mc264EntityCombat.ExplosionMode.BLOCK.toVanilla() == net.minecraft.world.level.Level.ExplosionInteraction.BLOCK, "toVanilla BLOCK");
+            check(Mc264EntityCombat.ExplosionMode.MOB.toVanilla() == net.minecraft.world.level.Level.ExplosionInteraction.MOB, "toVanilla MOB");
+            check(Mc264EntityCombat.ExplosionMode.TNT.toVanilla() == net.minecraft.world.level.Level.ExplosionInteraction.TNT, "toVanilla TNT");
+        }
+        check(Mc264EntityCombat.resolveExplosionFire(f, false, false), "fire non-mob ignores mobGriefing");
+        check(Mc264EntityCombat.resolveExplosionFire(f, true, true), "fire mob + griefing");
+        check(!Mc264EntityCombat.resolveExplosionFire(f, true, false), "fire mob + !griefing suppressed");
+        check(!Mc264EntityCombat.resolveExplosionFire(b, false, true), "no fire flag");
+        check(!Mc264EntityCombat.requiresDirectDestroy(b | d, false, true, false), "no direct destroy when tnt decay false");
+        check(Mc264EntityCombat.requiresDirectDestroy(b | d, false, true, true), "direct destroy when tnt decay true");
+        check(Mc264EntityCombat.requiresDirectDestroy(b | d, true, true, true), "direct destroy mob + griefing + tnt decay true");
+        check(!Mc264EntityCombat.requiresDirectDestroy(b | d, true, false, true), "no direct destroy when mob + !griefing");
+        check(!Mc264EntityCombat.requiresDirectDestroy(b, false, true, true), "no direct destroy without EXPLODE_DROPS");
+        check(!Mc264EntityCombat.requiresDirectDestroy(d, false, true, true), "no direct destroy without EXPLODE_BLOCKS");
+
         System.out.println("[Mc264PillarMPr2Test] PASS (" + checks + " checks)");
     }
 }

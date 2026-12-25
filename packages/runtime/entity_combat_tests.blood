@@ -181,3 +181,102 @@ test "entity_combat_pr2_combat_extra_and_cap_denial" {
         assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, fl, 0u64, 1u32, marrow.OP_WW_ENTITY_SET_TRAIT_SCALAR, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
     }
 }
+
+test "issue_733_explode_dispatch_guards_and_sim_sink" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert in_addr != 0u64 && out_addr != 0u64 && frame_addr != 0u64
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        defer RtC.mrt_free(frame_addr)
+
+        // Audio tick and job worker allowlists strictly deny OP_WW_EXPLODE.
+        let ww: u32 = abi_vtable.SVC_WORLD_WRITE
+        let ww_cap: u64 = abi_vtable.SVC_BIT_WORLD_WRITE
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+        assert !rt_audio_tick_svc_op_allowed(ww, marrow.OP_WW_EXPLODE)
+        assert !rt_job_worker_svc_op_allowed(ww, marrow.OP_WW_EXPLODE)
+        assert rt_host_sync_op_is_mutating(SYNC_OP_EXPLODE)
+        assert !rt_host_sync_op_is_read_only(SYNC_OP_EXPLODE)
+
+        ensure_slots()
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let req: [u8; 44] = [0u8; 44]
+        assert marrow.encode_explode_req(0i32, 4.5f64, 64.0f64, 4.5f64, 4.0f32, marrow.EXPLODE_BLOCKS | marrow.EXPLODE_DROPS, ai.ENTITY_NULL, mut req)
+        sys.SysC.msys_mem_write(in_addr, req)
+
+        // Live bridge: cap denial, bad lengths, bad args, client-hook denial, and unbound sync fn -> false.
+        let nb: HostBridge = HostBridge.new()
+        nb.frame_addr = frame_addr
+        nb.world_borrowed = true
+        nb.is_headless_sim = false
+        nb.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        assert svc_dispatch_with_handles(ww, 0u64, fl, 0u64, 1u32, marrow.OP_WW_EXPLODE, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, marrow.OP_WW_EXPLODE, in_addr, 43u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, marrow.OP_WW_EXPLODE, in_addr, 45u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, marrow.OP_WW_EXPLODE, in_addr, 44u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        let bad: [u8; 44] = req
+        wire.put_u32_le(mut bad, 32u64, 8u32)
+        sys.SysC.msys_mem_write(in_addr, bad)
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, marrow.OP_WW_EXPLODE, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let bad_p: [u8; 44] = req
+        wire.put_u32_le(mut bad_p, 28u64, (64.0f32).to_bits())
+        sys.SysC.msys_mem_write(in_addr, bad_p)
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, marrow.OP_WW_EXPLODE, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, marrow.OP_WW_EXPLODE, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == 1i32
+        let got: [u8; 1] = [9u8]
+        sys.SysC.msys_mem_copy(out_addr, mut got)
+        assert got[0u64] == 0u8
+
+        // Live client hook returns SVC_ERR_DENIED.
+        let cb: HostBridge = rt_slot_take<HostBridge>(bh)
+        cb.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move cb)
+        assert svc_dispatch_with_handles(ww, ww_cap, fl, 0u64, 1u32, marrow.OP_WW_EXPLODE, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Live Forecast and Coalesce suppress rtw_explode before calling host_sync_call_fn
+        // (even with a non-zero sentinel fn pointer that would crash if invoked).
+        let sb: HostBridge = rt_slot_take<HostBridge>(bh)
+        sb.is_server_hook = true
+        sb.host_sync_call_fn = 0xDEAD_BEEFu64
+        let modes: [u8; 2] = [SIM_CMD_FORECAST, SIM_CMD_COALESCE]
+        for mi in 0u64..2u64 {
+            rt_sim_sink_begin()
+            rt_sim_sink_enter(mut sb, modes[mi])
+            assert !rtw_explode(mut sb, 0i32, 4.5f64, 64.0f64, 4.5f64, 4.0f32, marrow.EXPLODE_BLOCKS, ai.ENTITY_NULL)
+            assert rt_sim_sink_stats().suppressed == 1u64
+            rt_sim_sink_leave(mut sb)
+        }
+        sb.host_sync_call_fn = 0u64
+        // Headless sim: unloaded chunk -> false, loaded chunk -> true, Forecast -> suppressed false.
+        sb.world_borrowed = false
+        sb.is_headless_sim = true
+        sb.frame_addr = 0u64
+        assert !rtw_explode(mut sb, 0i32, 4.5f64, 64.0f64, 4.5f64, 4.0f32, marrow.EXPLODE_BLOCKS, ai.ENTITY_NULL)
+        marrow.sim_set_chunk_loaded_locked(mut sb.sim, 0i32, 0i32, 0i32, true)
+        rt_sim_sink_begin()
+        rt_sim_sink_enter(mut sb, SIM_CMD_FORECAST)
+        assert !rtw_explode(mut sb, 0i32, 4.5f64, 64.0f64, 4.5f64, 4.0f32, marrow.EXPLODE_BLOCKS, ai.ENTITY_NULL)
+        assert rt_sim_sink_stats().suppressed == 1u64
+        rt_sim_sink_leave(mut sb)
+        assert rtw_explode(mut sb, 0i32, 4.5f64, 64.0f64, 4.5f64, 4.0f32, marrow.EXPLODE_BLOCKS, ai.ENTITY_NULL)
+        assert sb.sim.entity_combat.explosions.len() == 1u64
+        rt_slot_put<HostBridge>(bh, move sb)
+    }
+}

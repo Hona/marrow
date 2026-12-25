@@ -1822,8 +1822,12 @@ public final class HostCoreRuntime {
     private static final int MAX_PENDING_SLOT_SNAPSHOTS = 64;
     private record DeferredServerCmd(byte[] data, int len, boolean fromEntityEvent, DualSpscRing ring, long recTail) {}
     private record PendingSlotSnapshot(DualSpscRing ring, long untilHead, int playerMcId, int slot, Object snapshot) {}
+    /** Maximum server-thread post-hook actions (for example validated {@code WorldWrite.explode}) per drain. */
+    public static final int MAX_PENDING_SERVER_DRAIN_ACTIONS = 64;
     private final java.util.ArrayDeque<DeferredServerCmd> deferredServerCmds = new java.util.ArrayDeque<>();
     private final java.util.ArrayList<PendingSlotSnapshot> pendingSlotSnapshots = new java.util.ArrayList<>();
+    private final java.util.ArrayDeque<Runnable> pendingServerDrainActions = new java.util.ArrayDeque<>();
+    private int serverDrainActionsRun;
     private volatile boolean pendingClearServerCmdAux;
     private DualSpscRing activeServerCmdRing;
     private long activeServerCmdTail;
@@ -10353,11 +10357,13 @@ public final class HostCoreRuntime {
         boolean rootDrain = true;
         serverCmdDrainDepth++;
         entityEventDamageCount = 0;
+        serverDrainActionsRun = 0;
         if (rootDrain) {
             if (this.pendingClearServerCmdAux) {
                 this.pendingClearServerCmdAux = false;
                 deferredServerCmds.clear();
                 pendingSlotSnapshots.clear();
+                pendingServerDrainActions.clear();
             }
             if (this.pendingClearBatchMetaPoison) {
                 this.pendingClearBatchMetaPoison = false;
@@ -10395,6 +10401,21 @@ public final class HostCoreRuntime {
                 } else {
                     int peek = cmdRing.peekLength();
                     if (peek < 0) {
+                        if (!pendingServerDrainActions.isEmpty()
+                            && !shutdownDone
+                            && !isInNativeDispatch()
+                            && !isInHostCall()
+                            && serverDrainActionsRun < MAX_PENDING_SERVER_DRAIN_ACTIONS) {
+                            Runnable action = pendingServerDrainActions.pollFirst();
+                            serverDrainActionsRun++;
+                            processed++;
+                            try {
+                                action.run();
+                            } catch (Throwable t) {
+                                diagRing.warn("SERVER_DRAIN_ACTION_FAIL", "Deferred server drain action threw: " + t);
+                            }
+                            continue;
+                        }
                         drainedToEmpty = true;
                         break;
                     }
@@ -10430,11 +10451,13 @@ public final class HostCoreRuntime {
             serverCmdDrainDepth--;
             if (rootDrain) {
                 entityEventDamageCount = 0;
+                serverDrainActionsRun = 0;
                 DualSpscRing endRing = rings.serverCmd;
                 if (this.pendingClearServerCmdAux) {
                     this.pendingClearServerCmdAux = false;
                     deferredServerCmds.clear();
                     pendingSlotSnapshots.clear();
+                    pendingServerDrainActions.clear();
                 } else if (drainedToEmpty && deferredServerCmds.isEmpty()) {
                     pendingSlotSnapshots.clear();
                 } else if (deferredServerCmds.isEmpty()) {
@@ -10475,10 +10498,11 @@ public final class HostCoreRuntime {
             return;
         }
         DualSpscRing ring = rings.serverCmd;
-        int dropped = deferredServerCmds.size();
+        int dropped = deferredServerCmds.size() + pendingServerDrainActions.size();
         this.pendingClearServerCmdAux = false;
         deferredServerCmds.clear();
         pendingSlotSnapshots.clear();
+        pendingServerDrainActions.clear();
         while (ring.tryPop(null, 0, 0) >= 0) {
             dropped++;
         }
@@ -14458,11 +14482,38 @@ public final class HostCoreRuntime {
             this.pendingClearServerCmdAux = false;
             deferredServerCmds.clear();
             pendingSlotSnapshots.clear();
+            pendingServerDrainActions.clear();
         }
-        if (!deferredServerCmds.isEmpty()) {
+        if (!deferredServerCmds.isEmpty() || !pendingServerDrainActions.isEmpty()) {
             return true;
         }
         return rings != null && rings.serverCmd != null && !rings.serverCmd.isEmpty();
+    }
+
+    /**
+     * Queues a server-thread action (validated synchronously inside a {@code host_sync_call}) to run
+     * during {@link #drainServerCommands()} once the active native dispatch and
+     * {@code eventContextLock} have exited, so cascading hooks such as {@code HOOK_COMBAT_DAMAGE},
+     * {@code HOOK_LIVING_DEATH}, and {@code HOOK_LOOT_MODIFY} fire normally.
+     *
+     * <p>Returns {@code false} when {@code task} is {@code null}, the runtime is shut down, or the
+     * bounded per-drain capacity ({@link #MAX_PENDING_SERVER_DRAIN_ACTIONS}) is reached.
+     */
+    public boolean enqueueServerDrainAction(Runnable task) {
+        if (task == null || shutdownDone) {
+            return false;
+        }
+        if (this.pendingClearServerCmdAux) {
+            this.pendingClearServerCmdAux = false;
+            deferredServerCmds.clear();
+            pendingSlotSnapshots.clear();
+            pendingServerDrainActions.clear();
+        }
+        if (pendingServerDrainActions.size() + serverDrainActionsRun >= MAX_PENDING_SERVER_DRAIN_ACTIONS) {
+            return false;
+        }
+        pendingServerDrainActions.addLast(task);
+        return true;
     }
 
     /**
@@ -14481,6 +14532,7 @@ public final class HostCoreRuntime {
             this.pendingClearServerCmdAux = false;
             deferredServerCmds.clear();
             pendingSlotSnapshots.clear();
+            pendingServerDrainActions.clear();
         }
         DualSpscRing ring = rings.serverCmd;
         long head = ring.head();

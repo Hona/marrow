@@ -14,6 +14,8 @@ namespace runtime
 pub const SYNC_OP_MATCH_COOKING: u32 = 500u32
 /// Synchronous host upcall opcode: merge or reset a bounded SNBT `DataComponentPatch` on an item's defaults.
 pub const SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS_SNBT: u32 = 501u32
+/// Synchronous host upcall opcode: validate and schedule a server-only Minecraft explosion (`WorldWrite.explode`).
+pub const SYNC_OP_EXPLODE: u32 = 502u32
 
 /// `CMD_PLAYER_OP` sub-op: assign or clear a `RandomizableContainer` loot table and seed.
 priv const RT_PLAYER_OP_SET_CONTAINER_LOOT_TABLE: u16 = 24u16
@@ -274,6 +276,39 @@ pub fn rtw_item_set_default_components_snbt(
     marrow.sim_item_set_default_components_snbt_locked(mut b.sim, item_hash, snbt)
 }
 
+/// Runtime implementation of `WorldWrite.explode`.
+pub fn rtw_explode(
+    mut b: HostBridge,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    power: f32,
+    flags: u32,
+    by: ai.EntityId,
+) -> bool needs { sys.SysC } {
+    let req: [u8; 44] = [0u8; 44]
+    if !marrow.encode_explode_req(dim, x, y, z, power, flags, by, mut req) {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook {
+            return false
+        }
+        let resp: [u8; 1] = [0u8; 1]
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_EXPLODE, req, mut resp)
+        return rc == 1i32 && resp[0u64] == 1u8
+    }
+    if !b.is_server_hook && !b.is_headless_sim {
+        return false
+    }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
+    marrow.sim_explode_locked(mut b.sim, dim, x, y, z, power, flags, by)
+}
+
 priv fn rt_is_wr_entity_combat_op(op: u32) -> bool {
     op == marrow.OP_WR_MATCH_COOKING || op == marrow.OP_WR_COMBAT_DAMAGE_EXTRA
 }
@@ -337,6 +372,7 @@ priv fn rt_dispatch_wr_entity_combat(
 priv fn rt_is_ww_entity_combat_op(op: u32) -> bool {
     (op >= marrow.OP_WW_ENTITY_EFFECT_EX && op <= marrow.OP_WW_ENTITY_SET_PICK_ITEM)
         || op == marrow.OP_WW_ITEM_SET_DEFAULT_COMPONENTS_SNBT
+        || op == marrow.OP_WW_EXPLODE
 }
 
 priv fn rt_dispatch_ww_entity_combat(
@@ -497,6 +533,23 @@ priv fn rt_dispatch_ww_entity_combat(
         let ok: bool = rtw_item_set_default_components_snbt(mut b_sl[0u64], mod_slot, item_h, snbt)
         rt_box_put<HostBridge>(bh, move b_bx)
         if ok && slen > 0u64 { wb_mark_slot(bh, mod_slot, true) }
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_EXPLODE {
+        if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+        if in_bytes.len() != marrow.EXPLODE_REQ_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let .Some(req) = marrow.decode_explode_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_explode(mut b_sl[0u64], req.dim, req.x, req.y, req.z, req.power, req.flags, req.by)
+        rt_box_put<HostBridge>(bh, move b_bx)
         return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
     }
     abi_vtable.SVC_ERR_UNKNOWN_OP

@@ -9382,6 +9382,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_item_set_default_components_snbt_locked(mut st, item_hash, snbt)
         })
     }
+    fn explode(dim: i32, x: f64, y: f64, z: f64, power: f32, flags: u32, by: ai.EntityId) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_explode_locked(mut st, dim, x, y, z, power, flags, by)
+        })
+    }
 
     fn player_menu_permute(player_id: u32, container_id: i32, pairs: [u16]) -> i32 {
         let cp: Vec<u16> = Vec.with_capacity<u16>(pairs.len())

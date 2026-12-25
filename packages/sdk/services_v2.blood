@@ -4887,6 +4887,31 @@ pub shareable service WorldWrite {
     /// (for example `blocks_attacks`, `piercing_weapon`, `death_protection`, `equippable`, `max_damage`).
     /// Pass `""` to restore the original defaults; automatically restored on mod clear and server stop.
     fn item_set_default_components_snbt(item_hash: u64, snbt: str) -> bool
+    /// Triggers a normal Minecraft explosion at `(x, y, z)` in `dim` with blast `power` and
+    /// `EXPLODE_*` `flags` (`EXPLODE_BLOCKS`, `EXPLODE_FIRE`, `EXPLODE_DROPS`).
+    ///
+    /// `by` attributes damage, death messages, kill credit, loot, and chained TNT (`ai.ENTITY_NULL`
+    /// or `0` for none; supports transient handles from `spawn_entity` and `drop_item`). An unknown
+    /// or already-removed non-zero `by` detonates unattributed (`null` source), matching
+    /// `apply_damage` and vanilla primed TNT whose owner left. Like vanilla `Level.explode`, the
+    /// `by` entity itself is excluded from direct blast damage; pass the projectile entity when its
+    /// owner should also take self-damage. When `by` is a mob (or a projectile/TNT owned by a mob),
+    /// `mob_griefing = false` suppresses both block breaking and fire.
+    ///
+    /// Without `EXPLODE_DROPS`, block drops follow `mob_explosion_drop_decay` (mob source) or
+    /// `block_explosion_drop_decay` (otherwise). With `EXPLODE_BLOCKS | EXPLODE_DROPS`, broken
+    /// blocks drop without explosion drop decay (even when `tnt_explosion_drop_decay` is `true`).
+    /// On a live host, arguments, dimension, and the center chunk are checked synchronously, and
+    /// detonation runs on the server thread right after the active hook exits so other mods observe
+    /// `HOOK_COMBAT_DAMAGE`, `.LivingDamaged`, `HOOK_LIVING_DEATH`, `HOOK_LOOT_MODIFY`, and
+    /// `HOOK_BLOCK_BREAK` normally (bounded to 64 deferred actions per drain).
+    ///
+    /// Returns `false` outside server hooks (client, audio, or job), when `dim` is unknown or the
+    /// center chunk is unloaded, when `x`/`z` are outside `[-EXPLODE_MAX_XZ, EXPLODE_MAX_XZ)` or `y`
+    /// is outside `[-EXPLODE_MAX_Y, EXPLODE_MAX_Y]`, when any coordinate or `power` is non-finite,
+    /// when `power` is outside `(0.0, EXPLODE_MAX_POWER]`, when `flags` has unknown bits, during
+    /// timeline `Forecast`/`Coalesce` simulation, or when the per-drain queue is full.
+    fn explode(dim: i32, x: f64, y: f64, z: f64, power: f32, flags: u32, by: ai.EntityId) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

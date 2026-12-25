@@ -9926,6 +9926,16 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         while i < sb.len() { rm[12u64 + i] = sb[i]; i += 1u64 }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_SET_DEFAULT_COMPONENTS_SNBT, req.view_of())
     }
+    fn explode(dim: i32, x: f64, y: f64, z: f64, power: f32, flags: u32, by: ai.EntityId) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return false
+        }
+        let req: [u8; 44] = [0u8; 44]
+        if !encode_explode_req(dim, x, y, z, power, flags, by, mut req) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_EXPLODE, req)
+    }
 }
 
 priv fn bmod_call_loot_stacks(ctx: VtableCallCtx, mut out: [LootStack]) -> u32 needs { VtableInvoker } {
