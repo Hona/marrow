@@ -105,3 +105,65 @@ test "pillar_k_fc_sim_host_per_slot_composition_and_auto_reset" {
         assert camera_state_respawn_seq(Gpu.camera_state()) == 0u16
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn fc_t_sim_frame_zero_alloc(
+    x: f64,
+    brightness: f32,
+    cap_flags: u32,
+) -> bool needs { Gpu, InputWrite } {
+    Gpu.set_camera(true, x, 64.0f64, 0.0f64, 90.0f32, -10.0f32)
+    let sp: DetachedCameraSpec = detached_camera_spec_from_pose(true, x + 1.0f64, 65.0f64, 0.0f64, 90.0f32, 10.0f32)
+    if !Gpu.set_detached_camera(sp) { return false }
+    if !Gpu.set_lightmap_brightness(brightness) { return false }
+    InputWrite.set_player_input_capture(cap_flags)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fc_t_sim_clear_zero_alloc() -> bool needs { Gpu, InputWrite } {
+    Gpu.set_camera(false, 0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32)
+    if !Gpu.set_lightmap_brightness(LIGHTMAP_BRIGHTNESS_INHERIT) { return false }
+    InputWrite.set_player_input_capture(0u32)
+}
+
+test "pillar_k_fc_sim_host_updates_zero_alloc" {
+    let s = sim_new()
+    defer sim_close(move s)
+
+    // First insert, steady-state update, and multi-slot reorder stay zero-alloc on a fresh SimHost.
+    provide { SimHost(s) } {
+        assert fc_t_sim_frame_zero_alloc(1.0f64, 4.0f32, INPUT_CAP_MOVEMENT)
+        assert fc_t_sim_frame_zero_alloc(2.0f64, 6.0f32, INPUT_CAP_MOVEMENT | INPUT_CAP_KEEP_SNEAK)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+    provide { SimHost(s) } {
+        assert fc_t_sim_frame_zero_alloc(10.0f64, 12.0f32, INPUT_CAP_LOOK)
+    }
+    // Re-activating slot 0 moves it to the back in place so last-writer-wins holds.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 0u16 })
+    provide { SimHost(s) } {
+        assert fc_t_sim_frame_zero_alloc(20.0f64, 8.0f32, INPUT_CAP_MOVEMENT)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.camera_active && st.camera_pos.x == 21.0f64
+        assert st.lightmap_brightness == 12.0f32
+        assert st.player_input_capture == (INPUT_CAP_MOVEMENT | INPUT_CAP_LOOK)
+    })
+    provide { SimHost(s) } {
+        assert fc_t_sim_clear_zero_alloc()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.camera_active && st.camera_pos.x == 11.0f64
+        assert st.lightmap_brightness == 12.0f32
+        assert st.player_input_capture == INPUT_CAP_LOOK
+        st.active_mod_slot = 1u16
+    })
+    provide { SimHost(s) } {
+        assert fc_t_sim_clear_zero_alloc()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert !st.camera_active
+        assert st.lightmap_brightness == LIGHTMAP_BRIGHTNESS_INHERIT
+        assert st.player_input_capture == 0u32
+    })
+}
