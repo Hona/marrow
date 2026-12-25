@@ -392,3 +392,782 @@ test "a saved test file does not count as a change to the mod in marrow dev" {
         assert fingerprint_blood_sources(root, "", 0u64) != added
     }
 }
+
+priv struct DevMockAssetReq {
+    priv port: u32
+    priv token: str
+    priv body: str
+    priv staged_probe: str
+}
+
+priv struct DevMockAssetReply {
+    priv is_err: bool
+    priv err: str
+    priv status: u32
+    priv body: str
+}
+
+priv struct DevMockAssetState {
+    priv reqs: Vec<DevMockAssetReq>
+    priv replies: Vec<DevMockAssetReply>
+    priv next_idx: u64
+    priv probe_path: str
+}
+
+priv fn dev_mock_reply_ok(status: u32, body: str) -> DevMockAssetReply {
+    DevMockAssetReply {
+        is_err: false,
+        err: "",
+        status: status,
+        body: body.clone(),
+    }
+}
+
+priv fn dev_mock_reply_err(err: str) -> DevMockAssetReply {
+    DevMockAssetReply {
+        is_err: true,
+        err: err.clone(),
+        status: 0u32,
+        body: "",
+    }
+}
+
+priv fn dev_mock_push_reply(
+    st: std.sync.Shared<std.sync.Mutex<DevMockAssetState>>,
+    move rep: DevMockAssetReply,
+) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.replies.push(move rep)
+    }
+}
+
+priv fn dev_mock_take_reqs(
+    st: std.sync.Shared<std.sync.Mutex<DevMockAssetState>>,
+) -> Vec<DevMockAssetReq> {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        let out: Vec<DevMockAssetReq> = Vec.with_capacity<DevMockAssetReq>(s.reqs.len())
+        let i: u64 = 0u64
+        while i < s.reqs.len() {
+            out.push(DevMockAssetReq {
+                port: s.reqs[i].port,
+                token: s.reqs[i].token.clone(),
+                body: s.reqs[i].body.clone(),
+                staged_probe: s.reqs[i].staged_probe.clone(),
+            })
+            i += 1u64
+        }
+        s.reqs.clear()
+        out
+    }
+}
+
+priv layer DevMockAssetHttp(
+    st: std.sync.Shared<std.sync.Mutex<DevMockAssetState>>,
+): DevAssetHttp needs { std.sys.Fs } {
+    fn post_reload(port: u32, token: str, body: str) -> Result<HttpResp, str> {
+        let probe_path: str = std.sync.Shared.with_mutex(st) { mut s => s.probe_path.clone() }
+        let staged_probe: str = if probe_path.len() > 0u64 {
+            fs_read_text(probe_path) ?? ""
+        } else {
+            ""
+        }
+        let (is_err, err_msg, status, resp_body): (bool, str, u32, str) =
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.reqs.push(DevMockAssetReq {
+                    port: port,
+                    token: token.clone(),
+                    body: body.clone(),
+                    staged_probe: staged_probe.clone(),
+                })
+                if s.next_idx < s.replies.len() {
+                    let idx: u64 = s.next_idx
+                    s.next_idx += 1u64
+                    (
+                        s.replies[idx].is_err,
+                        s.replies[idx].err.clone(),
+                        s.replies[idx].status,
+                        s.replies[idx].body.clone(),
+                    )
+                } else {
+                    (false, "", 200u32, "{\"ok\":true,\"reloaded\":true,\"ms\":1,\"applied\":1,\"deleted\":0}")
+                }
+            }
+        if is_err {
+            return .Err(move err_msg)
+        }
+        let raw: [u8] = resp_body
+        let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+        let i: u64 = 0u64
+        while i < raw.len() {
+            out.push(raw[i])
+            i += 1u64
+        }
+        .Ok(HttpResp { status: status, body: move out })
+    }
+}
+
+priv fn dev_test_write_control(game_dir: str, port: u32, token: str, pid: Option<u64>) needs { std.sys.Fs } {
+    let mdir: str = pjoin(game_dir, ".marrow")
+    assert fs_mkdir_all(mdir)
+    let payload: str = match pid {
+        .Some(p) => "{\"protocol\":1,\"pid\":${p},\"port\":${port},\"token\":\"${token}\"}",
+        .None => "{\"port\":${port},\"token\":\"${token}\"}",
+    }
+    assert fs_write_text(control_json_path(game_dir), payload)
+}
+
+priv fn dev_test_poll_at(
+    mut sync: DevAssetSync,
+    game_dir: str,
+    as_json: bool,
+    now_ns: u64,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, DevAssetHttp } {
+    let ctrl_res: Result<DevLoadedControl, str> = dev_load_control_session(game_dir)
+    dev_asset_sync_poll_loaded_at(mut sync, ctrl_res, game_dir, as_json, now_ns)
+}
+
+priv fn dev_test_assert_no_tokens(text: str, tokens: Vec<str>) {
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        assert !text.contains(tokens[i])
+        i += 1u64
+    }
+}
+
+test "issue_503_dev_asset_transient_classifier_and_session_identity" {
+    // Transient HTTP replies: 503 busy and exact host not-ready reasons (with or without pre-failure suffix).
+    assert dev_is_transient_asset_reply(
+        503u32,
+        "{\"ok\":false,\"reloaded\":false,\"error\":\"asset_reload_busy\",\"reason\":\"too many pending asset reloads\"}",
+    )
+    assert dev_is_transient_asset_reply(
+        200u32,
+        "{\"ok\":false,\"reloaded\":false,\"reason\":\"client resource reloader is not ready\"}",
+    )
+    assert dev_is_transient_asset_reply(
+        200u32,
+        "{\"ok\":false,\"reloaded\":false,\"assets_reloaded\":false,\"failed\":[\"assets/ember/models/block/bad.json\"],\"reason\":\"client resource reloader is not ready; invalid JSON in assets/ember/models/block/bad.json\"}",
+    )
+    assert dev_is_transient_asset_reply(
+        200u32,
+        "{\"ok\":false,\"reloaded\":false,\"reason\":\"Minecraft client is not ready yet\"}",
+    )
+    assert dev_is_transient_asset_reply(
+        200u32,
+        "{\"ok\":false,\"reloaded\":false,\"assets_reloaded\":false,\"failed\":[\"assets/ember/models/block/bad.json\"],\"reason\":\"Minecraft client is not ready yet; invalid JSON in assets/ember/models/block/bad.json\"}",
+    )
+
+    // Permanent HTTP replies: broken assets, timeouts, dedicated server, unsupported host, 4xx, and non-prefix mentions.
+    assert !dev_is_transient_asset_reply(200u32, "{\"ok\":true,\"reloaded\":true}")
+    assert !dev_is_transient_asset_reply(
+        200u32,
+        "{\"ok\":false,\"reloaded\":false,\"assets_reloaded\":false,\"failed\":[\"assets/ember/models/block/bad.json\"],\"reason\":\"invalid JSON in assets/ember/models/block/bad.json\"}",
+    )
+    assert !dev_is_transient_asset_reply(
+        200u32,
+        "{\"ok\":false,\"reloaded\":false,\"assets_reloaded\":true,\"reason\":\"Minecraft client is not ready yet\"}",
+    )
+    assert !dev_is_transient_asset_reply(
+        200u32,
+        "{\"ok\":false,\"reloaded\":false,\"reason\":\"Failed to load model: client resource reloader is not ready\"}",
+    )
+    assert !dev_is_transient_asset_reply(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"resource reload timed out\"}")
+    assert !dev_is_transient_asset_reply(
+        200u32,
+        "{\"ok\":false,\"reloaded\":false,\"reason\":\"resource reload timed out (or failed and rolled back in Minecraft; check game logs)\"}",
+    )
+    assert !dev_is_transient_asset_reply(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"dedicated server does not load client assets\"}")
+    assert !dev_is_transient_asset_reply(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"host does not support live asset reload\"}")
+    assert !dev_is_transient_asset_reply(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"client resource reloader returned no future\"}")
+    assert !dev_is_transient_asset_reply(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"Minecraft returned no reload future\"}")
+    assert !dev_is_transient_asset_reply(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"atlas boom\"}")
+    assert !dev_is_transient_asset_reply(400u32, "{\"ok\":false,\"reloaded\":false,\"error\":\"bad_asset_reload\"}")
+    assert !dev_is_transient_asset_reply(401u32, "{\"error\":\"unauthorized\"}")
+    assert !dev_is_transient_asset_reply(403u32, "{\"ok\":false,\"reloaded\":false,\"error\":\"forbidden_path\"}")
+    assert !dev_is_transient_asset_reply(413u32, "{\"ok\":false,\"reloaded\":false,\"error\":\"payload_too_large\"}")
+
+    // Transport errors: unreachable / send failure / 0-byte EOF retry; 35 s timeout and malformed frames do not.
+    assert dev_is_transient_http_error("cannot connect to 127.0.0.1:41001 (is Minecraft running with --agent?)")
+    assert dev_is_transient_http_error("failed to send HTTP request to 127.0.0.1:41001")
+    assert dev_is_transient_http_error("malformed HTTP response (0 bytes, missing CRLF header terminator)")
+    assert !dev_is_transient_http_error("timed out waiting for response from 127.0.0.1:41001")
+    assert !dev_is_transient_http_error("local HTTP error -5")
+    assert !dev_is_transient_http_error("malformed HTTP status line")
+
+    // Session identity distinguishes port, token, and optional pid (including absent vs 0).
+    let .Some(s_base) = dev_parse_control_session("{\"protocol\":1,\"pid\":100,\"port\":41001,\"token\":\"tok-a\"}") else {
+        assert false
+        return
+    }
+    let .Some(s_same) = dev_parse_control_session("{\"pid\":100,\"port\":41001,\"token\":\"tok-a\"}") else {
+        assert false
+        return
+    }
+    let .Some(s_port) = dev_parse_control_session("{\"pid\":100,\"port\":41002,\"token\":\"tok-a\"}") else {
+        assert false
+        return
+    }
+    let .Some(s_tok) = dev_parse_control_session("{\"pid\":100,\"port\":41001,\"token\":\"tok-b\"}") else {
+        assert false
+        return
+    }
+    let .Some(s_pid) = dev_parse_control_session("{\"pid\":101,\"port\":41001,\"token\":\"tok-a\"}") else {
+        assert false
+        return
+    }
+    let .Some(s_nopid) = dev_parse_control_session("{\"port\":41001,\"token\":\"tok-a\"}") else {
+        assert false
+        return
+    }
+    let .Some(s_pid0) = dev_parse_control_session("{\"pid\":0,\"port\":41001,\"token\":\"tok-a\"}") else {
+        assert false
+        return
+    }
+    assert dev_session_id_eq(s_base.session, s_same.session)
+    assert !dev_session_id_eq(s_base.session, s_port.session)
+    assert !dev_session_id_eq(s_base.session, s_tok.session)
+    assert !dev_session_id_eq(s_base.session, s_pid.session)
+    assert !dev_session_id_eq(s_base.session, s_nopid.session)
+    assert !dev_session_id_eq(s_nopid.session, s_pid0.session)
+    assert dev_parse_control_session("{\"port\":0,\"token\":\"tok-a\"}") is .None
+}
+
+test "issue_503_dev_assets_offline_edit_and_restart_replay" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    let http_st: std.sync.Shared<std.sync.Mutex<DevMockAssetState>> =
+        std.sync.Shared.new_mutex<DevMockAssetState>(DevMockAssetState {
+            reqs: Vec.new<DevMockAssetReq>(),
+            replies: Vec.new<DevMockAssetReply>(),
+            next_idx: 0u64,
+            probe_path: "",
+        })
+    defer { std.sync.Shared.release_mutex(move http_st) }
+
+    let tok1: str = "secret-tok-503-alpha-9f8e7d6c"
+    let tok2: str = "secret-tok-503-beta-1a2b3c4d"
+    let tok3: str = "secret-tok-503-gamma-5e6f7a8b"
+    let secrets: Vec<str> = [tok1.clone(), tok2.clone(), tok3.clone()]
+    let sec: u64 = 1_000_000_000u64
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        InstallCaptureStdio(out_cap, err_cap),
+        DevMockAssetHttp(http_st),
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("dev-assets-503-replay")
+        let root: str = pjoin(std.sys.temp_dir(), "marrow-dev-assets-503-replay-${pid}-${nonce}")
+        let mod_dir: str = pjoin(root, "ember")
+        let game_dir: str = pjoin(root, "run")
+        defer { fs_remove_tree_quiet(root) }
+
+        let tex_dir: str = pjoin(mod_dir, "assets/ember/textures/block")
+        let data_dir: str = pjoin(mod_dir, "data/ember/recipe")
+        assert fs_mkdir_all(tex_dir)
+        assert fs_mkdir_all(data_dir)
+        assert fs_mkdir_all(game_dir)
+
+        let tex_a: str = pjoin(tex_dir, "ember.png")
+        let tex_b: str = pjoin(tex_dir, "glow.png")
+        let tex_c: str = pjoin(tex_dir, "spark.png")
+        let rec_a: str = pjoin(data_dir, "ember.json")
+        let staged_a: str = pjoin(game_dir, ".marrow/dev/assets/ember/textures/block/ember.png")
+        std.sync.Shared.with_mutex(http_st) { mut s => s.probe_path = staged_a.clone() }
+
+        assert fs_write_text(tex_a, "png-v1")
+        assert fs_write_text(rec_a, "{\"v\":1}")
+
+        let last_res: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let sync: DevAssetSync = dev_asset_sync_new(last_res)
+        assert !dev_asset_sync_needs_poll(sync)
+
+        // data/-only edit while closed is reported once and does not arm asset polling or replay.
+        assert fs_write_text(rec_a, "{\"v\":22}")
+        let r_data: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d_data: DevResourceDiff = dev_diff_resources(last_res, r_data)
+        last_res = move r_data
+        assert !dev_asset_sync_on_change_at(mut sync, last_res, d_data, game_dir, true, 1u64 * sec)
+        assert !dev_asset_sync_needs_poll(sync)
+        let out_data: str = install_capture_take(out_cap)
+        assert out_data.contains("data/ember/recipe/ember.json") && out_data.contains("\"reloaded\":false")
+        assert dev_mock_take_reqs(http_st).is_empty()
+
+        // (a) Edit while closed -> reported once, stays pending without log spam, sent once on game start.
+        assert fs_write_text(tex_a, "png-v2-offline")
+        let r1: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d1: DevResourceDiff = dev_diff_resources(last_res, r1)
+        last_res = move r1
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d1, game_dir, true, 2u64 * sec)
+        assert dev_asset_sync_needs_poll(sync)
+        let out_off1: str = install_capture_take(out_cap)
+        assert out_off1.contains("no running game") && out_off1.contains("ember.png")
+        assert !fs_exists(staged_a)
+        assert dev_mock_take_reqs(http_st).is_empty()
+
+        // Idle polls while still closed emit nothing and send nothing.
+        dev_test_poll_at(mut sync, game_dir, true, 3u64 * sec)
+        dev_test_poll_at(mut sync, game_dir, true, 4u64 * sec)
+        assert install_capture_take(out_cap).is_empty()
+        assert dev_mock_take_reqs(http_st).is_empty()
+
+        // Second edit while still closed accumulates into the startup replay.
+        assert fs_write_text(tex_b, "glow-v1")
+        let r2: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d2: DevResourceDiff = dev_diff_resources(last_res, r2)
+        last_res = move r2
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d2, game_dir, true, 5u64 * sec)
+        let _ = install_capture_take(out_cap)
+        assert dev_mock_take_reqs(http_st).is_empty()
+
+        // Game starts (S1): both offline edits are sent once, staged bytes match, and data/ is NOT replayed.
+        dev_test_write_control(game_dir, 41001u32, tok1, .Some(1001u64))
+        dev_test_poll_at(mut sync, game_dir, true, 6u64 * sec)
+        let reqs1: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert reqs1.len() == 1u64
+        assert reqs1[0u64].port == 41001u32 && reqs1[0u64].token == tok1
+        assert reqs1[0u64].body.contains("assets/ember/textures/block/ember.png")
+        assert reqs1[0u64].body.contains("assets/ember/textures/block/glow.png")
+        assert !reqs1[0u64].body.contains("data/")
+        assert reqs1[0u64].body.contains("\"reload\":true")
+        assert reqs1[0u64].staged_probe == "png-v2-offline"
+        assert !fs_exists(staged_a)
+        let out_s1: str = install_capture_take(out_cap).trim()
+        assert_valid_json_str(out_s1)
+        assert out_s1.contains("\"reloaded\":true") && !out_s1.contains("data/ember/recipe/ember.json")
+        dev_test_assert_no_tokens(out_s1, secrets)
+
+        // Subsequent polls against the same session do nothing.
+        dev_test_poll_at(mut sync, game_dir, true, 7u64 * sec)
+        dev_test_poll_at(mut sync, game_dir, true, 8u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+        assert install_capture_take(out_cap).is_empty()
+
+        // (b) Incremental mixed assets/ + data/ edit while S1 is running sends ONLY the new asset.
+        assert fs_write_text(tex_c, "spark-v1")
+        assert fs_write_text(rec_a, "{\"v\":333}")
+        let r3: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d3: DevResourceDiff = dev_diff_resources(last_res, r3)
+        last_res = move r3
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d3, game_dir, true, 9u64 * sec)
+        let reqs_inc: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert reqs_inc.len() == 1u64
+        assert reqs_inc[0u64].body.contains("spark.png")
+        assert !reqs_inc[0u64].body.contains("ember.png")
+        assert !reqs_inc[0u64].body.contains("glow.png")
+        let out_inc: str = install_capture_take(out_cap).trim()
+        assert_valid_json_str(out_inc)
+        assert out_inc.contains("\"reloaded\":false") && out_inc.contains("\"assets_reloaded\":true")
+        assert out_inc.contains("data/ember/recipe/ember.json")
+        dev_test_assert_no_tokens(out_inc, secrets)
+
+        // Restart with new port (atomic overwrite): replays full diff against base_res, excluding data/.
+        dev_test_write_control(game_dir, 41002u32, tok1, .Some(1001u64))
+        dev_test_poll_at(mut sync, game_dir, true, 10u64 * sec)
+        let reqs_port: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert reqs_port.len() == 1u64 && reqs_port[0u64].port == 41002u32
+        assert reqs_port[0u64].body.contains("ember.png")
+        assert reqs_port[0u64].body.contains("glow.png")
+        assert reqs_port[0u64].body.contains("spark.png")
+        let out_port: str = install_capture_take(out_cap).trim()
+        assert out_port.contains("\"reloaded\":true") && !out_port.contains("data/")
+        dev_test_assert_no_tokens(out_port, secrets)
+        dev_test_poll_at(mut sync, game_dir, true, 11u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+
+        // Restart with new token on the same port and pid: replays against base_res.
+        dev_test_write_control(game_dir, 41002u32, tok2, .Some(1001u64))
+        dev_test_poll_at(mut sync, game_dir, true, 12u64 * sec)
+        let reqs_tok: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert reqs_tok.len() == 1u64 && reqs_tok[0u64].token == tok2
+        assert reqs_tok[0u64].body.contains("ember.png")
+        assert reqs_tok[0u64].body.contains("glow.png")
+        assert reqs_tok[0u64].body.contains("spark.png")
+        dev_test_assert_no_tokens(install_capture_take(out_cap), secrets)
+        dev_test_poll_at(mut sync, game_dir, true, 13u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+
+        // Restart with new pid on the same port and token: replays against base_res.
+        dev_test_write_control(game_dir, 41002u32, tok2, .Some(1002u64))
+        dev_test_poll_at(mut sync, game_dir, false, 14u64 * sec)
+        let reqs_pid: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert reqs_pid.len() == 1u64
+        assert reqs_pid[0u64].body.contains("ember.png") && reqs_pid[0u64].body.contains("spark.png")
+        dev_test_assert_no_tokens(install_capture_take(out_cap), secrets)
+
+        // Closing the game stays quiet (no spurious offline failure log), then a pid-less restart replays.
+        fs_remove_quiet(control_json_path(game_dir))
+        dev_test_poll_at(mut sync, game_dir, true, 15u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+        assert install_capture_take(out_cap).is_empty()
+
+        dev_test_write_control(game_dir, 41003u32, tok3, .None)
+        dev_test_poll_at(mut sync, game_dir, true, 16u64 * sec)
+        let reqs_nopid: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert reqs_nopid.len() == 1u64 && reqs_nopid[0u64].port == 41003u32 && reqs_nopid[0u64].token == tok3
+        dev_test_assert_no_tokens(install_capture_take(out_cap), secrets)
+        dev_test_assert_no_tokens(install_capture_take(err_cap), secrets)
+    }
+}
+
+test "issue_503_dev_assets_retry_discipline_and_token_redaction" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    let http_st: std.sync.Shared<std.sync.Mutex<DevMockAssetState>> =
+        std.sync.Shared.new_mutex<DevMockAssetState>(DevMockAssetState {
+            reqs: Vec.new<DevMockAssetReq>(),
+            replies: Vec.new<DevMockAssetReply>(),
+            next_idx: 0u64,
+            probe_path: "",
+        })
+    defer { std.sync.Shared.release_mutex(move http_st) }
+
+    let tok1: str = "secret-tok-503-retry-deadbeef"
+    let tok2: str = "secret-tok-503-retry-cafebabe"
+    let secrets: Vec<str> = [tok1.clone(), tok2.clone()]
+    let sec: u64 = 1_000_000_000u64
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        InstallCaptureStdio(out_cap, err_cap),
+        DevMockAssetHttp(http_st),
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("dev-assets-503-retry")
+        let root: str = pjoin(std.sys.temp_dir(), "marrow-dev-assets-503-retry-${pid}-${nonce}")
+        let mod_dir: str = pjoin(root, "ember")
+        let game_dir: str = pjoin(root, "run")
+        defer { fs_remove_tree_quiet(root) }
+
+        let mdl_dir: str = pjoin(mod_dir, "assets/ember/models/block")
+        let tex_dir: str = pjoin(mod_dir, "assets/ember/textures/block")
+        assert fs_mkdir_all(mdl_dir)
+        assert fs_mkdir_all(tex_dir)
+        assert fs_mkdir_all(game_dir)
+
+        let cube: str = pjoin(mdl_dir, "cube.json")
+        let tex: str = pjoin(tex_dir, "cube.png")
+        assert fs_write_text(cube, "{\"parent\":\"minecraft:block/cube_all\"}")
+        assert fs_write_text(tex, "png-v1")
+        dev_test_write_control(game_dir, 42001u32, tok1, .Some(2001u64))
+
+        let last_res: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let sync: DevAssetSync = dev_asset_sync_new(last_res)
+
+        // (d) Transient unreachable -> reloader not ready -> client not ready (x2) -> 503 busy -> 200 ok.
+        dev_mock_push_reply(http_st, dev_mock_reply_err("cannot connect to 127.0.0.1:42001 (is Minecraft running with --agent?)"))
+        dev_mock_push_reply(http_st, dev_mock_reply_err("cannot connect to 127.0.0.1:42001 (is Minecraft running with --agent?)"))
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"client resource reloader is not ready\"}"))
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"Minecraft client is not ready yet\"}"))
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"Minecraft client is not ready yet\"}"))
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(503u32, "{\"ok\":false,\"reloaded\":false,\"error\":\"asset_reload_busy\",\"reason\":\"too many pending asset reloads\"}"))
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":true,\"reloaded\":true,\"ms\":4,\"applied\":1,\"deleted\":0}"))
+
+        assert fs_write_text(tex, "png-v2-boot")
+        let r1: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d1: DevResourceDiff = dev_diff_resources(last_res, r1)
+        last_res = move r1
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d1, game_dir, true, 10u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        let o1: str = install_capture_take(out_cap)
+        assert o1.contains("cannot connect")
+        dev_test_assert_no_tokens(o1, secrets)
+
+        // Rapid poll inside the 500 ms cooldown is throttled (no request, no log).
+        dev_test_poll_at(mut sync, game_dir, true, 10u64 * sec + 100_000_000u64)
+        assert dev_mock_take_reqs(http_st).is_empty()
+        assert install_capture_take(out_cap).is_empty()
+
+        // Next 1 s poll retries; identical transient reason is NOT logged again.
+        dev_test_poll_at(mut sync, game_dir, true, 11u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        assert install_capture_take(out_cap).is_empty()
+
+        // Reason transitions to "client resource reloader is not ready" -> logged once.
+        dev_test_poll_at(mut sync, game_dir, true, 12u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        assert install_capture_take(out_cap).contains("client resource reloader is not ready")
+
+        // Reason transitions to "Minecraft client is not ready yet" -> logged once, duplicate suppressed.
+        dev_test_poll_at(mut sync, game_dir, true, 13u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        assert install_capture_take(out_cap).contains("Minecraft client is not ready yet")
+        dev_test_poll_at(mut sync, game_dir, true, 14u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        assert install_capture_take(out_cap).is_empty()
+
+        // 503 busy -> retried and logged once; next poll succeeds and stops retrying.
+        dev_test_poll_at(mut sync, game_dir, true, 15u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        assert install_capture_take(out_cap).contains("too many pending asset reloads")
+        dev_test_poll_at(mut sync, game_dir, true, 16u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        assert install_capture_take(out_cap).contains("\"reloaded\":true")
+        dev_test_poll_at(mut sync, game_dir, true, 17u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+        assert install_capture_take(out_cap).is_empty()
+
+        // (c) Broken-asset rejection (200 with failed[], applied:0) -> NOT retried on poll, IS retried after edit.
+        dev_mock_push_reply(
+            http_st,
+            dev_mock_reply_ok(
+                200u32,
+                "{\"ok\":false,\"reloaded\":false,\"assets_reloaded\":false,\"applied\":0,\"deleted\":0,\"failed\":[\"assets/ember/models/block/cube.json\"],\"reason\":\"invalid JSON in assets/ember/models/block/cube.json\"}",
+            ),
+        )
+        assert fs_write_text(cube, "{\"parent\":")
+        let r2: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d2: DevResourceDiff = dev_diff_resources(last_res, r2)
+        last_res = move r2
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d2, game_dir, true, 20u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        let o_bad: str = install_capture_take(out_cap)
+        assert o_bad.contains("\"failed\":[\"assets/ember/models/block/cube.json\"]")
+
+        // No retry on subsequent polls (even well past cooldown).
+        dev_test_poll_at(mut sync, game_dir, true, 21u64 * sec)
+        dev_test_poll_at(mut sync, game_dir, true, 30u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+        assert install_capture_take(out_cap).is_empty()
+
+        // Fixing the broken file retries immediately and succeeds.
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":true,\"reloaded\":true,\"ms\":2,\"applied\":1,\"deleted\":0}"))
+        assert fs_write_text(cube, "{\"parent\":\"minecraft:block/cube_all\",\"ambientocclusion\":false}")
+        let r3: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d3: DevResourceDiff = dev_diff_resources(last_res, r3)
+        last_res = move r3
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d3, game_dir, true, 31u64 * sec)
+        let reqs_fix: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert reqs_fix.len() == 1u64 && reqs_fix[0u64].body.contains("cube.json") && !reqs_fix[0u64].body.contains("cube.png")
+        assert install_capture_take(out_cap).contains("\"reloaded\":true")
+
+        // Whole-batch 413 (nothing applied): NOT retried on poll; editing one file re-sends both unapplied edits.
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(413u32, "{\"ok\":false,\"reloaded\":false,\"error\":\"payload_too_large\",\"reason\":\"asset batch exceeds 64 MiB limit\"}"))
+        assert fs_write_text(tex, "png-v3-valid-pending")
+        assert fs_write_text(cube, "{\"parent\":\"minecraft:block/cube_all\",\"v\":413}")
+        let r4: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d4: DevResourceDiff = dev_diff_resources(last_res, r4)
+        last_res = move r4
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d4, game_dir, true, 40u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        assert install_capture_take(out_cap).contains("64 MiB")
+        dev_test_poll_at(mut sync, game_dir, true, 45u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":true,\"reloaded\":true,\"ms\":3,\"applied\":2,\"deleted\":0}"))
+        assert fs_write_text(cube, "{\"parent\":\"minecraft:block/cube_all\",\"v\":41400}")
+        let r5: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d5: DevResourceDiff = dev_diff_resources(last_res, r5)
+        last_res = move r5
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d5, game_dir, true, 46u64 * sec)
+        let reqs_both: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert reqs_both.len() == 1u64
+        assert reqs_both[0u64].body.contains("cube.png") && reqs_both[0u64].body.contains("cube.json")
+        let _ = install_capture_take(out_cap)
+
+        // Mixed batch during startup: not-ready + broken asset retries once ready, then stops retrying.
+        dev_mock_push_reply(
+            http_st,
+            dev_mock_reply_ok(
+                200u32,
+                "{\"ok\":false,\"reloaded\":false,\"assets_reloaded\":false,\"applied\":1,\"deleted\":0,\"failed\":[\"assets/ember/models/block/cube.json\"],\"reason\":\"Minecraft client is not ready yet; invalid JSON in assets/ember/models/block/cube.json\"}",
+            ),
+        )
+        dev_mock_push_reply(
+            http_st,
+            dev_mock_reply_ok(
+                200u32,
+                "{\"ok\":false,\"reloaded\":false,\"assets_reloaded\":true,\"applied\":1,\"deleted\":0,\"failed\":[\"assets/ember/models/block/cube.json\"],\"reason\":\"invalid JSON in assets/ember/models/block/cube.json\"}",
+            ),
+        )
+        dev_test_write_control(game_dir, 42002u32, tok2, .Some(2002u64))
+        // New session bypasses any cooldown immediately.
+        dev_test_poll_at(mut sync, game_dir, true, 46u64 * sec + 10_000_000u64)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        assert install_capture_take(out_cap).contains("Minecraft client is not ready yet")
+        dev_test_poll_at(mut sync, game_dir, true, 47u64 * sec + 10_000_000u64)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        let o_mix: str = install_capture_take(out_cap)
+        assert o_mix.contains("\"assets_reloaded\":true") && o_mix.contains("\"failed\":[")
+        dev_test_poll_at(mut sync, game_dir, true, 49u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+
+        // (f) Token is never leaked in stdout/stderr, even on 400/401, echoed replies, transport errors, or invalid control.json.
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(400u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"echo ${tok2}\"}"))
+        assert fs_write_text(cube, "{\"parent\":\"minecraft:block/cube_all\",\"v\":900001}")
+        let r6: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d6: DevResourceDiff = dev_diff_resources(last_res, r6)
+        last_res = move r6
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d6, game_dir, true, 50u64 * sec)
+        let o_echo_j: str = install_capture_take(out_cap)
+        assert o_echo_j.contains("<redacted>")
+        dev_test_assert_no_tokens(o_echo_j, secrets)
+
+        dev_mock_push_reply(http_st, dev_mock_reply_err("cannot connect to 127.0.0.1:42002 token=${tok2}"))
+        assert fs_write_text(cube, "{\"parent\":\"minecraft:block/cube_all\",\"v\":9000022}")
+        let r7: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d7: DevResourceDiff = dev_diff_resources(last_res, r7)
+        last_res = move r7
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d7, game_dir, false, 51u64 * sec)
+        let o_echo_p: str = install_capture_take(out_cap)
+        assert o_echo_p.contains("<redacted>")
+        dev_test_assert_no_tokens(o_echo_p, secrets)
+
+        // New edit bypasses the 500 ms cooldown, and malformed control.json containing the token never leaks it.
+        assert fs_write_text(control_json_path(game_dir), "{\"port\":0,\"token\":\"${tok2}\"}")
+        assert fs_write_text(cube, "{\"parent\":\"minecraft:block/cube_all\",\"v\":90000333}")
+        let r8: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d8: DevResourceDiff = dev_diff_resources(last_res, r8)
+        last_res = move r8
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d8, game_dir, true, 51u64 * sec + 50_000_000u64)
+        let o_bad_ctl: str = install_capture_take(out_cap)
+        assert o_bad_ctl.contains("invalid control.json")
+        dev_test_assert_no_tokens(o_bad_ctl, secrets)
+        dev_test_assert_no_tokens(install_capture_take(err_cap), secrets)
+    }
+}
+
+test "issue_503_dev_assets_revert_to_base_and_deletion_on_restart" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    let http_st: std.sync.Shared<std.sync.Mutex<DevMockAssetState>> =
+        std.sync.Shared.new_mutex<DevMockAssetState>(DevMockAssetState {
+            reqs: Vec.new<DevMockAssetReq>(),
+            replies: Vec.new<DevMockAssetReply>(),
+            next_idx: 0u64,
+            probe_path: "",
+        })
+    defer { std.sync.Shared.release_mutex(move http_st) }
+
+    let sec: u64 = 1_000_000_000u64
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        InstallCaptureStdio(out_cap, err_cap),
+        DevMockAssetHttp(http_st),
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("dev-assets-503-revert")
+        let root: str = pjoin(std.sys.temp_dir(), "marrow-dev-assets-503-revert-${pid}-${nonce}")
+        let mod_dir: str = pjoin(root, "ember")
+        let game_dir: str = pjoin(root, "run")
+        defer { fs_remove_tree_quiet(root) }
+
+        let tex_dir: str = pjoin(mod_dir, "assets/ember/textures/block")
+        assert fs_mkdir_all(tex_dir)
+        assert fs_mkdir_all(game_dir)
+        let tex_a: str = pjoin(tex_dir, "ember.png")
+        let tex_b: str = pjoin(tex_dir, "glow.png")
+        assert fs_write_text(tex_a, "png-v1")
+        dev_test_write_control(game_dir, 43001u32, "tok-revert-1", .Some(3001u64))
+
+        let base_res: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let last_res: Vec<DevResourceEntry> = dev_clone_resource_entries(base_res)
+        let sync: DevAssetSync = dev_asset_sync_new(base_res)
+
+        // Add then delete a new file on S1: S1 receives add then delete; restart to S2 sends nothing.
+        assert fs_write_text(tex_b, "glow-v1")
+        let r_add: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d_add: DevResourceDiff = dev_diff_resources(last_res, r_add)
+        last_res = move r_add
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d_add, game_dir, true, 1u64 * sec)
+        let q_add: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q_add.len() == 1u64 && q_add[0u64].body.contains("\"updated\":[\"assets/ember/textures/block/glow.png\"]")
+
+        fs_remove_quiet(tex_b)
+        let r_del: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d_del: DevResourceDiff = dev_diff_resources(last_res, r_del)
+        last_res = move r_del
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d_del, game_dir, true, 2u64 * sec)
+        let q_del: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q_del.len() == 1u64 && q_del[0u64].body.contains("\"deleted\":[\"assets/ember/textures/block/glow.png\"]")
+        assert !dev_asset_sync_needs_poll(sync)
+        let _ = install_capture_take(out_cap)
+
+        dev_test_write_control(game_dir, 43002u32, "tok-revert-2", .Some(3002u64))
+        dev_test_poll_at(mut sync, game_dir, true, 3u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+        assert install_capture_take(out_cap).is_empty()
+
+        // Modify baseline entry snapshot on S2, then revert snapshot back to base_res while S2 returns 503:
+        // S2 stays pending (needs_poll true) and receives the revert on the next poll; S3 gets nothing.
+        let mod_snap: Vec<DevResourceEntry> = [DevResourceEntry {
+            rel: base_res[0u64].rel.clone(),
+            src_path: base_res[0u64].src_path.clone(),
+            len: base_res[0u64].len,
+            mtime_ns: base_res[0u64].mtime_ns + 1000u64,
+        }]
+        let d_mod: DevResourceDiff = dev_diff_resources(last_res, mod_snap)
+        last_res = dev_clone_resource_entries(mod_snap)
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d_mod, game_dir, true, 4u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(503u32, "{\"ok\":false,\"reloaded\":false,\"error\":\"asset_reload_busy\",\"reason\":\"busy\"}"))
+        let d_rev: DevResourceDiff = dev_diff_resources(last_res, base_res)
+        last_res = dev_clone_resource_entries(base_res)
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d_rev, game_dir, true, 5u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        assert dev_asset_sync_needs_poll(sync)
+
+        dev_test_poll_at(mut sync, game_dir, true, 6u64 * sec)
+        let q_rev: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q_rev.len() == 1u64 && q_rev[0u64].body.contains("ember.png")
+        assert !dev_asset_sync_needs_poll(sync)
+        let _ = install_capture_take(out_cap)
+
+        // If S2 restarts to S3 while a revert to base_res was pending on S2, S3 receives nothing.
+        let d_mod2: DevResourceDiff = dev_diff_resources(last_res, mod_snap)
+        last_res = dev_clone_resource_entries(mod_snap)
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d_mod2, game_dir, true, 7u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(503u32, "{\"ok\":false,\"reloaded\":false,\"error\":\"asset_reload_busy\",\"reason\":\"busy\"}"))
+        let d_rev2: DevResourceDiff = dev_diff_resources(last_res, base_res)
+        last_res = dev_clone_resource_entries(base_res)
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d_rev2, game_dir, true, 8u64 * sec)
+        assert dev_mock_take_reqs(http_st).len() == 1u64
+        let _ = install_capture_take(out_cap)
+
+        dev_test_write_control(game_dir, 43003u32, "tok-revert-3", .Some(3003u64))
+        dev_test_poll_at(mut sync, game_dir, true, 9u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+        assert install_capture_take(out_cap).is_empty()
+        assert !dev_asset_sync_needs_poll(sync)
+
+        // Deleting a baseline asset while closed is sent to the next started game and replayed on restart.
+        fs_remove_quiet(control_json_path(game_dir))
+        fs_remove_quiet(tex_a)
+        let r_rm: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d_rm: DevResourceDiff = dev_diff_resources(last_res, r_rm)
+        last_res = move r_rm
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d_rm, game_dir, true, 10u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+        let _ = install_capture_take(out_cap)
+
+        dev_test_write_control(game_dir, 43004u32, "tok-revert-4", .Some(3004u64))
+        dev_test_poll_at(mut sync, game_dir, true, 11u64 * sec)
+        let q_rm1: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q_rm1.len() == 1u64 && q_rm1[0u64].body.contains("\"deleted\":[\"assets/ember/textures/block/ember.png\"]")
+        assert q_rm1[0u64].body.contains("\"updated\":[]")
+
+        dev_test_write_control(game_dir, 43005u32, "tok-revert-5", .Some(3005u64))
+        dev_test_poll_at(mut sync, game_dir, true, 12u64 * sec)
+        let q_rm2: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q_rm2.len() == 1u64 && q_rm2[0u64].body.contains("\"deleted\":[\"assets/ember/textures/block/ember.png\"]")
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+    }
+}
