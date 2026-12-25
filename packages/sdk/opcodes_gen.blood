@@ -51,6 +51,14 @@ pub const OP_CORE_JOB_STATS: u32 = 0x0016u32
 pub const OP_CORE_TERRAIN_PREVIEW_CONFIG: u32 = 0x0017u32
 /// Generated SDK vtable opcode for `OP_CORE_EVENT_HIT`.
 pub const OP_CORE_EVENT_HIT: u32 = 0x0018u32
+/// Generated SDK vtable opcode for `OP_CORE_SERVICE_EXISTS`.
+pub const OP_CORE_SERVICE_EXISTS: u32 = 0x0019u32
+/// Generated SDK vtable opcode for `OP_CORE_SERVICE_CALL`.
+pub const OP_CORE_SERVICE_CALL: u32 = 0x001Au32
+/// Generated SDK vtable opcode for `OP_CORE_SERVICE_SUBSCRIBE`.
+pub const OP_CORE_SERVICE_SUBSCRIBE: u32 = 0x001Bu32
+/// Generated SDK vtable opcode for `OP_CORE_SERVICE_EMIT`.
+pub const OP_CORE_SERVICE_EMIT: u32 = 0x001Cu32
 /// Generated SDK vtable opcode for `OP_INPUT_KEY_DOWN`.
 pub const OP_INPUT_KEY_DOWN: u32 = 0x0101u32
 /// Generated SDK vtable opcode for `OP_INPUT_MOUSE_POS`.
@@ -799,6 +807,12 @@ pub const OP_DATA_TAG_IDS: u32 = 0x0A07u32
 pub const OP_DATA_TAG_NAME: u32 = 0x0A08u32
 /// Generated SDK vtable opcode for `OP_DATA_ENTRY_TAGS`.
 pub const OP_DATA_ENTRY_TAGS: u32 = 0x0A09u32
+/// Generated SDK vtable opcode for `OP_DATA_REVISION`.
+pub const OP_DATA_REVISION: u32 = 0x0A0Au32
+/// Generated SDK vtable opcode for `OP_DATA_LIST_RESOURCES`.
+pub const OP_DATA_LIST_RESOURCES: u32 = 0x0A0Bu32
+/// Generated SDK vtable opcode for `OP_DATA_READ_RESOURCE`.
+pub const OP_DATA_READ_RESOURCE: u32 = 0x0A0Cu32
 /// Generated SDK vtable opcode for `OP_INPUT_WRITE_ACTION_SET_HELD`.
 pub const OP_INPUT_WRITE_ACTION_SET_HELD: u32 = 0x0B01u32
 /// Generated SDK vtable opcode for `OP_INPUT_WRITE_ACTION_CLICK`.
@@ -891,17 +905,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 440u32
+pub const SDK_OP_COUNT: u32 = 447u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xC445AA1F434E8AB4u64
+pub const SDK_SCHEMA_HASH: u64 = 0x7238320CC1B8F9C1u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[24,25,3,18,4,98,45,98,69,5,9,13,8,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[28,25,3,18,4,98,45,98,69,5,12,13,8,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x7238320CC1B8F9C1u64 => true,
         0xC445AA1F434E8AB4u64 => true,
         0xE61D73AF460AEFEBu64 => true,
         0x0FDF12AB58B9DC26u64 => true,
@@ -971,7 +986,7 @@ pub fn op_local_index(op: u32) -> u32 {
 /// Returns the number of contiguous `1..=count` opcodes for `svc_id`, or `0` if unknown.
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
-        0u32 => 24u32,
+        0u32 => 28u32,
         1u32 => 25u32,
         2u32 => 3u32,
         3u32 => 18u32,
@@ -981,7 +996,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         7u32 => 98u32,
         8u32 => 69u32,
         9u32 => 5u32,
-        10u32 => 9u32,
+        10u32 => 12u32,
         11u32 => 13u32,
         12u32 => 8u32,
         13u32 => 6u32,

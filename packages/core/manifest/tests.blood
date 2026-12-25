@@ -2469,13 +2469,13 @@ test "EntityEvent extended hook parses, requires WorldWrite, round-trips, and wi
     assert ext_hook_required_caps(2u32) == CAP_WORLD_WRITE
     assert !has_unknown_ext_hooks(EXT_HOOK_ENTITY_EVENT)
     assert !has_unknown_ext_hooks(EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN)
-    assert has_unknown_ext_hooks(1u64 << 3u64)
+    assert has_unknown_ext_hooks(1u64 << 4u64)
     assert (ext_hook_allowed_svc_mask(EXT_HOOK_ENTITY_EVENT) & SVC_BIT_WORLD_WRITE) != 0u64
     assert (ext_hook_allowed_svc_mask(EXT_HOOK_ENTITY_EVENT) & SVC_BIT_UI) == 0u64
     assert unwired_host_ext_hooks(EXT_HOOK_ENTITY_EVENT, wire.MC_26_4_1) == 0u64
     assert unwired_host_ext_hooks(EXT_HOOK_ENTITY_EVENT, wire.MC_1_21_1) == EXT_HOOK_ENTITY_EVENT
     assert format_hooks_all(HOOK_SERVER_TICK, EXT_HOOK_ENTITY_EVENT) == "[.ServerTick, .EntityEvent]"
-    assert format_hooks_all(0u64, 1u64 << 3u64) == "[]"
+    assert format_hooks_all(0u64, 1u64 << 4u64) == "[]"
 
     let m: ModManifest = parse_manifest(
         "Mod { id: \"mobs\", version: \"1.0.0\", side: .Server, caps: [.WorldWrite, .Hud], hooks: [.EntityEvent] }",
@@ -2830,7 +2830,7 @@ test "PlayerDeath and PlayerRespawn parse, round-trip, gate .WorldRead, and wire
     assert ext_hook_from_name(".PlayerRespawn") == .Some(EXT_HOOK_PLAYER_RESPAWN)
     assert ext_hook_from_name("Nope") is .None
     assert !has_unknown_ext_hooks(EXT_HOOK_VALID_MASK)
-    assert has_unknown_ext_hooks(1u64 << 3u64)
+    assert has_unknown_ext_hooks(1u64 << 4u64)
     assert has_unknown_hooks(1u64 << HOOK_COUNT.to_u64())
 
     let graves: ModManifest = parse_manifest(
@@ -2974,4 +2974,25 @@ test "AudioTick parses, round-trips, scopes services, and wires BMOD_OP_AUDIO_TI
     // Plain mod omits op 11 and audio-tick dispatcher.
     let plain_fused: str = emit_fused_bmod_shim("fp", "fp", [quiet], [0u32], ["quiet"])
     assert !plain_fused.contains("bmod_dispatch_audio_tick")
+}
+
+test "has_services and EntityTrack parse, round-trip, and wire BMOD_OP_SERVICE_CALL and MET1" {
+    let src: str = "Mod { id: \"accessories\", version: \"0.1.0\", caps: [.WorldRead, .WorldWrite], hooks: [.EntityTrack], provides: [\"accessories.api.v1\"], has_services: true }"
+    let m: ModManifest = parse_manifest(src)?
+    assert m.has_services
+    assert (m.ext_hooks_mask & EXT_HOOK_ENTITY_TRACK) != 0u64
+    let rt_src: str = format_manifest(m)
+    assert rt_src.contains("has_services: true")
+    assert rt_src.contains(".EntityTrack")
+    let m2: ModManifest = parse_manifest(rt_src)?
+    assert m2.has_services && m2.ext_hooks_mask == m.ext_hooks_mask
+
+    let fused: str = emit_fused_bmod_shim("fp", "fp", [m], [0u32], ["accessories"])
+    assert fused.contains("pub const BMOD_OP_SERVICE_CALL: u64 = 12u64")
+    assert fused.contains("0u64 => BMOD_SLOT_FEAT_EXT_HOOKS | BMOD_SLOT_FEAT_HAS_SERVICES,")
+    assert fused.contains("else if a0 == 6u64 { (BMOD_SERVICE_LIST_TAG | bmod_slot_service_count(a1)).to_i64() }")
+    assert fused.contains("12u64 => provide { BmodC } { bmod_run_service_call(a0, a1) },")
+    assert fused.contains("accessories.on_service_call(caller_slot, caller_caps, service_hash, svc_op, req_vec.view_of())")
+    assert fused.contains("marrow.decode_entity_track_event(raw)")
+    assert fused.contains("accessories.on_entity_track(ev)")
 }

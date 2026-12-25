@@ -489,7 +489,7 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
             other => return .Err("${manifest_path}: ${manifest.format_solve_error(other)}"),
         },
     }
-    if (m.hooks_mask == 0u64 && m.ext_hooks_mask == 0u64 && !m.audio_tick && !m.has_jobs && !m.terrain_preview) || !fs_exists(pjoin(mod_dir, "package.blood")) {
+    if (m.hooks_mask == 0u64 && m.ext_hooks_mask == 0u64 && !m.audio_tick && !m.has_jobs && !m.terrain_preview && !m.has_services) || !fs_exists(pjoin(mod_dir, "package.blood")) {
         return .Ok(())
     }
     let sigs: Vec<HookFnSig> = scan_mod_hook_sigs(mod_dir)
@@ -658,6 +658,39 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
                     let svc: str = sigs[sidx].needs_svcs[ni]
                     if svc != "marrow.JobCtx" {
                         return .Err("${file_ref}:${line}: 'on_terrain_preview' needs '${svc}', which is not available on terrain-preview worker threads (only 'marrow.JobCtx' is provided)")
+                    }
+                    ni += 1u64
+                }
+            },
+        }
+    }
+    if m.has_services {
+        match mpf_find_hook_sig(sigs, "on_service_call") {
+            .None => {
+                return .Err("${manifest_path}: mod '${m.id}' sets 'has_services: true' but defines no 'pub fn on_service_call(caller_slot: u32, caller_caps: u64, service_hash: u64, op: u16, req: [u8]) -> Vec<u8>' in ${mod_dir}")
+            },
+            .Some(sidx) => {
+                let file_ref: str = mpf_display_path(mod_dir, sigs[sidx].rel_path)
+                let line: u64 = sigs[sidx].line
+                if sigs[sidx].param_count != 5u32 {
+                    return .Err("${file_ref}:${line}: 'on_service_call' must take 5 arguments: (caller_slot: u32, caller_caps: u64, service_hash: u64, op: u16, req: [u8]) -> Vec<u8>")
+                }
+                let ni: u64 = 0u64
+                while ni < sigs[sidx].needs_svcs.len() {
+                    let svc: str = sigs[sidx].needs_svcs[ni]
+                    if manifest.legacy_service_replacement_hint(svc) is .Some(hint) {
+                        return .Err("${file_ref}:${line}: 'on_service_call' uses legacy service '${svc}'; ${hint}")
+                    }
+                    match manifest.svc_bit_from_name(svc) {
+                        .Some(sbit) => {
+                            if (granted & sbit) == 0u64 {
+                                let cap_hint: str = manifest.svc_required_caps_hint(sbit)
+                                return .Err("${file_ref}:${line}: 'on_service_call' uses '${svc}', but mod '${m.id}' does not grant it; add ${cap_hint} to caps in ${manifest_path}")
+                            }
+                        },
+                        .None => {
+                            return .Err("${file_ref}:${line}: 'on_service_call' needs '${svc}', which Marrow does not provide to mod service handlers")
+                        },
                     }
                     ni += 1u64
                 }

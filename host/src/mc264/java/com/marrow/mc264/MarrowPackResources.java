@@ -42,10 +42,16 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
     private static final String WG_CONFIGURED_PFX = "worldgen/configured_feature/";
 
     private final VirtualPackV2 vpack;
+    private final int dataLayer;
 
     public MarrowPackResources(PackLocationInfo location, VirtualPackV2 vpack) {
+        this(location, vpack, 0);
+    }
+
+    public MarrowPackResources(PackLocationInfo location, VirtualPackV2 vpack, int dataLayer) {
         super(Objects.requireNonNull(location, "location"));
         this.vpack = Objects.requireNonNull(vpack, "vpack");
+        this.dataLayer = Math.max(0, dataLayer);
     }
 
     @Override
@@ -69,6 +75,13 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
         }
         boolean serverData = type == PackType.SERVER_DATA;
         String path = id.getPath();
+        if (dataLayer > 0) {
+            if (!serverData) {
+                return null;
+            }
+            byte[] layered = vpack.getExtraDataLayerResource(dataLayer, id.getNamespace(), path);
+            return layered != null ? () -> new ByteArrayInputStream(layered) : null;
+        }
         byte[] data = vpack.getResource(serverData, id.getNamespace(), path);
         if (data == null && serverData && path.startsWith(WG_FEATURE_PFX)) {
             byte[] legacy = vpack.getResource(true, id.getNamespace(), WG_CONFIGURED_PFX + path.substring(WG_FEATURE_PFX.length()));
@@ -89,6 +102,22 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
             return;
         }
         boolean serverData = type == PackType.SERVER_DATA;
+        if (dataLayer > 0) {
+            if (!serverData) {
+                return;
+            }
+            for (String path : vpack.listExtraDataLayerPaths(dataLayer, namespace, prefix)) {
+                Identifier id = Identifier.tryBuild(namespace, path);
+                if (id == null) {
+                    continue;
+                }
+                byte[] layered = vpack.getExtraDataLayerResource(dataLayer, namespace, path);
+                if (layered != null) {
+                    out.accept(id, () -> new ByteArrayInputStream(layered));
+                }
+            }
+            return;
+        }
         boolean mapWg = serverData && (WG_FEATURE_DIR.equals(prefix)
             || prefix.startsWith(WG_FEATURE_PFX)
             || "worldgen".equals(prefix)
@@ -136,6 +165,9 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
     public Set<String> getNamespaces(PackType type) {
         if (type == null) {
             return Set.of();
+        }
+        if (dataLayer > 0) {
+            return type == PackType.SERVER_DATA ? vpack.getExtraDataLayerNamespaces(dataLayer) : Set.of();
         }
         return vpack.getNamespaces(type == PackType.SERVER_DATA);
     }
@@ -225,7 +257,18 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
 
                 @Override
                 public Stream<PackResources> openResources(PackLocationInfo info, Pack.Metadata meta) {
-                    return Stream.of(new MarrowPackResources(info, vpack));
+                    int extra = type == PackType.SERVER_DATA ? vpack.extraDataLayerCount() : 0;
+                    if (extra <= 0) {
+                        return Stream.of(new MarrowPackResources(info, vpack));
+                    }
+                    Stream.Builder<PackResources> sb = Stream.builder();
+                    sb.add(new MarrowPackResources(info, vpack, 0));
+                    for (int layer = 1; layer <= extra; layer++) {
+                        if (!vpack.getExtraDataLayerNamespaces(layer).isEmpty()) {
+                            sb.add(new MarrowPackResources(info, vpack, layer));
+                        }
+                    }
+                    return sb.build();
                 }
             };
             PackSelectionConfig cfg = new PackSelectionConfig(true, Pack.Position.TOP, false);

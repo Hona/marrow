@@ -26,7 +26,7 @@ Kit {
     version: "0.2.0"
     license: "MIT"
     authors: ["Your Name"]
-    provides: ["ui.forge-theme@1"]
+    provides: ["ui.forge-theme.v1"]
     exports: ["ember_kit.panel", "ember_kit.gauge"]
     deps: []
 }

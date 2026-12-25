@@ -1548,6 +1548,134 @@ public final class McntDefs {
         return out;
     }
 
+    /** {@code MCNT} table directory index 11: {@code DimensionDef} (reserved {@code +12} holds {@code MGRL} offset). */
+    public static final int TBL_DIMENSION = 11;
+    /** {@code MCNT} header flag indicating an optional trailing {@code MGRL} custom game-rule table. */
+    public static final int MCNT_FLAG_GAME_RULES = 1 << 11;
+    /** Little-endian {@code "MGRL"} magic word ({@code 0x4C52474D}). */
+    public static final int MGRL_MAGIC = 0x4C52474D;
+    /** {@code MGRL} format version ({@code 1}). */
+    public static final int MGRL_VERSION = 1;
+    /** Fixed {@code MGRL} header size in bytes ({@code 16}). */
+    public static final int MGRL_HEADER_BYTES = 16;
+    /** Fixed {@code MGRL} record stride in bytes ({@code 32}). */
+    public static final int STRIDE_GAME_RULE = 32;
+    /** Maximum custom game rules allowed in one {@code MGRL} table ({@code 4096}). */
+    public static final int GAME_RULE_MAX_COUNT = 4096;
+    /** Byte offset of the {@code MGRL} extension offset field inside {@code MCNT} ({@code 0x0FC}). */
+    public static final int MCNT_MGRL_DIR_EXT_OFF =
+        ItemDef88.MCNT_HEADER_BYTES + TBL_DIMENSION * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
+    /** {@link GameRuleDef#kind()}: boolean game rule. */
+    public static final int GAME_RULE_KIND_BOOL = 1;
+    /** {@link GameRuleDef#kind()}: signed 32-bit integer game rule. */
+    public static final int GAME_RULE_KIND_INT = 2;
+    /** {@link GameRuleDef#category()} values matching {@code GameRuleCategory}. */
+    public static final int GAME_RULE_CAT_PLAYER = 0;
+    public static final int GAME_RULE_CAT_MOBS = 1;
+    public static final int GAME_RULE_CAT_SPAWNING = 2;
+    public static final int GAME_RULE_CAT_DROPS = 3;
+    public static final int GAME_RULE_CAT_UPDATES = 4;
+    public static final int GAME_RULE_CAT_CHAT = 5;
+    public static final int GAME_RULE_CAT_MISC = 6;
+    public static final int GAME_RULE_CAT_MAX = 6;
+
+    /** Decoded 32-byte {@code MGRL} custom {@code BuiltInRegistries.GAME_RULE} definition. */
+    public record GameRuleDef(String id, long idHash, int kind, int category, int defaultValue, int minValue, int maxValue) {}
+
+    /** Parses the optional trailing {@code MGRL} custom game-rule table from an {@code MCNT} v1 image. */
+    public static GameRuleDef[] parseGameRules(byte[] mcnt) {
+        if (mcnt == null || mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
+            throw new IllegalArgumentException("MCNT truncated for MGRL");
+        }
+        if (Xxh64.le32(mcnt, 0) != ItemDef88.MCNT_MAGIC) {
+            throw new IllegalArgumentException("bad MCNT magic");
+        }
+        int hdrFlags = Xxh64.le32(mcnt, 8);
+        if ((hdrFlags & MCNT_FLAG_GAME_RULES) == 0) {
+            return new GameRuleDef[0];
+        }
+        long total = le64(mcnt, 16);
+        if (total < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || total > mcnt.length) {
+            throw new IllegalArgumentException("MCNT total_bytes out of bounds");
+        }
+        long poolOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, 24));
+        long poolLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, 28));
+        boolean poolOk = poolLen == 0L
+            ? (poolOff == 0L || (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total))
+            : (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total && poolLen <= total - poolOff);
+        if (!poolOk) {
+            throw new IllegalArgumentException("MCNT string pool out of bounds");
+        }
+        long maxEnd = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        if (poolLen > 0L && poolOff + poolLen > maxEnd) {
+            maxEnd = poolOff + poolLen;
+        }
+        for (int t = 0; t < ItemDef88.MCNT_TABLE_COUNT; t++) {
+            int db = ItemDef88.MCNT_HEADER_BYTES + t * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+            long tOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, db));
+            long tCnt = Integer.toUnsignedLong(Xxh64.le32(mcnt, db + 4));
+            long tStr = Integer.toUnsignedLong(Xxh64.le32(mcnt, db + 8));
+            if (tCnt > 0L && tStr > 0L && tOff <= total && tCnt <= (total - tOff) / tStr) {
+                long end = tOff + tCnt * tStr;
+                if (end > maxEnd) {
+                    maxEnd = end;
+                }
+            }
+        }
+        long extOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, MCNT_MGRL_DIR_EXT_OFF));
+        if (extOff < maxEnd || (extOff & 7L) != 0L || extOff > total || MGRL_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("MGRL table offset out of bounds or unaligned: " + extOff);
+        }
+        int eo = (int) extOff;
+        if (Xxh64.le32(mcnt, eo) != MGRL_MAGIC) {
+            throw new IllegalArgumentException("bad MGRL magic");
+        }
+        long entryCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 4));
+        int stride = Xxh64.le32(mcnt, eo + 8);
+        int version = Xxh64.le32(mcnt, eo + 12);
+        if (stride != STRIDE_GAME_RULE) {
+            throw new IllegalArgumentException("bad MGRL stride: " + stride);
+        }
+        if (version != MGRL_VERSION) {
+            throw new IllegalArgumentException("unsupported MGRL version: " + version);
+        }
+        long rem = total - extOff - MGRL_HEADER_BYTES;
+        if (entryCount > GAME_RULE_MAX_COUNT || entryCount > rem / STRIDE_GAME_RULE) {
+            throw new IllegalArgumentException("MGRL entry count out of bounds: " + entryCount);
+        }
+        int cnt = (int) entryCount;
+        GameRuleDef[] out = new GameRuleDef[cnt];
+        long prevHash = 0L;
+        int entriesOff = eo + MGRL_HEADER_BYTES;
+        for (int i = 0; i < cnt; i++) {
+            int at = entriesOff + i * STRIDE_GAME_RULE;
+            long h = le64(mcnt, at);
+            if (i > 0 && Long.compareUnsigned(h, prevHash) <= 0) {
+                throw new IllegalArgumentException("MGRL id_hash unsorted or duplicate at index " + i);
+            }
+            int nOff = le32(mcnt, at + 8);
+            int nLen = le32(mcnt, at + 12);
+            if (nLen <= 0) {
+                throw new IllegalArgumentException("MGRL empty game rule ID at index " + i);
+            }
+            int kind = mcnt[at + 16] & 0xFF;
+            int cat = mcnt[at + 17] & 0xFF;
+            int flags = (mcnt[at + 18] & 0xFF) | ((mcnt[at + 19] & 0xFF) << 8);
+            int defVal = le32(mcnt, at + 20);
+            int minVal = le32(mcnt, at + 24);
+            int maxVal = le32(mcnt, at + 28);
+            boolean ok = cat <= GAME_RULE_CAT_MAX && flags == 0
+                && ((kind == GAME_RULE_KIND_BOOL && (defVal == 0 || defVal == 1) && minVal == 0 && maxVal == 1)
+                    || (kind == GAME_RULE_KIND_INT && minVal <= maxVal && defVal >= minVal && defVal <= maxVal));
+            if (!ok) {
+                throw new IllegalArgumentException("MGRL invalid rule fields at index " + i);
+            }
+            String id = readUtf8Checked(mcnt, (int) poolOff, (int) poolLen, nOff, nLen);
+            out[i] = new GameRuleDef(id, h, kind, cat, defVal, minVal, maxVal);
+            prevHash = h;
+        }
+        return out;
+    }
     /** Tool kind bitmask values matching {@code packages/game/content/defs.blood}. */
     public static final int TOOL_PICKAXE = 1 << 0;
     public static final int TOOL_AXE = 1 << 1;

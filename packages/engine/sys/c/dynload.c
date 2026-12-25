@@ -935,6 +935,12 @@ static int64_t msys_dyn_invoke_entry(
         if (trapped_out) *trapped_out = 1;
         const char *msg = mod->last_trap_msg ? mod->last_trap_msg() : NULL;
         msys_write_trap(trap_out, trap_len, msg);
+        /* Nested call into the same fused module (e.g. cross-mod BMOD_OP_SERVICE_CALL):
+         * run a trivial ABI_VER query to reset the module's per-thread last_trap flag
+         * so the outer caller slot is not falsely blamed for the callee's trap. */
+        if (!is_outermost && op != BMOD_OP_ABI_VER) {
+            (void)mod->entry(BMOD_OP_ABI_VER, 0u, 0u);
+        }
     }
 
     if (did_enter && mod->thread_leave) {

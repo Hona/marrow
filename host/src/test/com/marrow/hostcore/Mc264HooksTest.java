@@ -6486,14 +6486,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 51, "expected 51 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 108,
-            "expected 108 base client target classes when agent=false, got "
+        check(serverTargets.size() == 52, "expected 52 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 109,
+            "expected 109 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 109,
-            "expected 109 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 110,
+            "expected 110 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 110, "expected 110 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 111, "expected 111 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -6596,6 +6596,7 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_ENTITY_TYPE,
             Mc264Hooks.CLS_SERVER_PLAYER,
             Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE,
+            Mc264Hooks.CLS_SERVER_ENTITY,
             Mc264Hooks.CLS_ENTITY_STORAGE,
             Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS,
             Mc264Hooks.CLS_ORE_FEATURE,
@@ -6870,6 +6871,16 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.TAIL_FILTER_RETURN
                 && hook.targetName().equals("onPlayerRespawn")),
             "server hooks PlayerList.respawn tailFilterReturn with onPlayerRespawn");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_ENTITY, true).stream().anyMatch(hook ->
+            hook.methodName().equals("addPairing")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetName().equals("onEntityTrackStart")),
+            "server hooks ServerEntity.addPairing tail with onEntityTrackStart");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_ENTITY, true).stream().anyMatch(hook ->
+            hook.methodName().equals("removePairing")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetName().equals("onEntityTrackStop")),
+            "server hooks ServerEntity.removePairing tail with onEntityTrackStop");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER, true).stream().anyMatch(hook ->
             hook.methodName().equals("stopServer")
                 && hook.point() == ClassFileHooker.Point.HEAD

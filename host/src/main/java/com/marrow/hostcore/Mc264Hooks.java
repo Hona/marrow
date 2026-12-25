@@ -140,6 +140,7 @@ public final class Mc264Hooks {
     public static final String CLS_SERVER_PLAYER_GAME_MODE = "net/minecraft/server/level/ServerPlayerGameMode";
     public static final String CLS_MULTI_PLAYER_GAME_MODE = "net/minecraft/client/multiplayer/MultiPlayerGameMode";
     public static final String CLS_LOOT_TABLE = "net/minecraft/world/level/storage/loot/LootTable";
+    public static final String CLS_SERVER_ENTITY = "net/minecraft/server/level/ServerEntity";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
     public static final String CLS_SUGGESTION_BOX = "net/minecraft/commands/SuggestionBox";
     public static final String CLS_ENTITY = "net/minecraft/world/entity/Entity";
@@ -628,6 +629,24 @@ public final class Mc264Hooks {
                 InvokeMatch.first(CLS_ENTITY_TYPE, "canSerialize", "()Z"),
                 ADAPTER, "canEntityAcceptServerRider",
                 "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/entity/Entity;)Z",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_SERVER_ENTITY, List.of(
+            Hook.tail(
+                "addPairing",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V",
+                ADAPTER, "onEntityTrackStart",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/server/level/ServerPlayer;)V",
+                Arg.field(CLS_SERVER_ENTITY, "level", "Lnet/minecraft/server/level/ServerLevel;"),
+                Arg.field(CLS_SERVER_ENTITY, "entity", "Lnet/minecraft/world/entity/Entity;"),
+                Arg.aload(1)),
+            Hook.tail(
+                "removePairing",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V",
+                ADAPTER, "onEntityTrackStop",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/server/level/ServerPlayer;)V",
+                Arg.field(CLS_SERVER_ENTITY, "level", "Lnet/minecraft/server/level/ServerLevel;"),
+                Arg.field(CLS_SERVER_ENTITY, "entity", "Lnet/minecraft/world/entity/Entity;"),
                 Arg.aload(1))
         )),
         Map.entry(CLS_SERVER_PLAYER, List.of(

@@ -1,0 +1,284 @@
+namespace content
+
+// Optional trailing `MGRL` v1 custom `GameRule` table inside `MCNT` v1.
+// Stored at the 8-byte-aligned offset written to `TBL_DIMENSION` directory entry `+12`
+// when `CONTENT_FLAG_GAME_RULES` (`1 << 11`) is set.
+
+/// Byte offset of the `MGRL` extension offset field inside `MCNT` (`TBL_DIMENSION` dir `+12`, `0x0FC`).
+priv const MCNT_MGRL_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_DIMENSION * MCNT_DIR_ENTRY_BYTES + 12u64
+
+/// `GameRuleDef.kind`: boolean game rule (`GameRuleType.BOOL`, `default_val` is `0` or `1`).
+pub const GAME_RULE_KIND_BOOL: u8 = 1u8
+/// `GameRuleDef.kind`: signed 32-bit integer game rule (`GameRuleType.INT`, `min_val <= default_val <= max_val`).
+pub const GAME_RULE_KIND_INT: u8 = 2u8
+
+/// `GameRuleDef.category`: `GameRuleCategory.PLAYER`.
+pub const GAME_RULE_CAT_PLAYER: u8 = 0u8
+/// `GameRuleDef.category`: `GameRuleCategory.MOBS`.
+pub const GAME_RULE_CAT_MOBS: u8 = 1u8
+/// `GameRuleDef.category`: `GameRuleCategory.SPAWNING`.
+pub const GAME_RULE_CAT_SPAWNING: u8 = 2u8
+/// `GameRuleDef.category`: `GameRuleCategory.DROPS`.
+pub const GAME_RULE_CAT_DROPS: u8 = 3u8
+/// `GameRuleDef.category`: `GameRuleCategory.UPDATES`.
+pub const GAME_RULE_CAT_UPDATES: u8 = 4u8
+/// `GameRuleDef.category`: `GameRuleCategory.CHAT`.
+pub const GAME_RULE_CAT_CHAT: u8 = 5u8
+/// `GameRuleDef.category`: `GameRuleCategory.MISC`.
+pub const GAME_RULE_CAT_MISC: u8 = 6u8
+/// Highest valid `GameRuleDef.category` value.
+pub const GAME_RULE_CAT_MAX: u8 = 6u8
+
+/// Declarative definition for a custom `BuiltInRegistries.GAME_RULE` entry stored in `MGRL` v1 (`32` bytes).
+@derive(Copy, Eq)
+pub struct GameRuleDef {
+    /// `xxh64("ns:path", 0)` lookup key.
+    pub id_hash: u64
+    /// Byte offset of UTF-8 `"ns:path"` inside the string pool.
+    pub name_off: u32
+    /// Byte length of UTF-8 `"ns:path"` inside the string pool.
+    pub name_len: u32
+    /// Value kind (`GAME_RULE_KIND_BOOL` or `GAME_RULE_KIND_INT`).
+    pub kind: u8
+    /// Vanilla display category (`GAME_RULE_CAT_*`).
+    pub category: u8
+    /// Reserved flags (must be `0`).
+    pub flags: u16
+    /// Default value (`0` or `1` for bool; within `[min_val, max_val]` for int).
+    pub default_val: i32
+    /// Inclusive minimum value (`0` for bool).
+    pub min_val: i32
+    /// Inclusive maximum value (`1` for bool).
+    pub max_val: i32
+}
+
+@derive(Copy)
+priv struct GameRuleEntry {
+    pub seq: u64
+    pub def: GameRuleDef
+}
+
+@budget(max_heap_allocs: 0)
+priv fn game_rule_def_valid(kind: u8, category: u8, flags: u16, default_val: i32, min_val: i32, max_val: i32) -> bool {
+    if category > GAME_RULE_CAT_MAX || flags != 0u16 {
+        return false
+    }
+    if kind == GAME_RULE_KIND_BOOL {
+        return (default_val == 0i32 || default_val == 1i32) && min_val == 0i32 && max_val == 1i32
+    }
+    if kind == GAME_RULE_KIND_INT {
+        return min_val <= max_val && default_val >= min_val && default_val <= max_val
+    }
+    false
+}
+
+/// Adds a custom boolean game rule (`BuiltInRegistries.GAME_RULE`) keyed by `id_hash(ns, path)`.
+/// Stored in the optional trailing `MGRL` table; invalid categories fail `finish_checked` with `.MalformedPacket`.
+pub fn ContentPackBuilder.add_game_rule_bool(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    category: u8,
+    default_val: bool,
+) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: GameRuleDef = GameRuleDef {
+        id_hash: id_hash(ns, path),
+        name_off: sid,
+        name_len: 0u32,
+        kind: GAME_RULE_KIND_BOOL,
+        category: category,
+        flags: 0u16,
+        default_val: if default_val { 1i32 } else { 0i32 },
+        min_val: 0i32,
+        max_val: 1i32,
+    }
+    b.game_rules.push(GameRuleEntry { seq: b.game_rules.len(), def: d })
+}
+
+/// Adds a custom bounded integer game rule (`BuiltInRegistries.GAME_RULE`) keyed by `id_hash(ns, path)`.
+/// Stored in the optional trailing `MGRL` table; invalid categories or bounds fail `finish_checked` with `.MalformedPacket`.
+pub fn ContentPackBuilder.add_game_rule_int(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    category: u8,
+    default_val: i32,
+    min_val: i32,
+    max_val: i32,
+) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: GameRuleDef = GameRuleDef {
+        id_hash: id_hash(ns, path),
+        name_off: sid,
+        name_len: 0u32,
+        kind: GAME_RULE_KIND_INT,
+        category: category,
+        flags: 0u16,
+        default_val: default_val,
+        min_val: min_val,
+        max_val: max_val,
+    }
+    b.game_rules.push(GameRuleEntry { seq: b.game_rules.len(), def: d })
+}
+
+priv fn append_mgrl_table(
+    mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    mut out: std.bytes.Bytes,
+) -> Result<u32, ContentError> {
+    let n: u64 = b.game_rules.len()
+    if n == 0u64 {
+        return .Ok(0u32)
+    }
+    if n > GAME_RULE_MAX_COUNT {
+        return .Err(.TableOutOfBounds)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let d: GameRuleDef = b.game_rules[i].def
+        if !game_rule_def_valid(d.kind, d.category, d.flags, d.default_val, d.min_val, d.max_val) {
+            return .Err(.MalformedPacket)
+        }
+        let sp: StrSpan = resolve_span(spans, d.name_off)
+        if sp.len == 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        b.game_rules[i].def.name_off = sp.off
+        b.game_rules[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.game_rules.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: GameRuleEntry, c: GameRuleEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    let uniq: Vec<GameRuleDef> = Vec.with_capacity<GameRuleDef>(n)
+    i = 0u64
+    while i < n {
+        let d: GameRuleDef = b.game_rules[i].def
+        if uniq.len() == 0u64 || uniq[uniq.len() - 1u64].id_hash != d.id_hash {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    if out.len() > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let off: u32 = out.len().to_u32()
+    out.push_u32_le(GAME_RULE_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_GAME_RULE)
+    out.push_u32_le(GAME_RULE_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: GameRuleDef = uniq[i]
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_byte(d.kind)
+        out.push_byte(d.category)
+        out.push_u16_le(0u16)
+        out.push_u32_le(d.default_val.to_u32())
+        out.push_u32_le(d.min_val.to_u32())
+        out.push_u32_le(d.max_val.to_u32())
+        i += 1u64
+    }
+    .Ok(off)
+}
+
+priv fn validate_mgrl_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, TableSpan), ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MGRL_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & MCNT_ALIGN_MASK) != 0u64
+        || ext_off > layout.total
+        || GAME_RULE_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != GAME_RULE_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let entry_count: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    let version: u32 = wire.get_u32_le(raw, ext_off + 12u64)
+    if stride != STRIDE_GAME_RULE {
+        return .Err(.BadStride)
+    }
+    if version != GAME_RULE_VERSION {
+        return .Err(.BadVersion)
+    }
+    let s64: u64 = STRIDE_GAME_RULE.to_u64()
+    let rem: u64 = layout.total - ext_off - GAME_RULE_HEADER_BYTES
+    if entry_count > GAME_RULE_MAX_COUNT || entry_count > rem / s64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let entries_off: u64 = ext_off + GAME_RULE_HEADER_BYTES
+    let end_off: u64 = entries_off + entry_count * s64
+    .Ok((ext_off, end_off, TableSpan { off: entries_off, count: entry_count, stride: s64 }))
+}
+
+priv fn validate_mgrl_body(raw: [u8], layout: DirLayout, span: TableSpan) -> Result<(), ContentError> {
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let prev_hash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.count {
+        let rec: u64 = span.off + i * span.stride
+        let h: u64 = wire.get_u64_le(raw, rec)
+        if i > 0u64 && h <= prev_hash {
+            return .Err(.TableOutOfBounds)
+        }
+        let noff: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+        let nlen: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+        if nlen == 0u64 {
+            return .Err(.MalformedPacket)
+        }
+        match check_pool_span(raw, po, pl, noff, nlen) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+        let kind: u8 = raw[rec + 16u64]
+        let cat: u8 = raw[rec + 17u64]
+        let flags: u16 = wire.get_u16_le(raw, rec + 18u64)
+        let def_v: i32 = wire.get_i32_le(raw, rec + 20u64)
+        let min_v: i32 = wire.get_i32_le(raw, rec + 24u64)
+        let max_v: i32 = wire.get_i32_le(raw, rec + 28u64)
+        if !game_rule_def_valid(kind, cat, flags, def_v, min_v, max_v) {
+            return .Err(.MalformedPacket)
+        }
+        prev_hash = h
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Returns the number of custom game rules stored in this view's optional trailing `MGRL` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.game_rule_count(v: ContentPackView) -> u32 {
+    v.game_rules.count.to_u32()
+}
+
+/// Returns the `GameRuleDef` at sorted index `idx` from this view's optional trailing `MGRL` table,
+/// or `.None` when `idx` is out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.game_rule_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<GameRuleDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.game_rules.count || raw.len() < v.total_bytes {
+        return .None
+    }
+    let at: u64 = v.game_rules.off + i * v.game_rules.stride
+    .Some(GameRuleDef {
+        id_hash: wire.get_u64_le(raw, at),
+        name_off: wire.get_u32_le(raw, at + 8u64),
+        name_len: wire.get_u32_le(raw, at + 12u64),
+        kind: raw[at + 16u64],
+        category: raw[at + 17u64],
+        flags: wire.get_u16_le(raw, at + 18u64),
+        default_val: wire.get_i32_le(raw, at + 20u64),
+        min_val: wire.get_i32_le(raw, at + 24u64),
+        max_val: wire.get_i32_le(raw, at + 28u64),
+    })
+}

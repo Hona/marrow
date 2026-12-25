@@ -643,6 +643,26 @@ pub shareable service Core {
     /// Returns exact block-local fractional hit coordinates (`[0.0, 1.0]`) for the active
     /// `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`, or block-targeted `HOOK_ITEM_ACTION`, or `.None`.
     fn event_hit() -> Option<EventHit>
+    /// Returns `true` when an active, enabled, non-quarantined mod slot provides `service_hash`
+    /// (`marrow.service_hash("<provides-token>")`) with `has_services: true`.
+    fn service_exists(service_hash: u64) -> bool
+    /// Synchronously invokes the provider of `service_hash` (`on_service_call`) on the calling
+    /// side domain with runtime-authenticated `caller_slot` and `caller_caps` (`CALLER_CAP_*`).
+    /// Returns response byte length written to `out` (`>= 0`), `SERVICE_ERR_NOT_FOUND` (`-1`),
+    /// `SERVICE_ERR_REENTRANT` (`-2`, self-call, cycle, depth `> 4`, or cross-domain slot busy),
+    /// `SERVICE_ERR_TOO_SMALL` (`-3`, writing required `u32` LE length to `out[0..4]` when
+    /// `out.len() >= 4`), `SERVICE_ERR_TRAPPED` (`-4`), or `SERVICE_ERR_BAD_ARG` (`-5`).
+    fn service_call(service_hash: u64, op: u16, req: [u8], mut out: [u8]) -> i64
+    /// Subscribes or unsubscribes this mod slot to `topic_hash` for `Core.service_emit` fan-out.
+    /// Requires `has_services: true` on the calling mod (capped at `SERVICE_MAX_TOPICS_PER_SLOT`).
+    fn service_subscribe(topic_hash: u64, enable: bool) -> bool
+    /// Synchronously emits `(topic_hash, op, payload)` to every active, non-quarantined subscriber
+    /// in deterministic `(topo_rank, mod_slot)` order, skipping slots already on the call stack
+    /// and isolating per-subscriber traps. Writes each non-empty reply as an 8-byte header
+    /// `(subscriber_slot: u32, resp_len: u32)` plus bytes (iterate with `decode_service_emit_next`).
+    /// Returns total bytes written (`>= 0`), `SERVICE_ERR_REENTRANT` (`-2`), `SERVICE_ERR_TOO_SMALL`
+    /// (`-3`), or `SERVICE_ERR_BAD_ARG` (`-5`).
+    fn service_emit(topic_hash: u64, op: u16, payload: [u8], mut out: [u8]) -> i64
 }
 
 /// Logical player action: move forward (bound `Options.keyUp`).
@@ -3090,8 +3110,16 @@ pub const ITEM_FLAG_TRANSFORMER_AXE: u32 = 1u32 << 14u32
 pub const ITEM_FLAG_TRANSFORMER_HOE: u32 = 1u32 << 15u32
 /// `ItemDetails.flags` bit 16: `DataComponents.BLOCK_TRANSFORMER` matches `BlockTransformers.HONEYCOMB`.
 pub const ITEM_FLAG_TRANSFORMER_HONEYCOMB: u32 = 1u32 << 16u32
+/// `ItemDetails.flags` bit 17: stack carries `DataComponents.GLIDER`.
+pub const ITEM_FLAG_GLIDER: u32 = 1u32 << 17u32
+/// `ItemDetails.flags` bit 18: stack carries `DataComponents.DEATH_PROTECTION`.
+pub const ITEM_FLAG_DEATH_PROTECTION: u32 = 1u32 << 18u32
+/// `ItemDetails.flags` bit 19: stack carries an enchantment with `PREVENT_ARMOR_CHANGE`.
+pub const ITEM_FLAG_PREVENT_ARMOR_CHANGE: u32 = 1u32 << 19u32
+/// `ItemDetails.flags` bit 20: stack carries an enchantment with `PREVENT_EQUIPMENT_DROP`.
+pub const ITEM_FLAG_PREVENT_EQUIPMENT_DROP: u32 = 1u32 << 20u32
 /// Bitmask of all defined `ITEM_FLAG_*` bits (including `ITEM_FLAG_EQUIP_SLOT_MASK`).
-pub const ITEM_FLAG_MASK: u32 = 0x0001_FFFFu32
+pub const ITEM_FLAG_MASK: u32 = 0x001F_FFFFu32
 
 /// Extracts the 3-bit `ITEM_EQUIP_*` slot code from `ItemDetails.flags`.
 @budget(max_heap_allocs: 0)
@@ -4186,6 +4214,20 @@ pub shareable service Data {
     /// Copies sorted, deduplicated UTF-8 `"ns:path\n"` names of every named tag of `kind`
     /// containing `entry_hash` into `out` and returns the total byte length, or `-1` on error.
     fn entry_tags(kind: u8, entry_hash: u64, mut out: [u8]) -> i64
+    /// Returns the monotonic server datapack revision counter (`0` before first load, incremented
+    /// on initial server load and on every `/reload`).
+    fn data_revision() -> u64
+    /// Lists stacked resources under `dir_prefix` (for example `"accessories/slot"`) whose path
+    /// ends with `suffix` (for example `".json"`) in `domain` (`DATA_DOMAIN_SERVER = 0` or
+    /// `DATA_DOMAIN_CLIENT = 1`). Requires `.Assets`. Writes sorted UTF-8 lines formatted as
+    /// `"<ns>:<path>\t<stack_depth>\n"` into `out` and returns the exact total byte length
+    /// (empty `out` probes size), or `DATA_RES_ERR_*` (`-1` missing/denied, `-2` changed, `-3` oversized).
+    fn list_data_resources(domain: u8, dir_prefix: str, suffix: str, mut out: [u8]) -> i64
+    /// Reads layer `stack_index` (`0` = lowest-precedence pack, bottom-to-top) of `id`
+    /// (`"namespace:path"`) from `ResourceManager.getResourceStack` in `domain`. Requires `.Assets`.
+    /// Capped at `DATA_RESOURCE_MAX_BYTES` (`1 MiB`). Returns exact total byte length (empty `out`
+    /// probes size), or `DATA_RES_ERR_*` (`-1` missing/denied, `-2` changed, `-3` oversized).
+    fn read_data_resource(domain: u8, id: str, stack_index: u32, mut out: [u8]) -> i64
 }
 
 /// Service `11` (`abi_vtable.SVC_INPUT_WRITE`): client-only logical player action actuation

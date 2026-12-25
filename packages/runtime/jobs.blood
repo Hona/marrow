@@ -433,6 +433,7 @@ priv fn apply_slot_run_job_features(
         let has_jobs: bool = (bits & wire.BMOD_SLOT_FEAT_HAS_JOBS) != 0u64
         let gen_preview: bool = (bits & wire.BMOD_SLOT_FEAT_GEN_PREVIEW) != 0u64 && has_gen
         let audio_tick: bool = (bits & wire.BMOD_SLOT_FEAT_AUDIO_TICK) != 0u64
+        let has_services: bool = (bits & wire.BMOD_SLOT_FEAT_HAS_SERVICES) != 0u64
         let ext_hooks: u64 = if (bits & wire.BMOD_SLOT_FEAT_EXT_HOOKS) != 0u64 {
             let raw_ext: u64 = (query_slot_ext_hooks_word0(dyn_slot, k) ?? 0u64) & wire.EXT_HOOK_VALID_MASK
             let allowed_ext: u64 = 0u64
@@ -462,6 +463,7 @@ priv fn apply_slot_run_job_features(
             ldr.slots[su].has_jobs = has_jobs
             ldr.slots[su].gen_preview = gen_preview
             ldr.slots[su].audio_tick = audio_tick
+            ldr.slots[su].has_services = has_services
             ldr.slots[su].ext_hooks_mask = ext_hooks
             ldr.slots[su].has_cap_gen = has_gen
             ldr.slots[su].version = mver.clone()
@@ -486,6 +488,10 @@ priv fn apply_slot_run_job_features(
         }
         if gen_preview && is_live {
             rt_tp_register_slot_in_bridge(s, mid, mver, topo_rank, true)
+        }
+        if has_services && is_live {
+            let svc_hashes: Vec<u64> = query_slot_service_hashes(dyn_slot, k)
+            rt_sb_register_slot_in_bridge(s, dyn_slot, k, topo_rank, true, svc_hashes.view_of())
         }
         k += 1u32
     }
@@ -719,6 +725,7 @@ pub fn rt_jobs_drain_traps(
             let qb_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(qbh)
             let qb_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut qb_bx)
             rt_tp_sync_from_loader(core.loader, mut qb_sl[0u64])
+            rt_sb_sync_from_loader(core.loader, mut qb_sl[0u64])
             rt_box_put<HostBridge>(qbh, move qb_bx)
         }
         rt_rebuild_active_dyn_slots(mut core)

@@ -25,6 +25,7 @@ static SRWLOCK g_mrt_lock = SRWLOCK_INIT;
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <time.h>
 static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
@@ -218,6 +219,9 @@ static SRWLOCK g_mrt_slot_locks[MRT_MOD_SLOTS] = {
 static void mrt_raw_lock(SRWLOCK *lk) { AcquireSRWLockExclusive(lk); }
 static int32_t mrt_raw_trylock(SRWLOCK *lk) { return TryAcquireSRWLockExclusive(lk) ? 1 : 0; }
 static void mrt_raw_unlock(SRWLOCK *lk) { ReleaseSRWLockExclusive(lk); }
+static void mrt_raw_pause(uint32_t iter) {
+    if (iter < 32u) { SwitchToThread(); } else { Sleep(1); }
+}
 #else
 static pthread_mutex_t g_mrt_domain_locks[MRT_DOMAIN_COUNT] = {
     PTHREAD_MUTEX_INITIALIZER,
@@ -237,13 +241,38 @@ static pthread_mutex_t g_mrt_slot_locks[MRT_MOD_SLOTS] = {
 static void mrt_raw_lock(pthread_mutex_t *lk) { (void)pthread_mutex_lock(lk); }
 static int32_t mrt_raw_trylock(pthread_mutex_t *lk) { return pthread_mutex_trylock(lk) == 0 ? 1 : 0; }
 static void mrt_raw_unlock(pthread_mutex_t *lk) { (void)pthread_mutex_unlock(lk); }
+static void mrt_raw_pause(uint32_t iter) {
+    if (iter < 32u) {
+        (void)sched_yield();
+    } else {
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 1000000L;
+        (void)nanosleep(&ts, NULL);
+    }
+}
 #endif
 
 static MRT_THREAD_LOCAL int32_t g_mrt_domain_entered[MRT_DOMAIN_COUNT] = { 0, 0, 0 };
 static MRT_THREAD_LOCAL uint32_t g_mrt_active_domain = MRT_DOMAIN_NONE;
+#define MRT_IPC_MAX_DEPTH 4u
 static MRT_THREAD_LOCAL int32_t g_mrt_slot_lock_held = 0;
 static MRT_THREAD_LOCAL uint32_t g_mrt_slot_lock_idx = MRT_MOD_SLOTS;
+static MRT_THREAD_LOCAL uint32_t g_mrt_ipc_depth = 0u;
+static MRT_THREAD_LOCAL uint32_t g_mrt_ipc_root = MRT_MOD_SLOTS;
+static MRT_THREAD_LOCAL uint32_t g_mrt_ipc_stack[MRT_IPC_MAX_DEPTH];
+static MRT_THREAD_LOCAL uint32_t g_mrt_ipc_lock_count = 0u;
+static MRT_THREAD_LOCAL uint32_t g_mrt_ipc_locks[MRT_IPC_MAX_DEPTH];
+static mrt_atomic_u32 g_mrt_domain_waiting_slot[MRT_DOMAIN_COUNT] = { MRT_MOD_SLOTS, MRT_MOD_SLOTS, MRT_MOD_SLOTS };
 static mrt_atomic_u32 g_mrt_mounted_domain;
+
+static int mrt_thread_holds_slot_lock(uint32_t slot) {
+    if (g_mrt_slot_lock_held != 0 && g_mrt_slot_lock_idx == slot) return 1;
+    for (uint32_t i = 0u; i < g_mrt_ipc_lock_count; i++) {
+        if (g_mrt_ipc_locks[i] == slot) return 1;
+    }
+    return 0;
+}
 
 static int32_t mrt_any_guard_held(void) {
     return (g_mrt_entered != 0
@@ -251,7 +280,8 @@ static int32_t mrt_any_guard_held(void) {
         || g_mrt_domain_entered[0] != 0
         || g_mrt_domain_entered[1] != 0
         || g_mrt_domain_entered[2] != 0
-        || g_mrt_slot_lock_held != 0) ? 1 : 0;
+        || g_mrt_slot_lock_held != 0
+        || g_mrt_ipc_lock_count != 0u) ? 1 : 0;
 }
 
 void mrt_lock(void) {
@@ -434,7 +464,14 @@ int32_t mrt_slot_lock(uint32_t slot) {
     if (slot >= MRT_MOD_SLOTS || g_mrt_state_entered != 0 || g_mrt_slot_lock_held != 0) {
         return 0;
     }
+    uint32_t dom = g_mrt_active_domain;
+    if (dom < MRT_DOMAIN_COUNT) {
+        mrt_store_u32_rel(&g_mrt_domain_waiting_slot[dom], slot);
+    }
     mrt_raw_lock(&g_mrt_slot_locks[slot]);
+    if (dom < MRT_DOMAIN_COUNT) {
+        mrt_store_u32_rel(&g_mrt_domain_waiting_slot[dom], MRT_MOD_SLOTS);
+    }
     g_mrt_slot_lock_held = 1;
     g_mrt_slot_lock_idx = slot;
     return 1;
@@ -447,6 +484,99 @@ void mrt_slot_unlock(uint32_t slot) {
     }
     g_mrt_slot_lock_held = 0;
     g_mrt_slot_lock_idx = MRT_MOD_SLOTS;
+    mrt_raw_unlock(&g_mrt_slot_locks[slot]);
+}
+
+/* Per-thread synchronous cross-mod IPC call-stack guard (depth <= 4, cycle-free). */
+int32_t mrt_ipc_push(uint32_t caller_slot, uint32_t target_slot) {
+    if (caller_slot >= MRT_MOD_SLOTS || target_slot >= MRT_MOD_SLOTS || caller_slot == target_slot) {
+        return 0;
+    }
+    if (g_mrt_ipc_depth >= MRT_IPC_MAX_DEPTH) {
+        return 0;
+    }
+    if (g_mrt_ipc_depth > 0u) {
+        if (g_mrt_ipc_root == target_slot) return 0;
+        for (uint32_t i = 0u; i < g_mrt_ipc_depth; i++) {
+            if (g_mrt_ipc_stack[i] == target_slot) return 0;
+        }
+    } else {
+        g_mrt_ipc_root = caller_slot;
+    }
+    g_mrt_ipc_stack[g_mrt_ipc_depth++] = target_slot;
+    return 1;
+}
+
+void mrt_ipc_pop(uint32_t target_slot) {
+    if (g_mrt_ipc_depth == 0u) return;
+    if (g_mrt_ipc_stack[g_mrt_ipc_depth - 1u] != target_slot) return;
+    g_mrt_ipc_depth--;
+    if (g_mrt_ipc_depth == 0u) {
+        g_mrt_ipc_root = MRT_MOD_SLOTS;
+    }
+}
+
+int32_t mrt_ipc_contains(uint32_t slot) {
+    if (g_mrt_ipc_depth == 0u || slot >= MRT_MOD_SLOTS) return 0;
+    if (g_mrt_ipc_root == slot) return 1;
+    for (uint32_t i = 0u; i < g_mrt_ipc_depth; i++) {
+        if (g_mrt_ipc_stack[i] == slot) return 1;
+    }
+    return 0;
+}
+
+uint32_t mrt_ipc_depth(void) {
+    return g_mrt_ipc_depth;
+}
+
+/* Deadlock-free nested per-slot lock for cross-mod IPC while g_mrt_lock is free.
+ * Detects cross-domain AB-BA wait cycles immediately and bounds contention. */
+int32_t mrt_slot_lock_ipc(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS || g_mrt_state_entered != 0 || g_mrt_ipc_lock_count >= MRT_IPC_MAX_DEPTH) {
+        return 0;
+    }
+    if (mrt_thread_holds_slot_lock(slot)) {
+        return 0;
+    }
+    if (mrt_raw_trylock(&g_mrt_slot_locks[slot])) {
+        g_mrt_ipc_locks[g_mrt_ipc_lock_count++] = slot;
+        return 1;
+    }
+    uint32_t dom = g_mrt_active_domain;
+    if (dom < MRT_DOMAIN_COUNT) {
+        mrt_store_u32_rel(&g_mrt_domain_waiting_slot[dom], slot);
+    }
+    int32_t ok = 0;
+    for (uint32_t iter = 0u; iter < 80u; iter++) {
+        if (dom < MRT_DOMAIN_COUNT) {
+            int cycle = 0;
+            for (uint32_t od = 0u; od < MRT_DOMAIN_COUNT; od++) {
+                if (od == dom) continue;
+                uint32_t other_wait = mrt_load_u32_acq(&g_mrt_domain_waiting_slot[od]);
+                if (other_wait < MRT_MOD_SLOTS && mrt_thread_holds_slot_lock(other_wait)) {
+                    cycle = 1;
+                    break;
+                }
+            }
+            if (cycle) break;
+        }
+        mrt_raw_pause(iter);
+        if (mrt_raw_trylock(&g_mrt_slot_locks[slot])) {
+            g_mrt_ipc_locks[g_mrt_ipc_lock_count++] = slot;
+            ok = 1;
+            break;
+        }
+    }
+    if (dom < MRT_DOMAIN_COUNT) {
+        mrt_store_u32_rel(&g_mrt_domain_waiting_slot[dom], MRT_MOD_SLOTS);
+    }
+    return ok;
+}
+
+void mrt_slot_unlock_ipc(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS || g_mrt_ipc_lock_count == 0u) return;
+    if (g_mrt_ipc_locks[g_mrt_ipc_lock_count - 1u] != slot) return;
+    g_mrt_ipc_lock_count--;
     mrt_raw_unlock(&g_mrt_slot_locks[slot]);
 }
 

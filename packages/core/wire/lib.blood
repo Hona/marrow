@@ -1770,7 +1770,7 @@ pub const EXT_HOOK_DISPATCH_TAG: u64 = 1u64 << 62u64
 pub const EXT_HOOK_ID_MASK: u64 = 0xFFFF_FFFFu64
 
 /// Number of assigned extended hooks dispatched through `BMOD_OP_EXT_HOOK`.
-pub const EXT_HOOK_COUNT: u64 = 3u64
+pub const EXT_HOOK_COUNT: u64 = 4u64
 
 /// 1-based extended hook ID for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
@@ -1781,6 +1781,9 @@ pub const EXT_HOOK_ID_PLAYER_RESPAWN: u32 = 2u32
 /// 1-based extended hook ID for server-side `.EntityEvent` (`on_entity_event`).
 pub const EXT_HOOK_ID_ENTITY_EVENT: u32 = 3u32
 
+/// 1-based extended hook ID for server-side `.EntityTrack` (`on_entity_track`).
+pub const EXT_HOOK_ID_ENTITY_TRACK: u32 = 4u32
+
 /// Extended hook subscription bit (`0`) for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = 1u64 << 0u64
 
@@ -1790,8 +1793,63 @@ pub const EXT_HOOK_PLAYER_RESPAWN: u64 = 1u64 << 1u64
 /// Extended hook subscription bit (`2`) for server-side `.EntityEvent` (`on_entity_event`).
 pub const EXT_HOOK_ENTITY_EVENT: u64 = 1u64 << 2u64
 
+/// Extended hook subscription bit (`3`) for server-side `.EntityTrack` (`on_entity_track`).
+pub const EXT_HOOK_ENTITY_TRACK: u64 = 1u64 << 3u64
+
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = (1u64 << EXT_HOOK_COUNT) - 1u64
+
+/// Invoke a mod's synchronous cross-mod service/topic handler (`on_service_call`) with
+/// `a0 = ServiceCallDesc*` (64 B) and `a1 = slot_off`.
+/// Additive runtime-only opcode kept outside `AbiSchema.bmod_ops` to preserve `ABI_SCHEMA_HASH`.
+pub const BMOD_OP_SERVICE_CALL: u64 = 12u64
+
+/// Per-slot feature bit (returned under `BMOD_SLOT_FEAT_TAG`) indicating `has_services: true`
+/// (exports `BMOD_OP_SERVICE_CALL` and answers `bmod_entry(BMOD_OP_ABI_VER, 6/7, arg)`).
+pub const BMOD_SLOT_FEAT_HAS_SERVICES: u64 = 64u64
+
+/// Upper-32-bit magic tag (`"BMS1"`) returned by `bmod_entry(BMOD_OP_ABI_VER, 6, slot_off)` (count)
+/// and `bmod_entry(BMOD_OP_ABI_VER, 7, (idx << 16) | (half << 8) | slot_off)` (32-bit hash half).
+pub const BMOD_SERVICE_LIST_TAG: u64 = 0x424D_5331_0000_0000u64
+
+/// Maximum manifest `provides` service hashes advertised per slot via `BMOD_SERVICE_LIST_TAG`.
+pub const BMOD_MAX_SERVICES_PER_SLOT: u32 = 64u32
+
+/// Fixed little-endian byte size of one `BMOD_OP_SERVICE_CALL` descriptor (`64` bytes).
+pub const SERVICE_CALL_DESC_BYTES: u64 = 64u64
+
+/// `ServiceCallDesc.flags` bit 0: dispatched via `Core.service_emit` topic fan-out.
+pub const SERVICE_CALL_FLAG_EMIT: u16 = 1u16 << 0u16
+
+/// `ServiceCallDesc.flags` bit 1: dispatched inside the server domain.
+pub const SERVICE_CALL_FLAG_SERVER: u16 = 1u16 << 1u16
+
+/// `ServiceCallDesc.flags` bit 2: dispatched inside the client domain.
+pub const SERVICE_CALL_FLAG_CLIENT: u16 = 1u16 << 2u16
+
+/// Little-endian FourCC magic (`"MET1"`) for entity tracking mailbox payloads in `HF_COMBAT_LOOT_MAILBOX`.
+pub const ENTITY_TRACK_MAGIC: u32 = 0x3154_454Du32
+
+/// Wire format version for `MET1` entity tracking mailbox payloads.
+pub const ENTITY_TRACK_VERSION: u16 = 1u16
+
+/// Fixed little-endian byte size of one `MET1` entity tracking payload (`<= HF_COMBAT_LOOT_MAILBOX_BYTES`).
+pub const ENTITY_TRACK_BYTES: u64 = 72u64
+
+/// `MET1` `kind` discriminant: watcher started tracking the entity (`ServerEntity.addPairing`).
+pub const ENTITY_TRACK_KIND_START: u16 = 1u16
+
+/// `MET1` `kind` discriminant: watcher stopped tracking the entity (`ServerEntity.removePairing`).
+pub const ENTITY_TRACK_KIND_STOP: u16 = 2u16
+
+/// `MET1` flag bit 0: tracked entity is a `LivingEntity`.
+pub const ENTITY_TRACK_FLAG_LIVING: u32 = 1u32 << 0u32
+
+/// `MET1` flag bit 1: tracked entity is a `Player`.
+pub const ENTITY_TRACK_FLAG_PLAYER: u32 = 1u32 << 1u32
+
+/// Bitmask of all valid `MET1` `EntityTrack` flag bits.
+pub const ENTITY_TRACK_FLAG_MASK: u32 = ENTITY_TRACK_FLAG_LIVING | ENTITY_TRACK_FLAG_PLAYER
 
 /// Base added to a 1-based `ext_hook_id` when populating `EventContext.hook_id` (disjoint from `0..63`).
 pub const EXT_HOOK_EVENT_ID_BASE: u16 = 1000u16

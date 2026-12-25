@@ -1,0 +1,130 @@
+namespace marrow
+
+test "service_bus codecs, MET1 entity track, ITEM_FLAG bits, and SimHost round-trip" {
+    // 1. Service hash and caller caps match abi_vtable SVC_BIT_*.
+    let sh: u64 = service_hash("accessories.api.v1")
+    assert sh != 0u64 && sh == std.hash.xxh64("accessories.api.v1", 0u64)
+    assert service_caller_has_cap(CALLER_CAP_CORE | CALLER_CAP_WORLD_WRITE, CALLER_CAP_WORLD_WRITE)
+    assert !service_caller_has_cap(CALLER_CAP_CORE | CALLER_CAP_WORLD_READ, CALLER_CAP_WORLD_WRITE)
+
+    // 2. Request/response header round-trip and validation.
+    let rh: [u8; 16] = [0u8; 16]
+    assert !encode_service_call_req_hdr(mut rh, 0u64, 1u16, 0u32)
+    assert !encode_service_call_req_hdr(mut rh, sh, 1u16, (SERVICE_MAX_IO_BYTES + 1u64).to_u32())
+    assert encode_service_call_req_hdr(mut rh, sh, 42u16, 128u32)
+    assert decode_service_call_req_hdr(rh) == .Some((sh, 42u16, 128u32))
+    rh[10u64] = 1u8
+    assert decode_service_call_req_hdr(rh) is .None
+
+    let rsh: [u8; 16] = [0u8; 16]
+    assert encode_service_call_resp_hdr(mut rsh, SERVICE_ERR_TOO_SMALL, 900u32, 0u32)
+    assert decode_service_call_resp_hdr(rsh) == .Some((SERVICE_ERR_TOO_SMALL, 900u32, 0u32))
+
+    // 3. Data resource argument validation.
+    assert data_list_args_valid(DATA_DOMAIN_SERVER, "accessories/slot", ".json")
+    assert data_list_args_valid(DATA_DOMAIN_CLIENT, "accessories/renderer_binding", "")
+    assert !data_list_args_valid(2u8, "accessories/slot", ".json")
+    assert !data_list_args_valid(0u8, "/accessories", ".json")
+    assert !data_list_args_valid(0u8, "accessories/", ".json")
+    assert !data_list_args_valid(0u8, "accessories/../secret", ".json")
+    assert !data_list_args_valid(0u8, "accessories//slot", ".json")
+    assert data_read_args_valid(DATA_DOMAIN_SERVER, "accessories:accessories/slot/ring.json")
+    assert !data_read_args_valid(DATA_DOMAIN_SERVER, "no_colon")
+    assert !data_read_args_valid(DATA_DOMAIN_SERVER, "a:b:c")
+
+    // 4. MET1 EntityTrackEvent round-trip and rejection of bad payloads.
+    let ev: EntityTrackEvent = EntityTrackEvent {
+        started: true
+        watcher_player_id: 7u32
+        entity: ai.EntityId { bits: 0x0000_0001_0000_002Au64 }
+        dim: -1i32
+        entity_type_hash: std.hash.xxh64("minecraft:armor_stand", 0u64)
+        uuid_hi: 0x1122_3344_5566_7788u64
+        uuid_lo: 0x99AA_BBCC_DDEE_FF00u64
+        pos: Vec3d { x: 12.5f64, y: 64.0f64, z: -3.25f64 }
+        is_living: true
+        is_player: false
+    }
+    let met: [u8; 72] = [0u8; 72]
+    assert encode_entity_track_event(mut met, ev)
+    let .Some(dec) = decode_entity_track_event(met) else {
+        assert false
+        return
+    }
+    assert entity_track_event_eq(ev, dec)
+    let bad_flag: [u8; 72] = met
+    wire.put_u32_le(mut bad_flag, 8u64, 0x80u32)
+    assert decode_entity_track_event(bad_flag) is .None
+    let bad_res: [u8; 72] = met
+    wire.put_u32_le(mut bad_res, 20u64, 1u32)
+    assert decode_entity_track_event(bad_res) is .None
+
+    // 5. Additive ITEM_FLAG_* bits 17..20.
+    assert ITEM_FLAG_GLIDER == (1u32 << 17u32)
+    assert ITEM_FLAG_DEATH_PROTECTION == (1u32 << 18u32)
+    assert ITEM_FLAG_PREVENT_ARMOR_CHANGE == (1u32 << 19u32)
+    assert ITEM_FLAG_PREVENT_EQUIPMENT_DROP == (1u32 << 20u32)
+    assert (ITEM_FLAG_MASK & (ITEM_FLAG_GLIDER | ITEM_FLAG_DEATH_PROTECTION | ITEM_FLAG_PREVENT_ARMOR_CHANGE | ITEM_FLAG_PREVENT_EQUIPMENT_DROP))
+        == (ITEM_FLAG_GLIDER | ITEM_FLAG_DEATH_PROTECTION | ITEM_FLAG_PREVENT_ARMOR_CHANGE | ITEM_FLAG_PREVENT_EQUIPMENT_DROP)
+
+    // 6. SimHost integration for Core.service_* and Data.*_data_resource*.
+    let s = sim_new()
+    let th: u64 = service_hash("accessories.event.equip")
+    let reply_bytes: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    sim_register_service_reply(s, sh, 1u16, reply_bytes)
+    sim_register_service_error(s, sh, 9u16, SERVICE_ERR_TRAPPED)
+    sim_add_topic_reply(s, th, 2u32, 3u16, [0xAAu8, 0xBBu8])
+    sim_add_topic_reply(s, th, 5u32, 3u16, [])
+    sim_add_topic_reply(s, th, 7u32, 3u16, [0xCCu8])
+    sim_push_data_resource(s, DATA_DOMAIN_SERVER, "accessories:accessories/slot/ring.json", "{\"amount\":2}")
+    sim_push_data_resource(s, DATA_DOMAIN_SERVER, "accessories:accessories/slot/ring.json", "{\"operation\":\"add\",\"amount\":1}")
+    sim_push_data_resource(s, DATA_DOMAIN_SERVER, "inmis:accessories/slot/back.json", "{\"amount\":1}")
+    sim_set_data_revision(s, 3u64)
+    let _tev: EntityTrackEvent = sim_entity_track(s, ev)
+
+    provide { SimHost(s) } {
+        assert Core.service_exists(sh)
+        assert !Core.service_exists(service_hash("missing.api"))
+        let small: [u8; 4] = [0u8; 4]
+        assert Core.service_call(sh, 1u16, [9u8], mut small) == SERVICE_ERR_TOO_SMALL
+        assert service_needed_len(small) == 5u32
+        let ok_buf: [u8; 16] = [0u8; 16]
+        assert Core.service_call(sh, 1u16, [9u8], mut ok_buf) == 5i64
+        assert ok_buf[0u64] == 1u8 && ok_buf[4u64] == 5u8
+        assert Core.service_call(sh, 9u16, [], mut ok_buf) == SERVICE_ERR_TRAPPED
+        assert Core.service_call(service_hash("missing.api"), 1u16, [], mut ok_buf) == SERVICE_ERR_NOT_FOUND
+
+        assert Core.service_subscribe(th, true)
+        assert Core.service_subscribe(th, false)
+        let emit_buf: [u8; 64] = [0u8; 64]
+        let en: i64 = Core.service_emit(th, 3u16, [1u8], mut emit_buf)
+        assert en == 19i64
+        let cur: u64 = 0u64
+        let f1 = decode_service_emit_next(emit_buf[0u64..19u64], mut cur)
+        assert f1 == .Some((2u32, 8u64, 10u64))
+        assert emit_buf[8u64] == 0xAAu8 && emit_buf[9u64] == 0xBBu8
+        let f2 = decode_service_emit_next(emit_buf[0u64..19u64], mut cur)
+        assert f2 == .Some((7u32, 18u64, 19u64))
+        assert emit_buf[18u64] == 0xCCu8
+        assert decode_service_emit_next(emit_buf[0u64..19u64], mut cur) is .None
+
+        assert Data.data_revision() == 3u64
+        let lbuf: [u8; 256] = [0u8; 256]
+        let ln: i64 = Data.list_data_resources(DATA_DOMAIN_SERVER, "accessories/slot", ".json", mut lbuf)
+        let expected: str = "accessories:accessories/slot/ring.json\t2\ninmis:accessories/slot/back.json\t1\n"
+        assert ln == expected.len().to_i64()
+        assert std.bytes.eq(lbuf[0u64..ln.to_u64()], expected)
+
+        let rbuf: [u8; 64] = [0u8; 64]
+        let r0: i64 = Data.read_data_resource(DATA_DOMAIN_SERVER, "accessories:accessories/slot/ring.json", 0u32, mut rbuf)
+        assert r0 == 12i64 && std.bytes.eq(rbuf[0u64..12u64], "{\"amount\":2}")
+        let r1: i64 = Data.read_data_resource(DATA_DOMAIN_SERVER, "accessories:accessories/slot/ring.json", 1u32, mut rbuf)
+        assert r1 == 30i64
+        assert Data.read_data_resource(DATA_DOMAIN_SERVER, "accessories:accessories/slot/ring.json", 2u32, mut rbuf) == DATA_RES_ERR_NOT_FOUND
+
+        let ectx: EventContext = Core.event_context()
+        assert ectx.hook_id == wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_ENTITY_TRACK.to_u16()
+        assert ectx.player_id == 7u32 && ectx.dim == -1i32 && ectx.x == 12i32 && ectx.z == -4i32
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

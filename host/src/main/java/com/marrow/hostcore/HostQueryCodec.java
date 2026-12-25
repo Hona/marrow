@@ -14,6 +14,8 @@ public final class HostQueryCodec {
     public static final String CTL_HOST_QUERY_FN = "marrow.ctl.host_query_fn";
     /** Host-only {@code marrow_set_config} control key clearing the native {@code MCP1} delta cache (8-byte LE epoch or empty). */
     public static final String CTL_COMPONENT_RESET = "marrow.ctl.component_reset";
+    /** Host-only {@code marrow_set_config} control key publishing the monotonic datapack revision (8-byte LE). */
+    public static final String CTL_DATA_REVISION = "marrow.ctl.data_revision";
 
     /** Hard upper bound on any single upcall input or output buffer ({@code 16 MiB}). */
     public static final int MAX_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -87,6 +89,10 @@ public final class HostQueryCodec {
     public static final int OP_ITEM_STACK_CLICK_CONTEXT = 23;
     /** Stage (32 bytes) or clear (0 bytes) {@code ItemStackClickResult} for active slot stacking. */
     public static final int OP_ITEM_STACK_CLICK_SET_RESULT = 24;
+    /** List stacked {@code ResourceManager} resources matching {@code (domain, dir_prefix, suffix)} (chunked, 20-byte header). */
+    public static final int OP_DATA_LIST_RESOURCES = 25;
+    /** Read one stacked {@code ResourceManager} resource layer {@code (domain, id, stack_index)} (chunked, 20-byte header). */
+    public static final int OP_DATA_READ_RESOURCE = 26;
 
     /** Tooltip & slot-stacking wire sizes and limits matching {@code packages/sdk/tooltip.blood}. */
     public static final int TOOLTIP_CONTEXT_BYTES = 56;

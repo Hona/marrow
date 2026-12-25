@@ -2575,6 +2575,8 @@ priv struct FuseAssetStage {
     pub asset_hashes: Vec<u64>
     /// Deduplication set of accepted `xxh64(path, 0)` hashes (first-wins).
     pub seen_assets: Map<u64, bool>
+    /// Count of extra stacked layers already emitted under `marrow_layers/<k>/data/...` per canonical `data/` path hash.
+    pub data_layer_counts: Map<u64, u32>
     /// Deferred bare synthesized `assets/<ns>/items/<id>.json` entries from `--assets-from`,
     /// flushed after `auto_clots` so companion mods keep explicit client item definitions.
     pub deferred_synth_assets: Vec<DeferredVfsAsset>
@@ -2712,6 +2714,7 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         asset_count: 0u64
         asset_hashes: Vec.new<u64>()
         seen_assets: Map.new<u64, bool>()
+        data_layer_counts: Map.new<u64, u32>()
         deferred_synth_assets: Vec.new<DeferredVfsAsset>()
         seen_deferred_synth: Map.new<u64, bool>()
         seen_client_items: Map.new<u64, bool>()
@@ -3310,14 +3313,79 @@ priv fn fuse_stage_buffer_tag(mut st: FuseAssetStage, ns_path: str, data: [u8]) 
     }
 }
 
+priv const FUSE_DATA_LAYER_PREFIX: str = "marrow_layers/"
+priv const FUSE_MAX_EXTRA_DATA_LAYERS: u32 = 255u32
+
+priv fn fuse_parse_data_layer_index(ns_path: str) -> Option<u32> {
+    let raw: [u8] = ns_path
+    let plen: u64 = FUSE_DATA_LAYER_PREFIX.len()
+    if raw.len() <= plen || !std.bytes.starts_with(raw, FUSE_DATA_LAYER_PREFIX) {
+        return .None
+    }
+    let i: u64 = plen
+    let v: u32 = 0u32
+    while i < raw.len() && raw[i] >= '0' && raw[i] <= '9' && i - plen < 4u64 {
+        v = v * 10u32 + (raw[i] - '0').to_u32()
+        i += 1u64
+    }
+    if i > plen && v >= 1u32 && v <= FUSE_MAX_EXTRA_DATA_LAYERS && i + 1u64 < raw.len()
+        && raw[i] == '/' && std.bytes.starts_with(raw[(i + 1u64)..raw.len()], "data/")
+    {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Strips a `marrow_layers/<k>/` wrapper when re-fusing a `.clot` so stacked `data/` layers stay associative.
+priv fn fuse_unwrap_data_layer_path(ns_path: str) -> str {
+    let raw: [u8] = ns_path
+    let plen: u64 = FUSE_DATA_LAYER_PREFIX.len()
+    if raw.len() <= plen || !std.bytes.starts_with(raw, FUSE_DATA_LAYER_PREFIX) {
+        return ns_path.clone()
+    }
+    let i: u64 = plen
+    while i < raw.len() && raw[i] >= '0' && raw[i] <= '9' {
+        i += 1u64
+    }
+    if i > plen && i + 1u64 < raw.len() && raw[i] == '/' && std.bytes.starts_with(raw[(i + 1u64)..raw.len()], "data/") {
+        return ns_path[(i + 1u64)..raw.len()].clone()
+    }
+    ns_path.clone()
+}
+
+priv fn fuse_is_stackable_data_path(ns_path: str) -> bool {
+    let raw: [u8] = ns_path
+    if raw.len() <= 6u64 || !std.bytes.starts_with(raw, "data/") {
+        return false
+    }
+    !fuse_is_tag_pack_path(ns_path)
+}
+
 priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_path: str, data: [u8]) -> bool {
-    if !st.saw_c_tag_ref && fuse_data_path_refs_c_tag(ns_path, data) {
+    let canon: str = fuse_unwrap_data_layer_path(ns_path)
+    if !st.saw_c_tag_ref && fuse_data_path_refs_c_tag(canon, data) {
         st.saw_c_tag_ref = true
     }
-    if fuse_is_tag_pack_path(ns_path) {
-        return fuse_stage_buffer_tag(mut st, ns_path, data)
+    if fuse_is_tag_pack_path(canon) {
+        return fuse_stage_buffer_tag(mut st, canon, data)
     }
-    fuse_stage_emit_vfs_raw(mut st, mut cb, ns_path, data)
+    if fuse_stage_emit_vfs_raw(mut st, mut cb, canon, data) {
+        return true
+    }
+    // Preserve colliding non-tag data/<ns>/... files as ordered extra layers for ResourceManager.listResourceStacks.
+    if fuse_is_stackable_data_path(canon) {
+        let h: u64 = std.hash.xxh64(canon, 0u64)
+        let prev: u32 = st.data_layer_counts.lookup(h) ?? 0u32
+        if prev < FUSE_MAX_EXTRA_DATA_LAYERS {
+            let next: u32 = prev + 1u32
+            let layer_path: str = "${FUSE_DATA_LAYER_PREFIX}${next}/${canon}"
+            if fuse_stage_emit_vfs_raw(mut st, mut cb, layer_path, data) {
+                st.data_layer_counts.insert(h, next)
+                return true
+            }
+        }
+    }
+    false
 }
 
 priv fn fuse_stage_add_c_tags_vfs(mut st: FuseAssetStage) -> u64 {
@@ -3654,6 +3722,7 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
         if n * FUSE_ASSET_STRIDE_BYTES != vfs_sec.len() {
             return .Err("${label}: malformed SECT_ASSET_VFS stride")
         }
+        let deferred_layers: Vec<(u32, str, Vec<u8>)> = Vec.new<(u32, str, Vec<u8>)>()
         let i: u64 = 0u64
         while i < n {
             let stored_h: u64 = std.bytes.load_u64_le(vfs_sec, i * 8u64)
@@ -3676,6 +3745,8 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
                         && fuse_is_bare_synthesized_client_item(p_str, d_bytes)
                     {
                         fuse_stage_defer_synth_vfs(mut st, p_str, d_bytes)
+                    } else if fuse_parse_data_layer_index(p_str) is .Some(lidx) {
+                        deferred_layers.push((lidx, p_str.clone(), fuse_clone_slice(d_bytes)))
                     } else {
                         let _added: bool = fuse_stage_add_vfs(mut st, mut cb, p_str, d_bytes)
                     }
@@ -3709,6 +3780,26 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
                 }
             }
             i += 1u64
+        }
+        if deferred_layers.len() > 0u64 {
+            // Replay layered data/ entries in ascending layer index order after base entries.
+            let la: u64 = 1u64
+            while la < deferred_layers.len() {
+                let lj: u64 = la
+                while lj > 0u64 && deferred_layers[lj].0 < deferred_layers[lj - 1u64].0 {
+                    let dl_sl: [(u32, str, Vec<u8>)] = deferred_layers.view_of_mut()
+                    let tmp: (u32, str, Vec<u8>) = std.mem.replace<(u32, str, Vec<u8>)>(mut dl_sl[lj], (0u32, "", Vec.new<u8>()))
+                    let prev: (u32, str, Vec<u8>) = std.mem.replace<(u32, str, Vec<u8>)>(mut dl_sl[lj - 1u64], move tmp)
+                    dl_sl[lj] = move prev
+                    lj -= 1u64
+                }
+                la += 1u64
+            }
+            let li: u64 = 0u64
+            while li < deferred_layers.len() {
+                let _added: bool = fuse_stage_add_vfs(mut st, mut cb, deferred_layers[li].1, deferred_layers[li].2.view_of())
+                li += 1u64
+            }
         }
     }
     let ci_r: u64 = 0u64
@@ -6788,8 +6879,8 @@ priv fn compile_mods_to_bmod_with_opts(
             stage_mod_orig_idx.push(orig_idx)
         } else if mods[orig_idx].hooks_mask != 0u64 || mods[orig_idx].ext_hooks_mask != 0u64 || mods[orig_idx].audio_tick {
             return .Err("mod '${mods[orig_idx].id}' declares hooks but is missing package.blood in '${mdir}'")
-        } else if mods[orig_idx].has_jobs || mods[orig_idx].terrain_preview {
-            return .Err("mod '${mods[orig_idx].id}' declares worker entrypoints but is missing package.blood in '${mdir}'")
+        } else if mods[orig_idx].has_jobs || mods[orig_idx].terrain_preview || mods[orig_idx].has_services {
+            return .Err("mod '${mods[orig_idx].id}' declares worker or service entrypoints but is missing package.blood in '${mdir}'")
         }
         oi += 1u64
     }

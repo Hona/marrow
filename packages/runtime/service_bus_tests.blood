@@ -1,0 +1,229 @@
+namespace runtime
+
+priv layer MockServiceBusDyn: LoaderDyn needs { sys.SysC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn retire_slot(_slot: u32) -> str { "" }
+    fn call(_dyn_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        trap_out[0u64] = 0u8
+        if op == wire.BMOD_OP_ABI_VER {
+            let h: u64 = std.hash.xxh64("accessories.api.v1", 0u64)
+            if a0 == 6u64 && a1 == 0u64 {
+                return (wire.BMOD_SERVICE_LIST_TAG | 1u64).to_i64()
+            }
+            if a0 == 7u64 && (a1 & 0xFFu64) == 0u64 && (a1 >> 16u64) == 0u64 {
+                let half: u64 = (a1 >> 8u64) & 0xFFu64
+                let word: u64 = if half == 0u64 { h & 0xFFFF_FFFFu64 } else { (h >> 32u64) & 0xFFFF_FFFFu64 }
+                return (wire.BMOD_SERVICE_LIST_TAG | word).to_i64()
+            }
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op != wire.BMOD_OP_SERVICE_CALL || a0 == 0u64 {
+            return -2i64
+        }
+        let desc: [u8; 64] = [0u8; 64]
+        sys.SysC.msys_mem_copy(a0, mut desc)
+        let svc_op: u16 = wire.get_u16_le(desc, 4u64)
+        let caller_caps: u64 = wire.get_u64_le(desc, 8u64)
+        let out_cap: u32 = wire.get_u32_le(desc, 44u64)
+        let out_ptr: u64 = wire.get_u64_le(desc, 48u64)
+        // slot_off 2 traps when svc_op == 99 or during emit op == 7.
+        if svc_op == 99u16 || (a1 == 2u64 && svc_op == 7u16) {
+            let msg: [u8] = "boom"
+            trap_out[0u64] = msg[0u64]
+            trap_out[1u64] = msg[1u64]
+            trap_out[2u64] = msg[2u64]
+            trap_out[3u64] = msg[3u64]
+            trap_out[4u64] = 0u8
+            return -1i64
+        }
+        // op 1: echo 8-byte authenticated caller_caps.
+        if svc_op == 1u16 {
+            let lbuf: [u8; 4] = [0u8; 4]
+            wire.put_u32_le(mut lbuf, 0u64, 8u32)
+            sys.SysC.msys_mem_write(a0 + 56u64, lbuf)
+            if out_cap < 8u32 {
+                return abi_vtable.SVC_ERR_TOO_SMALL.to_i64()
+            }
+            let r: [u8; 8] = [0u8; 8]
+            wire.put_u64_le(mut r, 0u64, caller_caps)
+            sys.SysC.msys_mem_write(out_ptr, r)
+            return 8i64
+        }
+        // op 7 (emit): reply with 1 byte = slot_off.
+        if svc_op == 7u16 {
+            let lbuf: [u8; 4] = [0u8; 4]
+            wire.put_u32_le(mut lbuf, 0u64, 1u32)
+            sys.SysC.msys_mem_write(a0 + 56u64, lbuf)
+            if out_cap < 1u32 {
+                return abi_vtable.SVC_ERR_TOO_SMALL.to_i64()
+            }
+            let r: [u8; 1] = [a1.to_u8()]
+            sys.SysC.msys_mem_write(out_ptr, r)
+            return 1i64
+        }
+        0i64
+    }
+}
+
+test "service_bus runtime dispatch, side-cap narrowing, cycle guard, trap isolation, data_revision, and MTAG custom" {
+    provide { sys.SysC, RtC } {
+        // 1. C-level IPC stack cycle and depth guard.
+        assert RtC.mrt_ipc_push(1u32, 1u32) == 0i32
+        assert RtC.mrt_ipc_push(1u32, 2u32) == 1i32
+        assert RtC.mrt_ipc_push(2u32, 1u32) == 0i32
+        assert RtC.mrt_ipc_push(2u32, 3u32) == 1i32
+        assert RtC.mrt_ipc_push(3u32, 4u32) == 1i32
+        assert RtC.mrt_ipc_push(4u32, 5u32) == 1i32
+        assert RtC.mrt_ipc_depth() == 4u32
+        assert RtC.mrt_ipc_push(5u32, 6u32) == 0i32
+        RtC.mrt_ipc_pop(5u32)
+        RtC.mrt_ipc_pop(4u32)
+        RtC.mrt_ipc_pop(3u32)
+        RtC.mrt_ipc_pop(2u32)
+        assert RtC.mrt_ipc_depth() == 0u32
+
+        // 2. Service bus dispatch on an isolated HostBridge box.
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            RtC.mrt_slot_caps_set(10u32, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(11u32, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(12u32, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(13u32, 0u64, 0u32)
+        }
+        let all_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_WORLD_WRITE | abi_vtable.SVC_BIT_UI
+        RtC.mrt_slot_caps_set(10u32, all_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(11u32, all_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(12u32, all_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(13u32, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_DATA, BMOD_SLOT_FLAG_ACTIVE)
+
+        let in_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        defer {
+            RtC.mrt_free(in_addr)
+            RtC.mrt_free(out_addr)
+        }
+
+        provide { LoaderDyn = MockServiceBusDyn } {
+            let hashes: Vec<u64> = query_slot_service_hashes(0u32, 0u32)
+            let sh: u64 = std.hash.xxh64("accessories.api.v1", 0u64)
+            assert hashes.len() == 1u64 && hashes[0u64] == sh
+            rt_sb_register_slot_in_bridge(10u32, 0u32, 0u32, 20u32, true, hashes.view_of())
+            rt_sb_register_slot_in_bridge(11u32, 0u32, 1u32, 5u32, true, [])
+            rt_sb_register_slot_in_bridge(12u32, 0u32, 2u32, 10u32, true, [])
+
+            // Call on client domain (0): caller_caps must NOT contain WORLD_WRITE!
+            let req: [u8; 16] = [0u8; 16]
+            assert marrow.encode_service_call_req_hdr(mut req, sh, 1u16, 0u32)
+            sys.SysC.msys_mem_write(in_addr, req)
+            let rc_cli: i32 = rt_sb_dispatch_with_dyn(bh, 0u32, false, all_caps, BMOD_SLOT_FLAG_ACTIVE, 11u32, marrow.OP_CORE_SERVICE_CALL, in_addr, 16u32, out_addr, 64u32)
+            assert rc_cli == 24i32
+            let resp: [u8; 64] = [0u8; 64]
+            sys.SysC.msys_mem_copy(out_addr, mut resp)
+            assert wire.get_i64_le(resp, 0u64) == 8i64
+            let seen_cli_caps: u64 = wire.get_u64_le(resp, 16u64)
+            assert (seen_cli_caps & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64
+            assert (seen_cli_caps & abi_vtable.SVC_BIT_UI) != 0u64
+            // Provider's full caps restored after call.
+            assert RtC.mrt_slot_caps_get(10u32) == all_caps
+
+            // Call on server domain (1): caller_caps contains WORLD_WRITE, not UI.
+            let rc_srv: i32 = rt_sb_dispatch_with_dyn(bh, 1u32, false, all_caps, BMOD_SLOT_FLAG_ACTIVE, 11u32, marrow.OP_CORE_SERVICE_CALL, in_addr, 16u32, out_addr, 64u32)
+            assert rc_srv == 24i32
+            sys.SysC.msys_mem_copy(out_addr, mut resp)
+            let seen_srv_caps: u64 = wire.get_u64_le(resp, 16u64)
+            assert (seen_srv_caps & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64
+            assert (seen_srv_caps & abi_vtable.SVC_BIT_UI) == 0u64
+
+            // Self-call rejected with SERVICE_ERR_REENTRANT (-2).
+            let rc_self: i32 = rt_sb_dispatch_with_dyn(bh, 1u32, false, all_caps, BMOD_SLOT_FLAG_ACTIVE, 10u32, marrow.OP_CORE_SERVICE_CALL, in_addr, 16u32, out_addr, 64u32)
+            assert rc_self == 16i32
+            sys.SysC.msys_mem_copy(out_addr, mut resp)
+            assert wire.get_i64_le(resp, 0u64) == marrow.SERVICE_ERR_REENTRANT
+
+            // Buffer too small returns SERVICE_ERR_TOO_SMALL (-3) with total_len = 8.
+            let rc_sm: i32 = rt_sb_dispatch_with_dyn(bh, 1u32, false, all_caps, BMOD_SLOT_FLAG_ACTIVE, 11u32, marrow.OP_CORE_SERVICE_CALL, in_addr, 16u32, out_addr, 20u32)
+            assert rc_sm == 16i32
+            sys.SysC.msys_mem_copy(out_addr, mut resp)
+            assert wire.get_i64_le(resp, 0u64) == marrow.SERVICE_ERR_TOO_SMALL
+            assert wire.get_u32_le(resp, 8u64) == 8u32
+
+            // Subscribe: slot 13 (no has_services) denied; slots 10 (rank 20), 11 (rank 5), 12 (rank 10, traps) allowed.
+            let th: u64 = std.hash.xxh64("accessories.event.death", 0u64)
+            let sreq: [u8; 9] = [0u8; 9]
+            wire.put_u64_le(mut sreq, 0u64, th)
+            sreq[8u64] = 1u8
+            sys.SysC.msys_mem_write(in_addr, sreq)
+            let b1: [u8; 1] = [0u8; 1]
+            assert rt_sb_dispatch_with_dyn(bh, 1u32, false, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 13u32, marrow.OP_CORE_SERVICE_SUBSCRIBE, in_addr, 9u32, out_addr, 8u32) == 1i32
+            sys.SysC.msys_mem_copy(out_addr, mut b1)
+            assert b1[0u64] == 0u8
+            let _ = rt_sb_dispatch_with_dyn(bh, 1u32, false, all_caps, BMOD_SLOT_FLAG_ACTIVE, 10u32, marrow.OP_CORE_SERVICE_SUBSCRIBE, in_addr, 9u32, out_addr, 8u32)
+            let _ = rt_sb_dispatch_with_dyn(bh, 1u32, false, all_caps, BMOD_SLOT_FLAG_ACTIVE, 11u32, marrow.OP_CORE_SERVICE_SUBSCRIBE, in_addr, 9u32, out_addr, 8u32)
+            let _ = rt_sb_dispatch_with_dyn(bh, 1u32, false, all_caps, BMOD_SLOT_FLAG_ACTIVE, 12u32, marrow.OP_CORE_SERVICE_SUBSCRIBE, in_addr, 9u32, out_addr, 8u32)
+
+            // Emit from slot 13: slot 11 (rank 5) first, slot 12 (rank 10) traps and is isolated, slot 10 (rank 20) last!
+            assert marrow.encode_service_call_req_hdr(mut req, th, 7u16, 0u32)
+            sys.SysC.msys_mem_write(in_addr, req)
+            let rc_em: i32 = rt_sb_dispatch_with_dyn(bh, 1u32, false, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 13u32, marrow.OP_CORE_SERVICE_EMIT, in_addr, 16u32, out_addr, 64u32)
+            assert rc_em == 34i32
+            sys.SysC.msys_mem_copy(out_addr, mut resp)
+            assert wire.get_i64_le(resp, 0u64) == 18i64
+            let cur: u64 = 0u64
+            assert marrow.decode_service_emit_next(resp[16u64..34u64], mut cur) == .Some((11u32, 8u64, 9u64))
+            assert resp[24u64] == 1u8
+            assert marrow.decode_service_emit_next(resp[16u64..34u64], mut cur) == .Some((10u32, 17u64, 18u64))
+            assert resp[33u64] == 0u8
+
+            // Pending trap from slot 12 captured.
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let traps: Vec<ServicePendingTrap> = rt_sb_take_pending_traps(mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+            assert traps.len() == 1u64 && traps[0u64].mod_slot == 12u32 && traps[0u64].msg == "boom"
+
+            // Quarantined provider returns NOT_FOUND.
+            RtC.mrt_slot_caps_set(10u32, 0u64, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)
+            assert marrow.encode_service_call_req_hdr(mut req, sh, 1u16, 0u32)
+            sys.SysC.msys_mem_write(in_addr, req)
+            let _ = rt_sb_dispatch_with_dyn(bh, 1u32, false, all_caps, BMOD_SLOT_FLAG_ACTIVE, 11u32, marrow.OP_CORE_SERVICE_CALL, in_addr, 16u32, out_addr, 64u32)
+            sys.SysC.msys_mem_copy(out_addr, mut resp)
+            assert wire.get_i64_le(resp, 0u64) == marrow.SERVICE_ERR_NOT_FOUND
+        }
+
+        // 3. CTL_DATA_REVISION + OP_DATA_LIST_RESOURCES .Assets capability denial.
+        let rev_b: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut rev_b, 0u64, 42u64)
+        assert ctl_handle_data_revision(rev_b) == CTL_OK
+        assert mrt_svc_dispatch(abi_vtable.SVC_DATA, 0u64, 13u32, marrow.OP_DATA_REVISION, 0u64, 0u32, out_addr, 8u32) == 8i32
+        let rev_out: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(out_addr, mut rev_out)
+        assert wire.get_u64_le(rev_out, 0u64) == 42u64
+
+        let lreq: Vec<u8> = marrow.encode_data_list_req(0u8, "accessories/slot", ".json", 0u32, 64u32)
+        sys.SysC.msys_mem_write(in_addr, lreq.view_of())
+        assert mrt_svc_dispatch(abi_vtable.SVC_DATA, 0u64, 13u32, marrow.OP_DATA_LIST_RESOURCES, in_addr, lreq.len().to_u32(), out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+
+        // 4. MTAG_FLAG_CUSTOM enchantment tag lookup.
+        let ench_reg: u64 = std.hash.xxh64("minecraft:enchantment", 0u64)
+        let tag_h: u64 = std.hash.xxh64("accessories:valid_for_redirection", 0u64)
+        let mend_h: u64 = std.hash.xxh64("minecraft:mending", 0u64)
+        let ckey: u64 = rt_mtag_custom_key(ench_reg, tag_h)
+        let mtag: [u8; 72] = [0u8; 72]
+        wire.put_u32_le(mut mtag, 0u64, RT_MTAG_MAGIC)
+        wire.put_u32_le(mut mtag, 4u64, RT_MTAG_VERSION)
+        wire.put_u32_le(mut mtag, 8u64, 1u32)
+        wire.put_u32_le(mut mtag, 12u64, 1u32)
+        wire.put_u32_le(mut mtag, 40u64, RT_MTAG_FLAG_CUSTOM)
+        wire.put_u32_le(mut mtag, 44u64, 1u32)
+        wire.put_u64_le(mut mtag, 48u64, ckey)
+        wire.put_u32_le(mut mtag, 56u64, 0u32)
+        wire.put_u32_le(mut mtag, 60u64, 1u32)
+        wire.put_u64_le(mut mtag, 64u64, mend_h)
+        assert rt_mtag_has_any_std_kind(mtag, tag_h, mend_h)
+        assert !rt_mtag_has_any_std_kind(mtag, tag_h, std.hash.xxh64("minecraft:sharpness", 0u64))
+    }
+}

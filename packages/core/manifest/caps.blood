@@ -187,17 +187,19 @@ pub const HOOK_ENTITY_INTERACT: u64 = 1u64 << 52u64
 pub const HOOK_DEBUG_KEY: u64 = 1u64 << 53u64
 
 /// Number of assigned extended hooks dispatched through `wire.BMOD_OP_EXT_HOOK` (0 canonical `HOOK_*` bits).
-pub const EXT_HOOK_COUNT: u32 = 3u32
+pub const EXT_HOOK_COUNT: u32 = 4u32
 /// Extended hook bit `0`: server-side player death (`on_player_death(ev: marrow.PlayerDeathEvent)`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = wire.EXT_HOOK_PLAYER_DEATH
 /// Extended hook bit `1`: server-side player respawn (`on_player_respawn(ev: marrow.PlayerRespawnEvent)`).
 pub const EXT_HOOK_PLAYER_RESPAWN: u64 = wire.EXT_HOOK_PLAYER_RESPAWN
 /// Extended hook bit `2`: server-side `MarrowEntity` lifecycle (`on_entity_event()`).
 pub const EXT_HOOK_ENTITY_EVENT: u64 = wire.EXT_HOOK_ENTITY_EVENT
+/// Extended hook bit `3`: server-side entity tracking start/stop (`on_entity_track(ev: marrow.EntityTrackEvent)`).
+pub const EXT_HOOK_ENTITY_TRACK: u64 = wire.EXT_HOOK_ENTITY_TRACK
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = wire.EXT_HOOK_VALID_MASK
 /// Extended hook bits whose canonical domain is `.Server`.
-pub const EXT_HOOK_SERVER_MASK: u64 = EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT
+pub const EXT_HOOK_SERVER_MASK: u64 = EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK
 /// Extended hook bits whose canonical domain is `.Client`.
 pub const EXT_HOOK_CLIENT_MASK: u64 = 0u64
 
@@ -343,6 +345,8 @@ pub fn ext_hook_from_name(name: str) -> Option<u64> {
         .Some(EXT_HOOK_PLAYER_RESPAWN)
     } else if bytes_eq(key, "EntityEvent") {
         .Some(EXT_HOOK_ENTITY_EVENT)
+    } else if bytes_eq(key, "EntityTrack") {
+        .Some(EXT_HOOK_ENTITY_TRACK)
     } else {
         .None
     }
@@ -354,6 +358,7 @@ pub fn ext_hook_name(bit: u32) -> str {
         0u32 => "PlayerDeath",
         1u32 => "PlayerRespawn",
         2u32 => "EntityEvent",
+        3u32 => "EntityTrack",
         _ => "",
     }
 }
@@ -364,6 +369,7 @@ pub fn ext_hook_fn_name(bit: u32) -> str {
         0u32 => "on_player_death",
         1u32 => "on_player_respawn",
         2u32 => "on_entity_event",
+        3u32 => "on_entity_track",
         _ => "",
     }
 }
@@ -374,6 +380,7 @@ pub fn ext_hook_param_sig(bit: u32) -> str {
         0u32 => "ev: marrow.PlayerDeathEvent",
         1u32 => "ev: marrow.PlayerRespawnEvent",
         2u32 => "",
+        3u32 => "ev: marrow.EntityTrackEvent",
         _ => "",
     }
 }
@@ -384,6 +391,7 @@ pub fn ext_hook_required_caps(bit: u32) -> u64 {
         0u32 => CAP_WORLD_READ,
         1u32 => CAP_WORLD_READ,
         2u32 => CAP_WORLD_WRITE,
+        3u32 => CAP_WORLD_READ,
         _ => 0u64,
     }
 }
@@ -391,7 +399,7 @@ pub fn ext_hook_required_caps(bit: u32) -> u64 {
 /// Returns the bitmask of extended hooks dispatched by the live host for packed Minecraft version `mc_code`.
 pub fn host_dispatched_ext_hooks_mask(mc_code: u32) -> u64 {
     if mc_code == wire.MC_26_4_1 {
-        EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT
+        EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK
     } else {
         0u64
     }

@@ -94,6 +94,8 @@ pub struct BmodSlot {
     pub gen_preview: bool
     /// `true` when this slot's manifest declared `.AudioTick` in `hooks` (exports `BMOD_OP_AUDIO_TICK`).
     pub audio_tick: bool
+    /// `true` when this slot's manifest declared `has_services: true` (exports `BMOD_OP_SERVICE_CALL`).
+    pub has_services: bool
     /// `true` when this slot's manifest declared `manifest.CAP_GEN` (`.Gen`).
     pub has_cap_gen: bool
     /// Canonical `SECT_TOPO_ORDER` sort key (`TP_TOPO_RANK_DEFAULT` uses `slot * 256`).
@@ -195,6 +197,7 @@ pub fn bmod_slot_empty() -> BmodSlot {
         has_jobs: false,
         gen_preview: false,
         audio_tick: false,
+        has_services: false,
         has_cap_gen: false,
         topo_rank: TP_TOPO_RANK_DEFAULT,
         version: "",
@@ -908,6 +911,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     rt_container_unload_slot(mut b, slot)
     rt_bulk_net_close_slot(mut b, slot)
     rt_world_query_close_slot(mut b, slot)
+    rt_sb_close_slot(mut b, slot)
     rt_tp_clear_provider_cfg(mut b, slot)
     rt_hud_phase_clear_slot(mut b, slot)
     rt_slot_mod_id_clear(mut b, slot)
@@ -8569,6 +8573,15 @@ priv fn svc_dispatch_data(
         }
     } else if op >= marrow.OP_DATA_TAG_IDS && op <= marrow.OP_DATA_ENTRY_TAGS {
         svc_data_tag_strings(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_DATA_REVISION {
+        if in_bytes.len() != 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx_rev: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl_rev: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_rev)
+        let rev: u64 = b_sl_rev[0u64].data_revision
+        rt_box_put<HostBridge>(bh, move b_bx_rev)
+        svc_reply_u64(out_ptr, out_cap, rev)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -10613,6 +10626,12 @@ priv fn svc_dispatch_with_handles_aux(
     if svc_id == abi_vtable.SVC_UI && rt_is_ui_debug_op(op) {
         return rt_dispatch_ui_debug_svc(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
+    if svc_id == abi_vtable.SVC_CORE && rt_sb_is_core_service_op(op) {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if svc_id == abi_vtable.SVC_DATA && (op == marrow.OP_DATA_LIST_RESOURCES || op == marrow.OP_DATA_READ_RESOURCE) {
+        return rt_data_res_dispatch(bh, granted_caps, op, in_ptr, in_len, out_ptr, out_cap)
+    }
     let has_saved_mod: bool = false
     let prev_mod_slot: u32 = NO_ACTIVE_MOD_SLOT
     let prev_mod_id: Option<str> = .None
@@ -10928,6 +10947,11 @@ priv fn mrt_svc_dispatch_inner(
         raw_granted & manifest.SVC_MASK_AUDIO_TICK
     } else {
         raw_granted
+    }
+    if svc_id == abi_vtable.SVC_CORE && rt_sb_is_core_service_op(op) {
+        return provide { LoaderDyn = LiveLoaderDyn } {
+            rt_sb_dispatch_with_dyn(bh, dom, locked_here, granted, flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
+        }
     }
     let ah: u64 = if svc_id == abi_vtable.SVC_UI && (op == marrow.OP_UI_SPRITE || op == marrow.OP_UI_SPRITE_EX) {
         rt_gl_aux_ensure_slot()

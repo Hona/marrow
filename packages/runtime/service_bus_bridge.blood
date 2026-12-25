@@ -1,0 +1,897 @@
+namespace runtime
+
+// Cross-mod synchronous runtime service/IPC and topic bus (`Core.service_*`)
+// plus stacked `ResourceManager` data-file discovery (`Data.data_revision`,
+// `Data.list_data_resources`, `Data.read_data_resource`).
+//
+// Lazily boxed on `HostBridge.service_bus` so packs without `has_services: true`
+// pay zero heap allocations and zero dispatch overhead.
+
+/// Host-only control key publishing the monotonic server datapack revision (8-byte LE `u64`).
+pub const CTL_DATA_REVISION: str = "marrow.ctl.data_revision"
+
+/// Synchronous host-query opcode matching `HostQueryCodec.OP_DATA_LIST_RESOURCES`.
+pub const HQ_DATA_LIST_RESOURCES: u32 = 25u32
+/// Synchronous host-query opcode matching `HostQueryCodec.OP_DATA_READ_RESOURCE`.
+pub const HQ_DATA_READ_RESOURCE: u32 = 26u32
+
+priv const SB_MAX_PENDING_TRAPS: u64 = 64u64
+priv const SB_MAX_PROVIDERS: u64 = 4096u64
+
+/// One mod slot that declared `has_services: true` (exports `wire.BMOD_OP_SERVICE_CALL`).
+@derive(Copy, Eq)
+pub struct ServiceSlotEntry {
+    /// Logical Marrow mod slot (`0..255`).
+    pub mod_slot: u32
+    /// Backing `dynload.c` module slot.
+    pub dyn_slot: u32
+    /// Child slot offset inside a fused `.bmod` (`0` for single-mod `.bmod`).
+    pub slot_off: u32
+    /// Deterministic topological rank (lower runs first).
+    pub topo_rank: u32
+    /// `true` while the slot is active, enabled, and not quarantined.
+    pub active: bool
+}
+
+/// One manifest-declared `provides` service binding routed to `mod_slot`.
+@derive(Copy, Eq)
+pub struct ServiceProviderEntry {
+    /// `xxh64(provides_token, 0)`.
+    pub service_hash: u64
+    /// Owning logical mod slot (`0..255`).
+    pub mod_slot: u32
+    /// Deterministic topological rank of the owning slot.
+    pub topo_rank: u32
+}
+
+/// One `Core.service_subscribe` topic registration.
+@derive(Copy, Eq)
+pub struct ServiceSubEntry {
+    /// `xxh64(topic_name, 0)`.
+    pub topic_hash: u64
+    /// Subscribed logical mod slot (`0..255`).
+    pub mod_slot: u32
+}
+
+/// Deferred trap captured during a nested `BMOD_OP_SERVICE_CALL`, drained into `record_slot_trap`
+/// by `flush_bridge_outputs` so `SLOT_CORE` is never double-taken during exclusive hooks.
+pub struct ServicePendingTrap {
+    /// Trapping provider/subscriber logical mod slot.
+    pub mod_slot: u32
+    /// Trap message copied from `dynload.c`.
+    pub msg: str
+}
+
+/// Lazily boxed runtime state for the cross-mod service/IPC and topic bus.
+pub struct ServiceBusState {
+    /// All slots currently registered with `has_services: true`.
+    pub slots: Vec<ServiceSlotEntry>
+    /// Manifest-declared `provides` service bindings (sorted by `topo_rank, mod_slot` on lookup).
+    pub providers: Vec<ServiceProviderEntry>
+    /// Active topic subscriptions (`<= SERVICE_MAX_TOPICS_TOTAL`).
+    pub subs: Vec<ServiceSubEntry>
+    /// Traps recorded during synchronous IPC calls waiting for `flush_bridge_outputs`.
+    pub pending_traps: Vec<ServicePendingTrap>
+}
+
+/// Returns an empty `ServiceBusState`.
+pub fn rt_service_bus_state_new() -> ServiceBusState {
+    ServiceBusState {
+        slots: Vec.new<ServiceSlotEntry>()
+        providers: Vec.new<ServiceProviderEntry>()
+        subs: Vec.new<ServiceSubEntry>()
+        pending_traps: Vec.new<ServicePendingTrap>()
+    }
+}
+
+/// Returns `true` when `op` is one of the four `Core.service_*` opcodes (`24..27`).
+@budget(max_heap_allocs: 0)
+pub fn rt_sb_is_core_service_op(op: u32) -> bool {
+    op == marrow.OP_CORE_SERVICE_EXISTS
+        || op == marrow.OP_CORE_SERVICE_CALL
+        || op == marrow.OP_CORE_SERVICE_SUBSCRIBE
+        || op == marrow.OP_CORE_SERVICE_EMIT
+}
+
+priv fn sb_ensure_box(mut b: HostBridge) -> std.Box<ServiceBusState> {
+    match std.mem.take<Option<std.Box<ServiceBusState>>>(mut b.service_bus) {
+        .Some(bx) => move bx,
+        .None => std.Box.new<ServiceBusState>(rt_service_bus_state_new()),
+    }
+}
+
+priv fn sb_norm_rank(mod_slot: u32, topo_rank: u32) -> u32 {
+    if topo_rank == TP_TOPO_RANK_DEFAULT { mod_slot * 256u32 } else { topo_rank }
+}
+
+priv fn sb_remove_slot_in(mut sb: ServiceBusState, mod_slot: u32) {
+    let i: u64 = 0u64
+    while i < sb.slots.len() {
+        if sb.slots[i].mod_slot == mod_slot {
+            let last: u64 = sb.slots.len() - 1u64
+            let popped: Option<ServiceSlotEntry> = try { .Some(sb.slots.pop()?) } catch { std.NotFound { .. } => .None }
+            if popped is .Some(tail) && i < last {
+                sb.slots[i] = tail
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    let pi: u64 = 0u64
+    while pi < sb.providers.len() {
+        if sb.providers[pi].mod_slot == mod_slot {
+            let last: u64 = sb.providers.len() - 1u64
+            let popped: Option<ServiceProviderEntry> = try { .Some(sb.providers.pop()?) } catch { std.NotFound { .. } => .None }
+            if popped is .Some(tail) && pi < last {
+                sb.providers[pi] = tail
+            }
+        } else {
+            pi += 1u64
+        }
+    }
+    let si: u64 = 0u64
+    while si < sb.subs.len() {
+        if sb.subs[si].mod_slot == mod_slot {
+            let last: u64 = sb.subs.len() - 1u64
+            let popped: Option<ServiceSubEntry> = try { .Some(sb.subs.pop()?) } catch { std.NotFound { .. } => .None }
+            if popped is .Some(tail) && si < last {
+                sb.subs[si] = tail
+            }
+        } else {
+            si += 1u64
+        }
+    }
+}
+
+/// Removes all service bindings and topic subscriptions owned by `mod_slot`.
+pub fn rt_sb_close_slot(mut b: HostBridge, mod_slot: u32) {
+    if b.service_bus is .None {
+        return
+    }
+    let bx: std.Box<ServiceBusState> = sb_ensure_box(mut b)
+    let sl: [ServiceBusState] = std.Box.view_of_mut<ServiceBusState>(mut bx)
+    sb_remove_slot_in(mut sl[0u64], mod_slot)
+    b.service_bus = .Some(move bx)
+}
+
+/// Queries the manifest `provides` service hashes advertised by `(dyn_slot, slot_off)` via `BMS1`.
+priv fn query_slot_service_hashes(dyn_slot: u32, slot_off: u32) -> Vec<u64> needs { LoaderDyn } {
+    let out: Vec<u64> = Vec.new<u64>()
+    if slot_off > 255u32 {
+        return out
+    }
+    let trap_buf: [u8; 256] = [0u8; 256]
+    trap_buf[0u64] = 0u8
+    let rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 6u64, slot_off.to_u64(), mut trap_buf)
+    if trap_buf[0u64] != 0u8 || rc <= 0i64 {
+        return out
+    }
+    let u: u64 = rc.to_u64()
+    if (u & 0xFFFF_FFFF_0000_0000u64) != wire.BMOD_SERVICE_LIST_TAG {
+        return out
+    }
+    let raw_cnt: u64 = u & 0xFFFF_FFFFu64
+    let cnt: u32 = if raw_cnt > wire.BMOD_MAX_SERVICES_PER_SLOT.to_u64() {
+        wire.BMOD_MAX_SERVICES_PER_SLOT
+    } else {
+        raw_cnt.to_u32()
+    }
+    let i: u32 = 0u32
+    while i < cnt {
+        let arg_lo: u64 = (i.to_u64() << 16u64) | (slot_off.to_u64() & 0xFFu64)
+        let arg_hi: u64 = (i.to_u64() << 16u64) | (1u64 << 8u64) | (slot_off.to_u64() & 0xFFu64)
+        trap_buf[0u64] = 0u8
+        let rlo: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 7u64, arg_lo, mut trap_buf)
+        if trap_buf[0u64] != 0u8 || rlo <= 0i64 {
+            break
+        }
+        trap_buf[0u64] = 0u8
+        let rhi: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 7u64, arg_hi, mut trap_buf)
+        if trap_buf[0u64] != 0u8 || rhi <= 0i64 {
+            break
+        }
+        let ulo: u64 = rlo.to_u64()
+        let uhi: u64 = rhi.to_u64()
+        if (ulo & 0xFFFF_FFFF_0000_0000u64) != wire.BMOD_SERVICE_LIST_TAG
+            || (uhi & 0xFFFF_FFFF_0000_0000u64) != wire.BMOD_SERVICE_LIST_TAG
+        {
+            break
+        }
+        let h: u64 = (ulo & 0xFFFF_FFFFu64) | ((uhi & 0xFFFF_FFFFu64) << 32u64)
+        if h != 0u64 && !out.contains(h) {
+            out.push(h)
+        }
+        i += 1u32
+    }
+    out
+}
+
+/// Registers a `has_services: true` slot and its `provides` hashes in the active `HostBridge`.
+pub fn rt_sb_register_slot_in_bridge(
+    mod_slot: u32,
+    dyn_slot: u32,
+    slot_off: u32,
+    topo_rank: u32,
+    active: bool,
+    hashes: [u64],
+) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 || mod_slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let bx: std.Box<ServiceBusState> = sb_ensure_box(mut b_sl[0u64])
+    let sl: [ServiceBusState] = std.Box.view_of_mut<ServiceBusState>(mut bx)
+    sb_remove_slot_in(mut sl[0u64], mod_slot)
+    let rank: u32 = sb_norm_rank(mod_slot, topo_rank)
+    sl[0u64].slots.push(ServiceSlotEntry {
+        mod_slot: mod_slot
+        dyn_slot: dyn_slot
+        slot_off: slot_off
+        topo_rank: rank
+        active: active
+    })
+    let i: u64 = 0u64
+    while i < hashes.len() && sl[0u64].providers.len() < SB_MAX_PROVIDERS {
+        let h: u64 = hashes[i]
+        if h != 0u64 {
+            sl[0u64].providers.push(ServiceProviderEntry {
+                service_hash: h
+                mod_slot: mod_slot
+                topo_rank: rank
+            })
+        }
+        i += 1u64
+    }
+    b_sl[0u64].service_bus = .Some(move bx)
+}
+
+/// Synchronizes `active` flags and `topo_rank` in `b.service_bus` from `ldr`.
+pub fn rt_sb_sync_from_loader(ldr: BmodLoader, mut b: HostBridge) {
+    if b.service_bus is .None {
+        return
+    }
+    let bx: std.Box<ServiceBusState> = sb_ensure_box(mut b)
+    let sl: [ServiceBusState] = std.Box.view_of_mut<ServiceBusState>(mut bx)
+    let i: u64 = 0u64
+    while i < sl[0u64].slots.len() {
+        let ms: u32 = sl[0u64].slots[i].mod_slot
+        let su: u64 = ms.to_u64()
+        if su < ldr.slots.len() && ldr.slots[su].active && ldr.slots[su].has_services {
+            let live: bool = ldr.slots[su].enabled && !ldr.slots[su].quarantined
+            let rank: u32 = sb_norm_rank(ms, ldr.slots[su].topo_rank)
+            sl[0u64].slots[i].active = live
+            sl[0u64].slots[i].topo_rank = rank
+            let pi: u64 = 0u64
+            while pi < sl[0u64].providers.len() {
+                if sl[0u64].providers[pi].mod_slot == ms {
+                    sl[0u64].providers[pi].topo_rank = rank
+                }
+                pi += 1u64
+            }
+            i += 1u64
+        } else {
+            sb_remove_slot_in(mut sl[0u64], ms)
+        }
+    }
+    b.service_bus = .Some(move bx)
+}
+
+/// Takes all pending IPC traps from `b.service_bus` (zero-alloc when empty).
+pub fn rt_sb_take_pending_traps(mut b: HostBridge) -> Vec<ServicePendingTrap> {
+    if b.service_bus is .None {
+        return Vec.new<ServicePendingTrap>()
+    }
+    let bx: std.Box<ServiceBusState> = sb_ensure_box(mut b)
+    let sl: [ServiceBusState] = std.Box.view_of_mut<ServiceBusState>(mut bx)
+    let out: Vec<ServicePendingTrap> = if sl[0u64].pending_traps.len() > 0u64 {
+        std.mem.take<Vec<ServicePendingTrap>>(mut sl[0u64].pending_traps)
+    } else {
+        Vec.new<ServicePendingTrap>()
+    }
+    b.service_bus = .Some(move bx)
+    out
+}
+
+/// Applies drained IPC traps to `core.loader` (3-in-60s quarantine rule) and `core.agent`.
+priv fn rt_sb_apply_pending_traps(
+    mut core: RuntimeCore,
+    traps: Vec<ServicePendingTrap>,
+    now_ns: u64,
+    frame_addr: u64,
+) needs { sys.SysC, RtC } {
+    if traps.len() == 0u64 {
+        return
+    }
+    let q_before: u32 = core.loader.quarantined_count
+    let i: u64 = 0u64
+    while i < traps.len() {
+        let slot_u: u32 = traps[i].mod_slot
+        let li: u64 = slot_u.to_u64()
+        if li < core.loader.slots.len() && core.loader.slots[li].active {
+            let mid: str = resolve_dynamic_mod_label(core, slot_u)
+            let msg: str = traps[i].msg.clone()
+            core.last_error = msg.clone()
+            let was_q: bool = core.loader.slots[li].quarantined
+            let newly_q: bool = !was_q && record_slot_trap(mut core.loader, slot_u, now_ns, msg.clone())
+            agent.note_loader_trap(mut core.agent, slot_u, mid, msg, newly_q)
+            if newly_q {
+                let _d: bool = rt_emit_diag(
+                    core,
+                    DIAG_SEV_ERROR,
+                    slot_u.to_i16(),
+                    "MOD_QUARANTINED",
+                    "${mid} quarantined after 3 traps in 60s (service IPC): ${msg}",
+                )
+            }
+        }
+        i += 1u64
+    }
+    if core.loader.quarantined_count != q_before {
+        rt_sync_after_dyn_quarantine(mut core, frame_addr)
+    }
+}
+
+priv fn sb_slot_is_live_c(mod_slot: u32) -> bool needs { RtC } {
+    let fl: u32 = RtC.mrt_slot_flags_get(mod_slot)
+    (fl & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (fl & BMOD_SLOT_FLAG_QUARANTINED) == 0u32
+}
+
+priv fn sb_find_slot_entry(sb: ServiceBusState, mod_slot: u32) -> Option<ServiceSlotEntry> {
+    let i: u64 = 0u64
+    while i < sb.slots.len() {
+        if sb.slots[i].mod_slot == mod_slot {
+            return .Some(sb.slots[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sb_find_provider(sb: ServiceBusState, service_hash: u64) -> Option<ServiceSlotEntry> needs { RtC } {
+    let best: Option<ServiceSlotEntry> = .None
+    let i: u64 = 0u64
+    while i < sb.providers.len() {
+        if sb.providers[i].service_hash == service_hash {
+            let ms: u32 = sb.providers[i].mod_slot
+            if sb_slot_is_live_c(ms) {
+                if sb_find_slot_entry(sb, ms) is .Some(se) {
+                    if se.active {
+                        let better: bool = match best {
+                            .None => true,
+                            .Some(cur) => se.topo_rank < cur.topo_rank || (se.topo_rank == cur.topo_rank && se.mod_slot < cur.mod_slot),
+                        }
+                        if better {
+                            best = .Some(se)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn sb_collect_subscribers(sb: ServiceBusState, topic_hash: u64) -> Vec<ServiceSlotEntry> needs { RtC } {
+    let out: Vec<ServiceSlotEntry> = Vec.new<ServiceSlotEntry>()
+    let i: u64 = 0u64
+    while i < sb.subs.len() {
+        if sb.subs[i].topic_hash == topic_hash {
+            let ms: u32 = sb.subs[i].mod_slot
+            if sb_slot_is_live_c(ms) {
+                if sb_find_slot_entry(sb, ms) is .Some(se) {
+                    if se.active {
+                        out.push(se)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Sort deterministically by (topo_rank ASC, mod_slot ASC).
+    let a: u64 = 1u64
+    while a < out.len() {
+        let j: u64 = a
+        while j > 0u64 {
+            let cur: ServiceSlotEntry = out[j]
+            let prev: ServiceSlotEntry = out[j - 1u64]
+            if cur.topo_rank < prev.topo_rank || (cur.topo_rank == prev.topo_rank && cur.mod_slot < prev.mod_slot) {
+                out[j] = prev
+                out[j - 1u64] = cur
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        a += 1u64
+    }
+    out
+}
+
+priv fn sb_reply_hdr(out_ptr: u64, out_cap: u32, status: i64, total_len: u32, copy_n: u32) -> i32 needs { sys.SysC } {
+    if out_cap.to_u64() < marrow.SERVICE_CALL_RESP_HDR_BYTES {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let hdr: [u8; 16] = [0u8; 16]
+    let _ok: bool = marrow.encode_service_call_resp_hdr(mut hdr, status, total_len, copy_n)
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    (marrow.SERVICE_CALL_RESP_HDR_BYTES + copy_n.to_u64()).to_i32()
+}
+
+priv fn sb_allowed_svc_for_domain(dom: u32, is_server_hook: bool) -> (u64, u16) {
+    if dom == MRT_DOMAIN_AUDIO {
+        (manifest.SVC_MASK_AUDIO_TICK, 0u16)
+    } else if dom == 1u32 || (dom >= 3u32 && is_server_hook) {
+        (manifest.SVC_MASK_COMMON | manifest.SVC_MASK_SERVER_ONLY, wire.SERVICE_CALL_FLAG_SERVER)
+    } else if dom == 0u32 {
+        (manifest.SVC_MASK_COMMON | manifest.SVC_MASK_CLIENT_ONLY, wire.SERVICE_CALL_FLAG_CLIENT)
+    } else {
+        (manifest.SVC_MASK_COMMON, 0u16)
+    }
+}
+
+/// Invokes a single target slot's `BMOD_OP_SERVICE_CALL`.
+/// Pre/postcondition: caller holds `g_mrt_lock` (acquired by `mrt_svc_dispatch_inner` iff `locked_here`).
+/// Returns `(status, total_resp_len)` where `status >= 0` is copied byte count.
+priv fn sb_invoke_one(
+    bh: u64,
+    dom: u32,
+    locked_here: bool,
+    caller_slot: u32,
+    caller_caps: u64,
+    target: ServiceSlotEntry,
+    hash: u64,
+    svc_op: u16,
+    is_emit: bool,
+    req_ptr: u64,
+    req_len: u32,
+    dst_ptr: u64,
+    dst_cap: u32,
+) -> (i64, u32) needs { sys.SysC, RtC, LoaderDyn } {
+    if RtC.mrt_ipc_push(caller_slot, target.mod_slot) == 0i32 {
+        return (marrow.SERVICE_ERR_REENTRANT, 0u32)
+    }
+    defer RtC.mrt_ipc_pop(target.mod_slot)
+
+    let got_slot_lock: bool = false
+    if locked_here {
+        RtC.mrt_state_unlock()
+        got_slot_lock = RtC.mrt_slot_lock_ipc(target.mod_slot) == 1i32
+        RtC.mrt_state_lock()
+        if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+            rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+        }
+        if !got_slot_lock {
+            return (marrow.SERVICE_ERR_REENTRANT, 0u32)
+        }
+        if !sb_slot_is_live_c(target.mod_slot) {
+            RtC.mrt_slot_unlock_ipc(target.mod_slot)
+            return (marrow.SERVICE_ERR_NOT_FOUND, 0u32)
+        }
+    }
+
+    let desc_addr: u64 = RtC.mrt_alloc_zero(wire.SERVICE_CALL_DESC_BYTES)
+    if desc_addr == 0u64 {
+        if got_slot_lock {
+            RtC.mrt_slot_unlock_ipc(target.mod_slot)
+        }
+        return (marrow.SERVICE_ERR_BAD_ARG, 0u32)
+    }
+    defer RtC.mrt_free(desc_addr)
+
+    // Switch active mod context in HostBridge and read active side flag.
+    let prev_mod_slot: u32 = NO_ACTIVE_MOD_SLOT
+    let prev_mod_id: str = ""
+    let is_srv_hook: bool = false
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        is_srv_hook = b_sl[0u64].is_server_hook
+        prev_mod_slot = b_sl[0u64].active_mod_slot
+        b_sl[0u64].active_mod_slot = target.mod_slot
+        let tu: u64 = target.mod_slot.to_u64()
+        let next_id: str = if tu < b_sl[0u64].mod_ids.len() && b_sl[0u64].mod_ids[tu].len() > 0u64 {
+            b_sl[0u64].mod_ids[tu].clone()
+        } else {
+            ""
+        }
+        prev_mod_id = std.mem.replace<str>(mut b_sl[0u64].active_mod_id, move next_id)
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+
+    let (allowed_svc, side_flag): (u64, u16) = sb_allowed_svc_for_domain(dom, is_srv_hook)
+    let desc_flags: u16 = side_flag | (if is_emit { wire.SERVICE_CALL_FLAG_EMIT } else { 0u16 })
+    let desc: [u8; 64] = [0u8; 64]
+    wire.put_u32_le(mut desc, 0u64, caller_slot)
+    wire.put_u16_le(mut desc, 4u64, svc_op)
+    wire.put_u16_le(mut desc, 6u64, desc_flags)
+    wire.put_u64_le(mut desc, 8u64, caller_caps & allowed_svc)
+    wire.put_u64_le(mut desc, 16u64, hash)
+    wire.put_u64_le(mut desc, 24u64, allowed_svc)
+    wire.put_u64_le(mut desc, 32u64, if req_len > 0u32 { req_ptr } else { 0u64 })
+    wire.put_u32_le(mut desc, 40u64, req_len)
+    wire.put_u32_le(mut desc, 44u64, dst_cap)
+    wire.put_u64_le(mut desc, 48u64, if dst_cap > 0u32 { dst_ptr } else { 0u64 })
+    wire.put_u32_le(mut desc, 56u64, 0u32)
+    wire.put_u32_le(mut desc, 60u64, 0u32)
+    sys.SysC.msys_mem_write(desc_addr, desc)
+
+    let prev_caps: u64 = RtC.mrt_slot_caps_get(target.mod_slot)
+    let side_caps: u64 = prev_caps & allowed_svc
+    if side_caps != prev_caps {
+        RtC.mrt_slot_caps_set(target.mod_slot, side_caps, RtC.mrt_slot_flags_get(target.mod_slot))
+    }
+
+    let trap_buf: [u8; 256] = [0u8; 256]
+    trap_buf[0u64] = 0u8
+    if locked_here {
+        RtC.mrt_state_unlock()
+    }
+    let rc: i64 = LoaderDyn.call(
+        target.dyn_slot,
+        wire.BMOD_OP_SERVICE_CALL,
+        desc_addr,
+        target.slot_off.to_u64(),
+        mut trap_buf,
+    )
+    if locked_here {
+        RtC.mrt_state_lock()
+        if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+            rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+        }
+    }
+
+    if side_caps != prev_caps {
+        let cur_fl: u32 = RtC.mrt_slot_flags_get(target.mod_slot)
+        if (cur_fl & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (cur_fl & BMOD_SLOT_FLAG_QUARANTINED) == 0u32 {
+            RtC.mrt_slot_caps_set(target.mod_slot, prev_caps, cur_fl)
+        }
+    }
+    if got_slot_lock {
+        RtC.mrt_slot_unlock_ipc(target.mod_slot)
+    }
+
+    let trapped: bool = trap_buf[0u64] != 0u8
+    {
+        let b_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
+        b_sl2[0u64].active_mod_slot = prev_mod_slot
+        b_sl2[0u64].active_mod_id = move prev_mod_id
+        if trapped {
+            let msg: str = cbuf_to_str(trap_buf)
+            let sbx: std.Box<ServiceBusState> = sb_ensure_box(mut b_sl2[0u64])
+            let ssl: [ServiceBusState] = std.Box.view_of_mut<ServiceBusState>(mut sbx)
+            if ssl[0u64].pending_traps.len() < SB_MAX_PENDING_TRAPS {
+                ssl[0u64].pending_traps.push(ServicePendingTrap {
+                    mod_slot: target.mod_slot
+                    msg: move msg
+                })
+            }
+            b_sl2[0u64].service_bus = .Some(move sbx)
+        }
+        rt_box_put<HostBridge>(bh, move b_bx2)
+    }
+
+    if trapped {
+        return (marrow.SERVICE_ERR_TRAPPED, 0u32)
+    }
+    let len_buf: [u8; 4] = [0u8; 4]
+    sys.SysC.msys_mem_copy(desc_addr + 56u64, mut len_buf)
+    let resp_len: u32 = wire.get_u32_le(len_buf, 0u64)
+    if rc == abi_vtable.SVC_ERR_TOO_SMALL.to_i64() {
+        return (marrow.SERVICE_ERR_TOO_SMALL, resp_len)
+    }
+    if rc < 0i64 || rc.to_u64() > dst_cap.to_u64() || rc.to_u64() > marrow.SERVICE_MAX_IO_BYTES {
+        return (marrow.SERVICE_ERR_BAD_ARG, 0u32)
+    }
+    (rc, rc.to_u32())
+}
+
+/// Dispatches `OP_CORE_SERVICE_*` (`24..27`) with caller-held `g_mrt_lock` (and `locked_here`
+/// indicating whether `g_mrt_lock` may be dropped across `LoaderDyn.call`).
+priv fn rt_sb_dispatch_with_dyn(
+    bh: u64,
+    dom: u32,
+    locked_here: bool,
+    granted_caps: u64,
+    slot_flags: u32,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC, RtC, LoaderDyn } {
+    let vrc: i32 = svc_validate_call(abi_vtable.SVC_CORE, op, granted_caps, slot_flags, mod_slot, in_ptr, in_len, out_ptr, out_cap)
+    if vrc != abi_vtable.SVC_ERR_OK {
+        return vrc
+    }
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_CORE_SERVICE_EXISTS {
+        if in_len != 8u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let sh: u64 = wire.get_u64_le(req, 0u64)
+        if sh == 0u64 {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let exists: bool = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            if std.mem.take<Option<std.Box<ServiceBusState>>>(mut b_sl[0u64].service_bus) is .Some(sbx) {
+                let ssl: [ServiceBusState] = std.Box.view_of_mut<ServiceBusState>(mut sbx)
+                let ok: bool = sb_find_provider(ssl[0u64], sh).is_some()
+                b_sl[0u64].service_bus = .Some(move sbx)
+                ok
+            } else {
+                false
+            }
+        }
+        return svc_reply_bool(out_ptr, out_cap, exists)
+    }
+    if op == marrow.OP_CORE_SERVICE_SUBSCRIBE {
+        if in_len.to_u64() != marrow.SERVICE_SUB_REQ_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let req: [u8; 9] = [0u8; 9]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let th: u64 = wire.get_u64_le(req, 0u64)
+        let en_b: u8 = req[8u64]
+        if th == 0u64 || en_b > 1u8 {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let enable: bool = en_b == 1u8
+        let ok: bool = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            if std.mem.take<Option<std.Box<ServiceBusState>>>(mut b_sl[0u64].service_bus) is .Some(sbx) {
+                let ssl: [ServiceBusState] = std.Box.view_of_mut<ServiceBusState>(mut sbx)
+                let res: bool = if sb_find_slot_entry(ssl[0u64], mod_slot).is_none() {
+                    false
+                } else {
+                    sb_set_subscription(mut ssl[0u64], mod_slot, th, enable)
+                }
+                b_sl[0u64].service_bus = .Some(move sbx)
+                res
+            } else {
+                false
+            }
+        }
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    // OP_CORE_SERVICE_CALL or OP_CORE_SERVICE_EMIT.
+    if in_len.to_u64() < marrow.SERVICE_CALL_REQ_HDR_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap.to_u64() < marrow.SERVICE_CALL_RESP_HDR_BYTES {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let hdr: [u8; 16] = [0u8; 16]
+    sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+    let .Some((hash, svc_op, req_len)) = marrow.decode_service_call_req_hdr(hdr) else {
+        return sb_reply_hdr(out_ptr, out_cap, marrow.SERVICE_ERR_BAD_ARG, 0u32, 0u32)
+    }
+    if in_len.to_u64() != marrow.SERVICE_CALL_REQ_HDR_BYTES + req_len.to_u64() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let req_ptr: u64 = if req_len > 0u32 { in_ptr + marrow.SERVICE_CALL_REQ_HDR_BYTES } else { 0u64 }
+    let fit_u64: u64 = out_cap.to_u64() - marrow.SERVICE_CALL_RESP_HDR_BYTES
+    let fit: u32 = if fit_u64 > marrow.SERVICE_MAX_IO_BYTES {
+        marrow.SERVICE_MAX_IO_BYTES.to_u32()
+    } else {
+        fit_u64.to_u32()
+    }
+    let data_ptr: u64 = out_ptr + marrow.SERVICE_CALL_RESP_HDR_BYTES
+
+    if op == marrow.OP_CORE_SERVICE_CALL {
+        let target_opt: Option<ServiceSlotEntry> = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            if std.mem.take<Option<std.Box<ServiceBusState>>>(mut b_sl[0u64].service_bus) is .Some(sbx) {
+                let ssl: [ServiceBusState] = std.Box.view_of_mut<ServiceBusState>(mut sbx)
+                let found: Option<ServiceSlotEntry> = sb_find_provider(ssl[0u64], hash)
+                b_sl[0u64].service_bus = .Some(move sbx)
+                found
+            } else {
+                .None
+            }
+        }
+        let .Some(target) = target_opt else {
+            return sb_reply_hdr(out_ptr, out_cap, marrow.SERVICE_ERR_NOT_FOUND, 0u32, 0u32)
+        }
+        let (status, total_len): (i64, u32) = sb_invoke_one(
+            bh, dom, locked_here, mod_slot, granted_caps, target,
+            hash, svc_op, false, req_ptr, req_len, data_ptr, fit,
+        )
+        let copy_n: u32 = if status > 0i64 { status.to_u32() } else { 0u32 }
+        return sb_reply_hdr(out_ptr, out_cap, status, total_len, copy_n)
+    }
+
+    // OP_CORE_SERVICE_EMIT: ordered fan-out across subscribers in (topo_rank, mod_slot) order.
+    if RtC.mrt_ipc_depth() >= marrow.SERVICE_MAX_DEPTH {
+        return sb_reply_hdr(out_ptr, out_cap, marrow.SERVICE_ERR_REENTRANT, 0u32, 0u32)
+    }
+    let subs: Vec<ServiceSlotEntry> = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if std.mem.take<Option<std.Box<ServiceBusState>>>(mut b_sl[0u64].service_bus) is .Some(sbx) {
+            let ssl: [ServiceBusState] = std.Box.view_of_mut<ServiceBusState>(mut sbx)
+            let list: Vec<ServiceSlotEntry> = sb_collect_subscribers(ssl[0u64], hash)
+            b_sl[0u64].service_bus = .Some(move sbx)
+            list
+        } else {
+            Vec.new<ServiceSlotEntry>()
+        }
+    }
+    let written: u64 = 0u64
+    let needed: u64 = 0u64
+    let overflow: bool = false
+    let si: u64 = 0u64
+    while si < subs.len() {
+        let sub: ServiceSlotEntry = subs[si]
+        if sub.mod_slot != mod_slot && RtC.mrt_ipc_contains(sub.mod_slot) == 0i32 && sb_slot_is_live_c(sub.mod_slot) {
+            let rem: u64 = if !overflow && written < fit.to_u64() { fit.to_u64() - written } else { 0u64 }
+            let can_hdr: bool = rem >= marrow.SERVICE_EMIT_FRAME_HDR_BYTES
+            let sub_cap: u32 = if can_hdr { (rem - marrow.SERVICE_EMIT_FRAME_HDR_BYTES).to_u32() } else { 0u32 }
+            let sub_dst: u64 = if sub_cap > 0u32 { data_ptr + written + marrow.SERVICE_EMIT_FRAME_HDR_BYTES } else { 0u64 }
+            let (st, rlen): (i64, u32) = sb_invoke_one(
+                bh, dom, locked_here, mod_slot, granted_caps, sub,
+                hash, svc_op, true, req_ptr, req_len, sub_dst, sub_cap,
+            )
+            if st > 0i64 {
+                let n: u64 = st.to_u64()
+                let fhdr: [u8; 8] = [0u8; 8]
+                wire.put_u32_le(mut fhdr, 0u64, sub.mod_slot)
+                wire.put_u32_le(mut fhdr, 4u64, n.to_u32())
+                sys.SysC.msys_mem_write(data_ptr + written, fhdr)
+                written += marrow.SERVICE_EMIT_FRAME_HDR_BYTES + n
+                needed = std.u64.saturating_add(needed, marrow.SERVICE_EMIT_FRAME_HDR_BYTES + n)
+            } else if st == marrow.SERVICE_ERR_TOO_SMALL && rlen > 0u32 {
+                overflow = true
+                needed = std.u64.saturating_add(needed, marrow.SERVICE_EMIT_FRAME_HDR_BYTES + rlen.to_u64())
+            }
+            // Traps, re-entrancy, and empty replies are isolated/skipped so remaining subscribers still run.
+        }
+        si += 1u64
+    }
+    if overflow {
+        let need_u32: u32 = if needed > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { needed.to_u32() }
+        return sb_reply_hdr(out_ptr, out_cap, marrow.SERVICE_ERR_TOO_SMALL, need_u32, 0u32)
+    }
+    sb_reply_hdr(out_ptr, out_cap, written.to_i64(), written.to_u32(), written.to_u32())
+}
+
+priv fn sb_set_subscription(mut sb: ServiceBusState, mod_slot: u32, topic_hash: u64, enable: bool) -> bool {
+    let slot_cnt: u32 = 0u32
+    let i: u64 = 0u64
+    while i < sb.subs.len() {
+        if sb.subs[i].mod_slot == mod_slot {
+            if sb.subs[i].topic_hash == topic_hash {
+                if !enable {
+                    let last: u64 = sb.subs.len() - 1u64
+                    let popped: Option<ServiceSubEntry> = try { .Some(sb.subs.pop()?) } catch { std.NotFound { .. } => .None }
+                    if popped is .Some(tail) && i < last {
+                        sb.subs[i] = tail
+                    }
+                }
+                return true
+            }
+            slot_cnt += 1u32
+        }
+        i += 1u64
+    }
+    if !enable {
+        return true
+    }
+    if slot_cnt >= marrow.SERVICE_MAX_TOPICS_PER_SLOT || sb.subs.len() >= marrow.SERVICE_MAX_TOPICS_TOTAL.to_u64() {
+        return false
+    }
+    sb.subs.push(ServiceSubEntry { topic_hash: topic_hash, mod_slot: mod_slot })
+    true
+}
+
+/// Handles host-only `marrow.ctl.data_revision` (8-byte LE `u64`).
+priv fn ctl_handle_data_revision(payload: [u8]) -> i32 needs { RtC } {
+    if payload.len() != 8u64 {
+        return CTL_ERR_INVALID
+    }
+    let rev: u64 = wire.get_u64_le(payload, 0u64)
+    let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].data_revision = rev
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    CTL_OK
+}
+
+/// Dispatches `OP_DATA_LIST_RESOURCES` and `OP_DATA_READ_RESOURCE` through the synchronous
+/// `HostQueryCodec` upcall. Validates framing before checking `.Assets` (`SVC_BIT_ASSETS`).
+priv fn rt_data_res_dispatch(
+    bh: u64,
+    granted_caps: u64,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let is_list: bool = op == marrow.OP_DATA_LIST_RESOURCES
+    let max_req: u64 = if is_list {
+        marrow.DATA_LIST_REQ_HDR_BYTES + marrow.DATA_RESOURCE_MAX_PREFIX_BYTES + marrow.DATA_RESOURCE_MAX_SUFFIX_BYTES
+    } else {
+        marrow.DATA_READ_REQ_HDR_BYTES + marrow.DATA_RESOURCE_MAX_ID_BYTES
+    }
+    if in_len.to_u64() < 16u64 || in_len.to_u64() > max_req {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if (granted_caps & abi_vtable.SVC_BIT_ASSETS) == 0u64 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if out_cap.to_u64() < marrow.DATA_RES_RESP_HDR_BYTES {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let req: Vec<u8> = Vec.filled<u8>(in_len.to_u64(), 0u8)
+    let rv: [u8] = req.view_of_mut()
+    sys.SysC.msys_mem_copy(in_ptr, mut rv)
+    let fit: u64 = out_cap.to_u64() - marrow.DATA_RES_RESP_HDR_BYTES
+    let max_chunk: u64 = if fit < marrow.DATA_RES_MAX_CHUNK_BYTES { fit } else { marrow.DATA_RES_MAX_CHUNK_BYTES }
+    if is_list {
+        let domain: u8 = rv[0u64]
+        let plen: u64 = wire.get_u16_le(rv, 12u64).to_u64()
+        let slen: u64 = wire.get_u16_le(rv, 14u64).to_u64()
+        if domain > marrow.DATA_DOMAIN_CLIENT || rv[1u64] != 0u8 || wire.get_u16_le(rv, 2u64) != 0u16
+            || 16u64 + plen + slen != in_len.to_u64()
+            || plen == 0u64 || plen > marrow.DATA_RESOURCE_MAX_PREFIX_BYTES
+            || slen > marrow.DATA_RESOURCE_MAX_SUFFIX_BYTES
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let want: u64 = wire.get_u32_le(rv, 8u64).to_u64()
+        if want > max_chunk {
+            wire.put_u32_le(mut rv, 8u64, max_chunk.to_u32())
+        }
+    } else {
+        let domain: u8 = rv[0u64]
+        let ilen: u64 = wire.get_u16_le(rv, 2u64).to_u64()
+        if domain > marrow.DATA_DOMAIN_CLIENT || rv[1u64] != 0u8
+            || 16u64 + ilen != in_len.to_u64()
+            || ilen < 3u64 || ilen > marrow.DATA_RESOURCE_MAX_ID_BYTES
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let want: u64 = wire.get_u32_le(rv, 12u64).to_u64()
+        if want > max_chunk {
+            wire.put_u32_le(mut rv, 12u64, max_chunk.to_u32())
+        }
+    }
+    let empty: [u8; 0] = []
+    if sys.SysC.msys_host_query_get_fn() == 0u64 {
+        return svc_reply_files_chunk(out_ptr, out_cap, marrow.DATA_RES_ERR_NOT_FOUND, 0u64, empty)
+    }
+    let hq_op: u32 = if is_list { HQ_DATA_LIST_RESOURCES } else { HQ_DATA_READ_RESOURCE }
+    let call_cap: u32 = (marrow.DATA_RES_RESP_HDR_BYTES + max_chunk).to_u32()
+    let rc: i64 = sys.SysC.msys_host_query_call_raw(hq_op, req.view_of(), out_ptr, call_cap)
+    if rc == -2i64 {
+        return svc_reply_files_chunk(out_ptr, out_cap, marrow.DATA_RES_ERR_OVERSIZED, 0u64, empty)
+    }
+    if rc < marrow.DATA_RES_RESP_HDR_BYTES.to_i64() || rc.to_u64() > call_cap.to_u64() {
+        return svc_reply_files_chunk(out_ptr, out_cap, marrow.DATA_RES_ERR_NOT_FOUND, 0u64, empty)
+    }
+    rc.to_i32()
+}

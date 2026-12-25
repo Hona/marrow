@@ -51,11 +51,11 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 440 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 447 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(440u64)
-    svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 24u32 })
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(447u64)
+    svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 28u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 3u32, name: "OP_CORE_WALL_TIME_NS", wire_rev: 1u32 })
@@ -80,6 +80,10 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 22u32, name: "OP_CORE_JOB_STATS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 23u32, name: "OP_CORE_TERRAIN_PREVIEW_CONFIG", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 24u32, name: "OP_CORE_EVENT_HIT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 25u32, name: "OP_CORE_SERVICE_EXISTS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 26u32, name: "OP_CORE_SERVICE_CALL", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 27u32, name: "OP_CORE_SERVICE_SUBSCRIBE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 28u32, name: "OP_CORE_SERVICE_EMIT", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 1u32, name: "Input", side: .Client, cap_bit: 1u64 << 1u64, op_count: 25u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 1u32, name: "OP_INPUT_KEY_DOWN", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 2u32, name: "OP_INPUT_MOUSE_POS", wire_rev: 1u32 })
@@ -454,7 +458,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 3u32, name: "OP_SAVE_MARK_DIRTY", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 4u32, name: "OP_SAVE_CFG_GET", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 5u32, name: "OP_SAVE_CFG_SET", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 10u32, name: "Data", side: .Common, cap_bit: 1u64 << 10u64, op_count: 9u32 })
+    svcs.push(SdkServiceSpec { id: 10u32, name: "Data", side: .Common, cap_bit: 1u64 << 10u64, op_count: 12u32 })
     ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 1u32, name: "OP_DATA_TAG_HAS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 2u32, name: "OP_DATA_RECIPE_COUNT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 3u32, name: "OP_DATA_FIND_DEF_ID", wire_rev: 1u32 })
@@ -464,6 +468,9 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 7u32, name: "OP_DATA_TAG_IDS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 8u32, name: "OP_DATA_TAG_NAME", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 9u32, name: "OP_DATA_ENTRY_TAGS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 10u32, name: "OP_DATA_REVISION", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 11u32, name: "OP_DATA_LIST_RESOURCES", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 12u32, name: "OP_DATA_READ_RESOURCE", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 11u32, name: "InputWrite", side: .Client, cap_bit: 1u64 << 11u64, op_count: 13u32 })
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 1u32, name: "OP_INPUT_WRITE_ACTION_SET_HELD", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 2u32, name: "OP_INPUT_WRITE_ACTION_CLICK", wire_rev: 1u32 })
@@ -697,6 +704,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 440-opcode ABI v4 snapshot (17 services, #548 F3 debug screen, telemetry, target, HOOK_DEBUG_KEY).
+    let p440_counts: [u32; 17] = [24u32, 25u32, 3u32, 18u32, 4u32, 98u32, 45u32, 98u32, 69u32, 5u32, 9u32, 13u32, 8u32, 6u32, 5u32, 2u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p440_counts) is .Some(h440) {
+        if !out.contains(h440) {
+            out.push(h440)
+        }
     }
     // 429-opcode ABI v4 snapshot (17 services, #547 HOOK_LIVING_DEATH, HOOK_ENTITY_INTERACT, entity inspection, particles, BlockSoundSet, ItemEntity ops).
     let p429_counts: [u32; 17] = [24u32, 24u32, 3u32, 18u32, 4u32, 88u32, 45u32, 98u32, 69u32, 5u32, 9u32, 13u32, 8u32, 6u32, 5u32, 2u32, 8u32]
@@ -1167,7 +1181,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(440u32)
+    assert validate_sdk_schema(schema) == .Ok(447u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -1437,7 +1451,16 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_UI_TEXT_EDIT_SET_SPANS: u32 = 0x054Eu32")
     assert emitted.contains("pub const OP_INPUT_WRITE_KEYBIND_SET: u32 = 0x0B0Au32")
     assert emitted.contains("pub const OP_INPUT_WRITE_KEYBIND_SAVE: u32 = 0x0B0Du32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 440u32")
+    assert emitted.contains("pub const OP_CORE_SERVICE_EXISTS: u32 = 0x0019u32")
+    assert emitted.contains("pub const OP_CORE_SERVICE_CALL: u32 = 0x001Au32")
+    assert emitted.contains("pub const OP_CORE_SERVICE_SUBSCRIBE: u32 = 0x001Bu32")
+    assert emitted.contains("pub const OP_CORE_SERVICE_EMIT: u32 = 0x001Cu32")
+    assert emitted.contains("pub const OP_DATA_REVISION: u32 = 0x0A0Au32")
+    assert emitted.contains("pub const OP_DATA_LIST_RESOURCES: u32 = 0x0A0Bu32")
+    assert emitted.contains("pub const OP_DATA_READ_RESOURCE: u32 = 0x0A0Cu32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 447u32")
+    assert emitted.contains("0x7238320CC1B8F9C1u64 => true,")
+    assert emitted.contains("0xC445AA1F434E8AB4u64 => true,")
     assert emitted.contains("0x0FDF12AB58B9DC26u64 => true,")
     assert emitted.contains("0xE61D73AF460AEFEBu64 => true,")
     assert emitted.contains("0xF5C8AC2DDE86D312u64 => true,")

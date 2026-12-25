@@ -200,16 +200,35 @@ public class MarrowBlockItem extends BlockItem {
 
     @Override
     public InteractionResult use(Level level, Player player, InteractionHand hand) {
-        if (continuousUseTicks <= 0 || player == null) {
+        if (runtime == null) {
+            if (continuousUseTicks > 0 && player != null) {
+                player.startUsingItem(hand);
+                return InteractionResult.CONSUME;
+            }
             return super.use(level, player, hand);
         }
-        if (!level.isClientSide() && runtime != null) {
+        if (level.isClientSide()) {
+            if (continuousUseTicks > 0 && player != null) {
+                player.startUsingItem(hand);
+                return InteractionResult.CONSUME;
+            }
+            if ((itemFlags & ItemDef88.ITEM_CONSUME_USE_CLIENT) != 0) {
+                return InteractionResult.CONSUME;
+            }
+            return super.use(level, player, hand);
+        }
+        if (player == null) {
+            return super.use(level, null, hand);
+        }
+        if (runtime.consumeHandledItemUseOn(player.getId(), hand.ordinal(), level.getGameTime())) {
+            return InteractionResult.PASS;
+        }
+        boolean handled = false;
+        if ((runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) != 0L) {
             BlockPos pos = player.blockPosition();
             ItemStack stack = player.getItemInHand(hand);
-            if ((runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) != 0L) {
-                Mc264Adapter.refreshActingPlayer(player);
-            }
-            runtime.dispatchItemAction(
+            Mc264Adapter.refreshActingPlayer(player);
+            handled = runtime.dispatchItemAction(
                 player.getId(),
                 Mc264Adapter.dimensionId(level),
                 pos.getX(), pos.getY(), pos.getZ(),
@@ -222,8 +241,24 @@ public class MarrowBlockItem extends BlockItem {
                 player.isCreative()
             );
         }
-        player.startUsingItem(hand);
-        return InteractionResult.CONSUME;
+        if (handled) {
+            if (hand == InteractionHand.MAIN_HAND) {
+                runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());
+            }
+            if (player instanceof ServerPlayer sp) {
+                sp.inventoryMenu.sendAllDataToRemote();
+            }
+            if (continuousUseTicks > 0) {
+                player.startUsingItem(hand);
+                return InteractionResult.CONSUME;
+            }
+            return InteractionResult.SUCCESS_SERVER;
+        }
+        if (continuousUseTicks > 0) {
+            player.startUsingItem(hand);
+            return InteractionResult.CONSUME;
+        }
+        return super.use(level, player, hand);
     }
 
     @Override

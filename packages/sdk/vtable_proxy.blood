@@ -2660,6 +2660,63 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.block_ops.event_hit
         })
     }
+    fn service_exists(service_hash: u64) -> bool {
+        if service_hash == 0u64 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.service_bus.services.contains(service_hash)
+        })
+    }
+    fn service_call(service_hash: u64, op: u16, req: [u8], mut out: [u8]) -> i64 {
+        let cap: u64 = if out.len() > SERVICE_MAX_IO_BYTES { SERVICE_MAX_IO_BYTES } else { out.len() }
+        let (rc, tmp): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+            let r: i64 = sim_service_call_locked(mut st, service_hash, op, req, mut buf.view_of_mut())
+            (r, move buf)
+        })
+        if rc == SERVICE_ERR_TOO_SMALL && out.len() >= 4u64 && tmp.len() >= 4u64 {
+            out[0u64] = tmp[0u64]
+            out[1u64] = tmp[1u64]
+            out[2u64] = tmp[2u64]
+            out[3u64] = tmp[3u64]
+        } else if rc > 0i64 {
+            let n: u64 = rc.to_u64()
+            let i: u64 = 0u64
+            while i < n && i < out.len() && i < tmp.len() {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+        }
+        rc
+    }
+    fn service_subscribe(topic_hash: u64, enable: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_service_subscribe_locked(mut st, topic_hash, enable)
+        })
+    }
+    fn service_emit(topic_hash: u64, op: u16, payload: [u8], mut out: [u8]) -> i64 {
+        let cap: u64 = if out.len() > SERVICE_MAX_IO_BYTES { SERVICE_MAX_IO_BYTES } else { out.len() }
+        let (rc, tmp): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+            let r: i64 = sim_service_emit_locked(mut st, topic_hash, op, payload, mut buf.view_of_mut())
+            (r, move buf)
+        })
+        if rc == SERVICE_ERR_TOO_SMALL && out.len() >= 4u64 && tmp.len() >= 4u64 {
+            out[0u64] = tmp[0u64]
+            out[1u64] = tmp[1u64]
+            out[2u64] = tmp[2u64]
+            out[3u64] = tmp[3u64]
+        } else if rc > 0i64 {
+            let n: u64 = rc.to_u64()
+            let i: u64 = 0u64
+            while i < n && i < out.len() && i < tmp.len() {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+        }
+        rc
+    }
 
     // --- 1: Input ---
     fn key_down(code: u32) -> bool {
@@ -7663,6 +7720,45 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_stage_bytes(data.view_of(), cap)
         })
         sim_finish_bytes_i64(move staged, mut out)
+    }
+    fn data_revision() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            st.service_bus.data_revision
+        })
+    }
+    fn list_data_resources(domain: u8, dir_prefix: str, suffix: str, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let (rc, tmp): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+            let r: i64 = sim_list_data_resources_locked(st, domain, dir_prefix, suffix, mut buf.view_of_mut())
+            (r, move buf)
+        })
+        if rc > 0i64 {
+            let n: u64 = if rc.to_u64() < cap { rc.to_u64() } else { cap }
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+        }
+        rc
+    }
+    fn read_data_resource(domain: u8, id: str, stack_index: u32, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let (rc, tmp): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+            let r: i64 = sim_read_data_resource_locked(st, domain, id, stack_index, mut buf.view_of_mut())
+            (r, move buf)
+        })
+        if rc > 0i64 {
+            let n: u64 = if rc.to_u64() < cap { rc.to_u64() } else { cap }
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+        }
+        rc
     }
 
     // --- 11: InputWrite ---
