@@ -1838,6 +1838,19 @@ priv fn measure_rich_wrapped_ctx(
     (widest, rows.len())
 }
 
+priv fn obfuscated_slot(ctx: UiContext, slot: u32, seed: u32) -> u32 {
+    let width: f32 = glyph_advance_ctx(ctx, slot)
+    let k: u32 = 0u32
+    while k < 94u32 {
+        let candidate: u32 = 1u32 + ((seed % 94u32 + k) % 94u32)
+        if glyph_advance_ctx(ctx, candidate) == width {
+            return candidate
+        }
+        k += 1u32
+    }
+    slot
+}
+
 priv fn draw_rich_text_span_slice(
     mut ctx: UiContext,
     raw: [u8],
@@ -1874,7 +1887,7 @@ priv fn draw_rich_text_span_slice(
         }
         let (decoded_slot, step): (u32, u64) = decode_utf8_glyph(raw[0u64..seg_hi], i)
         let slot: u32 = if obf && decoded_slot != 0u32 {
-            1u32 + ((b.to_u32() * 37u32 + i.to_u32() * 17u32) % 94u32)
+            obfuscated_slot(ctx, decoded_slot, b.to_u32() * 37u32 + i.to_u32() * 17u32)
         } else {
             decoded_slot
         }
