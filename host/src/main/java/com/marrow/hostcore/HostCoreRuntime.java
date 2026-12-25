@@ -10087,6 +10087,17 @@ public final class HostCoreRuntime {
                 case HostAbi.CMD_DROP_ITEMS:
                     forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
                     break;
+                case HostAbi.CMD_ACT:
+                    if (payloadLen != HostAbi.CMD_ACT_BYTES && payloadLen != HostAbi.CMD_ACT_TAGGED_BYTES) {
+                        diagRing.warn(
+                            "CMD_BAD_LENGTH",
+                            "Server command CMD_ACT payload=" + payloadLen
+                                + " (expected " + HostAbi.CMD_ACT_BYTES + " or " + HostAbi.CMD_ACT_TAGGED_BYTES + ")"
+                        );
+                        break;
+                    }
+                    forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
+                    break;
                 case HostAbi.CMD_STORAGE_TRANSFER:
                     if (hasBatchMetaPoison()
                         && payloadLen >= 24) {

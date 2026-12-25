@@ -8,16 +8,23 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderSet;
+import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.server.MinecraftServer;
@@ -45,6 +52,7 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -65,8 +73,8 @@ final class WorldActs {
     private static final int GUARDED = 5;
     private static final int REFUSED = 6;
 
-    /** The SDK's {@code Refusal}. */
-    private enum No { NONE, DEAD, TOO_FAR, PROTECTED, BUSY, NOT_ALONE, MISSING, NO_ROOM }
+    /** The SDK's {@code Refusal}. Keep ordinals aligned with {@code packages/sdk/act.blood}. */
+    enum No { NONE, DEAD, TOO_FAR, PROTECTED, BUSY, NOT_ALONE, MISSING, NO_ROOM, UNKNOWN_TAG }
 
     /** {@code CmdHeader.flags} bit requesting cancellation of active acts for an owner (or all when owner is 0). */
     static final int FLAG_CANCEL = 0x8000;
@@ -93,8 +101,11 @@ final class WorldActs {
     private static final double MAX_SPEED_PER_TICK = 10.0;
     private static final int WARN_TICKS = 1200;
 
-    /** One act with its numbers, as the SDK encodes it after the player's ID. */
-    record Act(int kind, int id, Vec3 at, Vec3 to, float[] num, int[] ints) {
+    /** One act with its numbers, as the SDK encodes it after the player's ID (92 B or 116 B for tagged digs). */
+    record Act(int kind, int id, Vec3 at, Vec3 to, float[] num, int[] ints,
+               long only, long never, long drops, boolean extended) {
+        static final int TAG_TRAILER_BYTES = HostAbi.CMD_ACT_TAGGED_BYTES - HostAbi.CMD_ACT_BYTES;
+
         static Act read(ByteBuffer in) {
             int kind = in.getInt();
             int id = in.getInt();
@@ -104,11 +115,19 @@ final class WorldActs {
             for (int i = 0; i < num.length; i++) {
                 num[i] = in.getFloat();
             }
-            return new Act(kind, id, at, to, num, new int[] {in.getInt(), in.getInt(), in.getInt(), in.getInt()});
+            int[] ints = new int[] {in.getInt(), in.getInt(), in.getInt(), in.getInt()};
+            boolean extended = in.remaining() == TAG_TRAILER_BYTES;
+            long only = extended ? in.getLong() : 0L;
+            long never = extended ? in.getLong() : 0L;
+            long drops = extended ? in.getLong() : 0L;
+            return new Act(kind, id, at, to, num, ints, only, never, drops, extended);
         }
 
         boolean isValid() {
             if (kind < 1 || kind > 9) {
+                return false;
+            }
+            if (kind != 2 && (extended || only != 0L || never != 0L || drops != 0L)) {
                 return false;
             }
             if (!Double.isFinite(at.x) || !Double.isFinite(at.y) || !Double.isFinite(at.z)
@@ -196,10 +215,19 @@ final class WorldActs {
         java.util.Arrays.fill(warnedAt, -WARN_TICKS);
     }
 
+    /** Returns {@code true} when {@code length} is valid for a {@link HostAbi#CMD_ACT} with {@code flags}. */
+    static boolean isValidPayloadLength(int flags, int length) {
+        if ((flags & FLAG_CANCEL) != 0) {
+            return length == HostAbi.CMD_ACT_BYTES;
+        }
+        return length == HostAbi.CMD_ACT_BYTES || length == HostAbi.CMD_ACT_TAGGED_BYTES;
+    }
+
     /** Takes one {@link HostAbi#CMD_ACT} (or its cancel control frame) and applies it at once. */
     boolean accept(MinecraftServer server, int flags, byte[] payload, int offset, int length) {
         if (server == null || payload == null || offset < 0
-            || length != HostAbi.CMD_ACT_BYTES || offset > payload.length - length) {
+            || (length != HostAbi.CMD_ACT_BYTES && length != HostAbi.CMD_ACT_TAGGED_BYTES)
+            || offset > payload.length - length) {
             return false;
         }
         int owner = flags & FLAG_OWNER_MASK;
@@ -208,6 +236,10 @@ final class WorldActs {
             return true;
         }
         if ((flags & FLAG_CANCEL) != 0) {
+            if (!isValidPayloadLength(flags, length)) {
+                warn(No.NONE, "dropped CMD_ACT cancel frame with invalid length=" + length);
+                return true;
+            }
             if (owner == 0) {
                 cancelAll(server);
             } else {
@@ -555,10 +587,14 @@ final class WorldActs {
                 if (!player.mayBuild()) {
                     return No.PROTECTED;
                 }
+                Digging.TagFilter filter = resolveDigTags(BuiltInRegistries.BLOCK, a.only, a.never, a.drops);
+                if (filter == null) {
+                    return No.UNKNOWN_TAG;
+                }
                 if (digs.size() >= MOST_DIGS) {
                     return No.BUSY;
                 }
-                digs.addLast(new Digging(a, owner, player, level));
+                digs.addLast(new Digging(a, owner, player, level, filter));
             }
             case 3 -> {
                 if (level.getChunkSource().getChunkNow(Mth.floor(a.at.x) >> 4, Mth.floor(a.at.z) >> 4) == null) {
@@ -694,6 +730,82 @@ final class WorldActs {
         }
         tell(player, a.id, DONE, No.NONE, moved, 0, 0.0f, a.at);
         return No.NONE;
+    }
+
+    /**
+     * Resolves optional {@code only}, {@code never}, and {@code drops} block-tag hashes against
+     * {@code reg}'s currently bound tags using {@code Xxh64.hash("ns:path")} (no leading {@code #}),
+     * matching {@link Mc264BlockOps#collectRegistryTags} and {@code prim.id_hash_full}.
+     * Returns {@code null} (fail closed) if any non-zero hash is unknown or tags are unbound.
+     */
+    static Digging.TagFilter resolveDigTags(Registry<Block> reg, long onlyHash, long neverHash, long dropsHash) {
+        if (onlyHash == 0L && neverHash == 0L && dropsHash == 0L) {
+            return Digging.TagFilter.NONE;
+        }
+        if (reg == null) {
+            return null;
+        }
+        Set<Block> only = null;
+        Set<Block> never = null;
+        Set<Block> drops = null;
+        try (Stream<HolderSet.Named<Block>> stream = reg.getTags()) {
+            Iterator<HolderSet.Named<Block>> it = stream.iterator();
+            while (it.hasNext()) {
+                HolderSet.Named<Block> named = it.next();
+                if (named == null || !named.isBound()) {
+                    continue;
+                }
+                long hash = Xxh64.hash(named.key().location().toString());
+                if (hash == 0L) {
+                    continue;
+                }
+                boolean matchOnly = onlyHash != 0L && only == null && hash == onlyHash;
+                boolean matchNever = neverHash != 0L && never == null && hash == neverHash;
+                boolean matchDrops = dropsHash != 0L && drops == null && hash == dropsHash;
+                if (!matchOnly && !matchNever && !matchDrops) {
+                    continue;
+                }
+                Set<Block> snap = snapshotBlockTag(named);
+                if (matchOnly) {
+                    only = snap;
+                }
+                if (matchNever) {
+                    never = snap;
+                }
+                if (matchDrops) {
+                    drops = snap;
+                }
+                if ((onlyHash == 0L || only != null)
+                    && (neverHash == 0L || never != null)
+                    && (dropsHash == 0L || drops != null)) {
+                    break;
+                }
+            }
+        } catch (IllegalStateException unbound) {
+            // MappedRegistry throws when queried before tags are bound; fail closed.
+            return null;
+        }
+        if ((onlyHash != 0L && only == null)
+            || (neverHash != 0L && never == null)
+            || (dropsHash != 0L && drops == null)) {
+            return null;
+        }
+        return new Digging.TagFilter(only, never, drops);
+    }
+
+    private static Set<Block> snapshotBlockTag(HolderSet.Named<Block> named) {
+        int sz = named.size();
+        if (sz == 0) {
+            return Collections.emptySet();
+        }
+        Set<Block> out = Collections.newSetFromMap(new IdentityHashMap<>(sz));
+        for (int i = 0; i < sz; i++) {
+            Holder<Block> h = named.get(i);
+            if (h != null && h.isBound()) {
+                out.add(h.value());
+            }
+        }
+        return out;
     }
 
     private static Holder<GameEvent> gameEvent(long want) {

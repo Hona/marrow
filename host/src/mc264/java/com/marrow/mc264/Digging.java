@@ -3,6 +3,9 @@ package com.marrow.mc264;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.ObjIntConsumer;
+import java.util.function.ToIntFunction;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -37,15 +40,113 @@ import net.minecraft.world.phys.Vec3;
 final class Digging {
     /** Blocks that change in one tick at most: the client has to rebuild what they touch. */
     private static final int CHANGES_PER_TICK = 6000;
-    private static final int MOST_KINDS = 96;
-    private static final int MOST_STACKS = 48;
+    static final int MOST_KINDS = 96;
+    static final int MOST_STACKS = 48;
     private static final int MOST_FLOWS = 600;
     /** Clients only, no neighbor updates, no side effects of block entities, no {@code onPlace}. */
     private static final int SET_FLAGS = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE
         | Block.UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS | Block.UPDATE_SKIP_ON_PLACE;
-    private static final int MOST_DROPS_PER_ITEM = MOST_STACKS * 64;
+    static final int MOST_DROPS_PER_ITEM = MOST_STACKS * 64;
+    static final int DROP_NONE = 0;
+    static final int DROP_OTHER = 1;
+    static final int DROP_PRIORITY = 2;
     private static final BlockState AIR = Blocks.AIR.defaultBlockState();
     private static final Map<Block, Boolean> ORES = new IdentityHashMap<>();
+
+    /**
+     * Resolved block-tag filter for one {@code Act.dig}. A {@code null} set means that field was
+     * unset ({@code 0}); a non-null empty set means a known block tag with zero members.
+     */
+    record TagFilter(Set<Block> only, Set<Block> never, Set<Block> drops) {
+        static final TagFilter NONE = new TagFilter(null, null, null);
+
+        boolean allows(Block block) {
+            return allows(only != null, only != null && only.contains(block),
+                never != null && never.contains(block));
+        }
+
+        static boolean allows(boolean hasOnly, boolean inOnly, boolean inNever) {
+            return (!hasOnly || inOnly) && !inNever;
+        }
+
+        boolean dropsTagged(Block block) {
+            return drops != null && drops.contains(block);
+        }
+
+        /** Returns {@link #DROP_NONE}, {@link #DROP_OTHER}, or {@link #DROP_PRIORITY} for a dug block. */
+        static int dropMode(boolean dropsBlocks, int flags, boolean isOre, boolean taggedDrop) {
+            if (!dropsBlocks) {
+                return DROP_NONE;
+            }
+            if (taggedDrop) {
+                return DROP_PRIORITY;
+            }
+            if ((flags & 1) != 0 || ((flags & 2) != 0 && isOre)) {
+                return DROP_OTHER;
+            }
+            return DROP_NONE;
+        }
+
+        /** Returns {@code true} when a detached dependent or cone-cleared non-solid block should drop. */
+        static boolean dropsDependent(boolean dropsBlocks, boolean taggedDrop) {
+            return dropsBlocks && taggedDrop;
+        }
+    }
+
+    /**
+     * Deterministic two-bucket drop accumulator. Items from blocks matching {@code Dig.drops} sit
+     * in their own {@link #MOST_KINDS}-capped bucket and are emitted before {@code DIG_ORES} and
+     * {@code DIG_DROPS} items under the {@link #MOST_STACKS} cap.
+     */
+    static final class DropBag<K> {
+        private final Map<K, Integer> priority = new LinkedHashMap<>();
+        private final Map<K, Integer> other = new LinkedHashMap<>();
+
+        void add(K item, int count, boolean prioritized) {
+            if (item == null || count <= 0) {
+                return;
+            }
+            Map<K, Integer> bucket = prioritized ? priority : other;
+            if (bucket.size() < MOST_KINDS || bucket.containsKey(item)) {
+                bucket.merge(item, Math.min(count, MOST_DROPS_PER_ITEM),
+                    (prev, add) -> (int) Math.min((long) prev + add, MOST_DROPS_PER_ITEM));
+            }
+        }
+
+        boolean isEmpty() {
+            return priority.isEmpty() && other.isEmpty();
+        }
+
+        void clear() {
+            priority.clear();
+            other.clear();
+        }
+
+        int emit(int maxStacks, ToIntFunction<K> maxStackSize, ObjIntConsumer<K> out) {
+            int stacks = emitBucket(priority, 0, maxStacks, maxStackSize, out);
+            return emitBucket(other, stacks, maxStacks, maxStackSize, out);
+        }
+
+        private static <K> int emitBucket(
+            Map<K, Integer> bucket, int stacks, int maxStacks,
+            ToIntFunction<K> maxStackSize, ObjIntConsumer<K> out
+        ) {
+            for (Map.Entry<K, Integer> e : bucket.entrySet()) {
+                if (stacks >= maxStacks) {
+                    break;
+                }
+                int max = Math.max(1, maxStackSize.applyAsInt(e.getKey()));
+                int left = e.getValue();
+                while (left > 0 && stacks < maxStacks) {
+                    int n = Math.min(left, max);
+                    left -= n;
+                    stacks++;
+                    out.accept(e.getKey(), n);
+                }
+            }
+            return stacks;
+        }
+    }
 
     final int id;
     final int owner;
@@ -75,7 +176,8 @@ final class Digging {
 
     private final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
     private final BlockPos.MutableBlockPos side = new BlockPos.MutableBlockPos();
-    private final Map<Item, Integer> drops = new LinkedHashMap<>();
+    private final TagFilter filter;
+    private final DropBag<Item> drops = new DropBag<>();
     private LevelChunk chunk;
     private int chunkX = Integer.MIN_VALUE;
     private int chunkZ;
@@ -85,11 +187,12 @@ final class Digging {
     private int gone;
     private int changes;
 
-    Digging(WorldActs.Act a, int owner, ServerPlayer player, ServerLevel level) {
+    Digging(WorldActs.Act a, int owner, ServerPlayer player, ServerLevel level, TagFilter filter) {
         this.id = a.id();
         this.owner = owner;
         this.player = player;
         this.level = level;
+        this.filter = filter != null ? filter : TagFilter.NONE;
         at = a.at();
         shape = a.ints()[0];
         flags = a.ints()[1];
@@ -253,13 +356,10 @@ final class Digging {
             return;
         }
         pos.set(x, y, z);
-        if (dropsBlocks && ((flags & 1) != 0 || (flags & 2) != 0 && isOre(state))) {
-            for (ItemStack s : Block.getDrops(state, level, pos, null, player, tool)) {
-                if (!s.isEmpty() && (drops.size() < MOST_KINDS || drops.containsKey(s.getItem()))) {
-                    drops.merge(s.getItem(), Math.min(s.getCount(), MOST_DROPS_PER_ITEM),
-                        (prev, add) -> (int) Math.min((long) prev + add, MOST_DROPS_PER_ITEM));
-                }
-            }
+        int dropMode = TagFilter.dropMode(
+            dropsBlocks, flags, (flags & 2) != 0 && isOre(state), filter.dropsTagged(state.getBlock()));
+        if (dropMode != DROP_NONE) {
+            collectDrops(state, x, y, z, dropMode == DROP_PRIORITY);
         }
         if (throwsNow > 0 && random.nextInt(6) == 0 && state.isSolidRender() && isAir(x, y + 1, z) && neighborsLoaded(x, z)) {
             fling(state);
@@ -284,17 +384,43 @@ final class Digging {
         return level.mayInteract(player, side.set(x, y, z));
     }
 
-    private boolean gives(BlockState state, int x, int y, int z) {
-        if (state.hasBlockEntity()) {
+    private void collectDrops(BlockState state, int x, int y, int z, boolean prioritized) {
+        pos.set(x, y, z);
+        for (ItemStack s : Block.getDrops(state, level, pos, null, player, tool)) {
+            if (!s.isEmpty()) {
+                drops.add(s.getItem(), s.getCount(), prioritized);
+            }
+        }
+    }
+
+    static boolean givesState(BlockState state, TagFilter filter, float force, float destroySpeed) {
+        if (state.hasBlockEntity() || !filter.allows(state.getBlock())) {
             return false;
         }
         if (state.getBlock() instanceof LiquidBlock) {
             return force >= 20.0f;
         }
-        if (state.getBlock().defaultDestroyTime() < 0.0f || state.getDestroySpeed(chunk, side.set(x, y, z)) < 0.0f) {
+        if (state.getBlock().defaultDestroyTime() < 0.0f || destroySpeed < 0.0f) {
             return false;
         }
         return state.getBlock().getExplosionResistance() <= force;
+    }
+
+    static boolean canScheduleFall(BlockState state, TagFilter filter) {
+        return state.getBlock() instanceof FallingBlock && filter.allows(state.getBlock());
+    }
+
+    private boolean gives(BlockState state, int x, int y, int z) {
+        if (state.hasBlockEntity() || !filter.allows(state.getBlock())) {
+            return false;
+        }
+        if (state.getBlock() instanceof LiquidBlock) {
+            return force >= 20.0f;
+        }
+        if (state.getBlock().defaultDestroyTime() < 0.0f) {
+            return false;
+        }
+        return givesState(state, filter, force, state.getDestroySpeed(chunk, side.set(x, y, z)));
     }
 
     private void set(int x, int y, int z, BlockState old, BlockState now) {
@@ -341,12 +467,15 @@ final class Digging {
             }
             return;
         }
-        if (state.getBlock() instanceof FallingBlock && flows < MOST_FLOWS && isAir(x, y - 1, z) && may(x, y, z)) {
+        if (canScheduleFall(state, filter) && flows < MOST_FLOWS && isAir(x, y - 1, z) && may(x, y, z)) {
             flows++;
             level.scheduleTick(new BlockPos(x, y, z), state.getBlock(), 2 + random.nextInt(8));
         }
         if (!state.isSolidRender()) {
             if (gives(state, x, y, z) && neighborsLoaded(x, z) && may(x, y, z) && !state.canSurvive(level, pos.set(x, y, z))) {
+                if (TagFilter.dropsDependent(dropsBlocks, filter.dropsTagged(state.getBlock()))) {
+                    collectDrops(state, x, y, z, true);
+                }
                 set(x, y, z, state, AIR);
             }
             return;
@@ -431,6 +560,9 @@ final class Digging {
                 return;
             }
             if ((flags & 4) == 0 && gives(state, x, y, z) && may(x, y, z)) {
+                if (TagFilter.dropsDependent(dropsBlocks, filter.dropsTagged(state.getBlock()))) {
+                    collectDrops(state, x, y, z, true);
+                }
                 set(x, y, z, state, AIR);
                 gone++;
             }
@@ -441,18 +573,12 @@ final class Digging {
     private boolean finish() {
         if (!cancelled && !drops.isEmpty() && level.getWorldBorder().isWithinBounds(at)
             && level.getChunkSource().getChunkNow(Mth.floor(at.x) >> 4, Mth.floor(at.z) >> 4) != null) {
-            int stacks = 0;
-            for (Map.Entry<Item, Integer> e : drops.entrySet()) {
-                int left = e.getValue();
-                while (left > 0 && stacks++ < MOST_STACKS) {
-                    int n = Math.min(left, e.getKey().getDefaultMaxStackSize());
-                    left -= n;
-                    ItemEntity item = new ItemEntity(level, at.x, at.y + 0.5, at.z, new ItemStack(e.getKey(), n),
-                        random.nextGaussian() * 0.14, 0.35 + random.nextDouble() * 0.25, random.nextGaussian() * 0.14);
-                    item.setDefaultPickUpDelay();
-                    level.addFreshEntity(item);
-                }
-            }
+            drops.emit(MOST_STACKS, Item::getDefaultMaxStackSize, (item, n) -> {
+                ItemEntity entity = new ItemEntity(level, at.x, at.y + 0.5, at.z, new ItemStack(item, n),
+                    random.nextGaussian() * 0.14, 0.35 + random.nextDouble() * 0.25, random.nextGaussian() * 0.14);
+                entity.setDefaultPickUpDelay();
+                level.addFreshEntity(entity);
+            });
         }
         drops.clear();
         return true;
@@ -518,7 +644,7 @@ final class Digging {
         return isAir(x, y + 1, z) || isAir(x, y - 1, z) || isAir(x + 1, y, z) || isAir(x - 1, y, z) || isAir(x, y, z + 1) || isAir(x, y, z - 1);
     }
 
-    private static boolean isOre(BlockState state) {
+    static boolean isOre(BlockState state) {
         return ORES.computeIfAbsent(state.getBlock(), b -> {
             String name = BuiltInRegistries.BLOCK.getKey(b).getPath();
             return name.endsWith("_ore") || name.equals("ancient_debris");

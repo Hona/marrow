@@ -14964,9 +14964,82 @@ test "world_write_act_and_world_read_senses_in_a_live_world" {
         assert rt_flush_pending_act_cancels(mut cb2) == 1u64
         let .Some((hcop, hcfl, _hclen)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
         assert hcop == wire.CMD_ACT && hcfl == (ACT_CMD_FLAG_CANCEL | 1024u16)
-        world_mirror.clear_all(mut cb2.world_mirror)
-        assert world_mirror.sense_around(cb2.world_mirror.senses, me) is .None
+
+        // Tagged Act.dig (120 B) vs legacy untagged Act.dig (96 B) over OP_WW_ACT and live CMD_ACT.
+        cb2.is_server_hook = true
+        cb2.active_mod_slot = 0u32
         rt_slot_put<HostBridge>(bh, move cb2)
+        let only_h: u64 = prim.id_hash_full("minecraft:base_stone_overworld")
+        let never_h: u64 = prim.id_hash_full("minecraft:planks")
+        let drops_h: u64 = prim.id_hash_full("minecraft:doors")
+        let plain_dig: marrow.Act = marrow.Act.dig(marrow.Dig { id: 21u32, at: [0.0, 60.0, 0.0], radius: 3.0f32 })
+        let tagged_dig: marrow.Act = marrow.Act.dig(marrow.Dig {
+            id: 22u32
+            at: [0.0, 60.0, 0.0]
+            radius: 4.0f32
+            flags: marrow.DIG_ORES
+            only: only_h
+            never: never_h
+            drops: drops_h
+        })
+        // Legacy 96 B vtable call emits 96 B CMD_ACT with zero tags.
+        raw_write_u32(in_addr, 7u32)
+        let pd_buf: [u8; 92] = [0u8; 92]
+        assert marrow.encode_act(mut pd_buf, plain_dig)
+        sys.SysC.msys_mem_write(in_addr + 4u64, pd_buf)
+        assert svc_dispatch_with_handles(ww, caps, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 96u32, out_addr, 1u32, 0u64, bh) == 1i32
+        assert (raw_read_u32(out_addr) & 0xFFu32) == marrow.act_reply_id(.Queued).to_u32()
+        let .Some((pd_op, _pd_fl, pd_len)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
+        assert pd_op == wire.CMD_ACT && pd_len.to_u64() == wire.CMD_ACT_BYTES
+        assert marrow.decode_act(got[4u64..96u64]) is .Some(pda) && pda.id == 21u32 && pda.tags == [0u64, 0u64, 0u64]
+
+        // Extended 120 B vtable call emits 120 B CMD_ACT preserving all three u64 tag hashes.
+        let td_buf: [u8; 116] = [0u8; 116]
+        assert marrow.encode_act(mut td_buf, tagged_dig)
+        sys.SysC.msys_mem_write(in_addr + 4u64, td_buf)
+        assert svc_dispatch_with_handles(ww, caps, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 119u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ww, caps, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 121u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 120u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ww, caps, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 120u32, out_addr, 1u32, 0u64, bh) == 1i32
+        assert (raw_read_u32(out_addr) & 0xFFu32) == marrow.act_reply_id(.Queued).to_u32()
+        let .Some((td_op, td_fl, td_len)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
+        assert td_op == wire.CMD_ACT && td_fl == 1u16 && td_len.to_u64() == wire.CMD_ACT_TAGGED_BYTES
+        assert wire.get_u32_le(got, 0u64) == 7u32
+        assert wire.get_u64_le(got, 96u64) == only_h && wire.get_u64_le(got, 104u64) == never_h && wire.get_u64_le(got, 112u64) == drops_h
+        assert marrow.decode_act(got[4u64..120u64]) is .Some(tda) && tda.id == 22u32 && tda.tags == [only_h, never_h, drops_h]
+
+        // 120 B non-dig act is rejected as .Invalid without pushing to the command ring.
+        raw_write_u32(in_addr + 4u64, marrow.ACT_GUARD)
+        assert svc_dispatch_with_handles(ww, caps, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 120u32, out_addr, 1u32, 0u64, bh) == 1i32
+        assert (raw_read_u32(out_addr) & 0xFFu32) == marrow.act_reply_id(.Invalid).to_u32()
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+
+        // SNS1 refusal=8 (.UnknownTag) surfaces on WorldRead.senses in server hooks.
+        let refused_batch: [u8; 80] = [0u8; 80]
+        wire.put_u32_le(mut refused_batch, 0u64, world_mirror.SNS1_MAGIC)
+        wire.put_u32_le(mut refused_batch, 4u64, 1u32)
+        at_news(mut refused_batch, 16u64, me, 2u32, 22u32, 6u8, 0u32, 0.0f32, 0.0, 4.0f32)
+        refused_batch[16u64 + 17u64] = 8u8
+        assert dual_ring_push(em_addr, refused_batch)
+        provide { RuntimeWorldRead(bh) } {
+            let .Some(rs) = marrow.WorldRead.senses(7u32) else { assert false; return }
+            assert rs.news.len() == 2u64 && rs.news[1u64].id == 22u32
+            assert rs.news[1u64].kind == .Refused && rs.news[1u64].refusal == .UnknownTag
+        }
+
+        // Tagged Act.dig is server-only: denied from a client hook.
+        let cb3: HostBridge = rt_slot_take<HostBridge>(bh)
+        cb3.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move cb3)
+        provide { RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.act(7u32, tagged_dig) == .Denied
+        }
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+
+        let cb4: HostBridge = rt_slot_take<HostBridge>(bh)
+        world_mirror.clear_all(mut cb4.world_mirror)
+        assert world_mirror.sense_around(cb4.world_mirror.senses, me) is .None
+        rt_slot_put<HostBridge>(bh, move cb4)
     }
 }
 

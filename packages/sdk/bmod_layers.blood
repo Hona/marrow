@@ -7883,11 +7883,14 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         if !act_is_valid(a) {
             return .Invalid
         }
-        let req: [u8; 96] = [0u8; 96]
+        let total: u64 = 4u64 + act_wire_len(a)
+        let req: [u8; 120] = [0u8; 120]
         wire.put_u32_le(mut req, 0u64, player_id)
-        let _ok: bool = encode_act(mut req[4u64..96u64], a)
+        if !encode_act(mut req[4u64..total], a) {
+            return .Invalid
+        }
         let out: [u8; 1] = [0u8; 1]
-        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ACT, req, mut out) else {
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ACT, req[0u64..total], mut out) else {
             return .Denied
         }
         if n < 1u64 { .Denied } else { act_reply_of(out[0u64]) }

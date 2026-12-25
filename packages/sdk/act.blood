@@ -7,8 +7,11 @@ namespace marrow
 // or dig that shape out of the ground. The host does the work, spread over ticks so that the game
 // stays smooth, and `Senses.news` tells how it went.
 
-/// Encoded byte length of one `Act`.
+/// Encoded byte length of one `Act` without trailing tag hashes.
 pub const ACT_WIRE_BYTES: u64 = 92u64
+
+/// Encoded byte length of one `Act.dig` carrying the three trailing `u64` block-tag hashes (`only`, `never`, `drops`).
+pub const ACT_TAGGED_WIRE_BYTES: u64 = 116u64
 
 /// How far from the player an act reaches, in blocks. The host refuses what starts further away.
 pub const ACT_REACH: f64 = 256.0
@@ -116,6 +119,23 @@ pub struct Dig {
     pub crust: Crust = .Bare
     /// `DIG_*` flags.
     pub flags: u32 = 0u32
+    /// Only blocks in this block tag (`prim.id_hash_full("ns:path")`, no leading `'#'`) are dug,
+    /// crusted, flung, scheduled to fall, or cleared as detached dependents; `0` means no filter.
+    /// An unknown non-zero tag refuses the whole dig with `Refusal.UnknownTag`.
+    pub only: u64 = 0u64
+    /// Blocks in this block tag (`prim.id_hash_full("ns:path")`, no leading `'#'`) are never dug,
+    /// crusted, flung, scheduled to fall, or cleared as detached dependents; `0` means none.
+    /// When both `only` and `never` are set, a block must be in `only` and not in `never`.
+    /// Note that if the block supporting a spared torch or plant is dug, a later vanilla neighbor
+    /// update (or an adjacent flung block) can still break it normally.
+    /// An unknown non-zero tag refuses the whole dig with `Refusal.UnknownTag`.
+    pub never: u64 = 0u64
+    /// Dug blocks (and detached dependents or cone-cleared non-solid blocks swept by the dig) in
+    /// this block tag (`prim.id_hash_full("ns:path")`, no leading `'#'`) drop their loot, gathered
+    /// into stacks in the middle like `DIG_ORES`; `0` means none. Combines with `DIG_ORES` and
+    /// `DIG_DROPS`, respects the block-drops game rule, and is emitted first under the 48-stack
+    /// cap. An unknown non-zero tag refuses the whole dig with `Refusal.UnknownTag`.
+    pub drops: u64 = 0u64
 }
 
 /// Monsters that have nothing better to do come and look.
@@ -156,6 +176,8 @@ pub struct Act {
     pub num: [f32; 8]
     /// Whole numbers.
     pub int: [u32; 4]
+    /// Optional 64-bit block-tag hashes. For `ACT_DIG`: `[only, never, drops]`; `0` for all other kinds.
+    pub tags: [u64; 3] = [0u64; 3]
 }
 
 /// `Act.kind` of `Act.strike`.
@@ -251,6 +273,7 @@ pub fn Act.dig(d: Dig) -> Act {
         .Void => 3u32,
     }
     a.int = [act_shape_id(d.shape), d.flags, crust, d.thrown]
+    a.tags = [d.only, d.never, d.drops]
     a
 }
 
@@ -323,10 +346,26 @@ priv const NOISE_FLAGS_MASK: u32 = NOISE_LURE | NOISE_SCARE
 priv const STRIKE_FLAGS_MASK: u32 = STRIKE_SELF | STRIKE_FOES | STRIKE_FAST | STRIKE_ITEMS | STRIKE_SET | STRIKE_LOOSE
 priv const DIG_FLAGS_MASK: u32 = DIG_DROPS | DIG_ORES | DIG_CRUST_ONLY | DIG_SPARE
 
-/// Whether `a` is of a known kind, has valid shape/flag/count fields, and all its numbers are finite.
+/// Returns `true` when `a` carries at least one non-zero trailing block-tag hash in `a.tags`.
+@budget(max_heap_allocs: 0)
+pub fn act_has_tags(a: Act) -> bool {
+    a.tags[0u64] != 0u64 || a.tags[1u64] != 0u64 || a.tags[2u64] != 0u64
+}
+
+/// Encoded byte length of `a`: `ACT_WIRE_BYTES` (`92`) when all `tags` are `0`, or
+/// `ACT_TAGGED_WIRE_BYTES` (`116`) when any `tags` hash is non-zero.
+@budget(max_heap_allocs: 0)
+pub fn act_wire_len(a: Act) -> u64 {
+    if act_has_tags(a) { ACT_TAGGED_WIRE_BYTES } else { ACT_WIRE_BYTES }
+}
+
+/// Whether `a` is of a known kind, has valid shape/flag/count/tag fields, and all its numbers are finite.
 @budget(max_heap_allocs: 0)
 pub fn act_is_valid(a: Act) -> bool {
     if a.kind < ACT_STRIKE || a.kind > ACT_NOISE {
+        return false
+    }
+    if a.kind != ACT_DIG && act_has_tags(a) {
         return false
     }
     for i in 0u64..3u64 {
@@ -354,10 +393,12 @@ pub fn act_is_valid(a: Act) -> bool {
     true
 }
 
-/// Encodes `a` at the start of `dst`; `false` when there is no room for `ACT_WIRE_BYTES`.
+/// Encodes `a` at the start of `dst` (`act_wire_len(a)` bytes: `92` when untagged, `116` when any
+/// `tags` hash is non-zero); returns `false` without writing when `dst` is too short.
 @budget(max_heap_allocs: 0)
 pub fn encode_act(mut dst: [u8], a: Act) -> bool {
-    if dst.len() < ACT_WIRE_BYTES {
+    let need: u64 = act_wire_len(a)
+    if dst.len() < need {
         return false
     }
     wire.put_u32_le(mut dst, 0u64, a.kind)
@@ -372,16 +413,26 @@ pub fn encode_act(mut dst: [u8], a: Act) -> bool {
     for i in 0u64..4u64 {
         wire.put_u32_le(mut dst, 76u64 + i * 4u64, a.int[i])
     }
+    if need == ACT_TAGGED_WIRE_BYTES {
+        for i in 0u64..3u64 {
+            wire.put_u64_le(mut dst, ACT_WIRE_BYTES + i * 8u64, a.tags[i])
+        }
+    }
     true
 }
 
-/// Decodes one act of exactly `ACT_WIRE_BYTES`, or returns `.None` when it is not valid.
+/// Decodes one act of `ACT_WIRE_BYTES` (`92`) or an `ACT_DIG` of `ACT_TAGGED_WIRE_BYTES` (`116`),
+/// or returns `.None` when the length or fields are not valid.
 @budget(max_heap_allocs: 0)
 pub fn decode_act(src: [u8]) -> Option<Act> {
-    if src.len() != ACT_WIRE_BYTES {
+    let tagged: bool = src.len() == ACT_TAGGED_WIRE_BYTES
+    if src.len() != ACT_WIRE_BYTES && !tagged {
         return .None
     }
     let a: Act = act_of(wire.get_u32_le(src, 0u64))
+    if tagged && a.kind != ACT_DIG {
+        return .None
+    }
     a.id = wire.get_u32_le(src, 4u64)
     for i in 0u64..3u64 {
         a.at[i] = wire.get_f64_le(src, 8u64 + i * 8u64)
@@ -392,6 +443,11 @@ pub fn decode_act(src: [u8]) -> Option<Act> {
     }
     for i in 0u64..4u64 {
         a.int[i] = wire.get_u32_le(src, 76u64 + i * 4u64)
+    }
+    if tagged {
+        for i in 0u64..3u64 {
+            a.tags[i] = wire.get_u64_le(src, ACT_WIRE_BYTES + i * 8u64)
+        }
     }
     if act_is_valid(a) { .Some(a) } else { .None }
 }
@@ -442,6 +498,8 @@ pub enum Refusal {
     Missing,
     /// `Act.blink`: there was no room.
     NoRoom,
+    /// `Act.dig`: `only`, `never`, or `drops` named a block tag that does not exist in the registry.
+    UnknownTag,
 }
 
 /// How an act went.
@@ -539,6 +597,7 @@ priv fn refusal_id(r: Refusal) -> u32 {
         .NotAlone => 5u32,
         .Missing => 6u32,
         .NoRoom => 7u32,
+        .UnknownTag => 8u32,
     }
 }
 
@@ -552,6 +611,7 @@ pub fn refusal_of(id: u32) -> Refusal {
         5u32 => .NotAlone,
         6u32 => .Missing,
         7u32 => .NoRoom,
+        8u32 => .UnknownTag,
         _ => .None,
     }
 }
@@ -663,6 +723,107 @@ test "acts round trip and bad ones are refused" {
         assert act_reply_id(act_reply_of(id)) == id
     }
     assert act_reply_of(200u8) == .Denied
+}
+
+@budget(max_heap_allocs: 0)
+priv fn act_test_dig_tags_zero_alloc() -> bool {
+    let only_h: u64 = prim.id_hash_full("minecraft:base_stone_overworld")
+    let never_h: u64 = 0x7FF8_0000_0000_0001u64
+    let drops_h: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let plain: Act = Act.dig(Dig { id: 1u32, at: [0.0, 64.0, 0.0], radius: 5.0f32 })
+    if act_has_tags(plain) || act_wire_len(plain) != ACT_WIRE_BYTES {
+        return false
+    }
+    let buf92: [u8; 92] = [0u8; 92]
+    if !encode_act(mut buf92, plain) {
+        return false
+    }
+    let .Some(plain_rt) = decode_act(buf92) else { return false }
+    if plain_rt.tags != [0u64, 0u64, 0u64] {
+        return false
+    }
+    let tagged: Act = Act.dig(Dig {
+        id: 2u32
+        at: [1.0, 62.0, -3.0]
+        radius: 6.0f32
+        crust: .Scorch
+        flags: DIG_ORES
+        only: only_h
+        never: never_h
+        drops: drops_h
+    })
+    if !act_has_tags(tagged) || act_wire_len(tagged) != ACT_TAGGED_WIRE_BYTES {
+        return false
+    }
+    // Must not silently truncate a tagged dig into a 92-byte or 115-byte buffer.
+    let short115: [u8; 115] = [0xAAu8; 115]
+    if encode_act(mut buf92, tagged) || encode_act(mut short115, tagged) || short115[0u64] != 0xAAu8 {
+        return false
+    }
+    let buf116: [u8; 116] = [0u8; 116]
+    if !encode_act(mut buf116, tagged) {
+        return false
+    }
+    if wire.get_u64_le(buf116, 92u64) != only_h
+        || wire.get_u64_le(buf116, 100u64) != never_h
+        || wire.get_u64_le(buf116, 108u64) != drops_h
+    {
+        return false
+    }
+    let .Some(rt) = decode_act(buf116) else { return false }
+    if rt.kind != ACT_DIG || rt.id != 2u32 || rt.int[1u64] != DIG_ORES || rt.int[2u64] != 1u32 {
+        return false
+    }
+    rt.tags == [only_h, never_h, drops_h]
+}
+
+test "dig tag filters encode, decode, reject misuse, and preserve refusal ordinals" {
+    assert act_test_dig_tags_zero_alloc()
+    assert 4u64 + ACT_WIRE_BYTES == wire.CMD_ACT_BYTES
+    assert 4u64 + ACT_TAGGED_WIRE_BYTES == wire.CMD_ACT_TAGGED_BYTES
+
+    // Each individual tag field triggers the 116-byte form.
+    let d_only: Act = Act.dig(Dig { at: [0.0, 0.0, 0.0], only: 1u64 })
+    let d_never: Act = Act.dig(Dig { at: [0.0, 0.0, 0.0], never: 2u64 })
+    let d_drops: Act = Act.dig(Dig { at: [0.0, 0.0, 0.0], drops: 3u64 })
+    assert act_wire_len(d_only) == 116u64 && act_wire_len(d_never) == 116u64 && act_wire_len(d_drops) == 116u64
+
+    // Bad lengths are rejected.
+    let buf117: [u8; 117] = [0u8; 117]
+    assert encode_act(mut buf117, d_only)
+    assert decode_act(buf117[0u64..93u64]) is .None
+    assert decode_act(buf117[0u64..115u64]) is .None
+    assert decode_act(buf117[0u64..117u64]) is .None
+
+    // A 116-byte ACT_DIG with all-zero tags decodes cleanly to zero tags.
+    let z116: [u8; 116] = [0u8; 116]
+    assert encode_act(mut z116, Act.dig(Dig { id: 4u32, at: [0.0, 64.0, 0.0] }))
+    assert decode_act(z116) is .Some(zd) && zd.id == 4u32 && zd.tags == [0u64, 0u64, 0u64]
+
+    // Non-dig acts cannot carry non-zero tags or use the 116-byte wire length.
+    let bad_bolt: Act = Act.bolt([0.0, 64.0, 0.0])
+    let bolt116: [u8; 116] = [0u8; 116]
+    assert encode_act(mut bolt116, bad_bolt)
+    assert decode_act(bolt116) is .None
+    bad_bolt.tags[0u64] = 1u64
+    assert !act_is_valid(bad_bolt)
+
+    // Existing Refusal discriminants 0..=7 stay intact; UnknownTag is 8.
+    assert refusal_of(0u32) == .None && refusal_id(.None) == 0u32
+    assert refusal_of(1u32) == .Dead && refusal_id(.Dead) == 1u32
+    assert refusal_of(2u32) == .TooFar && refusal_id(.TooFar) == 2u32
+    assert refusal_of(3u32) == .Protected && refusal_id(.Protected) == 3u32
+    assert refusal_of(4u32) == .Busy && refusal_id(.Busy) == 4u32
+    assert refusal_of(5u32) == .NotAlone && refusal_id(.NotAlone) == 5u32
+    assert refusal_of(6u32) == .Missing && refusal_id(.Missing) == 6u32
+    assert refusal_of(7u32) == .NoRoom && refusal_id(.NoRoom) == 7u32
+    assert refusal_of(8u32) == .UnknownTag && refusal_id(.UnknownTag) == 8u32
+    assert refusal_of(9u32) == .None
+
+    let s: Senses = senses_empty()
+    s.news.push(News { number: 1u32, id: 42u32, kind: .Refused, refusal: .UnknownTag, hits: 0u32, kills: 0u32, amount: 0.0f32, at: [1.0, 2.0, 3.0] })
+    let enc: Vec<u8> = encode_senses(s)
+    assert decode_senses(enc.view_of()) is .Some(dec) && dec.news.len() == 1u64 && dec.news[0u64].kind == .Refused && dec.news[0u64].refusal == .UnknownTag
 }
 
 test "senses round trip and stay in their limits" {

@@ -1336,6 +1336,65 @@ public final class HostCoreRuntimeTest {
                 }
             }
             check(sawEsWrongDomain, "CMD_ENTITY_SYNC on clientCmd logs CMD_WRONG_DOMAIN");
+
+            // Server-only CMD_ACT accepts 96 B (legacy/untagged) and 120 B (tagged Act.dig),
+            // rejects 95/97/119/121 B on serverCmd, and rejects both 96 B and 120 B on clientCmd.
+            final List<Integer> srvActLens = new ArrayList<>();
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int op, int fl, byte[] p, int off, int len) {
+                    if (op == HostAbi.CMD_ACT) {
+                        srvActLens.add(len);
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            for (int actLen : new int[] { 95, 96, 97, 119, 120, 121 }) {
+                byte[] actPayload = new byte[actLen];
+                byte[] actRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_ACT, 0, actPayload, 0, actLen);
+                check(rt.rings().serverCmd.tryPush(actRec, 0, actRec.length), "push CMD_ACT len=" + actLen);
+            }
+            rt.drainServerCommands();
+            checkEq(2, srvActLens.size(), "CMD_ACT forwards only 96 B and 120 B");
+            checkEq(HostAbi.CMD_ACT_BYTES, srvActLens.get(0).intValue(), "CMD_ACT forwards legacy 96 B");
+            checkEq(HostAbi.CMD_ACT_TAGGED_BYTES, srvActLens.get(1).intValue(), "CMD_ACT forwards tagged 120 B");
+            boolean sawActShort = false;
+            int actBadLenCount = 0;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if ("CMD_SHORT_PAYLOAD".equals(e.code()) && e.message().contains("opcode=" + HostAbi.CMD_ACT + " ")) {
+                    sawActShort = true;
+                }
+                if ("CMD_BAD_LENGTH".equals(e.code()) && e.message().contains("CMD_ACT payload=")) {
+                    actBadLenCount++;
+                }
+            }
+            check(sawActShort, "CMD_ACT 95 B logs CMD_SHORT_PAYLOAD");
+            checkEq(3, actBadLenCount, "CMD_ACT 97/119/121 B each log CMD_BAD_LENGTH");
+
+            final int[] cliActSeen = { 0 };
+            rt.setClientCommandListener((op, fl, p, off, len) -> {
+                if (op == HostAbi.CMD_ACT) {
+                    cliActSeen[0]++;
+                    return true;
+                }
+                return false;
+            });
+            for (int actLen : new int[] { HostAbi.CMD_ACT_BYTES, HostAbi.CMD_ACT_TAGGED_BYTES }) {
+                rt.diagnostics().clear();
+                byte[] actPayload = new byte[actLen];
+                byte[] actRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_ACT, 0, actPayload, 0, actLen);
+                check(rt.rings().clientCmd.tryPush(actRec, 0, actRec.length), "push CMD_ACT to clientCmd len=" + actLen);
+                rt.drainClientCommands();
+                boolean sawActWrongDomain = false;
+                for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                    if ("CMD_WRONG_DOMAIN".equals(e.code()) && e.message().contains("opcode=" + HostAbi.CMD_ACT + " ")) {
+                        sawActWrongDomain = true;
+                    }
+                }
+                check(sawActWrongDomain, "CMD_ACT len=" + actLen + " on clientCmd logs CMD_WRONG_DOMAIN");
+            }
+            checkEq(0, cliActSeen[0], "CMD_ACT (96/120 B) never forwarded to client listener");
         } finally {
             rt.shutdown();
         }
@@ -1355,7 +1414,8 @@ public final class HostCoreRuntimeTest {
         check("CMD_PARTICLE_BATCH".equals(HostCoreRuntime.commandName(HostAbi.CMD_PARTICLE_BATCH)), "i152: CMD_PARTICLE_BATCH");
         check("CMD_CLIPBOARD".equals(HostCoreRuntime.commandName(HostAbi.CMD_CLIPBOARD)), "i152: CMD_CLIPBOARD");
         check("CMD_ACT".equals(HostCoreRuntime.commandName(HostAbi.CMD_ACT)), "i152: CMD_ACT");
-        check(HostAbi.CMD_ACT == 41 && HostAbi.CMD_ACT_BYTES == 96, "CMD_ACT opcode and size");
+        check(HostAbi.CMD_ACT == 41 && HostAbi.CMD_ACT_BYTES == 96 && HostAbi.CMD_ACT_TAGGED_BYTES == 120,
+            "CMD_ACT opcode, base size, and tagged size");
         check(HostAbi.cmdMinPayloadBytes(HostAbi.CMD_ACT) == HostAbi.CMD_ACT_BYTES, "CMD_ACT min payload bytes");
         check((HostAbi.CMD_WIRED_MASK & (1L << HostAbi.CMD_ACT)) != 0L, "CMD_ACT is wired");
         check((HostAbi.CMD_DOMAIN_SERVER_MASK & (1L << HostAbi.CMD_ACT)) != 0L, "CMD_ACT is server domain");

@@ -126,15 +126,16 @@ priv fn rtw_act_live(mut b: HostBridge, player_id: u32, a: marrow.Act) -> marrow
             return .Full
         }
     }
-    let payload: [u8; 96] = [0u8; 96]
+    let total: u64 = 4u64 + marrow.act_wire_len(a)
+    let payload: [u8; 120] = [0u8; 120]
     wire.put_u32_le(mut payload, 0u64, player_id)
-    if !marrow.encode_act(mut payload[4u64..96u64], a) || !rt_bridge_has_cmd_ring(b) {
+    if !marrow.encode_act(mut payload[4u64..total], a) || !rt_bridge_has_cmd_ring(b) {
         return .Full
     }
     let slot: u32 = b.active_mod_slot
     let scoped: bool = slot < MAX_MOD_SLOTS
     let owner: u16 = if scoped { (slot + 1u32).to_u16() } else { 0u16 }
-    if !rt_bridge_cmd_push(b, wire.CMD_ACT, owner, payload) {
+    if !rt_bridge_cmd_push(b, wire.CMD_ACT, owner, payload[0u64..total]) {
         return .Full
     }
     if scoped {

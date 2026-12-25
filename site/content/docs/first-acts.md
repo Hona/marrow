@@ -70,7 +70,7 @@ pub fn on_net_c2s() needs { marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
 | Act | Does |
 |---|---|
 | `Act.strike(Strike { ... })` | Hurts, pushes, heals, burns or holds what is in a ball, a beam or a cone |
-| `Act.dig(Dig { ... })` | Takes a ball or a beam out of the ground, or burns a cone of its surface |
+| `Act.dig(Dig { ... })` | Takes a ball or a beam out of the ground, or burns a cone of its surface; optional `only`, `never` and `drops` block-tag filters |
 | `Act.bolt(at)` | Lightning that only shows and thunders |
 | `Act.guard(amount, seconds)` | Keeps that much damage off the player |
 | `Act.nudge(add, keep, soft)` | Changes the player's speed; with `soft` the next landing does not hurt |
@@ -100,7 +100,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
 
 To read a player's bounding box, held item, or UUID from a `player_list` entry, convert the `u32` ID with `marrow.player_entity(ids[i])` and pass the `ai.EntityId` to `WorldRead.entity_get`, `entity_item`, or `entity_uuid` (use `marrow.entity_player_id(id)` to convert a live `ai.EntityId` back to `Option<u32>`; `LOCAL_PLAYER_ID` (`0`) maps to `ai.ENTITY_NULL`).
 
-An act that the host does not do gives news of the kind `.Refused` with the reason in `refusal`: `.Dead`, `.TooFar`, `.Protected`, `.Busy`, `.NotAlone`, `.Missing` or `.NoRoom`. An act without an `id` has no news, so its refusal goes to the log as `ACT_REFUSED`.
+An act that the host does not do gives news of the kind `.Refused` with the reason in `refusal`: `.Dead`, `.TooFar`, `.Protected`, `.Busy`, `.NotAlone`, `.Missing`, `.NoRoom` or `.UnknownTag`. An act without an `id` has no news, so its refusal goes to the log as `ACT_REFUSED`.
 
 `senses` also has the brightness of the day, the rain, and what is left of the guard. News and the guard are only in it in server hooks, in singleplayer too. Send the client what it has to show.
 
@@ -108,5 +108,8 @@ An act that the host does not do gives news of the kind `.Refused` with the reas
 
 - An act starts at most 256 blocks from its player and inside the world border. A player who is dead or a spectator does nothing.
 - A dig leaves spawn protection, chests and everything else that holds something, and bedrock. In adventure mode it is refused. Drops follow the game rule for block drops.
+- `Dig` takes three optional block-tag hashes (`prim.id_hash_full("ns:path")`, no leading `#`, `0` for none): `only`, `never` and `drops`. A block is affected only when it is in `only` (if set) and not in `never` (if set). This applies to dug blocks, crust, flung blocks, scheduled falling blocks, and detached plants or torches cleared by the dig. If the block supporting a spared torch or plant is dug, a later vanilla neighbor update (or an adjacent flung block) can still break it normally.
+- Blocks matching `drops` (including detached dependents and cone-cleared non-solid blocks swept by the dig) are gathered into stacks like `DIG_ORES`. `drops` combines with `DIG_ORES` and `DIG_DROPS`, keeps its own 96-kind bucket, and spawns first under the 48-stack cap in encounter order.
+- If any non-zero `only`, `never` or `drops` hash is not a bound block tag, the dig does nothing and reports `.Refused` with `.UnknownTag`.
 - A strike hurts other players only where the pvp rule and their teams allow it, and never the pets of the one who strikes.
 - All digs of a server together stop for the tick after 9 ms and go on in the next one. At most 12 digs and 64 strikes run at once, and at most 256 acts start in a tick.

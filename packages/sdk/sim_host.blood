@@ -4216,7 +4216,8 @@ pub struct SimAct {
 }
 
 /// Takes a deed on an already-locked `SimState`: nothing in the simulated world changes, but
-/// `sim_take_acts` returns it.
+/// `sim_take_acts` returns it (including `Act.tags` for `Act.dig`). Use `sim_set_senses` to feed
+/// back host outcomes such as `.Refused` with `Refusal.UnknownTag`.
 pub fn sim_act_locked(mut st: SimState, player_id: u32, a: Act) -> ActReply {
     if !act_is_valid(a) {
         return .Invalid

@@ -235,8 +235,10 @@ public final class HostAbi {
     public static final int CMD_INPUT_WRITE_OFF_DELTA_YAW = 8;
     /** Byte offset of delta_pitch: f32 inside a CMD_INPUT_WRITE payload. */
     public static final int CMD_INPUT_WRITE_OFF_DELTA_PITCH = 12;
-    /** Exact byte size of one CMD_ACT (opcode 41) payload. */
+    /** Base byte size of one CMD_ACT (opcode 41) payload without trailing tag hashes. */
     public static final int CMD_ACT_BYTES = 96;
+    /** Extended byte size of one CMD_ACT (opcode 41) payload with three trailing u64 tag hashes. */
+    public static final int CMD_ACT_TAGGED_BYTES = 120;
     /** Exact byte size of one CMD_SYNTH_KEY (opcode 42) payload. */
     public static final int CMD_SYNTH_KEY_BYTES = 16;
     /** Byte offset of key: u32 inside a CMD_SYNTH_KEY payload. */
@@ -986,7 +988,7 @@ public final class HostAbi {
     public static final int CMD_MRHI_RESOURCE = 39;
     /** 16 B: hold_mask:u32@0, click_mask:u32@4, delta_yaw:f32@8, delta_pitch:f32@12 (opcode 40, additive). */
     public static final int CMD_INPUT_WRITE = 40;
-    /** 96 B: player_id:u32@0, act:92B@4 (opcode 41, additive). */
+    /** 96 B or 120 B: player_id:u32@0, act:92B@4, optional tags:[u64;3]@96 (opcode 41, additive). */
     public static final int CMD_ACT = 41;
     /** 16 B: key:u32@0, action:u8@4, mods:u8@5, flags:u16@6, hold_ticks:u32@8, reserved:u32@12 (opcode 42, additive). */
     public static final int CMD_SYNTH_KEY = 42;
