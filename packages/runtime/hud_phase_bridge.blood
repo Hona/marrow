@@ -230,6 +230,7 @@ pub fn rt_hud_phase_clear_slot(mut b: HostBridge, slot: u32) {
     if slot >= MAX_MOD_SLOTS {
         return
     }
+    rt_debug_clear_slot(mut b, slot)
     let idx: u64 = slot.to_u64()
     let had: bool = b.hud_phase.slot_suppress[idx] != 0u32
         || b.hud_phase.slot_inset_bossbar[idx] != 0i32

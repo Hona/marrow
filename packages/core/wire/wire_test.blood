@@ -276,7 +276,7 @@ test "checks additive CMD_*, OUT_CANCEL_INTERACT, and Vessel HOOK_* constants an
     assert OUT_CANCEL_INTERACT != OUT_CANCEL_EVENT
 
     // HOOK_VESSEL_* occupy bits 40..44 and HOOK_CLIENT_COMMAND occupies bit 45 without shifting 0..39.
-    assert HOOK_ACTIVE_COUNT == 53u64
+    assert HOOK_ACTIVE_COUNT == 54u64
     assert HOOK_SLOT_COUNT == 64u64
     assert HOOK_COMMAND_EXEC == (1u64 << 39u64)
     assert HOOK_VESSEL_TERRAIN_REBUILD == (1u64 << 40u64)
@@ -288,6 +288,7 @@ test "checks additive CMD_*, OUT_CANCEL_INTERACT, and Vessel HOOK_* constants an
     assert HOOK_SCREEN_MOUSE == (1u64 << 46u64)
     assert HOOK_HUD_PHASE == (1u64 << 47u64)
     assert HOOK_XP_ORB == (1u64 << 48u64)
+    assert HOOK_DEBUG_KEY == (1u64 << 53u64)
     assert OUT_MENU_CONTINUE == (1u32 << 14u32)
     assert HOOK_BLOCK_ATTACK == (1u64 << 49u64)
     assert HOOK_ITEM_TOOLTIP == (1u64 << 50u64)
@@ -310,5 +311,5 @@ test "checks additive CMD_*, OUT_CANCEL_INTERACT, and Vessel HOOK_* constants an
     assert vessel_mask == (((1u64 << 5u64) - 1u64) << 40u64)
     assert (HOOK_CLIENT_COMMAND & (core_mask | vessel_mask)) == 0u64
     assert (HOOK_BLOCK_ATTACK & (core_mask | vessel_mask | HOOK_CLIENT_COMMAND | HOOK_SCREEN_MOUSE | HOOK_HUD_PHASE | HOOK_XP_ORB)) == 0u64
-    assert (core_mask | vessel_mask | HOOK_CLIENT_COMMAND | HOOK_SCREEN_MOUSE | HOOK_HUD_PHASE | HOOK_XP_ORB | HOOK_BLOCK_ATTACK | HOOK_ITEM_TOOLTIP | HOOK_LIVING_DEATH | HOOK_ENTITY_INTERACT) == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
+    assert (core_mask | vessel_mask | HOOK_CLIENT_COMMAND | HOOK_SCREEN_MOUSE | HOOK_HUD_PHASE | HOOK_XP_ORB | HOOK_BLOCK_ATTACK | HOOK_ITEM_TOOLTIP | HOOK_LIVING_DEATH | HOOK_ENTITY_INTERACT | HOOK_DEBUG_KEY) == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
 }

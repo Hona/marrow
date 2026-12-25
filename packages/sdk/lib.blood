@@ -711,6 +711,14 @@ pub const KEY_PAGE_UP: u32 = 266u32
 pub const KEY_PAGE_DOWN: u32 = 267u32
 /// GLFW-compatible key code for the `F1` function key (`290`).
 pub const KEY_F1: u32 = 290u32
+/// GLFW-compatible key code for the `F2` function key (`291`).
+pub const KEY_F2: u32 = 291u32
+/// GLFW-compatible key code for the `F3` function key (`292`).
+pub const KEY_F3: u32 = 292u32
+/// GLFW-compatible key code for the `F4` function key (`293`).
+pub const KEY_F4: u32 = 293u32
+/// GLFW-compatible key code for the `F5` function key (`294`).
+pub const KEY_F5: u32 = 294u32
 /// GLFW-compatible key code for the `F6` function key (`295`).
 pub const KEY_F6: u32 = 295u32
 /// GLFW-compatible key code for the `F7` function key (`296`).
@@ -719,6 +727,12 @@ pub const KEY_F7: u32 = 296u32
 pub const KEY_F8: u32 = 297u32
 /// GLFW-compatible key code for the `F9` function key (`298`).
 pub const KEY_F9: u32 = 298u32
+/// GLFW-compatible key code for the `F10` function key (`299`).
+pub const KEY_F10: u32 = 299u32
+/// GLFW-compatible key code for the `F11` function key (`300`).
+pub const KEY_F11: u32 = 300u32
+/// GLFW-compatible key code for the `F12` function key (`301`).
+pub const KEY_F12: u32 = 301u32
 /// GLFW-compatible key code for the Left Shift key (`340`).
 pub const KEY_LEFT_SHIFT: u32 = 340u32
 /// GLFW-compatible key code for the Left Control key (`341`).

@@ -272,7 +272,7 @@
       "expect_status": 200,
       "expect_json": {
         "protocol": 1,
-        "abi_schema_hash": "0xE88039713AC2C40F",
+        "abi_schema_hash": "0xC71B16CA7CAEF953",
         "splash_done": true,
         "trap_count": 0,
         "quarantined_count": 0,
@@ -649,7 +649,7 @@
       "path": "/state",
       "expect_status": 200,
       "expect_json": {
-        "abi_schema_hash": "0xE88039713AC2C40F",
+        "abi_schema_hash": "0xC71B16CA7CAEF953",
         "trap_count": 0,
         "quarantined_count": 0
       },
@@ -691,7 +691,7 @@
     {
       "type": "state_eq",
       "field": "abi_schema_hash",
-      "value": "0xE88039713AC2C40F",
+      "value": "0xC71B16CA7CAEF953",
       "requires": "W5-P0-01: expose abi_schema_hash in GET /state"
     },
     {

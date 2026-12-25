@@ -953,6 +953,8 @@ pub struct HostBridge {
     pub menu_continue_slots: [u64; 4]
     /// Off-heap `MHB1`/`MHC1` HUD bars & per-slot suppress/inset controls, `MHP1` phase draw stream, and queued local client messages.
     pub hud_phase: HudPhaseState
+    /// `HOOK_DEBUG_KEY` mailbox and deferred `DEBUG_SCREEN_ENTRY` sync-call state.
+    pub debug_screen: DebugScreenState
     /// `true` strictly while dispatching `HOOK_COMBAT_DAMAGE` or `.EntityEvent` (`HURT` / `DEATH`).
     pub in_combat_damage: bool
     /// `true` strictly while dispatching a client-only `HOOK_ITEM_TOOLTIP` hook.
@@ -1868,6 +1870,7 @@ pub fn HostBridge.new() -> HostBridge {
         menu_continue_requested: false,
         menu_continue_slots: [0u64; 4],
         hud_phase: hud_phase_state_new(),
+        debug_screen: debug_screen_state_new(),
         in_combat_damage: false,
         in_item_tooltip: false,
         current_combat_info: marrow.combat_event_info_empty(),
@@ -9969,7 +9972,7 @@ pub fn compute_active_hooks(
     let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | mod_hooks
     let is_client: bool = (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
     if !is_client {
-        mask = mask & (~(wire.HOOK_CLIENT_COMMAND | wire.HOOK_SCREEN_MOUSE | wire.HOOK_HUD_PHASE | wire.HOOK_ITEM_TOOLTIP))
+        mask = mask & (~(wire.HOOK_CLIENT_COMMAND | wire.HOOK_SCREEN_MOUSE | wire.HOOK_HUD_PHASE | wire.HOOK_ITEM_TOOLTIP | wire.HOOK_DEBUG_KEY))
     }
     let eff_ext: u64 = if is_client {
         core.loader.active_ext_hooks_mask

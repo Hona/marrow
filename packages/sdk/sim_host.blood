@@ -2028,6 +2028,24 @@ pub struct SimState {
     pub hud_phase_draws: Vec<HudPhaseDraw>
     /// Local-only client messages recorded via `Ui.add_client_message`.
     pub local_messages: Vec<LocalClientMessage>
+    /// Active simulated `DebugKeyEvent` returned by `Input.debug_key_event()`.
+    pub current_debug_key_event: Option<DebugKeyEvent>
+    /// Simulated `DebugOverlayState` returned by `Ui.debug_overlay_state()`.
+    pub debug_overlay_state: Option<DebugOverlayState>
+    /// Recorded `(set_mask, values)` calls to `Ui.debug_overlay_control`.
+    pub debug_overlay_controls: Vec<(u32, u32)>
+    /// Simulated registered `DEBUG_SCREEN_ENTRY` entries and live facts.
+    pub debug_entries_reg: Vec<SimDebugEntry>
+    /// Simulated `MDE1` blob returned by `Ui.debug_entries_snapshot`.
+    pub debug_entries_blob: Option<Vec<u8>>
+    /// Simulated `MDT1` blob returned by `Ui.debug_telemetry`.
+    pub debug_telemetry_blob: Option<Vec<u8>>
+    /// Simulated `MDG1` blob returned by `Ui.debug_target` (suppressed when `DEBUG_STATE_REDUCED_DEBUG_INFO` is set).
+    pub debug_target_blob: Option<Vec<u8>>
+    /// Simulated `Options.renderDistance()` value (default `12`, `2..=32`).
+    pub client_opt_render_dist: i32
+    /// Simulated `Options.simulationDistance()` value (default `12`, `5..=32`).
+    pub client_opt_sim_dist: i32
     /// Last opt-out flags passed to `Ui.set_screen_menu_meta`.
     pub screen_menu_flags: u32
     /// Last carried `ItemView` passed to `Ui.set_screen_menu_meta`.
@@ -2678,6 +2696,15 @@ pub fn SimState.new() -> SimState {
         hud_insets: [0i32; 3]
         hud_phase_draws: Vec.new<HudPhaseDraw>()
         local_messages: Vec.new<LocalClientMessage>()
+        current_debug_key_event: .None
+        debug_overlay_state: .None
+        debug_overlay_controls: Vec.new<(u32, u32)>()
+        debug_entries_reg: Vec.new<SimDebugEntry>()
+        debug_entries_blob: .None
+        debug_telemetry_blob: .None
+        debug_target_blob: .None
+        client_opt_render_dist: 12i32
+        client_opt_sim_dist: 12i32
         screen_menu_flags: 0u32
         screen_menu_carried: item_view_empty()
         ride_links: Vec.new<SimRideLink>()

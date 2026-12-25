@@ -1872,6 +1872,19 @@ pub layer BmodInputLayer(ctx: VtableCallCtx): Input needs { VtableInvoker } {
         }
         decode_screen_mouse_event(out[1u64..41u64])
     }
+    fn debug_key_event() -> Option<DebugKeyEvent> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return .None
+        }
+        let out: [u8; 13] = [0u8; 13]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_INPUT, OP_INPUT_DEBUG_KEY_EVENT, "", mut out) else {
+            return .None
+        }
+        if n < 13u64 || out[0u64] != 1u8 {
+            return .None
+        }
+        decode_debug_key_event(out[1u64..13u64])
+    }
     fn keybind_down(id_hash: u64) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
             return false
@@ -3509,6 +3522,138 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         wire.put_u32_le(mut req, 8u64, meta_id)
         bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_DISPLAY_ITEM_ACTIVATION, req)
     }
+    fn debug_overlay_state() -> Option<DebugOverlayState> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return .None }
+        let out: [u8; 33] = [0u8; 33]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_DEBUG_OVERLAY_STATE, "", mut out) else { return .None }
+        if n < 33u64 || out[0u64] != 1u8 { return .None }
+        decode_debug_overlay_state(out[1u64..33u64])
+    }
+    fn debug_overlay_control(set_mask: u32, values: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+        if (set_mask & (~DEBUG_CTRL_MASK)) != 0u32 || (values & (~DEBUG_CTRL_MASK)) != 0u32 {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_DEBUG_OVERLAY_CONTROL, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, set_mask)
+        wire.put_u32_le(mut req, 4u64, values)
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_DEBUG_OVERLAY_CONTROL, req)
+    }
+    fn debug_register_entry(entry_id: str, group_title: str, flags: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+        if !debug_entry_flags_valid(flags) {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_DEBUG_REGISTER_ENTRY, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        if entry_id.len() < 3u64 || entry_id.len() > DEBUG_ENTRY_MAX_ID_BYTES || group_title.len() > DEBUG_ENTRY_MAX_TITLE_BYTES {
+            return false
+        }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(9u64 + entry_id.len() + group_title.len())
+        w.push_u8(flags)
+        wr_str_field(mut w, entry_id)
+        wr_str_field(mut w, group_title)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_DEBUG_REGISTER_ENTRY, req.view_of())
+    }
+    fn debug_set_fact(entry_hash: u64, label: str, value: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+        if entry_hash == 0u64 || label.len() == 0u64
+            || label.len() > DEBUG_FACT_MAX_LABEL_BYTES
+            || value.len() > DEBUG_FACT_MAX_VALUE_BYTES
+        {
+            return false
+        }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(16u64 + label.len() + value.len())
+        w.push_u64_le(entry_hash)
+        wr_str_field(mut w, label)
+        wr_str_field(mut w, value)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_DEBUG_SET_FACT, req.view_of())
+    }
+    fn debug_clear(entry_hash: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+        if entry_hash == 0u64 { return false }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entry_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_DEBUG_CLEAR, req)
+    }
+    fn debug_entries_snapshot(include_vanilla: bool, mut out: [u8]) -> i64 {
+        let want: u64 = if out.len() < MDE1_MAX_BYTES { out.len() } else { MDE1_MAX_BYTES }
+        let req: [u8; 8] = [0u8; 8]
+        req[0u64] = if include_vanilla { 1u8 } else { 0u8 }
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        bmod_call_debug_blob(ctx, OP_UI_DEBUG_ENTRIES_SNAPSHOT, req, want, mut out)
+    }
+    fn debug_telemetry(mut out: [u8]) -> i64 {
+        let want: u64 = if out.len() < MDT1_MAX_BYTES { out.len() } else { MDT1_MAX_BYTES }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, want.to_u32())
+        bmod_call_debug_blob(ctx, OP_UI_DEBUG_TELEMETRY, req, want, mut out)
+    }
+    fn debug_target(max_dist: f32, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return -1i64 }
+        if !std.f32.is_finite(max_dist) {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_DEBUG_TARGET, abi_vtable.SVC_ERR_BAD_ARG)
+            return -1i64
+        }
+        let want: u64 = if out.len() < MDG1_MAX_BYTES { out.len() } else { MDG1_MAX_BYTES }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, max_dist.to_bits())
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        bmod_call_debug_blob(ctx, OP_UI_DEBUG_TARGET, req, want, mut out)
+    }
+    fn client_option_int_get(opt_id: u32) -> Option<i32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return .None }
+        if client_option_int_bounds(opt_id).is_none() {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_CLIENT_OPTION_INT_GET, abi_vtable.SVC_ERR_BAD_ARG)
+            return .None
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, opt_id)
+        let out: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_CLIENT_OPTION_INT_GET, req, mut out) else { return .None }
+        if n < 5u64 || out[0u64] != 1u8 { return .None }
+        .Some(wire.get_i32_le(out, 1u64))
+    }
+    fn client_option_int_set(opt_id: u32, val: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+        if client_option_int_bounds(opt_id).is_none() {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_CLIENT_OPTION_INT_SET, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, opt_id)
+        wire.put_i32_le(mut req, 4u64, val)
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_CLIENT_OPTION_INT_SET, req)
+    }
+}
+
+priv fn bmod_call_debug_blob(
+    ctx: VtableCallCtx,
+    op: u32,
+    req: [u8],
+    want: u64,
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return -1i64 }
+    if want == 0u64 {
+        let hdr: [u8; 12] = [0u8; 12]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, op, req, mut hdr) else { return -1i64 }
+        if n < 12u64 { return -1i64 }
+        return wire.get_i64_le(hdr, 0u64)
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(12u64 + want, 0u8)
+    let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, op, req, mut resp.view_of_mut()) else { return -1i64 }
+    if n < 12u64 { return -1i64 }
+    let rv: [u8] = resp.view_of()
+    let total: i64 = wire.get_i64_le(rv, 0u64)
+    let copied: u64 = wire.get_u32_le(rv, 8u64).to_u64()
+    if copied > 0u64 {
+        if 12u64 + copied > n || copied > out.len() { return -1i64 }
+        let _w: u64 = copy_bytes_into(rv[12u64..(12u64 + copied)], mut out)
+    }
+    total
 }
 
 priv fn bmod_decode_player_tab_text(resp: [u8], mut text: [u8]) -> u32 {

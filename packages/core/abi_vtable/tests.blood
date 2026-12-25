@@ -196,6 +196,11 @@ test "a mod without a dispatch address is refused" {
     assert (tagged_hi & 0x3Fu64) == 48u64
     assert decode_per_slot_dispatch_hook(tagged_hi) == hi_bit
     assert decode_per_slot_dispatch_hook(hi_bit) == hi_bit
+    let dk_bit: u64 = 1u64 << 53u64
+    let tagged_dk: u64 = encode_per_slot_dispatch_arg(0x05u32, dk_bit)
+    assert (tagged_dk & BMOD_DISPATCH_INDEX_TAG) != 0u64
+    assert ((tagged_dk >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 0x05u64
+    assert decode_per_slot_dispatch_hook(tagged_dk) == dk_bit
     assert (VALID_HOOKS_MASK & (BMOD_DISPATCH_SLOT_TAG | wire.EXT_HOOK_ACTIVE_BIT)) == 0u64
     hdr.fn_dispatch = 0x1000u64
     assert check_bmod_load(hdr, 0u64, 0u64) == .Ok

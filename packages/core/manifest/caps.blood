@@ -71,10 +71,10 @@ pub const CAP_WORKBENCH_DEFAULT_MASK: u64 = CAP_RENDER
     | CAP_AUDIO
     | CAP_CACHE
 
-/// Number of canonical lifecycle and frame hook bits (`0..49`).
-pub const HOOK_COUNT: u32 = 53u32
-/// Bitmask covering all assigned lifecycle and frame hook bits (`0..49`).
-pub const HOOK_VALID_MASK: u64 = 0x001F_FFFF_FFFF_FFFFu64
+/// Number of canonical lifecycle and frame hook bits (`0..53`).
+pub const HOOK_COUNT: u32 = 54u32
+/// Bitmask covering all assigned lifecycle and frame hook bits (`0..53`).
+pub const HOOK_VALID_MASK: u64 = 0x003F_FFFF_FFFF_FFFFu64
 
 /// Hook bit: one-time mod initialization.
 pub const HOOK_INIT: u64 = 1u64 << 0u32
@@ -183,6 +183,8 @@ pub const HOOK_ITEM_TOOLTIP: u64 = 1u64 << 50u64
 pub const HOOK_LIVING_DEATH: u64 = 1u64 << 51u64
 /// Hook bit: server-only callback on `Player.interactOn` and `MarrowItem.interactLivingEntity`.
 pub const HOOK_ENTITY_INTERACT: u64 = 1u64 << 52u64
+/// Hook bit: client-only callback at `KeyboardHandler.handleDebugKeys` for `F3+<key>` combos.
+pub const HOOK_DEBUG_KEY: u64 = 1u64 << 53u64
 
 /// Number of assigned extended hooks dispatched through `wire.BMOD_OP_EXT_HOOK` (0 canonical `HOOK_*` bits).
 pub const EXT_HOOK_COUNT: u32 = 3u32
@@ -514,6 +516,8 @@ pub fn hook_from_name(name: str) -> Option<u64> {
         .Some(HOOK_LIVING_DEATH)
     } else if bytes_eq(key, "EntityInteract") {
         .Some(HOOK_ENTITY_INTERACT)
+    } else if bytes_eq(key, "DebugKey") {
+        .Some(HOOK_DEBUG_KEY)
     } else {
         .None
     }
@@ -575,6 +579,7 @@ pub fn hook_name(bit: u32) -> str {
         50u32 => "ItemTooltip",
         51u32 => "LivingDeath",
         52u32 => "EntityInteract",
+        53u32 => "DebugKey",
         _ => "",
     }
 }
@@ -635,6 +640,7 @@ pub fn hook_fn_name(bit: u32) -> str {
         50u32 => "on_item_tooltip",
         51u32 => "on_living_death",
         52u32 => "on_entity_interact",
+        53u32 => "on_debug_key",
         _ => "",
     }
 }
@@ -695,6 +701,7 @@ pub fn hook_const_name(bit: u32) -> str {
         50u32 => "HOOK_ITEM_TOOLTIP",
         51u32 => "HOOK_LIVING_DEATH",
         52u32 => "HOOK_ENTITY_INTERACT",
+        53u32 => "HOOK_DEBUG_KEY",
         _ => "",
     }
 }
@@ -737,7 +744,7 @@ pub fn format_hooks_all(mask: u64, ext_mask: u64) -> str {
     finish_utf8(b)
 }
 
-/// Canonical hook bits (`0..49`) not dispatched by the live `1.7.10`, `1.21.1`, or `26.1.2` hosts.
+/// Canonical hook bits (`0..53`) not dispatched by the live `1.7.10`, `1.21.1`, or `26.1.2` hosts.
 priv const UNWIRED_HOOKS_COMMON: u64 = HOOK_CHUNK_GEN
     | HOOK_WORLD_SHADOW
     | HOOK_WORLD_TRANSLUCENT
@@ -758,8 +765,9 @@ priv const UNWIRED_HOOKS_COMMON: u64 = HOOK_CHUNK_GEN
     | HOOK_ITEM_TOOLTIP
     | HOOK_LIVING_DEATH
     | HOOK_ENTITY_INTERACT
+    | HOOK_DEBUG_KEY
 
-/// Canonical hook bits (`0..49`) not dispatched by the live `1.21.1` or `26.1.2` hosts.
+/// Canonical hook bits (`0..53`) not dispatched by the live `1.21.1` or `26.1.2` hosts.
 ///
 /// Adds `HOOK_CHUNK_DECORATE` and `HOOK_VESSEL_TERRAIN_REBUILD`, which are mapped
 /// and dispatched through optional `Mc17PatchPlan` hooks on `1.7.10` but are never
@@ -777,7 +785,7 @@ pub fn has_host_hook_table(mc_code: u32) -> bool {
         || mc_code == wire.MC_1_7_10
 }
 
-/// Returns the bitmask of canonical hooks (`0..49`) dispatched by the live host
+/// Returns the bitmask of canonical hooks (`0..53`) dispatched by the live host
 /// for packed Minecraft version `mc_code` (`wire.MC_*`).
 ///
 /// For `wire.MC_26_4_1`, the mask comes directly from `wire.HostStatus.Wired` in
@@ -796,7 +804,7 @@ pub fn host_dispatched_hooks_mask(mc_code: u32) -> u64 {
     }
 }
 
-/// Returns the assigned hook bits in `hooks_mask` (`0..49`) that are not
+/// Returns the assigned hook bits in `hooks_mask` (`0..53`) that are not
 /// dispatched by the live host for packed Minecraft version `mc_code`.
 ///
 /// Unassigned bits outside `HOOK_VALID_MASK` are masked off. Unrecognized or
@@ -806,7 +814,7 @@ pub fn unwired_host_hooks(hooks_mask: u64, mc_code: u32) -> u64 {
     (hooks_mask & HOOK_VALID_MASK) & (~host_dispatched_hooks_mask(mc_code))
 }
 
-/// Returns the required capability bitmask (`CAP_*`) for hook `hook_bit` (`0..49`).
+/// Returns the required capability bitmask (`CAP_*`) for hook `hook_bit` (`0..53`).
 ///
 /// Matches the canonical Cap Gate table in `packages/core/wire` and
 /// `packages/core/wire/abi_schema.blood`. Returns `0` for hooks without an extra capability gate
@@ -867,6 +875,7 @@ pub fn hook_required_caps(hook_bit: u32) -> u64 {
         50u32 => CAP_HUD,
         51u32 => CAP_WORLD_READ,
         52u32 => CAP_WORLD_READ,
+        53u32 => CAP_INPUT,
         _ => 0u64,
     }
 }
@@ -950,6 +959,7 @@ pub const HOOK_CLIENT_MASK: u64 = HOOK_CLIENT_TICK
     | HOOK_SCREEN_MOUSE
     | HOOK_HUD_PHASE
     | HOOK_ITEM_TOOLTIP
+    | HOOK_DEBUG_KEY
 
 /// Hook bits whose canonical `wire.AbiDomain` is `.Server`.
 pub const HOOK_SERVER_MASK: u64 = HOOK_VALID_MASK & (~(HOOK_SHARED_MASK | HOOK_CLIENT_MASK))

@@ -1,0 +1,879 @@
+namespace marrow
+
+// F3 debug overlay state & control, BuiltInClientRegistries.DEBUG_SCREEN_ENTRY
+// registration/facts/snapshot (`MDE1`), lazy host-redacted telemetry (`MDT1`),
+// 20-block crosshair target pick (`MDG1`), `HOOK_DEBUG_KEY` (`F3+<key>`), and
+// bounded client integer options (render/simulation distance).
+
+// ---------------------------------------------------------------------------
+// HOOK_DEBUG_KEY (`Input.debug_key_event`)
+// ---------------------------------------------------------------------------
+
+/// `DebugKeyEvent.flags` bit: an earlier mod in this dispatch already cancelled/consumed the key.
+pub const DEBUG_KEY_FLAG_CONSUMED: u8 = 1u8 << 0u8
+/// Bitmask of all defined `DebugKeyEvent.flags` bits.
+pub const DEBUG_KEY_FLAG_MASK: u8 = DEBUG_KEY_FLAG_CONSUMED
+/// Fixed little-endian wire byte length of `DebugKeyEvent`.
+pub const DEBUG_KEY_EVENT_WIRE_BYTES: u64 = 12u64
+
+/// Normalized `F3 + <key>` event exposed by `Input.debug_key_event()` during `HOOK_DEBUG_KEY`
+/// (fired at `KeyboardHandler.handleDebugKeys(KeyEvent)` HEAD, honoring rebound `keyDebugModifier`).
+/// Call `Core.cancel_event()` to consume the shortcut; vanilla then sets `usedDebugKeyAsModifier = true`
+/// so releasing `F3` does not toggle the debug overlay.
+@derive(Copy, Eq)
+pub struct DebugKeyEvent {
+    /// GLFW-normalized key code (matching `marrow.KEY_*`, e.g. `KEY_M`, `KEY_F`).
+    pub key: u32
+    /// Raw host `KeyEvent.key()` (SDL3 scancode on `26.4.1`).
+    pub scancode: u32
+    /// Normalized modifier bitmask (`marrow.MOD_SHIFT`, `MOD_CTRL`, `MOD_ALT`, `MOD_SUPER`).
+    pub mods: u8
+    /// Bitmask of `DEBUG_KEY_FLAG_*` bits.
+    pub flags: u8
+}
+
+/// Encodes `ev` into `out[0..12]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_debug_key_event(mut out: [u8], ev: DebugKeyEvent) -> bool {
+    if out.len() < DEBUG_KEY_EVENT_WIRE_BYTES || (ev.flags & (~DEBUG_KEY_FLAG_MASK)) != 0u8 {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, ev.key)
+    wire.put_u32_le(mut out, 4u64, ev.scancode)
+    out[8u64] = ev.mods
+    out[9u64] = ev.flags
+    wire.put_u16_le(mut out, 10u64, 0u16)
+    true
+}
+
+/// Decodes a 12-byte `DebugKeyEvent`.
+@budget(max_heap_allocs: 0)
+pub fn decode_debug_key_event(src: [u8]) -> Option<DebugKeyEvent> {
+    if src.len() < DEBUG_KEY_EVENT_WIRE_BYTES {
+        return .None
+    }
+    let flags: u8 = src[9u64]
+    if (flags & (~DEBUG_KEY_FLAG_MASK)) != 0u8 || wire.get_u16_le(src, 10u64) != 0u16 {
+        return .None
+    }
+    .Some(DebugKeyEvent {
+        key: wire.get_u32_le(src, 0u64)
+        scancode: wire.get_u32_le(src, 4u64)
+        mods: src[8u64]
+        flags
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Debug overlay state & control (`Ui.debug_overlay_state` / `debug_overlay_control`)
+// ---------------------------------------------------------------------------
+
+/// `DebugOverlayState.flags` bit: `DebugScreenEntryList.isOverlayVisible()` is `true`.
+pub const DEBUG_STATE_OVERLAY_VISIBLE: u32 = 1u32 << 0u32
+/// `DebugOverlayState.flags` bit: `DebugScreenOverlay.showDebugScreen()` is `true`.
+pub const DEBUG_STATE_SHOW_DEBUG_SCREEN: u32 = 1u32 << 1u32
+/// `DebugOverlayState.flags` bit: `Minecraft.showOnlyReducedInfo()` is `true`.
+pub const DEBUG_STATE_REDUCED_DEBUG_INFO: u32 = 1u32 << 2u32
+/// `DebugOverlayState.flags` bit: `F3+1` profiler pie chart is shown.
+pub const DEBUG_STATE_PROFILER_CHART: u32 = 1u32 << 3u32
+/// `DebugOverlayState.flags` bit: `F3+2` FPS/TPS charts are shown.
+pub const DEBUG_STATE_FPS_CHARTS: u32 = 1u32 << 4u32
+/// `DebugOverlayState.flags` bit: `F3+3` ping/bandwidth network charts are shown.
+pub const DEBUG_STATE_NETWORK_CHARTS: u32 = 1u32 << 5u32
+/// `DebugOverlayState.flags` bit: `F3+4` lightmap texture preview is shown.
+pub const DEBUG_STATE_LIGHTMAP_TEXTURE: u32 = 1u32 << 6u32
+/// `DebugOverlayState.flags` bit: `Hud.isHidden()` (F1) is `true`.
+pub const DEBUG_STATE_HUD_HIDDEN: u32 = 1u32 << 7u32
+/// `DebugOverlayState.flags` bit: `Gui.screen()` is a `ChatScreen`.
+pub const DEBUG_STATE_CHAT_OPEN: u32 = 1u32 << 8u32
+/// `DebugOverlayState.flags` bit: `Gui.overlay()` is non-null.
+pub const DEBUG_STATE_OVERLAY_OPEN: u32 = 1u32 << 9u32
+/// `DebugOverlayState.flags` bit: a `ClientLevel` is currently loaded.
+pub const DEBUG_STATE_IN_LEVEL: u32 = 1u32 << 10u32
+/// `DebugOverlayState.flags` bit: `Minecraft.isLocalServer()` is `true`.
+pub const DEBUG_STATE_LOCAL_SERVER: u32 = 1u32 << 11u32
+/// `DebugOverlayState.flags` bit: `Minecraft.isGameLoadFinished()` is `true`.
+pub const DEBUG_STATE_GAME_LOAD_FINISHED: u32 = 1u32 << 12u32
+/// Bitmask of all defined `DebugOverlayState.flags` bits.
+pub const DEBUG_STATE_FLAG_MASK: u32 = (1u32 << 13u32) - 1u32
+
+/// Fixed little-endian wire byte length of `DebugOverlayState`.
+pub const DEBUG_OVERLAY_STATE_WIRE_BYTES: u64 = 32u64
+
+/// Snapshot of Minecraft `26.4.1` `DebugScreenOverlay` visibility, charts, and resolved `debugGuiScale`.
+@derive(Copy, Eq)
+pub struct DebugOverlayState {
+    /// Bitmask of `DEBUG_STATE_*` bits.
+    pub flags: u32
+    /// Active `Window.getGuiScale()`.
+    pub gui_scale: u32
+    /// Effective resolved `Options.debugGuiScale()` matching `DebugScreenOverlay.extractRenderState`.
+    pub debug_gui_scale: u32
+    /// Effective debug-overlay width in debug-scaled pixels.
+    pub debug_width: u32
+    /// Effective debug-overlay height in debug-scaled pixels.
+    pub debug_height: u32
+    /// Physical framebuffer width (`Window.getWidth()`).
+    pub window_w: u32
+    /// Physical framebuffer height (`Window.getHeight()`).
+    pub window_h: u32
+    /// Monotonic counter incremented on `DebugScreenOverlay.<init>` and `DebugScreenOverlay.reset()`.
+    pub reset_seq: u32
+}
+
+/// Returns a zeroed `DebugOverlayState`.
+pub fn debug_overlay_state_empty() -> DebugOverlayState {
+    DebugOverlayState {
+        flags: 0u32, gui_scale: 1u32, debug_gui_scale: 1u32,
+        debug_width: 0u32, debug_height: 0u32, window_w: 0u32, window_h: 0u32, reset_seq: 0u32,
+    }
+}
+
+/// Encodes `st` into `out[0..32]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_debug_overlay_state(mut out: [u8], st: DebugOverlayState) -> bool {
+    if out.len() < DEBUG_OVERLAY_STATE_WIRE_BYTES || (st.flags & (~DEBUG_STATE_FLAG_MASK)) != 0u32 {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, st.flags)
+    wire.put_u32_le(mut out, 4u64, st.gui_scale)
+    wire.put_u32_le(mut out, 8u64, st.debug_gui_scale)
+    wire.put_u32_le(mut out, 12u64, st.debug_width)
+    wire.put_u32_le(mut out, 16u64, st.debug_height)
+    wire.put_u32_le(mut out, 20u64, st.window_w)
+    wire.put_u32_le(mut out, 24u64, st.window_h)
+    wire.put_u32_le(mut out, 28u64, st.reset_seq)
+    true
+}
+
+/// Decodes a 32-byte `DebugOverlayState`.
+@budget(max_heap_allocs: 0)
+pub fn decode_debug_overlay_state(src: [u8]) -> Option<DebugOverlayState> {
+    if src.len() < DEBUG_OVERLAY_STATE_WIRE_BYTES {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 0u64)
+    if (flags & (~DEBUG_STATE_FLAG_MASK)) != 0u32 {
+        return .None
+    }
+    .Some(DebugOverlayState {
+        flags
+        gui_scale: wire.get_u32_le(src, 4u64)
+        debug_gui_scale: wire.get_u32_le(src, 8u64)
+        debug_width: wire.get_u32_le(src, 12u64)
+        debug_height: wire.get_u32_le(src, 16u64)
+        window_w: wire.get_u32_le(src, 20u64)
+        window_h: wire.get_u32_le(src, 24u64)
+        reset_seq: wire.get_u32_le(src, 28u64)
+    })
+}
+
+/// `Ui.debug_overlay_control` bit: set `DebugScreenEntryList.setOverlayVisible`.
+pub const DEBUG_CTRL_OVERLAY_VISIBLE: u32 = 1u32 << 0u32
+/// `Ui.debug_overlay_control` bit: set `F3+1` profiler pie chart.
+pub const DEBUG_CTRL_PROFILER_CHART: u32 = 1u32 << 1u32
+/// `Ui.debug_overlay_control` bit: set `F3+2` FPS/TPS charts (mutually exclusive with `NETWORK_CHARTS`).
+pub const DEBUG_CTRL_FPS_CHARTS: u32 = 1u32 << 2u32
+/// `Ui.debug_overlay_control` bit: set `F3+3` network charts (mutually exclusive with `FPS_CHARTS`).
+pub const DEBUG_CTRL_NETWORK_CHARTS: u32 = 1u32 << 3u32
+/// Bitmask of all valid `Ui.debug_overlay_control` bits.
+pub const DEBUG_CTRL_MASK: u32 = 0x0Fu32
+
+// ---------------------------------------------------------------------------
+// DEBUG_SCREEN_ENTRY registration, facts, & MDE1 snapshot
+// ---------------------------------------------------------------------------
+
+/// `Ui.debug_register_entry` flag: default the entry to `IN_OVERLAY` when the player has not explicitly configured it in `DebugOptionsScreen`.
+pub const DEBUG_ENTRY_FLAG_DEFAULT_IN_OVERLAY: u8 = 1u8 << 0u8
+/// `Ui.debug_register_entry` flag: return `true` from `DebugScreenEntry.isAllowed(true)` under `reducedDebugInfo`.
+pub const DEBUG_ENTRY_FLAG_ALLOW_REDUCED: u8 = 1u8 << 1u8
+/// `Ui.debug_register_entry` flag: prefer the left `DebugColumn` (mutually exclusive with `PREFER_RIGHT`).
+pub const DEBUG_ENTRY_FLAG_PREFER_LEFT: u8 = 1u8 << 2u8
+/// `Ui.debug_register_entry` flag: prefer the right `DebugColumn` (mutually exclusive with `PREFER_LEFT`).
+pub const DEBUG_ENTRY_FLAG_PREFER_RIGHT: u8 = 1u8 << 3u8
+/// Bitmask of all valid `Ui.debug_register_entry` flags.
+pub const DEBUG_ENTRY_FLAG_MASK: u8 = 0x0Fu8
+
+/// Maximum UTF-8 byte length of a registered `DEBUG_SCREEN_ENTRY` identifier (`"ns:path"`).
+pub const DEBUG_ENTRY_MAX_ID_BYTES: u64 = 128u64
+/// Maximum UTF-8 byte length of a registered `DebugGroup` title.
+pub const DEBUG_ENTRY_MAX_TITLE_BYTES: u64 = 128u64
+/// Maximum UTF-8 byte length of a `Ui.debug_set_fact` label.
+pub const DEBUG_FACT_MAX_LABEL_BYTES: u64 = 128u64
+/// Maximum UTF-8 byte length of a `Ui.debug_set_fact` value.
+pub const DEBUG_FACT_MAX_VALUE_BYTES: u64 = 256u64
+/// Maximum number of live facts stored per registered `DEBUG_SCREEN_ENTRY`.
+pub const DEBUG_ENTRY_MAX_FACTS: u64 = 16u64
+/// Maximum number of mod-registered `DEBUG_SCREEN_ENTRY` entries across the runtime.
+pub const DEBUG_ENTRY_MAX_COUNT: u64 = 64u64
+
+/// Little-endian magic `"MDE1"` (`0x3145444D`) for `Ui.debug_entries_snapshot`.
+pub const MDE1_MAGIC: u32 = 0x3145_444Du32
+/// `MDE1` format version.
+pub const MDE1_VERSION: u16 = 1u16
+/// Maximum byte length of an `MDE1` snapshot (`16 KiB`).
+pub const MDE1_MAX_BYTES: u64 = 16384u64
+/// `MDE1` header flag: sampled while `reducedDebugInfo` was active.
+pub const MDE1_HDR_REDUCED_DEBUG: u16 = 1u16 << 0u16
+/// `MDE1` header flag: one or more trailing entries were omitted due to the 64-entry / 16 KiB cap.
+pub const MDE1_HDR_TRUNCATED: u16 = 1u16 << 1u16
+/// `MDE1` group preferred column: left.
+pub const DEBUG_SIDE_LEFT: u8 = 0u8
+/// `MDE1` group preferred column: right.
+pub const DEBUG_SIDE_RIGHT: u8 = 1u8
+/// `MDE1` group preferred column: automatic (`Optional.empty()`).
+pub const DEBUG_SIDE_AUTO: u8 = 2u8
+/// `MDE1` group record flag: `entry.isAllowed(true)` is `true`.
+pub const MDE1_REC_ALLOWED_IN_REDUCED: u8 = 1u8 << 0u8
+/// `MDE1` group record flag: entry belongs to the `minecraft` namespace.
+pub const MDE1_REC_IS_VANILLA: u8 = 1u8 << 1u8
+/// `MDE1` group record flag: lines were added via `DebugScreenDisplayer.addPriorityLine`.
+pub const MDE1_REC_PRIORITY: u8 = 1u8 << 2u8
+
+/// One `(label, value)` fact emitted by a `DEBUG_SCREEN_ENTRY`.
+pub struct DebugEntryFact {
+    /// Fact label string.
+    pub label: str
+    /// Rendered plain/formatted fact value string.
+    pub value: str
+}
+
+/// One captured `DebugGroup` record from an `MDE1` snapshot.
+pub struct DebugEntryGroup {
+    /// Preferred column (`DEBUG_SIDE_LEFT`, `DEBUG_SIDE_RIGHT`, or `DEBUG_SIDE_AUTO`).
+    pub side: u8
+    /// Bitmask of `MDE1_REC_*` bits.
+    pub flags: u8
+    /// Namespaced `DEBUG_SCREEN_ENTRY` ID (e.g. `"appleskin:food_stats"`).
+    pub entry_id: str
+    /// Group title (empty for titleless or priority-line groups).
+    pub group_title: str
+    /// Plain lines added via `addToGroup` or `addPriorityLine`.
+    pub lines: Vec<str>
+    /// Key/value facts added via `addFactToGroup`.
+    pub facts: Vec<DebugEntryFact>
+}
+
+/// Decoded `MDE1` snapshot returned by `decode_debug_entries`.
+pub struct DebugEntriesSnapshot {
+    /// Bitmask of `MDE1_HDR_*` flags.
+    pub flags: u16
+    /// Captured entry groups in `DebugScreenEntryList` order.
+    pub groups: Vec<DebugEntryGroup>
+}
+
+/// Returns `true` when `flags` is a valid `Ui.debug_register_entry` flag combination.
+pub fn debug_entry_flags_valid(flags: u8) -> bool {
+    if (flags & (~DEBUG_ENTRY_FLAG_MASK)) != 0u8 {
+        return false
+    }
+    let both: u8 = DEBUG_ENTRY_FLAG_PREFER_LEFT | DEBUG_ENTRY_FLAG_PREFER_RIGHT
+    (flags & both) != both
+}
+
+priv fn dbg_read_u16_str(src: [u8], mut pos: u64) -> Option<str> {
+    if pos + 2u64 > src.len() {
+        return .None
+    }
+    let n: u64 = wire.get_u16_le(src, pos).to_u64()
+    pos += 2u64
+    if n > src.len() - pos {
+        return .None
+    }
+    let s: str = try {
+        std.text.from_utf8_slice(src[pos..(pos + n)])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    pos += n
+    .Some(s)
+}
+
+/// Decodes an `MDE1` binary snapshot produced by `Ui.debug_entries_snapshot`.
+pub fn decode_debug_entries(src: [u8]) -> Option<DebugEntriesSnapshot> {
+    if src.len() < 12u64 || wire.get_u32_le(src, 0u64) != MDE1_MAGIC || wire.get_u16_le(src, 4u64) != MDE1_VERSION {
+        return .None
+    }
+    let hdr_flags: u16 = wire.get_u16_le(src, 6u64)
+    let count: u64 = wire.get_u32_le(src, 8u64).to_u64()
+    if count > 256u64 {
+        return .None
+    }
+    let pos: u64 = 12u64
+    let groups: Vec<DebugEntryGroup> = Vec.with_capacity<DebugEntryGroup>(count)
+    let i: u64 = 0u64
+    while i < count {
+        if pos + 6u64 > src.len() { return .None }
+        let side: u8 = src[pos]
+        let rflags: u8 = src[pos + 1u64]
+        let lc: u64 = wire.get_u16_le(src, pos + 2u64).to_u64()
+        let fc: u64 = wire.get_u16_le(src, pos + 4u64).to_u64()
+        pos += 6u64
+        if side > DEBUG_SIDE_AUTO { return .None }
+        let .Some(entry_id) = dbg_read_u16_str(src, mut pos) else { return .None }
+        let .Some(group_title) = dbg_read_u16_str(src, mut pos) else { return .None }
+        let lines: Vec<str> = Vec.with_capacity<str>(lc)
+        let li: u64 = 0u64
+        while li < lc {
+            let .Some(ln) = dbg_read_u16_str(src, mut pos) else { return .None }
+            lines.push(move ln)
+            li += 1u64
+        }
+        let facts: Vec<DebugEntryFact> = Vec.with_capacity<DebugEntryFact>(fc)
+        let fi: u64 = 0u64
+        while fi < fc {
+            let .Some(lbl) = dbg_read_u16_str(src, mut pos) else { return .None }
+            let .Some(val) = dbg_read_u16_str(src, mut pos) else { return .None }
+            facts.push(DebugEntryFact { label: move lbl, value: move val })
+            fi += 1u64
+        }
+        groups.push(DebugEntryGroup {
+            side, flags: rflags, entry_id: move entry_id, group_title: move group_title,
+            lines: move lines, facts: move facts,
+        })
+        i += 1u64
+    }
+    .Some(DebugEntriesSnapshot { flags: hdr_flags, groups: move groups })
+}
+
+// ---------------------------------------------------------------------------
+// Lazy F3 debug telemetry (`MDT1`, `Ui.debug_telemetry`)
+// ---------------------------------------------------------------------------
+
+/// Little-endian magic `"MDT1"` (`0x3154444D`) for `Ui.debug_telemetry`.
+pub const MDT1_MAGIC: u32 = 0x3154_444Du32
+/// `MDT1` format version.
+pub const MDT1_VERSION: u16 = 1u16
+/// Fixed numeric header byte size of an `MDT1` v1 snapshot.
+pub const MDT1_FIXED_BYTES: u64 = 376u64
+/// Number of trailing `u16`-length-prefixed UTF-8 strings in `MDT1` v1.
+pub const MDT1_STRING_COUNT: u8 = 15u8
+/// Maximum byte length of an `MDT1` snapshot (`16 KiB`).
+pub const MDT1_MAX_BYTES: u64 = 16384u64
+
+/// `MDT1` flag: host redacted sensitive fields because `Minecraft.showOnlyReducedInfo()` is `true`.
+pub const MDT1_FLAG_REDUCED_DEBUG: u32 = 1u32 << 0u32
+/// `MDT1` flag: a `ClientLevel` is loaded.
+pub const MDT1_FLAG_IN_LEVEL: u32 = 1u32 << 1u32
+/// `MDT1` flag: `Minecraft.getCameraEntity()` is non-null.
+pub const MDT1_FLAG_HAS_CAMERA: u32 = 1u32 << 2u32
+/// `MDT1` flag: camera entity is riding a distinct root vehicle.
+pub const MDT1_FLAG_HAS_VEHICLE: u32 = 1u32 << 3u32
+/// `MDT1` flag: an integrated singleplayer server is running.
+pub const MDT1_FLAG_HAS_INTEGRATED_SERVER: u32 = 1u32 << 4u32
+/// `MDT1` flag: a client network `Connection` is active.
+pub const MDT1_FLAG_HAS_CONNECTION: u32 = 1u32 << 5u32
+/// `MDT1` flag: `Options.enableVsync()` is `true`.
+pub const MDT1_FLAG_VSYNC: u32 = 1u32 << 6u32
+/// `MDT1` flag: `Minecraft.smartCull` is `true` (cleared under `reducedDebugInfo`).
+pub const MDT1_FLAG_SMART_CULL: u32 = 1u32 << 7u32
+/// `MDT1` flag: `TickRateManager.isFrozen()` is `true`.
+pub const MDT1_FLAG_TICK_FROZEN: u32 = 1u32 << 8u32
+/// `MDT1` flag: `TickRateManager.isSteppingForward()` is `true`.
+pub const MDT1_FLAG_TICK_STEPPING: u32 = 1u32 << 9u32
+/// `MDT1` flag: `ServerTickRateManager.isSprinting()` is `true`.
+pub const MDT1_FLAG_TICK_SPRINTING: u32 = 1u32 << 10u32
+/// `MDT1` flag: client chunk at camera position is empty (`isEmpty()`).
+pub const MDT1_FLAG_CHUNK_EMPTY: u32 = 1u32 << 11u32
+/// `MDT1` flag: non-blocking integrated-server chunk snapshot is ready.
+pub const MDT1_FLAG_HAS_SERVER_CHUNK: u32 = 1u32 << 12u32
+/// `MDT1` flag: `local_difficulty` and `clamped_difficulty` are populated.
+pub const MDT1_FLAG_HAS_LOCAL_DIFFICULTY: u32 = 1u32 << 13u32
+/// `MDT1` flag: integrated-server `NaturalSpawner.SpawnState` is populated.
+pub const MDT1_FLAG_HAS_SPAWN_STATE: u32 = 1u32 << 14u32
+/// `MDT1` flag: `sound_static_*` / `sound_stream_*` were parsed from `SoundManager.fillChannelDebug`.
+pub const MDT1_FLAG_HAS_SOUND_CHANNELS: u32 = 1u32 << 15u32
+/// `MDT1` flag: world/location/camera/entity fields were redacted because the caller lacks `CAP_WORLD_READ`.
+pub const MDT1_FLAG_WORLD_REDACTED: u32 = 1u32 << 16u32
+/// `MDT1` flag: camera block Y is inside level build height.
+pub const MDT1_FLAG_INSIDE_BUILD_HEIGHT: u32 = 1u32 << 17u32
+
+/// `DebugTelemetry.slime_chunk`: unknown (remote server, non-overworld, or redacted).
+pub const SLIME_CHUNK_UNKNOWN: u8 = 0u8
+/// `DebugTelemetry.slime_chunk`: integrated-server chunk is not a slime chunk.
+pub const SLIME_CHUNK_NO: u8 = 1u8
+/// `DebugTelemetry.slime_chunk`: integrated-server chunk is a slime chunk (raw seed is never exposed).
+pub const SLIME_CHUNK_YES: u8 = 2u8
+
+/// Decoded `MDT1` debug telemetry snapshot from `Ui.debug_telemetry`.
+pub struct DebugTelemetry {
+    /// Bitmask of `MDT1_FLAG_*` bits.
+    pub flags: u32
+    /// `Minecraft.getFps()`.
+    pub fps: i32
+    /// `Options.framerateLimit().get()`.
+    pub fps_limit: i32
+    /// `Options.UNLIMITED_FRAMERATE_CUTOFF` (`260`).
+    pub unlimited_fps_cutoff: i32
+    /// `Options.biomeBlendRadius().get()`.
+    pub biome_blend_radius: i32
+    /// `CloudStatus` ordinal (`0=OFF, 1=FAST, 2=FANCY`; `0` when redacted).
+    pub cloud_status: u8
+    /// `GraphicsPreset` ordinal (`0=FAST, 1=FANCY, 2=FABULOUS, 3=CUSTOM`; `0` when redacted).
+    pub graphics_preset_ord: u8
+    /// `SLIME_CHUNK_*` (`0=unknown, 1=no, 2=yes`).
+    pub slime_chunk: u8
+    /// `LevelExtractor.lastViewDistance()`.
+    pub last_view_distance: f64
+    /// `Connection.getAverageSentPackets()`.
+    pub avg_sent_packets: f32
+    /// `Connection.getAverageReceivedPackets()`.
+    pub avg_recv_packets: f32
+    /// `MinecraftServer.getCurrentSmoothedTickTime()` (integrated server, ms).
+    pub server_tick_ms: f32
+    /// `TickRateManager.tickrate()`.
+    pub tick_rate: f32
+    /// Camera entity X (zeroed when redacted).
+    pub cam_x: f64
+    /// Camera entity Y (zeroed when redacted).
+    pub cam_y: f64
+    /// Camera entity Z (zeroed when redacted).
+    pub cam_z: f64
+    /// Root vehicle X (zeroed when redacted or not riding).
+    pub veh_x: f64
+    /// Root vehicle Y (zeroed when redacted or not riding).
+    pub veh_y: f64
+    /// Root vehicle Z (zeroed when redacted or not riding).
+    pub veh_z: f64
+    /// Camera entity yaw (`getYRot()`, zeroed when redacted).
+    pub cam_yaw: f32
+    /// Camera entity pitch (`getXRot()`, zeroed when redacted).
+    pub cam_pitch: f32
+    /// In-chunk relative block X (`bx & 15`, kept under `reducedDebugInfo` when caller holds `CAP_WORLD_READ`).
+    pub chunk_rel_x: u8
+    /// In-chunk relative block Y (`by & 15`).
+    pub chunk_rel_y: u8
+    /// In-chunk relative block Z (`bz & 15`).
+    pub chunk_rel_z: u8
+    /// `LevelRenderer.viewArea().size()`.
+    pub view_area_size: i32
+    /// `LevelExtractor.countRenderedSections()`.
+    pub rendered_sections: i32
+    /// `SectionRenderDispatcher.getCompileQueueSize()`.
+    pub compile_queue_size: i32
+    /// `SectionRenderDispatcher.getFreeBufferCount()`.
+    pub free_buffer_count: i32
+    /// `ClientChunkCache.getMaxChunksCount()` (zeroed when redacted).
+    pub client_chunks_max: i32
+    /// `ClientChunkCache.getLoadedChunksCount()` (zeroed when redacted).
+    pub client_chunks_loaded: i32
+    /// `ServerChunkCache.getLoadedChunksCount()` (zeroed when redacted).
+    pub server_chunks_loaded: i32
+    /// `ServerLevel.getForceLoadedChunks().size()` (zeroed when redacted).
+    pub forceloaded_chunks: i32
+    /// `NaturalSpawner.SpawnState.getSpawnableChunkCount()` (zeroed when redacted).
+    pub spawnable_chunks: i32
+    /// Client `LevelLightEngine.getRawBrightness(pos, 0)` (zeroed when redacted).
+    pub raw_brightness: i32
+    /// Client `Level.getBrightness(SKY, pos)` (zeroed when redacted).
+    pub client_sky_light: i32
+    /// Client `Level.getBrightness(BLOCK, pos)` (zeroed when redacted).
+    pub client_block_light: i32
+    /// Integrated-server sky light (zeroed when redacted or unavailable).
+    pub server_sky_light: i32
+    /// Integrated-server block light (zeroed when redacted or unavailable).
+    pub server_block_light: i32
+    /// Bitmask of populated `client_heightmaps` entries (`Heightmap.Types` ordinal order, `sendToClient()`).
+    pub client_heightmap_mask: u8
+    /// Bitmask of populated `server_heightmaps` entries (`Heightmap.Types` ordinal order, `keepAfterWorldgen()`).
+    pub server_heightmap_mask: u8
+    /// Client heightmaps in `Heightmap.Types` ordinal order (`0..5`).
+    pub client_heightmaps: [i32; 6]
+    /// Integrated-server heightmaps in `Heightmap.Types` ordinal order (`0..5`).
+    pub server_heightmaps: [i32; 6]
+    /// `DifficultyInstance.getEffectiveDifficulty()` (zeroed when redacted).
+    pub local_difficulty: f32
+    /// `DifficultyInstance.getSpecialMultiplier()` (zeroed when redacted).
+    pub clamped_difficulty: f32
+    /// `Level.getOverworldClockTime()` (zeroed when redacted).
+    pub overworld_clock_time: i64
+    /// `LevelRenderState.entityRenderStates.size()`.
+    pub rendered_entities: i32
+    /// `ClientLevel.getEntityCount()`.
+    pub total_entities: i32
+    /// Integrated-server `MobCategory` counts (`MONSTER, CREATURE, AMBIENT, AXOLOTLS, UNDERGROUND_WATER_CREATURE, WATER_CREATURE, WATER_AMBIENT, MISC`).
+    pub mob_counts: [i32; 8]
+    /// Active static sound channels (zeroed when redacted).
+    pub sound_static_used: i32
+    /// Max static sound channels (zeroed when redacted).
+    pub sound_static_max: i32
+    /// Active streaming sound channels (zeroed when redacted).
+    pub sound_stream_used: i32
+    /// Max streaming sound channels (zeroed when redacted).
+    pub sound_stream_max: i32
+    /// `LocalPlayer.getCurrentMood()` (zeroed when redacted).
+    pub mood: f32
+    /// `Runtime.maxMemory()` in bytes.
+    pub mem_max: u64
+    /// `Runtime.totalMemory()` in bytes.
+    pub mem_total: u64
+    /// `Runtime.freeMemory()` in bytes.
+    pub mem_free: u64
+    /// Sum of `GarbageCollectorMXBean.getCollectionCount()`.
+    pub gc_count: u64
+    /// Host-sampled JVM heap allocation rate in bytes per second.
+    pub alloc_rate_bps: u64
+    /// Physical framebuffer width.
+    pub window_w: i32
+    /// Physical framebuffer height.
+    pub window_h: i32
+    /// `Minecraft.getGpuUtilization()`.
+    pub gpu_util_pct: f64
+    /// Local wall-clock year (`LocalDateTime.now()`).
+    pub clock_year: i32
+    /// Local wall-clock month (`1..=12`).
+    pub clock_month: u8
+    /// Local wall-clock day of month (`1..=31`).
+    pub clock_day: u8
+    /// Local wall-clock hour (`0..=23`).
+    pub clock_hour: u8
+    /// Local wall-clock minute (`0..=59`).
+    pub clock_minute: u8
+    /// Local wall-clock second (`0..=59`).
+    pub clock_second: u8
+    /// Local wall-clock ISO day of week (`1=Mon..=7=Sun`).
+    pub clock_day_of_week: u8
+    /// Local wall-clock millisecond (`0..=999`).
+    pub clock_millis: u16
+    /// `SharedConstants.getCurrentVersion().name()`.
+    pub mc_version: str
+    /// `Minecraft.getLaunchedVersion()`.
+    pub launched_version: str
+    /// `ClientBrandRetriever.getClientModName()`.
+    pub client_brand: str
+    /// `GraphicsPreset` serialized name (empty when redacted).
+    pub graphics_preset: str
+    /// `\n`-joined `GameRenderer.getAppliedPostEffects()` identifiers (empty when redacted).
+    pub post_effects: str
+    /// `ClientCommonPacketListenerImpl.serverBrand()`.
+    pub server_brand: str
+    /// `Level.dimension().identifier()` (empty when redacted).
+    pub dimension_id: str
+    /// Biome identifier at camera position (empty when redacted).
+    pub biome_id: str
+    /// `ParticleEngine.countParticles()`.
+    pub particles: str
+    /// `System.getProperty("java.version")`.
+    pub java_version: str
+    /// `DebugEntrySystemSpecs.getCpuInfo()`.
+    pub cpu_info: str
+    /// Renderpearl `DeviceInfo.vendorName()`.
+    pub gpu_vendor: str
+    /// Renderpearl `DeviceInfo.name()`.
+    pub gpu_name: str
+    /// Renderpearl `DeviceInfo.backendName()` (e.g. Vulkan or Metal).
+    pub graphics_api: str
+    /// Renderpearl `DeviceInfo.driverInfo()`.
+    pub gpu_driver: str
+}
+
+/// Decodes an `MDT1` binary snapshot produced by `Ui.debug_telemetry`.
+pub fn decode_debug_telemetry(src: [u8]) -> Option<DebugTelemetry> {
+    if src.len() < MDT1_FIXED_BYTES
+        || wire.get_u32_le(src, 0u64) != MDT1_MAGIC
+        || wire.get_u16_le(src, 4u64) != MDT1_VERSION
+    {
+        return .None
+    }
+    let fixed: u64 = wire.get_u16_le(src, 6u64).to_u64()
+    if fixed < MDT1_FIXED_BYTES || fixed > src.len() || src[31u64] < MDT1_STRING_COUNT {
+        return .None
+    }
+    let chm: [i32; 6] = [0i32; 6]
+    let shm: [i32; 6] = [0i32; 6]
+    let hi: u64 = 0u64
+    while hi < 6u64 {
+        chm[hi] = wire.get_i32_le(src, 176u64 + hi * 4u64)
+        shm[hi] = wire.get_i32_le(src, 200u64 + hi * 4u64)
+        hi += 1u64
+    }
+    let mobs: [i32; 8] = [0i32; 8]
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        mobs[mi] = wire.get_i32_le(src, 248u64 + mi * 4u64)
+        mi += 1u64
+    }
+    let pos: u64 = fixed
+    let .Some(s0) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s1) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s2) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s3) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s4) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s5) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s6) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s7) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s8) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s9) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s10) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s11) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s12) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s13) = dbg_read_u16_str(src, mut pos) else { return .None }
+    let .Some(s14) = dbg_read_u16_str(src, mut pos) else { return .None }
+    .Some(DebugTelemetry {
+        flags: wire.get_u32_le(src, 8u64)
+        fps: wire.get_i32_le(src, 12u64)
+        fps_limit: wire.get_i32_le(src, 16u64)
+        unlimited_fps_cutoff: wire.get_i32_le(src, 20u64)
+        biome_blend_radius: wire.get_i32_le(src, 24u64)
+        cloud_status: src[28u64]
+        graphics_preset_ord: src[29u64]
+        slime_chunk: src[30u64]
+        last_view_distance: std.f64.from_bits(wire.get_u64_le(src, 32u64))
+        avg_sent_packets: wire.get_f32_le(src, 40u64)
+        avg_recv_packets: wire.get_f32_le(src, 44u64)
+        server_tick_ms: wire.get_f32_le(src, 48u64)
+        tick_rate: wire.get_f32_le(src, 52u64)
+        cam_x: std.f64.from_bits(wire.get_u64_le(src, 56u64))
+        cam_y: std.f64.from_bits(wire.get_u64_le(src, 64u64))
+        cam_z: std.f64.from_bits(wire.get_u64_le(src, 72u64))
+        veh_x: std.f64.from_bits(wire.get_u64_le(src, 80u64))
+        veh_y: std.f64.from_bits(wire.get_u64_le(src, 88u64))
+        veh_z: std.f64.from_bits(wire.get_u64_le(src, 96u64))
+        cam_yaw: wire.get_f32_le(src, 104u64)
+        cam_pitch: wire.get_f32_le(src, 108u64)
+        chunk_rel_x: src[112u64]
+        chunk_rel_y: src[113u64]
+        chunk_rel_z: src[114u64]
+        view_area_size: wire.get_i32_le(src, 116u64)
+        rendered_sections: wire.get_i32_le(src, 120u64)
+        compile_queue_size: wire.get_i32_le(src, 124u64)
+        free_buffer_count: wire.get_i32_le(src, 128u64)
+        client_chunks_max: wire.get_i32_le(src, 132u64)
+        client_chunks_loaded: wire.get_i32_le(src, 136u64)
+        server_chunks_loaded: wire.get_i32_le(src, 140u64)
+        forceloaded_chunks: wire.get_i32_le(src, 144u64)
+        spawnable_chunks: wire.get_i32_le(src, 148u64)
+        raw_brightness: wire.get_i32_le(src, 152u64)
+        client_sky_light: wire.get_i32_le(src, 156u64)
+        client_block_light: wire.get_i32_le(src, 160u64)
+        server_sky_light: wire.get_i32_le(src, 164u64)
+        server_block_light: wire.get_i32_le(src, 168u64)
+        client_heightmap_mask: src[172u64]
+        server_heightmap_mask: src[173u64]
+        client_heightmaps: chm
+        server_heightmaps: shm
+        local_difficulty: wire.get_f32_le(src, 224u64)
+        clamped_difficulty: wire.get_f32_le(src, 228u64)
+        overworld_clock_time: wire.get_i64_le(src, 232u64)
+        rendered_entities: wire.get_i32_le(src, 240u64)
+        total_entities: wire.get_i32_le(src, 244u64)
+        mob_counts: mobs
+        sound_static_used: wire.get_i32_le(src, 280u64)
+        sound_static_max: wire.get_i32_le(src, 284u64)
+        sound_stream_used: wire.get_i32_le(src, 288u64)
+        sound_stream_max: wire.get_i32_le(src, 292u64)
+        mood: wire.get_f32_le(src, 296u64)
+        mem_max: wire.get_u64_le(src, 304u64)
+        mem_total: wire.get_u64_le(src, 312u64)
+        mem_free: wire.get_u64_le(src, 320u64)
+        gc_count: wire.get_u64_le(src, 328u64)
+        alloc_rate_bps: wire.get_u64_le(src, 336u64)
+        window_w: wire.get_i32_le(src, 344u64)
+        window_h: wire.get_i32_le(src, 348u64)
+        gpu_util_pct: std.f64.from_bits(wire.get_u64_le(src, 352u64))
+        clock_year: wire.get_i32_le(src, 360u64)
+        clock_month: src[364u64]
+        clock_day: src[365u64]
+        clock_hour: src[366u64]
+        clock_minute: src[367u64]
+        clock_second: src[368u64]
+        clock_day_of_week: src[369u64]
+        clock_millis: wire.get_u16_le(src, 370u64)
+        mc_version: move s0
+        launched_version: move s1
+        client_brand: move s2
+        graphics_preset: move s3
+        post_effects: move s4
+        server_brand: move s5
+        dimension_id: move s6
+        biome_id: move s7
+        particles: move s8
+        java_version: move s9
+        cpu_info: move s10
+        gpu_vendor: move s11
+        gpu_name: move s12
+        graphics_api: move s13
+        gpu_driver: move s14
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Targeted block / fluid / entity pick (`MDG1`, `Ui.debug_target`)
+// ---------------------------------------------------------------------------
+
+/// Little-endian magic `"MDG1"` (`0x3147444D`) for `Ui.debug_target`.
+pub const MDG1_MAGIC: u32 = 0x3147_444Du32
+/// `MDG1` format version.
+pub const MDG1_VERSION: u16 = 1u16
+/// Maximum byte length of an `MDG1` snapshot (`8 KiB`).
+pub const MDG1_MAX_BYTES: u64 = 8192u64
+/// Maximum clamped raycast distance accepted by `Ui.debug_target`.
+pub const DEBUG_TARGET_MAX_DIST: f32 = 64.0f32
+/// `MDG1` header flag: targeted block section is present.
+pub const MDG1_FLAG_HAS_BLOCK: u16 = 1u16 << 0u16
+/// `MDG1` header flag: targeted fluid section is present.
+pub const MDG1_FLAG_HAS_FLUID: u16 = 1u16 << 1u16
+/// `MDG1` header flag: targeted entity section is present.
+pub const MDG1_FLAG_HAS_ENTITY: u16 = 1u16 << 2u16
+/// `MDG1` header flag: trailing properties/tags were truncated to fit `MDG1_MAX_BYTES`.
+pub const MDG1_FLAG_TRUNCATED: u16 = 1u16 << 3u16
+
+/// `DebugStateProp.bool_kind`: non-boolean property value.
+pub const DEBUG_PROP_OTHER: u8 = 0u8
+/// `DebugStateProp.bool_kind`: `Boolean.FALSE`.
+pub const DEBUG_PROP_FALSE: u8 = 1u8
+/// `DebugStateProp.bool_kind`: `Boolean.TRUE`.
+pub const DEBUG_PROP_TRUE: u8 = 2u8
+
+/// One `BlockState` or `FluidState` property in an `MDG1` target snapshot.
+pub struct DebugStateProp {
+    /// Property name (`Property.getName()`).
+    pub name: str
+    /// Formatted value (`Util.getPropertyName`).
+    pub value: str
+    /// `DEBUG_PROP_OTHER`, `DEBUG_PROP_FALSE`, or `DEBUG_PROP_TRUE`.
+    pub bool_kind: u8
+}
+
+/// Targeted block or fluid state from `Entity.pick(max_dist, 0.0, includeFluids)`.
+pub struct DebugTargetState {
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Namespaced registry ID (`"ns:path"`).
+    pub id: str
+    /// State properties in `StateHolder.getValues()` order.
+    pub props: Vec<DebugStateProp>
+    /// Sorted tag IDs (`"ns:path"`, without leading `#`) from `TypedInstance.tags()`.
+    pub tags: Vec<str>
+}
+
+/// Targeted entity from `Minecraft.crosshairPickEntity`.
+pub struct DebugTargetEntity {
+    /// Namespaced `EntityType` ID (`"ns:path"`).
+    pub id: str
+    /// Sorted tag IDs (`"ns:path"`, without leading `#`) from `TypedInstance.tags()`.
+    pub tags: Vec<str>
+}
+
+/// Decoded `MDG1` snapshot returned by `decode_debug_target`.
+pub struct DebugTarget {
+    /// Bitmask of `MDG1_FLAG_*` bits.
+    pub flags: u16
+    /// Targeted block, if hit.
+    pub block: Option<DebugTargetState>
+    /// Targeted fluid, if hit and non-empty.
+    pub fluid: Option<DebugTargetState>
+    /// Targeted `Minecraft.crosshairPickEntity`, if present.
+    pub entity: Option<DebugTargetEntity>
+}
+
+priv fn dbg_read_target_state(src: [u8], mut pos: u64) -> Option<DebugTargetState> {
+    if pos + 12u64 > src.len() { return .None }
+    let x: i32 = wire.get_i32_le(src, pos)
+    let y: i32 = wire.get_i32_le(src, pos + 4u64)
+    let z: i32 = wire.get_i32_le(src, pos + 8u64)
+    pos += 12u64
+    let .Some(id) = dbg_read_u16_str(src, mut pos) else { return .None }
+    if pos + 2u64 > src.len() { return .None }
+    let pc: u64 = wire.get_u16_le(src, pos).to_u64()
+    pos += 2u64
+    let props: Vec<DebugStateProp> = Vec.with_capacity<DebugStateProp>(pc)
+    let pi: u64 = 0u64
+    while pi < pc {
+        let .Some(pn) = dbg_read_u16_str(src, mut pos) else { return .None }
+        let .Some(pv) = dbg_read_u16_str(src, mut pos) else { return .None }
+        if pos >= src.len() { return .None }
+        let bk: u8 = src[pos]
+        pos += 1u64
+        if bk > DEBUG_PROP_TRUE { return .None }
+        props.push(DebugStateProp { name: move pn, value: move pv, bool_kind: bk })
+        pi += 1u64
+    }
+    if pos + 2u64 > src.len() { return .None }
+    let tc: u64 = wire.get_u16_le(src, pos).to_u64()
+    pos += 2u64
+    let tags: Vec<str> = Vec.with_capacity<str>(tc)
+    let ti: u64 = 0u64
+    while ti < tc {
+        let .Some(tg) = dbg_read_u16_str(src, mut pos) else { return .None }
+        tags.push(move tg)
+        ti += 1u64
+    }
+    .Some(DebugTargetState { x, y, z, id: move id, props: move props, tags: move tags })
+}
+
+/// Decodes an `MDG1` binary snapshot produced by `Ui.debug_target`.
+pub fn decode_debug_target(src: [u8]) -> Option<DebugTarget> {
+    if src.len() < 8u64 || wire.get_u32_le(src, 0u64) != MDG1_MAGIC || wire.get_u16_le(src, 4u64) != MDG1_VERSION {
+        return .None
+    }
+    let flags: u16 = wire.get_u16_le(src, 6u64)
+    let pos: u64 = 8u64
+    let blk: Option<DebugTargetState> = if (flags & MDG1_FLAG_HAS_BLOCK) != 0u16 {
+        let .Some(b) = dbg_read_target_state(src, mut pos) else { return .None }
+        .Some(b)
+    } else {
+        .None
+    }
+    let fld: Option<DebugTargetState> = if (flags & MDG1_FLAG_HAS_FLUID) != 0u16 {
+        let .Some(f) = dbg_read_target_state(src, mut pos) else { return .None }
+        .Some(f)
+    } else {
+        .None
+    }
+    let ent: Option<DebugTargetEntity> = if (flags & MDG1_FLAG_HAS_ENTITY) != 0u16 {
+        let .Some(eid) = dbg_read_u16_str(src, mut pos) else { return .None }
+        if pos + 2u64 > src.len() { return .None }
+        let tc: u64 = wire.get_u16_le(src, pos).to_u64()
+        pos += 2u64
+        let tags: Vec<str> = Vec.with_capacity<str>(tc)
+        let ti: u64 = 0u64
+        while ti < tc {
+            let .Some(tg) = dbg_read_u16_str(src, mut pos) else { return .None }
+            tags.push(move tg)
+            ti += 1u64
+        }
+        .Some(DebugTargetEntity { id: move eid, tags: move tags })
+    } else {
+        .None
+    }
+    .Some(DebugTarget { flags, block: move blk, fluid: move fld, entity: move ent })
+}
+
+// ---------------------------------------------------------------------------
+// Bounded client integer options (`Ui.client_option_int_get` / `_set`)
+// ---------------------------------------------------------------------------
+
+/// `Options.renderDistance()` (`2..=32`).
+pub const CLIENT_OPT_RENDER_DISTANCE: u32 = 1u32
+/// `Options.simulationDistance()` (`5..=32`).
+pub const CLIENT_OPT_SIMULATION_DISTANCE: u32 = 2u32
+
+/// Returns `(min, max)` inclusive bounds for a supported `CLIENT_OPT_*` ID, or `.None` if unknown.
+pub fn client_option_int_bounds(opt_id: u32) -> Option<(i32, i32)> {
+    if opt_id == CLIENT_OPT_RENDER_DISTANCE {
+        .Some((2i32, 32i32))
+    } else if opt_id == CLIENT_OPT_SIMULATION_DISTANCE {
+        .Some((5i32, 32i32))
+    } else {
+        .None
+    }
+}
+
+/// Simulated `DEBUG_SCREEN_ENTRY` record stored in `SimState.debug_entries_reg`.
+pub struct SimDebugEntry {
+    /// `xxh64(entry_id, 0)`.
+    pub entry_hash: u64
+    /// Namespaced identifier (`"ns:path"`).
+    pub entry_id: str
+    /// Group title.
+    pub group_title: str
+    /// `DEBUG_ENTRY_FLAG_*` bitmask.
+    pub flags: u8
+    /// Live `(label, value)` facts (capped at `DEBUG_ENTRY_MAX_FACTS`).
+    pub facts: Vec<DebugEntryFact>
+}

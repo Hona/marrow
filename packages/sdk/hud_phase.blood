@@ -440,14 +440,16 @@ pub fn decode_hud_bars_info(src: [u8]) -> Option<HudBarsInfo> {
 // Per-mod vanilla HUD suppression (`Ui.set_hud_suppress`) and insets (`Ui.set_hud_inset`)
 // ---------------------------------------------------------------------------
 
+/// `Ui.set_hud_suppress` bit: suppress vanilla F3 `DebugColumn` text groups while `isOverlayVisible()` is `true`, keeping `F3+1/2/3/4` charts/custom renderers and `ALWAYS_ON` entries when F3 is closed.
+pub const HUD_SUPPRESS_DEBUG_TEXT: u32 = 1u32 << 0u32
 /// `Ui.set_hud_suppress` bit: suppress `THREE_DIMENSIONAL_CROSSHAIR` non-destructively (restores the 2D crosshair without editing the saved debug profile).
 pub const HUD_SUPPRESS_DEBUG_CROSSHAIR: u32 = 1u32 << 1u32
 /// `Ui.set_hud_suppress` bit: suppress `BossHealthOverlay.extractRenderState`.
 pub const HUD_SUPPRESS_BOSSBAR: u32 = 1u32 << 2u32
 /// `Ui.set_hud_suppress` bit: suppress `Hud.displayScoreboardSidebar`.
 pub const HUD_SUPPRESS_SIDEBAR: u32 = 1u32 << 3u32
-/// Bitmask of all currently supported `Ui.set_hud_suppress` bits (bit `0` is reserved for `HUD_SUPPRESS_DEBUG_TEXT`).
-pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR
+/// Bitmask of all supported `Ui.set_hud_suppress` bits.
+pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR
 
 /// `Ui.set_hud_inset` target: shift vanilla `BossHealthOverlay` downward by `+offset_px`.
 pub const HUD_INSET_BOSSBAR_TOP: u8 = 0u8

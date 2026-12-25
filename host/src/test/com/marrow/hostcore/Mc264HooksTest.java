@@ -4574,7 +4574,7 @@ public final class Mc264HooksTest {
      * compiled {@code Mc264Adapter.onServerCommand} switch bytecode when present.
      */
     private static void testHostWiringMatchesSchema(Path adapterClass) throws Exception {
-        check(HostAbi.ABI_SCHEMA_HASH == 0xE88039713AC2C40FL, "ABI_SCHEMA_HASH preserved");
+        check(HostAbi.ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953L, "ABI_SCHEMA_HASH preserved");
         check(HostAbi.MC_LATEST == HostAbi.MC_26_4_1, "MC_LATEST is MC_26_4_1");
         check(HostAbi.HOST_STATUS_MC_VERSION == HostAbi.MC_LATEST,
             "HOST_STATUS_MC_VERSION matches MC_LATEST (" + HostAbi.MC_LATEST + ")");
@@ -6487,13 +6487,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 51, "expected 51 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 105,
-            "expected 105 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 108,
+            "expected 108 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 106,
-            "expected 106 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 109,
+            "expected 109 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 107, "expected 107 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 110, "expected 110 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -6535,6 +6535,12 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SUGGESTION_BOX, false).stream().noneMatch(hook ->
             hook.methodName().equals("fromFullTree")),
             "client does not hook SuggestionBox.fromFullTree");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEBUG_SCREEN_OVERLAY, false)
+            && !Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEBUG_SCREEN_OVERLAY, true), "DebugScreenOverlay client-only");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEBUG_COLUMN, false)
+            && !Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEBUG_COLUMN, true), "DebugColumn client-only");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEBUG_SCREEN_ENTRIES, false)
+            && !Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEBUG_SCREEN_ENTRIES, true), "DebugScreenEntries client-only");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
@@ -6755,6 +6761,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264HudPhases: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.ITEM_TOOLTIPS.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264ItemTooltips: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.DEBUG_SCREEN.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264DebugScreen: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
                 check(!"clampToastRightX".equals(h.targetName()),

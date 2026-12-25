@@ -26,8 +26,8 @@ pub const NO_ACTIVE_SLOT: i32 = -1i32
 /// Hook bit for live configuration reloads (`wire.HOOK_CONFIG_RELOAD`, `1 << 38`).
 pub const HOOK_CONFIG_RELOAD: u64 = 1u64 << 38u64
 
-/// Maps a single `wire.HOOK_*` bitmask value (`0..49`) to its canonical human-readable name.
-/// Returns `"None"` for `0` and `"Unknown"` for unrecognized, reserved (`50..63`), or multi-bit values.
+/// Maps a single `wire.HOOK_*` bitmask value (`0..53`) to its canonical human-readable name.
+/// Returns `"None"` for `0` and `"Unknown"` for unrecognized, reserved (`54..63`), or multi-bit values.
 pub fn hook_name(hook_bit: u64) -> str {
     if hook_bit == 0u64 { return "None" }
     if hook_bit == wire.HOOK_INIT { return "Init" }
@@ -83,6 +83,7 @@ pub fn hook_name(hook_bit: u64) -> str {
     if hook_bit == wire.HOOK_ITEM_TOOLTIP { return "ItemTooltip" }
     if hook_bit == wire.HOOK_LIVING_DEATH { return "LivingDeath" }
     if hook_bit == wire.HOOK_ENTITY_INTERACT { return "EntityInteract" }
+    if hook_bit == wire.HOOK_DEBUG_KEY { return "DebugKey" }
     "Unknown"
 }
 

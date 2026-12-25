@@ -65,6 +65,7 @@ public final class DedicatedServerTest {
         "Mc264ClientRegistrySwap",
         "Mc264Keybinds",
         "Mc264ContainerScreen",
+        "Mc264DebugScreen",
         "Mc264EntityPose",
         "Mc264HudPhases",
         "Mc264ItemTooltips",

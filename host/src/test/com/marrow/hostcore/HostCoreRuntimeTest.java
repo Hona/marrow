@@ -87,6 +87,7 @@ public final class HostCoreRuntimeTest {
             testScreenMouseHookAndMenuScreenCodec(tmp);
             testIssue476EntityEventHookAndDamageLimit(tmp);
             testHudPhaseAndStateRegions(tmp);
+            testDebugKeyHook(tmp);
             testIssue454PlayerDeathAndRespawnExtHooks(tmp);
             testServerEventMailboxAndXpOrbHook(tmp);
             testKeybindCodecMcntAndGating(tmp);
@@ -2084,7 +2085,7 @@ public final class HostCoreRuntimeTest {
     private static void testIssue199PlayerInvWritesAndForceRepublish(Path tmp) throws Exception {
         check(HostAbi.isCmdWired(HostAbi.CMD_SET_PLAYER_SLOT), "i199: CMD_SET_PLAYER_SLOT marked Wired");
         check(HostAbi.isCmdWired(HostAbi.CMD_SET_CARRIED), "i199: CMD_SET_CARRIED marked Wired");
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i199: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i199: ABI_SCHEMA_HASH preserved");
 
         Path gameDir = tmp.resolve("i199-game").toAbsolutePath().normalize();
         MockBackend b = new MockBackend();
@@ -2399,7 +2400,7 @@ public final class HostCoreRuntimeTest {
             checkEq("", be.configs.get(HostCoreRuntime.CFG_MENU_ITEM_DETAILS_RING), "i255: menu ring cleared on shutdown");
             check(rt.playerItemDetailsRingForTest() == null && rt.menuItemDetailsRingForTest() == null, "i255: rings released");
         }
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i255: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i255: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue329EntityExtrasCodecAndSummary(Path tmp) throws Exception {
@@ -2612,7 +2613,7 @@ public final class HostCoreRuntimeTest {
         } finally {
             rt.shutdown();
         }
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i329: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i329: ABI_SCHEMA_HASH preserved");
     }
     private static void testIssue306RegistryIdsCodecAndRegions(Path tmp) throws Exception {
         checkEq("marrow.registry_ids_static_region", HostCoreRuntime.CFG_REGISTRY_IDS_STATIC_REGION,
@@ -2766,7 +2767,7 @@ public final class HostCoreRuntimeTest {
             check(!rt.publishRegistryIdsStaticRegion(staticMrg1), "i306: static rejected after shutdown");
             check(!rt.publishRegistryIdsDynamicRegion(dynMrg1), "i306: dynamic rejected after shutdown");
         }
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i306: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i306: ABI_SCHEMA_HASH preserved");
     }
 
     private static byte[] encodeApplyDamageCmd(int targetId, float amount, long damageTypeHash, long attackerBits) {
@@ -3162,6 +3163,80 @@ public final class HostCoreRuntimeTest {
         }
     }
 
+    private static void testDebugKeyHook(Path tmp) throws Exception {
+        checkEq(1L << 53, HostAbi.HOOK_DEBUG_KEY, "dk: hook bit 53");
+        check((HostAbi.HOOK_DOMAIN_CLIENT_MASK & HostAbi.HOOK_DEBUG_KEY) != 0L, "dk: client domain");
+        check((HostAbi.HOOK_DOMAIN_SERVER_MASK & HostAbi.HOOK_DEBUG_KEY) == 0L, "dk: not server domain");
+        check(HostAbi.isHookWired(53), "dk: wired on 26.4.1");
+
+        {
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_DEBUG_KEY;
+            HostCoreRuntime srv = new HostCoreRuntime(
+                be, tmp.resolve("dk-srv"), HostAbi.MC_26_4_1, true, false, true
+            );
+            check(srv.init(0L), "dk: dedicated init");
+            be.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+            checkEq(0, srv.dispatchDebugKey(70, 9, 0), "dk: dedicated skips");
+            check(srv.debugKeyRegionForTest() == null, "dk: dedicated no mailbox");
+            srv.shutdown();
+        }
+
+        {
+            MockBackend be = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, tmp.resolve("dk-cli"), HostAbi.MC_26_4_1, true, false, false
+            );
+            checkEq(0, rt.dispatchDebugKey(70, 9, 0), "dk: skipped before init");
+            check(rt.init(0L), "dk: client init");
+            checkEq(0, rt.dispatchDebugKey(70, 9, 0), "dk: skipped when unsubscribed");
+            check(rt.debugKeyRegionForTest() == null, "dk: no mailbox when unsubscribed");
+
+            OffHeapRegion frame = rt.hostFrame();
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_DEBUG_KEY);
+            be.hooksMask = HostAbi.HOOK_DEBUG_KEY;
+            rt.syncHooksMask();
+
+            checkEq(0, rt.dispatchDebugKey(-1, 0, 0), "dk: negative key skipped");
+            check(rt.debugKeyRegionForTest() == null, "dk: invalid key does not allocate");
+
+            be.rejectConfigKey = HostCoreRuntime.CFG_DEBUG_KEY_REGION;
+            be.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+            checkEq(0, rt.dispatchDebugKey(70, 9, 0), "dk: rejected cfg fails closed");
+            be.rejectConfigKey = null;
+
+            final int[] seen = new int[5];
+            be.onDispatch = () -> {
+                long last = be.dispatchedHooks.get(be.dispatchedHooks.size() - 1);
+                if (last != HostAbi.HOOK_DEBUG_KEY) {
+                    return;
+                }
+                OffHeapRegion mb = rt.debugKeyRegionForTest();
+                byte[] snap = new byte[DebugScreenCodec.DEBUG_KEY_MAILBOX_BYTES];
+                mb.getBytes(0L, snap, 0, snap.length);
+                seen[0] = Xxh64.le32(snap, 0);
+                seen[1] = Xxh64.le32(snap, 8);
+                seen[2] = Xxh64.le32(snap, 12);
+                seen[3] = snap[16] & 0xFF;
+                seen[4] = rt.dispatchDebugKey(77, 16, 0);
+                checkEq(DebugScreenCodec.MDK1_MAGIC, mb.getInt(0L), "dk: re-entry preserves outer mailbox");
+            };
+            be.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+            int got = rt.dispatchDebugKey(70, 9, InputDpiNormalizer.MOD_SHIFT);
+            checkEq(HostAbi.OUT_CANCEL_EVENT, got, "dk: returns OUT_CANCEL_EVENT");
+            checkEq(DebugScreenCodec.MDK1_MAGIC, seen[0], "dk: magic seen");
+            checkEq(70, seen[1], "dk: key seen");
+            checkEq(9, seen[2], "dk: scancode seen");
+            checkEq(InputDpiNormalizer.MOD_SHIFT, seen[3], "dk: mods seen");
+            checkEq(0, seen[4], "dk: re-entry suppressed");
+            OffHeapRegion mbAfter = rt.debugKeyRegionForTest();
+            checkEq(0, mbAfter.getInt(0L), "dk: magic cleared after dispatch");
+            checkEq(0, mbAfter.getInt(8L), "dk: key cleared after dispatch");
+            rt.shutdown();
+            check(rt.debugKeyRegionForTest() == null, "dk: mailbox cleared on shutdown");
+        }
+    }
+
     private static void testHudPhaseAndStateRegions(Path tmp) throws Exception {
         checkEq(1L << 47, HostAbi.HOOK_HUD_PHASE, "hp: hook bit 47");
         check((HostAbi.HOOK_DOMAIN_CLIENT_MASK & HostAbi.HOOK_HUD_PHASE) != 0L, "hp: client domain");
@@ -3260,7 +3335,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue454PlayerDeathAndRespawnExtHooks(Path tmp) throws Exception {
-        checkEq(53, HostAbi.HOOK_ACTIVE_COUNT, "i454: HOOK_ACTIVE_COUNT");
+        checkEq(54, HostAbi.HOOK_ACTIVE_COUNT, "i454: HOOK_ACTIVE_COUNT");
         checkEq(1L << 62, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT, "i454: EXT_HOOK_ACTIVE_BIT");
         checkEq(1L << 62, HostCoreRuntime.EXT_HOOK_DISPATCH_TAG, "i454: EXT_HOOK_DISPATCH_TAG");
         checkEq(72, HostCoreRuntime.PLAYER_LIFE_BYTES, "i454: PLAYER_LIFE_BYTES");
@@ -3480,7 +3555,7 @@ public final class HostCoreRuntimeTest {
         checkEq("marrow.client_command_region", HostCoreRuntime.CFG_CLIENT_COMMAND_REGION, "i336: cfg key");
         checkEq(768, HostCoreRuntime.CLIENT_COMMAND_MAILBOX_BYTES, "i336: mailbox size 4 + 764");
         checkEq(1L << 45, HostAbi.HOOK_CLIENT_COMMAND, "i336: hook bit 45");
-        checkEq(53, HostAbi.HOOK_ACTIVE_COUNT, "i336: HOOK_ACTIVE_COUNT");
+        checkEq(54, HostAbi.HOOK_ACTIVE_COUNT, "i336: HOOK_ACTIVE_COUNT");
         checkEq(1L << 48, HostAbi.HOOK_XP_ORB, "xp: hook bit 48");
         check((HostAbi.HOOK_DOMAIN_SERVER_MASK & HostAbi.HOOK_XP_ORB) != 0L, "xp: server domain");
         check((HostAbi.HOOK_DOMAIN_CLIENT_MASK & HostAbi.HOOK_XP_ORB) == 0L, "xp: not client domain");
@@ -3924,7 +3999,7 @@ public final class HostCoreRuntimeTest {
                 checkEq("", be.configs.get(HostCoreRuntime.CFG_CLIENT_RECIPES_REGION), "i286: empty cfg on shutdown");
             }
         }
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i286: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i286: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue338BlockFactsOutlineShapes() {
@@ -4128,7 +4203,7 @@ public final class HostCoreRuntimeTest {
             checkEq("", be.configs.get(HostCoreRuntime.CFG_TOOL_TABLE_REGION), "i228: MTL1 cleared on shutdown");
             check(rt.blockFactsRegionForTest() == null && rt.toolTableRegionForTest() == null, "i228: regions released");
         }
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i228: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i228: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue200Mem1PlayerVitalsAndEffectsEncoding() {
@@ -5733,7 +5808,7 @@ public final class HostCoreRuntimeTest {
             rtSrv.shutdown();
         }
 
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i342: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i342: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue354ModLogsAndHostWarnOutput(Path tmp) throws Exception {
@@ -6311,7 +6386,7 @@ public final class HostCoreRuntimeTest {
                 }
             }
 
-            checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i354: ABI_SCHEMA_HASH preserved");
+            checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i354: ABI_SCHEMA_HASH preserved");
         } finally {
             System.setOut(prevOut);
             System.setErr(prevErr);
@@ -7733,7 +7808,7 @@ public final class HostCoreRuntimeTest {
         } finally {
             cliRt.shutdown();
         }
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i341: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i341: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue314WorldMetaAndServerAddress(Path tmp) throws Exception {
@@ -7944,7 +8019,7 @@ public final class HostCoreRuntimeTest {
 
     private static void testIssue351BlockAcksCodecTrackerAndGating(Path tmp) throws Exception {
         // 1. WorldMetaCodec OP_BLOCK_ACKS_SET (16 B) encoding and bounds.
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i351: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i351: ABI_SCHEMA_HASH preserved");
         checkEq(7, WorldMetaCodec.OP_BLOCK_ACKS_SET, "i351: OP_BLOCK_ACKS_SET == 7");
         checkEq(16, WorldMetaCodec.BLOCK_ACKS_SET_BYTES, "i351: BLOCK_ACKS_SET_BYTES == 16");
         checkEq(4136, WorldMetaCodec.MAX_RECORD_BYTES, "i351: MAX_RECORD_BYTES unchanged");
@@ -8273,11 +8348,11 @@ public final class HostCoreRuntimeTest {
                 check(!rt.hasBlockAppearanceRegion() && !rt.hasBiomeTintsRegion(), "i362: released on shutdown");
             }
         }
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i362: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i362: ABI_SCHEMA_HASH preserved");
     }
     private static void testIssue368WorldIdentityCodecPersistenceAndSpoofBlock(Path tmp) throws Exception {
         // 1. ABI invariant, MWM1 ops 8..10, and dimensionId collision guard.
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i368: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i368: ABI_SCHEMA_HASH preserved");
         checkEq(8, WorldMetaCodec.OP_WORLD_IDENTITY_SET, "i368: OP_WORLD_IDENTITY_SET == 8");
         checkEq(9, WorldMetaCodec.OP_DIM_NAME_SET, "i368: OP_DIM_NAME_SET == 9");
         checkEq(10, WorldMetaCodec.OP_DIM_NAME_CLEAR, "i368: OP_DIM_NAME_CLEAR == 10");
@@ -8612,7 +8687,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue360AtmosphereMrs2AndSeamMask(Path tmp) throws Exception {
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i360: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i360: ABI_SCHEMA_HASH preserved");
         checkEq(0x3253_524D, LodBridgeCodec.MRS2_MAGIC, "i360: MRS2 magic");
         check(LodBridgeCodec.MRS2_MAGIC != 0x3153_524D, "i360: MRS2 != MRS1 redstone");
         checkEq(64, LodBridgeCodec.MRS2_HEADER_BYTES, "i360: MRS2 hdr 64 B");
@@ -8778,7 +8853,7 @@ public final class HostCoreRuntimeTest {
         }
     }
     private static void testIssue359LodBridgeCodecRingsAndProps(Path tmp) throws Exception {
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i359: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i359: ABI_SCHEMA_HASH preserved");
         checkEq(0x3144_4C4D, LodBridgeCodec.MLD1_MAGIC, "i359: MLD1 magic");
         checkEq(0x314D_474D, LodBridgeCodec.MGM1_MAGIC, "i359: MGM1 magic");
         checkEq(80, LodBridgeCodec.DESC_BYTES, "i359: desc 80 B");
@@ -8949,7 +9024,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue452LossyNetUdpAndFallback(Path tmp) throws Exception {
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i452: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i452: ABI_SCHEMA_HASH preserved");
         checkEq(0x314E_4C4D, LossyNetTransport.MLN1_MAGIC, "i452: MLN1 magic");
         checkEq(0x3143_554D, LossyNetTransport.MUC1_MAGIC, "i452: MUC1 magic");
         checkEq(0x3144_554D, LossyNetTransport.MUD1_MAGIC, "i452: MUD1 magic");
@@ -9357,7 +9432,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue369BulkNetSchedulerAndPolicy(Path tmp) throws Exception {
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i369: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i369: ABI_SCHEMA_HASH preserved");
         checkEq(0x314C_424D, BulkNetScheduler.MBL1_MAGIC, "i369: MBL1 magic");
         checkEq(0x314E_424D, BulkNetScheduler.MBN1_MAGIC, "i369: MBN1 magic");
         checkEq("marrow:bulk", BulkNetScheduler.CHANNEL, "i369: channel name");
@@ -9699,7 +9774,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue363And364WorldQueryCodecMcaAndQueue(Path tmp) throws Exception {
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i363: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i363: ABI_SCHEMA_HASH preserved");
         checkEq(0x3151_574D, WorldQueryCodec.MWQ1_MAGIC, "i363: MWQ1 magic");
         checkEq(0x3153_544D, WorldQueryCodec.MTS1_MAGIC, "i364: MTS1 magic");
         checkEq(32, WorldQueryCodec.MTS1_HEADER_BYTES, "i364: MTS1 header bytes");
@@ -9979,7 +10054,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue361ChunkSnapshotCodecAndIngestFlags() {
-        checkEq(0xE88039713AC2C40FL, HostAbi.ABI_SCHEMA_HASH, "i361: ABI_SCHEMA_HASH preserved");
+        checkEq(0xC71B16CA7CAEF953L, HostAbi.ABI_SCHEMA_HASH, "i361: ABI_SCHEMA_HASH preserved");
         checkEq(0x3153_434D, ChunkSnapshotCodec.MAGIC, "i361: MCS1 magic");
         checkEq(32, ChunkSnapshotCodec.HEADER_BYTES, "i361: MCS1 header bytes");
         checkEq(8, ChunkSnapshotCodec.SECTION_HEADER_BYTES, "i361: MCS1 section header bytes");
