@@ -7104,6 +7104,48 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         while i < cnt && i < sv.len() { out[i] = sv[i]; i += 1u64 }
         res.0
     }
+    fn sample_gen_columns(dim: i32, heightmap_kind: u8, flags: u8, coords_xz: [i32], mut out: [GenColumnSample]) -> u32 {
+        if heightmap_kind > GEN_HEIGHTMAP_MAX || (flags & (~GEN_SAMPLE_FLAGS_MASK)) != 0u8 { return 0u32 }
+        if (coords_xz.len() % 2u64) != 0u64 { return 0u32 }
+        let pairs: u64 = coords_xz.len() / 2u64
+        if pairs > GEN_SAMPLE_MAX_COLUMNS { return 0u32 }
+        let want: u64 = if pairs < out.len() { pairs } else { out.len() }
+        if want == 0u64 { return 0u32 }
+        let res: (u32, Vec<GenColumnSample>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<GenColumnSample>)>(
+            s, |mut st: SimState| -> (u32, Vec<GenColumnSample>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+                    return (0u32, Vec.new<GenColumnSample>())
+                }
+                let tmp: Vec<GenColumnSample> = Vec.filled<GenColumnSample>(want, gen_column_sample_empty())
+                let tm: [GenColumnSample] = tmp.view_of_mut()
+                let n: u32 = sim_sample_gen_columns_locked(st.worldgen, dim, heightmap_kind, flags, coords_xz, mut tm)
+                (n, move tmp)
+            })
+        let sv: [GenColumnSample] = res.1.view_of()
+        let cnt: u64 = res.0.to_u64()
+        let i: u64 = 0u64
+        while i < cnt && i < sv.len() && i < out.len() { out[i] = sv[i]; i += 1u64 }
+        res.0
+    }
+    fn chunk_structure_refs(dim: i32, cx: i32, cz: i32, mut out_hashes: [u64]) -> u32 {
+        let want: u64 = if out_hashes.len() < CHUNK_STRUCTURE_REFS_MAX { out_hashes.len() } else { CHUNK_STRUCTURE_REFS_MAX }
+        if want == 0u64 { return 0u32 }
+        let res: (u32, Vec<u64>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<u64>)>(
+            s, |mut st: SimState| -> (u32, Vec<u64>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+                    return (0u32, Vec.new<u64>())
+                }
+                let tmp: Vec<u64> = Vec.filled<u64>(want, 0u64)
+                let tm: [u64] = tmp.view_of_mut()
+                let n: u32 = sim_chunk_structure_refs_locked(st.worldgen, dim, cx, cz, mut tm)
+                (n, move tmp)
+            })
+        let sv: [u64] = res.1.view_of()
+        let cnt: u64 = res.0.to_u64()
+        let i: u64 = 0u64
+        while i < cnt && i < sv.len() && i < out_hashes.len() { out_hashes[i] = sv[i]; i += 1u64 }
+        res.0
+    }
     fn potion_id(potion_hash: u64) -> Option<str> {
         if potion_hash == 0u64 { return .None }
         std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
@@ -10143,6 +10185,29 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
             if get_block_locked(st, dim, x, y, z) == 0u32 { return false }
             sim_record_crop_op_locked(mut st.crop_query, dim, x, y, z, flags, true)
+        })
+    }
+    fn write_chunk_sections(dim: i32, cx: i32, cz: i32, sec_y: i32, flags: u32, palette: [u32], indices: [u16]) -> bool {
+        if (flags & (~SEC_FLAGS_MASK)) != 0u32 || palette.len() > CHUNK_SECTION_MAX_PALETTE || indices.len() != CHUNK_SECTION_VOL {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_write_chunk_sections_locked(mut st, dim, cx, cz, sec_y, flags, palette, indices)
+        })
+    }
+    fn set_spawner_entity(dim: i32, x: i32, y: i32, z: i32, entity_type_id: str, seed: u64) -> bool {
+        if !is_valid_spawner_entity_id(entity_type_id) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_set_spawner_entity_locked(mut st.worldgen, dim, x, y, z, entity_type_id, seed)
+        })
+    }
+    fn set_world_spawn(dim: i32, x: i32, y: i32, z: i32, yaw: f32, pitch: f32) -> bool {
+        if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_set_world_spawn_locked(mut st, dim, x, y, z, yaw, pitch)
         })
     }
     fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {

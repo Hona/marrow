@@ -1,0 +1,160 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn wg_codecs_zero_alloc_check() -> bool {
+    let ev: WorldSpawnEvent = WorldSpawnEvent {
+        kind: WORLD_SPAWN_INITIAL,
+        flags: WORLD_SPAWN_FLAG_BONUS_CHEST,
+        dim: 0i32,
+        x: -120i32,
+        y: 72i32,
+        z: 304i32,
+        seed: 0x1234_5678_9ABC_DEF0u64,
+    }
+    let buf: [u8; 40] = [0u8; 40]
+    if !encode_world_spawn_event(mut buf, ev) { return false }
+    let .Some(dec) = decode_world_spawn_event(buf) else { return false }
+    if dec != ev { return false }
+    let ctx: EventContext = world_spawn_event_context(dec)
+    if ctx.hook_id != wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_WORLD_SPAWN.to_u16() { return false }
+    if ctx.cx != -8i32 || ctx.cz != 19i32 { return false }
+
+    // Non-zero reserved tail rejected.
+    buf[32u64] = 1u8
+    if decode_world_spawn_event(buf).is_some() { return false }
+
+    // sample_gen_columns req/resp roundtrip.
+    let coords: [i32; 4] = [16i32, -32i32, 100i32, 200i32]
+    let sreq: [u8; 24] = [0u8; 24]
+    if !encode_sample_gen_columns_req(mut sreq, -1i32, HEIGHTMAP_OCEAN_FLOOR_WG, GEN_SAMPLE_FLAG_OCCUPIED, coords, 2u64) {
+        return false
+    }
+    let sresp: [u8; 32] = [0u8; 32]
+    wire.put_i32_le(mut sresp, 0u64, 68i32)
+    wire.put_i32_le(mut sresp, 4u64, 63i32)
+    wire.put_u64_le(mut sresp, 8u64, 0xAAAAu64)
+    wire.put_i32_le(mut sresp, 16u64, 42i32)
+    wire.put_i32_le(mut sresp, 20u64, 63i32)
+    wire.put_u64_le(mut sresp, 24u64, 0xBBBBu64)
+    let sout: [GenColumnSample; 2] = [gen_column_sample_empty(); 2]
+    if decode_sample_gen_columns_resp(sresp, mut sout) != 2u32 { return false }
+    if sout[0u64].height != 68i32 || sout[0u64].biome_hash != 0xAAAAu64 { return false }
+    if sout[1u64].height != 42i32 || sout[1u64].sea_level != 63i32 || sout[1u64].biome_hash != 0xBBBBu64 { return false }
+
+    // chunk_structure_refs resp.
+    let rbuf: [u8; 20] = [0u8; 20]
+    wire.put_u32_le(mut rbuf, 0u64, 2u32)
+    wire.put_u64_le(mut rbuf, 4u64, 0x11u64)
+    wire.put_u64_le(mut rbuf, 12u64, 0x22u64)
+    let rout: [u64; 2] = [0u64; 2]
+    if decode_chunk_structure_refs_resp(rbuf, mut rout) != 2u32 { return false }
+    if rout[0u64] != 0x11u64 || rout[1u64] != 0x22u64 { return false }
+
+    // set_world_spawn req.
+    let wbuf: [u8; 24] = [0u8; 24]
+    if !encode_set_world_spawn_req(mut wbuf, 0i32, 8i32, 70i32, -8i32, 90.0f32, -10.0f32) { return false }
+    if encode_set_world_spawn_req(mut wbuf, 0i32, 0i32, 0i32, 0i32, std.f32.NAN, 0.0f32) { return false }
+    if encode_set_world_spawn_req(mut wbuf, 0i32, 0i32, 0i32, 0i32, 0.0f32, std.f32.INFINITY) { return false }
+
+    // chunk_gen_stage.
+    let ec: EventContext = event_context_empty()
+    ec.flags = CHUNK_STAGE_TOP_LAYER.to_u32()
+    if chunk_gen_stage(ec) != CHUNK_STAGE_TOP_LAYER { return false }
+
+    // Spawner entity ID validation (fail closed on player, command_block_minecart, bad syntax).
+    if !is_valid_spawner_entity_id("minecraft:spider") { return false }
+    if !is_valid_spawner_entity_id("zombie") { return false }
+    if !is_valid_spawner_entity_id("mymod:sub/mob_1") { return false }
+    if is_valid_spawner_entity_id("") { return false }
+    if is_valid_spawner_entity_id("player") { return false }
+    if is_valid_spawner_entity_id("minecraft:player") { return false }
+    if is_valid_spawner_entity_id("command_block_minecart") { return false }
+    if is_valid_spawner_entity_id("minecraft:command_block_minecart") { return false }
+    if is_valid_spawner_entity_id("minecraft:BAD") { return false }
+    if is_valid_spawner_entity_id("bad/ns:mob") { return false }
+    if is_valid_spawner_entity_id(":mob") || is_valid_spawner_entity_id("minecraft:") { return false }
+    true
+}
+
+test "worldgen_ops_codecs_zero_alloc_and_bounds" {
+    assert wg_codecs_zero_alloc_check()
+    assert CHUNK_STAGE_FULL == 0u8 && CHUNK_STAGE_RAW_GEN == 1u8 && CHUNK_STAGE_TOP_LAYER == 2u8
+    assert HEIGHTMAP_WORLD_SURFACE_WG == 4u8 && HEIGHTMAP_OCEAN_FLOOR_WG == 5u8
+
+    let pal: [u32; 2] = [10u32, 20u32]
+    let idxs: Vec<u16> = Vec.filled<u16>(CHUNK_SECTION_VOL, CHUNK_SECTION_UNCHANGED)
+    idxs[0u64] = 0u16
+    idxs[256u64 + 32u64 + 3u64] = 1u16
+    let dst: Vec<u8> = Vec.filled<u8>(WRITE_CHUNK_SECTION_HDR_BYTES + 8u64 + WRITE_CHUNK_SECTION_INDICES_BYTES, 0u8)
+    assert encode_write_chunk_section_req(mut dst.view_of_mut(), 0i32, 2i32, -3i32, 4i32, SEC_FLAG_SYNC_POI, pal, idxs.view_of())
+    // Unknown flag rejected.
+    assert !encode_write_chunk_section_req(mut dst.view_of_mut(), 0i32, 2i32, -3i32, 4i32, 8u32, pal, idxs.view_of())
+    // Out-of-range palette index rejected.
+    idxs[5u64] = 2u16
+    assert !encode_write_chunk_section_req(mut dst.view_of_mut(), 0i32, 2i32, -3i32, 4i32, 0u32, pal, idxs.view_of())
+    // Wrong indices length rejected.
+    let short_idx: [u16; 4] = [0u16; 4]
+    assert !encode_write_chunk_section_req(mut dst.view_of_mut(), 0i32, 0i32, 0i32, 0i32, 0u32, pal, short_idx)
+}
+
+test "worldgen_ops_simhost_roundtrip" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+    sim_set_gen_column(s, 0i32, HEIGHTMAP_OCEAN_FLOOR_WG, 8i32, 24i32, GenColumnSample { height: 75i32, sea_level: 63i32, biome_hash: 0xDEADu64 })
+    sim_set_chunk_structure_refs(s, 0i32, 1i32, -2i32, [0x101u64, 0x202u64, 0x303u64])
+
+    provide { SimHost(s) } {
+        let coords: [i32; 4] = [8i32, 24i32, 99i32, 99i32]
+        let out: [GenColumnSample; 2] = [gen_column_sample_empty(); 2]
+        assert WorldRead.sample_gen_columns(0i32, HEIGHTMAP_OCEAN_FLOOR_WG, 0u8, coords, mut out) == 2u32
+        assert out[0u64].height == 75i32 && out[0u64].biome_hash == 0xDEADu64
+        assert out[1u64].height == 64i32 && out[1u64].sea_level == 63i32
+
+        assert WorldRead.sample_gen_columns(0i32, HEIGHTMAP_OCEAN_FLOOR_WG, GEN_SAMPLE_FLAG_OCCUPIED | GEN_SAMPLE_FLAG_SKIP_BIOME, coords, mut out) == 2u32
+        assert out[0u64].height == 74i32 && out[0u64].biome_hash == 0u64
+
+        // Odd coords_xz rejected.
+        let odd: [i32; 3] = [1i32, 2i32, 3i32]
+        assert WorldRead.sample_gen_columns(0i32, 0u8, 0u8, odd, mut out) == 0u32
+
+        let refs: [u64; 2] = [0u64; 2]
+        assert WorldRead.chunk_structure_refs(0i32, 1i32, -2i32, mut refs) == 2u32
+        assert refs[0u64] == 0x101u64 && refs[1u64] == 0x202u64
+        assert WorldRead.chunk_structure_refs(0i32, 9i32, 9i32, mut refs) == 0u32
+
+        WorldWrite.set_block(0i32, 16i32, 64i32, -32i32, 77u32)
+        let pal: [u32; 2] = [12u32, 34u32]
+        let idxs: Vec<u16> = Vec.filled<u16>(CHUNK_SECTION_VOL, CHUNK_SECTION_UNCHANGED)
+        // Leave (0,0,0) unchanged (77); write (3, 1, 2) -> 34.
+        idxs[1u64 * 256u64 + 2u64 * 16u64 + 3u64] = 1u16
+        assert WorldWrite.write_chunk_sections(0i32, 1i32, -2i32, 4i32, SEC_FLAG_SYNC_POI | SEC_FLAG_PRIME_HEIGHTMAPS_NOW, pal, idxs.view_of())
+        assert WorldRead.get_block(0i32, 16i32, 64i32, -32i32) == 77u32
+        assert WorldRead.get_block(0i32, 19i32, 65i32, -30i32) == 34u32
+
+        assert WorldWrite.set_spawner_entity(0i32, 19i32, 65i32, -30i32, "minecraft:blaze", 42u64)
+        assert !WorldWrite.set_spawner_entity(0i32, 19i32, 65i32, -30i32, "minecraft:player", 42u64)
+        assert !WorldWrite.set_spawner_entity(0i32, 19i32, 65i32, -30i32, "minecraft:command_block_minecart", 42u64)
+
+        assert WorldWrite.set_world_spawn(0i32, 100i32, 70i32, -200i32, 180.0f32, 0.0f32)
+        assert !WorldWrite.set_world_spawn(0i32, 0i32, 0i32, 0i32, std.f32.NAN, 0.0f32)
+    }
+
+    // Inside WORLD_SPAWN_FIND, set_world_spawn sets find_spawn_override without overwriting world_spawn.
+    let fev: WorldSpawnEvent = WorldSpawnEvent { kind: WORLD_SPAWN_FIND, flags: 0u8, dim: 0i32, x: 100i32, y: 70i32, z: -200i32, seed: 1u64 }
+    sim_set_event_context(s, world_spawn_event_context(fev))
+    provide { SimHost(s) } {
+        assert !WorldWrite.set_world_spawn(-1i32, 1i32, 2i32, 3i32, 0.0f32, 0.0f32)
+        assert WorldWrite.set_world_spawn(0i32, 104i32, 52i32, -196i32, 0.0f32, 0.0f32)
+    }
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        assert st.worldgen.sections_written == 1u64
+        assert st.worldgen.poi_synced.len() == 1u64
+        assert st.worldgen.heightmaps_primed_now == 1u64
+        assert st.worldgen.spawners.len() == 1u64 && st.worldgen.spawners[0u64].entity_type_id == "minecraft:blaze"
+        let .Some(ws) = st.worldgen.world_spawn else { assert false; return () }
+        assert ws.x == 100i32 && ws.y == 70i32 && ws.z == -200i32
+        let .Some(fs) = st.worldgen.find_spawn_override else { assert false; return () }
+        assert fs.x == 104i32 && fs.y == 52i32 && fs.z == -196i32
+    })
+}

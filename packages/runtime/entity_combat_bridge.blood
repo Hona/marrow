@@ -257,6 +257,11 @@ pub fn rtw_set_container_loot_table(
         wire.put_u64_le(mut bm, 24u64, seed)
         wire.put_u32_le(mut bm, 32u64, tb.len().to_u32())
         rtx_copy_bytes(tb, mut bm, 36u64)
+        if rt_in_chunk_decorate_live(b) {
+            let out: [u8; 1] = [0u8; 1]
+            let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_STAGED_SET_LOOT_TABLE, buf.view_of(), mut out)
+            return rc == 1i32 && out[0u64] == 1u8
+        }
         return rtp_push_player_op(b, buf.view_of())
     }
     marrow.sim_set_container_loot_table_locked(mut b.sim, dim, x, y, z, table_id, seed)

@@ -7575,17 +7575,17 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 134, "expected 134 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 136, "expected 136 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 223,
-            "expected 223 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 225,
+            "expected 225 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 224,
-            "expected 224 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 226,
+            "expected 226 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 225, "expected 225 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 227, "expected 227 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_HORSE, true), "server targets AbstractHorse");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, true), "server skips CreateBuffetWorldScreen$BiomeList");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, false), "client targets CreateBuffetWorldScreen$BiomeList");

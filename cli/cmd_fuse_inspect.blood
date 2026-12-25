@@ -11645,8 +11645,7 @@ test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
         // 26.4.1 (VLatest) warns from wire's HostStatus.SimOnly table.
         let r264: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
         assert r264.summary.err.len() == 0u64
-        assert r264.warnings.len() == 1u64
-        assert r264.warnings[0u64] == "mod 'oregen' declares hook(s) [.ChunkDecorate] not dispatched by the 26.4.1 host (runs in SimHost only)"
+        assert r264.warnings.len() == 0u64
 
         let r21: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "1.21.1", false, false, fuse_extra_opts_empty())
         assert r21.summary.err.len() == 0u64
@@ -11750,8 +11749,7 @@ test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
         let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x00u8, 0x01u8]
         match assemble_compiled_clot(mod_dir, "26.4.1", false, false, fake_bmod) {
             .Ok { value } => {
-                assert value.warnings.len() == 1u64
-                assert value.warnings[0u64] == r264.warnings[0u64]
+                assert value.warnings.len() == 0u64
             },
             .Err { error } => {
                 let _ = error

@@ -1711,6 +1711,8 @@ pub struct SimState {
     pub features: SimFeatureState
     /// Deterministic state for `.ExplosionDetonate`, animal breeding, and client entity glow.
     pub expl_animal: SimExplosionAnimalState
+    /// Deterministic state for staged chunk-gen, column sampling, structure refs, spawners, and world spawn.
+    pub worldgen: SimWorldGenState
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
     pub world_time: i64
     /// Simulated local player or camera world-space position.
@@ -2676,6 +2678,7 @@ pub fn SimState.new() -> SimState {
         crop_query: sim_crop_query_state_new()
         features: sim_feature_state_new()
         expl_animal: sim_explosion_animal_state_new()
+        worldgen: sim_worldgen_state_new()
         world_time: 0i64
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         yaw: 0.0f32
