@@ -2384,12 +2384,10 @@ priv fn prism_jvm_args(
 priv fn prism_unescape_ini_value(raw: str) -> str {
     let t: str = raw.trim().clone()
     let n: u64 = t.len()
-    if n < 2u64 || t.byte(0u64) != '"' || t.byte(n - 1u64) != '"' {
-        return t
-    }
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - 2u64)
-    let i: u64 = 1u64
-    let end: u64 = n - 1u64
+    let quoted: bool = n >= 2u64 && t.byte(0u64) == '"' && t.byte(n - 1u64) == '"'
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = if quoted { 1u64 } else { 0u64 }
+    let end: u64 = if quoted { n - 1u64 } else { n }
     while i < end {
         let c: u8 = t.byte(i)
         if c == '\\' && i + 1u64 < end {
@@ -6455,6 +6453,15 @@ test "cli_install_prism_26_4_1_mmc_pack_cfg_defaults_and_flatworld" {
     assert fw264.data_version == launcher.DATA_VERSION_26_4_1
     assert fw264.data_version != fw261.data_version
     assert fw261.data_version == launcher.DATA_VERSION_26_1_2
+}
+
+test "cli_install_prism_reads_java_arguments_saved_without_outer_quotes" {
+    let saved: str = "[General]\nConfigVersion=1.3\nJvmArgs=-Xmx4G \\\"-javaagent:/home/a b/authlib.jar\\\" -agentpath:C:\\\\tools\\\\prof.dll\nname=Mine\n"
+    let toks: Vec<str> = prism_cfg_jvm_tokens(saved)
+    assert toks.len() == 3u64
+    assert toks[0u64] == "-Xmx4G"
+    assert toks[1u64] == "-javaagent:/home/a b/authlib.jar"
+    assert toks[2u64] == "-agentpath:C:\\tools\\prof.dll"
 }
 
 test "cli_install_prism_metal_dylib_canonical_names_and_clot_preserve" {
