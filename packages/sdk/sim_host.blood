@@ -6186,14 +6186,6 @@ pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<Entity
     let z: f64 = st.entities.pz[i]
     let yaw: f32 = st.entities.yaw[i]
     let pitch: f32 = st.entities.pitch[i]
-    let pi: u64 = 0u64
-    while pi < st.entity_poses.len() {
-        if st.entity_poses[pi].entity.bits == resolved.bits {
-            yaw = st.entity_poses[pi].yaw
-            pitch = st.entity_poses[pi].pitch
-        }
-        pi += 1u64
-    }
     let flags: u32 = if sim_ei_is_player(st, resolved) {
         st.entities.flags[i] | ENTITY_FLAG_PLAYER
     } else {
@@ -6234,6 +6226,11 @@ pub fn sim_entity_set_pose_locked(
     if !ai.EntityWorld.set_pos(mut st.entities, resolved, x, y, z) {
         return false
     }
+    if ai.EntityWorld.index_of(st.entities, resolved) is .Some(eslot) {
+        let ei: u64 = eslot.to_u64()
+        st.entities.yaw[ei] = yaw
+        st.entities.pitch[ei] = pitch
+    }
     let rec: SimEntityPose = SimEntityPose { entity: resolved, x: x, y: y, z: z, yaw: yaw, pitch: pitch }
     let i: u64 = 0u64
     while i < st.entity_poses.len() {
@@ -6244,6 +6241,44 @@ pub fn sim_entity_set_pose_locked(
         i += 1u64
     }
     st.entity_poses.push(rec)
+    true
+}
+
+// Teleports a simulated player and keeps its live backing entity in sync with `Mc264Adapter`
+// `CMD_TELEPORT` (dismount, dimension/position/rotation, zeroed velocity from `TeleportTransition`,
+// and reset fall distance). Players without a live backing entity still update `SimPlayer`.
+@budget(max_heap_allocs: 0)
+priv fn sim_player_teleport_locked(
+    mut st: SimState,
+    player_id: u32,
+    dim: i32,
+    pos: Vec3d,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    let .Some(i) = find_player_idx(st, player_id) else {
+        return false
+    }
+    st.players[i].dim = dim
+    st.players[i].pos = pos
+    st.players[i].yaw = yaw
+    st.players[i].pitch = pitch
+    let _prev_fall: Option<f32> = st.ei.fall_distances.remove(player_id)
+    let eid: ai.EntityId = st.players[i].entity_id
+    let _dismount_back: bool = sim_entity_dismount_locked(mut st, eid)
+    if player_id != LOCAL_PLAYER_ID {
+        let _dismount_live: bool = sim_entity_dismount_locked(mut st, player_entity(player_id))
+    }
+    if ai.EntityWorld.index_of(st.entities, eid) is .Some(eslot) {
+        let ei: u64 = eslot.to_u64()
+        st.entities.dim[ei] = dim
+        let _moved: bool = ai.EntityWorld.set_pos(mut st.entities, eid, pos.x, pos.y, pos.z)
+        st.entities.yaw[ei] = yaw
+        st.entities.pitch[ei] = pitch
+        if st.entities.vx[ei] != 0.0f32 || st.entities.vy[ei] != 0.0f32 || st.entities.vz[ei] != 0.0f32 {
+            let _stopped: bool = ai.EntityWorld.set_vel(mut st.entities, eid, 0.0f32, 0.0f32, 0.0f32)
+        }
+    }
     true
 }
 
