@@ -374,6 +374,10 @@ public final class Mc264EntityInspect {
 
     /**
      * {@code HEAD_OVERRIDE_REF} hook on {@code Player.interactOn(Entity, InteractionHand, Vec3)}.
+     * Suppresses same-tick offhand fallthrough with {@link InteractionResult#PASS} before
+     * {@code Mob.interact} runs (even when {@link HostAbi#HOOK_ENTITY_INTERACT} is inactive),
+     * returns {@link InteractionResult#SUCCESS_SERVER} when handled by a mod, or returns
+     * {@code null} to run vanilla.
      */
     public static InteractionResult onPlayerInteractOn(
         Player player,
@@ -385,14 +389,21 @@ public final class Mc264EntityInspect {
             return null;
         }
         Mc264Adapter ad = Mc264Adapter.active();
-        if (ad == null || (ad.runtime().activeHooksMask() & HostAbi.HOOK_ENTITY_INTERACT) == 0L) {
+        if (ad == null) {
             return null;
         }
         HostCoreRuntime rt = ad.runtime();
-        long gameTime = sp.level().getGameTime();
-        if (hand == InteractionHand.OFF_HAND && rt.consumeSuppressedOffhandUseOn(sp.getId(), gameTime)) {
-            return InteractionResult.CONSUME;
+        if (hand == InteractionHand.OFF_HAND
+            && rt.consumeSuppressedOffhandUseOn(sp.getId(), sp.level().getGameTime())) {
+            if (sp.inventoryMenu != null) {
+                sp.inventoryMenu.sendAllDataToRemote();
+            }
+            return InteractionResult.PASS;
         }
+        if ((rt.activeHooksMask() & HostAbi.HOOK_ENTITY_INTERACT) == 0L) {
+            return null;
+        }
+        long gameTime = sp.level().getGameTime();
         boolean handled = ad.entityInspect().dispatchEntityInteract(
             ad, ServerEventCodec.ENTITY_INTERACT_EV_INTERACT_ON, sp, target, hand, null, hitPos
         );
@@ -416,7 +427,10 @@ public final class Mc264EntityInspect {
         HostCoreRuntime rt = ad.runtime();
         long gameTime = sp.level().getGameTime();
         if (hand == InteractionHand.OFF_HAND && rt.consumeSuppressedOffhandUseOn(sp.getId(), gameTime)) {
-            return InteractionResult.CONSUME;
+            if (sp.inventoryMenu != null) {
+                sp.inventoryMenu.sendAllDataToRemote();
+            }
+            return InteractionResult.PASS;
         }
         boolean handled = ad.entityInspect().dispatchEntityInteract(
             ad, ServerEventCodec.ENTITY_INTERACT_EV_ITEM_LIVING, sp, target, hand, stack, null

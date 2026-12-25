@@ -237,9 +237,9 @@ public final class Mc264EntityInteractHookTest {
                 InteractionResult offRes = Mc264EntityInspect.onPlayerInteractOn(
                     player, serverMob, InteractionHand.OFF_HAND, Vec3.ZERO);
                 checkEq(1, events[0], "same-tick offhand onPlayerInteractOn does not fire mod twice");
-                checkEq(InteractionResult.CONSUME, offRes, "suppressed offhand onPlayerInteractOn returns CONSUME");
-                check(offRes instanceof InteractionResult.Success s && !s.shouldSwing(),
-                    "suppressed offhand does not swing arm");
+                checkEq(InteractionResult.PASS, offRes, "suppressed offhand onPlayerInteractOn returns PASS");
+                check(!(offRes instanceof InteractionResult.Success),
+                    "suppressed offhand is not Success (no swing or advancement trigger)");
                 InteractionResult offUse = Mc264Adapter.onBeforeUseItem(
                     player, serverLevel, player.getItemInHand(InteractionHand.OFF_HAND), InteractionHand.OFF_HAND);
                 checkEq(InteractionResult.PASS, offUse, "offhand bread use suppressed after main-hand HOOK_ENTITY_INTERACT");
@@ -282,10 +282,36 @@ public final class Mc264EntityInteractHookTest {
                 InteractionResult offAfterItem = Mc264EntityInspect.onPlayerInteractOn(
                     player, serverMob, InteractionHand.OFF_HAND, Vec3.ZERO);
                 checkEq(1, events[0], "same-tick offhand suppressed after MarrowItem.interactLivingEntity");
-                checkEq(InteractionResult.CONSUME, offAfterItem, "suppressed offhand after item interact returns CONSUME");
+                checkEq(InteractionResult.PASS, offAfterItem, "suppressed offhand after item interact returns PASS");
                 InteractionResult offUseAfterItem = Mc264Adapter.onBeforeUseItem(
                     player, serverLevel, player.getItemInHand(InteractionHand.OFF_HAND), InteractionHand.OFF_HAND);
                 checkEq(InteractionResult.PASS, offUseAfterItem, "offhand held item suppressed after MarrowItem.interactLivingEntity");
+
+                tick = 130L;
+                events[0] = 0;
+                rt.recordSuppressedOffhandUse(player.getId(), tick);
+                InteractionResult directOffItem = wand.interactLivingEntity(
+                    wandStack, player, serverMob, InteractionHand.OFF_HAND);
+                checkEq(0, events[0], "suppressed direct offhand MarrowItem.interactLivingEntity skips mod");
+                checkEq(InteractionResult.PASS, directOffItem,
+                    "suppressed direct offhand MarrowItem.interactLivingEntity returns PASS");
+
+                tick = 140L;
+                events[0] = 0;
+                setField(rt, HostCoreRuntime.class, "activeHooksMask", 0L);
+                ((OffHeapRegion) hf.get(rt)).putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, 0L);
+                rt.recordSuppressedOffhandUse(player.getId(), tick);
+                InteractionResult offWithoutHook = Mc264EntityInspect.onPlayerInteractOn(
+                    player, serverMob, InteractionHand.OFF_HAND, Vec3.ZERO);
+                checkEq(InteractionResult.PASS, offWithoutHook,
+                    "offhand suppressed at Player.interactOn head even when HOOK_ENTITY_INTERACT is inactive");
+                checkEq(0, events[0], "inactive HOOK_ENTITY_INTERACT does not dispatch");
+                checkEq(null, Mc264EntityInspect.onPlayerInteractOn(
+                    player, serverMob, InteractionHand.OFF_HAND, Vec3.ZERO),
+                    "offhand latch is consume-once when HOOK_ENTITY_INTERACT is inactive");
+                checkEq(null, Mc264EntityInspect.onPlayerInteractOn(
+                    player, serverMob, InteractionHand.MAIN_HAND, Vec3.ZERO),
+                    "main-hand passes through when HOOK_ENTITY_INTERACT is inactive");
             } finally {
                 rt.shutdown();
             }
