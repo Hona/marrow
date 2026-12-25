@@ -54,6 +54,9 @@ priv const MC_DRIVER_HTTP_TEXT_MAX: u64 = 2_097_152u64
 priv const MC_DRIVER_HTTP_SHOT_MAX: u64 = 16_777_216u64
 priv const MC_DRIVER_POLL_MS: i64 = 100i64
 
+/// The game log is read on every this many polls while the world loads.
+priv const MC_DRIVER_LOG_POLLS: u64 = 10u64
+
 // ---------------------------------------------------------------------------
 // 1. Public data model
 // ---------------------------------------------------------------------------
@@ -2154,17 +2157,44 @@ pub fn mc_driver_state_world_ready(state_json: str) -> bool {
     }
 }
 
+/// Why the game gave up on opening the world, read from its log, or `.None` while it has not.
+/// The game then sits on an error screen, so waiting longer cannot help.
+pub fn mc_driver_world_load_error(log: str) -> Option<str> {
+    if !log.contains("Failed to load level data or datapacks") {
+        return .None
+    }
+    let in_errors: bool = false
+    for raw in log.split("\n") {
+        let line: str = raw.trim()
+        if line.contains("Registry loading errors") {
+            in_errors = true
+        } else if in_errors && line.len() > 0u64 && !line.starts_with(">") {
+            return .Some("the game could not load the world: ${line}")
+        }
+    }
+    .Some("the game could not load the world: Failed to load level data or datapacks")
+}
+
 /// Polls `/state` until the player is in the world. World actions sent earlier are accepted
 /// and then dropped, because there is no server to run them yet.
 priv fn md_wait_for_world(
     cpid: u64,
     ctrl: ControlInfo,
+    game_dir: str,
     timeout_sec: u32,
-) -> Result<(), str> needs { std.sys.Env, std.sys.Clock, std.sys.Process, E2eRawHttp } {
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, E2eRawHttp } {
+    let log_path: str = pjoin(pjoin(game_dir, "logs"), "latest.log")
     let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
+    let polls: u64 = 0u64
     while std.sys.Clock.now() < deadline {
         if !bab_pid_is_alive(cpid) {
             return .Err("Minecraft exited early while loading the world")
+        }
+        polls += 1u64
+        if polls % MC_DRIVER_LOG_POLLS == 0u64 && fs_read_text(log_path) is .Some(log) {
+            if mc_driver_world_load_error(log) is .Some(why) {
+                return .Err(why)
+            }
         }
         let state: Result<(HttpResp, str), str> = e2e_http_send(
             E2eHttpRequest {
@@ -2200,7 +2230,7 @@ priv fn md_wait_for_scenario_start(
     let ctrl: ControlInfo = md_wait_for_control(cpid, plan.game_dir, timeout_sec)?
     if str_vec_contains(plan.game_args, "--quickPlaySingleplayer") {
         provide { E2eSysRawHttp } {
-            md_wait_for_world(cpid, ctrl, timeout_sec)
+            md_wait_for_world(cpid, ctrl, plan.game_dir, timeout_sec)
         }?
     }
     .Ok(move ctrl)
