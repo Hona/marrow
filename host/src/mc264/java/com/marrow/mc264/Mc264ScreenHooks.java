@@ -613,7 +613,9 @@ public final class Mc264ScreenHooks {
         if (ad == null) return;
         HostCoreRuntime rt = ad.runtimeInstance();
         if (rt == null || !rt.isInitialized()) return;
-        int screenFlags = 1 | 2 | 4; // ALLOW_OVER_MENU | PAUSE | MENU_BG
+        int screenFlags = ScreenMetaCodec.SCREEN_FLAG_ALLOW_OVER_MENU
+            | ScreenMetaCodec.SCREEN_FLAG_PAUSE
+            | ScreenMetaCodec.SCREEN_FLAG_MENU_BG;
         byte[] rec = ScreenMetaCodec.encodeMenuButtonClick(
             spec.ownerSlot(), spec.actionId(), spec.openScreenId(), screenFlags);
         rt.pushScreenNotify(rec, 0, rec.length);

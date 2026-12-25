@@ -33,7 +33,7 @@ final class Mc264ScreenFlags {
             return 0;
         }
         int flags = 0;
-        if (vanillaOpen && screen.isPauseScreen()) {
+        if (shouldSetPauseFlag(vanillaOpen, MarrowScreen.isInstance(screen), screen.isPauseScreen())) {
             flags |= FLAG_PAUSE;
         }
         boolean container = screen instanceof MenuAccess<?>;
@@ -48,6 +48,14 @@ final class Mc264ScreenFlags {
             flags |= FLAG_CREATIVE;
         }
         return flags;
+    }
+
+    /**
+     * Returns {@code true} when {@link #FLAG_PAUSE} should be published for the active screen,
+     * covering both pausing vanilla screens and pausing {@link MarrowScreen}s (such as Mod Menu).
+     */
+    static boolean shouldSetPauseFlag(boolean vanillaOpen, boolean marrowScreen, boolean pauses) {
+        return (vanillaOpen || marrowScreen) && pauses;
     }
 
     /** Returns {@code true} when Marrow may own SDL3 text input over {@code screenObj}. */

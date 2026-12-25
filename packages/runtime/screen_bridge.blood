@@ -789,11 +789,12 @@ pub fn rt_end_screen_lifecycle() -> bool needs { sys.SysC, RtC } {
         b_sl[0u64].marrow_screen_host_acked = false
         b_sl[0u64].screen_open = true
         b_sl[0u64].screen_meta.active_screen_owner = rowner
-        b_sl[0u64].screen_meta.active_screen_flags = rfl.to_u16()
+        b_sl[0u64].screen_meta.active_screen_flags = (rfl & marrow.SCREEN_REPLACE_VALID_MASK).to_u16()
         b_sl[0u64].screen_meta.has_vanilla_parent = has_parent && (rfl & marrow.SCREEN_REPLACE_RETURN_TO_PARENT) != 0u32
         b_sl[0u64].screen_meta.suspended_for_vanilla_child = false
         b_sl[0u64].screen_meta.pop_suspend_pending = false
         b_sl[0u64].screen_meta.clear_focus_pending = true
+        rt_virt_menu_clear(mut b_sl[0u64].menu.virt)
         b_sl[0u64].out_flags = (b_sl[0u64].out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
         return true
     }
@@ -845,11 +846,12 @@ pub fn rt_drain_screen_notifies_if_bound(mut b: HostBridge) -> u32 needs { sys.S
                 b.screen_open = true
                 b.screen_meta.stack.clear()
                 b.screen_meta.active_screen_owner = owner_slot
-                b.screen_meta.active_screen_flags = flags
+                b.screen_meta.active_screen_flags = flags & marrow.SCREEN_FLAG_VALID_MASK.to_u16()
                 b.screen_meta.has_vanilla_parent = true
                 b.screen_meta.suspended_for_vanilla_child = false
                 b.screen_meta.pop_suspend_pending = false
                 b.screen_meta.clear_focus_pending = true
+                rt_virt_menu_clear(mut b.menu.virt)
             }
             if action_id != 0u32 && b.screen_meta.pending_clicks.len() < MAX_PENDING_MENU_CLICKS {
                 b.screen_meta.pending_clicks.push(QueuedMenuAction {
@@ -974,14 +976,19 @@ pub fn rtw_open_local_screen_ex(
             screen_id: b.active_screen_id.to_u16(),
             flags: b.screen_meta.active_screen_flags,
         })
+        // Keep the live host MarrowScreen's pause/menu-background bits on the pushed config child,
+        // and mark it non-container even when the provider called plain Ui.open_local_screen.
+        let inherited: u32 = b.screen_meta.active_screen_flags.to_u32()
+            & (marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG)
         b.active_screen_id = screen_id.to_u32()
         b.screen_meta.active_screen_owner = owner_slot
-        b.screen_meta.active_screen_flags = flags.to_u16()
+        b.screen_meta.active_screen_flags = (flags | inherited | marrow.SCREEN_FLAG_NO_OVERLAYS).to_u16()
         b.screen_meta.open_config_opened = true
         b.screen_meta.open_config_pushed = true
         b.screen_meta.pop_suspend_pending = false
         b.screen_meta.accept_mod_drop = false
         b.screen_meta.clear_focus_pending = true
+        rt_virt_menu_clear(mut b.menu.virt)
         if !rt_bridge_uses_live_world(b) {
             b.sim.gui_screen_open = true
             b.sim.gui_screen_id = screen_id.to_u32()
@@ -1034,12 +1041,19 @@ pub fn rtw_open_local_screen_ex(
     b.marrow_screen_open = true
     b.marrow_screen_host_acked = false
     b.screen_open = true
+    let stored_flags: u32 = flags
+    if b.screen_meta.in_open_config
+        || (over_vanilla_menu && (flags & (marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG)) == 0u32)
+    {
+        stored_flags = stored_flags | marrow.SCREEN_FLAG_NO_OVERLAYS
+    }
     b.screen_meta.active_screen_owner = owner_slot
-    b.screen_meta.active_screen_flags = flags.to_u16()
+    b.screen_meta.active_screen_flags = stored_flags.to_u16()
     b.screen_meta.has_vanilla_parent = over_vanilla_menu
     b.screen_meta.suspended_for_vanilla_child = false
     b.screen_meta.pop_suspend_pending = false
     b.screen_meta.accept_mod_drop = false
+    rt_virt_menu_clear(mut b.menu.virt)
     if b.screen_meta.in_open_config {
         b.screen_meta.open_config_opened = true
         b.screen_meta.open_config_pushed = false
@@ -1068,6 +1082,7 @@ pub fn rtw_pop_local_screen_stack(mut b: HostBridge) -> bool {
         b.screen_meta.pop_suspend_pending = true
     }
     rt_pending_ui_focus_clear(mut b)
+    rt_virt_menu_clear(mut b.menu.virt)
     if !rt_bridge_uses_live_world(b) {
         b.sim.gui_screen_open = true
         b.sim.gui_screen_id = top.screen_id.to_u32()
@@ -1109,6 +1124,9 @@ priv fn rt_clear_ui_ctx_on_screen_transition(mut ctx: ui.UiContext) {
         ki += 1u64
     }
     ctx.key_count = 0u8
+    ctx.frame_slots.clear()
+    ctx.frame_menu_flags = 0u32
+    ctx.frame_menu_owner_hash = 0u64
     ui.reset_double_click(mut ctx)
     ui.clear_drag_payload(mut ctx)
     ui.clear_focus(mut ctx)

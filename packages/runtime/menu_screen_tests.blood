@@ -237,6 +237,50 @@ test "rt_mms1_mirror_mma1_actions_and_cap_denial" {
         assert b_cl.menu.screen_info is .None && b_cl.menu.slot_meta.is_empty()
         assert b_cl.menu.title.is_empty() && b_cl.menu.title_key.is_empty()
         rt_slot_put<HostBridge>(bh, move b_cl)
+
+        // 4. Live vtable dispatch for non-container MarrowScreen (Mod Menu) and flag validation.
+        let bad_open: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut bad_open, 0u64, 0x4D4Du32)
+        wire.put_u32_le(mut bad_open, 4u64, 1u32 << 4u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_OPEN_LOCAL_SCREEN_EX, bad_open, mut out65) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_REPLACE_OPENING_SCREEN, bad_open, mut out65) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let prev_uh: u64 = RtC.mrt_slot_get(SLOT_UI)
+        let uh: u64 = rt_slot_new_local<ui.UiContext>(ui.UiContext.new())
+        RtC.mrt_slot_set(SLOT_UI, uh)
+        defer {
+            RtC.mrt_slot_set(SLOT_UI, prev_uh)
+            let _drop_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        }
+        let bad_meta: [u8; 50] = [0u8; 50]
+        wire.put_u32_le(mut bad_meta, 0u64, marrow.MENU_SCREEN_FLAG_NON_CONTAINER)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SET_SCREEN_MENU_META, bad_meta, mut out65) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_u32_le(mut bad_meta, 0u64, marrow.MENU_SCREEN_FLAG_PAUSES)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SET_SCREEN_MENU_META, bad_meta, mut out65) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_u32_le(mut bad_meta, 0u64, marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SET_SCREEN_MENU_META, bad_meta, mut out65) == abi_vtable.SVC_ERR_OK
+        let u_chk: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert u_chk.frame_menu_flags == marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+        rt_slot_put<ui.UiContext>(uh, move u_chk)
+
+        let mm_sf: u32 = marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG
+        provide { LiveMrtInvoker(seen_ops) } {
+            provide { marrow.BmodUiLayer(vctx) } {
+                assert marrow.Ui.open_local_screen_ex(0x4D4Du16, mm_sf)
+                assert marrow.Ui.menu_info() is .None
+                let .Some(mm_si) = marrow.Ui.menu_screen_info() else { assert false; return }
+                assert mm_si.screen_gen == 0u64
+                assert mm_si.container_id == marrow.marrow_screen_container_id(0x4D4Du32)
+                assert mm_si.flags == (
+                    marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
+                        | marrow.MENU_SCREEN_FLAG_PAUSES
+                        | marrow.MENU_SCREEN_FLAG_NON_CONTAINER
+                )
+                assert !marrow.menu_screen_allows_overlays(mm_si)
+                assert marrow.Ui.close_local_screen()
+                assert marrow.Ui.menu_screen_info() is .None
+            }
+        }
     }
 }
 
@@ -505,5 +549,157 @@ test "rt_world_load_clears_pending_component_interns" {
         assert b2.pending_component_interns.len() == 0u64
         assert b2.pending_component_intern_bytes == 0u64
         rt_slot_put<HostBridge>(bh, move b2)
+    }
+}
+
+test "rt_non_container_marrow_screen_flags_and_overlay_opt_out" {
+    provide { sys.SysC, RtC } {
+        let b: HostBridge = HostBridge.new()
+        let ctx: ui.UiContext = ui.UiContext.new()
+        let iv: marrow.ItemView = marrow.item_view_empty()
+        iv.id = "minecraft:iron_ingot"
+        iv.count = 1u32
+
+        // 1. Mod Menu (ALLOW_OVER_MENU | PAUSE | MENU_BG) reports NON_CONTAINER | PAUSES immediately,
+        //    disables slot publishing, and ignores stray base-layer slot_ex widgets from other mods.
+        let mm_flags: u32 = marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG
+        assert rtw_open_local_screen_ex(mut b, 1u32, 0x4D4Du16, mm_flags)
+        assert rt_marrow_screen_is_non_container(b)
+        let .Some(mm0) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert mm0.screen_gen == 0u64
+        assert mm0.container_id == marrow.marrow_screen_container_id(0x4D4Du32)
+        assert mm0.flags == (
+            marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
+                | marrow.MENU_SCREEN_FLAG_PAUSES
+                | marrow.MENU_SCREEN_FLAG_NON_CONTAINER
+        )
+        assert !marrow.menu_screen_allows_overlays(mm0)
+
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        assert !ctx.publish_screen_slots
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "stray_hud")
+        let _stray = ui.slot_ex(mut ctx, "badge", marrow.item_view_clone(iv), marrow.rect(2.0f32, 2.0f32, 18.0f32, 18.0f32), 0u8)
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        assert b.menu.virt.info is .None
+        assert rt_menu_enqueue_click(mut b, 2u32, mm0.container_id, 0i32, 0i32, marrow.MENU_CLICK_PICKUP) == .Ok(false)
+        assert rt_active_menu_screen_info(b) == .Some(mm0)
+
+        // 2. OPEN_CONFIG child pushed with flags=0 inherits PAUSE/MENU_BG and adds NO_OVERLAYS;
+        //    popping restores Mod Menu's flags without DISABLE_OVERLAYS.
+        b.screen_meta.in_open_config = true
+        b.screen_meta.open_config_opened = false
+        assert rtw_open_local_screen_ex(mut b, 2u32, 0x4346u16, 0u32)
+        b.screen_meta.in_open_config = false
+        let .Some(cfg_si) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert cfg_si.flags == (
+            marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
+                | marrow.MENU_SCREEN_FLAG_PAUSES
+                | marrow.MENU_SCREEN_FLAG_NON_CONTAINER
+                | marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+        )
+        assert !marrow.menu_screen_allows_overlays(cfg_si)
+        assert rtw_close_local_screen(mut b)
+        assert rt_active_menu_screen_info(b) == .Some(mm0)
+        assert rtw_close_local_screen(mut b)
+        assert rt_active_menu_screen_info(b) is .None
+
+        // 3. Non-pausing MENU_BG (e.g. Controlling in MP) and NO_OVERLAYS (guidebook/config).
+        assert rtw_open_local_screen_ex(mut b, 3u32, 50u16, marrow.SCREEN_FLAG_MENU_BG)
+        let .Some(bg_si) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert bg_si.flags == (marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | marrow.MENU_SCREEN_FLAG_NON_CONTAINER)
+        assert !marrow.menu_screen_allows_overlays(bg_si)
+        assert rtw_close_local_screen(mut b)
+
+        assert rtw_open_local_screen_ex(mut b, 3u32, 51u16, marrow.SCREEN_FLAG_NO_OVERLAYS)
+        let .Some(no_si) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert no_si.flags == (
+            marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
+                | marrow.MENU_SCREEN_FLAG_NON_CONTAINER
+                | marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+        )
+        assert rtw_close_local_screen(mut b)
+
+        // 4. Built-in 0xFF01 and 0xFF02 are non-container and never publish virtual container slots.
+        assert rtw_open_local_screen_unchecked(mut b, SCREEN_WORKBENCH)
+        assert rt_marrow_screen_is_non_container(b)
+        let .Some(wb_si) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert wb_si.flags == (marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | marrow.MENU_SCREEN_FLAG_NON_CONTAINER)
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        assert !ctx.publish_screen_slots
+        assert rtw_close_screen(mut b)
+
+        assert rtw_open_local_screen_unchecked(mut b, SCREEN_TIMELINE)
+        let .Some(tl_si) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert tl_si.flags == (marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | marrow.MENU_SCREEN_FLAG_NON_CONTAINER)
+        assert rtw_close_screen(mut b)
+
+        // 5. Server-opened container clears stale active_screen_flags, allows overlays by default,
+        //    and respects set_screen_menu_meta(DISABLE_OVERLAYS) while staying an interactive container.
+        b.screen_meta.active_screen_flags = mm_flags.to_u16()
+        assert rtw_show_screen_here(mut b, 0u32, 12u16, 0i32, 0u64)
+        assert b.screen_meta.active_screen_flags == 0u16
+        assert !rt_marrow_screen_is_non_container(b)
+        assert rt_active_menu_screen_info(b) is .None
+
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        assert ctx.publish_screen_slots
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 105.0f32, 55.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "tomsstorage")
+        let _c0 = ui.slot_ex(mut ctx, "in0", marrow.item_view_clone(iv), marrow.rect(100.0f32, 50.0f32, 18.0f32, 18.0f32), 0u8)
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        let .Some(cs0) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert cs0.screen_gen != 0u64
+        assert cs0.flags == marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
+        assert marrow.menu_screen_allows_overlays(cs0)
+
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 105.0f32, 55.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "tomsstorage")
+        ui.set_screen_menu_meta(mut ctx, marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS, marrow.item_view_empty())
+        let _c1 = ui.slot_ex(mut ctx, "in0", marrow.item_view_clone(iv), marrow.rect(100.0f32, 50.0f32, 18.0f32, 18.0f32), 0u8)
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        assert b.menu.virt.info is .Some(_)
+        let .Some(cs1) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert cs1.flags == (marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS)
+        assert !marrow.menu_screen_allows_overlays(cs1)
+
+        // Pushing OPEN_CONFIG over a container immediately clears stale virt.info and marks NON_CONTAINER.
+        b.screen_meta.in_open_config = true
+        b.screen_meta.open_config_opened = false
+        assert rtw_open_local_screen_ex(mut b, 4u32, 99u16, 0u32)
+        b.screen_meta.in_open_config = false
+        assert b.menu.virt.info is .None
+        let .Some(over_c) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert over_c.flags == (
+            marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
+                | marrow.MENU_SCREEN_FLAG_NON_CONTAINER
+                | marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+        )
+        assert rtw_close_local_screen(mut b)
+        assert b.active_screen_id == 12u32 && b.screen_meta.active_screen_flags == 0u16
+        assert rtw_close_local_screen(mut b)
+
+        // 6. Slotless plain MarrowScreen stays .None until it publishes DISABLE_OVERLAYS, and clears on close.
+        assert rtw_open_local_screen_ex(mut b, 5u32, 60u16, 0u32)
+        assert rt_active_menu_screen_info(b) is .None
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "guide")
+        ui.set_screen_menu_meta(mut ctx, marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS, marrow.item_view_empty())
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        assert b.menu.virt.info is .None
+        let .Some(g_si) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert g_si.screen_gen == 0u64
+        assert g_si.flags == (marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS)
+        assert !marrow.menu_screen_allows_overlays(g_si)
+        // Next frame's begin_hud keeps meta_flags visible during HOOK_HUD_2D without flicker.
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        assert rt_active_menu_screen_info(b) == .Some(g_si)
+        // Transition helper also clears frame_menu_flags and frame_slots so closing child state cannot bleed.
+        rt_clear_ui_ctx_on_screen_transition(mut ctx)
+        assert ctx.frame_menu_flags == 0u32 && ctx.frame_menu_owner_hash == 0u64 && ctx.frame_slots.is_empty()
+        assert rtw_close_local_screen(mut b)
+        assert rt_active_menu_screen_info(b) is .None
     }
 }

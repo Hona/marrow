@@ -3778,7 +3778,11 @@ public final class HostCoreRuntimeTest {
                 OffHeapRegion mb = ref[0].screenEventRegionForTest();
                 if (mb != null && mb.getInt(0L) == ScreenMetaCodec.MSL1_MAGIC) {
                     mb.putInt(ScreenMetaCodec.MSL1_OFF_REPLACE_ID, 77);
-                    mb.putInt(ScreenMetaCodec.MSL1_OFF_REPLACE_FLAGS, ScreenMetaCodec.REPLACE_RETURN_TO_PARENT | ScreenMetaCodec.REPLACE_MENU_BG);
+                    mb.putInt(ScreenMetaCodec.MSL1_OFF_REPLACE_FLAGS,
+                        ScreenMetaCodec.REPLACE_RETURN_TO_PARENT
+                            | ScreenMetaCodec.REPLACE_MENU_BG
+                            | ScreenMetaCodec.REPLACE_NO_OVERLAYS
+                            | (1 << 4));
                     mb.putInt(ScreenMetaCodec.MSL1_OFF_REPLACE_OWNER, 2);
                 }
             }
@@ -3793,6 +3797,13 @@ public final class HostCoreRuntimeTest {
             ScreenMetaCodec.EVENT_OPEN_PRE, ScreenMetaCodec.KIND_KEY_BINDS,
             ScreenMetaCodec.EV_HAS_PARENT | ScreenMetaCodec.EV_EXACT_CLASS, 0, 0, 11L, 22L, 0L);
         check(res.replaced() && res.replaceScreenId() == 77 && res.replaceOwnerSlot() == 2, "sl: replaced 77");
+        checkEq(
+            ScreenMetaCodec.REPLACE_RETURN_TO_PARENT
+                | ScreenMetaCodec.REPLACE_MENU_BG
+                | ScreenMetaCodec.REPLACE_NO_OVERLAYS,
+            res.replaceFlags(),
+            "sl: REPLACE_NO_OVERLAYS kept and unknown bit stripped"
+        );
         checkEq(0, cli.screenEventRegionForTest().getInt(0L), "sl: mailbox cleared");
         check(cli.publishModUpdates(mup1), "sl: publish mup1");
         cli.shutdown();

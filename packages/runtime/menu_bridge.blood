@@ -138,6 +138,12 @@ pub struct VirtualMenuState {
     pub slot_raw_flags: Vec<u8>
     /// Last active `MarrowScreen` `screen_id` (`0` when unset).
     pub last_screen_id: u32
+    /// Owning mod slot of the last active `MarrowScreen` (`NO_ACTIVE_MOD_SLOT` when unowned/server).
+    pub last_owner_slot: u32
+    /// Last `MENU_SCREEN_META_OPT_MASK` flags published via `Ui.set_screen_menu_meta` (retained for slotless screens).
+    pub meta_flags: u32
+    /// `screen_id` associated with `meta_flags`.
+    pub meta_screen_id: u32
     /// `xxh64(owner_mod, 0)` of the mod owning the active `MarrowScreen` (`0` when unpinned).
     pub owner_mod_hash: u64
     /// Whether a `MarrowScreen` was open on the last `Hud2d` frame.
@@ -163,6 +169,9 @@ pub fn rt_virt_menu_new() -> VirtualMenuState {
         slot_id_hashes: Vec.new<u64>(),
         slot_raw_flags: Vec.new<u8>(),
         last_screen_id: 0u32,
+        last_owner_slot: NO_ACTIVE_MOD_SLOT,
+        meta_flags: 0u32,
+        meta_screen_id: 0u32,
         owner_mod_hash: 0u64,
         was_open: false,
         gen_seq: 0u64,
@@ -173,6 +182,7 @@ pub fn rt_virt_menu_new() -> VirtualMenuState {
 }
 
 /// Clears the active virtual `MarrowScreen` menu snapshot and queued synthetic actions.
+@budget(max_heap_allocs: 0)
 pub fn rt_virt_menu_clear(mut v: VirtualMenuState) {
     if v.was_open || v.info.is_some() || v.pending.len() > 0u64 {
         v.needs_ui_clear = true
@@ -186,6 +196,9 @@ pub fn rt_virt_menu_clear(mut v: VirtualMenuState) {
     v.slot_raw_flags.clear()
     v.was_open = false
     v.last_screen_id = 0u32
+    v.last_owner_slot = NO_ACTIVE_MOD_SLOT
+    v.meta_flags = 0u32
+    v.meta_screen_id = 0u32
     v.owner_mod_hash = 0u64
     v.pending.clear()
 }
@@ -1450,6 +1463,9 @@ pub fn rt_virt_menu_enqueue_click(
     button: i32,
     kind: u32,
 ) -> Result<bool, i32> {
+    if rt_marrow_screen_is_non_container(b) {
+        return .Ok(false)
+    }
     let .Some(vinfo) = b.menu.virt.info else {
         return .Ok(false)
     }
@@ -1491,13 +1507,75 @@ pub fn rt_virt_menu_enqueue_click(
     .Ok(true)
 }
 
+/// Returns `true` when the active `MarrowScreen` on `b` is a non-container surface (opened with
+/// `SCREEN_FLAG_PAUSE`, `SCREEN_FLAG_MENU_BG`, or `SCREEN_FLAG_NO_OVERLAYS`, or a reserved
+/// built-in `0xFF00+` runtime screen).
+@budget(max_heap_allocs: 0)
+pub fn rt_marrow_screen_is_non_container(b: HostBridge) -> bool {
+    if !rt_bridge_has_marrow_screen(b) {
+        return false
+    }
+    let is_builtin: bool = b.active_screen_id >= BUILTIN_SCREEN_MIN.to_u32()
+    let flags: u32 = marrow.marrow_screen_menu_flags(b.screen_meta.active_screen_flags.to_u32(), is_builtin, 0u32)
+    (flags & marrow.MENU_SCREEN_FLAG_NON_CONTAINER) != 0u32
+}
+
+/// Resolves the `MenuScreenInfo` returned by `Ui.menu_screen_info()` for `b` (caller must already
+/// have synced the vanilla menu mirror and excluded dedicated servers).
+@budget(max_heap_allocs: 0)
+pub fn rt_active_menu_screen_info(b: HostBridge) -> Option<marrow.MenuScreenInfo> {
+    if b.menu.info.is_some() {
+        return b.menu.screen_info
+    }
+    if !rt_bridge_has_marrow_screen(b) {
+        return .None
+    }
+    let sid: u32 = b.active_screen_id
+    let is_builtin: bool = sid >= BUILTIN_SCREEN_MIN.to_u32()
+    let meta: u32 = if b.menu.virt.meta_screen_id == sid { b.menu.virt.meta_flags } else { 0u32 }
+    let extra: u32 = marrow.marrow_screen_menu_flags(b.screen_meta.active_screen_flags.to_u32(), is_builtin, meta)
+    let non_container: bool = (extra & marrow.MENU_SCREEN_FLAG_NON_CONTAINER) != 0u32
+    if !non_container
+        && b.menu.virt.info.is_some()
+        && b.menu.virt.last_screen_id == sid
+        && b.menu.virt.last_owner_slot == b.screen_meta.active_screen_owner
+    {
+        return b.menu.virt.screen_info
+    }
+    let report_mask: u32 = marrow.MENU_SCREEN_FLAG_PAUSES
+        | marrow.MENU_SCREEN_FLAG_NON_CONTAINER
+        | marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+    if (extra & report_mask) != 0u32 {
+        let si: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
+        si.container_id = marrow.marrow_screen_container_id(sid)
+        si.flags = marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | extra
+        return .Some(si)
+    }
+    .None
+}
+
 /// Transfers queued virtual `MarrowScreen` synthetic `SlotAction`s into `ctx` and configures
 /// `ctx.publish_screen_slots` right before `ui.begin_frame_logical`.
 pub fn rt_virt_menu_begin_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
-    let open: bool = rt_bridge_has_marrow_screen(b) && b.menu.info.is_none()
+    let has_ms: bool = rt_bridge_has_marrow_screen(b) && b.menu.info.is_none()
+    let non_container: bool = has_ms && rt_marrow_screen_is_non_container(b)
+    let open: bool = has_ms && !non_container
     let sid: u32 = b.active_screen_id
-    if !open || (b.menu.virt.was_open && b.menu.virt.last_screen_id != sid) {
+    let owner_slot: u32 = b.screen_meta.active_screen_owner
+    let keep_meta: u32 = if has_ms && non_container && b.menu.virt.meta_screen_id == sid {
+        b.menu.virt.meta_flags
+    } else {
+        0u32
+    }
+    if !open
+        || (b.menu.virt.was_open
+            && (b.menu.virt.last_screen_id != sid || b.menu.virt.last_owner_slot != owner_slot))
+    {
         rt_virt_menu_clear(mut b.menu.virt)
+        if has_ms && non_container && keep_meta != 0u32 {
+            b.menu.virt.meta_flags = keep_meta
+            b.menu.virt.meta_screen_id = sid
+        }
         ui.clear_synth_slot_actions(mut ctx)
         b.menu.virt.needs_ui_clear = false
         b.menu.virt.dropped_mod_slots = [0u64; 16]
@@ -1570,7 +1648,12 @@ priv fn rt_virt_menu_pick_owner(slots: [ui.PublishedSlot], meta_owner: u64, prev
 pub fn rt_virt_menu_end_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
     ctx.publish_screen_slots = false
     ctx.publish_screen_owner_hash = 0u64
-    let open: bool = rt_bridge_has_marrow_screen(b) && b.menu.info.is_none()
+    let has_ms: bool = rt_bridge_has_marrow_screen(b) && b.menu.info.is_none()
+    let non_container: bool = has_ms && rt_marrow_screen_is_non_container(b)
+    let open: bool = has_ms && !non_container
+    let sid: u32 = b.active_screen_id
+    let owner_slot: u32 = b.screen_meta.active_screen_owner
+    let frame_meta: u32 = ctx.frame_menu_flags & marrow.MENU_SCREEN_META_OPT_MASK
     let n: u64 = ctx.frame_slots.len()
     let owner_hash: u64 = if open && n > 0u64 {
         rt_virt_menu_pick_owner(ctx.frame_slots.view_of(), ctx.frame_menu_owner_hash, b.menu.virt.owner_mod_hash)
@@ -1616,6 +1699,10 @@ pub fn rt_virt_menu_end_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
     if !open || kept == 0u64 {
         if !open {
             rt_virt_menu_clear(mut b.menu.virt)
+            if has_ms && non_container {
+                b.menu.virt.meta_flags = frame_meta
+                b.menu.virt.meta_screen_id = sid
+            }
             ui.clear_synth_slot_actions(mut ctx)
             b.menu.virt.needs_ui_clear = false
         } else {
@@ -1627,17 +1714,24 @@ pub fn rt_virt_menu_end_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
             b.menu.virt.slot_id_hashes.clear()
             b.menu.virt.slot_raw_flags.clear()
             b.menu.virt.owner_mod_hash = 0u64
+            b.menu.virt.meta_flags = frame_meta
+            b.menu.virt.meta_screen_id = sid
             b.menu.virt.pending.clear()
             ui.clear_synth_slot_actions(mut ctx)
         }
         return
     }
     b.menu.virt.owner_mod_hash = owner_hash
-    let sid: u32 = b.active_screen_id
-    if !b.menu.virt.was_open || b.menu.virt.last_screen_id != sid {
+    b.menu.virt.meta_flags = frame_meta
+    b.menu.virt.meta_screen_id = sid
+    if !b.menu.virt.was_open
+        || b.menu.virt.last_screen_id != sid
+        || b.menu.virt.last_owner_slot != owner_slot
+    {
         b.menu.virt.gen_seq += 1u64
         b.menu.virt.was_open = true
         b.menu.virt.last_screen_id = sid
+        b.menu.virt.last_owner_slot = owner_slot
         b.menu.virt.pending.clear()
         ui.clear_synth_slot_actions(mut ctx)
     }
@@ -1735,7 +1829,8 @@ pub fn rt_virt_menu_end_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
         image_height: if max_y > min_y { max_y - min_y } else { 0i32 },
         hovered_slot: hovered_idx,
         focused_slot: -1i32,
-        flags: marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | (ctx.frame_menu_flags & marrow.MENU_SCREEN_META_OPT_MASK),
+        flags: marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
+            | marrow.marrow_screen_menu_flags(b.screen_meta.active_screen_flags.to_u32(), false, frame_meta),
         carried_eq_id: ceq,
         carried_max_stack: if carried_non_empty { 64u32 } else { 0u32 },
         carried_flags: 0u32,

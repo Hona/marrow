@@ -51,10 +51,19 @@ public final class ScreenMetaCodec {
     public static final int EV_EXACT_CLASS = 1 << 3;
     public static final int EV_RECIPE_BOOK_OPEN = 1 << 4;
 
+    public static final int SCREEN_FLAG_ALLOW_OVER_MENU = 1 << 0;
+    public static final int SCREEN_FLAG_PAUSE = 1 << 1;
+    public static final int SCREEN_FLAG_MENU_BG = 1 << 2;
+    public static final int SCREEN_FLAG_NO_OVERLAYS = 1 << 3;
+    public static final int SCREEN_FLAG_VALID_MASK =
+        SCREEN_FLAG_ALLOW_OVER_MENU | SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG | SCREEN_FLAG_NO_OVERLAYS;
+
     public static final int REPLACE_RETURN_TO_PARENT = 1 << 0;
     public static final int REPLACE_PAUSE = 1 << 1;
     public static final int REPLACE_MENU_BG = 1 << 2;
-    public static final int REPLACE_VALID_MASK = REPLACE_RETURN_TO_PARENT | REPLACE_PAUSE | REPLACE_MENU_BG;
+    public static final int REPLACE_NO_OVERLAYS = 1 << 3;
+    public static final int REPLACE_VALID_MASK =
+        REPLACE_RETURN_TO_PARENT | REPLACE_PAUSE | REPLACE_MENU_BG | REPLACE_NO_OVERLAYS;
 
     public static final int MSA1_MAGIC = 0x3141_534D; // "MSA1"
     public static final int MSA1_VERSION = 1;

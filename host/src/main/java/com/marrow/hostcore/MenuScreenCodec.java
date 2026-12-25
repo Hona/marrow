@@ -58,6 +58,11 @@ public final class MenuScreenCodec {
     public static final int SCREEN_FLAG_MOUNT = 1 << 11;
     public static final int SCREEN_FLAG_RECIPE_BOOK_OPEN = 1 << 12;
     public static final int SCREEN_FLAG_EFFECTS_VISIBLE = 1 << 13;
+    public static final int SCREEN_FLAG_PAUSES = 1 << 14;
+    public static final int SCREEN_FLAG_NON_CONTAINER = 1 << 15;
+    public static final int SCREEN_FLAG_DISABLE_OVERLAYS = 1 << 16;
+    public static final int SCREEN_META_OPT_MASK =
+        SCREEN_FLAG_DISABLE_TWEAKS | SCREEN_FLAG_DISABLE_WHEEL | SCREEN_FLAG_DISABLE_OVERLAYS;
 
     // --- MMX1 companion vanilla container-screen exclusion rects (on CFG_MENU_MIRROR_RING) ---
     public static final int MMX1_MAGIC = 0x3158_4D4D; // "MMX1"
@@ -93,6 +98,15 @@ public final class MenuScreenCodec {
     /** Returns {@code true} when {@code kind} is a valid {@code KIND_*} screen-mouse event kind. */
     public static boolean isValidKind(int kind) {
         return kind >= 0 && kind < KIND_COUNT;
+    }
+
+    /**
+     * Returns {@code true} when external container and recipe-viewer overlays may draw over a
+     * screen carrying {@code screenFlags} (neither {@link #SCREEN_FLAG_NON_CONTAINER} nor
+     * {@link #SCREEN_FLAG_DISABLE_OVERLAYS} is set).
+     */
+    public static boolean allowsOverlays(int screenFlags) {
+        return (screenFlags & (SCREEN_FLAG_NON_CONTAINER | SCREEN_FLAG_DISABLE_OVERLAYS)) == 0;
     }
 
     /** Encodes a 48-byte {@code MSM1} mailbox record into {@code dst[0..48)}. */

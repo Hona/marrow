@@ -50,7 +50,57 @@ public final class Mc264PillarPPr1Test {
 
         checkEq(1 << 12, MenuScreenCodec.SCREEN_FLAG_RECIPE_BOOK_OPEN, "SCREEN_FLAG_RECIPE_BOOK_OPEN bit 12");
         checkEq(1 << 13, MenuScreenCodec.SCREEN_FLAG_EFFECTS_VISIBLE, "SCREEN_FLAG_EFFECTS_VISIBLE bit 13");
+        checkEq(1 << 14, MenuScreenCodec.SCREEN_FLAG_PAUSES, "SCREEN_FLAG_PAUSES bit 14");
+        checkEq(1 << 15, MenuScreenCodec.SCREEN_FLAG_NON_CONTAINER, "SCREEN_FLAG_NON_CONTAINER bit 15");
+        checkEq(1 << 16, MenuScreenCodec.SCREEN_FLAG_DISABLE_OVERLAYS, "SCREEN_FLAG_DISABLE_OVERLAYS bit 16");
+        int newScreenBits = MenuScreenCodec.SCREEN_FLAG_PAUSES
+            | MenuScreenCodec.SCREEN_FLAG_NON_CONTAINER
+            | MenuScreenCodec.SCREEN_FLAG_DISABLE_OVERLAYS;
+        checkEq(0, newScreenBits & 0x3FFF, "new MenuScreenInfo flags disjoint from bits 0..13");
+        checkEq(
+            MenuScreenCodec.SCREEN_FLAG_DISABLE_TWEAKS
+                | MenuScreenCodec.SCREEN_FLAG_DISABLE_WHEEL
+                | MenuScreenCodec.SCREEN_FLAG_DISABLE_OVERLAYS,
+            MenuScreenCodec.SCREEN_META_OPT_MASK,
+            "SCREEN_META_OPT_MASK includes DISABLE_OVERLAYS only"
+        );
+        check(MenuScreenCodec.allowsOverlays(0), "vanilla container allows overlays");
+        check(MenuScreenCodec.allowsOverlays(
+            MenuScreenCodec.SCREEN_FLAG_MARROW_SCREEN | MenuScreenCodec.SCREEN_FLAG_DISABLE_TWEAKS
+        ), "container MarrowScreen allows overlays");
+        check(!MenuScreenCodec.allowsOverlays(
+            MenuScreenCodec.SCREEN_FLAG_MARROW_SCREEN
+                | MenuScreenCodec.SCREEN_FLAG_PAUSES
+                | MenuScreenCodec.SCREEN_FLAG_NON_CONTAINER
+        ), "non-container pausing MarrowScreen blocks overlays");
+        check(!MenuScreenCodec.allowsOverlays(
+            MenuScreenCodec.SCREEN_FLAG_MARROW_SCREEN | MenuScreenCodec.SCREEN_FLAG_DISABLE_OVERLAYS
+        ), "DISABLE_OVERLAYS blocks overlays");
+        byte[] siBuf = new byte[MenuScreenCodec.MENU_SCREEN_INFO_BYTES];
+        int modMenuFlags = MenuScreenCodec.SCREEN_FLAG_MARROW_SCREEN | newScreenBits;
+        MenuScreenCodec.putScreenInfo(siBuf, 0, 0L, -20789, 0, 0, 0, 0, -1, -1, modMenuFlags, 0L, 0, 0, 0, 0);
+        checkEq(modMenuFlags, PlayerOpsCodec.le32(siBuf, 36), "putScreenInfo preserves bits 14..16");
         checkEq(16976, MenuScreenCodec.MMS1_MAX_RECORD_BYTES, "MMS1_MAX_RECORD_BYTES unchanged");
+
+        checkEq(1 << 0, ScreenMetaCodec.SCREEN_FLAG_ALLOW_OVER_MENU, "SCREEN_FLAG_ALLOW_OVER_MENU bit 0");
+        checkEq(1 << 1, ScreenMetaCodec.SCREEN_FLAG_PAUSE, "SCREEN_FLAG_PAUSE bit 1");
+        checkEq(1 << 2, ScreenMetaCodec.SCREEN_FLAG_MENU_BG, "SCREEN_FLAG_MENU_BG bit 2");
+        checkEq(1 << 3, ScreenMetaCodec.SCREEN_FLAG_NO_OVERLAYS, "SCREEN_FLAG_NO_OVERLAYS bit 3");
+        checkEq(0x0F, ScreenMetaCodec.SCREEN_FLAG_VALID_MASK, "SCREEN_FLAG_VALID_MASK bits 0..3");
+        checkEq(1 << 3, ScreenMetaCodec.REPLACE_NO_OVERLAYS, "REPLACE_NO_OVERLAYS bit 3");
+        checkEq(0x0F, ScreenMetaCodec.REPLACE_VALID_MASK, "REPLACE_VALID_MASK bits 0..3");
+        int btnFlags = ScreenMetaCodec.SCREEN_FLAG_ALLOW_OVER_MENU
+            | ScreenMetaCodec.SCREEN_FLAG_PAUSE
+            | ScreenMetaCodec.SCREEN_FLAG_MENU_BG;
+        byte[] clickRec = ScreenMetaCodec.encodeMenuButtonClick(2, 1, 0x4D4D, btnFlags);
+        checkEq(btnFlags, ByteBuffer.wrap(clickRec).order(ByteOrder.LITTLE_ENDIAN).getShort(18) & 0xFFFF,
+            "encodeMenuButtonClick preserves ALLOW_OVER_MENU | PAUSE | MENU_BG");
+
+        check(Mc264ScreenFlags.shouldSetPauseFlag(true, false, true), "vanilla pause screen sets FLAG_PAUSE");
+        check(!Mc264ScreenFlags.shouldSetPauseFlag(true, false, false), "vanilla non-pause screen clears FLAG_PAUSE");
+        check(Mc264ScreenFlags.shouldSetPauseFlag(false, true, true), "pausing MarrowScreen sets FLAG_PAUSE");
+        check(!Mc264ScreenFlags.shouldSetPauseFlag(false, true, false), "container MarrowScreen clears FLAG_PAUSE");
+        check(!Mc264ScreenFlags.shouldSetPauseFlag(false, false, true), "inactive screen clears FLAG_PAUSE");
 
         checkEq(5, ScreenMetaCodec.EVENT_RECIPE_BOOK_TOGGLE, "EVENT_RECIPE_BOOK_TOGGLE == 5");
         checkEq(1 << 4, ScreenMetaCodec.EV_RECIPE_BOOK_OPEN, "EV_RECIPE_BOOK_OPEN bit 4");

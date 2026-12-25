@@ -3365,6 +3365,7 @@ priv fn rt_sync_bridge_screen_from_frame(mut b: HostBridge, shown: u32, is_clien
                 b.sim.gui_screen_open = false
                 b.sim.gui_screen_id = 0u32
                 rt_screen_stack_reset(mut b.screen_meta)
+                rt_virt_menu_clear(mut b.menu.virt)
             }
         } else {
             b.marrow_screen_host_acked = false

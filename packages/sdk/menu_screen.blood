@@ -171,8 +171,16 @@ pub const MENU_SCREEN_FLAG_MOUNT: u32 = 1u32 << 11u32
 pub const MENU_SCREEN_FLAG_RECIPE_BOOK_OPEN: u32 = 1u32 << 12u32
 /// `MenuScreenInfo.flags` bit 13: vanilla `EffectsInInventory` cards are currently visible (not suppressed, active effects present, and at least 32 px right-side space).
 pub const MENU_SCREEN_FLAG_EFFECTS_VISIBLE: u32 = 1u32 << 13u32
+/// `MenuScreenInfo.flags` bit 14: open `MarrowScreen` pauses singleplayer (`SCREEN_FLAG_PAUSE` / `SCREEN_REPLACE_PAUSE`, or inherited from a pausing parent on the local screen stack).
+pub const MENU_SCREEN_FLAG_PAUSES: u32 = 1u32 << 14u32
+/// `MenuScreenInfo.flags` bit 15: open `MarrowScreen` is a non-container menu, config, utility, or built-in (`0xFF00+`) screen rather than a container/inventory surface.
+pub const MENU_SCREEN_FLAG_NON_CONTAINER: u32 = 1u32 << 15u32
+/// `MenuScreenInfo.flags` bit 16: screen opted out of external container and recipe-viewer overlays via `Ui.set_screen_menu_meta`, `SCREEN_FLAG_NO_OVERLAYS`, or `SCREEN_REPLACE_NO_OVERLAYS`.
+pub const MENU_SCREEN_FLAG_DISABLE_OVERLAYS: u32 = 1u32 << 16u32
 /// Bitmask of `MENU_SCREEN_FLAG_*` opt-out bits accepted by `Ui.set_screen_menu_meta`.
-pub const MENU_SCREEN_META_OPT_MASK: u32 = MENU_SCREEN_FLAG_DISABLE_TWEAKS | MENU_SCREEN_FLAG_DISABLE_WHEEL
+pub const MENU_SCREEN_META_OPT_MASK: u32 = MENU_SCREEN_FLAG_DISABLE_TWEAKS
+    | MENU_SCREEN_FLAG_DISABLE_WHEEL
+    | MENU_SCREEN_FLAG_DISABLE_OVERLAYS
 
 /// `MenuScreenInfo.carried_flags` bit 0: carried stack is a bundle (`BundleItem` or carries `minecraft:bundle_contents`).
 pub const MENU_STACK_FLAG_BUNDLE: u32 = 1u32 << 0u32
@@ -229,10 +237,12 @@ pub const MENU_SCREEN_INFO_WIRE_BYTES: u64 = 64u64
 pub const MENU_SLOT_META_WIRE_BYTES: u64 = 32u64
 
 /// Layout, hover/focus, and carried-stack identity snapshot for the open client container screen
-/// (vanilla `AbstractContainerScreen` or a `MarrowScreen` that emitted `Ui.slot_ex` slots).
+/// (vanilla `AbstractContainerScreen` or a `MarrowScreen` that emitted `Ui.slot_ex` slots), or a
+/// zero-slot flag snapshot (`screen_gen == 0`, `Ui.menu_info() == .None`) for an open non-container
+/// or overlay-suppressed `MarrowScreen`.
 @derive(Copy, Eq)
 pub struct MenuScreenInfo {
-    /// Monotonic non-zero generation incremented whenever the open `Screen` object identity changes (`0` when closed).
+    /// Monotonic non-zero generation incremented whenever the open container `Screen` object identity changes (`0` when closed or for a slotless non-container/overlay-suppressed `MarrowScreen`).
     pub screen_gen: u64
     /// Open menu `container_id` (matches `MenuInfo.container_id`; negative virtual ID for `MarrowScreen`).
     pub container_id: i32
@@ -310,6 +320,32 @@ pub fn menu_active_meta_id(info: MenuScreenInfo) -> u32 {
 pub fn marrow_screen_container_id(screen_id: u32) -> i32 {
     let clamped: u32 = screen_id & 0xFFFFu32
     MARROW_SCREEN_CONTAINER_ID_BASE - clamped.to_i32()
+}
+
+/// Derives `MENU_SCREEN_FLAG_*` classification and opt-out bits for an open `MarrowScreen` from its
+/// active `SCREEN_FLAG_*` (or aligned `SCREEN_REPLACE_*`) bits, reserved built-in status (`0xFF00+`),
+/// and `Ui.set_screen_menu_meta` opt-out flags. Does not include `MENU_SCREEN_FLAG_MARROW_SCREEN`.
+@budget(max_heap_allocs: 0)
+pub fn marrow_screen_menu_flags(screen_flags: u32, is_builtin: bool, meta_flags: u32) -> u32 {
+    let out: u32 = meta_flags & MENU_SCREEN_META_OPT_MASK
+    if (screen_flags & SCREEN_FLAG_PAUSE) != 0u32 {
+        out = out | MENU_SCREEN_FLAG_PAUSES
+    }
+    if is_builtin || (screen_flags & (SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG | SCREEN_FLAG_NO_OVERLAYS)) != 0u32 {
+        out = out | MENU_SCREEN_FLAG_NON_CONTAINER
+    }
+    if (screen_flags & SCREEN_FLAG_NO_OVERLAYS) != 0u32 {
+        out = out | MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+    }
+    out
+}
+
+/// Returns `true` when external container and recipe-viewer overlays (such as EMI or JEI) may draw
+/// over the screen described by `info` (neither `MENU_SCREEN_FLAG_NON_CONTAINER` nor
+/// `MENU_SCREEN_FLAG_DISABLE_OVERLAYS` is set).
+@budget(max_heap_allocs: 0)
+pub fn menu_screen_allows_overlays(info: MenuScreenInfo) -> bool {
+    (info.flags & (MENU_SCREEN_FLAG_NON_CONTAINER | MENU_SCREEN_FLAG_DISABLE_OVERLAYS)) == 0u32
 }
 
 /// Returns `true` when `button` is valid for `MenuWrite.menu_cancel_quick_craft` (`-1` any, `0` LMB, `1` RMB, `2` MMB).

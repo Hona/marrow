@@ -269,3 +269,218 @@ test "menu_screen_sim_host_introspection_actions_and_cap_denial" {
         assert Ui.menu_title_key(mut tbuf) == 0u32
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ms_test_non_container_flags_zero_alloc() -> bool {
+    let modmenu_sf: u32 = SCREEN_FLAG_ALLOW_OVER_MENU | SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG
+    let mm_flags: u32 = marrow_screen_menu_flags(modmenu_sf, false, 0u32)
+    if mm_flags != (MENU_SCREEN_FLAG_PAUSES | MENU_SCREEN_FLAG_NON_CONTAINER) { return false }
+
+    let bg_only: u32 = marrow_screen_menu_flags(SCREEN_FLAG_MENU_BG, false, 0u32)
+    if bg_only != MENU_SCREEN_FLAG_NON_CONTAINER { return false }
+
+    let no_ov: u32 = marrow_screen_menu_flags(SCREEN_FLAG_NO_OVERLAYS, false, 0u32)
+    if no_ov != (MENU_SCREEN_FLAG_NON_CONTAINER | MENU_SCREEN_FLAG_DISABLE_OVERLAYS) { return false }
+
+    let builtin: u32 = marrow_screen_menu_flags(0u32, true, 0u32)
+    if builtin != MENU_SCREEN_FLAG_NON_CONTAINER { return false }
+
+    let container_opt: u32 = marrow_screen_menu_flags(
+        0u32,
+        false,
+        MENU_SCREEN_FLAG_DISABLE_OVERLAYS | MENU_SCREEN_FLAG_CREATIVE,
+    )
+    if container_opt != MENU_SCREEN_FLAG_DISABLE_OVERLAYS { return false }
+
+    let si: MenuScreenInfo = menu_screen_info_empty()
+    si.container_id = marrow_screen_container_id(0x4D4Du32)
+    si.flags = MENU_SCREEN_FLAG_MARROW_SCREEN | mm_flags | MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+    let buf: [u8; 64] = [0u8; 64]
+    if !encode_menu_screen_info(mut buf, si) { return false }
+    let .Some(dec) = decode_menu_screen_info(buf) else { return false }
+    if dec != si || menu_screen_allows_overlays(dec) { return false }
+
+    let ok_si: MenuScreenInfo = menu_screen_info_empty()
+    ok_si.flags = MENU_SCREEN_FLAG_MARROW_SCREEN | MENU_SCREEN_FLAG_DISABLE_TWEAKS | MENU_SCREEN_FLAG_DISABLE_WHEEL
+    menu_screen_allows_overlays(ok_si)
+}
+
+test "menu_screen_non_container_flags_and_sim_host_parity" {
+    assert MENU_SCREEN_FLAG_PAUSES == (1u32 << 14u32)
+    assert MENU_SCREEN_FLAG_NON_CONTAINER == (1u32 << 15u32)
+    assert MENU_SCREEN_FLAG_DISABLE_OVERLAYS == (1u32 << 16u32)
+    let new_bits: u32 = MENU_SCREEN_FLAG_PAUSES | MENU_SCREEN_FLAG_NON_CONTAINER | MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+    assert (new_bits & 0x3FFFu32) == 0u32
+    assert MENU_SCREEN_META_OPT_MASK == (
+        MENU_SCREEN_FLAG_DISABLE_TWEAKS | MENU_SCREEN_FLAG_DISABLE_WHEEL | MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+    )
+    assert SCREEN_FLAG_NO_OVERLAYS == (1u32 << 3u32)
+    assert SCREEN_REPLACE_NO_OVERLAYS == (1u32 << 3u32)
+    assert (SCREEN_FLAG_VALID_MASK & SCREEN_FLAG_NO_OVERLAYS) == SCREEN_FLAG_NO_OVERLAYS
+    assert (SCREEN_REPLACE_VALID_MASK & SCREEN_REPLACE_NO_OVERLAYS) == SCREEN_REPLACE_NO_OVERLAYS
+    assert (SCREEN_FLAG_VALID_MASK & (1u32 << 4u32)) == 0u32
+    assert (SCREEN_REPLACE_VALID_MASK & (1u32 << 4u32)) == 0u32
+    assert ms_test_non_container_flags_zero_alloc()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    // 1. Mod Menu opened over PauseScreen reports MARROW_SCREEN | PAUSES | NON_CONTAINER with menu_info == None.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.gui_screen_open = true
+        st.screen_meta.vanilla_parent_screen = SCREEN_KIND_PAUSE
+    })
+    let mm_flags: u32 = SCREEN_FLAG_ALLOW_OVER_MENU | SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG
+    provide { SimHost(s) } {
+        assert !Ui.open_local_screen_ex(10u16, mm_flags | (1u32 << 4u32))
+        assert Ui.open_local_screen_ex(10u16, mm_flags)
+        assert Ui.menu_info() is .None
+        let .Some(msi) = Ui.menu_screen_info() else { assert false; return }
+        assert msi.screen_gen == 0u64
+        assert msi.container_id == marrow_screen_container_id(10u32)
+        assert msi.flags == (MENU_SCREEN_FLAG_MARROW_SCREEN | MENU_SCREEN_FLAG_PAUSES | MENU_SCREEN_FLAG_NON_CONTAINER)
+        assert !menu_screen_allows_overlays(msi)
+    }
+
+    // 2. Child config screen pushed via OPEN_CONFIG with plain open_local_screen inherits PAUSE/MENU_BG
+    //    and adds NO_OVERLAYS; popping restores parent flags without DISABLE_OVERLAYS.
+    sim_set_screen_event(s, .Some(ScreenLifecycleEvent {
+        kind: SCREEN_EVENT_OPEN_CONFIG,
+        screen_kind: SCREEN_KIND_MARROW,
+        flags: SCREEN_EV_HAS_PARENT | SCREEN_EV_IN_WORLD,
+        width: 0u16,
+        height: 0u16,
+        class_hash: 0u64,
+        parent_class_hash: 0u64,
+        target_mod_hash: prim.id_hash_full("demo"),
+    }))
+    provide { SimHost(s) } {
+        assert Ui.open_local_screen(20u16)
+        let .Some(child_si) = Ui.menu_screen_info() else { assert false; return }
+        assert child_si.container_id == marrow_screen_container_id(20u32)
+        assert child_si.flags == (
+            MENU_SCREEN_FLAG_MARROW_SCREEN
+                | MENU_SCREEN_FLAG_PAUSES
+                | MENU_SCREEN_FLAG_NON_CONTAINER
+                | MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+        )
+        assert !menu_screen_allows_overlays(child_si)
+        assert Ui.close_local_screen()
+        assert Ui.gui_screen_id() == 10u32
+        let .Some(parent_si) = Ui.menu_screen_info() else { assert false; return }
+        assert parent_si.flags == (MENU_SCREEN_FLAG_MARROW_SCREEN | MENU_SCREEN_FLAG_PAUSES | MENU_SCREEN_FLAG_NON_CONTAINER)
+        assert Ui.close_local_screen()
+        assert Ui.menu_screen_info() is .None
+    }
+    sim_set_screen_event(s, .None)
+
+    // 3. Opening over a vanilla menu with bare ALLOW_OVER_MENU still marks the screen non-container.
+    provide { SimHost(s) } {
+        assert Ui.open_local_screen_ex(11u16, SCREEN_FLAG_ALLOW_OVER_MENU)
+        let .Some(bare_si) = Ui.menu_screen_info() else { assert false; return }
+        assert bare_si.flags == (
+            MENU_SCREEN_FLAG_MARROW_SCREEN | MENU_SCREEN_FLAG_NON_CONTAINER | MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+        )
+        assert !menu_screen_allows_overlays(bare_si)
+        assert Ui.close_local_screen()
+    }
+
+    // 4. replace_opening_screen propagates MENU_BG (non-pausing) and NO_OVERLAYS, rejecting unknown bits.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.gui_screen_open = false
+        st.screen_meta.vanilla_parent_screen = 0u32
+    })
+    sim_set_screen_event(s, .Some(ScreenLifecycleEvent {
+        kind: SCREEN_EVENT_OPEN_PRE,
+        screen_kind: SCREEN_KIND_KEY_BINDS,
+        flags: SCREEN_EV_HAS_PARENT | SCREEN_EV_IN_WORLD,
+        width: 640u16,
+        height: 360u16,
+        class_hash: 1u64,
+        parent_class_hash: 2u64,
+        target_mod_hash: 0u64,
+    }))
+    provide { SimHost(s) } {
+        assert !Ui.replace_opening_screen(30u16, 1u32 << 4u32)
+        assert Ui.replace_opening_screen(30u16, SCREEN_REPLACE_RETURN_TO_PARENT | SCREEN_REPLACE_MENU_BG)
+        let .Some(rep_si) = Ui.menu_screen_info() else { assert false; return }
+        assert rep_si.flags == (MENU_SCREEN_FLAG_MARROW_SCREEN | MENU_SCREEN_FLAG_NON_CONTAINER)
+        assert !menu_screen_allows_overlays(rep_si)
+        assert Ui.close_local_screen()
+    }
+    sim_set_screen_event(s, .None)
+
+    // 5. Plain open_local_screen stays .None until set_screen_menu_meta opts out with DISABLE_OVERLAYS;
+    //    PAUSES and NON_CONTAINER are rejected by set_screen_menu_meta.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.gui_screen_open = false
+        st.menu_last_error = 0i32
+    })
+    provide { SimHost(s) } {
+        assert Ui.open_local_screen(7u16)
+        assert Ui.menu_screen_info() is .None
+        Ui.set_screen_menu_meta(MENU_SCREEN_FLAG_DISABLE_OVERLAYS, item_view_empty())
+        let .Some(opt_si) = Ui.menu_screen_info() else { assert false; return }
+        assert opt_si.flags == (MENU_SCREEN_FLAG_MARROW_SCREEN | MENU_SCREEN_FLAG_DISABLE_OVERLAYS)
+        assert !menu_screen_allows_overlays(opt_si)
+        Ui.set_screen_menu_meta(MENU_SCREEN_FLAG_PAUSES, item_view_empty())
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.menu_last_error == abi_vtable.SVC_ERR_BAD_ARG
+        st.menu_last_error = 0i32
+    })
+    provide { SimHost(s) } {
+        Ui.set_screen_menu_meta(MENU_SCREEN_FLAG_NON_CONTAINER, item_view_empty())
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.menu_last_error == abi_vtable.SVC_ERR_BAD_ARG
+        assert st.screen_menu_flags == MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+    })
+    provide { SimHost(s) } {
+        assert Ui.close_local_screen()
+        assert Ui.menu_screen_info() is .None
+    }
+
+    // 6. Simulated container MarrowScreen allows overlays by default and respects DISABLE_OVERLAYS without NON_CONTAINER.
+    let no_data: [i32; 0] = []
+    let sh: StackHandle = StackHandle { key: resource.key_from_bits(1u64), amount: 1i64, aux_val: 0u64 }
+    sim_set_menu(s, 0u64, marrow_screen_container_id(12u32), 0i32, 0u32, [sh], stack_handle_empty(), no_data)
+    let csi: MenuScreenInfo = menu_screen_info_empty()
+    csi.screen_gen = 5u64
+    csi.container_id = marrow_screen_container_id(12u32)
+    csi.flags = MENU_SCREEN_FLAG_MARROW_SCREEN
+    sim_set_menu_screen_meta(s, csi, [menu_slot_meta_empty()])
+    provide { SimHost(s) } {
+        let .Some(c0) = Ui.menu_screen_info() else { assert false; return }
+        assert menu_screen_allows_overlays(c0)
+        Ui.set_screen_menu_meta(MENU_SCREEN_FLAG_DISABLE_OVERLAYS, item_view_empty())
+        let .Some(c1) = Ui.menu_screen_info() else { assert false; return }
+        assert c1.flags == (MENU_SCREEN_FLAG_MARROW_SCREEN | MENU_SCREEN_FLAG_DISABLE_OVERLAYS)
+        assert !menu_screen_allows_overlays(c1)
+        assert Ui.close_local_screen()
+    }
+
+    // 7. Built-in 0xFF01 / 0xFF02 report NON_CONTAINER; dedicated server (no SVC_BIT_UI) returns .None.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.gui_screen_open = true
+        st.gui_screen_id = 0xFF01u32
+    })
+    provide { SimHost(s) } {
+        let .Some(b1) = Ui.menu_screen_info() else { assert false; return }
+        assert b1.flags == (MENU_SCREEN_FLAG_MARROW_SCREEN | MENU_SCREEN_FLAG_NON_CONTAINER)
+        assert !menu_screen_allows_overlays(b1)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.gui_screen_id = 0xFF02u32
+    })
+    provide { SimHost(s) } {
+        let .Some(b2) = Ui.menu_screen_info() else { assert false; return }
+        assert b2.flags == (MENU_SCREEN_FLAG_MARROW_SCREEN | MENU_SCREEN_FLAG_NON_CONTAINER)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE
+    })
+    provide { SimHost(s) } {
+        assert Ui.menu_screen_info() is .None
+    }
+}
