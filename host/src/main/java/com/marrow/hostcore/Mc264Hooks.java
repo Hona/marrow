@@ -1807,8 +1807,12 @@ public final class Mc264Hooks {
         int versionTag,
         ClassHierarchyResolver resolver
     ) {
-        if (classBytes == null || classBytes.length < 24 || initDesc == null) {
+        if (classBytes == null || initDesc == null) {
             return null;
+        }
+        if (classBytes.length < 24) {
+            throw new IllegalArgumentException(
+                "Truncated classfile for " + CLS_PACK_REPOSITORY + " (" + classBytes.length + " bytes)");
         }
         if (!initDesc.startsWith("([") || !initDesc.endsWith(")V")) {
             throw new IllegalArgumentException("Expected single array-parameter constructor descriptor: " + initDesc);

@@ -288,6 +288,7 @@ public final class HostCoreIntegrationTest {
         hostOnly.setProperty("marrow.gamedir", gameDir.toString());
         hostOnly.setProperty("marrow.handshakeTimeoutTicks", "200");
         hostOnly.setProperty("marrow.home", tmp.resolve("mh").toString());
+        hostOnly.setProperty("marrow.hooks.strict", "true");
         hostOnly.setProperty("marrow.log.level", "warn");
         hostOnly.setProperty("marrow.mc", "26.4.1");
         hostOnly.setProperty("marrow.mcpt", "a.mcpt");

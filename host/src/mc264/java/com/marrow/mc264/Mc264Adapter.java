@@ -6176,9 +6176,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad != null) {
             ad.runtime.flushPreBootstrapLogs();
         }
+        verifyMc264Hooks(null);
     }
 
     public static void onBeforeRegistryFreeze() {
+        verifyMc264Hooks(null);
         Mc264RegistrySwap.captureVanillaSnapshotOnce();
         Mc264Adapter ad = active;
         if (ad == null) {
@@ -6214,6 +6216,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /** Fails closed before {@code Window.createWindow} calls {@code SDL_CreateWindow} in headless mode. */
     public static void onBeforeWindowCreate() {
         verifyHeadlessWindowing();
+        verifyMc264Hooks(null);
     }
 
     /** Fails closed before {@code Window.show} calls {@code SDL_ShowWindow} in headless mode. */
@@ -6270,8 +6273,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private static void verifyMc264Hooks(ClassLoader loader) {
+        ClassLoader eff = loader != null ? loader : Mc264Adapter.class.getClassLoader();
+        HostCoreAgent.Boot.requireMc264HooksHealthy(eff);
+    }
+
     public static void onClientInit(Minecraft mc) {
         verifyHeadlessWindowing();
+        verifyMc264Hooks(mc != null ? mc.getClass().getClassLoader() : null);
         Mc264Adapter ad = active;
         if (ad == null) {
             return;
@@ -8513,6 +8522,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     public static void onBeforeServerLoadLevel(MinecraftServer srv) {
+        verifyMc264Hooks(srv != null ? srv.getClass().getClassLoader() : null);
         Mc264Adapter ad = active;
         if (ad == null) {
             return;
@@ -8543,6 +8553,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     public static void onServerLoadLevel(MinecraftServer srv) {
+        verifyMc264Hooks(srv != null ? srv.getClass().getClassLoader() : null);
         Mc264Adapter ad = active;
         if (ad == null) {
             return;

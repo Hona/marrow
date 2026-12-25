@@ -867,6 +867,645 @@ public final class Mc264HooksTest {
         return Files.isRegularFile(cached) ? cached : null;
     }
 
+    private static int countSubstrings(String haystack, String needle) {
+        int count = 0;
+        int idx = 0;
+        while ((idx = haystack.indexOf(needle, idx)) >= 0) {
+            count++;
+            idx += needle.length();
+        }
+        return count;
+    }
+
+    private static byte[] appendMarkerByte(byte[] src, byte marker) {
+        byte[] out = java.util.Arrays.copyOf(src, src.length + 1);
+        out[src.length] = marker;
+        return out;
+    }
+
+    private static Instrumentation fakeLoadedClassesInstrumentation(Class<?>... loaded) {
+        return (Instrumentation) Proxy.newProxyInstance(
+            Mc264HooksTest.class.getClassLoader(),
+            new Class<?>[] { Instrumentation.class },
+            (proxy, method, args) -> {
+                if ("getAllLoadedClasses".equals(method.getName())) {
+                    return loaded.clone();
+                }
+                return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+            }
+        );
+    }
+
+    private static byte[] buildEmptyClass(String internalName) {
+        return ClassFile.of().build(ClassDesc.ofInternalName(internalName), cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withMethodBody(ConstantDescs.INIT_NAME, ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0);
+                code.invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void);
+                code.return_();
+            });
+        });
+    }
+
+    private static byte[] stripMethod(byte[] classBytes, String methodName, String methodDesc,
+                                      ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        boolean[] removed = { false };
+        byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof java.lang.classfile.MethodModel mm
+                && methodName.equals(mm.methodName().stringValue())
+                && (methodDesc == null || methodDesc.equals(mm.methodType().stringValue()))) {
+                removed[0] = true;
+                return;
+            }
+            cb.with(ce);
+        });
+        check(removed[0], "stripMethod removed " + methodName + (methodDesc != null ? methodDesc : ""));
+        return out;
+    }
+
+    private static boolean classInvokes(byte[] classBytes, String ownerInternal, String methodName) {
+        ClassModel model = ClassFile.of().parse(classBytes);
+        for (java.lang.classfile.MethodModel mm : model.methods()) {
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                    && ownerInternal.equals(inv.owner().asInternalName())
+                    && methodName.equals(inv.name().stringValue())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static final class ResourceOnlyLoader extends ClassLoader {
+        private final Set<String> resources;
+        private final java.net.URL dummyUrl;
+        int loadAttempts;
+
+        ResourceOnlyLoader(Set<String> resources) throws Exception {
+            super(null);
+            this.resources = Set.copyOf(resources);
+            this.dummyUrl = java.net.URI.create("file:///marrow-synthetic.class").toURL();
+        }
+
+        Class<?> defineSynthetic(String binaryName, byte[] bytes) {
+            return defineClass(binaryName, bytes, 0, bytes.length);
+        }
+
+        @Override
+        protected java.net.URL findResource(String name) {
+            return resources.contains(name) ? dummyUrl : null;
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (!name.startsWith("java.")) {
+                loadAttempts++;
+            }
+            return super.loadClass(name, resolve);
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            loadAttempts++;
+            throw new ClassNotFoundException(name);
+        }
+    }
+
+    private static void testMc264ClassTransformerSynthetic() throws Exception {
+        // 0. Strict option parsing defaults to true; only "false" (any case) and "0" disable it.
+        check(HostCoreAgent.boolOptionDefaultTrue(null), "boolOptionDefaultTrue(null)");
+        check(HostCoreAgent.boolOptionDefaultTrue("true"), "boolOptionDefaultTrue(true)");
+        check(HostCoreAgent.boolOptionDefaultTrue("1"), "boolOptionDefaultTrue(1)");
+        check(!HostCoreAgent.boolOptionDefaultTrue("false"), "boolOptionDefaultTrue(false)");
+        check(!HostCoreAgent.boolOptionDefaultTrue("FALSE"), "boolOptionDefaultTrue(FALSE)");
+        check(!HostCoreAgent.boolOptionDefaultTrue("0"), "boolOptionDefaultTrue(0)");
+
+        // Standalone callers without Boot.install must not crash when calling requireMc264HooksHealthy.
+        HostCoreAgent.Boot.shutdown();
+        check(HostCoreAgent.Boot.activeMc264Transformer() == null, "no active Mc264ClassTransformer after shutdown");
+        HostCoreAgent.Boot.requireMc264HooksHealthy(Mc264HooksTest.class.getClassLoader());
+
+        java.io.PrintStream origErr = System.err;
+
+        // 1. Isolation across 4 patch sets: optional Terrain failure keeps Core + Accel and still runs Scene.
+        {
+            String cls = "fake/mc/LevelRenderer";
+            HostDiagRing diag = new HostDiagRing(64, 5_000L);
+            List<HostCoreAgent.Mc264ClassTransformer.PatchSet> sets = List.of(
+                new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    HostCoreAgent.Mc264ClassTransformer.PATCH_SET_CORE, true, Set.of(cls),
+                    (n, b, r) -> appendMarkerByte(b, (byte) 1)),
+                new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    HostCoreAgent.Mc264ClassTransformer.PATCH_SET_RENDER_ACCEL, false, Set.of(cls),
+                    (n, b, r) -> appendMarkerByte(b, (byte) 2)),
+                new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    HostCoreAgent.Mc264ClassTransformer.PATCH_SET_TERRAIN, false, Set.of(cls),
+                    (n, b, r) -> { throw new IllegalStateException("missing terrain anchor"); }),
+                new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    HostCoreAgent.Mc264ClassTransformer.PATCH_SET_SCENE, false, Set.of(cls),
+                    (n, b, r) -> appendMarkerByte(b, (byte) 4))
+            );
+            HostCoreAgent.Mc264ClassTransformer tx =
+                new HostCoreAgent.Mc264ClassTransformer(false, true, diag, sets, 16);
+            java.io.ByteArrayOutputStream errBuf = new java.io.ByteArrayOutputStream();
+            byte[] out;
+            System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            try {
+                out = tx.transform(null, cls, null, null, new byte[] { 0 });
+                // Excluded prefixes, nulls, and untargeted classes are untouched.
+                check(tx.transform(null, null, null, null, new byte[] { 0 }) == null, "null className -> null");
+                check(tx.transform(null, cls, null, null, null) == null, "null buffer -> null");
+                check(tx.transform(null, "fake/mc/Other", null, null, new byte[] { 0 }) == null, "untargeted -> null");
+                for (String excl : List.of("java/lang/String", "javax/net/Foo", "sun/misc/Foo",
+                    "jdk/internal/Foo", "com/sun/Foo", "com/marrow/Foo")) {
+                    check(tx.transform(null, excl, null, null, new byte[] { 0 }) == null, "excluded " + excl);
+                }
+            } finally {
+                System.setErr(origErr);
+            }
+            check(java.util.Arrays.equals(new byte[] { 0, 1, 2, 4 }, out),
+                "optional Terrain failure preserved Core + Accel and still ran Scene");
+            check(tx.transformedCount() == 1L, "transformedCount == 1");
+            check(tx.failureCount() == 1L && tx.requiredFailureCount() == 0L, "only 1 optional failure counted");
+            check(tx.firstRequiredFailure() == null, "no required failure when only Terrain threw");
+            check(tx.firstFailure() != null
+                && HostCoreAgent.Mc264ClassTransformer.PATCH_SET_TERRAIN.equals(tx.firstFailure().patchSet())
+                && cls.equals(tx.firstFailure().className())
+                && !tx.firstFailure().required(),
+                "firstFailure names Mc264TerrainHooks and class");
+            check(tx.hasPatchSetFailure(HostCoreAgent.Mc264ClassTransformer.PATCH_SET_TERRAIN),
+                "hasPatchSetFailure(Terrain)");
+            check(!tx.hasPatchSetFailure(HostCoreAgent.Mc264ClassTransformer.PATCH_SET_CORE),
+                "!hasPatchSetFailure(Core)");
+            check(tx.failedPatchSets().equals(Set.of(HostCoreAgent.Mc264ClassTransformer.PATCH_SET_TERRAIN)),
+                "failedPatchSets contains only Terrain");
+            check(tx.patchedRequiredClasses().contains(cls), "Core still marked patched for " + cls);
+            String err = errBuf.toString(StandardCharsets.UTF_8);
+            check(err.contains("[Marrow ERROR] MC264_TRANSFORM_ERROR: [Mc264TerrainHooks] Failed transforming " + cls),
+                "stderr names patch set and class: " + err);
+            ResourceOnlyLoader loader = new ResourceOnlyLoader(Set.of(cls + ".class"));
+            tx.verifyHooksHealthy(loader, null);
+            check(loader.loadAttempts == 0, "verifyHooksHealthy did not load classes");
+        }
+
+        // 2. Required Core failure still lets later patch sets run on original bytes, and fails closed in strict mode.
+        {
+            String cls = "fake/mc/Minecraft";
+            HostDiagRing diag = new HostDiagRing(64, 5_000L);
+            List<HostCoreAgent.Mc264ClassTransformer.PatchSet> sets = List.of(
+                new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    HostCoreAgent.Mc264ClassTransformer.PATCH_SET_CORE, true, Set.of(cls),
+                    (n, b, r) -> { throw new IllegalArgumentException("Required hook did not match " + n + ".tick()V"); }),
+                new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    HostCoreAgent.Mc264ClassTransformer.PATCH_SET_RENDER_ACCEL, false, Set.of(cls),
+                    (n, b, r) -> appendMarkerByte(b, (byte) 9))
+            );
+            HostCoreAgent.Mc264ClassTransformer tx =
+                new HostCoreAgent.Mc264ClassTransformer(false, true, diag, sets, 16);
+            java.io.ByteArrayOutputStream errBuf = new java.io.ByteArrayOutputStream();
+            byte[] out;
+            System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            try {
+                out = tx.transform(null, cls, null, null, new byte[] { 7 });
+            } finally {
+                System.setErr(origErr);
+            }
+            check(java.util.Arrays.equals(new byte[] { 7, 9 }, out),
+                "later patch set ran against original bytes after Core threw");
+            check(!tx.patchedRequiredClasses().contains(cls), "failed Core class not marked patched");
+            check(tx.requiredFailureCount() == 1L && tx.firstRequiredFailure() != null, "required failure recorded");
+            ResourceOnlyLoader loader = new ResourceOnlyLoader(Set.of(cls + ".class"));
+            String thrownMsg = null;
+            try {
+                tx.verifyHooksHealthy(loader, null);
+            } catch (IllegalStateException expected) {
+                thrownMsg = expected.getMessage();
+            }
+            check(thrownMsg != null
+                && thrownMsg.contains("[Mc264Hooks]")
+                && thrownMsg.contains(cls)
+                && thrownMsg.contains("Required hook did not match")
+                && thrownMsg.contains("-Dmarrow.hooks.strict=false"),
+                "strict verifyHooksHealthy aborts with patch set, class, hook, and flag: " + thrownMsg);
+        }
+
+        // 3. Stderr echoes every distinct (patchSet, className) failure, deduplicates repeats, and enforces cap.
+        {
+            Set<String> targets = Set.of("fake/mc/A", "fake/mc/B", "fake/mc/C", "fake/mc/D");
+            HostDiagRing diag = new HostDiagRing(64, 0L);
+            List<HostCoreAgent.Mc264ClassTransformer.PatchSet> sets = List.of(
+                new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    "Core", true, targets,
+                    (n, b, r) -> { throw new IllegalArgumentException("bad core " + n); }),
+                new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    "Terrain", false, Set.of("fake/mc/A"),
+                    (n, b, r) -> { throw new IllegalStateException("bad terrain " + n); })
+            );
+            HostCoreAgent.Mc264ClassTransformer tx =
+                new HostCoreAgent.Mc264ClassTransformer(false, true, diag, sets, 3);
+            java.io.ByteArrayOutputStream errBuf = new java.io.ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            try {
+                // Distinct 1: (Core, A), Distinct 2: (Terrain, A)
+                tx.transform(null, "fake/mc/A", null, null, new byte[] { 1 });
+                // Repeat (Core, A) and (Terrain, A) even with dedupeWindowMs=0 -> must NOT re-echo.
+                tx.transform(null, "fake/mc/A", null, null, new byte[] { 1 });
+                // Distinct 3: (Core, B) -> echoed (hits cap 3).
+                tx.transform(null, "fake/mc/B", null, null, new byte[] { 1 });
+                // Distinct 4: (Core, C) -> suppressed + 1 cap notice.
+                tx.transform(null, "fake/mc/C", null, null, new byte[] { 1 });
+                // Distinct 5: (Core, D) -> suppressed, no second cap notice.
+                tx.transform(null, "fake/mc/D", null, null, new byte[] { 1 });
+            } finally {
+                System.setErr(origErr);
+            }
+            String err = errBuf.toString(StandardCharsets.UTF_8);
+            check(countSubstrings(err, "[Core] Failed transforming fake/mc/A:") == 1,
+                "(Core, A) echoed exactly once: " + err);
+            check(countSubstrings(err, "[Terrain] Failed transforming fake/mc/A:") == 1,
+                "(Terrain, A) echoed despite sharing class and code: " + err);
+            check(countSubstrings(err, "[Core] Failed transforming fake/mc/B:") == 1,
+                "(Core, B) echoed despite sharing code: " + err);
+            check(countSubstrings(err, "[Core] Failed transforming fake/mc/C:") == 0,
+                "(Core, C) suppressed past stderr cap: " + err);
+            check(countSubstrings(err, "[Core] Failed transforming fake/mc/D:") == 0,
+                "(Core, D) suppressed past stderr cap: " + err);
+            check(countSubstrings(err, "Suppressing further MC264_TRANSFORM_ERROR stderr lines after 3") == 1,
+                "cap notice echoed exactly once: " + err);
+            check(countSubstrings(err, "[Marrow ERROR] MC264_TRANSFORM_ERROR:") == 4,
+                "total stderr lines bounded to 3 + 1 notice: " + err);
+            check(tx.failureCount() == 7L, "all 7 failure attempts counted, got " + tx.failureCount());
+            check(tx.failures().size() == 5, "all 5 distinct failures retained");
+            check(diag.snapshot().stream().anyMatch(e -> e.message().contains("fake/mc/D")),
+                "suppressed stderr failure is still recorded in HostDiagRing");
+        }
+
+        // 4. Optional failures beyond MAX_RECORDED_FAILURES cannot crowd out requiredFailures().
+        {
+            int cap = HostCoreAgent.Mc264ClassTransformer.MAX_RECORDED_FAILURES;
+            Set<String> optTargets = new java.util.LinkedHashSet<>();
+            for (int i = 0; i < cap + 5; i++) {
+                optTargets.add("fake/opt/C" + i);
+            }
+            String reqCls = "fake/req/Critical";
+            HostDiagRing diag = new HostDiagRing(32, 5_000L);
+            List<HostCoreAgent.Mc264ClassTransformer.PatchSet> sets = List.of(
+                new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    "Opt", false, optTargets, (n, b, r) -> { throw new IllegalStateException("opt fail"); }),
+                new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    "Core", true, Set.of(reqCls), (n, b, r) -> { throw new IllegalArgumentException("req fail"); })
+            );
+            HostCoreAgent.Mc264ClassTransformer tx =
+                new HostCoreAgent.Mc264ClassTransformer(false, true, diag, sets, 0);
+            java.io.ByteArrayOutputStream errBuf = new java.io.ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            try {
+                for (String c : optTargets) {
+                    tx.transform(null, c, null, null, new byte[] { 1 });
+                }
+                tx.transform(null, reqCls, null, null, new byte[] { 1 });
+            } finally {
+                System.setErr(origErr);
+            }
+            check(tx.failures().size() == cap, "failures() bounded at MAX_RECORDED_FAILURES");
+            check(tx.requiredFailures().size() == 1 && reqCls.equals(tx.requiredFailures().get(0).className()),
+                "requiredFailures() not crowded out by optional failures");
+        }
+
+        // 5. Missing target classes, lazy-loaded classes, optional missing warnings, and unpatched loaded classes.
+        {
+            String lazyCls = "fake/mc/LazyScreen";
+            String missingReq = "fake/mc/RenamedCore";
+            String missingOpt = "fake/mc/RenamedOpt";
+            String loadedUnpatched = "fake/mc/LoadedEarly";
+            String loadedPatched = "fake/mc/LoadedPatched";
+            String loadedFailed = "fake/mc/LoadedFailed";
+
+            // 5a. Lazy-loaded required class + missing optional class -> passes strict with 0 class loads, warns once.
+            HostDiagRing diagOpt = new HostDiagRing(64, 5_000L);
+            HostCoreAgent.Mc264ClassTransformer txOpt = new HostCoreAgent.Mc264ClassTransformer(
+                false, true, diagOpt,
+                List.of(
+                    new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                        "Core", true, Set.of(lazyCls), (n, b, r) -> b),
+                    new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                        "Scene", false, Set.of(missingOpt), (n, b, r) -> b)
+                ),
+                16
+            );
+            ResourceOnlyLoader lazyLoader = new ResourceOnlyLoader(Set.of(lazyCls + ".class"));
+            java.io.ByteArrayOutputStream optErr = new java.io.ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(optErr, true, StandardCharsets.UTF_8));
+            try {
+                txOpt.verifyHooksHealthy(lazyLoader, fakeLoadedClassesInstrumentation());
+                txOpt.verifyHooksHealthy(lazyLoader, fakeLoadedClassesInstrumentation());
+            } finally {
+                System.setErr(origErr);
+            }
+            check(lazyLoader.loadAttempts == 0, "lazy-loaded target check did not load any class");
+            long optWarns = diagOpt.snapshot().stream()
+                .filter(e -> HostCoreAgent.Mc264ClassTransformer.DIAG_MISSING_OPTIONAL_TARGET.equals(e.code()))
+                .count();
+            check(optWarns == 1L, "missing optional target warned once, got " + optWarns);
+
+            // 5b. Missing required class fails closed in strict mode and names the class.
+            HostDiagRing diagMiss = new HostDiagRing(64, 5_000L);
+            HostCoreAgent.Mc264ClassTransformer txMiss = new HostCoreAgent.Mc264ClassTransformer(
+                false, true, diagMiss,
+                List.of(new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    "Core", true, Set.of(lazyCls, missingReq), (n, b, r) -> b)),
+                16
+            );
+            java.io.ByteArrayOutputStream missErr = new java.io.ByteArrayOutputStream();
+            String missMsg = null;
+            System.setErr(new java.io.PrintStream(missErr, true, StandardCharsets.UTF_8));
+            try {
+                txMiss.verifyHooksHealthy(lazyLoader, null);
+            } catch (IllegalStateException expected) {
+                missMsg = expected.getMessage();
+            } finally {
+                System.setErr(origErr);
+            }
+            check(missMsg != null && missMsg.contains(missingReq) && !missMsg.contains(lazyCls),
+                "missing required target error names only missing class: " + missMsg);
+            check(missErr.toString(StandardCharsets.UTF_8).contains("[Marrow ERROR] MC264_MISSING_TARGET:"),
+                "MC264_MISSING_TARGET printed to stderr");
+            check(lazyLoader.loadAttempts == 0, "missing check did not load any class");
+
+            // 5c. Already-loaded unpatched class (same loader vs other loader vs patched vs failed).
+            ResourceOnlyLoader gameLoader = new ResourceOnlyLoader(Set.of(
+                loadedUnpatched + ".class", loadedPatched + ".class", loadedFailed + ".class", lazyCls + ".class"));
+            ResourceOnlyLoader otherLoader = new ResourceOnlyLoader(Set.of(loadedUnpatched + ".class"));
+            Class<?> cEarly = gameLoader.defineSynthetic(loadedUnpatched.replace('/', '.'), buildEmptyClass(loadedUnpatched));
+            Class<?> cPatched = gameLoader.defineSynthetic(loadedPatched.replace('/', '.'), buildEmptyClass(loadedPatched));
+            Class<?> cFailed = gameLoader.defineSynthetic(loadedFailed.replace('/', '.'), buildEmptyClass(loadedFailed));
+            Class<?> cOther = otherLoader.defineSynthetic(loadedUnpatched.replace('/', '.'), buildEmptyClass(loadedUnpatched));
+
+            HostDiagRing diagUnp = new HostDiagRing(64, 5_000L);
+            HostCoreAgent.Mc264ClassTransformer txUnp = new HostCoreAgent.Mc264ClassTransformer(
+                false, true, diagUnp,
+                List.of(new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    "Core", true, Set.of(loadedUnpatched, loadedPatched, loadedFailed, lazyCls),
+                    (n, b, r) -> {
+                        if (loadedFailed.equals(n)) {
+                            throw new IllegalArgumentException("hook mismatch");
+                        }
+                        return appendMarkerByte(b, (byte) 1);
+                    })),
+                16
+            );
+            // Other loader's copy must NOT flag gameLoader.
+            check(txUnp.findUnpatchedLoadedRequiredTargets(gameLoader, fakeLoadedClassesInstrumentation(cOther)).isEmpty(),
+                "class loaded in unrelated ClassLoader is ignored");
+            java.io.ByteArrayOutputStream unpErr = new java.io.ByteArrayOutputStream();
+            String unpMsg = null;
+            System.setErr(new java.io.PrintStream(unpErr, true, StandardCharsets.UTF_8));
+            try {
+                txUnp.transform(gameLoader, loadedPatched, null, null, new byte[] { 0 });
+                txUnp.transform(gameLoader, loadedFailed, null, null, new byte[] { 0 });
+                List<String> unp = txUnp.findUnpatchedLoadedRequiredTargets(
+                    gameLoader, fakeLoadedClassesInstrumentation(cEarly, cPatched, cFailed, cOther));
+                check(unp.equals(List.of(loadedUnpatched)),
+                    "only unpatched non-failed class from gameLoader reported, got " + unp);
+                txUnp.verifyHooksHealthy(gameLoader, fakeLoadedClassesInstrumentation(cEarly, cPatched, cFailed, cOther));
+            } catch (IllegalStateException expected) {
+                unpMsg = expected.getMessage();
+            } finally {
+                System.setErr(origErr);
+            }
+            check(unpMsg != null && unpMsg.contains(loadedUnpatched) && unpMsg.contains(loadedFailed)
+                && !unpMsg.contains(loadedPatched) && !unpMsg.contains(lazyCls),
+                "strict message reports failed and unpatched classes only: " + unpMsg);
+            String unpErrText = unpErr.toString(StandardCharsets.UTF_8);
+            check(unpErrText.contains("[Marrow ERROR] MC264_UNPATCHED_TARGET:")
+                && !unpErrText.contains("loaded without being patched: " + loadedFailed),
+                "MC264_UNPATCHED_TARGET does not double-report failed class: " + unpErrText);
+
+            // 5d. strict=false still logs each problem once across repeated checkpoints without throwing.
+            HostDiagRing diagLoose = new HostDiagRing(64, 0L);
+            HostCoreAgent.Mc264ClassTransformer txLoose = new HostCoreAgent.Mc264ClassTransformer(
+                false, false, diagLoose,
+                List.of(new HostCoreAgent.Mc264ClassTransformer.PatchSet(
+                    "Core", true, Set.of(loadedUnpatched, loadedFailed, missingReq),
+                    (n, b, r) -> { throw new IllegalArgumentException("loose mismatch"); })),
+                16
+            );
+            java.io.ByteArrayOutputStream looseErr = new java.io.ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(looseErr, true, StandardCharsets.UTF_8));
+            try {
+                txLoose.transform(gameLoader, loadedFailed, null, null, new byte[] { 0 });
+                txLoose.verifyHooksHealthy(gameLoader, fakeLoadedClassesInstrumentation(cEarly));
+                txLoose.verifyHooksHealthy(gameLoader, fakeLoadedClassesInstrumentation(cEarly));
+            } finally {
+                System.setErr(origErr);
+            }
+            String lt = looseErr.toString(StandardCharsets.UTF_8);
+            check(countSubstrings(lt, "[Marrow ERROR] MC264_TRANSFORM_ERROR:") == 1,
+                "strict=false still echoes transform error once: " + lt);
+            check(countSubstrings(lt, "[Marrow ERROR] MC264_MISSING_TARGET:") == 1,
+                "strict=false still echoes missing target once: " + lt);
+            check(countSubstrings(lt, "[Marrow ERROR] MC264_UNPATCHED_TARGET:") == 1,
+                "strict=false still echoes unpatched target once: " + lt);
+        }
+
+        // 6. Mc264Hooks.patchPackRepositoryInit fails loudly on truncated/mismatched bytes and stays idempotent.
+        {
+            ClassHierarchyResolver offline = ClassFileHooker.offlineResolver(null);
+            boolean truncThrew = false;
+            try {
+                Mc264Hooks.patchPackRepositoryInit(new byte[8], Mc264Hooks.DESC_PACK_REPO_INIT, HostAbi.MC_26_4_1, offline);
+            } catch (IllegalArgumentException expected) {
+                truncThrew = true;
+            }
+            check(truncThrew, "patchPackRepositoryInit rejects truncated classfile");
+
+            byte[] wrongCtor = buildEmptyClass(Mc264Hooks.CLS_PACK_REPOSITORY);
+            boolean mismatchThrew = false;
+            try {
+                Mc264Hooks.patchPackRepositoryInit(wrongCtor, Mc264Hooks.DESC_PACK_REPO_INIT, HostAbi.MC_26_4_1, offline);
+            } catch (IllegalArgumentException expected) {
+                mismatchThrew = expected.getMessage().contains("Required hook did not match");
+            }
+            check(mismatchThrew, "patchPackRepositoryInit throws when required <init> is missing");
+
+            byte[] goodCtor = ClassFile.of().build(ClassDesc.ofInternalName(Mc264Hooks.CLS_PACK_REPOSITORY), cb -> {
+                cb.withFlags(ClassFile.ACC_PUBLIC);
+                cb.withMethodBody(
+                    ConstantDescs.INIT_NAME,
+                    MethodTypeDesc.ofDescriptor(Mc264Hooks.DESC_PACK_REPO_INIT),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void);
+                        code.return_();
+                    }
+                );
+            });
+            byte[] patched = Mc264Hooks.patchPackRepositoryInit(
+                goodCtor, Mc264Hooks.DESC_PACK_REPO_INIT, HostAbi.MC_26_4_1, offline);
+            check(patched != null && classInvokes(patched, Mc264Hooks.BRIDGE, "wrapPackSources"),
+                "patchPackRepositoryInit patches matching <init>");
+            check(Mc264Hooks.patchPackRepositoryInit(
+                patched, Mc264Hooks.DESC_PACK_REPO_INIT, HostAbi.MC_26_4_1, offline) == null,
+                "patchPackRepositoryInit remains idempotent on already-patched class");
+        }
+    }
+
+    private static void testMc264ClassTransformerRealJar(Path jarPath) throws Exception {
+        if (jarPath == null) {
+            return;
+        }
+        java.io.PrintStream origErr = System.err;
+        int[] findClassCalls = { 0 };
+        try (java.net.URLClassLoader jarLoader = new java.net.URLClassLoader(
+                 new java.net.URL[] { jarPath.toUri().toURL() }, null) {
+                 @Override
+                 protected Class<?> findClass(String name) throws ClassNotFoundException {
+                     findClassCalls[0]++;
+                     return super.findClass(name);
+                 }
+             };
+             JarFile jar = new JarFile(jarPath.toFile())) {
+            ClassHierarchyResolver resolver = ClassFileHooker.offlineResolver(ClassFileHooker.resolverForJar(jar));
+
+            // 1. All client required + optional target classes exist in real 26.4.1 client.jar without loading any class.
+            HostDiagRing cliDiag = new HostDiagRing(128, 5_000L);
+            HostCoreAgent.Mc264ClassTransformer cliTx =
+                new HostCoreAgent.Mc264ClassTransformer(false, true, true, true, cliDiag);
+            cliTx.verifyHooksHealthy(jarLoader, null);
+            check(findClassCalls[0] == 0, "real 26.4.1 client verifyHooksHealthy loaded 0 classes");
+            check(cliDiag.snapshot().stream().noneMatch(e ->
+                    HostCoreAgent.Mc264ClassTransformer.DIAG_MISSING_TARGET.equals(e.code())
+                        || HostCoreAgent.Mc264ClassTransformer.DIAG_MISSING_OPTIONAL_TARGET.equals(e.code())),
+                "real 26.4.1 client has 0 missing required or optional target classes");
+
+            // 2. Dedicated-server transformer passes when all client-only resources are absent.
+            ClassLoader serverOnlyLoader = new ClassLoader(null) {
+                @Override
+                protected java.net.URL findResource(String name) {
+                    if (name.startsWith("net/minecraft/client/")
+                        || name.startsWith("com/mojang/blaze3d/")
+                        || name.startsWith("com/mojang/renderpearl/")) {
+                        return null;
+                    }
+                    return jarLoader.getResource(name);
+                }
+            };
+            HostDiagRing srvDiag = new HostDiagRing(128, 5_000L);
+            HostCoreAgent.Mc264ClassTransformer srvTx =
+                new HostCoreAgent.Mc264ClassTransformer(true, false, false, true, srvDiag);
+            srvTx.verifyHooksHealthy(serverOnlyLoader, null);
+            check(srvTx.findMissingRequiredTargets(serverOnlyLoader).isEmpty(),
+                "dedicated-server transformer ignores client-only classes");
+            check(findClassCalls[0] == 0, "real 26.4.1 server verifyHooksHealthy loaded 0 classes");
+
+            // 3. Hiding LevelRenderer.class simulates a renamed/removed class and fails closed on client.
+            ClassLoader missingLrLoader = new ClassLoader(null) {
+                @Override
+                protected java.net.URL findResource(String name) {
+                    if ((Mc264Hooks.CLS_LEVEL_RENDERER + ".class").equals(name)) {
+                        return null;
+                    }
+                    return jarLoader.getResource(name);
+                }
+            };
+            HostDiagRing missDiag = new HostDiagRing(128, 5_000L);
+            HostCoreAgent.Mc264ClassTransformer missTx =
+                new HostCoreAgent.Mc264ClassTransformer(false, true, true, true, missDiag);
+            java.io.ByteArrayOutputStream missErr = new java.io.ByteArrayOutputStream();
+            String missMsg = null;
+            System.setErr(new java.io.PrintStream(missErr, true, StandardCharsets.UTF_8));
+            try {
+                missTx.verifyHooksHealthy(missingLrLoader, null);
+            } catch (IllegalStateException expected) {
+                missMsg = expected.getMessage();
+            } finally {
+                System.setErr(origErr);
+            }
+            check(missMsg != null && missMsg.contains(Mc264Hooks.CLS_LEVEL_RENDERER),
+                "renamed/removed LevelRenderer aborts client startup: " + missMsg);
+            check(missErr.toString(StandardCharsets.UTF_8).contains(Mc264Hooks.CLS_LEVEL_RENDERER),
+                "renamed/removed LevelRenderer printed to stderr");
+
+            // 4. Real 26.4.1 LevelRenderer: unmodified passes all patch sets cleanly.
+            byte[] rawLr;
+            try (InputStream in = jar.getInputStream(jar.getJarEntry(Mc264Hooks.CLS_LEVEL_RENDERER + ".class"))) {
+                rawLr = in.readAllBytes();
+            }
+            byte[] fullLr = cliTx.transform(jarLoader, Mc264Hooks.CLS_LEVEL_RENDERER, null, null, rawLr);
+            check(fullLr != null && cliTx.failureCount() == 0L,
+                "real 26.4.1 LevelRenderer passes full Mc264ClassTransformer with 0 failures");
+            Set<String> lrBaseline = new java.util.HashSet<>();
+            for (VerifyError e : ClassFileHooker.verify(rawLr, resolver)) {
+                lrBaseline.add(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*"));
+            }
+            List<VerifyError> lrErrs = ClassFileHooker.verify(fullLr, resolver).stream()
+                .filter(e -> !lrBaseline.contains(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*")))
+                .toList();
+            check(lrErrs.isEmpty(), "real 26.4.1 LevelRenderer full transform verifies cleanly: " + lrErrs);
+
+            // 5. Real 26.4.1 LevelRenderer missing Mc264TerrainHooks anchor keeps Mc264Hooks intact.
+            byte[] strippedLr = stripMethod(rawLr, "prepareChunkRendersIndirect", null, resolver);
+            HostDiagRing isoDiag = new HostDiagRing(128, 5_000L);
+            HostCoreAgent.Mc264ClassTransformer isoTx =
+                new HostCoreAgent.Mc264ClassTransformer(false, true, true, true, isoDiag);
+            java.io.ByteArrayOutputStream isoErr = new java.io.ByteArrayOutputStream();
+            byte[] isoLr;
+            System.setErr(new java.io.PrintStream(isoErr, true, StandardCharsets.UTF_8));
+            try {
+                isoLr = isoTx.transform(jarLoader, Mc264Hooks.CLS_LEVEL_RENDERER, null, null, strippedLr);
+            } finally {
+                System.setErr(origErr);
+            }
+            check(isoLr != null, "LevelRenderer still returns patched bytecode when Mc264TerrainHooks throws");
+            check(classInvokes(isoLr, Mc264Hooks.ADAPTER, "shouldSuppressBlockOutline"),
+                "LevelRenderer keeps Mc264Hooks.shouldSuppressBlockOutline after Mc264TerrainHooks failure");
+            check(classInvokes(isoLr, Mc264Hooks.ADAPTER, "onBloodstreamMainPass"),
+                "LevelRenderer keeps Mc264Hooks.onBloodstreamMainPass after Mc264TerrainHooks failure");
+            check(isoTx.hasPatchSetFailure(HostCoreAgent.Mc264ClassTransformer.PATCH_SET_TERRAIN),
+                "Mc264TerrainHooks failure recorded for stripped LevelRenderer");
+            check(!isoTx.hasPatchSetFailure(HostCoreAgent.Mc264ClassTransformer.PATCH_SET_CORE),
+                "Mc264Hooks succeeded on stripped LevelRenderer");
+            check(!isoTx.hasPatchSetFailure(HostCoreAgent.Mc264ClassTransformer.PATCH_SET_RENDER_ACCEL),
+                "Mc264RenderAccelHooks succeeded on stripped LevelRenderer");
+            check(isoTx.firstRequiredFailure() == null, "no required failure on stripped LevelRenderer");
+            check(isoErr.toString(StandardCharsets.UTF_8).contains(
+                    "[Marrow ERROR] MC264_TRANSFORM_ERROR: [Mc264TerrainHooks] Failed transforming "
+                        + Mc264Hooks.CLS_LEVEL_RENDERER + ":"),
+                "stderr prints Mc264TerrainHooks LevelRenderer failure");
+            isoTx.verifyHooksHealthy(jarLoader, null);
+
+            // 6. Real 26.4.1 PackRepository missing required <init> records required failure and aborts startup.
+            byte[] rawPr;
+            try (InputStream in = jar.getInputStream(jar.getJarEntry(Mc264Hooks.CLS_PACK_REPOSITORY + ".class"))) {
+                rawPr = in.readAllBytes();
+            }
+            byte[] strippedPr = stripMethod(rawPr, "<init>", Mc264Hooks.DESC_PACK_REPO_INIT, resolver);
+            HostDiagRing prDiag = new HostDiagRing(128, 5_000L);
+            HostCoreAgent.Mc264ClassTransformer prTx =
+                new HostCoreAgent.Mc264ClassTransformer(true, false, false, true, prDiag);
+            java.io.ByteArrayOutputStream prErr = new java.io.ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(prErr, true, StandardCharsets.UTF_8));
+            try {
+                check(prTx.transform(jarLoader, Mc264Hooks.CLS_PACK_REPOSITORY, null, null, strippedPr) == null,
+                    "stripped PackRepository returns null");
+            } finally {
+                System.setErr(origErr);
+            }
+            check(prTx.firstRequiredFailure() != null
+                && Mc264Hooks.CLS_PACK_REPOSITORY.equals(prTx.firstRequiredFailure().className()),
+                "stripped PackRepository records required failure");
+            checkThrowsIse(() -> prTx.verifyHooksHealthy(serverOnlyLoader, null),
+                "stripped PackRepository fails closed in strict mode");
+        }
+    }
+
     private static int testHeadlessSdl3RealJar(Path mcJar) throws Exception {
         Path sdlJarPath = findJarByName("MARROW_LWJGL_SDL_JAR", "lwjgl-sdl", mcJar);
         if (sdlJarPath == null) {
@@ -5860,6 +6499,7 @@ public final class Mc264HooksTest {
             "PackRepository without the expected constructor must not load unpatched in silence");
         testVersionPolicy();
         testHeadlessSdl3Synthetic();
+        testMc264ClassTransformerSynthetic();
         testNonSaveableMountHooksSynthetic();
         Path tmpGame = Files.createTempDirectory("marrow-mc264-test-");
         HostCoreRuntime rt = new HostCoreRuntime(new FfmNativeBackend(), tmpGame, HostAbi.MC_26_4_1, true, false, false);
@@ -6829,12 +7469,50 @@ public final class Mc264HooksTest {
             check(sawDeferredApply && sawDeferredSetBlockState && sawDeferredBoundsCheck,
                 "applyDeferredWritesToChunk checks isInValidBounds and writes via LevelChunk.setBlockState");
             check(sawApplyBoundsCheck, "applyServerBlockWrite checks isInValidBounds during HOOK_CHUNK_GEN");
+            // Startup lifecycle checkpoints must invoke verifyMc264Hooks -> Boot.requireMc264HooksHealthy.
+            Set<String> hookCheckpoints = Set.of(
+                "onBootstrapStreamsWrapped",
+                "onBeforeRegistryFreeze",
+                "onBeforeWindowCreate",
+                "onClientInit",
+                "onBeforeServerLoadLevel",
+                "onServerLoadLevel"
+            );
+            Set<String> wiredCheckpoints = new java.util.HashSet<>();
+            boolean helperCallsBoot = false;
+            for (java.lang.classfile.MethodModel mm : am.methods()) {
+                if (mm.code().isEmpty()) {
+                    continue;
+                }
+                String mn = mm.methodName().stringValue();
+                if (hookCheckpoints.contains(mn)) {
+                    for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                        if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                            && Mc264Hooks.ADAPTER.equals(inv.owner().asInternalName())
+                            && "verifyMc264Hooks".equals(inv.name().stringValue())) {
+                            wiredCheckpoints.add(mn);
+                        }
+                    }
+                } else if ("verifyMc264Hooks".equals(mn)) {
+                    for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                        if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                            && "com/marrow/hostcore/HostCoreAgent$Boot".equals(inv.owner().asInternalName())
+                            && "requireMc264HooksHealthy".equals(inv.name().stringValue())) {
+                            helperCallsBoot = true;
+                        }
+                    }
+                }
+            }
+            check(wiredCheckpoints.equals(hookCheckpoints),
+                "Mc264Adapter startup checkpoints call verifyMc264Hooks: " + wiredCheckpoints);
+            check(helperCallsBoot, "Mc264Adapter.verifyMc264Hooks delegates to Boot.requireMc264HooksHealthy");
             testRenderpearlWorldBridgeSamplers(adapterClass.resolveSibling("RenderpearlWorldBridge.class"));
             testMetalPrimitiveTopology(
                 adapterClass.resolveSibling("metal").resolve("MetalBackend$MetalDeviceBackend.class"));
         }
         testPendingBakeQueue();
         testHostWiringMatchesSchema(adapterClass);
+        testMc264ClassTransformerRealJar(jarPath);
         int sdlVerified = testHeadlessSdl3RealJar(jarPath);
         System.out.println("[Mc264HooksTest] PASS (" + checks + " checks, real264ClassesVerified=" + verified + ", realSdlClassesVerified=" + sdlVerified + ")");
     }
