@@ -880,6 +880,9 @@ public final class Mc264PlayerOps {
         if (subOp == PlayerOpsCodec.SUB_ENTITY_SET_PICK_ITEM) {
             return Mc264EntityCombat.handleEntitySetPickItem(srv, adapter, payload, offset, length);
         }
+        if (subOp == PlayerOpsCodec.SUB_ENTITY_SET_INVULN_TIME) {
+            return Mc264Projectiles.handleSetInvulnTime(srv, adapter, payload, offset, length);
+        }
         ServerPlayer sp = findPlayerByMcId(srv, mcId);
         if (sp == null) {
             // Player disconnected between hook emission and drain; treat as consumed.
@@ -888,6 +891,11 @@ public final class Mc264PlayerOps {
         return switch (subOp) {
             case PlayerOpsCodec.SUB_SET_ITEM_COOLDOWN ->
                 Mc264WorldOps.handleSetItemCooldown(adapter, sp, payload, offset, length);
+            case PlayerOpsCodec.SUB_PLAYER_RESET_ATTACK_STRENGTH -> {
+                if (length != 8) yield false;
+                sp.resetAttackStrengthTicker();
+                yield true;
+            }
             case PlayerOpsCodec.SUB_ADD_EXHAUSTION -> {
                 if (length != 12) {
                     yield false;

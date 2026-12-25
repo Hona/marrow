@@ -139,3 +139,58 @@ test "mext_game_events_and_spawn_eggs_roundtrip_and_merge" {
     }
     assert vch.game_event_count() == 2u32 && vch.spawn_egg_count() == 1u32
 }
+
+test "MEXT MPRJ, MIT2, MIAM and MENB arrow/thrown_weapon/fused_thrown round-trip and merge" {
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    let ed: EntityDef = EntityDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        width: 0.5f32, height: 0.5f32, eye_height: 0.25f32,
+        max_hp: 1.0f32, move_speed: 0.0f32, attack_dmg: 0.0f32, armor: 0.0f32,
+        tracking_range: 4u16, update_interval: 10u8, spawn_group: SPAWN_MISC,
+        flags: ENT_SUMMONABLE | ENT_SAVEABLE, model_id: 0u32,
+    }
+    b1.add_entity("sw", "iron_arrow", ed)
+    b1.add_entity("sw", "boomerang", ed)
+    b1.add_entity("sw", "dynamite", ed)
+    assert b1.set_entity_arrow("sw", "iron_arrow", id_hash("sw", "iron_arrow"), 2.5f32, 0u64, "sw:textures/entity/iron_arrow.png", 0.8f32, 0u8)
+    assert b1.set_entity_thrown_weapon("sw", "boomerang", id_hash("sw", "boomerang"), 5.0f32, 0u64, PROJ_RENDER_SPIN_YAW_FLAT, 1.2f32, 0.9f32, 45.0f32, ENT_BASE_FLAG_TICK_HOOK | ENT_BASE_FLAG_NO_DESPAWN)
+    assert b1.set_entity_fused_thrown("sw", "dynamite", id_hash("sw", "dynamite"), 60u16, 0.45f32, 0.04f32, 0u64, 0u8)
+
+    let sp: ItemExt2Spec = item_ext2_empty()
+    sp.item_base = ITEM_BASE_BOW
+    sp.proj_range = 20u16
+    sp.draw_ticks = 25u16
+    sp.ref_id = "minecraft:arrows"
+    sp.extra_enchants = "minecraft:loyalty"
+    sp.velocity_mult = 1.25f32
+    b1.set_item_ext2("sw", "longbow", sp)
+    b1.add_item_attribute_modifier("sw", "pike", "minecraft:entity_interaction_range", "sw:reach", 2.0f64, ITEM_ATTR_OP_ADD_VALUE, SLOT_GROUP_MAINHAND)
+    b1.add_item_attribute_modifier("sw", "pike", "minecraft:sweeping_damage_ratio", "sw:sweep", 0.5f64, ITEM_ATTR_OP_ADD_VALUE, SLOT_GROUP_MAINHAND)
+
+    let .Ok(r1) = b1.finish_checked() else { assert false; return }
+    let .Ok(v1) = ContentPackView.open(r1.view_of()) else { assert false; return }
+    assert v1.entity_base_count() == 3u32
+    assert v1.proj_extra_count() == 3u32
+    assert v1.item_ext2_count() == 1u32
+    assert v1.item_attr_mod_count() == 2u32
+    let .Some(ie) = v1.item_ext2_at(r1.view_of(), 0u32) else { assert false; return }
+    assert ie.item_base == ITEM_BASE_BOW && ie.proj_range == 20u16 && ie.draw_ticks == 25u16 && ie.velocity_mult == 1.25f32
+
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    let sp2: ItemExt2Spec = item_ext2_empty()
+    sp2.item_base = ITEM_BASE_ARROW
+    sp2.ref_id = "sw:iron_arrow"
+    sp2.armor_pierce_pct = 0.25f32
+    b2.set_item_ext2("sw", "iron_arrow", sp2)
+    let .Ok(r2) = b2.finish_checked() else { assert false; return }
+    let .Ok(rm) = merge_content_packs_strict([r1, r2]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(rm.view_of()) else { assert false; return }
+    assert vm.proj_extra_count() == 3u32 && vm.item_ext2_count() == 2u32 && vm.item_attr_mod_count() == 2u32
+
+    // Reject ITEM_BASE_ARROW with empty ref_id.
+    let bad: ContentPackBuilder = ContentPackBuilder.new()
+    let bsp: ItemExt2Spec = item_ext2_empty()
+    bsp.item_base = ITEM_BASE_ARROW
+    bad.set_item_ext2("sw", "bad_arrow", bsp)
+    assert bad.finish_checked() is .Err(.MalformedPacket)
+}

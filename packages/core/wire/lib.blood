@@ -1802,7 +1802,7 @@ pub const EXT_HOOK_DISPATCH_TAG: u64 = 1u64 << 62u64
 pub const EXT_HOOK_ID_MASK: u64 = 0xFFFF_FFFFu64
 
 /// Number of assigned extended hooks dispatched through `BMOD_OP_EXT_HOOK`.
-pub const EXT_HOOK_COUNT: u64 = 11u64
+pub const EXT_HOOK_COUNT: u64 = 12u64
 
 /// 1-based extended hook ID for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
@@ -1837,6 +1837,9 @@ pub const EXT_HOOK_ID_REDSTONE_WIRE: u32 = 10u32
 /// 1-based extended hook ID for server-side post-mitigation `.LivingDamaged` (`on_living_damaged`).
 pub const EXT_HOOK_ID_LIVING_DAMAGED: u32 = 11u32
 
+/// 1-based extended hook ID for server-side `.ProjectileEvent` (`on_projectile_event`).
+pub const EXT_HOOK_ID_PROJECTILE_EVENT: u32 = 12u32
+
 /// Extended hook subscription bit (`0`) for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = 1u64 << 0u64
 
@@ -1869,6 +1872,9 @@ pub const EXT_HOOK_REDSTONE_WIRE: u64 = 1u64 << 9u64
 
 /// Extended hook subscription bit (`10`) for server-side post-mitigation `.LivingDamaged` (`on_living_damaged`).
 pub const EXT_HOOK_LIVING_DAMAGED: u64 = 1u64 << 10u64
+
+/// Extended hook subscription bit (`11`) for server-side `.ProjectileEvent` (`on_projectile_event`).
+pub const EXT_HOOK_PROJECTILE_EVENT: u64 = 1u64 << 11u64
 
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = (1u64 << EXT_HOOK_COUNT) - 1u64
@@ -1951,6 +1957,15 @@ pub const LIVING_DAMAGED_VERSION: u16 = 1u16
 
 /// Fixed little-endian byte size of one `MLD1` payload (`<= HF_COMBAT_LOOT_MAILBOX_BYTES`).
 pub const LIVING_DAMAGED_BYTES: u64 = 72u64
+
+/// Little-endian FourCC magic (`"MPJ1"`) for `.ProjectileEvent` mailbox payloads.
+pub const PROJECTILE_EVENT_MAGIC: u32 = 0x314A_504Du32
+
+/// Wire format version for `MPJ1` `.ProjectileEvent` mailbox payloads.
+pub const PROJECTILE_EVENT_VERSION: u16 = 1u16
+
+/// Fixed little-endian byte size of one `MPJ1` payload (`<= HF_COMBAT_LOOT_MAILBOX_BYTES`).
+pub const PROJECTILE_EVENT_BYTES: u64 = 128u64
 
 /// Wire format version for `MCB1` client block-break prediction mailbox payloads.
 pub const CLIENT_BLOCK_BREAK_VERSION: u16 = 1u16

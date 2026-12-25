@@ -94,6 +94,12 @@ priv struct MextSpans {
     pub mgev: TableSpan
     pub has_mseg: bool
     pub mseg: TableSpan
+    pub has_mprj: bool
+    pub mprj: TableSpan
+    pub has_mit2: bool
+    pub mit2: TableSpan
+    pub has_miam: bool
+    pub miam: TableSpan
 }
 
 priv fn empty_mext_spans() -> MextSpans {
@@ -105,6 +111,12 @@ priv fn empty_mext_spans() -> MextSpans {
         mgev: empty_span()
         has_mseg: false
         mseg: empty_span()
+        has_mprj: false
+        mprj: empty_span()
+        has_mit2: false
+        mit2: empty_span()
+        has_miam: false
+        miam: empty_span()
     }
 }
 
@@ -328,6 +340,18 @@ priv fn append_mext_tables(
             if value is .Some(r) { recs.push(r) }
         },
     }
+    match append_mprj_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
+    match append_mit2_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
+    match append_miam_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
     if recs.len() == 0u64 {
         return .Ok(0u32)
     }
@@ -510,6 +534,24 @@ priv fn validate_mext_header(raw: [u8], layout: DirLayout) -> Result<MextSpans, 
                         spans.mseg = value
                     },
                 }
+            } else if tag == PROJ_EXTRA_MAGIC {
+                if e_ver.to_u32() != PROJ_EXTRA_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, PROJ_EXTRA_MAGIC, STRIDE_PROJ_EXTRA, PROJ_EXTRA_VERSION, PROJ_EXTRA_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_mprj = true; spans.mprj = value },
+                }
+            } else if tag == ITEM_EXT2_MAGIC {
+                if e_ver.to_u32() != ITEM_EXT2_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, ITEM_EXT2_MAGIC, STRIDE_ITEM_EXT2, ITEM_EXT2_VERSION, ITEM_EXT2_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_mit2 = true; spans.mit2 = value },
+                }
+            } else if tag == ITEM_ATTR_MOD_MAGIC {
+                if e_ver.to_u32() != ITEM_ATTR_MOD_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, ITEM_ATTR_MOD_MAGIC, STRIDE_ITEM_ATTR_MOD, ITEM_ATTR_MOD_VERSION, ITEM_ATTR_MOD_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_miam = true; spans.miam = value },
+                }
             } else if (e_flags & MEXT_ENTRY_FLAG_REQUIRED) != 0u16 {
                 return .Err(.BadVersion)
             }
@@ -580,7 +622,7 @@ priv fn validate_mext_body(raw: [u8], layout: DirLayout, spans: MextSpans) -> Re
             i += 1u64
         }
     }
-    .Ok(())
+    validate_mext_combat_body(raw, po, pl, spans)
 }
 
 /// Returns the number of custom `GameEvent` definitions in this view's `MEXT`/`MGEV` table.

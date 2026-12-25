@@ -54,7 +54,9 @@ public final class ItemExtras {
     public static final int FLAG_NO_BLOCK_TRANSFORM = 1 << 12;
     public static final int FLAG_UPRIGHT_SPEAR_HOLD = 1 << 13;
     public static final int FLAG_INDESTRUCTIBLE_AT_ONE = 1 << 14;
-    public static final int FLAGS_MASK = (1 << 15) - 1;
+    public static final int FLAG_CAN_SWEEP = 1 << 15;
+    public static final int FLAG_EXPLICIT_START_USE = 1 << 16;
+    public static final int FLAGS_MASK = (1 << 17) - 1;
 
     public static final int EFF_AMBIENT = 1 << 0;
     public static final int EFF_HIDE_PARTICLES = 1 << 1;

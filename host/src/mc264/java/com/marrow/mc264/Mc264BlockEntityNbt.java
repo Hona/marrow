@@ -66,6 +66,39 @@ public final class Mc264BlockEntityNbt {
     private record EnchantIndex(Registry<Enchantment> reg, IdentityHashMap<Enchantment, Long> byInstance) {}
 
     private static final ConcurrentHashMap<Long, EnchantFilter> ENCHANT_FILTERS = new ConcurrentHashMap<>();
+    private record ExtraEnchants(boolean primary, long[] sortedHashes) {
+        boolean contains(long h) { return Arrays.binarySearch(sortedHashes, h) >= 0; }
+    }
+    private static final ConcurrentHashMap<Long, ExtraEnchants> EXTRA_ENCHANTS = new ConcurrentHashMap<>();
+    private static volatile int extraEnchantCount;
+
+    static void resetExtraSupportedEnchants() {
+        EXTRA_ENCHANTS.clear();
+        extraEnchantCount = 0;
+    }
+
+    static void registerExtraSupportedEnchants(long itemHash, String csv, boolean primary) {
+        if (itemHash == 0L || csv == null || csv.isEmpty()) return;
+        String[] parts = csv.split(",");
+        long[] tmp = new long[parts.length];
+        int n = 0;
+        for (String p : parts) {
+            String s = p.trim();
+            if (!s.isEmpty()) {
+                tmp[n++] = com.marrow.hostcore.Xxh64.hash(s);
+            }
+        }
+        if (n == 0) return;
+        long[] sorted = Arrays.copyOf(tmp, n);
+        Arrays.sort(sorted);
+        EXTRA_ENCHANTS.put(Long.valueOf(itemHash), new ExtraEnchants(primary, sorted));
+        extraEnchantCount = EXTRA_ENCHANTS.size();
+    }
+
+    static boolean isExtraEnchantAllowedForTest(long itemHash, long enchHash, boolean requirePrimary) {
+        ExtraEnchants ee = EXTRA_ENCHANTS.get(Long.valueOf(itemHash));
+        return ee != null && (!requirePrimary || ee.primary()) && ee.contains(enchHash);
+    }
     private static volatile int enchantFilterCount;
     private static volatile EnchantIndex cachedEnchantIndex;
 
@@ -551,7 +584,8 @@ public final class Mc264BlockEntityNbt {
             return HostCallCodec.HC_ERR_BAD_ARG;
         }
         Item item = ad.resolveItemByHash(itemHash);
-        if (!(item instanceof MarrowItem) && !(item instanceof MarrowBlockItem)) {
+        if (!(item instanceof MarrowItem) && !(item instanceof MarrowBlockItem)
+            && !(item instanceof MarrowRangedItems.HashedMarrowItem)) {
             return replyBool(out, outCap, false);
         }
         if (flags == 0 || count == 0) {
@@ -592,6 +626,32 @@ public final class Mc264BlockEntityNbt {
         return shouldDenyEnchant(ench, stack, HostCallCodec.ENCH_DENY_SUPPORTED);
     }
 
+    /** {@code TAIL_FILTER_RETURN} on {@code Enchantment.isPrimaryItem(ItemStack)} for {@code MIT2} extra enchants. */
+    public static boolean filterAllowPrimaryEnchant(boolean orig, Enchantment ench, ItemStack stack) {
+        if (orig || extraEnchantCount == 0) return orig;
+        return isExtraEnchantAllowed(ench, stack, true) && !shouldDenyEnchant(ench, stack, HostCallCodec.ENCH_DENY_PRIMARY);
+    }
+
+    /** {@code TAIL_FILTER_RETURN} on {@code Enchantment.isSupportedItem} and {@code canEnchant} for {@code MIT2} extra enchants. */
+    public static boolean filterAllowSupportedEnchant(boolean orig, Enchantment ench, ItemStack stack) {
+        if (orig || extraEnchantCount == 0) return orig;
+        return isExtraEnchantAllowed(ench, stack, false) && !shouldDenyEnchant(ench, stack, HostCallCodec.ENCH_DENY_SUPPORTED);
+    }
+
+    private static boolean isExtraEnchantAllowed(Enchantment ench, ItemStack stack, boolean requirePrimary) {
+        if (ench == null || stack == null || stack.isEmpty()) return false;
+        Item item = stack.getItem();
+        long itemHash;
+        if (item instanceof MarrowItem mi) itemHash = mi.itemHash();
+        else if (item instanceof MarrowBlockItem mbi) itemHash = mbi.itemHash();
+        else if (item instanceof MarrowRangedItems.HashedMarrowItem hm) itemHash = hm.marrowItemHash();
+        else return false;
+        ExtraEnchants ee = EXTRA_ENCHANTS.get(Long.valueOf(itemHash));
+        if (ee == null || (requirePrimary && !ee.primary())) return false;
+        long eh = resolveEnchantmentHash(ench);
+        return eh != 0L && ee.contains(eh);
+    }
+
     private static boolean shouldDenyEnchant(Enchantment ench, ItemStack stack, int flagBit) {
         if (enchantFilterCount == 0 || ench == null || stack == null || stack.isEmpty()) {
             return false;
@@ -602,6 +662,8 @@ public final class Mc264BlockEntityNbt {
             itemHash = mi.itemHash();
         } else if (item instanceof MarrowBlockItem mbi) {
             itemHash = mbi.itemHash();
+        } else if (item instanceof MarrowRangedItems.HashedMarrowItem hm) {
+            itemHash = hm.marrowItemHash();
         } else {
             return false;
         }

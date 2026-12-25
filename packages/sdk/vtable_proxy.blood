@@ -6678,6 +6678,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.entity_combat.combat_extra
         })
     }
+    fn player_attack_strength(player_id: u32, adjust_ticks: f32) -> f32 {
+        if player_id == 0u32 || !std.f32.is_finite(adjust_ticks) { return 0.0f32 }
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+            st.entity_combat.attack_strength
+        })
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -9403,6 +9409,44 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn explode(dim: i32, x: f64, y: f64, z: f64, power: f32, flags: u32, by: ai.EntityId) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_explode_locked(mut st, dim, x, y, z, power, flags, by)
+        })
+    }
+    fn spawn_projectile_ex(spec: ProjectileSpawnSpec) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            sim_spawn_projectile_ex_locked(mut st, spec)
+        })
+    }
+    fn projectile_set_state(entity_id: u64, mask: u32, flags: u32, vel: Vec3d, _carry_entity_id: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_projectile_set_state_locked(mut st, entity_id, mask, flags, vel)
+        })
+    }
+    fn entity_set_invulnerable_time(entity_id: u64, ticks: i32) -> bool {
+        if entity_id == 0u64 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.entity_combat.last_invuln_ticks = if ticks < 0i32 { 0i32 } else if ticks > 6000i32 { 6000i32 } else { ticks }
+            true
+        })
+    }
+    fn set_armor_pierce_out(pct: f32) -> bool {
+        if !std.f32.is_finite(pct) || pct < 0.0f32 || pct > 1.0f32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.entity_combat.armor_pierce_out = pct
+            true
+        })
+    }
+    fn player_reset_attack_strength(player_id: u32) -> bool {
+        if player_id == 0u32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.entity_combat.attack_strength = 0.0f32
+            true
+        })
+    }
+    fn player_start_using_item(player_id: u32, hand: u8) -> bool {
+        if player_id == 0u32 || !use_hand_ok(hand) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.entity_combat.last_use_hand = hand
+            true
         })
     }
 

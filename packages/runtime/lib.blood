@@ -8116,6 +8116,12 @@ priv fn rt_dispatch_ext_hook_with_core(
             .Some(ev) => .Some(marrow.living_damaged_event_context(ev)),
             .None => .None,
         }
+    } else if ext_id == wire.EXT_HOOK_ID_PROJECTILE_EVENT {
+        let pmbox: [u8] = core.frame.bytes[wire.HF_COMBAT_LOOT_MAILBOX..(wire.HF_COMBAT_LOOT_MAILBOX + wire.PROJECTILE_EVENT_BYTES)]
+        match marrow.decode_projectile_event(pmbox) {
+            .Some(ev) => .Some(marrow.projectile_event_context(ev)),
+            .None => .None,
+        }
     } else {
         .None
     }

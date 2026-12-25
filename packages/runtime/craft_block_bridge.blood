@@ -199,6 +199,10 @@ priv fn rt_handle_host_craft_eval(
     if w == 0u8 || h == 0u8 || w > marrow.CRAFT_GRID_MAX_DIM || h > marrow.CRAFT_GRID_MAX_DIM {
         return 0u32
     }
+    let ckind: u32 = wire.get_u32_le(raw, 12u64)
+    let pid_b: [u8; 4] = [0u8; 4]
+    sys.SysC.msys_mem_copy(mbox_addr + 328u64, mut pid_b)
+    let cpid: u32 = wire.get_u32_le(pid_b, 0u64)
     let rhash: u64 = wire.get_u64_le(raw, 16u64)
     let slots: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
     let n: u64 = w.to_u64() * h.to_u64()
@@ -223,7 +227,15 @@ priv fn rt_handle_host_craft_eval(
         b_sl[0u64].craft_block.craft_result = marrow.stack_handle_empty()
         b_sl[0u64].craft_block.craft_rem = [marrow.stack_handle_empty(); 9]
     }
+    let cctx: marrow.EventContext = marrow.event_context_empty()
+    cctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_CRAFT_EVAL.to_u16()
+    cctx.flags = ckind
+    cctx.player_id = cpid
+    cctx.block_hash = rhash
+    cctx.item_hash = slots[0u64].key.bits
+    rt_set_bridge_current_event(cctx)
     let out_flags: u32 = dispatch_dynamic_ext_mods_with(mut core, frame_addr, wire.EXT_HOOK_ID_CRAFT_EVAL, wire.EXT_HOOK_CRAFT_EVAL)
+    rt_set_bridge_current_event(marrow.event_context_empty())
     let (matched, has_rem, res, rem): (bool, bool, marrow.StackHandle, [marrow.StackHandle; 9]) = {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         defer rt_box_put<HostBridge>(bh, move b_bx)

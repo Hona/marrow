@@ -18,6 +18,54 @@ public final class CombatEntityCodec {
     public static final int SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS_SNBT = 501;
     /** Server-only validated Minecraft explosion ({@code WorldWrite.explode}). */
     public static final int SYNC_OP_EXPLODE = 502;
+    /** Spawn a custom {@code MENB} projectile from a 128-byte {@code ProjectileSpawnSpec}. */
+    public static final int SYNC_OP_SPAWN_PROJECTILE_EX = 503;
+    /** Update a live Marrow projectile's state ({@code PROJ_STATE_*}, 48 B). */
+    public static final int SYNC_OP_PROJECTILE_SET_STATE = 504;
+    /** Query {@code Player.getAttackStrengthScale(adjustTicks)} (8 B -> 4 B float). */
+    public static final int SYNC_OP_PLAYER_ATTACK_STRENGTH = 505;
+    /** Call {@code Player.startUsingItem(hand)} or {@code stopUsingItem()} (8 B -> 1 B bool). */
+    public static final int SYNC_OP_PLAYER_START_USING_ITEM = 506;
+
+    public static final int PROJ_SPAWN_SPEC_BYTES = 128;
+    public static final int PROJ_SET_STATE_BYTES = 48;
+    public static final int SET_INVULN_CMD_BYTES = 20;
+
+    public static final int PROJ_EV_HIT_ENTITY = 0;
+    public static final int PROJ_EV_HIT_BLOCK = 1;
+    public static final int PROJ_EV_POST_HURT = 2;
+    public static final int PROJ_EV_TICK = 3;
+    public static final int PROJ_EV_FUSE_EXPIRED = 4;
+    public static final int PROJ_EV_RETURNED = 5;
+
+    public static final int PROJ_EV_FLAG_IN_GROUND = 1 << 0;
+    public static final int PROJ_EV_FLAG_IN_WATER = 1 << 1;
+    public static final int PROJ_EV_FLAG_CRIT = 1 << 2;
+    public static final int PROJ_EV_FLAG_RETURNING = 1 << 3;
+    public static final int PROJ_EV_FLAG_ON_FIRE = 1 << 4;
+
+    public static final int PROJ_SPAWN_CRIT = 1 << 0;
+    public static final int PROJ_SPAWN_NO_PHYSICS = 1 << 1;
+    public static final int PROJ_SPAWN_NO_GRAVITY = 1 << 2;
+    public static final int PROJ_SPAWN_RETURNING = 1 << 3;
+    public static final int PROJ_SPAWN_USE_DEF_DAMAGE = 1 << 4;
+    public static final int PROJ_SPAWN_TICK_HOOK = 1 << 5;
+    public static final int PROJ_SPAWN_FLAGS_MASK = 0x3F;
+
+    public static final int PROJ_STATE_NO_PHYSICS = 1 << 0;
+    public static final int PROJ_STATE_RETURNING = 1 << 1;
+    public static final int PROJ_STATE_VELOCITY = 1 << 2;
+    public static final int PROJ_STATE_DISCARD = 1 << 3;
+    public static final int PROJ_STATE_BOUNCE = 1 << 4;
+    public static final int PROJ_STATE_CARRY_ENTITY = 1 << 5;
+    public static final int PROJ_STATE_NO_GRAVITY = 1 << 6;
+    public static final int PROJ_STATE_CRIT = 1 << 7;
+    public static final int PROJ_STATE_IN_GROUND = 1 << 8;
+    public static final int PROJ_STATE_MASK = (1 << 9) - 1;
+
+    public static final int USE_HAND_MAIN = 0;
+    public static final int USE_HAND_OFF = 1;
+    public static final int USE_HAND_STOP = 255;
 
     /** Returns {@code true} when {@code op} belongs to {@link CombatEntityCodec}'s server/common range. */
     public static boolean isCombatEntitySyncOp(int op) {

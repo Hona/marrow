@@ -1,0 +1,475 @@
+namespace marrow
+
+// Custom projectile spawning/state, `.ProjectileEvent` (`MPJ1`, 128 B), explosions,
+// `.CraftEval` brewing sub-kinds, armor-pierce, invulnerability-time, attack-strength,
+// explicit `startUsingItem`, and 26.4.1 vanilla effect ID constants.
+
+/// Canonical vanilla status effect ID: Breath of the Nautilus (`minecraft:breath_of_the_nautilus`).
+pub const EFFECT_BREATH_OF_THE_NAUTILUS: u16 = 40u16
+/// Canonical vanilla status effect ID: Freezing (`minecraft:freezing`).
+pub const EFFECT_FREEZING: u16 = 41u16
+
+/// `Core.event_context().flags` during `.CraftEval`: standard `marrow:custom_crafting` grid.
+pub const CRAFT_KIND_CRAFTING: u32 = 0u32
+/// `Core.event_context().flags` during `.CraftEval`: `marrow:custom_brewing` (`width=2, height=1`, `[input, reagent]`).
+pub const CRAFT_KIND_BREWING: u32 = 1u32
+/// `Core.event_context().flags` during `.CraftEval`: `BrewingStandMenu$PotionSlot.onTake` (`width=1, height=1`, `ctx.player_id` set).
+pub const CRAFT_KIND_BREW_TAKE: u32 = 2u32
+
+/// `ProjectileEvent.kind`: projectile struck an entity (cancellable; `WorldWrite.set_damage_out` overrides damage).
+pub const PROJ_EV_HIT_ENTITY: u8 = 0u8
+/// `ProjectileEvent.kind`: projectile struck a block (cancellable; `PROJ_STATE_BOUNCE` bounces off the face).
+pub const PROJ_EV_HIT_BLOCK: u8 = 1u8
+/// `ProjectileEvent.kind`: `AbstractArrow.doPostHurtEffects` after damaging a `LivingEntity`.
+pub const PROJ_EV_POST_HURT: u8 = 2u8
+/// `ProjectileEvent.kind`: opt-in server tick (`ENT_BASE_FLAG_TICK_HOOK` or `PROJ_SPAWN_TICK_HOOK`).
+pub const PROJ_EV_TICK: u8 = 3u8
+/// `ProjectileEvent.kind`: `ENT_BASE_FUSED_THROWN` fuse reached zero.
+pub const PROJ_EV_FUSE_EXPIRED: u8 = 4u8
+/// `ProjectileEvent.kind`: returning projectile reached its owner.
+pub const PROJ_EV_RETURNED: u8 = 5u8
+/// Highest valid `PROJ_EV_*` kind.
+pub const PROJ_EV_KIND_MAX: u8 = 5u8
+
+/// `ProjectileEvent.flags` bit 0: projectile is currently embedded in the ground.
+pub const PROJ_EV_FLAG_IN_GROUND: u32 = 1u32 << 0u32
+/// `ProjectileEvent.flags` bit 1: projectile is in water.
+pub const PROJ_EV_FLAG_IN_WATER: u32 = 1u32 << 1u32
+/// `ProjectileEvent.flags` bit 2: critical arrow flag is set.
+pub const PROJ_EV_FLAG_CRIT: u32 = 1u32 << 2u32
+/// `ProjectileEvent.flags` bit 3: projectile is returning toward its owner.
+pub const PROJ_EV_FLAG_RETURNING: u32 = 1u32 << 3u32
+/// `ProjectileEvent.flags` bit 4: projectile is on fire.
+pub const PROJ_EV_FLAG_ON_FIRE: u32 = 1u32 << 4u32
+
+/// `ProjectileSpawnSpec.pickup_mode`: `AbstractArrow.Pickup.DISALLOWED`.
+pub const PROJ_PICKUP_DISALLOWED: u8 = 0u8
+/// `ProjectileSpawnSpec.pickup_mode`: `AbstractArrow.Pickup.ALLOWED`.
+pub const PROJ_PICKUP_ALLOWED: u8 = 1u8
+/// `ProjectileSpawnSpec.pickup_mode`: `AbstractArrow.Pickup.CREATIVE_ONLY`.
+pub const PROJ_PICKUP_CREATIVE_ONLY: u8 = 2u8
+/// Highest valid `PROJ_PICKUP_*` value.
+pub const PROJ_PICKUP_MAX: u8 = 2u8
+
+/// `ProjectileSpawnSpec.flags` bit 0: mark arrow as critical.
+pub const PROJ_SPAWN_CRIT: u8 = 1u8 << 0u8
+/// `ProjectileSpawnSpec.flags` bit 1: enable `noPhysics`.
+pub const PROJ_SPAWN_NO_PHYSICS: u8 = 1u8 << 1u8
+/// `ProjectileSpawnSpec.flags` bit 2: enable `noGravity`.
+pub const PROJ_SPAWN_NO_GRAVITY: u8 = 1u8 << 2u8
+/// `ProjectileSpawnSpec.flags` bit 3: begin returning toward `owner_eid` immediately.
+pub const PROJ_SPAWN_RETURNING: u8 = 1u8 << 3u8
+/// `ProjectileSpawnSpec.flags` bit 4: keep the entity definition's default `hit_damage` instead of `base_damage`.
+pub const PROJ_SPAWN_USE_DEF_DAMAGE: u8 = 1u8 << 4u8
+/// `ProjectileSpawnSpec.flags` bit 5: enable `PROJ_EV_TICK` callbacks for this spawned instance.
+pub const PROJ_SPAWN_TICK_HOOK: u8 = 1u8 << 5u8
+/// Bitmask of all valid `PROJ_SPAWN_*` bits.
+pub const PROJ_SPAWN_FLAGS_MASK: u8 = 0x3Fu8
+
+/// `WorldWrite.projectile_set_state` mask/flag bit 0: set `noPhysics` from `flags`.
+pub const PROJ_STATE_NO_PHYSICS: u32 = 1u32 << 0u32
+/// `WorldWrite.projectile_set_state` mask/flag bit 1: set `returning` (Loyalty steering) from `flags`.
+pub const PROJ_STATE_RETURNING: u32 = 1u32 << 1u32
+/// `WorldWrite.projectile_set_state` mask bit 2: replace velocity with `vel`.
+pub const PROJ_STATE_VELOCITY: u32 = 1u32 << 2u32
+/// `WorldWrite.projectile_set_state` mask bit 3: discard the projectile immediately.
+pub const PROJ_STATE_DISCARD: u32 = 1u32 << 3u32
+/// `WorldWrite.projectile_set_state` mask bit 4: reflect velocity off the active `HIT_BLOCK` face instead of sticking.
+pub const PROJ_STATE_BOUNCE: u32 = 1u32 << 4u32
+/// `WorldWrite.projectile_set_state` mask bit 5: mount `carry_entity_id` as passenger (`0` ejects passengers).
+pub const PROJ_STATE_CARRY_ENTITY: u32 = 1u32 << 5u32
+/// `WorldWrite.projectile_set_state` mask/flag bit 6: set `noGravity` from `flags`.
+pub const PROJ_STATE_NO_GRAVITY: u32 = 1u32 << 6u32
+/// `WorldWrite.projectile_set_state` mask/flag bit 7: set `critArrow` from `flags`.
+pub const PROJ_STATE_CRIT: u32 = 1u32 << 7u32
+/// `WorldWrite.projectile_set_state` mask/flag bit 8: set `inGround` from `flags`.
+pub const PROJ_STATE_IN_GROUND: u32 = 1u32 << 8u32
+/// Bitmask of all valid `PROJ_STATE_*` bits.
+pub const PROJ_STATE_MASK: u32 = (1u32 << 9u32) - 1u32
+
+/// `WorldWrite.player_start_using_item` hand: main hand.
+pub const USE_HAND_MAIN: u8 = 0u8
+/// `WorldWrite.player_start_using_item` hand: off hand.
+pub const USE_HAND_OFF: u8 = 1u8
+/// `WorldWrite.player_start_using_item` sentinel: call `player.stopUsingItem()`.
+pub const USE_HAND_STOP: u8 = 255u8
+
+/// Exact wire byte size of `ProjectileSpawnSpec` (`128` bytes).
+pub const PROJ_SPAWN_SPEC_BYTES: u64 = 128u64
+/// Exact wire byte size of `WorldWrite.projectile_set_state` request (`48` bytes).
+pub const PROJ_SET_STATE_BYTES: u64 = 48u64
+/// Exact wire byte size of `ProjectileEvent` (`MPJ1`, `128` bytes).
+pub const PROJECTILE_EVENT_BYTES: u64 = wire.PROJECTILE_EVENT_BYTES
+
+/// Full spawn specification for `WorldWrite.spawn_projectile_ex`.
+@derive(Copy)
+pub struct ProjectileSpawnSpec {
+    /// 0-based `TBL_ENTITY` def ID (used when `entity_type_hash == 0`).
+    pub entity_def_id: u32
+    /// Target dimension ID.
+    pub dim: i32
+    /// `xxh64("ns:path", 0)` of the projectile `EntityType` (preferred over `entity_def_id` when non-zero).
+    pub entity_type_hash: u64
+    /// Owner entity ID (`0` for none).
+    pub owner_eid: u64
+    /// Spawn position in world coordinates.
+    pub pos: Vec3d
+    /// Initial velocity vector (blocks/tick; magnitude is passed as speed to `shoot` when `inaccuracy > 0`).
+    pub vel: Vec3d
+    /// Carried / pickup item `xxh64("ns:path", 0)` (`0` = entity's `default_item_hash`).
+    pub item_hash: u64
+    /// Firing weapon item `xxh64("ns:path", 0)` (`0` = none).
+    pub weapon_hash: u64
+    /// Optional custom `DamageType` `xxh64("ns:path", 0)` (`0` = def/vanilla).
+    pub damage_type_hash: u64
+    /// Interned component `meta_id` for `item_hash`.
+    pub meta_id: u32
+    /// Interned component `meta_id` for `weapon_hash`.
+    pub weapon_meta_id: u32
+    /// Vanilla spread inaccuracy (`>= 0.0`).
+    pub inaccuracy: f32
+    /// Base damage (`>= 0.0`; ignored when `PROJ_SPAWN_USE_DEF_DAMAGE` is set).
+    pub base_damage: f32
+    /// Water inertia (`0.0` = def/vanilla, else `(0.0, 1.0]`).
+    pub water_inertia: f32
+    /// Arrow pierce level (`0..=127`).
+    pub pierce_level: u8
+    /// `PROJ_PICKUP_*` mode.
+    pub pickup_mode: u8
+    /// Loyalty return level (`0` = none, `1..=10` steers back after hit/ground).
+    pub loyalty_level: u8
+    /// `PROJ_SPAWN_*` flags.
+    pub flags: u8
+    /// Remaining fire duration in seconds (`0` = not burning).
+    pub fire_secs: u16
+    /// Fuse duration in ticks for `ENT_BASE_FUSED_THROWN` (`0` = def default).
+    pub fuse_ticks: u16
+    /// Armor-pierce fraction in `[0.0, 1.0]` applied when this projectile damages a `LivingEntity`.
+    pub armor_pierce_pct: f32
+}
+
+/// Returns a zeroed `ProjectileSpawnSpec` with `PROJ_PICKUP_ALLOWED` and `PROJ_SPAWN_USE_DEF_DAMAGE`.
+@budget(max_heap_allocs: 0)
+pub fn projectile_spawn_spec_default() -> ProjectileSpawnSpec {
+    ProjectileSpawnSpec {
+        entity_def_id: 0u32
+        dim: 0i32
+        entity_type_hash: 0u64
+        owner_eid: 0u64
+        pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        vel: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        item_hash: 0u64
+        weapon_hash: 0u64
+        damage_type_hash: 0u64
+        meta_id: 0u32
+        weapon_meta_id: 0u32
+        inaccuracy: 0.0f32
+        base_damage: 0.0f32
+        water_inertia: 0.0f32
+        pierce_level: 0u8
+        pickup_mode: PROJ_PICKUP_ALLOWED
+        loyalty_level: 0u8
+        flags: PROJ_SPAWN_USE_DEF_DAMAGE
+        fire_secs: 0u16
+        fuse_ticks: 0u16
+        armor_pierce_pct: 0.0f32
+    }
+}
+
+/// Validates a `ProjectileSpawnSpec`.
+@budget(max_heap_allocs: 0)
+pub fn projectile_spawn_spec_ok(s: ProjectileSpawnSpec) -> bool {
+    std.f64.is_finite(s.pos.x) && std.f64.is_finite(s.pos.y) && std.f64.is_finite(s.pos.z)
+        && std.f64.is_finite(s.vel.x) && std.f64.is_finite(s.vel.y) && std.f64.is_finite(s.vel.z)
+        && std.f32.is_finite(s.inaccuracy) && s.inaccuracy >= 0.0f32
+        && std.f32.is_finite(s.base_damage) && s.base_damage >= 0.0f32
+        && std.f32.is_finite(s.water_inertia) && s.water_inertia >= 0.0f32 && s.water_inertia <= 1.0f32
+        && std.f32.is_finite(s.armor_pierce_pct) && s.armor_pierce_pct >= 0.0f32 && s.armor_pierce_pct <= 1.0f32
+        && s.pierce_level <= 127u8
+        && s.pickup_mode <= PROJ_PICKUP_MAX
+        && (s.flags & (~PROJ_SPAWN_FLAGS_MASK)) == 0u8
+        && s.meta_id != 0xFFFF_FFFFu32
+        && s.weapon_meta_id != 0xFFFF_FFFFu32
+}
+
+/// Encodes a `ProjectileSpawnSpec` into `128` little-endian bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_projectile_spawn_spec(s: ProjectileSpawnSpec, mut dst: [u8]) -> bool {
+    if dst.len() < PROJ_SPAWN_SPEC_BYTES || !projectile_spawn_spec_ok(s) { return false }
+    wire.put_u32_le(mut dst, 0u64, s.entity_def_id)
+    wire.put_i32_le(mut dst, 4u64, s.dim)
+    wire.put_u64_le(mut dst, 8u64, s.entity_type_hash)
+    wire.put_u64_le(mut dst, 16u64, s.owner_eid)
+    wire.put_u64_le(mut dst, 24u64, s.pos.x.to_bits())
+    wire.put_u64_le(mut dst, 32u64, s.pos.y.to_bits())
+    wire.put_u64_le(mut dst, 40u64, s.pos.z.to_bits())
+    wire.put_u64_le(mut dst, 48u64, s.vel.x.to_bits())
+    wire.put_u64_le(mut dst, 56u64, s.vel.y.to_bits())
+    wire.put_u64_le(mut dst, 64u64, s.vel.z.to_bits())
+    wire.put_u64_le(mut dst, 72u64, s.item_hash)
+    wire.put_u64_le(mut dst, 80u64, s.weapon_hash)
+    wire.put_u64_le(mut dst, 88u64, s.damage_type_hash)
+    wire.put_u32_le(mut dst, 96u64, s.meta_id)
+    wire.put_u32_le(mut dst, 100u64, s.weapon_meta_id)
+    wire.put_u32_le(mut dst, 104u64, s.inaccuracy.to_bits())
+    wire.put_u32_le(mut dst, 108u64, s.base_damage.to_bits())
+    wire.put_u32_le(mut dst, 112u64, s.water_inertia.to_bits())
+    dst[116u64] = s.pierce_level
+    dst[117u64] = s.pickup_mode
+    dst[118u64] = s.loyalty_level
+    dst[119u64] = s.flags
+    wire.put_u16_le(mut dst, 120u64, s.fire_secs)
+    wire.put_u16_le(mut dst, 122u64, s.fuse_ticks)
+    wire.put_u32_le(mut dst, 124u64, s.armor_pierce_pct.to_bits())
+    true
+}
+
+/// Decodes and validates a `128`-byte little-endian `ProjectileSpawnSpec`.
+@budget(max_heap_allocs: 0)
+pub fn decode_projectile_spawn_spec(src: [u8]) -> Option<ProjectileSpawnSpec> {
+    if src.len() < PROJ_SPAWN_SPEC_BYTES { return .None }
+    let s: ProjectileSpawnSpec = ProjectileSpawnSpec {
+        entity_def_id: wire.get_u32_le(src, 0u64)
+        dim: wire.get_i32_le(src, 4u64)
+        entity_type_hash: wire.get_u64_le(src, 8u64)
+        owner_eid: wire.get_u64_le(src, 16u64)
+        pos: Vec3d {
+            x: f64.from_bits(wire.get_u64_le(src, 24u64))
+            y: f64.from_bits(wire.get_u64_le(src, 32u64))
+            z: f64.from_bits(wire.get_u64_le(src, 40u64))
+        }
+        vel: Vec3d {
+            x: f64.from_bits(wire.get_u64_le(src, 48u64))
+            y: f64.from_bits(wire.get_u64_le(src, 56u64))
+            z: f64.from_bits(wire.get_u64_le(src, 64u64))
+        }
+        item_hash: wire.get_u64_le(src, 72u64)
+        weapon_hash: wire.get_u64_le(src, 80u64)
+        damage_type_hash: wire.get_u64_le(src, 88u64)
+        meta_id: wire.get_u32_le(src, 96u64)
+        weapon_meta_id: wire.get_u32_le(src, 100u64)
+        inaccuracy: f32.from_bits(wire.get_u32_le(src, 104u64))
+        base_damage: f32.from_bits(wire.get_u32_le(src, 108u64))
+        water_inertia: f32.from_bits(wire.get_u32_le(src, 112u64))
+        pierce_level: src[116u64]
+        pickup_mode: src[117u64]
+        loyalty_level: src[118u64]
+        flags: src[119u64]
+        fire_secs: wire.get_u16_le(src, 120u64)
+        fuse_ticks: wire.get_u16_le(src, 122u64)
+        armor_pierce_pct: f32.from_bits(wire.get_u32_le(src, 124u64))
+    }
+    if projectile_spawn_spec_ok(s) { .Some(s) } else { .None }
+}
+
+/// Typed server-side event passed to `pub fn on_projectile_event(ev: marrow.ProjectileEvent)`.
+///
+/// Call `Core.cancel_event()` to cancel `PROJ_EV_HIT_ENTITY` or `PROJ_EV_HIT_BLOCK`,
+/// `WorldWrite.set_damage_out(dmg)` to override base damage on `PROJ_EV_HIT_ENTITY`,
+/// or `WorldWrite.projectile_set_state(...)` to bounce, steer/return, carry, or discard.
+@derive(Copy)
+pub struct ProjectileEvent {
+    /// `PROJ_EV_*` event kind.
+    pub kind: u8
+    /// Hit block face (`0..=5`) for `PROJ_EV_HIT_BLOCK`, else `255`.
+    pub face: u8
+    /// `PROJ_EV_FLAG_*` bitmask.
+    pub flags: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Projectile entity ID.
+    pub projectile: ai.EntityId
+    /// Incoming base/hit damage (for `HIT_ENTITY` / `POST_HURT`).
+    pub damage: f32
+    /// Owner entity ID, or `ai.ENTITY_NULL`.
+    pub owner: ai.EntityId
+    /// Struck entity ID (for `HIT_ENTITY` / `POST_HURT`), or `ai.ENTITY_NULL`.
+    pub target: ai.EntityId
+    /// `xxh64("ns:path", 0)` of the projectile `EntityType`.
+    pub entity_type_hash: u64
+    /// Carried / pickup item `xxh64("ns:path", 0)`.
+    pub item_hash: u64
+    /// Interned component `meta_id` of the carried / pickup item.
+    pub item_meta_id: u32
+    /// 0-based `TBL_ENTITY` definition ID.
+    pub def_id: u32
+    /// Hit location or current projectile position.
+    pub pos: Vec3d
+    /// Hit block X (for `PROJ_EV_HIT_BLOCK`).
+    pub bx: i32
+    /// Hit block Y (for `PROJ_EV_HIT_BLOCK`).
+    pub by: i32
+    /// Hit block Z (for `PROJ_EV_HIT_BLOCK`).
+    pub bz: i32
+    /// Hit block runtime state ID (for `PROJ_EV_HIT_BLOCK`).
+    pub block_state_id: u32
+    /// Projectile `tickCount`.
+    pub age_ticks: u32
+    /// Firing weapon `xxh64("ns:path", 0)` (`0` when absent).
+    pub weapon_hash: u64
+    /// Firing weapon `meta_id`.
+    pub weapon_meta_id: u32
+}
+
+/// Encodes a `ProjectileEvent` into a 128-byte little-endian `MPJ1` v1 payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_projectile_event(mut dst: [u8], ev: ProjectileEvent) -> bool {
+    if dst.len() < wire.PROJECTILE_EVENT_BYTES
+        || ev.kind > PROJ_EV_KIND_MAX
+        || !std.f32.is_finite(ev.damage)
+        || !std.f64.is_finite(ev.pos.x) || !std.f64.is_finite(ev.pos.y) || !std.f64.is_finite(ev.pos.z)
+    {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, wire.PROJECTILE_EVENT_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.PROJECTILE_EVENT_VERSION)
+    dst[6u64] = ev.kind
+    dst[7u64] = ev.face
+    wire.put_u32_le(mut dst, 8u64, ev.flags)
+    wire.put_i32_le(mut dst, 12u64, ev.dim)
+    wire.put_u64_le(mut dst, 16u64, ev.projectile.bits)
+    wire.put_u32_le(mut dst, 24u64, ev.damage.to_bits())
+    // Offset 28 == HF_COMBAT_LOOT_OUT_AMT - HF_COMBAT_LOOT_MAILBOX so set_damage_out works directly.
+    wire.put_u32_le(mut dst, 28u64, ev.damage.to_bits())
+    wire.put_u64_le(mut dst, 32u64, ev.owner.bits)
+    wire.put_u64_le(mut dst, 40u64, ev.target.bits)
+    wire.put_u64_le(mut dst, 48u64, ev.entity_type_hash)
+    wire.put_u64_le(mut dst, 56u64, ev.item_hash)
+    wire.put_u32_le(mut dst, 64u64, ev.item_meta_id)
+    wire.put_u32_le(mut dst, 68u64, ev.def_id)
+    wire.put_u64_le(mut dst, 72u64, ev.pos.x.to_bits())
+    wire.put_u64_le(mut dst, 80u64, ev.pos.y.to_bits())
+    wire.put_u64_le(mut dst, 88u64, ev.pos.z.to_bits())
+    wire.put_i32_le(mut dst, 96u64, ev.bx)
+    wire.put_i32_le(mut dst, 100u64, ev.by)
+    wire.put_i32_le(mut dst, 104u64, ev.bz)
+    wire.put_u32_le(mut dst, 108u64, ev.block_state_id)
+    wire.put_u32_le(mut dst, 112u64, ev.age_ticks)
+    wire.put_u32_le(mut dst, 116u64, ev.weapon_meta_id)
+    wire.put_u64_le(mut dst, 120u64, ev.weapon_hash)
+    true
+}
+
+/// Decodes and validates a 128-byte little-endian `MPJ1` v1 `ProjectileEvent`.
+@budget(max_heap_allocs: 0)
+pub fn decode_projectile_event(src: [u8]) -> Option<ProjectileEvent> {
+    if src.len() < wire.PROJECTILE_EVENT_BYTES { return .None }
+    if wire.get_u32_le(src, 0u64) != wire.PROJECTILE_EVENT_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.PROJECTILE_EVENT_VERSION
+    {
+        return .None
+    }
+    let kind: u8 = src[6u64]
+    if kind > PROJ_EV_KIND_MAX { return .None }
+    let dmg: f32 = f32.from_bits(wire.get_u32_le(src, 24u64))
+    let px: f64 = f64.from_bits(wire.get_u64_le(src, 72u64))
+    let py: f64 = f64.from_bits(wire.get_u64_le(src, 80u64))
+    let pz: f64 = f64.from_bits(wire.get_u64_le(src, 88u64))
+    if !std.f32.is_finite(dmg) || !std.f64.is_finite(px) || !std.f64.is_finite(py) || !std.f64.is_finite(pz) {
+        return .None
+    }
+    .Some(ProjectileEvent {
+        kind: kind
+        face: src[7u64]
+        flags: wire.get_u32_le(src, 8u64)
+        dim: wire.get_i32_le(src, 12u64)
+        projectile: ai.EntityId { bits: wire.get_u64_le(src, 16u64) }
+        damage: dmg
+        owner: ai.EntityId { bits: wire.get_u64_le(src, 32u64) }
+        target: ai.EntityId { bits: wire.get_u64_le(src, 40u64) }
+        entity_type_hash: wire.get_u64_le(src, 48u64)
+        item_hash: wire.get_u64_le(src, 56u64)
+        item_meta_id: wire.get_u32_le(src, 64u64)
+        def_id: wire.get_u32_le(src, 68u64)
+        pos: Vec3d { x: px, y: py, z: pz }
+        bx: wire.get_i32_le(src, 96u64)
+        by: wire.get_i32_le(src, 100u64)
+        bz: wire.get_i32_le(src, 104u64)
+        block_state_id: wire.get_u32_le(src, 108u64)
+        age_ticks: wire.get_u32_le(src, 112u64)
+        weapon_hash: wire.get_u64_le(src, 120u64)
+        weapon_meta_id: wire.get_u32_le(src, 116u64)
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_projectile_event` runs.
+@budget(max_heap_allocs: 0)
+pub fn projectile_event_context(ev: ProjectileEvent) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_PROJECTILE_EVENT.to_u16()
+    ctx.dim = ev.dim
+    ctx.x = ev.bx
+    ctx.y = ev.by
+    ctx.z = ev.bz
+    ctx.face = ev.face
+    ctx.flags = ev.flags
+    ctx.player_id = (ev.owner.bits & 0xFFFF_FFFFu64).to_u32()
+    ctx.block_hash = ev.entity_type_hash
+    ctx.item_hash = ev.item_hash
+    ctx.damage = ev.damage
+    ctx
+}
+
+/// Validates arguments for `WorldWrite.projectile_set_state`.
+@budget(max_heap_allocs: 0)
+pub fn projectile_set_state_args_ok(entity_id: u64, mask: u32, flags: u32, vel: Vec3d) -> bool {
+    entity_id != 0u64
+        && mask != 0u32
+        && (mask & (~PROJ_STATE_MASK)) == 0u32
+        && (flags & (~PROJ_STATE_MASK)) == 0u32
+        && std.f64.is_finite(vel.x) && std.f64.is_finite(vel.y) && std.f64.is_finite(vel.z)
+}
+
+/// Validates `hand` for `WorldWrite.player_start_using_item`.
+@budget(max_heap_allocs: 0)
+pub fn use_hand_ok(hand: u8) -> bool {
+    hand == USE_HAND_MAIN || hand == USE_HAND_OFF || hand == USE_HAND_STOP
+}
+
+/// Simulated spawned projectile recorded by `SimHost`.
+@derive(Copy)
+pub struct SimProjectile {
+    /// Assigned synthetic entity ID.
+    pub entity_id: u64
+    /// Spawn specification.
+    pub spec: ProjectileSpawnSpec
+    /// Last applied state flags.
+    pub state_flags: u32
+    /// Whether discarded via `PROJ_STATE_DISCARD`.
+    pub discarded: bool
+}
+
+/// Sets the simulated `WorldRead.player_attack_strength` return value in `SimHost`.
+pub fn sim_set_player_attack_strength(s: std.sync.Shared<std.sync.Mutex<SimState>>, strength: f32) {
+    let clamped: f32 = if !std.f32.is_finite(strength) || strength < 0.0f32 { 0.0f32 }
+        else if strength > 1.0f32 { 1.0f32 } else { strength }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.entity_combat.attack_strength = clamped
+    })
+}
+
+/// Locked `SimHost` handler for `WorldWrite.spawn_projectile_ex`.
+pub fn sim_spawn_projectile_ex_locked(mut st: SimState, spec: ProjectileSpawnSpec) -> u64 {
+    if !projectile_spawn_spec_ok(spec) { return 0u64 }
+    let id: u64 = (1u64 << 32u64) | (50000u64 + st.entity_combat.projectiles.len())
+    st.entity_combat.projectiles.push(SimProjectile { entity_id: id, spec: spec, state_flags: 0u32, discarded: false })
+    id
+}
+
+/// Locked `SimHost` handler for `WorldWrite.projectile_set_state`.
+pub fn sim_projectile_set_state_locked(mut st: SimState, entity_id: u64, mask: u32, flags: u32, vel: Vec3d) -> bool {
+    if !projectile_set_state_args_ok(entity_id, mask, flags, vel) { return false }
+    let i: u64 = 0u64
+    while i < st.entity_combat.projectiles.len() {
+        if st.entity_combat.projectiles[i].entity_id == entity_id {
+            let cur: SimProjectile = st.entity_combat.projectiles[i]
+            cur.state_flags = (cur.state_flags & (~mask)) | (flags & mask)
+            if (mask & PROJ_STATE_VELOCITY) != 0u32 { cur.spec.vel = vel }
+            if (mask & PROJ_STATE_DISCARD) != 0u32 { cur.discarded = true }
+            st.entity_combat.projectiles[i] = cur
+            return true
+        }
+        i += 1u64
+    }
+    true
+}

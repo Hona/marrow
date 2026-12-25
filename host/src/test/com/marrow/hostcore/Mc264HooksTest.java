@@ -2842,7 +2842,8 @@ public final class Mc264HooksTest {
         // Verify Mc264FluidsClient.registerPlainEntityRenderers and Mc264MobRenderer.registerProvider emit zero invokedynamic.
         for (String[] pair : new String[][] {
             { "Mc264FluidsClient.class", "registerPlainEntityRenderers" },
-            { "Mc264MobRenderer.class", "registerProvider" }
+            { "Mc264MobRenderer.class", "registerProvider" },
+            { "Mc264ProjectilesClient.class", "registerAll" }
         }) {
             Path p = adapterClass.resolveSibling(pair[0]);
             if (Files.isRegularFile(p)) {
@@ -7552,21 +7553,21 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 89, "expected 89 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 167,
-            "expected 167 base client target classes when agent=false, got "
+        check(serverTargets.size() == 92, "expected 92 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 170,
+            "expected 170 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 168,
-            "expected 168 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 171,
+            "expected 171 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 169, "expected 169 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 172, "expected 172 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, true), "server targets WorldDimensions");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, false, false, false),
             "base client targets WorldDimensions");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WORLD_DIMENSIONS, true).size() == 1,
             "WorldDimensions has 1 common hook");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENCHANTMENT, true), "server targets Enchantment");
-        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ENCHANTMENT, true).size() == 3, "Enchantment has 3 common hooks");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ENCHANTMENT, true).size() == 6, "Enchantment has 6 common hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true), "server targets RedstoneWireBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, false), "client targets RedstoneWireBlock");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true).size() == 4,
@@ -8180,6 +8181,9 @@ public final class Mc264HooksTest {
         check(HostCoreRuntime.ENTITY_MIRROR_RING_CAPACITY == 16L * 1024L * 1024L, "entity mirror ring capacity is 16 MiB");
         check("minecraft:speed".equals(HostCoreRuntime.canonicalVanillaEffectId(1)), "canonicalVanillaEffectId(1)");
         check(HostCoreRuntime.canonicalVanillaEffectId(0) == null, "canonicalVanillaEffectId(0) is null");
+        check("minecraft:breath_of_the_nautilus".equals(HostCoreRuntime.canonicalVanillaEffectId(40)), "canonicalVanillaEffectId(40)");
+        check("minecraft:freezing".equals(HostCoreRuntime.canonicalVanillaEffectId(41)), "canonicalVanillaEffectId(41)");
+        check(HostCoreRuntime.canonicalVanillaEffectId(42) == null, "canonicalVanillaEffectId(42) is null");
         McntDefs.EnchantmentDef enc = new McntDefs.EnchantmentDef(0, "marrow:test", 1L, 0, 11, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0);
         check(McntDefs.synthesizeEnchantmentJson(enc, HostAbi.MC_26_4_1, "marrow:test") != null, "McntDefs accepts MC_26_4_1");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER_LIST, true), "server targets PlayerList");

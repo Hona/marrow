@@ -408,6 +408,13 @@ priv fn fuse_validate_recipe_json(pack_path: str, raw: [u8], mc_code: u32) -> Ve
                 }
             }
         }
+    } else if rtype == "marrow:custom_brewing" && is_26 {
+        let has_id: bool = root.get("id").is_some()
+        let has_in: bool = root.get("input").is_some() || root.get("base").is_some()
+        let has_rg: bool = root.get("reagent").is_some() || root.get("ingredient").is_some()
+        if !has_id || !has_in || !has_rg {
+            fuse_push_diag(mut out, pack_path, "marrow:custom_brewing requires 'id', 'input' (or 'base'), and 'reagent' (or 'ingredient')", true)
+        }
     } else if fuse_is_non_minecraft_id(rtype) {
         fuse_push_diag(mut out, pack_path, "custom recipe type '${rtype}' will not be loaded as a vanilla recipe", false)
         return out

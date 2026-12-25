@@ -261,3 +261,82 @@ test "issue_733_worldwrite_explode_codec_bounds_and_simhost" {
     assert rec[1u64] == SimExplosion { dim: 0i32, x: -0.5f64, y: 64.0f64, z: 0.0f64, power: 2.5f32, flags: EXPLODE_FIRE, by: ai.ENTITY_NULL }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn mpj1_zero_alloc_probe() -> bool {
+    let sp: ProjectileSpawnSpec = projectile_spawn_spec_default()
+    sp.entity_type_hash = 0x1234_5678_9ABC_DEF0u64
+    sp.pos = Vec3d { x: 1.5f64, y: 65.0f64, z: -2.25f64 }
+    sp.vel = Vec3d { x: 0.0f64, y: 0.2f64, z: 2.5f64 }
+    sp.base_damage = 6.0f32
+    sp.pierce_level = 3u8
+    sp.loyalty_level = 2u8
+    sp.flags = PROJ_SPAWN_CRIT | PROJ_SPAWN_TICK_HOOK
+    sp.armor_pierce_pct = 0.5f32
+    let sbuf: [u8; 128] = [0u8; 128]
+    if !encode_projectile_spawn_spec(sp, mut sbuf) { return false }
+    let .Some(sp2) = decode_projectile_spawn_spec(sbuf) else { return false }
+    if sp2.entity_type_hash != sp.entity_type_hash || sp2.pos.x != sp.pos.x || sp2.vel.z != sp.vel.z
+        || sp2.base_damage != sp.base_damage || sp2.pierce_level != sp.pierce_level
+        || sp2.loyalty_level != sp.loyalty_level || sp2.flags != sp.flags || sp2.armor_pierce_pct != sp.armor_pierce_pct
+    { return false }
+
+    let ev: ProjectileEvent = ProjectileEvent {
+        kind: PROJ_EV_HIT_ENTITY, face: 255u8, flags: PROJ_EV_FLAG_CRIT, dim: 0i32,
+        projectile: ai.EntityId { bits: (1u64 << 32u64) | 11u64 },
+        damage: 7.5f32,
+        owner: ai.EntityId { bits: (1u64 << 32u64) | 1u64 },
+        target: ai.EntityId { bits: (1u64 << 32u64) | 22u64 },
+        entity_type_hash: 0x1111u64, item_hash: 0x2222u64, item_meta_id: 5u32, def_id: 2u32,
+        pos: Vec3d { x: 1.0f64, y: 64.5f64, z: 3.0f64 },
+        bx: 1i32, by: 64i32, bz: 3i32, block_state_id: 0u32, age_ticks: 12u32,
+        weapon_hash: 0x3333u64, weapon_meta_id: 7u32,
+    }
+    let ebuf: [u8; 128] = [0u8; 128]
+    if !encode_projectile_event(mut ebuf, ev) { return false }
+    // Verify offset 28 aligns with HF_COMBAT_LOOT_OUT_AMT.
+    if wire.HF_COMBAT_LOOT_OUT_AMT - wire.HF_COMBAT_LOOT_MAILBOX != 28u64 { return false }
+    if f32.from_bits(wire.get_u32_le(ebuf, 28u64)) != 7.5f32 { return false }
+    let .Some(ev2) = decode_projectile_event(ebuf) else { return false }
+    ev2.kind == ev.kind && ev2.face == ev.face && ev2.flags == ev.flags && ev2.projectile == ev.projectile
+        && ev2.damage == ev.damage && ev2.owner == ev.owner && ev2.target == ev.target
+        && ev2.entity_type_hash == ev.entity_type_hash && ev2.item_hash == ev.item_hash
+        && ev2.item_meta_id == ev.item_meta_id && ev2.def_id == ev.def_id
+        && ev2.pos.x == ev.pos.x && ev2.pos.y == ev.pos.y && ev2.pos.z == ev.pos.z
+        && ev2.bx == ev.bx && ev2.by == ev.by && ev2.bz == ev.bz && ev2.age_ticks == ev.age_ticks
+        && ev2.weapon_hash == ev.weapon_hash && ev2.weapon_meta_id == ev.weapon_meta_id
+}
+
+test "pillar_m_pr3_projectiles_explode_combat_and_effects" {
+    assert EFFECT_BREATH_OF_THE_NAUTILUS == 40u16 && EFFECT_FREEZING == 41u16
+    assert ED_FLAG_IS_PASSENGER == (1u32 << 13u32)
+    assert CRAFT_KIND_CRAFTING == 0u32 && CRAFT_KIND_BREWING == 1u32 && CRAFT_KIND_BREW_TAKE == 2u32
+    assert mpj1_zero_alloc_probe()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    sim_set_player_attack_strength(s, 0.75f32)
+    provide { SimHost(s) } {
+        assert WorldRead.player_attack_strength(1u32, 0.5f32) == 0.75f32
+        assert WorldWrite.player_reset_attack_strength(1u32)
+        assert WorldRead.player_attack_strength(1u32, 0.5f32) == 0.0f32
+        let sp: ProjectileSpawnSpec = projectile_spawn_spec_default()
+        sp.entity_type_hash = std.hash.xxh64("sw:iron_arrow", 0u64)
+        let pid: u64 = WorldWrite.spawn_projectile_ex(sp)
+        assert pid != 0u64
+        assert WorldWrite.projectile_set_state(pid, PROJ_STATE_RETURNING | PROJ_STATE_NO_PHYSICS, PROJ_STATE_RETURNING | PROJ_STATE_NO_PHYSICS, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 0u64)
+        assert !WorldWrite.projectile_set_state(0u64, PROJ_STATE_DISCARD, 0u32, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 0u64)
+        assert WorldWrite.entity_set_invulnerable_time(pid, 10i32)
+        assert WorldWrite.set_armor_pierce_out(0.5f32)
+        assert !WorldWrite.set_armor_pierce_out(1.5f32)
+        assert WorldWrite.player_start_using_item(1u32, USE_HAND_MAIN)
+        assert WorldWrite.player_start_using_item(1u32, USE_HAND_STOP)
+        assert !WorldWrite.player_start_using_item(1u32, 7u8)
+    }
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.entity_combat.armor_pierce_out == 0.5f32
+            && st.entity_combat.last_invuln_ticks == 10i32
+            && st.entity_combat.last_use_hand == USE_HAND_STOP
+    })
+    assert ok
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

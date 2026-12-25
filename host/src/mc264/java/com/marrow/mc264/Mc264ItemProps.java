@@ -142,7 +142,7 @@ public final class Mc264ItemProps {
         com.marrow.hostcore.HostCoreRuntime runtime
     ) {
         ItemExtras ex = it.extras != null ? it.extras : ItemExtras.NONE;
-        Item.Properties props = buildItemProperties(it, runtime.itemMeta(it.defId), runtime.diagnostics());
+        Item.Properties props = buildItemProperties(it, runtime.itemMeta(it.defId), runtime.diagnostics(), runtime);
         Block paired = null;
         if (!ex.blockId.isEmpty()) {
             paired = byId.get(ex.blockId);
@@ -238,6 +238,44 @@ public final class Mc264ItemProps {
                     "Spawn egg " + it.id + " references unknown entity_id " + spawnEggTarget);
             }
         }
+        com.marrow.hostcore.McntExtDir.ItemExt2Def ext2 = runtime != null ? runtime.itemExt2(effHash) : null;
+        if (ext2 != null) {
+            if (ext2.armorPiercePct() > 0.0f) {
+                Mc264Projectiles.registerItemArmorPierce(effHash, ext2.armorPiercePct());
+            }
+            if (!ext2.extraEnchants().isEmpty()) {
+                Mc264BlockEntityNbt.registerExtraSupportedEnchants(effHash, ext2.extraEnchants(), ext2.extraEnchantsPrimary());
+            }
+            if (ext2.itemBase() == com.marrow.hostcore.McntExtDir.ITEM_BASE_ARROW) {
+                if (ex.dispenseBehavior.isEmpty()) {
+                    props.dispensed(net.minecraft.core.dispenser.DispenseBehaviorIds.DEFAULT_PROJECTILE);
+                }
+                long entHash = com.marrow.hostcore.Xxh64.hash(ext2.refId());
+                return net.minecraft.core.Registry.register(
+                    BuiltInRegistries.ITEM, key,
+                    new MarrowRangedItems.MarrowArrowItem(effHash, entHash, ext2.armorPiercePct(), props, runtime));
+            }
+            if (ext2.itemBase() == com.marrow.hostcore.McntExtDir.ITEM_BASE_BOW) {
+                return net.minecraft.core.Registry.register(
+                    BuiltInRegistries.ITEM, key,
+                    new MarrowRangedItems.MarrowBowItem(
+                        effHash, it.flags, ext2,
+                        ex.hasFlag(ItemExtras.FLAG_EXPLICIT_START_USE),
+                        ex.hasFlag(ItemExtras.FLAG_CAN_SWEEP),
+                        props, runtime));
+            }
+            if (ext2.itemBase() == com.marrow.hostcore.McntExtDir.ITEM_BASE_CROSSBOW) {
+                props.component(DataComponents.CHARGED_PROJECTILES,
+                    net.minecraft.world.item.component.ChargedProjectiles.EMPTY);
+                return net.minecraft.core.Registry.register(
+                    BuiltInRegistries.ITEM, key,
+                    new MarrowRangedItems.MarrowCrossbowItem(
+                        effHash, it.flags, ext2,
+                        ex.hasFlag(ItemExtras.FLAG_EXPLICIT_START_USE),
+                        ex.hasFlag(ItemExtras.FLAG_CAN_SWEEP),
+                        props, runtime));
+            }
+        }
         boolean isProj = Mc264ThrownItem.isDispenseProjectileItem(effHash);
         if (isProj && ex.dispenseBehavior.isEmpty()) {
             props.dispensed(net.minecraft.core.dispenser.DispenseBehaviorIds.DEFAULT_PROJECTILE);
@@ -250,6 +288,9 @@ public final class Mc264ItemProps {
             ex.hasFlag(ItemExtras.FLAG_NO_BLOCK_TRANSFORM),
             ex.hasFlag(ItemExtras.FLAG_UPRIGHT_SPEAR_HOLD),
             ex.hasFlag(ItemExtras.FLAG_INDESTRUCTIBLE_AT_ONE));
+        item.setCombatFlags(
+            ex.hasFlag(ItemExtras.FLAG_CAN_SWEEP),
+            ex.hasFlag(ItemExtras.FLAG_EXPLICIT_START_USE));
         return net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, item);
     }
 
@@ -260,7 +301,14 @@ public final class Mc264ItemProps {
 
     /** Builds a fresh {@link Item.Properties} populated from {@code it}, optional {@code MITM} {@code meta}, and {@code MITX} {@code it.extras}. */
     public static Item.Properties buildItemProperties(ItemDef88 it, McntDefs.ItemMeta meta, HostDiagRing diag) {
-        return applyItemProperties(new Item.Properties(), it, meta, diag);
+        return applyItemProperties(new Item.Properties(), it, meta, diag, null);
+    }
+
+    /** Builds a fresh {@link Item.Properties} including optional {@code MEXT} {@code MIT2} and {@code MIAM} records. */
+    public static Item.Properties buildItemProperties(
+        ItemDef88 it, McntDefs.ItemMeta meta, HostDiagRing diag, HostCoreRuntime runtime
+    ) {
+        return applyItemProperties(new Item.Properties(), it, meta, diag, runtime);
     }
 
     /** Applies all {@link ItemDef88} and {@link ItemExtras} fields onto {@code props} and returns it. */
@@ -270,6 +318,12 @@ public final class Mc264ItemProps {
 
     /** Applies all {@link ItemDef88}, optional {@link McntDefs.ItemMeta}, and {@link ItemExtras} fields onto {@code props}. */
     static Item.Properties applyItemProperties(Item.Properties props, ItemDef88 it, McntDefs.ItemMeta meta, HostDiagRing diag) {
+        return applyItemProperties(props, it, meta, diag, null);
+    }
+
+    static Item.Properties applyItemProperties(
+        Item.Properties props, ItemDef88 it, McntDefs.ItemMeta meta, HostDiagRing diag, HostCoreRuntime runtime
+    ) {
         Objects.requireNonNull(props, "props");
         Objects.requireNonNull(it, "it");
         ItemExtras ex = it.extras != null ? it.extras : ItemExtras.NONE;
@@ -408,6 +462,64 @@ public final class Mc264ItemProps {
                     AttributeModifier.Operation.ADD_VALUE),
                 EquipmentSlotGroup.MAINHAND
             );
+        }
+
+        if (runtime != null) {
+            long effHash = Mc264RegistrySwap.effectiveHash(it.idHash, it.id);
+            com.marrow.hostcore.McntExtDir.ItemExt2Def ext2 = runtime.itemExt2(effHash);
+            if (ext2 != null) {
+                if (ext2.disableBlockingSecs() > 0.0f) {
+                    int dmgPerAtk = ex.hasFlag(ItemExtras.FLAG_HAS_WEAPON_DAMAGE)
+                        ? ex.weaponDamagePerAttack : (isWeapon ? 1 : (isTool ? 2 : 1));
+                    props.component(DataComponents.WEAPON, new Weapon(dmgPerAtk, ext2.disableBlockingSecs()));
+                }
+                if (ext2.blocksAttacks()) {
+                    float angle = ext2.blockAngleDeg() > 0.0f ? ext2.blockAngleDeg() : 90.0f;
+                    props.component(DataComponents.BLOCKS_ATTACKS,
+                        new net.minecraft.world.item.component.BlocksAttacks(
+                            ext2.blockDelaySecs(),
+                            1.0f,
+                            List.of(new net.minecraft.world.item.component.BlocksAttacks.DamageReduction(
+                                angle, java.util.Optional.empty(), 0.0f, ext2.blockDamageFactor())),
+                            net.minecraft.world.item.component.BlocksAttacks.ItemDamageFunction.DEFAULT,
+                            java.util.Optional.empty(),
+                            java.util.Optional.of(net.minecraft.sounds.SoundEvents.SHIELD_BLOCK),
+                            java.util.Optional.of(net.minecraft.sounds.SoundEvents.SHIELD_BREAK)));
+                }
+                if (!ext2.blockTransformerId().isEmpty()) {
+                    Identifier btId = Identifier.tryParse(ext2.blockTransformerId());
+                    if (btId != null) {
+                        props.delayedHolderComponent(
+                            DataComponents.BLOCK_TRANSFORMER,
+                            ResourceKey.create(Registries.BLOCK_TRANSFORMER, btId));
+                    } else if (diag != null) {
+                        diag.warn("MIT2_BLOCK_TRANSFORMER", "Item " + it.id + " has invalid block_transformer_id " + ext2.blockTransformerId());
+                    }
+                }
+            }
+            List<com.marrow.hostcore.McntExtDir.ItemAttrModDef> extraMods = runtime.itemAttrMods(effHash);
+            if (!extraMods.isEmpty()) {
+                EquipmentSlotGroup[] groups = EquipmentSlotGroup.values();
+                for (com.marrow.hostcore.McntExtDir.ItemAttrModDef am : extraMods) {
+                    Identifier aid = Identifier.tryParse(am.attrId());
+                    Identifier mid = Identifier.tryParse(am.modifierId());
+                    if (aid == null || mid == null) continue;
+                    var holderOpt = BuiltInRegistries.ATTRIBUTE.get(aid);
+                    if (holderOpt.isEmpty()) {
+                        if (diag != null) diag.warn("MIAM_ATTRIBUTE", "Item " + it.id + " references unknown attribute " + am.attrId());
+                        continue;
+                    }
+                    AttributeModifier.Operation op = switch (am.operation()) {
+                        case 1 -> AttributeModifier.Operation.ADD_MULTIPLIED_BASE;
+                        case 2 -> AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL;
+                        default -> AttributeModifier.Operation.ADD_VALUE;
+                    };
+                    EquipmentSlotGroup grp = (am.slotGroup() >= 0 && am.slotGroup() < groups.length)
+                        ? groups[am.slotGroup()] : EquipmentSlotGroup.MAINHAND;
+                    attrs = ensureBuilder(attrs);
+                    attrs.add(holderOpt.get(), new AttributeModifier(mid, am.amount(), op), grp);
+                }
+            }
         }
 
         if (attrs != null) {

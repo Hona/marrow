@@ -261,6 +261,16 @@ pub struct SimEntityCombatState {
     pub item_default_snbt: Vec<SimItemDefaultSnbt>
     /// Recorded `WorldWrite.explode` calls accepted on loaded chunks.
     pub explosions: Vec<SimExplosion>
+    /// Simulated projectiles spawned via `spawn_projectile_ex`.
+    pub projectiles: Vec<SimProjectile>
+    /// Last simulated `set_armor_pierce_out` fraction.
+    pub armor_pierce_out: f32
+    /// Simulated `player_attack_strength` scale (`0.0..=1.0`, default `1.0`).
+    pub attack_strength: f32
+    /// Last simulated `entity_set_invulnerable_time` ticks.
+    pub last_invuln_ticks: i32
+    /// Last simulated `player_start_using_item` hand (`255` = stopped/none).
+    pub last_use_hand: u8
 }
 
 /// Creates an empty `SimEntityCombatState`.
@@ -277,6 +287,11 @@ pub fn SimEntityCombatState.new() -> SimEntityCombatState {
         trait_scalars: Vec.new<SimTraitScalar>()
         item_default_snbt: Vec.new<SimItemDefaultSnbt>()
         explosions: Vec.new<SimExplosion>()
+        projectiles: Vec.new<SimProjectile>()
+        armor_pierce_out: 0.0f32
+        attack_strength: 1.0f32
+        last_invuln_ticks: 0i32
+        last_use_hand: 255u8
     }
 }
 

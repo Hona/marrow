@@ -424,6 +424,33 @@ pub const STRIDE_SPAWN_EGG: u32 = 24u32
 /// Maximum `SpawnEggItem` bindings in one `MSEG` sub-table (`4096`).
 pub const SPAWN_EGG_MAX_COUNT: u64 = 4096u64
 
+/// Little-endian 4-byte magic word (`"MPRJ"`, `0x4A52504D`) for the `MEXT` projectile-extras sub-table.
+pub const PROJ_EXTRA_MAGIC: u32 = 0x4A52_504Du32
+/// Binary format version of the `MPRJ` sub-table (`1`).
+pub const PROJ_EXTRA_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MPRJ` record (`40` bytes).
+pub const STRIDE_PROJ_EXTRA: u32 = 40u32
+/// Maximum `MPRJ` records in one sub-table (`4096`).
+pub const PROJ_EXTRA_MAX_COUNT: u64 = 4096u64
+
+/// Little-endian 4-byte magic word (`"MIT2"`, `0x3254494D`) for the `MEXT` item-base & combat-extras sub-table.
+pub const ITEM_EXT2_MAGIC: u32 = 0x3254_494Du32
+/// Binary format version of the `MIT2` sub-table (`1`).
+pub const ITEM_EXT2_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MIT2` record (`64` bytes).
+pub const STRIDE_ITEM_EXT2: u32 = 64u32
+/// Maximum `MIT2` records in one sub-table (`8192`).
+pub const ITEM_EXT2_MAX_COUNT: u64 = 8192u64
+
+/// Little-endian 4-byte magic word (`"MIAM"`, `0x4D41494D`) for the `MEXT` item attribute-modifier sub-table.
+pub const ITEM_ATTR_MOD_MAGIC: u32 = 0x4D41_494Du32
+/// Binary format version of the `MIAM` sub-table (`1`).
+pub const ITEM_ATTR_MOD_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MIAM` record (`48` bytes).
+pub const STRIDE_ITEM_ATTR_MOD: u32 = 48u32
+/// Maximum `MIAM` records in one sub-table (`16384`).
+pub const ITEM_ATTR_MOD_MAX_COUNT: u64 = 16384u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

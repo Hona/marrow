@@ -42,6 +42,12 @@ pub const EFFECT_WITHER: u16 = 20u16
 /// Canonical vanilla status effect ID: Absorption.
 pub const EFFECT_ABSORPTION: u16 = 22u16
 
+/// Canonical vanilla status effect ID: Breath of the Nautilus (26.4.1).
+pub const EFFECT_BREATH_OF_THE_NAUTILUS: u16 = 40u16
+
+/// Canonical vanilla status effect ID: Freezing (26.4.1).
+pub const EFFECT_FREEZING: u16 = 41u16
+
 /// Maximum number of modifiers stored per `AttributeSet`.
 pub const ATTR_MOD_CAPACITY: u64 = 16u64
 

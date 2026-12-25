@@ -786,6 +786,9 @@ public final class Mc264EntityInspect {
         if (e.isSpectator()) {
             flags |= ServerEventCodec.ED_FLAG_SPECTATOR;
         }
+        if (e.isPassenger()) {
+            flags |= ServerEventCodec.ED_FLAG_IS_PASSENGER;
+        }
         if (e instanceof LivingEntity le) {
             flags |= ServerEventCodec.ED_FLAG_LIVING;
             health = safeF32(le.getHealth());
