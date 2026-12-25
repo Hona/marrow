@@ -539,9 +539,28 @@ test "pack reports exact asset errors, leaves no partial marrow, and check and f
         assert w101[0u64].contains("101 bytes") && w101[0u64].contains("100 bytes limit")
         assert !w101[0u64].contains("unpacked assets use")
 
-        // Overflow-safe percentage math and 256 MiB 80% boundary (214,748,364 -> 79%, 214,748,365 -> 80%).
+        // Entry-count 80% warning boundary using src (7 files): 7/9 = 77% silent, 7/8 = 87% warns,
+        // 7/7 = 100% warns, 7/6 emits only the refusal warning.
+        let ew_77: Vec<str> = Vec.new<str>()
+        collect_mod_pack_asset_warnings_with_limits("demo", src, Vec.new<str>(), 10_000u64, 10_000u64, 9u64, mut ew_77)
+        assert ew_77.is_empty()
+        let ew_87: Vec<str> = Vec.new<str>()
+        collect_mod_pack_asset_warnings_with_limits("demo", src, Vec.new<str>(), 10_000u64, 10_000u64, 8u64, mut ew_87)
+        assert ew_87.len() == 1u64 && ew_87[0u64].contains("87%") && ew_87[0u64].contains("7 / 8 files")
+        assert !ew_87[0u64].contains("marrow pack will refuse")
+        let ew_100: Vec<str> = Vec.new<str>()
+        collect_mod_pack_asset_warnings_with_limits("demo", src, Vec.new<str>(), 10_000u64, 10_000u64, 7u64, mut ew_100)
+        assert ew_100.len() == 1u64 && ew_100[0u64].contains("100%") && ew_100[0u64].contains("7 / 7 files")
+        let ew_over: Vec<str> = Vec.new<str>()
+        collect_mod_pack_asset_warnings_with_limits("demo", src, Vec.new<str>(), 10_000u64, 10_000u64, 6u64, mut ew_over)
+        assert ew_over.len() == 1u64 && ew_over[0u64].contains("exceeding the 6-entry limit")
+        assert !ew_over[0u64].contains("assets layer uses")
+
+        // Overflow-safe percentage math and 256 MiB / 32,768-entry 80% boundaries.
         assert pack_asset_usage_pct(214_748_364u64, manifest.MAX_ASSETS_ARCHIVE_BYTES, false) == 79u64
         assert pack_asset_usage_pct(214_748_365u64, manifest.MAX_ASSETS_ARCHIVE_BYTES, false) == 80u64
+        assert pack_asset_usage_pct(26_214u64, manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64(), false) == 79u64
+        assert pack_asset_usage_pct(26_215u64, manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64(), false) == 80u64
         assert pack_asset_usage_pct(std.u64.MAX, std.u64.MAX, false) == 100u64
         assert pack_asset_usage_pct(0u64, 0u64, false) == 0u64
         assert pack_asset_usage_pct(1u64, 100u64, true) == 100u64

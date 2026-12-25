@@ -3003,6 +3003,7 @@ priv fn append_pack_asset_warnings(
     mod_id: str,
     scan: PackAssetScan,
     max_bytes: u64,
+    max_entries: u64,
     mut out: Vec<str>,
 ) {
     let show_n: u64 = if scan.file_issues.len() < PACK_ASSET_WARN_CAP {
@@ -3037,6 +3038,12 @@ priv fn append_pack_asset_warnings(
             out.push("mod '${mod_id}': unpacked assets use ${pct}% of the ${limit_s} marrow pack limit (${used_s}, ${scan.total_bytes} / ${max_bytes} bytes)")
         }
     }
+    if scan.file_count <= max_entries && max_entries > 0u64 {
+        let epct: u64 = pack_asset_usage_pct(scan.file_count, max_entries, false)
+        if epct >= PACK_ASSET_WARN_PCT {
+            out.push("mod '${mod_id}': assets layer uses ${epct}% of the ${max_entries}-entry marrow pack limit (${scan.file_count} / ${max_entries} files)")
+        }
+    }
 }
 
 priv fn collect_mod_pack_asset_warnings_with_limits(
@@ -3049,7 +3056,7 @@ priv fn collect_mod_pack_asset_warnings_with_limits(
     mut out: Vec<str>,
 ) needs { std.sys.Fs } {
     let scan: PackAssetScan = scan_mod_pack_assets_with_limits(mod_dir, excluded_keys, max_bytes, max_entry_bytes, max_entries)
-    append_pack_asset_warnings(mod_id, scan, max_bytes, mut out)
+    append_pack_asset_warnings(mod_id, scan, max_bytes, max_entries, mut out)
 }
 
 priv fn collect_mod_pack_asset_warnings(
@@ -3081,7 +3088,7 @@ priv fn check_collect_pack_asset_warnings(
     if scan.file_count > 0u64 {
         usage_lines.push(format_pack_asset_usage_line(mod_id, scan, max_bytes, max_entries))
     }
-    append_pack_asset_warnings(mod_id, scan, max_bytes, mut warnings)
+    append_pack_asset_warnings(mod_id, scan, max_bytes, max_entries, mut warnings)
 }
 
 priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
