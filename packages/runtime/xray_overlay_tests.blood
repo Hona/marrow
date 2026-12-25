@@ -292,3 +292,56 @@ test "xray_overlay HUD emits semantic nodes, never captures mouse, and hides und
         }
     }
 }
+
+test "xray_overlay hud.hidden clears cached UI tree without HUD dispatch and preserves modal" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, false)
+
+        assert sp_call_c_set_config(0u64, gpu.HUD_HIDDEN_CFG_KEY, "0") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.xray", "1") == CTL_OK
+        let _h0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let tree_vis: str = test_str_query(wire.QUERY_UI_TREE_JSON, 0u64)
+        assert tree_vis.contains("mod:marrow/xray.plate")
+
+        // Setting hud.hidden=1 clears the cached tree immediately even when the host skips HOOK_HUD_2D.
+        raw_write_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X, 500u32)
+        assert sp_call_c_set_config(0u64, gpu.HUD_HIDDEN_CFG_KEY, "1") == CTL_OK
+        let tree_hid: str = test_str_query(wire.QUERY_UI_TREE_JSON, 0u64)
+        assert tree_hid.contains("\"nodes\":[]")
+        assert !tree_hid.contains("mod:marrow/xray.plate")
+        assert raw_read_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X) == 0u32
+
+        // Open built-in modal 0xFF01 while F1 is active: hud.hidden=1 must keep the modal tree intact.
+        wbt_open_0xff01(f_addr, cc)
+        let _hm: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let tree_modal_before: str = test_str_query(wire.QUERY_UI_TREE_JSON, 0u64)
+        assert tree_modal_before.contains("mod:marrow/wb.panel")
+        assert sp_call_c_set_config(0u64, gpu.HUD_HIDDEN_CFG_KEY, "1") == CTL_OK
+        let tree_modal_after: str = test_str_query(wire.QUERY_UI_TREE_JSON, 0u64)
+        assert tree_modal_after.contains("mod:marrow/wb.panel")
+
+        // Closing 0xFF01 while F1 stays active and re-pushing hud.hidden=1 drops the stale modal tree.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "close") == CTL_OK
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+        assert sp_call_c_set_config(0u64, gpu.HUD_HIDDEN_CFG_KEY, "1") == CTL_OK
+        let tree_closed: str = test_str_query(wire.QUERY_UI_TREE_JSON, 0u64)
+        assert tree_closed.contains("\"nodes\":[]")
+        assert !tree_closed.contains("mod:marrow/wb.panel")
+    }
+}

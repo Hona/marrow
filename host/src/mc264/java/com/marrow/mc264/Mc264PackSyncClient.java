@@ -1669,6 +1669,17 @@ public final class Mc264PackSyncClient {
         if (closed || !runtime.isInitialized() || runtime.isShutdown()) {
             return;
         }
+        if (mc != null && !mc.isRunning()) {
+            // Client is exiting (after Minecraft.stop() / "Stopping!"): skip baseline swap,
+            // registry rebuild, and async resource-pack reload so worker threads cannot race
+            // VirtualPackV2.close(). Keep swappedFromBaseline and remote_session=true so
+            // rt_shutdown flushes any dirty remote mod configs to remote_cfg_dir, never config/.
+            this.pendingBaselineRestore = false;
+            if (swappedFromBaseline) {
+                runtime.publishSessionState(false, true);
+            }
+            return;
+        }
         if (mc != null && !isSafeToSwap(mc)) {
             this.pendingBaselineRestore = true;
             if (swappedFromBaseline) {
@@ -1734,7 +1745,7 @@ public final class Mc264PackSyncClient {
         runtime.publishHostServiceCapsMask(HostCoreRuntime.computeHostServiceCapsMask(false, true));
         runtime.syncHooksMask();
 
-        if (triggerReload && mc != null) {
+        if (triggerReload && mc != null && mc.isRunning()) {
             long mySwapGen = swapGen.incrementAndGet();
             CompletableFuture<Void> reload = mc.reloadResourcePacks();
             this.activeReloadFuture = reload;

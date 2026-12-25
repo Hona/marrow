@@ -1519,6 +1519,21 @@ priv fn md_prefer_javaw(java_exe: str, headless: bool) -> str needs { std.sys.Fs
     java_exe.clone()
 }
 
+/// Returns `true` when `p` exists and resolves (following symlinks, such as Homebrew's
+/// `/opt/homebrew/opt/openjdk@25/bin/java`) to a regular file. Keeps `bab_fs_is_file`
+/// non-following for copy and log-preservation guards.
+priv fn md_java_bin_exists(p: str) -> bool needs { std.sys.Fs } {
+    if p.len() == 0u64 {
+        return false
+    }
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Locates an appropriate Java executable for `version` (JRE 8 for `1.7.10`, JDK 25
 /// otherwise). Returns `(path, found_on_disk)`.
 pub fn mc_driver_find_java(version: str, prism_root: str, explicit: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
@@ -1572,7 +1587,7 @@ pub fn mc_driver_find_java(version: str, prism_root: str, explicit: str) -> (str
     let ci: u64 = 0u64
     while ci < cands.len() {
         let p: str = cands[ci].clone()
-        if p.len() > 0u64 && bab_fs_is_file(p) {
+        if p.len() > 0u64 && md_java_bin_exists(p) {
             return (resolve_abs_path(p), true)
         }
         ci += 1u64

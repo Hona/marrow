@@ -7,12 +7,17 @@ import com.marrow.hostcore.Xxh64;
 import com.mojang.datafixers.util.Pair;
 import com.mojang.serialization.Lifecycle;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -24,7 +29,15 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.packs.PackLocationInfo;
+import net.minecraft.server.packs.PackResources;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.repository.PackSource;
+import net.minecraft.server.packs.resources.IoSupplier;
+import net.minecraft.server.packs.resources.MultiPackResourceManager;
+import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
@@ -94,6 +107,9 @@ public final class Mc264WorldgenAdditionsTest {
             try {
                 testMultiModPoolAndProcessorAdditions();
                 testGroupCapFilteringFixedZeroAndRanged();
+                testExtraDataLayerConfiguredFeatureRemap();
+            } catch (IOException e) {
+                throw new AssertionError("Unexpected IOException", e);
             } finally {
                 Mc264WorldgenAdditions.reset();
             }
@@ -264,6 +280,122 @@ public final class Mc264WorldgenAdditionsTest {
                     "count 2 always hits max_per_structure=2");
             }
             check(sawCap1 && sawCap2, "ranged cap 1..2 produces both 1 and 2 across seeds");
+        }
+
+        private static void testExtraDataLayerConfiguredFeatureRemap() throws IOException {
+            String legacyOre = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":13,"
+                + "\"discard_chance_on_air_exposure\":1.0,\"targets\":[{\"target\":"
+                + "{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:stone_ore_replaceables\"},"
+                + "\"state\":{\"Name\":\"minecraft:iron_ore\"}}]}}";
+            String nativeWin = "{\"type\":\"minecraft:no_op\"}";
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            mountEntries(vp, 0, List.of(
+                Map.entry("data/mekanism/worldgen/configured_feature/ore_fluorite_buried.json",
+                    "{\"type\":\"mekanism:ore\",\"config\":{}}"),
+                Map.entry("data/mekanism/worldgen/placed_feature/ore_fluorite_buried.json",
+                    "{\"feature\":\"mekanism:ore_fluorite_buried\",\"placement\":[{\"type\":\"mekanism:disableable\"}]}"),
+                Map.entry("marrow_layers/1/data/mekanism/worldgen/configured_feature/ore_fluorite_buried.json",
+                    legacyOre),
+                Map.entry("marrow_layers/1/data/mekanism/worldgen/placed_feature/ore_fluorite_buried.json",
+                    "{\"feature\":\"mekanism:ore_fluorite_buried\",\"placement\":[{\"type\":\"minecraft:in_square\"}]}"),
+                Map.entry("marrow_layers/1/data/mekanism/worldgen/feature/native_win.json", nativeWin),
+                Map.entry("marrow_layers/1/data/mekanism/worldgen/configured_feature/native_win.json", legacyOre),
+                Map.entry("marrow_layers/1/data/mekanism/worldgen/placed_feature/dangling.json",
+                    "{\"feature\":\"mekanism:missing_ore\",\"placement\":[]}")
+            ));
+            MarrowPackResources.syncRuntimeRegistries(vp);
+
+            PackLocationInfo loc = new PackLocationInfo(
+                MarrowPackResources.PACK_ID, Component.literal("Marrow"), PackSource.BUILT_IN, Optional.empty());
+            MarrowPackResources layer0 = new MarrowPackResources(loc, vp, 0);
+            MarrowPackResources layer1 = new MarrowPackResources(loc, vp, 1);
+
+            Identifier oreFeatId = Identifier.fromNamespaceAndPath(
+                "mekanism", "worldgen/feature/ore_fluorite_buried.json");
+            Identifier nativeWinId = Identifier.fromNamespaceAndPath(
+                "mekanism", "worldgen/feature/native_win.json");
+            Identifier orePlacedId = Identifier.fromNamespaceAndPath(
+                "mekanism", "worldgen/placed_feature/ore_fluorite_buried.json");
+            Identifier danglingId = Identifier.fromNamespaceAndPath(
+                "mekanism", "worldgen/placed_feature/dangling.json");
+
+            check(layer1.getResource(PackType.CLIENT_RESOURCES, oreFeatId) == null,
+                "extra data layer ignores CLIENT_RESOURCES");
+            IoSupplier<InputStream> directOre = layer1.getResource(PackType.SERVER_DATA, oreFeatId);
+            check(directOre != null, "layer 1 getResource maps configured_feature -> worldgen/feature");
+            String translated;
+            try (InputStream in = directOre.get()) {
+                translated = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            check(!translated.contains("\"config\"") && translated.contains("\"state\":\"minecraft:iron_ore\""),
+                "layer 1 configured_feature is flattened via translateConfiguredFeature264: " + translated);
+
+            IoSupplier<InputStream> directNative = layer1.getResource(PackType.SERVER_DATA, nativeWinId);
+            check(directNative != null, "layer 1 native worldgen/feature served");
+            try (InputStream in = directNative.get()) {
+                check(nativeWin.equals(new String(in.readAllBytes(), StandardCharsets.UTF_8)),
+                    "layer 1 native worldgen/feature takes precedence over legacy configured_feature");
+            }
+
+            Map<Identifier, String> listedFeatures = new LinkedHashMap<>();
+            List<Identifier> listedOrder = new ArrayList<>();
+            layer1.listResources(PackType.SERVER_DATA, "mekanism", "worldgen/feature", (id, sup) -> {
+                listedOrder.add(id);
+                try (InputStream in = sup.get()) {
+                    listedFeatures.put(id, new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
+            });
+            check(listedOrder.size() == 2 && listedFeatures.containsKey(oreFeatId) && listedFeatures.containsKey(nativeWinId),
+                "layer 1 listResources(worldgen/feature) emits mapped + native without duplicates: " + listedOrder);
+            check(nativeWin.equals(listedFeatures.get(nativeWinId)),
+                "layer 1 listResources keeps native worldgen/feature over legacy configured_feature");
+            check(!listedFeatures.get(oreFeatId).contains("\"config\""),
+                "layer 1 listResources translates legacy configured_feature");
+
+            List<Identifier> listedWg = new ArrayList<>();
+            layer1.listResources(PackType.SERVER_DATA, "mekanism", "worldgen", (id, sup) -> listedWg.add(id));
+            check(listedWg.contains(oreFeatId), "layer 1 listResources(worldgen) includes mapped worldgen/feature");
+
+            List<PackResources> stack = List.of(layer0, layer1);
+            try (MultiPackResourceManager rm = new MultiPackResourceManager(PackType.SERVER_DATA, stack)) {
+                Map<Identifier, Resource> feats = rm.listResources("worldgen/feature", id -> id.getPath().endsWith(".json"));
+                Map<Identifier, Resource> placed = rm.listResources("worldgen/placed_feature", id -> id.getPath().endsWith(".json"));
+                check(feats.containsKey(oreFeatId) && rm.getResource(oreFeatId).isPresent(),
+                    "stacked ResourceManager resolves layer 1 worldgen/feature/ore_fluorite_buried.json");
+                check(placed.containsKey(orePlacedId) && !placed.containsKey(danglingId),
+                    "stacked ResourceManager keeps valid placed_feature and drops dangling placed_feature");
+            }
+        }
+
+        private static void mountEntries(VirtualPackV2 vp, int slot, List<Map.Entry<String, String>> raw) {
+            record E(byte[] path, long hash, byte[] data) {}
+            List<E> sorted = new ArrayList<>(raw.size());
+            for (Map.Entry<String, String> kv : raw) {
+                byte[] p = kv.getKey().getBytes(StandardCharsets.UTF_8);
+                byte[] d = kv.getValue().getBytes(StandardCharsets.UTF_8);
+                sorted.add(new E(p, Xxh64.hash(p, 0, p.length, 0L), d));
+            }
+            sorted.sort((a, b) -> Long.compareUnsigned(a.hash(), b.hash()));
+            int n = sorted.size();
+            byte[] vfs = new byte[n * VirtualPackV2.ASSET_ENTRY_STRIDE];
+            ByteBuffer bb = ByteBuffer.wrap(vfs).order(ByteOrder.LITTLE_ENDIAN);
+            ByteArrayOutputStream arena = new ByteArrayOutputStream();
+            for (int i = 0; i < n; i++) {
+                E e = sorted.get(i);
+                int pOff = arena.size();
+                arena.writeBytes(e.path());
+                int dOff = arena.size();
+                arena.writeBytes(e.data());
+                bb.putLong(i * 8, e.hash());
+                bb.putInt(8 * n + i * 4, pOff);
+                bb.putInt(12 * n + i * 4, e.path().length);
+                bb.putLong(16 * n + i * 8, dOff);
+                bb.putInt(24 * n + i * 4, e.data().length);
+                bb.putInt(28 * n + i * 4, 0);
+            }
+            vp.mountSlot(slot, vfs, arena.toByteArray());
         }
 
         private static PoolElementStructurePiece makePiece(StructurePoolElement el) {

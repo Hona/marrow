@@ -15084,6 +15084,10 @@ priv fn apply_config_inner(
     rt_world_query_refresh_cfg_key(mut b_sl87[0u64], key, val)
     rt_item_comp_refresh_cfg_key(mut b_sl87[0u64], key, val)
     rt_port_filter_refresh_cfg_key(mut b_sl87[0u64], key, val)
+    let clear_hidden_hud_tree: bool = core.initialized
+        && core.builtin_screen == 0u16
+        && key == gpu.HUD_HIDDEN_CFG_KEY
+        && bcfg.parse_bool_scalar(val) == .Some(true)
     b_sl87[0u64].config.insert(key, val)
     if clear_stale_look {
         b_sl87[0u64].config.insert("bloodstream.look", "")
@@ -15102,6 +15106,27 @@ priv fn apply_config_inner(
         }
     }
     rt_box_put<HostBridge>(bh, move b_bx87)
+    if clear_hidden_hud_tree {
+        // When F1 hides the HUD with no built-in modal (0xFF01/0xFF02) open, the host skips
+        // HOOK_HUD_2D. Drop the prior frame's semantic nodes so GET /tree and QUERY_UI_TREE_JSON
+        // never report visually hidden HUD overlays as visible.
+        let uh_hh: u64 = ui_handle()
+        if uh_hh != 0u64 {
+            let ctx_hh_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh_hh)
+            let ctx_hh_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_hh_bx)
+            ctx_hh_sl[0u64].nodes.clear()
+            ctx_hh_sl[0u64].hovered_ingredient = 0u64
+            ctx_hh_sl[0u64].hovered_item = .None
+            ui.clear_exclusions(mut ctx_hh_sl[0u64])
+            ui.reset_double_click(mut ctx_hh_sl[0u64])
+            rt_prune_stale_ctx_focus(mut ctx_hh_sl[0u64], true)
+            rt_box_put<ui.UiContext>(uh_hh, move ctx_hh_bx)
+        }
+        core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+        rt_release_focused_captured_keys(mut core)
+        let fa_hh: u64 = core.frame_addr
+        write_right_excl_x(mut core, fa_hh, 0i32)
+    }
     0i32
 }
 

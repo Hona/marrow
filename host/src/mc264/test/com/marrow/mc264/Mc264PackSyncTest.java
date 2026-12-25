@@ -1422,6 +1422,50 @@ public final class Mc264PackSyncTest {
             }
             check(declineClears && discClears,
                 "declineAndDisconnect and handleDisconnectedSession clear same-pack remote config");
+
+            // Bytecode check: restoreBaselineNowOrDefer guards both swap/fullRebuild and
+            // reloadResourcePacks with Minecraft.isRunning() so quitting never reloads packs.
+            int firstIsRunning = -1;
+            int lastIsRunning = -1;
+            int firstSetControl = -1;
+            int fullRebuildIdx = -1;
+            int reloadIdx = -1;
+            int publishAfterFirstGuard = -1;
+            for (java.lang.classfile.ClassElement ce : cm) {
+                if (ce instanceof java.lang.classfile.MethodModel mm
+                    && "restoreBaselineNowOrDefer".equals(mm.methodName().stringValue())) {
+                    int idx = 0;
+                    for (java.lang.classfile.CodeElement el : mm.code().orElseThrow()) {
+                        if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                            String name = inv.name().stringValue();
+                            if ("isRunning".equals(name)) {
+                                if (firstIsRunning < 0) {
+                                    firstIsRunning = idx;
+                                }
+                                lastIsRunning = idx;
+                            } else if ("publishSessionState".equals(name)
+                                && firstIsRunning >= 0 && firstSetControl < 0 && publishAfterFirstGuard < 0) {
+                                publishAfterFirstGuard = idx;
+                            } else if ("setControl".equals(name) && firstSetControl < 0) {
+                                firstSetControl = idx;
+                            } else if ("fullRebuild".equals(name) && fullRebuildIdx < 0) {
+                                fullRebuildIdx = idx;
+                            } else if ("reloadResourcePacks".equals(name) && reloadIdx < 0) {
+                                reloadIdx = idx;
+                            }
+                        }
+                        idx++;
+                    }
+                }
+            }
+            check(firstIsRunning >= 0 && firstSetControl > firstIsRunning && fullRebuildIdx > firstIsRunning,
+                "restoreBaselineNowOrDefer checks mc.isRunning() before swap_begin and fullRebuild (first="
+                    + firstIsRunning + ", ctl=" + firstSetControl + ", rebuild=" + fullRebuildIdx + ")");
+            check(publishAfterFirstGuard > firstIsRunning && publishAfterFirstGuard < firstSetControl,
+                "restoreBaselineNowOrDefer preserves remote session state in early shutdown return");
+            check(lastIsRunning > fullRebuildIdx && reloadIdx > lastIsRunning,
+                "restoreBaselineNowOrDefer re-checks mc.isRunning() before reloadResourcePacks (last="
+                    + lastIsRunning + ", reload=" + reloadIdx + ")");
         }
     }
 
