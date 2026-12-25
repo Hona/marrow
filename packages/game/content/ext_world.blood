@@ -77,8 +77,10 @@ pub const MBX2_LIGHT_DAMPEN_FULL: u32 = 1u32 << 2u32
 pub const MBX2_STICKY_SHIFT: u32 = 3u32
 /// `MBX2` bitmask for the 3-bit piston stickiness mode (`STICKY_*`, bits `3..5`).
 pub const MBX2_STICKY_MASK: u32 = 7u32 << MBX2_STICKY_SHIFT
+/// `BlockExt2Def.flags` bit 6: apply `BlockBehaviour.Properties.friction` from `friction` (record offset `+36`, `0.0 < friction <= 1.0`).
+pub const MBX2_HAS_FRICTION: u32 = 1u32 << 6u32
 /// Bitmask of all valid `MBX2_*` flag bits.
-pub const MBX2_FLAGS_MASK: u32 = MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR | MBX2_LIGHT_DAMPEN_FULL | MBX2_STICKY_MASK
+pub const MBX2_FLAGS_MASK: u32 = MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR | MBX2_LIGHT_DAMPEN_FULL | MBX2_STICKY_MASK | MBX2_HAS_FRICTION
 
 /// `MBX2` piston stickiness mode: not sticky (default).
 pub const STICKY_NONE: u8 = 0u8
@@ -152,6 +154,8 @@ pub struct BlockExt2Def {
     pub sound_set_len: u32
     /// Optional `xxh64("ns:path", 0)` of the block left behind when a sheep's `EatBlockGoal` grazes this block (`0` = none).
     pub graze_revert_hash: u64
+    /// Optional `BlockBehaviour.Properties.friction` (`0.0 < friction <= 1.0` when `MBX2_HAS_FRICTION` is set, else `0.0`).
+    pub friction: f32
 }
 
 @derive(Copy)
@@ -278,6 +282,7 @@ priv fn find_or_add_mbx2(mut b: ContentPackBuilder, block_hash: u64) -> u64 {
             sound_set_off: empty_id
             sound_set_len: 0u32
             graze_revert_hash: 0u64
+            friction: 0.0f32
         }
     })
     idx
@@ -295,6 +300,13 @@ pub fn ContentPackBuilder.set_block_sound_set(mut b: ContentPackBuilder, ns: str
 pub fn ContentPackBuilder.set_block_speed_factor(mut b: ContentPackBuilder, ns: str, path: str, factor: f32) {
     let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
     b.block_ext2[idx].def.speed_factor = factor
+}
+
+/// Sets `BlockBehaviour.Properties.friction` (`0.0 < friction <= 1.0`, e.g. `0.8` for slime) on block `ns:path`.
+pub fn ContentPackBuilder.set_block_friction(mut b: ContentPackBuilder, ns: str, path: str, friction: f32) {
+    let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
+    b.block_ext2[idx].def.flags = b.block_ext2[idx].def.flags | MBX2_HAS_FRICTION
+    b.block_ext2[idx].def.friction = friction
 }
 
 /// Sets `Entity.makeStuckInBlock` speed multipliers (`0.0 < xz, y <= 1.0`) on block `ns:path`.
@@ -350,6 +362,11 @@ priv fn is_valid_mbx2(d: BlockExt2Def) -> bool {
         && std.f32.is_finite(d.speed_factor) && d.speed_factor >= 0.0f32 && d.speed_factor <= 16.0f32
         && std.f32.is_finite(d.stuck_speed_xz) && d.stuck_speed_xz >= 0.0f32 && d.stuck_speed_xz <= 1.0f32
         && std.f32.is_finite(d.stuck_speed_y) && d.stuck_speed_y >= 0.0f32 && d.stuck_speed_y <= 1.0f32
+        && (if (d.flags & MBX2_HAS_FRICTION) != 0u32 {
+            std.f32.is_finite(d.friction) && d.friction > 0.0f32 && d.friction <= 1.0f32
+        } else {
+            d.friction.to_bits() == 0u32
+        })
 }
 
 priv fn append_mspn_subtable(mut b: ContentPackBuilder, mut out: std.bytes.Bytes) -> Result<Option<MextDirRec>, ContentError> {
@@ -502,7 +519,7 @@ priv fn append_mbx2_subtable(mut b: ContentPackBuilder, spans: Vec<StrSpan>, mut
         out.push_u32_le(d.stuck_speed_y.to_bits())
         out.push_u32_le(d.sound_set_off)
         out.push_u32_le(d.sound_set_len)
-        out.push_u32_le(0u32)
+        out.push_u32_le(if (d.flags & MBX2_HAS_FRICTION) != 0u32 { d.friction.to_bits() } else { 0u32 })
         out.push_u64_le(d.graze_revert_hash)
         i += 1u64
     }
@@ -546,6 +563,7 @@ priv fn read_mbx2_at(raw: [u8], at: u64) -> BlockExt2Def {
         sound_set_off: wire.get_u32_le(raw, at + 28u64)
         sound_set_len: wire.get_u32_le(raw, at + 32u64)
         graze_revert_hash: wire.get_u64_le(raw, at + 40u64)
+        friction: wire.get_f32_le(raw, at + 36u64)
     }
 }
 
@@ -594,7 +612,7 @@ priv fn validate_mext_world_body(raw: [u8], po: u64, pl: u64, spans: MextSpans) 
         while i < spans.mbx2.count {
             let at: u64 = spans.mbx2.off + i * spans.mbx2.stride
             let d: BlockExt2Def = read_mbx2_at(raw, at)
-            if !is_valid_mbx2(d) || wire.get_u32_le(raw, at + 36u64) != 0u32 || (i > 0u64 && d.block_hash <= prev) {
+            if !is_valid_mbx2(d) || (i > 0u64 && d.block_hash <= prev) {
                 return .Err(.MalformedPacket)
             }
             if d.sound_set_len > 0u32 {
@@ -645,6 +663,7 @@ priv fn merge_mext_world_tables(raw: [u8], view: ContentPackView, mut b: Content
                 sound_set_off: sid
                 sound_set_len: 0u32
                 graze_revert_hash: d.graze_revert_hash
+                friction: d.friction
             }
         }
         i += 1u32

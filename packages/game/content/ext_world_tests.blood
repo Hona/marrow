@@ -72,3 +72,28 @@ test "menb_boats_zombie_mspn_mzmb_mbx2_and_part_colored_roundtrip" {
     bad_stuck.set_block_stuck_speed("ru", "x", 2.0f32, 0.5f32)
     assert bad_stuck.finish_checked() is .Err(.MalformedPacket)
 }
+test "mbx2_friction_and_mblx_flags_hi_roundtrip" {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_block("if", "pink_slime_block", be_plain_block())
+    let ex: BlockExtras = block_extras_default()
+    ex.flags_hi = MBLX_HI_STICKY_SLIME | MBLX_HI_SUSTAIN_FUNGUS_BONEMEAL
+    assert b.set_block_extras("if", "pink_slime_block", ex)
+    b.set_block_friction("if", "pink_slime_block", 0.8f32)
+    let .Ok(raw) = b.finish_checked() else { assert false; return }
+    let rv: [u8] = raw.view_of()
+    let .Ok(v) = ContentPackView.open(rv) else { assert false; return }
+    assert v.block_ext2_count() == 1u32
+    let .Some(d) = v.block_ext2_at(rv, 0u32) else { assert false; return }
+    assert (d.flags & MBX2_HAS_FRICTION) != 0u32
+    assert d.friction.to_bits() == 0.8f32.to_bits()
+    let .Some(be) = v.block_extras(rv, 0u32) else { assert false; return }
+    assert be.flags_hi == (MBLX_HI_STICKY_SLIME | MBLX_HI_SUSTAIN_FUNGUS_BONEMEAL)
+
+    // Invalid friction (> 1.0 and 0.0) fails closed.
+    let bad1: ContentPackBuilder = ContentPackBuilder.new()
+    bad1.set_block_friction("if", "bad", 1.5f32)
+    assert bad1.finish_checked() is .Err(.MalformedPacket)
+    let bad2: ContentPackBuilder = ContentPackBuilder.new()
+    bad2.set_block_friction("if", "bad", 0.0f32)
+    assert bad2.finish_checked() is .Err(.MalformedPacket)
+}

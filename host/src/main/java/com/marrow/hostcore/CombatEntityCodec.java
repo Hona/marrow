@@ -48,6 +48,54 @@ public final class CombatEntityCodec {
     public static final int SYNC_OP_PLAYER_SET_BREAK_SPEED_MULT = 516;
     /** Mutating server-only sync op: {@code WorldWrite.entity_set_size} ({@code 16 B -> 1 B}). */
     public static final int SYNC_OP_ENTITY_SET_SIZE = 517;
+    /** Server-only: query {@code LivingEntity.getExperienceReward} (12 B -> 4 B i32). */
+    public static final int SYNC_OP_ENTITY_XP_REWARD = 518;
+    /** Server-only: match a {@code RecipeType.BREWING} recipe (36 B -> 16 B stack). */
+    public static final int SYNC_OP_MATCH_BREWING = 519;
+    /** Common: read resolved {@code PotionContents.getAllEffects()} (16 B -> 4 + 20*N B). */
+    public static final int SYNC_OP_ITEM_POTION_EFFECTS = 520;
+    /** Server-only: query {@code ChunkGenerator.getMobsAt} weighted spawn list (24 B -> 4 + 16*N B). */
+    public static final int SYNC_OP_BIOME_MOBS_AT = 521;
+    /** Common: read {@code DataComponents.FIREWORKS} summary (12 B -> 12 B). */
+    public static final int SYNC_OP_ITEM_FIREWORKS_INFO = 522;
+    /** Server-only: invoke {@code Shearable.shear} with optional drop capture (28 B -> 4 + 16*N B). */
+    public static final int SYNC_OP_ENTITY_SHEAR = 523;
+    /** Server-only: roll a {@code LootTable} ({@code CHEST}/{@code FISHING}/{@code ENTITY}/{@code GIFT}) (72 B -> 4 + 16*N B). */
+    public static final int SYNC_OP_ROLL_LOOT_TABLE = 524;
+    /** Server-only: roll {@code EnchantmentHelper.enchantItem} (40 B -> 16 B stack). */
+    public static final int SYNC_OP_ENCHANT_ITEM_RANDOM = 525;
+    /** Server-only: call {@code ServerLevel.destroyBlockProgress} (24 B -> 1 B bool). */
+    public static final int SYNC_OP_SET_BLOCK_DESTROY_PROGRESS = 526;
+    /** Server-only: call {@code Player.startAutoSpinAttack} (12 B -> 1 B bool). */
+    public static final int SYNC_OP_PLAYER_SPIN_ATTACK = 527;
+
+    // --- WorldWrite.roll_loot_table param sets & flags ---
+    public static final int LOOT_SET_CHEST = 0;
+    public static final int LOOT_SET_FISHING = 1;
+    public static final int LOOT_SET_ENTITY = 2;
+    public static final int LOOT_SET_GIFT = 3;
+    public static final int LOOT_SET_MAX = 3;
+    public static final int LOOT_ROLL_AS_PLAYER = 1 << 0;
+    public static final int LOOT_ROLL_FLAGS_MASK = LOOT_ROLL_AS_PLAYER;
+
+    // --- WorldRead.biome_mobs_at categories & wire bounds ---
+    public static final int MOB_CAT_MONSTER = 0;
+    public static final int MOB_CAT_CREATURE = 1;
+    public static final int MOB_CAT_AMBIENT = 2;
+    public static final int MOB_CAT_AXOLOTLS = 3;
+    public static final int MOB_CAT_UNDERGROUND_WATER_CREATURE = 4;
+    public static final int MOB_CAT_WATER_CREATURE = 5;
+    public static final int MOB_CAT_WATER_AMBIENT = 6;
+    public static final int MOB_CAT_MISC = 7;
+    public static final int MOB_CAT_MAX = 7;
+    public static final int MOB_SPAWN_ENTRY_BYTES = 16;
+    public static final int BIOME_MOBS_MAX_OUT = 128;
+
+    // --- Fireworks, enchanting & spin-attack bounds ---
+    public static final int FIREWORKS_INFO_BYTES = 12;
+    public static final int ENCHANT_LEVEL_MAX = 255;
+    public static final int SPIN_ATTACK_MAX_TICKS = 200;
+    public static final float SPIN_ATTACK_MAX_DAMAGE = 1024.0f;
 
     // --- WorldRead.entity_save_nbt flags & bounds ---
     public static final int ENTITY_SAVE_STRIP_UUID = 1 << 0;

@@ -8074,6 +8074,81 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         total.to_i64()
     }
+    fn entity_xp_reward(entity: ai.EntityId, as_player: bool) -> i32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 { return -1i32 }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        req[8u64] = if as_player { 1u8 } else { 0u8 }
+        let resp: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_XP_REWARD, req, mut resp) else { return -1i32 }
+        if n < 4u64 { -1i32 } else { wire.get_i32_le(resp, 0u64) }
+    }
+    fn match_brewing(dim: i32, input: StackHandle, reagent: StackHandle) -> StackHandle {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || stack_handle_is_empty(input) || stack_handle_is_empty(reagent) { return stack_handle_empty() }
+        let req: [u8; 36] = [0u8; 36]
+        wire.put_i32_le(mut req, 0u64, dim)
+        let _a: bool = encode_stack16(mut req, 4u64, input)
+        let _b: bool = encode_stack16(mut req, 20u64, reagent)
+        let resp: [u8; 16] = [0u8; 16]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_MATCH_BREWING, req, mut resp) else { return stack_handle_empty() }
+        if n < 16u64 { stack_handle_empty() } else { decode_stack16(resp, 0u64) }
+    }
+    fn item_potion_effects(item_hash: u64, meta_id: u32, mut out: [EntityEffect]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID || out.len() == 0u64 { return 0u32 }
+        let want: u64 = if out.len() < ENTITY_MAX_EFFECTS.to_u64() { out.len() } else { ENTITY_MAX_EFFECTS.to_u64() }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        wire.put_u32_le(mut req, 12u64, want.to_u32())
+        let resp: [u8; 1284] = [0u8; 1284]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_POTION_EFFECTS, req, mut resp[0u64..(4u64 + want * ENTITY_EFFECT_WIRE_BYTES)])
+        if rc < 4i32 { return 0u32 }
+        let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        let avail: u64 = (rc.to_u64() - 4u64) / ENTITY_EFFECT_WIRE_BYTES
+        let n0: u64 = if cnt < avail { cnt } else { avail }
+        let n: u64 = if n0 < want { n0 } else { want }
+        let i: u64 = 0u64
+        while i < n {
+            let at: u64 = 4u64 + i * ENTITY_EFFECT_WIRE_BYTES
+            out[i] = decode_entity_effect(resp[at..(at + ENTITY_EFFECT_WIRE_BYTES)]) ?? entity_effect_empty()
+            i += 1u64
+        }
+        n.to_u32()
+    }
+    fn biome_mobs_at(dim: i32, x: i32, y: i32, z: i32, category: u8, mut out: [MobSpawnEntry]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || category > MOB_CAT_MAX || out.len() == 0u64 { return 0u32 }
+        let want: u64 = if out.len() < BIOME_MOBS_MAX_OUT { out.len() } else { BIOME_MOBS_MAX_OUT }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = category
+        wire.put_u32_le(mut req, 20u64, want.to_u32())
+        let resp: [u8; 2052] = [0u8; 2052]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BIOME_MOBS_AT, req, mut resp[0u64..(4u64 + want * 16u64)])
+        if rc < 4i32 { return 0u32 }
+        let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        let avail: u64 = (rc.to_u64() - 4u64) / 16u64
+        let n0: u64 = if cnt < avail { cnt } else { avail }
+        let n: u64 = if n0 < want { n0 } else { want }
+        let i: u64 = 0u64
+        while i < n {
+            let at: u64 = 4u64 + i * 16u64
+            out[i] = decode_mob_spawn_entry(resp[at..(at + 16u64)]) ?? mob_spawn_entry_empty()
+            i += 1u64
+        }
+        n.to_u32()
+    }
+    fn item_fireworks_info(item_hash: u64, meta_id: u32) -> Option<FireworksInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        let resp: [u8; 12] = [0u8; 12]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_FIREWORKS_INFO, req, mut resp) else { return .None }
+        if n < 12u64 { .None } else { decode_fireworks_info(resp) }
+    }
     fn entity_save_nbt(entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !entity_save_nbt_args_ok(entity, flags) {
             return -1i64
@@ -11195,6 +11270,93 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_i32_le(mut req, 20u64, z)
         wire.put_u32_le(mut req, 24u64, mult.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SET_BREAK_SPEED_MULT, req)
+    }
+    fn entity_shear(entity: ai.EntityId, tool_hash: u64, tool_meta: u32, capture_drops: bool, mut out: [LootStack]) -> i32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || entity.bits == 0u64 { return -1i32 }
+        let want: u64 = if !capture_drops { 0u64 } else if out.len() < LOOT_MAX_STACKS { out.len() } else { LOOT_MAX_STACKS }
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u64_le(mut req, 8u64, tool_hash)
+        wire.put_u32_le(mut req, 16u64, tool_meta)
+        req[20u64] = if capture_drops { 1u8 } else { 0u8 }
+        wire.put_u32_le(mut req, 24u64, want.to_u32())
+        let resp: [u8; 4100] = [0u8; 4100]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SHEAR, req, mut resp[0u64..(4u64 + want * 16u64)])
+        if rc < 4i32 { return -1i32 }
+        let cnt: i32 = wire.get_i32_le(resp, 0u64)
+        if cnt <= 0i32 { return cnt }
+        let avail: u64 = (rc.to_u64() - 4u64) / 16u64
+        let n0: u64 = if cnt.to_u64() < avail { cnt.to_u64() } else { avail }
+        let n: u64 = if n0 < want { n0 } else { want }
+        let i: u64 = 0u64
+        while i < n {
+            let at: u64 = 4u64 + i * 16u64
+            out[i] = decode_loot_stack(resp[at..(at + 16u64)]) ?? loot_stack_empty()
+            i += 1u64
+        }
+        n.to_i32()
+    }
+    fn roll_loot_table(dim: i32, table_hash: u64, param_set: u8, origin: Vec3d, entity: ai.EntityId, tool_hash: u64, tool_meta: u32, luck: f32, flags: u32, mut out: [LootStack]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !roll_loot_table_args_ok(param_set, origin, luck, flags) || out.len() == 0u64 { return 0u32 }
+        let want: u64 = if out.len() < LOOT_MAX_STACKS { out.len() } else { LOOT_MAX_STACKS }
+        let req: [u8; 72] = [0u8; 72]
+        wire.put_i32_le(mut req, 0u64, dim)
+        req[4u64] = param_set
+        wire.put_u64_le(mut req, 8u64, table_hash)
+        wire.put_u64_le(mut req, 16u64, origin.x.to_bits())
+        wire.put_u64_le(mut req, 24u64, origin.y.to_bits())
+        wire.put_u64_le(mut req, 32u64, origin.z.to_bits())
+        wire.put_u64_le(mut req, 40u64, entity.bits)
+        wire.put_u64_le(mut req, 48u64, tool_hash)
+        wire.put_u32_le(mut req, 56u64, tool_meta)
+        wire.put_u32_le(mut req, 60u64, luck.to_bits())
+        wire.put_u32_le(mut req, 64u64, flags)
+        wire.put_u32_le(mut req, 68u64, want.to_u32())
+        let resp: [u8; 4100] = [0u8; 4100]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ROLL_LOOT_TABLE, req, mut resp[0u64..(4u64 + want * 16u64)])
+        if rc < 4i32 { return 0u32 }
+        let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        let avail: u64 = (rc.to_u64() - 4u64) / 16u64
+        let n0: u64 = if cnt < avail { cnt } else { avail }
+        let n: u64 = if n0 < want { n0 } else { want }
+        let i: u64 = 0u64
+        while i < n {
+            let at: u64 = 4u64 + i * 16u64
+            out[i] = decode_loot_stack(resp[at..(at + 16u64)]) ?? loot_stack_empty()
+            i += 1u64
+        }
+        n.to_u32()
+    }
+    fn enchant_item_random(dim: i32, stack: StackHandle, level: i32, tag_hash: u64, seed: u64) -> StackHandle {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || stack_handle_is_empty(stack) || level <= 0i32 { return stack_handle_empty() }
+        let req: [u8; 40] = [0u8; 40]
+        wire.put_i32_le(mut req, 0u64, dim)
+        let _a: bool = encode_stack16(mut req, 4u64, stack)
+        wire.put_i32_le(mut req, 20u64, level)
+        wire.put_u64_le(mut req, 24u64, tag_hash)
+        wire.put_u64_le(mut req, 32u64, seed)
+        let resp: [u8; 16] = [0u8; 16]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENCHANT_ITEM_RANDOM, req, mut resp) else { return stack_handle_empty() }
+        if n < 16u64 { stack_handle_empty() } else { decode_stack16(resp, 0u64) }
+    }
+    fn set_block_destroy_progress(dim: i32, breaker_id: i32, x: i32, y: i32, z: i32, stage: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, breaker_id)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        wire.put_i32_le(mut req, 20u64, stage)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_DESTROY_PROGRESS, req)
+    }
+    fn player_spin_attack(player_id: u32, ticks: i32, damage: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !player_spin_attack_args_ok(player_id, ticks, damage) { return false }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, ticks)
+        wire.put_u32_le(mut req, 8u64, damage.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SPIN_ATTACK, req)
     }
     fn write_chunk_sections(dim: i32, cx: i32, cz: i32, sec_y: i32, flags: u32, palette: [u32], indices: [u16]) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }

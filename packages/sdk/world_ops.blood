@@ -479,6 +479,8 @@ pub struct SimWorldOpsState {
     pub opened_vanilla_menus: Vec<(u32, u8)>
     /// Simulated entity-control, SNBT snapshot, BE extra-tick, and break-speed state.
     pub entity_ctrl: SimEntityControlState
+    /// Simulated industry/automation state (loot, brewing, shearing, enchanting, biome mobs, fireworks).
+    pub industry: SimIndustryState
 }
 
 /// Constructs an empty `SimWorldOpsState`.
@@ -500,6 +502,7 @@ pub fn SimWorldOpsState.new() -> SimWorldOpsState {
         block_shapes: Map.new<u64, Vec<BlockShapeBox>>(),
         opened_vanilla_menus: Vec.new<(u32, u8)>(),
         entity_ctrl: SimEntityControlState.new(),
+        industry: SimIndustryState.new(),
     }
 }
 

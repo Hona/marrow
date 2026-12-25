@@ -99,6 +99,7 @@ public final class Mc264Hooks {
     public static final String ENTITY_TRAITS = "com/marrow/mc264/Mc264EntityTraits";
     public static final String ENTITY_TRAITS_CLIENT = "com/marrow/mc264/Mc264EntityTraitsClient";
     public static final String ENTITY_CONTROL = "com/marrow/mc264/Mc264EntityControl";
+    public static final String INDUSTRY_OPS = "com/marrow/mc264/Mc264IndustryOps";
     public static final String PROJECTILES = "com/marrow/mc264/Mc264Projectiles";
     public static final String CUSTOM_BREWING = "com/marrow/mc264/MarrowCustomBrewingRecipe";
     public static final String PICKUP_ANVIL = "com/marrow/mc264/Mc264PickupAnvil";
@@ -292,6 +293,12 @@ public final class Mc264Hooks {
         "net/minecraft/world/entity/ai/goal/EatBlockGoal";
     public static final String CLS_NETHERRACK_BLOCK =
         "net/minecraft/world/level/block/NetherrackBlock";
+    public static final String CLS_SERVER_LEVEL =
+        "net/minecraft/server/level/ServerLevel";
+    public static final String CLS_NETHER_FUNGUS_BLOCK =
+        "net/minecraft/world/level/block/NetherFungusBlock";
+    public static final String CLS_HUGE_FUNGUS_FEATURE =
+        "net/minecraft/world/level/levelgen/feature/HugeFungusFeature";
     public static final String CLS_BIOME =
         "net/minecraft/world/level/biome/Biome";
     public static final String CLS_CREATE_BUFFET_BIOME_LIST =
@@ -1561,6 +1568,30 @@ public final class Mc264Hooks {
                 BLOCK_POLISH, "setGrazedBlock",
                 "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;"
                     + "Lnet/minecraft/world/level/block/state/BlockState;I)Z")
+        )),
+        Map.entry(CLS_SERVER_LEVEL, List.of(
+            Hook.headVeto(
+                "addFreshEntity",
+                "(Lnet/minecraft/world/entity/Entity;)Z",
+                INDUSTRY_OPS, "onServerLevelAddFreshEntity",
+                "(Lnet/minecraft/world/entity/Entity;)Z",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_NETHER_FUNGUS_BLOCK, List.of(
+            Hook.redirectInvoke(
+                "isValidBonemealTarget",
+                "(Lnet/minecraft/world/level/LevelReader;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/BonemealSource;)Z",
+                InvokeMatch.first("net/minecraft/world/level/block/state/BlockState", "is", "(Ljava/lang/Object;)Z"),
+                INDUSTRY_OPS, "isValidFungusBase",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Ljava/lang/Object;)Z")
+        )),
+        Map.entry(CLS_HUGE_FUNGUS_FEATURE, List.of(
+            Hook.redirectInvoke(
+                "place",
+                "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z",
+                InvokeMatch.first("net/minecraft/world/level/block/state/BlockState", "is", "(Ljava/lang/Object;)Z"),
+                INDUSTRY_OPS, "isValidFungusBase",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Ljava/lang/Object;)Z")
         )),
         Map.entry(CLS_NETHERRACK_BLOCK, List.of(
             Hook.headVeto(

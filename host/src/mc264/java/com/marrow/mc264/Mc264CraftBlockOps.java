@@ -203,6 +203,7 @@ public final class Mc264CraftBlockOps {
         McntDefs.BlockExtras ex = bd.extras();
         if (ex != null) {
             Mc264BlockExtras.registerBlockFlags(blk, ex);
+            Mc264IndustryOps.registerBlockFlagsHi(blk, ex);
         }
         if (ex != null && (ex.fireIgnite() > 0 || ex.fireBurn() > 0)) {
             registerFireOdds(blk, ex.fireIgnite(), ex.fireBurn());

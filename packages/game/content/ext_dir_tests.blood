@@ -245,7 +245,7 @@ test "mext_mbtn_block_tint_roundtrip_merge_and_mblx_flags" {
     assert MBLX_CLIMBABLE_PLAYER_DRY == (1u32 << 30u32)
     assert MBLX_FLAGS_MASK == 0xFFFF_FFFFu32
     assert MBLX_HI_CREAKING_HEART == (1u32 << 0u32)
-    assert MBLX_FLAGS_HI_MASK == MBLX_HI_CREAKING_HEART
+    assert MBLX_FLAGS_HI_MASK == (MBLX_HI_CREAKING_HEART | MBLX_HI_STICKY_SLIME | MBLX_HI_SUSTAIN_FUNGUS_BONEMEAL)
     assert (MBLX_FLAGS_MASK & MBLX_DYNAMIC_SHAPE) == MBLX_DYNAMIC_SHAPE
     assert BLK_CROP == (1u32 << 21u32)
     assert BLK_EXPLOSION_IMMUNE == (1u32 << 22u32)
@@ -504,7 +504,7 @@ test "mpoi_and_mvpr_round_trip_and_merge" {
 
 test "MEXT MPOT, MENX, BLOCK_BASE_FLOWER_POT, MFLX_INVERTED_FLOW, and MBX2 sticky/dampen round-trip and merge" {
     assert MFLX_INVERTED_FLOW == (1u32 << 11u32) && MFLX_FLAGS_MASK == ((1u32 << 12u32) - 1u32)
-    assert MBX2_LIGHT_DAMPEN_FULL == (1u32 << 2u32) && MBX2_STICKY_SHIFT == 3u32 && MBX2_FLAGS_MASK == 0x3Fu32 && STICKY_MODE_MAX == 7u8
+    assert MBX2_LIGHT_DAMPEN_FULL == (1u32 << 2u32) && MBX2_STICKY_SHIFT == 3u32 && MBX2_FLAGS_MASK == 0x7Fu32 && STICKY_MODE_MAX == 7u8
     assert ENT_BASE_SLIME == 8u8 && ENT_BASE_ARMOR_STAND == 9u8 && ENT_BASE_ITEM_FRAME == 10u8 && ENT_BASE_MAX == 10u8
     assert block_base_uses_of(BLOCK_BASE_FLOWER_POT) && block_base_refs_block(BLOCK_BASE_FLOWER_POT)
 

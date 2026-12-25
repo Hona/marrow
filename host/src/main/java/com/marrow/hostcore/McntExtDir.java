@@ -258,8 +258,10 @@ public final class McntExtDir {
     public static final int MBX2_STICKY_SHIFT = 3;
     /** {@code MBX2} bitmask for the 3-bit piston stickiness mode ({@code STICKY_*}, bits {@code 3..5}). */
     public static final int MBX2_STICKY_MASK = 7 << MBX2_STICKY_SHIFT;
+    /** {@code MBX2} flag bit 6: apply {@code BlockBehaviour.Properties.friction} from {@code f32} at offset {@code +36}. */
+    public static final int MBX2_HAS_FRICTION = 1 << 6;
     public static final int MBX2_FLAGS_MASK =
-        MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR | MBX2_LIGHT_DAMPEN_FULL | MBX2_STICKY_MASK;
+        MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR | MBX2_LIGHT_DAMPEN_FULL | MBX2_STICKY_MASK | MBX2_HAS_FRICTION;
 
     /** Little-endian {@code "MPOI"} magic word ({@code 0x494F504D}) for declarative {@code PoiType} registration. */
     public static final int MPOI_MAGIC = 0x494F_504D;
@@ -405,12 +407,14 @@ public final class McntExtDir {
         float stuckSpeedXz,
         float stuckSpeedY,
         String soundSetId,
-        long grazeRevertHash
+        long grazeRevertHash,
+        float friction
     ) {
         public boolean beaconBeamRainbow() { return (flags & MBX2_BEACON_BEAM_RAINBOW) != 0; }
         public boolean isBeaconBeam() { return (flags & (MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR)) != 0; }
         public boolean lightDampenFull() { return (flags & MBX2_LIGHT_DAMPEN_FULL) != 0; }
         public int stickyMode() { return (flags & MBX2_STICKY_MASK) >>> MBX2_STICKY_SHIFT; }
+        public boolean hasFriction() { return (flags & MBX2_HAS_FRICTION) != 0; }
     }
 
     /** Decoded 16-byte {@code MPOT} effect entry. */
@@ -769,19 +773,25 @@ public final class McntExtDir {
             float stuckY = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 24));
             int sOff = Xxh64.le32(mcnt, at + 28);
             int sLen = Xxh64.le32(mcnt, at + 32);
-            int rsv = Xxh64.le32(mcnt, at + 36);
+            int rawFriction = Xxh64.le32(mcnt, at + 36);
+            boolean hasFriction = (flags & MBX2_HAS_FRICTION) != 0;
+            float friction = hasFriction ? Float.intBitsToFloat(rawFriction) : 0.0f;
+            boolean frictionOk = hasFriction
+                ? (Float.isFinite(friction) && friction > 0.0f && friction <= 1.0f)
+                : (rawFriction == 0);
             long grazeHash = le64(mcnt, at + 40);
             boolean floatsOk = Float.isFinite(speed) && speed >= 0.0f && speed <= 16.0f
                 && Float.isFinite(stuckXz) && stuckXz >= 0.0f && stuckXz <= 1.0f
-                && Float.isFinite(stuckY) && stuckY >= 0.0f && stuckY <= 1.0f;
-            if (bh == 0L || (flags & ~MBX2_FLAGS_MASK) != 0 || !floatsOk || rsv != 0) {
+                && Float.isFinite(stuckY) && stuckY >= 0.0f && stuckY <= 1.0f
+                && frictionOk;
+            if (bh == 0L || (flags & ~MBX2_FLAGS_MASK) != 0 || !floatsOk) {
                 throw new IllegalArgumentException("MBX2 invalid record at " + i);
             }
             if (i > 0 && Long.compareUnsigned(bh, prev) <= 0) {
                 throw new IllegalArgumentException("MBX2 block_hash unsorted or duplicate at " + i);
             }
             String soundSet = sLen > 0 ? readUtf8(mcnt, poolOff, poolLen, sOff, sLen) : "";
-            out[i] = new BlockExt2Def(bh, flags, beamArgb, speed, stuckXz, stuckY, soundSet, grazeHash);
+            out[i] = new BlockExt2Def(bh, flags, beamArgb, speed, stuckXz, stuckY, soundSet, grazeHash, friction);
             prev = bh;
         }
         return out;

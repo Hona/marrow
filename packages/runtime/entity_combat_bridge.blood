@@ -776,6 +776,7 @@ priv fn rt_is_wr_entity_combat_op(op: u32) -> bool {
         || op == marrow.OP_WR_PLAYER_ATTACK_STRENGTH
         || (op >= marrow.OP_WR_LOCAL_PLAYER_USE_STATE && op <= marrow.OP_WR_POTION_ID)
         || op == marrow.OP_WR_ENTITY_SAVE_NBT
+        || (op >= marrow.OP_WR_ENTITY_XP_REWARD && op <= marrow.OP_WR_ITEM_FIREWORKS_INFO)
 }
 
 priv fn rt_dispatch_wr_entity_combat(
@@ -885,6 +886,9 @@ priv fn rt_dispatch_wr_entity_combat(
         let total: u64 = 4u64 + cnt.to_u64() * marrow.POTION_INFO_BYTES
         return svc_reply_bytes(out_ptr, out_cap, buf[0u64..total])
     }
+    if op >= marrow.OP_WR_ENTITY_XP_REWARD && op <= marrow.OP_WR_ITEM_FIREWORKS_INFO {
+        return rt_dispatch_wr_industry(bh, op, in_bytes, out_ptr, out_cap)
+    }
     if op == marrow.OP_WR_ENTITY_SAVE_NBT {
         if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
@@ -950,6 +954,7 @@ priv fn rt_is_ww_entity_combat_op(op: u32) -> bool {
         || (op >= marrow.OP_WW_TICK_BLOCK_ENTITY && op <= marrow.OP_WW_PLAYER_SET_BREAK_SPEED_MULT)
         || op == marrow.OP_WW_ENTITY_SET_SIZE
         || op == marrow.OP_WW_EFFECT_APPLY_SET_RESULT
+        || (op >= marrow.OP_WW_ENTITY_SHEAR && op <= marrow.OP_WW_PLAYER_SPIN_ATTACK)
 }
 
 priv fn rt_dispatch_ww_entity_combat(
@@ -1111,6 +1116,9 @@ priv fn rt_dispatch_ww_entity_combat(
         rt_box_put<HostBridge>(bh, move b_bx)
         if ok && slen > 0u64 { wb_mark_slot(bh, mod_slot, true) }
         return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op >= marrow.OP_WW_ENTITY_SHEAR && op <= marrow.OP_WW_PLAYER_SPIN_ATTACK {
+        return rt_dispatch_ww_industry(bh, op, in_bytes, out_ptr, out_cap)
     }
     if op == marrow.OP_WW_TICK_BLOCK_ENTITY {
         if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }

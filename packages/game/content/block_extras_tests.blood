@@ -329,7 +329,7 @@ priv fn be_recompute_digest(mut buf: Vec<u8>) {
 
 test "MBLX flags_hi offset +28 layout, v1/v2 round-trip, and fail-closed validation" {
     assert MBLX_FLAGS_MASK == 0xFFFF_FFFFu32
-    assert MBLX_FLAGS_HI_MASK == MBLX_HI_CREAKING_HEART
+    assert MBLX_FLAGS_HI_MASK == (MBLX_HI_CREAKING_HEART | MBLX_HI_STICKY_SLIME | MBLX_HI_SUSTAIN_FUNGUS_BONEMEAL)
     assert block_extras_default().flags_hi == 0u32
 
     // Default-omission check must treat any non-zero flags_hi as non-default.

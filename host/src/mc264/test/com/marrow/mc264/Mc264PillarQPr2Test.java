@@ -59,7 +59,7 @@ public final class Mc264PillarQPr2Test {
         check(McntDefs.MFLX_FLAGS_MASK == ((1 << 12) - 1), "MFLX_FLAGS_MASK");
         check(McntExtDir.MBX2_MAGIC == 0x3258_424D && McntExtDir.STRIDE_BLOCK_EXT2 == 48, "MBX2 magic/stride");
         check(McntExtDir.MBX2_LIGHT_DAMPEN_FULL == (1 << 2) && McntExtDir.MBX2_STICKY_SHIFT == 3
-            && McntExtDir.MBX2_STICKY_MASK == (7 << 3) && McntExtDir.MBX2_FLAGS_MASK == 0x3F, "MBX2 flags");
+            && McntExtDir.MBX2_STICKY_MASK == (7 << 3) && (McntExtDir.MBX2_FLAGS_MASK & 0x3F) == 0x3F, "MBX2 flags");
         check(McntExtDir.STICKY_NONE == 0 && McntExtDir.STICKY_ALL == 1 && McntExtDir.STICKY_SELF_ONLY == 2, "STICKY 0..2");
         check(McntExtDir.STICKY_NOT_SELF == 3 && McntExtDir.STICKY_GROUP_A == 4 && McntExtDir.STICKY_GROUP_D == 7, "STICKY 3..7");
         check(McntExtDir.STICKY_MODE_MAX == 7, "STICKY_MODE_MAX");

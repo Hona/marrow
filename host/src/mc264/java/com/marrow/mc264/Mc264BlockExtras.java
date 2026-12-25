@@ -284,25 +284,27 @@ public final class Mc264BlockExtras {
 
     /** {@code PistonStructureResolver.isSticky(BlockState)} tailFilterReturn for {@code MBX2 STICKY_*}. */
     public static boolean filterPistonIsSticky(boolean orig, BlockState state) {
-        if (orig || stickyCount == 0 || state == null) return orig;
-        return STICKY_BLOCKS.containsKey(state.getBlock());
+        if (orig || state == null) return orig;
+        if (stickyCount != 0 && STICKY_BLOCKS.containsKey(state.getBlock())) return true;
+        return Mc264IndustryOps.filterPistonIsSticky(false, state);
     }
 
     /** {@code PistonStructureResolver.canStickToEachOther(BlockState, BlockState)} tailFilterReturn. */
     public static boolean filterPistonCanStick(boolean orig, BlockState a, BlockState b) {
-        if (stickyCount == 0 || a == null || b == null) return orig;
+        if (a == null || b == null) return orig;
+        if (stickyCount == 0) return Mc264IndustryOps.filterPistonCanStick(orig, a, b);
         Block ba = a.getBlock();
         Block bb = b.getBlock();
         Integer maObj = STICKY_BLOCKS.get(ba);
         Integer mbObj = STICKY_BLOCKS.get(bb);
-        if (maObj == null && mbObj == null) return orig;
+        if (maObj == null && mbObj == null) return Mc264IndustryOps.filterPistonCanStick(orig, a, b);
         int ma = maObj != null ? maObj.intValue() : com.marrow.hostcore.McntExtDir.STICKY_NONE;
         int mb = mbObj != null ? mbObj.intValue() : com.marrow.hostcore.McntExtDir.STICKY_NONE;
         return canStickModes(
             ma, mb, ba == bb,
-            a.is(net.minecraft.world.level.block.Blocks.SLIME_BLOCK),
+            a.is(net.minecraft.world.level.block.Blocks.SLIME_BLOCK) || Mc264IndustryOps.isStickySlime(a),
             a.is(net.minecraft.world.level.block.Blocks.HONEY_BLOCK),
-            b.is(net.minecraft.world.level.block.Blocks.SLIME_BLOCK),
+            b.is(net.minecraft.world.level.block.Blocks.SLIME_BLOCK) || Mc264IndustryOps.isStickySlime(b),
             b.is(net.minecraft.world.level.block.Blocks.HONEY_BLOCK)
         );
     }

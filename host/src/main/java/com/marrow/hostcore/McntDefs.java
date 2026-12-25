@@ -244,7 +244,11 @@ public final class McntDefs {
     /** High {@code MBLX} flag ({@code flags_hi} bit 0): block can host a bound vanilla {@code Creaking} via {@code WorldWrite.entity_bind_home} and receives {@code BEV_CREAKING_HURT}. */
     public static final int MBLX_HI_CREAKING_HEART = 1 << 0;
     /** Bitmask of all defined high {@code MBLX} flags stored in {@code flags_hi} at record offset {@code +28}. */
-    public static final int MBLX_FLAGS_HI_MASK = MBLX_HI_CREAKING_HEART;
+    public static final int MBLX_HI_STICKY_SLIME = 1 << 1;
+    /** {@code MBLX} {@code flags_hi} bit 2: allows {@code NetherFungusBlock} bonemeal and {@code HugeFungusFeature} placement on top. */
+    public static final int MBLX_HI_SUSTAIN_FUNGUS_BONEMEAL = 1 << 2;
+    /** Bitmask of all defined high {@code MBLX} flags stored in {@code flags_hi} at record offset {@code +28}. */
+    public static final int MBLX_FLAGS_HI_MASK = MBLX_HI_CREAKING_HEART | MBLX_HI_STICKY_SLIME | MBLX_HI_SUSTAIN_FUNGUS_BONEMEAL;
     public static final int PUSH_DEFAULT = 0;
     public static final int PUSH_PULL = 1;
     public static final int PUSH_POPPED = 2;

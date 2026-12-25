@@ -1,0 +1,104 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn ind_zero_alloc_probe() -> bool {
+    let me: MobSpawnEntry = MobSpawnEntry { type_hash: 0x1234_5678_9ABC_DEF0u64, weight: 95u32, min_count: 2u16, max_count: 4u16 }
+    let mb: [u8; 16] = [0u8; 16]
+    if !encode_mob_spawn_entry(mut mb, me) { return false }
+    if decode_mob_spawn_entry(mb) != .Some(me) { return false }
+
+    let fw: FireworksInfo = FireworksInfo {
+        flight_duration: 3u8, explosion_count: 2u16, total_colors: 5u16,
+        total_fade_colors: 1u16, trail_count: 1u16, twinkle_count: 2u16,
+    }
+    let fb: [u8; 12] = [0u8; 12]
+    if !encode_fireworks_info(mut fb, .Some(fw)) { return false }
+    if decode_fireworks_info(fb) != .Some(fw) { return false }
+    if !encode_fireworks_info(mut fb, .None) { return false }
+    if decode_fireworks_info(fb) is .Some(_) { return false }
+
+    let sh: StackHandle = StackHandle { key: resource.key_from_bits(0xCAFEu64), amount: 3i64, aux_val: 7u64 }
+    let sb: [u8; 16] = [0u8; 16]
+    if !encode_stack16(mut sb, 0u64, sh) { return false }
+    if decode_stack16(sb, 0u64) != sh { return false }
+
+    let o: Vec3d = Vec3d { x: 0.5f64, y: -60.0f64, z: 0.5f64 }
+    roll_loot_table_args_ok(LOOT_SET_FISHING, o, 2.0f32, LOOT_ROLL_AS_PLAYER)
+        && !roll_loot_table_args_ok(4u8, o, 0.0f32, 0u32)
+        && !roll_loot_table_args_ok(LOOT_SET_CHEST, o, 0.0f32, 2u32)
+        && player_spin_attack_args_ok(1u32, 20i32, 8.0f32)
+        && !player_spin_attack_args_ok(0u32, 20i32, 8.0f32)
+        && !player_spin_attack_args_ok(1u32, 0i32, 8.0f32)
+}
+
+test "pillar_p_pr4_codecs_constants_and_simhost" {
+    assert content.MBLX_HI_STICKY_SLIME == (1u32 << 1u32)
+    assert content.MBLX_HI_SUSTAIN_FUNGUS_BONEMEAL == (1u32 << 2u32)
+    assert content.MBLX_FLAGS_HI_MASK == 7u32
+    assert content.MBX2_HAS_FRICTION == (1u32 << 6u32)
+    assert ED_FLAG_SHEARABLE == (1u32 << 17u32)
+    assert ind_zero_alloc_probe()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let sheep: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 21u64 }
+    let pot_h: u64 = std.hash.xxh64("minecraft:potion", 0u64)
+    let wart_h: u64 = std.hash.xxh64("minecraft:nether_wart", 0u64)
+    let wool_h: u64 = std.hash.xxh64("minecraft:white_wool", 0u64)
+    let fish_tbl: u64 = std.hash.xxh64("minecraft:gameplay/fishing", 0u64)
+    let cod_h: u64 = std.hash.xxh64("minecraft:cod", 0u64)
+    let book_h: u64 = std.hash.xxh64("minecraft:book", 0u64)
+    let ebook_h: u64 = std.hash.xxh64("minecraft:enchanted_book", 0u64)
+    let rocket_h: u64 = std.hash.xxh64("minecraft:firework_rocket", 0u64)
+    let speed_h: u64 = std.hash.xxh64("minecraft:speed", 0u64)
+    let zom_h: u64 = std.hash.xxh64("minecraft:zombie", 0u64)
+    let awkward: StackHandle = StackHandle { key: resource.key_from_bits(pot_h), amount: 1i64, aux_val: 2u64 }
+    let ebook: StackHandle = StackHandle { key: resource.key_from_bits(ebook_h), amount: 1i64, aux_val: 9u64 }
+    let fw: FireworksInfo = FireworksInfo { flight_duration: 2u8, explosion_count: 1u16, total_colors: 3u16, total_fade_colors: 0u16, trail_count: 1u16, twinkle_count: 0u16 }
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let _ = st.world_ops.industry.xp_rewards.insert(sheep.bits, 3i32)
+        st.world_ops.industry.brewing.push(SimBrewingRecipe { in_hash: pot_h, in_meta: 1u32, reagent_hash: wart_h, output: awkward })
+        let effs: Vec<EntityEffect> = Vec.new<EntityEffect>()
+        effs.push(EntityEffect { effect_hash: speed_h, amplifier: 1i32, duration_ticks: 1800i32, flags: ENTITY_EFFECT_FLAG_BENEFICIAL })
+        let _ = st.world_ops.industry.potion_effects.insert(sim_item_meta_key(pot_h, 2u32), move effs)
+        let mobs: Vec<MobSpawnEntry> = Vec.new<MobSpawnEntry>()
+        mobs.push(MobSpawnEntry { type_hash: zom_h, weight: 95u32, min_count: 4u16, max_count: 4u16 })
+        let _ = st.world_ops.industry.biome_mobs.insert(MOB_CAT_MONSTER, move mobs)
+        let _ = st.world_ops.industry.fireworks.insert(sim_item_meta_key(rocket_h, 5u32), fw)
+        let sd: Vec<LootStack> = Vec.new<LootStack>()
+        sd.push(LootStack { item_hash: wool_h, count: 2u32, meta_id: 0u32 })
+        let _ = st.world_ops.industry.shear_drops.insert(sheep.bits, move sd)
+        let lt: Vec<LootStack> = Vec.new<LootStack>()
+        lt.push(LootStack { item_hash: cod_h, count: 1u32, meta_id: 0u32 })
+        let _ = st.world_ops.industry.loot_tables.insert(fish_tbl, move lt)
+        let _ = st.world_ops.industry.enchant_results.insert(book_h, ebook)
+    })
+
+    provide { SimHost(s) } {
+        assert WorldRead.entity_xp_reward(sheep, true) == 3i32
+        let water: StackHandle = StackHandle { key: resource.key_from_bits(pot_h), amount: 1i64, aux_val: 1u64 }
+        let wart: StackHandle = StackHandle { key: resource.key_from_bits(wart_h), amount: 1i64, aux_val: 0u64 }
+        assert WorldRead.match_brewing(0i32, water, wart) == awkward
+        let eo: [EntityEffect; 4] = [entity_effect_empty(); 4]
+        assert WorldRead.item_potion_effects(pot_h, 2u32, mut eo) == 1u32
+        assert eo[0u64].effect_hash == speed_h && eo[0u64].duration_ticks == 1800i32
+        let mo: [MobSpawnEntry; 4] = [mob_spawn_entry_empty(); 4]
+        assert WorldRead.biome_mobs_at(0i32, 0i32, -60i32, 0i32, MOB_CAT_MONSTER, mut mo) == 1u32
+        assert mo[0u64].type_hash == zom_h && mo[0u64].weight == 95u32
+        assert WorldRead.item_fireworks_info(rocket_h, 5u32) == .Some(fw)
+        assert WorldRead.item_fireworks_info(rocket_h, 0u32) is .None
+
+        let lo: [LootStack; 4] = [loot_stack_empty(); 4]
+        assert WorldWrite.entity_shear(sheep, 0u64, 0u32, true, mut lo) == 1i32
+        assert lo[0u64].item_hash == wool_h && lo[0u64].count == 2u32
+        assert WorldWrite.entity_shear(sheep, 0u64, 0u32, true, mut lo) == -1i32
+        assert WorldWrite.roll_loot_table(0i32, fish_tbl, LOOT_SET_FISHING, Vec3d { x: 0.0f64, y: -60.0f64, z: 0.0f64 }, ai.ENTITY_NULL, 0u64, 0u32, 0.0f32, 0u32, mut lo) == 1u32
+        assert lo[0u64].item_hash == cod_h
+        let book: StackHandle = StackHandle { key: resource.key_from_bits(book_h), amount: 1i64, aux_val: 0u64 }
+        assert WorldWrite.enchant_item_random(0i32, book, 30i32, 0u64, 42u64) == ebook
+        assert WorldWrite.set_block_destroy_progress(0i32, -100i32, 1i32, -60i32, 2i32, 7i32)
+        assert WorldWrite.player_spin_attack(1u32, 20i32, 8.0f32)
+        assert !WorldWrite.player_spin_attack(1u32, 0i32, 8.0f32)
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}
