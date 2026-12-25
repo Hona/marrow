@@ -58,6 +58,8 @@ test "hud_phase_codecs_roundtrip_validation_and_zero_alloc" {
 
     // Invalid phase / flags / reserved / NaN rejected.
     let cbuf: [u8; 56] = [0u8; 56]
+    assert encode_hud_phase_context(mut cbuf, hud_phase_context_empty(HUD_PHASE_CONTAINER_WIDGETS))
+    assert decode_hud_phase_context(cbuf) == .Some(hud_phase_context_empty(HUD_PHASE_CONTAINER_WIDGETS))
     assert !encode_hud_phase_context(mut cbuf, hud_phase_context_empty(HUD_PHASE_COUNT))
     let bad_c: HudPhaseContext = hud_phase_context_empty(HUD_PHASE_POST_FOOD)
     bad_c.flags = 0x80u8

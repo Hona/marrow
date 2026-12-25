@@ -97,6 +97,73 @@ public final class HostQueryCodec {
     public static final int OP_ENTITY_TYPE_CATEGORIES = 27;
     /** Maximum entries returned by {@link #OP_ENTITY_TYPE_CATEGORIES}. */
     public static final int MAX_ENTITY_TYPE_CATEGORIES = 65_536;
+    /** Client: read extended 16-byte {@code MenuSlotMetaEx} entries for the open container screen (4-byte total header). */
+    public static final int OP_MENU_SLOT_META_EX = 28;
+    /** Client: check {@code dst.mayPlace(src.getItem())} on the open container screen (8-byte req, 1-byte bool resp). */
+    public static final int OP_MENU_SLOT_MAY_PLACE = 29;
+    /** Client: read open container screen/menu/container text by {@code MENU_SCREEN_TEXT_*} kind (4-byte total header). */
+    public static final int OP_MENU_SCREEN_TEXT = 30;
+    /** Client: read cached creative search-tab sort-order index per open menu slot (4-byte total header). */
+    public static final int OP_MENU_ITEM_CREATIVE_ORDER = 31;
+    /** Server: read 24-byte {@code ServerMenuInfo} for a player's open/inventory menu (0 bytes if absent). */
+    public static final int OP_PLAYER_MENU_INFO = 32;
+    /** Server: read player menu/container class text by {@code SERVER_MENU_TEXT_*} kind (4-byte total header). */
+    public static final int OP_PLAYER_MENU_TEXT = 33;
+    /** Server: read 32-byte {@code ServerMenuSlot} entries for a player's menu (4-byte total header). */
+    public static final int OP_PLAYER_MENU_SLOTS = 34;
+    /** Server: atomically permute slots within one container of a player's menu (4-byte i32 result). */
+    public static final int OP_PLAYER_MENU_PERMUTE = 35;
+    /** Server: collect/stack-fill/transfer slots in a player's menu via {@code Slot.safeInsert} (4-byte i32 result). */
+    public static final int OP_PLAYER_MENU_MOVE = 36;
+    /** Client: apply snapshot-copied {@code CreativeSlotOp} entries while {@code CreativeModeInventoryScreen} is open. */
+    public static final int OP_MENU_CREATIVE_APPLY = 37;
+
+    /** Extended menu and server-menu wire sizes, flags, and error codes matching {@code packages/sdk/menu_ex.blood}. */
+    public static final int MENU_SLOT_META_EX_BYTES = 16;
+    public static final int SERVER_MENU_INFO_BYTES = 24;
+    public static final int SERVER_MENU_SLOT_BYTES = 32;
+    public static final int CREATIVE_SLOT_OP_BYTES = 6;
+    public static final int CREATIVE_SLOT_OP_MAX = 64;
+    public static final int MENU_TEXT_MAX_BYTES = 2048;
+    public static final int CREATIVE_ORDER_ABSENT = 0x7FFF_FFFF;
+
+    public static final int MENU_SLOT_EX_SINGLE_ITEM = 1 << 0;
+    public static final int MENU_SLOT_EX_MAY_PLACE_GENERIC = 1 << 1;
+    public static final int MENU_SLOT_EX_WRAPPED = 1 << 2;
+    public static final int MENU_SLOT_EX_DYEABLE = 1 << 3;
+    public static final int MENU_SLOT_EX_HAS_DYE = 1 << 4;
+    public static final int MENU_SLOT_EX_FLAGS_MASK = 0x1F;
+
+    public static final int MENU_SCREEN_TEXT_PLAYER_INV_TITLE = 0;
+    public static final int MENU_SCREEN_TEXT_SCREEN_CLASS = 1;
+    public static final int MENU_SCREEN_TEXT_MENU_CLASS = 2;
+    public static final int MENU_SCREEN_TEXT_CONTAINER_CLASS = 3;
+    public static final int MENU_SCREEN_TEXT_CONTAINER_SUPERS = 4;
+    public static final int MENU_SCREEN_TEXT_KIND_COUNT = 5;
+
+    public static final int SERVER_MENU_TEXT_MENU_CLASS = 0;
+    public static final int SERVER_MENU_TEXT_CONTAINER_CLASS = 1;
+    public static final int SERVER_MENU_TEXT_CONTAINER_SUPERS = 2;
+    public static final int SERVER_MENU_TEXT_KIND_COUNT = 3;
+
+    public static final int SERVER_MENU_FLAG_STILL_VALID = 1 << 0;
+    public static final int SERVER_MENU_FLAG_IS_INV_MENU = 1 << 1;
+    public static final int SERVER_MENU_FLAG_IS_DEDICATED = 1 << 2;
+
+    public static final int MENU_MOVE_COLLECT_SAME = 1 << 0;
+    public static final int MENU_MOVE_ALLOW_EMPTY = 1 << 1;
+    public static final int MENU_MOVE_REVERSE_SRC = 1 << 2;
+    public static final int MENU_MOVE_VALIDATE_TYPE = 1 << 3;
+    public static final int MENU_MOVE_VALIDATE_SIZE = 1 << 4;
+    public static final int MENU_MOVE_ABORT_ON_MISMATCH = 1 << 5;
+    public static final int MENU_MOVE_FLAGS_MASK = 0x3F;
+
+    public static final int MENU_OP_ERR_NO_PLAYER = -1;
+    public static final int MENU_OP_ERR_NO_MENU = -2;
+    public static final int MENU_OP_ERR_INVALID_STATE = -3;
+    public static final int MENU_OP_ERR_BAD_ARGS = -4;
+    public static final int MENU_OP_ERR_FORBIDDEN_SLOT = -5;
+    public static final int MENU_OP_ERR_MISMATCH = -6;
 
     /** Tooltip & slot-stacking wire sizes and limits matching {@code packages/sdk/tooltip.blood}. */
     public static final int TOOLTIP_CONTEXT_BYTES = 56;

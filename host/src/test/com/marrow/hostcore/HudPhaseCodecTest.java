@@ -76,6 +76,8 @@ public final class HudPhaseCodecTest {
         byte[] buf = new byte[HudPhaseCodec.HUD_PHASE_CONTEXT_BYTES];
         check(!HudPhaseCodec.encodePhaseContext(new byte[55], 0, 0, 0, 640, 360, 1, 0, 0, 0, -1, 20, 20, 0, 0, 20f, 0f),
             "short buf rejected");
+        check(HudPhaseCodec.encodePhaseContext(buf, 0, HudPhaseCodec.PHASE_CONTAINER_WIDGETS, 0, 640, 360, 1, 100, 50, 0, -1, 20, 20, 0, 0, 20f, 0f),
+            "PHASE_CONTAINER_WIDGETS accepted");
         check(!HudPhaseCodec.encodePhaseContext(buf, 0, HudPhaseCodec.PHASE_COUNT, 0, 640, 360, 1, 0, 0, 0, -1, 20, 20, 0, 0, 20f, 0f),
             "invalid phase rejected");
         check(!HudPhaseCodec.encodePhaseContext(buf, 0, 0, 0x04, 640, 360, 1, 0, 0, 0, -1, 20, 20, 0, 0, 20f, 0f),

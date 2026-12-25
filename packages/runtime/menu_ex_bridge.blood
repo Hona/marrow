@@ -1,0 +1,582 @@
+namespace runtime
+
+// Runtime bridge for extended client menu queries (HostQueryCodec 28..31),
+// server-side open-AbstractContainerMenu inspection/mutation (32..36), and
+// creative-mode slot apply (37). Zero new HOOK_* bits or CMD_* opcodes.
+
+/// `HostQueryCodec.OP_MENU_SLOT_META_EX = 28`.
+pub const HQ_MENU_SLOT_META_EX: u32 = 28u32
+/// `HostQueryCodec.OP_MENU_SLOT_MAY_PLACE = 29`.
+pub const HQ_MENU_SLOT_MAY_PLACE: u32 = 29u32
+/// `HostQueryCodec.OP_MENU_SCREEN_TEXT = 30`.
+pub const HQ_MENU_SCREEN_TEXT: u32 = 30u32
+/// `HostQueryCodec.OP_MENU_ITEM_CREATIVE_ORDER = 31`.
+pub const HQ_MENU_ITEM_CREATIVE_ORDER: u32 = 31u32
+/// `HostQueryCodec.OP_PLAYER_MENU_INFO = 32`.
+pub const HQ_PLAYER_MENU_INFO: u32 = 32u32
+/// `HostQueryCodec.OP_PLAYER_MENU_TEXT = 33`.
+pub const HQ_PLAYER_MENU_TEXT: u32 = 33u32
+/// `HostQueryCodec.OP_PLAYER_MENU_SLOTS = 34`.
+pub const HQ_PLAYER_MENU_SLOTS: u32 = 34u32
+/// `HostQueryCodec.OP_PLAYER_MENU_PERMUTE = 35`.
+pub const HQ_PLAYER_MENU_PERMUTE: u32 = 35u32
+/// `HostQueryCodec.OP_PLAYER_MENU_MOVE = 36`.
+pub const HQ_PLAYER_MENU_MOVE: u32 = 36u32
+/// `HostQueryCodec.OP_MENU_CREATIVE_APPLY = 37`.
+pub const HQ_MENU_CREATIVE_APPLY: u32 = 37u32
+
+priv fn rt_mex_client_state(bh: u64) -> (bool, bool) needs { sys.SysC } {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let denied: bool = b_sl[0u64].is_server_hook || svc_recipes_is_dedicated_server(b_sl[0u64])
+    let live: bool = sys.SysC.msys_host_query_get_fn() != 0u64
+    rt_box_put<HostBridge>(bh, move b_bx)
+    (denied, live)
+}
+
+priv fn rt_mex_server_state(bh: u64) -> (bool, bool) needs { sys.SysC } {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let uses_live: bool = rt_bridge_uses_live_world(b_sl[0u64])
+    let denied: bool = uses_live && !b_sl[0u64].is_server_hook
+    let live: bool = uses_live && sys.SysC.msys_host_query_get_fn() != 0u64
+    rt_box_put<HostBridge>(bh, move b_bx)
+    (denied, live)
+}
+
+priv fn rt_mex_reply_zero_total(out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    svc_reply_u32(out_ptr, out_cap, 0u32)
+}
+
+priv fn rt_mex_forward_list(
+    hq_op: u32,
+    req: [u8],
+    need_bytes: u64,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if need_bytes <= 2052u64 {
+        let resp: [u8; 2052] = [0u8; 2052]
+        let rc: i64 = sys.SysC.msys_host_query_call(hq_op, req, mut resp[0u64..need_bytes])
+        if rc < 4i64 {
+            return rt_mex_reply_zero_total(out_ptr, out_cap)
+        }
+        let n: u64 = if rc.to_u64() < need_bytes { rc.to_u64() } else { need_bytes }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..n])
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(need_bytes, 0u8)
+    let rm: [u8] = resp.view_of_mut()
+    let rc: i64 = sys.SysC.msys_host_query_call(hq_op, req, mut rm)
+    if rc < 4i64 {
+        return rt_mex_reply_zero_total(out_ptr, out_cap)
+    }
+    let n: u64 = if rc.to_u64() < need_bytes { rc.to_u64() } else { need_bytes }
+    svc_reply_bytes(out_ptr, out_cap, resp.view_of()[0u64..n])
+}
+
+priv fn svc_ui_menu_ex(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let (denied, live): (bool, bool) = rt_mex_client_state(bh)
+    if denied {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_UI_MENU_SLOT_META_EX {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let want_raw: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        let hard: u64 = marrow.MENU_MAX_SLOTS.to_u64()
+        let want: u64 = if want_raw < hard { want_raw } else { hard }
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.MENU_SLOT_META_EX_WIRE_BYTES
+        let cap: u64 = if want < fit { want } else { fit }
+        if live {
+            let req: [u8; 4] = [0u8; 4]
+            wire.put_u32_le(mut req, 0u64, cap.to_u32())
+            return rt_mex_forward_list(HQ_MENU_SLOT_META_EX, req, 4u64 + cap * marrow.MENU_SLOT_META_EX_WIRE_BYTES, out_ptr, out_cap)
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let total: u64 = b_sl[0u64].sim.menu_ex.slot_meta_ex.len()
+        let n: u64 = if total < cap { total } else { cap }
+        let buf: Vec<u8> = Vec.filled<u8>(4u64 + n * marrow.MENU_SLOT_META_EX_WIRE_BYTES, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bm, 0u64, total.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 4u64 + i * marrow.MENU_SLOT_META_EX_WIRE_BYTES
+            let _ok: bool = marrow.encode_menu_slot_meta_ex(b_sl[0u64].sim.menu_ex.slot_meta_ex[i], mut bm[off..(off + 16u64)])
+            i += 1u64
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bytes(out_ptr, out_cap, buf.view_of())
+    }
+    if op == marrow.OP_UI_MENU_SLOT_MAY_PLACE {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if live {
+            let resp: [u8; 1] = [0u8; 1]
+            let rc: i64 = sys.SysC.msys_host_query_call(HQ_MENU_SLOT_MAY_PLACE, in_bytes, mut resp)
+            return svc_reply_bool(out_ptr, out_cap, rc == 1i64 && resp[0u64] == 1u8)
+        }
+        let dst: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let src: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ok: bool = marrow.sim_menu_slot_may_place(b_sl[0u64].sim.menu_ex, dst, src)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_UI_MENU_SCREEN_TEXT {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let kind: u8 = in_bytes[0u64]
+        if kind >= marrow.MENU_SCREEN_TEXT_KIND_COUNT || in_bytes[1u64] != 0u8 || in_bytes[2u64] != 0u8 || in_bytes[3u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let want_raw: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        let want: u64 = if want_raw < marrow.MENU_TEXT_MAX_BYTES { want_raw } else { marrow.MENU_TEXT_MAX_BYTES }
+        let fit: u64 = out_cap.to_u64() - 4u64
+        let cap: u64 = if want < fit { want } else { fit }
+        if live {
+            let req: [u8; 8] = [0u8; 8]
+            req[0u64] = kind
+            wire.put_u32_le(mut req, 4u64, cap.to_u32())
+            return rt_mex_forward_list(HQ_MENU_SCREEN_TEXT, req, 4u64 + cap, out_ptr, out_cap)
+        }
+        let buf: [u8; 2052] = [0u8; 2052]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let total: u32 = marrow.menu_text_copy_clamped(b_sl[0u64].sim.menu_ex.screen_texts[kind.to_u64()], mut buf[4u64..(4u64 + cap)])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        wire.put_u32_le(mut buf, 0u64, total)
+        let copied: u64 = if total.to_u64() < cap { total.to_u64() } else { cap }
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..(4u64 + copied)])
+    }
+    if op == marrow.OP_UI_MENU_ITEM_CREATIVE_ORDER {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let want_raw: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        let hard: u64 = marrow.MENU_MAX_SLOTS.to_u64()
+        let want: u64 = if want_raw < hard { want_raw } else { hard }
+        let fit: u64 = (out_cap.to_u64() - 4u64) / 4u64
+        let cap: u64 = if want < fit { want } else { fit }
+        if live {
+            let req: [u8; 4] = [0u8; 4]
+            wire.put_u32_le(mut req, 0u64, cap.to_u32())
+            return rt_mex_forward_list(HQ_MENU_ITEM_CREATIVE_ORDER, req, 4u64 + cap * 4u64, out_ptr, out_cap)
+        }
+        let buf: [u8; 2052] = [0u8; 2052]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let total: u64 = b_sl[0u64].sim.menu_ex.creative_order.len()
+        let n: u64 = if total < cap { total } else { cap }
+        wire.put_u32_le(mut buf, 0u64, total.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            wire.put_u32_le(mut buf, 4u64 + i * 4u64, b_sl[0u64].sim.menu_ex.creative_order[i])
+            i += 1u64
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..(4u64 + n * 4u64)])
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn svc_wr_menu_ex(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let (denied, live): (bool, bool) = rt_mex_server_state(bh)
+    if denied {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_WR_PLAYER_MENU_INFO {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 25u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let out: [u8; 25] = [0u8; 25]
+        if live {
+            let rc: i64 = sys.SysC.msys_host_query_call(HQ_PLAYER_MENU_INFO, in_bytes, mut out[1u64..25u64])
+            if rc == 24i64 {
+                out[0u64] = 1u8
+                return svc_reply_bytes(out_ptr, out_cap, out)
+            }
+            return svc_reply_bytes(out_ptr, out_cap, out[0u64..1u64])
+        }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let cid: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let info_opt: Option<marrow.ServerMenuInfo> = if marrow.sim_find_server_menu(b_sl[0u64].sim.menu_ex, pid, cid, true) is .Some(mi) {
+            .Some(b_sl[0u64].sim.menu_ex.server_menus[mi].info)
+        } else {
+            .None
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if info_opt is .Some(info) {
+            if marrow.encode_server_menu_info(info, mut out[1u64..25u64]) {
+                out[0u64] = 1u8
+                return svc_reply_bytes(out_ptr, out_cap, out)
+            }
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out[0u64..1u64])
+    }
+    if op == marrow.OP_WR_PLAYER_MENU_TEXT {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let kind: u8 = in_bytes[8u64]
+        if kind >= marrow.SERVER_MENU_TEXT_KIND_COUNT || in_bytes[9u64] != 0u8 || in_bytes[10u64] != 0u8 || in_bytes[11u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let want_raw: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        let want: u64 = if want_raw < marrow.MENU_TEXT_MAX_BYTES { want_raw } else { marrow.MENU_TEXT_MAX_BYTES }
+        let fit: u64 = out_cap.to_u64() - 4u64
+        let cap: u64 = if want < fit { want } else { fit }
+        if live {
+            let req: [u8; 16] = [0u8; 16]
+            let i: u64 = 0u64
+            while i < 12u64 { req[i] = in_bytes[i]; i += 1u64 }
+            wire.put_u32_le(mut req, 12u64, cap.to_u32())
+            return rt_mex_forward_list(HQ_PLAYER_MENU_TEXT, req, 4u64 + cap, out_ptr, out_cap)
+        }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let cid: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let buf: [u8; 2052] = [0u8; 2052]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let total: u32 = if marrow.sim_find_server_menu(b_sl[0u64].sim.menu_ex, pid, cid, true) is .Some(mi) {
+            marrow.menu_text_copy_clamped(b_sl[0u64].sim.menu_ex.server_menus[mi].texts[kind.to_u64()], mut buf[4u64..(4u64 + cap)])
+        } else {
+            0u32
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        wire.put_u32_le(mut buf, 0u64, total)
+        let copied: u64 = if total.to_u64() < cap { total.to_u64() } else { cap }
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..(4u64 + copied)])
+    }
+    if op == marrow.OP_WR_PLAYER_MENU_SLOTS {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let want_raw: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let hard: u64 = marrow.MENU_MAX_SLOTS.to_u64()
+        let want: u64 = if want_raw < hard { want_raw } else { hard }
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.SERVER_MENU_SLOT_WIRE_BYTES
+        let cap: u64 = if want < fit { want } else { fit }
+        if live {
+            let req: [u8; 12] = [0u8; 12]
+            let i: u64 = 0u64
+            while i < 8u64 { req[i] = in_bytes[i]; i += 1u64 }
+            wire.put_u32_le(mut req, 8u64, cap.to_u32())
+            return rt_mex_forward_list(HQ_PLAYER_MENU_SLOTS, req, 4u64 + cap * marrow.SERVER_MENU_SLOT_WIRE_BYTES, out_ptr, out_cap)
+        }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let cid: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let .Some(mi) = marrow.sim_find_server_menu(b_sl[0u64].sim.menu_ex, pid, cid, true) else {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return rt_mex_reply_zero_total(out_ptr, out_cap)
+        }
+        let total: u64 = b_sl[0u64].sim.menu_ex.server_menus[mi].slots.len()
+        let n: u64 = if total < cap { total } else { cap }
+        let buf: Vec<u8> = Vec.filled<u8>(4u64 + n * marrow.SERVER_MENU_SLOT_WIRE_BYTES, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bm, 0u64, total.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 4u64 + i * marrow.SERVER_MENU_SLOT_WIRE_BYTES
+            let _ok: bool = marrow.encode_server_menu_slot(b_sl[0u64].sim.menu_ex.server_menus[mi].slots[i], mut bm[off..(off + 32u64)])
+            i += 1u64
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bytes(out_ptr, out_cap, buf.view_of())
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn svc_ww_menu_ex(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let (denied, live): (bool, bool) = rt_mex_server_state(bh)
+    if denied {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_WW_PLAYER_MENU_PERMUTE {
+        if in_bytes.len() < 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let pc: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        if pc > marrow.MENU_MAX_SLOTS.to_u64() || 12u64 + pc * 4u64 != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if live {
+            let resp: [u8; 4] = [0u8; 4]
+            let rc: i64 = sys.SysC.msys_host_query_call(HQ_PLAYER_MENU_PERMUTE, in_bytes, mut resp)
+            let val: i32 = if rc == 4i64 { wire.get_i32_le(resp, 0u64) } else { marrow.MENU_OP_ERR_NO_PLAYER }
+            return svc_reply_i32(out_ptr, out_cap, val)
+        }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let cid: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let pairs: Vec<u16> = Vec.with_capacity<u16>(pc * 2u64)
+        let i: u64 = 0u64
+        while i < pc * 2u64 {
+            pairs.push(wire.get_u16_le(in_bytes, 12u64 + i * 2u64))
+            i += 1u64
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let val: i32 = marrow.sim_server_menu_permute(mut b_sl[0u64].sim.menu_ex, pid, cid, pairs.view_of())
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_i32(out_ptr, out_cap, val)
+    }
+    if op == marrow.OP_WW_PLAYER_MENU_MOVE {
+        if in_bytes.len() < 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let sc: u64 = wire.get_u16_le(in_bytes, 16u64).to_u64()
+        let dc: u64 = wire.get_u16_le(in_bytes, 18u64).to_u64()
+        if sc > marrow.MENU_MAX_SLOTS.to_u64() || dc > marrow.MENU_MAX_SLOTS.to_u64()
+            || 20u64 + (sc + dc) * 2u64 != in_bytes.len()
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if live {
+            let resp: [u8; 4] = [0u8; 4]
+            let rc: i64 = sys.SysC.msys_host_query_call(HQ_PLAYER_MENU_MOVE, in_bytes, mut resp)
+            let val: i32 = if rc == 4i64 { wire.get_i32_le(resp, 0u64) } else { marrow.MENU_OP_ERR_NO_PLAYER }
+            return svc_reply_i32(out_ptr, out_cap, val)
+        }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let cid: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let flags: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let thresh: u32 = wire.get_u32_le(in_bytes, 12u64)
+        let src: Vec<u16> = Vec.with_capacity<u16>(sc)
+        let i: u64 = 0u64
+        while i < sc { src.push(wire.get_u16_le(in_bytes, 20u64 + i * 2u64)); i += 1u64 }
+        let dst: Vec<u16> = Vec.with_capacity<u16>(dc)
+        let doff: u64 = 20u64 + sc * 2u64
+        i = 0u64
+        while i < dc { dst.push(wire.get_u16_le(in_bytes, doff + i * 2u64)); i += 1u64 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let val: i32 = marrow.sim_server_menu_move(mut b_sl[0u64].sim.menu_ex, pid, cid, src.view_of(), dst.view_of(), flags, thresh)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_i32(out_ptr, out_cap, val)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn svc_mw_creative_apply(
+    bh: u64,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if in_bytes.len() < 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let cnt: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+    if cnt > marrow.CREATIVE_SLOT_OP_MAX || 4u64 + cnt * marrow.CREATIVE_SLOT_OP_WIRE_BYTES != in_bytes.len() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook {
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, false)
+    }
+    let live: bool = sys.SysC.msys_host_query_get_fn() != 0u64
+    if !live {
+        let ops: Vec<marrow.CreativeSlotOp> = Vec.with_capacity<marrow.CreativeSlotOp>(cnt)
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 4u64 + i * marrow.CREATIVE_SLOT_OP_WIRE_BYTES
+            if marrow.decode_creative_slot_op(in_bytes[off..(off + 6u64)]) is .Some(co) {
+                ops.push(co)
+            }
+            i += 1u64
+        }
+        let ok: bool = marrow.sim_menu_creative_apply(mut b_sl[0u64].sim.menu_ex, ops.view_of())
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+    let resp: [u8; 1] = [0u8; 1]
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_MENU_CREATIVE_APPLY, in_bytes, mut resp)
+    svc_reply_bool(out_ptr, out_cap, rc == 1i64 && resp[0u64] == 1u8)
+}
+
+// Direct layer helpers for `packages/runtime/world.blood`.
+
+priv fn rtw_player_menu_info(h: u64, player_id: u32, container_id: i32) -> Option<marrow.ServerMenuInfo> needs { sys.SysC } {
+    let (denied, live): (bool, bool) = rt_mex_server_state(h)
+    if denied { return .None }
+    if live {
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, container_id)
+        let resp: [u8; 24] = [0u8; 24]
+        if sys.SysC.msys_host_query_call(HQ_PLAYER_MENU_INFO, req, mut resp) != 24i64 { return .None }
+        return marrow.decode_server_menu_info(resp)
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+    defer rt_box_put<HostBridge>(h, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if marrow.sim_find_server_menu(b_sl[0u64].sim.menu_ex, player_id, container_id, true) is .Some(mi) {
+        .Some(b_sl[0u64].sim.menu_ex.server_menus[mi].info)
+    } else {
+        .None
+    }
+}
+
+priv fn rtw_player_menu_text(h: u64, player_id: u32, container_id: i32, kind: u8, mut out: [u8]) -> u32 needs { sys.SysC } {
+    if kind >= marrow.SERVER_MENU_TEXT_KIND_COUNT { return 0u32 }
+    let (denied, live): (bool, bool) = rt_mex_server_state(h)
+    if denied { return 0u32 }
+    if live {
+        let want: u64 = if out.len() < marrow.MENU_TEXT_MAX_BYTES { out.len() } else { marrow.MENU_TEXT_MAX_BYTES }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, container_id)
+        req[8u64] = kind
+        wire.put_u32_le(mut req, 12u64, want.to_u32())
+        let resp: [u8; 2052] = [0u8; 2052]
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_PLAYER_MENU_TEXT, req, mut resp[0u64..(4u64 + want)])
+        if rc < 4i64 { return 0u32 }
+        let total: u32 = wire.get_u32_le(resp, 0u64)
+        let avail: u64 = rc.to_u64() - 4u64
+        let n: u64 = if avail < want { avail } else { want }
+        let i: u64 = 0u64
+        while i < n { out[i] = resp[4u64 + i]; i += 1u64 }
+        return total
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+    defer rt_box_put<HostBridge>(h, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if marrow.sim_find_server_menu(b_sl[0u64].sim.menu_ex, player_id, container_id, true) is .Some(mi) {
+        marrow.menu_text_copy_clamped(b_sl[0u64].sim.menu_ex.server_menus[mi].texts[kind.to_u64()], mut out)
+    } else {
+        0u32
+    }
+}
+
+priv fn rtw_player_menu_slots(h: u64, player_id: u32, container_id: i32, mut out: [marrow.ServerMenuSlot]) -> u32 needs { sys.SysC } {
+    let (denied, live): (bool, bool) = rt_mex_server_state(h)
+    if denied { return 0u32 }
+    let hard: u64 = marrow.MENU_MAX_SLOTS.to_u64()
+    let want: u64 = if out.len() < hard { out.len() } else { hard }
+    if live {
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, container_id)
+        wire.put_u32_le(mut req, 8u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + want * 32u64, 0u8)
+        let rm: [u8] = resp.view_of_mut()
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_PLAYER_MENU_SLOTS, req, mut rm)
+        if rc < 4i64 { return 0u32 }
+        let rv: [u8] = resp.view_of()
+        let total: u32 = wire.get_u32_le(rv, 0u64)
+        let avail: u64 = (rc.to_u64() - 4u64) / 32u64
+        let n: u64 = if avail < want { avail } else { want }
+        let i: u64 = 0u64
+        while i < n {
+            if marrow.decode_server_menu_slot(rv[(4u64 + i * 32u64)..(36u64 + i * 32u64)]) is .Some(sl) {
+                out[i] = sl
+            }
+            i += 1u64
+        }
+        return total
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+    defer rt_box_put<HostBridge>(h, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let .Some(mi) = marrow.sim_find_server_menu(b_sl[0u64].sim.menu_ex, player_id, container_id, true) else {
+        return 0u32
+    }
+    let total: u64 = b_sl[0u64].sim.menu_ex.server_menus[mi].slots.len()
+    let n: u64 = if total < want { total } else { want }
+    let i: u64 = 0u64
+    while i < n { out[i] = b_sl[0u64].sim.menu_ex.server_menus[mi].slots[i]; i += 1u64 }
+    total.to_u32()
+}
+
+priv fn rtw_player_menu_permute(h: u64, player_id: u32, container_id: i32, pairs: [u16]) -> i32 needs { sys.SysC } {
+    if (pairs.len() & 1u64) != 0u64 || (pairs.len() / 2u64) > marrow.MENU_MAX_SLOTS.to_u64() {
+        return marrow.MENU_OP_ERR_BAD_ARGS
+    }
+    let (denied, live): (bool, bool) = rt_mex_server_state(h)
+    if denied { return marrow.MENU_OP_ERR_INVALID_STATE }
+    if live {
+        let pc: u64 = pairs.len() / 2u64
+        let req: Vec<u8> = Vec.filled<u8>(12u64 + pc * 4u64, 0u8)
+        let rm: [u8] = req.view_of_mut()
+        wire.put_u32_le(mut rm, 0u64, player_id)
+        wire.put_i32_le(mut rm, 4u64, container_id)
+        wire.put_u32_le(mut rm, 8u64, pc.to_u32())
+        let i: u64 = 0u64
+        while i < pairs.len() { wire.put_u16_le(mut rm, 12u64 + i * 2u64, pairs[i]); i += 1u64 }
+        let resp: [u8; 4] = [0u8; 4]
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_PLAYER_MENU_PERMUTE, req.view_of(), mut resp)
+        return if rc == 4i64 { wire.get_i32_le(resp, 0u64) } else { marrow.MENU_OP_ERR_NO_PLAYER }
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+    defer rt_box_put<HostBridge>(h, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    marrow.sim_server_menu_permute(mut b_sl[0u64].sim.menu_ex, player_id, container_id, pairs)
+}
+
+priv fn rtw_player_menu_move(h: u64, player_id: u32, container_id: i32, src_slots: [u16], dst_slots: [u16], flags: u32, validate_threshold: u32) -> i32 needs { sys.SysC } {
+    if src_slots.len() > marrow.MENU_MAX_SLOTS.to_u64() || dst_slots.len() > marrow.MENU_MAX_SLOTS.to_u64()
+        || (flags & (~marrow.MENU_MOVE_FLAGS_MASK)) != 0u32
+    {
+        return marrow.MENU_OP_ERR_BAD_ARGS
+    }
+    let (denied, live): (bool, bool) = rt_mex_server_state(h)
+    if denied { return marrow.MENU_OP_ERR_INVALID_STATE }
+    if live {
+        let req: Vec<u8> = Vec.filled<u8>(20u64 + (src_slots.len() + dst_slots.len()) * 2u64, 0u8)
+        let rm: [u8] = req.view_of_mut()
+        wire.put_u32_le(mut rm, 0u64, player_id)
+        wire.put_i32_le(mut rm, 4u64, container_id)
+        wire.put_u32_le(mut rm, 8u64, flags)
+        wire.put_u32_le(mut rm, 12u64, validate_threshold)
+        wire.put_u16_le(mut rm, 16u64, src_slots.len().to_u16())
+        wire.put_u16_le(mut rm, 18u64, dst_slots.len().to_u16())
+        let i: u64 = 0u64
+        while i < src_slots.len() { wire.put_u16_le(mut rm, 20u64 + i * 2u64, src_slots[i]); i += 1u64 }
+        let doff: u64 = 20u64 + src_slots.len() * 2u64
+        i = 0u64
+        while i < dst_slots.len() { wire.put_u16_le(mut rm, doff + i * 2u64, dst_slots[i]); i += 1u64 }
+        let resp: [u8; 4] = [0u8; 4]
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_PLAYER_MENU_MOVE, req.view_of(), mut resp)
+        return if rc == 4i64 { wire.get_i32_le(resp, 0u64) } else { marrow.MENU_OP_ERR_NO_PLAYER }
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+    defer rt_box_put<HostBridge>(h, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    marrow.sim_server_menu_move(mut b_sl[0u64].sim.menu_ex, player_id, container_id, src_slots, dst_slots, flags, validate_threshold)
+}

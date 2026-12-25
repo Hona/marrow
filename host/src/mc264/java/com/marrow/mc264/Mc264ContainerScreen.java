@@ -25,6 +25,7 @@ import net.minecraft.client.gui.components.inventory.SlotWidget;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
+import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.component.DataComponents;
@@ -156,6 +157,7 @@ public final class Mc264ContainerScreen {
         releaseOwnedMeta();
         Arrays.fill(WIDGETS_BY_INDEX, null);
         resetMarrowScreenDrag();
+        Mc264ClientMenuEx.reset();
     }
 
     /** Clears synthetic drag tracking when a {@link MarrowScreen} closes. */
@@ -431,6 +433,9 @@ public final class Mc264ContainerScreen {
         boolean isCreative = screen instanceof CreativeModeInventoryScreen;
         Slot destroySlot = null;
         int screenFlags = 0;
+        if (screen instanceof InventoryScreen) {
+            screenFlags |= MenuScreenCodec.SCREEN_FLAG_INVENTORY_SCREEN;
+        }
         if (screen instanceof CreativeModeInventoryScreen cs) {
             screenFlags |= MenuScreenCodec.SCREEN_FLAG_CREATIVE;
             if (cs.isInventoryOpen()) {
@@ -697,6 +702,9 @@ public final class Mc264ContainerScreen {
         boolean isCreative = screen instanceof CreativeModeInventoryScreen;
         Slot destroySlot = null;
         int screenFlags = 0;
+        if (screen instanceof InventoryScreen) {
+            screenFlags |= MenuScreenCodec.SCREEN_FLAG_INVENTORY_SCREEN;
+        }
         if (screen instanceof CreativeModeInventoryScreen cs) {
             screenFlags |= MenuScreenCodec.SCREEN_FLAG_CREATIVE;
             if (cs.isInventoryOpen()) {

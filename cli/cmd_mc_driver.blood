@@ -936,6 +936,10 @@ pub fn mc_driver_build_jvm_args(spec: McDriverJvmSpec) -> Vec<str> {
     if (spec.os is .Macos) && !is_1710 {
         jvm.push("-XstartOnFirstThread")
     }
+    if spec.game_dir.len() > 0u64 {
+        let err_file: str = pjoin(spec.game_dir, "hs_err_pid%p.log")
+        jvm.push("-XX:ErrorFile=${err_file}")
+    }
     jvm.push("-Dmarrow.gamedir=${spec.game_dir}")
     jvm.push("-Dmarrow.agent=true")
     if spec.agent_port is .Some(port) {
@@ -2507,7 +2511,9 @@ priv fn md_run_builtin_smoke(
         .Err(msg) => {
             let (rc_opt, _ems) = md_wait_or_kill_child(move child, self_pid, 1000u64)
             let code_txt: str = match rc_opt { .Some(c) => " (exit=${c})", .None => " (killed)" }
-            rows.push(md_row(plan.version, "live_e2e", "fail", e2e_elapsed_ms(t_launch, std.sys.Clock.now()), "${msg}${code_txt}"))
+            let crash_note: str = md_preserve_crash_logs(plan.game_dir, opts.out_dir)
+            let det: str = if crash_note.len() > 0u64 { "${msg}${code_txt} | ${crash_note}" } else { "${msg}${code_txt}" }
+            rows.push(md_row(plan.version, "live_e2e", "fail", e2e_elapsed_ms(t_launch, std.sys.Clock.now()), det))
             return rows
         },
     }
@@ -3799,6 +3805,7 @@ priv fn md_preserve_crash_logs(game_dir: str, out_dir: str) -> str needs { std.s
         i += 1u64
     }
     if save {
+        let _so: bool = md_copy_file_if_present(pjoin(game_dir, "stdout.log"), pjoin(out_dir, "stdout.log"))
         let _se: bool = md_copy_file_if_present(pjoin(game_dir, "stderr.log"), pjoin(out_dir, "stderr.log"))
         let _ll: bool = md_copy_file_if_present(pjoin(pjoin(game_dir, "logs"), "latest.log"), pjoin(out_dir, "latest.log"))
     }

@@ -6663,13 +6663,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 61, "expected 61 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 122,
-            "expected 122 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 123,
+            "expected 123 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 123,
-            "expected 123 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 124,
+            "expected 124 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 124, "expected 124 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 125, "expected 125 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -8084,7 +8084,7 @@ public final class Mc264HooksTest {
                             "marrow$leftPos", "marrow$topPos", "marrow$imageWidth", "marrow$imageHeight",
                             "marrow$slotGroups", "marrow$hoveredSlot", "marrow$focusedSlot",
                             "marrow$isQuickCrafting", "marrow$quickCraftingButton", "marrow$quickCraftSlots",
-                            "marrow$setQuickCrafting", "marrow$setSkipNextRelease", "marrow$slotClicked"
+                            "marrow$setQuickCrafting", "marrow$setSkipNextRelease", "marrow$slotClicked", "marrow$playerInventoryTitle"
                         )) {
                             boolean hasM = acsModel.methods().stream()
                                 .anyMatch(mm -> mName.equals(mm.methodName().stringValue()));
@@ -8095,8 +8095,22 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "removed", "()V")
                                 .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onScreenRemoved"),
                             "patched 26.4.1 AbstractContainerScreen.removed calls Mc264TooltipBridge.onScreenRemoved");
+                        check(methodInvokes(patched, "extractContents", "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V")
+                                .contains(Mc264Hooks.HUD_PHASES + ".onContainerContentsTail"),
+                            "patched 26.4.1 AbstractContainerScreen.extractContents calls Mc264HudPhases.onContainerContentsTail");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 AbstractContainerScreen");
+                    } else if (Mc264Hooks.CLS_CREATIVE_SLOT_WRAPPER.equals(internal)) {
+                        ClassModel sw = ClassFile.of().parse(patched);
+                        check(sw.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.SLOT_WRAPPER_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 SlotWrapper implements SlotWrapperAccess");
+                        check(sw.methods().stream().anyMatch(mm -> "marrow$targetSlot".equals(mm.methodName().stringValue())),
+                            "patched 26.4.1 SlotWrapper defines marrow$targetSlot");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "SlotWrapper patch is idempotent");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 SlotWrapper");
                     } else if (Mc264Hooks.CLS_LIVING_ENTITY_RENDER_STATE.equals(internal)) {
                         ClassModel lers = ClassFile.of().parse(patched);
                         check(lers.interfaces().stream()

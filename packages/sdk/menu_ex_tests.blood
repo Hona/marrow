@@ -1,0 +1,157 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn mex_roundtrip_zero_alloc() -> bool {
+    let m: MenuSlotMetaEx = MenuSlotMetaEx {
+        container_group: 2u16
+        target_menu_index: 38u16
+        container_slot: 7u16
+        slot_cap: 16u16
+        flags_ex: MENU_SLOT_EX_SINGLE_ITEM | MENU_SLOT_EX_WRAPPED | MENU_SLOT_EX_HAS_DYE
+        reserved: 0u16
+        dye_rgb: 0x0011_2233u32
+    }
+    let mb: [u8; 16] = [0u8; 16]
+    if !encode_menu_slot_meta_ex(m, mut mb) { return false }
+    let .Some(mg) = decode_menu_slot_meta_ex(mb) else { return false }
+    if mg != m { return false }
+
+    let info: ServerMenuInfo = ServerMenuInfo {
+        container_id: 5i32
+        state_id: 12i32
+        slot_count: 63u32
+        flags: SERVER_MENU_FLAG_STILL_VALID | SERVER_MENU_FLAG_IS_DEDICATED
+        menu_type_hash: 0xAABB_CCDD_1122_3344u64
+    }
+    let ib: [u8; 24] = [0u8; 24]
+    if !encode_server_menu_info(info, mut ib) { return false }
+    let .Some(ig) = decode_server_menu_info(ib) else { return false }
+    if ig != info { return false }
+
+    let sl: ServerMenuSlot = ServerMenuSlot {
+        item_hash: 0x1234u64
+        eq_id: 9u64
+        count: 32u32
+        flags: MENU_SLOT_FLAG_ACTIVE | MENU_SLOT_FLAG_MAY_PICKUP
+        container_group: 1u16
+        container_slot: 3u16
+        max_stack: 64u16
+        section: MENU_SLOT_SECTION_CONTAINER
+        flags_ex: MENU_SLOT_EX_MAY_PLACE_GENERIC.to_u8()
+    }
+    let sb: [u8; 32] = [0u8; 32]
+    if !encode_server_menu_slot(sl, mut sb) { return false }
+    let .Some(sg) = decode_server_menu_slot(sb) else { return false }
+    if sg != sl { return false }
+
+    let cop: CreativeSlotOp = CreativeSlotOp { src_inv_slot: 9u16, dst_inv_slot: 36u16, count: 12u16 }
+    let cb: [u8; 6] = [0u8; 6]
+    if !encode_creative_slot_op(cop, mut cb) { return false }
+    let .Some(cg) = decode_creative_slot_op(cb) else { return false }
+    cg == cop
+}
+
+priv fn mex_slot(grp: u16, cslot: u16, item: u64, eq: u64, cnt: u32, flags: u32) -> ServerMenuSlot {
+    ServerMenuSlot {
+        item_hash: item
+        eq_id: eq
+        count: cnt
+        flags: flags
+        container_group: grp
+        container_slot: cslot
+        max_stack: 64u16
+        section: MENU_SLOT_SECTION_CONTAINER
+        flags_ex: MENU_SLOT_EX_MAY_PLACE_GENERIC.to_u8()
+    }
+}
+
+test "menu_ex codecs zero-alloc, validation, and SimHost client/server menu ops" {
+    assert MENU_SCREEN_FLAG_INVENTORY_SCREEN == (1u32 << 10u32)
+    assert HUD_PHASE_CONTAINER_WIDGETS == 15u8 && HUD_PHASE_COUNT == 16u8
+    assert mex_roundtrip_zero_alloc()
+
+    // Reject reserved/unknown bits and alpha byte in dye_rgb.
+    let bad: [u8; 16] = [0u8; 16]
+    bad[10u64] = 1u8
+    assert decode_menu_slot_meta_ex(bad) is .None
+    bad[10u64] = 0u8
+    bad[15u64] = 0xFFu8
+    assert decode_menu_slot_meta_ex(bad) is .None
+    bad[15u64] = 0u8
+    bad[8u64] = 0x80u8
+    assert decode_menu_slot_meta_ex(bad) is .None
+    let bad_i: [u8; 24] = [0u8; 24]
+    bad_i[12u64] = 0x80u8
+    assert decode_server_menu_info(bad_i) is .None
+
+    let st: SimState = SimState.new()
+    let e0: MenuSlotMetaEx = menu_slot_meta_ex_empty()
+    e0.container_group = 1u16
+    e0.slot_cap = 64u16
+    e0.flags_ex = MENU_SLOT_EX_MAY_PLACE_GENERIC | MENU_SLOT_EX_HAS_DYE
+    e0.dye_rgb = 0x0033_6699u32
+    let e1: MenuSlotMetaEx = menu_slot_meta_ex_empty()
+    e1.container_group = 2u16
+    e1.slot_cap = 1u16
+    e1.flags_ex = MENU_SLOT_EX_SINGLE_ITEM
+    sim_set_menu_slot_meta_ex(mut st, [e0, e1])
+    st.menu_ex.may_place_deny.push((1u32, 0u32))
+    sim_set_menu_screen_text(mut st, MENU_SCREEN_TEXT_PLAYER_INV_TITLE, "Inventory")
+    sim_set_menu_screen_text(mut st, MENU_SCREEN_TEXT_MENU_CLASS, "net.minecraft.world.inventory.ChestMenu")
+    sim_set_menu_creative_order(mut st, [42u32, CREATIVE_ORDER_ABSENT])
+    st.menu_ex.creative_open = true
+
+    let ok_f: u32 = MENU_SLOT_FLAG_ACTIVE | MENU_SLOT_FLAG_MAY_PICKUP
+    let slots: Vec<ServerMenuSlot> = Vec.new<ServerMenuSlot>()
+    slots.push(mex_slot(1u16, 0u16, 100u64, 1u64, 10u32, ok_f))
+    slots.push(mex_slot(1u16, 1u16, 200u64, 2u64, 1u32, ok_f))
+    slots.push(mex_slot(1u16, 2u16, 100u64, 1u64, 25u32, ok_f))
+    slots.push(mex_slot(2u16, 0u16, 0u64, 0u64, 0u32, ok_f))
+    slots.push(mex_slot(3u16, 0u16, 0u64, 0u64, 0u32, MENU_SLOT_FLAG_RESULT))
+    sim_set_server_menu(mut st, SimServerMenu {
+        player_id: 7u32
+        player_can_mutate: true
+        info: ServerMenuInfo {
+            container_id: 4i32
+            state_id: 1i32
+            slot_count: 5u32
+            flags: SERVER_MENU_FLAG_STILL_VALID
+            menu_type_hash: 0x99u64
+        }
+        texts: ["ChestMenu", "ChestBlockEntity", "RandomizableContainerBlockEntity"]
+        slots: move slots
+        may_place_deny: Vec.new<(u16, u16)>()
+    })
+
+    let sh: std.sync.Shared<std.sync.Mutex<SimState>> = std.sync.Shared.new<std.sync.Mutex<SimState>>(std.sync.Mutex.new<SimState>(move st))
+    defer sim_close(move sh)
+    provide { SimHost(sh) } {
+        let ex_out: [MenuSlotMetaEx; 4] = [menu_slot_meta_ex_empty(); 4]
+        assert Ui.menu_slot_meta_ex(mut ex_out) == 2u32
+        assert ex_out[0u64].dye_rgb == 0x0033_6699u32 && ex_out[1u64].container_group == 2u16
+        assert !Ui.menu_slot_may_place(1u32, 0u32)
+        assert Ui.menu_slot_may_place(0u32, 1u32)
+        let tb: [u8; 64] = [0u8; 64]
+        assert Ui.menu_screen_text(MENU_SCREEN_TEXT_PLAYER_INV_TITLE, mut tb) == 9u32
+        assert std.bytes.eq(tb[0u64..9u64], "Inventory")
+        let ord: [u32; 4] = [0u32; 4]
+        assert Ui.menu_item_creative_order(mut ord) == 2u32
+        assert ord[0u64] == 42u32 && ord[1u64] == CREATIVE_ORDER_ABSENT
+
+        assert !MenuWrite.menu_creative_apply([CreativeSlotOp { src_inv_slot: 9u16, dst_inv_slot: 0u16, count: 1u16 }])
+        assert MenuWrite.menu_creative_apply([CreativeSlotOp { src_inv_slot: 9u16, dst_inv_slot: 36u16, count: 1u16 }])
+
+        let .Some(si) = WorldRead.player_menu_info(7u32, -1i32) else { assert false; return }
+        assert si.container_id == 4i32 && si.slot_count == 5u32
+        assert WorldRead.player_menu_text(7u32, 4i32, SERVER_MENU_TEXT_CONTAINER_CLASS, mut tb) == 16u32
+        assert WorldWrite.player_menu_permute(7u32, 4i32, [0u16, 1u16]) == MENU_OP_ERR_BAD_ARGS
+        assert WorldWrite.player_menu_permute(7u32, 4i32, [0u16, 3u16, 3u16, 0u16]) == MENU_OP_ERR_FORBIDDEN_SLOT
+        assert WorldWrite.player_menu_permute(7u32, 4i32, [4u16, 4u16]) == MENU_OP_ERR_FORBIDDEN_SLOT
+        assert WorldWrite.player_menu_permute(7u32, 4i32, [0u16, 1u16, 1u16, 0u16]) == 2i32
+        assert WorldWrite.player_menu_move(7u32, 4i32, [0u16, 1u16, 2u16], [0u16, 1u16, 2u16], MENU_MOVE_COLLECT_SAME | MENU_MOVE_REVERSE_SRC, 0u32) == 25i32
+        assert WorldWrite.player_menu_move(7u32, 4i32, [1u16], [3u16], MENU_MOVE_ALLOW_EMPTY, 0u32) == 35i32
+        let ss: [ServerMenuSlot; 5] = [server_menu_slot_empty(); 5]
+        assert WorldRead.player_menu_slots(7u32, 4i32, mut ss) == 5u32
+        assert ss[0u64].item_hash == 200u64 && ss[1u64].count == 0u32 && ss[3u64].count == 35u32
+    }
+}

@@ -1409,6 +1409,14 @@ pub shareable service Ui {
     /// `CLIENT_OPT_SIMULATION_DISTANCE`), clamped strictly to vanilla `OptionInstance` bounds.
     /// Fails with `SVC_ERR_BAD_ARG` on unknown `opt_id`.
     fn client_option_int_set(opt_id: u32, val: i32) -> bool
+    /// Writes up to `min(out.len(), slot_count)` extended `MenuSlotMetaEx` entries (container identity group, unwrapped `SlotWrapper` target, bare `slot_cap`, `SINGLE_ITEM`, `MAY_PLACE_GENERIC`, and `DYED_COLOR`) for the open vanilla `AbstractContainerScreen`. Returns total `slot_count` (`0` when closed; empty `out` probes count). Client-only.
+    fn menu_slot_meta_ex(mut out: [MenuSlotMetaEx]) -> u32
+    /// Returns `dst.mayPlace(src.getItem())` for two slot indices in the open vanilla `AbstractContainerScreen` (`false` when closed, out of range, or `src` is empty). Client-only.
+    fn menu_slot_may_place(dst_slot: u32, src_slot: u32) -> bool
+    /// Copies up to `min(out.len(), MENU_TEXT_MAX_BYTES)` UTF-8 bytes of `MENU_SCREEN_TEXT_*` metadata for the open vanilla `AbstractContainerScreen` and returns the clamped total byte length (`0` when closed). Client-only.
+    fn menu_screen_text(kind: u8, mut out: [u8]) -> u32
+    /// Writes the 0-based creative search-tab sort index (exact component match first, plain `Item` fallback, `CREATIVE_ORDER_ABSENT` when empty/absent) for each slot in the open vanilla `AbstractContainerScreen`. Returns total `slot_count`. Client-only.
+    fn menu_item_creative_order(mut out: [u32]) -> u32
     /// Opens a local client-only `MarrowScreen` with `SCREEN_FLAG_*` options (for example opening
     /// over `TitleScreen`/`PauseScreen`/`OptionsScreen`, pausing singleplayer, and drawing the
     /// vanilla menu panorama/blur background). Works both when `mc.level == null` and in-world.
@@ -2855,6 +2863,12 @@ pub shareable service WorldRead {
     fn block_sounds(state: u32) -> Option<BlockSounds>
     /// Returns the active `EntitySpawnEvent` during `HOOK_ENTITY_SPAWN`, or `.None` outside `HOOK_ENTITY_SPAWN`. Server-only; cancelling via `Core.cancel_event()` requires `.WorldWrite`.
     fn entity_spawn_event() -> Option<EntitySpawnEvent>
+    /// Returns `ServerMenuInfo` for `player_id`'s matching `containerMenu`/`inventoryMenu` (pass `container_id = -1` for the currently active `containerMenu`). Server-only.
+    fn player_menu_info(player_id: u32, container_id: i32) -> Option<ServerMenuInfo>
+    /// Copies up to `min(out.len(), MENU_TEXT_MAX_BYTES)` UTF-8 bytes of `SERVER_MENU_TEXT_*` class/superclass metadata for `player_id`'s menu (`-1` = active `containerMenu`) and returns the clamped total byte length. Server-only.
+    fn player_menu_text(player_id: u32, container_id: i32, kind: u8, mut out: [u8]) -> u32
+    /// Writes up to `min(out.len(), slot_count)` `ServerMenuSlot` snapshots (with collision-free per-call `eq_id`) for `player_id`'s menu (`-1` = active `containerMenu`). Returns total `slot_count`. Server-only.
+    fn player_menu_slots(player_id: u32, container_id: i32, mut out: [ServerMenuSlot]) -> u32
     /// Returns the mirrored vanilla container slot count at `(dim, x, y, z, face)`, or `0` if absent.
     fn port_slot_count(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u32
     /// Returns live vanilla container port metadata (slot count, sided, double-chest canonical pos, generation).
@@ -4251,6 +4265,10 @@ pub shareable service WorldWrite {
     fn spawn_projectile(def_id: u32, owner_id: u32, dim: i32, pos: Vec3d, yaw: f32, pitch: f32, speed: f32, inaccuracy: f32) -> bool
     /// Appends a single-pool structure template to jigsaw pool `pool_id` (`weight` `1..=150`, `projection` `JIGSAW_PROJ_*`, optional cap keyed by `group_hash`).
     fn jigsaw_pool_add(pool_id: str, template_id: str, weight: u16, projection: u8, group_hash: u64, min_per_structure: u8, max_per_structure: u8) -> bool
+    /// Atomically applies a slot bijection `pairs = [src0, dst0, src1, dst1, ...]` within a single non-null `Container` of `player_id`'s open/inventory menu, preserving full `DataComponentPatch` in the JVM. Returns changed slot count (`>= 0`) or `MENU_OP_ERR_*`.
+    fn player_menu_permute(player_id: u32, container_id: i32, pairs: [u16]) -> i32
+    /// Collects, stack-fills, or transfers items between `src_slots` and `dst_slots` of `player_id`'s menu via `Slot.safeInsert`, preserving full `DataComponentPatch`. Returns total items moved (`>= 0`) or `MENU_OP_ERR_*`.
+    fn player_menu_move(player_id: u32, container_id: i32, src_slots: [u16], dst_slots: [u16], flags: u32, validate_threshold: u32) -> i32
     /// Synchronously and atomically inserts (`signed_delta > 0`) or extracts (`signed_delta < 0`) `(item_hash, meta_id)`
     /// on a loaded vanilla container, enforcing `canPlaceItem`, `WorldlyContainer` face rules, item `maxStack`,
     /// optional `slot` (`STORAGE_SLOT_ANY` for any), and `keep_per_slot` on extract. Fails closed on `META_ID_INVALID`
@@ -4580,6 +4598,8 @@ pub shareable service MenuWrite {
     /// range or does not hold a bundle, `selected_index < -1` (or past the bundle's item count on
     /// the host), or the bounded queue is full.
     fn menu_select_bundle_item(container_id: i32, slot: u32, selected_index: i32) -> bool
+    /// Atomically snapshots `player.inventoryMenu` and applies up to `CREATIVE_SLOT_OP_MAX` slot writes via `MultiPlayerGameMode.handleCreativeModeItemAdd` (preserving full `DataComponentPatch`) when the local player is in creative mode and `CreativeModeInventoryScreen` is open.
+    fn menu_creative_apply(ops: [CreativeSlotOp]) -> bool
 }
 
 /// Fixed PCM sample rate in Hz for `marrow.Audio` and `marrow.Mic` (48 kHz mono signed 16-bit).

@@ -1011,6 +1011,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (tooltipBridge != null) {
             tooltipBridge.install();
         }
+        if (!runtime.isDedicatedServer()) {
+            itemComponents.setClientMenuHandler(new Mc264ClientMenuEx());
+        }
         runtime.setHostQueryHandler((op, in, out) ->
             (op == com.marrow.hostcore.HostQueryCodec.OP_DATA_LIST_RESOURCES
                 || op == com.marrow.hostcore.HostQueryCodec.OP_DATA_READ_RESOURCE)
@@ -9411,6 +9414,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
             }
             int fbFlags = ad.runtime.onFrameBegin(ad.client);
+            if (ad.runtime.isMenuMetaMirrorActive() && ad.drainMenuActions(ad.client) > 0) {
+                ad.syncMenuMirror(ad.client);
+            }
             Mc264CameraOps camOpsAfter = ad.cameraOps;
             if (camOpsAfter != null) {
                 camOpsAfter.applySmoothCamera(ad.client);
@@ -10003,6 +10009,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             Mc264Keybinds.drainActions(mc, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
             Mc264ScreenHooks.drainActions(mc, ad, true);
+            if (ad.runtime.isMenuMetaMirrorActive() && ad.drainMenuActions(mc) > 0) {
+                ad.syncMenuMirror(mc);
+            }
         } else {
             Mc264ItemTooltips.onHudSkipped(ad.runtime);
             ad.syncTextInput(mc, false);

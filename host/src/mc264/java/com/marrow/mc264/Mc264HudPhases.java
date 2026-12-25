@@ -631,6 +631,45 @@ public final class Mc264HudPhases {
         onDebug(hud, graphics, HudPhaseCodec.PHASE_POST_DEBUG);
     }
 
+    /**
+     * {@code TAIL} on {@code AbstractContainerScreen.extractContents(GuiGraphicsExtractor)}:
+     * fires {@link HudPhaseCodec#PHASE_CONTAINER_WIDGETS} after background, widgets, labels, and
+     * slots, strictly before {@code extractCarriedItem} and deferred vanilla tooltips, including
+     * while F1 {@code hudHidden} is active.
+     */
+    public static void onContainerContentsTail(
+        net.minecraft.client.gui.screens.inventory.AbstractContainerScreen<?> screen,
+        GuiGraphicsExtractor graphics
+    ) {
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        if (ad == null || screen == null || graphics == null) {
+            return;
+        }
+        HostCoreRuntime rt = ad.hostRuntime();
+        if (rt == null || (rt.activeHooksMask() & HostAbi.HOOK_HUD_PHASE) == 0L) {
+            return;
+        }
+        Minecraft mc = ad.clientInstance();
+        if (mc == null || mc.gui == null || !mc.isGameLoadFinished()) {
+            return;
+        }
+        Hud hud = mc.gui.hud;
+        ad.syncViewport(mc);
+        ad.syncScreenOpenFlag(mc);
+        if (rt.isMenuMetaMirrorActive()) {
+            ad.syncMenuMirrorNow(mc);
+        }
+        int leftPos = 0;
+        int topPos = 0;
+        if (screen instanceof com.marrow.hostcore.ContainerScreenAccess csa) {
+            leftPos = csa.marrow$leftPos();
+            topPos = csa.marrow$topPos();
+        }
+        dispatchPhase(ad, rt, mc, hud, graphics, HudPhaseCodec.PHASE_CONTAINER_WIDGETS,
+            leftPos, topPos, 0, -1, lastHealth, lastDisplayHealth, lastAbsorption,
+            vehicleMaxHearts(cameraPlayer(mc)), lastHealthMax, lastHealthBlinking);
+    }
+
     private static void onDebug(Hud hud, GuiGraphicsExtractor graphics, int phase) {
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
         if (ad == null || hud == null || graphics == null) {
@@ -837,7 +876,7 @@ public final class Mc264HudPhases {
         if (!HudPhaseCodec.encodePhaseContext(
             CTX_SCRATCH, 0,
             phase, flags,
-            graphics.guiWidth(), graphics.guiHeight(), hud.getGuiTicks(),
+            graphics.guiWidth(), graphics.guiHeight(), hud != null ? hud.getGuiTicks() : 0,
             x, y, rowHeight, regenHeartIndex,
             health, displayHealth, absorption, vehicleHearts,
             maxHealth, pt

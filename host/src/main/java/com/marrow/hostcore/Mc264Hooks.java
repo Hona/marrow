@@ -29,6 +29,7 @@ public final class Mc264Hooks {
     public static final String DEBUG_SCREEN = "com/marrow/mc264/Mc264DebugScreen";
     public static final String CONTAINER_SCREEN_ACCESS = "com/marrow/hostcore/ContainerScreenAccess";
     public static final String CREATIVE_SCREEN_ACCESS = "com/marrow/hostcore/CreativeScreenAccess";
+    public static final String SLOT_WRAPPER_ACCESS = "com/marrow/hostcore/SlotWrapperAccess";
     public static final String PLAYER_TAB_ACCESS = "com/marrow/hostcore/PlayerTabAccess";
     public static final String ENTITY_RENDER_STATE_ACCESS = "com/marrow/hostcore/EntityRenderStateAccess";
     public static final String ENTITY_POSE = "com/marrow/mc264/Mc264EntityPose";
@@ -208,6 +209,8 @@ public final class Mc264Hooks {
         "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen";
     public static final String CLS_CREATIVE_SCREEN =
         "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen";
+    public static final String CLS_CREATIVE_SLOT_WRAPPER =
+        "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen$SlotWrapper";
     public static final String CLS_ABSTRACT_SIGN_EDIT_SCREEN =
         "net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen";
     public static final String CLS_BOOK_EDIT_SCREEN =
@@ -2004,6 +2007,7 @@ public final class Mc264Hooks {
         java.util.Set<String> cli = new java.util.LinkedHashSet<>(srv);
         cli.addAll(CLIENT_HOOKS.keySet());
         cli.add(CLS_ABSTRACT_CONTAINER_SCREEN);
+        cli.add(CLS_CREATIVE_SLOT_WRAPPER);
         cli.add(CLS_PLAYER_TAB_OVERLAY);
         cli.add(CLS_LIVING_ENTITY_RENDER_STATE);
         cli.add(CLS_OPTIONS_SUB_SCREEN);
@@ -2152,18 +2156,33 @@ public final class Mc264Hooks {
         if (!dedicatedServer && CLS_ABSTRACT_CONTAINER_SCREEN.equals(internalName)) {
             byte[] access = patchAbstractContainerScreenAccess(classBytes, resolver);
             byte[] cur = access != null ? access : classBytes;
+            boolean changed = access != null;
+            java.util.List<Hook> extra = new java.util.ArrayList<>(2);
             // AbstractContainerScreen.removed() does not call super.removed(); hook it idempotently.
             if (!methodCalls(cur, "removed", "()V", TOOLTIP_BRIDGE, "onScreenRemoved")) {
-                byte[] hooked = ClassFileHooker.apply(cur, List.of(
-                    Hook.head("removed", "()V",
-                        TOOLTIP_BRIDGE, "onScreenRemoved", "(Lnet/minecraft/client/gui/screens/Screen;)V",
-                        Arg.THIS)
-                ), List.of(), resolver);
+                extra.add(Hook.head("removed", "()V",
+                    TOOLTIP_BRIDGE, "onScreenRemoved", "(Lnet/minecraft/client/gui/screens/Screen;)V",
+                    Arg.THIS));
+            }
+            // Widget-stratum HOOK_HUD_PHASE (HUD_PHASE_CONTAINER_WIDGETS) after slots, before carried item & tooltips.
+            String ecDesc = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V";
+            if (!methodCalls(cur, "extractContents", ecDesc, HUD_PHASES, "onContainerContentsTail")) {
+                extra.add(Hook.tail("extractContents", ecDesc,
+                    HUD_PHASES, "onContainerContentsTail",
+                    "(Lnet/minecraft/client/gui/screens/inventory/AbstractContainerScreen;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                    Arg.THIS, Arg.aload(1)));
+            }
+            if (!extra.isEmpty()) {
+                byte[] hooked = ClassFileHooker.apply(cur, extra, List.of(), resolver);
                 if (hooked != null) {
-                    return hooked;
+                    cur = hooked;
+                    changed = true;
                 }
             }
-            return access;
+            return changed ? cur : null;
+        }
+        if (!dedicatedServer && CLS_CREATIVE_SLOT_WRAPPER.equals(internalName)) {
+            return patchSlotWrapperAccess(classBytes, resolver);
         }
         if (!dedicatedServer && CLS_PLAYER_TAB_OVERLAY.equals(internalName)) {
             return patchPlayerTabAccess(classBytes, resolver);
@@ -2499,6 +2518,7 @@ public final class Mc264Hooks {
             || !hasField(model, "quickCraftingButton", "I")
             || !hasField(model, "quickCraftSlots", "Ljava/util/Set;")
             || !hasField(model, "skipNextRelease", "Z")
+            || !hasField(model, "playerInventoryTitle", "Lnet/minecraft/network/chat/Component;")
             || !hasMethod(model, "getHoveredSlot", "()" + slotWidgetDesc)
             || !hasMethod(model, "getFocusedSlotWidget", "()" + slotWidgetDesc)
             || !hasMethod(model, "setQuickCrafting", "(Z)V")
@@ -2544,6 +2564,9 @@ public final class Mc264Hooks {
                     c -> c.aload(0).getfield(cdSelf, "imageHeight", cdInt).ireturn());
                 cb.withMethodBody("marrow$slotGroups", java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/util/List;"), pubSynth,
                     c -> c.aload(0).getfield(cdSelf, "slotGroups", cdList).areturn());
+                cb.withMethodBody("marrow$playerInventoryTitle", java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Object;"), pubSynth,
+                    c -> c.aload(0).getfield(cdSelf, "playerInventoryTitle",
+                        java.lang.constant.ClassDesc.ofInternalName("net/minecraft/network/chat/Component")).areturn());
                 cb.withMethodBody("marrow$hoveredSlot", java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Object;"), pubSynth,
                     c -> c.aload(0).invokevirtual(cdSelf, "getHoveredSlot",
                         java.lang.constant.MethodTypeDesc.ofDescriptor("()" + slotWidgetDesc)).areturn());
@@ -2766,6 +2789,51 @@ public final class Mc264Hooks {
                 "Missing VillageSiege.findRandomSpawnPos call inside tryToSetupSiege");
         }
         return out;
+    }
+
+    /**
+     * Implements {@link SlotWrapperAccess} on client-only
+     * {@code CreativeModeInventoryScreen$SlotWrapper} with zero reflection.
+     */
+    static byte[] patchSlotWrapperAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, SLOT_WRAPPER_ACCESS)) {
+            return null;
+        }
+        if (!hasField(model, "target", "Lnet/minecraft/world/inventory/Slot;")) {
+            throw new IllegalArgumentException(
+                "Required CreativeModeInventoryScreen$SlotWrapper.target field missing for SlotWrapperAccess");
+        }
+        java.lang.constant.ClassDesc cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_CREATIVE_SLOT_WRAPPER);
+        java.lang.constant.ClassDesc cdAccess = java.lang.constant.ClassDesc.ofInternalName(SLOT_WRAPPER_ACCESS);
+        java.lang.constant.ClassDesc cdSlot = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/inventory/Slot");
+        int pubSynth = java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        java.util.List<java.lang.constant.ClassDesc> ifaces = new java.util.ArrayList<>();
+        for (java.lang.classfile.constantpool.ClassEntry ie : model.interfaces()) {
+            ifaces.add(ie.asSymbol());
+        }
+        ifaces.add(cdAccess);
+        return cf.transformClass(model, new java.lang.classfile.ClassTransform() {
+            @Override
+            public void accept(java.lang.classfile.ClassBuilder cb, java.lang.classfile.ClassElement ce) {
+                if (ce instanceof java.lang.classfile.Interfaces) {
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(java.lang.classfile.ClassBuilder cb) {
+                cb.withInterfaceSymbols(ifaces);
+                cb.withMethodBody("marrow$targetSlot",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Object;"),
+                    pubSynth,
+                    c -> c.aload(0).getfield(cdSelf, "target", cdSlot).areturn());
+            }
+        });
     }
 
     /** Implements {@link PlayerTabAccess} on {@code PlayerTabOverlay} with zero reflection. */
