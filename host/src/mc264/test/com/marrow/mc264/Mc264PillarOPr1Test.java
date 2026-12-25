@@ -900,6 +900,15 @@ public final class Mc264PillarOPr1Test {
                 long paneHash = Xxh64.hash("example:grate_pane");
                 check(Mc264CollisionPolicy.isMarrowBlockHash(adapter, paneHash), "MarrowPaneBlock accepted as MarrowBlockRef");
 
+                ResourceKey<Block> fallKey = ResourceKey.create(
+                    net.minecraft.core.registries.Registries.BLOCK,
+                    net.minecraft.resources.Identifier.parse("example:loose_dust"));
+                MarrowBlockBases.MarrowFallingBlock looseDust = new MarrowBlockBases.MarrowFallingBlock(
+                    912, 0xDBD3A0, BlockBehaviour.Properties.of().setId(fallKey), rt);
+                net.minecraft.core.Registry.register(BuiltInRegistries.BLOCK, fallKey, looseDust);
+                long fallHash = Xxh64.hash("example:loose_dust");
+                check(Mc264CollisionPolicy.isMarrowBlockHash(adapter, fallHash), "MarrowFallingBlock accepted as MarrowBlockRef");
+
                 net.minecraft.tags.TagKey<net.minecraft.world.entity.EntityType<?>> passLeavesTag =
                     net.minecraft.tags.TagKey.create(
                         net.minecraft.core.registries.Registries.ENTITY_TYPE,
@@ -1006,6 +1015,15 @@ public final class Mc264PillarOPr1Test {
                     "other MarrowBlock pos also uses block-type default PASS");
                 check(gratePane.defaultBlockState().getCollisionShape(serverLevel, facadePos, CollisionContext.empty()).isEmpty(),
                     "MarrowPaneBlock uses block-type default PASS");
+                check(Mc264CollisionPolicy.setBlockTypePolicyServer(1, fallHash, 10), "bind falling type default");
+                check(looseDust.defaultBlockState().getCollisionShape(serverLevel, facadePos, CollisionContext.empty()).isEmpty(),
+                    "MarrowFallingBlock uses block-type default PASS");
+                check(Mc264CollisionPolicy.setBlockTypePolicyServer(1, fallHash, 11), "bind falling solid inset");
+                check(looseDust.defaultBlockState().getCollisionShape(serverLevel, facadePos, CollisionContext.empty())
+                    == Mc264CollisionPolicy.insetShape(), "MarrowFallingBlock uses SOLID_INSET");
+                check(Mc264CollisionPolicy.setBlockTypePolicyServer(1, fallHash, 0), "clear falling type default");
+                check(!looseDust.defaultBlockState().getCollisionShape(serverLevel, facadePos, CollisionContext.empty()).isEmpty(),
+                    "MarrowFallingBlock restores full collision after clear");
                 // Per-position binding overrides block-type default at facadePos only.
                 checkEq(1, Mc264CollisionPolicy.setBlockPoliciesServer(1, 0, 11, new long[] { facadePos.asLong() }).length,
                     "bind facadePos override");

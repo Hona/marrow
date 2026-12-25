@@ -76,7 +76,7 @@ pub const BLOCK_BASE_VERSION: u32 = 1u32
 /// Fixed header size in bytes of the optional trailing `MBLB` block-base table (`16` bytes).
 pub const BLOCK_BASE_HEADER_BYTES: u64 = 16u64
 
-/// Fixed byte stride of one sparse `MBLB` block-base record (`16` bytes: `block_idx`, `kind`, `flags`, `reserved`, `of_off`, `of_len`).
+/// Fixed byte stride of one sparse `MBLB` block-base record (`16` bytes: `block_idx`, `kind`, `flags`, `param`, `rsv_hi`, `of_off`, `of_len`; `BLOCK_BASE_FALLING` stores optional 24-bit RGB dust color in `of_off` with `of_len == 0`).
 pub const STRIDE_BLOCK_BASE: u32 = 16u32
 
 /// Header flag bit indicating an optional trailing `MSET` entity seat table is present.
@@ -670,7 +670,7 @@ pub enum ContentError {
     MalformedPacket
     /// The combined `MBSP` block-to-state-property index pool exceeded `65,535` entries.
     PropPoolOverflow
-    /// A trailing `MBLB` block-base entry used an unknown kind or flag, an invalid/missing/self `Stairs` target, or incompatible custom block-state properties.
+    /// A trailing `MBLB` block-base entry used an unknown kind, flag, or parameter, an invalid/missing/self target, an out-of-range falling dust color, or incompatible custom block-state properties.
     InvalidBlockBase
 }
 

@@ -154,7 +154,7 @@ public final class BlockBaseAssets {
                     addTag(buckets, "tags/block/flower_pots.json", id);
                 }
                 default -> {
-                    // Pane and Pillar have no standard vanilla block/item tag in 26.4.1.
+                    // Pane, Pillar, and Falling have no standard vanilla block/item tag in 26.4.1.
                 }
             }
         }
@@ -391,6 +391,13 @@ public final class BlockBaseAssets {
                 out.put("blockstates/" + p + ".json", "{\"variants\":{\"\":{\"model\":\"" + m + "\"}}}");
                 out.put("models/block/" + p + ".json",
                     "{\"parent\":\"minecraft:block/flower_pot_cross\",\"textures\":{\"plant\":\"" + tex + "\"}}");
+            }
+            case McntDefs.BLOCK_BASE_FALLING -> {
+                out.put("blockstates/" + p + ".json", "{\"variants\":{\"\":{\"model\":\"" + m + "\"}}}");
+                out.put("models/block/" + p + ".json", modelOne("minecraft:block/cube_all", "all", tex));
+                if (!hasExplicitItemModel) {
+                    out.put("items/" + p + ".json", itemDef(m));
+                }
             }
             default -> {
                 return Collections.emptyMap();

@@ -193,9 +193,14 @@ public final class McntDefs {
     public static final int BLOCK_BASE_SKULL = 16;
     public static final int BLOCK_BASE_WALL_SKULL = 17;
     public static final int BLOCK_BASE_FLOWER_POT = 18;
-    public static final int BLOCK_BASE_MAX = 18;
+    public static final int BLOCK_BASE_FALLING = 19;
+    public static final int BLOCK_BASE_MAX = 19;
     /** {@code MBLB} {@code param} byte bit indicating an explicit {@code DyeColor} ID ({@code 0..15}) in bits {@code 0..3}. */
     public static final int BLOCK_BASE_SIGN_COLOR_SET = 0x80;
+    /** {@code MBLB} {@code param} byte bit on {@link #BLOCK_BASE_FALLING} indicating an explicit 24-bit {@code 0x00RRGGBB} dust color at offset {@code +8}. */
+    public static final int BLOCK_BASE_FALLING_DUST_COLOR_SET = 0x01;
+    /** Maximum valid 24-bit RGB dust color for {@link #BLOCK_BASE_FALLING} ({@code 0x00FFFFFF}). */
+    public static final int BLOCK_BASE_DUST_COLOR_MAX = 0x00FF_FFFF;
 
     /** {@code MCNT} header flag indicating an optional trailing {@code MBLX} block-extras table. */
     public static final int MCNT_FLAG_BLOCK_EXTRAS = 1 << 13;
@@ -297,6 +302,9 @@ public final class McntDefs {
         if (rsvHi != 0) return false;
         if (kind == BLOCK_BASE_STANDING_SIGN || kind == BLOCK_BASE_CEILING_HANGING_SIGN) {
             return param == 0 || (param >= BLOCK_BASE_SIGN_COLOR_SET && param <= (BLOCK_BASE_SIGN_COLOR_SET | 0x0F));
+        }
+        if (kind == BLOCK_BASE_FALLING) {
+            return param == 0 || param == BLOCK_BASE_FALLING_DUST_COLOR_SET;
         }
         return param == 0;
     }
@@ -519,12 +527,16 @@ public final class McntDefs {
     }
 
     /** Optional vanilla block behaviour attached to a {@link BlockDef} via trailing {@code MBLB}. */
-    public record BlockBase(int kind, int flags, String of, int param) {
+    public record BlockBase(int kind, int flags, String of, int param, int data) {
         /** Default standalone {@code MarrowBlock} (no {@code MBLB} entry). */
-        public static final BlockBase NONE = new BlockBase(BLOCK_BASE_NONE, 0, "", 0);
+        public static final BlockBase NONE = new BlockBase(BLOCK_BASE_NONE, 0, "", 0, 0);
 
         public BlockBase(int kind, int flags, String of) {
-            this(kind, flags, of, 0);
+            this(kind, flags, of, 0, 0);
+        }
+
+        public BlockBase(int kind, int flags, String of, int param) {
+            this(kind, flags, of, param, 0);
         }
 
         public BlockBase {
@@ -532,9 +544,20 @@ public final class McntDefs {
             param = param & 0xFF;
         }
 
-        /** Returns the explicit default sign text {@code DyeColor} ID ({@code 0..15}), or {@code -1} for default black. */
+        /** Returns the explicit default sign text {@code DyeColor} ID ({@code 0..15}), or {@code -1} for default black or non-sign kinds. */
         public int defaultTextColorId() {
+            if (kind != BLOCK_BASE_STANDING_SIGN && kind != BLOCK_BASE_CEILING_HANGING_SIGN) {
+                return -1;
+            }
             return (param & BLOCK_BASE_SIGN_COLOR_SET) != 0 ? (param & 0x0F) : -1;
+        }
+
+        /** Returns the explicit 24-bit {@code 0x00RRGGBB} falling-dust color for {@link #BLOCK_BASE_FALLING}, or {@code -1} to use the block's map color. */
+        public int dustColorRgb() {
+            if (kind != BLOCK_BASE_FALLING || (param & BLOCK_BASE_FALLING_DUST_COLOR_SET) == 0) {
+                return -1;
+            }
+            return data & BLOCK_BASE_DUST_COLOR_MAX;
         }
 
         /** Returns {@code true} when this block uses the default standalone {@code MarrowBlock}. */
@@ -1547,6 +1570,7 @@ public final class McntDefs {
                         + " with custom stateBits=0x" + Integer.toHexString(bd.stateBits()));
             }
             String of = "";
+            int data = 0;
             if (blockBaseUsesOf(kind)) {
                 if (ofLen == 0L || ofOff > poolLen || ofLen > poolLen - ofOff) {
                     throw new IllegalArgumentException("MBLB block '" + bd.id() + "' has missing or out-of-bounds 'of' ID");
@@ -1565,10 +1589,25 @@ public final class McntDefs {
                     }
                     hasStairs = true;
                 }
+            } else if (kind == BLOCK_BASE_FALLING) {
+                if (ofLen != 0L) {
+                    throw new IllegalArgumentException("MBLB falling block '" + bd.id() + "' must have zero of_len");
+                }
+                if (param == BLOCK_BASE_FALLING_DUST_COLOR_SET) {
+                    if (ofOff > BLOCK_BASE_DUST_COLOR_MAX) {
+                        throw new IllegalArgumentException(
+                            "MBLB falling block '" + bd.id() + "' dust color out of 24-bit RGB range: 0x"
+                                + Long.toHexString(ofOff));
+                    }
+                    data = (int) ofOff;
+                } else if (ofOff != 0L) {
+                    throw new IllegalArgumentException(
+                        "MBLB falling block '" + bd.id() + "' has non-zero dust color without BLOCK_BASE_FALLING_DUST_COLOR_SET");
+                }
             } else if (ofOff != 0L || ofLen != 0L) {
                 throw new IllegalArgumentException("MBLB block '" + bd.id() + "' must not specify 'of'");
             }
-            blocks[blkIdx] = bd.withBase(new BlockBase(kind, flags, of, param));
+            blocks[blkIdx] = bd.withBase(new BlockBase(kind, flags, of, param, data));
             prevIdx = blkIdx;
         }
         if (hasStairs) {

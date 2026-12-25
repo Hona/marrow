@@ -65,12 +65,19 @@ public final class Mc264PillarQPr2Test {
         check(McntExtDir.STICKY_MODE_MAX == 7, "STICKY_MODE_MAX");
         check(McntDefs.MBLX_FLAGS_MASK == 0xFFFF_FFFF, "MBLX_FLAGS_MASK untouched");
 
-        check(McntDefs.BLOCK_BASE_FLOWER_POT == 18 && McntDefs.BLOCK_BASE_MAX == 18, "BLOCK_BASE_FLOWER_POT");
+        check(McntDefs.BLOCK_BASE_FLOWER_POT == 18 && McntDefs.BLOCK_BASE_FALLING == 19
+            && McntDefs.BLOCK_BASE_MAX == 19, "BLOCK_BASE_FLOWER_POT and BLOCK_BASE_FALLING");
         check(McntDefs.blockBaseUsesOf(McntDefs.BLOCK_BASE_FLOWER_POT), "flower pot uses of");
         check(McntDefs.blockBaseRefsBlock(McntDefs.BLOCK_BASE_FLOWER_POT), "flower pot refs block");
         check(McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FLOWER_POT, 0, 0), "flower pot param 0");
         check(!McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FLOWER_POT, 1, 0), "flower pot param 1 rejected");
         check(BlockBaseAssets.isSynthesizedTagPath("tags/block/flower_pots.json"), "flower_pots tag synthesized");
+        check(!McntDefs.blockBaseUsesOf(McntDefs.BLOCK_BASE_FALLING)
+            && !McntDefs.blockBaseRefsBlock(McntDefs.BLOCK_BASE_FALLING), "falling does not use of");
+        check(McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FALLING, 0, 0)
+            && McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FALLING, McntDefs.BLOCK_BASE_FALLING_DUST_COLOR_SET, 0)
+            && !McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FALLING, 2, 0)
+            && !McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FALLING, 0, 1), "falling param validation");
 
         check(EntityBase.KIND_SLIME == 8 && EntityBase.KIND_ARMOR_STAND == 9 && EntityBase.KIND_ITEM_FRAME == 10, "MENB 8..10");
         check(EntityBase.KIND_MAX == 10, "MENB KIND_MAX");

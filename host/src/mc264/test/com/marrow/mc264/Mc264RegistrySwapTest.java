@@ -1199,6 +1199,86 @@ public final class Mc264RegistrySwapTest {
                     .defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.WOOD)),
                 "wood-like door with default sound keeps BlockSetType.DEFAULT_WOOD sound");
 
+            // 9d2. MBLB BLOCK_BASE_FALLING (#994): state count, dust color, sound, push reaction, BLOCK_FALLS, compat guard.
+            int sandMapCol = net.minecraft.world.level.material.MapColor.SAND.col;
+            McntDefs.BlockDef fallDefaultDef = new McntDefs.BlockDef(
+                0, "ext:dust", Xxh64.hash("ext:dust"), 0.4f, 0.4f, 0, 0,
+                McntDefs.RENDER_SOLID, McntDefs.TOOL_SHOVEL, 0, McntDefs.BLK_OPAQUE, 0, 0,
+                0xFF00_0000 | sandMapCol,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_FALLING, 0, ""), List.of(),
+                McntDefs.BLOCK_SOUND_SAND);
+            McntDefs.BlockDef fallColoredDef = new McntDefs.BlockDef(
+                1, "ext:silt", Xxh64.hash("ext:silt"), 0.5f, 0.5f, 0, 0,
+                McntDefs.RENDER_SOLID, McntDefs.TOOL_SHOVEL, 0, McntDefs.BLK_OPAQUE, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_FALLING, 0, "",
+                    McntDefs.BLOCK_BASE_FALLING_DUST_COLOR_SET, 0xDBD3A0),
+                List.of(), McntDefs.BLOCK_SOUND_SAND);
+            McntDefs.BlockDef fallBlackDef = new McntDefs.BlockDef(
+                2, "ext:ash", Xxh64.hash("ext:ash"), 0.6f, 0.6f, 0, 0,
+                McntDefs.RENDER_SOLID, McntDefs.TOOL_SHOVEL, 0, McntDefs.BLK_OPAQUE, 0, 0,
+                0xFF00_0000 | sandMapCol,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_FALLING, 0, "",
+                    McntDefs.BLOCK_BASE_FALLING_DUST_COLOR_SET, 0x000000),
+                List.of(), McntDefs.BLOCK_SOUND_GRAVEL);
+            checkEq(1, Mc264RegistrySwap.expectedStateCount(fallDefaultDef), "falling expectedStateCount == 1");
+            Mc264RegistrySwap.AppendResult appFall = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { fallDefaultDef, fallColoredDef, fallBlackDef },
+                    null, null, null, null, null, false),
+                List.of(), null, reloadableLookup);
+            check(appFall.ok() && appFall.addedBlocks() == 3 && appFall.addedBlockStates() == 3,
+                "falling blocks append succeeded with 3 states: " + appFall.reason());
+            Block dustBlk = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:dust"));
+            Block siltBlk = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:silt"));
+            Block ashBlk = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:ash"));
+            check(dustBlk instanceof MarrowBlockBases.MarrowFallingBlock
+                    && dustBlk instanceof net.minecraft.world.level.block.ColoredFallingBlock
+                    && dustBlk instanceof net.minecraft.world.level.block.FallingBlock
+                    && dustBlk instanceof net.minecraft.world.level.block.Fallable
+                    && dustBlk instanceof MarrowBlockBases.MarrowBlockRef,
+                "ext:dust extends ColoredFallingBlock/FallingBlock/Fallable and implements MarrowBlockRef");
+            checkEq(sandMapCol,
+                ((net.minecraft.world.level.block.FallingBlock) dustBlk)
+                    .getDustColor(dustBlk.defaultBlockState(), EmptyBlockGetter.INSTANCE, BlockPos.ZERO),
+                "default falling dust color uses resolved MapColor.col");
+            checkEq(0xFFDBD3A0,
+                ((net.minecraft.world.level.block.FallingBlock) siltBlk)
+                    .getDustColor(siltBlk.defaultBlockState(), EmptyBlockGetter.INSTANCE, BlockPos.ZERO),
+                "explicit falling dust color stored as opaque ARGB ColorRGBA");
+            checkEq(0xFF000000,
+                ((net.minecraft.world.level.block.FallingBlock) ashBlk)
+                    .getDustColor(ashBlk.defaultBlockState(), EmptyBlockGetter.INSTANCE, BlockPos.ZERO),
+                "explicit black falling dust color overrides non-black MapColor");
+            check(dustBlk.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.SAND))
+                    && ashBlk.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.GRAVEL)),
+                "falling blocks preserve explicit BlockSound");
+            check(dustBlk.defaultBlockState().getPistonPushReaction()
+                    == Blocks.GRAVEL.defaultBlockState().getPistonPushReaction(),
+                "falling block keeps vanilla gravel piston push reaction");
+            byte[] fallMbf1 = Mc264BlockFacts.buildMbf1(Map.of(), false);
+            int dustSid = Block.BLOCK_STATE_REGISTRY.getId(dustBlk.defaultBlockState());
+            int drawerSid = Block.BLOCK_STATE_REGISTRY.getId(
+                BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:oak_drawer")).defaultBlockState());
+            ByteBuffer mbfBuf = ByteBuffer.wrap(fallMbf1).order(ByteOrder.LITTLE_ENDIAN);
+            int dustFlags = mbfBuf.getInt(com.marrow.hostcore.BlockFactsCodec.MBF1_HEADER_BYTES + dustSid * 16);
+            int drawerFlags = mbfBuf.getInt(com.marrow.hostcore.BlockFactsCodec.MBF1_HEADER_BYTES + drawerSid * 16);
+            check((dustFlags & com.marrow.hostcore.BlockFactsCodec.BLOCK_FALLS) != 0,
+                "Mc264BlockFacts reports BLOCK_FALLS for MarrowFallingBlock");
+            check((drawerFlags & com.marrow.hostcore.BlockFactsCodec.BLOCK_FALLS) == 0,
+                "Mc264BlockFacts does not report BLOCK_FALLS for plain MarrowBlock");
+            McntDefs.BlockDef fallToPlain = new McntDefs.BlockDef(
+                0, "ext:dust", Xxh64.hash("ext:dust"), 0.4f, 0.4f, 0, 0,
+                McntDefs.RENDER_SOLID, McntDefs.TOOL_SHOVEL, 0, McntDefs.BLK_OPAQUE, 0, 0, 0,
+                McntDefs.BlockBase.NONE);
+            Mc264RegistrySwap.AppendResult failFallChange = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { fallToPlain }, null, null, null, null, null, false),
+                List.of(), null, reloadableLookup);
+            check(!failFallChange.ok() && failFallChange.needsRestart(),
+                "changing BLOCK_BASE_FALLING to NONE fails closed with needsRestart=true");
+
             // 9e. MITM item metadata parsed by parseMcnt and applied in appendContent.
             byte[] mitmPack = new McntBuilder()
                 .toolItem("ext:wrench", 100, 2, 5.0f, McntDefs.CREATIVE_TAB_HIDDEN)

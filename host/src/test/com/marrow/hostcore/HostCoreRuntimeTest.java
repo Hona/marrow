@@ -5348,7 +5348,15 @@ public final class HostCoreRuntimeTest {
                 && McntDefs.BLK_NO_REDSTONE_CONDUCT == (1 << 15)
                 && McntDefs.BLK_ALWAYS_WATERLOGGED == (1 << 16)
                 && McntDefs.BLK_DISPENSER_TARGET == (1 << 17), "PR 3 BLK_* bits 13..17");
-            check(McntDefs.BLOCK_BASE_MAX == 18
+            check(McntDefs.BLOCK_BASE_MAX == 19
+                && McntDefs.BLOCK_BASE_FALLING == 19
+                && !McntDefs.blockBaseUsesOf(McntDefs.BLOCK_BASE_FALLING)
+                && !McntDefs.blockBaseRefsBlock(McntDefs.BLOCK_BASE_FALLING)
+                && McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FALLING, 0, 0)
+                && McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FALLING, McntDefs.BLOCK_BASE_FALLING_DUST_COLOR_SET, 0)
+                && !McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FALLING, 2, 0)
+                && !McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FALLING, 0x80, 0)
+                && !McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_FALLING, 0, 1)
                 && McntDefs.blockBaseUsesOf(McntDefs.BLOCK_BASE_FLOWER_POT)
                 && McntDefs.blockBaseRefsBlock(McntDefs.BLOCK_BASE_FLOWER_POT)
                 && !McntDefs.blockBaseUsesOf(McntDefs.BLOCK_BASE_SKULL)
@@ -5361,7 +5369,7 @@ public final class HostCoreRuntimeTest {
                 && McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_STANDING_SIGN, 0x80, 0)
                 && !McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_STANDING_SIGN, 0x90, 0)
                 && !McntDefs.blockBaseParamValid(McntDefs.BLOCK_BASE_WALL_SIGN, 0x80, 0),
-                "MBLB sign helpers");
+                "MBLB sign and falling helpers");
             {
                 OffHeapRegion crf = new HeapRegion(0x1000L, HostCallCodec.CRAFT_EVAL_MAILBOX_BYTES);
                 HostCallCodec.writeCraftEvalRequest(crf, 0xCAFE1234L, 2, 1, new HostCallCodec.CraftStack[] {

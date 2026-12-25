@@ -1534,6 +1534,55 @@ public final class CrossLangWireTest {
             "C4 MVPR v2 industrialist heroGiftLootTable");
         check(eng != null && eng.heroGiftLootTable().isEmpty(),
             "C4 MVPR v2 engineer empty heroGiftLootTable");
+
+        // Cross-language MBLB BLOCK_BASE_FALLING (19) and optional 24-bit RGB dust color parity.
+        checkEq(McntDefs.BLOCK_BASE_FALLING, meta[35] & 0xFF, "C4 BLOCK_BASE_FALLING Blood == Java");
+        checkEq(McntDefs.BLOCK_BASE_MAX, meta[36] & 0xFF, "C4 BLOCK_BASE_MAX Blood == Java");
+        checkEq(McntDefs.BLOCK_BASE_FALLING_DUST_COLOR_SET, meta[37] & 0xFF,
+            "C4 BLOCK_BASE_FALLING_DUST_COLOR_SET Blood == Java");
+        checkEq(McntDefs.BLOCK_BASE_DUST_COLOR_MAX, le32(meta, 38), "C4 BLOCK_BASE_DUST_COLOR_MAX Blood == Java");
+        byte[] mblbFall = Files.readAllBytes(ioDir.resolve("c4_mblb_falling.bin"));
+        int fbOff = le32(mblbFall, McntDefs.MCNT_MBLB_DIR_EXT_OFF);
+        checkEq(McntDefs.MBLB_MAGIC, le32(mblbFall, fbOff), "C4 MBLB magic");
+        checkEq(4L, le32(mblbFall, fbOff + 4), "C4 MBLB falling count == 4");
+        checkEq(McntDefs.STRIDE_BLOCK_BASE, le32(mblbFall, fbOff + 8), "C4 MBLB stride == 16");
+        checkEq(McntDefs.MBLB_VERSION, le32(mblbFall, fbOff + 12), "C4 MBLB version == 1");
+        McntDefs.BlockDef[] fbDefs = McntDefs.decodeBlocksFromMcnt(mblbFall, 0);
+        Map<String, McntDefs.BlockDef> fbById = new HashMap<String, McntDefs.BlockDef>();
+        for (McntDefs.BlockDef bd : fbDefs) {
+            fbById.put(bd.id(), bd);
+        }
+        McntDefs.BlockDef fbDust = fbById.get("marrow_test:dust");
+        McntDefs.BlockDef fbSilt = fbById.get("marrow_test:silt");
+        McntDefs.BlockDef fbAsh = fbById.get("marrow_test:ash");
+        McntDefs.BlockDef fbSign = fbById.get("marrow_test:sign");
+        check(fbDust != null && fbDust.base().kind() == McntDefs.BLOCK_BASE_FALLING
+            && fbDust.base().dustColorRgb() == -1 && fbDust.base().defaultTextColorId() == -1,
+            "C4 MBLB falling default dustColorRgb == -1");
+        check(fbSilt != null && fbSilt.base().kind() == McntDefs.BLOCK_BASE_FALLING
+            && fbSilt.base().dustColorRgb() == 0xDBD3A0 && fbSilt.base().of().isEmpty(),
+            "C4 MBLB falling explicit dustColorRgb == 0xDBD3A0");
+        check(fbAsh != null && fbAsh.base().kind() == McntDefs.BLOCK_BASE_FALLING
+            && fbAsh.base().dustColorRgb() == 0x000000,
+            "C4 MBLB falling explicit black dustColorRgb == 0");
+        check(fbSign != null && fbSign.base().kind() == McntDefs.BLOCK_BASE_STANDING_SIGN
+            && fbSign.base().defaultTextColorId() == 1 && fbSign.base().dustColorRgb() == -1,
+            "C4 MBLB sign dye 1 does not leak into dustColorRgb");
+        byte[] badFall = mblbFall.clone();
+        for (int i = 0; i < 4; i++) {
+            int rec = fbOff + McntDefs.MBLB_HEADER_BYTES + i * McntDefs.STRIDE_BLOCK_BASE;
+            if ((badFall[rec + 4] & 0xFF) == McntDefs.BLOCK_BASE_FALLING) {
+                badFall[rec + 6] = (byte) McntDefs.BLOCK_BASE_FALLING_DUST_COLOR_SET;
+                putU32Le(badFall, rec + 8, 0xFFDBD3A0);
+                break;
+            }
+        }
+        try {
+            McntDefs.decodeBlocksFromMcnt(badFall, 0);
+            fail("C4 MBLB falling out-of-range dust color accepted");
+        } catch (IllegalArgumentException expected) {
+            passed++;
+        }
     }
 
     private static void verifyMalformedItemTables(byte[] mcnt, int dirBase, int tblOff) {
@@ -2993,6 +3042,13 @@ public final class CrossLangWireTest {
         s.append("    let _: bool = content.ContentPackBuilder.set_villager_hero_gift(mut cb_v2, \"modern_industrialization\", \"industrialist\", \"modern_industrialization:gameplay/hero_of_the_village/industrialist_gift\")\n");
         s.append("    let mcnt_v2: Vec<u8> = content.ContentPackBuilder.finish(move cb_v2)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c4_mvpr_v2.bin\", mcnt_v2.view_of())?\n");
+        s.append("    let cb_fb: content.ContentPackBuilder = content.ContentPackBuilder.new()\n");
+        s.append("    content.ContentPackBuilder.add_block_with_base(mut cb_fb, \"marrow_test\", \"dust\", bx_def, content.BlockBase.falling())\n");
+        s.append("    content.ContentPackBuilder.add_block_with_base(mut cb_fb, \"marrow_test\", \"silt\", bx_def, content.BlockBase.falling_colored(0x00DBD3A0u32))\n");
+        s.append("    content.ContentPackBuilder.add_block_with_base(mut cb_fb, \"marrow_test\", \"ash\", bx_def, content.BlockBase.falling_colored(0x000000u32))\n");
+        s.append("    content.ContentPackBuilder.add_block_with_base(mut cb_fb, \"marrow_test\", \"sign\", bx_def, content.BlockBase.standing_sign_colored(\"minecraft:oak\", 1u8))\n");
+        s.append("    let mcnt_fb: Vec<u8> = content.ContentPackBuilder.finish(move cb_fb)\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c4_mblb_falling.bin\", mcnt_fb.view_of())?\n");
         s.append("    let c4m: Vec<u8> = Vec.new<u8>()\n");
         s.append("    prim.push_u32_le(mut c4m, content.STRIDE_ITEM)\n");
         s.append("    prim.push_u64_le(mut c4m, hb)\n");
@@ -3003,6 +3059,10 @@ public final class CrossLangWireTest {
         s.append("    prim.push_u32_le(mut c4m, emb_len)\n");
         s.append("    prim.push_u32_le(mut c4m, content.MBLX_FLAGS_MASK)\n");
         s.append("    prim.push_u32_le(mut c4m, content.MBLX_FLAGS_HI_MASK)\n");
+        s.append("    c4m.push(content.BLOCK_BASE_FALLING)\n");
+        s.append("    c4m.push(content.BLOCK_BASE_MAX)\n");
+        s.append("    c4m.push(content.BLOCK_BASE_FALLING_DUST_COLOR_SET)\n");
+        s.append("    prim.push_u32_le(mut c4m, content.BLOCK_BASE_DUST_COLOR_MAX)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c4_meta.bin\", c4m.view_of())?\n\n");
 
         // ---- C5 pack.mcmeta ----

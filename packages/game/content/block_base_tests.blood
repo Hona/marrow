@@ -210,7 +210,10 @@ test "MBLB rejects invalid kinds, flags, stairs targets, and conflicting state p
     let bad_kind: Vec<u8> = ok_raw.clone()
     bad_kind[mblb_off + BLOCK_BASE_HEADER_BYTES + 4u64] = 0u8
     assert ContentPackView.open_fast(bad_kind.view_of()) is .Err(.InvalidBlockBase)
-    bad_kind[mblb_off + BLOCK_BASE_HEADER_BYTES + 4u64] = 18u8
+    // 18 (FLOWER_POT) fails without `of`; BLOCK_BASE_MAX + 1 fails as unknown kind.
+    bad_kind[mblb_off + BLOCK_BASE_HEADER_BYTES + 4u64] = BLOCK_BASE_FLOWER_POT
+    assert ContentPackView.open_fast(bad_kind.view_of()) is .Err(.InvalidBlockBase)
+    bad_kind[mblb_off + BLOCK_BASE_HEADER_BYTES + 4u64] = BLOCK_BASE_MAX + 1u8
     assert ContentPackView.open_fast(bad_kind.view_of()) is .Err(.InvalidBlockBase)
 
     let bad_ver: Vec<u8> = ok_raw.clone()
@@ -267,4 +270,214 @@ test "MBLB survives multi-pack merge_content_packs_strict and keep_first alongsi
         .Err { .. } => { assert false; return },
     }
     assert find_block_base_by_hash(kf.view_of(), id_hash("modb", "slate_wall")) is .Some(e) && e.kind == BLOCK_BASE_WALL
+}
+
+test "MBLB BLOCK_BASE_FALLING round-trip, optional dust color, validation, and merge" {
+    assert BLOCK_BASE_FALLING == 19u8
+    assert BLOCK_BASE_MAX == 19u8
+    assert BLOCK_BASE_FALLING_DUST_COLOR_SET == 0x01u8
+    assert BLOCK_BASE_DUST_COLOR_MAX == 0x00FF_FFFFu32
+    assert !block_base_uses_of(BLOCK_BASE_FALLING)
+    assert !block_base_refs_block(BLOCK_BASE_FALLING)
+    assert block_base_param_valid(BLOCK_BASE_FALLING, 0u8, 0u8)
+    assert block_base_param_valid(BLOCK_BASE_FALLING, BLOCK_BASE_FALLING_DUST_COLOR_SET, 0u8)
+    assert !block_base_param_valid(BLOCK_BASE_FALLING, 2u8, 0u8)
+    assert !block_base_param_valid(BLOCK_BASE_FALLING, BLOCK_BASE_SIGN_COLOR_SET, 0u8)
+    assert !block_base_param_valid(BLOCK_BASE_FALLING, 0u8, 1u8)
+    assert !block_base_param_valid(BLOCK_BASE_FALLING, BLOCK_BASE_FALLING_DUST_COLOR_SET, 1u8)
+
+    assert BlockBase.dust_color_rgb(BlockBase.falling()).is_none()
+    assert BlockBase.dust_color_rgb(BlockBase.falling_colored(0x000000u32)) == .Some(0u32)
+    assert BlockBase.dust_color_rgb(.Slab).is_none()
+
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_block_spec("ex", "dust", bb_plain_def().with_base(BlockBase.falling()).sound(.Sand).without_default_tags())
+    b.add_block_with_base("ex", "silt", bb_plain_def(), BlockBase.falling_colored(0xDBD3A0u32))
+    b.add_block_with_base("ex", "ash", bb_plain_def(), BlockBase.falling_colored(0x000000u32))
+    b.add_block_with_base("ex", "salt", bb_plain_def(), BlockBase.falling_colored(0x00FF_FFFFu32))
+    b.add_block_with_base("ex", "crushed_ore", bb_plain_def(), BlockBase.falling())
+    assert b.set_block_base("ex", "crushed_ore", BlockBase.falling_colored(0xA95821u32))
+    b.add_block_with_base("ex", "cleared", bb_plain_def(), BlockBase.falling_colored(0x123456u32))
+    assert b.set_block_base("ex", "cleared", .None)
+    b.add_block_with_base("ex", "sign", bb_plain_def(), BlockBase.standing_sign_colored("minecraft:oak", 1u8))
+    let .Ok(raw) = b.finish_checked() else {
+        assert false
+        return
+    }
+    let sl: [u8] = raw.view_of()
+    let .Ok(v) = ContentPackView.open(sl) else {
+        assert false
+        return
+    }
+    assert v.block_base_count() == 6u32
+    assert find_block_base_by_hash(sl, id_hash("ex", "cleared")).is_none()
+
+    let .Some(dust) = find_block_base_by_hash(sl, id_hash("ex", "dust")) else {
+        assert false
+        return
+    }
+    assert dust.kind == BLOCK_BASE_FALLING && dust.no_default_tags()
+    assert dust.param == 0u8 && dust.of_off == 0u32 && dust.of_len == 0u32
+    assert dust.dust_color_rgb().is_none()
+    assert dust.default_text_color().is_none()
+
+    let .Some(silt) = find_block_base_by_hash(sl, id_hash("ex", "silt")) else {
+        assert false
+        return
+    }
+    assert silt.kind == BLOCK_BASE_FALLING && !silt.no_default_tags()
+    assert silt.param == BLOCK_BASE_FALLING_DUST_COLOR_SET && silt.of_len == 0u32
+    assert silt.dust_color_rgb() == .Some(0xDBD3A0u32)
+    assert silt.default_text_color().is_none()
+    assert v.read_str(sl, silt.of_off, silt.of_len).len() == 0u64
+
+    let .Some(ash) = find_block_base_by_hash(sl, id_hash("ex", "ash")) else {
+        assert false
+        return
+    }
+    assert ash.dust_color_rgb() == .Some(0u32)
+
+    let .Some(salt) = find_block_base_by_hash(sl, id_hash("ex", "salt")) else {
+        assert false
+        return
+    }
+    assert salt.dust_color_rgb() == .Some(0x00FF_FFFFu32)
+
+    let .Some(ore) = find_block_base_by_hash(sl, id_hash("ex", "crushed_ore")) else {
+        assert false
+        return
+    }
+    assert ore.dust_color_rgb() == .Some(0xA95821u32)
+
+    // Sign with dye ID 1 (param = 0x81, bit 0 set) must not report a falling dust color.
+    let .Some(sign) = find_block_base_by_hash(sl, id_hash("ex", "sign")) else {
+        assert false
+        return
+    }
+    assert sign.default_text_color() == .Some(1u8)
+    assert sign.dust_color_rgb().is_none()
+
+    let bi: u32 = 0u32
+    while bi < v.count(TBL_BLOCK) {
+        let _ = bb_lookup_no_alloc(v, sl, bi)
+        bi += 1u32
+    }
+
+    // Reverse insertion order is byte-identical.
+    let rev: ContentPackBuilder = ContentPackBuilder.new()
+    rev.add_block_with_base("ex", "sign", bb_plain_def(), BlockBase.standing_sign_colored("minecraft:oak", 1u8))
+    rev.add_block("ex", "cleared", bb_plain_def())
+    rev.add_block_with_base("ex", "crushed_ore", bb_plain_def(), BlockBase.falling_colored(0xA95821u32))
+    rev.add_block_with_base("ex", "salt", bb_plain_def(), BlockBase.falling_colored(0x00FF_FFFFu32))
+    rev.add_block_with_base("ex", "ash", bb_plain_def(), BlockBase.falling_colored(0x000000u32))
+    rev.add_block_with_base("ex", "silt", bb_plain_def(), BlockBase.falling_colored(0xDBD3A0u32))
+    rev.add_block_spec("ex", "dust", bb_plain_def().with_base(BlockBase.falling()).sound(.Sand).without_default_tags())
+    let .Ok(raw_rev) = rev.finish_checked() else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(sl, raw_rev.view_of())
+
+    // Builder rejects out-of-range 24-bit RGB (including ARGB/RGBA values), `of`, bad flags, and state props.
+    let bad_colors: [u32; 3] = [0x0100_0000u32, 0xFFDBD3A0u32, 0xFFFF_FFFFu32]
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let bc: ContentPackBuilder = ContentPackBuilder.new()
+        bc.add_block_with_base("ex", "bad", bb_plain_def(), BlockBase.falling_colored(bad_colors[ci]))
+        assert bc.finish_checked() is .Err(.InvalidBlockBase)
+        ci += 1u64
+    }
+    let b_of: ContentPackBuilder = ContentPackBuilder.new()
+    b_of.add_block("ex", "bad", bb_plain_def())
+    assert b_of.set_block_base_raw("ex", "bad", BLOCK_BASE_FALLING, 0u8, "minecraft:sand")
+    assert b_of.finish_checked() is .Err(.InvalidBlockBase)
+
+    let b_flag: ContentPackBuilder = ContentPackBuilder.new()
+    b_flag.add_block_with_base_flags("ex", "bad", bb_plain_def(), BlockBase.falling(), 0x02u8)
+    assert b_flag.finish_checked() is .Err(.InvalidBlockBase)
+
+    let d_sb: BlockDef = bb_plain_def()
+    d_sb.state_bits = STATE_LIT
+    let b_sb: ContentPackBuilder = ContentPackBuilder.new()
+    b_sb.add_block_with_base("ex", "bad", d_sb, BlockBase.falling())
+    assert b_sb.finish_checked() is .Err(.InvalidBlockBase)
+
+    let b_mp: ContentPackBuilder = ContentPackBuilder.new()
+    b_mp.add_block_with_base("ex", "bad", bb_plain_def(), BlockBase.falling_colored(0x807C7Bu32))
+    let ph: [u64; 1] = [id_hash("ex", "wet")]
+    assert b_mp.set_block_state_props("ex", "bad", ph)
+    assert b_mp.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Wire-level corruption checks on default and colored falling records.
+    let b_one: ContentPackBuilder = ContentPackBuilder.new()
+    b_one.add_block_with_base("ex", "one", bb_plain_def(), BlockBase.falling())
+    let .Ok(one_raw) = b_one.finish_checked() else {
+        assert false
+        return
+    }
+    let rec0: u64 = wire.get_u32_le(one_raw.view_of(), CONTENT_HEADER_BYTES + TBL_FLUID * 16u64 + 12u64).to_u64() + BLOCK_BASE_HEADER_BYTES
+
+    let w_p2: Vec<u8> = one_raw.clone()
+    w_p2[rec0 + 6u64] = 2u8
+    assert ContentPackView.open_fast(w_p2.view_of()) is .Err(.InvalidBlockBase)
+
+    let w_p80: Vec<u8> = one_raw.clone()
+    w_p80[rec0 + 6u64] = BLOCK_BASE_SIGN_COLOR_SET
+    assert ContentPackView.open_fast(w_p80.view_of()) is .Err(.InvalidBlockBase)
+
+    let w_rsv: Vec<u8> = one_raw.clone()
+    w_rsv[rec0 + 7u64] = 1u8
+    assert ContentPackView.open_fast(w_rsv.view_of()) is .Err(.InvalidBlockBase)
+
+    let w_unset_col: Vec<u8> = one_raw.clone()
+    wire.put_u32_le(mut w_unset_col, rec0 + 8u64, 1u32)
+    assert ContentPackView.open_fast(w_unset_col.view_of()) is .Err(.InvalidBlockBase)
+
+    let w_len0: Vec<u8> = one_raw.clone()
+    wire.put_u32_le(mut w_len0, rec0 + 12u64, 1u32)
+    assert ContentPackView.open_fast(w_len0.view_of()) is .Err(.InvalidBlockBase)
+
+    let w_hi_col: Vec<u8> = one_raw.clone()
+    w_hi_col[rec0 + 6u64] = BLOCK_BASE_FALLING_DUST_COLOR_SET
+    wire.put_u32_le(mut w_hi_col, rec0 + 8u64, 0x0100_0000u32)
+    assert ContentPackView.open_fast(w_hi_col.view_of()) is .Err(.InvalidBlockBase)
+    wire.put_u32_le(mut w_hi_col, rec0 + 8u64, 0xFFFF_FFFFu32)
+    assert ContentPackView.open_fast(w_hi_col.view_of()) is .Err(.InvalidBlockBase)
+
+    let w_len1: Vec<u8> = one_raw.clone()
+    w_len1[rec0 + 6u64] = BLOCK_BASE_FALLING_DUST_COLOR_SET
+    wire.put_u32_le(mut w_len1, rec0 + 8u64, 0x0011_2233u32)
+    wire.put_u32_le(mut w_len1, rec0 + 12u64, 1u32)
+    assert ContentPackView.open_fast(w_len1.view_of()) is .Err(.InvalidBlockBase)
+
+    // Multi-pack merge preserves default, explicit RGB, and explicit black dust colors.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_block_with_base("other", "grit", bb_plain_def(), BlockBase.falling_colored(0x807C7Bu32))
+    let .Ok(raw2) = b2.finish_checked() else {
+        assert false
+        return
+    }
+    let m_in: [Vec<u8>; 2] = [raw.clone(), raw2.clone()]
+    let .Ok(merged) = merge_content_packs_strict(m_in) else {
+        assert false
+        return
+    }
+    let msl: [u8] = merged.view_of()
+    assert find_block_base_by_hash(msl, id_hash("ex", "dust")) is .Some(e) && e.kind == BLOCK_BASE_FALLING && e.dust_color_rgb().is_none()
+    assert find_block_base_by_hash(msl, id_hash("ex", "silt")) is .Some(e) && e.dust_color_rgb() == .Some(0xDBD3A0u32)
+    assert find_block_base_by_hash(msl, id_hash("ex", "ash")) is .Some(e) && e.dust_color_rgb() == .Some(0u32)
+    assert find_block_base_by_hash(msl, id_hash("other", "grit")) is .Some(e) && e.dust_color_rgb() == .Some(0x807C7Bu32)
+
+    let b3: ContentPackBuilder = ContentPackBuilder.new()
+    b3.add_block_with_base("other", "grit", bb_plain_def(), BlockBase.falling_colored(0x112233u32))
+    let .Ok(raw3) = b3.finish_checked() else {
+        assert false
+        return
+    }
+    let kf_in: [Vec<u8>; 2] = [raw2, raw3]
+    let .Ok(kf) = merge_content_packs_keep_first(kf_in) else {
+        assert false
+        return
+    }
+    assert find_block_base_by_hash(kf.view_of(), id_hash("other", "grit")) is .Some(e) && e.dust_color_rgb() == .Some(0x807C7Bu32)
 }

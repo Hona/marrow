@@ -60,6 +60,7 @@ public final class McntExtensionsTest {
         testMblxFlagsHi();
         testMvprV1AndV2HeroGift();
         testMitxKeepCraftRemainderComponentsFlag();
+        testMblbFallingBlock();
         System.out.println("McntExtensionsTest: OK (" + checks + " checks)");
     }
 
@@ -1189,5 +1190,121 @@ public final class McntExtensionsTest {
             () -> ItemDef88.decodeTableFromMcnt(buildSingleItemMitxMcnt(
                 "hc:bad2", ItemExtras.FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS | (1 << 22), "")),
             "MITX rejects reserved bit 22 combined with bit 21");
+    }
+
+    private static byte[] buildSingleMblbMcnt(
+        String id, int stateBits, int kind, int flags, int param, int rsvHi, int ofOff, int ofLen
+    ) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] ns = addStr(pool, id);
+        byte[] poolBytes = pool.toByteArray();
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolOff = blkOff + McntDefs.STRIDE_BLOCK;
+        int mblbOff = align8(poolOff + poolBytes.length);
+        int total = mblbOff + McntDefs.MBLB_HEADER_BYTES + McntDefs.STRIDE_BLOCK_BASE;
+        ByteBuffer bb = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ItemDef88.MCNT_MAGIC);
+        bb.putInt(4, ItemDef88.MCNT_VERSION);
+        bb.putInt(8, McntDefs.MCNT_FLAG_BLOCK_BASES);
+        bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        bb.putLong(16, total);
+        bb.putInt(24, poolOff);
+        bb.putInt(28, poolBytes.length);
+        putDir(bb, McntDefs.TBL_BLOCK, blkOff, 1, McntDefs.STRIDE_BLOCK, 0);
+        putDir(bb, McntDefs.TBL_FLUID, 0, 0, 0, mblbOff);
+        bb.putLong(blkOff, Xxh64.hash(id));
+        bb.putInt(blkOff + 8, ns[0]);
+        bb.putInt(blkOff + 12, ns[1]);
+        bb.putFloat(blkOff + 16, 0.5f);
+        bb.putFloat(blkOff + 20, 0.5f);
+        bb.putShort(blkOff + 28, (short) McntDefs.TOOL_SHOVEL);
+        bb.putShort(blkOff + 30, (short) stateBits);
+        bb.position(poolOff);
+        bb.put(poolBytes);
+        bb.putInt(mblbOff, McntDefs.MBLB_MAGIC);
+        bb.putInt(mblbOff + 4, 1);
+        bb.putInt(mblbOff + 8, McntDefs.STRIDE_BLOCK_BASE);
+        bb.putInt(mblbOff + 12, McntDefs.MBLB_VERSION);
+        int rec = mblbOff + McntDefs.MBLB_HEADER_BYTES;
+        bb.putInt(rec, 0);
+        bb.put(rec + 4, (byte) kind);
+        bb.put(rec + 5, (byte) flags);
+        bb.put(rec + 6, (byte) param);
+        bb.put(rec + 7, (byte) rsvHi);
+        bb.putInt(rec + 8, ofOff);
+        bb.putInt(rec + 12, ofLen);
+        return bb.array();
+    }
+
+    private static void testMblbFallingBlock() {
+        int k = McntDefs.BLOCK_BASE_FALLING;
+        int set = McntDefs.BLOCK_BASE_FALLING_DUST_COLOR_SET;
+        check(k == 19 && McntDefs.BLOCK_BASE_MAX == 19, "BLOCK_BASE_FALLING == 19 == BLOCK_BASE_MAX");
+
+        McntDefs.BlockDef[] def = McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:dust", 0, k, 0, 0, 0, 0, 0), 0);
+        check(def[0].base().kind() == k && def[0].base().dustColorRgb() == -1
+            && def[0].base().defaultTextColorId() == -1 && def[0].base().of().isEmpty(),
+            "falling default dust color is -1");
+
+        McntDefs.BlockDef[] sand = McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:silt", 0, k, McntDefs.BLOCK_BASE_FLAG_NO_DEFAULT_TAGS, set, 0, 0xDBD3A0, 0), 0);
+        check(sand[0].base().dustColorRgb() == 0xDBD3A0 && sand[0].base().noDefaultTags()
+            && sand[0].base().defaultTextColorId() == -1,
+            "falling explicit RGB dust color and flag");
+
+        McntDefs.BlockDef[] black = McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:ash", 0, k, 0, set, 0, 0x000000, 0), 0);
+        check(black[0].base().dustColorRgb() == 0, "falling explicit black 0x000000 distinct from -1");
+
+        McntDefs.BlockDef[] white = McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:salt", 0, k, 0, set, 0, 0x00FF_FFFF, 0), 0);
+        check(white[0].base().dustColorRgb() == 0x00FF_FFFF, "falling max 24-bit RGB white");
+
+        // Sign param bit 0 (dye 1 -> 0x81) does not leak into dustColorRgb, and non-sign 0x80 does not leak into defaultTextColorId.
+        McntDefs.BlockBase signBase = new McntDefs.BlockBase(McntDefs.BLOCK_BASE_STANDING_SIGN, 0, "minecraft:oak", 0x81);
+        check(signBase.defaultTextColorId() == 1 && signBase.dustColorRgb() == -1, "sign base has no dustColorRgb");
+        McntDefs.BlockBase fallRaw = new McntDefs.BlockBase(k, 0, "", 0x80, 0);
+        check(fallRaw.defaultTextColorId() == -1, "falling base has no defaultTextColorId");
+
+        // Fail-closed wire validation.
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, McntDefs.BLOCK_BASE_MAX + 1, 0, 0, 0, 0, 0), 0), "kind MAX+1");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, k, 0x02, 0, 0, 0, 0), 0), "falling unknown flag");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, k, 0, 2, 0, 0, 0), 0), "falling param 2");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, k, 0, 0x80, 0, 0, 0), 0), "falling param 0x80");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, k, 0, 0, 1, 0, 0), 0), "falling rsvHi 1");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, k, 0, set, 1, 0x112233, 0), 0), "falling colored rsvHi 1");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, k, 0, 0, 0, 1, 0), 0), "falling dust color without param bit");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, k, 0, set, 0, 0x0100_0000, 0), 0), "falling dust color > 24-bit");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, k, 0, set, 0, 0xFFFF_FFFF, 0), 0), "falling dust color 0xFFFFFFFF");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, k, 0, 0, 0, 0, 1), 0), "falling non-zero of_len (unset)");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, k, 0, set, 0, 0x112233, 1), 0), "falling non-zero of_len (set)");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", McntDefs.STATE_LIT, k, 0, 0, 0, 0, 0), 0), "falling conflicting stateBits");
+
+        // BlockBaseAssets: cube_all default client assets, respects explicit item model, no default vanilla tags.
+        Map<String, String> assets = BlockBaseAssets.synthesizeClientAssets(def[0], Set.of("textures/block/dust.png"));
+        check("{\"variants\":{\"\":{\"model\":\"ex:block/dust\"}}}".equals(assets.get("blockstates/dust.json")),
+            "falling blockstate synthesized");
+        check("{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"ex:block/dust\"}}"
+                .equals(assets.get("models/block/dust.json")),
+            "falling cube_all model synthesized");
+        check(assets.containsKey("items/dust.json"), "falling item def synthesized");
+        Map<String, String> withItemModel = BlockBaseAssets.synthesizeClientAssets(
+            def[0], Set.of("textures/block/dust.png", "models/item/dust.json"));
+        check(!withItemModel.containsKey("items/dust.json"), "falling skips items/*.json when models/item exists");
+        check(BlockBaseAssets.synthesizeDefaultTags(List.of(def[0]), Set.of("ex:dust")).isEmpty(),
+            "falling synthesizes no default minecraft:* tags");
     }
 }

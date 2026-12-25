@@ -13738,6 +13738,7 @@ public final class VirtualPackV2 {
                     out.put("powered", PROP_BOOL);
                     break;
                 case McntDefs.BLOCK_BASE_FLOWER_POT:
+                case McntDefs.BLOCK_BASE_FALLING:
                     break;
                 default:
                     break;
