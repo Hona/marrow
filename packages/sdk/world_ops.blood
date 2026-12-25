@@ -24,12 +24,17 @@ pub const DEATH_TEXT_MAX_BYTES: u64 = 4096u64
 /// Exact wire byte size of an encoded `WorldBorderInfo` (`80` bytes).
 pub const WORLD_BORDER_WIRE_BYTES: u64 = 80u64
 
-/// Maximum UTF-8 byte length of SNBT accepted by `spawn_entity_nbt` and `component_intern_snbt`.
+/// Maximum UTF-8 byte length of SNBT accepted by `component_intern_snbt`, `item_set_default_components_snbt`,
+/// client `HostQuery` callers, and the queued `serverCmd` path of `spawn_entity_nbt`.
+/// `WorldWrite.spawn_entity_nbt` accepts up to `ENTITY_SAVE_SNBT_MAX_BYTES` (`65536`).
 pub const SNBT_MAX_BYTES: u64 = 16384u64
 /// Maximum container nesting depth of SNBT accepted by `spawn_entity_nbt` and `component_intern_snbt`.
 pub const SNBT_MAX_DEPTH: u32 = 32u32
-/// Maximum total NBT nodes accepted by the host after parsing SNBT.
+/// Maximum total NBT nodes accepted by the host after parsing `SNBT_MAX_BYTES`-bounded item/component SNBT.
 pub const SNBT_MAX_NODES: u32 = 2048u32
+/// Maximum total NBT nodes accepted by the host after parsing `WorldWrite.spawn_entity_nbt` SNBT
+/// (scaled 4x from `SNBT_MAX_NODES` to match `ENTITY_SAVE_SNBT_MAX_BYTES`).
+pub const ENTITY_SPAWN_SNBT_MAX_NODES: u32 = 8192u32
 /// Maximum total entities (root plus recursive `Passengers`) spawned by one `spawn_entity_nbt` call.
 pub const SNBT_MAX_PASSENGERS_TOTAL: u32 = 4u32
 
@@ -261,8 +266,30 @@ priv fn wo_is_ascii_ws(c: u8) -> bool {
 /// and nesting depth `<= SNBT_MAX_DEPTH`. Matches `PlayerOpsCodec.checkSnbtLexicalBounds`.
 @budget(max_heap_allocs: 0)
 pub fn snbt_lexical_bounds_ok(snbt: str) -> bool {
+    wo_snbt_lexical_bounds_ok(snbt, SNBT_MAX_BYTES)
+}
+
+/// Quote-aware lexical check for entity SNBT compound strings accepted by `WorldWrite.spawn_entity_nbt`.
+/// Enforces `ENTITY_SAVE_SNBT_MAX_BYTES` (`65536`), compound `{...}` root, balanced braces/brackets,
+/// closed quotes, and nesting depth `<= SNBT_MAX_DEPTH`.
+@budget(max_heap_allocs: 0)
+pub fn entity_snbt_lexical_bounds_ok(snbt: str) -> bool {
+    wo_snbt_lexical_bounds_ok(snbt, ENTITY_SAVE_SNBT_MAX_BYTES)
+}
+
+/// Returns `true` for entity type hashes rejected by `WorldWrite.spawn_entity_nbt`
+/// (`minecraft:player`, `minecraft:command_block_minecart`, and `minecraft:spawner_minecart`).
+@budget(max_heap_allocs: 0)
+pub fn is_forbidden_spawn_entity_hash(type_hash: u64) -> bool {
+    type_hash == std.hash.xxh64("minecraft:player", 0u64)
+        || type_hash == std.hash.xxh64("minecraft:command_block_minecart", 0u64)
+        || type_hash == std.hash.xxh64("minecraft:spawner_minecart", 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wo_snbt_lexical_bounds_ok(snbt: str, max_bytes: u64) -> bool {
     let raw: [u8] = snbt
-    if raw.len() > SNBT_MAX_BYTES {
+    if raw.len() > max_bytes {
         return false
     }
     let lo: u64 = 0u64
@@ -639,13 +666,9 @@ pub fn sim_player_set_item_cooldown_locked(mut st: SimState, player_id: u32, ite
 
 /// Locked `SimState` implementation of `WorldWrite.spawn_entity_nbt`.
 pub fn sim_spawn_entity_nbt_locked(mut st: SimState, dim: i32, pos: Vec3d, type_hash: u64, snbt: str) -> ai.EntityId {
-    if type_hash == 0u64 || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
-        || !snbt_lexical_bounds_ok(snbt) {
-        return ai.ENTITY_NULL
-    }
-    if type_hash == std.hash.xxh64("minecraft:player", 0u64)
-        || type_hash == std.hash.xxh64("minecraft:command_block_minecart", 0u64)
-        || type_hash == std.hash.xxh64("minecraft:spawner_minecart", 0u64) {
+    if type_hash == 0u64 || is_forbidden_spawn_entity_hash(type_hash)
+        || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+        || !entity_snbt_lexical_bounds_ok(snbt) {
         return ai.ENTITY_NULL
     }
     let id: ai.EntityId = ai.EntityWorld.spawn(mut st.entities, 0u32, dim, pos.x, pos.y, pos.z, 0.3f32, 1.8f32, 20.0f32)

@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.CombatEntityCodec;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
@@ -330,6 +331,7 @@ public final class Mc264WorldOpsTest {
         dr.invalidateClient();
         checkEq(rev0 + 1L, dr.clientRevision(), "invalidateClient bumps clientRevision");
 
+        testSyncSpawnEntityNbtPure();
         testChunkBlockEntitiesPure();
         if (ranDigBoot) {
             testChunkBlockEntitiesBootstrapped();
@@ -860,5 +862,222 @@ public final class Mc264WorldOpsTest {
         cdOk.putString("marrow_other_mcp1", "ok");
         patchOk.put("minecraft:custom_data", cdOk);
         check(Mc264WorldOps.validateComponentPatchTag(patchOk), "allow non-reserved custom_data key");
+
+        // Issue #907: entity SNBT parser accepts 0..=64 KiB (with 4x node/byte budget) and rejects > 64 KiB.
+        CompoundTag eEmpty = Mc264WorldOps.parseBoundedEntitySnbt(empty, 0, 0);
+        check(eEmpty != null && eEmpty.isEmpty(), "entity empty snbt -> empty compound");
+        for (int len : new int[] { 1024, 16_384, 16_385, 32_768, CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES }) {
+            byte[] snbt = makeAsciiSnbt(len);
+            CompoundTag parsed = Mc264WorldOps.parseBoundedEntitySnbt(snbt, 0, snbt.length);
+            check(parsed != null, "entity snbt parsed len=" + len);
+            checkEq(len - 6, parsed.getStringOr("a", "").length(), "entity snbt payload len=" + len);
+        }
+        byte[] snbt16kPlus = makeAsciiSnbt(PlayerOpsCodec.SNBT_MAX_BYTES + 1);
+        check(Mc264WorldOps.parseBoundedSnbt(snbt16kPlus, 0, snbt16kPlus.length) == null,
+            "component parseBoundedSnbt still rejects 16 KiB + 1");
+        byte[] snbt64kPlus = makeAsciiSnbt(CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES + 1);
+        check(Mc264WorldOps.parseBoundedEntitySnbt(snbt64kPlus, 0, snbt64kPlus.length) == null,
+            "entity snbt rejects 64 KiB + 1");
+
+        // Multi-byte UTF-8: cap is enforced on UTF-8 bytes, not UTF-16 char count.
+        // 6 + 21843 * 3 + 1 = 65536 UTF-8 bytes; +1 byte = 65537 UTF-8 bytes.
+        String cjkPad = "\u5251".repeat(21_843);
+        byte[] utf8Exact = ("{a:\"" + cjkPad + "x\"}").getBytes(StandardCharsets.UTF_8);
+        checkEq(65_536, utf8Exact.length, "utf8Exact is 65536 bytes");
+        check(Mc264WorldOps.parseBoundedEntitySnbt(utf8Exact, 0, utf8Exact.length) != null,
+            "entity snbt accepts exact 64 KiB multi-byte UTF-8");
+        byte[] utf8Over = ("{a:\"" + cjkPad + "xx\"}").getBytes(StandardCharsets.UTF_8);
+        checkEq(65_537, utf8Over.length, "utf8Over is 65537 bytes");
+        check(Mc264WorldOps.parseBoundedEntitySnbt(utf8Over, 0, utf8Over.length) == null,
+            "entity snbt rejects 64 KiB + 1 multi-byte UTF-8");
+
+        // Malformed 32 KiB, invalid UTF-8, and depth 33 rejected; depth 32 accepted.
+        byte[] bad32k = makeAsciiSnbt(32_768);
+        bad32k[bad32k.length - 2] = 'x';
+        check(Mc264WorldOps.parseBoundedEntitySnbt(bad32k, 0, bad32k.length) == null,
+            "entity snbt rejects malformed 32 KiB");
+        byte[] badUtf8 = makeAsciiSnbt(32_768);
+        badUtf8[100] = (byte) 0xFF;
+        check(Mc264WorldOps.parseBoundedEntitySnbt(badUtf8, 0, badUtf8.length) == null,
+            "entity snbt rejects invalid UTF-8 in 32 KiB");
+        String deep32 = "{a:".repeat(31) + "{}" + "}".repeat(31);
+        byte[] deep32Bytes = deep32.getBytes(StandardCharsets.UTF_8);
+        check(Mc264WorldOps.parseBoundedEntitySnbt(deep32Bytes, 0, deep32Bytes.length) != null,
+            "entity snbt accepts depth 32");
+        check(Mc264WorldOps.parseBoundedEntitySnbt(badDepth, 0, badDepth.length) == null,
+            "entity snbt rejects depth 33");
+
+        // Realistic multi-node inventory-style snapshot (> 2048 nodes, <= 8192 nodes, ~35 KiB).
+        StringBuilder inv = new StringBuilder(40_000);
+        inv.append("{Items:[");
+        for (int i = 0; i < 700; i++) {
+            if (i > 0) inv.append(',');
+            inv.append("{slot:").append(i).append(",item:{id:\"minecraft:cobblestone\",count:64}}");
+        }
+        inv.append("]}");
+        byte[] invBytes = inv.toString().getBytes(StandardCharsets.UTF_8);
+        check(invBytes.length > PlayerOpsCodec.SNBT_MAX_BYTES
+            && invBytes.length <= CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES,
+            "inventory snbt in 16..64 KiB range: " + invBytes.length);
+        CompoundTag invTag = Mc264WorldOps.parseBoundedEntitySnbt(invBytes, 0, invBytes.length);
+        check(invTag != null, "entity snbt accepts 3502-node inventory snapshot");
+        check(!Mc264WorldOps.checkTagBudget(invTag, 32, PlayerOpsCodec.SNBT_MAX_NODES, 262_144),
+            "inventory snapshot exceeds legacy 2048-node cap");
+
+        // Node cap (> 8192 total nodes: root compound + list + 8191 ints = 8193) and 1 MiB parsed-byte cap.
+        StringBuilder tooMany = new StringBuilder(20_000);
+        tooMany.append("{l:[");
+        for (int i = 0; i < PlayerOpsCodec.ENTITY_SPAWN_SNBT_MAX_NODES - 1; i++) {
+            if (i > 0) tooMany.append(',');
+            tooMany.append('0');
+        }
+        tooMany.append("]}");
+        byte[] tooManyBytes = tooMany.toString().getBytes(StandardCharsets.UTF_8);
+        check(tooManyBytes.length <= CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES, "tooMany fits in 64 KiB");
+        check(Mc264WorldOps.parseBoundedEntitySnbt(tooManyBytes, 0, tooManyBytes.length) == null,
+            "entity snbt rejects 8193 nodes");
+        StringBuilder compTooMany = new StringBuilder(8_000);
+        compTooMany.append("{l:[");
+        for (int i = 0; i < PlayerOpsCodec.SNBT_MAX_NODES - 1; i++) {
+            if (i > 0) compTooMany.append(',');
+            compTooMany.append('0');
+        }
+        compTooMany.append("]}");
+        byte[] compTooManyBytes = compTooMany.toString().getBytes(StandardCharsets.UTF_8);
+        check(Mc264WorldOps.parseBoundedSnbt(compTooManyBytes, 0, compTooManyBytes.length) == null,
+            "component snbt still rejects 2049 nodes");
+        CompoundTag hugeArr = new CompoundTag();
+        hugeArr.put("x", new IntArrayTag(new int[300_000]));
+        check(!Mc264WorldOps.checkTagBudget(hugeArr, 32, PlayerOpsCodec.ENTITY_SPAWN_SNBT_MAX_NODES, 1_048_576),
+            "entity parsed-byte 1 MiB budget enforced");
+
+        // sanitizeEntityTag on a 32 KiB compound: forces id, strips UUID/Pos, rejects forbidden/excess passengers.
+        byte[] s32 = makeAsciiSnbt(32_768);
+        CompoundTag clean32 = Mc264WorldOps.parseBoundedEntitySnbt(s32, 0, s32.length);
+        clean32.putString("id", "minecraft:player");
+        clean32.putIntArray("UUID", new int[] { 1, 2, 3, 4 });
+        clean32.put("Pos", new ListTag());
+        check(Mc264WorldOps.sanitizeEntityTag(clean32, "minecraft:villager", new int[] { 1 }, 0),
+            "sanitize 32 KiB villager ok");
+        check("minecraft:villager".equals(clean32.getStringOr("id", "")), "sanitize forces root id");
+        check(!clean32.contains("UUID") && !clean32.contains("Pos"), "sanitize strips UUID and Pos");
+        for (String forbidden : new String[] {
+            "minecraft:player", "player", "minecraft:command_block_minecart", "minecraft:spawner_minecart", ""
+        }) {
+            CompoundTag root = Mc264WorldOps.parseBoundedEntitySnbt(s32, 0, s32.length);
+            ListTag pass = new ListTag();
+            CompoundTag p = new CompoundTag();
+            p.putString("id", forbidden);
+            pass.add(p);
+            root.put("Passengers", pass);
+            check(!Mc264WorldOps.sanitizeEntityTag(root, "minecraft:donkey", new int[] { 1 }, 0),
+                "sanitize rejects forbidden passenger: " + forbidden);
+        }
+        CompoundTag badPassType = new CompoundTag();
+        badPassType.putString("Passengers", "nope");
+        check(!Mc264WorldOps.sanitizeEntityTag(badPassType, "minecraft:donkey", new int[] { 1 }, 0),
+            "sanitize rejects non-list Passengers");
+        CompoundTag badPassElem = new CompoundTag();
+        ListTag nonComp = new ListTag();
+        nonComp.add(new IntArrayTag(new int[] { 1 }));
+        badPassElem.put("Passengers", nonComp);
+        check(!Mc264WorldOps.sanitizeEntityTag(badPassElem, "minecraft:donkey", new int[] { 1 }, 0),
+            "sanitize rejects non-compound passenger");
+        CompoundTag overPass = new CompoundTag();
+        ListTag onePass = new ListTag();
+        CompoundTag zPass = new CompoundTag();
+        zPass.putString("id", "minecraft:zombie");
+        onePass.add(zPass);
+        overPass.put("Passengers", onePass);
+        check(!Mc264WorldOps.sanitizeEntityTag(
+            overPass, "minecraft:donkey", new int[] { PlayerOpsCodec.SNBT_MAX_PASSENGERS_TOTAL }, 0),
+            "sanitize rejects total entities > SNBT_MAX_PASSENGERS_TOTAL");
+    }
+
+    private static byte[] makeAsciiSnbt(int totalLen) {
+        byte[] b = new byte[totalLen];
+        java.util.Arrays.fill(b, (byte) 'x');
+        b[0] = '{';
+        b[1] = 'a';
+        b[2] = ':';
+        b[3] = '"';
+        b[totalLen - 2] = '"';
+        b[totalLen - 1] = '}';
+        return b;
+    }
+
+    private static byte[] makeSyncSpawnReq(int snbtLen, long typeHash, double x, double y, double z) {
+        int hdr = PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_HDR_BYTES;
+        byte[] req = new byte[hdr + snbtLen];
+        PlayerOpsCodec.putLe32(req, 0, 0);
+        PlayerOpsCodec.putLe32(req, 4, snbtLen);
+        PlayerOpsCodec.putLe64(req, 8, Double.doubleToRawLongBits(x));
+        PlayerOpsCodec.putLe64(req, 16, Double.doubleToRawLongBits(y));
+        PlayerOpsCodec.putLe64(req, 24, Double.doubleToRawLongBits(z));
+        PlayerOpsCodec.putLe64(req, 32, typeHash);
+        if (snbtLen >= 6) {
+            byte[] snbt = makeAsciiSnbt(snbtLen);
+            System.arraycopy(snbt, 0, req, hdr, snbtLen);
+        }
+        return req;
+    }
+
+    private static void testSyncSpawnEntityNbtPure() {
+        int op = PlayerOpsCodec.SYNC_OP_SPAWN_ENTITY_NBT;
+        checkEq(32, op, "SYNC_OP_SPAWN_ENTITY_NBT == 32");
+        checkEq(40, PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_HDR_BYTES, "sync spawn hdr == 40");
+        checkEq(8, PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_RESP_BYTES, "sync spawn resp == 8");
+        checkEq(16_384, PlayerOpsCodec.SNBT_MAX_BYTES, "SNBT_MAX_BYTES unchanged");
+        checkEq(65_536, CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES, "ENTITY_SAVE_SNBT_MAX_BYTES == 65536");
+        checkEq(8_192, PlayerOpsCodec.ENTITY_SPAWN_SNBT_MAX_NODES, "ENTITY_SPAWN_SNBT_MAX_NODES == 8192");
+
+        // Lexical pre-scan accepts 32 KiB and exact 64 KiB compounds.
+        check(PlayerOpsCodec.checkSnbtLexicalBounds(
+            new String(makeAsciiSnbt(32_768), StandardCharsets.UTF_8), PlayerOpsCodec.SNBT_MAX_DEPTH),
+            "lexical 32 KiB ok");
+        check(PlayerOpsCodec.checkSnbtLexicalBounds(
+            new String(makeAsciiSnbt(65_536), StandardCharsets.UTF_8), PlayerOpsCodec.SNBT_MAX_DEPTH),
+            "lexical 64 KiB ok");
+
+        long villagerHash = Xxh64.hash("minecraft:villager".getBytes(StandardCharsets.UTF_8), 0L);
+        byte[] out = new byte[8];
+        for (int slen : new int[] { 0, 1024, 16_384, 16_385, 32_768, 65_536 }) {
+            byte[] req = makeSyncSpawnReq(slen, villagerHash, 1.0, 64.0, 2.0);
+            PlayerOpsCodec.putLe64(out, 0, -1L);
+            checkEq(8, Mc264WorldOps.handleSyncCall(null, null, op, req, req.length, out, 8),
+                "sync spawn framing accepted slen=" + slen);
+            checkEq(0L, PlayerOpsCodec.le64(out, 0), "sync spawn null srv writes 0L slen=" + slen);
+        }
+
+        // 64 KiB + 1 and malformed framing fail closed with -1 before inspecting server.
+        byte[] over = makeSyncSpawnReq(65_537, villagerHash, 1.0, 64.0, 2.0);
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, over, over.length, out, 8),
+            "sync spawn rejects 64 KiB + 1");
+        byte[] ok = makeSyncSpawnReq(16, villagerHash, 1.0, 64.0, 2.0);
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, null, 40, out, 8), "sync spawn null in");
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, ok, ok.length, null, 8), "sync spawn null out");
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, ok, 39, out, 8), "sync spawn short hdr");
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, ok, ok.length - 1, out, 8), "sync spawn len mismatch");
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, ok, ok.length + 1, out, 8), "sync spawn inLen > len");
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, ok, ok.length, out, 7), "sync spawn short outCap");
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, ok, ok.length, new byte[7], 8), "sync spawn short out");
+        PlayerOpsCodec.putLe32(ok, 4, -1);
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, ok, ok.length, out, 8), "sync spawn neg snbtLen");
+        PlayerOpsCodec.putLe32(ok, 4, Integer.MAX_VALUE);
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, ok, ok.length, out, 8), "sync spawn overflow snbtLen");
+
+        // Invalid typeHash / non-finite coords return 8 B with 0L (ENTITY_NULL).
+        byte[] zeroType = makeSyncSpawnReq(16, 0L, 1.0, 64.0, 2.0);
+        PlayerOpsCodec.putLe64(out, 0, -1L);
+        checkEq(8, Mc264WorldOps.handleSyncCall(null, null, op, zeroType, zeroType.length, out, 8), "zero type rc");
+        checkEq(0L, PlayerOpsCodec.le64(out, 0), "zero type -> 0L");
+        byte[] nanPos = makeSyncSpawnReq(16, villagerHash, Double.NaN, 64.0, 2.0);
+        PlayerOpsCodec.putLe64(out, 0, -1L);
+        checkEq(8, Mc264WorldOps.handleSyncCall(null, null, op, nanPos, nanPos.length, out, 8), "NaN pos rc");
+        checkEq(0L, PlayerOpsCodec.le64(out, 0), "NaN pos -> 0L");
+
+        // Queued SUB_SPAWN_ENTITY_NBT fails closed on null server and OOB offset.
+        check(!Mc264WorldOps.handleSpawnEntityNbt(null, null, new byte[56], 0, 56), "queued null srv rejected");
+        check(!Mc264WorldOps.handleSpawnEntityNbt(null, null, new byte[56], -1, 56), "queued neg off rejected");
     }
 }

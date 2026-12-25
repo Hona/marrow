@@ -300,6 +300,7 @@ public final class SyncOpRegistryTest {
             check(hits <= 1, "multiple CFG_HOST_SYNC_CALL dispatch predicates claimed op " + op);
         }
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details routed to playerOps");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_SPAWN_ENTITY_NBT), "spawn_entity_nbt routed to playerOps");
         check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details not shadowed");
         check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_BLOCK_SOUNDS), "block_sounds not shadowed");
         check(!HostCallCodec.isHostCallOp(DebugScreenCodec.SYNC_OP_DEBUG_OVERLAY_STATE), "debug op not in hostCall range");
@@ -373,6 +374,7 @@ public final class SyncOpRegistryTest {
         check(mutatingOps.contains("HC_SET_BLOCK_IMITATE"), "set_block_imitate must be mutating");
         check(mutatingOps.contains("SYNC_OP_CLIENT_OPTION_INT_SET"), "client_option_int_set must be mutating");
         check(mutatingOps.contains("SYNC_OP_EXPLODE"), "explode must be mutating");
+        check(mutatingOps.contains("SYNC_OP_SPAWN_ENTITY_NBT"), "spawn_entity_nbt must be mutating");
         check(readOnlyOps.contains("HC_MATCH_CRAFTING"), "match_crafting must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_DAMAGE_EVENTS"), "client_damage_events is a read-only ring read");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_BLOCK_EVENTS"), "client_block_events is a read-only ring read");

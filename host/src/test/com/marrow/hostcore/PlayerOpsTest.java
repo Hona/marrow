@@ -244,6 +244,18 @@ public final class PlayerOpsTest {
                 PlayerOpsCodec.putLe32(out, 0, v + 5);
                 return 4;
             }
+            if (op == PlayerOpsCodec.SYNC_OP_SPAWN_ENTITY_NBT
+                && outCap >= PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_RESP_BYTES) {
+                if (!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(in, inLen)) {
+                    return -1;
+                }
+                int slen = PlayerOpsCodec.le32(in, 4);
+                boolean ok = slen == 0
+                    || (in[PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_HDR_BYTES] == '{'
+                        && in[inLen - 1] == '}');
+                PlayerOpsCodec.putLe64(out, 0, ok ? ((1L << 32) | Integer.toUnsignedLong(slen)) : 0L);
+                return PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_RESP_BYTES;
+            }
             return -1;
         });
         check(addr != 0L, "bindHostSyncCall returns non-zero stub address");
@@ -270,15 +282,90 @@ public final class PlayerOpsTest {
             checkEq(1, reRc, "re-entrant outer returns 1");
             checkEq(1, outSeg.get(ValueLayout.JAVA_BYTE, 0), "re-entrant inner rejected with -1");
 
+            // Large SYNC_OP_SPAWN_ENTITY_NBT (32 KiB, exact 64 KiB, and 64 KiB + 1) through FFM heap-spill path.
+            for (int slen : new int[] { 1024, PlayerOpsCodec.SNBT_MAX_BYTES, 32_768, CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES }) {
+                byte[] req = makeSyncSpawnReq(slen, 0x1234_5678L, 1.5, 64.0, -2.5);
+                MemorySegment bigIn = arena.allocate(req.length);
+                MemorySegment.copy(req, 0, bigIn, ValueLayout.JAVA_BYTE, 0, req.length);
+                int src = (int) down.invokeExact(
+                    PlayerOpsCodec.SYNC_OP_SPAWN_ENTITY_NBT, bigIn.address(), req.length, outSeg.address(), 8);
+                checkEq(8, src, "ffm spawn_entity_nbt rc for slen=" + slen);
+                long eid = outSeg.get(ValueLayout.JAVA_LONG_UNALIGNED.withOrder(java.nio.ByteOrder.LITTLE_ENDIAN), 0);
+                checkEq((1L << 32) | slen, eid, "ffm spawn_entity_nbt live eid for slen=" + slen);
+            }
+            byte[] over = makeSyncSpawnReq(CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES + 1, 0x1234_5678L, 0.0, 64.0, 0.0);
+            MemorySegment overIn = arena.allocate(over.length);
+            MemorySegment.copy(over, 0, overIn, ValueLayout.JAVA_BYTE, 0, over.length);
+            int overRc = (int) down.invokeExact(
+                PlayerOpsCodec.SYNC_OP_SPAWN_ENTITY_NBT, overIn.address(), over.length, outSeg.address(), 8);
+            checkEq(-1, overRc, "ffm spawn_entity_nbt rejects 64 KiB + 1");
+
             checkEq(0L, ffm.bindHostSyncCall(null), "clearing handler returns 0");
             int afterClear = (int) down.invokeExact(1, inSeg.address(), 4, outSeg.address(), 16);
             checkEq(-1, afterClear, "upcall after clear returns -1");
         }
     }
 
+    private static byte[] makeSyncSpawnReq(int snbtLen, long typeHash, double x, double y, double z) {
+        int hdr = PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_HDR_BYTES;
+        byte[] req = new byte[hdr + snbtLen];
+        PlayerOpsCodec.putLe32(req, 0, -1);
+        PlayerOpsCodec.putLe32(req, 4, snbtLen);
+        PlayerOpsCodec.putLe64(req, 8, Double.doubleToRawLongBits(x));
+        PlayerOpsCodec.putLe64(req, 16, Double.doubleToRawLongBits(y));
+        PlayerOpsCodec.putLe64(req, 24, Double.doubleToRawLongBits(z));
+        PlayerOpsCodec.putLe64(req, 32, typeHash);
+        if (snbtLen >= 6) {
+            java.util.Arrays.fill(req, hdr, req.length, (byte) 'x');
+            req[hdr] = '{';
+            req[hdr + 1] = 'a';
+            req[hdr + 2] = ':';
+            req[hdr + 3] = '"';
+            req[req.length - 2] = '"';
+            req[req.length - 1] = '}';
+        }
+        return req;
+    }
+
+    private static void testSpawnEntityNbtSyncCodec() {
+        checkEq(32, PlayerOpsCodec.SYNC_OP_SPAWN_ENTITY_NBT, "SYNC_OP_SPAWN_ENTITY_NBT == 32");
+        checkEq(40, PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_HDR_BYTES, "sync spawn hdr == 40");
+        checkEq(8, PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_RESP_BYTES, "sync spawn resp == 8");
+        checkEq(16_384, PlayerOpsCodec.SNBT_MAX_BYTES, "SNBT_MAX_BYTES stays 16 KiB");
+        checkEq(65_536, CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES, "ENTITY_SAVE_SNBT_MAX_BYTES == 64 KiB");
+        checkEq(2_048, PlayerOpsCodec.SNBT_MAX_NODES, "SNBT_MAX_NODES stays 2048");
+        checkEq(8_192, PlayerOpsCodec.ENTITY_SPAWN_SNBT_MAX_NODES, "ENTITY_SPAWN_SNBT_MAX_NODES == 8192");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_SPAWN_ENTITY_NBT), "in player sync op range");
+
+        for (int slen : new int[] { 0, 1024, 16_384, 16_385, 32_768, 65_536 }) {
+            byte[] req = makeSyncSpawnReq(slen, 0xCAFE_BABEL, 1.0, 64.0, -3.0);
+            check(PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(req, req.length), "valid slen=" + slen);
+        }
+        byte[] over = makeSyncSpawnReq(65_537, 0xCAFE_BABEL, 1.0, 64.0, -3.0);
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(over, over.length), "reject 64 KiB + 1");
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(null, 40), "reject null");
+        byte[] ok = makeSyncSpawnReq(16, 0xCAFE_BABEL, 1.0, 64.0, -3.0);
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(ok, 39), "reject short hdr");
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(ok, ok.length - 1), "reject truncated inLen");
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(ok, ok.length + 1), "reject inLen > buf.length");
+        PlayerOpsCodec.putLe32(ok, 4, -1);
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(ok, ok.length), "reject negative snbtLen");
+        PlayerOpsCodec.putLe32(ok, 4, Integer.MAX_VALUE);
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(ok, ok.length), "reject MAX_VALUE snbtLen");
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(makeSyncSpawnReq(16, 0L, 1.0, 2.0, 3.0), 56),
+            "reject zero typeHash");
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(makeSyncSpawnReq(16, 1L, Double.NaN, 2.0, 3.0), 56),
+            "reject NaN x");
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(
+            makeSyncSpawnReq(16, 1L, 1.0, Double.POSITIVE_INFINITY, 3.0), 56), "reject +Inf y");
+        check(!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(
+            makeSyncSpawnReq(16, 1L, 1.0, 2.0, Double.NEGATIVE_INFINITY), 56), "reject -Inf z");
+    }
+
     public static void main(String[] args) throws Throwable {
         testFieldAccessorInjection();
         testCodecs();
+        testSpawnEntityNbtSyncCodec();
         testMcstParser();
         testFfmSyncUpcall();
         System.out.println("PlayerOpsTest: OK");

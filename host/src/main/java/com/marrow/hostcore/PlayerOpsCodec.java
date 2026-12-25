@@ -201,6 +201,17 @@ public final class PlayerOpsCodec {
     public static final int SYNC_OP_PLAYER_TEAM = 30;
     /** Read-only query for a {@code ServerPlayer}'s active vanilla container menu and menu invalidation sequence. */
     public static final int SYNC_OP_PLAYER_OPEN_MENU = 31;
+    /**
+     * Server-only: synchronously spawn a summonable {@code EntityType} with bounded UTF-8 SNBT up to
+     * {@link CombatEntityCodec#ENTITY_SAVE_SNBT_MAX_BYTES} (64 KiB). Request is {@code 40 + len} B;
+     * response is 8 B live {@code EntityId} ({@code 0} on refusal).
+     */
+    public static final int SYNC_OP_SPAWN_ENTITY_NBT = 32;
+
+    /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
+    public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
+    /** Exact response byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} call (live {@code EntityId} bits or {@code 0}). */
+    public static final int SYNC_SPAWN_ENTITY_NBT_RESP_BYTES = 8;
 
     /** Exact request byte size of {@link #SYNC_OP_PLAYER_OPEN_MENU} ({@code mc_id: u32}). */
     public static final int PLAYER_OPEN_MENU_REQ_BYTES = 4;
@@ -251,13 +262,22 @@ public final class PlayerOpsCodec {
     public static final int DEATH_TEXT_MAX_BYTES = 4096;
     /** Exact wire byte size of a {@code WorldBorderInfo} record. */
     public static final int WORLD_BORDER_WIRE_BYTES = 80;
-    /** Maximum UTF-8 byte length of SNBT accepted by {@link #SUB_SPAWN_ENTITY_NBT} and {@link #SYNC_OP_COMPONENT_INTERN_SNBT}. */
+    /**
+     * Maximum UTF-8 byte length of SNBT accepted by queued {@link #SUB_SPAWN_ENTITY_NBT},
+     * {@link #SYNC_OP_COMPONENT_INTERN_SNBT}, and client {@code HostQuery} callers.
+     * {@link #SYNC_OP_SPAWN_ENTITY_NBT} accepts up to {@link CombatEntityCodec#ENTITY_SAVE_SNBT_MAX_BYTES}.
+     */
     public static final int SNBT_MAX_BYTES = 16_384;
-    /** Maximum container nesting depth of SNBT accepted by {@link #SUB_SPAWN_ENTITY_NBT} and {@link #SYNC_OP_COMPONENT_INTERN_SNBT}. */
+    /** Maximum container nesting depth of SNBT accepted by entity-spawn and component-intern SNBT ops. */
     public static final int SNBT_MAX_DEPTH = 32;
-    /** Maximum total NBT tags accepted after parsing SNBT. */
+    /** Maximum total NBT tags accepted after parsing {@link #SNBT_MAX_BYTES}-bounded item/component SNBT. */
     public static final int SNBT_MAX_NODES = 2_048;
-    /** Maximum total entities (root plus recursive {@code Passengers}) spawned by one {@link #SUB_SPAWN_ENTITY_NBT}. */
+    /**
+     * Maximum total NBT tags accepted after parsing entity-spawn SNBT (scaled 4x from
+     * {@link #SNBT_MAX_NODES} to match {@link CombatEntityCodec#ENTITY_SAVE_SNBT_MAX_BYTES}).
+     */
+    public static final int ENTITY_SPAWN_SNBT_MAX_NODES = 8_192;
+    /** Maximum total entities (root plus recursive {@code Passengers}) spawned by one entity-spawn SNBT call. */
     public static final int SNBT_MAX_PASSENGERS_TOTAL = 4;
     /** {@link #SYNC_OP_COMPONENT_INTERN_SNBT} kind: wrap compound in {@code minecraft:custom_data}. */
     public static final int SNBT_ITEM_CUSTOM_DATA = 0;
@@ -361,6 +381,27 @@ public final class PlayerOpsCodec {
             }
         }
         return quote == 0 && !escape && depth == 0;
+    }
+
+    /**
+     * Validates framing, UTF-8 byte-length cap ({@link CombatEntityCodec#ENTITY_SAVE_SNBT_MAX_BYTES}),
+     * non-zero {@code typeHash}, and finite {@code (x, y, z)} coordinates for a
+     * {@link #SYNC_OP_SPAWN_ENTITY_NBT} request buffer.
+     */
+    public static boolean isValidSyncSpawnEntityNbtRequest(byte[] in, int inLen) {
+        if (in == null || inLen < SYNC_SPAWN_ENTITY_NBT_HDR_BYTES || inLen > in.length) {
+            return false;
+        }
+        int snbtLen = le32(in, 4);
+        if (snbtLen < 0 || snbtLen > CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES
+            || SYNC_SPAWN_ENTITY_NBT_HDR_BYTES + snbtLen != inLen) {
+            return false;
+        }
+        double x = Double.longBitsToDouble(le64(in, 8));
+        double y = Double.longBitsToDouble(le64(in, 16));
+        double z = Double.longBitsToDouble(le64(in, 24));
+        long typeHash = le64(in, 32);
+        return typeHash != 0L && Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z);
     }
 
     /** Returns {@code true} when {@code op} falls in {@link PlayerOpsCodec}'s reserved {@code 1..49} sync range. */

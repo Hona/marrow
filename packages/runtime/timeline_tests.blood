@@ -1844,7 +1844,7 @@ priv shareable extern service TltSyncSpySym {
 /// Test-only C-ABI `CFG_HOST_SYNC_CALL` spy storing `(calls: u64, last_op: u32, last_in_len: u32)`
 /// in the 16-byte buffer pointed to by `TLT_SYNC_SPY_SLOT` (`15`, saved/restored by the test).
 @c_fn("mrt_tlt_sync_spy")
-priv fn mrt_tlt_sync_spy(op: i32, _in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
     provide { sys.SysC, RtC } {
         let base: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
         let op_u: u32 = if op >= 0i32 { op.to_u32() } else { 0xFFFF_FFFFu32 }
@@ -1965,6 +1965,32 @@ priv fn mrt_tlt_sync_spy(op: i32, _in_addr: u64, in_len: i32, out_addr: u64, out
             wire.put_i32_le(mut r, 0u64, 12i32)
             sys.SysC.msys_mem_write(out_addr, r)
             return 4i32
+        }
+        if op_u == SYNC_OP_SPAWN_ENTITY_NBT && out_cap >= 8i32 {
+            let r: [u8; 8] = [0u8; 8]
+            if in_addr != 0u64 && in_len >= 40i32 {
+                let sh: [u8; 40] = [0u8; 40]
+                sys.SysC.msys_mem_copy(in_addr, mut sh)
+                let slen: u64 = wire.get_u32_le(sh, 4u64).to_u64()
+                let th: u64 = wire.get_u64_le(sh, 32u64)
+                let il_u: u64 = in_len.to_u64()
+                if slen <= marrow.ENTITY_SAVE_SNBT_MAX_BYTES && 40u64 + slen == il_u && th != 0xBADu64 {
+                    let first: [u8; 1] = [0u8]
+                    let last: [u8; 1] = [0u8]
+                    let ends_ok: bool = if slen == 0u64 {
+                        true
+                    } else {
+                        sys.SysC.msys_mem_copy(in_addr + 40u64, mut first)
+                        sys.SysC.msys_mem_copy(in_addr + il_u - 1u64, mut last)
+                        first[0u64] == '{' && last[0u64] == '}'
+                    }
+                    if ends_ok {
+                        wire.put_u64_le(mut r, 0u64, (1u64 << 32u64) | slen)
+                    }
+                }
+            }
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 8i32
         }
         let one: [u8; 1] = [1u8]
         sys.SysC.msys_mem_write(out_addr, one)
@@ -2093,7 +2119,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_CHUNK_STRUCTURE_REFS,
             SYNC_OP_READ_STAGED_BLOCKS,
         ]
-        let mut_ops: [u32; 116] = [
+        let mut_ops: [u32; 117] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2109,6 +2135,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE,
             SYNC_OP_OPEN_VANILLA_MENU,
             SYNC_OP_COMPONENT_SET_CONTAINER,
+            SYNC_OP_SPAWN_ENTITY_NBT,
             SYNC_OP_CONTAINER_PUBLISH_SLOT,
             SYNC_OP_CONTAINER_UNPUBLISH,
             SYNC_OP_CONTAINER_DRAIN_DELTAS,

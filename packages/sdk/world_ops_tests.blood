@@ -49,6 +49,14 @@ priv fn wo_check_zero_alloc_codecs() {
     assert !snbt_lexical_bounds_ok("{a:\"unclosed}")
     assert !snbt_lexical_bounds_ok("{{}")
     assert !snbt_lexical_bounds_ok("{}}")
+    assert entity_snbt_lexical_bounds_ok("")
+    assert entity_snbt_lexical_bounds_ok("  {NoAI:1b}  ")
+    assert !entity_snbt_lexical_bounds_ok("[1,2]")
+    assert !entity_snbt_lexical_bounds_ok("{a:\"unclosed}")
+    assert is_forbidden_spawn_entity_hash(std.hash.xxh64("minecraft:player", 0u64))
+    assert is_forbidden_spawn_entity_hash(std.hash.xxh64("minecraft:command_block_minecart", 0u64))
+    assert is_forbidden_spawn_entity_hash(std.hash.xxh64("minecraft:spawner_minecart", 0u64))
+    assert !is_forbidden_spawn_entity_hash(std.hash.xxh64("minecraft:villager", 0u64))
     assert item_runtime_props_args_ok(1u64, ITEM_RT_USE_DURATION | ITEM_RT_ENABLED, 20i32)
     assert item_runtime_props_args_ok(1u64, ITEM_RT_USE_DURATION, -1i32)
     assert !item_runtime_props_args_ok(1u64, ITEM_RT_USE_DURATION, -2i32)
@@ -585,5 +593,169 @@ test "component_intern_snbt preserves base MCP1 entries and matches live parity"
     sim_clear_interned_components(sim)
     provide { SimHost(sim) } {
         assert WorldWrite.component_intern_snbt(saved_snbt_id, SNBT_ITEM_CUSTOM_DATA, "{k:1}") == META_ID_INVALID
+    }
+}
+
+priv fn wo_make_snbt_of_len(total_len: u64) -> str {
+    let buf: Vec<u8> = Vec.filled<u8>(total_len, 'x')
+    let bm: [u8] = buf.view_of_mut()
+    bm[0u64] = '{'
+    bm[1u64] = 'a'
+    bm[2u64] = ':'
+    bm[3u64] = '"'
+    bm[total_len - 2u64] = '"'
+    bm[total_len - 1u64] = '}'
+    match try std.text.from_utf8_slice(buf.view_of()) {
+        .Ok(s) => move s,
+        .Err(_) => "",
+    }
+}
+
+priv fn wo_make_unclosed_snbt_of_len(total_len: u64) -> str {
+    let buf: Vec<u8> = Vec.filled<u8>(total_len, 'x')
+    let bm: [u8] = buf.view_of_mut()
+    bm[0u64] = '{'
+    bm[1u64] = 'a'
+    bm[2u64] = ':'
+    bm[3u64] = '"'
+    bm[total_len - 1u64] = '}'
+    match try std.text.from_utf8_slice(buf.view_of()) {
+        .Ok(s) => move s,
+        .Err(_) => "",
+    }
+}
+
+priv layer Wo907SpawnInvoker(want_dim: i32, want_type: u64): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {
+        assert false
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_WORLD_WRITE || op != OP_WW_SPAWN_ENTITY_NBT {
+            assert false
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        if in_bytes.len() < 40u64 || out_buf.len() < 8u64 {
+            assert false
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let slen: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        let th: u64 = wire.get_u64_le(in_bytes, 32u64)
+        if dim != want_dim || th != want_type || slen > ENTITY_SAVE_SNBT_MAX_BYTES || 40u64 + slen != in_bytes.len() {
+            assert false
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if slen > 0u64 && (in_bytes[40u64] != '{' || in_bytes[in_bytes.len() - 1u64] != '}') {
+            assert false
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        wire.put_u64_le(mut out_buf, 0u64, (1u64 << 32u64) | slen)
+        8i32
+    }
+}
+
+priv layer Wo907NeverCallInvoker: VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {
+        assert false
+    }
+    fn call(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _in_bytes: [u8], mut _out_buf: [u8]) -> i32 {
+        assert false
+        abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+test "issue_907_spawn_entity_nbt_64k_bounds_and_roundtrip" {
+    assert SNBT_MAX_BYTES == 16_384u64
+    assert ENTITY_SAVE_SNBT_MAX_BYTES == 65_536u64
+    assert SNBT_MAX_NODES == 2_048u32
+    assert ENTITY_SPAWN_SNBT_MAX_NODES == 8_192u32
+
+    let s_1k: str = wo_make_snbt_of_len(1_024u64)
+    let s_16k: str = wo_make_snbt_of_len(SNBT_MAX_BYTES)
+    let s_16k_plus: str = wo_make_snbt_of_len(SNBT_MAX_BYTES + 1u64)
+    let s_32k: str = wo_make_snbt_of_len(32_768u64)
+    let s_64k: str = wo_make_snbt_of_len(ENTITY_SAVE_SNBT_MAX_BYTES)
+    let s_64k_plus: str = wo_make_snbt_of_len(ENTITY_SAVE_SNBT_MAX_BYTES + 1u64)
+    let s_32k_bad: str = wo_make_unclosed_snbt_of_len(32_768u64)
+
+    let deep33: str = ""
+    for _ in 0u32..32u32 { deep33.push("{a:") }
+    deep33.push("{}")
+    for _ in 0u32..32u32 { deep33.push("}") }
+
+    assert snbt_lexical_bounds_ok(s_1k)
+    assert snbt_lexical_bounds_ok(s_16k)
+    assert !snbt_lexical_bounds_ok(s_16k_plus)
+    assert !snbt_lexical_bounds_ok(s_32k)
+    assert !snbt_lexical_bounds_ok(s_64k)
+
+    assert entity_snbt_lexical_bounds_ok(s_1k)
+    assert entity_snbt_lexical_bounds_ok(s_16k)
+    assert entity_snbt_lexical_bounds_ok(s_16k_plus)
+    assert entity_snbt_lexical_bounds_ok(s_32k)
+    assert entity_snbt_lexical_bounds_ok(s_64k)
+    assert !entity_snbt_lexical_bounds_ok(s_64k_plus)
+    assert !entity_snbt_lexical_bounds_ok(s_32k_bad)
+    assert !entity_snbt_lexical_bounds_ok(deep33)
+
+    let v_h: u64 = std.hash.xxh64("minecraft:villager", 0u64)
+    let p_h: u64 = std.hash.xxh64("minecraft:player", 0u64)
+    let cm_h: u64 = std.hash.xxh64("minecraft:command_block_minecart", 0u64)
+    let sm_h: u64 = std.hash.xxh64("minecraft:spawner_minecart", 0u64)
+    let pos: Vec3d = Vec3d { x: 4.5, y: 65.0, z: -8.25 }
+
+    // SimHost round-trip: spawn_entity_nbt -> entity_save_nbt across < 16 KiB, 16..64 KiB, and 64 KiB + 1.
+    let sim = sim_new()
+    defer sim_close(move sim)
+    provide { SimHost(sim) } {
+        let e1: ai.EntityId = WorldWrite.spawn_entity_nbt(0i32, pos, v_h, s_1k)
+        let e16: ai.EntityId = WorldWrite.spawn_entity_nbt(0i32, pos, v_h, s_16k)
+        let e16p: ai.EntityId = WorldWrite.spawn_entity_nbt(0i32, pos, v_h, s_16k_plus)
+        let e32: ai.EntityId = WorldWrite.spawn_entity_nbt(0i32, pos, v_h, s_32k)
+        let e64: ai.EntityId = WorldWrite.spawn_entity_nbt(0i32, pos, v_h, s_64k)
+        assert !ai.EntityId.is_null(e1)
+        assert !ai.EntityId.is_null(e16)
+        assert !ai.EntityId.is_null(e16p)
+        assert !ai.EntityId.is_null(e32)
+        assert !ai.EntityId.is_null(e64)
+
+        let out: Vec<u8> = Vec.filled<u8>(ENTITY_SAVE_SNBT_MAX_BYTES, 0u8)
+        assert WorldRead.entity_save_nbt(e32, 0u32, mut out.view_of_mut()) == 32_768i64
+        assert out[0u64] == '{' && out[32_767u64] == '}'
+        assert WorldRead.entity_save_nbt(e64, 0u32, mut out.view_of_mut()) == 65_536i64
+        assert out[0u64] == '{' && out[65_535u64] == '}'
+
+        assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, v_h, s_64k_plus))
+        assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, v_h, s_32k_bad))
+        assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, v_h, deep33))
+        assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, p_h, s_32k))
+        assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, cm_h, s_32k))
+        assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, sm_h, s_32k))
+
+        // component_intern_snbt stays strictly capped at SNBT_MAX_BYTES (16 KiB).
+        assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, s_16k_plus) == META_ID_INVALID
+    }
+
+    // BmodWorldWriteLayer wire framing and pre-call rejection.
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    provide { VtableInvoker = Wo907SpawnInvoker(-1i32, v_h) } {
+        provide { WorldWrite = BmodWorldWriteLayer(ctx) } {
+            assert WorldWrite.spawn_entity_nbt(-1i32, pos, v_h, s_1k).bits == ((1u64 << 32u64) | 1_024u64)
+            assert WorldWrite.spawn_entity_nbt(-1i32, pos, v_h, s_16k).bits == ((1u64 << 32u64) | 16_384u64)
+            assert WorldWrite.spawn_entity_nbt(-1i32, pos, v_h, s_16k_plus).bits == ((1u64 << 32u64) | 16_385u64)
+            assert WorldWrite.spawn_entity_nbt(-1i32, pos, v_h, s_32k).bits == ((1u64 << 32u64) | 32_768u64)
+            assert WorldWrite.spawn_entity_nbt(-1i32, pos, v_h, s_64k).bits == ((1u64 << 32u64) | 65_536u64)
+        }
+    }
+    provide { VtableInvoker = Wo907NeverCallInvoker } {
+        provide { WorldWrite = BmodWorldWriteLayer(ctx) } {
+            assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, v_h, s_64k_plus))
+            assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, v_h, s_32k_bad))
+            assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, v_h, deep33))
+            assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, p_h, s_32k))
+            assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, cm_h, s_32k))
+            assert ai.EntityId.is_null(WorldWrite.spawn_entity_nbt(0i32, pos, sm_h, s_32k))
+            assert WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, s_16k_plus) == META_ID_INVALID
+        }
     }
 }

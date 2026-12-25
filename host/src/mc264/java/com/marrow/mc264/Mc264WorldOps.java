@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.google.gson.JsonElement;
+import com.marrow.hostcore.CombatEntityCodec;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
@@ -93,6 +94,7 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  */
 public final class Mc264WorldOps {
     private static final int MAX_PARSED_NBT_BYTES = 262_144;
+    private static final int MAX_PARSED_ENTITY_NBT_BYTES = 1_048_576;
     private static final float SHAPE_COORD_MIN = -1.0f;
     private static final float SHAPE_COORD_MAX = 2.0f;
 
@@ -328,7 +330,7 @@ public final class Mc264WorldOps {
         MODIFIED_SHAPE_BLOCKS.clear();
     }
 
-    // ---- Sync-op dispatcher (PlayerOpsCodec 20..27, server thread) ----
+    // ---- Sync-op dispatcher (PlayerOpsCodec 20..29, 32, server thread) ----
 
     static int handleSyncCall(
         MinecraftServer srv,
@@ -360,6 +362,8 @@ public final class Mc264WorldOps {
                 syncOpenVanillaMenu(srv, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_COMPONENT_SET_CONTAINER ->
                 syncComponentSetContainer(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_SPAWN_ENTITY_NBT ->
+                syncSpawnEntityNbt(srv, adapter, in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -1413,11 +1417,52 @@ public final class Mc264WorldOps {
         return true;
     }
 
+    static int syncSpawnEntityNbt(
+        MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap
+    ) {
+        if (in == null || out == null
+            || inLen < PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_HDR_BYTES || inLen > in.length
+            || outCap < PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_RESP_BYTES
+            || out.length < PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_RESP_BYTES) {
+            return -1;
+        }
+        int snbtLen = PlayerOpsCodec.le32(in, 4);
+        if (snbtLen < 0 || snbtLen > CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES
+            || PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_HDR_BYTES + snbtLen != inLen) {
+            return -1;
+        }
+        PlayerOpsCodec.putLe64(out, 0, 0L);
+        if (!PlayerOpsCodec.isValidSyncSpawnEntityNbtRequest(in, inLen)
+            || srv == null || adapter == null || !srv.isSameThread()) {
+            return PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_RESP_BYTES;
+        }
+        int dim = PlayerOpsCodec.le32(in, 0);
+        double x = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 8));
+        double y = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 16));
+        double z = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 24));
+        long typeHash = PlayerOpsCodec.le64(in, 32);
+        Entity ent = spawnEntityNbt(
+            srv, adapter, dim, x, y, z, typeHash,
+            in, PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_HDR_BYTES, snbtLen,
+            CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES
+        );
+        if (ent == null) {
+            return PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_RESP_BYTES;
+        }
+        HostCoreRuntime rt = adapter.runtime();
+        if (rt != null && rt.isEntityMirrorActive()) {
+            adapter.streamSingleEntity(ent);
+        }
+        PlayerOpsCodec.putLe64(out, 0, Mc264Adapter.liveEntityId(ent.getId()));
+        return PlayerOpsCodec.SYNC_SPAWN_ENTITY_NBT_RESP_BYTES;
+    }
+
     static boolean handleSpawnEntityNbt(
         MinecraftServer srv, Mc264Adapter adapter, byte[] payload, int offset, int length
     ) {
-        if (srv == null || adapter == null || payload == null
-            || length < PlayerOpsCodec.SPAWN_ENTITY_NBT_HDR_BYTES) {
+        if (srv == null || adapter == null || payload == null || offset < 0
+            || length < PlayerOpsCodec.SPAWN_ENTITY_NBT_HDR_BYTES
+            || offset > payload.length - length) {
             return false;
         }
         int dim = PlayerOpsCodec.le32(payload, offset + 8);
@@ -1428,35 +1473,69 @@ public final class Mc264WorldOps {
         long typeHash = PlayerOpsCodec.le64(payload, offset + 40);
         long transientId = PlayerOpsCodec.le64(payload, offset + 48);
         if (snbtLen < 0 || snbtLen > PlayerOpsCodec.SNBT_MAX_BYTES
-            || PlayerOpsCodec.SPAWN_ENTITY_NBT_HDR_BYTES + snbtLen != length
+            || PlayerOpsCodec.SPAWN_ENTITY_NBT_HDR_BYTES + snbtLen != length) {
+            return false;
+        }
+        Entity ent = spawnEntityNbt(
+            srv, adapter, dim, x, y, z, typeHash,
+            payload, offset + PlayerOpsCodec.SPAWN_ENTITY_NBT_HDR_BYTES, snbtLen,
+            PlayerOpsCodec.SNBT_MAX_BYTES
+        );
+        if (ent == null) {
+            return false;
+        }
+        if (transientId != 0L) {
+            adapter.bindTransientEntity(srv, transientId, ent.getId());
+        }
+        return true;
+    }
+
+    private static Entity spawnEntityNbt(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        int dim,
+        double x,
+        double y,
+        double z,
+        long typeHash,
+        byte[] buf,
+        int snbtOff,
+        int snbtLen,
+        int maxSnbtBytes
+    ) {
+        if (srv == null || adapter == null || buf == null || snbtOff < 0
+            || snbtLen < 0 || snbtLen > maxSnbtBytes || snbtOff > buf.length - snbtLen
             || typeHash == 0L
             || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
-            return false;
+            return null;
         }
         ServerLevel lvl = adapter.levelForDim(dim);
         if (lvl == null) {
-            return false;
+            return null;
         }
         BlockPos bp = BlockPos.containing(x, y, z);
         if (!lvl.isInWorldBounds(bp) || !lvl.hasChunk(bp.getX() >> 4, bp.getZ() >> 4)) {
-            return false;
+            return null;
         }
         EntityType<?> type = resolveEntityTypeByHash(typeHash);
         if (!isAllowedSpawnEntityType(type)) {
-            return false;
+            return null;
         }
         Identifier typeKey = BuiltInRegistries.ENTITY_TYPE.getKey(type);
-        if (typeKey == null) {
-            return false;
+        if (typeKey == null || isForbiddenEntityId(typeKey.toString())) {
+            return null;
         }
-        CompoundTag tag = parseBoundedSnbt(payload, offset + PlayerOpsCodec.SPAWN_ENTITY_NBT_HDR_BYTES, snbtLen);
+        CompoundTag tag = parseBoundedSnbt(
+            buf, snbtOff, snbtLen, maxSnbtBytes,
+            PlayerOpsCodec.ENTITY_SPAWN_SNBT_MAX_NODES, MAX_PARSED_ENTITY_NBT_BYTES
+        );
         if (tag == null) {
-            return false;
+            return null;
         }
         boolean wasEmpty = tag.isEmpty();
         int[] entityCount = { 1 };
         if (!sanitizeEntityTag(tag, typeKey.toString(), entityCount, 0)) {
-            return false;
+            return null;
         }
         Entity ent;
         try {
@@ -1466,21 +1545,18 @@ public final class Mc264WorldOps {
                 return e;
             });
         } catch (RuntimeException e) {
-            return false;
+            return null;
         }
         if (ent == null) {
-            return false;
+            return null;
         }
         if (wasEmpty && ent instanceof Mob mob) {
             mob.finalizeSpawn(lvl, lvl.getCurrentDifficultyAt(bp), EntitySpawnReason.TRIGGERED, null);
         }
         if (!lvl.tryAddFreshEntityWithPassengers(ent)) {
-            return false;
+            return null;
         }
-        if (transientId != 0L) {
-            adapter.bindTransientEntity(srv, transientId, ent.getId());
-        }
-        return true;
+        return ent;
     }
 
     // ---- Bounded SNBT parsing & safety validators ----
@@ -1504,7 +1580,27 @@ public final class Mc264WorldOps {
     }
 
     static CompoundTag parseBoundedSnbt(byte[] buf, int off, int len) {
-        if (len < 0 || len > PlayerOpsCodec.SNBT_MAX_BYTES) {
+        return parseBoundedSnbt(
+            buf, off, len,
+            PlayerOpsCodec.SNBT_MAX_BYTES,
+            PlayerOpsCodec.SNBT_MAX_NODES,
+            MAX_PARSED_NBT_BYTES
+        );
+    }
+
+    static CompoundTag parseBoundedEntitySnbt(byte[] buf, int off, int len) {
+        return parseBoundedSnbt(
+            buf, off, len,
+            CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES,
+            PlayerOpsCodec.ENTITY_SPAWN_SNBT_MAX_NODES,
+            MAX_PARSED_ENTITY_NBT_BYTES
+        );
+    }
+
+    private static CompoundTag parseBoundedSnbt(
+        byte[] buf, int off, int len, int maxBytes, int maxNodes, int maxParsedBytes
+    ) {
+        if (len < 0 || len > maxBytes) {
             return null;
         }
         String s = decodeStrictUtf8(buf, off, len);
@@ -1524,7 +1620,7 @@ public final class Mc264WorldOps {
         } catch (CommandSyntaxException | RuntimeException e) {
             return null;
         }
-        if (tag == null || !checkTagBudget(tag, PlayerOpsCodec.SNBT_MAX_DEPTH, PlayerOpsCodec.SNBT_MAX_NODES, MAX_PARSED_NBT_BYTES)) {
+        if (tag == null || !checkTagBudget(tag, PlayerOpsCodec.SNBT_MAX_DEPTH, maxNodes, maxParsedBytes)) {
             return null;
         }
         return tag;
@@ -1614,7 +1710,7 @@ public final class Mc264WorldOps {
             && type != EntityTypes.SPAWNER_MINECART;
     }
 
-    private static boolean sanitizeEntityTag(CompoundTag tag, String forcedId, int[] totalEntities, int depth) {
+    static boolean sanitizeEntityTag(CompoundTag tag, String forcedId, int[] totalEntities, int depth) {
         if (depth > PlayerOpsCodec.SNBT_MAX_PASSENGERS_TOTAL) {
             return false;
         }

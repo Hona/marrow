@@ -199,7 +199,7 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 167] = [
+    let ops: [u32; 168] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -231,6 +231,7 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         SYNC_OP_OPEN_VANILLA_MENU,
         SYNC_OP_COMPONENT_SET_CONTAINER,
         SYNC_OP_PLAYER_TEAM,
+        SYNC_OP_SPAWN_ENTITY_NBT,
         // 50..99: published container slots
         SYNC_OP_CONTAINER_PUBLISH_SLOT,
         SYNC_OP_CONTAINER_UNPUBLISH,
@@ -392,4 +393,216 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
     assert SYNC_OP_CONTAINER_UNLOAD_ALL == 54u32
     assert SYNC_OP_ENTITY_DETAILS == 7u32
     assert SYNC_OP_ENTITY_ITEM_TAKE == 12u32
+    assert SYNC_OP_SPAWN_ENTITY_NBT == 32u32
+}
+
+priv fn pot_make_snbt(total_len: u64, closed: bool) -> str {
+    let buf: Vec<u8> = Vec.filled<u8>(total_len, 'x')
+    let bm: [u8] = buf.view_of_mut()
+    bm[0u64] = '{'
+    bm[1u64] = 'a'
+    bm[2u64] = ':'
+    bm[3u64] = '"'
+    if closed {
+        bm[total_len - 2u64] = '"'
+    }
+    bm[total_len - 1u64] = '}'
+    match try std.text.from_utf8_slice(buf.view_of()) {
+        .Ok(s) => move s,
+        .Err(_) => "",
+    }
+}
+
+priv fn pot_spy_last_in_len(base: u64) -> u32 needs { sys.SysC } {
+    let hdr: [u8; 16] = [0u8; 16]
+    sys.SysC.msys_mem_copy(base, mut hdr)
+    wire.get_u32_le(hdr, 12u64)
+}
+
+priv fn pot_write_spawn_vtable_req(dst: u64, dim: i32, pos: marrow.Vec3d, type_hash: u64, snbt: str) -> u32 needs { sys.SysC } {
+    let sb: [u8] = snbt
+    let hdr: [u8; 40] = [0u8; 40]
+    wire.put_i32_le(mut hdr, 0u64, dim)
+    wire.put_u32_le(mut hdr, 4u64, sb.len().to_u32())
+    wire.put_u64_le(mut hdr, 8u64, pos.x.to_bits())
+    wire.put_u64_le(mut hdr, 16u64, pos.y.to_bits())
+    wire.put_u64_le(mut hdr, 24u64, pos.z.to_bits())
+    wire.put_u64_le(mut hdr, 32u64, type_hash)
+    sys.SysC.msys_mem_write(dst, hdr)
+    if sb.len() > 0u64 {
+        sys.SysC.msys_mem_write(dst + 40u64, sb)
+    }
+    (40u64 + sb.len()).to_u32()
+}
+
+test "issue_907_spawn_entity_nbt_64k_routing_and_guards" {
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let sc_addr: u64 = lt_alloc_ring(32_768u64)
+        let cc_addr: u64 = lt_alloc_ring(4_096u64)
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        let in_addr: u64 = RtC.mrt_alloc_zero(65_600u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        assert sc_addr != 0u64 && cc_addr != 0u64 && frame_addr != 0u64
+        assert spy_mem != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(sc_addr)
+        defer RtC.mrt_free(cc_addr)
+        defer RtC.mrt_free(frame_addr)
+        defer RtC.mrt_free(spy_mem)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+
+        let s_small: str = pot_make_snbt(1_024u64, true)
+        let s_16k: str = pot_make_snbt(marrow.SNBT_MAX_BYTES, true)
+        let s_16k_plus: str = pot_make_snbt(marrow.SNBT_MAX_BYTES + 1u64, true)
+        let s_32k: str = pot_make_snbt(32_768u64, true)
+        let s_64k: str = pot_make_snbt(marrow.ENTITY_SAVE_SNBT_MAX_BYTES, true)
+        let s_64k_plus: str = pot_make_snbt(marrow.ENTITY_SAVE_SNBT_MAX_BYTES + 1u64, true)
+        let s_32k_bad: str = pot_make_snbt(32_768u64, false)
+
+        let deep33: str = ""
+        for _ in 0u32..32u32 { deep33.push("{a:") }
+        deep33.push("{}")
+        for _ in 0u32..32u32 { deep33.push("}") }
+
+        let v_h: u64 = std.hash.xxh64("minecraft:villager", 0u64)
+        let p_h: u64 = std.hash.xxh64("minecraft:player", 0u64)
+        let cm_h: u64 = std.hash.xxh64("minecraft:command_block_minecart", 0u64)
+        let sm_h: u64 = std.hash.xxh64("minecraft:spawner_minecart", 0u64)
+        let pos: marrow.Vec3d = marrow.Vec3d { x: 1.5f64, y: 64.0f64, z: -2.5f64 }
+        let pop_buf: Vec<u8> = Vec.filled<u8>(20_000u64, 0u8)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = frame_addr
+        b0.world_borrowed = true
+        b0.is_headless_sim = false
+        b0.is_server_hook = true
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.server_cmd = sc_addr
+        b0.ring_routes.client_cmd = cc_addr
+        b0.host_sync_call_fn = spy_fn
+
+        // 1. <= 16 KiB stays queued on serverCmd (SUB_SPAWN_ENTITY_NBT = 22), returning a transient ID.
+        tlt_spy_reset(spy_mem)
+        let e_small: ai.EntityId = rtw_spawn_entity_nbt(mut b0, 0i32, pos, v_h, s_small)
+        assert !ai.EntityId.is_null(e_small) && rtw_is_transient_entity_id(e_small.bits)
+        assert tlt_spy_read(spy_mem).0 == 0u64
+        let .Some((op0, _fl0, n0)) = dual_ring_cmd_pop(sc_addr, mut pop_buf.view_of_mut()) else {
+            assert false
+            return
+        }
+        assert op0 == wire.CMD_PLAYER_OP && wire.get_u16_le(pop_buf.view_of(), 0u64) == 22u16
+        assert n0 == (56u32 + 1_024u32)
+
+        let e_16k: ai.EntityId = rtw_spawn_entity_nbt(mut b0, 0i32, pos, v_h, s_16k)
+        assert !ai.EntityId.is_null(e_16k) && rtw_is_transient_entity_id(e_16k.bits)
+        assert tlt_spy_read(spy_mem).0 == 0u64
+        let .Some((op1, _fl1, n1)) = dual_ring_cmd_pop(sc_addr, mut pop_buf.view_of_mut()) else {
+            assert false
+            return
+        }
+        assert op1 == wire.CMD_PLAYER_OP && wire.get_u16_le(pop_buf.view_of(), 0u64) == 22u16
+        assert n1 == (56u32 + 16_384u32)
+
+        // 2. (16 KiB, 64 KiB] routes over SYNC_OP_SPAWN_ENTITY_NBT (32) and returns the live EntityId.
+        let e_16kp: ai.EntityId = rtw_spawn_entity_nbt(mut b0, -1i32, pos, v_h, s_16k_plus)
+        assert e_16kp.bits == ((1u64 << 32u64) | 16_385u64) && !rtw_is_transient_entity_id(e_16kp.bits)
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_SPAWN_ENTITY_NBT)
+        assert pot_spy_last_in_len(spy_mem) == (40u32 + 16_385u32)
+
+        let e_32k: ai.EntityId = rtw_spawn_entity_nbt(mut b0, -1i32, pos, v_h, s_32k)
+        assert e_32k.bits == ((1u64 << 32u64) | 32_768u64)
+        assert tlt_spy_read(spy_mem) == (2u64, SYNC_OP_SPAWN_ENTITY_NBT)
+        assert pot_spy_last_in_len(spy_mem) == (40u32 + 32_768u32)
+
+        let e_64k: ai.EntityId = rtw_spawn_entity_nbt(mut b0, -1i32, pos, v_h, s_64k)
+        assert e_64k.bits == ((1u64 << 32u64) | 65_536u64)
+        assert tlt_spy_read(spy_mem) == (3u64, SYNC_OP_SPAWN_ENTITY_NBT)
+        assert pot_spy_last_in_len(spy_mem) == (40u32 + 65_536u32)
+
+        // Host-side refusal (0L) maps to ENTITY_NULL.
+        assert ai.EntityId.is_null(rtw_spawn_entity_nbt(mut b0, 0i32, pos, 0xBADu64, s_32k))
+        assert tlt_spy_read(spy_mem).0 == 4u64
+        assert dual_ring_cmd_pop(sc_addr, mut pop_buf.view_of_mut()) is .None
+
+        // 3. 64 KiB + 1, malformed, depth 33, and forbidden entity IDs fail closed without host calls.
+        tlt_spy_reset(spy_mem)
+        assert ai.EntityId.is_null(rtw_spawn_entity_nbt(mut b0, 0i32, pos, v_h, s_64k_plus))
+        assert ai.EntityId.is_null(rtw_spawn_entity_nbt(mut b0, 0i32, pos, v_h, s_32k_bad))
+        assert ai.EntityId.is_null(rtw_spawn_entity_nbt(mut b0, 0i32, pos, v_h, deep33))
+        assert ai.EntityId.is_null(rtw_spawn_entity_nbt(mut b0, 0i32, pos, p_h, s_32k))
+        assert ai.EntityId.is_null(rtw_spawn_entity_nbt(mut b0, 0i32, pos, cm_h, s_32k))
+        assert ai.EntityId.is_null(rtw_spawn_entity_nbt(mut b0, 0i32, pos, sm_h, s_32k))
+        assert ai.EntityId.is_null(rtw_spawn_entity_nbt(mut b0, 0i32, pos, p_h, s_small))
+        assert tlt_spy_read(spy_mem).0 == 0u64
+        assert dual_ring_cmd_pop(sc_addr, mut pop_buf.view_of_mut()) is .None
+
+        // 4. Unbound host_sync_call_fn fails closed for > 16 KiB without pushing to serverCmd.
+        b0.host_sync_call_fn = 0u64
+        assert ai.EntityId.is_null(rtw_spawn_entity_nbt(mut b0, 0i32, pos, v_h, s_32k))
+        assert dual_ring_cmd_pop(sc_addr, mut pop_buf.view_of_mut()) is .None
+        b0.host_sync_call_fn = spy_fn
+
+        // 5. SimCmdSink Forecast and Coalesce suppress > 16 KiB spawns without invoking host_sync_call_fn.
+        let modes: [u8; 2] = [SIM_CMD_FORECAST, SIM_CMD_COALESCE]
+        for mi in 0u64..2u64 {
+            rt_sim_sink_begin()
+            rt_sim_sink_enter(mut b0, modes[mi])
+            tlt_spy_reset(spy_mem)
+            assert ai.EntityId.is_null(rtw_spawn_entity_nbt(mut b0, 0i32, pos, v_h, s_32k))
+            assert tlt_spy_read(spy_mem).0 == 0u64
+            assert rt_sim_sink_stats().suppressed == 1u64
+            rt_sim_sink_leave(mut b0)
+        }
+
+        // 6. Vtable dispatch (OP_WW_SPAWN_ENTITY_NBT) accepts 32 KiB and 64 KiB, rejects 64 KiB + 1,
+        //    enforces capability and server-hook gating, and keeps OP_WW_COMPONENT_INTERN_SNBT at 16 KiB.
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        let ww: u32 = abi_vtable.SVC_WORLD_WRITE
+        let ww_bit: u64 = abi_vtable.SVC_BIT_WORLD_WRITE
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let rbuf: [u8; 8] = [0u8; 8]
+
+        let n32: u32 = pot_write_spawn_vtable_req(in_addr, 0i32, pos, v_h, s_32k)
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_SPAWN_ENTITY_NBT, in_addr, n32, out_addr, 8u32, 0u64, bh) == 8i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf)
+        assert wire.get_u64_le(rbuf, 0u64) == ((1u64 << 32u64) | 32_768u64)
+
+        let n64: u32 = pot_write_spawn_vtable_req(in_addr, 0i32, pos, v_h, s_64k)
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_SPAWN_ENTITY_NBT, in_addr, n64, out_addr, 8u32, 0u64, bh) == 8i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf)
+        assert wire.get_u64_le(rbuf, 0u64) == ((1u64 << 32u64) | 65_536u64)
+
+        let n64p: u32 = pot_write_spawn_vtable_req(in_addr, 0i32, pos, v_h, s_64k_plus)
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_SPAWN_ENTITY_NBT, in_addr, n64p, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_CORE, fl, 0u64, 0u32, marrow.OP_WW_SPAWN_ENTITY_NBT, in_addr, n32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // OP_WW_COMPONENT_INTERN_SNBT rejects 16 KiB + 1.
+        let chdr: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut chdr, 8u64, 16_385u32)
+        sys.SysC.msys_mem_write(in_addr, chdr)
+        let s16p_b: [u8] = s_16k_plus
+        sys.SysC.msys_mem_write(in_addr + 12u64, s16p_b)
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_COMPONENT_INTERN_SNBT, in_addr, 12u32 + 16_385u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Client hook denied.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        let n32c: u32 = pot_write_spawn_vtable_req(in_addr, 0i32, pos, v_h, s_32k)
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_SPAWN_ENTITY_NBT, in_addr, n32c, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
 }
