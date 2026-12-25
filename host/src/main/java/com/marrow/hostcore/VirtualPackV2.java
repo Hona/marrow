@@ -8413,13 +8413,15 @@ public final class VirtualPackV2 {
         if (!owner.fields.containsKey("conditions")) {
             return null;
         }
+        JsonVal raw = owner.fields.get("conditions");
+        if (!(raw instanceof JsonArr)) {
+            // Only a list is the legacy form. Vanilla 26.4.1 ignores anything else under this name.
+            return null;
+        }
         if (owner.fields.containsKey("condition")) {
             return path + ": contains both 'condition' and legacy 'conditions'";
         }
-        JsonVal raw = owner.fields.remove("conditions");
-        if (!(raw instanceof JsonArr)) {
-            return path + ": expected a JSON array";
-        }
+        owner.fields.remove("conditions");
         outChanged[0] = true;
         JsonArr arr = (JsonArr) raw;
         if (stripUnsupportedNonMc && !arr.items.isEmpty()) {

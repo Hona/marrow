@@ -7504,6 +7504,10 @@ public final class VirtualPackV2Test {
             + "{\"condition\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"x\":1}}],"
             + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:ore\"}],\"rolls\":1}]}";
 
+        String objectConditions = "{\"type\":\"minecraft:chest\",\"pools\":[{\"conditions\":{"
+            + "\"type\":\"minecraft:random_chance\",\"chance\":0.4},\"entries\":[{"
+            + "\"type\":\"minecraft:item\",\"name\":\"minecraft:chicken\"}],\"rolls\":1}]}";
+
         VfsSection vfs = buildVfs(
             entry("data/demo/loot_table/blocks/ore.json", ore),
             entry("data/demo/loot_table/blocks/root_copy.json", rootCopy),
@@ -7519,6 +7523,7 @@ public final class VirtualPackV2Test {
             entry("data/demo/loot_table/blocks/real_slab.json", realSlab),
             entry("data/demo/loot_table/blocks/inverted_door.json", invertedDoor),
             entry("data/demo/loot_table/blocks/already_264.json", already264),
+            entry("data/demo/loot_table/chests/object_conditions.json", objectConditions),
             entry("data/demo/loot_table/blocks/bad_cond.json", badCond)
         );
         byte[] mcnt = buildMcntWithBlockBases(
@@ -7602,6 +7607,8 @@ public final class VirtualPackV2Test {
 
         checkStr(already264, vp.getResource(true, "demo", "loot_table/blocks/already_264.json"),
             "already-26.4.1 loot table stays byte-identical");
+        checkStr(objectConditions, vp.getResource(true, "demo", "loot_table/chests/object_conditions.json"),
+            "26.4.1 pool with non-array conditions object stays byte-identical");
 
         check(vp.getResource(true, "demo", "loot_table/blocks/bad_cond.json") == null, "untranslatable loot condition deferred");
         check(vp.unloadedServerData().get("data/demo/loot_table/blocks/bad_cond.json").contains("untranslatable"),
