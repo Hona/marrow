@@ -98,6 +98,8 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
 }
 ```
 
+To read a player's bounding box, held item, or UUID from a `player_list` entry, convert the `u32` ID with `marrow.player_entity(ids[i])` and pass the `ai.EntityId` to `WorldRead.entity_get`, `entity_item`, or `entity_uuid` (use `marrow.entity_player_id(id)` to convert a live `ai.EntityId` back to `Option<u32>`; `LOCAL_PLAYER_ID` (`0`) maps to `ai.ENTITY_NULL`).
+
 An act that the host does not do gives news of the kind `.Refused` with the reason in `refusal`: `.Dead`, `.TooFar`, `.Protected`, `.Busy`, `.NotAlone`, `.Missing` or `.NoRoom`. An act without an `id` has no news, so its refusal goes to the log as `ACT_REFUSED`.
 
 `senses` also has the brightness of the day, the rain, and what is left of the guard. News and the guard are only in it in server hooks, in singleplayer too. Send the client what it has to show.
