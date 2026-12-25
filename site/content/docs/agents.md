@@ -34,7 +34,7 @@ Under the hood, `marrow/bot` queues structured jobs onto a `BotController` and e
 | cmd \<text> | Submits a slash command via `POST /act` (`"type":"cmd"`). |
 | local-msg \[--kind \<system\|debug\|actionbar>\] \<text> | Shows a strictly local client-only message (1 to 1024 UTF-8 bytes, default `system`) via `POST /act` (`"type":"local_msg"`). Never sent to the server, even when starting with `/`; returns HTTP `409` on dedicated servers. |
 | goto \<x> \<y> \<z> | Pathfinds to an integer block coordinate using `ai.AStar3D` with stuck detection. |
-| look \<yaw> \<pitch> | Turns the camera to the given yaw and pitch angles in degrees (or pass `{"type":"look","at":[x,y,z]}` to `act`). |
+| look \<yaw> \<pitch> | Turns the player to the given yaw and pitch angles in degrees (or pass `{"type":"look","at":[x,y,z]}` to `act`). |
 | place \<x> \<y> \<z> | Places the held block onto the target integer coordinate (use `cmd "/setblock <x> <y> <z> <id>"` for a specific block). |
 | interact \<x> \<y> \<z> \[face\] | Right-clicks a block or entity (opens screens, toggles switches). Optional `face`: `down\|up\|north\|south\|west\|east` or `0..5`. |
 | wait --frames \<n> | Pauses wall time and advances an exact number of rendered frames (`POST /wait`). |

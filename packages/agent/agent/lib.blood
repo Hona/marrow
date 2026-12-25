@@ -2037,6 +2037,26 @@ pub fn set_client_state_json(mut srv: AgentServer, json_obj: str) -> bool {
     true
 }
 
+/// Returns where the local player stands and looks from `player` in the host adapter's client telemetry,
+/// or `.None` while there is none. The camera of `wire.HostFrame` is not the player in third person or
+/// after `Gpu.set_camera`.
+pub fn client_player_pose(srv: AgentServer) -> Option<bot.BotPose> {
+    if srv.client_state_json.len() == 0u64 {
+        return .None
+    }
+    try {
+        let p: std.json.Cursor = std.json.Cursor.new(srv.client_state_json).field("player")?
+        let (x, y, z) = parse_vec3_f64(p.field("pos")?)?
+        let yaw: f32 = p.field("yaw")?.as_f64()?.to_f32()
+        let pitch: f32 = p.field("pitch")?.as_f64()?.to_f32()
+        let pose: bot.BotPose = bot.bot_pose(x, y, z, yaw, pitch)
+        pose.eye_y = y + p.field("eye_height")?.as_f64()?
+        .Some(pose)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
 /// Sets the host adapter's live server telemetry JSON object emitted as `"server"` in `GET /state`.
 /// Passing an empty or whitespace-only string clears it without allocating.
 /// Returns `false` (leaving existing state unchanged) on invalid JSON, non-object input,

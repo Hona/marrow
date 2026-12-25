@@ -725,7 +725,9 @@ final class Mc264AgentDriver {
             Mc264ServerState.appendFinite(sb, p.getY());
             sb.append(',');
             Mc264ServerState.appendFinite(sb, p.getZ());
-            sb.append("],\"yaw\":");
+            sb.append("],\"eye_height\":");
+            Mc264ServerState.appendFinite(sb, p.getEyeHeight());
+            sb.append(",\"yaw\":");
             Mc264ServerState.appendFinite(sb, p.getYRot());
             sb.append(",\"pitch\":");
             Mc264ServerState.appendFinite(sb, p.getXRot());
