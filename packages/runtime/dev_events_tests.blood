@@ -1,0 +1,419 @@
+namespace runtime
+
+// Runtime integration tests for `OP_CORE_DEV_EMIT` (`Core.dev_emit`),
+// `.AudioTick` (domain 2) compatibility, zero-log/zero-diag isolation,
+// `rt_shutdown` cleanup, and live loopback TCP chunked NDJSON streaming
+// (`GET /dev-events?stream=1` and `GET /logs?stream=1`).
+
+@budget(max_heap_allocs: 0)
+priv fn rt_de_dispatch_zero_alloc(
+    slot: u32,
+    in_addr: u64,
+    in_len: u32,
+    out_addr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC, RtC } {
+    mrt_svc_dispatch_inner(abi_vtable.SVC_CORE, 0u64, slot, marrow.OP_CORE_DEV_EMIT, in_addr, in_len, out_addr, out_cap)
+}
+
+priv fn rt_de_write_req(in_addr: u64, tag: u32, payload: [u8]) -> u32 needs { sys.SysC } {
+    let hdr: [u8; 8] = [0u8; 8]
+    let _ok: bool = marrow.encode_dev_emit_hdr(mut hdr, tag, payload.len().to_u32())
+    sys.SysC.msys_mem_write(in_addr, hdr)
+    if payload.len() > 0u64 {
+        sys.SysC.msys_mem_write(in_addr + 8u64, payload)
+    }
+    (8u64 + payload.len()).to_u32()
+}
+
+priv fn rt_de_read_bool(out_addr: u64) -> bool needs { sys.SysC } {
+    let b: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_copy(out_addr, mut b)
+    b[0u64] != 0u8
+}
+
+priv fn rt_de_decode_chunked(body: [u8]) -> Option<(str, bool)> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let n: u64 = body.len()
+    while pos < n {
+        let cr: u64 = pos
+        while cr + 1u64 < n && !(body[cr] == 13u8 && body[cr + 1u64] == 10u8) {
+            cr += 1u64
+        }
+        if cr + 1u64 >= n || cr == pos {
+            return .None
+        }
+        let sz: u64 = 0u64
+        let k: u64 = pos
+        while k < cr {
+            let .Some(nib) = prim.hex_nibble(body[k]) else {
+                return .None
+            }
+            sz = (sz << 4u64) | nib.to_u64()
+            k += 1u64
+        }
+        let ds: u64 = cr + 2u64
+        if sz == 0u64 {
+            if ds + 2u64 != n || body[ds] != 13u8 || body[ds + 1u64] != 10u8 {
+                return .None
+            }
+            return .Some((std.text.from_utf8_lossy(out.view_of()), true))
+        }
+        if ds + sz + 2u64 > n || body[ds + sz] != 13u8 || body[ds + sz + 1u64] != 10u8 {
+            return .None
+        }
+        out.push_bytes(body[ds..(ds + sz)])
+        pos = ds + sz + 2u64
+    }
+    .Some((std.text.from_utf8_lossy(out.view_of()), false))
+}
+
+priv fn rt_de_split_http(raw: [u8]) -> Option<(str, u64)> {
+    if raw.len() < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < raw.len() {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            return .Some((std.text.from_utf8_lossy(raw[0u64..i]), i + 4u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv layer DevEmitAudioMockDyn(in_addr: u64, out_addr: u64, mod_slot: u32, tag: u32): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 {
+            trap_out[0u64] = 0u8
+        }
+        if op != wire.BMOD_OP_AUDIO_TICK {
+            return 0i64
+        }
+        // Confirm we are executing on MRT_DOMAIN_AUDIO (domain 2).
+        if RtC.mrt_active_domain() != MRT_DOMAIN_AUDIO {
+            return -10i64
+        }
+        let voice: [u8; 4] = [0x00u8, 0xFFu8, 0x7Fu8, 0x80u8]
+        let n: u32 = rt_de_write_req(in_addr, tag, voice)
+        let rc: i32 = mrt_svc_dispatch_inner(abi_vtable.SVC_CORE, 0u64, mod_slot, marrow.OP_CORE_DEV_EMIT, in_addr, n, out_addr, 1u32)
+        // Store rc sentinel in out_addr+1 for the test.
+        let ok_b: [u8; 1] = [if rc == 1i32 { 1u8 } else { 0u8 }]
+        sys.SysC.msys_mem_write(out_addr + 1u64, ok_b)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "issue_598_dev_emit_agent_off_zero_alloc_and_isolation" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dg: u64 = test_glue_alloc_dual_ring(16384u64)
+        defer RtC.mrt_free(dg)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let in_addr: u64 = RtC.mrt_alloc_zero(marrow.DEV_EVENT_MAX_PAYLOAD_BYTES + 64u64)
+        defer RtC.mrt_free(in_addr)
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(out_addr)
+
+        // 1. --agent OFF (HOST_FLAG_AGENT omitted): returns false with zero heap allocations.
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+        rt_shutdown()
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+        while test_pop_diag_record_large(dg) is .Some(_) {}
+
+        let slot: u32 = 3u32
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+
+        // Framing validation.
+        assert rt_de_dispatch_zero_alloc(slot, in_addr, 0u32, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_de_dispatch_zero_alloc(slot, in_addr, 7u32, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let n_small: u32 = rt_de_write_req(in_addr, 42u32, "hello")
+        assert rt_de_dispatch_zero_alloc(slot, in_addr, n_small + 1u32, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_de_dispatch_zero_alloc(slot, in_addr, n_small, out_addr, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Small, 16 KiB, and 16 KiB + 1 all return false with 0 heap allocs when --agent is off.
+        assert rt_de_dispatch_zero_alloc(slot, in_addr, n_small, out_addr, 1u32) == 1i32
+        assert !rt_de_read_bool(out_addr)
+
+        let full_16k: Vec<u8> = Vec.filled<u8>(marrow.DEV_EVENT_MAX_PAYLOAD_BYTES, 0x33u8)
+        let n_16k: u32 = rt_de_write_req(in_addr, 43u32, full_16k.view_of())
+        assert rt_de_dispatch_zero_alloc(slot, in_addr, n_16k, out_addr, 1u32) == 1i32
+        assert !rt_de_read_bool(out_addr)
+
+        let over_16k: Vec<u8> = Vec.filled<u8>(marrow.DEV_EVENT_MAX_PAYLOAD_BYTES + 1u64, 0x44u8)
+        let n_over: u32 = rt_de_write_req(in_addr, 44u32, over_16k.view_of())
+        assert rt_de_dispatch_zero_alloc(slot, in_addr, n_over, out_addr, 1u32) == 1i32
+        assert !rt_de_read_bool(out_addr)
+
+        // Verify zero staging ring allocation, zero diag ring entries, zero mod_log_rates.
+        let bh: u64 = bridge_handle()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].agent_ready
+            assert b_sl[0u64].pending_dev_events.is_empty()
+            assert b_sl[0u64].pending_logs.is_empty()
+            // 2. Enable agent_ready on both core.agent and bridge; set mod_id for slot 3.
+            b_sl[0u64].agent_ready = true
+            rt_slot_mod_id_set(mut b_sl[0u64], slot, "synapse")
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert agent.dev_event_count(c_sl[0u64].agent) == 0u64
+            c_sl[0u64].agent.ready = true
+            c_sl[0u64].agent.token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            c_sl[0u64].agent.port = 42999u32
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Oversized payload is still rejected with 0 heap allocs when agent is active.
+        assert rt_de_dispatch_zero_alloc(slot, in_addr, n_over, out_addr, 1u32) == 1i32
+        assert !rt_de_read_bool(out_addr)
+
+        // Burst of 50 events (> MOD_LOG_MAX_PER_WINDOW = 20) succeeds with zero drops and zero log pollution.
+        let i: u32 = 0u32
+        while i < 50u32 {
+            let nb: u32 = rt_de_write_req(in_addr, 100u32 + i, "pkt")
+            assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, slot, marrow.OP_CORE_DEV_EMIT, in_addr, nb, out_addr, 1u32) == 1i32
+            assert rt_de_read_bool(out_addr)
+            i += 1u32
+        }
+        // Flush via rt_flush_pending_dev_events_from_bridge and verify via dispatch_agent_http.
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_flush_pending_dev_events_from_bridge(mut c_sl[0u64], mut b_sl[0u64])
+            assert b_sl[0u64].pending_logs.is_empty()
+            rt_box_put<HostBridge>(bh, move b_bx)
+
+            assert agent.dev_event_count(c_sl[0u64].agent) == 50u64
+            assert agent.dev_event_dropped(c_sl[0u64].agent) == 0u64
+            assert c_sl[0u64].agent.logs.is_empty()
+            assert c_sl[0u64].mod_log_rates.is_empty()
+            assert !c_sl[0u64].mod_log_has_suppressed
+
+            let ui_ctx: ui.UiContext = ui.UiContext.new()
+            let req: str = "GET /dev-events?mod=synapse&tag=149 HTTP/1.1\r\nHost: 127.0.0.1:42999\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n"
+            let .Some(resp) = dispatch_agent_http(mut c_sl[0u64], mut ui_ctx, 1i32, req) else { assert false; rt_box_put<RuntimeCore>(ch, move c_bx); return }
+            let rs: str = std.text.from_utf8_lossy(resp.view_of())
+            assert rs.contains("200 OK")
+            assert rs.contains("\"seq\":50")
+            assert rs.contains("\"data_b64\":\"cGt0\"")
+            assert rs.contains("\"next_seq\":51")
+            // Also verify 401 without Bearer token.
+            let req_401: str = "GET /dev-events HTTP/1.1\r\nHost: 127.0.0.1:42999\r\n\r\n"
+            let .Some(r401) = dispatch_agent_http(mut c_sl[0u64], mut ui_ctx, 2i32, req_401) else { assert false; rt_box_put<RuntimeCore>(ch, move c_bx); return }
+            assert std.text.from_utf8_lossy(r401.view_of()).contains("401 ")
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert (test_pop_diag_record_large(dg) is .None)
+
+        // 3. .AudioTick (domain 2) compatibility: OP_CORE_DEV_EMIT succeeds and flushes into core.agent.
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].loader.slots[slot.to_u64()].active = true
+            c_sl[0u64].loader.slots[slot.to_u64()].enabled = true
+            c_sl[0u64].loader.slots[slot.to_u64()].quarantined = false
+            c_sl[0u64].loader.slots[slot.to_u64()].audio_tick = true
+            c_sl[0u64].loader.slots[slot.to_u64()].dyn_slot = 201u32
+            c_sl[0u64].loader.active_audio_tick_count = 1u32
+            c_sl[0u64].audio_tick_paused = false
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let step_rc: i32 = provide { DevEmitAudioMockDyn(in_addr, out_addr, slot, 777u32) } {
+            rt_audio_tick_step_with(20u32)
+        }
+        assert step_rc == 1i32
+        assert rt_de_read_bool(out_addr)
+        assert rt_de_read_bool(out_addr + 1u64)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert agent.dev_event_count(c_sl[0u64].agent) == 51u64
+            assert c_sl[0u64].agent.logs.is_empty()
+            // Avoid calling msys_ipc_close on a synthetic ready=true flag (no real listener bound).
+            c_sl[0u64].agent.ready = false
+            c_sl[0u64].loader.slots[slot.to_u64()].active = false
+            c_sl[0u64].loader.slots[slot.to_u64()].audio_tick = false
+            c_sl[0u64].loader.active_audio_tick_count = 0u32
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert (test_pop_diag_record_large(dg) is .None)
+
+        // 4. rt_shutdown clears the dev event ring and resets HostBridge.agent_ready.
+        rt_shutdown()
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert agent.dev_event_count(c_sl[0u64].agent) == 0u64
+            assert agent.dev_event_next_seq(c_sl[0u64].agent) == 1u64
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].agent_ready
+            assert b_sl[0u64].pending_dev_events.is_empty()
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert wire.ABI_SCHEMA_HASH == wire.compute_abi_schema_hash(wire.canonical_abi_schema())
+    }
+}
+
+test "issue_598_live_loopback_ndjson_stream_dev_events_and_logs" {
+    provide { std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() < 2u64 {
+            return
+        }
+        let (f_addr, in_addr, out_addr, port, token): (u64, u64, u64, u32, str) = provide {
+            sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        } {
+            let dir: str = test_temp_subdir("dev_events_598")
+            let _mk: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+            let fa: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            let ia: u64 = RtC.mrt_alloc_zero(256u64)
+            let oa: u64 = RtC.mrt_alloc_zero(16u64)
+            let flags: u32 = wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_AGENT | wire.HOST_FLAG_SPLASH_DONE
+            test_init_offheap_frame(fa, 0u64, 0u64, 0u64, wire.MC_26_4_1, flags)
+            rt_shutdown()
+            assert test_set_cfg(flags.to_u64(), "game_dir", dir) == 0i32
+            assert rt_init(fa, 0u64) == 0i32
+            RtC.mrt_slot_caps_set(4u32, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].agent_ready
+            rt_slot_mod_id_set(mut b_sl[0u64], 4u32, "synapse")
+            rt_box_put<HostBridge>(bh, move b_bx)
+
+            // Emit event 1 before stream connects.
+            let n1: u32 = rt_de_write_req(ia, 9u32, "first")
+            assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 4u32, marrow.OP_CORE_DEV_EMIT, ia, n1, oa, 1u32) == 1i32
+            assert rt_de_read_bool(oa)
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].agent.ready
+            let p: u32 = c_sl[0u64].agent.port
+            let tok: str = c_sl[0u64].agent.token.clone()
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+            (fa, ia, oa, p, move tok)
+        }
+
+        let req_dev: str = "GET /dev-events?stream=1&mod=synapse&tag=9&limit=2&timeout_ms=3000 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\n\r\n"
+        let (dev_rc, dev_raw): (i32, Vec<u8>) = scope {
+            let t_cli = fork {
+                provide { sys.SysC } {
+                    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+                    let rc: i32 = sys.SysC.msys_http_get_local(port, req_dev, mut buf.view_of_mut(), 4000u32)
+                    (rc, move buf)
+                }
+            }
+            let t_srv = fork {
+                provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
+                    let start: u64 = std.sys.Clock.now()
+                    let saw_open: bool = false
+                    let emitted_second: bool = false
+                    let done: bool = false
+                    while !done && std.sys.Clock.now() - start < 3_500_000_000u64 {
+                        let _ = rt_poll_control(f_addr)
+                        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                        let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                        let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                        let active: bool = agent.has_active_streams(c_sl[0u64].agent)
+                        rt_box_put<RuntimeCore>(ch, move c_bx)
+                        if active && !saw_open {
+                            saw_open = true
+                            // Emit event 2 AFTER the stream is live and has flushed event 1.
+                            let n2: u32 = rt_de_write_req(in_addr, 9u32, "second")
+                            let _ = mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 4u32, marrow.OP_CORE_DEV_EMIT, in_addr, n2, out_addr, 1u32)
+                            emitted_second = true
+                        } else if saw_open && emitted_second && !active {
+                            done = true
+                        }
+                    }
+                    done
+                }
+            }
+            let cli_res: (i32, Vec<u8>) = std.tasks.Task.join_ok(move t_cli)
+            let srv_done: bool = std.tasks.Task.join_ok(move t_srv)
+            assert srv_done
+            move cli_res
+        }
+
+        // Also verify live loopback GET /logs?stream=1 with timeout_ms=80 and incremental log push.
+        let req_log: str = "GET /logs?stream=1&mod=synapse&since=1&timeout_ms=120 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\n\r\n"
+        let (log_rc, log_raw): (i32, Vec<u8>) = scope {
+            let t_cli = fork {
+                provide { sys.SysC } {
+                    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+                    let rc: i32 = sys.SysC.msys_http_get_local(port, req_log, mut buf.view_of_mut(), 3000u32)
+                    (rc, move buf)
+                }
+            }
+            let t_srv = fork {
+                provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
+                    let start: u64 = std.sys.Clock.now()
+                    let pushed: bool = false
+                    let done: bool = false
+                    while !done && std.sys.Clock.now() - start < 2_500_000_000u64 {
+                        let _ = rt_poll_control(f_addr)
+                        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                        let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                        let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                        let active: bool = agent.has_active_streams(c_sl[0u64].agent)
+                        if active && !pushed {
+                            agent.record_log(mut c_sl[0u64].agent, 0u8, "other", "drop-me", "")
+                            agent.record_log(mut c_sl[0u64].agent, 0u8, "synapse", "live-line", "")
+                            pushed = true
+                        }
+                        rt_box_put<RuntimeCore>(ch, move c_bx)
+                        if pushed && !active {
+                            done = true
+                        }
+                    }
+                    done
+                }
+            }
+            let cli_res: (i32, Vec<u8>) = std.tasks.Task.join_ok(move t_cli)
+            let srv_done: bool = std.tasks.Task.join_ok(move t_srv)
+            assert srv_done
+            move cli_res
+        }
+
+        provide { sys.SysC, RtC, std.sys.SystemFs } {
+            rt_shutdown()
+            RtC.mrt_free(out_addr)
+            RtC.mrt_free(in_addr)
+            RtC.mrt_free(f_addr)
+        }
+
+        assert log_rc > 0i32
+        let lslice: [u8] = log_raw.view_of()[0u64..log_rc.to_u64()]
+        let .Some((lhdr, lbody_off)) = rt_de_split_http(lslice) else { assert false; return }
+        assert lhdr.contains("HTTP/1.1 200 OK") && lhdr.contains("application/x-ndjson")
+        let .Some((ldec, leof)) = rt_de_decode_chunked(lslice[lbody_off..lslice.len()]) else { assert false; return }
+        assert leof && ldec.contains("live-line") && !ldec.contains("drop-me")
+
+        assert dev_rc > 0i32
+        let slice: [u8] = dev_raw.view_of()[0u64..dev_rc.to_u64()]
+        let .Some((hdr, body_off)) = rt_de_split_http(slice) else { assert false; return }
+        assert hdr.contains("HTTP/1.1 200 OK")
+        assert hdr.contains("Content-Type: application/x-ndjson")
+        assert hdr.contains("Transfer-Encoding: chunked")
+        let .Some((decoded, saw_eof)) = rt_de_decode_chunked(slice[body_off..slice.len()]) else { assert false; return }
+        assert saw_eof
+        assert decoded.contains("\"seq\":1") && decoded.contains("\"data_b64\":\"Zmlyc3Q=\"")
+        assert decoded.contains("\"seq\":2") && decoded.contains("\"data_b64\":\"c2Vjb25k\"")
+    }
+}

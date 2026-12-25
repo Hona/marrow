@@ -81,6 +81,8 @@ pub const OP_CORE_STATE_HANDLE_SET_DOMAIN: u32 = 0x0025u32
 pub const OP_CORE_JOB_STATE_TAKE: u32 = 0x0026u32
 /// Generated SDK vtable opcode for `OP_CORE_JOB_STATE_PUT`.
 pub const OP_CORE_JOB_STATE_PUT: u32 = 0x0027u32
+/// Generated SDK vtable opcode for `OP_CORE_DEV_EMIT`.
+pub const OP_CORE_DEV_EMIT: u32 = 0x0028u32
 /// Generated SDK vtable opcode for `OP_INPUT_KEY_DOWN`.
 pub const OP_INPUT_KEY_DOWN: u32 = 0x0101u32
 /// Generated SDK vtable opcode for `OP_INPUT_MOUSE_POS`.
@@ -1049,17 +1051,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 519u32
+pub const SDK_OP_COUNT: u32 = 520u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x820F30BED43AFD52u64
+pub const SDK_SCHEMA_HASH: u64 = 0xFE9275D4853AB411u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[39,25,4,18,4,117,46,116,88,5,14,13,9,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[40,25,4,18,4,117,46,116,88,5,14,13,9,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0xFE9275D4853AB411u64 => true,
         0x820F30BED43AFD52u64 => true,
         0x52CC7F83AC81651Fu64 => true,
         0xC37478B59559681Au64 => true,
@@ -1138,7 +1141,7 @@ pub fn op_local_index(op: u32) -> u32 {
 /// Returns the number of contiguous `1..=count` opcodes for `svc_id`, or `0` if unknown.
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
-        0u32 => 39u32,
+        0u32 => 40u32,
         1u32 => 25u32,
         2u32 => 4u32,
         3u32 => 18u32,

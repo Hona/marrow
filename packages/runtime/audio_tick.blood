@@ -59,7 +59,7 @@ pub fn rt_audio_tick_parse_ms(raw: str) -> Option<u32> {
 ///
 /// Permits all `Audio` and `Mic` ops, real-time client `Net` ops (reliable `send_server`/`recv`
 /// and lossy `send_lossy_server`/`recv_lossy`/`lossy_transport`), and safe `Core` ops
-/// (read-only metadata/time/tick/config, logging, `event_context`, and `state_handle_get`/`set`).
+/// (read-only metadata/time/tick/config, logging, `dev_emit`, `event_context`, and `state_handle_get`/`set`).
 /// Every other service and op (including `WorldRead`, `WorldWrite`, `Ui`, `Gpu`, `Save`, `Admin`,
 /// `Core.cancel_event`, `Core.job_*`, `Core.terrain_preview_config`, server-only `Net.send_*`,
 /// and `Net.bulk_*`) returns `false` (`SVC_ERR_DENIED`).
@@ -84,6 +84,7 @@ pub fn rt_audio_tick_svc_op_allowed(svc_id: u32, op: u32) -> bool {
             || op == marrow.OP_CORE_MC_CODE
             || op == marrow.OP_CORE_HOST_CAPS_MASK
             || op == marrow.OP_CORE_LOG
+            || op == marrow.OP_CORE_DEV_EMIT
             || op == marrow.OP_CORE_MOD_META
             || op == marrow.OP_CORE_RNG_SEED
             || op == marrow.OP_CORE_CFG_GET_STR
@@ -135,6 +136,7 @@ priv struct RtAudioTickSnap {
     pub count: u64
     pub frame_addr: u64
     pub q_before: u32
+    pub agent_ready: bool
 }
 
 priv fn rt_audio_tick_snapshot_locked(ch: u64, mut slots: [u32; 1024]) -> RtAudioTickSnap needs { RtC } {
@@ -143,7 +145,7 @@ priv fn rt_audio_tick_snapshot_locked(ch: u64, mut slots: [u32; 1024]) -> RtAudi
     let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
     if !rt_audio_tick_should_run(core_sl[0u64]) {
         rt_audio_tick_sync_desired(core_sl[0u64])
-        return RtAudioTickSnap { run: false, count: 0u64, frame_addr: 0u64, q_before: 0u32 }
+        return RtAudioTickSnap { run: false, count: 0u64, frame_addr: 0u64, q_before: 0u32, agent_ready: false }
     }
     let n: u64 = core_sl[0u64].loader.slots.len()
     let cap: u64 = if n < MAX_MOD_SLOTS.to_u64() { n } else { MAX_MOD_SLOTS.to_u64() }
@@ -165,10 +167,11 @@ priv fn rt_audio_tick_snapshot_locked(ch: u64, mut slots: [u32; 1024]) -> RtAudi
         count: count,
         frame_addr: core_sl[0u64].frame_addr,
         q_before: core_sl[0u64].loader.quarantined_count,
+        agent_ready: core_sl[0u64].agent.ready,
     }
 }
 
-priv fn rt_audio_tick_begin_bridge_locked(primary_fa: u64, dt_ms: u32) needs { sys.SysC, RtC } {
+priv fn rt_audio_tick_begin_bridge_locked(primary_fa: u64, dt_ms: u32, agent_ready: bool) needs { sys.SysC, RtC } {
     rt_bridge_begin_domain_boxed(MRT_DOMAIN_AUDIO)
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
@@ -177,6 +180,7 @@ priv fn rt_audio_tick_begin_bridge_locked(primary_fa: u64, dt_ms: u32) needs { s
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     defer rt_box_put<HostBridge>(bh, move b_bx)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].agent_ready = agent_ready
     b_sl[0u64].is_server_hook = false
     b_sl[0u64].in_combat_damage = false
     b_sl[0u64].out_flags = 0u32
@@ -267,7 +271,7 @@ priv fn rt_audio_tick_finish_slot_locked(
     }
 }
 
-priv fn rt_audio_tick_end_locked(ch: u64, primary_fa: u64, q_before: u32) -> bool needs { sys.SysC, RtC } {
+priv fn rt_audio_tick_end_locked(ch: u64, primary_fa: u64, q_before: u32) -> bool needs { sys.SysC, RtC, std.sys.Clock } {
     let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
     let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
     if core_sl[0u64].loader.quarantined_count != q_before {
@@ -277,16 +281,19 @@ priv fn rt_audio_tick_end_locked(ch: u64, primary_fa: u64, q_before: u32) -> boo
     if !still_run {
         rt_audio_tick_sync_desired(core_sl[0u64])
     }
-    rt_box_put<RuntimeCore>(ch, move core_bx)
-
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rt_flush_pending_dev_events_from_bridge(mut core_sl[0u64], mut b_sl[0u64])
         let _af: u64 = rt_flush_pending_audio(mut b_sl[0u64])
         let _ln: u32 = rt_drain_lossy_net_if_bound(mut b_sl[0u64])
         rt_box_put<HostBridge>(bh, move b_bx)
     }
+    if core_sl[0u64].agent.ready && agent.has_active_streams(core_sl[0u64].agent) {
+        agent.flush_streams(mut core_sl[0u64].agent, std.sys.Clock.now())
+    }
+    rt_box_put<RuntimeCore>(ch, move core_bx)
     rt_bridge_end_domain_boxed(MRT_DOMAIN_AUDIO)
     still_run
 }
@@ -327,7 +334,7 @@ priv fn rt_audio_tick_step_with(dt_ms: u32) -> i32 needs {
         RtC.mrt_state_unlock()
         return -1i32
     }
-    rt_audio_tick_begin_bridge_locked(snap.frame_addr, eff_dt)
+    rt_audio_tick_begin_bridge_locked(snap.frame_addr, eff_dt, snap.agent_ready)
 
     let dom_u8: u8 = MRT_DOMAIN_AUDIO.to_u8()
     let trap_buf: [u8; 256] = [0u8; 256]

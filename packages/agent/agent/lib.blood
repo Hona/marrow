@@ -420,6 +420,10 @@ pub struct AgentServer {
     pub remote_session: bool
     /// Lazily allocated (0 or 1 item) state for `/mod/*`, `/pack/*`, `GET /xray`, and `GET /timeline`.
     pub wb_ext: Vec<AgentModExt>
+    /// Lazily allocated (0 or 1 item) state for `GET /dev-events` and active `stream=1` NDJSON connections.
+    priv dev_ext: Vec<DevEventExt>
+    /// Number of active `stream=1` NDJSON connections (fast zero-alloc idle check).
+    priv active_stream_count: u32
     /// Current operating system process ID (truncated to `u32`).
     pub pid: u32
     /// Active clock progression mode (`Wall` or `Step`).
@@ -1568,6 +1572,8 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         local_singleplayer: false,
         remote_session: false,
         wb_ext: Vec.new<AgentModExt>(),
+        dev_ext: Vec.new<DevEventExt>(),
+        active_stream_count: 0u32,
         world_probe_body: "",
         probe_blocks: Vec.new<ProbeBlockPos>(),
         extra_state_mask: 0u16,
@@ -1651,6 +1657,7 @@ priv fn reset_server_stopped(mut srv: AgentServer) needs { std.sys.Fs } {
     srv.pending_asset_reloads.clear()
     srv.pending_local_msgs.clear()
     reset_mod_ext_on_stop(mut srv)
+    reset_dev_ext_on_stop(mut srv)
     srv.bench_frame_ns.clear()
     srv.bench_frame_ids.clear()
     srv.bench_frame_head = 0u64
@@ -1708,6 +1715,7 @@ pub fn start_server(
 /// and clears active wait entries. Safe to call on an already-stopped server.
 pub fn stop_server(mut srv: AgentServer) needs { sys.SysC, std.sys.Fs } {
     if srv.ready {
+        close_all_streams_live(mut srv)
         sys.SysC.msys_ipc_close()
     }
     reset_server_stopped(mut srv)
@@ -3897,6 +3905,22 @@ priv fn handle_bench_request(
     build_json_response(200u16, encode_bench_json(srv, frame, gpu_ctx, limit, since, until))
 }
 
+priv fn push_log_entry_json(mut out: std.bytes.Bytes, entry: LogEntry) {
+    out.push_str("{\"seq\":")
+    push_dec_u64(mut out, entry.seq)
+    out.push_str(",\"level\":")
+    push_dec_u64(mut out, entry.level.to_u64())
+    out.push_str(",\"mod_id\":")
+    push_json_str(mut out, entry.mod_id, MAX_LOG_STR_BYTES)
+    out.push_str(",\"msg\":")
+    push_json_str(mut out, entry.msg, MAX_LOG_STR_BYTES)
+    out.push_str(",\"trap_msg\":")
+    push_json_str(mut out, entry.trap_msg, MAX_LOG_STR_BYTES)
+    out.push_str(",\"quarantined\":")
+    out.push_str(if entry.quarantined { "true" } else { "false" })
+    out.push_byte('}')
+}
+
 priv fn encode_logs_json(srv: AgentServer, since: u64, mod_filter: [u8], hide_slow_frame: bool) -> str {
     let n: u64 = srv.logs.len()
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + n * 72u64)
@@ -3908,31 +3932,11 @@ priv fn encode_logs_json(srv: AgentServer, since: u64, mod_filter: [u8], hide_sl
     let i: u64 = 0u64
     while i < n {
         let idx: u64 = (start + i) % n
-        let entry: LogEntry = srv.logs[idx]
-        let mod_ok: bool = if mod_filter.len() == 0u64 {
-            true
-        } else {
-            let mid_b: [u8] = entry.mod_id
-            eq_bytes(mid_b, mod_filter)
-        }
-        let slow_skip: bool = hide_slow_frame && entry.mod_id == "runtime" && entry.msg.contains("slow_frame")
-        if entry.seq >= since && mod_ok && !slow_skip {
+        if srv.logs[idx].seq >= since && log_entry_matches(srv.logs[idx], mod_filter, hide_slow_frame) {
             if emitted > 0u64 {
                 out.push_byte(',')
             }
-            out.push_str("{\"seq\":")
-            push_dec_u64(mut out, entry.seq)
-            out.push_str(",\"level\":")
-            push_dec_u64(mut out, entry.level.to_u64())
-            out.push_str(",\"mod_id\":")
-            push_json_str(mut out, entry.mod_id, MAX_LOG_STR_BYTES)
-            out.push_str(",\"msg\":")
-            push_json_str(mut out, entry.msg, MAX_LOG_STR_BYTES)
-            out.push_str(",\"trap_msg\":")
-            push_json_str(mut out, entry.trap_msg, MAX_LOG_STR_BYTES)
-            out.push_str(",\"quarantined\":")
-            out.push_str(if entry.quarantined { "true" } else { "false" })
-            out.push_byte('}')
+            push_log_entry_json(mut out, srv.logs[idx])
             emitted += 1u64
         }
         i += 1u64
@@ -4658,7 +4662,7 @@ pub fn dispatch_http_pure(
 
 /// Processes a single complete raw HTTP/1.1 request against `srv`, `frame`, `ui_ctx`, and
 /// `gpu_ctx`. Returns `.Some(response_bytes)` for immediate responses, or `.None` when a
-/// `POST /wait` or `mod_reload` request was parked asynchronously for `client_id`.
+/// `POST /wait`, `stream=1` NDJSON stream, or `mod_reload` request was parked asynchronously for `client_id`.
 pub fn dispatch_http_request(
     mut srv: AgentServer,
     mut frame: wire.HostFrame,
@@ -4865,39 +4869,17 @@ priv fn dispatch_http_core(
     }
     if eq_str_bytes("/logs", path) {
         if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
-        let since_key: [u8] = "since"
-        let since: u64 = match find_query_param_bytes(query, since_key) {
-            .None => 0u64,
-            .Some(sv) => {
-                if sv.len() == 0u64 {
-                    0u64
-                } else {
-                    match parse_u64_ascii(sv) {
-                        .Some(v) => v,
-                        .None => return .Reply(build_json_response(400u16, "{\"error\":\"bad_query\"}")),
-                    }
-                }
-            },
+        match handle_logs_request(mut srv, client_id, query, now_ns) {
+            .Some(b) => return .Reply(move b),
+            .None => return .Parked,
         }
-        let mod_key: [u8] = "mod"
-        let mod_dec: std.bytes.Bytes = match find_query_param_bytes(query, mod_key) {
-            .None => std.bytes.Bytes.new(),
-            .Some(mv) => if mv.len() > 0u64 { url_decode_query(mv) } else { std.bytes.Bytes.new() },
+    }
+    if eq_str_bytes("/dev-events", path) {
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        match handle_dev_events_request(mut srv, client_id, query, now_ns) {
+            .Some(b) => return .Reply(move b),
+            .None => return .Parked,
         }
-        let hide_key: [u8] = "hide_slow_frame"
-        let hide_slow_frame: bool = match find_query_param_bytes(query, hide_key) {
-            .None => false,
-            .Some(hv) => {
-                if hv.len() == 0u64 || eq_str_bytes("0", hv) || eq_str_bytes("false", hv) {
-                    false
-                } else if eq_str_bytes("1", hv) || eq_str_bytes("true", hv) {
-                    true
-                } else {
-                    return .Reply(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
-                }
-            },
-        }
-        return .Reply(build_json_response(200u16, encode_logs_json(srv, since, mod_dec.view_of(), hide_slow_frame)))
     }
     if eq_str_bytes("/events", path) {
         if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
@@ -5100,9 +5082,14 @@ pub fn poll_once(
     if !prepare_poll_tick(mut srv, mut frame, mut ui_ctx) {
         return 0u32
     }
-    if srv.active_wait_count > 0u32 {
+    if srv.active_wait_count > 0u32 || srv.active_stream_count > 0u32 {
         let now_ns: u64 = std.sys.Clock.now()
-        drain_waits(mut srv, frame, ui_ctx, now_ns)
+        if srv.active_wait_count > 0u32 {
+            drain_waits(mut srv, frame, ui_ctx, now_ns)
+        }
+        if srv.active_stream_count > 0u32 {
+            flush_streams(mut srv, now_ns)
+        }
     }
 
     let handled: u32 = 0u32
@@ -5119,6 +5106,9 @@ pub fn poll_once(
             .None => (),
         }
         handled += 1u32
+    }
+    if handled > 0u32 && srv.active_stream_count > 0u32 {
+        flush_streams(mut srv, std.sys.Clock.now())
     }
     handled
 }

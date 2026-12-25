@@ -1,0 +1,1012 @@
+namespace agent
+
+// Lazily allocated, bounded, drop-oldest non-log developer event ring backing
+// `Core.dev_emit` and `GET /dev-events`, plus bounded non-blocking HTTP/1.1
+// chunked NDJSON streaming (`stream=1`) for `GET /logs` and `GET /dev-events`.
+//
+// Keeps `AgentServer` inline growth to 28 bytes (one 24-byte `Vec<DevEventExt>`
+// holding at most 1 element plus one `u32` active stream counter) so idle runs
+// without `--agent` or without dev events allocate 0 bytes and `marrow.dll`
+// stack frames stay well below the `__chkstk` limit.
+
+/// Maximum payload byte length accepted for a single `Core.dev_emit` entry (`16 KiB`).
+pub const DEV_EVENT_MAX_PAYLOAD_BYTES: u64 = 16_384u64
+
+/// Maximum number of entries retained in the drop-oldest dev event ring.
+pub const DEV_EVENT_MAX_ENTRIES: u64 = 1024u64
+
+/// Maximum total payload bytes retained across all entries in the dev event ring (`1 MiB`).
+pub const DEV_EVENT_MAX_BYTES: u64 = 1_048_576u64
+
+/// Maximum UTF-8 byte length kept for a `DevEvent.mod_id`.
+pub const MAX_DEV_EVENT_MOD_ID_BYTES: u64 = 64u64
+
+/// Maximum number of concurrent `stream=1` NDJSON connections (leaves at least 4 of 8 IPC slots free).
+pub const MAX_STREAMS: u64 = 4u64
+
+/// Default `stream=1` lifetime in milliseconds when `timeout_ms` is omitted (`30 s`).
+pub const DEFAULT_STREAM_TIMEOUT_MS: u64 = 30_000u64
+
+/// Maximum allowed `stream=1` lifetime in milliseconds (`10 min`, matching `MAX_WAIT_TIMEOUT_MS`).
+pub const MAX_STREAM_TIMEOUT_MS: u64 = 600_000u64
+
+/// Maximum pending wire bytes buffered per active `stream=1` connection (`64 KiB`, excluding 5-byte EOF chunk).
+pub const STREAM_MAX_OUT_BUF_BYTES: u64 = 65_536u64
+
+/// Grace window in nanoseconds to drain the final `0\r\n\r\n` chunk before force-closing a stalled client.
+priv const STREAM_CLOSE_GRACE_NS: u64 = 250_000_000u64
+
+/// Conservative upper bound on `<hex>\r\n...\r\n` HTTP/1.1 chunk framing bytes.
+priv const STREAM_CHUNK_OVERHEAD: u64 = 20u64
+
+/// Initial slot capacity allocated on the first `DevEventRing` push.
+priv const DEV_EVENT_INIT_CAP: u64 = 16u64
+
+/// One non-log developer event stored in `DevEventRing`.
+pub struct DevEvent {
+    /// 1-based monotonic sequence number assigned when accepted into the ring.
+    pub seq: u64
+    /// Emitting mod identifier (clamped at a UTF-8 boundary to `MAX_DEV_EVENT_MOD_ID_BYTES`).
+    pub mod_id: str
+    /// Caller-supplied `u32` event tag.
+    pub tag: u32
+    /// Monotonic host timestamp in nanoseconds when the event was emitted.
+    pub ts_ns: u64
+    /// Exact raw payload bytes (`0..=DEV_EVENT_MAX_PAYLOAD_BYTES`).
+    pub payload: Vec<u8>
+}
+
+/// Lazily grown, bounded, drop-oldest circular ring buffer of `DevEvent` entries.
+///
+/// Allocates zero heap bytes until the first event is pushed. Evicted entries
+/// release their payload buffers immediately and increment `dropped`.
+pub struct DevEventRing {
+    priv slots: Vec<DevEvent>
+    priv head: u64
+    priv len: u64
+    priv total_bytes: u64
+    priv next_seq: u64
+    priv dropped: u64
+    priv max_entries: u64
+    priv max_bytes: u64
+}
+
+/// Endpoint selected by an active `stream=1` NDJSON connection.
+@derive(Copy, Eq)
+priv enum StreamKind {
+    Logs,
+    DevEvents,
+}
+
+/// State for one parked, non-blocking HTTP/1.1 chunked NDJSON stream.
+priv struct PendingStream {
+    priv active: bool
+    priv client_id: i32
+    priv kind: StreamKind
+    priv cursor: u64
+    priv mod_filter: Vec<u8>
+    priv tag_filter: Option<u32>
+    priv hide_slow_frame: bool
+    priv remaining_limit: Option<u64>
+    priv deadline_ns: u64
+    priv close_deadline_ns: u64
+    priv out_buf: Vec<u8>
+    priv out_off: u64
+    priv eof_queued: bool
+}
+
+/// Lazily allocated (0 or 1 item on `AgentServer`) container for the dev event ring and active streams.
+priv struct DevEventExt {
+    priv ring: DevEventRing
+    priv streams: Vec<PendingStream>
+}
+
+priv fn dev_event_empty() -> DevEvent {
+    DevEvent {
+        seq: 0u64,
+        mod_id: "",
+        tag: 0u32,
+        ts_ns: 0u64,
+        payload: Vec.new<u8>(),
+    }
+}
+
+priv fn pending_stream_empty() -> PendingStream {
+    PendingStream {
+        active: false,
+        client_id: -1i32,
+        kind: .Logs,
+        cursor: 0u64,
+        mod_filter: Vec.new<u8>(),
+        tag_filter: .None,
+        hide_slow_frame: false,
+        remaining_limit: .None,
+        deadline_ns: 0u64,
+        close_deadline_ns: 0u64,
+        out_buf: Vec.new<u8>(),
+        out_off: 0u64,
+        eof_queued: false,
+    }
+}
+
+/// Creates an empty `DevEventRing` with default bounds (`1024` entries, `1 MiB`) and zero heap allocation.
+@budget(max_heap_allocs: 0)
+pub fn DevEventRing.new() -> DevEventRing {
+    DevEventRing {
+        slots: Vec.new<DevEvent>(),
+        head: 0u64,
+        len: 0u64,
+        total_bytes: 0u64,
+        next_seq: 1u64,
+        dropped: 0u64,
+        max_entries: DEV_EVENT_MAX_ENTRIES,
+        max_bytes: DEV_EVENT_MAX_BYTES,
+    }
+}
+
+/// Creates an empty `DevEventRing` with explicit entry and payload-byte caps (zero heap allocation).
+@budget(max_heap_allocs: 0)
+pub fn DevEventRing.with_limits(max_entries: u64, max_bytes: u64) -> DevEventRing {
+    DevEventRing {
+        slots: Vec.new<DevEvent>(),
+        head: 0u64,
+        len: 0u64,
+        total_bytes: 0u64,
+        next_seq: 1u64,
+        dropped: 0u64,
+        max_entries: max_entries,
+        max_bytes: max_bytes,
+    }
+}
+
+/// Returns the number of live entries currently retained in `ring`.
+@budget(max_heap_allocs: 0)
+pub fn dev_event_ring_len(ring: DevEventRing) -> u64 {
+    ring.len
+}
+
+/// Returns the total payload bytes currently retained in `ring`.
+@budget(max_heap_allocs: 0)
+pub fn dev_event_ring_bytes(ring: DevEventRing) -> u64 {
+    ring.total_bytes
+}
+
+/// Returns the total number of oldest entries evicted from `ring`.
+@budget(max_heap_allocs: 0)
+pub fn dev_event_ring_dropped(ring: DevEventRing) -> u64 {
+    ring.dropped
+}
+
+/// Returns the next 1-based monotonic sequence number to be assigned by `ring`.
+@budget(max_heap_allocs: 0)
+pub fn dev_event_ring_next_seq(ring: DevEventRing) -> u64 {
+    ring.next_seq
+}
+
+/// Clears all entries and resets `ring` counters, releasing retained payload buffers.
+pub fn dev_event_ring_clear(mut ring: DevEventRing) {
+    ring.slots = Vec.new<DevEvent>()
+    ring.head = 0u64
+    ring.len = 0u64
+    ring.total_bytes = 0u64
+    ring.next_seq = 1u64
+    ring.dropped = 0u64
+}
+
+priv fn dev_event_ring_grow(mut ring: DevEventRing) {
+    let old_cap: u64 = ring.slots.len()
+    let want: u64 = if old_cap == 0u64 {
+        DEV_EVENT_INIT_CAP
+    } else {
+        std.u64.saturating_add(old_cap, old_cap)
+    }
+    let new_cap: u64 = if want > ring.max_entries { ring.max_entries } else { want }
+    let next: Vec<DevEvent> = Vec.with_capacity<DevEvent>(new_cap)
+    let i: u64 = 0u64
+    while i < ring.len {
+        let idx: u64 = (ring.head + i) % old_cap
+        next.push(std.mem.replace<DevEvent>(mut ring.slots[idx], dev_event_empty()))
+        i += 1u64
+    }
+    while next.len() < new_cap {
+        next.push(dev_event_empty())
+    }
+    ring.slots = move next
+    ring.head = 0u64
+}
+
+/// Appends an owned `(mod_id, tag, ts_ns, payload)` event to `ring`, evicting the oldest
+/// entries as needed to satisfy `max_entries` and `max_bytes`.
+///
+/// Returns `false` with zero allocation when `payload.len() > DEV_EVENT_MAX_PAYLOAD_BYTES`,
+/// `max_entries == 0`, or `payload.len() > max_bytes`.
+pub fn dev_event_ring_push_owned(
+    mut ring: DevEventRing,
+    move mod_id: str,
+    tag: u32,
+    ts_ns: u64,
+    move payload: Vec<u8>,
+) -> bool {
+    let plen: u64 = payload.len()
+    if plen > DEV_EVENT_MAX_PAYLOAD_BYTES || ring.max_entries == 0u64 || plen > ring.max_bytes {
+        return false
+    }
+    while ring.len > 0u64
+        && (ring.len >= ring.max_entries || ring.total_bytes > ring.max_bytes - plen)
+    {
+        let cap: u64 = ring.slots.len()
+        let evicted: DevEvent = std.mem.replace<DevEvent>(mut ring.slots[ring.head], dev_event_empty())
+        let elen: u64 = evicted.payload.len()
+        ring.total_bytes = if ring.total_bytes >= elen { ring.total_bytes - elen } else { 0u64 }
+        ring.head = (ring.head + 1u64) % cap
+        ring.len -= 1u64
+        ring.dropped = std.u64.saturating_add(ring.dropped, 1u64)
+    }
+    if ring.len == ring.slots.len() {
+        dev_event_ring_grow(mut ring)
+    }
+    let clean_id: str = if mod_id.len() > MAX_DEV_EVENT_MOD_ID_BYTES {
+        clamp_utf8_str(mod_id, MAX_DEV_EVENT_MOD_ID_BYTES)
+    } else {
+        move mod_id
+    }
+    let cap: u64 = ring.slots.len()
+    let tail: u64 = (ring.head + ring.len) % cap
+    let seq: u64 = ring.next_seq
+    ring.next_seq = std.u64.saturating_add(ring.next_seq, 1u64)
+    ring.total_bytes += plen
+    ring.slots[tail] = DevEvent {
+        seq: seq,
+        mod_id: move clean_id,
+        tag: tag,
+        ts_ns: ts_ns,
+        payload: move payload,
+    }
+    ring.len += 1u64
+    true
+}
+
+/// Moves all staged entries (and any staged drop count) from `src` into `dst` without
+/// copying payload bytes, leaving `src` empty and keeping `src`'s slot buffer reusable.
+pub fn dev_event_ring_drain_into(mut src: DevEventRing, mut dst: DevEventRing) {
+    if src.dropped > 0u64 {
+        dst.dropped = std.u64.saturating_add(dst.dropped, src.dropped)
+        dst.next_seq = std.u64.saturating_add(dst.next_seq, src.dropped)
+        src.dropped = 0u64
+    }
+    let count: u64 = src.len
+    if count > 0u64 {
+        let cap: u64 = src.slots.len()
+        let i: u64 = 0u64
+        while i < count {
+            let idx: u64 = (src.head + i) % cap
+            let ev: DevEvent = std.mem.replace<DevEvent>(mut src.slots[idx], dev_event_empty())
+            let mid: str = std.mem.replace<str>(mut ev.mod_id, "")
+            let data: Vec<u8> = std.mem.replace<Vec<u8>>(mut ev.payload, Vec.new<u8>())
+            let _ok: bool = dev_event_ring_push_owned(mut dst, move mid, ev.tag, ev.ts_ns, move data)
+            i += 1u64
+        }
+    }
+    src.head = 0u64
+    src.len = 0u64
+    src.total_bytes = 0u64
+    src.next_seq = 1u64
+}
+
+priv fn ensure_dev_ext(mut srv: AgentServer) {
+    if srv.dev_ext.is_empty() {
+        srv.dev_ext.push(DevEventExt {
+            ring: DevEventRing.new(),
+            streams: Vec.new<PendingStream>(),
+        })
+    }
+}
+
+/// Records a non-log developer event on `srv` when the loopback agent server is active.
+///
+/// Immediately returns `false` with zero heap allocation when `!srv.ready` or when
+/// `payload.len() > DEV_EVENT_MAX_PAYLOAD_BYTES`. Never touches `srv.logs`.
+pub fn record_dev_event(
+    mut srv: AgentServer,
+    mod_id: str,
+    tag: u32,
+    ts_ns: u64,
+    payload: [u8],
+) -> bool {
+    let n: u64 = payload.len()
+    if !srv.ready || n > DEV_EVENT_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let copy: Vec<u8> = if n == 0u64 {
+        Vec.new<u8>()
+    } else {
+        let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+        let _: u64 = std.slice.copy_bytes(mut buf.view_of_mut(), payload)
+        move buf
+    }
+    let mid: str = if mod_id.len() > MAX_DEV_EVENT_MOD_ID_BYTES {
+        clamp_utf8_str(mod_id, MAX_DEV_EVENT_MOD_ID_BYTES)
+    } else {
+        mod_id.clone()
+    }
+    ensure_dev_ext(mut srv)
+    dev_event_ring_push_owned(mut srv.dev_ext[0u64].ring, move mid, tag, ts_ns, move copy)
+}
+
+/// Drains staged dev events from `pending` into `srv`'s ring when `srv.ready` is `true`,
+/// or discards `pending` without allocating `srv`'s ring when `srv.ready` is `false`.
+pub fn flush_dev_event_ring(mut srv: AgentServer, mut pending: DevEventRing) {
+    if pending.len == 0u64 && pending.dropped == 0u64 {
+        return
+    }
+    if !srv.ready {
+        dev_event_ring_clear(mut pending)
+        return
+    }
+    ensure_dev_ext(mut srv)
+    dev_event_ring_drain_into(mut pending, mut srv.dev_ext[0u64].ring)
+}
+
+/// Clears all retained dev events on `srv` without disturbing active streams.
+pub fn clear_dev_events(mut srv: AgentServer) {
+    if !srv.dev_ext.is_empty() {
+        dev_event_ring_clear(mut srv.dev_ext[0u64].ring)
+    }
+}
+
+/// Returns the number of live dev events currently retained on `srv` (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn dev_event_count(srv: AgentServer) -> u64 {
+    if srv.dev_ext.is_empty() { 0u64 } else { srv.dev_ext[0u64].ring.len }
+}
+
+/// Returns the total payload bytes currently retained in `srv`'s dev event ring (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn dev_event_bytes(srv: AgentServer) -> u64 {
+    if srv.dev_ext.is_empty() { 0u64 } else { srv.dev_ext[0u64].ring.total_bytes }
+}
+
+/// Returns the total number of evicted dev events on `srv` (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn dev_event_dropped(srv: AgentServer) -> u64 {
+    if srv.dev_ext.is_empty() { 0u64 } else { srv.dev_ext[0u64].ring.dropped }
+}
+
+/// Returns the next 1-based monotonic dev event sequence number on `srv` (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn dev_event_next_seq(srv: AgentServer) -> u64 {
+    if srv.dev_ext.is_empty() { 1u64 } else { srv.dev_ext[0u64].ring.next_seq }
+}
+
+/// Returns `true` when at least one `stream=1` NDJSON connection is currently open.
+@budget(max_heap_allocs: 0)
+pub fn has_active_streams(srv: AgentServer) -> bool {
+    srv.active_stream_count > 0u32
+}
+
+/// Returns the number of currently open `stream=1` NDJSON connections (`0..=MAX_STREAMS`).
+@budget(max_heap_allocs: 0)
+pub fn active_stream_count(srv: AgentServer) -> u32 {
+    srv.active_stream_count
+}
+
+/// Returns `true` when any open `stream=1` connection has buffered bytes to flush,
+/// a queued EOF, or unread entries past its cursor. Zero allocation and `O(MAX_STREAMS)`.
+@budget(max_heap_allocs: 0)
+pub fn streams_have_pending_work(srv: AgentServer) -> bool {
+    if srv.active_stream_count == 0u32 || srv.dev_ext.is_empty() {
+        return false
+    }
+    let dev_next: u64 = srv.dev_ext[0u64].ring.next_seq
+    let log_next: u64 = srv.next_log_seq
+    let n: u64 = srv.dev_ext[0u64].streams.len()
+    let i: u64 = 0u64
+    while i < n {
+        if srv.dev_ext[0u64].streams[i].active {
+            if srv.dev_ext[0u64].streams[i].eof_queued
+                || srv.dev_ext[0u64].streams[i].out_off < srv.dev_ext[0u64].streams[i].out_buf.len()
+            {
+                return true
+            }
+            let head_seq: u64 = match srv.dev_ext[0u64].streams[i].kind {
+                .Logs => log_next,
+                .DevEvents => dev_next,
+            }
+            if srv.dev_ext[0u64].streams[i].cursor < head_seq {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn reset_dev_ext_on_stop(mut srv: AgentServer) {
+    srv.active_stream_count = 0u32
+    if !srv.dev_ext.is_empty() {
+        srv.dev_ext = Vec.new<DevEventExt>()
+    }
+}
+
+priv fn close_all_streams_live(mut srv: AgentServer) needs { sys.SysC } {
+    if srv.active_stream_count == 0u32 || srv.dev_ext.is_empty() {
+        return
+    }
+    let n: u64 = srv.dev_ext[0u64].streams.len()
+    let i: u64 = 0u64
+    while i < n {
+        if srv.dev_ext[0u64].streams[i].active {
+            let cid: i32 = srv.dev_ext[0u64].streams[i].client_id
+            let off: u64 = srv.dev_ext[0u64].streams[i].out_off
+            let blen: u64 = srv.dev_ext[0u64].streams[i].out_buf.len()
+            let eof_q: bool = srv.dev_ext[0u64].streams[i].eof_queued
+            if off >= blen && !eof_q {
+                let _ = sys.SysC.msys_ipc_send_nonblock(cid, "0\r\n\r\n")
+            } else if off < blen {
+                let sent: i32 = sys.SysC.msys_ipc_send_nonblock(
+                    cid,
+                    srv.dev_ext[0u64].streams[i].out_buf.view_of()[off..blen],
+                )
+                if sent > 0i32 && off + sent.to_u64() >= blen && !eof_q {
+                    let _ = sys.SysC.msys_ipc_send_nonblock(cid, "0\r\n\r\n")
+                }
+            }
+            srv.dev_ext[0u64].streams[i].active = false
+        }
+        i += 1u64
+    }
+    srv.active_stream_count = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding & query parsing
+// ---------------------------------------------------------------------------
+
+priv fn dev_event_matches(entry: DevEvent, mod_filter: [u8], tag_filter: Option<u32>) -> bool {
+    if mod_filter.len() > 0u64 {
+        let mid_b: [u8] = entry.mod_id
+        if !eq_bytes(mid_b, mod_filter) {
+            return false
+        }
+    }
+    if tag_filter is .Some(want_tag) {
+        if entry.tag != want_tag {
+            return false
+        }
+    }
+    true
+}
+
+priv fn log_entry_matches(entry: LogEntry, mod_filter: [u8], hide_slow_frame: bool) -> bool {
+    if mod_filter.len() > 0u64 {
+        let mid_b: [u8] = entry.mod_id
+        if !eq_bytes(mid_b, mod_filter) {
+            return false
+        }
+    }
+    if hide_slow_frame && entry.mod_id == "runtime" && entry.msg.contains("slow_frame") {
+        return false
+    }
+    true
+}
+
+priv fn push_dev_event_json(mut out: std.bytes.Bytes, entry: DevEvent) {
+    out.push_str("{\"seq\":")
+    push_dec_u64(mut out, entry.seq)
+    out.push_str(",\"mod_id\":")
+    push_json_str(mut out, entry.mod_id, MAX_DEV_EVENT_MOD_ID_BYTES)
+    out.push_str(",\"tag\":")
+    push_dec_u64(mut out, entry.tag.to_u64())
+    out.push_str(",\"ts_ns\":")
+    push_dec_u64(mut out, entry.ts_ns)
+    out.push_str(",\"len\":")
+    push_dec_u64(mut out, entry.payload.len())
+    out.push_str(",\"data_b64\":\"")
+    if !entry.payload.is_empty() {
+        let b64: str = http.base64_encode(entry.payload.view_of())
+        out.push_str(b64)
+    }
+    out.push_str("\"}")
+}
+
+priv fn encode_dev_events_json(
+    srv: AgentServer,
+    since: u64,
+    mod_filter: [u8],
+    tag_filter: Option<u32>,
+    limit: u64,
+) -> str {
+    if srv.dev_ext.is_empty() {
+        return "{\"next_seq\":1,\"dropped\":0,\"entries\":[]}"
+    }
+    let ring: DevEventRing = srv.dev_ext[0u64].ring
+    let n: u64 = ring.len
+    let cap: u64 = ring.slots.len()
+    let resp_next_seq: u64 = ring.next_seq
+    let est_bytes: u64 = 64u64
+    let matched: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let idx: u64 = (ring.head + i) % cap
+        if ring.slots[idx].seq >= since && dev_event_matches(ring.slots[idx], mod_filter, tag_filter) {
+            if matched == limit {
+                resp_next_seq = ring.slots[idx].seq
+                break
+            }
+            let plen: u64 = ring.slots[idx].payload.len()
+            let b64_len: u64 = ((plen + 2u64) / 3u64) * 4u64
+            est_bytes = std.u64.saturating_add(est_bytes, 128u64 + b64_len)
+            matched += 1u64
+        }
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_bytes)
+    out.push_str("{\"next_seq\":")
+    push_dec_u64(mut out, resp_next_seq)
+    out.push_str(",\"dropped\":")
+    push_dec_u64(mut out, ring.dropped)
+    out.push_str(",\"entries\":[")
+    let emitted: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n && emitted < matched {
+        let idx: u64 = (ring.head + j) % cap
+        if ring.slots[idx].seq >= since && dev_event_matches(ring.slots[idx], mod_filter, tag_filter) {
+            if emitted > 0u64 {
+                out.push_byte(',')
+            }
+            push_dev_event_json(mut out, ring.slots[idx])
+            emitted += 1u64
+        }
+        j += 1u64
+    }
+    out.push_str("]}")
+    finish_utf8(out)
+}
+
+priv fn parse_query_bool(query: [u8], key: [u8]) -> Option<bool> {
+    match find_query_param_bytes(query, key) {
+        .None => .Some(false),
+        .Some(v) => {
+            if v.len() == 0u64 || eq_str_bytes("0", v) || eq_str_bytes("false", v) {
+                .Some(false)
+            } else if eq_str_bytes("1", v) || eq_str_bytes("true", v) {
+                .Some(true)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn parse_query_u64_default(query: [u8], key: [u8], default_val: u64) -> Option<u64> {
+    match find_query_param_bytes(query, key) {
+        .None => .Some(default_val),
+        .Some(v) => {
+            if v.len() == 0u64 {
+                .Some(default_val)
+            } else {
+                parse_u64_ascii(v)
+            }
+        },
+    }
+}
+
+priv fn parse_query_opt_u64(query: [u8], key: [u8], mut out: Option<u64>) -> bool {
+    match find_query_param_bytes(query, key) {
+        .None => {
+            out = .None
+            true
+        },
+        .Some(v) => {
+            if v.len() == 0u64 {
+                out = .None
+                true
+            } else {
+                match parse_u64_ascii(v) {
+                    .Some(n) => {
+                        out = .Some(n)
+                        true
+                    },
+                    .None => false,
+                }
+            }
+        },
+    }
+}
+
+priv fn parse_stream_timeout_ms(query: [u8]) -> Option<u64> {
+    let key: [u8] = "timeout_ms"
+    let .Some(raw) = parse_query_u64_default(query, key, DEFAULT_STREAM_TIMEOUT_MS) else {
+        return .None
+    }
+    .Some(if raw > MAX_STREAM_TIMEOUT_MS { MAX_STREAM_TIMEOUT_MS } else { raw })
+}
+
+priv fn build_ndjson_stream_headers() -> Vec<u8> {
+    let hdr: str = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    std.bytes.of_str(hdr)
+}
+
+priv fn park_stream_or_reply(
+    mut srv: AgentServer,
+    client_id: i32,
+    kind: StreamKind,
+    since: u64,
+    move mod_filter: Vec<u8>,
+    tag_filter: Option<u32>,
+    hide_slow_frame: bool,
+    remaining_limit: Option<u64>,
+    timeout_ms: u64,
+    now_ns: u64,
+) -> Option<std.bytes.Bytes> {
+    if srv.active_stream_count.to_u64() >= MAX_STREAMS {
+        return .Some(build_json_response(503u16, "{\"error\":\"stream_limit_reached\"}"))
+    }
+    let delta_ns: u64 = timeout_ms * 1_000_000u64
+    let deadline_ns: u64 = std.u64.saturating_add(now_ns, delta_ns)
+    let st: PendingStream = PendingStream {
+        active: true,
+        client_id: client_id,
+        kind: kind,
+        cursor: since,
+        mod_filter: move mod_filter,
+        tag_filter: tag_filter,
+        hide_slow_frame: hide_slow_frame,
+        remaining_limit: remaining_limit,
+        deadline_ns: deadline_ns,
+        close_deadline_ns: 0u64,
+        out_buf: build_ndjson_stream_headers(),
+        out_off: 0u64,
+        eof_queued: false,
+    }
+    ensure_dev_ext(mut srv)
+    let i: u64 = 0u64
+    let n: u64 = srv.dev_ext[0u64].streams.len()
+    while i < n {
+        if !srv.dev_ext[0u64].streams[i].active {
+            srv.dev_ext[0u64].streams[i] = move st
+            srv.active_stream_count += 1u32
+            return .None
+        }
+        i += 1u64
+    }
+    if n < MAX_STREAMS {
+        srv.dev_ext[0u64].streams.push(move st)
+        srv.active_stream_count += 1u32
+        return .None
+    }
+    .Some(build_json_response(503u16, "{\"error\":\"stream_limit_reached\"}"))
+}
+
+priv fn handle_logs_request(
+    mut srv: AgentServer,
+    client_id: i32,
+    query: [u8],
+    now_ns: u64,
+) -> Option<std.bytes.Bytes> {
+    let since_key: [u8] = "since"
+    let .Some(since) = parse_query_u64_default(query, since_key, 0u64) else {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+    }
+    let mod_key: [u8] = "mod"
+    let mod_dec: std.bytes.Bytes = match find_query_param_bytes(query, mod_key) {
+        .None => std.bytes.Bytes.new(),
+        .Some(mv) => if mv.len() > 0u64 { url_decode_query(mv) } else { std.bytes.Bytes.new() },
+    }
+    let hide_key: [u8] = "hide_slow_frame"
+    let .Some(hide_slow_frame) = parse_query_bool(query, hide_key) else {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+    }
+    let stream_key: [u8] = "stream"
+    let .Some(stream) = parse_query_bool(query, stream_key) else {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+    }
+    let .Some(timeout_ms) = parse_stream_timeout_ms(query) else {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+    }
+    if stream {
+        return park_stream_or_reply(
+            mut srv,
+            client_id,
+            .Logs,
+            since,
+            std.bytes.Bytes.into_vec(move mod_dec),
+            .None,
+            hide_slow_frame,
+            .None,
+            timeout_ms,
+            now_ns,
+        )
+    }
+    .Some(build_json_response(200u16, encode_logs_json(srv, since, mod_dec.view_of(), hide_slow_frame)))
+}
+
+priv fn handle_dev_events_request(
+    mut srv: AgentServer,
+    client_id: i32,
+    query: [u8],
+    now_ns: u64,
+) -> Option<std.bytes.Bytes> {
+    let since_key: [u8] = "since"
+    let .Some(since) = parse_query_u64_default(query, since_key, 0u64) else {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+    }
+    let mod_key: [u8] = "mod"
+    let mod_dec: std.bytes.Bytes = match find_query_param_bytes(query, mod_key) {
+        .None => std.bytes.Bytes.new(),
+        .Some(mv) => if mv.len() > 0u64 { url_decode_query(mv) } else { std.bytes.Bytes.new() },
+    }
+    let tag_key: [u8] = "tag"
+    let tag_raw: Option<u64> = .None
+    if !parse_query_opt_u64(query, tag_key, mut tag_raw) {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+    }
+    let tag_filter: Option<u32> = match tag_raw {
+        .None => .None,
+        .Some(tv) => {
+            if tv > 0xFFFF_FFFFu64 {
+                return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+            }
+            .Some(tv.to_u32())
+        },
+    }
+    let limit_key: [u8] = "limit"
+    let limit_raw: Option<u64> = .None
+    if !parse_query_opt_u64(query, limit_key, mut limit_raw) {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+    }
+    if limit_raw is .Some(lv) {
+        if lv == 0u64 {
+            return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+        }
+    }
+    let stream_key: [u8] = "stream"
+    let .Some(stream) = parse_query_bool(query, stream_key) else {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+    }
+    let .Some(timeout_ms) = parse_stream_timeout_ms(query) else {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+    }
+    if stream {
+        return park_stream_or_reply(
+            mut srv,
+            client_id,
+            .DevEvents,
+            since,
+            std.bytes.Bytes.into_vec(move mod_dec),
+            tag_filter,
+            false,
+            limit_raw,
+            timeout_ms,
+            now_ns,
+        )
+    }
+    let poll_limit: u64 = match limit_raw {
+        .None => DEV_EVENT_MAX_ENTRIES,
+        .Some(lv) => if lv > DEV_EVENT_MAX_ENTRIES { DEV_EVENT_MAX_ENTRIES } else { lv },
+    }
+    .Some(build_json_response(200u16, encode_dev_events_json(srv, since, mod_dec.view_of(), tag_filter, poll_limit)))
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking chunked NDJSON stream state machine
+// ---------------------------------------------------------------------------
+
+priv fn push_hex_lower_u64(mut out: std.bytes.Bytes, val: u64) {
+    if val == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits: [u8] = "0123456789abcdef"
+    let tmp: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let v: u64 = val
+    while v > 0u64 && n < 16u64 {
+        tmp[n] = digits[v & 15u64]
+        v = v >> 4u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(tmp[n])
+    }
+}
+
+priv fn append_chunk_to_vec(mut dst: Vec<u8>, payload: [u8]) {
+    if payload.len() == 0u64 {
+        return
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dst.len() + payload.len() + STREAM_CHUNK_OVERHEAD)
+    if !dst.is_empty() {
+        b.push_bytes(dst.view_of())
+    }
+    push_hex_lower_u64(mut b, payload.len())
+    b.push_str("\r\n")
+    b.push_bytes(payload)
+    b.push_str("\r\n")
+    dst = std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn append_eof_chunk(mut dst: Vec<u8>) {
+    dst.push('0')
+    dst.push(13u8)
+    dst.push(10u8)
+    dst.push(13u8)
+    dst.push(10u8)
+}
+
+priv fn stream_stage_logs(srv: AgentServer, mut st: PendingStream, max_batch: u64) {
+    let ring_next: u64 = srv.next_log_seq
+    if st.cursor >= ring_next {
+        return
+    }
+    let n: u64 = srv.logs.len()
+    let start: u64 = if n < MAX_LOGS { 0u64 } else { srv.log_head }
+    let batch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    let stopped_early: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let idx: u64 = (start + i) % n
+        let seq: u64 = srv.logs[idx].seq
+        if seq >= st.cursor {
+            if !log_entry_matches(srv.logs[idx], st.mod_filter.view_of(), st.hide_slow_frame) {
+                st.cursor = std.u64.saturating_add(seq, 1u64)
+            } else {
+                line.clear()
+                push_log_entry_json(mut line, srv.logs[idx])
+                line.push_byte(10u8)
+                if batch.len() + line.len() > max_batch && (batch.len() > 0u64 || !st.out_buf.is_empty()) {
+                    stopped_early = true
+                    break
+                }
+                batch.push_bytes(line.view_of())
+                st.cursor = std.u64.saturating_add(seq, 1u64)
+            }
+        }
+        i += 1u64
+    }
+    if !stopped_early && ring_next > st.cursor {
+        st.cursor = ring_next
+    }
+    if batch.len() > 0u64 {
+        append_chunk_to_vec(mut st.out_buf, batch.view_of())
+    }
+}
+
+priv fn stream_stage_dev_events(srv: AgentServer, mut st: PendingStream, max_batch: u64) {
+    if srv.dev_ext.is_empty() {
+        return
+    }
+    let ring: DevEventRing = srv.dev_ext[0u64].ring
+    let ring_next: u64 = ring.next_seq
+    if st.cursor >= ring_next {
+        return
+    }
+    let n: u64 = ring.len
+    let cap: u64 = ring.slots.len()
+    let batch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    let stopped_early: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if st.remaining_limit == .Some(0u64) {
+            stopped_early = true
+            break
+        }
+        let idx: u64 = (ring.head + i) % cap
+        let seq: u64 = ring.slots[idx].seq
+        if seq >= st.cursor {
+            if !dev_event_matches(ring.slots[idx], st.mod_filter.view_of(), st.tag_filter) {
+                st.cursor = std.u64.saturating_add(seq, 1u64)
+            } else {
+                line.clear()
+                push_dev_event_json(mut line, ring.slots[idx])
+                line.push_byte(10u8)
+                if batch.len() + line.len() > max_batch && (batch.len() > 0u64 || !st.out_buf.is_empty()) {
+                    stopped_early = true
+                    break
+                }
+                batch.push_bytes(line.view_of())
+                st.cursor = std.u64.saturating_add(seq, 1u64)
+                if st.remaining_limit is .Some(rem) {
+                    st.remaining_limit = .Some(rem - 1u64)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !stopped_early && ring_next > st.cursor {
+        st.cursor = ring_next
+    }
+    if batch.len() > 0u64 {
+        append_chunk_to_vec(mut st.out_buf, batch.view_of())
+    }
+}
+
+/// Stages newly available NDJSON lines (and the final `0\r\n\r\n` chunk on limit or timeout)
+/// into `st.out_buf` without blocking or exceeding `STREAM_MAX_OUT_BUF_BYTES`.
+priv fn stream_stage_into(srv: AgentServer, mut st: PendingStream, now_ns: u64) {
+    if st.out_off >= st.out_buf.len() && !st.out_buf.is_empty() {
+        st.out_buf.clear()
+        st.out_off = 0u64
+    }
+    if st.eof_queued {
+        return
+    }
+    if st.out_off == 0u64 && st.out_buf.len() + STREAM_CHUNK_OVERHEAD < STREAM_MAX_OUT_BUF_BYTES {
+        let max_batch: u64 = STREAM_MAX_OUT_BUF_BYTES - st.out_buf.len() - STREAM_CHUNK_OVERHEAD
+        match st.kind {
+            .Logs => stream_stage_logs(srv, mut st, max_batch),
+            .DevEvents => stream_stage_dev_events(srv, mut st, max_batch),
+        }
+    }
+    let limit_done: bool = st.remaining_limit == .Some(0u64)
+    let timed_out: bool = now_ns >= st.deadline_ns
+    if limit_done || timed_out {
+        append_eof_chunk(mut st.out_buf)
+        st.eof_queued = true
+        st.close_deadline_ns = std.u64.saturating_add(now_ns, STREAM_CLOSE_GRACE_NS)
+    }
+}
+
+/// Applies the return code of `msys_ipc_send_nonblock` to `st`.
+/// Returns `(keep_active, send_empty_close)`.
+priv fn stream_apply_io(mut st: PendingStream, had_data: bool, rc: i32, now_ns: u64) -> (bool, bool) {
+    if rc < 0i32 {
+        return (false, false)
+    }
+    if had_data && rc > 0i32 {
+        let adv: u64 = rc.to_u64()
+        let rem: u64 = st.out_buf.len() - st.out_off
+        st.out_off += if adv > rem { rem } else { adv }
+        if st.out_off >= st.out_buf.len() {
+            st.out_buf.clear()
+            st.out_off = 0u64
+        }
+    }
+    if st.eof_queued {
+        if st.out_off >= st.out_buf.len() || now_ns >= st.close_deadline_ns {
+            return (false, true)
+        }
+    }
+    (true, false)
+}
+
+/// Advances and non-blockingly flushes all active `stream=1` NDJSON connections on `srv`,
+/// probing idle connections for peer disconnect and closing expired or completed streams.
+///
+/// Never blocks the calling thread and performs zero heap allocations when no stream is active.
+pub fn flush_streams(mut srv: AgentServer, now_ns: u64) needs { sys.SysC } {
+    if srv.active_stream_count == 0u32 || srv.dev_ext.is_empty() {
+        return
+    }
+    let n: u64 = srv.dev_ext[0u64].streams.len()
+    let i: u64 = 0u64
+    while i < n {
+        if srv.dev_ext[0u64].streams[i].active {
+            let st: PendingStream = std.mem.replace<PendingStream>(
+                mut srv.dev_ext[0u64].streams[i],
+                pending_stream_empty(),
+            )
+            stream_stage_into(srv, mut st, now_ns)
+            let cid: i32 = st.client_id
+            let had_data: bool = st.out_off < st.out_buf.len()
+            let rc: i32 = if had_data {
+                sys.SysC.msys_ipc_send_nonblock(cid, st.out_buf.view_of()[st.out_off..st.out_buf.len()])
+            } else {
+                sys.SysC.msys_ipc_send_nonblock(cid, "")
+            }
+            let (keep, need_close): (bool, bool) = stream_apply_io(mut st, had_data, rc, now_ns)
+            if need_close {
+                let _ = sys.SysC.msys_ipc_send_resp(cid, "")
+            }
+            if keep {
+                srv.dev_ext[0u64].streams[i] = move st
+            } else if srv.active_stream_count > 0u32 {
+                srv.active_stream_count -= 1u32
+            }
+        }
+        i += 1u64
+    }
+}

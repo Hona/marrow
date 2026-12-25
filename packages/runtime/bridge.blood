@@ -2688,5 +2688,8 @@ pub fn poll_agent_control(
         }
         handled += 1u32
     }
+    if handled > 0u32 && agent.has_active_streams(core.agent) {
+        agent.flush_streams(mut core.agent, std.sys.Clock.now())
+    }
     handled
 }

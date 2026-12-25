@@ -1737,6 +1737,48 @@ pub fn decode_log_req(src: [u8]) -> Option<(LogLevel, str)> {
     .Some((level, move msg))
 }
 
+/// Encodes the 8-byte little-endian `OP_CORE_DEV_EMIT` header `(tag, payload_len)` into `dst[0..8]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_dev_emit_hdr(mut dst: [u8], tag: u32, payload_len: u32) -> bool {
+    if dst.len() < DEV_EVENT_REQ_HDR_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, tag)
+    wire.put_u32_le(mut dst, 4u64, payload_len)
+    true
+}
+
+/// Decodes the 8-byte little-endian `OP_CORE_DEV_EMIT` header `(tag, payload_len)` from `src[0..8]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_dev_emit_hdr(src: [u8]) -> Option<(u32, u32)> {
+    if src.len() < DEV_EVENT_REQ_HDR_BYTES {
+        return .None
+    }
+    .Some((wire.get_u32_le(src, 0u64), wire.get_u32_le(src, 4u64)))
+}
+
+/// Encodes a complete `OP_CORE_DEV_EMIT` request `(tag, payload_len, payload)` into `dst`
+/// and returns the total encoded byte length, or `0` when `payload` exceeds
+/// `DEV_EVENT_MAX_PAYLOAD_BYTES` or `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_dev_emit_req_into(mut dst: [u8], tag: u32, payload: [u8]) -> u64 {
+    let n: u64 = payload.len()
+    if n > DEV_EVENT_MAX_PAYLOAD_BYTES {
+        return 0u64
+    }
+    let total: u64 = DEV_EVENT_REQ_HDR_BYTES + n
+    if dst.len() < total {
+        return 0u64
+    }
+    if !encode_dev_emit_hdr(mut dst[0u64..DEV_EVENT_REQ_HDR_BYTES], tag, n.to_u32()) {
+        return 0u64
+    }
+    if n > 0u64 {
+        let _: u64 = std.slice.copy_bytes(mut dst[DEV_EVENT_REQ_HDR_BYTES..total], payload)
+    }
+    total
+}
+
 /// Encodes a `(channel, payload)` message request (`Net.send_server` / `Save.save_blob` framing).
 pub fn encode_channel_payload_req(channel: u64, payload: [u8]) -> Vec<u8> {
     let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + payload.len())
@@ -2894,6 +2936,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 st.job_state_handles.insert(slot_key, handle)
             }
             true
+        })
+    }
+    fn dev_emit(tag: u32, payload: [u8]) -> bool {
+        if payload.len() > DEV_EVENT_MAX_PAYLOAD_BYTES {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_dev_emit_locked(mut st, tag, payload)
         })
     }
 

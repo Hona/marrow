@@ -215,6 +215,14 @@ pub shareable extern service SysC {
     /// negative, closed, or stale-generation `client_id`).
     fn msys_ipc_send_resp(client_id: i32, resp: [u8]) -> i32 = "msys_ipc_send_resp"
 
+    /// Writes `data` to generation-tagged `client_id` without blocking and keeps
+    /// the socket open for streaming responses. Returns bytes sent (`> 0`, may be
+    /// partial), `0` if the socket would block, or `-1` on error or disconnect
+    /// (detaching and closing the slot). When `data` is empty, probes peer
+    /// liveness via non-blocking `MSG_PEEK`, returning `0` while open or `-1` on
+    /// EOF or error.
+    fn msys_ipc_send_nonblock(client_id: i32, data: [u8]) -> i32 = "msys_ipc_send_nonblock"
+
     /// Closes all active IPC clients and the listener socket.
     fn msys_ipc_close() = "msys_ipc_close"
 
@@ -901,6 +909,9 @@ test "ipc argument bounds malformed headers and client cap" {
         assert SysC.msys_ipc_send_resp(-1i32, "x") == -1i32
         assert SysC.msys_ipc_send_resp(8i32, "x") == -1i32
         assert SysC.msys_ipc_send_resp(0i32, "x") == -1i32
+        assert SysC.msys_ipc_send_nonblock(-1i32, "x") == -1i32
+        assert SysC.msys_ipc_send_nonblock(8i32, "x") == -1i32
+        assert SysC.msys_ipc_send_nonblock(0i32, "") == -1i32
         assert SysC.msys_http_get_local(0u32, req_ok, mut resp, 20u32) == -1i32
         assert SysC.msys_http_get_local(65536u32, req_ok, mut resp, 20u32) == -1i32
 
@@ -939,6 +950,26 @@ test "ipc argument bounds malformed headers and client cap" {
         let _s = SysC.msys_ipc_send_resp(client_id, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
         // Second send on the now-closed slot fails cleanly.
         assert SysC.msys_ipc_send_resp(client_id, "x") == -1i32
+        assert SysC.msys_ipc_send_nonblock(client_id, "x") == -1i32
+        assert SysC.msys_ipc_send_nonblock(client_id, "") == -1i32
+
+        // Non-blocking liveness probe detects a disconnected peer and detaches its slot.
+        let _m4 = SysC.msys_http_get_local(port.to_u32(), req_ok, mut resp, 25u32)
+        let got4 = SysC.msys_ipc_poll_req(mut cid, mut req_buf)
+        assert got4 > 0i32
+        let cid4: i32 = cid[0].to_i32()
+            | (cid[1].to_i32() << 8i32)
+            | (cid[2].to_i32() << 16i32)
+            | (cid[3].to_i32() << 24i32)
+        let probe_rc: i32 = SysC.msys_ipc_send_nonblock(cid4, "")
+        let tries: u32 = 0u32
+        while probe_rc == 0i32 && tries < 20u32 {
+            let _wait = SysC.msys_http_get_local(port.to_u32(), "", mut resp, 5u32)
+            probe_rc = SysC.msys_ipc_send_nonblock(cid4, "")
+            tries += 1u32
+        }
+        assert probe_rc == -1i32
+        assert SysC.msys_ipc_send_resp(cid4, "") == -1i32
 
         SysC.msys_ipc_close()
         // Closed port returns -2 promptly.

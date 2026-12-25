@@ -1718,6 +1718,16 @@ pub struct SimState {
     pub cursor_grabbed: bool
     /// Recorded log entries emitted via `Host.log`.
     pub logs: Vec<(LogLevel, str)>
+    /// When `true`, `Core.dev_emit` records events into `dev_events` (simulates `--agent`).
+    pub agent_active: bool
+    /// Bounded drop-oldest developer events captured via `Core.dev_emit` while `agent_active` is `true`.
+    pub dev_events: Vec<SimDevEvent>
+    /// Next 1-based monotonic sequence number assigned to a captured `SimDevEvent`.
+    pub next_dev_event_seq: u64
+    /// Total oldest `SimDevEvent` entries evicted by `DEV_EVENT_MAX_ENTRIES` or `DEV_EVENT_MAX_BYTES`.
+    pub dev_events_dropped: u64
+    /// Total payload bytes currently retained in `dev_events`.
+    pub dev_events_bytes: u64
     /// Recorded commands or chat lines submitted via `Host.cmd`.
     pub commands: Vec<str>
     /// Recorded outbound packets sent via `Host.send_*`.
@@ -2574,6 +2584,11 @@ pub fn SimState.new() -> SimState {
         scroll: 0.0f32
         cursor_grabbed: false
         logs: Vec.new<(LogLevel, str)>()
+        agent_active: false
+        dev_events: Vec.new<SimDevEvent>()
+        next_dev_event_seq: 1u64
+        dev_events_dropped: 0u64
+        dev_events_bytes: 0u64
         commands: Vec.new<str>()
         sent: Vec.new<SentPacket>()
         inbox: Vec.new<(u64, u32, Vec<u8>)>()
@@ -2967,6 +2982,76 @@ pub fn sim_set_faults(s: std.sync.Shared<std.sync.Mutex<SimState>>, cfg: SimFaul
 pub fn sim_clear_faults(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         sim_clear_faults_locked(mut st)
+    })
+}
+
+/// One non-log developer event recorded by `SimHost` via `Core.dev_emit`.
+pub struct SimDevEvent {
+    /// 1-based monotonic sequence number assigned when accepted.
+    pub seq: u64
+    /// Caller-supplied event tag.
+    pub tag: u32
+    /// `SimState.monotonic_ns` snapshot when accepted.
+    pub ts_ns: u64
+    /// Exact raw payload bytes (`0..=DEV_EVENT_MAX_PAYLOAD_BYTES`).
+    pub payload: Vec<u8>
+}
+
+/// Records a `Core.dev_emit` event on an already-locked `SimState`.
+/// Returns `false` with zero allocation when `agent_active` is `false` or `payload` exceeds `DEV_EVENT_MAX_PAYLOAD_BYTES`.
+pub fn sim_dev_emit_locked(mut st: SimState, tag: u32, payload: [u8]) -> bool {
+    let n: u64 = payload.len()
+    if !st.agent_active || n > DEV_EVENT_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let evict: u64 = 0u64
+    let cur_len: u64 = st.dev_events.len()
+    while evict < cur_len
+        && (cur_len - evict >= DEV_EVENT_MAX_ENTRIES || st.dev_events_bytes + n > DEV_EVENT_MAX_BYTES)
+    {
+        let plen: u64 = st.dev_events[evict].payload.len()
+        st.dev_events_bytes = if st.dev_events_bytes >= plen { st.dev_events_bytes - plen } else { 0u64 }
+        st.dev_events_dropped = std.u64.saturating_add(st.dev_events_dropped, 1u64)
+        evict += 1u64
+    }
+    if evict > 0u64 {
+        let keep: u64 = cur_len - evict
+        let next: Vec<SimDevEvent> = Vec.with_capacity<SimDevEvent>(keep + 1u64)
+        let i: u64 = evict
+        while i < cur_len {
+            let empty_ev: SimDevEvent = SimDevEvent { seq: 0u64, tag: 0u32, ts_ns: 0u64, payload: Vec.new<u8>() }
+            next.push(std.mem.replace<SimDevEvent>(mut st.dev_events[i], move empty_ev))
+            i += 1u64
+        }
+        st.dev_events = move next
+    }
+    let copy: Vec<u8> = if n == 0u64 {
+        Vec.new<u8>()
+    } else {
+        let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+        let _: u64 = std.slice.copy_bytes(mut buf.view_of_mut(), payload)
+        move buf
+    }
+    let seq: u64 = st.next_dev_event_seq
+    st.next_dev_event_seq = std.u64.saturating_add(st.next_dev_event_seq, 1u64)
+    st.dev_events_bytes += n
+    st.dev_events.push(SimDevEvent { seq, tag, ts_ns: st.monotonic_ns, payload: move copy })
+    true
+}
+
+/// Enables or disables simulated `--agent` control-server capture for `Core.dev_emit` on `s`.
+pub fn sim_set_agent_active(s: std.sync.Shared<std.sync.Mutex<SimState>>, active: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.agent_active = active
+    })
+}
+
+/// Drains and returns all captured `SimDevEvent` entries from `s` in oldest-to-newest order.
+/// Preserves `next_dev_event_seq` and `dev_events_dropped`.
+pub fn sim_take_dev_events(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimDevEvent> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimDevEvent>>(s, |mut st: SimState| -> Vec<SimDevEvent> {
+        st.dev_events_bytes = 0u64
+        std.mem.replace<Vec<SimDevEvent>>(mut st.dev_events, Vec.new<SimDevEvent>())
     })
 }
 

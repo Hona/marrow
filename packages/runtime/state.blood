@@ -882,6 +882,10 @@ pub struct HostBridge {
     pub mods: Vec<ModMeta>
     /// Queued log entries flushed into `AgentServer` after each hook.
     pub pending_logs: Vec<PendingLog>
+    /// Mirror of `RuntimeCore.agent.ready` so `OP_CORE_DEV_EMIT` gates without taking `SLOT_CORE`.
+    pub agent_ready: bool
+    /// Lazily allocated (0 or 1 item) bounded staging ring for `Core.dev_emit`, flushed into `AgentServer`.
+    pub pending_dev_events: Vec<agent.DevEventRing>
     /// Queued mod enable/disable toggles `(slot, enabled)`.
     pub pending_toggles: Vec<(u32, bool)>
     /// Slots whose module a mod asked to start again from its current file.
@@ -1984,6 +1988,8 @@ pub fn HostBridge.new() -> HostBridge {
         shader_cfg_dirty: false,
         mods: default_mod_metas(),
         pending_logs: Vec.new<PendingLog>(),
+        agent_ready: false,
+        pending_dev_events: Vec.new<agent.DevEventRing>(),
         pending_toggles: Vec.new<(u32, bool)>(),
         pending_reloads: Vec.new<u32>(),
         sim: marrow.SimState.new(),
