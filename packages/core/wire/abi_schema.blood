@@ -2088,7 +2088,7 @@ priv fn as_build_cmds() -> Vec<AbiCmdSpec> {
     as_push_c(mut c, 32u16, "CMD_PLAY_SOUND_OGG", 32u16, .Client, ABI_CAP_ASSETS, .SimOnly, "v2 (32 B): asset_hash:u64, voice_id:u64, x:f32, y:f32, z:f32, vol_q8:u16, pitch_q8:u16; flags SOUND_*.")
     as_push_c(mut c, 33u16, "CMD_WORLD_MIRROR_SYNC", 24u16, .Server, ABI_CAP_WORLD_READ, .SimOnly, "v2 header (24 B + optional packed sections): dim:i32, cx:i32, cz:i32, section_mask:u32, gen:u64.")
     as_push_c(mut c, 34u16, "CMD_COMPONENT_INTERN", 16u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "v2 header (16 B + component bytes): meta_id:u32, codec_flags:u32, blob_hash:u64.")
-    as_push_c(mut c, 35u16, "CMD_PORT_MIRROR_SYNC", 24u16, .Server, ABI_CAP_MACHINE, .Wired, "v2 header (24 B + slot_count * 24 B): dim:i32, face:u8, kind:u8, slot_count:u16, pos64:u64, gen:u64.")
+    as_push_c(mut c, 35u16, "CMD_PORT_MIRROR_SYNC", 24u16, .Server, ABI_CAP_MACHINE, .Wired, "v2 header (24 B + slot_count * 40 B): dim:i32, face:u8, kind:u8, slot_count:u16, pos64:u64, gen:u64.")
     as_push_c(mut c, 0xFFFFu16, "CMD_WRAP", 0u16, .Shared, ABI_CAP_NONE, .Wired, "0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0.")
     c
 }

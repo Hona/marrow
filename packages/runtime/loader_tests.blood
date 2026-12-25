@@ -1823,9 +1823,9 @@ test "storage_transfer_emits_resolved_utf8_item_id_and_warns_when_unresolved" {
             // 3. Insert resolved via MCNT item_at(def_id) ("demo:ruby").
             let r3: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 5i32, 64i32, -3i32, world_mirror.FACE_UP, k_ruby_meta, 3i64, false)
             assert r3.moved == 3i64 && r3.remaining == 0i64
-            // 4. Insert with unresolved key emits 40-byte payload (id_len=0) + diag warning.
+            // 4. Insert with unresolved key fails closed (moved=0, no command) + diag warning.
             let r4: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 5i32, 64i32, -3i32, world_mirror.FACE_UP, k_unknown, 5i64, false)
-            assert r4.moved == 5i64 && r4.remaining == 0i64
+            assert r4.moved == 0i64 && r4.remaining == 5i64
         }
 
         let buf: [u8; 256] = [0u8; 256]
@@ -1851,10 +1851,7 @@ test "storage_transfer_emits_resolved_utf8_item_id_and_warns_when_unresolved" {
         assert wire.get_i64_le(buf, 24u64) == 3i64
         assert bytes_to_str(buf[40u64..49u64]) == "demo:ruby"
 
-        let .Some((op4, _f4, n4)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
-        assert op4 == wire.CMD_STORAGE_TRANSFER && n4 == 40u32
-        assert wire.get_u16_le(buf, 18u64) == 0u16
-        assert wire.get_i64_le(buf, 24u64) == 5i64
+        assert dual_ring_cmd_pop(sc, mut buf).is_none()
 
         let dn: i64 = dual_ring_pop(dg, mut buf)
         assert dn >= 8i64

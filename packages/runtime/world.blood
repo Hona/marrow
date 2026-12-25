@@ -1843,12 +1843,7 @@ priv fn rtw_sync_vcat_item_names(mut b: HostBridge) {
                 if vmax > 0u8 {
                     rt_record_known_item_max_stack(mut b, id_hash, 0u32, vmax.to_i32())
                 }
-                let id28: u32 = rtw_fold_resource_id28(id_hash)
-                if b.item_hash_by_id28.lookup(id28).is_none()
-                    && b.item_hash_by_id28.len() < RT_MAX_KNOWN_ITEM_MAX_STACK
-                {
-                    b.item_hash_by_id28.insert(id28, id_hash)
-                }
+                rtw_record_item_id28(mut b, rtw_fold_resource_id28(id_hash), id_hash)
             }
         }
         pos = str_start + id_len + name_len + tab_len
@@ -2098,6 +2093,153 @@ priv fn rtw_lookup_mcnt_hash_all(b: HostBridge, kind: resource.ResourceKind, id_
     .None
 }
 
+priv fn rtw_mcnt_has_item_hash_in(raw: [u8], id_hash: u64) -> bool {
+    if raw.len() == 0u64 || id_hash == 0u64 {
+        return false
+    }
+    content.find_item(raw, id_hash).is_some() || content.find_block(raw, id_hash).is_some()
+}
+
+priv fn rtw_mcnt_has_item_hash_all(b: HostBridge, id_hash: u64) -> bool {
+    if rtw_mcnt_has_item_hash_in(b.sim.content_pack.view_of(), id_hash) {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < b.extra_content_packs.len() {
+        if rtw_mcnt_has_item_hash_in(b.extra_content_packs[i].view_of(), id_hash) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Records `id28 -> id_hash` in `b.item_hash_by_id28`, writing sentinel `0u64` whenever
+// two distinct canonical `id_hash` values fold to the same `id28` so lookups fail closed.
+priv fn rtw_record_item_id28(mut b: HostBridge, id28: u32, id_hash: u64) {
+    if id28 == 0u32 || id_hash == 0u64 {
+        return
+    }
+    match b.item_hash_by_id28.lookup(id28) {
+        .Some(prev) => {
+            if prev != 0u64 && prev != id_hash {
+                b.item_hash_by_id28.insert(id28, 0u64)
+            }
+        },
+        .None => {
+            if b.item_hash_by_id28.len() < RT_MAX_KNOWN_ITEM_MAX_STACK {
+                b.item_hash_by_id28.insert(id28, id_hash)
+            }
+        },
+    }
+}
+
+// Accumulates all MCNT entries in `raw` folding to `id28` into `found`. Returns `true`
+// if a distinct `id_hash` collides with `found`. Repeating the exact same `id_hash`
+// (such as a block-item present in both `TBL_ITEM` and `TBL_BLOCK`) is not a collision.
+priv fn rtw_mcnt_table_hash_by_id28(raw: [u8], is_block: bool, id28: u32, mut found: u64) -> bool {
+    if raw.len() == 0u64 || id28 == 0u32 {
+        return false
+    }
+    let tbl: u64 = if is_block { content.TBL_BLOCK } else { content.TBL_ITEM }
+    let n: u32 = content.count_of(raw, tbl)
+    let i: u32 = 0u32
+    while i < n {
+        let h: u64 = if is_block {
+            match content.block_at(raw, i) {
+                .Some(d) => d.id_hash,
+                .None => 0u64,
+            }
+        } else {
+            match content.item_at(raw, i) {
+                .Some(d) => d.id_hash,
+                .None => 0u64,
+            }
+        }
+        if h != 0u64 && rtw_fold_resource_id28(h) == id28 {
+            if found == 0u64 {
+                found = h
+            } else if found != h {
+                return true
+            }
+        }
+        i += 1u32
+    }
+    false
+}
+
+// Scans all mounted MCNT `TBL_ITEM` and `TBL_BLOCK` tables for `id28`, seeded with
+// `seed_hash` (such as a VCAT match, or `0` when absent). Returns `(hash, collided)`.
+priv fn rtw_mcnt_item_hash_by_id28_all(b: HostBridge, id28: u32, seed_hash: u64) -> (u64, bool) {
+    if id28 == 0u32 {
+        return (0u64, false)
+    }
+    let found: u64 = seed_hash
+    let pass: u8 = 0u8
+    while pass < 2u8 {
+        let is_block: bool = pass == 1u8
+        if rtw_mcnt_table_hash_by_id28(b.sim.content_pack.view_of(), is_block, id28, mut found) {
+            return (0u64, true)
+        }
+        let i: u64 = 0u64
+        while i < b.extra_content_packs.len() {
+            if rtw_mcnt_table_hash_by_id28(b.extra_content_packs[i].view_of(), is_block, id28, mut found) {
+                return (0u64, true)
+            }
+            i += 1u64
+        }
+        pass += 1u8
+    }
+    (found, false)
+}
+
+// Resolves a folded 28-bit item ResourceKey ID across VCAT and all mounted MCNT item
+// and block tables, failing closed (`.None`, caching sentinel `0u64`) whenever two
+// distinct canonical `id_hash` values share `id28` (VCAT-vs-VCAT, MCNT-vs-MCNT, or
+// VCAT-vs-MCNT). Callers must check 0-based `def_id` mappings first.
+priv fn rtw_resolve_item_hash_by_id28(mut b: HostBridge, id28: u32) -> Option<u64> needs { sys.SysC } {
+    if id28 == 0u32 {
+        return .None
+    }
+    // Sync MCNT before VCAT so a pack reload clearing `item_hash_by_id28` immediately re-hydrates VCAT.
+    sync_bridge_content_pack(mut b)
+    rtw_sync_vcat_item_names(mut b)
+    let seed: u64 = 0u64
+    let had_entry: bool = false
+    match b.item_hash_by_id28.lookup(id28) {
+        .Some(vh) => {
+            if vh == 0u64 {
+                return .None
+            }
+            had_entry = true
+            let live_vcat: bool = match b.item_id_names.lookup(vh) {
+                .Some(s) => s.len() > 0u64,
+                .None => false,
+            }
+            if live_vcat || rtw_mcnt_has_item_hash_all(b, vh) {
+                seed = vh
+            }
+        },
+        .None => {},
+    }
+    let (mh, collided): (u64, bool) = rtw_mcnt_item_hash_by_id28_all(b, id28, seed)
+    if collided {
+        if had_entry || b.item_hash_by_id28.len() < RT_MAX_KNOWN_ITEM_MAX_STACK {
+            b.item_hash_by_id28.insert(id28, 0u64)
+        }
+        return .None
+    }
+    if mh != 0u64 {
+        if (!had_entry || mh != seed)
+            && (had_entry || b.item_hash_by_id28.len() < RT_MAX_KNOWN_ITEM_MAX_STACK)
+        {
+            b.item_hash_by_id28.insert(id28, mh)
+        }
+        return .Some(mh)
+    }
+    .None
+}
+
 priv fn rtw_resolve_storage_id_name(
     mut b: HostBridge,
     key: resource.ResourceKey,
@@ -2142,38 +2284,45 @@ priv fn rtw_resolve_storage_id_name(
     let def_id: u32 = resource.key_id(key)
     if tbl != 255u8 {
         if b.sim.canonical_hashes.lookup(rtw_def_hash_key(tbl, def_id)) is .Some(canon_hash) {
-            if b.item_id_names.lookup(canon_hash) is .Some(s) {
-                if s.len() > 0u64 {
-                    return .Some(s)
-                }
-            }
-            if rtw_lookup_mcnt_hash_all(b, kind, canon_hash) is .Some(s) {
-                return .Some(s)
-            }
-        }
-        if b.extra_content_packs.len() > 0u64 {
-            if rt_bridge_canonical_hash(b, tbl, def_id) is .Some(canon_hash) {
+            if canon_hash != 0u64 {
                 if b.item_id_names.lookup(canon_hash) is .Some(s) {
                     if s.len() > 0u64 {
                         return .Some(s)
                     }
                 }
-                if rtw_lookup_mcnt_hash_all(b, kind, canon_hash) is .Some(ms) {
-                    return .Some(ms)
+                return rtw_lookup_mcnt_hash_all(b, kind, canon_hash)
+            }
+        }
+        if b.extra_content_packs.len() > 0u64 || b.def_id_append_mode {
+            if rt_bridge_canonical_hash(b, tbl, def_id) is .Some(canon_hash) {
+                if canon_hash != 0u64 {
+                    if b.item_id_names.lookup(canon_hash) is .Some(s) {
+                        if s.len() > 0u64 {
+                            return .Some(s)
+                        }
+                    }
+                    return rtw_lookup_mcnt_hash_all(b, kind, canon_hash)
                 }
             }
         } else if rtw_mcnt_name_by_def_id(b.sim.content_pack.view_of(), kind, def_id) is .Some(ms) {
             return .Some(ms)
+        } else if rt_bridge_canonical_hash(b, tbl, def_id) is .Some(canon_hash) {
+            if canon_hash != 0u64 {
+                return .None
+            }
         }
     } else if rtw_mcnt_name_by_def_id(b.sim.content_pack.view_of(), kind, def_id) is .Some(ms) {
         return .Some(ms)
     }
     if kind == .Item && def_id != 0u32 {
-        if b.item_hash_by_id28.lookup(def_id) is .Some(vh) {
+        if rtw_resolve_item_hash_by_id28(mut b, def_id) is .Some(vh) {
             if b.item_id_names.lookup(vh) is .Some(s) {
                 if s.len() > 0u64 {
                     return .Some(s)
                 }
+            }
+            if rtw_lookup_mcnt_hash_all(b, .Item, vh) is .Some(ms) {
+                return .Some(ms)
             }
         }
     }
@@ -2202,6 +2351,97 @@ priv fn rtw_write_storage_transfer_hdr(
     wire.put_u32_le(mut out, 20u64, meta_id)
     wire.put_i64_le(mut out, 24u64, signed_moved)
     wire.put_u64_le(mut out, 32u64, player_entity_id)
+}
+
+// Plans (`commit = false`) or applies (`commit = true`) a mirrored vanilla port transfer.
+// Two-pass insert visits non-empty slots (pass 0) then empty slots (pass 1), matching
+// `ContainerTransfer.applyDelta`, so no slot is visited twice and planning matches commit.
+priv fn rtw_step_storage_transfer_slots(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    eff_face: u8,
+    sc: u32,
+    pkind: u8,
+    slot_hash: u64,
+    meta_id: u32,
+    is_insert: bool,
+    want_abs: i64,
+    item_max_opt: Option<i32>,
+    commit: bool,
+) -> i64 {
+    let moved_abs: i64 = 0i64
+    if is_insert {
+        let pass: u32 = 0u32
+        while pass < 2u32 && moved_abs < want_abs {
+            let si: u32 = 0u32
+            while si < sc && moved_abs < want_abs {
+                let su16: u16 = si.to_u16()
+                if world_mirror.get_port_slot(b.world_mirror.ports, dim, x, y, z, eff_face, su16) is .Some(desc) {
+                    let pass_ok: bool = if pass == 0u32 { desc.amount > 0i64 } else { desc.amount == 0i64 }
+                    let eff_cap: i64 = match item_max_opt {
+                        .Some(ms) => if ms.to_i64() < desc.capacity { ms.to_i64() } else { desc.capacity },
+                        .None => desc.capacity,
+                    }
+                    if pass_ok
+                        && world_mirror.port_can_insert(b.world_mirror.ports, dim, x, y, z, eff_face, su16, pkind, slot_hash, meta_id)
+                        && eff_cap > desc.amount
+                    {
+                        let left: i64 = want_abs - moved_abs
+                        let room: i64 = eff_cap - desc.amount
+                        let take: i64 = if left < room { left } else { room }
+                        if commit && take > 0i64 {
+                            if b.sim_cmd_mode == SIM_CMD_FORECAST {
+                                rt_sim_sink_record_port_slot_undo(b.sim_sink_handle, dim, x, y, z, eff_face, su16, desc)
+                            }
+                            let next_d: world_mirror.PortSlotDesc = desc
+                            next_d.kind = pkind
+                            next_d.resource_hash = slot_hash
+                            next_d.meta_id = meta_id
+                            next_d.amount = desc.amount + take
+                            let _ok: bool = world_mirror.set_port_slot(mut b.world_mirror.ports, dim, x, y, z, eff_face, su16, next_d)
+                        }
+                        moved_abs += take
+                    }
+                }
+                si += 1u32
+            }
+            pass += 1u32
+        }
+    } else {
+        let si: u32 = 0u32
+        while si < sc && moved_abs < want_abs {
+            let su16: u16 = si.to_u16()
+            if world_mirror.get_port_slot(b.world_mirror.ports, dim, x, y, z, eff_face, su16) is .Some(desc) {
+                if world_mirror.port_can_extract(b.world_mirror.ports, dim, x, y, z, eff_face, su16)
+                    && desc.kind == pkind
+                    && desc.resource_hash == slot_hash
+                    && desc.meta_id == meta_id
+                    && desc.amount > 0i64
+                {
+                    let left: i64 = want_abs - moved_abs
+                    let take: i64 = if left < desc.amount { left } else { desc.amount }
+                    if commit && take > 0i64 {
+                        if b.sim_cmd_mode == SIM_CMD_FORECAST {
+                            rt_sim_sink_record_port_slot_undo(b.sim_sink_handle, dim, x, y, z, eff_face, su16, desc)
+                        }
+                        let next_d: world_mirror.PortSlotDesc = desc
+                        next_d.amount = desc.amount - take
+                        if next_d.amount == 0i64 {
+                            next_d.resource_hash = 0u64
+                            next_d.meta_id = 0u32
+                        }
+                        let _ok: bool = world_mirror.set_port_slot(mut b.world_mirror.ports, dim, x, y, z, eff_face, su16, next_d)
+                    }
+                    moved_abs += take
+                }
+            }
+            si += 1u32
+        }
+    }
+    moved_abs
 }
 
 priv fn rtw_storage_transfer(
@@ -2287,7 +2527,7 @@ priv fn rtw_storage_transfer(
                 _ => 255u8,
             }
             let kid: u32 = resource.key_id(key)
-            let from_vcat_id28: bool = false
+            let from_id28: bool = false
             if tbl != 255u8 {
                 sync_bridge_content_pack(mut b)
                 if rtw_resolve_canon_hash(b, tbl, kid) is .Some(ch) {
@@ -2297,106 +2537,37 @@ priv fn rtw_storage_transfer(
                 }
             }
             if canon_hash == 0u64 && kind == .Item && kid != 0u32 {
-                rtw_sync_vcat_item_names(mut b)
-                if b.item_hash_by_id28.lookup(kid) is .Some(vh) {
+                if rtw_resolve_item_hash_by_id28(mut b, kid) is .Some(vh) {
                     if vh != 0u64 {
                         canon_hash = vh
-                        from_vcat_id28 = true
+                        from_id28 = true
                     }
                 }
             }
             if canon_hash != 0u64
                 && !rtw_port_has_hash(b.world_mirror.ports, dim, x, y, z, eff_face, key.bits)
-                && (rtw_port_has_hash(b.world_mirror.ports, dim, x, y, z, eff_face, canon_hash) || from_vcat_id28)
+                && (rtw_port_has_hash(b.world_mirror.ports, dim, x, y, z, eff_face, canon_hash) || from_id28)
             {
                 slot_hash = canon_hash
             }
         }
-        let moved_abs: i64 = 0i64
+        let is_insert: bool = signed_delta > 0i64
         let want_abs: i64 = rt_clamp_i64_abs_pos(signed_delta)
-        if signed_delta > 0i64 {
-            let item_max_opt: Option<i32> = if pkind == world_mirror.PORT_KIND_ITEM {
-                let mh: u64 = if canon_hash != 0u64 { canon_hash } else { slot_hash }
-                rtw_resolve_storage_item_max_stack(mut b, mh, meta_id)
-            } else {
-                .None
-            }
-            // Two-pass insert matching ContainerTransfer.applyDelta: merge into matching non-empty
-            // stacks first, then fill empty slots.
-            let pass: u32 = 0u32
-            while pass < 2u32 && moved_abs < want_abs {
-                let si: u32 = 0u32
-                while si < sc && moved_abs < want_abs {
-                    let su16: u16 = si.to_u16()
-                    if world_mirror.get_port_slot(b.world_mirror.ports, dim, x, y, z, eff_face, su16) is .Some(desc) {
-                        let pass_ok: bool = if pass == 0u32 { desc.amount > 0i64 } else { desc.amount == 0i64 }
-                        let eff_cap: i64 = match item_max_opt {
-                            .Some(ms) => if ms.to_i64() < desc.capacity { ms.to_i64() } else { desc.capacity },
-                            .None => desc.capacity,
-                        }
-                        if pass_ok
-                            && world_mirror.port_can_insert(b.world_mirror.ports, dim, x, y, z, eff_face, su16, pkind, slot_hash, meta_id)
-                            && eff_cap > desc.amount
-                        {
-                            let left: i64 = want_abs - moved_abs
-                            let room: i64 = eff_cap - desc.amount
-                            let take: i64 = if left < room { left } else { room }
-                            if !simulate && take > 0i64 {
-                                if b.sim_cmd_mode == SIM_CMD_FORECAST {
-                                    rt_sim_sink_record_port_slot_undo(b.sim_sink_handle, dim, x, y, z, eff_face, su16, desc)
-                                }
-                                let next_d: world_mirror.PortSlotDesc = desc
-                                next_d.kind = pkind
-                                next_d.resource_hash = slot_hash
-                                next_d.meta_id = meta_id
-                                next_d.amount = desc.amount + take
-                                let _ok: bool = world_mirror.set_port_slot(mut b.world_mirror.ports, dim, x, y, z, eff_face, su16, next_d)
-                            }
-                            moved_abs += take
-                        }
-                    }
-                    si += 1u32
-                }
-                pass += 1u32
-            }
+        let item_max_opt: Option<i32> = if is_insert && pkind == world_mirror.PORT_KIND_ITEM {
+            let mh: u64 = if canon_hash != 0u64 { canon_hash } else { slot_hash }
+            rtw_resolve_storage_item_max_stack(mut b, mh, meta_id)
         } else {
-            let si: u32 = 0u32
-            while si < sc && moved_abs < want_abs {
-                let su16: u16 = si.to_u16()
-                if world_mirror.get_port_slot(b.world_mirror.ports, dim, x, y, z, eff_face, su16) is .Some(desc) {
-                    if world_mirror.port_can_extract(b.world_mirror.ports, dim, x, y, z, eff_face, su16)
-                        && desc.kind == pkind
-                        && desc.resource_hash == slot_hash
-                        && desc.meta_id == meta_id
-                        && desc.amount > 0i64
-                    {
-                        let left: i64 = want_abs - moved_abs
-                        let take: i64 = if left < desc.amount { left } else { desc.amount }
-                        if !simulate && take > 0i64 {
-                            if b.sim_cmd_mode == SIM_CMD_FORECAST {
-                                rt_sim_sink_record_port_slot_undo(b.sim_sink_handle, dim, x, y, z, eff_face, su16, desc)
-                            }
-                            let next_d: world_mirror.PortSlotDesc = desc
-                            next_d.amount = desc.amount - take
-                            if next_d.amount == 0i64 {
-                                next_d.resource_hash = 0u64
-                                next_d.meta_id = 0u32
-                            }
-                            let _ok: bool = world_mirror.set_port_slot(mut b.world_mirror.ports, dim, x, y, z, eff_face, su16, next_d)
-                        }
-                        moved_abs += take
-                    }
-                }
-                si += 1u32
-            }
+            .None
         }
-        let signed_moved: i64 = if signed_delta > 0i64 { moved_abs } else { -moved_abs }
-        if !simulate && signed_moved != 0i64 && b.sim_cmd_mode != SIM_CMD_LIVE {
-            if b.sim_cmd_mode == SIM_CMD_FORECAST || !rt_bridge_has_cmd_ring(b) {
-                rt_sim_sink_note_storage_mutation(b.sim_sink_handle, b.sim_cmd_mode == SIM_CMD_FORECAST)
-            }
-        }
-        if !simulate && signed_moved != 0i64 && b.sim_cmd_mode != SIM_CMD_FORECAST && rt_bridge_has_cmd_ring(b) {
+        let needs_cmd: bool = b.sim_cmd_mode != SIM_CMD_FORECAST && rt_bridge_has_cmd_ring(b)
+        // When a command ring is attached, plan first and only mutate `world_mirror.ports`
+        // after the resource ID resolves and `CMD_STORAGE_TRANSFER` is accepted by the ring/sink.
+        let moved_abs: i64 = rtw_step_storage_transfer_slots(
+            mut b, dim, x, y, z, eff_face, sc, pkind, slot_hash, meta_id,
+            is_insert, want_abs, item_max_opt, !simulate && !needs_cmd,
+        )
+        let signed_moved: i64 = if is_insert { moved_abs } else { -moved_abs }
+        if signed_moved != 0i64 && needs_cmd {
             let resolved_name: str = rtw_resolve_storage_id_name(mut b, key, kind, is_raw_hash) ?? ""
             let id_raw: [u8] = resolved_name
             let max_id_len: u64 = wire.CMD_MAX_PAYLOAD_BYTES - 40u64
@@ -2406,42 +2577,56 @@ priv fn rtw_storage_transfer(
                 0u64
             }
             if id_len == 0u64 && rtw_kind_needs_storage_id(kind) {
-                let msg: str = "CMD_STORAGE_TRANSFER unresolved resource id for key=${key.bits} at (${dim},${x},${y},${z}) face=${eff_face} delta=${signed_moved}"
-                let slot_i16: i16 = if b.active_mod_slot != NO_ACTIVE_MOD_SLOT && b.active_mod_slot < 32768u32 {
-                    b.active_mod_slot.to_i32().to_i16()
+                if !simulate {
+                    let msg: str = "CMD_STORAGE_TRANSFER unresolved resource id for key=${key.bits} at (${dim},${x},${y},${z}) face=${eff_face} delta=${signed_moved}"
+                    let slot_i16: i16 = if b.active_mod_slot != NO_ACTIVE_MOD_SLOT && b.active_mod_slot < 32768u32 {
+                        b.active_mod_slot.to_i32().to_i16()
+                    } else {
+                        DIAG_NO_MOD_SLOT
+                    }
+                    let _d: bool = dual_ring_diag_push(
+                        b.diag_ring_addr,
+                        DIAG_SEV_WARN,
+                        slot_i16,
+                        "RT_STORAGE_ID_UNRESOLVED",
+                        msg,
+                    )
+                    b.pending_logs.push(PendingLog {
+                        level: DIAG_SEV_WARN,
+                        mod_id: b.active_mod_id.clone(),
+                        msg: msg,
+                        diag_emitted: true,
+                    })
+                }
+                return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            if !simulate {
+                let pushed: bool = if id_len <= 216u64 {
+                    let payload: [u8; 256] = [0u8; 256]
+                    rtw_write_storage_transfer_hdr(mut payload, dim, x, y, z, eff_face, id_len.to_u16(), meta_id, signed_moved, b.local_player_entity_id)
+                    if id_len > 0u64 {
+                        let _: u64 = rt_copy_bytes_into(id_raw[0u64..id_len], mut payload[40u64..40u64 + id_len])
+                    }
+                    rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload[0u64..40u64 + id_len])
                 } else {
-                    DIAG_NO_MOD_SLOT
+                    let hdr: [u8; 40] = [0u8; 40]
+                    rtw_write_storage_transfer_hdr(mut hdr, dim, x, y, z, eff_face, id_len.to_u16(), meta_id, signed_moved, b.local_player_entity_id)
+                    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(40u64 + id_len)
+                    w.push_bytes(hdr)
+                    w.push_bytes(id_raw[0u64..id_len])
+                    let payload: Vec<u8> = w.into_vec()
+                    rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload.view_of())
                 }
-                let _d: bool = dual_ring_diag_push(
-                    b.diag_ring_addr,
-                    DIAG_SEV_WARN,
-                    slot_i16,
-                    "RT_STORAGE_ID_UNRESOLVED",
-                    msg,
+                if !pushed {
+                    return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: false }
+                }
+                let _applied: i64 = rtw_step_storage_transfer_slots(
+                    mut b, dim, x, y, z, eff_face, sc, pkind, slot_hash, meta_id,
+                    is_insert, want_abs, item_max_opt, true,
                 )
-                b.pending_logs.push(PendingLog {
-                    level: DIAG_SEV_WARN,
-                    mod_id: b.active_mod_id.clone(),
-                    msg: msg,
-                    diag_emitted: true,
-                })
             }
-            if id_len <= 216u64 {
-                let payload: [u8; 256] = [0u8; 256]
-                rtw_write_storage_transfer_hdr(mut payload, dim, x, y, z, eff_face, id_len.to_u16(), meta_id, signed_moved, b.local_player_entity_id)
-                if id_len > 0u64 {
-                    let _: u64 = rt_copy_bytes_into(id_raw[0u64..id_len], mut payload[40u64..40u64 + id_len])
-                }
-                let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload[0u64..40u64 + id_len])
-            } else {
-                let hdr: [u8; 40] = [0u8; 40]
-                rtw_write_storage_transfer_hdr(mut hdr, dim, x, y, z, eff_face, id_len.to_u16(), meta_id, signed_moved, b.local_player_entity_id)
-                let w: prim.ByteWriter = prim.ByteWriter.with_capacity(40u64 + id_len)
-                w.push_bytes(hdr)
-                w.push_bytes(id_raw[0u64..id_len])
-                let payload: Vec<u8> = w.into_vec()
-                let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload.view_of())
-            }
+        } else if !simulate && signed_moved != 0i64 && b.sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_storage_mutation(b.sim_sink_handle, b.sim_cmd_mode == SIM_CMD_FORECAST)
         }
         if b.port_telem_enabled {
             rt_pt_on_storage_transfer(b, dim, x, y, z, face, eff_face, sc, pkind, slot_hash, signed_delta, signed_moved, simulate)

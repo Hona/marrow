@@ -955,42 +955,60 @@ priv fn ps_probe_clot_fd(
     let mmet_off: u64 = 0u64
     let mmet_len: u64 = 0u64
     if clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_BIN_TABLES) is .Some((sec_off, _elem, sec_len)) {
-        if sec_len >= 16u64 {
-            if !ps_read_exact_at(fd, sec_off, 16u64, mut scratch) {
-                return .Err((PACK_SWAP_ERR_VERIFY, "failed to read SECT_BIN_TABLES header"))
+        if sec_len < 16u64 {
+            return .Err((PACK_SWAP_ERR_VERIFY, "SECT_BIN_TABLES is truncated"))
+        }
+        if !ps_read_exact_at(fd, sec_off, 16u64, mut scratch) {
+            return .Err((PACK_SWAP_ERR_VERIFY, "failed to read SECT_BIN_TABLES header"))
+        }
+        let hv: [u8] = scratch.view_of()
+        let count: u64 = wire.get_u32_le(hv, 0u64).to_u64()
+        let r1: u32 = wire.get_u32_le(hv, 4u64)
+        let r2: u32 = wire.get_u32_le(hv, 8u64)
+        let r3: u32 = wire.get_u32_le(hv, 12u64)
+        if r1 != 0u32 || r2 != 0u32 || r3 != 0u32 {
+            return .Err((PACK_SWAP_ERR_VERIFY, "SECT_BIN_TABLES header has non-zero reserved fields"))
+        }
+        if count == 0u64 || count > PS_MAX_BIN_SUBTABLES || count * 16u64 > sec_len - 16u64 {
+            return .Err((PACK_SWAP_ERR_VERIFY, "invalid SECT_BIN_TABLES directory"))
+        }
+        let dir_bytes: u64 = count * 16u64
+        let dir_end: u64 = 16u64 + dir_bytes
+        if !ps_read_exact_at(fd, sec_off + 16u64, dir_bytes, mut scratch) {
+            return .Err((PACK_SWAP_ERR_VERIFY, "failed to read SECT_BIN_TABLES entries"))
+        }
+        let dv: [u8] = scratch.view_of()
+        let i: u64 = 0u64
+        while i < count {
+            let eo: u64 = i * 16u64
+            let tag: u32 = wire.get_u32_le(dv, eo)
+            let off: u64 = wire.get_u32_le(dv, eo + 4u64).to_u64()
+            let slen: u64 = wire.get_u32_le(dv, eo + 8u64).to_u64()
+            let rsv: u32 = wire.get_u32_le(dv, eo + 12u64)
+            if rsv != 0u32 {
+                return .Err((PACK_SWAP_ERR_VERIFY, "SECT_BIN_TABLES entry has non-zero reserved field"))
             }
-            let count: u64 = wire.get_u32_le(scratch.view_of(), 0u64).to_u64()
-            if count > PS_MAX_BIN_SUBTABLES || count * 16u64 > sec_len - 16u64 {
-                return .Err((PACK_SWAP_ERR_VERIFY, "invalid SECT_BIN_TABLES directory"))
+            if off < dir_end || off > sec_len || slen > sec_len - off {
+                return .Err((PACK_SWAP_ERR_VERIFY, "SECT_BIN_TABLES entry out of bounds"))
             }
-            if count > 0u64 {
-                let dir_bytes: u64 = count * 16u64
-                if !ps_read_exact_at(fd, sec_off + 16u64, dir_bytes, mut scratch) {
-                    return .Err((PACK_SWAP_ERR_VERIFY, "failed to read SECT_BIN_TABLES entries"))
+            let j: u64 = 0u64
+            while j < i {
+                if wire.get_u32_le(dv, j * 16u64) == tag {
+                    return .Err((PACK_SWAP_ERR_VERIFY, "SECT_BIN_TABLES contains duplicate subtable"))
                 }
-                let dv: [u8] = scratch.view_of()
-                let i: u64 = 0u64
-                while i < count {
-                    let eo: u64 = i * 16u64
-                    let tag: u32 = wire.get_u32_le(dv, eo)
-                    let off: u64 = wire.get_u32_le(dv, eo + 4u64).to_u64()
-                    let slen: u64 = wire.get_u32_le(dv, eo + 8u64).to_u64()
-                    if off > sec_len || slen > sec_len - off {
-                        return .Err((PACK_SWAP_ERR_VERIFY, "SECT_BIN_TABLES entry out of bounds"))
-                    }
-                    if loader_is_bmod_fourcc(tag) {
-                        has_any_bmod = true
-                        if slen > 0u64 && (tag == plat_cc || tag == FOURCC_BMOD) {
-                            has_host_bmod = true
-                        }
-                    } else if tag == wire.FOURCC_MMET && !mmet_found {
-                        mmet_found = true
-                        mmet_off = sec_off + off
-                        mmet_len = slen
-                    }
-                    i += 1u64
-                }
+                j += 1u64
             }
+            if loader_is_bmod_fourcc(tag) {
+                has_any_bmod = true
+                if slen > 0u64 && (tag == plat_cc || tag == FOURCC_BMOD) {
+                    has_host_bmod = true
+                }
+            } else if tag == wire.FOURCC_MMET && !mmet_found {
+                mmet_found = true
+                mmet_off = sec_off + off
+                mmet_len = slen
+            }
+            i += 1u64
         }
     }
     if data_only && has_any_bmod {
@@ -1946,6 +1964,21 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         rt_pending_chats_clear(mut b_sl[0u64])
         rt_menu_close_local(mut b_sl[0u64])
         rt_hud_clear_local(mut b_sl[0u64])
+        // Clear derived HUD phase controls/stream state while preserving bound off-heap region addresses.
+        rt_hud_phase_clear_all_controls(mut b_sl[0u64])
+        rt_hud_ctrl_flush(mut b_sl[0u64])
+        b_sl[0u64].hud_phase.current_ctx = .None
+        b_sl[0u64].hud_phase.stream_bytes = 0u64
+        b_sl[0u64].hud_phase.stream_count = 0u32
+        b_sl[0u64].hud_phase.stream_dropped = 0u32
+        b_sl[0u64].hud_phase.slot_clip_depth = 0u32
+        b_sl[0u64].hud_phase.slot_saved_bytes = 0u64
+        b_sl[0u64].hud_phase.slot_saved_count = 0u32
+        b_sl[0u64].hud_phase.slot_saved_dropped = 0u32
+        b_sl[0u64].sim.hud_suppress_mask = 0u32
+        b_sl[0u64].sim.hud_insets = [0i32; 3]
+        b_sl[0u64].sim.hud_phase_ctx = .None
+        rt_item_comp_reset_world(mut b_sl[0u64])
         rt_recipes_clear_local(mut b_sl[0u64])
         rt_registry_ids_reset_shutdown(mut b_sl[0u64])
         rt_host_assets_reset_shutdown(mut b_sl[0u64])
@@ -1973,6 +2006,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         b_sl[0u64].vanilla_mtag_len = 0u64
         b_sl[0u64].vanilla_mtag_hash = 0u64
         b_sl[0u64].item_id_names.clear()
+        b_sl[0u64].item_hash_by_id28.clear()
         b_sl[0u64].vcat_item_names_len = 0u64
         b_sl[0u64].vcat_item_names_hash = 0u64
         b_sl[0u64].sim.def_ids.clear()

@@ -1,0 +1,781 @@
+namespace runtime
+
+// Regression tests for runtime storage transfer fail-closed semantics, MCNT folded id28
+// resolution, full pack-swap teardown of derived item/HUD state, and strict SECT_BIN_TABLES
+// directory validation.
+
+priv fn ht_build_raw_bin_tables_clot(bt: [u8]) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.set_bin_tables(mut cb, bt)
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv fn ht_locate_in_clot(raw: [u8], fourcc: u32) -> Option<(u64, u64)> needs { sys.SysC, RtC } {
+    let addr: u64 = RtC.mrt_alloc_zero(raw.len())
+    if addr == 0u64 {
+        return .None
+    }
+    defer RtC.mrt_free(addr)
+    sys.SysC.msys_mem_write(addr, raw)
+    match clot_locate_bin_subtable(addr, raw.len(), fourcc) {
+        .Some((p, n)) => .Some((p - addr, n)),
+        .None => .None,
+    }
+}
+
+test "hardening: rtw_storage_transfer fails closed on unresolved ID for simulate and commit" {
+    provide { sys.SysC, RtC } {
+        let sc: u64 = lt_alloc_ring(4096u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+
+        let probe_key: resource.ResourceKey = resource.ResourceKey { bits: 0x8000_0000_0000_0001u64 }
+        let unknown_packed: resource.ResourceKey = resource.key_new(.Item, 9999u32, 0u32)
+        let unknown_raw: resource.ResourceKey = resource.ResourceKey { bits: 0xDEAD_BEEF_CAFE_0001u64 }
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.is_server_hook = true
+        b.active_mod_id = "enderio"
+        b.active_mod_slot = 0u32
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.diag_ring_addr = dg
+
+        let slots: [world_mirror.PortSlotDesc; 2] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+            world_mirror.port_slot_item(1u16, world_mirror.PORT_DIR_BOTH, unknown_raw.bits, 10i64, 64i64, 0u32),
+        ]
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_NONE, 1u32, slots)
+
+        // simulate = true rejects raw probe, packed unknown, and unresolved extract without emitting cmds or diag warnings.
+        let p_sim: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, probe_key, 1i64, true)
+        assert p_sim.moved == 0i64 && p_sim.remaining == 1i64 && p_sim.simulated
+        let u_sim: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, unknown_packed, 8i64, true)
+        assert u_sim.moved == 0i64 && u_sim.remaining == 8i64 && u_sim.simulated
+        let e_sim: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, unknown_raw, -4i64, true)
+        assert e_sim.moved == 0i64 && e_sim.remaining == -4i64 && e_sim.simulated
+        let buf: [u8; 256] = [0u8; 256]
+        assert dual_ring_cmd_pop(sc, mut buf).is_none()
+        assert dual_ring_pop(dg, mut buf) == DUAL_RING_EMPTY
+        assert b.pending_logs.len() == 0u64
+
+        // simulate = false rejects all three, leaves mirror slots untouched, emits no cmd, and logs RT_STORAGE_ID_UNRESOLVED.
+        let p_run: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, probe_key, 1i64, false)
+        assert p_run.moved == 0i64 && p_run.remaining == 1i64 && !p_run.simulated
+        let u_run: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, unknown_packed, 8i64, false)
+        assert u_run.moved == 0i64 && u_run.remaining == 8i64 && !u_run.simulated
+        let e_run: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, unknown_raw, -4i64, false)
+        assert e_run.moved == 0i64 && e_run.remaining == -4i64 && !e_run.simulated
+
+        assert dual_ring_cmd_pop(sc, mut buf).is_none()
+        let .Some(s0) = world_mirror.get_port_slot(b.world_mirror.ports, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_NONE, 0u16) else {
+            assert false
+            return
+        }
+        let .Some(s1) = world_mirror.get_port_slot(b.world_mirror.ports, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_NONE, 1u16) else {
+            assert false
+            return
+        }
+        assert s0.amount == 0i64 && s0.resource_hash == 0u64
+        assert s1.amount == 10i64 && s1.resource_hash == unknown_raw.bits
+        assert b.pending_logs.len() == 3u64
+        let wi: u32 = 0u32
+        while wi < 3u32 {
+            let dn: i64 = dual_ring_pop(dg, mut buf)
+            assert dn >= 8i64
+            assert buf[0u64] == DIAG_SEV_WARN
+            let clen: u64 = wire.get_u16_le(buf, 4u64).to_u64()
+            assert bytes_to_str(buf[8u64..8u64 + clen]) == "RT_STORAGE_ID_UNRESOLVED"
+            wi += 1u32
+        }
+        assert dual_ring_pop(dg, mut buf) == DUAL_RING_EMPTY
+
+        // Ringless live-world mirror tests still allow synthetic keys without a command ring.
+        let b_ringless: HostBridge = HostBridge.new()
+        b_ringless.world_borrowed = true
+        assert world_mirror.set_port(mut b_ringless.world_mirror.ports, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_NONE, 1u32, slots)
+        let r_off: marrow.TransferResult = rtw_storage_transfer(mut b_ringless, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, unknown_packed, 5i64, false)
+        assert r_off.moved == 5i64 && r_off.remaining == 0i64
+    }
+}
+
+test "hardening: rtw_storage_transfer resolves MCNT folded id28 without shadowing 0-based def_id" {
+    provide { sys.SysC, RtC } {
+        let sc: u64 = lt_alloc_ring(4096u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+
+        let cap_def: content.ItemDef = lt_sample_item_def()
+        cap_def.max_stack = 1u16
+        let p0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        content.ContentPackBuilder.add_item(mut p0, "enderio", "basic_capacitor", cap_def)
+        content.ContentPackBuilder.add_item(mut p0, "enderio", "gear", lt_sample_item_def())
+        p0.add_block("enderio", "alloy_smelter", test_make_block_def(3.0f32, 0u32))
+        let mcnt0: Vec<u8> = content.ContentPackBuilder.finish(move p0)
+
+        let p1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        content.ContentPackBuilder.add_item(mut p1, "laserio", "card_item", lt_sample_item_def())
+        let mcnt1: Vec<u8> = content.ContentPackBuilder.finish(move p1)
+
+        let cap_h: u64 = content.id_hash("enderio", "basic_capacitor")
+        let smelter_h: u64 = content.id_hash("enderio", "alloy_smelter")
+        let card_h: u64 = content.id_hash("laserio", "card_item")
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.is_server_hook = true
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.diag_ring_addr = dg
+        b.sim.content_pack = move mcnt0
+        b.extra_content_packs.push(move mcnt1)
+
+        // Small 0-based def_id 1 must not be shadowed even if item_hash_by_id28 holds key 1.
+        let .Some(def1_h) = rt_bridge_canonical_hash(b, content.TBL_ITEM.to_u8(), 1u32) else {
+            assert false
+            return
+        }
+        let .Some(def1_name) = rtw_lookup_mcnt_hash_all(b, .Item, def1_h) else {
+            assert false
+            return
+        }
+        let decoy_h: u64 = std.hash.xxh64("minecraft:bedrock", 0u64)
+        rt_register_item_id_name(mut b, decoy_h, "minecraft:bedrock")
+        b.item_hash_by_id28.insert(1u32, decoy_h)
+        let k_def1: resource.ResourceKey = resource.key_new(.Item, 1u32, 0u32)
+        assert rtw_resolve_storage_id_name(mut b, k_def1, .Item, false) == .Some(def1_name.clone())
+
+        // 4 empty slots: primary MCNT item (max_stack=1), extra MCNT item, MCNT block-item, and def_id=1.
+        let slots: [world_mirror.PortSlotDesc; 4] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+            world_mirror.port_slot_item(1u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+            world_mirror.port_slot_item(2u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+            world_mirror.port_slot_item(3u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+        ]
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 3i32, 64i32, 3i32, world_mirror.FACE_NONE, 1u32, slots)
+        let one_slot: [world_mirror.PortSlotDesc; 1] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+        ]
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 4i32, 64i32, 3i32, world_mirror.FACE_NONE, 1u32, one_slot)
+
+        // Primary MCNT item via folded id28 + meta_id clamps to MCNT max_stack = 1 (no VCAT needed).
+        let k_cap: resource.ResourceKey = resource.key_new(.Item, rtw_fold_resource_id28(cap_h), 0x8000_0003u32)
+        let r_cap: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 4i32, 64i32, 3i32, world_mirror.FACE_UP, k_cap, 5i64, false)
+        assert r_cap.moved == 1i64 && r_cap.remaining == 4i64
+        let .Some(cs) = world_mirror.get_port_slot(b.world_mirror.ports, 0i32, 4i32, 64i32, 3i32, world_mirror.FACE_NONE, 0u16) else {
+            assert false
+            return
+        }
+        assert cs.resource_hash == cap_h && cs.meta_id == 0x8000_0003u32 && cs.amount == 1i64
+
+        // Extra MCNT pack item via folded id28 + meta_id.
+        let k_card: resource.ResourceKey = resource.key_new(.Item, rtw_fold_resource_id28(card_h), 0x8000_0009u32)
+        let r_card: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 3i32, 64i32, 3i32, world_mirror.FACE_UP, k_card, 2i64, false)
+        assert r_card.moved == 2i64 && r_card.remaining == 0i64
+
+        // MCNT block-item via folded id28 + meta_id.
+        let k_smelter: resource.ResourceKey = resource.key_new(.Item, rtw_fold_resource_id28(smelter_h), 0x8000_000Bu32)
+        let r_sm: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 3i32, 64i32, 3i32, world_mirror.FACE_UP, k_smelter, 1i64, false)
+        assert r_sm.moved == 1i64 && r_sm.remaining == 0i64
+
+        // def_id = 1 transfer still emits def1_name, not decoy "minecraft:bedrock".
+        let r_d1: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 3i32, 64i32, 3i32, world_mirror.FACE_UP, k_def1, 3i64, false)
+        assert r_d1.moved == 3i64 && r_d1.remaining == 0i64
+
+        let buf: [u8; 256] = [0u8; 256]
+        let .Some((op1, _f1, n1)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op1 == wire.CMD_STORAGE_TRANSFER && wire.get_u32_le(buf, 20u64) == 0x8000_0003u32
+        assert bytes_to_str(buf[40u64..n1.to_u64()]) == "enderio:basic_capacitor"
+
+        let .Some((op2, _f2, n2)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op2 == wire.CMD_STORAGE_TRANSFER && wire.get_u32_le(buf, 20u64) == 0x8000_0009u32
+        assert bytes_to_str(buf[40u64..n2.to_u64()]) == "laserio:card_item"
+
+        let .Some((op3, _f3, n3)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op3 == wire.CMD_STORAGE_TRANSFER && wire.get_u32_le(buf, 20u64) == 0x8000_000Bu32
+        assert bytes_to_str(buf[40u64..n3.to_u64()]) == "enderio:alloy_smelter"
+
+        let .Some((op4, _f4, n4)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op4 == wire.CMD_STORAGE_TRANSFER
+        assert bytes_to_str(buf[40u64..n4.to_u64()]) == def1_name
+        assert dual_ring_pop(dg, mut buf) == DUAL_RING_EMPTY
+    }
+}
+
+test "hardening: rtw_storage_transfer leaves mirror untouched when cmd push fails" {
+    provide { sys.SysC, RtC } {
+        // 128 B ring fits one 55 B CMD_STORAGE_TRANSFER (+ framing) and rejects the second.
+        let sc: u64 = lt_alloc_ring(128u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+
+        let stone_h: u64 = std.hash.xxh64("minecraft:stone", 0u64)
+        let k_stone: resource.ResourceKey = resource.ResourceKey { bits: stone_h }
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.is_server_hook = true
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.diag_ring_addr = dg
+        rt_register_item_id_name(mut b, stone_h, "minecraft:stone")
+
+        let slots: [world_mirror.PortSlotDesc; 2] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, stone_h, 10i64, 64i64, 0u32),
+            world_mirror.port_slot_item(1u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+        ]
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_NONE, 1u32, slots)
+
+        // First insert succeeds (10 -> 15) and fills most of the 128 B ring.
+        let r1: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_UP, k_stone, 5i64, false)
+        assert r1.moved == 5i64 && r1.remaining == 0i64
+
+        // Second insert and an extract both hit a full server_cmd ring -> moved == 0, mirror stays at (15, 0).
+        let r_ins_full: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_UP, k_stone, 60i64, false)
+        assert r_ins_full.moved == 0i64 && r_ins_full.remaining == 60i64
+        let r_ext_full: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_UP, k_stone, -5i64, false)
+        assert r_ext_full.moved == 0i64 && r_ext_full.remaining == -5i64
+
+        let .Some(s0) = world_mirror.get_port_slot(b.world_mirror.ports, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_NONE, 0u16) else {
+            assert false
+            return
+        }
+        let .Some(s1) = world_mirror.get_port_slot(b.world_mirror.ports, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_NONE, 1u16) else {
+            assert false
+            return
+        }
+        assert s0.amount == 15i64 && s0.resource_hash == stone_h
+        assert s1.amount == 0i64 && s1.resource_hash == 0u64
+
+        // Unbound server_cmd ring also fails closed without mutating the mirror.
+        b.ring_routes.server_cmd = 0u64
+        let r_unbound: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_UP, k_stone, 3i64, false)
+        assert r_unbound.moved == 0i64 && r_unbound.remaining == 3i64
+        let .Some(s0_u) = world_mirror.get_port_slot(b.world_mirror.ports, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_NONE, 0u16) else {
+            assert false
+            return
+        }
+        assert s0_u.amount == 15i64
+
+        // SIM_CMD_COALESCE i64 delta overflow returns false from rt_bridge_cmd_push -> mirror stays untouched.
+        b.ring_routes.server_cmd = sc
+        rt_sim_sink_reset()
+        rt_sim_sink_enter(mut b, SIM_CMD_COALESCE)
+        defer {
+            rt_sim_sink_leave(mut b)
+            rt_sim_sink_reset()
+        }
+        let big_slots: [world_mirror.PortSlotDesc; 2] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, std.i64.MAX, 0u32),
+            world_mirror.port_slot_item(1u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, std.i64.MAX, 0u32),
+        ]
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 9i32, 64i32, 9i32, world_mirror.FACE_NONE, 1u32, big_slots)
+        let rc1: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 9i32, 64i32, 9i32, world_mirror.FACE_UP, k_stone, std.i64.MAX - 2i64, false)
+        assert rc1.moved == std.i64.MAX - 2i64
+        let rc2: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 9i32, 64i32, 9i32, world_mirror.FACE_UP, k_stone, 10i64, false)
+        assert rc2.moved == 0i64 && rc2.remaining == 10i64
+        let .Some(bs0) = world_mirror.get_port_slot(b.world_mirror.ports, 0i32, 9i32, 64i32, 9i32, world_mirror.FACE_NONE, 0u16) else {
+            assert false
+            return
+        }
+        let .Some(bs1) = world_mirror.get_port_slot(b.world_mirror.ports, 0i32, 9i32, 64i32, 9i32, world_mirror.FACE_NONE, 1u16) else {
+            assert false
+            return
+        }
+        assert bs0.amount == std.i64.MAX - 2i64
+        assert bs1.amount == 0i64 && bs1.resource_hash == 0u64
+    }
+}
+
+test "hardening: ps_teardown_for_full_swap clears item_hash_by_id28 and player tab state" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+
+        let bh: u64 = bridge_handle()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].item_id_names.insert(0x1234u64, "demo:item".clone())
+            b_sl[0u64].item_hash_by_id28.insert(0x0000_1234u32, 0x1234u64)
+            b_sl[0u64].hud.player_tab.push(HudPlayerTabEntry {
+                uuid_hi: 1u64, uuid_lo: 2u64, ping: 12i32, text_off: 0u32, text_len: 4u32,
+            })
+            b_sl[0u64].hud.player_tab_bytes.push(0x41u8)
+            b_sl[0u64].hud.player_tab_header.push(0x48u8)
+            b_sl[0u64].hud.player_tab_footer.push(0x46u8)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        let hp_state: u64 = RtC.mrt_alloc_zero(HUD_STATE_REGION_BYTES)
+        let hp_phase: u64 = RtC.mrt_alloc_zero(256u64)
+        let ic_ring_len: u64 = dual_ring_total_bytes(1024u64)
+        let ic_ring: u64 = lt_alloc_ring(1024u64)
+        assert hp_state != 0u64 && hp_phase != 0u64 && ic_ring != 0u64
+        defer RtC.mrt_free(hp_state)
+        defer RtC.mrt_free(hp_phase)
+        defer RtC.mrt_free(ic_ring)
+        let ic_epoch_before: u64 = 0u64
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].hud_phase.state_addr = hp_state
+            b_sl[0u64].hud_phase.state_len = HUD_STATE_REGION_BYTES
+            b_sl[0u64].hud_phase.phase_addr = hp_phase
+            b_sl[0u64].hud_phase.phase_len = 256u64
+            b_sl[0u64].hud_phase.slot_suppress[0u64] = 3u32
+            b_sl[0u64].hud_phase.eff_suppress = 3u32
+            b_sl[0u64].hud_phase.eff_insets[0u64] = 12i32
+            b_sl[0u64].hud_phase.current_ctx = .Some(marrow.hud_phase_context_empty(marrow.HUD_PHASE_PRE_FOOD))
+            b_sl[0u64].hud_phase.stream_bytes = 64u64
+            b_sl[0u64].hud_phase.stream_count = 2u32
+            b_sl[0u64].sim.hud_suppress_mask = 3u32
+            b_sl[0u64].sim.hud_insets = [12i32, 0i32, 0i32]
+            rt_item_comp_refresh_cfg_key(mut b_sl[0u64], CFG_COMPONENT_DELTA_RING, "${ic_ring}:${ic_ring_len}")
+            if std.mem.take<Option<std.Box<ItemCompBridgeState>>>(mut b_sl[0u64].item_comp) is .Some(ic_bx) {
+                let ic_sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut ic_bx)
+                ic_epoch_before = ic_sl[0u64].epoch
+                b_sl[0u64].item_comp = .Some(move ic_bx)
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        provide { LiveLoaderDyn } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            ps_teardown_for_full_swap(mut c_sl[0u64])
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].item_id_names.len() == 0u64
+            assert b_sl[0u64].item_hash_by_id28.len() == 0u64
+            assert b_sl[0u64].hud.player_tab.len() == 0u64
+            assert b_sl[0u64].hud.player_tab_bytes.len() == 0u64
+            assert b_sl[0u64].hud.player_tab_header.len() == 0u64
+            assert b_sl[0u64].hud.player_tab_footer.len() == 0u64
+            // Derived hud_phase state cleared; off-heap region bindings preserved.
+            assert b_sl[0u64].hud_phase.eff_suppress == 0u32
+            assert b_sl[0u64].hud_phase.eff_insets[0u64] == 0i32
+            assert b_sl[0u64].hud_phase.slot_suppress[0u64] == 0u32
+            assert b_sl[0u64].hud_phase.current_ctx.is_none()
+            assert b_sl[0u64].hud_phase.stream_bytes == 0u64 && b_sl[0u64].hud_phase.stream_count == 0u32
+            assert b_sl[0u64].hud_phase.state_addr == hp_state && b_sl[0u64].hud_phase.state_len == HUD_STATE_REGION_BYTES
+            assert b_sl[0u64].hud_phase.phase_addr == hp_phase && b_sl[0u64].hud_phase.phase_len == 256u64
+            assert b_sl[0u64].sim.hud_suppress_mask == 0u32 && b_sl[0u64].sim.hud_insets[0u64] == 0i32
+            // item_comp reset bumped epoch while preserving ring binding.
+            let ic_ok: bool = false
+            if std.mem.take<Option<std.Box<ItemCompBridgeState>>>(mut b_sl[0u64].item_comp) is .Some(ic_bx) {
+                let ic_sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut ic_bx)
+                ic_ok = ic_sl[0u64].ring_addr == ic_ring
+                    && ic_sl[0u64].ring_len == ic_ring_len
+                    && ic_sl[0u64].epoch > ic_epoch_before
+                b_sl[0u64].item_comp = .Some(move ic_bx)
+            }
+            assert ic_ok
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}
+
+test "hardening: clot_locate_bin_subtable rejects reserved words and directory overlaps, allows BMOD alias" {
+    provide { sys.SysC, RtC } {
+        let payload: [u8] = "MZ-fake-bmod"
+        let plen: u32 = payload.len().to_u32()
+
+        // Valid 2-entry directory: BWIN/BMAC/BLNX sharing (offset, len) with BMOD alias.
+        let plat_tags: [u32; 3] = [FOURCC_BWIN, FOURCC_BMAC, FOURCC_BLNX]
+        let pi: u64 = 0u64
+        while pi < 3u64 {
+            let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt.push_u32_le(2u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(plat_tags[pi])
+            bt.push_u32_le(48u32)
+            bt.push_u32_le(plen)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BMOD)
+            bt.push_u32_le(48u32)
+            bt.push_u32_le(plen)
+            bt.push_u32_le(0u32)
+            bt.push_bytes(payload)
+            let raw: Vec<u8> = ht_build_raw_bin_tables_clot(bt.view_of())
+            let h_plat: Option<(u64, u64)> = ht_locate_in_clot(raw.view_of(), plat_tags[pi])
+            let h_bmod: Option<(u64, u64)> = ht_locate_in_clot(raw.view_of(), FOURCC_BMOD)
+            assert h_plat is .Some((_, lp)) && lp == payload.len()
+            assert h_plat == h_bmod
+            pi += 1u64
+        }
+
+        // Non-zero header reserved words r1, r2, r3 are all rejected.
+        let ri: u64 = 0u64
+        while ri < 3u64 {
+            let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt.push_u32_le(1u32)
+            bt.push_u32_le(if ri == 0u64 { 1u32 } else { 0u32 })
+            bt.push_u32_le(if ri == 1u64 { 1u32 } else { 0u32 })
+            bt.push_u32_le(if ri == 2u64 { 1u32 } else { 0u32 })
+            bt.push_u32_le(FOURCC_BWIN)
+            bt.push_u32_le(32u32)
+            bt.push_u32_le(plen)
+            bt.push_u32_le(0u32)
+            bt.push_bytes(payload)
+            let raw: Vec<u8> = ht_build_raw_bin_tables_clot(bt.view_of())
+            assert ht_locate_in_clot(raw.view_of(), FOURCC_BWIN).is_none()
+            ri += 1u64
+        }
+
+        // Non-zero entry rsv on the queried entry is rejected.
+        {
+            let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt.push_u32_le(1u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BWIN)
+            bt.push_u32_le(32u32)
+            bt.push_u32_le(plen)
+            bt.push_u32_le(7u32)
+            bt.push_bytes(payload)
+            let raw: Vec<u8> = ht_build_raw_bin_tables_clot(bt.view_of())
+            assert ht_locate_in_clot(raw.view_of(), FOURCC_BWIN).is_none()
+        }
+
+        // Non-zero entry rsv on a sibling entry rejects the entire directory.
+        {
+            let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt.push_u32_le(2u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BWIN)
+            bt.push_u32_le(48u32)
+            bt.push_u32_le(plen)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BMOD)
+            bt.push_u32_le(48u32)
+            bt.push_u32_le(plen)
+            bt.push_u32_le(1u32)
+            bt.push_bytes(payload)
+            let raw: Vec<u8> = ht_build_raw_bin_tables_clot(bt.view_of())
+            assert ht_locate_in_clot(raw.view_of(), FOURCC_BWIN).is_none()
+        }
+
+        // Entry offset inside the directory (off < 16 + count * 16) is rejected, including off = 0 and off = 31.
+        let bad_offs: [u32; 3] = [0u32, 16u32, 31u32]
+        let oi: u64 = 0u64
+        while oi < 3u64 {
+            let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt.push_u32_le(1u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BWIN)
+            bt.push_u32_le(bad_offs[oi])
+            bt.push_u32_le(4u32)
+            bt.push_u32_le(0u32)
+            bt.push_bytes(payload)
+            let raw: Vec<u8> = ht_build_raw_bin_tables_clot(bt.view_of())
+            assert ht_locate_in_clot(raw.view_of(), FOURCC_BWIN).is_none()
+            oi += 1u64
+        }
+
+        // Duplicate queried FourCC is rejected.
+        {
+            let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt.push_u32_le(2u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BWIN)
+            bt.push_u32_le(48u32)
+            bt.push_u32_le(plen)
+            bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BWIN)
+            bt.push_u32_le(48u32)
+            bt.push_u32_le(plen)
+            bt.push_u32_le(0u32)
+            bt.push_bytes(payload)
+            let raw: Vec<u8> = ht_build_raw_bin_tables_clot(bt.view_of())
+            assert ht_locate_in_clot(raw.view_of(), FOURCC_BWIN).is_none()
+        }
+    }
+}
+
+priv fn ht_assert_bin_tables_rejected_all(
+    dir: str,
+    name: str,
+    slot: u32,
+    bt: [u8],
+    data_only: bool,
+) needs { sys.SysC, RtC, std.sys.Fs } {
+    let raw: Vec<u8> = ht_build_raw_bin_tables_clot(bt)
+    assert ht_locate_in_clot(raw.view_of(), FOURCC_BWIN).is_none()
+    assert ht_locate_in_clot(raw.view_of(), wire.FOURCC_MMET).is_none()
+
+    let path: str = path_join(dir, name)
+    let wrote: bool = try { std.sys.Fs.write_atomic(path, raw.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    assert wrote
+    defer { let _rm: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false } }
+
+    assert ps_probe_clot_file(path, wire.MC_26_4_1, PS_POLICY_LOCAL, abi_vtable.SVC_ALL_MASK, data_only).is_err()
+
+    let gen: u64 = 0u64
+    let sz: i64 = sys.SysC.msys_mmap_open_ex(slot, path, mut gen)
+    assert sz == raw.len().to_i64() && gen != 0u64
+    defer sys.SysC.msys_mmap_close(slot)
+    let addr: u64 = sys.SysC.msys_mmap_addr(slot)
+    let out: [u8; 112] = [0u8; 112]
+    assert clot_copy_bin_subtable_slot_mmap(slot, gen, sz.to_u64(), FOURCC_BWIN, mut out) == CLOT_COPY_MISS
+    assert clot_copy_bin_subtable_slot_mmap(slot, gen, sz.to_u64(), wire.FOURCC_MMET, mut out) == CLOT_COPY_MISS
+    assert ps_verify_mapped_clot(slot, addr, sz.to_u64(), gen, wire.MC_26_4_1, PS_POLICY_LOCAL, abi_vtable.SVC_ALL_MASK, data_only).is_err()
+}
+
+test "hardening: all three SECT_BIN_TABLES scanners reject corrupt dirs and duplicate sibling FourCCs" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir: str = rt_test_temp_dir("ht_bin_strict")
+        let slot: u32 = 19u32
+        let mmet: Vec<u8> = pst_build_mmet(wire.MC_26_4_1, abi_vtable.ABI_VTABLE_VERSION, marrow.SDK_SCHEMA_HASH, 0u64, wire.MARROW_VERSION)
+        let mlen: u32 = mmet.len().to_u32()
+        let bmod: [u8] = "MZ-fake-bmod"
+        let blen: u32 = bmod.len().to_u32()
+
+        // 1. Valid BWIN + BMOD alias sharing (offset, len) + MMET succeeds across all 3 scanners.
+        {
+            let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+            let off_b: u32 = 64u32
+            let off_m: u32 = off_b + blen
+            bt.push_u32_le(3u32); bt.push_u32_le(0u32); bt.push_u32_le(0u32); bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BWIN); bt.push_u32_le(off_b); bt.push_u32_le(blen); bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BMOD); bt.push_u32_le(off_b); bt.push_u32_le(blen); bt.push_u32_le(0u32)
+            bt.push_u32_le(wire.FOURCC_MMET); bt.push_u32_le(off_m); bt.push_u32_le(mlen); bt.push_u32_le(0u32)
+            bt.push_bytes(bmod)
+            bt.push_bytes(mmet.view_of())
+            let raw: Vec<u8> = ht_build_raw_bin_tables_clot(bt.view_of())
+            let p_ok: str = path_join(dir, "ok_alias.clot")
+            std.sys.Fs.write_atomic(p_ok, raw.view_of())?
+            defer { let _rm: bool = try { std.sys.Fs.remove(p_ok)?; true } catch { std.sys.IoError { .. } => false } }
+            assert ps_probe_clot_file(p_ok, wire.MC_26_4_1, PS_POLICY_LOCAL, abi_vtable.SVC_ALL_MASK, false).is_ok()
+            assert ps_probe_clot_file(p_ok, wire.MC_26_4_1, PS_POLICY_LOCAL, abi_vtable.SVC_ALL_MASK, true).is_err()
+            let gen: u64 = 0u64
+            let sz: i64 = sys.SysC.msys_mmap_open_ex(slot, p_ok, mut gen)
+            assert sz == raw.len().to_i64() && gen != 0u64
+            defer sys.SysC.msys_mmap_close(slot)
+            let out: [u8; 112] = [0u8; 112]
+            assert clot_copy_bin_subtable_slot_mmap(slot, gen, sz.to_u64(), FOURCC_BWIN, mut out) == blen.to_i64()
+            assert clot_copy_bin_subtable_slot_mmap(slot, gen, sz.to_u64(), FOURCC_BMOD, mut out) == blen.to_i64()
+            assert clot_copy_bin_subtable_slot_mmap(slot, gen, sz.to_u64(), wire.FOURCC_MMET, mut out) == mlen.to_i64()
+            let addr: u64 = sys.SysC.msys_mmap_addr(slot)
+            assert ps_verify_mapped_clot(slot, addr, sz.to_u64(), gen, wire.MC_26_4_1, PS_POLICY_LOCAL, abi_vtable.SVC_ALL_MASK, false).is_ok()
+            assert ps_verify_mapped_clot(slot, addr, sz.to_u64(), gen, wire.MC_26_4_1, PS_POLICY_LOCAL, abi_vtable.SVC_ALL_MASK, true).is_err()
+        }
+
+        // 2. Duplicate sibling BWIN + valid MMET (smuggling attempt in data_only .clot): MMET MUST also fail closed.
+        {
+            let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+            let off_b: u32 = 64u32
+            let off_m: u32 = off_b + blen
+            bt.push_u32_le(3u32); bt.push_u32_le(0u32); bt.push_u32_le(0u32); bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BWIN); bt.push_u32_le(off_b); bt.push_u32_le(blen); bt.push_u32_le(0u32)
+            bt.push_u32_le(FOURCC_BWIN); bt.push_u32_le(off_b); bt.push_u32_le(blen); bt.push_u32_le(0u32)
+            bt.push_u32_le(wire.FOURCC_MMET); bt.push_u32_le(off_m); bt.push_u32_le(mlen); bt.push_u32_le(0u32)
+            bt.push_bytes(bmod)
+            bt.push_bytes(mmet.view_of())
+            ht_assert_bin_tables_rejected_all(dir, "dup_bwin_do.clot", slot, bt.view_of(), true)
+            ht_assert_bin_tables_rejected_all(dir, "dup_bwin.clot", slot, bt.view_of(), false)
+        }
+
+        // 3. Truncated section (sec_len < 16) and count == 0 in non-empty section.
+        {
+            let short_bt: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            ht_assert_bin_tables_rejected_all(dir, "short.clot", slot, short_bt, true)
+            let zero_bt: [u8; 16] = [0u8; 16]
+            ht_assert_bin_tables_rejected_all(dir, "zero_cnt.clot", slot, zero_bt, true)
+        }
+
+        // 4. Non-zero header reserved words r1/r2/r3.
+        let ri: u64 = 0u64
+        while ri < 3u64 {
+            let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt.push_u32_le(1u32)
+            bt.push_u32_le(if ri == 0u64 { 1u32 } else { 0u32 })
+            bt.push_u32_le(if ri == 1u64 { 1u32 } else { 0u32 })
+            bt.push_u32_le(if ri == 2u64 { 1u32 } else { 0u32 })
+            bt.push_u32_le(wire.FOURCC_MMET); bt.push_u32_le(32u32); bt.push_u32_le(mlen); bt.push_u32_le(0u32)
+            bt.push_bytes(mmet.view_of())
+            ht_assert_bin_tables_rejected_all(dir, "hdr_rsv_${ri}.clot", slot, bt.view_of(), true)
+            ri += 1u64
+        }
+
+        // 5. Non-zero entry rsv, off < dir_end, and out-of-bounds sibling span.
+        {
+            let bt_rsv: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt_rsv.push_u32_le(2u32); bt_rsv.push_u32_le(0u32); bt_rsv.push_u32_le(0u32); bt_rsv.push_u32_le(0u32)
+            bt_rsv.push_u32_le(wire.FOURCC_MMET); bt_rsv.push_u32_le(48u32); bt_rsv.push_u32_le(mlen); bt_rsv.push_u32_le(0u32)
+            bt_rsv.push_u32_le(FOURCC_BWIN); bt_rsv.push_u32_le(48u32 + mlen); bt_rsv.push_u32_le(blen); bt_rsv.push_u32_le(9u32)
+            bt_rsv.push_bytes(mmet.view_of())
+            bt_rsv.push_bytes(bmod)
+            ht_assert_bin_tables_rejected_all(dir, "entry_rsv.clot", slot, bt_rsv.view_of(), true)
+
+            let bt_off: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt_off.push_u32_le(2u32); bt_off.push_u32_le(0u32); bt_off.push_u32_le(0u32); bt_off.push_u32_le(0u32)
+            bt_off.push_u32_le(wire.FOURCC_MMET); bt_off.push_u32_le(48u32); bt_off.push_u32_le(mlen); bt_off.push_u32_le(0u32)
+            bt_off.push_u32_le(FOURCC_BWIN); bt_off.push_u32_le(47u32); bt_off.push_u32_le(4u32); bt_off.push_u32_le(0u32)
+            bt_off.push_bytes(mmet.view_of())
+            ht_assert_bin_tables_rejected_all(dir, "entry_off.clot", slot, bt_off.view_of(), true)
+
+            let bt_oob: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt_oob.push_u32_le(2u32); bt_oob.push_u32_le(0u32); bt_oob.push_u32_le(0u32); bt_oob.push_u32_le(0u32)
+            bt_oob.push_u32_le(wire.FOURCC_MMET); bt_oob.push_u32_le(48u32); bt_oob.push_u32_le(mlen); bt_oob.push_u32_le(0u32)
+            bt_oob.push_u32_le(FOURCC_BWIN); bt_oob.push_u32_le(48u32 + mlen); bt_oob.push_u32_le(blen + 1u32); bt_oob.push_u32_le(0u32)
+            bt_oob.push_bytes(mmet.view_of())
+            bt_oob.push_bytes(bmod)
+            ht_assert_bin_tables_rejected_all(dir, "entry_oob.clot", slot, bt_oob.view_of(), true)
+        }
+    }
+}
+
+test "hardening: folded id28 collisions fail closed while same-hash block-items and reload recover" {
+    provide { sys.SysC, RtC } {
+        let sc: u64 = lt_alloc_ring(4096u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+
+        // Real distinct ns:path pairs colliding under fold_id28(xxh64(id, 0)).
+        let h_a: u64 = content.id_hash("demo", "col_5354")
+        let h_b: u64 = content.id_hash("demo", "col_11904")
+        let id_ab: u32 = rtw_fold_resource_id28(h_a)
+        assert h_a != h_b && rtw_fold_resource_id28(h_b) == id_ab
+
+        let h_c: u64 = content.id_hash("demo", "col_13704")
+        let h_d: u64 = content.id_hash("demo", "col_29919")
+        let id_cd: u32 = rtw_fold_resource_id28(h_c)
+        assert h_c != h_d && rtw_fold_resource_id28(h_d) == id_cd
+
+        let empty_slot: [world_mirror.PortSlotDesc; 1] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+        ]
+
+        // 1. VCAT-vs-VCAT collision marks sentinel 0u64 and fails closed.
+        {
+            let b: HostBridge = HostBridge.new()
+            b.world_borrowed = true; b.is_headless_sim = false; b.is_server_hook = true
+            b.ring_routes.is_dual = true; b.ring_routes.server_cmd = sc; b.diag_ring_addr = dg
+            b.config.insert(RT_VCAT_CFG_KEY.clone(), lt_f1_build_vcat([
+                (0u8, h_a, "demo:col_5354"),
+                (0u8, h_b, "demo:col_11904"),
+            ]))
+            assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_NONE, 1u32, empty_slot)
+            let k: resource.ResourceKey = resource.key_new(.Item, id_ab, 0u32)
+            assert rtw_resolve_item_hash_by_id28(mut b, id_ab).is_none()
+            assert b.item_hash_by_id28.lookup(id_ab) == .Some(0u64)
+            assert rtw_resolve_storage_id_name(mut b, k, .Item, false).is_none()
+            assert rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, k, 1i64, true).moved == 0i64
+            assert rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, k, 1i64, false).moved == 0i64
+        }
+
+        // 2. MCNT-vs-MCNT collision (same pack and cross-pack) fails closed; same-hash block-item succeeds.
+        {
+            let p0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+            content.ContentPackBuilder.add_item(mut p0, "demo", "col_5354", lt_sample_item_def())
+            content.ContentPackBuilder.add_item(mut p0, "demo", "col_11904", lt_sample_item_def())
+            content.ContentPackBuilder.add_item(mut p0, "demo", "col_13704", lt_sample_item_def())
+            content.ContentPackBuilder.add_item(mut p0, "demo", "crate", lt_sample_item_def())
+            p0.add_block("demo", "crate", test_make_block_def(2.0f32, 0u32))
+            let mcnt0: Vec<u8> = content.ContentPackBuilder.finish(move p0)
+
+            let p1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+            content.ContentPackBuilder.add_item(mut p1, "demo", "col_29919", lt_sample_item_def())
+            let mcnt1: Vec<u8> = content.ContentPackBuilder.finish(move p1)
+
+            let crate_h: u64 = content.id_hash("demo", "crate")
+            let crate_id28: u32 = rtw_fold_resource_id28(crate_h)
+
+            let b: HostBridge = HostBridge.new()
+            b.world_borrowed = true; b.is_headless_sim = false; b.is_server_hook = true
+            b.ring_routes.is_dual = true; b.ring_routes.server_cmd = sc; b.diag_ring_addr = dg
+            b.sim.content_pack = move mcnt0
+            b.extra_content_packs.push(move mcnt1)
+            // Also list demo:crate in VCAT with the exact same hash (must NOT be treated as a collision).
+            b.config.insert(RT_VCAT_CFG_KEY.clone(), lt_f1_build_vcat([
+                (0u8, crate_h, "demo:crate"),
+            ]))
+
+            assert rtw_resolve_item_hash_by_id28(mut b, id_ab).is_none()
+            assert b.item_hash_by_id28.lookup(id_ab) == .Some(0u64)
+            assert rtw_resolve_item_hash_by_id28(mut b, id_cd).is_none()
+            assert b.item_hash_by_id28.lookup(id_cd) == .Some(0u64)
+            assert rtw_resolve_item_hash_by_id28(mut b, crate_id28) == .Some(crate_h)
+            let k_crate: resource.ResourceKey = resource.key_new(.Item, crate_id28, 0u32)
+            assert rtw_resolve_storage_id_name(mut b, k_crate, .Item, false) == .Some("demo:crate")
+
+            // Nameless non-zero canonical_hashes def_id must return .None instead of falling through to id28.
+            let nameless_h: u64 = 0xCAFE_0000_0000_0001u64
+            b.sim.canonical_hashes.insert(rtw_def_hash_key(content.TBL_ITEM.to_u8(), crate_id28), nameless_h)
+            assert rtw_resolve_storage_id_name(mut b, k_crate, .Item, false).is_none()
+        }
+
+        // 3. VCAT-vs-MCNT collision fails closed in both orders, and sync_bridge_content_pack reload clears stale sentinel.
+        {
+            let pm: content.ContentPackBuilder = content.ContentPackBuilder.new()
+            content.ContentPackBuilder.add_item(mut pm, "demo", "col_11904", lt_sample_item_def())
+            let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move pm)
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_CONTENT_DEFS, 1u32, mcnt.view_of())
+            let clot_raw: Vec<u8> = pack.ClotBuilder.finish(move cb)
+            let caddr: u64 = RtC.mrt_alloc_zero(clot_raw.len())
+            assert caddr != 0u64
+            defer RtC.mrt_free(caddr)
+            sys.SysC.msys_mem_write(caddr, clot_raw.view_of())
+
+            let b: HostBridge = HostBridge.new()
+            b.config.insert(RT_VCAT_CFG_KEY.clone(), lt_f1_build_vcat([
+                (0u8, h_a, "demo:col_5354"),
+            ]))
+            // VCAT alone resolves cleanly.
+            assert rtw_resolve_item_hash_by_id28(mut b, id_ab) == .Some(h_a)
+            // Mount colliding MCNT pack -> sync_bridge_content_pack reloads and VCAT-vs-MCNT fails closed.
+            b.clot_addrs[0u64] = caddr
+            b.clot_lens[0u64] = clot_raw.len()
+            assert rtw_resolve_item_hash_by_id28(mut b, id_ab).is_none()
+            assert b.item_hash_by_id28.lookup(id_ab) == .Some(0u64)
+            // Unmount colliding MCNT pack -> sync_bridge_content_pack clears sentinel & re-syncs VCAT.
+            b.clot_addrs[0u64] = 0u64
+            b.clot_lens[0u64] = 0u64
+            assert rtw_resolve_item_hash_by_id28(mut b, id_ab) == .Some(h_a)
+
+            // Reverse order: MCNT resolved first, then colliding VCAT arrives.
+            let b2: HostBridge = HostBridge.new()
+            b2.clot_addrs[0u64] = caddr
+            b2.clot_lens[0u64] = clot_raw.len()
+            assert rtw_resolve_item_hash_by_id28(mut b2, id_ab) == .Some(h_b)
+            b2.config.insert(RT_VCAT_CFG_KEY.clone(), lt_f1_build_vcat([
+                (0u8, h_a, "demo:col_5354"),
+            ]))
+            assert rtw_resolve_item_hash_by_id28(mut b2, id_ab).is_none()
+            assert b2.item_hash_by_id28.lookup(id_ab) == .Some(0u64)
+        }
+    }
+}

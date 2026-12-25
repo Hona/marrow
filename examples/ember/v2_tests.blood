@@ -5500,7 +5500,7 @@ test "ember_v2_break_relocate_and_shutdown_preserve_fuel_coal" {
     let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 8.0f64 })
     let _: ai.EntityId = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 5.0f64, y: 64.0f64, z: 8.0f64 })
     let coal_hash: u64 = content.id_hash("minecraft", "coal")
-    let coal_drop_bits: u64 = resource.key_new(.Item, content.canonical_fold_id28(coal_hash), 0u32).bits
+    let coal_drop_bits: u64 = coal_hash
     let stone_hash: u64 = content.id_hash("minecraft", "stone")
 
     provide { marrow.SimHost(sim) } { on_init() }
@@ -7882,8 +7882,7 @@ test "ember_v2_forge_input_restricts_non_ore_items" {
             _ => assert false,
         }
     }
-    let dirt_drop_bits: u64 = resource.key_new(.Item, content.canonical_fold_id28(dirt_hash), 0u32).bits
-    assert v2t_count_dropped_item(sim, dirt_drop_bits) == 2i64
+    assert v2t_count_dropped_item(sim, dirt_hash) == 2i64
 }
 
 test "ember_v2_stale_player_slot_snapshot_rolls_back_and_refreshes" {

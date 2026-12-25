@@ -1207,24 +1207,16 @@ jobs:
             & $env:MARROW_BIN fuse examples/ember --compile --dev --sdk . -o $emberClot --lock (Join-Path $fuzzRoot 'ember.lock') --dispatch (Join-Path $fuzzRoot 'ember_dispatch.blood')
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $emberRaw = & $env:MARROW_BIN fuzz --clot $emberClot --dll $env:MARROW_LIB --seed 0x6D6172726F77 --runs 10 --steps 30 --fault-rate 0.05 --json
-            $emberEc = $LASTEXITCODE
-            # Require clean runtime execution (no error exit 2, no traps, MCNT GUI block discovered).
-            # Pre-existing ember:forge conservation violations are surfaced as warnings until fixed.
-            if ($emberEc -ne 0 -and $emberEc -ne 1) {
-              Write-Host "::error::ember fuzz smoke errored (exit $emberEc): $emberRaw"
-              exit $emberEc
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host $emberRaw
+              exit $LASTEXITCODE
             }
             $emberRep = $emberRaw | ConvertFrom-Json
-            $emberFatal = @($emberRep.violations | Where-Object { $_.kind -in @('trap', 'timeout') })
-            if ($emberRep.schema -ne 1 -or $emberRep.status -notin @('pass', 'fail') -or $emberRep.traps -ne 0 -or $emberFatal.Count -gt 0 -or $emberRep.blocks_discovered -lt 1 -or $emberRep.blocks_fuzzed -lt 1) {
-              Write-Host "::error::ember fuzz smoke invalid result: $emberRaw"
+            if ($emberRep.schema -ne 1 -or -not $emberRep.ok -or $emberRep.status -ne 'pass' -or $emberRep.traps -ne 0 -or $emberRep.violations.Count -ne 0 -or $emberRep.blocks_discovered -lt 1 -or $emberRep.blocks_fuzzed -lt 1) {
+              Write-Host "::error::ember fuzz smoke failed: $emberRaw"
               exit 1
             }
-            if ($emberRep.violations.Count -gt 0) {
-              Write-Host "::warning::ember fuzz smoke observed $($emberRep.violations.Count) conservation violation(s) on ember:forge (status=$($emberRep.status), traps=0)"
-            } else {
-              Write-Host "ember fuzz smoke passed ($($emberRep.total_steps) steps, $($emberRep.elapsed_ms) ms)"
-            }
+            Write-Host "ember fuzz smoke passed ($($emberRep.total_steps) steps, $($emberRep.elapsed_ms) ms)"
           } finally {
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $fuzzRoot
           }

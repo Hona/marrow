@@ -616,6 +616,7 @@ test "RuntimeWorld, RuntimeWorldRead, RuntimeWorldWrite, and RuntimeSave back on
 
         let b: HostBridge = HostBridge.new()
         b.active_mod_id = "siphon"
+        rt_register_item_id_name(mut b, rkey.bits, "minecraft:stone")
         // Seed a decoy block in b.sim; live world MUST ignore it.
         let decoy_dim: marrow.DimWorld = marrow.DimWorld.new(0i32)
         decoy_dim.blocks.insert(marrow.pack_block_pos(5i32, 64i32, 5i32), 999u32)
@@ -714,7 +715,7 @@ test "RuntimeWorld, RuntimeWorldRead, RuntimeWorldWrite, and RuntimeSave back on
         let .Some((op_slot, _fs, ns)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
         assert op_slot == wire.CMD_SET_PLAYER_SLOT && ns == 28u32
         let .Some((op_st, _fst, nst)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
-        assert op_st == wire.CMD_STORAGE_TRANSFER && nst == 40u32
+        assert op_st == wire.CMD_STORAGE_TRANSFER && nst == 55u32
     }
 }
 

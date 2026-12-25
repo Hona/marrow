@@ -5423,6 +5423,9 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
     b.sim.content_pack = Vec.new<u8>()
     b.extra_content_packs.clear()
     b.clot_mtag_tables.clear()
+    b.item_hash_by_id28.clear()
+    b.vcat_item_names_len = 0u64
+    b.vcat_item_names_hash = 0u64
     if !b.def_id_append_mode {
         b.block_hash_by_def_id.clear()
     }
@@ -5722,24 +5725,66 @@ pub fn clot_locate_bin_subtable(clot_addr: u64, clot_len: u64, fourcc: u32) -> O
     let base: u64 = clot_addr + sec_off
     let bhdr: [u8; 16] = [0u8; 16]
     sys.SysC.msys_mem_copy(base, mut bhdr)
-    let count: u64 = std.bytes.load_u32_le(bhdr, 0u64).to_u64()
-    let dir_bytes: u64 = count * 16u64
-    if count > 0u64 && count <= 1024u64 && dir_bytes <= sec_len - 16u64 {
-        let entry: [u8; 16] = [0u8; 16]
-        let i: u64 = 0u64
-        while i < count {
-            sys.SysC.msys_mem_copy(base + 16u64 + i * 16u64, mut entry)
-            if std.bytes.load_u32_le(entry, 0u64) == fourcc {
-                let off: u64 = std.bytes.load_u32_le(entry, 4u64).to_u64()
-                let len: u64 = std.bytes.load_u32_le(entry, 8u64).to_u64()
-                if off <= sec_len && len <= sec_len - off {
-                    return .Some((base + off, len))
-                }
-            }
-            i += 1u64
-        }
+    let .Some(count) = clot_bin_tables_hdr_count(bhdr, sec_len) else {
+        return .None
     }
-    .None
+    let dir_end: u64 = 16u64 + count * 16u64
+    let seen: [u32; 1024] = [0u32; 1024]
+    let entry: [u8; 16] = [0u8; 16]
+    let found: Option<(u64, u64)> = .None
+    let i: u64 = 0u64
+    while i < count {
+        sys.SysC.msys_mem_copy(base + 16u64 + i * 16u64, mut entry)
+        let .Some((tag, off, len)) = clot_bin_tables_check_entry(entry, dir_end, sec_len, seen[0u64..i]) else {
+            return .None
+        }
+        seen[i] = tag
+        if tag == fourcc {
+            found = .Some((base + off, len))
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn clot_bin_tables_hdr_count(bhdr: [u8; 16], sec_len: u64) -> Option<u64> {
+    if sec_len < 16u64 {
+        return .None
+    }
+    let count: u64 = std.bytes.load_u32_le(bhdr, 0u64).to_u64()
+    let r1: u32 = std.bytes.load_u32_le(bhdr, 4u64)
+    let r2: u32 = std.bytes.load_u32_le(bhdr, 8u64)
+    let r3: u32 = std.bytes.load_u32_le(bhdr, 12u64)
+    if r1 != 0u32 || r2 != 0u32 || r3 != 0u32 {
+        return .None
+    }
+    if count == 0u64 || count > 1024u64 || count * 16u64 > sec_len - 16u64 {
+        return .None
+    }
+    .Some(count)
+}
+
+priv fn clot_bin_tables_check_entry(
+    entry: [u8; 16],
+    dir_end: u64,
+    sec_len: u64,
+    seen: [u32],
+) -> Option<(u32, u64, u64)> {
+    let tag: u32 = std.bytes.load_u32_le(entry, 0u64)
+    let off: u64 = std.bytes.load_u32_le(entry, 4u64).to_u64()
+    let len: u64 = std.bytes.load_u32_le(entry, 8u64).to_u64()
+    let rsv: u32 = std.bytes.load_u32_le(entry, 12u64)
+    if rsv != 0u32 || off < dir_end || off > sec_len || len > sec_len - off {
+        return .None
+    }
+    let j: u64 = 0u64
+    while j < seen.len() {
+        if seen[j] == tag {
+            return .None
+        }
+        j += 1u64
+    }
+    .Some((tag, off, len))
 }
 
 /// Scans mounted `.clot` slots `0..255` in order and returns `(raw_sec_addr, elem_count, byte_len)`
@@ -6295,26 +6340,31 @@ priv fn clot_copy_bin_subtable_slot_mmap(
     if sys.SysC.msys_mmap_copy(slot, gen, sec_off, mut bhdr) != 16i64 {
         return CLOT_COPY_STALE
     }
-    let count: u64 = std.bytes.load_u32_le(bhdr, 0u64).to_u64()
-    let dir_bytes: u64 = count * 16u64
-    if count > 0u64 && count <= 1024u64 && dir_bytes <= sec_len - 16u64 {
-        let entry: [u8; 16] = [0u8; 16]
-        let i: u64 = 0u64
-        while i < count {
-            if sys.SysC.msys_mmap_copy(slot, gen, sec_off + 16u64 + i * 16u64, mut entry) != 16i64 {
-                return CLOT_COPY_STALE
-            }
-            if std.bytes.load_u32_le(entry, 0u64) == fourcc {
-                let off: u64 = std.bytes.load_u32_le(entry, 4u64).to_u64()
-                let len: u64 = std.bytes.load_u32_le(entry, 8u64).to_u64()
-                if off <= sec_len && len <= sec_len - off {
-                    return mmap_slot_copy_span(slot, gen, sec_off + off, len, mut out)
-                }
-            }
-            i += 1u64
-        }
+    let .Some(count) = clot_bin_tables_hdr_count(bhdr, sec_len) else {
+        return CLOT_COPY_MISS
     }
-    CLOT_COPY_MISS
+    let dir_end: u64 = 16u64 + count * 16u64
+    let seen: [u32; 1024] = [0u32; 1024]
+    let entry: [u8; 16] = [0u8; 16]
+    let found: Option<(u64, u64)> = .None
+    let i: u64 = 0u64
+    while i < count {
+        if sys.SysC.msys_mmap_copy(slot, gen, sec_off + 16u64 + i * 16u64, mut entry) != 16i64 {
+            return CLOT_COPY_STALE
+        }
+        let .Some((tag, off, len)) = clot_bin_tables_check_entry(entry, dir_end, sec_len, seen[0u64..i]) else {
+            return CLOT_COPY_MISS
+        }
+        seen[i] = tag
+        if tag == fourcc {
+            found = .Some((off, len))
+        }
+        i += 1u64
+    }
+    match found {
+        .Some((off, len)) => mmap_slot_copy_span(slot, gen, sec_off + off, len, mut out),
+        .None => CLOT_COPY_MISS,
+    }
 }
 
 /// Scans mounted `.clot` slots `0..255` in order and returns the saturating sum of recipe
