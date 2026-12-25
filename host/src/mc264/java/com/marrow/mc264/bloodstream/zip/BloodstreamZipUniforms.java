@@ -525,7 +525,7 @@ public final class BloodstreamZipUniforms {
     private final float[] mat16 = new float[16];
     private final float[] mat9 = new float[9];
     private final Matrix4f rotScratch = new Matrix4f();
-    private final BlockPos.MutableBlockPos eyeBlockScratch = new BlockPos.MutableBlockPos();
+    private BlockPos.MutableBlockPos eyeBlockScratch;
 
     public BloodstreamZipUniforms() {
         customHashToIdx.defaultReturnValue(-1);
@@ -769,6 +769,7 @@ public final class BloodstreamZipUniforms {
         }
 
         // Eye brightness (0..240).
+        if (eyeBlockScratch == null) eyeBlockScratch = new BlockPos.MutableBlockPos();
         eyeBlockScratch.set(camBlockX, camBlockY, camBlockZ);
         this.eyeBrightBlock = Math.max(0, Math.min(240, level.getBrightness(LightLayer.BLOCK, eyeBlockScratch) * 16));
         this.eyeBrightSky = Math.max(0, Math.min(240, level.getBrightness(LightLayer.SKY, eyeBlockScratch) * 16));
@@ -903,6 +904,7 @@ public final class BloodstreamZipUniforms {
         Biome b = bh != null ? bh.value() : null;
         if (b != null) {
             this.temperature = b.getBaseTemperature();
+            if (eyeBlockScratch == null) eyeBlockScratch = new BlockPos.MutableBlockPos();
             Biome.Precipitation ppt = b.getPrecipitationAt(eyeBlockScratch, level.getSeaLevel());
             this.biomePrecipitation = ppt == Biome.Precipitation.SNOW ? 2 : (ppt == Biome.Precipitation.RAIN ? 1 : 0);
             this.rainfall = b.hasPrecipitation() ? 0.5f : 0.0f;
