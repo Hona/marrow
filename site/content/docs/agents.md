@@ -89,7 +89,7 @@ marrow diff-png before.png after.png --diff-out diff.png --json
 marrow record --scenario script.json --out clip.webm
 ```
 
-For CI and headless recording workflows, validate specs with `marrow e2e --validate`, run property suites with `marrow prop`, record headless clips with `marrow record`, check golden PNGs with `marrow snapshot`, and verify parity crops with `marrow parity`.
+For CI and headless recording workflows, validate specs with `marrow e2e --validate`, run property suites with `marrow prop`, record headless clips with `marrow record`, check golden PNGs with `marrow snapshot`, and verify parity crops with `marrow parity`. Mark prerequisite scenario steps or assertions with `"required": true`, or pass `--fail-fast` to `marrow e2e` or `marrow mc-driver`, to skip remaining steps (except the first authenticated `POST /act` `{"type":"quit"}` step) and report `skipped` and `aborted_at` in JSON output.
 
 ## Connect an MCP client {#mcp}
 

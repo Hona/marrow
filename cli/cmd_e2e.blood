@@ -45,7 +45,7 @@ pub const E2E_MAX_FORBID_PATTERNS: u64 = 128u64
 
 priv const E2E_LOG_EXCERPT_MAX: u64 = 512u64
 
-priv const E2E_USAGE: str = "usage: marrow e2e [--scenario <path.json> | --dir <dir>] [--control <control.json> | --gamedir <dir>] [--out-dir <dir>] [--contact-sheet <path.png>] [--strict-input] [--strict-logs] [--dry-run | --validate] [--timeout-ms <u64>] [--json]"
+priv const E2E_USAGE: str = "usage: marrow e2e [--scenario <path.json> | --dir <dir>] [--control <control.json> | --gamedir <dir>] [--out-dir <dir>] [--contact-sheet <path.png>] [--strict-input] [--strict-logs] [--fail-fast] [--dry-run | --validate] [--timeout-ms <u64>] [--json]"
 
 /// Default poll timeout in milliseconds for `wait_state` steps.
 pub const E2E_DEFAULT_WAIT_STATE_TIMEOUT_MS: u64 = 5000u64
@@ -79,6 +79,8 @@ pub struct E2eOptions {
     pub strict_input: bool
     /// True when `--strict-logs` was passed (scans `/logs`, `host_diag`, `latest.log`, `stdout`/`stderr`).
     pub strict_logs: bool
+    /// True when `--fail-fast` was passed (treats every step and assertion as `required`).
+    pub fail_fast: bool
     /// True when `--dry-run` or `--validate` was passed (no live Minecraft required).
     pub dry_run: bool
     /// Default HTTP request timeout in milliseconds.
@@ -263,6 +265,8 @@ pub struct E2eStep {
     pub expect_status: u32
     /// Validated raw JSON object payload for structured assertions and optional HTTP step metadata.
     pub spec_json: str
+    /// When true, a failure skips remaining steps (except a shutdown `quit` step) and assertions.
+    pub required: bool
 }
 
 /// One validated E2E scenario document.
@@ -324,6 +328,8 @@ pub struct E2eStepResult {
     pub label: str
     /// True when the step or assertion succeeded.
     pub ok: bool
+    /// True when the step or assertion was skipped after an earlier required or `--fail-fast` failure.
+    pub skipped: bool
     /// HTTP status code returned by the agent server, or `0` for non-HTTP / dry-run / transport errors.
     pub status: u32
     /// Wall-clock elapsed time for this step in milliseconds.
@@ -346,6 +352,10 @@ pub struct E2eScenarioReport {
     pub passed: u64
     /// Count of failing steps and assertions.
     pub failed: u64
+    /// Count of steps and assertions skipped after a required or `--fail-fast` failure.
+    pub skipped: u64
+    /// Zero-based index of the first required or `--fail-fast` step or assertion whose failure ended the run.
+    pub aborted_at: Option<u64>
     /// Total scenario elapsed time in milliseconds.
     pub elapsed_ms: u64
     /// Ordered per-step and per-assertion outcomes.
@@ -415,6 +425,8 @@ priv struct E2eRunState {
     pub saved_shots: Vec<E2eSavedShot>
     pub keyframes: Vec<E2eKeyframe>
     pub strict_logs: bool
+    pub fail_fast: bool
+    pub aborted_at: Option<u64>
     pub registered_probes: Vec<(i32, i32, i32, i32)>
     pub child_pid: u64
     pub child_died: bool
@@ -510,6 +522,7 @@ priv fn e2e_make_step(kind: E2eStepKind, is_assertion: bool, label: str) -> E2eS
         header_origin: "",
         expect_status: 0u32,
         spec_json: "",
+        required: false,
     }
 }
 
@@ -537,6 +550,8 @@ priv fn e2e_new_run_state(game_dir: str) -> E2eRunState {
         saved_shots: Vec.new<E2eSavedShot>(),
         keyframes: Vec.new<E2eKeyframe>(),
         strict_logs: false,
+        fail_fast: false,
+        aborted_at: .None,
         registered_probes: Vec.new<(i32, i32, i32, i32)>(),
         child_pid: 0u64,
         child_died: false,
@@ -1662,6 +1677,43 @@ priv fn e2e_is_quit_action_body(body_json: str) -> bool {
     }
 }
 
+priv fn e2e_is_shutdown_quit_step(step: E2eStep) -> bool {
+    if !(step.kind is .Act) {
+        return false
+    }
+    if step.auth_mode == .Some(false) {
+        return false
+    }
+    if step.header_origin.len() > 0u64 {
+        return false
+    }
+    if e2e_step_want_status(step) != 200u32 {
+        return false
+    }
+    e2e_is_quit_action_body(step.body_json)
+}
+
+priv fn e2e_should_skip_after_abort(step: E2eStep, quit_sent: bool) -> bool {
+    quit_sent || !e2e_is_shutdown_quit_step(step)
+}
+
+priv fn e2e_make_skipped_result(idx: u64, kind: str, label: str, abort_idx: u64) -> E2eStepResult {
+    E2eStepResult {
+        index: idx,
+        kind: kind.clone(),
+        label: label.clone(),
+        ok: false,
+        skipped: true,
+        status: 0u32,
+        elapsed_ms: 0u64,
+        detail: "skipped after failed step #${abort_idx}",
+    }
+}
+
+priv fn e2e_make_skipped_step_result(idx: u64, step: E2eStep, abort_idx: u64) -> E2eStepResult {
+    e2e_make_skipped_result(idx, e2e_step_kind_name(step.kind), step.label, abort_idx)
+}
+
 priv fn e2e_gamedir_from_control_path(cp: str) -> str {
     let suffix_a: str = "/.marrow/control.json"
     let suffix_b: str = "\\.marrow\\control.json"
@@ -1688,6 +1740,7 @@ pub fn parse_e2e_args(args: [str]) -> Result<E2eOptions, str> {
     let contact_sheet_path: str = ""
     let strict_input: bool = false
     let strict_logs: bool = false
+    let fail_fast: bool = false
     let dry_run: bool = false
     let timeout_ms: u64 = DEFAULT_E2E_TIMEOUT_MS
     let as_json: bool = false
@@ -1704,6 +1757,8 @@ pub fn parse_e2e_args(args: [str]) -> Result<E2eOptions, str> {
             strict_input = true
         } else if a == "--strict-logs" {
             strict_logs = true
+        } else if a == "--fail-fast" {
+            fail_fast = true
         } else if a == "--json" {
             as_json = true
         } else if a == "--contact-sheet" {
@@ -1801,6 +1856,7 @@ pub fn parse_e2e_args(args: [str]) -> Result<E2eOptions, str> {
         contact_sheet_path: move contact_sheet_path,
         strict_input: strict_input,
         strict_logs: strict_logs,
+        fail_fast: fail_fast,
         dry_run: dry_run,
         timeout_ms: timeout_ms,
         as_json: as_json,
@@ -2188,7 +2244,7 @@ priv fn e2e_parse_logs_absent(obj: std.json.Cursor, is_assertion: bool, ctx: str
 }
 
 priv fn e2e_is_common_step_meta_key(k: str) -> bool {
-    k == "phase" || k == "note" || k == "requires"
+    k == "phase" || k == "note" || k == "requires" || k == "required"
 }
 
 priv fn e2e_is_assert_meta_key(k: str) -> bool {
@@ -3827,7 +3883,13 @@ priv fn e2e_parse_assertion(
         .Err(msg) => return .Err(msg.clone()),
     }
     match e2e_try_parse_assertion_kind(kind_str, "type", obj, true, default_golden, def_full, def_crop, ctx) {
-        .Some(res) => move res,
+        .Some(res) => {
+            let step: E2eStep = res?
+            if e2e_opt_bool_field(obj, "required", ctx)? is .Some(req) {
+                step.required = req
+            }
+            .Ok(move step)
+        },
         .None => .Err("${ctx}: unsupported assertion type '${kind_str}'"),
     }
 }
@@ -4311,6 +4373,20 @@ priv fn e2e_build_flat_wait_body(obj: std.json.Cursor, ctx: str) -> Result<(str,
 }
 
 priv fn e2e_parse_step(
+    obj: std.json.Cursor,
+    default_golden: str,
+    def_full: f64,
+    def_crop: f64,
+    ctx: str,
+) -> Result<E2eStep, str> {
+    let step: E2eStep = e2e_parse_step_inner(obj, default_golden, def_full, def_crop, ctx)?
+    if e2e_opt_bool_field(obj, "required", ctx)? is .Some(req) {
+        step.required = req
+    }
+    .Ok(move step)
+}
+
+priv fn e2e_parse_step_inner(
     obj: std.json.Cursor,
     default_golden: str,
     def_full: f64,
@@ -8995,6 +9071,7 @@ pub fn run_e2e_dry(sc: E2eScenario, source: str) -> E2eScenarioReport {
             kind: e2e_step_kind_name(sc.steps[i].kind),
             label: sc.steps[i].label.clone(),
             ok: true,
+            skipped: false,
             status: 0u32,
             elapsed_ms: 0u64,
             detail: "validated (dry-run)",
@@ -9009,6 +9086,7 @@ pub fn run_e2e_dry(sc: E2eScenario, source: str) -> E2eScenarioReport {
             kind: e2e_step_kind_name(sc.assertions[j].kind),
             label: sc.assertions[j].label.clone(),
             ok: true,
+            skipped: false,
             status: 0u32,
             elapsed_ms: 0u64,
             detail: "validated (dry-run)",
@@ -9023,6 +9101,8 @@ pub fn run_e2e_dry(sc: E2eScenario, source: str) -> E2eScenarioReport {
         total_steps: total,
         passed: total,
         failed: 0u64,
+        skipped: 0u64,
+        aborted_at: .None,
         elapsed_ms: 0u64,
         results: move results,
     }
@@ -9588,20 +9668,6 @@ priv fn e2e_ensure_bench(
     }
 }
 
-priv fn e2e_exec_one_step(
-    sc: E2eScenario,
-    step: E2eStep,
-    idx: u64,
-    ctrl: ControlInfo,
-    out_dir: str,
-    cli_timeout_ms: u64,
-    mut st: E2eRunState,
-) -> E2eStepResult needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
-    provide { E2eSysRawHttp } {
-        e2e_exec_one_step_with_http(sc, step, idx, ctrl, out_dir, cli_timeout_ms, mut st)
-    }
-}
-
 priv fn e2e_exec_one_step_with_http(
     sc: E2eScenario,
     step: E2eStep,
@@ -9687,6 +9753,7 @@ priv fn e2e_exec_one_step_with_http(
                         kind: move kind_name,
                         label: step.label.clone(),
                         ok: false,
+                        skipped: false,
                         status: 0u32,
                         elapsed_ms: e2e_elapsed_ms(t0, ts),
                         detail: move smsg,
@@ -9699,7 +9766,9 @@ priv fn e2e_exec_one_step_with_http(
                 && !st.quit_sent
                 && e2e_is_quit_action_body(step.body_json)
             {
-                e2e_sync_block_probes_before_quit(sc, ctrl, timeout_ms, mut st)
+                if st.aborted_at is .None {
+                    e2e_sync_block_probes_before_quit(sc, ctrl, timeout_ms, mut st)
+                }
                 if sc.forbidden_log_patterns.len() > 0u64 {
                     if e2e_check_forbidden_logs_before_quit(ctrl, timeout_ms, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
                         pre_quit_log_err = move msg
@@ -10632,6 +10701,7 @@ priv fn e2e_exec_one_step_with_http(
         kind: move kind_name,
         label: step.label.clone(),
         ok: ok,
+        skipped: false,
         status: status,
         elapsed_ms: e2e_elapsed_ms(t0, t1),
         detail: move detail,
@@ -10658,7 +10728,7 @@ priv fn run_e2e_scenario_with_gamedir(
     cli_timeout_ms: u64,
 ) -> E2eScenarioReport needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
     let unused_kf: Vec<E2eKeyframe> = Vec.new<E2eKeyframe>()
-    run_e2e_scenario_with_gamedir_collect(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms, false, mut unused_kf)
+    run_e2e_scenario_with_gamedir_collect(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms, false, false, mut unused_kf)
 }
 
 priv fn run_e2e_scenario_with_gamedir_collect(
@@ -10669,10 +10739,11 @@ priv fn run_e2e_scenario_with_gamedir_collect(
     out_dir: str,
     cli_timeout_ms: u64,
     force_strict_logs: bool,
+    fail_fast: bool,
     mut keyframes_out: Vec<E2eKeyframe>,
 ) -> E2eScenarioReport needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
     provide { E2eSysRawHttp } {
-        run_e2e_scenario_with_http_collect(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms, force_strict_logs, mut keyframes_out)
+        run_e2e_scenario_with_http_collect(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms, force_strict_logs, fail_fast, mut keyframes_out)
     }
 }
 
@@ -10685,7 +10756,7 @@ priv fn run_e2e_scenario_with_http(
     cli_timeout_ms: u64,
 ) -> E2eScenarioReport needs { std.sys.Fs, std.sys.Clock, sys.SysC, E2eRawHttp } {
     let unused_kf: Vec<E2eKeyframe> = Vec.new<E2eKeyframe>()
-    run_e2e_scenario_with_http_collect(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms, false, mut unused_kf)
+    run_e2e_scenario_with_http_collect(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms, false, false, mut unused_kf)
 }
 
 priv fn run_e2e_scenario_with_http_collect(
@@ -10696,16 +10767,19 @@ priv fn run_e2e_scenario_with_http_collect(
     out_dir: str,
     cli_timeout_ms: u64,
     force_strict_logs: bool,
+    fail_fast: bool,
     mut keyframes_out: Vec<E2eKeyframe>,
 ) -> E2eScenarioReport needs { std.sys.Fs, std.sys.Clock, sys.SysC, E2eRawHttp } {
     let t0: u64 = std.sys.Clock.now()
     let st: E2eRunState = e2e_new_run_state(game_dir)
     let want_strict_logs: bool = sc.strict_logs || force_strict_logs
     st.strict_logs = want_strict_logs
+    st.fail_fast = fail_fast
     let total: u64 = sc.steps.len() + sc.assertions.len()
     let results: Vec<E2eStepResult> = Vec.with_capacity<E2eStepResult>(total + 2u64)
     let passed: u64 = 0u64
     let failed: u64 = 0u64
+    let skipped: u64 = 0u64
     let idx: u64 = 0u64
 
     let pre_probes: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
@@ -10718,8 +10792,24 @@ priv fn run_e2e_scenario_with_http_collect(
 
     let i: u64 = 0u64
     while i < sc.steps.len() {
+        if st.aborted_at is .Some(abort_idx) {
+            if e2e_should_skip_after_abort(sc.steps[i], st.quit_sent) {
+                skipped += 1u64
+                results.push(e2e_make_skipped_step_result(idx, sc.steps[i], abort_idx))
+                idx += 1u64
+                i += 1u64
+                continue
+            }
+        }
         let r: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.steps[i], idx, ctrl, out_dir, cli_timeout_ms, mut st)
-        if r.ok { passed += 1u64 } else { failed += 1u64 }
+        if r.ok {
+            passed += 1u64
+        } else {
+            failed += 1u64
+            if (sc.steps[i].required || st.fail_fast) && st.aborted_at is .None {
+                st.aborted_at = .Some(idx)
+            }
+        }
         results.push(move r)
         idx += 1u64
         i += 1u64
@@ -10735,6 +10825,7 @@ priv fn run_e2e_scenario_with_http_collect(
                 kind: "logs_absent",
                 label: "forbidden_log_patterns",
                 ok: false,
+                skipped: false,
                 status: 0u32,
                 elapsed_ms: e2e_elapsed_ms(lt0, std.sys.Clock.now()),
                 detail: move msg,
@@ -10744,8 +10835,22 @@ priv fn run_e2e_scenario_with_http_collect(
     }
     let j: u64 = 0u64
     while j < sc.assertions.len() {
+        if st.aborted_at is .Some(abort_idx) {
+            skipped += 1u64
+            results.push(e2e_make_skipped_step_result(idx, sc.assertions[j], abort_idx))
+            idx += 1u64
+            j += 1u64
+            continue
+        }
         let r: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.assertions[j], idx, ctrl, out_dir, cli_timeout_ms, mut st)
-        if r.ok { passed += 1u64 } else { failed += 1u64 }
+        if r.ok {
+            passed += 1u64
+        } else {
+            failed += 1u64
+            if (sc.assertions[j].required || st.fail_fast) && st.aborted_at is .None {
+                st.aborted_at = .Some(idx)
+            }
+        }
         results.push(move r)
         idx += 1u64
         j += 1u64
@@ -10778,6 +10883,7 @@ priv fn run_e2e_scenario_with_http_collect(
                     kind: "strict_logs",
                     label: "strict_logs",
                     ok: true,
+                    skipped: false,
                     status: 0u32,
                     elapsed_ms: e2e_elapsed_ms(sl0, std.sys.Clock.now()),
                     detail: move msg,
@@ -10790,6 +10896,7 @@ priv fn run_e2e_scenario_with_http_collect(
                     kind: "strict_logs",
                     label: "strict_logs",
                     ok: false,
+                    skipped: false,
                     status: 0u32,
                     elapsed_ms: e2e_elapsed_ms(sl0, std.sys.Clock.now()),
                     detail: move msg,
@@ -10809,6 +10916,8 @@ priv fn run_e2e_scenario_with_http_collect(
         total_steps: total,
         passed: passed,
         failed: failed,
+        skipped: skipped,
+        aborted_at: st.aborted_at,
         elapsed_ms: e2e_elapsed_ms(t0, t1),
         results: move results,
     }
@@ -10827,6 +10936,9 @@ priv fn e2e_push_result_json(mut b: std.bytes.Bytes, r: E2eStepResult) {
     json_push_str(mut b, r.label)
     b.push_str(",\"ok\":")
     b.push_str(if r.ok { "true" } else { "false" })
+    if r.skipped {
+        b.push_str(",\"skipped\":true")
+    }
     b.push_str(",\"status\":")
     b.push_u64(r.status.to_u64())
     b.push_str(",\"elapsed_ms\":")
@@ -10845,6 +10957,13 @@ priv fn e2e_push_report_json(mut b: std.bytes.Bytes, rep: E2eScenarioReport) {
     b.push_u64(rep.passed)
     b.push_str(",\"failed\":")
     b.push_u64(rep.failed)
+    b.push_str(",\"skipped\":")
+    b.push_u64(rep.skipped)
+    b.push_str(",\"aborted_at\":")
+    match rep.aborted_at {
+        .Some(ai) => b.push_u64(ai),
+        .None => b.push_str("null"),
+    }
     b.push_str(",\"elapsed_ms\":")
     b.push_u64(rep.elapsed_ms)
     if rep.dry_run {
@@ -10874,6 +10993,7 @@ pub fn format_e2e_batch_json(label: str, reports: [E2eScenarioReport], dry_run: 
     let total_steps: u64 = 0u64
     let passed: u64 = 0u64
     let failed: u64 = 0u64
+    let skipped: u64 = 0u64
     let passed_sc: u64 = 0u64
     let failed_sc: u64 = 0u64
     let i: u64 = 0u64
@@ -10881,6 +11001,7 @@ pub fn format_e2e_batch_json(label: str, reports: [E2eScenarioReport], dry_run: 
         total_steps += reports[i].total_steps
         passed += reports[i].passed
         failed += reports[i].failed
+        skipped += reports[i].skipped
         if reports[i].failed == 0u64 {
             passed_sc += 1u64
         } else {
@@ -10897,6 +11018,8 @@ pub fn format_e2e_batch_json(label: str, reports: [E2eScenarioReport], dry_run: 
     b.push_u64(passed)
     b.push_str(",\"failed\":")
     b.push_u64(failed)
+    b.push_str(",\"skipped\":")
+    b.push_u64(skipped)
     b.push_str(",\"elapsed_ms\":")
     b.push_u64(elapsed_ms)
     if dry_run {
@@ -10940,7 +11063,12 @@ pub fn format_e2e_batch_json(label: str, reports: [E2eScenarioReport], dry_run: 
 pub fn format_e2e_report_text(rep: E2eScenarioReport) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + rep.results.len() * 96u64)
     let mode: str = if rep.dry_run { " [validate]" } else { "" }
-    b.push_str("scenario: ${rep.scenario}${mode} (${rep.total_steps} steps, ${rep.passed} passed, ${rep.failed} failed, ${rep.elapsed_ms} ms)\n")
+    let skip_part: str = if rep.skipped > 0u64 { ", ${rep.skipped} skipped" } else { "" }
+    let abort_part: str = match rep.aborted_at {
+        .Some(ai) => ", aborted at #${ai}",
+        .None => "",
+    }
+    b.push_str("scenario: ${rep.scenario}${mode} (${rep.total_steps} steps, ${rep.passed} passed, ${rep.failed} failed${skip_part}${abort_part}, ${rep.elapsed_ms} ms)\n")
     parity_pad_right(mut b, "#", 4u64)
     parity_pad_right(mut b, "RESULT", 7u64)
     parity_pad_right(mut b, "KIND", 21u64)
@@ -10951,7 +11079,8 @@ pub fn format_e2e_report_text(rep: E2eScenarioReport) -> str {
     while i < rep.results.len() {
         let r: E2eStepResult = rep.results[i]
         parity_pad_right(mut b, fmt_u64(r.index), 4u64)
-        parity_pad_right(mut b, if r.ok { "PASS" } else { "FAIL" }, 7u64)
+        let res_lbl: str = if r.skipped { "SKIP" } else if r.ok { "PASS" } else { "FAIL" }
+        parity_pad_right(mut b, res_lbl, 7u64)
         parity_pad_right(mut b, r.kind, 21u64)
         let http_s: str = if r.status > 0u32 { fmt_u64(r.status.to_u64()) } else { "-" }
         parity_pad_right(mut b, http_s, 5u64)
@@ -10970,7 +11099,7 @@ pub fn format_e2e_report_text(rep: E2eScenarioReport) -> str {
 priv fn e2e_emit_err(as_json: bool, msg: str) needs { std.sys.Stdio } {
     if as_json {
         let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + msg.len())
-        b.push_str("{\"scenario\":\"\",\"total_steps\":0,\"passed\":0,\"failed\":1,\"elapsed_ms\":0,\"error\":")
+        b.push_str("{\"scenario\":\"\",\"total_steps\":0,\"passed\":0,\"failed\":1,\"skipped\":0,\"aborted_at\":null,\"elapsed_ms\":0,\"error\":")
         json_push_str(mut b, msg)
         b.push_str(",\"results\":[]}")
         out_line(bytes_to_str_lossy(b))
@@ -11015,6 +11144,19 @@ pub fn cmd_e2e(args: [str]) -> i32 needs {
     std.sys.Env,
     std.sys.Clock,
     sys.SysC,
+} {
+    provide { E2eSysRawHttp } {
+        cmd_e2e_with_http(args)
+    }
+}
+
+priv fn cmd_e2e_with_http(args: [str]) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    sys.SysC,
+    E2eRawHttp,
 } {
     let want_json: bool = false
     let ai: u64 = 0u64
@@ -11137,7 +11279,7 @@ pub fn cmd_e2e(args: [str]) -> i32 needs {
         let all_keyframes: Vec<E2eKeyframe> = Vec.new<E2eKeyframe>()
         let i: u64 = 0u64
         while i < scenarios.len() {
-            let rep: E2eScenarioReport = run_e2e_scenario_with_gamedir_collect(
+            let rep: E2eScenarioReport = run_e2e_scenario_with_http_collect(
                 scenarios[i],
                 sources[i],
                 ctrl,
@@ -11145,6 +11287,7 @@ pub fn cmd_e2e(args: [str]) -> i32 needs {
                 opts.out_dir,
                 opts.timeout_ms,
                 opts.strict_logs,
+                opts.fail_fast,
                 mut all_keyframes,
             )
             total_failed += rep.failed
@@ -13033,9 +13176,9 @@ test "cli_e2e_rejects_unknown_step_and_assertion_keys" {
     let si: u64 = 0u64
     while si < step_cases.len() {
         let (kind_lbl, body) = step_cases[si]
-        let ok_doc: str = "{\"id\":\"s${si}\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{${body},\"phase\":\"p\",\"note\":\"n\",\"requires\":\"r\"}],\"assertions\":[]}"
+        let ok_doc: str = "{\"id\":\"s${si}\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{${body},\"phase\":\"p\",\"note\":\"n\",\"requires\":\"r\",\"required\":true}],\"assertions\":[]}"
         match parse_e2e_scenario_json(ok_doc) {
-            .Ok(_) => (),
+            .Ok(sc_ok) => assert sc_ok.steps[0u64].required,
             .Err(msg) => std.r#test.assert_msg(false, "valid step ${kind_lbl} rejected: ${msg}"),
         }
         let bad_doc: str = "{\"id\":\"s${si}\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{${body},\"bogus_key\":1}],\"assertions\":[]}"
@@ -13085,9 +13228,9 @@ test "cli_e2e_rejects_unknown_step_and_assertion_keys" {
     let ai: u64 = 0u64
     while ai < assert_cases.len() {
         let (kind_lbl, body) = assert_cases[ai]
-        let ok_doc: str = "{\"id\":\"a${ai}\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{${body},\"phase\":\"p\",\"note\":\"n\",\"requires\":\"r\"}]}"
+        let ok_doc: str = "{\"id\":\"a${ai}\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{${body},\"phase\":\"p\",\"note\":\"n\",\"requires\":\"r\",\"required\":true}]}"
         match parse_e2e_scenario_json(ok_doc) {
-            .Ok(_) => (),
+            .Ok(sc_ok) => assert sc_ok.assertions[0u64].required,
             .Err(msg) => std.r#test.assert_msg(false, "valid assertion ${kind_lbl} rejected: ${msg}"),
         }
         let bad_a: str = "{\"id\":\"a${ai}\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{${body},\"bogus_key\":1}]}"
@@ -13651,5 +13794,423 @@ priv layer E2eRecordErrMockRawHttp(mode: u8): E2eRawHttp {
             i += 1u64
         }
         wb.len().to_i64().to_i32()
+    }
+}
+
+priv struct E2eFailFastMockState {
+    pub req_lines: Vec<str>
+    pub act_bodies: Vec<str>
+    pub fail_quit: bool
+}
+
+priv layer E2eFailFastMockHttp(state: std.sync.Shared<std.sync.Mutex<E2eFailFastMockState>>): E2eRawHttp {
+    fn exchange(_port: u32, req: [u8], mut resp_out: [u8], _timeout_ms: u32) -> i32 {
+        let first: str = e2e_mock_first_line(req)
+        let raw_req: str = slice_to_str_lossy(req)
+        let has_auth: bool = raw_req.contains("Authorization: Bearer ")
+        let req_body: str = e2e_probe_mock_body(req)
+        let (status_line, body): (str, str) = std.sync.Shared.with_mutex(state) { mut s =>
+            s.req_lines.push(first.clone())
+            if first.starts_with("GET /state ") {
+                if !has_auth {
+                    ("401 Unauthorized", "{\"error\":\"unauthorized\"}")
+                } else {
+                    ("200 OK", "{\"ok\":true,\"trap_count\":0,\"failed_mods\":0,\"dropped_commands\":0,\"quarantined_count\":0,\"screen\":\"hud\"}")
+                }
+            } else if first.starts_with("GET /tree ") {
+                ("200 OK", "{\"nodes\":[]}")
+            } else if first.starts_with("GET /bench ") {
+                ("500 Internal Server Error", "{\"error\":\"bench_fail\"}")
+            } else if first.starts_with("GET /logs") {
+                ("200 OK", "{\"entries\":[]}")
+            } else if first.starts_with("GET /events") {
+                ("200 OK", "{\"events\":[]}")
+            } else if first.starts_with("POST /act ") {
+                s.act_bodies.push(req_body.clone())
+                if req_body.contains("\"quit\"") && s.fail_quit {
+                    ("500 Internal Server Error", "{\"error\":\"quit_fail\"}")
+                } else if req_body.contains("/fail") {
+                    ("500 Internal Server Error", "{\"error\":\"cmd_fail\"}")
+                } else {
+                    ("200 OK", "{\"ok\":true}")
+                }
+            } else {
+                ("200 OK", "{\"ok\":true}")
+            }
+        }
+        let rb: [u8] = body
+        let wire: str = "HTTP/1.1 ${status_line}\r\nContent-Type: application/json\r\nContent-Length: ${rb.len()}\r\nConnection: close\r\n\r\n${body}"
+        let wb: [u8] = wire
+        if wb.len() > resp_out.len() {
+            return -5i32
+        }
+        let i: u64 = 0u64
+        while i < wb.len() {
+            resp_out[i] = wb[i]
+            i += 1u64
+        }
+        wb.len().to_i64().to_i32()
+    }
+}
+
+priv fn e2e_ff_mock_reset(mock: std.sync.Shared<std.sync.Mutex<E2eFailFastMockState>>, fail_quit: bool) {
+    std.sync.Shared.with_mutex(mock) { mut s =>
+        s.req_lines.clear()
+        s.act_bodies.clear()
+        s.fail_quit = fail_quit
+    }
+}
+
+priv fn e2e_ff_mock_snapshot(mock: std.sync.Shared<std.sync.Mutex<E2eFailFastMockState>>) -> (Vec<str>, Vec<str>) {
+    std.sync.Shared.with_mutex(mock) { s =>
+        (s.req_lines.clone(), s.act_bodies.clone())
+    }
+}
+
+test "cli_e2e_required_step_parsing_and_validation" {
+    // 1. CLI arg parsing defaults fail_fast to false and accepts --fail-fast.
+    match parse_e2e_args(["e2e", "--scenario", "a.json"]) {
+        .Ok(o) => assert !o.fail_fast,
+        .Err(msg) => std.r#test.assert_msg(false, msg),
+    }
+    match parse_e2e_args(["e2e", "--scenario", "a.json", "--fail-fast", "--validate"]) {
+        .Ok(o) => assert o.fail_fast && o.dry_run,
+        .Err(msg) => std.r#test.assert_msg(false, msg),
+    }
+    assert E2E_USAGE.contains("[--fail-fast]")
+
+    // 2. Omitted, false, and true across HTTP, shorthand, wait, click_node, hover_node, and assertions.
+    let ok_doc: str = """
+    {
+      "id": "req_parse",
+      "mc_versions": ["26.4.1"],
+      "preamble": [
+        {"type": "state", "required": true},
+        {"method": "GET", "path": "/tree", "required": false}
+      ],
+      "steps": [
+        {"type": "state"},
+        {"type": "tree", "required": false},
+        {"method": "GET", "path": "/state", "required": true},
+        {"type": "wait", "frames": 2, "required": true},
+        {"type": "click_node", "id": "mod:a/b", "required": true},
+        {"type": "hover_node", "id": "mod:a/b", "required": true},
+        {"type": "wait_state", "field": "ok", "value": true, "required": true}
+      ],
+      "reload_steps": [
+        {"type": "state", "required": true}
+      ],
+      "assertions": [
+        {"type": "state_eq", "field": "ok", "value": true},
+        {"type": "ring_counters", "dropped_commands": 0, "required": true},
+        {"type": "conduit_state", "pos": [1, 64, 3], "types": 4, "required": true}
+      ]
+    }
+    """
+    match parse_e2e_scenario_json(ok_doc) {
+        .Ok(sc) => {
+            assert !sc.steps[0u64].required
+            assert !sc.steps[1u64].required
+            assert sc.steps[2u64].required
+            assert sc.steps[3u64].required
+            assert sc.steps[3u64].body_json == "{\"frames\":2}"
+            assert sc.steps[4u64].required
+            assert sc.steps[5u64].required
+            assert sc.steps[6u64].required
+            assert !sc.assertions[0u64].required
+            assert sc.assertions[1u64].required
+            assert sc.assertions[2u64].required
+            assert eval_e2e_ring_counters("{\"dropped_commands\":0}", "", sc.assertions[1u64].spec_json) is .Ok
+            assert eval_e2e_conduit_state("{\"conduits\":[{\"pos\":[1,64,3],\"types\":4}]}", sc.assertions[2u64].spec_json) is .Ok
+            let dry: E2eScenarioReport = run_e2e_dry(sc, "mem")
+            assert dry.skipped == 0u64 && dry.aborted_at is .None
+            assert !dry.results[0u64].skipped
+        },
+        .Err(msg) => std.r#test.assert_msg(false, "valid required doc rejected: ${msg}"),
+    }
+
+    // Metadata-only wait and ring_counters still reject missing predicates/counters.
+    assert parse_e2e_scenario_json("{\"id\":\"w0\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"wait\",\"required\":true}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"r0\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{\"type\":\"ring_counters\",\"required\":true}]}") is .Err
+
+    // Nested inventory_check.contains[] must still reject `required` as an unknown key.
+    e2e_test_expect_unknown_key(
+        "{\"id\":\"ic_req\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{\"type\":\"inventory_check\",\"pos\":[0,64,0],\"contains\":[{\"id\":\"minecraft:stone\",\"required\":true}]}]}",
+        "assertions[0].contains[0]",
+        "inventory_check.contains",
+        "required",
+    )
+
+    // Unknown key error still wins over invalid `required` type.
+    e2e_test_expect_unknown_key(
+        "{\"id\":\"uk_req\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\",\"bogus\":1,\"required\":\"yes\"}],\"assertions\":[]}",
+        "steps[0]",
+        "state",
+        "bogus",
+    )
+
+    // 3. Reject every non-boolean `required` value cleanly across all step/assertion lists.
+    let bad_vals: [str; 7] = ["\"true\"", "\"false\"", "1", "0", "null", "[]", "{}"]
+    let bi: u64 = 0u64
+    while bi < bad_vals.len() {
+        let bv: str = bad_vals[bi]
+        let docs: [(str, str); 5] = [
+            ("steps[0].required", "{\"id\":\"b\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\",\"required\":${bv}}],\"assertions\":[]}"),
+            ("steps[0].required", "{\"id\":\"b\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"method\":\"GET\",\"path\":\"/state\",\"required\":${bv}}],\"assertions\":[]}"),
+            ("preamble[0].required", "{\"id\":\"b\",\"mc_versions\":[\"26.4.1\"],\"preamble\":[{\"type\":\"tree\",\"required\":${bv}}],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}"),
+            ("reload_steps[0].required", "{\"id\":\"b\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"reload_steps\":[{\"type\":\"tree\",\"required\":${bv}}],\"assertions\":[]}"),
+            ("assertions[0].required", "{\"id\":\"b\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{\"type\":\"state_eq\",\"field\":\"ok\",\"value\":true,\"required\":${bv}}]}"),
+        ]
+        let di: u64 = 0u64
+        while di < docs.len() {
+            let (want_path, doc) = docs[di]
+            match parse_e2e_scenario_json(doc) {
+                .Ok(_) => std.r#test.assert_msg(false, "expected non-bool required error for ${want_path}=${bv}"),
+                .Err(msg) => {
+                    std.r#test.assert_msg(msg.contains("${want_path}: expected boolean"), "unexpected error for ${want_path}=${bv}: ${msg}")
+                },
+            }
+            di += 1u64
+        }
+        bi += 1u64
+    }
+}
+
+test "cli_e2e_required_step_and_fail_fast_execution" {
+    let ctrl: ControlInfo = ControlInfo { port: 18095u32, token: "tok-ff" }
+    let mock: std.sync.Shared<std.sync.Mutex<E2eFailFastMockState>> = std.sync.Shared.new_mutex<E2eFailFastMockState>(
+        E2eFailFastMockState { req_lines: Vec.new<str>(), act_bodies: Vec.new<str>(), fail_quit: false },
+    )
+    defer { std.sync.Shared.release_mutex(move mock) }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, E2eFailFastMockHttp(mock) } {
+        // 1. Default behavior unchanged when required is omitted/false and --fail-fast is unset.
+        let def_doc: str = """
+        {
+          "id": "ff_default",
+          "mc_versions": ["26.4.1"],
+          "steps": [
+            {"type": "bench"},
+            {"type": "bench", "required": false},
+            {"type": "tree"},
+            {"type": "state", "check_unauth": false, "required": true}
+          ],
+          "assertions": [
+            {"type": "state_eq", "field": "ok", "value": true}
+          ]
+        }
+        """
+        let def_sc: E2eScenario = match parse_e2e_scenario_json(def_doc) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        e2e_ff_mock_reset(mock, false)
+        let def_rep: E2eScenarioReport = run_e2e_scenario_with_http(def_sc, "mem", ctrl, "", "", 1000u64)
+        assert def_rep.total_steps == 5u64 && def_rep.passed == 3u64 && def_rep.failed == 2u64
+        assert def_rep.skipped == 0u64 && def_rep.aborted_at is .None
+        let def_json: str = format_e2e_report_json(def_rep)
+        assert def_json.contains("\"skipped\":0,\"aborted_at\":null")
+        assert !def_json.contains("\"skipped\":true")
+        let def_txt: str = format_e2e_report_text(def_rep)
+        assert !def_txt.contains("skipped") && !def_txt.contains("aborted at") && !def_txt.contains("SKIP")
+
+        // 2. Non-required failure continues; required failure at #1 skips remaining steps
+        //    (including unauthed/cross-origin/non-200 quit probes and duplicate quit) and
+        //    assertions, while still executing the first real shutdown quit step and skipping
+        //    pre-quit block-probe sync.
+        let req_doc: str = """
+        {
+          "id": "ff_required",
+          "mc_versions": ["26.4.1"],
+          "steps": [
+            {"type": "bench", "required": false},
+            {"type": "cmd", "text": "/fail open_screen", "required": true},
+            {"type": "tree"},
+            {"type": "wait", "frames": 50},
+            {"method": "POST", "path": "/act", "body": {"type": "quit"}, "auth": false, "expect_status": 401},
+            {"method": "POST", "path": "/act", "body": {"type": "quit"}, "headers": {"Origin": "https://evil.example"}, "expect_status": 403},
+            {"method": "POST", "path": "/act", "body": {"type": "quit"}, "expect_status": 500},
+            {"method": "POST", "path": "/act", "body": {"type": "quit"}, "expect_exit_code": 0, "max_exit_ms": 5000},
+            {"method": "POST", "path": "/act", "body": {"type": "quit"}}
+          ],
+          "assertions": [
+            {"type": "block_state", "pos": [0, 64, 2], "block": "minecraft:stone"},
+            {"type": "state_eq", "field": "ok", "value": true}
+          ]
+        }
+        """
+        let req_sc: E2eScenario = match parse_e2e_scenario_json(req_doc) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        e2e_ff_mock_reset(mock, false)
+        let req_rep: E2eScenarioReport = run_e2e_scenario_with_http(req_sc, "mem", ctrl, "", "", 1000u64)
+        assert req_rep.total_steps == 11u64
+        assert req_rep.passed == 1u64
+        assert req_rep.failed == 2u64
+        assert req_rep.skipped == 8u64
+        assert req_rep.passed + req_rep.failed + req_rep.skipped == req_rep.total_steps
+        assert req_rep.aborted_at == .Some(1u64)
+        assert !req_rep.results[0u64].ok && !req_rep.results[0u64].skipped
+        assert !req_rep.results[1u64].ok && !req_rep.results[1u64].skipped
+        let si: u64 = 2u64
+        while si <= 6u64 {
+            assert !req_rep.results[si].ok && req_rep.results[si].skipped
+            assert req_rep.results[si].detail == "skipped after failed step #1"
+            si += 1u64
+        }
+        assert req_rep.results[7u64].ok && !req_rep.results[7u64].skipped
+        assert !req_rep.results[8u64].ok && req_rep.results[8u64].skipped
+        assert !req_rep.results[9u64].ok && req_rep.results[9u64].skipped
+        assert !req_rep.results[10u64].ok && req_rep.results[10u64].skipped
+        let (reqs, acts) = e2e_ff_mock_snapshot(mock)
+        assert e2e_mock_count_prefix(reqs.view_of(), "GET /bench ") == 1u64
+        assert e2e_mock_count_prefix(reqs.view_of(), "GET /tree ") == 0u64
+        assert e2e_mock_count_prefix(reqs.view_of(), "POST /wait ") == 0u64
+        // No pre-quit GET /state probe sync once aborted.
+        assert e2e_mock_count_prefix(reqs.view_of(), "GET /state ") == 0u64
+        assert acts.len() == 2u64
+        assert acts[0u64].contains("/fail open_screen")
+        assert acts[1u64].contains("\"quit\"")
+
+        let req_json: str = format_e2e_report_json(req_rep)
+        assert eb_validate_json_doc(req_json) is .Ok(_)
+        assert req_json.contains("\"total_steps\":11,\"passed\":1,\"failed\":2,\"skipped\":8,\"aborted_at\":1")
+        assert req_json.contains("\"index\":2,\"kind\":\"tree\",\"label\":\"GET /tree\",\"ok\":false,\"skipped\":true")
+        assert req_json.contains("\"index\":7,\"kind\":\"act\",\"label\":\"POST /act (quit)\",\"ok\":true,\"status\":200")
+        let req_txt: str = format_e2e_report_text(req_rep)
+        assert req_txt.contains("(11 steps, 1 passed, 2 failed, 8 skipped, aborted at #1,")
+        assert req_txt.contains("SKIP")
+
+        // 3. When the trailing shutdown quit also fails, aborted_at stays on the first aborting step.
+        let qf_doc: str = """
+        {
+          "id": "ff_quit_fail",
+          "mc_versions": ["26.4.1"],
+          "steps": [
+            {"type": "bench", "required": true},
+            {"type": "tree"},
+            {"type": "act", "body": {"type": "quit"}, "required": true}
+          ],
+          "assertions": []
+        }
+        """
+        let qf_sc: E2eScenario = match parse_e2e_scenario_json(qf_doc) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        e2e_ff_mock_reset(mock, true)
+        let qf_rep: E2eScenarioReport = run_e2e_scenario_with_http(qf_sc, "mem", ctrl, "", "", 1000u64)
+        assert qf_rep.total_steps == 3u64 && qf_rep.passed == 0u64 && qf_rep.failed == 2u64 && qf_rep.skipped == 1u64
+        assert qf_rep.aborted_at == .Some(0u64)
+
+        // 4. --fail-fast treats every step (including explicit required: false) as required
+        //    and still executes shorthand act quit.
+        let ff_doc: str = """
+        {
+          "id": "ff_flag",
+          "mc_versions": ["26.4.1"],
+          "steps": [
+            {"type": "state", "check_unauth": false},
+            {"type": "bench", "required": false},
+            {"type": "tree"},
+            {"type": "act", "action": {"type": "quit"}}
+          ],
+          "assertions": [
+            {"type": "state_eq", "field": "ok", "value": true}
+          ]
+        }
+        """
+        let ff_sc: E2eScenario = match parse_e2e_scenario_json(ff_doc) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        e2e_ff_mock_reset(mock, false)
+        let kf: Vec<E2eKeyframe> = Vec.new<E2eKeyframe>()
+        let ff_rep: E2eScenarioReport = run_e2e_scenario_with_http_collect(ff_sc, "mem", ctrl, "", "", 1000u64, false, true, mut kf)
+        assert ff_rep.total_steps == 5u64 && ff_rep.passed == 2u64 && ff_rep.failed == 1u64 && ff_rep.skipped == 2u64
+        assert ff_rep.aborted_at == .Some(1u64)
+        let (ff_reqs, ff_acts) = e2e_ff_mock_snapshot(mock)
+        assert e2e_mock_count_prefix(ff_reqs.view_of(), "GET /tree ") == 0u64
+        assert ff_acts.len() == 1u64 && ff_acts[0u64].contains("\"quit\"")
+
+        // 5. Required assertion (and --fail-fast on assertions) skips later assertions;
+        //    required failure on the final step records aborted_at with skipped == 0.
+        let as_doc: str = """
+        {
+          "id": "ff_assert",
+          "mc_versions": ["26.4.1"],
+          "steps": [
+            {"type": "state", "check_unauth": false}
+          ],
+          "assertions": [
+            {"type": "state_eq", "field": "screen", "value": "InventoryScreen", "required": true},
+            {"type": "state_eq", "field": "ok", "value": true}
+          ]
+        }
+        """
+        let as_sc: E2eScenario = match parse_e2e_scenario_json(as_doc) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        e2e_ff_mock_reset(mock, false)
+        let as_rep: E2eScenarioReport = run_e2e_scenario_with_http(as_sc, "mem", ctrl, "", "", 1000u64)
+        assert as_rep.total_steps == 3u64 && as_rep.passed == 1u64 && as_rep.failed == 1u64 && as_rep.skipped == 1u64
+        assert as_rep.aborted_at == .Some(1u64)
+
+        let last_doc: str = "{\"id\":\"ff_last\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"tree\"},{\"type\":\"bench\",\"required\":true}],\"assertions\":[]}"
+        let last_sc: E2eScenario = match parse_e2e_scenario_json(last_doc) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        e2e_ff_mock_reset(mock, false)
+        let last_rep: E2eScenarioReport = run_e2e_scenario_with_http(last_sc, "mem", ctrl, "", "", 1000u64)
+        assert last_rep.total_steps == 2u64 && last_rep.passed == 1u64 && last_rep.failed == 1u64 && last_rep.skipped == 0u64
+        assert last_rep.aborted_at == .Some(1u64)
+
+        // 6. Full cmd_e2e_with_http CLI path: exit codes (0/1/2), single JSON, batch JSON, and text.
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-e2e-ff-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+        let sdir: str = pjoin(base, "scenarios")
+        let ctl_path: str = pjoin(base, "control.json")
+        assert fs_mkdir_all(sdir)
+        assert fs_write_text(ctl_path, "{\"port\":18095,\"token\":\"tok-ff\"}")
+        let s1_path: str = pjoin(sdir, "01_fail.json")
+        let s2_path: str = pjoin(sdir, "02_ok.json")
+        let bad_path: str = pjoin(base, "bad_req.json")
+        assert fs_write_text(s1_path, ff_doc)
+        assert fs_write_text(s2_path, "{\"id\":\"ff_ok\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"tree\",\"required\":true}],\"assertions\":[]}")
+        assert fs_write_text(bad_path, "{\"id\":\"ff_bad\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"tree\",\"required\":\"yes\"}],\"assertions\":[]}")
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+        provide { E2eCaptureStdio(cap) } {
+            assert cmd_e2e_with_http(["e2e", "--scenario", bad_path, "--validate", "--json"]) == 2i32
+            let bad_out: str = e2e_test_take(cap)
+            assert bad_out.contains("expected boolean")
+            assert bad_out.contains("\"skipped\":0,\"aborted_at\":null")
+
+            assert cmd_e2e_with_http(["e2e", "--scenario", s2_path.clone(), "--validate", "--fail-fast", "--json"]) == 0i32
+            let val_out: str = e2e_test_take(cap)
+            assert val_out.contains("\"skipped\":0,\"aborted_at\":null")
+
+            e2e_ff_mock_reset(mock, false)
+            assert cmd_e2e_with_http(["e2e", "--scenario", s1_path.clone(), "--control", ctl_path.clone(), "--fail-fast", "--json"]) == 1i32
+            let one_out: str = e2e_test_take(cap)
+            assert eb_validate_json_doc(one_out.trim()) is .Ok(_)
+            assert one_out.contains("\"total_steps\":5,\"passed\":2,\"failed\":1,\"skipped\":2,\"aborted_at\":1")
+
+            e2e_ff_mock_reset(mock, false)
+            assert cmd_e2e_with_http(["e2e", "--dir", sdir, "--control", ctl_path.clone(), "--fail-fast", "--json"]) == 1i32
+            let batch_out: str = e2e_test_take(cap)
+            assert eb_validate_json_doc(batch_out.trim()) is .Ok(_)
+            assert batch_out.contains("\"total_steps\":6,\"passed\":3,\"failed\":1,\"skipped\":2,")
+            assert batch_out.contains("\"passed_scenarios\":1,\"failed_scenarios\":1")
+
+            e2e_ff_mock_reset(mock, false)
+            assert cmd_e2e_with_http(["e2e", "--scenario", s2_path, "--control", ctl_path, "--fail-fast"]) == 0i32
+            let _ = e2e_test_take(cap)
+        }
     }
 }

@@ -123,9 +123,9 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | marrow gen-pack | Generates a deterministic 4-layer acyclic test pack (`--count`, `-o`, `--seed`, `--json`). |
 | marrow gen-200-mods | Generates a deterministic heterogeneous 4-layer benchmark pack (`--out`, `--count`, `--seed`, `--dep-format`, `--clean`, `--json`). |
 | marrow extract-baselines | Extracts read-only benchmark baseline receipts (`--out`, `--prism`, `--root`, `--dll <path>`, `--agent-jar <path>`, `--bridge-jar <path>`, `--preserve-marrow`). The artifact flags override `bundle_sizes.json` lookup paths for staged builds. |
-| marrow e2e | Runs or validates pure-Blood live end-to-end scenario specs (`--scenario`, `--dir`, `--validate`, `--dry-run`, `--control`, `--gamedir`, `--out-dir`, `--timeout-ms`, `--json`). |
+| marrow e2e | Runs or validates pure-Blood live end-to-end scenario specs (`--scenario`, `--dir`, `--validate`, `--dry-run`, `--fail-fast`, `--control`, `--gamedir`, `--out-dir`, `--timeout-ms`, `--json`). |
 | marrow record | Records headless VP9 WebM gameplay video from a scenario (`--scenario`, `--out`, `--contact-sheet`, `--audio`, `--fps`, `--crf`, `--max-bytes`, `--validate`, `--json`). |
-| marrow mc-driver | Launches and drives headless vanilla Minecraft for versioned test runs (`--mc`, `--versions`, `--scenario`, `--prism`, `--world`, `--clot`, `--agent-jar`, `--agent-port`, `--headless\|--no-headless`, `--dry-run`, `--json`). |
+| marrow mc-driver | Launches and drives headless vanilla Minecraft for versioned test runs (`--mc`, `--versions`, `--scenario`, `--prism`, `--world`, `--clot`, `--agent-jar`, `--agent-port`, `--fail-fast`, `--headless\|--no-headless`, `--dry-run`, `--json`). |
 | marrow test-tiers | Runs the multi-tier verification test suite (`--tier <0\|1\|2\|3\|all>`, `--update-snapshots`, `--filter`, `--report`, `--versions`, `--mc`, `--seed`, `--cases`, `--dry-run`, `--json`). |
 | marrow doctor | Checks `blood`, Java, compiled host artifacts, and agent health (`--game-dir`, `--json`). |
 | marrow pack \[mod-dir\] | Packs a mod into a source `.marrow` layer (including root `LICENSE`, `NOTICE`, and `COPYING` files) and an assets `.zip` layer (`-o`, `--json`). |

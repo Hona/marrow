@@ -977,13 +977,14 @@ test "cli_mc_driver_summary_names_every_failed_step" {
             kind: "wait",
             label: sc.steps[i].label.clone(),
             ok: false,
+            skipped: false,
             status: 408u32,
             elapsed_ms: 5000u64,
             detail: "expected HTTP 200, got 408",
         }))
         i += 1u64
     }
-    let summary: str = md_checks_summary(7u64, failures.view_of())
+    let summary: str = md_checks_summary(7u64, failures.view_of(), 0u64, .None)
     assert summary.starts_with("7 passed, 2 failed: #40 ") && !summary.contains("\n")
     assert summary.contains("mod:a/first") && summary.contains("; #41 ") && summary.contains("mod:a/second")
 }
@@ -1099,10 +1100,12 @@ test "cli_mc_driver_playtest_multi_clot_scenarios_ready_and_report" {
         total_steps: 2u64,
         passed: 1u64,
         failed: 1u64,
+        skipped: 0u64,
+        aborted_at: .None,
         elapsed_ms: 42u64,
         results: [
-            E2eStepResult { index: 0u64, kind: "state", label: "GET /state", ok: true, status: 200u32, elapsed_ms: 5u64, detail: "200 ok" },
-            E2eStepResult { index: 1u64, kind: "pixel_sanity", label: "pixel_sanity conduit.png", ok: false, status: 0u32, elapsed_ms: 12u64, detail: "white_ratio=0.3100 > max 0.0500" },
+            E2eStepResult { index: 0u64, kind: "state", label: "GET /state", ok: true, skipped: false, status: 200u32, elapsed_ms: 5u64, detail: "200 ok" },
+            E2eStepResult { index: 1u64, kind: "pixel_sanity", label: "pixel_sanity conduit.png", ok: false, skipped: false, status: 0u32, elapsed_ms: 12u64, detail: "white_ratio=0.3100 > max 0.0500" },
         ],
     }
     let det: str = md_format_simple_detail(rep, "exit=0 (120 ms)")
@@ -1166,13 +1169,13 @@ test "cli_mc_driver_failure_context_and_screenshot" {
     assert md_format_log_tail(info_only) == "last log lines: a: two | a: three | a: four"
     assert md_format_log_tail("bad json") == "" && md_format_log_tail("{\"entries\":{}}") == ""
 
-    let ok_state: E2eStepResult = E2eStepResult { index: 0u64, kind: "state", label: "GET /state", ok: true, status: 200u32, elapsed_ms: 1u64, detail: "200 ok" }
-    let shot1: E2eStepResult = E2eStepResult { index: 1u64, kind: "screenshot", label: "GET /screenshot", ok: true, status: 200u32, elapsed_ms: 1u64, detail: "PNG saved=/tmp/launch1.png" }
-    let shot2: E2eStepResult = E2eStepResult { index: 2u64, kind: "screenshot", label: "GET /screenshot", ok: true, status: 200u32, elapsed_ms: 1u64, detail: "PNG saved=/tmp/launch2.png" }
-    let failed: E2eStepResult = E2eStepResult { index: 3u64, kind: "wait", label: "POST /wait", ok: false, status: 408u32, elapsed_ms: 1u64, detail: "got 408" }
+    let ok_state: E2eStepResult = E2eStepResult { index: 0u64, kind: "state", label: "GET /state", ok: true, skipped: false, status: 200u32, elapsed_ms: 1u64, detail: "200 ok" }
+    let shot1: E2eStepResult = E2eStepResult { index: 1u64, kind: "screenshot", label: "GET /screenshot", ok: true, skipped: false, status: 200u32, elapsed_ms: 1u64, detail: "PNG saved=/tmp/launch1.png" }
+    let shot2: E2eStepResult = E2eStepResult { index: 2u64, kind: "screenshot", label: "GET /screenshot", ok: true, skipped: false, status: 200u32, elapsed_ms: 1u64, detail: "PNG saved=/tmp/launch2.png" }
+    let failed: E2eStepResult = E2eStepResult { index: 3u64, kind: "wait", label: "POST /wait", ok: false, skipped: false, status: 408u32, elapsed_ms: 1u64, detail: "got 408" }
     assert md_nearest_screenshot([ok_state, shot1, shot2, failed]) == "/tmp/launch2.png"
-    let failed_early: E2eStepResult = E2eStepResult { index: 1u64, kind: "wait", label: "POST /wait", ok: false, status: 408u32, elapsed_ms: 1u64, detail: "got 408" }
-    let no_shot: E2eStepResult = E2eStepResult { index: 0u64, kind: "state", label: "GET /state", ok: true, status: 200u32, elapsed_ms: 1u64, detail: "200 ok" }
+    let failed_early: E2eStepResult = E2eStepResult { index: 1u64, kind: "wait", label: "POST /wait", ok: false, skipped: false, status: 408u32, elapsed_ms: 1u64, detail: "got 408" }
+    let no_shot: E2eStepResult = E2eStepResult { index: 0u64, kind: "state", label: "GET /state", ok: true, skipped: false, status: 200u32, elapsed_ms: 1u64, detail: "200 ok" }
     assert md_nearest_screenshot([no_shot, failed_early]) == ""
 }
 priv fn md_test_count_option_key(options_txt: str, key: str) -> u64 {
@@ -2442,11 +2445,12 @@ test "mc_driver_step_list_exits_early_on_dead_child" {
         st.child_pid = dead_pid
         let idx: u64 = 0u64
         let passed: u64 = 0u64
+        let skipped: u64 = 0u64
         let failures: Vec<str> = Vec.new<str>()
         let results: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
 
         let t0: u64 = sys.SysC.msys_monotonic_ns()
-        md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl, dir, 5000u64, mut st, mut idx, mut passed, mut failures, mut results)
+        md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl, dir, 5000u64, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
         let elapsed_ns: u64 = sys.SysC.msys_monotonic_ns() - t0
 
         assert st.child_died
@@ -2463,7 +2467,8 @@ test "mc_driver_step_list_exits_early_on_dead_child" {
         assert elapsed_ns < 1_000_000_000u64
 
         // A second step list in the same run exits immediately without duplicating child_died.
-        md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl, dir, 5000u64, mut st, mut idx, mut passed, mut failures, mut results)
+        md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl, dir, 5000u64, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
+        assert skipped == 0u64
         assert results.len() == 1u64
         assert failures.len() == 1u64
     }
@@ -3182,5 +3187,190 @@ test "mc_driver_early_exit_reaps_real_child_with_code_lifetime_and_log" {
             "",
         )
         assert det4 == "the game could not load the world: Failed to load level data or datapacks (killed)"
+    }
+}
+
+test "cli_mc_driver_required_step_fail_fast_and_reload_skip" {
+    // 1. CLI flag parsing and usage text.
+    match parse_mc_driver_args(["mc-driver", "--mc", "26.4.1"]) {
+        .Ok(o) => assert !o.fail_fast,
+        .Err(msg) => std.r#test.assert_msg(false, msg),
+    }
+    match parse_mc_driver_args(["mc-driver", "--mc", "26.4.1", "--fail-fast"]) {
+        .Ok(o) => assert o.fail_fast,
+        .Err(msg) => std.r#test.assert_msg(false, msg),
+    }
+    assert MC_DRIVER_USAGE.contains("[--fail-fast]")
+
+    // 2. Relaunch gate skips launch_2 whenever launch_1 aborted.
+    assert md_should_relaunch(true, .Some(0i64), .None)
+    assert !md_should_relaunch(true, .Some(0i64), .Some(0u64))
+    assert !md_should_relaunch(true, .Some(1i64), .None)
+    assert !md_should_relaunch(false, .Some(0i64), .None)
+
+    // 3. Required failure in preamble skips remaining preamble + steps (except launch_1 quit),
+    //    skips relaunch and all reload_steps (including reload_steps's quit), and skips assertions.
+    let doc: str = """
+    {
+      "id": "md_ff_relaunch",
+      "mc_versions": ["26.4.1"],
+      "preamble": [
+        {"type": "bench", "required": true},
+        {"type": "tree"}
+      ],
+      "steps": [
+        {"type": "tree"},
+        {"method": "POST", "path": "/act", "body": {"type": "quit"}, "expect_exit_code": 0}
+      ],
+      "relaunch": {
+        "reuse_game_dir": true,
+        "expected_msav_files": ["saves/w1/data/marrow/a.msav", "saves/w1/data/marrow/b.msav"]
+      },
+      "reload_steps": [
+        {"type": "bench", "required": true},
+        {"type": "tree"},
+        {"method": "POST", "path": "/act", "body": {"type": "quit"}}
+      ],
+      "assertions": [
+        {"type": "state_eq", "field": "ok", "value": true}
+      ]
+    }
+    """
+    let sc: E2eScenario = match parse_e2e_scenario_json(doc) {
+        .Ok(v) => move v,
+        .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+    }
+    let extra: McDriverScenarioExtra = match mc_driver_parse_scenario_lifecycle(doc, sc.golden_path, sc.max_mae_full, sc.max_mae_crop) {
+        .Ok(v) => move v,
+        .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+    }
+    assert extra.preamble[0u64].required
+    assert !extra.preamble[1u64].required
+    assert extra.reload_steps[0u64].required
+
+    let ctrl: ControlInfo = ControlInfo { port: 18096u32, token: "tok-md-ff" }
+    let mock: std.sync.Shared<std.sync.Mutex<E2eFailFastMockState>> = std.sync.Shared.new_mutex<E2eFailFastMockState>(
+        E2eFailFastMockState { req_lines: Vec.new<str>(), act_bodies: Vec.new<str>(), fail_quit: false },
+    )
+    defer { std.sync.Shared.release_mutex(move mock) }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, E2eFailFastMockHttp(mock) } {
+        let st: E2eRunState = e2e_new_run_state("")
+        let idx: u64 = 0u64
+        let passed: u64 = 0u64
+        let skipped: u64 = 0u64
+        let failures: Vec<str> = Vec.new<str>()
+        let results: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
+
+        md_exec_step_list_collect_with_http(sc, extra.preamble.view_of(), ctrl, "", 1000u64, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
+        md_exec_step_list_collect_with_http(sc, sc.steps.view_of(), ctrl, "", 1000u64, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
+        assert st.aborted_at == .Some(0u64)
+        assert st.quit_sent
+        assert !md_should_relaunch(true, .Some(0i64), st.aborted_at)
+        md_skip_step_list(extra.reload_steps.view_of(), 0u64, mut idx, mut skipped, mut results)
+        md_exec_step_list_collect_with_http(sc, sc.assertions.view_of(), ctrl, "", 1000u64, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
+
+        assert passed == 1u64
+        assert failures.len() == 1u64
+        assert skipped == 6u64
+        assert idx == 8u64 && results.len() == 8u64
+        assert results[3u64].ok && !results[3u64].skipped
+        assert results[4u64].skipped && results[5u64].skipped && results[6u64].skipped && results[7u64].skipped
+        let (reqs, acts) = e2e_ff_mock_snapshot(mock)
+        assert e2e_mock_count_prefix(reqs.view_of(), "GET /tree ") == 0u64
+        // Only launch_1's quit was sent; reload_steps's quit was skipped.
+        assert acts.len() == 1u64 && acts[0u64].contains("\"quit\"")
+
+        let summary: str = md_checks_summary(passed, failures.view_of(), skipped, st.aborted_at)
+        assert summary.starts_with("1 passed, 1 failed, 6 skipped, aborted at #0: #0 ")
+
+        // 4. md_format_simple_detail excludes skipped steps from the failure list and report.json keeps counts.
+        let rep: E2eScenarioReport = E2eScenarioReport {
+            scenario: sc.id.clone(),
+            source: "md_ff.json",
+            dry_run: false,
+            total_steps: passed + failures.len() + skipped,
+            passed: passed,
+            failed: failures.len(),
+            skipped: skipped,
+            aborted_at: st.aborted_at,
+            elapsed_ms: 15u64,
+            results: move results,
+        }
+        let det: str = md_format_simple_detail(rep, "exit=0 (10 ms)")
+        assert det.starts_with("1/8 passed, 1 failed, 6 skipped, aborted at #0, exit=0 (10 ms): #0 ")
+        assert !det.contains("skipped after failed step")
+        let row: McDriverRow = md_row("26.4.1", sc.id, "fail", 15u64, det)
+        let rjson: str = md_format_driver_report_json("26.4.1", [row], [rep], "")
+        assert eb_validate_json_doc(rjson) is .Ok(_)
+        assert rjson.contains("\"total_steps\":8,\"passed\":1,\"failed\":1,\"skipped\":6,\"aborted_at\":0")
+
+        // 5. Required failure inside reload_steps (after launch_2 starts) skips remaining reload_steps
+        //    except launch_2's quit, then skips assertions.
+        e2e_ff_mock_reset(mock, false)
+        let st_rel: E2eRunState = e2e_new_run_state("")
+        let ir: u64 = 4u64
+        let pr: u64 = 4u64
+        let skr: u64 = 0u64
+        let fr: Vec<str> = Vec.new<str>()
+        let rr: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
+        md_exec_step_list_collect_with_http(sc, extra.reload_steps.view_of(), ctrl, "", 1000u64, mut st_rel, mut ir, mut pr, mut skr, mut fr, mut rr)
+        md_exec_step_list_collect_with_http(sc, sc.assertions.view_of(), ctrl, "", 1000u64, mut st_rel, mut ir, mut pr, mut skr, mut fr, mut rr)
+        assert st_rel.aborted_at == .Some(4u64) && st_rel.quit_sent
+        assert pr == 5u64 && fr.len() == 1u64 && skr == 2u64
+        let (reqs_r, acts_r) = e2e_ff_mock_snapshot(mock)
+        assert e2e_mock_count_prefix(reqs_r.view_of(), "GET /tree ") == 0u64
+        assert acts_r.len() == 1u64 && acts_r[0u64].contains("\"quit\"")
+
+        // 6. md_auto_quit_with_http skips assertion snapshot fetches when already aborted,
+        //    and still sends POST /act quit when the scenario has no quit step.
+        let no_quit_doc: str = "{\"id\":\"md_nq\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"bench\"},{\"type\":\"tree\"}],\"assertions\":[{\"type\":\"state_eq\",\"field\":\"ok\",\"value\":true},{\"type\":\"tree_has\",\"id\":\"mod:a/b\"}]}"
+        let nq_sc: E2eScenario = match parse_e2e_scenario_json(no_quit_doc) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        e2e_ff_mock_reset(mock, false)
+        let st2: E2eRunState = e2e_new_run_state("")
+        st2.fail_fast = true
+        let idx2: u64 = 0u64
+        let p2: u64 = 0u64
+        let sk2: u64 = 0u64
+        let f2: Vec<str> = Vec.new<str>()
+        let r2: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
+        md_exec_step_list_collect_with_http(nq_sc, nq_sc.steps.view_of(), ctrl, "", 1000u64, mut st2, mut idx2, mut p2, mut sk2, mut f2, mut r2)
+        assert st2.aborted_at == .Some(0u64) && !st2.quit_sent && sk2 == 1u64
+        md_auto_quit_with_http(nq_sc, ctrl, 1000u64, mut st2, mut idx2, mut f2)
+        assert st2.quit_sent
+        let (reqs2, acts2) = e2e_ff_mock_snapshot(mock)
+        assert e2e_mock_count_prefix(reqs2.view_of(), "GET /state ") == 0u64
+        assert e2e_mock_count_prefix(reqs2.view_of(), "GET /tree ") == 0u64
+        assert acts2.len() == 1u64 && acts2[0u64].contains("\"quit\"")
+
+        // 7. md_verify_relaunch_msav stops on the first missing .msav under --fail-fast,
+        //    and checks all of them when --fail-fast is unset.
+        let gd: str = wb_test_temp_dir("md_ff_msav")
+        let gd_clean: str = gd.clone()
+        defer fs_remove_tree_quiet(gd_clean)
+        assert fs_mkdir_all(gd)
+
+        let st_m1: E2eRunState = e2e_new_run_state(gd)
+        st_m1.fail_fast = true
+        let im1: u64 = 2u64
+        let pm1: u64 = 0u64
+        let sm1: u64 = 0u64
+        let fm1: Vec<str> = Vec.new<str>()
+        let rm1: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
+        md_verify_relaunch_msav(gd, extra.relaunch.expected_msav_files.view_of(), mut st_m1, mut im1, mut pm1, mut sm1, mut fm1, mut rm1)
+        assert st_m1.aborted_at == .Some(2u64) && pm1 == 0u64 && fm1.len() == 1u64 && sm1 == 1u64
+        assert !rm1[0u64].skipped && rm1[1u64].skipped
+
+        let st_m2: E2eRunState = e2e_new_run_state(gd)
+        let im2: u64 = 2u64
+        let pm2: u64 = 0u64
+        let sm2: u64 = 0u64
+        let fm2: Vec<str> = Vec.new<str>()
+        let rm2: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
+        md_verify_relaunch_msav(gd, extra.relaunch.expected_msav_files.view_of(), mut st_m2, mut im2, mut pm2, mut sm2, mut fm2, mut rm2)
+        assert st_m2.aborted_at is .None && pm2 == 0u64 && fm2.len() == 2u64 && sm2 == 0u64
     }
 }
