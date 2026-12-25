@@ -53,6 +53,7 @@ public final class McntExtensionsTest {
         testMapColorAndKeybindCategory();
         testEventAndItemFlags();
         testMbspMitmAndKeybinds();
+        testScopedStatePropIds();
         testMttpAndTooltipWire();
         testMblxV1AndV2DescKey();
         System.out.println("McntExtensionsTest: OK (" + checks + " checks)");
@@ -247,6 +248,222 @@ public final class McntExtensionsTest {
         byte[] badMitm = raw.clone();
         ByteBuffer.wrap(badMitm).order(ByteOrder.LITTLE_ENDIAN).putInt(mitmOff + 20, 1);
         checkThrows(() -> McntDefs.parseItemMeta(badMitm, 2, 0), "MITM non-zero flags");
+    }
+
+    private static byte[] buildStatePropMcnt(
+        String[] blockIds,
+        String[] propIds,
+        int[] propKinds,
+        String[] propValues,
+        int[][] blockPropLinks
+    ) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[][] sBlocks = new int[blockIds.length][];
+        for (int i = 0; i < blockIds.length; i++) {
+            sBlocks[i] = addStr(pool, blockIds[i]);
+        }
+        int[][] sProps = new int[propIds.length][];
+        int[][] sVals = new int[propIds.length][];
+        for (int i = 0; i < propIds.length; i++) {
+            sProps[i] = addStr(pool, propIds[i]);
+            sVals[i] = propValues[i].isEmpty() ? new int[] { 0, 0 } : addStr(pool, propValues[i]);
+        }
+        byte[] poolBytes = pool.toByteArray();
+
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int spOff = align8(blkOff + blockIds.length * McntDefs.STRIDE_BLOCK);
+        int poolOff = align8(spOff + propIds.length * McntDefs.STRIDE_STATE_PROP);
+        int entryCount = 0;
+        int indexCount = 0;
+        for (int[] links : blockPropLinks) {
+            if (links.length > 0) {
+                entryCount++;
+                indexCount += links.length;
+            }
+        }
+        boolean hasMbsp = entryCount > 0;
+        int mbspOff = hasMbsp ? align8(poolOff + poolBytes.length) : 0;
+        int mbspLen = hasMbsp ? McntDefs.MBSP_HEADER_BYTES + entryCount * McntDefs.STRIDE_MBSP_ENTRY + indexCount * 4 : 0;
+        int total = hasMbsp ? mbspOff + mbspLen : poolOff + poolBytes.length;
+
+        byte[] raw = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ItemDef88.MCNT_MAGIC);
+        bb.putInt(4, 1);
+        bb.putInt(8, hasMbsp ? (1 | McntDefs.MCNT_FLAG_BLOCK_STATE_PROPS) : 1);
+        bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        bb.putLong(16, total);
+        bb.putInt(24, poolOff);
+        bb.putInt(28, poolBytes.length);
+
+        if (blockIds.length > 0) {
+            putDir(bb, McntDefs.TBL_BLOCK, blkOff, blockIds.length, McntDefs.STRIDE_BLOCK, 0);
+        }
+        putDir(bb, McntDefs.TBL_STATE_PROP, spOff, propIds.length, McntDefs.STRIDE_STATE_PROP, mbspOff);
+
+        for (int i = 0; i < blockIds.length; i++) {
+            int at = blkOff + i * McntDefs.STRIDE_BLOCK;
+            bb.putLong(at, Xxh64.hash(blockIds[i]));
+            bb.putInt(at + 8, sBlocks[i][0]);
+            bb.putInt(at + 12, sBlocks[i][1]);
+            bb.putFloat(at + 16, 1.5f);
+            bb.putFloat(at + 20, 6.0f);
+        }
+        for (int i = 0; i < propIds.length; i++) {
+            int at = spOff + i * McntDefs.STRIDE_STATE_PROP;
+            bb.putLong(at, Xxh64.hash(propIds[i]));
+            bb.putInt(at + 8, sProps[i][0]);
+            bb.putInt(at + 12, sProps[i][1]);
+            bb.putInt(at + 16, sVals[i][0]);
+            bb.putInt(at + 20, sVals[i][1]);
+            raw[at + 24] = (byte) propKinds[i];
+            int valCount = propKinds[i] == McntDefs.PROP_ENUM ? propValues[i].split(",", -1).length : 2;
+            raw[at + 25] = (byte) (valCount > 2 ? 2 : 1);
+            bb.putShort(at + 26, (short) valCount);
+        }
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+
+        if (hasMbsp) {
+            bb.putInt(mbspOff, McntDefs.MBSP_MAGIC);
+            bb.putInt(mbspOff + 4, entryCount);
+            bb.putInt(mbspOff + 8, McntDefs.STRIDE_MBSP_ENTRY);
+            bb.putInt(mbspOff + 12, indexCount);
+            int recOff = mbspOff + McntDefs.MBSP_HEADER_BYTES;
+            int idxOff = recOff + entryCount * McntDefs.STRIDE_MBSP_ENTRY;
+            int curStart = 0;
+            for (int bi = 0; bi < blockPropLinks.length; bi++) {
+                int[] links = blockPropLinks[bi];
+                if (links.length == 0) {
+                    continue;
+                }
+                bb.putInt(recOff, bi);
+                bb.putShort(recOff + 4, (short) curStart);
+                raw[recOff + 6] = (byte) links.length;
+                raw[recOff + 7] = 0;
+                recOff += McntDefs.STRIDE_MBSP_ENTRY;
+                for (int pidx : links) {
+                    bb.putInt(idxOff + curStart * 4, pidx);
+                    curStart++;
+                }
+            }
+        }
+        return raw;
+    }
+
+    private static void testScopedStatePropIds() {
+        // Valid unscoped, scoped, nested-scope, and dotted/hyphenated-namespace IDs.
+        check("north".equals(McntDefs.parseStatePropName("tconstruct:north")), "unscoped ns:name");
+        check("north".equals(McntDefs.parseStatePropName("tconstruct:channel/north")), "scoped ns:scope/name");
+        check("north_1".equals(McntDefs.parseStatePropName("tconstruct:smeltery/channel_2/north_1")),
+            "nested scoped ns:a/b/name");
+        check("north".equals(McntDefs.parseStatePropName("my-mod.v2:scope_1/north")),
+            "namespace allows hyphen and dot");
+
+        // Invalid IDs fail closed in parseStatePropName, parseStateProps, and decodeBlocksFromMcnt.
+        checkThrows(() -> McntDefs.parseStatePropName(null), "null state prop id rejected");
+        String[] invalidIds = {
+            "",
+            "north",
+            ":north",
+            "ns:",
+            "ns:/",
+            "ns://",
+            "ns:/north",
+            "ns:scope/",
+            "ns:a//north",
+            "ns:a/b/",
+            "ns:Scope/north",
+            "ns:scope/North",
+            "ns:a-b/north",
+            "ns:scope/a-b",
+            "ns:../north",
+            "ns:./north",
+            "ns:a:b",
+            "ns:a:b/north",
+            "ns:scope\\north",
+            "ns:scope/north ",
+            "ns:scope/north\n",
+            "NS:north",
+            "ns/bad:north"
+        };
+        for (String bad : invalidIds) {
+            checkThrows(() -> McntDefs.parseStatePropName(bad), "parseStatePropName rejects '" + bad + "'");
+            byte[] badRaw = buildStatePropMcnt(
+                new String[] { "tconstruct:blk" },
+                new String[] { bad },
+                new int[] { McntDefs.PROP_BOOL },
+                new String[] { "" },
+                new int[][] { { 0 } });
+            checkThrows(() -> McntDefs.parseStateProps(badRaw), "parseStateProps rejects '" + bad + "'");
+            checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badRaw, 0), "decodeBlocksFromMcnt rejects '" + bad + "'");
+        }
+
+        // Same namespace, distinct scoped TBL_STATE_PROP entries sharing derived propName on different blocks.
+        byte[] okRaw = buildStatePropMcnt(
+            new String[] { "tconstruct:platform", "tconstruct:seared_channel" },
+            new String[] { "tconstruct:north", "tconstruct:channel/north", "tconstruct:smeltery/door/half" },
+            new int[] { McntDefs.PROP_BOOL, McntDefs.PROP_ENUM, McntDefs.PROP_ENUM },
+            new String[] { "", "none,in,out", "lower,upper" },
+            new int[][] { { 0 }, { 1, 2 } });
+        McntDefs.StatePropDef[] props = McntDefs.parseStateProps(okRaw);
+        check(props.length == 3, "3 scoped/unscoped state props parsed");
+        check("tconstruct:north".equals(props[0].id()) && "north".equals(props[0].propName()),
+            "unscoped north keeps id and propName");
+        check("tconstruct:channel/north".equals(props[1].id()) && "north".equals(props[1].propName()),
+            "scoped channel/north keeps full id and derives north");
+        check(props[0].idHash() != props[1].idHash(), "unscoped and scoped north have distinct idHash");
+        check("half".equals(props[2].propName()) && props[2].isDoubleBlockHalf(),
+            "nested scoped half recognized as DoubleBlockHalf");
+
+        McntDefs.BlockDef[] blocks = McntDefs.decodeBlocksFromMcnt(okRaw, 0);
+        check(blocks.length == 2, "2 blocks decoded with same-name scoped props");
+        check(blocks[0].stateProps().size() == 1
+                && blocks[0].stateProps().get(0).allowedValueStrings().equals(Set.of("false", "true")),
+            "platform gets bool north");
+        check(blocks[1].stateProps().size() == 2
+                && blocks[1].stateProps().get(0).allowedValueStrings().equals(Set.of("none", "in", "out"))
+                && "half".equals(blocks[1].stateProps().get(1).propName()),
+            "seared_channel gets enum north + scoped half");
+
+        // Same block linking two distinct TBL_STATE_PROP entries with the same derived propName fails closed.
+        String[][] collidingPairs = {
+            { "tconstruct:north", "tconstruct:channel/north" },
+            { "tconstruct:a/north", "tconstruct:b/north" },
+            { "mod_a:north", "mod_b:north" }
+        };
+        for (String[] pair : collidingPairs) {
+            byte[] dupRaw = buildStatePropMcnt(
+                new String[] { "tconstruct:broken" },
+                pair,
+                new int[] { McntDefs.PROP_BOOL, McntDefs.PROP_ENUM },
+                new String[] { "", "none,in,out" },
+                new int[][] { { 0, 1 } });
+            checkThrows(() -> McntDefs.decodeBlocksFromMcnt(dupRaw, 0),
+                "MBSP rejects colliding propName: " + pair[0] + " vs " + pair[1]);
+        }
+
+        // Direct BlockDef construction also fails closed on distinct entries sharing propName,
+        // while keeping identical-entry tolerance and STATE_DOUBLE_HALF + single ext:half compatibility.
+        McntDefs.StatePropDef pA = new McntDefs.StatePropDef(
+            0, "tconstruct:a/north", "north", Xxh64.hash("tconstruct:a/north"),
+            McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+        McntDefs.StatePropDef pB = new McntDefs.StatePropDef(
+            1, "tconstruct:b/north", "north", Xxh64.hash("tconstruct:b/north"),
+            McntDefs.PROP_ENUM, 2, 3, 0, 0, List.of("none", "in", "out"));
+        checkThrows(() -> new McntDefs.BlockDef(
+            0, "tconstruct:broken", Xxh64.hash("tconstruct:broken"), 1.0f, 1.0f, 0, 0,
+            McntDefs.RENDER_SOLID, 0, 0, McntDefs.BLK_OPAQUE, 0, 0, 0,
+            McntDefs.BlockBase.NONE, List.of(pA, pB)),
+            "BlockDef rejects distinct stateProps with duplicate propName");
+        McntDefs.validateDistinctStatePropNames("tconstruct:same", List.of(pA, pA));
+        McntDefs.StatePropDef halfProp = new McntDefs.StatePropDef(
+            0, "ext:half", "half", Xxh64.hash("ext:half"),
+            McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+        McntDefs.BlockDef tallCompat = new McntDefs.BlockDef(
+            0, "ext:tall", Xxh64.hash("ext:tall"), 1.0f, 1.0f, 0, 0,
+            McntDefs.RENDER_SOLID, 0, McntDefs.STATE_DOUBLE_HALF, McntDefs.BLK_OPAQUE, 0, 0, 0,
+            McntDefs.BlockBase.NONE, List.of(halfProp));
+        check(tallCompat.stateProps().size() == 1, "STATE_DOUBLE_HALF + single ext:half remains allowed");
     }
 
     private static void testMttpAndTooltipWire() {

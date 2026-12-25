@@ -837,6 +837,77 @@ public final class Mc264RegistrySwapTest {
                 List.of(), null, reloadableLookup);
             check(!failHuge.ok() && failHuge.needsRestart(), "MBSP overflow caught by palette-bit guard");
 
+            // 9d1. Scoped TBL_STATE_PROP IDs (ns:scope/name) allow distinct same-name properties on
+            // different blocks in one namespace, reject scope swaps without restart, and fail closed
+            // when a single MarrowBlock receives two distinct entries sharing a derived propName.
+            McntDefs.StatePropDef northBool = new McntDefs.StatePropDef(
+                0, "ext:north", McntDefs.parseStatePropName("ext:north"),
+                Xxh64.hash("ext:north"), McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            McntDefs.StatePropDef northChannel = new McntDefs.StatePropDef(
+                1, "ext:channel/north", McntDefs.parseStatePropName("ext:channel/north"),
+                Xxh64.hash("ext:channel/north"), McntDefs.PROP_ENUM, 2, 3, 0, 0,
+                List.of("none", "in", "out"));
+            McntDefs.BlockDef platformDef = new McntDefs.BlockDef(
+                0, "ext:platform", Xxh64.hash("ext:platform"), 1.5f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0, 0, McntDefs.BLK_OPAQUE, 0, 0, 0,
+                McntDefs.BlockBase.NONE, List.of(northBool));
+            McntDefs.BlockDef channelDef = new McntDefs.BlockDef(
+                1, "ext:seared_channel", Xxh64.hash("ext:seared_channel"), 1.5f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0, 0, McntDefs.BLK_OPAQUE, 0, 0, 0,
+                McntDefs.BlockBase.NONE, List.of(northChannel));
+            checkEq(2, Mc264RegistrySwap.expectedStateCount(platformDef), "platform bool north -> 2 states");
+            checkEq(3, Mc264RegistrySwap.expectedStateCount(channelDef), "channel enum north -> 3 states");
+            Mc264RegistrySwap.AppendResult appScoped = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { platformDef, channelDef }, null, null, null, null, null, true),
+                List.of(), null, reloadableLookup);
+            check(appScoped.ok() && appScoped.addedBlocks() == 2 && appScoped.addedBlockStates() == 5,
+                "scoped same-name MBSP blocks appended cleanly: " + appScoped.reason());
+            Block platformBlk = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:platform"));
+            Block channelBlk = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:seared_channel"));
+            net.minecraft.world.level.block.state.properties.Property<?> platNorth =
+                platformBlk.getStateDefinition().getProperty("north");
+            net.minecraft.world.level.block.state.properties.Property<?> chanNorth =
+                channelBlk.getStateDefinition().getProperty("north");
+            check(platNorth instanceof net.minecraft.world.level.block.state.properties.BooleanProperty,
+                "ext:platform binds north as BooleanProperty");
+            check(chanNorth instanceof MarrowBlock.MarrowEnumProperty
+                    && chanNorth.getPossibleValues().size() == 3,
+                "ext:seared_channel binds channel/north as 3-value MarrowEnumProperty named north");
+
+            McntDefs.StatePropDef northOtherScope = new McntDefs.StatePropDef(
+                1, "ext:other/north", McntDefs.parseStatePropName("ext:other/north"),
+                Xxh64.hash("ext:other/north"), McntDefs.PROP_ENUM, 2, 3, 0, 0,
+                List.of("none", "in", "out"));
+            McntDefs.BlockDef channelRescoped = new McntDefs.BlockDef(
+                0, "ext:seared_channel", Xxh64.hash("ext:seared_channel"), 1.5f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0, 0, McntDefs.BLK_OPAQUE, 0, 0, 0,
+                McntDefs.BlockBase.NONE, List.of(northOtherScope));
+            Mc264RegistrySwap.AppendResult failRescope = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { channelRescoped }, null, null, null, null, null, true),
+                List.of(), null, reloadableLookup);
+            check(!failRescope.ok() && failRescope.needsRestart(),
+                "changing scoped TBL_STATE_PROP id returns needsRestart=true");
+
+            boolean dupMarrowBlockThrew = false;
+            try {
+                MarrowBlock.create(
+                    999, 0, false, false, List.of(northBool, northChannel),
+                    net.minecraft.world.level.block.state.BlockBehaviour.Properties.of()
+                        .setId(ResourceKey.create(Registries.BLOCK, Identifier.parse("ext:dup_north"))),
+                    false,
+                    net.minecraft.world.phys.shapes.Shapes.block(),
+                    net.minecraft.world.phys.shapes.Shapes.block(),
+                    null, runtime);
+            } catch (IllegalArgumentException expected) {
+                dupMarrowBlockThrew = true;
+            }
+            check(dupMarrowBlockThrew,
+                "MarrowBlock.create fails closed on distinct stateProps sharing derived propName");
+
             // 9d2. BlockSound 1:1 parity with vanilla 26.4.1 BlockSoundSets, buildBlockProperties,
             // rebaseBlockDef preservation, and BlockSetType door override.
             java.util.Set<ResourceKey<?>> vanillaSounds = new java.util.LinkedHashSet<>();

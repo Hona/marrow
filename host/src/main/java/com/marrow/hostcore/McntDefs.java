@@ -496,19 +496,93 @@ public final class McntDefs {
         }
     }
 
+    private static boolean isPropertyTokenChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    }
+
     /** Returns {@code true} when {@code s} matches Minecraft's {@code [a-z0-9_]+} block-state property/value grammar. */
     public static boolean isValidPropertyToken(String s) {
         if (s == null || s.isEmpty()) {
             return false;
         }
         for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
-            if (!ok) {
+            if (!isPropertyTokenChar(s.charAt(i))) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Validates a {@code TBL_STATE_PROP} identifier ({@code ns:name} or scoped
+     * {@code ns:scope/name}, including nested scopes such as {@code ns:a/b/name}) and returns the
+     * derived Minecraft block-state property name (the final {@code /}-separated path segment).
+     *
+     * <p>The namespace must be non-empty {@code [a-z0-9_.-]+}. Every {@code /}-separated path
+     * segment must be non-empty {@code [a-z0-9_]+} (matching {@link #isValidPropertyToken}).
+     *
+     * @throws IllegalArgumentException if {@code id} is null, lacks a namespace or path, has an
+     *     empty segment or trailing {@code /}, or contains invalid characters.
+     */
+    public static String parseStatePropName(String id) {
+        if (id == null) {
+            throw new IllegalArgumentException("invalid TBL_STATE_PROP id: null");
+        }
+        int len = id.length();
+        int colon = id.indexOf(':');
+        if (colon <= 0 || colon >= len - 1) {
+            throw new IllegalArgumentException(
+                "invalid TBL_STATE_PROP id (expected ns:name or ns:scope/name): '" + id + "'");
+        }
+        for (int i = 0; i < colon; i++) {
+            char c = id.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+                throw new IllegalArgumentException("invalid TBL_STATE_PROP namespace in id: '" + id + "'");
+            }
+        }
+        int segStart = colon + 1;
+        for (int i = segStart; i < len; i++) {
+            char c = id.charAt(i);
+            if (c == '/') {
+                if (i == segStart) {
+                    throw new IllegalArgumentException(
+                        "invalid TBL_STATE_PROP id (empty path segment): '" + id + "'");
+                }
+                segStart = i + 1;
+                continue;
+            }
+            if (!isPropertyTokenChar(c)) {
+                throw new IllegalArgumentException("invalid TBL_STATE_PROP path in id: '" + id + "'");
+            }
+        }
+        if (segStart >= len) {
+            throw new IllegalArgumentException("invalid TBL_STATE_PROP id (trailing '/'): '" + id + "'");
+        }
+        return id.substring(segStart);
+    }
+
+    /**
+     * Fails closed when {@code stateProps} contains two distinct {@link StatePropDef} entries that
+     * resolve to the same Minecraft block-state {@link StatePropDef#propName()}.
+     */
+    public static void validateDistinctStatePropNames(String blockId, List<StatePropDef> stateProps) {
+        if (stateProps == null || stateProps.size() < 2) {
+            return;
+        }
+        LinkedHashMap<String, StatePropDef> seen = new LinkedHashMap<>(stateProps.size() * 2);
+        for (StatePropDef sp : stateProps) {
+            if (sp == null) {
+                continue;
+            }
+            String name = sp.propName();
+            StatePropDef prev = seen.putIfAbsent(name, sp);
+            if (prev != null && !prev.equals(sp)) {
+                String owner = (blockId == null || blockId.isEmpty()) ? "<unknown>" : blockId;
+                throw new IllegalArgumentException(
+                    "block '" + owner + "' links distinct TBL_STATE_PROP entries '"
+                        + prev.id() + "' and '" + sp.id() + "' with duplicate property name '" + name + "'");
+            }
+        }
     }
 
     /**
@@ -528,7 +602,13 @@ public final class McntDefs {
         return raw & 0x00FF_FFFF;
     }
 
-    /** Decoded 32-byte {@code MCNT} {@code TBL_STATE_PROP} (table 15) specification. */
+    /**
+     * Decoded 32-byte {@code MCNT} {@code TBL_STATE_PROP} (table 15) specification.
+     *
+     * <p>{@code id} is {@code ns:name} or scoped {@code ns:scope/name} (including nested scopes);
+     * {@code propName} is the final {@code /}-separated path segment derived by
+     * {@link #parseStatePropName(String)}.
+     */
     public record StatePropDef(
         int propIdx,
         String id,
@@ -695,6 +775,7 @@ public final class McntDefs {
             if (!isValidBlockSound(sound)) {
                 throw new IllegalArgumentException("unknown TBL_BLOCK sound ID " + sound + " for block '" + id + "'");
             }
+            validateDistinctStatePropNames(id, stateProps);
         }
 
         public BlockDef(
@@ -937,8 +1018,7 @@ public final class McntDefs {
             int at = slice.offset + i * STRIDE_STATE_PROP;
             String id = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength,
                 le32(mcntRaw, at + 8), le32(mcntRaw, at + 12));
-            int col = id.indexOf(':');
-            String propName = (col >= 0 && col + 1 < id.length()) ? id.substring(col + 1) : id;
+            String propName = parseStatePropName(id);
             int valLen = le32(mcntRaw, at + 20);
             String valuesRaw = valLen == 0 ? "" : readUtf8Checked(
                 mcntRaw, slice.poolOffset, slice.poolLength, le32(mcntRaw, at + 16), valLen);

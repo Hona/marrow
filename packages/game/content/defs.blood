@@ -1437,13 +1437,18 @@ pub struct AdvancementDef {
 }
 
 /// Declarative specification for a custom block-state property (`TBL_STATE_PROP`).
+///
+/// Identifiers use `"ns:name"` or scoped `"ns:scope/name"` (including nested scopes such as
+/// `"ns:a/b/name"`). The namespace must match `[a-z0-9_.-]+`, and every `/`-separated path segment
+/// must match `[a-z0-9_]+`. The final segment becomes the Minecraft block-state property name, so
+/// one namespace can register distinct properties with the same name on different blocks.
 @derive(Copy, Eq)
 pub struct StatePropSpec {
-    /// `xxh64("ns:path", 0)` lookup key.
+    /// `xxh64("ns:path", 0)` lookup key (including any `scope/` prefix).
     pub id_hash: u64
-    /// Byte offset of UTF-8 `"ns:path"` inside the string pool.
+    /// Byte offset of UTF-8 `"ns:path"` (or `"ns:scope/name"`) inside the string pool.
     pub name_off: u32
-    /// Byte length of UTF-8 `"ns:path"` inside the string pool.
+    /// Byte length of UTF-8 `"ns:path"` (or `"ns:scope/name"`) inside the string pool.
     pub name_len: u32
     /// Byte offset of optional comma-separated enum value names in the string pool.
     pub values_off: u32

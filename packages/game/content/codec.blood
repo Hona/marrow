@@ -645,9 +645,11 @@ pub fn ContentPackBuilder.set_block_shape_msh2(
 /// identified by `prop_hashes` (each equal to `id_hash(prop_ns, prop_path)`).
 ///
 /// Properties may be registered via `add_state_prop` either before or after this call; `finish`
-/// resolves hashes against the sorted `TBL_STATE_PROP` table, deduplicates preserving first-seen
-/// order (up to 255 properties per block), skips unresolved hashes, and emits an optional trailing
-/// `MBSP` CSR table recording `(prop_start: u16, prop_count: u8)` per linked block.
+/// resolves hashes against the sorted `TBL_STATE_PROP` table, deduplicates identical entries
+/// preserving first-seen order (up to 255 properties per block), skips unresolved hashes, and emits
+/// an optional trailing `MBSP` CSR table recording `(prop_start: u16, prop_count: u8)` per linked
+/// block. Linking two distinct `TBL_STATE_PROP` entries that share the same derived property name
+/// (such as `ns:a/north` and `ns:b/north`) fails `finish_checked` with `.Err(.MalformedPacket)`.
 pub fn ContentPackBuilder.add_block_with_state_props(
     mut b: ContentPackBuilder,
     ns: str,
@@ -1595,7 +1597,54 @@ pub fn ContentPackBuilder.add_advancement(
     b.advancements.push(AdvancementEntry { seq: b.advancements.len(), def: d })
 }
 
+priv fn is_prop_token_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn state_prop_name_start(full_id: [u8]) -> Option<u64> {
+    let n: u64 = full_id.len()
+    let colon: u64 = 0u64
+    while colon < n && full_id[colon] != ':' {
+        if !is_mc_ns_byte(full_id[colon]) {
+            return .None
+        }
+        colon += 1u64
+    }
+    if colon == 0u64 || colon + 1u64 >= n {
+        return .None
+    }
+    let seg_start: u64 = colon + 1u64
+    let i: u64 = seg_start
+    while i < n {
+        let c: u8 = full_id[i]
+        if c == '/' {
+            if i == seg_start {
+                return .None
+            }
+            seg_start = i + 1u64
+        } else if !is_prop_token_byte(c) {
+            return .None
+        }
+        i += 1u64
+    }
+    if seg_start >= n {
+        return .None
+    }
+    .Some(seg_start)
+}
+
+priv fn prop_name_hash(name: [u8]) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    h.update(name)
+    h.finish()
+}
+
 /// Adds a `StatePropSpec` keyed by `id_hash(ns, path)` with optional comma-separated enum `values`.
+///
+/// `path` may be an unscoped `name` or a scoped `scope/name` (including nested scopes such as
+/// `a/b/name`). `ns` must match `[a-z0-9_.-]+`, and every `/`-separated segment of `path` must be
+/// non-empty `[a-z0-9_]+`. The final segment is used as the Minecraft block-state property name;
+/// `finish_checked` rejects malformed IDs with `.Err(ContentError.MalformedPacket)`.
 pub fn ContentPackBuilder.add_state_prop(
     mut b: ContentPackBuilder,
     ns: str,
@@ -1623,7 +1672,9 @@ pub fn ContentPackBuilder.add_state_prop(
 /// resolved `MBSP` block-to-state-property index pool would exceed `65,535` entries,
 /// `.Err(ContentError.PoolOutOfBounds)` when the string pool size or start offset exceeds `u32`,
 /// `.Err(ContentError.TableOutOfBounds)` when a table or trailing offset exceeds `u32`, and
-/// `.Err(ContentError.MalformedPacket)` when a keybind has an empty category.
+/// `.Err(ContentError.MalformedPacket)` when a keybind has an empty category, a `TBL_STATE_PROP`
+/// ID is malformed, or one block links two distinct `TBL_STATE_PROP` entries with the same derived
+/// property name.
 pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<Vec<u8>, ContentError> {
     // 1. Build canonical lexicographically sorted deduplicated string pool.
     let s_count: u64 = b.pool_strs.len()
@@ -2230,6 +2281,11 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     i = 0u64
     while i < n {
         let sp: StrSpan = resolve_span(spans, b.state_props[i].def.name_off)
+        let sp_off_u: u64 = sp.off.to_u64()
+        let sp_len_u: u64 = sp.len.to_u64()
+        if state_prop_name_start(pool_buf.view_of()[sp_off_u..sp_off_u + sp_len_u]).is_none() {
+            return .Err(.MalformedPacket)
+        }
         let vp: StrSpan = resolve_span(spans, b.state_props[i].def.values_off)
         b.state_props[i].def.name_off = sp.off
         b.state_props[i].def.name_len = sp.len
@@ -2371,6 +2427,23 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         let mbsp_pool: Vec<u32> = Vec.new<u32>()
         let resolved: Vec<u32> = Vec.new<u32>()
         let sp_len: u64 = b.state_props.len()
+        let pool_view: [u8] = pool_buf.view_of()
+        let sp_name_spans: Vec<StrSpan> = Vec.with_capacity<StrSpan>(sp_len)
+        let sp_name_hashes: Vec<u64> = Vec.with_capacity<u64>(sp_len)
+        let si: u64 = 0u64
+        while si < sp_len {
+            let sd: StatePropSpec = b.state_props[si].def
+            let id_off: u64 = sd.name_off.to_u64()
+            let id_len: u64 = sd.name_len.to_u64()
+            let .Some(rel) = state_prop_name_start(pool_view[id_off..id_off + id_len]) else {
+                return .Err(.MalformedPacket)
+            }
+            let n_off: u64 = id_off + rel
+            let n_len: u64 = id_len - rel
+            sp_name_spans.push(StrSpan { off: n_off.to_u32(), len: n_len.to_u32() })
+            sp_name_hashes.push(prop_name_hash(pool_view[n_off..n_off + n_len]))
+            si += 1u64
+        }
         let bi: u64 = 0u64
         while bi < blk_len {
             let slot: u64 = latest_link[b.blocks[bi].seq]
@@ -2392,11 +2465,24 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                     }
                     if lo < sp_len && b.state_props[lo].def.id_hash == target_h {
                         let pidx: u32 = lo.to_u32()
+                        let cand_sp: StrSpan = sp_name_spans[lo]
+                        let cand_h: u64 = sp_name_hashes[lo]
+                        let cand_off: u64 = cand_sp.off.to_u64()
+                        let cand_len: u64 = cand_sp.len.to_u64()
                         let dup: bool = false
                         let ri: u64 = 0u64
                         while ri < resolved.len() {
-                            if resolved[ri] == pidx {
+                            let prev_idx: u32 = resolved[ri]
+                            if prev_idx == pidx {
                                 dup = true
+                            } else if sp_name_hashes[prev_idx.to_u64()] == cand_h {
+                                let prev_sp: StrSpan = sp_name_spans[prev_idx.to_u64()]
+                                if prev_sp.len == cand_sp.len {
+                                    let prev_off: u64 = prev_sp.off.to_u64()
+                                    if std.bytes.eq(pool_view[prev_off..prev_off + cand_len], pool_view[cand_off..cand_off + cand_len]) {
+                                        return .Err(.MalformedPacket)
+                                    }
+                                }
                             }
                             ri += 1u64
                         }
@@ -4107,6 +4193,79 @@ priv fn validate_mbsp_body(
     .Ok(())
 }
 
+priv fn validate_mbsp_prop_names(
+    raw: [u8],
+    layout: DirLayout,
+    span: MbspSpan
+) -> Result<(), ContentError> {
+    let entries_off: u64 = span.off + BLOCK_STATE_PROP_HEADER_BYTES
+    let stride: u64 = STRIDE_BLOCK_STATE_PROP.to_u64()
+    let idx_pool_off: u64 = entries_off + span.entry_count * stride
+    let sp_off: u64 = layout.tab_off[TBL_STATE_PROP]
+    let sp_stride: u64 = layout.tab_stride[TBL_STATE_PROP]
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let slots: [u16; 512] = [0u16; 512]
+    let used_slots: [u16; 255] = [0u16; 255]
+    let pidxs: [u32; 255] = [0u32; 255]
+    let starts: [u64; 255] = [0u64; 255]
+    let lens: [u64; 255] = [0u64; 255]
+    let i: u64 = 0u64
+    while i < span.entry_count {
+        let rec: u64 = entries_off + i * stride
+        let p_start: u64 = wire.get_u16_le(raw, rec + 4u64).to_u64()
+        let p_cnt: u64 = raw[rec + 6u64].to_u64()
+        let used_n: u64 = 0u64
+        let k: u64 = 0u64
+        while k < p_cnt {
+            let pidx: u32 = wire.get_u32_le(raw, idx_pool_off + (p_start + k) * MBSP_INDEX_BYTES)
+            let at: u64 = sp_off + pidx.to_u64() * sp_stride
+            let no: u64 = wire.get_u32_le(raw, at + 8u64).to_u64()
+            let nl: u64 = wire.get_u32_le(raw, at + 12u64).to_u64()
+            if no > pl || nl > pl - no {
+                return .Err(.PoolOutOfBounds)
+            }
+            let .Some(rel) = state_prop_name_start(raw[po + no..po + no + nl]) else {
+                return .Err(.MalformedPacket)
+            }
+            if p_cnt >= 2u64 {
+                let n_start: u64 = po + no + rel
+                let n_len: u64 = nl - rel
+                let name: [u8] = raw[n_start..n_start + n_len]
+                let slot: u64 = prop_name_hash(name) & 511u64
+                let matched_same: bool = false
+                while slots[slot] != 0u16 {
+                    let prev_k: u64 = (slots[slot] - 1u16).to_u64()
+                    if lens[prev_k] == n_len && std.bytes.eq(raw[starts[prev_k]..starts[prev_k] + n_len], name) {
+                        if pidxs[prev_k] != pidx {
+                            return .Err(.MalformedPacket)
+                        }
+                        matched_same = true
+                        break
+                    }
+                    slot = (slot + 1u64) & 511u64
+                }
+                if !matched_same {
+                    slots[slot] = (k + 1u64).to_u16()
+                    used_slots[used_n] = slot.to_u16()
+                    used_n += 1u64
+                    pidxs[k] = pidx
+                    starts[k] = n_start
+                    lens[k] = n_len
+                }
+            }
+            k += 1u64
+        }
+        let ui: u64 = 0u64
+        while ui < used_n {
+            slots[used_slots[ui].to_u64()] = 0u16
+            ui += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
 priv fn validate_mset_body(raw: [u8], span: MsetSpan, ent_count: u64) -> Result<(), ContentError> {
     let entries_off: u64 = span.off + ENTITY_SEAT_HEADER_BYTES
     let stride: u64 = STRIDE_ENTITY_SEAT_ENTRY.to_u64()
@@ -4552,6 +4711,12 @@ priv fn validate_payload_strings(raw: [u8], layout: DirLayout) -> Result<(), Con
                     {
                         return .Err(.MalformedPacket)
                     }
+                } else if t == TBL_STATE_PROP {
+                    let no: u64 = wire.get_u32_le(raw, at + 8u64).to_u64()
+                    let nl: u64 = wire.get_u32_le(raw, at + 12u64).to_u64()
+                    if state_prop_name_start(raw[po + no..po + no + nl]).is_none() {
+                        return .Err(.MalformedPacket)
+                    }
                 }
             } else if t == TBL_ADVANCEMENT {
                 match check_rec_span(raw, po, pl, at + 24u64) {
@@ -4609,6 +4774,12 @@ priv fn open_view(raw: [u8], require_digest: bool) -> Result<ContentPackView, Co
     match validate_payload_strings(raw, layout) {
         .Err { error } => return .Err(error),
         .Ok { value } => { let _ = value },
+    }
+    if trailing.mbsp.present {
+        match validate_mbsp_prop_names(raw, layout, trailing.mbsp) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
     }
     .Ok(populate_view(raw, trailing))
 }
@@ -5282,6 +5453,10 @@ priv fn checked_mbsp_span(raw: [u8], layout: DirLayout) -> Option<MbspSpan> {
         return .None
     }
     match validate_mbsp_body(raw, tr.mbsp, layout.blk_count, layout.tab_cnt[TBL_STATE_PROP]) {
+        .Err { .. } => return .None,
+        .Ok { value } => { let _ = value },
+    }
+    match validate_mbsp_prop_names(raw, layout, tr.mbsp) {
         .Err { .. } => return .None,
         .Ok { value } => { let _ = value },
     }
