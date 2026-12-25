@@ -684,7 +684,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 574u32
+        assert total_ops == 578u32
 
         // Contiguous Core opcodes through OP_CORE_DEV_EMIT (0x0028) and bounds check at 0x0029.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -732,7 +732,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_KEYBIND_RESET) == iw_bit
         assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_KEYBIND_RESET_ALL) == iw_bit
         assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_KEYBIND_SAVE) == iw_bit
-        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, 0x0B0Eu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_SET_PLAYER_INPUT_CAPTURE) == abi_vtable.SVC_BIT_INPUT_WRITE
+        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, 0x0B0Fu32) == 0u64
 
         // Contiguous Input opcodes through OP_INPUT_RAW_EVENTS (0x0118) and bounds check at 0x0119.
         let in_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_INPUT)
@@ -749,7 +750,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_RAW_EVENT) == in_bit
         assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_RAW_EVENTS) == in_bit
         assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_DEBUG_KEY_EVENT) == in_bit
-        assert required_cap_for_op(abi_vtable.SVC_INPUT, 0x011Au32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_TAKE_CAPTURED_LOOK) == abi_vtable.SVC_BIT_INPUT
+        assert required_cap_for_op(abi_vtable.SVC_INPUT, 0x011Bu32) == 0u64
 
         // Contiguous MenuWrite opcodes through OP_MW_MENU_SELECT_BUNDLE_ITEM (0x0C08) and bounds check at 0x0C09.
         let mw_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_MENU_WRITE)
@@ -834,7 +836,9 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_CAMERA_MATRICES) == abi_vtable.SVC_BIT_GPU
         assert required_cap_for_op(abi_vtable.SVC_UI, 0x057Bu32) == 0u64
         assert required_cap_for_op(abi_vtable.SVC_NET, 0x0314u32) == 0u64
-        assert required_cap_for_op(abi_vtable.SVC_GPU, 0x0640u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_DETACHED_CAMERA) == abi_vtable.SVC_BIT_GPU
+        assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_LIGHTMAP_BRIGHTNESS) == abi_vtable.SVC_BIT_GPU
+        assert required_cap_for_op(abi_vtable.SVC_GPU, 0x0642u32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_BLOCK_PLACEMENT_STATE (0x075A) and bounds check at 0x075B.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)

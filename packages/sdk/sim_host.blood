@@ -1824,6 +1824,16 @@ pub struct SimState {
     pub hand_hidden: bool
     /// Whether any simulated mod slot currently suppresses the vanilla block outline (`Gpu.set_block_outline_hidden`).
     pub block_outline_hidden: bool
+    /// Composed `DetachedCameraSpec` set via `Gpu.set_detached_camera` or `Gpu.set_camera`.
+    pub detached_camera: DetachedCameraSpec
+    /// Composed lightmap brightness override (`-1.0` when unset, `0.0..=16.0` when active).
+    pub lightmap_brightness: f32
+    /// OR-composed `INPUT_CAP_*` mask set via `InputWrite.set_player_input_capture`.
+    pub player_input_capture: u32
+    /// Accumulated simulated captured yaw delta (degrees) for `Input.take_captured_look`.
+    pub captured_look_yaw: f32
+    /// Accumulated simulated captured pitch delta (degrees) for `Input.take_captured_look`.
+    pub captured_look_pitch: f32
     /// Per-slot camera override accumulator backing `SimHost`'s `Gpu` camera controls.
     pub cam_ctrl: SimCameraCtrl
     /// Per-frame additive entity body-part pose offsets recorded via `Gpu.entity_pose_offset`.
@@ -2668,6 +2678,11 @@ pub fn SimState.new() -> SimState {
         smooth_camera_override: SMOOTH_CAMERA_INHERIT
         hand_hidden: false
         block_outline_hidden: false
+        detached_camera: detached_camera_spec_empty()
+        lightmap_brightness: LIGHTMAP_BRIGHTNESS_INHERIT
+        player_input_capture: 0u32
+        captured_look_yaw: 0.0f32
+        captured_look_pitch: 0.0f32
         cam_ctrl: move cam_ctrl
         entity_pose_offsets: sim_entity_pose_table_new()
         camera_active: false

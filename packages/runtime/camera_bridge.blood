@@ -16,11 +16,23 @@ pub const MGM1_CAMERA_STATE_BYTES: u64 = 24u64
 pub const MGM1_OP_CAMERA_MATRICES: u32 = 5u32
 /// Exact byte size of an `MGM1_OP_CAMERA_MATRICES` record.
 pub const MGM1_CAMERA_MATRICES_BYTES: u64 = 168u64
+/// `MGM1` opcode: intercepted post-sensitivity mouse-look delta in degrees (`16` bytes = `8 B` hdr + `dyaw, dpitch: f32`).
+pub const MGM1_OP_CAPTURED_LOOK: u32 = 6u32
+/// Exact byte size of an `MGM1_OP_CAPTURED_LOOK` record.
+pub const MGM1_CAPTURED_LOOK_BYTES: u64 = 16u64
 
 /// `CMD_MRHI_RESOURCE` sub-op: composed camera view-control override (`16` bytes).
 pub const MRHI_RES_CAMERA_CTRL: u32 = 25u32
 /// Exact byte size of an `MRHI_RES_CAMERA_CTRL` payload.
 pub const MRHI_RES_CAMERA_CTRL_BYTES: u64 = 16u64
+/// `CMD_MRHI_RESOURCE` sub-op: latched composed detached camera spec (`80` bytes = `4 B` subop + `76 B` `DetachedCameraSpec`).
+pub const MRHI_RES_DETACHED_CAMERA: u32 = 34u32
+/// Exact byte size of an `MRHI_RES_DETACHED_CAMERA` payload.
+pub const MRHI_RES_DETACHED_CAMERA_BYTES: u64 = 80u64
+/// `CMD_MRHI_RESOURCE` sub-op: composed `INPUT_CAP_*` mask and lightmap brightness override (`16` bytes).
+pub const MRHI_RES_CAMERA_EXT: u32 = 35u32
+/// Exact byte size of an `MRHI_RES_CAMERA_EXT` payload.
+pub const MRHI_RES_CAMERA_EXT_BYTES: u64 = 16u64
 
 /// `MRHI_RES_CAMERA_CTRL` `flags` bit 0: hide first-person hands and held items.
 pub const CAM_CTRL_FLAG_HAND_HIDDEN: u32 = 1u32 << 0u32
@@ -57,6 +69,20 @@ pub struct CameraBridgeState {
     pub matrices: marrow.CameraMatrices
     /// `true` when `matrices` holds a valid in-world snapshot.
     pub has_matrices: bool
+    /// Last composed `DetachedCameraSpec` (last writer wins).
+    pub active_detached: marrow.DetachedCameraSpec
+    /// `true` when an `MRHI_RES_DETACHED_CAMERA` packet must be flushed onto `clientCmd`.
+    pub pending_detached: bool
+    /// Last composed lightmap brightness override (`-1.0` when unset, `0.0..=16.0` when active).
+    pub active_lightmap: f32
+    /// Last OR-composed `INPUT_CAP_*` bitmask.
+    pub active_input_cap: u32
+    /// `true` when an `MRHI_RES_CAMERA_EXT` packet must be flushed onto `clientCmd`.
+    pub pending_ext: bool
+    /// Accumulated captured mouse-look yaw delta (degrees) awaiting `Input.take_captured_look`.
+    pub captured_dyaw: f32
+    /// Accumulated captured mouse-look pitch delta (degrees) awaiting `Input.take_captured_look`.
+    pub captured_dpitch: f32
 }
 
 /// Creates an empty `CameraBridgeState` with zero heap allocations.
@@ -76,6 +102,13 @@ pub fn rt_cam_state_new() -> CameraBridgeState {
         host_frame_fov_deg: 0.0f32,
         matrices: marrow.camera_matrices_empty(),
         has_matrices: false,
+        active_detached: marrow.detached_camera_spec_empty(),
+        pending_detached: false,
+        active_lightmap: marrow.LIGHTMAP_BRIGHTNESS_INHERIT,
+        active_input_cap: 0u32,
+        pending_ext: false,
+        captured_dyaw: 0.0f32,
+        captured_dpitch: 0.0f32,
     }
 }
 
@@ -154,6 +187,73 @@ pub fn rt_cam_drop_all_local(mut cam: CameraBridgeState, emit_host_clear: bool) 
     if had_fov {
         cam.pending_fov_frame = true
     }
+    let had_det: bool = (cam.active_detached.flags & marrow.CAM_DETACH_ACTIVE) != 0u32 || cam.pending_detached
+    let had_ext: bool = cam.active_input_cap != 0u32
+        || cam.active_lightmap.to_bits() != marrow.LIGHTMAP_BRIGHTNESS_INHERIT.to_bits()
+        || cam.pending_ext
+    cam.active_detached = marrow.detached_camera_spec_empty()
+    cam.active_lightmap = marrow.LIGHTMAP_BRIGHTNESS_INHERIT
+    cam.active_input_cap = 0u32
+    cam.captured_dyaw = 0.0f32
+    cam.captured_dpitch = 0.0f32
+    if emit_host_clear {
+        if had_det { cam.pending_detached = true }
+        if had_ext { cam.pending_ext = true }
+    } else {
+        cam.pending_detached = false
+        cam.pending_ext = false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cam_recompute_detached_and_ext(mut cam: CameraBridgeState, force_detached: bool) {
+    let nd: marrow.DetachedCameraSpec = marrow.sim_camera_ctrl_detached(cam.ctrl)
+    let nd_cmp: marrow.DetachedCameraSpec = nd
+    nd_cmp.flags = nd_cmp.flags & (~marrow.CAM_DETACH_SNAP_ROTATION)
+    let cur_cmp: marrow.DetachedCameraSpec = cam.active_detached
+    cur_cmp.flags = cur_cmp.flags & (~marrow.CAM_DETACH_SNAP_ROTATION)
+    if force_detached || nd_cmp != cur_cmp {
+        cam.active_detached = if force_detached { nd } else { nd_cmp }
+        cam.pending_detached = true
+    }
+    let nl: f32 = marrow.sim_camera_ctrl_lightmap(cam.ctrl)
+    let ni: u32 = marrow.sim_camera_ctrl_input_capture(cam.ctrl)
+    if nl.to_bits() != cam.active_lightmap.to_bits() || ni != cam.active_input_cap {
+        cam.active_lightmap = nl
+        cam.active_input_cap = ni
+        cam.pending_ext = true
+    }
+}
+
+/// Encodes a 16-byte `MGM1_OP_CAPTURED_LOOK` record into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mgm1_encode_captured_look(mut out: [u8], dyaw_deg: f32, dpitch_deg: f32) -> bool {
+    if out.len() < MGM1_CAPTURED_LOOK_BYTES || !std.f32.is_finite(dyaw_deg) || !std.f32.is_finite(dpitch_deg) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MGM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MGM1_OP_CAPTURED_LOOK)
+    wire.put_f32_le(mut out, 8u64, dyaw_deg)
+    wire.put_f32_le(mut out, 12u64, dpitch_deg)
+    true
+}
+
+/// Applies one `MGM1_OP_CAPTURED_LOOK` delta record into `cam`.
+@budget(max_heap_allocs: 0)
+pub fn rt_cam_apply_mgm1_captured_look(mut cam: CameraBridgeState, src: [u8]) -> bool {
+    if src.len() != MGM1_CAPTURED_LOOK_BYTES {
+        return false
+    }
+    let dy: f32 = wire.get_f32_le(src, 8u64)
+    let dp: f32 = wire.get_f32_le(src, 12u64)
+    if !std.f32.is_finite(dy) || !std.f32.is_finite(dp) {
+        return false
+    }
+    let ny: f32 = cam.captured_dyaw + dy
+    let np: f32 = cam.captured_dpitch + dp
+    if std.f32.is_finite(ny) { cam.captured_dyaw = ny }
+    if std.f32.is_finite(np) { cam.captured_dpitch = np }
+    true
 }
 
 /// Applies one decoded `MGM1_OP_CAMERA_STATE` record into `cam`.
@@ -252,6 +352,10 @@ pub fn rt_cam_clear_slot(mut b: HostBridge, slot: u32) {
         b.out_flags = b.out_flags | wire.OUT_CAMERA_OVERRIDE
     }
     cam_recompute_view_flags(mut b.lod.cam)
+    cam_recompute_detached_and_ext(mut b.lod.cam, false)
+    if (b.lod.cam.active_detached.flags & marrow.CAM_DETACH_ACTIVE) == 0u32 {
+        b.out_freecam_active = false
+    }
 }
 
 /// Clears all camera overrides across every slot, resetting `b.out_fov_scale` to `1.0`.
@@ -277,26 +381,111 @@ pub fn rt_cam_clear_all(mut b: HostBridge, emit_host_clear: bool) {
     }
 }
 
-/// Flushes a dirty `MRHI_RES_CAMERA_CTRL` (`25`) packet onto `clientCmd`. Returns `1` if pushed, else `0`.
+/// Flushes dirty `MRHI_RES_CAMERA_CTRL` (`25`), `MRHI_RES_DETACHED_CAMERA` (`34`), and
+/// `MRHI_RES_CAMERA_EXT` (`35`) packets onto `clientCmd`. Returns the number of packets pushed.
 pub fn rt_flush_pending_cam(mut b: HostBridge) -> u64 needs { sys.SysC } {
-    if !b.lod.cam.pending_ctrl {
-        return 0u64
+    let pushed: u64 = 0u64
+    if b.lod.cam.pending_ctrl {
+        let rec: [u8; 16] = [0u8; 16]
+        let _ok: bool = rt_mrhi_encode_camera_ctrl(
+            mut rec,
+            b.lod.cam.active_smooth_mode,
+            b.lod.cam.active_hand_hidden,
+            b.lod.cam.active_outline_hidden,
+            b.lod.cam.pending_ctrl_fov,
+            b.lod.cam.active_fov_scale,
+        )
+        if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec) {
+            b.lod.cam.pending_ctrl = false
+            b.lod.cam.pending_ctrl_fov = false
+            pushed += 1u64
+        }
     }
-    let rec: [u8; 16] = [0u8; 16]
-    let _ok: bool = rt_mrhi_encode_camera_ctrl(
-        mut rec,
-        b.lod.cam.active_smooth_mode,
-        b.lod.cam.active_hand_hidden,
-        b.lod.cam.active_outline_hidden,
-        b.lod.cam.pending_ctrl_fov,
-        b.lod.cam.active_fov_scale,
-    )
-    if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec) {
-        b.lod.cam.pending_ctrl = false
-        b.lod.cam.pending_ctrl_fov = false
-        return 1u64
+    if b.lod.cam.pending_detached {
+        let drec: [u8; 80] = [0u8; 80]
+        wire.put_u32_le(mut drec, 0u64, MRHI_RES_DETACHED_CAMERA)
+        if marrow.encode_detached_camera_spec(mut drec[4u64..80u64], b.lod.cam.active_detached) {
+            if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, drec) {
+                b.lod.cam.pending_detached = false
+                b.lod.cam.active_detached.flags = b.lod.cam.active_detached.flags & (~marrow.CAM_DETACH_SNAP_ROTATION)
+                pushed += 1u64
+            }
+        } else {
+            b.lod.cam.pending_detached = false
+        }
     }
-    0u64
+    if b.lod.cam.pending_ext {
+        let erec: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut erec, 0u64, MRHI_RES_CAMERA_EXT)
+        wire.put_u32_le(mut erec, 4u64, b.lod.cam.active_input_cap & marrow.INPUT_CAP_FLAG_MASK)
+        wire.put_f32_le(mut erec, 8u64, b.lod.cam.active_lightmap)
+        wire.put_u32_le(mut erec, 12u64, 0u32)
+        if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, erec) {
+            b.lod.cam.pending_ext = false
+            pushed += 1u64
+        }
+    }
+    pushed
+}
+
+/// Sets or clears `mod_slot`'s detached camera override and flushes `MRHI_RES_DETACHED_CAMERA`.
+pub fn rt_cam_set_detached(mut b: HostBridge, mod_slot: u32, spec: marrow.DetachedCameraSpec) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || !marrow.detached_camera_spec_valid(spec) {
+        return false
+    }
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    if !marrow.sim_camera_ctrl_set_detached(mut b.lod.cam.ctrl, mod_slot, spec) {
+        return false
+    }
+    let force: bool = (spec.flags & marrow.CAM_DETACH_SNAP_ROTATION) != 0u32
+    cam_recompute_detached_and_ext(mut b.lod.cam, force)
+    let _fl: u64 = rt_flush_pending_cam(mut b)
+    true
+}
+
+/// Sets or clears `mod_slot`'s lightmap brightness override and flushes `MRHI_RES_CAMERA_EXT`.
+pub fn rt_cam_set_lightmap(mut b: HostBridge, mod_slot: u32, brightness: f32) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || !marrow.lightmap_brightness_valid(brightness) {
+        return false
+    }
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    if !marrow.sim_camera_ctrl_set_lightmap(mut b.lod.cam.ctrl, mod_slot, brightness) {
+        return false
+    }
+    cam_recompute_detached_and_ext(mut b.lod.cam, false)
+    let _fl: u64 = rt_flush_pending_cam(mut b)
+    true
+}
+
+/// Sets or clears `mod_slot`'s `INPUT_CAP_*` mask and flushes `MRHI_RES_CAMERA_EXT`.
+pub fn rt_cam_set_input_capture(mut b: HostBridge, mod_slot: u32, flags: u32) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || (flags & (~marrow.INPUT_CAP_FLAG_MASK)) != 0u32 {
+        return false
+    }
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    if !marrow.sim_camera_ctrl_set_input_capture(mut b.lod.cam.ctrl, mod_slot, flags) {
+        return false
+    }
+    cam_recompute_detached_and_ext(mut b.lod.cam, false)
+    let _fl: u64 = rt_flush_pending_cam(mut b)
+    true
+}
+
+/// Drains `marrow.gpu_meta_ring` and returns+clears accumulated captured mouse-look deltas in degrees.
+pub fn rt_cam_take_captured_look(mut b: HostBridge) -> (f32, f32) needs { sys.SysC } {
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    let dy: f32 = b.lod.cam.captured_dyaw
+    let dp: f32 = b.lod.cam.captured_dpitch
+    b.lod.cam.captured_dyaw = 0.0f32
+    b.lod.cam.captured_dpitch = 0.0f32
+    if dy == 0.0f32 && dp == 0.0f32 && !rt_bridge_uses_live_world(b) {
+        let sy: f32 = b.sim.captured_look_yaw
+        let sp: f32 = b.sim.captured_look_pitch
+        b.sim.captured_look_yaw = 0.0f32
+        b.sim.captured_look_pitch = 0.0f32
+        return (sy, sp)
+    }
+    (dy, dp)
 }
 
 /// Sets `mod_slot`'s multiplicative FOV scale, rejecting non-finite or non-positive values without
@@ -343,7 +532,6 @@ pub fn rt_cam_get_state(mut b: HostBridge) -> marrow.CameraState needs { sys.Sys
             out.flags = out.flags & (marrow.CAMERA_FLAG_VALID_MASK ^ marrow.CAMERA_FLAG_SMOOTH)
         }
     }
-    out.pad = 0u16
     out
 }
 
@@ -408,7 +596,31 @@ pub fn rt_svc_dispatch_gpu_cam(
     if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
         return abi_vtable.SVC_ERR_DENIED
     }
-    if op == marrow.OP_GPU_SET_FOV {
+    if op == marrow.OP_GPU_SET_CAMERA {
+        if in_bytes.len() != marrow.SET_CAMERA_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((active, pos, yaw, pitch)) = marrow.decode_set_camera_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let spec: marrow.DetachedCameraSpec = marrow.detached_camera_spec_from_pose(active, pos.x, pos.y, pos.z, yaw, pitch)
+        if !rt_cam_set_detached(mut b_sl[0u64], mod_slot, spec) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_GPU_SET_DETACHED_CAMERA {
+        let .Some(spec) = marrow.decode_detached_camera_spec(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ok: bool = rt_cam_set_detached(mut b_sl[0u64], mod_slot, spec)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_SET_LIGHTMAP_BRIGHTNESS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let br: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 0u64))
+        if !marrow.lightmap_brightness_valid(br) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ok: bool = rt_cam_set_lightmap(mut b_sl[0u64], mod_slot, br)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_SET_FOV {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(scale) = marrow.decode_f32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
         let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b_sl[0u64])

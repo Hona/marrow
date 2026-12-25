@@ -256,6 +256,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_CLOUD_RANGE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_CLOUD_RANGE;
     /** {@code CMD_MRHI_RESOURCE} sub-op: composed camera view-control override ({@code 16} B). */
     public static final int RES_CAMERA_CTRL = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_CAMERA_CTRL;
+    public static final int RES_DETACHED_CAMERA = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_DETACHED_CAMERA;
+    public static final int RES_CAMERA_EXT = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_CAMERA_EXT;
     /** {@code CMD_MRHI_RESOURCE} sub-op: in-world/hand 3D {@code ItemStack} batch. */
     public static final int RES_WORLD_ITEMS = com.marrow.hostcore.WorldRenderCodec.MRHI_RES_WORLD_ITEMS;
     /** {@code CMD_MRHI_RESOURCE} sub-op: in-world 3D Minecraft-font text batch. */
@@ -987,7 +989,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 markArenaConsumed(record);
                 return;
             }
-            if (subAtmo == RES_CAMERA_CTRL) {
+            if (subAtmo == RES_CAMERA_CTRL || subAtmo == RES_DETACHED_CAMERA || subAtmo == RES_CAMERA_EXT) {
                 java.util.function.Consumer<ByteBuffer> sink = this.cameraSink;
                 if (sink != null) {
                     sink.accept(bbAtmo);

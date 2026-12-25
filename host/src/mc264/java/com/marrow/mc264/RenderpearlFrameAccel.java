@@ -984,6 +984,7 @@ public final class RenderpearlFrameAccel {
 
     /** {@code HEAD_VETO} on {@code Lightmap.render(LightmapRenderState)}. */
     public static boolean shouldSkipLightmapRender(Lightmap self, LightmapRenderState state) {
+        Mc264DetachedCamera.onLightmapRender(state);
         if (state == null || !state.needsUpdate) {
             return false;
         }

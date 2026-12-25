@@ -7312,13 +7312,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 75, "expected 75 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 146,
-            "expected 146 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 150,
+            "expected 150 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 147,
-            "expected 147 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 151,
+            "expected 151 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 148, "expected 148 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 152, "expected 152 client target classes, got " + clientTargets.size());
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_GUI_RENDER_STATE, true),
             "dedicated server skips GuiRenderState");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_GUI_RENDERER, true),
@@ -7613,6 +7613,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264ContainerScreen: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.HUD_PHASES.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264HudPhases: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.DETACHED_CAM.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264DetachedCamera: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.ITEM_TOOLTIPS.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264ItemTooltips: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.DEBUG_SCREEN.equals(h.targetOwner()),

@@ -133,6 +133,8 @@ pub const OP_INPUT_RAW_EVENT: u32 = 0x0117u32
 pub const OP_INPUT_RAW_EVENTS: u32 = 0x0118u32
 /// Generated SDK vtable opcode for `OP_INPUT_DEBUG_KEY_EVENT`.
 pub const OP_INPUT_DEBUG_KEY_EVENT: u32 = 0x0119u32
+/// Generated SDK vtable opcode for `OP_INPUT_TAKE_CAPTURED_LOOK`.
+pub const OP_INPUT_TAKE_CAPTURED_LOOK: u32 = 0x011Au32
 /// Generated SDK vtable opcode for `OP_ASSETS_READ_ASSET`.
 pub const OP_ASSETS_READ_ASSET: u32 = 0x0201u32
 /// Generated SDK vtable opcode for `OP_ASSETS_LOCALIZE`.
@@ -557,6 +559,10 @@ pub const OP_GPU_POLL_INTERCEPTED_PARTICLES: u32 = 0x063Du32
 pub const OP_GPU_PARTICLES_DRAW_TEXTURED: u32 = 0x063Eu32
 /// Generated SDK vtable opcode for `OP_GPU_CAMERA_MATRICES`.
 pub const OP_GPU_CAMERA_MATRICES: u32 = 0x063Fu32
+/// Generated SDK vtable opcode for `OP_GPU_SET_DETACHED_CAMERA`.
+pub const OP_GPU_SET_DETACHED_CAMERA: u32 = 0x0640u32
+/// Generated SDK vtable opcode for `OP_GPU_SET_LIGHTMAP_BRIGHTNESS`.
+pub const OP_GPU_SET_LIGHTMAP_BRIGHTNESS: u32 = 0x0641u32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -1091,6 +1097,8 @@ pub const OP_INPUT_WRITE_KEYBIND_RESET: u32 = 0x0B0Bu32
 pub const OP_INPUT_WRITE_KEYBIND_RESET_ALL: u32 = 0x0B0Cu32
 /// Generated SDK vtable opcode for `OP_INPUT_WRITE_KEYBIND_SAVE`.
 pub const OP_INPUT_WRITE_KEYBIND_SAVE: u32 = 0x0B0Du32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_SET_PLAYER_INPUT_CAPTURE`.
+pub const OP_INPUT_WRITE_SET_PLAYER_INPUT_CAPTURE: u32 = 0x0B0Eu32
 /// Generated SDK vtable opcode for `OP_MW_MENU_CLICK`.
 pub const OP_MW_MENU_CLICK: u32 = 0x0C01u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_BUTTON`.
@@ -1159,17 +1167,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 574u32
+pub const SDK_OP_COUNT: u32 = 578u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x1AECB5AA9DDB141Eu64
+pub const SDK_SCHEMA_HASH: u64 = 0x6F7FB62602418EE1u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[40,25,4,19,4,122,63,129,106,5,14,13,9,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[40,26,4,19,4,122,65,129,106,5,14,14,9,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x6F7FB62602418EE1u64 => true,
         0x1AECB5AA9DDB141Eu64 => true,
         0xEFD215AE648041DDu64 => true,
         0x5A1A4FFEB926E0A9u64 => true,
@@ -1259,17 +1268,17 @@ pub fn op_local_index(op: u32) -> u32 {
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
         0u32 => 40u32,
-        1u32 => 25u32,
+        1u32 => 26u32,
         2u32 => 4u32,
         3u32 => 19u32,
         4u32 => 4u32,
         5u32 => 122u32,
-        6u32 => 63u32,
+        6u32 => 65u32,
         7u32 => 129u32,
         8u32 => 106u32,
         9u32 => 5u32,
         10u32 => 14u32,
-        11u32 => 13u32,
+        11u32 => 14u32,
         12u32 => 9u32,
         13u32 => 6u32,
         14u32 => 5u32,

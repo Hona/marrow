@@ -4957,6 +4957,19 @@ priv fn svc_dispatch_input(
         let pitch: f32 = if b_sl35[0u64].has_view_angles { b_sl35[0u64].view_pitch } else { b_sl35[0u64].cam_pitch }
         rt_box_put<HostBridge>(bh, move b_bx35)
         svc_reply_f32_pair(out_ptr, out_cap, yaw, pitch)
+    } else if op == marrow.OP_INPUT_TAKE_CAPTURED_LOOK {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx_cl: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl_cl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_cl)
+        if b_sl_cl[0u64].is_server_hook || (b_sl_cl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+            rt_box_put<HostBridge>(bh, move b_bx_cl)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let (dy, dp) = rt_cam_take_captured_look(mut b_sl_cl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx_cl)
+        svc_reply_f32_pair(out_ptr, out_cap, dy, dp)
     } else if op == marrow.OP_INPUT_DEBUG_KEY_EVENT {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -5329,6 +5342,17 @@ priv fn svc_dispatch_input_write(
             return svc_reply_bool(out_ptr, out_cap, false)
         }
         let ok: bool = rt_keybind_enqueue_save(mut b_sl36[0u64].keybinds)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_INPUT_WRITE_SET_PLAYER_INPUT_CAPTURE {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let flags: u32 = wire.get_u32_le(in_bytes, 0u64)
+        if (flags & (~marrow.INPUT_CAP_FLAG_MASK)) != 0u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if b_sl36[0u64].is_server_hook || svc_recipes_is_dedicated_server(b_sl36[0u64]) {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rt_cam_set_input_capture(mut b_sl36[0u64], mod_slot, flags)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -6553,12 +6577,7 @@ priv fn svc_dispatch_gpu(
         rt_box_put<HostBridge>(bh, move b_bx47)
         svc_reply_bool(out_ptr, out_cap, true)
     } else if op == marrow.OP_GPU_SET_CAMERA {
-        if in_bytes.len() != marrow.SET_CAMERA_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
-        let .Some((active, pos, yaw, pitch)) = marrow.decode_set_camera_req(in_bytes) else {
-            return abi_vtable.SVC_ERR_BAD_ARG
-        }
-        provide { RuntimeGpu(bh) } { RtGpu.set_camera(active, pos.x, pos.y, pos.z, yaw, pitch) }
-        abi_vtable.SVC_ERR_OK
+        rt_svc_dispatch_gpu_cam(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_GPU_SET_FOV {
         rt_svc_dispatch_gpu_cam(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_GPU_TEX_DESTROY {
@@ -6906,6 +6925,8 @@ priv fn svc_dispatch_gpu(
         rt_svc_dispatch_gpu_atmo(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_GPU_CAMERA_STATE
         || op == marrow.OP_GPU_CAMERA_MATRICES
+        || op == marrow.OP_GPU_SET_DETACHED_CAMERA
+        || op == marrow.OP_GPU_SET_LIGHTMAP_BRIGHTNESS
         || op == marrow.OP_GPU_SET_SMOOTH_CAMERA
         || op == marrow.OP_GPU_SET_HAND_HIDDEN
         || op == marrow.OP_GPU_SET_BLOCK_OUTLINE_HIDDEN

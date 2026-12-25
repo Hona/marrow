@@ -25,6 +25,7 @@ public final class Mc264Hooks {
     public static final String SCREEN_TEXT = "com/marrow/mc264/Mc264ScreenText";
     public static final String CONTAINER_SCREEN = "com/marrow/mc264/Mc264ContainerScreen";
     public static final String HUD_PHASES = "com/marrow/mc264/Mc264HudPhases";
+    public static final String DETACHED_CAM = "com/marrow/mc264/Mc264DetachedCamera";
     public static final String ITEM_TOOLTIPS = "com/marrow/mc264/Mc264ItemTooltips";
     public static final String DEBUG_SCREEN = "com/marrow/mc264/Mc264DebugScreen";
     public static final String CONTAINER_SCREEN_ACCESS = "com/marrow/hostcore/ContainerScreenAccess";
@@ -241,6 +242,11 @@ public final class Mc264Hooks {
     public static final String CLS_OPTIONS_SUB_SCREEN = "net/minecraft/client/gui/screens/options/OptionsSubScreen";
     public static final String CLS_CLIENT_BRAND_RETRIEVER = "net/minecraft/client/ClientBrandRetriever";
     public static final String CLS_KEY_MAPPING = "net/minecraft/client/KeyMapping";
+    public static final String CLS_TOGGLE_KEY_MAPPING = "net/minecraft/client/ToggleKeyMapping";
+    public static final String CLS_LOCAL_PLAYER = "net/minecraft/client/player/LocalPlayer";
+    public static final String CLS_LIGHTMAP = "net/minecraft/client/renderer/Lightmap";
+    public static final String CLS_ENTITY_RENDER_DISPATCHER =
+        "net/minecraft/client/renderer/entity/EntityRenderDispatcher";
     public static final String CLS_KEY_MAPPING_CATEGORY = "net/minecraft/client/KeyMapping$Category";
     public static final String CLS_INPUT_CONSTANTS_KEY = "com/mojang/blaze3d/platform/InputConstants$Key";
     public static final String CLS_ABSTRACT_CONTAINER_SCREEN =
@@ -1301,9 +1307,25 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/server/packs/repository/PackRepository;)V",
                 ADAPTER, "onBeforeLoadSelectedResourcePacks",
                 "(Lnet/minecraft/client/Options;Lnet/minecraft/server/packs/repository/PackRepository;)V",
-                Arg.THIS, Arg.aload(1))
+                Arg.THIS, Arg.aload(1)),
+            Hook.headVeto("setCameraType", "(Lnet/minecraft/client/CameraType;)V",
+                DETACHED_CAM, "shouldVetoSetCameraType", "()Z")
         )),
         Map.entry(CLS_MULTI_PLAYER_GAME_MODE, List.of(
+            Hook.headOverrideRef("useItemOn",
+                "(Lnet/minecraft/client/player/LocalPlayer;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
+                DETACHED_CAM, "overrideUseItemOn",
+                "()Lnet/minecraft/world/InteractionResult;"),
+            Hook.headOverrideRef("interact",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/EntityHitResult;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;",
+                DETACHED_CAM, "overrideInteractEntity",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/InteractionResult;",
+                Arg.aload(1), Arg.aload(2)),
+            Hook.headVeto("attack",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/entity/Entity;)V",
+                DETACHED_CAM, "shouldVetoAttackEntity",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/entity/Entity;)Z",
+                Arg.aload(1), Arg.aload(2)),
             // Defer local Creative instant-break prediction for HOOK_BLOCK_ATTACK targets while still
             // sending START_DESTROY_BLOCK to the server (prevents flicker-break and break particles).
             Hook.headVeto(
@@ -1363,6 +1385,23 @@ public final class Mc264Hooks {
                 ADAPTER, "onClientDisconnect", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS),
             Hook.tail("onResourceLoadFinished", "(Lnet/minecraft/client/GameLoadCookie;)V",
                 BLOCK_APPEARANCE, "onResourceLoadFinished", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS),
+            Hook.head("tick", "()V",
+                DETACHED_CAM, "onClientTickHead", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS),
+            Hook.headVeto("shouldEntityAppearGlowing", "(Lnet/minecraft/world/entity/Entity;)Z",
+                DETACHED_CAM, "shouldForceEntityGlowing",
+                "(Lnet/minecraft/client/Minecraft;Lnet/minecraft/world/entity/Entity;)Z",
+                false, true, Arg.THIS, Arg.aload(1)),
+            Hook.headVeto("startAttack", "()Z",
+                DETACHED_CAM, "shouldBlockInteract", "()Z"),
+            Hook.headVeto("continueAttack", "(Z)V",
+                DETACHED_CAM, "shouldBlockInteract", "()Z"),
+            Hook.headVeto("pickBlockOrEntity", "()V",
+                DETACHED_CAM, "shouldBlockInteract", "()Z"),
+            Hook.redirectInvoke("pick", "(F)V",
+                InvokeMatch.first(CLS_LOCAL_PLAYER, "raycastHitResult",
+                    "(FLnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/phys/HitResult;"),
+                DETACHED_CAM, "onPickRaycast",
+                "(Lnet/minecraft/client/player/LocalPlayer;FLnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/phys/HitResult;"),
             Hook.head("close", "()V",
                 ADAPTER, "onClientClose", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS)
         )),
@@ -1457,6 +1496,14 @@ public final class Mc264Hooks {
                 Arg.THIS)
         )),
         Map.entry(CLS_CAMERA, List.of(
+            Hook.headVeto("alignWithEntity", "(F)V",
+                DETACHED_CAM, "onCameraAlignWithEntity",
+                "(Lnet/minecraft/client/Camera;F)Z",
+                Arg.THIS, Arg.fload(1)),
+            Hook.headOverrideRef("calculateFogType", "()Lnet/minecraft/world/level/material/FogType;",
+                DETACHED_CAM, "overrideFogType", "()Lnet/minecraft/world/level/material/FogType;"),
+            Hook.headOverrideRef("getFogType", "()Lnet/minecraft/world/level/material/FogType;",
+                DETACHED_CAM, "overrideFogType", "()Lnet/minecraft/world/level/material/FogType;"),
             Hook.redirectInvoke(
                 "update", "(Lnet/minecraft/client/DeltaTracker;)V",
                 InvokeMatch.first("java/lang/Math", "max", "(FF)F"),
@@ -1507,6 +1554,16 @@ public final class Mc264Hooks {
             Hook.tail("render", "()V", ADAPTER, "onFrameEnd", "()V")
         )),
         Map.entry(CLS_FIRST_PERSON_HANDS, List.of(
+            Hook.head("submitHandsWithItems",
+                "(FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;)V",
+                DETACHED_CAM, "onSubmitHandsHead",
+                "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;)V",
+                Arg.aload(4)),
+            Hook.exit("submitHandsWithItems",
+                "(FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;)V",
+                DETACHED_CAM, "onSubmitHandsExit",
+                "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;)V",
+                Arg.aload(4)),
             Hook.afterInvoke(
                 "submitArmWithItem",
                 "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;FFLnet/minecraft/world/InteractionHand;FLnet/minecraft/world/item/ItemStack;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V",
@@ -1535,6 +1592,14 @@ public final class Mc264Hooks {
                 ADAPTER, "shouldSuppressBlockOutline", "()Z")
         )),
         Map.entry(CLS_LEVEL_EXTRACTOR, List.of(
+            Hook.tail("extractVisibleEntities",
+                "(Lnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/culling/Frustum;Lnet/minecraft/client/DeltaTracker;Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V",
+                DETACHED_CAM, "onExtractVisibleEntitiesTail",
+                "(Lnet/minecraft/client/DeltaTracker;Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V",
+                Arg.aload(3), Arg.aload(4)),
+            Hook.headVeto("getViewBlockingState",
+                "(Lnet/minecraft/client/player/LocalPlayer;Lnet/minecraft/client/renderer/culling/Frustum;)Lnet/minecraft/world/level/block/state/BlockState;",
+                DETACHED_CAM, "shouldHideInBlockOverlay", "()Z"),
             Hook.tail(
                 "extract",
                 "(Lnet/minecraft/client/DeltaTracker;Lnet/minecraft/client/Camera;F)V",
@@ -1585,6 +1650,11 @@ public final class Mc264Hooks {
                 Arg.field(CLS_LIVING_ENTITY_RENDERER, "layers", "Ljava/util/List;"))
         )),
         Map.entry(CLS_FIRST_PERSON_HANDS_STATE, List.of(
+            Hook.tail("extractRenderState",
+                "(Lnet/minecraft/client/player/LocalPlayer;FLnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;)V",
+                DETACHED_CAM, "onFirstPersonHandsExtract",
+                "(FLnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;)V",
+                Arg.fload(2), Arg.aload(3)),
             // Suppress first-person held-item re-equip bob on component updates for MITX_FLAG_NO_REEQUIP_ANIM items.
             Hook.redirectInvoke(
                 "shouldInstantlyReplaceVisibleItem",
@@ -1605,6 +1675,11 @@ public final class Mc264Hooks {
                 Arg.aload(0))
         )),
         Map.entry(CLS_AVATAR_RENDERER, List.of(
+            Hook.headVeto("submitNameDisplay",
+                "(Lnet/minecraft/client/renderer/entity/state/AvatarRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+                DETACHED_CAM, "shouldHideAvatarNameDisplay",
+                "(Lnet/minecraft/client/renderer/entity/state/AvatarRenderState;)Z",
+                Arg.aload(1)),
             Hook.tail(
                 "submitHand",
                 "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;ILnet/minecraft/resources/Identifier;Lnet/minecraft/client/model/geom/ModelPart;Z)V",
@@ -1805,6 +1880,9 @@ public final class Mc264Hooks {
             Hook.headVeto("displayScoreboardSidebar",
                 "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/scores/Objective;)V",
                 HUD_PHASES, "shouldSuppressSidebar", "()Z"),
+            Hook.headVeto("extractTextureOverlay",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/resources/Identifier;F)V",
+                HUD_PHASES, "shouldSuppressTextureOverlay", "()Z"),
             Hook.head("extractEffects", DESC_TOAST_EXTRACT,
                 HUD_PHASES, "onEffectsExtractHead", DESC_TOAST_EXTRACT,
                 Arg.aload(1)),
@@ -1893,6 +1971,10 @@ public final class Mc264Hooks {
                 Arg.aload(1))
         )),
         Map.entry(CLS_MOUSE, List.of(
+            Hook.redirectInvoke("turnPlayer", "(D)V",
+                InvokeMatch.first(CLS_LOCAL_PLAYER, "turn", "(DD)V"),
+                DETACHED_CAM, "onMouseTurnPlayer",
+                "(Lnet/minecraft/client/player/LocalPlayer;DD)V"),
             Hook.headVeto("onButton", "(JLnet/minecraft/client/input/MouseButtonInfo;I)V",
                 ADAPTER, "onMouseButton", "(JLnet/minecraft/client/input/MouseButtonInfo;I)Z",
                 Arg.lload(1), Arg.aload(3), Arg.iload(4)),
@@ -1997,6 +2079,12 @@ public final class Mc264Hooks {
                 WORLD_IDENTITY_CLIENT, "onClientLogin",
                 "(Lnet/minecraft/client/multiplayer/ClientPacketListener;Lnet/minecraft/network/protocol/game/ClientboundLoginPacket;)V",
                 Arg.THIS, Arg.aload(1)),
+            Hook.head("handleMovePlayer",
+                "(Lnet/minecraft/network/protocol/game/ClientboundPlayerPositionPacket;)V",
+                DETACHED_CAM, "onServerMoveHead", "()V"),
+            Hook.exit("handleMovePlayer",
+                "(Lnet/minecraft/network/protocol/game/ClientboundPlayerPositionPacket;)V",
+                DETACHED_CAM, "onServerMoveExit", "()V"),
             Hook.tail(
                 "handleRespawn",
                 "(Lnet/minecraft/network/protocol/game/ClientboundRespawnPacket;)V",
@@ -2173,7 +2261,35 @@ public final class Mc264Hooks {
                 Arg.THIS, Arg.iload(5)),
             Hook.tail("setKey", "(Lcom/mojang/blaze3d/platform/InputConstants$Key;)V",
                 KEYBINDS, "onKeyMappingSetKey", "(Lnet/minecraft/client/KeyMapping;)V",
+                Arg.THIS),
+            Hook.headVeto("setDown", "(Z)V",
+                DETACHED_CAM, "shouldVetoKeySetDown", "(Lnet/minecraft/client/KeyMapping;)Z",
                 Arg.THIS)
+        )),
+        Map.entry(CLS_TOGGLE_KEY_MAPPING, List.of(
+            Hook.headVeto("setDown", "(Z)V",
+                DETACHED_CAM, "shouldVetoKeySetDown", "(Lnet/minecraft/client/KeyMapping;)Z",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_LOCAL_PLAYER, List.of(
+            Hook.headVeto("move",
+                "(Lnet/minecraft/world/entity/MoverType;Lnet/minecraft/world/phys/Vec3;)V",
+                DETACHED_CAM, "shouldVetoLocalPlayerMove",
+                "(Lnet/minecraft/client/player/LocalPlayer;)Z",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_LIGHTMAP, List.of(
+            Hook.head("render", "(Lnet/minecraft/client/renderer/state/LightmapRenderState;)V",
+                DETACHED_CAM, "onLightmapRender",
+                "(Lnet/minecraft/client/renderer/state/LightmapRenderState;)V",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_ENTITY_RENDER_DISPATCHER, List.of(
+            Hook.headVeto("shouldRender",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDDF)Z",
+                DETACHED_CAM, "shouldVetoEntityRender",
+                "(Lnet/minecraft/world/entity/Entity;)Z",
+                Arg.aload(1))
         )),
         Map.entry(CLS_KEY_MAPPING_CATEGORY, List.of(
             Hook.tail("<clinit>", "()V",
