@@ -95,6 +95,10 @@ pub const MRHI_HANDLE_PIPE_V32_CUTOUT: u64 = 0x4000_0009u64
 pub const MRHI_HANDLE_PIPE_V32_TRANSLUCENT: u64 = 0x4000_000Au64
 /// Built-in `MRHI` pipeline handle for 24 B `RibbonVertex` depth-always alpha-blended X-Ray VFX (depth write off, double-sided).
 pub const MRHI_HANDLE_PIPE_VFX_XRAY: u64 = 0x4000_000Bu64
+/// Built-in `MRHI` pipeline handle for the hidden parts of alpha-blended 24 B VFX, with a dash at every whole number of `uv.x / uv.y`.
+pub const MRHI_HANDLE_PIPE_VFX_DASH_ALPHA: u64 = 0x4000_000Cu64
+/// Built-in `MRHI` pipeline handle for the hidden parts of additive 24 B VFX, with a dash at every whole number of `uv.x / uv.y`.
+pub const MRHI_HANDLE_PIPE_VFX_DASH_ADDITIVE: u64 = 0x4000_000Du64
 /// Push-constant byte size for the built-in `Vertex32` pipelines (`mat4 model + vec4 tint + vec4 uvRect + uvec4 flagsPad`).
 pub const MRHI_V32_PUSH_BYTES: u64 = 112u64
 /// Push-constant byte size for `MRHI_HANDLE_PIPE_LOOK_GRADE` (two `vec4`s, 8 Look parameters).

@@ -117,6 +117,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_PIPE_V32_TRANSLUCENT = 0x4000_000AL;
     /** Matches {@code rhi.MRHI_HANDLE_PIPE_VFX_XRAY}. */
     public static final long HANDLE_PIPE_VFX_XRAY = 0x4000_000BL;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_VFX_DASH_ALPHA}. */
+    public static final long HANDLE_PIPE_VFX_DASH_ALPHA = 0x4000_000CL;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_VFX_DASH_ADDITIVE}. */
+    public static final long HANDLE_PIPE_VFX_DASH_ADDITIVE = 0x4000_000DL;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES}. */
@@ -261,6 +265,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private CompiledRenderPipeline pipeVfxAlpha;
     private CompiledRenderPipeline pipeVfxAdditive;
     private CompiledRenderPipeline pipeVfxXray;
+    private CompiledRenderPipeline pipeVfxDashAlpha;
+    private CompiledRenderPipeline pipeVfxDashAdditive;
     private CompiledRenderPipeline pipeV32Opaque;
     private CompiledRenderPipeline pipeV32Cutout;
     private CompiledRenderPipeline pipeV32Translucent;
@@ -459,6 +465,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0
             || isBuiltinV32Pipeline(handle)
             || handle == HANDLE_PIPE_VFX_XRAY
+            || handle == HANDLE_PIPE_VFX_DASH_ALPHA
+            || handle == HANDLE_PIPE_VFX_DASH_ADDITIVE
             || handle == HANDLE_PIPE_UI48
             || handle == HANDLE_PIPE_LOOK_GRADE;
     }
@@ -1308,6 +1316,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (pipeVfxAlpha != null) { pipeVfxAlpha.close(); pipeVfxAlpha = null; }
         if (pipeVfxAdditive != null) { pipeVfxAdditive.close(); pipeVfxAdditive = null; }
         if (pipeVfxXray != null) { pipeVfxXray.close(); pipeVfxXray = null; }
+        if (pipeVfxDashAlpha != null) { pipeVfxDashAlpha.close(); pipeVfxDashAlpha = null; }
+        if (pipeVfxDashAdditive != null) { pipeVfxDashAdditive.close(); pipeVfxDashAdditive = null; }
         if (pipeV32Opaque != null) { pipeV32Opaque.close(); pipeV32Opaque = null; }
         if (pipeV32Cutout != null) { pipeV32Cutout.close(); pipeV32Cutout = null; }
         if (pipeV32Translucent != null) { pipeV32Translucent.close(); pipeV32Translucent = null; }
@@ -1477,6 +1487,22 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                         pipeVfxXray = RenderpearlBuiltinPipelines.compileVfxXray(activeDevice, mainLayout());
                     }
                     return pipeVfxXray;
+                }
+                if (handle == HANDLE_PIPE_VFX_DASH_ALPHA) {
+                    if (pipeVfxDashAlpha == null) {
+                        pipeVfxDashAlpha = RenderpearlBuiltinPipelines.compileVfxDash(
+                            activeDevice, "marrow:vfx_dash_alpha", mainLayout(),
+                            com.mojang.renderpearl.api.pipeline.BlendFunction.TRANSLUCENT);
+                    }
+                    return pipeVfxDashAlpha;
+                }
+                if (handle == HANDLE_PIPE_VFX_DASH_ADDITIVE) {
+                    if (pipeVfxDashAdditive == null) {
+                        pipeVfxDashAdditive = RenderpearlBuiltinPipelines.compileVfxDash(
+                            activeDevice, "marrow:vfx_dash_additive", mainLayout(),
+                            com.mojang.renderpearl.api.pipeline.BlendFunction.ADDITIVE);
+                    }
+                    return pipeVfxDashAdditive;
                 }
                 if (handle == HANDLE_PIPE_V32_OPAQUE) {
                     if (pipeV32Opaque == null) {

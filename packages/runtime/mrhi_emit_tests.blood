@@ -505,7 +505,8 @@ test "mrhi_append_beams scales BEAM_PIXEL_WIDTH to pixels instead of world block
     let calls: [marrow.BeamDrawCall; 1] = [marrow.BeamDrawCall { segments: [seg_px, seg_world], additive: false }]
     let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
     let extra: u64 = 0u64
-    mrhi_append_beams(calls, 1080i32, 70.0f32, math.v3(0.0f32, 0.0f32, -1.0f32), mut extra, mut vfx)
+    let hidden: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
+    mrhi_append_beams(calls, 1080i32, 70.0f32, math.v3(0.0f32, 0.0f32, -1.0f32), mut extra, mut hidden, mut vfx)
     assert vfx.vfx_draws.len() == 1u64
     let vb: [u8] = vfx.vfx_draws[0u64].verts_24b.view_of()
     // Segment 0 (1.5 px at 5 m, 1080p): full width ~= 0.0097 m (not 1.5 m!).
@@ -546,7 +547,8 @@ priv fn mrhi_test_emit_line(a: [f32; 3], b: [f32; 3], width: f32, fbh: i32, fov_
     let calls: [marrow.BeamDrawCall; 1] = [marrow.BeamDrawCall { segments: [mrhi_test_px_line(a, b, width)], additive: false }]
     let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
     let extra: u64 = 31u64
-    mrhi_append_beams(calls, fbh, fov_deg, math.v3(0.0f32, 0.0f32, 1.0f32), mut extra, mut vfx)
+    let hidden: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
+    mrhi_append_beams(calls, fbh, fov_deg, math.v3(0.0f32, 0.0f32, 1.0f32), mut extra, mut hidden, mut vfx)
     let quads: u64 = vfx.vfx_draws[0u64].verts_24b.len() / 96u64
     assert quads >= 1u64 && quads <= 32u64 && vfx.vfx_draws[0u64].indices.len() == quads * 6u64
     vfx.vfx_draws[0u64].verts_24b.clone()
@@ -733,7 +735,8 @@ priv fn mrhi_test_many_long_lines(n: u64, cap: u64) -> u64 {
     assert budget <= cap / 960u64
     let extra: u64 = budget
     let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
-    mrhi_append_beams(b.sim.beam_draws.view_of(), 720i32, 70.0f32, math.v3(0.0f32, 0.0f32, 1.0f32), mut extra, mut vfx)
+    let hidden: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
+    mrhi_append_beams(b.sim.beam_draws.view_of(), 720i32, 70.0f32, math.v3(0.0f32, 0.0f32, 1.0f32), mut extra, mut hidden, mut vfx)
     let next: u32 = 0u32
     let quads: u64 = 0u64
     for d in vfx.vfx_draws {
@@ -775,6 +778,215 @@ test "mrhi_look_dir follows Minecraft yaw and pitch" {
     assert std.f32.abs(south.z - 1.0f32) < 1.0e-5f32
     assert std.f32.abs(west.x + 1.0f32) < 1.0e-5f32
     assert std.f32.abs(down.y + 1.0f32) < 1.0e-5f32
+}
+
+priv fn mrhi_test_xray(line: marrow.BeamSegment, dash: f32) -> marrow.BeamSegment {
+    let out: marrow.BeamSegment = line
+    out.glow_or_dash = dash
+    out.uv_flags[0u64] = out.uv_flags[0u64] | marrow.BEAM_XRAY_DASH
+    out
+}
+
+priv fn mrhi_test_block_line(width: f32) -> marrow.BeamSegment {
+    let out: marrow.BeamSegment = mrhi_test_px_line([-1.0f32, 0.5f32, 5.0f32], [1.0f32, 0.5f32, 5.0f32], width)
+    out.uv_flags[0u64] = marrow.BEAM_WORLD_WIDTH
+    out
+}
+
+/// Number of dashes from the start of the segment to vertex `i` of a hidden draw.
+priv fn mrhi_test_dash(hid: [u8], i: u64) -> f32 {
+    std.f32.from_bits(wire.get_u32_le(hid, i * 24u64 + 12u64)) / std.f32.from_bits(wire.get_u32_le(hid, i * 24u64 + 16u64))
+}
+
+/// Asserts that a hidden draw has the corners and colors of the visible one from byte `from` on.
+priv fn mrhi_test_same_quads(hid: [u8], vis: [u8], from: u64) {
+    assert hid.len() == vis.len() - from
+    let v: u64 = 0u64
+    while v < hid.len() {
+        for o in [0u64, 4u64, 8u64, 20u64] { assert wire.get_u32_le(hid, v + o) == wire.get_u32_le(vis, from + v + o) }
+        v += 24u64
+    }
+}
+
+test "mrhi_append_beams draws the hidden part of BEAM_XRAY_DASH lines dashed" {
+    let look: math.V3 = math.v3(0.0f32, 0.0f32, 1.0f32)
+    let across: marrow.BeamSegment = mrhi_test_px_line([-1.0f32, 0.5f32, 5.0f32], [1.0f32, 0.5f32, 5.0f32], 4.0f32)
+    let away: marrow.BeamSegment = mrhi_test_px_line([-0.9f32, -0.5f32, 1.0f32], [10.0f32, 8.0f32, 100.0f32], 4.0f32)
+    let behind: marrow.BeamSegment = mrhi_test_px_line([3.0f32, 1.0f32, -5.0f32], [-6.0f32, 12.0f32, 60.0f32], 4.0f32)
+
+    // Without the flag there is one draw.
+    let plain: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let off: Vec<marrow.BeamSegment> = [across, across, across, away, behind]
+    let extra: u64 = 64u64
+    let hidden: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
+    mrhi_append_beams([marrow.BeamDrawCall { segments: off.clone(), additive: false }], 1080i32, 70.0f32, look, mut extra, mut hidden, mut plain)
+    assert plain.vfx_draws.len() == 1u64 && hidden.len() == 0u64
+
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let on: Vec<marrow.BeamSegment> = [across, mrhi_test_xray(across, 48.0f32), mrhi_test_xray(across, 0.0f32), mrhi_test_xray(away, 0.0f32), mrhi_test_xray(behind, 0.0f32)]
+    mrhi_append_beams([marrow.BeamDrawCall { segments: on.clone(), additive: false }], 1080i32, 70.0f32, look, mut extra, mut hidden, mut vfx)
+    assert vfx.vfx_draws.len() == 1u64 && hidden.len() == 1u64
+    assert hidden[0u64].material_id.to_u64() == rhi.MRHI_HANDLE_PIPE_VFX_DASH_ALPHA
+    assert vfx.vfx_draws[0u64].material_id == marrow.GPU_MAT_VFX_ALPHA
+    let hid: [u8] = hidden[0u64].verts_24b.view_of()
+    let vis: [u8] = vfx.vfx_draws[0u64].verts_24b.view_of()
+    // The flag does not change the visible lines, and only flagged lines have a hidden part.
+    let old: [u8] = plain.vfx_draws[0u64].verts_24b.view_of()
+    assert vis.len() == old.len()
+    let i: u64 = 0u64
+    while i < vis.len() { assert vis[i] == old[i]; i += 1u64 }
+    mrhi_test_same_quads(hid, vis, 96u64)
+    assert hidden[0u64].indices.len() == hid.len() / 96u64 * 6u64
+
+    // 308 px long: 6 dashes at a period of 48 px, 13 at the shortest one, 6 widths.
+    assert std.f32.abs(mrhi_test_dash(hid, 2u64) - 6.0f32) < 0.001f32
+    assert std.f32.abs(mrhi_test_dash(hid, 6u64) - 13.0f32) < 0.001f32
+    // Near or far, a dash and a gap are 24 px long, and the pieces of a line go on where the last one stopped.
+    let px: f32 = 540.0f32 / std.f64.tan((35.0f32 * math.DEG_TO_RAD).to_f64()).to_f32()
+    let q: u64 = 2u64
+    let segments: u64 = 0u64
+    while q < hid.len() / 96u64 {
+        let a: math.V3 = mrhi_test_vert(hid, q * 4u64)
+        let b: math.V3 = mrhi_test_vert(hid, q * 4u64 + 3u64)
+        let u0: f32 = mrhi_test_dash(hid, q * 4u64)
+        let u1: f32 = mrhi_test_dash(hid, q * 4u64 + 3u64)
+        if u0 > 0.0f32 {
+            assert std.f32.abs(u0 - mrhi_test_dash(hid, q * 4u64 - 1u64)) < 0.01f32
+        } else if u1 > 0.0f32 {
+            segments += 1u64
+        }
+        if u1 > u0 {
+            let dx: f32 = (b.x / b.z - a.x / a.z) * px
+            let dy: f32 = (b.y / b.z - a.y / a.z) * px
+            assert std.f32.abs(std.f32.sqrt(dx * dx + dy * dy) / (u1 - u0) - 24.0f32) < 1.0f32
+        }
+        q += 1u64
+    }
+    assert segments == 2u64
+    let last: f32 = mrhi_test_dash(hid, hid.len() / 24u64 - 1u64)
+    assert last > 1.0f32 && std.f32.abs(last - std.f32.floor(last + 0.5f32)) < 0.01f32
+}
+
+test "mrhi_append_beams pulls and dashes flagged BEAM_WORLD_WIDTH lines in blocks" {
+    let look: math.V3 = math.v3(0.0f32, 0.0f32, 1.0f32)
+    let line: marrow.BeamSegment = mrhi_test_block_line(0.05f32)
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let segs: Vec<marrow.BeamSegment> = [line, mrhi_test_xray(line, 0.5f32), mrhi_test_xray(line, 0.0f32), mrhi_test_xray(line, 9.0f32)]
+    let extra: u64 = 64u64
+    let hidden: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
+    mrhi_append_beams([marrow.BeamDrawCall { segments: segs.clone(), additive: true }], 1080i32, 70.0f32, look, mut extra, mut hidden, mut vfx)
+    assert vfx.vfx_draws.len() == 1u64 && hidden.len() == 1u64
+    assert hidden[0u64].material_id.to_u64() == rhi.MRHI_HANDLE_PIPE_VFX_DASH_ADDITIVE
+    assert vfx.vfx_draws[0u64].material_id == marrow.GPU_MAT_VFX_ADDITIVE
+    let hid: [u8] = hidden[0u64].verts_24b.view_of()
+    let vis: [u8] = vfx.vfx_draws[0u64].verts_24b.view_of()
+    mrhi_test_same_quads(hid, vis, 96u64)
+    // 2 blocks: 4 dashes at a period of 0.5, 7 at the shortest one, and never less than one.
+    assert std.f32.abs(mrhi_test_dash(hid, 2u64) - 4.0f32) < 0.001f32
+    assert std.f32.abs(mrhi_test_dash(hid, 6u64) - 7.0f32) < 0.001f32
+    assert std.f32.abs(mrhi_test_dash(hid, 10u64) - 1.0f32) < 0.001f32
+    // The flagged line sits nearer to the camera, in the same place on the screen; the plain one stays where it is.
+    let v: u64 = 0u64
+    while v < 4u64 {
+        let a: math.V3 = mrhi_test_vert(vis, v)
+        let b: math.V3 = mrhi_test_vert(vis, 4u64 + v)
+        assert a.z - b.z > 0.05f32 && a.z - b.z <= MRHI_LINE_ROOM_SIDE + 0.001f32
+        assert std.f32.abs(a.x / a.z - b.x / b.z) < 1.0e-5f32 && std.f32.abs(a.y / a.z - b.y / b.z) < 1.0e-5f32
+        v += 1u64
+    }
+    let mid: math.V3 = math.v3_scale(math.v3_add(mrhi_test_vert(vis, 0u64), mrhi_test_vert(vis, 1u64)), 0.5f32)
+    assert std.f32.abs(mid.x + 1.0f32) < 1.0e-5f32 && std.f32.abs(mid.y - 0.5f32) < 1.0e-5f32 && std.f32.abs(mid.z - 5.0f32) < 1.0e-5f32
+}
+
+test "BEAM_XRAY_DASH and BEAM_NO_DEPTH: only a line that can be hidden gets dashes" {
+    let look: math.V3 = math.v3(0.0f32, 0.0f32, 1.0f32)
+    for line in [mrhi_test_px_line([-1.0f32, 0.5f32, 5.0f32], [1.0f32, 0.5f32, 5.0f32], 4.0f32), mrhi_test_block_line(0.05f32)] {
+        let solid: marrow.BeamSegment = line
+        solid.uv_flags[0u64] = solid.uv_flags[0u64] | marrow.BEAM_NO_DEPTH
+        let through: Vec<u8> = Vec.new<u8>()
+        let k: u64 = 0u64
+        for seg in [mrhi_test_xray(line, 0.0f32), solid, mrhi_test_xray(solid, 0.0f32)] {
+            let extra: u64 = 0u64
+            let hidden: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
+            let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+            mrhi_append_beams([marrow.BeamDrawCall { segments: [seg], additive: false }], 1080i32, 70.0f32, look, mut extra, mut hidden, mut vfx)
+            assert vfx.vfx_draws.len() == 1u64
+            if k == 0u64 {
+                assert vfx.vfx_draws[0u64].material_id == marrow.GPU_MAT_VFX_ALPHA && hidden.len() == 1u64
+            } else {
+                assert vfx.vfx_draws[0u64].material_id == marrow.GPU_MAT_VFX_XRAY && hidden.len() == 0u64
+            }
+            // With both flags the line is the same as with `BEAM_NO_DEPTH` alone.
+            if k == 1u64 { through = vfx.vfx_draws[0u64].verts_24b.clone() }
+            if k == 2u64 { assert vfx.vfx_draws[0u64].verts_24b == through }
+            k += 1u64
+        }
+    }
+}
+
+/// Draws `n` lines in `calls` calls the way a frame does, once plain and once with `BEAM_XRAY_DASH`, and returns how many
+/// hidden quads the frame gets. The flag must not cost a visible line, and the stream must still fit.
+priv fn mrhi_test_many_hidden_lines(n: u64, calls: u64, cap: u64) -> u64 {
+    let plain: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
+    let added: u64 = 0u64
+    for flagged in [false, true] {
+        let b: HostBridge = HostBridge.new()
+        let i: u64 = 0u64
+        while i < calls {
+            let line: marrow.BeamSegment = mrhi_test_px_line([1.0f32, -1.62f32, 1.0f32], [1.0f32, -1.62f32, 100.0f32], 2.0f32)
+            // The color is the number of the call.
+            line.rgba_start = i.to_u32()
+            line.rgba_end = i.to_u32()
+            let seg: marrow.BeamSegment = if flagged { mrhi_test_xray(line, 0.0f32) } else { line }
+            b.sim.beam_draws.push(marrow.BeamDrawCall { segments: Vec.filled<marrow.BeamSegment>(n / calls, seg), additive: false })
+            i += 1u64
+        }
+        let extra: u64 = mrhi_split_budget(b, cap)
+        let hidden: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
+        let bd: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b.sim.beam_draws, Vec.new<marrow.BeamDrawCall>())
+        mrhi_append_beams(bd.view_of(), 720i32, 70.0f32, math.v3(0.0f32, 0.0f32, 1.0f32), mut extra, mut hidden, mut b.sim.vfx)
+        mrhi_add_hidden_beams(mut b, hidden, cap)
+        let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+        let no_bones: Vec<marrow.BoneUpload> = Vec.new<marrow.BoneUpload>()
+        assert build_mrhi_vfx_stream(b.sim.vfx, no_bones.view_of(), 1280u32, 720u32, mut buf) > rhi.MRHI_HEADER_BYTES
+        if !flagged {
+            assert b.sim.vfx.vfx_draws.len() == calls
+            plain = std.mem.replace<Vec<marrow.SimVfxDraw>>(mut b.sim.vfx.vfx_draws, Vec.new<marrow.SimVfxDraw>())
+        } else {
+            // First the hidden draws, then exactly the draws of the plain lines.
+            let h: u64 = b.sim.vfx.vfx_draws.len() - calls
+            let k: u64 = 0u64
+            while k < h {
+                assert b.sim.vfx.vfx_draws[k].material_id.to_u64() == rhi.MRHI_HANDLE_PIPE_VFX_DASH_ALPHA
+                assert b.sim.vfx.vfx_draws[k].indices.len() == b.sim.vfx.vfx_draws[k].verts_24b.len() / 16u64
+                added += b.sim.vfx.vfx_draws[k].verts_24b.len() / 96u64
+                k += 1u64
+            }
+            k = 0u64
+            while k < calls {
+                assert b.sim.vfx.vfx_draws[h + k].material_id == marrow.GPU_MAT_VFX_ALPHA
+                assert b.sim.vfx.vfx_draws[h + k].verts_24b == plain[k].verts_24b && b.sim.vfx.vfx_draws[h + k].indices == plain[k].indices
+                k += 1u64
+            }
+            assert added == 0u64 || mrhi_stream_used(b) <= cap / 2u64
+        }
+    }
+    added
+}
+
+test "hidden BEAM_XRAY_DASH quads never cost a visible line, however many there are" {
+    assert mrhi_test_many_hidden_lines(10u64, 2u64, MRHI_ARENA_EMIT_BUF_BYTES) == 90u64
+    // One call per line, up to all the draws a frame can hold: hidden draws do not take the place of visible ones.
+    assert mrhi_test_many_hidden_lines(200u64, 200u64, MRHI_ARENA_EMIT_BUF_BYTES) > 200u64
+    assert mrhi_test_many_hidden_lines(256u64, 256u64, MRHI_ARENA_EMIT_BUF_BYTES) > 256u64
+    // Some fit.
+    let some: u64 = mrhi_test_many_hidden_lines(3000u64, 2u64, MRHI_ARENA_EMIT_BUF_BYTES)
+    assert some > 0u64 && some < 3000u64
+    // A stream that is half full gets none, up to the last lines it can hold.
+    assert mrhi_test_many_hidden_lines(5000u64, 250u64, MRHI_ARENA_EMIT_BUF_BYTES) == 0u64
+    assert mrhi_test_many_hidden_lines(8700u64, 2u64, MRHI_ARENA_EMIT_BUF_BYTES) == 0u64
+    // Without the shared arena a frame is much smaller.
+    assert mrhi_test_many_hidden_lines(480u64, 2u64, MRHI_EMIT_BUF_BYTES) == 0u64
 }
 
 priv fn mrhi_test_unit_instance() -> marrow.MeshInstance {

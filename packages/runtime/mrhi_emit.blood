@@ -920,10 +920,9 @@ priv fn mrhi_put_px_line(mut vv: Vec<u8>, mut iv: Vec<u32>, a: math.V3, b: math.
     mrhi_put_beam_quad(mut vv, mut iv, p0, p1, math.v3_scale(half, d0), math.v3_scale(half, d1), c0, c1)
 }
 
-/// Returns how many extra quads the long lines of this frame may be split into: an eighth of the `cap` bytes of its
-/// stream, and only while all it holds stays under half of `cap`. A stream that does not fit is not drawn at all.
+/// Returns an upper bound for the bytes of the world stream of this frame.
 @budget(max_heap_allocs: 0)
-priv fn mrhi_split_budget(b: HostBridge, cap: u64) -> u64 {
+priv fn mrhi_stream_used(b: HostBridge) -> u64 {
     // Upper bounds in bytes: 120 for a quad with its indices, 176 for a mesh instance, 512 for the state of a draw.
     let used: u64 = 4096u64 + b.sim.vfx.decals_64b.len() * 2u64
     for d in b.sim.vfx.vfx_draws { used += 512u64 + d.verts_24b.len() + d.indices.len() * 4u64 }
@@ -932,12 +931,92 @@ priv fn mrhi_split_budget(b: HostBridge, cap: u64) -> u64 {
     for d in b.sim.particle_draws { used += 512u64 + d.instances_32b.len() * 4u64 }
     for d in b.sim.mesh_draws { used += 512u64 + d.instances.len() * 176u64 }
     for d in b.sim.bone_uploads { used += 512u64 + d.mats_3x4.len() * 4u64 }
+    used
+}
+
+/// Returns how many extra quads the long lines of this frame may be split into: an eighth of the `cap` bytes of its
+/// stream, and only while all it holds stays under half of `cap`. A stream that does not fit is not drawn at all.
+@budget(max_heap_allocs: 0)
+priv fn mrhi_split_budget(b: HostBridge, cap: u64) -> u64 {
+    let used: u64 = mrhi_stream_used(b)
     if used >= cap / 2u64 { 0u64 } else { std.num.min(cap / 2u64 - used, cap / 8u64) / 120u64 }
 }
 
+/// Puts the hidden parts of `BEAM_XRAY_DASH` lines under the other draws, as many as fit while the stream of this frame
+/// stays under half of its `cap` bytes. The rest is left out, so dashes never cost anything visible.
+priv fn mrhi_add_hidden_beams(mut b: HostBridge, hidden: Vec<marrow.SimVfxDraw>, cap: u64) {
+    if hidden.len() == 0u64 { return }
+    let used: u64 = mrhi_stream_used(b)
+    let all: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
+    for d in hidden {
+        let room: u64 = if used + 512u64 < cap / 2u64 { (cap / 2u64 - used - 512u64) / 120u64 } else { 0u64 }
+        let q: u64 = std.num.min(room, d.verts_24b.len() / 96u64)
+        if q > 0u64 {
+            all.push(marrow.SimVfxDraw { material_id: d.material_id, tex_id: 0u32, verts_24b: d.verts_24b.slice(0u64, q * 96u64), indices: d.indices.slice(0u64, q * 6u64) })
+            used += 512u64 + q * 120u64
+        }
+    }
+    let visible: Vec<marrow.SimVfxDraw> = std.mem.replace<Vec<marrow.SimVfxDraw>>(mut b.sim.vfx.vfx_draws, move all)
+    let i: u64 = 0u64
+    while i < visible.len() {
+        b.sim.vfx.vfx_draws.push(marrow.SimVfxDraw {
+            material_id: visible[i].material_id, tex_id: visible[i].tex_id,
+            verts_24b: std.mem.replace<Vec<u8>>(mut visible[i].verts_24b, Vec.new<u8>()),
+            indices: std.mem.replace<Vec<u32>>(mut visible[i].indices, Vec.new<u32>()),
+        })
+        i += 1u64
+    }
+}
+
+/// Returns the length of the beam quad at byte `o` and the depths of its ends, for dashes that are even on the screen.
+/// The length is in pixels if `px` is the size of one in blocks at a depth of one block, else in blocks (`px == 0`, depths `1`).
+@budget(max_heap_allocs: 0)
+priv fn mrhi_beam_quad_len(vv: [u8], o: u64, px: f32, look: math.V3) -> (f32, f32, f32) {
+    let a: math.V3 = math.v3(std.f32.from_bits(wire.get_u32_le(vv, o)), std.f32.from_bits(wire.get_u32_le(vv, o + 4u64)), std.f32.from_bits(wire.get_u32_le(vv, o + 8u64)))
+    let b: math.V3 = math.v3(std.f32.from_bits(wire.get_u32_le(vv, o + 72u64)), std.f32.from_bits(wire.get_u32_le(vv, o + 76u64)), std.f32.from_bits(wire.get_u32_le(vv, o + 80u64)))
+    if px == 0.0f32 { return (math.v3_len(math.v3_sub(b, a)), 1.0f32, 1.0f32) }
+    let da: f32 = math.v3_dot(a, look)
+    let db: f32 = math.v3_dot(b, look)
+    // A piece behind the camera has no length on the screen.
+    if std.f32.min(da, db) < MRHI_NEAR_PLANE * 0.5f32 { return (0.0f32, 1.0f32, 1.0f32) }
+    (math.v3_len(math.v3_sub(math.v3_scale(b, 1.0f32 / db), math.v3_scale(a, 1.0f32 / da))) / px, da, db)
+}
+
+/// Appends the hidden twin of the beam quads in `vv` from byte `from` on. The corners and colors are the same, so the
+/// opposite depth test hits exactly the pixels that the visible quads lose. `period` is the length of one dash and gap.
+priv fn mrhi_put_hidden_beam(mut xv: Vec<u8>, mut xi: Vec<u32>, vv: [u8], from: u64, period: f32, px: f32, look: math.V3) {
+    let len: f32 = 0.0f32
+    let o: u64 = from
+    while o < vv.len() { len += mrhi_beam_quad_len(vv, o, px, look).0; o += 96u64 }
+    // A whole number of dashes, so a segment starts and ends on one and the corners of a box stay closed.
+    let dashes: f32 = std.f32.max(std.f32.floor(len / period + 0.5f32), 1.0f32)
+    let done: f32 = 0.0f32
+    o = from
+    while o < vv.len() {
+        let (l, w0, w1): (f32, f32, f32) = mrhi_beam_quad_len(vv, o, px, look)
+        let u0: f32 = if len > 0.0f32 { dashes * done / len } else { 0.0f32 }
+        done += l
+        let u1: f32 = if len > 0.0f32 { dashes * done / len } else { 0.0f32 }
+        let xb: u64 = xv.len()
+        let k: u64 = 0u64
+        while k < 96u64 { xv.push(vv[o + k]); k += 1u64 }
+        let v: u64 = 0u64
+        while v < 4u64 {
+            let w: f32 = if v < 2u64 { w0 } else { w1 }
+            wire.put_u32_le(mut xv, xb + v * 24u64 + 12u64, ((if v < 2u64 { u0 } else { u1 }) * w).to_bits())
+            wire.put_u32_le(mut xv, xb + v * 24u64 + 16u64, w.to_bits())
+            v += 1u64
+        }
+        let bv: u32 = (xb / 24u64).to_u32()
+        xi.push(bv); xi.push(bv + 1u32); xi.push(bv + 2u32)
+        xi.push(bv); xi.push(bv + 2u32); xi.push(bv + 3u32)
+        o += 96u64
+    }
+}
+
 /// Turns queued segments into camera-facing quads. `look` is the unit view direction and `fov_deg` the vertical field of view.
-/// `extra` is how many more quads than segments the frame may still use.
-priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, fov_deg: f32, look: math.V3, mut extra: u64, mut vfx: marrow.SimGpuVfxState) {
+/// `extra` is how many more quads than segments the frame may still use. `hidden` takes the hidden parts of `BEAM_XRAY_DASH` lines.
+priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, fov_deg: f32, look: math.V3, mut extra: u64, mut hidden: Vec<marrow.SimVfxDraw>, mut vfx: marrow.SimGpuVfxState) {
     // `BEAM_PIXEL_WIDTH`: half of one pixel in blocks, one block in front of the camera.
     let fh: f32 = if fbh > 0i32 { fbh.to_f32() } else { 720.0f32 }
     let half_px: f32 = std.f64.tan((fov_deg * 0.5f32 * math.DEG_TO_RAD).to_f64()).to_f32() / fh
@@ -949,6 +1028,8 @@ priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, fov_deg: f32, 
             let iv: Vec<u32> = Vec.with_capacity<u32>(n * 6u64)
             let xv: Vec<u8> = Vec.new<u8>()
             let xi: Vec<u32> = Vec.new<u32>()
+            let hv: Vec<u8> = Vec.new<u8>()
+            let hi: Vec<u32> = Vec.new<u32>()
             let si: u64 = 0u64
             while si < n {
                 let sg: marrow.BeamSegment = calls[ci].segments[si]
@@ -958,6 +1039,9 @@ priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, fov_deg: f32, 
                 let mid: math.V3 = math.v3_scale(math.v3_add(p0, p1), -0.5f32) // toward camera at origin
                 let sr: math.V3 = math.v3_cross(dir, mid)
                 let side: math.V3 = if math.v3_len(sr) > 1.0e-5f32 { math.v3_norm(sr) } else { math.v3(0.0f32, 1.0f32, 0.0f32) }
+                // A line without a depth test is never hidden, so it gets no dashes.
+                let dash: bool = (sg.uv_flags[0u64] & (marrow.BEAM_XRAY_DASH | marrow.BEAM_NO_DEPTH)) == marrow.BEAM_XRAY_DASH
+                let from: u64 = vv.len()
                 if (sg.uv_flags[0u64] & marrow.BEAM_PIXEL_WIDTH) != 0u16 {
                     // Widen parallel to the screen, so both edges of the line keep the depth of its middle.
                     let flat: math.V3 = math.v3_norm(math.v3_sub(side, math.v3_scale(look, math.v3_dot(side, look))))
@@ -982,15 +1066,28 @@ priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, fov_deg: f32, 
                         }
                         t = e
                     }
+                    if dash { mrhi_put_hidden_beam(mut hv, mut hi, vv.view_of(), from, std.f32.max(sg.glow_or_dash, 6.0f32 * px_w), 2.0f32 * half_px, look) }
                 } else {
-                    let off: math.V3 = math.v3_scale(side, if sg.width > 0.002f32 { sg.width * 0.5f32 } else { 0.015f32 })
+                    let hw: f32 = if sg.width > 0.002f32 { sg.width * 0.5f32 } else { 0.015f32 }
+                    let off: math.V3 = math.v3_scale(side, hw)
                     if (sg.uv_flags[0u64] & marrow.BEAM_NO_DEPTH) != 0u16 {
                         mrhi_put_beam_quad(mut xv, mut xi, p0, p1, off, off, sg.rgba_start, sg.rgba_end)
+                    } else if dash {
+                        // Without the pull, half of a line on the edge of a block counts as hidden and gets dashes.
+                        let depth: f32 = std.f32.max(std.f32.max(math.v3_dot(p0, look), math.v3_dot(p1, look)), MRHI_NEAR_PLANE)
+                        let pull: f32 = mrhi_line_pull(p0, p1, math.v3_scale(side, hw / depth), depth)
+                        let near: math.V3 = math.v3_scale(off, pull)
+                        mrhi_put_beam_quad(mut vv, mut iv, math.v3_scale(p0, pull), math.v3_scale(p1, pull), near, near, sg.rgba_start, sg.rgba_end)
+                        mrhi_put_hidden_beam(mut hv, mut hi, vv.view_of(), from, std.f32.max(sg.glow_or_dash, 12.0f32 * hw), 0.0f32, look)
                     } else {
                         mrhi_put_beam_quad(mut vv, mut iv, p0, p1, off, off, sg.rgba_start, sg.rgba_end)
                     }
                 }
                 si += 1u64
+            }
+            if !hv.is_empty() {
+                let hm: u64 = if calls[ci].additive { rhi.MRHI_HANDLE_PIPE_VFX_DASH_ADDITIVE } else { rhi.MRHI_HANDLE_PIPE_VFX_DASH_ALPHA }
+                hidden.push(marrow.SimVfxDraw { material_id: hm.to_u32(), tex_id: 0u32, verts_24b: move hv, indices: move hi })
             }
             if !vv.is_empty() {
                 let mat: u32 = if calls[ci].additive { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
@@ -1395,6 +1492,7 @@ pub fn build_mrhi_world_stream(
 /// Folds queued mod beams, volumetric beams, and particles into `b.sim.vfx` using the
 /// active FOV scale (clamped to `1..=179` degrees), camera look vector, and split budget.
 priv fn mrhi_fold_beams_and_particles(mut b: HostBridge, fbh: i32, want_cap: u64) {
+    let hidden: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
     if b.sim.beam_draws.len() > 0u64 || b.sim.volumetric_beams.len() > 0u64 {
         let base_fov: f32 = b.fov_deg
         let fs: f32 = marrow.fov_scale_clamp(b.out_fov_scale)
@@ -1407,17 +1505,18 @@ priv fn mrhi_fold_beams_and_particles(mut b: HostBridge, fbh: i32, want_cap: u64
         let extra: u64 = mrhi_split_budget(b, want_cap)
         if b.sim.beam_draws.len() > 0u64 {
             let bd: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b.sim.beam_draws, Vec.new<marrow.BeamDrawCall>())
-            mrhi_append_beams(bd.view_of(), fbh, fov, look, mut extra, mut b.sim.vfx)
+            mrhi_append_beams(bd.view_of(), fbh, fov, look, mut extra, mut hidden, mut b.sim.vfx)
         }
         if b.sim.volumetric_beams.len() > 0u64 {
             let vb: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b.sim.volumetric_beams, Vec.new<marrow.BeamDrawCall>())
-            mrhi_append_beams(vb.view_of(), fbh, fov, look, mut extra, mut b.sim.vfx)
+            mrhi_append_beams(vb.view_of(), fbh, fov, look, mut extra, mut hidden, mut b.sim.vfx)
         }
     }
     if b.sim.particle_draws.len() > 0u64 {
         let pd: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(mut b.sim.particle_draws, Vec.new<marrow.ParticleDrawBatch>())
         mrhi_append_particles(pd.view_of(), mut b.sim.vfx)
     }
+    mrhi_add_hidden_beams(mut b, hidden, want_cap)
 }
 
 /// Folds queued mod beams/particles into `b.sim.vfx` and returns the maximum logical

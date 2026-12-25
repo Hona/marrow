@@ -265,7 +265,8 @@ test "mrhi_append_beams routes BEAM_NO_DEPTH to MRHI_HANDLE_PIPE_VFX_XRAY and v3
     }]
     let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
     let extra: u64 = 64u64
-    mrhi_append_beams(calls, 720i32, 70.0f32, math.v3(0.0f32, 0.0f32, -1.0f32), mut extra, mut vfx)
+    let hidden: Vec<marrow.SimVfxDraw> = Vec.new<marrow.SimVfxDraw>()
+    mrhi_append_beams(calls, 720i32, 70.0f32, math.v3(0.0f32, 0.0f32, -1.0f32), mut extra, mut hidden, mut vfx)
     assert vfx.vfx_draws.len() == 2u64
     assert vfx.vfx_draws[0u64].material_id == marrow.GPU_MAT_VFX_ALPHA
     assert vfx.vfx_draws[1u64].material_id == marrow.GPU_MAT_VFX_XRAY

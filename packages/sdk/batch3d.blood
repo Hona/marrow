@@ -50,6 +50,9 @@ pub const BEAM_WORLD_WIDTH: u16 = 0u16
 pub const BEAM_PIXEL_WIDTH: u16 = 1u16 << 0u16
 
 /// `BeamSegment.uv_flags[0]` flag rendering occluded segments as dashed x-ray lines.
+/// `glow_or_dash` is the length of one dash and gap in the unit of `width`, at least 6 times `width`. It is
+/// adjusted so that a segment starts and ends on a dash. Visible parts stay solid; `BEAM_NO_DEPTH` draws the whole
+/// segment solid, also through walls, and wins if both are set.
 pub const BEAM_XRAY_DASH: u16 = 1u16 << 1u16
 
 /// `BeamSegment.uv_flags[0]` flag selecting additive HDR beam blending.
