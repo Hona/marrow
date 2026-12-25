@@ -3247,6 +3247,8 @@ public final class Mc264HooksTest {
             }
             check(itemRefs.contains("recordHandledItemUseOn") && itemRefs.contains("consumeHandledItemUseOn"),
                 "MarrowItem latches handled useOn and suppresses duplicate use()");
+            check(itemRefs.contains("sendAllDataToRemote"),
+                "MarrowItem resyncs inventoryMenu when HOOK_ITEM_ACTION handles use/useOn");
         }
 
         // Verify Mc264MobRenderer.newProvider and Mc264FluidsClient.newPlainNoopRendererProvider

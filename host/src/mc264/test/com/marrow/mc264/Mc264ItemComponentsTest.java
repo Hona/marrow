@@ -11,8 +11,11 @@ import com.marrow.hostcore.ItemDetailsCodec;
 import com.marrow.hostcore.ItemExtras;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.Xxh64;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -27,6 +30,13 @@ import java.util.Map;
 import java.util.Objects;
 import net.minecraft.ChatFormatting;
 import net.minecraft.SharedConstants;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.PlayerInfo;
+import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.player.ClientInput;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.NonNullList;
@@ -43,21 +53,42 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.ServerPlayerGameMode;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityEquipment;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Abilities;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.player.PlayerEquipment;
 import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ContainerSynchronizer;
+import net.minecraft.world.inventory.InventoryMenu;
+import net.minecraft.world.inventory.RemoteSlot;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemCooldowns;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemStackTemplate;
 import net.minecraft.world.item.ItemUseAnimation;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.item.component.BlockTransformers;
 import net.minecraft.world.item.component.BundleContents;
 import net.minecraft.world.item.component.Consumable;
@@ -76,13 +107,17 @@ import net.minecraft.world.item.consume_effects.ApplyStatusEffectsConsumeEffect;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.equipment.EquipmentAssets;
 import net.minecraft.world.item.equipment.Equippable;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntityTypes;
 import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.storage.loot.LootTable;
 import net.minecraft.world.level.storage.loot.providers.number.ints.ResolvableInt;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Direct-typed Minecraft {@code 26.4.1} unit tests for {@link Mc264ItemComponents},
@@ -168,6 +203,7 @@ public final class Mc264ItemComponentsTest {
             testComponentQueriesMergeExtractAndBounds(worldLookup, byHash);
             testMitxItemProps(reloadable);
             testSkipImplicitLiquidBlockPairing();
+            testMarrowItemHandledUseSyncsInventory();
             return checks;
         }
 
@@ -737,6 +773,429 @@ public final class Mc264ItemComponentsTest {
                     explicitDef, Identifier.parse(explicitId), byId, byDefId, rt);
                 check(explicitItem instanceof MarrowBlockItem mbi && mbi.getBlock() == liquidBlock,
                     "explicit MITX.block_id still pairs with targeted block");
+            } finally {
+                rt.shutdown();
+            }
+        }
+
+        private static long useSyncTick = 200L;
+
+        private static final class UseSyncServerLevel extends ServerLevel {
+            UseSyncServerLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override
+            public long getGameTime() {
+                return useSyncTick;
+            }
+
+            @Override
+            public BlockState getBlockState(BlockPos pos) {
+                return Blocks.STONE.defaultBlockState();
+            }
+        }
+
+        private static final class UseSyncClientLevel extends ClientLevel {
+            UseSyncClientLevel() {
+                super(null, null, null, null, 0, 0, null, 0);
+            }
+
+            @Override
+            public long getGameTime() {
+                return useSyncTick;
+            }
+        }
+
+        private static final class RecordingSynchronizer implements ContainerSynchronizer {
+            int initialCount;
+            List<ItemStack> lastItems = List.of();
+            ItemStack lastCarried = ItemStack.EMPTY;
+
+            void reset() {
+                initialCount = 0;
+                lastItems = List.of();
+                lastCarried = ItemStack.EMPTY;
+            }
+
+            @Override
+            public void sendInitialData(
+                AbstractContainerMenu menu,
+                List<ItemStack> items,
+                ItemStack carried,
+                int[] dataSlots
+            ) {
+                initialCount++;
+                lastItems = List.copyOf(items);
+                lastCarried = carried.copy();
+            }
+
+            @Override
+            public void sendSlotChange(AbstractContainerMenu menu, int slot, ItemStack stack) {}
+
+            @Override
+            public void sendCarriedChange(AbstractContainerMenu menu, ItemStack stack) {}
+
+            @Override
+            public void sendDataChange(AbstractContainerMenu menu, int id, int value) {}
+
+            @Override
+            public RemoteSlot createSlot() {
+                return RemoteSlot.PLACEHOLDER;
+            }
+        }
+
+        private static <T> T allocUnsafe(Object unsafe, Class<T> type) throws Exception {
+            return type.cast(Class.forName("sun.misc.Unsafe").getMethod("allocateInstance", Class.class).invoke(unsafe, type));
+        }
+
+        private static void setField(Object target, Class<?> owner, String name, Object value) throws Exception {
+            Field f = owner.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, value);
+        }
+
+        private static MarrowItem registerTestMarrowItem(
+            String id,
+            int defId,
+            int continuousUseTicks,
+            Equippable equippable,
+            HostCoreRuntime rt
+        ) {
+            ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, Identifier.parse(id));
+            Item.Properties props = new Item.Properties().setId(key).stacksTo(1);
+            if (equippable != null) {
+                props.component(DataComponents.EQUIPPABLE, equippable);
+            }
+            MarrowItem item = Registry.register(
+                BuiltInRegistries.ITEM,
+                key,
+                new MarrowItem(defId, 0, props, rt, true, continuousUseTicks, null)
+            );
+            DataComponentMap.Builder cm = DataComponentMap.builder()
+                .addAll(DataComponents.COMMON_ITEM_COMPONENTS)
+                .set(DataComponents.MAX_STACK_SIZE, 1);
+            if (equippable != null) {
+                cm.set(DataComponents.EQUIPPABLE, equippable);
+            }
+            BuiltInRegistries.ITEM.getOrThrow(key).bindComponents(cm.build());
+            return item;
+        }
+
+        private static void initTestPlayerBase(
+            Player player,
+            Level level,
+            MarrowEntity dataSource,
+            EntityEquipment eq,
+            Inventory inv,
+            InventoryMenu menu
+        ) throws Exception {
+            setField(player, Entity.class, "id", 77);
+            setField(player, Entity.class, "type", EntityTypes.PLAYER);
+            setField(player, Entity.class, "level", level);
+            setField(player, Entity.class, "blockPosition", new BlockPos(0, 64, 0));
+            setField(player, Entity.class, "entityData", dataSource.getEntityData());
+            setField(player, Entity.class, "firstTick", true);
+            setField(player, LivingEntity.class, "equipment", eq);
+            setField(player, LivingEntity.class, "useItem", ItemStack.EMPTY);
+            setField(player, Player.class, "inventory", inv);
+            setField(player, Player.class, "cooldowns", new ItemCooldowns());
+            setField(player, Player.class, "abilities", new Abilities());
+            setField(player, Player.class, "inventoryMenu", menu);
+            setField(player, Player.class, "containerMenu", menu);
+        }
+
+        private static void testMarrowItemHandledUseSyncsInventory() throws Exception {
+            unfreezeRegistry(BuiltInRegistries.ITEM);
+
+            Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+
+            NativeBackend real = NativeBackend.create();
+            int[] dispatches = new int[1];
+            int[] hookResult = { HostAbi.OUT_CANCEL_EVENT };
+            Runnable[] onDispatch = new Runnable[1];
+            NativeBackend mod = (NativeBackend) Proxy.newProxyInstance(
+                Mc264ItemComponentsTest.class.getClassLoader(),
+                new Class<?>[] { NativeBackend.class },
+                (p, m, a) -> {
+                    if (m.getName().equals("isBound")) {
+                        return true;
+                    }
+                    if (m.getName().equals("dispatch")) {
+                        if ((Long) a[1] != HostAbi.HOOK_ITEM_ACTION) {
+                            return 0;
+                        }
+                        dispatches[0]++;
+                        if (onDispatch[0] != null) {
+                            onDispatch[0].run();
+                        }
+                        return hookResult[0];
+                    }
+                    try {
+                        return m.invoke(real, a);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }
+            );
+
+            Path tmp = Files.createTempDirectory("marrow-mc264-item-use-sync-");
+            HostCoreRuntime rt = new HostCoreRuntime(mod, tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                setField(rt, HostCoreRuntime.class, "initialized", true);
+                setField(rt, HostCoreRuntime.class, "activeHooksMask", HostAbi.HOOK_ITEM_ACTION);
+                Field hf = HostCoreRuntime.class.getDeclaredField("hostFrame");
+                hf.setAccessible(true);
+                ((OffHeapRegion) hf.get(rt)).putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_ITEM_ACTION);
+
+                Equippable swappableChest = Equippable.builder(EquipmentSlot.CHEST).build();
+                Equippable unswappableChest = Equippable.builder(EquipmentSlot.CHEST).setSwappable(false).build();
+                MarrowItem jetpack = registerTestMarrowItem("marrowtest:swappable_jetpack", 100, 0, swappableChest, rt);
+                MarrowItem unswappable = registerTestMarrowItem("marrowtest:unswappable_pack", 101, 0, unswappableChest, rt);
+                MarrowItem explicitJetpack = registerTestMarrowItem("marrowtest:explicit_jetpack", 102, 20, swappableChest, rt);
+                explicitJetpack.setCombatFlags(false, true);
+                MarrowItem wand = registerTestMarrowItem("marrowtest:plain_wand", 103, 0, null, rt);
+
+                check(jetpack.components().get(DataComponents.EQUIPPABLE).swappable(), "jetpack is swappable");
+                check(!unswappable.components().get(DataComponents.EQUIPPABLE).swappable(), "unswappable pack has swappable=false");
+
+                UseSyncServerLevel serverLevel = allocUnsafe(unsafe, UseSyncServerLevel.class);
+                setField(serverLevel, Level.class, "isClientSide", false);
+                setField(serverLevel, Level.class, "random", RandomSource.create(1L));
+                setField(serverLevel, Level.class, "dimension", Level.OVERWORLD);
+
+                UseSyncClientLevel clientLevel = allocUnsafe(unsafe, UseSyncClientLevel.class);
+                setField(clientLevel, Level.class, "isClientSide", true);
+                setField(clientLevel, Level.class, "random", RandomSource.create(2L));
+                setField(clientLevel, Level.class, "dimension", Level.OVERWORLD);
+
+                MarrowEntity serverData = new MarrowEntity(EntityTypes.PIG, clientLevel, 98, 0L, List.of(), false);
+                MarrowEntity clientData = new MarrowEntity(EntityTypes.PIG, clientLevel, 99, 0L, List.of(), false);
+
+                ServerPlayer serverPlayer = allocUnsafe(unsafe, ServerPlayer.class);
+                EntityEquipment serverEq = new PlayerEquipment(serverPlayer);
+                Inventory serverInv = new Inventory(serverPlayer, serverEq);
+                serverInv.setSelectedSlot(0);
+                InventoryMenu serverMenu = new InventoryMenu(serverInv, false, serverPlayer);
+                initTestPlayerBase(serverPlayer, serverLevel, serverData, serverEq, serverInv, serverMenu);
+                ServerPlayerGameMode gameMode = new ServerPlayerGameMode(serverPlayer);
+                setField(serverPlayer, ServerPlayer.class, "gameMode", gameMode);
+                RecordingSynchronizer serverSync = new RecordingSynchronizer();
+                serverMenu.setSynchronizer(serverSync);
+                serverSync.reset();
+
+                LocalPlayer clientPlayer = allocUnsafe(unsafe, LocalPlayer.class);
+                EntityEquipment clientEq = new PlayerEquipment(clientPlayer);
+                Inventory clientInv = new Inventory(clientPlayer, clientEq);
+                clientInv.setSelectedSlot(0);
+                InventoryMenu clientMenu = new InventoryMenu(clientInv, true, clientPlayer);
+                initTestPlayerBase(clientPlayer, clientLevel, clientData, clientEq, clientInv, clientMenu);
+                setField(clientPlayer, AbstractClientPlayer.class, "playerInfo", allocUnsafe(unsafe, PlayerInfo.class));
+                clientPlayer.input = new ClientInput();
+                RecordingSynchronizer clientSync = new RecordingSynchronizer();
+                clientMenu.setSynchronizer(clientSync);
+                clientSync.reset();
+
+                int chestMenuSlot = InventoryMenu.ARMOR_SLOT_START + 1;
+                int hotbar0MenuSlot = InventoryMenu.USE_ROW_SLOT_START;
+
+                // 1. #778: client predicts Equippable swap; server handles HOOK_ITEM_ACTION without
+                // changing the held stack (where ServerPlayerGameMode.useItem returns early without
+                // calling sendAllDataToRemote), so MarrowItem.use must resync inventoryMenu.
+                useSyncTick = 200L;
+                clientEq.set(EquipmentSlot.CHEST, new ItemStack(Items.IRON_CHESTPLATE));
+                clientInv.setItem(0, new ItemStack(jetpack));
+                InteractionResult clientPred = jetpack.use(clientLevel, clientPlayer, InteractionHand.MAIN_HAND);
+                check(clientPred instanceof InteractionResult.Success, "client predicts swappable jetpack equip");
+                if (clientPred instanceof InteractionResult.Success s && s.heldItemTransformedTo() != null) {
+                    clientPlayer.setItemInHand(InteractionHand.MAIN_HAND, s.heldItemTransformedTo());
+                }
+                check(clientPlayer.getItemBySlot(EquipmentSlot.CHEST).is(jetpack),
+                    "client predicted swap overwrites armor.chest with jetpack");
+                checkEq(0, dispatches[0], "client use does not dispatch HOOK_ITEM_ACTION");
+                checkEq(0, clientSync.initialCount, "client use does not call sendAllDataToRemote");
+
+                serverEq.set(EquipmentSlot.CHEST, new ItemStack(Items.IRON_CHESTPLATE));
+                ItemStack serverJetpack = new ItemStack(jetpack);
+                serverInv.setItem(0, serverJetpack);
+                hookResult[0] = HostAbi.OUT_CANCEL_EVENT;
+                onDispatch[0] = null;
+                InteractionResult serverRes = gameMode.useItem(
+                    serverPlayer, serverLevel, serverJetpack, InteractionHand.MAIN_HAND);
+                check(serverRes instanceof InteractionResult.Success s
+                        && s.swingSource() == InteractionResult.SwingSource.SERVER_ONLY
+                        && s.heldItemTransformedTo() == serverJetpack,
+                    "handled jetpack gameMode.useItem returns SERVER_ONLY success (got " + serverRes + ")");
+                checkEq(1, dispatches[0], "server use dispatches HOOK_ITEM_ACTION once");
+                checkEq(1, serverSync.initialCount,
+                    "handled MarrowItem.use calls inventoryMenu.sendAllDataToRemote even when stack is unchanged");
+                check(serverPlayer.getItemBySlot(EquipmentSlot.CHEST).is(Items.IRON_CHESTPLATE),
+                    "server keeps iron_chestplate in armor.chest");
+                check(serverSync.lastItems.get(chestMenuSlot).is(Items.IRON_CHESTPLATE),
+                    "resynced snapshot carries iron_chestplate in chest slot");
+                check(serverSync.lastItems.get(hotbar0MenuSlot).is(jetpack),
+                    "resynced snapshot carries jetpack in hotbar slot 0");
+
+                // Replay ClientPacketListener.handleContainerContent (containerId == 0).
+                clientMenu.initializeContents(1, serverSync.lastItems, serverSync.lastCarried);
+                check(clientPlayer.getItemBySlot(EquipmentSlot.CHEST).is(Items.IRON_CHESTPLATE),
+                    "client discards predicted swap and restores iron_chestplate");
+                check(clientPlayer.getItemInHand(InteractionHand.MAIN_HAND).is(jetpack),
+                    "client restores jetpack in main hand");
+
+                // 2. OUT_CANCEL_INTERACT removing jetpack from hotbar slot 0 (e.g. moved to back slot)
+                // still syncs the unchanged iron_chestplate and cleared hotbar slot in MarrowItem.use.
+                useSyncTick = 210L;
+                dispatches[0] = 0;
+                serverSync.reset();
+                clientEq.set(EquipmentSlot.CHEST, new ItemStack(jetpack));
+                clientInv.setItem(0, new ItemStack(Items.IRON_CHESTPLATE));
+                // Note: ItemStack.transformAfterSuccessfulInteraction fills heldItemTransformedTo with
+                // the original stack reference when use() returns SUCCESS_SERVER, so
+                // ServerPlayerGameMode.useItem still takes its early return and skips sendAllDataToRemote.
+                hookResult[0] = HostAbi.OUT_CANCEL_INTERACT;
+                onDispatch[0] = () -> serverInv.setItem(0, ItemStack.EMPTY);
+                InteractionResult moveRes = gameMode.useItem(
+                    serverPlayer, serverLevel, serverJetpack, InteractionHand.MAIN_HAND);
+                check(moveRes instanceof InteractionResult.Success s
+                        && s.swingSource() == InteractionResult.SwingSource.SERVER_ONLY,
+                    "OUT_CANCEL_INTERACT returns SERVER_ONLY success (got " + moveRes + ")");
+                check(serverInv.getItem(0).isEmpty(), "server hotbar slot 0 stays empty after gameMode.useItem");
+                checkEq(1, serverSync.initialCount, "MarrowItem.use syncs after handler empties held slot");
+                check(serverSync.lastItems.get(chestMenuSlot).is(Items.IRON_CHESTPLATE),
+                    "resynced snapshot keeps iron_chestplate after held slot cleared");
+                check(serverSync.lastItems.get(hotbar0MenuSlot).isEmpty(),
+                    "resynced snapshot reflects cleared hotbar slot 0");
+                clientMenu.initializeContents(2, serverSync.lastItems, serverSync.lastCarried);
+                check(clientPlayer.getItemBySlot(EquipmentSlot.CHEST).is(Items.IRON_CHESTPLATE),
+                    "client restores iron_chestplate after jetpack moved to accessory slot");
+                check(clientPlayer.getItemInHand(InteractionHand.MAIN_HAND).isEmpty(),
+                    "client clears hotbar slot 0 after jetpack moved to accessory slot");
+
+                // 3. Unhandled HOOK_ITEM_ACTION on unswappable equippable and plain item does not sync.
+                useSyncTick = 220L;
+                dispatches[0] = 0;
+                serverSync.reset();
+                onDispatch[0] = null;
+                hookResult[0] = 0;
+                clientInv.setItem(0, new ItemStack(unswappable));
+                checkEq(InteractionResult.PASS,
+                    unswappable.use(clientLevel, clientPlayer, InteractionHand.MAIN_HAND),
+                    "client unswappable equippable returns PASS without swapping");
+                check(clientPlayer.getItemBySlot(EquipmentSlot.CHEST).is(Items.IRON_CHESTPLATE),
+                    "client unswappable equippable leaves armor.chest intact");
+
+                serverInv.setItem(0, new ItemStack(unswappable));
+                checkEq(InteractionResult.PASS,
+                    unswappable.use(serverLevel, serverPlayer, InteractionHand.MAIN_HAND),
+                    "unhandled unswappable equippable returns PASS");
+                checkEq(1, dispatches[0], "unswappable use dispatches HOOK_ITEM_ACTION");
+                checkEq(0, serverSync.initialCount, "unhandled unswappable use skips sendAllDataToRemote");
+
+                serverInv.setItem(0, new ItemStack(wand));
+                checkEq(InteractionResult.PASS,
+                    wand.use(serverLevel, serverPlayer, InteractionHand.MAIN_HAND),
+                    "unhandled plain MarrowItem returns PASS");
+                checkEq(0, serverSync.initialCount, "unhandled plain MarrowItem skips sendAllDataToRemote");
+
+                // 4. Handled HOOK_ITEM_ACTION on unswappable and plain items also syncs (matching
+                // MarrowBlockItem.use and Mc264Adapter.onBeforeUseItem, covering offhand fallthrough).
+                useSyncTick = 230L;
+                serverSync.reset();
+                hookResult[0] = HostAbi.OUT_CANCEL_EVENT;
+                serverInv.setItem(0, new ItemStack(unswappable));
+                checkEq(InteractionResult.SUCCESS_SERVER,
+                    unswappable.use(serverLevel, serverPlayer, InteractionHand.MAIN_HAND),
+                    "handled unswappable use returns SUCCESS_SERVER");
+                checkEq(1, serverSync.initialCount, "handled unswappable use syncs inventoryMenu");
+
+                useSyncTick = 240L;
+                serverSync.reset();
+                serverInv.setItem(0, new ItemStack(wand));
+                checkEq(InteractionResult.SUCCESS_SERVER,
+                    wand.use(serverLevel, serverPlayer, InteractionHand.MAIN_HAND),
+                    "handled plain MarrowItem use returns SUCCESS_SERVER");
+                checkEq(1, serverSync.initialCount, "handled plain MarrowItem use syncs inventoryMenu");
+                check(rt.consumeSuppressedOffhandUseItem(77, useSyncTick),
+                    "handled main-hand use suppresses same-tick offhand use");
+
+                // 5. explicitStartUse branch also syncs when handled (both idle and startUsingItem).
+                useSyncTick = 250L;
+                serverSync.reset();
+                serverInv.setItem(0, new ItemStack(explicitJetpack));
+                checkEq(InteractionResult.SUCCESS_SERVER,
+                    explicitJetpack.use(serverLevel, serverPlayer, InteractionHand.MAIN_HAND),
+                    "handled explicitStartUse without startUsingItem returns SUCCESS_SERVER");
+                checkEq(1, serverSync.initialCount, "handled explicitStartUse syncs inventoryMenu");
+
+                useSyncTick = 260L;
+                serverSync.reset();
+                Field lff = LivingEntity.class.getDeclaredField("DATA_LIVING_ENTITY_FLAGS");
+                lff.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                EntityDataAccessor<Byte> livingFlags = (EntityDataAccessor<Byte>) lff.get(null);
+                onDispatch[0] = () -> serverPlayer.getEntityData().set(livingFlags, (byte) 1);
+                checkEq(InteractionResult.CONSUME,
+                    explicitJetpack.use(serverLevel, serverPlayer, InteractionHand.MAIN_HAND),
+                    "handled explicitStartUse while using item returns CONSUME");
+                checkEq(1, serverSync.initialCount,
+                    "handled explicitStartUse while using item syncs inventoryMenu");
+                serverPlayer.getEntityData().set(livingFlags, (byte) 0);
+                onDispatch[0] = null;
+
+                // 6. MarrowItem.useOn syncs when handled (client useOn returns PASS and falls through
+                // to predicted useItem), suppresses same-tick use() without resyncing, and skips when unhandled.
+                useSyncTick = 270L;
+                dispatches[0] = 0;
+                serverSync.reset();
+                serverInv.setItem(0, new ItemStack(jetpack));
+                UseOnContext useOnCtx = new UseOnContext(
+                    serverPlayer,
+                    InteractionHand.MAIN_HAND,
+                    new BlockHitResult(new Vec3(0.5, 65.0, 0.5), Direction.UP, new BlockPos(0, 64, 0), false)
+                );
+                hookResult[0] = HostAbi.OUT_CANCEL_EVENT;
+                checkEq(InteractionResult.SUCCESS_SERVER, jetpack.useOn(useOnCtx),
+                    "handled MarrowItem.useOn returns SUCCESS_SERVER");
+                checkEq(1, dispatches[0], "useOn dispatches HOOK_ITEM_ACTION once");
+                checkEq(1, serverSync.initialCount, "handled MarrowItem.useOn syncs inventoryMenu");
+                check(serverSync.lastItems.get(chestMenuSlot).is(Items.IRON_CHESTPLATE),
+                    "useOn resync snapshot carries iron_chestplate in chest slot");
+                checkEq(InteractionResult.PASS,
+                    jetpack.use(serverLevel, serverPlayer, InteractionHand.MAIN_HAND),
+                    "same-tick use() after handled useOn is suppressed");
+                checkEq(1, dispatches[0], "suppressed same-tick use() does not re-dispatch");
+                checkEq(1, serverSync.initialCount, "suppressed same-tick use() does not duplicate sync");
+
+                useSyncTick = 280L;
+                serverSync.reset();
+                hookResult[0] = 0;
+                checkEq(InteractionResult.PASS, jetpack.useOn(useOnCtx),
+                    "unhandled MarrowItem.useOn returns PASS");
+                checkEq(0, serverSync.initialCount, "unhandled MarrowItem.useOn skips sendAllDataToRemote");
+
+                // 7. Null inventoryMenu and non-ServerPlayer guards.
+                useSyncTick = 290L;
+                hookResult[0] = HostAbi.OUT_CANCEL_EVENT;
+                setField(serverPlayer, Player.class, "inventoryMenu", null);
+                checkEq(InteractionResult.SUCCESS_SERVER,
+                    jetpack.use(serverLevel, serverPlayer, InteractionHand.MAIN_HAND),
+                    "handled use tolerates null inventoryMenu");
+                useSyncTick = 300L;
+                checkEq(InteractionResult.SUCCESS_SERVER, jetpack.useOn(useOnCtx),
+                    "handled useOn tolerates null inventoryMenu");
+                setField(serverPlayer, Player.class, "inventoryMenu", serverMenu);
+
+                useSyncTick = 310L;
+                clientSync.reset();
+                clientInv.setItem(0, new ItemStack(jetpack));
+                checkEq(InteractionResult.SUCCESS_SERVER,
+                    jetpack.use(serverLevel, clientPlayer, InteractionHand.MAIN_HAND),
+                    "handled use with non-ServerPlayer returns SUCCESS_SERVER");
+                checkEq(0, clientSync.initialCount,
+                    "handled use does not call sendAllDataToRemote on non-ServerPlayer");
             } finally {
                 rt.shutdown();
             }

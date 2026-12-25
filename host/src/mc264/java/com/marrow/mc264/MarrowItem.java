@@ -9,6 +9,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.LivingEntity;
@@ -352,6 +353,7 @@ public class MarrowItem extends Item {
             if (ctx.getHand() == InteractionHand.MAIN_HAND) {
                 runtime.recordSuppressedOffhandUse(player.getId(), gt);
             }
+            syncInventory(player);
         }
         return handled ? InteractionResult.SUCCESS_SERVER : super.useOn(ctx);
     }
@@ -417,19 +419,19 @@ public class MarrowItem extends Item {
             true,
             player.isCreative()
         );
-        if (explicitStartUse) {
-            if (handled && hand == InteractionHand.MAIN_HAND) {
+        if (handled) {
+            if (hand == InteractionHand.MAIN_HAND) {
                 runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());
             }
+            syncInventory(player);
+        }
+        if (explicitStartUse) {
             if (player.isUsingItem()) {
                 return InteractionResult.CONSUME;
             }
             return handled ? InteractionResult.SUCCESS_SERVER : super.use(level, player, hand);
         }
         if (handled) {
-            if (hand == InteractionHand.MAIN_HAND) {
-                runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());
-            }
             if (useTicks > 0) {
                 player.startUsingItem(hand);
                 return InteractionResult.CONSUME;
@@ -441,5 +443,16 @@ public class MarrowItem extends Item {
             return InteractionResult.CONSUME;
         }
         return super.use(level, player, hand);
+    }
+
+    /**
+     * Resyncs a server player's full inventory menu after a handled {@link HostAbi#HOOK_ITEM_ACTION}
+     * so client-predicted {@code Equippable} swaps or suppressed fallthrough uses are discarded,
+     * matching {@link MarrowBlockItem#use} and {@link Mc264Adapter#onBeforeUseItem}.
+     */
+    private static void syncInventory(Player player) {
+        if (player instanceof ServerPlayer sp && sp.inventoryMenu != null) {
+            sp.inventoryMenu.sendAllDataToRemote();
+        }
     }
 }
