@@ -4788,7 +4788,25 @@ pub shareable service WorldWrite {
     /// 30 seconds after which players lose their connection, or the 60 seconds after which the vanilla watchdog
     /// ends a dedicated server, so split it and place the parts in different ticks.
     fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32)
-    /// Spawns an entity of archetype `def_id` at `pos` in `dim` with bounds `(half_w, height)` and `max_hp`.
+    /// Spawns a Marrow-registered entity of definition `def_id` at `pos` in `dim`.
+    ///
+    /// `def_id` is the 0-based index in the merged `content.TBL_ENTITY` table across all loaded
+    /// mods, not the index in your own mod's table. It shifts when other mods register entities,
+    /// so resolve it at runtime with `Data.find_def_id(content.TBL_ENTITY.to_u8(), id_hash)` instead
+    /// of hardcoding a number. On a live host, a shifted ID can spawn another mod's entity, and an
+    /// unknown ID spawns nothing and emits only a single generic `CMD_SERVER_UNHANDLED` diagnostic
+    /// for the opcode (without the `def_id`). `SimHost` does not check `def_id` against a merged
+    /// table, so register non-zero IDs with `sim_register_def` when testing multi-mod lookups.
+    /// To spawn a summonable vanilla or Marrow entity (`content.ENT_SUMMONABLE`) in a loaded chunk
+    /// by `xxh64("ns:path", 0)` without a `def_id` lookup, use
+    /// `spawn_entity_nbt(dim, pos, type_hash, "")`.
+    ///
+    /// `half_w`, `height`, and `max_hp` apply only in `SimHost` (and offline simulation). On a live
+    /// host, `CMD_ENTITY_SPAWN` does not send them; the entity always uses the `width`, `height`,
+    /// and `max_hp` from its registered `content.EntityDef`. To change them after spawning, use
+    /// `entity_set_aabb` (`MarrowPlainEntity`), `entity_set_size` (slime and cube mobs), or
+    /// `entity_attr_modifier_set` (living entity attributes).
+    ///
     /// On a live host, returns a transient handle (generation `0x8000_0000`) immediately. Queued
     /// writes (`entity_mount`, `entity_set_pose`, `entity_set_velocity`, `entity_despawn`) accept it
     /// right away. Once the host drains the spawn command and mirrors the entity (next server tick),
@@ -5139,7 +5157,8 @@ pub shareable service WorldWrite {
     fn entity_set_fire(entity: ai.EntityId, ticks: i32) -> bool
     /// Applies `LivingEntity.knockback` with `strength` (`>= 0`) and horizontal direction `(x, z)`.
     fn entity_knockback(entity: ai.EntityId, strength: f32, x: f64, z: f64) -> bool
-    /// Spawns and launches a Marrow `ENT_BASE_THROWN_ITEM` projectile (`def_id` is 0-based `TBL_ENTITY` ID).
+    /// Spawns and launches a Marrow `ENT_BASE_THROWN_ITEM` projectile (`def_id` is the merged 0-based
+    /// `content.TBL_ENTITY` ID across all loaded mods, from `Data.find_def_id`).
     fn spawn_projectile(def_id: u32, owner_id: u32, dim: i32, pos: Vec3d, yaw: f32, pitch: f32, speed: f32, inaccuracy: f32) -> bool
     /// Appends a single-pool structure template to jigsaw pool `pool_id` (`weight` `1..=150`, `projection` `JIGSAW_PROJ_*`, optional cap keyed by `group_hash`).
     fn jigsaw_pool_add(pool_id: str, template_id: str, weight: u16, projection: u8, group_hash: u64, min_per_structure: u8, max_per_structure: u8) -> bool
@@ -5664,7 +5683,8 @@ pub shareable service Data {
     fn tag_has(tag_hash: u64, key: resource.ResourceKey) -> bool
     /// Returns the total number of compiled recipes in `SECT_RECIPE_GRAPH`.
     fn recipe_count() -> u32
-    /// Resolves a numeric definition index for `id_hash` in content table `table_idx` (`content.TBL_*`).
+    /// Resolves the merged 0-based definition index (`def_id`) across all loaded mods for `id_hash`
+    /// in content table `table_idx` (`content.TBL_*`).
     fn find_def_id(table_idx: u8, id_hash: u64) -> Option<u32>
     /// Returns the canonical `xxh64("ns:path", 0)` hash registered for `(table_idx, def_id)`.
     fn canonical_hash(table_idx: u8, def_id: u32) -> Option<u64>
