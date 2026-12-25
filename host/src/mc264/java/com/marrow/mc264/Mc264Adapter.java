@@ -138,7 +138,11 @@ import net.minecraft.util.Util;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import java.util.Queue;
+import net.minecraft.network.protocol.common.ServerboundPongPacket;
+import net.minecraft.server.network.ConfigurationTask;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
+import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.server.permissions.Permissions;
@@ -231,6 +235,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final RenderpearlWorldBridge worldBridge;
     private final Mc264ClientRecipes clientRecipes;
     private final Mc264PlayerTab playerTab;
+    private final Mc264PackSync packSync;
+    private final Mc264PackSyncClient packSyncClient;
     // Lazily constructed on the client so dedicated servers never load Renderpearl classes.
     private volatile com.marrow.mc264.bloodstream.BloodstreamEngine bloodstream;
     private volatile Mc264LodRenderer lodRenderer;
@@ -719,6 +725,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.worldBridge = this.runtime.isDedicatedServer() ? null : new RenderpearlWorldBridge();
         this.clientRecipes = this.runtime.isDedicatedServer() ? null : new Mc264ClientRecipes();
         this.playerTab = this.runtime.isDedicatedServer() ? null : new Mc264PlayerTab();
+        this.packSync = new Mc264PackSync(this.runtime);
+        this.packSyncClient = this.runtime.isDedicatedServer() ? null : new Mc264PackSyncClient(this);
         this.acts = new WorldActs(this.runtime);
         this.playerOps = new Mc264PlayerOps(this.runtime);
         this.xpOrbBridge = new Mc264XpOrbBridge(this.runtime);
@@ -777,6 +785,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /** Returns the canonical {@code Renderpearl} / {@code MRHI} world-render bridge, or null on a dedicated server. */
     public RenderpearlWorldBridge worldBridge() {
         return worldBridge;
+    }
+
+    Mc264PackSync packSync() {
+        return packSync;
+    }
+
+    Mc264PackSyncClient packSyncClient() {
+        return packSyncClient;
+    }
+
+    /** Reloads server-side {@code config/<mod>.bcfg} and broadcasts {@code MCS1} {@code DELTA} frames. */
+    public MarrowServerConfigSync.ReloadResult reloadAndBroadcastServerConfig(MinecraftServer server) {
+        return packSync.reloadAndBroadcastConfig(server);
     }
 
     public Minecraft client() {
@@ -1022,6 +1043,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         bulkNet.shutdown();
         lossyNet.shutdown();
         worldQuery.shutdown();
+        packSync.onServerStop();
+        if (packSyncClient != null) {
+            packSyncClient.close();
+        }
         if (!runtime.isDedicatedServer() && runtime.isAgentEnabled()) {
             Mc264AgentDriver.reset(true);
             runtime.inputNormalizer().setKeyModsMask(0);
@@ -2722,6 +2747,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         clearPatchMetaCache();
         resetDynamicRegistryIdsLocal();
         runtime.onDisconnect();
+        // Keep remote_session=true while remote .bmods remain loaded so flush_mod_configs
+        // inside swap_begin(baseline) or shutdown never writes to local config/<mod>.bcfg.
+        if (this.packSyncClient != null && this.packSyncClient.isRemotePackActive()
+            && runtime.isInitialized() && !runtime.isShutdown()) {
+            runtime.publishSessionState(false, true);
+        }
         this.clientBlockAcks.markUnpublished();
     }
 
@@ -6791,9 +6822,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.setClientDimension(dimensionId(asLevel(mc.level)));
         }
         ad.syncViewport(mc);
+        if (ad.packSyncClient != null) {
+            ad.packSyncClient.onClientTick(mc);
+        }
         boolean remoteOnly = mc.level != null && !mc.isLocalServer() && !mc.hasSingleplayerServer() && ad.server == null;
+        boolean remotePackActive = ad.packSyncClient != null && ad.packSyncClient.isRemotePackActive();
         if (ad.runtime.isInitialized()) {
-            ad.runtime.publishHostServiceCapsMask(HostCoreRuntime.computeHostServiceCapsMask(false, !remoteOnly));
+            ad.runtime.publishHostServiceCapsMask(
+                HostCoreRuntime.computeHostServiceCapsMask(false, !remoteOnly && !remotePackActive));
             ad.syncClientSessionState(mc, mc.level != null);
             if (remoteOnly) {
                 ad.syncRemoteServerWorldDir(mc);
@@ -8255,8 +8291,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.inputNormalizer().setKeyModsMask(0);
         }
         ad.leaveRemoteServer();
+        if (ad.packSyncClient != null) {
+            ad.packSyncClient.onClientDisconnect(mc);
+        }
         if (ad.runtime.isInitialized()) {
-            ad.runtime.publishSessionState(false, false);
+            boolean keepRemote = ad.packSyncClient != null && ad.packSyncClient.isRemotePackActive();
+            ad.runtime.publishSessionState(false, keepRemote);
         }
     }
 
@@ -8265,7 +8305,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         if (mc == null || !hasLevel) {
-            runtime.publishSessionState(false, false);
+            boolean keepRemote = this.packSyncClient != null && this.packSyncClient.isRemotePackActive();
+            runtime.publishSessionState(false, keepRemote);
             return;
         }
         boolean isLocal = mc.isLocalServer();
@@ -8285,6 +8326,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264Adapter ad = active;
         if (ad == null) {
             return;
+        }
+        if (ad.packSyncClient != null) {
+            ad.packSyncClient.close();
         }
         if (ad.activeRemoteServerDir != null) {
             ad.leaveRemoteServer();
@@ -11560,6 +11604,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.lossyNet.onServerStop();
             ad.worldQuery.onServerStop();
             ad.xraySync.onServerStop(ad.runtime);
+            ad.packSync.onServerStop();
             Mc264WorldgenAdditions.reset();
             ad.playerOps.onServerStop();
             EntityMoves.stop(srv);
@@ -12066,6 +12111,45 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         );
     }
 
+    public static void onServerListenerInit(
+        ServerCommonPacketListenerImpl listener,
+        Connection connection
+    ) {
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.packSync.onServerListenerInit(listener, connection);
+        }
+    }
+
+    public static void onServerStartConfiguration(
+        ServerConfigurationPacketListenerImpl listener,
+        MinecraftServer server,
+        Connection connection,
+        Queue<ConfigurationTask> configurationTasks
+    ) {
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.packSync.onServerStartConfiguration(listener, server, connection, configurationTasks);
+        }
+    }
+
+    public static void onServerConfigDisconnect(ServerConfigurationPacketListenerImpl listener) {
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.packSync.onServerConfigDisconnect(listener);
+        }
+    }
+
+    public static void onServerPong(
+        ServerCommonPacketListenerImpl listener,
+        ServerboundPongPacket packet
+    ) {
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.packSync.onServerPong(listener, packet);
+        }
+    }
+
     public static boolean onServerCustomPayload(
         ServerCommonPacketListenerImpl listener,
         ServerboundCustomPayloadPacket packet
@@ -12091,9 +12175,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (VersionPolicy.HANDSHAKE_CHANNEL.equals(channel)) {
             VersionPolicy.Handshake hs = VersionPolicy.decodeHandshake(data);
-            VersionPolicy.Verdict v = VersionPolicy.verifyHandshake(
-                ad.runtime.mcVersion(), ad.runtime.requiredPackHash(), hs
-            );
+            if (player == null && ad.packSync.onServerConfigHandshake(listener, hs)) {
+                return true;
+            }
+            VersionPolicy.Verdict v = ad.packSync.verifyPlayHandshake(listener, hs);
             if (v.ok()) {
                 if (player != null) {
                     ad.pendingHandshakes.remove(player.getUUID());
@@ -12111,6 +12196,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (PackSyncCodec.CHANNEL_PACK_SYNC.equals(channel)) {
             // Allowed during CONFIGURATION (player == null) for the dedicated pack-sync handler;
             // never forwarded to mods or PacketArena.
+            ad.packSync.onServerPackSyncPayload(listener, data);
             return true;
         }
         if (player == null) {
@@ -12523,11 +12609,28 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return true;
         }
+        if (PackSyncCodec.CHANNEL_PACK_SYNC.equals(channel)) {
+            if (ad.packSyncClient != null) {
+                ad.packSyncClient.onClientPackSyncPayload(listener, data);
+            }
+            return true;
+        }
+        if (PackSyncCodec.CHANNEL_CFG_SYNC.equals(channel)) {
+            if (ad.packSyncClient != null) {
+                ad.packSyncClient.onClientCfgSyncPayload(listener, data);
+            }
+            return true;
+        }
         if (PackSyncCodec.isReservedChannel(channel)) {
             // Reserved host-only channels; never forwarded to mods or PacketArena.
             return true;
         }
         if (VersionPolicy.HANDSHAKE_CHANNEL.equals(channel)) {
+            // During CONFIGURATION, an MPS1 OFFER already negotiated via HELLO; skip replying
+            // with the stale pre-swap MHS1 hash (PLAY uses a fresh ClientPacketListener).
+            if (ad.packSyncClient != null && ad.packSyncClient.hasSeenOffer(listener)) {
+                return true;
+            }
             VersionPolicy.Handshake srvHs = VersionPolicy.decodeHandshake(data);
             if (srvHs != null) {
                 VersionPolicy.Verdict v = VersionPolicy.verifyHandshake(
@@ -12539,7 +12642,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         ad.runtime.requiredPackHash()
                     )
                 );
-                if (!v.ok()) {
+                if (!v.ok() && !("NET_HANDSHAKE_PACK".equals(v.code())
+                    && ad.packSyncClient != null && ad.packSyncClient.isRemotePackActive())) {
                     ad.runtime.diagnostics().warn(v.code(), v.message());
                 }
             }
@@ -12992,6 +13096,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.lossyNet.onPlayerLeave(player);
             ad.bulkNet.onPlayerLeave(player);
             ad.xraySync.onPlayerLeave(player.getUUID(), ad.runtime);
+            ad.packSync.onPlayerLeave(player);
             ad.playerOps.onPlayerLeave(player);
         }
         // Dismount before PlayerList.remove saves playerdata or applies UNLOADED_WITH_PLAYER so a

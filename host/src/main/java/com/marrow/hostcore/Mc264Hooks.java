@@ -41,6 +41,7 @@ public final class Mc264Hooks {
     public static final String PARTICLES = "com/marrow/mc264/Mc264Particles";
     public static final String REGISTRY_SWAP = "com/marrow/mc264/Mc264RegistrySwap";
     public static final String CLIENT_REGISTRY_SWAP = "com/marrow/mc264/Mc264ClientRegistrySwap";
+    public static final String PACK_SYNC_CLIENT = "com/marrow/mc264/Mc264PackSyncClient";
     public static final String IFACE_REGISTRY_RESET = "com/marrow/bridge/MarrowRegistryReset";
     public static final String IFACE_ID_MAPPER_RESET = "com/marrow/bridge/MarrowIdMapperReset";
     public static final String IFACE_LIST_RESET = "com/marrow/bridge/MarrowListReset";
@@ -186,8 +187,10 @@ public final class Mc264Hooks {
     public static final String CLS_ABSTRACT_CONTAINER_MENU = "net/minecraft/world/inventory/AbstractContainerMenu";
     public static final String CLS_CONNECTION = "net/minecraft/network/Connection";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
+    public static final String CLS_SERVER_CONFIG_NET = "net/minecraft/server/network/ServerConfigurationPacketListenerImpl";
     public static final String CLS_SERVER_GAME_NET = "net/minecraft/server/network/ServerGamePacketListenerImpl";
     public static final String CLS_CLIENT_COMMON_NET = "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
+    public static final String CLS_CLIENT_CONFIG_NET = "net/minecraft/client/multiplayer/ClientConfigurationPacketListenerImpl";
     public static final String CLS_CLIENT_PACKET_LISTENER = "net/minecraft/client/multiplayer/ClientPacketListener";
     public static final String CLS_CLIENT_RECIPE_BOOK = "net/minecraft/client/ClientRecipeBook";
     public static final String CLS_CLIENTBOUND_CUSTOM_PAYLOAD =
@@ -720,12 +723,42 @@ public final class Mc264Hooks {
                 ADAPTER, "wrapPayloadCodec", DESC_PAYLOAD_CODEC)
         )),
         Map.entry(CLS_SERVER_COMMON_NET, List.of(
+            Hook.tail(
+                "<init>",
+                "(Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/network/Connection;Lnet/minecraft/server/network/CommonListenerCookie;)V",
+                ADAPTER, "onServerListenerInit",
+                "(Lnet/minecraft/server/network/ServerCommonPacketListenerImpl;Lnet/minecraft/network/Connection;)V",
+                Arg.THIS,
+                Arg.field(CLS_SERVER_COMMON_NET, "connection", "Lnet/minecraft/network/Connection;")),
             Hook.headVeto(
                 "handleCustomPayload",
                 "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V",
                 ADAPTER, "onServerCustomPayload",
                 "(Lnet/minecraft/server/network/ServerCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.head(
+                "handlePong",
+                "(Lnet/minecraft/network/protocol/common/ServerboundPongPacket;)V",
+                ADAPTER, "onServerPong",
+                "(Lnet/minecraft/server/network/ServerCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ServerboundPongPacket;)V",
                 Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_SERVER_CONFIG_NET, List.of(
+            Hook.head(
+                "startConfiguration",
+                "()V",
+                ADAPTER, "onServerStartConfiguration",
+                "(Lnet/minecraft/server/network/ServerConfigurationPacketListenerImpl;Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/network/Connection;Ljava/util/Queue;)V",
+                Arg.THIS,
+                Arg.field(CLS_SERVER_COMMON_NET, "server", "Lnet/minecraft/server/MinecraftServer;"),
+                Arg.field(CLS_SERVER_COMMON_NET, "connection", "Lnet/minecraft/network/Connection;"),
+                Arg.field(CLS_SERVER_CONFIG_NET, "configurationTasks", "Ljava/util/Queue;")),
+            Hook.head(
+                "onDisconnect",
+                "(Lnet/minecraft/network/DisconnectionDetails;)V",
+                ADAPTER, "onServerConfigDisconnect",
+                "(Lnet/minecraft/server/network/ServerConfigurationPacketListenerImpl;)V",
+                Arg.THIS)
         )),
         Map.entry(CLS_SERVER_GAME_NET, List.of(
             // Intercept PLAY-phase Marrow payloads on the Netty thread before
@@ -1261,12 +1294,49 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/client/gui/screens/Screen;DDDD)Z")
         )),
         Map.entry(CLS_CLIENT_COMMON_NET, List.of(
+            Hook.tail(
+                "<init>",
+                "(Lnet/minecraft/client/Minecraft;Lnet/minecraft/network/Connection;Lnet/minecraft/client/multiplayer/CommonListenerCookie;)V",
+                PACK_SYNC_CLIENT, "onClientListenerInit",
+                "(Lnet/minecraft/client/multiplayer/ClientCommonPacketListenerImpl;Lnet/minecraft/network/Connection;Lnet/minecraft/client/multiplayer/ServerData;)V",
+                Arg.THIS,
+                Arg.field(CLS_CLIENT_COMMON_NET, "connection", "Lnet/minecraft/network/Connection;"),
+                Arg.field(CLS_CLIENT_COMMON_NET, "serverData", "Lnet/minecraft/client/multiplayer/ServerData;")),
             Hook.headVeto(
                 "handleCustomPayload",
                 "(Lnet/minecraft/network/protocol/common/ClientboundCustomPayloadPacket;)V",
                 ADAPTER, "onClientCustomPayload",
                 "(Lnet/minecraft/client/multiplayer/ClientCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ClientboundCustomPayloadPacket;)Z",
-                Arg.THIS, Arg.aload(1))
+                Arg.THIS, Arg.aload(1)),
+            Hook.head(
+                "onDisconnect",
+                "(Lnet/minecraft/network/DisconnectionDetails;)V",
+                PACK_SYNC_CLIENT, "onClientListenerDisconnect",
+                "(Lnet/minecraft/client/multiplayer/ClientCommonPacketListenerImpl;Z)V",
+                Arg.THIS,
+                Arg.field(CLS_CLIENT_COMMON_NET, "isTransferring", "Z")),
+            Hook.beforeInvoke(
+                "handleTransfer",
+                "(Lnet/minecraft/network/protocol/common/ClientboundTransferPacket;)V",
+                InvokeMatch.first("net/minecraft/client/gui/screens/ConnectScreen", "startConnecting", null),
+                PACK_SYNC_CLIENT, "onClientTransferConnecting",
+                "(Lnet/minecraft/network/protocol/common/ClientboundTransferPacket;Z)V",
+                Arg.aload(1), Arg.iconst(1)),
+            Hook.afterInvoke(
+                "handleTransfer",
+                "(Lnet/minecraft/network/protocol/common/ClientboundTransferPacket;)V",
+                InvokeMatch.first("net/minecraft/client/gui/screens/ConnectScreen", "startConnecting", null),
+                PACK_SYNC_CLIENT, "onClientTransferConnecting",
+                "(Lnet/minecraft/network/protocol/common/ClientboundTransferPacket;Z)V",
+                Arg.aload(1), Arg.iconst(0))
+        )),
+        Map.entry(CLS_CLIENT_CONFIG_NET, List.of(
+            Hook.head(
+                "handleSelectKnownPacks",
+                "(Lnet/minecraft/network/protocol/configuration/ClientboundSelectKnownPacks;)V",
+                PACK_SYNC_CLIENT, "onClientConfigSelectKnownPacks",
+                "(Lnet/minecraft/client/multiplayer/ClientConfigurationPacketListenerImpl;)V",
+                Arg.THIS)
         )),
         Map.entry(CLS_CLIENT_PACKET_LISTENER, List.of(
             Hook.headVeto(

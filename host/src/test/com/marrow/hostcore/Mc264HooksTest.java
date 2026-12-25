@@ -6486,14 +6486,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 47, "expected 47 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 91,
-            "expected 91 base client target classes when agent=false, got "
+        check(serverTargets.size() == 48, "expected 48 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 93,
+            "expected 93 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 92,
-            "expected 92 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 94,
+            "expected 94 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 93, "expected 93 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 95, "expected 95 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -6516,6 +6516,14 @@ public final class Mc264HooksTest {
                 && h.targetOwner().equals(Mc264Hooks.ITEM_TOOLTIPS)
                 && h.targetName().equals("onGuiExtractHead")),
             "client hooks Gui.extractRenderState HEAD with onGuiExtractHead");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_CONFIG_NET, true),
+            "dedicated server targets ServerConfigurationPacketListenerImpl");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_CONFIG_NET, false),
+            "client targets ServerConfigurationPacketListenerImpl for LAN guests");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CONFIG_NET, false),
+            "client targets ClientConfigurationPacketListenerImpl");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CONFIG_NET, true),
+            "dedicated server skips ClientConfigurationPacketListenerImpl");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
@@ -7632,6 +7640,86 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 Options.<init> calls appendModKeyMappings");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 Options");
+                    } else if (Mc264Hooks.CLS_SERVER_COMMON_NET.equals(internal)) {
+                        check(methodInvokes(patched, "<init>",
+                                "(Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/network/Connection;Lnet/minecraft/server/network/CommonListenerCookie;)V")
+                                .contains(Mc264Hooks.ADAPTER + ".onServerListenerInit"),
+                            "patched 26.4.1 ServerCommonPacketListenerImpl.<init> calls onServerListenerInit");
+                        check(methodInvokes(patched, "handlePong",
+                                "(Lnet/minecraft/network/protocol/common/ServerboundPongPacket;)V")
+                                .contains(Mc264Hooks.ADAPTER + ".onServerPong"),
+                            "patched 26.4.1 ServerCommonPacketListenerImpl.handlePong calls onServerPong");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null
+                                && methodInvokes(srvPatched, "<init>",
+                                    "(Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/network/Connection;Lnet/minecraft/server/network/CommonListenerCookie;)V")
+                                    .contains(Mc264Hooks.ADAPTER + ".onServerListenerInit")
+                                && methodInvokes(srvPatched, "handlePong",
+                                    "(Lnet/minecraft/network/protocol/common/ServerboundPongPacket;)V")
+                                    .contains(Mc264Hooks.ADAPTER + ".onServerPong"),
+                            "dedicated server patches 26.4.1 ServerCommonPacketListenerImpl.<init> and handlePong");
+                    } else if (Mc264Hooks.CLS_SERVER_CONFIG_NET.equals(internal)) {
+                        java.util.List<String> startOrder = new java.util.ArrayList<>();
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                            if ("startConfiguration".equals(mm.methodName().stringValue())
+                                && "()V".equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        startOrder.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                    }
+                                }
+                            }
+                        }
+                        int hookIdx = startOrder.indexOf(Mc264Hooks.ADAPTER + ".onServerStartConfiguration");
+                        int syncIdx = startOrder.indexOf(
+                            "net/minecraft/server/network/config/SynchronizeRegistriesTask.<init>");
+                        check(hookIdx >= 0 && syncIdx >= 0 && hookIdx < syncIdx,
+                            "patched 26.4.1 startConfiguration invokes onServerStartConfiguration before SynchronizeRegistriesTask: "
+                                + startOrder);
+                        check(methodInvokes(patched, "onDisconnect",
+                                "(Lnet/minecraft/network/DisconnectionDetails;)V")
+                                .contains(Mc264Hooks.ADAPTER + ".onServerConfigDisconnect"),
+                            "patched 26.4.1 ServerConfigurationPacketListenerImpl.onDisconnect calls onServerConfigDisconnect");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && methodInvokes(srvPatched, "startConfiguration", "()V")
+                                .contains(Mc264Hooks.ADAPTER + ".onServerStartConfiguration"),
+                            "dedicated server patches 26.4.1 ServerConfigurationPacketListenerImpl");
+                    } else if (Mc264Hooks.CLS_CLIENT_COMMON_NET.equals(internal)) {
+                        check(methodInvokes(patched, "<init>",
+                                "(Lnet/minecraft/client/Minecraft;Lnet/minecraft/network/Connection;Lnet/minecraft/client/multiplayer/CommonListenerCookie;)V")
+                                .contains(Mc264Hooks.PACK_SYNC_CLIENT + ".onClientListenerInit"),
+                            "patched 26.4.1 ClientCommonPacketListenerImpl.<init> calls onClientListenerInit");
+                        check(methodInvokes(patched, "onDisconnect",
+                                "(Lnet/minecraft/network/DisconnectionDetails;)V")
+                                .contains(Mc264Hooks.PACK_SYNC_CLIENT + ".onClientListenerDisconnect"),
+                            "patched 26.4.1 ClientCommonPacketListenerImpl.onDisconnect calls onClientListenerDisconnect");
+                        java.util.List<String> xferOrder = new java.util.ArrayList<>();
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                            if ("handleTransfer".equals(mm.methodName().stringValue())
+                                && "(Lnet/minecraft/network/protocol/common/ClientboundTransferPacket;)V".equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        xferOrder.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                    }
+                                }
+                            }
+                        }
+                        int firstHook = xferOrder.indexOf(Mc264Hooks.PACK_SYNC_CLIENT + ".onClientTransferConnecting");
+                        int lastHook = xferOrder.lastIndexOf(Mc264Hooks.PACK_SYNC_CLIENT + ".onClientTransferConnecting");
+                        int startConn = xferOrder.indexOf("net/minecraft/client/gui/screens/ConnectScreen.startConnecting");
+                        check(firstHook >= 0 && startConn > firstHook && lastHook > startConn,
+                            "patched 26.4.1 handleTransfer brackets ConnectScreen.startConnecting: " + xferOrder);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ClientCommonPacketListenerImpl");
+                    } else if (Mc264Hooks.CLS_CLIENT_CONFIG_NET.equals(internal)) {
+                        check(methodInvokes(patched, "handleSelectKnownPacks",
+                                "(Lnet/minecraft/network/protocol/configuration/ClientboundSelectKnownPacks;)V")
+                                .contains(Mc264Hooks.PACK_SYNC_CLIENT + ".onClientConfigSelectKnownPacks"),
+                            "patched 26.4.1 ClientConfigurationPacketListenerImpl.handleSelectKnownPacks calls onClientConfigSelectKnownPacks");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ClientConfigurationPacketListenerImpl");
                     } else if (Mc264Hooks.CLS_MINECRAFT.equals(internal)) {
                         check(methodInvokes(patched, "onResourceLoadFinished",
                                 "(Lnet/minecraft/client/GameLoadCookie;)V")

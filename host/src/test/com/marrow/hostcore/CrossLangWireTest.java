@@ -176,6 +176,7 @@ public final class CrossLangWireTest {
             verifyContract6DualRingAndSchema(ioDir, fx);
             verifyHostAbiSourceIsGenerated(repoRoot, ioDir);
             verifyContract7SynthMouseAndShaderState(ioDir, fx);
+            verifyContract9PackSyncWire(ioDir);
         } finally {
             try {
                 backend.shutdown();
@@ -1512,6 +1513,99 @@ public final class CrossLangWireTest {
     // Throwaway Blood dumper build & execution
     // -------------------------------------------------------------------------
 
+    private static void verifyContract9PackSyncWire(Path ioDir) throws IOException {
+        System.out.println("[C9] MPS1 / MCS1_CFG / MXR1 wire constants (Blood wire/lib.blood vs Java PackSyncCodec)");
+        String chans = new String(Files.readAllBytes(ioDir.resolve("c9_channels.txt")), StandardCharsets.UTF_8);
+        String expectedChans = PackSyncCodec.CHANNEL_PACK_SYNC + "\n"
+            + PackSyncCodec.CHANNEL_CFG_SYNC + "\n"
+            + PackSyncCodec.CHANNEL_XRAY + "\n";
+        check(expectedChans.equals(chans), "C9 channel names match: got " + chans.replace("\n", ","));
+
+        byte[] raw = Files.readAllBytes(ioDir.resolve("c9_net_consts.bin"));
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        long[] expected = {
+            PackSyncCodec.MAX_S2C_FRAME_BYTES,
+            PackSyncCodec.MAX_C2S_FRAME_BYTES,
+            Integer.toUnsignedLong(PackSyncCodec.MPS1_MAGIC),
+            PackSyncCodec.MPS1_PROTO_VER,
+            PackSyncCodec.MPS1_HEADER_BYTES,
+            PackSyncCodec.MPS1_MSG_OFFER,
+            PackSyncCodec.MPS1_MSG_HELLO,
+            PackSyncCodec.MPS1_MSG_PROGRESS,
+            PackSyncCodec.MPS1_MSG_READY,
+            PackSyncCodec.MPS1_MSG_DECLINE,
+            PackSyncCodec.MPS1_MSG_DATA_REQ,
+            PackSyncCodec.MPS1_MSG_DATA_CHUNK,
+            PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY,
+            PackSyncCodec.HELLO_FLAG_ALLOW_SOURCE_MODS,
+            PackSyncCodec.PHASE_PROMPT,
+            PackSyncCodec.PHASE_PLANNING,
+            PackSyncCodec.PHASE_DOWNLOADING,
+            PackSyncCodec.PHASE_VERIFYING,
+            PackSyncCodec.PHASE_SWAPPING,
+            PackSyncCodec.PHASE_RELOADING,
+            PackSyncCodec.PHASE_COMPILING,
+            PackSyncCodec.DECLINE_USER_CANCEL,
+            PackSyncCodec.DECLINE_POLICY_REJECT,
+            PackSyncCodec.DECLINE_FETCH_FAIL,
+            PackSyncCodec.DECLINE_VERIFY_FAIL,
+            PackSyncCodec.DECLINE_ID_MISMATCH,
+            PackSyncCodec.DECLINE_CDYLIB_BUDGET,
+            PackSyncCodec.DECLINE_NO_CLI,
+            PackSyncCodec.DECLINE_INCOMPATIBLE,
+            PackSyncCodec.MPS1_MANIFEST_SCHEMA,
+            PackSyncCodec.MPS1_MAX_MANIFEST_JSON_BYTES,
+            PackSyncCodec.MPS1_MAX_DECLINE_MSG_BYTES,
+            PackSyncCodec.MPS1_MAX_ENTRIES,
+            PackSyncCodec.MPS1_MAX_DATA_CHUNK_BYTES,
+            PackSyncCodec.MPS1_MAX_DATA_ENTRY_BYTES,
+            PackSyncCodec.MPS1_MAX_DATA_TOTAL_BYTES,
+            PackSyncCodec.MPS1_MAX_PATH_A_LAYER_BYTES,
+            PackSyncCodec.MPS1_MAX_PATH_A_TOTAL_BYTES,
+            Integer.toUnsignedLong(PackSyncCodec.MCS1_CFG_MAGIC),
+            PackSyncCodec.MCS1_CFG_PROTO_VER,
+            PackSyncCodec.MCS1_CFG_HEADER_BYTES,
+            PackSyncCodec.MCS1_CFG_MSG_SNAPSHOT,
+            PackSyncCodec.MCS1_CFG_MSG_DELTA,
+            PackSyncCodec.MCS1_CFG_FLAG_FIRE_RELOAD,
+            PackSyncCodec.MCS1_CFG_MAX_SNAPSHOT_BYTES,
+            PackSyncCodec.MCS1_CFG_MAX_DELTA_BYTES,
+            Integer.toUnsignedLong(PackSyncCodec.MXR1_MAGIC),
+            PackSyncCodec.MXR1_PROTO_VER,
+            PackSyncCodec.MXR1_MSG_SUBSCRIBE,
+            PackSyncCodec.MXR1_MSG_SNAPSHOT,
+            PackSyncCodec.MXR1_MSG_DENIED,
+            PackSyncCodec.MXR1_SUBSCRIBE_BYTES,
+            PackSyncCodec.MXR1_SNAPSHOT_HEADER_BYTES,
+            PackSyncCodec.MXR1_PORT_RECORD_BYTES,
+            PackSyncCodec.MXR1_EDGE_RECORD_BYTES,
+            PackSyncCodec.MXR1_DENIED_BYTES,
+            PackSyncCodec.MXR1_MAX_PORTS,
+            PackSyncCodec.MXR1_MAX_EDGES,
+            PackSyncCodec.MXR1_MAX_SNAPSHOT_BYTES,
+            PackSyncCodec.MXR1_MIN_RADIUS,
+            PackSyncCodec.MXR1_MAX_SERVER_RADIUS,
+            PackSyncCodec.MXR1_DOMAIN_MASK_ALL,
+            PackSyncCodec.MXR1_STATE_IDLE,
+            PackSyncCodec.MXR1_STATE_FLOWING,
+            PackSyncCodec.MXR1_STATE_STARVED,
+            PackSyncCodec.MXR1_STATE_BACKSTUFFED,
+            PackSyncCodec.MXR1_STATE_QUARANTINED,
+            PackSyncCodec.MXR1_PORT_FLAG_VANILLA,
+            PackSyncCodec.MXR1_PORT_FLAG_ACCESS_SHIFT,
+            PackSyncCodec.MXR1_PORT_FLAG_ACCESS_MASK,
+            PackSyncCodec.MXR1_MAX_FILL_PERMILLE,
+            PackSyncCodec.MXR1_DENIED_REQUIRES_OP
+        };
+        checkEq(expected.length * 8, raw.length, "C9 c9_net_consts.bin exact size");
+        if (raw.length == expected.length * 8) {
+            for (int i = 0; i < expected.length; i++) {
+                long got = bb.getLong(i * 8);
+                checkEq(expected[i], got, "C9 net const[" + i + "]");
+            }
+        }
+    }
+
     private static Path buildBloodDumper(Path repoRoot, Path bloodExe, Path tmp) throws Exception {
         Path dbDir = tmp.resolve("db");
         Path dumperDir = tmp.resolve("dumper");
@@ -1679,6 +1773,96 @@ public final class CrossLangWireTest {
                 .append(b[3]).append("i16, ").append(b[4]).append("i16, ").append(b[5]).append("i16),\n");
         }
         s.append("    ]\n");
+        s.append("}\n\n");
+
+        s.append("priv fn dump_c9_net_consts() -> bool needs { std.sys.Fs } {\n");
+        s.append("    try {\n");
+        s.append("        let ch: str = \"${wire.NET_CHANNEL_PACK_SYNC}\\n${wire.NET_CHANNEL_CFG_SYNC}\\n${wire.NET_CHANNEL_XRAY}\\n\"\n");
+        s.append("        let chb: [u8] = ch\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c9_channels.txt\", chb)?\n");
+        s.append("        let c9: Vec<u8> = Vec.new<u8>()\n");
+        String[] c9Exprs = {
+            "wire.NET_PAYLOAD_MAX_S2C_BYTES",
+            "wire.NET_PAYLOAD_MAX_C2S_BYTES",
+            "wire.MPS1_MAGIC.to_u64()",
+            "wire.MPS1_PROTO_VER.to_u64()",
+            "wire.MPS1_HEADER_BYTES",
+            "wire.MPS1_MSG_OFFER.to_u64()",
+            "wire.MPS1_MSG_HELLO.to_u64()",
+            "wire.MPS1_MSG_PROGRESS.to_u64()",
+            "wire.MPS1_MSG_READY.to_u64()",
+            "wire.MPS1_MSG_DECLINE.to_u64()",
+            "wire.MPS1_MSG_DATA_REQ.to_u64()",
+            "wire.MPS1_MSG_DATA_CHUNK.to_u64()",
+            "wire.MPS1_CLIENT_FLAG_DATA_ONLY.to_u64()",
+            "wire.MPS1_CLIENT_FLAG_ALLOW_SOURCE_MODS.to_u64()",
+            "wire.MPS1_PHASE_PROMPT.to_u64()",
+            "wire.MPS1_PHASE_PLANNING.to_u64()",
+            "wire.MPS1_PHASE_DOWNLOADING.to_u64()",
+            "wire.MPS1_PHASE_VERIFYING.to_u64()",
+            "wire.MPS1_PHASE_SWAPPING.to_u64()",
+            "wire.MPS1_PHASE_RELOADING.to_u64()",
+            "wire.MPS1_PHASE_COMPILING.to_u64()",
+            "wire.MPS1_DECLINE_USER_CANCEL.to_u64()",
+            "wire.MPS1_DECLINE_POLICY_REJECT.to_u64()",
+            "wire.MPS1_DECLINE_FETCH_FAIL.to_u64()",
+            "wire.MPS1_DECLINE_VERIFY_FAIL.to_u64()",
+            "wire.MPS1_DECLINE_ID_MISMATCH.to_u64()",
+            "wire.MPS1_DECLINE_CDYLIB_BUDGET.to_u64()",
+            "wire.MPS1_DECLINE_NO_CLI.to_u64()",
+            "wire.MPS1_DECLINE_INCOMPATIBLE.to_u64()",
+            "wire.MPS1_MANIFEST_SCHEMA.to_u64()",
+            "wire.MPS1_MAX_MANIFEST_JSON_BYTES",
+            "wire.MPS1_MAX_DECLINE_MSG_BYTES",
+            "wire.MPS1_MAX_ENTRIES",
+            "wire.MPS1_MAX_DATA_CHUNK_BYTES",
+            "wire.MPS1_MAX_DATA_ENTRY_BYTES",
+            "wire.MPS1_MAX_DATA_TOTAL_BYTES",
+            "wire.MPS1_MAX_LAYER_BYTES",
+            "wire.MPS1_MAX_DOWNLOAD_TOTAL_BYTES",
+            "wire.MCS1_CFG_MAGIC.to_u64()",
+            "wire.MCS1_CFG_PROTO_VER.to_u64()",
+            "wire.MCS1_CFG_HEADER_BYTES",
+            "wire.MCS1_CFG_MSG_SNAPSHOT.to_u64()",
+            "wire.MCS1_CFG_MSG_DELTA.to_u64()",
+            "wire.MCS1_CFG_FLAG_FIRE_RELOAD.to_u64()",
+            "wire.MCS1_CFG_MAX_SNAPSHOT_BYTES",
+            "wire.MCS1_CFG_MAX_DELTA_BYTES",
+            "wire.MXR1_MAGIC.to_u64()",
+            "wire.MXR1_PROTO_VER.to_u64()",
+            "wire.MXR1_MSG_SUBSCRIBE.to_u64()",
+            "wire.MXR1_MSG_SNAPSHOT.to_u64()",
+            "wire.MXR1_MSG_DENIED.to_u64()",
+            "wire.MXR1_SUBSCRIBE_BYTES",
+            "wire.MXR1_SNAPSHOT_HEADER_BYTES",
+            "wire.MXR1_PORT_RECORD_BYTES",
+            "wire.MXR1_EDGE_RECORD_BYTES",
+            "wire.MXR1_DENIED_BYTES",
+            "wire.MXR1_MAX_PORTS",
+            "wire.MXR1_MAX_EDGES",
+            "wire.MXR1_MAX_SNAPSHOT_BYTES",
+            "wire.MXR1_MIN_RADIUS.to_u64()",
+            "wire.MXR1_MAX_SERVER_RADIUS.to_u64()",
+            "wire.MXR1_DOMAIN_MASK_ALL.to_u64()",
+            "wire.MXR1_STATE_IDLE.to_u64()",
+            "wire.MXR1_STATE_FLOWING.to_u64()",
+            "wire.MXR1_STATE_STARVED.to_u64()",
+            "wire.MXR1_STATE_BACKSTUFFED.to_u64()",
+            "wire.MXR1_STATE_QUARANTINED.to_u64()",
+            "wire.MXR1_PORT_FLAG_VANILLA.to_u64()",
+            "wire.MXR1_PORT_FLAG_ACCESS_SHIFT.to_u64()",
+            "wire.MXR1_PORT_FLAG_ACCESS_MASK.to_u64()",
+            "wire.MXR1_FILL_PERMILLE_MAX.to_u64()",
+            "wire.MXR1_DENIED_REQUIRES_OP.to_u64()"
+        };
+        for (String expr : c9Exprs) {
+            s.append("        prim.push_u64_le(mut c9, ").append(expr).append(")\n");
+        }
+        s.append("        std.sys.Fs.write_atomic(\"io/c9_net_consts.bin\", c9.view_of())?\n");
+        s.append("        true\n");
+        s.append("    } catch {\n");
+        s.append("        std.sys.IoError { .. } => false,\n");
+        s.append("    }\n");
         s.append("}\n\n");
 
         s.append("priv fn dump_c7_chunk_force() -> bool needs { std.sys.Fs } {\n");
@@ -2319,7 +2503,7 @@ public final class CrossLangWireTest {
         s.append("    c8.push(chunk.MMDL2_STATE_FLAGS_MASK)\n");
         s.append("    prim.push_u32_le(mut c8, chunk.MMDL2_PACK_FLAG_NETHER_SHADE)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c8_mmdl2_consts.bin\", c8.view_of())?\n");
-        s.append("        if dump_c7_chunk_force() { 0u8 } else { 2u8 }\n");
+        s.append("        if dump_c7_chunk_force() && dump_c9_net_consts() { 0u8 } else { 2u8 }\n");
         s.append("    } catch {\n");
         s.append("        std.sys.IoError { .. } => 2u8,\n");
         s.append("    }\n");
