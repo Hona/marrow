@@ -485,11 +485,16 @@ public final class Mc264Projectiles {
         int ticks = Math.clamp(PlayerOpsCodec.le32(payload, off + 16), 0, 6000);
         Entity e = ad.resolveTargetEntity(srv, eid, (int) eid);
         if (e == null) return true;
-        e.setInvulnerableTime(ticks);
+        applyInvulnTime(e, ticks);
+        return true;
+    }
+
+    static void applyInvulnTime(Entity e, int ticks) {
         if (e instanceof LivingEntity le) {
             le.damageCooldownTime = ticks;
+        } else {
+            e.setInvulnerableTime(ticks);
         }
-        return true;
     }
 
     // -----------------------------------------------------------------------

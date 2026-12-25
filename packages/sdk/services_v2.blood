@@ -1615,9 +1615,9 @@ pub shareable service Ui {
     fn creative_tab_set_stacks(tab_hash: u64, icon_item_hash: u64, icon_meta_id: u32, flags: u32, stacks: [CreativeTabStack]) -> bool
     /// Starts, modulates, or stops a per-mod-slot client-side `SoundEvent` voice handle without
     /// requiring `.WorldWrite`. `voice_id` is strictly namespaced by calling mod slot and capped at
-    /// `CLIENT_VOICE_MAX_PER_SLOT` (`32`) concurrent active voices. Supports `wire.SOUND_LOOP`,
-    /// `wire.SOUND_UPDATE`, `wire.SOUND_STOP` (`voice_id == 0` stops all caller voices), and
-    /// `wire.SOUND_UI_2D`. Looping and 3D voices auto-stop on pause; all voices auto-stop on
+    /// `CLIENT_VOICE_MAX_PER_SLOT` (`32`) concurrent active voices. Supports `SOUND_LOOP`,
+    /// `SOUND_UPDATE`, `SOUND_STOP` (`voice_id == 0` stops all caller voices), and
+    /// `SOUND_UI_2D` (re-exported from `wire`). Looping and 3D voices auto-stop on pause; all voices auto-stop on
     /// disable, quarantine, unload, world swap, disconnect, and shutdown. Client-only; denied on `.Server` hooks.
     fn play_client_sound_voice(sound_hash: u64, voice_id: u64, source: u8, volume: f32, pitch: f32, flags: u16, pos: Vec3d) -> bool
     /// Draws a live dynamic RGBA8 texture uploaded or updated via `Gpu.texture_upload_rgba8` /
@@ -5181,8 +5181,11 @@ pub shareable service WorldWrite {
     /// Synchronously updates a live Marrow projectile's state (`PROJ_STATE_*`: `no_physics`, `returning`,
     /// velocity, discard, bounce on active `HIT_BLOCK`, carry passenger, `no_gravity`, `crit`, `in_ground`).
     fn projectile_set_state(entity_id: u64, mask: u32, flags: u32, vel: Vec3d, carry_entity_id: u64) -> bool
-    /// Sets an entity's post-hit invulnerability ticks (`0..=6000`), updating both `Entity.setInvulnerableTime`
-    /// and 26.4.1 `LivingEntity.damageCooldownTime`.
+    /// Sets an entity's post-hit invulnerability ticks (`0..=6000`). On `LivingEntity`, updates only
+    /// `LivingEntity.damageCooldownTime` (leaving `Entity.invulnerableTime` untouched so total temporary
+    /// invulnerability does not block shorter hurt-resistance windows or higher-damage hits); on non-living
+    /// entities, calls `Entity.setInvulnerableTime`. Call from `.LivingDamaged` or `on_server_tick` to
+    /// override a hit's cooldown, because `HOOK_COMBAT_DAMAGE` runs before vanilla sets `damageCooldownTime = 20`.
     fn entity_set_invulnerable_time(entity_id: u64, ticks: i32) -> bool
     /// Sets the armor-piercing fraction (`0.0..=1.0`) for the active `HOOK_COMBAT_DAMAGE` hit, splitting
     /// `LivingEntity.getDamageAfterArmorAbsorb` into `(1 - p)` absorbed plus `p` unreduced.

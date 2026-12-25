@@ -38,8 +38,18 @@ pub struct CreativeTabStack {
 
 /// Maximum concurrent active client `SoundEvent` voices owned by one mod slot.
 pub const CLIENT_VOICE_MAX_PER_SLOT: u32 = 32u32
-/// Bitmask of valid `flags` for `Ui.play_client_sound_voice` (`wire.SOUND_LOOP | SOUND_UPDATE | SOUND_STOP | SOUND_UI_2D`).
-pub const CLIENT_VOICE_FLAG_MASK: u16 = wire.SOUND_LOOP | wire.SOUND_UPDATE | wire.SOUND_STOP | wire.SOUND_UI_2D
+/// Sound flag: start or keep a looping voice (re-export of `wire.SOUND_LOOP`).
+pub const SOUND_LOOP: u16 = wire.SOUND_LOOP
+/// Sound flag: modulate an active looping voice's gain, pitch, or position (re-export of `wire.SOUND_UPDATE`).
+pub const SOUND_UPDATE: u16 = wire.SOUND_UPDATE
+/// Sound flag: stop an active voice matching `voice_id` (re-export of `wire.SOUND_STOP`).
+pub const SOUND_STOP: u16 = wire.SOUND_STOP
+/// Sound flag: play as a non-positional 2D UI sound (re-export of `wire.SOUND_UI_2D`).
+pub const SOUND_UI_2D: u16 = wire.SOUND_UI_2D
+/// Sound flag: route through `SoundSource.PLAYERS` instead of `BLOCKS` (re-export of `wire.SOUND_SRC_PLAYERS`).
+pub const SOUND_SRC_PLAYERS: u16 = wire.SOUND_SRC_PLAYERS
+/// Bitmask of valid `flags` for `Ui.play_client_sound_voice` (`SOUND_LOOP | SOUND_UPDATE | SOUND_STOP | SOUND_UI_2D`).
+pub const CLIENT_VOICE_FLAG_MASK: u16 = SOUND_LOOP | SOUND_UPDATE | SOUND_STOP | SOUND_UI_2D
 /// Fixed wire byte length of an `OP_UI_PLAY_CLIENT_SOUND_VOICE` request.
 pub const UI_PLAY_CLIENT_SOUND_VOICE_REQ_WIRE_BYTES: u64 = 52u64
 /// Maximum volume multiplier applied by the host for a client voice (`[0.0, 64.0]`).

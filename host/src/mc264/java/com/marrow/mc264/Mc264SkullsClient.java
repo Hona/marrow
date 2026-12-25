@@ -113,7 +113,18 @@ public final class Mc264SkullsClient {
             model, st, poseStack, ov.renderType(), light, OverlayTexture.NO_OVERLAY, 0);
     }
 
-    private static SkullModelBase buildModel(EntityModelSet modelSet, int preset, boolean noHat, int tw, int th) {
+    static LayerDefinition buildSpiderLayer(int tw, int th) {
+        int w = tw > 0 ? tw : 64;
+        int h = th > 0 ? th : 32;
+        MeshDefinition mesh = new MeshDefinition();
+        mesh.getRoot().addOrReplaceChild(
+            "head",
+            CubeListBuilder.create().texOffs(32, 4).addBox(-4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f),
+            PartPose.ZERO);
+        return LayerDefinition.create(mesh, w, h);
+    }
+
+    static SkullModelBase buildModel(EntityModelSet modelSet, int preset, boolean noHat, int tw, int th) {
         return switch (preset) {
             case McntExtDir.SKULL_PRESET_HUMANOID -> {
                 int w = tw > 0 ? tw : 64;
@@ -197,6 +208,7 @@ public final class Mc264SkullsClient {
                     PartPose.ZERO);
                 yield new SkullModel(LayerDefinition.create(mesh, w, h).bakeRoot());
             }
+            case McntExtDir.SKULL_PRESET_SPIDER -> new SkullModel(buildSpiderLayer(tw, th).bakeRoot());
             default -> {
                 int w = tw > 0 ? tw : 64;
                 int h = th > 0 ? th : 32;

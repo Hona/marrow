@@ -106,7 +106,8 @@ public final class McntExtDir {
     public static final int SKULL_PRESET_ILLAGER = 3;
     public static final int SKULL_PRESET_WITCH = 4;
     public static final int SKULL_PRESET_ENDERMAN = 5;
-    public static final int SKULL_PRESET_MAX = 5;
+    public static final int SKULL_PRESET_SPIDER = 6;
+    public static final int SKULL_PRESET_MAX = 6;
     public static final int SKULL_FLAG_OVERLAY_EMISSIVE = 1 << 0;
     public static final int SKULL_FLAG_NO_HAT = 1 << 1;
     public static final int SKULL_FLAGS_MASK = 3;

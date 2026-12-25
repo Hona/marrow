@@ -5,7 +5,7 @@ namespace content
 
 /// `SkullDef.preset`: 8x8x8 humanoid head + outer hat layer (default 64x64 UV).
 pub const SKULL_PRESET_HUMANOID: u8 = 0u8
-/// `SkullDef.preset`: 8x8x8 mob head (default 64x32 UV, e.g. blaze/spider/enderman/skeleton).
+/// `SkullDef.preset`: 8x8x8 mob head at UV `(0, 0)` (default 64x32 UV, e.g. blaze/skeleton).
 pub const SKULL_PRESET_MOB: u8 = 1u8
 /// `SkullDef.preset`: vanilla `PiglinHeadModel` with animated ears (default 64x64 UV).
 pub const SKULL_PRESET_PIGLIN: u8 = 2u8
@@ -15,8 +15,10 @@ pub const SKULL_PRESET_ILLAGER: u8 = 3u8
 pub const SKULL_PRESET_WITCH: u8 = 4u8
 /// `SkullDef.preset`: 8x8x8 enderman head + inset inner jaw at UV `(0, 16)` (default 64x32 UV).
 pub const SKULL_PRESET_ENDERMAN: u8 = 5u8
+/// `SkullDef.preset`: 8x8x8 spider or cave-spider head at UV `(32, 4)` (default 64x32 UV).
+pub const SKULL_PRESET_SPIDER: u8 = 6u8
 /// Highest valid `SKULL_PRESET_*` value.
-pub const SKULL_PRESET_MAX: u8 = 5u8
+pub const SKULL_PRESET_MAX: u8 = 6u8
 
 /// `SkullDef.flags` bit 0: render `overlay_texture` with emissive `RenderTypes.eyes` (e.g. enderman/spider eyes).
 pub const SKULL_FLAG_OVERLAY_EMISSIVE: u8 = 1u8 << 0u8
