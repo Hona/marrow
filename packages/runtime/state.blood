@@ -862,6 +862,8 @@ pub struct HostBridge {
     pub pending_component_intern_bytes: u64
     /// Optional lookup map from packed resource key bits or canonical `xxh64("ns:path", 0)` hash to UTF-8 `"ns:path"` name.
     pub item_id_names: Map<u64, str>
+    /// Lookup map from folded 28-bit `ResourceKey` item ID (`HostCoreRuntime.foldResourceId28`) to canonical `xxh64("ns:path", 0)` hash.
+    pub item_hash_by_id28: Map<u32, u64>
     /// Frame interpolation fraction within the active tick (`0.0..1.0`).
     pub partial_tick: f32
     /// Active lifecycle or interaction event snapshot for the currently executing hook.
@@ -1572,6 +1574,7 @@ pub fn HostBridge.new() -> HostBridge {
         pending_component_interns: Vec.new<PendingComponentIntern>(),
         pending_component_intern_bytes: 0u64,
         item_id_names: Map.new<u64, str>(),
+        item_hash_by_id28: Map.new<u32, u64>(),
         partial_tick: 0.0f32,
         current_event: marrow.event_context_empty(),
         current_command_text: "",

@@ -923,6 +923,8 @@ public final class McntDefs {
     public static final int TBL_EFFECT = 6;
     /** Table directory index for {@code SoundDef} records (8). */
     public static final int TBL_SOUND = 8;
+    /** Table directory index for {@code ParticleDef} records (9). */
+    public static final int TBL_PARTICLE = 9;
     /** Table directory index for {@code CreativeTabDef} records (12). */
     public static final int TBL_CREATIVE_TAB = 12;
 
@@ -934,8 +936,17 @@ public final class McntDefs {
     public static final int STRIDE_EFFECT = 32;
     /** Fixed serialized byte stride of one {@code SoundDef} record (40 bytes). */
     public static final int STRIDE_SOUND = 40;
+    /** Fixed serialized byte stride of one {@code ParticleDef} record (40 bytes). */
+    public static final int STRIDE_PARTICLE = 40;
     /** Fixed serialized byte stride of one {@code CreativeTabDef} record (32 bytes). */
     public static final int STRIDE_CREATIVE_TAB = 32;
+
+    /** {@code ParticleDef.flags}: bypass the client particle-distance/count limiter. */
+    public static final int PART_FLAG_OVERRIDE_LIMITER = 1 << 0;
+    /** {@code ParticleDef.flags}: collide with solid blocks during particle ticking. */
+    public static final int PART_FLAG_PHYSICS = 1 << 1;
+    /** {@code ParticleDef.flags}: render at full brightness regardless of world light. */
+    public static final int PART_FLAG_FULLBRIGHT = 1 << 2;
 
     /** {@code SoundDef.flags}: stream audio from disk instead of buffering in memory. */
     public static final int SOUND_FLAG_STREAMING = 1 << 0;
@@ -1596,6 +1607,68 @@ public final class McntDefs {
                     Float.intBitsToFloat(le32(mcntRaw, at + 24)),
                     Float.intBitsToFloat(le32(mcntRaw, at + 28)),
                     Float.intBitsToFloat(le32(mcntRaw, at + 32)),
+                    le32(mcntRaw, at + 36));
+        }
+        return out;
+    }
+
+    /** Decoded 40-byte {@code MCNT} v1 {@code ParticleDef} record ({@code TBL_PARTICLE = 9}). */
+    public record ParticleDef(
+        int defId,
+        String id,
+        long idHash,
+        int colorRgba,
+        float size,
+        float gravity,
+        int lifetimeTicks,
+        int texId,
+        int flags
+    ) {
+        public ParticleDef {
+            id = id == null ? "" : id;
+            if (!Float.isFinite(size) || size < 0.0f) {
+                throw new IllegalArgumentException("ParticleDef size must be finite and non-negative: " + size);
+            }
+            if (!Float.isFinite(gravity)) {
+                throw new IllegalArgumentException("ParticleDef gravity must be finite: " + gravity);
+            }
+            if (lifetimeTicks < 0 || lifetimeTicks > 0xFFFF) {
+                throw new IllegalArgumentException("ParticleDef lifetimeTicks out of u16 range: " + lifetimeTicks);
+            }
+        }
+
+        /** Returns {@code true} when {@link #PART_FLAG_OVERRIDE_LIMITER} is set. */
+        public boolean overrideLimiter() {
+            return (flags & PART_FLAG_OVERRIDE_LIMITER) != 0;
+        }
+    }
+
+    /** Parses {@code TBL_PARTICLE} (table 9, stride 40) from an {@code MCNT} v1 image. */
+    public static ParticleDef[] parseParticles(byte[] mcntRaw) {
+        return parseParticles(mcntRaw, 0);
+    }
+
+    /**
+     * Parses {@code TBL_PARTICLE} (table 9, stride 40) from an {@code MCNT} v1 image, assigning
+     * sequential {@link ParticleDef#defId()} values starting at {@code baseDefIndex}.
+     */
+    public static ParticleDef[] parseParticles(byte[] mcntRaw, int baseDefIndex) {
+        TableSlice slice = resolveTable(mcntRaw, TBL_PARTICLE, STRIDE_PARTICLE, "TBL_PARTICLE", baseDefIndex);
+        ParticleDef[] out = new ParticleDef[slice.count];
+        for (int i = 0; i < slice.count; i++) {
+            int at = slice.offset + i * STRIDE_PARTICLE;
+            String id = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength,
+                    le32(mcntRaw, at + 8), le32(mcntRaw, at + 12));
+            int lifetime = (mcntRaw[at + 28] & 0xFF) | ((mcntRaw[at + 29] & 0xFF) << 8);
+            out[i] = new ParticleDef(
+                    baseDefIndex + i,
+                    id,
+                    le64(mcntRaw, at),
+                    le32(mcntRaw, at + 16),
+                    Float.intBitsToFloat(le32(mcntRaw, at + 20)),
+                    Float.intBitsToFloat(le32(mcntRaw, at + 24)),
+                    lifetime,
+                    le32(mcntRaw, at + 32),
                     le32(mcntRaw, at + 36));
         }
         return out;

@@ -265,6 +265,13 @@ pub const EFF_HARMFUL: u8 = 1u8
 /// `EffectDef.category`: neutral status effect.
 pub const EFF_NEUTRAL: u8 = 2u8
 
+/// `ParticleDef.flags`: bypass the client particle-distance and count limiter.
+pub const PART_FLAG_OVERRIDE_LIMITER: u32 = 1u32 << 0u32
+/// `ParticleDef.flags`: collide with solid blocks during particle ticking.
+pub const PART_FLAG_PHYSICS: u32 = 1u32 << 1u32
+/// `ParticleDef.flags`: render at full brightness regardless of world light.
+pub const PART_FLAG_FULLBRIGHT: u32 = 1u32 << 2u32
+
 /// `DamageTypeDef.scaling`: never scales with world difficulty.
 pub const DMG_SCALE_NEVER: u8 = 0u8
 /// `DamageTypeDef.scaling`: scales when caused by a living non-player attacker.

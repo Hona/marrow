@@ -1766,6 +1766,8 @@ priv fn rtw_sync_vcat_item_names(mut b: HostBridge) {
         if n - pos < RT_VCAT_ENTRY_FIXED_BYTES {
             return
         }
+        let vkind: u8 = raw[pos]
+        let vmax: u8 = raw[pos + 1u64]
         let id_len: u64 = wire.get_u16_le(raw, pos + 2u64).to_u64()
         let name_len: u64 = wire.get_u16_le(raw, pos + 4u64).to_u64()
         let tab_len: u64 = wire.get_u16_le(raw, pos + 6u64).to_u64()
@@ -1777,10 +1779,75 @@ priv fn rtw_sync_vcat_item_names(mut b: HostBridge) {
         }
         if id_hash != 0u64 && id_len > 0u64 && std.bytes.is_valid_utf8(raw[str_start..str_start + id_len]) {
             b.item_id_names.insert(id_hash, std.text.from_utf8_lossy(raw[str_start..str_start + id_len]))
+            if vkind == 0u8 {
+                if vmax > 0u8 {
+                    rt_record_known_item_max_stack(mut b, id_hash, 0u32, vmax.to_i32())
+                }
+                let id28: u32 = rtw_fold_resource_id28(id_hash)
+                if b.item_hash_by_id28.lookup(id28).is_none()
+                    && b.item_hash_by_id28.len() < RT_MAX_KNOWN_ITEM_MAX_STACK
+                {
+                    b.item_hash_by_id28.insert(id28, id_hash)
+                }
+            }
         }
         pos = str_start + id_len + name_len + tab_len
         i += 1u64
     }
+}
+
+/// Folds a 64-bit `xxh64("ns:path", 0)` hash into a non-zero 28-bit `ResourceKey` ID,
+/// matching Java `HostCoreRuntime.foldResourceId28`.
+@budget(max_heap_allocs: 0)
+priv fn rtw_fold_resource_id28(id_hash: u64) -> u32 {
+    let raw: u32 = ((id_hash ^ (id_hash >> 28u64)) & 0x0FFF_FFFFu64).to_u32()
+    if raw == 0u32 { 1u32 } else { raw }
+}
+
+/// Resolves the known per-stack item limit for `rtw_storage_transfer` inserts.
+/// Checks exact `(item_hash, meta_id)` in `b.inv` first for stateful stacks, then `MCNT`
+/// `ItemDef.max_stack`, then `VCAT`-hydrated `b.known_item_max_stack` so `max_stack < 64`
+/// items (such as tools, buckets, and ender pearls) never over-fill empty 64-cap mirror slots.
+priv fn rtw_resolve_storage_item_max_stack(
+    mut b: HostBridge,
+    item_hash: u64,
+    meta_id: u32,
+) -> Option<i32> needs { sys.SysC } {
+    if item_hash == 0u64 {
+        return .None
+    }
+    if meta_id != 0u32 {
+        let i: u64 = 0u64
+        while i < b.inv.slots.len() {
+            let s: RtInvSlot = b.inv.slots[i]
+            if s.item_key == item_hash
+                && s.amount > 0i32
+                && (s.meta_hash & 0xFFFF_FFFFu64).to_u32() == meta_id
+                && s.max_stack > 0i32
+            {
+                return .Some(rtw_clamp_max_stack_hard(s.max_stack))
+            }
+            i += 1u64
+        }
+        let c: RtInvSlot = b.inv.carried
+        if c.item_key == item_hash
+            && c.amount > 0i32
+            && (c.meta_hash & 0xFFFF_FFFFu64).to_u32() == meta_id
+            && c.max_stack > 0i32
+        {
+            return .Some(rtw_clamp_max_stack_hard(c.max_stack))
+        }
+    }
+    if rtw_find_mcnt_item_max_stack(mut b, item_hash) is .Some(mcnt_ms) {
+        return .Some(mcnt_ms)
+    }
+    rtw_sync_vcat_item_names(mut b)
+    if b.known_item_max_stack.lookup(item_hash) is .Some(cached) {
+        if cached > 0u16 {
+            return .Some(rtw_clamp_max_stack_hard(cached.to_i32()))
+        }
+    }
+    .None
 }
 
 priv fn rtw_is_known_raw_hash(mut b: HostBridge, h: u64) -> bool needs { sys.SysC } {
@@ -2031,12 +2098,26 @@ priv fn rtw_resolve_storage_id_name(
                         return .Some(s)
                     }
                 }
-                return rtw_lookup_mcnt_hash_all(b, kind, canon_hash)
+                if rtw_lookup_mcnt_hash_all(b, kind, canon_hash) is .Some(ms) {
+                    return .Some(ms)
+                }
             }
-            return .None
+        } else if rtw_mcnt_name_by_def_id(b.sim.content_pack.view_of(), kind, def_id) is .Some(ms) {
+            return .Some(ms)
+        }
+    } else if rtw_mcnt_name_by_def_id(b.sim.content_pack.view_of(), kind, def_id) is .Some(ms) {
+        return .Some(ms)
+    }
+    if kind == .Item && def_id != 0u32 {
+        if b.item_hash_by_id28.lookup(def_id) is .Some(vh) {
+            if b.item_id_names.lookup(vh) is .Some(s) {
+                if s.len() > 0u64 {
+                    return .Some(s)
+                }
+            }
         }
     }
-    rtw_mcnt_name_by_def_id(b.sim.content_pack.view_of(), kind, def_id)
+    .None
 }
 
 priv fn rtw_write_storage_transfer_hdr(
@@ -2130,29 +2211,56 @@ priv fn rtw_storage_transfer(
             pkind = fp
             meta_id = kmeta
         }
+        if meta_id == RT_META_ID_INVALID {
+            return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+        }
         // Vanilla container snapshots store canonical xxh64("ns:path", 0) slot hashes.
-        // If a caller passes a packed ResourceKey (kind | def_id | meta) whose raw bits are absent
-        // from the port, match its canonical hash when present.
+        // If a caller passes a packed ResourceKey (kind | def_id_or_id28 | meta) whose raw bits are
+        // absent from the port, resolve its canonical hash via MCNT or VCAT's folded id28 index.
         let slot_hash: u64 = key.bits
-        if !is_raw_hash && !rtw_port_has_hash(b.world_mirror.ports, dim, x, y, z, eff_face, key.bits) {
+        let canon_hash: u64 = if is_raw_hash { key.bits } else { 0u64 }
+        if !is_raw_hash {
             let tbl: u8 = match kind {
                 .Item => content.TBL_ITEM.to_u8(),
                 .Fluid => content.TBL_FLUID.to_u8(),
                 .Chemical => content.TBL_CHEMICAL.to_u8(),
                 _ => 255u8,
             }
+            let kid: u32 = resource.key_id(key)
+            let from_vcat_id28: bool = false
             if tbl != 255u8 {
                 sync_bridge_content_pack(mut b)
-                if rtw_resolve_canon_hash(b, tbl, resource.key_id(key)) is .Some(ch) {
-                    if ch != 0u64 && rtw_port_has_hash(b.world_mirror.ports, dim, x, y, z, eff_face, ch) {
-                        slot_hash = ch
+                if rtw_resolve_canon_hash(b, tbl, kid) is .Some(ch) {
+                    if ch != 0u64 {
+                        canon_hash = ch
                     }
                 }
+            }
+            if canon_hash == 0u64 && kind == .Item && kid != 0u32 {
+                rtw_sync_vcat_item_names(mut b)
+                if b.item_hash_by_id28.lookup(kid) is .Some(vh) {
+                    if vh != 0u64 {
+                        canon_hash = vh
+                        from_vcat_id28 = true
+                    }
+                }
+            }
+            if canon_hash != 0u64
+                && !rtw_port_has_hash(b.world_mirror.ports, dim, x, y, z, eff_face, key.bits)
+                && (rtw_port_has_hash(b.world_mirror.ports, dim, x, y, z, eff_face, canon_hash) || from_vcat_id28)
+            {
+                slot_hash = canon_hash
             }
         }
         let moved_abs: i64 = 0i64
         let want_abs: i64 = rt_clamp_i64_abs_pos(signed_delta)
         if signed_delta > 0i64 {
+            let item_max_opt: Option<i32> = if pkind == world_mirror.PORT_KIND_ITEM {
+                let mh: u64 = if canon_hash != 0u64 { canon_hash } else { slot_hash }
+                rtw_resolve_storage_item_max_stack(mut b, mh, meta_id)
+            } else {
+                .None
+            }
             // Two-pass insert matching ContainerTransfer.applyDelta: merge into matching non-empty
             // stacks first, then fill empty slots.
             let pass: u32 = 0u32
@@ -2162,12 +2270,16 @@ priv fn rtw_storage_transfer(
                     let su16: u16 = si.to_u16()
                     if world_mirror.get_port_slot(b.world_mirror.ports, dim, x, y, z, eff_face, su16) is .Some(desc) {
                         let pass_ok: bool = if pass == 0u32 { desc.amount > 0i64 } else { desc.amount == 0i64 }
+                        let eff_cap: i64 = match item_max_opt {
+                            .Some(ms) => if ms.to_i64() < desc.capacity { ms.to_i64() } else { desc.capacity },
+                            .None => desc.capacity,
+                        }
                         if pass_ok
                             && world_mirror.port_can_insert(b.world_mirror.ports, dim, x, y, z, eff_face, su16, pkind, slot_hash, meta_id)
-                            && desc.capacity > desc.amount
+                            && eff_cap > desc.amount
                         {
                             let left: i64 = want_abs - moved_abs
-                            let room: i64 = desc.capacity - desc.amount
+                            let room: i64 = eff_cap - desc.amount
                             let take: i64 = if left < room { left } else { room }
                             if !simulate && take > 0i64 {
                                 let next_d: world_mirror.PortSlotDesc = desc
@@ -3588,8 +3700,9 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         if rt_bridge_uses_live_world(b_sl30[0u64]) {
             let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b_sl30[0u64])
             let eid: u64 = rt_resolve_player_entity_id(b_sl30[0u64], player_id)
-            let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
-            if !world_mirror.player_exists(b_sl30[0u64].world_mirror.players, eid) || safe_in <= 0.0f32 {
+            let valid_amt: bool = std.f32.is_finite(amount) && amount >= 0.0f32
+            let safe_in: f32 = if valid_amt && amount > 0.0f32 { amount } else { 0.0f32 }
+            if !world_mirror.player_exists(b_sl30[0u64].world_mirror.players, eid) || !valid_amt {
                 return marrow.DamageEvent {
                     target: ai.ENTITY_NULL
                     attacker
@@ -5601,7 +5714,8 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_bx60: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx60)
         let b_sl60: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx60)
-        let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+        let valid_amt: bool = std.f32.is_finite(amount) && amount >= 0.0f32
+        let safe_in: f32 = if valid_amt && amount > 0.0f32 { amount } else { 0.0f32 }
         if rt_bridge_uses_live_world(b_sl60[0u64]) {
             let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b_sl60[0u64])
             let is_player: bool = target.bits != 0u64
@@ -5609,7 +5723,7 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
             let exists: bool = is_player
                 || (target.bits != 0u64
                     && world_mirror.get_entity(b_sl60[0u64].world_mirror.entities, target.bits).is_some())
-            if !exists || safe_in <= 0.0f32 {
+            if !exists || !valid_amt {
                 if !exists && target.bits != 0u64 && !is_player {
                     rtw_warn_entity_mirror_unwired(mut b_sl60[0u64])
                 }

@@ -2171,6 +2171,7 @@ priv fn rt_is_frame_event_hook(hook_bit: u64) -> bool {
     hook_bit == wire.HOOK_ENTITY_TICK
         || hook_bit == wire.HOOK_COMBAT_DAMAGE
         || hook_bit == wire.HOOK_ITEM_ACTION
+        || hook_bit == wire.HOOK_EFFECT_TICK
         || hook_bit == wire.HOOK_COMMAND_EXEC
 }
 
@@ -2539,6 +2540,21 @@ priv fn rt_event_from_frame(
         ctx.flags = 0u32
         ctx.hand = 0u8
         ctx.block_state_id = 0u32
+    } else if hook_bit == wire.HOOK_EFFECT_TICK {
+        let actor: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR)
+        ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
+        ctx.block_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_TARGET)
+        ctx.item_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH)
+        ctx.flags = frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32()
+        ctx.hand = 0u8
+        ctx.block_state_id = wire.get_u16_le(frame_bytes, wire.HF_COMBAT_LOOT_TICKS_HELD).to_u32()
+        let mb_pos64: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_POS64)
+        let (mx, my, mz): (i32, i32, i32) = rt_unpack_pos64(mb_pos64)
+        ctx.x = mx
+        ctx.y = my
+        ctx.z = mz
+        ctx.cx = mx >> 4i32
+        ctx.cz = mz >> 4i32
     } else if hook_bit == wire.HOOK_COMMAND_EXEC {
         ctx.player_id = (wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR) & 0xFFFF_FFFFu64).to_u32()
         ctx.flags = frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32()

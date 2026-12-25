@@ -61,6 +61,7 @@ public final class DedicatedServerTest {
         "Mc264ClientRecipes",
         "Mc264ContainerScreen",
         "Mc264LodRenderer",
+        "Mc264Particles",
         "Mc264ScreenFlags",
         "Mc264ScreenText",
         "Mc264SeamMask",
