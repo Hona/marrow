@@ -399,6 +399,7 @@ public final class Mc264HostSpineTest {
             testMarrowPackResourcesKnownPackVersion();
             testOnServerCustomPayloadRejectsNullPlayer();
             testPlainChatScreenClassification();
+            testForcedColumnsAndMirrorWarning();
         }
 
         private static void testMarrowMobEffectAndParticleHandles() {
@@ -898,6 +899,68 @@ public final class Mc264HostSpineTest {
                             Files.deleteIfExists(p);
                         } catch (IOException ignored) {
                             // Best-effort temp cleanup.
+                        }
+                    });
+                }
+            }
+        }
+
+        private static void testForcedColumnsAndMirrorWarning() throws IOException {
+            check(Mc264Adapter.forcedColumnsFromSets(null, null, 0) == null, "empty forced sets returns null");
+
+            it.unimi.dsi.fastutil.longs.LongOpenHashSet owForced = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+            owForced.add(net.minecraft.world.level.ChunkPos.pack(500, -12));
+            owForced.add(net.minecraft.world.level.ChunkPos.pack(-34, -56));
+            com.marrow.hostcore.ChunkIngestQueue.ForcedColumnPredicate single = Mc264Adapter.forcedColumnsFromSets(
+                new int[] { 0 },
+                new it.unimi.dsi.fastutil.longs.LongSet[] { owForced },
+                1
+            );
+            check(single != null, "single-dim forced predicate created");
+            check(single.isForced(0, 500, -12), "overworld forced positive/negative coord matched");
+            check(single.isForced(0, -34, -56), "overworld forced negative/negative coord matched");
+            check(!single.isForced(0, 500, -13), "unforced overworld coord rejected");
+            check(!single.isForced(-1, 500, -12), "same coord in nether rejected");
+
+            it.unimi.dsi.fastutil.longs.LongOpenHashSet netherForced = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+            netherForced.add(net.minecraft.world.level.ChunkPos.pack(10, 20));
+            com.marrow.hostcore.ChunkIngestQueue.ForcedColumnPredicate multi = Mc264Adapter.forcedColumnsFromSets(
+                new int[] { 0, -1 },
+                new it.unimi.dsi.fastutil.longs.LongSet[] { owForced, netherForced },
+                2
+            );
+            check(multi != null, "multi-dim forced predicate created");
+            check(multi.isForced(0, 500, -12) && !multi.isForced(-1, 500, -12), "overworld forced isolated from nether");
+            check(multi.isForced(-1, 10, 20) && !multi.isForced(0, 10, 20), "nether forced isolated from overworld");
+            check(!multi.isForced(1, 10, 20), "end dimension not forced");
+
+            Path tmp = Files.createTempDirectory("marrow-mc264-mirror-warn-");
+            NativeBackend backend = NativeBackend.create();
+            HostCoreRuntime rt = new HostCoreRuntime(backend, tmp, HostAbi.MC_26_4_1, true, false, true);
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            try {
+                com.marrow.hostcore.ChunkIngestQueue q = new com.marrow.hostcore.ChunkIngestQueue(64, 16, 4);
+                OffHeapRegion ring = com.marrow.hostcore.ChunkIngestBridge.allocateRing(backend, 16_384L);
+                com.marrow.hostcore.ChunkIngestBridge.SectionEncoder enc = new com.marrow.hostcore.ChunkIngestBridge.SectionEncoder();
+                com.marrow.hostcore.ChunkIngestQueue.SectionWriter writer = (r, dim, sx, sy, sz, gen, edit) ->
+                    enc.writeUniformIfFits(r, dim, sx, sy, sz, gen, edit, 1, 15, 0, null, null, null)
+                        ? com.marrow.hostcore.ChunkIngestQueue.WriteOutcome.WRITTEN
+                        : com.marrow.hostcore.ChunkIngestQueue.WriteOutcome.RING_FULL;
+                q.enqueueColumnLoad(0, 0, 0, 0, 1);
+                q.enqueueColumnLoad(0, 1, 0, 0, 1);
+                q.enqueueColumnLoad(0, 500, -12, 0, 1);
+                q.drain(ring, 16, 16, List.of(new com.marrow.hostcore.ChunkIngestQueue.Anchor(0, 0, 0)), single, writer);
+                check(q.evictedColumns() == 1L && q.deferredColumnCount() == 1, "forced base evicted 1 non-forced column");
+                check(countDiag(rt.diagnostics(), "CHUNK_MIRROR_FULL") == 0, "no CHUNK_MIRROR_FULL before check");
+                adapter.warnIfChunkMirrorBudgetHit(q);
+                check(countDiag(rt.diagnostics(), "CHUNK_MIRROR_FULL") == 1, "CHUNK_MIRROR_FULL emitted when mirror full with forced column");
+            } finally {
+                rt.shutdown();
+                try (Stream<Path> walk = Files.walk(tmp)) {
+                    walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                        try {
+                            Files.deleteIfExists(p);
+                        } catch (IOException ignored) {
                         }
                     });
                 }
