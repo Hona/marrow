@@ -517,7 +517,7 @@ public final class HostAbi {
     public static final long HF_SCROLL_DY = 0x17CL;
     /** mouse_buttons: u32 (bitmask of currently depressed mouse buttons). */
     public static final long HF_MOUSE_BUTTONS = 0x180L;
-    /** cursor_grabbed: u32 (1 when Minecraft currently grabs the mouse cursor). */
+    /** cursor_grabbed: u32 (bit 0: mouse cursor is grabbed; bit 1: game window has input focus). */
     public static final long HF_CURSOR_GRABBED = 0x184L;
     /** mc_screen_open: u32 (bit 0: a screen is open; bit 1: a vanilla container screen; bit 2: a Marrow screen; bit 3: a death screen whose respawn button is active; bit 4: a sleeping screen whose Leave Bed button is active). */
     public static final long HF_MC_SCREEN_OPEN = 0x188L;

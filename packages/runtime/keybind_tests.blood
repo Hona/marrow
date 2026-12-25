@@ -203,3 +203,147 @@ test "keybind_vtable_cap_and_server_hook_denial" {
         assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_KEYBIND_RESET_ALL, 0u64, 0u32, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn kbt_window_focused_zero_alloc(bh: u64, slot: u32, out_addr: u64) -> i32 needs { sys.SysC } {
+    svc_dispatch_with_handles(
+        abi_vtable.SVC_INPUT,
+        abi_vtable.SVC_BIT_INPUT,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_INPUT_WINDOW_FOCUSED,
+        0u64,
+        0u32,
+        out_addr,
+        1u32,
+        0u64,
+        bh,
+    )
+}
+
+test "issue_981_input_window_focused_vtable_and_release_order" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let nb: HostBridge = HostBridge.new()
+        rt_slot_put<HostBridge>(bh, move nb)
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let in_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        defer {
+            RtC.mrt_free(frame_addr)
+            RtC.mrt_free(out_addr)
+            RtC.mrt_free(in_addr)
+            let _cur: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let slot: u32 = 1u32
+        let in_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_INPUT)
+        let out_b: [u8; 1] = [0u8; 1]
+
+        // 1. Missing SVC_BIT_INPUT is denied; malformed args fail cleanly.
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK & (~in_bit), BMOD_SLOT_FLAG_ACTIVE)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_WINDOW_FOCUSED, 0u64, 0u32, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot, in_bit, BMOD_SLOT_FLAG_ACTIVE)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_WINDOW_FOCUSED, in_addr, 1u32, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_WINDOW_FOCUSED, 0u64, 0u32, 0u64, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_WINDOW_FOCUSED, 0u64, 0u32, out_addr, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 2. Unbound frame_addr == 0 reads b.sim.window_focused (defaults to true).
+        assert kbt_window_focused_zero_alloc(bh, slot, out_addr) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 1u8
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim.window_focused = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert kbt_window_focused_zero_alloc(bh, slot, out_addr) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 0u8
+
+        // 3. Bound HostFrame reads HF_CURSOR_GRABBED bit 1 independently of bit 0 (cursor grabbed).
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].frame_addr = frame_addr
+            b_sl[0u64].sim.window_focused = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        let words: [u32; 4] = [0u32, RT_CURSOR_GRABBED, RT_CURSOR_WINDOW_FOCUSED, RT_CURSOR_GRABBED | RT_CURSOR_WINDOW_FOCUSED]
+        let wants: [u8; 4] = [0u8, 0u8, 1u8, 1u8]
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            raw_write_u32(frame_addr + wire.HF_CURSOR_GRABBED, words[wi])
+            assert kbt_window_focused_zero_alloc(bh, slot, out_addr) == 1i32
+            sys.SysC.msys_mem_copy(out_addr, mut out_b)
+            assert out_b[0u64] == wants[wi]
+            wi += 1u64
+        }
+
+        // 4. Focus-loss key-release ordering: clearing bit 1 before dispatching the release
+        //    reports key_down=false, key_just_released=true, and window_focused=false together.
+        raw_write_u32(frame_addr + wire.HF_CURSOR_GRABBED, RT_CURSOR_GRABBED | RT_CURSOR_WINDOW_FOCUSED)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].prev_keys_down = bitmap_set(mut b_sl[0u64].prev_keys_down, marrow.KEY_SPACE, true)
+            b_sl[0u64].keys_down = bitmap_set(mut b_sl[0u64].keys_down, marrow.KEY_SPACE, false)
+            b_sl[0u64].tick_edges = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        raw_write_u32(frame_addr + wire.HF_CURSOR_GRABBED, RT_CURSOR_GRABBED)
+        let key_req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut key_req, 0u64, marrow.KEY_SPACE)
+        sys.SysC.msys_mem_write(in_addr, key_req)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_KEY_DOWN, in_addr, 4u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 0u8
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_KEY_JUST_RELEASED, in_addr, 4u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 1u8
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_WINDOW_FOCUSED, 0u64, 0u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 0u8
+
+        // 5. Dedicated server (HF_HOST_FLAGS, b.host_flags, or missing host_caps_mask SVC_BIT_INPUT) returns false.
+        raw_write_u32(frame_addr + wire.HF_CURSOR_GRABBED, RT_CURSOR_WINDOW_FOCUSED)
+        raw_write_u32(frame_addr + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_WINDOW_FOCUSED, 0u64, 0u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 0u8
+        raw_write_u32(frame_addr + wire.HF_HOST_FLAGS, 0u32)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_flags = wire.HOST_FLAG_SERVER
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_WINDOW_FOCUSED, 0u64, 0u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 0u8
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_flags = 0u32
+            b_sl[0u64].sim.host_caps_mask = b_sl[0u64].sim.host_caps_mask & (~abi_vtable.SVC_BIT_INPUT)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_WINDOW_FOCUSED, 0u64, 0u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 0u8
+
+        // 6. Server hook is denied with SVC_ERR_DENIED.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim.host_caps_mask = b_sl[0u64].sim.host_caps_mask | abi_vtable.SVC_BIT_INPUT
+            b_sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_WINDOW_FOCUSED, 0u64, 0u32, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
+    }
+}

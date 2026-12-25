@@ -5,6 +5,12 @@ import com.marrow.hostcore.LodBridgeCodec;
 import com.marrow.hostcore.LodBridgeCodec.CameraExtSpec;
 import com.marrow.hostcore.LodBridgeCodec.CameraStateSnapshot;
 import com.marrow.hostcore.LodBridgeCodec.DetachedCameraSpec;
+import java.io.InputStream;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.CodeElement;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import net.minecraft.client.renderer.state.LightmapRenderState;
@@ -128,9 +134,105 @@ public final class Mc264PillarKFcTest {
         check(lms.needsUpdate && lms.brightness == 0.5f, "lightmap refresh after reset");
     }
 
-    public static void main(String[] args) {
+    private static void testIssue981WindowFocusResolution() throws Exception {
+        long h1 = 0x1000_2000L;
+        long h2 = 0x3000_4000L;
+        // Dedicated server always reports unfocused.
+        check(!Mc264Adapter.computeWindowFocused(true, false, true, true, h1, h1), "i981: dedicated server false");
+        check(!Mc264Adapter.computeWindowFocused(true, true, true, true, h1, h1), "i981: dedicated headless false");
+        // Headless mode follows simulated agent focus only (never stale Window.focused=true).
+        check(Mc264Adapter.computeWindowFocused(false, true, true, false, 0L, 0L), "i981: headless simFocused true");
+        check(!Mc264Adapter.computeWindowFocused(false, true, false, true, h1, h1), "i981: headless !simFocused false");
+        // Non-headless requires Window.isFocused(), non-zero handle, and matching SDL_GetKeyboardFocus().
+        check(Mc264Adapter.computeWindowFocused(false, false, false, true, h1, h1), "i981: focused window true");
+        // SDL3 queues SDL_EVENT_KEY_UP before SDL_EVENT_WINDOW_FOCUS_LOST while clearing SDL_GetKeyboardFocus().
+        check(!Mc264Adapter.computeWindowFocused(false, false, false, true, h1, 0L), "i981: key-up before focus-lost false");
+        check(!Mc264Adapter.computeWindowFocused(false, false, false, true, h1, h2), "i981: other SDL window focused false");
+        // Focus-lost already applied on Window (even if SDL keyboard focus moved back in same pump).
+        check(!Mc264Adapter.computeWindowFocused(false, false, false, false, h1, h1), "i981: Window.isFocused false");
+        check(!Mc264Adapter.computeWindowFocused(false, false, false, true, 0L, 0L), "i981: zero handle false");
+
+        // Bytecode ordering contract: dispatchInput syncs focus on both branches before pushClientEvent/dispatchIfActive,
+        // and onMouseButton/onMouseScroll sync focus before screen-mouse hooks.
+        byte[] bytes;
+        try (InputStream in = Mc264Adapter.class.getResourceAsStream("Mc264Adapter.class")) {
+            check(in != null, "i981: Mc264Adapter.class readable");
+            bytes = in.readAllBytes();
+        }
+        ClassModel cm = ClassFile.of().parse(bytes);
+        boolean sawDispatch = false;
+        boolean sawOnMouseBtn = false;
+        boolean sawSample = false;
+        boolean sawOnWindowFocus = false;
+        for (MethodModel mm : cm.methods()) {
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            String mn = mm.methodName().stringValue();
+            if ("dispatchInput".equals(mn)) {
+                sawDispatch = true;
+                int idxScreen = -1;
+                int idxFocus = -1;
+                int idxPush = -1;
+                int idxHook = -1;
+                int pos = 0;
+                for (CodeElement el : mm.code().get()) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String n = inv.name().stringValue();
+                        if ("syncScreenOpenFlag".equals(n) && idxScreen < 0) idxScreen = pos;
+                        if ("syncWindowFocus".equals(n) && idxFocus < 0) idxFocus = pos;
+                        if ("pushClientEvent".equals(n) && idxPush < 0) idxPush = pos;
+                        if ("dispatchIfActive".equals(n) && idxHook < 0) idxHook = pos;
+                        pos++;
+                    }
+                }
+                check(idxScreen >= 0 && idxFocus >= 0 && idxPush >= 0 && idxHook >= 0,
+                    "i981: dispatchInput calls syncScreenOpenFlag, syncWindowFocus, pushClientEvent, dispatchIfActive");
+                check(idxScreen < idxPush && idxFocus < idxPush && idxPush < idxHook,
+                    "i981: dispatchInput syncs focus before pushClientEvent and dispatchIfActive");
+            } else if ("onMouseButton".equals(mn)) {
+                sawOnMouseBtn = true;
+                int idxFocus = -1;
+                int idxSm = -1;
+                int pos = 0;
+                for (CodeElement el : mm.code().get()) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String n = inv.name().stringValue();
+                        if ("syncWindowFocus".equals(n) && idxFocus < 0) idxFocus = pos;
+                        if ("onMarrowScreenButton".equals(n) && idxSm < 0) idxSm = pos;
+                        pos++;
+                    }
+                }
+                check(idxFocus >= 0 && idxSm >= 0 && idxFocus < idxSm,
+                    "i981: onMouseButton syncs focus before onMarrowScreenButton");
+            } else if ("sampleWindowFocused".equals(mn)) {
+                sawSample = true;
+                boolean callsSdlFocus = false;
+                boolean callsWinFocused = false;
+                boolean usesReflect = false;
+                for (CodeElement el : mm.code().get()) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        String n = inv.name().stringValue();
+                        if (owner.startsWith("java/lang/reflect/")) usesReflect = true;
+                        if ("org/lwjgl/sdl/SDLKeyboard".equals(owner) && "SDL_GetKeyboardFocus".equals(n)) callsSdlFocus = true;
+                        if ("com/mojang/blaze3d/platform/Window".equals(owner) && "isFocused".equals(n)) callsWinFocused = true;
+                    }
+                }
+                check(callsSdlFocus && callsWinFocused && !usesReflect,
+                    "i981: sampleWindowFocused calls Window.isFocused and SDL_GetKeyboardFocus with zero reflection");
+            } else if ("onWindowFocus".equals(mn) && "(Z)V".equals(mm.methodType().stringValue())) {
+                sawOnWindowFocus = true;
+            }
+        }
+        check(sawDispatch && sawOnMouseBtn && sawSample && sawOnWindowFocus,
+            "i981: Mc264Adapter exposes expected window-focus methods");
+    }
+
+    public static void main(String[] args) throws Exception {
         testCodecs();
         testControllerStateAndReset();
+        testIssue981WindowFocusResolution();
         System.out.println("[Mc264PillarKFcTest] PASS (" + checks + " checks)");
     }
 }

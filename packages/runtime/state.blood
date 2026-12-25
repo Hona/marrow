@@ -2934,6 +2934,31 @@ pub const RT_SCREEN_PRESS_LEAVE_BED: u16 = 8u16
 priv const RT_MC_SCREEN_RESPAWN: u32 = 8u32
 /// `HF_MC_SCREEN_OPEN` bit 4: sleeping screen is open with an active Leave Bed button.
 priv const RT_MC_SCREEN_LEAVE_BED: u32 = 16u32
+/// `HF_CURSOR_GRABBED` bit 0: Minecraft currently grabs the mouse cursor.
+pub const RT_CURSOR_GRABBED: u32 = 1u32 << 0u32
+/// `HF_CURSOR_GRABBED` bit 1: the game window currently holds input focus.
+pub const RT_CURSOR_WINDOW_FOCUSED: u32 = 1u32 << 1u32
+
+/// Returns `true` when the client game window currently holds input focus.
+/// Reads `HF_CURSOR_GRABBED` bit 1 directly from the live `HostFrame` when bound so
+/// focus loss is visible on the first hook or frame seeing the resulting key releases.
+/// Always returns `false` on dedicated servers, without `SVC_BIT_INPUT`, or in `.Server` hooks.
+@budget(max_heap_allocs: 0)
+pub fn rt_bridge_window_focused(b: HostBridge) -> bool needs { sys.SysC } {
+    if b.is_server_hook || (b.sim.host_caps_mask & abi_vtable.SVC_BIT_INPUT) == 0u64 {
+        return false
+    }
+    if (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return false
+    }
+    if b.frame_addr != 0u64 {
+        if (raw_read_u32(b.frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32 {
+            return false
+        }
+        return (raw_read_u32(b.frame_addr + wire.HF_CURSOR_GRABBED) & RT_CURSOR_WINDOW_FOCUSED) != 0u32
+    }
+    b.sim.window_focused
+}
 
 /// Clears all queued screen button presses across every mod slot.
 @budget(max_heap_allocs: 0)

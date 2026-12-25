@@ -948,6 +948,33 @@ public final class HostCoreRuntime {
         return (vanillaScreen || marrowScreen ? 1 : 0) | (vanillaContainer ? 2 : 0) | (marrowScreen ? 4 : 0);
     }
 
+    /** {@link HostAbi#HF_CURSOR_GRABBED} bit 0: Minecraft currently grabs the mouse cursor. */
+    public static final int CURSOR_FLAG_GRABBED = 1 << 0;
+    /** {@link HostAbi#HF_CURSOR_GRABBED} bit 1: the game window currently holds input focus. */
+    public static final int CURSOR_FLAG_WINDOW_FOCUSED = 1 << 1;
+
+    /** The {@link HostAbi#HF_CURSOR_GRABBED} word: bit 0 cursor grabbed, bit 1 window focused. */
+    public static int cursorStateWord(boolean cursorGrabbed, boolean windowFocused) {
+        return (cursorGrabbed ? CURSOR_FLAG_GRABBED : 0) | (windowFocused ? CURSOR_FLAG_WINDOW_FOCUSED : 0);
+    }
+
+    /**
+     * Updates {@link #CURSOR_FLAG_WINDOW_FOCUSED} in {@link HostAbi#HF_CURSOR_GRABBED} while
+     * preserving {@link #CURSOR_FLAG_GRABBED}. Always clears the bit on a dedicated server.
+     */
+    public void setWindowFocused(boolean focused) {
+        OffHeapRegion frame = this.hostFrame;
+        if (frame == null || frame.address() == 0L) {
+            return;
+        }
+        boolean eff = !dedicatedServer && focused;
+        int cur = frame.getInt(HostAbi.HF_CURSOR_GRABBED);
+        int next = eff ? (cur | CURSOR_FLAG_WINDOW_FOCUSED) : (cur & ~CURSOR_FLAG_WINDOW_FOCUSED);
+        if (next != cur) {
+            frame.putInt(HostAbi.HF_CURSOR_GRABBED, next);
+        }
+    }
+
     /** Flag bit on {@link HostAbi#CMD_PORT_MIRROR_SYNC} requesting removal when {@code slot_count == 0}. */
     public static final int PORT_SYNC_FLAG_REMOVE = 1 << 0;
 

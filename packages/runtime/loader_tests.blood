@@ -688,7 +688,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 724u32
+        assert total_ops == 725u32
 
         // Contiguous Core opcodes through OP_CORE_NOTE_SIM_ACTIVITY (0x0029) and bounds check at 0x002A.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -745,7 +745,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY) == abi_vtable.SVC_BIT_INPUT_WRITE
         assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, 0x0B10u32) == 0u64
 
-        // Contiguous Input opcodes through OP_INPUT_RAW_EVENTS (0x0118) and bounds check at 0x0119.
+        // Contiguous Input opcodes through OP_INPUT_WINDOW_FOCUSED (0x011B) and bounds check at 0x011C.
         let in_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_INPUT)
         assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_SCREEN_MOUSE_EVENT) == in_bit
         assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_KEYBIND_DOWN) == in_bit
@@ -761,7 +761,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_RAW_EVENTS) == in_bit
         assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_DEBUG_KEY_EVENT) == in_bit
         assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_TAKE_CAPTURED_LOOK) == abi_vtable.SVC_BIT_INPUT
-        assert required_cap_for_op(abi_vtable.SVC_INPUT, 0x011Bu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_WINDOW_FOCUSED) == in_bit
+        assert required_cap_for_op(abi_vtable.SVC_INPUT, 0x011Cu32) == 0u64
 
         // Contiguous MenuWrite opcodes through OP_MW_MENU_SELECT_BUNDLE_ITEM (0x0C08) and bounds check at 0x0C09.
         let mw_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_MENU_WRITE)
@@ -7619,6 +7620,7 @@ priv fn lt_zero_alloc_v93_dispatch(
     let r_f0: i32 = svc_dispatch_with_handles(abi_vtable.SVC_UI, caps, act, 0u64, slot, marrow.OP_UI_SET_FOCUS, p_focus, 8u32, p_out, 0u32, 0u64, bh)
     let r_kp: i32 = svc_dispatch_with_handles(abi_vtable.SVC_INPUT, caps, act, 0u64, slot, marrow.OP_INPUT_KEY_JUST_PRESSED, p_key, 4u32, p_out, 1u32, uh, bh)
     let r_kr: i32 = svc_dispatch_with_handles(abi_vtable.SVC_INPUT, caps, act, 0u64, slot, marrow.OP_INPUT_KEY_JUST_RELEASED, p_key, 4u32, p_out, 1u32, uh, bh)
+    let r_wf: i32 = svc_dispatch_with_handles(abi_vtable.SVC_INPUT, caps, act, 0u64, slot, marrow.OP_INPUT_WINDOW_FOCUSED, 0u64, 0u32, p_out, 1u32, uh, bh)
     let r_ce: i32 = svc_dispatch_with_handles(abi_vtable.SVC_UI, caps, act, 0u64, slot, marrow.OP_UI_SET_CLIPBOARD, p_empty_str, 4u32, p_out, 1u32, uh, bh)
     let r_cu: i32 = svc_dispatch_with_handles(abi_vtable.SVC_UI, caps, act, 0u64, slot, marrow.OP_UI_SET_CLIPBOARD, p_bad_utf8, 7u32, p_out, 1u32, uh, bh)
     let r_co: i32 = svc_dispatch_with_handles(abi_vtable.SVC_UI, caps, act, 0u64, slot, marrow.OP_UI_SET_CLIPBOARD, p_over_clip_hdr, 16389u32, p_out, 1u32, uh, bh)
@@ -7632,6 +7634,7 @@ priv fn lt_zero_alloc_v93_dispatch(
         && r_f0 == abi_vtable.SVC_ERR_OK
         && r_kp == 1i32
         && r_kr == 1i32
+        && r_wf == 1i32
         && r_ce == 1i32
         && r_cu == 1i32
         && r_co == 1i32
