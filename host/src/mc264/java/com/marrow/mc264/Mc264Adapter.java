@@ -881,6 +881,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return itemComponents;
     }
 
+    Mc264StackSerializer stackSerializer() {
+        return stackSerializer;
+    }
+
     public static Mc264Adapter active() {
         return active;
     }
@@ -1298,6 +1302,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.clearEmittedRedstone();
         runtime.clearEmittedComparator();
         publishedContainers.onServerStop();
+        Mc264WorldOps.resetAll();
         warnedNonMarrowRedstoneSet = false;
         warnedNonMarrowComparatorSet = false;
         lastTagsServer = null;
@@ -2067,7 +2072,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return e != null && !e.isRemoved();
     }
 
-    private void bindTransientEntity(MinecraftServer srv, long transientId, int mcId) {
+    void bindTransientEntity(MinecraftServer srv, long transientId, int mcId) {
         if (!EntityAliasCodec.isTransientId(transientId) || mcId == 0) {
             return;
         }
@@ -7110,6 +7115,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if ((bd.flags() & McntDefs.BLK_HAS_COMPARATOR) != 0) {
                 mb.markDynamicAnalogOutput();
             }
+            mb.applyExtraFlags(bd.flags());
             blk = registerBlockInstance(bd.defId(), key, mb);
             if (blk.defaultBlockState().isAir()) {
                 hasAnyMarrowAir = true;
@@ -12915,6 +12921,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.clearEmittedRedstone();
             ad.runtime.clearEmittedComparator();
             ad.publishedContainers.onServerStop();
+            Mc264WorldOps.resetAll();
             ad.warnedNonMarrowRedstoneSet = false;
             ad.warnedNonMarrowComparatorSet = false;
             ad.hadPublishedWorldProbe = false;
@@ -14536,17 +14543,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.runtime.isEntityMirrorActive()) {
                 ad.streamJoinedPlayer(player);
             }
-            rc = ad.runtime.dispatchPlayerDeath(
-                liveEntityId(player.getId()),
-                dim,
-                player.getX(),
-                player.getY(),
-                player.getZ(),
-                damageTypeHash,
-                attacker != null ? liveEntityId(attacker.getId()) : 0L,
-                direct != null ? liveEntityId(direct.getId()) : 0L,
-                flags
-            );
+            Mc264WorldOps.DeathContext prevDeath = Mc264WorldOps.pushDeathContext(player, source);
+            try {
+                rc = ad.runtime.dispatchPlayerDeath(
+                    liveEntityId(player.getId()),
+                    dim,
+                    player.getX(),
+                    player.getY(),
+                    player.getZ(),
+                    damageTypeHash,
+                    attacker != null ? liveEntityId(attacker.getId()) : 0L,
+                    direct != null ? liveEntityId(direct.getId()) : 0L,
+                    flags
+                );
+            } finally {
+                Mc264WorldOps.popDeathContext(prevDeath);
+            }
         }
         if (!keepInv && ((rc | livingRc) & HostAbi.OUT_SUPPRESS_VANILLA_DROPS) != 0) {
             java.util.ArrayDeque<ServerPlayer> q = SUPPRESSED_DEATH_LOOT.get();

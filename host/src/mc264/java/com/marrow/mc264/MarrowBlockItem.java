@@ -40,6 +40,8 @@ public class MarrowBlockItem extends BlockItem {
     private final int continuousUseTicks;
     private final ItemUseAnimation useAnimOverride;
     private final ItemDisplay.BarDef barDef;
+    private volatile int useDurationOverride = -1;
+    private volatile boolean runtimeEnabled = true;
     private long cachedItemHash;
 
     public MarrowBlockItem(int defId, Block block, Item.Properties properties) {
@@ -188,8 +190,42 @@ public class MarrowBlockItem extends BlockItem {
         return Mc264ItemDisplay.isFoil(stack, barDef) || super.isFoil(stack);
     }
 
+    private int effectiveUseTicks() {
+        int ov = this.useDurationOverride;
+        return ov >= 0 ? ov : continuousUseTicks;
+    }
+
+    void setRuntimeProps(int mask, int useTicks, boolean enabled) {
+        if ((mask & com.marrow.hostcore.PlayerOpsCodec.ITEM_RT_USE_DURATION) != 0) {
+            this.useDurationOverride = useTicks < 0 ? -1 : useTicks;
+        }
+        if ((mask & com.marrow.hostcore.PlayerOpsCodec.ITEM_RT_ENABLED) != 0) {
+            this.runtimeEnabled = enabled;
+        }
+    }
+
+    void resetRuntimeProps() {
+        this.useDurationOverride = -1;
+        this.runtimeEnabled = true;
+    }
+
+    @Override
+    public boolean isEnabled(net.minecraft.world.flag.FeatureFlagSet enabledFeatures) {
+        return runtimeEnabled && super.isEnabled(enabledFeatures);
+    }
+
+    @Override
+    public void onCraftedBy(ItemStack stack, Player player) {
+        super.onCraftedBy(stack, player);
+        Mc264WorldOps.onItemCraftedBy(runtime, stack, player, itemHash());
+    }
+
     @Override
     public int getUseDuration(ItemStack stack, LivingEntity entity) {
+        int ov = this.useDurationOverride;
+        if (ov >= 0) {
+            return ov;
+        }
         return continuousUseTicks > 0 ? continuousUseTicks : super.getUseDuration(stack, entity);
     }
 
@@ -200,15 +236,16 @@ public class MarrowBlockItem extends BlockItem {
 
     @Override
     public InteractionResult use(Level level, Player player, InteractionHand hand) {
+        int useTicks = effectiveUseTicks();
         if (runtime == null) {
-            if (continuousUseTicks > 0 && player != null) {
+            if (useTicks > 0 && player != null) {
                 player.startUsingItem(hand);
                 return InteractionResult.CONSUME;
             }
             return super.use(level, player, hand);
         }
         if (level.isClientSide()) {
-            if (continuousUseTicks > 0 && player != null) {
+            if (useTicks > 0 && player != null) {
                 player.startUsingItem(hand);
                 return InteractionResult.CONSUME;
             }
@@ -248,13 +285,13 @@ public class MarrowBlockItem extends BlockItem {
             if (player instanceof ServerPlayer sp) {
                 sp.inventoryMenu.sendAllDataToRemote();
             }
-            if (continuousUseTicks > 0) {
+            if (useTicks > 0) {
                 player.startUsingItem(hand);
                 return InteractionResult.CONSUME;
             }
             return InteractionResult.SUCCESS_SERVER;
         }
-        if (continuousUseTicks > 0) {
+        if (useTicks > 0) {
             player.startUsingItem(hand);
             return InteractionResult.CONSUME;
         }

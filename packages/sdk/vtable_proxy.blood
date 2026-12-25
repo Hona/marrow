@@ -5639,6 +5639,55 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         while i < copied.len() { out[i] = copied[i]; i += 1u64 }
         total
     }
+
+    fn death_event_text(kind: u8, mut out: [u8]) -> i64 {
+        if kind > DEATH_TEXT_MSG_ID {
+            return -2i64
+        }
+        let got: Option<str> = std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+            if !st.world_ops.death_text_active {
+                return .None
+            }
+            if kind == DEATH_TEXT_PLAIN {
+                .Some(st.world_ops.death_text_plain.clone())
+            } else if kind == DEATH_TEXT_JSON {
+                .Some(st.world_ops.death_text_json.clone())
+            } else {
+                .Some(st.world_ops.death_text_msg_id.clone())
+            }
+        })
+        let .Some(text) = got else { return -1i64 }
+        let raw: [u8] = text
+        let total: u64 = if raw.len() > DEATH_TEXT_MAX_BYTES {
+            let end: u64 = DEATH_TEXT_MAX_BYTES
+            while end > 0u64 && (raw[end] & 0xC0u8) == 0x80u8 {
+                end -= 1u64
+            }
+            end
+        } else {
+            raw.len()
+        }
+        let n: u64 = if out.len() < total { out.len() } else { total }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = raw[i]
+            i += 1u64
+        }
+        total.to_i64()
+    }
+
+    fn world_border(dim: i32) -> Option<WorldBorderInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<WorldBorderInfo>>(s, |mut st: SimState| -> Option<WorldBorderInfo> {
+            sim_world_border_locked(st, dim)
+        })
+    }
+
+    fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+            sim_player_item_cooldown_locked(st, player_id, item_hash)
+        })
+    }
+
     fn saved_regions_req(dim: i32) -> u64 {
         std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
@@ -8557,6 +8606,41 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.spawn.jigsaw_additions.push(SimJigsawPoolAddition { pool_id: move p, template_id: move t, weight: weight, projection: projection, group_hash: group_hash, min_per_structure: min_per_structure, max_per_structure: max_per_structure })
             true
+        })
+    }
+    fn spawn_entity_nbt(dim: i32, pos: Vec3d, type_hash: u64, snbt: str) -> ai.EntityId {
+        std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+            sim_spawn_entity_nbt_locked(mut st, dim, pos, type_hash, snbt)
+        })
+    }
+    fn component_intern_snbt(base_meta_id: u32, kind: u8, snbt: str) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim_component_intern_snbt_locked(mut st, base_meta_id, kind, snbt)
+        })
+    }
+    fn player_set_item_cooldown(player_id: u32, item_hash: u64, ticks: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_set_item_cooldown_locked(mut st, player_id, item_hash, ticks)
+        })
+    }
+    fn item_set_runtime_props(item_hash: u64, mask: u8, use_duration_ticks: i32, enabled: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_item_set_runtime_props_locked(mut st, item_hash, mask, use_duration_ticks, enabled)
+        })
+    }
+    fn item_crafted_set_meta(meta_id: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_item_crafted_set_meta_locked(mut st, meta_id)
+        })
+    }
+    fn item_set_default_components(item_hash: u64, mask: u8, max_stack_size: u8, nutrition: i32, saturation: f32, can_always_eat: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_item_set_default_components_locked(mut st, item_hash, mask, max_stack_size, nutrition, saturation, can_always_eat)
+        })
+    }
+    fn block_set_shape_override(block_hash: u64, boxes: [BlockShapeBox]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_block_set_shape_override_locked(mut st, block_hash, boxes)
         })
     }
 

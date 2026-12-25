@@ -327,6 +327,9 @@ pub const EV_FLAG_ITEM_STACK_ON_ME: u32 = 1u32 << 11u32
 /// `EventContext.flags` bit 12: active `HOOK_ITEM_ACTION` fired when a player clicked a carried Marrow item or block item
 /// onto a container slot (`Item.overrideStackedOnOther`).
 pub const EV_FLAG_ITEM_STACK_ON_OTHER: u32 = 1u32 << 12u32
+/// `EventContext.flags` bit 13: `HOOK_ITEM_ACTION` fired from `Item.onCraftedBy` on a Marrow item (server-only).
+/// Call `WorldWrite.item_crafted_set_meta` during this callback to apply an interned component patch in place.
+pub const EV_FLAG_ITEM_CRAFTED: u32 = 1u32 << 13u32
 
 /// Returns the target `ai.EntityId` when `ev` is an entity-interact `HOOK_ITEM_ACTION`
 /// (`(ev.flags & EV_FLAG_ENTITY_INTERACT) != 0`), or `ai.ENTITY_NULL` otherwise.
@@ -2900,6 +2903,17 @@ pub shareable service WorldRead {
     fn player_menu_text(player_id: u32, container_id: i32, kind: u8, mut out: [u8]) -> u32
     /// Writes up to `min(out.len(), slot_count)` `ServerMenuSlot` snapshots (with collision-free per-call `eq_id`) for `player_id`'s menu (`-1` = active `containerMenu`). Returns total `slot_count`. Server-only.
     fn player_menu_slots(player_id: u32, container_id: i32, mut out: [ServerMenuSlot]) -> u32
+    /// Reads UTF-8 text for the active `.PlayerDeath` or `HOOK_LIVING_DEATH` (`TOTEM_CHECK`/`DEATH`) event:
+    /// `DEATH_TEXT_PLAIN` (`0`), `DEATH_TEXT_JSON` (`1`), or `DEATH_TEXT_MSG_ID` (`2`).
+    /// Returns full byte length (capped at `DEATH_TEXT_MAX_BYTES`; empty `out` probes size), `-1` when no
+    /// death event is active, or `-2` on invalid `kind` / client hook. Server-only on live hosts.
+    fn death_event_text(kind: u8, mut out: [u8]) -> i64
+    /// Returns the live `WorldBorderInfo` (center, size, min/max bounds, damage, warning) for `dim`,
+    /// or `.None` when `dim` is unknown. Server-only on live hosts.
+    fn world_border(dim: i32) -> Option<WorldBorderInfo>
+    /// Returns the remaining vanilla `ItemCooldowns` fraction in `0.0..=1.0` (`0.0` when ready) for
+    /// `(player_id, item_hash)`. Server-only on live hosts.
+    fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32
     /// Returns the mirrored vanilla container slot count at `(dim, x, y, z, face)`, or `0` if absent.
     fn port_slot_count(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u32
     /// Returns live vanilla container port metadata (slot count, sided, double-chest canonical pos, generation).
@@ -4319,6 +4333,33 @@ pub shareable service WorldWrite {
     fn player_menu_permute(player_id: u32, container_id: i32, pairs: [u16]) -> i32
     /// Collects, stack-fills, or transfers items between `src_slots` and `dst_slots` of `player_id`'s menu via `Slot.safeInsert`, preserving full `DataComponentPatch`. Returns total items moved (`>= 0`) or `MENU_OP_ERR_*`.
     fn player_menu_move(player_id: u32, container_id: i32, src_slots: [u16], dst_slots: [u16], flags: u32, validate_threshold: u32) -> i32
+    /// Queues spawning an arbitrary summonable `EntityType` (`type_hash = xxh64("ns:path", 0)`) with optional
+    /// bounded SNBT (empty = default spawn + `finalizeSpawn`; max `SNBT_MAX_BYTES`, depth `SNBT_MAX_DEPTH`,
+    /// `SNBT_MAX_NODES`, `SNBT_MAX_PASSENGERS_TOTAL`). Rejects `player`, `command_block_minecart`, and
+    /// `spawner_minecart` (including inside `Passengers`), and assigns fresh UUIDs at `pos`.
+    fn spawn_entity_nbt(dim: i32, pos: Vec3d, type_hash: u64, snbt: str) -> ai.EntityId
+    /// Synchronously parses bounded SNBT (`SNBT_ITEM_CUSTOM_DATA` or `SNBT_ITEM_COMPONENTS`), validates
+    /// container depth and rejects reserved Marrow wrapper keys and command-block/jigsaw/structure-block
+    /// payloads, merges onto `base_meta_id`, and returns the interned `meta_id` (or `META_ID_INVALID`).
+    fn component_intern_snbt(base_meta_id: u32, kind: u8, snbt: str) -> u32
+    /// Sets (`ticks > 0`, max `ITEM_COOLDOWN_MAX_TICKS`) or clears (`ticks <= 0`) a player's vanilla
+    /// `ItemCooldowns` entry (including the client HUD sweep) for `item_hash`.
+    fn player_set_item_cooldown(player_id: u32, item_hash: u64, ticks: i32) -> bool
+    /// Updates runtime `useDuration` (`ITEM_RT_USE_DURATION`: `-1` default, `0` instant, `1..=72000` ticks)
+    /// and/or `Item.isEnabled` (`ITEM_RT_ENABLED`) on a Marrow-registered item. Pass `mask = 0` to reset.
+    /// Automatically restored on server stop.
+    fn item_set_runtime_props(item_hash: u64, mask: u8, use_duration_ticks: i32, enabled: bool) -> bool
+    /// Stages an interned `meta_id` component patch onto the freshly crafted `ItemStack` during
+    /// `HOOK_ITEM_ACTION` with `EV_FLAG_ITEM_CRAFTED`. Returns `false` outside that callback or if invalid.
+    fn item_crafted_set_meta(meta_id: u32) -> bool
+    /// Reversibly overrides default `MAX_STACK_SIZE` (`ITEM_DEFAULT_MAX_STACK`, `1..=99`, rejected on
+    /// damageable items when `> 1`) and/or `FOOD` (`ITEM_DEFAULT_FOOD`, where `saturation` is total
+    /// saturation restored, i.e. `nutrition * modifier * 2.0`) on any registered item. Pass `mask = 0` to
+    /// restore the captured original defaults; all overrides are also restored on server stop.
+    fn item_set_default_components(item_hash: u64, mask: u8, max_stack_size: u8, nutrition: i32, saturation: f32, can_always_eat: bool) -> bool
+    /// Sets (up to `BLOCK_SHAPE_MAX_BOXES` north-oriented boxes, auto-rotated for horizontal `facing`) or
+    /// clears (empty `boxes`) a runtime `VoxelShape` override on a Marrow block. Restored on server stop.
+    fn block_set_shape_override(block_hash: u64, boxes: [BlockShapeBox]) -> bool
     /// Synchronously and atomically inserts (`signed_delta > 0`) or extracts (`signed_delta < 0`) `(item_hash, meta_id)`
     /// on a loaded vanilla container, enforcing `canPlaceItem`, `WorldlyContainer` face rules, item `maxStack`,
     /// optional `slot` (`STORAGE_SLOT_ANY` for any), and `keep_per_slot` on extract. Fails closed on `META_ID_INVALID`
