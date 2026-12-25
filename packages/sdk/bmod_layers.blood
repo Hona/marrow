@@ -7097,6 +7097,22 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         cnt.to_u32()
     }
+    fn block_tool_check_for(item_hash: u64, meta_id: u32, state_id: u32) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || meta_id == META_ID_INVALID { return 0u32 }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        wire.put_u32_le(mut req, 12u64, state_id)
+        bmod_call_u32_or(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_TOOL_CHECK_FOR, req, 0u32)
+    }
+    fn fluid_to_block(fluid_hash: u64) -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || fluid_hash == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, fluid_hash)
+        let out: [u8; 8] = [0u8; 8]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_FLUID_TO_BLOCK, req, mut out)
+        if rc >= 8i32 && wire.get_u32_le(out, 0u64) == 1u32 { .Some(wire.get_u32_le(out, 4u64)) } else { .None }
+    }
     fn potion_id(potion_hash: u64) -> Option<str> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || potion_hash == 0u64 { return .None }
         let req: [u8; 8] = [0u8; 8]
@@ -10446,6 +10462,120 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         let req: [u8; 28] = [0u8; 28]
         if !encode_lectern_set_req(mut req, dim, x, y, z, op, page, player_id) { return false }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_LECTERN_SET, req)
+    }
+    fn synthetic_player_act(req: SyntheticActReq, mut overflow_out: [StackHandle]) -> SyntheticActResult {
+        let inv: SyntheticActResult = SyntheticActResult { status: SYNTH_STATUS_INVALID, main_hand: req.held, overflow_count: 0u32, placed_state_id: 0u32 }
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return SyntheticActResult { status: SYNTH_STATUS_DENIED, main_hand: req.held, overflow_count: 0u32, placed_state_id: 0u32 }
+        }
+        let raw: [u8; 128] = [0u8; 128]
+        if !encode_synthetic_act_req(mut raw, req, overflow_out.len()) { return inv }
+        let resp: [u8; 668] = [0u8; 668]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SYNTHETIC_PLAYER_ACT, raw, mut resp)
+        if rc < 28i32 { return inv }
+        decode_synthetic_act_resp(resp[0u64..rc.to_u64()], mut overflow_out) ?? inv
+    }
+    fn apply_damage_ex(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId, flags: u32, looting_level: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || target.bits == 0u64
+            || !amount.is_finite() || amount < 0.0f32 || (flags & (~DMG_EX_FLAGS_MASK)) != 0u32
+        {
+            return false
+        }
+        let req: [u8; 36] = [0u8; 36]
+        wire.put_u64_le(mut req, 0u64, target.bits)
+        wire.put_u64_le(mut req, 8u64, damage_type)
+        wire.put_u64_le(mut req, 16u64, attacker.bits)
+        wire.put_f32_le(mut req, 24u64, amount)
+        wire.put_u32_le(mut req, 28u64, flags)
+        req[32u64] = if looting_level > DMG_EX_MAX_LOOTING { DMG_EX_MAX_LOOTING } else { looting_level }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_APPLY_DAMAGE_EX, req)
+    }
+    fn player_ender_chest_transfer(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, signed_delta: i64, keep_per_slot: u16, simulate: bool) -> TransferResult {
+        let fail: TransferResult = TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || player_id == 0u32 || signed_delta == 0i64
+            || item_hash == 0u64 || meta_id == META_ID_INVALID
+            || (slot != STORAGE_SLOT_ANY && slot.to_u32() >= ENDER_CHEST_SLOTS)
+        {
+            return fail
+        }
+        let req: [u8; 32] = [0u8; 32]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u16_le(mut req, 4u64, slot)
+        wire.put_u16_le(mut req, 6u64, keep_per_slot)
+        wire.put_u64_le(mut req, 8u64, item_hash)
+        wire.put_u32_le(mut req, 16u64, meta_id)
+        req[20u64] = if simulate { 1u8 } else { 0u8 }
+        wire.put_i64_le(mut req, 24u64, signed_delta)
+        let out: [u8; 17] = [0u8; 17]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_ENDER_CHEST_TRANSFER, req, mut out)
+        if rc < 17i32 { return fail }
+        decode_transfer_result(out) ?? fail
+    }
+    fn block_spawn_after_break(dim: i32, x: i32, y: i32, z: i32, state_id: u32, tool_item_hash: u64, tool_meta_id: u32, drop_xp: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || state_id == 0u32 || tool_meta_id == META_ID_INVALID {
+            return false
+        }
+        let req: [u8; 36] = [0u8; 36]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, state_id)
+        wire.put_u32_le(mut req, 20u64, tool_meta_id)
+        wire.put_u64_le(mut req, 24u64, tool_item_hash)
+        req[32u64] = if drop_xp { 1u8 } else { 0u8 }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_BLOCK_SPAWN_AFTER_BREAK, req)
+    }
+    fn entity_teleport(entity: ai.EntityId, dim: i32, pos: Vec3d, yaw: f32, pitch: f32, flags: u32) -> ai.EntityId {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || entity.bits == 0u64
+            || (flags & (~ENTITY_TP_FLAGS_MASK)) != 0u32
+            || !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite()
+            || !yaw.is_finite() || !pitch.is_finite()
+        {
+            return ai.ENTITY_NULL
+        }
+        let req: [u8; 48] = [0u8; 48]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_i32_le(mut req, 8u64, dim)
+        wire.put_u32_le(mut req, 12u64, flags)
+        wire.put_f64_le(mut req, 16u64, pos.x)
+        wire.put_f64_le(mut req, 24u64, pos.y)
+        wire.put_f64_le(mut req, 32u64, pos.z)
+        wire.put_f32_le(mut req, 40u64, yaw)
+        wire.put_f32_le(mut req, 44u64, pitch)
+        ai.EntityId { bits: bmod_call_u64(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_TELEPORT, req) }
+    }
+    fn fluid_pickup_block(dim: i32, x: i32, y: i32, z: i32, simulate: bool) -> Option<FluidPickupResult> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return .None }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = if simulate { 1u8 } else { 0u8 }
+        let out: [u8; 24] = [0u8; 24]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_FLUID_PICKUP_BLOCK, req, mut out)
+        if rc < 24i32 || wire.get_u32_le(out, 0u64) != 1u32 { return .None }
+        .Some(FluidPickupResult {
+            fluid_hash: wire.get_u64_le(out, 8u64),
+            bucket_item_hash: wire.get_u64_le(out, 16u64),
+            amount_mb: wire.get_u32_le(out, 4u64),
+        })
+    }
+    fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || fluid_hash == 0u64 || (flags & (~FLUID_PLACE_FLAGS_MASK)) != 0u32 {
+            return FLUID_PLACE_FAILED
+        }
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u64_le(mut req, 16u64, fluid_hash)
+        wire.put_u32_le(mut req, 24u64, flags)
+        let out: [u8; 1] = [0u8; 1]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_FLUID_PLACE_BLOCK, req, mut out)
+        if rc < 1i32 || out[0u64] > FLUID_PLACE_EVAPORATED { FLUID_PLACE_FAILED } else { out[0u64] }
     }
 }
 

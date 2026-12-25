@@ -1,0 +1,619 @@
+namespace marrow
+
+// Server automation SDK types, constants, wire codecs, and `SimHost` state:
+//   - `WorldWrite.synthetic_player_act` (bounded fake-player interaction/placement/attack)
+//   - `WorldWrite.apply_damage_ex` (offline player-attributed damage + Looting)
+//   - `WorldWrite.player_ender_chest_transfer` (atomic `MCP1`-preserving Ender Chest transfer)
+//   - `WorldRead.block_tool_check_for` & `WorldWrite.block_spawn_after_break`
+//   - `WorldWrite.entity_teleport` (cross-dimension non-player `TeleportTransition`)
+//   - `WorldRead.fluid_to_block`, `WorldWrite.fluid_pickup_block`, `WorldWrite.fluid_place_block`
+
+/// `SyntheticActReq.kind`: `ServerPlayerGameMode.useItemOn` (or `BlockItem.useOn` with `SYNTH_FLAG_BLOCK_ITEM_ONLY`).
+pub const SYNTH_ACT_USE_ON_BLOCK: u8 = 1u8
+/// `SyntheticActReq.kind`: `ServerPlayerGameMode.useItem` in air.
+pub const SYNTH_ACT_USE_ITEM: u8 = 2u8
+/// `SyntheticActReq.kind`: `Player.interactOn(target, MAIN_HAND, hit_pos)`.
+pub const SYNTH_ACT_INTERACT_ENTITY: u8 = 3u8
+/// `SyntheticActReq.kind`: `Player.attack(target)` with `MAIN_HAND` weapon attribute modifiers.
+pub const SYNTH_ACT_ATTACK_ENTITY: u8 = 4u8
+
+/// `SyntheticActReq.flags` bit 0: on `SYNTH_ACT_USE_ON_BLOCK`, fall back to `useItem` if `useItemOn` did not consume.
+pub const SYNTH_FLAG_FALLBACK_USE_ITEM: u32 = 1u32 << 0u32
+/// `SyntheticActReq.flags` bit 1: on `SYNTH_ACT_USE_ON_BLOCK`, call `BlockItem.useOn` directly after `canBeReplaced`.
+pub const SYNTH_FLAG_BLOCK_ITEM_ONLY: u32 = 1u32 << 1u32
+/// `SyntheticActReq.flags` bit 2: on `SYNTH_ACT_ATTACK_ENTITY`, reset `attackStrengthTicker` to full strength.
+pub const SYNTH_FLAG_FULL_COOLDOWN: u32 = 1u32 << 2u32
+/// `SyntheticActReq.flags` bit 3: perform the action while sneaking (`setShiftKeyDown(true)`).
+pub const SYNTH_FLAG_SNEAKING: u32 = 1u32 << 3u32
+/// `SyntheticActReq.flags` bit 4: construct a `BlockHitResult.miss(...)` for `SYNTH_ACT_USE_ON_BLOCK`.
+pub const SYNTH_FLAG_HIT_MISS: u32 = 1u32 << 4u32
+/// `SyntheticActReq.flags` bit 5: mark `BlockHitResult` `inside = true`.
+pub const SYNTH_FLAG_HIT_INSIDE: u32 = 1u32 << 5u32
+/// Bitmask of all valid `SYNTH_FLAG_*` bits.
+pub const SYNTH_FLAGS_MASK: u32 = 0x3Fu32
+
+/// `SyntheticActResult.status`: action ran and passed without consuming.
+pub const SYNTH_STATUS_PASS: u8 = 0u8
+/// `SyntheticActResult.status`: action succeeded/consumed (or attack executed).
+pub const SYNTH_STATUS_CONSUMED: u8 = 1u8
+/// `SyntheticActResult.status`: denied by bounds, unloaded chunk, world border, spawn protection, `mayInteract`, or operator-only block/item.
+pub const SYNTH_STATUS_DENIED: u8 = 2u8
+/// `SyntheticActResult.status`: target interaction threw a `RuntimeException` (caught safely; `main_hand` preserved).
+pub const SYNTH_STATUS_THREW: u8 = 3u8
+/// `SyntheticActResult.status`: invalid arguments, re-entrant call, or unavailable server.
+pub const SYNTH_STATUS_INVALID: u8 = 4u8
+
+/// Fixed little-endian wire size of `SyntheticActReq` (`128` bytes).
+pub const SYNTH_ACT_REQ_BYTES: u64 = 128u64
+/// Fixed little-endian header size of a `SyntheticActResult` reply (`28` bytes).
+pub const SYNTH_ACT_RESP_HDR_BYTES: u64 = 28u64
+/// Fixed little-endian wire size of one packed `(item_hash, count, meta_id)` stack (`16` bytes).
+pub const SYNTH_STACK_BYTES: u64 = 16u64
+/// Maximum overflow stacks returned from one `WorldWrite.synthetic_player_act` call (`40`).
+pub const SYNTH_MAX_OVERFLOW: u64 = 40u64
+/// Maximum byte length of a `SyntheticActResult` reply (`668` bytes).
+pub const SYNTH_ACT_RESP_MAX_BYTES: u64 = 668u64
+
+/// `WorldWrite.apply_damage_ex` flag bit 0: attribute damage to a cached offline synthetic `ServerPlayer`
+/// when `attacker` is `ai.ENTITY_NULL` so `LAST_DAMAGE_PLAYER`, player-only loot, and XP orbs trigger.
+pub const DMG_EX_AS_PLAYER: u32 = 1u32 << 0u32
+/// Bitmask of all valid `DMG_EX_*` flags.
+pub const DMG_EX_FLAGS_MASK: u32 = DMG_EX_AS_PLAYER
+/// Maximum synthetic `minecraft:looting` level applied by `WorldWrite.apply_damage_ex` (`10`).
+pub const DMG_EX_MAX_LOOTING: u8 = 10u8
+
+/// `WorldWrite.entity_teleport` flag bit 0: preserve the entity's current velocity instead of zeroing it.
+pub const ENTITY_TP_KEEP_VELOCITY: u32 = 1u32 << 0u32
+/// Bitmask of all valid `ENTITY_TP_*` flags.
+pub const ENTITY_TP_FLAGS_MASK: u32 = ENTITY_TP_KEEP_VELOCITY
+
+/// `WorldWrite.fluid_place_block` flag bit 0: allow replacing breakable non-operator blocks even when `!canBeReplaced(fluid)`.
+pub const FLUID_PLACE_FORCE_REPLACE: u32 = 1u32 << 0u32
+/// `WorldWrite.fluid_place_block` flag bit 1: dry-run without mutating the world.
+pub const FLUID_PLACE_SIMULATE: u32 = 1u32 << 1u32
+/// `WorldWrite.fluid_place_block` flag bit 2: drop the replaced block's loot via `destroyBlock(..., true)`.
+pub const FLUID_PLACE_DROP_REPLACED: u32 = 1u32 << 2u32
+/// Bitmask of all valid `FLUID_PLACE_*` flags.
+pub const FLUID_PLACE_FLAGS_MASK: u32 = FLUID_PLACE_FORCE_REPLACE | FLUID_PLACE_SIMULATE | FLUID_PLACE_DROP_REPLACED
+
+/// `WorldWrite.fluid_place_block` return code: placement failed or was denied.
+pub const FLUID_PLACE_FAILED: u8 = 0u8
+/// `WorldWrite.fluid_place_block` return code: placed a fluid source block.
+pub const FLUID_PLACE_PLACED: u8 = 1u8
+/// `WorldWrite.fluid_place_block` return code: inserted fluid into a `LiquidBlockContainer` (for example waterlogging).
+pub const FLUID_PLACE_WATERLOGGED: u8 = 2u8
+/// `WorldWrite.fluid_place_block` return code: water evaporated due to `EnvironmentAttributes.WATER_EVAPORATES`.
+pub const FLUID_PLACE_EVAPORATED: u8 = 3u8
+
+/// Request passed to `WorldWrite.synthetic_player_act`.
+@derive(Copy)
+pub struct SyntheticActReq {
+    /// Action kind (`SYNTH_ACT_*`, `1..=4`).
+    pub kind: u8
+    /// `SYNTH_FLAG_*` bitmask.
+    pub flags: u32
+    /// Target dimension ID.
+    pub dim: i32
+    /// Optional owning player UUID high 64 bits (`0` with `owner_uuid_lo == 0` uses default `[Marrow]`).
+    pub owner_uuid_hi: u64
+    /// Optional owning player UUID low 64 bits.
+    pub owner_uuid_lo: u64
+    /// Synthetic player feet position in world space.
+    pub actor_pos: Vec3d
+    /// Synthetic player yaw in degrees.
+    pub yaw: f32
+    /// Synthetic player pitch in degrees.
+    pub pitch: f32
+    /// Stack placed in the synthetic player's main hand (`stack_handle_empty()` for empty hand).
+    pub held: StackHandle
+    /// Target block X coordinate (for `SYNTH_ACT_USE_ON_BLOCK`).
+    pub hit_x: i32
+    /// Target block Y coordinate (for `SYNTH_ACT_USE_ON_BLOCK`).
+    pub hit_y: i32
+    /// Target block Z coordinate (for `SYNTH_ACT_USE_ON_BLOCK`).
+    pub hit_z: i32
+    /// Clicked block face (`0..=5`, `prim.FACE_*`).
+    pub hit_face: u8
+    /// Exact hit position in world space (for `USE_ON_BLOCK` and `INTERACT_ENTITY`).
+    pub hit_pos: Vec3d
+    /// Target entity (for `SYNTH_ACT_INTERACT_ENTITY` and `SYNTH_ACT_ATTACK_ENTITY`).
+    pub target_entity: ai.EntityId
+}
+
+/// Result returned by `WorldWrite.synthetic_player_act`.
+@derive(Copy, Eq)
+pub struct SyntheticActResult {
+    /// Outcome code (`SYNTH_STATUS_*`).
+    pub status: u8
+    /// Updated main-hand stack after the action (with freshly interned `meta_id` in `aux_val`).
+    pub main_hand: StackHandle
+    /// Number of extra non-empty inventory/offhand/armor stacks written to `overflow_out`.
+    /// Any additional stacks beyond `overflow_out.len()` are dropped at `actor_pos` so nothing is voided.
+    pub overflow_count: u32
+    /// Resulting `Block.getId(state)` at the placed/clicked position on `SYNTH_ACT_USE_ON_BLOCK` (`0` otherwise).
+    pub placed_state_id: u32
+}
+
+/// Result returned by `WorldWrite.fluid_pickup_block`.
+@derive(Copy, Eq)
+pub struct FluidPickupResult {
+    /// Picked-up fluid `xxh64("ns:path", 0)` (`0` for non-fluid `BucketPickup` blocks such as powder snow).
+    pub fluid_hash: u64
+    /// Resulting bucket item `xxh64("ns:path", 0)` (for example `minecraft:water_bucket` or `minecraft:powder_snow_bucket`).
+    pub bucket_item_hash: u64
+    /// Picked-up volume in millibuckets (`1000`).
+    pub amount_mb: u32
+}
+
+/// Returns a default `SyntheticActReq` with zeroed fields and empty hand.
+@budget(max_heap_allocs: 0)
+pub fn synthetic_act_req_empty() -> SyntheticActReq {
+    SyntheticActReq {
+        kind: SYNTH_ACT_USE_ON_BLOCK,
+        flags: 0u32,
+        dim: 0i32,
+        owner_uuid_hi: 0u64,
+        owner_uuid_lo: 0u64,
+        actor_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        held: stack_handle_empty(),
+        hit_x: 0i32,
+        hit_y: 0i32,
+        hit_z: 0i32,
+        hit_face: 1u8,
+        hit_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        target_entity: ai.ENTITY_NULL,
+    }
+}
+
+/// Returns `true` when `req` passes client-side/runtime structural validation.
+@budget(max_heap_allocs: 0)
+pub fn synthetic_act_req_valid(req: SyntheticActReq) -> bool {
+    if req.kind < SYNTH_ACT_USE_ON_BLOCK || req.kind > SYNTH_ACT_ATTACK_ENTITY { return false }
+    if (req.flags & (~SYNTH_FLAGS_MASK)) != 0u32 { return false }
+    if req.hit_face > 5u8 { return false }
+    if !req.actor_pos.x.is_finite() || !req.actor_pos.y.is_finite() || !req.actor_pos.z.is_finite() { return false }
+    if !req.hit_pos.x.is_finite() || !req.hit_pos.y.is_finite() || !req.hit_pos.z.is_finite() { return false }
+    if !req.yaw.is_finite() || !req.pitch.is_finite() { return false }
+    let meta: u32 = (req.held.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if req.held.key.bits != 0u64 && req.held.amount > 0i64 {
+        if meta == META_ID_INVALID || req.held.amount > 99i64 { return false }
+    } else if req.held.amount < 0i64 {
+        return false
+    }
+    if (req.kind == SYNTH_ACT_INTERACT_ENTITY || req.kind == SYNTH_ACT_ATTACK_ENTITY) && req.target_entity.bits == 0u64 {
+        return false
+    }
+    true
+}
+
+/// Encodes `req` and `max_overflow` into a 128-byte little-endian buffer.
+@budget(max_heap_allocs: 0)
+pub fn encode_synthetic_act_req(mut dst: [u8], req: SyntheticActReq, max_overflow: u64) -> bool {
+    if dst.len() < SYNTH_ACT_REQ_BYTES || !synthetic_act_req_valid(req) { return false }
+    let mo: u16 = if max_overflow > SYNTH_MAX_OVERFLOW { SYNTH_MAX_OVERFLOW.to_u16() } else { max_overflow.to_u16() }
+    let has_held: bool = req.held.key.bits != 0u64 && req.held.amount > 0i64
+    let held_hash: u64 = if has_held { req.held.key.bits } else { 0u64 }
+    let held_cnt: u32 = if has_held { req.held.amount.to_u32() } else { 0u32 }
+    let held_meta: u32 = if has_held { (req.held.aux_val & 0xFFFF_FFFFu64).to_u32() } else { 0u32 }
+    dst[0u64] = req.kind
+    dst[1u64] = req.hit_face
+    wire.put_u16_le(mut dst, 2u64, mo)
+    wire.put_u32_le(mut dst, 4u64, req.flags)
+    wire.put_i32_le(mut dst, 8u64, req.dim)
+    wire.put_i32_le(mut dst, 12u64, req.hit_x)
+    wire.put_i32_le(mut dst, 16u64, req.hit_y)
+    wire.put_i32_le(mut dst, 20u64, req.hit_z)
+    wire.put_u64_le(mut dst, 24u64, req.owner_uuid_hi)
+    wire.put_u64_le(mut dst, 32u64, req.owner_uuid_lo)
+    wire.put_f64_le(mut dst, 40u64, req.actor_pos.x)
+    wire.put_f64_le(mut dst, 48u64, req.actor_pos.y)
+    wire.put_f64_le(mut dst, 56u64, req.actor_pos.z)
+    wire.put_f32_le(mut dst, 64u64, req.yaw)
+    wire.put_f32_le(mut dst, 68u64, req.pitch)
+    wire.put_f64_le(mut dst, 72u64, req.hit_pos.x)
+    wire.put_f64_le(mut dst, 80u64, req.hit_pos.y)
+    wire.put_f64_le(mut dst, 88u64, req.hit_pos.z)
+    wire.put_u64_le(mut dst, 96u64, held_hash)
+    wire.put_u32_le(mut dst, 104u64, held_cnt)
+    wire.put_u32_le(mut dst, 108u64, held_meta)
+    wire.put_u64_le(mut dst, 112u64, req.target_entity.bits)
+    wire.put_u64_le(mut dst, 120u64, 0u64)
+    true
+}
+
+/// Decodes a 128-byte little-endian `SyntheticActReq` and its `max_overflow` field.
+@budget(max_heap_allocs: 0)
+pub fn decode_synthetic_act_req(src: [u8]) -> Option<(SyntheticActReq, u16)> {
+    if src.len() < SYNTH_ACT_REQ_BYTES { return .None }
+    if wire.get_u64_le(src, 120u64) != 0u64 { return .None }
+    let mo: u16 = wire.get_u16_le(src, 2u64)
+    if mo.to_u64() > SYNTH_MAX_OVERFLOW { return .None }
+    let hh: u64 = wire.get_u64_le(src, 96u64)
+    let hc: u32 = wire.get_u32_le(src, 104u64)
+    let hm: u32 = wire.get_u32_le(src, 108u64)
+    let held: StackHandle = if hh != 0u64 && hc > 0u32 {
+        StackHandle { key: resource.key_from_bits(hh), amount: hc.to_i64(), aux_val: hm.to_u64() }
+    } else {
+        stack_handle_empty()
+    }
+    let req: SyntheticActReq = SyntheticActReq {
+        kind: src[0u64],
+        flags: wire.get_u32_le(src, 4u64),
+        dim: wire.get_i32_le(src, 8u64),
+        owner_uuid_hi: wire.get_u64_le(src, 24u64),
+        owner_uuid_lo: wire.get_u64_le(src, 32u64),
+        actor_pos: Vec3d {
+            x: wire.get_f64_le(src, 40u64),
+            y: wire.get_f64_le(src, 48u64),
+            z: wire.get_f64_le(src, 56u64),
+        },
+        yaw: wire.get_f32_le(src, 64u64),
+        pitch: wire.get_f32_le(src, 68u64),
+        held: held,
+        hit_x: wire.get_i32_le(src, 12u64),
+        hit_y: wire.get_i32_le(src, 16u64),
+        hit_z: wire.get_i32_le(src, 20u64),
+        hit_face: src[1u64],
+        hit_pos: Vec3d {
+            x: wire.get_f64_le(src, 72u64),
+            y: wire.get_f64_le(src, 80u64),
+            z: wire.get_f64_le(src, 88u64),
+        },
+        target_entity: ai.EntityId { bits: wire.get_u64_le(src, 112u64) },
+    }
+    if !synthetic_act_req_valid(req) { return .None }
+    .Some((req, mo))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_synth_stack(src: [u8], off: u64) -> StackHandle {
+    let h: u64 = wire.get_u64_le(src, off)
+    let c: u32 = wire.get_u32_le(src, off + 8u64)
+    let m: u32 = wire.get_u32_le(src, off + 12u64)
+    if h == 0u64 || c == 0u32 {
+        stack_handle_empty()
+    } else {
+        StackHandle { key: resource.key_from_bits(h), amount: c.to_i64(), aux_val: m.to_u64() }
+    }
+}
+
+/// Decodes a `SyntheticActResult` reply and writes up to `overflow_out.len()` overflow stacks.
+@budget(max_heap_allocs: 0)
+pub fn decode_synthetic_act_resp(src: [u8], mut overflow_out: [StackHandle]) -> Option<SyntheticActResult> {
+    if src.len() < SYNTH_ACT_RESP_HDR_BYTES { return .None }
+    let status: u8 = src[0u64]
+    if status > SYNTH_STATUS_INVALID { return .None }
+    let ov_cnt: u64 = wire.get_u32_le(src, 4u64).to_u64()
+    if ov_cnt > SYNTH_MAX_OVERFLOW || src.len() < SYNTH_ACT_RESP_HDR_BYTES + ov_cnt * SYNTH_STACK_BYTES {
+        return .None
+    }
+    let placed: u32 = wire.get_u32_le(src, 8u64)
+    let main_hand: StackHandle = decode_synth_stack(src, 12u64)
+    let copy_n: u64 = if ov_cnt < overflow_out.len() { ov_cnt } else { overflow_out.len() }
+    let i: u64 = 0u64
+    while i < copy_n {
+        overflow_out[i] = decode_synth_stack(src, SYNTH_ACT_RESP_HDR_BYTES + i * SYNTH_STACK_BYTES)
+        i += 1u64
+    }
+    .Some(SyntheticActResult { status, main_hand, overflow_count: copy_n.to_u32(), placed_state_id: placed })
+}
+
+/// Encodes a `SyntheticActResult` and its `overflow` slice into `dst`, returning bytes written (`0` if too small).
+@budget(max_heap_allocs: 0)
+pub fn encode_synthetic_act_resp(mut dst: [u8], res: SyntheticActResult, overflow: [StackHandle]) -> u64 {
+    let n: u64 = if overflow.len() > SYNTH_MAX_OVERFLOW { SYNTH_MAX_OVERFLOW } else { overflow.len() }
+    let total: u64 = SYNTH_ACT_RESP_HDR_BYTES + n * SYNTH_STACK_BYTES
+    if dst.len() < total { return 0u64 }
+    dst[0u64] = res.status
+    dst[1u64] = 0u8
+    dst[2u64] = 0u8
+    dst[3u64] = 0u8
+    wire.put_u32_le(mut dst, 4u64, n.to_u32())
+    wire.put_u32_le(mut dst, 8u64, res.placed_state_id)
+    let mh_ok: bool = res.main_hand.key.bits != 0u64 && res.main_hand.amount > 0i64
+    wire.put_u64_le(mut dst, 12u64, if mh_ok { res.main_hand.key.bits } else { 0u64 })
+    wire.put_u32_le(mut dst, 20u64, if mh_ok { res.main_hand.amount.to_u32() } else { 0u32 })
+    wire.put_u32_le(mut dst, 24u64, if mh_ok { (res.main_hand.aux_val & 0xFFFF_FFFFu64).to_u32() } else { 0u32 })
+    let i: u64 = 0u64
+    while i < n {
+        let s: StackHandle = overflow[i]
+        let at: u64 = SYNTH_ACT_RESP_HDR_BYTES + i * SYNTH_STACK_BYTES
+        let ok: bool = s.key.bits != 0u64 && s.amount > 0i64
+        wire.put_u64_le(mut dst, at, if ok { s.key.bits } else { 0u64 })
+        wire.put_u32_le(mut dst, at + 8u64, if ok { s.amount.to_u32() } else { 0u32 })
+        wire.put_u32_le(mut dst, at + 12u64, if ok { (s.aux_val & 0xFFFF_FFFFu64).to_u32() } else { 0u32 })
+        i += 1u64
+    }
+    total
+}
+
+/// Recorded `WorldWrite.apply_damage_ex` call in `SimHost`.
+@derive(Copy)
+pub struct SimDamageExCall {
+    /// Target entity.
+    pub target: ai.EntityId
+    /// Damage type hash.
+    pub damage_type: u64
+    /// Damage amount.
+    pub amount: f32
+    /// Attacker entity (or `ai.ENTITY_NULL`).
+    pub attacker: ai.EntityId
+    /// `DMG_EX_*` flags.
+    pub flags: u32
+    /// Clamped looting level (`0..=10`).
+    pub looting_level: u8
+}
+
+/// Recorded `WorldWrite.entity_teleport` call in `SimHost`.
+@derive(Copy)
+pub struct SimEntityTeleportCall {
+    /// Teleported entity.
+    pub entity: ai.EntityId
+    /// Destination dimension ID.
+    pub dim: i32
+    /// Destination position.
+    pub pos: Vec3d
+    /// Destination yaw.
+    pub yaw: f32
+    /// Destination pitch.
+    pub pitch: f32
+    /// `ENTITY_TP_*` flags.
+    pub flags: u32
+}
+
+/// Recorded `WorldWrite.block_spawn_after_break` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimSpawnAfterBreakCall {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Broken `state_id`.
+    pub state_id: u32
+    /// Tool item hash.
+    pub tool_item_hash: u64
+    /// Tool meta ID.
+    pub tool_meta_id: u32
+    /// Whether XP drops were requested.
+    pub drop_xp: bool
+}
+
+/// Deterministic `SimHost` state for PR 2 server automation opcodes.
+pub struct SimAutomationState {
+    /// Recorded `synthetic_player_act` requests.
+    pub synth_calls: Vec<SyntheticActReq>
+    /// Optional programmed next reply for `synthetic_player_act` (consumed once when set).
+    pub next_synth_reply: Option<SyntheticActResult>
+    /// Optional programmed overflow stacks paired with `next_synth_reply`.
+    pub next_synth_overflow: Vec<StackHandle>
+    /// Recorded `apply_damage_ex` calls.
+    pub damage_ex_calls: Vec<SimDamageExCall>
+    /// Recorded `entity_teleport` calls.
+    pub teleport_calls: Vec<SimEntityTeleportCall>
+    /// Recorded `block_spawn_after_break` calls.
+    pub spawn_after_break_calls: Vec<SimSpawnAfterBreakCall>
+    /// Programmed `fluid_hash -> state_id` table for `WorldRead.fluid_to_block` and fluid ops.
+    pub fluid_blocks: Vec<(u64, u32)>
+    /// Programmed `fluid_hash -> bucket_item_hash` table for `WorldWrite.fluid_pickup_block`.
+    pub fluid_buckets: Vec<(u64, u64)>
+    /// Programmed `(item_hash, state_id) -> TOOL_CHECK_*` overrides for `WorldRead.block_tool_check_for`.
+    pub tool_checks: Vec<(u64, u32, u32)>
+}
+
+/// Returns an empty `SimAutomationState`.
+pub fn sim_automation_state_new() -> SimAutomationState {
+    SimAutomationState {
+        synth_calls: Vec.new<SyntheticActReq>(),
+        next_synth_reply: .None,
+        next_synth_overflow: Vec.new<StackHandle>(),
+        damage_ex_calls: Vec.new<SimDamageExCall>(),
+        teleport_calls: Vec.new<SimEntityTeleportCall>(),
+        spawn_after_break_calls: Vec.new<SimSpawnAfterBreakCall>(),
+        fluid_blocks: Vec.new<(u64, u32)>(),
+        fluid_buckets: Vec.new<(u64, u64)>(),
+        tool_checks: Vec.new<(u64, u32, u32)>(),
+    }
+}
+
+/// Programs a `fluid_hash -> (state_id, bucket_item_hash)` mapping in `SimHost`.
+pub fn sim_set_fluid_block(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    fluid_hash: u64,
+    state_id: u32,
+    bucket_item_hash: u64,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.automation.fluid_blocks.push((fluid_hash, state_id))
+        st.automation.fluid_buckets.push((fluid_hash, bucket_item_hash))
+    })
+}
+
+/// Programs a `(item_hash, state_id) -> mask` result for `WorldRead.block_tool_check_for` in `SimHost`.
+pub fn sim_set_tool_check_for(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    item_hash: u64,
+    state_id: u32,
+    mask: u32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.automation.tool_checks.push((item_hash, state_id, mask))
+    })
+}
+
+/// Programs the next `WorldWrite.synthetic_player_act` reply in `SimHost`.
+pub fn sim_set_next_synth_reply(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    reply: SyntheticActResult,
+    overflow: [StackHandle],
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.automation.next_synth_reply = .Some(reply)
+        st.automation.next_synth_overflow.clear()
+        let i: u64 = 0u64
+        while i < overflow.len() && i < SYNTH_MAX_OVERFLOW {
+            st.automation.next_synth_overflow.push(overflow[i])
+            i += 1u64
+        }
+    })
+}
+
+/// Executes `WorldWrite.player_ender_chest_transfer` against `SimState.player_ops.ender_chests`.
+pub fn sim_player_ender_chest_transfer_locked(
+    mut st: SimState,
+    player_id: u32,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    signed_delta: i64,
+    keep_per_slot: u16,
+    simulate: bool,
+) -> TransferResult {
+    let fail: TransferResult = TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    if player_id == 0u32 || signed_delta == 0i64 || item_hash == 0u64 || meta_id == META_ID_INVALID {
+        return fail
+    }
+    if slot != STORAGE_SLOT_ANY && slot.to_u32() >= ENDER_CHEST_SLOTS {
+        return fail
+    }
+    let ec_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.player_ops.ender_chests.len() {
+        if st.player_ops.ender_chests[i].player_id == player_id {
+            ec_idx = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(ei) = ec_idx else { return fail }
+    while st.player_ops.ender_chests[ei].slots.len() < ENDER_CHEST_SLOTS.to_u64() {
+        let cs: ContainerSlot = container_slot_empty()
+        cs.slot = st.player_ops.ender_chests[ei].slots.len().to_u16()
+        st.player_ops.ender_chests[ei].slots.push(cs)
+    }
+    let start_s: u64 = if slot == STORAGE_SLOT_ANY { 0u64 } else { slot.to_u64() }
+    let end_s: u64 = if slot == STORAGE_SLOT_ANY { ENDER_CHEST_SLOTS.to_u64() } else { slot.to_u64() + 1u64 }
+    let moved: i64 = 0i64
+    if signed_delta > 0i64 {
+        let want: i64 = signed_delta
+        // Pass 1: merge into matching stacks (max 64 in SimHost).
+        let k: u64 = start_s
+        while k < end_s && want > 0i64 {
+            let cs: ContainerSlot = st.player_ops.ender_chests[ei].slots[k]
+            if cs.count > 0u32 && cs.item_hash == item_hash && cs.meta_id == meta_id && cs.count < 64u32 {
+                let room: i64 = (64u32 - cs.count).to_i64()
+                let put: i64 = if want < room { want } else { room }
+                if !simulate {
+                    st.player_ops.ender_chests[ei].slots[k].count = cs.count + put.to_u32()
+                }
+                moved += put
+                want -= put
+            }
+            k += 1u64
+        }
+        // Pass 2: fill empty slots.
+        k = start_s
+        while k < end_s && want > 0i64 {
+            let cs: ContainerSlot = st.player_ops.ender_chests[ei].slots[k]
+            if cs.count == 0u32 || cs.item_hash == 0u64 {
+                let put: i64 = if want < 64i64 { want } else { 64i64 }
+                if !simulate {
+                    let ns: ContainerSlot = container_slot_empty()
+                    ns.slot = k.to_u16()
+                    ns.item_hash = item_hash
+                    ns.meta_id = meta_id
+                    ns.count = put.to_u32()
+                    st.player_ops.ender_chests[ei].slots[k] = ns
+                }
+                moved += put
+                want -= put
+            }
+            k += 1u64
+        }
+    } else {
+        let want: i64 = if signed_delta == std.i64.MIN { std.i64.MAX } else { -signed_delta }
+        let keep: i64 = keep_per_slot.to_i64()
+        let k: u64 = start_s
+        while k < end_s && want > 0i64 {
+            let cs: ContainerSlot = st.player_ops.ender_chests[ei].slots[k]
+            if cs.count > 0u32 && cs.item_hash == item_hash && cs.meta_id == meta_id {
+                let avail: i64 = cs.count.to_i64() - keep
+                if avail > 0i64 {
+                    let take: i64 = if want < avail { want } else { avail }
+                    if !simulate {
+                        let left: u32 = cs.count - take.to_u32()
+                        if left == 0u32 {
+                            let ns: ContainerSlot = container_slot_empty()
+                            ns.slot = k.to_u16()
+                            st.player_ops.ender_chests[ei].slots[k] = ns
+                        } else {
+                            st.player_ops.ender_chests[ei].slots[k].count = left
+                        }
+                    }
+                    moved -= take
+                    want -= take
+                }
+            }
+            k += 1u64
+        }
+    }
+    if !simulate && moved != 0i64 {
+        st.player_ops.ender_chests[ei].revision += 1u64
+    }
+    TransferResult { moved, remaining: signed_delta - moved, simulated: simulate }
+}
+
+/// Evaluates `WorldRead.block_tool_check_for` against `SimAutomationState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_tool_check_for_locked(st: SimAutomationState, item_hash: u64, meta_id: u32, state_id: u32) -> u32 {
+    if meta_id == META_ID_INVALID { return 0u32 }
+    let i: u64 = st.tool_checks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (ih, sid, mask): (u64, u32, u32) = st.tool_checks[i]
+        if ih == item_hash && sid == state_id { return mask }
+    }
+    TOOL_CHECK_KNOWN | TOOL_CHECK_CAN_HARVEST
+}
+
+/// Evaluates `WorldRead.fluid_to_block` against `SimAutomationState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_fluid_to_block_locked(st: SimAutomationState, fluid_hash: u64) -> Option<u32> {
+    if fluid_hash == 0u64 { return .None }
+    let i: u64 = st.fluid_blocks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (fh, sid): (u64, u32) = st.fluid_blocks[i]
+        if fh == fluid_hash && sid != 0u32 { return .Some(sid) }
+    }
+    .None
+}
+
+/// Evaluates `WorldWrite.synthetic_player_act` against `SimAutomationState`.
+pub fn sim_synthetic_player_act_locked(
+    mut st: SimAutomationState,
+    req: SyntheticActReq,
+    mut overflow_out: [StackHandle],
+) -> SyntheticActResult {
+    if !synthetic_act_req_valid(req) {
+        return SyntheticActResult { status: SYNTH_STATUS_INVALID, main_hand: req.held, overflow_count: 0u32, placed_state_id: 0u32 }
+    }
+    st.synth_calls.push(req)
+    if st.next_synth_reply is .Some(rep) {
+        st.next_synth_reply = .None
+        let n: u64 = if st.next_synth_overflow.len() < overflow_out.len() { st.next_synth_overflow.len() } else { overflow_out.len() }
+        let i: u64 = 0u64
+        while i < n {
+            overflow_out[i] = st.next_synth_overflow[i]
+            i += 1u64
+        }
+        st.next_synth_overflow.clear()
+        return SyntheticActResult { status: rep.status, main_hand: rep.main_hand, overflow_count: n.to_u32(), placed_state_id: rep.placed_state_id }
+    }
+    SyntheticActResult { status: SYNTH_STATUS_PASS, main_hand: req.held, overflow_count: 0u32, placed_state_id: 0u32 }
+}

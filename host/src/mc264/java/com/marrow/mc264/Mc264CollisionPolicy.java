@@ -150,7 +150,7 @@ public final class Mc264CollisionPolicy {
             case HostCallCodec.HC_SET_BLOCK_COLLISION_POLICY -> hcSetBlockCollisionPolicy(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_SET_BLOCK_BLAST_RESISTANCE -> hcSetBlockBlastResistance(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_POLICY_CLEAR_SLOT -> hcClearSlot(ad, in, inLen, out, outCap);
-            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+            default -> Mc264FakePlayer.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
 

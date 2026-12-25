@@ -1,0 +1,458 @@
+namespace runtime
+
+// Runtime bridge for Pillar O PR 2 server automation opcodes (`HostCallCodec` 134..142):
+//   - `WorldRead.block_tool_check_for` (`HC_BLOCK_TOOL_CHECK_FOR = 134`, read-only, Common)
+//   - `WorldRead.fluid_to_block` (`HC_FLUID_TO_BLOCK = 135`, read-only, Common)
+//   - `WorldWrite.synthetic_player_act` (`HC_SYNTHETIC_PLAYER_ACT = 136`, mutating, Server)
+//   - `WorldWrite.apply_damage_ex` (`HC_APPLY_DAMAGE_EX = 137`, mutating, Server)
+//   - `WorldWrite.player_ender_chest_transfer` (`HC_PLAYER_ENDER_CHEST_TRANSFER = 138`, mutating, Server)
+//   - `WorldWrite.block_spawn_after_break` (`HC_BLOCK_SPAWN_AFTER_BREAK = 139`, mutating, Server)
+//   - `WorldWrite.entity_teleport` (`HC_ENTITY_TELEPORT = 140`, mutating, Server)
+//   - `WorldWrite.fluid_pickup_block` (`HC_FLUID_PICKUP_BLOCK = 141`, mutating, Server)
+//   - `WorldWrite.fluid_place_block` (`HC_FLUID_PLACE_BLOCK = 142`, mutating, Server)
+
+/// Host sync opcode: arbitrary-stack `TOOL_CHECK_*` query.
+pub const HC_BLOCK_TOOL_CHECK_FOR: u32 = 134u32
+/// Host sync opcode: `fluid_hash -> Block.getId(createLegacyBlock())`.
+pub const HC_FLUID_TO_BLOCK: u32 = 135u32
+/// Host sync opcode: bounded synthetic/fake-player server action.
+pub const HC_SYNTHETIC_PLAYER_ACT: u32 = 136u32
+/// Host sync opcode: damage with optional offline synthetic-player credit and Looting.
+pub const HC_APPLY_DAMAGE_EX: u32 = 137u32
+/// Host sync opcode: atomic server-side player Ender Chest transfer.
+pub const HC_PLAYER_ENDER_CHEST_TRANSFER: u32 = 138u32
+/// Host sync opcode: `BlockStateBase.spawnAfterBreak` (XP / infested-block spawns).
+pub const HC_BLOCK_SPAWN_AFTER_BREAK: u32 = 139u32
+/// Host sync opcode: cross-dimension non-player `Entity.teleport(TeleportTransition)`.
+pub const HC_ENTITY_TELEPORT: u32 = 140u32
+/// Host sync opcode: in-world `BucketPickup.pickupBlock`.
+pub const HC_FLUID_PICKUP_BLOCK: u32 = 141u32
+/// Host sync opcode: in-world `LiquidBlockContainer` / `Fluid.createLegacyBlock` placement.
+pub const HC_FLUID_PLACE_BLOCK: u32 = 142u32
+
+/// Returns `true` when `op` is a PR 2 `WorldRead` automation opcode.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_wr_automation_op(op: u32) -> bool {
+    op == marrow.OP_WR_BLOCK_TOOL_CHECK_FOR || op == marrow.OP_WR_FLUID_TO_BLOCK
+}
+
+/// Returns `true` when `op` is a PR 2 `WorldWrite` automation opcode.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_ww_automation_op(op: u32) -> bool {
+    op >= marrow.OP_WW_SYNTHETIC_PLAYER_ACT && op <= marrow.OP_WW_FLUID_PLACE_BLOCK
+}
+
+priv fn rtw_block_tool_check_for(b: HostBridge, item_hash: u64, meta_id: u32, state_id: u32) -> u32 needs { sys.SysC } {
+    if meta_id == marrow.META_ID_INVALID { return 0u32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        return marrow.sim_block_tool_check_for_locked(b.sim.automation, item_hash, meta_id, state_id)
+    }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, meta_id)
+    wire.put_u32_le(mut req, 12u64, state_id)
+    let out: [u8; 4] = [0u8; 4]
+    let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_TOOL_CHECK_FOR, req, mut out)
+    if rc == 4i32 { wire.get_u32_le(out, 0u64) } else { 0u32 }
+}
+
+priv fn rtw_fluid_to_block(b: HostBridge, fluid_hash: u64) -> Option<u32> needs { sys.SysC } {
+    if fluid_hash == 0u64 { return .None }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return .None }
+        return marrow.sim_fluid_to_block_locked(b.sim.automation, fluid_hash)
+    }
+    let req: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut req, 0u64, fluid_hash)
+    let out: [u8; 8] = [0u8; 8]
+    let rc: i32 = rt_host_sync_call_read(b, HC_FLUID_TO_BLOCK, req, mut out)
+    if rc == 8i32 && wire.get_u32_le(out, 0u64) == 1u32 {
+        .Some(wire.get_u32_le(out, 4u64))
+    } else {
+        .None
+    }
+}
+
+priv fn rtw_synthetic_player_act(
+    mut b: HostBridge,
+    req: marrow.SyntheticActReq,
+    mut overflow_out: [marrow.StackHandle],
+) -> marrow.SyntheticActResult needs { sys.SysC } {
+    let inv: marrow.SyntheticActResult = marrow.SyntheticActResult {
+        status: marrow.SYNTH_STATUS_INVALID, main_hand: req.held, overflow_count: 0u32, placed_state_id: 0u32,
+    }
+    let raw: [u8; 128] = [0u8; 128]
+    if !marrow.encode_synthetic_act_req(mut raw, req, overflow_out.len()) { return inv }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return inv }
+        return marrow.sim_synthetic_player_act_locked(mut b.sim.automation, req, mut overflow_out)
+    }
+    if !rt_host_sync_mut_allowed(b) { return inv }
+    let resp: [u8; 668] = [0u8; 668]
+    let rc: i32 = rt_host_sync_call_mut(b, HC_SYNTHETIC_PLAYER_ACT, raw, mut resp)
+    if rc < 28i32 { return inv }
+    marrow.decode_synthetic_act_resp(resp[0u64..rc.to_u64()], mut overflow_out) ?? inv
+}
+
+priv fn rtw_apply_damage_ex(
+    mut b: HostBridge,
+    target: ai.EntityId,
+    damage_type: u64,
+    amount: f32,
+    attacker: ai.EntityId,
+    flags: u32,
+    looting_level: u8,
+) -> bool needs { sys.SysC } {
+    if target.bits == 0u64 || !amount.is_finite() || amount < 0.0f32 || (flags & (~marrow.DMG_EX_FLAGS_MASK)) != 0u32 {
+        return false
+    }
+    let loot: u8 = if looting_level > marrow.DMG_EX_MAX_LOOTING { marrow.DMG_EX_MAX_LOOTING } else { looting_level }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        b.sim.automation.damage_ex_calls.push(marrow.SimDamageExCall { target, damage_type, amount, attacker, flags, looting_level: loot })
+        return true
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 36] = [0u8; 36]
+    wire.put_u64_le(mut req, 0u64, target.bits)
+    wire.put_u64_le(mut req, 8u64, damage_type)
+    wire.put_u64_le(mut req, 16u64, attacker.bits)
+    wire.put_f32_le(mut req, 24u64, amount)
+    wire.put_u32_le(mut req, 28u64, flags)
+    req[32u64] = loot
+    let out: [u8; 1] = [0u8; 1]
+    rt_host_sync_call_mut(b, HC_APPLY_DAMAGE_EX, req, mut out) == 1i32 && out[0u64] == 1u8
+}
+
+priv fn rtw_player_ender_chest_transfer(
+    mut b: HostBridge,
+    player_id: u32,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    signed_delta: i64,
+    keep_per_slot: u16,
+    simulate: bool,
+) -> marrow.TransferResult needs { sys.SysC } {
+    let fail: marrow.TransferResult = marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    if player_id == 0u32 || signed_delta == 0i64 || item_hash == 0u64 || meta_id == marrow.META_ID_INVALID {
+        return fail
+    }
+    if slot != marrow.STORAGE_SLOT_ANY && slot.to_u32() >= marrow.ENDER_CHEST_SLOTS {
+        return fail
+    }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return fail }
+        return marrow.sim_player_ender_chest_transfer_locked(mut b.sim, player_id, slot, item_hash, meta_id, signed_delta, keep_per_slot, simulate)
+    }
+    if !rt_host_sync_mut_allowed(b) { return fail }
+    let req: [u8; 32] = [0u8; 32]
+    wire.put_u32_le(mut req, 0u64, player_id)
+    wire.put_u16_le(mut req, 4u64, slot)
+    wire.put_u16_le(mut req, 6u64, keep_per_slot)
+    wire.put_u64_le(mut req, 8u64, item_hash)
+    wire.put_u32_le(mut req, 16u64, meta_id)
+    req[20u64] = if simulate { 1u8 } else { 0u8 }
+    wire.put_i64_le(mut req, 24u64, signed_delta)
+    let out: [u8; 8] = [0u8; 8]
+    if rt_host_sync_call_mut(b, HC_PLAYER_ENDER_CHEST_TRANSFER, req, mut out) != 8i32 { return fail }
+    let moved: i64 = wire.get_i64_le(out, 0u64)
+    marrow.TransferResult { moved, remaining: signed_delta - moved, simulated: simulate }
+}
+
+priv fn rtw_block_spawn_after_break(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    tool_item_hash: u64,
+    tool_meta_id: u32,
+    drop_xp: bool,
+) -> bool needs { sys.SysC } {
+    if state_id == 0u32 || tool_meta_id == marrow.META_ID_INVALID { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        b.sim.automation.spawn_after_break_calls.push(marrow.SimSpawnAfterBreakCall {
+            dim, x, y, z, state_id, tool_item_hash, tool_meta_id, drop_xp,
+        })
+        return true
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 36] = [0u8; 36]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u32_le(mut req, 16u64, state_id)
+    wire.put_u32_le(mut req, 20u64, tool_meta_id)
+    wire.put_u64_le(mut req, 24u64, tool_item_hash)
+    req[32u64] = if drop_xp { 1u8 } else { 0u8 }
+    let out: [u8; 1] = [0u8; 1]
+    rt_host_sync_call_mut(b, HC_BLOCK_SPAWN_AFTER_BREAK, req, mut out) == 1i32 && out[0u64] == 1u8
+}
+
+priv fn rtw_entity_teleport(
+    mut b: HostBridge,
+    entity: ai.EntityId,
+    dim: i32,
+    pos: marrow.Vec3d,
+    yaw: f32,
+    pitch: f32,
+    flags: u32,
+) -> ai.EntityId needs { sys.SysC } {
+    if entity.bits == 0u64 || (flags & (~marrow.ENTITY_TP_FLAGS_MASK)) != 0u32
+        || !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite()
+        || !yaw.is_finite() || !pitch.is_finite()
+    {
+        return ai.ENTITY_NULL
+    }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return ai.ENTITY_NULL }
+        b.sim.automation.teleport_calls.push(marrow.SimEntityTeleportCall { entity, dim, pos, yaw, pitch, flags })
+        return entity
+    }
+    if !rt_host_sync_mut_allowed(b) { return ai.ENTITY_NULL }
+    let req: [u8; 48] = [0u8; 48]
+    wire.put_u64_le(mut req, 0u64, entity.bits)
+    wire.put_i32_le(mut req, 8u64, dim)
+    wire.put_u32_le(mut req, 12u64, flags)
+    wire.put_f64_le(mut req, 16u64, pos.x)
+    wire.put_f64_le(mut req, 24u64, pos.y)
+    wire.put_f64_le(mut req, 32u64, pos.z)
+    wire.put_f32_le(mut req, 40u64, yaw)
+    wire.put_f32_le(mut req, 44u64, pitch)
+    let out: [u8; 8] = [0u8; 8]
+    if rt_host_sync_call_mut(b, HC_ENTITY_TELEPORT, req, mut out) != 8i32 { return ai.ENTITY_NULL }
+    ai.EntityId { bits: wire.get_u64_le(out, 0u64) }
+}
+
+priv fn rtw_fluid_pickup_block(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    simulate: bool,
+) -> Option<marrow.FluidPickupResult> needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 { return .None }
+    if !rt_host_sync_mut_allowed(b) { return .None }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    req[16u64] = if simulate { 1u8 } else { 0u8 }
+    let out: [u8; 24] = [0u8; 24]
+    if rt_host_sync_call_mut(b, HC_FLUID_PICKUP_BLOCK, req, mut out) != 24i32 { return .None }
+    if wire.get_u32_le(out, 0u64) != 1u32 { return .None }
+    .Some(marrow.FluidPickupResult {
+        fluid_hash: wire.get_u64_le(out, 8u64),
+        bucket_item_hash: wire.get_u64_le(out, 16u64),
+        amount_mb: wire.get_u32_le(out, 4u64),
+    })
+}
+
+priv fn rtw_fluid_place_block(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    fluid_hash: u64,
+    flags: u32,
+) -> u8 needs { sys.SysC } {
+    if fluid_hash == 0u64 || (flags & (~marrow.FLUID_PLACE_FLAGS_MASK)) != 0u32 {
+        return marrow.FLUID_PLACE_FAILED
+    }
+    if b.host_sync_call_fn == 0u64 { return marrow.FLUID_PLACE_FAILED }
+    if !rt_host_sync_mut_allowed(b) { return marrow.FLUID_PLACE_FAILED }
+    let req: [u8; 28] = [0u8; 28]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u64_le(mut req, 16u64, fluid_hash)
+    wire.put_u32_le(mut req, 24u64, flags)
+    let out: [u8; 1] = [0u8; 1]
+    if rt_host_sync_call_mut(b, HC_FLUID_PLACE_BLOCK, req, mut out) != 1i32 { return marrow.FLUID_PLACE_FAILED }
+    let st: u8 = out[0u64]
+    if st > marrow.FLUID_PLACE_EVAPORATED { marrow.FLUID_PLACE_FAILED } else { st }
+}
+
+/// Raw-pointer dispatcher for `OP_WR_BLOCK_TOOL_CHECK_FOR` and `OP_WR_FLUID_TO_BLOCK`.
+pub fn rt_dispatch_wr_automation_raw(
+    bh: u64,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if op == marrow.OP_WR_BLOCK_TOOL_CHECK_FOR {
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 16u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let mask: u32 = rtw_block_tool_check_for(
+            b_sl[0u64], wire.get_u64_le(req, 0u64), wire.get_u32_le(req, 8u64), wire.get_u32_le(req, 12u64))
+        return bp_reply_u32(out_ptr, out_cap, mask)
+    }
+    // OP_WR_FLUID_TO_BLOCK
+    if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if in_len != 8u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let req: [u8; 8] = [0u8; 8]
+    sys.SysC.msys_mem_copy(in_ptr, mut req)
+    let out: [u8; 8] = [0u8; 8]
+    if rtw_fluid_to_block(b_sl[0u64], wire.get_u64_le(req, 0u64)) is .Some(sid) {
+        wire.put_u32_le(mut out, 0u64, 1u32)
+        wire.put_u32_le(mut out, 4u64, sid)
+    }
+    sys.SysC.msys_mem_write(out_ptr, out)
+    8i32
+}
+
+/// Raw-pointer dispatcher for PR 2 `WorldWrite` automation opcodes.
+pub fn rt_dispatch_ww_automation_raw(
+    bh: u64,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_WW_SYNTHETIC_PLAYER_ACT {
+        if out_cap < 28u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 128u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let raw: [u8; 128] = [0u8; 128]
+        sys.SysC.msys_mem_copy(in_ptr, mut raw)
+        let .Some((req, mo)) = marrow.decode_synthetic_act_req(raw) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let max_fit: u64 = (out_cap.to_u64() - 28u64) / marrow.SYNTH_STACK_BYTES
+        let cap_mo: u64 = if mo.to_u64() < max_fit { mo.to_u64() } else { max_fit }
+        let ov: [marrow.StackHandle; 40] = [marrow.stack_handle_empty(); 40]
+        let res: marrow.SyntheticActResult = rtw_synthetic_player_act(mut b_sl[0u64], req, mut ov[0u64..cap_mo])
+        let resp: [u8; 668] = [0u8; 668]
+        let wn: u64 = marrow.encode_synthetic_act_resp(mut resp, res, ov[0u64..res.overflow_count.to_u64()])
+        if wn == 0u64 || wn > out_cap.to_u64() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        sys.SysC.msys_mem_write(out_ptr, resp[0u64..wn])
+        return wn.to_i32()
+    }
+    if op == marrow.OP_WW_APPLY_DAMAGE_EX {
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 36u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 36] = [0u8; 36]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let ok: bool = rtw_apply_damage_ex(
+            mut b_sl[0u64],
+            ai.EntityId { bits: wire.get_u64_le(req, 0u64) },
+            wire.get_u64_le(req, 8u64),
+            wire.get_f32_le(req, 24u64),
+            ai.EntityId { bits: wire.get_u64_le(req, 16u64) },
+            wire.get_u32_le(req, 28u64),
+            req[32u64],
+        )
+        return bp_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_PLAYER_ENDER_CHEST_TRANSFER {
+        if out_cap < 17u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 32u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 32] = [0u8; 32]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let res: marrow.TransferResult = rtw_player_ender_chest_transfer(
+            mut b_sl[0u64],
+            wire.get_u32_le(req, 0u64),
+            wire.get_u16_le(req, 4u64),
+            wire.get_u64_le(req, 8u64),
+            wire.get_u32_le(req, 16u64),
+            wire.get_i64_le(req, 24u64),
+            wire.get_u16_le(req, 6u64),
+            req[20u64] != 0u8,
+        )
+        let out: [u8; 17] = [0u8; 17]
+        let _ = marrow.encode_transfer_result(mut out, res)
+        sys.SysC.msys_mem_write(out_ptr, out)
+        return 17i32
+    }
+    if op == marrow.OP_WW_BLOCK_SPAWN_AFTER_BREAK {
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 36u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 36] = [0u8; 36]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let ok: bool = rtw_block_spawn_after_break(
+            mut b_sl[0u64],
+            wire.get_i32_le(req, 0u64), wire.get_i32_le(req, 4u64),
+            wire.get_i32_le(req, 8u64), wire.get_i32_le(req, 12u64),
+            wire.get_u32_le(req, 16u64), wire.get_u64_le(req, 24u64),
+            wire.get_u32_le(req, 20u64), req[32u64] != 0u8,
+        )
+        return bp_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_ENTITY_TELEPORT {
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 48u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 48] = [0u8; 48]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let eid: ai.EntityId = rtw_entity_teleport(
+            mut b_sl[0u64],
+            ai.EntityId { bits: wire.get_u64_le(req, 0u64) },
+            wire.get_i32_le(req, 8u64),
+            marrow.Vec3d { x: wire.get_f64_le(req, 16u64), y: wire.get_f64_le(req, 24u64), z: wire.get_f64_le(req, 32u64) },
+            wire.get_f32_le(req, 40u64),
+            wire.get_f32_le(req, 44u64),
+            wire.get_u32_le(req, 12u64),
+        )
+        let out: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut out, 0u64, eid.bits)
+        sys.SysC.msys_mem_write(out_ptr, out)
+        return 8i32
+    }
+    if op == marrow.OP_WW_FLUID_PICKUP_BLOCK {
+        if out_cap < 24u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 20u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 20] = [0u8; 20]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let out: [u8; 24] = [0u8; 24]
+        if rtw_fluid_pickup_block(
+            mut b_sl[0u64],
+            wire.get_i32_le(req, 0u64), wire.get_i32_le(req, 4u64),
+            wire.get_i32_le(req, 8u64), wire.get_i32_le(req, 12u64),
+            req[16u64] != 0u8,
+        ) is .Some(r) {
+            wire.put_u32_le(mut out, 0u64, 1u32)
+            wire.put_u32_le(mut out, 4u64, r.amount_mb)
+            wire.put_u64_le(mut out, 8u64, r.fluid_hash)
+            wire.put_u64_le(mut out, 16u64, r.bucket_item_hash)
+        }
+        sys.SysC.msys_mem_write(out_ptr, out)
+        return 24i32
+    }
+    // OP_WW_FLUID_PLACE_BLOCK
+    if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if in_len != 28u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let req: [u8; 28] = [0u8; 28]
+    sys.SysC.msys_mem_copy(in_ptr, mut req)
+    let st: u8 = rtw_fluid_place_block(
+        mut b_sl[0u64],
+        wire.get_i32_le(req, 0u64), wire.get_i32_le(req, 4u64),
+        wire.get_i32_le(req, 8u64), wire.get_i32_le(req, 12u64),
+        wire.get_u64_le(req, 16u64), wire.get_u32_le(req, 24u64),
+    )
+    let out: [u8; 1] = [st]
+    sys.SysC.msys_mem_write(out_ptr, out)
+    1i32
+}

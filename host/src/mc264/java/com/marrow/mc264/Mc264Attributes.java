@@ -638,9 +638,27 @@ public final class Mc264Attributes {
     }
 
     /** {@code EnchantedCountIncreaseFunction.run} redirectInvoke on {@code EnchantmentHelper.getEnchantmentLevel}. */
+    private static final ThreadLocal<int[]> TEMP_LOOTING_FLOOR = ThreadLocal.withInitial(() -> new int[1]);
+
+    static int pushTempLootingFloor(int level) {
+        int[] box = TEMP_LOOTING_FLOOR.get();
+        int prev = box[0];
+        box[0] = Math.max(prev, level);
+        return prev;
+    }
+
+    static void restoreTempLootingFloor(int prev) {
+        TEMP_LOOTING_FLOOR.get()[0] = prev;
+    }
+
     public static int getLootingEnchantmentLevel(Holder<Enchantment> ench, LivingEntity attacker) {
         int base = EnchantmentHelper.getEnchantmentLevel(ench, attacker);
-        if (activeTraitCount == 0 || ench == null || !ench.is(Enchantments.LOOTING)) {
+        if (ench == null || !ench.is(Enchantments.LOOTING)) {
+            return base;
+        }
+        int floor = TEMP_LOOTING_FLOOR.get()[0];
+        if (floor > base) base = floor;
+        if (activeTraitCount == 0) {
             return base;
         }
         MergedTraits t = traitsOf(attacker);

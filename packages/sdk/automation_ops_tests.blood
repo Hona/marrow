@@ -1,0 +1,81 @@
+namespace marrow
+
+test "automation_ops_codecs_and_simhost" {
+    let bucket_h: u64 = std.hash.xxh64("minecraft:bucket", 0u64)
+    let milk_h: u64 = std.hash.xxh64("minecraft:milk_bucket", 0u64)
+    let water_h: u64 = std.hash.xxh64("minecraft:water", 0u64)
+    let wbucket_h: u64 = std.hash.xxh64("minecraft:water_bucket", 0u64)
+
+    let req: SyntheticActReq = synthetic_act_req_empty()
+    req.kind = SYNTH_ACT_INTERACT_ENTITY
+    req.flags = SYNTH_FLAG_SNEAKING
+    req.actor_pos = Vec3d { x: 1.5f64, y: 64.0f64, z: -2.5f64 }
+    req.yaw = 90.0f32
+    req.pitch = 15.0f32
+    req.held = StackHandle { key: resource.key_from_bits(bucket_h), amount: 16i64, aux_val: 0u64 }
+    req.target_entity = ai.EntityId { bits: 42u64 }
+    let rbuf: [u8; 128] = [0u8; 128]
+    assert encode_synthetic_act_req(mut rbuf, req, 4u64)
+    let .Some((dec, mo)) = decode_synthetic_act_req(rbuf) else { assert false; return }
+    assert mo == 4u16 && dec.kind == SYNTH_ACT_INTERACT_ENTITY && dec.flags == SYNTH_FLAG_SNEAKING
+    assert dec.held.key.bits == bucket_h && dec.held.amount == 16i64 && dec.target_entity.bits == 42u64
+    rbuf[120u64] = 1u8
+    assert decode_synthetic_act_req(rbuf) is .None
+
+    let milk: StackHandle = StackHandle { key: resource.key_from_bits(milk_h), amount: 1i64, aux_val: 7u64 }
+    let res_in: SyntheticActResult = SyntheticActResult {
+        status: SYNTH_STATUS_CONSUMED,
+        main_hand: StackHandle { key: resource.key_from_bits(bucket_h), amount: 15i64, aux_val: 0u64 },
+        overflow_count: 1u32,
+        placed_state_id: 0u32,
+    }
+    let obuf: [u8; 64] = [0u8; 64]
+    let wn: u64 = encode_synthetic_act_resp(mut obuf, res_in, [milk])
+    assert wn == 44u64
+    let ov_out: [StackHandle; 4] = [stack_handle_empty(); 4]
+    let .Some(res_out) = decode_synthetic_act_resp(obuf[0u64..wn], mut ov_out) else { assert false; return }
+    assert res_out == res_in && ov_out[0u64] == milk
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let empty_ec: [ContainerSlot; 0] = []
+    assert sim_set_player_ender_chest(s, 7u32, empty_ec) == 1u64
+    sim_set_fluid_block(s, water_h, 80u32, wbucket_h)
+    sim_set_tool_check_for(s, bucket_h, 10u32, TOOL_CHECK_KNOWN | TOOL_CHECK_NEEDS_TOOL)
+    sim_set_next_synth_reply(s, res_in, [milk])
+
+    provide { SimHost(s) } {
+        let ov: [StackHandle; 2] = [stack_handle_empty(); 2]
+        let got: SyntheticActResult = WorldWrite.synthetic_player_act(req, mut ov)
+        assert got.status == SYNTH_STATUS_CONSUMED && got.overflow_count == 1u32 && ov[0u64].key.bits == milk_h
+        // Default next reply is PASS preserving held.
+        let got2: SyntheticActResult = WorldWrite.synthetic_player_act(req, mut ov)
+        assert got2.status == SYNTH_STATUS_PASS && got2.main_hand.amount == 16i64
+
+        // Ender chest transfer (simulate + commit + keep_per_slot + fail-closed).
+        let sim_ins: TransferResult = WorldWrite.player_ender_chest_transfer(7u32, STORAGE_SLOT_ANY, bucket_h, 3u32, 10i64, 0u16, true)
+        assert sim_ins.moved == 10i64 && WorldRead.player_ender_chest_revision(7u32) == 1u64
+        let ins: TransferResult = WorldWrite.player_ender_chest_transfer(7u32, STORAGE_SLOT_ANY, bucket_h, 3u32, 10i64, 0u16, false)
+        assert ins.moved == 10i64 && WorldRead.player_ender_chest_revision(7u32) == 2u64
+        let ext: TransferResult = WorldWrite.player_ender_chest_transfer(7u32, 0u16, bucket_h, 3u32, -10i64, 4u16, false)
+        assert ext.moved == -6i64 && ext.remaining == -4i64 && WorldRead.player_ender_chest_revision(7u32) == 3u64
+        assert WorldWrite.player_ender_chest_transfer(7u32, 27u16, bucket_h, 3u32, 1i64, 0u16, false).moved == 0i64
+        assert WorldWrite.player_ender_chest_transfer(7u32, 0u16, bucket_h, META_ID_INVALID, 1i64, 0u16, false).moved == 0i64
+
+        // Tool check + spawnAfterBreak + apply_damage_ex + entity_teleport + fluid ops.
+        assert WorldRead.block_tool_check_for(bucket_h, 0u32, 10u32) == (TOOL_CHECK_KNOWN | TOOL_CHECK_NEEDS_TOOL)
+        assert WorldRead.block_tool_check_for(bucket_h, META_ID_INVALID, 10u32) == 0u32
+        assert WorldWrite.block_spawn_after_break(0i32, 1i32, 64i32, 2i32, 10u32, bucket_h, 0u32, true)
+        assert !WorldWrite.block_spawn_after_break(0i32, 1i32, 64i32, 2i32, 10u32, bucket_h, META_ID_INVALID, true)
+        assert WorldWrite.apply_damage_ex(ai.EntityId { bits: 9u64 }, 0u64, 5.0f32, ai.ENTITY_NULL, DMG_EX_AS_PLAYER, 3u8)
+        assert !WorldWrite.apply_damage_ex(ai.EntityId { bits: 9u64 }, 0u64, -1.0f32, ai.ENTITY_NULL, 0u32, 0u8)
+        assert WorldWrite.entity_teleport(ai.EntityId { bits: 9u64 }, -1i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.0f32, 0.0f32, 0u32).bits == 9u64
+        assert WorldWrite.entity_teleport(ai.ENTITY_NULL, -1i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.0f32, 0.0f32, 0u32).bits == 0u64
+        assert WorldRead.fluid_to_block(water_h) == .Some(80u32)
+        assert WorldRead.fluid_to_block(0u64) is .None
+        assert WorldWrite.fluid_place_block(0i32, 2i32, 64i32, 2i32, water_h, 0u32) == FLUID_PLACE_PLACED
+        assert WorldWrite.fluid_pickup_block(0i32, 2i32, 64i32, 2i32, true) == .Some(FluidPickupResult { fluid_hash: water_h, bucket_item_hash: wbucket_h, amount_mb: 1000u32 })
+        assert WorldWrite.fluid_pickup_block(0i32, 2i32, 64i32, 2i32, false) == .Some(FluidPickupResult { fluid_hash: water_h, bucket_item_hash: wbucket_h, amount_mb: 1000u32 })
+        assert WorldWrite.fluid_pickup_block(0i32, 2i32, 64i32, 2i32, false) is .None
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

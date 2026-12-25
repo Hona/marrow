@@ -6038,6 +6038,20 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_potion_list(b_sl[0u64], offset, mut out)
     }
+    fn block_tool_check_for(item_hash: u64, meta_id: u32, state_id: u32) -> u32 {
+        if h == 0u64 { return 0u32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_tool_check_for(b_sl[0u64], item_hash, meta_id, state_id)
+    }
+    fn fluid_to_block(fluid_hash: u64) -> Option<u32> {
+        if h == 0u64 { return .None }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_fluid_to_block(b_sl[0u64], fluid_hash)
+    }
     fn potion_id(potion_hash: u64) -> Option<str> {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -7882,6 +7896,57 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_lectern_set(mut b_sl[0u64], dim, x, y, z, op, page, player_id)
+    }
+    fn synthetic_player_act(req: marrow.SyntheticActReq, mut overflow_out: [marrow.StackHandle]) -> marrow.SyntheticActResult {
+        if h == 0u64 {
+            return marrow.SyntheticActResult { status: marrow.SYNTH_STATUS_INVALID, main_hand: req.held, overflow_count: 0u32, placed_state_id: 0u32 }
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_synthetic_player_act(mut b_sl[0u64], req, mut overflow_out)
+    }
+    fn apply_damage_ex(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId, flags: u32, looting_level: u8) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_apply_damage_ex(mut b_sl[0u64], target, damage_type, amount, attacker, flags, looting_level)
+    }
+    fn player_ender_chest_transfer(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, signed_delta: i64, keep_per_slot: u16, simulate: bool) -> marrow.TransferResult {
+        if h == 0u64 { return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate } }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_ender_chest_transfer(mut b_sl[0u64], player_id, slot, item_hash, meta_id, signed_delta, keep_per_slot, simulate)
+    }
+    fn block_spawn_after_break(dim: i32, x: i32, y: i32, z: i32, state_id: u32, tool_item_hash: u64, tool_meta_id: u32, drop_xp: bool) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_spawn_after_break(mut b_sl[0u64], dim, x, y, z, state_id, tool_item_hash, tool_meta_id, drop_xp)
+    }
+    fn entity_teleport(entity: ai.EntityId, dim: i32, pos: marrow.Vec3d, yaw: f32, pitch: f32, flags: u32) -> ai.EntityId {
+        if h == 0u64 { return ai.ENTITY_NULL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_teleport(mut b_sl[0u64], entity, dim, pos, yaw, pitch, flags)
+    }
+    fn fluid_pickup_block(dim: i32, x: i32, y: i32, z: i32, simulate: bool) -> Option<marrow.FluidPickupResult> {
+        if h == 0u64 { return .None }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_fluid_pickup_block(mut b_sl[0u64], dim, x, y, z, simulate)
+    }
+    fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {
+        if h == 0u64 { return marrow.FLUID_PLACE_FAILED }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_fluid_place_block(mut b_sl[0u64], dim, x, y, z, fluid_hash, flags)
     }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)
