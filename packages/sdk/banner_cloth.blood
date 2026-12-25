@@ -1,0 +1,261 @@
+namespace marrow
+
+// Client-only, per-frame cloth shaping for placed vanilla banners
+// (`Gpu.banner_cloth_set`, `OP_GPU_BANNER_CLOTH_SET`).
+//
+// Each shaped banner replaces the stiff 20 x 40 x 1 `BannerFlagModel` box with an
+// 8-row by 4-column subdivided cloth while keeping vanilla pole/bar geometry,
+// texture coordinates, pattern layers, dye colors, lighting, Looks, and break
+// overlays. Items and shields (`BannerRenderer.submitSpecial`) stay untouched.
+
+/// Number of vertical cloth rows in a shaped banner (`8`, topmost row first).
+pub const BANNER_CLOTH_ROWS: u32 = 8u32
+/// Number of horizontal cloth columns in a shaped banner (`4`).
+pub const BANNER_CLOTH_COLS: u32 = 4u32
+/// Number of `f32` controls per row edge (`[right, up, out, twist, curl]`).
+pub const BANNER_CLOTH_FLOATS_PER_ROW: u32 = 5u32
+/// Total `f32` elements in `BannerCloth.rows` (`8 * 5 = 40`).
+pub const BANNER_CLOTH_ROW_FLOATS: u64 = 40u64
+/// Maximum distinct placed banners shaped in a single frame.
+pub const BANNER_CLOTH_MAX_PER_FRAME: u32 = 256u32
+/// Maximum allowed absolute value for every element of `BannerCloth.rows` (`4.0`).
+pub const BANNER_CLOTH_MAX_ABS: f32 = 4.0f32
+
+/// Exact little-endian wire size of one encoded `BannerCloth` entry (`12 + 40 * 4 = 172` bytes).
+pub const BANNER_CLOTH_ENTRY_WIRE_BYTES: u64 = 172u64
+/// Exact little-endian header size for `OP_GPU_BANNER_CLOTH_SET` (`count: u32`, `4` bytes).
+pub const BANNER_CLOTH_REQ_HDR_WIRE_BYTES: u64 = 4u64
+/// Maximum entries packed into one stack-buffered `BmodGpuLayer.banner_cloth_set` vtable call (`12`).
+pub const BANNER_CLOTH_REQ_CHUNK: u32 = 12u32
+
+/// The shape of one placed banner's cloth for the current frame.
+@repr(C)
+@derive(Copy, Eq)
+pub struct BannerCloth {
+    /// Placed banner block X coordinate.
+    pub x: i32
+    /// Placed banner block Y coordinate.
+    pub y: i32
+    /// Placed banner block Z coordinate.
+    pub z: i32
+    /// `[right, up, out, twist, curl]` for the lower edge of each of 8 rows, topmost row first.
+    /// `right`, `up`, and `out` give how far the middle of that edge moved from where it hangs
+    /// still, in blocks, seen from the front of the banner. `twist` is rotation around the
+    /// vertical axis in radians (right-handed around `+Y`). `curl` is how far both ends of the
+    /// edge bend forward past its middle, in blocks. All zero hangs straight down.
+    pub rows: [f32; 40]
+}
+
+/// One placed banner's active per-frame cloth shape inside `SimBannerClothTable`.
+@derive(Eq)
+pub struct SimBannerClothEntry {
+    /// Validated cloth shape for `(cloth.x, cloth.y, cloth.z)`.
+    pub cloth: BannerCloth
+    /// Mod slot that last wrote this entry during the current frame.
+    pub owner_slot: u32
+    /// `true` when this entry has not yet been flushed to the host this frame.
+    pub dirty: bool
+}
+
+/// Bounded per-frame banner cloth table shared by `SimHost` and the live runtime.
+/// Starts empty with zero heap allocations and retains its buffer across `clear()` calls.
+pub struct SimBannerClothTable {
+    /// Active placed-banner entries for the current frame (at most `BANNER_CLOTH_MAX_PER_FRAME`).
+    pub entries: Vec<SimBannerClothEntry>
+}
+
+/// Returns a `BannerCloth` at `(x, y, z)` with all row controls set to `0.0` (hangs straight down).
+@budget(max_heap_allocs: 0)
+pub fn banner_cloth_zero(x: i32, y: i32, z: i32) -> BannerCloth {
+    BannerCloth {
+        x: x,
+        y: y,
+        z: z,
+        rows: [0.0f32; 40],
+    }
+}
+
+/// Returns `true` when `v` is finite and within `[-BANNER_CLOTH_MAX_ABS, BANNER_CLOTH_MAX_ABS]`.
+@budget(max_heap_allocs: 0)
+pub fn banner_cloth_value_valid(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= -BANNER_CLOTH_MAX_ABS && v <= BANNER_CLOTH_MAX_ABS
+}
+
+/// Returns `true` when all 40 floats in `b.rows` are finite and within `+-BANNER_CLOTH_MAX_ABS`.
+@budget(max_heap_allocs: 0)
+pub fn banner_cloth_valid(b: BannerCloth) -> bool {
+    let i: u64 = 0u64
+    while i < BANNER_CLOTH_ROW_FLOATS {
+        if !banner_cloth_value_valid(b.rows[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Encodes one 172-byte little-endian `BannerCloth` entry into `out[off..off + 172]`.
+/// Rejects short buffers and entries with non-finite or out-of-range (`> +-4.0`) values.
+@budget(max_heap_allocs: 0)
+pub fn encode_banner_cloth_entry(mut out: [u8], off: u64, b: BannerCloth) -> bool {
+    if out.len() < BANNER_CLOTH_ENTRY_WIRE_BYTES
+        || off > out.len() - BANNER_CLOTH_ENTRY_WIRE_BYTES
+        || !banner_cloth_valid(b)
+    {
+        return false
+    }
+    wire.put_i32_le(mut out, off, b.x)
+    wire.put_i32_le(mut out, off + 4u64, b.y)
+    wire.put_i32_le(mut out, off + 8u64, b.z)
+    let i: u64 = 0u64
+    while i < BANNER_CLOTH_ROW_FLOATS {
+        wire.put_f32_le(mut out, off + 12u64 + i * 4u64, b.rows[i])
+        i += 1u64
+    }
+    true
+}
+
+/// Decodes one 172-byte little-endian `BannerCloth` entry from `src[off..off + 172]`.
+/// Returns `.None` for short buffers or entries with non-finite or out-of-range (`> +-4.0`) values.
+@budget(max_heap_allocs: 0)
+pub fn decode_banner_cloth_entry(src: [u8], off: u64) -> Option<BannerCloth> {
+    if src.len() < BANNER_CLOTH_ENTRY_WIRE_BYTES || off > src.len() - BANNER_CLOTH_ENTRY_WIRE_BYTES {
+        return .None
+    }
+    let rows: [f32; 40] = [0.0f32; 40]
+    let i: u64 = 0u64
+    while i < BANNER_CLOTH_ROW_FLOATS {
+        let v: f32 = wire.get_f32_le(src, off + 12u64 + i * 4u64)
+        if !banner_cloth_value_valid(v) {
+            return .None
+        }
+        rows[i] = v
+        i += 1u64
+    }
+    .Some(BannerCloth {
+        x: wire.get_i32_le(src, off),
+        y: wire.get_i32_le(src, off + 4u64),
+        z: wire.get_i32_le(src, off + 8u64),
+        rows: rows,
+    })
+}
+
+/// Creates an empty `SimBannerClothTable` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn sim_banner_cloth_table_new() -> SimBannerClothTable {
+    SimBannerClothTable {
+        entries: Vec.new<SimBannerClothEntry>(),
+    }
+}
+
+/// Clears all per-frame banner cloth entries while keeping reserved capacity.
+@budget(max_heap_allocs: 0)
+pub fn sim_banner_cloth_table_clear(mut t: SimBannerClothTable) {
+    if !t.entries.is_empty() {
+        t.entries.clear()
+    }
+}
+
+/// Returns the number of distinct placed banners currently stored in `t`.
+@budget(max_heap_allocs: 0)
+pub fn sim_banner_cloth_table_len(t: SimBannerClothTable) -> u32 {
+    t.entries.len().to_u32()
+}
+
+/// Inserts or overwrites the cloth shape for `(cloth.x, cloth.y, cloth.z)` in `t`.
+///
+/// Later writes win on the same `(x, y, z)`, including all-zero shapes (which hold the
+/// banner straight down) and overwrites when the table is already at `BANNER_CLOTH_MAX_PER_FRAME`.
+/// Returns `false` when `cloth` is invalid or when adding a new distinct position would exceed
+/// `BANNER_CLOTH_MAX_PER_FRAME` (`256`).
+pub fn sim_banner_cloth_table_set(mut t: SimBannerClothTable, cloth: BannerCloth, owner_slot: u32) -> bool {
+    if !banner_cloth_valid(cloth) {
+        return false
+    }
+    let n: u64 = t.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if t.entries[i].cloth.x == cloth.x
+            && t.entries[i].cloth.y == cloth.y
+            && t.entries[i].cloth.z == cloth.z
+        {
+            t.entries[i].cloth = cloth
+            t.entries[i].owner_slot = owner_slot
+            t.entries[i].dirty = true
+            return true
+        }
+        i += 1u64
+    }
+    if n >= BANNER_CLOTH_MAX_PER_FRAME.to_u64() {
+        return false
+    }
+    t.entries.push(SimBannerClothEntry {
+        cloth: cloth,
+        owner_slot: owner_slot,
+        dirty: true,
+    })
+    true
+}
+
+/// Removes all entries in `t` currently owned by `owner_slot`, returning how many were removed.
+@budget(max_heap_allocs: 0)
+pub fn sim_banner_cloth_table_remove_slot(mut t: SimBannerClothTable, owner_slot: u32) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].owner_slot == owner_slot {
+            let _: Option<SimBannerClothEntry> = try {
+                .Some(t.entries.swap_remove(i)?)
+            } catch {
+                NotFound { .. } => .None
+            }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Returns the `BannerCloth` stored for `(x, y, z)` in `t`, or `.None` if unset.
+@budget(max_heap_allocs: 0)
+pub fn sim_banner_cloth_table_get(t: SimBannerClothTable, x: i32, y: i32, z: i32) -> Option<BannerCloth> {
+    let n: u64 = t.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if t.entries[i].cloth.x == x
+            && t.entries[i].cloth.y == y
+            && t.entries[i].cloth.z == z
+        {
+            return .Some(t.entries[i].cloth)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the `BannerCloth` recorded in `SimHost` for `(x, y, z)` this frame, or `.None`.
+pub fn sim_banner_cloth(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<BannerCloth> {
+    std.sync.Shared.with_mutex<SimState, Option<BannerCloth>>(s, |mut st: SimState| -> Option<BannerCloth> {
+        sim_banner_cloth_table_get(st.banner_cloths, x, y, z)
+    })
+}
+
+/// Returns the number of distinct placed banners shaped in `SimHost` this frame.
+pub fn sim_banner_cloth_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        sim_banner_cloth_table_len(st.banner_cloths)
+    })
+}
+
+/// Clears all per-frame banner cloth shapes recorded in `SimHost`.
+pub fn sim_clear_banner_cloths(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_banner_cloth_table_clear(mut st.banner_cloths)
+    })
+}

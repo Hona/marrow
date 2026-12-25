@@ -1,0 +1,228 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn bc_t_roundtrip_zero_alloc(b: BannerCloth) -> Option<BannerCloth> {
+    let buf: [u8; 172] = [0u8; 172]
+    if !encode_banner_cloth_entry(mut buf, 0u64, b) {
+        return .None
+    }
+    decode_banner_cloth_entry(buf, 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_t_empty_lookup_zero_alloc(t: SimBannerClothTable) -> bool {
+    sim_banner_cloth_table_get(t, 0i32, 64i32, 0i32).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_t_clear_zero_alloc(mut t: SimBannerClothTable) {
+    sim_banner_cloth_table_clear(mut t)
+}
+
+test "banner_cloth codec roundtrip and strict +-4.0 validation are zero-alloc" {
+    assert BANNER_CLOTH_ROWS == 8u32
+    assert BANNER_CLOTH_COLS == 4u32
+    assert BANNER_CLOTH_FLOATS_PER_ROW == 5u32
+    assert BANNER_CLOTH_ROW_FLOATS == 40u64
+    assert BANNER_CLOTH_MAX_PER_FRAME == 256u32
+    assert BANNER_CLOTH_MAX_ABS == 4.0f32
+    assert BANNER_CLOTH_ENTRY_WIRE_BYTES == 172u64
+
+    let c: BannerCloth = banner_cloth_zero(-123456i32, -64i32, 789012i32)
+    c.rows[0u64] = -4.0f32
+    c.rows[1u64] = 4.0f32
+    c.rows[2u64] = 1.25f32
+    c.rows[3u64] = -0.5f32
+    c.rows[4u64] = 0.75f32
+    c.rows[39u64] = -0.125f32
+    let .Some(dec) = bc_t_roundtrip_zero_alloc(c) else { assert false; return }
+    assert dec == c
+
+    // Non-finite and out-of-range values are rejected (never clamped).
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let pos_inf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let neg_inf: f32 = std.f32.from_bits(0xFF80_0000u32)
+    let bad_vals: [f32; 5] = [nan, pos_inf, neg_inf, 4.0001f32, -4.0001f32]
+    let bi: u64 = 0u64
+    while bi < 5u64 {
+        let bad: BannerCloth = banner_cloth_zero(0i32, 0i32, 0i32)
+        bad.rows[bi * 7u64] = bad_vals[bi]
+        assert !banner_cloth_valid(bad)
+        assert bc_t_roundtrip_zero_alloc(bad).is_none()
+        bi += 1u64
+    }
+
+    // Offset and short-buffer bounds.
+    let short_buf: [u8; 171] = [0u8; 171]
+    assert !encode_banner_cloth_entry(mut short_buf, 0u64, c)
+    assert decode_banner_cloth_entry(short_buf, 0u64).is_none()
+    let raw: [u8; 176] = [0u8; 176]
+    assert !encode_banner_cloth_entry(mut raw, 5u64, c)
+    assert encode_banner_cloth_entry(mut raw, 4u64, c)
+    assert decode_banner_cloth_entry(raw, 5u64).is_none()
+    assert decode_banner_cloth_entry(raw, 4u64).is_some()
+    // Corrupt last float to 4.5 on the wire.
+    wire.put_f32_le(mut raw, 4u64 + 12u64 + 39u64 * 4u64, 4.5f32)
+    assert decode_banner_cloth_entry(raw, 4u64).is_none()
+    // Corrupt last float to NaN on the wire.
+    wire.put_u32_le(mut raw, 4u64 + 12u64 + 39u64 * 4u64, 0x7FC0_0000u32)
+    assert decode_banner_cloth_entry(raw, 4u64).is_none()
+}
+
+test "SimHost banner_cloth_set skips invalid, overwrites same pos, caps at 256, and clears on frame advance" {
+    let empty_t: SimBannerClothTable = sim_banner_cloth_table_new()
+    assert bc_t_empty_lookup_zero_alloc(empty_t)
+    bc_t_clear_zero_alloc(mut empty_t)
+    assert sim_banner_cloth_table_len(empty_t) == 0u32
+
+    let sh = sim_new()
+    defer sim_close(move sh)
+
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let b0: BannerCloth = banner_cloth_zero(0i32, 0i32, 0i32)
+    b0.rows[2u64] = 0.5f32
+    let bad_nan: BannerCloth = banner_cloth_zero(1i32, 64i32, 0i32)
+    bad_nan.rows[17u64] = nan
+    let bad_big: BannerCloth = banner_cloth_zero(2i32, 64i32, 0i32)
+    bad_big.rows[39u64] = -4.01f32
+    let b1: BannerCloth = banner_cloth_zero(3i32, 64i32, -5i32)
+    // All-zero is valid and stored (holds cloth straight down instead of vanilla sway).
+    let b0_zero: BannerCloth = banner_cloth_zero(0i32, 0i32, 0i32)
+
+    provide { SimHost(sh) } {
+        let empty: [BannerCloth; 0] = []
+        assert Gpu.banner_cloth_set(empty) == 0u32
+        assert Gpu.banner_cloth_set([b0, bad_nan, bad_big, b1]) == 2u32
+    }
+    assert sim_banner_cloth_count(sh) == 2u32
+    let .Some(got0) = sim_banner_cloth(sh, 0i32, 0i32, 0i32) else { assert false; return }
+    assert got0.rows[2u64] == 0.5f32
+    assert sim_banner_cloth(sh, 1i32, 64i32, 0i32).is_none()
+    assert sim_banner_cloth(sh, 2i32, 64i32, 0i32).is_none()
+    assert sim_banner_cloth(sh, 3i32, 64i32, -5i32).is_some()
+
+    // Later mod overwrites the same (x, y, z), including with all-zero.
+    provide { SimHost(sh) } {
+        assert Gpu.banner_cloth_set([b0_zero]) == 1u32
+    }
+    assert sim_banner_cloth_count(sh) == 2u32
+    let .Some(got0_after) = sim_banner_cloth(sh, 0i32, 0i32, 0i32) else { assert false; return }
+    assert got0_after.rows[2u64] == 0.0f32
+
+    // Fill to 256 distinct banners; 257th distinct is skipped, overwrite of existing still wins.
+    let fill: Vec<BannerCloth> = Vec.with_capacity<BannerCloth>(260u64)
+    let i: i32 = 100i32
+    while i < 360i32 {
+        let item: BannerCloth = banner_cloth_zero(i, 70i32, 0i32)
+        item.rows[0u64] = 0.25f32
+        fill.push(item)
+        i += 1i32
+    }
+    provide { SimHost(sh) } {
+        assert Gpu.banner_cloth_set(fill.view_of()) == 254u32
+        let b0_win: BannerCloth = banner_cloth_zero(0i32, 0i32, 0i32)
+        b0_win.rows[2u64] = 2.0f32
+        assert Gpu.banner_cloth_set([b0_win, banner_cloth_zero(999i32, 70i32, 0i32)]) == 1u32
+    }
+    assert sim_banner_cloth_count(sh) == BANNER_CLOTH_MAX_PER_FRAME
+    let .Some(got_win) = sim_banner_cloth(sh, 0i32, 0i32, 0i32) else { assert false; return }
+    assert got_win.rows[2u64] == 2.0f32
+    assert sim_banner_cloth(sh, 999i32, 70i32, 0i32).is_none()
+
+    // Frame advance clears table.
+    sim_advance_frame(sh)
+    assert sim_banner_cloth_count(sh) == 0u32
+    assert sim_banner_cloth(sh, 0i32, 0i32, 0i32).is_none()
+
+    // Dedicated-server / missing SVC_BIT_GPU returns 0.
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (std.u64.MAX ^ abi_vtable.SVC_BIT_GPU)
+    })
+    provide { SimHost(sh) } {
+        assert Gpu.banner_cloth_set([b0]) == 0u32
+    }
+    assert sim_banner_cloth_count(sh) == 0u32
+
+    // Re-enable and verify explicit sim_clear_banner_cloths.
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_GPU
+    })
+    provide { SimHost(sh) } {
+        assert Gpu.banner_cloth_set([b0]) == 1u32
+    }
+    sim_clear_banner_cloths(sh)
+    assert sim_banner_cloth_count(sh) == 0u32
+}
+
+priv layer BcMockInvoker(deny: bool): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_GPU || op != OP_GPU_BANNER_CLOTH_SET {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        if deny {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if in_bytes.len() < BANNER_CLOTH_REQ_HDR_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let count: u32 = wire.get_u32_le(in_bytes, 0u64)
+        if count > BANNER_CLOTH_REQ_CHUNK
+            || in_bytes.len() != BANNER_CLOTH_REQ_HDR_WIRE_BYTES + count.to_u64() * BANNER_CLOTH_ENTRY_WIRE_BYTES
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok_n: u32 = 0u32
+        let i: u32 = 0u32
+        while i < count {
+            let off: u64 = BANNER_CLOTH_REQ_HDR_WIRE_BYTES + i.to_u64() * BANNER_CLOTH_ENTRY_WIRE_BYTES
+            if decode_banner_cloth_entry(in_bytes, off).is_some() {
+                ok_n += 1u32
+            }
+            i += 1u32
+        }
+        if out.len() < 4u64 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        wire.put_u32_le(mut out, 0u64, ok_n)
+        4i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_t_bmod_layer_zero_alloc() -> bool {
+    let ok: bool = true
+    let granted: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let denied: VtableCallCtx = mock_ctx(0u64)
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let list: [BannerCloth; 15] = [banner_cloth_zero(0i32, 64i32, 0i32); 15]
+    let i: u64 = 0u64
+    while i < 15u64 {
+        list[i].x = i.to_i32()
+        list[i].rows[2u64] = 0.25f32
+        i += 1u64
+    }
+    // 2 invalid entries inside a 15-entry slice -> 13 valid entries across 2 chunks (12 + 1).
+    list[3u64].rows[0u64] = nan
+    list[10u64].rows[39u64] = 4.5f32
+    provide { marrow.VtableInvoker = BcMockInvoker(false) } {
+        provide { marrow.Gpu = BmodGpuLayer(granted) } {
+            let empty: [BannerCloth; 0] = []
+            if Gpu.banner_cloth_set(empty) != 0u32 { ok = false }
+            if Gpu.banner_cloth_set(list) != 13u32 { ok = false }
+        }
+        provide { marrow.Gpu = BmodGpuLayer(denied) } {
+            if Gpu.banner_cloth_set(list) != 0u32 { ok = false }
+        }
+    }
+    provide { marrow.VtableInvoker = BcMockInvoker(true) } {
+        provide { marrow.Gpu = BmodGpuLayer(granted) } {
+            if Gpu.banner_cloth_set(list) != 0u32 { ok = false }
+        }
+    }
+    ok
+}
+
+test "BmodGpuLayer.banner_cloth_set chunks valid entries and handles denial with zero allocs" {
+    assert bc_t_bmod_layer_zero_alloc()
+}

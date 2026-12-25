@@ -34,6 +34,7 @@ public final class Mc264Hooks {
     public static final String PLAYER_TAB_ACCESS = "com/marrow/hostcore/PlayerTabAccess";
     public static final String ENTITY_RENDER_STATE_ACCESS = "com/marrow/hostcore/EntityRenderStateAccess";
     public static final String ENTITY_POSE = "com/marrow/mc264/Mc264EntityPose";
+    public static final String BANNER_CLOTH = "com/marrow/mc264/Mc264BannerCloth";
     public static final String WEARABLES = "com/marrow/mc264/Mc264Wearables";
     public static final String ATTRIBUTES = "com/marrow/mc264/Mc264Attributes";
     public static final String BLOCK_EXTRAS = "com/marrow/mc264/Mc264BlockExtras";
@@ -120,6 +121,8 @@ public final class Mc264Hooks {
         "net/minecraft/client/gui/screens/inventory/AbstractMountInventoryScreen";
     public static final String CLS_MODEL_FEATURE_RENDERER =
         "net/minecraft/client/renderer/feature/ModelFeatureRenderer";
+    public static final String CLS_BANNER_RENDERER =
+        "net/minecraft/client/renderer/blockentity/BannerRenderer";
     public static final String CLS_RENDER_SYSTEM = "com/mojang/blaze3d/systems/RenderSystem";
     public static final String CLS_TEXTURE_ATLAS = "net/minecraft/client/renderer/texture/TextureAtlas";
     public static final String CLS_SPRITE_CONTENTS = "net/minecraft/client/renderer/texture/SpriteContents";
@@ -2200,6 +2203,18 @@ public final class Mc264Hooks {
                     "(Ljava/lang/Object;)V"),
                 ENTITY_POSE, "onAfterPrepareModel",
                 "(Lnet/minecraft/client/renderer/feature/ModelFeatureRenderer$Submit;)V",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_BANNER_RENDERER, List.of(
+            Hook.afterInvoke(
+                "submit",
+                "(Lnet/minecraft/client/renderer/blockentity/state/BannerRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+                InvokeMatch.first(
+                    CLS_BANNER_RENDERER,
+                    "flagModel",
+                    "(Lnet/minecraft/world/level/block/BannerBlock$AttachmentType;)Lnet/minecraft/client/model/object/banner/BannerFlagModel;"),
+                BANNER_CLOTH, "selectFlagModel",
+                "(Lnet/minecraft/client/model/object/banner/BannerFlagModel;Lnet/minecraft/client/renderer/blockentity/state/BannerRenderState;)Lnet/minecraft/client/model/object/banner/BannerFlagModel;",
                 Arg.aload(1))
         )),
         Map.entry(CLS_RENDER_SYSTEM, List.of(

@@ -105,6 +105,33 @@ public final class LodBridgeCodec {
     public static final int MRHI_RES_CAMERA_EXT = 35;
     /** Exact byte size of {@link #MRHI_RES_CAMERA_EXT}. */
     public static final int MRHI_RES_CAMERA_EXT_BYTES = 16;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: batched per-frame placed banner cloth shapes. */
+    public static final int MRHI_RES_BANNER_CLOTH = 36;
+    /** Byte size of the {@link #MRHI_RES_BANNER_CLOTH} header ({@code 16} bytes). */
+    public static final int MRHI_RES_BANNER_CLOTH_HDR_BYTES = 16;
+    /** Number of vertical cloth rows in a shaped banner ({@code 8}). */
+    public static final int BANNER_CLOTH_ROWS = 8;
+    /** Number of horizontal cloth columns in a shaped banner ({@code 4}). */
+    public static final int BANNER_CLOTH_COLS = 4;
+    /** Number of {@code f32} controls per row edge ({@code [right, up, out, twist, curl]}). */
+    public static final int BANNER_CLOTH_FLOATS_PER_ROW = 5;
+    /** Total {@code f32} controls per banner cloth entry ({@code 8 * 5 = 40}). */
+    public static final int BANNER_CLOTH_ROW_FLOATS = BANNER_CLOTH_ROWS * BANNER_CLOTH_FLOATS_PER_ROW;
+    /** Maximum distinct placed banners shaped in a single frame ({@code 256}). */
+    public static final int BANNER_CLOTH_MAX_PER_FRAME = 256;
+    /** Maximum allowed absolute value for any element of {@code BannerCloth.rows} ({@code 4.0}). */
+    public static final float BANNER_CLOTH_MAX_ABS = 4.0f;
+    /** Byte size of one {@link #MRHI_RES_BANNER_CLOTH} entry ({@code 12 + 40 * 4 = 172} bytes). */
+    public static final int MRHI_RES_BANNER_CLOTH_ENTRY_BYTES = 12 + BANNER_CLOTH_ROW_FLOATS * 4;
+    /** Maximum entries packed into one {@link #MRHI_RES_BANNER_CLOTH} packet ({@code 12}). */
+    public static final int MRHI_RES_BANNER_CLOTH_MAX_BATCH = 12;
+    /** Maximum byte size of one {@link #MRHI_RES_BANNER_CLOTH} packet ({@code 2080} bytes). */
+    public static final int MRHI_RES_BANNER_CLOTH_MAX_BYTES =
+        MRHI_RES_BANNER_CLOTH_HDR_BYTES + MRHI_RES_BANNER_CLOTH_MAX_BATCH * MRHI_RES_BANNER_CLOTH_ENTRY_BYTES;
+    /** {@link #MRHI_RES_BANNER_CLOTH} flag: clear the host's banner cloth table before applying entries. */
+    public static final int BANNER_CLOTH_FLAG_CLEAR = 1;
+    /** Bitmask of all recognized {@link #MRHI_RES_BANNER_CLOTH} flags. */
+    public static final int BANNER_CLOTH_FLAG_VALID_MASK = BANNER_CLOTH_FLAG_CLEAR;
     /** Exact byte size of {@link #MGM1_OP_CAPTURED_LOOK} ({@code 8 + 8}). */
     public static final int MGM1_CAPTURED_LOOK_BYTES = 16;
 
@@ -1320,6 +1347,88 @@ public final class LodBridgeCodec {
             clampPoseRot(rx), clampPoseRot(ry), clampPoseRot(rz),
             clampPosePos(px), clampPosePos(py), clampPosePos(pz)
         );
+    }
+
+    /** Decoded 172-byte {@link #MRHI_RES_BANNER_CLOTH} entry (defensive copy of {@code rows}). */
+    public record BannerClothEntry(int x, int y, int z, float[] rows) {
+        public BannerClothEntry {
+            if (rows == null || rows.length != BANNER_CLOTH_ROW_FLOATS) {
+                throw new IllegalArgumentException("rows must have length " + BANNER_CLOTH_ROW_FLOATS);
+            }
+            rows = rows.clone();
+        }
+
+        @Override
+        public float[] rows() {
+            return rows.clone();
+        }
+    }
+
+    /** Returns {@code true} when {@code v} is finite and within {@code [-4.0, 4.0]}. */
+    public static boolean isValidBannerClothValue(float v) {
+        return Float.isFinite(v) && v >= -BANNER_CLOTH_MAX_ABS && v <= BANNER_CLOTH_MAX_ABS;
+    }
+
+    /** Validates the 16-byte {@link #MRHI_RES_BANNER_CLOTH} header against the exact packet byte length. */
+    public static boolean isValidBannerClothHeader(int subop, int flags, int count, int reserved, int totalBytes) {
+        if (subop != MRHI_RES_BANNER_CLOTH
+            || (flags & ~BANNER_CLOTH_FLAG_VALID_MASK) != 0
+            || reserved != 0
+            || count < 0
+            || count > MRHI_RES_BANNER_CLOTH_MAX_BATCH) {
+            return false;
+        }
+        return totalBytes == MRHI_RES_BANNER_CLOTH_HDR_BYTES + count * MRHI_RES_BANNER_CLOTH_ENTRY_BYTES;
+    }
+
+    /** Encodes a 16-byte {@link #MRHI_RES_BANNER_CLOTH} header into {@code dst[off..off+16]}, or {@code -1}. */
+    public static int encodeBannerClothHeader(byte[] dst, int off, int flags, int count) {
+        if (dst == null || off < 0 || off > dst.length - MRHI_RES_BANNER_CLOTH_HDR_BYTES
+            || (flags & ~BANNER_CLOTH_FLAG_VALID_MASK) != 0
+            || count < 0 || count > MRHI_RES_BANNER_CLOTH_MAX_BATCH) {
+            return -1;
+        }
+        putIntLE(dst, off, MRHI_RES_BANNER_CLOTH);
+        putIntLE(dst, off + 4, flags);
+        putIntLE(dst, off + 8, count);
+        putIntLE(dst, off + 12, 0);
+        return MRHI_RES_BANNER_CLOTH_HDR_BYTES;
+    }
+
+    /** Encodes one 172-byte {@link #MRHI_RES_BANNER_CLOTH} entry into {@code dst[off..off+172]}, or {@code -1}. */
+    public static int encodeBannerClothEntry(byte[] dst, int off, int x, int y, int z, float[] rows) {
+        if (dst == null || off < 0 || off > dst.length - MRHI_RES_BANNER_CLOTH_ENTRY_BYTES
+            || rows == null || rows.length < BANNER_CLOTH_ROW_FLOATS) {
+            return -1;
+        }
+        for (int i = 0; i < BANNER_CLOTH_ROW_FLOATS; i++) {
+            if (!isValidBannerClothValue(rows[i])) {
+                return -1;
+            }
+        }
+        putIntLE(dst, off, x);
+        putIntLE(dst, off + 4, y);
+        putIntLE(dst, off + 8, z);
+        for (int i = 0; i < BANNER_CLOTH_ROW_FLOATS; i++) {
+            putIntLE(dst, off + 12 + i * 4, Float.floatToRawIntBits(rows[i]));
+        }
+        return MRHI_RES_BANNER_CLOTH_ENTRY_BYTES;
+    }
+
+    /** Decodes one 172-byte {@link #MRHI_RES_BANNER_CLOTH} entry at {@code src[off..off+172]}, or {@code null}. */
+    public static BannerClothEntry decodeBannerClothEntry(byte[] src, int off) {
+        if (src == null || off < 0 || off > src.length - MRHI_RES_BANNER_CLOTH_ENTRY_BYTES) {
+            return null;
+        }
+        float[] rows = new float[BANNER_CLOTH_ROW_FLOATS];
+        for (int i = 0; i < BANNER_CLOTH_ROW_FLOATS; i++) {
+            float v = Float.intBitsToFloat(getIntLE(src, off + 12 + i * 4));
+            if (!isValidBannerClothValue(v)) {
+                return null;
+            }
+            rows[i] = v;
+        }
+        return new BannerClothEntry(getIntLE(src, off), getIntLE(src, off + 4), getIntLE(src, off + 8), rows);
     }
 
     /** Decodes a 36-byte {@link #MGM1_OP_RENDERED_SECTIONS_EPOCH} record, or {@code null} if invalid. */

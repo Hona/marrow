@@ -12674,6 +12674,7 @@ priv fn rt_dispatch_post_core(
             rt_advance_bridge_key_edges(mut b_k_sl73[0u64])
             rt_clear_bridge_terrain_state(mut b_k_sl73[0u64])
             rt_pose_end_frame(mut b_k_sl73[0u64].lod.pose)
+            rt_banner_cloth_end_frame(mut b_k_sl73[0u64].lod.banner_cloth)
             rt_box_put<HostBridge>(bh, move b_k_bx73)
         }
         core.keys_tapped_frame = [0u64; 8]

@@ -10417,6 +10417,29 @@ public final class HostCoreRuntimeTest {
         LodBridgeCodec.EntityPoseEntry ep = LodBridgeCodec.decodeEntityPoseEntry(epBuf, 16);
         check(ep != null && ep.entityId() == 42 && ep.part() == 0 && ep.rotY() == LodBridgeCodec.POSE_ROT_MAX_RAD && ep.posY() == -LodBridgeCodec.POSE_POS_MAX_BLOCKS, "i456: decode clamped");
         checkEq(-1, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f), "i456: reject id 0");
+        // #742 MRHI_RES_BANNER_CLOTH (36, 16 B hdr + 172 B * count, max 12 = 2080 B) codec.
+        checkEq(36, LodBridgeCodec.MRHI_RES_BANNER_CLOTH, "i742: subop 36");
+        checkEq(16, LodBridgeCodec.MRHI_RES_BANNER_CLOTH_HDR_BYTES, "i742: hdr 16 B");
+        checkEq(172, LodBridgeCodec.MRHI_RES_BANNER_CLOTH_ENTRY_BYTES, "i742: entry 172 B");
+        checkEq(2080, LodBridgeCodec.MRHI_RES_BANNER_CLOTH_MAX_BYTES, "i742: max 2080 B");
+        check(LodBridgeCodec.isValidBannerClothHeader(36, LodBridgeCodec.BANNER_CLOTH_FLAG_CLEAR, 0, 0, 16), "i742: clear hdr ok");
+        check(!LodBridgeCodec.isValidBannerClothHeader(36, 2, 0, 0, 16), "i742: bad flag");
+        check(!LodBridgeCodec.isValidBannerClothHeader(36, 0, 1, 1, 188), "i742: bad reserved");
+        check(!LodBridgeCodec.isValidBannerClothHeader(36, 0, 1, 0, 187), "i742: bad len");
+        check(!LodBridgeCodec.isValidBannerClothHeader(36, 0, 13, 0, 16 + 13 * 172), "i742: batch > 12");
+        byte[] bcBuf = new byte[188];
+        float[] bcRows = new float[40];
+        bcRows[0] = -4.0f;
+        bcRows[39] = 4.0f;
+        checkEq(16, LodBridgeCodec.encodeBannerClothHeader(bcBuf, 0, 0, 1), "i742: encode hdr");
+        checkEq(172, LodBridgeCodec.encodeBannerClothEntry(bcBuf, 16, -12, 64, 34, bcRows), "i742: encode entry");
+        LodBridgeCodec.BannerClothEntry bcDec = LodBridgeCodec.decodeBannerClothEntry(bcBuf, 16);
+        check(bcDec != null && bcDec.x() == -12 && bcDec.y() == 64 && bcDec.z() == 34
+            && bcDec.rows()[0] == -4.0f && bcDec.rows()[39] == 4.0f, "i742: decode entry");
+        bcRows[5] = 4.01f;
+        checkEq(-1, LodBridgeCodec.encodeBannerClothEntry(bcBuf, 16, 0, 0, 0, bcRows), "i742: reject > 4.0");
+        bcRows[5] = Float.NaN;
+        checkEq(-1, LodBridgeCodec.encodeBannerClothEntry(bcBuf, 16, 0, 0, 0, bcRows), "i742: reject NaN");
         // #640 MRHI_RES_TERRAIN_SUBDIV (33, 16 B) codec.
         checkEq(33, LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV, "i640: subop 33");
         checkEq(16, LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV_BYTES, "i640: bytes 16");
