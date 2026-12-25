@@ -58,8 +58,36 @@ Capabilities never leak across dependencies. If a library asks for `.Fs`, `.NetR
 ## Source-only .marrow archives {#archives}
 
 - Every archive begins with the `MRWPKG01` magic header and is bounded to 4,096 entries, 64 MiB uncompressed, and a 25:1 expansion ratio for files over 4 KiB (rejecting zip bombs and path traversal).
-- `manifest.validate_marrow_archive` rejects forbidden precompiled binary extensions (`.dll`, `.so`, `.dylib`, `.exe`, `.class`, `.jar`, `.wasm`). Run `marrow pack [mod-dir]` to build a source-only `.marrow` layer (plus an assets `.zip` layer when `assets/` or `data/` is present), or build directly from source folders with `marrow fuse --compile`.
+- `manifest.validate_marrow_archive` rejects forbidden precompiled binary extensions (`.dll`, `.so`, `.dylib`, `.exe`, `.class`, `.jar`, `.wasm`). Run `marrow pack [mod-dir]` to build a source-only `.marrow` layer (plus an assets `.zip` layer when `assets/` or `data/` is present), or build directly from source folders with `marrow fuse --compile`. `marrow pack` includes root `LICENSE*`, `NOTICE*`, `COPYING*`, `THIRD_PARTY*`, and `ATTRIBUTION*` files in the `.marrow` archive (`NOTICE` and `COPYING` are included since `v0.3.7`, `#560`).
 - Only Blood source and static assets are distributed. `marrow fuse --compile` accepts a single mod directory or a parent `mods/` directory (run `marrow sdk install` once, or pass `--sdk <dir>` / set `MARROW_SDK` out-of-tree), defaults to `--release`, auto-harvests `MCNT`, supports `--assets-from` and `--merge-clot`, compiles external Blood mods into embedded `BWIN`/`BMAC`/`BLNX` (`BMOD` alias) alongside `MMET` v1 metadata and `ASSET_VFS`, and writes `pack.clot` locally.
+
+## Licenses and publishing {#licenses}
+
+Two separate license rules apply depending on where the code lives. This section states repository and registry policy, not legal advice.
+
+### Publishing your own mod to MarrowMC/registry {#registry-licenses}
+
+If you publish your own mod, or an author-authorized or author-maintained port in your own repo, [MarrowMC/registry](https://github.com/MarrowMC/registry#allowed-licenses) accepts all 16 exact identifiers in `ALLOWED_LICENSES` (`scripts/validate.ts`):
+
+| Group | Accepted `license` values |
+|---|---|
+| Permissive | `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `CC0-1.0`, `Unlicense`, `ISC`, `Zlib` |
+| Copyleft | `MPL-2.0`, `LGPL-3.0-only`, `LGPL-3.0-or-later`, `GPL-3.0-only`, `GPL-3.0-or-later` |
+| Combined | `MIT / CC0-1.0`, `MIT OR Apache-2.0`, `MIT AND CC0-1.0` |
+
+- **Use the exact SPDX ID:** Bare or legacy strings fail registry validation. Write `LGPL-3.0-only` or `LGPL-3.0-or-later` (not `LGPL-3.0`), `GPL-3.0-only` or `GPL-3.0-or-later` (not `GPL-3.0`), `CC0-1.0` (not `CC0`), and `BSD-2-Clause` or `BSD-3-Clause` (not `BSD`).
+- **Include license files:** Put `LICENSE` at your mod root, plus `NOTICE` or `COPYING` if applicable. `marrow pack` ships root `LICENSE*`, `NOTICE*`, `COPYING*`, `THIRD_PARTY*`, and `ATTRIBUTION*` files in the `.marrow` archive (since `v0.3.7`, `#560`).
+- **Publish copyleft mods from your own repo:** Host `MPL-2.0`, `LGPL-3.0-*`, and `GPL-3.0-*` mods in your own repository on GitHub, Codeberg, or GitLab, then submit the entry at [marrowmc.com/submit](https://marrowmc.com/submit/).
+- **Source-only archives, standalone builds:** Authors submit source-only `.marrow` archives. Registry CI compiles each mod into its own standalone `.clot` layer; mods are not statically linked into Marrow itself.
+
+### Importing upstream code or assets into MarrowMC {#upstream-import-licenses}
+
+Importing upstream code or assets into `MarrowMC/marrow` or into a `MarrowMC`-maintained unofficial port is strictly permissive-only:
+
+- **Allowed upstream licenses:** `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `CC0-1.0`, and `Unlicense`.
+- **Check nested assets:** Inspect the upstream repo for nested non-permissive files (such as separate asset licenses, sounds, or fonts) before importing.
+- **Keep attribution:** Preserve upstream `LICENSE` files and copyright notices, credit the original authors, and label ports clearly as unofficial Marrow ports.
+- **`marrow import-assets` (`import.bcfg`):** The asset importer enforces permissive SPDX IDs (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `CC0-1.0`, `Unlicense`, `ISC`, and `Zlib`). If you maintain a copyleft mod in your own repo, place your `assets/` and `data/` directly in your mod folder instead of using `import.bcfg`, and pack with `marrow pack`.
 
 ## Fuse, inspect the tree, and lock {#inspect-tree}
 

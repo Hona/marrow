@@ -30,6 +30,7 @@ import {
 import { PxBook, PxCheck, PxCopy } from "../components/PixelIcons";
 import { SplitCompare } from "../components/SplitCompare";
 import { formatBytes } from "../lib/blake3";
+import { ALLOWED_LICENSES, getLicenseWarning, isAllowedLicense } from "../lib/licenses";
 import {
   inspectMarrowArchive,
   MAX_ARCHIVE_BYTES,
@@ -180,7 +181,11 @@ function SubmitModForm() {
         setVersion(m.version);
         setSide(m.side);
         setMc(pickDefaultMc(m.mc));
-        if (m.license.trim()) setLicense(m.license.trim());
+        const manifestLicense = m.license.trim();
+        if (manifestLicense) {
+          setLicense(manifestLicense);
+          if (!isAllowedLicense(manifestLicense)) setMoreOpen(true);
+        }
         if (m.repo.trim()) {
           setRepoUrl((prev) => (prev.trim() ? prev : m.repo.trim()));
         }
@@ -270,6 +275,7 @@ function SubmitModForm() {
 
   const summaryTooShort = summary.trim().length > 0 && summary.trim().length < SUMMARY_MIN;
   const idInvalid = idTouched && !REGISTRY_ID_RE.test(id);
+  const licenseWarning = getLicenseWarning(license);
 
   const json = useMemo(() => {
     const trimmedNotes = notes.trim();
@@ -637,8 +643,37 @@ function SubmitModForm() {
             </div>
             <div className="wb-row-2">
               <div className="wb-field">
-                <label htmlFor="mod-lic">License</label>
-                <input id="mod-lic" className="mc-input" value={license} onChange={(e) => setLicense(e.target.value)} />
+                <div className="wb-label-row">
+                  <label htmlFor="mod-lic">License</label>
+                  <Link href="/docs/sharing-and-kits/#licenses" className="mc-link-btn" style={{ padding: 0 }}>
+                    Allowed IDs
+                  </Link>
+                </div>
+                <input
+                  id="mod-lic"
+                  className="mc-input"
+                  list="mod-lic-options"
+                  value={license}
+                  onChange={(e) => setLicense(e.target.value)}
+                  placeholder="MIT"
+                  aria-invalid={licenseWarning ? true : undefined}
+                  aria-describedby="mod-lic-hint"
+                />
+                <datalist id="mod-lic-options">
+                  {ALLOWED_LICENSES.map((spdx) => (
+                    <option key={spdx} value={spdx} />
+                  ))}
+                </datalist>
+                {licenseWarning ? (
+                  <span id="mod-lic-hint" className="wb-hint" style={{ color: "var(--mc-warn)" }}>
+                    {licenseWarning}
+                  </span>
+                ) : (
+                  <span id="mod-lic-hint" className="wb-hint">
+                    Exact SPDX ID (permissive or copyleft). Use <span style={{ whiteSpace: "nowrap" }}>-only</span> or{" "}
+                    <span style={{ whiteSpace: "nowrap" }}>-or-later</span> for LGPL-3.0 and GPL-3.0.
+                  </span>
+                )}
               </div>
               <div className="wb-field">
                 <label htmlFor="mod-owner">Owner</label>
@@ -676,6 +711,20 @@ function SubmitModForm() {
                 <span className="wb-hint">Included in the release entry after you drop a .marrow file and add its URL.</span>
               </div>
             )}
+          </div>
+        )}
+
+        {!moreOpen && licenseWarning && (
+          <div className="wb-notice" data-tone="warn" role="status">
+            <div className="wb-label-row">
+              <span className="wb-notice-title">Unsupported license</span>
+              <button type="button" className="mc-link-btn" onClick={() => setMoreOpen(true)}>
+                Edit license
+              </button>
+            </div>
+            <p className="wb-hint" style={{ margin: 0 }}>
+              {licenseWarning}
+            </p>
           </div>
         )}
 

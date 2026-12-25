@@ -118,7 +118,7 @@ pub fn build_pack_clot(
 
 ## 4. Importing upstream assets and fusing packs {#reg-cli}
 
-When porting an MIT/BSD/Apache-2.0/CC0/Unlicense mod, `marrow import-assets` scans the archive through a ZIP firewall, applies the license and path rules in the mod's own `import.bcfg`, packs atlas PNGs plus standalone sprites, merges `lang`/`tags`/`data_maps`, and **automatically generates `assets/<ns>/items/<id>.json` for Minecraft `26.4.1`** whenever an upstream `1.21.1` archive omits it.
+When porting a permissively licensed upstream mod (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `CC0-1.0`, or `Unlicense` for `MarrowMC`-maintained unofficial ports; `import.bcfg` also accepts `ISC` and `Zlib`), `marrow import-assets` scans the archive through a ZIP firewall, applies the license and path rules in the mod's own `import.bcfg`, packs atlas PNGs plus standalone sprites, merges `lang`/`tags`/`data_maps`, and **automatically generates `assets/<ns>/items/<id>.json` for Minecraft `26.4.1`** whenever an upstream `1.21.1` archive omits it. If you publish your own mod (or an author-authorized or author-maintained port) under a copyleft license (`MPL-2.0`, `LGPL-3.0-*`, or `GPL-3.0-*`) from your own repo, place your `assets/` and `data/` directly in the mod folder instead of using `import.bcfg` and run `marrow pack`; see [Licenses and publishing](sharing-and-kits.md#licenses).
 
 ```text title=sample_tech/import.bcfg
 # Required: mod_id and permissive SPDX license (other keys are optional).

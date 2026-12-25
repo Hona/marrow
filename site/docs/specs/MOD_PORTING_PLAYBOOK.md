@@ -1,6 +1,6 @@
 # Marrow Mod Porting Playbook
 
-Standard operating procedure for porting a permissively licensed Minecraft mod to standalone Marrow in Blood for Minecraft `26.4.1`.
+Standard operating procedure for `MarrowMC`-maintained unofficial ports of permissively licensed Minecraft mods to standalone Marrow in Blood for Minecraft `26.4.1`. Authors publishing their own mod (or an author-authorized or author-maintained port) from their own repo to `MarrowMC/registry` are not limited to this list; see [`MarrowMC/registry` allowed licenses](https://github.com/MarrowMC/registry#allowed-licenses).
 
 ## North Star: Core First, Zero Half-Measures
 
@@ -17,7 +17,7 @@ Every ported mod is both a complete, faithful replacement for players and a stre
 
 Fail closed before copying a single file.
 
-1. **Allowed upstream licenses only:** `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `CC0-1.0`, and `Unlicense`. Never rely on a Modrinth or CurseForge badge alone; inspect the actual upstream repository at a pinned commit SHA.
+1. **Allowed upstream licenses only (`MarrowMC` imports and unofficial ports):** `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `CC0-1.0`, and `Unlicense`. Never rely on a Modrinth or CurseForge badge alone; inspect the actual upstream repository at a pinned commit SHA. (Copyleft mods under `MPL-2.0`, `LGPL-3.0-only`, `LGPL-3.0-or-later`, `GPL-3.0-only`, or `GPL-3.0-or-later` are accepted in `MarrowMC/registry` when published from the author's own repo using the exact SPDX ID in `ALLOWED_LICENSES`.)
 2. **Treat upstream as untrusted static data:** Never run upstream `gradlew`, build scripts, tests, Java code, binaries, or git hooks. Clone with hooks disabled (for example `git -c core.hooksPath=NUL clone --depth 1` on Windows or `/dev/null` on Unix) into an isolated scratch folder outside the mod repository.
 3. **Audit nested and asset licenses:** Inspect root `LICENSE*`, `COPYING*`, `NOTICE*`, `THIRD_PARTY_NOTICES*`, `CREDITS*`, `README*`, and mod metadata (`neoforge.mods.toml`, `mods.toml`, `fabric.mod.json`). Recursively scan `src/` and `assets/` for nested license, readme, or credit files, especially:
    - `LICENSE.ASSETS` or `LICENSE_ASSETS` splits (code MIT, assets ARR or CC-BY-NC).

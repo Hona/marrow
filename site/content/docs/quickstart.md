@@ -124,7 +124,7 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | marrow mc-driver | Launches and drives headless vanilla Minecraft for versioned test runs (`--mc`, `--versions`, `--scenario`, `--prism`, `--world`, `--clot`, `--agent-jar`, `--agent-port`, `--headless\|--no-headless`, `--dry-run`, `--json`). |
 | marrow test-tiers | Runs the multi-tier verification test suite (`--tier <0\|1\|2\|3\|all>`, `--update-snapshots`, `--filter`, `--report`, `--versions`, `--mc`, `--seed`, `--cases`, `--dry-run`, `--json`). |
 | marrow doctor | Checks `blood`, Java, compiled host artifacts, and agent health (`--game-dir`, `--json`). |
-| marrow pack \[mod-dir\] | Packs a mod into a source `.marrow` layer and an assets `.zip` layer (`-o`, `--json`). |
+| marrow pack \[mod-dir\] | Packs a mod into a source `.marrow` layer (including root `LICENSE`, `NOTICE`, and `COPYING` files) and an assets `.zip` layer (`-o`, `--json`). |
 | marrow add \<id> | Plans or installs mods, such as `id` or `id@version`, into the shared store. When `--instance` is a PrismLauncher instance made by `marrow install`, also stages `<id>.clot` files and adds them to its launch settings; `sync` and `update --apply` do the same (`--instance`, `--plan`). |
 | marrow play \<pack> | Plans or installs a pack's compatible prebuilt `.clot` layers into the shared store, stages `<id>.clot` files, and with `--prism` creates or updates a PrismLauncher `26.4.1` instance (`--instance`, `--prism`, `--prism-dir`, `--name`, `--agent-jar`, `--bridge-jar`, `--dll`, `--metal-dylib`, `--plan`). |
 | marrow sync | Fetches missing layers pinned in `marrow.lock.json` (`--instance`, `--plan`, `--json`). |
