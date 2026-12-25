@@ -895,7 +895,11 @@ priv fn sim_alloc_meta_id(mut st: SimState) -> u32 {
         } else {
             st.item_comp.next_meta_id = id + 1u32
         }
-        if id != 0u32 && !st.interned_components.contains(id) && !st.item_comp.containers.contains(id) {
+        if id != 0u32
+            && !st.interned_components.contains(id)
+            && !st.item_comp.containers.contains(id)
+            && !st.world_ops.interned_snbt.contains(id)
+        {
             return id
         }
         tries += 1u32
@@ -972,6 +976,41 @@ priv fn sim_component_read_locked(st: SimState, meta_id: u32, component_hash: u6
     vl.to_i64()
 }
 
+@budget(max_heap_allocs: 0)
+priv fn sim_count_comp_overrides(st: SimState, meta_id: u32) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.item_comp.comp_overrides.len() {
+        if st.item_comp.comp_overrides[i].meta_id == meta_id {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_has_comp_override(st: SimState, meta_id: u32) -> bool {
+    sim_count_comp_overrides(st, meta_id) > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_mcp1_has_key(raw: [u8], key: str) -> bool {
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let pos: u64 = SIM_MCP1_HDR
+    let i: u32 = 0u32
+    while i < count {
+        let kl: u64 = wire.get_u16_le(raw, pos + 8u64).to_u64()
+        let pl: u64 = wire.get_u32_le(raw, pos + 12u64).to_u64()
+        if std.bytes.eq(raw[pos + SIM_MCP1_EHDR..pos + SIM_MCP1_EHDR + kl], key) {
+            return true
+        }
+        pos += SIM_MCP1_EHDR + kl + pl
+        i += 1u32
+    }
+    false
+}
+
 priv fn sim_intern_canonical_locked(mut st: SimState, mcp1: [u8], max_bytes: u64) -> u32 {
     if !sim_mcp1_is_valid(mcp1, max_bytes) {
         return META_ID_INVALID
@@ -983,7 +1022,10 @@ priv fn sim_intern_canonical_locked(mut st: SimState, mcp1: [u8], max_bytes: u64
     let i: u64 = 0u64
     while i < keys.len() {
         let k: u32 = keys[i]
-        if !st.world_ops.interned_snbt.contains(k) {
+        if !st.world_ops.interned_snbt.contains(k)
+            && !st.item_comp.containers.contains(k)
+            && !sim_has_comp_override(st, k)
+        {
             if st.interned_components.get_view(k) is .Some(existing) {
                 if std.bytes.eq(existing.view_of(), mcp1) {
                     return k
@@ -1020,16 +1062,40 @@ priv fn sim_component_merge_locked(mut st: SimState, base_meta_id: u32, overlay:
         return META_ID_INVALID
     }
     if base_meta_id != META_ID_EMPTY {
-        if st.world_ops.interned_snbt.contains(base_meta_id) {
-            let id: u32 = st.world_ops.next_snbt_meta_id
-            if id >= 0x7FFF_FFFFu32 { return META_ID_INVALID }
-            let owned_snbt: str = match st.world_ops.interned_snbt.get_view(base_meta_id) {
-                .Some(sv) => sv.to_owned(),
-                .None => "",
+        let owned_snbt_opt: Option<str> = match st.world_ops.interned_snbt.get_view(base_meta_id) {
+            .Some(sv) => .Some(sv.to_owned()),
+            .None => .None,
+        }
+        if owned_snbt_opt is .Some(owned_snbt) {
+            let .Some((rem_snbt, rem_count)) = wo_strip_mcp1_keys_from_snbt(owned_snbt, overlay) else {
+                return META_ID_INVALID
             }
-            st.world_ops.next_snbt_meta_id = id + 1u32
+            let mcp1_count: u64 = wire.get_u32_le(merged.view_of(), 8u64).to_u64()
+            if mcp1_count + rem_count > SIM_MCP1_MAX_ENTRIES.to_u64() {
+                return META_ID_INVALID
+            }
+            let had_cont: bool = st.item_comp.containers.contains(base_meta_id)
+            let keep_cont: bool = had_cont && !sim_mcp1_has_key(overlay, "minecraft:container")
+            if !keep_cont {
+                return sim_intern_snbt_pair_locked(mut st, move merged, move rem_snbt, COMPONENT_MAX_PATCH_BYTES)
+            }
+            let same_mcp1: bool = match st.interned_components.get_view(base_meta_id) {
+                .Some(b) => std.bytes.eq(b.view_of(), merged.view_of()),
+                .None => false,
+            }
+            if same_mcp1 && std.bytes.eq(owned_snbt, rem_snbt) {
+                return base_meta_id
+            }
+            let cloned_cont: Option<SimItemContainer> = sim_clone_item_container_locked(st, base_meta_id)
+            let id: u32 = sim_alloc_world_ops_meta_id(mut st)
+            if id == META_ID_INVALID { return META_ID_INVALID }
             st.interned_components.insert(id, move merged)
-            st.world_ops.interned_snbt.insert(id, move owned_snbt)
+            if !rem_snbt.is_empty() {
+                st.world_ops.interned_snbt.insert(id, move rem_snbt)
+            }
+            if cloned_cont is .Some(cc) {
+                st.item_comp.containers.insert(id, move cc)
+            }
             return id
         }
     }
