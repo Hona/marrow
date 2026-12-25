@@ -1068,6 +1068,43 @@ priv fn handle_events_request(srv: AgentServer, query: [u8]) -> std.bytes.Bytes 
 // POST /record/start, POST /record/stop, GET /record/status
 // ---------------------------------------------------------------------------
 
+/// Host has no live `POST /record/start` frame-readback backend (default, including Minecraft 26.4.1 Renderpearl).
+pub const RECORD_MODE_UNSUPPORTED: u8 = 0u8
+
+/// Host is a dedicated server with no framebuffer to record.
+pub const RECORD_MODE_SERVER: u8 = 1u8
+
+/// Host has a live lossless `.mvid` (`MVID1`) frame-readback backend (`codec: "mvid"` only).
+pub const RECORD_MODE_MVID: u8 = 2u8
+
+priv fn record_err_resp(code: u16, err_code: str, msg: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64 + err_code.len() + msg.len())
+    out.push_str("{\"error\":")
+    push_json_str(mut out, err_code, 64u64)
+    out.push_str(",\"message\":")
+    push_json_str(mut out, msg, 512u64)
+    out.push_byte('}')
+    build_json_response(code, finish_utf8(out))
+}
+
+priv fn record_codec_err_resp(
+    code: u16,
+    err_code: str,
+    codec: video.RecordCodec,
+    msg: str,
+) -> std.bytes.Bytes {
+    let cname: str = video.record_codec_name(codec)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + err_code.len() + cname.len() + msg.len())
+    out.push_str("{\"error\":")
+    push_json_str(mut out, err_code, 64u64)
+    out.push_str(",\"codec\":")
+    push_json_str(mut out, cname, 32u64)
+    out.push_str(",\"message\":")
+    push_json_str(mut out, msg, 512u64)
+    out.push_byte('}')
+    build_json_response(code, finish_utf8(out))
+}
+
 priv fn parse_record_codec(name: str) -> Option<video.RecordCodec> {
     if name == "mp4" || name == "mp4_h264" {
         .Some(.Mp4H264)
@@ -1103,7 +1140,7 @@ priv fn parse_record_start(
     body: [u8],
 ) -> RecordStartParse {
     if !json_object_is_complete(body) {
-        return .Err(build_json_response(400u16, "{\"error\":\"bad_record\"}"))
+        return .Err(record_err_resp(400u16, "bad_record", "request body must be a JSON object"))
     }
     let fb_w: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_WIDTH)
     let fb_h: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_HEIGHT)
@@ -1115,25 +1152,25 @@ priv fn parse_record_start(
         let width: u32 = parse_u32_pair(c, "width", "w", def_w)?
         let height: u32 = parse_u32_pair(c, "height", "h", def_h)?
         if width == 0u32 || height == 0u32 || width > video.MAX_DIM || height > video.MAX_DIM {
-            fail bad_json(c.offset())
+            return .Err(record_err_resp(400u16, "bad_record", "width and height must be in 1..=${video.MAX_DIM}"))
         }
         if width.to_u64() * height.to_u64() > video.MAX_FRAME_PIXELS {
-            fail bad_json(c.offset())
+            return .Err(record_err_resp(400u16, "bad_record", "width * height exceeds ${video.MAX_FRAME_PIXELS} pixels"))
         }
         let fps: u32 = parse_u32_or(c, "fps", video.DEFAULT_FPS)?
         if fps == 0u32 || fps > video.MAX_FPS {
-            fail bad_json(c.offset())
+            return .Err(record_err_resp(400u16, "bad_record", "fps must be in 1..=${video.MAX_FPS}"))
         }
         let pace_str: str = match c.opt_str("pace")? {
             .Some(v) => move v,
             .None => c.str_or("mode", "realtime")?,
         }
         let .Some(pace) = parse_record_pace(pace_str) else {
-            fail bad_json(c.offset())
+            return .Err(record_err_resp(400u16, "bad_record", "pace must be 'realtime' or 'fixed_step'"))
         }
         let codec_str: str = c.str_or("codec", "mp4")?
         let .Some(codec) = parse_record_codec(codec_str) else {
-            fail bad_json(c.offset())
+            return .Err(record_err_resp(400u16, "bad_record", "unknown codec; expected 'mvid', 'mp4', 'webm', or 'png'"))
         }
         let out_path: str = match c.opt_str("out_path")? {
             .Some(v) => move v,
@@ -1143,23 +1180,33 @@ priv fn parse_record_start(
             ""
         } else {
             let .Some(nr) = normalize_capture_rel_path(srv.game_dir, out_path) else {
-                fail bad_json(c.offset())
+                return .Err(record_err_resp(
+                    400u16,
+                    "bad_record",
+                    "out_path must be a safe relative path under .marrow/captures/ (no absolute paths, '..', leading '-', or reserved names) with a .mvid, .mp4, .webm, .mkv, .png, or .webp extension",
+                ))
             }
             move nr
+        }
+        if codec == .MvidRle && norm_rel.len() > 0u64 {
+            let nr_bytes: [u8] = norm_rel
+            if !has_ext_icase(nr_bytes, ".mvid") {
+                return .Err(record_err_resp(400u16, "bad_record", "out_path must end with .mvid when codec is 'mvid'"))
+            }
         }
         let flip_y: bool = c.bool_or("flip_y", true)?
         let max_frames: u64 = c.u64_or("max_frames", 0u64)?
         let crf_u64: u64 = c.u64_or("crf", video.DEFAULT_CRF.to_u64())?
         if crf_u64 > video.MAX_CRF_VP9.to_u64() {
-            fail bad_json(c.offset())
+            return .Err(record_err_resp(400u16, "bad_record", "crf must be in 0..=${video.MAX_CRF_VP9}"))
         }
         let pbo_u64: u64 = c.u64_or("pbo_depth", video.DEFAULT_PBO_DEPTH.to_u64())?
         if pbo_u64 < video.MIN_PBO_DEPTH.to_u64() || pbo_u64 > video.MAX_PBO_DEPTH.to_u64() {
-            fail bad_json(c.offset())
+            return .Err(record_err_resp(400u16, "bad_record", "pbo_depth must be in ${video.MIN_PBO_DEPTH}..=${video.MAX_PBO_DEPTH}"))
         }
         let stage_str: str = c.str_or("stage", "final")?
         let .Some(stage) = video.stage_from_name(stage_str) else {
-            fail bad_json(c.offset())
+            return .Err(record_err_resp(400u16, "bad_record", "unknown capture stage"))
         }
         let cfg: video.RecordConfig = video.RecordConfig {
             width: width,
@@ -1175,8 +1222,48 @@ priv fn parse_record_start(
         }
         .Ready(cfg, move norm_rel)
     } catch {
-        std.json.Bad { .. } => .Err(build_json_response(400u16, "{\"error\":\"bad_record\"}")),
+        std.json.Bad { .. } => .Err(record_err_resp(400u16, "bad_record", "invalid field type or malformed JSON in /record/start body")),
     }
+}
+
+priv fn check_record_start_support(
+    srv: AgentServer,
+    frame: wire.HostFrame,
+    cfg: video.RecordConfig,
+) -> Option<std.bytes.Bytes> {
+    if srv.host_record_mode == RECORD_MODE_SERVER || is_dedicated_server_host(srv, frame) {
+        return .Some(record_err_resp(
+            409u16,
+            "dedicated_server",
+            "POST /record/start is unavailable on a dedicated server (no framebuffer)",
+        ))
+    }
+    if cfg.codec != .MvidRle {
+        let cname: str = video.record_codec_name(cfg.codec)
+        if srv.host_record_mode == RECORD_MODE_MVID {
+            return .Some(record_codec_err_resp(
+                501u16,
+                "unsupported_codec",
+                cfg.codec,
+                "codec '${cname}' is not supported by the live runtime recorder (no in-process ffmpeg or image-sequence encoder); only 'mvid' is supported on this host, or use 'marrow record' for ffmpeg-encoded video",
+            ))
+        }
+        return .Some(record_codec_err_resp(
+            501u16,
+            "unsupported_codec",
+            cfg.codec,
+            "codec '${cname}' is not supported by the live runtime recorder (no in-process ffmpeg or image-sequence encoder), and live Renderpearl frame readback for 'mvid' is not yet implemented on 26.4.1; use 'marrow record' (GET /screenshot + ffmpeg) instead",
+        ))
+    }
+    if srv.host_record_mode != RECORD_MODE_MVID {
+        return .Some(record_codec_err_resp(
+            501u16,
+            "recording_unavailable",
+            cfg.codec,
+            "live /record/start frame readback for 'mvid' is not yet implemented on Minecraft 26.4.1 Renderpearl (legacy OpenGL PBO readback was retired); use 'marrow record' (GET /screenshot + ffmpeg) instead",
+        ))
+    }
+    .None
 }
 
 priv fn commit_record_start(
@@ -1186,6 +1273,9 @@ priv fn commit_record_start(
     norm_rel: str,
     now_ns: u64,
 ) -> std.bytes.Bytes {
+    if check_record_start_support(srv, frame, cfg) is .Some(err_resp) {
+        return move err_resp
+    }
     // Store the confined relative path under `.marrow/captures/` so runtime's
     // `mvid_resolve_path(core.game_dir, out_rel)` resolves cleanly without doubling
     // a relative `game_dir`.

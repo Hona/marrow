@@ -358,14 +358,16 @@ test "audit: POST /record/start and path fields reject traversal, UNC, protocols
     }
 
     // Oversized out_path (resolved ".marrow/captures/" = 17 bytes + ".mvid" = 5 bytes -> 4074 'a' fits).
-    let p_over: str = at_wrap_str("{\"out_path\":\"", repeat_ascii('a', MAX_PATH_STR_BYTES - 21u64), ".mvid\"}")
+    srv.host_record_mode = RECORD_MODE_MVID
+    let p_over: str = at_wrap_str("{\"codec\":\"mvid\",\"out_path\":\"", repeat_ascii('a', MAX_PATH_STR_BYTES - 21u64), ".mvid\"}")
     assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, p_over).0 == 400u16
-    let p_huge: str = at_wrap_str("{\"out_path\":\"", repeat_ascii('a', MAX_PATH_STR_BYTES + 1u64), "\"}")
+    let p_huge: str = at_wrap_str("{\"codec\":\"mvid\",\"out_path\":\"", repeat_ascii('a', MAX_PATH_STR_BYTES + 1u64), "\"}")
     assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, p_huge).0 == 400u16
-    let p_fit: str = at_wrap_str("{\"out_path\":\"", repeat_ascii('a', MAX_PATH_STR_BYTES - 22u64), ".mvid\"}")
+    let p_fit: str = at_wrap_str("{\"codec\":\"mvid\",\"out_path\":\"", repeat_ascii('a', MAX_PATH_STR_BYTES - 22u64), ".mvid\"}")
     assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, p_fit).0 == 200u16
 
-    // Valid confined relative paths (empty/omitted, nested, normalized backslash, allowed extensions).
+    // Valid confined relative capture paths across all allowed extensions pass lexical confinement;
+    // with the default (unimplemented) mp4 codec they fail closed with 501 rather than 400.
     let good_paths: [str; 12] = [
         "",
         "build/test.mvid",
@@ -382,11 +384,31 @@ test "audit: POST /record/start and path fields reject traversal, UNC, protocols
     ]
     for gp in good_paths {
         let body: str = "{\"out_path\":\"${gp}\"}"
+        assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, body).0 == 501u16
+    }
+    assert resolve_capture_path("", "sub\\clip.webm") == .Some(".marrow/captures/sub/clip.webm")
+    assert resolve_capture_path("", "CLIP.MP4") == .Some(".marrow/captures/CLIP.MP4")
+    assert resolve_capture_path("", "clip.mkv") == .Some(".marrow/captures/clip.mkv")
+    assert resolve_capture_path("", "frames/f_%06d.png") == .Some(".marrow/captures/frames/f_%06d.png")
+    assert resolve_capture_path("", "shot.webp") == .Some(".marrow/captures/shot.webp")
+
+    // Valid confined .mvid paths succeed under RECORD_MODE_MVID and normalize backslashes;
+    // non-.mvid extensions paired with codec "mvid" are rejected with 400.
+    let good_mvid: [str; 5] = [
+        "",
+        "build/test.mvid",
+        "sub\\\\clip.mvid",
+        ".hidden/out.mvid",
+        "CLIP.MVID",
+    ]
+    for gm in good_mvid {
+        let body: str = "{\"codec\":\"mvid\",\"out_path\":\"${gm}\"}"
         assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, body).0 == 200u16
     }
-    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, "{\"out_path\":\"sub\\\\clip.webm\"}").0 == 200u16
-    assert srv.rec.out_path == ".marrow/captures/sub/clip.webm"
-    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, "{\"out_path\":\"\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, "{\"codec\":\"mvid\",\"out_path\":\"sub\\\\clip.mvid\"}").0 == 200u16
+    assert srv.rec.out_path == ".marrow/captures/sub/clip.mvid"
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, "{\"codec\":\"mvid\",\"out_path\":\"sub/clip.mp4\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, "{\"codec\":\"mvid\",\"out_path\":\"\"}").0 == 200u16
     assert srv.rec.out_path == ""
 
     // `/record/stop` and `/trace/stop` accept blank or valid JSON object, reject trailing garbage.

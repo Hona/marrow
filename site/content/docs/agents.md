@@ -43,7 +43,7 @@ Under the hood, `marrow/bot` queues structured jobs onto a `BotController` and e
 | GET /dev-events | Reads non-log `Core.dev_emit` events (`since`, `mod`, `tag`, `limit`, `stream=1`, `timeout_ms`) with `next_seq`, `dropped`, and base64 `data_b64` payloads. |
 | POST /act (JSON) | Covers additional verbs: `dig`, `attack`, `fill_blocks`, `click_slot`, `teleport`, `give`, `spawn_entity`, `save_world`, `reload_world`, `set_time`, `set_weather`, and more. |
 | GET /events | Reads structured bot events (job done, chat, damage, stuck) via loopback HTTP. |
-| POST /record/start\|stop | Records `.mp4`, `.webm`, or lossless `.mvid` in `realtime` or `fixed_step` pacing (`GET /record/status`). |
+| POST /record/start\|stop | Recording session control (`GET /record/status`). On Minecraft `26.4.1`, `POST /record/start` fails closed with HTTP `501` (`unsupported_codec` for `mp4`/`webm`/`png`, `recording_unavailable` for `mvid` until Renderpearl readback lands); use `marrow record` instead. |
 | GET /trace/export | Exports a Perfetto-compatible timing trace after `POST /trace/start` and `POST /trace/stop`. |
 
 ## Dev events and NDJSON streaming {#dev-events}
@@ -72,21 +72,21 @@ curl -sN "http://127.0.0.1:$PORT/dev-events?stream=1&mod=synapse&tag=1&since=1" 
 
 - `pace: "realtime"` drops or skips frames if the GPU falls behind, matching what a live player sees.
 - `pace: "fixed_step"` locks simulation time to the recording framerate (for example 60 fps = 1 frame per step) so two runs with the same `--seed` produce frame-identical video even on different machines.
-- `.mp4` streams to `ffmpeg` for compact shareable clips; `.mvid` is Marrow's built-in pure-Blood RLE RGBA8 container with zero external encoder dependency. Convert PNG, MP4, or `.mvid` outputs to WebP or VP9 WebM with `marrow encode-web`, or run the full docs manifest with `marrow capture-docs`.
+- **Minecraft `26.4.1` status:** The live runtime has no in-process `ffmpeg` or image-sequence encoder, and legacy OpenGL PBO readback was retired before Renderpearl `.mvid` readback landed. `POST /record/start` therefore fails closed with HTTP `501` (`unsupported_codec` for `mp4`, `webm`, `png`, or omitted `codec`; `recording_unavailable` for `mvid`), HTTP `409` (`dedicated_server`) on dedicated servers, and HTTP `400` (`bad_record` with a `message`) when `out_path` is not a safe relative path under `.marrow/captures/`.
+- Use `marrow record --scenario script.json --out clip.webm` to record live `26.4.1` gameplay clips today (it captures `GET /screenshot` PNG frames and encodes VP9 WebM with `ffmpeg`). `.mvid` is Marrow's built-in pure-Blood RLE RGBA8 container; convert existing PNG, MP4, or `.mvid` outputs to WebP or VP9 WebM with `marrow encode-web`.
 
 ## Script a capture and diff two frames {#example}
 
 ```sh title=Terminal
-# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
+# POSIX shell; read port and token from <gameDir>/.marrow/control.json
 marrow drive goto 0 64 0
 marrow drive look 0 12
 marrow drive shot --stage final -o before.png
-curl -sf -X POST "http://127.0.0.1:$PORT/record/start" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"path":"clip.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
 marrow drive wait --frames 30
-curl -sf -X POST "http://127.0.0.1:$PORT/record/stop" -H "Authorization: Bearer $TOKEN"
 marrow drive shot --stage final -o after.png
 marrow diff-png before.png after.png --diff-out diff.png --json
+marrow record --scenario script.json --out clip.webm
 ```
 
 For CI and headless recording workflows, validate specs with `marrow e2e --validate`, run property suites with `marrow prop`, record headless clips with `marrow record`, check golden PNGs with `marrow snapshot`, and verify parity crops with `marrow parity`.

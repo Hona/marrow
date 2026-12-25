@@ -10331,6 +10331,16 @@ priv fn rt_agent_has_pending_work(a: agent.AgentServer) -> bool {
     false
 }
 
+priv fn rt_host_record_mode(is_server_host: bool) -> u8 {
+    // LiveMvidPboRing is retired on 26.4.1 and no Renderpearl MVID readback or
+    // in-process ffmpeg encoder is wired yet; fail closed until readback lands.
+    if is_server_host {
+        agent.RECORD_MODE_SERVER
+    } else {
+        agent.RECORD_MODE_UNSUPPORTED
+    }
+}
+
 priv fn poll_control_inner(
     mut core: RuntimeCore,
     frame_addr: u64,
@@ -10394,6 +10404,7 @@ priv fn poll_control_inner(
         || wire.get_u32_le(core.frame.bytes, wire.HF_MC_VERSION_ID) == wire.MC_26_4_1
     let is_server_host: bool = (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32
     core.agent.host_screenshot_enabled = !core.gl_ready && !is_server_host && is_mc_264
+    core.agent.host_record_mode = rt_host_record_mode(is_server_host)
     core.agent.host_asset_reload_mode = if is_server_host {
         agent.ASSET_RELOAD_MODE_SERVER
     } else if is_mc_264 {
@@ -10765,7 +10776,9 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         core_sl56[0u64].agent = agent.new_offline(core_sl56[0u64].game_dir, core_sl56[0u64].mc_ver_str, "", 0u32)
     }
     core_sl56[0u64].agent.host_synth_input = prev_host_synth_input
-    if (core_sl56[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+    let is_server_init: bool = (core_sl56[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32
+    core_sl56[0u64].agent.host_record_mode = rt_host_record_mode(is_server_init)
+    if is_server_init {
         core_sl56[0u64].agent.host_asset_reload_mode = agent.ASSET_RELOAD_MODE_SERVER
     }
 

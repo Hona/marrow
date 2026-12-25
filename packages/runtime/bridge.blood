@@ -862,8 +862,6 @@ priv fn mvid_resolve_path(game_dir: str, out_path: str) -> str {
 
 priv fn mvid_session_matches(rec: video.RecordSession) -> bool {
     rec.config.codec == video.RecordCodec.MvidRle
-        || rec.out_path.ends_with(".mvid")
-        || (rec.config.codec != video.RecordCodec.PngSeq && rec.out_path.len() == 0u64)
 }
 
 priv fn mvid_drain_ring_to_idle(mut rec: video.RecordSession) {

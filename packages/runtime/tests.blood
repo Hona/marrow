@@ -1467,7 +1467,7 @@ test "mvid_recording_fixed_step_and_realtime_roundtrip" {
             max_frames: 0u64,
             pbo_depth: 2u8,
             pace: video.PaceMode.Realtime,
-            codec: video.RecordCodec.Mp4H264,
+            codec: video.RecordCodec.MvidRle,
             flip_y: false,
             stage: video.STAGE_FINAL,
         }
@@ -1493,6 +1493,131 @@ test "mvid_recording_fixed_step_and_realtime_roundtrip" {
         assert rt_stream.header.flags == video.MVID_FLAG_RLE_RGBA8
         assert rt_stream.frames[0u64].frame_idx == 1u64
         assert rt_stream.frames[1u64].frame_idx == 3u64
+
+        // 3. Non-MvidRle codecs are never silently captured as MVID1, even for .mvid or empty out_path.
+        let non_mvid: [video.RecordCodec; 3] = [
+            video.RecordCodec.Mp4H264,
+            video.RecordCodec.WebmVp9,
+            video.RecordCodec.PngSeq,
+        ]
+        let fake_mvid: str = path_join(out_dir, "must_not_exist.mvid")
+        for codec in non_mvid {
+            let cfg_bad: video.RecordConfig = cfg_rt
+            cfg_bad.codec = codec
+            core.agent.rec = video.RecordSession.start(cfg_bad, fake_mvid, 20_000_000u64)
+            assert !mvid_capture_rgba_frame(mut core, 2i32, 2i32, f0_px.view_of())
+            assert !core.mvid.active
+            core.agent.rec = video.RecordSession.start(cfg_bad, "", 30_000_000u64)
+            assert !mvid_capture_rgba_frame(mut core, 2i32, 2i32, f0_px.view_of())
+            assert !core.mvid.active
+        }
+        let fake_exists: bool = try { let _ = std.sys.Fs.lstat(fake_mvid)?; true } catch { std.sys.IoError { .. } => false }
+        assert !fake_exists
+    }
+}
+
+test "record_start_fails_closed_on_mc264_without_creating_captures_dir" {
+    provide { sys.SysC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let game_dir: str = test_temp_subdir("rec-852")
+        std.sys.Fs.make_dir_all(game_dir)?
+        let cap_dir: str = path_join(path_join(game_dir, ".marrow"), "captures")
+        let tok: str = "secret-token-rec-852"
+        let port: u32 = 43285u32
+
+        let core: RuntimeCore = RuntimeCore.new()
+        assert core.agent.host_record_mode == agent.RECORD_MODE_UNSUPPORTED
+        assert rt_host_record_mode(false) == agent.RECORD_MODE_UNSUPPORTED
+        assert rt_host_record_mode(true) == agent.RECORD_MODE_SERVER
+
+        core.game_dir = game_dir.clone()
+        core.mc_version = wire.MC_26_4_1
+        core.agent = agent.new_offline(game_dir, "26.4.1", tok, port)
+        core.agent.host_record_mode = rt_host_record_mode(false)
+        wire.put_i32_le(mut core.frame.bytes, wire.HF_FB_WIDTH, 1280i32)
+        wire.put_i32_le(mut core.frame.bytes, wire.HF_FB_HEIGHT, 720i32)
+        wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_VERSION_ID, wire.MC_26_4_1)
+        let ctx: ui.UiContext = ui.UiContext.new()
+
+        // 1. Live dispatch_agent_http rejects codec mp4 (issue #852) with 501 and leaves .marrow/captures absent.
+        let r_mp4: Vec<u8> = test_http_req(
+            "POST",
+            "/record/start",
+            tok,
+            port,
+            "{\"width\":1280,\"height\":720,\"pace\":\"realtime\",\"fps\":30,\"codec\":\"mp4\",\"stage\":\"final\",\"crf\":20,\"out_path\":\"demo_raw.mp4\"}",
+        )
+        let .Some(s_mp4) = dispatch_agent_http(mut core, mut ctx, 1i32, r_mp4.view_of()) else { assert false; return }
+        assert test_http_status(s_mp4) == 501u16
+        let t_mp4: str = std.text.from_utf8_lossy(s_mp4.view_of())
+        assert t_mp4.contains("\"unsupported_codec\"") && t_mp4.contains("\"mp4_h264\"")
+        assert core.agent.rec.state == video.RecordState.Idle && !core.mvid.active
+
+        // 2. Live dispatch_agent_http also rejects codec mvid on 26.4.1 (no Renderpearl readback yet).
+        let r_mvid: Vec<u8> = test_http_req(
+            "POST",
+            "/record/start",
+            tok,
+            port,
+            "{\"width\":2,\"height\":2,\"pace\":\"fixed_step\",\"fps\":30,\"codec\":\"mvid\",\"out_path\":\"demo_raw.mvid\"}",
+        )
+        let .Some(s_mvid) = dispatch_agent_http(mut core, mut ctx, 2i32, r_mvid.view_of()) else { assert false; return }
+        assert test_http_status(s_mvid) == 501u16
+        assert std.text.from_utf8_lossy(s_mvid.view_of()).contains("\"recording_unavailable\"")
+        assert core.agent.rec.state == video.RecordState.Idle && !core.mvid.active
+        assert wire.get_u32_le(core.frame.bytes, wire.HF_CLOCK_MODE) == wire.CLOCK_MODE_WALL
+
+        // 3. Absolute out_path returns 400 with a message explaining .marrow/captures/ confinement.
+        let r_abs: Vec<u8> = test_http_req(
+            "POST",
+            "/record/start",
+            tok,
+            port,
+            "{\"codec\":\"mp4\",\"out_path\":\"C:/tmp/demo_raw.mp4\"}",
+        )
+        let .Some(s_abs) = dispatch_agent_http(mut core, mut ctx, 3i32, r_abs.view_of()) else { assert false; return }
+        assert test_http_status(s_abs) == 400u16
+        let t_abs: str = std.text.from_utf8_lossy(s_abs.view_of())
+        assert t_abs.contains("\"bad_record\"") && t_abs.contains(".marrow/captures/")
+
+        let cap_exists: bool = try { let _ = std.sys.Fs.lstat(cap_dir)?; true } catch { std.sys.IoError { .. } => false }
+        assert !cap_exists
+
+        // 4. Dedicated server mode fails closed with 409.
+        core.agent.host_record_mode = rt_host_record_mode(true)
+        let .Some(s_srv) = dispatch_agent_http(mut core, mut ctx, 4i32, r_mvid.view_of()) else { assert false; return }
+        assert test_http_status(s_srv) == 409u16
+        assert std.text.from_utf8_lossy(s_srv.view_of()).contains("\"dedicated_server\"")
+
+        // 5. Non-regular leaf (directory) under .marrow/captures/ returns 403 forbidden_path with message,
+        //    and when RECORD_MODE_MVID is enabled, a valid .mvid round-trips through dispatch_agent_http.
+        std.sys.Fs.make_dir_all(path_join(cap_dir, "as_dir.mvid"))?
+        core.agent.host_record_mode = agent.RECORD_MODE_MVID
+        let r_dir: Vec<u8> = test_http_req("POST", "/record/start", tok, port, "{\"codec\":\"mvid\",\"out_path\":\"as_dir.mvid\"}")
+        let .Some(s_dir) = dispatch_agent_http(mut core, mut ctx, 5i32, r_dir.view_of()) else { assert false; return }
+        assert test_http_status(s_dir) == 403u16
+        let t_dir: str = std.text.from_utf8_lossy(s_dir.view_of())
+        assert t_dir.contains("\"forbidden_path\"") && t_dir.contains(".marrow/captures/")
+
+        let r_ok: Vec<u8> = test_http_req(
+            "POST",
+            "/record/start",
+            tok,
+            port,
+            "{\"width\":2,\"height\":2,\"pace\":\"fixed_step\",\"fps\":30,\"codec\":\"mvid\",\"out_path\":\"ok.mvid\",\"flip_y\":false}",
+        )
+        let .Some(s_ok) = dispatch_agent_http(mut core, mut ctx, 6i32, r_ok.view_of()) else { assert false; return }
+        assert test_http_status(s_ok) == 200u16
+        let px: Vec<u8> = Vec.filled<u8>(16u64, 90u8)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 7u64)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_WALL_TIME_NS, 5_000_000u64)
+        assert mvid_capture_rgba_frame(mut core, 2i32, 2i32, px.view_of())
+        let r_stop: Vec<u8> = test_http_req("POST", "/record/stop", tok, port, "{}")
+        let .Some(s_stop) = dispatch_agent_http(mut core, mut ctx, 7i32, r_stop.view_of()) else { assert false; return }
+        assert test_http_status(s_stop) == 200u16
+        mvid_finalize(mut core)
+        let ok_raw: Vec<u8> = std.sys.Fs.read(path_join(cap_dir, "ok.mvid"))?
+        let ok_stream: video.MvidStream = video.decode_mvid_stream(ok_raw.view_of(), 64u64, 16u32)?
+        assert ok_stream.header.frame_count == 1u32
     }
 }
 
