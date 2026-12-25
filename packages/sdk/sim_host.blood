@@ -4203,15 +4203,51 @@ priv fn sim_spawn_entity_locked(
     eid
 }
 
-// Resolves a `player_entity(player_id)` handle to the matching `SimPlayer`'s backing handle in
-// `st.entities` when `entity` is not itself a live `st.entities` slot handle.
+// Returns the live handle at `slot` in `st.entities` when `slot` is non-zero, alive, and not a
+// `SimPlayer` backing entity, or `ai.ENTITY_NULL` otherwise.
+@budget(max_heap_allocs: 0)
+priv fn sim_find_live_non_player_slot_locked(st: SimState, slot: u32) -> ai.EntityId {
+    if slot == 0u32 {
+        return ai.ENTITY_NULL
+    }
+    let .Some(live) = ai.EntityWorld.id_at(st.entities, slot) else {
+        return ai.ENTITY_NULL
+    }
+    let pi: u64 = 0u64
+    while pi < st.players.len() {
+        if st.players[pi].entity_id.bits == live.bits {
+            return ai.ENTITY_NULL
+        }
+        pi += 1u64
+    }
+    live
+}
+
+// Resolves a live-shaped (`LIVE_ENTITY_GEN = 1`) handle to its backing handle in `st.entities`
+// when `entity` is not itself a live `st.entities` slot handle. While `st.spawn.current_event` is
+// `SPAWN_KIND_FINALIZE`, `spawn_event_entity_id(ev)` resolves to the pinned non-player entity (or
+// the live non-player entity at slot `ev.player_id` when `current_event` was assigned directly),
+// matching `Mc264SpawnHooks.findActiveFinalizingMob`. Otherwise `player_entity(player_id)` maps to
+// the matching `SimPlayer`'s backing handle.
 @budget(max_heap_allocs: 0)
 priv fn sim_resolve_entity_locked(st: SimState, entity: ai.EntityId) -> ai.EntityId {
     if entity.bits == 0u64 || ai.EntityWorld.index_of(st.entities, entity) is .Some(_) {
         return entity
     }
-    if entity_player_id(entity) is .Some(pid) {
-        if find_player_idx(st, pid) is .Some(pi) {
+    if entity_player_id(entity) is .Some(raw_id) {
+        if st.spawn.current_event is .Some(ev) {
+            if ev.kind == SPAWN_KIND_FINALIZE && ev.player_id == raw_id {
+                let pinned: ai.EntityId = st.spawn.finalizing_entity
+                if !ai.EntityId.is_null(pinned) && ai.EntityId.index(pinned) == raw_id {
+                    return pinned
+                }
+                let live: ai.EntityId = sim_find_live_non_player_slot_locked(st, raw_id)
+                if !ai.EntityId.is_null(live) {
+                    return live
+                }
+            }
+        }
+        if find_player_idx(st, raw_id) is .Some(pi) {
             return st.players[pi].entity_id
         }
     }
@@ -5844,9 +5880,10 @@ pub fn sim_set_entity_target(
     if entity.bits == 0u64 {
         return
     }
-    let bits: u64 = entity.bits
-    let clean_target: ai.EntityId = if target.bits == bits { ai.ENTITY_NULL } else { target }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+        let target_bits: u64 = sim_resolve_entity_locked(st, target).bits
+        let clean_target: ai.EntityId = if target_bits == bits { ai.ENTITY_NULL } else { target }
         let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, bits)
         ex.target = clean_target
         if !sim_entity_extras_is_empty(ex) {
@@ -5858,10 +5895,11 @@ pub fn sim_set_entity_target(
 /// Returns the simulated attack target for `entity`, or `ai.ENTITY_NULL` when null, dead, or unset.
 @budget(max_heap_allocs: 0)
 pub fn sim_entity_target_locked(st: SimState, entity: ai.EntityId) -> ai.EntityId {
-    if entity.bits == 0u64 || ai.EntityWorld.index_of(st.entities, entity) is .None {
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if resolved.bits == 0u64 || ai.EntityWorld.index_of(st.entities, resolved) is .None {
         return ai.ENTITY_NULL
     }
-    let .Some(ex) = st.entity_extras.get_view(entity.bits) else {
+    let .Some(ex) = st.entity_extras.get_view(resolved.bits) else {
         return ai.ENTITY_NULL
     }
     ex.target
@@ -5935,7 +5973,8 @@ pub fn sim_entity_item_details_locked(st: SimState, entity: ai.EntityId, hand: u
 /// Returns the simulated `EntityInfo` of `entity`, or `.None` when it is null or not alive. The type
 /// hash comes from `sim_add_entity` or `sim_register_def` under `content.TBL_ENTITY`, and `flags`
 /// reflects `sim_set_entity_flags` (`0` by default). Also resolves `player_entity(player_id)` to
-/// the matching `SimPlayer`'s backing entity.
+/// the matching `SimPlayer`'s backing entity and an active `SPAWN_KIND_FINALIZE`
+/// `spawn_event_entity_id(ev)` to its backing non-player entity.
 @budget(max_heap_allocs: 0)
 pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<EntityInfo> {
     let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)

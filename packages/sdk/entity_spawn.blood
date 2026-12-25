@@ -369,6 +369,9 @@ pub struct SimJigsawPoolAddition {
 pub struct SimSpawnState {
     /// Active simulated `HOOK_ENTITY_SPAWN` event.
     pub current_event: Option<EntitySpawnEvent>
+    /// Backing `SimState.entities` handle pinned when `sim_set_entity_spawn_event` installs a
+    /// `SPAWN_KIND_FINALIZE` event, so slot reuse cannot redirect a stale finalizing handle.
+    priv finalizing_entity: ai.EntityId
     /// Packed `Data.entity_type_categories` snapshot (`.None` returns `-1`).
     pub entity_type_categories: Option<Vec<u8>>
     /// Custom `fluid_hash -> 0x00RRGGBB` overrides for `Data.fluid_tint`.
@@ -383,6 +386,7 @@ pub struct SimSpawnState {
 pub fn SimSpawnState.new() -> SimSpawnState {
     SimSpawnState {
         current_event: .None
+        finalizing_entity: ai.ENTITY_NULL
         entity_type_categories: .None
         fluid_tints: Map.new<u64, u32>()
         projectiles: Vec.new<SimProjectileSpawn>()
@@ -391,9 +395,23 @@ pub fn SimSpawnState.new() -> SimSpawnState {
 }
 
 /// Sets or clears the active simulated `HOOK_ENTITY_SPAWN` event on `s`.
+///
+/// While a `SPAWN_KIND_FINALIZE` event with a non-zero `player_id` is active, `SimHost` resolves
+/// `spawn_event_entity_id(ev)` (generation `1`) to the live non-player entity in
+/// `SimState.entities` at slot `ev.player_id`, pinned to its generation at the time of this call
+/// (matching `Mc264SpawnHooks.findActiveFinalizingMob`).
 pub fn sim_set_entity_spawn_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: Option<EntitySpawnEvent>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        let pinned: ai.EntityId = match ev {
+            .Some(e) => if e.kind == SPAWN_KIND_FINALIZE && e.player_id != 0u32 {
+                sim_find_live_non_player_slot_locked(st, e.player_id)
+            } else {
+                ai.ENTITY_NULL
+            },
+            .None => ai.ENTITY_NULL,
+        }
         st.spawn.current_event = ev
+        st.spawn.finalizing_entity = pinned
     })
 }
 

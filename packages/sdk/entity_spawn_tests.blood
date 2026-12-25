@@ -85,3 +85,183 @@ test "EntitySpawnEvent 48B codec, SimHost spawn/categories/fluid_tint/projectile
         assert st.spawn.jigsaw_additions.len() == 1u64
     })
 }
+
+@budget(max_heap_allocs: 0)
+priv fn es787_lookup_zero_alloc(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    ev: EntitySpawnEvent,
+    want_type: u64,
+    want_target: ai.EntityId,
+    mut name_buf: [u8],
+) -> bool {
+    let feid: ai.EntityId = spawn_event_entity_id(ev)
+    provide { SimHost(s) } {
+        let .Some(info) = WorldRead.entity_get(feid) else { return false }
+        let u: Option<(u64, u64)> = WorldRead.entity_uuid(feid)
+        let n: i64 = WorldRead.entity_custom_name(feid, mut name_buf)
+        let item: StackHandle = WorldRead.entity_item(feid, ENTITY_HAND_MAIN)
+        let det: Option<ItemDetails> = WorldRead.entity_item_details(feid, ENTITY_HAND_MAIN)
+        let tgt: ai.EntityId = WorldRead.entity_target(feid)
+        info.type_hash == want_type
+            && info.flags == ENTITY_FLAG_HOSTILE
+            && info.pos.x == 40.0f64
+            && u == .Some((700u64, 800u64))
+            && n == 5i64
+            && stack_is(item, "minecraft:bow")
+            && det.is_some()
+            && tgt == want_target
+    }
+}
+
+priv fn es787_spawn_ev(kind: u8, raw_id: u32, type_hash: u64) -> EntitySpawnEvent {
+    EntitySpawnEvent {
+        kind: kind
+        reason: SPAWN_REASON_NATURAL
+        category: MOB_CAT_MONSTER
+        flags: 0u8
+        dim: 0i32
+        player_id: raw_id
+        pad: 0u32
+        entity_type_hash: type_hash
+        x: 40.0f64
+        y: 64.0f64
+        z: 0.0f64
+    }
+}
+
+test "issue_787_sim_host_resolves_finalize_spawn_event_entity_id" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let p_pos: Vec3d = Vec3d { x: 1.0f64, y: 64.0f64, z: 0.0f64 }
+    let m1_pos: Vec3d = Vec3d { x: 10.0f64, y: 64.0f64, z: 0.0f64 }
+    let skel_pos: Vec3d = Vec3d { x: 40.0f64, y: 64.0f64, z: 0.0f64 }
+    let skel_hash: u64 = prim.id_hash_full("minecraft:skeleton")
+    let zombie_hash: u64 = prim.id_hash_full("minecraft:zombie")
+    let cow_hash: u64 = prim.id_hash_full("minecraft:cow")
+
+    // Slot 0: player 1. Slot 1: zombie (overlaps player_id 1). Slots 2-3: filler. Slot 4: skeleton.
+    let p1: ai.EntityId = sim_add_player(s, 1u32, 0i32, p_pos)
+    let m1: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, m1_pos, 0.3f32, 1.95f32, 20.0f32)
+    let _m2: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, m1_pos, 0.3f32, 1.95f32, 20.0f32)
+    let _m3: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, m1_pos, 0.3f32, 1.95f32, 20.0f32)
+    let skel: ai.EntityId = sim_add_entity(s, "minecraft:skeleton", 0i32, skel_pos, 0.3f32, 1.99f32, 20.0f32)
+    assert ai.EntityId.index(m1) == 1u32
+    assert skel.bits == ((2u64 << 32u64) | 4u64)
+
+    let bow: StackHandle = StackHandle {
+        key: resource.key_from_bits(prim.id_hash_full("minecraft:bow")),
+        amount: 1i64,
+        aux_val: 0u64,
+    }
+    let det: ItemDetails = ItemDetails {
+        max_stack: 1u32, damage: 0u32, max_damage: 384u32, potion_hash: 0u64,
+        enchant_count: 0u32, lore_lines: 0u32, book_pages: 0u32, flags: 0u32,
+    }
+
+    sim_set_entity_uuid(s, p1, .Some((10u64, 20u64)))
+    sim_set_entity_uuid(s, m1, .Some((111u64, 222u64)))
+    sim_set_entity_uuid(s, skel, .Some((700u64, 800u64)))
+    sim_set_entity_custom_name(s, skel, .Some("Bones"))
+    sim_set_entity_flags(s, skel, ENTITY_FLAG_HOSTILE)
+    sim_set_entity_item(s, skel, ENTITY_HAND_MAIN, bow)
+    sim_set_entity_item_details(s, skel, ENTITY_HAND_MAIN, .Some(det))
+    sim_set_entity_target(s, skel, p1)
+
+    let skel_raw: u32 = (skel.bits & 0xFFFF_FFFFu64).to_u32()
+    let ev: EntitySpawnEvent = es787_spawn_ev(SPAWN_KIND_FINALIZE, skel_raw, skel_hash)
+    let feid: ai.EntityId = spawn_event_entity_id(ev)
+    assert feid.bits == ((1u64 << 32u64) | 4u64)
+
+    // Outside SPAWN_KIND_FINALIZE, gen=1 mob slot handles do not resolve.
+    provide { SimHost(s) } {
+        assert WorldRead.entity_uuid(feid) is .None
+        assert WorldRead.entity_get(feid) is .None
+    }
+
+    // Active SPAWN_KIND_FINALIZE resolves spawn_event_entity_id(ev) to the gen=2 skeleton.
+    sim_set_entity_spawn_event(s, .Some(ev))
+    let name_buf: [u8; 16] = [0u8; 16]
+    assert es787_lookup_zero_alloc(s, ev, skel_hash, p1, mut name_buf)
+    assert std.bytes.eq(name_buf[0u64..5u64], "Bones")
+
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_set_velocity(feid, 0.5f32, 0.0f32, -0.25f32)
+        // Player 1 stays reachable; unrelated mob slots and wrong generations stay rejected.
+        assert WorldRead.entity_uuid(player_entity(1u32)) == .Some((10u64, 20u64))
+        assert WorldRead.entity_get(player_entity(2u32)) is .None
+        assert WorldRead.entity_get(ai.EntityId.from_parts(skel_raw, 99u32)) is .None
+        assert WorldRead.entity_get(ai.EntityId { bits: skel_raw.to_u64() }) is .None
+        assert WorldRead.entity_uuid(spawn_event_entity_id(es787_spawn_ev(SPAWN_KIND_FINALIZE, 0u32, skel_hash))) is .None
+    }
+    assert sim_entity_velocity(s, skel) == .Some((0.5f32, 0.0f32, -0.25f32))
+
+    // Non-finalize spawn events never redirect gen=1 handles to mob slots.
+    sim_set_entity_spawn_event(s, .Some(es787_spawn_ev(SPAWN_KIND_PHANTOM, skel_raw, skel_hash)))
+    provide { SimHost(s) } {
+        assert WorldRead.entity_uuid(feid) is .None
+        assert WorldRead.entity_get(feid) is .None
+    }
+    sim_set_entity_spawn_event(s, .Some(es787_spawn_ev(SPAWN_KIND_PHANTOM, 1u32, zombie_hash)))
+    provide { SimHost(s) } {
+        assert WorldRead.entity_uuid(player_entity(1u32)) == .Some((10u64, 20u64))
+    }
+
+    // When a finalizing mob's slot index matches a SimPlayer.id, SPAWN_KIND_FINALIZE picks the mob
+    // while active and restores player_entity(1) once cleared.
+    let ev_m1: EntitySpawnEvent = es787_spawn_ev(SPAWN_KIND_FINALIZE, ai.EntityId.index(m1), zombie_hash)
+    sim_set_entity_spawn_event(s, .Some(ev_m1))
+    provide { SimHost(s) } {
+        assert WorldRead.entity_uuid(spawn_event_entity_id(ev_m1)) == .Some((111u64, 222u64))
+    }
+    sim_set_entity_spawn_event(s, .None)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_uuid(player_entity(1u32)) == .Some((10u64, 20u64))
+        assert WorldRead.entity_uuid(feid) is .None
+        assert WorldRead.entity_uuid(skel) == .Some((700u64, 800u64))
+    }
+
+    // A slot backing a SimPlayer is never treated as a finalizing mob.
+    let p2: ai.EntityId = sim_add_player(s, 99u32, 0i32, p_pos)
+    let ev_p2: EntitySpawnEvent = es787_spawn_ev(SPAWN_KIND_FINALIZE, ai.EntityId.index(p2), skel_hash)
+    sim_set_entity_spawn_event(s, .Some(ev_p2))
+    provide { SimHost(s) } {
+        assert WorldRead.entity_get(spawn_event_entity_id(ev_p2)) is .None
+    }
+
+    // Despawning the finalizing mob and reusing its slot rejects the stale event handle until a
+    // new SPAWN_KIND_FINALIZE event pins the new generation (gen=3).
+    sim_set_entity_spawn_event(s, .Some(ev))
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_despawn(feid)
+        assert WorldRead.entity_get(feid) is .None
+        assert WorldRead.entity_uuid(feid) is .None
+        assert WorldRead.entity_get(skel) is .None
+    }
+    let cow: ai.EntityId = sim_add_entity(s, "minecraft:cow", 0i32, skel_pos, 0.45f32, 1.4f32, 10.0f32)
+    assert ai.EntityId.index(cow) == skel_raw && ai.EntityId.gen(cow) == 3u32
+    sim_set_entity_uuid(s, cow, .Some((900u64, 901u64)))
+    provide { SimHost(s) } {
+        assert WorldRead.entity_get(feid) is .None
+        assert WorldRead.entity_uuid(feid) is .None
+        assert WorldRead.entity_get(skel) is .None
+    }
+
+    let ev_cow: EntitySpawnEvent = es787_spawn_ev(SPAWN_KIND_FINALIZE, skel_raw, cow_hash)
+    sim_set_entity_spawn_event(s, .Some(ev_cow))
+    provide { SimHost(s) } {
+        assert WorldRead.entity_uuid(spawn_event_entity_id(ev_cow)) == .Some((900u64, 901u64))
+        let .Some(ci) = WorldRead.entity_get(spawn_event_entity_id(ev_cow)) else { assert false; return }
+        assert ci.type_hash == cow_hash
+        assert WorldRead.entity_get(skel) is .None
+    }
+
+    // Direct assignment to st.spawn.current_event (as used by HostBridge.sim) also resolves.
+    sim_set_entity_spawn_event(s, .None)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.spawn.current_event = .Some(ev_cow)
+    })
+    provide { SimHost(s) } {
+        assert WorldRead.entity_uuid(spawn_event_entity_id(ev_cow)) == .Some((900u64, 901u64))
+    }
+}
