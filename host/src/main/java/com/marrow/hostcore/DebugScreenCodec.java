@@ -24,7 +24,9 @@ public final class DebugScreenCodec {
     /** Exact byte size of {@code marrow.debug_key_region}. */
     public static final int DEBUG_KEY_MAILBOX_BYTES = 24;
 
-    // ---- CFG_HOST_SYNC_CALL opcodes (200..210; disjoint from PlayerOpsCodec 1..6 and HostCallCodec 100..199) ----
+    // ---- CFG_HOST_SYNC_CALL opcodes (reserved 200..299; canonical table in HostCallCodec) ----
+    public static final int DEBUG_SYNC_OP_BASE = 200;
+    public static final int DEBUG_SYNC_OP_END = 299;
 
     public static final int SYNC_OP_DEBUG_OVERLAY_STATE = 200;
     public static final int SYNC_OP_DEBUG_OVERLAY_CONTROL = 201;

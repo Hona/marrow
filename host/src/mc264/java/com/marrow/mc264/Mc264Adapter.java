@@ -1024,7 +1024,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     ? -1
                     : Mc264DebugScreen.handleSyncCall(this, op, in, inLen, out, outCap);
             }
-            if (op >= com.marrow.hostcore.HostCallCodec.HC_BLOCK_OPS_BASE) {
+            if (com.marrow.hostcore.HostCallCodec.isHostCallOp(op)) {
                 return Mc264BlockOps.handleHostCall(this, op, in, inLen, out, outCap);
             }
             if (PublishedSlotTable.isContainerSyncOp(op)) {
@@ -1670,6 +1670,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (stack != null && !stack.isEmpty()) {
             mc.player.displayItemActivation(stack);
+            if (mc.particleEngine != null && mc.level != null) {
+                mc.particleEngine.createTrackingEmitter(asPlayer(mc.player), ParticleTypes.TOTEM_OF_UNDYING, 30);
+            }
         }
     }
 
@@ -3427,6 +3430,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
                     if (playerId == 0 || sp.getId() == playerId) {
+                        if (sp.isPassenger()) {
+                            sp.stopRiding();
+                        }
                         boolean ok = sp.teleportTo(dst, x, y, z, java.util.Set.of(), yaw, pitch, false);
                         if (ok) {
                             sp.resetFallDistance();
@@ -14273,7 +14279,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || player == null) {
             return;
         }
-        if (returnCarriedInventoryMenuItem(player, true)) {
+        if (returnCarriedInventoryMenuItem(player, true, true)) {
             AbstractContainerMenu menu = player.containerMenu;
             if (menu != null && player.connection != null) {
                 menu.broadcastChanges();
@@ -14332,6 +14338,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         );
     }
 
+    private static final ThreadLocal<java.util.ArrayDeque<ServerPlayer>> SUPPRESSED_DEATH_LOOT =
+        ThreadLocal.withInitial(java.util.ArrayDeque::new);
+
     public static void onPlayerDeath(ServerPlayer player, DamageSource source) {
         Mc264Adapter ad = active;
         if (ad == null || player == null) {
@@ -14340,48 +14349,88 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.runtime.isDedicatedServer()) {
             ad.runtime.ensureServerInitialized();
         }
-        Mc264EntityInspect.onServerPlayerDeath(ad, player, source);
-        if (!ad.runtime.hasActiveExtHooks()) {
+        ServerLevel level = player.level();
+        boolean keepInv = (level != null && Boolean.TRUE.equals(level.getGameRules().get(GameRules.KEEP_INVENTORY)))
+            || player.isSpectator();
+        int livingRc = Mc264EntityInspect.onServerPlayerDeath(ad, player, source);
+        int rc = 0;
+        if (ad.runtime.hasActiveExtHooks()) {
+            int dim = level != null ? dimensionId(level) : 0;
+            long damageTypeHash = 0L;
+            Entity attacker = null;
+            Entity direct = null;
+            int flags = keepInv ? HostCoreRuntime.PLAYER_DEATH_FLAG_KEEP_INVENTORY : 0;
+            if (source != null) {
+                attacker = source.getEntity();
+                direct = source.getDirectEntity();
+                Optional<ResourceKey<DamageType>> dtKey = source.typeHolder().unwrapKey();
+                if (dtKey.isPresent()) {
+                    damageTypeHash = Xxh64.hash(dtKey.get().identifier().toString());
+                }
+                if (source.isDirect()) {
+                    flags |= HostCoreRuntime.PLAYER_DEATH_FLAG_DIRECT;
+                }
+                if (source.is(DamageTypeTags.IS_PROJECTILE)) {
+                    flags |= HostCoreRuntime.PLAYER_DEATH_FLAG_PROJECTILE;
+                }
+            }
+            if (ad.runtime.isEntityMirrorActive()) {
+                ad.streamJoinedPlayer(player);
+            }
+            rc = ad.runtime.dispatchPlayerDeath(
+                liveEntityId(player.getId()),
+                dim,
+                player.getX(),
+                player.getY(),
+                player.getZ(),
+                damageTypeHash,
+                attacker != null ? liveEntityId(attacker.getId()) : 0L,
+                direct != null ? liveEntityId(direct.getId()) : 0L,
+                flags
+            );
+        }
+        if (!keepInv && ((rc | livingRc) & HostAbi.OUT_SUPPRESS_VANILLA_DROPS) != 0) {
+            java.util.ArrayDeque<ServerPlayer> q = SUPPRESSED_DEATH_LOOT.get();
+            if (!q.contains(player)) {
+                q.addLast(player);
+            }
+        }
+    }
+
+    /** Exit (finally) hook on {@code ServerPlayer.die(DamageSource)} clearing any latched drop suppression. */
+    public static void onAfterPlayerDeath(ServerPlayer player) {
+        if (player == null) {
             return;
         }
-        ServerLevel level = player.level();
-        int dim = level != null ? dimensionId(level) : 0;
-        long damageTypeHash = 0L;
-        Entity attacker = null;
-        Entity direct = null;
-        int flags = 0;
-        if (source != null) {
-            attacker = source.getEntity();
-            direct = source.getDirectEntity();
-            Optional<ResourceKey<DamageType>> dtKey = source.typeHolder().unwrapKey();
-            if (dtKey.isPresent()) {
-                damageTypeHash = Xxh64.hash(dtKey.get().identifier().toString());
-            }
-            if (source.isDirect()) {
-                flags |= HostCoreRuntime.PLAYER_DEATH_FLAG_DIRECT;
-            }
-            if (source.is(DamageTypeTags.IS_PROJECTILE)) {
-                flags |= HostCoreRuntime.PLAYER_DEATH_FLAG_PROJECTILE;
-            }
+        java.util.ArrayDeque<ServerPlayer> q = SUPPRESSED_DEATH_LOOT.get();
+        if (!q.isEmpty()) {
+            q.removeLastOccurrence(player);
         }
-        if ((level != null && Boolean.TRUE.equals(level.getGameRules().get(GameRules.KEEP_INVENTORY)))
-            || player.isSpectator()) {
-            flags |= HostCoreRuntime.PLAYER_DEATH_FLAG_KEEP_INVENTORY;
+    }
+
+    /**
+     * Head-veto hook on {@code LivingEntity.dropAllDeathLoot(ServerLevel, DamageSource)}.
+     * Skips vanilla item and XP drops when {@link #onPlayerDeath} latched
+     * {@link HostAbi#OUT_SUPPRESS_VANILLA_DROPS}, clearing the corpse without altering {@code Player.score}.
+     */
+    public static boolean shouldSuppressDeathLoot(LivingEntity entity) {
+        if (!(entity instanceof ServerPlayer sp)) {
+            return false;
         }
-        if (ad.runtime.isEntityMirrorActive()) {
-            ad.streamJoinedPlayer(player);
+        java.util.ArrayDeque<ServerPlayer> q = SUPPRESSED_DEATH_LOOT.get();
+        if (q.isEmpty() || !q.contains(sp)) {
+            return false;
         }
-        ad.runtime.dispatchPlayerDeath(
-            liveEntityId(player.getId()),
-            dim,
-            player.getX(),
-            player.getY(),
-            player.getZ(),
-            damageTypeHash,
-            attacker != null ? liveEntityId(attacker.getId()) : 0L,
-            direct != null ? liveEntityId(direct.getId()) : 0L,
-            flags
-        );
+        sp.getInventory().clearContent();
+        sp.getInventory().setChanged();
+        sp.experienceLevel = 0;
+        sp.experienceProgress = 0.0f;
+        sp.totalExperience = 0;
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.forceRepublishServerPlayerInventory(sp, liveEntityId(sp.getId()));
+        }
+        return true;
     }
 
     /**
@@ -14441,8 +14490,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private static boolean returnCarriedInventoryMenuItem(ServerPlayer player, boolean sendPacket) {
+        return returnCarriedInventoryMenuItem(player, sendPacket, false);
+    }
+
+    private static boolean returnCarriedInventoryMenuItem(ServerPlayer player, boolean sendPacket, boolean allowAnyMenu) {
         AbstractContainerMenu menu = player.containerMenu;
-        if (menu == null || menu != player.inventoryMenu) {
+        if (menu == null || (!allowAnyMenu && menu != player.inventoryMenu)) {
             return false;
         }
         ItemStack carried = menu.getCarried();

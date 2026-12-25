@@ -25,16 +25,21 @@ import java.util.List;
  * mod drains them or the world resets via {@link #clearAll()}.
  */
 public final class PublishedSlotTable {
+    /** Inclusive start of {@link PublishedSlotTable}'s reserved {@code CFG_HOST_SYNC_CALL} range (see {@link HostCallCodec}). */
+    public static final int CONTAINER_SYNC_OP_BASE = 50;
+    /** Inclusive end of {@link PublishedSlotTable}'s reserved {@code CFG_HOST_SYNC_CALL} range (see {@link HostCallCodec}). */
+    public static final int CONTAINER_SYNC_OP_END = 99;
+
     /** Synchronous host upcall opcode: publish or CAS-update one slot. */
-    public static final int SYNC_OP_PUBLISH_SLOT = 7;
+    public static final int SYNC_OP_PUBLISH_SLOT = 50;
     /** Synchronous host upcall opcode: unpublish one slot or an entire position. */
-    public static final int SYNC_OP_UNPUBLISH = 8;
+    public static final int SYNC_OP_UNPUBLISH = 51;
     /** Synchronous host upcall opcode: drain ordered pending deltas for one owner. */
-    public static final int SYNC_OP_DRAIN_DELTAS = 9;
+    public static final int SYNC_OP_DRAIN_DELTAS = 52;
     /** Synchronous host upcall opcode: suspend/remove active slots for one unloaded owner. */
-    public static final int SYNC_OP_UNLOAD_OWNER = 10;
+    public static final int SYNC_OP_UNLOAD_OWNER = 53;
     /** Synchronous host upcall opcode: suspend/remove all active slots while keeping deltas. */
-    public static final int SYNC_OP_UNLOAD_ALL = 11;
+    public static final int SYNC_OP_UNLOAD_ALL = 54;
 
     /** Maximum distinct active {@code (dim, x, y, z)} positions. */
     public static final int MAX_POSITIONS = 16_384;

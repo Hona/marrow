@@ -171,12 +171,14 @@ public final class ContainerTransferTest {
         check(out2 == -10L && ext.counts[3] == 0 && ext.totalOfTemplate() == 16 && ext.changedCalls == 4, "partial extract");
     }
     private static void testPublishedSlotTableValidationAndCodec() {
-        // 0. SYNC_OP_* disjointness against PlayerOpsCodec (1..6).
-        check(PublishedSlotTable.SYNC_OP_PUBLISH_SLOT > PlayerOpsCodec.SYNC_OP_ENTITY_DATA_SET, "SYNC_OP disjoint from PlayerOpsCodec");
+        // 0. SYNC_OP_* disjointness against PlayerOpsCodec (1..49) and HostCallCodec (100..199).
+        check(PublishedSlotTable.SYNC_OP_PUBLISH_SLOT > PlayerOpsCodec.PLAYER_SYNC_OP_END, "SYNC_OP disjoint from PlayerOpsCodec");
         check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DATA_SET), "op 6 not container sync op");
-        check(PublishedSlotTable.isContainerSyncOp(PublishedSlotTable.SYNC_OP_PUBLISH_SLOT), "op 7 is container sync op");
-        check(PublishedSlotTable.isContainerSyncOp(PublishedSlotTable.SYNC_OP_UNLOAD_ALL), "op 11 is container sync op");
-        check(!PublishedSlotTable.isContainerSyncOp(PublishedSlotTable.SYNC_OP_UNLOAD_ALL + 1), "op 12 not container sync op");
+        check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "op 7 not container sync op");
+        check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_ITEM_TAKE), "op 12 not container sync op");
+        check(PublishedSlotTable.isContainerSyncOp(PublishedSlotTable.SYNC_OP_PUBLISH_SLOT), "op 50 is container sync op");
+        check(PublishedSlotTable.isContainerSyncOp(PublishedSlotTable.SYNC_OP_UNLOAD_ALL), "op 54 is container sync op");
+        check(!PublishedSlotTable.isContainerSyncOp(PublishedSlotTable.SYNC_OP_UNLOAD_ALL + 1), "op 55 not container sync op");
         check(PublishedSlotTable.SYNC_OP_UNLOAD_ALL < HostCallCodec.HC_BLOCK_OPS_BASE, "SYNC_OP disjoint from HostCallCodec");
 
         // 1. Wire codec round-trips.

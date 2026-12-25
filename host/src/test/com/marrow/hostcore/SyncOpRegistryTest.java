@@ -1,0 +1,258 @@
+package com.marrow.hostcore;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Fails closed if any two internal {@link HostCoreRuntime#CFG_HOST_SYNC_CALL} opcodes collide,
+ * escape their reserved range, overlap across dispatch predicates, or drift between Java and Blood.
+ * Also guards uniqueness of {@link HostQueryCodec}{@code .OP_*} and {@link PlayerOpsCodec}{@code .SUB_*}.
+ */
+public final class SyncOpRegistryTest {
+    private static final Pattern JAVA_SYNC_CONST = Pattern.compile(
+        "\\bstatic\\s+final\\s+int\\s+(SYNC_OP_[A-Z0-9_]+|HC_[A-Z0-9_]+)\\s*=\\s*(-?\\d+)\\s*;"
+    );
+    private static final Pattern BLOOD_SYNC_CONST = Pattern.compile(
+        "\\b(?:pub|priv)\\s+const\\s+(SYNC_OP_[A-Z0-9_]+|HC_[A-Z0-9_]+)\\s*:\\s*u32\\s*=\\s*(\\d+)u32\\b"
+    );
+    private static final Pattern BLOOD_RAW_SYNC_CALL = Pattern.compile(
+        "msys_host_sync_call\\s*\\(\\s*[^,]+,\\s*(\\d+(?:u32)?)\\s*,"
+    );
+
+    private static int checks;
+
+    private SyncOpRegistryTest() {}
+
+    private static void check(boolean cond, String msg) {
+        checks++;
+        if (!cond) {
+            throw new AssertionError("[SyncOpRegistryTest] " + msg);
+        }
+    }
+
+    private static boolean isSyncOpcodeName(String name) {
+        if (name.startsWith("HC_ERR_") || name.endsWith("_BASE") || name.endsWith("_END")) {
+            return false;
+        }
+        return name.startsWith("SYNC_OP_") || name.startsWith("HC_");
+    }
+
+    private static String canonicalBloodName(String javaOwnerSimple, String javaField) {
+        if ("PublishedSlotTable".equals(javaOwnerSimple) && javaField.startsWith("SYNC_OP_")) {
+            return "SYNC_OP_CONTAINER_" + javaField.substring("SYNC_OP_".length());
+        }
+        return javaField;
+    }
+
+    private static void checkReflectedClass(
+        Class<?> cls,
+        int minInclusive,
+        int maxInclusive,
+        Map<Integer, String> seen
+    ) throws IllegalAccessException {
+        int found = 0;
+        for (Field f : cls.getDeclaredFields()) {
+            int mods = f.getModifiers();
+            if (!Modifier.isStatic(mods) || !Modifier.isFinal(mods) || f.getType() != int.class) {
+                continue;
+            }
+            String name = f.getName();
+            if (!isSyncOpcodeName(name)) {
+                continue;
+            }
+            int val = f.getInt(null);
+            String label = cls.getSimpleName() + "." + name;
+            check(val >= minInclusive && val <= maxInclusive,
+                label + "=" + val + " outside reserved range " + minInclusive + ".." + maxInclusive);
+            String prev = seen.put(val, label);
+            check(prev == null, "CFG_HOST_SYNC_CALL collision on op " + val + ": " + prev + " vs " + label);
+            found++;
+        }
+        check(found > 0, "expected at least one sync opcode constant on " + cls.getSimpleName());
+    }
+
+    private static void checkUniqueIntPrefix(Class<?> cls, String prefix) throws IllegalAccessException {
+        Map<Integer, String> seen = new TreeMap<>();
+        int found = 0;
+        for (Field f : cls.getDeclaredFields()) {
+            int mods = f.getModifiers();
+            if (!Modifier.isStatic(mods) || !Modifier.isFinal(mods) || f.getType() != int.class) {
+                continue;
+            }
+            String name = f.getName();
+            if (!name.startsWith(prefix)) {
+                continue;
+            }
+            int val = f.getInt(null);
+            String label = cls.getSimpleName() + "." + name;
+            check(val > 0, label + "=" + val + " must be positive");
+            String prev = seen.put(val, label);
+            check(prev == null, cls.getSimpleName() + " collision on " + val + ": " + prev + " vs " + label);
+            found++;
+        }
+        check(found > 0, "expected at least one " + prefix + "* constant on " + cls.getSimpleName());
+    }
+
+    private static Path findRepoRoot() {
+        Path cur = Paths.get("").toAbsolutePath().normalize();
+        for (int i = 0; i < 8 && cur != null; i++) {
+            if (Files.isDirectory(cur.resolve("packages").resolve("runtime"))
+                && Files.isDirectory(cur.resolve("host").resolve("src").resolve("main").resolve("java"))) {
+                return cur;
+            }
+            cur = cur.getParent();
+        }
+        return null;
+    }
+
+    private static void scanJavaDir(
+        Path dir,
+        Map<Integer, String> byVal,
+        Map<String, Integer> byCanonicalName
+    ) throws IOException {
+        if (!Files.isDirectory(dir)) {
+            return;
+        }
+        Files.walkFileTree(dir, new SimpleFileVisitor<Path>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                String fn = file.getFileName().toString();
+                if (!fn.endsWith(".java")) {
+                    return FileVisitResult.CONTINUE;
+                }
+                String owner = fn.substring(0, fn.length() - ".java".length());
+                String text = Files.readString(file, StandardCharsets.UTF_8);
+                Matcher m = JAVA_SYNC_CONST.matcher(text);
+                while (m.find()) {
+                    String name = m.group(1);
+                    if (!isSyncOpcodeName(name)) {
+                        continue;
+                    }
+                    int val = Integer.parseInt(m.group(2));
+                    String label = owner + "." + name;
+                    check(val > 0, "Java sync opcode must be positive: " + label + "=" + val);
+                    String prev = byVal.put(val, label);
+                    check(prev == null,
+                        "Java CFG_HOST_SYNC_CALL collision on op " + val + ": " + prev + " vs " + label);
+                    String canon = canonicalBloodName(owner, name);
+                    Integer prevVal = byCanonicalName.put(canon, val);
+                    check(prevVal == null, "Duplicate Java canonical sync opcode name: " + canon);
+                }
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static void scanBloodDir(
+        Path dir,
+        Map<Integer, String> byVal,
+        Map<String, Integer> byName
+    ) throws IOException {
+        Files.walkFileTree(dir, new SimpleFileVisitor<Path>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                String fn = file.getFileName().toString();
+                if (!fn.endsWith(".blood")) {
+                    return FileVisitResult.CONTINUE;
+                }
+                String text = Files.readString(file, StandardCharsets.UTF_8);
+                Matcher m = BLOOD_SYNC_CONST.matcher(text);
+                while (m.find()) {
+                    String name = m.group(1);
+                    if (!isSyncOpcodeName(name)) {
+                        continue;
+                    }
+                    int val = Integer.parseInt(m.group(2));
+                    String label = fn + ":" + name;
+                    check(val > 0, "Blood sync opcode must be positive: " + label + "=" + val);
+                    String prev = byVal.put(val, label);
+                    check(prev == null,
+                        "Blood CFG_HOST_SYNC_CALL collision on op " + val + ": " + prev + " vs " + label);
+                    Integer prevVal = byName.put(name, val);
+                    check(prevVal == null, "Duplicate Blood sync opcode name: " + name);
+                }
+                if (!fn.endsWith("_tests.blood") && !fn.endsWith("_test.blood")) {
+                    Matcher raw = BLOOD_RAW_SYNC_CALL.matcher(text);
+                    while (raw.find()) {
+                        check(false, fn + " passes raw numeric literal " + raw.group(1)
+                            + " to msys_host_sync_call; use a named SYNC_OP_* or HC_* constant");
+                    }
+                }
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    public static void main(String[] args) throws Exception {
+        // 1. Reflected constants stay inside their canonical reserved ranges with zero overlap.
+        Map<Integer, String> reflected = new TreeMap<>();
+        checkReflectedClass(PlayerOpsCodec.class,
+            PlayerOpsCodec.PLAYER_SYNC_OP_BASE, PlayerOpsCodec.PLAYER_SYNC_OP_END, reflected);
+        checkReflectedClass(PublishedSlotTable.class,
+            PublishedSlotTable.CONTAINER_SYNC_OP_BASE, PublishedSlotTable.CONTAINER_SYNC_OP_END, reflected);
+        checkReflectedClass(HostCallCodec.class,
+            HostCallCodec.HC_BLOCK_OPS_BASE, HostCallCodec.HC_BLOCK_OPS_END, reflected);
+        checkReflectedClass(DebugScreenCodec.class,
+            DebugScreenCodec.DEBUG_SYNC_OP_BASE, DebugScreenCodec.DEBUG_SYNC_OP_END, reflected);
+
+        // 2. Dispatch predicates used by Mc264Adapter are pairwise disjoint across 0..1000.
+        for (int op = 0; op <= 1000; op++) {
+            int hits = 0;
+            if (PlayerOpsCodec.isPlayerSyncOp(op)) hits++;
+            if (PublishedSlotTable.isContainerSyncOp(op)) hits++;
+            if (HostCallCodec.isHostCallOp(op)) hits++;
+            if (DebugScreenCodec.isDebugSyncOp(op)) hits++;
+            check(hits <= 1, "multiple CFG_HOST_SYNC_CALL dispatch predicates claimed op " + op);
+        }
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details routed to playerOps");
+        check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details not shadowed");
+        check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_BLOCK_SOUNDS), "block_sounds not shadowed");
+        check(!HostCallCodec.isHostCallOp(DebugScreenCodec.SYNC_OP_DEBUG_OVERLAY_STATE), "debug op not in hostCall range");
+        check(!HostCallCodec.isHostCallOp(300), "op 300 not swallowed by hostCall range");
+
+        // 3. Sibling internal opcode namespaces stay collision-free.
+        checkUniqueIntPrefix(HostQueryCodec.class, "OP_");
+        checkUniqueIntPrefix(PlayerOpsCodec.class, "SUB_");
+
+        // 4. Full-tree Java <-> Blood scan catches newly added codec classes and cross-language drift.
+        Path repo = findRepoRoot();
+        check(repo != null, "could not locate repository root from " + Paths.get("").toAbsolutePath());
+        Map<Integer, String> javaByVal = new TreeMap<>();
+        Map<String, Integer> javaByCanon = new LinkedHashMap<>();
+        scanJavaDir(repo.resolve("host/src/main/java"), javaByVal, javaByCanon);
+        scanJavaDir(repo.resolve("host/src/mc264/java"), javaByVal, javaByCanon);
+
+        Map<Integer, String> bloodByVal = new TreeMap<>();
+        Map<String, Integer> bloodByName = new LinkedHashMap<>();
+        scanBloodDir(repo.resolve("packages"), bloodByVal, bloodByName);
+
+        check(javaByVal.size() >= reflected.size(),
+            "source scan found fewer Java sync ops (" + javaByVal.size() + ") than reflection (" + reflected.size() + ")");
+        for (Map.Entry<String, Integer> e : javaByCanon.entrySet()) {
+            Integer bv = bloodByName.get(e.getKey());
+            check(bv != null, "Java sync opcode " + e.getKey() + "=" + e.getValue() + " missing in Blood");
+            check(bv != null && bv.intValue() == e.getValue().intValue(),
+                "Java/Blood sync opcode mismatch for " + e.getKey() + ": Java=" + e.getValue() + " Blood=" + bv);
+        }
+        for (Map.Entry<String, Integer> e : bloodByName.entrySet()) {
+            Integer jv = javaByCanon.get(e.getKey());
+            check(jv != null, "Blood sync opcode " + e.getKey() + "=" + e.getValue() + " missing in Java");
+        }
+
+        System.out.println("[SyncOpRegistryTest] PASS (" + checks + " checks, "
+            + javaByVal.size() + " sync ops matched Java<->Blood)");
+    }
+}

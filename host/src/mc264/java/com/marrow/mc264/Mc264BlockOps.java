@@ -456,7 +456,7 @@ public final class Mc264BlockOps {
         if (state == null || state.isAir()) {
             return false;
         }
-        ItemStack tool = resolveToolStack(player, toolSlot);
+        ItemStack tool = resolveToolStack(rt, player, toolSlot);
         BlockEntity be = (flags & HostCallCodec.DROP_LOOT_INCLUDE_BE) != 0 ? lvl.getBlockEntity(pos) : null;
         List<ItemStack> drops = Block.getDrops(state, lvl, pos, be, player, tool);
 
@@ -509,9 +509,24 @@ public final class Mc264BlockOps {
         return true;
     }
 
-    private static ItemStack resolveToolStack(Player player, int toolSlot) {
+    private static ItemStack resolveToolStack(HostCoreRuntime rt, Player player, int toolSlot) {
         if (player == null || toolSlot == HostCallCodec.TOOL_SLOT_NONE) {
             return ItemStack.EMPTY;
+        }
+        Inventory inv = player.getInventory();
+        int resolvedSlot;
+        if (toolSlot == HostCallCodec.TOOL_SLOT_MAINHAND) {
+            resolvedSlot = inv.getSelectedSlot();
+        } else if (toolSlot == HostCallCodec.TOOL_SLOT_OFFHAND) {
+            resolvedSlot = Inventory.SLOT_OFFHAND;
+        } else {
+            resolvedSlot = toolSlot;
+        }
+        if (rt != null && resolvedSlot >= 0) {
+            Object snap = rt.lookupPreDamageSlotSnapshot(player.getId(), resolvedSlot);
+            if (snap instanceof ItemStack snapStack) {
+                return snapStack;
+            }
         }
         if (toolSlot == HostCallCodec.TOOL_SLOT_MAINHAND) {
             return player.getMainHandItem();
@@ -519,7 +534,6 @@ public final class Mc264BlockOps {
         if (toolSlot == HostCallCodec.TOOL_SLOT_OFFHAND) {
             return player.getOffhandItem();
         }
-        Inventory inv = player.getInventory();
         if (toolSlot >= 0 && toolSlot < inv.getContainerSize()) {
             return inv.getItem(toolSlot);
         }

@@ -87,6 +87,19 @@ final class Mc264XpOps {
         return (int) Math.clamp(cur + (long) delta, 0L, (long) Integer.MAX_VALUE);
     }
 
+    /**
+     * Returns the first multiple of 5 strictly above {@code max(0, oldLevel)} and at most
+     * {@code newLevel}, or {@code 0} when no vanilla {@code PLAYER_LEVELUP} milestone was crossed.
+     */
+    static int firstLevelUpSoundMilestone(int oldLevel, int newLevel) {
+        int base = Math.max(0, oldLevel);
+        if (newLevel <= base) {
+            return 0;
+        }
+        long nextMult5 = ((long) (base / 5) + 1L) * 5L;
+        return nextMult5 <= (long) newLevel ? (int) nextMult5 : 0;
+    }
+
     /** Computes an overflow-safe {@code Player.increaseScore} delta matching the actual XP change. */
     static int computeClampedScoreDelta(int currentScore, long curXp, int nextXp) {
         long applied = (long) nextXp - Math.clamp(curXp, 0L, (long) Integer.MAX_VALUE);
@@ -117,8 +130,19 @@ final class Mc264XpOps {
         int oldTotal = sp.totalExperience;
 
         int scoreDelta = computeClampedScoreDelta(sp.getScore(), cur, next);
-        if (scoreDelta != 0) {
+        // Preserve the death-screen Score when a death hook clears a dying player's XP.
+        if (scoreDelta != 0 && !(scoreDelta < 0 && sp.isDeadOrDying())) {
             sp.increaseScore(scoreDelta);
+        }
+        int milestone = firstLevelUpSoundMilestone(oldLvl, lvl);
+        if (milestone > 0) {
+            // Step through the first crossed multiple of 5 via vanilla giveExperienceLevels so
+            // SoundEvents.PLAYER_LEVELUP and Player.lastLevelUpTime match vanilla without reflection.
+            int baseLvl = Math.max(0, oldLvl);
+            if (oldLvl < 0) {
+                sp.setExperienceLevels(0);
+            }
+            sp.giveExperienceLevels(milestone - baseLvl);
         }
         sp.setExperienceLevels(lvl);
         sp.setExperiencePoints(rem);

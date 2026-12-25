@@ -364,7 +364,10 @@ public final class HostCoreRuntime {
      * advertised by {@code Core.host_caps_mask}.
      */
     public static final String CFG_HOST_SVC_CAPS_MASK = "marrow.host_svc_caps_mask";
-    /** Host-only config key carrying the unsigned decimal FFM upcall address for synchronous server-thread ops. */
+    /**
+     * Host-only config key carrying the unsigned decimal FFM upcall address for synchronous host ops.
+     * See {@link HostCallCodec} for the canonical reserved opcode ranges (checked by {@code SyncOpRegistryTest}).
+     */
     public static final String CFG_HOST_SYNC_CALL = "marrow.host_sync_call";
 
     /**
@@ -1668,6 +1671,15 @@ public final class HostCoreRuntime {
     private volatile boolean pendingClearBatchMetaPoison;
     private DualSpscRing batchMetaPoisonRing;
     private long batchMetaPoisonUntilHead;
+    private static final int MAX_NESTED_DEATH_DRAIN_DEPTH = 4;
+    private static final int MAX_PENDING_SLOT_SNAPSHOTS = 64;
+    private record DeferredServerCmd(byte[] data, int len, boolean fromEntityEvent, DualSpscRing ring, long recTail) {}
+    private record PendingSlotSnapshot(DualSpscRing ring, long untilHead, int playerMcId, int slot, Object snapshot) {}
+    private final java.util.ArrayDeque<DeferredServerCmd> deferredServerCmds = new java.util.ArrayDeque<>();
+    private final java.util.ArrayList<PendingSlotSnapshot> pendingSlotSnapshots = new java.util.ArrayList<>();
+    private volatile boolean pendingClearServerCmdAux;
+    private DualSpscRing activeServerCmdRing;
+    private long activeServerCmdTail;
     private int serverCmdDrainDepth;
     private int entityEventHitDepth;
     private int entityEventDamageCount;
@@ -6668,6 +6680,7 @@ public final class HostCoreRuntime {
         clearEmittedComparator();
         publishedSlots.clearAll();
         modItemPorts.clear();
+        this.pendingClearServerCmdAux = true;
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
@@ -6864,6 +6877,7 @@ public final class HostCoreRuntime {
         if (componentBridge != null) {
             componentBridge.clear();
         }
+        this.pendingClearServerCmdAux = true;
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
@@ -8411,6 +8425,8 @@ public final class HostCoreRuntime {
         double sy = Double.isFinite(y) ? y : 0.0;
         double sz = Double.isFinite(z) ? z : 0.0;
         final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        final boolean isDeath = extHookId == EXT_HOOK_ID_PLAYER_DEATH;
+        final long preHead = isDeath ? serverCmdHead() : 0L;
         int out;
         synchronized (eventContextLock) {
             OffHeapRegion frame = this.hostFrame;
@@ -8453,7 +8469,11 @@ public final class HostCoreRuntime {
                 frame.putLong(base + 64L, s8);
             }
         }
-        drainServerCommandsForActor(playerEntityId);
+        if (isDeath) {
+            drainDeathCommandsForActor(playerEntityId, preHead);
+        } else {
+            drainServerCommandsForActor(playerEntityId);
+        }
         return out;
     }
 
@@ -9350,6 +9370,11 @@ public final class HostCoreRuntime {
         serverCmdDrainDepth++;
         entityEventDamageCount = 0;
         if (rootDrain) {
+            if (this.pendingClearServerCmdAux) {
+                this.pendingClearServerCmdAux = false;
+                deferredServerCmds.clear();
+                pendingSlotSnapshots.clear();
+            }
             if (this.pendingClearBatchMetaPoison) {
                 this.pendingClearBatchMetaPoison = false;
                 clearBatchMetaPoison();
@@ -9364,26 +9389,51 @@ public final class HostCoreRuntime {
                 if (batchMetaPoisonCarryOver && batchMetaPoisonRing != cmdRing) {
                     clearBatchMetaPoison();
                 }
-                int peek = cmdRing.peekLength();
-                if (peek < 0) {
-                    drainedToEmpty = true;
-                    break;
+                byte[] buf;
+                int len;
+                long recTail;
+                boolean fromEntityEvent;
+                if (!deferredServerCmds.isEmpty()) {
+                    DeferredServerCmd def = deferredServerCmds.pollFirst();
+                    if (def.ring != cmdRing) {
+                        continue;
+                    }
+                    buf = def.data;
+                    len = def.len;
+                    recTail = def.recTail;
+                    fromEntityEvent = def.fromEntityEvent;
+                    if (batchMetaPoisonCarryOver && (batchMetaPoisonUntilHead - recTail) <= 0L) {
+                        clearBatchMetaPoison();
+                    }
+                } else {
+                    int peek = cmdRing.peekLength();
+                    if (peek < 0) {
+                        drainedToEmpty = true;
+                        break;
+                    }
+                    if (batchMetaPoisonCarryOver && (batchMetaPoisonUntilHead - cmdRing.tail()) <= 0L) {
+                        clearBatchMetaPoison();
+                    }
+                    recTail = cmdRing.tail();
+                    buf = peek <= serverCmdScratch.length ? serverCmdScratch : new byte[peek];
+                    len = cmdRing.tryPop(buf, 0, buf.length);
+                    if (len < 0) {
+                        drainedToEmpty = true;
+                        break;
+                    }
+                    fromEntityEvent = consumeEntityEventCmdRange(cmdRing, recTail);
                 }
-                if (batchMetaPoisonCarryOver && (batchMetaPoisonUntilHead - cmdRing.tail()) <= 0L) {
-                    clearBatchMetaPoison();
-                }
-                long recTail = cmdRing.tail();
-                byte[] buf = peek <= serverCmdScratch.length ? serverCmdScratch : new byte[peek];
-                int len = cmdRing.tryPop(buf, 0, buf.length);
-                if (len < 0) {
-                    drainedToEmpty = true;
-                    break;
-                }
-                boolean fromEntityEvent = consumeEntityEventCmdRange(cmdRing, recTail);
                 processed++;
-                dispatchServerCommandRecord(buf, len, fromEntityEvent);
+                activeServerCmdRing = cmdRing;
+                activeServerCmdTail = recTail;
+                try {
+                    dispatchServerCommandRecord(buf, len, fromEntityEvent);
+                } finally {
+                    activeServerCmdRing = null;
+                    activeServerCmdTail = 0L;
+                }
             }
-            if (!drainedToEmpty && hasBatchMetaPoison() && rings.serverCmd.peekLength() < 0) {
+            if (!drainedToEmpty && deferredServerCmds.isEmpty() && rings.serverCmd.peekLength() < 0) {
                 drainedToEmpty = true;
             }
         } finally {
@@ -9391,6 +9441,15 @@ public final class HostCoreRuntime {
             if (rootDrain) {
                 entityEventDamageCount = 0;
                 DualSpscRing endRing = rings.serverCmd;
+                if (this.pendingClearServerCmdAux) {
+                    this.pendingClearServerCmdAux = false;
+                    deferredServerCmds.clear();
+                    pendingSlotSnapshots.clear();
+                } else if (drainedToEmpty && deferredServerCmds.isEmpty()) {
+                    pendingSlotSnapshots.clear();
+                } else if (deferredServerCmds.isEmpty()) {
+                    prunePendingSlotSnapshots(endRing, endRing.tail());
+                }
                 if (drainedToEmpty || entityEventCmdRing != endRing) {
                     clearEntityEventCmdRanges();
                 } else {
@@ -9697,12 +9756,18 @@ public final class HostCoreRuntime {
             if (isMirrorMutation) {
                 playerInvSync.applyCommandToMirror(validated);
             }
+            if (opcode == HostAbi.CMD_SET_PLAYER_SLOT) {
+                invalidatePreDamageSlotSnapshot((int) validated.playerEntityId(), validated.slot());
+            }
             return;
         }
         boolean accepted = listener.onApplyInventoryCommand(validated);
         if (accepted) {
             if (isMirrorMutation) {
                 playerInvSync.applyCommandToMirror(validated);
+            }
+            if (opcode == HostAbi.CMD_SET_PLAYER_SLOT) {
+                invalidatePreDamageSlotSnapshot((int) validated.playerEntityId(), validated.slot());
             }
         } else {
             notifyInventoryCommandRejected(opcode, cmdPlayerId);
@@ -12680,6 +12745,194 @@ public final class HostCoreRuntime {
                 activeServerCommandActor.remove();
             }
         }
+    }
+
+    /** Returns the current monotonic producer {@code head} of {@code rings.serverCmd}, or {@code 0L}. */
+    public long serverCmdHead() {
+        return (rings != null && rings.serverCmd != null) ? rings.serverCmd.head() : 0L;
+    }
+
+    /** Returns {@code true} when {@code rings.serverCmd} or the deferred FIFO queue has pending commands (server thread). */
+    public boolean hasPendingServerCommands() {
+        if (this.pendingClearServerCmdAux) {
+            this.pendingClearServerCmdAux = false;
+            deferredServerCmds.clear();
+            pendingSlotSnapshots.clear();
+        }
+        if (!deferredServerCmds.isEmpty()) {
+            return true;
+        }
+        return rings != null && rings.serverCmd != null && !rings.serverCmd.isEmpty();
+    }
+
+    /**
+     * Records a pre-damage copy of a player's inventory slot for {@code serverCmd} records already
+     * queued before a synchronous {@code hurtAndBreak} upcall (server thread only).
+     *
+     * <p>Avoids draining {@code serverCmd} inside an active {@code marrow_dispatch}, which would
+     * skip cascading hooks such as {@code HOOK_LOOT_MODIFY}. Commands queued at or after the
+     * current {@code head} see the post-damage live slot.
+     */
+    public void recordPreDamageSlotSnapshot(int playerMcId, int slot, Object snapshot) {
+        if (snapshot == null || rings == null || rings.serverCmd == null) {
+            return;
+        }
+        if (this.pendingClearServerCmdAux) {
+            this.pendingClearServerCmdAux = false;
+            deferredServerCmds.clear();
+            pendingSlotSnapshots.clear();
+        }
+        DualSpscRing ring = rings.serverCmd;
+        long head = ring.head();
+        if ((head - ring.tail()) <= 0L && deferredServerCmds.isEmpty()) {
+            return;
+        }
+        if (deferredServerCmds.isEmpty()) {
+            prunePendingSlotSnapshots(ring, ring.tail());
+        }
+        for (int i = 0; i < pendingSlotSnapshots.size(); i++) {
+            PendingSlotSnapshot e = pendingSlotSnapshots.get(i);
+            if (e.ring == ring && e.playerMcId == playerMcId && e.slot == slot && e.untilHead == head) {
+                // Keep the earliest snapshot when multiple damage calls occur with no queued command between them.
+                return;
+            }
+        }
+        if (pendingSlotSnapshots.size() >= MAX_PENDING_SLOT_SNAPSHOTS) {
+            pendingSlotSnapshots.remove(0);
+        }
+        pendingSlotSnapshots.add(new PendingSlotSnapshot(ring, head, playerMcId, slot, snapshot));
+    }
+
+    /**
+     * Returns the earliest pre-damage slot snapshot covering the currently draining server command,
+     * or {@code null} when none applies (server thread only).
+     */
+    public Object lookupPreDamageSlotSnapshot(int playerMcId, int slot) {
+        DualSpscRing ring = activeServerCmdRing;
+        if (ring == null || pendingSlotSnapshots.isEmpty()) {
+            return null;
+        }
+        long recTail = activeServerCmdTail;
+        for (int i = 0; i < pendingSlotSnapshots.size(); i++) {
+            PendingSlotSnapshot e = pendingSlotSnapshots.get(i);
+            if (e.ring == ring && e.playerMcId == playerMcId && e.slot == slot
+                && (e.untilHead - recTail) > 0L) {
+                return e.snapshot;
+            }
+        }
+        return null;
+    }
+
+    /** Drops pre-damage snapshots for {@code (playerMcId, slot)} superseded by a queued slot write. */
+    public void invalidatePreDamageSlotSnapshot(int playerMcId, int slot) {
+        if (pendingSlotSnapshots.isEmpty()) {
+            return;
+        }
+        DualSpscRing ring = activeServerCmdRing;
+        long recTail = activeServerCmdTail;
+        for (int i = pendingSlotSnapshots.size() - 1; i >= 0; i--) {
+            PendingSlotSnapshot e = pendingSlotSnapshots.get(i);
+            if (e.playerMcId == playerMcId && e.slot == slot
+                && (ring == null || (e.ring == ring && (e.untilHead - recTail) > 0L))) {
+                pendingSlotSnapshots.remove(i);
+            }
+        }
+    }
+
+    private void prunePendingSlotSnapshots(DualSpscRing ring, long tail) {
+        for (int i = pendingSlotSnapshots.size() - 1; i >= 0; i--) {
+            PendingSlotSnapshot e = pendingSlotSnapshots.get(i);
+            if (e.ring != ring || (e.untilHead - tail) <= 0L) {
+                pendingSlotSnapshots.remove(i);
+            }
+        }
+    }
+
+    /**
+     * Drains server commands produced by a death hook before vanilla {@code dropAllDeathLoot} runs.
+     *
+     * <p>When no outer drain is active, delegates to {@link #drainServerCommandsForActor(long)}.
+     * When a death occurs inside an active {@link #drainServerCommands()} (for example {@code CMD_EXEC}
+     * {@code /kill} or {@code CMD_APPLY_DAMAGE}), parks any earlier unread records {@code [tail, preHead)}
+     * for the outer loop in FIFO order and executes only the death hook's own records
+     * {@code [preHead, postHead)} using fresh buffers so {@code serverCmdScratch} and the outer actor
+     * binding remain intact.
+     */
+    public int drainDeathCommandsForActor(long actorEntityId, long preHead) {
+        if (serverCmdDrainDepth == 0) {
+            return drainServerCommandsForActor(actorEntityId);
+        }
+        if (shutdownDone || entityEventHitDepth > 0 || isInNativeDispatch()
+            || serverCmdDrainDepth >= MAX_NESTED_DEATH_DRAIN_DEPTH
+            || rings == null || rings.serverCmd == null) {
+            return 0;
+        }
+        DualSpscRing cmdRing = rings.serverCmd;
+        long postHead = cmdRing.head();
+        if ((postHead - preHead) <= 0L) {
+            return 0;
+        }
+        while ((preHead - cmdRing.tail()) > 0L) {
+            int peek = cmdRing.peekLength();
+            if (peek < 0) {
+                break;
+            }
+            long recTail = cmdRing.tail();
+            byte[] buf = new byte[peek];
+            int len = cmdRing.tryPop(buf, 0, buf.length);
+            if (len < 0) {
+                break;
+            }
+            boolean fromEe = consumeEntityEventCmdRange(cmdRing, recTail);
+            deferredServerCmds.addLast(new DeferredServerCmd(buf, len, fromEe, cmdRing, recTail));
+        }
+        java.util.ArrayList<DeferredServerCmd> batch = new java.util.ArrayList<>();
+        while (batch.size() < MAX_DRAIN_PER_CALL && (postHead - cmdRing.tail()) > 0L) {
+            int peek = cmdRing.peekLength();
+            if (peek < 0) {
+                break;
+            }
+            long recTail = cmdRing.tail();
+            byte[] buf = new byte[peek];
+            int len = cmdRing.tryPop(buf, 0, buf.length);
+            if (len < 0) {
+                break;
+            }
+            boolean fromEe = consumeEntityEventCmdRange(cmdRing, recTail);
+            batch.add(new DeferredServerCmd(buf, len, fromEe, cmdRing, recTail));
+        }
+        if (batch.isEmpty()) {
+            return 0;
+        }
+        Long prevActor = activeServerCommandActor.get();
+        if (actorEntityId != 0L) {
+            activeServerCommandActor.set(Long.valueOf(actorEntityId));
+        } else {
+            activeServerCommandActor.remove();
+        }
+        DualSpscRing prevRing = activeServerCmdRing;
+        long prevTail = activeServerCmdTail;
+        serverCmdDrainDepth++;
+        int processed = 0;
+        try {
+            for (int i = 0; i < batch.size(); i++) {
+                DeferredServerCmd d = batch.get(i);
+                activeServerCmdRing = d.ring;
+                activeServerCmdTail = d.recTail;
+                processed++;
+                dispatchServerCommandRecord(d.data, d.len, d.fromEntityEvent);
+            }
+        } finally {
+            serverCmdDrainDepth--;
+            activeServerCmdRing = prevRing;
+            activeServerCmdTail = prevTail;
+            if (prevActor != null) {
+                activeServerCommandActor.set(prevActor);
+            } else {
+                activeServerCommandActor.remove();
+            }
+        }
+        return processed;
     }
 
     public long clientTickCount() { return clientTickCount; }

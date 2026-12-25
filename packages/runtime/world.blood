@@ -4505,7 +4505,16 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             if is_transient {
                 let _ra: bool = world_mirror.remove_entity_alias(mut b_sl35[0u64].world_mirror.entities, id.bits)
             }
-            removed || is_transient
+            let is_active_xp_orb: bool = if b_sl35[0u64].is_server_hook && id.bits != 0u64 {
+                if b_sl35[0u64].current_xp_orb_event is .Some(xev) {
+                    id.bits == xev.orb_id.bits || id.bits == xev.other_orb_id.bits
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            removed || is_transient || is_active_xp_orb
         } else {
             let rm: bool = ai.EntityWorld.despawn(mut b_sl35[0u64].sim.entities, id)
             if rm {

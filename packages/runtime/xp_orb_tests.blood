@@ -153,6 +153,36 @@ test "xp_orb MSE1 mailbox, hook classification, mod-scoped entity_data, and clie
         }
         rt_bridge_end_domain_boxed(MRT_DOMAIN_CLIENT)
         assert svc_wr_xp_orb(bh, 0u32, marrow.OP_WR_XP_ORB_EVENT, empty_in, out_addr, 128u32) == 89i32
+        // Same-tick unmirrored XP orbs named by current_xp_orb_event may be despawned on a server hook.
+        let other_orb: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 9876u64 }
+        let unrelated_orb: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 9999u64 }
+        let ev_pair: marrow.XpOrbEvent = ev
+        ev_pair.other_orb_id = other_orb
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].current_xp_orb_event = .Some(ev_pair)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert (provide { RuntimeWorld(bh) } { RtWorld.entity_despawn(ev_pair.orb_id) })
+        assert (provide { RuntimeWorld(bh) } { RtWorld.entity_despawn(other_orb) })
+        assert !(provide { RuntimeWorld(bh) } { RtWorld.entity_despawn(unrelated_orb) })
+        assert !(provide { RuntimeWorld(bh) } { RtWorld.entity_despawn(ai.EntityId { bits: 0u64 }) })
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert !(provide { RuntimeWorld(bh) } { RtWorld.entity_despawn(ev_pair.orb_id) })
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            sl[0u64].current_xp_orb_event = .None
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert !(provide { RuntimeWorld(bh) } { RtWorld.entity_despawn(ev_pair.orb_id) })
         rt_bridge_end_domain_boxed(MRT_DOMAIN_SERVER)
 
         // 5. Clear mailbox config cleanly.
